@@ -23,11 +23,11 @@
 #include "intel_gpu/primitives/tile.hpp"
 #include "intel_gpu/primitives/select.hpp"
 #include "intel_gpu/primitives/reduce.hpp"
-#ifdef ENABLE_TENSOR_PARALLEL
-#include "intel_gpu/primitives/tp_allreduce.hpp"
-#endif
 #include "intel_gpu/primitives/moe_mask_gen.hpp"
 #include "intel_gpu/primitives/histc.hpp"
+#ifdef ENABLE_TP_GPU
+#include "intel_gpu/primitives/tp_allreduce.hpp"
+#endif
 
 namespace cldnn {
 namespace cpu {
@@ -61,13 +61,13 @@ REGISTER_CPU(broadcast);
 REGISTER_CPU(tile);
 REGISTER_CPU(select);
 REGISTER_CPU(reduce);
-#ifdef ENABLE_TENSOR_PARALLEL
-REGISTER_CPU(tp_allreduce);
-#endif
 REGISTER_CPU(fake_convert);
 REGISTER_CPU(moe_mask_gen);
 REGISTER_CPU(moe_mask_gen_reshape);
 REGISTER_CPU(histc);
+#ifdef ENABLE_TP_GPU
+REGISTER_CPU(tp_allreduce);
+#endif
 
 #undef REGISTER_CPU
 
