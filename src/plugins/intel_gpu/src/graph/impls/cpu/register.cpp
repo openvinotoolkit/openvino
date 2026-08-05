@@ -35,9 +35,6 @@ void register_implementations() {
     REGISTER_CPU(moe_mask_gen);
     REGISTER_CPU(moe_mask_gen_reshape);
     REGISTER_CPU(histc);
-#ifdef ENABLE_TP_GPU
-    REGISTER_CPU(tp_allreduce);
-#endif
 }
 
 }  // namespace cpu

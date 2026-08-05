@@ -25,9 +25,6 @@
 #include "intel_gpu/primitives/reduce.hpp"
 #include "intel_gpu/primitives/moe_mask_gen.hpp"
 #include "intel_gpu/primitives/histc.hpp"
-#ifdef ENABLE_TP_GPU
-#include "intel_gpu/primitives/tp_allreduce.hpp"
-#endif
 
 namespace cldnn {
 namespace cpu {
@@ -65,9 +62,6 @@ REGISTER_CPU(fake_convert);
 REGISTER_CPU(moe_mask_gen);
 REGISTER_CPU(moe_mask_gen_reshape);
 REGISTER_CPU(histc);
-#ifdef ENABLE_TP_GPU
-REGISTER_CPU(tp_allreduce);
-#endif
 
 #undef REGISTER_CPU
 
