@@ -74,10 +74,7 @@ public:
     // Upper bound on descriptor bytes before allocation, independent of memory alignment.
     static constexpr size_t runtime_requirements_max_size = 4096;
 
-    void set_property(const ov::AnyMap& properties) override {
-        OPENVINO_THROW_NOT_IMPLEMENTED("It's not possible to set property of an already compiled model. Set property "
-                                       "to Core::compile_model during compilation");
-    };
+    void set_property(const ov::AnyMap& properties) override;
 
     const std::vector<ov::Output<const ov::Node>>& outputs() const override {
         return m_outputs;
