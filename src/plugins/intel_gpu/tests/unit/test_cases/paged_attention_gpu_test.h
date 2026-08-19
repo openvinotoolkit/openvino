@@ -2220,6 +2220,8 @@ public:
 
         if (p.token_type_ids.has_value()) {
             pam.token_type_ids = p.token_type_ids.value();
+            // "[B_token]" = one entry per NEW token across ALL subsequences -- past_len contributes
+            // nothing, and neither does looking at the last subsequence alone.
             EXPECT_EQ(pam.token_type_ids.size(), total_scheduled_tokens);
         } else if (p.has_sink_input) {
             // Sink tests force has_token_type_ids on, so pass valid all-zero ids (text only).
@@ -2411,10 +2413,12 @@ public:
         pa_prim.heads_num = p.num_heads;
         pa_prim.scale_val = pam.get_default_scale();
         pa_prim.has_alibi = false;
-        // has_token_type_ids doubles as the "disable micro-SDPA" lever (can_use_micro_sdpa_for
-        // rejects every stage but PREFILL when it is set), which is how the FA_V2 sink test pins
-        // itself to sdpa_opt.cl. Tie it to force_flashattn_v2 rather than to has_sink_input alone, so
-        // a plain sink case still reaches micro / sdpa_ocl in the MIXED stage.
+        // has_token_type_ids used to double as the "disable micro-SDPA" lever, which is how the FA_V2
+        // sink test was pinned to sdpa_opt.cl. It no longer is for sdpa_ocl -- can_use_micro_sdpa_for
+        // now only rejects non-PREFILL stages when sdpa_micro is the generator, because sdpa_ocl
+        // implements the bidirectional mask for MIXED too. The FA_V2 sink cases are all PREFILL, where
+        // the lever never applied anyway, so nothing there changes. Still tied to force_flashattn_v2
+        // rather than to has_sink_input alone, so a plain sink case reaches micro / sdpa_ocl in MIXED.
         pa_prim.has_token_type_ids =
             p.token_type_ids.has_value() || p.empty_token_type_ids || (p.has_sink_input && p.force_flashattn_v2);
         pa_prim.has_sink_input = p.has_sink_input;
@@ -3332,9 +3336,10 @@ struct paged_attention_test_params {
     bool empty_token_type_ids = false;
 
     // Sink input testing: enables has_sink_input on the primitive. Combined with force_flashattn_v2
-    // it ALSO sets has_token_type_ids, which is how the sdpa_opt.cl path is forced (that flag makes
-    // can_use_micro_sdpa_for reject every non-PREFILL stage). Leave force_flashattn_v2 off to let
-    // the sink cases reach micro / sdpa_ocl in MIXED as well.
+    // it ALSO sets has_token_type_ids, which used to force the sdpa_opt.cl path by making
+    // can_use_micro_sdpa_for reject every non-PREFILL stage. That now only holds for sdpa_micro
+    // (sdpa_ocl implements the bidirectional mask for MIXED too), so leave force_flashattn_v2 off
+    // when a sink case should reach micro / sdpa_ocl in MIXED.
     bool has_sink_input = false;
     // When set, overrides the default sink values in PAM before memory allocation.
     std::optional<std::vector<ov::float16>> sink_values = std::nullopt;
