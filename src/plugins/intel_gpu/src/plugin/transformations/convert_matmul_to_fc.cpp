@@ -267,6 +267,23 @@ ConvertMatMulToFullyConnected::ConvertMatMulToFullyConnected(bool supports_immad
              if (is_half && !is_compressed_weight && (large_k_thin_mn || thin_m_small_k)) {
                  use_transposed_weights = false;
              }
+
+             // Also keep weights non-transposed for a narrow range of medium-K thin-output f16 matmuls
+             // (e.g. visual MLP-down M=256, K=3420, N=1280).
+             const bool medium_k_thin_output =
+                 in_type == ov::element::f16 &&
+                 !is_compressed_weight &&
+                 k >= 2048 &&
+                 k < 8192 &&
+                 m >= 128 &&
+                 m <= 512 &&
+                 n >= 1024 &&
+                 n <= 4096 &&
+                 k > n;
+
+             if (medium_k_thin_output) {
+                 use_transposed_weights = false;
+             }
         }
 
         if (matmul->get_transpose_a()) {
