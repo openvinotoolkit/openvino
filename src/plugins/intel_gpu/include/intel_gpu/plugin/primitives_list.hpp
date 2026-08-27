@@ -349,4 +349,5 @@ REGISTER_FACTORY(internal, SparseSDPA);
 // ------------------------- Tensor Parallel ops ----------------------------- //
 #ifdef ENABLE_TP_GPU
 REGISTER_FACTORY(tp_gpu, TPAllReduce);
+REGISTER_FACTORY(tp_gpu, TPGather);
 #endif
