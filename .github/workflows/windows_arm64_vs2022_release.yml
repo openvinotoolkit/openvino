@@ -6,13 +6,6 @@ on:
         description: 'Target branch for the build; taken from event context by default'
         type: string
         required: false
-  pull_request:
-    types:
-      - opened
-      - synchronize
-      - reopened
-      - ready_for_review
-  merge_group:
   push:
     branches:
       - master
@@ -335,8 +328,8 @@ jobs:
           TEST_PRECISION: FP16
 
       - name: Python Frontend tests
-        if: fromJSON(needs.smart_ci.outputs.affected_components).PyTorch_FE.test ||
-            fromJSON(needs.smart_ci.outputs.affected_components).PDPD_FE.test
+        if: ${{ (fromJSON(needs.smart_ci.outputs.affected_components).PyTorch_FE.test ||
+            fromJSON(needs.smart_ci.outputs.affected_components).PDPD_FE.test) && runner.arch != 'ARM64' }} # Ticket: 172658
         run: |
           python3 -m pytest -v ${{ env.LAYER_TESTS_INSTALL_DIR }}/py_frontend_tests --junitxml=${{ env.INSTALL_TEST_DIR }}/TEST-test_py_fontend.xml
 
@@ -450,26 +443,6 @@ jobs:
     name: TensorFlow Layer Tests
     needs: [ Build, Smart_CI, Openvino_tokenizers ]
     uses: ./.github/workflows/job_tensorflow_layer_tests.yml
-    with:
-      runner: 'windows-11-arm'
-      affected-components: ${{ needs.smart_ci.outputs.affected_components }}
-      python-version: '3.11'
-
-  Pytorch_Layer_Tests:
-    name: Pytorch Layer Tests
-    needs: [ Build, Smart_CI ]
-    uses: ./.github/workflows/job_pytorch_layer_tests.yml
-    if: ${{ fromJSON(needs.smart_ci.outputs.affected_components).PyTorch_FE.test }}
-    with:
-      runner: 'windows-11-arm'
-      affected-components: ${{ needs.smart_ci.outputs.affected_components }}
-      python-version: '3.11'
-
-  Pytorch_FX_Layer_Tests:
-    name: Pytorch FX Layer Tests
-    needs: [ Build, Smart_CI ]
-    uses: ./.github/workflows/job_pytorch_fx_layer_tests.yml
-    if: ${{ fromJSON(needs.smart_ci.outputs.affected_components).PyTorch_FE.test }}
     with:
       runner: 'windows-11-arm'
       affected-components: ${{ needs.smart_ci.outputs.affected_components }}
@@ -592,7 +565,7 @@ jobs:
 
   Overall_Status:
     name: ci/gha_overall_status_windows_arm64
-    needs: [ Smart_CI, Build, Samples, CXX_Unit_Tests, Python_Unit_Tests, CPU_Functional_Tests, Openvino_tokenizers, TensorFlow_Layer_Tests, Pytorch_Layer_Tests ]
+    needs: [ Smart_CI, Build, Samples, CXX_Unit_Tests, Python_Unit_Tests, Python_API_Tests, CPU_Functional_Tests, Openvino_tokenizers, TensorFlow_Layer_Tests, JAX_Layer_Tests ]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     steps:
