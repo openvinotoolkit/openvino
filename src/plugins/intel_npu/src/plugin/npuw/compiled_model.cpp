@@ -1909,6 +1909,36 @@ void ov::npuw::CompiledModel::validate_import_routing_tables(const std::shared_p
                            submodel_desc.replaced_by.value(),
                            " has no compiled model");
         }
+
+        // spatial->params[*].idx comes straight off the wire and indexes the function body's input
+        // ports (and the spatial IO vectors sized by param_base) with unchecked operator[] at
+        // infer-request time. A function call is indexed against its body.
+        if (!submodel_desc.spatial.has_value()) {
+            continue;
+        }
+        const auto real_idx = submodel_desc.replaced_by.value_or(idx);
+        const auto& real_desc = compiled->m_compiled_submodels[real_idx];
+        if (real_desc.compiled_model == nullptr) {
+            continue;
+        }
+        const auto num_inputs = real_desc.compiled_model->inputs().size();
+        const auto& spatial_params = submodel_desc.spatial->params;
+        for (std::size_t param_idx = 0u; param_idx < spatial_params.size(); ++param_idx) {
+            const auto port_idx = spatial_params[param_idx].idx;
+            if (port_idx >= submodel_desc.param_base || port_idx >= num_inputs) {
+                OPENVINO_THROW("Invalid m_compiled_submodels[",
+                               idx,
+                               "].spatial->params[",
+                               param_idx,
+                               "] input port index ",
+                               port_idx,
+                               " (param_base: ",
+                               submodel_desc.param_base,
+                               ", inputs: ",
+                               num_inputs,
+                               ")");
+            }
+        }
     }
 
     if (compiled->m_inputs_to_submodels_inputs.size() != compiled->inputs().size()) {
