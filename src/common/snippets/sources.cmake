@@ -103,6 +103,7 @@ set(LIBRARY_SRC
     ${CMAKE_CURRENT_SOURCE_DIR}/src/pass/common_optimizations.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/pass/convert_constants.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/pass/convert_power_to_powerstatic.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/pass/defer_softmax_normalization.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/pass/explicit_transpose_matmul_inputs.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/pass/extract_constants.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/pass/extract_reshapes_from_mha.cpp
@@ -243,6 +244,7 @@ set(PUBLIC_HEADERS
     ${CMAKE_CURRENT_SOURCE_DIR}/include/snippets/pass/common_optimizations.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/include/snippets/pass/convert_constants.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/include/snippets/pass/convert_power_to_powerstatic.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/include/snippets/pass/defer_softmax_normalization.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/include/snippets/pass/explicit_transpose_matmul_inputs.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/include/snippets/pass/extract_constants.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/include/snippets/pass/extract_reshapes_from_mha.hpp
