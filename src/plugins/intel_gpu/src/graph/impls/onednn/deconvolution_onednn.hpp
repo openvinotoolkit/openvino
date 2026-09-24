@@ -20,12 +20,26 @@ struct DeconvolutionImplementationManager : public ImplementationManager {
     bool validate_impl(const program_node& node) const override {
         assert(node.is_type<deconvolution>());
         const auto& config = node.get_program().get_config();
-        const auto& info = node.get_program().get_engine().get_device_info();
-        if (!info.supports_immad || info.arch == gpu_arch::unknown || !config.get_use_onednn()) {
+        if (!config.get_use_onednn()) {
             return false;
         }
-
+#ifdef OV_GPU_VENDOR_INTEL
+        const auto& info = node.get_program().get_engine().get_device_info();
+        if (!info.supports_immad || info.arch == gpu_arch::unknown) {
+            return false;
+        }
+#endif
         const auto& deconv_node = node.as<deconvolution>();
+
+#ifdef OV_GPU_VENDOR_NVIDIA
+        static const std::vector<format::type> supported_formats = {
+            format::any,
+            format::bfyx,
+            format::bfzyx,
+            format::byxf,
+            format::bzyxf,
+        };
+#else
         static const std::vector<format::type> supported_formats = {
             format::any,
             format::bfyx,
@@ -59,6 +73,7 @@ struct DeconvolutionImplementationManager : public ImplementationManager {
             format::bs_fs_yx_bsv32_fsv32,
             format::bs_fs_zyx_bsv32_fsv32,
         };
+#endif
 
 
         const auto& input_layout = deconv_node.get_input_layout(0);
@@ -97,6 +112,17 @@ struct DeconvolutionImplementationManager : public ImplementationManager {
             return false;
         }
 
+#ifdef OV_GPU_VENDOR_NVIDIA
+        // cuDNN deconvolution is implemented by nesting a convolution_bwd_data primitive and
+        // sharing the scratchpad with it. For 3D spatial (5D tensors) this path corrupts GPU
+        // memory, so every oneDNN deconvolution executed later in the same process returns
+        // wrong results (see fusings_gpu/deconv_actv_eltw_actv). Restrict oneDNN deconvolution
+        // to 2D spatial until the NVIDIA backend is fixed; 3D cases fall back to cldnn kernels.
+        if (spatial_dims_num > 2) {
+            return false;
+        }
+#endif
+
         bool f16_deconv = everyone_is(data_types::f16, in_dt, wei_dt) && one_of(out_dt, {data_types::f16, data_types::bf16, data_types::u8, data_types::i8});
         bool bf16_deconv = everyone_is(data_types::bf16, in_dt, wei_dt) &&
                            one_of(out_dt, {data_types::bf16, data_types::f16, data_types::f32, data_types::u8, data_types::i8});
@@ -108,6 +134,14 @@ struct DeconvolutionImplementationManager : public ImplementationManager {
         if (!f16_deconv && !bf16_deconv && !f32_deconv && !u8s8_deconv) {
             return false;
         }
+
+#ifdef OV_GPU_VENDOR_NVIDIA
+        // NVIDIA cuDNN deconvolution does not support post-ops (fused primitives).
+        // oneDNN primitive init will return unimplemented if post-ops are present.
+        if (!deconv_node.get_fused_primitives().empty()) {
+            return false;
+        }
+#endif
 
         return is_supported_post_ops(deconv_node);
     }
