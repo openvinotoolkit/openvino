@@ -224,6 +224,15 @@ void select_preferred_formats::run(program& p) {
         });
 
         if (factory) {
+#ifdef OV_GPU_VENDOR_NVIDIA
+            // test_format() above probes the node with the default (plain) format, so the factory may be an
+            // implementation that validate() rejects once the real layouts are taken into account. Applying
+            // the preferred formats of an implementation that will not be selected in compile_graph leaves a
+            // stale preference behind, which turns into a reorder that changes the layout of this node.
+            if (!factory->validate(*n)) {
+                continue;
+            }
+#endif
             try {
                 auto fmts = factory->query_formats(*n);
                 for (size_t i = 0; i < fmts.first.size(); i++) {
