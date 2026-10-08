@@ -41,9 +41,12 @@ endif()
 target_link_libraries(cpuUtils PRIVATE ${CPU_UTILS_LINK_LIBRARIES})
 target_include_directories(cpuUtils PRIVATE ${CPU_UTILS_INCLUDE_PATHS})
 
+if (ENABLE_KLEIDIAI_FOR_CPU)
+    set(KLEIDIAI_LIBRARY "kleidiai")
+endif()
 set(INCLUDES ${CMAKE_CURRENT_SOURCE_DIR} $<TARGET_PROPERTY:openvino_intel_cpu_plugin,SOURCE_DIR>/src)
 set(DEPENDENCIES openvino_intel_cpu_plugin openvino_template_extension)
-set(LINK_LIBRARIES funcSharedTests cpuUtils openvino::snippets ov_snippets_models openvino::reference)
+set(LINK_LIBRARIES funcSharedTests cpuUtils openvino::snippets ov_snippets_models openvino::reference ${KLEIDIAI_LIBRARY})
 
 include(${CMAKE_CURRENT_SOURCE_DIR}/sources.cmake)
 

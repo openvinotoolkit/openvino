@@ -181,7 +181,12 @@ ov::element::TypeVector GatherMatmul::getSupportedCompressedActivationsTypes() {
     using ov::element::Type_t;
     // @todo enable for bf16 as well
     // after EnforceInferencePrecision is replaced with ConvertPrecision
-    return {Type_t::f32};
+#if defined(OV_CPU_WITH_KLEIDIAI)
+    // f16 activations run on the KleidiAI f16 kernels
+    return {Type_t::f32, Type_t::f16};
+#else
+    return {};
+#endif
 }
 
 GatherMatmul::GatherMatmul(const std::shared_ptr<ov::Node>& op, const GraphContext::CPtr& context)
