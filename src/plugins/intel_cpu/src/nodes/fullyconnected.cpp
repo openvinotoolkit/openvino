@@ -108,7 +108,7 @@ ov::element::TypeVector FullyConnected::getSupportedCompressedActivationsTypes()
     // f16 is accepted only for fp8 weights, see isSupportedCompressedOperation()
     return {Type_t::f32, Type_t::bf16, Type_t::f16};
 #elif defined(OV_CPU_WITH_KLEIDIAI)
-    return {Type_t::f32};
+    return {Type_t::f32, Type_t::f16};
 #else
     return {};
 #endif

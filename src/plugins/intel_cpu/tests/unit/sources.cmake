@@ -225,6 +225,10 @@ set(CPU_UNIT_TESTS_ARM_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/transformations/arm/grid_sample_decomposition.cpp
 )
 
+set(CPU_UNIT_TESTS_KLEIDIAI_SRCS
+    ${CMAKE_CURRENT_LIST_DIR}/kai_kernel_test.cpp
+)
+
 set(CPU_UNIT_TESTS_AARCH64_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/nodes/executors/dnnl/convolution_sve_fp16_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/softmax_kernel_fp16_test.cpp
@@ -253,6 +257,13 @@ if(AARCH64)
     list(APPEND CPU_UNIT_TESTS_SRCS ${CPU_UNIT_TESTS_AARCH64_SRCS})
 else()
     list(APPEND CPU_UNIT_TESTS_CHECK_SOURCES_EXCLUDE_FILES ${CPU_UNIT_TESTS_AARCH64_SRCS})
+endif()
+
+# ENABLE_KLEIDIAI_FOR_CPU can be enabled only on AARCH64
+if(ENABLE_KLEIDIAI_FOR_CPU)
+    list(APPEND CPU_UNIT_TESTS_SRCS ${CPU_UNIT_TESTS_KLEIDIAI_SRCS})
+else()
+    list(APPEND CPU_UNIT_TESTS_CHECK_SOURCES_EXCLUDE_FILES ${CPU_UNIT_TESTS_KLEIDIAI_SRCS})
 endif()
 
 if(X86_64)
