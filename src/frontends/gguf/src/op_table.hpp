@@ -17,7 +17,6 @@ GGUF_OP_CONVERTER(translate_add);
 // Structural / memory ops.
 GGUF_OP_CONVERTER(translate_concat);
 GGUF_OP_CONVERTER(translate_cont);
-GGUF_OP_CONVERTER(translate_dup);
 GGUF_OP_CONVERTER(translate_cpy);
 GGUF_OP_CONVERTER(translate_get_rows);
 GGUF_OP_CONVERTER(translate_get_rel_pos);
@@ -107,6 +106,9 @@ GGUF_OP_CONVERTER(translate_pool_1d);
 GGUF_OP_CONVERTER(translate_pool_2d);
 GGUF_OP_CONVERTER(translate_conv_2d);
 GGUF_OP_CONVERTER(translate_conv_2d_dw);
+GGUF_OP_CONVERTER(translate_conv_3d);
+GGUF_OP_CONVERTER(translate_conv_transpose_2d);
+GGUF_OP_CONVERTER(translate_im2col_3d);
 GGUF_OP_CONVERTER(translate_upscale);
 GGUF_OP_CONVERTER(translate_pad);
 GGUF_OP_CONVERTER(translate_roll);

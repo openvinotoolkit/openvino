@@ -78,6 +78,7 @@ set(FRONTEND_SRCS
     "${FE_SRC_DIR}/op/clamp.cpp"
     "${FE_SRC_DIR}/op/concat.cpp"
     "${FE_SRC_DIR}/op/cont.cpp"
+    "${FE_SRC_DIR}/op/conv.cpp"
     "${FE_SRC_DIR}/op/cpy.cpp"
     "${FE_SRC_DIR}/op/cumsum.cpp"
     "${FE_SRC_DIR}/op/diag.cpp"
