@@ -131,13 +131,13 @@ std::pair<ov::Output<Node>, ov::Output<Node>> make_sin_cos(const RopeConfig& rop
 
 ov::Output<ov::Node> process_view_input(const NodeContext& context, int input_index, int slice_len = 0);
 
-// An in-place SCALE or FILL of the slot block [cache_rs_reset_idx, +cache_rs_reset_len) on axis 2 of a
-// recurrent-state cache (op_case 1). The decoder supplies the block bounds as graph inputs.
-bool is_recurrent_cache_reset(const NodeContext& context);
-ov::Output<ov::Node> update_recurrent_cache_slots(
-    const NodeContext& context,
-    const ov::Output<ov::Node>& cache,
-    const std::function<ov::Output<ov::Node>(const ov::Output<ov::Node>&)>& update);
+// Applies update to the block [begin, begin + length) of data along axis and keeps the rest, e.g. an in-place
+// SCALE or FILL of the recurrent-state slots reset for a new sequence. begin and length are [1] i64 tensors.
+ov::Output<ov::Node> update_axis_range(const ov::Output<ov::Node>& data,
+                                       const ov::Output<ov::Node>& begin,
+                                       const ov::Output<ov::Node>& length,
+                                       int64_t axis,
+                                       const std::function<ov::Output<ov::Node>(const ov::Output<ov::Node>&)>& update);
 
 namespace op {
 template <typename T>

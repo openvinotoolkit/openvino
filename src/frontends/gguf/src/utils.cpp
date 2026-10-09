@@ -889,25 +889,20 @@ std::string shared_rope_table_name(const RopeConfig& rope_config, RopeSections s
     return key.str();
 }
 
-bool is_recurrent_cache_reset(const NodeContext& context) {
-    return context.get_op_case() == 1 && context.has_input("cache_rs_reset_idx") &&
-           context.has_input("cache_rs_reset_len");
-}
-
-ov::Output<ov::Node> update_recurrent_cache_slots(
-    const NodeContext& context,
-    const ov::Output<ov::Node>& cache,
-    const std::function<ov::Output<ov::Node>(const ov::Output<ov::Node>&)>& update) {
-    auto begin = context.get_input("cache_rs_reset_idx");
-    auto end = std::make_shared<ov::op::v1::Add>(begin, context.get_input("cache_rs_reset_len"));
+ov::Output<ov::Node> update_axis_range(const ov::Output<ov::Node>& data,
+                                       const ov::Output<ov::Node>& begin,
+                                       const ov::Output<ov::Node>& length,
+                                       int64_t axis,
+                                       const std::function<ov::Output<ov::Node>(const ov::Output<ov::Node>&)>& update) {
+    auto end = std::make_shared<ov::op::v1::Add>(begin, length);
     auto zero = ov::op::v0::Constant::create(ov::element::i64, {1}, {0});
     auto one = ov::op::v0::Constant::create(ov::element::i64, {1}, {1});
-    auto int_max = ov::op::v0::Constant::create(ov::element::i64, {1}, {std::numeric_limits<int32_t>::max()});
-    auto axis = ov::op::v0::Constant::create(ov::element::i64, {1}, {2});
-    auto head = std::make_shared<ov::op::v8::Slice>(cache, zero, begin, one, axis);
-    auto middle = std::make_shared<ov::op::v8::Slice>(cache, begin, end, one, axis);
-    auto tail = std::make_shared<ov::op::v8::Slice>(cache, end, int_max, one, axis);
-    return std::make_shared<ov::op::v0::Concat>(ov::OutputVector{head, update(middle), tail}, 2);
+    auto limit = ov::op::v0::Constant::create(ov::element::i64, {1}, {std::numeric_limits<int64_t>::max()});
+    auto axis_node = ov::op::v0::Constant::create(ov::element::i64, {1}, {axis});
+    auto head = std::make_shared<ov::op::v8::Slice>(data, zero, begin, one, axis_node);
+    auto middle = std::make_shared<ov::op::v8::Slice>(data, begin, end, one, axis_node);
+    auto tail = std::make_shared<ov::op::v8::Slice>(data, end, limit, one, axis_node);
+    return std::make_shared<ov::op::v0::Concat>(ov::OutputVector{head, update(middle), tail}, axis);
 }
 
 }  // namespace ov::frontend::gguf

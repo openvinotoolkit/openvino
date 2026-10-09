@@ -114,7 +114,7 @@ static Output<Node> join_adjacent_qk(const Output<Node>& q, const Output<Node>& 
 // first runs its first n_rep pending tokens from the input state. Returns the replayed state in the
 // ggml state layout.
 static Output<Node> gdn_replay_state(const NodeContext& context, const Output<Node>& state) {
-    const auto pend_shape = context.get_input_shape(6);  // [B, n_pend, H_k, S_k]
+    const auto pend_shape = context.get_input(6).get_partial_shape();  // [B, n_pend, H_k, S_k]
     FRONT_END_OP_CONVERSION_CHECK(pend_shape.rank() == 4 && pend_shape[1].is_static(),
                                   "GATED_DELTA_NET replay requires a static pending token count");
     const int64_t n_pend = pend_shape[1].get_length();
@@ -141,9 +141,9 @@ OutputVector translate_gated_delta_net(const NodeContext& context) {
     FRONT_END_OP_CONVERSION_CHECK(replay || context.get_input_size() == 6,
                                   "GATED_DELTA_NET takes 6 inputs, or 10 with the pending-token replay");
 
-    auto v_shape = context.get_input_shape(2);  // [B, T, H_v, S_v]
-    auto q_shape = context.get_input_shape(0);  // [B, T, H_k, S_k]
-    auto g_shape = context.get_input_shape(3);  // [B, T, H_v, 1 or S_v]
+    auto v_shape = context.get_input(2).get_partial_shape();  // [B, T, H_v, S_v]
+    auto q_shape = context.get_input(0).get_partial_shape();  // [B, T, H_k, S_k]
+    auto g_shape = context.get_input(3).get_partial_shape();  // [B, T, H_v, 1 or S_v]
 
     const int64_t H_v = v_shape[2].get_length();
     const int64_t S_v = v_shape[3].get_length();
@@ -296,8 +296,8 @@ static OutputVector translate_gated_delta_net_ref(const NodeContext& context,
                                            context.get_input(4),
                                            state,
                                            true);
-    const auto S_v = context.get_input_shape(2)[3].get_length();
-    const auto H_v = context.get_input_shape(2)[2].get_length();
+    const auto S_v = context.get_input(2).get_partial_shape()[3].get_length();
+    const auto H_v = context.get_input(2).get_partial_shape()[2].get_length();
     auto flat_shape_1d = ov::op::v0::Constant::create(ov::element::i64, {1}, std::vector<int64_t>{-1});
     auto state_1d =
         std::make_shared<ov::op::v1::Reshape>(kept_state.get_node() ? kept_state : final_state, flat_shape_1d, false);
@@ -320,9 +320,9 @@ static std::pair<Output<Node>, Output<Node>> gdn_scan(const NodeContext& context
                                                       const Output<Node>& state,
                                                       bool mask_chunk,
                                                       const Output<Node>& replay_count) {
-    auto v_shape = context.get_input_shape(2);  // [B, T, H_v, S_v]
-    auto q_shape = context.get_input_shape(0);  // [B, T, H_k, S_k]
-    auto g_shape = context.get_input_shape(3);  // [B, T, H_v, 1 or S_v]
+    auto v_shape = v.get_partial_shape();  // [B, T, H_v, S_v]
+    auto q_shape = q.get_partial_shape();  // [B, T, H_k, S_k]
+    auto g_shape = g.get_partial_shape();  // [B, T, H_v, 1 or S_v]
 
     const int64_t B = v_shape[0].get_length();
     const int64_t H_v = v_shape[2].get_length();

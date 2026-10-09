@@ -345,11 +345,11 @@ TEST(GGUFGemma3nMagnitudes, SmallF16ValuesRemainFiniteOnGPU) {
         GraphEmitter emitter(weights, "test");
         const auto x = emitter.add_input("x", type, {1, 1, -1, width});
         const auto target = emitter.add_input("target", type, {1, 1, -1, width});
-        const auto magnitude = emitter.add_op("GGML_OP_L2_NORM", "magnitude", {"x"}, 101, {{"scale", scale}});
+        const auto magnitude = emitter.add_op("GGML_OP_L2_NORM", "magnitude", {"x"}, {{"scale", scale}});
         const auto target_magnitude =
-            emitter.add_op("GGML_OP_L2_NORM", "target_magnitude", {"target"}, 101, {{"scale", scale}});
+            emitter.add_op("GGML_OP_L2_NORM", "target_magnitude", {"target"}, {{"scale", scale}});
         const auto rescaled =
-            emitter.add_op("GGML_OP_L2_NORM", "rescaled", {"x", target_magnitude}, 102, {{"scale", scale}});
+            emitter.add_op("GGML_OP_L2_NORM", "rescaled", {"x", target_magnitude}, {{"scale", scale}});
         return std::make_shared<ov::Model>(ov::OutputVector{emitter.value(magnitude), emitter.value(rescaled)},
                                            ov::ParameterVector{x, target});
     };
@@ -415,7 +415,7 @@ TEST(GGUFGemma3nMagnitudes, MagnitudesUseConversionExtension) {
         [&](const ov::frontend::NodeContext& context) {
             const auto& gguf_context = dynamic_cast<const NodeContext&>(context);
             auto result = original(gguf_context);
-            if (gguf_context.get_op_case() == 101 || gguf_context.get_op_case() == 102) {
+            if (gguf_context.has_attribute("scale")) {
                 converted.insert(gguf_context.get_name());
                 const auto two = ov::op::v0::Constant::create(result[0].get_element_type(), {}, {2.f});
                 auto marker = std::make_shared<ov::op::v1::Multiply>(result[0], two);
@@ -628,7 +628,6 @@ TEST(GGUFQwenMtpAccuracy, TargetGraphsDoNotDependOnNextNMetadata) {
             EXPECT_EQ(actual.name, reference.name);
             EXPECT_EQ(actual.op_type, reference.op_type);
             EXPECT_EQ(actual.input_names, reference.input_names);
-            EXPECT_EQ(actual.op_case, reference.op_case);
         }
     }
 }
