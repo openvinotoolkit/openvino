@@ -105,11 +105,35 @@ OutputVector translate_unary_step(const NodeContext& context) {
     return rename_outputs_with_suffix({result}, context.get_name());
 }
 
+// GGML_OP_CONV_TRANSPOSE_1D: "stride" with [IC, OC, K] weights and a [B, IC, T] input, or ggml's
+// "conv_params" {s0, p0, d0} with kernel [.., IC, OC, K] and input [.., B, IC, T] -> [1, B, OC, OL].
 OutputVector translate_conv_transpose_1d(const NodeContext& context) {
     num_inputs_check(context, 2, 2);
-    const auto stride = context.get_attribute<int64_t>("stride");
-    FRONT_END_OP_CONVERSION_CHECK(stride > 0, "CONV_TRANSPOSE_1D requires a positive stride");
+    const auto params = context.get_attribute<std::vector<int64_t>>("conv_params", {});
+    FRONT_END_OP_CONVERSION_CHECK(params.empty() || params.size() == 3, "CONV_TRANSPOSE_1D requires 3 conv_params");
+    const int64_t stride = params.empty() ? context.get_attribute<int64_t>("stride") : params[0];
+    const int64_t padding = params.empty() ? 0 : params[1];
+    const int64_t dilation = params.empty() ? 1 : params[2];
+    FRONT_END_OP_CONVERSION_CHECK(stride > 0 && padding >= 0 && dilation > 0, "Invalid CONV_TRANSPOSE_1D parameters");
     auto w = context.get_input(0), x = context.get_input(1);
+    if (!params.empty()) {
+        // ggml accumulates in f32; regroup the operands from their static inner extents.
+        const auto inner = [](const ov::Output<ov::Node>& value, int64_t from_end) {
+            const auto& shape = value.get_partial_shape();
+            FRONT_END_OP_CONVERSION_CHECK(shape.rank().is_static() && shape.rank().get_length() >= from_end &&
+                                              shape[shape.rank().get_length() - from_end].is_static(),
+                                          "CONV_TRANSPOSE_1D requires static operand extents");
+            return shape[shape.rank().get_length() - from_end].get_length();
+        };
+        const int64_t K = inner(w, 1), OC = inner(w, 2), IC = inner(w, 3), T = inner(x, 1);
+        const auto as_f32 = [](const ov::Output<ov::Node>& value) -> ov::Output<ov::Node> {
+            return value.get_element_type() == ov::element::f32
+                       ? value
+                       : std::make_shared<ov::op::v0::Convert>(value, ov::element::f32)->output(0);
+        };
+        w = std::make_shared<ov::op::v1::Reshape>(as_f32(w), i64_const({IC, OC, K}), false);
+        x = std::make_shared<ov::op::v1::Reshape>(as_f32(x), i64_const({-1, IC, T}), false);
+    }
     FRONT_END_OP_CONVERSION_CHECK(w.get_partial_shape().rank() == 3 && x.get_partial_shape().rank() == 3,
                                   "CONV_TRANSPOSE_1D expects [IC,OC,K] weights and [B,IC,T] input");
     if (w.get_element_type() != x.get_element_type())
@@ -120,15 +144,21 @@ OutputVector translate_conv_transpose_1d(const NodeContext& context) {
         std::make_shared<ov::op::v1::ConvolutionBackpropData>(std::make_shared<ov::op::v0::Unsqueeze>(x, axis),
                                                               std::make_shared<ov::op::v0::Unsqueeze>(w, axis),
                                                               ov::Strides{1, size_t(stride)},
-                                                              ov::CoordinateDiff{0, 0},
-                                                              ov::CoordinateDiff{0, 0},
-                                                              ov::Strides{1, 1});
-    auto result = std::make_shared<ov::op::v0::Squeeze>(convolution, axis);
+                                                              ov::CoordinateDiff{0, padding},
+                                                              ov::CoordinateDiff{0, padding},
+                                                              ov::Strides{1, size_t(dilation)});
+    ov::Output<ov::Node> result = std::make_shared<ov::op::v0::Squeeze>(convolution, axis);
+    if (!params.empty()) {
+        // [B, OC, OL] -> ggml's [OL, OC, B, 1], i.e. OV [1, B, OC, OL].
+        result = std::make_shared<ov::op::v0::Unsqueeze>(result, i64_const({0}));
+    }
     return rename_outputs_with_suffix({result}, context.get_name());
 }
 
+// GGML_OP_UPSCALE. The target spatial size is a second operand (its values, or with "resize_like" its shape),
+// or the "upscale_sizes" attribute {H, W} when the operation has a fixed size.
 OutputVector translate_upscale(const NodeContext& context) {
-    num_inputs_check(context, 2, 2);
+    num_inputs_check(context, 1, 2);
     const int flags = context.get_attribute<int>("interpolation_mode", 1);
     FRONT_END_OP_CONVERSION_CHECK((flags & ~0x303) == 0 && (flags & 0xff) <= 2, "Unsupported interpolation mode");
     using Interpolate = ov::op::v4::Interpolate;
@@ -144,9 +174,15 @@ OutputVector translate_upscale(const NodeContext& context) {
     attrs.antialias = (flags & 0x200) != 0;
     attrs.pads_begin = attrs.pads_end = {0, 0, 0, 0};
     const std::vector<int> axes{2, 3};
-    auto sizes = context.get_attribute<bool>("resize_like", false)
-                     ? get_dimensions(context.get_input(1), axes)->output(0)
-                     : context.get_input(1);
+    ov::Output<ov::Node> sizes;
+    if (context.get_input_size() == 2) {
+        sizes = context.get_attribute<bool>("resize_like", false) ? get_dimensions(context.get_input(1), axes)->output(0)
+                                                                   : context.get_input(1);
+    } else {
+        const auto target = context.get_attribute<std::vector<int64_t>>("upscale_sizes");
+        FRONT_END_OP_CONVERSION_CHECK(target.size() == axes.size(), "UPSCALE requires upscale_sizes {H, W}");
+        sizes = ov::op::v0::Constant::create(ov::element::i64, {target.size()}, target);
+    }
     if ((flags & 0xff) == 1 && attrs.antialias) {
         return rename_outputs_with_suffix({antialiased_bilinear(context.get_input(0), sizes, (flags & 0x100) != 0)},
                                           context.get_name());
