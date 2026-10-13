@@ -64,7 +64,7 @@ std::unordered_map<std::string, CreatorFunction> get_supported_ops() {
         {"GGML_OP_DIV", op::translate_div},
         {"GGML_OP_DSV4_HC_POST", op::translate_dsv4_hc_post},
         {"GGML_OP_DSV4_HC_PRE", op::translate_dsv4_hc_pre},
-        {"GGML_OP_DUP", op::translate_cont},
+        {"GGML_OP_DUP", op::translate_dup},
         {"GGML_OP_FILL", op::translate_fill},
         {"GGML_OP_FLASH_ATTN_EXT", op::translate_flash_attn_ext},
         {"GGML_OP_GATED_DELTA_NET", op::translate_gated_delta_net},
