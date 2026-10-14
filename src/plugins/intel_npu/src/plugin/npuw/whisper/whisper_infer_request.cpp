@@ -51,6 +51,9 @@ void ov::npuw::WhisperInferRequest::infer_prefill(ov::SoPtr<ov::ITensor> input_i
                     " bytes) does not match the compiled prefill input (",
                     encoder_hidden_states->get_byte_size(),
                     " bytes).");
+    OPENVINO_ASSERT(input_ids->get_shape()[0] == 1,
+                    "Input ids must have shape [1, seq_len], got ",
+                    input_ids->get_shape());
 
     prepare_for_new_conversation();
 
@@ -178,6 +181,9 @@ void ov::npuw::WhisperInferRequest::infer_generate(ov::SoPtr<ov::ITensor> input_
                     ") exceeds the compiled kv-cache input (",
                     kv_input_ids->get_size(),
                     ").");
+    OPENVINO_ASSERT(input_ids->get_shape()[0] == 1,
+                    "Input ids must have shape [1, seq_len], got ",
+                    input_ids->get_shape());
     std::copy_n(input_ids->data<int64_t>(), input_ids->get_size(), kv_input_ids->data<int64_t>());
 
     auto kv_attn_mask = m_kvcache_request->get_tensor(m_kvcache_in_ports.at("attention_mask"));
@@ -231,6 +237,12 @@ void ov::npuw::WhisperInferRequest::infer() {
 
     auto input_ids = get_tensor(ov::npuw::util::find_port_by_name(inputs, m_input_ids_name).value());
     OPENVINO_ASSERT(ov::element::i64 == input_ids->get_element_type());
+    // Checked before the axis-1 indexing below so a rank-1 input_ids can't read out of bounds;
+    // the batch == 1 check follows the size checks in infer_prefill()/infer_generate().
+    OPENVINO_ASSERT(input_ids->get_shape().size() == 2,
+                    "Input ids must have shape [1, seq_len], got ",
+                    input_ids->get_shape(),
+                    ".");
 
     auto encoder_hidden_states = get_tensor(ov::npuw::util::find_port_by_name(inputs, "encoder_hidden_states").value());
     OPENVINO_ASSERT(ov::element::f32 == encoder_hidden_states->get_element_type());
