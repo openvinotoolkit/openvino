@@ -138,6 +138,12 @@ ov::Output<ov::Node> update_axis_range(const ov::Output<ov::Node>& data,
                                        const ov::Output<ov::Node>& length,
                                        int64_t axis,
                                        const std::function<ov::Output<ov::Node>(const ov::Output<ov::Node>&)>& update);
+// A stateless KV cache in the [1, ctx, n_heads_kv, head_size] layout (the decoder gives caches that qualify this
+// shape, one token per row), as opposed to [1, 1, ctx, n_heads_kv * head_size]. The stateful path uses it too.
+inline bool is_kvcache_4d_shape(const ov::PartialShape& shape) {
+    return shape.rank().is_static() && shape.rank().get_length() == 4 && shape[1].is_dynamic() &&
+           shape[2].is_static() && shape[3].is_static();
+}
 
 namespace op {
 template <typename T>
