@@ -7,11 +7,13 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstring>
 #include <deque>
 #include <limits>
 #include <memory>
 #include <string>
 #include <tuple>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 #include <type_traits>
@@ -1038,6 +1040,46 @@ void TransformationsPipeline::apply_activation_scaling_transformations(const std
 void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
     OV_ITT_SCOPED_TASK(itt::domains::intel_gpu_plugin, "TransformationsPipeline::apply");
     using const_node_ptr = const std::shared_ptr<const ov::Node>;
+
+    // OTD: Stamp a plain "otd_bin_offset" rt_info entry on each constant that has
+    // WeightlessCacheAttribute. Unlike WCA (is_copyable()=false), plain ov::Any values
+    // are automatically propagated by copy_runtime_info through all transformations.
+    // This allows moe.cpp to find bin offsets even when WCA is lost.
+    const bool otd_enabled = config.get_offload_ratio() > 0 && config.get_offload_ratio() <= 100;
+    std::unordered_map<size_t, std::pair<std::shared_ptr<ov::op::v0::Constant>, ov::WeightlessCacheAttribute>> original_constants;
+    if (otd_enabled) {
+        // First stamp WCA on constants with mmap descriptors but no WCA yet
+        for (const auto& op : func->get_ops()) {
+            auto const_node = ov::as_type_ptr<ov::op::v0::Constant>(op);
+            if (!const_node)
+                continue;
+            if (const_node->get_rt_info().count(ov::WeightlessCacheAttribute::get_type_info_static()) != 0u)
+                continue;
+            auto source_buf = ov::weight_sharing::Extension::get_constant_source_buffer(*const_node);
+            if (source_buf) {
+                size_t bin_offset = ov::weight_sharing::Extension::get_constant_id(*const_node);
+                size_t byte_size = const_node->get_byte_size();
+                auto dtype = const_node->get_element_type();
+                const_node->get_rt_info()[ov::WeightlessCacheAttribute::get_type_info_static()] =
+                    ov::WeightlessCacheAttribute(byte_size, bin_offset, dtype);
+            }
+        }
+
+        // Stamp "otd_bin_offset" as a plain int64_t on every constant with WCA.
+        // Plain ov::Any entries survive copy_runtime_info automatically.
+        for (const auto& op : func->get_ops()) {
+            auto const_node = ov::as_type_ptr<ov::op::v0::Constant>(op);
+            if (!const_node)
+                continue;
+            const auto& rt = const_node->get_rt_info();
+            auto it = rt.find(ov::WeightlessCacheAttribute::get_type_info_static());
+            if (it != rt.end()) {
+                const auto& wca = it->second.as<ov::WeightlessCacheAttribute>();
+                original_constants.emplace(wca.bin_offset, std::make_pair(const_node, wca));
+                const_node->get_rt_info()["otd_bin_offset"] = static_cast<int64_t>(wca.bin_offset);
+            }
+        }
+    }
 
     const auto& defaultPrecisions = ov::pass::low_precision::precision_set::get_int8_support();
     const ov::element::TypeVector supported_woq_types =
@@ -2241,5 +2283,29 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         }
     }
 #endif
+
+    if (otd_enabled) {
+        const auto& weightless_attr = ov::WeightlessCacheAttribute::get_type_info_static();
+        for (const auto& op : func->get_ops()) {
+            auto constant = ov::as_type_ptr<ov::op::v0::Constant>(op);
+            if (!constant || constant->get_rt_info().count(weightless_attr) != 0u)
+                continue;
+            const auto offset_it = constant->get_rt_info().find("otd_bin_offset");
+            if (offset_it == constant->get_rt_info().end())
+                continue;
+            const auto offset = static_cast<size_t>(offset_it->second.as<int64_t>());
+            const auto original_it = original_constants.find(offset);
+            if (original_it == original_constants.end())
+                continue;
+            const auto& original = original_it->second.first;
+            if (constant->get_element_type() != original->get_element_type() ||
+                constant->get_byte_size() != original->get_byte_size() ||
+                (constant->get_byte_size() != 0 &&
+                 std::memcmp(constant->get_data_ptr(), original->get_data_ptr(), constant->get_byte_size()) != 0)) {
+                continue;
+            }
+            constant->get_rt_info()[weightless_attr] = original_it->second.second;
+        }
+    }
 }
 }  // namespace ov::intel_gpu
