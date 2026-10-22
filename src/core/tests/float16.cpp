@@ -7,7 +7,10 @@
 #include <gtest/gtest.h>
 
 #include <climits>
+#include <cstdint>
+#include <cstring>
 #include <random>
+#include <tuple>
 
 #include "common_test_utils/float_util.hpp"
 #include "openvino/core/type/float_util.hpp"
@@ -119,4 +122,43 @@ TEST(float16, size) {
     const float16 f16{10.12f};
     EXPECT_EQ(sizeof(f16), 2);
 }
+
+// Convert an IEEE-754 binary32 (float) bit pattern to the raw 16-bit ov::float16 representation.
+static uint16_t float16_bits_from_float32_bits(uint32_t bitpattern) {
+    float f;
+    std::memcpy(&f, &bitpattern, sizeof(float));
+    return static_cast<float16>(f).to_bits();
+}
+
+class Float16SubnormalRoundingTest : public ::testing::TestWithParam<std::tuple<uint32_t, uint16_t>> {};
+
+TEST_P(Float16SubnormalRoundingTest, converts_bitpattern) {
+    const auto [input, expected] = GetParam();
+    EXPECT_EQ(float16_bits_from_float32_bits(input), expected) << std::hex << input;
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    Float16SubnormalRounding,
+    Float16SubnormalRoundingTest,
+    ::testing::Values(std::tuple<uint32_t, uint16_t>{0x337FFFFF, 0x0001},
+                      // Immediately below the midpoint between 0x0001 and 0x0002.
+                      std::tuple<uint32_t, uint16_t>{0x33BFFFFF, 0x0001},
+                      std::tuple<uint32_t, uint16_t>{0x33C00000, 0x0002},
+                      std::tuple<uint32_t, uint16_t>{0x377FFFFF, 0x0100},
+                      std::tuple<uint32_t, uint16_t>{0xB37FFFFF, 0x8001},
+                      // Immediately below the negative midpoint between 0x8001 and 0x8002.
+                      std::tuple<uint32_t, uint16_t>{0xB3BFFFFF, 0x8001},
+                      std::tuple<uint32_t, uint16_t>{0xB3C00000, 0x8002},
+                      std::tuple<uint32_t, uint16_t>{0xB77FFFFF, 0x8100},
+                      std::tuple<uint32_t, uint16_t>{0x00000000, 0x0000},
+                      std::tuple<uint32_t, uint16_t>{0x80000000, 0x8000},
+                      std::tuple<uint32_t, uint16_t>{0x00800000, 0x0000},
+                      std::tuple<uint32_t, uint16_t>{0x00400000, 0x0000},
+                      std::tuple<uint32_t, uint16_t>{0x007FFFFF, 0x0000},
+                      std::tuple<uint32_t, uint16_t>{0x00010000, 0x0000},
+                      std::tuple<uint32_t, uint16_t>{0x33800000, 0x0001},
+                      std::tuple<uint32_t, uint16_t>{0x387FC000, 0x03FF},
+                      std::tuple<uint32_t, uint16_t>{0x387FE000, 0x0400},
+                      std::tuple<uint32_t, uint16_t>{0x387FFFFF, 0x0400},
+                      std::tuple<uint32_t, uint16_t>{0x38800000, 0x0400}));
 }  // namespace ov::test
