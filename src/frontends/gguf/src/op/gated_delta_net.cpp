@@ -135,11 +135,14 @@ static Output<Node> gdn_replay_state(const NodeContext& context, const Output<No
 // ov::op::internal::GatedDeltaNet for the device's fused kernel; a model using it is not
 // IR-serializable (see docs/runtime.md). The fused op only supports scalar gating, so the
 // per-key-dimension gating case (kda) uses the serializable Loop reference path below.
+// Optional operand 6 is the number of valid tokens in a padded static chunk; padded tokens must not
+// update the recurrent state.
 OutputVector translate_gated_delta_net(const NodeContext& context) {
     num_inputs_check(context, 6, 10);
     const bool replay = context.get_input_size() == 10;
-    FRONT_END_OP_CONVERSION_CHECK(replay || context.get_input_size() == 6,
-                                  "GATED_DELTA_NET takes 6 inputs, or 10 with the pending-token replay");
+    FRONT_END_OP_CONVERSION_CHECK(context.get_input_size() == 6 || context.get_input_size() == 7 || replay,
+                                  "GATED_DELTA_NET takes 6 inputs, 7 with the valid-token count of a padded chunk, "
+                                  "or 10 with the pending-token replay");
 
     auto v_shape = context.get_input(2).get_partial_shape();  // [B, T, H_v, S_v]
     auto q_shape = context.get_input(0).get_partial_shape();  // [B, T, H_k, S_k]
@@ -233,7 +236,7 @@ OutputVector translate_gated_delta_net(const NodeContext& context) {
     g = std::make_shared<ov::op::v0::Squeeze>(g, sq_axis_3);
     beta = std::make_shared<ov::op::v0::Squeeze>(beta, sq_axis_3);
 
-    if (context.has_input("chunk_valid_len")) {
+    if (context.get_input_size() == 7) {
         const auto& g_shape = g.get_partial_shape();
         FRONT_END_OP_CONVERSION_CHECK(
             g_shape.rank().is_static() && g_shape.rank().get_length() == 3 && g_shape[1].is_static(),
@@ -243,7 +246,7 @@ OutputVector translate_gated_delta_net(const NodeContext& context) {
         std::iota(positions.begin(), positions.end(), 0);
         auto valid = std::make_shared<ov::op::v1::Less>(
             ov::op::v0::Constant::create(ov::element::i64, {static_cast<size_t>(n_tokens)}, positions),
-            context.get_input("chunk_valid_len"));
+            context.get_input(6));
         auto mask = std::make_shared<ov::op::v0::Unsqueeze>(
             std::make_shared<ov::op::v0::Convert>(valid, g.get_element_type()),
             ov::op::v0::Constant::create(ov::element::i64, {2}, std::vector<int64_t>{0, 2}));
@@ -342,7 +345,7 @@ static std::pair<Output<Node>, Output<Node>> gdn_scan(const NodeContext& context
         k = under_sqrt ? make_l2_norm_eps_under_sqrt(k, eps) : make_l2_norm(k, eps);
     }
 
-    if (mask_chunk && context.has_input("chunk_valid_len")) {
+    if (mask_chunk && context.get_input_size() == 7) {
         FRONT_END_OP_CONVERSION_CHECK(v_shape[1].is_static(),
                                       "GATED_DELTA_NET pad masking requires a static token dimension");
         const int64_t T = v_shape[1].get_length();
@@ -350,7 +353,7 @@ static std::pair<Output<Node>, Output<Node>> gdn_scan(const NodeContext& context
         std::iota(positions.begin(), positions.end(), 0);
         auto valid = std::make_shared<ov::op::v1::Less>(
             ov::op::v0::Constant::create(ov::element::i64, {static_cast<size_t>(T)}, positions),
-            context.get_input("chunk_valid_len"));
+            context.get_input(6));
         auto mask = std::make_shared<ov::op::v1::Reshape>(
             std::make_shared<ov::op::v0::Convert>(valid, g.get_element_type()),
             ov::op::v0::Constant::create(ov::element::i64, {4}, std::vector<int64_t>{1, T, 1, 1}),
