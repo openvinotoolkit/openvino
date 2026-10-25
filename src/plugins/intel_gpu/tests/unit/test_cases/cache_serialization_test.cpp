@@ -369,6 +369,46 @@ TEST(cache_serialization, load_weights_rejects_data_size_exceeding_layout) {
     ASSERT_THROW(data_prim.load_weights(ib, /*weights_memory=*/nullptr, /*model_tensor_base=*/nullptr), ov::AssertFailure);
 }
 
+TEST(cache_serialization, rope_cos_sin_ndims_contract_and_round_trip) {
+    static_assert(ov::intel_gpu::CompiledModel::runtime_requirements_version >= 4u);
+    auto& engine = get_test_engine();
+
+    RoPE::Config cfg{};
+    cfg.head_cnt = 4;
+    cfg.head_size = 64;
+    cfg.rotary_ndims = 64;
+    cfg.cos_sin_ndims = 32;
+    cfg.support_3d_rope = false;
+
+    const std::vector<input_info> inputs = {input_info("x"), input_info("cos"), input_info("sin")};
+    cldnn::rope original("rope_0", inputs, cfg, 0, false, 0.0f);
+
+    RoPE::Config diff_cos_sin = cfg;
+    diff_cos_sin.cos_sin_ndims = 16;
+    cldnn::rope other_cos_sin("rope_0", inputs, diff_cos_sin, 0, false, 0.0f);
+    EXPECT_NE(original, other_cos_sin);
+    EXPECT_NE(original.hash(), other_cos_sin.hash());
+
+    membuf mem_buf;
+    {
+        std::ostream out_mem(&mem_buf);
+        BinaryOutputBuffer ob(out_mem);
+        original.save(ob);
+    }
+
+    cldnn::rope loaded;
+    {
+        std::istream in_mem(&mem_buf);
+        BinaryInputBuffer ib(in_mem, engine);
+        loaded.load(ib);
+    }
+
+    EXPECT_EQ(loaded.config.cos_sin_ndims, 32u);
+    EXPECT_EQ(loaded.config.rotary_ndims, 64u);
+    EXPECT_EQ(loaded, original);
+    EXPECT_EQ(loaded.hash(), original.hash());
+}
+
 TEST(cache_serialization, otd_partial_allocation_uses_weightless_metadata) {
     auto& engine = get_test_engine();
     const layout full_layout({4, 1, 1, 16}, data_types::u8, format::bfyx);
@@ -420,42 +460,18 @@ TEST(cache_serialization, otd_partial_allocation_uses_weightless_metadata) {
     EXPECT_EQ(loaded_data.mem->get_mem_tracker()->size(), resident_memory->size());
 }
 
-TEST(cache_serialization, rope_cos_sin_ndims_contract_and_round_trip) {
-    static_assert(ov::intel_gpu::CompiledModel::runtime_requirements_version >= 4u);
+TEST(cache_serialization, otd_partial_allocation_without_backing_source_is_rejected) {
     auto& engine = get_test_engine();
+    const layout full_layout({4, 1, 1, 16}, data_types::u8, format::bfyx);
+    const layout resident_layout({1, 1, 1, 16}, data_types::u8, format::bfyx);
+    auto resident_memory = engine.allocate_memory(resident_layout, true);
+    auto partial_memory = engine.reinterpret_buffer(*resident_memory, full_layout);
 
-    RoPE::Config cfg{};
-    cfg.head_cnt = 4;
-    cfg.head_size = 64;
-    cfg.rotary_ndims = 64;
-    cfg.cos_sin_ndims = 32;
-    cfg.support_3d_rope = false;
-
-    const std::vector<input_info> inputs = {input_info("x"), input_info("cos"), input_info("sin")};
-    cldnn::rope original("rope_0", inputs, cfg, 0, false, 0.0f);
-
-    RoPE::Config diff_cos_sin = cfg;
-    diff_cos_sin.cos_sin_ndims = 16;
-    cldnn::rope other_cos_sin("rope_0", inputs, diff_cos_sin, 0, false, 0.0f);
-    EXPECT_NE(original, other_cos_sin);
-    EXPECT_NE(original.hash(), other_cos_sin.hash());
-
+    data partial_data("partial_no_backing_source", partial_memory, true, 1);
     membuf mem_buf;
-    {
-        std::ostream out_mem(&mem_buf);
-        BinaryOutputBuffer ob(out_mem);
-        original.save(ob);
-    }
+    std::ostream out_mem(&mem_buf);
+    BinaryOutputBuffer ob(out_mem);
+    ob.set_stream(get_test_stream_ptr().get());
 
-    cldnn::rope loaded;
-    {
-        std::istream in_mem(&mem_buf);
-        BinaryInputBuffer ib(in_mem, engine);
-        loaded.load(ib);
-    }
-
-    EXPECT_EQ(loaded.config.cos_sin_ndims, 32u);
-    EXPECT_EQ(loaded.config.rotary_ndims, 64u);
-    EXPECT_EQ(loaded, original);
-    EXPECT_EQ(loaded.hash(), original.hash());
+    EXPECT_THROW(partial_data.save(ob), ov::AssertFailure);
 }
