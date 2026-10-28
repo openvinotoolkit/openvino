@@ -141,6 +141,17 @@ struct DeconvolutionImplementationManager : public ImplementationManager {
         if (!deconv_node.get_fused_primitives().empty()) {
             return false;
         }
+
+        // Temporary workaround until oneDNN is fixed: cuDNN deconvolution requires src, weights and dst
+        // to share one floating point type (f32, f16 or bf16). Every other combination (int8, or a u8/i8
+        // dst) falls back to the generic SYCL reference kernel (sycl:ref), whose convolution kernels read
+        // an uninitialized logical_index[ndims..4] for 1D/2D problems. A nonzero leftover value there zeroes
+        // the output element depending on what ran on the GPU before (fusings_gpu/deconv_bias.basic/6 and /9
+        // fail only after fusings_gpu/deconv_actv). Keep oneDNN deconvolution to the cuDNN cases.
+        if (!(in_dt == wei_dt && wei_dt == out_dt &&
+              one_of(in_dt, {data_types::f32, data_types::f16, data_types::bf16}))) {
+            return false;
+        }
 #endif
 
         return is_supported_post_ops(deconv_node);
