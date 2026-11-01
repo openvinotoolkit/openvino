@@ -146,13 +146,7 @@ struct sdpa_gpu_test : public ::testing::TestWithParam<sdpa_test_params> {
 
         if (use_optimized_sdpa) {
             if (!is_caching_test) {
-                if (engine.get_device_info().supports_immad) {
-                    config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{
-                        {"sdpa", {format::type::bfyx, "sdpa_micro"}} }));
-                } else {
-                    config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{
-                        {"sdpa", {format::type::bfyx, "sdpa_opt"}} }));
-                }
+                config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{{"sdpa", {format::type::bfyx, "sdpa_opt"}}}));
             }
         } else {
             config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{
@@ -498,7 +492,7 @@ TEST(sdpa_gpu_causal_mask, decode_32q_8kv_1024seq) {
 // Attention sink on the multi-token sdpa_opt kernel, with and without FlashAttention-v2 online softmax,
 // against a host reference. Sink logits dominate the softmax denominator, so a missing renormalization
 // shows up as an output scale error that is checked element-wise (cosine similarity is scale-invariant).
-// The scalar mask keeps micro SDPA out, so the regular multi-token sdpa_opt kernel is exercised.
+// The scalar mask kept the removed sdpa_micro out, so the regular multi-token sdpa_opt kernel is exercised.
 // A few query rows over several key partitions must not take the partitioned single-token kernel, which adds the sink
 // once per partition.
 struct sdpa_gpu_sink_test : public ::testing::TestWithParam<std::tuple<bool, int, int>> {
@@ -1006,16 +1000,11 @@ public:
 
 TEST_P(sdpa_micro_prefetch_k_test, multi_tile_k_runs_micro_sdpa) {
     auto& engine = get_test_engine();
-    const auto& device_info = engine.get_device_info();
     const auto p = GetParam();
 
-    if (!device_info.supports_immad)
-        GTEST_SKIP() << "sdpa_micro requires a device with systolic (immad) support";
-    if (device_info.arch < cldnn::gpu_arch::xe_hpc)
-        GTEST_SKIP() << "PREFETCH_K0/PREFETCH_K are only emitted for arch >= xe_hpc; this device "
-                        "runs sdpa_micro without the prefetch under test"; 
-    if (device_info.arch == cldnn::gpu_arch::xe3p && p.head_size <= 64)
-        GTEST_SKIP() << "micro SDPA is disabled on xe3p for head_size <= 64";
+    // Written for sdpa_micro's PREFETCH_K0/PREFETCH_K (removed with it); kept as multi-K-tile coverage of the DPAS kernel.
+    if (tests::expected_dpas_backend(engine, false) != tests::dpas_backend::ocl)
+        GTEST_SKIP() << "no DPAS SDPA kernel (sdpa_ocl) on this device";
 
     const ov::Shape q_shape{1, static_cast<size_t>(p.num_heads), static_cast<size_t>(p.seq_len_q),
                             static_cast<size_t>(p.head_size)};
@@ -1064,9 +1053,8 @@ TEST_P(sdpa_micro_prefetch_k_test, multi_tile_k_runs_micro_sdpa) {
         ExecutionConfig config = get_test_default_config(engine);
         config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
         // Advisory only: kernel_name is read by the legacy impls/ocl selector, not by ocl_v2.
-        // The assertion below is what guarantees micro SDPA ran.
-        config.set_property(ov::intel_gpu::force_implementations(
-            ov::intel_gpu::ImplForcingMap{{"sdpa", {format::type::bfyx, "sdpa_micro"}}}));
+        // The assertion below is what guarantees the DPAS kernel ran.
+        config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{{"sdpa", {format::type::bfyx, "sdpa_opt"}}}));
 
         auto network = get_network(engine, topology, config, get_test_stream_ptr(), false);
         network->set_input_data("q", q_mem);
@@ -1090,9 +1078,8 @@ TEST_P(sdpa_micro_prefetch_k_test, multi_tile_k_runs_micro_sdpa) {
     auto [network, output] = run_network();
     const auto sdpa_info = selected_sdpa_kernel(network);
     ASSERT_FALSE(sdpa_info.empty()) << "no scaled_dot_product_attention node in the built program";
-    ASSERT_TRUE(sdpa_info.find("sdpa_micro") != std::string::npos || sdpa_info.find("sdpa_ocl") != std::string::npos)
-        << "Neither sdpa_micro nor sdpa_ocl was selected; the multi-K-tile prefetch path was not exercised. Node "
-           "description was:\n"
+    ASSERT_TRUE(sdpa_info.find("sdpa_ocl") != std::string::npos)
+        << "sdpa_ocl was not selected; the multi-K-tile path was not exercised. Node description was:\n"
         << sdpa_info;
 
     // No non-micro reference exists to compare against, and a prefetch cannot change results
@@ -1635,8 +1622,8 @@ TEST(sdpa_gpu_micro, transposed_v_matches_non_transposed_v) {
     constexpr int head_size = 64;
 
     auto& engine = get_test_engine();
-    if (!engine.get_device_info().supports_immad)
-        GTEST_SKIP() << "SDPA micro requires IMMAD support";
+    if (tests::expected_dpas_backend(engine, false, ov::intel_gpu::ocl::PLAIN_F16_STATIC | ov::intel_gpu::ocl::PLAIN_EXT) != tests::dpas_backend::ocl)
+        GTEST_SKIP() << "no DPAS SDPA kernel (sdpa_ocl) on this device";
 
     tests::random_generator rg;
     rg.set_seed(GET_SUITE_NAME);
@@ -1692,8 +1679,7 @@ TEST(sdpa_gpu_micro, transposed_v_matches_non_transposed_v) {
 
         ExecutionConfig config = get_test_default_config(engine);
         config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
-        config.set_property(ov::intel_gpu::force_implementations(
-            ov::intel_gpu::ImplForcingMap{{"sdpa", {format::type::bfyx, "sdpa_micro"}}}));
+        config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{{"sdpa", {format::type::bfyx, "sdpa_opt"}}}));
 
         auto network = get_network(engine, topo, config, get_test_stream_ptr(), false);
 
@@ -1704,8 +1690,7 @@ TEST(sdpa_gpu_micro, transposed_v_matches_non_transposed_v) {
                 break;
             }
         }
-        EXPECT_NE(sdpa_info.find("sdpa_micro"), std::string::npos)
-            << "sdpa_micro was not selected; node description was:\n" << sdpa_info;
+        EXPECT_NE(sdpa_info.find("sdpa_ocl"), std::string::npos) << "sdpa_ocl was not selected; node description was:\n" << sdpa_info;
 
         network->set_input_data("q", q_mem);
         network->set_input_data("k", k_mem);
@@ -1735,8 +1720,8 @@ TEST(sdpa_gpu_micro, transposed_v_matches_non_transposed_v_multi_tile) {
     constexpr int head_size = 64;
 
     auto& engine = get_test_engine();
-    if (!engine.get_device_info().supports_immad)
-        GTEST_SKIP() << "SDPA micro requires IMMAD support";
+    if (tests::expected_dpas_backend(engine, false, ov::intel_gpu::ocl::PLAIN_F16_STATIC | ov::intel_gpu::ocl::PLAIN_EXT) != tests::dpas_backend::ocl)
+        GTEST_SKIP() << "no DPAS SDPA kernel (sdpa_ocl) on this device";
 
     tests::random_generator rg;
     rg.set_seed(GET_SUITE_NAME);
@@ -1792,8 +1777,7 @@ TEST(sdpa_gpu_micro, transposed_v_matches_non_transposed_v_multi_tile) {
 
         ExecutionConfig config = get_test_default_config(engine);
         config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
-        config.set_property(ov::intel_gpu::force_implementations(
-            ov::intel_gpu::ImplForcingMap{{"sdpa", {format::type::bfyx, "sdpa_micro"}}}));
+        config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{{"sdpa", {format::type::bfyx, "sdpa_opt"}}}));
 
         auto network = get_network(engine, topo, config, get_test_stream_ptr(), false);
 
@@ -1804,8 +1788,7 @@ TEST(sdpa_gpu_micro, transposed_v_matches_non_transposed_v_multi_tile) {
                 break;
             }
         }
-        EXPECT_NE(sdpa_info.find("sdpa_micro"), std::string::npos)
-            << "sdpa_micro was not selected; node description was:\n" << sdpa_info;
+        EXPECT_NE(sdpa_info.find("sdpa_ocl"), std::string::npos) << "sdpa_ocl was not selected; node description was:\n" << sdpa_info;
 
         network->set_input_data("q", q_mem);
         network->set_input_data("k", k_mem);
@@ -1836,8 +1819,8 @@ TEST_P(sdpa_micro_key_broadcast_mask_test, matches_reference) {
     constexpr size_t head_size = 128;
 
     auto& engine = get_test_engine();
-    if (!engine.get_device_info().supports_immad)
-        GTEST_SKIP() << "SDPA micro requires IMMAD support";
+    if (tests::expected_dpas_backend(engine, false, ov::intel_gpu::ocl::PLAIN_F16_STATIC | ov::intel_gpu::ocl::PLAIN_EXT) != tests::dpas_backend::ocl)
+        GTEST_SKIP() << "no DPAS SDPA kernel (sdpa_ocl) on this device";
 
     const ov::Shape q_shape{1, heads, seq_q, head_size};
     const ov::Shape kv_shape{1, heads, seq_kv, head_size};
@@ -1875,8 +1858,7 @@ TEST_P(sdpa_micro_key_broadcast_mask_test, matches_reference) {
 
     ExecutionConfig config = get_test_default_config(engine);
     config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
-    config.set_property(ov::intel_gpu::force_implementations(
-        ov::intel_gpu::ImplForcingMap{{"sdpa", {format::type::bfyx, "sdpa_micro"}}}));
+    config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{{"sdpa", {format::type::bfyx, "sdpa_opt"}}}));
     auto network = get_network(engine, topo, config, get_test_stream_ptr(), false);
 
     std::string sdpa_info;
@@ -1886,8 +1868,7 @@ TEST_P(sdpa_micro_key_broadcast_mask_test, matches_reference) {
             break;
         }
     }
-    ASSERT_NE(sdpa_info.find("sdpa_micro"), std::string::npos)
-        << "sdpa_micro was not selected; node description was:\n" << sdpa_info;
+    ASSERT_NE(sdpa_info.find("sdpa_ocl"), std::string::npos) << "sdpa_ocl was not selected; node description was:\n" << sdpa_info;
 
     auto q_mem = engine.allocate_memory(q_layout);
     auto k_mem = engine.allocate_memory(kv_layout);
@@ -2323,7 +2304,7 @@ static void run_compressed_kv_sdpa_test(const sdpa_test_params& params,
     if (granularity == kv_quant_granularity::per_channel) {
         const auto& device_info = engine.get_device_info();
         if (!device_info.supports_immad || device_info.arch < gpu_arch::xe_hpg) {
-            GTEST_SKIP() << "Per-channel compressed KV is supported by micro SDPA only";
+            GTEST_SKIP() << "Per-channel compressed KV was supported by the removed sdpa_micro only";
         }
     }
 
@@ -2539,9 +2520,14 @@ struct sdpa_gpu_compressed_kv_test_base : public ::testing::TestWithParam<sdpa_t
     }
 };
 
+// Per-channel compressed KV: only the removed sdpa_micro read per-channel scales (sdpa_ocl, sdpa_opt and sdpa_ref read one
+// scale per token), so SDPAOpt::validate_impl() refuses it and the GPU pipeline no longer fuses it into SDPA
+// (GroupQueryAttentionDecomposition fuse_compressed_kv = false). Kept disabled as the reproducer for a per-channel reader
+// (on B70 at the last micro build: wrong output or a GPU fault on sdpa_ocl / sdpa_opt). Run with
+// --gtest_also_run_disabled_tests.
 struct sdpa_gpu_compressed_kv_per_channel_test : public sdpa_gpu_compressed_kv_test_base {};
 
-TEST_P(sdpa_gpu_compressed_kv_per_channel_test, compare_with_gpu_dequantized_reference) {
+TEST_P(sdpa_gpu_compressed_kv_per_channel_test, DISABLED_compare_with_gpu_dequantized_reference) {
     run_compressed_kv_sdpa_test<ov::float16>(GetParam(), kv_quant_granularity::per_channel);
 }
 
@@ -2569,10 +2555,11 @@ TEST_P(sdpa_gpu_compressed_kv_bf16_int8_zp_test, compare_with_gpu_dequantized_re
     run_compressed_kv_sdpa_test<ov::bfloat16>(GetParam(), kv_quant_granularity::per_token, /*gqa_decomp=*/false, ov::element::i8);
 }
 
-// Verify the INT4 and INT8 cache encodings produced by the GQA decomposition.
+// Verify the INT4 and INT8 cache encodings produced by the GQA decomposition. Per-channel, so disabled like
+// sdpa_gpu_compressed_kv_per_channel_test above.
 struct sdpa_gpu_gqa_decomp_test : public sdpa_gpu_compressed_kv_test_base {};
 
-TEST_P(sdpa_gpu_gqa_decomp_test, compare_with_gpu_dequantized_reference) {
+TEST_P(sdpa_gpu_gqa_decomp_test, DISABLED_compare_with_gpu_dequantized_reference) {
     run_compressed_kv_sdpa_test<ov::float16>(GetParam(), kv_quant_granularity::per_channel, /*gqa_decomp=*/true);
 }
 
@@ -2674,11 +2661,9 @@ TEST(sdpa_gpu_micro, broadcast_mask_multi_tile_k) {
     constexpr size_t head_size = 128;
 
     auto& engine = get_test_engine();
-    const auto& device_info = engine.get_device_info();
-    if (!device_info.supports_immad)
-        GTEST_SKIP() << "SDPA micro requires IMMAD support";
-    if (device_info.arch < cldnn::gpu_arch::xe_hpc)
-        GTEST_SKIP() << "PREFETCH_MASK is only emitted for arch >= xe_hpc";
+    // Written for sdpa_micro's PREFETCH_MASK (removed with it); kept as a broadcast-mask check of the DPAS kernel.
+    if (tests::expected_dpas_backend(engine, false, ov::intel_gpu::ocl::PLAIN_F16_STATIC | ov::intel_gpu::ocl::PLAIN_EXT) != tests::dpas_backend::ocl)
+        GTEST_SKIP() << "no DPAS SDPA kernel (sdpa_ocl) on this device";
 
     const layout qkv_layout({1, heads, seq_len, head_size}, data_types::f16, format::bfyx);
     const layout mask_layout({1, 1, 1, seq_len}, data_types::f16, format::bfyx);
@@ -2701,8 +2686,7 @@ TEST(sdpa_gpu_micro, broadcast_mask_multi_tile_k) {
 
     ExecutionConfig config = get_test_default_config(engine);
     config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
-    config.set_property(ov::intel_gpu::force_implementations(
-        ov::intel_gpu::ImplForcingMap{{"sdpa", {format::type::bfyx, "sdpa_micro"}}}));
+    config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{{"sdpa", {format::type::bfyx, "sdpa_opt"}}}));
     auto network = get_network(engine, topo, config, get_test_stream_ptr(), false);
 
     std::string sdpa_info;
@@ -2712,8 +2696,7 @@ TEST(sdpa_gpu_micro, broadcast_mask_multi_tile_k) {
             break;
         }
     }
-    ASSERT_NE(sdpa_info.find("sdpa_micro"), std::string::npos)
-        << "sdpa_micro was not selected; node description was:\n" << sdpa_info;
+    ASSERT_NE(sdpa_info.find("sdpa_ocl"), std::string::npos) << "sdpa_ocl was not selected; node description was:\n" << sdpa_info;
 
     // The second half of the keys is masked out and has V = -1, so the exact output is 1 everywhere.
     const size_t qkv_count = heads * seq_len * head_size;
@@ -2750,8 +2733,7 @@ TEST(sdpa_gpu_micro, broadcast_mask_multi_tile_k) {
     }
 }
 
-// Which DPAS kernel plain SDPA dispatches: sdpa_ocl on Xe2+ XMX, sdpa_micro on the other XMX parts (as upstream),
-// the opt kernels elsewhere -- one choice per device, with no fallback from one DPAS kernel to the other. Dispatch
+// Which kernel plain SDPA dispatches: sdpa_ocl on its lane (Xe2+ XMX), the opt kernels elsewhere. Dispatch
 // only: this harness's "sdpa_ref" network also runs SDPAOptImpl (force_implementations keeps only the impl type), so
 // accuracy is left to the functional ScaledAttn tests. Static shapes; the second test rebuilds the impl through
 // program save/load (default ctor plus the saved stage order), so the dispatch must not depend on state only the
@@ -2761,22 +2743,15 @@ public:
     void check_dispatch(bool is_caching_test) {
         auto p = GetParam();
         auto& engine = get_test_engine();
-        const auto& info = engine.get_device_info();
         const bool prefill = p.sequence_length_q > 1;
         const bool unaligned = p.head_size % 16 != 0;
-        const bool is_ARL_H = info.gfx_ver.major == 12 && info.gfx_ver.minor == 74;
         // This harness always feeds a mask input, which is PLAIN_EXT on xe_hpg (SDPAOclGenerator::hpg_tier_required()).
-        const auto backend = tests::expected_dpas_backend(engine, false, static_cast<size_t>(p.head_size),
-                                                          ov::intel_gpu::ocl::PLAIN_F16_STATIC | ov::intel_gpu::ocl::PLAIN_EXT);
+        const auto backend = tests::expected_dpas_backend(engine, false, ov::intel_gpu::ocl::PLAIN_F16_STATIC | ov::intel_gpu::ocl::PLAIN_EXT);
         std::string expected;
         switch (backend) {
         case tests::dpas_backend::ocl:
             // The sdpa_ocl single-token kernel also takes unaligned heads.
             expected = prefill ? "sdpa_ocl_prefill" : "sdpa_ocl_mixed";
-            break;
-        case tests::dpas_backend::micro:
-            // sdpa_micro single-token does not take unaligned heads, and ARL-H keeps the opt one for static decode.
-            expected = prefill ? "sdpa_micro__prefill" : unaligned ? "sdpa_opt__multi_reg" : is_ARL_H ? "sdpa_opt__single_reg" : "sdpa_micro__generate";
             break;
         case tests::dpas_backend::none:
             expected = (prefill || unaligned) ? "sdpa_opt__multi_reg" : "sdpa_opt__single_reg";
@@ -2810,9 +2785,6 @@ public:
         EXPECT_NE(entries.find(expected), std::string::npos) << "expected " << expected << ", dispatched: " << entries;
         if (backend != tests::dpas_backend::ocl) {
             EXPECT_EQ(entries.find("sdpa_ocl"), std::string::npos) << "dispatched: " << entries;
-        }
-        if (backend != tests::dpas_backend::micro) {
-            EXPECT_EQ(entries.find("sdpa_micro"), std::string::npos) << "dispatched: " << entries;
         }
 
         cldnn::mem_lock<ov::float16, mem_lock_type::read> out_data(output, get_test_stream());
@@ -2875,7 +2847,7 @@ struct sdpa_hpg_sharp_test : public ::testing::TestWithParam<sdpa_hpg_sharp_para
 TEST_P(sdpa_hpg_sharp_test, f16_static_prefill) {
     const auto p = GetParam();
     auto& engine = get_test_engine();
-    if (tests::expected_dpas_backend(engine, false, static_cast<size_t>(p.head_size)) != tests::dpas_backend::ocl)
+    if (tests::expected_dpas_backend(engine, false) != tests::dpas_backend::ocl)
         GTEST_SKIP() << "sdpa_ocl does not serve plain f16 static SDPA on this device (xe_hpg needs TEST_USE_SDPA_OCL_HPG=1 and TEST_USE_SDPA_OCL not 0)";
 
     const int d = p.head_size;
@@ -3058,8 +3030,7 @@ TEST_P(sdpa_hpg_ext_test, plain_sdpa) {
     using T = sdpa_hpg_sharp_test;
     const auto p = GetParam();
     auto& engine = get_test_engine();
-    if (tests::expected_dpas_backend(engine, false, static_cast<size_t>(p.head_size),
-                                     ov::intel_gpu::ocl::PLAIN_F16_STATIC | ov::intel_gpu::ocl::PLAIN_EXT) != tests::dpas_backend::ocl)
+    if (tests::expected_dpas_backend(engine, false, ov::intel_gpu::ocl::PLAIN_F16_STATIC | ov::intel_gpu::ocl::PLAIN_EXT) != tests::dpas_backend::ocl)
         GTEST_SKIP() << "sdpa_ocl does not serve plain SDPA on this device (xe_hpg needs TEST_USE_SDPA_OCL_HPG=1 and TEST_USE_SDPA_OCL not 0)";
     ASSERT_TRUE(!p.sink || p.mask == 1 || p.mask == 2);
     ASSERT_TRUE(!(p.dynamic && p.k_pad)) << "the padded K cases are static";
@@ -3204,7 +3175,6 @@ TEST_P(sdpa_hpg_ext_test, plain_sdpa) {
     ASSERT_NE(sdpa_inst->get_impl(), nullptr);
     const auto entries = sdpa_inst->get_impl()->get_kernels_dump_info(*sdpa_inst->get_impl_params()).get_entries();
     ASSERT_NE(entries.find("sdpa_ocl"), std::string::npos) << "dispatched: " << entries;
-    EXPECT_EQ(entries.find("sdpa_micro"), std::string::npos) << "dispatched: " << entries;
     if (!p.dynamic) {
         ASSERT_NE(entries.find(nq > 1 ? "sdpa_ocl_prefill" : "sdpa_ocl_mixed"), std::string::npos) << "dispatched: " << entries;
     }
@@ -3345,7 +3315,7 @@ TEST_P(sdpa_kv_compressed_test, matches_dequant_reference) {
     const bool bf16 = p.dt == data_types::bf16;
     const uint32_t tiers =
         ov::intel_gpu::ocl::PLAIN_F16_STATIC | ov::intel_gpu::ocl::PLAIN_I8 | (p.q_len <= 1 || bf16 ? ov::intel_gpu::ocl::PLAIN_EXT : 0u);
-    const auto backend = tests::expected_dpas_backend(engine, false, static_cast<size_t>(p.head_size), tiers);
+    const auto backend = tests::expected_dpas_backend(engine, false, tiers);
     if (backend == tests::dpas_backend::none)
         GTEST_SKIP() << "no DPAS backend on this device";
 
@@ -3477,7 +3447,6 @@ TEST_P(sdpa_kv_compressed_test, matches_dequant_reference) {
     const auto entries = sdpa_inst->get_impl()->get_kernels_dump_info(*sdpa_inst->get_impl_params()).get_entries();
     if (backend == tests::dpas_backend::ocl) {
         ASSERT_NE(entries.find("sdpa_ocl"), std::string::npos) << "dispatched: " << entries;
-        EXPECT_EQ(entries.find("sdpa_micro"), std::string::npos) << "dispatched: " << entries;
         ASSERT_NE(entries.find(nq > 1 ? "sdpa_ocl_prefill" : "sdpa_ocl_mixed"), std::string::npos) << "dispatched: " << entries;
     } else {
         EXPECT_EQ(entries.find("sdpa_ocl"), std::string::npos) << "dispatched: " << entries;
@@ -4244,6 +4213,11 @@ struct sdpa_sliding_window_test : public ::testing::TestWithParam<sdpa_sliding_w
             ASSERT_FALSE(sdpa_id.empty());
             const auto inst = net->get_primitive(sdpa_id);
             const auto entries = inst->get_impl()->get_kernels_dump_info(*inst->get_impl_params()).get_entries();
+            // "sdpa_ocl" is a stage of the sdpa_opt impl, so it is not necessarily the first entry.
+            if (impl_name == "sdpa_ocl") {
+                ASSERT_NE(entries.find(impl_name), std::string::npos) << impl_name << " was not selected, kernels: " << entries;
+                return;
+            }
             ASSERT_EQ(entries.find(impl_name), 0u) << impl_name << " was not selected, kernels: " << entries;
         };
 
@@ -4343,7 +4317,9 @@ struct sdpa_sliding_window_test : public ::testing::TestWithParam<sdpa_sliding_w
             if (impl == "sdpa_opt") {
                 cfg.set_property(ov::intel_gpu::enable_sdpa_micro(false));
             }
-            cfg.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{{"sdpa", {format::type::bfyx, impl}}}));
+            // The DPAS kernel (sdpa_ocl) is a stage of the sdpa_opt impl.
+            cfg.set_property(ov::intel_gpu::force_implementations(
+                ov::intel_gpu::ImplForcingMap{{"sdpa", {format::type::bfyx, impl == "sdpa_ocl" ? "sdpa_opt" : impl}}}));
 
             auto net = get_network(engine, topo, cfg, get_test_stream_ptr(), false);
             net->set_input_data("q", q_mem);
@@ -4386,20 +4362,13 @@ TEST_P(sdpa_sliding_window_test, opt) {
     execute(GetParam(), "sdpa_opt");
 }
 
-#ifdef ENABLE_ONEDNN_FOR_GPU
-TEST_P(sdpa_sliding_window_test, micro) {
-    const auto p = GetParam();
-    const auto& device_info = get_test_engine().get_device_info();
-    if (!device_info.supports_immad)
-        GTEST_SKIP() << "sdpa_micro requires a device with systolic (immad) support";
-    if (device_info.arch == cldnn::gpu_arch::xe3p && p.head_size <= 64)
-        GTEST_SKIP() << "micro SDPA is disabled on xe3p for head_size <= 64";
-    const auto& gfx_ver = device_info.gfx_ver;
-    if (p.seq_q == 1 && gfx_ver.major == 12 && gfx_ver.minor == 74)
-        GTEST_SKIP() << "Single-token micro SDPA is disabled on ARL-H";
-    execute(p, "sdpa_micro");
+// The DPAS kernel (sdpa_ocl) replaces the removed sdpa_micro arm.
+TEST_P(sdpa_sliding_window_test, ocl) {
+    if (tests::expected_dpas_backend(get_test_engine(), false, ov::intel_gpu::ocl::PLAIN_F16_STATIC | ov::intel_gpu::ocl::PLAIN_EXT) !=
+        tests::dpas_backend::ocl)
+        GTEST_SKIP() << "no DPAS SDPA kernel (sdpa_ocl) on this device";
+    execute(GetParam(), "sdpa_ocl");
 }
-#endif
 
 INSTANTIATE_TEST_SUITE_P(smoke,
                          sdpa_sliding_window_test,
@@ -4454,6 +4423,11 @@ struct sdpa_transposed_v_test : public ::testing::TestWithParam<sdpa_transposed_
         ASSERT_FALSE(sdpa_id.empty());
         const auto inst = net->get_primitive(sdpa_id);
         const auto entries = inst->get_impl()->get_kernels_dump_info(*inst->get_impl_params()).get_entries();
+        // "sdpa_ocl" is a stage of the sdpa_opt impl, so it is not necessarily the first entry.
+        if (impl_name == "sdpa_ocl") {
+            ASSERT_NE(entries.find(impl_name), std::string::npos) << impl_name << " was not selected, kernels: " << entries;
+            return;
+        }
         ASSERT_EQ(entries.find(impl_name), 0u) << impl_name << " was not selected, kernels: " << entries;
     }
 
@@ -4522,7 +4496,9 @@ struct sdpa_transposed_v_test : public ::testing::TestWithParam<sdpa_transposed_
             if (forced_impl == "sdpa_opt") {
                 cfg.set_property(ov::intel_gpu::enable_sdpa_micro(false));
             }
-            cfg.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{{"sdpa", {format::type::bfyx, forced_impl}}}));
+            // The DPAS kernel (sdpa_ocl) is a stage of the sdpa_opt impl.
+            cfg.set_property(ov::intel_gpu::force_implementations(
+                ov::intel_gpu::ImplForcingMap{{"sdpa", {format::type::bfyx, forced_impl == "sdpa_ocl" ? "sdpa_opt" : forced_impl}}}));
 
             auto net = get_network(engine, topo, cfg, get_test_stream_ptr(), false);
             net->set_input_data("q", q_mem);
@@ -4561,20 +4537,13 @@ TEST_P(sdpa_transposed_v_test, opt) {
     execute(GetParam(), "sdpa_opt");
 }
 
-#ifdef ENABLE_ONEDNN_FOR_GPU
-TEST_P(sdpa_transposed_v_test, micro) {
-    const auto p = GetParam();
-    const auto& device_info = get_test_engine().get_device_info();
-    if (!device_info.supports_immad)
-        GTEST_SKIP() << "sdpa_micro requires a device with systolic (immad) support";
-    if (device_info.arch == cldnn::gpu_arch::xe3p && p.head_size <= 64)
-        GTEST_SKIP() << "micro SDPA is disabled on xe3p for head_size <= 64";
-    const auto& gfx_ver = device_info.gfx_ver;
-    if (p.seq_q == 1 && gfx_ver.major == 12 && gfx_ver.minor == 74)
-        GTEST_SKIP() << "Single-token micro SDPA is disabled on ARL-H";
-    execute(p, "sdpa_micro");
+// The DPAS kernel (sdpa_ocl) replaces the removed sdpa_micro arm.
+TEST_P(sdpa_transposed_v_test, ocl) {
+    if (tests::expected_dpas_backend(get_test_engine(), false, ov::intel_gpu::ocl::PLAIN_F16_STATIC | ov::intel_gpu::ocl::PLAIN_EXT) !=
+        tests::dpas_backend::ocl)
+        GTEST_SKIP() << "no DPAS SDPA kernel (sdpa_ocl) on this device";
+    execute(GetParam(), "sdpa_ocl");
 }
-#endif
 
 INSTANTIATE_TEST_SUITE_P(smoke_sdpa_transposed_v,
                          sdpa_transposed_v_test,
@@ -4744,15 +4713,15 @@ INSTANTIATE_TEST_SUITE_P(smoke_sdpa_transposed_v_int4,
 
 #ifdef ENABLE_ONEDNN_FOR_GPU
 // is_causal=true together with an explicit attention_mask input, for a SWA-style (causal +
-// window) mask: verifies sdpa_micro's WITH_ATTN_MASK path still produces the same result as the
-// is_causal=false + explicit-mask reference (see the #elif chain in sdpa_micro.cl, which doesn't
+// window) mask: verifies the DPAS kernel's mask path still produces the same result as the
+// is_causal=false + explicit-mask reference (written for the removed sdpa_micro.cl, which did not
 // gate WITH_ATTN_MASK on !IS_CAUSAL the way sdpa_opt.cl does).
 TEST(sdpa_sliding_window_test, causal_true_with_explicit_mask) {
     tests::random_generator rg;
     rg.set_seed(GET_SUITE_NAME);
     auto& engine = get_test_engine();
-    if (!engine.get_device_info().supports_immad) {
-        GTEST_SKIP() << "sdpa_micro requires a device with systolic (immad) support";
+    if (tests::expected_dpas_backend(engine, false, ov::intel_gpu::ocl::PLAIN_F16_STATIC | ov::intel_gpu::ocl::PLAIN_EXT) != tests::dpas_backend::ocl) {
+        GTEST_SKIP() << "no DPAS SDPA kernel (sdpa_ocl) on this device";
     }
 
     const int head_size = 64, num_heads = 8, seq_q = 128, seq_kv = 128, batch = 1, window = 32;
@@ -4828,8 +4797,7 @@ TEST(sdpa_sliding_window_test, causal_true_with_explicit_mask) {
         topo.add(prim);
         topo.add(reorder("result", input_info("sdpa"), format::bfyx, data_types::f16));
         ExecutionConfig cfg = config_common;
-        cfg.set_property(ov::intel_gpu::force_implementations(
-            ov::intel_gpu::ImplForcingMap{{"sdpa", {format::type::bfyx, "sdpa_micro"}}}));
+        cfg.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{{"sdpa", {format::type::bfyx, "sdpa_opt"}}}));
         auto net = get_network(engine, topo, cfg, get_test_stream_ptr(), false);
         net->set_input_data("q", q_mem);
         net->set_input_data("k", k_mem);
@@ -5072,7 +5040,7 @@ struct sdpa_broadcast_test : public ::testing::TestWithParam<sdpa_broadcast_test
         const auto executed_kernels = instance->get_impl()->get_kernels_dump_info(*instance->get_impl_params()).get_entries();
         const bool is_reference = impl == "sdpa_ref";
         EXPECT_EQ(executed_kernels.find("sdpa_ref") != std::string::npos, is_reference) << "Executed kernels: " << executed_kernels;
-        EXPECT_EQ(executed_kernels.find("sdpa_micro") != std::string::npos || executed_kernels.find("sdpa_opt") != std::string::npos, !is_reference)
+        EXPECT_EQ(executed_kernels.find("sdpa_ocl") != std::string::npos || executed_kernels.find("sdpa_opt") != std::string::npos, !is_reference)
             << "Executed kernels: " << executed_kernels;
         RecordProperty(is_reference ? "reference_kernels" : "optimized_kernels", executed_kernels);
         EXPECT_EQ(result->get_layout().data_type, q_layout.data_type);
@@ -5126,10 +5094,8 @@ struct sdpa_broadcast_test : public ::testing::TestWithParam<sdpa_broadcast_test
         auto k_mem = make_guarded(k_layout, k_data);
         auto v_mem = make_guarded(v_layout, v_data);
 
-        // sdpa_micro on systolic devices, sdpa_opt otherwise (micro is disabled on xe3p for head_size <= 64).
-        auto& device_info = engine.get_device_info();
-        const bool micro_eligible = device_info.supports_immad && !(device_info.arch == cldnn::gpu_arch::xe3p && p.head_size <= 64);
-        const std::string opt_impl = micro_eligible ? "sdpa_micro" : "sdpa_opt";
+        // SDPAOpt (sdpa_ocl stages on its lane, sdpa_opt ones elsewhere); force_implementations keeps only the impl type.
+        const std::string opt_impl = "sdpa_opt";
 
         // Static batches that are neither equal nor 1 cannot be broadcast: kernel generation must reject them.
         auto batches_conflict = [](int a, int b) { return a != 1 && b != 1 && a != b; };
@@ -5225,7 +5191,7 @@ INSTANTIATE_TEST_SUITE_P(
 // source length: they are past the end of the key buffer, and reading them can fault the GPU. Whether it faults
 // depends on what is mapped after the key, so this checks the result and that the kernel ran.
 //
-// A non-const scalar mask input keeps sdpa_micro out, so sdpa_opt runs on every device. sdpa_opt ignores the mask
+// A non-const scalar mask input kept the removed sdpa_micro out, so sdpa_opt ran on every device. sdpa_opt ignores the mask
 // when is_causal is set. With the lower-right causal mask and seq_q <= seq_kv, the last query sees every key, so the
 // partial key block is computed.
 struct sdpa_opt_key_leftover_params {
