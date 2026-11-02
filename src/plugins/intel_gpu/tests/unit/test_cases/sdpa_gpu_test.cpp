@@ -4168,6 +4168,8 @@ struct sdpa_sliding_window_test_params {
     bool causal_lower_right = true;
 };
 
+// Arms: sdpa_ref, the opt stage kernels (enable_sdpa_micro off) and the DPAS kernel (sdpa_ocl, on its lane only). Each
+// arm checks which kernel it compiled.
 struct sdpa_sliding_window_test : public ::testing::TestWithParam<sdpa_sliding_window_test_params> {
     tests::random_generator rg;
 
