@@ -4,15 +4,18 @@
 
 #include "serializer.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <functional>
 #include <ios>
+#include <map>
 #include <memory>
 #include <ostream>
 #include <sstream>
 #include <string>
+#include <string_view>
 
 #include "cpu/platform.hpp"
 #include "openvino/core/model.hpp"
@@ -231,8 +234,47 @@ std::string build_runtime_requirements() {
     return ss.str();
 }
 
+bool is_openvino_version_compatible(std::string_view version) {
+    const auto numbers = version.substr(0, version.find('-'));
+    const auto first_dot = numbers.find('.');
+    const auto second_dot = numbers.find('.', first_dot == std::string_view::npos ? first_dot : first_dot + 1);
+    if (second_dot == std::string_view::npos || numbers.find('.', second_dot + 1) != std::string_view::npos) {
+        return false;
+    }
+    const auto is_number = [](std::string_view str) {
+        return !str.empty() && std::all_of(str.begin(), str.end(), [](char c) {
+            return c >= '0' && c <= '9';
+        });
+    };
+    if (!is_number(numbers.substr(0, first_dot)) ||
+        !is_number(numbers.substr(first_dot + 1, second_dot - first_dot - 1)) ||
+        !is_number(numbers.substr(second_dot + 1))) {
+        return false;
+    }
+    // Internal operations stay compatible across minor and patch versions of the same major version. Developers must
+    // not break the compatibility of internal operations within a major version: any incompatible change, including
+    // adding new internal operations, may only be introduced together with a major version change.
+    return numbers.substr(0, first_dot) == std::to_string(OPENVINO_VERSION_MAJOR);
+}
+
 bool is_runtime_requirements_compatible(const std::string& requirements) {
-    return requirements == build_runtime_requirements();
+    std::map<std::string, std::string, std::less<>> fields;
+    std::istringstream stream(requirements);
+    for (std::string field; std::getline(stream, field, ';');) {
+        const auto pos = field.find('=');
+        if (pos == std::string::npos || !fields.emplace(field.substr(0, pos), field.substr(pos + 1)).second) {
+            return false;
+        }
+    }
+    if (fields.size() != 3 || requirements.back() == ';') {
+        return false;
+    }
+    const auto meta = fields.find("meta");
+    const auto version = fields.find("ov");
+    const auto isa = fields.find("isa");
+    return meta != fields.end() && meta->second == "1.0" && version != fields.end() &&
+           is_openvino_version_compatible(version->second) && isa != fields.end() &&
+           isa->second == dnnl::impl::cpu::platform::get_isa_info();
 }
 
 }  // namespace ov::intel_cpu

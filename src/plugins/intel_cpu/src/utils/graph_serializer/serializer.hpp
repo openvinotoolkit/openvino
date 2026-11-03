@@ -7,6 +7,7 @@
 #include <ostream>
 #include <pugixml.hpp>
 #include <string>
+#include <string_view>
 
 #include "openvino/core/model.hpp"
 #include "openvino/pass/serialize.hpp"
@@ -56,7 +57,23 @@ void serialize_model(std::shared_ptr<ov::Model> model,
 static constexpr uint64_t runtime_requirements_magic = 0x4F564350555F5252ULL;  // "OVCPU_RR" in ASCII
 static constexpr uint32_t runtime_requirements_version = 1;
 static constexpr uint64_t runtime_requirements_max_size = 4096;
+/**
+ * @brief Builds the runtime requirements descriptor of a compiled model: meta=1.0;ov=<major.minor.patch>;isa=<isa>
+ */
 std::string build_runtime_requirements();
+
+/**
+ * @brief Checks the runtime requirements descriptor of a blob against the current runtime and host.
+ *
+ * The blob is compatible if it was produced by OpenVINO of the same major version, any minor and patch version, and
+ * the ISA matches the host.
+ */
 bool is_runtime_requirements_compatible(const std::string& requirements);
+
+/**
+ * @brief Checks that an OpenVINO version (<major>.<minor>.<patch>, optionally followed by "-<build info>") has the
+ * same major version as the runtime.
+ */
+bool is_openvino_version_compatible(std::string_view version);
 
 }  // namespace ov::intel_cpu
