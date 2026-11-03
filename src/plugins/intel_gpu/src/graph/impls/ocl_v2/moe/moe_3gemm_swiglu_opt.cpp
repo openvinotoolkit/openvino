@@ -2050,7 +2050,6 @@ public:
                                       {1, subgroup_size, SUBGROUP_NUM});
 
             ret = exec_batched_gemv_reduce(ret_event, instance, scratch, token_num);
-            on_after_exec_sync(stream);
         }
         return ret;
     }
