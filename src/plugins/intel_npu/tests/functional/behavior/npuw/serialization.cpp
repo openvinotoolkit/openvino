@@ -4,6 +4,8 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <cstdlib>
 #include <map>
 
 #include "npuw/test_engine/models/model_builder.hpp"
@@ -174,6 +176,86 @@ TEST(SerializationTestNPUW, Stress_ParallelImport) {
         for (auto& m : imported) {
             auto r = m.create_infer_request();
             r.infer();
+        }
+    }
+}
+
+namespace {
+// Offline compilation for the installed platform: NPU_PLATFORM (which has priority over DEVICE_ID when the plugin
+// picks the compilation target) pins the blob to the installed NPU, while a DEVICE_ID that matches no physical
+// device makes getDeviceById() return null, so the compiled submodels report no execution device. A platform
+// other than the installed one can't be used: its blob would not import on the real NPU (different ELF ABI).
+// OV_NPU_NPUW_OFFLINE_DEVICE_ID overrides the non-existing device id.
+std::string nonexistent_device_id() {
+    if (const char* forced = std::getenv("OV_NPU_NPUW_OFFLINE_DEVICE_ID")) {
+        return forced;
+    }
+    return "99";
+}
+}  // namespace
+
+// Offline compilation (no NPU selected for the compilation: the compiled submodels report no execution device and
+// keep their weights in the host bank) followed by export and import on the real NPU, where the weights bank
+// device becomes "NPU.0": the serialized host bank must be resolved on import.
+// NPUW does not expose per-submodel execution devices, so the offline precondition can't be asserted here: check
+// that the export side logs the host ("CPU") weights bank (needs a developer build and OPENVINO_NPUW_LOG_LEVEL=INFO).
+TEST(SerializationTestNPUW, OfflineExportOnDeviceImport) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED();
+
+    ov::Core ov_core;
+    skip_if_no_npu(ov_core);
+    if (::testing::Test::IsSkipped()) {
+        return;  // skip_if_no_npu() only skips its own scope
+    }
+
+    ModelBuilder mb;
+    auto model = mb.get_model_with_repeated_blocks();
+
+    ov::AnyMap config = {{"NPU_USE_NPUW", "YES"},
+                         {"NPUW_DEVICES", "NPU"},
+                         {"NPUW_FUNCALL_FOR_ALL", "YES"},
+                         {"NPUW_FOLD", "YES"},
+                         {"CACHE_MODE", "OPTIMIZE_SPEED"},
+                         {"NPU_COMPILER_TYPE", "PLUGIN"},  // as a string: NPUW can only serialize plain types
+                         {"NPU_PLATFORM", ov_core.get_property("NPU", ov::device::architecture)},
+                         ov::device::id(nonexistent_device_id())};
+
+    std::stringstream blob;
+    {
+        auto offline = ov_core.compile_model(model, "NPU", config);
+        ASSERT_NO_THROW(offline.export_model(blob));
+    }
+
+    ov::CompiledModel imported;
+    ASSERT_NO_THROW(imported = ov_core.import_model(blob, "NPU"));
+    auto request = imported.create_infer_request();
+    ASSERT_NO_THROW(request.infer());
+
+    // The imported model must match an ordinary on-device compile of the same model
+    ov::AnyMap online_config = {{"NPU_USE_NPUW", "YES"},
+                                {"NPUW_DEVICES", "NPU"},
+                                {"NPUW_FUNCALL_FOR_ALL", "YES"},
+                                {"NPUW_FOLD", "YES"},
+                                {"CACHE_MODE", "OPTIMIZE_SPEED"}};
+    auto online = ov_core.compile_model(model, "NPU", online_config);
+    auto online_request = online.create_infer_request();
+    for (std::size_t i = 0; i < imported.inputs().size(); ++i) {
+        auto tensor = request.get_tensor(imported.input(i));
+        if (tensor.get_element_type() == ov::element::f32) {
+            std::fill_n(tensor.data<float>(), tensor.get_size(), 0.5f);
+            online_request.set_tensor(online.input(i), tensor);
+        }
+    }
+    ASSERT_NO_THROW(request.infer());
+    ASSERT_NO_THROW(online_request.infer());
+    for (std::size_t i = 0; i < imported.outputs().size(); ++i) {
+        auto actual = request.get_tensor(imported.output(i));
+        auto expected = online_request.get_tensor(online.output(i));
+        ASSERT_EQ(expected.get_shape(), actual.get_shape());
+        if (actual.get_element_type() == ov::element::f32) {
+            for (std::size_t j = 0; j < actual.get_size(); ++j) {
+                EXPECT_NEAR(expected.data<float>()[j], actual.data<float>()[j], 1e-3f) << "at " << j;
+            }
         }
     }
 }

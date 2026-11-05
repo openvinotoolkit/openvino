@@ -171,6 +171,13 @@ ov::Tensor Bank::get(int64_t uid, const std::string& device) {
             return device_bank.first == device_for_alloc ||
                    (device_bank.first == "NPU" && ov::npuw::util::starts_with(device_for_alloc, "NPU."));
         });
+    if (iter_bank == m_device_banks.end()) {
+        // Weights kept in host memory (e.g. a blob compiled off-device stores them under "CPU") are valid for
+        // any requested device
+        iter_bank = std::find_if(m_device_banks.begin(), m_device_banks.end(), [uid](const auto& device_bank) {
+            return device_bank.first == "CPU" && device_bank.second.storage.count(uid) == 1;
+        });
+    }
     OPENVINO_ASSERT(iter_bank != m_device_banks.end(),
                     "NPUW: weights bank '",
                     m_bank_name,
