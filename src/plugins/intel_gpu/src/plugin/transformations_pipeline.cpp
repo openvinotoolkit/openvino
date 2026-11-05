@@ -98,6 +98,7 @@
 #include "transformations/op_conversions/convert_grouped_matmul_to_compressed.hpp"
 #include "plugin/transformations/convert_matmul_to_fc.hpp"
 #include "plugin/transformations/convert_power_half_to_sqrt.hpp"
+#include "plugin/transformations/fuse_moe_scatter_reduce.hpp"
 #include "plugin/transformations/fuse_moe_shared_expert.hpp"
 #include "plugin/transformations/batch_replicated_branches.hpp"
 #include "plugin/transformations/fuse_rope_input_deinterleave.hpp"
@@ -1183,6 +1184,7 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
                 manager.register_pass<ov::intel_gpu::FuseMoERouterScale>();
                 manager.register_pass<ov::intel_gpu::FuseMOESharedExpert>();
             }
+            manager.register_pass<ov::intel_gpu::FuseMoEScatterReduce>();
         }
 #ifdef OV_GPU_MLIR_BACKEND_LINKED
         else if (config.get_enable_mlir() && f16_activations_possible) {
