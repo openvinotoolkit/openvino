@@ -91,6 +91,7 @@
 #include "transformations/op_conversions/convert_grouped_matmul_to_compressed.hpp"
 #include "plugin/transformations/convert_matmul_to_fc.hpp"
 #include "plugin/transformations/fuse_moe_expert_sort.hpp"
+#include "plugin/transformations/mark_grouped_matmul_rows_per_token.hpp"
 #include "plugin/transformations/fuse_moe_shared_expert.hpp"
 #include "plugin/transformations/batch_replicated_branches.hpp"
 #include "plugin/transformations/fuse_rope_input_deinterleave.hpp"
@@ -1126,6 +1127,7 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
             // FuseMoEExpertSort compares the dynamic numbers of tokens of the token source and of the router ids by symbol
             manager.register_pass<ov::pass::SymbolicPropagation>();
             manager.register_pass<ov::intel_gpu::FuseMoEExpertSort>(device_info.max_work_group_size);
+            manager.register_pass<ov::intel_gpu::MarkGroupedMatMulRowsPerToken>();
         }
 
         register_grouped_matmul_decomposition(manager, device_info, config, infer_precision);
