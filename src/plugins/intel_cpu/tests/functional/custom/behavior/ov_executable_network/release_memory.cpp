@@ -13,6 +13,7 @@
 #include "openvino/op/add.hpp"
 #include "openvino/op/reduce_mean.hpp"
 #include "openvino/op/relu.hpp"
+#include "openvino/op/slice.hpp"
 
 using namespace ov::test;
 
@@ -43,6 +44,13 @@ public:
 
         auto param = std::make_shared<ov::opset10::Parameter>(net_prc, inputDynamicShapes.front());
 
+        auto slice = std::make_shared<ov::op::v8::Slice>(
+            param,
+            utils::make_constant(ov::element::i64, {1}, std::vector<int64_t>{0}),
+            utils::make_constant(ov::element::i64, {1}, std::vector<int64_t>{100000}),
+            utils::make_constant(ov::element::i64, {1}, std::vector<int64_t>{1}),
+            utils::make_constant(ov::element::i64, {1}, std::vector<int64_t>{2}));
+
         //convolution params
         static const ov::Shape kernel_1x1 = {1};
         static const ov::Shape kernel_3x3 = {3};
@@ -57,7 +65,7 @@ public:
         static const std::vector<ptrdiff_t> unit_pads_begin = {1};
         static const std::vector<ptrdiff_t> unit_pads_end = {1};
 
-        auto relu0 = std::make_shared<ov::opset10::Relu>(param);
+        auto relu0 = std::make_shared<ov::opset10::Relu>(slice);
 
         auto conv1 = utils::make_convolution(relu0,
                                              net_prc,
@@ -112,6 +120,7 @@ TEST_P(MemoryReleaseTest, ConsequitiveRelease) {
         generate_inputs(targetStaticShapeVec);
         validate();
     }
+    compiledModel.release_memory();
     compiledModel.release_memory();
     for (const auto& targetStaticShapeVec : targetStaticShapes) {
         generate_inputs(targetStaticShapeVec);

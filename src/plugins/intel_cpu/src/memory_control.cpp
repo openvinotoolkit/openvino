@@ -28,6 +28,13 @@
 
 namespace ov::intel_cpu {
 
+struct NetworkMemoryControl::AuxiliaryMemory {
+    MemoryBlockPtr registeredBlock;
+    std::weak_ptr<DnnlMemoryBlock> allocatedBlock;
+    size_t size = 0;
+    bool restore = false;
+};
+
 namespace {
 
 class StaticPartitionMemoryBlock : public IMemoryBlockObserver {
@@ -94,7 +101,7 @@ public:
         m_pBlock->unregisterMemory(memPtr);
     }
     void free() {
-        m_pInternalMem->free();
+        m_pBlock->free();
     }
 
     [[nodiscard]] size_t size() const {
@@ -102,7 +109,7 @@ public:
     }
 
 private:
-    MemoryBlockPtr m_pBlock;
+    std::shared_ptr<DnnlMemoryBlock> m_pBlock;
     MemoryBlockWithReuse* m_pInternalMem;
 };
 
@@ -602,9 +609,52 @@ MemoryControl::Ptr NetworkMemoryControl::createMemoryControlUnit(std::string id)
     return m_controlUnits.back();
 }
 
+MemoryPtr NetworkMemoryControl::allocate(const dnnl::engine& engine, const MemoryDescPtr& desc) {
+    m_auxiliaryMemory.erase(std::remove_if(m_auxiliaryMemory.begin(),
+                                           m_auxiliaryMemory.end(),
+                                           [](const auto& item) {
+                                               return !item->restore && item->allocatedBlock.expired();
+                                           }),
+                            m_auxiliaryMemory.end());
+
+    auto blockImpl = std::make_unique<MemoryBlockWithReuse>();
+    auto blockObserver = std::make_shared<DnnlMemoryBlock>(std::move(blockImpl));
+    auto memory = std::make_shared<Memory>(engine, desc, blockObserver);
+
+    auto auxiliaryMemory = std::make_shared<AuxiliaryMemory>();
+    auxiliaryMemory->allocatedBlock = blockObserver;
+    m_auxiliaryMemory.emplace_back(std::move(auxiliaryMemory));
+    return memory;
+}
+
+void NetworkMemoryControl::registerMemoryBlock(MemoryBlockPtr block) {
+    OPENVINO_ASSERT(block);
+    auto auxiliaryMemory = std::make_shared<AuxiliaryMemory>();
+    auxiliaryMemory->registeredBlock = std::move(block);
+    auxiliaryMemory->restore = true;
+    m_auxiliaryMemory.emplace_back(std::move(auxiliaryMemory));
+}
+
+void NetworkMemoryControl::registerMemoryCallbacks(std::function<void()> release, std::function<void()> allocate) {
+    OPENVINO_ASSERT(release && allocate);
+    m_auxiliaryCallbacks.emplace_back(std::move(release), std::move(allocate));
+}
+
 void NetworkMemoryControl::allocateMemory() {
     for (auto&& item : m_controlUnits) {
-        item->allocateMemory();
+        if (!item->allocated()) {
+            item->allocateMemory();
+        }
+    }
+    for (auto&& item : m_auxiliaryMemory) {
+        if (item->restore) {
+            auto block = std::dynamic_pointer_cast<DnnlMemoryBlock>(item->registeredBlock);
+            OPENVINO_ASSERT(block, "Auxiliary memory must use a DnnlMemoryBlock");
+            block->resize(item->size);
+        }
+    }
+    for (auto&& callbacks : m_auxiliaryCallbacks) {
+        callbacks.second();
     }
 }
 
@@ -612,6 +662,30 @@ void NetworkMemoryControl::releaseMemory() {
     for (auto&& item : m_controlUnits) {
         item->releaseMemory();
     }
+    for (auto&& item : m_auxiliaryMemory) {
+        std::shared_ptr<DnnlMemoryBlock> block;
+        if (item->restore) {
+            block = std::dynamic_pointer_cast<DnnlMemoryBlock>(item->registeredBlock);
+            OPENVINO_ASSERT(block, "Auxiliary memory must use a DnnlMemoryBlock");
+            if (block->getRawPtr() != nullptr) {
+                item->size = block->size();
+            }
+        } else {
+            block = item->allocatedBlock.lock();
+        }
+        if (block) {
+            block->free();
+        }
+    }
+    for (auto&& callbacks : m_auxiliaryCallbacks) {
+        callbacks.first();
+    }
+    m_auxiliaryMemory.erase(std::remove_if(m_auxiliaryMemory.begin(),
+                                           m_auxiliaryMemory.end(),
+                                           [](const auto& item) {
+                                               return !item->restore && item->allocatedBlock.expired();
+                                           }),
+                            m_auxiliaryMemory.end());
 }
 
 std::vector<std::pair<std::string, MemoryStatistics>> NetworkMemoryControl::dumpStatistics() const {
