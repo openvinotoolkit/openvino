@@ -1,0 +1,176 @@
+name: Build LLVM and Graph Compiler
+description: 'Builds LLVM/MLIR (with shared-drive cache) and Graph Compiler from ./openvino, and exports CMAKE_PREFIX_PATH for OpenVINO'
+
+inputs:
+  graph-compiler-ref:
+    description: 'Graph Compiler branch/tag/SHA; defaults to GRAPH_COMPILER_TAG from graph-compiler.cmake'
+    required: false
+    default: ''
+  build-type:
+    description: 'CMake build type for LLVM and Graph Compiler'
+    required: false
+    default: 'Release'
+  parallel-level:
+    description: 'Number of parallel build jobs'
+    required: false
+    default: '15'
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Set up Graph Compiler environment
+      shell: bash
+      env:
+        INPUT_BUILD_TYPE: ${{ inputs.build-type }}
+        INPUT_PARALLEL_LEVEL: ${{ inputs.parallel-level }}
+      run: |
+        if [ "${RUNNER_OS}" = "Windows" ]; then
+          ws="$(cygpath -m "${GITHUB_WORKSPACE}")"
+        else
+          ws="${GITHUB_WORKSPACE}"
+        fi
+        ov_repo="${ws}/openvino"
+        llvm_dir="${ws}/graph-compiler/externals/llvm/${INPUT_BUILD_TYPE}"
+        gc_install="${ws}/graph-compiler/build/${INPUT_BUILD_TYPE}/install"
+        llvm_cmake_args="-DMLIR_ENABLE_BINDINGS_PYTHON=OFF"
+        {
+          echo "GC_OV_REPO=${ov_repo}"
+          echo "GC_REPO=${ws}/graph-compiler"
+          echo "LLVM_INSTALL_DIR=${llvm_dir}"
+          echo "GC_INSTALL_DIR=${gc_install}"
+          echo "GC_BUILD_TYPE=${INPUT_BUILD_TYPE}"
+          echo "LLVM_BUILD_TYPE=${INPUT_BUILD_TYPE}"
+          echo "GC_DYLINK=OFF"
+          echo "GC_CMAKE_ARGS=-DGC_ENABLE_TEST=OFF -DGC_ENABLE_TOOLS=OFF -DGC_ENABLE_ZE=OFF"
+          echo "LLVM_BUILD_TARGET=install"
+          echo "GC_PARALLEL_LEVEL=${INPUT_PARALLEL_LEVEL}"
+          if [ "${RUNNER_OS}" = "Windows" ]; then
+            l0_dir="${llvm_dir}/level_zero"
+            echo "LEVEL_ZERO_DIR=${l0_dir}"
+            echo "LLVM_CMAKE_ARGS=${llvm_cmake_args} -DLEVEL_ZERO_DIR=${l0_dir}"
+            echo "LLVM_CACHE_DIR=C:/mount/caches/ccache/graph-compiler/llvm/windows_x86_64_${INPUT_BUILD_TYPE}"
+          else
+            echo "LLVM_CMAKE_ARGS=${llvm_cmake_args}"
+            echo "LLVM_CACHE_DIR=/mount/caches/ccache/graph-compiler/llvm/ubuntu_24_04_x86_64_${INPUT_BUILD_TYPE}"
+          fi
+        } >> "$GITHUB_ENV"
+
+    - name: Clone Graph Compiler
+      shell: bash
+      env:
+        GRAPH_COMPILER_REF: ${{ inputs.graph-compiler-ref }}
+      run: |
+        cmake_file="${GC_OV_REPO}/src/plugins/intel_gpu/thirdparty/cmake/graph-compiler.cmake"
+        ref="${GRAPH_COMPILER_REF:-$(sed -nE 's/.*GRAPH_COMPILER_TAG "([^"]+)".*/\1/p' "$cmake_file")}"
+        repo="$(sed -nE 's/.*GRAPH_COMPILER_REPO "([^"]+)".*/\1/p' "$cmake_file")"
+        [ -n "$ref" ] || { echo "Failed to resolve Graph Compiler ref"; exit 1; }
+        [ -n "$repo" ] || { echo "Failed to resolve Graph Compiler repository"; exit 1; }
+        git init "${GC_REPO}"
+        git -C "${GC_REPO}" fetch --depth 1 "${repo}" "$ref"
+        git -C "${GC_REPO}" checkout FETCH_HEAD
+        echo "Graph Compiler $ref at $(git -C "${GC_REPO}" rev-parse HEAD)"
+
+    - name: Compute LLVM cache key
+      id: cache_keys
+      shell: bash
+      working-directory: ${{ env.GC_REPO }}
+      run: |
+        compiler="${CXX:-c++}"
+        l0_sha=""
+        if [ "${RUNNER_OS}" = "Windows" ]; then
+          compiler="cl"
+          l0_sha="$(git -C "${GC_OV_REPO}" rev-parse HEAD:thirdparty/level_zero/level-zero)"
+        fi
+        # cl prints its banner to stderr and exits non-zero
+        llvm_sha=$({
+          cat cmake/llvm-* scripts/build.sh scripts/utils.sh patches/*.patch
+          "${compiler}" --version 2>&1 || true
+          echo "${LLVM_CMAKE_ARGS}"
+          if [ -n "${l0_sha}" ]; then echo "${l0_sha}"; fi
+        } | sha1sum | cut -d' ' -f1)
+        echo "llvm-key=llvm-${LLVM_BUILD_TYPE}-dylink${GC_DYLINK}-${llvm_sha}" >> "$GITHUB_OUTPUT"
+        # The restore action creates the target directory with a non-recursive mkdir
+        mkdir -p "$(dirname "${LLVM_INSTALL_DIR}")"
+
+    - name: Setup LLVM cache
+      id: llvm_cache
+      uses: ./openvino/.github/actions/cache
+      with:
+        save-always: ${{ github.event_name == 'push' && 'true' || 'false' }}
+        cache-path: ${{ env.LLVM_CACHE_DIR }}
+        path: ${{ env.LLVM_INSTALL_DIR }}
+        key: ${{ steps.cache_keys.outputs.llvm-key }}
+
+    - name: Clean up old LLVM caches
+      if: github.event_name == 'push'
+      uses: ./openvino/.github/actions/cache/cleanup
+      with:
+        cache-path: ${{ env.LLVM_CACHE_DIR }}
+        key: ${{ steps.cache_keys.outputs.llvm-key }}
+        restore-keys: llvm-${{ env.LLVM_BUILD_TYPE }}-dylink${{ env.GC_DYLINK }}-
+        cache-size: 3
+        max-cache-size: 6
+
+    - name: Build Level Zero
+      if: runner.os == 'Windows' && steps.llvm_cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        # Build ze_loader from OpenVINO's submodule and stage inside LLVM_INSTALL_DIR.
+        ws="$(cygpath -m "${GITHUB_WORKSPACE}")"
+        l0_build="${ws}/level_zero_build"
+        CC=cl CXX=cl CMAKE_C_COMPILER_LAUNCHER= CMAKE_CXX_COMPILER_LAUNCHER= cmake \
+          -G Ninja \
+          -S "${GC_OV_REPO}/thirdparty/level_zero/level-zero" \
+          -B "${l0_build}" \
+          -DCMAKE_BUILD_TYPE="${LLVM_BUILD_TYPE}" \
+          --compile-no-warning-as-error \
+          -DUSE_Z7=ON \
+          -DCMAKE_C_FLAGS_RELEASE="-MT -O2 -Ob2 -DNDEBUG -Qspectre- -WX-" \
+          -DCMAKE_CXX_FLAGS_RELEASE="-MT -O2 -Ob2 -DNDEBUG -Qspectre- -WX-"
+        cmake --build "${l0_build}" --target ze_loader --parallel "${GC_PARALLEL_LEVEL}"
+        mkdir -p "${LEVEL_ZERO_DIR}/lib"
+        cmake -E copy_directory "${GC_OV_REPO}/thirdparty/level_zero/level-zero/include" "${LEVEL_ZERO_DIR}/include/level_zero"
+        cp "${l0_build}/lib/ze_loader.lib" "${LEVEL_ZERO_DIR}/lib/"
+
+    - name: Build LLVM and Graph Compiler
+      shell: bash
+      working-directory: ${{ env.GC_REPO }}
+      env:
+        CMAKE_GENERATOR: 'Ninja'
+        CMAKE_BUILD_PARALLEL_LEVEL: ${{ env.GC_PARALLEL_LEVEL }}
+      run: |
+        if [ "${RUNNER_OS}" = "Windows" ]; then
+          export CC=cl
+          export CXX=cl
+        fi
+        ./scripts/build.sh
+
+    - name: Shrink the LLVM install tree
+      if: steps.llvm_cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        # Unused by the GC and OV builds. Files referenced by the LLVM cmake config are
+        # truncated rather than deleted, otherwise `find_package(LLVM)` fails on a cache hit.
+        # lib/*.a / lib/*.lib must be kept: GC and OV link LLVM/MLIR statically.
+        rm -rf "${LLVM_INSTALL_DIR}/share" "${LLVM_INSTALL_DIR}/python_packages" "${LLVM_INSTALL_DIR}/src"
+        # Absolute path: on Windows, System32\find.exe precedes Git's GNU find in PATH
+        /usr/bin/find "${LLVM_INSTALL_DIR}/bin/" -type f \
+          ! -name '*tblgen*' \
+          ! -name 'mlir-linalg-ods-yaml-gen' ! -name 'mlir-linalg-ods-yaml-gen.exe' \
+          ! -name 'mlir-pdll' ! -name 'mlir-pdll.exe' \
+          ! -name 'mlir-src-sharder' ! -name 'mlir-src-sharder.exe' \
+          ! -name 'FileCheck' ! -name 'FileCheck.exe' \
+          ! -name 'llvm-lit' ! -name 'llvm-lit.exe' \
+          -exec truncate -s 0 {} +
+        du -sh "${LLVM_INSTALL_DIR}"
+
+    - name: Export CMAKE_PREFIX_PATH for OpenVINO
+      shell: bash
+      run: |
+        sep=":"
+        if [ "${RUNNER_OS}" = "Windows" ]; then sep=";"; fi
+        prefix="${GC_INSTALL_DIR}${sep}${LLVM_INSTALL_DIR}"
+        if [ -n "${CMAKE_PREFIX_PATH:-}" ]; then
+          prefix="${prefix}${sep}${CMAKE_PREFIX_PATH}"
+        fi
+        echo "CMAKE_PREFIX_PATH=${prefix}" >> "$GITHUB_ENV"
