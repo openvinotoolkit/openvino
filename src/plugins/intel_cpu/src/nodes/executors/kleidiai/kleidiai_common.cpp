@@ -352,11 +352,9 @@ public:
         return ((m + m_step - 1) / m_step) * packedlhs_block_in_bytes;
     }
 
-    void execute(const ov::intel_cpu::CpuParallelPtr& cpu_parallel,
-                 ov::intel_cpu::Dim M,
-                 ov::intel_cpu::Dim K,
-                 ov::intel_cpu::MemoryPtr dstMem,
-                 ov::intel_cpu::MemoryPtr srcMem) override {
+    void execute(const ov::intel_cpu::CpuParallelPtr& cpu_parallel, ov::intel_cpu::Dim M) override {
+        const auto& srcMem = memory.at(ARG_SRC);
+        const auto& dstMem = memory.at(ARG_DST);
         auto* lhs = srcMem->getDataAs<float16_t>();
         auto* dst = dstMem->getDataAs<float16_t>();
 
@@ -561,11 +559,9 @@ public:
         return ((m + m_step - 1) / m_step) * packedlhs_block_in_bytes;
     }
 
-    void execute(const ov::intel_cpu::CpuParallelPtr& cpu_parallel,
-                 ov::intel_cpu::Dim M,
-                 ov::intel_cpu::Dim K,
-                 ov::intel_cpu::MemoryPtr dstMem,
-                 ov::intel_cpu::MemoryPtr srcMem) override {
+    void execute(const ov::intel_cpu::CpuParallelPtr& cpu_parallel, ov::intel_cpu::Dim M) override {
+        const auto& srcMem = memory.at(ARG_SRC);
+        const auto& dstMem = memory.at(ARG_DST);
         auto* lhs = srcMem->getDataAs<float16_t>();
         auto* dst = dstMem->getDataAs<float16_t>();
 
@@ -712,11 +708,9 @@ public:
         return uKernelInterface.get_m_step();
     }
 
-    void execute(const ov::intel_cpu::CpuParallelPtr& cpu_parallel,
-                 ov::intel_cpu::Dim M,
-                 ov::intel_cpu::Dim K,
-                 ov::intel_cpu::MemoryPtr dstMem,
-                 ov::intel_cpu::MemoryPtr srcMem) override {
+    void execute(const ov::intel_cpu::CpuParallelPtr& cpu_parallel, ov::intel_cpu::Dim M) override {
+        const auto& srcMem = memory.at(ARG_SRC);
+        const auto& dstMem = memory.at(ARG_DST);
         size_t BLOCK_SIZE = uKernelInterface.get_n_step();
 
         const auto& _ukernel = uKernelInterface;
@@ -830,11 +824,9 @@ public:
         return uKernelInterface.get_m_step();
     }
 
-    void execute(const ov::intel_cpu::CpuParallelPtr& cpu_parallel,
-                 ov::intel_cpu::Dim M,
-                 ov::intel_cpu::Dim K,
-                 ov::intel_cpu::MemoryPtr dstMem,
-                 ov::intel_cpu::MemoryPtr srcMem) override {
+    void execute(const ov::intel_cpu::CpuParallelPtr& cpu_parallel, ov::intel_cpu::Dim M) override {
+        const auto& srcMem = memory.at(ARG_SRC);
+        const auto& dstMem = memory.at(ARG_DST);
         const size_t n_step = uKernelInterface.get_n_step();
         const size_t n_blocks = (N + n_step - 1) / n_step;
         const auto* rhs_packed = rhsPackedMem->getDataAs<const uint8_t>();
@@ -964,11 +956,9 @@ public:
         return ((m + m_step - 1) / m_step) * packedlhs_block_in_bytes;
     }
 
-    void execute(const ov::intel_cpu::CpuParallelPtr& cpu_parallel,
-                 ov::intel_cpu::Dim M,
-                 ov::intel_cpu::Dim K,
-                 ov::intel_cpu::MemoryPtr dstMem,
-                 ov::intel_cpu::MemoryPtr srcMem) override {
+    void execute(const ov::intel_cpu::CpuParallelPtr& cpu_parallel, ov::intel_cpu::Dim M) override {
+        const auto& srcMem = memory.at(ARG_SRC);
+        const auto& dstMem = memory.at(ARG_DST);
         auto* lhs = srcMem->getDataAs<float>();
         auto* dst = dstMem->getDataAs<float>();
 
@@ -1130,11 +1120,9 @@ public:
         return ((m + m_step - 1) / m_step) * packedlhs_block_in_bytes;
     }
 
-    void execute(const ov::intel_cpu::CpuParallelPtr& cpu_parallel,
-                 ov::intel_cpu::Dim M,
-                 ov::intel_cpu::Dim K,
-                 ov::intel_cpu::MemoryPtr dstMem,
-                 ov::intel_cpu::MemoryPtr srcMem) override {
+    void execute(const ov::intel_cpu::CpuParallelPtr& cpu_parallel, ov::intel_cpu::Dim M) override {
+        const auto& srcMem = memory.at(ARG_SRC);
+        const auto& dstMem = memory.at(ARG_DST);
         auto* lhs = srcMem->getDataAs<float16_t>();
         auto* dst = dstMem->getDataAs<float16_t>();
 
@@ -1320,11 +1308,9 @@ public:
         return ((m + m_step - 1) / m_step) * packedlhs_block_in_bytes;
     }
 
-    void execute(const ov::intel_cpu::CpuParallelPtr& cpu_parallel,
-                 ov::intel_cpu::Dim M,
-                 ov::intel_cpu::Dim K,
-                 ov::intel_cpu::MemoryPtr dstMem,
-                 ov::intel_cpu::MemoryPtr srcMem) override {
+    void execute(const ov::intel_cpu::CpuParallelPtr& cpu_parallel, ov::intel_cpu::Dim M) override {
+        const auto& srcMem = memory.at(ARG_SRC);
+        const auto& dstMem = memory.at(ARG_DST);
         auto* lhs = srcMem->getDataAs<float>();
         auto* dst = dstMem->getDataAs<float>();
 
@@ -1510,11 +1496,9 @@ public:
         return ((m + m_step - 1) / m_step) * packedlhs_block_in_bytes;
     }
 
-    void execute(const ov::intel_cpu::CpuParallelPtr& cpu_parallel,
-                 ov::intel_cpu::Dim M,
-                 ov::intel_cpu::Dim K,
-                 ov::intel_cpu::MemoryPtr dstMem,
-                 ov::intel_cpu::MemoryPtr srcMem) override {
+    void execute(const ov::intel_cpu::CpuParallelPtr& cpu_parallel, ov::intel_cpu::Dim M) override {
+        const auto& srcMem = memory.at(ARG_SRC);
+        const auto& dstMem = memory.at(ARG_DST);
         auto* lhs = srcMem->getDataAs<float16_t>();
         auto* dst = dstMem->getDataAs<float16_t>();
 
@@ -1733,11 +1717,9 @@ public:
         return ((m + m_step - 1) / m_step) * packedlhs_block_in_bytes;
     }
 
-    void execute(const ov::intel_cpu::CpuParallelPtr& cpu_parallel,
-                 ov::intel_cpu::Dim M,
-                 ov::intel_cpu::Dim K,
-                 ov::intel_cpu::MemoryPtr dstMem,
-                 ov::intel_cpu::MemoryPtr srcMem) override {
+    void execute(const ov::intel_cpu::CpuParallelPtr& cpu_parallel, ov::intel_cpu::Dim M) override {
+        const auto& srcMem = memory.at(ARG_SRC);
+        const auto& dstMem = memory.at(ARG_DST);
         auto* lhs = srcMem->getDataAs<float>();
         auto* dst = dstMem->getDataAs<float>();
 
@@ -1955,11 +1937,9 @@ public:
         return ((m + m_step - 1) / m_step) * packedlhs_block_in_bytes;
     }
 
-    void execute(const ov::intel_cpu::CpuParallelPtr& cpu_parallel,
-                 ov::intel_cpu::Dim M,
-                 ov::intel_cpu::Dim K,
-                 ov::intel_cpu::MemoryPtr dstMem,
-                 ov::intel_cpu::MemoryPtr srcMem) override {
+    void execute(const ov::intel_cpu::CpuParallelPtr& cpu_parallel, ov::intel_cpu::Dim M) override {
+        const auto& srcMem = memory.at(ARG_SRC);
+        const auto& dstMem = memory.at(ARG_DST);
         auto* lhs = srcMem->getDataAs<float>();
         auto* dst = dstMem->getDataAs<float>();
 

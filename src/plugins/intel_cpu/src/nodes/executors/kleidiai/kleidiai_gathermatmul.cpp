@@ -263,11 +263,12 @@ void GatherMatMulKleidiAIExecutor::execute(const MemoryArgs& memory) {
         const size_t gather_axis_index = valid_gather_indices[v];
         const size_t num_valid_rows = elements_per_gather_indx[gather_axis_index];
         const auto* gather_idx = gather_idx_map.data() + gather_axis_index * M;
-        const auto& src = scratchpad.src[v];
-        const auto& dst = scratchpad.dst[v];
-        auto* input_ptr = src->getDataAs<uint8_t>();
-        const auto* output_ptr = dst->getDataAs<const uint8_t>();
         parallelWork.lhs_scratch[gather_axis_index] = scratchpad.lhs[v];
+        auto& args = parallelWork.innerArgs[gather_axis_index];
+        args[ARG_SRC] = scratchpad.src[v];
+        args[ARG_DST] = scratchpad.dst[v];
+        auto* input_ptr = args[ARG_SRC]->getDataAs<uint8_t>();
+        const auto* output_ptr = args[ARG_DST]->getDataAs<const uint8_t>();
 
         // Blocks of up to blockRows rows; a single row runs the GEMV micro-kernel.
         for (size_t first = 0; first < num_valid_rows; first += scratchpad.blockRows) {
@@ -276,7 +277,7 @@ void GatherMatMulKleidiAIExecutor::execute(const MemoryArgs& memory) {
                 const auto [row_id, batch_index] = gather_idx[first + r];
                 std::memcpy(input_ptr + r * src_row_size, src_offset(batch_index, row_id), src_row_size);
             }
-            parallelWork.kernels[gather_axis_index]->execute(cpu_parallel, num_rows, weightDim.K, dst, src);
+            parallelWork.kernels[gather_axis_index]->execute(cpu_parallel, num_rows);
             for (size_t r = 0; r < num_rows; r++) {
                 const auto [row_id, batch_index] = gather_idx[first + r];
                 std::memcpy(dst_offset(batch_index, row_id), output_ptr + r * dst_row_size, dst_row_size);

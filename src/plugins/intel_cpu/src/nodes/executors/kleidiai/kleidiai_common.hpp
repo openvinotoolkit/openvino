@@ -44,17 +44,14 @@ protected:
     MemoryPtr& rhsPackedMem;
     MemoryPtr& lhsPackedMem;
 
+    float* getBiasAsFloat(std::vector<float>& biasMem);
+    float* getScalesAsFloat(std::vector<float>& scalesMem, bool isTransposed);
+
 public:
     uKernelBase(size_t N, size_t K, const MemoryArgs& memory, MemoryPtr& rhsPackedMem, MemoryPtr& lhsPackedMem);
     virtual ~uKernelBase() = default;
-    float* getBiasAsFloat(std::vector<float>& biasMem);
-    float* getScalesAsFloat(std::vector<float>& scalesMem, bool isTransposed);
     [[nodiscard]] virtual KAIKernelTag getKernelTag() const = 0;
-    virtual void execute(const ov::intel_cpu::CpuParallelPtr& cpu_parallel,
-                         ov::intel_cpu::Dim M,
-                         ov::intel_cpu::Dim K,
-                         ov::intel_cpu::MemoryPtr dstMem,
-                         ov::intel_cpu::MemoryPtr srcMem) = 0;
+    virtual void execute(const ov::intel_cpu::CpuParallelPtr& cpu_parallel, ov::intel_cpu::Dim M) = 0;
     virtual size_t getRHSPackedSize() = 0;
     virtual void packWeights(const MemoryArgs& memory, bool isTransposed) = 0;
     virtual size_t getLHSPackedSize([[maybe_unused]] size_t m) = 0;

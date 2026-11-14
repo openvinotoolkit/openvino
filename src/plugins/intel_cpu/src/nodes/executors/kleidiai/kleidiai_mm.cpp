@@ -133,7 +133,9 @@ bool MatMulKleidiAIExecutor::update(const MemoryArgs& memory) {
 void MatMulKleidiAIExecutor::execute(const MemoryArgs& memory) {
     const auto& srcMem = memory.at(ARG_SRC);
     const auto srcDims = normalizeDimsTo2D(srcMem->getDesc().getShape().getDims());
-    _kernel->execute(executorContext->getCpuParallel(), srcDims[0], srcDims[1], memory.at(ARG_DST), srcMem);
+    kaiMemory[ARG_SRC] = srcMem;
+    kaiMemory[ARG_DST] = memory.at(ARG_DST);
+    _kernel->execute(executorContext->getCpuParallel(), srcDims[0]);
 }
 
 void MatMulKleidiAIExecutor::moveMemToNumaNode([[maybe_unused]] int numaNodeID) {
