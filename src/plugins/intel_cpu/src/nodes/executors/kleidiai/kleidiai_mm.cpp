@@ -99,7 +99,7 @@ MatMulKleidiAIExecutor::MatMulKleidiAIExecutor(const FCAttrs& attrs,
     const auto createKernel = kernel_factory.getKernelBuilder(fcConfig, K);
     OPENVINO_ASSERT(createKernel, "Unsupported KleidiAI kernel configuration");
     _kernel = createKernel(N, K, kaiMemory, rhsPackedMem, lhsPackedMem);
-    createPackedMemory(_kernel->getRHSPackedSize(), i8);
+    createPackedMemory(_kernel->get_RHSPackedSize(), i8);
     _kernel->packWeights(kaiMemory, fcConfig.attrs.weightsNonTransposed);
 
     scratchPad = context->getScratchPad();
@@ -122,7 +122,7 @@ bool MatMulKleidiAIExecutor::update(const MemoryArgs& memory) {
     } else {
         M = outDims[0];
     }
-    const size_t lhsPackedSize = _kernel->getLHSPackedSize(M);
+    const size_t lhsPackedSize = _kernel->get_LHSPackedSize(M);
     if (lhsPackedSize > 0) {
         auto lhsPackedDesc = std::make_shared<CpuBlockedMemoryDesc>(i8, Shape({rnd_up(lhsPackedSize, 64)}));
         lhsPackedMem = scratchPad->createScratchPadMem(lhsPackedDesc);

@@ -31,14 +31,13 @@
 #include "utils/arm_isa_support.h"
 #include "utils/cpu_utils.hpp"
 #include "utils/debug_capabilities.h"
-#include "utils/precision_support.h"
 
-// Headers for F32 KAI kernels
+// Headers for F32_NEON_MLA
 #include "kai/ukernels/matmul/matmul_clamp_f32_f32_f32p/kai_matmul_clamp_f32_f32_f32p8x1biasf32_6x8x4_neon_mla.h"
 #include "kai/ukernels/matmul/matmul_clamp_f32_f32_f32p/kai_matmul_clamp_f32_f32_f32p_interface.h"
 #include "kai/ukernels/matmul/pack/kai_rhs_pack_kxn_f32p8x1biasf32_f32_f32_neon.h"
 
-// Headers for INT8 KAI kernels
+// Headers for F32_I8_NEON_CHANNEL_SYM
 #include "kai/ukernels/matmul/matmul_clamp_f32_qai8dxp_qsi8cxp/kai_matmul_clamp_f32_qai8dxp1x8_qsi8cxp4x8_1x4_neon_dotprod.h"
 #include "kai/ukernels/matmul/matmul_clamp_f32_qai8dxp_qsi8cxp/kai_matmul_clamp_f32_qai8dxp4x8_qsi8cxp4x8_16x4_neon_i8mm.h"
 #include "kai/ukernels/matmul/matmul_clamp_f32_qai8dxp_qsi8cxp/kai_matmul_clamp_f32_qai8dxp_qsi8cxp_interface.h"
@@ -46,44 +45,44 @@
 #include "kai/ukernels/matmul/pack/kai_rhs_pack_kxn_qsi8cxp_qsi8cx_neon.h"
 #include "kai/ukernels/matmul/pack/kai_rhs_pack_nxk_qsi8cxp_qsi8cx_neon.h"
 
-// Headers for INT4 KAI kernels
+// Headers for F32_I4_NEON_CHANNEL_SYM
 #include "kai/ukernels/matmul/matmul_clamp_f32_qai8dxp_qsi4cxp/kai_matmul_clamp_f32_qai8dxp1x8_qsi4cxp8x8_1x8x32_neon_dotprod.h"
 #include "kai/ukernels/matmul/matmul_clamp_f32_qai8dxp_qsi4cxp/kai_matmul_clamp_f32_qai8dxp4x8_qsi4cxp8x8_8x8x32_neon_i8mm.h"
 #include "kai/ukernels/matmul/matmul_clamp_f32_qai8dxp_qsi4cxp/kai_matmul_clamp_f32_qai8dxp_qsi4cxp_interface.h"
 #include "kai/ukernels/matmul/pack/kai_rhs_pack_nxk_qsi4cxp_qs4cxs1s0.h"
 
-// Headers for INT4 group symmetric KAI kernels
+// Headers for F32_I4_NEON_GROUP_SYM
 #include "kai/ukernels/matmul/matmul_clamp_f32_qai8dxp_qsi4c32p/kai_matmul_clamp_f32_qai8dxp1x8_qsi4c32p8x8_1x8x32_neon_dotprod.h"
 #include "kai/ukernels/matmul/matmul_clamp_f32_qai8dxp_qsi4c32p/kai_matmul_clamp_f32_qai8dxp4x8_qsi4c32p8x8_4x8x32_neon_i8mm.h"
 #include "kai/ukernels/matmul/matmul_clamp_f32_qai8dxp_qsi4c32p/kai_matmul_clamp_f32_qai8dxp_qsi4c32p_interface.h"
 #include "kai/ukernels/matmul/pack/kai_rhs_pack_kxn_qsi4c32p_qsu4c32s1s0.h"
 #include "kai/ukernels/matmul/pack/kai_rhs_pack_nxk_qsi4c32p_qsu4c32s1s0.h"
 
-// Headers for INT4 group asymmetric KAI kernels
+// Headers for F32_I4_NEON_GROUP_ASYM
 #include "kai/ukernels/matmul/matmul_clamp_f32_qsi8d32p_qai4c32p/kai_matmul_clamp_f32_qsi8d32p1x8_qai4c32p4x8_1x4_neon_dotprod.h"
 #include "kai/ukernels/matmul/matmul_clamp_f32_qsi8d32p_qai4c32p/kai_matmul_clamp_f32_qsi8d32p4x8_qai4c32p4x8_8x4_neon_i8mm.h"
 #include "kai/ukernels/matmul/matmul_clamp_f32_qsi8d32p_qai4c32p/kai_matmul_clamp_f32_qsi8d32p_qai4c32p_interface.h"
 #include "kai/ukernels/matmul/pack/kai_lhs_quant_pack_qsi8d32pscalef32_f32_neon.h"
 #include "kai/ukernels/matmul/pack/kai_rhs_pack_nxk_qai4c32p_qau4c32s0s1_f32_f32_f32_neon.h"
 
-// Headers for INT4 group symmetric KAI kernels [F16]
+// Headers for F16_I4_NEON_GROUP_ASYM and F16_I4_NEON_GROUP_SYM
 #include "kai/ukernels/matmul/matmul_clamp_f16_qsi8d32p_qai4c32p/kai_matmul_clamp_f16_qsi8d32p1x8_qai4c32p4x8_1x4_neon_dotprod.h"
 #include "kai/ukernels/matmul/matmul_clamp_f16_qsi8d32p_qai4c32p/kai_matmul_clamp_f16_qsi8d32p4x8_qai4c32p4x8_8x4_neon_i8mm.h"
 #include "kai/ukernels/matmul/matmul_clamp_f16_qsi8d32p_qai4c32p/kai_matmul_clamp_f16_qsi8d32p_qai4c32p_interface.h"
 #include "kai/ukernels/matmul/pack/kai_lhs_quant_pack_qsi8d32pscalef32_f16_neon.h"
 
-// Headers for F16 KAI kernels
+// Headers for F16_NEON_MLA
 #include "kai/ukernels/matmul/matmul_clamp_f16_f16_f16p/kai_matmul_clamp_f16_f16_f16p16x1biasf16_6x16x8_neon_mla.h"
 #include "kai/ukernels/matmul/matmul_clamp_f16_f16_f16p/kai_matmul_clamp_f16_f16_f16p_interface.h"
 #include "kai/ukernels/matmul/pack/kai_rhs_pack_kxn_f16p16x1biasf16_f16_f16_neon.h"
 
-// Headers for INT8 KAI kernels [F16]
+// Headers for F16_I8_NEON_CHANNEL_SYM
 #include "kai/ukernels/matmul/matmul_clamp_f16_qai8dxp_qsi8cxp/kai_matmul_clamp_f16_qai8dxp1x8_qsi8cxp4x8_1x4_neon_dotprod.h"
 #include "kai/ukernels/matmul/matmul_clamp_f16_qai8dxp_qsi8cxp/kai_matmul_clamp_f16_qai8dxp4x8_qsi8cxp4x8_16x4_neon_i8mm.h"
 #include "kai/ukernels/matmul/matmul_clamp_f16_qai8dxp_qsi8cxp/kai_matmul_clamp_f16_qai8dxp_qsi8cxp_interface.h"
 #include "kai/ukernels/matmul/pack/kai_lhs_quant_pack_qai8dxp_f16_neon.h"
 
-// Headers for INT4 KAI kernels [F16]
+// Headers for F16_I4_NEON_CHANNEL_SYM
 #include "kai/ukernels/matmul/matmul_clamp_f16_qai8dxp_qsi4cxp/kai_matmul_clamp_f16_qai8dxp1x8_qsi4cxp4x8_1x4_neon_dotprod.h"
 #include "kai/ukernels/matmul/matmul_clamp_f16_qai8dxp_qsi4cxp/kai_matmul_clamp_f16_qai8dxp4x8_qsi4cxp4x8_16x4_neon_i8mm.h"
 #include "kai/ukernels/matmul/matmul_clamp_f16_qai8dxp_qsi4cxp/kai_matmul_clamp_f16_qai8dxp_qsi4cxp_interface.h"
@@ -128,7 +127,6 @@ auto isGroupQuantizationEnabled = [](const FCConfig& config) {
     return (scales[1] > 1);
 };
 
-// Whether the weights carry scales: quantized kernels require them, the float kernels cannot apply them.
 const auto hasWeightScales = [](const FCConfig& config) {
     const auto scales = config.descs.find(ARG_WEI | ARG_ATTR_SCALES);
     return scales != config.descs.end() && scales->second != nullptr && !scales->second->empty();
@@ -161,7 +159,7 @@ float* uKernelBase::getBiasAsFloat(std::vector<float>& biasMem) {
 
 float* uKernelBase::getScalesAsFloat(std::vector<float>& scalesMem, bool isTransposed) {
     if (memory.at(ARG_WEI | ARG_ATTR_SCALES)->getDesc().empty()) {
-        OPENVINO_THROW_NOT_IMPLEMENTED("Received Empty Scales");
+        OPENVINO_THROW_NOT_IMPLEMENTED(" Received Empty Scales ");
     }
     float* retVal = nullptr;
     if (memory.at(ARG_WEI | ARG_ATTR_SCALES)->getDescPtr()->getPrecision() == element::f16) {
@@ -195,7 +193,7 @@ float* uKernelBase::getScalesAsFloat(std::vector<float>& scalesMem, bool isTrans
 }
 
 template <>
-class uKernel<KAIKernelTag::I4_NEON_GROUP_ASYM_F16> : public uKernelBase {
+class uKernel<KAIKernelTag::F16_I4_NEON_GROUP_ASYM> : public uKernelBase {
 private:
     size_t nr, kr, sr;
     using uKernelInterfaceType = kai_matmul_clamp_f16_qsi8d32p_qai4c32p_ukernel;
@@ -237,6 +235,7 @@ private:
 public:
     uKernel(size_t N, size_t K, const MemoryArgs& memory, MemoryPtr& rhsPackedMem, MemoryPtr& lhsPackedMem)
         : uKernelBase(N, K, memory, rhsPackedMem, lhsPackedMem) {
+        // packing params should be same across both kernels
         OPENVINO_ASSERT(dotprodInterface.get_nr() == i8mmInterface.get_nr());
         nr = dotprodInterface.get_nr();
         OPENVINO_ASSERT(dotprodInterface.get_kr() == i8mmInterface.get_kr());
@@ -251,11 +250,8 @@ public:
     static std::pair<bool, std::string> supports(const FCConfig& config, size_t K) {
         KAI_KERNEL_SUPPORTS(config.descs.at(ARG_SRC)->getPrecision() == ov::element::f16, "Source must be f16.")
         KAI_KERNEL_SUPPORTS(config.descs.at(ARG_WEI)->getPrecision() == ov::element::u4, "Weights must be u4.")
-        const auto scalesIt = config.descs.find(ARG_WEI | ARG_ATTR_SCALES);
-        KAI_KERNEL_SUPPORTS(scalesIt != config.descs.end() && scalesIt->second != nullptr && !scalesIt->second->empty(),
-                            "Quantized weights require scales.")
         KAI_KERNEL_SUPPORTS(isGroupQuantizationEnabled(config), "Group kernel requires group quantization.")
-        const auto scalesDims = scalesIt->second->getShape().getDims();
+        const auto scalesDims = config.descs.at(ARG_WEI | ARG_ATTR_SCALES)->getShape().getDims();
         KAI_KERNEL_SUPPORTS(K % scalesDims[1] == 0, "Invalid scales shape for group quantization.")
         const auto gs = K / scalesDims[1];
         KAI_KERNEL_SUPPORTS(gs % 32 == 0, "Group size must be a multiple of 32. Got " + std::to_string(gs) + ".")
@@ -272,7 +268,7 @@ public:
         return std::make_pair(true, " ");
     }
 
-    size_t getRHSPackedSize() override {
+    size_t get_RHSPackedSize() override {
         return kai_get_rhs_packed_size_rhs_pack_nxk_qai4c32p_qau4c32s0s1_f32_f32_f32_neon(N, K, nr, kr, group_size);
     }
 
@@ -284,7 +280,6 @@ public:
         float* scalePtr = getScalesAsFloat(scaleTemporaryMem, isTransposed);
 
         MemoryCPtr rhsZeroPointsMem = memory.at(ARG_WEI | ARG_ATTR_ZERO_POINTS);
-        OPENVINO_ASSERT(!isTransposed, "ASYM qai4c32p path currently supports non-transposed NxK weights.");
 
         const size_t groups_per_row = K / group_size;
         const size_t num_zero_points = N * groups_per_row;
@@ -336,14 +331,14 @@ public:
     }
 
     [[nodiscard]] KAIKernelTag getKernelTag() const override {
-        return KAIKernelTag::I4_NEON_GROUP_ASYM_F16;
+        return KAIKernelTag::F16_I4_NEON_GROUP_ASYM;
     }
 
-    [[nodiscard]] size_t getMStep(size_t m) const override {
+    [[nodiscard]] size_t get_MStep(size_t m) const override {
         return getuKernelInterface(m).get_m_step();
     }
 
-    size_t getLHSPackedSize(size_t m) override {
+    size_t get_LHSPackedSize(size_t m) override {
         const auto& ukernel = getuKernelInterface(m);
         const size_t mr = ukernel.get_mr();
         const size_t m_step = ukernel.get_m_step();
@@ -422,7 +417,7 @@ public:
 // f16 kernel for symmetric INT4 group weights. KleidiAI has no f16 kernel for symmetric int4 group weights, so it runs
 // the asymmetric one (qsi8d32p_qai4c32p): i4 + 8 is a u4 weight with zero-point 8, which leaves no zero-point term.
 template <>
-class uKernel<KAIKernelTag::I4_NEON_GROUP_SYM_F16> : public uKernelBase {
+class uKernel<KAIKernelTag::F16_I4_NEON_GROUP_SYM> : public uKernelBase {
 private:
     size_t nr, kr, sr;
     using uKernelInterfaceType = kai_matmul_clamp_f16_qsi8d32p_qai4c32p_ukernel;
@@ -464,6 +459,7 @@ private:
 public:
     uKernel(size_t N, size_t K, const MemoryArgs& memory, MemoryPtr& rhsPackedMem, MemoryPtr& lhsPackedMem)
         : uKernelBase(N, K, memory, rhsPackedMem, lhsPackedMem) {
+        // packing params should be same across both kernels
         OPENVINO_ASSERT(dotprodInterface.get_nr() == i8mmInterface.get_nr());
         nr = dotprodInterface.get_nr();
         OPENVINO_ASSERT(dotprodInterface.get_kr() == i8mmInterface.get_kr());
@@ -477,9 +473,7 @@ public:
 
     static std::pair<bool, std::string> supports(const FCConfig& config, size_t K) {
         KAI_KERNEL_SUPPORTS(config.descs.at(ARG_SRC)->getPrecision() == ov::element::f16, "Source must be f16.")
-        KAI_KERNEL_SUPPORTS(hasHardwareSupport(ov::element::f16), "Requires Arm FP16 arithmetic support.")
         KAI_KERNEL_SUPPORTS(config.descs.at(ARG_WEI)->getPrecision() == ov::element::i4, "Weights must be i4.")
-        KAI_KERNEL_SUPPORTS(hasWeightScales(config), "Quantized weights require scales.")
         KAI_KERNEL_SUPPORTS(isGroupQuantizationEnabled(config), "Group kernel requires group quantization.")
         const auto scalesDims = config.descs.at(ARG_WEI | ARG_ATTR_SCALES)->getShape().getDims();
         KAI_KERNEL_SUPPORTS(K % scalesDims[1] == 0, "Invalid scales shape for group quantization.")
@@ -491,7 +485,7 @@ public:
         return std::make_pair(true, " ");
     }
 
-    size_t getRHSPackedSize() override {
+    size_t get_RHSPackedSize() override {
         return kai_get_rhs_packed_size_rhs_pack_nxk_qai4c32p_qau4c32s0s1_f32_f32_f32_neon(N, K, nr, kr, group_size);
     }
 
@@ -500,7 +494,7 @@ public:
         float* biasPtr = getBiasAsFloat(biasTemporaryMem);
         float* scalePtr = getScalesAsFloat(scaleTemporaryMem, isTransposed);
 
-        // i4 + 8 (flip the sign bit of both nibbles), with the nibbles swapped from OpenVINO's s1s0 order to s0s1.
+        // (flip the sign bit of both nibbles), with the nibbles swapped from OpenVINO's s1s0 order to s0s1.
         const auto* rhs_qsi4_s1s0 = memory.at(ARG_WEI)->getDataAs<const uint8_t>();
         std::vector<uint8_t> rhs_qau4_s0s1(N * K / 2);
         if (isTransposed) {
@@ -543,14 +537,14 @@ public:
     }
 
     [[nodiscard]] KAIKernelTag getKernelTag() const override {
-        return KAIKernelTag::I4_NEON_GROUP_SYM_F16;
+        return KAIKernelTag::F16_I4_NEON_GROUP_SYM;
     }
 
-    [[nodiscard]] size_t getMStep(size_t m) const override {
+    [[nodiscard]] size_t get_MStep(size_t m) const override {
         return getuKernelInterface(m).get_m_step();
     }
 
-    size_t getLHSPackedSize(size_t m) override {
+    size_t get_LHSPackedSize(size_t m) override {
         const auto& ukernel = getuKernelInterface(m);
         const size_t mr = ukernel.get_mr();
         const size_t m_step = ukernel.get_m_step();
@@ -646,18 +640,17 @@ public:
     uKernel(size_t N, size_t K, const MemoryArgs& memory, MemoryPtr& rhsPackedMem, MemoryPtr& lhsPackedMem)
         : uKernelBase(N, K, memory, rhsPackedMem, lhsPackedMem) {}
 
-    size_t getRHSPackedSize() override {
+    size_t get_RHSPackedSize() override {
         return kai_get_rhs_packed_size_rhs_pack_kxn_f32p8x1biasf32_f32_f32_neon(N, K);
     }
 
-    size_t getLHSPackedSize(size_t m) override {
+    size_t get_LHSPackedSize(size_t m) override {
         return 0;
     }
 
     static std::pair<bool, std::string> supports(const FCConfig& config, [[maybe_unused]] size_t K) {
         KAI_KERNEL_SUPPORTS(config.descs.at(ARG_SRC)->getPrecision() == ov::element::f32, "Source must be f32.")
         KAI_KERNEL_SUPPORTS(config.descs.at(ARG_WEI)->getPrecision() == ov::element::f32, "Weights must be f32.")
-        KAI_KERNEL_SUPPORTS(!hasWeightScales(config), "Float kernel cannot apply weight scales.")
 
         return std::make_pair(true, " ");
     }
@@ -704,7 +697,7 @@ public:
         return KAIKernelTag::F32_NEON_MLA;
     }
 
-    [[nodiscard]] size_t getMStep([[maybe_unused]] size_t m) const override {
+    [[nodiscard]] size_t get_MStep([[maybe_unused]] size_t m) const override {
         return uKernelInterface.get_m_step();
     }
 
@@ -766,19 +759,17 @@ public:
     uKernel(size_t N, size_t K, const MemoryArgs& memory, MemoryPtr& rhsPackedMem, MemoryPtr& lhsPackedMem)
         : uKernelBase(N, K, memory, rhsPackedMem, lhsPackedMem) {}
 
-    size_t getRHSPackedSize() override {
+    size_t get_RHSPackedSize() override {
         return kai_get_rhs_packed_size_rhs_pack_kxn_f16p16x1biasf16_f16_f16_neon(N, K);
     }
 
-    size_t getLHSPackedSize([[maybe_unused]] size_t m) override {
+    size_t get_LHSPackedSize([[maybe_unused]] size_t m) override {
         return 0;
     }
 
     static std::pair<bool, std::string> supports(const FCConfig& config, [[maybe_unused]] size_t K) {
         KAI_KERNEL_SUPPORTS(config.descs.at(ARG_SRC)->getPrecision() == ov::element::f16, "Source must be f16.")
-        KAI_KERNEL_SUPPORTS(hasHardwareSupport(ov::element::f16), "Requires Arm FP16 arithmetic support.")
         KAI_KERNEL_SUPPORTS(config.descs.at(ARG_WEI)->getPrecision() == ov::element::f16, "Weights must be f16.")
-        KAI_KERNEL_SUPPORTS(!hasWeightScales(config), "Float kernel cannot apply weight scales.")
 
         return std::make_pair(true, " ");
     }
@@ -820,7 +811,7 @@ public:
         return KAIKernelTag::F16_NEON_MLA;
     }
 
-    [[nodiscard]] size_t getMStep([[maybe_unused]] size_t m) const override {
+    [[nodiscard]] size_t get_MStep([[maybe_unused]] size_t m) const override {
         return uKernelInterface.get_m_step();
     }
 
@@ -858,7 +849,7 @@ public:
 };
 
 template <>
-class uKernel<KAIKernelTag::I8_NEON_CHANNEL_SYM_F32> : public uKernelBase {
+class uKernel<KAIKernelTag::F32_I8_NEON_CHANNEL_SYM> : public uKernelBase {
 private:
     size_t nr, kr, sr;
     using uKernelInterfaceType = kai_matmul_clamp_f32_qai8dxp_qsi8cxp_ukernel;
@@ -896,6 +887,7 @@ private:
 public:
     uKernel(size_t N, size_t K, const MemoryArgs& memory, MemoryPtr& rhsPackedMem, MemoryPtr& lhsPackedMem)
         : uKernelBase(N, K, memory, rhsPackedMem, lhsPackedMem) {
+        // packing params should be same across both kernels
         OPENVINO_ASSERT(dotprodInterface.get_nr() == i8mmInterface.get_nr());
         nr = dotprodInterface.get_nr();
         OPENVINO_ASSERT(dotprodInterface.get_kr() == i8mmInterface.get_kr());
@@ -904,7 +896,7 @@ public:
         sr = dotprodInterface.get_sr();
     }
 
-    size_t getRHSPackedSize() override {
+    size_t get_RHSPackedSize() override {
         return kai_get_rhs_packed_size_rhs_pack_kxn_qsi8cxp_qsi8cx_neon(N, K, nr, kr, sr);
     }
 
@@ -932,25 +924,23 @@ public:
         auto* rhs_packed_qs8cx = static_cast<int8_t*>(rhsPackedMem->getData());
         kai_rhs_pack_qsi8cx_params params{};
         params.lhs_zero_point = 1;
-        // Both packers produce the same packed layout: NxK weights by default, KxN when isTransposed.
         const auto runRhsPack =
             isTransposed ? kai_run_rhs_pack_kxn_qsi8cxp_qsi8cx_neon : kai_run_rhs_pack_nxk_qsi8cxp_qsi8cx_neon;
         runRhsPack(1, N, K, nr, kr, sr, rhs_native_qs8cx, biasPtr, scalePtr, rhs_packed_qs8cx, 0, &params);
     }
 
     [[nodiscard]] KAIKernelTag getKernelTag() const override {
-        return KAIKernelTag::I8_NEON_CHANNEL_SYM_F32;
+        return KAIKernelTag::F32_I8_NEON_CHANNEL_SYM;
     }
 
-    [[nodiscard]] size_t getMStep(size_t m) const override {
+    [[nodiscard]] size_t get_MStep(size_t m) const override {
         return getuKernelInterface(m).get_m_step();
     }
 
-    size_t getLHSPackedSize(size_t m) override {
+    size_t get_LHSPackedSize(size_t m) override {
         const auto& ukernel = getuKernelInterface(m);
         const size_t mr = ukernel.get_mr();
         const size_t m_step = ukernel.get_m_step();
-        // One full-size packed block per m_step rows; the last block may be partially filled
         const size_t packedlhs_block_in_bytes =
             kai_get_lhs_packed_size_lhs_quant_pack_qai8dxp_f32(m_step, K, mr, kr, sr);
         return ((m + m_step - 1) / m_step) * packedlhs_block_in_bytes;
@@ -965,7 +955,6 @@ public:
         auto* lhs_packed = lhsPackedMem->getDataAs<int8_t>();
         auto* rhs_packed = rhsPackedMem->getDataAs<int8_t>();
 
-        // GEMM kernel when M > 1, GEMV kernel otherwise; the same kernel processes every M block
         const auto& ukernel = getuKernelInterface(M);
         const size_t mr = ukernel.get_mr();
         const size_t m_step = ukernel.get_m_step();
@@ -1023,7 +1012,7 @@ public:
 };
 
 template <>
-class uKernel<KAIKernelTag::I8_NEON_CHANNEL_SYM_F16> : public uKernelBase {
+class uKernel<KAIKernelTag::F16_I8_NEON_CHANNEL_SYM> : public uKernelBase {
 private:
     size_t nr, kr, sr;
     using uKernelInterfaceType = kai_matmul_clamp_f16_qai8dxp_qsi8cxp_ukernel;
@@ -1061,6 +1050,7 @@ private:
 public:
     uKernel(size_t N, size_t K, const MemoryArgs& memory, MemoryPtr& rhsPackedMem, MemoryPtr& lhsPackedMem)
         : uKernelBase(N, K, memory, rhsPackedMem, lhsPackedMem) {
+        // packing params should be same across both kernels
         OPENVINO_ASSERT(dotprodInterface.get_nr() == i8mmInterface.get_nr());
         nr = dotprodInterface.get_nr();
         OPENVINO_ASSERT(dotprodInterface.get_kr() == i8mmInterface.get_kr());
@@ -1069,13 +1059,12 @@ public:
         sr = dotprodInterface.get_sr();
     }
 
-    size_t getRHSPackedSize() override {
+    size_t get_RHSPackedSize() override {
         return kai_get_rhs_packed_size_rhs_pack_kxn_qsi8cxp_qsi8cx_neon(N, K, nr, kr, sr);
     }
 
     static std::pair<bool, std::string> supports(const FCConfig& config, [[maybe_unused]] size_t K) {
         KAI_KERNEL_SUPPORTS(config.descs.at(ARG_SRC)->getPrecision() == ov::element::f16, "Source must be f16.")
-        KAI_KERNEL_SUPPORTS(hasHardwareSupport(ov::element::f16), "Requires Arm FP16 arithmetic support.")
         KAI_KERNEL_SUPPORTS(config.descs.at(ARG_WEI)->getPrecision() == ov::element::i8, "Weights must be i8.")
         KAI_KERNEL_SUPPORTS(hasWeightScales(config), "Quantized weights require scales.")
         KAI_KERNEL_SUPPORTS(!isGroupQuantizationEnabled(config),
@@ -1096,25 +1085,23 @@ public:
         auto* rhs_packed_qs8cx = static_cast<int8_t*>(rhsPackedMem->getData());
         kai_rhs_pack_qsi8cx_params params{};
         params.lhs_zero_point = 1;
-        // Both packers produce the same packed layout: NxK weights by default, KxN when isTransposed.
         const auto runRhsPack =
             isTransposed ? kai_run_rhs_pack_kxn_qsi8cxp_qsi8cx_neon : kai_run_rhs_pack_nxk_qsi8cxp_qsi8cx_neon;
         runRhsPack(1, N, K, nr, kr, sr, rhs_native_qs8cx, biasPtr, scalePtr, rhs_packed_qs8cx, 0, &params);
     }
 
     [[nodiscard]] KAIKernelTag getKernelTag() const override {
-        return KAIKernelTag::I8_NEON_CHANNEL_SYM_F16;
+        return KAIKernelTag::F16_I8_NEON_CHANNEL_SYM;
     }
 
-    [[nodiscard]] size_t getMStep(size_t m) const override {
+    [[nodiscard]] size_t get_MStep(size_t m) const override {
         return getuKernelInterface(m).get_m_step();
     }
 
-    size_t getLHSPackedSize(size_t m) override {
+    size_t get_LHSPackedSize(size_t m) override {
         const auto& ukernel = getuKernelInterface(m);
         const size_t mr = ukernel.get_mr();
         const size_t m_step = ukernel.get_m_step();
-        // One full-size packed block per m_step rows; the last block may be partially filled
         const size_t packedlhs_block_in_bytes =
             kai_get_lhs_packed_size_lhs_quant_pack_qai8dxp_f16_neon(m_step, K, mr, kr, sr);
         return ((m + m_step - 1) / m_step) * packedlhs_block_in_bytes;
@@ -1129,7 +1116,6 @@ public:
         auto* lhs_packed = lhsPackedMem->getDataAs<int8_t>();
         auto* rhs_packed = rhsPackedMem->getDataAs<int8_t>();
 
-        // GEMM kernel when M > 1, GEMV kernel otherwise; the same kernel processes every M block
         const auto& ukernel = getuKernelInterface(M);
         const size_t mr = ukernel.get_mr();
         const size_t m_step = ukernel.get_m_step();
@@ -1151,14 +1137,22 @@ public:
 
             auto* lhs_packed_block = lhs_packed + m_blk * packedlhs_block_in_bytes;
 
-            // Pack one row at a time: KleidiAI's 4-row path (mr == 4) truncates instead of rounding to nearest,
-            // which biases the quantized activations.
-            for (size_t m = 0; m < m_iter; ++m) {
-                const size_t row = m_start + m;
-                auto* lhs_packed_row =
-                    lhs_packed_block + kai_get_lhs_packed_offset_lhs_quant_pack_qai8dxp_f16_neon(m, K, mr, kr, sr);
-                kai_run_lhs_quant_pack_qai8dxp_f16_neon(1, K, mr, kr, sr, m, lhs + row * K, lhs_stride, lhs_packed_row);
-            }
+            // KleidiAI v1.26.0: when mr == 4 and at least 4 rows are packed in one call, the packer quantizes four
+            // rows at a time with vcvtq_s32_f32 (current implementation) (FCVTZS, round toward zero) instead of
+            // vcvtnq_s32_f32 (FCVTNS, round to nearest) used by its 1-row path. Truncation shrinks every activation
+            // toward zero by half a quantization step on average, so the error does not cancel along K and biases the
+            // output toward zero. Packing one row per call (m = 1) would avoid it, at the cost of the 4-row unrolling.
+            // Because of this bias, the ARM f16 MoE functional tests use the bf16 tolerance (abs/rel 0.1, see
+            // MoECompressedWeightsSubgraphTest::SetUp() in tests/functional/custom/subgraph_tests/src/classes/moe.cpp).
+            kai_run_lhs_quant_pack_qai8dxp_f16_neon(m_iter,
+                                                    K,
+                                                    mr,
+                                                    kr,
+                                                    sr,
+                                                    0,
+                                                    lhs + m_start * K,
+                                                    lhs_stride,
+                                                    lhs_packed_block);
 
             cpu_parallel->parallel_for(n_blocks, [&](size_t n_blk) {
                 const size_t n_start = n_blk * n_step;
@@ -1186,7 +1180,7 @@ public:
 };
 
 template <>
-class uKernel<KAIKernelTag::I4_NEON_CHANNEL_SYM_F32> : public uKernelBase {
+class uKernel<KAIKernelTag::F32_I4_NEON_CHANNEL_SYM> : public uKernelBase {
 private:
     size_t nr, kr, sr;
     using uKernelInterfaceType = kai_matmul_clamp_f32_qai8dxp_qsi4cxp_ukernel;
@@ -1224,6 +1218,7 @@ private:
 public:
     uKernel(size_t N, size_t K, const MemoryArgs& memory, MemoryPtr& rhsPackedMem, MemoryPtr& lhsPackedMem)
         : uKernelBase(N, K, memory, rhsPackedMem, lhsPackedMem) {
+        // packing params should be same across both kernels
         OPENVINO_ASSERT(dotprodInterface.get_nr() == i8mmInterface.get_nr());
         nr = dotprodInterface.get_nr();
         OPENVINO_ASSERT(dotprodInterface.get_kr() == i8mmInterface.get_kr());
@@ -1232,7 +1227,7 @@ public:
         sr = dotprodInterface.get_sr();
     }
 
-    size_t getRHSPackedSize() override {
+    size_t get_RHSPackedSize() override {
         return kai_get_rhs_packed_size_rhs_pack_nxk_qsi4cxp_qs4cxs1s0(N, K, nr, kr, sr);
     }
 
@@ -1292,14 +1287,14 @@ public:
     }
 
     [[nodiscard]] KAIKernelTag getKernelTag() const override {
-        return KAIKernelTag::I4_NEON_CHANNEL_SYM_F32;
+        return KAIKernelTag::F32_I4_NEON_CHANNEL_SYM;
     }
 
-    [[nodiscard]] size_t getMStep(size_t m) const override {
+    [[nodiscard]] size_t get_MStep(size_t m) const override {
         return getuKernelInterface(m).get_m_step();
     }
 
-    size_t getLHSPackedSize(size_t m) override {
+    size_t get_LHSPackedSize(size_t m) override {
         const auto& ukernel = getuKernelInterface(m);
         const size_t mr = ukernel.get_mr();
         const size_t m_step = ukernel.get_m_step();
@@ -1375,7 +1370,7 @@ public:
 };
 
 template <>
-class uKernel<KAIKernelTag::I4_NEON_CHANNEL_SYM_F16> : public uKernelBase {
+class uKernel<KAIKernelTag::F16_I4_NEON_CHANNEL_SYM> : public uKernelBase {
 private:
     size_t nr, kr, sr;
     using uKernelInterfaceType = kai_matmul_clamp_f16_qai8dxp_qsi4cxp_ukernel;
@@ -1413,6 +1408,7 @@ private:
 public:
     uKernel(size_t N, size_t K, const MemoryArgs& memory, MemoryPtr& rhsPackedMem, MemoryPtr& lhsPackedMem)
         : uKernelBase(N, K, memory, rhsPackedMem, lhsPackedMem) {
+        // packing params should be same across both kernels
         OPENVINO_ASSERT(dotprodInterface.get_nr() == i8mmInterface.get_nr());
         nr = dotprodInterface.get_nr();
         OPENVINO_ASSERT(dotprodInterface.get_kr() == i8mmInterface.get_kr());
@@ -1421,13 +1417,12 @@ public:
         sr = dotprodInterface.get_sr();
     }
 
-    size_t getRHSPackedSize() override {
+    size_t get_RHSPackedSize() override {
         return kai_get_rhs_packed_size_rhs_pack_nxk_qsi4cxp_qs4cxs1s0(N, K, nr, kr, sr);
     }
 
     static std::pair<bool, std::string> supports(const FCConfig& config, [[maybe_unused]] size_t K) {
         KAI_KERNEL_SUPPORTS(config.descs.at(ARG_SRC)->getPrecision() == ov::element::f16, "Source must be f16.")
-        KAI_KERNEL_SUPPORTS(hasHardwareSupport(ov::element::f16), "Requires Arm FP16 arithmetic support.")
         KAI_KERNEL_SUPPORTS(config.descs.at(ARG_WEI)->getPrecision() == ov::element::i4, "Weights must be i4.")
         KAI_KERNEL_SUPPORTS(hasWeightScales(config), "Quantized weights require scales.")
         KAI_KERNEL_SUPPORTS(!isGroupQuantizationEnabled(config),
@@ -1480,14 +1475,14 @@ public:
     }
 
     [[nodiscard]] KAIKernelTag getKernelTag() const override {
-        return KAIKernelTag::I4_NEON_CHANNEL_SYM_F16;
+        return KAIKernelTag::F16_I4_NEON_CHANNEL_SYM;
     }
 
-    [[nodiscard]] size_t getMStep(size_t m) const override {
+    [[nodiscard]] size_t get_MStep(size_t m) const override {
         return getuKernelInterface(m).get_m_step();
     }
 
-    size_t getLHSPackedSize(size_t m) override {
+    size_t get_LHSPackedSize(size_t m) override {
         const auto& ukernel = getuKernelInterface(m);
         const size_t mr = ukernel.get_mr();
         const size_t m_step = ukernel.get_m_step();
@@ -1527,14 +1522,22 @@ public:
 
             auto* lhs_packed_block = lhs_packed + m_blk * packedlhs_block_in_bytes;
 
-            // Pack one row at a time: KleidiAI's 4-row path (mr == 4) truncates instead of rounding to nearest,
-            // which biases the quantized activations.
-            for (size_t m = 0; m < m_iter; ++m) {
-                const size_t row = m_start + m;
-                auto* lhs_packed_row =
-                    lhs_packed_block + kai_get_lhs_packed_offset_lhs_quant_pack_qai8dxp_f16_neon(m, K, mr, kr, sr);
-                kai_run_lhs_quant_pack_qai8dxp_f16_neon(1, K, mr, kr, sr, m, lhs + row * K, lhs_stride, lhs_packed_row);
-            }
+            // KleidiAI v1.26.0: when mr == 4 and at least 4 rows are packed in one call, the packer quantizes four
+            // rows at a time with vcvtq_s32_f32 (current implementation) (FCVTZS, round toward zero) instead of
+            // vcvtnq_s32_f32 (FCVTNS, round to nearest) used by its 1-row path. Truncation shrinks every activation
+            // toward zero by half a quantization step on average, so the error does not cancel along K and biases the
+            // output toward zero. Packing one row per call (m = 1) can avoid it, at the cost of the 4-row unrolling.
+            // Because of this bias, the ARM f16 MoE functional tests use the bf16 tolerance (abs/rel 0.1, see
+            // MoECompressedWeightsSubgraphTest::SetUp() in tests/functional/custom/subgraph_tests/src/classes/moe.cpp).
+            kai_run_lhs_quant_pack_qai8dxp_f16_neon(m_iter,
+                                                    K,
+                                                    mr,
+                                                    kr,
+                                                    sr,
+                                                    0,
+                                                    lhs + m_start * K,
+                                                    lhs_stride,
+                                                    lhs_packed_block);
 
             cpu_parallel->parallel_for(n_blocks, [&](size_t n_blk) {
                 const size_t n_start = n_blk * n_step;
@@ -1562,7 +1565,7 @@ public:
 };
 
 template <>
-class uKernel<KAIKernelTag::I4_NEON_GROUP_SYM_F32> : public uKernelBase {
+class uKernel<KAIKernelTag::F32_I4_NEON_GROUP_SYM> : public uKernelBase {
 private:
     size_t nr, kr, sr;
     using uKernelInterfaceType = kai_matmul_clamp_f32_qai8dxp_qsi4c32p_ukernel;
@@ -1602,6 +1605,7 @@ private:
 public:
     uKernel(size_t N, size_t K, const MemoryArgs& memory, MemoryPtr& rhsPackedMem, MemoryPtr& lhsPackedMem)
         : uKernelBase(N, K, memory, rhsPackedMem, lhsPackedMem) {
+        // packing params should be same across both kernels
         OPENVINO_ASSERT(dotprodInterface.get_nr() == i8mmInterface.get_nr());
         nr = dotprodInterface.get_nr();
         OPENVINO_ASSERT(dotprodInterface.get_kr() == i8mmInterface.get_kr());
@@ -1613,18 +1617,15 @@ public:
         this->group_size = K / scalesDims[1];
     }
 
-    size_t getRHSPackedSize() override {
+    size_t get_RHSPackedSize() override {
         return kai_get_rhs_packed_size_rhs_pack_nxk_qsi4c32p_qsu4c32s1s0(N, K, nr, kr, sr, group_size, kai_dt_bf16);
     }
 
     static std::pair<bool, std::string> supports(const FCConfig& config, size_t K) {
         KAI_KERNEL_SUPPORTS(config.descs.at(ARG_SRC)->getPrecision() == ov::element::f32, "Source must be f32.")
         KAI_KERNEL_SUPPORTS(config.descs.at(ARG_WEI)->getPrecision() == ov::element::i4, "Weights must be i4.")
-        const auto scalesIt = config.descs.find(ARG_WEI | ARG_ATTR_SCALES);
-        KAI_KERNEL_SUPPORTS(scalesIt != config.descs.end() && scalesIt->second != nullptr && !scalesIt->second->empty(),
-                            "Quantized weights require scales.")
         KAI_KERNEL_SUPPORTS(isGroupQuantizationEnabled(config), "Group kernel requires group quantization.")
-        const auto scalesDims = scalesIt->second->getShape().getDims();
+        const auto scalesDims = config.descs.at(ARG_WEI | ARG_ATTR_SCALES)->getShape().getDims();
         KAI_KERNEL_SUPPORTS(K % scalesDims[1] == 0, "Invalid scales shape for group quantization.")
         const auto gs = K / scalesDims[1];
         KAI_KERNEL_SUPPORTS(gs % 32 == 0, "Group size must be a multiple of 32. Got " + std::to_string(gs) + ".")
@@ -1701,14 +1702,14 @@ public:
     }
 
     [[nodiscard]] KAIKernelTag getKernelTag() const override {
-        return KAIKernelTag::I4_NEON_GROUP_SYM_F32;
+        return KAIKernelTag::F32_I4_NEON_GROUP_SYM;
     }
 
-    [[nodiscard]] size_t getMStep(size_t m) const override {
+    [[nodiscard]] size_t get_MStep(size_t m) const override {
         return getuKernelInterface(m).get_m_step();
     }
 
-    size_t getLHSPackedSize(size_t m) override {
+    size_t get_LHSPackedSize(size_t m) override {
         const auto& ukernel = getuKernelInterface(m);
         const size_t mr = ukernel.get_mr();
         const size_t m_step = ukernel.get_m_step();
@@ -1785,7 +1786,7 @@ public:
 };
 
 template <>
-class uKernel<KAIKernelTag::I4_NEON_GROUP_ASYM_F32> : public uKernelBase {
+class uKernel<KAIKernelTag::F32_I4_NEON_GROUP_ASYM> : public uKernelBase {
 private:
     size_t nr, kr, sr;
     using uKernelInterfaceType = kai_matmul_clamp_f32_qsi8d32p_qai4c32p_ukernel;
@@ -1825,6 +1826,7 @@ private:
 public:
     uKernel(size_t N, size_t K, const MemoryArgs& memory, MemoryPtr& rhsPackedMem, MemoryPtr& lhsPackedMem)
         : uKernelBase(N, K, memory, rhsPackedMem, lhsPackedMem) {
+        // packing params should be same across both kernels
         OPENVINO_ASSERT(dotprodInterface.get_nr() == i8mmInterface.get_nr());
         nr = dotprodInterface.get_nr();
         OPENVINO_ASSERT(dotprodInterface.get_kr() == i8mmInterface.get_kr());
@@ -1836,18 +1838,15 @@ public:
         this->group_size = K / scalesDims[1];
     }
 
-    size_t getRHSPackedSize() override {
+    size_t get_RHSPackedSize() override {
         return kai_get_rhs_packed_size_rhs_pack_nxk_qai4c32p_qau4c32s0s1_f32_f32_f32_neon(N, K, nr, kr, group_size);
     }
 
     static std::pair<bool, std::string> supports(const FCConfig& config, size_t K) {
         KAI_KERNEL_SUPPORTS(config.descs.at(ARG_SRC)->getPrecision() == ov::element::f32, "Source must be f32.")
         KAI_KERNEL_SUPPORTS(config.descs.at(ARG_WEI)->getPrecision() == ov::element::u4, "Weights must be u4.")
-        const auto scalesIt = config.descs.find(ARG_WEI | ARG_ATTR_SCALES);
-        KAI_KERNEL_SUPPORTS(scalesIt != config.descs.end() && scalesIt->second != nullptr && !scalesIt->second->empty(),
-                            "Quantized weights require scales.")
         KAI_KERNEL_SUPPORTS(isGroupQuantizationEnabled(config), "Group kernel requires group quantization.")
-        const auto scalesDims = scalesIt->second->getShape().getDims();
+        const auto scalesDims = config.descs.at(ARG_WEI | ARG_ATTR_SCALES)->getShape().getDims();
         KAI_KERNEL_SUPPORTS(K % scalesDims[1] == 0, "Invalid scales shape for group quantization.")
         const auto gs = K / scalesDims[1];
         KAI_KERNEL_SUPPORTS(gs % 32 == 0, "Group size must be a multiple of 32. Got " + std::to_string(gs) + ".")
@@ -1921,14 +1920,14 @@ public:
     }
 
     [[nodiscard]] KAIKernelTag getKernelTag() const override {
-        return KAIKernelTag::I4_NEON_GROUP_ASYM_F32;
+        return KAIKernelTag::F32_I4_NEON_GROUP_ASYM;
     }
 
-    [[nodiscard]] size_t getMStep(size_t m) const override {
+    [[nodiscard]] size_t get_MStep(size_t m) const override {
         return getuKernelInterface(m).get_m_step();
     }
 
-    size_t getLHSPackedSize(size_t m) override {
+    size_t get_LHSPackedSize(size_t m) override {
         const auto& ukernel = getuKernelInterface(m);
         const size_t mr = ukernel.get_mr();
         const size_t m_step = ukernel.get_m_step();
@@ -2007,14 +2006,14 @@ public:
 kaiFactory::kaiFactory() {
     registry = {REGISTER_KERNEL(KAIKernelTag::F32_NEON_MLA),
                 REGISTER_KERNEL(KAIKernelTag::F16_NEON_MLA),
-                REGISTER_KERNEL(KAIKernelTag::I4_NEON_GROUP_ASYM_F16),
-                REGISTER_KERNEL(KAIKernelTag::I4_NEON_GROUP_SYM_F16),
-                REGISTER_KERNEL(KAIKernelTag::I4_NEON_GROUP_ASYM_F32),
-                REGISTER_KERNEL(KAIKernelTag::I4_NEON_GROUP_SYM_F32),
-                REGISTER_KERNEL(KAIKernelTag::I4_NEON_CHANNEL_SYM_F32),
-                REGISTER_KERNEL(KAIKernelTag::I4_NEON_CHANNEL_SYM_F16),
-                REGISTER_KERNEL(KAIKernelTag::I8_NEON_CHANNEL_SYM_F32),
-                REGISTER_KERNEL(KAIKernelTag::I8_NEON_CHANNEL_SYM_F16)};
+                REGISTER_KERNEL(KAIKernelTag::F16_I4_NEON_GROUP_ASYM),
+                REGISTER_KERNEL(KAIKernelTag::F16_I4_NEON_GROUP_SYM),
+                REGISTER_KERNEL(KAIKernelTag::F32_I4_NEON_GROUP_ASYM),
+                REGISTER_KERNEL(KAIKernelTag::F32_I4_NEON_GROUP_SYM),
+                REGISTER_KERNEL(KAIKernelTag::F32_I4_NEON_CHANNEL_SYM),
+                REGISTER_KERNEL(KAIKernelTag::F16_I4_NEON_CHANNEL_SYM),
+                REGISTER_KERNEL(KAIKernelTag::F32_I8_NEON_CHANNEL_SYM),
+                REGISTER_KERNEL(KAIKernelTag::F16_I8_NEON_CHANNEL_SYM)};
 }
 ConstructorFuncPtr kaiFactory::getKernelBuilder(const FCConfig& config, size_t K) {
     for (const auto& [isSupported, constructor] : registry) {

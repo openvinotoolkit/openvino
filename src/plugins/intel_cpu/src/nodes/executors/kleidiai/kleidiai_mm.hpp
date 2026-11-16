@@ -32,12 +32,12 @@ public:
 private:
     static bool isGroupQuantizationEnabled(const MemoryArgs& memory);
     DnnlScratchPadPtr scratchPad;
+    MemoryArgs kaiMemory;
     MemoryPtr rhsPackedMem;
     MemoryPtr lhsPackedMem;
     size_t M = 0UL, N = 0UL, K = 0UL;
     ExecutorContext::CPtr executorContext;
     std::unique_ptr<kai_common::uKernelBase> _kernel;
-    MemoryArgs kaiMemory;
 };
 
 using MatMulKleidiAIExecutorPtr = std::shared_ptr<MatMulKleidiAIExecutor>;

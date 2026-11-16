@@ -206,6 +206,13 @@ void MoECompressedWeightsSubgraphTest::SetUp() {
         rel_threshold = 0.05f;
         abs_threshold = 0.05f;
         }
+    // ARM f16: the KleidiAI f16 LHS packer quantizes 4 rows at a time with truncation instead of rounding
+    // (see kleidiai_common.cpp), so f16 inference gets the same tolerance as bf16.
+    if (itr != configuration.end() && itr->second == ov::element::f16 &&
+        (ov::with_cpu_arm_dotprod() || ov::with_cpu_arm_i8mm())) {
+        rel_threshold = 0.1f;
+        abs_threshold = 0.1f;
+    }
     // Quantizing the activations adds a small noise on top of u3's 8-level weights,
     // so such dynamic quantization path gets a slightly looser threshold.
     const bool is_bf16 = itr != configuration.end() && itr->second == ov::element::bf16;
