@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "assign_inst.h"
+#include "concatenation_inst.h"
 #include "condition_inst.h"
 #include "convert_color_inst.h"
 #include "fully_connected_inst.h"
@@ -19,6 +20,16 @@
 using namespace cldnn;
 
 namespace {
+// True if some user of the node is a concatenation optimized to work in place (the node is then a slot of its buffer).
+bool has_in_place_concat_user(const program_node& n) {
+    for (const auto* u : n.get_users()) {
+        if (u->is_type<concatenation>() && u->can_be_optimized()) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void eliminate_pad_for_onednn_impl(program& p, program_node& node) {
     // Padded offsets aren't supported by onednn kernels
     bool has_paddings = false;
@@ -82,7 +93,10 @@ void eliminate_pad_for_onednn_impl(program& p, program_node& node) {
                     layout_wo_padding.data_padding = cldnn::padding{};
                     layout_wo_padding.data_padding._lower_size[1] = in_layout.data_padding._lower_size[1];
                     layout_wo_padding.data_padding._upper_size[1] = in_layout.data_padding._upper_size[1];
-                    if (input.is_type<reorder>()) {
+                    // F7: an in-place concat predecessor's padding positions it inside the concat buffer (set earlier by
+                    // prepare_buffer_fusing); clearing it would make the predecessor write at the wrong offsets and corrupt the
+                    // concat output. Give this node an unpadded copy instead, exactly as for non-reorder inputs.
+                    if (input.is_type<reorder>() && !has_in_place_concat_user(input)) {
                         input.set_output_padding(padding());
                         input.set_output_layout(layout_wo_padding, false, port);
                     } else {
