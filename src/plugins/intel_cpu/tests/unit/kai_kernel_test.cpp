@@ -363,7 +363,9 @@ TEST_P(KaiKernelTest, MatchesReference) {
     const size_t lhsPackedSize = ukernel->getLHSPackedSize(M);
     lhsPackedMem = makeBuffer(lhsPackedSize);
 
-    ukernel->execute(cpuParallel, M, K, dstMem, memory[ARG_SRC]);
+    // The kernel reads src / dst from the memory arguments it was created with
+    memory[ARG_DST] = dstMem;
+    ukernel->execute(cpuParallel, M);
 
     const bool quantizedLhs = !format.weiPrc.is_real();
     const bool f16 = format.srcPrc == ov::element::f16;
