@@ -19,6 +19,7 @@
 #include <memory>
 #include <mutex>
 #include <map>
+#include <optional>
 #include <utility>
 #include <set>
 
@@ -142,6 +143,13 @@ public:
             bool no_optimizations = false,
             bool is_body_program = false);
 
+    program(engine& engine_ref,
+            std::set<std::shared_ptr<program_node>> const& nodes,
+            const ExecutionConfig& config,
+            std::shared_ptr<ov::threading::IStreamsExecutor> task_executor,
+            bool is_internal,
+            std::optional<std::map<primitive_type_id, bool>> onednn_impls = std::nullopt);
+
     explicit program(engine& engine,
                 const ExecutionConfig& config = {});
     ~program();
@@ -178,6 +186,10 @@ public:
     bool contains_state(const std::string& variable_id);
     const std::vector<primitive_id>& get_initializers(const std::string& variable_id) { return state_initializers.at(variable_id); }
     const std::map<std::string, std::vector<primitive_id>>& get_state_initializers() const { return state_initializers; }
+    void set_const_program(ptr prog, std::vector<std::pair<primitive_id, memory::ptr>> inputs) {
+        _const_program = std::move(prog);
+        _const_program_inputs = std::move(inputs);
+    }
 
     // returns already existing program_node for given primitive 'prim' (lookup in 'nodes_map')
     // if it was previously created, otherwise creates and then returns program_node
@@ -278,6 +290,12 @@ public:
                              bool is_internal,
                              bool no_optimizations,
                              bool is_body_program);
+    static ptr build_program(engine& engine,
+                             const std::set<std::shared_ptr<program_node>>& nodes,
+                             const ExecutionConfig& config,
+                             std::shared_ptr<ov::threading::IStreamsExecutor> task_executor,
+                             bool is_internal,
+                             std::optional<std::map<primitive_type_id, bool>> onednn_impls = std::nullopt);
     static void init_primitives();
     kernels_cache& get_kernels_cache() const;
     std::shared_ptr<tensor_conversion> get_tensor_conversion(bool create_if_not_exist = true) const;
@@ -332,6 +350,8 @@ private:
     std::unique_ptr<pass_manager> pm;
     std::unique_ptr<layout_optimizer> _layout_optimizer;
     bool is_internal = false;
+    // Forced oneDNN impls optimization attribute
+    std::optional<std::map<primitive_type_id, bool>> _onednn_impls;
     bool _is_body_program = false;
     // if subgraph can be optimized if it consists of only inputs and corresponding outputs
     bool _can_be_optimized;
@@ -352,13 +372,19 @@ private:
 
     std::map<std::string, std::vector<primitive_id>> state_initializers;
 
+    ptr _const_program;
+    std::vector<std::pair<primitive_id, memory::ptr>> _const_program_inputs;
+
     primitives_info get_current_stage_info() const;
     /*
     ** High-level functions, in order of usage
     */
     /* build nodes internal structure based on topology */
     void prepare_nodes(topology const& topology);
+    /* build nodes internal structure based on the subset of nodes of other program  (used in propagate_constants) */
+    void prepare_nodes(std::set<std::shared_ptr<program_node>> const& nodes);
     void add_node_dependencies(program_node* node_ptr);
+    void copy_node_dependencies(program_node* dest, program_node* src);
     void build_program(bool is_internal);
     void init_graph();
     void set_options();
@@ -378,6 +404,8 @@ private:
     void pre_optimize_graph(bool is_internal);
     void post_optimize_graph(bool is_internal);
     void transfer_memory_to_device();
+    void align_constant_memory_layouts();
+    void assign_constant_alloc_types();
 
     /*
     ** Analysis functions
