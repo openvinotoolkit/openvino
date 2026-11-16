@@ -340,7 +340,7 @@ protected:
 
         std::cout << "[ KERNEL   ] " << format.getDescAsString() << " -> " << static_cast<int>(ukernel->getKernelTag()) << std::endl;
 
-        rhsPackedMem = makeBuffer(ukernel->getRHSPackedSize());
+        rhsPackedMem = makeBuffer(ukernel->get_RHSPackedSize());
         ukernel->packWeights(memory, format.transposed);
         return ukernel;
     }
@@ -360,7 +360,7 @@ TEST_P(KaiKernelTest, MatchesReference) {
 
     const size_t dstBytes = M * N * format.srcPrc.size();
     auto dstMem = makeBuffer(dstBytes);
-    const size_t lhsPackedSize = ukernel->getLHSPackedSize(M);
+    const size_t lhsPackedSize = ukernel->get_LHSPackedSize(M);
     lhsPackedMem = makeBuffer(lhsPackedSize);
 
     // The kernel reads src / dst from the memory arguments it was created with
