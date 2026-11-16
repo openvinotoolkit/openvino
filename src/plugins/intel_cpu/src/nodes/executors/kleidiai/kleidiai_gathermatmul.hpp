@@ -17,13 +17,6 @@
 #include "onednn/iml_type_mapper.h"
 
 namespace ov::intel_cpu {
-
-// Fused GatherMatmul (MoE expert GEMM) on the KleidiAI micro-kernels of kleidiai_common.
-//
-//   src [Bs, M, K] (Bs == 1 or B), wei [E, N, K], idx [M, B]  ->  dst [B, M, N]
-//   dst[b, m, :] = src[b, m, :] x wei[idx[m, b]]^T (+ bias[idx[m, b]])
-//
-// Every gather axis index (expert) has its own kernel, which packs the expert/inner weights once in the constructor.
 class GatherMatMulKleidiAIExecutor : public Executor {
 public:
     static bool supports(const GatherMatmulConfig& config);
@@ -39,7 +32,7 @@ public:
     }
 
 private:
-    struct ExpertDims {
+    struct WeightDims {
         size_t gatherDims = 0;
         size_t N = 0;
         size_t K = 0;
@@ -52,38 +45,43 @@ private:
     };
     
     /*
-    innerArgs : holds views (modified by update()) for SRC(after gathering) and DST(to be scattered) in Scratchpad.
-    lhs_scratch : holds views for lhspacking in scratchpad
+    innerArgs : holds `view` (modified by update()) for SRC(after gathering) and DST(to be scattered) in Scratchpad.
+    lhs_scratch : holds `view` for lhspacking in scratchpad
     kernels : the corresponding kai kernel used for matrix multiplication
     */
-    struct ParallelWork {
+    struct ParallelWorkItem {
         std::vector<MemoryArgs> innerArgs;
         std::vector<MemoryPtr> lhs_scratch;
         std::vector<std::unique_ptr<kai_common::uKernelBase>> kernels;
+
+        void resize(size_t gatherDims) {
+            innerArgs.resize(gatherDims);
+            lhs_scratch.resize(gatherDims);
+            kernels.reserve(gatherDims);
+        }
     };
 
     // Scratchpad with one slot per expert that gets rows: [packed LHS | src rows | dst rows] for a block of up to
-    // blockRows rows. The scratchpad is shared between nodes and moves when another node grows it, so the slot views
-    // are tied to the address they were created for.
+    // blockRows rows. The scratchpad is shared between nodes and moves when another node grows it, so execute()
+    // recreates the slot views every time.
     struct Scratchpad {
         MemoryPtr memory;
-        MemoryDescPtr lhsDesc;  // nullptr when the kernel packs no LHS
+        MemoryDescPtr lhsDesc;
         MemoryDescPtr srcDesc;
         MemoryDescPtr dstDesc;
-        size_t blockRows = 0;  // m_step of the multi-row micro-kernel
+        size_t blockRows = 0;
         size_t slotSize = 0;
-        std::vector<MemoryPtr> lhs;  // views of every slot
+        std::vector<MemoryPtr> lhs;
         std::vector<MemoryPtr> src;
         std::vector<MemoryPtr> dst;
-        const void* base = nullptr;
     };
 
     void createSlotViews();
 
     ExecutorContext::CPtr m_context;
-    ExpertDims weightDim;
+    WeightDims weightDim;
     PackedWeights packedWeights;
-    ParallelWork parallelWork;
+    ParallelWorkItem workItem;
     Scratchpad scratchpad;
 };
 

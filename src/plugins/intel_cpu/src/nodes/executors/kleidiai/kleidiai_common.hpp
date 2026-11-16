@@ -18,15 +18,15 @@ namespace ov::intel_cpu::kai_common {
 // Each tag corresponds to one KernelInetrface below
 enum class KAIKernelTag : std::uint8_t {
     F32_NEON_MLA,
-    I8_NEON_CHANNEL_SYM_F32,
-    I4_NEON_CHANNEL_SYM_F32,
-    I4_NEON_GROUP_SYM_F32,
-    I4_NEON_GROUP_ASYM_F32,
-    I4_NEON_GROUP_ASYM_F16,
-    I4_NEON_GROUP_SYM_F16,
+    F32_I8_NEON_CHANNEL_SYM,
+    F32_I4_NEON_CHANNEL_SYM,
+    F32_I4_NEON_GROUP_SYM,
+    F32_I4_NEON_GROUP_ASYM,
+    F16_I4_NEON_GROUP_ASYM,
+    F16_I4_NEON_GROUP_SYM,
     F16_NEON_MLA,
-    I8_NEON_CHANNEL_SYM_F16,
-    I4_NEON_CHANNEL_SYM_F16
+    F16_I8_NEON_CHANNEL_SYM,
+    F16_I4_NEON_CHANNEL_SYM
 };
 using KernelInterface = std::variant<kai_matmul_clamp_f32_f32_f32p_ukernel,
                                      kai_matmul_clamp_f32_qai8dxp_qsi8cxp_ukernel,
@@ -39,6 +39,8 @@ using KernelInterface = std::variant<kai_matmul_clamp_f32_f32_f32p_ukernel,
                                      kai_matmul_clamp_f16_qai8dxp_qsi4cxp_ukernel>;
 class uKernelBase {
 protected:
+    // N and K dimensions are fixed as it corresponds to weights.
+    // Memory is managed at the executor level and respective Memory pointers are tracked by the uKernel.
     size_t N = 0UL, K = 0UL;
     const MemoryArgs& memory;
     MemoryPtr& rhsPackedMem;
@@ -52,12 +54,10 @@ public:
     virtual ~uKernelBase() = default;
     [[nodiscard]] virtual KAIKernelTag getKernelTag() const = 0;
     virtual void execute(const ov::intel_cpu::CpuParallelPtr& cpu_parallel, ov::intel_cpu::Dim M) = 0;
-    virtual size_t getRHSPackedSize() = 0;
+    virtual size_t get_RHSPackedSize() = 0;
     virtual void packWeights(const MemoryArgs& memory, bool isTransposed) = 0;
-    virtual size_t getLHSPackedSize([[maybe_unused]] size_t m) = 0;
-    // Row block (m_step) of the micro-kernel that execute() selects for an M-row problem:
-    // execute() LHS-packs and computes M in blocks of this many rows.
-    [[nodiscard]] virtual size_t getMStep(size_t m) const = 0;
+    virtual size_t get_LHSPackedSize([[maybe_unused]] size_t m) = 0;
+    [[nodiscard]] virtual size_t get_MStep(size_t m) const = 0;
 };
 
 template <KAIKernelTag tag>

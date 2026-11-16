@@ -49,7 +49,6 @@ bool isEmptyDesc(const MemoryDescPtr& desc) {
     return desc == nullptr || desc->empty();
 }
 
-// [E, d0, d1, ...] -> [d0, d1, ...]: removes the gather axis; src and dst may still be dynamic.
 MemoryDescPtr dropFirstDim(const MemoryDescPtr& desc) {
     if (isEmptyDesc(desc)) {
         return MemoryDescUtils::makeEmptyDesc();
@@ -59,16 +58,6 @@ MemoryDescPtr dropFirstDim(const MemoryDescPtr& desc) {
     return std::make_shared<CpuBlockedMemoryDesc>(
         desc->getPrecision(),
         Shape(VectorDims(minDims.begin() + 1, minDims.end()), VectorDims(maxDims.begin() + 1, maxDims.end())));
-}
-
-// View (no copy) of expert `e` of a dense [E, ...] constant; an empty memory for an absent input.
-MemoryPtr innerView(const dnnl::engine& engine, const MemoryPtr& mem, size_t e) {
-    if (mem == nullptr || isEmptyDesc(mem->getDescPtr())) {
-        return std::make_shared<Memory>(engine, MemoryDescUtils::makeEmptyDesc());
-    }
-    const auto desc = dropFirstDim(mem->getDescPtr());
-    const size_t expertBytes = desc->getShape().getElementsCount() * desc->getPrecision().bitwidth() / 8;
-    return std::make_shared<Memory>(engine, desc, mem->getDataAs<uint8_t>() + e * expertBytes);
 }
 
 // One expert as the 2-D FullyConnected problem [M, K] x [N, K]^T that the kleidiai_common kernels implement.
@@ -128,28 +117,35 @@ GatherMatMulKleidiAIExecutor::GatherMatMulKleidiAIExecutor([[maybe_unused]] cons
     OPENVINO_ASSERT(weiDims.size() == 3 && weiDims[0] > 0, "GatherMatmul KleidiAI executor expects [E, N, K] weights");
     weightDim = {.gatherDims = weiDims[0], .N = weiDims[1], .K = weiDims[2]};
 
+    const auto get_innerView = [&engine](const MemoryPtr& mem, size_t e) -> MemoryPtr {
+        if (mem == nullptr || isEmptyDesc(mem->getDescPtr())) {
+            return std::make_shared<Memory>(engine, MemoryDescUtils::makeEmptyDesc());
+        }
+        const auto desc = dropFirstDim(mem->getDescPtr());
+        const size_t expertBytes = desc->getShape().getElementsCount() * desc->getPrecision().bitwidth() / 8;
+        return std::make_shared<Memory>(engine, desc, mem->getDataAs<uint8_t>() + e * expertBytes);
+    };
+
     const FCConfig innerConfig = makeInnerConfig(memoryDescsFromMemory(memory));
     const auto createKernel = kai_common::kaiFactory().getKernelBuilder(innerConfig, weightDim.K);
     OPENVINO_ASSERT(createKernel, "Unsupported KleidiAI kernel configuration for GatherMatmul");
 
-    parallelWork.innerArgs.resize(weightDim.gatherDims);
-    parallelWork.lhs_scratch.resize(weightDim.gatherDims);
-    parallelWork.kernels.reserve(weightDim.gatherDims);
+    workItem.resize(weightDim.gatherDims);
     packedWeights.innerView.resize(weightDim.gatherDims);
     std::vector<size_t> rhsOffset(weightDim.gatherDims + 1, 0);
     for (size_t gather_axis_index = 0; gather_axis_index < weightDim.gatherDims; gather_axis_index++) {
-        auto& args = parallelWork.innerArgs[gather_axis_index];
-        args[ARG_WEI] = innerView(engine, weiMem, gather_axis_index);
-        args[ARG_BIAS] = innerView(engine, findArg(memory, ARG_BIAS), gather_axis_index);
-        args[ARG_WEI | ARG_ATTR_SCALES] = innerView(engine, findArg(memory, ARG_SRC_3), gather_axis_index);
-        args[ARG_WEI | ARG_ATTR_ZERO_POINTS] = innerView(engine, findArg(memory, ARG_SRC_4), gather_axis_index);
-        const auto& kernel = parallelWork.kernels.emplace_back(createKernel(weightDim.N,
-                                                                            weightDim.K,
-                                                                            args,
-                                                                            packedWeights.innerView[gather_axis_index],
-                                                                            parallelWork.lhs_scratch[gather_axis_index]));
+        auto& args = workItem.innerArgs[gather_axis_index];
+        args[ARG_WEI] = get_innerView(weiMem, gather_axis_index);
+        args[ARG_BIAS] = get_innerView(findArg(memory, ARG_BIAS), gather_axis_index);
+        args[ARG_WEI | ARG_ATTR_SCALES] = get_innerView(findArg(memory, ARG_SRC_3), gather_axis_index);
+        args[ARG_WEI | ARG_ATTR_ZERO_POINTS] = get_innerView(findArg(memory, ARG_SRC_4), gather_axis_index);
+        const auto& kernel = workItem.kernels.emplace_back(createKernel(weightDim.N,
+                                                                        weightDim.K,
+                                                                        args,
+                                                                        packedWeights.innerView[gather_axis_index],
+                                                                        workItem.lhs_scratch[gather_axis_index]));
         rhsOffset[gather_axis_index + 1] =
-            rhsOffset[gather_axis_index] + rnd_up(kernel->getRHSPackedSize(), cacheLineSize);
+            rhsOffset[gather_axis_index] + rnd_up(kernel->get_RHSPackedSize(), cacheLineSize);
     }
 
     packedWeights.buffer =
@@ -157,21 +153,20 @@ GatherMatMulKleidiAIExecutor::GatherMatMulKleidiAIExecutor([[maybe_unused]] cons
                                  std::make_shared<CpuBlockedMemoryDesc>(ov::element::i8, Shape({rhsOffset.back()})));
     auto* rhsBase = packedWeights.buffer->getDataAs<uint8_t>();
     for (size_t gather_axis_index = 0; gather_axis_index < weightDim.gatherDims; gather_axis_index++) {
-        const auto desc = std::make_shared<CpuBlockedMemoryDesc>(
-            ov::element::i8,
-            Shape({parallelWork.kernels[gather_axis_index]->getRHSPackedSize()}));
+        const auto desc =
+            std::make_shared<CpuBlockedMemoryDesc>(ov::element::i8,
+                                                   Shape({workItem.kernels[gather_axis_index]->get_RHSPackedSize()}));
         packedWeights.innerView[gather_axis_index] =
             std::make_shared<Memory>(engine, desc, rhsBase + rhsOffset[gather_axis_index]);
     }
     context->getCpuParallel()->parallel_for(weightDim.gatherDims, [&](size_t gather_axis_index) {
-        parallelWork.kernels[gather_axis_index]->packWeights(parallelWork.innerArgs[gather_axis_index],
-                                                             weightDim.isTransposed);
+        workItem.kernels[gather_axis_index]->packWeights(workItem.innerArgs[gather_axis_index], weightDim.isTransposed);
     });
 
-    auto& kernel = *parallelWork.kernels.front();
+    auto& kernel = *workItem.kernels.front();
     // Either GEMM or GEMV kernel is selected
-    scratchpad.blockRows = std::max(kernel.getMStep(1), kernel.getMStep(2));
-    const size_t lhsSize = std::max(kernel.getLHSPackedSize(1), kernel.getLHSPackedSize(scratchpad.blockRows));
+    scratchpad.blockRows = std::max(kernel.get_MStep(1), kernel.get_MStep(2));
+    const size_t lhsSize = kernel.get_LHSPackedSize(scratchpad.blockRows);
     if (lhsSize != 0) {
         scratchpad.lhsDesc = std::make_shared<CpuBlockedMemoryDesc>(ov::element::i8, Shape({lhsSize}));
     }
@@ -197,7 +192,6 @@ void GatherMatMulKleidiAIExecutor::createSlotViews() {
         scratchpad.src[slot] = std::make_shared<Memory>(engine, scratchpad.srcDesc, slotBase + srcOffset);
         scratchpad.dst[slot] = std::make_shared<Memory>(engine, scratchpad.dstDesc, slotBase + dstOffset);
     }
-    scratchpad.base = base;
 }
 
 bool GatherMatMulKleidiAIExecutor::update(const MemoryArgs& memory) {
@@ -209,7 +203,6 @@ bool GatherMatMulKleidiAIExecutor::update(const MemoryArgs& memory) {
     scratchpad.lhs.resize(numSlots);
     scratchpad.src.resize(numSlots);
     scratchpad.dst.resize(numSlots);
-    scratchpad.base = nullptr;  // the slot views are created by the next execute()
     return true;
 }
 
@@ -253,9 +246,7 @@ void GatherMatMulKleidiAIExecutor::execute(const MemoryArgs& memory) {
     if (valid_gather_indices.empty()) {
         return;
     }
-    if (scratchpad.memory->getData() != scratchpad.base) {
-        createSlotViews();
-    }
+    createSlotViews();
 
     const size_t src_row_size = weightDim.K * srcMem->getPrecision().size();
     const size_t dst_row_size = weightDim.N * dstMem->getPrecision().size();
@@ -263,23 +254,23 @@ void GatherMatMulKleidiAIExecutor::execute(const MemoryArgs& memory) {
         const size_t gather_axis_index = valid_gather_indices[v];
         const size_t num_valid_rows = elements_per_gather_indx[gather_axis_index];
         const auto* gather_idx = gather_idx_map.data() + gather_axis_index * M;
-        parallelWork.lhs_scratch[gather_axis_index] = scratchpad.lhs[v];
-        auto& args = parallelWork.innerArgs[gather_axis_index];
+        workItem.lhs_scratch[gather_axis_index] = scratchpad.lhs[v];
+        auto& args = workItem.innerArgs[gather_axis_index];
         args[ARG_SRC] = scratchpad.src[v];
         args[ARG_DST] = scratchpad.dst[v];
         auto* input_ptr = args[ARG_SRC]->getDataAs<uint8_t>();
         const auto* output_ptr = args[ARG_DST]->getDataAs<const uint8_t>();
 
         // Blocks of up to blockRows rows; a single row runs the GEMV micro-kernel.
-        for (size_t first = 0; first < num_valid_rows; first += scratchpad.blockRows) {
-            const size_t num_rows = std::min(scratchpad.blockRows, num_valid_rows - first);
+        for (size_t block_start_row = 0; block_start_row < num_valid_rows; block_start_row += scratchpad.blockRows) {
+            const size_t num_rows = std::min(scratchpad.blockRows, num_valid_rows - block_start_row);
             for (size_t r = 0; r < num_rows; r++) {
-                const auto [row_id, batch_index] = gather_idx[first + r];
+                const auto [row_id, batch_index] = gather_idx[block_start_row + r];
                 std::memcpy(input_ptr + r * src_row_size, src_offset(batch_index, row_id), src_row_size);
             }
-            parallelWork.kernels[gather_axis_index]->execute(cpu_parallel, num_rows);
+            workItem.kernels[gather_axis_index]->execute(cpu_parallel, num_rows);
             for (size_t r = 0; r < num_rows; r++) {
-                const auto [row_id, batch_index] = gather_idx[first + r];
+                const auto [row_id, batch_index] = gather_idx[block_start_row + r];
                 std::memcpy(dst_offset(batch_index, row_id), output_ptr + r * dst_row_size, dst_row_size);
             }
         }
