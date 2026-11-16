@@ -28,6 +28,11 @@
 #include "primitive_inst_test_helper.h"
 #include "random_generator.hpp"
 #include "test_utils.h"
+#ifdef ENABLE_ONEDNN_FOR_GPU
+#include "impls/onednn/fully_connected_onednn.hpp"
+#endif
+
+#include <cmath>
 
 using namespace cldnn;
 using namespace ::tests;
@@ -5842,6 +5847,107 @@ TEST(smoke_fully_connected_onednn_gpu, dynamic_shape_agnostic_not_selected_on_in
     auto* impl = network->get_primitive("fc")->get_impl();
     ASSERT_NE(impl, nullptr);
     ASSERT_FALSE(impl->is_onednn() && impl->is_dynamic());
+}
+
+// The NVIDIA restrictions are device independent checks of the program node, so they are checked on any device.
+static bool is_fc_supported_on_nvidia(topology& topology, size_t expected_fused_ops = 0) {
+    auto& engine = get_test_engine();
+    const bool with_fusing = expected_fused_ops != 0;
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(with_fusing));
+    auto prog = program::build_program(engine, topology, config, false, !with_fusing);
+    // Fusing may rename the FC node, so look it up by type.
+    const auto& nodes = prog->get_processing_order();
+    auto fc_it = std::find_if(nodes.begin(), nodes.end(), [](const program_node* node) {
+        return node->is_type<fully_connected>();
+    });
+    OPENVINO_ASSERT(fc_it != nodes.end());
+    const auto& fc_node = **fc_it;
+    EXPECT_EQ(fc_node.get_fused_primitives().size(), expected_fused_ops);
+    return onednn::FullyConnectedImplementationManager::is_supported_on_nvidia(fc_node);
+}
+
+TEST(fully_connected_onednn_gpu, nvidia_restrictions_layouts) {
+    auto& engine = get_test_engine();
+    const int64_t ifm = 32, ofm = 16;
+    auto weights_f16 = engine.allocate_memory({ov::PartialShape{ofm, ifm}, data_types::f16, format::bfyx});
+    auto weights_f32 = engine.allocate_memory({ov::PartialShape{ofm, ifm}, data_types::f32, format::bfyx});
+
+    auto check = [&](const layout& in_layout, const memory::ptr& weights, size_t input_size) {
+        topology topology(input_layout("input", in_layout),
+                          data("weights", weights),
+                          fully_connected("fc", input_info("input"), "weights", "", input_size, 2));
+        return is_fc_supported_on_nvidia(topology);
+    };
+
+    ASSERT_TRUE(check(layout{ov::PartialShape{4, ifm}, data_types::f16, format::bfyx}, weights_f16, 2));
+    ASSERT_TRUE(check(layout{ov::PartialShape{2, 4, ifm}, data_types::f16, format::bfyx}, weights_f16, 3));
+    ASSERT_TRUE(check(layout{ov::PartialShape{4, ifm}, data_types::f32, format::bfyx}, weights_f32, 2));
+    // Mixed src/weights types
+    ASSERT_FALSE(check(layout{ov::PartialShape{4, ifm}, data_types::f32, format::bfyx}, weights_f16, 2));
+    // 5D input
+    ASSERT_FALSE(check(layout{ov::PartialShape{1, 2, 3, 4, ifm}, data_types::f16, format::bfzyx}, weights_f16, 5));
+    // Padded input
+    ASSERT_FALSE(check(layout{ov::PartialShape{4, ifm}, data_types::f16, format::bfyx, padding({0, 1}, {0, 1})}, weights_f16, 2));
+}
+
+TEST(fully_connected_onednn_gpu, nvidia_restrictions_weights) {
+    auto& engine = get_test_engine();
+    const int64_t ifm = 32, ofm = 16;
+    const layout in_layout{ov::PartialShape{2, 4, ifm}, data_types::f16, format::bfyx};
+
+    auto check_weights_rank_3 = [&](int64_t weights_batch) {
+        auto weights = engine.allocate_memory({ov::PartialShape{weights_batch, ofm, ifm}, data_types::f16, format::bfyx});
+        topology topology(input_layout("input", in_layout),
+                          data("weights", weights),
+                          fully_connected("fc", input_info("input"), "weights", "", 3, 3));
+        return is_fc_supported_on_nvidia(topology);
+    };
+    ASSERT_TRUE(check_weights_rank_3(1));
+    ASSERT_FALSE(check_weights_rank_3(2));
+
+    // Compressed weights
+    auto weights_u8 = engine.allocate_memory({ov::PartialShape{ofm, ifm}, data_types::u8, format::bfyx});
+    auto scale = engine.allocate_memory({ov::PartialShape{ofm, 1}, data_types::f16, format::bfyx});
+    topology topology(input_layout("input", in_layout),
+                      data("weights", weights_u8),
+                      data("scale", scale),
+                      fully_connected("fc", input_info("input"), "weights", "", "scale", "", data_types::f16, 3, 2));
+    ASSERT_FALSE(is_fc_supported_on_nvidia(topology));
+}
+
+TEST(fully_connected_onednn_gpu, nvidia_restrictions_post_ops) {
+    auto& engine = get_test_engine();
+    const int64_t ifm = 32, ofm = 16;
+    auto weights = engine.allocate_memory({ov::PartialShape{ofm, ifm}, data_types::f16, format::bfyx});
+
+    auto check_activation = [&](activation_func func) {
+        topology topology(input_layout("input", layout{ov::PartialShape{4, ifm}, data_types::f16, format::bfyx}),
+                          data("weights", weights),
+                          fully_connected("fc", input_info("input"), "weights", "", 2, 2),
+                          activation("act", input_info("fc"), func),
+                          softmax("out", input_info("act"), 1));
+        return is_fc_supported_on_nvidia(topology, 1);
+    };
+    ASSERT_TRUE(check_activation(activation_func::relu));
+    ASSERT_TRUE(check_activation(activation_func::logistic));
+    ASSERT_FALSE(check_activation(activation_func::swish));
+
+    auto check_eltwise = [&](eltwise_mode mode, size_t input_size) {
+        auto in_pshape = input_size == 2 ? ov::PartialShape{4, ifm} : ov::PartialShape{2, 4, ifm};
+        auto eltw_layout = layout{input_size == 2 ? ov::PartialShape{4, ofm} : ov::PartialShape{2, 4, ofm}, data_types::f16, format::bfyx};
+        topology topology(input_layout("input", layout{in_pshape, data_types::f16, format::bfyx}),
+                          input_layout("eltw_data", eltw_layout),
+                          data("weights", weights),
+                          fully_connected("fc", input_info("input"), "weights", "", input_size, 2),
+                          eltwise("eltw", {input_info("fc"), input_info("eltw_data")}, mode),
+                          softmax("out", input_info("eltw"), 1));
+        return is_fc_supported_on_nvidia(topology, 1);
+    };
+    ASSERT_TRUE(check_eltwise(eltwise_mode::div, 2));
+    ASSERT_FALSE(check_eltwise(eltwise_mode::div, 3));
+    ASSERT_FALSE(check_eltwise(eltwise_mode::sum, 2));
+    ASSERT_FALSE(check_eltwise(eltwise_mode::prod, 2));
 }
 
 TEST(fully_connected_3d_onednn_gpu, compressed_int4_scale_static) {

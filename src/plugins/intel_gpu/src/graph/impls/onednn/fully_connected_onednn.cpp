@@ -241,14 +241,20 @@ protected:
 
         bool is_dynamic_shape = input_layout.is_dynamic() || output_layout.is_dynamic();
 
-        if (is_dynamic_shape) {
-            if (prim_weights_rank != 2) {
-                OPENVINO_THROW("[GPU] oneDNN fully_connected dynamic shape path supports only 2D weights (weights_rank=", prim_weights_rank, ")");
-            }
+        if (is_dynamic_shape && prim_weights_rank != 2) {
+            OPENVINO_THROW("[GPU] oneDNN fully_connected dynamic shape path supports only 2D weights (weights_rank=", prim_weights_rank, ")");
+        }
+        // The NVIDIA backend (cuDNN/cuBLAS) handles FC reliably only as a 2D matmul, so static shapes are flattened there too.
+        // Leading weights dims are guaranteed to be 1 by is_supported_on_nvidia().
+        if (is_dynamic_shape || engine.get_device_info().vendor_id == NVIDIA_VENDOR_ID) {
             if (prim_input_size > 2) {
                 input_layout = flatten_layout_to_2d(input_layout, prim_input_size);
                 output_layout = flatten_layout_to_2d(output_layout, prim_input_size);
                 prim_input_size = 2;
+            }
+            if (prim_weights_rank > 2) {
+                weights_layout = flatten_layout_to_2d(weights_layout, prim_weights_rank);
+                prim_weights_rank = 2;
             }
         }
 
