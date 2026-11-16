@@ -269,6 +269,9 @@ private:
                                                                                 const std::vector<std::vector<program_node*>>& subgraphs,
                                                                                 size_t begin,
                                                                                 size_t end);
+    static std::vector<std::pair<program_node*, memory::ptr>> defer_to_import(program& p,
+                                                                              const std::vector<program_node*>& inputs,
+                                                                              const std::vector<std::vector<program_node*>>& subgraphs);
     static cache_tuple get_weightless_cache_info(program_node& node);
     static void replace_with_data(program& p,
                                   program_node& node,
