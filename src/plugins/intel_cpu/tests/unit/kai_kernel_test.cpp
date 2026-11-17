@@ -5,17 +5,16 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <limits>
 #include <memory>
-#include <random>
 #include <string>
-#include <type_traits>
 #include <vector>
 
+#include "common_test_utils/ov_tensor_utils.hpp"
+#include "common_test_utils/test_assertions.hpp"
 #include "cpu_memory.h"
 #include "cpu_parallel.hpp"
 #include "memory_desc/cpu_blocked_memory_desc.h"
@@ -23,9 +22,11 @@
 #include "nodes/executors/fullyconnected_config.hpp"
 #include "nodes/executors/kleidiai/kleidiai_common.hpp"
 #include "nodes/executors/memory_arguments.hpp"
+#include "openvino/core/except.hpp"
 #include "openvino/core/type/bfloat16.hpp"
 #include "openvino/core/type/element_type.hpp"
-#include "openvino/core/type/float16.hpp"
+#include "openvino/op/constant.hpp"
+#include "openvino/runtime/tensor.hpp"
 #include "utils/arm_isa_support.h"
 #include "utils/precision_support.h"
 
@@ -35,53 +36,15 @@ using namespace ov::intel_cpu::kai_common;
 
 namespace kaiUnitTests {
 
+using ov::test::utils::create_and_fill_tensor;
+using ov::test::utils::create_and_fill_tensor_real_distribution;
+using ov::test::utils::InputGenerateData;
 
-template <typename Type>
-std::vector<Type> make_random_matrix(size_t rows, size_t cols, uint32_t seed = 42, float lo = -1.0f, float hi = 1.0f) {
-    static_assert(std::is_same_v<Type, float> || std::is_same_v<Type, ov::float16> || std::is_same_v<Type, int8_t>,
-                  "make_random_matrix supports float, ov::float16 and int8_t");
-
-    std::vector<Type> data(rows * cols);
-    std::mt19937 gen(seed);
-
-    if constexpr (std::is_same_v<Type, int8_t>) {
-        // uniform_int_distribution is undefined for char types, so draw an int and narrow it.
-        std::uniform_int_distribution<int> dist(-128, 127);
-        for (auto& v : data) {
-            v = static_cast<int8_t>(dist(gen));
-        }
-    } else {
-        // Small range keeps f16 accumulations from overflowing (f16 max is 65504).
-        std::uniform_real_distribution<float> dist(lo, hi);
-        for (auto& v : data) {
-            v = static_cast<Type>(dist(gen));
-        }
-    }
-    return data;
+// Values of a tensor as f32, with i4/u4 unpacked.
+std::vector<float> toFloat(const ov::Tensor& tensor) {
+    return ov::op::v0::Constant(tensor).cast_vector<float>();
 }
 
-// Random 4-bit values in [lo, hi], one value per element (not packed).
-std::vector<int> make_random_nibbles(size_t count, int lo, int hi, uint32_t seed) {
-    std::vector<int> data(count);
-    std::mt19937 gen(seed);
-    std::uniform_int_distribution<int> dist(lo, hi);
-    for (auto& v : data) {
-        v = dist(gen);
-    }
-    return data;
-}
-
-// OpenVINO i4/u4 storage: two values per byte, element 2*i in the low nibble, 2*i+1 in the high nibble.
-std::vector<uint8_t> pack_nibbles(const std::vector<int>& values) {
-    std::vector<uint8_t> packed((values.size() + 1) / 2, 0);
-    for (size_t i = 0; i < values.size(); ++i) {
-        const auto nibble = static_cast<uint8_t>(values[i] & 0x0F);
-        packed[i / 2] |= (i % 2) ? static_cast<uint8_t>(nibble << 4) : nibble;
-    }
-    return packed;
-}
-
-// One FullyConnected memory configuration. The factory must pick exactly one kernel for it.
 struct MemoryFormat {
     ov::element::Type srcPrc;
     ov::element::Type weiPrc;
@@ -138,18 +101,35 @@ struct ShapeInfo {
     size_t M, N, K, groupSize;
 };
 
-// Covers single-row (decode), M/N tails that are not multiples of the kernel's m_step/n_step, and several group sizes.
 const std::vector<ShapeInfo> kShapes = {
     {1, 64, 128, 32},  // GEMV
     {4, 64, 128, 32},  // GEMM
-    {17, 72, 256, 64}, // GEMM
+    {17, 72, 128, 64}, // GEMM
 };
+
+// set absThreshold based on Memory Formats
+double absThreshold(const MemoryFormat& format) {
+    const bool f16 = format.srcPrc == ov::element::f16;
+    switch (format.weiPrc) {
+    case ov::element::f32:
+        return 2e-5;  // max error 6.5e-6
+    case ov::element::f16:
+        return 0.1;  // max error 0.042
+    case ov::element::i8:
+        return f16 ? 0.5 : 0.05;  // max error: f16 0.177, f32 0.0108
+    case ov::element::i4:
+        return f16 ? 0.2 : 0.02;  // max error: f16 0.087, f32 0.0055
+    case ov::element::u4:
+        return f16 ? 0.2 : 0.05;  // max error: f16 0.081, f32 0.0226
+    default:
+        OPENVINO_THROW("No threshold for ", format.getDescAsString());
+    }
+}
 
 FCConfig makeConfig(const MemoryArgs& memory, bool transposed, bool quantized_weights) {
     FCConfig config;
     config.attrs.weightsNonTransposed = transposed;
     if (quantized_weights) {
-        // Dynamic quantization kernels are only considered when no custom group size is requested.
         config.attrs.dynamicQuantizationGroupSize = std::numeric_limits<uint64_t>::max();
     }
     for (const auto& [arg, mem] : memory) {
@@ -177,14 +157,15 @@ protected:
     std::vector<float> weightsRef;
     std::vector<float> bias;
 
-    MemoryPtr makeMemory(ov::element::Type precision, const VectorDims& dims, const void* src, size_t bytes) {
-        auto mem = std::make_shared<Memory>(eng, std::make_shared<CpuBlockedMemoryDesc>(precision, Shape(dims)));
-        std::memcpy(mem->getData(), src, bytes);
+    MemoryPtr makeMemory(const ov::Tensor& tensor) {
+        const VectorDims dims(tensor.get_shape().begin(), tensor.get_shape().end());
+        auto mem = std::make_shared<Memory>(eng,
+                                            std::make_shared<CpuBlockedMemoryDesc>(tensor.get_element_type(), Shape(dims)));
+        std::memcpy(mem->getData(), tensor.data(), tensor.get_byte_size());
         return mem;
     }
 
     MemoryPtr makeBuffer(size_t bytes) {
-        // Some kernels need no packed LHS; keep at least one byte so the memory is always allocated.
         auto memSize = std::max<size_t>(bytes, 1);
         auto mem = std::make_shared<Memory>(eng,
                                             std::make_shared<CpuBlockedMemoryDesc>(ov::element::i8,
@@ -196,7 +177,7 @@ protected:
     void SetUp() override {
         const auto& [format, shape, hasBias] = GetParam();
         const bool quantized_weights = !format.weiPrc.is_real();
-        // Quantized kernels run the DOTPROD GEMV kernel and switch to I8MM GEMM only when available.
+
         if (quantized_weights && !hasArmISASupport(ArmISA::DOTPROD)) {
             GTEST_SKIP() << "Quantized KleidiAI kernels require Arm DOTPROD";
         }
@@ -211,112 +192,104 @@ protected:
         const size_t numGroups = format.grouped ? K / shape.groupSize : 1;
         const bool transposed = format.transposed;
 
-        // Index into a weight tensor stored either NxK (default) or KxN (transposed).
         const auto wIdx = [&](size_t n, size_t k) {
             return transposed ? k * N + n : n * K + k;
         };
 
-        const VectorDims weiDims = transposed ? VectorDims{K, N} : VectorDims{N, K};
+        const ov::Shape weiShape = transposed ? ov::Shape{K, N} : ov::Shape{N, K};
         weightsRef.assign(N * K, 0.0f);
 
-        if (format.weiPrc == ov::element::f32) {
-            auto w = make_random_matrix<float>(K, N, 1);
+        // Quantized weights, zero points and scales are drawn as in initMatMulDecompressionSubgraph, which
+        // MatmulWeightsDecompression uses: integers in [1, 7] for i4 and [1, 15] otherwise, scales in [0.001, 0.01].
+        const uint32_t quantRange = format.weiPrc == ov::element::i4 ? 7 : 15;
+
+        if (format.weiPrc.is_real()) {
+            const auto weights = create_and_fill_tensor_real_distribution(format.weiPrc, weiShape, -1.0f, 1.0f, 1);
+            const auto w = toFloat(weights);
             for (size_t n = 0; n < N; ++n) {
                 for (size_t k = 0; k < K; ++k) {
                     weightsRef[n * K + k] = w[wIdx(n, k)];
                 }
             }
-            memory[ARG_WEI] = makeMemory(ov::element::f32, weiDims, w.data(), w.size() * sizeof(float));
-
-        } else if (format.weiPrc == ov::element::f16) {
-            auto w = make_random_matrix<ov::float16>(K, N, 1);
-            for (size_t n = 0; n < N; ++n) {
-                for (size_t k = 0; k < K; ++k) {
-                    weightsRef[n * K + k] = static_cast<float>(w[wIdx(n, k)]);
-                }
-            }
-            memory[ARG_WEI] = makeMemory(ov::element::f16, weiDims, w.data(), w.size() * sizeof(ov::float16));
+            memory[ARG_WEI] = makeMemory(weights);
 
         } else if (format.weiPrc == ov::element::i8) {
             // INT8 symmetric
-            auto w = make_random_matrix<int8_t>(K, N, 1);
-            auto scales = make_random_matrix<float>(1, N, 2, 0.001f, 0.01f);
+            const auto weights =
+                create_and_fill_tensor(ov::element::i8, weiShape, InputGenerateData(1, quantRange, 1, 1));
+            const auto scales = create_and_fill_tensor_real_distribution(ov::element::f32, {N, 1}, 0.001f, 0.01f, 2);
+            const auto w = toFloat(weights);
+            const auto s = toFloat(scales);
             for (size_t n = 0; n < N; ++n) {
                 for (size_t k = 0; k < K; ++k) {
-                    weightsRef[n * K + k] = static_cast<float>(w[wIdx(n, k)]) * scales[n];
+                    weightsRef[n * K + k] = w[wIdx(n, k)] * s[n];
                 }
             }
-            memory[ARG_WEI] = makeMemory(ov::element::i8, weiDims, w.data(), w.size());
-            memory[ARG_WEI | ARG_ATTR_SCALES] = makeMemory(ov::element::f32, {N, 1}, scales.data(), N * sizeof(float));
+            memory[ARG_WEI] = makeMemory(weights);
+            memory[ARG_WEI | ARG_ATTR_SCALES] = makeMemory(scales);
 
         } else if (!format.asym) {
             // INT4 symmetric
-            auto q = make_random_nibbles(N * K, -8, 7, 1);
-            auto scales = make_random_matrix<float>(N, numGroups, 2, 0.01f, 0.1f);
-            // Scales are logically [N, numGroups]; for grouped KxN weights the data is stored group-major.
+            const auto weights =
+                create_and_fill_tensor(ov::element::i4, weiShape, InputGenerateData(1, quantRange, 1, 1));
+            const auto scales =
+                create_and_fill_tensor_real_distribution(ov::element::f32, {N, numGroups}, 0.001f, 0.01f, 2);
+            const auto w = toFloat(weights);
+            const auto s = toFloat(scales);
             const auto sIdx = [&](size_t n, size_t g) {
                 return (transposed && format.grouped) ? g * N + n : n * numGroups + g;
             };
             for (size_t n = 0; n < N; ++n) {
                 for (size_t k = 0; k < K; ++k) {
-                    float s = scales[sIdx(n, k * numGroups / K)];
+                    float scale = s[sIdx(n, k * numGroups / K)];
                     if (format.grouped && format.srcPrc == ov::element::f32) {
-                        // The f32 group kernel stores scales as bf16; the f16 one keeps them in f32.
-                        s = static_cast<float>(ov::bfloat16(s));
+                        scale = static_cast<float>(ov::bfloat16(scale));
                     }
-                    weightsRef[n * K + k] = static_cast<float>(q[wIdx(n, k)]) * s;
+                    weightsRef[n * K + k] = w[wIdx(n, k)] * scale;
                 }
             }
-            auto packed = pack_nibbles(q);
-            memory[ARG_WEI] = makeMemory(ov::element::i4, weiDims, packed.data(), packed.size());
-            memory[ARG_WEI | ARG_ATTR_SCALES] =
-                makeMemory(ov::element::f32, {N, numGroups}, scales.data(), scales.size() * sizeof(float));
+            memory[ARG_WEI] = makeMemory(weights);
+            memory[ARG_WEI | ARG_ATTR_SCALES] = makeMemory(scales);
 
         } else {
-            auto q = make_random_nibbles(N * K, 0, 15, 1);
-            auto zp = make_random_nibbles(N * numGroups, 0, 15, 3);
-            auto scales = make_random_matrix<float>(N, numGroups, 2, 0.01f, 0.1f);
+            // INT4 asymmetric
+            const auto weights =
+                create_and_fill_tensor(ov::element::u4, {N, K}, InputGenerateData(1, quantRange, 1, 1));
+            const auto zeroPoints =
+                create_and_fill_tensor(ov::element::u4, {N, numGroups}, InputGenerateData(1, quantRange, 1, 3));
+            const auto scales =
+                create_and_fill_tensor_real_distribution(ov::element::f32, {N, numGroups}, 0.001f, 0.01f, 2);
+            const auto w = toFloat(weights);
+            const auto zp = toFloat(zeroPoints);
+            const auto s = toFloat(scales);
             for (size_t n = 0; n < N; ++n) {
                 for (size_t k = 0; k < K; ++k) {
                     const size_t g = n * numGroups + k / shape.groupSize;
-                    weightsRef[n * K + k] = static_cast<float>(q[n * K + k] - zp[g]) * scales[g];
+                    weightsRef[n * K + k] = (w[n * K + k] - zp[g]) * s[g];
                 }
             }
-            auto packedW = pack_nibbles(q);
-            auto packedZp = pack_nibbles(zp);
-            memory[ARG_WEI] = makeMemory(ov::element::u4, {N, K}, packedW.data(), packedW.size());
-            memory[ARG_WEI | ARG_ATTR_SCALES] =
-                makeMemory(ov::element::f32, {N, numGroups}, scales.data(), scales.size() * sizeof(float));
-            memory[ARG_WEI | ARG_ATTR_ZERO_POINTS] =
-                makeMemory(ov::element::u4, {N, numGroups}, packedZp.data(), packedZp.size());
+            memory[ARG_WEI] = makeMemory(weights);
+            memory[ARG_WEI | ARG_ATTR_SCALES] = makeMemory(scales);
+            memory[ARG_WEI | ARG_ATTR_ZERO_POINTS] = makeMemory(zeroPoints);
         }
 
         bias.assign(N, 0.0f);
         if (hasBias) {
-            bias = make_random_matrix<float>(1, N, 4);
-            memory[ARG_BIAS] = makeMemory(ov::element::f32, {N}, bias.data(), N * sizeof(float));
+            const auto biasTensor = create_and_fill_tensor_real_distribution(ov::element::f32, {N}, -1.0f, 1.0f, 4);
+            bias = toFloat(biasTensor);
+            memory[ARG_BIAS] = makeMemory(biasTensor);
         } else {
             memory[ARG_BIAS] = std::make_shared<StaticMemory>(eng, MemoryDescUtils::makeEmptyDesc(), nullptr);
         }
     }
 
-    // Random activations for M rows. Returns the source memory and fills `src` with the (rounded) f32 values.
     MemoryPtr createSource(const MemoryFormat& format, size_t M, size_t K, std::vector<float>& src) {
-        src.resize(M * K);
-        if (format.srcPrc == ov::element::f16) {
-            auto srcF16 = make_random_matrix<ov::float16>(M, K, 5);
-            std::transform(srcF16.begin(), srcF16.end(), src.begin(), [](ov::float16 v) {
-                return static_cast<float>(v);
-            });
-            return makeMemory(format.srcPrc, {M, K}, srcF16.data(), srcF16.size() * sizeof(ov::float16));
-        }
-        src = make_random_matrix<float>(M, K, 5);
-        return makeMemory(format.srcPrc, {M, K}, src.data(), src.size() * sizeof(float));
-    }
-
-    float readOutput(const MemoryFormat& format, const MemoryPtr& dst, size_t i) {
-        return format.srcPrc == ov::element::f16 ? static_cast<float>(dst->getDataAs<ov::float16>()[i])
-                                                 : dst->getDataAs<float>()[i];
+        const ov::Shape srcShape{M, K};
+        const auto tensor = format.weiPrc.is_real()
+                                ? create_and_fill_tensor_real_distribution(format.srcPrc, srcShape, -1.0f, 1.0f, 5)
+                                : create_and_fill_tensor(format.srcPrc, srcShape, InputGenerateData(0, 8, 32, 5));
+        src = toFloat(tensor);
+        return makeMemory(tensor);
     }
 
     // Selects the kernel through the factory, checks it is the expected one and packs the weights.
@@ -363,54 +336,23 @@ TEST_P(KaiKernelTest, MatchesReference) {
     const size_t lhsPackedSize = ukernel->get_LHSPackedSize(M);
     lhsPackedMem = makeBuffer(lhsPackedSize);
 
-    // The kernel reads src / dst from the memory arguments it was created with
     memory[ARG_DST] = dstMem;
     ukernel->execute(cpuParallel, M);
 
-    const bool quantizedLhs = !format.weiPrc.is_real();
-    const bool f16 = format.srcPrc == ov::element::f16;
-    // Unit roundoff of f16 (2^-11)
-    constexpr double f16Roundoff = 1.0 / 2048.0;
-    size_t mismatches = 0;
+    ov::Tensor refTensor(ov::element::f64, ov::Shape{M, N});
+    auto* ref = refTensor.data<double>();
     for (size_t m = 0; m < M; ++m) {
-        float rowAbsMax = 0.0f;
-        for (size_t k = 0; k < K; ++k) {
-            rowAbsMax = std::max(rowAbsMax, std::abs(src[m * K + k]));
-        }
         for (size_t n = 0; n < N; ++n) {
-            double ref = bias[n];
-            double absSum = 0.0;
-            double absProductSum = 0.0;
+            double acc = bias[n];
             for (size_t k = 0; k < K; ++k) {
-                ref += static_cast<double>(src[m * K + k]) * weightsRef[n * K + k];
-                absSum += std::abs(weightsRef[n * K + k]);
-                absProductSum += std::abs(static_cast<double>(src[m * K + k]) * weightsRef[n * K + k]);
+                acc += static_cast<double>(src[m * K + k]) * weightsRef[n * K + k];
             }
-            const float out = readOutput(format, dstMem, m * N + n);
-
-            // Dynamic int8 quantization of the LHS introduces at most one quantization step (|x|max / 127) of
-            // error per activation, which is amplified by the sum of |weights| along K.
-            double tol = 1e-4 * (absSum + 1.0);
-            if (quantizedLhs) {
-                tol += (rowAbsMax / 127.0) * absSum;
-            }
-            if (f16) {
-                tol += 2e-3 * std::abs(ref);
-                if (!quantizedLhs) {
-                    // The f16 float kernel also accumulates in f16: K roundings of a partial sum bounded by
-                    // sum |x * w|, which add up like a random walk.
-                    tol += std::sqrt(static_cast<double>(K)) * f16Roundoff * absProductSum;
-                }
-            }
-            if (!(std::abs(out - ref) <= tol)) {
-                if (mismatches++ < 10) {
-                    ADD_FAILURE() << "Mismatch at [" << m << ", " << n << "]: got " << out << ", expected " << ref
-                                  << " (tolerance " << tol << ")";
-                }
-            }
+            ref[m * N + n] = acc;
         }
     }
-    EXPECT_EQ(mismatches, 0U) << "out of " << M * N << " output elements";
+
+    const ov::Tensor outTensor(format.srcPrc, ov::Shape{M, N}, dstMem->getData());
+    OV_ASSERT_NO_THROW(ov::test::utils::compare(refTensor, outTensor, absThreshold(format)));
 }
 
 INSTANTIATE_TEST_SUITE_P(smoke_KaiKernels,

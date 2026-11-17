@@ -1142,8 +1142,6 @@ public:
             // vcvtnq_s32_f32 (FCVTNS, round to nearest) used by its 1-row path. Truncation shrinks every activation
             // toward zero by half a quantization step on average, so the error does not cancel along K and biases the
             // output toward zero. Packing one row per call (m = 1) would avoid it, at the cost of the 4-row unrolling.
-            // Because of this bias, the ARM f16 MoE functional tests use the bf16 tolerance (abs/rel 0.1, see
-            // MoECompressedWeightsSubgraphTest::SetUp() in tests/functional/custom/subgraph_tests/src/classes/moe.cpp).
             kai_run_lhs_quant_pack_qai8dxp_f16_neon(m_iter,
                                                     K,
                                                     mr,
@@ -1527,8 +1525,6 @@ public:
             // vcvtnq_s32_f32 (FCVTNS, round to nearest) used by its 1-row path. Truncation shrinks every activation
             // toward zero by half a quantization step on average, so the error does not cancel along K and biases the
             // output toward zero. Packing one row per call (m = 1) can avoid it, at the cost of the 4-row unrolling.
-            // Because of this bias, the ARM f16 MoE functional tests use the bf16 tolerance (abs/rel 0.1, see
-            // MoECompressedWeightsSubgraphTest::SetUp() in tests/functional/custom/subgraph_tests/src/classes/moe.cpp).
             kai_run_lhs_quant_pack_qai8dxp_f16_neon(m_iter,
                                                     K,
                                                     mr,
