@@ -160,7 +160,7 @@ should; they exist to price a part of the pipeline by removing it.
 | `OV_GPU_TP_FORCE_SYNC_COLLECTIVE=1`  | Take collectives off the spliced model queue onto their own queue with a full drain.                                                                          |
 |                                      | Results stay correct; this is the one switch here that does not break them. Use it to measure what splicing buys.                                             |
 | `OV_TP_SHARD_ONLY=1`                 | **Wrong by construction.** Compile one rank's shard with every collective stripped, to measure the upper bound a rank could reach if communication were free. |
-| `OV_GPU_TP_SKIP_COLLECTIVE=1`        | **Wrong by construction.** Return from every AllReduce without doing anything. The difference against a normal run is the whole cost of the collective.       |
+| `OV_GPU_TP_SKIP_COLLECTIVE=1`        | **Wrong by construction.** Return from every AllReduce and Gather without doing anything. The difference against a normal run is the whole cost of the collective.       |
 
 Profile output anatomy (one block per `GPU_TP_DUMP_PERIOD` inferences, covering those inferences only;
 per-call figures are divided by the window's AllReduce calls):

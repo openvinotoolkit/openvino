@@ -1004,7 +1004,7 @@ void network::register_output_memory_block(const primitive_id& id, ov::intel_gpu
     }
     // Writers may still hold another request's memory; with unchanged shapes nothing else reallocates them.
     invalidate_ext_block_compute_nodes(id);
-	
+
     invalidate_recording();
 }
 
