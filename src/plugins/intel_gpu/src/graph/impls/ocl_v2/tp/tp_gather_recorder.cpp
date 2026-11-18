@@ -7,6 +7,7 @@
 #include "tp_gather_recorder.hpp"
 #include "tp_common.hpp"
 
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -98,6 +99,14 @@ void TPGatherRecorder::run(const cldnn::ze::tp::Channel& channel,
                     slice_elems,
                     ")");
     group.throw_if_aborted();
+    if (group.options().skip_collective) {
+        static std::once_flag warned;
+        std::call_once(warned, [] {
+            GPU_TP_WARN_ALWAYS << "[GPU][TP] skip_collective is set: Gather is a no-op, outputs are invalid. "
+                                  "Timing-only mode.";
+        });
+        return;
+    }
     m_rec.bind(channel, false);
 
     auto& st = group.stats();

@@ -716,8 +716,8 @@ void TPAllReduceRecorder::run(const cldnn::ze::tp::Channel& channel,
     auto& splice = m_rec.splice(parity);
     if (model_queue != nullptr && channel.run_spliced()) {
         // The extension forbids re-appending a list that has not finished.
-        // Two parities alternate, so this asks about work handed over two
-        // collectives ago, which is normally long done.
+        // Every collective has its own lists, so this asks about work handed
+        // over at an earlier inference, which is normally long done.
         if (splice.in_flight.load(std::memory_order_acquire)) {
             OV_ITT_SCOPED_TASK_BASE(ov::intel_gpu::itt::domains::tp_collective, "tp_allreduce_wait_previous_splice");
             const auto w0 = stamp();
