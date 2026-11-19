@@ -595,6 +595,7 @@ set(GPU_UNIT_TESTS_ONEDNN_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/passes/inplace_alias_conflict_external_buffer_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/inplace_alias_conflict_sum_dst_rebind_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/inplace_alias_conflict_mul_inplace_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/passes/inplace_alias_conflict_onednn_sum_refreeze_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/onednn/utils_test.cpp
 )
 if(ENABLE_ONEDNN_FOR_GPU)
