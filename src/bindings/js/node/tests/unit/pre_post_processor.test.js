@@ -58,8 +58,16 @@ describe("ov.preprocess.PrePostProcessor tests", () => {
       const ppp = new ov.preprocess.PrePostProcessor(model);
       assert.throws(() => ppp.input("nonexistent_input"), /nonexistent_input/);
       assert.throws(() => ppp.input(99), Error);
+      assert.throws(() => ppp.input(-1), Error);
+      assert.throws(() => ppp.input(2 ** 32), Error);
+      assert.throws(() => ppp.input(0.7), Error);
+      assert.throws(() => ppp.input(NaN), Error);
       assert.throws(() => ppp.output("nonexistent_output"), /nonexistent_output/);
       assert.throws(() => ppp.output(99), Error);
+      assert.throws(() => ppp.output(-1), Error);
+      assert.throws(() => ppp.output(2 ** 32), Error);
+      assert.throws(() => ppp.output(0.7), Error);
+      assert.throws(() => ppp.output(NaN), Error);
     });
 
     it("build() throws for invalid preprocessing", () => {

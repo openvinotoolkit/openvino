@@ -120,7 +120,7 @@ Napi::Value CompiledModelWrap::get_node(
         auto tensor_name = info[0].ToString();
         return Output<const ov::Node>::wrap(info.Env(), (_compiled_model.*func_tname)(tensor_name));
     } else if (info[0].IsNumber()) {
-        auto idx = info[0].As<Napi::Number>().Int32Value();
+        const auto idx = js_to_cpp<size_t>(info.Env(), info[0]);
         return Output<const ov::Node>::wrap(info.Env(), (_compiled_model.*func_idx)(idx));
     } else {
         OPENVINO_THROW(std::string("Error while getting compiled model "));

@@ -173,9 +173,15 @@ describe("ov.Tensor tests", () => {
       assert.deepStrictEqual(tensor.getShape(), [1, 3, 224, 224]);
     });
 
-    it("ov::Shape from an array object with floating point numbers", () => {
-      const tensor = new ov.Tensor(ov.element.f32, [1, 3.0, 224.8, 224.4], data);
+    it("ov::Shape from an array object with integral floating point numbers", () => {
+      const tensor = new ov.Tensor(ov.element.f32, [1, 3.0, 224, 224], data);
       assert.deepStrictEqual(tensor.getShape(), [1, 3, 224, 224]);
+    });
+
+    it("ov::Shape from an array throws for invalid dimensions", () => {
+      for (const dim of [224.8, -1, NaN, 2 ** 32 + 2]) {
+        assert.throws(() => new ov.Tensor(ov.element.f32, [1, 3, dim, 224]), Error);
+      }
     });
 
     it("array argument to create ov::Shape can only contain numbers", () => {
@@ -188,6 +194,25 @@ describe("ov.Tensor tests", () => {
       const shp = Int32Array.from([1, 224, 224, 3]);
       const tensor = new ov.Tensor(ov.element.f32, shp, data);
       assert.deepStrictEqual(tensor.getShape(), [1, 224, 224, 3]);
+    });
+
+    it("ov::Shape from TypedArray -> Uint32Array", () => {
+      const shp = Uint32Array.from([1, 224, 224, 3]);
+      const tensor = new ov.Tensor(ov.element.f32, shp, data);
+      assert.deepStrictEqual(tensor.getShape(), [1, 224, 224, 3]);
+    });
+
+    it("ov::Shape from TypedArray respects byteOffset", () => {
+      const shp = Int32Array.from([7, 7, 1, 224, 224, 3]).subarray(2);
+      const tensor = new ov.Tensor(ov.element.f32, shp, data);
+      assert.deepStrictEqual(tensor.getShape(), [1, 224, 224, 3]);
+    });
+
+    it("ov::Shape from Int32Array throws for negative dimensions", () => {
+      assert.throws(
+        () => new ov.Tensor(ov.element.f32, Int32Array.from([1, -1, 224, 3])),
+        /must be non-negative/,
+      );
     });
 
     it("cannot create ov::Shape from Float32Array", () => {
@@ -263,7 +288,7 @@ describe("ov.Tensor tests", () => {
       });
 
       assert.throws(() => tensor.setShape([2, -3]), {
-        message: /Cannot allocate memory/i,
+        message: /must be non-negative/i,
       });
     });
   });

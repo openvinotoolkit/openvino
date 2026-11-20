@@ -65,7 +65,7 @@ Napi::Value ModelWrap::get_input(const Napi::CallbackInfo& info) {
             const auto& tensor_name = info[0].ToString();
             return Output<ov::Node>::wrap(info.Env(), _model->input(tensor_name));
         } else if (info[0].IsNumber()) {
-            const auto& idx = info[0].As<Napi::Number>().Int32Value();
+            const auto idx = js_to_cpp<size_t>(info.Env(), info[0]);
             return Output<ov::Node>::wrap(info.Env(), _model->input(idx));
         } else {
             OPENVINO_THROW("'input' method called with incorrect parameters.");
@@ -85,7 +85,7 @@ Napi::Value ModelWrap::get_output(const Napi::CallbackInfo& info) {
             const auto& tensor_name = info[0].ToString();
             return Output<ov::Node>::wrap(info.Env(), _model->output(tensor_name));
         } else if (info[0].IsNumber()) {
-            const auto& idx = info[0].As<Napi::Number>().Int32Value();
+            const auto idx = js_to_cpp<size_t>(info.Env(), info[0]);
             return Output<ov::Node>::wrap(info.Env(), _model->output(idx));
         } else {
             OPENVINO_THROW("'output' method called with incorrect parameters.");
@@ -169,7 +169,7 @@ Napi::Value ModelWrap::get_output_shape(const Napi::CallbackInfo& info) {
     }
 
     try {
-        auto idx = info[0].As<Napi::Number>().Int32Value();
+        const auto idx = js_to_cpp<size_t>(info.Env(), info[0]);
         auto output = _model->output(idx);
         return cpp_to_js<ov::Shape, Napi::Array>(info, output.get_shape());
     } catch (const std::exception& e) {
@@ -182,7 +182,7 @@ Napi::Value ModelWrap::get_output_element_type(const Napi::CallbackInfo& info) {
     std::vector<std::string> allowed_signatures;
     try {
         if (ov::js::validate<int>(info, allowed_signatures)) {
-            auto idx = info[0].As<Napi::Number>().Int32Value();
+            const auto idx = js_to_cpp<size_t>(info.Env(), info[0]);
             const auto& output = _model->output(idx);
             return cpp_to_js<ov::element::Type_t, Napi::String>(info, output.get_element_type());
         } else {
@@ -210,7 +210,7 @@ Napi::Value ModelWrap::clone(const Napi::CallbackInfo& info) {
 
 ov::Output<ov::Node> ModelWrap::input_from_handle(const Napi::Env& env, const Napi::Value& value) {
     if (ov::js::validate_value<int>(env, value)) {
-        return _model->input(value.As<Napi::Number>().Int32Value());
+        return _model->input(js_to_cpp<size_t>(env, value));
     } else if (ov::js::validate_value<Napi::String>(env, value)) {
         return _model->input(value.As<Napi::String>().Utf8Value());
     } else if (ov::js::validate_value<ov::js::OutputNode>(env, value)) {

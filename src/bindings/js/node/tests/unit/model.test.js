@@ -166,6 +166,16 @@ describe("ov.Model tests", () => {
       assert.throws(() => {
         model.getOutputElementType(outputSize);
       }, /^Error: /);
+      assert.throws(() => model.getOutputElementType(2 ** 32), Error);
+      assert.throws(() => model.getOutputElementType(-1), Error);
+    });
+  });
+
+  describe("Model.getOutputShape()", () => {
+    it("throws for invalid index", () => {
+      for (const idx of [-1, 2 ** 32, 0.7, NaN]) {
+        assert.throws(() => model.getOutputShape(idx), Error);
+      }
     });
   });
 
@@ -233,6 +243,13 @@ describe("ov.Model tests", () => {
       );
       for (const modelInput of model.inputs) {
         assert.deepStrictEqual(modelInput.getPartialShape().toString(), pShape14.toString());
+      }
+    });
+
+    it("test reshape throws for invalid indexes", () => {
+      const model = core.readModelSync(addModel.xml);
+      for (const idx of [-1, 2 ** 32]) {
+        assert.throws(() => model.reshape(new Map([[idx, pShape14]])), Error);
       }
     });
 

@@ -307,6 +307,9 @@ describe("ov basic tests.", () => {
         assert.throws(() => obj.output("nonexistent_output"), /nonexistent_output/);
         assert.throws(() => obj.output(1e9), Error);
         assert.throws(() => obj.output(-1), Error);
+        assert.throws(() => obj.output(2 ** 32), Error);
+        assert.throws(() => obj.output(0.7), Error);
+        assert.throws(() => obj.output(NaN), Error);
       });
     });
 
@@ -349,6 +352,9 @@ describe("ov basic tests.", () => {
         assert.throws(() => obj.input("nonexistent_input"), /nonexistent_input/);
         assert.throws(() => obj.input(1e9), Error);
         assert.throws(() => obj.input(-1), Error);
+        assert.throws(() => obj.input(2 ** 32), Error);
+        assert.throws(() => obj.input(0.7), Error);
+        assert.throws(() => obj.input(NaN), Error);
       });
     });
 
