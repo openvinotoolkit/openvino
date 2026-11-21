@@ -31,11 +31,6 @@ size_t get_system_alloc_granularity();
 }  // namespace util
 
 /**
- * @brief Generic constant to indicate automatic size calculation is required.
- */
-inline constexpr auto auto_size = std::numeric_limits<size_t>::max();
-
-/**
  * @brief Access mode of a memory mapping.
  */
 enum class MmapMode {
@@ -58,20 +53,7 @@ public:
     virtual size_t size() const noexcept override = 0;
     const util::MemoryProperties& get_properties() const noexcept override final;
 
-    virtual void hint_evict(size_t offset, size_t size) noexcept = 0;
-    void hint_evict() noexcept override final;
-
-    /**
-     * @brief Hint that the given region of the mapping will be accessed soon.
-     *
-     * @param offset Offset within the mapping where prefetching starts.
-     * @param size   Number of bytes to prefetch. Defaults to the rest of the
-     *               mapping when set to auto_size.
-     */
-    virtual void hint_prefetch(size_t offset, size_t size) noexcept = 0;
-
-    /** @brief Starts asynchronous prefetching of the entire mapping and returns its completion handle. */
-    util::PrefetchToken hint_prefetch() noexcept override final;
+    virtual void hint_evict(size_t offset = 0, size_t size = auto_size) noexcept override = 0;
 
     /**
      * @brief Asynchronous variant of @ref hint_prefetch: starts populating the region in the
@@ -84,7 +66,7 @@ public:
      * @return A handle that can be waited on to know when the region is actually resident; an
      *         invalid handle means there is nothing to wait for.
      */
-    virtual util::PrefetchToken hint_prefetch_async(size_t offset = 0, size_t size = auto_size) noexcept = 0;
+    virtual util::PrefetchToken hint_prefetch(size_t offset = 0, size_t size = auto_size) noexcept override = 0;
 };
 
 /**

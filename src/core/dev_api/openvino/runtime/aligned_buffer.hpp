@@ -76,19 +76,10 @@ public:
     AlignedBuffer(const AlignedBuffer&) = delete;
     AlignedBuffer& operator=(const AlignedBuffer&) = delete;
 
-    void hint_evict() noexcept override;
-
-    util::PrefetchToken hint_prefetch() noexcept override;
+    void hint_evict(size_t offset = 0, size_t size = auto_size) noexcept override;
+    util::PrefetchToken hint_prefetch(size_t offset = 0, size_t size = auto_size) noexcept override;
 
 protected:
-    virtual void hint_evict(size_t offset, size_t size) noexcept;
-    static void invoke_evict(AlignedBuffer& buffer, size_t offset, size_t size) noexcept;
-
-    virtual util::PrefetchToken hint_prefetch_async(size_t offset, size_t size) const noexcept;
-    static util::PrefetchToken invoke_hint_prefetch_async(const AlignedBuffer& buffer,
-                                                          size_t offset,
-                                                          size_t size) noexcept;
-
     std::byte* m_aligned_buffer;
     size_t m_byte_size;
 };

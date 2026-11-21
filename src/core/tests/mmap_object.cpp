@@ -526,7 +526,9 @@ TEST_F(HintPrefetchTest, hint_prefetch_sequential_eviction_check) {
     ASSERT_EQ(pages_before, total_prefix_pages)
         << "Expected all " << total_prefix_pages << " prefix pages resident after warmup, but found " << pages_before;
 
-    mapped->hint_prefetch(prefetch_offset, prefetch_size);
+    if (const auto token = mapped->hint_prefetch(prefetch_offset, prefetch_size); token.valid()) {
+        token.wait();
+    }
     const size_t pages_after = utils::count_resident_pages(mapped->data(), prefix_size);
     EXPECT_EQ(pages_after, pages_before) << "hint_prefetch evicted pages.";
 }
@@ -557,9 +559,7 @@ protected:
         f.write(reinterpret_cast<const char*>(data.data()), data.size());
     }
 
-    // hint_prefetch_async() no longer returns a token to wait on: completion is tracked and
-    // joined internally by the MappedMemory implementation. To observe residency in tests we
-    // simply poll until the background population catches up (or a generous timeout elapses).
+    // Polls until the background population catches up (or a generous timeout elapses).
     static size_t wait_for_resident_pages(const char* addr,
                                           size_t size,
                                           size_t expected_pages,
@@ -591,14 +591,14 @@ TEST_F(HintPrefetchAsyncTest, pages_resident_eventually) {
     const size_t page = static_cast<size_t>(util::get_system_page_size());
     const size_t total_pages = (file_size + page - 1) / page;
 
-    mapped->hint_prefetch_async();
+    mapped->hint_prefetch();
 
     const size_t pages_resident = wait_for_resident_pages(mapped->data_as<char>(), file_size, total_pages);
-    EXPECT_EQ(pages_resident, total_pages) << "Expected all pages resident after hint_prefetch_async().";
+    EXPECT_EQ(pages_resident, total_pages) << "Expected all pages resident after hint_prefetch().";
 }
 
 TEST_F(HintPrefetchAsyncTest, prefetch_then_immediate_destruction_is_safe) {
-    // Regression test: hint_prefetch_async() must never leave background page-touching tasks
+    // Regression test: hint_prefetch() must never leave background page-touching tasks
     // racing with this object's destruction. Dropping the last reference to the mapping right
     // after kicking off the prefetch (with zero waiting) must not crash / use-after-free, since
     // the implementation is required to join any in-flight tasks before unmapping.
@@ -610,7 +610,7 @@ TEST_F(HintPrefetchAsyncTest, prefetch_then_immediate_destruction_is_safe) {
     auto mapped = load_mmap_object(m_file_path);
     ASSERT_NE(mapped, nullptr);
 
-    mapped->hint_prefetch_async();
+    mapped->hint_prefetch();
     mapped.reset();  // must not crash, regardless of whether the background tasks finished yet
 }
 
@@ -631,7 +631,7 @@ TEST_F(HintPrefetchAsyncTest, partial_region_populated_and_correct) {
     const size_t page = static_cast<size_t>(util::get_system_page_size());
     const size_t region_pages = (prefetch_size + page - 1) / page;
 
-    mapped->hint_prefetch_async(prefetch_offset, prefetch_size);
+    mapped->hint_prefetch(prefetch_offset, prefetch_size);
 
     const size_t pages_resident =
         wait_for_resident_pages(mapped->data_as<char>() + prefetch_offset, prefetch_size, region_pages);
@@ -649,7 +649,7 @@ TEST_F(HintPrefetchAsyncTest, below_threshold_is_safe_noop) {
     auto mapped = load_mmap_object(m_file_path);
     ASSERT_NE(mapped, nullptr);
 
-    EXPECT_NO_THROW(mapped->hint_prefetch_async());
+    EXPECT_NO_THROW(mapped->hint_prefetch());
     EXPECT_EQ(read_mapped(*mapped), data);
 }
 
@@ -662,7 +662,7 @@ TEST_F(HintPrefetchAsyncTest, data_correct_immediately_after_call) {
     auto mapped = load_mmap_object(m_file_path);
     ASSERT_NE(mapped, nullptr);
 
-    mapped->hint_prefetch_async();
+    mapped->hint_prefetch();
     // The mapping is always readable/correct regardless of prefetch completion; background
     // threads only accelerate residency.
     EXPECT_EQ(read_mapped(*mapped), data);
@@ -679,7 +679,7 @@ TEST_F(HintPrefetchAsyncTest, random_access_after_async_is_correct) {
     auto mapped = load_mmap_object(m_file_path);
     ASSERT_NE(mapped, nullptr);
 
-    mapped->hint_prefetch_async();
+    mapped->hint_prefetch();
 
     const size_t page = static_cast<size_t>(util::get_system_page_size());
     const size_t total_pages = (file_size + page - 1) / page;
@@ -708,7 +708,7 @@ TEST_F(HintPrefetchAsyncTest, backward_access_after_async_is_correct) {
     auto mapped = load_mmap_object(m_file_path);
     ASSERT_NE(mapped, nullptr);
 
-    mapped->hint_prefetch_async();
+    mapped->hint_prefetch();
 
     const auto* base = reinterpret_cast<const uint8_t*>(mapped->data());
     for (size_t i = file_size; i-- > 0;) {
