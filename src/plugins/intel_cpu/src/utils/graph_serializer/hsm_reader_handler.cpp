@@ -44,7 +44,7 @@ std::shared_ptr<ov::AlignedBuffer> read_buffer(const std::shared_ptr<ov::Aligned
             source_blob);
     }
     auto buffer = std::make_shared<ov::AlignedBuffer>(section.size());
-    OPENVINO_ASSERT(section.read(buffer->get_ptr()), "[CPU] Cannot import compiled blob: failed to read a section.");
+    OPENVINO_ASSERT(section.read(buffer->data()), "[CPU] Cannot import compiled blob: failed to read a section.");
     return buffer;
 }
 
