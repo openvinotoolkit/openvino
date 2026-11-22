@@ -728,8 +728,7 @@ bool ov::Node::constant_fold(OutputVector& output_values, const OutputVector& in
     for (const auto& input : input_values) {
         nodes.push_back(input.get_node_shared_ptr());
         auto constant = ov::as_type_ptr<ov::op::v0::Constant>(input.get_node_shared_ptr());
-        void* data = (void*)constant->get_data_ptr();
-        input_tensors.emplace_back(input.get_element_type(), input.get_shape(), data);
+        input_tensors.emplace_back(input.get_element_type(), input.get_shape(), constant->get_data_ptr());
     }
 
     TensorVector output_tensors;

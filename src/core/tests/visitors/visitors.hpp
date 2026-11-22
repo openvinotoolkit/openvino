@@ -15,6 +15,7 @@
 #include "openvino/op/util/variable.hpp"
 #include "openvino/opsets/opset.hpp"
 #include "openvino/runtime/aligned_buffer.hpp"
+#include "openvino/runtime/shared_buffer.hpp"
 #include "openvino/runtime/string_aligned_buffer.hpp"
 #include "openvino/runtime/tensor.hpp"
 
@@ -220,9 +221,9 @@ public:
     }
 
     void on_adapter(const std::string& name, ValueAccessor<void>& adapter) override {
-        if (auto a = ::ov::as_type<::ov::AttributeAdapter<std::shared_ptr<ov::AlignedBuffer>>>(&adapter)) {
+        if (auto a = ::ov::as_type<::ov::AttributeAdapter<std::shared_ptr<ov::util::IBuffer>>>(&adapter)) {
             auto& data = m_values.get<ov::Tensor>(name);
-            std::memcpy(a->get()->data(), data.data(), a->get()->size());
+            a->set(std::make_shared<ov::SharedBuffer<ov::Tensor>>(data.data<char>(), data.get_byte_size(), data));
         } else if (auto a = ov::as_type<::ov::AttributeAdapter<std::shared_ptr<ov::StringAlignedBuffer>>>(&adapter)) {
             // get a data that is ov::Tensor of u8 type representing packed string tensor
             auto& data = m_values.get<ov::Tensor>(name);
@@ -321,7 +322,7 @@ public:
     }
 
     void on_adapter(const std::string& name, ValueAccessor<void>& adapter) override {
-        if (auto a = ::ov::as_type<::ov::AttributeAdapter<std::shared_ptr<ov::AlignedBuffer>>>(&adapter)) {
+        if (auto a = ::ov::as_type<::ov::AttributeAdapter<std::shared_ptr<ov::util::IBuffer>>>(&adapter)) {
             ov::Tensor data(element::u8, Shape{a->get()->size()});
             std::memcpy(data.data(), a->get()->data(), a->get()->size());
             m_values.insert(name, data);

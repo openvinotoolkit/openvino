@@ -29,7 +29,7 @@ namespace ov::frontend::ir {
 namespace {
 
 std::shared_ptr<ov::util::WeightsProvider> make_buffer_weights_provider(
-    const std::shared_ptr<ov::AlignedBuffer>& weights,
+    const std::shared_ptr<ov::util::IBuffer>& weights,
     std::filesystem::path origin_path = {}) {
     if (!weights) {
         return nullptr;
