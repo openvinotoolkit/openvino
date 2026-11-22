@@ -24,14 +24,21 @@ struct scatter_elements_update : public primitive_base<scatter_elements_update> 
     /// @param idupd Input updates primitive id.
     /// @param axis Gathering axis.
     /// @param mode Reduction mode.
+    /// @param use_init_val Whether to include initial @p data values in reduction.
+    /// @param indices_uniform_along_non_scatter_axis True when indices are constant along every non-scatter axis.
     scatter_elements_update(const primitive_id& id,
                             const input_info& data,
                             const input_info& idx,
                             const input_info& idupd,
                             const int64_t axis,
                             const ScatterElementsUpdateOp::Reduction mode = ScatterElementsUpdateOp::Reduction::NONE,
-                            const bool use_init_val = true)
-        : primitive_base(id, {data, idx, idupd}), axis(axis), mode(mode), use_init_val(use_init_val) {}
+                            const bool use_init_val = true,
+                            const bool indices_uniform_along_non_scatter_axis = false)
+        : primitive_base(id, {data, idx, idupd}),
+          axis(axis),
+          mode(mode),
+          use_init_val(use_init_val),
+          indices_uniform_along_non_scatter_axis(indices_uniform_along_non_scatter_axis) {}
 
     /// @brief ScatterElementsUpdate axis
     int64_t axis{0};
@@ -39,12 +46,16 @@ struct scatter_elements_update : public primitive_base<scatter_elements_update> 
     ScatterElementsUpdateOp::Reduction mode{ScatterElementsUpdateOp::Reduction::NONE};
     /// @brief Use initial value for reduction
     bool use_init_val{true};
+    /// @brief True when the indices hold one repeated value along every dimension except @p axis;
+    ///        selects the row-reduce kernel for the SUM, MEAN, MIN and MAX reductions.
+    bool indices_uniform_along_non_scatter_axis{false};
 
     size_t hash() const override {
         size_t seed = primitive::hash();
         seed = hash_combine(seed, axis);
         seed = hash_combine(seed, mode);
         seed = hash_combine(seed, use_init_val);
+        seed = hash_combine(seed, indices_uniform_along_non_scatter_axis);
         return seed;
     }
 
@@ -55,8 +66,8 @@ struct scatter_elements_update : public primitive_base<scatter_elements_update> 
 
         auto rhs_casted = downcast<const scatter_elements_update>(rhs);
 
-        return axis == rhs_casted.axis && mode == rhs_casted.mode
-                    && use_init_val == rhs_casted.use_init_val;
+        return axis == rhs_casted.axis && mode == rhs_casted.mode && use_init_val == rhs_casted.use_init_val &&
+               indices_uniform_along_non_scatter_axis == rhs_casted.indices_uniform_along_non_scatter_axis;
     }
 
     void save(BinaryOutputBuffer& ob) const override {
@@ -64,6 +75,7 @@ struct scatter_elements_update : public primitive_base<scatter_elements_update> 
         ob << axis;
         ob << make_data(&mode, sizeof(ScatterElementsUpdateOp::Reduction));
         ob << use_init_val;
+        ob << indices_uniform_along_non_scatter_axis;
     }
 
     void load(BinaryInputBuffer& ib) override {
@@ -71,6 +83,7 @@ struct scatter_elements_update : public primitive_base<scatter_elements_update> 
         ib >> axis;
         ib >> make_data(&mode, sizeof(ScatterElementsUpdateOp::Reduction));
         ib >> use_init_val;
+        ib >> indices_uniform_along_non_scatter_axis;
     }
 };
 }  // namespace cldnn
