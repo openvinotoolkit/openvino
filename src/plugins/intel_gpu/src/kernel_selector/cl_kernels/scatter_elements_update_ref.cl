@@ -3,6 +3,7 @@
 //
 
 #include "include/batch_headers/fetch_data.cl"
+#include "include/scatter_elements_update_common.cl"
 
 #define GET_INDICES_INDEX(idx_order) INPUT1_GET_INDEX(idx_order)
 #define GET_UPDATES_INDEX(idx_order) INPUT2_GET_INDEX(idx_order)
@@ -59,18 +60,10 @@
 #endif
 
 #ifdef REDUCE_MODE
-    #define SUM_MODE 1
-    #define PROD_MODE 2
-    #define MIN_MODE 3
-    #define MAX_MODE 4
-    #define MEAN_MODE 5
     #if INPUT2_IS_FP == 1 && INPUT2_TYPE_SIZE == 4   // f32
         #define FP_INT_MAX  MAXFLOAT
         #define FP_INT_MIN  (-MAXFLOAT)
     #elif INPUT2_IS_FP == 1                           // fp16
-        #define FP_SCALE     65504.0f
-        #define FP_SCALE_MAX 2147483648.0f
-        #define FP_SCALE_MIN -FP_SCALE_MAX
         #define FP_INT_MAX  32767
         #define FP_INT_MIN  (-32767)
     #else                                             // int
@@ -440,25 +433,24 @@ KERNEL(scatter_elements_update_ref)(OPTIONAL_SHAPE_INFO_ARG
 }
 
 #ifdef REDUCE_MODE
-    #undef SUM_MODE
-    #undef PROD_MODE
-    #undef MIN_MODE
-    #undef MAX_MODE
-    #undef MEAN_MODE
     #undef REDUCTION_NEUTRAL_VALUE
     #undef ATOMIC_REDUCE_OP
     #undef DEFINE_ATOMIC_REDUCE
     #undef CAS_OP
-    #if INPUT2_IS_FP == 1 && INPUT2_TYPE_SIZE != 4
-        #undef FP_SCALE
-        #undef FP_SCALE_MAX
-        #undef FP_SCALE_MIN
-    #endif
     #undef FP_INT_MAX
     #undef FP_INT_MIN
     #undef FP_INT_ZERO
     #undef FP_INT_ONE
 #endif
+
+#undef SUM_MODE
+#undef PROD_MODE
+#undef MIN_MODE
+#undef MAX_MODE
+#undef MEAN_MODE
+#undef FP_SCALE
+#undef FP_SCALE_MAX
+#undef FP_SCALE_MIN
 
 #undef GET_INDICES_INDEX
 #undef GET_UPDATES_INDEX

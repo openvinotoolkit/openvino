@@ -2,17 +2,36 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include "test_utils.h"
+#include <gmock/gmock.h>
 
-#include "openvino/reference/scatter_elements_update.hpp"
-
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <intel_gpu/graph/network.hpp>
+#include <intel_gpu/graph/topology.hpp>
+#include <intel_gpu/primitives/activation.hpp>
+#include <intel_gpu/primitives/data.hpp>
+#include <intel_gpu/primitives/eltwise.hpp>
 #include <intel_gpu/primitives/input_layout.hpp>
+#include <intel_gpu/primitives/quantize.hpp>
+#include <intel_gpu/primitives/reorder.hpp>
 #include <intel_gpu/primitives/scatter_elements_update.hpp>
 #include <intel_gpu/runtime/memory.hpp>
-#include <intel_gpu/graph/topology.hpp>
-#include <intel_gpu/graph/network.hpp>
+#include <limits>
+#include <string>
+#include <tuple>
+#include <utility>
+#include <vector>
 
-#include <cstddef>
+#include "openvino/op/broadcast.hpp"
+#include "openvino/op/constant.hpp"
+#include "openvino/op/convert.hpp"
+#include "openvino/op/parameter.hpp"
+#include "openvino/op/tile.hpp"
+#include "openvino/reference/scatter_elements_update.hpp"
+#include "plugin/ops/scatter_elements_update_utils.hpp"
+#include "test_utils.h"
 
 using namespace cldnn;
 using namespace ::tests;
@@ -991,8 +1010,820 @@ TEST(scatter_elements_update_gpu_fp32, smoke_sum_large_values_overflow_guard_dyn
     network.set_input_data("indices", input2);
     network.set_input_data("updates", input3);
     auto outputs = network.execute();
-    cldnn::mem_lock<float, mem_lock_type::read> output_ptr(
-        outputs.at("scatter_elements_update").get_memory(), get_test_stream());
+    cldnn::mem_lock<float, mem_lock_type::read> output_ptr(outputs.at("scatter_elements_update").get_memory(), get_test_stream());
 
     ASSERT_NEAR(output_ptr[0], 3e7f, 1.0f);
 }
+
+namespace {
+std::string reduction_mode_name(ScatterElementsUpdateOp::Reduction mode) {
+    switch (mode) {
+    case ScatterElementsUpdateOp::Reduction::SUM:
+        return "SUM";
+    case ScatterElementsUpdateOp::Reduction::MEAN:
+        return "MEAN";
+    case ScatterElementsUpdateOp::Reduction::MIN:
+        return "MIN";
+    case ScatterElementsUpdateOp::Reduction::MAX:
+        return "MAX";
+    case ScatterElementsUpdateOp::Reduction::PROD:
+        return "PROD";
+    case ScatterElementsUpdateOp::Reduction::NONE:
+        return "NONE";
+    }
+    return "UNKNOWN";
+}
+
+struct RowReduceCaseConfig {
+    std::string name;
+    size_t rows = 0;
+    size_t cols = 0;
+    std::vector<int64_t> idx;
+    ScatterElementsUpdateOp::Reduction mode = ScatterElementsUpdateOp::Reduction::SUM;
+    bool use_init_val = true;
+    bool expect_row_reduce = true;
+    bool ref_is_oracle = true;
+    std::vector<ov::float16> explicit_data;
+    std::vector<ov::float16> explicit_updates;
+};
+
+std::vector<uint16_t> compute_host_row_reduce(const RowReduceCaseConfig& cfg,
+                                              const std::vector<ov::float16>& data_vals,
+                                              const std::vector<ov::float16>& upd_vals) {
+    const size_t rows = cfg.rows;
+    const size_t cols = cfg.cols;
+    const size_t src_rows = cfg.idx.size();
+    std::vector<uint16_t> expected(rows * cols);
+
+    if (cfg.mode == ScatterElementsUpdateOp::Reduction::SUM || cfg.mode == ScatterElementsUpdateOp::Reduction::MEAN) {
+        // Host-side sum/mean in the same int32 fixed-point representation both kernels use, plus f16 rounding.
+        constexpr float fp_scale = 65504.0F;
+        std::vector<int64_t> acc(rows * cols, 0);
+        std::vector<int32_t> counts(rows, 0);
+        if (cfg.use_init_val) {
+            for (size_t i = 0; i < acc.size(); ++i) {
+                acc[i] = static_cast<int64_t>(static_cast<float>(data_vals[i]) * fp_scale);
+            }
+        }
+        for (size_t r = 0; r < src_rows; ++r) {
+            int64_t dest = cfg.idx[r];
+            if (dest < 0) {
+                dest += static_cast<int64_t>(rows);
+            }
+            const auto d = static_cast<size_t>(dest);
+            counts[d] += 1;
+            for (size_t c = 0; c < cols; ++c) {
+                acc[d * cols + c] += static_cast<int64_t>(static_cast<float>(upd_vals[r * cols + c]) * fp_scale);
+            }
+        }
+        for (size_t dest = 0; dest < rows; ++dest) {
+            for (size_t c = 0; c < cols; ++c) {
+                const size_t i = dest * cols + c;
+                if (counts[dest] == 0) {
+                    expected[i] = data_vals[i].to_bits();
+                } else {
+                    ov::float16 val(static_cast<float>(acc[i]) / fp_scale);
+                    if (cfg.mode == ScatterElementsUpdateOp::Reduction::MEAN) {
+                        const int32_t denom = counts[dest] + (cfg.use_init_val ? 1 : 0);
+                        val = ov::float16(static_cast<float>(val) / static_cast<float>(denom));
+                    }
+                    expected[i] = val.to_bits();
+                }
+            }
+        }
+        return expected;
+    }
+
+    std::vector<ov::float16> cur = data_vals;
+    std::vector<bool> initialized(rows, cfg.use_init_val);
+    for (size_t r = 0; r < src_rows; ++r) {
+        int64_t dest = cfg.idx[r];
+        if (dest < 0) {
+            dest += static_cast<int64_t>(rows);
+        }
+        const auto d = static_cast<size_t>(dest);
+        for (size_t c = 0; c < cols; ++c) {
+            const size_t i = d * cols + c;
+            const ov::float16 u = upd_vals[r * cols + c];
+            if (!initialized[d]) {
+                cur[i] = u;
+            } else if (cfg.mode == ScatterElementsUpdateOp::Reduction::MIN) {
+                if (u < cur[i]) {
+                    cur[i] = u;
+                }
+            } else if (u > cur[i]) {
+                cur[i] = u;
+            }
+        }
+        initialized[d] = true;
+    }
+    for (size_t i = 0; i < expected.size(); ++i) {
+        expected[i] = cur[i].to_bits();
+    }
+    return expected;
+}
+
+void run_row_reduce_case(const RowReduceCaseConfig& cfg) {
+    auto& engine = get_test_engine();
+    const size_t rows = cfg.rows;
+    const size_t cols = cfg.cols;
+    const size_t src_rows = cfg.idx.size();
+
+    auto data_mem = engine.allocate_memory({data_types::f16, format::bfyx, tensor{static_cast<int>(rows), static_cast<int>(cols), 1, 1}});
+    auto idx_mem = engine.allocate_memory({data_types::i32, format::bfyx, tensor{static_cast<int>(src_rows), static_cast<int>(cols), 1, 1}});
+    auto upd_mem = engine.allocate_memory({data_types::f16, format::bfyx, tensor{static_cast<int>(src_rows), static_cast<int>(cols), 1, 1}});
+
+    if (!cfg.explicit_data.empty()) {
+        ASSERT_EQ(cfg.explicit_data.size(), rows * cols);
+    }
+    if (!cfg.explicit_updates.empty()) {
+        ASSERT_EQ(cfg.explicit_updates.size(), src_rows * cols);
+    }
+
+    std::vector<ov::float16> data_vals;
+    if (!cfg.explicit_data.empty()) {
+        data_vals = cfg.explicit_data;
+    } else {
+        data_vals.resize(rows * cols);
+        for (size_t i = 0; i < data_vals.size(); ++i) {
+            data_vals[i] = static_cast<ov::float16>(static_cast<int>(i % 7) - 3);
+        }
+    }
+
+    std::vector<ov::float16> upd_vals;
+    if (!cfg.explicit_updates.empty()) {
+        upd_vals = cfg.explicit_updates;
+    } else {
+        upd_vals.resize(src_rows * cols);
+        for (size_t r = 0; r < src_rows; ++r) {
+            for (size_t c = 0; c < cols; ++c) {
+                upd_vals[r * cols + c] = static_cast<ov::float16>(static_cast<int>((r + c) % 5) - 2);
+            }
+        }
+    }
+    set_values(data_mem, data_vals);
+    set_values(upd_mem, upd_vals);
+
+    std::vector<int32_t> idx_vals(src_rows * cols);
+    for (size_t r = 0; r < src_rows; ++r) {
+        int64_t dest = cfg.idx[r];
+        if (dest < 0) {
+            dest += static_cast<int64_t>(rows);
+        }
+        ASSERT_GE(dest, 0);
+        ASSERT_LT(static_cast<size_t>(dest), rows);
+        for (size_t c = 0; c < cols; ++c) {
+            idx_vals[r * cols + c] = static_cast<int32_t>(cfg.idx[r]);
+        }
+    }
+    set_values(idx_mem, idx_vals);
+
+    const auto run = [&](bool hint) {
+        topology topo;
+        topo.add(input_layout("data", data_mem->get_layout()));
+        topo.add(input_layout("indices", idx_mem->get_layout()));
+        topo.add(input_layout("updates", upd_mem->get_layout()));
+        topo.add(scatter_elements_update("scatter", input_info("data"), input_info("indices"), input_info("updates"), 0, cfg.mode, cfg.use_init_val, hint));
+
+        network net(engine, topo, get_test_default_config(engine));
+        net.set_input_data("data", data_mem);
+        net.set_input_data("indices", idx_mem);
+        net.set_input_data("updates", upd_mem);
+        const auto outputs = net.execute();
+
+        const auto out_mem = outputs.at("scatter").get_memory();
+        cldnn::mem_lock<uint16_t, mem_lock_type::read> out_ptr(out_mem, get_test_stream());
+        std::vector<uint16_t> res(out_ptr.begin(), out_ptr.end());
+        return std::make_pair(std::move(res), net.get_implementation_info("scatter"));
+    };
+
+    const auto ref_run = run(false);
+    const auto row_reduce_run = run(true);
+
+    EXPECT_EQ(ref_run.second.find("row_reduce"), std::string::npos) << ref_run.second;
+    EXPECT_EQ(row_reduce_run.second.find("row_reduce") != std::string::npos, cfg.expect_row_reduce) << row_reduce_run.second;
+
+    const auto expected = compute_host_row_reduce(cfg, data_vals, upd_vals);
+    if (cfg.expect_row_reduce) {
+        EXPECT_THAT(row_reduce_run.first, ::testing::ContainerEq(expected));
+    }
+    if (!cfg.expect_row_reduce || cfg.ref_is_oracle) {
+        EXPECT_THAT(row_reduce_run.first, ::testing::ContainerEq(ref_run.first));
+    }
+    if (cfg.ref_is_oracle) {
+        EXPECT_THAT(ref_run.first, ::testing::ContainerEq(expected));
+    }
+}
+
+enum class RowReduceIndexPattern {
+    Unique,
+    DuplicatesAndUnwritten,
+};
+
+using RowReduceModeParam = std::tuple<RowReduceIndexPattern, ScatterElementsUpdateOp::Reduction, bool>;
+
+class scatter_elements_update_row_reduce_modes_test : public testing::TestWithParam<RowReduceModeParam> {
+public:
+    static std::string get_test_case_name(const testing::TestParamInfo<RowReduceModeParam>& info) {
+        const auto [pattern, mode, use_init_val] = info.param;
+        const std::string pattern_name = (pattern == RowReduceIndexPattern::Unique) ? "unique" : "duplicates_and_unwritten";
+        return pattern_name + "_" + reduction_mode_name(mode) + (use_init_val ? "_init" : "_no_init");
+    }
+};
+
+TEST_P(scatter_elements_update_row_reduce_modes_test, uniform_indices) {
+    const auto [pattern, mode, use_init_val] = GetParam();
+    RowReduceCaseConfig cfg;
+    cfg.rows = 8;
+    cfg.cols = 16;
+    cfg.mode = mode;
+    cfg.use_init_val = use_init_val;
+    cfg.expect_row_reduce = true;
+    if (pattern == RowReduceIndexPattern::Unique) {
+        cfg.idx = {0, 3, -1, 5};
+        cfg.ref_is_oracle = true;
+    } else {
+        cfg.idx = {0, 0, 3, -1, 5, 5, 5, 2, -8, 7};
+        cfg.ref_is_oracle = false;
+    }
+    run_row_reduce_case(cfg);
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke,
+                         scatter_elements_update_row_reduce_modes_test,
+                         ::testing::Combine(::testing::Values(RowReduceIndexPattern::Unique, RowReduceIndexPattern::DuplicatesAndUnwritten),
+                                            ::testing::Values(ScatterElementsUpdateOp::Reduction::SUM,
+                                                              ScatterElementsUpdateOp::Reduction::MEAN,
+                                                              ScatterElementsUpdateOp::Reduction::MIN,
+                                                              ScatterElementsUpdateOp::Reduction::MAX),
+                                            ::testing::Bool()),
+                         scatter_elements_update_row_reduce_modes_test::get_test_case_name);
+
+using RowReduceModeInitParam = std::tuple<ScatterElementsUpdateOp::Reduction, bool>;
+
+std::string mode_init_param_name(const testing::TestParamInfo<RowReduceModeInitParam>& info) {
+    const auto [mode, use_init_val] = info.param;
+    return reduction_mode_name(mode) + (use_init_val ? "_init" : "_no_init");
+}
+
+class scatter_elements_update_row_reduce_min_max_exact_fp16_test : public testing::TestWithParam<RowReduceModeInitParam> {};
+
+TEST_P(scatter_elements_update_row_reduce_min_max_exact_fp16_test, exact_fp16_values) {
+    const auto [mode, use_init_val] = GetParam();
+    // Values the reference kernel's int32 fixed point cannot represent (subnormals, > 32784, +-inf).
+    const std::vector<ov::float16> values = {
+        ov::float16(0.1F),
+        ov::float16(-0.3333F),
+        ov::float16(1e-3F),
+        ov::float16(6.1e-5F),
+        ov::float16(1e-6F),
+        ov::float16(40000.0F),
+        ov::float16(-50000.0F),
+        ov::float16(65504.0F),
+        ov::float16(-65504.0F),
+        ov::float16(std::numeric_limits<float>::infinity()),
+        ov::float16(-std::numeric_limits<float>::infinity()),
+    };
+
+    RowReduceCaseConfig cfg;
+    cfg.rows = 8;
+    cfg.cols = 8;
+    cfg.idx = {0, 0, 3, -1, 5, 5, 5, 2, -8, 7};
+    cfg.mode = mode;
+    cfg.use_init_val = use_init_val;
+    cfg.expect_row_reduce = true;
+    cfg.ref_is_oracle = false;
+    cfg.explicit_data.resize(cfg.rows * cfg.cols);
+    for (size_t i = 0; i < cfg.explicit_data.size(); ++i) {
+        cfg.explicit_data[i] = values[i % values.size()];
+    }
+    cfg.explicit_updates.resize(cfg.idx.size() * cfg.cols);
+    for (size_t i = 0; i < cfg.explicit_updates.size(); ++i) {
+        cfg.explicit_updates[i] = values[(i + 5) % values.size()];
+    }
+    run_row_reduce_case(cfg);
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke,
+                         scatter_elements_update_row_reduce_min_max_exact_fp16_test,
+                         ::testing::Combine(::testing::Values(ScatterElementsUpdateOp::Reduction::MIN, ScatterElementsUpdateOp::Reduction::MAX),
+                                            ::testing::Bool()),
+                         mode_init_param_name);
+
+class scatter_elements_update_row_reduce_unwritten_exact_test : public testing::TestWithParam<RowReduceModeInitParam> {};
+
+TEST_P(scatter_elements_update_row_reduce_unwritten_exact_test, unwritten_rows_preserved) {
+    const auto [mode, use_init_val] = GetParam();
+    const std::vector<ov::float16> values = {
+        ov::float16(1e-6F),
+        ov::float16(6.1e-5F),
+        ov::float16(0.1F),
+        ov::float16(40000.0F),
+        ov::float16(-50000.0F),
+        ov::float16(65504.0F),
+        ov::float16(-65504.0F),
+    };
+
+    RowReduceCaseConfig cfg;
+    cfg.rows = 8;
+    cfg.cols = 8;
+    cfg.idx = {0, 0, 3, -1, 5, 5, 5, 2, -8, 7};
+    cfg.mode = mode;
+    cfg.use_init_val = use_init_val;
+    cfg.expect_row_reduce = true;
+    cfg.ref_is_oracle = false;
+    cfg.explicit_data.resize(cfg.rows * cfg.cols);
+    for (size_t i = 0; i < cfg.explicit_data.size(); ++i) {
+        const size_t r = i / cfg.cols;
+        cfg.explicit_data[i] = (r == 1 || r == 4 || r == 6) ? values[i % values.size()] : static_cast<ov::float16>(static_cast<int>(i % 7) - 3);
+    }
+    run_row_reduce_case(cfg);
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke,
+                         scatter_elements_update_row_reduce_unwritten_exact_test,
+                         ::testing::Combine(::testing::Values(ScatterElementsUpdateOp::Reduction::SUM, ScatterElementsUpdateOp::Reduction::MEAN),
+                                            ::testing::Bool()),
+                         mode_init_param_name);
+
+std::vector<int64_t> make_unique_signed_indices(size_t count, size_t rows) {
+    std::vector<int64_t> idx(count);
+    for (size_t r = 0; r < count; ++r) {
+        idx[r] = (r % 5 == 0) ? -static_cast<int64_t>(rows - r) : static_cast<int64_t>(r);
+    }
+    return idx;
+}
+
+class scatter_elements_update_row_reduce_shape_test : public testing::TestWithParam<RowReduceCaseConfig> {
+public:
+    static std::string get_test_case_name(const testing::TestParamInfo<RowReduceCaseConfig>& info) {
+        return info.param.name;
+    }
+};
+
+TEST_P(scatter_elements_update_row_reduce_shape_test, shape_and_limit) {
+    run_row_reduce_case(GetParam());
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    smoke,
+    scatter_elements_update_row_reduce_shape_test,
+    ::testing::ValuesIn(std::vector<RowReduceCaseConfig>{
+        RowReduceCaseConfig{"cols_not_multiple_of_lws", 8, 1000, {0, 2, 2, 7, -1}, ScatterElementsUpdateOp::Reduction::SUM, true, true, false},
+        RowReduceCaseConfig{"more_destination_than_source_rows", 9000, 4, {0, -1, 8999}, ScatterElementsUpdateOp::Reduction::SUM, true, true, true},
+        RowReduceCaseConfig{"source_rows_above_cap_falls_back",
+                            9000,
+                            4,
+                            make_unique_signed_indices(8500, 9000),
+                            ScatterElementsUpdateOp::Reduction::SUM,
+                            true,
+                            false,
+                            true},
+        RowReduceCaseConfig{"scan_cost_at_threshold_uses_row_reduce",
+                            256,
+                            64,
+                            make_unique_signed_indices(256, 256),
+                            ScatterElementsUpdateOp::Reduction::SUM,
+                            true,
+                            true,
+                            true},
+        RowReduceCaseConfig{"scan_cost_above_threshold_falls_back",
+                            256,
+                            63,
+                            make_unique_signed_indices(256, 256),
+                            ScatterElementsUpdateOp::Reduction::SUM,
+                            true,
+                            false,
+                            true},
+    }),
+    scatter_elements_update_row_reduce_shape_test::get_test_case_name);
+
+enum class RowReduceFusedOpKind {
+    Activation,
+    Eltwise,
+    Quantize,
+};
+
+using RowReduceFusedParam = std::tuple<RowReduceFusedOpKind, ScatterElementsUpdateOp::Reduction>;
+
+class scatter_elements_update_row_reduce_fused_test : public testing::TestWithParam<RowReduceFusedParam> {
+public:
+    static std::string get_test_case_name(const testing::TestParamInfo<RowReduceFusedParam>& info) {
+        const auto [kind, mode] = info.param;
+        std::string kind_name;
+        switch (kind) {
+        case RowReduceFusedOpKind::Activation:
+            kind_name = "activation";
+            break;
+        case RowReduceFusedOpKind::Eltwise:
+            kind_name = "eltwise";
+            break;
+        case RowReduceFusedOpKind::Quantize:
+            kind_name = "quantize";
+            break;
+        }
+        return kind_name + "_" + reduction_mode_name(mode);
+    }
+};
+
+TEST_P(scatter_elements_update_row_reduce_fused_test, fused_post_op_uses_row_reduce) {
+    const auto params = GetParam();
+    const auto kind = std::get<0>(params);
+    const auto mode = std::get<1>(params);
+    auto& engine = get_test_engine();
+
+    constexpr int rows = 8;
+    constexpr int cols = 16;
+    constexpr int src_rows = 5;
+    const std::vector<int32_t> row_idx = {0, 3, 7, 5, 1};
+
+    auto data_mem = engine.allocate_memory({data_types::f16, format::bfyx, tensor{rows, cols, 1, 1}});
+    auto idx_mem = engine.allocate_memory({data_types::i32, format::bfyx, tensor{src_rows, cols, 1, 1}});
+    auto upd_mem = engine.allocate_memory({data_types::f16, format::bfyx, tensor{src_rows, cols, 1, 1}});
+
+    std::vector<ov::float16> data_vals(rows * cols);
+    for (size_t i = 0; i < data_vals.size(); ++i) {
+        data_vals[i] = static_cast<ov::float16>(static_cast<int>(i % 7) - 3);
+    }
+    std::vector<ov::float16> upd_vals(src_rows * cols);
+    for (size_t i = 0; i < upd_vals.size(); ++i) {
+        upd_vals[i] = static_cast<ov::float16>(static_cast<int>((i + 1) % 5) - 2);
+    }
+    std::vector<int32_t> idx_vals(src_rows * cols);
+    for (size_t r = 0; r < src_rows; ++r) {
+        for (size_t c = 0; c < cols; ++c) {
+            idx_vals[r * cols + c] = row_idx[r];
+        }
+    }
+    set_values(data_mem, data_vals);
+    set_values(upd_mem, upd_vals);
+    set_values(idx_mem, idx_vals);
+
+    auto bias_mem = engine.allocate_memory({data_types::f16, format::bfyx, tensor{1, cols, 1, 1}});
+    std::vector<ov::float16> bias_vals(cols);
+    for (size_t c = 0; c < cols; ++c) {
+        bias_vals[c] = static_cast<ov::float16>(static_cast<int>(c % 3) - 1);
+    }
+    set_values(bias_mem, bias_vals);
+
+    auto in_lo_mem = engine.allocate_memory({data_types::f16, format::bfyx, tensor{1, cols, 1, 1}});
+    auto in_hi_mem = engine.allocate_memory({data_types::f16, format::bfyx, tensor{1, cols, 1, 1}});
+    auto out_lo_mem = engine.allocate_memory({data_types::f16, format::bfyx, tensor{1, 1, 1, 1}});
+    auto out_hi_mem = engine.allocate_memory({data_types::f16, format::bfyx, tensor{1, 1, 1, 1}});
+    set_values(in_lo_mem, std::vector<ov::float16>(cols, ov::float16(-10.0F)));
+    set_values(in_hi_mem, std::vector<ov::float16>(cols, ov::float16(10.0F)));
+    set_values(out_lo_mem, std::vector<ov::float16>{ov::float16(-127.0F)});
+    set_values(out_hi_mem, std::vector<ov::float16>{ov::float16(127.0F)});
+
+    const auto run = [&](bool hint, bool optimize) {
+        topology topo;
+        topo.add(input_layout("data", data_mem->get_layout()));
+        topo.add(input_layout("indices", idx_mem->get_layout()));
+        topo.add(input_layout("updates", upd_mem->get_layout()));
+        topo.add(scatter_elements_update("scatter", input_info("data"), input_info("indices"), input_info("updates"), 0, mode, true, hint));
+
+        // A network output is never fused, so a trailing primitive keeps the post-op fusible.
+        std::string fused_id;
+        std::string output_id;
+        switch (kind) {
+        case RowReduceFusedOpKind::Activation:
+            topo.add(activation("post_op", input_info("scatter"), activation_func::relu));
+            topo.add(activation("tail", input_info("post_op"), activation_func::abs));
+            fused_id = "post_op";
+            output_id = "tail";
+            break;
+        case RowReduceFusedOpKind::Eltwise:
+            topo.add(data("bias", bias_mem));
+            topo.add(eltwise("post_op", {input_info("scatter"), input_info("bias")}, eltwise_mode::sum));
+            topo.add(activation("tail", input_info("post_op"), activation_func::abs));
+            fused_id = "post_op";
+            output_id = "tail";
+            break;
+        case RowReduceFusedOpKind::Quantize:
+            topo.add(data("in_lo", in_lo_mem));
+            topo.add(data("in_hi", in_hi_mem));
+            topo.add(data("out_lo", out_lo_mem));
+            topo.add(data("out_hi", out_hi_mem));
+            topo.add(quantize("post_op",
+                              input_info("scatter"),
+                              input_info("in_lo"),
+                              input_info("in_hi"),
+                              input_info("out_lo"),
+                              input_info("out_hi"),
+                              255,
+                              data_types::i8));
+            topo.add(reorder("tail", input_info("post_op"), format::bfyx, data_types::f32));
+            fused_id = "post_op";
+            output_id = "tail";
+            break;
+        }
+
+        auto cfg = get_test_default_config(engine);
+        cfg.set_property(ov::intel_gpu::optimize_data(optimize));
+        network net(engine, topo, cfg);
+        net.set_input_data("data", data_mem);
+        net.set_input_data("indices", idx_mem);
+        net.set_input_data("updates", upd_mem);
+        const auto outputs = net.execute();
+
+        const auto executed_ids = net.get_executed_primitive_ids();
+        const bool is_fused = std::find(executed_ids.begin(), executed_ids.end(), fused_id) == executed_ids.end();
+        const auto out_mem = outputs.at(output_id).get_memory();
+
+        std::vector<float> res;
+        if (kind == RowReduceFusedOpKind::Quantize) {
+            cldnn::mem_lock<float, mem_lock_type::read> out_ptr(out_mem, get_test_stream());
+            res.assign(out_ptr.begin(), out_ptr.end());
+        } else {
+            cldnn::mem_lock<ov::float16, mem_lock_type::read> out_ptr(out_mem, get_test_stream());
+            res.reserve(out_ptr.size());
+            for (const auto val : out_ptr) {
+                res.push_back(static_cast<float>(val));
+            }
+        }
+        return std::make_tuple(std::move(res), net.get_implementation_info("scatter"), is_fused);
+    };
+
+    const auto [ref_out, ref_impl, ref_fused] = run(false, false);
+    const auto [opt_out, opt_impl, opt_fused] = run(true, true);
+
+    EXPECT_FALSE(ref_fused);
+    EXPECT_TRUE(opt_fused);
+    EXPECT_EQ(ref_impl.find("row_reduce"), std::string::npos) << ref_impl;
+    EXPECT_NE(opt_impl.find("row_reduce"), std::string::npos) << opt_impl;
+    if (kind == RowReduceFusedOpKind::Quantize) {
+        EXPECT_THAT(opt_out, ::testing::Pointwise(::testing::FloatNear(1.0F), ref_out));
+    } else {
+        EXPECT_THAT(opt_out, ::testing::ContainerEq(ref_out));
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke,
+                         scatter_elements_update_row_reduce_fused_test,
+                         ::testing::Combine(::testing::Values(RowReduceFusedOpKind::Activation, RowReduceFusedOpKind::Eltwise, RowReduceFusedOpKind::Quantize),
+                                            ::testing::Values(ScatterElementsUpdateOp::Reduction::SUM,
+                                                              ScatterElementsUpdateOp::Reduction::MEAN,
+                                                              ScatterElementsUpdateOp::Reduction::MIN,
+                                                              ScatterElementsUpdateOp::Reduction::MAX)),
+                         scatter_elements_update_row_reduce_fused_test::get_test_case_name);
+
+struct RowReduceFallbackConfig {
+    std::string name;
+    data_types val_type;
+    tensor data_t;
+    tensor idx_t;
+    tensor upd_t;
+    std::vector<int64_t> idx;
+    int64_t axis;
+    ScatterElementsUpdateOp::Reduction mode = ScatterElementsUpdateOp::Reduction::SUM;
+};
+
+template <typename T_VAL>
+void run_row_reduce_fallback(const RowReduceFallbackConfig& cfg) {
+    auto& engine = get_test_engine();
+
+    auto data_mem = engine.allocate_memory({cfg.val_type, format::bfyx, cfg.data_t});
+    auto idx_mem = engine.allocate_memory({data_types::i32, format::bfyx, cfg.idx_t});
+    auto upd_mem = engine.allocate_memory({cfg.val_type, format::bfyx, cfg.upd_t});
+
+    std::vector<T_VAL> data_vals(cfg.data_t.count());
+    for (size_t i = 0; i < data_vals.size(); ++i) {
+        data_vals[i] = static_cast<T_VAL>(static_cast<int>(i % 7) - 3);
+    }
+    std::vector<T_VAL> upd_vals(cfg.upd_t.count());
+    for (size_t i = 0; i < upd_vals.size(); ++i) {
+        upd_vals[i] = static_cast<T_VAL>(static_cast<int>((i + 1) % 5) - 2);
+    }
+    set_values(data_mem, data_vals);
+    set_values(upd_mem, upd_vals);
+
+    std::vector<int32_t> idx_vals(cfg.idx_t.count());
+    if (cfg.axis == 0) {
+        const size_t row_len = idx_vals.size() / cfg.idx.size();
+        for (size_t r = 0; r < cfg.idx.size(); ++r) {
+            for (size_t j = 0; j < row_len; ++j) {
+                idx_vals[r * row_len + j] = static_cast<int32_t>(cfg.idx[r]);
+            }
+        }
+    } else {
+        const size_t reps = idx_vals.size() / cfg.idx.size();
+        for (size_t k = 0; k < reps; ++k) {
+            for (size_t r = 0; r < cfg.idx.size(); ++r) {
+                idx_vals[k * cfg.idx.size() + r] = static_cast<int32_t>(cfg.idx[r]);
+            }
+        }
+    }
+    set_values(idx_mem, idx_vals);
+
+    const auto run = [&](bool hint) {
+        topology topo;
+        topo.add(input_layout("data", data_mem->get_layout()));
+        topo.add(input_layout("indices", idx_mem->get_layout()));
+        topo.add(input_layout("updates", upd_mem->get_layout()));
+        topo.add(scatter_elements_update("scatter", input_info("data"), input_info("indices"), input_info("updates"), cfg.axis, cfg.mode, true, hint));
+
+        network net(engine, topo, get_test_default_config(engine));
+        net.set_input_data("data", data_mem);
+        net.set_input_data("indices", idx_mem);
+        net.set_input_data("updates", upd_mem);
+        const auto outputs = net.execute();
+
+        const auto out_mem = outputs.at("scatter").get_memory();
+        cldnn::mem_lock<T_VAL, mem_lock_type::read> out_ptr(out_mem, get_test_stream());
+        std::vector<T_VAL> res(out_ptr.begin(), out_ptr.end());
+        return std::make_pair(std::move(res), net.get_implementation_info("scatter"));
+    };
+
+    const auto ref_run = run(false);
+    const auto hinted_run = run(true);
+
+    EXPECT_EQ(hinted_run.second.find("row_reduce"), std::string::npos) << hinted_run.second;
+    EXPECT_THAT(hinted_run.first, ::testing::ContainerEq(ref_run.first));
+}
+
+class scatter_elements_update_row_reduce_fallback_test : public testing::TestWithParam<RowReduceFallbackConfig> {
+public:
+    static std::string get_test_case_name(const testing::TestParamInfo<RowReduceFallbackConfig>& info) {
+        return info.param.name;
+    }
+};
+
+TEST_P(scatter_elements_update_row_reduce_fallback_test, unsupported_config_falls_back) {
+    const auto& cfg = GetParam();
+    if (cfg.val_type == data_types::f32) {
+        run_row_reduce_fallback<float>(cfg);
+    } else {
+        run_row_reduce_fallback<ov::float16>(cfg);
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    smoke,
+    scatter_elements_update_row_reduce_fallback_test,
+    ::testing::ValuesIn(std::vector<RowReduceFallbackConfig>{
+        RowReduceFallbackConfig{"f32_values", data_types::f32, tensor{8, 16, 1, 1}, tensor{5, 16, 1, 1}, tensor{5, 16, 1, 1}, {0, 3, 7, 5, 1}, 0},
+        RowReduceFallbackConfig{"feature_axis", data_types::f16, tensor{4, 8, 1, 1}, tensor{4, 2, 1, 1}, tensor{4, 2, 1, 1}, {0, 5}, 1},
+        RowReduceFallbackConfig{"prod_reduction",
+                                data_types::f16,
+                                tensor{8, 16, 1, 1},
+                                tensor{5, 16, 1, 1},
+                                tensor{5, 16, 1, 1},
+                                {0, 3, 7, 5, 1},
+                                0,
+                                ScatterElementsUpdateOp::Reduction::PROD},
+    }),
+    scatter_elements_update_row_reduce_fallback_test::get_test_case_name);
+
+std::vector<int32_t> as_i32(const std::vector<int64_t>& values) {
+    return std::vector<int32_t>(values.begin(), values.end());
+}
+
+std::shared_ptr<ov::op::v3::Broadcast> make_v3_broadcast(const ov::PartialShape& src, const std::vector<int64_t>& dst, ov::op::BroadcastType mode) {
+    auto param = std::make_shared<ov::op::v0::Parameter>(ov::element::i32, src);
+    auto target = ov::op::v0::Constant::create(ov::element::i32, ov::Shape{dst.size()}, as_i32(dst));
+    if (mode == ov::op::BroadcastType::EXPLICIT) {
+        std::vector<int64_t> mapping(dst.size());
+        for (size_t d = 0; d < mapping.size(); ++d) {
+            mapping[d] = static_cast<int64_t>(d);
+        }
+        auto axes_mapping = ov::op::v0::Constant::create(ov::element::i32, ov::Shape{mapping.size()}, as_i32(mapping));
+        return std::make_shared<ov::op::v3::Broadcast>(param, target, axes_mapping, mode);
+    }
+    return std::make_shared<ov::op::v3::Broadcast>(param, target, mode);
+}
+
+struct RowReduceHintCase {
+    std::string name;
+    std::function<std::shared_ptr<ov::Node>()> make_producer;
+    int64_t axis;
+    bool expected_hint;
+};
+
+class scatter_elements_update_row_reduce_hint_test : public testing::TestWithParam<RowReduceHintCase> {
+public:
+    static std::string get_test_case_name(const testing::TestParamInfo<RowReduceHintCase>& info) {
+        return info.param.name;
+    }
+};
+
+TEST_P(scatter_elements_update_row_reduce_hint_test, detects_uniform_indices) {
+    const auto& cfg = GetParam();
+    const auto producer = cfg.make_producer();
+    producer->validate_and_infer_types();
+    EXPECT_EQ(ov::intel_gpu::has_uniform_indices_along_non_scatter_axes(producer->output(0), cfg.axis), cfg.expected_hint);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    smoke,
+    scatter_elements_update_row_reduce_hint_test,
+    ::testing::ValuesIn(std::vector<RowReduceHintCase>{
+        RowReduceHintCase{"v1_numpy_column",
+                          []() -> std::shared_ptr<ov::Node> {
+                              auto param = std::make_shared<ov::op::v0::Parameter>(ov::element::i32, ov::PartialShape{10, 1});
+                              auto target = ov::op::v0::Constant::create(ov::element::i32, ov::Shape{2}, std::vector<int32_t>{10, 4});
+                              return std::make_shared<ov::op::v1::Broadcast>(param, target, ov::op::AutoBroadcastSpec(ov::op::AutoBroadcastType::NUMPY));
+                          },
+                          0,
+                          true},
+        RowReduceHintCase{"v3_numpy_column",
+                          []() {
+                              return make_v3_broadcast({10, 1}, {10, 4}, ov::op::BroadcastType::NUMPY);
+                          },
+                          0,
+                          true},
+        RowReduceHintCase{"v3_numpy_unit_source",
+                          []() {
+                              return make_v3_broadcast({1, 1}, {10, 4}, ov::op::BroadcastType::NUMPY);
+                          },
+                          0,
+                          true},
+        RowReduceHintCase{"v3_bidirectional",
+                          []() {
+                              return make_v3_broadcast({10, 1}, {10, 4}, ov::op::BroadcastType::BIDIRECTIONAL);
+                          },
+                          0,
+                          true},
+        RowReduceHintCase{"v3_explicit_identity",
+                          []() {
+                              return make_v3_broadcast({10, 1}, {10, 4}, ov::op::BroadcastType::EXPLICIT);
+                          },
+                          0,
+                          true},
+        RowReduceHintCase{"v3_pdpd_axis_0",
+                          []() -> std::shared_ptr<ov::Node> {
+                              auto param = std::make_shared<ov::op::v0::Parameter>(ov::element::i32, ov::PartialShape{10, 1});
+                              auto target = ov::op::v0::Constant::create(ov::element::i32, ov::Shape{2}, std::vector<int32_t>{10, 4});
+                              return std::make_shared<ov::op::v3::Broadcast>(param, target, ov::op::BroadcastModeSpec(ov::op::BroadcastType::PDPD, 0));
+                          },
+                          0,
+                          true},
+        RowReduceHintCase{"v3_explicit_1d_to_2d_axis_0",
+                          []() -> std::shared_ptr<ov::Node> {
+                              auto param = std::make_shared<ov::op::v0::Parameter>(ov::element::i32, ov::PartialShape{10});
+                              auto target = ov::op::v0::Constant::create(ov::element::i32, ov::Shape{2}, std::vector<int32_t>{10, 4});
+                              auto axis_0 = ov::op::v0::Constant::create(ov::element::i32, ov::Shape{1}, std::vector<int32_t>{0});
+                              return std::make_shared<ov::op::v3::Broadcast>(param, target, axis_0, ov::op::BroadcastType::EXPLICIT);
+                          },
+                          0,
+                          true},
+        RowReduceHintCase{"convert_wrapping_broadcast",
+                          []() -> std::shared_ptr<ov::Node> {
+                              auto bcast = make_v3_broadcast({10, 1}, {10, 4}, ov::op::BroadcastType::NUMPY);
+                              return std::make_shared<ov::op::v0::Convert>(bcast, ov::element::i32);
+                          },
+                          0,
+                          true},
+        RowReduceHintCase{"tile_column",
+                          []() -> std::shared_ptr<ov::Node> {
+                              auto param = std::make_shared<ov::op::v0::Parameter>(ov::element::i32, ov::PartialShape{10, 1});
+                              auto repeats = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{2}, std::vector<int64_t>{1, 4});
+                              return std::make_shared<ov::op::v0::Tile>(param, repeats);
+                          },
+                          0,
+                          true},
+        RowReduceHintCase{"v3_numpy_varies_along_row",
+                          []() {
+                              return make_v3_broadcast({1, 4}, {10, 4}, ov::op::BroadcastType::NUMPY);
+                          },
+                          0,
+                          false},
+        RowReduceHintCase{"v3_explicit_mapped_to_column_axis",
+                          []() -> std::shared_ptr<ov::Node> {
+                              auto param = std::make_shared<ov::op::v0::Parameter>(ov::element::i32, ov::PartialShape{4});
+                              auto target = ov::op::v0::Constant::create(ov::element::i32, ov::Shape{2}, std::vector<int32_t>{10, 4});
+                              auto axis_1 = ov::op::v0::Constant::create(ov::element::i32, ov::Shape{1}, std::vector<int32_t>{1});
+                              return std::make_shared<ov::op::v3::Broadcast>(param, target, axis_1, ov::op::BroadcastType::EXPLICIT);
+                          },
+                          0,
+                          false},
+        RowReduceHintCase{"v3_pdpd_axis_1_varies_along_row",
+                          []() -> std::shared_ptr<ov::Node> {
+                              auto param = std::make_shared<ov::op::v0::Parameter>(ov::element::i32, ov::PartialShape{4, 1});
+                              auto target = ov::op::v0::Constant::create(ov::element::i32, ov::Shape{2}, std::vector<int32_t>{10, 4});
+                              return std::make_shared<ov::op::v3::Broadcast>(param, target, ov::op::BroadcastModeSpec(ov::op::BroadcastType::PDPD, 1));
+                          },
+                          0,
+                          false},
+        RowReduceHintCase{"tile_varies_along_row",
+                          []() -> std::shared_ptr<ov::Node> {
+                              auto param = std::make_shared<ov::op::v0::Parameter>(ov::element::i32, ov::PartialShape{1, 4});
+                              auto repeats = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{2}, std::vector<int64_t>{10, 1});
+                              return std::make_shared<ov::op::v0::Tile>(param, repeats);
+                          },
+                          0,
+                          false},
+        RowReduceHintCase{"dynamic_source_shape",
+                          []() {
+                              return make_v3_broadcast({ov::Dimension::dynamic(), 1}, {10, 4}, ov::op::BroadcastType::NUMPY);
+                          },
+                          0,
+                          false},
+        RowReduceHintCase{"plain_parameter",
+                          []() -> std::shared_ptr<ov::Node> {
+                              return std::make_shared<ov::op::v0::Parameter>(ov::element::i32, ov::PartialShape{10, 1});
+                          },
+                          0,
+                          false},
+    }),
+    scatter_elements_update_row_reduce_hint_test::get_test_case_name);
+}  // namespace

@@ -121,6 +121,7 @@ set(GPU_PLUGIN_OPS_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/ops/rope.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/ops/scaled_dot_product_attention.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/ops/scatter_elements_update.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/plugin/ops/scatter_elements_update_utils.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/ops/scatter_nd_update.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/ops/scatter_update.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/ops/search_sorted.cpp

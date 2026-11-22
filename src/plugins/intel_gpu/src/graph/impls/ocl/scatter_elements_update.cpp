@@ -87,6 +87,7 @@ struct scatter_elements_update_impl : typed_primitive_impl_ocl<scatter_elements_
         params.axis = convert_axis(primitive->axis, impl_param.get_input_layout(0).get_rank());
         params.mode = convert_reduction_mode(primitive->mode);
         params.use_init_val = primitive->use_init_val;
+        params.indices_uniform_along_non_scatter_axis = primitive->indices_uniform_along_non_scatter_axis;
 
         params.inputs.push_back(convert_data_tensor(impl_param.get_input_layout(1)));
         params.inputs.push_back(convert_data_tensor(impl_param.get_input_layout(2)));

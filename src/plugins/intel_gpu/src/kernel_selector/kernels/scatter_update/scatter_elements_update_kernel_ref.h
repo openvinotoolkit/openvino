@@ -17,6 +17,9 @@ struct scatter_elements_update_params : public base_params {
     ScatterUpdateReduction mode{ScatterUpdateReduction::NONE};
     bool use_init_val{true};
     bool is_inplace{false};
+    // True when the indices are constant along every dimension other than the scatter axis,
+    // the shape handled by ScatterElementsUpdateKernelRowReduce.
+    bool indices_uniform_along_non_scatter_axis{false};
 };
 
 class ScatterElementsUpdateKernelRef : public KernelBaseOpenCL {
