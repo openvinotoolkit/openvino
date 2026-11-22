@@ -31,7 +31,7 @@ class XmlDeserializer : public ov::util::XmlDeserializer {
 public:
     explicit XmlDeserializer(const pugi::xml_node& node,
                              const std::shared_ptr<ov::util::WeightsProvider>& weights_provider,
-                             const std::shared_ptr<ov::AlignedBuffer>& origin_weights,
+                             const std::shared_ptr<ov::util::IMutableBuffer>& origin_weights,
                              const std::unordered_map<std::string, ov::OpSet>& opsets,
                              const std::unordered_map<ov::DiscreteTypeInfo, ov::BaseOpExtension::Ptr>& extensions,
                              std::unordered_map<std::string, std::shared_ptr<ov::op::util::Variable>>& variables,
@@ -40,8 +40,8 @@ public:
           m_origin_weights{origin_weights} {}
 
     explicit XmlDeserializer(const pugi::xml_node& node,
-                             const std::shared_ptr<ov::AlignedBuffer>& weights,
-                             const std::shared_ptr<ov::AlignedBuffer>& origin_weights,
+                             const std::shared_ptr<ov::util::IMutableBuffer>& weights,
+                             const std::shared_ptr<ov::util::IMutableBuffer>& origin_weights,
                              const std::unordered_map<std::string, ov::OpSet>& opsets,
                              const std::unordered_map<ov::DiscreteTypeInfo, ov::BaseOpExtension::Ptr>& extensions,
                              std::unordered_map<std::string, std::shared_ptr<ov::op::util::Variable>>& variables,
@@ -55,7 +55,7 @@ public:
                           version) {}
 
     explicit XmlDeserializer(const pugi::xml_node& node,
-                             const std::shared_ptr<ov::AlignedBuffer>& weights,
+                             const std::shared_ptr<ov::util::IMutableBuffer>& weights,
                              const std::unordered_map<std::string, ov::OpSet>& opsets,
                              const std::unordered_map<ov::DiscreteTypeInfo, ov::BaseOpExtension::Ptr>& extensions,
                              std::unordered_map<std::string, std::shared_ptr<ov::op::util::Variable>>& variables,
@@ -65,7 +65,7 @@ public:
 protected:
     ov::Any parse_weightless_cache_attribute(const pugi::xml_node& node) const override;
 
-    void set_constant_num_buffer(ov::AttributeAdapter<std::shared_ptr<ov::AlignedBuffer>>& adapter) override;
+    void set_constant_num_buffer(ov::AttributeAdapter<std::shared_ptr<ov::util::IMutableBuffer>>& adapter) override;
 
 private:
     std::unique_ptr<ov::util::XmlDeserializer> make_visitor(
@@ -84,7 +84,7 @@ private:
                                                  version);
     }
 
-    std::shared_ptr<ov::AlignedBuffer> m_origin_weights;
+    std::shared_ptr<ov::util::IMutableBuffer> m_origin_weights;
 };
 
 /// @brief Common base class for model deserializers, handling weightless-cache support and cache decryption setup.
@@ -102,12 +102,12 @@ protected:
 
     std::shared_ptr<ov::Model> create_ov_model(const std::shared_ptr<ov::AlignedBuffer>& model,
                                                const std::shared_ptr<ov::AlignedBuffer>& weights,
-                                               const std::shared_ptr<ov::AlignedBuffer>& origin_weights);
+                                               const std::shared_ptr<ov::util::IMutableBuffer>& origin_weights);
 
     std::shared_ptr<ov::ICore> m_core;
     CacheDecrypt m_cache_decrypt;
     bool m_decript_from_string;
-    std::shared_ptr<ov::AlignedBuffer> m_origin_weights_buf;
+    std::shared_ptr<ov::util::IMutableBuffer> m_origin_weights_buf;
 };
 
 /// Legacy blob: one stream with DataHeader, custom data, constants and the IR XML.

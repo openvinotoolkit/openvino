@@ -14,6 +14,11 @@
 
 namespace {
 
+std::shared_ptr<ov::IBufferDescriptor> get_descriptor(const ov::util::IBuffer* buffer) {
+    const auto aligned = dynamic_cast<const ov::AlignedBuffer*>(buffer);
+    return aligned ? aligned->get_descriptor() : nullptr;
+}
+
 bool set_source_buffer(ov::wsh::WeightSourceRegistry& sources,
                        const ov::wsh::WeightBuffer& buffer,
                        const std::string& device = {}) {

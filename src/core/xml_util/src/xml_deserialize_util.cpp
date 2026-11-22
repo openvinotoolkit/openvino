@@ -797,7 +797,7 @@ void XmlDeserializer::on_adapter(const std::string& name, ov::ValueAccessor<void
                 ov::op::util::VariableInfo{ov::PartialShape::dynamic(), ov::element::dynamic, variable_id});
         }
         a->set(m_variables[variable_id]);
-    } else if (auto a = ov::as_type<ov::AttributeAdapter<std::shared_ptr<ov::AlignedBuffer>>>(&adapter)) {
+    } else if (auto a = ov::as_type<ov::AttributeAdapter<std::shared_ptr<ov::util::IMutableBuffer>>>(&adapter)) {
         std::string value;
         pugi::xml_node dn = m_node.child("data");
         auto type = pugixml::get_str_attr(m_node, "type");
@@ -880,7 +880,8 @@ void XmlDeserializer::on_adapter(const std::string& name, ov::ValueAccessor<std:
     adapter.set(model);
 }
 
-void XmlDeserializer::set_constant_num_buffer(ov::AttributeAdapter<std::shared_ptr<ov::AlignedBuffer>>& adapter) {
+void XmlDeserializer::set_constant_num_buffer(
+    ov::AttributeAdapter<std::shared_ptr<ov::util::IMutableBuffer>>& adapter) {
     OPENVINO_ASSERT(m_weights_provider, "Empty weights data in bin file or bin file cannot be found!");
     std::vector<int64_t> shape;
     std::string el_type_str;

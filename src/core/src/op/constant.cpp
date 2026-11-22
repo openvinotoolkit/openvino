@@ -585,20 +585,7 @@ bool Constant::visit_attributes(AttributeVisitor& visitor) {
             m_data = string_aligned_buffer;
         }
     } else {
-        // the attribute adapter works on AlignedBuffer: other buffers are exposed as a view, and the adapter result
-        // is stored back for deserialization
-        auto buffer = std::dynamic_pointer_cast<ov::AlignedBuffer>(m_data);
-        const auto is_view = !buffer && m_data;
-        if (is_view) {
-            buffer =
-                std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::util::IMutableBuffer>>>(m_data->data_as<char>(),
-                                                                                              m_data->size(),
-                                                                                              m_data);
-        }
-        visitor.on_attribute("value", buffer);
-        if (!is_view) {
-            m_data = std::move(buffer);
-        }
+        visitor.on_attribute("value", m_data);
     }
     update_identical_flags(false, false);
     return true;
