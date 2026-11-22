@@ -4,6 +4,9 @@
 
 #pragma once
 
+#include <string>
+#include <vector>
+
 #include "openvino/runtime/intel_npu/properties.hpp"
 
 namespace ov {
@@ -498,6 +501,16 @@ static constexpr ov::Property<bool> allow_bytecode{"NPU_ALLOW_BYTECODE"};
  * models from each other, which can be required for some use cases.
  */
 static constexpr ov::Property<bool> shared_common_queue{"NPU_SHARED_COMMON_QUEUE"};
+
+/**
+ * @brief [Only for internal use]
+ * Type: vector of strings, read-only.
+ * Lists the options of the plugin which are relevant only when compiling a model. They are ignored
+ * when a compiled model is imported, so the imported model keeps the values it was compiled with.
+ * Options which are not listed (and the ones unknown to the plugin) can be applied on import.
+ */
+static constexpr ov::Property<std::vector<std::string>, ov::PropertyMutability::RO> compile_time_properties{
+    "NPU_COMPILE_TIME_PROPERTIES"};
 
 }  // namespace intel_npu
 }  // namespace ov

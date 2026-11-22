@@ -27,7 +27,9 @@ enum class AnyType : int {
     CACHE_MODE,
     ELEMENT_TYPE,
     ANYMAP,
-    PERFMODE
+    PERFMODE,
+    PRIORITY,
+    WORKLOAD_TYPE
 };
 
 std::string anyToString(const ov::Any& var);

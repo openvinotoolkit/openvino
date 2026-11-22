@@ -5,11 +5,15 @@
 
 #include <algorithm>
 #include <cstring>
+#include <exception>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 #include "accuracy/comparator.hpp"
 #include "attn/attn_subgraph.hpp"
@@ -90,6 +94,79 @@ std::map<std::string, std::string> any_copy(const ov::AnyMap& params) {
     std::map<std::string, std::string> result;
     for (auto&& value : params) {
         result.emplace(value.first, value.second.as<std::string>());
+    }
+    return result;
+}
+
+// Properties which only make sense for the top-level import itself and are not for the submodels
+bool is_top_level_import_property(const std::string& key) {
+    static const std::unordered_set<std::string> top_level_only = {ov::cache_encryption_callbacks.name(),
+                                                                   ov::cache_dir.name(),
+                                                                   ov::weights_path.name(),
+                                                                   ov::loaded_from_cache.name(),
+                                                                   ov::hint::compiled_blob.name(),
+                                                                   ov::hint::model.name(),
+                                                                   ov::device::id.name(),
+                                                                   ov::device::priorities.name(),
+                                                                   ov::intel_npu::use_npuw.name(),
+                                                                   ov::intel_npu::compiler_type.name(),
+                                                                   ov::internal::model_sharing_context.name()};
+    return top_level_only.count(key) != 0;
+}
+
+// Options of the NPU plugin which have no effect on an imported model.
+// If the plugin can't tell, none is excluded.
+std::unordered_set<std::string> get_compile_time_properties(const std::shared_ptr<const ov::IPlugin>& plugin) {
+    try {
+        const auto keys = plugin->get_property(ov::intel_npu::compile_time_properties.name(), ov::AnyMap{})
+                              .as<std::vector<std::string>>();
+        return {keys.begin(), keys.end()};
+    } catch (const std::exception& ex) {
+        LOG_WARN("Can't query the plugin's compile-time properties, applying all import properties: " << ex.what());
+        return {};
+    }
+}
+
+// Select the import-time properties which are applied to an imported NPUW blob and its submodels:
+// everything except NPUW options (they are baked into the blob), the top-level-only properties and
+// the compile-time-only options of the plugin (the blob keeps the values it was compiled with).
+// What remains is further filtered per device by get_properties_per_device().
+ov::AnyMap filter_importable_properties(const ov::AnyMap& properties,
+                                        const std::unordered_set<std::string>& compile_time_properties) {
+    ov::AnyMap result;
+    for (const auto& [key, value] : properties) {
+        if (key.find("NPUW") == key.npos && !is_top_level_import_property(key) &&
+            compile_time_properties.count(key) == 0) {
+            result[key] = value;
+        }
+    }
+    return result;
+}
+
+// Values of the import properties are stored in the blob when the model is exported again, so
+// each one must be representable by ov::npuw::s11n::anyToString(). A value of another type is
+// replaced by its string form, which the property getters parse back with as<T>().
+ov::AnyMap normalize_import_properties(const ov::AnyMap& properties) {
+    ov::AnyMap result;
+    for (const auto& [key, value] : properties) {
+        try {
+            ov::npuw::s11n::anyToString(value);
+            result[key] = value;
+            continue;
+        } catch (const std::exception&) {
+            // fall through to the string conversion
+        }
+        std::string str;
+        try {
+            str = value.as<std::string>();
+        } catch (const std::exception&) {
+            str.clear();
+        }
+        if (str.empty()) {
+            LOG_WARN("Import property '" << key << "' has a type which can't be stored in the blob, ignoring it");
+        } else {
+            result[key] = ov::Any(str);
+        }
     }
     return result;
 }
@@ -244,8 +321,17 @@ namespace ov {
 namespace npuw {
 
 namespace {
-ov::AnyMap make_submodel_import_config(const std::string& device, const ::intel_npu::Config& cfg) {
+ov::AnyMap make_submodel_import_config(const std::string& device,
+                                       const ::intel_npu::Config& cfg,
+                                       const ov::npuw::DeviceProperties& import_devices = {}) {
+    // import_devices holds the saved and import-time runtime properties (already filtered per
+    // device). Compile-time options are excluded, so the options the blob was compiled with are
+    // not sent to the submodels again
     ov::AnyMap import_config;
+    auto it = import_devices.find(device);
+    if (it != import_devices.end()) {
+        import_config = it->second;
+    }
     if (ov::npuw::util::starts_with(device, "NPU") && cfg.get<::intel_npu::NPUW_UNFOLD_IREQS>()) {
         import_config["NPU_RUN_INFERENCES_SEQUENTIALLY"] = "YES";
     }
@@ -274,6 +360,24 @@ ov::npuw::DeviceProperties get_properties_per_device(const std::shared_ptr<const
         }
     }
     return device_properties;
+}
+
+// Query the properties for each of the given devices. A device which can't be queried is skipped
+// (with a warning), so this never throws. The first result is kept for a repeated device.
+ov::npuw::DeviceProperties get_import_properties_per_device(const std::shared_ptr<const ov::IPlugin>& plugin,
+                                                            const std::vector<std::string>& devices,
+                                                            const ov::AnyMap& properties) {
+    DeviceProperties result;
+    for (const auto& device : devices) {
+        try {
+            for (auto&& [name, props] : get_properties_per_device(plugin, device, properties)) {
+                result.emplace(name, std::move(props));
+            }
+        } catch (const std::exception& ex) {
+            LOG_WARN("Can't query the properties of '" << device << "' for the import: " << ex.what());
+        }
+    }
+    return result;
 }
 }  // anonymous namespace
 }  // namespace npuw
@@ -1666,6 +1770,9 @@ std::shared_ptr<ov::npuw::CompiledModel> ov::npuw::CompiledModel::deserialize_or
     // Read the model-level metadata fields.  In v0 these were written as raw
     // s11n bytes directly into the container body; v1 wraps them in an
     // explicit META leaf child so the section tree is fully self-describing.
+    // Per-device child import config: saved + import-time runtime properties,
+    // compile-time options excluded
+    ov::npuw::DeviceProperties import_devices;
     auto read_meta_fields = [&](ov::npuw::s11n::Stream meta_stream) {
         std::string model_name;
         ov::ParameterVector parameters;
@@ -1689,6 +1796,26 @@ std::shared_ptr<ov::npuw::CompiledModel> ov::npuw::CompiledModel::deserialize_or
         if (encrypted) {
             meta_stream & encrypted_payload;
         }
+
+        // Import-time properties override the ones saved in the blob, except the compile-time-only
+        // ones (the blob keeps the values it was compiled with). They are kept in m_non_npuw_props,
+        // so a model exported again keeps them as its defaults, like the compile-time ones.
+        const auto compile_time_props = get_compile_time_properties(plugin);
+        const auto import_props =
+            normalize_import_properties(filter_importable_properties(properties, compile_time_props));
+        for (const auto& [key, value] : import_props) {
+            compiled->m_non_npuw_props[key] = value;
+        }
+
+        // The submodels get the saved and the import-time runtime properties (compile-time options
+        // excluded), so they report the same values as the compiled model does
+        const auto child_props = filter_importable_properties(compiled->m_non_npuw_props, compile_time_props);
+
+        // m_meta_devices keeps the complete per-device config (also used to recompile on failsafe
+        // fallback). The devices are the ones saved in the blob: the submodels are imported there
+        compiled->m_meta_devices =
+            ov::npuw::get_import_properties_per_device(plugin, compiled->m_dev_list, compiled->m_non_npuw_props);
+        import_devices = ov::npuw::get_import_properties_per_device(plugin, compiled->m_dev_list, child_props);
     };
 
     if (root.header().version == 0) {
@@ -1724,7 +1851,7 @@ std::shared_ptr<ov::npuw::CompiledModel> ov::npuw::CompiledModel::deserialize_or
                 return compiled->m_dev_list.at(device_index);
             },
             [&](const std::string& device) {
-                return make_submodel_import_config(device, compiled->m_cfg);
+                return make_submodel_import_config(device, compiled->m_cfg, import_devices);
             });
         submodel.serialize(child_stream, compiled->m_import_weights_ctx, std::nullopt, &submodel_ctx);
         child.expect_end();
@@ -3176,6 +3303,19 @@ void ov::npuw::CompiledModel::implement_properties() {
 
 #define GET_PLUGIN_PROP(property) return get_plugin()->get_property(property.name(), ov::AnyMap());
 
+    // Report the value given at compile/import time (kept in m_non_npuw_props), fall back to the
+    // plugin's one
+#define GET_LOCAL_OR_PLUGIN_PROP(property)                                                        \
+    do {                                                                                          \
+        {                                                                                         \
+            std::lock_guard<std::mutex> lock(m_props_mutex);                                      \
+            if (auto it = m_non_npuw_props.find(property.name()); it != m_non_npuw_props.end()) { \
+                return it->second.as<std::decay_t<decltype(property)>::value_type>();             \
+            }                                                                                     \
+        }                                                                                         \
+        GET_PLUGIN_PROP(property);                                                                \
+    } while (0)
+
     // 1.
     // OV Public
 
@@ -3192,8 +3332,8 @@ void ov::npuw::CompiledModel::implement_properties() {
           }}},
         {ov::enable_profiling.name(),
          {ov::PropertyMutability::RO,
-          [&](const ::intel_npu::Config&) {
-              GET_PLUGIN_PROP(ov::enable_profiling);
+          [&](const ::intel_npu::Config&) -> ov::Any {
+              GET_LOCAL_OR_PLUGIN_PROP(ov::enable_profiling);
           }}},
         {ov::model_name.name(),
          {ov::PropertyMutability::RO,
@@ -3218,23 +3358,23 @@ void ov::npuw::CompiledModel::implement_properties() {
         // OV Public Hints
         {ov::hint::performance_mode.name(),
          {ov::PropertyMutability::RO,
-          [&](const ::intel_npu::Config&) {
-              GET_PLUGIN_PROP(ov::hint::performance_mode);
+          [&](const ::intel_npu::Config&) -> ov::Any {
+              GET_LOCAL_OR_PLUGIN_PROP(ov::hint::performance_mode);
           }}},
         {ov::hint::execution_mode.name(),
          {ov::PropertyMutability::RO,
-          [&](const ::intel_npu::Config&) {
-              GET_PLUGIN_PROP(ov::hint::execution_mode);
+          [&](const ::intel_npu::Config&) -> ov::Any {
+              GET_LOCAL_OR_PLUGIN_PROP(ov::hint::execution_mode);
           }}},
         {ov::hint::num_requests.name(),
          {ov::PropertyMutability::RO,
-          [&](const ::intel_npu::Config&) {
-              GET_PLUGIN_PROP(ov::hint::num_requests);
+          [&](const ::intel_npu::Config&) -> ov::Any {
+              GET_LOCAL_OR_PLUGIN_PROP(ov::hint::num_requests);
           }}},
         {ov::hint::inference_precision.name(),
          {ov::PropertyMutability::RO,
-          [&](const ::intel_npu::Config&) {
-              GET_PLUGIN_PROP(ov::hint::inference_precision);
+          [&](const ::intel_npu::Config&) -> ov::Any {
+              GET_LOCAL_OR_PLUGIN_PROP(ov::hint::inference_precision);
           }}},
         // The NPU plugin no longer exposes enable_cpu_pinning, so it cannot be queried from there. NPUW still accepts
         // it (it is forwarded to the submodels on devices which support it, e.g. CPU), so report the value given by
@@ -3267,6 +3407,7 @@ void ov::npuw::CompiledModel::implement_properties() {
         // clang-format on
     };
 
+#undef GET_LOCAL_OR_PLUGIN_PROP
 #undef GET_PLUGIN_PROP
 
     // 2.
