@@ -372,6 +372,7 @@ set(GPU_FUNCTIONAL_TEST_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/random_uniform_infer.cpp
     ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/rms_dynamic_quantize_fusion.cpp
     ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/runtime_weights_update.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/scatter_elements_update_row_reduce.cpp
     ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/sdpa.cpp
     ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/serialize.cpp
     ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/shared_constant.cpp
