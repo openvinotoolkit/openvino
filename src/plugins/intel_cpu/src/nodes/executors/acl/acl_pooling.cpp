@@ -13,6 +13,7 @@
 #include <arm_compute/runtime/NEON/functions/NEPooling3dLayer.h>
 #include <arm_compute/runtime/NEON/functions/NEPoolingLayer.h>
 
+#include <algorithm>
 #include <any>
 #include <cstddef>
 #include <functional>
@@ -55,6 +56,16 @@ bool AclPoolingExecutor::isSupported(const TensorInfo& srcTensorInfo,
                                      Pooling3dLayerInfo* pool3d_info,
                                      bool ignoreOutShapeErrors,
                                      const VectorDims* inputDims) {
+    // ACL pooling has no dilation parameter, so it would pool as if there were none. The output-shape check
+    // below misses this when the dilated and undilated output sizes are equal, so reject dilation explicitly.
+    const bool hasDilation = std::any_of(poolingAttrs.dilation.begin(), poolingAttrs.dilation.end(), [](ptrdiff_t d) {
+        return d != 1;
+    });
+    if (hasDilation) {
+        DEBUG_LOG("ACL pooling does not support dilation");
+        return false;
+    }
+
     // ACL implements CEIL_TORCH as CEIL. For any input size, the last CEIL window
     // starts before the trailing padding if pad_end + stride <= kernel on every axis.
     // Otherwise, select oneDNN before dummy-shape validation can hide a mismatch.
