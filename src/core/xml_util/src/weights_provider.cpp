@@ -29,18 +29,18 @@ std::filesystem::path WeightsProvider::path() const {
     return {};
 }
 
-BufferWeightsProvider::BufferWeightsProvider(std::shared_ptr<IMutableBuffer> weights,
-                                             std::filesystem::path origin_path)
+BufferWeightsProvider::BufferWeightsProvider(std::shared_ptr<IBuffer> weights, std::filesystem::path origin_path)
     : m_weights(std::move(weights)),
       m_origin_path(std::move(origin_path)) {}
 
-std::shared_ptr<IMutableBuffer> BufferWeightsProvider::make_region(size_t offset, size_t size) {
+std::shared_ptr<IBuffer> BufferWeightsProvider::make_region(size_t offset, size_t size) {
     OPENVINO_ASSERT(m_weights != nullptr, "Empty weights data in bin file or bin file cannot be found!");
     OPENVINO_ASSERT(offset <= m_weights->size() && size <= m_weights->size() - offset,
                     "Incorrect weights in bin file!");
 
-    auto* data = m_weights->data_as<char>() + offset;
-    return std::make_shared<ov::SharedBuffer<std::shared_ptr<IMutableBuffer>>>(data, size, m_weights);
+    // TODO: drop const_cast once a read-only IBuffer-based shared view exists (SharedBuffer is mutable).
+    auto* data = const_cast<char*>(m_weights->data_as<char>()) + offset;
+    return std::make_shared<ov::SharedBuffer<std::shared_ptr<IBuffer>>>(data, size, m_weights);
 }
 
 size_t BufferWeightsProvider::size() const {
@@ -66,7 +66,7 @@ FileWeightsProvider::~FileWeightsProvider() {
     ov::util::close_file_handle(m_weights_handle);
 }
 
-std::shared_ptr<IMutableBuffer> FileWeightsProvider::make_region(size_t offset, size_t size) {
+std::shared_ptr<IBuffer> FileWeightsProvider::make_region(size_t offset, size_t size) {
     OPENVINO_ASSERT(offset <= m_weights_size && size <= m_weights_size - offset, "Incorrect weights in bin file!");
 
     const FileWeightsProvider::WeightsRegionKey key{offset, size};
@@ -77,7 +77,7 @@ std::shared_ptr<IMutableBuffer> FileWeightsProvider::make_region(size_t offset, 
         m_loaded_weights_regions.erase(found);
     }
 
-    std::shared_ptr<IMutableBuffer> buffer;
+    std::shared_ptr<IBuffer> buffer;
     if (size >= get_mmap_region_threshold()) {
         auto mapped_memory = ov::load_mmap_object(m_weights_handle, offset, size);
         buffer = std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::MappedMemory>>>(mapped_memory->data(),

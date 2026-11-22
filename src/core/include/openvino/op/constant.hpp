@@ -19,7 +19,7 @@
 namespace ov {
 
 namespace util {
-class IMutableBuffer;
+class IBuffer;
 }
 
 namespace weight_sharing {
@@ -115,7 +115,7 @@ public:
     Constant(const element::Type& type, const Shape& shape, const void* data, std::shared_ptr<void> so);
 
     /// \brief Constructs a tensor constant which shares ownership of the buffer.
-    Constant(const element::Type& type, const Shape& shape, std::shared_ptr<ov::util::IMutableBuffer> data);
+    Constant(const element::Type& type, const Shape& shape, std::shared_ptr<ov::util::IBuffer> data);
 
     Constant(const Constant& other);
     Constant(const Constant& other, const Shape& new_shape);
@@ -390,7 +390,7 @@ private:
     element::Type m_element_type{};
     Shape m_shape{};
     Strides m_byte_strides{};
-    std::shared_ptr<ov::util::IMutableBuffer> m_data{};
+    std::shared_ptr<ov::util::IBuffer> m_data{};
     mutable std::atomic_bool m_all_elements_bitwise_identical{false};
     mutable std::atomic_bool m_all_elements_bitwise_identical_checked{false};
     bool m_alloc_buffer_on_visit_attributes{true};

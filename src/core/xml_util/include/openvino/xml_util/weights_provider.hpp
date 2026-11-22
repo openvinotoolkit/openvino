@@ -9,9 +9,9 @@
 #include <memory>
 
 #include "openvino/util/file_util.hpp"
+#include "openvino/util/memory.hpp"
 
 namespace ov::util {
-class IMutableBuffer;
 
 /**
  * @brief Interface for loading weight data regions from an underlying storage.
@@ -30,7 +30,7 @@ public:
      * @param size Number of bytes to load.
      * @return Buffer containing the requested weights region.
      */
-    virtual std::shared_ptr<IMutableBuffer> make_region(size_t offset, size_t size) = 0;
+    virtual std::shared_ptr<IBuffer> make_region(size_t offset, size_t size) = 0;
 
     /**
      * @brief Returns the total size of the weights source in bytes.
@@ -59,7 +59,7 @@ public:
      * @param origin_path Path of the weights file the buffer was loaded from (for example by memory mapping), or an
      * empty path when the buffer has no file origin.
      */
-    explicit BufferWeightsProvider(std::shared_ptr<IMutableBuffer> weights, std::filesystem::path origin_path = {});
+    explicit BufferWeightsProvider(std::shared_ptr<IBuffer> weights, std::filesystem::path origin_path = {});
 
     /**
      * @brief Returns a view of the requested region from the backing buffer.
@@ -68,7 +68,7 @@ public:
      * @param size Number of bytes to expose.
      * @return Buffer referencing the requested region.
      */
-    std::shared_ptr<IMutableBuffer> make_region(size_t offset, size_t size) override;
+    std::shared_ptr<IBuffer> make_region(size_t offset, size_t size) override;
 
     /**
      * @brief Returns the total size of the backing weights buffer in bytes.
@@ -85,7 +85,7 @@ public:
     std::filesystem::path path() const override;
 
 private:
-    std::shared_ptr<IMutableBuffer> m_weights;
+    std::shared_ptr<IBuffer> m_weights;
     std::filesystem::path m_origin_path{};
 };
 
@@ -121,7 +121,7 @@ public:
      * @param size Number of bytes to load.
      * @return Buffer containing the requested file region.
      */
-    std::shared_ptr<IMutableBuffer> make_region(size_t offset, size_t size) override;
+    std::shared_ptr<IBuffer> make_region(size_t offset, size_t size) override;
 
     /**
      * @brief Returns the total size of the weights file in bytes.
@@ -144,6 +144,6 @@ private:
     size_t m_weights_size{};
     ov::FileHandle m_weights_handle{ov::invalid_handle};
     // Cache of previously loaded weights regions, keyed by (offset, size) of the region in the weights file.
-    std::map<WeightsRegionKey, std::weak_ptr<IMutableBuffer>> m_loaded_weights_regions;
+    std::map<WeightsRegionKey, std::weak_ptr<IBuffer>> m_loaded_weights_regions;
 };
 }  // namespace ov::util

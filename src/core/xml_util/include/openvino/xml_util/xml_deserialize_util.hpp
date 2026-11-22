@@ -76,7 +76,7 @@ public:
 
 protected:
     virtual ov::Any parse_weightless_cache_attribute(const pugi::xml_node& node) const;
-    virtual void set_constant_num_buffer(ov::AttributeAdapter<std::shared_ptr<ov::util::IMutableBuffer>>& adapter);
+    virtual void set_constant_num_buffer(ov::AttributeAdapter<std::shared_ptr<ov::util::IBuffer>>& adapter);
 
     const pugi::xml_node& get_node() const;
     const std::shared_ptr<WeightsProvider>& get_weights_provider() const {

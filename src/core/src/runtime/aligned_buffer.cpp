@@ -38,10 +38,10 @@ AlignedBuffer& AlignedBuffer::operator=(AlignedBuffer&& other) {
     return *this;
 }
 
-AttributeAdapter<std::shared_ptr<util::IMutableBuffer>>::AttributeAdapter(std::shared_ptr<util::IMutableBuffer>& value)
-    : DirectValueAccessor<std::shared_ptr<util::IMutableBuffer>>(value) {}
+AttributeAdapter<std::shared_ptr<util::IBuffer>>::AttributeAdapter(std::shared_ptr<util::IBuffer>& value)
+    : DirectValueAccessor<std::shared_ptr<util::IBuffer>>(value) {}
 
-AttributeAdapter<std::shared_ptr<util::IMutableBuffer>>::~AttributeAdapter() = default;
+AttributeAdapter<std::shared_ptr<util::IBuffer>>::~AttributeAdapter() = default;
 
 std::shared_ptr<IBufferDescriptor> AlignedBuffer::get_descriptor() const {
     return nullptr;

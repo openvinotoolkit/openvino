@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include "openvino/xml_util/weights_provider.hpp"
+
 #include <gtest/gtest.h>
 
 #include <filesystem>
@@ -15,7 +17,6 @@
 #include "openvino/op/constant.hpp"
 #include "openvino/runtime/aligned_buffer.hpp"
 #include "openvino/util/mmap_object.hpp"
-#include "openvino/xml_util/weights_provider.hpp"
 
 namespace ov::test {
 
@@ -96,7 +97,7 @@ TEST(WeightsProviderTest, buffer_provider_region_out_of_range_throws) {
 }
 
 TEST(WeightsProviderTest, buffer_provider_without_buffer_throws) {
-    ov::util::BufferWeightsProvider provider(std::shared_ptr<ov::util::IMutableBuffer>{});
+    ov::util::BufferWeightsProvider provider(std::shared_ptr<ov::util::IBuffer>{});
 
     EXPECT_THROW(std::ignore = provider.size(), ov::Exception);
     EXPECT_THROW(std::ignore = provider.make_region(0, 0), ov::Exception);
