@@ -157,7 +157,7 @@ ov::element::TypeVector GatherMatmul::getSupportedCompressedActivationsTypes() {
     using ov::element::Type_t;
     return {Type_t::f32, Type_t::f16};
 #else
-    return {};
+    return {Type_t::f32};
 #endif
 }
 
