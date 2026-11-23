@@ -6,6 +6,7 @@
 
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <unordered_map>
 
 #include "lazy_tensor.hpp"
@@ -50,8 +51,7 @@ public:
          std::shared_ptr<ov::weight_sharing::Context> weight_sharing_context = nullptr);
 
     // Register LazyTensor in a bank if it's not there. Returns LazyTensor's unique id.
-    // host_access: the host reads this tensor at inference time (host gather, CPU unpack), so it must stay cacheable.
-    int64_t registerLT(const LazyTensor& tensor, const std::string& device, bool host_access = false);
+    int64_t registerLT(const LazyTensor& tensor, const std::string& device, ov::AnyMap params = {});
 
     // Get registered, allocated and evaluated tensor on a specified device
     ov::Tensor get(int64_t uid, const std::string& device);
@@ -71,7 +71,7 @@ private:
     struct StoredTensor {
         LazyTensor lt;
         ov::Tensor tensor;
-        bool host_access = false;
+        std::optional<ov::AnyMap> params;
         bool is_evaluated() const;
     };
     // Bank for specified device and their allocated memory
