@@ -185,7 +185,7 @@ ov::element::TypeVector GatherMatmul::getSupportedCompressedActivationsTypes() {
     // f16 activations run on the KleidiAI f16 kernels
     return {Type_t::f32, Type_t::f16};
 #else
-    return {};
+    return {Type_t::f32};
 #endif
 }
 

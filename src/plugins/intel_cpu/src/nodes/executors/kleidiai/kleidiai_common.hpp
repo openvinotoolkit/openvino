@@ -1,3 +1,6 @@
+// Copyright (C) 2026 FUJITSU LIMITED
+// SPDX-License-Identifier: Apache-2.0
+//
 #pragma once
 #include <functional>
 #include <variant>
