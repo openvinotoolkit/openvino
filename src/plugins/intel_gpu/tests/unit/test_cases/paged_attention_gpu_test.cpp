@@ -1845,6 +1845,22 @@ INSTANTIATE_TEST_SUITE_P(smoke_cm_xattention_block_size, xattention_test, ::test
     paged_attention_test_params{ {{1024, 0}}, 2, 2, 64, 64, 256, 0, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, ENABLE_FA_V2, false, 0, {}, true, std::vector<float>{0.9f}, std::vector<int>{1000} },
 }));
 
+// xattention_threshold is a per-subsequence input: each subsequence of a batch is estimated with its own threshold.
+// GenAI gives 0.0 to the decode subsequences and the user's threshold to a prefill chunk scheduled in the same step, so the
+// threshold of the 1st subsequence must not be applied to the other ones. The prefill chunks are 512 tokens long (4 xattention
+// blocks of 128), long enough to have blocks that a lower threshold drops.
+INSTANTIATE_TEST_SUITE_P(smoke_cm_xattention_per_subsequence_threshold, xattention_test, ::testing::ValuesIn(std::vector<paged_attention_test_params>{
+    // decode (threshold 0.0) followed by a prefill chunk (threshold 0.9)
+    paged_attention_test_params{ {{1, 1024 + 34}, {512, 0}}, 4, 2, 64, 64, 256, 0, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, true, std::vector<float>{0.0f, 0.9f}, std::vector<int>{128, 128} },
+    // decode (threshold 0.0) followed by a prefill chunk that asks for dense attention (threshold >= 1.0, xattn stages are bypassed)
+    paged_attention_test_params{ {{1, 1024 + 34}, {512, 0}}, 4, 2, 64, 64, 256, 0, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, true, std::vector<float>{0.0f, 100.f}, std::vector<int>{128, 128} },
+    // prefill chunk (threshold 0.9) followed by a decode (threshold 0.0)
+    paged_attention_test_params{ {{512, 0}, {1, 1024 + 34}}, 4, 2, 64, 64, 256, 0, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, true, std::vector<float>{0.9f, 0.0f}, std::vector<int>{128, 128} },
+    // two prefill chunks with different thresholds
+    paged_attention_test_params{ {{512, 0}, {512, 0}}, 4, 2, 64, 64, 256, 0, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, true, std::vector<float>{0.9f, 0.2f}, std::vector<int>{128, 128} },
+    paged_attention_test_params{ {{512, 0}, {512, 0}}, 4, 2, 64, 64, 256, 0, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, true, std::vector<float>{0.2f, 0.9f}, std::vector<int>{128, 128} },
+}));
+
 INSTANTIATE_TEST_SUITE_P(smoke_cm_xattention_block_size_invalid, xattention_invalid_test, ::testing::ValuesIn(std::vector<paged_attention_test_params>{
     // Abnormal: user does not provide xattention_block_size values
     paged_attention_test_params{ {{1024, 0}}, 2, 2, 64, 64, 256, 0, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, ENABLE_FA_V2, false, 0, {}, true, std::vector<float>{0.9f}, std::nullopt },

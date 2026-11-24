@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <memory>
 #include <utility>
+#include <vector>
 
 #include "../ocl_v2/utils/jitter.hpp"
 #include "common_utils/jitter.hpp"
@@ -206,7 +207,7 @@ size_t get_max_context_len(const kernel_impl_params& params);
 size_t get_batch_size_in_sequences(const std::vector<layout>& input_layouts);
 
 // XAttention policy helpers.
-float get_xattn_thresh(const kernel_impl_params& params, size_t seq_idx = 0);
+std::vector<float> get_xattn_thresholds(const kernel_impl_params& params, size_t num_seqs);
 bool bypass_xattn(const kernel_impl_params& params);
 
 class PagedAttentionGeneratorBase : public KernelGenerator {
