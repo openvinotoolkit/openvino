@@ -681,26 +681,154 @@ INSTANTIATE_TEST_SUITE_P(DISABLED_scatter_elements_update_gpu_max_reduction_dont
                          ),
                          PrintToStringParamName());
 
-#ifdef RUN_ALL_MODEL_CACHING_TESTS
-TEST_P(scatter_elements_update_gpu_formats_test_f32, basic_cached) {
-    ASSERT_NO_FATAL_FAILURE(test(true));
-}
-
-TEST_P(scatter_elements_update_gpu_formats_test_f16, basic_cached) {
-    ASSERT_NO_FATAL_FAILURE(test(true));
-}
-
-TEST_P(scatter_elements_update_gpu_formats_test_i32, basic_cached) {
-    ASSERT_NO_FATAL_FAILURE(test(true));
-}
-#endif
 TEST(scatter_elements_update_gpu_fp16, d2411_axisF_cached) {
     test_d2411_axisF<float>(true);
 }
 
-TEST_P(scatter_elements_update_gpu_reduction_test_f32, cached) {
+// Export/import of the compiled network does not depend on the data/indices shapes or the scatter axis,
+// so the cached variants run only the first shape/axis set with every format, reduction mode and use_init value.
+template <typename P>
+static std::vector<P> first_param_only(std::vector<P> all) {
+    all.resize(1);
+    return all;
+}
+
+using scatter_elements_update_gpu_formats_test_f32_cached = scatter_elements_update_gpu_formats_test_f32;
+using scatter_elements_update_gpu_formats_test_f16_cached = scatter_elements_update_gpu_formats_test_f16;
+using scatter_elements_update_gpu_formats_test_i32_cached = scatter_elements_update_gpu_formats_test_i32;
+using scatter_elements_update_gpu_reduction_test_f32_cached = scatter_elements_update_gpu_reduction_test_f32;
+
+TEST_P(scatter_elements_update_gpu_formats_test_f32_cached, basic) {
     ASSERT_NO_FATAL_FAILURE(test(true));
 }
+
+TEST_P(scatter_elements_update_gpu_formats_test_f16_cached, basic) {
+    ASSERT_NO_FATAL_FAILURE(test(true));
+}
+
+TEST_P(scatter_elements_update_gpu_formats_test_i32_cached, basic) {
+    ASSERT_NO_FATAL_FAILURE(test(true));
+}
+
+TEST_P(scatter_elements_update_gpu_reduction_test_f32_cached, basic) {
+    ASSERT_NO_FATAL_FAILURE(test(true));
+}
+
+INSTANTIATE_TEST_SUITE_P(scatter_elements_update_gpu_formats_test_f32_2d,
+                         scatter_elements_update_gpu_formats_test_f32_cached,
+                         ::testing::Combine(
+                                 ::testing::ValuesIn(first_param_only(generateScatterElementsUpdateParams2D<float, int32_t>())),
+                                 ::testing::Values(format::bfyx),
+                                 ::testing::ValuesIn(formats2D),
+                                 ::testing::Values(format::any),
+                                 ::testing::Values(format::any)
+                         ),
+                         PrintToStringParamName());
+
+INSTANTIATE_TEST_SUITE_P(scatter_elements_update_gpu_formats_test_f16_2d,
+                         scatter_elements_update_gpu_formats_test_f16_cached,
+                         ::testing::Combine(
+                                 ::testing::ValuesIn(first_param_only(generateScatterElementsUpdateParams2D<ov::float16, int32_t>())),
+                                 ::testing::Values(format::bfyx),
+                                 ::testing::ValuesIn(formats2D),
+                                 ::testing::Values(format::any),
+                                 ::testing::Values(format::any)
+                         ),
+                         PrintToStringParamName());
+
+INSTANTIATE_TEST_SUITE_P(scatter_elements_update_gpu_formats_test_i32_2d,
+                         scatter_elements_update_gpu_formats_test_i32_cached,
+                         ::testing::Combine(
+                                 ::testing::ValuesIn(first_param_only(generateScatterElementsUpdateParams2D<int32_t, int32_t>())),
+                                 ::testing::Values(format::bfyx),
+                                 ::testing::ValuesIn(formats2D),
+                                 ::testing::Values(format::any),
+                                 ::testing::Values(format::any)
+                         ),
+                         PrintToStringParamName());
+
+INSTANTIATE_TEST_SUITE_P(scatter_elements_update_gpu_formats_test_f32_3d,
+                         scatter_elements_update_gpu_formats_test_f32_cached,
+                         ::testing::Combine(
+                                 ::testing::ValuesIn(first_param_only(generateScatterElementsUpdateParams3D<float, int32_t>())),
+                                 ::testing::Values(format::bfzyx),
+                                 ::testing::ValuesIn(formats3D),
+                                 ::testing::Values(format::any),
+                                 ::testing::Values(format::any)
+                         ),
+                         PrintToStringParamName());
+
+INSTANTIATE_TEST_SUITE_P(scatter_elements_update_gpu_formats_test_f32_4d,
+                         scatter_elements_update_gpu_formats_test_f32_cached,
+                         ::testing::Combine(
+                                 ::testing::ValuesIn(first_param_only(generateScatterElementsUpdateParams4D<float, int32_t>())),
+                                 ::testing::Values(format::bfwzyx),
+                                 ::testing::ValuesIn(formats4D),
+                                 ::testing::ValuesIn(formats4D),
+                                 ::testing::ValuesIn(formats4D)
+                         ),
+                         PrintToStringParamName());
+
+INSTANTIATE_TEST_SUITE_P(scatter_elements_update_gpu_formats_test_mixed_inputs,
+                         scatter_elements_update_gpu_formats_test_f32_cached,
+                         ::testing::Combine(
+                                 ::testing::ValuesIn(first_param_only(generateScatterElementsUpdateParams2D<float, int32_t>())),
+                                 ::testing::Values(format::bfyx),
+                                 ::testing::ValuesIn({format::b_fs_yx_fsv16, format::b_fs_yx_fsv32}),
+                                 ::testing::ValuesIn({format::bs_fs_yx_bsv16_fsv16, format::bs_fs_yx_bsv32_fsv16}),
+                                 ::testing::ValuesIn({format::bs_fs_yx_bsv32_fsv32, format::bfyx})
+                         ),
+                         PrintToStringParamName());
+
+INSTANTIATE_TEST_SUITE_P(scatter_elements_update_gpu_reduction_test_f32_2d,
+                         scatter_elements_update_gpu_reduction_test_f32_cached,
+                         ::testing::Combine(
+                                 ::testing::ValuesIn(first_param_only(generateScatterElementsUpdateParams2D<float, int32_t>())),
+                                 ::testing::ValuesIn(reduce_modes),
+                                 ::testing::ValuesIn({true, false}),
+                                 ::testing::Values(format::bfyx)
+                         ),
+                         PrintToStringParamName());
+
+INSTANTIATE_TEST_SUITE_P(scatter_elements_update_gpu_reduction_test_f32_3d,
+                         scatter_elements_update_gpu_reduction_test_f32_cached,
+                         ::testing::Combine(
+                                 ::testing::ValuesIn(first_param_only(generateScatterElementsUpdateParams3D<float, int32_t>())),
+                                 ::testing::ValuesIn(reduce_modes),
+                                 ::testing::ValuesIn({true, false}),
+                                 ::testing::Values(format::bfzyx)
+                         ),
+                         PrintToStringParamName());
+
+INSTANTIATE_TEST_SUITE_P(scatter_elements_update_gpu_reduction_test_f32_4d,
+                         scatter_elements_update_gpu_reduction_test_f32_cached,
+                         ::testing::Combine(
+                                 ::testing::ValuesIn(first_param_only(generateScatterElementsUpdateParams4D<float, int32_t>())),
+                                 ::testing::ValuesIn(reduce_modes),
+                                 ::testing::ValuesIn({true, false}),
+                                 ::testing::Values(format::bfwzyx)
+                         ),
+                         PrintToStringParamName());
+
+INSTANTIATE_TEST_SUITE_P(scatter_elements_update_gpu_reduction_none_test_f32_2d,
+                         scatter_elements_update_gpu_reduction_test_f32_cached,
+                         ::testing::Combine(
+                                 ::testing::ValuesIn(first_param_only(generateScatterElementsUpdateParams2D<float, int32_t>())),
+                                 ::testing::Values(ov::op::v12::ScatterElementsUpdate::Reduction::NONE),
+                                 ::testing::Values(true),
+                                 ::testing::Values(format::bfyx)
+                         ),
+                         PrintToStringParamName());
+
+INSTANTIATE_TEST_SUITE_P(scatter_elements_update_gpu_max_reduction_use_init,
+                         scatter_elements_update_gpu_reduction_test_f32_cached,
+                         ::testing::Combine(
+                                 ::testing::ValuesIn(first_param_only(generateScatterElementsUpdateParams2D<float, int32_t>())),
+                                 ::testing::Values(ov::op::v12::ScatterElementsUpdate::Reduction::MAX),
+                                 ::testing::Values(true),
+                                 ::testing::Values(format::bfyx)
+                         ),
+                         PrintToStringParamName());
 
 TEST(scatter_elements_update_gpu_fp32, smoke_multiple_indices_mean_big_1d_dynamic) {
     auto& engine = get_test_engine();

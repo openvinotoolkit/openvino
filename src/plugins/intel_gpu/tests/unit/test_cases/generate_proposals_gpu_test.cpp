@@ -426,6 +426,8 @@ INSTANTIATE_TEST_SUITE_P(
             ::testing::Values(false)
             ));
 
+// The index type only affects the roi_num output, which does not depend on the input layout, so the i64
+// variants run on the plain layout only; layouts are covered by the i32 variants.
 using f32_i64 = generate_proposals_test<float, int64_t>;
 TEST_P(f32_i64, f32_i64) {
     test();
@@ -435,7 +437,7 @@ INSTANTIATE_TEST_SUITE_P(
         f32_i64,
         ::testing::Combine(
                 ::testing::ValuesIn(getGenerateProposalsParams<float>()),
-                ::testing::ValuesIn(layouts),
+                ::testing::Values(layouts[0]),
                 ::testing::Values(false)
         ));
 
@@ -461,7 +463,7 @@ INSTANTIATE_TEST_SUITE_P(
         f16_i64,
         ::testing::Combine(
                 ::testing::ValuesIn(getGenerateProposalsParams<ov::float16>()),
-                ::testing::ValuesIn(layouts),
+                ::testing::Values(layouts[0]),
                 ::testing::Values(false)
         ));
 

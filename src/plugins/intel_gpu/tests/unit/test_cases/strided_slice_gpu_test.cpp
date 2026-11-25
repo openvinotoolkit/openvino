@@ -18,6 +18,9 @@ using namespace ::tests;
 namespace {
 // Floating-point data types the strided_slice tests are parametrized over.
 using slice_data_types = ::testing::Types<float, ov::float16, ov::bfloat16>;
+// Variants that only change how begin/end/stride are supplied (constants, 4 inputs, i32 indices) run the same
+// ref kernel as strided_slice_gpu, so bf16 (same element size as f16, no dtype-specific kernel code) is covered there.
+using slice_data_types_no_bf16 = ::testing::Types<float, ov::float16>;
 
 // Produces readable type suffixes (f32/f16/bf16) for the generated typed tests.
 struct slice_type_names {
@@ -2400,7 +2403,7 @@ public:
     }
 };
 
-TYPED_TEST_SUITE(strided_slice_gpu_constants, slice_data_types, slice_type_names);
+TYPED_TEST_SUITE(strided_slice_gpu_constants, slice_data_types_no_bf16, slice_type_names);
 
 template <typename T>
 class strided_slice_gpu_four_inputs: public ::testing::Test {
@@ -2522,7 +2525,7 @@ public:
     }
 };
 
-TYPED_TEST_SUITE(strided_slice_gpu_four_inputs, slice_data_types, slice_type_names);
+TYPED_TEST_SUITE(strided_slice_gpu_four_inputs, slice_data_types_no_bf16, slice_type_names);
 
 class strided_slice_gpu_i8: public ::testing::Test {
 public:
@@ -2665,7 +2668,7 @@ public:
     }
 };
 
-TYPED_TEST_SUITE(strided_slice_gpu_i32_indices, slice_data_types, slice_type_names);
+TYPED_TEST_SUITE(strided_slice_gpu_i32_indices, slice_data_types_no_bf16, slice_type_names);
 
 TYPED_TEST(strided_slice_gpu, test_2x2x2x2_full) {
     this->test_2x2x2x2_full(false);
