@@ -2800,6 +2800,19 @@ const std::vector<tensor> inputShapes = {
     {16, 16, 5, 5},
 };
 
+// Pairs the input shape with the data type: every data type runs on every format and every shape runs on every format,
+// but the full (data type x shape) cross product is not needed for an element-wise kernel.
+static std::vector<activation_random_test_params> make_paired_activation_params(activation_func func, size_t shape_offset) {
+    std::vector<activation_random_test_params> res;
+    for (size_t d = 0; d < dataTypes.size(); ++d) {
+        for (auto fmt : types) {
+            res.push_back({dataTypes[d], fmt, inputShapes[(d + shape_offset) % inputShapes.size()], func,
+                           activation_additional_params{}, padding{}, impl_types::any, false});
+        }
+    }
+    return res;
+}
+
 INSTANTIATE_TEST_SUITE_P(
     fp_activation_blocked_tests0,
     activation_random_test,
@@ -2858,25 +2871,11 @@ INSTANTIATE_TEST_SUITE_P(
 INSTANTIATE_TEST_SUITE_P(
     fp_activation_blocked_tests3,
     activation_random_test,
-    ::testing::Combine(::testing::ValuesIn(dataTypes),
-                       ::testing::ValuesIn(types),
-                       ::testing::ValuesIn(inputShapes),
-                       ::testing::Values(activationFunctions.front()),
-                       ::testing::Values(activation_additional_params{}),
-                       ::testing::Values(padding{}),
-                       ::testing::Values(impl_types::any),
-                       ::testing::Values(false)));
+    ::testing::ValuesIn(make_paired_activation_params(activationFunctions.front(), 0)));
 INSTANTIATE_TEST_SUITE_P(
     fp_activation_blocked_tests4,
     activation_random_test,
-    ::testing::Combine(::testing::ValuesIn(dataTypes),
-                       ::testing::ValuesIn(types),
-                       ::testing::ValuesIn(inputShapes),
-                       ::testing::Values(activationFunctions.back()),
-                       ::testing::Values(activation_additional_params{}),
-                       ::testing::Values(padding{}),
-                       ::testing::Values(impl_types::any),
-                       ::testing::Values(false)));
+    ::testing::ValuesIn(make_paired_activation_params(activationFunctions.back(), 1)));
 INSTANTIATE_TEST_SUITE_P(
     export_import,
     activation_random_test,

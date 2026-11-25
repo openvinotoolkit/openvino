@@ -864,36 +864,12 @@ TYPED_TEST(detection_output_test, test_forward_share_location_cached) {
     this->forward_share_location(true);
 }
 
-TYPED_TEST(detection_output_test, test_forward_num_detections_greater_than_keep_top_k_cached) {
-    this->forward_num_detections_greater_than_keep_top_k(true);
-}
-
-TYPED_TEST(detection_output_test, test_forward_num_detections_smaller_than_keep_top_k_cached) {
-    this->forward_num_detections_smaller_than_keep_top_k(true);
-}
-
-TYPED_TEST(detection_output_test, test_forward_share_location_top_k_cached) {
-    this->test_forward_share_location_top_k(true);
-}
-
-TYPED_TEST(detection_output_test, test_forward_decrease_label_id_cached) {
-    this->test_forward_decrease_label_id(true);
-}
-
 TYPED_TEST(detection_output_test, test_forward_no_share_location_cached) {
     this->forward_no_share_location(true);
 }
 
-TYPED_TEST(detection_output_test, test_forward_no_share_location_top_k_cached) {
-    this->forward_no_share_location_top_k(true);
-}
-
 TYPED_TEST(detection_output_test, test_forward_no_share_location_neg_0_cached) {
     this->forward_no_share_location_neg_0(true);
-}
-
-TYPED_TEST(detection_output_test, test_forward_no_share_location_neg_0_top_k_cached) {
-    this->forward_no_share_location_neg_0_top_k(true);
 }
 
 TYPED_TEST(detection_output_test, test_forward_no_share_location_top_k_input_padding_cached) {

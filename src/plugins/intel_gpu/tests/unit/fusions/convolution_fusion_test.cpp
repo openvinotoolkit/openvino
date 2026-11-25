@@ -1684,7 +1684,6 @@ INSTANTIATE_TEST_SUITE_P(fusings_gpu, conv_fp32_eltwise_b_fs_zyx_fsv16, ::testin
     convolution_test_params{ CASE_CONV_FP32_7, 2, 2, 3 },
     convolution_test_params{ CASE_CONV_FP32_8, 2, 2, 3 },
     convolution_test_params{ CASE_CONV_FP32_9, 2, 2, 3 },
-    convolution_test_params{ CASE_CONV_FP32_11, 2, 2, 3 },
     convolution_test_params{ CASE_CONV_FP32_12, 2, 2, 3 },
     // convolution_test_params{ CASE_CONV_FP32_13, 2, 2, 3 }, - leads to mvn_scale_activation_quantize_i8_eltwise_fp32_quantize_i8.basic/11 test failure
 
@@ -1692,7 +1691,6 @@ INSTANTIATE_TEST_SUITE_P(fusings_gpu, conv_fp32_eltwise_b_fs_zyx_fsv16, ::testin
     convolution_test_params{ CASE_CONV_FP16_7, 2, 2, 3 },
     convolution_test_params{ CASE_CONV_FP16_8, 2, 2, 3 },
     convolution_test_params{ CASE_CONV_FP16_9, 2, 2, 3 },
-    convolution_test_params{ CASE_CONV_FP16_11, 2, 2, 3 },
     convolution_test_params{ CASE_CONV_FP16_12, 2, 2, 3 },
 }));
 

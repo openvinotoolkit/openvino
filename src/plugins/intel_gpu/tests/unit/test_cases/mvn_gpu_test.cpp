@@ -3,6 +3,7 @@
 //
 
 #include "test_utils.h"
+#include <set>
 #include "random_generator.hpp"
 
 #include <intel_gpu/primitives/input_layout.hpp>
@@ -1182,23 +1183,56 @@ struct mvn_test_case_generator : std::vector<mvn_basic_test_params> {
     }
 };
 
+// Export/import of the compiled network does not depend on the tensor size or on normalize_variance / eps_inside_sqrt
+// values, so the cached variants run the first parameter set for every format / data type / across_channels combination.
+static std::vector<mvn_basic_test_params> mvn_cached_subset(const std::vector<mvn_basic_test_params>& all) {
+    std::vector<mvn_basic_test_params> result;
+    std::set<std::tuple<format::type, data_types, bool>> seen;
+    for (const auto& p : all) {
+        if (seen.insert(std::make_tuple(p.input_format, p.input_type, p.across_channels)).second)
+            result.push_back(p);
+    }
+    return result;
+}
+
+using mvn_random_test_cached = mvn_random_test;
+TEST_P(mvn_random_test_cached, random) {
+    auto& engine = tests::get_test_engine();
+    this->execute(GetParam(), engine, true);
+}
+
 INSTANTIATE_TEST_SUITE_P(smoke,
                         mvn_random_test,
                         testing::ValuesIn(mvn_test_case_generator()
                                               .smoke_tests(format::b_fs_yx_fsv16, data_types::i8)
                                               .smoke_tests(format::b_fs_yx_fsv16, data_types::u8)));
+INSTANTIATE_TEST_SUITE_P(smoke,
+                        mvn_random_test_cached,
+                        testing::ValuesIn(mvn_cached_subset(mvn_test_case_generator()
+                                              .smoke_tests(format::b_fs_yx_fsv16, data_types::i8)
+                                              .smoke_tests(format::b_fs_yx_fsv16, data_types::u8))));
 
 INSTANTIATE_TEST_SUITE_P(zyx,
                         mvn_random_test,
                         testing::ValuesIn(mvn_test_case_generator()
                                               .zyx_tests(format::b_fs_zyx_fsv16, data_types::i8)
                                               .zyx_tests(format::b_fs_zyx_fsv16, data_types::u8)));
+INSTANTIATE_TEST_SUITE_P(zyx,
+                        mvn_random_test_cached,
+                        testing::ValuesIn(mvn_cached_subset(mvn_test_case_generator()
+                                              .zyx_tests(format::b_fs_zyx_fsv16, data_types::i8)
+                                              .zyx_tests(format::b_fs_zyx_fsv16, data_types::u8))));
 
 INSTANTIATE_TEST_SUITE_P(extended,
                         mvn_random_test,
                         testing::ValuesIn(mvn_test_case_generator()
                                               .extended_tests(format::b_fs_yx_fsv16, data_types::i8)
                                               .extended_tests(format::b_fs_yx_fsv16, data_types::u8)));
+INSTANTIATE_TEST_SUITE_P(extended,
+                        mvn_random_test_cached,
+                        testing::ValuesIn(mvn_cached_subset(mvn_test_case_generator()
+                                              .extended_tests(format::b_fs_yx_fsv16, data_types::i8)
+                                              .extended_tests(format::b_fs_yx_fsv16, data_types::u8))));
 
 struct mvn_random_test_bsv32 : ::testing::TestWithParam<mvn_basic_test_params> {
     tests::random_generator rg;
@@ -1430,44 +1464,77 @@ struct mvn_test_case_generator_bsv32 : std::vector<mvn_basic_test_params> {
     }
 };
 
+using mvn_random_test_bsv32_cached = mvn_random_test_bsv32;
+TEST_P(mvn_random_test_bsv32_cached, random) {
+    this->execute(GetParam(), true);
+}
+
 INSTANTIATE_TEST_SUITE_P(mvn_bsv32_fsv32,
                         mvn_random_test_bsv32,
                         testing::ValuesIn(mvn_test_case_generator_bsv32()
                                               .bsv32_tests(format::bs_fs_yx_bsv32_fsv32, data_types::i8)));
+INSTANTIATE_TEST_SUITE_P(mvn_bsv32_fsv32,
+                        mvn_random_test_bsv32_cached,
+                        testing::ValuesIn(mvn_cached_subset(mvn_test_case_generator_bsv32()
+                                              .bsv32_tests(format::bs_fs_yx_bsv32_fsv32, data_types::i8))));
 
 
 INSTANTIATE_TEST_SUITE_P(mvn_bsv32_fsv16,
                         mvn_random_test_bsv32,
                         testing::ValuesIn(mvn_test_case_generator_bsv32()
                                               .bsv32_tests(format::bs_fs_yx_bsv32_fsv16, data_types::f16)));
+INSTANTIATE_TEST_SUITE_P(mvn_bsv32_fsv16,
+                        mvn_random_test_bsv32_cached,
+                        testing::ValuesIn(mvn_cached_subset(mvn_test_case_generator_bsv32()
+                                              .bsv32_tests(format::bs_fs_yx_bsv32_fsv16, data_types::f16))));
 
 // BF16 bsv32 (validates mvn_gpu_b_fs_yx_bsv32 bf16 decode/accumulate/final paths)
 INSTANTIATE_TEST_SUITE_P(mvn_bsv32_fsv16_bf16,
                         mvn_random_test_bsv32,
                         testing::ValuesIn(mvn_test_case_generator_bsv32()
                                               .bsv32_tests(format::bs_fs_yx_bsv32_fsv16, data_types::bf16)));
+INSTANTIATE_TEST_SUITE_P(mvn_bsv32_fsv16_bf16,
+                        mvn_random_test_bsv32_cached,
+                        testing::ValuesIn(mvn_cached_subset(mvn_test_case_generator_bsv32()
+                                              .bsv32_tests(format::bs_fs_yx_bsv32_fsv16, data_types::bf16))));
 
 INSTANTIATE_TEST_SUITE_P(mvn_bsv32_fsv32_bf16,
                         mvn_random_test_bsv32,
                         testing::ValuesIn(mvn_test_case_generator_bsv32()
                                               .bsv32_tests(format::bs_fs_yx_bsv32_fsv32, data_types::bf16)));
+INSTANTIATE_TEST_SUITE_P(mvn_bsv32_fsv32_bf16,
+                        mvn_random_test_bsv32_cached,
+                        testing::ValuesIn(mvn_cached_subset(mvn_test_case_generator_bsv32()
+                                              .bsv32_tests(format::bs_fs_yx_bsv32_fsv32, data_types::bf16))));
 
 // BF16 5D bsv16: validates OCL implementation registration for bs_fs_zyx_bsv16_fsv16.
 INSTANTIATE_TEST_SUITE_P(mvn_bsv16_zyx_bf16,
                         mvn_random_test_bsv32,
                         testing::ValuesIn(mvn_test_case_generator_bsv32()
                                               .bsv16_zyx_tests(format::bs_fs_zyx_bsv16_fsv16, data_types::bf16)));
+INSTANTIATE_TEST_SUITE_P(mvn_bsv16_zyx_bf16,
+                        mvn_random_test_bsv32_cached,
+                        testing::ValuesIn(mvn_cached_subset(mvn_test_case_generator_bsv32()
+                                              .bsv16_zyx_tests(format::bs_fs_zyx_bsv16_fsv16, data_types::bf16))));
 
 INSTANTIATE_TEST_SUITE_P(mvn_fsv16,
                         mvn_random_test_bsv32,
                         testing::ValuesIn(mvn_test_case_generator_bsv32()
                                               .bsv32_tests(format::b_fs_yx_fsv16, data_types::i8)));
+INSTANTIATE_TEST_SUITE_P(mvn_fsv16,
+                        mvn_random_test_bsv32_cached,
+                        testing::ValuesIn(mvn_cached_subset(mvn_test_case_generator_bsv32()
+                                              .bsv32_tests(format::b_fs_yx_fsv16, data_types::i8))));
 
 // 4D fsv16 with float types (new: covers F16/F32 + mvn_gpu_b_fs_yx_fsv16 kernel path)
 INSTANTIATE_TEST_SUITE_P(mvn_fsv16_f16,
                         mvn_random_test_bsv32,
                         testing::ValuesIn(mvn_test_case_generator_bsv32()
                                               .fsv_tests(format::b_fs_yx_fsv16, data_types::f16)));
+INSTANTIATE_TEST_SUITE_P(mvn_fsv16_f16,
+                        mvn_random_test_bsv32_cached,
+                        testing::ValuesIn(mvn_cached_subset(mvn_test_case_generator_bsv32()
+                                              .fsv_tests(format::b_fs_yx_fsv16, data_types::f16))));
 
 INSTANTIATE_TEST_SUITE_P(mvn_fsv16_f16_large_spatial,
                         mvn_random_test_bsv32,
@@ -1478,27 +1545,47 @@ INSTANTIATE_TEST_SUITE_P(mvn_fsv16_f32,
                         mvn_random_test_bsv32,
                         testing::ValuesIn(mvn_test_case_generator_bsv32()
                                               .fsv_tests(format::b_fs_yx_fsv16, data_types::f32)));
+INSTANTIATE_TEST_SUITE_P(mvn_fsv16_f32,
+                        mvn_random_test_bsv32_cached,
+                        testing::ValuesIn(mvn_cached_subset(mvn_test_case_generator_bsv32()
+                                              .fsv_tests(format::b_fs_yx_fsv16, data_types::f32))));
 
 // 4D fsv32 (new: covers INPUT_SLICE_PITCH=32 kernel path)
 INSTANTIATE_TEST_SUITE_P(mvn_fsv32_f16,
                         mvn_random_test_bsv32,
                         testing::ValuesIn(mvn_test_case_generator_bsv32()
                                               .fsv_tests(format::b_fs_yx_fsv32, data_types::f16)));
+INSTANTIATE_TEST_SUITE_P(mvn_fsv32_f16,
+                        mvn_random_test_bsv32_cached,
+                        testing::ValuesIn(mvn_cached_subset(mvn_test_case_generator_bsv32()
+                                              .fsv_tests(format::b_fs_yx_fsv32, data_types::f16))));
 
 INSTANTIATE_TEST_SUITE_P(mvn_fsv32_f32,
                         mvn_random_test_bsv32,
                         testing::ValuesIn(mvn_test_case_generator_bsv32()
                                               .fsv_tests(format::b_fs_yx_fsv32, data_types::f32)));
+INSTANTIATE_TEST_SUITE_P(mvn_fsv32_f32,
+                        mvn_random_test_bsv32_cached,
+                        testing::ValuesIn(mvn_cached_subset(mvn_test_case_generator_bsv32()
+                                              .fsv_tests(format::b_fs_yx_fsv32, data_types::f32))));
 
 INSTANTIATE_TEST_SUITE_P(mvn_fsv32_i8,
                         mvn_random_test_bsv32,
                         testing::ValuesIn(mvn_test_case_generator_bsv32()
                                               .fsv_tests(format::b_fs_yx_fsv32, data_types::i8)));
+INSTANTIATE_TEST_SUITE_P(mvn_fsv32_i8,
+                        mvn_random_test_bsv32_cached,
+                        testing::ValuesIn(mvn_cached_subset(mvn_test_case_generator_bsv32()
+                                              .fsv_tests(format::b_fs_yx_fsv32, data_types::i8))));
 
 INSTANTIATE_TEST_SUITE_P(mvn_fsv16_bf16,
                         mvn_random_test_bsv32,
                         testing::ValuesIn(mvn_test_case_generator_bsv32()
                                               .fsv_tests(format::b_fs_yx_fsv16, data_types::bf16)));
+INSTANTIATE_TEST_SUITE_P(mvn_fsv16_bf16,
+                        mvn_random_test_bsv32_cached,
+                        testing::ValuesIn(mvn_cached_subset(mvn_test_case_generator_bsv32()
+                                              .fsv_tests(format::b_fs_yx_fsv16, data_types::bf16))));
 
 INSTANTIATE_TEST_SUITE_P(mvn_fsv16_bf16_large_spatial,
                         mvn_random_test_bsv32,
@@ -1509,28 +1596,48 @@ INSTANTIATE_TEST_SUITE_P(mvn_fsv32_bf16,
                         mvn_random_test_bsv32,
                         testing::ValuesIn(mvn_test_case_generator_bsv32()
                                               .fsv_tests(format::b_fs_yx_fsv32, data_types::bf16)));
+INSTANTIATE_TEST_SUITE_P(mvn_fsv32_bf16,
+                        mvn_random_test_bsv32_cached,
+                        testing::ValuesIn(mvn_cached_subset(mvn_test_case_generator_bsv32()
+                                              .fsv_tests(format::b_fs_yx_fsv32, data_types::bf16))));
 
 // 5D zyx fsv16 (new: covers b_fs_zyx_fsv16 kernel path with float types)
 INSTANTIATE_TEST_SUITE_P(mvn_zyx_fsv16_f16,
                         mvn_random_test_bsv32,
                         testing::ValuesIn(mvn_test_case_generator_bsv32()
                                               .fsv_zyx_tests(format::b_fs_zyx_fsv16, data_types::f16)));
+INSTANTIATE_TEST_SUITE_P(mvn_zyx_fsv16_f16,
+                        mvn_random_test_bsv32_cached,
+                        testing::ValuesIn(mvn_cached_subset(mvn_test_case_generator_bsv32()
+                                              .fsv_zyx_tests(format::b_fs_zyx_fsv16, data_types::f16))));
 
 INSTANTIATE_TEST_SUITE_P(mvn_zyx_fsv16_f32,
                         mvn_random_test_bsv32,
                         testing::ValuesIn(mvn_test_case_generator_bsv32()
                                               .fsv_zyx_tests(format::b_fs_zyx_fsv16, data_types::f32)));
+INSTANTIATE_TEST_SUITE_P(mvn_zyx_fsv16_f32,
+                        mvn_random_test_bsv32_cached,
+                        testing::ValuesIn(mvn_cached_subset(mvn_test_case_generator_bsv32()
+                                              .fsv_zyx_tests(format::b_fs_zyx_fsv16, data_types::f32))));
 
 // 5D zyx fsv32 (new: covers b_fs_zyx_fsv32 + INPUT_SLICE_PITCH=32 kernel path)
 INSTANTIATE_TEST_SUITE_P(mvn_zyx_fsv32_f16,
                         mvn_random_test_bsv32,
                         testing::ValuesIn(mvn_test_case_generator_bsv32()
                                               .fsv_zyx_tests(format::b_fs_zyx_fsv32, data_types::f16)));
+INSTANTIATE_TEST_SUITE_P(mvn_zyx_fsv32_f16,
+                        mvn_random_test_bsv32_cached,
+                        testing::ValuesIn(mvn_cached_subset(mvn_test_case_generator_bsv32()
+                                              .fsv_zyx_tests(format::b_fs_zyx_fsv32, data_types::f16))));
 
 INSTANTIATE_TEST_SUITE_P(mvn_zyx_fsv32_f32,
                         mvn_random_test_bsv32,
                         testing::ValuesIn(mvn_test_case_generator_bsv32()
                                               .fsv_zyx_tests(format::b_fs_zyx_fsv32, data_types::f32)));
+INSTANTIATE_TEST_SUITE_P(mvn_zyx_fsv32_f32,
+                        mvn_random_test_bsv32_cached,
+                        testing::ValuesIn(mvn_cached_subset(mvn_test_case_generator_bsv32()
+                                              .fsv_zyx_tests(format::b_fs_zyx_fsv32, data_types::f32))));
 
 TEST(mvn_gpu_test, mvn_test_across_channels_outside_sqrt_bfyx_cached) {
     test_mvn_test_across_channels_outside_sqrt_bfyx<float>(true);
@@ -1546,15 +1653,6 @@ TEST(mvn_gpu_test, mvn_test_across_channels_outside_sqrt_bfyx_fp16_cached) {
 
 TEST(mvn_gpu_test, mvn_test_across_channels_inside_sqrt_bfyx_fp16_cached) {
     test_mvn_test_across_channels_inside_sqrt_bfyx<ov::float16>(true);
-}
-
-TEST_P(mvn_random_test, random_cached) {
-    auto& engine = tests::get_test_engine();
-    this->execute(GetParam(), engine, true);
-}
-
-TEST_P(mvn_random_test_bsv32, random_cached) {
-    this->execute(GetParam(), true);
 }
 
 TEST(mvn_bfyx_opt_fused_ops, basic_fused) {
