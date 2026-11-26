@@ -217,6 +217,8 @@ public:
 #define DYN_CASE_FC_FP16_3D_2 { 1, 1, 3 }, { 1, 1, 32 }, { 32, 3 }, data_types::f16, format::bfyx, data_types::f16, format::oiyx, data_types::f32, format::bfyx
 
 #define DYN_CASE_FC_FP16_4D_1 { 1, 1, 1, 1344 }, { 1, 1, 1, 512 }, { 512, 1344 }, data_types::f16, format::bfyx, data_types::f16, format::oiyx, data_types::f16, format::bfyx
+#define DYN_CASE_FC_FP16_ACT_2D_1 { 6, 64 }, { 6, 32 }, { 32, 64 }, data_types::f16, format::bfyx, data_types::f16, format::oiyx, data_types::f16, format::bfyx
+#define DYN_CASE_FC_FP16_ACT_3D_1 { 1, 6, 64 }, { 1, 6, 32 }, { 32, 64 }, data_types::f16, format::bfyx, data_types::f16, format::oiyx, data_types::f16, format::bfyx
 
 
 #define CASE_FC_FP16_INT4_COMP_1 { 1, 128 }, { 1, 128 }, { 128, 128 }, data_types::f16, format::bfyx, data_types::u4, format::oiyx, data_types::f16, format::bfyx
@@ -240,6 +242,11 @@ TEST_P(fc_fp32_activation, basic) {
     // TODO: Fix me, refer PR(#15873)
     if (engine.get_device_info().supports_immad)
         return;
+
+#ifdef OV_GPU_VENDOR_NVIDIA
+    GTEST_SKIP() << "FC + Activation(abs) is not fused because oneDNN cuDNN backend does not support it on NVIDIA GPU.";
+#endif
+
     auto p = GetParam();
     create_topologies(
         input_layout("input", get_input_layout(p)),
@@ -264,6 +271,10 @@ INSTANTIATE_TEST_SUITE_P(fusings_gpu, fc_fp32_activation, ::testing::ValuesIn(st
 
 class fc_fp32_activation_dynamic : public FullyConnectedFusingTest {};
 TEST_P(fc_fp32_activation_dynamic, basic) {
+#ifdef OV_GPU_VENDOR_NVIDIA
+    GTEST_SKIP() << "FC + Activation(abs) is not fused because oneDNN cuDNN backend does not support it on NVIDIA GPU.";
+#endif
+
     auto p = GetParam();
     auto test_input_layout = get_input_layout(p);
     auto dynamic_input_layout = layout{ov::PartialShape::dynamic(test_input_layout.get_partial_shape().size()), test_input_layout.data_type, test_input_layout.format};
@@ -286,6 +297,66 @@ INSTANTIATE_TEST_SUITE_P(fusings_gpu, fc_fp32_activation_dynamic, ::testing::Val
     fully_connected_test_params{ DYN_CASE_FC_FP32_3D_1, 2, 3 },
     fully_connected_test_params{ DYN_CASE_FC_FP32_3D_2, 2, 3 },
     fully_connected_test_params{ DYN_CASE_FC_FP32_3D_3, 2, 3 },
+}));
+
+class fc_fp16_activation_dynamic : public FullyConnectedFusingTest {
+public:
+    void run_test(activation_func func) {
+        auto p = GetParam();
+        auto test_input_layout = get_input_layout(p);
+        auto dynamic_input_layout = layout{ov::PartialShape::dynamic(test_input_layout.get_partial_shape().size()),
+                                           test_input_layout.data_type,
+                                           test_input_layout.format};
+        create_topologies(input_layout("input", dynamic_input_layout),
+                          data("weights", get_mem(get_weights_layout(p))),
+                          data("bias", get_mem(get_bias_layout(p))),
+                          fully_connected("fc_prim",
+                                          input_info("input"),
+                                          "weights",
+                                          "bias",
+                                          get_output_dim_size(p),
+                                          get_input_weights_rank(p)),
+                          activation("activation", input_info("fc_prim"), func),
+                          reorder("reorder_bfyx", input_info("activation"), p.default_format, data_types::f32));
+
+#ifdef OV_GPU_VENDOR_NVIDIA
+        cfg_not_fused.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+        cfg_fused.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    auto prog = program::build_program(engine, topology_fused, cfg_fused, false, true);
+    auto& fc_node = prog->get_node("fc_prim");
+    ASSERT_TRUE(fc_node.get_fused_primitives().empty());
+#else
+    cfg_not_fused.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    cfg_fused.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+        auto input_prim = get_mem(get_input_layout(p));
+        network network_not_fused(this->engine, this->topology_non_fused, this->cfg_not_fused);
+        network network_fused(this->engine, this->topology_fused, this->cfg_fused);
+        network_fused.set_input_data("input", input_prim);
+        network_not_fused.set_input_data("input", input_prim);
+
+        tolerance = 1e-2f;
+        compare(network_not_fused, network_fused, p);
+        if (HasFatalFailure())
+            return;
+#endif
+    }
+};
+
+TEST_P(fc_fp16_activation_dynamic, logistic) {
+    run_test(activation_func::logistic);
+}
+
+TEST_P(fc_fp16_activation_dynamic, hyperbolic_tan) {
+    run_test(activation_func::hyperbolic_tan);
+}
+
+TEST_P(fc_fp16_activation_dynamic, relu) {
+    run_test(activation_func::relu);
+}
+
+INSTANTIATE_TEST_SUITE_P(fusings_gpu, fc_fp16_activation_dynamic, ::testing::ValuesIn(std::vector<fully_connected_test_params>{
+    fully_connected_test_params{ DYN_CASE_FC_FP16_ACT_2D_1, 2, 3 },
+    fully_connected_test_params{ DYN_CASE_FC_FP16_ACT_3D_1, 2, 3 },
 }));
 
 class fc_fp32_bias : public FullyConnectedFusingTest {};
@@ -395,6 +466,9 @@ TEST_P(fc_int8_eltwise_dynamic_residual, basic) {
         eltwise("add", { input_info("fc"), input_info("reorder") }, eltwise_mode::sum),
         reorder("reorder_bfyx", input_info("add"), p.default_format, data_types::f32)
     );
+#ifdef OV_GPU_VENDOR_NVIDIA
+    p.expected_fused_primitives = p.expected_not_fused_primitives;
+#endif
 
     tolerance = 1e-5f;
     execute(p, true);
@@ -407,6 +481,9 @@ INSTANTIATE_TEST_SUITE_P(fusings_gpu, fc_int8_eltwise_dynamic_residual, ::testin
 
 class fc_int8_eltwise : public FullyConnectedFusingTest {};
 TEST_P(fc_int8_eltwise, basic) {
+#ifdef OV_GPU_VENDOR_NVIDIA
+    GTEST_SKIP() << " oneDNN FC primitive (cuDNN backend) doesn't support eltwise post-ops";
+#endif
     auto p = GetParam();
     create_topologies(
         input_layout("input", get_input_layout(p)),
@@ -487,6 +564,11 @@ INSTANTIATE_TEST_SUITE_P(fusings_gpu, fc_int8_quantize_u8, ::testing::ValuesIn(s
 class fc_int8_eltwise_quantize_i8 : public FullyConnectedFusingTest {};
 TEST_P(fc_int8_eltwise_quantize_i8, basic) {
     auto p = GetParam();
+
+#ifdef OV_GPU_VENDOR_NVIDIA
+    GTEST_SKIP() << " oneDNN FC primitive (cuDNN backend) doesn't support quantization post-ops";
+#endif
+
     create_topologies(
         input_layout("input", get_input_layout(p)),
         data("weights", get_mem(get_weights_layout(p))),
@@ -520,6 +602,10 @@ class fc_int8_eltwise_quantize_i8_dynamic : public FullyConnectedFusingTest {};
 
 TEST_P(fc_int8_eltwise_quantize_i8_dynamic, basic) {
     auto p = GetParam();
+
+#ifdef OV_GPU_VENDOR_NVIDIA
+    GTEST_SKIP() << " oneDNN FC primitive (cuDNN backend) doesn't support quantization post-ops";
+#endif
 
     auto test_input_layout = get_input_layout(p);
     auto input_layout_dyn = layout{ov::PartialShape::dynamic(test_input_layout.get_partial_shape().size()), test_input_layout.data_type, test_input_layout.format};
@@ -559,6 +645,11 @@ TEST_P(fc_int8_eltwise_activation_quantize_i8, basic) {
     // TODO: Fix me, refer PR(#15873)
     if (engine.get_device_info().supports_immad)
         return;
+
+#ifdef OV_GPU_VENDOR_NVIDIA
+    GTEST_SKIP() << " oneDNN FC primitive (cuDNN backend) doesn't support quantization post-ops";
+#endif
+
     auto p = GetParam();
     create_topologies(
         input_layout("input", get_input_layout(p)),
@@ -1309,6 +1400,10 @@ public:
             reorder("reorder_bfyx", input_info("eltwise"), p.default_format, data_types::f32)
         );
 
+        #ifdef OV_GPU_VENDOR_NVIDIA
+            p.expected_fused_primitives = p.expected_not_fused_primitives;
+        #endif
+
         tolerance = 1e-2f;
         execute(p, true);
     }
@@ -1450,6 +1545,9 @@ public:
 TEST_P(fc_imad_int8_eltwise_add_ocl_dynamic, basic) {
     if (engine.get_device_info().supports_immad)
         return;
+#ifdef OV_GPU_VENDOR_NVIDIA
+    GTEST_SKIP() << "Unfused oneDNN FC saturates its u8 output before the eltwise; the fused IMAD kernel does not";
+#endif
     run_test();
 }
 

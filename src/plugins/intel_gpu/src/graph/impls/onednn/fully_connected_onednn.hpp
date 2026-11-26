@@ -179,8 +179,9 @@ struct FullyConnectedImplementationManager : public ImplementationManager {
             return false;
         }
 
-        // Weights are flattened to 2D as well, so the leading (batch) weights dims must be static 1.
-        if (wei_layout.is_dynamic()) {
+        // Weights are flattened to 2D as well, so padding is not preserved and the leading (batch) weights dims
+        // must be static 1.
+        if (wei_layout.is_dynamic() || wei_layout.data_padding || wei_layout.data_padding.is_dynamic()) {
             return false;
         }
         const auto& wei_pshape = wei_layout.get_partial_shape();
@@ -190,23 +191,20 @@ struct FullyConnectedImplementationManager : public ImplementationManager {
             }
         }
 
-        // cuDNN/cuBLAS matmul needs matching src/weights/dst types, except f16 x f16 -> f32 and f32 x f32 -> f16.
+        // cuDNN/cuBLAS matmul currently requires matching src/weights/dst types.
         const auto in0_dt = in_layout.data_type;
         const auto wei_dt = wei_layout.data_type;
         const auto out_dt = out_layout.data_type;
         const bool f16_case = everyone_is(data_types::f16, in0_dt, wei_dt, out_dt);
         const bool f32_case = everyone_is(data_types::f32, in0_dt, wei_dt, out_dt);
         const bool s8_case = one_of(in0_dt, {data_types::i8, data_types::u8}) && one_of(wei_dt, {data_types::i8, data_types::u8});
-        const bool f16_src_f32_dst = everyone_is(data_types::f16, in0_dt, wei_dt) && out_dt == data_types::f32;
-        const bool f32_src_f16_dst = everyone_is(data_types::f32, in0_dt, wei_dt) && out_dt == data_types::f16;
-        if (!f16_case && !f32_case && !s8_case && !f16_src_f32_dst && !f32_src_f16_dst) {
+        if (!f16_case && !f32_case && !s8_case) {
             return false;
         }
-        const bool mixed_case = f16_src_f32_dst || f32_src_f16_dst;
 
         // Supported post-ops: a single relu/tanh/elu/logistic activation with zero alpha. Binary eltwise (sum/prod)
-        // and quantize are not supported, and with mixed src/dst types div is not supported either. Other binary
-        // eltwise post-ops are created with the FC input rank, so they don't match the dst flattened to 2D.
+        // and quantize are not supported. Other binary eltwise post-ops are created with the FC input rank, so they
+        // don't match the dst flattened to 2D.
         int activation_count = 0;
         for (const auto& fo : node.get_fused_primitives()) {
             if (fo.is_type<quantize>()) {
@@ -214,7 +212,7 @@ struct FullyConnectedImplementationManager : public ImplementationManager {
             }
             if (fo.is_type<eltwise>()) {
                 const auto mode = fo.typed_desc<eltwise>()->mode;
-                if (mode == eltwise_mode::sum || mode == eltwise_mode::prod || (mixed_case && mode == eltwise_mode::div) || fc_prim->input_size > 2) {
+                if (mode == eltwise_mode::sum || mode == eltwise_mode::prod || fc_prim->input_size > 2) {
                     return false;
                 }
             }
