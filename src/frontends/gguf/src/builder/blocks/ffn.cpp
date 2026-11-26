@@ -32,6 +32,18 @@ namespace ov::frontend::gguf::blocks {
 
 namespace {
 
+std::string clamp_swiglu_gate(GraphEmitter& e, const std::string& x, float limit, const std::string& name) {
+    return e.add_op("GGML_OP_CLAMP",
+                    name,
+                    {x},
+                    0,
+                    {{"clamp_min", std::numeric_limits<float>::lowest()}, {"clamp_max", limit}});
+}
+
+std::string clamp_swiglu_up(GraphEmitter& e, const std::string& x, float limit, const std::string& name) {
+    return e.add_op("GGML_OP_CLAMP", name, {x}, 0, {{"clamp_min", -limit}, {"clamp_max", limit}});
+}
+
 std::string gated_gate_up(GraphEmitter& e,
                           const std::string& glu_op,
                           const std::string& gate_w,
@@ -40,7 +52,8 @@ std::string gated_gate_up(GraphEmitter& e,
                           const std::string& gate_name,
                           const std::string& up_name,
                           const std::string& glu_name,
-                          bool has_bias) {
+                          bool has_bias,
+                          float clamp = 0.0f) {
     e.add_weight(gate_w);
     e.add_weight(up_w);
     const auto& shape = e.value(ffn_norm).get_partial_shape();
@@ -60,6 +73,10 @@ std::string gated_gate_up(GraphEmitter& e,
     auto up = e.add_op("GGML_OP_MUL_MAT", up_name, {up_w, ffn_norm}, 0, attributes);
     if (has_bias) {
         up = add_bias(e, up, bias_weight_name(up_w), up_name + "_b");
+    }
+    if (clamp > 0.0f) {
+        gate = clamp_swiglu_gate(e, gate, clamp, gate_name + "_clamped");
+        up = clamp_swiglu_up(e, up, clamp, up_name + "_clamped");
     }
     auto glu = e.add_op(glu_op, glu_name, {gate, up}, 0, {{"swapped", false}});
     if (rank3) {
@@ -82,7 +99,9 @@ std::optional<std::string> optimum_routed_experts(GraphEmitter& e,
                                                   const std::string& ffn_norm,
                                                   const std::string& selected,
                                                   const std::string& weights) {
-    if (cfg.has_moe_expert_bias || cfg.moe_swiglu_oai || !e.has_weight(p + "ffn_gate_exps.weight") ||
+    // A clamped SwiGLU (DecoderConfig::swiglu_clamp) has no Optimum form; MUL_MAT_ID keeps the clamp.
+    if (cfg.has_moe_expert_bias || cfg.moe_swiglu_oai || cfg.swiglu_clamp > 0.0f ||
+        !e.has_weight(p + "ffn_gate_exps.weight") ||
         !e.has_weight(p + "ffn_up_exps.weight"))
         return std::nullopt;
     using namespace ov::op;
@@ -170,8 +189,18 @@ std::string swiglu_gate_up(GraphEmitter& e,
                            const std::string& gate_name,
                            const std::string& up_name,
                            const std::string& glu_name,
-                           bool has_bias) {
-    return gated_gate_up(e, "GGML_GLU_OP_SWIGLU", gate_w, up_w, ffn_norm, gate_name, up_name, glu_name, has_bias);
+                           bool has_bias,
+                           float clamp) {
+    return gated_gate_up(e,
+                         "GGML_GLU_OP_SWIGLU",
+                         gate_w,
+                         up_w,
+                         ffn_norm,
+                         gate_name,
+                         up_name,
+                         glu_name,
+                         has_bias,
+                         clamp);
 }
 
 std::string geglu_ffn(GraphEmitter& e, const DecoderConfig& cfg, const std::string& p, const std::string& ffn_norm) {
@@ -211,7 +240,8 @@ std::string dense_ffn(GraphEmitter& e, const DecoderConfig& cfg, const std::stri
                              p + "ffn_gate",
                              p + "ffn_up",
                              p + "ffn_swiglu",
-                             has_ffn_bias);
+                             has_ffn_bias,
+                             cfg.swiglu_clamp);
     }
     auto out = e.add_op("GGML_OP_MUL_MAT", p + "ffn_out", {p + "ffn_down.weight", glu});
     if (has_ffn_bias) {
@@ -341,6 +371,10 @@ std::string moe_ffn(GraphEmitter& e,
             e.add_weight(p + "ffn_gate_exps.bias");
             gate = e.add_op("GGML_OP_ADD_ID", p + "moe_gate_b", {gate, p + "ffn_gate_exps.bias", selected});
         }
+        if (cfg.swiglu_clamp > 0.0f && !cfg.moe_swiglu_oai) {
+            gate = clamp_swiglu_gate(e, gate, cfg.swiglu_clamp, p + "moe_gate_clamped");
+            up = clamp_swiglu_up(e, up, cfg.swiglu_clamp, p + "moe_up_clamped");
+        }
         if (cfg.moe_rescale_down_input) {
             OPENVINO_ASSERT(!eb && !cfg.moe_swiglu_oai,
                             "[GGUF] routed activation rescaling requires bias-free SwiGLU or GeGLU experts");
@@ -416,7 +450,8 @@ std::string moe_ffn(GraphEmitter& e,
                                     p + "shexp_gate",
                                     p + "shexp_up",
                                     p + "shexp_act",
-                                    /*has_bias=*/false);
+                                    /*has_bias=*/false,
+                                    cfg.swiglu_clamp);
         e.add_weight(p + "ffn_down_shexp.weight");
         auto s_down = e.add_op("GGML_OP_MUL_MAT", p + "shexp_out", {p + "ffn_down_shexp.weight", s_act});
         if (e.has_weight(p + "ffn_gate_inp_shexp.weight")) {
