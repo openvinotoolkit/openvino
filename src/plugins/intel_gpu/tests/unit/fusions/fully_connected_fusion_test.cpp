@@ -352,6 +352,89 @@ INSTANTIATE_TEST_SUITE_P(fusings_gpu, fc_fp32_activation_dynamic, ::testing::Val
 
 class fc_fp16_activation_dynamic : public FullyConnectedFusingTest {
 public:
+#ifdef OV_GPU_VENDOR_NVIDIA
+    void run_nvidia_inference_test(activation_func func, fully_connected_test_params p) {
+        constexpr int64_t ifm = 64;
+        constexpr int64_t ofm = 32;
+        const auto rank = p.in_shape.size();
+        const std::vector<ov::Shape> input_shapes = rank == 2 ? std::vector<ov::Shape>{{2, ifm}, {7, ifm}}
+                                                              : std::vector<ov::Shape>{{1, 2, ifm}, {2, 3, ifm}};
+
+        std::vector<ov::float16> weights(ofm * ifm);
+        std::vector<ov::float16> bias(ofm);
+        for (size_t i = 0; i < weights.size(); ++i) {
+            weights[i] = ov::float16((static_cast<int>(i % 7) - 3) * 0.03125f);
+        }
+        for (size_t i = 0; i < bias.size(); ++i) {
+            bias[i] = ov::float16((static_cast<int>(i % 5) - 2) * 0.0625f);
+        }
+
+        auto weights_mem = engine.allocate_memory(get_weights_layout(p));
+        auto bias_mem = engine.allocate_memory(get_bias_layout(p));
+        set_values(weights_mem, weights);
+        set_values(bias_mem, bias);
+
+        auto dynamic_input_layout = layout{ov::PartialShape::dynamic(rank), p.data_type, p.input_format};
+        topology topology(input_layout("input", dynamic_input_layout),
+                          data("weights", weights_mem),
+                          data("bias", bias_mem),
+                          fully_connected("fc_prim", input_info("input"), "weights", "bias", rank, p.weights_shape.size()),
+                          activation("activation", input_info("fc_prim"), func));
+
+        auto config = get_test_default_config(engine);
+        config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+        config.set_property(ov::intel_gpu::optimize_data(true));
+        const ov::intel_gpu::ImplementationDesc activation_impl = {format::bfyx, "", impl_types::cpu};
+        config.set_property(ov::intel_gpu::force_implementations(
+            ov::intel_gpu::ImplForcingMap{{"activation", activation_impl}}));
+        auto network = get_network(engine, topology, config, get_test_stream_ptr(), false);
+
+        auto apply_activation = [func](float value) {
+            switch (func) {
+            case activation_func::logistic:
+                return 1.0f / (1.0f + std::exp(-value));
+            case activation_func::hyperbolic_tan:
+                return std::tanh(value);
+            case activation_func::relu:
+                return std::max(0.0f, value);
+            default:
+                OPENVINO_THROW("Unexpected activation function");
+            }
+        };
+
+        for (const auto& input_shape : input_shapes) {
+            const auto rows = ov::shape_size(input_shape) / ifm;
+            std::vector<ov::float16> input_data(rows * ifm);
+            for (size_t i = 0; i < input_data.size(); ++i) {
+                input_data[i] = ov::float16((static_cast<int>(i % 11) - 5) * 0.0625f);
+            }
+            auto input_mem = engine.allocate_memory({input_shape, data_types::f16, format::bfyx});
+            set_values(input_mem, input_data);
+            network->set_input_data("input", input_mem);
+
+            const auto outputs = network->execute();
+            auto* fc_impl = network->get_primitive("fc_prim")->get_impl();
+            ASSERT_NE(fc_impl, nullptr);
+            ASSERT_TRUE(fc_impl->is_onednn()) << input_shape;
+
+            const auto output = get_output_values_to_float(*network, outputs.at("activation"));
+            ASSERT_EQ(output.size(), rows * ofm);
+            for (size_t row = 0; row < rows; ++row) {
+                for (size_t out_feature = 0; out_feature < ofm; ++out_feature) {
+                    float ref = static_cast<float>(bias[out_feature]);
+                    for (size_t in_feature = 0; in_feature < ifm; ++in_feature) {
+                        ref += static_cast<float>(input_data[row * ifm + in_feature]) *
+                               static_cast<float>(weights[out_feature * ifm + in_feature]);
+                    }
+                    ref = apply_activation(ref);
+                    ASSERT_NEAR(output[row * ofm + out_feature], ref, 2e-2f)
+                        << "shape=" << input_shape << " row=" << row << " ofm=" << out_feature;
+                }
+            }
+        }
+    }
+#endif
+
     void run_test(activation_func func) {
         auto p = GetParam();
         if (engine.get_device_info().supports_immad && func == activation_func::hyperbolic_tan) {
@@ -386,6 +469,7 @@ public:
         auto& fc_node = **fc_it;
         auto fc_impl = fc_node.get_selected_impl();
         ASSERT_FALSE(fc_impl && fc_impl->is_onednn() && fc_impl->is_dynamic() && !fc_node.get_fused_primitives().empty());
+        run_nvidia_inference_test(func, p);
 #else
         cfg_not_fused.set_property(ov::intel_gpu::allow_new_shape_infer(true));
         cfg_fused.set_property(ov::intel_gpu::allow_new_shape_infer(true));
