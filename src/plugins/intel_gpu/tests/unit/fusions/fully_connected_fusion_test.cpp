@@ -5,6 +5,7 @@
 #include "test_utils.h"
 #include "fusion_test_common.hpp"
 #include "primitive_inst.h"
+#include "program_wrapper.h"
 
 #include <intel_gpu/primitives/input_layout.hpp>
 #include <intel_gpu/primitives/quantize.hpp>
@@ -320,14 +321,21 @@ public:
                           reorder("reorder_bfyx", input_info("activation"), p.default_format, data_types::f32));
 
 #ifdef OV_GPU_VENDOR_NVIDIA
-        cfg_not_fused.set_property(ov::intel_gpu::allow_new_shape_infer(true));
         cfg_fused.set_property(ov::intel_gpu::allow_new_shape_infer(true));
     auto prog = program::build_program(engine, topology_fused, cfg_fused, false, true);
-    auto& fc_node = prog->get_node("fc_prim");
-    ASSERT_TRUE(fc_node.get_fused_primitives().empty());
+    program_wrapper::pre_optimize_graph(*prog, false);
+    program_wrapper::run_graph_compilation(*prog);
+        const auto& nodes = prog->get_processing_order();
+        auto fc_it = std::find_if(nodes.begin(), nodes.end(), [](const program_node* node) {
+            return node->is_type<fully_connected>();
+        });
+        ASSERT_NE(fc_it, nodes.end());
+        auto& fc_node = **fc_it;
+        auto fc_impl = fc_node.get_selected_impl();
+        ASSERT_FALSE(fc_impl && fc_impl->is_onednn() && fc_impl->is_dynamic() && !fc_node.get_fused_primitives().empty());
 #else
-    cfg_not_fused.set_property(ov::intel_gpu::allow_new_shape_infer(true));
-    cfg_fused.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+        cfg_not_fused.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+        cfg_fused.set_property(ov::intel_gpu::allow_new_shape_infer(true));
         auto input_prim = get_mem(get_input_layout(p));
         network network_not_fused(this->engine, this->topology_non_fused, this->cfg_not_fused);
         network network_fused(this->engine, this->topology_fused, this->cfg_fused);

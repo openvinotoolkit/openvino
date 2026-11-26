@@ -5937,7 +5937,16 @@ static bool is_fc_supported_on_nvidia(topology& topology, const primitive_id& fu
     auto output_layout = fully_connected_inst::calc_output_layouts<ov::PartialShape>(fc_node, *impl_params)[0];
     fc_node.set_output_layout(output_layout, false);
     if (!fused_id.empty()) {
-        fused_primitive_desc fused_desc(prog.get_node(fused_id).get_primitive());
+        const auto& fused_node = prog.get_node(fused_id);
+        fused_primitive_desc fused_desc(fused_node.get_primitive());
+        fused_desc.inputs.emplace_back(FusedInputType::ORIGINAL, 0, output_layout.data_type);
+        for (const auto& dep : fused_node.get_dependencies()) {
+            if (dep.first->id() != "fc") {
+                fused_desc.inputs.emplace_back(FusedInputType::EXTERNAL,
+                                                fused_desc.inputs.size(),
+                                                dep.first->get_output_layout().data_type);
+            }
+        }
         fc_node.add_fused_primitive(fused_desc);
     }
     return onednn::FullyConnectedImplementationManager::is_supported_on_nvidia(fc_node);
@@ -6028,9 +6037,9 @@ TEST(fully_connected_onednn_gpu, nvidia_restrictions_post_ops) {
     ASSERT_TRUE(check_activation(activation_func::logistic));
     ASSERT_FALSE(check_activation(activation_func::swish));
 
-    auto check_eltwise = [&](eltwise_mode mode, size_t input_size) {
+    auto check_eltwise = [&](eltwise_mode mode, size_t input_size, data_types eltwise_type = data_types::f16) {
         auto in_pshape = input_size == 2 ? ov::PartialShape{4, ifm} : ov::PartialShape{2, 4, ifm};
-        auto eltw_layout = layout{input_size == 2 ? ov::PartialShape{4, ofm} : ov::PartialShape{2, 4, ofm}, data_types::f16, format::bfyx};
+        auto eltw_layout = layout{input_size == 2 ? ov::PartialShape{4, ofm} : ov::PartialShape{2, 4, ofm}, eltwise_type, format::bfyx};
         topology topology(input_layout("input", layout{in_pshape, data_types::f16, format::bfyx}),
                           input_layout("eltw_data", eltw_layout),
                           data("weights", weights),
@@ -6040,6 +6049,7 @@ TEST(fully_connected_onednn_gpu, nvidia_restrictions_post_ops) {
         return is_fc_supported_on_nvidia(topology, "eltw");
     };
     ASSERT_TRUE(check_eltwise(eltwise_mode::div, 2));
+    ASSERT_FALSE(check_eltwise(eltwise_mode::div, 2, data_types::f32));
     ASSERT_FALSE(check_eltwise(eltwise_mode::div, 3));
     ASSERT_FALSE(check_eltwise(eltwise_mode::sum, 2));
     ASSERT_FALSE(check_eltwise(eltwise_mode::prod, 2));

@@ -215,6 +215,12 @@ struct FullyConnectedImplementationManager : public ImplementationManager {
                 if (mode == eltwise_mode::sum || mode == eltwise_mode::prod || fc_prim->input_size > 2) {
                     return false;
                 }
+                if (mode == eltwise_mode::div &&
+                    std::any_of(fo.inputs.begin(), fo.inputs.end(), [out_dt](const auto& input) {
+                        return input.m_element_type != out_dt;
+                    })) {
+                    return false;
+                }
             }
             if (fo.is_type<activation>()) {
                 const auto act_prim = fo.typed_desc<activation>();

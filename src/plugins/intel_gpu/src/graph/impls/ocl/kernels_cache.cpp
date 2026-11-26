@@ -290,7 +290,7 @@ void kernels_cache::ensure_builder() {
     });
 }
 
-#ifdef ENABLE_ONEDNN_FOR_GPU
+#ifdef OV_GPU_WITH_ONEDNN_MICROKERNELS
 // GRF size in bytes of the device. It is needed to locate the end of the host kernel thread payload when checking that
 // the microkernel registers do not overlap it. Listed explicitly (no default) so that a new architecture is flagged by -Wswitch.
 static int get_grf_bytes(gpu_arch arch) {
@@ -311,7 +311,7 @@ static int get_grf_bytes(gpu_arch arch) {
     }
     OPENVINO_THROW("[GPU] Unknown GRF size for GPU architecture ", static_cast<int>(arch));
 }
-#endif  // ENABLE_ONEDNN_FOR_GPU
+#endif  // OV_GPU_WITH_ONEDNN_MICROKERNELS
 
 void kernels_cache::build_batch(const batch_program& batch, compiled_kernels& compiled_kernels) {
     OV_ITT_SCOPED_TASK(ov::intel_gpu::itt::domains::intel_gpu_plugin, "KernelsCache::build_batch");
