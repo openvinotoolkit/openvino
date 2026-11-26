@@ -28,6 +28,7 @@
 #include "openvino/op/convert_like.hpp"
 #include "openvino/op/cum_sum.hpp"
 #include "openvino/op/divide.hpp"
+#include "openvino/op/equal.hpp"
 #include "openvino/op/gather.hpp"
 #include "openvino/op/gather_elements.hpp"
 #include "openvino/op/greater.hpp"
@@ -455,10 +456,21 @@ ov::OutputVector decompose_indexer(Builder& b,
             b.make<op::v1::Transpose>(b.convert(node->input_value(3), ov::element::f32), b.i64v({0, 2, 1}));
         scores = b.mul(scores, b.unsq(weights, -1));
     }
-    const auto group_size = b.div(num_index_heads, b.i64(num_selection_heads));
-    scores =
-        b.reshape(scores, b.vec({batch, b.i64(num_selection_heads), group_size, query_length, b.i64(num_blocks + 1)}));
-    scores = b.reduce_sum(scores, b.i64(2));  // [N, Hs, L, B + 1]
+    const auto& query_shape = index_query.get_partial_shape();
+    if (num_selection_heads == 1 && query_shape.rank().is_static() && query_shape[1].is_static()) {
+        // the index heads are added as strided slices: a ReduceSum over the middle axis is several times slower on the NPU
+        Out sum = b.slice(scores, b.i64v({0}), b.i64v({1}), 1);
+        for (int64_t head = 1; head < query_shape[1].get_length(); ++head) {
+            sum = b.add(sum, b.slice(scores, b.i64v({head}), b.i64v({head + 1}), 1));
+        }
+        scores = sum;  // [N, 1, L, B + 1]
+    } else {
+        const auto group_size = b.div(num_index_heads, b.i64(num_selection_heads));
+        scores = b.reshape(
+            scores,
+            b.vec({batch, b.i64(num_selection_heads), group_size, query_length, b.i64(num_blocks + 1)}));
+        scores = b.reduce_sum(scores, b.i64(2));  // [N, Hs, L, B + 1]
+    }
 
     // a query at the position p sees the blocks b < (p + 1) / r; a padding query (p = -1) sees none
     const auto positions = query_positions(b, m, query_length);  // [N, L]
@@ -574,14 +586,21 @@ Out decompose_sparse_attention(Builder& b,
     auto key_blocks = b.select(is_valid_key, b.div(b.max(positions, zero), ratio), b.add(num_key_blocks, one));
     key_blocks = b.broadcast(b.make<op::v0::Unsqueeze>(key_blocks, b.i64v({1, 2})),
                              b.vec({batch, num_selection_heads, query_length, num_positions}));
-    auto mask = b.greater(b.make<op::v6::GatherElements>(block_mask, key_blocks, 3), b.f32(0.0f));
-    if (node->get_causal()) {
-        const auto query_pos = query_positions(b, m, query_length);  // [N, L]
-        const auto tail_begin = b.mul(b.div(b.add(query_pos, one), ratio), ratio);
-        const auto key_pos = b.unsq(positions, 1);  // [N, 1, S]
-        const auto tail = b.land(b.land(b.ge(key_pos, b.unsq(tail_begin, -1)), b.le(key_pos, b.unsq(query_pos, -1))),
-                                 b.ge(key_pos, zero));  // [N, L, S]
-        mask = b.lor(mask, b.unsq(tail, 1));
+    // The block of the query itself, (p + 1) / r, is attended up to the query position: it is selected at the block
+    // level, so that the token part of the causal tail is one compare. The keys of the other selected blocks precede
+    // the query, and the masked keys point to the never set column nB + 1.
+    const bool causal = node->get_causal();
+    Out query_pos;  // [N, L]
+    Out block_selected = b.greater(block_mask, b.f32(0.0f));
+    if (causal) {
+        query_pos = query_positions(b, m, query_length);
+        const auto current = b.max(b.div(b.add(query_pos, one), ratio), zero);
+        const auto columns = b.range(zero, b.dim(block_mask, 3));
+        block_selected = b.lor(block_selected, b.unsq(b.make<op::v1::Equal>(columns, b.unsq(current, -1)), 1));
+    }
+    auto mask = b.make<op::v6::GatherElements>(block_selected, key_blocks, 3);
+    if (causal) {
+        mask = b.land(mask, b.unsq(b.le(b.unsq(positions, 1), b.unsq(query_pos, -1)), 1));
     }
 
     // a single selection head broadcasts over the query heads in the SDPA
@@ -608,12 +627,13 @@ Out decompose_sparse_attention(Builder& b,
     auto sdpa = b.make_node<op::v13::ScaledDotProductAttention>(query, key_rep, value_rep, mask, scale, false);
     sdpa->set_friendly_name(node->get_friendly_name() + "/npuw_dense_sdpa");
 
-    // a query without attended keys (a padding query) produces zeros
-    const auto has_keys = b.make<op::v1::ReduceLogicalOr>(mask, b.i64(-1), true);
+    // a query without attended keys (a padding query) produces zeros; a valid causal query always sees itself
     if (single_selection) {
-        deferred_has_keys = has_keys;
+        deferred_has_keys = causal ? b.unsq(b.unsq(b.ge(query_pos, zero), 1), -1)  // [N, 1, L, 1]
+                                   : b.make<op::v1::ReduceLogicalOr>(mask, b.i64(-1), true);
         return sdpa->output(0);
     }
+    const auto has_keys = b.make<op::v1::ReduceLogicalOr>(mask, b.i64(-1), true);
     return b.select(has_keys, sdpa->output(0), b.scalar_like(0.0f, query_type));
 }
 
