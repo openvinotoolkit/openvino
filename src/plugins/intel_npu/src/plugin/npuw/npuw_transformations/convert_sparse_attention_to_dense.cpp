@@ -516,10 +516,13 @@ Out repeat_heads(Builder& b,
 }
 
 // SparseAttention as a dense SDPA: the mask allows the tokens of the selected blocks and the causal tail.
+// With a single selection head the zeroing of the padding queries is left to the caller (has_keys, [N, 1, L, 1]),
+// so that the SDPA output goes straight to the head merge.
 Out decompose_sparse_attention(Builder& b,
                                const std::shared_ptr<op::v17::SparseAttention>& node,
                                const MaskInfo& m,
-                               const SelectedBlocks& selected_blocks) {
+                               const SelectedBlocks& selected_blocks,
+                               Out& deferred_has_keys) {
     OPENVINO_ASSERT(node->get_input_size() <= 7,
                     "ConvertSparseAttentionToDense: attention sinks of ",
                     node->get_friendly_name(),
@@ -607,7 +610,40 @@ Out decompose_sparse_attention(Builder& b,
 
     // a query without attended keys (a padding query) produces zeros
     const auto has_keys = b.make<op::v1::ReduceLogicalOr>(mask, b.i64(-1), true);
+    if (single_selection) {
+        deferred_has_keys = has_keys;
+        return sdpa->output(0);
+    }
     return b.select(has_keys, sdpa->output(0), b.scalar_like(0.0f, query_type));
+}
+
+// Zero the rows of the padding queries on the merged heads: SDPA -> Transpose -> Reshape -> Select.
+// Without the Transpose -> Reshape tail the zeroing is applied right on the SDPA output.
+void zero_padding_rows(const std::shared_ptr<ov::Node>& attention, const Out& sdpa, const Out& has_keys) {
+    Builder b;
+    const auto zero = [&](const Out& like) {
+        return b.scalar_like(0.0f, like.get_element_type());
+    };
+    const auto single_user = [](const Out& out) -> std::shared_ptr<ov::Node> {
+        const auto users = out.get_target_inputs();
+        return users.size() == 1 ? users.begin()->get_node()->shared_from_this() : nullptr;
+    };
+
+    Out tail = sdpa;
+    Out cond = has_keys;  // [N, 1, L, 1]
+    const auto transpose = ov::as_type_ptr<op::v1::Transpose>(single_user(sdpa));
+    const auto reshape = transpose ? ov::as_type_ptr<op::v1::Reshape>(single_user(transpose->output(0))) : nullptr;
+    if (reshape) {
+        tail = reshape->output(0);
+        cond = b.make<op::v0::Squeeze>(b.make<op::v1::Transpose>(has_keys, b.i64v({0, 2, 1, 3})), b.i64v({3}));
+    }
+
+    const auto users = tail.get_target_inputs();
+    const auto select = b.select(cond, tail, zero(tail));
+    for (const auto& user : users) {
+        user.replace_source_output(select);
+    }
+    ov::copy_runtime_info(attention, b.nodes());
 }
 
 struct QSAState {
@@ -735,7 +771,12 @@ bool ov::npuw::ConvertSparseAttentionToDense::run_on_model(const std::shared_ptr
             replace(node, decompose_indexer(b, indexer, mask_info, padded_keys, selected_blocks), b);
             ++num_indexer;
         } else if (const auto attention = ov::as_type_ptr<op::v17::SparseAttention>(node)) {
-            replace(node, {decompose_sparse_attention(b, attention, mask_info, selected_blocks)}, b);
+            Out has_keys;
+            const auto sdpa = decompose_sparse_attention(b, attention, mask_info, selected_blocks, has_keys);
+            replace(node, {sdpa}, b);
+            if (has_keys.get_node()) {
+                zero_padding_rows(node, sdpa, has_keys);
+            }
             ++num_attention;
         }
     }
