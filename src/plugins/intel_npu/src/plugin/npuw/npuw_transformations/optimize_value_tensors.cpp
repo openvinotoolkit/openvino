@@ -463,7 +463,11 @@ public:
                 auto triu = register_new_node<v1::GreaterEqual>(horizontal_range, vertical_range);
                 atten_mask = register_new_node<v1::Select>(triu, mask, zero_f);
             }
-            if (use_high_precision_on_add) {
+            // The dense QSA mask is a 0/-inf selection of a boolean mask, exact in f16: keeping it f32 doubles its traffic
+            const bool exact_bool_mask = node->get_rt_info().count("NPUW_QSA_DENSE_SDPA") != 0 &&
+                                         node->get_input_size() > 3 &&
+                                         node->input_value(3).get_element_type() == element::boolean;
+            if (use_high_precision_on_add && !exact_bool_mask) {
                 npuw::util::HighPrecisionAttr attr_hp;
                 attr_hp.compute_precision_type = ov::element::f32;
                 atten_mask.get_rt_info()[npuw::util::HighPrecisionAttr::get_type_info_static()] = attr_hp;
