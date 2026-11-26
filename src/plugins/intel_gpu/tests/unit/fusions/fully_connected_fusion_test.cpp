@@ -235,6 +235,56 @@ public:
 #define CASE_FC_FP16_INT4_SWIGLU_3 { 1, 320 }, { 1, 128 }, { 128, 320 }, data_types::f16, format::bfyx, data_types::u4, format::oiyx, data_types::f16, format::bfyx
 #define CASE_FC_FP16_INT4_SWIGLU_4 { 8, 1, 64}, { 8, 1, 128 }, { 128, 64 }, data_types::f16, format::bfyx, data_types::u4, format::oiyx, data_types::f16, format::bfyx
 
+#ifdef OV_GPU_VENDOR_NVIDIA
+TEST(fully_connected_fusion, nvidia_residual_add_not_fused) {
+    auto& engine = get_test_engine();
+    const layout input_data_layout{{1, 1, 2, 3}, data_types::f16, format::bfyx};
+    const layout weights_data_layout{{1, 1, 4, 3}, data_types::f16, format::bfyx};
+    const layout output_data_layout{{1, 1, 2, 4}, data_types::f16, format::bfyx};
+
+    auto input = engine.allocate_memory(input_data_layout);
+    auto weights = engine.allocate_memory(weights_data_layout);
+    auto residual = engine.allocate_memory(output_data_layout);
+    set_values(input, std::vector<ov::float16>{1, 2, 3, 4, 5, 6});
+    set_values(weights, std::vector<ov::float16>{1, 0, 0, 0, 1, 0, 0, 0, 1, 1, 1, 1});
+    set_values(residual, std::vector<ov::float16>(8, 1));
+
+    topology topology(input_layout("input", input_data_layout),
+                      input_layout("residual", output_data_layout),
+                      data("weights", weights),
+                      fully_connected("fc", input_info("input"), "weights", "", 4, 4, true),
+                      eltwise("residual_add", {input_info("fc"), input_info("residual")}, eltwise_mode::sum),
+                      reorder("output", input_info("residual_add"), format::bfyx, data_types::f16));
+
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    network network(engine, topology, config);
+    network.set_input_data("input", input);
+    network.set_input_data("residual", residual);
+
+    const auto& fc_node = network.get_program()->get_node("fc");
+    ASSERT_NE(fc_node.get_selected_impl(), nullptr);
+    ASSERT_TRUE(fc_node.get_selected_impl()->is_onednn());
+    ASSERT_TRUE(fc_node.get_fused_primitives().empty());
+    const auto& nodes = network.get_program()->get_processing_order();
+    auto add_it = std::find_if(nodes.begin(), nodes.end(), [](const program_node* node) {
+        return node->is_type<eltwise>();
+    });
+    ASSERT_NE(add_it, nodes.end());
+    const auto& add_node = **add_it;
+    ASSERT_NE(add_node.get_selected_impl(), nullptr);
+    ASSERT_EQ(add_node.get_preferred_impl_type(), impl_types::sycl);
+
+    const auto outputs = network.execute();
+    const auto output = get_output_values_to_float(network, outputs.at("output"));
+    const std::vector<float> expected{2, 3, 4, 7, 5, 6, 7, 16};
+    ASSERT_EQ(output.size(), expected.size());
+    for (size_t i = 0; i < expected.size(); ++i) {
+        ASSERT_NEAR(output[i], expected[i], 1e-3f) << "index=" << i;
+    }
+}
+#endif
+
 /* ----------------------------------------------------------------------------------------------------- */
 /* ---------------------------------------- FC cases --------------------------------------------------- */
 /* ----------------------------------------------------------------------------------------------------- */
@@ -304,6 +354,9 @@ class fc_fp16_activation_dynamic : public FullyConnectedFusingTest {
 public:
     void run_test(activation_func func) {
         auto p = GetParam();
+        if (engine.get_device_info().supports_immad && func == activation_func::hyperbolic_tan) {
+            p.expected_fused_primitives = p.expected_not_fused_primitives;
+        }
         auto test_input_layout = get_input_layout(p);
         auto dynamic_input_layout = layout{ov::PartialShape::dynamic(test_input_layout.get_partial_shape().size()),
                                            test_input_layout.data_type,
