@@ -626,6 +626,7 @@ Out decompose_sparse_attention(Builder& b,
     }
     auto sdpa = b.make_node<op::v13::ScaledDotProductAttention>(query, key_rep, value_rep, mask, scale, false);
     sdpa->set_friendly_name(node->get_friendly_name() + "/npuw_dense_sdpa");
+    sdpa->get_rt_info()["NPUW_QSA_DENSE_SDPA"] = true;
 
     // a query without attended keys (a padding query) produces zeros; a valid causal query always sees itself
     if (single_selection) {
