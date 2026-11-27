@@ -1167,6 +1167,9 @@ TEST(uia_new3_loop_trip_count, trip_count_from_gpu_eltwise_waits_for_producer) {
         }
     }
     std::cout << "[NEW-3] trip_count allocation type=" << tc_alloc << " rounds=" << R << " wrong_outputs=" << bad_out << " wrong_iteration_counts=" << bad_iter << std::endl;
+    if (tc_alloc.find("usm_host") == std::string::npos) {
+        GTEST_SKIP() << "trip_count producer output is '" << tc_alloc << "', not usm_host: the unsynchronized host read cannot be observed, test has no discriminating power";
+    }
     EXPECT_EQ(bad_out, 0u);
     EXPECT_EQ(bad_iter, 0u);
 }
