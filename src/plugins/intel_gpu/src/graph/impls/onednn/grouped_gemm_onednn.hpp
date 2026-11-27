@@ -26,7 +26,8 @@ struct GroupedMatmulImplementationManager : public ImplementationManager {
         OPENVINO_ASSERT(node.is_type<grouped_matmul>());
         const auto& config = node.get_program().get_config();
         const auto& info = node.get_program().get_engine().get_device_info();
-        if (!info.supports_immad || info.arch == gpu_arch::unknown || !config.get_use_onednn()) {
+        // Non-systolic devices are supported from Xe-HPG (e.g. MTL).
+        if ((!info.supports_immad && info.arch < gpu_arch::xe_hpg) || info.arch == gpu_arch::unknown || !config.get_use_onednn()) {
             return false;
         }
 
