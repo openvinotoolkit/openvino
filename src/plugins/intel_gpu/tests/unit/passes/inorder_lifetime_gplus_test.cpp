@@ -30,6 +30,7 @@
 #include "intel_gpu/graph/network.hpp"
 #include "intel_gpu/graph/program.hpp"
 #include "intel_gpu/primitives/activation.hpp"
+#include "intel_gpu/primitives/arg_max_min.hpp"
 #include "intel_gpu/primitives/assign.hpp"
 #include "intel_gpu/primitives/concatenation.hpp"
 #include "intel_gpu/primitives/crop.hpp"
@@ -911,8 +912,9 @@ TEST(inorder_lifetime_gplus, L28_same_class_siblings_keep_oooq) {
     EXPECT_TRUE(chk_same_class(eng));
 }
 
-// L29 (C2 white-box). Entries with an ineligible endpoint, and entries between nodes of one class, are identical with the switch on and off.
-TEST(inorder_lifetime_gplus, L29_entries_with_an_ineligible_endpoint_are_unchanged) {
+// L29 (C2 white-box, PO-4). Entries with an ineligible endpoint are identical with the switch on and off; for node-level same-class pairs
+// (both eligible, !classes_disjoint) the switch-on entry set is a SUPERSET of the switch-off set (the sweep only adds).
+TEST(inorder_lifetime_gplus, L29_ineligible_endpoint_entries_unchanged_same_class_pairs_superset) {
     auto& eng = get_test_engine();
     REQUIRE_OCL(eng);
     auto rs_view_topology = [] {
@@ -950,13 +952,19 @@ TEST(inorder_lifetime_gplus, L29_entries_with_an_ineligible_endpoint_are_unchang
                 if (x == y) {
                     continue;
                 }
-                const bool special = !lt.eligible(*x) || !lt.eligible(*y) || !lt.classes_disjoint(*x, *y);
-                if (!special) {
+                const bool inelig = !lt.eligible(*x) || !lt.eligible(*y);
+                const bool same_class = !inelig && !lt.classes_disjoint(*x, *y);
+                if (!inelig && !same_class) {
                     continue;
                 }
                 ++checked;
-                EXPECT_EQ(has(*off, x->id(), y->id()), has(*on, x->id(), y->id()))
-                    << "case " << ci << ": entry (" << x->id() << ", " << y->id() << ") with an ineligible endpoint or a same-class pair changed";
+                if (inelig) {
+                    EXPECT_EQ(has(*off, x->id(), y->id()), has(*on, x->id(), y->id()))
+                        << "case " << ci << ": entry (" << x->id() << ", " << y->id() << ") with an ineligible endpoint changed";
+                } else if (has(*off, x->id(), y->id())) {
+                    EXPECT_TRUE(has(*on, x->id(), y->id()))
+                        << "case " << ci << ": same-class entry (" << x->id() << ", " << y->id() << ") present with the switch off is missing with it on";
+                }
             }
         }
         if (ci == cases.size() - 1) {
@@ -1146,6 +1154,70 @@ TEST(inorder_lifetime_gplus, PO4_multi_output_node_with_an_ineligible_port_gets_
     EXPECT_GT(added, 0u) << "the sweep added nothing: the control is vacuous";
     EXPECT_FALSE(has(*prog, "dq", "Z")) << "the sweep added an entry for a node that is not eligible (PO-4)";
     EXPECT_FALSE(has(*prog, "Z", "dq"));
+}
+
+// PO-4b (CE-1, restriction level only: the network is never executed, MO-i makes this configuration unsafe at runtime). x is a static multi-output node:
+// port 0 is the allocator of its own class K0 (last read by Q, before h), port 1 is a slot of the in-place concat h (x is a member of K_h). The only
+// producer of (x, h) is item x item (K_h's interval against K0's), a node level classes_disjoint guard in link would lose it.
+// Fault injection: erase (x,h) and (h,x), re-run only the sweep, both directions must come back.
+TEST(inorder_lifetime_gplus, PO4b_sweep_links_cross_class_buffers_of_same_class_nodes) {
+    auto& eng = get_test_engine();
+    REQUIRE_OCL(eng);
+    auto input_mem = eng.allocate_memory({data_types::f32, format::bfyx, {2, 4, 2, 2}});
+    auto top_k_input = eng.allocate_memory({data_types::f32, format::bfyx, {1, 1, 1, 1}});
+    topology t;
+    t.add(input_layout("in", input_mem->get_layout()));
+    t.add(input_layout("in2", input_mem->get_layout()));
+    t.add(cldnn::data("const", {top_k_input}));
+    auto arg = arg_max_min("x", {input_info("in"), input_info("const")}, ov::op::TopKMode::MAX, 2, 0, ov::op::TopKSortType::SORT_VALUES, false, false,
+                           data_types::f32, 2);
+    arg.output_paddings = {padding(), padding()};
+    arg.output_data_types = {optional_data_type{data_types::f32}, optional_data_type{data_types::f32}};
+    t.add(arg);
+    t.add(activation("Q", input_info("x", 0), activation_func::abs));
+    t.add(activation("O1", input_info("Q"), activation_func::relu));
+    t.add(activation("p2", input_info("in2"), activation_func::abs));
+    t.add(concatenation("h", {input_info("x", 1), input_info("p2")}, 0, data_types::f32));
+    t.add(activation("O", input_info("h"), activation_func::abs));
+    const std::vector<primitive_id> order = {"in", "in2", "const", "x", "Q", "O1", "p2", "h", "O"};
+    auto prog = hand(eng, t, {"O1", "O"}, true, order);
+    ASSERT_EQ(prog->get_node("x").get_outputs_count(), 2u);
+    prog->get_node("h").can_be_optimized(true);
+    prog->get_node("p2").can_share_buffer(false);
+    program_wrapper::prepare_memory_dependencies(*prog);
+
+    ASSERT_NE(prog->get_alias_analysis(), nullptr);
+    const auto& aa = *prog->get_alias_analysis();
+    const auto axis = exec_axis::build(*prog);
+    ASSERT_TRUE(axis.valid());
+    const auto lt = class_lifetimes::build(*prog, aa, axis);
+    auto& x = prog->get_node("x");
+    auto& h = prog->get_node("h");
+    const auto* k0 = aa.class_of(x, 0);
+    const auto* k1 = aa.class_of(x, 1);
+    ASSERT_NE(k0, nullptr);
+    ASSERT_NE(k1, nullptr);
+    ASSERT_NE(k0, k1) << "precondition: x has two distinct port classes";
+    ASSERT_EQ(k1, aa.class_of(h, 0)) << "precondition: port 1 of x is a slot of the concat h (x is in K_h)";
+    ASSERT_TRUE(lt.eligible(x)) << "precondition: x is eligible";
+    ASSERT_TRUE(lt.eligible(h)) << "precondition: h is eligible";
+    ASSERT_FALSE(lt.classes_disjoint(x, h)) << "precondition: x and h share a class";
+    ASSERT_TRUE(has(*prog, "x", "h")) << "precondition: the compile produced (x, h) with the switch on";
+
+    const auto erase = [&](const std::string& a, const std::string& b) {
+        for (const auto& pr : {std::make_pair(a, b), std::make_pair(b, a)}) {
+            auto& v = const_cast<std::vector<uint32_t>&>(prog->get_node(pr.first).get_memory_dependencies());
+            v.erase(std::remove(v.begin(), v.end(), static_cast<uint32_t>(prog->get_node(pr.second).get_unique_id())), v.end());
+        }
+    };
+    erase("x", "h");
+    ASSERT_FALSE(has(*prog, "x", "h"));
+    ASSERT_FALSE(has(*prog, "h", "x"));
+    size_t added = 0;
+    inorder_lifetime_memory_dependencies(lt, &added).run(*prog);
+    EXPECT_TRUE(has(*prog, "x", "h")) << "the sweep must link the K0 buffer of x with the class K_h although x is a member of K_h";
+    EXPECT_TRUE(has(*prog, "h", "x"));
+    EXPECT_GT(added, 0u);
 }
 
 // ===================================================================================================================================
