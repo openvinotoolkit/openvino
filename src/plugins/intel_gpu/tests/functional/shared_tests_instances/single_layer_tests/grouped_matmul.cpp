@@ -5,6 +5,7 @@
 #include "single_op_tests/grouped_matmul.hpp"
 
 #include <algorithm>
+#include <cstdio>
 #include <string>
 #include <vector>
 
@@ -12,6 +13,7 @@
 #include "common_test_utils/test_constants.hpp"
 #include "openvino/runtime/exec_model_info.hpp"
 #include "openvino/runtime/intel_gpu/properties.hpp"
+#include "openvino/runtime/properties.hpp"
 
 namespace {
 using ov::test::GroupedMatMulCompressedLayerTest;
@@ -31,6 +33,26 @@ bool immad_supported() {
 // the 2Dx3D case folds into per-group FullyConnected, the 3Dx3D case into a batched Gemm.
 std::string expected_primitive(const std::string& native, const std::string& decomposed) {
     return immad_supported() ? native : decomposed;
+}
+
+// oneDNN grouped_gemm runs 2Dx3D GroupedMatMul also on non-systolic devices from Xe-HPG (gfx 12.55, e.g. MTL).
+bool onednn_grouped_gemm_supported() {
+    if (immad_supported()) {
+        return true;
+    }
+    auto core = ov::test::utils::create_core();
+    const auto arch = core.get_property(ov::test::utils::DEVICE_GPU, ov::device::architecture);
+    const auto pos = arch.find("arch=v");
+    int major = 0;
+    int minor = 0;
+    if (pos == std::string::npos || std::sscanf(arch.c_str() + pos, "arch=v%d.%d", &major, &minor) != 2) {
+        return false;
+    }
+    return major > 12 || (major == 12 && minor >= 55);
+}
+
+std::string expected_2d3d_primitive(const std::string& native, const std::string& decomposed) {
+    return onednn_grouped_gemm_supported() ? native : decomposed;
 }
 
 class GroupedMatMulCompressedLayerTest_GPU : public GroupedMatMulCompressedLayerTest {
@@ -119,7 +141,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_GroupedMatMul_f16_2d3d,
                          ::testing::Combine(::testing::ValuesIn(shapes_2d_3d),
                                             ::testing::Values(ov::element::f16),
                                             ::testing::Values(ov::test::utils::DEVICE_GPU),
-                                            ::testing::Values(expected_primitive("GroupedMatMul", "FullyConnected"))),
+                                            ::testing::Values(expected_2d3d_primitive("GroupedMatMul", "FullyConnected"))),
                          GroupedMatMulLayerTest::getTestCaseName);
 
 INSTANTIATE_TEST_SUITE_P(smoke_GroupedMatMul_f16_2d3d_static,
@@ -127,7 +149,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_GroupedMatMul_f16_2d3d_static,
                          ::testing::Combine(::testing::ValuesIn(shapes_2d_3d_static),
                                             ::testing::Values(ov::element::f16),
                                             ::testing::Values(ov::test::utils::DEVICE_GPU),
-                                            ::testing::Values(expected_primitive("GroupedMatMul", "FullyConnected"))),
+                                            ::testing::Values(expected_2d3d_primitive("GroupedMatMul", "FullyConnected"))),
                          GroupedMatMulLayerTest::getTestCaseName);
 
 INSTANTIATE_TEST_SUITE_P(smoke_GroupedMatMul_f16_3d3d,
@@ -177,7 +199,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_GroupedMatMul_Compressed_2d3d,
                                             ::testing::Values(true),
                                             ::testing::Values(-1, 128),
                                             ::testing::Values(ov::test::utils::DEVICE_GPU),
-                                            ::testing::Values(expected_primitive("GroupedMatMulCompressed", "FullyConnectedCompressed")),
+                                            ::testing::Values(expected_2d3d_primitive("GroupedMatMulCompressed", "FullyConnectedCompressed")),
                                             ::testing::Values(ov::AnyMap{})),
                          GroupedMatMulCompressedLayerTest_GPU::getTestCaseName);
 
@@ -193,7 +215,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_GroupedMatMul_Compressed_2d3d_static,
                                             ::testing::Values(true),
                                             ::testing::Values(128),
                                             ::testing::Values(ov::test::utils::DEVICE_GPU),
-                                            ::testing::Values(expected_primitive("GroupedMatMulCompressed", "FullyConnectedCompressed")),
+                                            ::testing::Values(expected_2d3d_primitive("GroupedMatMulCompressed", "FullyConnectedCompressed")),
                                             ::testing::Values(ov::AnyMap{})),
                          GroupedMatMulCompressedLayerTest_GPU::getTestCaseName);
 
@@ -294,7 +316,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_GroupedMatMul_Compressed_DynamicPrecision_f16_2d3
                                             ::testing::Values(true),
                                             ::testing::Values(-1, 128),
                                             ::testing::Values(ov::test::utils::DEVICE_GPU),
-                                            ::testing::Values(expected_primitive("GroupedMatMulCompressed", "FullyConnectedCompressed")),
+                                            ::testing::Values(expected_2d3d_primitive("GroupedMatMulCompressed", "FullyConnectedCompressed")),
                                             ::testing::Values(dynamic_precision_config)),
                          GroupedMatMulCompressedLayerTest_GPU::getTestCaseName);
 }  // namespace
