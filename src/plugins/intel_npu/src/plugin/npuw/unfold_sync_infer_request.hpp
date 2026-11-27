@@ -63,6 +63,8 @@ private:
     };
     void create_execution_list();
     ExecList m_exec_list;
+    // Function call results share memory, so the subgraphs must run one after another
+    bool m_shared_results = false;
 
     // PROTOTYPE: HFA (host flash attention) calls run here instead of through the attention runtime behavior of
     // JustInferRequest. Every call has its own requests for its regular tiles, bound once: the K/V tiles are whole

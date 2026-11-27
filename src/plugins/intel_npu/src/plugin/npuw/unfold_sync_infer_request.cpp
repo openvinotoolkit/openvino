@@ -10,6 +10,7 @@
 #include "compiled_model.hpp"
 #include "host_flash_attention.hpp"
 #include "infer_request_utils.hpp"
+#include "just_sync_infer_request.hpp"  // FuncMemMgr
 #include "logging.hpp"
 #include "openvino/core/parallel.hpp"
 #include "openvino/runtime/iremote_context.hpp"
@@ -63,6 +64,37 @@ ov::npuw::UnfoldInferRequest::UnfoldInferRequest(const std::shared_ptr<ov::npuw:
         }
         LOG_INFO("DONE");
     }  // for(submodels)
+
+    // Function calls take their results from memory shared between calls, like in JustInferRequest: a tensor is
+    // reused once all its readers have run. That holds as long as the subgraphs run one after another, in an
+    // execution list (barriers between the graphs) or one by one, but not on the NPUW_FUNCALL_ASYNC path, where calls
+    // of a function overlap. With execution lists requested, the results are shared and that path is never taken,
+    // even if no list can be created (see infer()).
+    m_shared_results = !m_npuw_model->m_cfg.get<::intel_npu::NPUW_FUNCALL_ASYNC>() ||
+                       ov::npuw::util::exec_list_enabled_for(m_npuw_model->m_name);
+    if (m_shared_results) {
+        ov::npuw::FuncMemMgr func_mem_mgr(compiled_model);
+        func_mem_mgr.set_alloc(
+            [this](const ov::element::Type& type, const ov::Shape& shape, const std::string& device) {
+                return allocMem(type, shape, device);
+            });
+        func_mem_mgr.assign_memory();
+        std::size_t shared = 0u;
+        for (std::size_t i = 0; i < m_num_submodels; i++) {
+            if (!m_subrequests[i] || !m_npuw_model->m_compiled_submodels[i].replaced_by) {
+                continue;
+            }
+            const auto& outputs = m_subrequests[i]->get_compiled_model()->outputs();
+            for (std::size_t out_idx = 0; out_idx < outputs.size(); out_idx++) {
+                // Not set for results of the whole model, those are bound by bind_global_results()
+                if (const auto tensor = func_mem_mgr.get_tensor({i, out_idx})) {
+                    m_subrequests[i]->set_tensor(outputs[out_idx], tensor);
+                    shared++;
+                }
+            }
+        }
+        LOG_EXEC(m_npuw_model->m_name << ": " << shared << " function call results take shared memory");
+    }
 
     alloc_quant_gather();
 
@@ -553,7 +585,7 @@ void ov::npuw::UnfoldInferRequest::infer() {
         exec_trace_end();
         return;
     }
-    const bool do_async = m_npuw_model->m_cfg.get<::intel_npu::NPUW_FUNCALL_ASYNC>();
+    const bool do_async = m_npuw_model->m_cfg.get<::intel_npu::NPUW_FUNCALL_ASYNC>() && !m_shared_results;
 
     auto prepare = [&](std::size_t idx) {
         if (idx >= m_subrequests.size()) {
