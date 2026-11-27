@@ -1064,7 +1064,7 @@ TEST(inorder_lifetime_gplus, L30_WEAK_closure_count_is_zero_but_also_zero_withou
 
 // PO-4. A multi-output node whose port 1 class is eligible but whose port 2 class is not (shape_of reader) is not eligible as a NODE. The oooq filter
 // retains its entries, so the class x class sweep must not add anything for it either. Fault injection: after the compile the entries (dq, Z) and
-// (X, Z) are erased and the sweep is re-run on its own: the entry of the eligible control pair comes back, the one of the multi-output node must not.
+// (X, Z) are erased and the sweep is re-run on its own: the entry of the eligible control pair (X, Z) comes back, the one of the multi-output node (dq, Z) must not.
 TEST(inorder_lifetime_gplus, PO4_multi_output_node_with_an_ineligible_port_gets_no_sweep_entries) {
     auto& eng = get_test_engine();
     REQUIRE_OCL(eng);
@@ -1125,13 +1125,18 @@ TEST(inorder_lifetime_gplus, PO4_multi_output_node_with_an_ineligible_port_gets_
             v.erase(std::remove(v.begin(), v.end(), static_cast<uint32_t>(prog->get_node(pr.second).get_unique_id())), v.end());
         }
     };
+    // control pair: X and Z are both eligible, their classes differ, and X's class (read by Z) intersects Z's class at Z's position.
+    ASSERT_NE(aa.class_of(prog->get_node("X"), 0), aa.class_of(prog->get_node("Z"), 0)) << "precondition: control classes differ";
+    ASSERT_TRUE(has(*prog, "X", "Z")) << "precondition: the compile produced the control entry";
     erase("dq", "Z");
+    erase("X", "Z");
     ASSERT_FALSE(has(*prog, "dq", "Z"));
-    // control pair of eligible nodes whose classes overlap on the axis: reorder_scale's class (output, infinite) and Z's class
-    const bool control_present = has(*prog, "X", "dq") || has(*prog, "Z", "X");
-    (void)control_present;
+    ASSERT_FALSE(has(*prog, "X", "Z"));
     size_t added = 0;
     inorder_lifetime_memory_dependencies(lt, &added).run(*prog);
+    EXPECT_TRUE(has(*prog, "X", "Z")) << "the sweep must restore the entry of the eligible control pair (positive control)";
+    EXPECT_TRUE(has(*prog, "Z", "X"));
+    EXPECT_GT(added, 0u) << "the sweep added nothing: the control is vacuous";
     EXPECT_FALSE(has(*prog, "dq", "Z")) << "the sweep added an entry for a node that is not eligible (PO-4)";
     EXPECT_FALSE(has(*prog, "Z", "dq"));
 }
