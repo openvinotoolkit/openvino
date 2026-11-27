@@ -168,14 +168,14 @@ INSTANTIATE_TEST_SUITE_P(smoke_GroupedMatMul_f16_3d3d_static,
                                             ::testing::Values(expected_primitive("GroupedMatMul", "MatMul"))),
                          GroupedMatMulLayerTest::getTestCaseName);
 
-// The native 2Dx3D implementation (oneDNN grouped_gemm) supports only f16 activations, so with f32 inference
-// precision (set by core_configuration for f32 models) 2Dx3D GroupedMatMul is decomposed on every device.
+// The native 2Dx3D implementation (oneDNN grouped_gemm) also supports f32 activations (f32 inference precision is set by
+// core_configuration for f32 models).
 INSTANTIATE_TEST_SUITE_P(smoke_GroupedMatMul_f32_2d3d,
                          GroupedMatMulLayerTest,
                          ::testing::Combine(::testing::ValuesIn(shapes_2d_3d),
                                             ::testing::Values(ov::element::f32),
                                             ::testing::Values(ov::test::utils::DEVICE_GPU),
-                                            ::testing::Values(std::string("FullyConnected"))),
+                                            ::testing::Values(expected_2d3d_primitive("GroupedMatMul", "FullyConnected"))),
                          GroupedMatMulLayerTest::getTestCaseName);
 
 // 3Dx3D GroupedMatMul is lowered to a batched FullyConnected, which also supports f32, so it stays native.
@@ -263,12 +263,12 @@ INSTANTIATE_TEST_SUITE_P(smoke_GroupedMatMul_Compressed_f32_2d3d,
                                             ::testing::Values(true),
                                             ::testing::Values(-1, 128),
                                             ::testing::Values(ov::test::utils::DEVICE_GPU),
-                                            ::testing::Values(expected_primitive("FullyConnected", "FullyConnectedCompressed")),
+                                            ::testing::Values(expected_2d3d_primitive("GroupedMatMulCompressed", "FullyConnectedCompressed")),
                                             ::testing::Values(ov::AnyMap{})),
                          GroupedMatMulCompressedLayerTest_GPU::getTestCaseName);
 
 // With dynamic inference precision (also selected by ov::hint::ExecutionMode::ACCURACY) the activation type is kept
-// as is, so 2Dx3D GroupedMatMul is decomposed for f32 activations and stays native for f16 ones.
+// as is: f16 and f32 activations stay native, other types are decomposed.
 const ov::AnyMap dynamic_precision_config = {ov::hint::inference_precision(ov::element::dynamic)};
 
 INSTANTIATE_TEST_SUITE_P(smoke_GroupedMatMul_Compressed_DynamicPrecision_f32_2d3d,
@@ -283,7 +283,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_GroupedMatMul_Compressed_DynamicPrecision_f32_2d3
                                             ::testing::Values(true),
                                             ::testing::Values(128),
                                             ::testing::Values(ov::test::utils::DEVICE_GPU),
-                                            ::testing::Values(expected_primitive("FullyConnected", "FullyConnectedCompressed")),
+                                            ::testing::Values(expected_2d3d_primitive("GroupedMatMulCompressed", "FullyConnectedCompressed")),
                                             ::testing::Values(dynamic_precision_config)),
                          GroupedMatMulCompressedLayerTest_GPU::getTestCaseName);
 
@@ -300,7 +300,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_GroupedMatMul_Compressed_DynamicPrecision_f32_2d3
                                             ::testing::Values(true),
                                             ::testing::Values(-1),
                                             ::testing::Values(ov::test::utils::DEVICE_GPU),
-                                            ::testing::Values(std::string("FullyConnected")),
+                                            ::testing::Values(expected_2d3d_primitive("GroupedMatMulCompressed", "FullyConnected")),
                                             ::testing::Values(dynamic_precision_config)),
                          GroupedMatMulCompressedLayerTest_GPU::getTestCaseName);
 
