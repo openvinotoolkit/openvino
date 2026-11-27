@@ -12,7 +12,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <string>
 #include <unordered_map>
+#include <vector>
 
 namespace cldnn {
 
@@ -38,6 +40,9 @@ public:
     }
     // Not executable nodes (data, mutable_data without dependencies) and nodes of other programs return nullopt; so does an invalid axis.
     std::optional<uint32_t> position(const program_node& n) const;
+    // G1: element-wise comparison of an actual execution order (network::_exec_order as program_node pointers) with this axis. Returns an
+    // empty string when the order is exactly the axis order, otherwise a description of the first difference. Invalid axis: not applicable (empty).
+    std::string verify_order(const std::vector<const program_node*>& order) const;
     size_t size() const {
         return m_size;
     }

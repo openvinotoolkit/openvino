@@ -1376,3 +1376,77 @@ TEST(inorder_lifetime_gplus, E3_output_view_with_a_user_end_to_end) {
         std::cout << "[ G+ ] E3: the construction is CLEAN with the switch off (no P1C-V1 corruption reproduced here)" << std::endl;
     }
 }
+
+// ===================================================================================================================================
+// G1: all-build consistency check between network::_exec_order and the execution axis
+// ===================================================================================================================================
+namespace {
+program::ptr g1_program(engine& eng, bool lifetime) {
+    topology t;
+    t.add(input_layout("in", lay(16, 32)));
+    t.add(activation("A", input_info("in"), activation_func::relu));
+    t.add(activation("B", input_info("A"), activation_func::abs));
+    t.add(activation("O", input_info("B"), activation_func::relu));
+    run_opts o;
+    o.lifetime = lifetime;
+    o.optimize = false;
+    return program::build_program(eng, t, make_cfg(eng, o), false, false);
+}
+}  // namespace
+
+TEST(inorder_lifetime_gplus, G1_1_network_builds_when_exec_order_equals_axis) {
+    auto& eng = get_test_engine();
+    REQUIRE_OCL(eng);
+    auto prog = g1_program(eng, true);
+    ASSERT_TRUE(evaluate_inorder_lifetime_gate(*prog, exec_axis::build(*prog)).open);
+    std::shared_ptr<network> net;
+    ASSERT_NO_THROW(net = std::make_shared<network>(prog, 0));
+    net->set_input_data("in", filled(eng, lay(16, 32), 1.f));
+    ASSERT_NO_THROW(net->execute());
+}
+
+TEST(inorder_lifetime_gplus, G1_2_switch_off_never_checks) {
+    auto& eng = get_test_engine();
+    auto prog = g1_program(eng, false);
+    ASSERT_NO_THROW(network(prog, 0));
+}
+
+TEST(inorder_lifetime_gplus, G1_3_verify_order_detects_each_kind_of_mismatch) {
+    auto& eng = get_test_engine();
+    auto prog = g1_program(eng, true);
+    const auto axis = exec_axis::build(*prog);
+    if (!axis.valid()) {
+        GTEST_SKIP() << "axis not valid on this engine (queue forced to out_of_order); uncovered";
+    }
+    std::vector<const program_node*> order;
+    for (auto* n : prog->get_processing_order()) {
+        if (!n->is_type<data>()) {
+            order.push_back(n);
+        }
+    }
+    ASSERT_EQ(order.size(), axis.size());
+    EXPECT_TRUE(axis.verify_order(order).empty());
+    ASSERT_GE(order.size(), 3u);
+    auto swapped = order;
+    std::swap(swapped[1], swapped[2]);
+    EXPECT_FALSE(axis.verify_order(swapped).empty()) << "swapped neighbours not detected";
+    auto shorter = order;
+    shorter.pop_back();
+    EXPECT_FALSE(axis.verify_order(shorter).empty()) << "missing node not detected";
+    auto foreign = order;
+    foreign.back() = nullptr;
+    // a node that is not on the axis: use a node of another program
+    auto other = g1_program(eng, true);
+    foreign.back() = &other->get_node("O");
+    EXPECT_FALSE(axis.verify_order(foreign).empty()) << "foreign node not detected";
+    // the same check with a shifted injected axis (for_test): position mismatch
+    std::unordered_map<const program_node*, uint32_t> shifted;
+    uint32_t i = 1;
+    for (auto* n : order) {
+        shifted.emplace(n, i++);
+    }
+    const auto bad_axis = exec_axis::for_test(exec_axis::status::ok, shifted);
+    EXPECT_FALSE(bad_axis.verify_order(order).empty());
+    // invalid axis: not applicable
+    EXPECT_TRUE(exec_axis::for_test(exec_axis::status::not_in_order, {}).verify_order(order).empty());
+}

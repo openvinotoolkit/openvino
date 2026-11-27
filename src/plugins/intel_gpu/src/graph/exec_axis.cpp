@@ -49,4 +49,23 @@ std::optional<uint32_t> exec_axis::position(const program_node& n) const {
     return it->second;
 }
 
+std::string exec_axis::verify_order(const std::vector<const program_node*>& order) const {
+    if (m_status != status::ok) {
+        return {};
+    }
+    if (order.size() != m_size) {
+        return "size " + std::to_string(order.size()) + " != axis size " + std::to_string(m_size);
+    }
+    for (size_t i = 0; i < order.size(); ++i) {
+        auto it = m_pos.find(order[i]);
+        if (it == m_pos.end()) {
+            return "node '" + order[i]->id() + "' at exec position " + std::to_string(i) + " is not on the axis";
+        }
+        if (it->second != i) {
+            return "node '" + order[i]->id() + "' at exec position " + std::to_string(i) + " has axis position " + std::to_string(it->second);
+        }
+    }
+    return {};
+}
+
 }  // namespace cldnn

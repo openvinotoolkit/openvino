@@ -4,6 +4,8 @@
 
 #include "intel_gpu/graph/network.hpp"
 #include "alias_oracle.h"
+#include "class_lifetime.h"
+#include "exec_axis.h"
 
 #include <algorithm>
 #include <fstream>
@@ -1004,6 +1006,21 @@ void network::build_exec_order() {
         OPENVINO_ASSERT(res.ok(), "[GPU] F9: ", res.message);
     }
 #endif
+    // P2-a G1 (all builds): the G+ lifetimes were computed at compile time on exec_axis; they are only valid if the network executes exactly
+    // in that order. Cost with the switch off: one boolean test.
+    if (_program->get_config().get_enable_inorder_lifetime_restrictions()) {
+        const auto axis = exec_axis::build(*_program);
+        if (evaluate_inorder_lifetime_gate(*_program, axis).open) {
+            std::vector<const program_node*> order;
+            order.reserve(_exec_order.size());
+            for (const auto& inst : _exec_order) {
+                order.push_back(&inst->get_node());
+            }
+            const auto diff = axis.verify_order(order);
+            OPENVINO_ASSERT(diff.empty(), "[GPU] P2-a G1: network exec order differs from the execution axis used for in-order lifetime restrictions (", diff,
+                            "); disable enable_inorder_lifetime_restrictions or recompile the model");
+        }
+    }
 }
 
 bool network::contains_state(const std::string& variable_id) {
