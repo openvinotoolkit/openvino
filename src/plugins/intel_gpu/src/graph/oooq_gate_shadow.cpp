@@ -321,16 +321,24 @@ oooq_gate_shadow_report oooq_gate_shadow::compute(const program& p, const snapsh
             const auto& cl = lt.interval_of(*c);
             if (!cl.known) {
                 l.unknown = true;
-            } else if (c->root_node == &n && c->root.index == port) {
-                l.iv.push_back(to_pair(cl));   // the allocator of the class: its block holds every member
             } else {
-                // A non-root member that allocates (MAY envelope) only needs its own block from its own position until the last reader of
-                // its tensor and of everything downstream that aliases it; the upstream half of the class lives in the root's block.
-                const auto own = lt.member_interval(n, static_cast<uint16_t>(port));
-                if (own.known) {
-                    l.iv.push_back(to_pair(own));
-                } else {
+                // one engine decides: allocator_interval (allocator / root: class interval, MAY member: its own corrected member interval, fallbacks
+                // to the class interval). The shadow stays report-only.
+                const alias_member* mem = nullptr;
+                for (const auto& m : c->members) {
+                    if (m.node == &n && m.id.index == port) {
+                        mem = &m;
+                    }
+                }
+                if (mem == nullptr) {
                     l.unknown = true;
+                } else {
+                    const auto si = lt.allocator_interval(*c, *mem);
+                    if (si.src == sweep_interval_source::dropped_by_mutation) {
+                        l.unknown = true;
+                    } else {
+                        l.iv.push_back(to_pair(class_interval{si.birth, si.death, si.death_inf, true}));
+                    }
                 }
             }
             l.conservative = l.conservative || class_conservative(*c);

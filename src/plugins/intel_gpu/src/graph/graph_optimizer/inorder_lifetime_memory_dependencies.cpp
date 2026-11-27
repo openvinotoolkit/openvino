@@ -8,6 +8,7 @@
 // Classes, positions and readers come from alias_analysis / exec_axis through class_lifetimes; nothing here recomputes lifetimes.
 
 #include <algorithm>
+#include <array>
 #include <limits>
 #include <unordered_map>
 #include <vector>
@@ -84,27 +85,7 @@ void inorder_lifetime_memory_dependencies::run(program& p) {
         return a.pos < b.pos;
     });
 
-    struct cls {
-        const alias_class* k;
-        uint64_t birth;
-        uint64_t death;   // inclusive; UINT64_MAX for user visible outputs
-    };
-    std::vector<cls> eligible;
     constexpr uint64_t kInf = std::numeric_limits<uint64_t>::max();
-    for (const auto& k : aa->classes()) {
-        if (m_lt.class_ineligible_mask(k) != 0 || m_lt.pool_allocators(k).empty()) {
-            continue;
-        }
-        const auto& iv = m_lt.interval_of(k);
-        if (!iv.known) {
-            continue;
-        }
-        eligible.push_back({&k, iv.birth, (iv.death_inf && !mut.no_infinity) ? kInf : static_cast<uint64_t>(iv.death)});
-    }
-    std::sort(eligible.begin(), eligible.end(), [](const cls& a, const cls& b) {
-        return a.birth != b.birth ? a.birth < b.birth : a.k < b.k;
-    });
-
     size_t added = 0;
     // statistics only (the sweep does not use them): new directed entries between two nodes that
     //   (strict) can share a buffer, are not outputs, may use the pool and are not a non-skippable view, or
@@ -136,111 +117,78 @@ void inorder_lifetime_memory_dependencies::run(program& p) {
         }
     };
 
-    if (mut.may_members_use_member_interval) {
-        // experiment path: every pool allocator is swept with its own interval (root allocators: the class interval, may_allocate members: member_interval)
-        struct item {
-            const alias_class* k;
-            const program_node* node;
-            uint64_t birth, death;
-        };
-        std::vector<item> items;
-        for (const auto& c : eligible) {
-            for (const auto& m : c.k->members) {
-                if ((m.role != alias_role::allocator && m.role != alias_role::may_allocate_member) || !m.node->may_use_mempool() || !m_lt.eligible(*m.node)) {
-                    continue;
-                }
-                uint64_t b = c.birth, d = c.death;
-                if (m.role == alias_role::may_allocate_member && !(c.k->root_node == m.node && c.k->root.index == m.id.index)) {
-                    const auto mi = m_lt.member_interval(*m.node, m.id.index);
-                    if (!mi.known) {
-                        continue;
-                    }
-                    b = mi.birth;
-                    d = (mi.death_inf && !mut.no_infinity) ? kInf : static_cast<uint64_t>(mi.death);
-                }
-                items.push_back({c.k, m.node, b, d});
-            }
-        }
-        for (size_t i = 0; i < items.size(); ++i) {
-            for (size_t j = i + 1; j < items.size(); ++j) {
-                if (items[i].k != items[j].k && items[i].birth <= items[j].death && items[j].birth <= items[i].death) {
-                    link(items[i].node, items[j].node);
-                }
-            }
-        }
-        if (!mut.no_point_sweep) {
-            for (const auto& it : items) {
-                for (const auto& nd : nodes) {
-                    const program_node& n = *nd.node;
-                    if (nd.pos < it.birth || nd.pos > it.death || !n.may_use_mempool() || !m_lt.eligible(n)) {
-                        continue;
-                    }
-                    bool member = false;
-                    for (size_t port = 0; port < std::max<size_t>(1, n.get_outputs_count()); ++port) {
-                        member = member || aa->class_of(n, static_cast<int32_t>(port)) == it.k;
-                    }
-                    if (!member) {
-                        link(it.node, &n);
-                    }
-                }
-            }
-        }
-        if (m_added != nullptr) {
-            *m_added = added;
-        }
-        GPU_DEBUG_LOG << "[inorder_lifetime_memory_dependencies] experiment path (member intervals): added_beyond_g " << added << std::endl;
-        return;
-    }
-
-    // class x class: closed intervals that intersect (infinity = unbounded)
-    const auto usable_allocators = [&](const alias_class& k) {
-        std::vector<const program_node*> v;
-        for (const auto* x : m_lt.pool_allocators(k)) {
-            if (m_lt.eligible(*x)) {
-                v.push_back(x);
-            }
-        }
-        return v;
+    // Items: every pool allocator tensor (allocator or MAY member) of every eligible class, with the interval allocator_interval() assigns it.
+    // Allocators / roots use the class interval, MAY members their own member interval (P2-a.1); the node of an item is eligible (node level, PO-4).
+    struct item {
+        const alias_class* k;
+        const program_node* node;
+        uint64_t birth, death;   // closed; kInf for user visible outputs
     };
-    std::vector<const cls*> active;
-    for (const auto& c : eligible) {
-        active.erase(std::remove_if(active.begin(), active.end(),
-                                    [&](const cls* a) {
-                                        return a->death < c.birth;
-                                    }),
-                     active.end());
-        for (const auto* a : active) {
-            const auto xs = usable_allocators(*a->k);
-            const auto ys = usable_allocators(*c.k);
-            for (const auto* x : xs) {
-                for (const auto* y : ys) {
-                    link(x, y);
+    std::vector<item> items;
+    size_t eligible_classes = 0;
+    std::array<size_t, 7> per_source{};
+    for (const auto& k : aa->classes()) {
+        if (m_lt.class_ineligible_mask(k) != 0 || m_lt.pool_allocators(k).empty() || !m_lt.interval_of(k).known) {
+            continue;
+        }
+        ++eligible_classes;
+        for (const auto& m : k.members) {
+            if ((m.role != alias_role::allocator && m.role != alias_role::may_allocate_member) || !m.node->may_use_mempool() || !m_lt.eligible(*m.node)) {
+                continue;
+            }
+            const auto iv = m_lt.allocator_interval(k, m);
+            ++per_source[static_cast<size_t>(iv.src)];
+            if (iv.src == sweep_interval_source::dropped_by_mutation) {
+                continue;
+            }
+            items.push_back({&k, m.node, iv.birth, (iv.death_inf && !mut.no_infinity) ? kInf : static_cast<uint64_t>(iv.death)});
+        }
+    }
+    std::sort(items.begin(), items.end(), [](const item& a, const item& b) {
+        if (a.birth != b.birth) {
+            return a.birth < b.birth;
+        }
+        if (a.k != b.k) {
+            return a.k < b.k;
+        }
+        return a.node->get_unique_id() < b.node->get_unique_id();
+    });
+
+    // item x item: sweep line over closed intervals (infinity = unbounded); items of one class never restrict each other here (C1)
+    {
+        std::vector<const item*> active;
+        for (const auto& it : items) {
+            active.erase(std::remove_if(active.begin(), active.end(),
+                                        [&](const item* a) {
+                                            return a->death < it.birth;
+                                        }),
+                         active.end());
+            for (const auto* a : active) {
+                if (a->k != it.k) {
+                    link(a->node, it.node);
                 }
             }
+            active.push_back(&it);
         }
-        active.push_back(&c);
     }
 
-    // class x node point: a node outside the class that executes inside its interval (its internal buffers live at exactly that position)
+    // item x node point: a node outside the class that executes inside the item's interval (its internal buffers live at exactly that position)
     if (!mut.no_point_sweep) {
-        for (const auto& c : eligible) {
-            auto first = std::lower_bound(nodes.begin(), nodes.end(), c.birth, [](const positioned& a, uint64_t v) {
+        for (const auto& it : items) {
+            auto first = std::lower_bound(nodes.begin(), nodes.end(), it.birth, [](const positioned& a, uint64_t v) {
                 return static_cast<uint64_t>(a.pos) < v;
             });
-            for (auto it = first; it != nodes.end() && static_cast<uint64_t>(it->pos) <= c.death; ++it) {
-                const program_node& n = *it->node;
+            for (auto nd = first; nd != nodes.end() && static_cast<uint64_t>(nd->pos) <= it.death; ++nd) {
+                const program_node& n = *nd->node;
                 if (!n.may_use_mempool() || !m_lt.eligible(n)) {
                     continue;
                 }
                 bool member = false;
                 for (size_t port = 0; port < std::max<size_t>(1, n.get_outputs_count()); ++port) {
-                    member = member || aa->class_of(n, static_cast<int32_t>(port)) == c.k;
+                    member = member || aa->class_of(n, static_cast<int32_t>(port)) == it.k;
                 }
-                if (member) {
-                    continue;
-                }
-                for (const auto* x : usable_allocators(*c.k)) {
-                    link(x, &n);
+                if (!member) {
+                    link(it.node, &n);
                 }
             }
         }
@@ -249,8 +197,11 @@ void inorder_lifetime_memory_dependencies::run(program& p) {
     if (m_added != nullptr) {
         *m_added = added;
     }
-    GPU_DEBUG_LOG << "[inorder_lifetime_memory_dependencies] eligible classes " << eligible.size() << " of " << aa->classes().size()
+    GPU_DEBUG_LOG << "[inorder_lifetime_memory_dependencies] eligible classes " << eligible_classes << " of " << aa->classes().size() << ", items " << items.size()
                   << ", added_beyond_g " << added << " (between pool users, strict " << added_pool_strict << ", loose " << added_pool << ")" << std::endl;
+    GPU_DEBUG_LOG << "[inorder_lifetime_memory_dependencies] sweep_interval_source census: class_root=" << per_source[0] << " member_own=" << per_source[1]
+                  << " fb_user_output=" << per_source[2] << " fb_unknown=" << per_source[3] << " fb_not_contained=" << per_source[4] << " fb_mutation=" << per_source[5]
+                  << " dropped_by_mutation=" << per_source[6] << std::endl;
 }
 
 }  // namespace cldnn
