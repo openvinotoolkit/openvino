@@ -1569,9 +1569,13 @@ void HFACpuInferRequest::infer() {
     ++model->infer_count;
 }
 
-std::shared_ptr<ov::Model> build_hfa_runtime_model(size_t past_capacity = PAST_LEN, bool transposed_v = false) {
-    auto sdpa = transposed_v ? build_sdpa_model_transposed_v(QUERY_SIZE, past_capacity)
-                             : build_sdpa_model(QUERY_SIZE, past_capacity);
+// int8_kv: int8 past key (asymmetric) and value (pre-transposed), dequantized in front of the KV Concat
+std::shared_ptr<ov::Model> build_hfa_runtime_model(size_t past_capacity = PAST_LEN,
+                                                   bool transposed_v = false,
+                                                   bool int8_kv = false) {
+    auto sdpa = int8_kv        ? build_sdpa_model_int8_kv(true, false, true, QUERY_SIZE, past_capacity)
+                : transposed_v ? build_sdpa_model_transposed_v(QUERY_SIZE, past_capacity)
+                               : build_sdpa_model(QUERY_SIZE, past_capacity);
     auto attention = sdpa->get_results().back()->input_value(0);
     auto transpose =
         std::make_shared<ov::op::v1::Transpose>(attention,
@@ -1660,7 +1664,7 @@ protected:
         ov::ParameterVector parameters;
         ov::OutputVector outputs;
         for (size_t call = 0; call < (alternating_masks ? 3u : 2u); ++call) {
-            auto model = build_hfa_runtime_model(PAST_LEN, !fused);
+            auto model = build_hfa_runtime_model(PAST_LEN, !fused, m_int8_kv);
             if (call != 0) {
                 const auto suffix = "." + std::to_string(call);
                 for (const auto& node : model->get_ops()) {
@@ -1757,10 +1761,10 @@ protected:
             if (auto* hfa = ov::npuw::attn::get_compiled_hfa(desc.pipeline.context)) {
                 m_hfa = hfa;
                 if (short_tiles) {
-                    auto short_hfa =
-                        ov::npuw::function::HostFlashAttention::from(build_hfa_runtime_model(QUERY_SIZE / 2, !fused),
-                                                                     fused,
-                                                                     true);
+                    auto short_hfa = ov::npuw::function::HostFlashAttention::from(
+                        build_hfa_runtime_model(QUERY_SIZE / 2, !fused, m_int8_kv),
+                        fused,
+                        true);
                     OPENVINO_ASSERT(short_hfa.has_value());
                     hfa->_past_tile_size = short_hfa->_past_tile_size;
                     hfa->set_compiled_tile_model(compile_cpu(short_hfa->_tile_model));
@@ -1795,8 +1799,14 @@ protected:
                 .create_infer_request();
         for (const auto& port : compiled->inputs()) {
             ov::Tensor tensor(port.get_element_type(), port.get_shape());
-            auto* data = tensor.data<float>();
             const auto name = port.get_any_name();
+            if (name.find("DynamicQuantize") != std::string::npos || port.get_element_type() == ov::element::i8) {
+                fill_int8_kv_input(tensor, name, history);
+                request->set_tensor(port, ov::get_tensor_impl(tensor));
+                reference.set_tensor(name, tensor);
+                continue;
+            }
+            auto* data = tensor.data<float>();
             const size_t call = alternating_masks ? (name.back() == '2' ? 2 : name.back() == '1' ? 1 : 0) : 0;
             for (size_t i = 0; i < tensor.get_size(); ++i) {
                 data[i] = static_cast<float>(1 + i % 7 + 3 * call) / 32.0f;
@@ -1840,6 +1850,35 @@ protected:
         }
     }
 
+    // int8 KV inputs: the int8 past key / value, their scales [.., seq, 1] / [.., 1, seq] and the key zero
+    // points. The slots past the history get values far off the others, so reading them shows in the result.
+    void fill_int8_kv_input(ov::Tensor& tensor, const std::string& name, int64_t history) {
+        const auto slot_of = [&](size_t i) {
+            const bool seq_last =
+                name.find("DynamicQuantize") != std::string::npos || name.find(".value") != std::string::npos;
+            return (seq_last ? i : i / HEAD_DIM) % PAST_LEN;
+        };
+        if (tensor.get_element_type() == ov::element::f32) {  // scale
+            auto* data = tensor.data<float>();
+            for (size_t i = 0; i < tensor.get_size(); ++i) {
+                data[i] = static_cast<float>(1 + i % 5) / 64.0f;
+            }
+            return;
+        }
+        ASSERT_EQ(tensor.get_element_type(), ov::element::i8) << name;
+        auto* data = tensor.data<int8_t>();
+        const bool zero_point = name.find("/zp") != std::string::npos;
+        for (size_t i = 0; i < tensor.get_size(); ++i) {
+            if (zero_point) {
+                data[i] = static_cast<int8_t>(static_cast<int>(i % 3) - 1);
+            } else if (static_cast<int64_t>(slot_of(i)) >= history) {
+                data[i] = 127;
+            } else {
+                data[i] = static_cast<int8_t>(static_cast<int>(i % 13) - 6);
+            }
+        }
+    }
+
     size_t count(const ov::SoPtr<ov::ICompiledModel>& model) {
         return model ? std::static_pointer_cast<HFACpuCompiledModel>(model._ptr)->infer_count.load() : 0;
     }
@@ -1851,6 +1890,7 @@ protected:
     std::shared_ptr<ov::Model> m_reference_model;
     std::filesystem::path m_plan;
     ov::npuw::compiled::HostFlashAttention* m_hfa = nullptr;
+    bool m_int8_kv = false;
 };
 
 TEST_F(HostFlashAttentionRuntimeTest, FusedPartialHistory) {
@@ -1940,6 +1980,62 @@ TEST_F(HostFlashAttentionRuntimeTest, MaskedTileExportImport) {
     ASSERT_NE(m_hfa, nullptr);
     ASSERT_TRUE(m_hfa->_compiled_masked_tile_model);
     check(imported, QUERY_SIZE + 3);
+}
+
+// int8 KV cache: the masked tile takes the dequantization inputs one index after the regular tile (behind its
+// mask). Both must read the right scale / zero point tiles to match the CPU reference.
+TEST_F(HostFlashAttentionRuntimeTest, FusedInt8KVPartialHistoryUsesMaskedTile) {
+    m_int8_kv = true;
+    auto compiled = compile(true);
+    ASSERT_TRUE(m_hfa->_compiled_masked_tile_model);
+    ASSERT_NE(m_hfa->_sdpa_attention_info._tile_input_indices.k_scale,
+              ov::npuw::compiled::HostFlashAttentionInfo::kNoInput);
+    check(compiled, QUERY_SIZE + 3);
+    EXPECT_GT(count(m_hfa->_compiled_masked_tile_model), 0u);
+    EXPECT_EQ(count(m_hfa->_compiled_tile_model), count(m_hfa->_compiled_final_tile_model));
+    EXPECT_EQ(count(m_hfa->_compiled_masked_tile_model), count(m_hfa->_compiled_final_tile_model));
+}
+
+TEST_F(HostFlashAttentionRuntimeTest, FusedInt8KVShortTilesSkipsUpperTile) {
+    m_int8_kv = true;
+    auto compiled = compile(true, true);
+    check(compiled, 3);
+    EXPECT_EQ(count(m_hfa->_compiled_tile_model), 0u);
+    EXPECT_EQ(count(m_hfa->_compiled_masked_tile_model), count(m_hfa->_compiled_final_tile_model));
+}
+
+TEST_F(HostFlashAttentionRuntimeTest, FusedInt8KVShortTilesPartialHistory) {
+    m_int8_kv = true;
+    auto compiled = compile(true, true);
+    check(compiled, QUERY_SIZE / 2 + 3);
+    EXPECT_EQ(count(m_hfa->_compiled_tile_model), count(m_hfa->_compiled_final_tile_model));
+    EXPECT_EQ(count(m_hfa->_compiled_masked_tile_model), count(m_hfa->_compiled_final_tile_model));
+}
+
+TEST_F(HostFlashAttentionRuntimeTest, FusedInt8KVAlignedHistoryDoesNotUseMaskedTile) {
+    m_int8_kv = true;
+    auto compiled = compile(true);
+    check(compiled, PAST_LEN);
+    EXPECT_EQ(count(m_hfa->_compiled_tile_model), (PAST_LEN / QUERY_SIZE) * count(m_hfa->_compiled_final_tile_model));
+    EXPECT_EQ(count(m_hfa->_compiled_masked_tile_model), 0u);
+}
+
+TEST_F(HostFlashAttentionRuntimeTest, FusedInt8KVMaskedTileExportImport) {
+    m_int8_kv = true;
+    auto compiled = compile(true);
+    std::stringstream stream;
+    ASSERT_NO_THROW(compiled->export_model(stream));
+    auto imported = ov::npuw::CompiledModel::import_model(stream, m_plugin, {});
+    m_hfa = nullptr;
+    for (auto& desc : imported->m_compiled_submodels) {
+        if (auto* hfa = ov::npuw::attn::get_compiled_hfa(desc.pipeline.context)) {
+            m_hfa = hfa;
+        }
+    }
+    ASSERT_NE(m_hfa, nullptr);
+    ASSERT_TRUE(m_hfa->_compiled_masked_tile_model);
+    check(imported, QUERY_SIZE + 3);
+    EXPECT_GT(count(m_hfa->_compiled_masked_tile_model), 0u);
 }
 
 }  // namespace
