@@ -130,6 +130,20 @@ const std::vector<MoeTestShapeParams> moe_params_parallel_requests = {
     },
 };
 
+// Decode with several users on one model: each user gives one row (shape [users, 1, hidden]), so a 128-expert
+// top-8 model gives most experts no row or one to three rows. The AMX bf16 expert-parallel path then runs many
+// small tasks of different heights in one step, which the long-sequence cases above do not produce. The user
+// count changes between inferences and includes one user (the single-row GEMV path) between two batched steps.
+// Run with small-range inputs.
+const std::vector<MoeTestShapeParams> moe_params_multi_user_decode = {
+    {
+        {{-1, -1, 64}, {{2, 1, 64}, {8, 1, 64}, {17, 1, 64}, {1, 1, 64}, {32, 1, 64}, {64, 1, 64}}},  // data_shape
+        8,                                                                                            // topk
+        128,                                                                                          // number_of_experts
+        64                                                                                            // intermediate_size
+    },
+};
+
 std::vector<ov::AnyMap> generate_additional_config() {
     std::vector<ov::AnyMap> additional_config = {{{ov::hint::inference_precision.name(), ov::element::f32}}};
     if (ov::with_cpu_x86_bfloat16()) {
@@ -216,6 +230,14 @@ INSTANTIATE_TEST_SUITE_P(smoke_MoESubgraph_expert_task_edges,
 INSTANTIATE_TEST_SUITE_P(smoke_MoESubgraph_expert_parallel_reshape,
                          MoESubgraphSmallInputsTest,
                          ::testing::Combine(::testing::ValuesIn(moe_params_expert_parallel_reshape),
+                                            ::testing::ValuesIn(moe_types),
+                                            ::testing::Values(MoEActivationType::SWISH),
+                                            ::testing::ValuesIn(generate_additional_config())),
+                         MoESubgraphSmallInputsTest::getTestCaseName);
+
+INSTANTIATE_TEST_SUITE_P(smoke_MoESubgraph_multi_user_decode,
+                         MoESubgraphSmallInputsTest,
+                         ::testing::Combine(::testing::ValuesIn(moe_params_multi_user_decode),
                                             ::testing::ValuesIn(moe_types),
                                             ::testing::Values(MoEActivationType::SWISH),
                                             ::testing::ValuesIn(generate_additional_config())),
