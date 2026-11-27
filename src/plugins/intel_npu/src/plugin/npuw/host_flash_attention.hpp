@@ -22,6 +22,13 @@ constexpr const char* NPUW_HFA_HOST_MASK_RT_KEY = "npuw_hfa_host_mask";
 constexpr const char* NPUW_HFA_HOST_MASK_WINDOW_RT_KEY = "npuw_hfa_host_mask_window";
 enum class HFAHostMaskKind : uint8_t { Causal };
 
+// Accept F1 indexed causal, F2 indexed causal with window bounds, F3 padded indexed causal,
+// F4a/F4b triangle plus padding (F4b has a redundant lower bound), and F5 additive triangle plus padding.
+// Shapes must be static. The attention_mask row must be binary.
+// Past [0,h) must be contiguous and fully visible. Zeros in the stored row are not honoured.
+// F2 requires h+Q<=W and max(position_ids)<W at runtime. Unknown forms reject.
+// The replacement row -> Reshape -> Convert is valid only after SDPA conversion to HFA.
+// Host fill writes -65504 for hidden columns.
 bool replace_hfa_host_mask(const std::shared_ptr<ov::Model>& model, bool enabled, bool optimize_v_tensors = true);
 bool has_hfa_host_mask(const std::shared_ptr<ov::Model>& model);
 
@@ -588,16 +595,26 @@ public:
 class PositionIDs final : public Selector {
     std::size_t _position_ids_idx = 0u;
     int64_t _current_length = 0;
+    int64_t _max_position = 0;
+    bool _track_max_position = false;
     std::size_t _original_query_length = 0u;  // original query length before PropagateSliceUp
 
     std::reference_wrapper<const ov::ISyncInferRequest> _rq;
 
-    PositionIDs(std::size_t param_idx, std::size_t original_query_length, const ov::ISyncInferRequest& rq);
+    PositionIDs(std::size_t param_idx,
+                std::size_t original_query_length,
+                const ov::ISyncInferRequest& rq,
+                bool track_max_position);
     void prepare(int64_t past_len) override;
     int64_t context_length() const override;
 
 public:
-    static Selector::Ptr find(std::size_t original_query_length, const ov::ISyncInferRequest& rq);
+    static Selector::Ptr find(std::size_t original_query_length,
+                              const ov::ISyncInferRequest& rq,
+                              bool track_max_position = false);
+    int64_t max_position() const {
+        return _max_position;
+    }
 };
 
 // Define execution selection based on the history size alone. For a plain compiled model with no

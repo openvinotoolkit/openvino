@@ -1698,15 +1698,17 @@ std::pair<size_t, size_t> host_visible_columns(const HostMaskTileKey& key, size_
     return {key.begin, key.final ? std::max(key.begin, std::min(key.end, position + 1)) : key.end};
 }
 
+constexpr float host_mask_hidden_value = -65504.0f;
+
 template <typename T>
 void fill_host_mask_tile_typed(const HostMaskTileKey& key, T* data, const HostMaskTileKey* previous) {
     for (size_t r = 0; r < key.rows; ++r) {
         const auto visible = host_visible_columns(key, r);
         auto* row = data + r * key.columns;
         if (!previous) {
-            std::fill(row, row + visible.first, std::numeric_limits<T>::lowest());
+            std::fill(row, row + visible.first, T(host_mask_hidden_value));
             std::fill(row + visible.first, row + visible.second, T(0));
-            std::fill(row + visible.second, row + key.columns, std::numeric_limits<T>::lowest());
+            std::fill(row + visible.second, row + key.columns, T(host_mask_hidden_value));
             continue;
         }
         const auto old_visible = host_visible_columns(*previous, r);
@@ -1714,7 +1716,7 @@ void fill_host_mask_tile_typed(const HostMaskTileKey& key, T* data, const HostMa
             std::fill(row + range.first, row + std::clamp(other.first, range.first, range.second), value);
             std::fill(row + std::clamp(other.second, range.first, range.second), row + range.second, value);
         };
-        fill_difference(old_visible, visible, std::numeric_limits<T>::lowest());
+        fill_difference(old_visible, visible, T(host_mask_hidden_value));
         fill_difference(visible, old_visible, T(0));
     }
 }
@@ -1806,8 +1808,12 @@ ov::SoPtr<ov::ITensor> HFARuntimeContext::get_host_mask_tile(const HostMaskTileK
 }
 
 // PositionIDs constructor
-PositionIDs::PositionIDs(std::size_t param_idx, std::size_t original_query_length, const ov::ISyncInferRequest& rq)
+PositionIDs::PositionIDs(std::size_t param_idx,
+                         std::size_t original_query_length,
+                         const ov::ISyncInferRequest& rq,
+                         bool track_max_position)
     : _position_ids_idx(param_idx),
+      _track_max_position(track_max_position),
       _original_query_length(original_query_length),
       _rq(rq) {
     // Use original_query_length to determine PREFILL vs GENERATE
@@ -1815,12 +1821,14 @@ PositionIDs::PositionIDs(std::size_t param_idx, std::size_t original_query_lengt
     _case = _original_query_length == 1 ? Case::GENERATE : Case::PREFILL;
 }
 
-Selector::Ptr PositionIDs::find(std::size_t original_query_length, const ov::ISyncInferRequest& rq) {
+Selector::Ptr PositionIDs::find(std::size_t original_query_length,
+                                const ov::ISyncInferRequest& rq,
+                                bool track_max_position) {
     const auto& inputs = rq.get_inputs();
     auto pos_ids_iter = std::find_if(inputs.begin(), inputs.end(), ov::npuw::util::is_supported_position_ids_input);
     if (pos_ids_iter != inputs.end()) {
         const auto param_idx = std::distance(inputs.begin(), pos_ids_iter);
-        return Selector::Ptr{new PositionIDs(param_idx, original_query_length, rq)};
+        return Selector::Ptr{new PositionIDs(param_idx, original_query_length, rq, track_max_position)};
     }
     return Selector::Ptr{};
 }
@@ -1833,6 +1841,9 @@ void PositionIDs::prepare(int64_t past_len) {
 
     // Same logic as regular attention PositionIDs
     auto* pos_data_ptr = in_tensor->data<int64_t>();
+    if (_track_max_position) {
+        _max_position = *std::max_element(pos_data_ptr, pos_data_ptr + in_tensor->get_size());
+    }
     for (int64_t idx = static_cast<int64_t>(in_dims.back()) - 1; idx >= 0; idx--) {
         if (pos_data_ptr[idx] > 0) {
             // Initialize fields

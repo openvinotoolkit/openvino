@@ -11,9 +11,9 @@
 #include <tuple>
 #include <vector>
 
+#include "../host_flash_attention.hpp"
 #include "../logging.hpp"
 #include "openvino/core/graph_util.hpp"
-#include "openvino/core/rt_info.hpp"
 #include "openvino/core/validation_util.hpp"
 #include "openvino/op/ops.hpp"
 #include "openvino/op/util/op_types.hpp"
@@ -579,7 +579,16 @@ public:
                 }
 
                 auto new_sdpa = sdpa_node->clone_with_new_inputs(new_inputs);
-                ov::copy_runtime_info(sdpa_node, new_sdpa);
+                const auto& original_rt_info = sdpa_node->get_rt_info();
+                if (original_rt_info.count(ov::npuw::NPUW_HFA_HOST_MASK_RT_KEY)) {
+                    for (const auto* key :
+                         {ov::npuw::NPUW_HFA_HOST_MASK_RT_KEY, ov::npuw::NPUW_HFA_HOST_MASK_WINDOW_RT_KEY}) {
+                        const auto it = original_rt_info.find(key);
+                        if (it != original_rt_info.end()) {
+                            new_sdpa->get_rt_info()[key] = it->second;
+                        }
+                    }
+                }
                 new_sdpa->set_friendly_name(sdpa_node->get_friendly_name());
                 new_sdpa->validate_and_infer_types();
 

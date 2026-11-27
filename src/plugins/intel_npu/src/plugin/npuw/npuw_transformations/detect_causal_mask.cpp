@@ -127,6 +127,25 @@ bool is_boolean_combine_op(const std::shared_ptr<ov::Node>& node) {
            ov::is_type<ov::op::v1::LogicalAnd>(node);
 }
 
+// True when `node` is (or transitively nests, through boolean-combine ops) a
+// sliding-window bound check (a Greater comparison). Used to tell apart a
+// boolean-combine consumer that's a genuine SWA anchor -- owned by the SWA
+// matchers below -- from one that's just ANDing/ORing the causal comparison
+// with something unrelated (a `new_ones` identity constant, the padding
+// attention_mask, ...), which is still a plain causal mask in disguise. Real
+// exports commonly wrap even a "pure causal, no window" layer's mask in such an
+// identity/padding combine (see e.g. Gemma's non-sliding layers), so this needs
+// to be decided per boolean-combine node, not per matched causal comparison.
+bool contains_window_check(const std::shared_ptr<ov::Node>& node) {
+    if (ov::is_type<ov::op::v1::Greater>(node))
+        return true;
+    if (is_boolean_combine_op(node)) {
+        return contains_window_check(node->get_input_node_shared_ptr(0)) ||
+               contains_window_check(node->get_input_node_shared_ptr(1));
+    }
+    return false;
+}
+
 // True when `node` is (or, through single-input passthrough ops like Unsqueeze/
 // Reshape/Convert/Broadcast, transitively wraps) a Gemma-4-12B-style decomposed
 // sliding-window bound check: GreaterEqual(Subtract(...), window_const). Plays
@@ -232,21 +251,20 @@ void annotate_causal_mask_impl(
 // merging the mask with a triu sliding-window mask (see merges_triu_window_mask
 // above) is SWA-owned as well.
 void annotate_causal_mask(const ov::Output<ov::Node>& mask_output) {
-    annotate_causal_mask_impl(
-        mask_output,
-        [](const std::shared_ptr<ov::Node>& consumer, const ov::Output<ov::Node>& output) {
-            if (merges_triu_window_mask(consumer, output))
-                return true;
-            if (!is_boolean_combine_op(consumer))
-                return false;
-            for (size_t i = 0; i < consumer->get_input_size(); ++i) {
-                if (consumer->input_value(i) != output &&
-                    ov::npuw::contains_window_check(consumer->input_value(i).get_node_shared_ptr())) {
-                    return true;
-                }
-            }
-            return false;
-        });
+    annotate_causal_mask_impl(mask_output,
+                              [](const std::shared_ptr<ov::Node>& consumer, const ov::Output<ov::Node>& output) {
+                                  if (merges_triu_window_mask(consumer, output))
+                                      return true;
+                                  if (!is_boolean_combine_op(consumer))
+                                      return false;
+                                  for (size_t i = 0; i < consumer->get_input_size(); ++i) {
+                                      if (consumer->input_value(i) != output &&
+                                          contains_window_check(consumer->input_value(i).get_node_shared_ptr())) {
+                                          return true;
+                                      }
+                                  }
+                                  return false;
+                              });
 }
 
 // Forward-propagates a Causal annotation from a matched Gemma-4-12B-style triu
@@ -552,25 +570,6 @@ public:
 }  // namespace
 
 namespace ov::npuw {
-
-// True when `node` is (or transitively nests, through boolean-combine ops) a
-// sliding-window bound check (a Greater comparison). Used to tell apart a
-// boolean-combine consumer that's a genuine SWA anchor -- owned by the SWA
-// matchers above -- from one that's just ANDing/ORing the causal comparison
-// with something unrelated (a `new_ones` identity constant, the padding
-// attention_mask, ...), which is still a plain causal mask in disguise. Real
-// exports commonly wrap even a "pure causal, no window" layer's mask in such an
-// identity/padding combine (see e.g. Gemma's non-sliding layers), so this needs
-// to be decided per boolean-combine node, not per matched causal comparison.
-bool contains_window_check(const std::shared_ptr<ov::Node>& node) {
-    if (ov::is_type<ov::op::v1::Greater>(node))
-        return true;
-    if (is_boolean_combine_op(node)) {
-        return contains_window_check(node->get_input_node_shared_ptr(0)) ||
-               contains_window_check(node->get_input_node_shared_ptr(1));
-    }
-    return false;
-}
 
 bool DetectAttentionMask::run_on_model(const std::shared_ptr<ov::Model>& model) {
     // Matchers below annotate individual SDPA nodes as they recognize Causal or

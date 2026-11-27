@@ -190,7 +190,10 @@ void ensure_hfa_selector(ov::npuw::v1::subgraphs::InferContext& ctx, RuntimeStat
 
     auto& request = get_request(ctx);
     const size_t original_query_length = hfa->_sdpa_attention_info._query_size;
-    state.hfa_selector = runtime::host_flash_attention::PositionIDs::find(original_query_length, request);
+    state.hfa_selector =
+        runtime::host_flash_attention::PositionIDs::find(original_query_length,
+                                                         request,
+                                                         hfa->_host_mask && hfa->_host_mask_window > 0);
     if (!state.hfa_selector) {
         // No position_ids: the host must report the history through the npuw_history_size state
         // before every prefill chunk, starting with the first one.
@@ -1261,6 +1264,18 @@ ov::npuw::v1::subgraphs::RuntimeBehaviorFactory make_runtime_factory() {
                                                 history,
                                                 " plus query Q=",
                                                 present_tile_size,
+                                                "; disable the option with NPUW_ATTN_HFA_HOST_MASK=NO");
+                                const auto positions =
+                                    std::dynamic_pointer_cast<runtime::host_flash_attention::PositionIDs>(
+                                        state.hfa_selector);
+                                OPENVINO_ASSERT(positions,
+                                                "NPUW_ATTN_HFA_HOST_MASK: F2 requires a PositionIDs selector; "
+                                                "disable the option with NPUW_ATTN_HFA_HOST_MASK=NO");
+                                OPENVINO_ASSERT(positions->max_position() < hfa_desc->_host_mask_window,
+                                                "NPUW_ATTN_HFA_HOST_MASK: F2 window W=",
+                                                hfa_desc->_host_mask_window,
+                                                " must exceed max(position_ids)=",
+                                                positions->max_position(),
                                                 "; disable the option with NPUW_ATTN_HFA_HOST_MASK=NO");
                             }
                         }

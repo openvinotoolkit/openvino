@@ -6,6 +6,7 @@
 
 #include <gtest/gtest.h>
 
+#include "host_flash_attention.hpp"
 #include "npuw_transformations/detect_causal_mask.hpp"
 #include "openvino/op/ops.hpp"
 
@@ -1191,7 +1192,7 @@ TEST(PropagateSliceTest, PropagateSliceThroughSDPA) {
     EXPECT_TRUE(is_type<v0::Parameter>(sdpa_node->input_value(2).get_node_shared_ptr()));
 }
 
-TEST(PropagateSliceTest, PropagateSliceThroughSDPA_PreservesDetectedMask) {
+TEST(PropagateSliceTest, PropagateSliceThroughSDPA_HostMaskOffDropsDetectedMask) {
     for (int64_t window : {-1, 4}) {
         SCOPED_TRACE(window);
         auto q = std::make_shared<v0::Parameter>(element::f32, Shape{1, 2, 8, 4});
@@ -1218,6 +1219,7 @@ TEST(PropagateSliceTest, PropagateSliceThroughSDPA_PreservesDetectedMask) {
         auto model = std::make_shared<Model>(ResultVector{result}, ParameterVector{q, k, v});
         npuw::DetectAttentionMask().run_on_model(model);
         ASSERT_EQ(sdpa->get_rt_info().at(npuw::NPUW_SDPA_MASK_RT_KEY).as<int64_t>(), window);
+        ASSERT_EQ(sdpa->get_rt_info().count(npuw::NPUW_HFA_HOST_MASK_RT_KEY), 0u);
 
         apply_propagate_slice_up(model);
 
@@ -1230,9 +1232,44 @@ TEST(PropagateSliceTest, PropagateSliceThroughSDPA_PreservesDetectedMask) {
         EXPECT_EQ(sliced->input_value(2), v->output(0));
         EXPECT_EQ(sliced->get_input_shape(3), (Shape{1, 1, 1, 24}));
         EXPECT_EQ(npuw::find_propagated_original_query_length(sliced), std::optional<size_t>{8});
-        const auto annotation = sliced->get_rt_info().find(npuw::NPUW_SDPA_MASK_RT_KEY);
-        ASSERT_NE(annotation, sliced->get_rt_info().end());
-        EXPECT_EQ(annotation->second.as<int64_t>(), window);
+        EXPECT_EQ(sliced->get_rt_info().count(npuw::NPUW_SDPA_MASK_RT_KEY), 0u);
+        EXPECT_EQ(sliced->get_rt_info().count(npuw::NPUW_HFA_HOST_MASK_RT_KEY), 0u);
+        EXPECT_EQ(sliced->get_rt_info().count(npuw::NPUW_HFA_HOST_MASK_WINDOW_RT_KEY), 0u);
+    }
+}
+
+TEST(PropagateSliceTest, PropagateSliceThroughSDPA_PreservesOnlyHostMaskKeys) {
+    for (int64_t window : {0, 25}) {
+        SCOPED_TRACE(window);
+        auto q = std::make_shared<v0::Parameter>(element::f32, Shape{1, 2, 8, 4});
+        auto k = std::make_shared<v0::Parameter>(element::f32, Shape{1, 2, 24, 4});
+        auto v = std::make_shared<v0::Parameter>(element::f32, Shape{1, 2, 24, 4});
+        auto row = std::make_shared<v0::Parameter>(element::i64, Shape{1, 24});
+        auto mask = std::make_shared<v0::Convert>(
+            std::make_shared<v1::Reshape>(row, v0::Constant::create(element::i64, Shape{4}, {1, 1, 1, 24}), false),
+            element::f32);
+        auto sdpa = std::make_shared<v13::ScaledDotProductAttention>(q, k, v, mask, false);
+        sdpa->get_rt_info()[npuw::NPUW_SDPA_MASK_RT_KEY] = window ? window : npuw::NPUW_SDPA_MASK_CAUSAL;
+        sdpa->get_rt_info()[npuw::NPUW_HFA_HOST_MASK_RT_KEY] = true;
+        sdpa->get_rt_info()[npuw::NPUW_HFA_HOST_MASK_WINDOW_RT_KEY] = window;
+        sdpa->get_rt_info()["unrelated_key"] = int64_t{42};
+        auto result = std::make_shared<v0::Result>(make_slice(sdpa, 2, 7, 8));
+        auto model = std::make_shared<Model>(ResultVector{result}, ParameterVector{q, k, v, row});
+
+        apply_propagate_slice_up(model);
+
+        auto sliced = as_type_ptr<v13::ScaledDotProductAttention>(result->get_input_node_shared_ptr(0));
+        ASSERT_NE(sliced, nullptr);
+        EXPECT_NE(sliced, sdpa);
+        const auto& info = sliced->get_rt_info();
+        ASSERT_EQ(info.count(npuw::NPUW_HFA_HOST_MASK_RT_KEY), 1u);
+        EXPECT_TRUE(info.at(npuw::NPUW_HFA_HOST_MASK_RT_KEY).as<bool>());
+        ASSERT_EQ(info.count(npuw::NPUW_HFA_HOST_MASK_WINDOW_RT_KEY), 1u);
+        EXPECT_EQ(info.at(npuw::NPUW_HFA_HOST_MASK_WINDOW_RT_KEY).as<int64_t>(), window);
+        EXPECT_EQ(info.count(npuw::NPUW_SDPA_MASK_RT_KEY), 0u);
+        EXPECT_EQ(info.count("unrelated_key"), 0u);
+        EXPECT_EQ(sliced->input_value(3), mask->output(0));
+        EXPECT_EQ(npuw::find_propagated_original_query_length(sliced), std::optional<size_t>{8});
     }
 }
 
