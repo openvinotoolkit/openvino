@@ -147,6 +147,10 @@ struct loop_impl : typed_primitive_impl<loop> {
         auto num_iterations = instance.get_num_iterations();
         GPU_DEBUG_LOG << "num_iterations : " << num_iterations << std::endl;
 
+        // Outer scalars (trip_count etc.) are read through host-visible memory: a usm_host lock does not synchronize,
+        // so wait for the dependencies' completion before reading any of them.
+        stream.wait_for_events(events);
+
         // read trip_count from outer network
         int64_t trip_count = -1;
         if (!instance.get_trip_count_id().empty()) {

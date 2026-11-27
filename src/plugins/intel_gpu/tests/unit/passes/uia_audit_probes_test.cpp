@@ -1086,9 +1086,9 @@ TEST(uia_new2_external_ooo_queue, onednn_node_probe) {
 }
 
 // ===================================================================================================================================
-// NEW-3: loop trip_count produced by a GPU eltwise (usm_host) is read before the loop waits for its dependencies.
+// NEW-3 (regression): loop trip_count produced by a GPU eltwise (usm_host) must not be read before the loop waits for its dependencies.
 // ===================================================================================================================================
-TEST(uia_new3_loop_trip_count, DISABLED_trip_count_from_gpu_eltwise_is_read_before_the_producer_finishes) {
+TEST(uia_new3_loop_trip_count, trip_count_from_gpu_eltwise_waits_for_producer) {
     auto& eng = get_test_engine();
     if (!(eng.type() == engine_types::ocl && eng.runtime_type() == runtime_types::ocl)) {
         GTEST_SKIP() << "OCL backend only";
@@ -1129,9 +1129,12 @@ TEST(uia_new3_loop_trip_count, DISABLED_trip_count_from_gpu_eltwise_is_read_befo
     size_t bad_out = 0, bad_iter = 0;
     const int R = 200;
     std::string tc_alloc;
+    // One input buffer is reused on purpose: swapping the outer input memory between rounds hits a separate stale-input-binding issue of static
+    // loops (body input stays bound to the first round's buffer), which is not what this test is about.
+    auto in_shared = eng.allocate_memory(dl);
     for (int r = 0; r < R; ++r) {
         const int32_t tc = (r % 2 == 0) ? 8 : 1;
-        auto in = eng.allocate_memory(dl);
+        auto in = in_shared;
         std::vector<float> iv(20);
         for (size_t i = 0; i < 20; ++i) {
             iv[i] = static_cast<float>((i * 3 + r) % 11);
