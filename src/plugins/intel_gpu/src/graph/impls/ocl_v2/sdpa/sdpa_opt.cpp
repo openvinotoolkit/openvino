@@ -307,22 +307,17 @@ public:
             }
             OPENVINO_ASSERT(!is_indirect, "[GPU] SDPA with per-channel compressed KV has no beam-table reader");
         }
-        // A transposed V likewise (validate_impl() admits it where sdpa_ocl serves it): the opt stages read V's head dim as
-        // contiguous, but for the single-token stage on xe_hpg (V_TRANSPOSED_READ), which the ctor leaves its one-query steps
-        // to where it takes the head; those go on to the opt single-token path below.
+        // A transposed V: sdpa_ocl reads it where it serves the op. Without an sdpa_ocl stage the opt kernels read it as a
+        // strided V (V_HEAD_STRIDED), but for the single-token stage on xe_hpg (V_TRANSPOSED_READ, no beam table), which the
+        // ctor leaves its one-query steps to where it takes the head; those go on to the opt single-token path below.
         if (SDPABase::has_transposed_v(new_params)) {
             const bool opt_decode = !multi_token_rows && !has_stage(ocl_single_token) && SDPABase::opt_single_token_reads_transposed_v(new_params) &&
                                     !unaligned_kv_head(new_params);
-            if (!opt_decode) {
-                OPENVINO_ASSERT(!is_indirect && has_stage(multi_token_rows ? ocl_multi_tokens : ocl_single_token),
-                                "[GPU] SDPA with a transposed V needs the sdpa_ocl ",
-                                multi_token_rows ? "multi-token" : "single-token",
-                                " stage (indirect = ",
-                                is_indirect,
-                                ")");
-                return execute_stage(events, instance, multi_token_rows ? ocl_multi_tokens : ocl_single_token);
+            auto& ocl_stage = multi_token_rows ? ocl_multi_tokens : ocl_single_token;
+            if (!opt_decode && !is_indirect && has_stage(ocl_stage)) {
+                return execute_stage(events, instance, ocl_stage);
             }
-            OPENVINO_ASSERT(!is_indirect, "[GPU] SDPA with a transposed V has no beam-table reader");
+            OPENVINO_ASSERT(!opt_decode || !is_indirect, "[GPU] SDPA with a transposed V has no beam-table reader");
         }
         if (multi_token_rows && !is_indirect && !is_int4_kv && has_stage(ocl_multi_tokens)) {
             GPU_DEBUG_TRACE_DETAIL << "execute ocl_multi_tokens for prefill \n";
