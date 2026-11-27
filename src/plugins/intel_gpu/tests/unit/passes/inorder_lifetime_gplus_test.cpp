@@ -2574,3 +2574,184 @@ TEST(inorder_lifetime_gplus, T10_multi_port_dynamic_quantize_per_port_decisions)
     EXPECT_FALSE(lt.eligible(dq)) << "dq is not an eligible node here (ports 1 / 2 classes are ineligible): no item in the sweep";
     EXPECT_EQ(row_of(sweep_rows(*prog), "dq"), nullptr);
 }
+
+// ===================================================================================================================================
+// CE-2 HEAD probe (design 19 14.9): the restriction set of the switch-OFF pipeline for a graph with a multi-output node dq whose port 0 is a MAY view member
+// of the class of P and whose port 1 is the root of an output carrying class; M writes into P (binary_mul_inplace). Facts are printed per source.
+// ===================================================================================================================================
+namespace {
+struct ce2_sets {
+    std::set<std::pair<std::string, std::string>> basic, skipped, oooq;
+};
+
+void ce2_clear(program& p) {
+    for (auto* n : p.get_processing_order()) {
+        const_cast<std::vector<uint32_t>&>(n->get_memory_dependencies()).clear();
+    }
+}
+std::set<std::pair<std::string, std::string>> ce2_edges(program& p) {
+    std::map<uint32_t, std::string> id_of;
+    for (auto* n : p.get_processing_order()) {
+        id_of[static_cast<uint32_t>(n->get_unique_id())] = n->id();
+    }
+    std::set<std::pair<std::string, std::string>> r;
+    for (auto* n : p.get_processing_order()) {
+        for (auto uid : n->get_memory_dependencies()) {
+            r.emplace(n->id(), id_of.count(uid) ? id_of[uid] : "uid" + std::to_string(uid));
+        }
+    }
+    return r;
+}
+// per source (additive): the pass sequence is re-run on the cleared graph, the differences are the entries each pass added.
+ce2_sets ce2_by_source(program& p) {
+    ce2_sets s;
+    ce2_clear(p);
+    for (auto* n : p.get_processing_order()) {
+        n->add_memory_dependency(*n);
+    }
+    program_wrapper::apply_opt_pass<basic_memory_dependencies>(p);
+    s.basic = ce2_edges(p);
+    program_wrapper::apply_opt_pass<skipped_branch_memory_dependencies>(p);
+    auto after_sk = ce2_edges(p);
+    for (const auto& e : after_sk) {
+        if (!s.basic.count(e)) {
+            s.skipped.insert(e);
+        }
+    }
+    program_wrapper::apply_opt_pass<oooq_memory_dependencies>(p, static_cast<const inorder_leaf_filter*>(nullptr));
+    auto after_oq = ce2_edges(p);
+    for (const auto& e : after_oq) {
+        if (!after_sk.count(e)) {
+            s.oooq.insert(e);
+        }
+    }
+    return s;
+}
+void ce2_report(program& p, const std::string& tag, const std::vector<std::pair<std::string, std::string>>& pairs) {
+    std::cout << "[CE2 " << tag << "] processing order:";
+    for (auto* n : p.get_processing_order()) {
+        std::cout << " " << n->id() << (n->is_output() ? "(out)" : "") << (n->can_be_optimized() ? "(cbo)" : "") << (n->is_runtime_skippable() ? "(rs)" : "")
+                  << (n->can_share_buffer() ? "" : "(nosh)");
+    }
+    std::cout << std::endl;
+    if (p.get_alias_analysis() != nullptr) {
+        const auto& aa = *p.get_alias_analysis();
+        std::set<const alias_class*> seen;
+        for (auto* n : p.get_processing_order()) {
+            for (uint16_t port = 0; port < n->get_outputs_count(); ++port) {
+                const auto* c = aa.class_of(*n, port);
+                if (c == nullptr || !seen.insert(c).second) {
+                    continue;
+                }
+                std::cout << "[CE2 " << tag << "] class root " << (c->root_node ? c->root_node->id() : "?") << "." << c->root.index << " fallback " << c->fallback
+                          << " domain " << c->domain << " members:";
+                for (const auto& m : c->members) {
+                    std::cout << " " << m.node->id() << "." << m.id.index << "/kind" << static_cast<int>(m.kind) << "/role" << static_cast<int>(m.role);
+                }
+                std::cout << " readers:";
+                for (const auto* r : c->readers) {
+                    std::cout << " " << r->id();
+                }
+                std::cout << std::endl;
+            }
+        }
+    }
+    const auto s = ce2_by_source(p);
+    const auto tot = ce2_edges(p);
+    const auto show = [&](const char* src, const std::set<std::pair<std::string, std::string>>& e, const std::string& a, const std::string& b) {
+        std::cout << "[CE2 " << tag << "]   (" << a << "," << b << ") in " << src << ": " << (e.count({a, b}) ? "yes" : "no") << std::endl;
+    };
+    for (const auto& pr : pairs) {
+        for (const auto& d : {pr, std::make_pair(pr.second, pr.first)}) {
+            show("basic", s.basic, d.first, d.second);
+            show("skipped_branch(added)", s.skipped, d.first, d.second);
+            show("oooq(added)", s.oooq, d.first, d.second);
+            show("total(HEAD)", tot, d.first, d.second);
+        }
+    }
+    std::cout << "[CE2 " << tag << "] entries basic/skipped/oooq(added) " << s.basic.size() << "/" << s.skipped.size() << "/" << s.oooq.size() << std::endl;
+}
+}  // namespace
+
+TEST(inorder_lifetime_gplus, CE2_probe_head_restrictions_for_cross_class_pair) {
+    auto& eng = get_test_engine();
+    REQUIRE_OCL(eng);
+    if (!eng.get_device_info().supports_immad) {
+        GTEST_SKIP() << "oneDNN post-ops need supports_immad (uncovered)";
+    }
+    dynamic_quantize::Attributes cfg;
+    cfg.quantization_type = ov::op::internal::DynamicQuantize::QuantizationType::Asymmetric;
+    cfg.quantization_dt = data_types::i8;
+    cfg.scale_dt = data_types::f16;
+    cfg.zp_dt = data_types::f16;
+    cfg.group_sizes = {1, 1, 32};
+    cfg.scales_zp_output_order = {0, 1, 2};
+    cfg.output_storage_type = ov::op::internal::DynamicQuantize::OutputStorageType::Planar;
+    const layout l16{ov::PartialShape{32, 32}, data_types::f16, format::bfyx};
+    const layout l3{ov::PartialShape{8, 4, 32}, data_types::f16, format::bfyx};
+    layout wl{ov::PartialShape{32, 32}, data_types::f16, format::bfyx};
+    auto wmem = eng.allocate_memory(wl);
+    {
+        std::vector<ov::float16> v(wl.count());
+        for (size_t k = 0; k < v.size(); k++) {
+            v[k] = ov::float16(static_cast<float>(k % 7) * 0.03125f - 0.0625f);
+        }
+        set_values(wmem, v);
+    }
+    for (const bool dq_reads_p : {true, false}) {
+    const std::string tag = dq_reads_p ? "A dq reads P" : "B dq reads P2";
+    ov::intel_gpu::ImplForcingMap forced;
+    topology t;
+    t.add(input_layout("in", l16));
+    t.add(activation("P", input_info("in"), activation_func::relu));
+    if (!dq_reads_p) {
+        t.add(input_layout("in2", l16));
+        t.add(activation("P2", input_info("in2"), activation_func::relu));
+    }
+    t.add(reshape("P3", input_info(dq_reads_p ? "P" : "P2"), false, std::vector<int64_t>{8, 4, 32}, ov::PartialShape{8, 4, 32}, reshape::reshape_mode::base));
+    t.add(dynamic_quantize("dq", input_info("P3"), cfg));
+    t.add(reorder("v", input_info("dq", 1), layout{ov::PartialShape{8, 4, 1}, data_types::f16, format::bfyx}));
+    t.add(reorder("vz", input_info("dq", 2), layout{ov::PartialShape{8, 4, 1}, data_types::f16, format::bfyx}));
+    t.add(reorder("Q", input_info("dq", 0), l3));
+    t.add(reshape("Q2", input_info("Q"), false, std::vector<int64_t>{32, 32}, ov::PartialShape{32, 32}, reshape::reshape_mode::base));
+    t.add(reshape("v2", input_info("v"), false, std::vector<int64_t>{32, 1}, ov::PartialShape{32, 1}, reshape::reshape_mode::base));
+    t.add(eltwise("F", {input_info("v2"), input_info("Q2")}, eltwise_mode::prod));
+    t.add(data("M_w", wmem));
+    t.add(fully_connected("M", input_info("F"), "M_w"));
+    forced["M"] = ov::intel_gpu::ImplementationDesc{format::bfyx, "", impl_types::onednn};
+    t.add(eltwise("MP", {input_info("M"), input_info("P")}, eltwise_mode::prod));
+    t.add(data("Z_w", wmem));
+    t.add(fully_connected("Z", input_info("MP"), "Z_w"));
+    forced["Z"] = ov::intel_gpu::ImplementationDesc{format::bfyx, "", impl_types::ocl};
+    t.add(reorder("O", input_info("Z"), format::bfyx, data_types::f32));
+    run_opts o;
+    o.lifetime = false;
+    o.forced = forced;
+    o.custom_outputs = {"O", "v", "vz"};
+    program::ptr prog;
+    try {
+        prog = program::build_program(eng, t, make_cfg(eng, o), false, false);
+    } catch (const std::exception& e) {
+        GTEST_SKIP() << "pipeline build failed: " << e.what();
+    }
+    ce2_report(*prog, tag, {{"dq", "M"}, {"dq", "Q"}, {"v", "M"}, {"P", "M"}, {"MP", "dq"}});
+    for (auto* n : prog->get_processing_order()) {
+        std::cout << "[CE2 " << tag << "] node " << n->id() << " type " << n->get_primitive()->type_string() << " reused_idx "
+                  << onednn_eltwise_fusing_helpers::get_reused_eltwmem_idx(*n) << " fused " << n->get_fused_primitives().size() << std::endl;
+    }
+    auto& Pn = prog->get_node("P");
+    auto& Mn = prog->get_node("M");
+    std::cout << "[CE2 " << tag << "] P users " << Pn.get_users().size() << " M reused_idx " << onednn_eltwise_fusing_helpers::get_reused_eltwmem_idx(Mn) << std::endl;
+    if (dq_reads_p) {
+        EXPECT_EQ(Pn.get_users().size(), 2u) << "P is read by the dq chain and by M";
+        EXPECT_EQ(onednn_eltwise_fusing_helpers::get_reused_eltwmem_idx(Mn), -1) << "binary_mul_inplace is rejected (M0: the operand has more than one user)";
+    } else {
+        EXPECT_NE(onednn_eltwise_fusing_helpers::get_reused_eltwmem_idx(Mn), -1) << "mul_inplace forms when P has M as its only user";
+        const auto& aa = *prog->get_alias_analysis();
+        EXPECT_EQ(aa.class_of(Mn, 0), aa.class_of(Pn, 0)) << "M is a member of the class of P";
+        EXPECT_NE(aa.class_of(prog->get_node("dq"), 0), aa.class_of(Pn, 0)) << "dq port 0 is NOT in the class of P (dq does not read P)";
+        const auto src = ce2_by_source(*prog);
+        EXPECT_TRUE(src.oooq.count({"dq", "M"}) && src.oooq.count({"M", "dq"})) << "with the switch off (dq, M) comes from the oooq pass, both directions";
+    }
+    }
+}
