@@ -1092,6 +1092,9 @@ ov::npuw::v1::subgraphs::RuntimeBehaviorFactory make_runtime_factory() {
                         constexpr uint32_t MASK_KV_SEQ_DIM = 3;
                         size_t next_available_mask_buffer_idx = 0;
                         const bool uses_mask = hfa_desc->_compiled_tile_model->inputs().size() > tile_in.mask;
+                        const int64_t history = state.hfa_selector->history_length();
+                        const int64_t tile_history =
+                            hfa_desc->_host_mask ? std::min(history, past_total_length) : history;
 
                         auto process_tile = [&](auto& request,
                                                 auto& model,
@@ -1148,7 +1151,25 @@ ov::npuw::v1::subgraphs::RuntimeBehaviorFactory make_runtime_factory() {
                                 extract_and_copy_tile(v_source, v_tile_buffer, V_SEQ_DIM, kv_offset, tile_length, "V");
                             }
 
-                            if (process_with_mask && attention_mask_tensor) {
+                            if (process_with_mask && hfa_desc->_host_mask) {
+                                OPENVINO_ASSERT(attention_mask_tensor && state.hfa_runtime_ctx,
+                                                "NPUW_ATTN_HFA_HOST_MASK: missing row or runtime context");
+                                const auto& port = model->inputs()[tile_in.mask];
+                                auto key = is_final_tile ? runtime::host_flash_attention::make_host_mask_tile_key(
+                                                               *attention_mask_tensor,
+                                                               sdpa_info._query_size,
+                                                               port.get_shape()[2],
+                                                               port.get_element_type(),
+                                                               tile_history > 0)
+                                                         : runtime::host_flash_attention::make_host_mask_tile_key(
+                                                               static_cast<size_t>(tile_history),
+                                                               static_cast<size_t>(mask_offset),
+                                                               static_cast<size_t>(tile_length),
+                                                               sdpa_info._query_size,
+                                                               port.get_shape()[2],
+                                                               port.get_element_type());
+                                request->set_tensor(port, state.hfa_runtime_ctx->get_host_mask_tile(key));
+                            } else if (process_with_mask && attention_mask_tensor) {
                                 if (can_reuse_tensor_zero_copy(attention_mask_tensor,
                                                                mask_tile_buffer,
                                                                MASK_KV_SEQ_DIM,
@@ -1215,10 +1236,12 @@ ov::npuw::v1::subgraphs::RuntimeBehaviorFactory make_runtime_factory() {
                         // the trailing region. Validate both ranges before creating tensor views.
                         int64_t mask_total_length = 0;
                         if (attention_mask_tensor) {
-                            OPENVINO_ASSERT(MASK_KV_SEQ_DIM < attention_mask_tensor->get_shape().size(),
-                                            "HFA: mask sequence dimension is out of range");
-                            mask_total_length =
-                                static_cast<int64_t>(attention_mask_tensor->get_shape()[MASK_KV_SEQ_DIM]);
+                            OPENVINO_ASSERT(
+                                hfa_desc->_host_mask || MASK_KV_SEQ_DIM < attention_mask_tensor->get_shape().size(),
+                                "HFA: mask sequence dimension is out of range");
+                            mask_total_length = static_cast<int64_t>(
+                                hfa_desc->_host_mask ? attention_mask_tensor->get_size()
+                                                     : attention_mask_tensor->get_shape()[MASK_KV_SEQ_DIM]);
                             OPENVINO_ASSERT(mask_total_length >= total_kv_length,
                                             "HFA: attention mask is too short - it covers ",
                                             mask_total_length,
@@ -1227,8 +1250,21 @@ ov::npuw::v1::subgraphs::RuntimeBehaviorFactory make_runtime_factory() {
                                             " positions are required");
                         }
 
-                        const int64_t history = state.hfa_selector->history_length();
-                        const bool classify_history = total_kv_length == global_context_length;
+                        if (hfa_desc->_host_mask) {
+                            OPENVINO_ASSERT(history >= 0, "NPUW_ATTN_HFA_HOST_MASK: invalid history size");
+                            if (hfa_desc->_host_mask_window > 0) {
+                                OPENVINO_ASSERT(history <= hfa_desc->_host_mask_window &&
+                                                    present_tile_size <= hfa_desc->_host_mask_window - history,
+                                                "NPUW_ATTN_HFA_HOST_MASK: F2 window W=",
+                                                hfa_desc->_host_mask_window,
+                                                " is smaller than history h=",
+                                                history,
+                                                " plus query Q=",
+                                                present_tile_size,
+                                                "; disable the option with NPUW_ATTN_HFA_HOST_MASK=NO");
+                            }
+                        }
+                        const bool classify_history = hfa_desc->_host_mask || total_kv_length == global_context_length;
 
                         // Iterate through KV blocks; each block contributes block_size/past_tile_size
                         // tiles (one-to-one per block in block-split mode, or several chunks out of a
@@ -1244,9 +1280,9 @@ ov::npuw::v1::subgraphs::RuntimeBehaviorFactory make_runtime_factory() {
                             const int64_t tiles_in_block = block_len / past_tile_size;
 
                             for (int64_t t = 0; t < tiles_in_block && remaining_full_tiles > 0; ++t) {
-                                if (!classify_history || mask_tile_offset < history) {
+                                if (!classify_history || mask_tile_offset < tile_history) {
                                     const bool masked = classify_history &&
-                                                        mask_tile_offset + past_tile_size > history &&
+                                                        mask_tile_offset + past_tile_size > tile_history &&
                                                         hfa_desc->_compiled_masked_tile_model;
                                     auto& tile_request =
                                         masked ? state.hfa_requests.infer_requests[HFARequestSet::MASKED_TILE]
@@ -1478,6 +1514,8 @@ void serialize_compiled_state(v1::subgraphs::Context& context,
         if (stream.input()) {
             NPUW_ASSERT(submodel_ctx != nullptr);
             mutable_hfa->_compiled_final_tile_model = submodel_ctx->compiled_model;
+            OPENVINO_ASSERT(!mutable_hfa->_host_mask || mutable_hfa->_compiled_masked_tile_model,
+                            "NPUW_ATTN_HFA_HOST_MASK: missing compiled masked tile model in blob");
             LOG_DEBUG("Set compiled final tile model reference for host flash attention");
         }
     }

@@ -156,7 +156,15 @@ void ov::npuw::orc::serialize(Stream& stream, ov::npuw::compiled::HostFlashAtten
         info._tile_input_indices.acc & info._tile_input_indices.max & info._tile_input_indices.d &
         info._tile_output_indices.acc & info._tile_output_indices.max & info._tile_output_indices.d &
         var._past_tile_size & var._final_tile_size & var._can_use_tensor_view;
+    uint8_t kind = static_cast<uint8_t>(var._host_mask_kind);
+    stream & var._host_mask & kind & var._host_mask_window;
     if (stream.input()) {
+        OPENVINO_ASSERT(kind == static_cast<uint8_t>(HFAHostMaskKind::Causal), "Invalid HFA host-mask kind in blob");
+        var._host_mask_kind = static_cast<HFAHostMaskKind>(kind);
+        OPENVINO_ASSERT(
+            var._host_mask_window >= 0 &&
+                (var._host_mask_window == 0 || static_cast<uint64_t>(var._host_mask_window) > info._context_size),
+            "Invalid HFA host-mask F2 window in blob");
         // Port indices are model-specific but must fit in a sane range; SIZE_MAX indicates a corrupted blob.
         constexpr std::size_t kMaxPortIndex = static_cast<std::size_t>(std::numeric_limits<uint16_t>::max());
         OPENVINO_ASSERT(
