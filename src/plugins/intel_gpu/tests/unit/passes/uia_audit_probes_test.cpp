@@ -41,6 +41,7 @@
 #include "intel_gpu/primitives/loop.hpp"
 #include "intel_gpu/primitives/mutable_data.hpp"
 #include "intel_gpu/primitives/reorder.hpp"
+#include "intel_gpu/primitives/reduce.hpp"
 #include "intel_gpu/primitives/softmax.hpp"
 #include "intel_gpu/runtime/internal_properties.hpp"
 #include "intel_gpu/runtime/memory_pool.hpp"
@@ -885,8 +886,20 @@ TEST(uia_maybe_cpu_probe, fake_convert_behind_cbo_reshape) {
     if (!ref.error.empty() || !off.error.empty() || !on.error.empty()) {
         GTEST_SKIP() << "construction failed: " << ref.error << off.error << on.error;
     }
-    EXPECT_EQ(ref.outs, off.outs);
-    EXPECT_EQ(ref.outs, on.outs);
+    auto first_diff = [](const std::vector<std::vector<float>>& a, const std::vector<std::vector<float>>& b) {
+        std::ostringstream d;
+        for (size_t r = 0; r < a.size() && r < b.size(); ++r) {
+            for (size_t i = 0; i < a[r].size() && i < b[r].size(); ++i) {
+                if (a[r][i] != b[r][i]) {
+                    d << "round " << r << " idx " << i << " ref=" << a[r][i] << " other=" << b[r][i];
+                    return d.str();
+                }
+            }
+        }
+        return d.str();
+    };
+    EXPECT_EQ(ref.outs, off.outs) << first_diff(ref.outs, off.outs);
+    EXPECT_EQ(ref.outs, on.outs) << first_diff(ref.outs, on.outs);
 }
 
 TEST(uia_maybe_cpu_probe, dynamic_nms_behind_cbo_reshape) {
@@ -1175,6 +1188,141 @@ TEST(uia_new3_loop_trip_count, trip_count_from_gpu_eltwise_waits_for_producer) {
 }
 
 // ===================================================================================================================================
+// NEW-3b (characterisation, DISABLED): outer input buffer swapped between rounds is not followed by a loop (preproc_memories_done stays true).
+// Body: acc' = acc + plain (+ operand); expected out = acc0 + K * plain with K iterations, every round brings fresh buffers with new values.
+//   mode 0: outer input is the backedge initial value (body "acc" has a backedge, "plain" is a data operand)
+//   mode 1: outer input is a plain, non backedge body input ("plain" mapped from outer, "acc" initial value is a fixed outer buffer)
+// ===================================================================================================================================
+namespace {
+struct new3b_result {
+    size_t wrong = 0;
+    int rounds = 0;
+    std::string first_bad;
+};
+
+new3b_result new3b_run(int mode, bool dynamic) {
+    auto& eng = get_test_engine();
+    new3b_result res;
+    const layout sl{data_types::f32, format::bfyx, tensor{1, 1, 4, 5}};
+    const layout dl{ov::PartialShape{1, 1, -1, 5}, data_types::f32, format::bfyx};
+    const layout il{data_types::i32, format::bfyx, tensor{1, 1, 1, 1}};
+    const layout body_l = dynamic ? dl : sl;
+    const int32_t K = 3;
+
+    auto operand = eng.allocate_memory(sl);
+    std::vector<float> op_data(20);
+    for (size_t i = 0; i < 20; ++i) {
+        op_data[i] = static_cast<float>(i % 5) - 1.f;
+    }
+    set_values(operand, op_data);
+
+    topology body;
+    std::vector<loop::io_primitive_map> in_maps, out_maps{loop::io_primitive_map("loop", "eltwise")};
+    std::vector<loop::backedge_mapping> back_edges{loop::backedge_mapping("eltwise", "acc")};
+    body.add(input_layout("acc", body_l));
+    if (mode == 0) {
+        body.add(data("plain", operand));
+        in_maps.push_back(loop::io_primitive_map("acc_outer", "acc"));
+    } else {
+        body.add(input_layout("plain", body_l));
+        in_maps.push_back(loop::io_primitive_map("acc_outer", "acc"));
+        in_maps.push_back(loop::io_primitive_map("plain_outer", "plain"));
+    }
+    body.add(eltwise("eltwise", input_info("acc"), input_info("plain"), eltwise_mode::sum));
+    ExecutionConfig bcfg = get_test_default_config(eng);
+    bcfg.set_property(ov::intel_gpu::optimize_data(true));
+    bcfg.set_property(ov::intel_gpu::custom_outputs(std::vector<std::string>{"eltwise", "eltwise"}));
+    bcfg.set_property(ov::intel_gpu::allow_new_shape_infer(dynamic));
+    auto body_program = program::build_program(eng, body, bcfg, false, false, true);
+
+    auto num_iteration_mem = eng.allocate_memory(il);
+    auto tc_mem = eng.allocate_memory(il);
+    set_values<int32_t>(tc_mem, {K});
+    auto ic_mem = eng.allocate_memory(il);
+    set_values<int32_t>(ic_mem, {1});
+    topology t;
+    t.add(input_layout("acc_outer", dynamic ? dl : sl));
+    if (mode == 1) {
+        t.add(input_layout("plain_outer", dynamic ? dl : sl));
+    }
+    t.add(data("trip_count", tc_mem));
+    t.add(data("initial_condition", ic_mem));
+    t.add(mutable_data("num_iteration", num_iteration_mem));
+    std::vector<input_info> deps{input_info("num_iteration"), input_info("trip_count"), input_info("initial_condition"), input_info("acc_outer")};
+    if (mode == 1) {
+        deps.push_back(input_info("plain_outer"));
+    }
+    t.add(loop("loop", deps, body_program, "trip_count", "initial_condition", "num_iteration", in_maps, out_maps, back_edges, 8));
+    ExecutionConfig cfg = get_test_default_config(eng);
+    cfg.set_property(ov::intel_gpu::queue_type(QueueTypes::in_order));
+    cfg.set_property(ov::intel_gpu::allow_new_shape_infer(dynamic));
+    network net(eng, t, cfg);
+
+    // mode 1: the initial acc buffer is also swapped each round (fresh buffer, fresh value); plain is swapped too.
+    const int R = 6;
+    for (int r = 0; r < R; ++r) {
+        std::vector<float> acc0(20), plain(20);
+        for (size_t i = 0; i < 20; ++i) {
+            acc0[i] = static_cast<float>((i * 3 + r * 7) % 11);
+            plain[i] = static_cast<float>((i * 5 + r * 3) % 13) - 4.f;
+        }
+        auto acc_mem = eng.allocate_memory(sl);
+        set_values(acc_mem, acc0);
+        net.set_input_data("acc_outer", acc_mem);
+        if (mode == 1) {
+            auto pm = eng.allocate_memory(sl);
+            set_values(pm, plain);
+            net.set_input_data("plain_outer", pm);
+        }
+        auto outs = net.execute();
+        auto got = read_all(outs.at("loop").get_memory());
+        bool bad = got.size() != 20;
+        const auto& step = (mode == 0) ? op_data : plain;
+        for (size_t i = 0; i < got.size() && i < 20 && !bad; ++i) {
+            bad = got[i] != acc0[i] + step[i] * static_cast<float>(K);
+        }
+        if (bad && res.first_bad.empty()) {
+            std::ostringstream s;
+            s << "round " << r << " got[0]=" << (got.empty() ? -1.f : got[0]) << " expected[0]=" << acc0[0] + step[0] * K << " acc0[0]=" << acc0[0];
+            res.first_bad = s.str();
+        }
+        res.wrong += bad ? 1 : 0;
+        ++res.rounds;
+    }
+    std::cout << "[NEW-3b] mode=" << mode << " dynamic=" << dynamic << " rounds=" << res.rounds << " wrong_rounds=" << res.wrong << " first_bad='" << res.first_bad << "'"
+              << std::endl;
+    return res;
+}
+
+void new3b_check(int mode, bool dynamic) {
+    auto& eng = get_test_engine();
+    if (!(eng.type() == engine_types::ocl && eng.runtime_type() == runtime_types::ocl)) {
+        GTEST_SKIP() << "OCL backend only";
+    }
+    new3b_result r;
+    try {
+        r = new3b_run(mode, dynamic);
+    } catch (const std::exception& ex) {
+        GTEST_SKIP() << "graph construction/execution failed (not a rebind result): " << ex.what();
+    }
+    EXPECT_EQ(r.wrong, 0u) << r.first_bad;
+}
+}  // namespace
+
+TEST(uia_new3b_loop_input_rebind, DISABLED_static_backedge_initial_follows_new_input_buffer) {
+    new3b_check(0, false);
+}
+TEST(uia_new3b_loop_input_rebind, DISABLED_static_plain_body_input_follows_new_input_buffer) {
+    new3b_check(1, false);
+}
+TEST(uia_new3b_loop_input_rebind, DISABLED_dynamic_backedge_initial_follows_new_input_buffer) {
+    new3b_check(0, true);
+}
+TEST(uia_new3b_loop_input_rebind, DISABLED_dynamic_plain_body_input_follows_new_input_buffer) {
+    new3b_check(1, true);
+}
+
+// ===================================================================================================================================
 // P2-1 (characterisation of the current state): a oneDNN conv with a fused in-place sum is a concat predecessor -> the concat is not in place.
 // Control: the same graph with the sum rejected (the addend is also a network output) -> the concat is in place.
 // ===================================================================================================================================
@@ -1281,4 +1429,99 @@ TEST(uia_p21_sum_before_concat, onednn_sum_predecessor_blocks_inplace_concat) {
     EXPECT_FALSE(ctrl.sum_fused && ctrl.reused_idx >= 0) << "control: the sum must be rejected when the addend is a network output";
     EXPECT_TRUE(ctrl.concat_cbo) << "control: without the sum the concat is in place";
     EXPECT_EQ(sum.out, ref.out);
+}
+
+// ===================================================================================================================================
+// NEW-1 end to end: two padded 5D outputs with the same padded-pool key (format, dtype, x, y, padding) but different z, the later one lifetime-disjoint.
+// The padded pool never compares z and the static allocation order is by descending bytes, so the larger z-request is served first and the smaller
+// one is cut out of the bigger buffer: the overflowing direction (smaller record first) is only reachable if a constructor recursion inserts the
+// smaller node early. The test records what happens and compares the output with enable_memory_pool=false.
+// ===================================================================================================================================
+namespace {
+struct new1_e2e_out {
+    std::string error;
+    std::vector<float> out;
+    bool a_padded = false, b_padded = false, shared = false;
+    size_t a_bytes = 0, b_bytes = 0, a_cap = 0;
+    std::string alloc_order;
+};
+
+new1_e2e_out new1_e2e_run(engine& eng, bool pool, format fmt, int64_t zA, int64_t zB) {
+    new1_e2e_out r;
+    try {
+        const int64_t H = 32, W = 32;
+        const padding pad(std::vector<ov::Dimension::value_type>{0, 0, 1, 1, 1}, std::vector<ov::Dimension::value_type>{0, 0, 1, 1, 1});
+        const layout inA{ov::PartialShape{1, 1, zA, H, W}, data_types::f32, format::bfzyx};
+        const layout inB{ov::PartialShape{1, 1, zB, H, W}, data_types::f32, format::bfzyx};
+        const layout padA{ov::PartialShape{1, 1, zA, H, W}, data_types::f32, fmt, pad};
+        const layout padB{ov::PartialShape{1, 1, zB, H, W}, data_types::f32, fmt, pad};
+        topology t;
+        t.add(input_layout("in1", inA));
+        t.add(input_layout("in2", inB));
+        t.add(reorder("rA", input_info("in1"), padA));
+        t.add(activation("actA", input_info("rA"), activation_func::abs));
+        t.add(reduce("sA", input_info("actA"), reduce_mode::sum, std::vector<int64_t>{2, 3, 4}, true));
+        t.add(eltwise("e", {input_info("in2"), input_info("sA")}, eltwise_mode::sum));
+        t.add(reorder("rB", input_info("e"), padB));
+        t.add(activation("actB", input_info("rB"), activation_func::abs));
+        auto m1 = eng.allocate_memory(inA);
+        auto m2 = eng.allocate_memory(inB);
+        std::vector<float> v1(inA.count()), v2(inB.count());
+        for (size_t i = 0; i < v1.size(); ++i) {
+            v1[i] = static_cast<float>((i % 7)) * 0.25f;
+        }
+        for (size_t i = 0; i < v2.size(); ++i) {
+            v2[i] = static_cast<float>(static_cast<int>(i % 11) - 5);
+        }
+        set_values(m1, v1);
+        set_values(m2, v2);
+        ExecutionConfig cfg = probe_cfg(eng, pool, false);
+        cfg.set_property(ov::intel_gpu::allow_new_shape_infer(false));
+        network net(eng, t, cfg);
+        net.set_input_data("in1", m1);
+        net.set_input_data("in2", m2);
+        auto outs = net.execute();
+        r.out = read_all(outs.at("actB").get_memory());
+        for (const auto& id : net.get_program()->get_allocating_order()) {
+            r.alloc_order += id + " ";
+        }
+        auto ia = net.get_primitive("rA");
+        auto ib = net.get_primitive("rB");
+        if (ia->outputs_allocated() && ib->outputs_allocated()) {
+            r.a_padded = static_cast<bool>(ia->get_output_layout().data_padding);
+            r.b_padded = static_cast<bool>(ib->get_output_layout().data_padding);
+            r.shared = eng.is_the_same_buffer(ia->output_memory(0), ib->output_memory(0));
+            r.a_bytes = ia->get_output_layout().bytes_count();
+            r.b_bytes = ib->get_output_layout().bytes_count();
+            r.a_cap = ia->output_memory(0).size();
+        }
+    } catch (const std::exception& ex) {
+        r.error = ex.what();
+    }
+    return r;
+}
+
+void new1_e2e_case(format fmt, int64_t zA, int64_t zB) {
+    auto& eng = get_test_engine();
+    if (!(eng.type() == engine_types::ocl && eng.runtime_type() == runtime_types::ocl)) {
+        GTEST_SKIP() << "OCL backend only";
+    }
+    auto ref = new1_e2e_run(eng, false, fmt, zA, zB);
+    auto on = new1_e2e_run(eng, true, fmt, zA, zB);
+    std::cout << "[NEW-1 e2e] fmt=" << fmt.to_string() << " zA=" << zA << " zB=" << zB << " err_ref='" << ref.error << "' err_pool='" << on.error << "' rA_padded=" << on.a_padded
+              << " rB_padded=" << on.b_padded << " shared=" << on.shared << " rA.bytes=" << on.a_bytes << " rB.bytes=" << on.b_bytes << " rA.mem.size=" << on.a_cap
+              << " outputs_equal=" << (ref.out == on.out) << " allocating_order=[" << on.alloc_order << "]" << std::endl;
+    ASSERT_TRUE(ref.error.empty() && on.error.empty()) << ref.error << on.error;
+    EXPECT_EQ(ref.out, on.out);
+    if (!(on.a_padded && on.b_padded && on.shared)) {
+        GTEST_SKIP() << "no discriminating power: padded rA/rB must both stay padded and share one block (padded=" << on.a_padded << "/" << on.b_padded << " shared=" << on.shared << ")";
+    }
+}
+}  // namespace
+
+TEST(uia_new1_e2e, padded_5d_bfzyx_z2_then_z16_matches_reference) {
+    new1_e2e_case(format::bfzyx, 2, 16);
+}
+TEST(uia_new1_e2e, padded_5d_fsv16_z2_then_z16_matches_reference) {
+    new1_e2e_case(format::b_fs_zyx_fsv16, 2, 16);
 }
