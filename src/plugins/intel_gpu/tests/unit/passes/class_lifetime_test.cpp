@@ -298,3 +298,118 @@ TEST(class_lifetime, L12_selective_ssm_unmodeled_alias_marks_whole_classes) {
     ASSERT_NE(ca, nullptr);
     EXPECT_EQ(lt.class_ineligible_mask(*ca) & li_unmodeled_alias, 0u);
 }
+
+// ---- P2-a.1 ----
+// A closure member without a position makes member_interval unknown (it used to be ignored silently). The closure of a concat holder C is {C, P1, P2};
+// the predecessors are dependencies of C, not users of its tensor, so only the closure check can see that P1 has no position.
+TEST(class_lifetime, P2a1_member_interval_is_unknown_when_a_closure_member_has_no_position) {
+    auto& eng = get_test_engine();
+    topology t;
+    t.add(input_layout("in1", f32_l()));
+    t.add(input_layout("in2", f32_l()));
+    t.add(activation("P1", input_info("in1"), activation_func::relu));
+    t.add(activation("P2", input_info("in2"), activation_func::abs));
+    t.add(concatenation("C", {input_info("P1"), input_info("P2")}, 1, data_types::f32));
+    t.add(activation("Q", input_info("C"), activation_func::abs));
+    auto prog = make_hand(eng, t, {"Q"});
+    prog->get_node("C").can_be_optimized(true);
+    prog->get_node("P1").can_share_buffer(false);
+    prog->get_node("P2").can_share_buffer(false);
+    force_order(*prog, {"in1", "in2", "P1", "P2", "C", "Q"});
+    auto aa = alias_analysis::build(*prog);
+    const auto axis = exec_axis::build(*prog);
+    ASSERT_TRUE(axis.valid());
+    const auto full = class_lifetimes::build(*prog, aa, axis);
+    const auto ok = full.member_interval(prog->get_node("C"), 0);
+    ASSERT_TRUE(ok.known) << "control: with all positions the interval of C is known";
+    EXPECT_EQ(ok.birth, *axis.position(prog->get_node("P1")));
+    std::unordered_map<const program_node*, uint32_t> pos;
+    for (auto* n : prog->get_processing_order()) {
+        if (n != &prog->get_node("P1")) {
+            if (auto q = axis.position(*n)) {
+                pos.emplace(n, *q);
+            }
+        }
+    }
+    const auto holed = exec_axis::for_test(exec_axis::status::ok, pos);
+    const auto lt = class_lifetimes::build(*prog, aa, holed);
+    EXPECT_FALSE(lt.member_interval(prog->get_node("C"), 0).known) << "P1 (a closure member of C) has no position: the interval must be unknown";
+}
+
+// allocator_interval rules (a) root, (c) output class, (d) MAY member own / unknown fallback, and the test hooks that change them.
+TEST(class_lifetime, P2a1_allocator_interval_rules) {
+    auto& eng = get_test_engine();
+    auto build = [&](bool out_view) {
+        auto prog = make_hand(eng, view_topology(), out_view ? std::vector<std::string>{"O", "K"} : std::vector<std::string>{"O"});
+        prog->get_node("K").set_runtime_skippable(true);   // K: MAY view of P (not settled)
+        force_order(*prog, view_order);
+        return prog;
+    };
+    auto find = [](const alias_class& c, const std::string& id) -> const alias_member* {
+        for (const auto& m : c.members) {
+            if (m.node->id() == id) {
+                return &m;
+            }
+        }
+        return nullptr;
+    };
+    {   // no output
+        auto prog = build(false);
+        auto aa = alias_analysis::build(*prog);
+        const auto axis = exec_axis::build(*prog);
+        const auto lt = class_lifetimes::build(*prog, aa, axis);
+        const auto* c = aa.class_of(prog->get_node("P"), 0);
+        ASSERT_NE(c, nullptr);
+        const auto& civ = lt.interval_of(*c);
+        ASSERT_TRUE(civ.known);
+        const auto* mp = find(*c, "P");
+        const auto* mk = find(*c, "K");
+        ASSERT_TRUE(mp != nullptr && mk != nullptr);
+        ASSERT_EQ(mk->role, alias_role::may_allocate_member);
+        const auto a = lt.allocator_interval(*c, *mp);
+        EXPECT_EQ(a.src, sweep_interval_source::class_root);
+        EXPECT_EQ(a.birth, civ.birth);
+        EXPECT_EQ(a.death, civ.death);
+        const auto k = lt.allocator_interval(*c, *mk);
+        EXPECT_EQ(k.src, sweep_interval_source::member_own);
+        EXPECT_EQ(k.birth, *axis.position(prog->get_node("K")));
+        EXPECT_EQ(k.death, *axis.position(prog->get_node("R")));
+        EXPECT_GT(k.birth, civ.birth) << "the member interval is narrower than the class interval";
+        auto with = [&](const std::function<void(inorder_lifetime_mutations&)>& f) {
+            inorder_lifetime_mutations m;
+            f(m);
+            scoped_inorder_lifetime_mutations g(m);
+            return lt.allocator_interval(*c, *mk);
+        };
+        const auto fu = with([](inorder_lifetime_mutations& m) { m.force_unknown_member_interval = [](const program_node& n) { return n.id() == "K"; }; });
+        EXPECT_EQ(fu.src, sweep_interval_source::fb_unknown);
+        EXPECT_EQ(fu.birth, civ.birth) << "fallback = class interval";
+        EXPECT_EQ(fu.death, civ.death);
+        const auto dr = with([](inorder_lifetime_mutations& m) {
+            m.force_unknown_member_interval = [](const program_node& n) { return n.id() == "K"; };
+            m.drop_unknown_member_intervals = true;
+        });
+        EXPECT_EQ(dr.src, sweep_interval_source::dropped_by_mutation);
+        const auto cm = with([](inorder_lifetime_mutations& m) { m.may_members_use_class_interval = true; });
+        EXPECT_EQ(cm.src, sweep_interval_source::fb_mutation);
+        EXPECT_EQ(cm.birth, civ.birth);
+        EXPECT_EQ(cm.death, civ.death);
+        // after the guards the default is back
+        EXPECT_EQ(lt.allocator_interval(*c, *mk).src, sweep_interval_source::member_own);
+    }
+    {   // output view member: the class lives to infinity, the MAY member takes the class interval
+        auto prog = build(true);
+        auto aa = alias_analysis::build(*prog);
+        const auto axis = exec_axis::build(*prog);
+        const auto lt = class_lifetimes::build(*prog, aa, axis);
+        const auto* c = aa.class_of(prog->get_node("P"), 0);
+        ASSERT_NE(c, nullptr);
+        const auto* mk = find(*c, "K");
+        ASSERT_NE(mk, nullptr);
+        ASSERT_EQ(mk->role, alias_role::may_allocate_member);
+        const auto k = lt.allocator_interval(*c, *mk);
+        EXPECT_EQ(k.src, sweep_interval_source::fb_user_output);
+        EXPECT_TRUE(k.death_inf);
+        EXPECT_EQ(k.birth, lt.interval_of(*c).birth);
+    }
+}

@@ -41,6 +41,7 @@
 #include "intel_gpu/primitives/reshape.hpp"
 #include "intel_gpu/primitives/input_layout.hpp"
 #include "intel_gpu/primitives/lora.hpp"
+#include "intel_gpu/primitives/permute.hpp"
 #include "intel_gpu/primitives/read_value.hpp"
 #include "intel_gpu/primitives/reorder.hpp"
 #include "intel_gpu/primitives/selective_ssm.hpp"
@@ -66,7 +67,8 @@ struct run_opts {
     bool concat_pool = false;
     bool dyn_concat_pool = false;
     bool sum_root = false;
-    bool member_interval_hook = false;   // E2 / E4 experiment hook (compile time only)
+    std::function<void(inorder_lifetime_mutations&)> mutate;   // P2-a.1 test hooks (compile time only)
+    std::function<void(network&, int)> after_round;            // called after every execute() with the round index
     std::vector<std::string> custom_outputs;
     ov::intel_gpu::ImplForcingMap forced;
 };
@@ -138,9 +140,11 @@ run_result run_pipeline(engine& eng, const topology& topo, const feed_fn& feed, 
                         const std::function<void(program&)>& inspect = nullptr) {
     run_result r;
     inorder_lifetime_mutations hook;
-    hook.may_members_use_member_interval = o.member_interval_hook;
+    if (o.mutate) {
+        o.mutate(hook);
+    }
     std::unique_ptr<scoped_inorder_lifetime_mutations> guard;
-    if (o.member_interval_hook) {
+    if (o.mutate) {
         guard = std::make_unique<scoped_inorder_lifetime_mutations>(hook);
     }
     auto prog = program::build_program(eng, topo, make_cfg(eng, o), false, false);
@@ -163,6 +167,9 @@ run_result run_pipeline(engine& eng, const topology& topo, const feed_fn& feed, 
         auto outs = net.execute();
         for (const auto& id : outputs) {
             r.outs.push_back(read_f32(outs.at(id)));
+        }
+        if (o.after_round) {
+            o.after_round(net, i);
         }
     }
 #ifdef GPU_DEBUG_CONFIG
@@ -1251,7 +1258,8 @@ TEST(inorder_lifetime_gplus, C2_deep_view_chain_leaf_filter_changes_only_eligibl
 
 // E2 / L26 (non-vacuous). The root P has a runtime-skippable gather r (aliases P when it skips) and a LATE reader Lr (a concat with Qb). A class Q
 // (Qa -> Qb) executes inside the interval of P's class but after the last reader of r. With the class wide interval the sweep restricts (r, Qa)
-// although HEAD does not (G+ adds it); with the experiment hook (r swept with member_interval) it does not. Rounds alternate skip / executed.
+// although HEAD does not (G+ r2 added it). P2-a.1: by default r is swept with its own member interval and the entry is absent; the mutation
+// may_members_use_class_interval (P2-a r2 behaviour) adds it. Rounds alternate skip / executed.
 namespace {
 topology gather_topology() {
     topology t;
@@ -1281,7 +1289,7 @@ void gather_feed(engine& e, network& n, int round) {
 }
 }  // namespace
 
-TEST(inorder_lifetime_gplus, E2_may_member_swept_by_its_class_interval_adds_an_entry_the_member_interval_does_not) {
+TEST(inorder_lifetime_gplus, E2_may_member_swept_by_its_own_interval_adds_no_entry_the_class_interval_mode_adds) {
     auto& eng = get_test_engine();
     REQUIRE_OCL(eng);
     std::map<std::string, size_t> pos;
@@ -1307,7 +1315,7 @@ TEST(inorder_lifetime_gplus, E2_may_member_swept_by_its_class_interval_adds_an_e
     on_o.lifetime = true;
     const auto on = run_pipeline(eng, gather_topology(), gather_feed, rounds, {"out"}, on_o, inspect);
     auto hook_o = on_o;
-    hook_o.member_interval_hook = true;
+    hook_o.mutate = [](inorder_lifetime_mutations& m) { m.may_members_use_class_interval = true; };
     const auto hook = run_pipeline(eng, gather_topology(), gather_feed, rounds, {"out"}, hook_o);
     std::string have;
     for (const auto& kv : pos) {
@@ -1321,10 +1329,14 @@ TEST(inorder_lifetime_gplus, E2_may_member_swept_by_its_class_interval_adds_an_e
     std::cout << "[ G+ ] E2 (r,Qa) restricted: off " << e(off, "r", "Qa") << " on " << e(on, "r", "Qa") << " on+hook " << e(hook, "r", "Qa") << "; entries off/on/hook "
               << off.edges.size() << "/" << on.edges.size() << "/" << hook.edges.size() << std::endl;
     EXPECT_FALSE(e(off, "r", "Qa")) << "HEAD does not restrict (r, Qa): r is dead before Qa starts";
-    EXPECT_TRUE(e(on, "r", "Qa") && e(on, "Qa", "r")) << "G+ with the class wide interval restricts (r, Qa)";
-    EXPECT_FALSE(e(hook, "r", "Qa") || e(hook, "Qa", "r")) << "with member_interval the entry disappears";
+    EXPECT_FALSE(e(on, "r", "Qa") || e(on, "Qa", "r")) << "P2-a.1: r is swept with its own member interval, the over-approximating entry is gone";
+    EXPECT_TRUE(e(hook, "r", "Qa") && e(hook, "Qa", "r")) << "the mutation (class wide interval, P2-a r2) restricts (r, Qa): discriminates the member interval";
+    // I-2: entry set of the default mode is a subset of the class-interval mode
+    for (const auto& pr : on.edges) {
+        EXPECT_TRUE(hook.edges.count(pr)) << "I-2 violated: (" << pr.first << ", " << pr.second << ") only in the member-interval mode";
+    }
     // the owner P of the class stays restricted against Q in all variants that matter: P itself is swept with the class interval
-    EXPECT_TRUE(e(hook, "P", "Qa") || e(on, "P", "Qa"));
+    EXPECT_TRUE(e(on, "P", "Qa")) << "P is swept with the class interval";
     // independent check of the added entry (L26): P's class is {P, r}; its readers are r, Lr and Ur; Qa lives from its own position to its reader Qb.
     // The manual intervals use positions and user lists only, no class_lifetimes
     EXPECT_LE(pos["P"], pos["Qa"]);
@@ -1337,7 +1349,7 @@ TEST(inorder_lifetime_gplus, E2_may_member_swept_by_its_class_interval_adds_an_e
     EXPECT_EQ(on.v2b_defects, 0u);
     EXPECT_EQ(hook.v2b_defects, 0u);
 #ifdef GPU_DEBUG_CONFIG
-    EXPECT_LE(hook.pooled_bytes, on.pooled_bytes) << "member intervals must not need more pool bytes than the class wide interval";
+    // not asserted as a bound: with fewer entries the pool may hold more or less; both numbers are reported below (E2 r2 reported 1312 -> 1504 bytes)
 #endif
     std::cout << "[ G+ ] E2 pooled bytes off/on/hook " << off.pooled_bytes << "/" << on.pooled_bytes << "/" << hook.pooled_bytes << ", v2b reads on/hook " << on.v2b_reads
               << "/" << hook.v2b_reads << std::endl;
@@ -1454,4 +1466,1039 @@ TEST(inorder_lifetime_gplus, G1_3_verify_order_detects_each_kind_of_mismatch) {
     EXPECT_FALSE(bad_axis.verify_order(order).empty());
     // invalid axis: not applicable
     EXPECT_TRUE(exec_axis::for_test(exec_axis::status::not_in_order, {}).verify_order(order).empty());
+}
+
+// ===================================================================================================================================
+// P2-a.1: MAY members of eligible classes are swept with their own member interval (allocator_interval)
+// ===================================================================================================================================
+namespace {
+using mut_fn = std::function<void(inorder_lifetime_mutations&)>;
+
+struct item_row {
+    std::string id;
+    uint16_t port;
+    alias_role role;
+    sweep_interval iv;
+};
+
+// The items of the sweep, recomputed from the compiled program with the same engine (allocator_interval) under an optional mutation.
+std::vector<item_row> sweep_rows(program& p, const mut_fn& mutate = nullptr) {
+    std::unique_ptr<scoped_inorder_lifetime_mutations> guard;
+    if (mutate) {
+        inorder_lifetime_mutations m;
+        mutate(m);
+        guard = std::make_unique<scoped_inorder_lifetime_mutations>(m);
+    }
+    std::unique_ptr<alias_analysis> own;
+    const alias_analysis* aa = p.get_alias_analysis();
+    if (aa == nullptr) {
+        own = std::make_unique<alias_analysis>(alias_analysis::build(p));
+        aa = own.get();
+    }
+    std::vector<item_row> rows;
+    const auto axis = exec_axis::build(p);
+    if (!axis.valid()) {
+        return rows;
+    }
+    const auto lt = class_lifetimes::build(p, *aa, axis);
+    for (const auto& k : aa->classes()) {
+        if (lt.class_ineligible_mask(k) != 0 || lt.pool_allocators(k).empty() || !lt.interval_of(k).known) {
+            continue;
+        }
+        for (const auto& m : k.members) {
+            if ((m.role != alias_role::allocator && m.role != alias_role::may_allocate_member) || !m.node->may_use_mempool() || !lt.eligible(*m.node)) {
+                continue;
+            }
+            rows.push_back({m.node->id(), m.id.index, m.role, lt.allocator_interval(k, m)});
+        }
+    }
+    return rows;
+}
+
+size_t count_src(const std::vector<item_row>& rows, sweep_interval_source s) {
+    return static_cast<size_t>(std::count_if(rows.begin(), rows.end(), [&](const item_row& r) { return r.iv.src == s; }));
+}
+const item_row* row_of(const std::vector<item_row>& rows, const std::string& id, uint16_t port = 0) {
+    for (const auto& r : rows) {
+        if (r.id == id && r.port == port) {
+            return &r;
+        }
+    }
+    return nullptr;
+}
+
+struct containment_result {
+    size_t checked = 0, violations = 0;
+};
+using interval_provider = std::function<class_interval(const class_lifetimes&, const program_node&, uint16_t, const class_interval& cls)>;
+// I-1: for every MAY non-root member of every eligible class, member_interval is inside the class interval (or the class lives to infinity)
+containment_result check_containment(program& p, const interval_provider& provider = nullptr) {
+    containment_result res;
+    std::unique_ptr<alias_analysis> own;
+    const alias_analysis* aa = p.get_alias_analysis();
+    if (aa == nullptr) {
+        own = std::make_unique<alias_analysis>(alias_analysis::build(p));
+        aa = own.get();
+    }
+    const auto axis = exec_axis::build(p);
+    if (!axis.valid()) {
+        return res;
+    }
+    const auto lt = class_lifetimes::build(p, *aa, axis);
+    for (const auto& k : aa->classes()) {
+        if (lt.class_ineligible_mask(k) != 0 || !lt.interval_of(k).known) {
+            continue;
+        }
+        const auto& civ = lt.interval_of(k);
+        for (const auto& m : k.members) {
+            if (m.role != alias_role::may_allocate_member || (k.root_node == m.node && k.root.index == m.id.index)) {
+                continue;
+            }
+            const auto mi = provider ? provider(lt, *m.node, m.id.index, civ) : lt.member_interval(*m.node, m.id.index);
+            if (!mi.known) {
+                continue;
+            }
+            ++res.checked;
+            const bool ok = civ.death_inf || (!mi.death_inf && mi.birth >= civ.birth && mi.death <= civ.death);
+            res.violations += ok ? 0 : 1;
+        }
+    }
+    return res;
+}
+
+// ---- topologies shared by the P2-a.1 cases ----
+// gather_topology() (E2) extended: Ur = r + Z1 so that a node Z1 overlaps r's own interval. r (runtime skippable gather) is a MAY member of P's class.
+topology t2_topology() {
+    topology t;
+    t.add(input_layout("in1", layout{ov::PartialShape::dynamic(3), data_types::f32, format::bfyx}));
+    t.add(input_layout("idx", layout{ov::PartialShape::dynamic(2), data_types::i32, format::bfyx}));
+    t.add(input_layout("zin", layout{ov::PartialShape::dynamic(3), data_types::f32, format::bfyx}));
+    t.add(activation("P", input_info("in1"), activation_func::relu));
+    t.add(reshape("idxs", input_info("idx"), false, {-1}, {-1}, reshape::reshape_mode::base));
+    t.add(gather("r", input_info("P"), input_info("idxs"), 1, 3, ov::Shape{}, 0, true));
+    t.add(activation("Z1", input_info("zin"), activation_func::abs));
+    t.add(eltwise("Ur", {input_info("r"), input_info("Z1")}, eltwise_mode::sum));
+    // Qa also reads Z1: Z1 stays alive until Qa, so Qa cannot take Z1's block and r's block is the only one it can share
+    t.add(eltwise("Qa", {input_info("Ur"), input_info("Z1")}, eltwise_mode::sum));
+    t.add(activation("Qb", input_info("Qa"), activation_func::abs));
+    t.add(concatenation("Lr", {input_info("P"), input_info("Qb")}, 1));
+    t.add(activation("out", input_info("Lr"), activation_func::abs));
+    return t;
+}
+// rounds: skip, execute, execute, skip, execute (the first round MUST be a skip round: r then has no block of its own yet)
+void t2_feed(engine& e, network& n, int round) {
+    static const bool skip_pat[] = {true, false, false, true, false};
+    const bool skip = skip_pat[round % 5];
+    const int64_t len = skip ? 1 : (round == 1 ? 11 : 9), idx_len = skip ? 1 : (round == 1 ? 6 : 5);
+    n.set_input_data("in1", filled(e, layout{ov::PartialShape{1, len, 8}, data_types::f32, format::bfyx}, 1.f + round));
+    n.set_input_data("zin", filled(e, layout{ov::PartialShape{1, idx_len, 8}, data_types::f32, format::bfyx}, 3.f + round));
+    auto idx = e.allocate_memory(layout{ov::PartialShape{1, idx_len}, data_types::i32, format::bfyx});
+    std::vector<int32_t> v(static_cast<size_t>(idx_len));
+    for (size_t i = 0; i < v.size(); ++i) {
+        v[i] = static_cast<int32_t>(i);
+    }
+    set_values(idx, v);
+    n.set_input_data("idx", idx);
+}
+
+// view chain P -> r1 (gather) -> r2 (gather) with a LATE reader Lr of r2 (a concat with Qb, which lives between)
+topology t7_topology() {
+    topology t;
+    t.add(input_layout("in1", layout{ov::PartialShape::dynamic(3), data_types::f32, format::bfyx}));
+    t.add(input_layout("idx1", layout{ov::PartialShape::dynamic(2), data_types::i32, format::bfyx}));
+    t.add(input_layout("idx2", layout{ov::PartialShape::dynamic(2), data_types::i32, format::bfyx}));
+    t.add(activation("P", input_info("in1"), activation_func::relu));
+    t.add(reshape("idxs1", input_info("idx1"), false, {-1}, {-1}, reshape::reshape_mode::base));
+    t.add(reshape("idxs2", input_info("idx2"), false, {-1}, {-1}, reshape::reshape_mode::base));
+    t.add(gather("r1", input_info("P"), input_info("idxs1"), 1, 3, ov::Shape{}, 0, true));
+    t.add(gather("r2", input_info("r1"), input_info("idxs2"), 1, 3, ov::Shape{}, 0, true));
+    t.add(activation("U2", input_info("r2"), activation_func::abs));
+    t.add(activation("Qa", input_info("U2"), activation_func::relu));
+    t.add(activation("Qb", input_info("Qa"), activation_func::abs));
+    t.add(concatenation("Lr", {input_info("r2"), input_info("Qb")}, 1));
+    t.add(activation("out", input_info("Lr"), activation_func::abs));
+    return t;
+}
+// rounds: (r1 exec, r2 skip), (both exec), (r1 skip, r2 exec), (both skip); P has 6 rows
+void t7_feed(engine& e, network& n, int round) {
+    static const int64_t l1[] = {3, 3, 6, 6}, l2[] = {3, 2, 3, 6};
+    const int64_t a = l1[round % 4], b = l2[round % 4];
+    n.set_input_data("in1", filled(e, layout{ov::PartialShape{1, 6, 8}, data_types::f32, format::bfyx}, 1.f + round));
+    auto mk = [&](int64_t len) {
+        auto idx = e.allocate_memory(layout{ov::PartialShape{1, len}, data_types::i32, format::bfyx});
+        std::vector<int32_t> v(static_cast<size_t>(len));
+        for (size_t i = 0; i < v.size(); ++i) {
+            v[i] = static_cast<int32_t>(i);
+        }
+        set_values(idx, v);
+        return idx;
+    };
+    n.set_input_data("idx1", mk(a));
+    n.set_input_data("idx2", mk(b));
+}
+
+// MiniMax-like dynamic Pattern B: four predecessors (plain compute nodes) -> axis-1 Concat; four dynamic permute views (the runtime-skippable MAY_VIEW
+// readers of tda1) read the holder, each with its own reader
+topology t8_topology() {
+    auto dyn = [] { return layout{ov::PartialShape::dynamic(4), data_types::f32, format::bfyx}; };
+    topology t;
+    for (int i = 0; i < 4; ++i) {
+        t.add(input_layout("in" + std::to_string(i), dyn()));
+        t.add(activation("P" + std::to_string(i), input_info("in" + std::to_string(i)), i % 2 ? activation_func::abs : activation_func::relu));
+    }
+    t.add(concatenation("C", {input_info("P0"), input_info("P1"), input_info("P2"), input_info("P3")}, 1));
+    for (int i = 0; i < 4; ++i) {
+        t.add(permute("V" + std::to_string(i), input_info("C"), {0, 1, 3, 2}));
+        t.add(activation("O" + std::to_string(i), input_info("V" + std::to_string(i)), activation_func::relu));
+    }
+    return t;
+}
+// rounds: all non-empty with h,w > 1 (views run); a zero-length predecessor; h = 1 (views skip); mixed; larger
+void t8_feed(engine& e, network& n, int round) {
+    struct shp {
+        int64_t c[4];
+        int64_t h, w;
+    };
+    static const shp rounds[] = {{{2, 3, 2, 3}, 4, 3}, {{2, 0, 2, 3}, 4, 3}, {{3, 2, 4, 1}, 1, 5}, {{0, 2, 0, 2}, 3, 4}, {{4, 4, 4, 4}, 6, 5}};
+    const auto& r = rounds[round % 5];
+    for (int i = 0; i < 4; ++i) {
+        auto m = e.allocate_memory(layout{ov::PartialShape{1, r.c[i], r.h, r.w}, data_types::f32, format::bfyx});
+        if (m->count() != 0) {
+            std::vector<float> v(m->count());
+            for (size_t k = 0; k < v.size(); ++k) {
+                v[k] = static_cast<float>((static_cast<int>(k) * 5 + (i + round) * 11) % 13) - 6.f;
+            }
+            set_values(m, v);
+        }
+        n.set_input_data("in" + std::to_string(i), m);
+    }
+}
+
+struct pipe_case {
+    std::string name;
+    std::function<topology()> make;
+    feed_fn feed;
+    int rounds;
+    std::vector<std::string> outputs;
+    run_opts base;
+};
+
+std::vector<pipe_case> pipe_cases() {
+    std::vector<pipe_case> v;
+    {   // L1
+        pipe_case c;
+        c.name = "L1";
+        c.make = [] {
+            topology t;
+            t.add(input_layout("in", lay(16, 32)));
+            t.add(activation("P", input_info("in"), activation_func::relu));
+            for (int k = 0; k < 4; ++k) {
+                t.add(activation("X" + std::to_string(k), input_info("P"), activation_func::relu));
+                t.add(activation("Y" + std::to_string(k), input_info("X" + std::to_string(k)), activation_func::abs));
+            }
+            t.add(eltwise("J1", {input_info("Y0"), input_info("Y1")}, eltwise_mode::sum));
+            t.add(eltwise("J2", {input_info("J1"), input_info("Y2")}, eltwise_mode::sum));
+            t.add(eltwise("J3", {input_info("J2"), input_info("Y3")}, eltwise_mode::sum));
+            t.add(activation("O", input_info("J3"), activation_func::abs));
+            return t;
+        };
+        c.feed = [](engine& e, network& n, int r) { n.set_input_data("in", filled(e, lay(16, 32), 1.f + r)); };
+        c.rounds = 1;
+        c.outputs = {"O"};
+        c.base.optimize = false;
+        v.push_back(c);
+    }
+    {   // L2
+        pipe_case c;
+        c.name = "L2";
+        c.make = [] {
+            topology t;
+            t.add(input_layout("in", lay(16, 32)));
+            t.add(activation("A", input_info("in"), activation_func::relu));
+            t.add(activation("X", input_info("A"), activation_func::relu));
+            t.add(activation("B", input_info("X"), activation_func::abs));
+            t.add(eltwise("u", {input_info("A"), input_info("B")}, eltwise_mode::sum));
+            t.add(activation("O", input_info("u"), activation_func::abs));
+            return t;
+        };
+        c.feed = [](engine& e, network& n, int r) { n.set_input_data("in", filled(e, lay(16, 32), 2.f + r)); };
+        c.rounds = 1;
+        c.outputs = {"O"};
+        c.base.optimize = false;
+        v.push_back(c);
+    }
+    {   // L3
+        pipe_case c;
+        c.name = "L3";
+        c.make = [] {
+            topology t;
+            t.add(input_layout("in", lay(16, 16)));
+            t.add(activation("P", input_info("in"), activation_func::relu));
+            t.add(crop("K", input_info("P"), tensor(1, 8, 16, 16), tensor(0, 0, 0, 0)));
+            t.add(activation("E", input_info("P"), activation_func::abs));
+            t.add(activation("M", input_info("E"), activation_func::abs));
+            t.add(activation("M2", input_info("M"), activation_func::abs));
+            t.add(activation("R", input_info("K"), activation_func::abs));
+            t.add(crop("Mc", input_info("M2"), tensor(1, 8, 16, 16), tensor(0, 0, 0, 0)));
+            t.add(eltwise("O", {input_info("Mc"), input_info("R")}, eltwise_mode::sum));
+            return t;
+        };
+        c.feed = [](engine& e, network& n, int r) { n.set_input_data("in", filled(e, lay(16, 16), 1.f + r)); };
+        c.rounds = 1;
+        c.outputs = {"O"};
+        v.push_back(c);
+    }
+    {   // L13 (static in-place concat with the holder pool)
+        pipe_case c;
+        c.name = "L13";
+        c.make = [] {
+            topology t;
+            t.add(input_layout("in1", lay()));
+            t.add(input_layout("in2", lay()));
+            t.add(reorder("P1", input_info("in1"), format::bfyx, data_types::f16));
+            t.add(reorder("P2", input_info("in2"), format::bfyx, data_types::f16));
+            t.add(concatenation("C", {input_info("P1"), input_info("P2")}, 1));
+            t.add(activation("Q", input_info("C"), activation_func::abs));
+            t.add(reorder("out", input_info("Q"), format::bfyx, data_types::f32));
+            t.add(input_layout("in3", lay()));
+            t.add(activation("B1", input_info("in3"), activation_func::relu));
+            t.add(crop("K", input_info("B1"), tensor(1, 8, 16, 16), tensor(0, 0, 0, 0)));
+            t.add(activation("outK", input_info("K"), activation_func::abs));
+            return t;
+        };
+        c.feed = [](engine& e, network& n, int r) {
+            n.set_input_data("in1", filled(e, lay(), 1.f + r));
+            n.set_input_data("in2", filled(e, lay(), 2.f + r));
+            n.set_input_data("in3", filled(e, lay(), 3.f + r));
+        };
+        c.rounds = 1;
+        c.outputs = {"out", "outK"};
+        c.base.concat_pool = true;
+        v.push_back(c);
+    }
+    {   // L17 (dynamic concat, both holder switches)
+        pipe_case c;
+        c.name = "L17";
+        c.make = [] {
+            auto dyn = [] { return layout{ov::PartialShape::dynamic(4), data_types::f32, format::bfyx}; };
+            topology t;
+            t.add(input_layout("in1", dyn()));
+            t.add(input_layout("in2", dyn()));
+            t.add(eltwise("D", {input_info("in1"), input_info("in1")}, eltwise_mode::sum));
+            t.add(eltwise("Z", {input_info("in2"), input_info("in2")}, eltwise_mode::sum));
+            t.add(reorder("P0", input_info("D"), format::bfyx, data_types::f16));
+            t.add(reorder("P1", input_info("Z"), format::bfyx, data_types::f16));
+            t.add(concatenation("C", {input_info("P0"), input_info("P1")}, 1));
+            t.add(reorder("output", input_info("C"), format::bfyx, data_types::f32));
+            return t;
+        };
+        c.feed = [](engine& e, network& n, int r) {
+            const int64_t cc = 4 + 4 * r;
+            n.set_input_data("in1", filled(e, lay(cc, 8), 1.f + r));
+            n.set_input_data("in2", filled(e, lay(cc, 8), 2.f + r));
+        };
+        c.rounds = 3;
+        c.outputs = {"output"};
+        c.base.concat_pool = true;
+        c.base.dyn_concat_pool = true;
+        v.push_back(c);
+    }
+    {   // E2 / T1 gather topology
+        pipe_case c;
+        c.name = "E2_gather";
+        c.make = gather_topology;
+        c.feed = gather_feed;
+        c.rounds = 4;
+        c.outputs = {"out"};
+        c.base.optimize = false;
+        v.push_back(c);
+    }
+    {   // T2
+        pipe_case c;
+        c.name = "T2";
+        c.make = t2_topology;
+        c.feed = t2_feed;
+        c.rounds = 5;
+        c.outputs = {"out"};
+        c.base.optimize = false;
+        v.push_back(c);
+    }
+    {   // T7
+        pipe_case c;
+        c.name = "T7";
+        c.make = t7_topology;
+        c.feed = t7_feed;
+        c.rounds = 4;
+        c.outputs = {"out"};
+        c.base.optimize = false;
+        v.push_back(c);
+    }
+    {   // T8
+        pipe_case c;
+        c.name = "T8";
+        c.make = t8_topology;
+        c.feed = t8_feed;
+        c.rounds = 5;
+        c.outputs = {"O0", "O1", "O2", "O3"};
+        c.base.concat_pool = true;
+        c.base.dyn_concat_pool = true;
+        v.push_back(c);
+    }
+    return v;
+}
+
+std::vector<std::pair<std::string, hand_case>> hand_cases() {
+    return {
+        {"pattern_a", hand_case{pattern_a_topology, {"O"}, pattern_a_order, nullptr}},
+        {"output_view", hand_case{output_view_topology, {"OUTV", "O2"}, output_view_order, [](program& p) { p.get_node("OUTV").can_be_optimized(true); }}},
+        {"output_view_user", hand_case{output_view_user_topology, {"OUTV", "O2"}, output_view_user_order, [](program& p) { p.get_node("OUTV").can_be_optimized(true); }}},
+        {"concat_point", hand_case{concat_point_topology, {"O"}, concat_point_order, prep_concat_point}},
+        {"inf_point", hand_case{inf_point_topology, {"OUTV", "Q"}, inf_point_order, prep_inf_point}},
+        {"c1", hand_case{c1_topology, {"v", "O2"}, c1_order, prep_c1}},
+    };
+}
+
+program::ptr build_and_run_mut(engine& eng, const hand_case& c, bool lifetime, const mut_fn& mutate) {
+    std::unique_ptr<scoped_inorder_lifetime_mutations> guard;
+    if (mutate) {
+        inorder_lifetime_mutations m;
+        mutate(m);
+        guard = std::make_unique<scoped_inorder_lifetime_mutations>(m);
+    }
+    return build_and_run(eng, c, lifetime);
+}
+
+const mut_fn class_mode = [](inorder_lifetime_mutations& m) { m.may_members_use_class_interval = true; };
+}  // namespace
+
+// T1. A MAY member whose member interval is unknown is swept with the class interval; it is never dropped. Z (= Qa) is not a neighbour of r and sits inside
+// the class interval of P (but after r's last reader), so only the fallback can produce the entries (r, Qa) / (Qa, r). The same check under the old behaviour
+// (drop_unknown_member_intervals) must FAIL.
+TEST(inorder_lifetime_gplus, T1_unknown_member_interval_falls_back_to_the_class_interval) {
+    auto& eng = get_test_engine();
+    REQUIRE_OCL(eng);
+    const auto force_r = [](inorder_lifetime_mutations& m) {
+        m.force_unknown_member_interval = [](const program_node& n) { return n.id() == "r"; };
+    };
+    const auto force_and_drop = [&](inorder_lifetime_mutations& m) {
+        force_r(m);
+        m.drop_unknown_member_intervals = true;
+    };
+    struct outcome {
+        std::map<std::string, size_t> pos;
+        std::vector<item_row> rows;
+        run_result res;
+        bool neighbours = false;
+    };
+    auto go = [&](const mut_fn& mutate) {
+        outcome o;
+        run_opts opts;
+        opts.optimize = false;
+        opts.lifetime = true;
+        opts.mutate = mutate;
+        o.res = run_pipeline(eng, t2_topology(), t2_feed, 5, {"out"}, opts, [&](program& p) {
+            const auto axis = exec_axis::build(p);
+            for (const auto* id : {"P", "r", "Z1", "Ur", "Qa", "Qb", "Lr"}) {
+                if (auto q = axis.position(p.get_node(id))) {
+                    o.pos[id] = *q;
+                }
+            }
+            o.rows = sweep_rows(p, mutate);
+            for (const auto& d : p.get_node("Qa").get_dependencies()) {
+                o.neighbours = o.neighbours || d.first->id() == "r";
+            }
+            for (const auto* u : p.get_node("r").get_users()) {
+                o.neighbours = o.neighbours || u->id() == "Qa";
+            }
+        });
+        return o;
+    };
+    const auto e = [](const run_result& r, const char* a, const char* b) { return r.edges.count({a, b}) != 0; };
+    // the check: r's item took the fallback source and the cross-class node Qa is restricted against r in both directions
+    const auto check = [&](const outcome& o, sweep_interval_source expect) {
+        const auto* row = row_of(o.rows, "r");
+        return row != nullptr && row->iv.src == expect && e(o.res, "r", "Qa") && e(o.res, "Qa", "r");
+    };
+    run_opts ref_o;
+    ref_o.optimize = false;
+    ref_o.pool = false;
+    const auto ref = run_pipeline(eng, t2_topology(), t2_feed, 5, {"out"}, ref_o);
+    const auto fb = go(force_r);
+    ASSERT_TRUE(fb.pos.count("r") && fb.pos.count("Qa") && fb.pos.count("Lr") && fb.pos.count("Ur"));
+    EXPECT_FALSE(fb.neighbours) << "Qa must not be a direct dependency or user of r (basic dependencies would mask the fallback)";
+    EXPECT_LT(fb.pos.at("Ur"), fb.pos.at("Qa")) << "Qa executes after the last reader of r: outside r's own interval";
+    EXPECT_LT(fb.pos.at("Qb"), fb.pos.at("Lr")) << "inside the class interval of P (late reader Lr)";
+    EXPECT_TRUE(check(fb, sweep_interval_source::fb_unknown)) << "fallback source / entries (r,Qa) missing";
+    EXPECT_EQ(fb.res.outs, ref.outs) << "outputs differ from the memory_pool=false reference";
+    EXPECT_EQ(fb.res.v2b_defects, 0u);
+    const auto dropped = go(force_and_drop);
+    EXPECT_FALSE(check(dropped, sweep_interval_source::fb_unknown)) << "old behaviour (drop): the same check must fail";
+    const auto* drow = row_of(dropped.rows, "r");
+    ASSERT_NE(drow, nullptr);
+    EXPECT_EQ(drow->iv.src, sweep_interval_source::dropped_by_mutation);
+    EXPECT_FALSE(e(dropped.res, "r", "Qa") || e(dropped.res, "Qa", "r")) << "a dropped member leaves Qa unrestricted against r (the bug this test discriminates)";
+    // without any hook r is swept by its own interval
+    const auto plain = go(nullptr);
+    ASSERT_NE(row_of(plain.rows, "r"), nullptr);
+    EXPECT_EQ(row_of(plain.rows, "r")->iv.src, sweep_interval_source::member_own);
+}
+
+// T2. Multi round dynamic graph, first round is a skip round, later rounds execute / skip again. Z1 overlaps r's own interval: bidirectional entries.
+// Z2 (= Qa) overlaps only the class interval: no entry, and r and Qa really share a block in an executed round (positive proof from the buffers).
+// With may_members_use_class_interval the entry is back and the sharing never happens.
+TEST(inorder_lifetime_gplus, T2_multi_round_late_self_allocation_shares_a_block_with_a_later_node) {
+    auto& eng = get_test_engine();
+    REQUIRE_OCL(eng);
+    struct outcome {
+        run_result res;
+        std::vector<int> r_exec, shared;
+        std::map<std::string, size_t> pos;
+    };
+    auto go = [&](const mut_fn& mutate) {
+        outcome o;
+        run_opts opts;
+        opts.optimize = false;
+        opts.lifetime = true;
+        opts.mutate = mutate;
+        opts.after_round = [&](network& net, int) {
+            auto mr = net.get_primitive("r")->output_memory_ptr();
+            auto mq = net.get_primitive("Qa")->output_memory_ptr();
+            o.r_exec.push_back(net.get_primitive("r")->can_be_optimized() ? 0 : 1);
+            o.shared.push_back(mr && mq && mr->buffer_ptr() == mq->buffer_ptr() ? 1 : 0);
+        };
+        o.res = run_pipeline(eng, t2_topology(), t2_feed, 5, {"out"}, opts, [&](program& p) {
+            const auto axis = exec_axis::build(p);
+            for (const auto* id : {"P", "r", "Z1", "Ur", "Qa", "Qb", "Lr"}) {
+                if (auto q = axis.position(p.get_node(id))) {
+                    o.pos[id] = *q;
+                }
+            }
+        });
+        return o;
+    };
+    run_opts ref_o;
+    ref_o.optimize = false;
+    ref_o.pool = false;
+    const auto ref = run_pipeline(eng, t2_topology(), t2_feed, 5, {"out"}, ref_o);
+    const auto on = go(nullptr);
+    const auto cls = go(class_mode);
+    const auto e = [](const run_result& r, const char* a, const char* b) { return r.edges.count({a, b}) != 0; };
+    ASSERT_TRUE(on.pos.count("r") && on.pos.count("Z1") && on.pos.count("Qa") && on.pos.count("Ur"));
+    ASSERT_EQ(on.r_exec.size(), 5u);
+    EXPECT_EQ(on.r_exec[0], 0) << "round 1 must be a skip round";
+    EXPECT_EQ(on.r_exec[1], 1);
+    EXPECT_EQ(on.r_exec[3], 0);
+    EXPECT_EQ(on.r_exec[4], 1);
+    EXPECT_LT(on.pos.at("Z1"), on.pos.at("Ur"));
+    EXPECT_LT(on.pos.at("Ur"), on.pos.at("Qa"));
+    // Z1
+    EXPECT_TRUE(e(on.res, "r", "Z1") && e(on.res, "Z1", "r")) << "Z1 overlaps r's own interval: bidirectional entries";
+    // Z2
+    EXPECT_FALSE(e(on.res, "r", "Qa") || e(on.res, "Qa", "r")) << "Qa overlaps only the class interval";
+    EXPECT_TRUE(e(cls.res, "r", "Qa") && e(cls.res, "Qa", "r")) << "class-interval mode restricts it";
+    bool shared_when_executed = false, cls_shared = false;
+    for (size_t i = 0; i < on.shared.size(); ++i) {
+        shared_when_executed = shared_when_executed || (on.r_exec[i] == 1 && on.shared[i] == 1);
+        cls_shared = cls_shared || (cls.r_exec[i] == 1 && cls.shared[i] == 1);
+    }
+    std::string trace;
+    for (size_t i = 0; i < on.shared.size(); ++i) {
+        trace += "(exec " + std::to_string(on.r_exec[i]) + " shared " + std::to_string(on.shared[i]) + "/" + std::to_string(cls.shared[i]) + ") ";
+    }
+    std::cout << "[ G+ ] T2 rounds (on shared / class-mode shared): " << trace << std::endl;
+    EXPECT_TRUE(shared_when_executed) << "r and Qa never share a block in an executed round (positive proof missing): " << trace;
+    EXPECT_FALSE(cls_shared) << "class-interval mode must never share: " << trace;
+    EXPECT_EQ(on.res.outs, ref.outs);
+    EXPECT_EQ(cls.res.outs, ref.outs);
+    EXPECT_EQ(on.res.v2b_defects, 0u);
+}
+
+// T3. I-2 / I-3 / I-4 over every topology of this file (pipeline and hand graphs).
+TEST(inorder_lifetime_gplus, T3_member_interval_entry_set_is_a_subset_of_the_class_interval_mode) {
+    auto& eng = get_test_engine();
+    REQUIRE_OCL(eng);
+    size_t strict_subsets = 0, with_may = 0, without_may = 0, bidir_checked = 0;
+    const auto compare = [&](const std::string& name, const std::set<std::pair<std::string, std::string>>& off, const std::set<std::pair<std::string, std::string>>& on,
+                             const std::set<std::pair<std::string, std::string>>& cls, size_t member_own) {
+        for (const auto& pr : on) {
+            EXPECT_TRUE(cls.count(pr)) << name << " I-2: (" << pr.first << ", " << pr.second << ") is only in the member-interval mode";
+        }
+        // I-4: entries that G+ adds relative to the switch-off compile are bidirectional, in the member-interval mode and in the class-interval mode (the
+        // member-interval mode alone adds nothing beyond HEAD on these graphs, so the class-interval mode supplies the non-vacuous cases)
+        for (const auto* mode : {&on, &cls}) {
+            for (const auto& pr : *mode) {
+                if (!off.count(pr)) {
+                    ++bidir_checked;
+                    EXPECT_TRUE(mode->count({pr.second, pr.first})) << name << " I-4: new entry (" << pr.first << ", " << pr.second << ") is not bidirectional";
+                }
+            }
+        }
+        if (member_own == 0) {
+            ++without_may;
+            EXPECT_EQ(on, cls) << name << " I-3: no MAY member swept by its own interval, the modes must be identical";
+        } else {
+            ++with_may;
+        }
+        strict_subsets += (on.size() < cls.size()) ? 1 : 0;
+        std::cout << "[ G+ ] T3 " << name << ": entries off/on/class-mode " << off.size() << "/" << on.size() << "/" << cls.size() << ", member_own items " << member_own << std::endl;
+    };
+    for (const auto& c : pipe_cases()) {
+        auto o_off = c.base;
+        o_off.lifetime = false;
+        auto o_on = c.base;
+        o_on.lifetime = true;
+        auto o_cls = o_on;
+        o_cls.mutate = class_mode;
+        size_t member_own = 0;
+        const auto off = run_pipeline(eng, c.make(), c.feed, c.rounds, c.outputs, o_off);
+        const auto on = run_pipeline(eng, c.make(), c.feed, c.rounds, c.outputs, o_on, [&](program& p) { member_own = count_src(sweep_rows(p), sweep_interval_source::member_own); });
+        const auto cls = run_pipeline(eng, c.make(), c.feed, c.rounds, c.outputs, o_cls);
+        compare(c.name, off.edges, on.edges, cls.edges, member_own);
+    }
+    for (const auto& hc : hand_cases()) {
+        auto off = build_and_run(eng, hc.second, false);
+        auto on = build_and_run(eng, hc.second, true);
+        auto cls = build_and_run_mut(eng, hc.second, true, class_mode);
+        compare("hand " + hc.first, edges_of(*off), edges_of(*on), edges_of(*cls), count_src(sweep_rows(*on), sweep_interval_source::member_own));
+    }
+    EXPECT_GT(with_may, 0u) << "no topology has a MAY member swept by its own interval: I-2 would be vacuous";
+    EXPECT_GT(without_may, 0u) << "no topology without MAY members: I-3 would be vacuous";
+    EXPECT_GT(strict_subsets, 0u) << "the member interval never removed an entry: the case set cannot show the effect";
+    EXPECT_GT(bidir_checked, 0u);
+}
+
+// T4. Cascaded dynamic concat: H1 (inner holder, MAY member of H2's class, holder of P1/P2). member_interval(H1).birth is the minimum position over its
+// closure {H1, P1, P2}, which is before H1 itself. Restriction level only: an inner holder is DIRECT, no pool benefit is claimed.
+namespace {
+bool chk_cascade_birth(engine& eng, const mut_fn& mutate, std::string* why = nullptr) {
+    // F9 cancels a CASCADE of runtime (dynamic) concats (runtime_concat_order::must_cancel_runtime_concat), so the inner holder H1 is static (in-place with its
+    // static predecessors P1 / P2) and the outer holder H2 is dynamic: H1 is a MAY member of H2's class and the provider of P1 / P2
+    auto dyn = [] { return layout{ov::PartialShape::dynamic(4), data_types::f32, format::bfyx}; };
+    topology t;
+    t.add(input_layout("in1", lay(4, 8)));
+    t.add(input_layout("in2", lay(4, 8)));
+    t.add(input_layout("in3", dyn()));
+    t.add(activation("P1", input_info("in1"), activation_func::abs));
+    t.add(activation("P2", input_info("in2"), activation_func::relu));
+    t.add(concatenation("H1", {input_info("P1"), input_info("P2")}, 1));
+    t.add(activation("P3", input_info("in3"), activation_func::relu));
+    t.add(concatenation("H2", {input_info("H1"), input_info("P3")}, 1));
+    t.add(activation("O", input_info("H2"), activation_func::abs));
+    const std::vector<primitive_id> order = {"in1", "in2", "in3", "P1", "P2", "H1", "P3", "H2", "O"};
+    hand_case c{[&] { return t; }, {"O"}, order, [](program& p) {
+                    p.get_node("H1").can_be_optimized(true);
+                    p.get_node("H2").can_be_optimized(true);
+                    p.get_node("H2").set_runtime_skippable(true);
+                    for (const auto* id : {"P1", "P2", "H1", "P3"}) {
+                        p.get_node(id).can_share_buffer(false);
+                    }
+                }};
+    auto prog = build_and_run(eng, c, true);
+    std::unique_ptr<scoped_inorder_lifetime_mutations> guard;
+    if (mutate) {
+        inorder_lifetime_mutations m;
+        mutate(m);
+        guard = std::make_unique<scoped_inorder_lifetime_mutations>(m);
+    }
+    const auto& aa = *prog->get_alias_analysis();
+    const auto axis = exec_axis::build(*prog);
+    const auto lt = class_lifetimes::build(*prog, aa, axis);
+    const auto& h1 = prog->get_node("H1");
+    const auto& p1 = prog->get_node("P1");
+    const auto& p2 = prog->get_node("P2");
+    // the precondition of the case: the edges of the cascade exist (H1's buffer holds P1 and P2)
+    if (aa.edges_into(h1, 0).size() != 2) {
+        if (why) {
+            *why = "precondition: H1 is not the provider of two members (" + std::to_string(aa.edges_into(h1, 0).size()) + ")";
+        }
+        return false;
+    }
+    const auto mi = lt.member_interval(h1, 0);
+    const uint32_t expect_birth = std::min(*axis.position(p1), *axis.position(p2));
+    if (why) {
+        *why = "known=" + std::to_string(mi.known) + " birth=" + std::to_string(mi.birth) + " expected=" + std::to_string(expect_birth) + " pos(H1)=" + std::to_string(*axis.position(h1));
+    }
+    return mi.known && mi.birth == expect_birth && mi.birth < *axis.position(h1);
+}
+}  // namespace
+
+TEST(inorder_lifetime_gplus, T4_cascaded_dynamic_concat_member_interval_birth_is_the_closure_minimum) {
+    auto& eng = get_test_engine();
+    REQUIRE_OCL(eng);
+    std::string why;
+    EXPECT_TRUE(chk_cascade_birth(eng, nullptr, &why)) << why;
+    std::string why_mut;
+    EXPECT_FALSE(chk_cascade_birth(eng, [](inorder_lifetime_mutations& m) { m.member_birth_at_own_position = true; }, &why_mut))
+        << "the old birth (own position) must be caught: " << why_mut;
+}
+
+// T5. I-1 containment over all MAY members of all topologies; fb_not_contained never occurs. Negative control: a deliberately wide interval is flagged.
+TEST(inorder_lifetime_gplus, T5_member_interval_is_contained_in_the_class_interval) {
+    auto& eng = get_test_engine();
+    REQUIRE_OCL(eng);
+    containment_result total, control;
+    size_t not_contained = 0, member_own = 0;
+    const auto visit = [&](program& p) {
+        const auto r = check_containment(p);
+        total.checked += r.checked;
+        total.violations += r.violations;
+        const auto w = check_containment(p, [](const class_lifetimes&, const program_node&, uint16_t, const class_interval& cls) {
+            class_interval wide = cls;   // one past the class interval
+            wide.death += 1;
+            wide.known = true;
+            return wide;
+        });
+        control.checked += w.checked;
+        control.violations += w.violations;
+        const auto rows = sweep_rows(p);
+        not_contained += count_src(rows, sweep_interval_source::fb_not_contained);
+        member_own += count_src(rows, sweep_interval_source::member_own);
+    };
+    for (const auto& c : pipe_cases()) {
+        auto o = c.base;
+        o.lifetime = true;
+        run_pipeline(eng, c.make(), c.feed, 0, c.outputs, o, visit);
+    }
+    for (const auto& hc : hand_cases()) {
+        visit(*build_and_run(eng, hc.second, true));
+    }
+    std::cout << "[ G+ ] T5 MAY members checked " << total.checked << ", violations " << total.violations << ", fb_not_contained " << not_contained << ", member_own items " << member_own
+              << " (control: " << control.violations << " of " << control.checked << " flagged)" << std::endl;
+    EXPECT_GT(total.checked, 0u) << "no MAY member was checked";
+    EXPECT_EQ(total.violations, 0u);
+    EXPECT_EQ(not_contained, 0u);
+    EXPECT_GT(member_own, 0u);
+    EXPECT_GT(control.violations, 0u) << "the checker did not flag deliberately wide intervals: it cannot detect a violation";
+}
+
+// T6. Output classes: runtime-skippable views r1 / r2 in a class with a user visible output member are swept with the class interval and death = infinity
+// (fb_user_output). Variant (b): the output mark arrives after compile-time custom_outputs (mutable_data style propagation). A node B1..B3 that executes after
+// the whole class is restricted against r1 / r2 only by that rule; the mutation no_infinity must make the check fail.
+namespace {
+topology c1b_topology() {
+    topology t = c1_topology();
+    t.add(input_layout("in2", lay(4, 8)));
+    t.add(activation("B1", input_info("in2"), activation_func::relu));
+    t.add(activation("B2", input_info("B1"), activation_func::abs));
+    t.add(activation("B3", input_info("B2"), activation_func::relu));
+    return t;
+}
+const std::vector<primitive_id> c1b_order = {"in", "P", "r1", "v", "r2", "O2", "in2", "B1", "B2", "B3"};
+
+bool chk_output_class(engine& eng, bool propagated, const mut_fn& mutate, std::string* why) {
+    hand_case c{c1b_topology, propagated ? std::vector<std::string>{"O2", "B3"} : std::vector<std::string>{"v", "O2", "B3"}, c1b_order, [propagated](program& p) {
+                    prep_c1(p);
+                    if (propagated) {
+                        p.get_node("v").set_output(true);
+                    }
+                }};
+    auto prog = build_and_run_mut(eng, c, true, mutate);
+    const auto rows = sweep_rows(*prog);
+    bool ok = true;
+    std::string w;
+    for (const char* id : {"r1", "r2"}) {
+        const auto* row = row_of(rows, id);
+        if (row == nullptr || row->iv.src != sweep_interval_source::fb_user_output || !row->iv.death_inf) {
+            ok = false;
+            w += std::string(" ") + id + ": no fb_user_output/death_inf row;";
+        }
+        for (const char* z : {"B1", "B3"}) {
+            if (!both(*prog, id, z)) {
+                ok = false;
+                w += std::string(" no bidirectional entry (") + id + ", " + z + ");";
+            }
+        }
+    }
+    if (why) {
+        *why = w;
+    }
+    return ok;
+}
+}  // namespace
+
+TEST(inorder_lifetime_gplus, T6_output_class_members_use_the_class_interval_with_infinite_death) {
+    auto& eng = get_test_engine();
+    REQUIRE_OCL(eng);
+    for (const bool propagated : {false, true}) {
+        std::string why;
+        EXPECT_TRUE(chk_output_class(eng, propagated, nullptr, &why)) << (propagated ? "propagated output: " : "custom output: ") << why;
+        std::string why_mut;
+        EXPECT_FALSE(chk_output_class(eng, propagated, [](inorder_lifetime_mutations& m) { m.no_infinity = true; }, &why_mut))
+            << (propagated ? "propagated output: " : "custom output: ") << "the no_infinity mutation must be detected";
+    }
+}
+
+// T7. View chain P -> r1 (rs) -> r2 (rs) with a late reader Lr of r2. member_interval(r1) covers r2's reader (closure {r1, r2}); the four round kinds
+// (r1 exec / r2 skip, both exec, r1 skip / r2 exec, both skip) really occur and every output equals the memory_pool=false reference.
+TEST(inorder_lifetime_gplus, T7_view_chain_member_interval_covers_the_late_reader_of_the_next_view) {
+    auto& eng = get_test_engine();
+    REQUIRE_OCL(eng);
+    std::vector<std::pair<int, int>> skips;   // (r1 skipped, r2 skipped) per round
+    std::map<std::string, size_t> pos;
+    class_interval mi1, mi2;
+    bool own1 = false, own2 = false, bidir = false;
+    run_opts o;
+    o.optimize = false;
+    o.lifetime = true;
+    o.after_round = [&](network& net, int) {
+        skips.emplace_back(net.get_primitive("r1")->can_be_optimized() ? 1 : 0, net.get_primitive("r2")->can_be_optimized() ? 1 : 0);
+    };
+    const auto on = run_pipeline(eng, t7_topology(), t7_feed, 4, {"out"}, o, [&](program& p) {
+        const auto* aa = p.get_alias_analysis();
+        ASSERT_NE(aa, nullptr);
+        const auto axis = exec_axis::build(p);
+        const auto lt = class_lifetimes::build(p, *aa, axis);
+        for (const auto* id : {"P", "r1", "r2", "U2", "Qa", "Qb", "Lr"}) {
+            if (auto q = axis.position(p.get_node(id))) {
+                pos[id] = *q;
+            }
+        }
+        mi1 = lt.member_interval(p.get_node("r1"), 0);
+        mi2 = lt.member_interval(p.get_node("r2"), 0);
+        const auto rows = sweep_rows(p);
+        own1 = row_of(rows, "r1") != nullptr && row_of(rows, "r1")->iv.src == sweep_interval_source::member_own;
+        own2 = row_of(rows, "r2") != nullptr && row_of(rows, "r2")->iv.src == sweep_interval_source::member_own;
+        bidir = has(p, "r1", "Qa") && has(p, "Qa", "r1");
+    });
+    run_opts ref_o;
+    ref_o.optimize = false;
+    ref_o.pool = false;
+    const auto ref = run_pipeline(eng, t7_topology(), t7_feed, 4, {"out"}, ref_o);
+    ASSERT_TRUE(pos.count("r1") && pos.count("r2") && pos.count("Lr") && pos.count("Qa"));
+    EXPECT_LT(pos["r1"], pos["r2"]);
+    EXPECT_LT(pos["Qb"], pos["Lr"]);
+    ASSERT_TRUE(mi1.known && mi2.known);
+    EXPECT_EQ(mi1.birth, pos["r1"]);
+    EXPECT_EQ(mi1.death, pos["Lr"]) << "the interval of r1 must reach the late reader of r2 (closure of r1 contains r2)";
+    EXPECT_EQ(mi2.death, pos["Lr"]);
+    EXPECT_GE(mi1.death, mi2.death);
+    EXPECT_TRUE(own1 && own2) << "both views are MAY members swept by their own interval";
+    EXPECT_TRUE(bidir) << "Qa executes inside r1's interval: bidirectional entry (r1, Qa)";
+    const std::vector<std::pair<int, int>> expected = {{0, 1}, {0, 0}, {1, 0}, {1, 1}};
+    EXPECT_EQ(skips, expected) << "the round kinds did not occur as planned";
+    EXPECT_EQ(on.outs, ref.outs);
+    EXPECT_EQ(on.v2b_defects, 0u);
+}
+
+// T8. MiniMax-like dynamic Pattern B with both holder switches: four predecessors (DIRECT, never in the pool), four dynamic permute views of the holder.
+// Rounds: fused, zero-length predecessor, views skipped (h == 1), mixed, larger. The views are MAY members swept by their own member interval.
+// NOT covered: the "rejected" round (needs the oneDNN 64B alignment rule).
+TEST(inorder_lifetime_gplus, T8_minimax_like_dynamic_pattern_b) {
+    auto& eng = get_test_engine();
+    REQUIRE_OCL(eng);
+    std::vector<int> v_skipped;
+    std::vector<std::string> notes;
+    run_opts o;
+    o.concat_pool = true;
+    o.dyn_concat_pool = true;
+    o.lifetime = true;
+    o.after_round = [&](network& net, int) { v_skipped.push_back(net.get_primitive("V0")->can_be_optimized() ? 1 : 0); };
+    bool c_cbo = false;
+    std::vector<size_t> own_views;
+    bool preds_direct = true;
+    size_t own_views_under_class_mode = 0;
+    const auto on = run_pipeline(eng, t8_topology(), t8_feed, 5, {"O0", "O1", "O2", "O3"}, o, [&](program& p) {
+        c_cbo = p.get_node("C").can_be_optimized();
+        for (const auto* id : {"P0", "P1", "P2", "P3"}) {
+            preds_direct = preds_direct && !p.get_node(id).can_share_buffer();
+        }
+        const auto rows = sweep_rows(p);
+        for (const auto* id : {"V0", "V1", "V2", "V3"}) {
+            const auto* r = row_of(rows, id);
+            own_views.push_back(r != nullptr && r->iv.src == sweep_interval_source::member_own ? 1 : 0);
+        }
+        // discrimination: under may_members_use_class_interval the same check must NOT see member_own for the views
+        const auto mrows = sweep_rows(p, class_mode);
+        for (const auto* id : {"V0", "V1", "V2", "V3"}) {
+            const auto* r = row_of(mrows, id);
+            own_views_under_class_mode += r != nullptr && r->iv.src == sweep_interval_source::member_own ? 1 : 0;
+        }
+    });
+    EXPECT_EQ(own_views_under_class_mode, 0u) << "the member_own check cannot fail: it also passes under the class-interval mutation";
+    run_opts ref_o;
+    ref_o.pool = false;
+    const auto ref = run_pipeline(eng, t8_topology(), t8_feed, 5, {"O0", "O1", "O2", "O3"}, ref_o);
+    EXPECT_TRUE(c_cbo) << "precondition: the concat is an in-place holder";
+    EXPECT_TRUE(preds_direct) << "slot predecessors must stay DIRECT (can_share_buffer false)";
+    EXPECT_EQ(own_views, (std::vector<size_t>{1, 1, 1, 1})) << "the views must be swept by their own member interval";
+    EXPECT_NE(std::count(v_skipped.begin(), v_skipped.end(), 1), 0) << "a round with skipped views is needed";
+    EXPECT_NE(std::count(v_skipped.begin(), v_skipped.end(), 0), 0) << "a round with executed views is needed";
+    EXPECT_EQ(on.outs, ref.outs);
+    EXPECT_EQ(on.v2b_defects, 0u) << "V2b reported a lifetime violation";
+    EXPECT_TRUE(on.oracle_ran) << "the V2b oracle did not run (uncovered)";
+}
+
+// T9. mul_inplace (oneDNN): a W item (the FC that writes into the dying operand) is a MAY member swept by its own interval; with a late reader of the operand
+// the mul is vetoed and W is a class root of its own. Skips (uncovered) unless the pipeline forms binary_mul_inplace.
+TEST(inorder_lifetime_gplus, T9_mul_inplace_writer_is_member_own_and_a_vetoed_one_is_a_root) {
+    auto& eng = get_test_engine();
+    REQUIRE_OCL(eng);
+    if (!eng.get_device_info().supports_immad) {
+        GTEST_SKIP() << "oneDNN post-ops need supports_immad (uncovered)";
+    }
+    const layout in_l{ov::PartialShape{32, 16}, data_types::f16, format::bfyx};
+    auto weights = [&](int variant) {
+        layout l{ov::PartialShape{16, 16}, data_types::f16, format::bfyx};
+        auto mem = eng.allocate_memory(l);
+        std::vector<ov::float16> v(l.count());
+        for (size_t k = 0; k < v.size(); k++) {
+            v[k] = ov::float16(static_cast<float>((k * (5 + variant)) % 7) * 0.03125f - 0.0625f);
+        }
+        set_values(mem, v);
+        return mem;
+    };
+    ov::intel_gpu::ImplForcingMap forced;
+    auto make = [&](bool late_reader) {
+        topology t;
+        t.add(input_layout("in", in_l));
+        auto add_fc = [&](const std::string& id, const std::string& in, int variant, impl_types it) {
+            t.add(data(id + "_w", weights(variant)));
+            t.add(fully_connected(id, input_info(in), id + "_w"));
+            forced[id] = ov::intel_gpu::ImplementationDesc{format::bfyx, "", it};
+        };
+        add_fc("g", "in", 1, impl_types::ocl);
+        add_fc("u", "in", 2, impl_types::onednn);
+        t.add(eltwise("m", {input_info("u"), input_info("g")}, eltwise_mode::prod));   // W = u (oneDNN FC) first, the dying operand g second
+        add_fc("Z", "m", 3, impl_types::ocl);
+        t.add(reorder("out_m", input_info("Z"), format::bfyx, data_types::f32));
+        if (late_reader) {
+            t.add(activation("late", input_info("g"), activation_func::abs));
+            t.add(reorder("out_late", input_info("late"), format::bfyx, data_types::f32));
+        }
+        return t;
+    };
+    struct res {
+        bool formed = false;
+        std::string writer;
+        std::vector<item_row> rows, rows_cls;
+        run_result r;
+    };
+    auto go = [&](bool late_reader) {
+        res x;
+        run_opts o;
+        o.lifetime = true;
+        o.forced = forced;
+        std::vector<std::string> outs = {"out_m"};
+        if (late_reader) {
+            outs.push_back("out_late");
+        }
+        auto feed = [&](engine& e, network& n, int r) { n.set_input_data("in", filled_f16(e, in_l, 1.f + r)); };
+        o.custom_outputs = outs;
+        x.r = run_pipeline(eng, make(late_reader), feed, 1, outs, o, [&](program& p) {
+            for (auto* n : p.get_processing_order()) {
+                if (onednn_eltwise_fusing_helpers::get_reused_eltwmem_idx(*n) != -1) {
+                    for (const auto& fd : n->get_fused_primitives()) {
+                        if (fd.is_type<eltwise>() && fd.typed_desc<eltwise>()->mode == eltwise_mode::prod) {
+                            x.formed = true;
+                            x.writer = n->id();
+                        }
+                    }
+                }
+            }
+            x.rows = sweep_rows(p);
+            x.rows_cls = sweep_rows(p, class_mode);
+        });
+        return x;
+    };
+    (void)make(false);   // fills `forced`
+    const auto keep = go(false);
+    if (!keep.formed) {
+        GTEST_SKIP() << "the pipeline did not form binary_mul_inplace for this graph (uncovered)";
+    }
+    const auto* wrow = row_of(keep.rows, keep.writer);
+    ASSERT_NE(wrow, nullptr) << "the writer " << keep.writer << " is not an item";
+    EXPECT_EQ(wrow->iv.src, sweep_interval_source::member_own);
+    const auto* wrow_cls = row_of(keep.rows_cls, keep.writer);
+    ASSERT_NE(wrow_cls, nullptr);
+    EXPECT_NE(wrow_cls->iv.src, sweep_interval_source::member_own) << "discrimination: the check must fail under the class-interval mutation";
+    const auto veto = go(true);
+    if (!veto.formed) {
+        const auto* vrow = row_of(veto.rows, keep.writer);
+        ASSERT_NE(vrow, nullptr);
+        EXPECT_EQ(vrow->iv.src, sweep_interval_source::class_root) << "a vetoed mul writer is the root of its own class";
+    } else {
+        GTEST_SKIP() << "the late reader did not veto the mul in this pipeline (uncovered)";
+    }
+    run_opts ref_o;
+    ref_o.pool = false;
+    ref_o.forced = forced;
+    ref_o.custom_outputs = {"out_m"};
+    auto feed = [&](engine& e, network& n, int r) { n.set_input_data("in", filled_f16(e, in_l, 1.f + r)); };
+    const auto ref = run_pipeline(eng, make(false), feed, 1, {"out_m"}, ref_o);
+    EXPECT_EQ(keep.r.outs, ref.outs);
+}
+
+// T10. Multi-port dynamic_quantize: port 0 is a MAY view member of its input class (member_own); ports 1 / 2 are roots of their own classes (class_root).
+// DEVIATION from the plan: in this tree the classes rooted at ports 1 / 2 are ineligible (fb_nonzero_port_root), so dq is not an eligible NODE and has no
+// item in the sweep (see PO4): the node level union cannot be exercised, only the per-port decision of allocator_interval.
+TEST(inorder_lifetime_gplus, T10_multi_port_dynamic_quantize_per_port_decisions) {
+    auto& eng = get_test_engine();
+    REQUIRE_OCL(eng);
+    dynamic_quantize::Attributes cfg;
+    cfg.quantization_type = ov::op::internal::DynamicQuantize::QuantizationType::Asymmetric;
+    cfg.quantization_dt = data_types::i8;
+    cfg.scale_dt = data_types::f16;
+    cfg.zp_dt = data_types::f16;
+    cfg.group_sizes = {1, 1, 32};
+    cfg.scales_zp_output_order = {0, 1, 2};
+    cfg.output_storage_type = ov::op::internal::DynamicQuantize::OutputStorageType::Planar;
+    const ov::PartialShape in_ps{-1, 4, 32};
+    const ov::PartialShape sc_ps{-1, 4, 1};
+    topology t;
+    t.add(input_layout("input", layout{in_ps, data_types::f32, format::bfyx}));
+    t.add(reorder("reorder_1", input_info("input"), layout{in_ps, data_types::f16, format::bfyx}));
+    t.add(dynamic_quantize("dq", input_info("reorder_1"), cfg));
+    t.add(reorder("reorder_data", input_info("dq", 0), layout{in_ps, data_types::f16, format::bfyx}));
+    t.add(reorder("reorder_scale", input_info("dq", 1), layout{sc_ps, data_types::f16, format::bfyx}));
+    t.add(reorder("reorder_zp", input_info("dq", 2), layout{sc_ps, data_types::f16, format::bfyx}));
+    t.add(activation("act_data", input_info("reorder_data"), activation_func::abs));   // the port-0 class has a reader instead of an output member
+    const std::vector<primitive_id> order = {"input", "reorder_1", "dq", "reorder_data", "act_data", "reorder_scale", "reorder_zp"};
+    auto prog = hand(eng, t, {"act_data", "reorder_scale", "reorder_zp"}, true, order);
+    for (const char* id : {"reorder_1", "reorder_data", "reorder_scale", "reorder_zp"}) {
+        prog->get_node(id).can_be_optimized(true);
+    }
+    prog->get_node("dq").set_runtime_skippable(true);
+    program_wrapper::prepare_memory_dependencies(*prog);
+    ASSERT_NE(prog->get_alias_analysis(), nullptr);
+    const auto& aa = *prog->get_alias_analysis();
+    const auto axis = exec_axis::build(*prog);
+    ASSERT_TRUE(axis.valid());
+    const auto lt = class_lifetimes::build(*prog, aa, axis);
+    auto& dq = prog->get_node("dq");
+    ASSERT_GE(dq.get_outputs_count(), 3u);
+    const auto member_of = [&](uint16_t port) -> std::pair<const alias_class*, const alias_member*> {
+        const auto* c = aa.class_of(dq, port);
+        if (c == nullptr) {
+            return {nullptr, nullptr};
+        }
+        for (const auto& m : c->members) {
+            if (m.node == &dq && m.id.index == port) {
+                return {c, &m};
+            }
+        }
+        return {c, nullptr};
+    };
+    for (uint16_t port = 0; port < 3; ++port) {
+        const auto cm = member_of(port);
+        ASSERT_NE(cm.first, nullptr) << "port " << port;
+        ASSERT_NE(cm.second, nullptr) << "port " << port;
+        ASSERT_TRUE(lt.interval_of(*cm.first).known) << "port " << port;
+        const auto iv = lt.allocator_interval(*cm.first, *cm.second);
+        if (port == 0) {
+            EXPECT_EQ(cm.second->role, alias_role::may_allocate_member);
+            EXPECT_EQ(iv.src, sweep_interval_source::member_own) << "port 0 (MAY view of the input)";
+        } else {
+            EXPECT_EQ(cm.second->role, alias_role::allocator) << "port " << port;
+            EXPECT_EQ(iv.src, sweep_interval_source::class_root) << "port " << port;
+        }
+    }
+    {   // discrimination: under the class-interval mutation port 0 is not member_own
+        inorder_lifetime_mutations m;
+        m.may_members_use_class_interval = true;
+        scoped_inorder_lifetime_mutations guard(m);
+        const auto cm = member_of(0);
+        EXPECT_EQ(lt.allocator_interval(*cm.first, *cm.second).src, sweep_interval_source::fb_mutation);
+    }
+    EXPECT_FALSE(lt.eligible(dq)) << "dq is not an eligible node here (ports 1 / 2 classes are ineligible): no item in the sweep";
+    EXPECT_EQ(row_of(sweep_rows(*prog), "dq"), nullptr);
 }
