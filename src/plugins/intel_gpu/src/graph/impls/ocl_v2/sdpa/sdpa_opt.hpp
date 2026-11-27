@@ -77,12 +77,11 @@ struct SDPAOpt : public ImplementationManager {
             return false;
         }
 
-        // A V order that moves the head dim (e.g. {0,1,3,2}): the opt kernels block-read consecutive head-dim elements, so
-        // only sdpa_ocl's transposed-V reader takes it (where it serves the op), and SDPARef, which indexes every V element
-        // through INPUT2_DIMS_ORDER, everywhere else.
+        // A V order that moves the head dim (e.g. {0,1,3,2}): sdpa_ocl's transposed-V reader takes it where it serves the op;
+        // everywhere else the opt kernels read it as a strided V (V_HEAD_STRIDED) and the checks below apply.
         const auto& v_order = desc->input_v_transpose_order;
-        if (!v_order.empty() && v_order.back() != static_cast<int64_t>(v_order.size() - 1)) {
-            return transposed_v_on_dpas_lane(*p);
+        if (!v_order.empty() && v_order.back() != static_cast<int64_t>(v_order.size() - 1) && transposed_v_on_dpas_lane(*p)) {
+            return true;
         }
 
         auto k_head_size = k_layout.get_partial_shape()[desc->input_k_transpose_order.back()];

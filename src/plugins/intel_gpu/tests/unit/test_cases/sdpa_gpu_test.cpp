@@ -2144,8 +2144,7 @@ INSTANTIATE_TEST_SUITE_P(
 #endif  // ENABLE_DEBUG_CAPS
 
 // V with the head dim strided (input_v_transpose_order {0,1,3,2}, V stored [b, h, head_size, seq]) must give the same
-// result as the plain layout. Both run sdpa_ocl: the transposed one through its transposed-V reader (v_tile_t); the opt
-// kernels never take it (SDPAOpt::validate_impl()).
+// result as the plain layout. Both run sdpa_ocl: the transposed one through its transposed-V reader (v_tile_t).
 TEST(sdpa_gpu_micro, transposed_v_matches_non_transposed_v) {
     constexpr int batch = 1;
     constexpr int heads = 4;
