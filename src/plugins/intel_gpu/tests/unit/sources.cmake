@@ -96,6 +96,7 @@ set(GPU_UNIT_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/passes/clamp_fp16_output_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/concat_holder_pool_leak_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/skip_alternation_pool_records_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/passes/uia_audit_probes_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/concat_holder_pool_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/dynamic_concat_holder_pool_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/fuse_primitives_with_layout.cpp
