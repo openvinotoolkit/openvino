@@ -20,6 +20,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <vector>
@@ -70,9 +71,13 @@ struct inorder_lifetime_mutations {
     bool no_unmodeled_alias = false;       // li_unmodeled_alias does not make a class ineligible
     bool no_cpu_exclusion = false;         // (maybe-)CPU classes are judged by interval like any other
     bool no_same_class_retention = false;  // same-class pairs are filtered out of oooq too
-    // E2 / E4 experiment (NOT a design change): non-root members that allocate on their own (MAY envelope) are swept with their own member_interval
-    // instead of the interval of their whole class
-    bool may_members_use_member_interval = false;
+    // P2-a.1: the sweep uses allocator_interval() (MAY members swept by their own member interval). The four hooks below restore or break
+    // single mechanisms of it so that tests can prove each one is load bearing.
+    bool may_members_use_class_interval = false;   // P2-a r2 behaviour: every swept member uses the interval of its whole class
+    bool drop_unknown_member_intervals = false;    // the old defect: a MAY member with an unknown member interval is dropped from the sweep
+    bool member_birth_at_own_position = false;     // the old defect: member_interval().birth is the position of the member, not the closure minimum
+    // allocator_interval pretends that member_interval() of these nodes is unknown (makes the fb_unknown branch reachable in tests)
+    std::function<bool(const program_node&)> force_unknown_member_interval;
 };
 class scoped_inorder_lifetime_mutations {
 public:
@@ -85,6 +90,23 @@ private:
     inorder_lifetime_mutations m_saved;
 };
 const inorder_lifetime_mutations& current_inorder_lifetime_mutations();
+
+// Interval with which one swept tensor (allocator or MAY member of an eligible class) enters the P2-a sweep, and why.
+enum class sweep_interval_source : uint8_t {
+    class_root,           // allocator / class root: the block holds the whole class
+    member_own,           // MAY member swept by its own (corrected) member interval
+    fb_user_output,       // class with a user visible output: class interval, death = infinity
+    fb_unknown,           // member interval unknown: class interval (never dropped)
+    fb_not_contained,     // member interval not inside the class interval (Debug asserts): class interval
+    fb_mutation,          // test hook may_members_use_class_interval
+    dropped_by_mutation,  // test hook drop_unknown_member_intervals: the item must be dropped by the caller
+};
+struct sweep_interval {
+    uint32_t birth = 0;
+    uint32_t death = 0;
+    bool death_inf = false;
+    sweep_interval_source src = sweep_interval_source::class_root;
+};
 
 class class_lifetimes;
 // One line for GPU_DEBUG logs: eligible nodes / classes and the number of classes per li_* reason (a class counts once per reason).
@@ -101,7 +123,12 @@ public:
     const class_interval& interval_of(const alias_class& k) const;
     // Interval of one member tensor on its own: from its position to the last reader of the tensor and of everything downstream that
     // aliases it (used for members that allocate on their own, MAY envelope). death_inf if any of them is a user visible output.
+    // Closure C(m): the tensor (n, port) and, transitively, every tensor that aliases it downstream (MUST and MAY edges). birth = minimum position over
+    // C(m), death = maximum over the positions of C(m) and of the users of its tensors (shape_of skipped); unknown if any of them has no position.
     class_interval member_interval(const program_node& n, uint16_t port) const;
+    // The interval with which member `m` of class `k` is swept (single decision point for the sweep and the shadow). Precondition: k is eligible and
+    // interval_of(k).known. Never drops a member except under the test-only mutation (src == dropped_by_mutation).
+    sweep_interval allocator_interval(const alias_class& k, const alias_member& m) const;
 
     // position on the execution axis (the one the intervals are built on); nullopt for non-executable nodes or an invalid axis
     std::optional<uint32_t> position(const program_node& n) const {

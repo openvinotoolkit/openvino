@@ -13,6 +13,7 @@
 #include "data_inst.h"
 #include "intel_gpu/graph/program.hpp"
 #include "intel_gpu/runtime/engine.hpp"
+#include "program_helpers.h"
 #include "program_node.h"
 #include "selective_ssm_inst.h"
 #include "shape_of_inst.h"
@@ -25,9 +26,9 @@ const class_interval kUnknownInterval{};
 inorder_lifetime_mutations default_mutations() {
     inorder_lifetime_mutations m;
 #ifdef ENABLE_DEBUG_CAPS
-    // E4 experiment switch (Debug caps only, default off): OV_GPU_P2A_MAY_MEMBER_INTERVAL=1
-    const char* v = std::getenv("OV_GPU_P2A_MAY_MEMBER_INTERVAL");
-    m.may_members_use_member_interval = v != nullptr && v[0] == '1';
+    // Debug caps only, default off: OV_GPU_P2A_MAY_MEMBER_CLASS_INTERVAL=1 restores the P2-a r2 behaviour (every swept member uses its class interval)
+    const char* v = std::getenv("OV_GPU_P2A_MAY_MEMBER_CLASS_INTERVAL");
+    m.may_members_use_class_interval = v != nullptr && v[0] == '1';
 #endif
     return m;
 }
@@ -262,7 +263,7 @@ class_interval class_lifetimes::member_interval(const program_node& n, uint16_t 
         return r;
     }
     bool known = true;
-    int64_t hi = *pos;
+    int64_t hi = *pos, lo = *pos;
     bool inf = false;
     std::vector<std::pair<const program_node*, uint16_t>> work{{&n, port}};
     std::set<std::pair<const program_node*, uint16_t>> seen;
@@ -272,9 +273,14 @@ class_interval class_lifetimes::member_interval(const program_node& n, uint16_t 
         if (!seen.insert(t).second) {
             continue;
         }
-        inf = inf || t.first->is_output();
+        // is_or_becomes_output (not is_output()) is the reading consistent with alias_analysis' dm_user_output. Under the sweep rules output classes
+        // never reach this function (class interval), so the flag is observable only for direct callers.
+        inf = inf || program_helpers::is_or_becomes_output(*t.first);
         if (auto tp = m_axis.position(*t.first)) {
             hi = std::max<int64_t>(hi, *tp);
+            lo = std::min<int64_t>(lo, *tp);
+        } else {
+            known = false;   // a closure member without a position: the interval cannot be bounded
         }
         m_aa->for_each_tensor_user(*t.first, t.second, [&](const program_node& u, size_t) {
             if (u.is_type<shape_of>()) {
@@ -294,10 +300,55 @@ class_interval class_lifetimes::member_interval(const program_node& n, uint16_t 
     }
     r.known = known;
     if (known) {
-        r.birth = *pos;
+        r.birth = g_mutations.member_birth_at_own_position ? *pos : static_cast<uint32_t>(lo);
         r.death = static_cast<uint32_t>(hi);
         r.death_inf = inf;
     }
+    return r;
+}
+
+sweep_interval class_lifetimes::allocator_interval(const alias_class& k, const alias_member& m) const {
+    sweep_interval r;
+    const auto& civ = interval_of(k);
+    r.birth = civ.birth;
+    r.death = civ.death;
+    r.death_inf = civ.death_inf;
+    r.src = sweep_interval_source::class_root;
+    const bool is_root = k.root_node == m.node && k.root.index == m.id.index;
+    // (a) allocator / class root, (b) a MAY member that is the root (defensive); zero-alloc members never allocate and keep the class interval too
+    if (m.role != alias_role::may_allocate_member || is_root) {
+        return r;
+    }
+    // (c) classes with a user visible output keep the class interval with death = infinity
+    if (civ.death_inf || (k.domain & dm_user_output) != 0) {
+        r.death_inf = true;
+        r.src = sweep_interval_source::fb_user_output;
+        return r;
+    }
+    if (g_mutations.may_members_use_class_interval) {
+        r.src = sweep_interval_source::fb_mutation;
+        return r;
+    }
+    // (d) MAY member: corrected member interval; unknown falls back to the class interval, it is never dropped
+    auto mi = member_interval(*m.node, m.id.index);
+    if (g_mutations.force_unknown_member_interval && g_mutations.force_unknown_member_interval(*m.node)) {
+        mi = class_interval{};
+    }
+    if (!mi.known) {
+        r.src = g_mutations.drop_unknown_member_intervals ? sweep_interval_source::dropped_by_mutation : sweep_interval_source::fb_unknown;
+        return r;
+    }
+    if (mi.death_inf || mi.birth < civ.birth || mi.death > civ.death) {
+#ifndef NDEBUG
+        OPENVINO_ASSERT(false, "P2-a.1: member interval of ", m.node->id(), " is not contained in its class interval");
+#endif
+        r.src = sweep_interval_source::fb_not_contained;
+        return r;
+    }
+    r.birth = mi.birth;
+    r.death = mi.death;
+    r.death_inf = false;
+    r.src = sweep_interval_source::member_own;
     return r;
 }
 
