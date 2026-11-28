@@ -8,6 +8,28 @@ import torch
 from pytorch_layer_test_class import PytorchLayerTest
 
 
+class TestViewMixedIntegerShape(PytorchLayerTest):
+    def _prepare_input(self):
+        return (np.arange(24, dtype=np.float32).reshape(6, 4), np.array([self.rows, 3], dtype=np.int32))
+
+    def create_model(self):
+        class ViewFromGrid(torch.nn.Module):
+            def forward(self, x, grid):
+                rows = grid[0].item()
+                torch._check(rows > 0)
+                torch._check(x.shape[0] % rows == 0)
+                return x.view(rows, -1)
+
+        return ViewFromGrid(), "aten::view"
+
+    @pytest.mark.precommit_torch_export
+    @pytest.mark.skipif(not PytorchLayerTest.use_torch_export(), reason="Exercises the torch.export shape list")
+    @pytest.mark.parametrize("rows", [2, 3])
+    def test_view_mixed_integer_shape(self, ie_device, precision, ir_version, rows):
+        self.rows = rows
+        self._test(*self.create_model(), ie_device, precision, ir_version)
+
+
 @pytest.mark.parametrize('input_shapes',
 [
     [
