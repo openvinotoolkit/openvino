@@ -1580,3 +1580,8 @@ TEST(type_prop, loop_merged_static_seed_relaxed_when_body_value_dynamic) {
     EXPECT_EQ(body_carried->get_partial_shape(), (PartialShape{1, Dimension::dynamic()}));
     EXPECT_TRUE(loop->get_output_partial_shape(0)[1].is_dynamic());
 }
+
+TEST(type_prop, loop_default_node_validation) {
+    auto loop = std::make_shared<ov::op::v5::Loop>();
+    OV_EXPECT_THROW(loop->validate_and_infer_types(), ov::NodeValidationFailure, HasSubstr("Loop body is not set"));
+}

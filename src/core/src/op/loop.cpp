@@ -34,6 +34,7 @@ void Loop::validate_and_infer_types() {
     OV_OP_SCOPE(v5_Loop_validate_and_infer_types);
 
     NODE_VALIDATION_CHECK(this, m_bodies.size() == 1, "Number of bodies for loop is greater than 1");
+    NODE_VALIDATION_CHECK(this, m_bodies[0] != nullptr, "Loop body is not set");
 
     NODE_VALIDATION_CHECK(this, m_input_descriptions.size() == 1, "Loop contains input descriptions for other bodies");
     NODE_VALIDATION_CHECK(this,

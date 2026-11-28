@@ -89,6 +89,7 @@ void ov::op::v8::If::validate_and_infer_types() {
                           "If contains incorrect number of body output descriptions:",
                           m_output_descriptions.size());
 
+    NODE_VALIDATION_CHECK(this, get_input_size() >= 1, "If requires at least 1 input (condition).");
     const auto& if_condition = input_value(0);
     const auto& if_condition_rank = if_condition.get_partial_shape().rank();
     if (if_condition_rank.is_static()) {
@@ -107,8 +108,10 @@ void ov::op::v8::If::validate_and_infer_types() {
 
         // Condition is constant we only need to validate one body
         if (val[0]) {
+            NODE_VALIDATION_CHECK(this, get_then_body() != nullptr, "If then_body is not set");
             validate_and_infer_type_body(get_then_body(), m_input_descriptions[THEN_BODY_INDEX]);
         } else {
+            NODE_VALIDATION_CHECK(this, get_else_body() != nullptr, "If else_body is not set");
             validate_and_infer_type_body(get_else_body(), m_input_descriptions[ELSE_BODY_INDEX]);
         }
         auto output_nodes = outputs();
@@ -124,6 +127,9 @@ void ov::op::v8::If::validate_and_infer_types() {
     } else  // condition is non constant
     {
         // If cond is non const, shape and type inference is run for both bodies
+        NODE_VALIDATION_CHECK(this,
+                              get_then_body() != nullptr && get_else_body() != nullptr,
+                              "If then_body and else_body must both be set");
         validate_and_infer_type_body(get_then_body(), m_input_descriptions[THEN_BODY_INDEX]);
         validate_and_infer_type_body(get_else_body(), m_input_descriptions[ELSE_BODY_INDEX]);
         auto output_nodes = outputs();

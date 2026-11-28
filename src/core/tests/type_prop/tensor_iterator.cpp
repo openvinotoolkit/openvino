@@ -264,3 +264,10 @@ TEST(type_prop, tensor_iterator_dyn_slice) {
     PartialShape ref_ps = {N, part_size, I};
     EXPECT_EQ(X->get_partial_shape(), ref_ps);
 }
+
+TEST(type_prop, tensor_iterator_default_node_validation) {
+    auto ti = std::make_shared<ov::op::v0::TensorIterator>();
+    OV_EXPECT_THROW(ti->validate_and_infer_types(),
+                    ov::NodeValidationFailure,
+                    HasSubstr("TensorIterator body is not set"));
+}

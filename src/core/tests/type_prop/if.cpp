@@ -447,3 +447,28 @@ TEST(type_prop, if_invalid_false_body) {
     EXPECT_EQ(then_op_res->get_element_type(), ov::element::dynamic);
     EXPECT_EQ(else_op_res->get_element_type(), ov::element::f16);
 }
+
+TEST(type_prop, if_default_node_validation) {
+    auto if_op = std::make_shared<ov::op::v8::If>();
+    OV_EXPECT_THROW(if_op->validate_and_infer_types(),
+                    ov::NodeValidationFailure,
+                    HasSubstr("If requires at least 1 input (condition)."));
+
+    auto cond = std::make_shared<ov::op::v0::Parameter>(ov::element::boolean, ov::Shape{1});
+    auto dyn_if = std::make_shared<ov::op::v8::If>(cond);
+    OV_EXPECT_THROW(dyn_if->validate_and_infer_types(),
+                    ov::NodeValidationFailure,
+                    HasSubstr("If then_body and else_body must both be set"));
+
+    auto then_if = std::make_shared<ov::op::v8::If>(
+        ov::op::v0::Constant::create(ov::element::boolean, ov::Shape{}, {true}));
+    OV_EXPECT_THROW(then_if->validate_and_infer_types(),
+                    ov::NodeValidationFailure,
+                    HasSubstr("If then_body is not set"));
+
+    auto else_if = std::make_shared<ov::op::v8::If>(
+        ov::op::v0::Constant::create(ov::element::boolean, ov::Shape{}, {false}));
+    OV_EXPECT_THROW(else_if->validate_and_infer_types(),
+                    ov::NodeValidationFailure,
+                    HasSubstr("If else_body is not set"));
+}
