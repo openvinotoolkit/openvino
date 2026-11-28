@@ -1182,6 +1182,52 @@ TEST(stateless_kv_runtime, scatter_update_output_bound_on_first_inference) {
     }
 }
 
+// Past is a new view of the growing live prefix of one caller usm_device buffer each, every inference, and present is the
+// whole buffer. Each inference allocates the output buffers before the bound memory replaces them; those buffers have to go
+// back to the memory pool, or device memory grows with every inference.
+TEST(stateless_kv_runtime, growing_caller_view_returns_output_buffer) {
+    ov::Core core;
+    if (!gpu_supports_usm(core)) {
+        GTEST_SKIP() << "USM is not supported";
+    }
+    constexpr size_t heads = 2, head_size = 16, step_rows = 8, steps = 8;
+    auto context = core.get_default_context("GPU").as<ov::intel_gpu::ocl::ClContext>();
+    auto compiled_model = core.compile_model(make_scatter_update_attention_model(heads, head_size), context);
+    auto request = compiled_model.create_infer_request();
+    const ov::Shape cache_shape{1, 1, step_rows * steps, heads * head_size};
+    auto cache_k = context.create_usm_device_tensor(ov::element::f16, cache_shape);
+    auto cache_v = context.create_usm_device_tensor(ov::element::f16, cache_shape);
+    const auto device_memory = [&]() {
+        return core.get_property("GPU", ov::intel_gpu::memory_statistics).at("usm_device");
+    };
+
+    uint64_t memory_after_first_round = 0;
+    for (size_t round = 0; round < 3; ++round) {
+        float sum = 0.0f;
+        for (size_t step = 1; step <= steps; ++step) {
+            const float value = static_cast<float>(round + step);
+            sum += value;
+            bind_scatter_update_attention(request,
+                                          context,
+                                          cache_k,
+                                          cache_v,
+                                          heads,
+                                          head_size,
+                                          step_rows * (step - 1),
+                                          step_rows,
+                                          value,
+                                          present_binding::whole_cache);
+            OV_ASSERT_NO_THROW(request.infer());
+            // the mean of every V row written so far: the cache carries the earlier rows over
+            ASSERT_NEAR(first_f16_value(request.get_output_tensor(0)), sum / step, 1e-2f) << "round " << round << " step " << step;
+        }
+        if (round == 0) {
+            memory_after_first_round = device_memory();
+        }
+    }
+    EXPECT_EQ(device_memory(), memory_after_first_round);
+}
+
 // Compressed KV caches (u8 also carries packed i4, f8e4m3) must have a stateless_kv implementation.
 class stateless_kv_compressed_runtime : public testing::TestWithParam<data_types> {};
 
