@@ -140,7 +140,7 @@ void gather_inst::on_execute() {
 }
 
 void gather_inst::update_output_memory() {
-    if (!can_be_optimized()) {
+    if (!can_be_optimized() || is_output()) {
         return;
     }
 

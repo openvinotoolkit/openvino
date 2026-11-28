@@ -1068,10 +1068,8 @@ void run_cascade(cascade kind, const std::string& tag) {
     EXPECT_TRUE(same_buf(engine, *w, *net.get_primitive(expected_dep)));
     const std::string other = expected_dep == "S" ? "M" : "S";
     EXPECT_FALSE(same_buf(engine, *w, *net.get_primitive(other)));
-    // C4: F19 (sum only) must never record a prod writer; here it may record the sum case only
-    if (kind != cascade::sum_then_mul_both_ok) {
-        EXPECT_EQ(w->get_reused_eltw_dep_idx(), -1);
-    }
+    // UIA-0b (C2 / F19): static binary_mul_inplace writers also record _reused_eltw_dep_idx so view-chain rebinding updates dst
+    EXPECT_EQ(w->get_reused_eltw_dep_idx(), idx);
 
     memmap ins;
     int v = 1;

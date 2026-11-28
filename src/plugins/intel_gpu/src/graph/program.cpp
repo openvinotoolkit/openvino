@@ -190,7 +190,6 @@ program::program(engine& engine_ref,
     GPU_DEBUG_INFO << "Program config\n" << _config.to_string();
     init_program();
     prepare_nodes(topology);
-    program_node::reset_unique_id();
     if (no_optimizations) {
         init_graph();
     } else {
@@ -555,7 +554,18 @@ void program::init_graph() {
     apply_opt_pass<mark_shape_of_subgraphs>();
 }
 
-void program::run_graph_compilation() { apply_opt_pass<compile_graph>(); }
+void program::assign_missing_unique_ids() {
+    for (auto* node : processing_order) {
+        if (node->get_unique_id() == 0) {
+            node->set_unique_id();
+        }
+    }
+}
+
+void program::run_graph_compilation() {
+    assign_missing_unique_ids();
+    apply_opt_pass<compile_graph>();
+}
 
 void program::pre_optimize_graph(bool is_internal) {
     OV_ITT_SCOPED_TASK(ov::intel_gpu::itt::domains::intel_gpu_plugin, "Program::pre_optimize_graph");
@@ -664,6 +674,8 @@ void program::post_optimize_graph(bool is_internal) {
     apply_opt_pass<order_runtime_concat_predecessors>();
 
     apply_opt_pass<mark_state_init_subgraphs>();
+
+    assign_missing_unique_ids();
 
     // F5: the single point where the oneDNN in-place post-ops become final. Last statement of the phase and outside the dry_run gate of
     // build_program(); F9 (order_runtime_concat_predecessors) rewrites the processing order before this line, and war_safe (Phase 1a) extends this pass.
@@ -2264,6 +2276,7 @@ void program::load(cldnn::BinaryInputBuffer& ib,
         ib >> prim_id;
         auto& p_node = get_node(prim_id);
         p_node.load(ib);
+        _next_unique_id = std::max(_next_unique_id, p_node.get_unique_id() + 1);
         size_t num_dep_nodes;
         ib >> num_dep_nodes;
         for (size_t i = 0; i < num_dep_nodes; ++i) {

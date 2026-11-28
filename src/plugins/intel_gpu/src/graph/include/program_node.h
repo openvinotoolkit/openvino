@@ -623,16 +623,10 @@ public:
         return unique_id;
     }
 
-    void set_unique_id() {
-        unique_id = cur_id++;
-    }
+    void set_unique_id();
 
     void set_unique_id(size_t _id) {
         unique_id = _id;
-    }
-
-    static void reset_unique_id() {
-        cur_id = 0;
     }
 
     std::vector<format::type> get_preferred_input_fmts() const {
@@ -669,7 +663,6 @@ public:
 
 protected:
     size_t unique_id = 0;
-    static thread_local size_t cur_id;
 
     std::shared_ptr<primitive> desc;
     program& myprog;

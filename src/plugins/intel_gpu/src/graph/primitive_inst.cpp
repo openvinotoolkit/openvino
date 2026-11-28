@@ -763,7 +763,7 @@ void primitive_inst::update_shape() {
         OPENVINO_ASSERT(one_of(layout.data_type, {data_types::f16, data_types::i8, data_types::u8, data_types::f4e2m1, data_types::f8e4m3, data_types::f8e5m2}),
                         "[GPU] Unsupported data type of dynamic_quantize: ",
                         layout.data_type);
-        if (layout.data_type == data_types::f16) {
+        if (layout.data_type == data_types::f16 && !is_output() && get_node().is_runtime_skippable()) {
             set_can_be_optimized(true);
         } else {
             set_can_be_optimized(false);
@@ -1466,7 +1466,7 @@ void primitive_inst::realloc_outputs(bool prev_execution_skipped) {
     }
 
     // Clear out memory if was previously reused, but now primitive can't be optimized
-    if (!get_node().is_type<concatenation>() && (get_node().is_runtime_skippable() || get_node().is_type<crop>())) {
+    if (!get_node().is_type<concatenation>() && (get_node().is_runtime_skippable() || get_node().is_type<crop>() || get_node().is_type<lora>())) {
         std::function<void(cldnn::primitive_inst*, cldnn::memory::ptr)> reset_user_output_memory = [&](cldnn::primitive_inst* curr_inst,
                                                                                                        cldnn::memory::ptr target_mem_ptr) {
             for (const auto& user_inst : curr_inst->get_user_insts()) {
@@ -2264,7 +2264,7 @@ void primitive_inst::do_runtime_in_place_kv_cache() {
 
 void primitive_inst::do_runtime_skip_gather() {
     // Check pattern
-    if (!get_node().is_type<gather>() || !get_node().is_runtime_skippable() || _impl_params->has_fused_primitives() ||
+    if (!get_node().is_type<gather>() || !get_node().is_runtime_skippable() || is_output() || _impl_params->has_fused_primitives() ||
         _impl_params->get_input_layout(0).data_type != _impl_params->get_output_layout().data_type || get_node().get_dependency(1).is_constant() ||
         get_node().get_dependency(1).is_type<data>()) {
         return;
@@ -2612,7 +2612,7 @@ void primitive_inst::do_runtime_skip_scatter_update() {
     OV_ITT_SCOPED_TASK(ov::intel_gpu::itt::domains::intel_gpu_plugin, openvino::itt::handle("do_runtime_skip_scatter_update: " + id()));
     // Check pattern
     if ((!get_node().is_type<scatter_update>() && !get_node().is_type<scatter_elements_update>() && !get_node().is_type<scatter_nd_update>()) ||
-        !get_node().is_runtime_skippable()) {
+        !get_node().is_runtime_skippable() || is_output()) {
         return;
     }
 
@@ -2774,12 +2774,13 @@ void primitive_inst::do_runtime_in_place_crop() {
 
 void primitive_inst::do_runtime_skip_lora() {
     OV_ITT_SCOPED_TASK(ov::intel_gpu::itt::domains::intel_gpu_plugin, openvino::itt::handle("do_runtime_skip_lora: " + id()));
-    if (!get_node().is_type<lora>() || !get_node().is_runtime_skippable()) {
+    if (!get_node().is_type<lora>() || !get_node().is_runtime_skippable() || is_output()) {
         return;
     }
 
-    bool is_empty_lora = true;
-    for (size_t i = 2; i < _impl_params->input_layouts.size(); ++i) {
+    const size_t lora_inputs_end = std::min(_impl_params->desc->input_size(), _impl_params->input_layouts.size());
+    bool is_empty_lora = lora_inputs_end > 2;
+    for (size_t i = 2; i < lora_inputs_end; ++i) {
         is_empty_lora &= _impl_params->get_input_layout(i).count() == 0;
     }
 
@@ -3341,12 +3342,14 @@ primitive_inst::primitive_inst(network& network, const program_node& node, bool 
             }
             auto& eltw_mem = eltw_inst->output_memory();
             auto new_mem = eltw_mem.get_engine()->reinterpret_buffer(eltw_mem, node.get_output_layout());
-            // F19: only a oneDNN sum writes into the dep buffer; remember it so allocate_primitives() can rebind dst once the
-            // dep (possibly an optimized view) has been re-pointed to its final owner. The mul case keeps its private dst.
+            // F19: a static oneDNN sum or binary_mul_inplace writer writes into the dep buffer; remember it so allocate_primitives()
+            // can rebind dst once the dep (possibly an optimized view) has been re-pointed to its final owner.
             if (!node.is_dynamic()) {
                 for (const auto& fused_op : node.get_fused_primitives()) {
                     if (fused_op.is_type<eltwise>() && fused_op.deps.size() == 1 && fused_op.has_outer_dep() &&
-                        fused_op.typed_desc<eltwise>()->mode == eltwise_mode::sum && fused_op.outer_dep_start_idx == reused_eltwmem_idx) {
+                        (fused_op.typed_desc<eltwise>()->mode == eltwise_mode::sum ||
+                         fused_op.typed_desc<eltwise>()->mode == eltwise_mode::prod) &&
+                        fused_op.outer_dep_start_idx == reused_eltwmem_idx) {
                         _reused_eltw_dep_idx = reused_eltwmem_idx;
                         _reused_eltw_ctor_dst_ptr = new_mem->buffer_ptr();
                         _reused_eltw_rebind_pending = true;

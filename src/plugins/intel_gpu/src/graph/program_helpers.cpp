@@ -22,6 +22,7 @@
 #include "non_max_suppression_inst.h"
 #include "moe_mask_gen_inst.h"
 #include "mutable_data_inst.h"
+#include "shape_of_inst.h"
 #include "transformations/symbolic_transformations/utils.hpp"
 #include <algorithm>
 #include <optional>
@@ -172,6 +173,12 @@ bool program_helpers::is_buffer_view_of_input0(const program_node& n, view_resol
     // owners or stop points of the walk
     if (n.is_type<concatenation>() || n.is_type<read_value>() || n.is_type<input_layout>() || n.is_type<data>() ||
         n.is_type<mutable_data>()) {
+        return false;
+    }
+    // Nodes marked `can_be_optimized` solely because all of their users are `shape_of` never execute or alias `dep(0)`.
+    if (!n.is_input() && !n.is_output() && !n.get_users().empty() &&
+        !n.is_type<non_max_suppression_gather>() &&
+        std::all_of(n.get_users().begin(), n.get_users().end(), [](const program_node* u) { return u->is_type<shape_of>(); })) {
         return false;
     }
     if (n.can_be_optimized() || n.is_runtime_skippable()) {

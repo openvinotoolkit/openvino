@@ -53,7 +53,7 @@ void scatter_update_inst::on_execute() {
 }
 
 void scatter_update_inst::update_output_memory() {
-    if (!can_be_optimized() || _impl_params->is_dynamic()) {
+    if (!can_be_optimized() || is_output() || _impl_params->is_dynamic()) {
         return;
     }
 

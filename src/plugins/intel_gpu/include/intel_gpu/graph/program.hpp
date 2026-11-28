@@ -327,8 +327,12 @@ public:
     bool is_new_shape_infer() const { return new_shape_infer; }
     layout_optimizer& get_layout_optimizer() const { return *_layout_optimizer; }
 
+    uint32_t allocate_unique_id() { return static_cast<uint32_t>(_next_unique_id++); }
+    void assign_missing_unique_ids();
+
 private:
     uint32_t prog_id = 0;
+    size_t _next_unique_id = 1;
     engine& _engine;
     stream::ptr _stream;
     // TODO: Consider moving it to engine

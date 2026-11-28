@@ -58,7 +58,6 @@ void remove_redundant_reorders::run(program& p) {
             return;
         }
 
-        node.set_unique_id();
         node.set_selected_impl(node.type()->create_impl(node));
         if (auto* impl = node.get_selected_impl()) {
             auto params = node.get_kernel_impl_params();

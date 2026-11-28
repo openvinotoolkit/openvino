@@ -769,10 +769,23 @@ bool is_optimized_kernel_supported(const RuntimeParams& params) {
     return output_state % subgroup_size == 0;
 }
 
+bool is_empty_lora_states(const cldnn::kernel_impl_params& impl_params) {
+    const size_t lora_inputs_end = impl_params.desc ? std::min(impl_params.desc->input_size(), impl_params.input_layouts.size())
+                                                    : impl_params.input_layouts.size();
+    if (lora_inputs_end <= 2) {
+        return false;
+    }
+    bool is_empty = true;
+    for (size_t i = 2; i < lora_inputs_end; ++i) {
+        is_empty &= impl_params.get_input_layout(i).count() == 0;
+    }
+    return is_empty;
+}
+
 std::vector<size_t> get_stages_execution_order_single_lora(const cldnn::kernel_impl_params& impl_params) {
     std::vector<size_t> stages_order;
 
-    bool is_empty_lora = impl_params.get_input_layout(2).count() == 0;
+    bool is_empty_lora = is_empty_lora_states(impl_params);
     if (!is_empty_lora) {
         if (!is_optimized_kernel_supported(impl_params)) {
             stages_order.emplace_back(SingleKernelTypes::REFERENCE);
@@ -820,57 +833,63 @@ std::vector<size_t> get_stages_execution_order_single_lora(const cldnn::kernel_i
 std::vector<size_t> get_stages_execution_order_hf_lora(const cldnn::kernel_impl_params& impl_params) {
     std::vector<size_t> stages_order;
 
-    if (!is_optimized_kernel_supported(impl_params)) {
-        return {FusedKernelTypes::HF_REFERENCE};
+    if (!is_empty_lora_states(impl_params)) {
+        if (!is_optimized_kernel_supported(impl_params)) {
+            stages_order.emplace_back(FusedKernelTypes::HF_REFERENCE);
+        } else {
+            const auto& lora_input = impl_params.get_input_layout(1);
+            size_t batch = extract_channel(ChannelName::BATCH, lora_input);
+            size_t feature = extract_channel(ChannelName::FEATURE, lora_input);
+            size_t acc_batch = batch * feature;
+            bool is_first_token = acc_batch > 1;
+
+            if (is_first_token) {
+                const auto& state_alpha_lo = impl_params.get_input_layout(3);
+                size_t lora_rank = extract_channel(ChannelName::FEATURE, state_alpha_lo);
+                size_t lora_count = LoraRefBase<>::get_lora_count(impl_params);
+                size_t max_workgroup_size = impl_params.get_device_info().max_work_group_size;
+
+                if (acc_batch > 1000 && lora_rank > 16) {
+                    stages_order.emplace_back(FusedKernelTypes::HF_FIRST_TOKEN_A_LARGE);
+                } else if (acc_batch < 8) {
+                    stages_order.emplace_back(FusedKernelTypes::HF_FIRST_TOKEN_A_REF);
+                } else if (lora_rank * lora_count > max_workgroup_size) {
+                    stages_order.emplace_back(FusedKernelTypes::HF_FIRST_TOKEN_A_MEDIUM);
+                } else {
+                    stages_order.emplace_back(FusedKernelTypes::HF_FIRST_TOKEN_A_SMALL);
+                }
+
+                size_t subgroup_size = LoraOptBase<>::get_subgroup_size(impl_params);
+
+                size_t kv_state = extract_channel(ChannelName::BATCH, impl_params.get_input_layout(7));
+                size_t fused_mlp_output = kv_state * 2;
+
+                size_t output_state = 0;
+                if (lora_count == 2) {
+                    output_state = fused_mlp_output;
+                } else {
+                    size_t q_state = extract_channel(ChannelName::FEATURE, impl_params.get_input_layout(2));
+                    output_state = fused_mlp_output + q_state;
+                }
+
+                if (acc_batch < 8) {
+                    stages_order.emplace_back(FusedKernelTypes::HF_FIRST_TOKEN_B_REF);
+                } else if (output_state % (2 * subgroup_size) != 0) {
+                    stages_order.emplace_back(FusedKernelTypes::HF_FIRST_TOKEN_B_SMALL);
+                } else if (acc_batch < 256) {
+                    stages_order.emplace_back(FusedKernelTypes::HF_FIRST_TOKEN_B_MEDIUM);
+                } else {
+                    stages_order.emplace_back(FusedKernelTypes::HF_FIRST_TOKEN_B_LARGE);
+                }
+            } else {
+                stages_order.emplace_back(FusedKernelTypes::HF_SECOND_TOKEN_A);
+                stages_order.emplace_back(FusedKernelTypes::HF_SECOND_TOKEN_B);
+            }
+        }
     }
 
-    const auto& lora_input = impl_params.get_input_layout(1);
-    size_t batch = extract_channel(ChannelName::BATCH, lora_input);
-    size_t feature = extract_channel(ChannelName::FEATURE, lora_input);
-    size_t acc_batch = batch * feature;
-    bool is_first_token = acc_batch > 1;
-
-    if (is_first_token) {
-        const auto& state_alpha_lo = impl_params.get_input_layout(3);
-        size_t lora_rank = extract_channel(ChannelName::FEATURE, state_alpha_lo);
-        size_t lora_count = LoraRefBase<>::get_lora_count(impl_params);
-        size_t max_workgroup_size = impl_params.get_device_info().max_work_group_size;
-
-        if (acc_batch > 1000 && lora_rank > 16) {
-            stages_order.emplace_back(FusedKernelTypes::HF_FIRST_TOKEN_A_LARGE);
-        } else if (acc_batch < 8) {
-            stages_order.emplace_back(FusedKernelTypes::HF_FIRST_TOKEN_A_REF);
-        } else if (lora_rank * lora_count > max_workgroup_size) {
-            stages_order.emplace_back(FusedKernelTypes::HF_FIRST_TOKEN_A_MEDIUM);
-        } else {
-            stages_order.emplace_back(FusedKernelTypes::HF_FIRST_TOKEN_A_SMALL);
-        }
-
-        size_t subgroup_size = LoraOptBase<>::get_subgroup_size(impl_params);
-
-        size_t kv_state = extract_channel(ChannelName::BATCH, impl_params.get_input_layout(7));
-        size_t fused_mlp_output = kv_state * 2;
-
-        size_t output_state = 0;
-        if (lora_count == 2) {
-            output_state = fused_mlp_output;
-        } else {
-            size_t q_state = extract_channel(ChannelName::FEATURE, impl_params.get_input_layout(2));
-            output_state = fused_mlp_output + q_state;
-        }
-
-        if (acc_batch < 8) {
-            stages_order.emplace_back(FusedKernelTypes::HF_FIRST_TOKEN_B_REF);
-        } else if (output_state % (2 * subgroup_size) != 0) {
-            stages_order.emplace_back(FusedKernelTypes::HF_FIRST_TOKEN_B_SMALL);
-        } else if (acc_batch < 256) {
-            stages_order.emplace_back(FusedKernelTypes::HF_FIRST_TOKEN_B_MEDIUM);
-        } else {
-            stages_order.emplace_back(FusedKernelTypes::HF_FIRST_TOKEN_B_LARGE);
-        }
-    } else {
-        stages_order.emplace_back(FusedKernelTypes::HF_SECOND_TOKEN_A);
-        stages_order.emplace_back(FusedKernelTypes::HF_SECOND_TOKEN_B);
+    if (impl_params.has_fused_primitives()) {
+        stages_order.emplace_back(SingleKernelTypes::FUSED_OPS);
     }
 
     return stages_order;
@@ -932,6 +951,7 @@ public:
             add_stage(lora_opt_hf_first_token_b_large, params);
             add_stage(lora_opt_hf_second_token_a, params);
             add_stage(lora_opt_hf_second_token_b, params);
+            add_stage(fused_ops, params);
         }
     }
 
@@ -940,7 +960,9 @@ public:
     }
 
     [[nodiscard]] std::vector<BufferDescriptor> get_internal_buffer_descs(const RuntimeParams& params) const override {
-        auto desc = params.typed_desc<lora>();
+        if (is_empty_lora_states(params)) {
+            return {};
+        }
 
         const auto& state_alpha_lo = params.input_layouts[3];
         size_t lora_rank = extract_channel(ChannelName::FEATURE, state_alpha_lo);
@@ -975,6 +997,32 @@ public:
             return get_stages_execution_order_single_lora(impl_params);
         }
         return get_stages_execution_order_hf_lora(impl_params);
+    }
+
+    cldnn::event::ptr execute(const std::vector<cldnn::event::ptr>& events, cldnn::primitive_inst& instance) override {
+        if (instance.can_be_optimized()) {
+            return PrimitiveImplOCL::execute(events, instance);
+        }
+        const auto& params = *instance.get_impl_params();
+        if (is_empty_lora_states(params)) {
+            auto& stream = instance.get_network().get_stream();
+            auto& engine = instance.get_network().get_engine();
+            if (!engine.is_the_same_buffer(instance.output_memory(0), instance.input_memory(0))) {
+                if (!events.empty() && stream.get_queue_type() == cldnn::QueueTypes::out_of_order) {
+                    stream.wait_for_events(events);
+                }
+                auto copy_ev = instance.output_memory(0).copy_from(stream, instance.input_memory(0), false);
+                if (!params.has_fused_primitives()) {
+                    return copy_ev;
+                }
+                std::vector<cldnn::event::ptr> next_events;
+                if (copy_ev != nullptr) {
+                    next_events.push_back(copy_ev);
+                }
+                return PrimitiveImplOCL::execute(next_events, instance);
+            }
+        }
+        return PrimitiveImplOCL::execute(events, instance);
     }
 };
 

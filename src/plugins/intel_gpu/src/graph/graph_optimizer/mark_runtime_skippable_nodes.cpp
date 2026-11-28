@@ -60,7 +60,7 @@ void mark_runtime_skippable_nodes::run(program& p) {
         program_helpers::do_for_types<gather>(*node, [](gather_node& node) {
             // Check pattern
             auto impl_params = node.get_kernel_impl_params();
-            if (node.has_fused_primitives() || (impl_params->get_input_layout(0).data_type != impl_params->get_output_layout().data_type) ||
+            if (node.is_output() || node.has_fused_primitives() || (impl_params->get_input_layout(0).data_type != impl_params->get_output_layout().data_type) ||
                 node.get_dependency(1).is_constant() || node.get_dependency(1).is_type<data>()) {
                 return;
             }
@@ -232,7 +232,7 @@ void mark_runtime_skippable_nodes::run(program& p) {
         program_helpers::do_for_types<scatter_elements_update>(*node, [](scatter_elements_update_node& node) {
             auto impl_params = node.get_kernel_impl_params();
 
-            if ((node.is_output() && node.get_dependency(0).is_input()) || node.has_fused_primitives() ||
+            if (node.is_output() || node.has_fused_primitives() ||
                 (impl_params->get_input_layout(0).format != impl_params->get_output_layout().format) ||
                 (impl_params->get_input_layout(0).data_type != impl_params->get_output_layout().data_type)) {
                 return;
@@ -249,7 +249,7 @@ void mark_runtime_skippable_nodes::run(program& p) {
         program_helpers::do_for_types<scatter_update>(*node, [](scatter_update_node& node) {
             auto impl_params = node.get_kernel_impl_params();
 
-            if ((node.is_output() && node.get_dependency(0).is_input()) || node.has_fused_primitives() ||
+            if (node.is_output() || node.has_fused_primitives() ||
                 (impl_params->get_input_layout(0).format != impl_params->get_output_layout().format) ||
                 (impl_params->get_input_layout(0).data_type != impl_params->get_output_layout().data_type)) {
                 return;
@@ -266,7 +266,7 @@ void mark_runtime_skippable_nodes::run(program& p) {
         program_helpers::do_for_types<scatter_nd_update>(*node, [](scatter_nd_update_node& node) {
             auto impl_params = node.get_kernel_impl_params();
 
-            if ((node.is_output() && node.get_dependency(0).is_input()) || node.has_fused_primitives() ||
+            if (node.is_output() || node.has_fused_primitives() ||
                 (impl_params->get_input_layout(0).format != impl_params->get_output_layout().format) ||
                 (impl_params->get_input_layout(0).data_type != impl_params->get_output_layout().data_type)) {
                 return;
@@ -283,7 +283,7 @@ void mark_runtime_skippable_nodes::run(program& p) {
         program_helpers::do_for_types<dynamic_quantize>(*node, [](dynamic_quantize_node& node) {
             auto impl_params = node.get_kernel_impl_params();
 
-            if ((node.is_output() && node.get_dependency(0).is_input()) || node.has_fused_primitives() ||
+            if (node.is_output() || node.has_fused_primitives() ||
                 (impl_params->get_input_layout(0).format != impl_params->get_output_layout().format)) {
                 return;
             }
@@ -298,7 +298,7 @@ void mark_runtime_skippable_nodes::run(program& p) {
 
         program_helpers::do_for_types<lora>(*node, [](lora_node& node) {
             // Dynamic LoRA can always potentially be with empty adapters
-            if (node.is_dynamic() && !node.has_fused_primitives()) {
+            if (!node.is_output() && node.is_dynamic() && !node.has_fused_primitives()) {
                 node.can_be_optimized(true);
                 node.set_runtime_skippable(true);
                 GPU_DEBUG_TRACE_DETAIL << "[mark_runtime_skippable_nodes] : " << node.id() << " can_be_optimized" << std::endl;

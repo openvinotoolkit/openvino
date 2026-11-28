@@ -52,7 +52,11 @@ static size_t get_shape_data_size(const layout& l) {
     return size;
 }
 
-thread_local size_t program_node::cur_id = 0;
+void program_node::set_unique_id() {
+    if (unique_id == 0) {
+        unique_id = myprog.allocate_unique_id();
+    }
+}
 
 program_node::program_node(std::shared_ptr<primitive> prim, program& prog)
     : desc(prim),
