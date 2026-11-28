@@ -2405,7 +2405,9 @@ the plain layout).
 - Guard: `dpas_sdpa_op_supported()` no longer accepts V order `{..,3,2}` (a `sdpa_micro` leftover) and
   `SDPAOpt::validate_impl()` refuses any V order that moves the head dim, so such an op goes to `SDPARef`, which
   indexes V through `INPUT2_DIMS_ORDER`. Nothing in the pipeline makes that order any more; the two
-  `sdpa_gpu_micro.transposed_v_*` tests now check `sdpa_ref` against the plain layout on `sdpa_ocl`.
+  `sdpa_gpu_micro.transposed_v_*` tests now check `sdpa_ref` against the plain layout on `sdpa_ocl`. (Since 2026-11-28 the
+  decomposition makes that order again and `validate_impl()` no longer refuses it off the lane: "A transposed V that
+  sdpa_ocl does not serve runs the opt kernels".)
 - Test: `smoke_GQATransposedVCache` (`ov_gpu_func_tests`) runs GQA end to end against the TEMPLATE plugin: both cache
   layouts x SDPA / softcap / `qk_output` / i8 per-channel KV x head 64 / 128, steps prefill 17, decode 1, chunk 40 on
   a past of 18. On the B70 all 16 pass; with the plugin from before the change the 8 transposed-V cases fail (SDPA:
@@ -3484,7 +3486,8 @@ The GQA case of "GQA with a transposed V cache" (a `[B, kv_heads, head_size, S]`
     off (they read the `[key][value]` surface; `#error` otherwise). The stage's tiling is otherwise unchanged.
 - `SDPAOpt`: `dpas_sdpa_op_supported()` accepts the order where `transposed_v_reader_ok()`, `validate_impl()` admits it
   only where `sdpa_ocl` serves the op (`transposed_v_on_dpas_lane()`, else `SDPARef`), `execute()` asserts the
-  `sdpa_ocl` stage (the opt kernels read V's head dim as contiguous).
+  `sdpa_ocl` stage (the opt kernels read V's head dim as contiguous). (Superseded on 2026-11-28: the opt kernels read a
+  strided V since #40146; "A transposed V that sdpa_ocl does not serve runs the opt kernels".)
 - `GroupQueryAttentionDecomposition(..., fuse_transposed_v)`: the pipeline sets it on Xe2+ on the `sdpa_ocl` lane with the
   DPAS kernel on and f16 inference; then SDPA reads the `StatelessKV` cache (axis 3) as value order `{0,1,3,2}`, unless
   softcap / `qk_output` (explicit chain), a 4-bit or dequantized cache, or a head that is not a static multiple of 8 up
@@ -4008,7 +4011,8 @@ of 8 up to 256 (the heads the 2026-11-20 tests covered); any other head kept the
   cache still fuses up to head 256 (`prepare_compressed_kv()`).
 - A head above 512 (or a dynamic one) keeps the Transpose: `SDPAOpt::validate_impl()` would give the op to `sdpa_ref`, which
   GPU-faults on it (head 576, f16, the `StatelessKV` view: `CL_OUT_OF_RESOURCES` at the first step; with the Transpose,
-  cosine 1.000000). Not analysed; no other path gives `sdpa_ref` a transposed V.
+  cosine 1.000000). Not analysed; no other path gives `sdpa_ref` a transposed V. (Since 2026-11-28 a static head above 512
+  goes to the opt kernels instead: "A transposed V that sdpa_ocl does not serve runs the opt kernels".)
 - Tests: `sdpa_gpu_transposed_v` +14 (heads 512 / 384 / 100 / 36 / 33: prefill, decode, the 2D read, NaN padding,
   lower-right chunks, dynamic), `sdpa_gpu_transposed_v_i8` +6 (heads 100 / 36 / 33), `smoke_GQATransposedVCache` at heads
   100 / 512 / 576 too (40 cases). B70: the four transposed-V / GQA unit suites 100 / 100, the func test 40 / 40; the ONNX
@@ -4527,10 +4531,12 @@ entry.)
   The PR lists this as a known issue; the branch does not have it, because sdpa_ocl reads heads up to 512.
 - Until the PR is merged and the branch rebased, every fused cache reaches SDPA as value order `{0,1,3,2}` ("Known
   issues").
-- After the rebase:
-  - Take master's decomposition and unit test.
-  - Put the pipeline's condition back as `sdpa_ocl_selected() && enable_sdpa_micro && f16`: sdpa_micro is gone here.
-  - Add back the func test rows that the PR left out: heads 100 / 512, and softcap / qk_output / i8 at head 576.
+- After the rebase (done on 2026-11-28 onto master `ba3f6068b9`, whose #40146 reworked the decomposition):
+  - Master's decomposition and unit test were taken (net diff zero).
+  - The pipeline's condition was not put back: #40146 fuses a transposed V on every device and the flag is gone.
+  - The func test rows that the PR left out (heads 100 / 512, and softcap / qk_output / i8 at head 576) were not added
+    back; the old test was run from `6d12178230^` ("A transposed V that sdpa_ocl does not serve runs the opt
+    kernels").
 
 ### The GQA per-channel cache limit moved to a master PR (2026-11-27)
 
@@ -4550,6 +4556,53 @@ i8 cache) fixes failures that master has as well. It now goes to master as a sep
 - Until the PR is merged and the branch rebased, those caches reach SDPA as is, quantized ("Known issues"). The branch no
   longer changes the decomposition, so the rebase takes the limit from master without a conflict.
 
+### A transposed V that sdpa_ocl does not serve runs the opt kernels (2026-11-28)
+
+The rebase onto master `ba3f6068b9` took upstream #40146. `GroupQueryAttentionDecomposition` now fuses a transposed V
+cache on every device, with no device or knob condition (a 4-bit cache with a transposed V is dequantized instead), and
+the `sdpa_opt` stages read a V of any order as a strided V (`V_HEAD_STRIDED`; `VALUE_READ` replaces `VALUE_BLOCK_READ`).
+The branch's net diff on the decomposition is still zero (the two entries above), so every fused `[B, KV heads, head
+size, S]` V cache reaches SDPA as value order `{0,1,3,2}`, on every device.
+
+- Before: `SDPAOpt::validate_impl()` refused a V order that moves the head dim unless `transposed_v_on_dpas_lane()`, and
+  `execute()` asserted the `sdpa_ocl` stage. Off the lane (`OV_GPU_ENABLE_SDPA_MICRO=0`, a device without the DPAS SDPA
+  kernel, an op `sdpa_ocl` refuses) the op went to `SDPARef`. Master's `validate_impl()` has no such check.
+- Now (`aac3f2ce0a`): `validate_impl()` returns true early only where `transposed_v_on_dpas_lane()`; elsewhere it goes on
+  to the other checks and the opt kernels read the V. `execute()` runs the `sdpa_ocl` stage (`ocl_multi_tokens` for
+  several query rows, else `ocl_single_token`) when the op staged it and has no beam table; otherwise it falls through
+  to the opt stages, where the xe_hpg one-query step keeps its own `V_TRANSPOSED_READ` reader. It asserts only for that
+  reader with a beam table (the opt kernels' strided read has a `BEAM_TABLE_TYPE` path; not measured here). The ctor's
+  staging is unchanged.
+- Per-channel compressed KV keeps its rule (`per_channel_kv_on_dpas_lane()`, else `SDPARef`). A packed 4-bit cache with a
+  transposed V no longer comes out of the decomposition (it never worked on master); the in-place readers of "The 4-bit
+  cache with a transposed V read in place" stay reachable from SDPA graphs and the `sdpa_gpu_transposed_v_u4` rows.
+
+Measured (B70, `--device_suffix=1`, Release, 2026-11-28; `smoke_GQATransposedVCache` is not in the tree: it was built
+from `6d12178230^` for this check and removed again):
+
+- `OV_GPU_ENABLE_SDPA_MICRO=0`, the 30 rows without the per-channel i8 cache (heads 64 / 128 / 100 / 512 / 576; SDPA,
+  softcap, `qk_output`; plain and transposed V): all pass, the profile names the `ocl::sdpa::opt` implementation.
+- Control, `sdpa_opt.hpp` / `sdpa_opt.cpp` back at `aac3f2ce0a^` (plugin and unit tests rebuilt, files restored and
+  rebuilt afterwards, results back to the first run's): the `.opt` arm of `sdpa_transposed_v_test` (8 rows) and the
+  `per_token` `.opt` rows of `sdpa_transposed_v_int4_test` (2) fail with "sdpa_opt was not selected, kernels:
+  sdpa_ref__..."; 43 pass, 10 fail, 2 skip, against 53 pass and 2 skip with the change (the `ref` and `ocl` arms and
+  `sdpa_sliding_window_test` do not change). The graph row `D64_transposedV_sdpa` under `MICRO=0` gives a wrong output
+  (7547 of 8704 elements off) and then a GPU fault (`CL_OUT_OF_RESOURCES`); with the change it passes.
+- Not established: that the faulting graph run executed `sdpa_ref` (it wrote no profile; `SDPAOpt` refused the op and
+  `SDPARef` is the other implementation), and why it is wrong there: the unit `ref` arm passes with value order
+  `{0,1,3,2}` on its plain shapes, while the graph has dynamic shapes and a padded `StatelessKV` view.
+- Per-channel i8 cache off the lane, `D64_transposedV_i8_kv` under `MICRO=0`: wrong output (7383 of 8704 elements off),
+  then a GPU fault. At head 576 on the default config (above `sdpa_ocl`'s 512, so `SDPARef`): the transposed-V row
+  faults, the plain-V row was wrong once (66309 of 78336 elements). Head 512 and below pass on the default config. The
+  entry does not change this path; the old tip and master were not measured, and the other per-channel rows under
+  `MICRO=0` were not run (a GPU fault can wedge the device).
+- Not measured: devices without XMX (GPU.0), xe_hpg, f32 inference, a dynamic head, a transposed V with a beam table.
+
+Tests: upstream's rewritten `sdpa_sliding_window_test` and `sdpa_transposed_v_test` (ref / opt / micro arms) keep their
+ref and opt arms here; the micro arm is an `ocl` arm that forces `sdpa_opt`, checks that a `sdpa_ocl` kernel ran, and
+skips where `tests::expected_dpas_backend()` is not `ocl` (the transposed-V one also skips a one-query step that
+`plain_decode_on_opt()` hands to the opt stages).
+
 ## Known issues
 
 Found in the 2026-09 review of these files and deliberately left out of the refactor, because each
@@ -4558,20 +4611,25 @@ result is quoted.
 
 ### Correctness
 
-- Until the master PR of "The GQA transposed-V gate moved to a master PR (2026-11-26)" is merged and the branch rebased,
-  the GQA decomposition hands every fused `[B, KV heads, head size, S]` V cache to SDPA as value order `{0,1,3,2}`.
-  - Where `sdpa_ocl` does not serve the op (`OV_GPU_ENABLE_SDPA_MICRO=0`, f32 inference, a head above 512 or a
-    dynamic one), `SDPAOpt::validate_impl()` gives it to `sdpa_ref`. `sdpa_ref` GPU-faulted at head 576 on 2026-11-24;
-    heads up to 512 were not measured. Master gives wrong output in the same cases.
+- The GQA decomposition (master's, #40146) hands every fused `[B, KV heads, head size, S]` V cache to SDPA as value
+  order `{0,1,3,2}` on every device ("A transposed V that sdpa_ocl does not serve runs the opt kernels (2026-11-28)").
+  - Where `sdpa_ocl` does not serve the op (`OV_GPU_ENABLE_SDPA_MICRO=0`, a head above 512), the opt kernels read it.
+    Measured on the B70 under `MICRO=0`: the 30 rows without the per-channel cache pass at heads 64-576.
+  - `SDPAOpt::validate_impl()` still refuses a dynamic head and a query precision outside
+    `ov::intel_gpu::op::SDPA::get_supported_precisions()`, so those go to `sdpa_ref`. Not measured on the branch; a
+    dynamic head is wrong on `sdpa_ref` on master even for a plain cache ("The GQA per-channel cache limit moved to a
+    master PR (2026-11-27)").
   - The default path (f16, `sdpa_ocl`, a static head up to 512) is unchanged.
-  - From code reading and the master measurements; the branch build after the removal was not run.
-- Until the master PR of "The GQA per-channel cache limit moved to a master PR (2026-11-27)" is merged and the branch
-  rebased, the GQA decomposition hands every per-channel quantized cache to SDPA as is: also a u8 8-bit one, and one
-  with a head above 512 or a dynamic head.
+- The GQA decomposition hands every per-channel quantized cache to SDPA as is (master's; the limit of "The GQA per-channel
+  cache limit moved to a master PR (2026-11-27)" is not in it): also a u8 8-bit one, and one with a head above 512 or a
+  dynamic head.
   - `sdpa_ocl` does not read those (`per_channel_kv_supported()`), so `SDPAOpt::validate_impl()` gives them to
-    `sdpa_ref`. Master fails in all three cases.
-  - An i8 or 4-bit cache with a static head up to 512 is unchanged.
-  - From code reading; not measured on the branch.
+    `sdpa_ref`, and off the lane (`OV_GPU_ENABLE_SDPA_MICRO=0`, a device without the DPAS SDPA kernel) every per-channel
+    cache goes there. Master fails in the u8, head 576 and dynamic-head cases (2026-11-26 measurement).
+  - Measured on the branch (B70, 2026-11-28): an i8 cache at head 576 faults with a transposed V and was wrong once with
+    a plain V (66309 of 78336 elements); an i8 cache at head 64 with a transposed V under `MICRO=0` is wrong (7383 of
+    8704) and then faults. The u8, 4-bit and dynamic-head cases were not measured on the branch.
+  - An i8 or 4-bit cache with a static head up to 512 on the `sdpa_ocl` lane is unchanged (head 512 and below pass).
 - A `-inf` block-diagonal or left-padding mask with large logits on head 128 was recorded here as a wrong output of `sdpa_ocl` and
   master's `sdpa_micro` (measured 2026-11-14, B70, native 4D `[1, 2, 256, 128]` f16, Q/K/V random integers 0..9, logits about 300, a
   block-diagonal mask of 4 segments): the two agreed within 0.008 and were 3.00 off the TEMPLATE reference, where `sdpa_opt` was 0.016
