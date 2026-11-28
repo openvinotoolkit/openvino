@@ -9,6 +9,10 @@
 #include "openvino/op/constant.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/parameter.hpp"
+#include "openvino/op/reshape.hpp"
+#include "openvino/op/scaled_dot_product_attention.hpp"
+#include "openvino/op/scatter_update.hpp"
+#include "openvino/op/transpose.hpp"
 #include "openvino/runtime/core.hpp"
 #include "openvino/runtime/intel_gpu/ocl/ocl.hpp"
 #include "openvino/runtime/intel_gpu/properties.hpp"
@@ -969,6 +973,75 @@ std::shared_ptr<ov::Model> make_stateless_kv_model(size_t new_token_len, bool wi
     return std::make_shared<ov::Model>(outputs, ov::ParameterVector{past, token, present_len});
 }
 
+// KV caches written by ScatterUpdate and read by attention, both caches also outputs, as the llama.cpp OpenVINO backend
+// builds them. Inputs: q, mask, rows, update, past_k, past_v. Outputs: attention, present_k, present_v.
+std::shared_ptr<ov::Model> make_scatter_update_attention_model(int64_t heads, int64_t head_size) {
+    const auto et = ov::element::f16;
+    auto q = std::make_shared<ov::op::v0::Parameter>(et, ov::PartialShape{1, heads, -1, head_size});
+    auto mask = std::make_shared<ov::op::v0::Parameter>(et, ov::PartialShape{1, 1, -1, -1});
+    auto rows = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::PartialShape{-1});
+    const ov::PartialShape cache_shape{1, 1, -1, heads * head_size};
+    auto update = std::make_shared<ov::op::v0::Parameter>(et, cache_shape);
+    auto past_k = std::make_shared<ov::op::v0::Parameter>(et, cache_shape);
+    auto past_v = std::make_shared<ov::op::v0::Parameter>(et, cache_shape);
+    auto axis = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {2});
+    auto present_k = std::make_shared<ov::op::v3::ScatterUpdate>(past_k, rows, update, axis);
+    auto present_v = std::make_shared<ov::op::v3::ScatterUpdate>(past_v, rows, update, axis);
+    const auto to_heads = [&](const ov::Output<ov::Node>& cache) {
+        auto split = std::make_shared<ov::op::v1::Reshape>(
+            cache, ov::op::v0::Constant::create(ov::element::i64, ov::Shape{4}, {int64_t{1}, int64_t{-1}, heads, head_size}), false);
+        return std::make_shared<ov::op::v1::Transpose>(split, ov::op::v0::Constant::create(ov::element::i64, ov::Shape{4}, {0, 2, 1, 3}));
+    };
+    auto attention = std::make_shared<ov::op::v13::ScaledDotProductAttention>(q, to_heads(present_k), to_heads(present_v), mask, false);
+    return std::make_shared<ov::Model>(ov::OutputVector{attention, present_k, present_v},
+                                       ov::ParameterVector{q, mask, rows, update, past_k, past_v});
+}
+
+enum class present_binding { none, live_rows, whole_cache };
+
+// Binds one inference of make_scatter_update_attention_model: a zero query and mask, so attention weighs every cached row
+// equally; rows [first, first + rows) of the caches set to value; past as a view of the first first + rows rows of the
+// caller buffers; present unbound, as the same view, or as the whole buffer (as the llama.cpp OpenVINO backend binds it).
+void bind_scatter_update_attention(ov::InferRequest& request,
+                                   ov::intel_gpu::ocl::ClContext& context,
+                                   ov::intel_gpu::ocl::USMTensor& cache_k,
+                                   ov::intel_gpu::ocl::USMTensor& cache_v,
+                                   size_t heads,
+                                   size_t head_size,
+                                   size_t first,
+                                   size_t rows,
+                                   float value,
+                                   present_binding present) {
+    const auto et = ov::element::f16;
+    const size_t length = first + rows;
+    ov::Tensor q(et, {1, heads, rows, head_size});
+    std::fill_n(q.data<ov::float16>(), q.get_size(), ov::float16(0.0f));
+    ov::Tensor mask(et, {1, 1, rows, length});
+    std::fill_n(mask.data<ov::float16>(), mask.get_size(), ov::float16(0.0f));
+    ov::Tensor row_ids(ov::element::i64, {rows});
+    std::iota(row_ids.data<int64_t>(), row_ids.data<int64_t>() + rows, static_cast<int64_t>(first));
+    ov::Tensor update(et, {1, 1, rows, heads * head_size});
+    std::fill_n(update.data<ov::float16>(), update.get_size(), ov::float16(value));
+    const ov::Shape live_shape{1, 1, length, heads * head_size};
+    request.set_input_tensor(0, q);
+    request.set_input_tensor(1, mask);
+    request.set_input_tensor(2, row_ids);
+    request.set_input_tensor(3, update);
+    request.set_input_tensor(4, context.create_tensor(et, live_shape, cache_k.get()));
+    request.set_input_tensor(5, context.create_tensor(et, live_shape, cache_v.get()));
+    if (present != present_binding::none) {
+        const auto shape = present == present_binding::live_rows ? live_shape : cache_k.get_shape();
+        request.set_output_tensor(1, context.create_tensor(et, shape, cache_k.get()));
+        request.set_output_tensor(2, context.create_tensor(et, shape, cache_v.get()));
+    }
+}
+
+float first_f16_value(const ov::Tensor& tensor) {
+    ov::Tensor host(tensor.get_element_type(), tensor.get_shape());
+    tensor.copy_to(host);
+    return static_cast<float>(host.data<const ov::float16>()[0]);
+}
+
 }  // namespace
 
 class stateless_kv_caller_host_output : public testing::TestWithParam<bool> {};
@@ -1084,6 +1157,28 @@ TEST(stateless_kv_runtime, infer_request_aliased_past_with_another_reader) {
         for (size_t i = 0; i < original.size(); ++i) {
             ASSERT_FLOAT_EQ(scaled_past.data<const float>()[i], original[i] * 2.0f) << "iter=" << iter << " index=" << i;
         }
+    }
+}
+
+// The first inference binds the outputs. ScatterUpdate is runtime-skippable, so the output chain stops at it instead of
+// binding the caller output memory to its past input too.
+TEST(stateless_kv_runtime, scatter_update_output_bound_on_first_inference) {
+    ov::Core core;
+    if (!gpu_supports_usm(core)) {
+        GTEST_SKIP() << "USM is not supported";
+    }
+    constexpr size_t heads = 2, head_size = 16, rows = 8;
+    auto context = core.get_default_context("GPU").as<ov::intel_gpu::ocl::ClContext>();
+    auto compiled_model = core.compile_model(make_scatter_update_attention_model(heads, head_size), context);
+    const ov::Shape cache_shape{1, 1, 8 * rows, heads * head_size};
+    auto cache_k = context.create_usm_device_tensor(ov::element::f16, cache_shape);
+    auto cache_v = context.create_usm_device_tensor(ov::element::f16, cache_shape);
+    for (const auto present : {present_binding::live_rows, present_binding::none, present_binding::live_rows}) {
+        auto request = compiled_model.create_infer_request();
+        bind_scatter_update_attention(request, context, cache_k, cache_v, heads, head_size, 0, rows, 3.0f, present);
+        OV_ASSERT_NO_THROW(request.infer());
+        ASSERT_FLOAT_EQ(first_f16_value(request.get_output_tensor(0)), 3.0f) << "present " << static_cast<int>(present);
+        ASSERT_FLOAT_EQ(first_f16_value(request.get_output_tensor(1)), 3.0f) << "present " << static_cast<int>(present);
     }
 }
 
