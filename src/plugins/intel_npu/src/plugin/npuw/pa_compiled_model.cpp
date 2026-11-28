@@ -35,6 +35,7 @@
 #include "openvino/runtime/make_tensor.hpp"
 #include "openvino/runtime/properties.hpp"
 #include "partitioning/patterns/opt.hpp"
+#include "transformations/convert_precision.hpp"
 #include "util.hpp"
 #include "v1/subgraph_pipeline.hpp"
 
@@ -200,6 +201,13 @@ std::shared_ptr<ov::Model> ov::npuw::PACompiledModel::prepare_variant_model(
         OPENVINO_ASSERT(rank.is_static() && rank.get_length() == 1, "PA: '", name, "' is not a 1-D token stream");
     }
     auto model = base_model->clone();
+
+    // The variants share one weights bank, which tells weights apart by the
+    // memory of their Constants. Clones share that memory, but a Constant NPUW
+    // makes anew in each variant does not: it is freed with its variant and
+    // the next one puts another weight there. NPUW converts bf16 weights that
+    // way, so they are converted here, once, as the NPUW LLM path does.
+    ov::pass::ConvertPrecision(ov::element::bf16, ov::element::f16).run_on_model(model);
 
     // The inputs that stay token-first, with the shapes they have for it.
     std::vector<std::pair<ov::Input<ov::Node>, ov::PartialShape>> token_first;

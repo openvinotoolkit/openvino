@@ -17,6 +17,7 @@
 #include "llm_test_helpers.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/constant.hpp"
+#include "openvino/op/convert.hpp"
 #include "openvino/op/gather.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/multiply.hpp"
@@ -230,6 +231,27 @@ TEST(PAVariantModel, MakesThePABlocksAlike) {
             ASSERT_TRUE(ov::is_type<ov::op::v1::Transpose>(transpose)) << transpose->get_friendly_name();
         }
         EXPECT_NE(transposes.front()->get_input_node_ptr(1), transposes.back()->get_input_node_ptr(1));
+    }
+}
+
+// The variants share one weights bank, which identifies a weight by the memory
+// of its Constant. bf16 weights are converted before the variants are cloned,
+// so that every variant has the same Constant and not a conversion of its own.
+TEST(PAVariantModel, ConvertsBF16WeightsOnce) {
+    const auto pa_model = make_pipeline_pa_model();
+    for (const auto& node : pa_model->get_ordered_ops()) {
+        if (ov::is_type<ov::op::v0::MatMul>(node) && ov::op::util::is_constant(node->get_input_node_ptr(1))) {
+            const auto& shape = node->get_input_shape(1);
+            auto weights =
+                ov::op::v0::Constant::create(ov::element::bf16, shape, std::vector<float>(ov::shape_size(shape), 0.5f));
+            node->input(1).replace_source_output(std::make_shared<ov::op::v0::Convert>(weights, ov::element::f32));
+            break;
+        }
+    }
+    const auto model = PACompiledModel::prepare_variant_model(pa_model);
+
+    for (const auto& node : model->get_ordered_ops()) {
+        EXPECT_NE(node->get_output_element_type(0), ov::element::bf16) << node->get_friendly_name();
     }
 }
 
