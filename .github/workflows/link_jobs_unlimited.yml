@@ -300,6 +300,11 @@ jobs:
           New-Item -ItemType File -Force "$dir\stop" | Out-Null
           Wait-Process -Id $env:SAMPLER_PID -Timeout 30 -ErrorAction SilentlyContinue
           if (Get-Process -Id $env:SAMPLER_PID -ErrorAction SilentlyContinue) { Stop-Process -Id $env:SAMPLER_PID -Force }
+          if (Test-Path "$dir\limits.txt") {
+            $limits = Get-Content "$dir\limits.txt"
+            $limits | Write-Output
+            @('### Memory limits (job object, pagefile)', '```') + $limits + @('```', '') | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+          }
           $samples = @(Import-Csv "$dir\samples.csv")
           if ($samples.Count -gt 0) {
             $peak = $samples | Sort-Object { [double]$_.commit_gb } -Descending | Select-Object -First 1
