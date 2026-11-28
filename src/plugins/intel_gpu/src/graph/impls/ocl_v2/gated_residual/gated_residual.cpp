@@ -45,6 +45,10 @@ constexpr size_t gr_decode_rows = 32;         // up to here both GEMMs use decod
 constexpr size_t gr_up_micro_mid_rows = 128;  // up to here the micro-GEMM UP_PROJ uses the narrower token tiling
 constexpr size_t gr_read_dpas_tm = 32;
 constexpr size_t gr_read_dpas_nt = 2;
+// f16 single kernel from here on: gain-prescaled W_down / W_inject scratch (GrPrescaleGenerator) and the folded-gain kernel. The
+// ~10 us prescale pays off from about 40 rows per EU (PTL: 0.99x at 4K rows, 0.94x at 8K - 64K; 1.05 - 1.07x at 1K - 2K).
+constexpr size_t gr_fold_f16_rows_per_eu = 40;
+
 
 size_t get_num_rows(const layout& l, size_t last_dim) {
     const auto count = l.count();
@@ -408,7 +412,9 @@ constexpr size_t gr_large_weights = size_t{8} << 20;
 constexpr size_t gr_auto_decode_ocl_rows = 16;   // decode rows up to here stay on the OpenCL decode kernels
 constexpr size_t gr_auto_onednn_min_rows = 128;  // 33 .. 127 rows stay on OpenCL
 constexpr size_t gr_auto_igpu_f16_rows = 512;    // integrated GPU, small weights: oneDNN below these row counts
-constexpr size_t gr_auto_igpu_q_rows = 2048;
+// compressed: the predequantized single kernel with the folded gain wins from 512 rows (PTL, D = 640 / L = 320: u8 137 vs 139 us
+// at 512, 227 vs 292 us at 1K; u4 128 vs 138, 221 vs 290)
+constexpr size_t gr_auto_igpu_q_rows = 512;
 
 /// GPU_GR_KERNEL_SELECTION=auto: whether `rows` token rows take the oneDNN READ, from the BMG (discrete, 456 GB/s) and PTL (integrated,
 /// 110 GB/s) measurements of all weight types. Small row counts are bound by the weight reads, where the OpenCL decode kernels
@@ -497,6 +503,7 @@ struct ReadPlan {
     bool single = false;         // OpenCL: one gr_read_dpas dispatch
     bool gate_dispatch = false;  // OpenCL: separate write-gate dispatch (compressed weights, shared DOWN_PROJ)
     bool dq_inject = false;      // compressed W_inject dequantized into f16 scratch
+    bool fold = false;           // f16 single kernel on the gain-prescaled W_down / W_inject scratch (GrPrescaleGenerator)
 };
 
 ReadPlan read_plan(const RuntimeParams& params, size_t rows) {
@@ -522,6 +529,7 @@ ReadPlan read_plan(const RuntimeParams& params, size_t rows) {
     p.single = p.q && !p.pd ? single_q : gr_single_f16(params, path, rows);
     p.gate_dispatch = gate_q && !p.pd && !p.single && !gr_decode_like(p.tier);
     p.dq_inject = gate_q && (p.pd || p.gate_dispatch);
+    p.fold = !p.q && p.single && rows >= gr_fold_f16_rows_per_eu * static_cast<size_t>(params.get_device_info().execution_units_count);
     return p;
 }
 
@@ -596,10 +604,14 @@ protected:
     /// Arguments of the single-dispatch READ kernels: residual, norm weight, W_down, W_up [, their scales and zero points]
     /// [, W_inject [, its scale and zero point]], mixed [, write gate], num_rows. `pd`: the f16 scratch copies of the compressed
     /// weights are read; `gate`: the kernel computes the write gate.
-    [[nodiscard]] static Arguments read_arguments(const GrOp::ReadLayout& layout, GrWType wtype, bool pd, bool gate) {
+    /// `fold` (f16 weights): W_down / W_inject come from the gain-prescaled scratch (GrPrescaleGenerator), W_up from the input
+    [[nodiscard]] static Arguments read_arguments(const GrOp::ReadLayout& layout, GrWType wtype, bool pd, bool gate, bool fold = false) {
         using Idx = GrOp::ReadInputIdx;
         Arguments args = {gr_input(Idx::RESIDUAL), gr_input(Idx::NORM_WEIGHT)};
-        if (pd) {
+        if (fold) {
+            args.push_back(gr_scratch(GatedResidualInternalBufIdx::WD_F16));
+            args.push_back(gr_input(Idx::W_UP));
+        } else if (pd) {
             args.push_back(gr_scratch(GatedResidualInternalBufIdx::WD_F16));
             args.push_back(gr_scratch(GatedResidualInternalBufIdx::WU_F16));
         } else {
@@ -613,7 +625,7 @@ protected:
             args.push_back(gr_zp_arg(layout, Idx::ZP_UP, Idx::SCALE_UP));
         }
         if (gate) {
-            if (pd) {
+            if (pd || fold) {
                 args.push_back(gr_scratch(GatedResidualInternalBufIdx::WI_F16));
             } else {
                 args.push_back(gr_input(layout.w_inject));
@@ -696,11 +708,19 @@ private:
 // ---------------------------------------------------------------------------
 class GrReadDpasGenerator : public GrGenerator {
 public:
-    explicit GrReadDpasGenerator(bool q = false, bool pd = false) : GrGenerator("gr_read_dpas", variant_suffix(q, pd)), m_q(q), m_pd(pd) {}
+    /// `fold`: f16 weights, W_down / W_inject read from the gain-prescaled scratch (GR_FOLD_GAIN)
+    explicit GrReadDpasGenerator(bool q = false, bool pd = false, bool fold = false)
+        : GrGenerator("gr_read_dpas", variant_suffix(q, pd, fold)),
+          m_q(q),
+          m_pd(pd),
+          m_fold(fold) {}
 
-    static const char* variant_suffix(bool q, bool pd) {
+    static const char* variant_suffix(bool q, bool pd, bool fold) {
         if (q) {
             return "q";
+        }
+        if (fold) {
+            return "fd";
         }
         return pd ? "pd" : "";
     }
@@ -721,7 +741,12 @@ protected:
         // Larger SLM footprints shrink L1, which phase 2 relies on to share the residual tile between subgroups.
         const size_t slm_limit = std::min<size_t>(params.get_device_info().max_local_mem_size, 64 * 1024);
         int slm_gain = 0;
-        if (slm_bytes + (cd * 4) <= slm_limit) {
+        // the predequantized / prescaled weights carry the gain (GR_FOLD_GAIN): phase 2 reads no gain
+        const bool fold = m_fold || m_pd;
+        jit.make("GR_FOLD_GAIN", fold ? 1 : 0);
+        if (fold) {
+            slm_gain = 0;
+        } else if (slm_bytes + (cd * 4) <= slm_limit) {
             slm_gain = 2;
         } else if (slm_bytes + ((cd + 48) * 2) <= slm_limit) {
             slm_gain = 1;
@@ -749,7 +774,7 @@ protected:
     }
 
     [[nodiscard]] Arguments get_arguments_desc(const RuntimeParams& params) const override {
-        return read_arguments(gr_read_layout(params), m_q ? gr_weight_type(params) : GrWType::f16, m_pd, gate(params));
+        return read_arguments(gr_read_layout(params), m_q ? gr_weight_type(params) : GrWType::f16, m_pd, gate(params), m_fold);
     }
 
     [[nodiscard]] DispatchDataFunc get_dispatch_data_func() const override {
@@ -775,6 +800,49 @@ private:
 
     bool m_q;
     bool m_pd;
+    bool m_fold;
+};
+
+/// gain[k] * W[n, k] of the f16 W_down (and W_inject) into the WD_F16 (WI_F16) scratch for the folded-gain single kernel.
+class GrPrescaleGenerator : public GrGenerator {
+public:
+    GrPrescaleGenerator() : GrGenerator("gr_common", "prescale", /*large_grf=*/false) {}
+
+protected:
+    [[nodiscard]] JitConstants get_jit_constants(const RuntimeParams& params) const override {
+        auto jit = GrGenerator::get_jit_constants(params);
+        const auto desc = params.typed_desc<gated_residual>();
+        const size_t cd = desc->hc_count * desc->hidden_size;
+        jit.make("GR_PRESCALE", 1);
+        jit.make("GR_PS_K", cd);
+        jit.make("GR_PS_ND", desc->lowrank * cd);
+        jit.make("GR_PS_INJECT", desc->produce_write_gate ? 1 : 0);
+        return jit;
+    }
+
+    [[nodiscard]] Arguments get_arguments_desc(const RuntimeParams& params) const override {
+        using Idx = GrOp::ReadInputIdx;
+        const bool gate = params.typed_desc<gated_residual>()->produce_write_gate;
+        Arguments args = {gr_input(Idx::NORM_WEIGHT), gr_input(Idx::W_DOWN)};
+        if (gate) {
+            args.push_back(gr_input(gr_read_layout(params).w_inject));
+        }
+        args.push_back(gr_scratch(GatedResidualInternalBufIdx::WD_F16));
+        if (gate) {
+            args.push_back(gr_scratch(GatedResidualInternalBufIdx::WI_F16));
+        }
+        return args;
+    }
+
+    [[nodiscard]] DispatchDataFunc get_dispatch_data_func() const override {
+        return DispatchDataFunc{[](const RuntimeParams& params, KernelData& kd, ImplRuntimeParams*) {
+            const auto desc = params.typed_desc<gated_residual>();
+            const size_t rows = desc->lowrank + (desc->produce_write_gate ? desc->hc_count : 0);
+            auto& wgs = kd.params.workGroups;
+            wgs.global = {rows * desc->hc_count * desc->hidden_size / 8, 1, 1};
+            wgs.local = {gr_sg, 1, 1};
+        }};
+    }
 };
 
 // ---------------------------------------------------------------------------
@@ -1391,6 +1459,7 @@ public:
         : GrGenerator("gr_common", suffix(down, packed), /*large_grf=*/false),
           m_down(down),
           m_packed(packed) {
+        // the packed W_down feeds only the single kernel, which takes the gain folded in (GR_FOLD_GAIN in gr_read_dpas.cl)
         OPENVINO_ASSERT(down || !packed, "[GPU][OCL] gated_residual: only W_down has a packed scratch layout");
     }
 
@@ -1421,6 +1490,7 @@ protected:
         const auto g = geometry(params, m_down);
         jit.make("GR_DEQUANT_WEIGHTS", 1);
         jit.make("GR_DQ_PACKED", m_packed ? 1 : 0);
+        jit.make("GR_DQ_GAIN", fold() ? 1 : 0);
         add_wq_format_constants(jit, params);
         jit.make("GR_DQ_N", g.n);
         jit.make("GR_DQ_K", g.k);
@@ -1432,12 +1502,20 @@ protected:
     [[nodiscard]] Arguments get_arguments_desc(const RuntimeParams& params) const override {
         using Idx = GrOp::ReadInputIdx;
         const size_t scale_idx = m_down ? Idx::SCALE_DOWN : Idx::SCALE_UP;
-        return {
+        Arguments args = {
             gr_input(m_down ? Idx::W_DOWN : Idx::W_UP),
             gr_input(scale_idx),
             gr_zp_arg(gr_read_layout(params), m_down ? Idx::ZP_DOWN : Idx::ZP_UP, scale_idx),
-            gr_scratch(m_down ? GatedResidualInternalBufIdx::WD_F16 : GatedResidualInternalBufIdx::WU_F16),
         };
+        if (fold()) {
+            args.push_back(gr_input(Idx::NORM_WEIGHT));
+        }
+        args.push_back(gr_scratch(m_down ? GatedResidualInternalBufIdx::WD_F16 : GatedResidualInternalBufIdx::WU_F16));
+        return args;
+    }
+
+    [[nodiscard]] bool fold() const {
+        return m_packed;
     }
 
     [[nodiscard]] DispatchDataFunc get_dispatch_data_func() const override {
@@ -1458,7 +1536,8 @@ private:
 /// Dequantizes the compressed W_inject into the f16 scratch matrix WI_F16, see gr_common.cl.
 class GrDequantInjectGenerator : public GrGenerator {
 public:
-    GrDequantInjectGenerator() : GrGenerator("gr_common", "inject", /*large_grf=*/false) {}
+    /// `fold`: for the single kernel, the gain folded in (GR_FOLD_GAIN); the gate kernels of the pipeline / oneDNN READ read Rbar
+    explicit GrDequantInjectGenerator(bool fold = false) : GrGenerator("gr_common", fold ? "inject_g" : "inject", /*large_grf=*/false), m_fold(fold) {}
 
 protected:
     [[nodiscard]] JitConstants get_jit_constants(const RuntimeParams& params) const override {
@@ -1466,6 +1545,7 @@ protected:
         const auto desc = params.typed_desc<gated_residual>();
         const size_t k = desc->hc_count * desc->hidden_size;
         jit.make("GR_DEQUANT_INJECT", 1);
+        jit.make("GR_DQ_GAIN", m_fold ? 1 : 0);
         add_wq_format_constants(jit, params);
         jit.make("GR_DQ_N", desc->hc_count);
         jit.make("GR_DQ_K", k);
@@ -1475,12 +1555,16 @@ protected:
 
     [[nodiscard]] Arguments get_arguments_desc(const RuntimeParams& params) const override {
         const auto layout = gr_read_layout(params);
-        return {
+        Arguments args = {
             gr_input(layout.w_inject),
             gr_input(layout.scale_inject),
             gr_zp_arg(layout, layout.zp_inject, layout.scale_inject),
-            gr_scratch(GatedResidualInternalBufIdx::WI_F16),
         };
+        if (m_fold) {
+            args.push_back(gr_input(GrOp::ReadInputIdx::NORM_WEIGHT));
+        }
+        args.push_back(gr_scratch(GatedResidualInternalBufIdx::WI_F16));
+        return args;
     }
 
     [[nodiscard]] DispatchDataFunc get_dispatch_data_func() const override {
@@ -1492,6 +1576,9 @@ protected:
             wgs.local = {gr_sg, 1, 1};
         }};
     }
+
+private:
+    bool m_fold;
 };
 
 class GatedResidualImpl : public PrimitiveImplOCL {
@@ -1527,9 +1614,12 @@ public:
     Stage::Ptr gr_up_proj_pd = make_stage<GrUpProjGenerator>(GrTier::wide, false, true);
     Stage::Ptr gr_up_proj_pd_decode = make_stage<GrUpProjGenerator>(GrTier::decode, false, true);
     Stage::Ptr gr_read_dpas_pd = make_stage<GrReadDpasGenerator>(false, true);
+    Stage::Ptr gr_read_dpas_fd = make_stage<GrReadDpasGenerator>(false, false, true);  // f16, folded gain
+    Stage::Ptr gr_prescale = make_stage<GrPrescaleGenerator>();
     // write gate of a compressed READ above the decode regime: W_inject dequantized into f16 scratch, then the f16 gate-only
     // kernel on the Rbar scratch (the decode DOWN_PROJ has the write-gate tile itself)
     Stage::Ptr gr_dq_inject = make_stage<GrDequantInjectGenerator>();
+    Stage::Ptr gr_dq_inject_g = make_stage<GrDequantInjectGenerator>(true);  // for gr_read_dpas_pd with the folded gain
     Stage::Ptr gr_gate_mid = make_stage<GrGateProjGenerator>(GrTier::mid);
     Stage::Ptr gr_gate_wide = make_stage<GrGateProjGenerator>(GrTier::wide);
 #ifdef ENABLE_ONEDNN_FOR_GPU
@@ -1573,11 +1663,14 @@ public:
             stages.push_back(&gr_dq_up);
         }
         if (p.dq_inject) {
-            stages.push_back(&gr_dq_inject);
+            stages.push_back(p.single && p.pd ? &gr_dq_inject_g : &gr_dq_inject);
         }
         if (p.single) {
             if (p.pd) {
                 stages.push_back(&gr_read_dpas_pd);
+            } else if (p.fold) {
+                stages.push_back(&gr_prescale);
+                stages.push_back(&gr_read_dpas_fd);
             } else {
                 stages.push_back(p.q ? &gr_read_dpas_q : &gr_read_dpas);
             }
@@ -1695,9 +1788,9 @@ public:
         std::vector<BufferDescriptor> descs = {
             f16_buffer(!p.single, scratch_rows * cd),             // RBAR
             f16_buffer(!p.single, scratch_rows * desc->lowrank),  // T_SCRATCH
-            f16_buffer(p.pd, desc->lowrank * cd),                 // WD_F16
+            f16_buffer(p.pd || p.fold, desc->lowrank * cd),       // WD_F16
             f16_buffer(p.pd || p.pd_up, cd * desc->lowrank),      // WU_F16
-            f16_buffer(p.dq_inject, desc->hc_count * cd),
+            f16_buffer(p.dq_inject || (p.fold && desc->produce_write_gate), desc->hc_count * cd),
         };  // WI_F16
 #ifdef ENABLE_ONEDNN_FOR_GPU
         if (p.onednn) {

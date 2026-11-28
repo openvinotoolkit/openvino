@@ -22,6 +22,7 @@
 #include <intel_gpu/primitives/data.hpp>
 #include <intel_gpu/primitives/gated_residual.hpp>
 #include <intel_gpu/primitives/input_layout.hpp>
+#include <intel_gpu/primitives/reduce.hpp>
 #include <iostream>
 #include <memory>
 #include <random>
@@ -225,6 +226,8 @@ std::vector<std::string> executed_stages(network& net, const primitive_id& id) {
             names.emplace_back("READ_DPAS");
         } else if (starts_with("gr_read_")) {
             names.emplace_back("READ");
+        } else if (starts_with("gr_common_prescale")) {
+            names.emplace_back("PRESCALE");
         } else if (starts_with("gr_common_")) {
             names.emplace_back("DEQUANT");
         } else {
@@ -248,6 +251,10 @@ std::vector<std::string> expected_read_stages(size_t rows, size_t D, size_t L) {
     }
     const size_t eu = get_test_engine().get_device_info().execution_units_count;
     if (D % 32 == 0 && rows > 4 * eu) {
+        // from 40 rows per EU the gain is folded into a W_down (W_inject) scratch first (gr_fold_f16_rows_per_eu)
+        if (rows >= 40 * eu) {
+            return {"PRESCALE", "READ_DPAS"};
+        }
         return {"READ_DPAS"};
     }
     return pipeline_stages();
@@ -465,6 +472,10 @@ INSTANTIATE_TEST_SUITE_P(smoke,
                                            gr_read_case{777, 48, 64, false},    // wide tiling, partial tiles (D % 32 != 0)
                                            gr_read_case{1111, 128, 64, true},   // single kernel, partial 32-row tile
                                            gr_read_case{700, 640, 320, false},  // single kernel, production-like width
+                                           // from 40 rows per EU: prescaled W_down / W_inject, folded-gain single kernel
+                                           gr_read_case{4001, 640, 320, true},  // production width, partial 32-row tile
+                                           gr_read_case{4100, 64, 32, false},   // no write gate
+                                           gr_read_case{4096, 64, 32, true, true},  // model cache
                                            // L=16 keeps these on gr_read.cl; above 32 rows one work-group owns
                                            // several rows, the last group only partially filled.
                                            gr_read_case{100, 48, 16, false},
@@ -740,7 +751,12 @@ TEST_P(gated_residual_quant_test, matches_decompressed_f16_path) {
         if (tc.write_gate) {
             expected_q.emplace_back("DEQUANT");
         }
-        expected_q.insert(expected_q.end(), expected.begin(), expected.end());
+        // the dequantization folds the gain itself: no PRESCALE
+        for (const auto& s : expected) {
+            if (s != "PRESCALE") {
+                expected_q.push_back(s);
+            }
+        }
     } else if (single_q) {
         expected_q = {"READ_DPAS"};
     } else if (p.rows <= 32) {
@@ -1964,6 +1980,20 @@ TEST(gated_residual_path_ab, DISABLED_read_paths) {
         flush_src = engine.allocate_memory(flush_layout, allocation_type::usm_device);
         flush_dst = engine.allocate_memory(flush_layout, allocation_type::usm_device);
     }
+    // GR_PATH_AB_FLUSH_RO=1: evict with a read-only pass instead (a reduce over the flush buffer), so the cache holds clean lines
+    // as after the weight reads of other layers; the copy leaves dirty lines whose write-back the measured call pays for.
+    std::unique_ptr<network> flush_ro;
+    if (flush_src != nullptr && std::getenv("GR_PATH_AB_FLUSH_RO") != nullptr) {
+        const int64_t cols = static_cast<int64_t>(flush_src->get_layout().bytes_count() / 2 / 1024);
+        const layout ro_layout{ov::PartialShape{1024, cols}, data_types::f16, format::bfyx};
+        auto ro_mem = engine.allocate_memory(ro_layout, allocation_type::usm_device);
+        ro_mem->fill(stream);
+        topology ro_topo(input_layout("flush_in", ro_layout), reduce("flush_red", input_info("flush_in"), reduce_mode::sum, {1}, false));
+        flush_ro = std::make_unique<network>(engine, ro_topo, get_test_default_config(engine));
+        flush_ro->set_input_data("flush_in", ro_mem);
+        flush_ro->execute();
+        stream.finish();
+    }
 
     for (size_t di = 0; di < d_list.size(); di++) {
         const size_t D = d_list[di];
@@ -2062,7 +2092,12 @@ TEST(gated_residual_path_ab, DISABLED_read_paths) {
                         double wall_us = 0.0;
                         double ocl_ms_cold = 0.0;
                         for (size_t i = 0; i < calls; i++) {
-                            flush_dst->copy_from(stream, *flush_src, true);
+                            if (flush_ro != nullptr) {
+                                flush_ro->execute().at("flush_red").get_memory();
+                                stream.finish();
+                            } else {
+                                flush_dst->copy_from(stream, *flush_src, true);
+                            }
                             auto& net = *layers[i % layers.size()];
                             const auto c0 = std::chrono::steady_clock::now();
                             net.execute();

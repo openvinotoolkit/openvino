@@ -102,7 +102,34 @@
 #endif
 
 #define GR_P2_LOAD(AT, GE, GS, B, KK) { GR_RD2D(GR_RD_TM, residual, GR_CD * 2, num_rows, GR_CD * 2, (KK), t0, AT); GR_P2_GAIN(GE, GS, KK); unroll_for (uint j_ = 0; j_ < GR_RD_NT; j_++) { GR_P2_LDB(B[j_], j_, KK); } }
+#define GR_P2_LOAD_RAW(AT, B, KK) { GR_RD2D(GR_RD_TM, residual, GR_CD * 2, num_rows, GR_CD * 2, (KK), t0, AT); unroll_for (uint j_ = 0; j_ < GR_RD_NT; j_++) { GR_P2_LDB(B[j_], j_, KK); } }
 #endif
+
+// GR_FOLD_GAIN: the W_down / W_inject scratch (predequantized, or prescaled f16 weights) already holds gain[k] * W[n, k], so the A operand is
+// the raw residual tile and inv_rms is applied per branch to the accumulator: acc holds S / inv_rms[c] while branch c accumulates
+// (S = the sum over the finished branches), i.e. acc *= inv_rms[c - 1] / inv_rms[c] between branches and acc *= inv_rms[C - 1]
+// at the end. Rows past num_rows have a zero A tile and inv_rms 0, the ratio is 0 there.
+#ifndef GR_FOLD_GAIN
+#define GR_FOLD_GAIN 0
+#endif
+#if GR_FOLD_GAIN && GR_W_TYPE != GR_WT_F16
+    #error "gr_read_dpas.cl: the folded gain needs an f16 W_down scratch (predequantized or prescaled)"
+#endif
+#define GR_P2_MMA_RAW(AT, B)                                                                                                       \
+    {                                                                                                                              \
+        unroll_for (uint m_ = 0; m_ < GR_MT; m_++) {                                                                               \
+            const short8 av_ = as_short8(vload8(m_, (AT)));                                                                        \
+            unroll_for (uint j_ = 0; j_ < GR_RD_NT; j_++) {                                                                        \
+                acc[j_ * GR_MT + m_] = GR_MAD(av_, as_int8((B)[j_].lo), acc[j_ * GR_MT + m_]);                                     \
+            }                                                                                                                      \
+        }                                                                                                                          \
+        unroll_for (uint m_ = 0; m_ < GR_MT; m_++) {                                                                               \
+            const short8 av_ = as_short8(vload8(GR_MT + m_, (AT)));                                                                \
+            unroll_for (uint j_ = 0; j_ < GR_RD_NT; j_++) {                                                                        \
+                acc[j_ * GR_MT + m_] = GR_MAD(av_, as_int8((B)[j_].hi), acc[j_ * GR_MT + m_]);                                     \
+            }                                                                                                                      \
+        }                                                                                                                          \
+    }
 
 // Rbar of 8 token rows (component i = token i, lane = k) in f32, rounded once: the gr_rbar formula, so the A operand stays
 // finite whenever Rbar does (|R * inv_rms| <= sqrt(D), whereas R * gain alone can overflow half).
@@ -293,6 +320,9 @@ KERNEL(gr_read_dpas)(const __global ushort* residual,
         for (uint i = 0; i < GR_RD_NT * GR_MT; i++) {
             acc[i] = (float8)(0.0f);
         }
+#if GR_FOLD_GAIN
+        float8 invp[GR_MT];
+#endif
         for (uint c = 0; c < GR_BRANCHES; c++) {
             float8 invv[GR_MT];
 #pragma unroll
@@ -302,15 +332,36 @@ KERNEL(gr_read_dpas)(const __global ushort* residual,
             const uint kbeg = c * GR_HIDDEN;
             const uint kend = kbeg + GR_HIDDEN;
             ushort at0[2 * GR_RD_TM];
+            uint16 b0[GR_RD_NT];
+#if GR_FOLD_GAIN
+            if (c > 0) {
+#pragma unroll
+                for (uint m = 0; m < GR_MT; m++) {
+                    const float8 r = select((float8)(0.0f), invp[m] / invv[m], isgreater(invv[m], (float8)(0.0f)));
+#pragma unroll
+                    for (uint j = 0; j < GR_RD_NT; j++) {
+                        acc[j * GR_MT + m] *= r;
+                    }
+                }
+            }
+#pragma unroll
+            for (uint m = 0; m < GR_MT; m++) {
+                invp[m] = invv[m];
+            }
+            for (uint k = kbeg; k < kend; k += 32) {
+                GR_P2_LOAD_RAW(at0, b0, k);
+                GR_P2_MMA_RAW(at0, b0);
+            }
+#elif GR_W_TYPE == GR_WT_F16
             ushort2 ge0;
             ushort4 gs0;
-            uint16 b0[GR_RD_NT];
-#if GR_W_TYPE == GR_WT_F16
             for (uint k = kbeg; k < kend; k += 32) {
                 GR_P2_LOAD(at0, ge0, gs0, b0, k);
                 GR_P2_MMA(at0, ge0, gs0, b0);
             }
 #else
+            ushort2 ge0;
+            ushort4 gs0;
             for (uint k = kbeg; k < kend; k += GR_WD_KCH) {
                 uint rw[GR_RD_NT][GR_WD_NRAW];
                 unroll_for (uint j_ = 0; j_ < GR_RD_NT; j_++) {
@@ -333,6 +384,15 @@ KERNEL(gr_read_dpas)(const __global ushort* residual,
             }
 #endif
         }
+#if GR_FOLD_GAIN
+#pragma unroll
+        for (uint m = 0; m < GR_MT; m++) {
+#pragma unroll
+            for (uint j = 0; j < GR_RD_NT; j++) {
+                acc[j * GR_MT + m] *= invp[m];
+            }
+        }
+#endif
 
         const float inv_c = GR_INV_C;
 #if GR_PRODUCE_WRITE_GATE

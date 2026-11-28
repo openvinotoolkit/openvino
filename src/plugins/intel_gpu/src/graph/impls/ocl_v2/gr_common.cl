@@ -279,7 +279,17 @@ inline float8 FUNC(gr_ld8)(const __local float* p) {
 #endif
 
 REQD_SUB_GROUP_SIZE(16)
-KERNEL(gr_dequant_weights)(const __global uchar* w, const __global ushort* scale, const __global uchar* zp, __global ushort* out) {
+// GR_DQ_GAIN: the scratch holds gain[k] * W[n, k] (the RMSNorm gain folded into W_down, see GR_FOLD_GAIN in gr_read_dpas.cl).
+#ifndef GR_DQ_GAIN
+#define GR_DQ_GAIN 0
+#endif
+KERNEL(gr_dequant_weights)(const __global uchar* w,
+                           const __global ushort* scale,
+                           const __global uchar* zp,
+#if GR_DQ_GAIN
+                           const __global ushort* gain,
+#endif
+                           __global ushort* out) {
     const uint lane = get_sub_group_local_id();
     const uint n0 = get_group_id(0) * 16;
     const uint k = get_group_id(1) * GR_DQ_KCH;
@@ -296,7 +306,23 @@ KERNEL(gr_dequant_weights)(const __global uchar* w, const __global ushort* scale
         const half2 scv = GR_WQ_SCALE2(scale, GR_WQ_G((k >> 5) + s_, GR_DQ_GS32), GR_DQ_N, n0);
         const half2 zpv = GR_WQ_ZP2(zp, GR_WQ_G((k >> 5) + s_, GR_DQ_GS32), GR_DQ_N, n0, lane);
 #endif
+#if GR_DQ_GAIN
+        uint16 b = GR_WQ_DEQ32(rw, s_ * GR_WQ_RAW_PER_K32, zpv, scv);
+        {
+            // dword i holds k pair (k + 32 s + 2 i, +1), the same for every lane
+            const uint16 g = vload16(0, (const __global uint*)(gain + k + 32 * s_));
+            uint bv[16];
+            uint gv[16];
+            vstore16(b, 0, bv);
+            vstore16(g, 0, gv);
+            unroll_for (uint i_ = 0; i_ < 16; i_++) {
+                bv[i_] = as_uint(as_half2(bv[i_]) * as_half2(gv[i_]));
+            }
+            b = vload16(0, bv);
+        }
+#else
         const uint16 b = GR_WQ_DEQ32(rw, s_ * GR_WQ_RAW_PER_K32, zpv, scv);
+#endif
 #if GR_DQ_PACKED
         __global uint* t_ = (__global uint*)(out + ((size_t)((k >> 5) + s_) * (GR_DQ_N / 16) + n0 / 16) * 512);
         intel_sub_group_block_write8(t_, b.lo);
@@ -309,6 +335,35 @@ KERNEL(gr_dequant_weights)(const __global uchar* w, const __global ushort* scale
 }
 #endif  // GR_DEQUANT_WEIGHTS
 
+#if GR_PRESCALE
+// f16 weights for the folded-gain single kernel (GR_FOLD_GAIN in gr_read_dpas.cl): half(W[n, k] * gain[k]) of W_down [L, C*D] and,
+// with the write gate, W_inject [C, C*D] into row-major f16 scratch. One work-item converts 8 halves; C*D % 8 == 0.
+// JIT: GR_PRESCALE, GR_PS_K (C*D), GR_PS_ND (L * C*D), GR_PS_INJECT. Dispatch: gws = [(L [+ C]) * C*D / 8], lws = [16].
+KERNEL(gr_prescale)(const __global ushort* gain,
+                    const __global ushort* w_down,
+#if GR_PS_INJECT
+                    const __global ushort* w_inject,
+#endif
+                    __global ushort* wd_out
+#if GR_PS_INJECT
+                    , __global ushort* wi_out
+#endif
+) {
+    const uint i = get_global_id(0) * 8;
+    const half8 g = as_half8(vload4(0, (const __global uint*)(gain + i % GR_PS_K)));
+#if GR_PS_INJECT
+    if (i >= GR_PS_ND) {
+        const uint j = i - GR_PS_ND;
+        const half8 w = as_half8(vload4(0, (const __global uint*)(w_inject + j)));
+        vstore4(as_uint4(w * g), 0, (__global uint*)(wi_out + j));
+        return;
+    }
+#endif
+    const half8 w = as_half8(vload4(0, (const __global uint*)(w_down + i)));
+    vstore4(as_uint4(w * g), 0, (__global uint*)(wd_out + i));
+}
+#endif  // GR_PRESCALE
+
 #if GR_DEQUANT_INJECT
 // Dequantizes the compressed write-gate weight W_inject [N = C, K = C*D] (4-bit / 8-bit, scale / zp [G, N]) into a
 // row-major f16 scratch matrix with the arithmetic of the decompression graph: half(half(q - zp) * scale). W_inject has only C rows,
@@ -318,7 +373,16 @@ KERNEL(gr_dequant_weights)(const __global uchar* w, const __global ushort* scale
     #error "gr_common.cl: compressed weights only"
 #endif
 
-KERNEL(gr_dequant_inject)(const __global uchar* w, const __global ushort* scale, const __global uchar* zp, __global ushort* out) {
+#ifndef GR_DQ_GAIN
+#define GR_DQ_GAIN 0
+#endif
+KERNEL(gr_dequant_inject)(const __global uchar* w,
+                          const __global ushort* scale,
+                          const __global uchar* zp,
+#if GR_DQ_GAIN
+                          const __global ushort* gain,
+#endif
+                          __global ushort* out) {
     const uint i = get_global_id(0);
     const uint n = i / GR_DQ_K;
     const uint k = i % GR_DQ_K;
@@ -331,6 +395,10 @@ KERNEL(gr_dequant_inject)(const __global uchar* w, const __global ushort* scale,
     const uint z = GR_WQ_ZPAT(zp, zi);
     // q - zp is exact in half; one RNE multiply by the scale, as in the decompression graph
     const half d = convert_half((int)q - (int)z);
+#if GR_DQ_GAIN
+    out[i] = as_ushort((d * as_half(scale[zi])) * as_half(gain[k]));
+#else
     out[i] = as_ushort(d * as_half(scale[zi]));
+#endif
 }
 #endif  // GR_DEQUANT_INJECT
