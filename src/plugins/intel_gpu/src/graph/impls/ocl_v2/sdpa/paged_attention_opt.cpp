@@ -1715,8 +1715,8 @@ public:
         return false;
     }
 
-    // token_type_ids does not change the choice: sdpa_ocl and paged_attention_opt.cl both implement the
-    // bidirectional mask in PREFILL and MIXED (pa_small_q_opt.cl does not, see supports_gqa_multi_tokens_dpas_kernel()).
+    // token_type_ids does not change the choice: sdpa_ocl, paged_attention_opt.cl and pa_small_q_opt.cl (since #40200) all
+    // implement the bidirectional mask in PREFILL and MIXED.
     // GENERATE never has a DPAS stage (sdpa_ocl_staged() above) and needs nothing: that stage is defined by one new token
     // per subsequence, so a query's image group is the query itself.
     bool can_use_sdpa_ocl_for(const kernel_impl_params& params, const PagedAttentionStage& stage) const {

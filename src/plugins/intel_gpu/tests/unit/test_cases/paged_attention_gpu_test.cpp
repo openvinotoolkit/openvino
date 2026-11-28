@@ -447,7 +447,7 @@ std::string expected_gqa_multi_tokens_kernel(const paged_attention_test_params& 
 
     const auto& info = tests::get_test_engine().get_device_info();
     const bool expect_dpas = info.supports_immad && info.arch >= cldnn::gpu_arch::xe_hpc && 8 % kv_group_size == 0 && p.k_head_size == p.v_head_size &&
-                             p.k_head_size % 32 == 0 && p.k_head_size <= 256 && !p.token_type_ids.has_value();
+                             p.k_head_size % 32 == 0 && p.k_head_size <= 256;
     if (sdpa_ocl_mixed) {
         // Per cache kind, scaled down below head size 128
         const double head_factor = std::min(1.0, p.k_head_size / 128.0);
@@ -2028,9 +2028,10 @@ TEST_P(paged_attention_gqa_multi_tokens_test, basic) {
     const auto entries = pa_inst->get_impl()->get_kernels_dump_info(*pa_inst->get_impl_params()).get_entries();
     ASSERT_NE(entries.find(expected_kernel), std::string::npos) << "Expected " << expected_kernel << ", executed: " << entries;
 
-    if (p.token_type_ids.has_value()) {
-        // A row with token_type_ids must observe the bidirectional mask: its reference has to differ from the causal one
-        // by more than the tolerance, or a kernel that ignored the mask would pass.
+    if (p.token_type_ids.has_value() && p.logit_scale_gain.has_value()) {
+        // A sharpened row with token_type_ids must observe the bidirectional mask: its reference has to differ from the
+        // causal one by more than the tolerance, or a kernel that ignored the mask would pass. The rows on the default
+        // N(0, 0.1) data (upstream's DFlash rows) move the reference by less than the tolerance and only get the accuracy check.
         const auto token_type_ids = pam.token_type_ids;
         pam.token_type_ids.clear();
         const auto causal = std::get<0>(PagedAttentionReference(pam).get_reference(result.key_cache_mem));
@@ -2206,9 +2207,9 @@ INSTANTIATE_TEST_SUITE_P(smoke_paged_attention_gqa_multi_tokens, paged_attention
     make_gqa_multi_tokens_params({{16, 1290}}, 8, 2, 128),
     make_gqa_multi_tokens_params({{16, 700}}, 8, 2, 64),
 
-    // token_type_ids (a bidirectional draft block): pa_small_q does not implement the mask, so the fallback serves it,
-    // or sdpa_ocl for f16 above 12 new tokens on the token-major page. Sharp softmax and a short context make the mask
-    // observable (checked by the test; the u4 tolerance needs 16 new tokens over a 16-20 key past).
+    // token_type_ids (a bidirectional draft block), routed like a causal step (pa_small_q_opt.cl reads the mask since
+    // #40200). Sharp softmax and a short context make the mask observable (checked by the test; the u4 tolerance needs
+    // 16 new tokens over a 16-20 key past).
     with_token_type_ids(sharp_softmax(make_gqa_multi_tokens_params({{8, 20}}, 8, 2, 128)), std::vector<int>(8, 1)),
     with_token_type_ids(sharp_softmax(make_gqa_multi_tokens_params({{8, 37}}, 8, 2, 128, ov::element::i8, ov::internal::CacheQuantMode::BY_CHANNEL)),
                         {0, 0, 1, 1, 1, 1, 1, 0}),
