@@ -318,7 +318,13 @@ public:
                 int post_ops_len;
 
                 ib >> post_ops_len;
+                size_t desc_idx = 0;
                 for (int idx = 0; idx < post_ops_len; ++idx) {
+                    while (desc_idx < fused_desc.size() &&
+                           (fused_desc[desc_idx].op_type == onednn_post_op_type::optimized ||
+                            fused_desc[desc_idx].op_type == onednn_post_op_type::scale)) {
+                        ++desc_idx;
+                    }
                     dnnl::primitive::kind _kind = dnnl::primitive::kind::undef;
 
                     ib >> make_data(&_kind, sizeof(dnnl::primitive::kind));
@@ -361,13 +367,14 @@ public:
                         dnnl::algorithm aalgorithm = dnnl::algorithm::undef;
                         ib >> make_data(&aalgorithm, sizeof(dnnl::algorithm));
 
-                        if (!fused_desc.at(idx).dims.empty()) {
+                        const auto& fd = fused_desc.at(desc_idx);
+                        if (!fd.dims.empty()) {
                             _post_ops.append_binary(aalgorithm,
-                                dnnl::memory::desc(fused_desc.at(idx).dims, fused_desc.at(idx).dt, fused_desc.at(idx).tag));
+                                dnnl::memory::desc(fd.dims, fd.dt, fd.tag));
                         } else {
-                            dnnl::memory::desc md = fused_desc.at(idx).flatten
-                                ? onednn::layout_to_memory_desc_flatten(impl_params->get_input_layout(fused_desc.at(idx).mem_dep), fused_desc.at(idx).tag)
-                                : onednn::layout_to_memory_desc(impl_params->get_input_layout(fused_desc.at(idx).mem_dep), fused_desc.at(idx).tag);
+                            dnnl::memory::desc md = fd.flatten
+                                ? onednn::layout_to_memory_desc_flatten(impl_params->get_input_layout(fd.mem_dep), fd.tag)
+                                : onednn::layout_to_memory_desc(impl_params->get_input_layout(fd.mem_dep), fd.tag);
 
                             _post_ops.append_binary(aalgorithm, md);
                         }
@@ -376,6 +383,7 @@ public:
                         ib >> mask;
                         _post_ops.append_prelu(mask);
                     }
+                    ++desc_idx;
                 }
 
                 _attrs->set_post_ops(_post_ops);
@@ -562,8 +570,9 @@ protected:
                 }
 
                 case onednn_post_op_type::optimized:
+                case onednn_post_op_type::scale:
                 {
-                    // Optimized post-op, count it to respect onednn_post_op_idx in the next operations
+                    // Optimized / scale post-op occupies no compiled post-op slot; count it to respect onednn_post_op_idx in the next operations
                     num_of_optimized_post_ops++;
                     break;
                 }

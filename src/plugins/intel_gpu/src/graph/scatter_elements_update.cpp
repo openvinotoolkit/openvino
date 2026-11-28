@@ -68,7 +68,8 @@ void scatter_elements_update_inst::update_output_memory() {
     }
 
     if (!_outputs.empty() && static_cast<bool>(_outputs[0])
-        && _network.get_engine().is_the_same_buffer(output_memory(), input_memory())) {
+        && _network.get_engine().is_the_same_buffer(output_memory(), input_memory())
+        && output_memory().get_layout().identical(_impl_params->get_output_layout())) {
         return;
     }
 
@@ -80,7 +81,7 @@ void scatter_elements_update_inst::update_output_memory() {
 
     // Can_be_optimized nodes are allocating from memory_pool too. In this case,
     // we need release the legacy output memory from memory pool explicitly.
-    if (static_cast<bool>(_outputs[0]) &&
+    if (_mem_allocated && static_cast<bool>(_outputs[0]) &&
         get_node().get_program().get_config().get_enable_memory_pool()) {
         _network.get_memory_pool().release_memory(_outputs[0].get(), get_node().get_unique_id(), get_node().id(), _network.get_id());
     }

@@ -611,7 +611,9 @@ ab_result ab_run(engine& eng, const topology& topo, bool shadow, bool pool, bool
     ExecutionConfig cfg = make_cfg(eng, QueueTypes::in_order, shadow);
     cfg.set_property(ov::intel_gpu::enable_concat_holder_pool(pool));
     cfg.set_property(ov::intel_gpu::enable_dynamic_concat_holder_pool(dyn_pool));
+#ifdef GPU_DEBUG_CONFIG
     cfg.set_user_property({ov::intel_gpu::dump_alloc_trace(2)});
+#endif
     auto prog = program::build_program(eng, topo, cfg, false, false);
     ab_result r;
     std::ostringstream md;   // same content as program::get_memory_dependencies_string() (private): node, uid, restricted uids
@@ -681,12 +683,18 @@ void expect_neutral(engine& eng, const topology& topo, const std::function<void(
 }  // namespace
 
 TEST(alias_oracle, AB_static_graphs_are_neutral) {
+#ifndef GPU_DEBUG_CONFIG
+    GTEST_SKIP() << "Requires GPU_DEBUG_CONFIG for dump_alloc_trace";
+#endif
     auto& eng = get_test_engine();
     expect_neutral(eng, concat_crop_topology(), [&](network& n, int) { set_concat_crop_inputs(eng, n); }, 2, {"out", "outK"}, "concat_crop");
     expect_neutral(eng, two_chains_topology(), [&](network& n, int) { set_two_chain_inputs(eng, n); }, 2, {"oa", "ob"}, "two_chains");
 }
 
 TEST(alias_oracle, AB_dynamic_concat_is_neutral) {
+#ifndef GPU_DEBUG_CONFIG
+    GTEST_SKIP() << "Requires GPU_DEBUG_CONFIG for dump_alloc_trace";
+#endif
     auto& eng = get_test_engine();
     topology t;
     const layout dyn{ov::PartialShape::dynamic(4), data_types::f32, format::bfyx};

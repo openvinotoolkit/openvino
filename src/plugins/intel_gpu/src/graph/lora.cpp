@@ -43,7 +43,8 @@ void lora_inst::update_output_memory() {
        return;
     }
 
-    if (static_cast<bool>(_outputs[0]) && _network.get_engine().is_the_same_buffer(output_memory(), input_memory())) {
+    if (static_cast<bool>(_outputs[0]) && _network.get_engine().is_the_same_buffer(output_memory(), input_memory()) &&
+        output_memory().get_layout().identical(_impl_params->get_output_layout())) {
         return;
     }
 
@@ -56,12 +57,12 @@ void lora_inst::update_output_memory() {
 
     // Can_be_optimized nodes are allocating from memory_pool too. In this case,
     // we need release the legacy output memory from memory pool explicitly.
-    if (static_cast<bool>(_outputs[0]) &&
+    if (_mem_allocated && static_cast<bool>(_outputs[0]) &&
         _node->get_program().get_config().get_enable_memory_pool()) {
         _network.get_memory_pool().release_memory(_outputs[0].get(), _node->get_unique_id(), _node->id(), _network.get_id());
     }
 
-    _outputs[0] = input_memory_ptr();
+    _outputs[0] = _network.get_engine().reinterpret_buffer(*input_memory_ptr(), _impl_params->get_output_layout());
     _mem_allocated = false;
 }
 

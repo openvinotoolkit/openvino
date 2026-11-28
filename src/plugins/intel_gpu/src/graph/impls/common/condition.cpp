@@ -83,8 +83,9 @@ struct condition_impl : typed_primitive_impl<condition> {
                                 if (events.size() > dep_idx) {
                                     output_events.push_back(events[dep_idx]);
                                 }
+                                const auto& dep = instance.dependencies()[dep_idx];
                                 output_mem_ptr = instance.input_memory_ptr(dep_idx);
-                                output_layout = instance.dependencies()[dep_idx].first->get_output_layout();
+                                output_layout = dep.first->get_impl_params()->get_output_layout(dep.second);
                                 break;
                             }
                         }
@@ -101,7 +102,7 @@ struct condition_impl : typed_primitive_impl<condition> {
                 }
                 GPU_DEBUG_LOG << "    set output layout : " << output_layout.to_short_string() << std::endl;
                 instance.set_output_layout(output_layout, out_idx);
-                instance.set_output_memory(output_mem_ptr, out_idx != 0u);
+                instance.set_output_memory(output_mem_ptr, false, out_idx);
                 instance.set_flag(ExecutionFlags::MEMORY_CHANGED);
             }
             return stream.group_events(output_events);

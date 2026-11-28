@@ -376,6 +376,7 @@ compiled_post_op_slots get_compiled_post_op_slots(const std::vector<fused_primit
         post_op_kind kind = post_op_kind::unsupported;
         switch (e.op_type) {
         case onednn_post_op_type::optimized:
+        case onednn_post_op_type::scale:
             continue;  // occupies no compiled slot
         case onednn_post_op_type::eltwise_act:
         case onednn_post_op_type::eltwise_clip:
@@ -946,7 +947,7 @@ bool primitive_inst::try_bind_remote_permute_output(const layout& actual_layout)
     if (can_bind_remote) {
         const bool memory_changed = !_outputs[0] ||
             !get_network().get_engine().is_the_same_buffer(*_outputs[0], *remote_memory);
-        if (memory_changed && _outputs[0] && !_remote_permute_output_alias &&
+        if (memory_changed && _mem_allocated && _outputs[0] && !_remote_permute_output_alias &&
             get_node().get_program().get_config().get_enable_memory_pool()) {
             get_network().get_memory_pool().release_memory(_outputs[0].get(),
                                                            get_node().get_unique_id(),
@@ -1202,10 +1203,11 @@ void primitive_inst::realloc_outputs(bool prev_execution_skipped) {
                     ext_block->resize(actual_layouts[0]);
                     // P1-L2: the previous output of this node may be its own pool block; drop the stale pool user record
                     // before the buffer is replaced (no-op if the node is not a pool user of it).
-                    if (_outputs[0] != nullptr && get_node().get_program().get_config().get_enable_memory_pool()) {
+                    if (_mem_allocated && _outputs[0] != nullptr && get_node().get_program().get_config().get_enable_memory_pool()) {
                         get_network().get_memory_pool().release_memory(_outputs[0].get(), get_node().get_unique_id(), id(), get_network_id());
                     }
-                    _outputs[0] = ext_block->memory();
+                    _outputs[0] = get_network().get_engine().reinterpret_buffer(*ext_block->memory(), actual_layouts[0]);
+                    _mem_allocated = false;
                     _max_output_layout_count[0] = _outputs[0]->get_mem_tracker()->size() / cldnn::data_type_traits::size_of(actual_layouts[0].data_type);
                     GPU_DEBUG_TRACE_DETAIL << id() << ": use ext output memory block via forward probe -> " << next->id() << " - "
                                            << actual_layouts[0].get_linear_size() << "/" << _max_output_layout_count[0] << std::endl;
@@ -1543,7 +1545,7 @@ void primitive_inst::realloc_outputs(bool prev_execution_skipped) {
         if (eltw_mem && eltw_mem->get_mem_tracker() &&
             eltw_mem->get_mem_tracker()->size() >= updated_layouts[0].get_linear_size() * dt_sizes_in_B[0]) {
             // An earlier alias is not pool memory: nothing to release for it.
-            if (_outputs[0] && !_output_aliases_reused_eltw) {
+            if (_mem_allocated && _outputs[0] && !_output_aliases_reused_eltw) {
                 get_network().get_memory_pool().release_memory(_outputs[0].get(), get_node().get_unique_id(), id(), get_network_id());
             }
             auto alias_mem = eltw_mem->get_engine()->reinterpret_buffer(*eltw_mem, updated_layouts[0]);
@@ -1554,6 +1556,7 @@ void primitive_inst::realloc_outputs(bool prev_execution_skipped) {
             _outputs[0] = std::move(alias_mem);
             _max_output_layout_count[0] = eltw_mem->get_mem_tracker()->size() / dt_sizes_in_B[0];
             _output_aliases_reused_eltw = true;
+            _mem_allocated = false;
             bound_to_reused_eltw = true;
             return;
         }

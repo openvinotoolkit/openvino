@@ -209,8 +209,8 @@ struct PrimitiveImplOCL : public cldnn::primitive_impl {
         constexpr size_t mask_args = (1 << cldnn::ExecutionFlags::ARG_UPDATE_REQUIRED) | (1 << cldnn::ExecutionFlags::IMPL_CHANGED);
         constexpr size_t mask_dispatch = (1 << cldnn::ExecutionFlags::SHAPE_CHANGED);
         for (auto& stage : _stages) {
-            stage->kd.need_args_update = (current_flags & mask_args) != 0;
-            stage->kd.need_dispatch_data_update = (current_flags & mask_dispatch) != 0;
+            stage->kd.need_args_update |= (current_flags & mask_args) != 0;
+            stage->kd.need_dispatch_data_update |= (current_flags & mask_dispatch) != 0;
         }
     }
 

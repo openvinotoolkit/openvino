@@ -136,15 +136,22 @@ void moe_mask_gen_reshape_inst::update_output_memory() {
         build_deps();
     }
 
-    _mem_allocated = false;
     if (_impl_params->get_input_layout(0).is_dynamic()) {
         return;
     }
-    for (size_t i = 0; i < _outputs.size(); ++i) {
-        if (static_cast<bool>(_outputs[i]) && get_node().get_program().get_config().get_enable_memory_pool()) {
-            _network.get_memory_pool().release_memory(_outputs[i].get(), get_node().get_unique_id(), get_node().id(), _network.get_id());
+    for (size_t i = 0; i < 4; ++i) {
+        if (input_memory_ptr(i) == nullptr) {
+            return;
         }
     }
+    if (_mem_allocated && get_node().get_program().get_config().get_enable_memory_pool()) {
+        for (size_t i = 0; i < _outputs.size(); ++i) {
+            if (static_cast<bool>(_outputs[i])) {
+                _network.get_memory_pool().release_memory(_outputs[i].get(), get_node().get_unique_id(), get_node().id(), _network.get_id());
+            }
+        }
+    }
+    _mem_allocated = false;
 
     _outputs = {
         _network.get_engine().reinterpret_buffer(input_memory(0), _impl_params->get_output_layout(0)),

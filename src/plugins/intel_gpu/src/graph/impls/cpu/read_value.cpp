@@ -84,7 +84,7 @@ struct read_value_impl : public typed_primitive_impl<read_value> {
 
                 if (compressed_cache_variable->has_zp_state()) {
                     auto zp_state = compressed_cache_variable->get_compression_zp_state();
-                    res_events.push_back(instance.output_memory(1).copy_from(stream, *zp_state->get_memory(), false));
+                    res_events.push_back(instance.output_memory(2).copy_from(stream, *zp_state->get_memory(), false));
                 }
             }
 
