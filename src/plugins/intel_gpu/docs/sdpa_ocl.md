@@ -2013,7 +2013,11 @@ sliding-window region (`openvino/reference/paged_attention.hpp`).
   16 new tokens up to 1.34x). Giving `pa_small_q_opt.cl` the mask was measured
   through its time without token_type_ids (the mask costs the fallback under 2%) and not done
   (2026-10-30): with the default BY_CHANNEL caches it would take 0.27-0.51x `sdpa_ocl`'s time from 4K
-  but 1.13-1.74x at 1K, and with f16 or i8 BY_TOKEN 1.3-4.8x the fallback's at 4 new tokens.
+  but 1.13-1.74x at 1K, and with f16 or i8 BY_TOKEN 1.3-4.8x the fallback's at 4 new tokens. (Superseded on 2026-11-28:
+  upstream #40200 gave `pa_small_q_opt.cl` the mask, a per-row key range, and removed the token_type_ids refusal from
+  `supports_gqa_multi_tokens_dpas_kernel()`, so such a step is routed like one without token_type_ids, by the thresholds
+  of "Small GQA MIXED step on the token-major page (2026-11-08)". The measurements above are of the rule before. The
+  new routing was not timed; the `smoke_paged_attention_gqa_multi_tokens*` unit rows pass on the B70 after the rebase.)
 - A runtime-empty `token_type_ids` (`[B_token | 0]`) is legal while `HAS_TOKEN_TYPE_IDS` is decided
   at compile time from a possibly dynamic shape, so every read is gated on the runtime count. The
   paged-attention impl is compiled once from dynamic params (`shape_types::any`) and afterwards only
@@ -2723,9 +2727,9 @@ pass. After it all six pass.
 A small GQA MIXED step (at most 16 new tokens per subsequence: a speculative-decoding validation step, a draft model
 catching up, a short prompt continuation) never took the GQA fallback where `sdpa_ocl` serves MIXED on the token-major
 page, a leftover of the per-op layout rule, when the fallback could not read every token-major page: it ran `sdpa_ocl`
-while new tokens^2 x context was at most 64K and wherever `pa_small_q_opt.cl` cannot run (token_type_ids, a kv group
-that does not divide 8), `pa_small_q_opt.cl` above. Since the fallback reads every token-major page ("Token-major K page
-by a static rule (2026-11-06)"), `select_gqa_multi_tokens_kernel()` picks among the three there
+while new tokens^2 x context was at most 64K and wherever `pa_small_q_opt.cl` cannot run (token_type_ids until 2026-11-28,
+a kv group that does not divide 8), `pa_small_q_opt.cl` above. Since the fallback reads every token-major page
+("Token-major K page by a static rule (2026-11-06)"), `select_gqa_multi_tokens_kernel()` picks among the three there
 (`token_major_gqa_*` helpers in `paged_attention_opt.cpp`):
 
 - the fallback while new tokens^2 x context is at most 320K with an f16 or u4 cache and 192K with an i8 one;
