@@ -412,13 +412,23 @@ constexpr size_t gr_large_weights = size_t{8} << 20;
 constexpr size_t gr_auto_decode_ocl_rows = 16;   // decode rows up to here stay on the OpenCL decode kernels
 constexpr size_t gr_auto_onednn_min_rows = 128;  // 33 .. 127 rows stay on OpenCL
 constexpr size_t gr_auto_igpu_f16_rows = 512;    // integrated GPU, small weights: oneDNN below these row counts
-// compressed: the predequantized single kernel with the folded gain wins from 512 rows (PTL, D = 640 / L = 320: u8 137 vs 139 us
-// at 512, 227 vs 292 us at 1K; u4 128 vs 138, 221 vs 290)
-constexpr size_t gr_auto_igpu_q_rows = 512;
+constexpr size_t gr_auto_igpu_q_min_rows = 512;
+constexpr size_t gr_auto_igpu_q_elems_per_row = 1600;
+
+/// Integrated GPU, small compressed weights: oneDNN below this many rows. The predequantized single kernel re-reads the weights per
+/// row tile, so the crossover grows with the weight volume; measured on PTL with the folded gain (u8 / u4, oneDNN vs single, us):
+/// D = 640 / L = 320 (0.8M) 133 vs 127 at 511, 177 vs 139 at 640; D = 2560 / L = 320 (3.3M) 1335 vs 1496 at 1K, 2910 vs 2373 at 2K.
+size_t gr_auto_igpu_q_rows(const RuntimeParams& params) {
+    const auto desc = params.typed_desc<gated_residual>();
+    const size_t elems = desc->hc_count * desc->hidden_size * desc->lowrank;
+    return std::max(gr_auto_igpu_q_min_rows, elems / gr_auto_igpu_q_elems_per_row);
+}
 
 /// GPU_GR_KERNEL_SELECTION=auto: whether `rows` token rows take the oneDNN READ, from the BMG (discrete, 456 GB/s) and PTL (integrated,
 /// 110 GB/s) measurements of all weight types. Small row counts are bound by the weight reads, where the OpenCL decode kernels
-/// win (u4 permutes its K order there, see gr_decode_kperm, so it never takes oneDNN below 33 rows). Above, the weights are re-read
+/// win (u4 permutes its K order there, see gr_decode_kperm, so it never takes oneDNN below 33 rows); only large weights take
+/// oneDNN for 17 - 32 rows, where its matmul beats the decode tiling (PTL, D = 5120: f16 658 vs 806 us at 32 rows; D = 640: the
+/// OpenCL kernels win by 1.3x (f16) - 2x (u8)). Above, the weights are re-read
 /// per row tile: the discrete GPU's bandwidth makes oneDNN win everywhere, while on the integrated GPU the single kernel (f16) or
 /// the predequantized single kernel (compressed) win as long as the weights stay cache resident (small matrices).
 bool gr_auto_onednn(const RuntimeParams& params, size_t rows) {
@@ -427,12 +437,12 @@ bool gr_auto_onednn(const RuntimeParams& params, size_t rows) {
     const bool large = desc->hc_count * desc->hidden_size * desc->lowrank >= gr_large_weights;
     const bool integrated = gr_integrated(params);
     if (rows <= gr_decode_rows) {
-        return rows > gr_auto_decode_ocl_rows && wtype != GrWType::u4 && (large || integrated);
+        return rows > gr_auto_decode_ocl_rows && wtype != GrWType::u4 && large;
     }
     if (rows < gr_auto_onednn_min_rows) {
         return false;
     }
-    return !integrated || large || rows < (wtype == GrWType::f16 ? gr_auto_igpu_f16_rows : gr_auto_igpu_q_rows);
+    return !integrated || large || rows < (wtype == GrWType::f16 ? gr_auto_igpu_f16_rows : gr_auto_igpu_q_rows(params));
 }
 
 /// Row count the oneDNN DOWN matmul is created for: dynamic row counts share the matmuls of a few buckets (at most 12.5% extra
@@ -555,7 +565,7 @@ std::vector<size_t> gr_routing_rows(const RuntimeParams& params) {
         gr_auto_onednn_min_rows - 1,
         gr_up_micro_mid_rows,
         gr_auto_igpu_f16_rows - 1,
-        gr_auto_igpu_q_rows - 1,
+        gr_auto_igpu_q_rows(params) - 1,
         gr_mid_max_rows(params.get_device_info()),
         gr_pd_min_rows(params),
         gr_pd_up_min_rows(params),
