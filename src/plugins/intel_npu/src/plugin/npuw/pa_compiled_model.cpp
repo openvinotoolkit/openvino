@@ -20,6 +20,7 @@
 #include "intel_npu/config/npuw.hpp"
 #include "llm_compiled_model_utils.hpp"
 #include "logging.hpp"
+#include "npuw_transformations/dynamic_pa_tokens.hpp"
 #include "openvino/core/validation_util.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/gather.hpp"
@@ -35,6 +36,7 @@
 #include "openvino/runtime/properties.hpp"
 #include "partitioning/patterns/opt.hpp"
 #include "util.hpp"
+#include "v1/subgraph_pipeline.hpp"
 
 namespace {
 
@@ -147,18 +149,41 @@ std::shared_ptr<ov::Model> derive_pa_semi_static_model(const std::shared_ptr<ov:
     return derived;
 }
 
-// The variants go through NPUW on this plugin's device, partitioned by
-// make_variant_config().
+// GPU workaround. A GPU cannot build a PA op with a fixed token count, see
+// DynamicPATokens, so the PA blocks NPUW cuts out of a variant compile with a
+// dynamic one. The blocks carry the "pa" tag, and this is their compile stage.
+ov::npuw::v1::subgraphs::PatternRegistration compile_pa_blocks_with_dynamic_tokens() {
+    ov::npuw::v1::subgraphs::PatternRegistration pa_blocks;
+    pa_blocks.tag = "pa";
+    pa_blocks.compile_stage = [](ov::npuw::v1::subgraphs::CompiledPipeline& pipeline,
+                                 ov::npuw::v1::subgraphs::Context&) {
+        pipeline.compile_executor = [](ov::npuw::v1::subgraphs::CompileContext& block) {
+            const auto relaxed = block.model->clone();
+            ov::npuw::DynamicPATokens().run_on_model(relaxed);
+            block.compiled_model = block.compile_model(relaxed, "", block.devices);
+        };
+    };
+    return pa_blocks;
+}
+
+// The variants are NPUW models, partitioned by make_variant_config().
 std::map<std::size_t, ov::SoPtr<ov::ICompiledModel>> compile_pa_semi_static_variants(
     const std::shared_ptr<ov::Model>& base_model,
     const std::shared_ptr<const ov::IPlugin>& plugin,
-    const ov::AnyMap& variant_config) {
+    const ov::AnyMap& variant_config,
+    const std::string& pa_device) {
+    ov::npuw::v1::subgraphs::PatternRegistry pa_blocks;
+    ov::npuw::v1::subgraphs::ScopedPatternRegistration gpu_workaround;
+    if (is_gpu(pa_device)) {
+        gpu_workaround = pa_blocks.add(compile_pa_blocks_with_dynamic_tokens());
+    }
+
     std::map<std::size_t, ov::SoPtr<ov::ICompiledModel>> variants;
     const auto prepared = ov::npuw::PACompiledModel::prepare_variant_model(base_model);
     for (const auto chunk_size : kChunkSizes) {
         auto derived = derive_pa_semi_static_model(prepared, chunk_size);
-        auto compiled = plugin->get_core()->compile_model(derived, plugin->get_device_name(), variant_config);
-        OPENVINO_ASSERT(compiled != nullptr, "PA semi-static derivation failed to compile chunk_size=", chunk_size);
+        std::shared_ptr<ov::ICompiledModel> compiled =
+            std::make_shared<ov::npuw::CompiledModel>(derived, plugin, variant_config, &pa_blocks);
         LOG_INFO("PA: compiled semi-static variant chunk_size=" << chunk_size << " through NPUW");
         variants.emplace(chunk_size, std::move(compiled));
     }
@@ -288,12 +313,15 @@ ov::AnyMap ov::npuw::PACompiledModel::make_variant_config(const ov::AnyMap& prop
         }
     }
 
-    // A variant is an ordinary NPUW model: it must not select the PA front-end
-    // again, and a partitioning chosen for the whole model does not apply to it.
+    // A variant is an NPUW model of its own. What the caller chose for the
+    // whole model does not apply to it: the PA front-end, a partitioning, a
+    // cache directory. Nor does a device id: it names an NPU, and NPUW would
+    // hand it to the PA device as well.
     config.erase(std::string(::intel_npu::NPUW_PA::key()));
     config.erase(std::string(::intel_npu::NPUW_PLAN::key()));
+    config.erase(ov::cache_dir.name());
+    config.erase(ov::device::id.name());
     config[std::string(::intel_npu::NPUW_SUBMODEL_DEVICE::key())] = "last:" + pa_device;
-    config[ov::intel_npu::use_npuw.name()] = std::string("YES");
     config[std::string(::intel_npu::NPUW_WEIGHTS_BANK::key())] = weights_bank;
     return config;
 }
@@ -381,7 +409,7 @@ ov::npuw::PACompiledModel::PACompiledModel(const std::shared_ptr<ov::Model>& mod
         for (const auto& key : cache_keys) {
             variant_config[key] = m_compiled_model->get_property(key);
         }
-        m_semi_static_models = compile_pa_semi_static_variants(model, plugin, variant_config);
+        m_semi_static_models = compile_pa_semi_static_variants(model, plugin, variant_config, device);
     } else {
         LOG_INFO("PA: model is outside the chunkable flat-token contract; every dispatch runs 1:1");
     }

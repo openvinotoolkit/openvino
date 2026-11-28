@@ -49,7 +49,6 @@ ov::npuw::util::NPUDesc npu_with_compiler_dq() {
 TEST(PAVariantConfig, PartitionsThePAOpsOffNPU) {
     const auto config = PACompiledModel::make_variant_config({}, "CPU", "bank0", std::nullopt);
 
-    EXPECT_EQ(str(config, "NPU_USE_NPUW"), "YES");
     EXPECT_EQ(str(config, "NPUW_DEVICES"), "NPU,CPU");
     EXPECT_EQ(str(config, "NPUW_ONLINE_PIPELINE"), "REP");
     EXPECT_EQ(str(config, "NPUW_ONLINE_ISOLATE"), "Op:PagedAttentionExtension/pa");
@@ -106,6 +105,8 @@ TEST(PAVariantConfig, StartsFromTheLLMPathNPUDefaults) {
 TEST(PAVariantConfig, ForwardsTheCallerPropertiesButNotTheWholeModelChoices) {
     const ov::AnyMap properties = {{"NPUW_PA", "YES"},
                                    {"NPUW_PLAN", "plan.xml"},
+                                   {"CACHE_DIR", "cache"},
+                                   {"DEVICE_ID", "0"},
                                    {"NPUW_SUBMODEL_DEVICE", "0:CPU"},
                                    {"NPUW_DUMP_SUBS", "YES"},
                                    {"KV_CACHE_PRECISION", "f16"}};
@@ -113,6 +114,9 @@ TEST(PAVariantConfig, ForwardsTheCallerPropertiesButNotTheWholeModelChoices) {
 
     EXPECT_EQ(config.count("NPUW_PA"), 0u);
     EXPECT_EQ(config.count("NPUW_PLAN"), 0u);
+    EXPECT_EQ(config.count("CACHE_DIR"), 0u);
+    // The id names an NPU, and NPUW would hand it to the PA device as well.
+    EXPECT_EQ(config.count("DEVICE_ID"), 0u);
     EXPECT_EQ(str(config, "NPUW_SUBMODEL_DEVICE"), "last:CPU");
     EXPECT_EQ(str(config, "NPUW_DUMP_SUBS"), "YES");
     EXPECT_EQ(str(config, "KV_CACHE_PRECISION"), "f16");
@@ -121,15 +125,13 @@ TEST(PAVariantConfig, ForwardsTheCallerPropertiesButNotTheWholeModelChoices) {
 TEST(PAVariantConfig, CallerPropertiesOverrideTheDefaults) {
     const ov::AnyMap properties = {{"NPUW_DEVICES", "CPU"},
                                    {"NPUW_ONLINE_AVOID", "Op:Select/NPU"},
-                                   {"NPU_USE_NPUW", "NO"},
                                    {"NPUW_WEIGHTS_BANK", "caller"}};
     const auto config = PACompiledModel::make_variant_config(properties, "CPU", "bank2", std::nullopt);
 
     EXPECT_EQ(str(config, "NPUW_DEVICES"), "CPU");
     EXPECT_EQ(str(config, "NPUW_ONLINE_AVOID"), "Op:Select/NPU");
     EXPECT_EQ(str(config, "NPUW_ONLINE_ISOLATE"), "Op:PagedAttentionExtension/pa");
-    // A variant is always an NPUW model with the bank the front-end chose.
-    EXPECT_EQ(str(config, "NPU_USE_NPUW"), "YES");
+    // The variants share the bank the front-end chose.
     EXPECT_EQ(str(config, "NPUW_WEIGHTS_BANK"), "bank2");
 }
 
@@ -324,8 +326,7 @@ TEST(PACompiledModelEndToEnd, VariantsCompileAndMatchTheDynamicModel) {
     const ov::AnyMap common = {{ov::hint::inference_precision.name(), ov::element::f32}};
     ov::AnyMap npuw = common;
     npuw.insert({{"NPU_USE_NPUW", "YES"}, {"NPUW_PA", "YES"}, {"NPUW_DEVICES", "CPU"}, {"NPUW_F16IC", "NO"}});
-    // An explicit NPU device stays with the NPU submodels. The CPU running the
-    // PA blocks takes no device id.
+    // A device id names an NPU. The CPU running the PA blocks takes none.
     npuw.insert({ov::device::id.name(), "0"});
 
     ov::Core core;

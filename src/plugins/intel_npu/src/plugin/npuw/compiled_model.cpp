@@ -18,7 +18,6 @@
 #include "just_sync_infer_request.hpp"
 #include "logging.hpp"
 #include "moe/moe_subgraph.hpp"
-#include "npuw_transformations/dynamic_pa_tokens.hpp"
 #include "openvino/core/parallel.hpp"
 #include "openvino/op/util/op_types.hpp"
 #include "openvino/pass/constant_folding.hpp"
@@ -252,9 +251,6 @@ ov::npuw::DeviceProperties get_properties_per_device(const std::shared_ptr<const
                         device_properties[device_name][opt.first] = opt.second;
                     }
                 }
-            } else {
-                // The DEVICE_ID this plugin was given names an NPU device.
-                device_properties[device_name].erase(ov::device::id.name());
             }  // if(NPU)
         }
     }
@@ -2488,14 +2484,6 @@ ov::SoPtr<ov::ICompiledModel> ov::npuw::CompiledModel::compile_submodel(const st
             device_config.insert(ov::internal::exclusive_async_requests(true));
         }
     }  // if(subgraphs > 1)
-    if (ov::npuw::util::starts_with(device, "GPU")) {
-        // GPU workaround: the GPU cannot build a PA op with a static token
-        // count, see the pass. The submodel stays as it is for the other devices.
-        const auto relaxed = submodel->clone();
-        if (ov::npuw::DynamicPATokens().run_on_model(relaxed)) {
-            return core->compile_model(relaxed, device, device_config);
-        }
-    }
     return core->compile_model(submodel, device, device_config);
 }
 
