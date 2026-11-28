@@ -18,9 +18,18 @@ public:
     using parent::parent;
 
     program_node& input(size_t index = 0) const { return get_dependency(index); }
+    std::set<size_t> get_lockable_input_ids() const override {
+        if (get_dependencies().empty()) {
+            return {};
+        }
+        return {get_dependencies().size() - 1};
+    }
     std::vector<size_t> get_shape_infer_dependencies() const override {
-        // cu_seq_lens is input index 3; dispatch_data_func reads it via mem_lock.
-        return {3};
+        // cu_seq_lens is the last input; dispatch_data_func reads it via mem_lock.
+        if (get_dependencies().empty()) {
+            return {3};
+        }
+        return {get_dependencies().size() - 1};
     }
 };
 using vl_sdpa_node = typed_program_node<vl_sdpa>;

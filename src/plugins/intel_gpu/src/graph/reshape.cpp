@@ -316,10 +316,7 @@ reshape_inst::typed_primitive_inst(network& network, reshape_node const& node) :
     // if reshape operated in-place, postpone creation of the output until network run,
     // then create new memory object as the reinterpreted output of the previous primitive
     if (input_layout.is_static() && output_layout.is_static() && !node.get_dependency(0).is_type<read_value>()) {
-        if (!node.can_be_optimized()) {
-            _outputs = allocate_outputs();
-            _mem_allocated = true;
-        } else {
+        if (node.can_be_optimized()) {
             update_output_memory();
         }
     } else {

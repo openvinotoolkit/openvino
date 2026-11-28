@@ -30,15 +30,28 @@
 #include "intel_gpu/primitives/grouped_matmul.hpp"
 #include "intel_gpu/primitives/input_layout.hpp"
 #include "intel_gpu/primitives/moe_gemm.hpp"
+#include "intel_gpu/primitives/moe_3gemm_fused_compressed.hpp"
+#include "intel_gpu/primitives/paged_attention.hpp"
 #include "intel_gpu/primitives/read_value.hpp"
 #include "intel_gpu/primitives/reorder.hpp"
+#include "intel_gpu/primitives/reshape.hpp"
 #include "intel_gpu/primitives/strided_slice.hpp"
+#include "intel_gpu/primitives/vl_sdpa.hpp"
 #include "intel_gpu/runtime/internal_properties.hpp"
 #include "intel_gpu/runtime/memory_pool.hpp"
+#include "activation_inst.h"
 #include "impls/ocl_v2/primitive_ocl_base.hpp"
+#include "moe_3gemm_fused_inst.h"
 #include "ov_ops/moe_compressed.hpp"
+#include "paged_attention_inst.h"
 #include "primitive_inst.h"
 #include "program_node.h"
+#include "reshape_inst.h"
+#include "vl_sdpa_inst.h"
+#ifdef OV_GPU_WITH_OCL_RT
+#    include "runtime/ocl/ocl_engine.hpp"
+#    include "runtime/ocl/ocl_stream.hpp"
+#endif
 
 using namespace cldnn;
 using namespace ::tests;
@@ -531,4 +544,468 @@ TEST(unified_inplace_uia0a_i, T_UIA0a_1_mem_allocated_guard_and_reinterpret_layo
             }
         }
     }
+}
+
+// =====================================================================================================================
+// Slice 2: UIA-0a-ii (`T-UIA0a-2_f25_clmem_sync_queue`)
+// =====================================================================================================================
+
+namespace {
+
+using uia0a2_desc_fn = std::function<std::vector<BufferDescriptor>(const kernel_impl_params&)>;
+
+struct uia0a2_host_abs_impl : public typed_primitive_impl<activation> {
+    using parent = typed_primitive_impl<activation>;
+    uia0a2_desc_fn descs;
+    explicit uia0a2_host_abs_impl(uia0a2_desc_fn d, bool dynamic) : parent("uia0a2_host_abs", dynamic), descs(std::move(d)) {}
+    const std::string& get_type_info() const override {
+        static const std::string name = "uia0a2_host_abs_impl";
+        return name;
+    }
+    std::vector<BufferDescriptor> get_internal_buffer_descs(const kernel_impl_params& p) const override {
+        return descs(p);
+    }
+    void init_kernels(const kernels_cache&, const kernel_impl_params&) override {}
+    std::unique_ptr<primitive_impl> clone() const override {
+        auto c = std::make_unique<uia0a2_host_abs_impl>(descs, is_dynamic());
+        c->m_manager = m_manager;
+        return c;
+    }
+    event::ptr execute_impl(const std::vector<event::ptr>& events, activation_inst& instance) override {
+        auto& stream = instance.get_network().get_stream();
+        stream.wait_for_events(events);
+        auto in = instance.dep_memory_ptr(0);
+        auto out = instance.output_memory_ptr();
+        cldnn::mem_lock<float, mem_lock_type::read> ip(in, stream);
+        cldnn::mem_lock<float, mem_lock_type::write> op(out, stream);
+        for (size_t i = 0; i < out->get_layout().count(); ++i) {
+            op[i] = std::abs(ip[i]);
+        }
+        return stream.create_user_event(true);
+    }
+};
+
+struct uia0a2_cpu_reader_impl : public typed_primitive_impl<activation> {
+    using parent = typed_primitive_impl<activation>;
+    std::shared_ptr<size_t> non_null_events = std::make_shared<size_t>(0);
+    uia0a2_cpu_reader_impl() : parent("uia0a2_cpu_reader", false) {}
+    bool is_cpu() const override { return true; }
+    const std::string& get_type_info() const override {
+        static const std::string name = "uia0a2_cpu_reader_impl";
+        return name;
+    }
+    void init_kernels(const kernels_cache&, const kernel_impl_params&) override {}
+    std::unique_ptr<primitive_impl> clone() const override {
+        auto c = std::make_unique<uia0a2_cpu_reader_impl>();
+        c->non_null_events = non_null_events;
+        c->m_manager = m_manager;
+        return c;
+    }
+    event::ptr execute_impl(const std::vector<event::ptr>& events, activation_inst& instance) override {
+        auto& stream = instance.get_network().get_stream();
+        for (const auto& ev : events) {
+            if (ev != nullptr) {
+                ++(*non_null_events);
+            }
+        }
+        stream.wait_for_events(events);
+        auto in0 = instance.dep_memory_ptr(0);
+        auto out = instance.output_memory_ptr();
+        cldnn::mem_lock<float, mem_lock_type::read> ip(in0, stream);
+        cldnn::mem_lock<float, mem_lock_type::write> op(out, stream);
+        for (size_t i = 0; i < out->get_layout().count(); ++i) {
+            op[i] = ip[i] + 1.0f;
+        }
+        return stream.create_user_event(true);
+    }
+};
+
+}  // namespace
+
+// UIA-0a-ii (0): `reshape` constructor allocates output once (no double allocation in static non-cbo reshape)
+TEST(unified_inplace_uia0a_ii, T_UIA0a_2_reshape_ctor_single_alloc_no_double_pool_record) {
+    auto& eng = get_test_engine();
+    for (auto qt : {QueueTypes::in_order, QueueTypes::out_of_order}) {
+        const layout in_l{ov::PartialShape{1, 4, 4, 4}, data_types::f32, format::bfyx};
+        topology t;
+        t.add(input_layout("in", in_l));
+        t.add(activation("prod", input_info("in"), activation_func::relu));
+        // `rs` is a direct network output (no downstream node), so `can_be_optimized()` is false -> constructor allocates its own buffer!
+        t.add(reshape("rs", input_info("prod"), false, std::vector<int64_t>{1, 16, 4, 1}, ov::PartialShape{1, 16, 4, 1}));
+
+        ExecutionConfig cfg = get_test_default_config(eng);
+        cfg.set_property(ov::intel_gpu::optimize_data(true));
+        cfg.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+        cfg.set_property(ov::intel_gpu::enable_memory_pool(true));
+        cfg.set_property(ov::intel_gpu::queue_type(qt));
+        if (qt == QueueTypes::out_of_order) {
+            cfg.set_user_property({ov::intel_gpu::use_onednn(false)}, ov::OptionVisibility::RELEASE_INTERNAL);
+        }
+#ifdef GPU_DEBUG_CONFIG
+        cfg.set_property(ov::intel_gpu::dump_alloc_trace(2));
+#endif
+
+        auto prog = program::build_program(eng, t, cfg, false, false);
+        ASSERT_FALSE(prog->get_node("rs").can_be_optimized());
+        network net(prog, 0);
+
+#ifdef GPU_DEBUG_CONFIG
+        size_t rs_ctor_allocs = 0;
+        for (const auto& rec : net.get_memory_pool().get_alloc_trace_records(net.get_id())) {
+            if (rec.node_id == "rs" && !rec.is_internal_buffer) {
+                ++rs_ctor_allocs;
+            }
+        }
+        EXPECT_EQ(rs_ctor_allocs, 1u) << "reshape constructor must allocate output once (not twice)";
+#endif
+
+        auto in_mem = eng.allocate_memory(in_l);
+        std::vector<float> vals(in_l.count(), 2.5f);
+        set_values(in_mem, vals);
+        net.set_input_data("in", in_mem);
+        auto outs = net.execute();
+        auto got = read_f32_mem(outs.at("rs").get_memory());
+        EXPECT_EQ(got, vals);
+    }
+}
+
+// UIA-0a-ii (1): F25 `[0, N]` and `[N, 0]` internal buffers + NEW-4 `cl_mem` 0B clamp (static + dynamic N->0->N)
+TEST(unified_inplace_uia0a_ii, T_UIA0a_2_f25_zero_byte_internal_buffers_usm_and_clmem) {
+    auto run_on_engine = [](engine& eng, bool check_clmem_zero_alloc) {
+        if (check_clmem_zero_alloc) {
+            const layout zero_l{ov::PartialShape{0, 4}, data_types::f32, format::bfyx};
+            memory::ptr zero_mem;
+            OV_ASSERT_NO_THROW(zero_mem = eng.allocate_memory(zero_l, allocation_type::cl_mem, false));
+            ASSERT_NE(zero_mem, nullptr);
+            ASSERT_NE(zero_mem->get_mem_tracker(), nullptr);
+            EXPECT_EQ(zero_mem->get_mem_tracker()->size(), 1u);
+            auto strm = eng.create_stream(get_test_default_config(eng));
+            EXPECT_NO_THROW(([&] {
+                cldnn::mem_lock<uint8_t, mem_lock_type::read_write> lk(zero_mem, *strm);
+                (void)lk;
+            })());
+        }
+
+        // Static `[0, 64]` and `[64, 0]`
+        for (bool zero_first : {true, false}) {
+            topology t;
+            t.add(input_layout("in", layout{ov::PartialShape{1, 16, 4, 4}, data_types::f32, format::bfyx}));
+            t.add(activation("act", input_info("in"), activation_func::abs));
+            t.add(activation("out", input_info("act"), activation_func::relu));
+
+            ExecutionConfig cfg = get_test_default_config(eng);
+            cfg.set_property(ov::intel_gpu::enable_memory_pool(true));
+            auto prog = program::build_program(eng, t, cfg, false, false);
+            auto& n = prog->get_node("act");
+            auto fn = [zero_first](const kernel_impl_params&) {
+                if (zero_first) {
+                    return std::vector<BufferDescriptor>{BufferDescriptor(size_t{0}, ov::element::f32),
+                                                         BufferDescriptor(size_t{64}, ov::element::f32)};
+                }
+                return std::vector<BufferDescriptor>{BufferDescriptor(size_t{64}, ov::element::f32),
+                                                     BufferDescriptor(size_t{0}, ov::element::f32)};
+            };
+            auto wrapper = std::make_unique<uia0a2_host_abs_impl>(fn, false);
+            wrapper->m_manager = n.get_selected_impl()->m_manager;
+            n.set_selected_impl(std::move(wrapper));
+
+            auto strm = eng.create_stream(cfg);
+            network net(prog, strm, 0);
+            auto in_m = eng.allocate_memory(layout{ov::PartialShape{1, 16, 4, 4}, data_types::f32, format::bfyx});
+            std::vector<float> iv(256, -3.0f);
+            set_values(in_m, iv);
+            net.set_input_data("in", in_m);
+            auto outs = net.execute();
+            strm->finish();
+
+            const auto& ims = net.get_primitive("act")->get_intermediates_memories();
+            ASSERT_EQ(ims.size(), 2u);
+            if (zero_first) {
+                EXPECT_EQ(ims[0]->size(), 1u);
+                EXPECT_FALSE(ims[0]->from_memory_pool);
+                EXPECT_EQ(ims[1]->size(), 64u * sizeof(float));
+            } else {
+                EXPECT_EQ(ims[0]->size(), 64u * sizeof(float));
+                EXPECT_EQ(ims[1]->size(), 1u);
+                EXPECT_FALSE(ims[1]->from_memory_pool);
+            }
+            cldnn::mem_lock<float, mem_lock_type::read> lk(outs.at("out").get_memory(), *strm);
+            for (size_t i = 0; i < 256u; ++i) {
+                EXPECT_EQ(lk[i], 3.0f);
+            }
+        }
+
+        // Dynamic `N -> 0 -> N` and `2 -> 1` shrink transitions (`[0, 64]` -> `[64, 0]` -> `[0, 64]` -> `[32]`)
+        {
+            size_t round_idx = 0;
+            topology t;
+            t.add(input_layout("in", layout{ov::PartialShape{-1, 16, 4, 4}, data_types::f32, format::bfyx}));
+            t.add(activation("act", input_info("in"), activation_func::abs));
+            t.add(activation("out", input_info("act"), activation_func::relu));
+
+            ExecutionConfig cfg = get_test_default_config(eng);
+            cfg.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+            cfg.set_property(ov::intel_gpu::enable_memory_pool(true));
+            auto prog = program::build_program(eng, t, cfg, false, false);
+            auto& n = prog->get_node("act");
+            auto fn = [&round_idx](const kernel_impl_params&) {
+                if (round_idx == 3) {
+                    return std::vector<BufferDescriptor>{BufferDescriptor(size_t{32}, ov::element::f32)};
+                }
+                if (round_idx % 2 == 0) {
+                    return std::vector<BufferDescriptor>{BufferDescriptor(size_t{0}, ov::element::f32),
+                                                         BufferDescriptor(size_t{64}, ov::element::f32)};
+                }
+                return std::vector<BufferDescriptor>{BufferDescriptor(size_t{64}, ov::element::f32),
+                                                     BufferDescriptor(size_t{0}, ov::element::f32)};
+            };
+            auto make_wrapper = [&]() {
+                auto w = std::make_unique<uia0a2_host_abs_impl>(fn, true);
+                if (n.get_selected_impl()) {
+                    w->m_manager = n.get_selected_impl()->m_manager;
+                }
+                return w;
+            };
+            n.set_selected_impl(make_wrapper());
+
+            auto strm = eng.create_stream(cfg);
+            network net(prog, strm, 0);
+            auto act_inst = net.get_primitive("act");
+            for (int b : {1, 2, 1, 2}) {
+                const layout rl{ov::PartialShape{b, 16, 4, 4}, data_types::f32, format::bfyx};
+                auto in_m = eng.allocate_memory(rl);
+                set_values(in_m, std::vector<float>(rl.count(), -2.0f));
+                net.set_input_data("in", in_m);
+                auto outs = net.execute();
+                strm->finish();
+                ASSERT_NE(dynamic_cast<uia0a2_host_abs_impl*>(act_inst->get_impl()), nullptr);
+                const auto& ims = act_inst->get_intermediates_memories();
+                if (round_idx == 3) {
+                    ASSERT_EQ(ims.size(), 1u);
+                    EXPECT_GE(ims[0]->size(), 32u * sizeof(float));
+                } else {
+                    ASSERT_EQ(ims.size(), 2u);
+                    if (round_idx % 2 == 0) {
+                        EXPECT_EQ(ims[0]->size(), 1u);
+                        EXPECT_FALSE(ims[0]->from_memory_pool);
+                        EXPECT_EQ(ims[1]->size(), 64u * sizeof(float));
+                    } else {
+                        EXPECT_EQ(ims[0]->size(), 64u * sizeof(float));
+                        EXPECT_EQ(ims[1]->size(), 1u);
+                        EXPECT_FALSE(ims[1]->from_memory_pool);
+                    }
+                }
+                cldnn::mem_lock<float, mem_lock_type::read> lk(outs.at("out").get_memory(), *strm);
+                for (size_t i = 0; i < rl.count(); ++i) {
+                    EXPECT_EQ(lk[i], 2.0f);
+                }
+                ++round_idx;
+            }
+        }
+    };
+
+    run_on_engine(get_test_engine(), false);
+    if (get_test_engine().type() == engine_types::ocl && get_test_engine().runtime_type() == runtime_types::ocl) {
+        auto clmem_eng = create_test_engine(engine_types::ocl, runtime_types::ocl, /*allow_usm_mem=*/false);
+        ASSERT_FALSE(clmem_eng->supports_allocation(allocation_type::usm_device));
+        run_on_engine(*clmem_eng, true);
+    }
+}
+
+// UIA-0a-ii (2): NEW-2 external OOO OpenCL queue + in_order config (`SyncMethods::none`) immediately throws
+TEST(unified_inplace_uia0a_ii, T_UIA0a_2_external_ooo_queue_with_inorder_config_throws) {
+#ifndef OV_GPU_WITH_OCL_RT
+    GTEST_SKIP() << "Built without OV_GPU_WITH_OCL_RT";
+#else
+    auto& eng = get_test_engine();
+    auto* ocl_eng = dynamic_cast<ocl::ocl_engine*>(&eng);
+    if (!ocl_eng) {
+        GTEST_SKIP() << "Requires OpenCL runtime engine";
+    }
+
+    cl_int err = CL_SUCCESS;
+    cl_queue_properties props[] = {CL_QUEUE_PROPERTIES, CL_QUEUE_OUT_OF_ORDER_EXEC_MODE_ENABLE, 0};
+    cl_command_queue q = clCreateCommandQueueWithProperties(ocl_eng->get_cl_context().get(), ocl_eng->get_cl_device().get(), props, &err);
+    ASSERT_EQ(err, CL_SUCCESS);
+
+    ExecutionConfig in_order_cfg = get_test_default_config(eng);
+    in_order_cfg.set_property(ov::intel_gpu::queue_type(QueueTypes::in_order));
+    in_order_cfg.set_user_property({ov::intel_gpu::use_onednn(false)}, ov::OptionVisibility::RELEASE_INTERNAL);
+    in_order_cfg.finalize(eng);
+
+    EXPECT_THROW(eng.create_stream(in_order_cfg, q), ov::Exception);
+
+    // Control: out_of_order config accepts the external OOO queue cleanly
+    ExecutionConfig ooo_cfg = get_test_default_config(eng);
+    ooo_cfg.set_property(ov::intel_gpu::queue_type(QueueTypes::out_of_order));
+    ooo_cfg.set_user_property({ov::intel_gpu::use_onednn(false)}, ov::OptionVisibility::RELEASE_INTERNAL);
+    ooo_cfg.finalize(eng);
+    stream::ptr ok_strm;
+    OV_ASSERT_NO_THROW(ok_strm = eng.create_stream(ooo_cfg, q));
+    EXPECT_EQ(ok_strm->get_queue_type(), QueueTypes::out_of_order);
+
+    clReleaseCommandQueue(q);
+#endif
+}
+
+// UIA-0a-ii (3): `in_order` `SKIP` completion marker synchronizes downstream CPU reader when `dep_events` is empty
+TEST(unified_inplace_uia0a_ii, T_UIA0a_2_inorder_skip_marker_synchronizes_downstream_cpu_reader) {
+    auto& eng = get_test_engine();
+    topology t;
+    t.add(input_layout("in_gpu", layout{ov::PartialShape{1, 16, 8, 8}, data_types::f32, format::bfyx}));
+    t.add(input_layout("in_empty", layout{ov::PartialShape{-1, 4}, data_types::f32, format::bfyx}));
+    t.add(activation("gpu_prod", input_info("in_gpu"), activation_func::relu));
+    t.add(activation("skip_node", input_info("in_empty"), activation_func::abs));
+    // `cpu_reader` depends on both `gpu_prod` (port 0) and `skip_node` (via eltwise or custom impl):
+    // Wait: let's make `skip_node` feed `cpu_reader` directly so `skip_node->needs_completion_event()` is true!
+    t.add(activation("cpu_reader", input_info("gpu_prod"), activation_func::linear, {1.0f, 1.0f}));
+
+    // Also build a second graph where `skip_node` -> `cpu_sink` directly to verify `skip_node` emits non-null marker on `SKIP`!
+    topology t_skip;
+    t_skip.add(input_layout("in_gpu", layout{ov::PartialShape{1, 16, 8, 8}, data_types::f32, format::bfyx}));
+    t_skip.add(input_layout("in_empty", layout{ov::PartialShape{-1, 4}, data_types::f32, format::bfyx}));
+    t_skip.add(activation("gpu_prod", input_info("in_gpu"), activation_func::relu));
+    t_skip.add(activation("skip_node", input_info("in_empty"), activation_func::abs));
+    t_skip.add(activation("cpu_sink", input_info("skip_node"), activation_func::abs));
+
+    ExecutionConfig cfg = get_test_default_config(eng);
+    cfg.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    cfg.set_property(ov::intel_gpu::queue_type(QueueTypes::in_order));
+
+    auto prog = program::build_program(eng, t_skip, cfg, false, false);
+    auto& sink_node = prog->get_node("cpu_sink");
+    auto cpu_impl = std::make_unique<uia0a2_cpu_reader_impl>();
+    cpu_impl->m_manager = sink_node.get_selected_impl()->m_manager;
+    auto event_counter = cpu_impl->non_null_events;
+    sink_node.set_selected_impl(std::move(cpu_impl));
+
+    network net(prog, 0);
+    auto skip_inst = net.get_primitive("skip_node");
+    ASSERT_TRUE(skip_inst->needs_completion_event()) << "skip_node has a CPU user, so needs_completion_event() must be true";
+
+    auto gpu_in = eng.allocate_memory(layout{ov::PartialShape{1, 16, 8, 8}, data_types::f32, format::bfyx});
+    set_values(gpu_in, std::vector<float>(1024, 5.0f));
+    // First run with empty tensor `{0, 4}` -> `skip_node` sets `ExecutionFlags::SKIP` (`dep_events` empty because `in_empty` is `input_layout`),
+    // `skip_node` must enqueue a non-null marker event on `in_order` queue!
+    auto empty_in = eng.allocate_memory(layout{ov::PartialShape{0, 4}, data_types::f32, format::bfyx});
+    net.set_input_data("in_gpu", gpu_in);
+    net.set_input_data("in_empty", empty_in);
+    net.execute();
+    EXPECT_NE(skip_inst->get_impl_params()->out_event, nullptr)
+        << "in_order SKIP node with needs_completion_event() and empty dep_events must emit a completion marker!";
+}
+
+// UIA-0a-ii (4): `paged_attention`, `vl_sdpa`, `moe_3gemm_swiglu_opt` lockable metadata & penetrating `cbo` view completion event + `memory_deps`
+TEST(unified_inplace_uia0a_ii, T_UIA0a_2_lockable_input_ids_sync_and_metadata) {
+    auto& eng = get_test_engine();
+
+    // 1. `vl_sdpa_node::get_lockable_input_ids()` returns `{deps.size() - 1}` (`cu_seq_lens`) and penetrates `cbo` view into `_needs_completion_event`
+    {
+        const layout qkv_l{ov::PartialShape{-1, 2, 8}, data_types::f16, format::bfyx};
+        const layout cu_l{ov::PartialShape{-1}, data_types::i32, format::bfyx};
+        topology t;
+        t.add(input_layout("q", qkv_l));
+        t.add(input_layout("k", qkv_l));
+        t.add(input_layout("v", qkv_l));
+        t.add(input_layout("cu_in", cu_l));
+        t.add(activation("cu_gpu", input_info("cu_in"), activation_func::abs));
+        t.add(reshape("cu_view", input_info("cu_gpu"), false, std::vector<int64_t>{-1}, ov::PartialShape{-1}));
+        t.add(vl_sdpa("vls", {input_info("q"), input_info("k"), input_info("v"), input_info("cu_view")}));
+
+        ExecutionConfig cfg = get_test_default_config(eng);
+        cfg.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+        cfg.finalize(eng);
+        auto prog = program::build_program(eng, t, cfg, /*is_internal=*/false, /*no_optimizations=*/true);
+        prog->get_node("cu_view").can_be_optimized(true);
+
+        const auto lockable_ids = prog->get_node("vls").get_lockable_input_ids();
+        ASSERT_EQ(lockable_ids, std::set<size_t>{3u});
+
+        // Construct primitive_insts to verify `_needs_completion_event` penetrates `cu_view` (`can_be_optimized()==true`) back to `cu_gpu`!
+        auto strm = eng.create_stream(cfg);
+        auto net = network::allocate_network(strm, prog, false, false);
+        EXPECT_TRUE(net->get_primitive("cu_view")->needs_completion_event());
+        EXPECT_TRUE(net->get_primitive("cu_gpu")->needs_completion_event());
+    }
+
+    // 2. `paged_attention_node::get_lockable_input_ids()` includes `BLOCK_INDICES_BEGINS`
+    {
+        auto pa_prim = std::make_shared<paged_attention>("pa", std::vector<input_info>(28, input_info("x")));
+        ExecutionConfig cfg = get_test_default_config(eng);
+        program prog(eng, cfg);
+        paged_attention_node pa_node(pa_prim, prog);
+        const auto ids = pa_node.get_lockable_input_ids();
+        EXPECT_GT(ids.count(PagedAttentionInputIdx::BLOCK_INDICES_BEGINS), 0u);
+        EXPECT_GT(ids.count(PagedAttentionInputIdx::PAST_LENS), 0u);
+        EXPECT_GT(ids.count(PagedAttentionInputIdx::SUBSEQUENCE_BEGINS), 0u);
+        EXPECT_GT(ids.count(PagedAttentionInputIdx::MAX_CONTEXT_LEN), 0u);
+    }
+
+#ifdef ENABLE_ONEDNN_FOR_GPU
+    // 3. `moe_3gemm_swiglu_opt` marks host-accessed internal buffers `5, 6` and `11` (+ CPU mask gen `7..13`) `lockable=true, shareable=false`
+    if (eng.get_device_info().supports_immad) {
+        const int64_t T = 4, H = 64, I = 64, E = 2, K = 1;
+        ov::op::internal::MOECompressed::Config mcfg;
+        mcfg.hidden_size = H;
+        mcfg.inter_size = I;
+        mcfg.num_expert = E;
+        mcfg.top_k = K;
+        mcfg.group_size = 32;
+        mcfg.has_batch_dim = true;
+        mcfg.has_zp = false;
+        mcfg.out_type = ov::element::f16;
+
+        auto alloc_fill_u8 = [&](const ov::PartialShape& ps) {
+            auto m = eng.allocate_memory(layout{ps, data_types::u8, format::bfyx});
+            set_values(m, std::vector<uint8_t>(m->count(), 1));
+            return m;
+        };
+        auto alloc_fill_f16 = [&](const ov::PartialShape& ps) {
+            auto m = eng.allocate_memory(layout{ps, data_types::f16, format::bfyx});
+            set_values(m, std::vector<ov::float16>(m->count(), ov::float16(0.0625f)));
+            return m;
+        };
+
+        topology t;
+        t.add(input_layout("hs", layout{ov::PartialShape{1, T, H}, data_types::f16, format::bfyx}));
+        t.add(input_layout("rw", layout{ov::PartialShape{T, K}, data_types::f16, format::bfyx}));
+        t.add(input_layout("ti", layout{ov::PartialShape{T, K}, data_types::i32, format::bfyx}));
+        t.add(data("gw", alloc_fill_u8({E, I, H / 2})));
+        t.add(data("gs", alloc_fill_f16({E, I, H / 32})));
+        t.add(data("uw", alloc_fill_u8({E, I, H / 2})));
+        t.add(data("us", alloc_fill_f16({E, I, H / 32})));
+        t.add(data("dw", alloc_fill_u8({E, H, I / 2})));
+        t.add(data("ds", alloc_fill_f16({E, H, I / 32})));
+        t.add(moe_3gemm_fused_compressed("moe",
+                                         {input_info("hs"),
+                                          input_info("rw"),
+                                          input_info("ti"),
+                                          input_info("gw"),
+                                          input_info("gs"),
+                                          input_info("uw"),
+                                          input_info("us"),
+                                          input_info("dw"),
+                                          input_info("ds")},
+                                         mcfg));
+
+        ExecutionConfig cfg = get_test_default_config(eng);
+        cfg.set_property(ov::intel_gpu::optimize_data(true));
+        cfg.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+        auto prog = program::build_program(eng, t, cfg, false, false);
+        ASSERT_TRUE(prog->has_node("moe"));
+        auto& moe_n = prog->get_node("moe");
+        ASSERT_NE(moe_n.get_selected_impl(), nullptr);
+        auto params = moe_n.get_kernel_impl_params();
+        const auto descs = moe_n.get_selected_impl()->get_internal_buffer_descs(*params);
+        ASSERT_GT(descs.size(), 6u);
+        EXPECT_TRUE(descs[5].m_lockable);
+        EXPECT_FALSE(descs[5].m_shareable);
+        EXPECT_TRUE(descs[6].m_lockable);
+        EXPECT_FALSE(descs[6].m_shareable);
+        if (descs.size() > 11u) {
+            EXPECT_TRUE(descs[11].m_lockable);
+            EXPECT_FALSE(descs[11].m_shareable);
+        }
+    }
+#endif
 }

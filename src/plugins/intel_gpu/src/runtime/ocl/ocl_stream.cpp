@@ -240,6 +240,8 @@ ocl_stream::ocl_stream(const ocl_engine& engine, const ExecutionConfig& config)
 ocl_stream::ocl_stream(const ocl_engine& engine, const ExecutionConfig& config, void* handle)
     : stream(ocl_stream::detect_queue_type(handle), stream::get_expected_sync_method(config)),
       _engine(engine) {
+    OPENVINO_ASSERT(m_sync_method != SyncMethods::none || m_queue_type == QueueTypes::in_order,
+                    "[GPU] Unexpected sync method (none) is specified for out_of_order queue");
     auto* casted_handle = static_cast<cl_command_queue>(handle);
     _command_queue = ocl_queue_type(casted_handle, true);
     _device_clock = make_device_clock(_engine, config);

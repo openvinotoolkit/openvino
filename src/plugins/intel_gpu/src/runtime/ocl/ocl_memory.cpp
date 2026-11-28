@@ -53,8 +53,8 @@ static int get_cl_map_type(mem_lock_type type) {
 gpu_buffer::gpu_buffer(ocl_engine* engine,
                        const layout& layout)
     : memory(engine, layout, allocation_type::cl_mem, nullptr)
-    , _buffer(engine->get_cl_context(), CL_MEM_READ_WRITE, size()) {
-    m_mem_tracker = std::make_shared<MemoryTracker>(engine, _buffer.get(), layout.bytes_count(), allocation_type::cl_mem);
+    , _buffer(engine->get_cl_context(), CL_MEM_READ_WRITE, std::max<size_t>(size(), 1)) {
+    m_mem_tracker = std::make_shared<MemoryTracker>(engine, _buffer.get(), std::max<size_t>(layout.bytes_count(), 1), allocation_type::cl_mem);
 }
 
 gpu_buffer::gpu_buffer(ocl_engine* engine,
@@ -69,7 +69,7 @@ void* gpu_buffer::lock(const stream& stream, mem_lock_type type) {
     std::lock_guard<std::mutex> locker(_mutex);
     if (0 == _lock_count) {
         try {
-             _mapped_ptr = cl_stream.get_cl_queue().enqueueMapBuffer(_buffer, CL_TRUE, get_cl_map_type(type), 0, size());
+             _mapped_ptr = cl_stream.get_cl_queue().enqueueMapBuffer(_buffer, CL_TRUE, get_cl_map_type(type), 0, std::max<size_t>(size(), 1));
         } catch (cl::Error const& err) {
             OPENVINO_THROW(OCL_ERR_MSG_FMT(err));
         }

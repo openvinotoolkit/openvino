@@ -700,18 +700,21 @@ TEST(uia_new4_internal_buffer, internal_buffer_zero_size_desc_index_static_zero_
     auto o = f25_run(eng, true, kZeroFirst, 1);
     std::cout << "[F25 static {0,N} usm] " << f25_dump(o) << std::endl;
     ASSERT_TRUE(o.error.empty()) << o.error;
-    ASSERT_EQ(o.intermediates, 1u);
-    EXPECT_EQ(o.sizes.at(0), 64u * sizeof(float));
+    ASSERT_EQ(o.intermediates, 2u);
+    EXPECT_EQ(o.sizes.at(0), 1u);
+    EXPECT_EQ(o.sizes.at(1), 64u * sizeof(float));
     EXPECT_EQ(o.out, o.expect);
 }
 
-// ---- static: the zero entry comes last (no mis-indexing, only the vector length differs from the descriptor count) ------------------------
+// ---- static: the zero entry comes last (F25 1B placeholder keeps descriptor indices aligned across static and dynamic) ---------------------
 TEST(uia_new4_internal_buffer, internal_buffer_zero_size_desc_static_zero_last_probe) {
     auto& eng = get_test_engine();
     auto o = f25_run(eng, true, kZeroLast, 1);
     std::cout << "[F25 static {N,0} usm] " << f25_dump(o) << std::endl;
     ASSERT_TRUE(o.error.empty()) << o.error;
-    EXPECT_EQ(o.intermediates, 1u);
+    ASSERT_EQ(o.intermediates, 2u);
+    EXPECT_EQ(o.sizes.at(0), 64u * sizeof(float));
+    EXPECT_EQ(o.sizes.at(1), 1u);
     EXPECT_EQ(o.out, o.expect);
 }
 
@@ -723,7 +726,7 @@ TEST(uia_new4_internal_buffer, DISABLED_internal_buffer_zero_size_desc_dynamic_z
     ASSERT_TRUE(o.error.empty()) << o.error;
     ASSERT_EQ(o.impl_after, "wrapper") << "precondition: the shape-agnostic decorator impl is the one that ran (observation of realloc_intermediates)";
     ASSERT_GT(o.desc_calls, 0u);
-    EXPECT_EQ(o.intermediates, 1u) << "static path keeps one intermediate per non zero descriptor; the dynamic path must agree";
+    EXPECT_EQ(o.intermediates, 2u) << "both static and dynamic paths keep a 1B DIRECT placeholder for 0B descriptors";
     EXPECT_EQ(o.out, o.expect);
 }
 
@@ -733,7 +736,7 @@ TEST(uia_new4_internal_buffer, DISABLED_internal_buffer_zero_size_desc_dynamic_z
     std::cout << "[F25 dynamic {0,N} usm] " << f25_dump(o) << std::endl;
     ASSERT_TRUE(o.error.empty()) << o.error;
     ASSERT_GT(o.desc_calls, 0u);
-    EXPECT_EQ(o.intermediates, 1u);
+    EXPECT_EQ(o.intermediates, 2u);
     EXPECT_EQ(o.out, o.expect);
 }
 

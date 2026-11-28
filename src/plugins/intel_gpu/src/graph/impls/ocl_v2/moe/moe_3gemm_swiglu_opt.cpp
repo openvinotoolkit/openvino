@@ -1461,43 +1461,46 @@ public:
         internal_buffers.emplace_back(routing_layout, false);     // 3: routing_weights
         internal_buffers.emplace_back(layout_gateup_out, false);  // 4: gate output, scratch.gate has same layout with up (GPU-only)
 
-        // expert masks for gpu
+        // expert masks for gpu (filled on host via copy_expert_mask_to_gpu)
         layout index_layout(ov::Shape{expert_num, token_num}, ov::element::i32, cldnn::format::bfyx);
-        internal_buffers.emplace_back(index_layout, false);  // 5: expert_mask_batch
-        internal_buffers.emplace_back(index_layout, false);  // 6: expert_mask_topk
+        internal_buffers.emplace_back(index_layout, true, false);  // 5: expert_mask_batch (host-filled)
+        internal_buffers.emplace_back(index_layout, true, false);  // 6: expert_mask_topk (host-filled)
 
         GPU_DEBUG_TRACE_DETAIL << "[DEBUG] get_internal_buffer_descs(): prefill_impl=" << static_cast<int>(prefill_impl)
                                << ", decode_impl=" << static_cast<int>(decode_impl) << std::endl;
         // for micro_gemm: scatter_reduce via moe_scatter_reduction_opt (buffers all of 7-11)
         if (prefill_impl == MoeGemmImpl::micro_gemm && token_num > 1) {
+            const bool cpu_mask_gen = !should_use_gpu_mask_gen(select_impl(token_num), token_num);
             layout layout_micro_gemm(ov::Shape{expert_num, token_num}, ov::element::i32, cldnn::format::bfyx);
-            internal_buffers.emplace_back(layout_micro_gemm, false);  // 7: experts_ids for each activated expert
-            internal_buffers.emplace_back(layout_micro_gemm, false);  // 8: token start offset idx (input gather tokens) for each activated expert
-            internal_buffers.emplace_back(layout_micro_gemm, false);  // 9: token len (input gather tokens) for each activated expert
+            internal_buffers.emplace_back(layout_micro_gemm, cpu_mask_gen, !cpu_mask_gen);  // 7: experts_ids for each activated expert
+            internal_buffers.emplace_back(layout_micro_gemm, cpu_mask_gen, !cpu_mask_gen);  // 8: token start offset idx (input gather tokens) for each activated expert
+            internal_buffers.emplace_back(layout_micro_gemm, cpu_mask_gen, !cpu_mask_gen);  // 9: token len (input gather tokens) for each activated expert
             layout layout_token_idx(ov::Shape{token_num * max_topk}, ov::element::i32, cldnn::format::bfyx);
-            internal_buffers.emplace_back(layout_token_idx, false);  // 10: token idx per expert
+            internal_buffers.emplace_back(layout_token_idx, cpu_mask_gen, !cpu_mask_gen);   // 10: token idx per expert
             layout layout_actual_used_expert_num(ov::Shape{1}, ov::element::i32, cldnn::format::bfyx);
-            internal_buffers.emplace_back(layout_actual_used_expert_num, false);  // 11: actual_used_expert_num
+            // Slot 11 is host-locked via mem_lock even on the GPU mask-gen path (:1863)
+            internal_buffers.emplace_back(layout_actual_used_expert_num, true, false);      // 11: actual_used_expert_num
         }
         // for grouped_gemm: scatter_reduce via moe_scatter_reduction_row_lut (13); gather uses 10, OneDNN desc uses 12
         if (prefill_impl == MoeGemmImpl::grouped_gemm && needs_gather_scratch(token_num)) {
+            const bool cpu_mask_gen = !should_use_gpu_mask_gen(select_impl(token_num), token_num);
             // Buffers 7-9 and 11 fed the base scatter_reduce kernel, which the grouped path replaced
             // with the row_lut kernel. The slots stay to keep the shared indices, the storage does not,
             // except 7 and 9, which the grouped GPU mask gen writes (one entry per activated expert).
             layout layout_unused(ov::Shape{1}, ov::element::i32, cldnn::format::bfyx);
             layout layout_per_expert(ov::Shape{expert_num}, ov::element::i32, cldnn::format::bfyx);
             const bool grouped_decode = needs_grouped_gpu_mask_gen();
-            internal_buffers.emplace_back(grouped_decode ? layout_per_expert : layout_unused, false);  // 7: activated expert ids
-            internal_buffers.emplace_back(layout_unused, false);  // 8: token start offset per activated expert (unused here)
-            internal_buffers.emplace_back(grouped_decode ? layout_per_expert : layout_unused, false);  // 9: token len per activated expert
+            internal_buffers.emplace_back(grouped_decode ? layout_per_expert : layout_unused, cpu_mask_gen, !cpu_mask_gen);  // 7: activated expert ids
+            internal_buffers.emplace_back(layout_unused, cpu_mask_gen, !cpu_mask_gen);                                       // 8: token start offset per activated expert (unused here)
+            internal_buffers.emplace_back(grouped_decode ? layout_per_expert : layout_unused, cpu_mask_gen, !cpu_mask_gen);  // 9: token len per activated expert
             layout layout_token_idx(ov::Shape{token_num * max_topk}, ov::element::i32, cldnn::format::bfyx);
-            internal_buffers.emplace_back(layout_token_idx, false);  // 10: flat token idx per expert (for gather)
-            internal_buffers.emplace_back(layout_unused, false);     // 11: actual_used_expert_num (unused here)
+            internal_buffers.emplace_back(layout_token_idx, cpu_mask_gen, !cpu_mask_gen);                                    // 10: flat token idx per expert (for gather)
+            internal_buffers.emplace_back(layout_unused, true, false);                                                       // 11: actual_used_expert_num (unused here)
             // int32_t end-offsets per expert for OneDNN grouped memory descriptor
             // offsets[e] = sum(n_0..n_e), the exclusive end index of expert e in the flat buffer
             layout layout_grouped_offsets(ov::Shape{expert_num}, ov::element::i32, cldnn::format::bfyx);
-            internal_buffers.emplace_back(layout_grouped_offsets, false);  // 12: grouped end-offsets
-            internal_buffers.emplace_back(layout_token_idx, false);        // 13: row_lut
+            internal_buffers.emplace_back(layout_grouped_offsets, cpu_mask_gen, !cpu_mask_gen);                              // 12: grouped end-offsets
+            internal_buffers.emplace_back(layout_token_idx, cpu_mask_gen, !cpu_mask_gen);                                    // 13: row_lut
         }
         return internal_buffers;
     }

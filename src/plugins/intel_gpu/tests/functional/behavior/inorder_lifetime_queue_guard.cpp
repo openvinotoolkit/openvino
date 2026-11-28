@@ -113,11 +113,17 @@ TEST_F(InorderLifetimeQueueGuard, L24b_external_out_of_order_queue_with_inorder_
     ov::Core core;
     auto ocl_instance = std::make_shared<OpenCL>();
     auto remote_context = ov::intel_gpu::ocl::ClContext(core, ocl_instance->_queue.get());
-    // control: the external out-of-order queue itself is fine without the switch
+    // control: the external out-of-order queue works when config also specifies out-of-order
+    {
+        env_guard env;
+        set_compile_env(env, "out-of-order", false);
+        OV_ASSERT_NO_THROW(core.compile_model(model, remote_context));
+    }
+    // NEW-2: config says in-order (sync=none) while the stream behind the external handle is out-of-order -> rejected unconditionally
     {
         env_guard env;
         set_compile_env(env, "in-order", false);
-        OV_ASSERT_NO_THROW(core.compile_model(model, remote_context));
+        EXPECT_THROW(core.compile_model(model, remote_context), ov::Exception);
     }
     // config says in-order + switch on, the stream behind the handle is out-of-order
     {
@@ -142,17 +148,17 @@ TEST_F(InorderLifetimeQueueGuard, L24c_import_with_the_switch_overridden_off_and
     }
     auto ocl_instance = std::make_shared<OpenCL>();
     auto remote_context = ov::intel_gpu::ocl::ClContext(core, ocl_instance->_queue.get());
-    {   // control: a blob compiled WITHOUT the switch imports fine on the same external queue
+    {   // control: a blob compiled for out-of-order imports fine onto the external out-of-order queue
         std::stringstream plain;
         {
             env_guard env;
-            set_compile_env(env, "in-order", false);
+            set_compile_env(env, "out-of-order", false);
             ov::CompiledModel compiled;
             OV_ASSERT_NO_THROW(compiled = core.compile_model(model, ov::test::utils::DEVICE_GPU));
             OV_ASSERT_NO_THROW(compiled.export_model(plain));
         }
         env_guard env;
-        set_compile_env(env, "in-order", false);
+        set_compile_env(env, "out-of-order", false);
         OV_ASSERT_NO_THROW(core.import_model(plain, remote_context));
     }
     env_guard env;

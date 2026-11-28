@@ -162,6 +162,33 @@ bool has_any_cpu_user_not_shape_of(const std::list<const program_node*>& users) 
     return false;
 }
 
+bool is_user_lockable_input(const program_node* source, const program_node* user, std::set<const program_node*>& visited) {
+    for (auto dep_idx : user->get_lockable_input_ids()) {
+        if (dep_idx < user->get_dependencies().size() && !user->is_fused_dep(dep_idx) &&
+            user->get_dependencies()[dep_idx].first == source) {
+            return true;
+        }
+    }
+    if (user->can_be_optimized() && visited.insert(user).second) {
+        for (const auto* next_user : user->get_users()) {
+            if (is_user_lockable_input(user, next_user, visited)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool has_any_lockable_input_user(const program_node& node) {
+    std::set<const program_node*> visited = {&node};
+    for (const auto* user : node.get_users()) {
+        if (is_user_lockable_input(&node, user, visited)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 primitive_id tag_port_number(const primitive_id& in, size_t port = 0) {
     return in + ".port" + std::to_string(port);
 }
@@ -880,6 +907,17 @@ void primitive_inst::realloc_intermediates() {
     }
 
     const auto& buffer_descs = _impl->get_internal_buffer_descs(*_impl_params);
+    if (buffer_descs.size() < _intermediates_memory.size()) {
+        if (get_node().get_program().get_config().get_enable_memory_pool()) {
+            for (size_t i = buffer_descs.size(); i < _intermediates_memory.size(); ++i) {
+                if (_intermediates_memory[i] != nullptr) {
+                    get_network().get_memory_pool().release_memory(_intermediates_memory[i].get(), get_node().get_unique_id(), id(), get_network_id());
+                }
+            }
+        }
+        _intermediates_memory.resize(buffer_descs.size());
+        _max_intermediates_memory_sizes.resize(buffer_descs.size());
+    }
     if (buffer_descs.empty()) {
         return;
     }
@@ -887,24 +925,39 @@ void primitive_inst::realloc_intermediates() {
     GPU_DEBUG_CODE(std::string memalloc_info);
     for (size_t i = 0; i < buffer_descs.size(); ++i) {
         auto need_lockable = buffer_descs[i].m_lockable;
-        auto alloc_type = i < _intermediates_memory.size() ? _intermediates_memory[i]->get_allocation_type() : allocation_type::unknown;
-        bool can_reuse = true;
-        can_reuse &= alloc_type != allocation_type::unknown && buffer_descs[i].m_layout.bytes_count() <= _max_intermediates_memory_sizes[i];
-        can_reuse &= (need_lockable && alloc_type != cldnn::allocation_type::usm_device) || (!need_lockable && alloc_type != cldnn::allocation_type::usm_host);
+        const bool is_zero_desc = buffer_descs[i].m_layout.bytes_count() == 0;
+        auto alloc_type = (i < _intermediates_memory.size() && _intermediates_memory[i] != nullptr)
+                              ? _intermediates_memory[i]->get_allocation_type()
+                              : allocation_type::unknown;
+        bool can_reuse = (i < _intermediates_memory.size() && _intermediates_memory[i] != nullptr &&
+                          i < _max_intermediates_memory_sizes.size() && alloc_type != allocation_type::unknown);
+        if (can_reuse) {
+            if (is_zero_desc) {
+                can_reuse = (_max_intermediates_memory_sizes[i] == 1 && !_intermediates_memory[i]->from_memory_pool);
+            } else {
+                can_reuse = (buffer_descs[i].m_layout.bytes_count() <= _max_intermediates_memory_sizes[i]);
+            }
+            can_reuse = can_reuse &&
+                        ((need_lockable && alloc_type != cldnn::allocation_type::usm_device) ||
+                         (!need_lockable && alloc_type != cldnn::allocation_type::usm_host));
+        }
 
         if (can_reuse) {
-            _intermediates_memory[i] = get_network().get_engine().reinterpret_buffer(*_intermediates_memory[i], buffer_descs[i].m_layout);
+            if (!is_zero_desc) {
+                _intermediates_memory[i] = get_network().get_engine().reinterpret_buffer(*_intermediates_memory[i], buffer_descs[i].m_layout);
+            }
             GPU_DEBUG_CODE(memalloc_info += ((_intermediates_memory.size() > 1) ? ("i" + to_string(i) + ":") : "") + "reuse_buffer");
         } else {
             // TODO: If there is a kernel which requires reset internal buffer in the future,
             // we'll need additional handle for that purpose like need_reset_output_memory
             const bool need_reset = false;
+            const bool shareable = !need_lockable && buffer_descs[i].m_shareable;
             if (i < _intermediates_memory.size()) {
-                _intermediates_memory[i] = allocate_internal_buffer(buffer_descs[i].m_layout, i, need_reset, need_lockable, buffer_descs[i].m_shareable);
+                _intermediates_memory[i] = allocate_internal_buffer(buffer_descs[i].m_layout, i, need_reset, need_lockable, shareable);
                 _max_intermediates_memory_sizes[i] = _intermediates_memory[i]->size();
             } else {
                 // i-th layout has not been allocated yet
-                _intermediates_memory.push_back(allocate_internal_buffer(buffer_descs[i].m_layout, i, need_reset, need_lockable, buffer_descs[i].m_shareable));
+                _intermediates_memory.push_back(allocate_internal_buffer(buffer_descs[i].m_layout, i, need_reset, need_lockable, shareable));
                 _max_intermediates_memory_sizes.push_back(_intermediates_memory[i]->size());
             }
             GPU_DEBUG_CODE(memalloc_info += (((_intermediates_memory.size() > 1) ? ("i" + to_string(i) + ":") : "") +
@@ -2896,6 +2949,46 @@ void primitive_inst::prepare_primitive() {
             return;
         }
 
+        // Synchronize non-const / non-input_layout lockable inputs before update_impl / requires_update host mem_locks
+        {
+            const auto lockable_input_ids = get_node().get_lockable_input_ids();
+            if (!lockable_input_ids.empty() && !(_impl && _impl->is_cpu())) {
+                std::vector<event::ptr> lockable_events;
+                bool need_stream_finish = false;
+                for (auto port : lockable_input_ids) {
+                    if (port >= _deps.size() || get_node().is_fused_dep(port)) {
+                        continue;
+                    }
+                    auto* dep_inst = _deps[port].first;
+                    auto dep_port = _deps[port].second;
+                    if (dep_inst->get_node().is_type<data>() || dep_inst->get_node().is_constant()) {
+                        continue;
+                    }
+                    if (auto dep_mem = dep_inst->output_memory_ptr(dep_port)) {
+                        _impl_params->memory_deps[port] = dep_mem;
+                    }
+                    if (dep_inst->get_node().is_type<input_layout>()) {
+                        continue;
+                    }
+                    const bool dep_is_cpu = dep_inst->get_impl() ? dep_inst->get_impl()->is_cpu()
+                                                                 : dep_inst->get_node().get_preferred_impl_type() == impl_types::cpu;
+                    if (!dep_is_cpu) {
+                        if (auto ev = dep_inst->get_impl_params()->out_event) {
+                            lockable_events.push_back(ev);
+                        } else {
+                            need_stream_finish = true;
+                        }
+                    }
+                }
+                if (!lockable_events.empty()) {
+                    get_network().get_stream().wait_for_events(lockable_events);
+                }
+                if (need_stream_finish) {
+                    get_network().get_stream().finish();
+                }
+            }
+        }
+
         // Try update impl if current impl is dynamic because opt kernel may be added to impl cache through async compilation.
         // Only try update weight and realloc when impl is updated.
         const bool can_use_async_compilation = use_async_compilation();
@@ -2929,6 +3022,44 @@ void primitive_inst::prepare_primitive() {
                         "[GPU] Can't execute ",
                         primitive_id,
                         " primitive as output layout is dynamic in runtime");
+    } else if (!has_inner_networks()) {
+        // Static path: populate memory_deps for non-const lockable_input_ids and wait for upstream GPU events
+        const auto lockable_input_ids = get_node().get_lockable_input_ids();
+        if (!lockable_input_ids.empty() && !(_impl && _impl->is_cpu())) {
+            std::vector<event::ptr> lockable_events;
+            bool need_stream_finish = false;
+            for (auto port : lockable_input_ids) {
+                if (port >= _deps.size() || get_node().is_fused_dep(port)) {
+                    continue;
+                }
+                auto* dep_inst = _deps[port].first;
+                auto dep_port = _deps[port].second;
+                if (dep_inst->get_node().is_type<data>() || dep_inst->get_node().is_constant()) {
+                    continue;
+                }
+                if (auto dep_mem = dep_inst->output_memory_ptr(dep_port)) {
+                    _impl_params->memory_deps[port] = dep_mem;
+                }
+                if (dep_inst->get_node().is_type<input_layout>()) {
+                    continue;
+                }
+                const bool dep_is_cpu = dep_inst->get_impl() ? dep_inst->get_impl()->is_cpu()
+                                                             : dep_inst->get_node().get_preferred_impl_type() == impl_types::cpu;
+                if (!dep_is_cpu) {
+                    if (auto ev = dep_inst->get_impl_params()->out_event) {
+                        lockable_events.push_back(ev);
+                    } else {
+                        need_stream_finish = true;
+                    }
+                }
+            }
+            if (!lockable_events.empty()) {
+                get_network().get_stream().wait_for_events(lockable_events);
+            }
+            if (need_stream_finish) {
+                get_network().get_stream().finish();
+            }
+        }
     }
     _update_shape_done_by_other = false;  // reset
     OPENVINO_ASSERT(_impl != nullptr, "[GPU] Implementation is nullptr for ", primitive_id, " primitive");
@@ -3030,7 +3161,12 @@ void primitive_inst::execute() {
     OV_ITT_SCOPED_TASK(ov::intel_gpu::itt::domains::intel_gpu_plugin, openvino::itt::handle(id() + "::execute"));
     GPU_DEBUG_PROFILED_STAGE(instrumentation::pipeline_stage::inference);
     if (get_flag(ExecutionFlags::SKIP)) {
-        set_out_event(get_network().get_stream().aggregate_events(_impl_params->dep_events));
+        auto& strm = get_network().get_stream();
+        if (strm.get_queue_type() != QueueTypes::out_of_order && needs_completion_event() && _impl_params->dep_events.empty()) {
+            set_out_event(strm.enqueue_marker({}));
+        } else {
+            set_out_event(strm.aggregate_events(_impl_params->dep_events));
+        }
         return;
     }
 
@@ -3144,7 +3280,7 @@ primitive_inst::primitive_inst(network& network, const program_node& node, bool 
       _can_be_optimized(node.can_be_optimized()),
       _can_share_buffer(node.can_share_buffer()),
       _is_constant(node.is_constant()),
-      _needs_completion_event(is_any_user_cpu(node.get_users()) || node.is_output()) {
+      _needs_completion_event(is_any_user_cpu(node.get_users()) || has_any_lockable_input_user(node) || node.is_output()) {
     // When dynamic shape node has huge upper boundary which causes bigger mem size than system max allocable mem size, do not allocate in build time.
     auto output_layout = node.get_output_layout();
     auto& engine = network.get_engine();
@@ -3400,6 +3536,33 @@ memory::ptr primitive_inst::allocate_internal_buffer(const layout& layout, size_
     }
     GPU_DEBUG_LOG << "=> allocate to " << alloc_type << std::endl;
 
+    if (lockable) {
+        shareable = false;
+    }
+
+    if (layout.bytes_count() == 0) {
+        if (_intermediates_memory.size() > idx && _intermediates_memory[idx] != nullptr &&
+            get_node().get_program().get_config().get_enable_memory_pool()) {
+            get_network().get_memory_pool().release_memory(_intermediates_memory[idx].get(), get_node().get_unique_id(), id(), get_network_id());
+        }
+        const cldnn::layout placeholder_layout{ov::PartialShape{1}, data_types::u8, format::bfyx};
+        auto ret_mem = engine.allocate_memory(placeholder_layout, alloc_type, false);
+#ifdef GPU_DEBUG_CONFIG
+        GPU_DEBUG_IF(get_config().get_dump_alloc_trace()) {
+            trace_allocation(get_network().get_memory_pool(),
+                             *_node,
+                             can_be_optimized(),
+                             idx,
+                             placeholder_layout.bytes_count(),
+                             get_network_id(),
+                             false,
+                             "internal_zero_size_placeholder",
+                             true);
+        }
+#endif  // GPU_DEBUG_CONFIG
+        return ret_mem;
+    }
+
     auto ret_mem = get_memory_from_pool(get_network().get_engine(),
                                         get_network_id(),
                                         get_network().get_memory_pool(),
@@ -3439,16 +3602,17 @@ void primitive_inst::allocate_internal_buffers(bool reset) {
         return;
     }
 
-    // allocate intermediate memory for the updated layout of buffer
+    // allocate intermediate memory for the updated layout of buffer (0B slots get a 1B DIRECT placeholder to keep indices aligned)
     std::vector<memory::ptr> intermediates_memory;
+    intermediates_memory.reserve(buffer_descs.size());
+    _max_intermediates_memory_sizes.clear();
+    _max_intermediates_memory_sizes.reserve(buffer_descs.size());
     for (size_t i = 0; i < buffer_descs.size(); ++i) {
-        if (buffer_descs[i].m_layout.get_linear_size() == 0) {
-            continue;
-        }
-        intermediates_memory.push_back(allocate_internal_buffer(buffer_descs[i].m_layout, i, reset, buffer_descs[i].m_lockable, buffer_descs[i].m_shareable));
+        const bool shareable = !buffer_descs[i].m_lockable && buffer_descs[i].m_shareable;
+        intermediates_memory.push_back(allocate_internal_buffer(buffer_descs[i].m_layout, i, reset, buffer_descs[i].m_lockable, shareable));
         _max_intermediates_memory_sizes.push_back(intermediates_memory[i]->size());
     }
-    _intermediates_memory = intermediates_memory;
+    _intermediates_memory = std::move(intermediates_memory);
 }
 
 void primitive_inst::update_weights() {
