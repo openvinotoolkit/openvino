@@ -95,6 +95,8 @@ const char* to_string(SwitchReason reason) {
         return "another device is faster";
     case SwitchReason::PreferredAsFast:
         return "a preferred device is about as fast";
+    case SwitchReason::PreferredAvailable:
+        return "a preferred device is available again";
     }
     return "";
 }
@@ -160,7 +162,12 @@ SwitchDecision SwitchPolicy::decide(const SwitchInput& input) const {
     if (input.current_estimate) {
         const auto current = static_cast<double>(input.current_estimate->count());
         const SwitchCandidate* faster = nullptr;
-        for (const auto& c : input.others) {
+        for (size_t i = 0; i < input.others.size(); i++) {
+            const auto& c = input.others[i];
+            // with the devices listed by the user, a device they ranked lower is never taken for being faster
+            if (input.honor_priorities && i >= input.current_rank) {
+                continue;
+            }
             if (measured_usable(c) && c.faster_streak >= m_config.confirmations &&
                 static_cast<double>(c.estimate->count()) * m_config.margin <= current &&
                 (!faster || *c.estimate < *faster->estimate)) {
@@ -175,6 +182,15 @@ SwitchDecision SwitchPolicy::decide(const SwitchInput& input) const {
             if (c.allowed && measured_usable(c) &&
                 static_cast<double>(c.estimate->count()) < current * m_config.margin) {
                 return {false, c.name, SwitchReason::PreferredAsFast};
+            }
+        }
+    }
+    if (input.honor_priorities) {
+        // back to a device the user prefers once it may be used again, unless it is known to be slower
+        for (size_t i = 0; i < input.current_rank && i < input.others.size(); i++) {
+            const auto& c = input.others[i];
+            if (c.allowed && c.ready && !c.cooling_down && !c.estimate) {
+                return {false, c.name, SwitchReason::PreferredAvailable};
             }
         }
     }

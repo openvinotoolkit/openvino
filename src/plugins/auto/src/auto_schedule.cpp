@@ -1034,6 +1034,7 @@ AutoSchedule::DynamicSelection AutoSchedule::select_adaptive_device() {
     input.current = home;
     input.proposed = proposed.device_name;
     input.proposed_forced = forced;
+    input.honor_priorities = m_context->m_adaptive_goal.honor_priorities;
     const auto* home_state = constraints.find(home);
     // the low power device in low power mode is no candidate, but it may serve
     const bool home_is_forced = forced && proposed.device_name == home;
@@ -1061,6 +1062,8 @@ AutoSchedule::DynamicSelection AutoSchedule::select_adaptive_device() {
         SwitchCandidate other;
         other.name = candidate.name;
         other.available = candidate.available;
+        const auto* other_context = find_device_context(candidate.name);
+        other.ready = other_context && other_context->is_ready();
         other.allowed = candidate.allowed();
         const auto cooldown = m_cooldown_until.find(candidate.name);
         other.cooling_down = cooldown != m_cooldown_until.end() && now < cooldown->second;
@@ -1136,7 +1139,8 @@ AutoSchedule::DynamicSelection AutoSchedule::select_adaptive_device() {
     exploration.inferences = m_decision_log.inferences();
     // a device over its threshold is only measured while there is a reason to look for another device
     const bool looking_around = input.current_over_threshold || home_slow;
-    for (const auto& other : input.others) {
+    for (size_t i = 0; i < input.others.size(); i++) {
+        const auto& other = input.others[i];
         if (!other.available || other.cooling_down || (!other.allowed && !looking_around)) {
             continue;
         }
@@ -1144,6 +1148,11 @@ AutoSchedule::DynamicSelection AutoSchedule::select_adaptive_device() {
         if (m_context->m_adaptive_goal.level == AdaptiveLevel::Full && !(other_context && other_context->is_ready()) &&
             exploration.home_run >= m_exploration.config().stable_samples) {
             start_background_compile(info_of(other.name), now);
+        }
+        // with the devices listed by the user, one they ranked lower is measured only once the current one is in
+        // trouble; it is compiled beforehand so that leaving does not wait for the compilation
+        if (input.honor_priorities && i >= input.current_rank && !looking_around) {
+            continue;
         }
         if (!can_probe(other.name, now)) {
             continue;

@@ -72,6 +72,8 @@ struct SwitchCandidate {
     bool available = true;
     // available and under its utilization threshold; a device over it is only a target with a fresh estimate
     bool allowed = true;
+    // the model is compiled for it, so it can serve without waiting
+    bool ready = true;
     bool cooling_down = false;
     // empty unless fresh
     std::optional<std::chrono::microseconds> estimate;
@@ -92,6 +94,9 @@ struct SwitchInput {
     std::optional<std::chrono::microseconds> current_estimate;
     // every candidate but the current device, in priority order
     std::vector<SwitchCandidate> others;
+    // the order of the others is the preference of the user: a device after the current one is only chosen for a
+    // constraint, never for being faster
+    bool honor_priorities = false;
     // how many of the others come before the current device in the priority order
     size_t current_rank = 0;
 };
@@ -107,6 +112,7 @@ enum class SwitchReason {
     OverThresholdStillFaster,
     Faster,
     PreferredAsFast,
+    PreferredAvailable,
 };
 
 const char* to_string(SwitchReason reason);

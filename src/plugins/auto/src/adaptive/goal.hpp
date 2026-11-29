@@ -52,6 +52,9 @@ inline const char* to_string(AdaptiveLevel level) {
 // What the decisions are made for, read by every policy.
 struct AdaptiveGoal {
     AdaptiveLevel level = AdaptiveLevel::Off;
+    // the user listed the devices: their order is a preference, a device is only given up for a constraint; without a
+    // list the devices are peers and the faster one serves
+    bool honor_priorities = false;
 };
 
 }  // namespace auto_plugin

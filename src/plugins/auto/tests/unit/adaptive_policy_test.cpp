@@ -401,6 +401,56 @@ TEST(SwitchPolicyTest, aPreferredDeviceAboutAsFastIsTakenBack) {
     EXPECT_TRUE(policy.decide(input).stay);
 }
 
+TEST(SwitchPolicyTest, withTheDevicesListedByTheUserALowerRankedDeviceIsNotTakenForBeingFaster) {
+    SwitchPolicy policy;
+    // NPU.4000 is the first of the list and serves, GPU.0 is after it
+    auto input = switch_input("NPU.4000", "NPU.4000");
+    input.current_estimate = microseconds(1000);
+    input.current_rank = 0;
+    input.others = {other("GPU.0", microseconds(500), 2)};
+    EXPECT_EQ(policy.decide(input).reason, SwitchReason::Faster);
+    input.honor_priorities = true;
+    auto decision = policy.decide(input);
+    EXPECT_TRUE(decision.stay);
+    EXPECT_EQ(decision.reason, SwitchReason::Unchanged);
+    // a constraint still lets it go
+    input.current_over_threshold = true;
+    decision = policy.decide(input);
+    EXPECT_EQ(decision.target, "GPU.0");
+    EXPECT_EQ(decision.reason, SwitchReason::OverThreshold);
+}
+
+TEST(SwitchPolicyTest, withTheDevicesListedByTheUserAPreferredDeviceIsTakenBackWhenItMayBeUsedAgain) {
+    SwitchPolicy policy;
+    // GPU.0 is preferred, the requests are on NPU.4000 since GPU.0 was over its threshold
+    auto input = switch_input("NPU.4000", "GPU.0");
+    input.honor_priorities = true;
+    input.current_rank = 1;
+    input.current_estimate = microseconds(1000);
+    input.others = {other("GPU.0")};
+    auto decision = policy.decide(input);
+    EXPECT_EQ(decision.target, "GPU.0");
+    EXPECT_EQ(decision.reason, SwitchReason::PreferredAvailable);
+    EXPECT_FALSE(decision.constrained());
+    // not while it is over its threshold, cooling down or not compiled
+    input.others[0].allowed = false;
+    EXPECT_TRUE(policy.decide(input).stay);
+    input.others[0].allowed = true;
+    input.others[0].cooling_down = true;
+    EXPECT_TRUE(policy.decide(input).stay);
+    input.others[0].cooling_down = false;
+    input.others[0].ready = false;
+    EXPECT_TRUE(policy.decide(input).stay);
+    // known to be clearly slower: it is measured, so the measurement counts
+    input.others[0].ready = true;
+    input.others[0].estimate = microseconds(1500);
+    EXPECT_TRUE(policy.decide(input).stay);
+    // without the list the devices are peers and nothing takes the requests back
+    input.honor_priorities = false;
+    input.others[0].estimate.reset();
+    EXPECT_TRUE(policy.decide(input).stay);
+}
+
 TEST(SwitchPolicyTest, theLowPowerDeviceInLowPowerModeIsFollowed) {
     SwitchPolicy policy;
     auto input = switch_input("GPU.0", "NPU.4000");
