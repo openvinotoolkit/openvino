@@ -105,7 +105,7 @@ KERNEL(gathermatmul_t1_dpas)(__global int* counts) {
 #elif STAGE == 2
 KERNEL(gathermatmul_t1_dpas)(const __global int* indices, __global int* counts, __global int* pos, int rows) {
     const int gid = get_global_id(0);
-    if (gid < rows)
+    if (gid < rows && indices[gid] >= 0)  // < 0: computed by another pass (OFFLOAD_RATIO)
         pos[gid] = atomic_inc(&counts[indices[gid]]);
 }
 
@@ -144,7 +144,7 @@ KERNEL(gathermatmul_t1_dpas)(const __global int* indices,
                              int rows,
                              int top_k) {
     const int gid = get_global_id(0);
-    if (gid >= rows)
+    if (gid >= rows || indices[gid] < 0)
         return;
     const int row = offsets[indices[gid]] + pos[gid];
     row_token[row] = gid / top_k;
