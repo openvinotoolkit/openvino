@@ -269,7 +269,35 @@ jobs:
         env:
           PYTHONUNBUFFERED: '1'
           OV_NPU_LOG_LEVEL: 'LOG_INFO'
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_RUNNER_GROUP: ${{ fromJSON(inputs.runner).group }}
         run: |
+          @'
+          import json
+          import os
+          import urllib.request
+
+          # the runner group is not exposed to the job, so read it from the job's own record
+          url = "{}/repos/{}/actions/runs/{}/attempts/{}/jobs?per_page=100".format(
+              os.environ["GITHUB_API_URL"], os.environ["GITHUB_REPOSITORY"],
+              os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_RUN_ATTEMPT"])
+          group = None
+          while url and group is None:
+              request = urllib.request.Request(url, headers={"Authorization": "Bearer " + os.environ["GH_TOKEN"],
+                                                              "Accept": "application/vnd.github+json"})
+              with urllib.request.urlopen(request, timeout=30) as response:
+                  jobs = json.load(response)["jobs"]
+                  links = response.headers.get("Link") or ""
+              for job in jobs:
+                  if job["runner_name"] == os.environ["RUNNER_NAME"] and job["status"] == "in_progress":
+                      group = job["runner_group_name"]
+              url = next((part.split(";")[0].strip(" <>") for part in links.split(",") if 'rel="next"' in part), None)
+          expected = os.environ["EXPECTED_RUNNER_GROUP"]
+          print("Runner", os.environ["RUNNER_NAME"], "is in runner group", group)
+          assert group and group.lower() == expected.lower(), f"runner group is {group}, expected {expected}"
+          '@ | python3 -
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
           (Get-CimInstance Win32_Processor).Name
           Get-PnpDevice -PresentOnly -Class ComputeAccelerator -ErrorAction SilentlyContinue | Format-List Status, FriendlyName, InstanceId
           Get-CimInstance Win32_PnPSignedDriver -Filter "DeviceClass = 'COMPUTEACCELERATOR'" | Format-List DeviceName, DriverVersion, DriverDate
@@ -288,13 +316,13 @@ jobs:
           assert os.environ["NPU_PLATFORM"] in arch, f"runner labels promise NPU {os.environ['NPU_PLATFORM']}, device is {arch}"
           '@ | python3 -
 
-      # --- TensorFlow (off in infer mode: proxy-dmz blocks storage.googleapis.com and tfhub.dev) ---
+      # --- TensorFlow ---------------------------------------------------------
       - name: Install TF Models tests requirements
-        if: ${{ inputs.mode != 'infer' && (fromJSON(inputs.affected-components).NPU.test || fromJSON(inputs.changed-components).TF_FE) }}
+        if: ${{ fromJSON(inputs.affected-components).NPU.test || fromJSON(inputs.changed-components).TF_FE }}
         run: python3 -m pip install -r ${{ env.INSTALL_TEST_DIR }}\requirements_tensorflow
 
       - name: TensorFlow Models Tests - NPU ${{ inputs.mode }} (convert_model)
-        if: ${{ inputs.mode != 'infer' && (fromJSON(inputs.affected-components).NPU.test || fromJSON(inputs.changed-components).TF_FE) }}
+        if: ${{ fromJSON(inputs.affected-components).NPU.test || fromJSON(inputs.changed-components).TF_FE }}
         shell: cmd
         run: |
           set PYTHONPATH=${{ env.INSTALL_TEST_DIR }}\model_hub_tests;%PYTHONPATH%
@@ -302,20 +330,20 @@ jobs:
             --html=${{ env.INSTALL_TEST_DIR }}\TEST-tf_fe_npu_convert_model_%NPU_PLATFORM%_%MODEL_SCOPE%.html --self-contained-html -v -s
 
       - name: TensorFlow Models Tests - NPU ${{ inputs.mode }} (read_model)
-        if: ${{ !cancelled() && inputs.mode != 'infer' && (fromJSON(inputs.affected-components).NPU.test || fromJSON(inputs.changed-components).TF_FE) }}
+        if: ${{ !cancelled() && (fromJSON(inputs.affected-components).NPU.test || fromJSON(inputs.changed-components).TF_FE) }}
         shell: cmd
         run: |
           set PYTHONPATH=${{ env.INSTALL_TEST_DIR }}\model_hub_tests;%PYTHONPATH%
           python3 -m pytest ${{ env.INSTALL_TEST_DIR }}\model_hub_tests\tensorflow\test_tf_read_model.py -m "%MODEL_SCOPE%" ^
             --html=${{ env.INSTALL_TEST_DIR }}\TEST-tf_fe_npu_read_model_%NPU_PLATFORM%_%MODEL_SCOPE%.html --self-contained-html -v -s
 
-      # --- JAX (off in infer mode, like TensorFlow) ---------------------------
+      # --- JAX ----------------------------------------------------------------
       - name: Install JAX Models tests requirements
-        if: ${{ !cancelled() && inputs.mode != 'infer' && (fromJSON(inputs.affected-components).NPU.test || fromJSON(inputs.changed-components).JAX_FE) }}
+        if: ${{ !cancelled() && (fromJSON(inputs.affected-components).NPU.test || fromJSON(inputs.changed-components).JAX_FE) }}
         run: python3 -m pip install -r ${{ env.INSTALL_TEST_DIR }}\requirements_jax
 
       - name: JAX/Flax Models Tests - NPU ${{ inputs.mode }}
-        if: ${{ !cancelled() && inputs.mode != 'infer' && (fromJSON(inputs.affected-components).NPU.test || fromJSON(inputs.changed-components).JAX_FE) }}
+        if: ${{ !cancelled() && (fromJSON(inputs.affected-components).NPU.test || fromJSON(inputs.changed-components).JAX_FE) }}
         shell: cmd
         run: |
           set PYTHONPATH=${{ env.INSTALL_TEST_DIR }}\model_hub_tests;%PYTHONPATH%
