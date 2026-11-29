@@ -149,10 +149,14 @@ void expect_f5_consistent(const program_node& p, bool expect_sum) {
     }
 }
 
-ExecutionConfig make_config(engine& engine) {
+ExecutionConfig make_config(engine& engine, bool unbounded_sum_chain = false) {
     ExecutionConfig config = get_test_default_config(engine);
     config.set_property(ov::intel_gpu::optimize_data(true));
     config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    if (unbounded_sum_chain) {
+        // UIA-2b-sum sub-switch (default off); needs the 1a switch, which is on by default
+        config.set_property(ov::intel_gpu::enable_unbounded_onednn_sum_chain(true));
+    }
     return config;
 }
 
@@ -451,7 +455,7 @@ void build_dit_tail(topology& t, engine& engine) {
     t.add(softmax("out", input_info("sum_mlp"), 1));
 }
 
-program::ptr build_with_fallback(engine& engine, bool mha6, DitOpts& used, std::vector<std::string>& log) {
+program::ptr build_with_fallback(engine& engine, bool mha6, DitOpts& used, std::vector<std::string>& log, bool unbounded = false) {
     std::vector<DitOpts> attempts;
     if (mha6) {
         attempts.push_back({});
@@ -467,7 +471,7 @@ program::ptr build_with_fallback(engine& engine, bool mha6, DitOpts& used, std::
             else
                 build_dit_mha_chain(t, engine, o);
             build_dit_tail(t, engine);
-            auto prog = program::build_program(engine, t, make_config(engine), false, false);
+            auto prog = program::build_program(engine, t, make_config(engine, unbounded), false, false);
             used = o;
             return prog;
         } catch (const std::exception& e) {
@@ -481,14 +485,14 @@ program::ptr build_with_fallback(engine& engine, bool mha6, DitOpts& used, std::
     return nullptr;
 }
 
-void run_dit(bool mha6) {
+void run_dit(bool mha6, bool unbounded = false) {
     auto& engine = get_test_engine();
     if (!engine.get_device_info().supports_immad)
         GTEST_SKIP() << "oneDNN sum post-op requires supports_immad";
 
     DitOpts used;
     std::vector<std::string> log;
-    auto prog = build_with_fallback(engine, mha6, used, log);
+    auto prog = build_with_fallback(engine, mha6, used, log, unbounded);
     ASSERT_NE(prog, nullptr) << "all build attempts failed";
     ::testing::Test::RecordProperty("subst_no_rope", static_cast<int>(used.no_rope));
     ::testing::Test::RecordProperty("subst_no_sdpa", static_cast<int>(used.no_sdpa));
@@ -541,11 +545,22 @@ void run_dit(bool mha6) {
         if (!used.no_rope) {
             EXPECT_TRUE(path_has_type(attn_path, "rope")) << dump(attn_path);
         }
-        // FLIP AFTER Phase 3a: attn becomes sum (live == sum, frozen == true).
-        EXPECT_EQ(attn_live, add_fusing_type::binary_per_tensor) << dump(attn_path);
-        EXPECT_FALSE(attn_frozen) << dump(attn_path);
-        // FLIP AFTER Phase 3a: X.can_share_buffer() becomes false (X is the root of the Y chain).
-        EXPECT_TRUE(X.can_share_buffer());   // X is not a chain root here, so P1-C does not change it
+        if (unbounded) {
+            // UIA-2b-sum: the attn residual beyond the 7-hop bound is a sum; X becomes the root of the chain {X, Y, Z}
+            EXPECT_EQ(attn_live, add_fusing_type::sum) << dump(attn_path);
+            EXPECT_TRUE(attn_frozen) << dump(attn_path);
+            if (promoted_sum_root(*prog, X)) {
+                EXPECT_TRUE(X.can_share_buffer());
+            } else {
+                EXPECT_FALSE(X.can_share_buffer());
+            }
+        } else {
+            // FLIP AFTER Phase 3a: attn becomes sum (live == sum, frozen == true).
+            EXPECT_EQ(attn_live, add_fusing_type::binary_per_tensor) << dump(attn_path);
+            EXPECT_FALSE(attn_frozen) << dump(attn_path);
+            // FLIP AFTER Phase 3a: X.can_share_buffer() becomes false (X is the root of the Y chain).
+            EXPECT_TRUE(X.can_share_buffer());   // X is not a chain root here, so P1-C does not change it
+        }
     } else {
         EXPECT_EQ(attn_hops, 6) << dump(attn_path);
         EXPECT_EQ(attn_live, add_fusing_type::sum) << dump(attn_path);
@@ -558,7 +573,9 @@ void run_dit(bool mha6) {
         }
     }
     // Y is the root of the Z sum chain (25-hop case), Z is the chain tail. P1-C: a promoted Y is the pool class root (Pattern C fixed).
-    if (!mha6 && promoted_sum_root(*prog, Y)) {
+    if (!mha6 && unbounded) {
+        EXPECT_FALSE(Y.can_share_buffer()) << "Y is a middle link of the chain {X, Y, Z} now";
+    } else if (!mha6 && promoted_sum_root(*prog, Y)) {
         EXPECT_TRUE(Y.can_share_buffer()) << "promoted root Y of the broken attn chain";
         EXPECT_EQ(primitive_inst::allocation_route(Y, 0, Y.can_be_optimized()), primitive_inst::alloc_route::POOL_AS_ROOT);
     } else {
@@ -575,7 +592,7 @@ void run_dit(bool mha6) {
     auto y_mem = net.get_primitive("attn_out")->output_memory_ptr();
     auto z_mem = net.get_primitive("down")->output_memory_ptr();
     EXPECT_TRUE(engine.is_the_same_buffer(*z_mem, *y_mem)) << "Z must accumulate in place into Y";
-    if (!mha6) {
+    if (!mha6 && !unbounded) {
         // FLIP AFTER Phase 3a: Y shares the buffer with X.
         EXPECT_FALSE(engine.is_the_same_buffer(*y_mem, *x_mem)) << "Y must not alias X while the attn residual is binary_add";
     } else {
@@ -592,6 +609,41 @@ TEST(residual_sum_chain_dit, T2_dit_block_25_hops) {
 
 TEST(residual_sum_chain_dit, T2c_mha_6_hops_control) {
     run_dit(true);
+}
+
+// UIA-2b-sum: with the sub-switch the 25-hop attn residual (beyond max_ancestor_walk_depth = 7) forms an in-place sum and the chain
+// {x_proj, attn_out, down} is unbroken. Frozen value, compiled impl slot, reused index and downgrade reason agree (F5).
+TEST(residual_sum_chain_dit, T2u_dit_block_25_hops_unbounded_sum_chain) {
+    run_dit(false, true);
+}
+
+TEST(residual_sum_chain_dit, T2uc_mha_6_hops_control_unbounded_sum_chain) {
+    run_dit(true, true);
+}
+
+// Outputs of the 25-hop block are identical with the sub-switch off and on (in-place sum vs binary_add accumulate the same values).
+TEST(residual_sum_chain_dit, T2u_outputs_match_binary_add_reference) {
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_immad)
+        GTEST_SKIP() << "oneDNN sum post-op requires supports_immad";
+    std::vector<float> res[2];
+    for (int on = 0; on < 2; on++) {
+        DitOpts used;
+        std::vector<std::string> log;
+        auto prog = build_with_fallback(engine, false, used, log, on == 1);
+        ASSERT_NE(prog, nullptr);
+        network net(prog, 0);
+        net.set_input_data("in", make_mem(engine, ov::PartialShape{32, 64}, data_types::f32, 0.1f));
+        net.set_input_data("gate", make_mem(engine, ov::PartialShape{1, 64}, data_types::f32, 0.5f));
+        auto outs = net.execute();
+        auto m = outs.at("out").get_memory();
+        mem_lock<float> l(m, get_test_stream());
+        res[on].assign(l.begin(), l.end());
+    }
+    ASSERT_EQ(res[0].size(), res[1].size());
+    for (size_t i = 0; i < res[0].size(); i++) {
+        EXPECT_NEAR(res[0][i], res[1][i], 1e-4f * std::max(1.f, std::abs(res[0][i]))) << "i=" << i;
+    }
 }
 
 #endif  // ENABLE_ONEDNN_FOR_GPU

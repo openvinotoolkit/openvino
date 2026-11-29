@@ -102,6 +102,7 @@ set(GPU_UNIT_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/passes/unified_inplace_uia2a_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/unified_inplace_uia1a_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/unified_inplace_uia1_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/passes/unified_inplace_uia2b_sum_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/concat_holder_pool_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/dynamic_concat_holder_pool_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/fuse_primitives_with_layout.cpp

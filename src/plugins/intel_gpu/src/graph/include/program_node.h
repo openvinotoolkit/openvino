@@ -457,6 +457,15 @@ public:
         share_buffer = share;
     }
 
+    // UIA-2b-sum: set by an early (pre-freeze) get_add_fusing_type query that rejected a structurally compatible oneDNN sum candidate
+    // because of the reachability predicate S. The freeze then never upgrades it to a sum. Compile-time only, not serialized.
+    bool is_onednn_sum_early_rejected() const {
+        return onednn_sum_early_rejected;
+    }
+    void mark_onednn_sum_early_rejected() const {
+        onednn_sum_early_rejected = true;
+    }
+
     // P1-B-S class-level pool flags (written only by class_level_memory_dependencies, read by primitive_inst::allocation_route).
     // Both are serialized. Default: not a class root, no alias pool root.
     static constexpr uint32_t invalid_alias_pool_root_uid = std::numeric_limits<uint32_t>::max();
@@ -748,6 +757,7 @@ protected:
     bool share_internal_buffer = true;
     std::array<bool, tensor_dim_max> _support_padding_in_axis;
 
+    mutable bool onednn_sum_early_rejected = false;
     mutable bool has_reused_memory = false;
     mutable uint32_t reused_memory_color = 0;
 

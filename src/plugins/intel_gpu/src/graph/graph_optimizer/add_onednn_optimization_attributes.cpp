@@ -64,6 +64,13 @@ void add_onednn_optimization_attributes::run(program& p) {
                 frozen_inplace.emplace_back(e.mem_dep, false);
             }
         }
+#ifdef F5_DEBUG_CHECKS
+        // UIA-2b-sum: a node a pre-freeze query rejected (reachability predicate S) is never upgraded to a sum at the freeze
+        for (const auto& fi : frozen_inplace) {
+            OPENVINO_ASSERT(!(fi.second && node->is_onednn_sum_early_rejected()),
+                            "[GPU] UIA-2b-sum: early-rejected node ", node->id(), " froze an in-place sum");
+        }
+#endif
         for (const auto& [mem_dep, is_sum] : frozen_inplace) {
             const bool accepted = inplace_proposal_guard::propose_overwrite(
                 *node,
