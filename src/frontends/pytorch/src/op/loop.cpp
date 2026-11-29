@@ -5,6 +5,7 @@
 #include "openvino/op/loop.hpp"
 
 #include <limits>
+#include <map>
 
 #include "openvino/frontend/pytorch/node_context.hpp"
 #include "openvino/op/constant.hpp"
@@ -79,218 +80,103 @@ OutputVector translate_loop(const NodeContext& context) {
     return {context.mark_node(loop)->outputs()};
 };
 
-OutputVector translate_while_loop_fx(const NodeContext& context) {
-    // FX while_loop has structure:
-    // - 2 subgraphs: cond_fn (index 0) and body_fn (index 1)
-    // - inputs = carried_inputs (values that are updated each iteration)
-    // - cond_fn takes carried_inputs, returns boolean scalar
-    // - body_fn takes carried_inputs, returns new carried_inputs
-    //
-    // OpenVINO Loop requires:
-    // - trip_count (max iterations)
-    // - execution_condition (initial condition)
-    // - body model with Parameters and Results where:
-    //   - Parameter[0] is iteration counter
-    //   - Result[0] is next condition
-    //   - Other parameters/results are carried values
-
-    auto decoder = context.get_decoder();
-    PYTORCH_OP_CONVERSION_CHECK(
-        decoder->get_subgraph_size() == 2,
-        "while_loop must have 2 subgraphs (cond and body), got " + std::to_string(decoder->get_subgraph_size()));
-
-    const auto& inputs = context.inputs();
-    const size_t num_carried = inputs.size();
-    PYTORCH_OP_CONVERSION_CHECK(num_carried > 0, "while_loop must have at least one carried input.");
-
-    // Convert cond and body subgraphs
-    auto cond_model = context.convert_subgraph(0);
-    auto body_model = context.convert_subgraph(1);
-
-    auto cond_params = cond_model->get_parameters();
-    auto cond_results = cond_model->get_results();
-    auto body_params = body_model->get_parameters();
-    auto body_results = body_model->get_results();
-
-    PYTORCH_OP_CONVERSION_CHECK(cond_results.size() == 1, "cond_fn must have exactly one output (boolean condition).");
-    PYTORCH_OP_CONVERSION_CHECK(body_results.size() == num_carried,
-                                "body_fn must return same number of outputs as carried inputs. Expected " +
-                                    std::to_string(num_carried) + ", got " + std::to_string(body_results.size()));
-
-    // Build combined body model for OpenVINO Loop:
-    // Parameters: [counter, ...carried_inputs]
-    // Results: [condition, ...new_carried_values]
-    //
-    // Implementation approach:
-    // 1. Create parameters for [counter, carried_inputs]
-    // 2. Clone body operations connected to new parameters
-    // 3. Clone cond operations connected to body outputs
-    // 4. Return [cond_output, body_outputs]
-
-    // Create trip_count (large number for while loop)
-    auto trip_count =
-        ov::opset10::Constant::create(ov::element::i64, ov::Shape{}, {std::numeric_limits<int32_t>::max()});
-
-    // Create initial condition (true)
-    auto init_cond = ov::opset10::Constant::create(ov::element::boolean, ov::Shape{}, {true});
-
-    // For FX while_loop, we need to construct a proper body
-    // The body should be: [counter, x0, x1, ...] -> [cond(body(x0,x1,...)), body(x0,x1,...)]
-
-    // Create new parameters for the loop body
-    ov::ParameterVector loop_body_params;
-    // counter
-    auto loop_counter = std::make_shared<ov::opset10::Parameter>(ov::element::i64, ov::PartialShape{});
-    loop_counter->set_friendly_name("loop_iteration");
-    loop_body_params.push_back(std::move(loop_counter));
-
-    // carried inputs
-    for (size_t i = 0; i < num_carried; i++) {
-        auto param =
-            std::make_shared<ov::opset10::Parameter>(inputs[i].get_element_type(), inputs[i].get_partial_shape());
-        param->set_friendly_name("loop_carried_" + std::to_string(i));
-        loop_body_params.push_back(std::move(param));
+namespace {
+OutputVector bind_loop_subgraph(const Model& model, const OutputVector& inputs) {
+    std::map<Output<Node>, Output<Node>> values;
+    const auto& parameters = model.get_parameters();
+    for (size_t i = 0; i < parameters.size(); ++i) {
+        values.emplace(parameters[i]->output(0), inputs[i]);
     }
 
-    // Map body model parameters to loop body parameters
-    std::map<std::shared_ptr<ov::Node>, std::shared_ptr<ov::Node>> body_param_map;
-    for (size_t i = 0; i < body_params.size() && i < num_carried; i++) {
-        body_param_map[body_params[i]] = loop_body_params[i + 1];
-    }
-
-    // Clone body model operations
-    ov::NodeVector body_ops;
-    std::map<ov::Node*, ov::Node*> node_map;
-    for (const auto& orig_param : body_params) {
-        if (body_param_map.count(orig_param)) {
-            node_map[orig_param.get()] = body_param_map[orig_param].get();
-        }
-    }
-
-    // Clone all body operations (except parameters and results)
-    for (const auto& op : body_model->get_ordered_ops()) {
-        if (ov::is_type<ov::opset10::Parameter>(op) || ov::is_type<ov::opset10::Result>(op)) {
+    for (const auto& node : model.get_ordered_ops()) {
+        if (ov::is_type<ov::opset10::Parameter>(node) || ov::is_type<ov::opset10::Result>(node)) {
             continue;
         }
-        ov::OutputVector new_inputs;
-        for (const auto& input : op->inputs()) {
-            auto source = input.get_source_output();
-            auto source_node = source.get_node();
-            if (node_map.count(source_node)) {
-                new_inputs.push_back(node_map[source_node]->output(source.get_index()));
-            } else {
-                new_inputs.push_back(source);
-            }
+        OutputVector arguments;
+        for (const auto& input : node->input_values()) {
+            arguments.push_back(values.at(input));
         }
-        auto cloned = op->clone_with_new_inputs(new_inputs);
-        cloned->set_friendly_name(op->get_friendly_name());
-        node_map[op.get()] = cloned.get();
-        body_ops.push_back(cloned);
-    }
-
-    // Get cloned body outputs
-    std::vector<ov::Output<ov::Node>> cloned_body_outputs;
-    for (const auto& result : body_results) {
-        auto source = result->input(0).get_source_output();
-        auto source_node = source.get_node();
-        if (node_map.count(source_node)) {
-            cloned_body_outputs.push_back(node_map[source_node]->output(source.get_index()));
-        } else {
-            cloned_body_outputs.push_back(source);
+        const auto clone = node->clone_with_new_inputs(arguments);
+        clone->set_friendly_name(node->get_friendly_name());
+        for (size_t i = 0; i < node->get_output_size(); ++i) {
+            values.emplace(node->output(i), clone->output(i));
         }
     }
 
-    // Now clone cond model and connect to cloned body outputs
-    // Create separate maps for cond params -> body outputs and cloned operations
-    std::map<ov::Node*, size_t> cond_param_to_idx;  // Maps cond param to index
-    for (size_t i = 0; i < cond_params.size(); i++) {
-        cond_param_to_idx[cond_params[i].get()] = i;
-    }
-    std::map<ov::Node*, ov::Node*> cond_cloned_map;  // Maps original cond ops to cloned ops
-
-    // Clone cond operations
-    for (const auto& op : cond_model->get_ordered_ops()) {
-        if (ov::is_type<ov::opset10::Parameter>(op) || ov::is_type<ov::opset10::Result>(op)) {
-            continue;
-        }
-        ov::OutputVector new_inputs;
-        for (const auto& input : op->inputs()) {
-            auto source = input.get_source_output();
-            auto source_node = source.get_node();
-            if (cond_param_to_idx.count(source_node)) {
-                // This input is from a cond parameter - connect to corresponding body output
-                size_t param_idx = cond_param_to_idx.at(source_node);
-                new_inputs.push_back(cloned_body_outputs[param_idx]);
-            } else if (cond_cloned_map.count(source_node)) {
-                // This input is from a previously cloned cond operation
-                new_inputs.push_back(cond_cloned_map[source_node]->output(source.get_index()));
-            } else if (node_map.count(source_node)) {
-                // This input is from a body operation
-                new_inputs.push_back(node_map[source_node]->output(source.get_index()));
-            } else {
-                // Keep original (e.g., constants from outside)
-                new_inputs.push_back(source);
-            }
-        }
-        auto cloned = op->clone_with_new_inputs(new_inputs);
-        cloned->set_friendly_name(op->get_friendly_name() + "_cond");
-        cond_cloned_map[op.get()] = cloned.get();
-        body_ops.push_back(std::move(cloned));
-    }
-
-    // Get condition output
-    ov::Output<ov::Node> cond_output;
-    for (const auto& result : cond_results) {
-        auto source = result->input(0).get_source_output();
-        if (cond_cloned_map.count(source.get_node())) {
-            cond_output = cond_cloned_map[source.get_node()]->output(source.get_index());
-        } else {
-            cond_output = source;
-        }
-    }
-
-    // Ensure condition is scalar boolean
-    if (cond_output.get_partial_shape().rank().is_static() && cond_output.get_partial_shape().rank().get_length() > 0) {
-        cond_output = std::make_shared<ov::opset10::Squeeze>(cond_output);
-    }
-
-    // Create results: [condition, body_output_0, body_output_1, ...]
-    ov::ResultVector loop_body_results;
-    loop_body_results.push_back(std::make_shared<ov::opset10::Result>(cond_output));
-    for (const auto& out : cloned_body_outputs) {
-        loop_body_results.push_back(std::make_shared<ov::opset10::Result>(out));
-    }
-
-    // Create body model
-    auto loop_body = std::make_shared<ov::Model>(loop_body_results, loop_body_params, "while_loop_body");
-
-    // Create Loop operation
-    auto loop = std::make_shared<ov::op::v5::Loop>(trip_count, init_cond);
-    loop->set_function(loop_body);
-
-    // Set special body ports: counter at index 0, condition output at index 0
-    ov::op::v5::Loop::SpecialBodyPorts spec_ports{0, 0};
-    loop->set_special_body_ports(spec_ports);
-
-    // Set merged inputs (carried values)
-    for (size_t i = 0; i < num_carried; i++) {
-        loop->set_merged_input(loop_body_params[i + 1], inputs[i], loop_body_results[i + 1]);
-    }
-
-    // Validate and get outputs
-    loop->validate_and_infer_types();
-
-    // Get outputs (skip condition result which is index 0)
     OutputVector outputs;
-    for (size_t i = 0; i < num_carried; i++) {
-        auto out = loop->get_iter_value(loop_body_results[i + 1], -1);
-        outputs.push_back(std::move(out));
+    for (const auto& result : model.get_results()) {
+        outputs.push_back(values.at(result->input_value(0)));
+    }
+    return outputs;
+}
+
+Output<Node> evaluate_loop_condition(const Model& condition, const OutputVector& inputs) {
+    auto output = bind_loop_subgraph(condition, inputs).front();
+    const auto rank = output.get_partial_shape().rank();
+    if (rank.is_static() && rank.get_length() > 0) {
+        output = std::make_shared<ov::opset10::Squeeze>(output);
+    }
+    return output;
+}
+}  // namespace
+
+OutputVector translate_while_loop_fx(const NodeContext& context) {
+    const auto decoder = context.get_decoder();
+    PYTORCH_OP_CONVERSION_CHECK(decoder->get_subgraph_size() == 2,
+                                "while_loop must have condition and body subgraphs.");
+
+    const auto inputs = context.inputs();
+    const auto cond_model = context.convert_subgraph(0);
+    const auto body_model = context.convert_subgraph(1);
+    PYTORCH_OP_CONVERSION_CHECK(cond_model->get_results().size() == 1, "while_loop condition must return one value.");
+    PYTORCH_OP_CONVERSION_CHECK(cond_model->get_parameters().size() == inputs.size() &&
+                                   body_model->get_parameters().size() == inputs.size(),
+                                "while_loop subgraph parameters must match the loop inputs.");
+
+    // The FX decoder unpacks both tuples in order: carried inputs, then captures.
+    // Only the carried inputs have corresponding body results.
+    const size_t num_carried = body_model->get_results().size();
+    PYTORCH_OP_CONVERSION_CHECK(num_carried > 0 && num_carried <= inputs.size(),
+                                "while_loop body must return one value per carried input.");
+
+    ParameterVector loop_parameters{std::make_shared<ov::opset10::Parameter>(element::i64, PartialShape{})};
+    OutputVector loop_inputs;
+    for (const auto& input : inputs) {
+        auto parameter = std::make_shared<ov::opset10::Parameter>(input.get_element_type(), input.get_partial_shape());
+        loop_inputs.push_back(parameter->output(0));
+        loop_parameters.push_back(std::move(parameter));
     }
 
-    context.mark_node(loop);
+    const auto updates = bind_loop_subgraph(*body_model, loop_inputs);
+    auto next_cond_inputs = updates;
+    next_cond_inputs.insert(next_cond_inputs.end(), loop_inputs.begin() + num_carried, loop_inputs.end());
 
-    // In FX, while_loop returns a tuple that is accessed via getitem.
-    // We wrap outputs in make_list_construct so getitem can extract individual elements.
+    ResultVector loop_results{
+        std::make_shared<ov::opset10::Result>(evaluate_loop_condition(*cond_model, next_cond_inputs))};
+    for (const auto& update : updates) {
+        loop_results.push_back(std::make_shared<ov::opset10::Result>(update));
+    }
+
+    const auto trip_count =
+        ov::opset10::Constant::create(element::i64, Shape{}, {std::numeric_limits<int32_t>::max()});
+    auto loop = std::make_shared<ov::op::v5::Loop>(trip_count, evaluate_loop_condition(*cond_model, inputs));
+    loop->set_function(std::make_shared<Model>(loop_results, loop_parameters, "while_loop_body"));
+    loop->set_special_body_ports({0, 0});
+
+    OutputVector outputs;
+    for (size_t i = 0; i < num_carried; ++i) {
+        loop->set_merged_input(loop_parameters[i + 1], inputs[i], loop_results[i + 1]);
+    }
+    for (size_t i = num_carried; i < inputs.size(); ++i) {
+        loop->set_invariant_input(loop_parameters[i + 1], inputs[i]);
+    }
+    for (size_t i = 0; i < num_carried; ++i) {
+        outputs.push_back(loop->get_iter_value(loop_results[i + 1], -1));
+    }
+
+    loop->validate_and_infer_types();
+    context.mark_node(loop);
+    // FX represents the carried results as a tuple consumed by getitem.
     return {context.mark_node(make_list_construct(outputs))};
 }
 

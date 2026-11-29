@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 import platform
 
+import numpy as np
 import pytest
 
 from pytorch_layer_test_class import PytorchLayerTest
@@ -11,8 +12,11 @@ import torch
 class TestWhileLoopFX(PytorchLayerTest):
     """Tests for torch.while_loop support in FX export (torch.export)."""
 
-    def _prepare_input(self):
-        return (self.random.randn(*self.input_shape),)
+    def _prepare_input(self, limit=None):
+        x = self.random.randn(*self.input_shape)
+        if limit is None:
+            return (x,)
+        return x, np.array(limit, dtype=np.int64)
 
     def create_model_simple_counter(self, num_iterations):
         """Simple while_loop that counts up to num_iterations."""
@@ -90,6 +94,26 @@ class TestWhileLoopFX(PytorchLayerTest):
         self.input_shape = (2, 3)
         self._test(*self.create_model_scalar_only(), ie_device, precision,
                    ir_version, trace_model=False, use_torch_export=True, fx_kind="while_loop")
+
+    @pytest.mark.parametrize("limit", [0, 2, 4])
+    @pytest.mark.nightly
+    @pytest.mark.precommit_torch_export
+    def test_while_loop_captured_inputs(self, limit, ie_device, precision, ir_version):
+        class WhileLoopWithCaptures(torch.nn.Module):
+            def forward(self, x, limit):
+                def cond(i, out):
+                    return i < limit
+
+                def body(i, out):
+                    index = i.reshape(1)
+                    return i + 1, out.index_copy(0, index, x.index_select(0, index) * 2)
+
+                _, out = torch.while_loop(cond, body, (torch.zeros((), dtype=torch.int64), torch.zeros_like(x)))
+                return out
+
+        self.input_shape = (4, 3)
+        self._test(WhileLoopWithCaptures(), "while_loop", ie_device, precision, ir_version,
+                   kwargs_to_prepare_input={"limit": limit}, fx_kind="while_loop")
 
 
 class TestLoopWithAlias(PytorchLayerTest):
