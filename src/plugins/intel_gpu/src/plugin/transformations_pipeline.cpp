@@ -2062,12 +2062,6 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
                     return true;
                 }
 
-                uint64_t adj_group_size = dynamic_quantization_group_size;
-                const bool is_wei_i8u8 = cldnn::one_of(root->get_input_element_type(1), {ov::element::i8, ov::element::u8});
-                if (ov::intel_gpu::DynamicQuantizeFullyConnected::ShouldUseGs128(is_wei_i8u8, use_gs128_for_int8_per_token, adj_group_size, use_gs128_for_linear_attention)) {
-                    adj_group_size = 128;
-                }
-
                 const auto& input_shape = root->get_input_partial_shape(0);
                 const size_t input_rank = input_shape.size();
                 if (input_rank > 3) {
@@ -2079,6 +2073,18 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
                 auto fc = ov::as_type_ptr<const ov::intel_gpu::op::FullyConnectedCompressed>(root);
                 const auto weight_dims = ov::intel_gpu::op::fc_weight_dims(fc->get_input_partial_shape(1), fc->get_weights_layout());
                 const size_t innermost_size = weight_dims.K.get_length();
+
+                uint64_t adj_group_size = dynamic_quantization_group_size;
+                const bool is_wei_i8u8 = cldnn::one_of(root->get_input_element_type(1), {ov::element::i8, ov::element::u8});
+                if (ov::intel_gpu::DynamicQuantizeFullyConnected::ShouldUseGs128(is_wei_i8u8,
+                                                                                 use_gs128_for_int8_per_token,
+                                                                                 adj_group_size,
+                                                                                 use_gs128_for_linear_attention)) {
+                    adj_group_size = ov::intel_gpu::DynamicQuantizeFullyConnected::DefaultGroupSize(innermost_size,
+                                                                                                    weight_dims.N.is_static() ? weight_dims.N.get_length() : 0,
+                                                                                                    input_shape);
+                }
+
                 const size_t simd = 16;
                 if (innermost_size < 32 || (innermost_size % (simd * 2) != 0)) {
                     GPU_DEBUG_TAGGED(TRACE, "dynquan") << root->get_friendly_name() << " turned off: K " << innermost_size

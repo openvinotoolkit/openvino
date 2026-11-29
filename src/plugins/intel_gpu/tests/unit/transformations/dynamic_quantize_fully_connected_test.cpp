@@ -127,6 +127,7 @@ struct DynamicQuantizeFCLayoutParams {
     bool asymmetric;
     bool use_gs128_for_int8_per_token;
     bool expect_dynamic_quantize;
+    uint64_t expected_group_size = 0;  // 0 = derive from the fields above
 };
 
 class DynamicQuantizeFullyConnectedLayoutTests : public TransformationTestsF,
@@ -249,6 +250,9 @@ protected:
     }
 
     static uint64_t get_expected_group_size(const DynamicQuantizeFCLayoutParams& p) {
+        if (p.expected_group_size != 0) {
+            return p.expected_group_size;
+        }
         if (p.requested_group_size == per_token_group_size) {
             return p.use_gs128_for_int8_per_token ? 128 : per_token_group_size;
         }
@@ -264,7 +268,7 @@ TEST_P(DynamicQuantizeFullyConnectedLayoutTests, CompareFunctions) {}
 // Weights, scale and zero point transpose flags are independent, so the weights group size
 // must be derived from the scale/zero point K axis rather than from the weights layout.
 const std::vector<DynamicQuantizeFCLayoutParams> dynamic_quantize_fc_layout_params = {
-    // K, N, G, rank, group size, TB, TS, TZ, has ZP, weights, precompute, asym, gs128, expect DQ
+    // K, N, G, rank, group size, TB, TS, TZ, has ZP, weights, precompute, asym, gs128, expect DQ, expected group size
     {128, 256, 2, 3, 32, true, false, false, true, ov::element::i8, true, false, false, true},
     {128, 256, 2, 3, 32, true, true, true, true, ov::element::i8, true, false, false, true},
     {128, 256, 2, 3, 32, false, true, true, true, ov::element::i8, true, false, false, true},
@@ -275,12 +279,37 @@ const std::vector<DynamicQuantizeFCLayoutParams> dynamic_quantize_fc_layout_para
     // Unsupported cases: group size below 32 and input features not aligned with group size
     {128, 64, 2, 3, 16, true, false, false, true, ov::element::i8, true, false, false, false},
     {120, 64, 2, 3, 32, true, false, false, true, ov::element::i8, true, false, false, false},
+    // An unset group size is aligned to 128 when possible and falls back to 64 / 32 when 128 does not divide K,
+    // so that an FC whose K is not 128-aligned still gets quantized activations instead of staying on 16 bits.
+    {1088, 256, 2, 3, per_token_group_size, true, false, false, false, ov::element::i8, true, false, true, true, 64},
+    {1056, 256, 2, 3, per_token_group_size, true, false, false, false, ov::element::i8, true, false, true, true, 32},
+    // K with no 32-aligned divisor has no usable group size: the FC keeps 16-bit activations
+    {1040, 256, 2, 3, per_token_group_size, true, false, false, false, ov::element::i8, true, false, true, false},
+    // An explicitly requested group size is never rewritten
+    {1152, 256, 2, 3, 64, true, false, false, false, ov::element::i8, true, false, false, true},
 };
 
 INSTANTIATE_TEST_SUITE_P(smoke_TransformationTests_WeightLayouts,
                          DynamicQuantizeFullyConnectedLayoutTests,
                          ::testing::ValuesIn(dynamic_quantize_fc_layout_params),
                          DynamicQuantizeFullyConnectedLayoutTests::get_test_case_name);
+
+// The group size falls back from 128 to 64 / 32 only when the 8-bit path can pay for the activation
+// quantization, i.e. when the FC has many more output features than activation rows.
+TEST(DefaultGroupSize, DivisorFallback) {
+    const ov::PartialShape one_row{1, 1, 1088};  // M = 1
+    const ov::PartialShape prefill{1, 1024, 1088};
+    EXPECT_EQ(DynamicQuantizeFullyConnected::DefaultGroupSize(1024, 256, one_row), 128);
+    EXPECT_EQ(DynamicQuantizeFullyConnected::DefaultGroupSize(1088, 4096, one_row), 64);
+    EXPECT_EQ(DynamicQuantizeFullyConnected::DefaultGroupSize(1056, 4096, one_row), 32);
+    EXPECT_EQ(DynamicQuantizeFullyConnected::DefaultGroupSize(1040, 4096, one_row), 128);                         // no 32-aligned divisor
+    EXPECT_EQ(DynamicQuantizeFullyConnected::DefaultGroupSize(64, 4096, one_row), 128);                           // K < 128 is unchanged
+    EXPECT_EQ(DynamicQuantizeFullyConnected::DefaultGroupSize(1088, 256, prefill), 128);                          // quantize would dominate
+    EXPECT_EQ(DynamicQuantizeFullyConnected::DefaultGroupSize(1088, 4096, ov::PartialShape{-1, -1, 1088}), 128);  // dynamic
+    const ov::PartialShape four_rows{1, 4, 1088};
+    EXPECT_EQ(DynamicQuantizeFullyConnected::DefaultGroupSize(1088, 12, four_rows), 64);   // N = 3*M binds
+    EXPECT_EQ(DynamicQuantizeFullyConnected::DefaultGroupSize(1088, 11, four_rows), 128);  // N < 3*M
+}
 
 }  // namespace intel_gpu
 }  // namespace test
