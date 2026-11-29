@@ -37,6 +37,10 @@ set(OV_AUTO_UNIT_TESTS_SRC
     ${CMAKE_CURRENT_LIST_DIR}/stateful_model_test.cpp
     ${OpenVINO_SOURCE_DIR}/src/plugins/auto/src/adaptive/decision_log.cpp
     ${OpenVINO_SOURCE_DIR}/src/plugins/auto/src/adaptive/decision_log.hpp
+    ${OpenVINO_SOURCE_DIR}/src/plugins/auto/src/adaptive/device_estimates.cpp
+    ${OpenVINO_SOURCE_DIR}/src/plugins/auto/src/adaptive/device_estimates.hpp
+    ${OpenVINO_SOURCE_DIR}/src/plugins/auto/src/adaptive/exploration_policy.cpp
+    ${OpenVINO_SOURCE_DIR}/src/plugins/auto/src/adaptive/exploration_policy.hpp
     ${OpenVINO_SOURCE_DIR}/src/plugins/auto/src/adaptive/goal.hpp
     ${OpenVINO_SOURCE_DIR}/src/plugins/auto/src/adaptive/instance_stats.cpp
     ${OpenVINO_SOURCE_DIR}/src/plugins/auto/src/adaptive/instance_stats.hpp

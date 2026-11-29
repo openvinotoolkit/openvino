@@ -10,6 +10,8 @@
 #include <map>
 
 #include "adaptive/decision_log.hpp"
+#include "adaptive/device_estimates.hpp"
+#include "adaptive/exploration_policy.hpp"
 #include "adaptive/headroom.hpp"
 #include "adaptive/signal_hub.hpp"
 #include "adaptive/switch_policy.hpp"
@@ -54,13 +56,23 @@ private:
                                  ov::threading::Task pipeline_task,
                                  const DeviceName& preferred_device);
     void end_dynamic_dispatch();
-    DeviceInformation select_dynamic_device();
-    // keeps the current device when the policy sees no reason to leave it for the proposed one
-    DeviceInformation apply_switch_policy(DeviceInformation proposed);
-    // leaves the reading of the device that serves out of the utilization the selection compares with the thresholds:
-    // it includes the load of this model, which is not a reason to leave. The reading stays in while the device is
-    // slower than it was at its best, as then something else is using it
-    void drop_own_utilization(std::unordered_map<std::string, float>& utilizations);
+    struct DynamicSelection {
+        DeviceInformation device;
+        // a probe request leaves the home device as it is
+        bool probe = false;
+        // why the home device changes, if it does
+        const char* reason = nullptr;
+    };
+    DynamicSelection select_dynamic_device();
+    // the adaptive decision: the constraints of the candidates, the switch policy, and the probes of other devices
+    DynamicSelection select_adaptive_device();
+    // continues or ends a running probe; empty once the probe is over
+    std::optional<DynamicSelection> continue_probe(Time now);
+    // adds the latency of the inference dispatched last to the estimate of its device
+    void record_last_inference(Time now);
+    std::chrono::milliseconds estimate_validity() const;
+    // compiled, or FULL may compile it, or ROUTE can load it from a cache blob
+    bool can_probe(const DeviceName& device, Time now);
     /**
      * @brief Compile the model on the given device unless it is already cached, and create its workers.
      * @note device is updated in place when the compilation falls back to another candidate device.
@@ -111,6 +123,29 @@ private:
     SwitchPolicy m_switch_policy;
     // guarded by m_gate_mutex: since when the current device serves
     Time m_current_since{};
+    // the members below belong to the dynamic dispatch thread and are only used with the adaptive level set
+    struct Probe {
+        DeviceInformation device;
+        // requests still to be routed to the probed device
+        size_t remaining = 0;
+        DeviceName home;
+        // the reading of the probed device before the probe added its own load
+        std::optional<float> utilization;
+    };
+    std::optional<Probe> m_probe;
+    DeviceEstimates m_estimates;
+    ExplorationPolicy m_exploration;
+    SlowConfirmation m_home_slow;
+    bool m_home_slow_logged = false;
+    std::map<DeviceName, Time> m_cooldown_until;
+    std::map<DeviceName, size_t> m_faster_streak;
+    // the number of inferences recorded per device when its last sample was taken
+    std::map<DeviceName, size_t> m_recorded;
+    DeviceName m_last_dispatched;
+    // whether a device has a cache blob, and when that was last checked; a blob only appears, so true is kept
+    std::map<DeviceName, std::pair<bool, Time>> m_reloadable;
+    std::string m_last_allowed;
+    SwitchReason m_last_stay_reason = SwitchReason::Unchanged;
     // keeps the utilization of the devices fresh in the background, only with the adaptive level set
     std::shared_ptr<SignalHub::Subscription> m_telemetry_subscription;
 };

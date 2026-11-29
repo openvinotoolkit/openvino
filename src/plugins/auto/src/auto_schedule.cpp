@@ -5,6 +5,7 @@
 ///////////////////////////////////////////////////////////////////////////////////////////////////
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <utility>
 
 #include "auto_schedule.hpp"
@@ -139,10 +140,6 @@ void AutoSchedule::init() {
                 [thresholds = m_context->m_selection_policy.utilization_thresholds](const Utilizations& utilizations) {
                     return threshold_headroom(utilizations, thresholds);
                 });
-            m_context->m_selection_policy.utilization_filter =
-                [this](std::unordered_map<std::string, float>& readings) {
-                    drop_own_utilization(readings);
-                };
             LOG_INFO_TAG("[dynamic] adaptive level %s, the utilization is refreshed in the background",
                          to_string(m_context->m_adaptive_goal.level));
         }
@@ -647,7 +644,11 @@ void AutoSchedule::end_dynamic_dispatch() {
 
 void AutoSchedule::dispatch_dynamic_task(ov::threading::Task& pipeline_task, const DeviceName& preferred_device) {
     try {
-        DeviceInformation device;
+        if (m_context->m_adaptive_goal.level != AdaptiveLevel::Off) {
+            record_last_inference(std::chrono::steady_clock::now());
+        }
+        DynamicSelection selection;
+        auto& device = selection.device;
         if (!preferred_device.empty()) {
             std::lock_guard<std::mutex> lock(m_context->m_fallback_mutex);
             const auto iter = deviceChecker().check_and_return_if_device_in_list<DeviceInformation>(
@@ -665,7 +666,7 @@ void AutoSchedule::dispatch_dynamic_task(ov::threading::Task& pipeline_task, con
             LOG_DEBUG_TAG("[dynamic] request is pinned to device:%s by a remote tensor, skip device re-selection",
                           device.device_name.c_str());
         } else {
-            device = select_dynamic_device();
+            selection = select_dynamic_device();
         }
         const bool is_pinned = !preferred_device.empty();
         const auto requested_device_name = device.device_name;
@@ -691,7 +692,11 @@ void AutoSchedule::dispatch_dynamic_task(ov::threading::Task& pipeline_task, con
         const auto& device_name = device.device_name;
         {
             std::lock_guard<std::mutex> lock(m_gate_mutex);
-            if (m_gate_current_device == device_name) {
+            if (selection.probe) {
+                LOG_DEBUG_TAG("[adaptive] probe request on device:%s, home device:%s",
+                              device_name.c_str(),
+                              m_gate_current_device.c_str());
+            } else if (m_gate_current_device == device_name) {
                 LOG_DEBUG_TAG("[dynamic] target device:%s is unchanged, reuse its idle worker", device_name.c_str());
             } else {
                 LOG_INFO_TAG("[dynamic] target device switched from %s to %s",
@@ -701,7 +706,7 @@ void AutoSchedule::dispatch_dynamic_task(ov::threading::Task& pipeline_task, con
                 m_current_since = std::chrono::steady_clock::now();
                 // published before the previous device can be released by release_inactive_devices()
                 m_instances.publish(ModelInstanceKey(device_name));
-                m_decision_log.count_switch();
+                m_decision_log.count_switch(selection.reason);
                 m_instance_stats.set_active(ModelInstanceKey(device_name));
             }
         }
@@ -710,6 +715,7 @@ void AutoSchedule::dispatch_dynamic_task(ov::threading::Task& pipeline_task, con
         const bool dispatched =
             run_pipeline_task(pipeline_task, get_device_context(device_name).pool());
         OPENVINO_ASSERT(dispatched, get_log_tag(), ": no idle infer request available on device ", device_name);
+        m_last_dispatched = device_name;
         // a failure to start the request is swallowed by the pipeline and no callback returns the worker, so give
         // it back here and open the gate
         if (m_this_worker_infer_request && m_this_worker_infer_request->m_dispatch_failed) {
@@ -724,8 +730,12 @@ void AutoSchedule::dispatch_dynamic_task(ov::threading::Task& pipeline_task, con
             get_device_context(device_name).pool().adopt(worker).give_back();
             release_execution_slot();
         }
-        // off the critical path: the next dispatch runs on this single stream executor, so it waits for the release
+        // off the critical path: the next dispatch runs on this single stream executor, so it waits for the release;
+        // a probe keeps the home device loaded
         try {
+            if (selection.probe) {
+                return;
+            }
             release_inactive_devices(device_name);
         } catch (const std::exception& ex) {
             // releasing is only a memory optimization and must not fail a dispatched inference
@@ -743,9 +753,22 @@ void AutoSchedule::dispatch_dynamic_task(ov::threading::Task& pipeline_task, con
     }
 }
 
-DeviceInformation AutoSchedule::select_dynamic_device() {
+namespace {
+std::vector<DeviceName> names_of(const std::vector<DeviceInformation>& devices) {
+    std::vector<DeviceName> names;
+    for (const auto& device : devices) {
+        names.push_back(device.device_name);
+    }
+    return names;
+}
+}  // namespace
+
+AutoSchedule::DynamicSelection AutoSchedule::select_dynamic_device() {
+    if (m_context->m_adaptive_goal.level != AdaptiveLevel::Off) {
+        return select_adaptive_device();
+    }
     const auto start_time = std::chrono::steady_clock::now();
-    DeviceInformation device;
+    DynamicSelection selection;
     {
         std::lock_guard<std::mutex> lock(m_context->m_fallback_mutex);
         const auto low_power_device =
@@ -759,77 +782,314 @@ DeviceInformation AutoSchedule::select_dynamic_device() {
             // every candidate failed recently, retrying one of them early beats failing the inference
             candidates = m_context->m_device_priorities;
         }
-        device = m_plugin->select_device(candidates,
-                                        m_context->m_model_precision,
-                                        m_context->m_model_priority,
-                                        m_context->m_selection_policy,
-                                        low_power_device);
-    }
-    if (m_context->m_adaptive_goal.level != AdaptiveLevel::Off) {
-        device = apply_switch_policy(std::move(device));
+        selection.device = m_plugin->select_device(candidates,
+                                                   m_context->m_model_precision,
+                                                   m_context->m_model_priority,
+                                                   m_context->m_selection_policy,
+                                                   low_power_device);
     }
     // select_device() reserves nothing in the dynamic selection
     LOG_DEBUG_TAG("[dynamic] selected device:%s in %lf ms",
-                  device.device_name.c_str(),
+                  selection.device.device_name.c_str(),
                   std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start_time).count());
-    return device;
+    return selection;
 }
 
-void AutoSchedule::drop_own_utilization(std::unordered_map<std::string, float>& utilizations) {
-    DeviceName current;
-    {
-        std::lock_guard<std::mutex> lock(m_gate_mutex);
-        current = m_gate_current_device;
-    }
-    const auto reading = utilizations.find(current);
-    if (current.empty() || reading == utilizations.end()) {
+std::chrono::milliseconds AutoSchedule::estimate_validity() const {
+    return std::clamp<std::chrono::milliseconds>(2 * m_exploration.interval(),
+                                                 std::chrono::seconds(5),
+                                                 std::chrono::seconds(30));
+}
+
+void AutoSchedule::record_last_inference(Time now) {
+    if (m_last_dispatched.empty()) {
         return;
     }
-    const auto latency = m_instance_stats.latency(ModelInstanceKey(current));
-    if (!latency || !is_slow(*latency)) {
-        utilizations.erase(reading);
+    const auto latency = m_instance_stats.latency(ModelInstanceKey(m_last_dispatched));
+    auto& recorded = m_recorded[m_last_dispatched];
+    if (!latency || latency->total == recorded) {
+        return;
     }
+    recorded = latency->total;
+    // only a probe has a reading free of the load of this model; the home device has none to compare with later
+    const bool probed = m_probe && m_probe->device.device_name == m_last_dispatched;
+    m_estimates.record(m_last_dispatched, latency->recent, now, probed ? m_probe->utilization : std::nullopt);
 }
 
-DeviceInformation AutoSchedule::apply_switch_policy(DeviceInformation proposed) {
-    SwitchInput input;
-    input.proposed = proposed.device_name;
-    input.now = std::chrono::steady_clock::now();
+std::optional<AutoSchedule::DynamicSelection> AutoSchedule::continue_probe(Time now) {
+    if (!m_probe) {
+        return std::nullopt;
+    }
+    const auto& name = m_probe->device.device_name;
+    if (m_probe->remaining > 0) {
+        const auto* context = find_device_context(name);
+        if (context && context->is_ready()) {
+            m_probe->remaining--;
+            m_exploration.on_probe_request();
+            return DynamicSelection{m_probe->device, true, nullptr};
+        }
+        LOG_INFO_TAG("[adaptive] probe of %s stopped, its compiled model is gone", name.c_str());
+        m_faster_streak[name] = 0;
+        m_probe.reset();
+        return std::nullopt;
+    }
+    const auto validity = estimate_validity();
+    const auto probed = m_estimates.fresh(name, now, validity);
+    const auto home = m_estimates.fresh(m_probe->home, now, validity);
+    auto& streak = m_faster_streak[name];
+    bool changed = false;
+    const char* verdict = "no result";
+    if (probed && home) {
+        const bool faster = static_cast<double>(probed->latency.count()) * m_switch_policy.config().margin <=
+                            static_cast<double>(home->latency.count());
+        changed = faster || streak > 0;
+        streak = faster ? streak + 1 : 0;
+        verdict = faster ? "faster" : "not faster";
+    } else {
+        streak = 0;
+    }
+    m_exploration.on_probe_done(changed, now);
+    LOG_INFO_TAG("[adaptive] probe of %s done: %.2f ms against %.2f ms on home device %s, %s (in a row: %zu of %zu), "
+                 "next probe in %.1f s",
+                 name.c_str(),
+                 probed ? static_cast<double>(probed->latency.count()) / 1000.0 : -1.0,
+                 home ? static_cast<double>(home->latency.count()) / 1000.0 : -1.0,
+                 m_probe->home.c_str(),
+                 verdict,
+                 streak,
+                 m_switch_policy.config().confirmations,
+                 std::chrono::duration<double>(m_exploration.interval()).count());
+    m_probe.reset();
+    return std::nullopt;
+}
+
+bool AutoSchedule::can_probe(const DeviceName& device, Time now) {
+    const auto* context = find_device_context(device);
+    if ((context && context->is_ready()) || m_context->m_adaptive_goal.level == AdaptiveLevel::Full) {
+        return true;
+    }
+    // a compilation would stall the requests for far longer than the probe: ROUTE only loads a cached blob
+    auto& checked = m_reloadable[device];
+    if (!checked.first && now - checked.second >= std::chrono::seconds(1)) {
+        checked = {is_reloadable(device), now};
+    }
+    return checked.first;
+}
+
+AutoSchedule::DynamicSelection AutoSchedule::select_adaptive_device() {
+    const auto start_time = std::chrono::steady_clock::now();
+    const auto now = start_time;
+    if (auto probe = continue_probe(now)) {
+        return *probe;
+    }
+    DeviceName home;
+    Time home_since;
     {
         std::lock_guard<std::mutex> lock(m_gate_mutex);
-        input.current = m_gate_current_device;
-        input.current_since = m_current_since;
+        home = m_gate_current_device;
+        home_since = m_current_since;
     }
-    if (input.current.empty() || input.current == input.proposed) {
-        return proposed;
-    }
-    std::optional<DeviceInformation> current;
-    {
-        std::lock_guard<std::mutex> lock(m_context->m_fallback_mutex);
-        for (const auto& candidate : available_candidates()) {
-            if (candidate.device_name == input.current) {
-                current = candidate;
-                break;
-            }
+    // the reading of the home device is the load of this model, unless the device runs slower than at its best
+    const auto home_latency = home.empty() ? std::nullopt : m_instance_stats.latency(ModelInstanceKey(home));
+    const bool home_slow = m_home_slow.update(home_latency && is_slow(*home_latency), now);
+    if (home_slow != m_home_slow_logged) {
+        m_home_slow_logged = home_slow;
+        LOG_INFO_TAG("[adaptive] home device %s %s: recent %.2f ms, best %.2f ms",
+                     home.c_str(),
+                     home_slow ? "runs slower, its utilization is taken as the load of another application"
+                               : "runs as fast as before, its utilization is taken as its own load",
+                     home_latency ? static_cast<double>(home_latency->recent_mean.count()) / 1000.0 : -1.0,
+                     home_latency ? static_cast<double>(home_latency->floor.count()) / 1000.0 : -1.0);
+        if (home_slow) {
+            m_exploration.request(now, "home device slower");
         }
     }
-    input.current_available = current.has_value();
-    if (current) {
-        auto utilizations = m_plugin->get_device_utilizations({*current});
-        drop_own_utilization(utilizations);
-        const auto headroom = threshold_headroom(utilizations, m_context->m_selection_policy.utilization_thresholds);
-        input.current_over_threshold = headroom && *headroom <= 0.f;
+
+    DeviceInformation proposed;
+    CandidateConstraints constraints;
+    std::vector<DeviceInformation> devices;
+    std::optional<DeviceInformation> low_power_device;
+    bool forced = false;
+    {
+        std::lock_guard<std::mutex> lock(m_context->m_fallback_mutex);
+        low_power_device = m_context->m_low_power_device_unavailable ? std::nullopt : m_context->m_low_power_device;
+        OPENVINO_ASSERT(!m_context->m_device_priorities.empty() ||
+                            (low_power_device && m_plugin->get_low_power_mode().value_or(false)),
+                        get_log_tag(),
+                        ": no candidate device left to run the inference");
+        devices = m_context->m_device_priorities;
+        const auto available = available_candidates();
+        // read once: the thresholds are compared here only, select_device() gets the same readings
+        constraints = evaluate_constraints(names_of(devices),
+                                           names_of(available),
+                                           m_plugin->get_device_utilizations({devices.begin(), devices.end()}),
+                                           m_context->m_selection_policy.utilization_thresholds,
+                                           home,
+                                           home_slow);
+        auto policy = m_context->m_selection_policy;
+        policy.utilizations = constraints.readings;
+        proposed = m_plugin->select_device(available.empty() ? devices : available,
+                                           m_context->m_model_precision,
+                                           m_context->m_model_priority,
+                                           policy,
+                                           low_power_device);
+        forced = low_power_device && proposed.unique_name == low_power_device->unique_name &&
+                 m_plugin->get_low_power_mode().value_or(false);
     }
+
+    std::string allowed;
+    for (const auto& candidate : constraints.candidates) {
+        if (candidate.allowed()) {
+            allowed += allowed.empty() ? candidate.name : "," + candidate.name;
+        }
+    }
+    if (allowed != m_last_allowed) {
+        LOG_INFO_TAG("[adaptive] allowed devices: [%s], utilization/threshold: %s",
+                     allowed.c_str(),
+                     constraints.describe().c_str());
+        m_last_allowed = allowed;
+    }
+
+    const auto validity = estimate_validity();
+    SwitchInput input;
+    input.current = home;
+    input.proposed = proposed.device_name;
+    input.proposed_forced = forced;
+    input.now = now;
+    input.current_since = home_since;
+    const auto* home_state = constraints.find(home);
+    // the low power device in low power mode is no candidate, but it may serve
+    const bool home_is_forced = forced && proposed.device_name == home;
+    input.current_available = home_is_forced || (home_state && home_state->available);
+    input.current_over_threshold = !home_is_forced && home_state && home_state->over_threshold();
+    if (const auto estimate = m_estimates.fresh(home, now, validity)) {
+        input.current_estimate = estimate->latency;
+    }
+    bool before_home = true;
+    for (const auto& candidate : constraints.candidates) {
+        if (candidate.name == home) {
+            before_home = false;
+            continue;
+        }
+        // a load change makes the estimate of the device stale
+        const auto latest = m_estimates.latest(candidate.name);
+        if (latest && latest->utilization && candidate.utilization &&
+            std::abs(*candidate.utilization - *latest->utilization) > 20.f) {
+            LOG_INFO_TAG("[adaptive] utilization of %s changed from %.1f to %.1f, its estimate is measured again",
+                         candidate.name.c_str(),
+                         *latest->utilization,
+                         *candidate.utilization);
+            m_estimates.invalidate(candidate.name);
+        }
+        SwitchCandidate other;
+        other.name = candidate.name;
+        other.allowed = candidate.allowed();
+        const auto cooldown = m_cooldown_until.find(candidate.name);
+        other.cooling_down = cooldown != m_cooldown_until.end() && now < cooldown->second;
+        if (const auto estimate = m_estimates.fresh(candidate.name, now, validity)) {
+            other.estimate = estimate->latency;
+        }
+        other.faster_streak = m_faster_streak[candidate.name];
+        input.others.push_back(std::move(other));
+        if (before_home) {
+            input.current_rank++;
+        }
+    }
+
     const auto decision = m_switch_policy.decide(input);
-    if (decision.stay && current) {
-        LOG_DEBUG_TAG("[dynamic] keep device:%s instead of %s: %s",
-                      input.current.c_str(),
-                      input.proposed.c_str(),
-                      decision.reason);
-        m_decision_log.count_suppressed();
-        return *current;
+    const auto info_of = [&](const DeviceName& name) -> DeviceInformation {
+        if (name == proposed.device_name) {
+            return proposed;
+        }
+        for (const auto& device : devices) {
+            if (device.device_name == name) {
+                return device;
+            }
+        }
+        if (low_power_device && low_power_device->device_name == name) {
+            return *low_power_device;
+        }
+        return proposed;
+    };
+    DynamicSelection selection;
+    if (!decision.stay) {
+        selection.device = info_of(decision.target);
+        selection.reason = to_string(decision.reason);
+        if (decision.constrained()) {
+            m_cooldown_until[home] = now + m_switch_policy.config().cooldown;
+        }
+        LOG_INFO_TAG("[adaptive] switch %s -> %s: %s; proposed %s; utilization/threshold: %s; estimates: %s",
+                     home.empty() ? "none" : home.c_str(),
+                     selection.device.device_name.c_str(),
+                     selection.reason,
+                     proposed.device_name.c_str(),
+                     constraints.describe().c_str(),
+                     m_estimates.describe(names_of(devices), now).c_str());
+        m_faster_streak.clear();
+        m_home_slow.reset();
+        m_home_slow_logged = false;
+        m_exploration.restart(now);
+        m_last_stay_reason = SwitchReason::Unchanged;
+        return selection;
     }
-    return proposed;
+    selection.device = info_of(home);
+    if (proposed.device_name != home) {
+        m_decision_log.count_suppressed();
+        LOG_DEBUG_TAG("[adaptive] keep device:%s instead of %s: %s",
+                      home.c_str(),
+                      proposed.device_name.c_str(),
+                      to_string(decision.reason));
+    }
+    if (decision.reason != m_last_stay_reason &&
+        (decision.reason == SwitchReason::NothingElseAllowed || decision.reason == SwitchReason::NoFasterDevice)) {
+        LOG_INFO_TAG("[adaptive] keep %s, proposed %s: %s; utilization/threshold: %s; estimates: %s",
+                     home.c_str(),
+                     proposed.device_name.c_str(),
+                     to_string(decision.reason),
+                     constraints.describe().c_str(),
+                     m_estimates.describe(names_of(devices), now).c_str());
+    }
+    m_last_stay_reason = decision.reason;
+
+    ExplorationInput exploration;
+    exploration.now = now;
+    exploration.home_run = m_estimates.run_length(home);
+    exploration.inferences = m_decision_log.inferences();
+    for (const auto& other : input.others) {
+        if (!other.allowed || other.cooling_down || !can_probe(other.name, now)) {
+            continue;
+        }
+        ProbeCandidate candidate;
+        candidate.name = other.name;
+        const auto latest = m_estimates.latest(other.name);
+        candidate.unknown = !latest;
+        candidate.updated = latest ? latest->updated : Time{};
+        exploration.candidates.push_back(std::move(candidate));
+    }
+    if (const auto choice = m_exploration.next(exploration)) {
+        Probe probe;
+        probe.device = info_of(choice->device);
+        probe.remaining = m_exploration.config().probe_length - 1;
+        probe.home = home;
+        if (const auto* state = constraints.find(choice->device)) {
+            probe.utilization = state->utilization;
+        }
+        m_exploration.on_probe_request();
+        LOG_INFO_TAG("[adaptive] probe %s for %zu requests, home device %s, reason: %s; probe requests so far %zu of "
+                     "%zu inferences",
+                     choice->device.c_str(),
+                     m_exploration.config().probe_length,
+                     home.c_str(),
+                     choice->reason,
+                     m_exploration.probe_requests(),
+                     exploration.inferences);
+        m_probe = std::move(probe);
+        return DynamicSelection{m_probe->device, true, nullptr};
+    }
+    LOG_DEBUG_TAG("[adaptive] selected device:%s in %lf ms",
+                  selection.device.device_name.c_str(),
+                  std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start_time).count());
+    return selection;
 }
 
 bool AutoSchedule::ensure_device_ready(DeviceInformation& device) {
@@ -1044,7 +1304,6 @@ void AutoSchedule::release_execution_slot() {
 AutoSchedule::~AutoSchedule() {
     // its callbacks read the stats of this schedule
     m_telemetry_subscription.reset();
-    m_context->m_selection_policy.utilization_filter = nullptr;
     std::shared_ptr<ov::threading::IStreamsExecutor> dynamic_executor;
     {
         // serialize with schedule_dynamic_task()/release_execution_slot(), which read/snapshot
@@ -1059,7 +1318,13 @@ AutoSchedule::~AutoSchedule() {
         });
     }
     if (dynamic_executor) {
-        LOG_INFO_TAG("[dynamic] %s", m_decision_log.summary(m_instance_stats.snapshot()).c_str());
+        std::string adaptive;
+        if (m_context->m_adaptive_goal.level != AdaptiveLevel::Off) {
+            adaptive = "probes:" + std::to_string(m_exploration.probes()) +
+                       ", probe requests:" + std::to_string(m_exploration.probe_requests()) + ", estimates: " +
+                       m_estimates.describe(names_of(m_context->m_device_priorities), std::chrono::steady_clock::now());
+        }
+        LOG_INFO_TAG("[dynamic] %s", m_decision_log.summary(m_instance_stats.snapshot(), adaptive).c_str());
         LOG_INFO_TAG("[dynamic] %s", m_plugin->telemetry_summary().c_str());
         // do not clear the executor manager's "AutoDynamicSchedule" entry here: clear() works by name and would
         // also evict the executors of other alive AutoSchedule instances. get_idle_cpu_streams_executor() only

@@ -36,6 +36,30 @@ inline bool is_slow(const InstanceLatency& latency, double factor = 1.3, size_t 
            static_cast<double>(latency.recent_mean.count()) > factor * static_cast<double>(latency.floor.count());
 }
 
+// is_slow() that held for a while, so that a short disturbance, e.g. the first inference back on the device, is not
+// taken for the load of another application
+class SlowConfirmation {
+public:
+    explicit SlowConfirmation(std::chrono::milliseconds hold = std::chrono::milliseconds(250)) : m_hold(hold) {}
+    bool update(bool slow, Time now) {
+        if (!slow) {
+            m_since.reset();
+            return false;
+        }
+        if (!m_since) {
+            m_since = now;
+        }
+        return now - *m_since >= m_hold;
+    }
+    void reset() {
+        m_since.reset();
+    }
+
+private:
+    std::chrono::milliseconds m_hold;
+    std::optional<Time> m_since;
+};
+
 struct InstanceStatsSnapshot {
     std::map<ModelInstanceKey, InstanceLatency> instances;
     ModelInstanceKey active;

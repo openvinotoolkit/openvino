@@ -1781,7 +1781,36 @@ TEST_F(AutoDynamicDeviceSelectionTest, adaptive_level_keeps_a_device_over_its_th
     OV_ASSERT_NO_THROW(infer_request->infer());
 }
 
-TEST_F(AutoDynamicDeviceSelectionTest, utilization_filter_leaves_the_reading_of_the_device_that_serves_out) {
+TEST_F(AutoDynamicDeviceSelectionTest, full_adaptive_level_probes_another_candidate_with_real_requests) {
+    config.insert(ov::intel_auto::devices_utilization_threshold(std::map<std::string, unsigned>{{"GPU.0", 80}}));
+    config.insert({"AUTO_ADAPTIVE_LEVEL", "FULL"});
+    expect_selected_devices({"GPU.0"});
+    // GPU.0 is never left by the selection, the CPU is compiled for the probe only, once
+    EXPECT_CALL(*core,
+                compile_model(::testing::Matcher<const std::shared_ptr<const ov::Model>&>(_),
+                              ::testing::Matcher<const std::string&>(_),
+                              ::testing::Matcher<const ov::AnyMap&>(_)))
+        .Times(2);
+    std::shared_ptr<ov::ICompiledModel> compiled_model;
+    OV_ASSERT_NO_THROW(compiled_model = plugin->compile_model(model, config));
+    run_inferences(compiled_model, 40);
+}
+
+TEST_F(AutoDynamicDeviceSelectionTest, route_adaptive_level_does_not_compile_for_a_probe) {
+    config.insert(ov::intel_auto::devices_utilization_threshold(std::map<std::string, unsigned>{{"GPU.0", 80}}));
+    config.insert({"AUTO_ADAPTIVE_LEVEL", "ROUTE"});
+    expect_selected_devices({"GPU.0"});
+    EXPECT_CALL(*core,
+                compile_model(::testing::Matcher<const std::shared_ptr<const ov::Model>&>(_),
+                              ::testing::Matcher<const std::string&>(_),
+                              ::testing::Matcher<const ov::AnyMap&>(_)))
+        .Times(1);
+    std::shared_ptr<ov::ICompiledModel> compiled_model;
+    OV_ASSERT_NO_THROW(compiled_model = plugin->compile_model(model, config));
+    run_inferences(compiled_model, 40);
+}
+
+TEST_F(AutoDynamicDeviceSelectionTest, utilizations_read_by_the_caller_replace_a_new_reading) {
     ON_CALL(*plugin, get_device_utilizations).WillByDefault([](const std::list<DeviceInformation>& devices) {
         std::unordered_map<std::string, float> result;
         for (const auto& device : devices) {
@@ -1799,9 +1828,8 @@ TEST_F(AutoDynamicDeviceSelectionTest, utilization_filter_leaves_the_reading_of_
     OV_ASSERT_NO_THROW(result = plugin->Plugin::select_device(devices, "FP32", 2, policy, {}));
     // GPU.0 is over its threshold
     EXPECT_EQ(result.device_name, "CPU");
-    policy.utilization_filter = [](std::unordered_map<std::string, float>& readings) {
-        readings.erase("GPU.0");
-    };
+    // the reading of GPU.0 was left out by the caller
+    policy.utilizations = std::unordered_map<std::string, float>{};
     OV_ASSERT_NO_THROW(result = plugin->Plugin::select_device(devices, "FP32", 2, policy, {}));
     EXPECT_EQ(result.device_name, "GPU.0");
 }

@@ -4,6 +4,8 @@
 
 #include <gtest/gtest.h>
 
+#include "adaptive/device_estimates.hpp"
+#include "adaptive/exploration_policy.hpp"
 #include "adaptive/headroom.hpp"
 #include "adaptive/instance_stats.hpp"
 #include "adaptive/period_estimator.hpp"
@@ -245,34 +247,131 @@ TEST(RefreshPolicyTest, withoutInferenceStatsTheDataIsKeptFresh) {
     EXPECT_EQ(policy.decide(input, state, at(milliseconds(1010))).mode, RefreshDecision::Mode::Fresh);
 }
 
+namespace {
+SwitchInput switch_input(const char* current, const char* proposed, milliseconds served) {
+    SwitchInput input;
+    input.current = current;
+    input.proposed = proposed;
+    input.now = at(milliseconds(10000));
+    input.current_since = at(milliseconds(10000) - served);
+    return input;
+}
+
+SwitchCandidate other(const char* name, std::optional<microseconds> estimate = {}, size_t faster_streak = 0) {
+    SwitchCandidate candidate;
+    candidate.name = name;
+    candidate.estimate = estimate;
+    candidate.faster_streak = faster_streak;
+    return candidate;
+}
+}  // namespace
+
 TEST(SwitchPolicyTest, staysOnTheSameDeviceAndWithinTheDwellTime) {
     SwitchPolicy policy;
-    SwitchInput input;
-    input.current = "NPU.4000";
-    input.proposed = "NPU.4000";
-    input.now = at(milliseconds(5000));
-    input.current_since = at(milliseconds(0));
+    auto input = switch_input("NPU.4000", "NPU.4000", milliseconds(5000));
+    input.others = {other("GPU.0")};
+    EXPECT_EQ(policy.decide(input).reason, SwitchReason::Unchanged);
+    input = switch_input("NPU.4000", "GPU.0", milliseconds(500));
+    input.others = {other("GPU.0", microseconds(100), 5)};
+    input.current_estimate = microseconds(1000);
+    const auto decision = policy.decide(input);
+    EXPECT_TRUE(decision.stay);
+    EXPECT_EQ(decision.reason, SwitchReason::Dwell);
+}
+
+TEST(SwitchPolicyTest, aProposalAloneDoesNotMoveTheHomeDevice) {
+    SwitchPolicy policy;
+    auto input = switch_input("NPU.4000", "GPU.0", milliseconds(5000));
+    input.others = {other("GPU.0")};
+    const auto decision = policy.decide(input);
+    EXPECT_TRUE(decision.stay);
+    EXPECT_EQ(decision.reason, SwitchReason::NoFasterDevice);
+}
+
+TEST(SwitchPolicyTest, aConstraintLeavesAtOnceForTheFastestAllowedDevice) {
+    SwitchPolicy policy;
+    auto input = switch_input("NPU.4000", "GPU.0", milliseconds(10));
+    input.current_over_threshold = true;
+    input.others = {other("GPU.0", microseconds(3000)), other("GPU.1", microseconds(2000)), other("CPU")};
+    auto decision = policy.decide(input);
+    EXPECT_FALSE(decision.stay);
+    EXPECT_TRUE(decision.constrained());
+    EXPECT_EQ(decision.target, "GPU.1");
+    EXPECT_EQ(decision.reason, SwitchReason::OverThreshold);
+    // without estimates the proposal is taken
+    input.others = {other("CPU"), other("GPU.0")};
+    EXPECT_EQ(policy.decide(input).target, "GPU.0");
+    input.current_over_threshold = false;
+    input.current_available = false;
+    decision = policy.decide(input);
+    EXPECT_EQ(decision.target, "GPU.0");
+    EXPECT_EQ(decision.reason, SwitchReason::Unavailable);
+}
+
+TEST(SwitchPolicyTest, overItsThresholdTheHomeDeviceStaysWhenNoOtherIsAllowed) {
+    SwitchPolicy policy;
+    auto input = switch_input("NPU.4000", "GPU.0", milliseconds(5000));
+    input.current_over_threshold = true;
+    input.others = {other("GPU.0", microseconds(100))};
+    input.others[0].allowed = false;
+    auto decision = policy.decide(input);
+    EXPECT_TRUE(decision.stay);
+    EXPECT_EQ(decision.reason, SwitchReason::NothingElseAllowed);
+    // a device that was just left is not taken back
+    input.others[0].allowed = true;
+    input.others[0].cooling_down = true;
     EXPECT_TRUE(policy.decide(input).stay);
-    input.proposed = "GPU.0";
-    input.current_since = at(milliseconds(4500));
+    // but an unavailable home device is left anyway
+    input.current_available = false;
+    EXPECT_EQ(policy.decide(input).target, "GPU.0");
+}
+
+TEST(SwitchPolicyTest, aFasterDeviceIsTakenOnlyOnceConfirmed) {
+    SwitchPolicy policy;
+    auto input = switch_input("GPU.0", "GPU.0", milliseconds(5000));
+    input.current_estimate = microseconds(35000);
+    input.others = {other("NPU.4000", microseconds(23000), 1)};
+    EXPECT_TRUE(policy.decide(input).stay);
+    input.others[0].faster_streak = 2;
+    auto decision = policy.decide(input);
+    EXPECT_FALSE(decision.stay);
+    EXPECT_FALSE(decision.constrained());
+    EXPECT_EQ(decision.target, "NPU.4000");
+    EXPECT_EQ(decision.reason, SwitchReason::Faster);
+    // less than the margin faster is not enough
+    input.others[0].estimate = microseconds(30000);
+    EXPECT_TRUE(policy.decide(input).stay);
+    // a cooling down device is not taken
+    input.others[0].estimate = microseconds(23000);
+    input.others[0].cooling_down = true;
     EXPECT_TRUE(policy.decide(input).stay);
 }
 
-TEST(SwitchPolicyTest, leavesAfterTheDwellTimeOrWhenItHasTo) {
+TEST(SwitchPolicyTest, aPreferredDeviceAboutAsFastIsTakenBack) {
     SwitchPolicy policy;
-    SwitchInput input;
-    input.current = "NPU.4000";
-    input.proposed = "GPU.0";
-    input.now = at(milliseconds(5000));
-    input.current_since = at(milliseconds(3500));
-    EXPECT_FALSE(policy.decide(input).stay);
-    input.current_since = at(milliseconds(4900));
+    auto input = switch_input("GPU.0", "NPU.4000", milliseconds(5000));
+    input.current_estimate = microseconds(1000);
+    input.others = {other("NPU.4000", microseconds(1200))};
+    input.current_rank = 1;
+    auto decision = policy.decide(input);
+    EXPECT_EQ(decision.target, "NPU.4000");
+    EXPECT_EQ(decision.reason, SwitchReason::PreferredAsFast);
+    // clearly slower: the home device keeps serving
+    input.others[0].estimate = microseconds(1250);
     EXPECT_TRUE(policy.decide(input).stay);
-    input.current_over_threshold = true;
-    EXPECT_FALSE(policy.decide(input).stay);
-    input.current_over_threshold = false;
-    input.current_available = false;
-    EXPECT_FALSE(policy.decide(input).stay);
+    // a device after the home device in the priority order is not preferred
+    input.others[0].estimate = microseconds(1100);
+    input.current_rank = 0;
+    EXPECT_TRUE(policy.decide(input).stay);
+}
+
+TEST(SwitchPolicyTest, theLowPowerDeviceInLowPowerModeIsFollowed) {
+    SwitchPolicy policy;
+    auto input = switch_input("GPU.0", "NPU.4000", milliseconds(5000));
+    input.proposed_forced = true;
+    const auto decision = policy.decide(input);
+    EXPECT_EQ(decision.target, "NPU.4000");
+    EXPECT_EQ(decision.reason, SwitchReason::LowPower);
 }
 
 TEST(SwitchPolicyTest, aFirstSelectionIsNotHeld) {
@@ -280,7 +379,141 @@ TEST(SwitchPolicyTest, aFirstSelectionIsNotHeld) {
     SwitchInput input;
     input.proposed = "NPU.4000";
     input.now = at(milliseconds(5000));
-    EXPECT_TRUE(policy.decide(input).stay);
+    const auto decision = policy.decide(input);
+    EXPECT_FALSE(decision.stay);
+    EXPECT_EQ(decision.target, "NPU.4000");
+}
+
+TEST(CandidateConstraintsTest, theOwnReadingOfTheHomeDeviceIsLeftOutUnlessItIsSlow) {
+    const std::unordered_map<std::string, unsigned> thresholds{{"GPU", 80}, {"NPU", 80}};
+    const Utilizations readings{{"GPU.0", 95.f}, {"NPU.4000", 90.f}};
+    auto constraints = evaluate_constraints({"NPU.4000", "GPU.0", "CPU"},
+                                            {"NPU.4000", "GPU.0"},
+                                            readings,
+                                            thresholds,
+                                            "NPU.4000",
+                                            false);
+    EXPECT_TRUE(constraints.find("NPU.4000")->allowed());
+    EXPECT_TRUE(constraints.find("NPU.4000")->own_reading_dropped);
+    EXPECT_EQ(constraints.readings.count("NPU.4000"), 0u);
+    EXPECT_FALSE(constraints.find("GPU.0")->allowed());
+    EXPECT_FALSE(constraints.find("CPU")->allowed());
+    EXPECT_EQ(constraints.describe(), "NPU.4000 own load/80, GPU.0 95.0/80 over, CPU unavailable");
+    constraints =
+        evaluate_constraints({"NPU.4000", "GPU.0"}, {"NPU.4000", "GPU.0"}, readings, thresholds, "NPU.4000", true);
+    EXPECT_FALSE(constraints.find("NPU.4000")->allowed());
+    EXPECT_EQ(constraints.readings.count("NPU.4000"), 1u);
+}
+
+TEST(SlowConfirmationTest, aSlowHomeDeviceIsConfirmedOnlyAfterItHeld) {
+    SlowConfirmation confirmation(milliseconds(250));
+    EXPECT_FALSE(confirmation.update(true, at(milliseconds(0))));
+    EXPECT_FALSE(confirmation.update(true, at(milliseconds(200))));
+    EXPECT_TRUE(confirmation.update(true, at(milliseconds(260))));
+    EXPECT_FALSE(confirmation.update(false, at(milliseconds(300))));
+    EXPECT_FALSE(confirmation.update(true, at(milliseconds(400))));
+}
+
+TEST(DeviceEstimatesTest, theFirstSampleOnADeviceIsColdAndStartsItOver) {
+    DeviceEstimates estimates(5, 3);
+    const auto validity = milliseconds(5000);
+    estimates.record("GPU.0", microseconds(8000), at(milliseconds(0)), std::nullopt);
+    for (int i = 1; i <= 3; i++) {
+        estimates.record("GPU.0", microseconds(1000 + i), at(milliseconds(i)), std::nullopt);
+    }
+    auto estimate = estimates.fresh("GPU.0", at(milliseconds(10)), validity);
+    ASSERT_TRUE(estimate.has_value());
+    EXPECT_EQ(estimate->latency, microseconds(1002));
+    EXPECT_EQ(estimates.run_length("GPU.0"), 3u);
+    // a probe on another device, the samples of GPU.0 are kept until it serves again
+    estimates.record("NPU.4000", microseconds(9000), at(milliseconds(20)), 10.f);
+    for (int i = 0; i < 3; i++) {
+        estimates.record("NPU.4000", microseconds(1500), at(milliseconds(21 + i)), 10.f);
+    }
+    EXPECT_EQ(estimates.fresh("NPU.4000", at(milliseconds(30)), validity)->latency, microseconds(1500));
+    EXPECT_EQ(estimates.latest("NPU.4000")->utilization, 10.f);
+    EXPECT_TRUE(estimates.fresh("GPU.0", at(milliseconds(30)), validity).has_value());
+    EXPECT_EQ(estimates.run_length("GPU.0"), 0u);
+    estimates.record("GPU.0", microseconds(9000), at(milliseconds(40)), std::nullopt);
+    EXPECT_FALSE(estimates.fresh("GPU.0", at(milliseconds(40)), validity).has_value());
+    // too old, then invalidated
+    EXPECT_FALSE(estimates.fresh("NPU.4000", at(milliseconds(6000)), validity).has_value());
+    estimates.invalidate("NPU.4000");
+    EXPECT_FALSE(estimates.latest("NPU.4000").has_value());
+    EXPECT_EQ(estimates.describe({"NPU.4000", "CPU"}, at(milliseconds(50))), "NPU.4000 invalidated, CPU -");
+}
+
+namespace {
+ExplorationInput exploration_input(milliseconds now, size_t home_run, size_t inferences) {
+    ExplorationInput input;
+    input.now = at(now);
+    input.home_run = home_run;
+    input.inferences = inferences;
+    return input;
+}
+}  // namespace
+
+TEST(ExplorationPolicyTest, anUnknownDeviceIsProbedOnceTheHomeDeviceIsStable) {
+    ExplorationPolicy policy;
+    auto input = exploration_input(milliseconds(0), 15, 20);
+    input.candidates = {{"NPU.4000", true, {}}};
+    EXPECT_FALSE(policy.next(input).has_value());
+    input.home_run = 16;
+    const auto choice = policy.next(input);
+    ASSERT_TRUE(choice.has_value());
+    EXPECT_EQ(choice->device, "NPU.4000");
+    EXPECT_STREQ(choice->reason, "no estimate");
+}
+
+TEST(ExplorationPolicyTest, probesStayWithinTheirBudget) {
+    ExplorationPolicy policy;
+    auto input = exploration_input(milliseconds(0), 16, 20);
+    input.candidates = {{"NPU.4000", true, {}}};
+    ASSERT_TRUE(policy.next(input).has_value());
+    for (int i = 0; i < 4; i++) {
+        policy.on_probe_request();
+    }
+    // 4 probe requests need 200 inferences
+    input.inferences = 199;
+    EXPECT_FALSE(policy.next(input).has_value());
+    input.inferences = 200;
+    EXPECT_TRUE(policy.next(input).has_value());
+}
+
+TEST(ExplorationPolicyTest, theIntervalDoublesWhileNothingChanges) {
+    ExplorationPolicy policy;
+    auto input = exploration_input(milliseconds(0), 16, 100000);
+    input.candidates = {{"NPU.4000", false, at(milliseconds(0))}};
+    // the first known estimate is looked at again after one interval
+    EXPECT_FALSE(policy.next(input).has_value());
+    input.now = at(milliseconds(2000));
+    ASSERT_TRUE(policy.next(input).has_value());
+    policy.on_probe_done(false, at(milliseconds(2000)));
+    EXPECT_EQ(policy.interval(), milliseconds(4000));
+    input.now = at(milliseconds(5000));
+    EXPECT_FALSE(policy.next(input).has_value());
+    input.now = at(milliseconds(6000));
+    ASSERT_TRUE(policy.next(input).has_value());
+    policy.on_probe_done(true, at(milliseconds(6000)));
+    EXPECT_EQ(policy.interval(), milliseconds(2000));
+    for (int i = 0; i < 10; i++) {
+        policy.on_probe_done(false, at(milliseconds(6000)));
+    }
+    EXPECT_EQ(policy.interval(), milliseconds(30000));
+}
+
+TEST(ExplorationPolicyTest, anEventBringsTheProbeForward) {
+    ExplorationPolicy policy;
+    auto input = exploration_input(milliseconds(0), 16, 100000);
+    input.candidates = {{"GPU.0", false, at(milliseconds(0))}, {"NPU.4000", false, at(milliseconds(-100))}};
+    EXPECT_FALSE(policy.next(input).has_value());
+    policy.request(at(milliseconds(100)), "home device slower");
+    input.now = at(milliseconds(100));
+    const auto choice = policy.next(input);
+    ASSERT_TRUE(choice.has_value());
+    // the oldest estimate first
+    EXPECT_EQ(choice->device, "NPU.4000");
+    EXPECT_STREQ(choice->reason, "home device slower");
 }
 
 TEST(HeadroomTest, usesTheExactNameBeforeTheBaseName) {

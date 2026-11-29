@@ -5,6 +5,8 @@
 #pragma once
 
 #include <atomic>
+#include <map>
+#include <mutex>
 #include <string>
 
 #include "instance_stats.hpp"
@@ -21,8 +23,13 @@ public:
     void count_inference() {
         m_inferences++;
     }
-    void count_switch() {
+    // the reason is counted for the summary when given
+    void count_switch(const char* reason = nullptr) {
         m_switches++;
+        if (reason) {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_switch_reasons[reason]++;
+        }
     }
     // a switch the switch policy kept from happening
     void count_suppressed() {
@@ -37,10 +44,12 @@ public:
     size_t suppressed() const {
         return m_suppressed.load();
     }
-    // one line per instance after the totals
-    std::string summary(const InstanceStatsSnapshot& stats) const;
+    // one line per instance after the totals, then the adaptive details if any
+    std::string summary(const InstanceStatsSnapshot& stats, const std::string& adaptive = {}) const;
 
 private:
+    mutable std::mutex m_mutex;
+    std::map<std::string, size_t> m_switch_reasons;
     std::atomic<size_t> m_inferences = {0};
     std::atomic<size_t> m_switches = {0};
     std::atomic<size_t> m_suppressed = {0};
