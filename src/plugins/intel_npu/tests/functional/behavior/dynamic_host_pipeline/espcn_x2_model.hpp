@@ -117,10 +117,10 @@ struct DynamicModelConfig {
 
 inline const std::map<std::string, DynamicModelConfig>& espcnModelConfigs() {
     static const std::map<std::string, DynamicModelConfig> configs = {
-        {"ESPCN_x2_DynHW_H960xW960", {ov::Dimension(1), ov::Dimension(10, 960), ov::Dimension(10, 960), true}},
-        {"ESPCN_x2_DynNHW_H960xW960", {ov::Dimension(1, 10), ov::Dimension(1, 960), ov::Dimension(10, 960), true}},
-        {"ESPCN_x2_DynNHW_H960xW960_NCHW", {ov::Dimension(1, 10), ov::Dimension(10, 960), ov::Dimension(10, 960), false}},
-        {"ESPCN_x2_DynN_H960xW960_NCHW", {ov::Dimension(1, 10), ov::Dimension(960), ov::Dimension(960), false}},
+        {"ESPCN_x2_DynHW_H544xW720", {ov::Dimension(1), ov::Dimension(10, 544), ov::Dimension(10, 720), true}},
+        {"ESPCN_x2_DynNHW_H544xW720", {ov::Dimension(1, 10), ov::Dimension(1, 544), ov::Dimension(10, 720), true}},
+        {"ESPCN_x2_DynNHW_H544xW720_NCHW", {ov::Dimension(1, 10), ov::Dimension(10, 544), ov::Dimension(10, 720), false}},
+        {"ESPCN_x2_DynN_H544xW720_NCHW", {ov::Dimension(1, 10), ov::Dimension(544), ov::Dimension(720), false}},
     };
     return configs;
 }

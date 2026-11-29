@@ -1546,8 +1546,8 @@ const std::vector<ov::AnyMap> configs = {
 };
 
 const std::vector<std::string> modelNames = {
-    "ESPCN_x2_DynHW_H960xW960",
-    "ESPCN_x2_DynNHW_H960xW960",
+    "ESPCN_x2_DynHW_H544xW720",
+    "ESPCN_x2_DynNHW_H544xW720",
 };
 
 INSTANTIATE_TEST_SUITE_P(smoke_BehaviorTests,
@@ -1564,8 +1564,8 @@ const std::vector<ov::AnyMap> defaultHostCompileconfigs = {
     },
 };
 
-const std::vector<std::string> defaultHCModelNames = {"ESPCN_x2_DynN_H960xW960_NCHW",
-                                                      "ESPCN_x2_DynNHW_H960xW960_NCHW"};
+const std::vector<std::string> defaultHCModelNames = {"ESPCN_x2_DynN_H544xW720_NCHW",
+                                                      "ESPCN_x2_DynNHW_H544xW720_NCHW"};
 INSTANTIATE_TEST_SUITE_P(smoke_BehaviorTests,
                          InferWithDefaultHostCompileTests,
                          ::testing::Combine(::testing::ValuesIn(devices),
