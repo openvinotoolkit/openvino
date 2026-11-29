@@ -599,10 +599,8 @@ bool AdaptToGenAI::run_on_model(const std::shared_ptr<ov::Model>& model) {
     // Cached tokens precede the current chunk in attention_mask.
     auto past_len = make_shared<v1::Subtract>(kv_len, query_len);
     auto one_1 = v0::Constant::create(ov::element::i64, {1}, {1});
-    auto squeeze_axis_0 = v0::Constant::create(ov::element::i64, {1}, {0});
     auto axis_1 = v0::Constant::create(ov::element::i64, {}, {1});
     auto one_i32 = v0::Constant::create(ov::element::i32, {}, {1});
-    auto zero_i32 = v0::Constant::create(ov::element::i32, {}, {0});
     auto zero_f = v0::Constant::create(ov::element::f32, {}, {0.f});
     auto neg_f = v0::Constant::create(ov::element::f32, {}, {NEG_INF});
     const auto query_shape = make_shared<v0::Concat>(ov::OutputVector{batch_len, query_len, one_1}, 0);
@@ -772,7 +770,6 @@ bool AdaptToGenAI::run_on_model(const std::shared_ptr<ov::Model>& model) {
             }
         }
     }
-
 
     // ---- logits: rank-4 [.., .., .., vocab] -> [b, seq, vocab] ----
     // Keep the input's batch dimension, including when beam search expands it.
