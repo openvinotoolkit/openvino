@@ -461,7 +461,9 @@ TEST(unified_inplace_uia0a_i, T_UIA0a_1_ocl_v2_update_stages_flags_sticky_until_
     impl._stages[1]->kd.need_dispatch_data_update = false;
 
     // Round 1: same shape, no flags set on inst; update_stages_flags must NOT wipe out stage 0's unconsumed flags!
+    // UIA-1a: reset_flags() keeps ARG_UPDATE_REQUIRED (persistent until execute() consumes it); the instance execution of round 0 is what consumed it.
     inst->reset_flags();
+    inst->unset_flag(ExecutionFlags::ARG_UPDATE_REQUIRED);
     impl.update_stages_flags(*inst);
     EXPECT_TRUE(impl._stages[0]->kd.need_args_update) << "Stage 0 lost pending need_args_update before executing!";
     EXPECT_TRUE(impl._stages[0]->kd.need_dispatch_data_update) << "Stage 0 lost pending need_dispatch_data_update before executing!";

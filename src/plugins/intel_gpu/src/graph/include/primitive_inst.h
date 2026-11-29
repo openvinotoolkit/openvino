@@ -15,6 +15,7 @@
 #include "openvino/core/partial_shape.hpp"
 #include "program_node.h"
 #include "primitive_type.h"
+#include "inplace_contract.h"
 #include "kernel_dump_info.hpp"
 #include "intel_gpu/graph/serialization/binary_buffer.hpp"
 #include "intel_gpu/graph/serialization/helpers.hpp"
@@ -280,12 +281,24 @@ public:
     primitive_type_id type() const { return _type; }
     const primitive_id& id() const { return _id; }
     const primitive_id& org_id() const { return _org_id; }
-    bool can_be_optimized() const { return _can_be_optimized; }
+    // UIA-1a: the instance level "optimized out" state is the per-round exec mode ({run_kernel, noop_skip} only; conditional_skip collapses to noop_skip,
+    // exactly like the bool this replaces). set_can_be_optimized() is its only writer. kernel_impl_params::_can_be_optimized is a one-way derived copy
+    // (noop_skip || _kv_inplace_this_round) that only sync_impl_params_cbo() writes at runtime. Neither value is ever reset at round or exception
+    // boundaries: the getter stays bit-identical to the bool of HEAD at every read point.
+    bool can_be_optimized() const { return _round_exec_mode == exec_mode::noop_skip; }
     void set_can_be_optimized(bool optimized) {
-        // TODO: consolidate to _impl_param in the future
-        _impl_params->_can_be_optimized = optimized;
-         this->_can_be_optimized = optimized;
+        // kv_cache keeps its runtime in-place state in _kv_inplace_this_round (it must stay run_kernel while the kernel's concat stage is skipped)
+#ifndef NDEBUG
+        OPENVINO_ASSERT(!_is_kv_cache_inst, "[GPU] UIA-1a: set_can_be_optimized() must not be called on kv_cache ", _id, ", use the kv in-place state");
+#endif
+        _round_exec_mode = optimized ? exec_mode::noop_skip : exec_mode::run_kernel;
+        sync_impl_params_cbo();
     }
+    void sync_impl_params_cbo() {
+        _impl_params->_can_be_optimized = (_round_exec_mode == exec_mode::noop_skip) || _kv_inplace_this_round;
+    }
+    exec_mode get_round_exec_mode() const { return _round_exec_mode; }
+    bool is_kv_inplace_this_round() const { return _kv_inplace_this_round; }
     std::shared_ptr<const primitive> desc() const { return _impl_params->desc; }
     program_node const& get_node() const {
         OPENVINO_ASSERT(_node != nullptr, "_node should not be nullptr for build_deps.");
@@ -361,6 +374,10 @@ public:
     void unset_flag(size_t flag);
     bool get_flag(size_t flag) const;
     void reset_flags();
+    void reset_round_entry_state();
+    void reset_after_exception();
+    // Test hook (process wide, one shot): the next prepare_primitive() of the node with this id throws. Disarmed by passing an empty id.
+    static void arm_prepare_fault_for_test(const primitive_id& id);
     // Defers output memory invalidation until prepare_primitive(), after runtime shapes are known.
     void request_output_reallocation() { _output_reallocation_requested = true; }
 
@@ -534,7 +551,9 @@ protected:
     size_t _outputs_memory_count = 0;
     size_t _fused_mem_count = 0;
     size_t _fused_mem_offset = 0;
-    bool _can_be_optimized = false;
+    exec_mode _round_exec_mode = exec_mode::run_kernel;
+    bool _kv_inplace_this_round = false;
+    bool _is_kv_cache_inst = false;
     bool _can_share_buffer = true;
     bool _is_constant = false;
     bool _needs_completion_event = false;

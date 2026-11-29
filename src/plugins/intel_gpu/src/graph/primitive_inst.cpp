@@ -3,6 +3,7 @@
 //
 
 #include "primitive_inst.h"
+#include <atomic>
 
 #include <algorithm>
 #include <memory>
@@ -1763,7 +1764,8 @@ void primitive_inst::realloc_outputs(bool prev_execution_skipped) {
                                        << "'s memory with allocated kv cache output: " << present_layout.to_short_string() << " is_set  = " << variable.is_set()
                                        << std::endl;
                 variable.set_memory(_outputs[0], present_layout);
-                _impl_params->_can_be_optimized = true;
+                _kv_inplace_this_round = true;
+                sync_impl_params_cbo();
                 // No need to copy, still it can be optimized
                 GPU_DEBUG_TRACE_DETAIL << id() << ": Set can_be_optimized = true " << std::endl;
             } else {
@@ -2178,7 +2180,8 @@ void primitive_inst::do_runtime_in_place_kv_cache() {
     }
 
     auto& kv_inst = downcast<kv_cache_inst>(*this);
-    _impl_params->_can_be_optimized = false;
+    _kv_inplace_this_round = false;
+    sync_impl_params_cbo();
 
     if (_impl_params->get_input_layout(0).count() == 0) {
         return;
@@ -2192,7 +2195,8 @@ void primitive_inst::do_runtime_in_place_kv_cache() {
     const auto beam_size = static_cast<size_t>(present_layout.get_shape()[gather_axis]);
     if (prev_batch_size != beam_size) {
         // If the previous batch size is not same as beam size, need explicit concat
-        _impl_params->_can_be_optimized = false;
+        _kv_inplace_this_round = false;
+        sync_impl_params_cbo();
         return;
     }
 
@@ -2244,7 +2248,8 @@ void primitive_inst::do_runtime_in_place_kv_cache() {
                                << " is_set  = " << variable.is_set() << std::endl;
         if (past_layout.data_padding._upper_size[sequence_axis] > 0 && variable.is_set()) {
             kv_cache_inst::update_pad(past_layout, max_pad, sequence_axis);
-            _impl_params->_can_be_optimized = true;
+            _kv_inplace_this_round = true;
+            sync_impl_params_cbo();
 
             if (desc->compressed) {
                 auto& past_scale_layout = _impl_params->input_layouts[3];
@@ -2259,7 +2264,7 @@ void primitive_inst::do_runtime_in_place_kv_cache() {
             GPU_DEBUG_TRACE_DETAIL << "[do_runtime_in_place_kv_cache] " << id() << " Updated past layout's pad : " << past_layout.to_string() << std::endl;
         }
     }
-    GPU_DEBUG_TRACE_DETAIL << "[do runtime kv_cache opt] " << id() << " can be optimized: " << _impl_params->_can_be_optimized << std::endl;
+    GPU_DEBUG_TRACE_DETAIL << "[do runtime kv_cache opt] " << id() << " can be optimized: " << _kv_inplace_this_round << std::endl;
 }
 
 void primitive_inst::do_runtime_skip_gather() {
@@ -2495,13 +2500,15 @@ void primitive_inst::do_runtime_in_place_concat() {
         preds_layouts.push_back(pred.first->_impl_params->get_output_layout());
     }
 
-    if (!concat_inst->get_flag(ExecutionFlags::SHAPE_CHANGED)) {
-        return;
+    // UIA-1a (P1BD-O1): no early return for an unchanged concat output shape: predecessor lengths may change in opposite directions with the total
+    // unchanged, so the slot paddings must be recomputed every round.
+    // Reset the allocation flag only when the output shape has changed or the holder has no memory (it is re-acquired this round), to allow buffer
+    // reallocation by predecessors or by the concat primitive itself if in-place optimization is not possible. _allocation_done_by_other is
+    // cross-round state ("the holder was allocated by a predecessor"), read when the next round decides the predecessors' fill and the concat's realloc
+    // (UIA-1 review N-17): resetting it in rounds of an unchanged shape would make every predecessor fill (zero) the shared holder.
+    if (concat_inst->get_flag(ExecutionFlags::SHAPE_CHANGED) || concat_inst->_outputs.empty() || !concat_inst->_outputs[0]) {
+        concat_inst->_allocation_done_by_other = false;
     }
-
-    // Reset the allocation flag when the output shape has changed, to allow buffer reallocation
-    // by predecessors or by the concat primitive itself if in-place optimization is not possible
-    concat_inst->_allocation_done_by_other = false;
 
     if (!concat_in_place_optimization::match(concat_inst->get_node(), *concat_inst->_impl_params, pred_params, true)) {
         concat_inst->set_can_be_optimized(false);
@@ -2855,13 +2862,44 @@ bool primitive_inst::get_flag(size_t flag) const {
 }
 
 void primitive_inst::reset_flags() {
+    // UIA-1a (I-U11): ARG_UPDATE_REQUIRED is persistent, it is only cleared by execute() after the kernel actually ran (and the node is not optimized out)
+    const bool keep_arg_update = _impl_params->flags.test(ExecutionFlags::ARG_UPDATE_REQUIRED);
     _impl_params->flags.reset();
+    if (keep_arg_update) {
+        _impl_params->flags.set(ExecutionFlags::ARG_UPDATE_REQUIRED);
+    }
     _enqueued_this_round = false;
+}
+
+void primitive_inst::reset_round_entry_state() {
+    // Only the per-round markers. Everything else is deliberately NOT touched: flags (construction time IMPL/SHAPE/MEMORY_CHANGED and the state
+    // initializer SKIP must survive until consumed), _round_exec_mode, _kv_inplace_this_round and _allocation_done_by_other (cross-round state).
+    _enqueued_this_round = false;
+    _update_shape_done_by_other = false;
+}
+
+void primitive_inst::reset_after_exception() {
+    // Exception path: same effect as the end-of-round reset_flags() plus the shape-update marker. Nothing else is restored (UIA-1 review N-18).
+    reset_flags();
+    _update_shape_done_by_other = false;
+}
+
+namespace {
+std::atomic<size_t> g_prepare_fault_id_hash{0};
+}  // namespace
+
+void primitive_inst::arm_prepare_fault_for_test(const primitive_id& id) {
+    g_prepare_fault_id_hash.store(id.empty() ? 0 : std::hash<std::string>{}(id));
 }
 
 void primitive_inst::prepare_primitive() {
     OV_ITT_SCOPED_TASK(ov::intel_gpu::itt::domains::intel_gpu_plugin, openvino::itt::handle(id() + "::prepare"));
     const auto& primitive_id = id();
+    if (auto armed = g_prepare_fault_id_hash.load(std::memory_order_relaxed)) {
+        if (armed == std::hash<std::string>{}(primitive_id) && g_prepare_fault_id_hash.compare_exchange_strong(armed, 0)) {
+            OPENVINO_THROW("[GPU] injected prepare fault of ", primitive_id);
+        }
+    }
     if (!_has_valid_input) {
         // For unfused network with dynamic_quantization, we may have empty/unused input
         GPU_DEBUG_TRACE_DETAIL << primitive_id << " does not have valid input. do nothing" << std::endl;
@@ -3091,7 +3129,7 @@ void primitive_inst::prepare_primitive() {
     bool need_args_update = get_flag(ExecutionFlags::IMPL_CHANGED) || get_flag(ExecutionFlags::MEMORY_CHANGED);
 
     // Output buffer may be changed under the following conditions, so we need to set args to kernel on each iteration
-    if ((is_dynamic() && need_args_update) || has_mutable_input() || is_output() || has_dynamic_dependencies_insts(this) || _use_shared_kernels) {
+    if (get_flag(ExecutionFlags::ARG_UPDATE_REQUIRED) || (is_dynamic() && need_args_update) || has_mutable_input() || is_output() || has_dynamic_dependencies_insts(this) || _use_shared_kernels) {
         // For ocl_v2 impls we call set args based in flag in the execute() impl, so need to update the flag here
         set_flag(ExecutionFlags::ARG_UPDATE_REQUIRED);
         set_arguments();
@@ -3210,6 +3248,10 @@ void primitive_inst::execute() {
 
     set_out_event(_impl->execute(_impl_params->dep_events, *this));
     _enqueued_this_round = true;
+    // UIA-1a (I-U11): the persistent request is consumed only by an execution that really ran the kernels; an optimized-out round keeps it
+    if (!can_be_optimized()) {
+        unset_flag(ExecutionFlags::ARG_UPDATE_REQUIRED);
+    }
 
     GPU_DEBUG_IF(!get_config().get_dump_profiling_data_path().empty() || !get_config().get_average_counters().empty()) {
         auto ev = _impl_params->out_event;
@@ -3278,7 +3320,8 @@ primitive_inst::primitive_inst(network& network, const program_node& node, bool 
       _outputs_memory_count(node.get_outputs_count()),
       _fused_mem_count(node.get_fused_inputs_count()),
       _fused_mem_offset((_fused_mem_count > 0 && node.get_first_fused_dep_idx() > 0) ? static_cast<uint64_t>(node.get_first_fused_dep_idx()) : 0),
-      _can_be_optimized(node.can_be_optimized()),
+      _round_exec_mode(node.get_exec_mode() == exec_mode::run_kernel ? exec_mode::run_kernel : exec_mode::noop_skip),
+      _is_kv_cache_inst(node.is_type<kv_cache>()),
       _can_share_buffer(node.can_share_buffer()),
       _is_constant(node.is_constant()),
       _needs_completion_event(is_any_user_cpu(node.get_users()) || has_any_lockable_input_user(node) || node.is_output()) {

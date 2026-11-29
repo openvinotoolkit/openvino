@@ -1292,6 +1292,12 @@ std::map<primitive_id, network_output> network::execute(const std::vector<event:
     OV_ITT_SCOPED_TASK(ov::intel_gpu::itt::domains::intel_gpu_plugin, "NetworkImpl::Execute");
     NETWORK_DEBUG(*this);
 
+    // UIA-1a (I-U7): round entry resets only the per-round markers, before anything of this round can set them (the state initializer SKIP below
+    // included). Flags, _round_exec_mode, _kv_inplace_this_round and _allocation_done_by_other are cross-round state and are not touched here.
+    for (auto& inst : _exec_order) {
+        inst->reset_round_entry_state();
+    }
+
     // Wait for previous execution completion
     reset_execution(false);
 
@@ -1333,7 +1339,21 @@ std::map<primitive_id, network_output> network::execute(const std::vector<event:
     // in some cases.
     auto surf_lock = get_stream().create_surfaces_lock(in_out_mem);
 
+    // UIA-1a (I-U7): exception path of the round. The end-of-round reset_flags() of execute_impl() is not reached when a prepare/execute throws,
+    // so flags (ARG_UPDATE_REQUIRED excepted) and the shape-update markers would leak into the next round. Nothing else is restored.
+    struct round_exception_guard {
+        network& net;
+        bool armed = true;
+        ~round_exception_guard() noexcept {
+            if (!armed)
+                return;
+            for (auto& inst : net._exec_order) {
+                inst->reset_after_exception();
+            }
+        }
+    } round_guard{*this};
     execute_impl(dependencies);
+    round_guard.armed = false;
 
     std::map<primitive_id, network_output> result;
     for (auto& inst : _outputs) {
