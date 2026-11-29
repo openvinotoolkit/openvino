@@ -387,6 +387,10 @@ TEST(unified_inplace_uia0a_i, T_UIA0a_1_moe_gemm_onednn_executes_cleanly) {
     cfg.set_property(ov::intel_gpu::queue_type(QueueTypes::in_order));
 
     network net(eng, t, cfg);
+    // Distinguishing precondition: the oneDNN impl (the one with the scratchpad binding) must actually be selected, otherwise this only checks the OCL fallback.
+    if (net.get_primitive("mg")->get_impl() == nullptr || !net.get_primitive("mg")->get_impl()->is_onednn()) {
+        GTEST_SKIP() << "moe_gemm did not select a oneDNN impl on this device: scratchpad binding not exercised";
+    }
     auto in_mem = eng.allocate_memory(in_l);
     set_values<ov::float16>(in_mem, std::vector<ov::float16>(tokens * K, ov::float16(1.0f)));
     net.set_input_data("in", in_mem);
@@ -406,6 +410,8 @@ TEST(unified_inplace_uia0a_i, T_UIA0a_1_moe_gemm_onednn_executes_cleanly) {
     gm_t.add(reorder("gm_out", input_info("gm"), format::bfyx, data_types::f32));
 
     network gm_net(eng, gm_t, cfg);
+    ASSERT_NE(gm_net.get_primitive("gm")->get_impl(), nullptr);
+    EXPECT_TRUE(gm_net.get_primitive("gm")->get_impl()->is_onednn()) << "grouped_matmul must run through oneDNN here (scratchpad binding)";
     auto gm_in_mem = eng.allocate_memory(gm_in_l);
     set_values<ov::float16>(gm_in_mem, std::vector<ov::float16>(tokens * K, ov::float16(1.0f)));
     gm_net.set_input_data("gm_in", gm_in_mem);

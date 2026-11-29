@@ -103,6 +103,10 @@ void program_node::can_be_optimized(bool opt) {
             }
         }
 #endif
+        if (optimized.mode == exec_mode::run_kernel) {
+            // run_kernel: nothing to undo; a no-op must not clear specs (overwrite specs and a revoked cascade concat's outer slot spec live here).
+            return;
+        }
         optimized.mode = exec_mode::run_kernel;
         for (auto& spec : port_binding_specs) {
             spec.reset_to_own_storage(false);

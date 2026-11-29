@@ -774,8 +774,6 @@ alias_validation_report validate_alias_rules(const program& p, const alias_analy
 // ------------------------------------------------------------------------------------------------------------------------------
 namespace {
 
-std::atomic<bool> g_inplace_conflict_fault{false};
-
 // 1a-2: D6 covers onednn_mul as well as onednn_sum (the executor vetoes mul_inplace).
 constexpr bool k_mul_actions_executed = true;
 
@@ -933,14 +931,6 @@ std::string inplace_conflict_report::summary() const {
            << std::hex << e.reasons << std::dec;
     }
     return os.str();
-}
-
-void set_inplace_conflict_fault_for_test(bool inject) {
-    g_inplace_conflict_fault.store(inject);
-}
-
-bool take_inplace_conflict_fault_for_test() {
-    return g_inplace_conflict_fault.exchange(false);
 }
 
 // ==============================================================================================================================
@@ -1839,11 +1829,10 @@ void resolve_all_inplace_conflicts(program& p,
     conflict_resolution_plan plan;
     bool force_release_fallback = false;
     const bool prog_fault = p.take_inplace_conflict_fault_for_test(&force_release_fallback);
-    const bool global_fault = (vetoable_candidates > 0) ? take_inplace_conflict_fault_for_test() : false;
 
     // Pass 1: Pure planning inside try (mutates ONLY local in-memory `g`, NEVER mutates any program_node or impl).
     try {
-        OPENVINO_ASSERT(!(prog_fault || global_fault), "[GPU] UIA-2a: injected analysis failure (test hook)");
+        OPENVINO_ASSERT(!prog_fault, "[GPU] UIA-2a: injected analysis failure (test hook)");
         if (!axis.valid()) {
             OPENVINO_DEBUG_ASSERT(false, "[GPU] UIA-2a: in_order program without a normalized exec axis after F9");
             plan = downgrade_all_candidates(all_candidates, war_downgrade_reason::no_axis);

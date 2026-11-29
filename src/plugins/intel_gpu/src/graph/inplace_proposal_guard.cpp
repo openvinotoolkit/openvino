@@ -11,6 +11,10 @@
 
 #include "concatenation_inst.h"
 #include "assign_inst.h"
+#include "data_inst.h"
+#include "input_layout_inst.h"
+#include "kv_cache_inst.h"
+#include "mutable_data_inst.h"
 #include "intel_gpu/graph/program.hpp"
 #include "intel_gpu/runtime/debug_configuration.hpp"
 #include "program_helpers.h"
@@ -367,7 +371,13 @@ void inplace_proposal_guard::revoke_concat_inplace(program_node& concat, revoke_
 
         if (policy == revoke_share_policy::restore_original) {
             if (pred->has_orig_share_buffer_snapshot()) {
-                pred->can_share_buffer(pred->get_orig_share_buffer());
+                // Only undo the `false` this guard introduced. Types whose share_buffer(false) is also set by an independent rule
+                // (constants, state/kv nodes) keep their current value.
+                const bool false_set_elsewhere = pred->is_type<data>() || pred->is_type<mutable_data>() || pred->is_type<input_layout>() ||
+                                                 pred->is_type<kv_cache>() || pred->is_type<read_value>() || pred->is_type<assign>();
+                if (!false_set_elsewhere && !pred->can_share_buffer() && pred->get_orig_share_buffer()) {
+                    pred->can_share_buffer(true);
+                }
                 pred->set_has_orig_share_buffer_snapshot(false);
             }
             if (pred->is_valid_output_layout(pred_port)) {
@@ -387,8 +397,16 @@ void inplace_proposal_guard::revoke_concat_inplace(program_node& concat, revoke_
         }
     }
 
-    // Now that all predecessors have been detached from concat, reset concat's own _exec_mode and specs.
-    concat.can_be_optimized(false);
+    // Now that all predecessors have been detached from concat, reset concat's own _exec_mode. Its own outgoing slot spec
+    // ({downstream_holder, slice_write} into an outer holder of a cascade) is NOT cleared: the revoked concat still runs its kernel but
+    // stays a slot of the outer holder (P1-A); only the other ports are reset.
+    concat.set_exec_mode(exec_mode::run_kernel);
+    for (auto& own_spec : concat.get_port_binding_specs()) {
+        const bool is_outer_slot = own_spec.anchor == provider_anchor::downstream_holder && own_spec.relation == alias_relation::slice_write;
+        if (!is_outer_slot) {
+            own_spec.reset_to_own_storage(false);
+        }
+    }
     if (policy == revoke_share_policy::restore_original) {
         recompile_node_if_compiled(concat);
     }

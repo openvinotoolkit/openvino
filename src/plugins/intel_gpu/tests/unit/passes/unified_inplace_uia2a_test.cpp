@@ -176,7 +176,7 @@ TEST(unified_inplace_uia2a, T_UIA2a_1_c1_exec_mode_shim_truth_table_and_inst_ini
     n.can_be_optimized(true);
     check_getters(exec_mode::conditional_skip, true, true);  // preserves rs!
 
-    // Row 2: can_be_optimized(false) (also resets port_binding_spec to own_storage)
+    // Row 2: can_be_optimized(false) (resets port_binding_spec to own_storage unless already run_kernel, where it is a no-op)
     port_binding_spec dummy_spec;
     dummy_spec.certainty = binding_certainty::must_alias;
     dummy_spec.relation = alias_relation::view;
@@ -188,8 +188,14 @@ TEST(unified_inplace_uia2a, T_UIA2a_1_c1_exec_mode_shim_truth_table_and_inst_ini
         n.set_port_binding(0, dummy_spec);
         n.can_be_optimized(false);
         check_getters(exec_mode::run_kernel, false, false);
-        EXPECT_TRUE(n.get_port_binding(0).is_own_storage());
-        EXPECT_EQ(n.get_port_binding(0).relation, alias_relation::none);
+        if (start_mode == exec_mode::run_kernel) {
+            // §3.2 table: can_be_optimized(false) is a no-op under run_kernel and must not clear specs (UIA-2a-fix, P1-A).
+            EXPECT_FALSE(n.get_port_binding(0).is_own_storage());
+            EXPECT_EQ(n.get_port_binding(0).relation, alias_relation::view);
+        } else {
+            EXPECT_TRUE(n.get_port_binding(0).is_own_storage());
+            EXPECT_EQ(n.get_port_binding(0).relation, alias_relation::none);
+        }
     }
 
     // Row 3: set_runtime_skippable(true)
@@ -378,6 +384,89 @@ TEST(unified_inplace_uia2a, T_UIA2a_1_c2_v1_cascade_concat_revoke_keep_preds_off
             EXPECT_EQ(o_rev, o_ref);
         }
     }
+}
+
+// P1-A: a revoked cascade concat keeps its OWN outgoing slot spec (slice_write into the outer holder); only its predecessors and non-slot
+// ports are reset. A concat whose re-match fails in prepare_buffer_fusing.h:57 is simulated by calling the same guard entry point on the inner
+// concat of a real two-level cascade (the genuine trigger needs the oneDNN 64-byte alignment rule, which is not constructible on every device).
+TEST(unified_inplace_uia2a, T_UIA2a_1_p1a_revoked_inner_concat_keeps_outer_slot_spec) {
+    auto& engine = get_test_engine();
+    ExecutionConfig cfg = get_test_default_config(engine);
+    cfg.set_property(ov::intel_gpu::optimize_data(true));
+    cfg.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    cfg.set_property(ov::intel_gpu::queue_type(QueueTypes::in_order));
+    cfg.set_user_property({ov::intel_gpu::use_onednn(false)}, ov::OptionVisibility::RELEASE_INTERNAL);
+
+    const layout l_in{ov::PartialShape{2, 4, 2, 2}, data_types::f32, format::bfyx};
+    topology topo;
+    topo.add(input_layout("in0", l_in));
+    topo.add(input_layout("in1", l_in));
+    topo.add(input_layout("in2", l_in));
+    topo.add(activation("p0", input_info("in0"), activation_func::relu));
+    topo.add(activation("p1", input_info("in1"), activation_func::abs));
+    topo.add(activation("p2", input_info("in2"), activation_func::relu));
+    topo.add(concatenation("inner", {input_info("p0"), input_info("p1")}, 1));
+    topo.add(concatenation("outer", {input_info("inner"), input_info("p2")}, 1));
+    topo.add(activation("out", input_info("outer"), activation_func::linear, {1.0f, 0.5f}));
+
+    auto prog = program::build_program(engine, topo, cfg, false, true);
+    program_wrapper::apply_opt_pass<prepare_padding>(*prog, true);
+    program_wrapper::apply_opt_pass<prepare_buffer_fusing>(*prog);
+
+    auto& inner = prog->get_node("inner");
+    auto& outer = prog->get_node("outer");
+    auto& p0 = prog->get_node("p0");
+    ASSERT_TRUE(outer.can_be_optimized());
+    ASSERT_TRUE(inner.can_be_optimized());
+    const auto slot_to_outer = [&](const port_binding_spec& sp) {
+        return sp.anchor == provider_anchor::downstream_holder && sp.relation == alias_relation::slice_write &&
+               (sp.transient_holder == &outer || (outer.get_unique_id() != 0 && sp.holder_uid == static_cast<uint32_t>(outer.get_unique_id())));
+    };
+    ASSERT_TRUE(slot_to_outer(inner.get_port_binding(0))) << "inner must be a slot of outer before the revoke";
+    ASSERT_TRUE(slot_to_outer(p0.get_port_binding(0)) == false) << "p0 is a slot of inner, not of outer";
+
+    inplace_proposal_guard::revoke_concat_inplace(inner, inplace_proposal_guard::revoke_share_policy::keep_preds_off_pool);
+
+    EXPECT_EQ(inner.get_exec_mode(), exec_mode::run_kernel);
+    EXPECT_TRUE(p0.get_port_binding(0).is_own_storage());
+    EXPECT_TRUE(prog->get_node("p1").get_port_binding(0).is_own_storage());
+    EXPECT_FALSE(p0.can_share_buffer());
+    EXPECT_TRUE(slot_to_outer(inner.get_port_binding(0))) << "P1-A: the revoked inner concat must stay a slot of the outer holder";
+
+    // A raw no-op can_be_optimized(false) on a run_kernel node must not clear its specs.
+    inner.can_be_optimized(false);
+    EXPECT_TRUE(slot_to_outer(inner.get_port_binding(0)));
+
+    prog->assign_missing_unique_ids();
+    program_wrapper::apply_opt_pass<compile_graph>(*prog);
+    program_wrapper::apply_opt_pass<refreeze_onednn_inplace_post_ops>(*prog);
+    // after the re-freeze the raw transient holder pointers are gone and the uid carries the link
+    EXPECT_EQ(inner.get_port_binding(0).transient_holder, nullptr);
+    EXPECT_TRUE(slot_to_outer(inner.get_port_binding(0)));
+    ASSERT_NE(prog->get_storage_graph(), nullptr);
+    const auto* c_inner = prog->get_storage_graph()->class_of(inner, 0);
+    const auto* c_outer = prog->get_storage_graph()->class_of(outer, 0);
+    ASSERT_NE(c_inner, nullptr);
+    ASSERT_NE(c_outer, nullptr);
+    EXPECT_EQ(c_inner, c_outer) << "inner and outer must stay in one alias class";
+
+    program_wrapper::prepare_memory_dependencies(*prog);
+    program_wrapper::apply_opt_pass<build_implementations>(*prog);
+    ExecutionConfig ref_cfg = cfg;
+    ref_cfg.set_property(ov::intel_gpu::optimize_data(false));
+    network net_revoked(prog, 0);
+    network net_ref(engine, topo, ref_cfg);
+    auto m0 = make_f32_mem(engine, l_in, 1.0f, 0.25f);
+    auto m1 = make_f32_mem(engine, l_in, -0.5f, 0.5f);
+    auto m2 = make_f32_mem(engine, l_in, 0.75f, -0.125f);
+    for (auto* n : {&net_revoked, &net_ref}) {
+        n->set_input_data("in0", m0);
+        n->set_input_data("in1", m1);
+        n->set_input_data("in2", m2);
+    }
+    auto o_rev = read_f32_values(net_revoked.execute().at("out").get_memory(), net_revoked.get_stream());
+    auto o_ref = read_f32_values(net_ref.execute().at("out").get_memory(), net_ref.get_stream());
+    EXPECT_EQ(o_rev, o_ref);
 }
 
 // ==============================================================================================================================

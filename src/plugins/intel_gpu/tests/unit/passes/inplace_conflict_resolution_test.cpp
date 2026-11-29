@@ -1206,35 +1206,38 @@ TEST(inplace_conflict_resolution, E9_analysis_failure_fallback) {
     P1A_SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
     auto g = base_graph(eng);
-    set_inplace_conflict_fault_for_test(true);
-#    ifdef NDEBUG
-    bool skipped = false;
+    // Per-program injection: armed from the staged hook, after the formation check and before post_optimize_graph.
+    bool formed = true;
     std::string why_not;
-    auto prog = build_formed(eng, g, true, skipped, why_not);
-    set_inplace_conflict_fault_for_test(false);
-    if (skipped) {
+    auto formation = formation_hook(g, formed, why_not);
+    auto hook = [&](program& p) {
+        formation(p);
+        p.set_inplace_conflict_fault_for_test(true, /*force_release_fallback=*/false);
+    };
+#    ifdef NDEBUG
+    auto prog = build_staged(eng, g, true, hook);
+    if (!formed) {
         GTEST_SKIP() << "construction not formed: no formed sum at the freeze for" << why_not;
     }
     const auto* rep = prog->get_inplace_conflict_report();
     ASSERT_NE(rep, nullptr);
     ASSERT_EQ(rep->entries.size(), 1u) << rep->summary();
     EXPECT_EQ(rep->entries[0].why, war_downgrade_reason::analysis_exception);
+    EXPECT_EQ(prog->get_inplace_analysis_exception_count(), 1u);
     expect_downgraded(*prog, "W", outer_dep(*prog, "W"));
     network net(prog, 0);
     EXPECT_EQ(mismatches(run_net(net, eng, g), run_reference(eng, g)), 0u);
 #    else
-    bool formed = true;
-    std::string why_not, msg;
+    std::string msg;
     bool threw = false;
     try {
-        build_staged(eng, g, true, formation_hook(g, formed, why_not));
+        build_staged(eng, g, true, hook);
     } catch (const std::exception& e) {
         threw = true;
         msg = e.what();
     }
-    const bool consumed = !take_inplace_conflict_fault_for_test();   // also clears a leftover
-    set_inplace_conflict_fault_for_test(false);
-    if (!formed || !consumed) {
+    // The program is gone after the throw; "consumed" is proven by the exception carrying the injected message.
+    if (!formed) {
         GTEST_SKIP() << "construction not formed: the injected fault was not consumed (no formed sum candidate:" << why_not << ")";
     }
     EXPECT_TRUE(threw) << "Debug must rethrow the analysis failure";
@@ -1242,11 +1245,57 @@ TEST(inplace_conflict_resolution, E9_analysis_failure_fallback) {
 #    endif
 }
 
-// The hook is one-shot: it does not leak into the next program (audit C3).
-TEST(inplace_conflict_resolution, E9b_fault_hook_is_one_shot) {
-    set_inplace_conflict_fault_for_test(true);
-    EXPECT_TRUE(take_inplace_conflict_fault_for_test());
-    EXPECT_FALSE(take_inplace_conflict_fault_for_test());
+// The hook is per program and one-shot: it neither leaks into another program nor survives its own consumption.
+TEST(inplace_conflict_resolution, E9b_fault_hook_is_per_program_and_one_shot) {
+    auto& eng = get_test_engine();
+    topology t;
+    t.add(input_layout("a", lay(kA)));
+    t.add(activation("p", input_info("a"), activation_func::relu));
+    auto p1 = program::build_program(eng, t, get_test_default_config(eng), false, false);
+    auto p2 = program::build_program(eng, t, get_test_default_config(eng), false, false);
+    p1->set_inplace_conflict_fault_for_test(true);
+    EXPECT_FALSE(p2->take_inplace_conflict_fault_for_test());
+    EXPECT_TRUE(p1->take_inplace_conflict_fault_for_test());
+    EXPECT_FALSE(p1->take_inplace_conflict_fault_for_test());
+}
+
+// P1-B evidence (UIA-2a-fix): basic_memory_dependencies marks the storage-graph class root of a sum writer as non-shareable in addition to
+// the legacy root / owner. On the graphs of this suite the class root must equal the legacy owner, otherwise the pass would put extra nodes
+// off the pool (non-neutral). A difference is reported as a failure so it is noticed, not silently accepted.
+TEST(inplace_conflict_resolution, P1B_storage_class_root_equals_legacy_sum_owner) {
+    P1A_SKIP_IF_NO_IMMAD();
+    auto& eng = get_test_engine();
+    for (bool late : {false, true}) {
+        auto g = late ? row11_fc_graph(eng, true) : base_graph(eng);
+        bool skipped = false;
+        std::string why_not;
+        auto prog = build_formed(eng, g, true, skipped, why_not);
+        if (skipped) {
+            continue;
+        }
+        const auto* sg = prog->get_storage_graph();
+        ASSERT_NE(sg, nullptr);
+        size_t compared = 0;
+        for (const auto& np : prog->get_processing_order()) {
+            auto& n = *np;
+            if (n.get_preferred_impl_type() != impl_types::onednn) {
+                continue;
+            }
+            const auto marks = onednn_eltwise_fusing_helpers::sum_writer_root_marks(n);
+            if (!marks) {
+                continue;
+            }
+            const auto* cls = sg->class_of(n, 0);
+            ASSERT_NE(cls, nullptr);
+            ASSERT_NE(cls->root_node, nullptr);
+            ++compared;
+            EXPECT_EQ(cls->root_node, marks->owner) << "writer " << n.id() << ": class root " << cls->root_node->id() << " vs legacy owner "
+                                                    << marks->owner->id() << " (late=" << late << ")";
+        }
+        if (compared == 0) {
+            std::cout << "[P1B] no formed sum writer to compare (late=" << late << ")" << std::endl;
+        }
+    }
 }
 
 // ---- E10: a true OOOQ program (use_onednn off): no candidates, restrictions bit-identical with the switch on and off --------------------

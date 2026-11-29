@@ -1222,8 +1222,8 @@ TEST(concat_holder_pool, tb26_switch_off_is_bit_identical_to_the_legacy_predicat
 // export/import combinations also builds a network from the imported program and executes it: outputs equal the uncached result, classes that
 // share a buffer have disjoint lifetimes and zero-allocation members live in the root buffer. With the switch off at export every route is legacy.
 TEST(concat_holder_pool, tb13_cache_round_trip_keeps_flags_and_version_is_3) {
-    constexpr uint32_t expected_version = ov::intel_gpu::CompiledModel::runtime_requirements_version;
-    EXPECT_EQ(ov::intel_gpu::CompiledModel::runtime_requirements_version, expected_version) << "the node blob changed (pool_class_root, alias_pool_root_uid)";
+    // non-tautological: the node blob layout changed in v3 and again in v4 (UIA-2a); later slices may raise it further
+    EXPECT_GE(ov::intel_gpu::CompiledModel::runtime_requirements_version, 4u) << "the node blob changed (pool_class_root, alias_pool_root_uid)";
     auto& eng = get_test_engine();
     const std::vector<run_input> ins = {{"in1", {1, 16, 32, 32}, 1}, {"in2", {1, 16, 32, 32}, 2}};
     for (bool export_on : {false, true}) {

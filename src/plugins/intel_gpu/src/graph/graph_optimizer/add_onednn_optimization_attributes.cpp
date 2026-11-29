@@ -232,6 +232,16 @@ void refreeze_onednn_inplace_post_ops::apply_inplace_conflict_plan(program& p, c
 }
 
 void refreeze_onednn_inplace_post_ops::run(program& p) {
+    // Holder uids were backfilled by program::assign_missing_unique_ids() right before this pass: drop the raw transient holder pointers
+    // so a later node removal cannot leave a dangling pointer behind (lookups fall back to holder_uid).
+    for (const auto& node_ptr : p.get_processing_order()) {
+        for (auto& spec : node_ptr->get_port_binding_specs()) {
+            if (spec.transient_holder != nullptr && spec.holder_uid != 0) {
+                spec.transient_holder = nullptr;
+            }
+        }
+    }
+
     size_t pre_counted_no_edge = 0;
 
 #ifdef ENABLE_ONEDNN_FOR_GPU

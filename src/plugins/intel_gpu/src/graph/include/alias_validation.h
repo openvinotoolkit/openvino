@@ -194,10 +194,7 @@ void resolve_all_inplace_conflicts(program& p,
 const char* to_string(war_downgrade_reason r);
 const char* to_string(edge_origin o);
 
-// Test hook (audit C3): the next resolve_inplace_conflicts run throws once inside its analysis stage. One-shot: the flag is consumed with an
-// atomic exchange, so it cannot leak into a later program. Only for verifying the Release fallback.
-void set_inplace_conflict_fault_for_test(bool inject);
-bool take_inplace_conflict_fault_for_test();
+// Fault injection for the Release fallback is per program (program::set_inplace_conflict_fault_for_test); there is no process-level hook.
 
 const char* to_string(rule_id id);
 const char* to_string(war_verdict v);

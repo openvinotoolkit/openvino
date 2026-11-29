@@ -719,7 +719,7 @@ TEST(uia_new4_internal_buffer, internal_buffer_zero_size_desc_static_zero_last_p
 }
 
 // ---- dynamic (round 0 runs the shape-agnostic decorator impl; realloc_intermediates does not skip zero sized descriptors) ---------------
-TEST(uia_new4_internal_buffer, DISABLED_internal_buffer_zero_size_desc_dynamic_zero_last) {
+TEST(uia_new4_internal_buffer, internal_buffer_zero_size_desc_dynamic_zero_last) {
     auto& eng = get_test_engine();
     auto o = f25_run(eng, false, kZeroLast, 1);
     std::cout << "[F25 dynamic {N,0} usm] " << f25_dump(o) << std::endl;
@@ -730,7 +730,7 @@ TEST(uia_new4_internal_buffer, DISABLED_internal_buffer_zero_size_desc_dynamic_z
     EXPECT_EQ(o.out, o.expect);
 }
 
-TEST(uia_new4_internal_buffer, DISABLED_internal_buffer_zero_size_desc_dynamic_zero_first) {
+TEST(uia_new4_internal_buffer, internal_buffer_zero_size_desc_dynamic_zero_first) {
     auto& eng = get_test_engine();
     auto o = f25_run(eng, false, kZeroFirst, 1);
     std::cout << "[F25 dynamic {0,N} usm] " << f25_dump(o) << std::endl;
@@ -756,7 +756,7 @@ TEST(uia_new4_internal_buffer, internal_buffer_zero_size_desc_clmem_static_zero_
     EXPECT_EQ(o.out, o.expect);
 }
 
-TEST(uia_new4_internal_buffer, DISABLED_internal_buffer_zero_size_desc_clmem_dynamic_zero_last) {
+TEST(uia_new4_internal_buffer, internal_buffer_zero_size_desc_clmem_dynamic_zero_last) {
     auto eng = make_clmem_engine();
     ASSERT_FALSE(eng->supports_allocation(allocation_type::usm_device)) << "precondition: USM disabled";
     auto o = f25_run(*eng, false, kZeroLast, 1);

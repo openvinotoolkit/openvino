@@ -1087,8 +1087,8 @@ TEST(dynamic_concat_holder_pool, td9_switches_off_is_neutral) {
 // serialized flags: design behaviour), the version stays 3, the output is correct.
 // ==============================================================================================================================
 TEST(dynamic_concat_holder_pool, td13_cache_round_trip_keeps_dynamic_flags_and_version_3) {
-    constexpr uint32_t expected_version = ov::intel_gpu::CompiledModel::runtime_requirements_version;
-    EXPECT_EQ(ov::intel_gpu::CompiledModel::runtime_requirements_version, expected_version);
+    // non-tautological: the node blob layout changed in v3 and again in v4 (UIA-2a); later slices may raise it further
+    EXPECT_GE(ov::intel_gpu::CompiledModel::runtime_requirements_version, 4u);
     auto& eng = get_test_engine();
     for (bool import_on : {false, true}) {
         auto t = topo_third_party();
