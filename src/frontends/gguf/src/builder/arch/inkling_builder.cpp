@@ -183,10 +183,13 @@ public:
         cur = token_rows(mix(blocks, cur, weight("output_res_query.weight", {width})));
         cur = norm(cur, weight("output_norm.weight", {width}), eps);
         cur = operation("GGML_OP_GET_ROWS", {cur, e.value("inp_out_ids")});
-        cur = mm(weight("output.weight", {vocab, width}), cur);
+        // Trimming the padded vocabulary rows of the head keeps logits a direct LM-head output.
+        auto head = weight("output.weight", {vocab, width});
+        if (unpadded < vocab)
+            head = slice(head, 0, 0, unpadded);
+        cur = mm(head, cur);
         if (final_cap > 0)
             cur = softcap(cur, static_cast<float>(final_cap));
-        cur = slice(cur, 3, 0, unpadded);
         graph.model_output_names.insert(graph.model_output_names.begin(), save(cur));
         return e.graph();
     }

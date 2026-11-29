@@ -101,16 +101,15 @@ interface. Select the mode with `GenAIAdaptOptions::input`:
 `EMBEDS_TO_LOGITS` also returns the token lookup as `text_embeddings` and, for architectures with
 per-layer token embeddings, `text_embeddings_per_layer`.
 
-- The number of output rows `N` depends on the model and attention backend. Standard SDPA decoders
-  generally select the last token per sequence; PagedAttention can expose a row for each token.
+- The graph returns a row for each input token (`N = T`), as Optimum IRs do. GenAI selects the rows
+  it samples right before the LM head.
 - The leading dimensions are derived from the live inputs, so one graph serves both SDPA and
   `ov::pass::SDPAToPagedAttention`.
 - The LM head is connected directly to the logits Result with a rank-3 input, so GenAI's
   slice-before-matmul optimization projects only the sampled rows during prefill.
   A scalar output scale is moved to the activation input when the head has no other consumers;
-  softcap output chains remain recognizable without expanding compressed weights.
-  Models with other post-head processing, such as Inkling's padded-vocabulary trimming, project
-  every prompt row instead.
+  softcap output chains remain recognizable without expanding compressed weights. Padded vocabulary
+  rows, such as Inkling's, are trimmed from the head weight rather than from the logits.
 - Sliding-window masks use the `gguf_swa_window_size` rt_info value when the file records a window length.
   Noncausal sliding-window attention is not supported by GenAI adaptation.
 - Gated-DeltaNet states (`qwen35`, `qwen35moe`) and LFM2 short-convolution states

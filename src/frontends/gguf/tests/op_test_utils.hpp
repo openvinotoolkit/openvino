@@ -397,6 +397,18 @@ private:
     bool m_finite = true;
 };
 
+// Last-position logits of each sequence: [batch, seq, vocab] -> batch * vocab values.
+inline std::vector<float> last_position_logits(const ov::Tensor& logits) {
+    const auto& shape = logits.get_shape();
+    const size_t seq = shape[1], vocab = shape[2];
+    std::vector<float> rows;
+    for (size_t b = 0; b < shape[0]; ++b) {
+        const float* row = logits.data<const float>() + (b * seq + seq - 1) * vocab;
+        rows.insert(rows.end(), row, row + vocab);
+    }
+    return rows;
+}
+
 inline Nmse nmse(const float* actual, const float* expected, size_t count) {
     Nmse result;
     for (size_t i = 0; i < count; ++i)

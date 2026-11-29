@@ -112,10 +112,8 @@ std::unordered_set<const ov::Node*> rms_matmul_nodes(const ov::NodeVector& nodes
         }
         return true;
     };
-    for (const auto& node : nodes) {
-        if (!ov::is_type<ov::op::v0::MatMul>(node) || !activation_shape(node->get_output_partial_shape(0)))
-            continue;
-        for (const auto& target : node->output(0).get_target_inputs()) {
+    const auto preserve_norms_of = [&](const ov::Node& input) {
+        for (const auto& target : input.output(0).get_target_inputs()) {
             const auto root = target.get_node()->shared_from_this();
             if (!ov::is_type_any_of<ov::op::v1::Multiply, ov::op::v1::Divide>(root) || !preserve_match(root))
                 continue;
@@ -125,6 +123,15 @@ std::unordered_set<const ov::Node*> rms_matmul_nodes(const ov::NodeVector& nodes
                     preserve_match(gamma);
             }
         }
+    };
+    for (const auto& node : nodes) {
+        if (ov::is_type<ov::op::v0::MatMul>(node) && activation_shape(node->get_output_partial_shape(0)))
+            preserve_norms_of(*node);
+    }
+    // Norms of a preserved residual (sandwich-norm models) read the Add directly, as in Optimum IRs.
+    for (const auto& node : nodes) {
+        if (ov::is_type<ov::op::v1::Add>(node) && preserved.count(node.get()))
+            preserve_norms_of(*node);
     }
     return preserved;
 }

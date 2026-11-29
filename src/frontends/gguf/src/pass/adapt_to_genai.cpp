@@ -115,15 +115,13 @@ public:
     }
 };
 
-// inp_out_ids row-selection (attn_out_g/inpSA_g/...) squeezes both leading axes down to a flat
-// [tokens, hidden] before gathering, assuming the residual stream's leading axis was always 1;
-// now that FixEmbdAxis makes it backend-dependent too, flatten activation and indices to canonical
-// [rows, hidden] / [rows, 1] first (Reshape never reorders memory) and gather with a plain
-// (non-batched) axis-0 Gather, which is correct either way. Must run before inp_out_ids's own
-// value gets replaced (see run_on_model), while it still structurally identifies this call site.
-class FixInpOutIdsRowSelect : public ov::pass::MatcherPass {
+// llama.cpp selects the output rows (inp_out_ids) inside the last layer. GenAI selects the last
+// token itself, right before the LM head (slice/gather-before-matmul), as it does for Optimum IRs.
+// Drop the in-layer selection so the last layer keeps the same residual -> norm structure as the
+// other layers; plugins' pattern-based passes (e.g. GPU gemma3 f32 residual) then match it.
+class DropInpOutIdsRowSelect : public ov::pass::MatcherPass {
 public:
-    FixInpOutIdsRowSelect() {
+    DropInpOutIdsRowSelect() {
         using namespace ov::op;
         using ov::pass::pattern::any_input;
         using ov::pass::pattern::wrap_type;
@@ -137,27 +135,11 @@ public:
         auto p_unsqueeze = wrap_type<v0::Unsqueeze>({p_gather, any_input()});
 
         ov::matcher_pass_callback callback = [=](ov::pass::pattern::Matcher& m) {
-            const auto& pm = m.get_pattern_value_map();
-            auto unsqueeze = m.get_match_root();
-            auto data_squeeze = pm.at(p_data_squeeze).get_node_shared_ptr();
-            auto indices_squeeze = pm.at(p_indices_squeeze).get_node_shared_ptr();
-
-            auto data = data_squeeze->input_value(0);  // the original, un-squeezed activation
-            const int64_t hidden = data.get_partial_shape()[3].get_length();
-            auto data_flat_shape = v0::Constant::create(ov::element::i64, {2}, std::vector<int64_t>{-1, hidden});
-            auto data_flat = make_shared<v1::Reshape>(data, data_flat_shape, false);
-            auto indices_flat_shape = v0::Constant::create(ov::element::i64, {2}, {-1, 1});
-            auto indices_flat = make_shared<v1::Reshape>(indices_squeeze->input_value(0), indices_flat_shape, false);
-            auto axis0 = v0::Constant::create(ov::element::i64, {1}, {0});
-            auto fixed_res = make_shared<v8::Gather>(data_flat, indices_flat, axis0);
-            auto axis1 = v0::Constant::create(ov::element::i64, {1}, {1});
-            auto fixed_unsqueeze = make_shared<v0::Unsqueeze>(fixed_res, axis1);
-            fixed_unsqueeze->set_friendly_name(unsqueeze->get_friendly_name());
-            ov::copy_runtime_info(unsqueeze, fixed_unsqueeze);
-            unsqueeze->output(0).replace(fixed_unsqueeze->output(0));
+            const auto data = m.get_pattern_value_map().at(p_data_squeeze).get_node_shared_ptr()->input_value(0);
+            m.get_match_root()->output(0).replace(data);
             return true;
         };
-        register_matcher(std::make_shared<ov::pass::pattern::Matcher>(p_unsqueeze, "gguf::FixInpOutIdsRowSelect"),
+        register_matcher(std::make_shared<ov::pass::pattern::Matcher>(p_unsqueeze, "gguf::DropInpOutIdsRowSelect"),
                          callback);
     }
 };
@@ -321,12 +303,20 @@ bool AdaptToGenAI::run_on_model(const std::shared_ptr<ov::Model>& model) {
         OPENVINO_ASSERT(!embedding_name.empty(), "[GGUF] missing native token embedding boundary");
     }
 
-    // Must run before inp_out_ids's value is replaced below, while these patterns can still
-    // structurally identify "embd" and the inp_out_ids-rooted row-selection call sites.
+    // Must run while these patterns can still structurally identify "embd" and the
+    // inp_out_ids-rooted row-selection call sites.
     ov::pass::Manager self_correcting_axis_manager;
-    self_correcting_axis_manager.register_pass<FixInpOutIdsRowSelect>();
+    self_correcting_axis_manager.register_pass<DropInpOutIdsRowSelect>();
     self_correcting_axis_manager.register_pass<FixEmbdAxis>();
     self_correcting_axis_manager.run_passes(model);
+    if (const auto inp_out_ids = find_parameter(model, "inp_out_ids")) {
+        for (const auto& op : model->get_ordered_ops()) {
+            for (const auto& input : op->input_values())
+                OPENVINO_ASSERT(input.get_node() != inp_out_ids.get(),
+                                "[GGUF] unsupported inp_out_ids row selection in ",
+                                op->get_friendly_name());
+        }
+    }
 
     std::shared_ptr<v0::Parameter> inputs_embeds, per_layer_inputs;
     auto native_hidden =
@@ -783,40 +773,6 @@ bool AdaptToGenAI::run_on_model(const std::shared_ptr<ov::Model>& model) {
         }
     }
 
-    // inp_out_ids selects which rows the output head runs on. Emit the LAST row only: genai reads
-    // just the final token's logits, so projecting every prompt position to vocab costs an extra
-    // (tokens - 1) x hidden x vocab matmul per prefill.
-    //
-    // FixInpOutIdsRowSelect (above) already rewrote get_rows' original per-batch-row Gather into a
-    // flat, global one over [batch*seq, hidden], so the index this parameter carries must be a
-    // GLOBAL row index too: batch_index * seq_dim + (seq_dim - 1). Default ids_shape is [1, tokens]
-    // (batch_dim=1), giving the single global index tokens - 1. Under SDPAToPagedAttention it is
-    // [tokens, 1] (batch_dim=tokens, seq_dim=1), giving indices [0, 1, .., tokens - 1] -- the
-    // identity that layout needs, since it already carries one token per row.
-    if (auto inp_out_ids = find_parameter(model, "inp_out_ids")) {
-        auto batch_dim = gather_dims(ids_shape, {0});
-        auto seq_dim = gather_dims(ids_shape, {1});
-        auto seq_dim_i32 = make_shared<v0::Convert>(seq_dim, ov::element::i32);
-        auto last_index =
-            make_shared<v1::Subtract>(seq_dim_i32,
-                                      v0::Constant::create(ov::element::i32, ov::Shape{1}, {1}));  // [1]: seq_dim - 1
-        auto batch_dim_scalar =
-            make_shared<v0::Squeeze>(make_shared<v0::Convert>(batch_dim, ov::element::i32), squeeze_axis_0);
-        auto row_ids = make_shared<v4::Range>(zero_i32,
-                                              batch_dim_scalar,
-                                              one_i32,
-                                              ov::element::i32);  // [batch_dim]: 0 .. batch_dim - 1
-        auto global_index = make_shared<v1::Add>(make_shared<v1::Multiply>(row_ids, seq_dim_i32),
-                                                 last_index);  // [batch_dim]
-        auto out_grid = make_shared<v1::Reshape>(global_index,
-                                                 make_shared<v0::Concat>(ov::OutputVector{batch_dim, one_1}, 0),
-                                                 false);  // [batch, 1]
-        auto out_ids =
-            make_shared<v1::Reshape>(out_grid,
-                                     make_shared<v0::Concat>(ov::OutputVector{ones_1_1, batch_dim, one_1}, 0),
-                                     false);
-        inp_out_ids->output(0).replace(out_ids->output(0));
-    }
 
     // ---- logits: rank-4 [.., .., .., vocab] -> [b, seq, vocab] ----
     // Keep the input's batch dimension, including when beam search expands it.
