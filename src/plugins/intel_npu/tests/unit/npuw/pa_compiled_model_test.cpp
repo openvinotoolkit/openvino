@@ -23,6 +23,7 @@
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/paged_attention.hpp"
 #include "openvino/op/parameter.hpp"
+#include "openvino/op/relu.hpp"
 #include "openvino/op/transpose.hpp"
 #include "openvino/op/util/op_types.hpp"
 #include "openvino/pass/manager.hpp"
@@ -104,18 +105,17 @@ TEST(PAVariantConfig, StartsFromTheLLMPathNPUDefaults) {
 }
 
 TEST(PAVariantConfig, ForwardsTheCallerPropertiesButNotTheWholeModelChoices) {
-    const ov::AnyMap properties = {{"NPUW_PA", "YES"},
-                                   {"NPUW_PLAN", "plan.xml"},
-                                   {"CACHE_DIR", "cache"},
+    const ov::AnyMap properties = {{"NPUW_PLAN", "plan.xml"},
+                                   {"NPUW_LLM_MAX_PROMPT_LEN", "1024"},
                                    {"DEVICE_ID", "0"},
                                    {"NPUW_SUBMODEL_DEVICE", "0:CPU"},
                                    {"NPUW_DUMP_SUBS", "YES"},
                                    {"KV_CACHE_PRECISION", "f16"}};
     const auto config = PACompiledModel::make_variant_config(properties, "CPU", "bank1", std::nullopt);
 
-    EXPECT_EQ(config.count("NPUW_PA"), 0u);
     EXPECT_EQ(config.count("NPUW_PLAN"), 0u);
-    EXPECT_EQ(config.count("CACHE_DIR"), 0u);
+    // An option of another front-end, which a plain NPUW model rejects.
+    EXPECT_EQ(config.count("NPUW_LLM_MAX_PROMPT_LEN"), 0u);
     // The id names an NPU, and NPUW would hand it to the PA device as well.
     EXPECT_EQ(config.count("DEVICE_ID"), 0u);
     EXPECT_EQ(str(config, "NPUW_SUBMODEL_DEVICE"), "last:CPU");
@@ -232,6 +232,46 @@ TEST(PAVariantModel, MakesThePABlocksAlike) {
         }
         EXPECT_NE(transposes.front()->get_input_node_ptr(1), transposes.back()->get_input_node_ptr(1));
     }
+}
+
+// A GPU builds a PA op with its settings taken from Constants, and the folded
+// PA block keeps a Constant only if it is the same in every layer, so settings
+// alike in every layer become one Constant.
+TEST(PAVariantModel, SharesTheSettingsAlikeInEveryLayer) {
+    const auto model = PACompiledModel::prepare_variant_model(make_pipeline_pa_model());
+    ASSERT_NE(model, nullptr);
+
+    std::vector<std::shared_ptr<ov::Node>> pa_ops;
+    for (const auto& node : model->get_ordered_ops()) {
+        if (ov::is_type<ov::op::PagedAttentionExtension>(node)) {
+            pa_ops.push_back(node);
+        }
+    }
+    ASSERT_GT(pa_ops.size(), 1u);
+    constexpr std::size_t kScale = 9;
+    constexpr std::size_t kSlidingWindow = 10;
+    for (const auto& op : pa_ops) {
+        for (const auto i : {kScale, kSlidingWindow}) {
+            EXPECT_TRUE(ov::op::util::is_constant(op->get_input_node_ptr(i))) << i;
+            EXPECT_EQ(op->get_input_node_ptr(i), pa_ops.front()->get_input_node_ptr(i)) << i;
+        }
+    }
+}
+
+// A model whose PA ops are read otherwise gets no variants: it runs 1:1.
+TEST(PAVariantModel, LeavesAModelWithOtherPAReadersAlone) {
+    const auto pa_model = make_pipeline_pa_model();
+    for (const auto& node : pa_model->get_ordered_ops()) {
+        if (ov::is_type<ov::op::PagedAttentionExtension>(node)) {
+            const auto readers = node->output(0).get_target_inputs();
+            const auto relu = std::make_shared<ov::op::v0::Relu>(node->output(0));
+            for (auto reader : readers) {
+                reader.replace_source_output(relu);
+            }
+            break;
+        }
+    }
+    EXPECT_EQ(PACompiledModel::prepare_variant_model(pa_model), nullptr);
 }
 
 // The variants share one weights bank, which identifies a weight by the memory

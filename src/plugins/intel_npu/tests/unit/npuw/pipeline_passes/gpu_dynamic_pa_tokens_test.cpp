@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include "npuw_transformations/dynamic_pa_tokens.hpp"
+#include "npuw_transformations/gpu_dynamic_pa_tokens.hpp"
 
 #include <gtest/gtest.h>
 
@@ -67,12 +67,12 @@ std::shared_ptr<ov::Model> make_pa_block(std::size_t tokens) {
     return block;
 }
 
-TEST(DynamicPATokensTest, RelaxesTheTokenCountAndKeepsTheOutput) {
+TEST(GPUDynamicPATokensTest, RelaxesTheTokenCountAndKeepsTheOutput) {
     const auto block = make_pa_block(16);
     const auto out_shape = block->output(0).get_partial_shape();
     ASSERT_TRUE(out_shape.is_static());
 
-    EXPECT_TRUE(ov::npuw::DynamicPATokens().run_on_model(block));
+    EXPECT_TRUE(ov::npuw::GPUDynamicPATokens().run_on_model(block));
     for (std::size_t i = 0; i < 3; ++i) {
         const auto shape = block->get_parameters()[i]->get_partial_shape();
         EXPECT_TRUE(shape[0].is_dynamic()) << "input " << i;
@@ -86,13 +86,13 @@ TEST(DynamicPATokensTest, RelaxesTheTokenCountAndKeepsTheOutput) {
     EXPECT_EQ(source->get_friendly_name(), "pa");
 
     // A second run finds nothing left to relax.
-    EXPECT_FALSE(ov::npuw::DynamicPATokens().run_on_model(block));
+    EXPECT_FALSE(ov::npuw::GPUDynamicPATokens().run_on_model(block));
 }
 
-TEST(DynamicPATokensTest, LeavesAModelWithoutPAAlone) {
+TEST(GPUDynamicPATokensTest, LeavesAModelWithoutPAAlone) {
     const auto model = make_llm();
     const auto ops = model->get_ops().size();
-    EXPECT_FALSE(ov::npuw::DynamicPATokens().run_on_model(model));
+    EXPECT_FALSE(ov::npuw::GPUDynamicPATokens().run_on_model(model));
     EXPECT_EQ(model->get_ops().size(), ops);
 }
 

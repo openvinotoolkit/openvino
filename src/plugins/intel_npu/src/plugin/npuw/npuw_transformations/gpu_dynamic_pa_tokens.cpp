@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include "dynamic_pa_tokens.hpp"
+#include "gpu_dynamic_pa_tokens.hpp"
 
 #include <string>
 #include <vector>
@@ -14,7 +14,7 @@
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/result.hpp"
 
-bool ov::npuw::DynamicPATokens::run_on_model(const std::shared_ptr<ov::Model>& model) {
+bool ov::npuw::GPUDynamicPATokens::run_on_model(const std::shared_ptr<ov::Model>& model) {
     std::vector<ov::PartialShape> result_shapes;
     for (const auto& result : model->get_results()) {
         result_shapes.push_back(result->get_input_partial_shape(0));

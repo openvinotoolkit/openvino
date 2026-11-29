@@ -31,16 +31,21 @@ public:
                     const std::shared_ptr<const ov::IPlugin>& plugin,
                     const ov::AnyMap& properties);
 
-    // The model the variants are reshaped from, made once.
+    // The model the variants are reshaped from, made once, or none for a
+    // model whose PA ops or sampled rows are not read as below.
     //
     // The CB pipeline's model takes its tokens in the batch position:
     // SDPAToPagedAttention unsqueezes input_ids and position_ids to
     // [tokens, 1]. The variants take them as [1, tokens] instead, so their
     // layers have the layout of the NPUW LLM models, [1, tokens, hidden],
-    // which the NPU compiler and the NPUW patterns are written for. The layers
-    // work on each token alone, so they compute the same either way. What
-    // reads the tokens first, the PA ops and the pick of the sampled rows,
-    // keeps its shapes through a Reshape.
+    // which the NPU compiler and the NPUW patterns are written for. What reads
+    // the tokens first, the PA ops and the pick of the sampled rows, keeps its
+    // shapes through a Reshape. A model whose layers then do not keep the
+    // token count gets no variants.
+    //
+    // Besides, bf16 weights become f16, the PA settings computed from
+    // Constants become Constants, one for all layers where they are alike, and
+    // the embedding Gather reads its compressed table itself (gather lift).
     static std::shared_ptr<ov::Model> prepare_variant_model(const std::shared_ptr<ov::Model>& base_model);
 
     // The NPUW config the variants compile with: the NPU defaults of the LLM
@@ -68,6 +73,7 @@ private:
     static DynamicModel compile_dynamic(const std::shared_ptr<ov::Model>& model,
                                         const std::shared_ptr<const ov::IPlugin>& plugin,
                                         const ov::AnyMap& properties);
+    static ov::SoPtr<ov::IRemoteContext> pa_device_context(const DynamicModel& dynamic);
     PACompiledModel(const std::shared_ptr<ov::Model>& model,
                     const std::shared_ptr<const ov::IPlugin>& plugin,
                     const ov::AnyMap& properties,
@@ -82,15 +88,16 @@ private:
     std::map<std::size_t, ov::SoPtr<ov::ICompiledModel>> m_semi_static_models;
 };
 
-// Validates each dispatch, then runs it 1:1 or splits every subsequence into
-// chunks over the variants, largest first, with a dynamic tail. Chunks fix only
-// the token count: the cache is addressed through the caller's block tables,
-// so nothing is padded.
+// Validates each dispatch, then runs it 1:1 or splits every subsequence, and
+// every decode batch, into chunks over the variants, largest first, with a
+// dynamic tail. Chunks fix only the token count: the cache is addressed
+// through the caller's block tables, so nothing is padded.
 class PAInferRequest final : public ov::ISyncInferRequest {
 public:
     PAInferRequest(const std::shared_ptr<const ov::ICompiledModel>& compiled_model,
                    ov::SoPtr<ov::IAsyncInferRequest> inner_request,
                    const std::map<std::size_t, ov::SoPtr<ov::ICompiledModel>>& variants,
+                   const std::vector<std::size_t>& decode_batch_sizes,
                    std::size_t block_size);
 
     void infer() override;
@@ -123,6 +130,7 @@ private:
     // Largest first. The caller's tensors stay in m_inner_request.
     std::map<std::size_t, ChunkRequest, std::greater<std::size_t>> m_chunk_requests;
     std::vector<std::size_t> m_chunk_sizes;
+    std::vector<std::size_t> m_decode_batch_sizes;
     ChunkRequest m_tail_request;
 
     // The chunked path's result, served by get_tensor().
