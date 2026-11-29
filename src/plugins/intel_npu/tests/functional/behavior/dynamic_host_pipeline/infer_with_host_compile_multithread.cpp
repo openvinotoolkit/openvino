@@ -893,7 +893,7 @@ const std::vector<ov::AnyMap> mtConfigs = {
     },
 };
 
-const std::vector<std::string> mtModelNames = {"ESPCN_x2_DynHW_H540xW720"};
+const std::vector<std::string> mtModelNames = {"ESPCN_x2_DynHW_H504xW672"};
 
 INSTANTIATE_TEST_SUITE_P(smoke_BehaviorTests,
                          InferWithHostCompileMultithreadTests,
