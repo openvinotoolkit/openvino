@@ -279,6 +279,9 @@ public:
     int64_t get_current_iteration_num() const { const int64_t NOT_AVAILABLE=-112233; return NOT_AVAILABLE; }
 #endif
 
+    /// @brief Invalidate the recording of the previous iteration (UIA-1b: callable by primitive_inst::bind_output_tensor)
+    void invalidate_recording();
+
 private:
     using output_chains_map = std::map<primitive_id, std::vector<primitive_inst*>>;
     uint32_t net_id = 0;
@@ -331,8 +334,6 @@ private:
 
     std::shared_ptr<ShapePredictor> _shape_predictor;
 
-    /// @brief Invalidate the recording of the previous iteration
-    void invalidate_recording();
     /// @brief Prepares record and replay session
     /// @note expects that exec_order is constructed
     void prepare_record_replay();

@@ -161,6 +161,8 @@ void lora_inst::update_output_memory() {
             _mem_allocated = false;
             clear_output_memory();
             _outputs = allocate_outputs(nullptr, false, is_dynamic());
+            for (size_t i = 0; i < _outputs.size(); ++i)
+                note_allocated_output(i);
             _mem_allocated = true;
             set_flag(ExecutionFlags::MEMORY_CHANGED);
             set_flag(ExecutionFlags::ARG_UPDATE_REQUIRED);
@@ -177,14 +179,7 @@ void lora_inst::update_output_memory() {
     GPU_DEBUG_TRACE_DETAIL << id() << " : update_output_memory with mem of input " << get_node().get_dependency(0).id()
                            << " : " << input_memory_ptr()->buffer_ptr() << std::endl;
 
-    // Can_be_optimized nodes are allocating from memory_pool too. In this case,
-    // we need release the legacy output memory from memory pool explicitly.
-    if (_mem_allocated && static_cast<bool>(_outputs[0]) &&
-        _node->get_program().get_config().get_enable_memory_pool()) {
-        _network.get_memory_pool().release_memory(_outputs[0].get(), _node->get_unique_id(), _node->id(), _network.get_id());
-    }
-
-    _outputs[0] = _network.get_engine().reinterpret_buffer(*input_memory_ptr(), _impl_params->get_output_layout());
+    bind_output_alias_of_input(0, 0, _impl_params->get_output_layout());
     _mem_allocated = false;
     set_flag(ExecutionFlags::MEMORY_CHANGED);
     set_flag(ExecutionFlags::ARG_UPDATE_REQUIRED);

@@ -49,6 +49,25 @@ class typed_primitive_inst;
 class PrimitiveInstTestHelper;
 struct ImplementationManager;
 
+// UIA-1b: per output port memory state (spec 3.6.1). The state is bookkeeping next to the legacy _mem_allocated flag in this slice; the
+// only writers are bind_output_tensor() / detach_output_tensor() / adopt_allocated_output() and the few sites that assign _outputs directly
+// and then call note_output_state().
+enum class port_mem_state : uint8_t {
+    unbound = 0,           // _outputs[port] == nullptr
+    pool_owned = 1,        // obtained from memory_pool by this port
+    direct_owned = 2,      // private engine allocation
+    aliased_borrowed = 3,  // borrowed from a provider (input/holder/variable/ext block), never returned to the pool
+    external_locked = 4    // set by the host API (network::set_output_memory) only
+};
+
+// Where an aliased_borrowed port got its buffer: used to detect that the provider swapped its block since binding.
+struct port_provider_ref {
+    const class primitive_inst* provider = nullptr;
+    uint16_t provider_port = 0;
+    const MemoryTracker* bound_tracker = nullptr;
+    size_t bound_offset = 0;
+};
+
 struct BufferDescriptor {
     explicit BufferDescriptor(const layout& l, bool lockable = false, bool shareable = true)
         : m_lockable(lockable), m_shareable(shareable), m_layout(l) {}
@@ -469,6 +488,34 @@ public:
     std::shared_ptr<const PType> get_typed_desc() const { return _impl_params->typed_desc<PType>(); }
 
     virtual void update_output_memory() {}
+
+    // UIA-1b: the single primitive that re-points an output port. Releases pool memory the port owned when it is replaced (legacy
+    // _mem_allocated condition, unchanged), re-interprets the target to target_layout (reinterpret=false keeps the target object, used by
+    // reorder when it does not require reinterpretation), refreshes state/provider, and when the buffer really changed marks the direct
+    // users with the persistent ARG_UPDATE_REQUIRED and invalidates record/replay. Returns true when something changed.
+    bool bind_output_tensor(size_t port, memory::ptr target_mem, const layout& target_layout, port_mem_state new_state,
+                            const primitive_inst* provider = nullptr, size_t provider_port = 0, bool reinterpret = true);
+    // Alias idiom of the in-place nodes: output `port` becomes a (re-interpreted) view of dependency `dep_idx`; provider = that dependency.
+    bool bind_output_alias_of_input(size_t port, size_t dep_idx, const layout& target_layout, bool reinterpret = true) {
+        const auto& dep = dependencies().at(dep_idx);
+        return bind_output_tensor(port, dep.first->output_memory_ptr(static_cast<size_t>(dep.second)), target_layout, port_mem_state::aliased_borrowed,
+                                  dep.first, static_cast<size_t>(dep.second), reinterpret);
+    }
+    // Returns pool memory (when owned) and unbinds the port.
+    void detach_output_tensor(size_t port);
+    // Records the state of a port whose _outputs[port] was assigned by one of the legacy direct writers.
+    void note_output_state(size_t port, port_mem_state state, const primitive_inst* provider = nullptr, size_t provider_port = 0);
+    // State of a freshly allocated output: pool_owned when the memory came from the pool, direct_owned otherwise.
+    void note_allocated_output(size_t port);
+    port_mem_state get_output_mem_state(size_t port = 0) const {
+        return port < _output_mem_states.size() ? _output_mem_states[port] : port_mem_state::unbound;
+    }
+    const port_provider_ref& get_output_provider(size_t port = 0) const {
+        static const port_provider_ref none{};
+        return port < _output_providers.size() ? _output_providers[port] : none;
+    }
+    // True when the port borrows from a provider whose buffer (tracker or offset) is no longer the one bound.
+    bool output_provider_swapped(size_t port = 0) const;
     void clear_output_memory();
     // Unlike clear_output_memory(), also returns pool-owned output memory so the next allocation can reuse it.
     void release_and_clear_output_memory();
@@ -524,6 +571,14 @@ protected:
     // buffer or attach input as output
     // depending on reshape_node.is_in_place())
     std::vector<memory::ptr> _outputs;
+    std::vector<port_mem_state> _output_mem_states;
+    std::vector<port_provider_ref> _output_providers;
+    void ensure_port_state_size() {
+        if (_output_mem_states.size() < _outputs.size()) {
+            _output_mem_states.resize(_outputs.size(), port_mem_state::unbound);
+            _output_providers.resize(_outputs.size());
+        }
+    }
     // Borrowed view of a remote output tensor while a runtime-skippable permute stays optimized out.
     memory::ptr _remote_permute_output_alias;
 

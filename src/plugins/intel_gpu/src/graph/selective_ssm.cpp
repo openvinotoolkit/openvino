@@ -87,6 +87,7 @@ void selective_ssm_inst::update_empty_sequence_output() {
     if (!empty_sequence) {
         if (_state_output_aliased) {
             _outputs[1] = std::move(_state_output_memory);
+            note_allocated_output(1);  // the memory the generic path had allocated before the empty-sequence alias
             _max_output_layout_count[1] = _state_output_max_layout_count;
             _state_output_max_layout_count = 0;
             _state_output_aliased = false;
@@ -104,6 +105,7 @@ void selective_ssm_inst::update_empty_sequence_output() {
     if (!_outputs[0]) {
         auto dummy = _network.get_engine().allocate_memory(layout{{1}, data_types::u8, format::bfyx});
         _outputs[0] = _network.get_engine().reinterpret_buffer(*dummy, sequence_output_layout);
+        note_output_state(0, port_mem_state::direct_owned);
         _max_output_layout_count[0] = 0;
         set_flag(ExecutionFlags::MEMORY_CHANGED);
     }
@@ -116,6 +118,7 @@ void selective_ssm_inst::update_empty_sequence_output() {
 
     if (!_outputs[1] || !_network.get_engine().is_the_same_buffer(*_outputs[1], *state_input)) {
         _outputs[1] = state_input;
+        note_output_state(1, port_mem_state::aliased_borrowed, dependencies().at(5).first, static_cast<size_t>(dependencies().at(5).second));
         _max_output_layout_count[1] = state_input->get_layout().get_linear_size();
         set_flag(ExecutionFlags::MEMORY_CHANGED);
     }

@@ -297,18 +297,8 @@ void reorder_inst::update_output_memory() {
 
     GPU_DEBUG_TRACE_DETAIL << id() << " : update_output_memory with mem of input " << get_node().get_dependency(0).id()
                            << " : " << input_memory_ptr()->buffer_ptr() << std::endl;
-    // Can_be_optimized nodes are allocating from memory_pool too. In this case,
-    // we need release the legacy output memory from memory pool explicitly.
-    if (static_cast<bool>(_outputs[0]) &&
-        get_node().get_program().get_config().get_enable_memory_pool()) {
-        _network.get_memory_pool().release_memory(_outputs[0].get(), get_node().get_unique_id(), get_node().id(), _network.get_id());
-    }
-
-    if (requires_reinterpret()) {
-        _outputs[0] = _network.get_engine().reinterpret_buffer(input_memory(), get_output_layout());
-    } else {
-        _outputs[0] = input_memory_ptr();
-    }
+    // without requires_reinterpret() the input object itself is the output (no re-interpretation)
+    bind_output_alias_of_input(0, 0, get_output_layout(), requires_reinterpret());
     _mem_allocated = false;
 }
 }  // namespace cldnn

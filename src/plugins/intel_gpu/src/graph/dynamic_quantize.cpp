@@ -174,13 +174,7 @@ void dynamic_quantize_inst::update_output_memory() {
 
     OPENVINO_ASSERT(input_memory_ptr() != nullptr, "[GPU] Failed to reuse input in ", id(), " primitive: input memory was not allocated");
 
-    // Can_be_optimized nodes are allocating from memory_pool too. In this case,
-    // we need release the legacy output memory from memory pool explicitly.
-    if (_mem_allocated && static_cast<bool>(_outputs[0]) && get_node().get_program().get_config().get_enable_memory_pool()) {
-        _network.get_memory_pool().release_memory(_outputs[0].get(), get_node().get_unique_id(), get_node().id(), _network.get_id());
-    }
-
-    _outputs[0] = _network.get_engine().reinterpret_buffer(*input_memory_ptr(), _impl_params->get_output_layout(0));
+    bind_output_alias_of_input(0, 0, _impl_params->get_output_layout(0));
     _mem_allocated = false;
 }
 }  // namespace cldnn

@@ -47,5 +47,6 @@ std::string assign_inst::to_string(const assign_node& node) {
 
 void assign_inst::on_execute() {
     _outputs[0] = input_memory_ptr(0);
+    note_output_state(0, port_mem_state::aliased_borrowed, dependencies().front().first, static_cast<size_t>(dependencies().front().second));
 }
 } // namespace cldnn

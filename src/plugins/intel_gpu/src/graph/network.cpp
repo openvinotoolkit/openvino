@@ -717,6 +717,10 @@ std::vector<event::ptr> network::set_output_memory(const primitive_id& id, memor
         }
     }
 
+    // UIA-1b: the host API pins the memory of the output instance (state external_locked; informational, internal code paths still follow the
+    // legacy is_output() rules)
+    if (p_inst->output_memory_ptr())
+        p_inst->note_output_state(0, port_mem_state::external_locked);
     return ret_ev;
 }
 

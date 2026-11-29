@@ -160,20 +160,12 @@ void moe_mask_gen_reshape_inst::update_output_memory() {
             return;
         }
     }
-    if (_mem_allocated && get_node().get_program().get_config().get_enable_memory_pool()) {
-        for (size_t i = 0; i < _outputs.size(); ++i) {
-            if (static_cast<bool>(_outputs[i])) {
-                _network.get_memory_pool().release_memory(_outputs[i].get(), get_node().get_unique_id(), get_node().id(), _network.get_id());
-            }
-        }
+    // port k borrows dependency k; every port returns its owned pool block (flag still set) before the flag is cleared
+    if (_outputs.size() < 4)
+        _outputs.resize(4);
+    for (size_t i = 0; i < 4; ++i) {
+        bind_output_alias_of_input(i, i, _impl_params->get_output_layout(i));
     }
     _mem_allocated = false;
-
-    _outputs = {
-        _network.get_engine().reinterpret_buffer(input_memory(0), _impl_params->get_output_layout(0)),
-        _network.get_engine().reinterpret_buffer(input_memory(1), _impl_params->get_output_layout(1)),
-        _network.get_engine().reinterpret_buffer(input_memory(2), _impl_params->get_output_layout(2)),
-        _network.get_engine().reinterpret_buffer(input_memory(3), _impl_params->get_output_layout(3))
-    };
 }
 }  // namespace cldnn
