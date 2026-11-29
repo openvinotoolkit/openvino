@@ -1,0 +1,27 @@
+{
+  "name": "openvino",
+  "description": "OpenVINO agent skills for model conversion, runtime plugins, GenAI, and toolkit development",
+  "owner": {
+    "name": "openvinotoolkit"
+  },
+  "plugins": [
+    {
+      "name": "openvino",
+      "displayName": "OpenVINO",
+      "source": "./plugins/openvino",
+      "description": "Skills for converting models to OpenVINO IR, choosing CPU/GPU/NPU runtime plugins, GenAI/LLM serving, and contributing to the OpenVINO toolkit.",
+      "category": "development",
+      "keywords": [
+        "openvino",
+        "inference",
+        "genai",
+        "llm",
+        "cpu",
+        "gpu",
+        "npu",
+        "model-conversion",
+        "agent-skills"
+      ]
+    }
+  ]
+}

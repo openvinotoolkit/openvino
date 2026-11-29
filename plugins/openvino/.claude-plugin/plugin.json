@@ -1,0 +1,22 @@
+{
+  "name": "openvino",
+  "version": "0.1.0",
+  "description": "Skills for converting models to OpenVINO IR, choosing CPU/GPU/NPU runtime plugins, GenAI/LLM serving, and contributing to the OpenVINO toolkit.",
+  "author": {
+    "name": "openvinotoolkit"
+  },
+  "homepage": "https://docs.openvino.ai/",
+  "repository": "https://github.com/openvinotoolkit/openvino",
+  "license": "Apache-2.0",
+  "keywords": [
+    "openvino",
+    "inference",
+    "genai",
+    "llm",
+    "cpu",
+    "gpu",
+    "npu",
+    "model-conversion",
+    "agent-skills"
+  ]
+}

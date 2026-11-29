@@ -120,6 +120,22 @@ Learn how to run LLMs and GenAI with [Samples](https://github.com/openvinotoolki
 
 [Developer documentation](./docs/dev/index.md) focuses on the OpenVINO architecture and describes [building](./docs/dev/build.md)  and [contributing](./CONTRIBUTING.md) processes.
 
+## Agent skills marketplace
+
+This repository ships an agent-agnostic skills marketplace for OpenVINO (model conversion, CPU/GPU/NPU plugins, GenAI/LLM serving, and contributor skills). Primary entry: [`.agents/plugins/marketplace.json`](.agents/plugins/marketplace.json). Plugin package: [`plugins/openvino`](plugins/openvino).
+
+```sh
+# Codex
+codex plugin marketplace add openvinotoolkit/openvino
+codex plugin add openvino@openvino
+
+# Claude Code
+claude plugin marketplace add openvinotoolkit/openvino
+claude plugin install openvino@openvino
+```
+
+See [`plugins/openvino/README.md`](plugins/openvino/README.md) for details. Skills also remain available locally under [`.claude/skills`](.claude/skills) (linked from [`.agents/skills`](.agents/skills)).
+
 ## OpenVINO Ecosystem
 
 ### OpenVINO Tools
