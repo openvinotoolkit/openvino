@@ -4959,6 +4959,41 @@
         "filename": "mmproj-model-f16-4x.gguf",
         "header_sha256": "f26291dbc3764d0880fa2cac77c78fccc1858f59882c8c429d6f52c1f3df33db"
       }
+    },
+    {
+      "id": "inkling2_loop--inkling-2-mini-q8_0--39193290",
+      "architecture": "inkling2_loop",
+      "input_modes": ["ids", "embeds"],
+      "models": [
+        "Inkling-2-Mini-Q8_0.gguf",
+        "ggml-org/Inkling-2-Mini-GGUF/Inkling-2-Mini-Q8_0.gguf"
+      ],
+      "recipe": "recipes/inkling2_loop--inkling-2-mini-q8_0--39193290.json",
+      "reference": "references/inkling2_loop--inkling-2-mini-q8_0--39193290.json",
+      "source": {
+        "repository": "ggml-org/Inkling-2-Mini-GGUF",
+        "revision": "0bdc580634ceac4c4d921f452777bf44228de9af",
+        "filename": "Inkling-2-Mini-Q8_0.gguf",
+        "header_sha256": "39193290b90cf7331a00c7d3b8daf2abc815f7674cb27baa93f8959e978dc692"
+      }
+    },
+    {
+      "id": "clip--mmproj-inkling-2-mini-q8_0--633e3e43",
+      "architecture": "clip",
+      "models": [
+        "ggml-org/Inkling-2-Mini-GGUF/mmproj-Inkling-2-Mini-Q8_0.gguf"
+      ],
+      "recipe": "recipes/clip--mmproj-inkling-2-mini-q8_0--633e3e43.json",
+      "reference": "references/clip--mmproj-inkling-2-mini-q8_0--633e3e43.json",
+      "projectors": [
+        "vision.inkling2v"
+      ],
+      "source": {
+        "repository": "ggml-org/Inkling-2-Mini-GGUF",
+        "revision": "0bdc580634ceac4c4d921f452777bf44228de9af",
+        "filename": "mmproj-Inkling-2-Mini-Q8_0.gguf",
+        "header_sha256": "633e3e438851f9abfa55d65b88bf3bd78b9bbc4410e90aa97b00a6aa37991c48"
+      }
     }
   ]
 }
