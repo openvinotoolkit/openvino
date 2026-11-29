@@ -451,6 +451,28 @@ TEST(SwitchPolicyTest, withTheDevicesListedByTheUserAPreferredDeviceIsTakenBackW
     EXPECT_TRUE(policy.decide(input).stay);
 }
 
+TEST(SwitchPolicyTest, noDeviceIsChosenBeforeTheModelIsReadyOnItUnlessTheHomeDeviceCannotServe) {
+    SwitchPolicy policy;
+    auto input = switch_input("GPU.0", "NPU.4000");
+    input.current_over_threshold = true;
+    input.current_estimate = microseconds(5000);
+    input.others = {other("NPU.4000", microseconds(2000), 2)};
+    input.others[0].ready = false;
+    // over its threshold and a faster device is known, but it is still being compiled: no request waits for it
+    auto decision = policy.decide(input);
+    EXPECT_TRUE(decision.stay);
+    EXPECT_EQ(decision.reason, SwitchReason::NothingElseAllowed);
+    input.current_over_threshold = false;
+    EXPECT_TRUE(policy.decide(input).stay);
+    // once it is ready, it is taken
+    input.others[0].ready = true;
+    EXPECT_EQ(policy.decide(input).target, "NPU.4000");
+    // a home device that cannot serve is left for any device, ready or not
+    input.others[0].ready = false;
+    input.current_available = false;
+    EXPECT_EQ(policy.decide(input).target, "NPU.4000");
+}
+
 TEST(SwitchPolicyTest, theLowPowerDeviceInLowPowerModeIsFollowed) {
     SwitchPolicy policy;
     auto input = switch_input("GPU.0", "NPU.4000");

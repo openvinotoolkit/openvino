@@ -106,12 +106,13 @@ SwitchDecision SwitchPolicy::decide(const SwitchInput& input) const {
         return {false, input.proposed, SwitchReason::FirstSelection};
     }
     // a device may be chosen without a measurement only while it is under its threshold; with a fresh estimate any
-    // device that did not fail may be chosen
+    // device that did not fail may be chosen. None is chosen before the model is ready on it, so that no request
+    // waits for a compilation; only a home device that cannot serve any more is left for one that is not ready
     const auto blind_usable = [](const SwitchCandidate& c) {
-        return c.allowed && !c.cooling_down;
+        return c.allowed && c.ready && !c.cooling_down;
     };
     const auto measured_usable = [](const SwitchCandidate& c) {
-        return c.available && !c.cooling_down && c.estimate.has_value();
+        return c.available && c.ready && !c.cooling_down && c.estimate.has_value();
     };
     const SwitchCandidate* fastest = nullptr;
     for (const auto& c : input.others) {
