@@ -102,6 +102,31 @@ struct scatter_elements_update_impl : typed_primitive_impl_ocl<scatter_elements_
         update_shapes(*_kernel_data.params, impl_param);
         (_kernel_data.update_dispatch_data_func)(*_kernel_data.params, _kernel_data);
     }
+
+    using parent::set_arguments_impl;
+    // UIA-2b-scatter: see scatter_update_impl. Only Reduction::NONE has the two-kernel layout [copy, update] and is a pure overwrite.
+    void set_arguments_impl(typed_primitive_inst<scatter_elements_update>& instance) override {
+        if (!scatter_nocopy::enabled(instance.get_node()) || _kernel_data.params == nullptr || is_cpu()) {
+            parent::set_arguments_impl(instance);
+            return;
+        }
+        auto& params = static_cast<kernel_params_t&>(*_kernel_data.params);
+        if (params.mode != kernel_selector::ScatterUpdateReduction::NONE || _kernel_data.kernels.size() != 2) {
+            parent::set_arguments_impl(instance);
+            return;
+        }
+        auto& copy_kernel = _kernel_data.kernels[0];
+        const bool want = scatter_nocopy::wanted(instance);
+        // the value of the copy stage without the in-place state, as computed by ScatterElementsUpdateKernelRef::SkipKernelExecution
+        const bool head_skip = (params.outputs[0].LogicalSize() != 0 && params.outputs[0] != params.inputs[0])
+                                   ? false
+                                   : kernel_selector::KernelData::SkipKernelExecution(static_cast<const kernel_selector::base_params&>(params));
+        params.is_inplace = false;
+        copy_kernel.skip_execution = head_skip;
+        parent::set_arguments_impl(instance);
+        params.is_inplace = want;
+        copy_kernel.skip_execution = head_skip || want;
+    }
 };
 
 std::unique_ptr<primitive_impl> ScatterElementsUpdateImplementationManager::create_impl(const program_node& node, const kernel_impl_params& params) const {

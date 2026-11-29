@@ -11,7 +11,17 @@
 
 #include "scatter_elements_update_shape_inference.hpp"
 
+#include "inplace_proposal_guard.h"
+#include "program_node.h"
+
 namespace cldnn {
+
+template <>
+void primitive_type_base<scatter_elements_update>::propose_inplace_bindings(program_node& node) const {
+    // reductions read the destination, only Reduction::NONE is a pure overwrite
+    const bool none = node.as<scatter_elements_update>().get_primitive()->mode == ov::op::v12::ScatterElementsUpdate::Reduction::NONE;
+    scatter_nocopy::propose(node, none);
+}
 GPU_DEFINE_PRIMITIVE_TYPE_ID(scatter_elements_update)
 
 layout scatter_elements_update_inst::calc_output_layout(scatter_elements_update_node const& node, kernel_impl_params const& impl_param) {
@@ -63,7 +73,11 @@ void scatter_elements_update_inst::on_execute() {
 }
 
 void scatter_elements_update_inst::update_output_memory() {
-    if (!can_be_optimized() || is_output() || _impl_params->is_dynamic()) {
+    if (!can_be_optimized()) {
+        scatter_nocopy_update_output_memory(*this);
+        return;
+    }
+    if (is_output() || _impl_params->is_dynamic()) {
         return;
     }
 

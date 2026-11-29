@@ -9,6 +9,26 @@
 #include <string>
 
 namespace cldnn {
+struct program_node;
+
+// UIA-2b-scatter: dynamic ScatterUpdate / ScatterElementsUpdate(NONE) / ScatterNDUpdate may write in place into the buffer of dep(0) instead of
+// copying it first. Sub-switch enable_scatter_inplace_nocopy (default off). The compile-time proposal is an overwrite_optional edge on port 0 (on top of the
+// conditional-skip view), the war_safe planner keeps or vetoes it, the runtime binding below follows the surviving contract.
+namespace scatter_nocopy {
+// sub-switch ON, enable_inplace_conflict_resolution ON, in-order queue, non-body program
+bool enabled(const program_node& node);
+// enabled() and the compiled contract of port 0 is overwrite_optional (not vetoed) and the node is not a network output
+bool spec_active(const program_node& node);
+// spec_active() and the live state allows the alias: no fused ops, identical in/out layout, dep(0) memory present, non-CPU impl
+bool wanted(const primitive_inst& inst);
+// Compile-time proposal (called from propose_inplace_bindings). Upgrades the conditional-skip view of port 0 to overwrite_optional.
+bool propose(program_node& node, bool reduction_is_none);
+}  // namespace scatter_nocopy
+
+// Runtime binding of the output to dep(0) for the in-place (no copy) rounds. A friend of the three typed instances (access to the protected members).
+template <class Inst>
+void scatter_nocopy_update_output_memory(Inst& self);
+
 template <>
 struct typed_program_node<scatter_update> : public typed_program_node_base<scatter_update> {
 private:
@@ -39,9 +59,48 @@ public:
     typed_primitive_inst(network& network, scatter_update_node const& desc);
     void update_output_memory() override;
 
+    template <class Inst>
+    friend void scatter_nocopy_update_output_memory(Inst& self);
+
 private:
     void on_execute() override;
 };
 
 using scatter_update_inst = typed_primitive_inst<scatter_update>;
+
+template <class Inst>
+void scatter_nocopy_update_output_memory(Inst& self) {
+    if (self._node == nullptr || !scatter_nocopy::spec_active(*self._node) || self.can_be_optimized() || self.is_output() || self._impl_params->is_dynamic()) {
+        return;
+    }
+    self.build_deps();
+    auto& engine = self._network.get_engine();
+    const bool aliased = !self._outputs.empty() && static_cast<bool>(self._outputs[0]) && self.dep_memory_ptr(0) != nullptr &&
+                         engine.is_the_same_buffer(*self._outputs[0], *self.dep_memory_ptr(0));
+    if (!scatter_nocopy::wanted(self)) {
+        if (aliased) {
+            // the alias is no longer allowed in this round: take an own buffer again
+            self._mem_allocated = false;
+            self.clear_output_memory();
+            self._outputs = self.allocate_outputs(nullptr, false, self.is_dynamic());
+            for (size_t i = 0; i < self._outputs.size(); ++i) {
+                self.note_allocated_output(i);
+            }
+            self._mem_allocated = true;
+            self.set_flag(ExecutionFlags::MEMORY_CHANGED);
+            self.set_flag(ExecutionFlags::ARG_UPDATE_REQUIRED);
+            self.set_arguments();
+        }
+        return;
+    }
+    if (aliased && self._outputs[0]->get_layout().identical(self._impl_params->get_output_layout())) {
+        return;
+    }
+    self.bind_output_alias_of_input(0, 0, self._impl_params->get_output_layout());
+    self._mem_allocated = false;
+    self.set_flag(ExecutionFlags::MEMORY_CHANGED);
+    self.set_flag(ExecutionFlags::ARG_UPDATE_REQUIRED);
+    // the kernel list of the impl depends on the binding (the copy stage is skipped on the aliased output): refresh it right now
+    self.set_arguments();
+}
 }  // namespace cldnn

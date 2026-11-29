@@ -79,6 +79,26 @@ public:
         update_shapes(*_kernel_data.params, impl_param);
         (_kernel_data.update_dispatch_data_func)(*_kernel_data.params, _kernel_data);
     }
+
+    using parent::set_arguments_impl;
+    // UIA-2b-scatter: the copy stage (kernel 0) is skipped while the output aliases dep(0). The state lives in params.is_inplace (read by the dispatch
+    // update function of the kernel selector) and is re-derived from the live binding on every set_arguments(), which every flip of the binding
+    // requests. Kernel 0 always gets its arguments, so that a later flip back to the copying mode never runs it with stale ones.
+    void set_arguments_impl(typed_primitive_inst<scatter_update>& instance) override {
+        if (!scatter_nocopy::enabled(instance.get_node()) || _kernel_data.kernels.size() != 2 || _kernel_data.params == nullptr || is_cpu()) {
+            parent::set_arguments_impl(instance);
+            return;
+        }
+        auto& params = static_cast<kernel_params_t&>(*_kernel_data.params);
+        auto& copy_kernel = _kernel_data.kernels[0];
+        const bool want = scatter_nocopy::wanted(instance);
+        params.is_inplace = false;
+        const bool head_skip = kernel_selector::KernelData::SkipKernelExecution(static_cast<const kernel_selector::base_params&>(params));
+        copy_kernel.skip_execution = head_skip;
+        parent::set_arguments_impl(instance);
+        params.is_inplace = want;
+        copy_kernel.skip_execution = head_skip || want;
+    }
 };
 
 

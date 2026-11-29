@@ -5,6 +5,7 @@
 #pragma once
 #include "intel_gpu/primitives/scatter_nd_update.hpp"
 #include "primitive_inst.h"
+#include "scatter_update_inst.h"
 #include <string>
 
 namespace cldnn {
@@ -37,6 +38,9 @@ public:
 public:
     typed_primitive_inst(network& network, scatter_nd_update_node const& desc);
     void update_output_memory() override;
+
+    template <class Inst>
+    friend void scatter_nocopy_update_output_memory(Inst& self);
 
 private:
     void on_execute() override;

@@ -10,8 +10,15 @@
 
 #include "scatter_nd_base_shape_inference.hpp"
 #include "openvino/op/scatter_nd_update.hpp"
+#include "inplace_proposal_guard.h"
+#include "program_node.h"
 
 namespace cldnn {
+
+template <>
+void primitive_type_base<scatter_nd_update>::propose_inplace_bindings(program_node& node) const {
+    scatter_nocopy::propose(node, true);
+}
 GPU_DEFINE_PRIMITIVE_TYPE_ID(scatter_nd_update)
 
 layout scatter_nd_update_inst::calc_output_layout(scatter_nd_update_node const& node, kernel_impl_params const& impl_param) {
@@ -74,7 +81,11 @@ void scatter_nd_update_inst::on_execute() {
 }
 
 void scatter_nd_update_inst::update_output_memory() {
-    if (!can_be_optimized() || is_output() || _impl_params->is_dynamic()) {
+    if (!can_be_optimized()) {
+        scatter_nocopy_update_output_memory(*this);
+        return;
+    }
+    if (is_output() || _impl_params->is_dynamic()) {
         return;
     }
 
