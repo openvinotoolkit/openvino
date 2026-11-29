@@ -79,8 +79,6 @@ const char* to_string(SwitchReason reason) {
         return "unchanged";
     case SwitchReason::FirstSelection:
         return "first selection";
-    case SwitchReason::Dwell:
-        return "minimum dwell time";
     case SwitchReason::NoFasterDevice:
         return "no device known to be faster";
     case SwitchReason::NothingElseAllowed:
@@ -134,9 +132,6 @@ SwitchDecision SwitchPolicy::decide(const SwitchInput& input) const {
     }
     if (input.proposed_forced && input.proposed != input.current) {
         return {false, input.proposed, SwitchReason::LowPower};
-    }
-    if (input.now - input.current_since < m_config.min_dwell) {
-        return {true, input.current, input.proposed == input.current ? SwitchReason::Unchanged : SwitchReason::Dwell};
     }
     if (input.current_estimate) {
         const auto current = static_cast<double>(input.current_estimate->count());

@@ -248,12 +248,10 @@ TEST(RefreshPolicyTest, withoutInferenceStatsTheDataIsKeptFresh) {
 }
 
 namespace {
-SwitchInput switch_input(const char* current, const char* proposed, milliseconds served) {
+SwitchInput switch_input(const char* current, const char* proposed) {
     SwitchInput input;
     input.current = current;
     input.proposed = proposed;
-    input.now = at(milliseconds(10000));
-    input.current_since = at(milliseconds(10000) - served);
     return input;
 }
 
@@ -266,22 +264,16 @@ SwitchCandidate other(const char* name, std::optional<microseconds> estimate = {
 }
 }  // namespace
 
-TEST(SwitchPolicyTest, staysOnTheSameDeviceAndWithinTheDwellTime) {
+TEST(SwitchPolicyTest, staysOnTheSameDevice) {
     SwitchPolicy policy;
-    auto input = switch_input("NPU.4000", "NPU.4000", milliseconds(5000));
+    auto input = switch_input("NPU.4000", "NPU.4000");
     input.others = {other("GPU.0")};
     EXPECT_EQ(policy.decide(input).reason, SwitchReason::Unchanged);
-    input = switch_input("NPU.4000", "GPU.0", milliseconds(500));
-    input.others = {other("GPU.0", microseconds(100), 5)};
-    input.current_estimate = microseconds(1000);
-    const auto decision = policy.decide(input);
-    EXPECT_TRUE(decision.stay);
-    EXPECT_EQ(decision.reason, SwitchReason::Dwell);
 }
 
 TEST(SwitchPolicyTest, aProposalAloneDoesNotMoveTheHomeDevice) {
     SwitchPolicy policy;
-    auto input = switch_input("NPU.4000", "GPU.0", milliseconds(5000));
+    auto input = switch_input("NPU.4000", "GPU.0");
     input.others = {other("GPU.0")};
     const auto decision = policy.decide(input);
     EXPECT_TRUE(decision.stay);
@@ -290,7 +282,7 @@ TEST(SwitchPolicyTest, aProposalAloneDoesNotMoveTheHomeDevice) {
 
 TEST(SwitchPolicyTest, aConstraintLeavesAtOnceForTheFastestAllowedDevice) {
     SwitchPolicy policy;
-    auto input = switch_input("NPU.4000", "GPU.0", milliseconds(10));
+    auto input = switch_input("NPU.4000", "GPU.0");
     input.current_over_threshold = true;
     input.others = {other("GPU.0", microseconds(3000)), other("GPU.1", microseconds(2000)), other("CPU")};
     auto decision = policy.decide(input);
@@ -310,7 +302,7 @@ TEST(SwitchPolicyTest, aConstraintLeavesAtOnceForTheFastestAllowedDevice) {
 
 TEST(SwitchPolicyTest, overItsThresholdTheHomeDeviceStaysWhenNoOtherIsAllowed) {
     SwitchPolicy policy;
-    auto input = switch_input("NPU.4000", "GPU.0", milliseconds(5000));
+    auto input = switch_input("NPU.4000", "GPU.0");
     input.current_over_threshold = true;
     input.others = {other("GPU.0", microseconds(100))};
     input.others[0].allowed = false;
@@ -328,7 +320,7 @@ TEST(SwitchPolicyTest, overItsThresholdTheHomeDeviceStaysWhenNoOtherIsAllowed) {
 
 TEST(SwitchPolicyTest, aFasterDeviceIsTakenOnlyOnceConfirmed) {
     SwitchPolicy policy;
-    auto input = switch_input("GPU.0", "GPU.0", milliseconds(5000));
+    auto input = switch_input("GPU.0", "GPU.0");
     input.current_estimate = microseconds(35000);
     input.others = {other("NPU.4000", microseconds(23000), 1)};
     EXPECT_TRUE(policy.decide(input).stay);
@@ -349,7 +341,7 @@ TEST(SwitchPolicyTest, aFasterDeviceIsTakenOnlyOnceConfirmed) {
 
 TEST(SwitchPolicyTest, aPreferredDeviceAboutAsFastIsTakenBack) {
     SwitchPolicy policy;
-    auto input = switch_input("GPU.0", "NPU.4000", milliseconds(5000));
+    auto input = switch_input("GPU.0", "NPU.4000");
     input.current_estimate = microseconds(1000);
     input.others = {other("NPU.4000", microseconds(1200))};
     input.current_rank = 1;
@@ -367,7 +359,7 @@ TEST(SwitchPolicyTest, aPreferredDeviceAboutAsFastIsTakenBack) {
 
 TEST(SwitchPolicyTest, theLowPowerDeviceInLowPowerModeIsFollowed) {
     SwitchPolicy policy;
-    auto input = switch_input("GPU.0", "NPU.4000", milliseconds(5000));
+    auto input = switch_input("GPU.0", "NPU.4000");
     input.proposed_forced = true;
     const auto decision = policy.decide(input);
     EXPECT_EQ(decision.target, "NPU.4000");
@@ -378,7 +370,6 @@ TEST(SwitchPolicyTest, aFirstSelectionIsNotHeld) {
     SwitchPolicy policy;
     SwitchInput input;
     input.proposed = "NPU.4000";
-    input.now = at(milliseconds(5000));
     const auto decision = policy.decide(input);
     EXPECT_FALSE(decision.stay);
     EXPECT_EQ(decision.target, "NPU.4000");

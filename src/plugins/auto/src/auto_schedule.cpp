@@ -352,7 +352,6 @@ void AutoSchedule::init() {
             m_context->m_device_priorities = m_compile_context[ACTUALDEVICE].request.m_meta_devices;
             const auto& initial_device = m_compile_context[ACTUALDEVICE].request.m_device_info.device_name;
             m_gate_current_device = initial_device;
-            m_current_since = std::chrono::steady_clock::now();
             m_instances.publish(ModelInstanceKey(initial_device));
             LOG_INFO_TAG("[dynamic] initial target device:%s", initial_device.c_str());
         }
@@ -703,7 +702,6 @@ void AutoSchedule::dispatch_dynamic_task(ov::threading::Task& pipeline_task, con
                              m_gate_current_device.empty() ? "none" : m_gate_current_device.c_str(),
                              device_name.c_str());
                 m_gate_current_device = device_name;
-                m_current_since = std::chrono::steady_clock::now();
                 // published before the previous device can be released by release_inactive_devices()
                 m_instances.publish(ModelInstanceKey(device_name));
                 m_decision_log.count_switch(selection.reason);
@@ -966,11 +964,9 @@ AutoSchedule::DynamicSelection AutoSchedule::select_adaptive_device() {
         return *probe;
     }
     DeviceName home;
-    Time home_since;
     {
         std::lock_guard<std::mutex> lock(m_gate_mutex);
         home = m_gate_current_device;
-        home_since = m_current_since;
     }
     // the reading of the home device is the load of this model, unless the device runs slower than at its best
     const auto home_latency = home.empty() ? std::nullopt : m_instance_stats.latency(ModelInstanceKey(home));
@@ -1038,8 +1034,6 @@ AutoSchedule::DynamicSelection AutoSchedule::select_adaptive_device() {
     input.current = home;
     input.proposed = proposed.device_name;
     input.proposed_forced = forced;
-    input.now = now;
-    input.current_since = home_since;
     const auto* home_state = constraints.find(home);
     // the low power device in low power mode is no candidate, but it may serve
     const bool home_is_forced = forced && proposed.device_name == home;

@@ -126,8 +126,6 @@ private:
     std::deque<std::pair<ov::threading::Task, DeviceName>>               m_gate_pending_tasks;
     DecisionLog                                                          m_decision_log;
     SwitchPolicy m_switch_policy;
-    // guarded by m_gate_mutex: since when the current device serves
-    Time m_current_since{};
     // the members below belong to the dynamic dispatch thread and are only used with the adaptive level set
     struct Probe {
         DeviceInformation device;

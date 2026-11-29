@@ -56,8 +56,6 @@ CandidateConstraints evaluate_constraints(const std::vector<DeviceName>& candida
                                           bool home_is_slow);
 
 struct SwitchConfig {
-    // a device keeps serving at least this long, unless it has to be left
-    std::chrono::milliseconds min_dwell{1000};
     // a device left because of a constraint is not chosen again for this long, unless the home device has to be left
     std::chrono::milliseconds cooldown{3000};
     // another device is faster when its latency times this is at most the one of the home device
@@ -84,8 +82,6 @@ struct SwitchInput {
     DeviceName proposed;
     // the low power device is proposed because the system is in low power mode: it is followed
     bool proposed_forced = false;
-    Time now{};
-    Time current_since{};
     // the current device can still be selected: it is a candidate and did not fail
     bool current_available = true;
     // the current device is at or over its threshold, once its own load is left out
@@ -100,7 +96,6 @@ struct SwitchInput {
 enum class SwitchReason {
     Unchanged,
     FirstSelection,
-    Dwell,
     NoFasterDevice,
     NothingElseAllowed,
     LowPower,

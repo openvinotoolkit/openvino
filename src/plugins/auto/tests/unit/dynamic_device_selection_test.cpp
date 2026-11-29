@@ -1741,11 +1741,11 @@ TEST_F(AutoDynamicInactiveDeviceReleaseTest, inactive_device_is_kept_without_com
     EXPECT_EQ(m_gpu0_compile_count.load(), 1);
 }
 
-TEST_F(AutoDynamicDeviceSelectionTest, adaptive_level_keeps_the_device_during_the_dwell_time) {
+TEST_F(AutoDynamicDeviceSelectionTest, adaptive_level_does_not_follow_a_proposal_of_another_device) {
     config.insert(ov::intel_auto::devices_utilization_threshold(std::map<std::string, unsigned>{{"GPU.0", 80}}));
     config.insert({"AUTO_ADAPTIVE_LEVEL", "ROUTE"});
-    // the selection moves to the CPU after the first inference, but GPU.0 is not left right away, so the CPU is
-    // never compiled
+    // the selection proposes the CPU after the first inference, but nothing says the CPU is faster, so it is never
+    // compiled
     expect_selected_devices({"GPU.0", "GPU.0", "CPU", "CPU"});
     EXPECT_CALL(*core,
                 compile_model(::testing::Matcher<const std::shared_ptr<const ov::Model>&>(_),
