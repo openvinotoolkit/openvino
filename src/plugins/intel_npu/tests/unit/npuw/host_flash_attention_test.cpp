@@ -2183,7 +2183,7 @@ TEST(HFAHostMaskTest, CatalogueContextSliceAndQuerySuffixAreReplaced) {
         expect_catalogue_mask_replaced(catalogue::Family::F1, layout);
 }
 
-TEST(HFAHostMaskTest, PropagatedQuerySuffixPreservesReplacedHostMask) {
+TEST(HFAHostMaskTest, PropagatedQuerySuffixPreservesMaskEligibility) {
     using namespace ov;
     for (int64_t kind : {npuw::NPUW_SDPA_MASK_CAUSAL, int64_t{8}, int64_t{25}}) {
         SCOPED_TRACE(kind);
@@ -2193,7 +2193,6 @@ TEST(HFAHostMaskTest, PropagatedQuerySuffixPreservesReplacedHostMask) {
             sdpa->get_rt_info().erase(npuw::NPUW_SDPA_MASK_RT_KEY);
             npuw::DetectAttentionMask().run_on_model(model);
         }
-        ASSERT_EQ(npuw::replace_hfa_host_mask(model, true), kind != 8);
         auto mask_result = std::make_shared<op::v0::Result>(sdpa->input_value(3));
         model->add_results({mask_result});
         auto result = model->get_results().front();
@@ -2209,17 +2208,12 @@ TEST(HFAHostMaskTest, PropagatedQuerySuffixPreservesReplacedHostMask) {
         ASSERT_NE(sliced, nullptr);
         ASSERT_EQ(sliced->get_input_shape(0), (Shape{1, 2, 1, 4}));
         EXPECT_EQ(npuw::find_propagated_original_query_length(sliced), std::optional<size_t>{8});
-        EXPECT_EQ(sliced->get_rt_info().count(npuw::NPUW_SDPA_MASK_RT_KEY), 0u);
-        EXPECT_EQ(sliced->get_rt_info().count(npuw::NPUW_HFA_HOST_MASK_RT_KEY), kind != 8 ? 1u : 0u);
-        if (kind != 8) {
-            EXPECT_TRUE(sliced->get_rt_info().at(npuw::NPUW_HFA_HOST_MASK_RT_KEY).as<bool>());
-            EXPECT_EQ(sliced->get_rt_info().at(npuw::NPUW_HFA_HOST_MASK_WINDOW_RT_KEY).as<int64_t>(),
-                      kind < 0 ? 0 : kind);
-        }
+        ASSERT_TRUE(sliced->get_rt_info().count(npuw::NPUW_SDPA_MASK_RT_KEY));
+        EXPECT_EQ(sliced->get_rt_info().at(npuw::NPUW_SDPA_MASK_RT_KEY).as<int64_t>(), kind);
         const auto mask = sliced->input_value(3);
         EXPECT_FALSE(npuw::replace_hfa_host_mask(model, false));
         EXPECT_EQ(sliced->input_value(3), mask);
-        EXPECT_FALSE(npuw::replace_hfa_host_mask(model, true));
+        EXPECT_EQ(npuw::replace_hfa_host_mask(model, true), kind != 8);
         EXPECT_EQ(npuw::has_hfa_host_mask(model), kind != 8);
         if (kind == 8) {
             EXPECT_EQ(sliced->input_value(3), mask);
