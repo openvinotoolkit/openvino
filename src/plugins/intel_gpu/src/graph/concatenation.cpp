@@ -152,6 +152,16 @@ concatenation_inst::typed_primitive_inst(network& network, concatenation_node co
     }
 
     if (node.can_be_optimized()) {
+        // the dependency instances are still created here (keeps the construction and allocation order); the slot binding is Pass 2a
+        build_deps();
+    }
+}
+
+void concatenation_inst::bind_slot_predecessors() {
+    if (_node == nullptr || is_dynamic() || !get_node().can_be_optimized()) {
+        return;
+    }
+    {
         build_deps();
         std::list<std::vector<std::pair<primitive_inst*, int32_t>>*> stack = {&_deps};
         while (!stack.empty()) {

@@ -852,6 +852,13 @@ void network::allocate_primitives() {
 
     auto& po = _program->get_processing_order();
 
+    // UIA-1b-ii Pass 2a: in-place concat holders bind their slot predecessors (moved out of the concatenation constructor).
+    for (const auto& node : po) {
+        if (node->is_type<concatenation>() && !node->is_dynamic() && node->can_be_optimized()) {
+            static_cast<concatenation_inst&>(*_primitives.at(node->id())).bind_slot_predecessors();
+        }
+    }
+
     // Update the output memory address of optimized-out layer if it is not valid.
     for (const auto& node : po) {
         if (node->can_be_optimized() && !node->is_dynamic() && (node->get_dependencies().empty() || !node->get_dependency(0).is_type<read_value>())) {
@@ -871,6 +878,9 @@ void network::allocate_primitives() {
         // private buffer; re-point it now (PO is topological, so writer chains converge in one pass).
         if (!node->is_dynamic()) {
             [[maybe_unused]] const bool rebind_ok = _primitives.at(node->id())->rebind_reused_eltw_output();
+            // UIA-1b-ii: a deferred writer whose dst could not be bound would otherwise run on a null output (fail at construction)
+            OPENVINO_ASSERT(rebind_ok || _primitives.at(node->id())->outputs_allocated() || node->get_dependencies().empty(),
+                            "[GPU] UIA-1b-ii: the dst of in-place writer ", node->id(), " is not bound after allocate_primitives");
 #ifndef NDEBUG
             // F5 D5: after the rebind every static in-place sum writer shares its addend's buffer (the dst must hold the addend)
             const auto& inst = _primitives.at(node->id());

@@ -358,7 +358,8 @@ bool primitive_inst::rebind_reused_eltw_output() {
     _reused_eltw_rebind_pending = false;
     const void* ctor_ptr = _reused_eltw_ctor_dst_ptr;
     _reused_eltw_ctor_dst_ptr = nullptr;
-    if (_reused_eltw_dep_idx < 0 || is_dynamic() || is_constant() || _outputs.empty() || !_outputs[0])
+    const bool deferred = !_outputs.empty() && !_outputs[0] && ctor_ptr == nullptr;  // UIA-1b-ii: the ctor could not bind dst yet
+    if (_reused_eltw_dep_idx < 0 || is_dynamic() || is_constant() || _outputs.empty() || (!_outputs[0] && !deferred))
         return true;
     // _deps may not be built yet at this point (build_insts_deps() runs after allocate_primitives()); use the node graph.
     if (!_node || static_cast<size_t>(_reused_eltw_dep_idx) >= _node->get_dependencies().size())
@@ -377,11 +378,11 @@ bool primitive_inst::rebind_reused_eltw_output() {
     if (!dep_inst || !dep_inst->outputs_allocated() || dep_inst->_outputs.empty() || !dep_inst->_outputs[0])
         return false;  // the addend buffer does not exist yet: the rebind was supposed to run but could not
     // Rebind only while dst is still the buffer bound at construction time (compared by raw pointer, no memory::ptr is held).
-    if (_outputs[0]->buffer_ptr() != ctor_ptr)
+    if (!deferred && _outputs[0]->buffer_ptr() != ctor_ptr)
         return false;  // dst was rebound externally: not ours to re-point
     auto& eng = get_network().get_engine();
     auto dep_mem = dep_inst->_outputs[0];
-    if (eng.is_the_same_buffer(*dep_mem, *_outputs[0]))
+    if (!deferred && eng.is_the_same_buffer(*dep_mem, *_outputs[0]))
         return true;
     const auto& out_layout = _impl_params->get_output_layout(0);
 #ifndef NDEBUG
@@ -3496,8 +3497,15 @@ primitive_inst::primitive_inst(network& network, const program_node& node, bool 
                                                                       /*reset*/ false);
                 eltw_inst->set_output_memory(eltw_mem, /*check*/ false);
             }
-            auto& eltw_mem = eltw_inst->output_memory();
-            auto new_mem = eltw_mem.get_engine()->reinterpret_buffer(eltw_mem, node.get_output_layout());
+            // UIA-1b-ii: an optimized-out static view dependency (reshape) is bound centrally in allocate_primitives() after all instances
+            // exist, so it may have no memory yet. The dst then stays unbound here; rebind_reused_eltw_output() (same pass, topological order)
+            // binds it to the final owner buffer. Deferred writers keep the flag so the I-F5-3 check below still sees the alias intent.
+            const bool deferred_dst = !eltw_inst->outputs_allocated() && !node.is_dynamic() && eltw_node.can_be_optimized();
+            memory::ptr new_mem = nullptr;
+            if (!deferred_dst) {
+                auto& eltw_mem = eltw_inst->output_memory();
+                new_mem = eltw_mem.get_engine()->reinterpret_buffer(eltw_mem, node.get_output_layout());
+            }
             // F19: a static oneDNN sum or binary_mul_inplace writer writes into the dep buffer; remember it so allocate_primitives()
             // can rebind dst once the dep (possibly an optimized view) has been re-pointed to its final owner.
             if (!node.is_dynamic()) {
@@ -3507,7 +3515,7 @@ primitive_inst::primitive_inst(network& network, const program_node& node, bool 
                          fused_op.typed_desc<eltwise>()->mode == eltwise_mode::prod) &&
                         fused_op.outer_dep_start_idx == reused_eltwmem_idx) {
                         _reused_eltw_dep_idx = reused_eltwmem_idx;
-                        _reused_eltw_ctor_dst_ptr = new_mem->buffer_ptr();
+                        _reused_eltw_ctor_dst_ptr = new_mem ? new_mem->buffer_ptr() : nullptr;
                         _reused_eltw_rebind_pending = true;
                         break;
                     }

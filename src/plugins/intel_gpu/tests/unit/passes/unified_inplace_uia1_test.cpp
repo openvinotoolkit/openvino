@@ -266,3 +266,47 @@ TEST(unified_inplace_uia1, T_UIA1b_6_n17_conv_consumer_same_shape_rounds) {
         EXPECT_TRUE(PrimitiveInstTestHelper::get_allocation_done_by_other(net->get_primitive("C"))) << "round " << r;
     }
 }
+
+// UIA-1b-ii: the static in-place concat slot binding (Pass 2a) and the static reshape view binding happen in network::allocate_primitives(),
+// not in the constructors. After construction (no execute) the predecessors share the holder buffer and the reshape borrows from its producer.
+TEST(unified_inplace_uia1, T_UIA1b_7_static_slot_and_view_bound_after_construction) {
+    auto& eng = get_test_engine();
+    topology t;
+    t.add(input_layout("in1", layout{ov::PartialShape{1, 4, 3, 2}, data_types::f32, format::bfyx}));
+    t.add(input_layout("in2", layout{ov::PartialShape{1, 5, 3, 2}, data_types::f32, format::bfyx}));
+    t.add(activation("P1", input_info("in1"), activation_func::abs));
+    t.add(activation("P2", input_info("in2"), activation_func::relu));
+    t.add(concatenation("C", {input_info("P1"), input_info("P2")}, 1));
+    t.add(reshape("R", input_info("C"), false, {1, 9, 6}, ov::PartialShape{1, 9, 6}, reshape::reshape_mode::base));
+    t.add(activation("U", input_info("R"), activation_func::abs));
+    auto net = get_network(eng, t, uia1b_cfg(eng), get_test_stream_ptr(), false);
+    auto c = net->get_primitive("C");
+    if (!c->get_node().can_be_optimized())
+        GTEST_SKIP() << "the concat is not in place in this configuration (uncovered)";
+    auto p1 = net->get_primitive("P1");
+    auto p2 = net->get_primitive("P2");
+    auto r = net->get_primitive("R");
+    ASSERT_TRUE(c->output_memory_ptr() && p1->output_memory_ptr() && p2->output_memory_ptr());
+    EXPECT_TRUE(eng.is_the_same_buffer(*p1->output_memory_ptr(), *c->output_memory_ptr()));
+    EXPECT_TRUE(eng.is_the_same_buffer(*p2->output_memory_ptr(), *c->output_memory_ptr()));
+    EXPECT_EQ(p1->get_output_mem_state(0), port_mem_state::aliased_borrowed);
+    ASSERT_TRUE(r->get_node().can_be_optimized());
+    ASSERT_TRUE(r->output_memory_ptr());
+    EXPECT_TRUE(eng.is_the_same_buffer(*r->output_memory_ptr(), *c->output_memory_ptr()));
+    EXPECT_EQ(r->get_output_mem_state(0), port_mem_state::aliased_borrowed);
+    // numerics
+    auto m1 = uia1b_mem(eng, ov::PartialShape{1, 4, 3, 2}, 1);
+    auto m2 = uia1b_mem(eng, ov::PartialShape{1, 5, 3, 2}, 2);
+    auto v1 = uia1b_read(m1);
+    auto v2 = uia1b_read(m2);
+    net->set_input_data("in1", m1);
+    net->set_input_data("in2", m2);
+    auto outs = net->execute();
+    auto got = uia1b_read(outs.at("U").get_memory());
+    std::vector<float> ref;
+    for (float v : v1) ref.push_back(std::abs(v));
+    for (float v : v2) ref.push_back(std::max(v, 0.f));
+    for (auto& v : ref) v = std::abs(v);
+    ASSERT_EQ(got.size(), ref.size());
+    EXPECT_EQ(got, ref);
+}
