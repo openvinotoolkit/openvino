@@ -195,10 +195,19 @@ struct loop_impl : typed_primitive_impl<loop> {
             return ev;
         }
 
+        // UIA-1b (NEW-3b): an external input buffer swapped under an unchanged layout leaves the body bound to the old buffer (preprocessing runs
+        // once per shape). Redo only the input side: output mappings own state that must survive.
+        if (instance.preproc_memories_done && instance.external_inputs_rebound()) {
+            instance.backedge_memory_mappings.clear();
+            instance.concatenated_input_mem_mappings.clear();
+            instance.preproc_memories_done = false;
+        }
+
         if (!instance.preproc_memories_done) {
             instance.preprocess_output_memory(num_iterations);
             instance.preprocess_input_memory(num_iterations);
             instance.preprocess_backedge_memory();
+            instance.snapshot_external_inputs();
             instance.preproc_memories_done = true;
         }
 

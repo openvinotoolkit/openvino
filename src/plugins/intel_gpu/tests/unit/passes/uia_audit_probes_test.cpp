@@ -1312,16 +1312,16 @@ void new3b_check(int mode, bool dynamic) {
 }
 }  // namespace
 
-TEST(uia_new3b_loop_input_rebind, DISABLED_static_backedge_initial_follows_new_input_buffer) {
+TEST(uia_new3b_loop_input_rebind, static_backedge_initial_follows_new_input_buffer) {
     new3b_check(0, false);
 }
-TEST(uia_new3b_loop_input_rebind, DISABLED_static_plain_body_input_follows_new_input_buffer) {
+TEST(uia_new3b_loop_input_rebind, static_plain_body_input_follows_new_input_buffer) {
     new3b_check(1, false);
 }
 TEST(uia_new3b_loop_input_rebind, DISABLED_dynamic_backedge_initial_follows_new_input_buffer) {
     new3b_check(0, true);
 }
-TEST(uia_new3b_loop_input_rebind, DISABLED_dynamic_plain_body_input_follows_new_input_buffer) {
+TEST(uia_new3b_loop_input_rebind, dynamic_plain_body_input_follows_new_input_buffer) {
     new3b_check(1, true);
 }
 

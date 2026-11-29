@@ -812,12 +812,39 @@ void loop_inst::postprocess_output_memory(bool is_dynamic, int64_t current_itera
             }
         }
         _outputs = external_outputs;
+        for (size_t i = 0; i < _outputs.size(); ++i)
+            note_output_state(i, port_mem_state::aliased_borrowed);  // body-network buffers or loop-owned concat memory: never pool memory
     }
 
     for (size_t i = 0; i < concatenated_output_mem_mappings.size(); ++i) {
         const auto& concat_output = concatenated_output_mem_mappings.at(i);
         concat_output->concat_mem(current_iteration);
     }
+}
+
+void loop_inst::snapshot_external_inputs() {
+    preproc_input_snapshot.assign(inputs_memory_count(), {nullptr, nullptr});
+    for (size_t i = 0; i < inputs_memory_count(); ++i) {
+        if ((dependencies().at(i).first->id() == _trip_count_id || dependencies().at(i).first->id() == _num_iterations_id || dependencies().at(i).first->id() == _initial_execution_id))
+            continue;
+        if (const auto mem = input_memory_ptr(i)) {
+            preproc_input_snapshot[i] = {mem->get_mem_tracker().get(), mem->buffer_ptr()};
+        }
+    }
+}
+
+bool loop_inst::external_inputs_rebound() const {
+    if (preproc_input_snapshot.size() != inputs_memory_count())
+        return false;
+    for (size_t i = 0; i < inputs_memory_count(); ++i) {
+        if ((dependencies().at(i).first->id() == _trip_count_id || dependencies().at(i).first->id() == _num_iterations_id || dependencies().at(i).first->id() == _initial_execution_id))
+            continue;
+        const auto mem = input_memory_ptr(i);
+        const std::pair<const void*, const void*> now = {mem ? mem->get_mem_tracker().get() : nullptr, mem ? mem->buffer_ptr() : nullptr};
+        if (now != preproc_input_snapshot[i])
+            return true;
+    }
+    return false;
 }
 
 void loop_inst::reset_memory() {
@@ -908,6 +935,7 @@ void loop_inst::handle_zero_iterations() {
         if (_network.get_engine().is_the_same_buffer(*output_mem, *initial_mem)) {
             if (output_mem->get_layout() != initial_layout) {
                 _outputs[output_idx] = initial_mem;
+                note_output_state(output_idx, port_mem_state::aliased_borrowed);
             }
         } else if (output_mem->get_layout() == initial_layout) {
             output_mem->copy_from(get_network().get_stream(), *initial_mem);
