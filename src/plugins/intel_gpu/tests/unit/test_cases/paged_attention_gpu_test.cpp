@@ -1153,7 +1153,7 @@ private:
 };
 
 // Speculative decoding MIXED step with GQA: subsequences of at most 16 query tokens go to pa_small_q_opt.cl on DPAS
-// platforms when the KV group size divides 8 and query tokens x context is large enough, otherwise to the GQA
+// platforms when the KV group size is at most 8 and query tokens x context is large enough, otherwise to the GQA
 // multi-token path of paged_attention_opt.cl.
 class paged_attention_gqa_multi_tokens_test : public paged_attention_gqa_multi_tokens_test_base {};
 TEST_P(paged_attention_gqa_multi_tokens_test, basic) {
@@ -1166,7 +1166,7 @@ TEST_P(paged_attention_gqa_multi_tokens_test, basic) {
     // Mirrors supports_gqa_multi_tokens_dpas_kernel() and prefer_gqa_multi_tokens_fallback_kernel()
     const auto& info = tests::get_test_engine().get_device_info();
     const int kv_group_size = p.num_heads / p.num_kv_heads;
-    const bool expect_dpas = info.supports_immad && info.arch >= cldnn::gpu_arch::xe_hpc && 8 % kv_group_size == 0 &&
+    const bool expect_dpas = info.supports_immad && info.arch >= cldnn::gpu_arch::xe_hpc && kv_group_size <= 8 &&
                              p.k_head_size == p.v_head_size && p.k_head_size % 32 == 0 && p.k_head_size <= 256;
     size_t max_tokens = 0;
     size_t max_context_len = 0;
@@ -1281,11 +1281,27 @@ INSTANTIATE_TEST_SUITE_P(smoke_paged_attention_gqa_multi_tokens, paged_attention
     with_qq_bias(make_gqa_multi_tokens_params({{8, 34}}, 8, 2, 64), make_tree_qq_bias({8})),
     with_qq_bias(make_gqa_multi_tokens_params({{16, 40}, {1, 100}, {8, 300}}, 8, 2, 64), make_tree_qq_bias({16, 1, 8})),
 
-    // KV group size 3 does not fit the DPAS tile and always takes the fallback kernel
+    // KV group size 3 with a short context: the fallback kernel
     make_gqa_multi_tokens_params({{8, 300}}, 6, 2, 64),
     make_gqa_multi_tokens_params({{8, 300}}, 12, 4, 128, ov::element::i8, ov::internal::CacheQuantMode::BY_CHANNEL),
-    // Multiple subsequences with different query lengths; GQA ratio 3 forces fallback even on DPAS devices.
+    // Multiple subsequences with different query lengths
     make_gqa_multi_tokens_params({{4, 32}, {3, 256}, {2, 600}}, 6, 2, 64),
+
+    // KV group sizes that do not divide 8 in pa_small_q_opt.cl: a subgroup takes the rows of 8 / group size whole
+    // tokens and masks the rest (group 3: 2 tokens, 6 of 8 rows; groups 5 to 7: 1 token)
+    make_gqa_multi_tokens_params({{8, 2000}}, 24, 8, 128),
+    make_gqa_multi_tokens_params({{8, 2000}}, 24, 8, 128, ov::element::u4, ov::internal::CacheQuantMode::BY_CHANNEL),
+    make_gqa_multi_tokens_params({{7, 3000}}, 24, 8, 128, ov::element::i8, ov::internal::CacheQuantMode::BY_TOKEN),  // last subgroup has 1 token
+    make_gqa_multi_tokens_params({{16, 600}}, 6, 2, 64),
+    make_gqa_multi_tokens_params({{16, 252}}, 24, 8, 128),  // query tokens straddle the 256-token partition boundary
+    make_gqa_multi_tokens_params({{3, 600}, {8, 20}, {16, 1500}}, 24, 8, 128),
+    with_sliding_window(make_gqa_multi_tokens_params({{8, 3000}}, 24, 8, 128, ov::element::u4, ov::internal::CacheQuantMode::BY_CHANNEL), 1024),
+    with_qq_bias(make_gqa_multi_tokens_params({{8, 1200}}, 6, 2, 64), make_tree_qq_bias({8})),
+    with_token_type_ids(make_gqa_multi_tokens_params({{16, 600}}, 24, 8, 128), dflash_token_types({{8, 8}})),
+    make_gqa_multi_tokens_params({{8, 1500}}, 10, 2, 128),
+    make_gqa_multi_tokens_params({{16, 600}}, 12, 2, 128, ov::element::u4, ov::internal::CacheQuantMode::BY_CHANNEL),
+    make_gqa_multi_tokens_params({{8, 1500}}, 28, 4, 128),
+    make_gqa_multi_tokens_params({{5, 2700}}, 14, 2, 64, ov::element::i8, ov::internal::CacheQuantMode::BY_CHANNEL),
 
     // Last KV block partially filled (context % 16 != 0) in single and multiple partitions, per cache format
     make_gqa_multi_tokens_params({{8, 35}}, 8, 2, 128),

@@ -144,7 +144,8 @@ inline bool can_use_gqa_kernel(const kernel_impl_params& params, const PagedAtte
     return can_use_gqa_kernel;
 }
 
-// pa_small_q_opt.cl: query rows (tokens x heads of one KV group) handled by one subgroup, equal to the DPAS M tile
+// pa_small_q_opt.cl: query rows (tokens x heads of one KV group) handled by one subgroup, equal to the DPAS M tile.
+// A subgroup takes the rows of 8 / group size whole tokens; with a group size that does not divide 8 the rest are masked.
 constexpr size_t gqa_multi_tokens_rows_per_sg = 8;
 
 inline size_t get_gqa_multi_tokens_per_sg(const kernel_impl_params& params) {
@@ -196,7 +197,7 @@ inline bool supports_gqa_multi_tokens_dpas_kernel(const kernel_impl_params& para
 
     const auto desc = params.typed_desc<paged_attention>();
     const size_t kv_group_size = desc->heads_num / desc->kv_heads_num;
-    if (gqa_multi_tokens_rows_per_sg % kv_group_size != 0) {
+    if (kv_group_size > gqa_multi_tokens_rows_per_sg) {
         return false;
     }
 
@@ -863,7 +864,7 @@ public:
 };
 
 // Speculative multi-token decode with GQA: one subgroup owns TOKENS_PER_SG query tokens x KV_HEADS_GROUP_SIZE heads
-// = 8 rows (the DPAS M tile); the K/V tile is dequantized into a single shared SLM buffer.
+// of the 8 rows of the DPAS M tile; the K/V tile is dequantized into a single shared SLM buffer.
 class PagedAttentionGeneratorSmallQ : public PagedAttentionGeneratorMultiTokens {
 public:
     PagedAttentionGeneratorSmallQ() : PagedAttentionGeneratorMultiTokens("pa_small_q_opt", "_gqa_multi_tokens") {}

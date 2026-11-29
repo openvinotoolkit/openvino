@@ -4,8 +4,9 @@
 
 // PagedAttention for the MIXED stage with a few query tokens per subsequence (speculative decoding).
 // A work-group processes one subsequence x one KV head x one partition. Each subgroup owns
-// TOKENS_PER_SG query tokens x KV_HEADS_GROUP_SIZE heads = 8 rows (the DPAS M tile), so QK^T and P@V
-// both run on DPAS with online softmax in registers. The dequantized K/V tile is shared through SLM.
+// TOKENS_PER_SG query tokens x KV_HEADS_GROUP_SIZE heads of the 8 rows of the DPAS M tile (all 8 when the group size
+// divides 8, the rest are masked), so QK^T and P@V both run on DPAS with online softmax in registers.
+// The dequantized K/V tile is shared through SLM.
 // Partial results per partition are merged by paged_attention_opt.cl (SDPA_STAGE_1, MULTI_TOKENS_PROCESSING).
 
 #include "include/batch_headers/common.cl"
@@ -22,8 +23,8 @@
     #error "pa_small_q_opt.cl: SUBGROUP_SIZE and PAGED_ATTENTION_BLOCK_SIZE must be 16"
 #endif
 
-#if TOKENS_PER_SG * KV_HEADS_GROUP_SIZE != 8
-    #error "pa_small_q_opt.cl: each subgroup must own exactly 8 query rows"
+#if TOKENS_PER_SG < 1 || TOKENS_PER_SG * KV_HEADS_GROUP_SIZE > 8
+    #error "pa_small_q_opt.cl: each subgroup must own the rows of 1 to 8 / KV_HEADS_GROUP_SIZE whole query tokens"
 #endif
 
 #if SEQ_LEN_PARTITION_SIZE % PAGED_ATTENTION_BLOCK_SIZE != 0
@@ -34,6 +35,8 @@
 #define BLOCK PAGED_ATTENTION_BLOCK_SIZE
 #define CHUNKS (HEAD_SIZE / SUBGROUP_SIZE)
 #define ROWS 8
+// Rows from USED_ROWS on hold no query and are masked
+#define USED_ROWS (TOKENS_PER_SG * KV_HEADS_GROUP_SIZE)
 #define QUERY_ROW_STRIDE (K_HEAD_SIZE * HEADS_NUM + INPUT0_PAD_BEFORE_FEATURE_NUM + INPUT0_PAD_AFTER_FEATURE_NUM)
 
 #if HAS_TOKEN_TYPE_IDS
@@ -344,7 +347,7 @@ KERNEL(pa_small_q_opt)(
         vstore8(s, 0, scores);
         unroll_for (uint m = 0; m < ROWS; m++) {
             const uint token_off = sgid * TOKENS_PER_SG + m / KV_HEADS_GROUP_SIZE;
-            bool valid = token_off < query_count && key_pos < key_end[m];
+            bool valid = m < USED_ROWS && token_off < query_count && key_pos < key_end[m];
 #if SLIDING_WINDOW_SIZE != 0
             valid = valid && key_pos >= key_begin[m];
 #endif
@@ -414,7 +417,7 @@ KERNEL(pa_small_q_opt)(
 
     unroll_for (uint m = 0; m < ROWS; m++) {
         const uint token_off = sgid * TOKENS_PER_SG + m / KV_HEADS_GROUP_SIZE;
-        if (token_off >= query_count)
+        if (m >= USED_ROWS || token_off >= query_count)
             continue;
 
         const uint token = query_begin + token_off;
