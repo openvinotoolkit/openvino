@@ -4994,6 +4994,54 @@
         "filename": "mmproj-Inkling-2-Mini-Q8_0.gguf",
         "header_sha256": "633e3e438851f9abfa55d65b88bf3bd78b9bbc4410e90aa97b00a6aa37991c48"
       }
+    },
+    {
+      "id": "spark2_5--spark-x2.5-1.7b-q4_k_m--d05ecb0a",
+      "architecture": "spark2_5",
+      "input_modes": ["ids"],
+      "models": [
+        "XHToken/Spark-X2.5-1.7B-GGUF/Spark-X2.5-1.7B-Q4_K_M.gguf"
+      ],
+      "recipe": "recipes/spark2_5--spark-x2.5-1.7b-q4_k_m--d05ecb0a.json",
+      "reference": "references/spark2_5--spark-x2.5-1.7b-q4_k_m--d05ecb0a.json",
+      "source": {
+        "repository": "XHToken/Spark-X2.5-1.7B-GGUF",
+        "revision": "1f7fa33b1245c14730da39e125714ad3a327901b",
+        "filename": "Spark-X2.5-1.7B-Q4_K_M.gguf",
+        "header_sha256": "d05ecb0acc3c06dde7647a6cc82916180d57495bd49f89a6067a27f8eea87b69"
+      }
+    },
+    {
+      "id": "spark2_5--spark-x2.5-1.7b-q8_0--82c938cb",
+      "architecture": "spark2_5",
+      "input_modes": ["ids"],
+      "models": [
+        "XHToken/Spark-X2.5-1.7B-GGUF/Spark-X2.5-1.7B-Q8_0.gguf"
+      ],
+      "recipe": "recipes/spark2_5--spark-x2.5-1.7b-q8_0--82c938cb.json",
+      "reference": "references/spark2_5--spark-x2.5-1.7b-q8_0--82c938cb.json",
+      "source": {
+        "repository": "XHToken/Spark-X2.5-1.7B-GGUF",
+        "revision": "1f7fa33b1245c14730da39e125714ad3a327901b",
+        "filename": "Spark-X2.5-1.7B-Q8_0.gguf",
+        "header_sha256": "82c938cb38aa704a4a94dd158fd74ae898149e486d1ed57f04359e3e3d6cb208"
+      }
+    },
+    {
+      "id": "spark2_5--spark-x2.5-4b-q4_k_m--1be98cf9",
+      "architecture": "spark2_5",
+      "input_modes": ["ids"],
+      "models": [
+        "XHToken/Spark-X2.5-4B-GGUF/Spark-X2.5-4B-Q4_K_M.gguf"
+      ],
+      "recipe": "recipes/spark2_5--spark-x2.5-4b-q4_k_m--1be98cf9.json",
+      "reference": "references/spark2_5--spark-x2.5-4b-q4_k_m--1be98cf9.json",
+      "source": {
+        "repository": "XHToken/Spark-X2.5-4B-GGUF",
+        "revision": "9826e0be84e6e6e8b9668abc91421109a1df1e2d",
+        "filename": "Spark-X2.5-4B-Q4_K_M.gguf",
+        "header_sha256": "1be98cf9b914ed4b04c08347cc45144e13f54dd5ee03792a19e63cf242d821b0"
+      }
     }
   ]
 }
