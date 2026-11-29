@@ -160,6 +160,21 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
     set(CMAKE_MODULE_LINKER_FLAGS_RELEASE "${CMAKE_MODULE_LINKER_FLAGS_RELEASE} /OPT:REF /OPT:ICF")
     set(CMAKE_EXE_LINKER_FLAGS_RELEASE "${CMAKE_EXE_LINKER_FLAGS_RELEASE} /OPT:REF /OPT:ICF")
 
+elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND CMAKE_CXX_SIMULATE_ID STREQUAL "MSVC")
+    #
+    # clang-cl: MSVC-style driver. GNU-style flags (-ffunction-sections etc.)
+    # are rejected; mirror the MSVC base flags instead (no /MP, /bigobj,
+    # /d1trimfile which are MSVC-only or affect the RC pass).
+    #
+
+    ov_add_compiler_flags(/D_CRT_SECURE_NO_WARNINGS /D_SCL_SECURE_NO_WARNINGS)
+    # no asynchronous structured exception handling
+    ov_add_compiler_flags(/EHsc)
+    # This option helps ensure the fewest possible hard-to-find code defects. Similar to -Wall on GNU / Clang
+    ov_add_compiler_flags(/W3)
+
+    # Specifies both the source character set and the execution character set as UTF-8.
+    ov_add_compiler_flags(/utf-8)
 elseif(OV_COMPILER_IS_INTEL_LLVM AND WIN32)
     #
     # Warnings as errors
