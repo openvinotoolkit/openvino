@@ -1669,7 +1669,7 @@ TEST_P(GGUFAdaptToGenAILmHead, KeepsHeadFormThroughSDPAToPagedAttention) {
     EXPECT_NE(find_genai_lm_head(model, tail), nullptr);
 }
 
-std::string lm_head_tail_name(const ::testing::TestParamInfo<LmHeadTail>& info) {
+static std::string lm_head_tail_name(const ::testing::TestParamInfo<LmHeadTail>& info) {
     switch (info.param) {
     case LmHeadTail::Plain:
         return "Plain";
