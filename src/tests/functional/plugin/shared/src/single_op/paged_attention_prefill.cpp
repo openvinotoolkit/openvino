@@ -28,7 +28,7 @@ size_t block_size(const ModelOptions& options) {
 
 template <typename T>
 std::shared_ptr<ov::op::v0::Constant> constant(ov::element::Type type, const ov::Shape& shape, T value) {
-    return ov::op::v0::Constant::create(type, shape, std::vector<T>(ov::shape_size(shape), value));
+    return ov::op::v0::Constant::create(type, shape, std::vector<T>{value});
 }
 
 }  // namespace

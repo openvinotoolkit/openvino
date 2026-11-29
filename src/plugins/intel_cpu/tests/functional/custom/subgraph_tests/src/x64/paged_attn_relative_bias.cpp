@@ -13,6 +13,7 @@
 #include <tuple>
 #include <vector>
 
+#include "common_test_utils/ov_tensor_utils.hpp"
 #include "openvino/core/type/float16.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/paged_attention.hpp"
@@ -96,14 +97,6 @@ std::shared_ptr<ov::Model> make_model(int32_t sliding_window,
         ParameterVector{q, k, v, key_cache, value_cache, past, begins, blocks, block_begins, bias});
 }
 
-template <typename T>
-ov::Tensor tensor(const ov::element::Type& type, const ov::Shape& shape, const std::vector<T>& values) {
-    ov::Tensor result(type, shape);
-    EXPECT_EQ(result.get_size(), values.size());
-    std::copy(values.begin(), values.end(), result.data<T>());
-    return result;
-}
-
 // One query token attending to keys [first, n), with its relative-bias row and a per-head sink logit.
 std::vector<float> expected_attention(const float* q,
                                       const std::vector<float>& keys,
@@ -178,8 +171,9 @@ TEST_P(PagedAttnRelativeBiasCustomTest, PackedPrefillDecodeAndReuse) {
     auto request = compiled.create_infer_request();
     request.set_tensor("key_cache.0", zero_cache(compiled, "key_cache.0", 2));
     request.set_tensor("value_cache.0", zero_cache(compiled, "value_cache.0", 2));
-    request.set_tensor("block_indices", tensor<int32_t>(ov::element::i32, {2}, {0, 1}));
-    request.set_tensor("block_indices_begins", tensor<int32_t>(ov::element::i32, {3}, {0, 1, 2}));
+    request.set_tensor("block_indices", ov::test::utils::create_tensor<int32_t>(ov::element::i32, {2}, {0, 1}));
+    request.set_tensor("block_indices_begins",
+                       ov::test::utils::create_tensor<int32_t>(ov::element::i32, {3}, {0, 1, 2}));
 
     std::vector<History> history(2);
     auto step = [&](const std::vector<int32_t>& lengths) {
@@ -205,12 +199,15 @@ TEST_P(PagedAttnRelativeBiasCustomTest, PackedPrefillDecodeAndReuse) {
                             ov::float16(0.13f * static_cast<float>(position + h) - 0.21f * static_cast<float>(d));
             }
         }
-        request.set_tensor("q", tensor<float>(ov::element::f32, {count, heads * width}, q));
-        request.set_tensor("k", tensor<float>(ov::element::f32, {count, width}, k));
-        request.set_tensor("v", tensor<float>(ov::element::f32, {count, width}, v));
-        request.set_tensor("relative_bias", tensor<ov::float16>(ov::element::f16, {count, heads, span + 1}, bias));
-        request.set_tensor("past_lens", tensor<int32_t>(ov::element::i32, {2}, past));
-        request.set_tensor("subsequence_begins", tensor<int32_t>(ov::element::i32, {3}, begins));
+        request.set_tensor("q", ov::test::utils::create_tensor<float>(ov::element::f32, {count, heads * width}, q));
+        request.set_tensor("k", ov::test::utils::create_tensor<float>(ov::element::f32, {count, width}, k));
+        request.set_tensor("v", ov::test::utils::create_tensor<float>(ov::element::f32, {count, width}, v));
+        request.set_tensor(
+            "relative_bias",
+            ov::test::utils::create_tensor<ov::float16>(ov::element::f16, {count, heads, span + 1}, bias));
+        request.set_tensor("past_lens", ov::test::utils::create_tensor<int32_t>(ov::element::i32, {2}, past));
+        request.set_tensor("subsequence_begins",
+                           ov::test::utils::create_tensor<int32_t>(ov::element::i32, {3}, begins));
         request.infer();
         const auto actual = request.get_output_tensor(0);
         ASSERT_EQ(actual.get_size(), count * heads * width);
@@ -271,9 +268,9 @@ void run_long_cached_context(int32_t window, const ov::element::Type& cache_type
     std::copy(v.begin(), v.end(), values.begin() + past * width);
     std::vector<int32_t> blocks(blocks_count);
     std::iota(blocks.begin(), blocks.end(), 0);
-    request.set_tensor("q", tensor<float>(ov::element::f32, {1, heads * width}, q));
-    request.set_tensor("k", tensor<float>(ov::element::f32, {1, width}, k));
-    request.set_tensor("v", tensor<float>(ov::element::f32, {1, width}, v));
+    request.set_tensor("q", ov::test::utils::create_tensor<float>(ov::element::f32, {1, heads * width}, q));
+    request.set_tensor("k", ov::test::utils::create_tensor<float>(ov::element::f32, {1, width}, k));
+    request.set_tensor("v", ov::test::utils::create_tensor<float>(ov::element::f32, {1, width}, v));
     if (cache_type == ov::element::f16) {
         std::vector<ov::float16> half_keys(keys.size()), half_values(values.size());
         for (size_t i = 0; i < keys.size(); ++i) {
@@ -282,20 +279,29 @@ void run_long_cached_context(int32_t window, const ov::element::Type& cache_type
             keys[i] = static_cast<float>(half_keys[i]);
             values[i] = static_cast<float>(half_values[i]);
         }
-        request.set_tensor("key_cache.0",
-                           tensor<ov::float16>(cache_type, {blocks_count, 1, block_size, width}, half_keys));
-        request.set_tensor("value_cache.0",
-                           tensor<ov::float16>(cache_type, {blocks_count, 1, block_size, width}, half_values));
+        request.set_tensor(
+            "key_cache.0",
+            ov::test::utils::create_tensor<ov::float16>(cache_type, {blocks_count, 1, block_size, width}, half_keys));
+        request.set_tensor(
+            "value_cache.0",
+            ov::test::utils::create_tensor<ov::float16>(cache_type, {blocks_count, 1, block_size, width}, half_values));
     } else {
-        request.set_tensor("key_cache.0", tensor<float>(cache_type, {blocks_count, 1, block_size, width}, keys));
-        request.set_tensor("value_cache.0", tensor<float>(cache_type, {blocks_count, 1, block_size, width}, values));
+        request.set_tensor(
+            "key_cache.0",
+            ov::test::utils::create_tensor<float>(cache_type, {blocks_count, 1, block_size, width}, keys));
+        request.set_tensor(
+            "value_cache.0",
+            ov::test::utils::create_tensor<float>(cache_type, {blocks_count, 1, block_size, width}, values));
     }
-    request.set_tensor("past_lens", tensor<int32_t>(ov::element::i32, {1}, {past}));
-    request.set_tensor("subsequence_begins", tensor<int32_t>(ov::element::i32, {2}, {0, 1}));
-    request.set_tensor("block_indices", tensor<int32_t>(ov::element::i32, {blocks_count}, blocks));
-    request.set_tensor("block_indices_begins",
-                       tensor<int32_t>(ov::element::i32, {2}, {0, static_cast<int32_t>(blocks_count)}));
-    request.set_tensor("relative_bias", tensor<ov::float16>(ov::element::f16, {1, heads, span + 1}, bias));
+    request.set_tensor("past_lens", ov::test::utils::create_tensor<int32_t>(ov::element::i32, {1}, {past}));
+    request.set_tensor("subsequence_begins", ov::test::utils::create_tensor<int32_t>(ov::element::i32, {2}, {0, 1}));
+    request.set_tensor("block_indices",
+                       ov::test::utils::create_tensor<int32_t>(ov::element::i32, {blocks_count}, blocks));
+    request.set_tensor(
+        "block_indices_begins",
+        ov::test::utils::create_tensor<int32_t>(ov::element::i32, {2}, {0, static_cast<int32_t>(blocks_count)}));
+    request.set_tensor("relative_bias",
+                       ov::test::utils::create_tensor<ov::float16>(ov::element::f16, {1, heads, span + 1}, bias));
     ASSERT_NO_THROW(request.infer());
 
     const auto actual = request.get_output_tensor(0);
@@ -309,7 +315,7 @@ void run_long_cached_context(int32_t window, const ov::element::Type& cache_type
 TEST_P(PagedAttnRelativeBiasLongContextTest, LongCachedContext) {
     for (const auto& cache_type : {ov::element::f32, ov::element::f16}) {
         SCOPED_TRACE(cache_type);
-        run_long_cached_context(GetParam() ? 1024 : 0, cache_type);
+        run_long_cached_context(GetParam(), cache_type);
     }
 }
 
@@ -322,6 +328,6 @@ INSTANTIATE_TEST_SUITE_P(smoke_PagedAttnRelativeBias,
 
 INSTANTIATE_TEST_SUITE_P(smoke_PagedAttnRelativeBiasLongContext,
                          PagedAttnRelativeBiasLongContextTest,
-                         testing::Values(0, 2));
+                         testing::Values(0, 1024));
 
 }  // namespace

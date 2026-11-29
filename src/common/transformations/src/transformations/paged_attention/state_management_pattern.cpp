@@ -336,13 +336,14 @@ RelativeBias extract_relative_bias(const RelativeBiasPattern& p,
 
     int32_t window = 0;
     if (pattern_map.count(p.window_offset)) {
-        const auto values = ov::as_type_ptr<v0::Constant>(pattern_map.at(p.window_offset).get_node_shared_ptr())
-                                ->cast_vector<int64_t>();
-        OPENVINO_ASSERT(values.size() == 1 && values[0] < 0 && values[0] >= -std::numeric_limits<int32_t>::max(),
-                        "PagedAttention: SDPA ",
-                        name,
-                        " has an invalid relative-bias sliding-window offset");
-        window = static_cast<int32_t>(-values[0]);
+        int64_t offset = 0;
+        OPENVINO_ASSERT(
+            ov::op::util::get_constant_value(pattern_map.at(p.window_offset).get_node_shared_ptr(), offset) &&
+                offset < 0 && offset >= -std::numeric_limits<int32_t>::max(),
+            "PagedAttention: SDPA ",
+            name,
+            " has an invalid relative-bias sliding-window offset");
+        window = static_cast<int32_t>(-offset);
     }
     const auto state = ov::as_type_ptr<ov::op::util::ReadValueBase>(pattern_map.at(p.state).get_node_shared_ptr());
     return RelativeBias{table, pattern_map.at(p.sink), state, window};
@@ -525,8 +526,7 @@ StateManagementPattern::KvCacheParams StateManagementPattern::find_or_create_kv_
 ov::pass::StateManagementPattern::StateManagementPattern(PaParams& pa_params,
                                                          ov::pass::paged_attention::PaResults& results,
                                                          const ov::pass::paged_attention::Options& options,
-                                                         std::unordered_set<std::string>& var_ids_to_remove,
-                                                         std::unordered_set<std::string>& position_vars_to_remove) {
+                                                         std::unordered_set<std::string>& var_ids_to_remove) {
     MATCHER_SCOPE(StateManagementPattern);
 
     auto k_current = any_input();
@@ -651,11 +651,8 @@ ov::pass::StateManagementPattern::StateManagementPattern(PaParams& pa_params,
 
     auto sdpa_variants = std::make_shared<Or>(OutputVector{sdpa_with_4_inputs, sdpa_with_5_inputs, sdpa_with_6_inputs});
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS,
-                                          &pa_params,
-                                          &results,
-                                          &var_ids_to_remove,
-                                          &position_vars_to_remove](Matcher& m) {
+    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS, &pa_params, &results, &var_ids_to_remove](
+                                             Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
         const auto& real_q = pattern_map.at(q_inner);
 
@@ -675,7 +672,7 @@ ov::pass::StateManagementPattern::StateManagementPattern(PaParams& pa_params,
                             sdpa_node->get_friendly_name(),
                             " has a relative bias, which is incompatible with cache rotation, sparse attention, cache "
                             "eviction and speculative masks");
-            position_vars_to_remove.insert(relative_bias->positions_state->get_variable_id());
+            var_ids_to_remove.insert(relative_bias->positions_state->get_variable_id());
         } else {
             OPENVINO_ASSERT(!pattern_map.count(relative_bias_mask.loose_add),
                             "PagedAttention: SDPA ",
@@ -1055,11 +1052,10 @@ ov::pass::StateManagementPattern::StateManagementPattern(PaParams& pa_params,
         OPENVINO_ASSERT(pa_arguments.size() == 28);
         if (relative_bias) {
             const auto heads = relative_bias->table.get_partial_shape()[1].get_length();
+            // [tokens, H, 1, X] -> [tokens, H, X]
             const auto flatten = [&](const ov::Output<ov::Node>& value) {
-                const auto transposed =
-                    std::make_shared<v1::Transpose>(value, v0::Constant::create(element::i64, Shape{4}, {0, 2, 1, 3}));
                 return std::make_shared<v1::Reshape>(
-                    transposed,
+                    value,
                     v0::Constant::create(element::i64,
                                          Shape{3},
                                          std::vector<int64_t>{0, heads, value.get_partial_shape()[3].get_length()}),

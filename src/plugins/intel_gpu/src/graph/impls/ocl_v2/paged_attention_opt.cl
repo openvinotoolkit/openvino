@@ -506,14 +506,13 @@ KERNEL(pa_sdpa_opt)(
 #endif
 
 #if HAS_RELATIVE_BIAS
-#if HAS_TOKEN_TYPE_IDS && MULTI_TOKENS_PROCESSING
-            const uint rb_distance = min(causal_len - 1 - token_idx, (uint)RELATIVE_BIAS_SPAN);
-#else
-            const uint rb_distance = min(seq_len - 1 - token_idx, (uint)RELATIVE_BIAS_SPAN);
-#endif
-            unroll_for (uint q_idx = 0; q_idx < HEADS_PER_WI; q_idx++) {
-                GET_VECTOR_ELEMENT(qk_acc, q_idx) +=
-                    TO_SOFTMAX_ACCUMULATOR_TYPE(relative_bias[(seq_idx * HEADS_NUM + head_num_idx + q_idx) * (RELATIVE_BIAS_SPAN + 1) + rb_distance]);
+            // The bias is not combined with token types; keys past seq_len are masked below.
+            if (token_idx < seq_len) {
+                const uint rb_distance = min(seq_len - 1 - token_idx, (uint)RELATIVE_BIAS_SPAN);
+                unroll_for (uint q_idx = 0; q_idx < HEADS_PER_WI; q_idx++) {
+                    GET_VECTOR_ELEMENT(qk_acc, q_idx) +=
+                        TO_SOFTMAX_ACCUMULATOR_TYPE(relative_bias[(seq_idx * HEADS_NUM + head_num_idx + q_idx) * (RELATIVE_BIAS_SPAN + 1) + rb_distance]);
+                }
             }
 #endif
 

@@ -388,15 +388,18 @@ struct MHAHelper {
         _qq_bias_infos.clear();
     }
 
-    float apply_relative_bias(float* scores, size_t count, size_t token, size_t head, float scale) const {
+    // Scales and biases the scores of keys [begin, count) of one query row; returns the scale left for softmax.
+    float apply_relative_bias(float* scores, size_t begin, size_t count, size_t token, size_t head, float scale) const {
         if (!_relative_bias)
             return scale;
         const auto* bias = _relative_bias.ptr<float>(token, head, 0);
         const auto span = _relative_bias.size(2) - 1;
-        for (size_t key = 0; key < count; ++key) {
-            const auto distance = count - 1 - key;
-            scores[key] = scores[key] * scale + bias[std::min(distance, span)];
-        }
+        // Keys at distance >= span share the fallback entry.
+        const auto near_begin = std::max(begin, count > span ? count - span : size_t{0});
+        for (size_t key = begin; key < near_begin; ++key)
+            scores[key] = scores[key] * scale + bias[span];
+        for (size_t key = near_begin; key < count; ++key)
+            scores[key] = scores[key] * scale + bias[count - 1 - key];
         return 1.f;
     }
 
@@ -861,7 +864,13 @@ struct MHAHelper {
                     _params.is_sage_attn
                         ? _d_scale * reinterpret_cast<float*>(_quantized_q.ptr<int8_t>(ithr, m - q_start, 0))[0]
                         : _d_scale;
-                revised_d_scale = apply_relative_bias(score, causal_pos, q_token_start + m, h, revised_d_scale);
+                revised_d_scale =
+                    apply_relative_bias(score,
+                                        _sliding_window ? get_sliding_start_idx(q_token_start + m, causal_pos) : 0,
+                                        causal_pos,
+                                        q_token_start + m,
+                                        h,
+                                        revised_d_scale);
 
                 // sink processing is independent of sliding_window size
                 float* sink = nullptr;
@@ -1091,7 +1100,13 @@ struct MHAHelper {
                                         rnd_up(cur_kv_len_ext, _block_size));
                     soft_in = f32_cvt.ptr<float>(0);
                 }
-                const auto softmax_scale = apply_relative_bias(soft_in, causal_pos, q_token_start + m, h, _d_scale);
+                const auto softmax_scale =
+                    apply_relative_bias(soft_in,
+                                        _sliding_window ? get_sliding_start_idx(q_token_start + m, causal_pos) : 0,
+                                        causal_pos,
+                                        q_token_start + m,
+                                        h,
+                                        _d_scale);
                 if (_sliding_window) {
                     const auto start_idx = get_sliding_start_idx(q_token_start + m, causal_pos);
                     const auto new_causal = ncausal - start_idx;
@@ -1236,7 +1251,13 @@ struct MHAHelper {
                 const auto ncausal = get_ncausal(q_token_start + pq, cur_kv_len, cur_kv_len);
                 float* score = _weight.ptr<float>(ithr, h - hq_beg, pq);
                 OPENVINO_DEBUG_ASSERT(score != nullptr, "PagedAttention: _weight buffer must be allocated");
-                const auto softmax_scale = apply_relative_bias(score, cur_kv_len, q_token_start + pq, h, _d_scale);
+                const auto softmax_scale =
+                    apply_relative_bias(score,
+                                        _sliding_window ? get_sliding_start_idx(q_token_start + pq, cur_kv_len) : 0,
+                                        cur_kv_len,
+                                        q_token_start + pq,
+                                        h,
+                                        _d_scale);
 
                 float* alibi_lookup = nullptr;
                 float alibi_slope = 0.F;
@@ -1446,7 +1467,13 @@ struct MHAHelper {
             //  apply attention mask & sofmax
             float* score = _weight_bhl.ptr<float>(b, h, pq);
             OPENVINO_DEBUG_ASSERT(score != nullptr, "PagedAttention: _weight_bhl buffer must be allocated");
-            const auto softmax_scale = apply_relative_bias(score, cur_kv_len, q_token_start + pq, h, _d_scale);
+            const auto softmax_scale =
+                apply_relative_bias(score,
+                                    _sliding_window ? get_sliding_start_idx(q_token_start + pq, cur_kv_len) : 0,
+                                    cur_kv_len,
+                                    q_token_start + pq,
+                                    h,
+                                    _d_scale);
             float* alibi_lookup = nullptr;
             float alibi_slope = 0.F;
             if (alibi_slopes) {
@@ -2264,10 +2291,6 @@ struct AttentionExecutor : public PagedAttentionExecutor {
                                 !adaptive_rkv_evictable_sizes && !token_type_ids && !qq_bias,
                             "PagedAttention: relative bias does not support ALiBi, cache eviction/rotation, "
                             "sparse attention, image tokens, or speculative masks");
-#    if defined(OPENVINO_ARCH_ARM64)
-            OPENVINO_ASSERT(!any_of(precision_of<DATA_TYPE>::value, ov::element::f16, ov::element::bf16),
-                            "PagedAttention: relative bias on ARM requires f32 inference");
-#    endif
         }
 
         output_emb.assert_dims({B_token, H * SV});
