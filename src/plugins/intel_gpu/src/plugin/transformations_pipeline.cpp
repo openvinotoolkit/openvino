@@ -2086,6 +2086,15 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
                     return true;
                 }
 
+                // oneDNN's int8-activation matmul needs weight scale groups that are a multiple of 32;
+                // smaller groups (e.g. GGUF Q6_K, 16 weights per scale) fall back to its reference kernel.
+                const size_t scale_group_size = ov::intel_gpu::DynamicQuantizeFullyConnected::WeightScaleGroupSize(*fc, innermost_size);
+                if (scale_group_size != 0 && scale_group_size % 32 != 0) {
+                    GPU_DEBUG_TAGGED(TRACE, "dynquan")
+                        << root->get_friendly_name() << " turned off: weight scale group size " << scale_group_size << " is not a multiple of 32" << std::endl;
+                    return true;
+                }
+
                 // AZP does not support grouped size dyn-quan
                 GPU_DEBUG_IF(asymmetric_dyn_quant && (adj_group_size != UINT64_MAX)) {
                     GPU_DEBUG_TAGGED(TRACE, "dynquan")
