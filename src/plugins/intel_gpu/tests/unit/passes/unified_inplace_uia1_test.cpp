@@ -16,11 +16,14 @@
 #include "intel_gpu/graph/network.hpp"
 #include "intel_gpu/graph/program.hpp"
 #include "intel_gpu/primitives/activation.hpp"
+#include "intel_gpu/primitives/concatenation.hpp"
+#include "intel_gpu/primitives/convolution.hpp"
 #include "intel_gpu/primitives/data.hpp"
 #include "intel_gpu/primitives/input_layout.hpp"
 #include "intel_gpu/primitives/reshape.hpp"
 #include "intel_gpu/runtime/internal_properties.hpp"
 #include "primitive_inst.h"
+#include "primitive_inst_test_helper.h"
 #include "test_utils.h"
 
 using namespace cldnn;
@@ -213,4 +216,53 @@ TEST(unified_inplace_uia1, T_UIA1b_5_external_output_is_locked) {
     EXPECT_EQ(u->get_output_mem_state(0), port_mem_state::external_locked);
     EXPECT_TRUE(eng.is_the_same_buffer(*u->output_memory_ptr(), *ext));
     EXPECT_EQ(uia1b_read(ext), uia1b_ref(in_v));
+}
+
+// N-17 with a convolution consumer: dynamic in-place concat of three predecessors feeding a 1x1 convolution, consecutive rounds of identical shape.
+// _allocation_done_by_other must survive the unchanged rounds (a reset would make each predecessor zero the shared holder and erase the slots
+// written before it). Whether the convolution makes the predecessors zero the holder (need_reset_output_memory) is not forced here: with an
+// unpadded holder it does not, so this checks the flag and the numerics, not the zeroing branch itself (recorded as not covered).
+TEST(unified_inplace_uia1, T_UIA1b_6_n17_conv_consumer_same_shape_rounds) {
+    auto& eng = get_test_engine();
+    layout dyn4{ov::PartialShape::dynamic(4), data_types::f32, format::bfyx};
+    topology t;
+    t.add(input_layout("in1", dyn4));
+    t.add(input_layout("in2", dyn4));
+    t.add(input_layout("in3", dyn4));
+    t.add(activation("P1", input_info("in1"), activation_func::abs));
+    t.add(activation("P2", input_info("in2"), activation_func::relu));
+    t.add(activation("P3", input_info("in3"), activation_func::abs));
+    t.add(concatenation("C", {input_info("P1"), input_info("P2"), input_info("P3")}, 1));
+    auto w = eng.allocate_memory(layout{ov::PartialShape{2, 12, 1, 1}, data_types::f32, format::bfyx});
+    set_values(w, std::vector<float>(24, 1.f));
+    t.add(data("w", w));
+    t.add(convolution("A", input_info("C"), "w", "", 1, {1, 1}, {1, 1}, {0, 0}, {0, 0}, false));
+    auto net = get_network(eng, t, uia1b_cfg(eng), get_test_stream_ptr(), false);
+    if (!net->get_primitive("C")->get_node().can_be_optimized())
+        GTEST_SKIP() << "the concat is not an in-place concat in this configuration (uncovered)";
+    const std::vector<std::vector<int>> chans = {{4, 5, 3}, {4, 5, 3}, {4, 5, 3}, {2, 6, 4}, {2, 6, 4}};
+    for (size_t r = 0; r < chans.size(); ++r) {
+        std::vector<float> ref(2 * 6, 0.f);  // [1,2,3,2] -> channel 0 and 1 hold the same sum
+        std::vector<float> sum(6, 0.f);
+        for (size_t k = 0; k < 3; ++k) {
+            auto m = uia1b_mem(eng, ov::PartialShape{1, chans[r][k], 3, 2}, static_cast<int>(r * 3 + k) + 1);
+            const auto v = uia1b_read(m);
+            for (size_t c = 0; c < static_cast<size_t>(chans[r][k]); ++c)
+                for (size_t i = 0; i < 6; ++i) {
+                    const float x = v[c * 6 + i];
+                    sum[i] += (k == 1) ? std::max(x, 0.f) : std::abs(x);
+                }
+            net->set_input_data("in" + std::to_string(k + 1), m);
+        }
+        for (size_t o = 0; o < 2; ++o)
+            for (size_t i = 0; i < 6; ++i)
+                ref[o * 6 + i] = sum[i];
+        auto outs = net->execute();
+        auto got = uia1b_read(outs.at("A").get_memory());
+        ASSERT_GE(got.size(), ref.size()) << "round " << r;
+        got.resize(ref.size());
+        for (size_t i = 0; i < ref.size(); ++i)
+            EXPECT_NEAR(got[i], ref[i], 1e-3f) << "round " << r << " idx " << i;
+        EXPECT_TRUE(PrimitiveInstTestHelper::get_allocation_done_by_other(net->get_primitive("C"))) << "round " << r;
+    }
 }

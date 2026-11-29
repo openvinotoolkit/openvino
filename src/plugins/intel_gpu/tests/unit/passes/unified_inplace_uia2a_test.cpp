@@ -749,18 +749,11 @@ TEST(unified_inplace_uia2a, T_UIA2a_1_input_write_effect_three_way) {
         topo.add(input_layout("beam_idx", layout{ov::PartialShape{-1}, data_types::i32, format::bfyx}));
         topo.add(input_layout(" trim_len", layout{ov::PartialShape{1}, data_types::i32, format::bfyx}));
         topo.add(input_layout("dst_idx", layout{ov::PartialShape{-1}, data_types::i32, format::bfyx}));
-        topo.add(kv_cache("kv",
-                          {input_info("rv"),
-                           input_info("new_tok"),
-                           input_info("beam_idx"),
-                           input_info("dst_idx"),
-                           input_info(" trim_len")},
-                          var_info,
-                          2,
-                          0,
-                          true,
-                          true,
-                          true /*update_kv*/));
+        {
+    auto kvp = kv_cache("kv",  {input_info("rv"), input_info("new_tok"), input_info("beam_idx"), input_info("dst_idx"), input_info(" trim_len")}, var_info, 2, 0, true, true, true);
+    kvp.num_outputs = 2;  // indirect kv_cache has the beam table as 2nd output (the plugin converter sets it); the impl reads output_layouts[1]
+    topo.add(kvp);
+}
         // Direct late reader of `rv` scheduled AFTER `kv` (depends on `kv` and `rv`)
         topo.add(eltwise("late_r", {input_info("kv", 0), input_info("rv")}, eltwise_mode::sum));
 
@@ -907,18 +900,11 @@ TEST(unified_inplace_uia2a, DISABLED_kv_cache_scatter_update_late_reader_of_past
     topo.add(input_layout("beam_idx", layout{ov::PartialShape{-1}, data_types::i32, format::bfyx}));
     topo.add(input_layout("dst_idx", layout{ov::PartialShape{-1}, data_types::i32, format::bfyx}));
     topo.add(input_layout("trim_len", layout{ov::PartialShape{1}, data_types::i32, format::bfyx}));
-    topo.add(kv_cache("kv",
-                      {input_info("rv"),
-                       input_info("new_tok"),
-                       input_info("beam_idx"),
-                       input_info("dst_idx"),
-                       input_info("trim_len")},
-                      var_info,
-                      2,
-                      0,
-                      true,
-                      true,
-                      true));
+    {
+    auto kvp = kv_cache("kv",  {input_info("rv"), input_info("new_tok"), input_info("beam_idx"), input_info("dst_idx"), input_info("trim_len")}, var_info, 2, 0, true, true, true);
+    kvp.num_outputs = 2;  // indirect kv_cache has the beam table as 2nd output (the plugin converter sets it); the impl reads output_layouts[1]
+    topo.add(kvp);
+}
     topo.add(eltwise("late_r", {input_info("kv", 0), input_info("rv")}, eltwise_mode::sub));
 
     auto prog = program::build_program(engine, topo, cfg);
