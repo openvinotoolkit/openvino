@@ -582,7 +582,7 @@ Iteration <number>:
 
     cmake --build . --config Release --target install --parallel
     ```
-- Init OpenVINO enviroment
+- Init OpenVINO environment
     ```
      "<OpenVINO-install-dir>/setupvars.bat"
     ```
