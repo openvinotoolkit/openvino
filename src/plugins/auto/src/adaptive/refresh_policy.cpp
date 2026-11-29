@@ -36,9 +36,8 @@ RefreshDecision TelemetryRefreshPolicy::decide(const RefreshInput& input, Refres
 
     bool slow = false;
     const auto active = input.stats.instances.find(input.stats.active);
-    if (active != input.stats.instances.end() && active->second.samples >= config.min_samples) {
-        slow = static_cast<double>(active->second.recent_mean.count()) >
-               config.slow_factor * static_cast<double>(active->second.baseline.count());
+    if (active != input.stats.instances.end()) {
+        slow = is_slow(active->second, config.slow_factor, config.min_samples);
     }
     const bool switched = !state.active.device.empty() && input.stats.active != state.active;
     state.active = input.stats.active;

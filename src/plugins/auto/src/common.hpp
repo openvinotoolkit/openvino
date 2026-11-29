@@ -213,6 +213,9 @@ struct DeviceSelectionPolicy {
     ov::intel_auto::PerfCurveTable            perf_curve_table;
     // per inference selection takes no part in the model priority arbitration, so it reserves nothing
     bool                                      reserve_device = true;
+    // adjusts the utilization read for the candidates before it is compared with the thresholds, e.g. leaves out the
+    // reading of the device that serves, which includes the load of the model itself
+    std::function<void(std::unordered_map<std::string, float>&)> utilization_filter;
 };
 
 // What the queries of the AUTO compiled model need from the first compiled model, taken once so that no compiled model

@@ -21,11 +21,20 @@ struct InstanceLatency {
     std::chrono::microseconds recent{};
     // mean of the last few samples, steadier than recent
     std::chrono::microseconds recent_mean{};
+    // the best mean of the last few samples seen so far, what the instance does when nothing disturbs it; unlike the
+    // baseline it does not follow the instance into a long disturbance. Zero until there are enough samples
+    std::chrono::microseconds floor{};
     // samples in the window
     size_t samples = 0;
     // every sample since the compiled model was created
     size_t total = 0;
 };
+
+// The instance runs clearly slower than it did at its best: something else is using the device.
+inline bool is_slow(const InstanceLatency& latency, double factor = 1.3, size_t min_samples = 16) {
+    return latency.floor.count() > 0 && latency.samples >= min_samples &&
+           static_cast<double>(latency.recent_mean.count()) > factor * static_cast<double>(latency.floor.count());
+}
 
 struct InstanceStatsSnapshot {
     std::map<ModelInstanceKey, InstanceLatency> instances;
@@ -44,6 +53,7 @@ public:
     void record_inference(const ModelInstanceKey& instance, std::chrono::microseconds elapsed);
     void set_active(const ModelInstanceKey& instance);
     std::optional<std::chrono::microseconds> last_inference(const ModelInstanceKey& instance) const;
+    std::optional<InstanceLatency> latency(const ModelInstanceKey& instance) const;
     InstanceStatsSnapshot snapshot() const;
 
 private:
@@ -51,7 +61,10 @@ private:
         std::vector<long long> samples;
         size_t next = 0;
         size_t total = 0;
+        // best mean of the last few samples, once the window holds enough of them
+        long long floor = 0;
     };
+    static InstanceLatency describe(const Window& window);
     const size_t m_window;
     mutable std::mutex m_mutex;
     std::map<ModelInstanceKey, Window> m_windows;

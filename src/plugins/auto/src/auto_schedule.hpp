@@ -57,6 +57,10 @@ private:
     DeviceInformation select_dynamic_device();
     // keeps the current device when the policy sees no reason to leave it for the proposed one
     DeviceInformation apply_switch_policy(DeviceInformation proposed);
+    // leaves the reading of the device that serves out of the utilization the selection compares with the thresholds:
+    // it includes the load of this model, which is not a reason to leave. The reading stays in while the device is
+    // slower than it was at its best, as then something else is using it
+    void drop_own_utilization(std::unordered_map<std::string, float>& utilizations);
     /**
      * @brief Compile the model on the given device unless it is already cached, and create its workers.
      * @note device is updated in place when the compilation falls back to another candidate device.

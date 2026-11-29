@@ -1757,7 +1757,7 @@ TEST_F(AutoDynamicDeviceSelectionTest, adaptive_level_keeps_the_device_during_th
     run_inferences(compiled_model, 3);
 }
 
-TEST_F(AutoDynamicDeviceSelectionTest, adaptive_level_leaves_a_device_over_its_threshold_at_once) {
+TEST_F(AutoDynamicDeviceSelectionTest, adaptive_level_keeps_a_device_over_its_threshold_that_is_not_slower) {
     config.insert(ov::intel_auto::devices_utilization_threshold(std::map<std::string, unsigned>{{"GPU.0", 80}}));
     config.insert({"AUTO_ADAPTIVE_LEVEL", "ROUTE"});
     expect_selected_devices({"GPU.0", "GPU.0", "CPU", "CPU"});
@@ -1767,7 +1767,7 @@ TEST_F(AutoDynamicDeviceSelectionTest, adaptive_level_leaves_a_device_over_its_t
                 compile_model(::testing::Matcher<const std::shared_ptr<const ov::Model>&>(_),
                               ::testing::Matcher<const std::string&>(_),
                               ::testing::Matcher<const ov::AnyMap&>(_)))
-        .Times(2);
+        .Times(1);
     std::shared_ptr<ov::ICompiledModel> compiled_model;
     OV_ASSERT_NO_THROW(compiled_model = plugin->compile_model(model, config));
     std::shared_ptr<ov::IAsyncInferRequest> infer_request;
@@ -1777,8 +1777,33 @@ TEST_F(AutoDynamicDeviceSelectionTest, adaptive_level_leaves_a_device_over_its_t
     // the selection prefers the CPU, GPU.0 is below its threshold and keeps serving
     OV_ASSERT_NO_THROW(infer_request->infer());
     *over_threshold = true;
-    // GPU.0 is over its threshold now, so the CPU takes over without waiting for the dwell time
+    // GPU.0 reads over its threshold now, but it is not slower than before, the load is its own: it keeps serving
     OV_ASSERT_NO_THROW(infer_request->infer());
+}
+
+TEST_F(AutoDynamicDeviceSelectionTest, utilization_filter_leaves_the_reading_of_the_device_that_serves_out) {
+    ON_CALL(*plugin, get_device_utilizations).WillByDefault([](const std::list<DeviceInformation>& devices) {
+        std::unordered_map<std::string, float> result;
+        for (const auto& device : devices) {
+            if (device.device_name == "GPU.0") {
+                result[device.device_name] = 95.0f;
+            }
+        }
+        return result;
+    });
+    auto devices = plugin->Plugin::parse_meta_devices("GPU.0,CPU", config);
+    ov::auto_plugin::DeviceSelectionPolicy policy;
+    policy.utilization_thresholds = {{"GPU.0", 80}};
+    policy.reserve_device = false;
+    DeviceInformation result;
+    OV_ASSERT_NO_THROW(result = plugin->Plugin::select_device(devices, "FP32", 2, policy, {}));
+    // GPU.0 is over its threshold
+    EXPECT_EQ(result.device_name, "CPU");
+    policy.utilization_filter = [](std::unordered_map<std::string, float>& readings) {
+        readings.erase("GPU.0");
+    };
+    OV_ASSERT_NO_THROW(result = plugin->Plugin::select_device(devices, "FP32", 2, policy, {}));
+    EXPECT_EQ(result.device_name, "GPU.0");
 }
 
 TEST_F(AutoDynamicDeviceSelectionTest, without_the_adaptive_level_the_selection_is_followed_per_inference) {

@@ -139,6 +139,10 @@ void AutoSchedule::init() {
                 [thresholds = m_context->m_selection_policy.utilization_thresholds](const Utilizations& utilizations) {
                     return threshold_headroom(utilizations, thresholds);
                 });
+            m_context->m_selection_policy.utilization_filter =
+                [this](std::unordered_map<std::string, float>& readings) {
+                    drop_own_utilization(readings);
+                };
             LOG_INFO_TAG("[dynamic] adaptive level %s, the utilization is refreshed in the background",
                          to_string(m_context->m_adaptive_goal.level));
         }
@@ -771,6 +775,22 @@ DeviceInformation AutoSchedule::select_dynamic_device() {
     return device;
 }
 
+void AutoSchedule::drop_own_utilization(std::unordered_map<std::string, float>& utilizations) {
+    DeviceName current;
+    {
+        std::lock_guard<std::mutex> lock(m_gate_mutex);
+        current = m_gate_current_device;
+    }
+    const auto reading = utilizations.find(current);
+    if (current.empty() || reading == utilizations.end()) {
+        return;
+    }
+    const auto latency = m_instance_stats.latency(ModelInstanceKey(current));
+    if (!latency || !is_slow(*latency)) {
+        utilizations.erase(reading);
+    }
+}
+
 DeviceInformation AutoSchedule::apply_switch_policy(DeviceInformation proposed) {
     SwitchInput input;
     input.proposed = proposed.device_name;
@@ -795,7 +815,8 @@ DeviceInformation AutoSchedule::apply_switch_policy(DeviceInformation proposed) 
     }
     input.current_available = current.has_value();
     if (current) {
-        const auto utilizations = m_plugin->get_device_utilizations({*current});
+        auto utilizations = m_plugin->get_device_utilizations({*current});
+        drop_own_utilization(utilizations);
         const auto headroom = threshold_headroom(utilizations, m_context->m_selection_policy.utilization_thresholds);
         input.current_over_threshold = headroom && *headroom <= 0.f;
     }
@@ -1023,6 +1044,7 @@ void AutoSchedule::release_execution_slot() {
 AutoSchedule::~AutoSchedule() {
     // its callbacks read the stats of this schedule
     m_telemetry_subscription.reset();
+    m_context->m_selection_policy.utilization_filter = nullptr;
     std::shared_ptr<ov::threading::IStreamsExecutor> dynamic_executor;
     {
         // serialize with schedule_dynamic_task()/release_execution_slot(), which read/snapshot

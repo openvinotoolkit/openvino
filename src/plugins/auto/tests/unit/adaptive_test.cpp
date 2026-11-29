@@ -102,3 +102,39 @@ TEST(AdaptiveLevelTest, isAPrivatePropertyOffByDefault) {
     EXPECT_EQ(config.get_property(adaptive_level), "ROUTE");
     EXPECT_ANY_THROW(config.set_property(ov::AnyMap{{adaptive_level.name(), "sometimes"}}));
 }
+
+TEST(InstanceStatsFloorTest, keepsTheBestMeanWhileThePresentOneGrows) {
+    InstanceStats stats(32);
+    // fewer samples than needed: no floor yet
+    for (int i = 0; i < 15; i++) {
+        stats.record_inference("GPU.0", microseconds(1000));
+    }
+    EXPECT_EQ(stats.snapshot().instances.at(ModelInstanceKey("GPU.0")).floor, microseconds(0));
+    for (int i = 0; i < 9; i++) {
+        stats.record_inference("GPU.0", microseconds(1000));
+    }
+    EXPECT_EQ(stats.snapshot().instances.at(ModelInstanceKey("GPU.0")).floor, microseconds(1000));
+    // a long disturbance: the window fills with slow samples, the baseline follows it, the floor does not
+    for (int i = 0; i < 200; i++) {
+        stats.record_inference("GPU.0", microseconds(2500));
+    }
+    const auto latency = *stats.latency(ModelInstanceKey("GPU.0"));
+    EXPECT_EQ(latency.floor, microseconds(1000));
+    EXPECT_EQ(latency.baseline, microseconds(2500));
+    EXPECT_TRUE(is_slow(latency));
+}
+
+TEST(InstanceStatsFloorTest, isNotSlowWithoutEnoughSamplesOrAClearDifference) {
+    InstanceLatency latency;
+    latency.floor = microseconds(1000);
+    latency.recent_mean = microseconds(1200);
+    latency.samples = 64;
+    EXPECT_FALSE(is_slow(latency));
+    latency.recent_mean = microseconds(1400);
+    EXPECT_TRUE(is_slow(latency));
+    latency.samples = 8;
+    EXPECT_FALSE(is_slow(latency));
+    latency.samples = 64;
+    latency.floor = microseconds(0);
+    EXPECT_FALSE(is_slow(latency));
+}

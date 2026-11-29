@@ -33,6 +33,7 @@ InstanceStatsSnapshot stats_of(const char* device,
     latency.baseline = baseline;
     latency.recent = recent_mean;
     latency.recent_mean = recent_mean;
+    latency.floor = baseline;
     latency.samples = samples;
     snapshot.instances.emplace(ModelInstanceKey(device), latency);
     snapshot.active = ModelInstanceKey(device);

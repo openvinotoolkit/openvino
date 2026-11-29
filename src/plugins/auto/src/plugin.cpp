@@ -1027,6 +1027,9 @@ DeviceInformation Plugin::select_device(const std::vector<DeviceInformation>& me
         std::unordered_map<std::string, float> device_utilizations;
         if (!utilization_thresholds.empty() || !perf_curve_table.empty()) {
             device_utilizations = get_device_utilizations(valid_devices);
+            if (selection_policy.utilization_filter) {
+                selection_policy.utilization_filter(device_utilizations);
+            }
         }
         // Apply utilization thresholds before performance-curve ranking.
         if (!utilization_thresholds.empty()) {
