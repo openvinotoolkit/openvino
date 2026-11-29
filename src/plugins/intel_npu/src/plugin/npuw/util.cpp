@@ -1292,7 +1292,7 @@ bool ov::npuw::util::is_pa_kv_cache_name(const std::string& input_name) {
            ov::npuw::util::starts_with(input_name, "value_cache.");
 }
 
-bool ov::npuw::util::is_remote(const ov::SoPtr<ov::ITensor>& tensor) {
+bool ov::npuw::util::is_device_tensor(const ov::SoPtr<ov::ITensor>& tensor) {
     return std::dynamic_pointer_cast<ov::IRemoteTensor>(tensor._ptr) != nullptr;
 }
 
@@ -1301,7 +1301,7 @@ std::ostream& ov::npuw::util::operator<<(std::ostream& os, const TensorBrief& br
     const auto type = tensor->get_element_type();
     const auto n = tensor->get_size();
     os << type << " " << tensor->get_shape();
-    if (is_remote(tensor)) {
+    if (is_device_tensor(tensor)) {
         return os << " (device)";
     }
     const bool readable =

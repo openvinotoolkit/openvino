@@ -142,9 +142,6 @@ bool ov::npuw::IBaseInferRequest::is_stored(const ov::Output<const ov::Node>& po
 
 void ov::npuw::IBaseInferRequest::handle_set_remote_input(const ov::Output<const ov::Node>& port,
                                                           const ov::SoPtr<ov::ITensor>& tensor) {
-    if (ov::npuw::util::is_remote(tensor)) {
-        return;  // Set on the subrequest as is, see bind_global_params()
-    }
     for (std::size_t i = 0; i < m_npuw_model->inputs().size(); ++i) {
         if (m_npuw_model->inputs()[i] == port) {
             // This is a tricky case:
@@ -155,7 +152,9 @@ void ov::npuw::IBaseInferRequest::handle_set_remote_input(const ov::Output<const
             // is properly allocated externally, to prevent runtime copy as well.
             // Also we can get a strided remote tensor. The copy can be avoided only if the port
             // is listed among "strided" in the compilation parameters (NPU_ENABLE_STRIDES_FOR).
-            if (m_is_npu_global_mem) {
+            // A device tensor has no host memory to look up: bind_global_params()
+            // sets it on the subrequest as is.
+            if (m_is_npu_global_mem && !ov::npuw::util::is_device_tensor(tensor)) {
                 auto remote_ctx =
                     m_npuw_model->get_plugin()->get_core()->get_default_context(m_npuw_model->global_mem_device())._ptr;
                 auto zrh = remote_ctx->get_property().at(ov::intel_npu::l0_context.name());
@@ -478,7 +477,7 @@ void ov::npuw::IBaseInferRequest::bind_global_params(std::size_t idx, RqPtr requ
             // function pipelining
             NPUW_ASSERT(false && "Global parameter can't be spatial");
             m_spatial_io[real_idx].inputs.at(sub_in_idx) = g_tnsr;
-        } else if (ov::npuw::util::is_remote(g_tnsr)) {
+        } else if (ov::npuw::util::is_device_tensor(g_tnsr)) {
             // A device tensor has no host memory to copy from. The subgraph
             // takes it as is, so it must run on that device, like the PA
             // blocks on GPU taking the cache pools the pipeline allocated there.
