@@ -235,7 +235,7 @@ and sliding-window bounds, the `S_max_slm` / `S_sum_slm` exchange) and changes w
 | S*V | DPAS(P, V), V gathered per value | DPAS(V, P): V rows read as dwords and interleaved per key pair, the output tile is lane = query |
 | V latency | loads in the S*V loop | the first `HPG_PA_V_LEAD` key blocks of V (6; 3 with 32 value columns per S*V subgroup; 1 at head 512, see "xe_hpg follow-ups") are loaded before the wait of the P barrier and the loop keeps that lead: IGC 2.41 sinks loads that nothing pins toward their use, which left the V latency exposed |
 | Mask | per element | skipped for a subgroup tile wholly below the diagonal and inside the window; with a window, causal and window are one unsigned compare (`0 <= query - key < window`): the two signed compares spilled 2.5 KB on IGC 2.41 |
-| Workgroup order | subsequence order | heaviest, lightest, second heaviest, ... query block by the keys it visits, causal and from its first query's window start (`pair_query_blocks`, `prepare_internal_buffers()`) |
+| Workgroup order | heaviest, lightest, second heaviest, ... query block by the keys it visits, causal and from its first query's window start (`pair_query_blocks`, `prepare_internal_buffers()`; every `sdpa_ocl` PREFILL since 2026-11-29, "Paged-attention PREFILL: workgroup order") | the same |
 | Softmax rounding | the default rounding (`MICRO_MATH=0`, which gives `sdpa_micro`'s only with Xe2's table tiles) | the same |
 
 Rows past the subsequence are clamped to its last key or query, so no read leaves it, and their scores are masked to
@@ -709,6 +709,36 @@ End to end with the default (u4) cache and 256-token chunks, where PREFILL runs 
 token went against master from 0.987x to 0.957x on qwen3-8b (16.30 to 15.93 ms; 36 layers x 10.6 us is 0.38 ms), 1.014x to
 0.985x on gemma-3-4b, 0.982x to 0.975x on llama-3.1-8b and 0.997x to 0.994x on phi-3.5-mini (same method as the MIXED
 runs, the "before" from the run of the same day); at 1K / 2K, which MIXED dominates, the ratios stayed within 0.01.
+
+### Paged-attention PREFILL: workgroup order
+
+Under the causal mask a query block's work grows with its position (block k visits about k + 1 key tiles), and the
+workgroups start roughly in index order (query blocks innermost, then heads), so the heaviest blocks start last and the
+device idles on that tail. With `pair_query_blocks` (`update_rt_params()`) the host rewrites the `(block start,
+subsequence)` pairs of the mapping buffer (`prepare_internal_buffers()`) as heaviest, lightest, second heaviest, ..., the
+keys counted causally from the window start of the block's first query (image groups are not counted). Each workgroup reads
+its own pair, so no result changes. It is on for every `sdpa_ocl` PREFILL; MIXED keeps the subsequence order. Only the
+B70 (Xe2) was measured (below): the xe_hpg PA PREFILL kernel had it first ("xe_hpg PA PREFILL kernel", no separate
+measurement recorded), and xe3 and the generic xe_hpg kernel run it unmeasured.
+
+B70, `sdpa_ocl_prefill` device time with / without the order (cliloader, sum over the layers of 4 prefills per run, the
+median of 2 rounds; the rounds agree within 0.4%), unchunked prompts:
+
+| with / without | 1K | 2K | 4K | 8K | 32K |
+|---|---|---|---|---|---|
+| llama-3.2-1b (`d_max` 64, 32 / 8 heads) | 0.975 | 0.980 | 0.982 | 0.983 | 1.002 |
+| qwen3-8b (`d_max` 128, 32 / 8) | 0.980 | 0.980 | 0.984 | 0.995 | 0.998 |
+| phi-4-mini (`d_max` 128, 24 / 8) | 0.970 | 0.972 | 0.976 | 0.996 | 0.998 |
+| gpt-oss-20b (`d_max` 64, 64 / 8, sink), full / 128-key window layers | 0.988 / 1.000 | 0.992 / 0.995 | 0.991 / 0.988 | 0.994 / 0.999 | 0.998 / 0.998 |
+| gemma-3-4b (`d_max` 256, 8 / 4), full / 1024-key window layers | 0.948 / 0.943 | 0.934 / 0.993 | 0.935 / 1.007 | 0.982 / 0.995 | 0.998 / 0.998 |
+
+gemma-3-4b's image prompts (p0, 1K; token_type_ids) stay at 1.000. The gain is largest where the workgroups are few
+(gemma-3-4b's 8 heads, one 256-GRF workgroup per Xe core) and falls with the prompt, as more waves dilute the tail. Two
+rows lose: llama-3.2-1b at 32K (+0.2%) and gemma-3-4b's window layers at 4K (+0.7%), both rounds alike; not investigated
+(a guess: the K/V reuse between neighbouring blocks that the alternating order breaks). The first token (llm_bench
+median) moved within 1% (llama-3.2-1b 1K 18.51 to 18.35 ms, 32K 1592 to 1594 ms; qwen3-8b 32K 7492 to 7485 ms). With
+GenAI's default scheduler (256-token chunks) PREFILL is the first chunk only, two query blocks, so the order matters for
+prompts that are not chunked.
 
 ### Paged-attention PREFILL: the `d_max` 512 long-prompt knee
 
@@ -4607,6 +4637,24 @@ ref and opt arms here; the micro arm is an `ocl` arm that forces `sdpa_opt`, che
 skips where `tests::expected_dpas_backend()` is not `ocl` (the transposed-V one also skips a one-query step that
 `plain_decode_on_opt()` hands to the opt stages).
 
+### Heaviest-first query-block order on every device (2026-11-29)
+
+`pair_query_blocks` was on for the xe_hpg PA PREFILL kernel only (`ddef3a2d8a`); `update_rt_params()` now turns it on for
+every `sdpa_ocl` PREFILL (xe_hpg, xe_hpc, Xe2, xe3), and `SDPAOclGenerator::uses_hpg_pa_prefill()`, whose only caller
+was that gate, is gone ("Paged-attention PREFILL: workgroup order", which has the measurements). Host only: no kernel
+text changes. Measured on the B70 only; xe3 and the generic xe_hpg kernel are not. Checks on the B70 (Release; the A/B
+used a temporary `std::getenv` switch in the same build, removed afterwards):
+
+- Negative control: a mapping that sends every workgroup to the first block fails 37 of the 47
+  `smoke_paged_attention_prefill_h128` rows (the 10 that pass have one query block), so the reordered buffer is what the
+  Xe2 kernel reads and the suite catches a wrong one.
+- With the order forced on, the PA unit set (`smoke_paged_attention*`, `regression_paged_attention*`, `smoke_qq_bias*`
+  and the KV reorder / layout / rotation rows) passes 1153, skips 8.
+- The PagedAttention outputs of a whole prefill (`OV_GPU_DUMP_TENSORS`) are bit-identical with and without the order:
+  llama-3.2-1b 4K (16 layers), qwen3-8b 2K (36), gpt-oss-20b 2K (24; 128-key window, sink), gemma-3-4b with an image
+  (34; 1024-key window, token_type_ids). The mapping buffer differs in every layer; two runs without the order are
+  bit-identical (control). The llm_bench output MD5 is equal in every row of the timing table.
+
 ## Known issues
 
 Found in the 2026-09 review of these files and deliberately left out of the refactor, because each
@@ -5001,6 +5049,11 @@ A writer change needs a byte comparison of the dumped caches ("The u4 token-majo
 ### Performance opportunities
 
 Each needs its own measured change.
+
+- PA PREFILL workgroup order (2026-11-29, "Paged-attention PREFILL: workgroup order"): the heaviest-first order loses
+  0.7% on gemma-3-4b's 1024-key window layers at 4K and 0.2% on llama-3.2-1b at 32K (B70). An order that keeps
+  neighbouring blocks together within a wave, or one that weighs window layers differently, was not tried. On xe3 and
+  with the generic xe_hpg kernel the order is on and unmeasured.
 
 - Plain SDPA at a head whose 2-byte row is not a multiple of 16 B (head % 8 == 4: 36, 44, ..., 100): the K / V rows fail
   the 2D block rules, so `sdpa_ocl` reads them element by element (`k_tile_gather()` / `v_tile_gather()`, 2 B per lane
