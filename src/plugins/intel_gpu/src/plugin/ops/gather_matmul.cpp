@@ -16,6 +16,7 @@
 #include "intel_gpu/plugin/program_builder.hpp"
 #include "ov_ops/gather_matmul.hpp"
 #include "ov_ops/gather_matmul_compressed.hpp"
+#include "moe_offload_constant.hpp"
 
 namespace ov::intel_gpu {
 using namespace cldnn;
@@ -68,6 +69,31 @@ static bool set_fp8_scales(ProgramBuilder& p,
     p.add_primitive(*op, cldnn::data(id, mem));
     inputs[4] = cldnn::input_info(id);
     return true;
+}
+
+// OFFLOAD_RATIO: keep lru_expert_num experts of the weights on the device and stream the others from the weights file.
+// The layer stays fully resident unless its weights are an unmodified view of that file (see moe_offload_constant).
+static void set_offload_params(ProgramBuilder& p, const std::shared_ptr<ov::op::internal::GatherMatmulCompressed>& op, cldnn::gather_matmul& bgm) {
+    const size_t ratio = p.get_config().get_offload_ratio();
+    std::string reason;
+    const size_t slots = get_expert_offload_slot_count(*op, ratio, &reason);
+    if (slots == 0) {
+        GPU_DEBUG_IF(ratio > 0) {
+            GPU_DEBUG_INFO << "GatherMatmul offload disabled for " << op->get_friendly_name() << ": " << reason << std::endl;
+        }
+        return;
+    }
+    OPENVINO_ASSERT(p.get_config().get_num_streams() == 1,
+                    "[GPU] OFFLOAD_RATIO=",
+                    ratio,
+                    " supports a single stream only, but the model is compiled with ",
+                    p.get_config().get_num_streams(),
+                    " streams. Set NUM_STREAMS=1 and do not use the THROUGHPUT performance hint.");
+    bgm.weights_path = std::filesystem::path(p.get_config().get_weights_path());
+    OPENVINO_ASSERT(!bgm.weights_path.empty(), "[GPU] OFFLOAD_RATIO requires ov::weights_path (the model .bin file)");
+    const auto weights = ov::as_type_ptr<ov::op::v0::Constant>(op->get_input_node_shared_ptr(1));
+    bgm.weight_bin_offset = get_weights_file_offset(*weights, bgm.weights_path);
+    bgm.lru_expert_num = slots;
 }
 
 static void CreateGatherMatmulCompressedOp(ProgramBuilder& p, const std::shared_ptr<ov::op::internal::GatherMatmulCompressed>& op) {
@@ -154,12 +180,13 @@ static void CreateGatherMatmulCompressedOp(ProgramBuilder& p, const std::shared_
         bgm.weights_u1 = true;
         bgm.t1_k = static_cast<int64_t>(K);
         bgm.u1_zp = zp->cast_vector<float>()[0];
+        set_offload_params(p, op, bgm);
         p.add_primitive(*op, bgm);
         return;
     }
 
-    const cldnn::gather_matmul bgm(layerName, inputs, has_bias, has_zp, n_activated_experts);
-
+    cldnn::gather_matmul bgm(layerName, inputs, has_bias, has_zp, n_activated_experts);
+    set_offload_params(p, op, bgm);
     p.add_primitive(*op, bgm);
 }
 

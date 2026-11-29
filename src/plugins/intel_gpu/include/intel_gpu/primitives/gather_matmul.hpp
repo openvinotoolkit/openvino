@@ -3,6 +3,9 @@
 //
 
 #pragma once
+
+#include <filesystem>
+#include <string>
 #include "primitive.hpp"
 
 namespace cldnn {
@@ -44,6 +47,11 @@ struct gather_matmul : public primitive_base<gather_matmul> {
     float u1_zp = 0.5F;
     // t1/u1 only: WEIGHT_SCALE holds FP8 E4M3 codes (u8) instead of f16.
     bool scales_fp8 = false;
+    // OFFLOAD_RATIO: lru_expert_num > 0 keeps that many expert slots of WEIGHT on the device (the constant is partially
+    // uploaded) and streams the others from weights_path, where expert e is at weight_bin_offset + e * (WEIGHT bytes / experts).
+    std::filesystem::path weights_path;
+    size_t weight_bin_offset = 0;
+    size_t lru_expert_num = 0;
 
     size_t hash() const override {
         size_t seed = primitive::hash();
@@ -55,6 +63,8 @@ struct gather_matmul : public primitive_base<gather_matmul> {
         seed = hash_combine(seed, weights_u1);
         seed = hash_combine(seed, u1_zp);
         seed = hash_combine(seed, scales_fp8);
+        seed = hash_combine(seed, weight_bin_offset);
+        seed = hash_combine(seed, lru_expert_num);
         return seed;
     }
 
@@ -65,7 +75,8 @@ struct gather_matmul : public primitive_base<gather_matmul> {
         auto rhs_casted = downcast<const gather_matmul>(rhs);
         return has_bias == rhs_casted.has_bias && has_zp == rhs_casted.has_zp && n_activated_experts == rhs_casted.n_activated_experts &&
                weights_t1 == rhs_casted.weights_t1 && t1_k == rhs_casted.t1_k && weights_u1 == rhs_casted.weights_u1 &&
-               u1_zp == rhs_casted.u1_zp && scales_fp8 == rhs_casted.scales_fp8;
+               u1_zp == rhs_casted.u1_zp && scales_fp8 == rhs_casted.scales_fp8 && weights_path == rhs_casted.weights_path &&
+               weight_bin_offset == rhs_casted.weight_bin_offset && lru_expert_num == rhs_casted.lru_expert_num;
     }
 
     void save(BinaryOutputBuffer& ob) const override {
@@ -78,6 +89,9 @@ struct gather_matmul : public primitive_base<gather_matmul> {
         ob << weights_u1;
         ob << u1_zp;
         ob << scales_fp8;
+        ob << weights_path.string();
+        ob << weight_bin_offset;
+        ob << lru_expert_num;
     }
 
     void load(BinaryInputBuffer& ib) override {
@@ -90,6 +104,11 @@ struct gather_matmul : public primitive_base<gather_matmul> {
         ib >> weights_u1;
         ib >> u1_zp;
         ib >> scales_fp8;
+        std::string path_str;
+        ib >> path_str;
+        weights_path = path_str;
+        ib >> weight_bin_offset;
+        ib >> lru_expert_num;
     }
 };
 }  // namespace cldnn

@@ -51,6 +51,8 @@ KERNEL(gathermatmul_t1)(OPTIONAL_SHAPE_INFO_ARG
     const uint token = flat / top_k;
     const uint slot = flat % top_k;
     const int expert = indices[token * top_k + slot];
+    if (expert < 0)  // computed by another pass (OFFLOAD_RATIO); uniform over the work-group
+        return;
     const uint a_slot = min((int)slot, n_act - 1);
 
     const __global half* a = input_ptr + ((size_t)a_slot * n_tokens + token) * K_SIZE;
@@ -173,6 +175,8 @@ KERNEL(gathermatmul_t1)(OPTIONAL_SHAPE_INFO_ARG
     const uint token = flat / top_k;
     const uint slot = flat % top_k;
     const int expert = indices[token * top_k + slot];
+    if (expert < 0)  // computed by another pass (OFFLOAD_RATIO); uniform over the work-group
+        return;
     const uint a_slot = min((int)slot, n_act - 1);
 #endif
 #if SHARED_XQ || T1_QUANT_ONLY

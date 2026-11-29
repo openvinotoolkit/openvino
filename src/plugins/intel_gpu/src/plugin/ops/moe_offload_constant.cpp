@@ -6,10 +6,14 @@
 
 #include <algorithm>
 #include <array>
+#include <optional>
 #include <fstream>
 #include <functional>
 #include <limits>
 #include <unordered_set>
+#include <vector>
+
+#include "ov_ops/gather_matmul_compressed.hpp"
 #include <vector>
 
 #include "intel_gpu/primitives/moe_3gemm_fused_compressed.hpp"
@@ -30,8 +34,25 @@ bool is_otd_capable_moe(const ov::Node* node) {
     if (const auto* moe = ov::as_type<const ov::op::internal::MOECompressed>(node)) {
         return moe->get_config().expert_type == ov::op::internal::MOE::Expert_type::GEMM3_SWIGLU;
     }
-    return false;
+    return ov::is_type<const ov::op::internal::GatherMatmulCompressed>(node);
 }
+
+namespace {
+// GatherMatmulCompressed inputs: A, B (the expert weights), indices, bias, scales, zero points
+constexpr size_t GATHER_MATMUL_WEIGHT_INPUT = 1;
+constexpr std::array<size_t, 3> gather_matmul_param_inputs = {3, 4, 5};
+
+// What offloading needs to know about an expert layer: its routed weight inputs (streamed from the weights file) and its
+// per-expert parameter inputs (resident, with slot copies)
+struct ExpertLayer {
+    size_t num_expert = 0;
+    std::vector<size_t> weight_inputs;
+    std::vector<size_t> param_inputs;
+};
+std::optional<ExpertLayer> get_expert_layer(const ov::Node* node);
+bool is_routed_weight_input(const ov::Node* node, size_t index);
+bool is_routed_param_input(const ov::Node* node, size_t index);
+}  // namespace
 
 MoEConstantRole get_moe_constant_role(const std::shared_ptr<ov::op::v0::Constant>& op) {
     const auto target_inputs = op->get_output_target_inputs(0);
@@ -56,6 +77,13 @@ MoEConstantRole get_moe_constant_role(const std::shared_ptr<ov::op::v0::Constant
                 } else {
                     has_other_consumer = true;
                 }
+            }
+        } else if (ov::is_type<const ov::op::internal::GatherMatmulCompressed>(node)) {
+            has_moe_consumer = true;
+            if (is_routed_weight_input(node, input.get_index()) || is_routed_param_input(node, input.get_index())) {
+                has_routed = true;
+            } else {
+                has_other_consumer = true;
             }
         } else {
             has_other_consumer = true;
@@ -92,12 +120,46 @@ constexpr std::array<size_t, 6> routed_param_inputs = {static_cast<size_t>(moe_i
                                                        static_cast<size_t>(moe_input_index::scale_2),
                                                        static_cast<size_t>(moe_input_index::zp_2)};
 
-bool is_routed_weight_input(size_t index) {
-    return std::find(routed_weight_inputs.begin(), routed_weight_inputs.end(), index) != routed_weight_inputs.end();
+std::optional<ExpertLayer> get_expert_layer(const ov::Node* node) {
+    if (const auto* moe = ov::as_type<const ov::op::internal::MOECompressed>(node)) {
+        if (!is_otd_capable_moe(moe) || moe->get_config().num_expert == 0 || moe->get_input_size() <= routed_param_inputs.back()) {
+            return std::nullopt;
+        }
+        return ExpertLayer{static_cast<size_t>(moe->get_config().num_expert),
+                           {routed_weight_inputs.begin(), routed_weight_inputs.end()},
+                           {routed_param_inputs.begin(), routed_param_inputs.end()}};
+    }
+    if (const auto* gm = ov::as_type<const ov::op::internal::GatherMatmulCompressed>(node)) {
+        // Base-3 ternary experts are repacked when the program is built, so the device bytes are not the file's
+        if (gm->get_rt_info().count("gpu_gathermatmul_t1")) {
+            return std::nullopt;
+        }
+        const auto& weights = gm->get_input_partial_shape(GATHER_MATMUL_WEIGHT_INPUT);
+        if (gm->get_input_size() <= gather_matmul_param_inputs.back() || weights.rank().is_dynamic() || weights.size() == 0 ||
+            weights[0].is_dynamic() || weights[0].get_length() == 0) {
+            return std::nullopt;
+        }
+        return ExpertLayer{static_cast<size_t>(weights[0].get_length()),
+                           {GATHER_MATMUL_WEIGHT_INPUT},
+                           {gather_matmul_param_inputs.begin(), gather_matmul_param_inputs.end()}};
+    }
+    return std::nullopt;
 }
 
-bool is_routed_param_input(size_t index) {
-    return std::find(routed_param_inputs.begin(), routed_param_inputs.end(), index) != routed_param_inputs.end();
+bool is_routed_weight_input(const ov::Node* node, size_t index) {
+    if (ov::is_type<const ov::op::internal::GatherMatmulCompressed>(node)) {
+        return index == GATHER_MATMUL_WEIGHT_INPUT;
+    }
+    return ov::is_type<const ov::op::internal::MOECompressed>(node) &&
+           std::find(routed_weight_inputs.begin(), routed_weight_inputs.end(), index) != routed_weight_inputs.end();
+}
+
+bool is_routed_param_input(const ov::Node* node, size_t index) {
+    if (ov::is_type<const ov::op::internal::GatherMatmulCompressed>(node)) {
+        return std::find(gather_matmul_param_inputs.begin(), gather_matmul_param_inputs.end(), index) != gather_matmul_param_inputs.end();
+    }
+    return ov::is_type<const ov::op::internal::MOECompressed>(node) &&
+           std::find(routed_param_inputs.begin(), routed_param_inputs.end(), index) != routed_param_inputs.end();
 }
 
 // Offloaded experts are streamed from the weights file as stored, so the graph must consume the file bytes unchanged:
@@ -123,18 +185,18 @@ bool is_shared_or_sliced_per_expert(const ov::Output<ov::Node>& input, size_t nu
 
 // Why the layer must stay fully resident, nullptr if it can be offloaded. Collects the layers that share its routed weights.
 const char* get_resident_reason(const ov::Node* node, std::vector<const ov::Node*>& sharing_layers) {
-    const auto* moe = ov::as_type<const ov::op::internal::MOECompressed>(node);
-    if (!moe || !is_otd_capable_moe(moe) || moe->get_config().num_expert == 0 || moe->get_input_size() <= routed_param_inputs.back()) {
+    const auto layer = get_expert_layer(node);
+    if (!layer) {
         return "the expert type is not supported";
     }
-    const auto num_expert = static_cast<size_t>(moe->get_config().num_expert);
-    for (const auto index : routed_weight_inputs) {
-        const auto constant = ov::as_type_ptr<ov::op::v0::Constant>(moe->get_input_node_shared_ptr(index));
+    const auto num_expert = layer->num_expert;
+    for (const auto index : layer->weight_inputs) {
+        const auto constant = ov::as_type_ptr<ov::op::v0::Constant>(node->get_input_node_shared_ptr(index));
         if (!constant || get_moe_constant_role(constant) != MoEConstantRole::OffloadableRoutedExpert) {
             return "the routed weights are not constants used by MoE layers only";
         }
         for (const auto& consumer : constant->get_output_target_inputs(0)) {
-            if (!is_routed_weight_input(consumer.get_index())) {
+            if (!is_routed_weight_input(consumer.get_node(), consumer.get_index())) {
                 return "the routed weights are not constants used by MoE layers only";
             }
             sharing_layers.push_back(consumer.get_node());
@@ -144,8 +206,8 @@ const char* get_resident_reason(const ov::Node* node, std::vector<const ov::Node
         }
     }
     // Only the routed weights are streamed: the scales and zero points stay resident, with per-expert slot copies
-    for (const auto index : routed_param_inputs) {
-        if (!is_shared_or_sliced_per_expert(moe->input_value(index), num_expert)) {
+    for (const auto index : layer->param_inputs) {
+        if (!is_shared_or_sliced_per_expert(node->input_value(index), num_expert)) {
             return "a scale or zero point is neither shared by all the experts nor sliced per expert";
         }
     }
@@ -179,7 +241,7 @@ bool is_moe_constant_offloadable(const std::shared_ptr<ov::op::v0::Constant>& op
     }
     const auto consumers = op->get_output_target_inputs(0);
     return std::all_of(consumers.begin(), consumers.end(), [](const ov::Input<ov::Node>& consumer) {
-        return is_routed_weight_input(consumer.get_index()) && is_moe_otd_eligible(consumer.get_node());
+        return is_routed_weight_input(consumer.get_node(), consumer.get_index()) && is_moe_otd_eligible(consumer.get_node());
     });
 }
 
@@ -194,8 +256,7 @@ size_t get_routed_weight_slot_count(const std::shared_ptr<ov::op::v0::Constant>&
         return 0;
     }
     // Its consumers are offloaded together, with the same number of experts
-    const auto* moe = ov::as_type<const ov::op::internal::MOECompressed>(op->get_output_target_inputs(0).begin()->get_node());
-    return get_moe_offload_slot_count(*moe, offload_ratio);
+    return get_expert_offload_slot_count(*op->get_output_target_inputs(0).begin()->get_node(), offload_ratio);
 }
 
 // Bytes of the slot copies of a per-expert scale / zero point, one set per offloaded layer that consumes it
@@ -206,11 +267,10 @@ uint64_t get_routed_param_slot_bytes(const std::shared_ptr<ov::op::v0::Constant>
     }
     uint64_t bytes = 0;
     for (const auto& input : op->get_output_target_inputs(0)) {
-        const auto* moe = ov::as_type<const ov::op::internal::MOECompressed>(input.get_node());
-        if (!moe || !is_routed_param_input(input.get_index())) {
+        if (!is_routed_param_input(input.get_node(), input.get_index())) {
             continue;
         }
-        const auto slot_count = get_moe_offload_slot_count(*moe, offload_ratio);
+        const auto slot_count = get_expert_offload_slot_count(*input.get_node(), offload_ratio);
         if (slot_count > 0 && shape[0] > 0) {
             bytes += op->get_byte_size() / shape[0] * std::min<size_t>(shape[0], slot_count);
         }
@@ -220,6 +280,10 @@ uint64_t get_routed_param_slot_bytes(const std::shared_ptr<ov::op::v0::Constant>
 }  // namespace
 
 size_t get_moe_offload_slot_count(const ov::op::internal::MOECompressed& moe, size_t offload_ratio, std::string* reason) {
+    return get_expert_offload_slot_count(moe, offload_ratio, reason);
+}
+
+size_t get_expert_offload_slot_count(const ov::Node& layer, size_t offload_ratio, std::string* reason) {
     const auto resident = [reason](const char* why) -> size_t {
         if (reason) {
             *reason = why;
@@ -230,11 +294,11 @@ size_t get_moe_offload_slot_count(const ov::op::internal::MOECompressed& moe, si
     if (offload_ratio == 0) {
         return resident("OFFLOAD_RATIO is 0");
     }
-    if (!is_moe_otd_eligible(&moe, reason)) {
+    if (!is_moe_otd_eligible(&layer, reason)) {
         return 0;
     }
     // offload_ratio is the % on disk; GPU-resident experts = max(1, total * (100 - ratio) / 100)
-    return std::max<size_t>(1, static_cast<size_t>(moe.get_config().num_expert) * (100 - offload_ratio) / 100);
+    return std::max<size_t>(1, get_expert_layer(&layer)->num_expert * (100 - offload_ratio) / 100);
 }
 
 size_t get_weights_file_offset(const ov::op::v0::Constant& constant, const std::filesystem::path& weights_path) {
@@ -341,17 +405,16 @@ void validate_model_resident_constant_memory(const ov::Model& model, size_t offl
     // where no layer can be offloaded would silently keep every expert resident
     std::string resident_layer;
     for (const auto& node : model.get_ordered_ops()) {
-        const auto moe = ov::as_type_ptr<ov::op::internal::MOECompressed>(node);
-        if (!moe || !is_otd_capable_moe(moe.get())) {
+        if (!is_otd_capable_moe(node.get())) {
             continue;
         }
         std::string reason;
-        if (get_moe_offload_slot_count(*moe, offload_ratio, &reason) > 0) {
+        if (get_expert_offload_slot_count(*node, offload_ratio, &reason) > 0) {
             resident_layer.clear();
             break;
         }
         if (resident_layer.empty()) {
-            resident_layer = moe->get_friendly_name() + ": " + reason;
+            resident_layer = node->get_friendly_name() + ": " + reason;
         }
     }
     OPENVINO_ASSERT(resident_layer.empty(), "[GPU] OFFLOAD_RATIO=", offload_ratio, " has no effect: no MoE layer can be offloaded (", resident_layer, ")");

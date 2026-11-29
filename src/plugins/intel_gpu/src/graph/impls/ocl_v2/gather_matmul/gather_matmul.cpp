@@ -4,6 +4,8 @@
 
 // clang-format off
 #include <algorithm>
+#include <map>
+#include <mutex>
 
 #include "gather_matmul_gen_micro.hpp"
 #include "gathermatmul_sort_gen.hpp"
@@ -23,6 +25,9 @@
 #include "gather_matmul_inst.h"
 #include "gathermatmul_t1_dpas_gen.hpp"
 #include "gathermatmul_t1_gen.hpp"
+#include "../moe/lru_cache.hpp"
+#include "../moe/moe_otd_runtime.hpp"
+#include "intel_gpu/runtime/memory.hpp"
 #include "ocl_v2/utils/fused_ops_jitter.hpp"
 
 #ifdef OV_GPU_WITH_ONEDNN_MICROKERNELS
@@ -108,6 +113,54 @@ enum GatherMatmulInternalBufferIdx {
 class GatherMatmulOCLImpl : public PrimitiveImplOCL {
 public:
     DECLARE_OBJECT_TYPE_SERIALIZATION(ov::intel_gpu::ocl::GatherMatmulOCLImpl)
+
+    // OFFLOAD_RATIO (desc.lru_expert_num > 0): WEIGHT holds lru_expert_num expert slots (the constant is partially uploaded)
+    // and the experts a call routes to are loaded into them on demand, from the weights file. The kernels address slots:
+    // INDICES is replaced by a remapped copy, and per-expert bias / scales / zero points by slot copies of them. A call
+    // that routes to more experts than there are slots runs in passes; entries of the other passes carry expert id -1,
+    // which every kernel skips, so each output row is written by one pass.
+    struct ExpertOffload {
+        std::shared_ptr<moe::LRUCache> lru;
+        std::unique_ptr<moe_otd::ParallelWeightReader> reader;
+        // per input index: the slot copy (BIAS, WEIGHT_SCALE, WEIGHT_ZP) or the remapped INDICES, null where unused
+        std::array<memory::ptr, 6> substitutes{};
+        const void* weight_handle = nullptr;  // the WEIGHT allocation the LRU describes
+        std::vector<std::vector<uint8_t>> host_ids;  // remapped INDICES per pass, kept until the upload has run
+    };
+    std::shared_ptr<ExpertOffload> m_offload;
+
+    // The host copy of the routing produced by one primitive, shared by the offloaded expert layers that consume it
+    struct SharedRouting {
+        const primitive_inst* leader = nullptr;  // the consumer that runs first and reads it
+        std::vector<int64_t> ids;
+    };
+    static SharedRouting& shared_routing(const primitive_inst& instance) {
+        static std::mutex mutex;
+        static std::map<std::pair<uint32_t, const primitive_inst*>, SharedRouting> table;  // (network, producer)
+        const auto* producer = instance.dependencies()[gather_matmul::BGMInputIdx::INDICES].first;
+        std::lock_guard<std::mutex> lock(mutex);
+        return table[{instance.get_network().get_id(), producer}];  // std::map nodes are stable
+    }
+
+    [[nodiscard]] cldnn::kernel_arguments_data get_arguments(const primitive_inst& instance) const override {
+        auto args = PrimitiveImplOCL::get_arguments(instance);
+        if (m_offload) {
+            for (size_t i = 0; i < m_offload->substitutes.size() && i < args.inputs.size(); ++i) {
+                if (m_offload->substitutes[i]) {
+                    args.inputs[i] = m_offload->substitutes[i];
+                }
+            }
+        }
+        return args;
+    }
+
+    // The memory a kernel reads for input `idx`: the slot-side substitute when offloading
+    [[nodiscard]] memory::ptr input_memory(const primitive_inst& instance, size_t idx) const {
+        if (m_offload && idx < m_offload->substitutes.size() && m_offload->substitutes[idx]) {
+            return m_offload->substitutes[idx];
+        }
+        return instance.input_memory_ptr(idx);
+    }
 #ifdef OV_GPU_WITH_ONEDNN_MICROKERNELS
     static constexpr bool prefill = true;
 
@@ -184,7 +237,10 @@ public:
     }
 
     [[nodiscard]] std::unique_ptr<primitive_impl> clone() const override {
-        return make_deep_copy<GatherMatmulOCLImpl>(this);
+        auto copy = make_deep_copy<GatherMatmulOCLImpl>(this);
+        // the slots belong to one instance's WEIGHT: a clone starts with none loaded
+        static_cast<GatherMatmulOCLImpl*>(copy.get())->m_offload.reset();
+        return copy;
     }
 
     std::vector<BufferDescriptor> get_internal_buffer_descs(const RuntimeParams& params) const override {
@@ -290,6 +346,160 @@ public:
     }
 
     [[nodiscard]] event::ptr execute(const std::vector<event::ptr>& events, primitive_inst& instance) override {
+        if (instance.get_impl_params()->typed_desc<gather_matmul>()->lru_expert_num > 0) {
+            return execute_offloaded(events, instance);
+        }
+        return execute_resident(events, instance);
+    }
+
+    // Prepares the slot-side buffers of an offloaded layer (allocated once, or again when a shape grows)
+    ExpertOffload& prepare_offload(primitive_inst& instance) {
+        const auto& desc = *instance.get_impl_params()->typed_desc<gather_matmul>();
+        if (!m_offload) {
+            m_offload = std::make_shared<ExpertOffload>();
+            m_offload->reader = std::make_unique<moe_otd::ParallelWeightReader>(desc.weights_path);
+        }
+        auto& o = *m_offload;
+        auto& engine = instance.get_network().get_engine();
+        bool changed = false;
+        const auto weight_mem = instance.input_memory_ptr(gather_matmul::BGMInputIdx::WEIGHT);
+        if (o.weight_handle != weight_mem->get_internal_params().mem) {
+            // a new WEIGHT allocation holds none of the experts the LRU remembers
+            o.weight_handle = weight_mem->get_internal_params().mem;
+            o.lru = std::make_shared<moe::LRUCache>(desc.lru_expert_num);
+            for (auto& m : o.substitutes) {
+                m.reset();
+            }
+            changed = true;
+        }
+        const size_t num_expert = weight_mem->get_layout().get_shape()[0];
+        for (const size_t idx : {gather_matmul::BGMInputIdx::BIAS, gather_matmul::BGMInputIdx::WEIGHT_SCALE, gather_matmul::BGMInputIdx::WEIGHT_ZP}) {
+            if (idx >= instance.inputs_memory_count() || o.substitutes[idx]) {
+                continue;
+            }
+            const auto& layout = instance.input_memory_ptr(idx)->get_layout();
+            // a placeholder or a value shared by all the experts is read as is
+            if (layout.count() <= 1 || layout.get_shape().empty() || layout.get_shape()[0] != num_expert) {
+                continue;
+            }
+            auto slot_shape = layout.get_shape();
+            slot_shape[0] = desc.lru_expert_num;
+            o.substitutes[idx] = engine.allocate_memory(layout.clone_with_other_shape(ov::PartialShape(slot_shape)), false);
+            changed = true;
+        }
+        const auto& ids_layout = instance.input_memory_ptr(gather_matmul::BGMInputIdx::INDICES)->get_layout();
+        auto& ids = o.substitutes[gather_matmul::BGMInputIdx::INDICES];
+        if (!ids || ids->get_layout() != ids_layout) {
+            ids = engine.allocate_memory(ids_layout, false);
+            changed = true;
+        }
+        if (changed) {
+            for (auto* stage : _stages) {
+                stage->kd.need_args_update = true;
+            }
+        }
+        return o;
+    }
+
+    [[nodiscard]] event::ptr execute_offloaded(const std::vector<event::ptr>& events, primitive_inst& instance) {
+        const auto& desc = *instance.get_impl_params()->typed_desc<gather_matmul>();
+        auto& stream = instance.get_network().get_stream();
+        auto& o = prepare_offload(instance);
+        const auto weight_mem = instance.input_memory_ptr(gather_matmul::BGMInputIdx::WEIGHT);
+        const size_t num_expert = weight_mem->get_layout().get_shape()[0];
+
+        // The routing, on the host. The expert layers routed by one indices producer (e.g. gate, up and down of a MoE
+        // layer) run in a fixed order on the single offload stream: the first of them reads the routing, which waits for
+        // the device, and the others reuse it.
+        const auto indices_mem = instance.input_memory_ptr(gather_matmul::BGMInputIdx::INDICES);
+        const auto ids_type = indices_mem->get_layout().data_type;
+        OPENVINO_ASSERT(ids_type == data_types::i32 || ids_type == data_types::i64, "[GPU] GatherMatmul offload: unexpected indices type ", ids_type);
+        auto& routing = shared_routing(instance);
+        if (!routing.leader) {
+            routing.leader = &instance;
+        }
+        std::vector<int64_t> ids;
+        if (routing.leader == &instance || routing.ids.size() != indices_mem->get_layout().count()) {
+            for (const auto& ev : events) {
+                ev->wait();
+            }
+            ids.resize(indices_mem->get_layout().count());
+            if (ids_type == data_types::i32) {
+                mem_lock<int32_t, mem_lock_type::read> lock(indices_mem, stream);
+                std::copy(lock.data(), lock.data() + ids.size(), ids.begin());
+            } else {
+                mem_lock<int64_t, mem_lock_type::read> lock(indices_mem, stream);
+                std::copy(lock.data(), lock.data() + ids.size(), ids.begin());
+            }
+            if (routing.leader == &instance) {
+                routing.ids = ids;
+            }
+        } else {
+            ids = routing.ids;
+        }
+        std::vector<int64_t> experts;  // distinct, in order of first use
+        std::vector<char> seen(num_expert, 0);
+        for (const auto e : ids) {
+            OPENVINO_ASSERT(e >= 0 && static_cast<size_t>(e) < num_expert, "[GPU] GatherMatmul offload: expert id ", e, " out of range");
+            if (!seen[e]) {
+                seen[e] = 1;
+                experts.push_back(e);
+            }
+        }
+
+        // What a slot holds: the expert's weights, read from the file, and its slices of the per-expert inputs
+        std::vector<moe_otd::SlicedTensor> tensors{{weight_mem, weight_mem->get_layout().bytes_count() / num_expert, nullptr, desc.weight_bin_offset}};
+        for (const size_t idx : {gather_matmul::BGMInputIdx::BIAS, gather_matmul::BGMInputIdx::WEIGHT_SCALE, gather_matmul::BGMInputIdx::WEIGHT_ZP}) {
+            if (o.substitutes[idx]) {
+                const auto source = instance.input_memory_ptr(idx);
+                tensors.push_back({o.substitutes[idx], source->get_layout().bytes_count() / num_expert, source});
+            }
+        }
+
+        const size_t capacity = desc.lru_expert_num;
+        std::vector<int64_t> slot_of(num_expert, -1);
+        std::vector<event::ptr> deps = events;
+        event::ptr ev;
+        for (size_t first = 0; first < experts.size(); first += capacity) {
+            if (ev && stream.get_queue_type() != QueueTypes::in_order) {
+                ev->wait();  // the previous pass still reads the slots and ids about to change
+            }
+            const size_t last = std::min(experts.size(), first + capacity);
+            std::fill(slot_of.begin(), slot_of.end(), -1);
+            for (size_t i = first; i < last; ++i) {
+                const auto [slot, hit] = o.lru->get_lru_item(static_cast<size_t>(experts[i]));
+                if (!hit) {
+                    moe_otd::fill_weights_memory(stream, *o.reader, tensors, static_cast<size_t>(experts[i]), slot);
+                    o.lru->set_filled(slot);
+                }
+                slot_of[experts[i]] = static_cast<int64_t>(slot);
+            }
+            // The upload is not waited for: on the in-order queue the kernels of this pass run after it. Its host data
+            // stays in the instance (one buffer per pass) until a later call, by which time the copy has completed.
+            auto& remapped = o.substitutes[gather_matmul::BGMInputIdx::INDICES];
+            const size_t pass = first / capacity;
+            if (o.host_ids.size() <= pass) {
+                o.host_ids.resize(pass + 1);
+            }
+            auto& host = o.host_ids[pass];
+            const size_t elem = ids_type == data_types::i32 ? sizeof(int32_t) : sizeof(int64_t);
+            host.resize(ids.size() * elem);
+            for (size_t i = 0; i < ids.size(); ++i) {
+                if (ids_type == data_types::i32) {
+                    reinterpret_cast<int32_t*>(host.data())[i] = static_cast<int32_t>(slot_of[ids[i]]);
+                } else {
+                    reinterpret_cast<int64_t*>(host.data())[i] = slot_of[ids[i]];
+                }
+            }
+            const bool in_order = stream.get_queue_type() == QueueTypes::in_order;
+            remapped->copy_from(stream, host.data(), 0, 0, host.size(), !in_order);
+            ev = execute_resident(deps, instance);
+            deps = {ev};
+        }
+        return ev ? ev : execute_resident(events, instance);
+    }
+
+    [[nodiscard]] event::ptr execute_resident(const std::vector<event::ptr>& events, primitive_inst& instance) {
         const auto& t1_desc = *instance.get_impl_params()->typed_desc<gather_matmul>();
         if (t1_desc.weights_t1 || t1_desc.weights_u1) {
             update_rt_params(instance);
@@ -520,7 +730,7 @@ private:
 
         auto src_dnn = gathered_a_mem.get_onednn_grouped_memory(gk.pd.src_desc(), expert_offsets_mem);
         auto dst_dnn = packed_out_mem.get_onednn_grouped_memory(gk.pd.dst_desc(), expert_offsets_mem);
-        auto& weights_mem = *instance.input_memory_ptr(gather_matmul::BGMInputIdx::WEIGHT);
+        auto& weights_mem = *input_memory(instance, gather_matmul::BGMInputIdx::WEIGHT);
         auto w_dnn = weights_mem.get_onednn_memory(gk.pd.weights_desc());
 
         std::unordered_map<int, dnnl::memory> args{
@@ -530,16 +740,16 @@ private:
         };
 
         if (gk.is_quantized) {
-            auto& scale_mem = *instance.input_memory_ptr(gather_matmul::BGMInputIdx::WEIGHT_SCALE);
+            auto& scale_mem = *input_memory(instance, gather_matmul::BGMInputIdx::WEIGHT_SCALE);
             args.insert({DNNL_ARG_ATTR_SCALES | DNNL_ARG_WEIGHTS, scale_mem.get_onednn_memory(gk.scale_md)});
             if (gk.has_zp) {
-                auto& zp_mem = *instance.input_memory_ptr(gather_matmul::BGMInputIdx::WEIGHT_ZP);
+                auto& zp_mem = *input_memory(instance, gather_matmul::BGMInputIdx::WEIGHT_ZP);
                 args.insert({DNNL_ARG_ATTR_ZERO_POINTS | DNNL_ARG_WEIGHTS, zp_mem.get_onednn_memory(gk.zp_md)});
             }
         }
 
         if (gk.has_bias) {
-            auto& bias_mem = *instance.input_memory_ptr(gather_matmul::BGMInputIdx::BIAS);
+            auto& bias_mem = *input_memory(instance, gather_matmul::BGMInputIdx::BIAS);
             // Use the saved bias_md: pd.weights_desc() no-arg form shadows the base bias variant.
             args.insert({DNNL_ARG_BIAS, bias_mem.get_onednn_memory(gk.bias_md)});
         }
