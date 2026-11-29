@@ -682,18 +682,24 @@ QuantizationParams get_fq_on_model_output_qp(const ov::element::Type& quantizati
     };
     return quantization_params.at(quantization_precision);
 }
+
+ov::Output<ov::Node> build_qdq(const ov::Output<ov::Node>& input,
+                               const ov::element::Type& quantization_precision,
+                               bool convert_on_zero_point) {
+    const auto qp = get_fq_on_model_output_qp(quantization_precision);
+    auto fq = QDQStrippingFunction::build_fq(input, qp);
+    auto convert1 = std::make_shared<ov::op::v0::Convert>(fq, quantization_precision);
+    auto convert2 = std::make_shared<ov::op::v0::Convert>(convert1, ov::element::f32);
+    return QDQStrippingFunction::build_dq(convert2, quantization_precision, qp, convert_on_zero_point);
+}
 }  // namespace
 
 std::shared_ptr<ov::Model> QDQStrippingFunction::build_fq_on_model_output_pattern(
     const ov::PartialShape& input_shape,
     const ov::element::Type& quantization_precision) {
     auto param = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, input_shape);
-    const auto qp = get_fq_on_model_output_qp(quantization_precision);
     auto qdq = [&](const ov::Output<ov::Node>& input) {
-        auto fq = build_fq(input, qp);
-        auto convert1 = std::make_shared<ov::op::v0::Convert>(fq, quantization_precision);
-        auto convert2 = std::make_shared<ov::op::v0::Convert>(convert1, ov::element::f32);
-        return build_dq(convert2, quantization_precision, qp);
+        return build_qdq(input, quantization_precision, true);
     };
 
     // Parameter -> QDQ -> output: FQ is replaced with Identity
@@ -736,12 +742,8 @@ std::shared_ptr<ov::Model> QDQStrippingFunction::build_identical_sibling_qdqs_on
     const ov::PartialShape& input_shape,
     const ov::element::Type& quantization_precision) {
     auto param = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, input_shape);
-    const auto qp = get_fq_on_model_output_qp(quantization_precision);
     auto qdq = [&](const ov::Output<ov::Node>& input) {
-        auto fq = build_fq(input, qp);
-        auto convert1 = std::make_shared<ov::op::v0::Convert>(fq, quantization_precision);
-        auto convert2 = std::make_shared<ov::op::v0::Convert>(convert1, ov::element::f32);
-        return build_dq(convert2, quantization_precision, qp, false);
+        return build_qdq(input, quantization_precision, false);
     };
 
     auto half = ov::op::v0::Constant::create(ov::element::f32, {}, {0.5f});

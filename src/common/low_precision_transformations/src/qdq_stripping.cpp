@@ -196,6 +196,19 @@ private:
         ov::op::util::visit_path_forward(root, m_visited, collect_nodes_to_scale, make_skip_predicate(true));
     }
 };
+
+// Strips FakeQuantize operations with specified levels by replacing them with Clamp operations.
+// FakeQuantize which can't be removed without losing a model output name is replaced with Identity.
+class FQStrippingTransformation : public ov::pass::ModelPass {
+public:
+    OPENVINO_MODEL_PASS_RTTI("low_precision::FQStrippingTransformation");
+    FQStrippingTransformation(const std::set<size_t>& levels_to_strip, bool need_weights_adjustment);
+    bool run_on_model(const std::shared_ptr<ov::Model>& m) override;
+
+private:
+    const std::set<size_t> levels_to_strip;
+    const bool need_weights_adjustment;
+};
 }  // namespace
 
 FQStrippingTransformation::FQStrippingTransformation(const std::set<size_t>& levels_to_strip,
@@ -307,9 +320,15 @@ QDQStripping::QDQStripping(const ov::element::TypeVector& quantization_precision
 bool QDQStripping::run_on_model(const std::shared_ptr<ov::Model>& f) {
     RUN_ON_FUNCTION_SCOPE(QDQStripping);
     ov::pass::Manager manager(get_pass_config(), "LPT:QDQStripping");
+    // 1. Fuse FQ->Convert->DQ chains into a single FQ while each chain still has its own nodes:
+    //    SharedOpOptimization can merge identical chains only up to the DQ Multiply (e.g. when both Multiplies feed
+    //    model outputs), and ConvertQuantizeDequantize doesn't match chains whose nodes have several consumers
     manager.register_pass<ov::pass::ConvertQuantizeDequantize>(quantization_precisions);
+    // 2. Deduplicate identical DQ subgraphs sharing a common Convert node
     manager.register_pass<ov::pass::SharedOpOptimization>();
+    // 3. Fuse the chains which have single-consumer nodes only after the deduplication
     manager.register_pass<ov::pass::ConvertQuantizeDequantize>(quantization_precisions);
+    // 4. Strip FQ layers with the specified levels
     manager.register_pass<FQStrippingTransformation>(levels_to_strip, need_weights_adjustment);
     return manager.run_passes(f);
 }

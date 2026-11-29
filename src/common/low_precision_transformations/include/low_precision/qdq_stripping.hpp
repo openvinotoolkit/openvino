@@ -18,23 +18,6 @@ namespace low_precision {
 
 /**
  * @ingroup ov_transformation_common_api
- * @brief FQStrippingTransformation strips FakeQuantize operations with specified levels
- * by replacing them with Clamp operations.
- * FakeQuantize which can't be removed without losing a model output name is replaced with Identity.
- */
-class LP_TRANSFORMATIONS_API FQStrippingTransformation : public ov::pass::ModelPass {
-public:
-    OPENVINO_MODEL_PASS_RTTI("low_precision::FQStrippingTransformation");
-    FQStrippingTransformation(const std::set<size_t>& levels_to_strip, bool need_weights_adjustment = false);
-    bool run_on_model(const std::shared_ptr<ov::Model>& m) override;
-
-private:
-    const std::set<size_t> levels_to_strip;
-    const bool need_weights_adjustment;
-};
-
-/**
- * @ingroup ov_transformation_common_api
  * @brief QDQStripping fuses Q/DQ chains into FakeQuantize and strips FakeQuantize operations with specified levels:
  *
  *   x -> FakeQuantize -> Convert -> Convert -> [Subtract] -> Multiply -> y      =>      x -> y
