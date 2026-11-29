@@ -1890,8 +1890,9 @@ public:
 
         rt_params->query_block_size = get_query_block_size(params, rt_params->stage, rt_params->use_sdpa_ocl);
 #ifdef ENABLE_ONEDNN_FOR_GPU
-        rt_params->pair_query_blocks = rt_params->use_sdpa_ocl && rt_params->stage == PagedAttentionStage::PREFILL &&
-                                       sdpa_ocl_staged(PagedAttentionStage::PREFILL) && SDPAOclGenerator::uses_hpg_pa_prefill(params);
+        // Every sdpa_ocl PREFILL ("Paged-attention PREFILL: workgroup order" in docs/sdpa_ocl.md).
+        rt_params->pair_query_blocks =
+            rt_params->use_sdpa_ocl && rt_params->stage == PagedAttentionStage::PREFILL && sdpa_ocl_staged(PagedAttentionStage::PREFILL);
 #endif
 
         // has_stage() rather than supported() alone: the stage is only compiled when the ctor saw
@@ -2436,7 +2437,7 @@ public:
             }
         }
 
-        // The xe_hpg PA PREFILL kernel: the query blocks go heaviest, lightest, second heaviest, ... by the keys they visit
+        // pair_query_blocks (update_rt_params()): the query blocks go heaviest, lightest, second heaviest, ... by the keys they visit
         // (causal, from the window start of their first query), so the last workgroups to start are short ones instead of
         // the whole diagonal tail. Every workgroup reads its own (block start, subsequence) pair, so any order computes the
         // same result.
