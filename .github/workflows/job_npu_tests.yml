@@ -140,6 +140,7 @@ jobs:
         with:
           sparse-checkout: |
             .github/actions/setup_python/action.yml
+            .github/actions/setup_hf_proxy/action.yml
           sparse-checkout-cone-mode: false
           path: 'openvino'
 
@@ -151,6 +152,11 @@ jobs:
           set-pip-install-path: 'false'
           self-hosted-runner: 'true'
           use-pip-proxy: 'true'
+
+      # the proxy is inside the AKS cluster, unreachable from the NPU hosts
+      - name: Setup Hugging Face proxy
+        if: ${{ contains(inputs.runner, 'aks') }}
+        uses: ./openvino/.github/actions/setup_hf_proxy
 
       - name: Setup Python ${{ env.PYTHON_VERSION }} (NPU hosts)
         if: ${{ !contains(inputs.runner, 'aks') }}
