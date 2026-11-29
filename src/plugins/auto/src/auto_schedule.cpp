@@ -865,8 +865,11 @@ std::optional<AutoSchedule::DynamicSelection> AutoSchedule::continue_probe(Time 
 
 bool AutoSchedule::can_probe(const DeviceName& device, Time now) {
     const auto* context = find_device_context(device);
-    if ((context && context->is_ready()) || m_context->m_adaptive_goal.level == AdaptiveLevel::Full) {
+    if (context && context->is_ready()) {
         return true;
+    }
+    if (m_context->m_adaptive_goal.level == AdaptiveLevel::Full) {
+        return false;
     }
     // a compilation would stall the requests for far longer than the probe: ROUTE only loads a cached blob
     auto& checked = m_reloadable[device];
@@ -876,9 +879,49 @@ bool AutoSchedule::can_probe(const DeviceName& device, Time now) {
     return checked.first;
 }
 
+void AutoSchedule::start_background_compile(const DeviceInformation& device, Time now) {
+    if (m_background || !m_dynamic_model) {
+        return;
+    }
+    BackgroundCompile background;
+    background.request.m_device_info = device;
+    background.request.m_model_precision = m_context->m_model_precision;
+    background.request.m_priority_released = true;
+    background.started = now;
+    auto model = m_dynamic_model->clone();
+    LOG_INFO_TAG("[adaptive] compiling the model for device:%s in the background", device.device_name.c_str());
+    background.result =
+        std::async(std::launch::async, [this, model, name = device.device_name, config = device.config]() {
+            return m_compile_service->compile(model, name, config);
+        });
+    m_background = std::move(background);
+}
+
+void AutoSchedule::poll_background_compile(Time now) {
+    if (!m_background || m_background->result.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+        return;
+    }
+    auto background = std::move(*m_background);
+    m_background.reset();
+    const auto& name = background.request.m_device_info.device_name;
+    const auto elapsed = std::chrono::duration<double, std::milli>(now - background.started).count();
+    try {
+        register_compile_result(background.request, background.result.get());
+        m_failure_policy.record_success(name);
+        LOG_INFO_TAG("[adaptive] device:%s compiled in the background in %.1f ms", name.c_str(), elapsed);
+    } catch (const std::exception& ex) {
+        mark_compile_failure(background.request, ex.what());
+        handle_compile_failures({name});
+        LOG_WARNING_TAG("[adaptive] compiling the model for device:%s in the background failed, %s",
+                        name.c_str(),
+                        ex.what());
+    }
+}
+
 AutoSchedule::DynamicSelection AutoSchedule::select_adaptive_device() {
     const auto start_time = std::chrono::steady_clock::now();
     const auto now = start_time;
+    poll_background_compile(now);
     if (auto probe = continue_probe(now)) {
         return *probe;
     }
@@ -1056,7 +1099,15 @@ AutoSchedule::DynamicSelection AutoSchedule::select_adaptive_device() {
     exploration.home_run = m_estimates.run_length(home);
     exploration.inferences = m_decision_log.inferences();
     for (const auto& other : input.others) {
-        if (!other.allowed || other.cooling_down || !can_probe(other.name, now)) {
+        if (!other.allowed || other.cooling_down) {
+            continue;
+        }
+        const auto* other_context = find_device_context(other.name);
+        if (m_context->m_adaptive_goal.level == AdaptiveLevel::Full && !(other_context && other_context->is_ready()) &&
+            exploration.home_run >= m_exploration.config().stable_samples) {
+            start_background_compile(info_of(other.name), now);
+        }
+        if (!can_probe(other.name, now)) {
             continue;
         }
         ProbeCandidate candidate;
@@ -1316,6 +1367,9 @@ AutoSchedule::~AutoSchedule() {
         m_dispatch_done.wait(lock, [this] {
             return m_active_dispatch == 0 && !m_gate_busy;
         });
+    }
+    if (m_background) {
+        m_background->result.wait();
     }
     if (dynamic_executor) {
         std::string adaptive;

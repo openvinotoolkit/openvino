@@ -7,6 +7,7 @@
 
 #include <condition_variable>
 #include <deque>
+#include <future>
 #include <map>
 
 #include "adaptive/decision_log.hpp"
@@ -71,8 +72,12 @@ private:
     // adds the latency of the inference dispatched last to the estimate of its device
     void record_last_inference(Time now);
     std::chrono::milliseconds estimate_validity() const;
-    // compiled, or FULL may compile it, or ROUTE can load it from a cache blob
+    // compiled, or ROUTE can load it from a cache blob; FULL compiles in the background first
     bool can_probe(const DeviceName& device, Time now);
+    // FULL: compiles the model for a candidate on another thread, so that no request waits for the compilation
+    void start_background_compile(const DeviceInformation& device, Time now);
+    // registers the background compilation once it has finished
+    void poll_background_compile(Time now);
     /**
      * @brief Compile the model on the given device unless it is already cached, and create its workers.
      * @note device is updated in place when the compilation falls back to another candidate device.
@@ -133,6 +138,12 @@ private:
         std::optional<float> utilization;
     };
     std::optional<Probe> m_probe;
+    struct BackgroundCompile {
+        CompileRequest request;
+        std::future<SoCompiledModel> result;
+        Time started{};
+    };
+    std::optional<BackgroundCompile> m_background;
     DeviceEstimates m_estimates;
     ExplorationPolicy m_exploration;
     SlowConfirmation m_home_slow;
