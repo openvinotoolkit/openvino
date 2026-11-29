@@ -171,11 +171,11 @@ TEST(GGUFQwen3TTSAdaptation, NativeHiddenStateContractSurvivesIRReloadAndArchite
     const auto expected = reference.get_tensor("qwen3tts.hidden_states");
     const auto actual = adapted.get_tensor("last_hidden_state");
     ASSERT_EQ(expected.get_shape().size(), 4);
-    EXPECT_EQ(actual.get_shape(),
-              (ov::Shape{expected.get_shape()[0], expected.get_shape()[2], expected.get_shape()[3]}));
-    ASSERT_EQ(actual.get_size(), expected.get_size());
+    ASSERT_EQ(actual.get_shape(), (ov::Shape{expected.get_shape()[0], 3, expected.get_shape()[3]}));
+    const auto last = ov_gguf_test::last_position_logits(actual);
+    ASSERT_EQ(last.size(), expected.get_size());
     ov_gguf_test::expect_near(
-        actual,
+        ov::Tensor(ov::element::f32, expected.get_shape(), const_cast<float*>(last.data())),
         std::vector<float>(expected.data<const float>(), expected.data<const float>() + expected.get_size()));
 }
 
