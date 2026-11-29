@@ -1060,6 +1060,7 @@ AutoSchedule::DynamicSelection AutoSchedule::select_adaptive_device() {
         }
         SwitchCandidate other;
         other.name = candidate.name;
+        other.available = candidate.available;
         other.allowed = candidate.allowed();
         const auto cooldown = m_cooldown_until.find(candidate.name);
         other.cooling_down = cooldown != m_cooldown_until.end() && now < cooldown->second;
@@ -1118,7 +1119,8 @@ AutoSchedule::DynamicSelection AutoSchedule::select_adaptive_device() {
                       to_string(decision.reason));
     }
     if (decision.reason != m_last_stay_reason &&
-        (decision.reason == SwitchReason::NothingElseAllowed || decision.reason == SwitchReason::NoFasterDevice)) {
+        (decision.reason == SwitchReason::NothingElseAllowed || decision.reason == SwitchReason::NoFasterDevice ||
+         decision.reason == SwitchReason::OverThresholdStillFaster)) {
         LOG_INFO_TAG("[adaptive] keep %s, proposed %s: %s; utilization/threshold: %s; estimates: %s",
                      home.c_str(),
                      proposed.device_name.c_str(),
@@ -1132,8 +1134,10 @@ AutoSchedule::DynamicSelection AutoSchedule::select_adaptive_device() {
     exploration.now = now;
     exploration.home_run = m_estimates.run_length(home);
     exploration.inferences = m_decision_log.inferences();
+    // a device over its threshold is only measured while there is a reason to look for another device
+    const bool looking_around = input.current_over_threshold || home_slow;
     for (const auto& other : input.others) {
-        if (!other.allowed || other.cooling_down) {
+        if (!other.available || other.cooling_down || (!other.allowed && !looking_around)) {
             continue;
         }
         const auto* other_context = find_device_context(other.name);

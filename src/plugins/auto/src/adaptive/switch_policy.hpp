@@ -68,6 +68,9 @@ struct SwitchConfig {
 
 struct SwitchCandidate {
     DeviceName name;
+    // it did not fail recently
+    bool available = true;
+    // available and under its utilization threshold; a device over it is only a target with a fresh estimate
     bool allowed = true;
     bool cooling_down = false;
     // empty unless fresh
@@ -101,6 +104,7 @@ enum class SwitchReason {
     LowPower,
     Unavailable,
     OverThreshold,
+    OverThresholdStillFaster,
     Faster,
     PreferredAsFast,
 };

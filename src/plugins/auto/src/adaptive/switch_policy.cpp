@@ -89,6 +89,8 @@ const char* to_string(SwitchReason reason) {
         return "current device is not available";
     case SwitchReason::OverThreshold:
         return "current device is over its threshold";
+    case SwitchReason::OverThresholdStillFaster:
+        return "current device is over its threshold but no device is known to be faster";
     case SwitchReason::Faster:
         return "another device is faster";
     case SwitchReason::PreferredAsFast:
@@ -101,27 +103,28 @@ SwitchDecision SwitchPolicy::decide(const SwitchInput& input) const {
     if (input.current.empty()) {
         return {false, input.proposed, SwitchReason::FirstSelection};
     }
-    const auto usable = [](const SwitchCandidate& c) {
+    // a device may be chosen without a measurement only while it is under its threshold; with a fresh estimate any
+    // device that did not fail may be chosen
+    const auto blind_usable = [](const SwitchCandidate& c) {
         return c.allowed && !c.cooling_down;
+    };
+    const auto measured_usable = [](const SwitchCandidate& c) {
+        return c.available && !c.cooling_down && c.estimate.has_value();
     };
     const SwitchCandidate* fastest = nullptr;
     for (const auto& c : input.others) {
-        if (usable(c) && c.estimate && (!fastest || *c.estimate < *fastest->estimate)) {
+        if (measured_usable(c) && (!fastest || *c.estimate < *fastest->estimate)) {
             fastest = &c;
         }
     }
-    if (!input.current_available || input.current_over_threshold) {
-        const auto reason = input.current_available ? SwitchReason::OverThreshold : SwitchReason::Unavailable;
-        if (fastest) {
-            return {false, fastest->name, reason};
-        }
+    const auto leave_blindly = [&](SwitchReason reason) -> SwitchDecision {
         const auto proposed = std::find_if(input.others.begin(), input.others.end(), [&](const SwitchCandidate& c) {
             return c.name == input.proposed;
         });
-        if (proposed != input.others.end() && usable(*proposed)) {
+        if (proposed != input.others.end() && blind_usable(*proposed)) {
             return {false, proposed->name, reason};
         }
-        const auto first = std::find_if(input.others.begin(), input.others.end(), usable);
+        const auto first = std::find_if(input.others.begin(), input.others.end(), blind_usable);
         if (first != input.others.end()) {
             return {false, first->name, reason};
         }
@@ -129,6 +132,27 @@ SwitchDecision SwitchPolicy::decide(const SwitchInput& input) const {
             return {false, input.proposed, reason};
         }
         return {true, input.current, SwitchReason::NothingElseAllowed};
+    };
+    if (!input.current_available) {
+        return fastest ? SwitchDecision{false, fastest->name, SwitchReason::Unavailable}
+                       : leave_blindly(SwitchReason::Unavailable);
+    }
+    // the utilization over the threshold only says that the device is probably getting slower: what decides is the
+    // measured latency, so the device is left only for one known to be faster, or for one to be measured
+    bool over_threshold_stays = false;
+    bool nothing_to_try = false;
+    if (input.current_over_threshold) {
+        if (!fastest) {
+            const auto decision = leave_blindly(SwitchReason::OverThreshold);
+            if (!decision.stay) {
+                return decision;
+            }
+            nothing_to_try = true;
+        } else if (!input.current_estimate || *fastest->estimate < *input.current_estimate) {
+            return {false, fastest->name, SwitchReason::OverThreshold};
+        } else {
+            over_threshold_stays = true;
+        }
     }
     if (input.proposed_forced && input.proposed != input.current) {
         return {false, input.proposed, SwitchReason::LowPower};
@@ -137,7 +161,7 @@ SwitchDecision SwitchPolicy::decide(const SwitchInput& input) const {
         const auto current = static_cast<double>(input.current_estimate->count());
         const SwitchCandidate* faster = nullptr;
         for (const auto& c : input.others) {
-            if (usable(c) && c.estimate && c.faster_streak >= m_config.confirmations &&
+            if (measured_usable(c) && c.faster_streak >= m_config.confirmations &&
                 static_cast<double>(c.estimate->count()) * m_config.margin <= current &&
                 (!faster || *c.estimate < *faster->estimate)) {
                 faster = &c;
@@ -148,10 +172,17 @@ SwitchDecision SwitchPolicy::decide(const SwitchInput& input) const {
         }
         for (size_t i = 0; i < input.current_rank && i < input.others.size(); i++) {
             const auto& c = input.others[i];
-            if (usable(c) && c.estimate && static_cast<double>(c.estimate->count()) < current * m_config.margin) {
+            if (c.allowed && measured_usable(c) &&
+                static_cast<double>(c.estimate->count()) < current * m_config.margin) {
                 return {false, c.name, SwitchReason::PreferredAsFast};
             }
         }
+    }
+    if (over_threshold_stays) {
+        return {true, input.current, SwitchReason::OverThresholdStillFaster};
+    }
+    if (nothing_to_try) {
+        return {true, input.current, SwitchReason::NothingElseAllowed};
     }
     return {true,
             input.current,

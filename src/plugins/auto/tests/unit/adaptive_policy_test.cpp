@@ -300,22 +300,66 @@ TEST(SwitchPolicyTest, aConstraintLeavesAtOnceForTheFastestAllowedDevice) {
     EXPECT_EQ(decision.reason, SwitchReason::Unavailable);
 }
 
-TEST(SwitchPolicyTest, overItsThresholdTheHomeDeviceStaysWhenNoOtherIsAllowed) {
+TEST(SwitchPolicyTest, overItsThresholdTheHomeDeviceStaysWhenNoOtherMayBeTried) {
     SwitchPolicy policy;
     auto input = switch_input("NPU.4000", "GPU.0");
     input.current_over_threshold = true;
-    input.others = {other("GPU.0", microseconds(100))};
+    // over its threshold too, and nothing is known about it
+    input.others = {other("GPU.0")};
     input.others[0].allowed = false;
     auto decision = policy.decide(input);
     EXPECT_TRUE(decision.stay);
     EXPECT_EQ(decision.reason, SwitchReason::NothingElseAllowed);
-    // a device that was just left is not taken back
+    // a device that was just left is not tried again
     input.others[0].allowed = true;
     input.others[0].cooling_down = true;
     EXPECT_TRUE(policy.decide(input).stay);
     // but an unavailable home device is left anyway
+    input.current_over_threshold = false;
     input.current_available = false;
     EXPECT_EQ(policy.decide(input).target, "GPU.0");
+}
+
+TEST(SwitchPolicyTest, overItsThresholdTheHomeDeviceIsLeftOnlyForADeviceKnownToBeFaster) {
+    SwitchPolicy policy;
+    auto input = switch_input("GPU.0", "NPU.4000");
+    input.current_over_threshold = true;
+    input.current_estimate = microseconds(5000);
+    input.others = {other("NPU.4000", microseconds(8000))};
+    // the idle device is slower: staying is better than following the threshold
+    auto decision = policy.decide(input);
+    EXPECT_TRUE(decision.stay);
+    EXPECT_EQ(decision.reason, SwitchReason::OverThresholdStillFaster);
+    // as fast is not faster
+    input.others[0].estimate = microseconds(5000);
+    EXPECT_TRUE(policy.decide(input).stay);
+    input.others[0].estimate = microseconds(4900);
+    decision = policy.decide(input);
+    EXPECT_FALSE(decision.stay);
+    EXPECT_TRUE(decision.constrained());
+    EXPECT_EQ(decision.target, "NPU.4000");
+    EXPECT_EQ(decision.reason, SwitchReason::OverThreshold);
+    // the device left is measured against the others, so it is taken back once it is clearly faster
+    auto back = switch_input("NPU.4000", "NPU.4000");
+    back.current_estimate = microseconds(8000);
+    back.others = {other("GPU.0", microseconds(5000), 2)};
+    back.others[0].allowed = false;
+    decision = policy.decide(back);
+    EXPECT_EQ(decision.target, "GPU.0");
+    EXPECT_EQ(decision.reason, SwitchReason::Faster);
+    // an unavailable device is never a target, whatever its estimate
+    back.others[0].available = false;
+    EXPECT_TRUE(policy.decide(back).stay);
+}
+
+TEST(SwitchPolicyTest, aDeviceOverItsThresholdIsNotPreferredWithoutBeingFaster) {
+    SwitchPolicy policy;
+    auto input = switch_input("GPU.0", "GPU.0");
+    input.current_estimate = microseconds(1000);
+    input.others = {other("NPU.4000", microseconds(1100))};
+    input.current_rank = 1;
+    input.others[0].allowed = false;
+    EXPECT_TRUE(policy.decide(input).stay);
 }
 
 TEST(SwitchPolicyTest, aFasterDeviceIsTakenOnlyOnceConfirmed) {
