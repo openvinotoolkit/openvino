@@ -75,14 +75,6 @@ void basic_memory_dependencies::run(program& p) {
         if (inplace_kv) {
             // As for the oneDNN sum post-op: keep both ends of the alias out of pool sharing.
             node->can_share_buffer(false);
-            if (const auto* sg = p.get_storage_graph()) {
-                const auto dep0 = node->get_dependency_with_port(0);
-                if (const auto* cls = sg->class_of(*dep0.first, std::max(0, dep0.second))) {
-                    if (cls->root_node != nullptr) {
-                        const_cast<program_node*>(cls->root_node)->can_share_buffer(false);
-                    }
-                }
-            }
             auto* root = &node->get_dependency(0);
             while (root->can_be_optimized() && !root->get_dependencies().empty()) {
                 root = &root->get_dependency(0);
@@ -118,11 +110,15 @@ void basic_memory_dependencies::run(program& p) {
 #endif
 
                 program_node* owner = marks->owner;
+#ifndef NDEBUG
+                // UIA-2a-fix2: the storage class root must agree with the legacy owner; marking is kept legacy-equivalent (neutral).
                 if (const auto* sg = p.get_storage_graph()) {
-                    if (const auto* cls = sg->class_of(*node, 0); cls != nullptr && cls->root_node != nullptr) {
-                        owner = const_cast<program_node*>(cls->root_node);
+                    if (const auto* cls = sg->class_of(*node, 0); cls != nullptr && cls->root_node != nullptr && cls->root_node != owner) {
+                        GPU_DEBUG_LOG << "[basic_memory_dependencies] storage class root " << cls->root_node->id() << " != legacy owner "
+                                      << owner->id() << " for sum writer " << node->id() << std::endl;
                     }
                 }
+#endif
                 if (owner != root) {
                     ++owner_diff_count;
 #ifdef ALIAS_B4_DEBUG_CHECKS

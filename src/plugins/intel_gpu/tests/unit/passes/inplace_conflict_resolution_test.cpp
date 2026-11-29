@@ -31,7 +31,9 @@
 #include "intel_gpu/graph/network.hpp"
 #include "intel_gpu/primitives/activation.hpp"
 #include "intel_gpu/primitives/assign.hpp"
+#include "intel_gpu/primitives/concatenation.hpp"
 #include "intel_gpu/primitives/data.hpp"
+#include "intel_gpu/primitives/stateless_kv.hpp"
 #include "intel_gpu/primitives/eltwise.hpp"
 #include "intel_gpu/primitives/fully_connected.hpp"
 #include "intel_gpu/primitives/input_layout.hpp"
@@ -1296,6 +1298,103 @@ TEST(inplace_conflict_resolution, P1B_storage_class_root_equals_legacy_sum_owner
             std::cout << "[P1B] no formed sum writer to compare (late=" << late << ")" << std::endl;
         }
     }
+}
+
+// P1-B (UIA-2a-fix2) concat-in-chain: the sum dependency X is an in-place concat of two relu predecessors (holder = the concat, chain walk steps
+// through the slot). The class root must still equal the legacy owner; if no sum forms on this device/graph the case is a SKIP (uncovered).
+TEST(inplace_conflict_resolution, P1B_concat_in_chain_class_root_equals_legacy_owner) {
+    P1A_SKIP_IF_NO_IMMAD();
+    auto& eng = get_test_engine();
+    fc_graph g;
+    const layout half{ov::PartialShape{16, 16}, data_types::f16, format::bfyx};
+    g.t.add(input_layout("in1", f16_lay()));
+    g.t.add(input_layout("c_in1", half));
+    g.t.add(input_layout("c_in2", half));
+    g.inputs = {{"in1", f16_lay()}, {"c_in1", half}, {"c_in2", half}};
+    g.t.add(activation("c1", input_info("c_in1"), activation_func::relu));
+    g.t.add(activation("c2", input_info("c_in2"), activation_func::abs));
+    g.t.add(concatenation("X", {input_info("c1"), input_info("c2")}, 0));
+    add_fc(g, eng, "W", "in1", 0, impl_types::onednn);
+    g.t.add(eltwise("S", {input_info("W"), input_info("X")}, eltwise_mode::sum));
+    g.t.add(activation("A", input_info("S"), activation_func::relu));
+    add_fc(g, eng, "Z", "A", 2, impl_types::ocl);
+    g.t.add(reorder("out_Z", input_info("Z"), format::bfyx, data_types::f32));
+    g.outs = {"out_Z"};
+    g.writers = {"W"};
+    bool skipped = false;
+    std::string why_not;
+    auto prog = build_formed(eng, g, true, skipped, why_not);
+    if (skipped) {
+        GTEST_SKIP() << "construction not formed: no formed sum at the freeze for" << why_not;
+    }
+    const auto* sg = prog->get_storage_graph();
+    ASSERT_NE(sg, nullptr);
+    auto& w = prog->get_node("W");
+    const auto marks = onednn_eltwise_fusing_helpers::sum_writer_root_marks(w);
+    if (!marks) {
+        GTEST_SKIP() << "sum was downgraded for the concat dependency (F10/F11 guard): nothing to compare";
+    }
+    const auto* cls = sg->class_of(w, 0);
+    ASSERT_NE(cls, nullptr);
+    ASSERT_NE(cls->root_node, nullptr);
+    EXPECT_EQ(cls->root_node, marks->owner) << "class root " << cls->root_node->id() << " vs legacy owner " << marks->owner->id();
+    // Neutrality: the nodes taken off the pool are exactly the legacy ones (writer, legacy root, owner); nothing else compute-like.
+    for (const auto& np : prog->get_processing_order()) {
+        const auto& n = *np;
+        const bool concat_slot = std::any_of(n.get_users().begin(), n.get_users().end(), [](const program_node* u) {
+            return u->is_type<concatenation>() && u->can_be_optimized();
+        });
+        if (concat_slot || n.is_type<data>() || n.is_type<input_layout>() || &n == &w || &n == marks->legacy_root || &n == marks->owner) {
+            continue;
+        }
+        EXPECT_TRUE(n.can_share_buffer()) << n.id() << " is off the pool but is neither the writer nor the legacy root/owner";
+    }
+}
+
+// P1-B stateless_kv: only the legacy walk marks the past producer (and the kv node) as non-shareable, not an extra storage class root.
+TEST(inplace_conflict_resolution, P1B_stateless_kv_marks_are_legacy_only) {
+    auto& eng = get_test_engine();
+    ExecutionConfig config = get_test_default_config(eng);
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    topology t;
+    const layout past_l{ov::PartialShape{1, 2, 4, 4}, data_types::f32, format::bfyx};
+    t.add(input_layout("in", past_l));
+    t.add(input_layout("new_token", layout{ov::PartialShape{1, 2, 1, 4}, data_types::f32, format::bfyx}));
+    t.add(input_layout("present_len", layout{ov::PartialShape{1}, data_types::i64, format::bfyx}));
+    t.add(activation("past_prod", input_info("in"), activation_func::relu));
+    t.add(activation("unrelated", input_info("in"), activation_func::abs));
+    auto kv = stateless_kv("stateless_kv", {input_info("past_prod"), input_info("new_token"), input_info("present_len")}, 2, true);
+    kv.num_outputs = 2;
+    kv.output_data_types = {data_types::f32, data_types::f32};
+    t.add(kv);
+    t.add(reorder("result", input_info("stateless_kv", 0), format::bfyx, data_types::f32));
+    t.add(reorder("result_u", input_info("unrelated"), format::bfyx, data_types::f32));
+    std::shared_ptr<program> prog;
+    try {
+        prog = program::build_program(eng, t, config, false, true);
+        program_wrapper::apply_opt_pass<compile_graph>(*prog);
+        program_wrapper::prepare_memory_dependencies(*prog);
+    } catch (const std::exception& e) {
+        GTEST_SKIP() << "stateless_kv graph not constructible in this unit configuration: " << e.what();
+    }
+    if (!prog->has_node("stateless_kv")) {
+        GTEST_SKIP() << "stateless_kv was removed from the program in this configuration";
+    }
+    auto& kvn = prog->get_node("stateless_kv");
+    auto* legacy_root = &kvn.get_dependency(0);
+    while (legacy_root->can_be_optimized() && !legacy_root->get_dependencies().empty()) {
+        legacy_root = &legacy_root->get_dependency(0);
+    }
+    for (const auto& np : prog->get_processing_order()) {
+        const auto& n = *np;
+        if (n.is_type<data>() || n.is_type<input_layout>() || &n == &kvn || &n == legacy_root) {
+            continue;
+        }
+        EXPECT_TRUE(n.can_share_buffer()) << n.id() << " is off the pool but is neither the kv node nor the legacy root";
+    }
+    EXPECT_FALSE(kvn.can_share_buffer());
+    EXPECT_FALSE(legacy_root->can_share_buffer());
 }
 
 // ---- E10: a true OOOQ program (use_onednn off): no candidates, restrictions bit-identical with the switch on and off --------------------
