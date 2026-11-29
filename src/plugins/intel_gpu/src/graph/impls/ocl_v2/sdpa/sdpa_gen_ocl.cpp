@@ -1975,14 +1975,6 @@ bool sdpa_ocl_describe_tiling(gpu_arch arch, size_t k_head_size, size_t v_head_s
     return true;
 }
 
-size_t sdpa_ocl_max_slm_bytes(gpu_arch arch) {
-    return max_slm_bytes_for(arch);
-}
-
-size_t sdpa_ocl_max_wg_size(gpu_arch arch) {
-    return max_wg_size_for(arch);
-}
-
 namespace {
 // Per-channel compressed K/V (the GQA decomposition's quantized cache): one scale, and with asymmetric quantization one
 // zero point, per head-dim channel of a KV head, as planar [B or 1, KV heads or 1, 1, head size] tensors. Read on every arm

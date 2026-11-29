@@ -1,8 +1,8 @@
 // Copyright (C) 2018-2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
-// The host-side view of the sdpa_ocl tilings (Xe2 and the xe_hpg SG8 ones) and their device limits, without
-// kernel_impl_params. Light enough for the unit tests to include.
+// The host-side view of the sdpa_ocl tilings (Xe2 and the xe_hpg SG8 ones), without kernel_impl_params. Light enough for
+// the unit tests to include.
 
 #pragma once
 
@@ -34,10 +34,5 @@ struct SDPAOclTilingInfo {
 // The tiling sdpa_ocl uses for these head sizes on `arch`, with the SDPA_OCL_KQ_* overrides applied like choose_config() does;
 // false when there is none or it does not fit the device (local memory, workgroup size). Never throws.
 bool sdpa_ocl_describe_tiling(cldnn::gpu_arch arch, size_t k_head_size, size_t v_head_size, SDPAOclTilingInfo& info);
-
-// Local memory (bytes) and work-group size sdpa_ocl plans for, per arch (not the queried device, so a dump with a forged arch
-// is judged by the arch it stands for).
-size_t sdpa_ocl_max_slm_bytes(cldnn::gpu_arch arch);
-size_t sdpa_ocl_max_wg_size(cldnn::gpu_arch arch);
 
 }  // namespace ov::intel_gpu::ocl
