@@ -10,13 +10,18 @@
 #include <vector>
 
 #include "../common.hpp"
+#include "device_estimates.hpp"
 
 namespace ov {
 namespace auto_plugin {
 
 struct ExplorationConfig {
-    // real requests routed to the probed device in a row; the first one is cold and not used
-    size_t probe_length = 4;
+    // real requests routed to the probed device in a row, the first one is cold and not used; a probe goes on
+    // until the device has settled, within these bounds
+    size_t probe_min_requests = 4;
+    size_t probe_max_requests = 16;
+    std::chrono::milliseconds probe_min_duration{200};
+    SettleConfig settle;
     // warm samples the home device serves before any probe
     size_t stable_samples = 16;
     std::chrono::milliseconds min_interval{2000};

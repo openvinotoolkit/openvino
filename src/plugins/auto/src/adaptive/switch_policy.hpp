@@ -64,6 +64,8 @@ struct SwitchConfig {
     double margin = 1.25;
     // probes in a row that found another device faster before the selection moves to it
     size_t confirmations = 2;
+    // a settled probe that finds another device this much faster is enough on its own
+    double strong_margin = 1.5;
 };
 
 struct SwitchCandidate {

@@ -193,14 +193,15 @@ inline void Log::do_log(bool on, bool isTraceCallStack, ov::log::Level level, co
     if (tag) {
         stream << '[' << tag << ']';
     }
-    char buffer[255];
     std::string compatibleString;
 
     try {
         checkFormat(fmt);
         compatibleString =  "%s" + std::string(fmt);
-        std::snprintf(&buffer[0], sizeof(buffer), compatibleString.c_str(), "", args...);
-        stream << ' ' << buffer << suffix << colorEnd(level);
+        const int length = std::snprintf(nullptr, 0, compatibleString.c_str(), "", args...);
+        std::vector<char> buffer(length > 0 ? static_cast<size_t>(length) + 1 : 1, '\0');
+        std::snprintf(buffer.data(), buffer.size(), compatibleString.c_str(), "", args...);
+        stream << ' ' << buffer.data() << suffix << colorEnd(level);
     } catch (std::runtime_error& err) {
         stream << ' ' << err.what() << colorEnd(level);
     }

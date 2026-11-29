@@ -3,14 +3,14 @@
 //
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////
+#include "auto_schedule.hpp"
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
-#include <utility>
-
-#include "auto_schedule.hpp"
-
+#include <cstdio>
 #include <stdexcept>
+#include <utility>
 
 #include "async_infer_request.hpp"
 #include "plugin.hpp"
@@ -816,15 +816,37 @@ void AutoSchedule::record_last_inference(Time now) {
     m_estimates.record(m_last_dispatched, latency->recent, now, probed ? m_probe->utilization : std::nullopt);
 }
 
+namespace {
+std::string format_ms(std::optional<std::chrono::microseconds> value) {
+    if (!value) {
+        return "-";
+    }
+    char text[32];
+    std::snprintf(text, sizeof(text), "%.2f ms", static_cast<double>(value->count()) / 1000.0);
+    return text;
+}
+
+std::string format_number(double value, const char* format = "%.1f") {
+    char text[32];
+    std::snprintf(text, sizeof(text), format, value);
+    return text;
+}
+}  // namespace
+
 std::optional<AutoSchedule::DynamicSelection> AutoSchedule::continue_probe(Time now) {
     if (!m_probe) {
         return std::nullopt;
     }
     const auto& name = m_probe->device.device_name;
-    if (m_probe->remaining > 0) {
+    const auto& config = m_exploration.config();
+    const bool settled = m_estimates.settled(name, config.settle);
+    const bool more = m_probe->dispatched < config.probe_min_requests ||
+                      now - m_probe->started < config.probe_min_duration ||
+                      (!settled && m_probe->dispatched < config.probe_max_requests);
+    if (more) {
         const auto* context = find_device_context(name);
         if (context && context->is_ready()) {
-            m_probe->remaining--;
+            m_probe->dispatched++;
             m_exploration.on_probe_request();
             return DynamicSelection{m_probe->device, true, nullptr};
         }
@@ -837,28 +859,44 @@ std::optional<AutoSchedule::DynamicSelection> AutoSchedule::continue_probe(Time 
     const auto probed = m_estimates.fresh(name, now, validity);
     const auto home = m_estimates.fresh(m_probe->home, now, validity);
     auto& streak = m_faster_streak[name];
+    const auto& switch_config = m_switch_policy.config();
     bool changed = false;
     const char* verdict = "no result";
     if (probed && home) {
-        const bool faster = static_cast<double>(probed->latency.count()) * m_switch_policy.config().margin <=
-                            static_cast<double>(home->latency.count());
-        changed = faster || streak > 0;
-        streak = faster ? streak + 1 : 0;
-        verdict = faster ? "faster" : "not faster";
+        const auto probed_latency = static_cast<double>(probed->latency.count());
+        const auto home_latency = static_cast<double>(home->latency.count());
+        const bool faster = probed_latency * switch_config.margin <= home_latency;
+        if (!faster) {
+            changed = streak > 0;
+            streak = 0;
+            verdict = "not faster";
+        } else if (!settled) {
+            // an unsettled device may still speed up, so it can only tell that it is not faster
+            verdict = "faster but not settled";
+        } else {
+            const bool strong = probed_latency * switch_config.strong_margin <= home_latency;
+            streak = strong ? std::max(streak + 1, switch_config.confirmations) : streak + 1;
+            changed = true;
+            verdict = strong ? "much faster" : "faster";
+        }
     } else {
         streak = 0;
     }
     m_exploration.on_probe_done(changed, now);
-    LOG_INFO_TAG("[adaptive] probe of %s done: %.2f ms against %.2f ms on home device %s, %s (in a row: %zu of %zu), "
-                 "next probe in %.1f s",
-                 name.c_str(),
-                 probed ? static_cast<double>(probed->latency.count()) / 1000.0 : -1.0,
-                 home ? static_cast<double>(home->latency.count()) / 1000.0 : -1.0,
-                 m_probe->home.c_str(),
-                 verdict,
-                 streak,
-                 m_switch_policy.config().confirmations,
-                 std::chrono::duration<double>(m_exploration.interval()).count());
+    LOG_INFO_TAG(
+        "[adaptive] probe of %s done after %s requests in %s ms%s: %s against %s on home device %s, %s "
+        "(in a row: %s of %s), next probe in %s s",
+        name.c_str(),
+        std::to_string(m_probe->dispatched).c_str(),
+        format_number(std::chrono::duration<double, std::milli>(now - m_probe->started).count(), "%.0f").c_str(),
+        settled ? "" : " (not settled)",
+        format_ms(probed ? std::optional(probed->latency) : std::nullopt).c_str(),
+        format_ms(home ? std::optional(home->latency) : std::nullopt).c_str(),
+        m_probe->home.c_str(),
+        verdict,
+        std::to_string(streak).c_str(),
+        std::to_string(switch_config.confirmations).c_str(),
+        format_number(std::chrono::duration<double>(m_exploration.interval()).count()).c_str());
     m_probe.reset();
     return std::nullopt;
 }
@@ -908,7 +946,9 @@ void AutoSchedule::poll_background_compile(Time now) {
     try {
         register_compile_result(background.request, background.result.get());
         m_failure_policy.record_success(name);
-        LOG_INFO_TAG("[adaptive] device:%s compiled in the background in %.1f ms", name.c_str(), elapsed);
+        LOG_INFO_TAG("[adaptive] device:%s compiled in the background in %s ms",
+                     name.c_str(),
+                     format_number(elapsed, "%.0f").c_str());
     } catch (const std::exception& ex) {
         mark_compile_failure(background.request, ex.what());
         handle_compile_failures({name});
@@ -937,12 +977,12 @@ AutoSchedule::DynamicSelection AutoSchedule::select_adaptive_device() {
     const bool home_slow = m_home_slow.update(home_latency && is_slow(*home_latency), now);
     if (home_slow != m_home_slow_logged) {
         m_home_slow_logged = home_slow;
-        LOG_INFO_TAG("[adaptive] home device %s %s: recent %.2f ms, best %.2f ms",
+        LOG_INFO_TAG("[adaptive] home device %s %s: recent %s, best %s",
                      home.c_str(),
                      home_slow ? "runs slower, its utilization is taken as the load of another application"
                                : "runs as fast as before, its utilization is taken as its own load",
-                     home_latency ? static_cast<double>(home_latency->recent_mean.count()) / 1000.0 : -1.0,
-                     home_latency ? static_cast<double>(home_latency->floor.count()) / 1000.0 : -1.0);
+                     format_ms(home_latency ? std::optional(home_latency->recent_mean) : std::nullopt).c_str(),
+                     format_ms(home_latency ? std::optional(home_latency->floor) : std::nullopt).c_str());
         if (home_slow) {
             m_exploration.request(now, "home device slower");
         }
@@ -1018,10 +1058,10 @@ AutoSchedule::DynamicSelection AutoSchedule::select_adaptive_device() {
         const auto latest = m_estimates.latest(candidate.name);
         if (latest && latest->utilization && candidate.utilization &&
             std::abs(*candidate.utilization - *latest->utilization) > 20.f) {
-            LOG_INFO_TAG("[adaptive] utilization of %s changed from %.1f to %.1f, its estimate is measured again",
+            LOG_INFO_TAG("[adaptive] utilization of %s changed from %s to %s, its estimate is measured again",
                          candidate.name.c_str(),
-                         *latest->utilization,
-                         *candidate.utilization);
+                         format_number(*latest->utilization).c_str(),
+                         format_number(*candidate.utilization).c_str());
             m_estimates.invalidate(candidate.name);
         }
         SwitchCandidate other;
@@ -1120,20 +1160,19 @@ AutoSchedule::DynamicSelection AutoSchedule::select_adaptive_device() {
     if (const auto choice = m_exploration.next(exploration)) {
         Probe probe;
         probe.device = info_of(choice->device);
-        probe.remaining = m_exploration.config().probe_length - 1;
+        probe.dispatched = 1;
+        probe.started = now;
         probe.home = home;
         if (const auto* state = constraints.find(choice->device)) {
             probe.utilization = state->utilization;
         }
         m_exploration.on_probe_request();
-        LOG_INFO_TAG("[adaptive] probe %s for %zu requests, home device %s, reason: %s; probe requests so far %zu of "
-                     "%zu inferences",
+        LOG_INFO_TAG("[adaptive] probe %s, home device %s, reason: %s; probe requests so far %s of %s inferences",
                      choice->device.c_str(),
-                     m_exploration.config().probe_length,
                      home.c_str(),
                      choice->reason,
-                     m_exploration.probe_requests(),
-                     exploration.inferences);
+                     std::to_string(m_exploration.probe_requests()).c_str(),
+                     std::to_string(exploration.inferences).c_str());
         m_probe = std::move(probe);
         return DynamicSelection{m_probe->device, true, nullptr};
     }

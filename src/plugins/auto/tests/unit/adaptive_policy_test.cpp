@@ -414,7 +414,7 @@ TEST(SlowConfirmationTest, aSlowHomeDeviceIsConfirmedOnlyAfterItHeld) {
     EXPECT_FALSE(confirmation.update(true, at(milliseconds(400))));
 }
 
-TEST(DeviceEstimatesTest, theFirstSampleOnADeviceIsColdAndStartsItOver) {
+TEST(DeviceEstimatesTest, theFirstSampleOfAStayIsColdAndThePreviousStayFillsIn) {
     DeviceEstimates estimates(5, 3);
     const auto validity = milliseconds(5000);
     estimates.record("GPU.0", microseconds(8000), at(milliseconds(0)), std::nullopt);
@@ -425,22 +425,68 @@ TEST(DeviceEstimatesTest, theFirstSampleOnADeviceIsColdAndStartsItOver) {
     ASSERT_TRUE(estimate.has_value());
     EXPECT_EQ(estimate->latency, microseconds(1002));
     EXPECT_EQ(estimates.run_length("GPU.0"), 3u);
-    // a probe on another device, the samples of GPU.0 are kept until it serves again
+    // a probe on another device
     estimates.record("NPU.4000", microseconds(9000), at(milliseconds(20)), 10.f);
     for (int i = 0; i < 3; i++) {
         estimates.record("NPU.4000", microseconds(1500), at(milliseconds(21 + i)), 10.f);
     }
     EXPECT_EQ(estimates.fresh("NPU.4000", at(milliseconds(30)), validity)->latency, microseconds(1500));
     EXPECT_EQ(estimates.latest("NPU.4000")->utilization, 10.f);
-    EXPECT_TRUE(estimates.fresh("GPU.0", at(milliseconds(30)), validity).has_value());
     EXPECT_EQ(estimates.run_length("GPU.0"), 0u);
+    // back on GPU.0: its first sample is cold, the result of its previous stay is used meanwhile
     estimates.record("GPU.0", microseconds(9000), at(milliseconds(40)), std::nullopt);
-    EXPECT_FALSE(estimates.fresh("GPU.0", at(milliseconds(40)), validity).has_value());
+    EXPECT_EQ(estimates.fresh("GPU.0", at(milliseconds(40)), validity)->latency, microseconds(1002));
+    EXPECT_EQ(estimates.fresh("NPU.4000", at(milliseconds(40)), validity)->latency, microseconds(1500));
     // too old, then invalidated
     EXPECT_FALSE(estimates.fresh("NPU.4000", at(milliseconds(6000)), validity).has_value());
     estimates.invalidate("NPU.4000");
     EXPECT_FALSE(estimates.latest("NPU.4000").has_value());
     EXPECT_EQ(estimates.describe({"NPU.4000", "CPU"}, at(milliseconds(50))), "NPU.4000 invalidated, CPU -");
+}
+
+namespace {
+void stay(DeviceEstimates& estimates, const char* device, long long latency, size_t count, milliseconds from) {
+    estimates.record(device, microseconds(latency * 2), at(from), std::nullopt);
+    for (size_t i = 0; i < count; i++) {
+        estimates.record(device, microseconds(latency), at(from + milliseconds(i + 1)), std::nullopt);
+    }
+}
+}  // namespace
+
+TEST(DeviceEstimatesTest, staysThatAgreeAreMergedAndAChangeReplacesThem) {
+    DeviceEstimates estimates(5, 3);
+    stay(estimates, "NPU.4000", 1000, 3, milliseconds(0));
+    stay(estimates, "GPU.0", 5000, 3, milliseconds(10));
+    stay(estimates, "NPU.4000", 1100, 3, milliseconds(20));
+    stay(estimates, "GPU.0", 5000, 3, milliseconds(30));
+    // 1000 and 1100 agree: weighted by their samples
+    auto estimate = estimates.latest("NPU.4000");
+    EXPECT_EQ(estimate->latency, microseconds(1050));
+    EXPECT_EQ(estimate->samples, 6u);
+    // the load changed, the new stay replaces the estimate
+    stay(estimates, "NPU.4000", 3000, 3, milliseconds(40));
+    stay(estimates, "GPU.0", 5000, 3, milliseconds(50));
+    estimate = estimates.latest("NPU.4000");
+    EXPECT_EQ(estimate->latency, microseconds(3000));
+    EXPECT_EQ(estimate->samples, 3u);
+}
+
+TEST(DeviceEstimatesTest, aDeviceThatStillSpeedsUpHasNotSettled) {
+    DeviceEstimates estimates(5, 3);
+    estimates.record("NPU.4000", microseconds(9000), at(milliseconds(0)), std::nullopt);
+    for (const auto latency : {3000, 2900, 2800}) {
+        estimates.record("NPU.4000", microseconds(latency), at(milliseconds(1)), std::nullopt);
+    }
+    // within 10%, but dropping by more than 5%
+    EXPECT_FALSE(estimates.settled("NPU.4000"));
+    estimates.record("NPU.4000", microseconds(2850), at(milliseconds(2)), std::nullopt);
+    estimates.record("NPU.4000", microseconds(2820), at(milliseconds(3)), std::nullopt);
+    EXPECT_TRUE(estimates.settled("NPU.4000"));
+    estimates.record("NPU.4000", microseconds(3500), at(milliseconds(4)), std::nullopt);
+    EXPECT_FALSE(estimates.settled("NPU.4000"));
+    // only the device the requests are on is settling
+    estimates.record("GPU.0", microseconds(1000), at(milliseconds(5)), std::nullopt);
+    EXPECT_FALSE(estimates.settled("NPU.4000"));
 }
 
 namespace {

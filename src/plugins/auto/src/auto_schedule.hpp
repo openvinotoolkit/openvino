@@ -131,8 +131,9 @@ private:
     // the members below belong to the dynamic dispatch thread and are only used with the adaptive level set
     struct Probe {
         DeviceInformation device;
-        // requests still to be routed to the probed device
-        size_t remaining = 0;
+        // requests routed to the probed device so far
+        size_t dispatched = 0;
+        Time started{};
         DeviceName home;
         // the reading of the probed device before the probe added its own load
         std::optional<float> utilization;
