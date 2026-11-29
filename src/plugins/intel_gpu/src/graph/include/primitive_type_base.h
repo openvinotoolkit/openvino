@@ -17,6 +17,7 @@
 #include "layout_optimizer.h"
 #include "primitive_inst.h"
 #include "primitive_type.h"
+#include "program_helpers.h"
 #include "program_node.h"
 #include "registry/implementation_manager.hpp"
 #include "registry/registry.hpp"
@@ -237,6 +238,22 @@ struct primitive_type_base : primitive_type {
     std::string to_string(const cldnn::program_node& node) const override {
         OPENVINO_ASSERT(node.type() == this, "[GPU] primitive_type_base::to_string: primitive type mismatch");
         return typed_primitive_inst<PType>::to_string(node);
+    }
+
+    void propose_inplace_bindings(cldnn::program_node& node) const override {
+        program_helpers::default_propose_inplace_bindings(node);
+    }
+
+    void on_inplace_veto(cldnn::program& p, cldnn::program_node& node, uint16_t port, int32_t dep_idx) const override {
+        program_helpers::default_on_inplace_veto(p, node, port, dep_idx);
+    }
+
+    std::vector<input_write_effect> get_input_write_effects(const cldnn::program_node& node) const override {
+        return program_helpers::get_default_input_write_effects(node);
+    }
+
+    std::vector<borrow_source_ref> get_port_borrow_sources(const cldnn::program_node& node, uint16_t out_port) const override {
+        return {};
     }
 };
 

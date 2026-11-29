@@ -8,10 +8,18 @@
 
 #include "dynamic_quantize_inst.h"
 #include "fully_connected_inst.h"
+#include "inplace_proposal_guard.h"
 #include "json_object.h"
 #include "primitive_type_base.h"
 
 namespace cldnn {
+template <>
+void primitive_type_base<dynamic_quantize>::propose_inplace_bindings(program_node& node) const {
+    // Ensure ports 1..N (scale / zp / precomputed_reduction) always stay own_storage even when port 0 is conditional_skip view.
+    for (size_t k = 1; k < node.get_outputs_count(); ++k) {
+        node.set_port_binding(k, port_binding_spec{});
+    }
+}
 GPU_DEFINE_PRIMITIVE_TYPE_ID(dynamic_quantize);
 
 // We should skip dynamic_quantization execution for 2nd token of LLM because it does not show performance gain.

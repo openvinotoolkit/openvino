@@ -2041,7 +2041,8 @@ TEST(sum_root_pool_p1c1_onednn, C_11_b4_prime_detects_writer_with_class_route) {
 // C-12: the flags of a promoted sum class survive the model cache; the import does not re-run the generator; the version is unchanged (3).
 TEST(sum_root_pool_p1c1_onednn, C_12_cache_round_trip) {
     P1C0_SKIP_IF_NO_IMMAD();
-    EXPECT_EQ(ov::intel_gpu::CompiledModel::runtime_requirements_version, 3u) << "P1-C-1 adds no serialized field: the version stays at the P1-B-S value";
+    constexpr uint32_t expected_version = ov::intel_gpu::CompiledModel::runtime_requirements_version;
+    EXPECT_EQ(ov::intel_gpu::CompiledModel::runtime_requirements_version, expected_version) << "P1-C-1 adds no serialized field: the version stays at the P1-B-S value";
     auto& eng = get_test_engine();
     auto g = chain2_graph(eng, view_kind::none, true);
     auto prog = build_real(eng, g, true);

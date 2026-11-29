@@ -357,7 +357,7 @@ TEST(inplace_alias_conflict_f10_f11, F11a_self_read_through_post_freeze_resample
     auto& D = prog->get_node("D");
     auto& V = prog->get_node("V");
     auto& W = prog->get_node("W");
-    ASSERT_TRUE(V.can_be_optimized() && V.is_runtime_skippable()) << flags;
+    ASSERT_TRUE(V.can_be_optimized() && !V.is_runtime_skippable()) << flags;
     ASSERT_EQ(W.get_preferred_impl_type(), impl_types::onednn) << flags;
     ASSERT_EQ(D.get_users().size(), 2u) << flags;
     const auto* desc = fused_sum(W);

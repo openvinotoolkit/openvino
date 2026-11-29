@@ -34,6 +34,7 @@ enum war_reason : uint32_t {
     wr_external_root = 1u << 3,
     wr_persistent_unregistered = 1u << 4,
     wr_via_upstream_inplace = 1u << 5,   // modifier: the external / persistent root is reached through an upstream in-place edge
+    wr_state_writer_war = 1u << 6,       // UIA-2a: read_value zero-copy has reader after state writer
     // Unknown evidence
     wr_oooq = 1u << 8,
     wr_no_axis = 1u << 9,
@@ -49,12 +50,14 @@ enum war_reason : uint32_t {
     wr_runtime_guarded = 1u << 19,
     wr_bad_query = 1u << 20,             // dependency index / tensor not part of the analysed graph
     wr_writer_off_axis = 1u << 21,       // the writer has no position on a valid axis: no order check is possible
+    wr_kv_scatter_late_reader = 1u << 22,// UIA-2a E-KV1: un-downgradable late reader of kv_cache::scatter_update dep(0)
     // Safe annotation
     wr_no_other_reader = 1u << 24,
 };
 
-constexpr uint32_t war_unsafe_mask = wr_late_reader | wr_self_read_other_port | wr_visible_version | wr_external_root | wr_persistent_unregistered;
-constexpr uint32_t war_unknown_mask = 0x003fff00u;   // bits 8..21
+constexpr uint32_t war_unsafe_mask =
+    wr_late_reader | wr_self_read_other_port | wr_visible_version | wr_external_root | wr_persistent_unregistered | wr_state_writer_war;
+constexpr uint32_t war_unknown_mask = 0x007fff00u;   // bits 8..22
 
 struct war_query {
     const program_node* writer = nullptr;
@@ -161,6 +164,9 @@ struct inplace_conflict_report {
     size_t candidates = 0, kept = 0, program_level_skipped = 0, via_upstream_after_downgrade = 0;
     size_t no_edge = 0;                   // candidates (frozen in-place post-op) without a live in-place edge in the engine
     size_t unsafe_all_witnesses_cbo = 0;  // P-1 diagnostic: downgrades whose witnesses are all can_be_optimized nodes (possible over-reporting)
+    size_t analysis_exception = 0;        // UIA-2a P1-12: internal exception count caught by Release safety net
+    std::string exception_message;
+    size_t kv_scatter_unknown = 0;        // UIA-2a E-KV1: un-downgradable late reader of kv_cache::scatter_update dep(0)
     struct entry {
         std::string writer_id;
         int32_t mem_dep = -1;
@@ -172,6 +178,18 @@ struct inplace_conflict_report {
     std::map<uint32_t, size_t> downgrade_bits;   // one counter per war_reason bit
     std::string summary() const;
 };
+
+// UIA-2a: WAR oracle on mutable_alias_graph and single-point two-pass incremental conflict resolution.
+war_result war_safe_on_graph(const mutable_alias_graph& g,
+                             const exec_axis& axis,
+                             const program_node& writer,
+                             int32_t dep_index,
+                             uint16_t out_port = 0);
+
+void resolve_all_inplace_conflicts(program& p,
+                                   mutable_alias_graph& g,
+                                   const exec_axis& axis,
+                                   size_t pre_counted_no_edge = 0);
 
 const char* to_string(war_downgrade_reason r);
 const char* to_string(edge_origin o);

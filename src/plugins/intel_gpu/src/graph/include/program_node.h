@@ -23,6 +23,7 @@
 #include "intel_gpu/primitives/read_value.hpp"
 #include "intel_gpu/primitives/reorder.hpp"
 #include "intel_gpu/runtime/utils.hpp"
+#include "inplace_contract.h"
 #include "memory_dependency_set.h"
 #include "registry/implementation_manager.hpp"
 
@@ -159,8 +160,8 @@ public:
                                                                                  out_layouts,
                                                                                  get_fused_primitives()));
         params->memory_deps = get_const_memory_deps();
-        params->_can_be_optimized = this->optimized;
-        params->_runtime_skippable = this->runtime_skippable;
+        params->_can_be_optimized = this->can_be_optimized();
+        params->_runtime_skippable = this->is_runtime_skippable();
         params->in_port_to_shape_info_offset = get_input_port_to_shape_info_offset_map();
         params->out_port_to_shape_info_offset = get_output_port_to_shape_info_offset_map();
         auto deps = get_dependencies();
@@ -271,7 +272,7 @@ public:
     // 1. constant nodes
     // 2. read_value nodes that are optimized out to reuse from Variables.
     bool may_use_mempool() const {
-        return !is_constant() && (!is_type<read_value>() || !optimized);
+        return !is_constant() && (!is_type<read_value>() || !can_be_optimized());
     }
 
     template <class PType>
@@ -393,20 +394,59 @@ public:
         return in_shape_of_subgraph;
     }
 
+    exec_mode get_exec_mode() const {
+        return optimized.mode;
+    }
+    void set_exec_mode(exec_mode mode) {
+        optimized.mode = mode;
+    }
+
     // check/set if the node can be optimized out (removed from the network)
     bool can_be_optimized() const {
-        return optimized;
+        return optimized.mode != exec_mode::run_kernel;
     }
-    void can_be_optimized(bool opt) {
-        optimized = opt;
-    }
+    void can_be_optimized(bool opt);
 
     // check/set if the node is runtime skippable
     bool is_runtime_skippable() const {
-        return runtime_skippable;
+        return optimized.mode == exec_mode::conditional_skip;
     }
     void set_runtime_skippable(bool skippable) {
-        runtime_skippable = skippable;
+        if (skippable) {
+            optimized.mode = exec_mode::conditional_skip;
+        } else if (optimized.mode == exec_mode::conditional_skip) {
+            optimized.mode = exec_mode::noop_skip;
+        }
+    }
+
+    const std::vector<port_binding_spec>& get_port_binding_specs() const {
+        return port_binding_specs;
+    }
+    std::vector<port_binding_spec>& get_port_binding_specs() {
+        return port_binding_specs;
+    }
+    const port_binding_spec& get_port_binding(size_t port = 0) const {
+        static const port_binding_spec kDefault{};
+        return port < port_binding_specs.size() ? port_binding_specs[port] : kDefault;
+    }
+    void set_port_binding(size_t port, const port_binding_spec& spec) {
+        if (port >= port_binding_specs.size()) {
+            port_binding_specs.resize(port + 1);
+        }
+        port_binding_specs[port] = spec;
+    }
+
+    bool get_orig_share_buffer() const {
+        return orig_share_buffer;
+    }
+    void set_orig_share_buffer(bool share) {
+        orig_share_buffer = share;
+    }
+    bool has_orig_share_buffer_snapshot() const {
+        return has_orig_share_buffer;
+    }
+    void set_has_orig_share_buffer_snapshot(bool v) {
+        has_orig_share_buffer = v;
     }
 
     // check/set if the node's buffer can be shared during the memory pool optimization
@@ -686,14 +726,23 @@ protected:
     bool constant = false;
     bool data_flow = false;
     bool in_shape_of_subgraph = false;
-    bool runtime_skippable = false;
+    struct exec_mode_cbo_shim {
+        exec_mode mode = exec_mode::run_kernel;
+        constexpr explicit operator bool() const noexcept {
+            return mode != exec_mode::run_kernel;
+        }
+        exec_mode_cbo_shim& operator=(bool) = delete;
+    } optimized;
+    static_assert(sizeof(exec_mode_cbo_shim) == sizeof(exec_mode), "exec_mode_cbo_shim must remain 1 byte");
+    std::vector<port_binding_spec> port_binding_specs;
 
     std::set<const program_node*> dependant_shape_of_nodes;
 
     bool output = false;
     uint8_t user_mark = 0;
-    bool optimized = false;
     bool share_buffer = true;
+    bool orig_share_buffer = true;
+    bool has_orig_share_buffer = false;
     bool pool_class_root = false;
     uint32_t alias_pool_root_uid = std::numeric_limits<uint32_t>::max();
     bool share_internal_buffer = true;

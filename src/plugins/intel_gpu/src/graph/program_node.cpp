@@ -5,6 +5,7 @@
 #include "program_node.h"
 
 #include "activation_inst.h"
+#include "concatenation_inst.h"
 #include "dynamic_quantize_inst.h"
 #include "intel_gpu/runtime/debug_configuration.hpp"
 #include "loop_inst.h"
@@ -71,6 +72,40 @@ program_node::program_node(std::shared_ptr<primitive> prim, program& prog)
             output_layout.data_padding = prim->get_output_padding(i);
             output_layouts.push_back(output_layout);
             valid_output_layouts.push_back(false);
+        }
+    }
+    port_binding_specs.resize(std::max<size_t>(1, num_outputs));
+}
+
+void program_node::can_be_optimized(bool opt) {
+    if (opt) {
+        if (optimized.mode == exec_mode::run_kernel) {
+            optimized.mode = exec_mode::noop_skip;
+        }
+    } else {
+#ifndef NDEBUG
+        if (is_type<concatenation>()) {
+            for (const auto& dep : dependencies) {
+                if (dep.first == nullptr) {
+                    continue;
+                }
+                const size_t p = static_cast<size_t>(std::max(0, dep.second));
+                if (p < dep.first->get_port_binding_specs().size()) {
+                    const auto& ps = dep.first->get_port_binding(p);
+                    const bool points_here = ps.anchor == provider_anchor::downstream_holder &&
+                                             ps.relation == alias_relation::slice_write &&
+                                             (ps.transient_holder == this || (unique_id != 0 && ps.holder_uid == unique_id));
+                    OPENVINO_ASSERT(!points_here,
+                                    "[GPU] Concat ",
+                                    id(),
+                                    " cannot be revoked via raw can_be_optimized(false); use inplace_proposal_guard::revoke_concat_inplace");
+                }
+            }
+        }
+#endif
+        optimized.mode = exec_mode::run_kernel;
+        for (auto& spec : port_binding_specs) {
+            spec.reset_to_own_storage(false);
         }
     }
 }
@@ -257,7 +292,7 @@ std::unique_ptr<json_composite> program_node::desc_to_json() const {
     node_info->add("constant", bool_to_str(constant));
     node_info->add("in data flow", bool_to_str(data_flow));
     node_info->add("output", bool_to_str(output));
-    node_info->add("optimized", bool_to_str(optimized));
+    node_info->add("optimized", bool_to_str(can_be_optimized()));
 
     json_composite fused_nodes_info;
     size_t index = 0;
@@ -746,6 +781,9 @@ void program_node::set_num_outputs(size_t new_num_outputs) {
     if (preferred_output_fmts.size() < new_num_outputs) {
         preferred_output_fmts.insert(preferred_output_fmts.end(), new_num_outputs - preferred_output_fmts.size(), format::any);
     }
+    if (port_binding_specs.size() < std::max<size_t>(1, new_num_outputs)) {
+        port_binding_specs.resize(std::max<size_t>(1, new_num_outputs));
+    }
 
     desc->num_outputs = new_num_outputs;
     if (desc->output_paddings.size() < new_num_outputs) {
@@ -790,11 +828,25 @@ void program_node::save(cldnn::BinaryOutputBuffer& ob) const {
     ob << constant;
     ob << data_flow;
     ob << in_shape_of_subgraph;
-    ob << runtime_skippable;
+    ob << static_cast<uint8_t>(optimized.mode);
 
     ob << output;
     ob << user_mark;
-    ob << optimized;
+    ob << port_binding_specs.size();
+    for (const auto& ps : port_binding_specs) {
+        const uint32_t huid = (ps.holder_uid == 0 && ps.transient_holder != nullptr)
+                                  ? static_cast<uint32_t>(ps.transient_holder->get_unique_id())
+                                  : ps.holder_uid;
+        ob << static_cast<uint8_t>(ps.certainty);
+        ob << static_cast<uint8_t>(ps.relation);
+        ob << static_cast<uint8_t>(ps.off_mode);
+        ob << static_cast<uint8_t>(ps.anchor);
+        ob << ps.edge_idx;
+        ob << huid;
+        ob << ps.provider_port;
+        ob << ps.static_byte_offset;
+        ob << ps.allow_empty_noop_view;
+    }
     ob << share_buffer;
     ob << pool_class_root;
     ob << alias_pool_root_uid;
@@ -992,11 +1044,32 @@ void program_node::load(cldnn::BinaryInputBuffer& ib) {
     ib >> constant;
     ib >> data_flow;
     ib >> in_shape_of_subgraph;
-    ib >> runtime_skippable;
+    uint8_t raw_exec_mode = 0;
+    ib >> raw_exec_mode;
+    optimized.mode = static_cast<exec_mode>(raw_exec_mode);
 
     ib >> output;
     ib >> user_mark;
-    ib >> optimized;
+    size_t num_port_specs = 0;
+    ib >> num_port_specs;
+    port_binding_specs.assign(num_port_specs, port_binding_spec{});
+    for (size_t i = 0; i < num_port_specs; ++i) {
+        uint8_t c = 0, rel = 0, off = 0, anc = 0;
+        ib >> c >> rel >> off >> anc;
+        auto& ps = port_binding_specs[i];
+        ps.certainty = static_cast<binding_certainty>(c);
+        ps.relation = static_cast<alias_relation>(rel);
+        ps.off_mode = static_cast<offset_mode>(off);
+        ps.anchor = static_cast<provider_anchor>(anc);
+        ib >> ps.edge_idx;
+        ib >> ps.holder_uid;
+        ib >> ps.provider_port;
+        ib >> ps.static_byte_offset;
+        ib >> ps.allow_empty_noop_view;
+    }
+    if (port_binding_specs.empty()) {
+        port_binding_specs.resize(std::max<size_t>(1, num_outputs));
+    }
     ib >> share_buffer;
     ib >> pool_class_root;
     ib >> alias_pool_root_uid;
@@ -1954,7 +2027,16 @@ void program_node::create_onednn_primitive_attributes(const std::vector<fused_pr
     // downgraded to binary_add would leave num_inplace_post_ops == 0 and a later sum/mul could be promoted to in-place, which the
     // dst binding of the network (decided from the frozen list) never set up. Dynamic nodes rebuild from the live predicate by design.
     const bool gate_inplace_to_frozen = impl_params != nullptr && !is_dynamic();
+    const bool gate_inplace_to_spec = get_program().has_resolved_inplace_conflicts() || get_program().is_loaded_from_cache();
     auto inplace_post_op_allowed = [&](int32_t dep_idx, eltwise_mode mode) {
+        const auto& spec0 = get_port_binding(0);
+        if (spec0.anchor == provider_anchor::downstream_holder && spec0.relation == alias_relation::slice_write) {
+            return false;  // G-R1: Concat/mutable_data slot must never compile an in-place post-op
+        }
+        if (gate_inplace_to_spec) {
+            const alias_relation want_rel = (mode == eltwise_mode::sum) ? alias_relation::overwrite_mandatory : alias_relation::overwrite_optional;
+            return !spec0.is_own_storage() && spec0.relation == want_rel && spec0.anchor == provider_anchor::input_dep && spec0.edge_idx == dep_idx;
+        }
         return !gate_inplace_to_frozen || onednn_eltwise_fusing_helpers::is_frozen_inplace_post_op(*this, dep_idx, mode);
     };
 

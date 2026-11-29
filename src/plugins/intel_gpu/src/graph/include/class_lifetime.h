@@ -115,10 +115,15 @@ std::string lifetimes_census(const program& p, const alias_analysis& aa, const c
 class class_lifetimes {
 public:
     static class_lifetimes build(const program& p, const alias_analysis& aa, const exec_axis& axis);
+    // UIA-2a: read-only lifetime view over storage_graph (reads storage_class::class_iv directly without recomputing intervals).
+    static class_lifetimes from_storage_graph(const program& p, const storage_graph& sg);
 
     bool valid() const {
         return m_axis.valid();
     }
+    // Interval of a storage_class directly from storage_graph.
+    class_interval interval_of(const storage_class& k) const;
+    class_interval storage_member_interval(const program_node& n, uint16_t port) const;
     // Interval of the whole class (the allocator's block holds every member). Unknown interval for classes of another analysis.
     const class_interval& interval_of(const alias_class& k) const;
     // Interval of one member tensor on its own: from its position to the last reader of the tensor and of everything downstream that
@@ -149,6 +154,7 @@ private:
     size_t index_of(const alias_class& k) const;   // SIZE_MAX if k does not belong to m_aa
 
     const alias_analysis* m_aa = nullptr;
+    const storage_graph* m_sg = nullptr;
     exec_axis m_axis;
     std::vector<class_interval> m_intervals;
     std::vector<uint32_t> m_masks;

@@ -4,8 +4,19 @@
 
 #include "program_helpers.h"
 #include "intel_gpu/graph/program.hpp"
+#include "adaptive_pooling_inst.h"
+#include "arg_max_min_inst.h"
+#include "ctc_greedy_decoder_inst.h"
 #include "data_inst.h"
+#include "experimental_detectron_detection_output_inst.hpp"
+#include "experimental_detectron_generate_proposals_single_image_inst.hpp"
+#include "experimental_detectron_roi_feature_extractor_inst.hpp"
+#include "generate_proposals_inst.h"
+#include "inplace_proposal_guard.h"
+#include "matrix_nms_inst.h"
+#include "multiclass_nms_inst.h"
 #include "pooling_inst.h"
+#include "proposal_inst.h"
 #include "fully_connected_inst.h"
 #include "resample_inst.h"
 #include "strided_slice_inst.h"
@@ -24,6 +35,10 @@
 #include "mutable_data_inst.h"
 #include "shape_of_inst.h"
 #include "transformations/symbolic_transformations/utils.hpp"
+#ifdef ENABLE_ONEDNN_FOR_GPU
+#include "intel_gpu/graph/serialization/weights_reorder_params.hpp"
+#include <impls/onednn/utils.hpp>
+#endif
 #include <algorithm>
 #include <optional>
 #include <utility>
@@ -617,6 +632,11 @@ bool onednn_eltwise_fusing_helpers::can_use_mul_inplace(const program_node& p_no
 
 int32_t onednn_eltwise_fusing_helpers::get_reused_eltwmem_idx(const program_node& node) {
     if (node.get_preferred_impl_type() == impl_types::onednn) {
+        const auto& spec0 = node.get_port_binding(0);
+        if (spec0.anchor == provider_anchor::downstream_holder && spec0.relation == alias_relation::slice_write) {
+            return -1;  // G-R1: Concat/mutable_data slot must never alias an eltwise input
+        }
+        const bool check_spec = node.get_program().has_resolved_inplace_conflicts() || node.get_program().is_loaded_from_cache();
         for (const auto& fused_op : node.get_fused_primitives()) {
             if (fused_op.is_type<eltwise>() && fused_op.deps.size() == 1) {
                 auto mode = fused_op.typed_desc<eltwise>()->mode;
@@ -626,6 +646,14 @@ int32_t onednn_eltwise_fusing_helpers::get_reused_eltwmem_idx(const program_node
                     continue;
                 if (!fused_op.has_outer_dep())
                     continue;
+                if (check_spec) {
+                    const alias_relation want_rel = (mode == eltwise_mode::sum) ? alias_relation::overwrite_mandatory
+                                                                                : alias_relation::overwrite_optional;
+                    if (spec0.is_own_storage() || spec0.relation != want_rel || spec0.anchor != provider_anchor::input_dep ||
+                        spec0.edge_idx != fused_op.outer_dep_start_idx) {
+                        continue;
+                    }
+                }
 #ifdef ENABLE_ONEDNN_FOR_GPU
                 // F17 M8: only ever downgrade. A static node's attrs were frozen once; a live "eligible" answer that disagrees with the
                 // frozen post-op type of THIS fused op (e.g. frozen binary_mul / binary_add) must not alias dst, because oneDNN was not
@@ -639,6 +667,131 @@ int32_t onednn_eltwise_fusing_helpers::get_reused_eltwmem_idx(const program_node
         }
     }
     return -1;   // if -1, no reused input memory
+}
+
+void program_helpers::default_propose_inplace_bindings(program_node& node) {
+    if (node.is_dynamic() && node.get_preferred_impl_type() == impl_types::onednn) {
+        for (const auto& fused_op : node.get_fused_primitives()) {
+            if (fused_op.is_type<eltwise>() && fused_op.deps.size() == 1 && fused_op.has_outer_dep() &&
+                fused_op.typed_desc<eltwise>()->mode == eltwise_mode::prod &&
+                onednn_eltwise_fusing_helpers::can_use_mul_inplace(node, fused_op)) {
+                inplace_proposal_guard::propose_overwrite(node,
+                                                          0,
+                                                          fused_op.outer_dep_start_idx,
+                                                          binding_certainty::may_alias,
+                                                          alias_relation::overwrite_optional,
+                                                          exec_mode::run_kernel);
+                break;
+            }
+        }
+    }
+}
+
+void program_helpers::default_on_inplace_veto(program& p, program_node& node, uint16_t port, int32_t dep_idx) {
+    if (node.is_type<read_value>()) {
+        node.can_be_optimized(false);
+        return;
+    }
+    if (port != 0 || dep_idx < 0 || node.is_dynamic()) {
+        return;
+    }
+#ifdef ENABLE_ONEDNN_FOR_GPU
+    if (node.get_fused_primitives_onednn().empty()) {
+        return;
+    }
+    const bool onednn = node.get_selected_impl() != nullptr && node.get_selected_impl()->is_onednn();
+    bool is_sum = false;
+    bool is_mul = false;
+    for (const auto& e : node.get_fused_primitives_onednn()) {
+        if (e.mem_dep == static_cast<size_t>(dep_idx)) {
+            if (e.op_type == onednn_post_op_type::sum || e.op_type == onednn_post_op_type::optimized_sum) {
+                is_sum = true;
+                break;
+            }
+            if (e.op_type == onednn_post_op_type::binary_mul_inplace) {
+                is_mul = true;
+                break;
+            }
+        }
+    }
+    if (!is_sum && !is_mul) {
+        return;
+    }
+    bool changed = false;
+    if (is_mul) {
+        changed = onednn ? node.downgrade_onednn_mul_inplace_to_binary_mul(static_cast<size_t>(dep_idx))
+                         : node.relabel_frozen_mul_inplace_as_binary_mul(static_cast<size_t>(dep_idx));
+    } else {
+        changed = onednn ? node.downgrade_onednn_sum_to_binary_add(static_cast<size_t>(dep_idx))
+                         : node.relabel_frozen_sum_as_binary_add(static_cast<size_t>(dep_idx));
+    }
+    OPENVINO_ASSERT(changed, "[GPU] on_inplace_veto: no frozen in-place entry to downgrade for ", node.id(), " dep ", dep_idx);
+    if (changed && onednn) {
+        const auto* old_impl = node.get_selected_impl();
+        const auto old_manager = old_impl->m_manager;
+        auto expected_w_md = [](const primitive_impl& impl) -> std::shared_ptr<dnnl::memory::desc> {
+            auto params = impl.get_weights_reorder_params();
+            if (!params) {
+                return nullptr;
+            }
+            auto onednn_params = std::dynamic_pointer_cast<onednn::WeightsReorderParamsOneDNN>(params);
+            OPENVINO_ASSERT(onednn_params != nullptr, "[GPU] F5: a oneDNN impl carries non-oneDNN weights reorder params");
+            return onednn_params->_out_desc;
+        };
+        const auto old_weights_md = expected_w_md(*old_impl);
+        auto params = node.get_kernel_impl_params();
+        std::unique_ptr<primitive_impl> new_impl;
+        if (old_manager != nullptr) {
+            try {
+                new_impl = old_manager->create(node, *params);
+            } catch (const std::exception& e) {
+                GPU_DEBUG_LOG << "[F5] re-creating the impl of " << node.id() << " with its manager failed: " << e.what() << std::endl;
+            }
+        }
+        if (!new_impl) {
+            try {
+                new_impl = node.type()->create_impl(node);
+            } catch (const std::exception& e) {
+                OPENVINO_THROW("[GPU] F5: cannot re-create the oneDNN impl of ", node.id(), " after on_inplace_veto: ", e.what());
+            }
+        }
+        OPENVINO_ASSERT(new_impl && new_impl->is_onednn(),
+                        "[GPU] F5: re-creating the impl of ", node.id(), " after on_inplace_veto did not give a oneDNN impl");
+        if (!p.is_internal_program()) {
+            const auto new_weights_md = expected_w_md(*new_impl);
+            const bool same = (!old_weights_md && !new_weights_md) || (old_weights_md && new_weights_md && *old_weights_md == *new_weights_md);
+            OPENVINO_ASSERT(same,
+                            "[GPU] F5: on_inplace_veto (node ", node.id(),
+                            ") changes the weights layout the oneDNN impl expects; the weights dependency was reordered for the old impl");
+        }
+        node.set_selected_impl(std::move(new_impl));
+        auto* impl = node.get_selected_impl();
+        auto new_params = node.get_kernel_impl_params();
+        p.get_kernels_cache().add_kernels_source(*new_params, impl->get_kernels_source());
+    }
+#else
+    (void)p;
+#endif
+}
+
+std::vector<input_write_effect> program_helpers::get_default_input_write_effects(const program_node& node) {
+    const bool is_aux_md_writer = node.is_type<adaptive_pooling>() || node.is_type<arg_max_min>() ||
+                                  node.is_type<ctc_greedy_decoder>() || node.is_type<experimental_detectron_detection_output>() ||
+                                  node.is_type<experimental_detectron_generate_proposals_single_image>() ||
+                                  node.is_type<experimental_detectron_roi_feature_extractor>() || node.is_type<generate_proposals>() ||
+                                  node.is_type<matrix_nms>() || node.is_type<multiclass_nms>() || node.is_type<non_max_suppression>() ||
+                                  node.is_type<pooling>() || node.is_type<proposal>();
+    if (!is_aux_md_writer) {
+        return {};
+    }
+    std::vector<input_write_effect> effects;
+    const auto& deps = node.get_dependencies();
+    for (size_t d = 1; d < deps.size(); ++d) {
+        if (deps[d].first != nullptr && deps[d].first->is_type<mutable_data>() && deps[d].first->get_dependencies().empty()) {
+            effects.push_back({d, write_effect_kind::aux_mutable_data_out, false});
+        }
+    }
+    return effects;
 }
 
 std::optional<sum_writer_marks> onednn_eltwise_fusing_helpers::sum_writer_root_marks(program_node& node) {

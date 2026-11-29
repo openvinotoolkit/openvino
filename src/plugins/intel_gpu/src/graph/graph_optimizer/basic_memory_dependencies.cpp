@@ -7,6 +7,7 @@
 #include "intel_gpu/graph/program.hpp"
 #include "intel_gpu/primitives/mutable_data.hpp"
 #include "program_helpers.h"
+#include "alias_analysis.h"
 #include "class_level_memory_dependencies.h"
 #include "stateless_kv_inst.h"
 #include "intel_gpu/runtime/itt.hpp"
@@ -74,6 +75,14 @@ void basic_memory_dependencies::run(program& p) {
         if (inplace_kv) {
             // As for the oneDNN sum post-op: keep both ends of the alias out of pool sharing.
             node->can_share_buffer(false);
+            if (const auto* sg = p.get_storage_graph()) {
+                const auto dep0 = node->get_dependency_with_port(0);
+                if (const auto* cls = sg->class_of(*dep0.first, std::max(0, dep0.second))) {
+                    if (cls->root_node != nullptr) {
+                        const_cast<program_node*>(cls->root_node)->can_share_buffer(false);
+                    }
+                }
+            }
             auto* root = &node->get_dependency(0);
             while (root->can_be_optimized() && !root->get_dependencies().empty()) {
                 root = &root->get_dependency(0);
@@ -94,11 +103,10 @@ void basic_memory_dependencies::run(program& p) {
             // F5: runs after the single re-freeze point, so the answer is "frozen AND live" (M8 in get_reused_eltwmem_idx) and agrees
             // with the dst bindings of the network. Only the in-place sum is handled here; an in-place mul is bound as a restriction
             // carry-over in pass_manager.h (add_memory_dependency chain) and is not a pool-exempt writer.
-            // P1-C-0: the writer / root / owner resolution lives in onednn_eltwise_fusing_helpers::sum_writer_root_marks (shared with the census).
+            // UIA-2a: consumes p.get_storage_graph() for class root resolution when available (no PO serialization entries added).
             if (const auto marks = onednn_eltwise_fusing_helpers::sum_writer_root_marks(*node)) {
                 auto& eltw_node = *marks->eltw_dep;
                 node->can_share_buffer(false);
-                // The chain root buffer owner (legacy walk) is marked as non-shareable.
                 auto* root = marks->legacy_root;
                 if (defer_root_marks) {
                     deferred_local.insert(root);
@@ -109,11 +117,12 @@ void basic_memory_dependencies::run(program& p) {
                 legacy_marked.insert(root);
 #endif
 
-                // Defect B (concat in the chain): the walk above steps to dep(0) of an in-place concat, i.e. to its first predecessor
-                // instead of the holder. The owner by edge direction (slot step first) is the real allocator; mark it as well. The old
-                // marking is kept so that no node becomes poolable (neutral transition).
-                // SUNSET: P1-C deletes the old walk above and keeps only this owner-based marking.
                 program_node* owner = marks->owner;
+                if (const auto* sg = p.get_storage_graph()) {
+                    if (const auto* cls = sg->class_of(*node, 0); cls != nullptr && cls->root_node != nullptr) {
+                        owner = const_cast<program_node*>(cls->root_node);
+                    }
+                }
                 if (owner != root) {
                     ++owner_diff_count;
 #ifdef ALIAS_B4_DEBUG_CHECKS

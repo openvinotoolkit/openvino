@@ -4,7 +4,9 @@
 #include "loop_inst.h"
 
 #include "data_inst.h"
+#include "input_layout_inst.h"
 #include "mutable_data_inst.h"
+#include "program_helpers.h"
 #include "json_object.h"
 #include "primitive_type_base.h"
 #include "intel_gpu/primitives/data.hpp"
@@ -17,6 +19,65 @@
 #include "openvino/reference/utils/coordinate_range.hpp"
 
 namespace cldnn {
+template <>
+std::vector<input_write_effect> primitive_type_base<loop>::get_input_write_effects(const program_node& node) const {
+    const auto desc = node.as<loop>().get_primitive();
+    const auto& deps = node.get_dependencies();
+    if (!deps.empty() && !desc->num_iteration_id.empty() && deps[0].first != nullptr &&
+        deps[0].first->is_type<mutable_data>() && deps[0].first->id() == desc->num_iteration_id) {
+        return {{0u, write_effect_kind::aux_mutable_data_out, false}};
+    }
+    return {};
+}
+
+template <>
+std::vector<borrow_source_ref> primitive_type_base<loop>::get_port_borrow_sources(const program_node& node, uint16_t out_port) const {
+    std::vector<borrow_source_ref> res;
+    const auto desc = node.as<loop>().get_primitive();
+    const auto& deps = node.get_dependencies();
+    auto add_outer_source = [&](const input_info& ext_in) {
+        const int32_t want_port = std::max(0, ext_in.idx);
+        for (size_t d = 0; d < deps.size(); ++d) {
+            if (deps[d].first != nullptr && deps[d].first->id() == ext_in.pid &&
+                std::max(0, deps[d].second) == want_port) {
+                borrow_source_ref ref{static_cast<int32_t>(d), static_cast<uint16_t>(want_port)};
+                if (std::find(res.begin(), res.end(), ref) == res.end()) {
+                    res.push_back(ref);
+                }
+            }
+        }
+    };
+    for (const auto& out_map : desc->output_primitive_maps) {
+        if (out_map.axis >= 0 || static_cast<uint16_t>(std::max(0, out_map.external_id.idx)) != out_port) {
+            continue;
+        }
+        // 1) 0-trip backedge fallback (loop.cpp: handle_zero_iterations)
+        const auto back_it = std::find_if(desc->back_edges.begin(), desc->back_edges.end(), [&](const loop::backedge_mapping& m) {
+            return m.from == out_map.internal_id.pid;
+        });
+        if (back_it != desc->back_edges.end()) {
+            for (const auto& in_map : desc->input_primitive_maps) {
+                if (in_map.axis < 0 && in_map.internal_id.pid == back_it->to) {
+                    add_outer_source(in_map.external_id);
+                }
+            }
+        }
+        // 2) Body direct passthrough from non-sliced input_layout
+        if (desc->body_program && desc->body_program->has_node(out_map.internal_id.pid)) {
+            const auto& body_out = desc->body_program->get_node(out_map.internal_id.pid);
+            const auto owner = program_helpers::resolve_buffer_owner(
+                body_out, program_helpers::view_resolution::settled_only, false, std::max(0, out_map.internal_id.idx));
+            if (owner.owner != nullptr && owner.owner->is_type<input_layout>()) {
+                for (const auto& in_map : desc->input_primitive_maps) {
+                    if (in_map.axis < 0 && in_map.internal_id.pid == owner.owner->id()) {
+                        add_outer_source(in_map.external_id);
+                    }
+                }
+            }
+        }
+    }
+    return res;
+}
 GPU_DEFINE_PRIMITIVE_TYPE_ID(loop)
 
 std::map<size_t, memory::ptr> loop_node::get_memory_deps() const {

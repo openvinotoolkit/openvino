@@ -717,4 +717,911 @@ alias_analysis alias_analysis::build(const program& p, const decision_source& sr
     return res;
 }
 
+// ==============================================================================================================================
+// UIA-2a: mutable_alias_graph & storage_graph
+// ==============================================================================================================================
+
+namespace {
+
+alias_kind to_alias_kind(binding_certainty cert, alias_relation rel) {
+    const bool may = (cert == binding_certainty::may_alias);
+    switch (rel) {
+    case alias_relation::view:
+        return may ? alias_kind::MAY_VIEW : alias_kind::MUST_VIEW;
+    case alias_relation::slice_write:
+        return may ? alias_kind::MAY_SUBREGION : alias_kind::MUST_SUBREGION;
+    case alias_relation::overwrite_mandatory:
+    case alias_relation::overwrite_optional:
+        return may ? alias_kind::MAY_INPLACE : alias_kind::MUST_INPLACE;
+    case alias_relation::none:
+        return alias_kind::NONE;
+    }
+    return alias_kind::NONE;
+}
+
+offset_tag to_offset_tag(offset_mode m) {
+    switch (m) {
+    case offset_mode::zero:
+        return offset_tag::ZERO;
+    case offset_mode::layout_padding:
+        return offset_tag::LAYOUT_PADDING;
+    case offset_mode::static_bytes:
+        return offset_tag::STATIC_BYTES;
+    case offset_mode::runtime_dynamic:
+        return offset_tag::RUNTIME;
+    }
+    return offset_tag::ZERO;
+}
+
+}  // namespace
+
+size_t mutable_alias_graph::tensor_index(const program_node& n, uint16_t port) const {
+    auto it = m_tensor_base.find(&n);
+    if (it == m_tensor_base.end() || port >= it->second.second) {
+        return std::numeric_limits<size_t>::max();
+    }
+    return it->second.first + port;
+}
+
+const std::vector<size_t>& mutable_alias_graph::edges_from(const program_node& member, uint16_t port) const {
+    static const std::vector<size_t> empty;
+    const size_t t = tensor_index(member, port);
+    return t == std::numeric_limits<size_t>::max() ? empty : m_edges_from[t];
+}
+
+const std::vector<size_t>& mutable_alias_graph::edges_into(const program_node& provider, uint16_t port) const {
+    static const std::vector<size_t> empty;
+    const size_t t = tensor_index(provider, port);
+    return t == std::numeric_limits<size_t>::max() ? empty : m_edges_into[t];
+}
+
+bool mutable_alias_graph::tensor_is_opaque(const program_node& n, uint16_t port) const {
+    const size_t t = tensor_index(n, port);
+    return t != std::numeric_limits<size_t>::max() && m_opaque[t] != 0;
+}
+
+bool mutable_alias_graph::is_state_zero_copy_active(const program_node& rv_node, uint16_t port) const {
+    const size_t t = tensor_index(rv_node, port);
+    return t != std::numeric_limits<size_t>::max() && m_state_zero_copy[t] != 0;
+}
+
+const persistent_binding* mutable_alias_graph::binding_written_by(const program_node& writer) const {
+    for (const auto& b : m_bindings) {
+        for (const auto& w : b.writers) {
+            if (w.writer == &writer) {
+                return &b;
+            }
+        }
+    }
+    return nullptr;
+}
+
+const std::vector<input_write_effect>& mutable_alias_graph::write_effects_of(const program_node& n) const {
+    static const std::vector<input_write_effect> empty;
+    auto it = m_write_effects.find(&n);
+    return it == m_write_effects.end() ? empty : it->second;
+}
+
+const std::vector<borrow_source_ref>& mutable_alias_graph::borrow_sources_of(const program_node& n, uint16_t out_port) const {
+    static const std::vector<borrow_source_ref> empty;
+    const size_t t = tensor_index(n, out_port);
+    return t == std::numeric_limits<size_t>::max() ? empty : m_borrow_sources[t];
+}
+
+bool mutable_alias_graph::has_borrow_sources(const program_node& n, uint16_t out_port) const {
+    const size_t t = tensor_index(n, out_port);
+    return t != std::numeric_limits<size_t>::max() && (!m_borrow_sources[t].empty() || m_borrowed_by_ctrl_flow[t] != 0);
+}
+
+bool mutable_alias_graph::has_downstream_borrow_consumer(const program_node& n, uint16_t out_port) const {
+    const size_t t = tensor_index(n, out_port);
+    return t != std::numeric_limits<size_t>::max() && m_borrowed_by_ctrl_flow[t] != 0;
+}
+
+void mutable_alias_graph::for_each_tensor_user(const program_node& n,
+                                               uint16_t port,
+                                               const std::function<void(const program_node&, size_t)>& fn) const {
+    std::unordered_set<const program_node*> visited;
+    for (const auto* u : n.get_users()) {
+        if (m_tensor_base.find(u) == m_tensor_base.end() || !visited.insert(u).second) {
+            continue;
+        }
+        const auto& deps = u->get_dependencies();
+        for (size_t d = 0; d < deps.size(); ++d) {
+            if (deps[d].first == &n && std::max(0, deps[d].second) == static_cast<int32_t>(port)) {
+                fn(*u, d);
+            }
+        }
+    }
+}
+
+bool mutable_alias_graph::part_of_graph(const program_node& n, uint16_t port) const {
+    return tensor_index(n, port) != std::numeric_limits<size_t>::max();
+}
+
+size_t mutable_alias_graph::po_rank(const program_node& n) const {
+    auto it = m_po_rank.find(&n);
+    return it == m_po_rank.end() ? std::numeric_limits<size_t>::max() : it->second;
+}
+
+size_t mutable_alias_graph::port_count_of(const program_node& n) const {
+    auto it = m_tensor_base.find(&n);
+    return it == m_tensor_base.end() ? 0 : it->second.second;
+}
+
+void mutable_alias_graph::remove_edge(const program_node& member, uint16_t port, int32_t dep_index) {
+    const size_t t = tensor_index(member, port);
+    if (t == std::numeric_limits<size_t>::max()) {
+        return;
+    }
+    if (dep_index < 0 && member.is_type<read_value>()) {
+        m_state_zero_copy[t] = 0;
+        return;
+    }
+    for (size_t ei : m_edges_from[t]) {
+        auto& e = m_edges[ei];
+        if (!e.active) {
+            continue;
+        }
+        if (dep_index < 0 || e.dep_index == dep_index) {
+            e.active = false;
+        }
+    }
+}
+
+void mutable_alias_graph::clear_all_overwrite_and_state_view_edges() {
+    std::fill(m_state_zero_copy.begin(), m_state_zero_copy.end(), char{0});
+    for (auto& e : m_edges) {
+        if (!e.active) {
+            continue;
+        }
+        if ((e.relation == alias_relation::overwrite_mandatory || e.relation == alias_relation::overwrite_optional) &&
+            !e.member_node->is_type<stateless_kv>()) {
+            e.active = false;
+        }
+    }
+}
+
+mutable_alias_graph mutable_alias_graph::build(const program& p) {
+    mutable_alias_graph g;
+    for (const auto* n : p.get_processing_order()) {
+        g.m_nodes.push_back(n);
+    }
+
+    std::unordered_map<uint32_t, const program_node*> node_by_uid;
+    node_by_uid.reserve(g.m_nodes.size());
+    for (size_t i = 0; i < g.m_nodes.size(); ++i) {
+        g.m_po_rank.emplace(g.m_nodes[i], i);
+        if (g.m_nodes[i]->get_unique_id() != 0) {
+            node_by_uid.emplace(static_cast<uint32_t>(g.m_nodes[i]->get_unique_id()), g.m_nodes[i]);
+        }
+    }
+
+    std::vector<size_t> nports(g.m_nodes.size(), 1);
+    for (size_t i = 0; i < g.m_nodes.size(); ++i) {
+        nports[i] = std::max<size_t>(nports[i], g.m_nodes[i]->get_outputs_count());
+        nports[i] = std::max<size_t>(nports[i], g.m_nodes[i]->get_port_binding_specs().size());
+    }
+    for (const auto* n : g.m_nodes) {
+        for (const auto& d : n->get_dependencies()) {
+            auto it = g.m_po_rank.find(d.first);
+            if (it != g.m_po_rank.end()) {
+                nports[it->second] = std::max<size_t>(nports[it->second], static_cast<size_t>(std::max(0, d.second)) + 1);
+            }
+        }
+    }
+
+    std::vector<size_t> base(g.m_nodes.size() + 1, 0);
+    for (size_t i = 0; i < g.m_nodes.size(); ++i) {
+        base[i + 1] = base[i] + nports[i];
+        g.m_tensor_base.emplace(g.m_nodes[i], std::make_pair(base[i], nports[i]));
+    }
+    const size_t tensor_count = base.back();
+    auto tensor_of = [&](size_t ni, size_t port) {
+        return base[ni] + port;
+    };
+
+    g.m_edges_from.resize(tensor_count);
+    g.m_edges_into.resize(tensor_count);
+    g.m_opaque.assign(tensor_count, 0);
+    g.m_state_zero_copy.assign(tensor_count, 0);
+    g.m_borrow_sources.resize(tensor_count);
+    g.m_borrowed_by_ctrl_flow.assign(tensor_count, 0);
+
+    auto find_binding = [&](const storage_key& key) -> persistent_binding& {
+        for (auto& b : g.m_bindings) {
+            if (b.key == key) {
+                return b;
+            }
+        }
+        g.m_bindings.push_back(persistent_binding{});
+        g.m_bindings.back().key = key;
+        return g.m_bindings.back();
+    };
+    auto variable_key = [](const std::string& id) {
+        storage_key k;
+        k.k = storage_key::kind::variable;
+        k.variable_id = id;
+        return k;
+    };
+
+    for (size_t i = 0; i < g.m_nodes.size(); ++i) {
+        const program_node& n = *g.m_nodes[i];
+
+        if (n.is_type<read_value>()) {
+            find_binding(variable_key(n.as<read_value>().get_primitive()->variable_id)).aliases.emplace_back(&n, uint16_t{0});
+            const auto& rv_spec = n.get_port_binding(0);
+            if (!rv_spec.is_own_storage() || n.can_be_optimized()) {
+                g.m_state_zero_copy[tensor_of(i, 0)] = 1;
+            }
+        } else if (n.is_type<assign>()) {
+            find_binding(variable_key(n.as<assign>().get_primitive()->variable_id))
+                .writers.push_back({&n, uint16_t{0}, persistent_writer_kind::assign_copy});
+        }
+
+        if (!n.get_dependencies().empty() && (n.is_type<stateless_kv>() || n.is_type<kv_cache>())) {
+            const auto dep = n.get_dependency_with_port(0);
+            bool target_ok = true;
+            if (n.is_type<kv_cache>()) {
+                const auto* owner = program_helpers::resolve_buffer_owner(*dep.first, program_helpers::view_resolution::settled_only).owner;
+                target_ok = owner->is_type<read_value>() &&
+                            owner->as<read_value>().get_primitive()->variable_id == n.as<kv_cache>().get_primitive()->variable_info.variable_id;
+            }
+            if (!target_ok) {
+                for (size_t k = 0; k < nports[i]; ++k) {
+                    g.m_opaque[tensor_of(i, k)] = 1;
+                }
+            } else if (n.is_type<kv_cache>()) {
+                find_binding(variable_key(n.as<kv_cache>().get_primitive()->variable_info.variable_id))
+                    .writers.push_back({&n, uint16_t{0}, persistent_writer_kind::kv_cache_inplace});
+            } else {
+                storage_key key;
+                key.k = storage_key::kind::external_node;
+                key.node = program_helpers::resolve_buffer_owner(*dep.first, program_helpers::view_resolution::settled_only).owner;
+                find_binding(key).writers.push_back({&n, uint16_t{0}, persistent_writer_kind::stateless_kv_past});
+            }
+        }
+        if (n.is_type<kv_cache>()) {
+            const auto* kvp = n.as<kv_cache>().get_primitive().get();
+            auto& b = find_binding(variable_key(kvp->variable_info.variable_id));
+            if (kvp->indirect && nports[i] > 1) {
+                b.writers.push_back({&n, uint16_t{1}, persistent_writer_kind::kv_cache_state_port});
+                g.m_opaque[tensor_of(i, 1)] = 1;
+            }
+            if (kvp->compressed) {
+                for (size_t k = 0; k < nports[i]; ++k) {
+                    g.m_opaque[tensor_of(i, k)] = 1;
+                }
+                for (size_t k = 2; k < nports[i]; ++k) {
+                    b.writers.push_back({&n, checked_port(static_cast<int64_t>(k)), persistent_writer_kind::kv_cache_state_port});
+                }
+            }
+        }
+
+        if (n.type()) {
+            auto effects = n.type()->get_input_write_effects(n);
+            if (!effects.empty()) {
+                g.m_write_effects.emplace(&n, std::move(effects));
+            }
+        }
+
+        for (size_t k = 0; k < nports[i]; ++k) {
+            if (n.type()) {
+                auto bsrcs = n.type()->get_port_borrow_sources(n, static_cast<uint16_t>(k));
+                if (!bsrcs.empty()) {
+                    auto& dst = g.m_borrow_sources[tensor_of(i, k)];
+                    for (const auto& bs : bsrcs) {
+                        if (bs.dep_idx >= 0 && static_cast<size_t>(bs.dep_idx) < n.get_dependencies().size()) {
+                            const auto dep = n.get_dependency_with_port(static_cast<size_t>(bs.dep_idx));
+                            if (g.m_po_rank.count(dep.first) != 0 && std::find(dst.begin(), dst.end(), bs) == dst.end()) {
+                                dst.push_back(bs);
+                            }
+                        }
+                    }
+                }
+            }
+
+            const auto& spec = n.get_port_binding(k);
+            if (spec.is_own_storage() || spec.relation == alias_relation::none) {
+                continue;
+            }
+
+            const program_node* prov_node = nullptr;
+            uint16_t prov_port = 0;
+            int32_t dep_idx = -1;
+            switch (spec.anchor) {
+            case provider_anchor::none:
+                break;
+            case provider_anchor::input_dep:
+                if (spec.edge_idx >= 0 && static_cast<size_t>(spec.edge_idx) < n.get_dependencies().size()) {
+                    const auto dep = n.get_dependency_with_port(static_cast<size_t>(spec.edge_idx));
+                    prov_node = dep.first;
+                    prov_port = static_cast<uint16_t>(std::max(0, dep.second));
+                    dep_idx = spec.edge_idx;
+                }
+                break;
+            case provider_anchor::downstream_holder:
+                if (spec.transient_holder != nullptr) {
+                    prov_node = spec.transient_holder;
+                } else if (spec.holder_uid != 0) {
+                    auto hit = node_by_uid.find(spec.holder_uid);
+                    if (hit != node_by_uid.end()) {
+                        prov_node = hit->second;
+                    }
+                }
+                prov_port = spec.provider_port;
+                dep_idx = -1;
+                break;
+            case provider_anchor::self_output:
+                prov_node = &n;
+                prov_port = spec.provider_port;
+                dep_idx = -1;
+                break;
+            }
+
+            if (prov_node == nullptr) {
+                continue;
+            }
+            const size_t member_t = tensor_of(i, k);
+            const size_t prov_t = g.tensor_index(*prov_node, prov_port);
+            if (prov_t == std::numeric_limits<size_t>::max() || prov_t == member_t) {
+                continue;
+            }
+            // kv_cache whose dep(0) did not resolve to same-variable read_value is marked opaque above and gets no edge.
+            if (n.is_type<kv_cache>() && g.m_opaque[member_t] != 0) {
+                continue;
+            }
+
+            edge_origin origin = edge_origin::view;
+            if (spec.anchor == provider_anchor::downstream_holder) {
+                origin = edge_origin::concat_slot;
+            } else if (n.is_type<kv_cache>()) {
+                origin = edge_origin::kv_cache;
+            } else if (n.is_type<stateless_kv>() && k == 0) {
+                origin = edge_origin::stateless_kv;
+            } else if (n.is_type<lora>()) {
+                origin = edge_origin::lora;
+            } else if (spec.relation == alias_relation::overwrite_mandatory) {
+                origin = edge_origin::onednn_sum;
+            } else if (spec.relation == alias_relation::overwrite_optional && n.get_preferred_impl_type() == impl_types::onednn) {
+                origin = edge_origin::onednn_mul;
+            }
+
+            mutable_alias_edge e;
+            e.member_node = &n;
+            e.member_port = static_cast<uint16_t>(k);
+            e.provider_node = prov_node;
+            e.provider_port = prov_port;
+            e.certainty = spec.certainty;
+            e.relation = spec.relation;
+            e.off_mode = spec.off_mode;
+            e.anchor = spec.anchor;
+            e.dep_index = dep_idx;
+            e.static_byte_offset = spec.static_byte_offset;
+            e.origin = origin;
+            e.active = true;
+
+            const size_t ei = g.m_edges.size();
+            g.m_edges.push_back(e);
+            g.m_edges_from[member_t].push_back(ei);
+            g.m_edges_into[prov_t].push_back(ei);
+        }
+    }
+
+    // Mark C_cf tensors (control-flow outputs with borrow_sources and their forward view closure).
+    std::vector<size_t> cf_queue;
+    for (size_t t = 0; t < tensor_count; ++t) {
+        if (!g.m_borrow_sources[t].empty()) {
+            g.m_borrowed_by_ctrl_flow[t] = 1;
+            cf_queue.push_back(t);
+        }
+    }
+    for (size_t qi = 0; qi < cf_queue.size(); ++qi) {
+        const size_t cur = cf_queue[qi];
+        for (size_t ei : g.m_edges_into[cur]) {
+            const auto& e = g.m_edges[ei];
+            if (!e.active) {
+                continue;
+            }
+            const size_t mt = g.tensor_index(*e.member_node, e.member_port);
+            if (mt != std::numeric_limits<size_t>::max() && g.m_borrowed_by_ctrl_flow[mt] == 0) {
+                g.m_borrowed_by_ctrl_flow[mt] = 1;
+                cf_queue.push_back(mt);
+            }
+        }
+    }
+
+    return g;
+}
+
+size_t storage_graph::tensor_index(const program_node& n, uint16_t port) const {
+    auto it = m_tensor_base.find(&n);
+    if (it == m_tensor_base.end() || port >= it->second.second) {
+        return std::numeric_limits<size_t>::max();
+    }
+    return it->second.first + port;
+}
+
+const storage_class* storage_graph::class_of(const program_node& n, int32_t port) const {
+    OPENVINO_ASSERT(port >= 0, "[GPU] storage_graph::class_of: negative port ", port);
+    auto it = m_class_of_node.find(&n);
+    if (it == m_class_of_node.end() || static_cast<size_t>(port) >= it->second.size()) {
+        return nullptr;
+    }
+    const size_t idx = it->second[static_cast<size_t>(port)];
+    return idx == std::numeric_limits<size_t>::max() ? nullptr : &m_classes[idx];
+}
+
+const storage_class* storage_graph::class_of(tensor_key key) const {
+    auto it = m_class_of_key.find(key);
+    return it == m_class_of_key.end() ? nullptr : &m_classes[it->second];
+}
+
+const std::vector<size_t>& storage_graph::edges_into(const program_node& provider, uint16_t port) const {
+    static const std::vector<size_t> empty;
+    const size_t t = tensor_index(provider, port);
+    return t == std::numeric_limits<size_t>::max() ? empty : m_edges_into[t];
+}
+
+const std::vector<size_t>& storage_graph::edges_from(const program_node& member, uint16_t port) const {
+    static const std::vector<size_t> empty;
+    const size_t t = tensor_index(member, port);
+    return t == std::numeric_limits<size_t>::max() ? empty : m_edges_from[t];
+}
+
+void storage_graph::for_each_tensor_user(const program_node& n,
+                                         uint16_t port,
+                                         const std::function<void(const program_node&, size_t)>& fn) const {
+    std::unordered_set<const program_node*> visited;
+    for (const auto* u : n.get_users()) {
+        if (m_tensor_base.find(u) == m_tensor_base.end() || !visited.insert(u).second) {
+            continue;
+        }
+        const auto& deps = u->get_dependencies();
+        for (size_t d = 0; d < deps.size(); ++d) {
+            if (deps[d].first == &n && std::max(0, deps[d].second) == static_cast<int32_t>(port)) {
+                fn(*u, d);
+            }
+        }
+    }
+}
+
+storage_graph storage_graph::build(const program& p, const mutable_alias_graph& g, const exec_axis& axis) {
+    storage_graph sg;
+    sg.m_axis = axis;
+    const auto& nodes = g.nodes();
+
+    std::vector<size_t> nports(nodes.size(), 1);
+    std::vector<size_t> base(nodes.size() + 1, 0);
+    for (size_t i = 0; i < nodes.size(); ++i) {
+        nports[i] = std::max<size_t>(1, g.port_count_of(*nodes[i]));
+        base[i + 1] = base[i] + nports[i];
+        sg.m_tensor_base.emplace(nodes[i], std::make_pair(base[i], nports[i]));
+    }
+    const size_t tensor_count = base.back();
+    std::vector<size_t> tensor_node(tensor_count);
+    for (size_t i = 0; i < nodes.size(); ++i) {
+        for (size_t k = 0; k < nports[i]; ++k) {
+            tensor_node[base[i] + k] = i;
+        }
+    }
+    sg.m_edges_from.resize(tensor_count);
+    sg.m_edges_into.resize(tensor_count);
+
+    struct sg_tensor_info {
+        alias_kind kind = alias_kind::NONE;
+        offset_tag off = offset_tag::ZERO;
+        uint32_t providers = 0;
+        int32_t first_edge = -1;
+        bool opaque = false;
+    };
+    std::vector<sg_tensor_info> info(tensor_count);
+    for (size_t i = 0; i < nodes.size(); ++i) {
+        for (size_t k = 0; k < nports[i]; ++k) {
+            info[base[i] + k].opaque = g.tensor_is_opaque(*nodes[i], static_cast<uint16_t>(k)) || nodes[i]->is_type<lora>();
+        }
+    }
+
+    dsu sets(tensor_count);
+    for (const auto& me : g.edges()) {
+        if (!me.active) {
+            continue;
+        }
+        const size_t mt = sg.tensor_index(*me.member_node, me.member_port);
+        const size_t pt = sg.tensor_index(*me.provider_node, me.provider_port);
+        if (mt == std::numeric_limits<size_t>::max() || pt == std::numeric_limits<size_t>::max() || mt == pt) {
+            continue;
+        }
+        sets.unite(mt, pt);
+
+        alias_edge ae;
+        ae.member_node = me.member_node;
+        ae.member_port = me.member_port;
+        ae.provider_node = me.provider_node;
+        ae.provider_port = me.provider_port;
+        ae.kind = to_alias_kind(me.certainty, me.relation);
+        ae.off = to_offset_tag(me.off_mode);
+        ae.act = (me.certainty == binding_certainty::may_alias) ? edge_activity::MAYBE : edge_activity::ALWAYS;
+        ae.dep_index = me.dep_index;
+        ae.origin = me.origin;
+
+        const size_t ei = sg.m_edges.size();
+        sg.m_edges.push_back(ae);
+        sg.m_edges_from[mt].push_back(ei);
+        sg.m_edges_into[pt].push_back(ei);
+        if (info[mt].providers++ == 0) {
+            info[mt].kind = ae.kind;
+            info[mt].off = ae.off;
+            info[mt].first_edge = static_cast<int32_t>(ei);
+        }
+    }
+
+#ifndef NDEBUG
+    for (size_t t = 0; t < tensor_count; ++t) {
+        OPENVINO_ASSERT(sg.m_edges_from[t].size() <= 1,
+                        "[GPU] storage_graph I-U1 violation: tensor (",
+                        nodes[tensor_node[t]]->id(),
+                        ", port ",
+                        t - base[tensor_node[t]],
+                        ") has ",
+                        sg.m_edges_from[t].size(),
+                        " active provider edges");
+    }
+#endif
+
+    std::vector<size_t> rep_to_class(tensor_count, std::numeric_limits<size_t>::max());
+    std::vector<std::vector<size_t>> class_tensors;
+    for (size_t t = 0; t < tensor_count; ++t) {
+        const size_t rep = sets.find(t);
+        if (rep_to_class[rep] == std::numeric_limits<size_t>::max()) {
+            rep_to_class[rep] = class_tensors.size();
+            class_tensors.emplace_back();
+        }
+        class_tensors[rep_to_class[rep]].push_back(t);
+    }
+
+    uint32_t program_fallback = 0;
+    if (p.get_config().get_queue_type() != QueueTypes::in_order) {
+        program_fallback |= fb_oooq;
+    }
+    if (p.is_internal_program()) {
+        program_fallback |= fb_internal_net;
+    }
+    if (p.is_body_program()) {
+        program_fallback |= fb_body_ctrl_flow;
+    }
+
+    std::vector<int8_t> cpu_cache(nodes.size(), -1);
+    auto node_cpu = [&](size_t ni) {
+        if (cpu_cache[ni] < 0) {
+            cpu_cache[ni] = cpu_state(*nodes[ni]);
+        }
+        return cpu_cache[ni];
+    };
+    auto cpu_bits = [](int8_t s) -> uint32_t {
+        return s == cpu_sure ? fb_cpu_impl : s == cpu_maybe ? fb_maybe_cpu : 0u;
+    };
+    auto tensor_bytes = [&](size_t t, bool& known) -> size_t {
+        const program_node& n = *nodes[tensor_node[t]];
+        const size_t port = t - base[tensor_node[t]];
+        if (!n.is_all_valid_output_layouts()) {
+            known = false;
+            return 0;
+        }
+        const auto& layouts = n.get_output_layouts();
+        if (port >= layouts.size() || layouts[port].is_dynamic() || layouts[port].data_padding.is_dynamic() || layouts[port].format == format::any) {
+            known = false;
+            return 0;
+        }
+        return layouts[port].bytes_count();
+    };
+
+    sg.m_classes.reserve(class_tensors.size());
+    for (const auto& tensors : class_tensors) {
+        storage_class cls;
+        cls.fallback = program_fallback;
+
+        std::unordered_set<size_t> member_tensors(tensors.begin(), tensors.end());
+        std::vector<size_t> allocators;
+        for (size_t t : tensors) {
+            if (info[t].providers == 0) {
+                allocators.push_back(t);
+            }
+        }
+        size_t root_t = tensors.front();
+        if (allocators.size() == 1) {
+            root_t = allocators.front();
+        } else {
+            cls.fallback |= fb_role_conflict;
+            cls.role_conflict_causes |= rc_allocators_not_one;
+            if (!allocators.empty()) {
+                root_t = allocators.front();
+            }
+        }
+
+        bool root_known = true;
+        const size_t root_bytes = tensor_bytes(root_t, root_known);
+        size_t max_must_bytes = 0;
+        bool must_sizes_known = root_known;
+
+        for (size_t t : tensors) {
+            const size_t ni = tensor_node[t];
+            const program_node& n = *nodes[ni];
+            const uint16_t port = checked_port(static_cast<int64_t>(t - base[ni]));
+
+            alias_member m;
+            m.id = tensor_id{to_uid32(n), tensor_space::OUTPUT, port};
+            m.node = &n;
+            if (info[t].providers == 0) {
+                m.kind = alias_kind::NONE;
+                m.role = alias_role::allocator;
+            } else {
+                m.kind = info[t].kind;
+                m.off = info[t].off;
+                m.role = is_may(m.kind) ? alias_role::may_allocate_member : alias_role::zero_alloc_member;
+            }
+            m.first_edge = info[t].first_edge;
+            m.edge_count = static_cast<uint8_t>(std::min<size_t>(sg.m_edges_from[t].size(), 255));
+            if (info[t].first_edge >= 0) {
+                m.provider_node = sg.m_edges[static_cast<size_t>(info[t].first_edge)].provider_node;
+                m.provider_port = sg.m_edges[static_cast<size_t>(info[t].first_edge)].provider_port;
+            }
+            m.opaque = info[t].opaque;
+            cls.members.push_back(m);
+
+            if (t == root_t) {
+                cls.root = tensor_key::make(to_uid32(n), tensor_space::output, port);
+                cls.root_node = &n;
+                cls.root_port = port;
+            }
+
+            cls.fallback |= cpu_bits(node_cpu(ni));
+            if (n.is_in_shape_of_subgraph()) {
+                cls.fallback |= fb_shape_of;
+            }
+            if (info[t].opaque) {
+                cls.fallback |= fb_role_conflict;
+                cls.role_conflict_causes |= rc_opaque;
+            }
+            if (is_persistent_type(n)) {
+                cls.domain |= dm_persistent;
+            }
+            if (port == 0 && program_helpers::is_or_becomes_output(n)) {
+                cls.domain |= dm_user_output;
+            }
+
+            if (m.role != alias_role::may_allocate_member) {
+                bool known = true;
+                const size_t bytes = tensor_bytes(t, known);
+                if (!known) {
+                    must_sizes_known = false;
+                } else {
+                    max_must_bytes = std::max(max_must_bytes, bytes);
+                }
+            }
+        }
+
+        if (must_sizes_known && max_must_bytes > root_bytes) {
+            cls.fallback |= fb_role_conflict;
+            cls.role_conflict_causes |= rc_member_exceeds_root;
+        }
+        if (cls.root_node != nullptr && program_helpers::is_external_buffer_root(*cls.root_node) && !is_persistent_type(*cls.root_node)) {
+            cls.domain |= dm_external_root;
+        }
+
+        // Direct readers: skip pure metadata shape_of; retain shape_of_subgraph_root & CPU/ctrl-flow readers.
+        std::unordered_set<const program_node*> seen_readers;
+        for (size_t t : tensors) {
+            const size_t ni = tensor_node[t];
+            const program_node& n = *nodes[ni];
+            const uint16_t port = static_cast<uint16_t>(t - base[ni]);
+            sg.for_each_tensor_user(n, port, [&](const program_node& u, size_t d) {
+                if (u.is_type<shape_of>()) {
+                    return;  // Pure host shape metadata reader: never pollutes V_inelig or readers
+                }
+                // Skip if u's only usage on this dep is an active intra-class alias edge from u to (n, port).
+                bool is_intra_class_alias = false;
+                const size_t up_cnt = sg.m_tensor_base.at(&u).second;
+                for (size_t up = 0; up < up_cnt; ++up) {
+                    const size_t ut = sg.tensor_index(u, static_cast<uint16_t>(up));
+                    if (member_tensors.count(ut) == 0) {
+                        continue;
+                    }
+                    for (size_t ei : sg.m_edges_from[ut]) {
+                        const auto& ae = sg.m_edges[ei];
+                        if (ae.provider_node == &n && ae.provider_port == port && ae.dep_index == static_cast<int32_t>(d)) {
+                            is_intra_class_alias = true;
+                            break;
+                        }
+                    }
+                    if (is_intra_class_alias) {
+                        break;
+                    }
+                }
+                if (is_intra_class_alias) {
+                    return;
+                }
+                const size_t ui = g.po_rank(u);
+                if (u.is_in_shape_of_subgraph()) {
+                    cls.fallback |= fb_shape_of;
+                }
+                cls.fallback |= cpu_bits(node_cpu(ui));
+                if (seen_readers.insert(&u).second) {
+                    cls.readers.push_back(&u);
+                }
+            });
+        }
+
+        const size_t class_idx = sg.m_classes.size();
+        for (const auto& m : cls.members) {
+            const tensor_key tk = tensor_key::make(m.id.uid, m.id.space, m.id.index);
+            sg.m_class_of_key.emplace(tk, class_idx);
+            auto& per_port = sg.m_class_of_node[m.node];
+            if (per_port.size() <= m.id.index) {
+                per_port.resize(static_cast<size_t>(m.id.index) + 1, std::numeric_limits<size_t>::max());
+            }
+            per_port[m.id.index] = class_idx;
+        }
+        sg.m_classes.push_back(std::move(cls));
+    }
+
+    // Register input_write_effects into target classes' effect_writers & lock EXTERNAL/STATE domains.
+    for (const auto* w : nodes) {
+        for (const auto& eff : g.write_effects_of(*w)) {
+            if (eff.kind == write_effect_kind::persistent_var_write) {
+                if (const auto* b = g.binding_written_by(*w)) {
+                    for (const auto& al : b->aliases) {
+                        if (!g.is_state_zero_copy_active(*al.first, al.second)) {
+                            continue;
+                        }
+                        auto it = sg.m_class_of_node.find(al.first);
+                        if (it != sg.m_class_of_node.end() && al.second < it->second.size()) {
+                            auto& target_cls = sg.m_classes[it->second[al.second]];
+                            target_cls.domain |= dm_persistent;
+                            if (std::find(target_cls.effect_writers.begin(), target_cls.effect_writers.end(), w) ==
+                                target_cls.effect_writers.end()) {
+                                target_cls.effect_writers.push_back(w);
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            if (eff.dep_index >= w->get_dependencies().size()) {
+                continue;
+            }
+            const auto dep = w->get_dependency_with_port(eff.dep_index);
+            auto it = sg.m_class_of_node.find(dep.first);
+            const size_t dp = static_cast<size_t>(std::max(0, dep.second));
+            if (it == sg.m_class_of_node.end() || dp >= it->second.size()) {
+                continue;
+            }
+            auto& target_cls = sg.m_classes[it->second[dp]];
+            if (std::find(target_cls.effect_writers.begin(), target_cls.effect_writers.end(), w) == target_cls.effect_writers.end()) {
+                target_cls.effect_writers.push_back(w);
+            }
+            if (eff.kind == write_effect_kind::paged_cache_update || eff.kind == write_effect_kind::aux_mutable_data_out) {
+                target_cls.domain |= dm_external_root;
+            }
+        }
+    }
+
+    // Reverse-PO unidirectional borrow_sources propagation (sink -> source):
+    // Propagates C_cf.readers (and non-cf view members of C_cf) plus dm_user_output into each candidate source class,
+    // WITHOUT propagating dm_external_root and WITHOUT symmetric StorageUF union.
+    for (size_t ri = nodes.size(); ri-- > 0;) {
+        const program_node& cf = *nodes[ri];
+        for (size_t out_p = 0; out_p < nports[ri]; ++out_p) {
+            const auto& bsrcs = g.borrow_sources_of(cf, static_cast<uint16_t>(out_p));
+            if (bsrcs.empty()) {
+                continue;
+            }
+            const size_t cf_cls_idx = sg.m_class_of_node[&cf][out_p];
+            const auto cf_readers = sg.m_classes[cf_cls_idx].readers;
+            const auto cf_members = sg.m_classes[cf_cls_idx].members;
+            const bool cf_is_output = (sg.m_classes[cf_cls_idx].domain & dm_user_output) != 0;
+
+            for (const auto& bs : bsrcs) {
+                if (bs.dep_idx < 0 || static_cast<size_t>(bs.dep_idx) >= cf.get_dependencies().size()) {
+                    continue;
+                }
+                const auto dep = cf.get_dependency_with_port(static_cast<size_t>(bs.dep_idx));
+                auto sit = sg.m_class_of_node.find(dep.first);
+                if (sit == sg.m_class_of_node.end() || bs.dep_port >= sit->second.size()) {
+                    continue;
+                }
+                const size_t src_cls_idx = sit->second[bs.dep_port];
+                if (src_cls_idx == cf_cls_idx) {
+                    continue;
+                }
+                auto& src_cls = sg.m_classes[src_cls_idx];
+                // Source class has a Condition/Loop reader (CPU impl) -> rigorously in V_inelig (P0-7).
+                src_cls.fallback |= fb_cpu_impl;
+                if (cf_is_output) {
+                    src_cls.domain |= dm_user_output;
+                }
+                auto append_reader = [&](const program_node* rd) {
+                    if (rd == nullptr || rd == &cf || rd->is_type<shape_of>()) {
+                        return;
+                    }
+                    if (std::find(src_cls.readers.begin(), src_cls.readers.end(), rd) == src_cls.readers.end()) {
+                        src_cls.readers.push_back(rd);
+                        const size_t rdi = g.po_rank(*rd);
+                        if (rdi < nodes.size()) {
+                            src_cls.fallback |= cpu_bits(node_cpu(rdi));
+                        }
+                        if (rd->is_in_shape_of_subgraph()) {
+                            src_cls.fallback |= fb_shape_of;
+                        }
+                    }
+                };
+                for (const auto* rd : cf_readers) {
+                    append_reader(rd);
+                }
+                for (const auto& cm : cf_members) {
+                    if (cm.node != &cf) {
+                        append_reader(cm.node);
+                    }
+                }
+            }
+        }
+    }
+
+    // Finalize deterministic ordering & class_iv for every storage_class.
+    for (auto& cls : sg.m_classes) {
+        std::sort(cls.readers.begin(), cls.readers.end(), [&](const program_node* a, const program_node* b) {
+            return g.po_rank(*a) < g.po_rank(*b);
+        });
+        std::sort(cls.effect_writers.begin(), cls.effect_writers.end(), [&](const program_node* a, const program_node* b) {
+            return g.po_rank(*a) < g.po_rank(*b);
+        });
+
+        if (axis.valid()) {
+            bool known = true;
+            bool any_pos = false;
+            bool inf = (cls.domain & dm_user_output) != 0;
+            uint32_t lo = std::numeric_limits<uint32_t>::max();
+            uint32_t hi = 0;
+            auto touch = [&](const program_node* n, bool is_member) {
+                const auto pos = axis.position(*n);
+                if (!pos) {
+                    if (is_member && (n->is_type<data>() || n->is_constant())) {
+                        return;
+                    }
+                    known = false;
+                    return;
+                }
+                any_pos = true;
+                if (is_member) {
+                    lo = std::min(lo, *pos);
+                    if (n->is_output()) {
+                        inf = true;
+                    }
+                }
+                hi = std::max(hi, *pos);
+            };
+            for (const auto& m : cls.members) {
+                touch(m.node, true);
+            }
+            for (const auto* rd : cls.readers) {
+                touch(rd, false);
+            }
+            for (const auto* ew : cls.effect_writers) {
+                touch(ew, false);
+            }
+            if (any_pos && known) {
+                if (lo == std::numeric_limits<uint32_t>::max()) {
+                    lo = hi;
+                }
+                cls.class_iv.birth = lo;
+                cls.class_iv.death = hi;
+                cls.class_iv.death_inf = inf;
+                cls.class_iv.valid = true;
+            }
+        }
+    }
+
+    return sg;
+}
+
 }  // namespace cldnn

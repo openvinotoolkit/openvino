@@ -3,13 +3,67 @@
 //
 
 #include "condition_inst.h"
+#include "input_layout_inst.h"
+#include "program_helpers.h"
 #include "program_node.h"
 #include "intel_gpu/runtime/error_handler.hpp"
 #include "json_object.h"
 #include "primitive_type_base.h"
+#include <algorithm>
 #include <string>
 
 namespace cldnn {
+template <>
+std::vector<borrow_source_ref> primitive_type_base<condition>::get_port_borrow_sources(const program_node& node, uint16_t out_port) const {
+    std::vector<borrow_source_ref> res;
+    const auto& cnode = node.as<condition>();
+    const auto& deps = node.get_dependencies();
+    auto collect_branch = [&](const condition::branch& b) {
+        auto out_it = b.output_map.find(static_cast<size_t>(out_port));
+        if (out_it == b.output_map.end()) {
+            return;
+        }
+        const primitive_id& inner_out_id = out_it->second;
+        primitive_id passthrough_inner_in_id;
+        if (b.inner_program && b.inner_program->has_node(inner_out_id)) {
+            const auto& inner_out = b.inner_program->get_node(inner_out_id);
+            if (b.inner_program->can_be_optimized()) {
+                if (!inner_out.is_type<data>() && !inner_out.get_dependencies().empty()) {
+                    const auto& input_internal_node = inner_out.get_dependency(0);
+                    if (!input_internal_node.is_type<data>()) {
+                        passthrough_inner_in_id = input_internal_node.id();
+                    }
+                }
+            } else {
+                const auto owner = program_helpers::resolve_buffer_owner(inner_out, program_helpers::view_resolution::settled_only);
+                if (owner.owner != nullptr && owner.owner->is_type<input_layout>()) {
+                    passthrough_inner_in_id = owner.owner->id();
+                }
+            }
+        } else if (b.inner_program && b.inner_program->can_be_optimized()) {
+            passthrough_inner_in_id = inner_out_id;
+        }
+        if (passthrough_inner_in_id.empty()) {
+            return;
+        }
+        for (const auto& [outer_id, inner_id] : b.input_map) {
+            if (inner_id != passthrough_inner_in_id) {
+                continue;
+            }
+            for (size_t d = 0; d < deps.size(); ++d) {
+                if (deps[d].first != nullptr && deps[d].first->id() == outer_id) {
+                    borrow_source_ref ref{static_cast<int32_t>(d), static_cast<uint16_t>(std::max(0, deps[d].second))};
+                    if (std::find(res.begin(), res.end(), ref) == res.end()) {
+                        res.push_back(ref);
+                    }
+                }
+            }
+        }
+    };
+    collect_branch(cnode.get_branch_true());
+    collect_branch(cnode.get_branch_false());
+    return res;
+}
 GPU_DEFINE_PRIMITIVE_TYPE_ID(condition)
 
 const size_t idx_branch_true    = 0;

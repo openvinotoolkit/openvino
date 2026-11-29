@@ -6,11 +6,82 @@
 #include <string>
 
 #include "intel_gpu/runtime/memory.hpp"
+#include "arg_max_min_inst.h"
+#include "experimental_detectron_roi_feature_extractor_inst.hpp"
+#include "inplace_proposal_guard.h"
 #include "json_object.h"
 #include "mutable_data_inst.h"
 #include "primitive_type_base.h"
+#include "program_helpers.h"
 
 namespace cldnn {
+template <>
+void primitive_type_base<mutable_data>::propose_inplace_bindings(program_node& node) const {
+    auto& md_node = node.as<mutable_data>();
+    const auto attached_ptr = md_node.get_attached_memory_ptr();
+
+    // 1. Shared mutable_data pair (md_r -> md_w sharing the same attached memory, network.cpp:configure_primitives_second_output):
+    //    md_r has dependency W, while md_w has no dependencies and feeds W.
+    bool is_shared_reader_md = false;
+    if (!node.get_dependencies().empty() && attached_ptr != nullptr) {
+        for (const auto* other : node.get_program().get_processing_order()) {
+            if (other == nullptr || other == &node || !other->is_type<mutable_data>()) {
+                continue;
+            }
+            if (other->as<mutable_data>().get_attached_memory_ptr() != attached_ptr) {
+                continue;
+            }
+            bool other_is_input_md = false;
+            for (const auto* u : other->get_users()) {
+                if (u == nullptr) {
+                    continue;
+                }
+                for (const auto* nu : u->get_users()) {
+                    if (nu == &node) {
+                        other_is_input_md = true;
+                        break;
+                    }
+                }
+                if (other_is_input_md) {
+                    break;
+                }
+            }
+            if (other_is_input_md) {
+                port_binding_spec spec;
+                spec.certainty = binding_certainty::must_alias;
+                spec.relation = alias_relation::view;
+                spec.off_mode = offset_mode::zero;
+                spec.anchor = provider_anchor::downstream_holder;
+                spec.holder_uid = static_cast<uint32_t>(other->get_unique_id());
+                spec.transient_holder = other;
+                spec.provider_port = 0;
+                node.set_port_binding(0, spec);
+                is_shared_reader_md = true;
+                break;
+            }
+        }
+    }
+
+    // 2. Single-user static producer -> mutable_data output fusion (primitive_inst.cpp:3366-3370):
+    if (!is_shared_reader_md && node.get_dependencies().size() == 1) {
+        const auto dep0 = node.get_dependency_with_port(0);
+        auto* prod = dep0.first;
+        if (prod != nullptr && dep0.second == 0 && !prod->is_dynamic() && !prod->is_constant() && !prod->is_input() &&
+            !prod->can_be_optimized() && prod->get_users().size() == 1 && !prod->is_type<arg_max_min>() &&
+            !prod->is_type<experimental_detectron_roi_feature_extractor>() && !program_helpers::is_external_buffer_root(*prod) &&
+            prod->get_port_binding(0).is_own_storage()) {
+            port_binding_spec pspec;
+            pspec.certainty = binding_certainty::must_alias;
+            pspec.relation = alias_relation::slice_write;
+            pspec.off_mode = offset_mode::zero;
+            pspec.anchor = provider_anchor::downstream_holder;
+            pspec.holder_uid = static_cast<uint32_t>(node.get_unique_id());
+            pspec.transient_holder = &node;
+            pspec.provider_port = 0;
+            prod->set_port_binding(0, pspec);
+        }
+    }
+}
 GPU_DEFINE_PRIMITIVE_TYPE_ID(mutable_data)
 
 namespace {

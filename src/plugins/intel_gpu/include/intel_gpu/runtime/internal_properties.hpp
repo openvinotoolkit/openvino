@@ -250,8 +250,46 @@ static constexpr Property<std::string, ov::PropertyMutability::RW> pa_mixed_rout
 static constexpr Property<bool, PropertyMutability::RW> record_replay_dynamic{"GPU_RECORD_REPLAY_DYNAMIC"};
 static constexpr Property<std::vector<std::string>, ov::PropertyMutability::RW> force_fp32_layer_types{"GPU_FORCE_FP32_LAYER_TYPES"};
 static constexpr Property<std::vector<std::string>, ov::PropertyMutability::RW> force_fp32_layer_names{"GPU_FORCE_FP32_LAYER_NAMES"};
+static constexpr Property<uint64_t, PropertyMutability::RO> inplace_analysis_exception_count{"GPU_INPLACE_ANALYSIS_EXCEPTION_COUNT"};
 }  // namespace ov::intel_gpu
 
 namespace cldnn {
 using ov::intel_gpu::QueueTypes;
+
+enum class tensor_space : uint8_t { output = 0, internal_buf = 1, OUTPUT = output, INTERNAL = internal_buf };
+
+// Port-level tensor identity: uid is 1-based on newly compiled graphs (0 is the unassigned sentinel; v3 blobs may still carry 0).
+struct tensor_key {
+    uint64_t raw = 0;
+
+    static constexpr tensor_key make(uint32_t uid, tensor_space sp, uint16_t port) noexcept {
+        return tensor_key{(static_cast<uint64_t>(uid) << 32) | (static_cast<uint64_t>(sp) << 16) | static_cast<uint64_t>(port)};
+    }
+    constexpr bool valid() const noexcept { return (raw >> 32) != 0; }
+    constexpr uint32_t uid() const noexcept { return static_cast<uint32_t>(raw >> 32); }
+    constexpr tensor_space space() const noexcept { return static_cast<tensor_space>((raw >> 16) & 0xFFFFu); }
+    constexpr uint16_t port() const noexcept { return static_cast<uint16_t>(raw & 0xFFFFu); }
+
+    friend constexpr bool operator==(tensor_key a, tensor_key b) noexcept { return a.raw == b.raw; }
+    friend constexpr bool operator!=(tensor_key a, tensor_key b) noexcept { return a.raw != b.raw; }
+    friend constexpr bool operator<(tensor_key a, tensor_key b) noexcept { return a.raw < b.raw; }
+};
+
+struct tensor_key_hasher {
+    size_t operator()(tensor_key k) const noexcept {
+        return std::hash<uint64_t>{}(k.raw);
+    }
+};
+
+struct pool_interval {
+    uint32_t birth = 0;
+    uint32_t death = 0;
+    bool death_inf = false;
+    bool valid = false;
+
+    // Only called when both intervals are valid; invalid-interval semantics are governed by the caller per mode.
+    constexpr bool overlaps(const pool_interval& o) const noexcept {
+        return (death_inf || death >= o.birth) && (o.death_inf || o.death >= birth);
+    }
+};
 }  // namespace cldnn

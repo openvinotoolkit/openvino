@@ -8,6 +8,7 @@
 #include <utility>
 #include <vector>
 
+#include "inplace_proposal_guard.h"
 #include "json_object.h"
 #include "primitive_type_base.h"
 #include "selective_ssm_inst.h"
@@ -15,6 +16,12 @@
 #include "to_string_utils.h"
 
 namespace cldnn {
+template <>
+void primitive_type_base<selective_ssm>::propose_inplace_bindings(program_node& node) const {
+    if (node.get_outputs_count() >= 2 && node.get_dependencies().size() > 5) {
+        inplace_proposal_guard::propose_view(node, 1, 5, binding_certainty::may_alias, offset_mode::zero, 0, exec_mode::run_kernel);
+    }
+}
 GPU_DEFINE_PRIMITIVE_TYPE_ID(selective_ssm)
 
 layout selective_ssm_inst::calc_output_layout(const selective_ssm_node& node, const kernel_impl_params& impl_param) {

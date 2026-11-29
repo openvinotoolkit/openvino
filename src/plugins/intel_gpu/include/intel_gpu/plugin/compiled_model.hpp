@@ -67,7 +67,8 @@ public:
     //     memory_dependencies stored through get_memory_dependencies(), fused-op output layouts stored as a vector, dynamic-quantize
     //     attributes of oneDNN fused primitives. The version only gates blob compatibility; it does not encode the
     //     enable_concat_holder_pool switch (the switch is not part of the cache key, see 12 doc: Step 8 must disable the model cache).
-    static constexpr uint32_t runtime_requirements_version = 3;
+    // v4: UIA-2a persists per-node _exec_mode and port_binding_specs, and deterministically rebuilds exec_axis + _storage_graph in program::load().
+    static constexpr uint32_t runtime_requirements_version = 4;
 
     // Magic marker that prefixes the compatibility-descriptor block in the exported blob, letting
     // the importer reject blobs that lack it (e.g. produced by an OpenVINO build predating this

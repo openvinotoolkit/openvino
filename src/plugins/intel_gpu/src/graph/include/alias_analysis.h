@@ -23,12 +23,13 @@
 #include <utility>
 #include <vector>
 
+#include "exec_axis.h"
+#include "inplace_contract.h"
+
 namespace cldnn {
 
 struct program;
 struct program_node;
-
-enum class tensor_space : uint8_t { OUTPUT, INTERNAL };
 
 // Input ports are not tensors. The uid is projected to uint32 (restriction sets are keyed by uint32).
 struct tensor_id {
@@ -63,6 +64,7 @@ enum fallback_reason : uint32_t {
     fb_war_unsafe = 1u << 8,          // reserved for Phase 1a
     fb_war_unknown = 1u << 9,         // reserved for Phase 1a
     fb_unknown_size = 1u << 10,       // reserved for the dynamic route
+    fb_needs_interval_protection = 1u << 11,  // UIA-3b/4 C11: mixed static-holder+dynamic-reader or mul class before interval pool
 };
 
 // Bit mask. Domain reasons do not make the class unusable, they only say where its allocation lives.
@@ -267,6 +269,138 @@ private:
     std::unordered_map<const program_node*, std::pair<size_t, size_t>> m_tensor_base;   // node -> (first tensor index, port count)
     std::vector<persistent_binding> m_bindings;
     std::vector<const program_node*> m_rejected_hypotheticals;
+};
+
+// ==============================================================================================================================
+// UIA-2a: Mutable in-memory alias graph (for two-pass incremental conflict resolution) and frozen unified storage_graph.
+// ==============================================================================================================================
+struct mutable_alias_edge {
+    const program_node* member_node = nullptr;
+    uint16_t member_port = 0;
+    const program_node* provider_node = nullptr;
+    uint16_t provider_port = 0;
+    binding_certainty certainty = binding_certainty::must_alias;
+    alias_relation relation = alias_relation::view;
+    offset_mode off_mode = offset_mode::zero;
+    provider_anchor anchor = provider_anchor::input_dep;
+    int32_t dep_index = -1;
+    int64_t static_byte_offset = 0;
+    edge_origin origin = edge_origin::view;
+    bool active = true;
+};
+
+class mutable_alias_graph {
+public:
+    static mutable_alias_graph build(const program& p);
+
+    const std::vector<const program_node*>& nodes() const {
+        return m_nodes;
+    }
+    const std::vector<mutable_alias_edge>& edges() const {
+        return m_edges;
+    }
+    const std::vector<size_t>& edges_from(const program_node& member, uint16_t port) const;
+    const std::vector<size_t>& edges_into(const program_node& provider, uint16_t port) const;
+    bool tensor_is_opaque(const program_node& n, uint16_t port) const;
+    bool is_state_zero_copy_active(const program_node& rv_node, uint16_t port = 0) const;
+
+    const std::vector<persistent_binding>& persistent_bindings() const {
+        return m_bindings;
+    }
+    const persistent_binding* binding_written_by(const program_node& writer) const;
+
+    const std::vector<input_write_effect>& write_effects_of(const program_node& n) const;
+    const std::vector<borrow_source_ref>& borrow_sources_of(const program_node& n, uint16_t out_port) const;
+    bool has_borrow_sources(const program_node& n, uint16_t out_port) const;
+    bool has_downstream_borrow_consumer(const program_node& n, uint16_t out_port) const;
+
+    void for_each_tensor_user(const program_node& n, uint16_t port, const std::function<void(const program_node&, size_t)>& fn) const;
+    bool part_of_graph(const program_node& n, uint16_t port = 0) const;
+    size_t po_rank(const program_node& n) const;
+    size_t port_count_of(const program_node& n) const;
+
+    void remove_edge(const program_node& member, uint16_t port, int32_t dep_index);
+    void clear_all_overwrite_and_state_view_edges();
+
+private:
+    size_t tensor_index(const program_node& n, uint16_t port) const;
+
+    std::vector<const program_node*> m_nodes;
+    std::unordered_map<const program_node*, size_t> m_po_rank;
+    std::unordered_map<const program_node*, std::pair<size_t, size_t>> m_tensor_base;
+    std::vector<mutable_alias_edge> m_edges;
+    std::vector<std::vector<size_t>> m_edges_from;
+    std::vector<std::vector<size_t>> m_edges_into;
+    std::vector<char> m_opaque;
+    std::vector<char> m_state_zero_copy;
+    std::unordered_map<const program_node*, std::vector<input_write_effect>> m_write_effects;
+    std::vector<std::vector<borrow_source_ref>> m_borrow_sources;
+    std::vector<char> m_borrowed_by_ctrl_flow;
+    std::vector<persistent_binding> m_bindings;
+};
+
+struct storage_class {
+    tensor_key root{};
+    const program_node* root_node = nullptr;
+    uint16_t root_port = 0;
+    std::vector<alias_member> members;                 // includes root; sorted by (PO rank, port)
+    std::vector<const program_node*> readers;          // skips pure metadata shape_of; retains shape_of_subgraph_root & Reverse-PO borrowed readers
+    std::vector<const program_node*> effect_writers;   // input_write_effect writers acting on this class
+    pool_interval class_iv{};                          // [min_birth, max(members, readers, effect_writers)], death_inf if OUTPUT_DOMAIN
+    uint32_t fallback = 0;
+    uint32_t domain = 0;
+    uint32_t role_conflict_causes = 0;
+
+    bool has_fallback() const noexcept {
+        return fallback != 0;
+    }
+    placement get_placement() const noexcept {
+        if (has_fallback()) {
+            return placement::LEGACY;
+        }
+        if (domain & dm_external_root) {
+            return placement::EXTERNAL;
+        }
+        if (domain & dm_persistent) {
+            return placement::STATE;
+        }
+        if (domain & dm_user_output) {
+            return placement::OUTPUT_DOMAIN;
+        }
+        return placement::POOL;
+    }
+};
+
+class storage_graph {
+public:
+    static storage_graph build(const program& p, const mutable_alias_graph& g, const exec_axis& axis);
+
+    const std::vector<storage_class>& classes() const {
+        return m_classes;
+    }
+    const storage_class* class_of(const program_node& n, int32_t port = 0) const;
+    const storage_class* class_of(tensor_key key) const;
+    const exec_axis& axis() const {
+        return m_axis;
+    }
+    const std::vector<alias_edge>& edges() const {
+        return m_edges;
+    }
+    const std::vector<size_t>& edges_into(const program_node& provider, uint16_t port) const;
+    const std::vector<size_t>& edges_from(const program_node& member, uint16_t port) const;
+    void for_each_tensor_user(const program_node& n, uint16_t port, const std::function<void(const program_node&, size_t)>& fn) const;
+
+private:
+    size_t tensor_index(const program_node& n, uint16_t port) const;
+
+    exec_axis m_axis;
+    std::vector<storage_class> m_classes;
+    std::unordered_map<tensor_key, size_t, tensor_key_hasher> m_class_of_key;
+    std::unordered_map<const program_node*, std::vector<size_t>> m_class_of_node;
+    std::unordered_map<const program_node*, std::pair<size_t, size_t>> m_tensor_base;
+    std::vector<alias_edge> m_edges;
+    std::vector<std::vector<size_t>> m_edges_from;
+    std::vector<std::vector<size_t>> m_edges_into;
 };
 
 }  // namespace cldnn

@@ -3,12 +3,47 @@
 //
 
 #include "lora_inst.h"
+#include "inplace_proposal_guard.h"
 #include "primitive_type_base.h"
 #include "program_helpers.h"
 #include "shape_of_inst.h"
 #include "json_object.h"
 
 namespace cldnn {
+template <>
+void primitive_type_base<lora>::propose_inplace_bindings(program_node& node) const {
+    if (node.is_output() || node.get_dependencies().empty()) {
+        return;
+    }
+    if (!node.has_fused_primitives()) {
+        if (!node.is_dynamic()) {
+            inplace_proposal_guard::propose_view(node, 0, 0, binding_certainty::may_alias, offset_mode::zero, 0, exec_mode::run_kernel);
+        }
+        return;
+    }
+    if (node.get_program().get_config().get_queue_type() != QueueTypes::in_order) {
+        return;
+    }
+    if (node.get_dependency_with_port(0).second != 0) {
+        return;
+    }
+    const auto* dep0 = &node.get_dependency(0);
+    size_t reads_of_dep0 = 0;
+    for (const auto& d : node.get_dependencies()) {
+        if (d.first == dep0) {
+            ++reads_of_dep0;
+        }
+    }
+    if (reads_of_dep0 != 1) {
+        return;
+    }
+    inplace_proposal_guard::propose_overwrite(node,
+                                              0,
+                                              0,
+                                              binding_certainty::may_alias,
+                                              alias_relation::overwrite_optional,
+                                              exec_mode::run_kernel);
+}
 GPU_DEFINE_PRIMITIVE_TYPE_ID(lora);
 
 namespace {
@@ -108,7 +143,16 @@ void lora_inst::update_output_memory() {
 
     bool can_alias_input = is_empty_lora && input_memory_ptr() != nullptr;
     if (can_alias_input && _node != nullptr && get_node().has_fused_primitives()) {
-        can_alias_input = can_empty_lora_with_fused_ops_alias_input0(get_node(), *_impl_params);
+        const auto& spec = get_node().get_port_binding(0);
+        if (spec.relation == alias_relation::overwrite_optional) {
+            can_alias_input = _impl_params->get_input_layout(0) == _impl_params->get_output_layout(0);
+        } else {
+            // If vetoed by resolve_all_inplace_conflicts (spec reset to own_storage), forbid in-place overwrite.
+            // Fallback to local structural check only on unoptimized hand-built test graphs that never ran propose_inplace_bindings.
+            const bool compiled_pipeline = get_node().get_program().get_inplace_conflict_report() != nullptr ||
+                                           get_node().get_program().is_loaded_from_cache();
+            can_alias_input = !compiled_pipeline && can_empty_lora_with_fused_ops_alias_input0(get_node(), *_impl_params);
+        }
     }
 
     if (!can_alias_input) {

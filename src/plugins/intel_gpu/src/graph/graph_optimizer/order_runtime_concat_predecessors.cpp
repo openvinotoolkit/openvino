@@ -6,6 +6,7 @@
 
 #include "intel_gpu/graph/program.hpp"
 #include "intel_gpu/runtime/debug_configuration.hpp"
+#include "inplace_proposal_guard.h"
 #include "pass_manager.h"
 #include "program_node.h"
 #include "runtime_concat_order.h"
@@ -36,8 +37,7 @@ void order_runtime_concat_predecessors::run(program& p) {
 
     for (auto* c : to_cancel) {
         GPU_DEBUG_LOG << "order_runtime_concat_predecessors: cancel runtime in-place concat " << c->id() << std::endl;
-        c->can_be_optimized(false);
-        c->set_runtime_skippable(false);
+        inplace_proposal_guard::revoke_concat_inplace(*c, inplace_proposal_guard::revoke_share_policy::restore_original);
     }
 
     if (p.get_config().get_queue_type() != QueueTypes::in_order) {

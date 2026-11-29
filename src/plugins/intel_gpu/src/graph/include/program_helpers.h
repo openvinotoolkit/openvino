@@ -152,6 +152,11 @@ struct program_helpers {
     // collect_path == true. path_has_output is always computed. collect_path is kept for F4/F17 diagnostics.
     // start_port: the output port of n the query is about (the port through which a consumer reaches n); the walk is port-aware.
     static buffer_owner resolve_buffer_owner(const program_node& n, view_resolution mode, bool collect_path = false, int32_t start_port = 0);
+
+    // UIA-2a default hooks invoked through primitive_type_base<PType>.
+    static void default_propose_inplace_bindings(program_node& node);
+    static void default_on_inplace_veto(program& p, program_node& node, uint16_t port, int32_t dep_idx);
+    static std::vector<input_write_effect> get_default_input_write_effects(const program_node& node);
 };
 
 // P1-C-0: the nodes basic_memory_dependencies marks non-shareable for an in-place oneDNN sum writer (single implementation, shared with the

@@ -3119,6 +3119,20 @@ TEST(strided_slice_gpu_mark_skippable, full_end_mask_is_skippable) {
     program_wrapper::apply_opt_pass<mark_runtime_skippable_nodes>(*prog);
 
     auto& ss_node = prog->get_node("strided_slice");
-    // All dims are full-slice, so it should be runtime skippable
-    ASSERT_TRUE(ss_node.is_runtime_skippable());
+    // Static full-slice strided_slice is decided at compile time as noop_skip (can_be_optimized && !runtime_skippable)
+    ASSERT_TRUE(ss_node.can_be_optimized());
+    ASSERT_FALSE(ss_node.is_runtime_skippable());
+
+    // Dynamic full-slice strided_slice remains runtime skippable (conditional_skip)
+    auto dyn_in_layout = layout{ov::PartialShape{-1, 2, 8, 4}, data_types::f32, format::bfyx};
+    cldnn::topology dyn_topology;
+    dyn_topology.add(input_layout("input", dyn_in_layout));
+    dyn_topology.add(strided_slice("strided_slice", input_info("input"),
+                                   begin_data, end_data, strides_data,
+                                   begin_mask, end_mask, {}, {}, {}, ov::Shape{}));
+    dyn_topology.add(reorder("output", input_info("strided_slice"), format::bfyx, data_types::f32));
+    auto dyn_prog = program::build_program(engine, dyn_topology, config, false, true);
+    ASSERT_NE(dyn_prog, nullptr);
+    program_wrapper::apply_opt_pass<mark_runtime_skippable_nodes>(*dyn_prog);
+    ASSERT_TRUE(dyn_prog->get_node("strided_slice").is_runtime_skippable());
 }

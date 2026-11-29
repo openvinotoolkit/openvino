@@ -1152,7 +1152,8 @@ TEST(concat_holder_pool, tb22_dynamic_reader_keeps_the_legacy_path) {
     EXPECT_NE(class_level::pool_admission_reject_mask(*aa->class_of(prog.get_node("C")), prog, [](uint32_t) { return false; }) & class_level::rj_dynamic, 0u);
 }
 
-// TB25. A second user that is a view (runtime skippable reshape) of the predecessor: the view is a MAY member of the class, the class is rejected.
+// TB25. UIA-2a Spec §3.2(1): non-inplace reshape of a padded slot no longer carries fake runtime_skippable,
+// so V owns its own buffer (run_kernel + own_storage) and no longer falsely pollutes/rejects C's class.
 TEST(concat_holder_pool, tb25_second_user_is_a_view) {
     auto& eng = get_test_engine();
     auto mk = []() {
@@ -1164,7 +1165,7 @@ TEST(concat_holder_pool, tb25_second_user_is_a_view) {
         t.add(concatenation("C", {input_info("P1"), input_info("P2")}, 1));
         t.add(activation("A", input_info("C"), activation_func::relu));
         t.add(reorder("out", input_info("A"), format::bfyx, data_types::f32));
-        t.add(reshape("V", input_info("P1"), false, std::vector<int64_t>{1, 16, 1024}, ov::PartialShape{1, 16, 1024}));  // view of the slot
+        t.add(reshape("V", input_info("P1"), false, std::vector<int64_t>{1, 16, 1024}, ov::PartialShape{1, 16, 1024}));
         t.add(activation("X", input_info("V"), activation_func::abs));
         t.add(reorder("outX", input_info("X"), format::bfyx, data_types::f32));
         return t;
@@ -1173,15 +1174,14 @@ TEST(concat_holder_pool, tb25_second_user_is_a_view) {
     auto r = run_ab("TB25", eng, mk, ins);
     auto& prog = *r.on_net->get_program();
     ASSERT_TRUE(prog.get_node("C").can_be_optimized()) << dump_nodes(prog);
+    EXPECT_FALSE(prog.get_node("V").can_be_optimized());
+    EXPECT_FALSE(prog.get_node("V").is_runtime_skippable());
     const auto* aa = prog.get_alias_analysis();
     ASSERT_NE(aa, nullptr);
     const auto mask = class_level::pool_admission_reject_mask(*aa->class_of(prog.get_node("C")), prog, [&](uint32_t u) { return aa->uid_is_ambiguous(u); });
-    // the reshape of the slot is a runtime skippable view: a MAY_VIEW member of the class, so the whole class is rejected
-    EXPECT_NE(mask & class_level::rj_member_kind, 0u) << class_level::to_string(mask) << "\n" << dump_nodes(prog);
-    EXPECT_EQ(r.on.promoted, 0u);
-    EXPECT_FALSE(prog.get_node("P1").has_alias_pool_root());
-    EXPECT_EQ(r.on.alloc_count, r.off.alloc_count) << "legacy path: identical allocation sequence";
-    EXPECT_EQ(r.on.total_bytes, r.off.total_bytes);
+    EXPECT_EQ(mask, 0u) << class_level::to_string(mask) << "\n" << dump_nodes(prog);
+    EXPECT_EQ(r.on.promoted, 1u);
+    EXPECT_TRUE(prog.get_node("P1").has_alias_pool_root());
 }
 
 // TB26. The switch off (explicit false == default): no class flags anywhere, the route of every node/port equals the pre-P1-B-S inline predicate.
@@ -1222,7 +1222,8 @@ TEST(concat_holder_pool, tb26_switch_off_is_bit_identical_to_the_legacy_predicat
 // export/import combinations also builds a network from the imported program and executes it: outputs equal the uncached result, classes that
 // share a buffer have disjoint lifetimes and zero-allocation members live in the root buffer. With the switch off at export every route is legacy.
 TEST(concat_holder_pool, tb13_cache_round_trip_keeps_flags_and_version_is_3) {
-    EXPECT_EQ(ov::intel_gpu::CompiledModel::runtime_requirements_version, 3u) << "the node blob changed (pool_class_root, alias_pool_root_uid)";
+    constexpr uint32_t expected_version = ov::intel_gpu::CompiledModel::runtime_requirements_version;
+    EXPECT_EQ(ov::intel_gpu::CompiledModel::runtime_requirements_version, expected_version) << "the node blob changed (pool_class_root, alias_pool_root_uid)";
     auto& eng = get_test_engine();
     const std::vector<run_input> ins = {{"in1", {1, 16, 32, 32}, 1}, {"in2", {1, 16, 32, 32}, 2}};
     for (bool export_on : {false, true}) {

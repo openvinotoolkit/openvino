@@ -159,6 +159,8 @@ set(GPU_GRAPH_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/include/grouped_matmul_inst.h
     ${CMAKE_CURRENT_LIST_DIR}/include/gru_seq_inst.h
     ${CMAKE_CURRENT_LIST_DIR}/include/input_layout_inst.h
+    ${CMAKE_CURRENT_LIST_DIR}/include/inplace_contract.h
+    ${CMAKE_CURRENT_LIST_DIR}/include/inplace_proposal_guard.h
     ${CMAKE_CURRENT_LIST_DIR}/include/istft_inst.h
     ${CMAKE_CURRENT_LIST_DIR}/include/json_object.h
     ${CMAKE_CURRENT_LIST_DIR}/include/kv_cache_inst.h
@@ -247,6 +249,7 @@ set(GPU_GRAPH_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/include/variable.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/vl_sdpa_inst.h
     ${CMAKE_CURRENT_LIST_DIR}/input_layout.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/inplace_proposal_guard.cpp
     ${CMAKE_CURRENT_LIST_DIR}/istft.cpp
     ${CMAKE_CURRENT_LIST_DIR}/kernel_dump_info.hpp
     ${CMAKE_CURRENT_LIST_DIR}/kernel_impl_params.cpp

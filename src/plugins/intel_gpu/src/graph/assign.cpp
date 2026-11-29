@@ -3,11 +3,26 @@
 //
 
 #include "assign_inst.h"
+#include "inplace_proposal_guard.h"
 #include "primitive_type_base.h"
 #include <sstream>
 #include <json_object.h>
 
 namespace cldnn {
+template <>
+void primitive_type_base<assign>::propose_inplace_bindings(program_node& node) const {
+    if (!node.get_dependencies().empty()) {
+        inplace_proposal_guard::propose_view(node, 0, 0, binding_certainty::must_alias, offset_mode::zero, 0, exec_mode::run_kernel);
+    }
+}
+
+template <>
+std::vector<input_write_effect> primitive_type_base<assign>::get_input_write_effects(const program_node& node) const {
+    if (!node.get_dependencies().empty()) {
+        return {{0u, write_effect_kind::persistent_var_write, false}};
+    }
+    return {};
+}
 GPU_DEFINE_PRIMITIVE_TYPE_ID(assign)
 
 assign_inst::typed_primitive_inst(network& network, const assign_node& node) :

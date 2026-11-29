@@ -4,6 +4,7 @@
 
 #include "pass_manager.h"
 #include "program_helpers.h"
+#include "inplace_proposal_guard.h"
 
 #include "concatenation_inst.h"
 #include "crop_inst.h"
@@ -53,7 +54,7 @@ struct concat_in_place_optimization : pattern_match_optimization_typed<concat_in
                 optimize_cascade(prop, need_reopt);
             } else {
                 // TODO: Revert extra padding when cascade adjustment failed.
-                prop.can_be_optimized(false);
+                inplace_proposal_guard::revoke_concat_inplace(prop, inplace_proposal_guard::revoke_share_policy::keep_preds_off_pool);
             }
         }
         return false;  // node not invalidated

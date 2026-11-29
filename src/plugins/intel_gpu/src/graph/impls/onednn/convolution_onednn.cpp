@@ -4,6 +4,7 @@
 
 #include "convolution_onednn.hpp"
 #include "convolution_inst.h"
+#include "inplace_proposal_guard.h"
 #include "permute_inst.h"
 #include "intel_gpu/runtime/format.hpp"
 #include "intel_gpu/runtime/layout.hpp"
@@ -465,9 +466,16 @@ in_out_fmts_t ConvolutionImplementationManager::query_formats(const program_node
             } else {
                 // The size of dependencies and users must each be 1.
                 // In permute-conv pattern, the preferred format of permute should follow previous node.
-                node.get_dependency(0).init_preferred_fmt(1, 1);
-                node.get_dependency(0).set_preferred_input_fmt(0, format::bfyx);
-                node.get_dependency(0).can_be_optimized(true);
+                auto& permute_dep = node.get_dependency(0);
+                permute_dep.init_preferred_fmt(1, 1);
+                permute_dep.set_preferred_input_fmt(0, format::bfyx);
+                inplace_proposal_guard::propose_view(permute_dep,
+                                                     0,
+                                                     0,
+                                                     permute_dep.is_dynamic() ? binding_certainty::may_alias : binding_certainty::must_alias,
+                                                     offset_mode::zero,
+                                                     0,
+                                                     exec_mode::noop_skip);
             }
         }
 

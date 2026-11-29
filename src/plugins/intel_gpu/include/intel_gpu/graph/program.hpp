@@ -13,6 +13,7 @@
 #include "intel_gpu/graph/kernel_impl_params.hpp"
 #include "intel_gpu/runtime/internal_properties.hpp"
 
+#include <atomic>
 #include <list>
 #include <string>
 #include <vector>
@@ -30,6 +31,8 @@ struct program_node;
 class layout_optimizer;
 class pass_manager;
 class alias_analysis;
+class storage_graph;
+class exec_axis;
 struct alias_validation_report;
 struct inplace_conflict_report;
 class base_pass;
@@ -171,6 +174,30 @@ public:
     bool is_internal_program() const { return is_internal; }
     // Phase 0.5a: alias classes of the compiled graph; built once in prepare_memory_dependencies (nullptr before it, and when it is skipped).
     const alias_analysis* get_alias_analysis() const { return _alias_analysis.get(); }
+    // UIA-2a: unified port-level storage classes and cached execution axis; built once at the end of post_optimize_graph and rebuilt in program::load().
+    const storage_graph* get_storage_graph() const { return _storage_graph.get(); }
+    const exec_axis* get_exec_axis() const { return _exec_axis.get(); }
+    void set_exec_axis(std::unique_ptr<exec_axis> axis);
+    void set_storage_graph(std::unique_ptr<storage_graph> sg);
+    void set_inplace_conflict_report(std::unique_ptr<inplace_conflict_report> rep);
+    bool has_resolved_inplace_conflicts() const noexcept { return _has_resolved_inplace_conflicts; }
+    void mark_resolved_inplace_conflicts() noexcept { _has_resolved_inplace_conflicts = true; }
+    void increment_inplace_analysis_exception_count() noexcept { ++m_inplace_analysis_exception_count; }
+    uint64_t get_inplace_analysis_exception_count() const noexcept { return m_inplace_analysis_exception_count; }
+    void set_inplace_conflict_fault_for_test(bool inject, bool force_release_fallback = false) const noexcept {
+        m_force_release_exception_fallback_for_test = force_release_fallback;
+        m_inject_inplace_conflict_fault.store(inject);
+    }
+    bool take_inplace_conflict_fault_for_test(bool* force_release_fallback = nullptr) const noexcept {
+        const bool v = m_inject_inplace_conflict_fault.exchange(false);
+        if (force_release_fallback != nullptr) {
+            *force_release_fallback = v && m_force_release_exception_fallback_for_test;
+        }
+        if (v) {
+            m_force_release_exception_fallback_for_test = false;
+        }
+        return v;
+    }
     // Phase 0.5b: shadow validation report (report only). nullptr when enable_alias_shadow_validation is off or prepare_memory_dependencies did not run.
     const alias_validation_report* get_alias_validation_report() const { return _alias_validation_report.get(); }
     // Phase 1a: record of the last resolve_inplace_conflicts run (counters / log; nullptr before post_optimize_graph ran the pass).
@@ -346,9 +373,15 @@ private:
     nodes_ordering processing_order;
     std::vector<primitive_id> allocating_order;
     std::unique_ptr<pass_manager> pm;
+    std::unique_ptr<exec_axis> _exec_axis;
+    std::unique_ptr<storage_graph> _storage_graph;
     std::unique_ptr<alias_analysis> _alias_analysis;
     std::unique_ptr<alias_validation_report> _alias_validation_report;
     std::unique_ptr<inplace_conflict_report> _inplace_conflict_report;
+    bool _has_resolved_inplace_conflicts = false;
+    uint64_t m_inplace_analysis_exception_count = 0;
+    mutable std::atomic<bool> m_inject_inplace_conflict_fault{false};
+    mutable bool m_force_release_exception_fallback_for_test = false;
     std::unique_ptr<layout_optimizer> _layout_optimizer;
     bool is_internal = false;
     // Forced oneDNN impls optimization attribute

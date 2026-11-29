@@ -4,6 +4,7 @@
 
 #include "intel_gpu/op/stateless_kv.hpp"
 #include "intel_gpu/plugin/common_utils.hpp"
+#include "inplace_proposal_guard.h"
 #include "primitive_type_base.h"
 #include "stateless_kv_inst.h"
 #include <sstream>
@@ -13,6 +14,26 @@
 #include <algorithm>
 
 namespace cldnn {
+template <>
+void primitive_type_base<stateless_kv>::propose_inplace_bindings(program_node& node) const {
+    if (!node.get_dependencies().empty()) {
+        inplace_proposal_guard::propose_overwrite(node,
+                                                  0,
+                                                  0,
+                                                  binding_certainty::may_alias,
+                                                  alias_relation::overwrite_optional,
+                                                  exec_mode::run_kernel);
+    }
+    if (node.get_outputs_count() > 1) {
+        port_binding_spec spec1;
+        spec1.certainty = binding_certainty::may_alias;
+        spec1.relation = alias_relation::view;
+        spec1.off_mode = offset_mode::runtime_dynamic;
+        spec1.anchor = provider_anchor::self_output;
+        spec1.provider_port = 0;
+        node.set_port_binding(1, spec1);
+    }
+}
 GPU_DEFINE_PRIMITIVE_TYPE_ID(stateless_kv)
 
 stateless_kv_inst::typed_primitive_inst(network& network, const stateless_kv_node& node) : parent{network, node, false} {

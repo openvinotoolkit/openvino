@@ -3,6 +3,7 @@
 //
 
 #include "moe_mask_gen_inst.h"
+#include "inplace_proposal_guard.h"
 #include "primitive_type_base.h"
 #include "json_object.h"
 #include "to_string_utils.h"
@@ -69,6 +70,21 @@ std::string moe_mask_gen_inst::to_string(moe_mask_gen_node const& node) {
 
 moe_mask_gen_inst::typed_primitive_inst(network& network, moe_mask_gen_node const& node) : parent(network, node) { }
 
+template <>
+void primitive_type_base<moe_mask_gen_reshape>::propose_inplace_bindings(program_node& node) const {
+    const size_t n_ports = std::min<size_t>(std::min<size_t>(4u, node.get_outputs_count()), node.get_dependencies().size());
+    for (size_t k = 0; k < n_ports; ++k) {
+        if (!node.is_output()) {
+            inplace_proposal_guard::propose_view(node,
+                                                 static_cast<uint16_t>(k),
+                                                 static_cast<int32_t>(k),
+                                                 binding_certainty::must_alias,
+                                                 offset_mode::zero,
+                                                 0,
+                                                 exec_mode::noop_skip);
+        }
+    }
+}
 GPU_DEFINE_PRIMITIVE_TYPE_ID(moe_mask_gen_reshape)
 layout moe_mask_gen_reshape_inst::calc_output_layout(moe_mask_gen_reshape_node const& node, kernel_impl_params const& impl_param) {
     OPENVINO_THROW("moe_mask_gen has multiple outputs so only supports allow_new_shape_infer = true.");

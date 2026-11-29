@@ -6,10 +6,12 @@
 
 #include "intel_gpu/runtime/layout.hpp"
 #include "intel_gpu/graph/kernel_impl_params.hpp"
+#include "inplace_contract.h"
 #include "openvino/core/type.hpp"
 
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace cldnn {
 struct network;
@@ -50,5 +52,14 @@ struct primitive_type {
     virtual kernel_impl_params get_fake_aligned_params(kernel_impl_params const& orig_impl_param) const = 0;
     virtual bool has_fake_alignment() const = 0;
     virtual std::string to_string(const program_node& node) const = 0;
+
+    virtual void propose_inplace_bindings(program_node& /*node*/) const {}
+    virtual void on_inplace_veto(program& /*p*/, program_node& /*node*/, uint16_t /*port*/, int32_t /*dep_idx*/) const {}
+    virtual std::vector<input_write_effect> get_input_write_effects(const program_node& /*node*/) const {
+        return {};
+    }
+    virtual std::vector<borrow_source_ref> get_port_borrow_sources(const program_node& /*node*/, uint16_t /*out_port*/) const {
+        return {};
+    }
 };
 }  // namespace cldnn

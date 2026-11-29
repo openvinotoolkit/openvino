@@ -14,6 +14,7 @@
 #include "fully_connected_inst.h"
 #include "gather_inst.h"
 #include "group_normalization_inst.h"
+#include "inplace_proposal_guard.h"
 #include "intel_gpu/runtime/debug_configuration.hpp"
 #include "mvn_inst.h"
 #include "one_hot_inst.h"
@@ -342,9 +343,6 @@ void remove_redundant_reorders::run(program& p) {
             // If the newly aligned pad is merged into output layout during post_optimize_graph phase
             // and then buffer is reinterpreted, user node cannot handle pad properly for kernel execution
             if (!update_implementations || (i_layout.feature() % 16 == 0 && !i_layout.data_padding && !o_layout.data_padding) || i_layout.batch() == 1) {
-                r_node.can_be_optimized(true);
-                r_node.requires_reinterpret(true);
-
                 std::vector<ov::Dimension::value_type> pad_lo(o_layout.data_padding._lower_size.begin(),
                                                               o_layout.data_padding._lower_size.begin() + o_layout.get_rank());
                 std::vector<ov::Dimension::value_type> pad_hi(o_layout.data_padding._upper_size.begin(),
@@ -361,6 +359,11 @@ void remove_redundant_reorders::run(program& p) {
                 }
 
                 r_node.merge_output_padding(padding{pad_lo, pad_hi});
+                const auto off = r_node.get_output_layout(false).data_padding ? offset_mode::layout_padding : offset_mode::zero;
+                const auto cert = r_node.is_dynamic() ? binding_certainty::may_alias : binding_certainty::must_alias;
+                if (inplace_proposal_guard::propose_view(r_node, 0, 0, cert, off, 0, exec_mode::noop_skip)) {
+                    r_node.requires_reinterpret(true);
+                }
                 continue;
             }
         }
@@ -374,7 +377,11 @@ void remove_redundant_reorders::run(program& p) {
         }
 
         // mark as optimized
-        r_node.can_be_optimized(true);
+        const auto cert = r_node.is_dynamic() ? binding_certainty::may_alias : binding_certainty::must_alias;
+        const auto off = (!o_layout.identical(i_layout) && r_node.get_output_layout(false).data_padding) ? offset_mode::layout_padding : offset_mode::zero;
+        if (!inplace_proposal_guard::propose_view(r_node, 0, 0, cert, off, 0, exec_mode::noop_skip)) {
+            continue;
+        }
         r_node.requires_reinterpret(!o_layout.identical(i_layout));
         if (o_layout.identical(i_layout)) {  // no need of reshape
             if (r_node.is_output()) {

@@ -391,6 +391,14 @@ ov::Any CompiledModel::get_property(const std::string& name) const {
     if (name == ov::runtime_requirements) {
         return decltype(ov::runtime_requirements)::value_type{m_runtime_requirements};
     }
+    if (name == ov::intel_gpu::inplace_analysis_exception_count) {
+        uint64_t total = 0;
+        if (!m_graphs.empty() && m_graphs[0] != nullptr && m_graphs[0]->get_network() != nullptr &&
+            m_graphs[0]->get_network()->get_program() != nullptr) {
+            total = m_graphs[0]->get_network()->get_program()->get_inplace_analysis_exception_count();
+        }
+        return decltype(ov::intel_gpu::inplace_analysis_exception_count)::value_type{total};
+    }
 
     return m_config.get_property(name, OptionVisibility::RELEASE);
 }

@@ -253,6 +253,18 @@ program::program(engine& engine, const ExecutionConfig& config)
 
 program::~program() = default;
 
+void program::set_exec_axis(std::unique_ptr<exec_axis> axis) {
+    _exec_axis = std::move(axis);
+}
+
+void program::set_storage_graph(std::unique_ptr<storage_graph> sg) {
+    _storage_graph = std::move(sg);
+}
+
+void program::set_inplace_conflict_report(std::unique_ptr<inplace_conflict_report> rep) {
+    _inplace_conflict_report = std::move(rep);
+}
+
 void program::init_program() {
     set_options();
 
@@ -560,6 +572,13 @@ void program::assign_missing_unique_ids() {
             node->set_unique_id();
         }
     }
+    for (auto* node : processing_order) {
+        for (auto& spec : node->get_port_binding_specs()) {
+            if (spec.anchor == provider_anchor::downstream_holder && spec.transient_holder != nullptr) {
+                spec.holder_uid = static_cast<uint32_t>(spec.transient_holder->get_unique_id());
+            }
+        }
+    }
 }
 
 void program::run_graph_compilation() {
@@ -861,7 +880,7 @@ void program::prepare_memory_dependencies() {
     std::optional<class_lifetimes> lifetimes;
     std::unique_ptr<inorder_leaf_filter> leaf_filter;
     if (_config.get_enable_inorder_lifetime_restrictions()) {
-        const auto axis = exec_axis::build(*this);
+        const auto axis = _exec_axis ? *_exec_axis : exec_axis::build(*this);
         const auto gate = evaluate_inorder_lifetime_gate(*this, axis);
         if (!gate.open) {
             GPU_DEBUG_LOG << "inorder_lifetime_restrictions ignored: " << gate.reason << std::endl;
@@ -892,7 +911,7 @@ void program::prepare_memory_dependencies() {
     // §3.2 I-1a-1; lemma 1: the graph does not change between the pass and this point). Covers onednn_sum and onednn_mul.
     if (_config.get_enable_inplace_conflict_resolution() && _config.get_queue_type() == QueueTypes::in_order && !is_internal_program() &&
         !is_body_program() && _alias_analysis) {
-        const auto axis = exec_axis::build(*this);
+        const auto axis = _exec_axis ? *_exec_axis : exec_axis::build(*this);
         if (axis.valid()) {
             const auto unsafe = find_unsafe_surviving_inplace_writers(*_alias_analysis, axis);
             if (!unsafe.empty()) {
@@ -2435,4 +2454,9 @@ void program::load(cldnn::BinaryInputBuffer& ib,
             ib.seek_current_ptr(pad);
         }
     }
+
+    // UIA-2a: deterministically rebuild exec_axis and _storage_graph from deserialized port_binding_specs and _exec_mode.
+    _exec_axis = std::make_unique<exec_axis>(exec_axis::build(*this));
+    const auto mag = mutable_alias_graph::build(*this);
+    _storage_graph = std::make_unique<storage_graph>(storage_graph::build(*this, mag, *_exec_axis));
 }

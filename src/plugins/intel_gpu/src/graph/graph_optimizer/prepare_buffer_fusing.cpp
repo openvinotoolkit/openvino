@@ -273,15 +273,16 @@ void concat_in_place_optimization::optimize_cascade(concatenation_node& node, st
     size_t i = 0;
     for (const auto& dep : node.get_dependencies()) {
         dep.first->set_output_layout(preds_layouts[i]);
-        dep.first->can_share_buffer(false);
+        if (dep.first->is_type<data>()) {
+            dep.first->can_share_buffer(false);
+        }
         ++i;
     }
     node.set_output_layout(concat_layout);
-    node.can_be_optimized(true);
-    if (node.is_dynamic()) {
-        node.set_runtime_skippable(true);
+    const auto certainty = node.is_dynamic() ? binding_certainty::may_alias : binding_certainty::must_alias;
+    if (inplace_proposal_guard::propose_concat_slots(node, certainty)) {
+        GPU_DEBUG_TRACE_DETAIL << "[prepare_buffer_fusing] : " << node.id() << " can be optimized" << std::endl;
     }
-    GPU_DEBUG_TRACE_DETAIL << "[prepare_buffer_fusing] : " << node.id() << " can be optimized" << std::endl;
 }
 
 void concat_in_place_optimization::update_in_place_concat_paddings(
@@ -662,9 +663,19 @@ bool crop_in_place_optimization::optimize(crop_node& node) {
         }
     }
     node.set_output_layout(crop_layout);
-    node.can_be_optimized(true);
-    propagate_padding_to_opt_out_users(node, node.get_output_layout().data_padding);
-    GPU_DEBUG_TRACE_DETAIL << "[prepare_buffer_fusing] : " << node.id() << " can be optimized" << std::endl;
+    const bool dyn_crop = node.is_dynamic() || crop_layout.data_padding.is_dynamic();
+    const int64_t crop_byte_off =
+        dyn_crop ? 0 : static_cast<int64_t>(crop_layout.get_linear_offset() * data_type_traits::size_of(crop_layout.data_type));
+    if (inplace_proposal_guard::propose_view(node,
+                                             0,
+                                             0,
+                                             dyn_crop ? binding_certainty::may_alias : binding_certainty::must_alias,
+                                             dyn_crop ? offset_mode::runtime_dynamic : offset_mode::static_bytes,
+                                             crop_byte_off,
+                                             exec_mode::noop_skip)) {
+        propagate_padding_to_opt_out_users(node, node.get_output_layout().data_padding);
+        GPU_DEBUG_TRACE_DETAIL << "[prepare_buffer_fusing] : " << node.id() << " can be optimized" << std::endl;
+    }
     return false;
 }
 
@@ -1099,9 +1110,19 @@ void prepare_buffer_fusing::run(program& p) {
                 }
             }
             node.set_output_layout(crop_layout);
-            node.can_be_optimized(true);
-            propagate_padding_to_opt_out_users(node, node.get_output_layout().data_padding);
-            GPU_DEBUG_TRACE_DETAIL << "[prepare_buffer_fusing] : " << node.id() << " can be optimized" << std::endl;
+            const bool dyn_crop = node.is_dynamic() || crop_layout.data_padding.is_dynamic();
+            const int64_t crop_byte_off =
+                dyn_crop ? 0 : static_cast<int64_t>(crop_layout.get_linear_offset() * data_type_traits::size_of(crop_layout.data_type));
+            if (inplace_proposal_guard::propose_view(node,
+                                                     0,
+                                                     0,
+                                                     dyn_crop ? binding_certainty::may_alias : binding_certainty::must_alias,
+                                                     dyn_crop ? offset_mode::runtime_dynamic : offset_mode::static_bytes,
+                                                     crop_byte_off,
+                                                     exec_mode::noop_skip)) {
+                propagate_padding_to_opt_out_users(node, node.get_output_layout().data_padding);
+                GPU_DEBUG_TRACE_DETAIL << "[prepare_buffer_fusing] : " << node.id() << " can be optimized" << std::endl;
+            }
         });
     }
 
@@ -1124,8 +1145,23 @@ void prepare_buffer_fusing::run(program& p) {
             if (node.has_outer_padding_offset())
                 node.adjust_output_padding();
 
-            node.can_be_optimized(can_reshape_be_optimized(node));
-            GPU_DEBUG_TRACE_DETAIL << "[prepare_buffer_fusing] : " << node.id() << " can be optimized" << std::endl;
+            if (can_reshape_be_optimized(node)) {
+                const bool dyn = node.is_dynamic();
+                const auto& out_l = node.get_output_layout(false);
+                const offset_mode off = out_l.data_padding.is_dynamic()
+                                            ? offset_mode::runtime_dynamic
+                                            : (out_l.data_padding ? offset_mode::layout_padding : offset_mode::zero);
+                inplace_proposal_guard::propose_view(node,
+                                                     0,
+                                                     0,
+                                                     dyn ? binding_certainty::may_alias : binding_certainty::must_alias,
+                                                     off,
+                                                     0,
+                                                     dyn ? exec_mode::conditional_skip : exec_mode::noop_skip);
+                GPU_DEBUG_TRACE_DETAIL << "[prepare_buffer_fusing] : " << node.id() << " can be optimized" << std::endl;
+            } else {
+                node.can_be_optimized(false);
+            }
         });
         program_helpers::do_for_types<kv_cache>(*node, [](kv_cache_node& node) {
             auto kv_out_layout = node.get_output_layout();
@@ -1227,7 +1263,15 @@ void prepare_buffer_fusing::run(program& p) {
             // If read_value here returns variable memory w/o copy, then based on Add-s and Assign execution order we may have different results
             // TODO: Allow optimizations for the case above too. Looks like it can be achieved by more careful
             // topological sort (i.e. if we ensure that all read_value users are completed before assign is run)
-            node.can_be_optimized(can_read_value_be_optimize(node));
+            if (can_read_value_be_optimize(node)) {
+                const auto cert = node.is_dynamic() ? binding_certainty::may_alias : binding_certainty::must_alias;
+                const size_t n_out = std::max<size_t>(1, node.get_outputs_count());
+                for (size_t p_idx = 0; p_idx < n_out; ++p_idx) {
+                    inplace_proposal_guard::propose_view(node, static_cast<uint16_t>(p_idx), -1, cert, offset_mode::zero, 0, exec_mode::noop_skip);
+                }
+            } else {
+                node.can_be_optimized(false);
+            }
             GPU_DEBUG_TRACE_DETAIL << "[prepare_buffer_fusing] : " << node.id() << " can be optimized = " << node.can_be_optimized() << std::endl;
         });
         program_helpers::do_for_types<reorder>(*node, [](reorder_node& node) {
@@ -1285,10 +1329,14 @@ void prepare_buffer_fusing::run(program& p) {
                     return;
                 }
             }
-            node.can_be_optimized(true);
-            permute_node.can_be_optimized(true);
-            GPU_DEBUG_TRACE_DETAIL << "[prepare_buffer_fusing] : " << node.id() << " can be optimized" << std::endl;
-            GPU_DEBUG_TRACE_DETAIL << "[prepare_buffer_fusing] : " << permute_node.id() << " can be optimized" << std::endl;
+            if (inplace_proposal_guard::propose_view(node, 0, 0, binding_certainty::must_alias, offset_mode::zero, 0, exec_mode::noop_skip) &&
+                inplace_proposal_guard::propose_view(permute_node, 0, 0, binding_certainty::must_alias, offset_mode::zero, 0, exec_mode::noop_skip)) {
+                GPU_DEBUG_TRACE_DETAIL << "[prepare_buffer_fusing] : " << node.id() << " can be optimized" << std::endl;
+                GPU_DEBUG_TRACE_DETAIL << "[prepare_buffer_fusing] : " << permute_node.id() << " can be optimized" << std::endl;
+            } else {
+                node.can_be_optimized(false);
+                permute_node.can_be_optimized(false);
+            }
         });
     }
 }

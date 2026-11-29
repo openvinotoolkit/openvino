@@ -15,6 +15,8 @@
 #include "alias_analysis.h"
 #include "alias_validation.h"
 #include "exec_axis.h"
+#include "inplace_proposal_guard.h"
+#include "shape_of_inst.h"
 #include "intel_gpu/graph/program.hpp"
 #include "registry/implementation_manager.hpp"
 #include "intel_gpu/runtime/debug_configuration.hpp"
@@ -43,11 +45,44 @@ using namespace cldnn;
 void add_onednn_optimization_attributes::run(program& p) {
 #ifdef ENABLE_ONEDNN_FOR_GPU
     for (const auto& node : p.get_processing_order()) {
-        if (node->get_preferred_impl_type() == impl_types::onednn
-            && !node->is_dynamic()) {
-            node->init_onednn_primitive_attributes();
+        if (node->get_preferred_impl_type() != impl_types::onednn) {
+            continue;
+        }
+        if (node->is_dynamic()) {
+            program_helpers::default_propose_inplace_bindings(*node);
+            continue;
+        }
+        node->init_onednn_primitive_attributes();
+
+        // UIA-2a §3.3: Register frozen oneDNN sum / binary_mul_inplace proposals via inplace_proposal_guard.
+        // If G-R1..G-R3 rejects (e.g. Concat slot x sum/mul_inplace), downgrade the frozen entry immediately before compile_graph.
+        std::vector<std::pair<size_t, bool>> frozen_inplace;
+        for (const auto& e : node->get_fused_primitives_onednn()) {
+            if (e.op_type == onednn_post_op_type::sum || e.op_type == onednn_post_op_type::optimized_sum) {
+                frozen_inplace.emplace_back(e.mem_dep, true);
+            } else if (e.op_type == onednn_post_op_type::binary_mul_inplace) {
+                frozen_inplace.emplace_back(e.mem_dep, false);
+            }
+        }
+        for (const auto& [mem_dep, is_sum] : frozen_inplace) {
+            const bool accepted = inplace_proposal_guard::propose_overwrite(
+                *node,
+                0,
+                static_cast<int32_t>(mem_dep),
+                is_sum ? binding_certainty::must_alias : binding_certainty::may_alias,
+                is_sum ? alias_relation::overwrite_mandatory : alias_relation::overwrite_optional,
+                exec_mode::run_kernel);
+            if (!accepted) {
+                if (is_sum) {
+                    node->downgrade_onednn_sum_to_binary_add(mem_dep);
+                } else {
+                    node->downgrade_onednn_mul_inplace_to_binary_mul(mem_dep);
+                }
+            }
         }
     }
+#else
+    (void)p;
 #endif // ENABLE_ONEDNN_FOR_GPU
 }
 
@@ -105,48 +140,6 @@ void rebuild_onednn_impl(program& p, program_node& node, const char* what) {
     auto* impl = node.get_selected_impl();
     auto new_params = node.get_kernel_impl_params();
     p.get_kernels_cache().add_kernels_source(*new_params, impl->get_kernels_source());
-}
-
-// Phase 1a: a frozen in-place oneDNN post-op of a static node (sum or binary_mul_inplace) that survived the F5 structural downgrade.
-struct inplace_candidate {
-    program_node* node = nullptr;
-    int32_t mem_dep = -1;
-    edge_origin origin = edge_origin::onednn_sum;
-};
-
-// Builds a plan that downgrades every candidate (no analysis involved): used when the analysis cannot give a verdict (no usable axis, or an
-// exception in Release). Downgrading is always the safe direction.
-inplace_conflict_plan downgrade_all(const std::vector<inplace_candidate>& cand, war_downgrade_reason why) {
-    inplace_conflict_plan plan;
-    for (const auto& c : cand) {
-        inplace_conflict_action a;
-        a.writer = c.node;
-        a.mem_dep = c.mem_dep;
-        a.origin = c.origin;
-        a.why = why;
-        plan.actions.push_back(std::move(a));
-    }
-    return plan;
-}
-
-// The switch and the program-level gates. Returns the reason the pass is skipped for the whole program ("" = run), design 17 §5.3.
-std::string program_level_skip_reason(const program& p, const std::vector<inplace_candidate>& cand) {
-    if (!p.get_config().get_enable_inplace_conflict_resolution()) {
-        return "disabled";
-    }
-    if (cand.empty()) {
-        return "no_candidates";
-    }
-    if (p.is_internal_program()) {
-        return "internal";   // internal programs (propagate_constants, unfused subgraphs) have no usable network-level time axis
-    }
-    if (p.is_body_program()) {
-        return "body";       // 1a-BODY: body networks have their own order and back edges
-    }
-    if (p.get_config().get_queue_type() != QueueTypes::in_order) {
-        return "oooq";       // unreachable with oneDNN (execution_config forces in_order), kept as the same guard war_safe has
-    }
-    return "";
 }
 
 }  // namespace
@@ -239,8 +232,9 @@ void refreeze_onednn_inplace_post_ops::apply_inplace_conflict_plan(program& p, c
 }
 
 void refreeze_onednn_inplace_post_ops::run(program& p) {
+    size_t pre_counted_no_edge = 0;
+
 #ifdef ENABLE_ONEDNN_FOR_GPU
-    std::vector<inplace_candidate> candidates;
     for (const auto& node_ptr : p.get_processing_order()) {
         auto& node = *node_ptr;
         if (node.is_dynamic() || node.get_fused_primitives_onednn().empty()) {
@@ -267,66 +261,163 @@ void refreeze_onednn_inplace_post_ops::run(program& p) {
                 // B1: non-oneDNN node, the list is a label only; do not build an md / attrs / impl.
                 node.relabel_frozen_sum_as_binary_add(mem_dep);
             }
+            const auto& cur_spec = node.get_port_binding(0);
+            if (!cur_spec.is_own_storage() && cur_spec.relation == alias_relation::overwrite_mandatory) {
+                node.set_port_binding(0, port_binding_spec{});
+            }
         }
         if (downgraded && is_onednn_impl) {
             rebuild_onednn_impl(p, node, "downgrading the in-place sum to binary_add");
         }
-        // Phase 1a: what is still in place after F5 is the candidate set of resolve_inplace_conflicts (same traversal, no extra pass)
+
+        // Sync port_binding_spec with surviving frozen post-ops (covers post_input_reorder dep index shifts and F3a live divergence).
+        const int32_t live_reused = onednn_eltwise_fusing_helpers::get_reused_eltwmem_idx(node);
+        std::vector<std::pair<size_t, bool>> surviving;
         for (const auto& e : node.get_fused_primitives_onednn()) {
             if (e.op_type == onednn_post_op_type::sum || e.op_type == onednn_post_op_type::optimized_sum) {
-                candidates.push_back({&node, static_cast<int32_t>(e.mem_dep), edge_origin::onednn_sum});
+                surviving.emplace_back(e.mem_dep, true);
             } else if (e.op_type == onednn_post_op_type::binary_mul_inplace) {
-                candidates.push_back({&node, static_cast<int32_t>(e.mem_dep), edge_origin::onednn_mul});
+                surviving.emplace_back(e.mem_dep, false);
             }
         }
-    }
-
-    // Phase 1a resolve_inplace_conflicts: the single WAR detection point (design 17). Pure plan over war_safe, then one downgrade + rebuild
-    // per node. Only downgrades; never inserts a copy.
-    auto report = std::make_unique<inplace_conflict_report>();
-    report->candidates = candidates.size();
-    report->skipped_reason = program_level_skip_reason(p, candidates);
-    if (!report->skipped_reason.empty()) {
-        if (report->skipped_reason == "internal" || report->skipped_reason == "body" || report->skipped_reason == "oooq") {
-            report->program_level_skipped = candidates.size();
-        }
-    } else {
-        inplace_conflict_plan plan;
-        try {
-            OPENVINO_ASSERT(!take_inplace_conflict_fault_for_test(), "[GPU] 1a: injected analysis failure (test hook)");
-            const auto aa = alias_analysis::build(p);   // compile_time_envelope, no hypothetical edges
-            const auto axis = exec_axis::build(p);
-            if (!axis.valid()) {
-                OPENVINO_DEBUG_ASSERT(false, "[GPU] 1a: in_order program without a normalized exec axis after F9");
-                plan = downgrade_all(candidates, war_downgrade_reason::no_axis);
-            } else {
-                plan = plan_inplace_conflict_resolution(aa, axis);
-                // a candidate without a live in-place edge is not planned (frozen list and live graph disagree, e.g. a frozen mul_inplace that
-                // the live predicate rejects: only G-impl keeps it from aliasing): count and log it instead of skipping silently
-                for (const auto& c : candidates) {
-                    const bool planned = std::any_of(plan.actions.begin(), plan.actions.end(),
-                                                     [&](const inplace_conflict_action& a) { return a.writer == c.node && a.mem_dep == c.mem_dep; });
-                    if (!planned) {
-                        ++report->no_edge;
-                        GPU_DEBUG_LOG << "[1a] no live in-place edge for candidate " << c.node->id() << " dep " << c.mem_dep << " origin "
-                                      << to_string(c.origin) << std::endl;
+        for (const auto& [mem_dep, is_sum] : surviving) {
+            if (live_reused == static_cast<int32_t>(mem_dep)) {
+                const bool ok = inplace_proposal_guard::propose_overwrite(
+                    node,
+                    0,
+                    static_cast<int32_t>(mem_dep),
+                    is_sum ? binding_certainty::must_alias : binding_certainty::may_alias,
+                    is_sum ? alias_relation::overwrite_mandatory : alias_relation::overwrite_optional,
+                    exec_mode::run_kernel);
+                if (!ok) {
+                    node.set_port_binding(0, port_binding_spec{});
+                    if (is_sum) {
+                        if (is_onednn_impl && node.downgrade_onednn_sum_to_binary_add(mem_dep)) {
+                            rebuild_onednn_impl(p, node, "downgrading guard-rejected sum to binary_add");
+                        } else if (!is_onednn_impl) {
+                            node.relabel_frozen_sum_as_binary_add(mem_dep);
+                        }
+                    } else {
+                        if (is_onednn_impl && node.downgrade_onednn_mul_inplace_to_binary_mul(mem_dep)) {
+                            rebuild_onednn_impl(p, node, "downgrading guard-rejected mul_inplace to binary_mul");
+                        } else if (!is_onednn_impl) {
+                            node.relabel_frozen_mul_inplace_as_binary_mul(mem_dep);
+                        }
                     }
                 }
+            } else {
+                // F3a: frozen in-place post-op rejected by the live structural predicate (no live engine edge).
+                node.set_port_binding(0, port_binding_spec{});
+                ++pre_counted_no_edge;
+                GPU_DEBUG_LOG << "[UIA-2a] no live in-place edge for candidate " << node.id() << " dep " << mem_dep << std::endl;
             }
-        } catch (...) {
-#    ifndef NDEBUG
-            throw;
-#    else
-            GPU_DEBUG_LOG << "[1a] analysis failed, downgrading every in-place candidate" << std::endl;
-            plan = downgrade_all(candidates, war_downgrade_reason::analysis_exception);
-#    endif
         }
-        apply_inplace_conflict_plan(p, plan, *report);
     }
-    GPU_DEBUG_LOG << report->summary() << std::endl;
-    p._inplace_conflict_report = std::move(report);
+#endif  // ENABLE_ONEDNN_FOR_GPU
 
-#    ifdef F5_DEBUG_CHECKS
+    // UIA-2a §3.4.1: Single build of exec_axis, mutable_alias_graph, two-pass conflict resolution, and storage_graph freeze.
+    p.assign_missing_unique_ids();
+    p.set_exec_axis(std::make_unique<exec_axis>(exec_axis::build(p)));
+    auto mag = mutable_alias_graph::build(p);
+    resolve_all_inplace_conflicts(p, mag, *p.get_exec_axis(), pre_counted_no_edge);
+    p.mark_resolved_inplace_conflicts();
+
+#ifdef ENABLE_ONEDNN_FOR_GPU
+    // Upgrade G-impl-confirmed static oneDNN binary_mul_inplace to must_alias; clear non-confirmed (e.g. OCL) static mul specs.
+    for (const auto& node_ptr : p.get_processing_order()) {
+        auto& node = *node_ptr;
+        if (node.is_dynamic()) {
+            continue;
+        }
+        auto spec0 = node.get_port_binding(0);
+        if (spec0.is_own_storage() || spec0.relation != alias_relation::overwrite_optional ||
+            node.get_preferred_impl_type() != impl_types::onednn) {
+            continue;
+        }
+        const auto* impl = node.get_selected_impl();
+        bool confirmed = false;
+        if (impl != nullptr && impl->is_onednn() && spec0.edge_idx >= 0) {
+            const auto slots = get_compiled_post_op_slots(node.get_fused_primitives_onednn(),
+                                                          static_cast<size_t>(spec0.edge_idx),
+                                                          {onednn_post_op_type::binary_mul_inplace});
+            confirmed = slots.slot.has_value() && impl->is_binary_mul_inplace_post_op(slots.kinds, *slots.slot);
+        }
+        if (confirmed) {
+            spec0.certainty = binding_certainty::must_alias;
+            node.set_port_binding(0, spec0);
+        } else {
+            node.set_port_binding(0, port_binding_spec{});
+            mag.remove_edge(node, 0, spec0.edge_idx);
+        }
+    }
+    // Rebuild mag once if any static mul_inplace certainty was upgraded to must_alias so storage_graph reflects MUST_INPLACE.
+    mag = mutable_alias_graph::build(p);
+#endif
+
+    p.set_storage_graph(std::make_unique<storage_graph>(storage_graph::build(p, mag, *p.get_exec_axis())));
+
+#ifndef NDEBUG
+    // UIA-2a §3.2 C2 Debug assertion: port_binding_spec and _exec_mode must agree on every node
+    // (`noop_skip && relation == none` is permitted ONLY on all_users_are_shape_of nodes).
+    for (const auto* node_ptr : p.get_processing_order()) {
+        const auto& node = *node_ptr;
+        if (node.get_exec_mode() != exec_mode::noop_skip) {
+            continue;
+        }
+        bool any_alias_port = false;
+        for (const auto& sp : node.get_port_binding_specs()) {
+            if (sp.relation != alias_relation::none) {
+                any_alias_port = true;
+                break;
+            }
+        }
+        // Concat holder has slice_write specs on its predecessors rather than on concat's own port 0.
+        if (!any_alias_port && node.is_type<concatenation>()) {
+            any_alias_port = true;
+        }
+        if (!any_alias_port) {
+            const auto& users = node.get_users();
+            const bool all_shape_of = !users.empty() && std::all_of(users.begin(), users.end(), [](const program_node* u) {
+                return u != nullptr && u->is_type<shape_of>();
+            });
+            OPENVINO_ASSERT(all_shape_of,
+                            "[GPU] UIA-2a C2 invariant: node ",
+                            node.id(),
+                            " has exec_mode::noop_skip with no alias port_binding_spec, and is not an all_users_are_shape_of node");
+        }
+    }
+#endif
+
+#if defined(ENABLE_ONEDNN_FOR_GPU) && defined(INPLACE_CONFLICT_DEBUG_CHECKS)
+    if (const auto* rep = p.get_inplace_conflict_report()) {
+        for (const auto& e : rep->entries) {
+            if (!p.has_node(e.writer_id) || e.mem_dep < 0) {
+                continue;
+            }
+            const auto& n = p.get_node(e.writer_id);
+            if (n.is_dynamic()) {
+                continue;
+            }
+            if (const auto* impl = n.get_selected_impl(); impl != nullptr && impl->is_onednn()) {
+                OPENVINO_ASSERT(impl->post_op_structure_matches(get_compiled_post_op_slots(n.get_fused_primitives_onednn(), 0, {}).kinds),
+                                "[GPU] 1a I-1a-4: the rebuilt impl of ",
+                                n.id(),
+                                " does not match its frozen post-op list");
+            }
+            for (const auto& fe : n.get_fused_primitives_onednn()) {
+                const bool still_sum = (fe.op_type == onednn_post_op_type::sum || fe.op_type == onednn_post_op_type::optimized_sum);
+                const bool still_mul = (fe.op_type == onednn_post_op_type::binary_mul_inplace);
+                OPENVINO_ASSERT(!((e.origin == edge_origin::onednn_mul ? still_mul : still_sum) && fe.mem_dep == static_cast<size_t>(e.mem_dep)),
+                                "[GPU] 1a I-1a-4: ",
+                                n.id(),
+                                " still holds a frozen in-place post-op at the downgraded dependency ",
+                                e.mem_dep);
+            }
+        }
+    }
+#endif
+
+#if defined(ENABLE_ONEDNN_FOR_GPU) && defined(F5_DEBUG_CHECKS)
     // D1: I-F5-1 holds for every static node: a frozen sum survives only on a oneDNN impl and only if the decision function agrees.
     for (const auto& node_ptr : p.get_processing_order()) {
         const auto& node = *node_ptr;
@@ -343,8 +434,5 @@ void refreeze_onednn_inplace_post_ops::run(program& p) {
                             static_cast<int>(reason));
         }
     }
-#    endif  // F5_DEBUG_CHECKS
-#else
-    (void)p;
-#endif  // ENABLE_ONEDNN_FOR_GPU
+#endif  // F5_DEBUG_CHECKS
 }

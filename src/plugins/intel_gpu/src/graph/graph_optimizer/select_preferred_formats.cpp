@@ -7,6 +7,7 @@
 #include "intel_gpu/runtime/internal_properties.hpp"
 #include "pass_manager.h"
 #include "program_node.h"
+#include "inplace_proposal_guard.h"
 #include "permute_inst.h"
 #include "reorder_inst.h"
 #include "reshape_inst.h"
@@ -60,7 +61,7 @@ static void optimize_conv_permute(program_node& node) {
             pnode.init_preferred_fmt(1, 1);
             pnode.set_preferred_input_fmt(0, cldnn::format::byxf);
             pnode.set_preferred_output_fmt(0, cldnn::format::bfyx);
-            pnode.can_be_optimized(true);
+            inplace_proposal_guard::propose_view(pnode, 0, 0, binding_certainty::must_alias, offset_mode::zero, 0, exec_mode::noop_skip);
         }
     }
 }
@@ -119,7 +120,8 @@ static void optimize_permute_conv(program_node& node) {
     pnode.set_preferred_output_fmt(0, format::byxf);
 
     if (!pnode.has_fused_primitives()) {
-        pnode.can_be_optimized(true);
+        const auto cert = pnode.is_dynamic() ? binding_certainty::may_alias : binding_certainty::must_alias;
+        inplace_proposal_guard::propose_view(pnode, 0, 0, cert, offset_mode::zero, 0, exec_mode::noop_skip);
     }
 }
 

@@ -4,6 +4,7 @@
 
 #include "pass_manager.h"
 #include "program_helpers.h"
+#include "inplace_proposal_guard.h"
 #include "reshape_inst.h"
 #include <vector>
 #include <memory>
@@ -41,8 +42,16 @@ void handle_reshape::run(program& p) {
                 p.add_optimized_primitive_info(node.id());
                 p.extract_and_remove(node);
             } else if (input_lay.compatible(output_lay)) {
-                p.add_optimized_primitive_info(node.id());
-                node.can_be_optimized(true);
+                const bool dyn = node.is_dynamic();
+                if (inplace_proposal_guard::propose_view(node,
+                                                         0,
+                                                         0,
+                                                         dyn ? binding_certainty::may_alias : binding_certainty::must_alias,
+                                                         offset_mode::zero,
+                                                         0,
+                                                         dyn ? exec_mode::conditional_skip : exec_mode::noop_skip)) {
+                    p.add_optimized_primitive_info(node.id());
+                }
             }
         });
     }
