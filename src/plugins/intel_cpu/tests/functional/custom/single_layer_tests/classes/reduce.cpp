@@ -203,17 +203,13 @@ void ReduceNaNLayerTest::compare(const std::vector<ov::Tensor>& expected, const 
     }
 }
 
-bool ReduceNonFiniteLayerTest::isMin() const {
-    return reductionType == utils::ReductionType::Min;
-}
-
 void ReduceNonFiniteLayerTest::generate_inputs(const std::vector<ov::Shape>& shapes) {
     auto input = ov::Tensor(ov::element::f32, shapes.at(0));
     auto* data = input.data<float>();
     std::fill_n(data, input.get_size(), std::numeric_limits<float>::quiet_NaN());
     // Only the second reduction group contains an infinity.
     constexpr float inf = std::numeric_limits<float>::infinity();
-    data[input.get_size() - 1] = isMin() ? inf : -inf;
+    data[input.get_size() - 1] = reductionType == utils::ReductionType::Min ? inf : -inf;
     inputs = {{function->get_parameters().front(), input}};
 }
 

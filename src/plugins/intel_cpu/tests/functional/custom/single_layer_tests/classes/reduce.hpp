@@ -58,9 +58,6 @@ protected:
 class ReduceNonFiniteLayerTest : public ReduceNaNLayerTest {
 protected:
     void generate_inputs(const std::vector<ov::Shape>& shapes) override;
-
-private:
-    bool isMin() const;
 };
 
 const std::vector<bool>& keepDims();
