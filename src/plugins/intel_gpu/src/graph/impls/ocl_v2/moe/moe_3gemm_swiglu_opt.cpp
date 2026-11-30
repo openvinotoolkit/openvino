@@ -1248,7 +1248,8 @@ public:
         if (needs_grouped_gpu_mask_gen()) {
             add_stage(grouped_gemm_mask_gen, params);
     }
-        if (params.prog->get_config().get_moe_lookahead_prefetch() && cur_moe->_otd.lru_expert_num > 0) {
+        if (decode_impl == MoeGemmImpl::batched_gemv && params.prog->get_config().get_moe_lookahead_prefetch() &&
+            cur_moe->_otd.lru_expert_num > 0) {
             add_stage(mlp_gate_up_masked, params);
             add_stage(mlp_down_masked, params);
             add_stage(mlp_reduce_expert_order, params);
