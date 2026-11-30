@@ -294,12 +294,13 @@ TEST(unified_inplace_uia1a, T_UIA1_N18_i8_dq_runs_after_injected_exception) {
     EXPECT_ANY_THROW(net->execute());
     arm_fault("");  // disarm in any case (one-shot, but keep the process clean when nothing consumed it)
 
-    // exception path: flags and the shape-update marker are cleared, ARG_UPDATE_REQUIRED stays, nothing is restored to the ctor value
+    // exception path: the shape-update marker and SKIP are cleared, the change flags are re-raised (B-1), ARG_UPDATE_REQUIRED stays, nothing is restored to the ctor value
     for (const char* id : {"P", "dq", "fc1_out", "fc2_out"}) {
         auto inst = net->get_primitive(id);
-        EXPECT_FALSE(inst->get_flag(ExecutionFlags::SHAPE_CHANGED)) << id;
-        EXPECT_FALSE(inst->get_flag(ExecutionFlags::IMPL_CHANGED)) << id;
-        EXPECT_FALSE(inst->get_flag(ExecutionFlags::MEMORY_CHANGED)) << id;
+        // UIA-fix B-1: the exception path re-raises the construction time "everything changed" state (a retry has to redo update_impl / realloc)
+        EXPECT_TRUE(inst->get_flag(ExecutionFlags::SHAPE_CHANGED)) << id;
+        EXPECT_TRUE(inst->get_flag(ExecutionFlags::IMPL_CHANGED)) << id;
+        EXPECT_TRUE(inst->get_flag(ExecutionFlags::MEMORY_CHANGED)) << id;
         EXPECT_FALSE(inst->get_flag(ExecutionFlags::SKIP)) << id;
         EXPECT_FALSE(PrimitiveInstTestHelper::get_update_shape_done_by_other(inst)) << id;
     }
