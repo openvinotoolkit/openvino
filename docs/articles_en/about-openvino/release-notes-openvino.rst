@@ -314,7 +314,7 @@ OpenVINO Physical AI
 Other Changes and Known Issues
 ++++++++++++++++++++++++++++++
 
-* Released optimum-intel v2.2.0, compatible with OpenVINO 2026.5, available on `PyPI <https://pypi.org/project/optimum-intel/>`__.
+* The latest optimum-intel release at the time of OpenVINO 2026.5 is v2.2.0, which supports OpenVINO 2026.0 and later. It is available on `PyPI <https://pypi.org/project/optimum-intel/>`__.
 
 Jupyter Notebooks
 -----------------
