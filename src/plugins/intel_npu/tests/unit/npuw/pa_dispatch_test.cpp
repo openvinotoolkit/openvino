@@ -205,12 +205,6 @@ TEST(PADispatchRouting, MixedDispatchWithOneLongSubsequenceIsChunked) {
     EXPECT_TRUE(variants_serve(make_dispatch_of({1, 1, 200, 1}), kChunkSizes));
 }
 
-TEST(PADispatchRouting, DecodeBatchFillingAVariantIsChunked) {
-    const std::vector<std::size_t> chunk_sizes = {1024u, 128u, 8u, 4u, 1u};
-    EXPECT_TRUE(variants_serve(make_dispatch_of({1, 1, 1, 1}), chunk_sizes));
-    EXPECT_FALSE(variants_serve(make_dispatch_of({1, 1, 2, 1, 1}), chunk_sizes));
-}
-
 TEST(PADispatchRouting, NoVariantsOrNoTokensRunOneToOne) {
     EXPECT_FALSE(variants_serve(make_dispatch_of({7638}), {}));
     EXPECT_FALSE(variants_serve(make_dispatch_of({}), kChunkSizes));
