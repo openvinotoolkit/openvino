@@ -50,6 +50,20 @@ size_t get_vec_size(const RuntimeParams& params) {
     return vec_size;
 }
 
+// RotateHalf and RotateInterleaved take the head width from the data: fusions such as RoPEFusionGPTNEOX set
+// config.head_size to rotary_ndims, and RoPEFusionIOSlicing keeps it while widening the input to the whole head.
+size_t get_head_size(const RuntimeParams& params) {
+    const auto& config = params.typed_desc<rope>()->config;
+    if (config.is_qwen || config.is_chatglm || config.is_ltx_video) {
+        return config.head_size;
+    }
+    const auto& out_shape = params.get_output_layout(0).get_partial_shape();
+    if (out_shape.rank().is_static() && out_shape.size() > 0 && out_shape[out_shape.size() - 1].is_static()) {
+        return static_cast<size_t>(out_shape[out_shape.size() - 1].get_length());
+    }
+    return config.head_size;
+}
+
 // The fused RMSNorm reduction relies on the non-reversed GWS layout, which is only used when VEC_SIZE > 1.
 bool fused_rms_enabled(const RuntimeParams& params) {
     if (!params.typed_desc<rope>()->fuse_rms_norm) {
@@ -69,14 +83,18 @@ protected:
         auto desc = params.typed_desc<rope>();
 
         auto in_l = params.input_layouts[0];
-        jit.make("HEAD_SIZE", desc->config.head_size);
+        const auto head_size = get_head_size(params);
+        jit.make("HEAD_SIZE", head_size);
         jit.make("ROTARY_NDIMS", desc->config.rotary_ndims);
         jit.make("HALF_ROTARY_NDIMS", desc->config.rotary_ndims / 2);
         jit.make("COS_SIN_TABLE_OFFSET", (desc->config.cos_sin_ndims == (desc->config.rotary_ndims / 2)) ? 0 : desc->config.rotary_ndims / 2);
         jit.make("HEAD_COUNT", desc->config.head_cnt);
 
-        if (desc->config.head_size > desc->config.rotary_ndims) {
+        if (head_size > desc->config.rotary_ndims) {
             jit.make("ENABLE_IO_COPY", true);
+            if (params.get_input_layout(0).data_type != params.get_output_layout(0).data_type) {
+                jit.make("IO_COPY_CONVERT", true);
+            }
         }
 
         if (desc->gather_rank > 0) {

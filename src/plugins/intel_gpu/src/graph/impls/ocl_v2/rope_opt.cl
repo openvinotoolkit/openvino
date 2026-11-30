@@ -153,6 +153,35 @@
                                      input1[14], input2[14], input1[15], input2[15]); \
          outputv = CONVERT_BFLOAT16_AS_USHORT(_bf16p2, 16); } while (0)
 
+#ifdef ENABLE_IO_COPY
+// Copies the unrotated tail channels [ROTARY_NDIMS, HEAD_SIZE) of one head. The ROPE_TAIL_WORKERS work items that share
+// the same (b, h, p) take VEC_SIZE-wide chunks of the tail round-robin; a trailing partial chunk is copied element-wise.
+#define ROPE_TAIL_LEN     (HEAD_SIZE - ROTARY_NDIMS)
+#define ROPE_TAIL_WORKERS (HALF_ROTARY_NDIMS / VEC_SIZE)
+#if VEC_SIZE > 1 && !defined(IO_COPY_CONVERT)
+#define ROPE_COPY_TAIL(lane, in_base, out_base)                                                                      \
+    for (uint _tc = (lane) * VEC_SIZE; _tc + VEC_SIZE <= ROPE_TAIL_LEN; _tc += ROPE_TAIL_WORKERS * VEC_SIZE) {       \
+        CAT(vstore, VEC_SIZE)(CAT(vload, VEC_SIZE)(0, input + (in_base) + ROTARY_NDIMS + _tc), 0,                    \
+                              output + (out_base) + ROTARY_NDIMS + _tc);                                             \
+    }                                                                                                                \
+    for (uint _ti = ROPE_TAIL_LEN / VEC_SIZE * VEC_SIZE + (lane); _ti < ROPE_TAIL_LEN; _ti += ROPE_TAIL_WORKERS) {   \
+        output[(out_base) + ROTARY_NDIMS + _ti] = input[(in_base) + ROTARY_NDIMS + _ti];                             \
+    }
+#else
+#ifdef IO_COPY_CONVERT
+#define ROPE_TAIL_ELEMENT(src) TO_OUTPUT_TYPE(DECODE_INPUT0_COMPUTE_TYPE(src))
+#else
+#define ROPE_TAIL_ELEMENT(src) (src)
+#endif
+#define ROPE_COPY_TAIL(lane, in_base, out_base)                                                                      \
+    for (uint _ti = (lane); _ti < ROPE_TAIL_LEN; _ti += ROPE_TAIL_WORKERS) {                                         \
+        output[(out_base) + ROTARY_NDIMS + _ti] = ROPE_TAIL_ELEMENT(input[(in_base) + ROTARY_NDIMS + _ti]);          \
+    }
+#endif
+#else
+#define ROPE_COPY_TAIL(lane, in_base, out_base)
+#endif
+
 #ifdef CHATGLM
 KERNEL(rope_opt)(
     OPTIONAL_SHAPE_INFO_ARG const __global INPUT0_TYPE* input,
@@ -588,6 +617,7 @@ uint cos_sin_p = p;
     #endif
 #endif
 
+    ROPE_COPY_TAIL(r / VEC_SIZE, input_idx, output_idx)
 }
 #endif
 
@@ -702,6 +732,8 @@ KERNEL(rope_opt)(
     *(half16*)(output + output_idx + r + VEC_SIZE) = outputv2;
     #endif
 #endif
+
+    ROPE_COPY_TAIL(r / (2 * VEC_SIZE), input_idx, output_idx)
 }
 #endif
 
