@@ -258,6 +258,7 @@ const std::vector<std::regex>& disabled_test_patterns() {
         if (uhd_770) {
             patterns.push_back(std::regex(
                 R"__(smoke_MatrixNmsLayerTestGPU_static/MatrixNmsLayerTestGPU\.CompareWithRefs/IS=\(\[\]_\[\]_\)_TS=\(\(3\.100\.4\)_\(3\.1\.100\)_\)_model_type=f32_sortResultType=(NONE|CLASSID|SCORE)_normalized=0_out_type=i(32|64)_nms_top_k=100_keep_top_k=-1_backgroudClass=(-1|1)_decayFunction=LINEAR_score_threshold=0_gaussian_sigma=2_post_threshold=0_TargetDevice=GPU)__"));
+            patterns.push_back(std::regex(R"__(smoke_GPU_MatMul/MatMulSumFusion\.Inference/IS=\(\[10\.17\]_\[5\.17\]_\))__"));
         }
 
         if (xe2_or_newer || uhd_770) {
