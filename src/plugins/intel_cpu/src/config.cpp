@@ -643,6 +643,7 @@ void Config::applyRtInfo(const std::shared_ptr<const ov::Model>& model) {
         model->has_rt_info({"runtime_options", ov::hint::dynamic_quantization_group_size.name()})) {
         this->fcDynamicQuantizationGroupSize =
             model->get_rt_info<uint64_t>({"runtime_options", ov::hint::dynamic_quantization_group_size.name()});
+        this->fcDynamicQuantizationGroupSizeFromRtInfo = true;
     }
     if (!activationsScaleFactorSetExplicitly &&
         model->has_rt_info({"runtime_options", ov::hint::activations_scale_factor.name()})) {

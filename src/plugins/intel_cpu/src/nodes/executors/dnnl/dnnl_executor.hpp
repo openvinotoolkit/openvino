@@ -155,6 +155,8 @@ private:
             }
         };
 
+        // src scales computed at runtime (e.g. the native fp8 matmul, see DnnlFp8MatMulExecutor)
+        update(ARG_ATTR_SCALES | ARG_SRC, DNNL_ARG_ATTR_SCALES | DNNL_ARG_SRC);
         update(ARG_ATTR_POST_OP_DW | ARG_WEI, DNNL_ARG_ATTR_POST_OP_DW | DNNL_ARG_WEIGHTS);
         update(ARG_ATTR_POST_OP_DW | ARG_BIAS, DNNL_ARG_ATTR_POST_OP_DW | DNNL_ARG_BIAS);
 

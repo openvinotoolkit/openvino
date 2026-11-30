@@ -45,6 +45,10 @@
 #include "transformations/op_conversions/convert_grouped_matmul_to_gather_matmul.hpp"
 #include "utils/precision_support.h"
 
+#if defined(OPENVINO_ARCH_X86_64)
+#    include "x64/pass/fp8_activation_quant_fc.hpp"
+#endif
+
 namespace ov::intel_cpu {
 
 inline void ConvertToCPUSpecificOpset(std::shared_ptr<ov::Model>& model, const Config& config) {
@@ -148,6 +152,15 @@ inline void ConvertToCPUSpecificOpset(std::shared_ptr<ov::Model>& model, const C
     }
 #else
     CPU_REGISTER_PASS_COMMON(manager, ov::pass::MoveFCReshapeToWeights<ov::op::internal::FullyConnected>);
+#endif
+#if defined(OPENVINO_ARCH_X86_64)
+    // Native f8 x f8 FC: feed the static fp8 activation (decomposed FakeConvert) to the FC, or drop it for runtime
+    // quantization if the DQ group size is set explicitly. Runs before ConvertToPowerStatic hides scalar Multiplies.
+    if (hasFp8NativeMatmulSupport() && config.fcDynamicQuantizationGroupSize != 0) {
+        const bool useStaticScale =
+            !config.fcDynamicQuantizationGroupSizeSetExplicitly && !config.fcDynamicQuantizationGroupSizeFromRtInfo;
+        CPU_REGISTER_PASS_X64(manager, Fp8ActivationQuantizationFC, useStaticScale);
+    }
 #endif
     CPU_REGISTER_PASS_COMMON(manager, AlignMatMulInputRanks);
     CPU_REGISTER_PASS_COMMON(manager, ConvertTileToSeqTiles);

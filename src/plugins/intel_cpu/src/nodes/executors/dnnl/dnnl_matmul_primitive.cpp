@@ -246,6 +246,16 @@ static DnnlPrimitiveAttrs createPrimitiveAttrs(const MatMulAttrs& attrs,
     if (useWeightsDecompression) {
         primAttrs.attr.set_fpmath_mode(fpmath_mode::any, true);
     }
+
+    if (DnnlMatMulPrimitive::useSrcGroupScales(attrs)) {
+        // Native fp8 matmul: symmetric src scales per (row, K group). The mask covers every src dim (including a
+        // batch dim of 3D activations, which gets its own scales), the groups only split K.
+        const auto srcRank =
+            std::max({srcDesc->getShape().getRank(), weiDesc->getShape().getRank(), dstDesc->getShape().getRank()});
+        const int srcScaleMask = (1 << srcRank) - 1;
+        const auto groupSize = static_cast<dnnl::memory::dim>(attrs.dynamicQuantizationGroupSize);
+        primAttrs.attr.set_scales(DNNL_ARG_SRC, srcScaleMask, {1, groupSize}, dnnl::memory::data_type::f32);
+    }
     // by default fp16 matmul ACL kernels accumulate into fp32
     // the default behaviour is changed by using f16 accumulator to improve performance
 #if defined(OPENVINO_ARCH_ARM) || defined(OPENVINO_ARCH_ARM64)
@@ -282,7 +292,9 @@ static dnnl::matmul::primitive_desc createDescriptorInternalAsFc(const dnnl::mem
 
     auto idt = inputDesc.get_data_type();
     auto wdt = idt;
-    if (useWeightsDecompression) {
+    // fp8 src (native fp8 matmul): f8 x f8 with weights of either fp8 type
+    const bool fp8Src = any_of(idt, dnnl::memory::data_type::f8_e4m3, dnnl::memory::data_type::f8_e5m2);
+    if (useWeightsDecompression || fp8Src) {
         wdt = weightDesc.get_data_type();
     } else if (any_of(idt, dnnl::memory::data_type::u8, dnnl::memory::data_type::s8)) {
         wdt = memory::data_type::s8;
@@ -625,6 +637,11 @@ DnnlShapeAgnosticDataPtr DnnlMatMulPrimitive::createShapeAgnosticData(const MatM
     auto dstDesc = memory.at(ARG_DST)->getDescPtr();
     const auto& biasDesc = memory.at(ARG_BIAS)->getDescPtr();
 
+    if (useSrcGroupScales(attrs)) {
+        OPENVINO_ASSERT(
+            any_of(srcDesc->getPrecision(), f8e4m3, f8e5m2) && any_of(weiDesc->getPrecision(), f8e4m3, f8e5m2),
+            "DnnlMatMulPrimitive: src scales are implemented for the native fp8 matmul only");
+    }
     const auto useWeightsDecompression = useWeightsDecompressionImpl(srcDesc->getPrecision(), weiDesc->getPrecision());
     const auto postOpData =
         createPrimitiveAttrs(attrs, memory, context, useWeightsDecompression, attrs.weightsNonTransposed);
