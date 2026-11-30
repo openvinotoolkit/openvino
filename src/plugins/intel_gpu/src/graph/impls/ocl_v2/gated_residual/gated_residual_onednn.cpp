@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#ifdef ENABLE_ONEDNN_FOR_GPU
+#ifdef OV_GPU_WITH_ONEDNN_MICROKERNELS
 
 #    include "gated_residual_onednn.hpp"
 
@@ -126,8 +126,8 @@ private:
 
         // T = SiLU(acc / C): both run on the f32 accumulator before the f16 store.
         dnnl::post_ops ops;
-        ops.append_eltwise(dnnl::algorithm::eltwise_linear, 1.0f / static_cast<float>(problem.branches), 0.0f);
-        ops.append_eltwise(dnnl::algorithm::eltwise_swish, 1.0f, 0.0f);
+        ops.append_eltwise(dnnl::algorithm::eltwise_linear, 1.0F / static_cast<float>(problem.branches), 0.0F);
+        ops.append_eltwise(dnnl::algorithm::eltwise_swish, 1.0F, 0.0F);
         dnnl::primitive_attr attr;
         attr.set_post_ops(ops);
         attr.set_scratchpad_mode(dnnl::scratchpad_mode::user);
@@ -219,4 +219,4 @@ void clear_cache() {
 
 }  // namespace ov::intel_gpu::ocl::gr_onednn
 
-#endif  // ENABLE_ONEDNN_FOR_GPU
+#endif  // OV_GPU_WITH_ONEDNN_MICROKERNELS

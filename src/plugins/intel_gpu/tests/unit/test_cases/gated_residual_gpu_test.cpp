@@ -272,7 +272,7 @@ const std::string ocl_path;
 
 /// Without the debug option `auto` is the only routing: such a run is skipped where auto can take the oneDNN path.
 bool auto_may_use_onednn(size_t rows) {
-#ifdef ENABLE_ONEDNN_FOR_GPU
+#ifdef OV_GPU_WITH_ONEDNN_MICROKERNELS
     return ocl_path.empty() && get_test_engine().get_device_info().supports_immad && rows > 16;
 #else
     return false;
@@ -401,7 +401,7 @@ TEST_P(gated_residual_read_test, matches_fp32_reference) {
 class gated_residual_onednn_read_test : public ::testing::TestWithParam<gr_read_case> {};
 
 TEST_P(gated_residual_onednn_read_test, matches_fp32_reference) {
-#ifdef ENABLE_ONEDNN_FOR_GPU
+#ifdef OV_GPU_WITH_ONEDNN_MICROKERNELS
     const auto tc = GetParam();
     if (!gr_available() || !get_test_engine().get_device_info().supports_immad || !caps::uses_dpas_read(tc.L, gr_systolic())) {
         GTEST_SKIP() << "the oneDNN READ needs the systolic READ kernels and oneDNN micro-GEMMs";
@@ -413,14 +413,14 @@ TEST_P(gated_residual_onednn_read_test, matches_fp32_reference) {
     stages.emplace_back("UP_MICRO");
     ASSERT_NO_FATAL_FAILURE(check_read_case(tc, "onednn", &stages));
 #else
-    GTEST_SKIP() << "built without oneDNN for GPU";
+    GTEST_SKIP() << "built without the oneDNN microkernels";
 #endif
 }
 
 /// `auto` on large f16 weights (D = 5120, L = 640; the same on discrete and integrated GPUs): decode rows and 33..127 rows run
 /// OpenCL, 17..32 rows and from 128 rows on the oneDNN path.
 TEST(gated_residual_auto_path, large_f16_weights) {
-#ifdef ENABLE_ONEDNN_FOR_GPU
+#ifdef OV_GPU_WITH_ONEDNN_MICROKERNELS
     if (!gr_available() || !get_test_engine().get_device_info().supports_immad || !caps::uses_dpas_read(640, gr_systolic())) {
         GTEST_SKIP() << "the oneDNN READ needs the systolic READ kernels and oneDNN micro-GEMMs";
     }
@@ -431,7 +431,7 @@ TEST(gated_residual_auto_path, large_f16_weights) {
         ASSERT_NO_FATAL_FAILURE(check_read_case(gr_read_case{rows, 5120, 640, false}, "", &stages));
     }
 #else
-    GTEST_SKIP() << "built without oneDNN for GPU";
+    GTEST_SKIP() << "built without the oneDNN microkernels";
 #endif
 }
 
@@ -439,7 +439,7 @@ TEST(gated_residual_auto_path, large_f16_weights) {
 /// gr_fold_f16_rows_per_eu (40) rows per EU the single kernel with the folded gain (PRESCALE + READ_DPAS) instead, whose weights stay cache
 /// resident while the oneDNN READ round-trips Rbar through memory.
 TEST(gated_residual_auto_path, small_f16_weights_discrete) {
-#ifdef ENABLE_ONEDNN_FOR_GPU
+#ifdef OV_GPU_WITH_ONEDNN_MICROKERNELS
     const auto& info = get_test_engine().get_device_info();
     if (!gr_available() || !info.supports_immad || !caps::uses_dpas_read(64, gr_systolic()) || info.dev_type != cldnn::device_type::discrete_gpu) {
         GTEST_SKIP() << "the routing under test is that of a discrete GPU with systolic arrays and oneDNN";
@@ -460,7 +460,7 @@ TEST(gated_residual_auto_path, small_f16_weights_discrete) {
         }
     }
 #else
-    GTEST_SKIP() << "built without oneDNN for GPU";
+    GTEST_SKIP() << "built without the oneDNN microkernels";
 #endif
 }
 
@@ -505,8 +505,8 @@ INSTANTIATE_TEST_SUITE_P(smoke,
                                            gr_read_case{1111, 128, 64, true},   // single kernel, partial 32-row tile
                                            gr_read_case{700, 640, 320, false},  // single kernel, production-like width
                                            // from 40 rows per EU: prescaled W_down / W_inject, folded-gain single kernel
-                                           gr_read_case{4001, 640, 320, true},  // production width, partial 32-row tile
-                                           gr_read_case{4100, 64, 32, false},   // no write gate
+                                           gr_read_case{4001, 640, 320, true},      // production width, partial 32-row tile
+                                           gr_read_case{4100, 64, 32, false},       // no write gate
                                            gr_read_case{4096, 64, 32, true, true},  // model cache
                                            // L=16 keeps these on gr_read.cl; above 32 rows one work-group owns
                                            // several rows, the last group only partially filled.
@@ -959,7 +959,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_scalar, gated_residual_quant_test, ::testing::Val
 class gated_residual_onednn_quant_test : public ::testing::TestWithParam<gr_quant_case> {};
 
 TEST_P(gated_residual_onednn_quant_test, matches_fp32_reference) {
-#if defined(ENABLE_ONEDNN_FOR_GPU) && defined(GPU_DEBUG_CONFIG)
+#if defined(OV_GPU_WITH_ONEDNN_MICROKERNELS) && defined(GPU_DEBUG_CONFIG)
     if (!gr_compression_available() || !get_test_engine().get_device_info().supports_immad) {
         GTEST_SKIP() << "the oneDNN READ needs an Xe2+ systolic GPU with oneDNN micro-GEMMs";
     }
@@ -1178,16 +1178,17 @@ TEST_P(gated_residual_read_range_test, matches_fp32_reference) {
     std::vector<float> ref_gate;
     reference_read(p, residual, gain, wd, wu, tc.write_gate ? &wi : nullptr, ref_mixed, ref_gate);
     const auto run = run_gr_read(p, residual, gain, weights, tc.write_gate, tc.path);
-    // `rows == 0` runs `auto` on rows enough for the single kernel; a discrete GPU with oneDNN takes the oneDNN READ there instead
-    // (gr_auto_onednn from 128 rows), which the forced "single" cases below cover.
-    bool auto_is_onednn = false;
-#ifdef ENABLE_ONEDNN_FOR_GPU
-    const auto& dev_info = get_test_engine().get_device_info();
-    auto_is_onednn = dev_info.supports_immad && dev_info.dev_type == cldnn::device_type::discrete_gpu && p.rows >= 128;
-#endif
-    if (gr_systolic() && (tc.path == "single" || (tc.path.empty() && tc.rows == 0 && !auto_is_onednn))) {
+    if (gr_systolic() && (tc.path == "single" || (tc.path.empty() && tc.rows == 0))) {
         ASSERT_FALSE(run.stages.empty());
-        EXPECT_EQ(run.stages.back(), "READ_DPAS");
+        const auto& last = run.stages.back();
+        if (tc.path == "single") {
+            EXPECT_EQ(last, "READ_DPAS");
+        } else {
+            // `rows == 0` runs `auto` on rows enough for the single kernel, never for the 3-dispatch pipeline (its last stage is UP_PROJ).
+            // Where auto takes the oneDNN READ instead (a discrete GPU from 128 rows, an integrated GPU below 512 rows) the last stage is
+            // UP_MICRO; the forced "single" cases cover the single kernel there.
+            EXPECT_TRUE(last == "READ_DPAS" || last == "UP_MICRO") << last;
+        }
     }
 
     auto check = [](const std::vector<ov::float16>& out, const std::vector<float>& ref, const char* what) {
@@ -1964,6 +1965,7 @@ TEST(gated_residual_quant_ab, DISABLED_weights) {
 // is the time per call of NL * REPS back-to-back executions drained by one finish (all kernels, oneDNN included; equals the GPU time
 // while the host enqueues faster than the GPU runs), `host_us` the time the enqueue loop alone took per call.
 // Env: GR_PATH_AB_ROWS=1,8,17 GR_PATH_AB_D=5120,2560 GR_PATH_AB_L=640 GR_PATH_AB_GATE=1 GR_PATH_AB_PATHS=ocl3,single,onednn
+#ifdef GPU_DEBUG_CONFIG  // the test selects the READ path with a debug option; without it only its helpers would be unused
 namespace path_ab {
 
 std::vector<size_t> parse_list(const char* env, std::vector<size_t> fallback) {
@@ -1987,6 +1989,7 @@ struct path_run {
 };
 
 }  // namespace path_ab
+#endif  // GPU_DEBUG_CONFIG
 
 TEST(gated_residual_path_ab, DISABLED_read_paths) {
 #ifndef GPU_DEBUG_CONFIG
@@ -2236,6 +2239,10 @@ TEST_P(gated_residual_decomposed_read_test, fuses_and_matches_reference) {
     }
     const bool with_write_gate = std::get<0>(GetParam());
     const bool static_rows = std::get<1>(GetParam());
+    if (static_rows && !get_test_engine().get_device_info().supports_immad) {
+        // Without immad a static f16 ReduceSum is converted to a Pooling before the fusion runs; dynamic shapes are not.
+        GTEST_SKIP() << "static-shape GatedResidual fusion is not available without immad";
+    }
 
     const size_t C = kBranches;
     const size_t D = 64;

@@ -4,7 +4,7 @@
 
 #pragma once
 
-#ifdef ENABLE_ONEDNN_FOR_GPU
+#ifdef OV_GPU_WITH_ONEDNN_MICROKERNELS
 
 #    include <cstddef>
 
@@ -56,4 +56,4 @@ void clear_cache();
 
 }  // namespace ov::intel_gpu::ocl::gr_onednn
 
-#endif  // ENABLE_ONEDNN_FOR_GPU
+#endif  // OV_GPU_WITH_ONEDNN_MICROKERNELS

@@ -24,7 +24,7 @@
 #include "intel_gpu/primitives/gated_residual_caps.hpp"
 #include "intel_gpu/runtime/debug_configuration.hpp"
 #include "registry/implementation_manager.hpp"
-#ifdef ENABLE_ONEDNN_FOR_GPU
+#ifdef OV_GPU_WITH_ONEDNN_MICROKERNELS
 #    include "gated_residual_onednn.hpp"
 #    include "micro_utils.hpp"
 #endif
@@ -148,11 +148,13 @@ GrTier gr_up_tier(size_t num_rows) {
     return num_rows <= gr_decode_rows ? GrTier::decode : GrTier::wide;
 }
 
+#ifdef OV_GPU_WITH_ONEDNN_MICROKERNELS
 /// Tier of the gate-only dispatch of the oneDNN READ (its DOWN_PROJ is a matmul without the write-gate column tile): the split-K
 /// one while the token tiles do not fill the GPU.
 GrTier onednn_gate_tier(size_t num_rows, const cldnn::device_info& info) {
     return num_rows <= gr_mid_max_rows(info) ? GrTier::mid : GrTier::wide;
 }
+#endif
 
 struct GrGemmTiling {
     size_t tm;             // tokens per subgroup
@@ -397,7 +399,7 @@ bool gr_integrated(const RuntimeParams& params) {
 /// The oneDNN READ needs the dpas kernels, IMMAD and oneDNN enabled in the config (its stream needs the in-order queue that comes with
 /// it). The weights are f16 or compressed: both GEMMs dequantize them on the fly.
 bool gr_onednn_eligible(const RuntimeParams& params) {
-#ifdef ENABLE_ONEDNN_FOR_GPU
+#ifdef OV_GPU_WITH_ONEDNN_MICROKERNELS
     return params.typed_desc<gated_residual>()->mode != gated_residual::Mode::WRITE && can_use_dpas_gr_read(params) &&
            params.get_device_info().supports_immad && params.get_program().get_config().get_use_onednn();
 #else
@@ -1242,7 +1244,7 @@ private:
 // ---------------------------------------------------------------------------
 // UP_PROJ of the oneDNN READ on a micro-GEMM
 // ---------------------------------------------------------------------------
-#ifdef ENABLE_ONEDNN_FOR_GPU
+#ifdef OV_GPU_WITH_ONEDNN_MICROKERNELS
 /// mixed = (1/C) * sum_c sigmoid(T . W_up[c]^T) * Rbar[c]: one micro-GEMM per branch inside one work-group, with the sigmoid, the
 /// product with Rbar and the branch sum applied to the accumulator tile in registers (gr_up_micro.cl). W_up is f16 or compressed
 /// (the micro-GEMM dequantizes it with the scales / zero points while loading). The variants differ in the micro-kernel tiling,
@@ -1252,16 +1254,27 @@ public:
     enum class Variant { decode, mid, wide };
 
     static Variant variant_for(size_t rows) {
-        return rows <= gr_decode_rows ? Variant::decode : rows <= gr_up_micro_mid_rows ? Variant::mid : Variant::wide;
+        if (rows <= gr_decode_rows) {
+            return Variant::decode;
+        }
+        return rows <= gr_up_micro_mid_rows ? Variant::mid : Variant::wide;
+    }
+
+    static const char* variant_name(Variant variant) {
+        switch (variant) {
+        case Variant::decode:
+            return "decode";
+        case Variant::mid:
+            return "mid";
+        case Variant::wide:
+            break;
+        }
+        return "wide";
     }
 
     /// `pd`: W_up was dequantized into the f16 scratch matrix WU_F16.
     explicit GrUpMicroGenerator(Variant variant, bool pd = false)
-        : GrGenerator("gr_up_micro",
-                      std::string(pd ? "pd_" : "") + (variant == Variant::decode ? "decode"
-                                                      : variant == Variant::mid  ? "mid"
-                                                                                 : "wide"),
-                      /*large_grf=*/false),
+        : GrGenerator("gr_up_micro", std::string(pd ? "pd_" : "") + variant_name(variant), /*large_grf=*/false),
           m_variant(variant),
           m_pd(pd) {}
 
@@ -1413,7 +1426,7 @@ private:
         if (gr_weight_type(params) != GrWType::f16 && !pd) {
             constexpr int per_matrix = 2;  // scales / zero points are 2D [G, m] matrices
             problem.Ta_scale = micro::Type::f16;
-            problem.A_scale.setAlignment(static_cast<int>(problem.Ta_scale.size()));
+            problem.A_scale.setAlignment(problem.Ta_scale.size());
             problem.A_scale.layout = micro::MatrixLayout::N;
             problem.asPtrDims = per_matrix;
             problem.aqGroupM = 1;
@@ -1422,7 +1435,7 @@ private:
             const auto layout = gr_read_layout(params);
             if (layout.has_zp) {
                 problem.Tao = micro_type(params.get_input_layout(GrOp::ReadInputIdx::ZP_UP).data_type);
-                problem.AO.setAlignment(problem.Tao == micro::Type::u4 || problem.Tao == micro::Type::s4 ? 1 : static_cast<int>(problem.Tao.size()));
+                problem.AO.setAlignment(problem.Tao == micro::Type::u4 || problem.Tao == micro::Type::s4 ? 1 : problem.Tao.size());
                 problem.AO.layout = micro::MatrixLayout::N;
                 problem.aoPtrDims = per_matrix;
                 problem.aOffset = micro::ABOffset::Calc;
@@ -1465,7 +1478,7 @@ private:
     Variant m_variant;
     bool m_pd;
 };
-#endif  // ENABLE_ONEDNN_FOR_GPU
+#endif  // OV_GPU_WITH_ONEDNN_MICROKERNELS
 
 // ---------------------------------------------------------------------------
 // Weight dequantization into an f16 scratch matrix (see gr_pd_min_rows)
@@ -1643,7 +1656,7 @@ public:
     Stage::Ptr gr_dq_inject_g = make_stage<GrDequantInjectGenerator>(true);  // for gr_read_dpas_pd with the folded gain
     Stage::Ptr gr_gate_mid = make_stage<GrGateProjGenerator>(GrTier::mid);
     Stage::Ptr gr_gate_wide = make_stage<GrGateProjGenerator>(GrTier::wide);
-#ifdef ENABLE_ONEDNN_FOR_GPU
+#ifdef OV_GPU_WITH_ONEDNN_MICROKERNELS
     // UP_PROJ of the oneDNN READ
     Stage::Ptr gr_up_micro_decode = make_stage<GrUpMicroGenerator>(GrUpMicroGenerator::Variant::decode);
     Stage::Ptr gr_up_micro_mid = make_stage<GrUpMicroGenerator>(GrUpMicroGenerator::Variant::mid);
@@ -1697,7 +1710,7 @@ public:
             }
             return stages;
         }
-#ifdef ENABLE_ONEDNN_FOR_GPU
+#ifdef OV_GPU_WITH_ONEDNN_MICROKERNELS
         if (p.onednn) {
             // the DOWN_PROJ matmul runs between RBAR and the following stage, see execute_onednn_read()
             if (p.pd_up) {
@@ -1760,7 +1773,7 @@ public:
         return tier == GrTier::mid ? gr_gate_mid : gr_gate_wide;
     }
 
-#ifdef ENABLE_ONEDNN_FOR_GPU
+#ifdef OV_GPU_WITH_ONEDNN_MICROKERNELS
     Stage::Ptr& up_micro_stage(size_t rows, bool pd) {
         switch (GrUpMicroGenerator::variant_for(rows)) {
         case GrUpMicroGenerator::Variant::decode:
@@ -1814,7 +1827,7 @@ public:
             // WI_F16: row-major [C, C*D]; for the single kernel on predequantized weights the packed one-tile layout (16 rows)
             f16_buffer(p.dq_inject || (p.fold && desc->produce_write_gate), (p.pd && p.single ? gr_dpas_n : desc->hc_count) * cd),
         };
-#ifdef ENABLE_ONEDNN_FOR_GPU
+#ifdef OV_GPU_WITH_ONEDNN_MICROKERNELS
         if (p.onednn) {
             const auto scratchpad = gr_onednn::down_scratchpad_bytes(params.get_program().get_engine(), onednn_down_problem(params, rows));
             descs.emplace_back(std::max<size_t>(1, scratchpad), ov::element::u8);  // DNNL_SCRATCH
@@ -1823,7 +1836,7 @@ public:
         return descs;
     }
 
-#ifdef ENABLE_ONEDNN_FOR_GPU
+#ifdef OV_GPU_WITH_ONEDNN_MICROKERNELS
     static gr_onednn::DownProblem onednn_down_problem(const RuntimeParams& params, size_t rows) {
         const auto desc = params.typed_desc<gated_residual>();
         const size_t cd = desc->hc_count * desc->hidden_size;
