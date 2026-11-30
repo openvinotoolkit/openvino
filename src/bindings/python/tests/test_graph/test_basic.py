@@ -359,6 +359,23 @@ def test_node_friendly_name():
     assert (dummy_node.get_friendly_name() == "new_name")
 
 
+def test_positional_name_sets_friendly_name():
+    param = ops.parameter([2], np.float32, "positional_param")
+    assert param.friendly_name == "positional_param"
+    # unary_op, binary_op and plain nameable_op wrappers
+    assert ops.relu(param, "positional_relu").friendly_name == "positional_relu"
+    assert ops.add(param, param, "numpy", "positional_add").friendly_name == "positional_add"
+    assert ops.matmul(param, param, False, False, "positional_matmul").friendly_name == "positional_matmul"
+    # keyword names keep working
+    assert ops.relu(param, name="keyword_relu").friendly_name == "keyword_relu"
+
+
+def test_positional_non_string_name_is_ignored():
+    # Values that are not strings in the name position were always ignored; keep it that way.
+    node = ops.constant([1], np.int32, [1])
+    assert node.friendly_name.startswith("Constant")
+
+
 def test_node_output():
     input_array = np.array([0, 1, 2, 3, 4, 5])
     splits = 3
