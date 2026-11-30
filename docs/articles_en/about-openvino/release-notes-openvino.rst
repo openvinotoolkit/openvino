@@ -314,7 +314,7 @@ OpenVINO Physical AI
 Other Changes and Known Issues
 ++++++++++++++++++++++++++++++
 
-* Released optimum-intel v2.2.0, compatible with OpenVINO 2026.5, available on `PyPI <https://pypi.org/project/optimum-intel/>`__.
+* The latest optimum-intel release at the time of OpenVINO 2026.5 is v2.2.0, which supports OpenVINO 2026.0 and later. It is available on `PyPI <https://pypi.org/project/optimum-intel/>`__.
 
 Jupyter Notebooks
 -----------------
@@ -387,6 +387,26 @@ Known Issues
 | ID: 199919
 | Description:
 | The yolo26s-obb model in INT8 may fail on GPU on Intel® Core™ Ultra Processors (Series 3, Series 2), and Intel® Arc™ A-Series Graphics on Ubuntu 24 and Ubuntu 26 when using OpenVINO 2026.5.
+
+| **Component: NPU Plugin**
+| ID: 197788
+| Description:
+| The llama-3.2-3b-instruct model in INT4 weights performs slower on NPU device on Intel® Core™ Ultra Processors (Series 1, Series 2) using OpenVINO 2026.5, compared to the previous OpenVINO release. Suggested workaround is to use OpenVINO 2026.4.1 for this model and platforms.
+
+| **Component: NPU NN Compiler**
+| ID: 200264
+| Description:
+| The minicpm-ocr-1.0 model isn't able to get compiled on NPU on Intel® Core™ Ultra Processors (Series 1, Series 2). For this model the supported devices are Intel® Core™ Ultra Processors (Series 3) and more recent ones.
+
+| **Component: NPU Plugin**
+| ID: 200255
+| Description:
+| The minicpm5-2b model returns inaccurate results on Intel® NPU in INT4 channel-wise quantization. The recommended quantization for this model is INT4 group-wise with group size 128, symmetrical one.
+
+| **Component: NPU Plugin**
+| ID: 199558
+| Description:
+| The granite-4.0-1B model returns inaccurate results on Intel® NPU in INT4 channel-wise quantization. The recommended quantization for this model is INT4 group-wise with group size 128, symmetrical one.
 
 
 Previous 2026 releases
@@ -1670,8 +1690,6 @@ Deprecated and to be removed in the future
 * OpenVINO Model Server:
 
   * The dedicated OpenVINO operator for Kubernetes and OpenShift is now deprecated in favor of the recommended KServe operator. The OpenVINO operator will remain functional in upcoming OpenVINO™ Model Server releases but will no longer be actively developed. Since KServe provides broader capabilities, no loss of functionality is expected. On the contrary, more functionalities will be accessible and migration between other serving solutions and OpenVINO Model Server will be much easier.
-
-  * `Directed Acyclic Graph Scheduler <https://docs.openvino.ai/2025/model-server/ovms_docs_dag.html>`__ will be deprecated in favor of pipelines managed by MediaPipe scheduler and will be removed in 2026.3. That approach gives more flexibility, includes wider range of calculators and has support for using processing accelerators.
 
 * OpenVINO™ GenAI:
 
