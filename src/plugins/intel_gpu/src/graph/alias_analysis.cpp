@@ -1834,11 +1834,17 @@ pool_request storage_graph::make_output_request(const program_node& n, uint16_t 
     r.eligible = m_unified_active && interval_eligible(n);
     if (const auto* k = class_of(n, port)) {
         r.class_root = k->root;
-        if (const auto it = m_tensor_iv.find(r.tkey); it != m_tensor_iv.end()) {
-            r.interval = it->second;
-        }
+        r.interval = tensor_interval(n, port);
     }
     return r;
+}
+
+pool_interval storage_graph::tensor_interval(const program_node& n, uint16_t port) const {
+    if (!m_unified_active) {
+        return {};
+    }
+    const auto it = m_tensor_iv.find(tensor_key::make(to_uid32(n), tensor_space::output, port));
+    return it != m_tensor_iv.end() ? it->second : pool_interval{};
 }
 
 pool_request storage_graph::make_internal_request(const program_node& n, uint16_t index) const {

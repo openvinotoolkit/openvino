@@ -190,6 +190,10 @@ public:
     bool does_node_need_lockable_output(const primitive_id& id) const;
     // Returns whether the buffer of network output `output_id` may be the buffer of network input `input_id`.
     bool may_alias(const primitive_id& output_id, const primitive_id& input_id) const;
+    // UIA-3b-rem (S-A2): Debug-only shadow counter of output chain members that are outside the storage class of the output tensor (0 in Release).
+    uint64_t get_output_chain_foreign_members() const {
+        return _output_chain_foreign_members;
+    }
     std::shared_ptr<primitive_inst> get_primitive(const primitive_id& id);
     std::shared_ptr<const primitive_inst> get_primitive(const primitive_id& id) const;
     std::string get_primitive_info(const primitive_id& id) const;
@@ -341,6 +345,7 @@ private:
     std::list<std::shared_ptr<primitive_inst>> _exec_order;
     // First position of each primitive in _exec_order.
     std::unordered_map<const primitive_inst*, size_t> _exec_positions;
+    uint64_t _output_chain_foreign_members = 0;
     std::list<std::shared_ptr<primitive_inst>> _data_outputs;
 
     ov::intel_gpu::VariablesMap _variables_states;

@@ -619,6 +619,33 @@ std::vector<primitive_inst*> network::build_output_chain(std::shared_ptr<primiti
     std::stack<std::pair<const primitive_inst*, size_t>> candidates;
     auto& eng = get_engine();
 
+    // UIA-3b-rem (S-A2, deviation 10): shadow check only. The chain is built from the runtime buffers (is_the_same_buffer) and stays that way; in a
+    // unified_active program every member the main traversal adds (mutable_data chains excluded) is expected to live in the storage class of the
+    // output tensor. A foreign member is counted (Debug only), never thrown: OC-1 (an unallocated dynamic output pulls in shape dependencies) makes
+    // the count non-zero on legitimate graphs.
+    const storage_graph* shadow_sg = nullptr;
+    const storage_class* shadow_cls = nullptr;
+#ifndef NDEBUG
+    if (_program != nullptr) {
+        shadow_sg = _program->get_storage_graph();
+        if (shadow_sg != nullptr && shadow_sg->unified_active()) {
+            shadow_cls = shadow_sg->class_of(p_inst->get_node(), static_cast<int32_t>(port));
+        } else {
+            shadow_sg = nullptr;
+        }
+    }
+#endif
+    auto shadow_check = [&](const primitive_inst* inst, size_t inst_port) {
+        if (shadow_sg == nullptr || shadow_cls == nullptr) {
+            return;
+        }
+        if (shadow_sg->class_of(inst->get_node(), static_cast<int32_t>(inst_port)) != shadow_cls) {
+            ++_output_chain_foreign_members;
+            GPU_DEBUG_LOG << "[UIA-3b-rem] output chain member " << inst->id() << " port " << inst_port
+                          << " is not in the storage class of the output tensor" << std::endl;
+        }
+    };
+
     const auto& mem_orig = p_inst->output_memory_ptr(port);
 
     auto add_mdata_chain = [&](primitive_inst* p_inst) {
@@ -668,6 +695,7 @@ std::vector<primitive_inst*> network::build_output_chain(std::shared_ptr<primiti
             auto* nc_cand = const_cast<primitive_inst*>(cand);
             chain.push_back(nc_cand);
             note_port(nc_cand, cand_port);
+            shadow_check(nc_cand, cand_port);
             add_mdata_chain(nc_cand);
         }
 
@@ -693,6 +721,7 @@ std::vector<primitive_inst*> network::build_output_chain(std::shared_ptr<primiti
                         auto* nc_dep = const_cast<primitive_inst*>(dep.first);
                         chain.push_back(nc_dep);
                         note_port(nc_dep, dep_port);
+                        shadow_check(nc_dep, dep_port);
                         add_mdata_chain(nc_dep);
                     }
                 }
@@ -856,13 +885,22 @@ bool network::may_alias(const primitive_id& output_id, const primitive_id& input
     // Walk back from the output to the primitives that actually write its buffer; none of them
     // may be restricted from sharing a buffer with the input.
     const auto input_uid = static_cast<uint32_t>(input->get_node().get_unique_id());
-    std::unordered_set<const primitive_inst*> visited;
-    std::stack<const primitive_inst*> pending;
-    pending.push(output.get());
+    // UIA-3b-rem (S-A2): in a unified_active program the interval of every writer tensor is compared with the class interval of the input as well.
+    // The interval term only adds reasons to answer false (it is OR-ed with the restriction term), so the true set is a subset of the legacy one. It
+    // also covers the first node gap of oooq_memory_dependencies. Outside unified_active nothing below is evaluated differently from before.
+    const storage_graph* storage = _program != nullptr ? _program->get_storage_graph() : nullptr;
+    if (storage != nullptr && !storage->unified_active()) {
+        storage = nullptr;
+    }
+    const storage_class* input_class = storage != nullptr ? storage->class_of(input->get_node(), 0) : nullptr;
+    // (inst, port): the same instance reached through different ports is a different tensor and is checked once per port
+    std::set<std::pair<const primitive_inst*, size_t>> visited;
+    std::stack<std::pair<const primitive_inst*, size_t>> pending;
+    pending.push({output.get(), out_port});
     while (!pending.empty()) {
-        const auto* inst = pending.top();
+        const auto [inst, inst_port] = pending.top();
         pending.pop();
-        if (!visited.insert(inst).second)
+        if (!visited.insert({inst, inst_port}).second)
             continue;
         // A pure pass-through of the input is conservatively rejected.
         if (inst == input.get())
@@ -879,6 +917,11 @@ bool network::may_alias(const primitive_id& output_id, const primitive_id& input
         if (pos_it == _exec_positions.end() || pos_it->second <= input_pos_it->second)
             return false;
         const auto& node = inst->get_node();
+        if (storage != nullptr) {
+            const auto iv = storage->tensor_interval(node, static_cast<uint16_t>(inst_port));
+            if (input_class == nullptr || !input_class->class_iv.valid || !iv.valid || input_class->class_iv.overlaps(iv))
+                return false;
+        }
         if (!node.can_be_optimized() && !node.is_runtime_skippable())
             continue;
         // May borrow its buffer from a producer; if it still executes, it was already checked as a writer above.
@@ -897,7 +940,7 @@ bool network::may_alias(const primitive_id& output_id, const primitive_id& input
                     producer_node.is_type<assign>())
                     return false;
             }
-            pending.push(deps[i].first);
+            pending.push({deps[i].first, static_cast<size_t>(std::max<int32_t>(deps[i].second, 0))});
             has_data_dep = true;
         }
         if (!has_data_dep)

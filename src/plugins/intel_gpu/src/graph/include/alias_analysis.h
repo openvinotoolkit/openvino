@@ -399,6 +399,9 @@ public:
     pool_request make_output_request(const program_node& n, uint16_t port) const;
     // Pool request of internal buffer `index` of n: interval [pos, pos] of the node (internal buffers live inside the execution of the node).
     pool_request make_internal_request(const program_node& n, uint16_t index) const;
+    // UIA-3b-rem (S-A2): the pool interval of the output tensor (n, port), the same value make_output_request puts into the request (one source).
+    // Invalid when the program is not unified_active, the tensor has no class, or the class interval is invalid.
+    pool_interval tensor_interval(const program_node& n, uint16_t port) const;
 
     const std::vector<storage_class>& classes() const {
         return m_classes;

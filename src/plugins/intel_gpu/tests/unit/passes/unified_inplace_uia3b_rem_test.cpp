@@ -20,6 +20,7 @@
 #include "test_utils.h"
 
 #include <algorithm>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -445,3 +446,221 @@ TEST(unified_inplace_uia3b_rem, DISABLED_OC3_slot_predecessor_with_output_mark_i
 // is_output() is not an optimizable view), the concat holder stays a plain POOL class (already admitted before S-A1) and no concat class ever
 // contains a user visible cbo view. The OUTPUT_DOMAIN holder form only exists in hand graphs (above), which have no implementations and cannot be
 // executed, so the end-to-end comparison (OD4) and the two-request plugin test (OD9, invariant I-A1-3) have no runnable model. Not covered.
+
+// ===================================================================================================================================================
+// S-A2
+// ===================================================================================================================================================
+namespace {
+
+ExecutionConfig net_cfg(engine& eng, MemoryOptMode mode, QueueTypes q = QueueTypes::in_order) {
+    ExecutionConfig config = get_test_default_config(eng);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::queue_type(q));
+    if (q == QueueTypes::out_of_order) {
+        config.set_user_property(ov::intel_gpu::use_onednn(false));
+    }
+    config.set_property(ov::intel_gpu::memory_optimization_mode(mode));
+    return config;
+}
+
+// in -> A -> W (Result);  V = abs(W);  U = sum(in, V) (Result): `in` is read again after W has run. U reads `in` together with V (not W), so
+// basic_memory_dependencies adds no dependency-pair restriction (W, in); skipped_branch_memory_dependencies restricts `in` with every node between
+// it and its last user, so legacy answers false here without the interval term.
+topology first_node_gap_topology(bool late_reader) {
+    topology t;
+    t.add(input_layout("in", f32_l(ov::PartialShape{1, 4, 8, 8})));
+    t.add(activation("A", input_info("in"), activation_func::abs));
+    t.add(activation("W", input_info("A"), activation_func::relu));
+    if (late_reader) {
+        t.add(activation("V", input_info("W"), activation_func::abs));
+        t.add(eltwise("U", {input_info("in"), input_info("V")}, eltwise_mode::sum));
+    }
+    return t;
+}
+
+topology writer_reads_input_topology() {
+    topology t;
+    t.add(input_layout("in", f32_l(ov::PartialShape{1, 4, 8, 8})));
+    t.add(activation("W", input_info("in"), activation_func::relu));
+    return t;
+}
+
+// in -> p2 -> q -> x (2 outputs) ;  h = concat(x:1, p2) (slot of h, MO-i form, never executed);  W = sum(x:1, x:0) is the Result
+// x runs after the only reader of `in` (p2), but port 1 of x lives in the class of the holder h, which is born at p2.
+topology two_port_topology(engine& eng) {
+    auto top_k_input = eng.allocate_memory({data_types::f32, format::bfyx, {1, 1, 1, 1}});
+    topology t;
+    t.add(input_layout("in", layout{ov::PartialShape{2, 4, 2, 2}, data_types::f32, format::bfyx}));
+    t.add(cldnn::data("const", {top_k_input}));
+    t.add(activation("p2", input_info("in"), activation_func::abs));
+    t.add(activation("q", input_info("p2"), activation_func::relu));
+    auto arg = arg_max_min("x", {input_info("q"), input_info("const")}, ov::op::TopKMode::MAX, 2, 0, ov::op::TopKSortType::SORT_VALUES, false, false,
+                           data_types::f32, 2);
+    arg.output_paddings = {padding(), padding()};
+    arg.output_data_types = {optional_data_type{data_types::f32}, optional_data_type{data_types::f32}};
+    t.add(arg);
+    t.add(concatenation("h", {input_info("x", 1), input_info("p2")}, 1, data_types::f32));
+    t.add(activation("H2", input_info("h"), activation_func::relu));   // keeps the concat alive; Result together with W
+    t.add(eltwise("W", {input_info("x", 1), input_info("x", 0)}, eltwise_mode::sum));
+    return t;
+}
+
+}  // namespace
+
+namespace {
+// Builds the program of first_node_gap_topology through the pipeline, optionally erases the restriction pair (W, in) from both nodes (what the
+// first node gap of oooq_memory_dependencies would leave behind for a reader that no other pass covers), and wraps it into a network.
+std::unique_ptr<network> gap_network(engine& eng, MemoryOptMode mode, bool erase_restriction) {
+    auto cfg = net_cfg(eng, mode);
+    cfg.set_property(ov::intel_gpu::custom_outputs(std::vector<std::string>{"W", "U"}));
+    auto prog = program::build_program(eng, first_node_gap_topology(true), cfg);
+    if (erase_restriction) {
+        const auto uid_in = static_cast<uint32_t>(prog->get_node("in").get_unique_id());
+        const auto uid_w = static_cast<uint32_t>(prog->get_node("W").get_unique_id());
+        for (const auto& pr : {std::make_pair("W", uid_in), std::make_pair("in", uid_w)}) {
+            auto& v = const_cast<std::vector<uint32_t>&>(prog->get_node(pr.first).get_memory_dependencies());
+            v.erase(std::remove(v.begin(), v.end(), pr.second), v.end());
+        }
+    }
+    return std::make_unique<network>(prog, 0);
+}
+}  // namespace
+
+TEST(unified_inplace_uia3b_rem, MA1_unified_interval_term_closes_a_missing_restriction_and_MA1b_legacy_characterization) {
+    auto& eng = get_test_engine();
+    REQUIRE_OCL_RM(eng);
+    // as built: the restriction exists (skipped_branch_memory_dependencies), both modes answer false
+    EXPECT_FALSE(gap_network(eng, MemoryOptMode::legacy, false)->may_alias("W", "in"));
+    EXPECT_FALSE(gap_network(eng, MemoryOptMode::unified_pool, false)->may_alias("W", "in"));
+    // restriction removed (the first node gap of oooq_memory_dependencies, K5): legacy has no other guard, the interval term still answers false
+    auto legacy = gap_network(eng, MemoryOptMode::legacy, true);
+    auto uni = gap_network(eng, MemoryOptMode::unified_pool, true);
+    ASSERT_TRUE(uni->get_program()->get_storage_graph()->unified_active());
+    ASSERT_FALSE(legacy->get_program()->get_node("W").has_memory_dependency(
+        static_cast<uint32_t>(legacy->get_program()->get_node("in").get_unique_id())))
+        << "precondition: the restriction pair is gone";
+    // MA1b: characterization, not a requirement. U still reads `in` after W wrote the buffer, yet legacy relies on the restriction alone.
+    EXPECT_TRUE(legacy->may_alias("W", "in")) << "MA1b: legacy has no second guard once the restriction is missing (defect K5 class); when that is fixed this "
+                                                "expectation must be rewritten, it is not a regression";
+    // MA1: unified (HEAD before this slice answered true here)
+    EXPECT_FALSE(uni->may_alias("W", "in"));
+}
+
+TEST(unified_inplace_uia3b_rem, MA2_input_dead_before_the_writer_is_still_aliasable) {
+    auto& eng = get_test_engine();
+    REQUIRE_OCL_RM(eng);
+    for (auto mode : {MemoryOptMode::legacy, MemoryOptMode::unified_pool}) {
+        SCOPED_TRACE(mode == MemoryOptMode::legacy ? "legacy" : "unified_pool");
+        auto cfg = net_cfg(eng, mode);
+        network net(eng, first_node_gap_topology(false), cfg);
+        EXPECT_EQ(net.get_program()->get_storage_graph()->unified_active(), mode == MemoryOptMode::unified_pool);
+        EXPECT_TRUE(net.may_alias("W", "in")) << "the only reader of `in` runs before the writer: the interval term must not add false negatives";
+    }
+}
+
+TEST(unified_inplace_uia3b_rem, MA3_answers_outside_unified_active_table) {
+    auto& eng = get_test_engine();
+    REQUIRE_OCL_RM(eng);
+    struct row {
+        const char* name;
+        std::function<topology()> make;
+        std::vector<std::string> outs;
+        const char* out;
+        bool legacy_expected;
+    };
+    const std::vector<row> rows = {{"writer_reads_input", [] { return writer_reads_input_topology(); }, {}, "W", false},
+                                   {"later_writer_no_read", [] { return first_node_gap_topology(false); }, {}, "W", true},
+                                   {"multi_reader_input", [] { return first_node_gap_topology(true); }, {"W", "U"}, "W", false}};
+    for (const auto& r : rows) {
+        auto lcfg = net_cfg(eng, MemoryOptMode::legacy);
+        if (!r.outs.empty()) {
+            lcfg.set_property(ov::intel_gpu::custom_outputs(r.outs));
+        }
+        network legacy(eng, r.make(), lcfg);
+        const bool legacy_answer = legacy.may_alias(r.out, "in");
+        std::cout << "MA_TABLE " << r.name << " legacy " << legacy_answer << std::endl;
+        EXPECT_EQ(legacy_answer, r.legacy_expected) << r.name;
+        // OOOQ: always false (never reaches the interval term); unified_pool with OOOQ is not unified_active
+        auto ocfg = net_cfg(eng, MemoryOptMode::unified_pool, QueueTypes::out_of_order);
+        if (!r.outs.empty()) {
+            ocfg.set_property(ov::intel_gpu::custom_outputs(r.outs));
+        }
+        network ooo(eng, r.make(), ocfg);
+        ASSERT_EQ(ooo.get_stream().get_queue_type(), QueueTypes::out_of_order);
+        EXPECT_FALSE(ooo.get_program()->get_storage_graph()->unified_active());
+        const bool ooo_answer = ooo.may_alias(r.out, "in");
+        std::cout << "MA_TABLE " << r.name << " ooo " << ooo_answer << std::endl;
+        EXPECT_FALSE(ooo_answer) << r.name;
+    }
+}
+
+// MA4 is a guard, NOT a discriminating test. Design 25 r2 wanted a case where port 1 of a multi-output instance overlaps the input class and port 0
+// does not, so that a visited set keyed by instance alone would answer true. That is not constructible: the interval of a non-root member is the
+// closure of that member (own position and readers), so every port of one instance is born at the position of the instance and both ports decide
+// alike; the root of a class cannot be born before the instance it is allocated by. The test exercises the (inst, port) walk with both ports on the
+// chain and checks the answer; a per-instance visited set gives the same answer here.
+TEST(unified_inplace_uia3b_rem, MA4_guard_two_ports_of_one_instance_on_the_chain) {
+    auto& eng = get_test_engine();
+    REQUIRE_OCL_RM(eng);
+    ExecutionConfig cfg = net_cfg(eng, MemoryOptMode::unified_pool);
+    cfg.set_property(ov::intel_gpu::optimize_data(true));
+    cfg.set_property(ov::intel_gpu::custom_outputs(std::vector<std::string>{"W", "H2"}));
+    auto prog = program::build_program(eng, two_port_topology(eng), cfg);
+    auto& x = prog->get_node("x");
+    auto& W = prog->get_node("W");
+    ASSERT_EQ(x.get_outputs_count(), 2u);
+    ASSERT_TRUE(prog->get_storage_graph()->unified_active());
+    W.set_runtime_skippable(true);   // makes may_alias follow the data dependencies of W (never executed)
+    network net(prog, 0);
+    // dependency order of W is (x:1, x:0); x runs after the only reader of `in`
+    EXPECT_TRUE(net.may_alias("W", "in"));
+}
+
+TEST(unified_inplace_uia3b_rem, OC0_output_chain_shadow_counter_stays_zero) {
+    auto& eng = get_test_engine();
+    REQUIRE_OCL_RM(eng);
+    {
+        auto cfg = net_cfg(eng, MemoryOptMode::unified_pool);
+        cfg.set_property(ov::intel_gpu::custom_outputs(std::vector<std::string>{"W", "U"}));
+        network net(eng, first_node_gap_topology(true), cfg);
+        EXPECT_EQ(net.get_output_chain_foreign_members(), 0u);
+    }
+    {
+        // holder class with a plain Result reader (the concat stays a pool class root)
+        topology t;
+        t.add(input_layout("in1", f32_l()));
+        t.add(input_layout("in2", f32_l()));
+        t.add(activation("P1", input_info("in1"), activation_func::relu));
+        t.add(activation("P2", input_info("in2"), activation_func::abs));
+        t.add(concatenation("C", {input_info("P1"), input_info("P2")}, 1));
+        t.add(reshape("R0", input_info("C"), false, std::vector<int64_t>{1, 32, 1024}, ov::PartialShape{1, 32, 1024}));
+        t.add(reorder("R", input_info("R0"), format::bfyx, data_types::f32));
+        auto cfg = net_cfg(eng, MemoryOptMode::unified_pool);
+        cfg.set_property(ov::intel_gpu::custom_outputs(std::vector<std::string>{"R"}));
+        network net(eng, t, cfg);
+        EXPECT_EQ(net.get_output_chain_foreign_members(), 0u);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------------------------
+// Registered LEGACY defects (characterization shells: the preconditions are described, the reproduction needs an environment that is not available)
+// ---------------------------------------------------------------------------------------------------------------------------------------------------
+TEST(unified_inplace_uia3b_rem, DISABLED_OC1_output_chain_of_unallocated_dynamic_output_contains_shape_deps) {
+    FAIL() << "OC-1 ([inference], not reproduced): add_default_output_chains builds the chain of a dynamic output before it is allocated; the "
+              "outputs_allocated() guard of build_output_chain then admits every dependency of a cbo node, shape inference dependencies included "
+              "(may_alias excludes them). A direct network::set_output_memory(id, mem, /*is_remote=*/false) could bind the user buffer to a shape "
+              "dependency producer. Assert get_output_chain_foreign_members() > 0 and the chain content once a reproduction exists.";
+}
+
+TEST(unified_inplace_uia3b_rem, DISABLED_MA_G1_may_alias_ignores_mutable_data_chain_writers) {
+    FAIL() << "MA-G1 (read from the code, not reproduced): build_output_chain rebinds the dependencies, second order dependencies and users of a "
+              "mutable_data in the chain (add_mdata_chain); may_alias does not walk them, so neither the restriction term nor the new interval term "
+              "covers a writer that only reaches the output through a mutable_data.";
+}
+
+TEST(unified_inplace_uia3b_rem, DISABLED_OC2_output_view_of_sum_writer_rebinds_dst_without_root) {
+    FAIL() << "OC-2 ([inference], not reproduced; needs oneDNN and a plugin inference): R=conv(x); W=conv(y)+sum(R); V=reshape(W) cbo Result. The "
+              "plugin set_output_memory chain rebinds the dst of W to the user memory but not R, so W accumulates onto the old user memory. F6 "
+              "(program_helpers) does not look at the forward views of W. Fix: reject the sum when the forward view closure of W contains a user "
+              "visible member (same shape as forward_view_chain_is_visible_or_concat_slot).";
+}
