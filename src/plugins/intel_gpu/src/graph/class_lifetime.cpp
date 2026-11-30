@@ -230,60 +230,6 @@ class_interval class_lifetimes::interval_of(const storage_class& k) const {
     return r;
 }
 
-class_interval class_lifetimes::storage_member_interval(const program_node& n, uint16_t port) const {
-    class_interval r;
-    if (m_sg == nullptr) {
-        return r;
-    }
-    const auto pos = m_axis.position(n);
-    if (!pos) {
-        return r;
-    }
-    bool known = true;
-    int64_t hi = *pos, lo = *pos;
-    bool inf = false;
-    std::vector<std::pair<const program_node*, uint16_t>> work{{&n, port}};
-    std::set<std::pair<const program_node*, uint16_t>> seen;
-    while (!work.empty()) {
-        const auto t = work.back();
-        work.pop_back();
-        if (!seen.insert(t).second) {
-            continue;
-        }
-        if (t.second == 0 && program_helpers::is_or_becomes_output(*t.first)) {
-            inf = true;
-        }
-        if (auto tp = m_axis.position(*t.first)) {
-            hi = std::max<int64_t>(hi, *tp);
-            lo = std::min<int64_t>(lo, *tp);
-        } else {
-            known = false;
-        }
-        m_sg->for_each_tensor_user(*t.first, t.second, [&](const program_node& u, size_t) {
-            if (u.is_type<shape_of>()) {
-                return;
-            }
-            const auto up = m_axis.position(u);
-            if (!up) {
-                known = false;
-            } else {
-                hi = std::max<int64_t>(hi, *up);
-            }
-        });
-        for (const size_t ei : m_sg->edges_into(*t.first, t.second)) {
-            const auto& e = m_sg->edges()[ei];
-            work.emplace_back(e.member_node, e.member_port);
-        }
-    }
-    r.known = known;
-    if (known) {
-        r.birth = static_cast<uint32_t>(lo);
-        r.death = static_cast<uint32_t>(hi);
-        r.death_inf = inf;
-    }
-    return r;
-}
-
 std::string lifetimes_census(const program& p, const alias_analysis& aa, const class_lifetimes& lt) {
     static const std::pair<uint32_t, const char*> bits[] = {{li_no_position, "no_position"},
                                                              {li_fallback, "fallback"},

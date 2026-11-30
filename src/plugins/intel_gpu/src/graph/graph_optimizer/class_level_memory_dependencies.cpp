@@ -101,6 +101,69 @@ bool sum_pool_enabled(const ExecutionConfig& cfg) {
     return cfg.get_enable_sum_root_pool() || unified_pool_mode(cfg);
 }
 
+bool output_domain_promotable(const program& p, placement pl, uint32_t fallback, const program_node* root, uint16_t root_port) {
+    const auto* sg = p.get_storage_graph();
+    if (sg == nullptr || !sg->unified_active() || root == nullptr || root_port != 0) {
+        return false;
+    }
+    if (pl != placement::OUTPUT_DOMAIN || fallback != 0) {
+        return false;
+    }
+    // 3: a pure in-place concat holder class (no sum / mul edge); the root itself must not be (or become) an output
+    if (!root->is_type<concatenation>() || !root->can_be_optimized() || root->is_dynamic() || program_helpers::is_or_becomes_output(*root)) {
+        return false;
+    }
+    const auto* c = sg->class_of(*root, root_port);
+    if (c == nullptr || c->get_placement() != placement::OUTPUT_DOMAIN || c->fallback != 0 || c->root_node != root) {
+        return false;
+    }
+    // 6: the interval pool must receive the infinite death point
+    if (!c->class_iv.valid || !c->class_iv.death_inf) {
+        return false;
+    }
+    // 5: every member and every reader is static and not runtime skippable (I-A1-3 holds for static outputs only)
+    for (const auto& m : c->members) {
+        if (m.node == nullptr || m.node->is_dynamic() || m.node->is_runtime_skippable()) {
+            return false;
+        }
+        if (m.kind == alias_kind::MUST_INPLACE || m.kind == alias_kind::MAY_INPLACE) {
+            return false;
+        }
+    }
+    for (const auto* rd : c->readers) {
+        if (rd == nullptr || rd->is_dynamic() || rd->is_runtime_skippable()) {
+            return false;
+        }
+    }
+    // R2-1: a user visible member must be reachable from the root over view edges only (a concat slot predecessor that carries the output mark,
+    // OC-3, is rebound alone by the plugin and the concat would read stale data)
+    const size_t limit = c->members.size() + 1;
+    for (const auto& m : c->members) {
+        if (m.node == nullptr || !is_user_visible_tensor(*m.node, m.id.index)) {
+            continue;
+        }
+        const program_node* cur = m.node;
+        uint16_t cur_port = m.id.index;
+        size_t steps = 0;
+        while (!(cur == root && cur_port == 0)) {
+            const auto& edges = sg->edges_from(*cur, cur_port);
+            if (edges.size() != 1 || ++steps > limit) {
+                return false;
+            }
+            const auto& e = sg->edges()[edges[0]];
+            if (e.origin != edge_origin::view) {
+                return false;
+            }
+            cur = e.provider_node;
+            cur_port = e.provider_port;
+            if (cur == nullptr) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 uint32_t unified_storage_gate(const program& p, const program_node* root, uint16_t root_port) {
     if (!unified_pool_mode(p.get_config())) {
         return 0;
@@ -116,7 +179,7 @@ uint32_t unified_storage_gate(const program& p, const program_node* root, uint16
     if (c->fallback & fb_needs_interval_protection) {
         return rj_needs_interval_protection;
     }
-    return c->get_placement() == placement::POOL ? 0u : rj_storage_class;
+    return (c->get_placement() == placement::POOL || output_domain_promotable(p, c->get_placement(), c->fallback, root, root_port)) ? 0u : rj_storage_class;
 }
 
 uint32_t pool_admission_reject_mask(const alias_class& k, const program& p, const std::function<bool(uint32_t)>& uid_is_ambiguous,
@@ -131,7 +194,7 @@ uint32_t pool_admission_reject_mask(const alias_class& k, const program& p, cons
         m |= rj_program_level;
     }
     // L1-1 (covers CPU / shape_of / role conflicts / persistent / output / external root / non-zero root port)
-    if (k.get_placement() != placement::POOL) {
+    if (k.get_placement() != placement::POOL && !output_domain_promotable(p, k.get_placement(), k.fallback, k.root_node, k.root.index)) {
         m |= rj_placement;
     }
     const program_node* root = k.root_node;
@@ -737,7 +800,7 @@ uint32_t sum_class_reject_mask(const alias_class& k, const alias_analysis& aa, c
         m |= rj_program_level;
     }
     // L1S-1
-    if (k.get_placement() != placement::POOL) {
+    if (k.get_placement() != placement::POOL && !output_domain_promotable(p, k.get_placement(), k.fallback, k.root_node, k.root.index)) {
         m |= rj_placement;
     }
     // L1S-2

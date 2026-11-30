@@ -65,6 +65,11 @@ bool sum_pool_enabled(const ExecutionConfig& cfg);             // enable_sum_roo
 
 // UIA-3b unified admission gate (0 == passes; always 0 outside unified_pool). The storage_graph class of the root must exist, must not carry
 // fb_needs_interval_protection (C11, unconditional: it does not read unified_active) and must be POOL.
+// UIA-3b-rem (S-A1): an OUTPUT_DOMAIN class is promoted (root becomes a pool user with death_inf) only if it is a pure in-place concat holder class
+// (no sum / mul edge) in a unified_active program, all members and readers are static and not runtime skippable, the root is not and does not
+// become an output, the class interval is valid with death_inf, and every user visible member is reachable from the root over view edges only.
+bool output_domain_promotable(const program& p, placement pl, uint32_t fallback, const program_node* root, uint16_t root_port);
+
 uint32_t unified_storage_gate(const program& p, const program_node* root, uint16_t root_port);
 
 std::string to_string(uint32_t reject_mask);

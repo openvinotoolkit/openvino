@@ -82,6 +82,10 @@ struct dsu {
 
 }  // namespace
 
+bool is_user_visible_tensor(const program_node& n, uint16_t port) {
+    return (port == 0 && program_helpers::is_or_becomes_output(n)) || n.is_output_port(static_cast<size_t>(port));
+}
+
 bool is_persistent_type(const program_node& n) {
     return n.is_type<read_value>() || n.is_type<assign>() || n.is_type<kv_cache>() || n.is_type<stateless_kv>();
 }
@@ -1390,7 +1394,7 @@ storage_graph storage_graph::build(const program& p, const mutable_alias_graph& 
                 cls.domain |= dm_persistent;
             }
             // UIA-3a-ii: a Result on port k > 0 marks the class of that port (union with the previous port-0 reading, so only more conservative)
-            if ((port == 0 && program_helpers::is_or_becomes_output(n)) || n.is_output_port(static_cast<size_t>(port))) {
+            if (is_user_visible_tensor(n, port)) {
                 cls.domain |= dm_user_output;
             }
 
@@ -1610,7 +1614,7 @@ storage_graph storage_graph::build(const program& p, const mutable_alias_graph& 
         if (axis.valid()) {
             bool known = true;
             bool any_pos = false;
-            bool inf = (cls.domain & dm_user_output) != 0;
+            bool inf = cls.user_visible();
             uint32_t lo = std::numeric_limits<uint32_t>::max();
             uint32_t hi = 0;
             auto touch = [&](const program_node* n, bool is_member) {
@@ -1625,9 +1629,6 @@ storage_graph storage_graph::build(const program& p, const mutable_alias_graph& 
                 any_pos = true;
                 if (is_member) {
                     lo = std::min(lo, *pos);
-                    if (n->is_output()) {
-                        inf = true;
-                    }
                 }
                 hi = std::max(hi, *pos);
             };
@@ -1739,7 +1740,7 @@ void storage_graph::build_pool_tables() {
         } else if (!(n.is_type<data>() || n.is_constant())) {
             a.known = false;
         }
-        if ((port == 0 && program_helpers::is_or_becomes_output(n)) || n.is_output_port(port)) {
+        if (is_user_visible_tensor(n, port)) {
             a.inf = true;
         }
         for_each_tensor_user(n, port, [&](const program_node& u, size_t) {

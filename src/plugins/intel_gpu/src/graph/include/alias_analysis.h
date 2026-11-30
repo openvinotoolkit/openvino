@@ -340,6 +340,10 @@ private:
     std::vector<persistent_binding> m_bindings;
 };
 
+// UIA-3b-rem (S-A1): the single definition of "the tensor (n, port) is visible to the user": port 0 of a node that is or becomes an output
+// (mutable_data propagation included), or a port with its own Result. Every death_inf decision of the storage graph goes through it.
+bool is_user_visible_tensor(const program_node& n, uint16_t port);
+
 struct storage_class {
     tensor_key root{};
     const program_node* root_node = nullptr;
@@ -352,6 +356,10 @@ struct storage_class {
     uint32_t domain = 0;
     uint32_t role_conflict_causes = 0;
 
+    // class interval death_inf is exactly this (the only source)
+    bool user_visible() const noexcept {
+        return (domain & dm_user_output) != 0;
+    }
     bool has_fallback() const noexcept {
         return fallback != 0;
     }
