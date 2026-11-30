@@ -725,6 +725,119 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_attention) {
     test_case.run_with_tolerance_as_fp(1e-7f);
 }
 
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_attention_custom_scale_mask) {
+    const auto model = convert_model("com.microsoft/attention_custom_scale_mask.onnx");
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<float>({1.0f, 2.0f});
+    test_case.add_input<int>({2, 0});
+    test_case.add_expected_output<float>({1.1824255f, 1.2689414f});
+    test_case.run_with_tolerance_as_fp(1e-5f);
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_attention_causal_mask_filter) {
+    const auto model = convert_model("com.microsoft/attention_causal_mask_filter.onnx");
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<float>({1.0f, 2.0f});
+    test_case.add_input<int>({0, 1});
+    test_case.add_expected_output<float>({1.0f, 2.0f});
+    test_case.run_with_tolerance_as_fp(1e-5f);
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_attention_shared_cache) {
+    const auto model = convert_model("com.microsoft/attention_shared_cache.onnx");
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<float>({2.0f});
+    test_case.add_input<float>({1.0f, 9.0f, 8.0f, 7.0f, 1.0f, 9.0f, 8.0f, 7.0f});
+    test_case.add_input<int>({1});
+    test_case.add_expected_output<float>({1.8807971f});
+    test_case.add_expected_output<float>({1.0f, 2.0f, 8.0f, 7.0f, 1.0f, 2.0f, 8.0f, 7.0f});
+    test_case.run_with_tolerance_as_fp(1e-5f);
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_attention_packed_mask) {
+    const auto model = convert_model("com.microsoft/attention_packed_mask.onnx");
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<float>({1.0f, 2.0f});
+    test_case.add_input<int>({2, 0, 2, 0, 2});
+    test_case.add_expected_output<float>({1.7310586f, 1.8807971f});
+    test_case.run_with_tolerance_as_fp(1e-5f);
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_attention_dummy_mask) {
+    const auto model = convert_model("com.microsoft/attention_dummy_mask.onnx");
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<float>({1.0f, 2.0f});
+    test_case.add_input<int>({0});
+    test_case.add_expected_output<float>({1.7310586f, 1.8807971f});
+    test_case.run_with_tolerance_as_fp(1e-5f);
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_attention_rotary) {
+    const auto model = convert_model("com.microsoft/attention_rotary.onnx");
+    auto test_case = ov::test::TestCase(model, s_device);
+    std::vector<float> input(64, 0.0f);
+    input[0] = input[16] = 1.0f;
+    input[32] = input[48] = 2.0f;
+    std::vector<float> weights(32 * 96, 0.0f);
+    for (size_t channel = 0; channel < 32; ++channel) {
+        weights[channel * 96 + channel] = 1.0f;
+        weights[channel * 96 + 32 + channel] = 1.0f;
+        weights[channel * 96 + 64 + channel] = 1.0f;
+    }
+    std::vector<float> output(64, 0.0f);
+    output[0] = output[16] = 1.5071241f;
+    output[32] = output[48] = 1.7373348f;
+    std::vector<float> present(128, 0.0f);
+    present[0] = present[16] = 1.0f;
+    present[32] = -0.6023375f;
+    present[48] = 2.7635465f;
+    present[64] = present[80] = 1.0f;
+    present[96] = present[112] = 2.0f;
+    test_case.add_input<float>(input);
+    test_case.add_input<float>(weights);
+    test_case.add_expected_output<float>(output);
+    test_case.add_expected_output<float>(present);
+    test_case.run_with_tolerance_as_fp(1e-5f);
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_attention_rotary_past) {
+    const auto model = convert_model("com.microsoft/attention_rotary_past.onnx");
+    auto test_case = ov::test::TestCase(model, s_device);
+    std::vector<float> input(128, 0.0f);
+    input[0] = input[16] = 1.0f;
+    input[32] = 3.0f;
+    input[64] = input[80] = 2.0f;
+    input[96] = 4.0f;
+    std::vector<float> weights(64 * 192, 0.0f);
+    for (size_t channel = 0; channel < 64; ++channel) {
+        weights[channel * 192 + channel] = 1.0f;
+        weights[channel * 192 + 64 + channel] = 1.0f;
+        weights[channel * 192 + 128 + channel] = 1.0f;
+    }
+    std::vector<float> output(128, 0.0f);
+    output[0] = output[16] = 1.3059827f;
+    output[32] = 2.8876932f;
+    output[64] = output[80] = 1.5606486f;
+    output[96] = 3.3637633f;
+    std::vector<float> present(640, 0.0f);
+    present[192] = -1.1311125f;
+    present[208] = -0.8488725f;
+    present[224] = 3.0f;
+    present[256] = -2.262225f;
+    present[272] = -1.697745f;
+    present[288] = 4.0f;
+    present[512] = present[528] = 1.0f;
+    present[544] = 3.0f;
+    present[576] = present[592] = 2.0f;
+    present[608] = 4.0f;
+    test_case.add_input<float>(input);
+    test_case.add_input<float>(weights);
+    test_case.add_input<float>(std::vector<float>(384, 0.0f));
+    test_case.add_expected_output<float>(output);
+    test_case.add_expected_output<float>(present);
+    test_case.run_with_tolerance_as_fp(1e-5f);
+}
+
 OPENVINO_TEST(${BACKEND_NAME}, onnx_model_attention_qkv_hidden_sizes) {
     const auto model = convert_model("com.microsoft/attention_qkv_hidden_sizes.onnx");
     auto test_case = ov::test::TestCase(model, s_device);
@@ -835,9 +948,9 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_attention_mask_index_2) {
         1,
     };
     std::vector<float> output = {
-        0.07524174f, 0.11320241f, -0.19909523f, 0.54785377f, 0.06825337f, 0.13981669f, -0.20774621f, 0.53718704f,
+        0.07509718f, 0.08392500f, -0.19074154f, 0.55260652f, 0.06825337f, 0.13981669f, -0.20774621f, 0.53718704f,
         0.07531278f, 0.12957911f, -0.20330518f, 0.54547405f, 0.07531209f, 0.12958010f, -0.20330583f, 0.54547292f,
-        0.08900890f, 0.11150353f, -0.18931937f, 0.53757656f, 0.07915881f, 0.10416336f, -0.18914750f, 0.52921104f,
+        0.09983939f, 0.10603377f, -0.18571433f, 0.55095005f, 0.07915881f, 0.10416336f, -0.18914750f, 0.52921104f,
         0.08285815f, 0.11462159f, -0.19115375f, 0.53077918f, 0.08285838f, 0.11462225f, -0.19115454f, 0.53077984f,
     };
     std::vector<float> present = {
