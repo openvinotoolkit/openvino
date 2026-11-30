@@ -185,8 +185,8 @@ public:
     Out concat(const ov::OutputVector& parts, int64_t axis) {
         return make<op::v0::Concat>(parts, axis);
     }
-    Out broadcast(const Out& x, const Out& shape) {
-        return make<op::v3::Broadcast>(x, shape);
+    Out broadcast(const Out& x, const Out& shape, op::BroadcastType mode = op::BroadcastType::NUMPY) {
+        return make<op::v3::Broadcast>(x, shape, mode);
     }
     Out reduce_sum(const Out& x, const Out& axes) {
         return make<op::v1::ReduceSum>(x, axes, false);
@@ -521,7 +521,8 @@ Out repeat_heads(Builder& b,
                  const std::vector<Out>& rest) {
     std::vector<Out> shape{batch, num_groups, b.div(num_heads, num_groups)};
     shape.insert(shape.end(), rest.begin(), rest.end());
-    const auto expanded = b.broadcast(b.unsq(x, 2), b.vec(shape));
+    // BIDIRECTIONAL: the pyramid attention rewrites the folded context length of a Broadcast target to 1
+    const auto expanded = b.broadcast(b.unsq(x, 2), b.vec(shape), op::BroadcastType::BIDIRECTIONAL);
     std::vector<Out> out_shape{batch, num_heads};
     out_shape.insert(out_shape.end(), rest.begin(), rest.end());
     return b.reshape(expanded, b.vec(out_shape));
@@ -585,7 +586,8 @@ Out decompose_sparse_attention(Builder& b,
     const auto is_valid_key = b.ge(positions, zero);
     auto key_blocks = b.select(is_valid_key, b.div(b.max(positions, zero), ratio), b.add(num_key_blocks, one));
     key_blocks = b.broadcast(b.make<op::v0::Unsqueeze>(key_blocks, b.i64v({1, 2})),
-                             b.vec({batch, num_selection_heads, query_length, num_positions}));
+                             b.vec({batch, num_selection_heads, query_length, num_positions}),
+                             op::BroadcastType::BIDIRECTIONAL);
     // The block of the query itself, (p + 1) / r, is attended up to the query position: it is selected at the block
     // level, so that the token part of the causal tail is one compare. The keys of the other selected blocks precede
     // the query, and the masked keys point to the never set column nB + 1.
