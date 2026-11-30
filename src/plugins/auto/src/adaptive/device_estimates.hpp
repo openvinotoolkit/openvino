@@ -56,6 +56,8 @@ public:
     std::optional<DeviceEstimate> latest(const DeviceName& device) const;
     // the load changed: the device has to be measured again
     void invalidate(const DeviceName& device);
+    // the latency the estimate had when it was invalidated, until the device is measured again
+    std::optional<std::chrono::microseconds> stale(const DeviceName& device) const;
     // warm samples of the device since the requests moved onto it
     size_t run_length(const DeviceName& device) const;
     // the last samples of the current stay agree and no longer drop
@@ -72,6 +74,7 @@ private:
         std::optional<float> utilization;
         std::optional<DeviceEstimate> previous;
         bool invalid = false;
+        std::optional<std::chrono::microseconds> stale;
     };
     std::optional<DeviceEstimate> current(const Entry& entry) const;
     std::optional<DeviceEstimate> estimate(const Entry& entry) const;

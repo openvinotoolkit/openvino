@@ -120,9 +120,17 @@ std::optional<DeviceEstimate> DeviceEstimates::latest(const DeviceName& device) 
 void DeviceEstimates::invalidate(const DeviceName& device) {
     const auto it = m_entries.find(device);
     if (it != m_entries.end()) {
+        if (const auto known = estimate(it->second)) {
+            it->second.stale = known->latency;
+        }
         it->second.invalid = true;
         it->second.previous.reset();
     }
+}
+
+std::optional<std::chrono::microseconds> DeviceEstimates::stale(const DeviceName& device) const {
+    const auto it = m_entries.find(device);
+    return it == m_entries.end() || !it->second.invalid ? std::nullopt : it->second.stale;
 }
 
 size_t DeviceEstimates::run_length(const DeviceName& device) const {

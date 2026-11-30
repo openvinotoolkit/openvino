@@ -1070,6 +1070,7 @@ AutoSchedule::DynamicSelection AutoSchedule::select_adaptive_device() {
         if (const auto estimate = m_estimates.fresh(candidate.name, now, validity)) {
             other.estimate = estimate->latency;
         }
+        other.stale_estimate = m_estimates.stale(candidate.name);
         other.faster_streak = m_faster_streak[candidate.name];
         input.others.push_back(std::move(other));
         if (before_home) {

@@ -77,6 +77,8 @@ struct SwitchCandidate {
     bool cooling_down = false;
     // empty unless fresh
     std::optional<std::chrono::microseconds> estimate;
+    // the last latency measured before the estimate was invalidated
+    std::optional<std::chrono::microseconds> stale_estimate;
     // probes in a row that found it faster than the home device
     size_t faster_streak = 0;
 };

@@ -320,6 +320,27 @@ TEST(SwitchPolicyTest, overItsThresholdTheHomeDeviceStaysWhenNoOtherMayBeTried) 
     EXPECT_EQ(policy.decide(input).target, "GPU.0");
 }
 
+TEST(SwitchPolicyTest, overItsThresholdTheHomeDeviceDoesNotGoToADeviceMeasuredSlowerBefore) {
+    SwitchPolicy policy;
+    auto input = switch_input("GPU.0", "CPU");
+    input.current_over_threshold = true;
+    input.current_estimate = microseconds(5000);
+    // the estimate of the CPU was invalidated after it was measured at 30 ms
+    input.others = {other("CPU")};
+    input.others[0].stale_estimate = microseconds(30000);
+    auto decision = policy.decide(input);
+    EXPECT_TRUE(decision.stay);
+    EXPECT_EQ(decision.reason, SwitchReason::NothingElseAllowed);
+    // a device that was not much slower is still tried
+    input.others[0].stale_estimate = microseconds(5500);
+    EXPECT_EQ(policy.decide(input).target, "CPU");
+    // an unavailable home device is left anyway
+    input.others[0].stale_estimate = microseconds(30000);
+    input.current_over_threshold = false;
+    input.current_available = false;
+    EXPECT_EQ(policy.decide(input).target, "CPU");
+}
+
 TEST(SwitchPolicyTest, overItsThresholdTheHomeDeviceIsLeftOnlyForADeviceKnownToBeFaster) {
     SwitchPolicy policy;
     auto input = switch_input("GPU.0", "NPU.4000");

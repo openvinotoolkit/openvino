@@ -120,14 +120,24 @@ SwitchDecision SwitchPolicy::decide(const SwitchInput& input) const {
             fastest = &c;
         }
     }
+    // a device that was measured clearly slower than the home device is not tried again for want of a fresh estimate
+    const auto known_slower = [&](const SwitchCandidate& c) {
+        return input.current_estimate && c.stale_estimate &&
+               static_cast<double>(c.stale_estimate->count()) >
+                   static_cast<double>(input.current_estimate->count()) * m_config.margin;
+    };
     const auto leave_blindly = [&](SwitchReason reason) -> SwitchDecision {
+        const bool skip_slower = reason == SwitchReason::OverThreshold;
+        const auto usable = [&](const SwitchCandidate& c) {
+            return blind_usable(c) && !(skip_slower && known_slower(c));
+        };
         const auto proposed = std::find_if(input.others.begin(), input.others.end(), [&](const SwitchCandidate& c) {
             return c.name == input.proposed;
         });
-        if (proposed != input.others.end() && blind_usable(*proposed)) {
+        if (proposed != input.others.end() && usable(*proposed)) {
             return {false, proposed->name, reason};
         }
-        const auto first = std::find_if(input.others.begin(), input.others.end(), blind_usable);
+        const auto first = std::find_if(input.others.begin(), input.others.end(), usable);
         if (first != input.others.end()) {
             return {false, first->name, reason};
         }
