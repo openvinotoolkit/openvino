@@ -16,6 +16,7 @@
 #include "llm_infer_request.hpp"
 #include "logging.hpp"
 #include "moe_transformations/apply_moe_device_routed_transforms.hpp"
+#include "moe_transformations/fuse_sequential_topk_router.hpp"
 #include "moe_transformations/moe_topology.hpp"
 #include "npuw_transformations/add_position_ids_param.hpp"
 #include "npuw_transformations/broadcast_u2_zero_point.hpp"
@@ -972,6 +973,10 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
     ov::pass::ConvertPrecision(ov::element::bf16, ov::element::f16).run_on_model(kvcache_model);
 
     ov::npuw::ReplaceDeepstackScatterWithAdd().run_on_model(kvcache_model);
+
+    // PhiMoE selects its experts with two TopK(k=1) steps. Replace them with one TopK(k=2), so the
+    // MoE patterns can find the top-k metadata. This must run before prefill/generate are cloned.
+    ov::npuw::pass::FuseSequentialTopKRouter().run_on_model(kvcache_model);
 
     auto lm_head_model = check_and_cut_lm_head(kvcache_model, m_cfg);
 

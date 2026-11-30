@@ -111,6 +111,8 @@ set(NPUW_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/moe_transformations/apply_moe_device_routed_transforms.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/moe_transformations/device_routed_moe_transform.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/moe_transformations/device_routed_moe_transform.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/npuw/moe_transformations/fuse_sequential_topk_router.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/npuw/moe_transformations/fuse_sequential_topk_router.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/moe_transformations/gather_to_2d_gather.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/moe_transformations/gather_to_2d_gather.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/moe_transformations/moe_transformation.cpp
