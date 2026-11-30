@@ -100,6 +100,7 @@ The type columns describe extracted tensors; their decompression or Convert outp
 | PTQ1_0 | 128 | 28 | `u2` | `f16` | scalar `f16` | 34, plus 2 per tensor | +21.4% group payload |
 | Q2_K | 256 | 84 | `u2` | `f16` | `f16` | `64 + 32 + 32` = 128 | +52.4% |
 | Q3_K | 256 | 110 | `u3` | `f16` | scalar `u8` = 4 | `96 + 32` = 128, plus one byte per tensor | +16.4%, excluding the scalar |
+| Q3_K `token_embd` | 256 | 110 | `i4` | `f16` | — | `128 + 32` = 160 | +45.5% |
 | Q4_0 | 32 | 18 | `i4` | `f16` | — | `16 + 2` = 18 | 0% |
 | Q4_1, integer zero point | 32 | 20 | `u4` | `f16` | `u8` | `16 + 2 + 1` = 19 | -5.0% |
 | Q4_1, fractional zero point | 32 | 20 | `u4` | `f16` | `f16` | `16 + 2 + 2` = 20 | 0% |
@@ -240,8 +241,11 @@ it as `u3` after adding 4 (0..7). Six-bit sub-scales are unpacked and centered b
 The graph subtracts a scalar `u8` zero point of 4 and multiplies by the group scale in F32.
 There is no code requantization; compact scale metadata becomes 16 F16 scales, which can
 round or overflow. Packed codes occupy 96 bytes per block instead of the former 128-byte
-`i4` representation. Device compilation may expand them to floating-point weights and
-increase compilation memory or reduce inference throughput; compressed execution is not guaranteed.
+`i4` representation. CPU and GPU execute these weights as compressed `u3` FullyConnected operations.
+
+Tensors whose name contains `token_embd` keep the code in `i4` (-4..3) without a zero point
+and use the F16 decomposition, because the CPU and GPU compressed Gather operations accept
+`i4` but not `u3`. A `u3` table is constant-folded to F32 on CPU and fails GPU compilation.
 
 ### Q6_K
 
@@ -355,7 +359,7 @@ currently differs as follows:
 | Q4_1, Q5_1 | Full F32 Constant decoded with `d*q + m` before other format handling | 128 bytes per 32 weights: +540% for Q4_1, +433.3% for Q5_1 |
 | Q1_0, including embedding/output | Packed `u1` plus per-128 F16 scales, as in native loading | Requires plugin binary decompression support to remain packed at execution |
 | Q8_1, including embedding/output | Original `i8` codes plus per-32 F16 scales, with F32 graph multiplication, as in native loading | Device compilation determines execution storage and precision |
-| Q3_K, including embedding/output | Packed `u3` plus per-16 F16 scales and scalar offset 4, as in native loading | Device compilation may expand weights; compressed execution is not guaranteed |
+| Q3_K, including embedding/output | As in native loading: packed `u3` plus per-16 F16 scales and scalar offset 4; `token_embd` keeps `i4` codes | Not requantized; the `token_embd` exception keeps the compressed Gather |
 | Quantized `token_embd.weight` / `output.weight`, except Q1_0/Q3_K/Q8_1 and the Q4_1/Q5_1 cases above | Channel-wise Q8_0_C: `i8` codes with one F16 scale per row | Additional lossy quantization; low-bit sources usually expand |
 | Q5_K ordinary matrices | The same channel-wise Q8_0_C representation | Additional lossy quantization; different scale grouping from native Q5_K |
 | Q4_K/Q5_K/Q6_K selected for Q8_0_C | Stream original F32-dequantized rows directly into channel-wise quantization | Per-worker F32 row scratch; avoids allocating a full temporary F32 matrix |

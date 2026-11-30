@@ -119,6 +119,9 @@ WeightFormat get_weight_format(GgufTensorType qtype,
                                const ov::Tensor& zero_point,
                                const std::string& name) {
     const auto format = get_weight_format(qtype);
+    if (qtype == GGUF_TYPE_Q3_K && weight.get_element_type() == ov::element::i4) {
+        return WeightFormat{FillKind::SYMMETRIC, 16, ov::element::i4};
+    }
     if (qtype != GGUF_TYPE_Q5_K) {
         return format;
     }
@@ -178,11 +181,10 @@ std::shared_ptr<ov::Node> make_compressed(const WeightTensors& tensors, ov::elem
     // Tensor copies share their shape metadata. View each buffer through a Constant
     // without reshaping the caller's tensors: tied K/V projections reuse them.
     auto scales_node = make_shared_constant(tensors.scales.get_element_type(), scale_shape, tensors.scales);
-    auto zp_node =
-        et == ov::element::u3 ? ov::op::v0::Constant::create(ov::element::u8, {}, {4})
-        : tensors.zero_point
-            ? make_shared_constant(tensors.zero_point.get_element_type(), scale_shape, tensors.zero_point)
-            : nullptr;
+    auto zp_node = et == ov::element::u3 ? ov::op::v0::Constant::create(ov::element::u8, {}, {4})
+                   : tensors.zero_point
+                       ? make_shared_constant(tensors.zero_point.get_element_type(), scale_shape, tensors.zero_point)
+                       : nullptr;
     if (et == ov::element::u2 && tensors.zero_point) {
         const auto all_one = [&](const auto* values) {
             return std::all_of(values, values + tensors.zero_point.get_size(), [](auto value) {
@@ -737,9 +739,8 @@ std::shared_ptr<ov::Node> make_weight_node(const WeightTensors& tensors,
         //    compressed FullyConnected anyway, so the exact f32 form costs nothing.
         // The 2-bit formats (Q2_K/Q2_0) always stay on the decomposition.
         const bool fractional_zp = tensors.zero_point && tensors.zero_point.get_element_type() == ov::element::f16;
-        const bool explicit_f32 =
-            qtype == GGUF_TYPE_Q3_K || qtype == GGUF_TYPE_Q6_K || qtype == GGUF_TYPE_Q8_1 ||
-            (fractional_zp && node_et.bitwidth() >= 4);
+        const bool explicit_f32 = node_et == ov::element::u3 || qtype == GGUF_TYPE_Q6_K || qtype == GGUF_TYPE_Q8_1 ||
+                                  (fractional_zp && node_et.bitwidth() >= 4);
         node = make_compressed(tensors, node_et, explicit_f32);
     }
     node->set_friendly_name(name);
@@ -872,7 +873,9 @@ std::shared_ptr<ov::Node> make_weight_node(const ov::Tensor& data,
         return build_q8_0_c_node(rq_weights, rq_scales, rows, cols);
     }
 
-    const auto format = get_weight_format(qtype);
+    const auto format = qtype == GGUF_TYPE_Q3_K && q3_k_keeps_i4(name)
+                            ? WeightFormat{FillKind::SYMMETRIC, 16, ov::element::i4}
+                            : get_weight_format(qtype);
     switch (format.fill) {
     case FillKind::MXFP4: {
         // 2D here means a bare MXFP4 tensor from the llama.cpp cgraph path (e.g. test-backend-ops

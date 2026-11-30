@@ -108,8 +108,13 @@ using GGUFLoad = std::tuple<std::unordered_map<std::string, GGUFMetaData>,
                             GgufWeightTable,
                             std::vector<std::shared_ptr<ov::MappedMemory>>>;
 
+// Q3_K embedding tables keep centered i4 codes because plugins have no u3 Gather.
+inline bool q3_k_keeps_i4(const std::string& name) {
+    return name.find("token_embd") != std::string::npos;
+}
+
 // Fill pre-allocated weights and f16 scales from a symmetric GGUF tensor
-// (Q8_0/Q8_1/Q5_0/Q6_K: i8 weights; Q4_0: i4 weights; Q3_K: u3 codes; Q1_0: u1 codes).
+// (Q8_0/Q8_1/Q5_0/Q6_K: i8 weights; Q4_0: i4 weights; Q3_K: u3 or i4 codes; Q1_0: u1 codes).
 // Q1_0 and Q3_K apply their code offsets in the graph; other weights are centered during unpacking.
 void gguf_fill_sym(const GgufTensor& tensor, ov::Tensor& weights, ov::Tensor& scales);
 
