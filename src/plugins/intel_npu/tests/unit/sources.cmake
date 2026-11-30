@@ -25,22 +25,28 @@ set(OV_NPU_UNIT_TEST_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/npu/ze_graph_ext_wrappers_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npu/zero_profiling_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/accuracy_checked.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/npuw/const_offsets_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/device_routed_moe_transform_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/npuw/dq_gather_zero_point_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/dq_matmul_cwi_shared_weight_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/dq_matmul_gq2i_zero_point_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/duplicate_shared_kv_concat_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/dynamic_quantize_accuracy_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/failsafe.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/npuw/fake_npu_remote_context.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/npuw/fake_npu_remote_context.hpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/fold_const_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/gather_to_2d_gather_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/host_gather_id_clamp_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/import_non_llm_blob.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/npuw/insert_vocab_sub128_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/kokoro_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/kv_cache_block_manager_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/llm_compiled_model_factory_options_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/llm_longrope_kv_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/llm_longrope_mode_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/llm_test_helpers.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/npuw/llm_u2_vocabulary_host_gather_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/moe_transformation_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/moe_transformation_utils_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/online_partitioning.cpp
@@ -56,8 +62,10 @@ set(OV_NPU_UNIT_TEST_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/npuw/pipeline_passes/replace_deepstack_scatter_with_add_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/pipeline_passes/reshape_sliced_head_to_static_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/pipeline_passes/reshape_to_static_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/npuw/pipeline_passes/restore_u2_gather_dequant_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/pipeline_passes/rewrite_gqa_attention_mask_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/pipeline_passes/slice_out_embeds_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/npuw/pipeline_passes/strip_noop_gather_ids_reshape_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/prefix_caching.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/prepare_whisper_model_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/qsa_state_utils_test.cpp
