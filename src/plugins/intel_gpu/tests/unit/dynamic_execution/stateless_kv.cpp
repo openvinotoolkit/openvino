@@ -1242,8 +1242,9 @@ TEST(scatter_update_kv_runtime, growing_caller_view_returns_output_buffer) {
                                           value,
                                           present_binding::whole_cache);
             OV_ASSERT_NO_THROW(request.infer());
-            // the mean of every V row written so far: the cache carries the earlier rows over
-            ASSERT_NEAR(first_f16_value(request.get_output_tensor(0)), sum / step, 1e-2f) << "round " << round << " step " << step;
+            // the mean of every V row written so far: the cache carries the earlier rows over. A chunk left from the
+            // previous round moves the mean by at least 1 / steps; f16 attention on an iGPU rounds by a few ulps
+            ASSERT_NEAR(first_f16_value(request.get_output_tensor(0)), sum / step, 0.05f) << "round " << round << " step " << step;
         }
         if (round == 0) {
             memory_after_first_round = device_memory();
