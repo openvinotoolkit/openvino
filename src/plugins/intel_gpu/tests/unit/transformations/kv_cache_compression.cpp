@@ -793,6 +793,7 @@ constexpr int64_t sparse_head_size = 64;
 struct SparseCacheModelOptions {
     bool key_shape_read = false;                  ///< a ShapeOf of the key cache is a model output
     std::optional<ov::PartialShape> initializer;  ///< the shape of a ReadValue initializer of both caches
+    bool shared_past_read = false;                ///< the past ReadValue of the key cache is also a model output
 };
 
 ov::intel_gpu::op::SparseSDPA::Config sparse_sdpa_config() {
@@ -815,6 +816,7 @@ std::shared_ptr<ov::Model> make_sparse_attention_kv_cache_model(const SparseCach
     const auto count = std::make_shared<ov::op::v0::Parameter>(ov::element::i32, ov::PartialShape{-1, 1, -1});
     const auto key_length = std::make_shared<ov::op::v0::Parameter>(ov::element::i32, ov::PartialShape{-1});
     ov::ParameterVector params{query, beam_idx, indices, count, key_length};
+    ov::ResultVector extra_results;
     const auto cache = [&](const char* name) {
         const auto variable = std::make_shared<ov::op::util::Variable>(ov::op::util::VariableInfo{{-1, 2, -1, sparse_head_size}, f16, name});
         const auto current = std::make_shared<ov::op::v0::Parameter>(f16, ov::PartialShape{-1, 2, -1, sparse_head_size});
@@ -829,6 +831,9 @@ std::shared_ptr<ov::Model> make_sparse_attention_kv_cache_model(const SparseCach
         }
         const auto kv_cache = std::make_shared<ov::intel_gpu::op::KVCache>(past, current, beam_idx, variable, 2, 0, f16);
         kv_cache->get_rt_info()[ov::intel_gpu::op::KV_CACHE_REQUIRES_IDENTITY_BEAM_IDX] = true;
+        if (options.shared_past_read && extra_results.empty()) {
+            extra_results.push_back(std::make_shared<ov::op::v0::Result>(past));
+        }
         return kv_cache;
     };
     const auto key = cache("k");
@@ -838,6 +843,7 @@ std::shared_ptr<ov::Model> make_sparse_attention_kv_cache_model(const SparseCach
         std::make_shared<ov::intel_gpu::op::SparseSDPA>(ov::OutputVector{query, key->output(0), value->output(0), indices, count, key_length, scale},
                                                         sparse_sdpa_config());
     ov::ResultVector results{std::make_shared<ov::op::v0::Result>(attention)};
+    results.insert(results.end(), extra_results.begin(), extra_results.end());
     if (options.key_shape_read) {
         results.push_back(std::make_shared<ov::op::v0::Result>(std::make_shared<ov::op::v3::ShapeOf>(key, ov::element::i32)));
     }
@@ -981,6 +987,15 @@ TEST(KVCacheCompressionSparseAttention, KeepsUncompressedCachesWithoutImmadOrQua
 
     model = make_sparse_attention_kv_cache_model();
     compress(model, ov::element::f16, true);
+    EXPECT_FALSE(is_compressed(model));
+}
+
+// Retyping the variable would change what another reader of the past state sees.
+TEST(KVCacheCompressionSparseAttention, KeepsUncompressedCachesWhenPastStateHasAnotherReader) {
+    SparseCacheModelOptions options;
+    options.shared_past_read = true;
+    auto model = make_sparse_attention_kv_cache_model(options);
+    compress(model, ov::element::i8, true);
     EXPECT_FALSE(is_compressed(model));
 }
 

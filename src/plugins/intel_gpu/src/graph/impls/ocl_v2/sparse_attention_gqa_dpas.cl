@@ -131,14 +131,14 @@
 inline void FUNC(gqa_rec_row)(const __global uchar* p, const uint nc, const uint E, __private half4* out) {
     if (E == 2) {
         if (nc == 1) {
-            out[0] = (half4)(as_half2(intel_sub_group_block_read((const __global uint*)p)), 0.0h, 0.0h);
+            out[0] = (half4)(as_half2(BLOCK_READN(uint, 1, p, 0)), 0.0h, 0.0h);
         } else if (nc == 2) {
-            const uint2 d = intel_sub_group_block_read2((const __global uint*)p);
+            const uint2 d = BLOCK_READN(uint, 2, p, 0);
             out[0] = (half4)(as_half2(d.s0), 0.0h, 0.0h);
             out[1] = (half4)(as_half2(d.s1), 0.0h, 0.0h);
         } else {
             unroll_for (uint c = 0; c < nc; c += 4) {
-                const uint4 d = intel_sub_group_block_read4((const __global uint*)p + c * 16);
+                const uint4 d = BLOCK_READN(uint, 4, p, c * 16);
                 out[c + 0] = (half4)(as_half2(d.s0), 0.0h, 0.0h);
                 out[c + 1] = (half4)(as_half2(d.s1), 0.0h, 0.0h);
                 out[c + 2] = (half4)(as_half2(d.s2), 0.0h, 0.0h);
@@ -148,10 +148,10 @@ inline void FUNC(gqa_rec_row)(const __global uchar* p, const uint nc, const uint
     } else {
 #    ifdef cl_intel_subgroups_long
         if (nc == 1) {
-            out[0] = as_half4(intel_sub_group_block_read_ul((const __global ulong*)p));
+            out[0] = as_half4(BLOCK_READN(ulong, 1, p, 0));
         } else {
             unroll_for (uint c = 0; c < nc; c += 2) {
-                const ulong2 d = intel_sub_group_block_read_ul2((const __global ulong*)p + c * 16);
+                const ulong2 d = BLOCK_READN(ulong, 2, p, c * 16);
                 out[c + 0] = as_half4(d.s0);
                 out[c + 1] = as_half4(d.s1);
             }
