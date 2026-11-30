@@ -14,20 +14,20 @@ void pa_lsc_u8(uint slm_K,
                int kv_stop,
                int q_tokens_in_tile,
                int kv_len,
-               svmptr_t q_base [[type("svmptr_t")]],
-               svmptr_t k_cache_base [[type("svmptr_t")]],
-               svmptr_t v_cache_base [[type("svmptr_t")]],
+               svmptr_t q_base,
+               svmptr_t k_cache_base,
+               svmptr_t v_cache_base,
 #        if SPARSE_BLOCK_SIZE > 1
-               svmptr_t sparse_mask_base [[type("svmptr_t")]],
-               svmptr_t wg_sparse_mask_base [[type("svmptr_t")]],
+               svmptr_t sparse_mask_base,
+               svmptr_t wg_sparse_mask_base,
 #        endif
 #        if HAS_QQ_BIAS
-               svmptr_t qq_bias_base [[type("svmptr_t")]],
+               svmptr_t qq_bias_base,
                int32_t qq_bias_spec_num,
 #        endif
-               svmptr_t o_base [[type("svmptr_t")]],
+               svmptr_t o_base,
                int32_t past_lens,
-               int32_t* block_indices [[type("svmptr_t")]]) {
+               int32_t* block_indices) {
 
     constexpr uint o_pitch = (num_heads * head_size * sizeof(half));
     constexpr uint q_pitch = is_q_fused ? ((num_heads + num_kv_heads * 2) * head_size * sizeof(half)) : o_pitch;
@@ -148,8 +148,9 @@ void pa_lsc_u8(uint slm_K,
                                        (kv_pos % CMPA_BLOCK_SZ) / SUB_BLOCK_SIZE * head_size * sizeof(half);
             uint32_t k_zp_offset = k_dscale_offset + CMPA_BLOCK_SZ / SUB_BLOCK_SIZE * head_size * sizeof(half);
 #        endif
-            uint32_t v_dscale_offset = cur_block_id * v_quan_blk_stride + CMPA_BLOCK_SZ * head_size * sizeof(uint8_t) + kv_pos % CMPA_BLOCK_SZ * sizeof(half);
-            uint32_t v_zp_offset = v_dscale_offset + CMPA_BLOCK_SZ * sizeof(half);
+            uint64_t v_dscale_offset =
+                static_cast<uint64_t>(cur_block_id) * v_quan_blk_stride + CMPA_BLOCK_SZ * head_size * sizeof(uint8_t) + kv_pos % CMPA_BLOCK_SZ * sizeof(half);
+            uint64_t v_zp_offset = v_dscale_offset + CMPA_BLOCK_SZ * sizeof(half);
 
             uint slm_offset = (slm_buff_id_write & 3) * slm_buff_size;
             vector<half, kv_step> dscale;
@@ -388,20 +389,20 @@ void pa_kernel_lsc_prefetch_f16(int wg_local_id,
                                 int kv_stop,           //
                                 int q_tokens_in_tile,  // number of valid query tokens in this q_step tile
                                 int kv_len,            // not used for now
-                                svmptr_t q_base [[type("svmptr_t")]],
-                                svmptr_t k_cache_base [[type("svmptr_t")]],
-                                svmptr_t v_cache_base [[type("svmptr_t")]],
+                                svmptr_t q_base,
+                                svmptr_t k_cache_base,
+                                svmptr_t v_cache_base,
 #        if SPARSE_BLOCK_SIZE > 1
-                                svmptr_t sparse_mask_base [[type("svmptr_t")]],
-                                svmptr_t wg_sparse_mask_base [[type("svmptr_t")]],
+                                svmptr_t sparse_mask_base,
+                                svmptr_t wg_sparse_mask_base,
 #        endif
 #        if HAS_QQ_BIAS
-                                svmptr_t qq_bias_base [[type("svmptr_t")]],
+                                svmptr_t qq_bias_base,
                                 int32_t qq_bias_spec_num,
 #        endif
-                                svmptr_t o_base [[type("svmptr_t")]],
+                                svmptr_t o_base,
                                 int32_t past_lens,
-                                int32_t* block_indices [[type("svmptr_t")]]) {
+                                int32_t* block_indices) {
     constexpr uint o_pitch = (num_heads * head_size * sizeof(half));
     constexpr uint q_pitch = is_qkv_fused ? ((num_heads + num_kv_heads * 2) * head_size * sizeof(half)) : o_pitch;
     // constexpr uint k_pitch = is_qkv_fused ? q_pitch : (num_kv_heads * head_size * sizeof(half));

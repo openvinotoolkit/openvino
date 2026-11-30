@@ -172,8 +172,12 @@ CM_INLINE void cm_ptr_load_2d(matrix_ref<half, M, N> out, svmptr_t base, uint pi
     }
 }
 
+// Valid LSC block load vector sizes: 1, 2, 3, 4, 8, 16, 32, 64.
 template <int M, int N, int num_elem>
 CM_INLINE void cm_ptr_load_2d_with_tail(matrix_ref<uint, M, N> out, svmptr_t base, uint pitch, int valid_rows) {
+    static_assert(num_elem == 1 || num_elem == 2 || num_elem == 3 || num_elem == 4 ||
+                  num_elem == 8 || num_elem == 16 || num_elem == 32 || num_elem == 64,
+                  "num_elem must be a valid LSC block vector size");
 #pragma unroll
     for (int i = 0; i < out.n_rows(); i++) {
         auto row_data = out.row(i).format<uint>();
@@ -187,13 +191,18 @@ CM_INLINE void cm_ptr_load_2d_with_tail(matrix_ref<uint, M, N> out, svmptr_t bas
 
 template <int M, int N, int num_elem>
 CM_INLINE void cm_ptr_load_2d_with_tail(matrix_ref<half, M, N> out, svmptr_t base, uint pitch, int valid_rows) {
+    static_assert(num_elem % 2 == 0, "num_elem must be even for half loads");
+    constexpr int num_u32 = num_elem / 2;
+    static_assert(num_u32 == 1 || num_u32 == 2 || num_u32 == 3 || num_u32 == 4 ||
+                  num_u32 == 8 || num_u32 == 16 || num_u32 == 32 || num_u32 == 64,
+                  "num_elem / 2 must be a valid LSC block vector size");
 #pragma unroll
     for (int i = 0; i < out.n_rows(); i++) {
         auto row_data = out.row(i).format<uint>();
         row_data = 0;
         if (i < valid_rows) {
-            auto src = cm_ptr_load<uint, num_elem / 2>(reinterpret_cast<const uint*>(base + static_cast<uint64_t>(i) * pitch), 0);
-            row_data.select<num_elem / 2, 1>(0) = src;
+            auto src = cm_ptr_load<uint, num_u32>(reinterpret_cast<const uint*>(base + static_cast<uint64_t>(i) * pitch), 0);
+            row_data.select<num_u32, 1>(0) = src;
         }
     }
 }

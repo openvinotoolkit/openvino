@@ -14,9 +14,19 @@
 #include <intel_gpu/primitives/permute.hpp>
 #include <intel_gpu/primitives/crop.hpp>
 #include <intel_gpu/primitives/data.hpp>
+#include "intel_gpu/plugin/remote_context.hpp"
+#include "intel_gpu/plugin/transformations_pipeline.hpp"
+#include "intel_gpu/runtime/internal_properties.hpp"
+#include "openvino/op/constant.hpp"
+#include "openvino/op/parameter.hpp"
+#include "openvino/op/scaled_dot_product_attention.hpp"
+#include "openvino/op/transpose.hpp"
+#include "openvino/runtime/properties.hpp"
+#include "ov_ops/vl_sdpa.hpp"
 #include "scaled_dot_product_attention_inst.h"
 #include "vl_sdpa_inst.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <vector>
 #include <cmath>
@@ -609,6 +619,69 @@ TEST(vlsdpa_gpu_test, mixed_input_runtime_pitches_headsize_param) {
 
     for (const auto& test_case : cases) {
         run_mixed_pitch_case(test_case);
+    }
+}
+
+static std::shared_ptr<ov::Model> build_qwenvl_sdpa_model() {
+    auto q = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{-1, 8, 64});
+    auto k = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{-1, 8, 64});
+    auto v = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{-1, 8, 64});
+    auto mask = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, -1, -1});
+    mask->set_friendly_name("attention_mask");
+    mask->get_output_tensor(0).set_names({"attention_mask"});
+
+    auto order = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{3}, {1, 0, 2});
+    auto transpose_q = std::make_shared<ov::op::v1::Transpose>(q, order);
+    auto transpose_k = std::make_shared<ov::op::v1::Transpose>(k, order);
+    auto transpose_v = std::make_shared<ov::op::v1::Transpose>(v, order);
+
+    auto sdpa = std::make_shared<ov::op::v13::ScaledDotProductAttention>(transpose_q, transpose_k, transpose_v, mask, false);
+    auto transpose_o = std::make_shared<ov::op::v1::Transpose>(sdpa, order);
+
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{transpose_o}, ov::ParameterVector{q, k, v, mask});
+    model->set_rt_info("QWenVL", "model_type_hint");
+    return model;
+}
+
+TEST(vlsdpa_gpu_test, sdpa_to_vlsdpa_disabled_when_use_cm_false) {
+    auto& engine = get_test_engine();
+    auto context = std::make_shared<ov::intel_gpu::RemoteContextImpl>("GPU", std::vector<cldnn::device::ptr>{engine.get_device()});
+
+    auto has_vlsdpa = [](const std::shared_ptr<const ov::Model>& model) {
+        const auto ops = model->get_ordered_ops();
+        return std::any_of(ops.begin(), ops.end(), [](const auto& op) {
+            return ov::is_type<ov::op::internal::VLSDPA>(op);
+        });
+    };
+
+    {
+        auto model = build_qwenvl_sdpa_model();
+        auto config = get_test_default_config(engine);
+        config.set_user_property(ov::hint::inference_precision(ov::element::f16));
+        config.set_property(ov::intel_gpu::use_cm(false));
+        config.finalize(context.get(), model.get());
+
+        ov::intel_gpu::TransformationsPipeline pipeline(config, context);
+        pipeline.apply(model);
+
+        EXPECT_FALSE(has_vlsdpa(model));
+        ASSERT_EQ(model->inputs().size(), 4u);
+        EXPECT_TRUE(model->input(3).get_names().count("attention_mask") > 0);
+    }
+
+    if (vlsdpa_gpu_test::check_vlsdpa_available()) {
+        auto model = build_qwenvl_sdpa_model();
+        auto config = get_test_default_config(engine);
+        config.set_user_property(ov::hint::inference_precision(ov::element::f16));
+        config.set_property(ov::intel_gpu::use_cm(true));
+        config.finalize(context.get(), model.get());
+
+        ov::intel_gpu::TransformationsPipeline pipeline(config, context);
+        pipeline.apply(model);
+
+        EXPECT_TRUE(has_vlsdpa(model));
+        ASSERT_EQ(model->inputs().size(), 4u);
+        EXPECT_TRUE(model->input(3).get_names().count("cu_seq_lens") > 0);
     }
 }
 

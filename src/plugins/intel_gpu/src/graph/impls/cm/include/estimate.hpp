@@ -7,12 +7,10 @@
 
 #if defined(SHIM) || defined(CMRT_EMU)
 #    define ATTR
-#    define ATTR_BUF
 #    define CM_LOCAL_BARRIER 0x20
 #    include "emu/block2d.h"
 #else
-#    define ATTR     [[type("svmptr_t")]]
-#    define ATTR_BUF [[type("buffer_t")]]
+#    define ATTR [[type("svmptr_t")]]
 #endif
 
 #define MYMIN(x, y) ((x) < (y) ? (x) : (y))
@@ -119,10 +117,10 @@ CM_INLINE void write_2d(matrix_ref<TSRC, M, N> out, svmptr_t base, uint pitch) {
 }
 
 template <int M, int N>
-CM_INLINE void cm_ptr_load_2d(matrix_ref<half, M, N> out, svmptr_t base, uint offset, uint pitch, uint valid_rows) {
+CM_INLINE void cm_ptr_load_2d(matrix_ref<half, M, N> out, svmptr_t base, uint offset, uint pitch, int valid_rows) {
 #pragma unroll
     for (int i = 0; i < out.n_rows(); i++) {
-        if (i < (int)valid_rows)
+        if (i < valid_rows)
             out.row(i).format<uint>() = cm_ptr_load<uint, N / 2, DataSize::U32, CacheHint::Cached, CacheHint::Cached>(
                 reinterpret_cast<const uint*>(base + static_cast<uint64_t>(offset) + static_cast<uint64_t>(i) * pitch), 0);
         else
@@ -132,10 +130,10 @@ CM_INLINE void cm_ptr_load_2d(matrix_ref<half, M, N> out, svmptr_t base, uint of
 
 // half
 template <int M, int N>
-CM_INLINE void cm_ptr_prefetch_2d(svmptr_t base, uint offset, uint pitch, uint valid_rows) {
+CM_INLINE void cm_ptr_prefetch_2d(svmptr_t base, uint offset, uint pitch, int valid_rows) {
 #pragma unroll
     for (int i = 0; i < M; i++) {
-        if (i < (int)valid_rows)
+        if (i < valid_rows)
             cm_ptr_prefetch<N / 2, DataSize::U32, CacheHint::Cached, CacheHint::Cached>(
                 reinterpret_cast<const uint*>(base + static_cast<uint64_t>(offset) + static_cast<uint64_t>(i) * pitch), 0);
     }
@@ -215,6 +213,11 @@ CM_INLINE void gemm_qk(uint id_wg_m,
     constexpr bool IS64 = (BLOCK_WG_K == 64);
     constexpr bool IS32 = (BLOCK_WG_K == 32);
     constexpr int PHASE_SIZE = IS64 ? 32 : 16;
+#    if (KV_CACHE_COMPRESSION != 0)
+    constexpr int PHASE_SIZE_B = PHASE_SIZE / 2;
+#    else
+    constexpr int PHASE_SIZE_B = PHASE_SIZE;
+#    endif
 
     static_assert(REG_N == 2, "block_2d_desc for b is manually unrolled by 2");
     static_assert(HEAD_SIZE % BLOCK_WG_K == 0, "K dimension must be multiple of BLOCK_WG_K");
@@ -297,12 +300,12 @@ CM_INLINE void gemm_qk(uint id_wg_m,
     uint base_off_prefetch_a = base_off_a;
 
     uint y_a = id_wg_m * BLOCK_WG_M + id_sg_m * BLOCK_SG_M;
-    uint valid_rows_a = (y_a < M) ? MYMIN((uint)BLOCK_SG_M, M - y_a) : 0;
+    int valid_rows_a = (y_a < M) ? (int)MYMIN((uint)BLOCK_SG_M, M - y_a) : 0;
     base_off_a += pitch_a * /*Y_offset*/ y_a;
     uint off_a = base_off_a + /*X_offset*/ ((STRIDE - 1) * b_adjacent_between_head) * sizeof(half);
 
     uint y_pf_a = id_wg_m * BLOCK_WG_M + id_sg_mn * (BLOCK_WG_M / SG_MN);
-    uint valid_rows_pf_a = (y_pf_a < M) ? MYMIN((uint)(BLOCK_WG_M / SG_MN), M - y_pf_a) : 0;
+    int valid_rows_pf_a = (y_pf_a < M) ? (int)MYMIN((uint)(BLOCK_WG_M / SG_MN), M - y_pf_a) : 0;
     base_off_prefetch_a += pitch_a * y_pf_a;
     uint off_prefetch_a = base_off_prefetch_a + ((STRIDE - 1) * b_adjacent_between_head) * sizeof(half);
 #    endif
@@ -362,6 +365,7 @@ CM_INLINE void gemm_qk(uint id_wg_m,
 #        else
     uint off_prefetch_b = hk * (KV_BLOCK_SIZE * HEAD_SIZE_KEY * (uint)sizeof(char));
     off_prefetch_b += offset;
+    const uint off_prefetch_b_end = off_prefetch_b + pitch_b;
 #            if (KV_CACHE_COMPRESSION == 2)
     vector<uint, KEY_LINES_PER_LOAD> offsets_scale0 = (gather_offsets_b)*HEAD_SIZE * sizeof(half) + scale_offset0;
     vector<uint, KEY_LINES_PER_LOAD> offsets_scale1 = offsets_scale0 + KEY_LINES_PER_LOAD * HEAD_SIZE * sizeof(half);
@@ -424,6 +428,7 @@ CM_INLINE void gemm_qk(uint id_wg_m,
 #        else
     uint off_prefetch_b = hk * (KV_BLOCK_SIZE * HEAD_SIZE_KEY * (uint)sizeof(half));
     off_prefetch_b += offset;
+    const uint off_prefetch_b_end = off_prefetch_b + pitch_b;
 
 #        endif
     // 0~2 M[:]xK[0:16] 2~4 K[16:32]                                                     --> 32 * 2 regs
@@ -439,8 +444,10 @@ CM_INLINE void gemm_qk(uint id_wg_m,
         cm_prefetch<CacheHint::Cached, CacheHint::Cached>(desc_prefetch_a);
         desc_prefetch_a.set_block_x(desc_prefetch_a.get_block_x() + 32);
 #    else
-        cm_ptr_prefetch_2d<BLOCK_WG_N / SG_MN, 32>(key_cache, off_prefetch_b, pitch_b, BLOCK_WG_N / SG_MN);
-        off_prefetch_b += 32 * sizeof(half);
+        if (off_prefetch_b + PHASE_SIZE_B * sizeof(half) <= off_prefetch_b_end) {
+            cm_ptr_prefetch_2d<BLOCK_WG_N / SG_MN, PHASE_SIZE_B>(key_cache, off_prefetch_b, pitch_b, BLOCK_WG_N / SG_MN);
+            off_prefetch_b += PHASE_SIZE_B * sizeof(half);
+        }
         cm_ptr_prefetch_2d<BLOCK_WG_M / SG_MN, 32>(query, off_prefetch_a, pitch_a, valid_rows_pf_a);
         off_prefetch_a += 32 * sizeof(half);
 #    endif
@@ -711,13 +718,17 @@ CM_INLINE void gemm_qk(uint id_wg_m,
                 else
                     desc_prefetch_a.set_block_x(desc_prefetch_a.get_block_x() + 32);
 #    else
-                cm_ptr_prefetch_2d<BLOCK_WG_N / SG_MN, 32>(key_cache, off_prefetch_b, pitch_b, BLOCK_WG_N / SG_MN);
+                if (off_prefetch_b + PHASE_SIZE_B * sizeof(half) <= off_prefetch_b_end) {
+                    cm_ptr_prefetch_2d<BLOCK_WG_N / SG_MN, PHASE_SIZE_B>(key_cache, off_prefetch_b, pitch_b, BLOCK_WG_N / SG_MN);
+                    off_prefetch_b += PHASE_SIZE_B * sizeof(half);
+                }
                 cm_ptr_prefetch_2d<BLOCK_WG_M / SG_MN, 32>(query, off_prefetch_a, pitch_a, valid_rows_pf_a);
-                off_prefetch_b += 32 * sizeof(half);
-                if (hs == HEAD_SIZE / BLOCK_WG_K - 1)
-                    off_prefetch_a = base_off_prefetch_a + ((STRIDE - 1 - s - 1) * b_adjacent_between_head) * sizeof(half);
-                else
+                if (hs == HEAD_SIZE / BLOCK_WG_K - 1) {
+                    if (s + 1 < STRIDE)
+                        off_prefetch_a = base_off_prefetch_a + ((STRIDE - 1 - s - 1) * b_adjacent_between_head) * sizeof(half);
+                } else {
                     off_prefetch_a += 32 * sizeof(half);
+                }
 #    endif
 
 // load a: M[0:16*4]xK[0:16]
@@ -832,10 +843,14 @@ CM_INLINE void gemm_qk(uint id_wg_m,
                 cm_load<lsc::Normal, CacheHint::Cached, CacheHint::Cached, 0, 0>(a0.select<4, 1, BLOCK_REG_A, 1>(0).format<half>(), desc_a);
                 cm_load<lsc::Normal, CacheHint::Cached, CacheHint::Cached, 0, 32>(a0.select<4, 1, BLOCK_REG_A, 1>(4).format<half>(), desc_a);
 #    else
-                cm_ptr_prefetch_2d<BLOCK_WG_N / SG_MN, 32>(key_cache, off_prefetch_b, pitch_b, BLOCK_WG_N / SG_MN);
-                cm_ptr_prefetch_2d<BLOCK_WG_M / SG_MN, 32>(query, off_prefetch_a, pitch_a, valid_rows_pf_a);
-                off_prefetch_b += 32 * sizeof(half);
-                off_prefetch_a += 32 * sizeof(half);
+                if (off_prefetch_b + PHASE_SIZE_B * sizeof(half) <= off_prefetch_b_end) {
+                    cm_ptr_prefetch_2d<BLOCK_WG_N / SG_MN, PHASE_SIZE_B>(key_cache, off_prefetch_b, pitch_b, BLOCK_WG_N / SG_MN);
+                    off_prefetch_b += PHASE_SIZE_B * sizeof(half);
+                }
+                if (hs < HEAD_SIZE / BLOCK_WG_K - 1 || s + 1 < STRIDE) {
+                    cm_ptr_prefetch_2d<BLOCK_WG_M / SG_MN, 32>(query, off_prefetch_a, pitch_a, valid_rows_pf_a);
+                    off_prefetch_a += 32 * sizeof(half);
+                }
 
                 // load a: M[0:16*4]xK[32:48]
                 cm_ptr_load_2d(a0.format<half, BLOCK_SG_M, BLOCK_REG_K>(), query, off_a, pitch_a, valid_rows_a);
@@ -893,7 +908,8 @@ CM_INLINE void gemm_qk(uint id_wg_m,
 #    else
                 cm_ptr_load_2d(a0.format<half, BLOCK_SG_M, BLOCK_REG_K>(), query, off_a, pitch_a, valid_rows_a);
                 if (hs == HEAD_SIZE / BLOCK_WG_K - 1) {
-                    off_a = base_off_a + ((STRIDE - 1 - s - 1) * b_adjacent_between_head) * sizeof(half);
+                    if (s + 1 < STRIDE)
+                        off_a = base_off_a + ((STRIDE - 1 - s - 1) * b_adjacent_between_head) * sizeof(half);
                 } else {
                     off_a += BLOCK_REG_K * sizeof(half);
                 }
@@ -1005,9 +1021,11 @@ CM_INLINE void gemm_qk(uint id_wg_m,
                 // 2 phases with single buffer b0 (non-lsc)
 
                 // prefetch
-                cm_ptr_prefetch_2d<BLOCK_WG_N / SG_MN, PHASE_SIZE>(key_cache, off_prefetch_b, pitch_b, BLOCK_WG_N / SG_MN);
+                if (off_prefetch_b + PHASE_SIZE_B * sizeof(half) <= off_prefetch_b_end) {
+                    cm_ptr_prefetch_2d<BLOCK_WG_N / SG_MN, PHASE_SIZE_B>(key_cache, off_prefetch_b, pitch_b, BLOCK_WG_N / SG_MN);
+                    off_prefetch_b += PHASE_SIZE_B * sizeof(half);
+                }
                 cm_ptr_prefetch_2d<BLOCK_WG_M / SG_MN, PHASE_SIZE>(query, off_prefetch_a, pitch_a, valid_rows_pf_a);
-                off_prefetch_b += PHASE_SIZE * sizeof(half);
                 off_prefetch_a += PHASE_SIZE * sizeof(half);
 
                 // load a: M[0:16*4]xK[0:16]
@@ -1038,18 +1056,23 @@ CM_INLINE void gemm_qk(uint id_wg_m,
                 offsets_1 += 8 * sizeof(uint);
 
                 // prefetch
-                cm_ptr_prefetch_2d<BLOCK_WG_N / SG_MN, PHASE_SIZE>(key_cache, off_prefetch_b, pitch_b, BLOCK_WG_N / SG_MN);
+                if (off_prefetch_b + PHASE_SIZE_B * sizeof(half) <= off_prefetch_b_end) {
+                    cm_ptr_prefetch_2d<BLOCK_WG_N / SG_MN, PHASE_SIZE_B>(key_cache, off_prefetch_b, pitch_b, BLOCK_WG_N / SG_MN);
+                    off_prefetch_b += PHASE_SIZE_B * sizeof(half);
+                }
                 cm_ptr_prefetch_2d<BLOCK_WG_M / SG_MN, PHASE_SIZE>(query, off_prefetch_a, pitch_a, valid_rows_pf_a);
-                off_prefetch_b += PHASE_SIZE * sizeof(half);
-                if (hs == HEAD_SIZE / BLOCK_WG_K - 1)
-                    off_prefetch_a = base_off_prefetch_a + ((STRIDE - 1 - s - 1) * b_adjacent_between_head) * sizeof(half);
-                else
+                if (hs == HEAD_SIZE / BLOCK_WG_K - 1) {
+                    if (s + 1 < STRIDE)
+                        off_prefetch_a = base_off_prefetch_a + ((STRIDE - 1 - s - 1) * b_adjacent_between_head) * sizeof(half);
+                } else {
                     off_prefetch_a += PHASE_SIZE * sizeof(half);
+                }
 
                 // load a: M[0:16*4]xK[16:32]
                 cm_ptr_load_2d(a0.format<half, BLOCK_SG_M, BLOCK_REG_K>(), query, off_a, pitch_a, valid_rows_a);
                 if (hs == HEAD_SIZE / BLOCK_WG_K - 1) {
-                    off_a = base_off_a + ((STRIDE - 1 - s - 1) * b_adjacent_between_head) * sizeof(half);
+                    if (s + 1 < STRIDE)
+                        off_a = base_off_a + ((STRIDE - 1 - s - 1) * b_adjacent_between_head) * sizeof(half);
                 } else {
                     off_a += PHASE_SIZE * sizeof(half);
                 }
