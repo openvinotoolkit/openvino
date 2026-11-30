@@ -74,7 +74,7 @@ bool GatherMatmulDnnlExecutor::update(const MemoryArgs& memory) {
         m_implType = m_gemvImpl->get_impl_type();
         return true;
     }
-    const Dim M = utils::normalize_m(srcShape[1]);
+    const Dim M = utils::normalizeRowsBucket(srcShape[1]);
     const auto& creatorsMap = BlockedDescCreator::getCommonCreators();
     const auto srcPrc = srcMem->getDesc().getPrecision();
 
@@ -202,7 +202,7 @@ void GatherMatmulDnnlExecutor::execute(const MemoryArgs& memory) {
 
             // Size the GEMM to the rows routed to this gather index (rounded up by normalize_m), not to
             // the full input length: with top-k routing most rows of a full-length GEMM are zero padding.
-            const size_t gemm_rows = utils::normalize_m(num_valid_rows);
+            const size_t gemm_rows = utils::normalizeRowsBucket(num_valid_rows);
             auto& gemmImpl = gemmBySize[gemm_rows];
             if (!gemmImpl) {
                 gemmImpl = createGemm(gemm_rows);

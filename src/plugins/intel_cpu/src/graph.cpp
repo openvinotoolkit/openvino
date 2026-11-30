@@ -2027,6 +2027,7 @@ void Graph::EnforceInferencePrecision() const {
                       Type::PagedAttention,  // page attention
                       Type::ScaledDotProductAttention,
                       Type::QKVProjection,
+                      Type::GatedResidual,
                       Type::GatherMatmul,
                       Type::GroupedMatMul,
                       Type::LLMMLP,
