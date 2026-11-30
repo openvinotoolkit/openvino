@@ -1018,7 +1018,7 @@ TEST_P(moe_3gemm_compressed_gpu_random, moe_accuracy_test_random) {
             partial_layout.set_partial_shape(partial_shape);
             auto backing = engine.allocate_memory(partial_layout, engine.get_preferred_memory_allocation_type(), false);
             const auto id = "proxy_partial_" + std::to_string(index);
-            topology.add(data(id, engine.reinterpret_buffer(*backing, full_layout), true));
+            topology.add(data(id, engine.reinterpret_buffer(*backing, full_layout), true, partial_layout.bytes_count()));
             proxy_target_inputs[3 + index] = input_info(id);
         }
         auto target = moe_3gemm_fused_compressed("proxy_target", proxy_target_inputs, moe_config);

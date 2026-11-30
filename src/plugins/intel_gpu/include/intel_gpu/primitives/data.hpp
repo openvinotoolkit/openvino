@@ -414,6 +414,8 @@ public:
             return;
         }
         bool do_weightless_caching = cache_info->save(ob, data_size);
+        OPENVINO_ASSERT(!_skip_device_transfer || _partial_upload_bytes > 0 || do_weightless_caching,
+                "[GPU] Skipped device transfer requires partial upload bytes when weightless caching is disabled");
         const auto& engine = mem->get_engine();
         const auto& dev_info = engine->get_device_info();
         if (!do_weightless_caching) {
