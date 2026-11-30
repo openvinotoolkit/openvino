@@ -2,8 +2,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#ifdef OV_GPU_WITH_OCL_RT
-
 #include <algorithm>
 #include <cstring>
 #include <filesystem>
@@ -3708,5 +3706,3 @@ INSTANTIATE_TEST_SUITE_P(smoke_mmapFileMemory,
                          GpuRemoteTensorFromFile,
                          ::testing::ValuesIn(generate_mmap_file_memory_params()),
                          GpuRemoteTensorFromFile::getTestCaseName);
-
-#endif  // OV_GPU_WITH_OCL_RT
