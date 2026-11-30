@@ -346,10 +346,9 @@ Conversion does not know the target device, so CPU and exported models use the s
 
 The requantization adds one Q8_0-sized rounding step. On Inkling-2-Mini experts the relative RMS
 error against BF16 rises from 1.8% to 1.9-2.0% for Q6_K, and from 3.82% to 3.86% for Q5_1
-quantized from the same BF16 weights. The
-graph keeps F32 decompression arithmetic, so finite weights outside the F16 range stay finite.
-The new scales are at most 32/127 of the largest source scale in the group. Dense Q6_K and Q5_1
-weights keep their native representation.
+quantized from the same BF16 weights. The graph keeps F32 decompression arithmetic, so finite
+weights outside the F16 range stay finite. The new scales are at most 32/127 of the largest
+source scale in the group. Dense Q6_K and Q5_1 weights keep their native representation.
 
 ## MXFP4
 
