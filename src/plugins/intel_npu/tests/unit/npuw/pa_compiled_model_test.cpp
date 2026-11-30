@@ -99,18 +99,13 @@ TEST(PAVariantConfig, StartsFromTheLLMPathNPUDefaults) {
     EXPECT_EQ(str(config, "NPU_TILES"), "6");
 }
 
-TEST(PAVariantConfig, ForwardsTheCallerPropertiesButNotTheWholeModelChoices) {
-    const ov::AnyMap properties = {{"NPUW_PLAN", "plan.xml"},
-                                   {"NPUW_LLM_MAX_PROMPT_LEN", "1024"},
-                                   {"DEVICE_ID", "0"},
+TEST(PAVariantConfig, ForwardsTheCallerPropertiesButNotTheDeviceId) {
+    const ov::AnyMap properties = {{"DEVICE_ID", "0"},
                                    {"NPUW_SUBMODEL_DEVICE", "0:CPU"},
                                    {"NPUW_DUMP_SUBS", "YES"},
                                    {"KV_CACHE_PRECISION", "f16"}};
     const auto config = PACompiledModel::make_variant_config(properties, "CPU", "bank1", std::nullopt);
 
-    EXPECT_EQ(config.count("NPUW_PLAN"), 0u);
-    // An option of another front-end, which a plain NPUW model rejects.
-    EXPECT_EQ(config.count("NPUW_LLM_MAX_PROMPT_LEN"), 0u);
     // The id names an NPU, and NPUW would hand it to the PA device as well.
     EXPECT_EQ(config.count("DEVICE_ID"), 0u);
     EXPECT_EQ(str(config, "NPUW_SUBMODEL_DEVICE"), "0:CPU");

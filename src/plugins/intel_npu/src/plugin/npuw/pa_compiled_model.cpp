@@ -341,15 +341,8 @@ ov::AnyMap ov::npuw::PACompiledModel::make_variant_config(const ov::AnyMap& prop
     config[std::string(::intel_npu::NPUW_ONLINE_ISOLATE::key())] = std::string("Op:PagedAttentionExtension/pa");
     config[std::string(::intel_npu::NPUW_ONLINE_AVOID::key())] = std::string("Op:PagedAttentionExtension/NPU");
     config[std::string(::intel_npu::NPUW_ONLINE_KEEP_BLOCKS_TAGGED::key())] = std::string("pa");
-    // A variant is a plain NPUW model: the options of the other front-ends
-    // (NPUW_LLM_* and the like) are not its own, and NPUW would reject them.
-    ::intel_npu::OptionsDesc npuw_options;
-    ::intel_npu::registerNPUWOptions(npuw_options);
     const auto compilation_mode_params = std::string(::intel_npu::COMPILATION_MODE_PARAMS::key());
     for (const auto& [key, value] : properties) {
-        if (key.find("NPUW") != std::string::npos && !npuw_options.has(key)) {
-            continue;
-        }
         if (key == compilation_mode_params) {
             config[key] =
                 ov::npuw::util::merge_compilation_mode_params(config[key].as<std::string>(), value.as<std::string>());
@@ -358,10 +351,7 @@ ov::AnyMap ov::npuw::PACompiledModel::make_variant_config(const ov::AnyMap& prop
         }
     }
 
-    // Nor does a partitioning the caller chose for the whole model apply to a
-    // variant, or a device id: it names an NPU, and NPUW would hand it to the
-    // PA device as well.
-    config.erase(std::string(::intel_npu::NPUW_PLAN::key()));
+    // A device id names an NPU, and NPUW would hand it to the PA device as well.
     config.erase(ov::device::id.name());
     config[std::string(::intel_npu::NPUW_WEIGHTS_BANK::key())] = weights_bank;
     return config;
