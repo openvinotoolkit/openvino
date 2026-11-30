@@ -67,7 +67,11 @@ def run_pa_infer(
 
 def has_pa_inputs(compiled: CompiledModel) -> bool:
     """Return True if any input of `compiled` is a ``__pa__`` Parameter."""
-    return any(_port_layout(compiled)[1])
+    # Read-only: cached ports keep `compiled` alive, so a warmup call must not pin an evicted profile compile.
+    layout = _port_layout_cache.get(id(compiled))
+    if layout is not None:
+        return any(layout[1])
+    return any(n.startswith("__pa__") for p in compiled.inputs for n in p.get_names())
 
 
 def should_skip_pa_infer() -> bool:
