@@ -9,15 +9,21 @@
 #include <memory>
 #include <queue>
 #include <string>
+#include <tuple>
 
 #include "common_test_utils/ov_test_utils.hpp"
 #include "openvino/core/model.hpp"
 #include "openvino/op/add.hpp"
+#include "openvino/op/ceiling.hpp"
+#include "openvino/op/convert.hpp"
+#include "openvino/op/convert_like.hpp"
 #include "openvino/op/divide.hpp"
+#include "openvino/op/floor.hpp"
 #include "openvino/op/if.hpp"
 #include "openvino/op/interpolate.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/power.hpp"
+#include "openvino/op/round.hpp"
 #include "openvino/opsets/opset1_decl.hpp"
 #include "openvino/opsets/opset8_decl.hpp"
 #include "openvino/pass/graph_rewrite.hpp"
@@ -93,6 +99,15 @@ TEST_F(TransformationTestsF, ConvertDivideNegative) {
     comparator.enable(FunctionsComparator::CmpValues::CONST_VALUES);
 }
 
+TEST_F(TransformationTestsF, ConvertDivideWithConstantOverflowingReciprocal) {
+    auto data = std::make_shared<opset1::Parameter>(element::f32, Shape{2});
+    // 1e-40 is a nonzero f32 denormal whose reciprocal overflows to infinity.
+    auto divisor = opset1::Constant::create(element::f32, Shape{2}, {2.0f, 1e-40f});
+    auto divide = std::make_shared<opset1::Divide>(data, divisor);
+    model = std::make_shared<ov::Model>(OutputVector{divide}, ParameterVector{data});
+    manager.register_pass<ov::pass::ConvertDivideWithConstant>();
+}
+
 TEST_F(TransformationTestsF, ConvertDivideScalar) {
     {
         auto data1 = std::make_shared<opset1::Parameter>(element::f32, Shape{});
@@ -156,6 +171,90 @@ TEST_F(TransformationTestsF, ConvertDivideWithConstantNegative) {
 
         model_ref = std::make_shared<ov::Model>(OutputVector{divide}, ParameterVector{data1, data2});
     }
+    comparator.enable(FunctionsComparator::CmpValues::CONST_VALUES);
+}
+
+namespace {
+
+enum class SensitiveConsumer { Floor, Ceiling, Round, Convert, ConvertLike };
+using SensitiveDivideParams = std::tuple<SensitiveConsumer, bool>;
+
+class ConvertDivideSensitiveConsumer : public TransformationTestsF,
+                                       public testing::WithParamInterface<SensitiveDivideParams> {};
+
+TEST_P(ConvertDivideSensitiveConsumer, PreserveDivide) {
+    const auto [consumer_kind, constant_divisor] = GetParam();
+    auto data = std::make_shared<opset1::Parameter>(element::f32, Shape{4});
+    ParameterVector params{data};
+    std::shared_ptr<Node> divisor;
+    if (constant_divisor) {
+        divisor = opset1::Constant::create(element::f32, Shape{}, {41.0f});
+    } else {
+        auto divisor_param = std::make_shared<opset1::Parameter>(element::f32, Shape{});
+        params.push_back(divisor_param);
+        divisor = divisor_param;
+    }
+
+    auto divide = std::make_shared<opset1::Divide>(data, divisor);
+    std::shared_ptr<Node> consumer;
+    switch (consumer_kind) {
+    case SensitiveConsumer::Floor:
+        consumer = std::make_shared<op::v0::Floor>(divide);
+        break;
+    case SensitiveConsumer::Ceiling:
+        consumer = std::make_shared<op::v0::Ceiling>(divide);
+        break;
+    case SensitiveConsumer::Round:
+        consumer = std::make_shared<op::v5::Round>(divide, op::v5::Round::RoundMode::HALF_TO_EVEN);
+        break;
+    case SensitiveConsumer::Convert:
+        consumer = std::make_shared<op::v0::Convert>(divide, element::i64);
+        break;
+    case SensitiveConsumer::ConvertLike:
+        consumer = std::make_shared<op::v1::ConvertLike>(
+            divide,
+            opset1::Constant::create(element::i64, Shape{}, {0}));
+        break;
+    }
+
+    model = std::make_shared<Model>(OutputVector{divide, consumer}, params);
+    if (constant_divisor) {
+        manager.register_pass<pass::ConvertDivideWithConstant>();
+    } else {
+        manager.register_pass<pass::ConvertDivide>();
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    PrecisionSensitive,
+    ConvertDivideSensitiveConsumer,
+    testing::Combine(testing::Values(SensitiveConsumer::Floor,
+                                     SensitiveConsumer::Ceiling,
+                                     SensitiveConsumer::Round,
+                                     SensitiveConsumer::Convert,
+                                     SensitiveConsumer::ConvertLike),
+                     testing::Bool()),
+    [](const testing::TestParamInfo<SensitiveDivideParams>& info) {
+        const char* names[] = {"Floor", "Ceiling", "Round", "Convert", "ConvertLike"};
+        return std::string(names[static_cast<size_t>(std::get<0>(info.param))]) +
+               (std::get<1>(info.param) ? "_Constant" : "_Dynamic");
+    });
+
+}  // namespace
+
+TEST_F(TransformationTestsF, ConvertDivideBeforeFloatingConversion) {
+    auto data = std::make_shared<opset1::Parameter>(element::f32, Shape{4});
+    auto divisor = opset1::Constant::create(element::f32, Shape{}, {41.0f});
+    auto divide = std::make_shared<opset1::Divide>(data, divisor);
+    auto convert = std::make_shared<opset1::Convert>(divide, element::f64);
+    model = std::make_shared<Model>(OutputVector{convert}, ParameterVector{data});
+    manager.register_pass<pass::ConvertDivideWithConstant>();
+
+    auto ref_data = std::make_shared<opset1::Parameter>(element::f32, Shape{4});
+    auto reciprocal = opset1::Constant::create(element::f32, Shape{}, {1.0f / 41.0f});
+    auto multiply = std::make_shared<opset1::Multiply>(ref_data, reciprocal);
+    auto ref_convert = std::make_shared<opset1::Convert>(multiply, element::f64);
+    model_ref = std::make_shared<Model>(OutputVector{ref_convert}, ParameterVector{ref_data});
     comparator.enable(FunctionsComparator::CmpValues::CONST_VALUES);
 }
 

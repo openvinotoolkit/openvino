@@ -19,6 +19,7 @@
 #include "transformations/common_optimizations/disable_random_uniform_constant_folding.hpp"
 #include "transformations/common_optimizations/disable_shapeof_constant_folding.hpp"
 #include "transformations/common_optimizations/gelu_fusion.hpp"
+#include "transformations/common_optimizations/mark_precision_sensitive_shapeof_subgraphs.hpp"
 #include "transformations/common_optimizations/mul_conv_fusion.hpp"
 #include "transformations/common_optimizations/ric_fusion.hpp"
 #include "transformations/common_optimizations/shared_ops_optimization.hpp"
@@ -127,6 +128,8 @@ void transformation_pipeline(std::shared_ptr<ov::Model>& model) {
         REGISTER_PASS(manager, DisableDecompressionConvertConstantFolding);
 
         // 2. Fusion transformations:
+        // New marks are temporary; the original runtime info is restored below.
+        REGISTER_PASS(manager, MarkDividesInShapeSubgraphs)
         REGISTER_PASS(manager, ConvertDivideWithConstant)
         auto fusions = manager.register_pass<GraphRewrite>();
         // Gelu fusion have to be executed before MulConv fusion because Mul(X, 0.5) might be fused to Conv weights
