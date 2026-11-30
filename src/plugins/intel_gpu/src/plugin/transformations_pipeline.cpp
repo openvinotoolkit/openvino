@@ -143,6 +143,7 @@
 #include "plugin/transformations/sdpa_transpose_fusion.hpp"
 #include "plugin/transformations/unsqueeze_broadcast_reshape_matmul_fusion.hpp"
 #include "plugin/transformations/expand_broadcast_reshape_sdpa_fusion.hpp"
+#include "plugin/transformations/sdpa_boolean_mask_to_additive.hpp"
 #include "plugin/transformations/disable_fp16_comp_direct_multiply_sin_cos.hpp"
 #include "plugin/transformations/disable_fp16_comp_gated_residual.hpp"
 #include "plugin/transformations/scale_down_gated_mlp_input.hpp"
@@ -1288,6 +1289,11 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         // Fuse dynamic padding before CommonOptimizations decomposes its shape arithmetic.
         manager.register_pass<ov::intel_gpu::DynamicSamePaddingFusion>();
         manager.register_pass<ov::intel_gpu::FuseGroupedDepthToSpace>();
+        // CommonOptimizations decomposes an SDPA with a boolean mask: the kernels take an additive mask.
+        // Give them one so the node stays fused.
+        if (config.get_enable_sdpa_optimization()) {
+            manager.register_pass<ov::intel_gpu::SDPABooleanMaskToAdditive>();
+        }
         manager.register_pass<ov::pass::CommonOptimizations>();
         pass_config->disable<ov::pass::GroupQueryAttentionDecomposition>();
         // After CommonOptimizations: ShapeOf consumers of static branches are folded and do not block batching
@@ -1471,7 +1477,8 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
                 return false;
             }
 
-            // - The attn mask type of SDPA should be fp16 or bf16
+            // - SDPABooleanMaskToAdditive normally rewrites a boolean mask to the additive form before this runs;
+            //   a boolean mask that still reaches here is decomposed, since the kernels read the mask as 16-bit floats.
             if (!sdpa->get_causal() && sdpa->get_input_size() >= 4 && sdpa->get_input_element_type(3) == ov::element::boolean) {
                 return false;
             }
