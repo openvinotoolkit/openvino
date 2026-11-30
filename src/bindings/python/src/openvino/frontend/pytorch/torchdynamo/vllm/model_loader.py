@@ -138,6 +138,7 @@ def _define_loader() -> type[Any]:
             if zero_point is not None:
                 fields["zero_point"] = _unpack_uint4(zero_point).reshape(experts, out_features, groups)
             parent, _, leaf = module.rpartition(".")
+            projections: tuple[tuple[str, slice], ...]
             if leaf == "gate_up_proj":
                 # HF's fused gate_up is [gate; up] along out, as vLLM's w13 is [w1; w3].
                 half = out_features // 2

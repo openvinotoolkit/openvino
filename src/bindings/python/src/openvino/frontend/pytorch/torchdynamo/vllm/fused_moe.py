@@ -5,7 +5,8 @@
 """Replace vLLM's opaque _C.cpu_fused_moe with the tiled MoE block the CPU plugin lowers to GatherMatmul.
 
 If ConvertTiledMoeBlockTo3GatherMatmuls doesn't match, the block runs as dense batched matmuls over all experts.
-NNCF int4 (asym or sym) experts (quantization.NNCFFusedMoEMethod) skip vLLM's op and trace the same block via nncf_moe_forward.
+NNCF int4 (asym or sym) experts (quantization.NNCFFusedMoEMethod) skip vLLM's op and trace the same block via
+nncf_moe_forward.
 """
 
 

@@ -49,9 +49,9 @@ def _dequantize(qweight: "torch.Tensor", scale: "torch.Tensor", bits: int, out_d
                 zero_point: "torch.Tensor | None" = None) -> "torch.Tensor":
     """Decompress to a dense [..., out, in] weight, in NNCF's order but computed in `out_dtype`.
 
-    Leading dims are MoE experts. scale and zero_point are [..., out, groups], or [..., out, groups, 1] already
-    broadcastable: OV only marks the chain as decompression, and keeps it compressed into a (Gather)MatMul, when
-    they reach the Subtract/Multiply as constants, not through an Unsqueeze.
+    Leading dims are MoE experts. scale and zero_point are [..., out, groups], unsqueezed here, or
+    [..., out, groups, 1] already broadcastable. Either keeps the chain compressed into a (Gather)MatMul: OV
+    constant-folds the Unsqueeze before matching the decompression pattern.
     """
     rows = qweight.shape[:-1]
     if bits == 4:
@@ -290,7 +290,7 @@ def _define_classes() -> tuple[type[Any], type[Any], type[Any]]:
                      "quant_method": FusedMoeWeightScaleSupported.GROUP.value}
             inter = intermediate_size_per_partition
             for name, rows, cols in (("w13", 2 * inter, hidden_size), ("w2", hidden_size, inter)):
-                if cols % config.group_size:
+                if cols % config.group_size:  # noqa: S001 (int modulo, not %-formatting)
                     raise ValueError(f"[OV plugin] nncf MoE {name}: {cols} is not a multiple of "
                                      f"group_size {config.group_size}")
                 groups = cols // config.group_size
@@ -306,7 +306,7 @@ def _define_classes() -> tuple[type[Any], type[Any], type[Any]]:
             layer.nncf_out_dtype = params_dtype
 
         def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-            # scale/zero_point gain their broadcast dim here, as constants (see _dequantize).
+            # scale/zero_point gain their broadcast dim here, once at load rather than in every traced forward.
             for field in self._fields:
                 tensors = {"w2": getattr(layer, f"w2_{field}").data}
                 tensors["w1"], tensors["w3"] = getattr(layer, f"w13_{field}").data.chunk(2, dim=1)
