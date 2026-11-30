@@ -39,7 +39,10 @@
 #    include "utils/debug_capabilities.h"
 #endif
 #if defined(OPENVINO_ARCH_X86_64)
-#    include "common/dnnl_thread.hpp"  // defines PRAGMA_OMP_SIMD used by jit_uni_reorder.hpp
+#    include <oneapi/dnnl/dnnl_common_types.h>
+
+#    include "common/c_types_map.hpp"
+#    include "common/dnnl_thread.hpp"  // IWYU pragma: keep (defines PRAGMA_OMP_SIMD used by cpu_reorder_pd.hpp)
 #    include "common/primitive_desc_iface.hpp"
 #    include "cpu/x64/jit_uni_reorder.hpp"
 #endif
@@ -77,8 +80,8 @@ bool innermostDimChanges(const VectorDims& srcDims, const VectorDims& order) {
 // in particular with many threads. The check reads the loops of the reorder that was actually created (they depend
 // on the dims and on the number of threads), so it does not have to predict the oneDNN heuristics.
 bool isBlockedReorderKernel(const dnnl::primitive& reorder) {
-    const auto* pd = dynamic_cast<const dnnl::impl::cpu::x64::jit_uni_reorder_t::pd_t*>(
-        reorder.get_primitive_desc()->impl().get());
+    const auto* pd =
+        dynamic_cast<const dnnl::impl::cpu::x64::jit_uni_reorder_t::pd_t*>(reorder.get_primitive_desc()->impl().get());
     if (pd == nullptr) {
         return false;
     }
