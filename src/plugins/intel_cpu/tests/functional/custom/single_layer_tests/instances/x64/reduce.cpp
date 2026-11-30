@@ -3,11 +3,13 @@
 //
 
 #include "custom/single_layer_tests/classes/reduce.hpp"
-#include "utils/cpu_test_utils.hpp"
-#include "utils/fusing_test_utils.hpp"
-#include "utils/filter_cpu_info.hpp"
-#include "ov_lpt_models/common/builders.hpp"
+
 #include "common_test_utils/node_builders/fake_quantize.hpp"
+#include "openvino/runtime/system_conf.hpp"
+#include "ov_lpt_models/common/builders.hpp"
+#include "utils/cpu_test_utils.hpp"
+#include "utils/filter_cpu_info.hpp"
+#include "utils/fusing_test_utils.hpp"
 
 using namespace CPUTestUtils;
 
@@ -15,6 +17,75 @@ namespace ov {
 namespace test {
 namespace Reduce {
 namespace {
+
+using ReductionType = ov::test::utils::ReductionType;
+
+ReduceLayerCPUTestParamSet reduceNaNParams(ReductionType type,
+                                           const ov::Shape& shape,
+                                           const std::vector<int>& axes,
+                                           const std::vector<cpu_memory_format_t>& formats,
+                                           bool jit) {
+    const auto impl = jit ? (ov::with_cpu_x86_avx512_core() ? "jit_avx512" : "jit_avx2") : "ref";
+    return {basicReduceParams{axes,
+                              ov::test::utils::OpType::VECTOR,
+                              true,
+                              type,
+                              ElementType::f32,
+                              ElementType::dynamic,
+                              ElementType::dynamic,
+                              {{ov::PartialShape(shape), {shape}}}},
+            CPUSpecificParams{formats, formats, {}, impl},
+            emptyFusingSpec,
+            {{ov::hint::inference_precision.name(), ov::element::f32}}};
+}
+
+const auto reduceNaNJitCases = [] {
+    std::vector<ReduceLayerCPUTestParamSet> cases;
+    const auto blocked = ov::with_cpu_x86_avx512_core() ? nChw16c : nChw8c;
+    for (const auto type : {ReductionType::Min, ReductionType::Max}) {
+        cases.push_back(reduceNaNParams(type, {5}, {0}, {x}, true));
+        cases.push_back(reduceNaNParams(type, {33}, {0}, {x}, true));
+        cases.push_back(reduceNaNParams(type, {1, 3, 2, 3}, {3}, {nchw}, true));
+        cases.push_back(reduceNaNParams(type, {1, 3, 4, 4}, {1}, {nhwc}, true));
+        cases.push_back(reduceNaNParams(type, {1, 19, 2, 17}, {1, 2, 3}, {blocked}, true));
+    }
+    return cases;
+}();
+
+bool isJitUnsupported(const std::string& selectedType) {
+    return selectedType.find("jit_") == 0 && !ov::with_cpu_x86_avx2();
+}
+
+TEST_P(ReduceNaNLayerTest, IgnoreNaN) {
+    if (isJitUnsupported(selectedType)) {
+        GTEST_SKIP() << "Reduce JIT requires AVX2";
+    }
+    runAndCheck();
+}
+
+TEST_P(ReduceNonFiniteLayerTest, KeepsInitialValue) {
+    if (isJitUnsupported(selectedType)) {
+        GTEST_SKIP() << "Reduce JIT requires AVX2";
+    }
+    runAndCheck();
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke_ReduceNaN,
+                         ReduceNaNLayerTest,
+                         testing::ValuesIn(reduceNaNJitCases),
+                         ReduceNaNLayerTest::getTestCaseName);
+
+INSTANTIATE_TEST_SUITE_P(smoke_ReduceMaxNaN,
+                         ReduceNaNLayerTest,
+                         testing::Values(reduceNaNParams(ReductionType::Max, {2, 2, 2, 1, 1, 1}, {0, 2}, {}, false)),
+                         ReduceNaNLayerTest::getTestCaseName);
+
+INSTANTIATE_TEST_SUITE_P(smoke_ReduceNonFinite,
+                         ReduceNonFiniteLayerTest,
+                         testing::Values(reduceNaNParams(ReductionType::Min, {2, 17}, {1}, {}, true),
+                                         reduceNaNParams(ReductionType::Min, {2, 2, 2, 1, 1, 1}, {0, 2}, {}, false),
+                                         reduceNaNParams(ReductionType::Max, {2, 17}, {1}, {}, true)),
+                         ReduceNonFiniteLayerTest::getTestCaseName);
 
 std::vector<std::vector<ov::test::InputShape>> inputShapes_dyn = {
     {{{{1, 5}, 19, {1, 5}, {1, 10}}, {{2, 19, 2, 2}, {2, 19, 2, 9}}}},
