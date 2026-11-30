@@ -21,50 +21,50 @@ class TRANSFORMATIONS_API DisableFP16CompForRopeAngles;
  *
  * Decoder and encoder exports compute the rotary cos/sin inputs at run time from integer positions. In f16 the angle
  * position * inv_freq is quantized (the f16 step is 2 at 2048 and 16 at 16384), so the high-frequency angles are off by
- * up to 1 rad from position 2048 and cos/sin are meaningless beyond a few thousand positions.
+ * up to 1 rad from position 2048 and cos/sin are meaningless beyond a few thousand positions. Float positions (the
+ * LTX-Video and Flux grids, diffusion timesteps, Fourier features) are quantized in the same way.
  * MarkSugraphsToKeepInMixedPrecision, run inside ConvertPrecision, does not reach these
  * angles: the positions are a Parameter or an integer Range, and none of the nodes below is one of its seeds.
  *
  * Before:
  *
- *     int positions
- *           │
- *   ┌───────┴──────┐
- *   │ Convert(f32) │
- *   └───────┬──────┘
- *   ┌───────┴──────┐
- *   │ Broadcast    │
- *   │ (optional)   │
- *   └───────┬──────┘
- *   ┌───────┴───────────┐
- *   │ Reshape|Unsqueeze │      f32 frequencies
- *   │ (optional)        │             │
- *   └───────┬───────────┘             │
- *           └───────────┬─────────────┘
- *               ┌───────┴─────────┐
- *               │ MatMul|Multiply │
- *               │ (either order)  │
- *               └───────┬─────────┘
- *               ┌───────┴────────┐
- *               │ Reshape        │
- *               │ (optional)     │
- *               └───────┬────────┘
- *               ┌───────┴────────┐
- *               │ Transpose      │
- *               │ (optional)     │
- *               └───────┬────────┘
- *               ┌───────┴────────┐
- *               │ Concat(x, x)   │
- *               │ (optional)     │
- *               └───────┬────────┘
- *              ┌────────┴────────┐
- *           ┌──┴──┐           ┌──┴──┐
- *           │ Sin │           │ Cos │
- *           └──┬──┘           └──┬──┘
- *          consumers         consumers
+ *     int positions                 float positions
+ *           │                             │
+ *   ┌───────┴──────┐                      │
+ *   │ Convert(f32) │                      │
+ *   └───────┬──────┘                      │
+ *           └───────────────┬─────────────┘
+ *               ┌───────────┴────────────┐
+ *               │ shape operations       │
+ *               │ (any number)           │      frequencies
+ *               └───────────┬────────────┘            │
+ *                           └────────────┬────────────┘
+ *                        ┌───────────────┴────────────────┐
+ *                        │ MatMul|Multiply|Einsum         │
+ *                        │ (either order)                 │
+ *                        └───────────────┬────────────────┘
+ *                        ┌───────────────┴────────────────┐
+ *                        │ shape operations, constant     │
+ *                        │ scales/offsets, Concat         │
+ *                        └───────────────┬────────────────┘
+ *                               ┌────────┴────────┐
+ *                            ┌──┴──┐           ┌──┴──┐
+ *                            │ Sin │           │ Cos │
+ *                            └──┬──┘           └──┬──┘
+ *                           consumers         consumers
  *
- * After: the nodes from the position Convert to Sin/Cos are marked with disable_conversion(f16), and a Convert that
- * keeps the type, marked as a precision boundary, is inserted between each of Sin/Cos and each of its consumers:
+ * The shape operations are Reshape, Unsqueeze, Squeeze, Transpose, Broadcast and Converts that keep the type. The
+ * constant scales and offsets are Add, Subtract, Multiply and Divide with a Constant (e.g. 2 * pi * (coords @ G) in
+ * SAM, the LTX-Video offset). A Concat is followed through each of its inputs, which must all lead to angles. The angle
+ * operation is the first f32 MatMul, Multiply or Einsum met going up from the Sin/Cos that is not a constant scale: a
+ * Multiply with a Constant is a constant scale when its other input leads to angles, and the angle operation otherwise
+ * (positions * inv_freq). The positions are
+ * integer when an input of the angle operation is a Convert of integers to f32 behind shape operations, the other
+ * input being the frequencies; otherwise they are float.
+ *
+ * After: the nodes from the position Convert (or from the angle operation for float positions) to Sin/Cos are marked
+ * with disable_conversion(f16), and a Convert that keeps the type, marked as a precision boundary, is inserted between
+ * each marked node and each of its consumers that is not marked, e.g. after Sin/Cos:
  *
  *           ┌──┴──┐                     ┌──┴──┐
  *           │ Sin │                     │ Cos │
@@ -75,38 +75,60 @@ class TRANSFORMATIONS_API DisableFP16CompForRopeAngles;
  *          consumer                     consumer
  *
  * The inserted Converts stop the downward propagation of the marks, so the rotation of q/k, the fused RoPE and SDPA
- * keep the inference precision. The upward propagation of the marks goes through a precision boundary: a consumer that
- * ConvertPrecision keeps in f32 (e.g. 1 / Maximum(1 - cos, eps)) reads the f32 cos/sin through its own Convert, and
- * the other consumers are not reached. Inside ConvertPrecision, AlignMixedFP32FP16Types inserts a Convert, f32 -> f16
- * after the conversion, between Sin/Cos and each unmarked boundary; the boundaries become no-op Converts, which
- * ConvertPrecision removes at the top level.
+ * keep the inference precision, as do the other consumers of the positions or of the frequencies. The upward
+ * propagation of the marks goes through a precision boundary: a consumer that ConvertPrecision keeps in f32 (e.g.
+ * 1 / Maximum(1 - cos, eps)) reads the f32 cos/sin through its own Convert, and the other consumers are not reached.
+ * Inside ConvertPrecision, AlignMixedFP32FP16Types inserts a Convert, f32 -> f16 after the conversion, between a marked
+ * node and each unmarked boundary; the boundaries become no-op Converts, which ConvertPrecision removes at the top
+ * level.
  *
- * The producers of the frequencies are marked with the chain when their floating-point inputs come from Constants only
- * (e.g. the long or short scaling factors selected at run time by Phi-3 LongRoPE), as the upward propagation of the
- * marks stops at a Select or a Gather. The Constants themselves are left to that propagation. The producers are left
- * out, and only the chain is marked, when the bounded walk meets another operation or a producer other than a Constant
- * has a consumer outside of the matched chains and their producers.
+ * The producers of the frequencies, and of float positions, are marked with the chain when their floating-point inputs
+ * come from leaves only, as the upward propagation of the marks stops at a Select or a Gather (e.g. the long or short
+ * scaling factors selected at run time by Phi-3 LongRoPE). The walk goes through Converts, Selects, Gathers (their
+ * data input), Concats, shape and elementwise operations. A Convert of integers is marked and ends the walk. The
+ * leaves are not marked by the pass: Constants and their decompression Converts (left to the upward propagation, which
+ * keeps them in f32: a large Constant table gathered to build the frequencies would stay f32 too), Parameters,
+ * ReadValues, precision boundaries and float Ranges (marked by MarkFloatingPointRange). The producers of an input are
+ * left out, and only the chain is marked, when the walk meets another operation.
+ *
+ * Every other floating-point producer of a marked node, i.e. an operation of the network such as a LayerNorm feeding
+ * the angle MatMul of float positions, is read through a Convert that keeps the type and is not marked: the upward
+ * propagation of the marks stops at a Convert that does not read a Constant, so that it does not go up to the residual
+ * stream of the network. The producers that get none are the marked ones (by this pass or before it), those kept in
+ * f32 from a float Range (see below), Constants (kept in f32 with their consumer by that propagation), Parameters,
+ * ReadValues and Converts (the propagation does not go through them). A producer marked later, inside ConvertPrecision
+ * (e.g. by MarkDivWithEps on a decomposed RMSNorm feeding float positions), then reads f32 -> f16 -> f32 through its
+ * Convert, as the downward propagation stops at a Convert; no such model is known.
  *
  * Applied only when:
- *  - the position Convert converts an integer output of a non-Constant node to f32;
- *  - the frequencies and the Sin/Cos are f32;
- *  - the Concat, if any, concatenates the same angles twice;
- *  - the angles (or their Concat) feed both a Sin and a Cos;
- *  - every node of the chain, apart from Sin/Cos, has only consumers that belong to a matched chain (or ShapeOf
- *    consumers); a chain that shares nodes with a rejected chain is rejected too;
+ *  - the Sin/Cos is f32, and its input leads to angle operations with an f32 output as above;
+ *  - with float positions only (no Convert of integers to f32 on an input of an angle operation), the table root
+ *    (the node reached from the input of the Sin/Cos through shape operations) feeds both a Sin and a Cos: a Sin alone
+ *    of float values is an activation (e.g. Snake: x + sin(a * x)^2 / a);
  *  - the transformation callback does not reject the Sin/Cos.
- * No Convert is inserted in front of a Result, a Convert or a consumer already kept in f32.
+ * No boundary is inserted in front of a Result, a Convert, a ShapeOf (it reads only the shape) or a consumer already
+ * kept in f32, nor after a node that MarkSugraphsToKeepInMixedPrecision keeps in f32 from a float Range (the Range,
+ * the Convert, Reshape, Squeeze and Unsqueeze directly behind it, and the operations its marks are propagated down
+ * through, e.g. torch.arange(dtype=float) * inv_freq -> Sin/Cos): that downward propagation keeps the rotation of q/k
+ * in f32 as without this pass, and the chain itself is still marked (e.g. integer positions with frequencies computed
+ * from a float Range).
  *
  * The bodies of If, Loop and TensorIterator that allow transformations are processed as separate models: a chain is
- * matched only when it lies entirely in one body. A frequency input that enters a body as a body Parameter is converted
- * to f16 with the body inputs by ConvertPrecision, so only its product with the positions is kept in f32. In a body,
- * ConvertPrecision does not remove the inserted Converts: they are left to EliminateConvert.
+ * matched in the body that holds the Sin/Cos, up to the body Parameters. A body Parameter is converted to f16 with the
+ * body inputs by ConvertPrecision, so integer positions converted to f32 outside of a body are float positions there,
+ * already rounded to f16. In a body, ConvertPrecision does not remove the inserted Converts: they are left to
+ * EliminateConvert.
  *
- * The pass reports a change only when it inserts a boundary Convert: the marks are rt_info.
+ * The pass reports a change only when it inserts a Convert: the marks are rt_info.
  *
- * A ModelPass rather than a MatcherPass: the chains matched on the whole model are filtered together (a chain is kept
- * only if the consumers of its nodes belong to the matched chains, to a fixpoint) before anything is marked, and the
- * Converts are inserted after the Sin/Cos, i.e. after the match root.
+ * A ModelPass rather than a MatcherPass: the chains are collected on the whole model before anything is marked, so
+ * that a node shared by several chains is not bounded, and the Converts are inserted after the Sin/Cos, i.e. after
+ * the match root.
+ *
+ * With bound_marks = false, the pass only marks the chains. The CPU plugin runs it so under bf16 inference, late in
+ * its pipeline: there the marks are the "keep original precision" marker that Graph::EnforceInferencePrecision honors
+ * node by node, nothing propagates them, and they are not copied to the nodes that replace a marked one (e.g. by
+ * EinsumDecomposition or ConvertBroadcast3), which the late run marks again.
  *
  * The GPU plugin keeps the direct Multiply -> Sin/Cos angles (float inputs) in f32 with
  * ov::intel_gpu::DisableFP16CompForDirectMultiplySinCos, with the same disable_conversion(f16) marks, and
@@ -116,5 +138,10 @@ class TRANSFORMATIONS_API DisableFP16CompForRopeAngles;
 class ov::pass::DisableFP16CompForRopeAngles : public ov::pass::ModelPass {
 public:
     OPENVINO_MODEL_PASS_RTTI("DisableFP16CompForRopeAngles");
+    /// @param bound_marks inserts the Converts that bound the marks, needed when ConvertPrecision propagates them
+    explicit DisableFP16CompForRopeAngles(bool bound_marks = true);
     bool run_on_model(const std::shared_ptr<ov::Model>& model) override;
+
+private:
+    bool m_bound_marks;
 };
