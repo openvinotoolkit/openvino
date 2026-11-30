@@ -7,58 +7,30 @@
 #include <openvino/core/type/element_type.hpp>
 #include <openvino/runtime/tensor.hpp>
 
+#include "common_test_utils/ov_tensor_utils.hpp"
+
 namespace {
 
 using ov::test::MultinomialLayerTest;
 
-std::vector<float> probs_4x4_f32 = {0.00001f,
-                                    0.001f,
-                                    0.1f,
-                                    10.0f,
-                                    0.001f,
-                                    0.00001f,
-                                    10.0f,
-                                    0.1f,
-                                    0.1f,
-                                    10.0f,
-                                    0.00001f,
-                                    0.001f,
-                                    10.0f,
-                                    0.1f,
-                                    0.001f,
-                                    0.00001f};
+std::vector<int> num_samples_scalar_i32 = {2};
+std::vector<int64_t> num_samples_1x1_i64 = {4};
 
-std::vector<ov::float16> probs_2x3_f16 = {ov::float16(0.001f),
-                                          ov::float16(0.1f),
-                                          ov::float16(10.0f),
-                                          ov::float16(10.0f),
-                                          ov::float16(0.001f),
-                                          ov::float16(0.1f)};
+// Near-uniform random probabilities: the sampled classes depend on the random sequence, so the comparison with the
+// reference checks that the CPU generator draws the same Philox values.
+const auto probs = testing::Values(ov::test::utils::create_and_fill_tensor(ov::element::f32, {1, 32}),
+                                   ov::test::utils::create_and_fill_tensor(ov::element::f32, {2, 28}),
+                                   ov::test::utils::create_and_fill_tensor(ov::element::f16, {1, 32}),
+                                   ov::test::utils::create_and_fill_tensor(ov::element::f16, {2, 28}),
+                                   ov::test::utils::create_and_fill_tensor(ov::element::bf16, {1, 32}),
+                                   ov::test::utils::create_and_fill_tensor(ov::element::bf16, {2, 28}));
 
-std::vector<ov::bfloat16> probs_1x3_bf16 = {ov::bfloat16(0.1f), ov::bfloat16(1.0f), ov::bfloat16(10.0f)};
-
-std::vector<float> probs_4x4_f32_log =
-    {3.0f, 6.0f, 10.0f, 0.0f, 3.0f, 0.0f, 10.0f, 6.0f, 6.0f, 10.0f, 0.0f, 3.0f, 10.0f, 6.0f, 3.0f, 0.0f};
-
-std::vector<ov::float16> probs_2x3_f16_log = {ov::float16(3.0f),
-                                              ov::float16(6.0f),
-                                              ov::float16(10.0f),
-                                              ov::float16(10.0f),
-                                              ov::float16(3.0f),
-                                              ov::float16(6.0f)};
-
-std::vector<ov::bfloat16> probs_1x3_bf16_log = {ov::bfloat16(3.0f), ov::bfloat16(6.0f), ov::bfloat16(10.0f)};
-
-std::vector<int> num_samples_scalar_i32 = {1};
-std::vector<int64_t> num_samples_1x1_i64 = {2};
-
-const auto probs = testing::Values(ov::Tensor(ov::element::f32, {4, 4}, probs_4x4_f32.data()),
-                                   ov::Tensor(ov::element::f16, {2, 3}, probs_2x3_f16.data()),
-                                   ov::Tensor(ov::element::bf16, {1, 3}, probs_1x3_bf16.data()));
-
-const auto probs_log = testing::Values(ov::Tensor(ov::element::f32, {4, 4}, probs_4x4_f32_log.data()),
-                                       ov::Tensor(ov::element::f16, {2, 3}, probs_2x3_f16_log.data()),
-                                       ov::Tensor(ov::element::bf16, {1, 3}, probs_1x3_bf16_log.data()));
+const auto probs_log = testing::Values(ov::test::utils::create_and_fill_tensor(ov::element::f32, {1, 32}),
+                                       ov::test::utils::create_and_fill_tensor(ov::element::f32, {2, 28}),
+                                       ov::test::utils::create_and_fill_tensor(ov::element::f16, {1, 32}),
+                                       ov::test::utils::create_and_fill_tensor(ov::element::f16, {2, 28}),
+                                       ov::test::utils::create_and_fill_tensor(ov::element::bf16, {1, 32}),
+                                       ov::test::utils::create_and_fill_tensor(ov::element::bf16, {2, 28}));
 
 const auto num_samples = testing::Values(ov::Tensor(ov::element::i32, {}, num_samples_scalar_i32.data()),
                                          ov::Tensor(ov::element::i64, {1}, num_samples_1x1_i64.data()));

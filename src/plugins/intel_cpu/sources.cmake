@@ -326,6 +326,8 @@ set(CPU_PLUGIN_SRCS
     ${CPU_SRC_DIR}/nodes/kernels/linear_attn/recurrent_linear_attn.hpp
     ${CPU_SRC_DIR}/nodes/kernels/paged_causal_conv1d.cpp
     ${CPU_SRC_DIR}/nodes/kernels/paged_causal_conv1d.hpp
+    ${CPU_SRC_DIR}/nodes/kernels/philox_uniform_executor.cpp
+    ${CPU_SRC_DIR}/nodes/kernels/philox_uniform_executor.hpp
     ${CPU_SRC_DIR}/nodes/kernels/scaled_attn/attn_brgemm_common.hpp
     ${CPU_SRC_DIR}/nodes/kernels/scaled_attn/attn_brgemm_tiles.hpp
     ${CPU_SRC_DIR}/nodes/kernels/scaled_attn/attn_pack_kernels.hpp

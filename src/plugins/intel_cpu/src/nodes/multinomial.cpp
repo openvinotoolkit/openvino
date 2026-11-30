@@ -4,21 +4,23 @@
 
 #include "multinomial.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <ctime>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <oneapi/dnnl/dnnl_common.hpp>
 #include <openvino/core/type.hpp>
 #include <openvino/op/constant.hpp>
-#include <random>
 #include <string>
+#include <vector>
 
 #include "cpu_types.h"
 #include "graph_context.h"
 #include "memory_desc/cpu_memory_desc.h"
 #include "node.h"
+#include "nodes/kernels/philox_uniform_executor.hpp"
 #include "onednn/iml_type_mapper.h"
 #include "openvino/core/except.hpp"
 #include "openvino/core/node.hpp"
@@ -43,6 +45,7 @@ Multinomial::Multinomial(const std::shared_ptr<ov::Node>& op, const GraphContext
     m_global_seed = multinomial_op->get_global_seed();
     m_log_probs = multinomial_op->get_log_probs();
     m_op_seed = multinomial_op->get_op_seed();
+    m_random_seed = m_global_seed == 0 && m_op_seed == 0;
 
     m_num_samples_precision = ov::element::i32;
     m_output_precision = multinomial_op->get_convert_type();
@@ -98,6 +101,8 @@ bool Multinomial::needPrepareParams() const {
 }
 
 void Multinomial::createPrimitive() {
+    m_philox_executor = std::make_unique<PhiloxUniformExecutor>(
+        PhiloxUniformConfig{.out_prc = m_probs_precision, .global_seed = m_global_seed, .op_seed = m_op_seed});
     if (!m_const_inputs[NUM_SAMPLES_PORT]) {
         CPU_NODE_ASSERT(isDynamicNode(), "is static while the samples input is a variable");
         return;  // avoid reading non initialized data from the NUM_SAMPLES_PORT input
@@ -131,6 +136,8 @@ void Multinomial::prepareParams() {
     m_input_elements_count = m_batches_count * m_probs_count;
     m_output_elements_count = m_batches_count * m_samples_count;
     m_batches_samples_probs_count = m_output_elements_count * m_probs_count;
+
+    m_philox_executor->update(m_output_elements_count);
 }
 
 bool Multinomial::neverExecute() const {
@@ -206,21 +213,12 @@ void Multinomial::execute_convert_type() {
         });
     }
 
-    // TODO RandomUniform - should use RandomUniform kernel to match other frameworks' seed results
-    std::mt19937 gen;
-    if (all_of(0U, m_global_seed, m_op_seed)) {
-        const auto t = static_cast<uint64_t>(std::time(nullptr));
-        std::seed_seq seed{static_cast<uint32_t>(t), static_cast<uint32_t>(t >> 32)};
-        gen.seed(seed);
-    } else {
-        std::seed_seq seed{m_global_seed, m_op_seed};
-        gen.seed(seed);
-    }
-
-    const auto gen_max = static_cast<float>(std::mt19937::max());
-    std::generate(m_random_samples.begin(), m_random_samples.end(), [&]() {
-        return static_cast<P>(static_cast<float>(gen()) / gen_max);
-    });
+    // Same Philox sequence as RandomUniform and the reference. With non-zero seeds every run starts from the
+    // initial state; with zero seeds the state advances so that each run gives new samples.
+    const auto start_state = m_random_seed ? m_philox_state : PhiloxUniformExecutor::State{0LU, 0LU};
+    const P uniform_min = static_cast<P>(0.F);
+    const P uniform_range = static_cast<P>(1.F);
+    m_philox_state = m_philox_executor->execute(m_random_samples.data(), &uniform_min, &uniform_range, start_state);
 
     // max & divide
     const auto min_value_of_max = std::numeric_limits<P>::min();
