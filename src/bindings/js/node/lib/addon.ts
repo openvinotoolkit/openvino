@@ -681,6 +681,28 @@ export interface OutputTensorInfo {
 }
 export interface PreProcessSteps {
   resize(algorithm: resizeAlgorithm | string): PreProcessSteps;
+  /**
+   * It adds a step that converts the input tensor's element type.
+   * @param elementType The destination element type. If not specified,
+   * the element type of the model's input is used.
+   * @returns The PreProcessSteps object, to allow chaining of calls.
+   */
+  convertElementType(elementType?: element | elementTypeString): PreProcessSteps;
+  /**
+   * It adds a step that converts the input tensor's layout to the destination
+   * layout by inserting a transpose operation. The source layout is the one set
+   * with `tensor().setLayout()`. If it is not set, no transpose is inserted.
+   * @param layout The destination layout, for example `"NCHW"`.
+   * @returns The PreProcessSteps object, to allow chaining of calls.
+   */
+  convertLayout(layout: string): PreProcessSteps;
+  /**
+   * It adds a step that transposes the input tensor's axes in the given order.
+   * @param dims The new order of the axes, for example `[0, 3, 1, 2]` to go
+   * from NHWC to NCHW. It must contain each axis index from 0 to N-1 exactly once.
+   * @returns The PreProcessSteps object, to allow chaining of calls.
+   */
+  convertLayout(dims: number[]): PreProcessSteps;
 }
 
 export interface InputModelInfo {
