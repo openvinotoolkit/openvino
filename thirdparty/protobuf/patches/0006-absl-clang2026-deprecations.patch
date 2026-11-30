@@ -1,0 +1,61 @@
+Subject: [PATCH] Fix Abseil 20250127 deprecation warnings with clang 20 / oneAPI 2026.x
+
+Abseil 20250127 (fetched by protobuf via FetchContent when no target Abseil is
+available) uses two spellings that clang 20 ships in oneAPI 2026.x and deprecates:
+
+1. absl/base/attributes.h: the ABSL_INTERNAL_ATTRIBUTE_CAPTURED_BY macro defines
+   [[clang::lifetime_capture_by(Owner)]]. clang 20 deprecated the parameterized
+   spelling in favor of the dedicated clang::lifetime_capture_by_this for the
+   Owner-is-this case. Prefer the new attribute when available.
+2. absl/meta/type_traits.h: the is_trivially_relocatable trait is spelled with
+   the __is_trivially_relocatable builtin, which clang 20 deprecated in favor of
+   __builtin_is_cpp_trivially_relocatable. Map the old name to the new builtin
+   whenever the compiler provides the new one.
+
+Both fixes are version-guarded on the compiler feature (ABSL_HAVE_CPP_ATTRIBUTE /
+__has_builtin), so every other compiler keeps the current code path. Without the
+fix an icx 2026.x build emits ~140 deprecation warnings (132 with
+-Wdeprecated-builtins from type_traits.h, 8 with -Wdeprecated-attributes from
+raw_hash_set.h) which become errors when CMAKE_COMPILE_WARNING_AS_ERROR=ON.
+
+Applied at Abseil FetchContent populate time via the existing hook in
+0003-protobuf-absl-apply-openvino-patch.patch, extended by 0007.
+
+diff --git a/absl/base/attributes.h b/absl/base/attributes.h
+index 95b102e5..34322432 100644
+--- a/absl/base/attributes.h
++++ b/absl/base/attributes.h
+@@ -835,7 +835,12 @@
+ //
+ // See the upstream documentation:
+ // https://clang.llvm.org/docs/AttributeReference.html#lifetime_capture_by
+-#if ABSL_HAVE_CPP_ATTRIBUTE(clang::lifetime_capture_by)
++// clang 20 deprecated clang::lifetime_capture_by(Owner) in favor of the
++// dedicated clang::lifetime_capture_by_this spelling when Owner is this.
++#if ABSL_HAVE_CPP_ATTRIBUTE(clang::lifetime_capture_by_this)
++#define ABSL_INTERNAL_ATTRIBUTE_CAPTURED_BY(Owner) \
++  [[clang::lifetime_capture_by_this]]
++#elif ABSL_HAVE_CPP_ATTRIBUTE(clang::lifetime_capture_by)
+ #define ABSL_INTERNAL_ATTRIBUTE_CAPTURED_BY(Owner) \
+   [[clang::lifetime_capture_by(Owner)]]
+ #else
+diff --git a/absl/meta/type_traits.h b/absl/meta/type_traits.h
+index 02da0674..97dc8b8c 100644
+--- a/absl/meta/type_traits.h
++++ b/absl/meta/type_traits.h
+@@ -484,6 +484,15 @@ using swap_internal::Swap;
+ //
+ // https://clang.llvm.org/docs/LanguageExtensions.html#:~:text=__is_trivially_relocatable
+ 
++// clang 20 (oneAPI 2026.x) deprecated the __is_trivially_relocatable builtin
++// spelling in favor of __builtin_is_cpp_trivially_relocatable. Map the old name
++// to the new builtin whenever the compiler provides it, so the code below keeps
++// compiling without -Wdeprecated-builtins diagnostics while older compilers
++// (which only know the old spelling) are unaffected.
++#if defined(__has_builtin) && __has_builtin(__builtin_is_cpp_trivially_relocatable)
++#define __is_trivially_relocatable __builtin_is_cpp_trivially_relocatable
++#endif
++
+ // If the compiler offers a builtin that tells us the answer, we can use that.
+ // This covers all of the cases in the fallback below, plus types that opt in
+ // using e.g. [[clang::trivial_abi]].

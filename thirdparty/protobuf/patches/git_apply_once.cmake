@@ -7,41 +7,59 @@
 #
 # Usage:
 #   cmake -DPATCH=<absolute-path-to-.patch> -P git_apply_once.cmake
+#   cmake -DPATCHES=<patch-1>;<patch-2> -P git_apply_once.cmake
 #
-# If the patch already applies in reverse, it is considered applied and the
+# PATCHES applies several patches in order (each idempotently). PATCH remains
+# supported for a single patch.
+#
+# If a patch already applies in reverse, it is considered applied and the
 # step is skipped, so re-running configure/populate does not fail.
 
-if(NOT DEFINED PATCH OR PATCH STREQUAL "")
-    message(FATAL_ERROR "git_apply_once.cmake: PATCH argument is required")
+if((NOT DEFINED PATCH OR PATCH STREQUAL "") AND
+   (NOT DEFINED PATCHES OR PATCHES STREQUAL ""))
+    message(FATAL_ERROR "git_apply_once.cmake: PATCH or PATCHES argument is required")
 endif()
 
-if(NOT EXISTS "${PATCH}")
-    message(FATAL_ERROR "git_apply_once.cmake: patch file does not exist: ${PATCH}")
+if(DEFINED PATCHES AND NOT PATCHES STREQUAL "")
+    set(_patch_list "${PATCHES}")
+elseif(DEFINED PATCH AND NOT PATCH STREQUAL "")
+    set(_patch_list "${PATCH}")
+else()
+    set(_patch_list "")
 endif()
+
+foreach(_patch IN LISTS _patch_list)
+    if(NOT EXISTS "${_patch}")
+        message(FATAL_ERROR "git_apply_once.cmake: patch file does not exist: ${_patch}")
+    endif()
+endforeach()
 
 find_package(Git QUIET REQUIRED)
 
+foreach(_patch IN LISTS _patch_list)
 # Reverse-check succeeds only if the patch is already applied -> nothing to do.
 execute_process(
     COMMAND "${GIT_EXECUTABLE}" -c core.autocrlf=false apply
-        --reverse --check --ignore-whitespace --ignore-space-change "${PATCH}"
+        --reverse --check --ignore-whitespace --ignore-space-change "${_patch}"
     RESULT_VARIABLE _reverse_rc
     OUTPUT_QUIET
     ERROR_QUIET)
 
 if(_reverse_rc EQUAL 0)
-    message(STATUS "git_apply_once: patch already applied: ${PATCH}")
-    return()
+    message(STATUS "git_apply_once: patch already applied: ${_patch}")
+    continue()
 endif()
 
 execute_process(
     COMMAND "${GIT_EXECUTABLE}" -c core.autocrlf=false apply
-        --ignore-whitespace --ignore-space-change "${PATCH}"
+        --ignore-whitespace --ignore-space-change "${_patch}"
     RESULT_VARIABLE _apply_rc
     ERROR_VARIABLE _apply_err)
 
 if(NOT _apply_rc EQUAL 0)
-    message(FATAL_ERROR "git_apply_once: failed to apply ${PATCH}:\n${_apply_err}")
+    message(FATAL_ERROR "git_apply_once: failed to apply ${_patch}:\n${_apply_err}")
 endif()
 
-message(STATUS "git_apply_once: applied patch: ${PATCH}")
+message(STATUS "git_apply_once: applied patch: ${_patch}")
+
+endforeach()
