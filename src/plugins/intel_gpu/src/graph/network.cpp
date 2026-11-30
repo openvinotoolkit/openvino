@@ -27,8 +27,8 @@
 #include "debug_helper.hpp"
 #include "deconvolution_inst.h"
 #include "fully_connected_inst.h"
-#ifdef GPU_DEBUG_CONFIG
 #include "assign_inst.h"
+#ifdef GPU_DEBUG_CONFIG
 #include "concatenation_inst.h"
 #include "data_inst.h"
 #endif
