@@ -42,6 +42,24 @@ bool is_gpu(const std::string& device) {
     return ov::npuw::util::starts_with(device, "GPU");
 }
 
+// The device the PA ops run on. An env var, not an option, so it stays out of
+// user configs.
+std::string pa_device() {
+    const char* device_env = std::getenv("OPENVINO_NPUW_PA_DEVICE");
+    const std::string device = (device_env != nullptr && device_env[0] != '\0') ? device_env : "CPU";
+    OPENVINO_ASSERT(device == "CPU" || is_gpu(device),
+                    "The PagedAttention device is CPU or a GPU, got OPENVINO_NPUW_PA_DEVICE=",
+                    device);
+    return device;
+}
+
+// The CB pipeline allocates the cache pools from this model's context when the
+// execution device is a GPU, so with PA on a GPU the context is that GPU's.
+ov::SoPtr<ov::IRemoteContext> pa_device_context(const std::shared_ptr<const ov::IPlugin>& plugin) {
+    const auto device = pa_device();
+    return is_gpu(device) ? plugin->get_core()->get_default_context(device) : ov::SoPtr<ov::IRemoteContext>{};
+}
+
 // The block size the CB pipeline gives the cache (its KVCacheManager): 32, or
 // on a GPU the one in dim 2 of the value cache, 16 (256 with XAttention).
 std::size_t cache_block_size(const std::string& device, const ov::ICompiledModel& compiled) {
@@ -127,22 +145,6 @@ bool is_chunkable_pa_model(const std::shared_ptr<ov::Model>& model) {
     const auto& lshape = outputs.front().get_partial_shape();
     return lshape.rank().is_static() && lshape.rank().get_length() == 3 && lshape[1].is_static() &&
            lshape[2].is_static();
-}
-
-// Copies of the ports of a compiled model, which outlive it.
-std::vector<ov::Output<const ov::Node>> copy_ports(const std::vector<ov::Output<const ov::Node>>& ports, bool outputs) {
-    std::vector<ov::Output<const ov::Node>> copies;
-    for (const auto& port : ports) {
-        auto param = std::make_shared<ov::op::v0::Parameter>(port.get_element_type(), port.get_partial_shape());
-        param->output(0).get_tensor().set_names(port.get_names());
-        std::shared_ptr<ov::Node> node = param;
-        if (outputs) {
-            node = std::make_shared<ov::op::v0::Result>(param);
-        }
-        node->set_friendly_name(port.get_node()->get_friendly_name());
-        copies.emplace_back(node->output(0));
-    }
-    return copies;
 }
 
 // The Gather of the sampled rows before the LM head, the one reader of
@@ -379,16 +381,12 @@ ov::AnyMap ov::npuw::PACompiledModel::make_variant_config(const ov::AnyMap& prop
     return config;
 }
 
-ov::npuw::PACompiledModel::DynamicModel ov::npuw::PACompiledModel::compile_dynamic(
-    const std::shared_ptr<ov::Model>& model,
-    const std::shared_ptr<const ov::IPlugin>& plugin,
-    const ov::AnyMap& properties) {
-    // An env var, not an option, so it stays out of user configs.
-    const char* device_env = std::getenv("OPENVINO_NPUW_PA_DEVICE");
-    const std::string device = (device_env != nullptr && device_env[0] != '\0') ? device_env : "CPU";
-    OPENVINO_ASSERT(device == "CPU" || is_gpu(device),
-                    "The PagedAttention device is CPU or a GPU, got OPENVINO_NPUW_PA_DEVICE=",
-                    device);
+ov::npuw::PACompiledModel::PACompiledModel(const std::shared_ptr<ov::Model>& model,
+                                           const std::shared_ptr<const ov::IPlugin>& plugin,
+                                           const ov::AnyMap& properties)
+    : ov::npuw::ICompiledModel(nullptr, plugin, pa_device_context(plugin)) {
+    // The ports are the inner model's, see inputs().
+    const auto device = pa_device();
 
     bool has_past_lens = false, has_cache = false;
     for (const auto& input : model->inputs()) {
@@ -418,39 +416,10 @@ ov::npuw::PACompiledModel::DynamicModel ov::npuw::PACompiledModel::compile_dynam
     }
 
     LOG_INFO("PA: compiling the dynamic PA model 1:1 on " << device);
-    auto compiled = plugin->get_core()->compile_model(model, device, inner_config);
-    OPENVINO_ASSERT(compiled != nullptr, "PACompiledModel requires a valid inner compiled model");
-    return {device, std::move(compiled)};
-}
+    m_compiled_model = plugin->get_core()->compile_model(model, device, inner_config);
+    OPENVINO_ASSERT(m_compiled_model != nullptr, "PACompiledModel requires a valid inner compiled model");
+    m_block_size = cache_block_size(device, *m_compiled_model);
 
-ov::npuw::PACompiledModel::PACompiledModel(const std::shared_ptr<ov::Model>& model,
-                                           const std::shared_ptr<const ov::IPlugin>& plugin,
-                                           const ov::AnyMap& properties)
-    : PACompiledModel(model, plugin, properties, compile_dynamic(model, plugin, properties)) {}
-
-// The ports are the inner model's, see inputs(). The CB pipeline allocates the
-// cache pools from this model's context when the execution device is a GPU, so
-// with PA on GPU the context is the dynamic model's, and holds the GPU plugin
-// as long as it lives. The CPU has none.
-ov::SoPtr<ov::IRemoteContext> ov::npuw::PACompiledModel::pa_device_context(const DynamicModel& dynamic) {
-    if (!is_gpu(dynamic.device)) {
-        return {};
-    }
-    auto context = dynamic.compiled->get_context();
-    if (!context._so) {
-        context._so = dynamic.compiled._so;
-    }
-    return context;
-}
-
-ov::npuw::PACompiledModel::PACompiledModel(const std::shared_ptr<ov::Model>& model,
-                                           const std::shared_ptr<const ov::IPlugin>& plugin,
-                                           const ov::AnyMap& properties,
-                                           DynamicModel dynamic)
-    : ov::npuw::ICompiledModel(nullptr, plugin, pa_device_context(dynamic)),
-      m_compiled_model(std::move(dynamic.compiled)),
-      m_block_size(cache_block_size(dynamic.device, *m_compiled_model)) {
-    const auto& device = dynamic.device;
     if (is_chunkable_pa_model(model)) {
         OPENVINO_ASSERT(m_block_size > 0u, "PA: no cache block size for ", device);
         // One bank for all the variants, unless the caller names one.
@@ -479,27 +448,14 @@ ov::npuw::PACompiledModel::PACompiledModel(const std::shared_ptr<ov::Model>& mod
         LOG_INFO("PA: model is outside the chunkable flat-token contract; every dispatch runs 1:1");
     }
     LOG_INFO("PA: " << m_semi_static_models.size() << " semi-static variant(s), PA ops on " << device);
-    if (m_semi_static_models.empty()) {
-        return;
-    }
-    // The variants serve every dispatch. The dynamic model, which holds the
-    // weights of the whole model, goes, and its ports and properties stay.
-    m_inputs = copy_ports(m_compiled_model->inputs(), false);
-    m_outputs = copy_ports(m_compiled_model->outputs(), true);
-    const auto supported =
-        m_compiled_model->get_property(ov::supported_properties.name()).as<std::vector<ov::PropertyName>>();
-    for (const auto& property : supported) {
-        m_properties[property] = m_compiled_model->get_property(property);
-    }
-    m_compiled_model = {};
 }
 
 const std::vector<ov::Output<const ov::Node>>& ov::npuw::PACompiledModel::inputs() const {
-    return m_compiled_model ? m_compiled_model->inputs() : m_inputs;
+    return m_compiled_model->inputs();
 }
 
 const std::vector<ov::Output<const ov::Node>>& ov::npuw::PACompiledModel::outputs() const {
-    return m_compiled_model ? m_compiled_model->outputs() : m_outputs;
+    return m_compiled_model->outputs();
 }
 
 void ov::npuw::PACompiledModel::export_model(std::ostream&) const {
@@ -507,7 +463,6 @@ void ov::npuw::PACompiledModel::export_model(std::ostream&) const {
 }
 
 std::shared_ptr<const ov::Model> ov::npuw::PACompiledModel::get_runtime_model() const {
-    OPENVINO_ASSERT(m_compiled_model, "PACompiledModel: the variants have no runtime model of one device");
     return m_compiled_model->get_runtime_model();
 }
 
@@ -518,7 +473,6 @@ void ov::npuw::PACompiledModel::set_property(const ov::AnyMap& properties) {
             OPENVINO_THROW("PACompiledModel: '", key, "' cannot be changed after the model is compiled");
         }
     }
-    OPENVINO_ASSERT(m_compiled_model, "PACompiledModel: properties cannot be changed after the model is compiled");
     m_compiled_model->set_property(properties);
 }
 
@@ -528,25 +482,18 @@ ov::Any ov::npuw::PACompiledModel::get_property(const std::string& name) const {
     if (name == std::string(::intel_npu::NPUW_PA::key())) {
         return true;
     }
-    const auto get = [&](const std::string& key) {
-        if (m_compiled_model) {
-            return m_compiled_model->get_property(key);
-        }
-        const auto it = m_properties.find(key);
-        OPENVINO_ASSERT(it != m_properties.end(), "PACompiledModel: unsupported property ", key);
-        return it->second;
-    };
     if (name == ov::supported_properties.name()) {
-        auto props = get(name).as<std::vector<ov::PropertyName>>();
+        auto props = m_compiled_model->get_property(name).as<std::vector<ov::PropertyName>>();
         props.emplace_back(std::string(::intel_npu::NPUW_PA::key()), ov::PropertyMutability::RO);
         return props;
     }
-    return get(name);
+    return m_compiled_model->get_property(name);
 }
 
 std::shared_ptr<ov::ISyncInferRequest> ov::npuw::PACompiledModel::create_sync_infer_request() const {
     auto self = std::static_pointer_cast<const ov::ICompiledModel>(shared_from_this());
-    auto inner_request = m_compiled_model ? m_compiled_model->create_infer_request() : nullptr;
+    auto inner_request = m_compiled_model->create_infer_request();
+    OPENVINO_ASSERT(inner_request != nullptr, "PACompiledModel requires a valid inner infer request");
     return std::make_shared<PAInferRequest>(self,
                                             std::move(inner_request),
                                             m_semi_static_models,
@@ -564,17 +511,6 @@ ov::npuw::PAInferRequest::PAInferRequest(const std::shared_ptr<const ov::ICompil
       m_block_size(block_size) {
     for (const auto& input : get_inputs()) {
         m_inputs_by_name.emplace(input.get_any_name(), input);
-    }
-    // Without the dynamic model the request holds the tensors, allocated empty
-    // as a device request does, so the pipeline can resize them in place.
-    if (!m_inner_request) {
-        for (const auto& ports : {get_inputs(), get_outputs()}) {
-            for (const auto& port : ports) {
-                ov::ISyncInferRequest::set_tensor(
-                    port,
-                    ov::get_tensor_impl(ov::Tensor(port.get_element_type(), port.get_partial_shape().get_min_shape())));
-            }
-        }
     }
 
     for (const auto& [chunk_size, compiled] : variants) {
@@ -597,7 +533,7 @@ ov::npuw::pa::Dispatch ov::npuw::PAInferRequest::parse_dispatch() const {
     const auto get = [&](const char* name) {
         auto it = m_inputs_by_name.find(name);
         OPENVINO_ASSERT(it != m_inputs_by_name.end(), "PA model has no '", name, "' input");
-        return get_tensor(it->second);
+        return m_inner_request->get_tensor(it->second);
     };
 
     pa::Dispatch d;
@@ -639,7 +575,7 @@ void ov::npuw::PAInferRequest::run_chunk(ChunkRequest& chunk,
         chunk.request->set_tensor(it->second, tensor);
     };
     const auto inner = [&](const char* name) {
-        return get_tensor(m_inputs_by_name.at(name));
+        return m_inner_request->get_tensor(m_inputs_by_name.at(name));
     };
 
     // The caller's tensors outlive this infer, so the chunk can view them.
@@ -692,7 +628,7 @@ void ov::npuw::PAInferRequest::run_chunk(ChunkRequest& chunk,
     set("max_context_len", inner("max_context_len"));
     for (const auto& [name, port] : chunk.inputs) {
         if (ov::npuw::util::is_pa_kv_cache_name(name)) {
-            chunk.request->set_tensor(port, get_tensor(m_inputs_by_name.at(name)));
+            chunk.request->set_tensor(port, m_inner_request->get_tensor(m_inputs_by_name.at(name)));
         }
     }
 
@@ -779,7 +715,7 @@ void ov::npuw::PAInferRequest::log_dispatch_io(bool outputs) const {
         if (ov::npuw::util::is_pa_kv_cache_name(name)) {
             continue;  // The cache pools, on a GPU device tensors
         }
-        const auto tensor = get_tensor(port);
+        const auto tensor = outputs && m_serve_chunked_logits ? m_chunked_logits : m_inner_request->get_tensor(port);
         LOG_VERB(name << ": " << ov::npuw::util::TensorBrief{tensor});
     }
 }
@@ -806,26 +742,22 @@ ov::SoPtr<ov::ITensor> ov::npuw::PAInferRequest::get_tensor(const ov::Output<con
     if (m_serve_chunked_logits && port.get_node() == m_logits_node) {
         return m_chunked_logits;
     }
-    return m_inner_request ? m_inner_request->get_tensor(port) : ov::ISyncInferRequest::get_tensor(port);
+    return m_inner_request->get_tensor(port);
 }
 
 void ov::npuw::PAInferRequest::set_tensor(const ov::Output<const ov::Node>& port,
                                           const ov::SoPtr<ov::ITensor>& tensor) {
-    if (m_inner_request) {
-        m_inner_request->set_tensor(port, tensor);
-    } else {
-        ov::ISyncInferRequest::set_tensor(port, tensor);
-    }
+    m_inner_request->set_tensor(port, tensor);
 }
 
 void ov::npuw::PAInferRequest::check_tensors() const {
-    // The inner request checks its tensors itself, set_tensor() checks the others.
+    // Tensors live in the inner request, which checks them itself.
 }
 
 std::vector<ov::SoPtr<ov::IVariableState>> ov::npuw::PAInferRequest::query_state() const {
-    return m_inner_request ? m_inner_request->query_state() : std::vector<ov::SoPtr<ov::IVariableState>>{};
+    return m_inner_request->query_state();
 }
 
 std::vector<ov::ProfilingInfo> ov::npuw::PAInferRequest::get_profiling_info() const {
-    return m_inner_request ? m_inner_request->get_profiling_info() : std::vector<ov::ProfilingInfo>{};
+    return m_inner_request->get_profiling_info();
 }

@@ -24,8 +24,8 @@ namespace ov::npuw {
 // OPENVINO_NPUW_PA_DEVICE=GPU), and its semi-static variants through NPUW: the
 // repeated blocks fold onto NPU and every PA op stays on the PA device. The
 // ports are the dynamic model's, so the pipeline reads the device-resolved KV
-// cache geometry off them. With variants the dynamic model does not stay: the
-// variants and the LM head serve every dispatch.
+// cache geometry off them. With variants, they and the LM head serve every
+// dispatch, and the dynamic model does not run.
 class PACompiledModel final : public ov::npuw::ICompiledModel {
 public:
     PACompiledModel(const std::shared_ptr<ov::Model>& model,
@@ -60,27 +60,9 @@ public:
     ov::Any get_property(const std::string& name) const override;
 
 private:
-    struct DynamicModel {
-        std::string device;
-        ov::SoPtr<ov::ICompiledModel> compiled;
-    };
-    static DynamicModel compile_dynamic(const std::shared_ptr<ov::Model>& model,
-                                        const std::shared_ptr<const ov::IPlugin>& plugin,
-                                        const ov::AnyMap& properties);
-    static ov::SoPtr<ov::IRemoteContext> pa_device_context(const DynamicModel& dynamic);
-    PACompiledModel(const std::shared_ptr<ov::Model>& model,
-                    const std::shared_ptr<const ov::IPlugin>& plugin,
-                    const ov::AnyMap& properties,
-                    DynamicModel dynamic);
-
     std::shared_ptr<ov::ISyncInferRequest> create_sync_infer_request() const override;
 
-    // The dynamic model, until the variants serve every dispatch: then its
-    // ports and properties stay without it.
     ov::SoPtr<ov::ICompiledModel> m_compiled_model;
-    std::vector<ov::Output<const ov::Node>> m_inputs;
-    std::vector<ov::Output<const ov::Node>> m_outputs;
-    ov::AnyMap m_properties;
     std::size_t m_block_size = 0u;
 
     // Keyed by chunk size.
@@ -90,8 +72,9 @@ private:
 
 // Validates each dispatch, then splits every subsequence, and every decode
 // batch, into chunks over the variants, largest first, and runs the LM head on
-// the sampled rows. A model without variants runs each dispatch 1:1. Chunks fix only the token count: the
-// cache is addressed through the caller's block tables, so nothing is padded.
+// the sampled rows. Chunks fix only the token count: the cache is addressed
+// through the caller's block tables, so nothing is padded. A model without
+// variants runs each dispatch 1:1.
 class PAInferRequest final : public ov::ISyncInferRequest {
 public:
     PAInferRequest(const std::shared_ptr<const ov::ICompiledModel>& compiled_model,
@@ -127,8 +110,7 @@ private:
 
     std::unordered_map<std::string, ov::Output<const ov::Node>> m_inputs_by_name;
 
-    // Largest first. The caller's tensors stay in m_inner_request, or with no
-    // dynamic model in this request.
+    // Largest first. The caller's tensors stay in m_inner_request.
     std::map<std::size_t, ChunkRequest, std::greater<std::size_t>> m_chunk_requests;
     ov::SoPtr<ov::IAsyncInferRequest> m_lm_head_request;
 
