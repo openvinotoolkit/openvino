@@ -1781,7 +1781,7 @@ void primitive_inst::realloc_outputs(bool prev_execution_skipped) {
         }
         // Bit width, not dt_sizes_in_B: that one rounds sub-byte types up to 1 byte
         const size_t max_output_bytes = (_max_output_layout_count[i] * ov::element::Type(actual_layouts[i].data_type).bitwidth() + 7) >> 3;
-        const bool small_buffer = !get_node().is_type<kv_cache>() && max_output_bytes <= reclaim_min_size;
+        const bool small_buffer = !get_node().is_type<kv_cache>() && max_output_bytes < reclaim_min_size;  // UIA-4: strictly smaller (a buffer of exactly reclaim_min_size was kept forever)
         if (required_buffer_size * 10 < _max_output_layout_count[i] && !small_buffer) {
             reclaim = true;
         }

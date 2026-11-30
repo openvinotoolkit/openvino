@@ -813,3 +813,29 @@ TEST(unified_inplace_uia4, N20_unified_blob_ooo_import_throws_and_legacy_blob_do
     EXPECT_ANY_THROW(import_blob(unified_blob, "out-of-order", "unified_pool"));
     EXPECT_NO_THROW(import_blob(legacy_blob, "out-of-order", "legacy"));
 }
+
+// I-U8 exemption (a): a dynamic output buffer of exactly output_reclaim_min_size bytes is reclaimed when the shape shrinks by more than 10x
+// (HEAD kept it because of "<=").
+TEST(unified_inplace_uia4, R1_reclaim_boundary_is_strictly_below_min_size) {
+    auto& eng = get_test_engine();
+    REQUIRE_OCL(eng);
+    const size_t big_bytes = 80 * 32 * sizeof(float);
+    auto cfg = cfg_for(eng, MemoryOptMode::legacy);
+    cfg.set_property(ov::intel_gpu::output_reclaim_min_size(big_bytes));
+    topology t;
+    t.add(input_layout("in", f32l({-1, 32})));
+    t.add(activation("A", input_info("in"), activation_func::relu));
+    t.add(activation("B", input_info("A"), activation_func::abs));
+    auto net = network::build_network(eng, t, cfg);
+    auto held = [&] {
+        return net->get_primitive("A")->output_memory_ptr()->get_mem_tracker()->size();
+    };
+    net->set_input_data("in", patterned(eng, f32l({80, 32}), 1));
+    net->execute();
+    EXPECT_EQ(held(), big_bytes);
+    net->set_input_data("in", patterned(eng, f32l({4, 32}), 2));
+    auto out = net->execute();
+    EXPECT_LT(held(), big_bytes) << "shrunk by 20x with max_output_bytes == reclaim_min_size: the buffer must be reclaimed";
+    mem_lock<float, mem_lock_type::read> lock(out.at("B").get_memory(), get_test_stream());
+    EXPECT_EQ(lock.size(), 4u * 32u);
+}
