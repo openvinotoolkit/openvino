@@ -2,9 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include "intel_gpu/op/moe_scatter_reduce.hpp"
+
 #include <gtest/gtest.h>
 
-#include "intel_gpu/op/moe_scatter_reduce.hpp"
 #include "openvino/core/except.hpp"
 #include "openvino/op/parameter.hpp"
 

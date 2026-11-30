@@ -94,8 +94,7 @@ void test_moe_scatter_reduction(bool is_caching_test, size_t k, bool tokens_firs
                                             input_info("experts_info_offsets"),
                                             input_info("tokens_len_per_expert"),
                                             input_info("experts_ids"),
-                                            moe_config,
-                                            true));
+                                            moe_config));
     auto input_data_shape = tokens_first
         ? ov::PartialShape{ov::Dimension(num_tokens * num_active_experts_per_token), ov::Dimension(1), ov::Dimension(hidden_size)}
         : ov::PartialShape{ov::Dimension(1), ov::Dimension(num_tokens * num_active_experts_per_token), ov::Dimension(hidden_size)};

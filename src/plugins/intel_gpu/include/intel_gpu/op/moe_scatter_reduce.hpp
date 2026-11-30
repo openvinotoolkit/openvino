@@ -12,8 +12,6 @@ namespace ov::intel_gpu::op {
 ///
 ///   output[t, :] = sum_k weights[t, k] * data[row_lut[t * top_k + k], :]
 ///
-/// The rows are read as by Gather-8: a negative index counts from the end of data, an out-of-range index reads zeros.
-///
 /// Inputs:
 ///   0: data     [rows, hidden]        — expert outputs, e.g. sorted by expert
 ///   1: weights  [num_tokens, top_k]   — router weights
