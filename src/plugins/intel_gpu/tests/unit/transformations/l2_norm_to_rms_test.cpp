@@ -83,9 +83,11 @@ std::shared_ptr<ov::Node> l2_norm(const ov::Output<ov::Node>& x,
 
 std::shared_ptr<ov::Node> last_axis_rms(const ov::Output<ov::Node>& x, const ov::Output<ov::Node>& gamma, ov::element::Type out_type) {
     auto inv_sqrt_n = v0::Constant::create(gamma.get_element_type(), {}, {1.0 / std::sqrt(static_cast<double>(hidden))});
-    // Folded when gamma is a Constant, and marked to stay in FP32, as the pass does.
+    // Folded when gamma is a Constant; otherwise marked to stay in FP32, as the pass does.
     auto scaled_gamma = ov::op::util::make_try_fold<v1::Multiply>(gamma, inv_sqrt_n);
-    ov::disable_conversion(scaled_gamma, ov::element::f16);
+    if (!ov::is_type<v0::Constant>(scaled_gamma)) {
+        ov::disable_conversion(scaled_gamma, ov::element::f16);
+    }
     return std::make_shared<ov::op::internal::RMS>(x, scaled_gamma, last_axis_eps / static_cast<float>(hidden), out_type);
 }
 
@@ -858,11 +860,11 @@ ov::Output<ov::Node> link_to_norm(const ov::Output<ov::Node>& residual, Residual
     OPENVINO_THROW("unknown ResidualLink");
 }
 
-// L2NormToRMS followed by the f32 -> f16 ConvertPrecision of the GPU pipeline (precision-sensitive subgraphs kept in
-// FP32, model inputs and outputs keep their types).
+// L2NormToRMSBeforeConvertPrecision followed by the f32 -> f16 ConvertPrecision of the GPU pipeline
+// (precision-sensitive subgraphs kept in FP32, model inputs and outputs keep their types).
 void fuse_and_convert_to_f16(const std::shared_ptr<ov::Model>& model) {
     ov::pass::Manager manager;
-    manager.register_pass<L2NormToRMS>(1024);
+    manager.register_pass<L2NormToRMSBeforeConvertPrecision>(1024);
     manager.register_pass<ov::pass::ConvertPrecision>(ov::element::f32, ov::element::f16, type_to_fuse_map{}, true, false);
     manager.run_passes(model);
 }
@@ -899,7 +901,7 @@ TEST_P(L2NormToRMSResidualFed, FusedAndMarkedFP32) {
         ov::disable_conversion(fused, ov::element::f16);
         model_ref = make_model(fused, in.params);
     }
-    manager.register_pass<L2NormToRMS>(1024);
+    manager.register_pass<L2NormToRMSBeforeConvertPrecision>(1024);
     comparator.enable(FunctionsComparator::CmpValues::CONST_VALUES);
     comparator.enable(FunctionsComparator::CmpValues::ATTRIBUTES);
 }
@@ -934,7 +936,7 @@ TEST_F(TransformationTestsF, L2NormToRMS_BiasFedNormFused) {
         auto in = bias_only();
         model_ref = make_model(last_axis_rms(in.x, constant_gamma(), ov::element::f32), in.params);
     }
-    manager.register_pass<L2NormToRMS>(1024);
+    manager.register_pass<L2NormToRMSBeforeConvertPrecision>(1024);
     comparator.enable(FunctionsComparator::CmpValues::CONST_VALUES);
     comparator.enable(FunctionsComparator::CmpValues::ATTRIBUTES);
 }
@@ -993,7 +995,7 @@ TEST_P(L2NormToRMSMarkedNode, MarkKeptOnRMS) {
         }
         model_ref = make_model(fused, in.params);
     }
-    manager.register_pass<L2NormToRMS>(1024);
+    manager.register_pass<L2NormToRMSBeforeConvertPrecision>(1024);
     comparator.enable(FunctionsComparator::CmpValues::CONST_VALUES);
     comparator.enable(FunctionsComparator::CmpValues::ATTRIBUTES);
 }
@@ -1114,7 +1116,7 @@ TEST_F(TransformationTestsF, L2NormToRMS_U16DequantizedGammaKeptFP32) {
         auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 16, hidden});
         model_ref = make_model(last_axis_rms(x, u16_dequantized_gamma(), ov::element::f32), {x});
     }
-    manager.register_pass<L2NormToRMS>(1024);
+    manager.register_pass<L2NormToRMSBeforeConvertPrecision>(1024);
     comparator.enable(FunctionsComparator::CmpValues::CONST_VALUES);
     comparator.enable(FunctionsComparator::CmpValues::ATTRIBUTES);
 }

@@ -408,9 +408,12 @@ L2NormToRMSLastAxis::L2NormToRMSLastAxis(size_t max_work_group_size) {
         ov::copy_runtime_info(m.get_matched_nodes(), {scaled_gamma, rms});
         ov::replace_node(root, rms);
 
-        // The gamma may be dequantized from u16 values above the f16 range (e.g. 65535): keep it in FP32.
-        ov::disable_conversion(scaled_gamma, ov::element::f16);
-        keep_gamma_dequantization_in_fp32(gamma);
+        // A non-constant gamma may be dequantized from u16 values above the f16 range (e.g. 65535): keep it in FP32.
+        // A Constant gamma is folded into scaled_gamma; ConvertPrecision converts it directly.
+        if (!ov::is_type<v0::Constant>(scaled_gamma)) {
+            ov::disable_conversion(scaled_gamma, ov::element::f16);
+            keep_gamma_dequantization_in_fp32(gamma);
+        }
         // Keeps the residual stream in FP32, as MarkDivWithEps did for the decomposed norm: ConvertPrecision
         // propagates this mark up to the residual Adds. Other norms may run in f16, unless a removed node was marked.
         if (removed_node_marked || reaches_residual_connection(pm.at(x_m))) {
