@@ -150,6 +150,10 @@ jobs:
         if: inputs.prepared-build-artifact != ''
         run: echo 'SCCACHE_DIRECT=false' >> "$GITHUB_ENV"
 
+      - name: Prepare SYCL clang-tidy adapter
+        if: inputs.clang-tidy-binary == '/__w/openvino/openvino/openvino/.github/scripts/clang_tidy_sycl.py'
+        run: chmod +x "${OPENVINO_REPO}/.github/scripts/clang_tidy_sycl.py"
+
       - name: CMake configure
         env:
           CMAKE_EXTRA_ARGS: ${{ inputs.cmake-extra-args }}
@@ -244,53 +248,7 @@ jobs:
           CLANG_TIDY: ${{ inputs.clang-tidy-binary }}
           RUN_CLANG_TIDY: ${{ inputs.clang-tidy-runner }}
           USE_TARGET_OPTIONS: ${{ inputs.clang-tidy-use-target-options }}
-        run: |
-          read -r -a build_targets <<< "${BUILD_TARGET}"
-          database="${BUILD_DIR}/clang-tidy"
-          mkdir -p "$database"
-          ninja -C "${BUILD_DIR}" -f "build-${CMAKE_BUILD_TYPE}.ninja" \
-            -t compdb-targets "${build_targets[@]}" > "$database/targets.json"
-          python3 - "$database" <<'PYTHON'
-          import json
-          import os
-          import shlex
-          import subprocess
-          import sys
-
-          database = sys.argv[1]
-          commands = []
-          profiles = set()
-          for command in json.load(open(os.path.join(database, "targets.json"))):
-              argv = shlex.split(command["command"])
-              tidy = next((arg for arg in argv if arg.startswith("--tidy=")), None)
-              if tidy is not None:
-                  tidy_command = tidy.split("=", 1)[1].split(";")
-                  if os.environ["USE_TARGET_OPTIONS"] == "true" and os.path.realpath(tidy_command[0]) != os.path.realpath(os.environ["CLANG_TIDY"]):
-                      sys.exit("Selected commands use a different clang-tidy binary")
-                  command["arguments"] = argv[argv.index("--") + 1:]
-                  profiles.add(tuple(tidy_command[1:]))
-                  if os.environ["USE_TARGET_OPTIONS"] != "true":
-                      # The SYCL adapter reads target options from command metadata.
-                      command["tidy_args"] = tidy_command[1:]
-                  del command["command"]
-                  commands.append(command)
-          if not commands:
-              sys.exit("No clang-tidy commands in the selected target")
-          with open(os.path.join(database, "compile_commands.json"), "w") as stream:
-              json.dump(commands, stream)
-          runner = [os.environ["RUN_CLANG_TIDY"], "-clang-tidy-binary", os.environ["CLANG_TIDY"],
-                    "-p", database, "-j", os.environ["CMAKE_BUILD_PARALLEL_LEVEL"]]
-          if os.environ["USE_TARGET_OPTIONS"] == "true":
-              if len(profiles) != 1:
-                  sys.exit("Selected commands have different clang-tidy options")
-              for option in profiles.pop():
-                  name, separator, value = option.partition("=")
-                  if not separator or name not in ("--extra-arg", "--extra-arg-before"):
-                      sys.exit("Unsupported clang-tidy option: " + option)
-                  runner.append(name[1:] + "=" + value)
-          print(f"Analyzing {len(commands)} commands", flush=True)
-          sys.exit(subprocess.call(runner))
-          PYTHON
+        run: python3 "${OPENVINO_REPO}/.github/scripts/run_clang_tidy.py"
 
       - name: Package prepared build
         if: inputs.prepare-only
