@@ -1,12 +1,4 @@
-name: stricter_link_thread_cap
-# Collect Mode uses the Ninja Multi-Config generator: what the maxnick_pr configuration gets from MSBuild MultiToolTask
-# is done there with --parallel (ninja -j) = NUMBER_OF_PROCESSORS - 1.
-# Link concurrency is capped at 2 by the Ninja link_jobs pool: the memory sampler showed that each link.exe takes ~7-9.5 GB
-# of commit even for small samples, while the pod has a 36 GB commit limit (32 GB RAM) and ~6 GB used outside of the
-# build. With 4 links at once (NUMBER_OF_PROCESSORS / 4) commit reached the limit, and cl.exe (C1060) and link.exe
-# (LNK1102) ran out of memory. Compilers are small (median 0.5 GB, max 1.7 GB) and keep the full --parallel value.
-# Run Mode stays on the Visual Studio generator with MultiToolTask (as in maxnick_pr): onecoreuap.toolchain.cmake
-# relies on MSBuild macros that Ninja doesn't expand.
+name: baseline
 on:
   workflow_dispatch:
     inputs:
@@ -22,7 +14,7 @@ on:
       - ready_for_review
 
 concurrency:
-  group: ${{ github.ref }}-windows-cc-stricter_link_thread_cap
+  group: ${{ github.ref }}-windows-cc-baseline
   cancel-in-progress: true
 
 permissions: read-all
@@ -36,12 +28,10 @@ jobs:
 
   Build_And_Run_Collect_Mode:
     timeout-minutes: 600 # 10 hours, no compiler cache (worst-case duration experiment)
-    # skipped on the first attempt of a run (the On Mode jobs depend on this job and are skipped too); runs only on re-runs (run_attempt > 1)
-    if: ${{ github.run_attempt > 1 }}
     defaults:
       run:
         shell: pwsh
-    runs-on: aks-win-16-cores-32gb-build-ab
+    runs-on: aks-win-32-cores-128gb-build-ab
     env:
       CMAKE_BUILD_TYPE: 'Release'
       CMAKE_COMPILE_WARNING_AS_ERROR: 'ON'
@@ -60,8 +50,9 @@ jobs:
       BUILD_DIR: "${{ github.workspace }}\\openvino_build"
       MODELS_PATH: "${{ github.workspace }}\\testdata"
       SELECTIVE_BUILD_STAT_DIR: "${{ github.workspace }}\\selective_build_stat"
-      # CMAKE_BUILD_PARALLEL_LEVEL is not hard-coded: the 'Set build parallelism' step exports NUMBER_OF_PROCESSORS - 1,
-      # which nested cmake --build calls (e.g. intel_gpu onednn_gpu ExternalProject) pick up as well
+      # Hard-coded manually; nproc and NUMBER_OF_PROCESSORS do not respect Kubernetes pod CPU limits.
+      # Nested cmake --build (e.g. intel_gpu onednn_gpu ExternalProject) does not inherit --parallel from the top-level build.
+      CMAKE_BUILD_PARALLEL_LEVEL: '31'
 
       # TODO: specify version of compiler here
 
@@ -128,24 +119,6 @@ jobs:
       - name: Set SSL_CERT_FILE for model downloading for unit tests
         run: echo SSL_CERT_FILE=$(python3 -m certifi) >> $env:GITHUB_ENV
 
-      # NUMBER_OF_PROCESSORS is only visible to PowerShell at run time: `env:` values and GitHub expressions can't evaluate it,
-      # so the limit is computed here and exported to the following steps through GITHUB_ENV.
-      # (The original workflow noted that nproc/NUMBER_OF_PROCESSORS don't respect Kubernetes pod CPU limits; the value is logged.)
-      - name: Set build parallelism (NUMBER_OF_PROCESSORS - 1)
-        run: |
-          $parallel = [Math]::Max(1, [int]$env:NUMBER_OF_PROCESSORS - 1)
-          Write-Output "NUMBER_OF_PROCESSORS=$env:NUMBER_OF_PROCESSORS, build parallelism=$parallel"
-          "CMAKE_BUILD_PARALLEL_LEVEL=$parallel" >> $env:GITHUB_ENV
-
-      # Samples system commit and per-process memory of the build tools once per second (see .github/scripts/win_mem_sampler.ps1)
-      - name: Start memory sampler
-        run: |
-          $dir = "$env:RUNNER_TEMP\mem_sampler"
-          $p = Start-Process (Get-Process -Id $PID).Path -PassThru -WindowStyle Hidden -ArgumentList '-NoProfile', '-File', "${{ env.OPENVINO_REPO }}\.github\scripts\win_mem_sampler.ps1", '-OutDir', $dir
-          "SAMPLER_PID=$($p.Id)" >> $env:GITHUB_ENV
-          "SAMPLER_DIR=$dir" >> $env:GITHUB_ENV
-          Write-Output "Memory sampler started, PID $($p.Id), output in $dir"
-
       # If the build fails due to running out of RAM, lower the number of link jobs
       - name: CMake configure - CC COLLECT
         run: |
@@ -157,8 +130,8 @@ jobs:
             -DSELECTIVE_BUILD=COLLECT `
             -DENABLE_UNITY_BUILD=ON `
             -DCMAKE_DISABLE_FIND_PACKAGE_PkgConfig=ON `
+            -DCMAKE_JOB_POOLS:STRING=link_jobs=20 `
             -DCMAKE_JOB_POOL_LINK:STRING=link_jobs `
-            -DCMAKE_JOB_POOLS:STRING=link_jobs=2 `
             -DCMAKE_EXPORT_COMPILE_COMMANDS=ON `
             -DFETCHCONTENT_BASE_DIR="C:\fcc\ninja_multi_config" `
             -S ${{ env.OPENVINO_REPO }} `
@@ -171,18 +144,6 @@ jobs:
         run: |
           cmake --build ${{ env.BUILD_DIR }} --parallel ${{ env.CMAKE_BUILD_PARALLEL_LEVEL }} --config ${{ env.CMAKE_BUILD_TYPE }} -- -v && `
           cmake --build ${{ env.BUILD_DIR }} --parallel ${{ env.CMAKE_BUILD_PARALLEL_LEVEL }} --config ${{ env.CMAKE_BUILD_TYPE }} --target sea_itt_lib -- -v
-
-      # Records what the logs miss to explain why link.exe needs ~7 GB with Ninja and ~3 GB with MSBuild on the same inputs
-      # (see .github/scripts/win_link_probe.ps1); output goes into the memory sampler artifact
-      - name: Link probe
-        if: ${{ !cancelled() }}
-        continue-on-error: true
-        run: |
-          & "${{ env.OPENVINO_REPO }}\.github\scripts\win_link_probe.ps1" `
-            -BuildDir "${{ env.BUILD_DIR }}" `
-            -BinDir "${{ env.OPENVINO_REPO }}\bin\intel64\${{ env.CMAKE_BUILD_TYPE }}" `
-            -OutDir "$env:RUNNER_TEMP\mem_sampler\probe" `
-            -Config "${{ env.CMAKE_BUILD_TYPE }}"
 
       - name: Show ccache stats
         if: ${{ !cancelled() }}
@@ -267,7 +228,7 @@ jobs:
         if: ${{ always() }}
         uses: ababushk/upload-artifact@ebc7d74ace101c08868aed05dba2aaf274b9a2c7 # main
         with:
-          name: openvino_package_stricter_link_thread_cap
+          name: openvino_package_baseline
           path: ${{ env.BUILD_DIR }}/openvino_package.zip
           if-no-files-found: 'error'
 
@@ -275,7 +236,7 @@ jobs:
         if: ${{ always() }}
         uses: ababushk/upload-artifact@ebc7d74ace101c08868aed05dba2aaf274b9a2c7 # main
         with:
-          name: openvino_pdb_stricter_link_thread_cap
+          name: openvino_pdb_baseline
           path: ${{ env.BUILD_DIR }}/openvino_pdb.zip
           if-no-files-found: 'error'
 
@@ -283,7 +244,7 @@ jobs:
         if: ${{ always() }}
         uses: ababushk/upload-artifact@ebc7d74ace101c08868aed05dba2aaf274b9a2c7 # main
         with:
-          name: openvino_selective_build_stat_stricter_link_thread_cap
+          name: openvino_selective_build_stat_baseline
           path: ${{ env.BUILD_DIR }}/openvino_selective_build_stat.zip
           if-no-files-found: 'error'
 
@@ -291,63 +252,12 @@ jobs:
         uses: ababushk/upload-artifact@ebc7d74ace101c08868aed05dba2aaf274b9a2c7 # main
         if: always()
         with:
-          name: compile_commands_windows_cc_collect_stricter_link_thread_cap
+          name: compile_commands_windows_cc_collect_baseline
           path: ${{ env.BUILD_DIR }}/compile_commands.json
           if-no-files-found: 'ignore'
 
-      - name: Stop memory sampler and summarize
-        if: ${{ always() }}
-        run: |
-          if (-not $env:SAMPLER_PID) { Write-Output 'Memory sampler was not started'; exit 0 }
-          $dir = $env:SAMPLER_DIR
-          New-Item -ItemType File -Force "$dir\stop" | Out-Null
-          Wait-Process -Id $env:SAMPLER_PID -Timeout 30 -ErrorAction SilentlyContinue
-          if (Get-Process -Id $env:SAMPLER_PID -ErrorAction SilentlyContinue) { Stop-Process -Id $env:SAMPLER_PID -Force }
-          if (Test-Path "$dir\limits.txt") {
-            $limits = Get-Content "$dir\limits.txt"
-            $limits | Write-Output
-            @('### Memory limits (job object, pagefile)', '```') + $limits + @('```', '') | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
-          }
-          $samples = @(Import-Csv "$dir\samples.csv")
-          if ($samples.Count -gt 0) {
-            $peak = $samples | Sort-Object { [double]$_.commit_gb } -Descending | Select-Object -First 1
-            $last = $samples[-1]
-            $minAvail = ($samples | ForEach-Object { [double]$_.phys_avail_gb } | Measure-Object -Minimum).Minimum
-            $lines = @(
-              '### Memory sampler',
-              "- samples: $($samples.Count), commit limit: $($last.commit_limit_gb) GB, physical total: $($last.phys_total_gb) GB",
-              "- peak sampled commit: $($peak.commit_gb) GB at $($peak.time_utc) (cl: $($peak.cl_n) / $($peak.cl_private_gb) GB, link: $($peak.link_n) / $($peak.link_private_gb) GB, mspdbsrv: $($peak.mspdbsrv_private_gb) GB)",
-              "- system commit peak counter: $($last.commit_peak_gb) GB, min available physical: $minAvail GB",
-              "- last sample $($last.time_utc): commit $($last.commit_gb) GB, top: $($last.top_processes)",
-              '',
-              '| peak private MB | process | seen for s | source |',
-              '|---|---|---|---|'
-            )
-            Import-Csv "$dir\processes.csv" | Sort-Object { [double]$_.peak_private_mb } -Descending | Select-Object -First 15 | ForEach-Object {
-              $lines += "| $($_.peak_private_mb) | $($_.name) $($_.pid) | $($_.seen_for_sec) | ``$($_.source)`` |"
-            }
-            # link.exe threads: how many it creates and how many cores it really keeps busy (cpu_sec / seen_for_sec)
-            $links = @(Import-Csv "$dir\processes.csv" | Where-Object { $_.name -eq 'link' -and [double]$_.seen_for_sec -ge 5 })
-            if ($links.Count -gt 0 -and ($links[0].PSObject.Properties.Name -contains 'peak_threads')) {
-              $thr = $links | ForEach-Object { [double]$_.peak_threads } | Measure-Object -Maximum -Average
-              $par = $links | ForEach-Object { [double]$_.cpu_sec / [double]$_.seen_for_sec } | Measure-Object -Maximum -Average
-              $sumThr = ($samples | ForEach-Object { [int]$_.link_threads } | Measure-Object -Maximum).Maximum
-              $lines += ''
-              $lines += ('- link.exe running >= 5 s (n={0}): threads per process max {1:F0} / avg {2:F1}; cores kept busy (cpu_sec / seen_for_sec) max {3:F1} / avg {4:F1}; most link threads at one moment: {5}' -f
-                $links.Count, $thr.Maximum, $thr.Average, $par.Maximum, $par.Average, $sumThr)
-            }
-            $lines | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
-            $lines | Write-Output
-          }
-
-      - name: Upload memory sampler data
-        if: ${{ always() }}
-        uses: ababushk/upload-artifact@ebc7d74ace101c08868aed05dba2aaf274b9a2c7 # main
-        with:
-          name: mem_sampler_collect_stricter_link_thread_cap
-          path: ${{ runner.temp }}\mem_sampler
-          if-no-files-found: 'warn'
-
+  # Same as Build_And_Run_On_Mode in master's windows_conditional_compilation.yml: MSBuild parallelism is limited by the
+  # MultiToolTask env variables of the build step
   Build_And_Run_On_Mode:
     name: Conditional Compilation
     timeout-minutes: 600 # 10 hours (worst-case duration experiment)
@@ -358,14 +268,14 @@ jobs:
     runs-on: aks-win-16-cores-32gb-build-ab
     env:
       CMAKE_BUILD_TYPE: 'Release'
-      CMAKE_GENERATOR: 'Visual Studio 17 2022'
       CMAKE_TOOLCHAIN_FILE: "${{ github.workspace }}\\openvino\\cmake\\toolchains\\onecoreuap.toolchain.cmake"
       OPENVINO_REPO: "${{ github.workspace }}\\openvino"
       BUILD_DIR: "${{ github.workspace }}\\openvino_build"
       MODELS_PATH: "${{ github.workspace }}\\testdata"
       SELECTIVE_BUILD_STAT_DIR: "${{ github.workspace }}\\selective_build_stat"
-      # CMAKE_BUILD_PARALLEL_LEVEL is not hard-coded: the 'Set build parallelism' step exports NUMBER_OF_PROCESSORS - 1,
-      # which nested cmake --build calls (e.g. intel_gpu onednn_gpu ExternalProject) pick up as well
+      # Hard-coded manually; nproc and NUMBER_OF_PROCESSORS do not respect Kubernetes pod CPU limits.
+      # Nested cmake --build (e.g. intel_gpu onednn_gpu ExternalProject) does not inherit --parallel from the top-level build.
+      CMAKE_BUILD_PARALLEL_LEVEL: '15'
 
     steps:
       - name: Clone OpenVINO
@@ -387,7 +297,7 @@ jobs:
       - name: Download selective build statistics package
         uses: akashchi/download-artifact@d59a9c15fec3fdb7c9adf09464124d00f9c11415 # main
         with:
-          name: openvino_selective_build_stat_stricter_link_thread_cap
+          name: openvino_selective_build_stat_baseline
           path: ${{ env.SELECTIVE_BUILD_STAT_DIR }}
 
       - name: Extract selective build statistics package
@@ -401,20 +311,9 @@ jobs:
           self-hosted-runner: 'true'
           use-pip-proxy: 'true'
 
-      # NUMBER_OF_PROCESSORS is only visible to PowerShell at run time: `env:` values and GitHub expressions can't evaluate it,
-      # so the limit is computed here and exported to the following steps through GITHUB_ENV.
-      # (The original workflow noted that nproc/NUMBER_OF_PROCESSORS don't respect Kubernetes pod CPU limits; the value is logged.)
-      - name: Set build parallelism (NUMBER_OF_PROCESSORS - 1)
-        run: |
-          $parallel = [Math]::Max(1, [int]$env:NUMBER_OF_PROCESSORS - 1)
-          Write-Output "NUMBER_OF_PROCESSORS=$env:NUMBER_OF_PROCESSORS, build parallelism=$parallel"
-          "CMAKE_BUILD_PARALLEL_LEVEL=$parallel" >> $env:GITHUB_ENV
-
-      # Parallelism is limited by the MultiToolTask variables of the build step below, not by CMAKE_*_FLAGS
-      # (default values don't respect Kubernetes pod CPU limits and cause "Compiler is out of heap memory" errors)
       - name: CMake configure - CC ON
         run: |
-          cmake -G "${{ env.CMAKE_GENERATOR }}" `
+          cmake `
             -DENABLE_TESTS=OFF `
             -DBUILD_SHARED_LIBS=OFF `
             -DSELECTIVE_BUILD=ON `

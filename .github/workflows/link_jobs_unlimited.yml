@@ -1,13 +1,10 @@
 name: link_jobs_unlimited
-# Collect Mode uses the Ninja Multi-Config generator: what the maxnick_pr configuration gets from MSBuild MultiToolTask
-# is done there with --parallel (ninja -j) = NUMBER_OF_PROCESSORS - 1.
+# Collect Mode runs on the 16-core / 32 GB runner (baseline.yml: 32 cores / 128 GB) with the Ninja Multi-Config generator
+# and --parallel (ninja -j) = NUMBER_OF_PROCESSORS (16).
 # Link concurrency is not limited: no link pool is configured, links only share the --parallel value with the compilers.
-# Run Mode stays on the Visual Studio generator with MultiToolTask (as in maxnick_pr): onecoreuap.toolchain.cmake
-# relies on MSBuild macros that Ninja doesn't expand.
-# Pagefile experiment: after run 46049206311 (link_jobs_unlimited with a link pool of 2, passed) a DaemonSet raised the
-# pagefile on these nodes to 32 GB (can grow to 64 GB), so the 36 GB commit limit no longer applies. This copy looks for
-# the link concurrency at which the build breaks (or slows down by paging) with the larger commit limit. link.exe takes
-# ~7-10 GB of commit each (up to 10.2 GB for ov_cpu_func_tests), compilers are small (median 0.5 GB, max 2 GB).
+# /Zc:inline (os_flags.cmake) brings link.exe of the Ninja build down to the MSBuild level, so the link concurrency
+# doesn't have to be limited any more.
+# Run Mode is the same as in baseline.yml (master's Build_And_Run_On_Mode: Visual Studio generator with MultiToolTask).
 on:
   workflow_dispatch:
     inputs:
@@ -59,7 +56,7 @@ jobs:
       BUILD_DIR: "${{ github.workspace }}\\openvino_build"
       MODELS_PATH: "${{ github.workspace }}\\testdata"
       SELECTIVE_BUILD_STAT_DIR: "${{ github.workspace }}\\selective_build_stat"
-      # CMAKE_BUILD_PARALLEL_LEVEL is not hard-coded: the 'Set build parallelism' step exports NUMBER_OF_PROCESSORS - 1,
+      # CMAKE_BUILD_PARALLEL_LEVEL is not hard-coded: the 'Set build parallelism' step exports NUMBER_OF_PROCESSORS,
       # which nested cmake --build calls (e.g. intel_gpu onednn_gpu ExternalProject) pick up as well
 
       # TODO: specify version of compiler here
@@ -130,9 +127,9 @@ jobs:
       # NUMBER_OF_PROCESSORS is only visible to PowerShell at run time: `env:` values and GitHub expressions can't evaluate it,
       # so the limit is computed here and exported to the following steps through GITHUB_ENV.
       # (The original workflow noted that nproc/NUMBER_OF_PROCESSORS don't respect Kubernetes pod CPU limits; the value is logged.)
-      - name: Set build parallelism (NUMBER_OF_PROCESSORS - 1)
+      - name: Set build parallelism (NUMBER_OF_PROCESSORS)
         run: |
-          $parallel = [Math]::Max(1, [int]$env:NUMBER_OF_PROCESSORS - 1)
+          $parallel = [Math]::Max(1, [int]$env:NUMBER_OF_PROCESSORS)
           Write-Output "NUMBER_OF_PROCESSORS=$env:NUMBER_OF_PROCESSORS, build parallelism=$parallel"
           "CMAKE_BUILD_PARALLEL_LEVEL=$parallel" >> $env:GITHUB_ENV
 
@@ -355,14 +352,14 @@ jobs:
     runs-on: aks-win-16-cores-32gb-build-ab
     env:
       CMAKE_BUILD_TYPE: 'Release'
-      CMAKE_GENERATOR: 'Visual Studio 17 2022'
       CMAKE_TOOLCHAIN_FILE: "${{ github.workspace }}\\openvino\\cmake\\toolchains\\onecoreuap.toolchain.cmake"
       OPENVINO_REPO: "${{ github.workspace }}\\openvino"
       BUILD_DIR: "${{ github.workspace }}\\openvino_build"
       MODELS_PATH: "${{ github.workspace }}\\testdata"
       SELECTIVE_BUILD_STAT_DIR: "${{ github.workspace }}\\selective_build_stat"
-      # CMAKE_BUILD_PARALLEL_LEVEL is not hard-coded: the 'Set build parallelism' step exports NUMBER_OF_PROCESSORS - 1,
-      # which nested cmake --build calls (e.g. intel_gpu onednn_gpu ExternalProject) pick up as well
+      # Hard-coded manually; nproc and NUMBER_OF_PROCESSORS do not respect Kubernetes pod CPU limits.
+      # Nested cmake --build (e.g. intel_gpu onednn_gpu ExternalProject) does not inherit --parallel from the top-level build.
+      CMAKE_BUILD_PARALLEL_LEVEL: '15'
 
     steps:
       - name: Clone OpenVINO
@@ -398,20 +395,9 @@ jobs:
           self-hosted-runner: 'true'
           use-pip-proxy: 'true'
 
-      # NUMBER_OF_PROCESSORS is only visible to PowerShell at run time: `env:` values and GitHub expressions can't evaluate it,
-      # so the limit is computed here and exported to the following steps through GITHUB_ENV.
-      # (The original workflow noted that nproc/NUMBER_OF_PROCESSORS don't respect Kubernetes pod CPU limits; the value is logged.)
-      - name: Set build parallelism (NUMBER_OF_PROCESSORS - 1)
-        run: |
-          $parallel = [Math]::Max(1, [int]$env:NUMBER_OF_PROCESSORS - 1)
-          Write-Output "NUMBER_OF_PROCESSORS=$env:NUMBER_OF_PROCESSORS, build parallelism=$parallel"
-          "CMAKE_BUILD_PARALLEL_LEVEL=$parallel" >> $env:GITHUB_ENV
-
-      # Parallelism is limited by the MultiToolTask variables of the build step below, not by CMAKE_*_FLAGS
-      # (default values don't respect Kubernetes pod CPU limits and cause "Compiler is out of heap memory" errors)
       - name: CMake configure - CC ON
         run: |
-          cmake -G "${{ env.CMAKE_GENERATOR }}" `
+          cmake `
             -DENABLE_TESTS=OFF `
             -DBUILD_SHARED_LIBS=OFF `
             -DSELECTIVE_BUILD=ON `
