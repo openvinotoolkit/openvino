@@ -9,9 +9,9 @@
 namespace ov::runtime::hsm {
 inline namespace v1 {
 std::optional<std::shared_ptr<ov::AlignedBuffer>> decode_model_struct(const Section& section) {
-    // Section::read() would fail for a section without a source and memcpy from null for an empty MemoryView.
+    // An empty section has an empty view, and the copy path would return AlignedBuffer(0), which holds one byte.
     if (section.size() == 0) {
-        return std::make_shared<ov::AlignedBuffer>();  // AlignedBuffer(0) would hold one byte
+        return std::make_shared<ov::AlignedBuffer>();
     }
     if (const auto view = section.view(); !view.empty()) {
         // Non-owning, read-only wrap: the container's owner keeps the bytes alive.
