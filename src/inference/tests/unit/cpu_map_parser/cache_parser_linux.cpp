@@ -2663,5 +2663,15 @@ INSTANTIATE_TEST_SUITE_P(CPUMap,
                                          cache_1sockets_14cores_hyperthreading,
                                          cache_1sockets_10cores_hyperthreading,
                                          cache_1sockets_8cores_hyperthreading));
+
+TEST(LinuxCpuListParserTests, ParseCpuList) {
+    using Ranges = std::vector<std::pair<int, int>>;
+    EXPECT_EQ(Ranges{}, ov::parse_cpu_list_linux(""));
+    EXPECT_EQ((Ranges{{0, 0}}), ov::parse_cpu_list_linux("0"));
+    EXPECT_EQ((Ranges{{0, 63}}), ov::parse_cpu_list_linux("0-63"));
+    EXPECT_EQ((Ranges{{2, 2}, {52, 52}, {55, 55}, {61, 61}}), ov::parse_cpu_list_linux("2,52,55,61"));
+    EXPECT_EQ((Ranges{{1, 1}, {3, 3}, {5, 6}}), ov::parse_cpu_list_linux("1,3,5-6"));
+    EXPECT_EQ((Ranges{{0, 3}, {8, 11}, {16, 16}}), ov::parse_cpu_list_linux("0-3,8-11,16"));
+}
 #endif
 }  // namespace

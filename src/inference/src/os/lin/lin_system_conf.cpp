@@ -76,59 +76,53 @@ CPU::CPU() {
             return -1;
         }
 
-        while (1) {
-            if ((endpos = online_info.find('-', pos)) != std::string::npos) {
-                sub_str = online_info.substr(pos, endpos - pos);
-                core_1 = std::stoi(sub_str);
-                sub_str = online_info.substr(endpos + 1);
-                core_2 = std::stoi(sub_str);
-
-                for (cpu_index = core_1; cpu_index <= core_2; cpu_index++) {
-                    if (mode == cache_info_mode) {
-                        for (int n = 0; n < max_files; n++) {
-                            file_index = (n == 0) ? n : n + 1;
-                            one_info.clear();
-
-                            std::ifstream cache_file("/sys/devices/system/cpu/cpu" + std::to_string(cpu_index) +
-                                                     "/cache/index" + std::to_string(file_index) + "/shared_cpu_list");
-                            if (cache_file.is_open()) {
-                                std::getline(cache_file, one_info);
-                            } else {
-                                if ((cpu_index == core_1) && (n == 0)) {
-                                    system_info_table.clear();
-                                    return -1;
-                                }
-                            }
-                            system_info_table[cpu_index][n] = std::move(one_info);
-                        }
-                    } else {
-                        std::vector<std::string> file_name = {"/topology/core_cpus_list",
-                                                              "/topology/physical_package_id",
-                                                              "/cpufreq/cpuinfo_max_freq"};
-
-                        for (int n = 0; n < max_files; n++) {
-                            one_info.clear();
-
-                            std::ifstream cache_file("/sys/devices/system/cpu/cpu" + std::to_string(cpu_index) +
-                                                     file_name[n]);
-                            if (cache_file.is_open()) {
-                                std::getline(cache_file, one_info);
-                            } else {
-                                if ((cpu_index == core_1) && (n == 2)) {
-                                    system_info_table.clear();
-                                    return -1;
-                                }
-                            }
-                            system_info_table[cpu_index][n] = std::move(one_info);
-                        }
-                    }
-                }
+        for (const auto& range : parse_cpu_list_linux(online_info)) {
+            core_1 = range.first;
+            core_2 = range.second;
+            if (core_2 >= static_cast<int>(system_info_table.size())) {
+                system_info_table.clear();
+                return -1;
             }
 
-            if ((pos = online_info.find(',', endpos)) != std::string::npos) {
-                pos++;
-            } else {
-                break;
+            for (cpu_index = core_1; cpu_index <= core_2; cpu_index++) {
+                if (mode == cache_info_mode) {
+                    for (int n = 0; n < max_files; n++) {
+                        file_index = (n == 0) ? n : n + 1;
+                        one_info.clear();
+
+                        std::ifstream cache_file("/sys/devices/system/cpu/cpu" + std::to_string(cpu_index) +
+                                                 "/cache/index" + std::to_string(file_index) + "/shared_cpu_list");
+                        if (cache_file.is_open()) {
+                            std::getline(cache_file, one_info);
+                        } else {
+                            if ((cpu_index == core_1) && (n == 0)) {
+                                system_info_table.clear();
+                                return -1;
+                            }
+                        }
+                        system_info_table[cpu_index][n] = std::move(one_info);
+                    }
+                } else {
+                    std::vector<std::string> file_name = {"/topology/core_cpus_list",
+                                                          "/topology/physical_package_id",
+                                                          "/cpufreq/cpuinfo_max_freq"};
+
+                    for (int n = 0; n < max_files; n++) {
+                        one_info.clear();
+
+                        std::ifstream cache_file("/sys/devices/system/cpu/cpu" + std::to_string(cpu_index) +
+                                                 file_name[n]);
+                        if (cache_file.is_open()) {
+                            std::getline(cache_file, one_info);
+                        } else {
+                            if ((cpu_index == core_1) && (n == 2)) {
+                                system_info_table.clear();
+                                return -1;
+                            }
+                        }
+                        system_info_table[cpu_index][n] = std::move(one_info);
+                    }
+                }
             }
         }
 
@@ -276,6 +270,13 @@ CPU::CPU() {
         for (auto&& socket : sockets) {
             _cores += socket.second;
         }
+        // In a container limited to a subset of the host CPUs, /proc/cpuinfo can list fewer processors than the
+        // "cpu cores" of the host sockets it reports. Treat each visible processor as a core then.
+        if (_cores > _processors) {
+            _cores = _processors;
+            _numa_nodes = 1;
+            _sockets = 1;
+        }
         if (_cores == 0) {
             _cores = _processors;
         }
@@ -299,6 +300,26 @@ CPU::CPU() {
     _org_proc_type_table = _proc_type_table;
 
     cpu_debug();
+}
+
+std::vector<std::pair<int, int>> parse_cpu_list_linux(const std::string& cpu_list) {
+    std::vector<std::pair<int, int>> ranges;
+    std::string::size_type pos = 0;
+
+    while (pos < cpu_list.size()) {
+        auto endpos = cpu_list.find(',', pos);
+        if (endpos == std::string::npos) {
+            endpos = cpu_list.size();
+        }
+        const auto range = cpu_list.substr(pos, endpos - pos);
+        const auto dash = range.find('-');
+        const int first = std::stoi(range.substr(0, dash));
+        const int last = dash == std::string::npos ? first : std::stoi(range.substr(dash + 1));
+        ranges.emplace_back(first, last);
+        pos = endpos + 1;
+    }
+
+    return ranges;
 }
 
 void parse_node_info_linux(const std::vector<std::string> node_info_table,
