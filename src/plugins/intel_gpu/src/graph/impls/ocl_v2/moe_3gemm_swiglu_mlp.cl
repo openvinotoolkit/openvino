@@ -1136,20 +1136,19 @@ __attribute__((intel_reqd_sub_group_size(SUBGROUP_SIZE))) KERNEL(mlp_reduce)(con
     // gws={token_num, HIDDEN_SIZE}, lws={1, largest multiple of SUBGROUP_SIZE that divides HIDDEN_SIZE and is <= min(max_wgs, 1024)}
     int token_idx = get_global_id(0);
     int n = get_global_id(1);
-#    if SHARED_EXPERT_ENABLE
+#    if SHARED_EXPERT_ENABLE && !LES_EXPERT_ORDER
 #        define REDUCE_COUNT (MAX_TOPK + 1)
 #    else
 #        define REDUCE_COUNT MAX_TOPK
 #    endif
     half sum[REDUCE_COUNT] = {0};
     __attribute__((opencl_unroll_hint(REDUCE_COUNT))) for (int i = 0; i < REDUCE_COUNT; i++) {
-        int pair = i;
     #    if LES_EXPERT_ORDER
-        if (i < MAX_TOPK) {
-            pair = expert_order[token_idx * MAX_TOPK + i];
-        }
+        const int row = expert_order[token_idx * MAX_TOPK + i];
+    #    else
+        const int row = token_idx * REDUCE_COUNT + i;
     #    endif
-        sum[i] = as_half(intel_sub_group_block_read_us((const __global ushort*)(x + (token_idx * REDUCE_COUNT + pair) * HIDDEN_SIZE + n)));
+        sum[i] = as_half(intel_sub_group_block_read_us((const __global ushort*)(x + row * HIDDEN_SIZE + n)));
     }
     for (int i = 1; i < REDUCE_COUNT; i++) {
         sum[0] += sum[i];

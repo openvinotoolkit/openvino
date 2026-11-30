@@ -1605,6 +1605,13 @@ public:
             const layout layout_unused(ov::Shape{1}, ov::element::i32, cldnn::format::bfyx);
             OPENVINO_ASSERT(internal_buffers.size() <= MOE_INTERNAL_BUFFER_OTD_SCALE_SLOTS, "MoE buffers overflow into the reserved OTD slot indices");
             while (internal_buffers.size() < MOE_INTERNAL_BUFFER_OTD_SCALE_SLOTS) {
+#ifdef OV_GPU_WITH_OCL_RT
+                if (internal_buffers.size() == MOE_INTERNAL_BUFFER_ROW_LUT && token_num > 1 &&
+                    select_impl(token_num) == MoeGemmImpl::batched_gemv && params.prog->get_config().get_moe_lookahead_prefetch()) {
+                    internal_buffers.emplace_back(layout(ov::Shape{token_num * max_topk}, ov::element::i32, cldnn::format::bfyx), false);
+                    continue;
+                }
+#endif
                 internal_buffers.emplace_back(layout_unused, false);
             }
             // Not shareable: the engine must neither pool the slots with other buffers nor free them between the executions
@@ -2147,6 +2154,8 @@ public:
         OPENVINO_ASSERT(provider, "LES waves require offloaded weights");
         auto& prefetcher = _lookahead->prefetcher();
         prefetcher.rethrow_if_failed();
+        update_rt_params(instance);
+        auto completion = stream.enqueue_marker(events, true);
         init_dnnl_weights(desc, engine, scratch.moe_fusion_wei_addr);
         const auto& buffers = instance.get_intermediates_memories();
         scratch.x = buffers[MOE_INTERNAL_BUFFER_GATE_UP_INPUT];
@@ -2155,11 +2164,25 @@ public:
             prepare_expert_masks(instance, scratch, token_num);
         }
         expert_mask_cpu masks;
-        get_expert_mask_from_gpu(config, scratch.topk_id, stream, masks, token_num);
+        masks.batch.resize(config.num_expert);
+        masks.topk.resize(config.num_expert);
+        for (size_t route = 0; route < routed_experts.size(); ++route) {
+            const auto expert = routed_experts[route];
+            masks.batch[expert].push_back(static_cast<int32_t>(route / config.top_k));
+            masks.topk[expert].push_back(static_cast<int32_t>(route));
+        }
         std::vector<uint32_t> experts;
+        std::vector<size_t> expert_offsets(config.num_expert);
+        std::vector<size_t> token_rows(token_num);
+        std::vector<int32_t> order(routed_experts.size());
+        size_t next_row = 0;
         for (size_t expert = 0; expert < config.num_expert; ++expert) {
             if (!masks.batch[expert].empty()) {
                 experts.push_back(static_cast<uint32_t>(expert));
+                expert_offsets[expert] = next_row;
+                for (const auto token : masks.batch[expert]) {
+                    order[token * config.top_k + token_rows[token]++] = static_cast<int32_t>(next_row++);
+                }
             }
         }
         const auto capacity = provider->resident_capacity();
@@ -2169,10 +2192,10 @@ public:
             std::fprintf(stderr, "LES_MULTITOKEN_WAVES layer=%s tokens=%zu pairs=%zu slots=%zu waves=%zu backend=onednn\n",
                          instance.id().c_str(), token_num, routed_experts.size(), capacity, waves.size());
         }
-        auto saved_down = engine.allocate_memory(scratch.y->get_layout(), scratch.y->get_allocation_type(), false);
-        auto completion = saved_down->fill(stream, 0U);
-        const size_t row_bytes = config.hidden_size * data_type_traits::size_of(saved_down->get_layout().data_type);
-        const size_t experts_per_token = config.top_k + (_has_shared_expert ? 1 : 0);
+        const auto down_output = scratch.y;
+        const auto down_type = down_output->get_layout().data_type;
+        const size_t hidden_size = config.hidden_size;
+        const size_t row_bytes = hidden_size * data_type_traits::size_of(down_type);
         try {
             for (size_t wave = 0; wave < waves.size(); ++wave) {
                 const auto [first, last] = waves[wave];
@@ -2208,14 +2231,11 @@ public:
                         const auto expert = wave_experts[pair];
                         bind_expert_slot(expert, partition->slots[pair], instance, scratch.moe_fusion_wei_addr);
                         copy_expert_mask_to_gpu(stream, masks, expert, scratch.expert_masks[expert]);
+                        const auto rows = masks.batch[expert].size();
+                        const layout down_layout(ov::Shape{rows, hidden_size}, down_type, format::bfyx);
+                        scratch.y = engine.create_subbuffer(*down_output, down_layout, expert_offsets[expert] * row_bytes);
                         completion = exec_resident_expert(completion, stream, instance, scratch, expert,
-                                                         static_cast<int>(masks.batch[expert].size()));
-                        for (size_t row = 0; row < masks.topk[expert].size(); ++row) {
-                            const auto route = static_cast<size_t>(masks.topk[expert][row]);
-                            const auto destination = route / config.top_k * experts_per_token + route % config.top_k;
-                            completion = saved_down->copy_from(stream, *scratch.y, row * row_bytes,
-                                                                destination * row_bytes, row_bytes, false);
-                        }
+                                                         static_cast<int>(rows));
                     }
                     stream.flush();
                 };
@@ -2230,18 +2250,9 @@ public:
                 provider->cache().unpin_all(completion);
                 stream.flush();
             }
-            std::vector<int32_t> order(routed_experts.size());
-            for (size_t token = 0; token < token_num; ++token) {
-                auto first = order.begin() + token * config.top_k;
-                std::iota(first, first + config.top_k, 0);
-                std::stable_sort(first, first + config.top_k, [&](int32_t left, int32_t right) {
-                    return routed_experts[token * config.top_k + left] < routed_experts[token * config.top_k + right];
-                });
-            }
-            auto order_memory = engine.allocate_memory(layout{ov::Shape{order.size()}, ov::element::i32, format::bfyx},
-                                                        allocation_type::usm_host, false);
-            order_memory->copy_from(stream, order.data(), true);
-            scratch.y = saved_down;
+            const auto& order_memory = buffers[MOE_INTERNAL_BUFFER_ROW_LUT];
+            order_memory->copy_from(stream, order.data(), 0, 0, order.size() * sizeof(int32_t), true);
+            scratch.y = down_output;
             completion = exec_batched_gemv_reduce(completion, instance, scratch, token_num, order_memory);
             if (_has_shared_expert) {
                 completion->wait();
