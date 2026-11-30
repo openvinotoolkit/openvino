@@ -145,3 +145,21 @@ TEST(ONNXFeConvert, attention_mask_index_1_split_sourced_not_rejected) {
     // building ShapeOf from its raw node instead of its Output would throw, not just misread it.
     OV_ASSERT_NO_THROW(convert_model("com.microsoft/attention_mask_index_1_split_sourced.onnx"));
 }
+
+TEST(ONNXFeConvertException, exception_if_multi_head_attention_bias_with_packed_kv) {
+    OV_EXPECT_THROW(convert_model("com.microsoft/multi_head_attention_21_bad_packed_kv_bias.onnx"),
+                    ov::AssertFailure,
+                    testing::HasSubstr("'bias' input is not supported together with packed key/value"));
+}
+
+TEST(ONNXFeConvertException, exception_if_multi_head_attention_value_without_key) {
+    OV_EXPECT_THROW(convert_model("com.microsoft/multi_head_attention_22_bad_value_without_key.onnx"),
+                    ov::AssertFailure,
+                    testing::HasSubstr("'value' input requires 'key' input to also be present"));
+}
+
+TEST(ONNXFeConvertException, exception_if_multi_head_attention_packed_qkv_rank3) {
+    OV_EXPECT_THROW(convert_model("com.microsoft/multi_head_attention_23_bad_packed_qkv_rank3.onnx"),
+                    ov::AssertFailure,
+                    testing::HasSubstr("Packed QKV format requires 'query' of rank 5"));
+}
