@@ -31,8 +31,9 @@ struct ConvolutionImplementationManager : public ImplementationManager {
 
 #ifdef OV_GPU_VENDOR_INTEL
         const auto& info = node.get_program().get_engine().get_device_info();
-        if (!info.supports_immad || info.arch == gpu_arch::unknown)
+        if (!info.supports_immad || info.arch == gpu_arch::unknown) {
             return false;
+        }
 #endif
 
         const auto& conv_node = node.as<convolution>();
@@ -112,8 +113,9 @@ struct ConvolutionImplementationManager : public ImplementationManager {
         // by a format::custom output layout, so the OCL reorder cannot take it over and compile_graph has
         // no fallback, which makes the whole compilation throw (fusings_gpu/conv_swap_xy_with_eltwise_diff_sizes).
         // Let the OCL convolution handle blocked weights instead.
-        if (format::is_blocked(wei_layout.format))
+        if (format::is_blocked(wei_layout.format)) {
             return false;
+        }
 #endif
 
         auto prim = conv_node.get_primitive();
@@ -144,19 +146,22 @@ struct ConvolutionImplementationManager : public ImplementationManager {
         bool eltwise_post_op_used = false;
         for (const auto& fo : conv_node.get_fused_primitives()) {
             // A fused reorder is not translated into a post-op at all
-            if (fo.is_type<reorder>())
+            if (fo.is_type<reorder>()) {
                 continue;
+            }
 
             if (fo.is_type<activation>()) {
                 const auto activation_prim = fo.typed_desc<activation>();
                 const auto func = activation_prim->activation_function;
-                if (func == activation_func::none)
+                if (func == activation_func::none) {
                     continue;
+                }
 
                 // relu with a slope input becomes a prelu post-op, every other activation
                 // becomes a plain eltwise post-op
-                if (activation_prim->additional_params_input.is_valid())
+                if (activation_prim->additional_params_input.is_valid()) {
                     return false;
+                }
 
                 // Being an eltwise post-op is not enough: the algorithm itself must be implemented
                 // by one of the NVIDIA backends. cuDNN's attr_post_ops_ok() accepts relu, tanh, elu
@@ -165,15 +170,18 @@ struct ConvolutionImplementationManager : public ImplementationManager {
                 // (sycl_post_ops_t::eltwise_ok()) but can drop out for unrelated reasons such as its
                 // problem size heuristic. Restrict to what cuDNN guarantees, like the fully_connected
                 // and gemm managers already do; everything else runs on the cldnn OCL kernels.
-                if (eltwise_post_op_used)
+                if (eltwise_post_op_used) {
                     return false;
+                }
                 if (!one_of(func, {activation_func::relu,
                                    activation_func::hyperbolic_tan,
                                    activation_func::elu,
-                                   activation_func::logistic}))
+                                   activation_func::logistic})) {
                     return false;
-                if (activation_prim->additional_params.a != 0.0f)
+                }
+                if (activation_prim->additional_params.a != 0.0F) {
                     return false;
+                }
                 eltwise_post_op_used = true;
                 continue;
             }
