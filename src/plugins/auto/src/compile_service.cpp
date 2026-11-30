@@ -43,8 +43,11 @@ SoCompiledModel CompileService::compile(const std::shared_ptr<const ov::Model>& 
     auto& stats = m_stats[device];
     stats.last_compile_ms = compile_ms;
     stats.last_loaded_from_cache = loaded_from_cache;
+    // the blob ID only depends on the model and the config, so it stays valid while the config is unchanged
+    if (stats.last_config != config) {
+        stats.last_blob_id.reset();
+    }
     stats.last_config = config;
-    stats.last_blob_id.reset();
     stats.compile_count++;
     return compiled_model;
 }

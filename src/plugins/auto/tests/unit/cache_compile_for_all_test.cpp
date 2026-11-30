@@ -919,9 +919,14 @@ TEST_F(AutoCachePrecompileTest, claimWaitsForTheInFlightPrecompile) {
                                                                            std::filesystem::path{},
                                                                            "test");
     precompiler->start(actual_device, {{"GPU.0", {}, -1}});
-    ASSERT_TRUE(wait_until([&] {
+    const bool started = wait_until([&] {
         return compiling.load();
-    }));
+    });
+    if (!started) {
+        gate.set_value();
+        precompiler->stop();
+    }
+    ASSERT_TRUE(started);
     std::atomic<bool> claimed{false};
     std::thread claimer([&] {
         precompiler->claim_device("GPU.0");
@@ -988,6 +993,29 @@ TEST_F(AutoCachePrecompileTest, compileServiceRecordsTheBlobIdOfACachedCompilati
     ov::auto_plugin::CompileService service(core, {}, "test");
     EXPECT_TRUE(service.compile(model, "GPU.0", {ov::cache_dir(cache_dir.string()), ov::cache_blob_id(746352)}));
     EXPECT_EQ(service.blob_id("GPU.0", model), std::optional<std::string>("746352"));
+    std::filesystem::remove_all(cache_dir);
+}
+
+TEST_F(AutoCachePrecompileTest, compileServiceKeepsTheBlobIdWhileTheConfigIsUnchanged) {
+    auto compiled_model = make_compiled_model();
+    on_compile("GPU.0", [&]() -> ov::SoPtr<ov::ICompiledModel> {
+        return {compiled_model, {}};
+    });
+    const auto cache_dir = std::filesystem::temp_directory_path() /
+                           ("ov_auto_compile_service_blob_id_reload_" +
+                            std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(cache_dir);
+    ov::auto_plugin::CompileService service(core, {}, "test");
+    const ov::AnyMap config = {ov::cache_dir(cache_dir.string()), ov::cache_blob_id(746352)};
+    EXPECT_TRUE(service.compile(model, "GPU.0", config));
+    ASSERT_EQ(service.blob_id("GPU.0", model), std::optional<std::string>("746352"));
+    // a reload with the same config keeps the ID, so the next release probe does not hash the model again
+    EXPECT_TRUE(service.compile(model, "GPU.0", config));
+    ASSERT_TRUE(service.stats("GPU.0")->last_blob_id);
+    // another config has another ID
+    EXPECT_TRUE(service.compile(model, "GPU.0", {ov::cache_dir(cache_dir.string()), ov::cache_blob_id(1)}));
+    EXPECT_FALSE(service.stats("GPU.0")->last_blob_id);
+    EXPECT_EQ(service.blob_id("GPU.0", model), std::optional<std::string>("1"));
     std::filesystem::remove_all(cache_dir);
 }
 
