@@ -14,8 +14,10 @@
 #include "intel_gpu/primitives/reshape.hpp"
 #include <array>
 #include <chrono>
+#include <cstdlib>
 #include <fstream>
 #include <future>
+#include <iostream>
 #include <unordered_set>
 #include "intel_gpu/runtime/les_context.hpp"
 #include "runtime/ocl/ocl_engine.hpp"
@@ -253,6 +255,88 @@ TEST_F(moe_les_upload, staging_reuse_preserves_large_tensor_source) {
         std::vector<uint8_t> actual(source.size());
         weights.gate_w->copy_to(*transfer, actual.data(), true);
         EXPECT_EQ(actual, source);
+    }
+}
+
+TEST_F(moe_les_upload, DISABLED_minicpm5_transfer_benchmark) {
+    auto* counters = otd::get_perf_counters();
+    ASSERT_NE(counters, nullptr) << "Set MOE_OTD_PERF_LOG=1 to measure file reads";
+    if (const auto* directory = std::getenv("LES_UPLOAD_BENCH_DIR")) {
+        path = std::filesystem::path(directory) / path.filename();
+    }
+    constexpr size_t slice_bytes = 512 * 1024;
+    constexpr size_t components = 3;
+    constexpr uint32_t experts = 160;
+    constexpr size_t expert_bytes = components * slice_bytes;
+    const auto make_slice = [](size_t component, uint32_t expert) {
+        std::vector<uint8_t> bytes(slice_bytes);
+        for (size_t index = 0; index < bytes.size(); ++index) {
+            bytes[index] = static_cast<uint8_t>((index + 17 * component + 37 * expert) % 251);
+        }
+        return bytes;
+    };
+    {
+        std::ofstream file(path, std::ios::binary);
+        for (size_t component = 0; component < components; ++component) {
+            for (uint32_t expert = 0; expert < experts; ++expert) {
+                const auto bytes = make_slice(component, expert);
+                file.write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+            }
+        }
+        file.close();
+        ASSERT_TRUE(file.good());
+    }
+    auto transfer = copy_lane(true);
+    otd::ParallelWeightReader reader(path);
+    otd::LookaheadStagingPool staging;
+    std::vector<otd::SlicedTensor> plan;
+    for (size_t component = 0; component < components; ++component) {
+        auto slot = get_test_engine().allocate_memory(layout{data_types::u8, format::bfyx,
+            {1, 1, 1, static_cast<int32_t>(slice_bytes)}}, allocation_type::usm_device, false);
+        plan.push_back({slot, slice_bytes, nullptr, component * experts * slice_bytes});
+    }
+    for (uint32_t expert = 0; expert < experts; ++expert) {
+        otd::fill_weights_memory_async(*transfer, reader, plan, {expert}, {0}, nullptr, &staging);
+    }
+    std::cout << "LES_UPLOAD_CSV,pass,expert,bytes,read_ns,gpu_copy_ns,submit_ns,completion_wait_ns,wall_ns\n";
+    using clock = std::chrono::steady_clock;
+    const auto ns = [](clock::duration duration) {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(duration).count();
+    };
+    for (size_t pass = 1; pass <= 3; ++pass) {
+        for (uint32_t expert = 0; expert < experts; ++expert) {
+            uint64_t bytes = 0;
+            const auto read_before = counters->les_upload_read_ns.load(std::memory_order_relaxed);
+            const auto start = clock::now();
+            const auto events = otd::fill_weights_memory_async(*transfer, reader, plan, {expert}, {0}, &bytes, &staging, true);
+            const auto submitted = clock::now();
+            for (const auto& upload : events) {
+                upload->wait();
+            }
+            const auto complete = clock::now();
+            ASSERT_EQ(events.size(), components);
+            ASSERT_EQ(bytes, expert_bytes);
+            const auto read_ns = counters->les_upload_read_ns.load(std::memory_order_relaxed) - read_before;
+            uint64_t copy_ns = 0;
+            for (const auto& upload : events) {
+                size_t executing = 0;
+                for (const auto& interval : upload->get_profiling_info()) {
+                    if (interval.stage == instrumentation::profiling_stage::executing) {
+                        copy_ns += interval.value->value().count();
+                        ++executing;
+                    }
+                }
+                ASSERT_EQ(executing, 1U) << "GPU copy event did not report execution time";
+            }
+            std::cout << "LES_UPLOAD_CSV," << pass << ',' << expert << ',' << bytes << ',' << read_ns << ','
+                      << copy_ns << ',' << ns(submitted - start) << ',' << ns(complete - submitted) << ','
+                      << ns(complete - start) << '\n';
+        }
+    }
+    for (size_t component = 0; component < components; ++component) {
+        std::vector<uint8_t> actual(slice_bytes);
+        plan[component].slots->copy_to(*transfer, actual.data(), true);
+        EXPECT_EQ(actual, make_slice(component, experts - 1));
     }
 }
 

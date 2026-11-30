@@ -111,6 +111,7 @@ void OtdPerfCounters::dump() const {
                    << ", les_worker_tasks=" << les_worker_tasks.load(std::memory_order_relaxed)
                    << ", les_upload_chunks=" << les_upload_chunks.load(std::memory_order_relaxed)
                    << ", les_upload_bytes=" << les_upload_bytes.load(std::memory_order_relaxed)
+                   << ", les_upload_read_ms=" << les_upload_read_ns.load(std::memory_order_relaxed) / 1000000
                    << ", les_waves=" << les_waves.load(std::memory_order_relaxed)
                    << ", les_ready_pairs=" << les_ready_pairs.load(std::memory_order_relaxed)
                    << ", les_missing_pairs=" << les_missing_pairs.load(std::memory_order_relaxed)
@@ -260,7 +261,13 @@ std::vector<cldnn::event::ptr> fill_weights_memory_async(cldnn::stream& transfer
                 }
                 cldnn::mem_lock<uint8_t, cldnn::mem_lock_type::write> payload(buffer.memory, transfer_stream);
                 const auto read_start = les_trace_enabled() ? les_device_time(transfer_stream) : 0;
+                const auto host_read_start = perf ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                 weight_reader.read(reinterpret_cast<char*>(payload.data()), bytes, plan.source + offset);
+                if (perf) {
+                    perf->les_upload_read_ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                           std::chrono::steady_clock::now() - host_read_start).count()),
+                                                       std::memory_order_relaxed);
+                }
                 if (les_trace_enabled()) {
                     les_trace_interval("read", read_start, les_device_time(transfer_stream));
                 }

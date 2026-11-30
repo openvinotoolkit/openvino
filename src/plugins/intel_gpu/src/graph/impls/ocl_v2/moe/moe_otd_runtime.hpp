@@ -52,6 +52,7 @@ struct OtdPerfCounters {
     std::atomic<uint64_t> les_worker_tasks{0};
     std::atomic<uint64_t> les_upload_chunks{0};
     std::atomic<uint64_t> les_upload_bytes{0};
+    std::atomic<uint64_t> les_upload_read_ns{0};
     std::atomic<uint64_t> les_waves{0};
     std::atomic<uint64_t> les_ready_pairs{0};
     std::atomic<uint64_t> les_missing_pairs{0};
