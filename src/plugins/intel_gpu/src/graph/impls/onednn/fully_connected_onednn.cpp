@@ -614,6 +614,7 @@ FullyConnectedPredictionEntry make_fc_prediction_entry(primitive_inst& instance,
     }
     params.input_layouts[0] = single_token(source_layout);
     params.output_layouts[0] = single_token(params.output_layouts[0]);
+    params.attrs_onednn = std::make_shared<dnnl::primitive_attr>();
     std::shared_ptr<primitive_impl> implementation = fully_connected_onednn::create(instance.get_node().as<fully_connected>(), params);
     auto* projection = dynamic_cast<fully_connected_onednn*>(implementation.get());
     OPENVINO_ASSERT(projection, "Cannot prepare oneDNN lookahead FC entry");
