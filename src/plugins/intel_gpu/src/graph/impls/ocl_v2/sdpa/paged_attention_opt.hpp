@@ -47,8 +47,6 @@ struct PagedAttentionRuntimeParams : public ImplRuntimeParams {
     // tmp_out internal buffers (get_internal_buffer_descs), which sdpa_ocl_decode needs.
     bool use_ocl_decode = false;
     size_t query_block_size = 16;
-    // PREFILL on sdpa_ocl dispatches its query blocks heaviest / lightest alternately.
-    bool pair_query_blocks = false;
 };
 
 struct PagedAttentionOpt : public ImplementationManager {

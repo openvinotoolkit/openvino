@@ -1886,11 +1886,6 @@ public:
 #endif
 
         rt_params->query_block_size = get_query_block_size(params, rt_params->stage, rt_params->use_sdpa_ocl);
-#ifdef ENABLE_ONEDNN_FOR_GPU
-        // Every sdpa_ocl PREFILL ("Paged-attention PREFILL: workgroup order" in docs/sdpa_ocl.md).
-        rt_params->pair_query_blocks =
-            rt_params->use_sdpa_ocl && rt_params->stage == PagedAttentionStage::PREFILL && sdpa_ocl_staged(PagedAttentionStage::PREFILL);
-#endif
 
         // has_stage() rather than supported() alone: the stage is only compiled when the ctor saw
         // the same predicate, and dispatching an unbuilt stage would crash.
@@ -1946,11 +1941,7 @@ public:
         kernel_dump_info.clear_entries();
         auto* rt_params = static_cast<PagedAttentionRuntimeParams*>(m_rt_params.get());
         assert(rt_params != nullptr);
-        prepare_internal_buffers(static_cast<paged_attention_inst&>(instance),
-                                 rt_params->stage,
-                                 rt_params->use_sdpa_ocl,
-                                 rt_params->query_block_size,
-                                 rt_params->pair_query_blocks);
+        prepare_internal_buffers(static_cast<paged_attention_inst&>(instance), rt_params->stage, rt_params->use_sdpa_ocl, rt_params->query_block_size);
         std::vector<event::ptr> res_event = events;
         if (desc->write_kv_cache) {
             if (has_rotated_blocks) {
@@ -2242,11 +2233,7 @@ public:
         return internal_buffers;
     }
 
-    static void prepare_internal_buffers(paged_attention_inst& instance,
-                                         const PagedAttentionStage& stage,
-                                         bool use_sdpa_ocl,
-                                         size_t query_block_size,
-                                         bool pair_query_blocks) {
+    static void prepare_internal_buffers(paged_attention_inst& instance, const PagedAttentionStage& stage, bool use_sdpa_ocl, size_t query_block_size) {
         const auto& desc = instance.get_impl_params()->typed_desc<paged_attention>();
         const bool has_scores_output = desc->has_scores_output();
         const bool has_score_aggregation = desc->has_score_aggregation;
@@ -2431,34 +2418,6 @@ public:
             if (subsequence_offsets_lock) {
                 subsequence_offsets_lock->operator[](i) = static_cast<int32_t>(subsequence_offsets_acc);
                 subsequence_offsets_acc += seq_length + past_len;
-            }
-        }
-
-        // pair_query_blocks (update_rt_params()): the query blocks go heaviest, lightest, second heaviest, ... by the keys they visit
-        // (causal, from the window start of their first query), so the last workgroups to start are short ones instead of
-        // the whole diagonal tail. Every workgroup reads its own (block start, subsequence) pair, so any order computes the
-        // same result.
-        if (sdpa_ocl_block_starts_and_gws_mapping_lock && pair_query_blocks) {
-            auto& mapping = *sdpa_ocl_block_starts_and_gws_mapping_lock;
-            const auto block_size = static_cast<int32_t>(query_block_size);
-            const auto window = static_cast<int32_t>(desc->sliding_window);
-            std::vector<std::pair<int32_t, int32_t>> blocks(sdpa_ocl_index / 2);
-            for (size_t b = 0; b < blocks.size(); b++) {
-                blocks[b] = {mapping[2 * b], mapping[2 * b + 1]};
-            }
-            const auto causal_keys = [&](const std::pair<int32_t, int32_t>& block) {
-                const auto begin = subsequence_begins_mem_lock[block.second];
-                const auto first_query = block.first - begin;
-                const auto end = std::min(first_query + block_size, subsequence_begins_mem_lock[block.second + 1] - begin);
-                return end - (window > 0 ? std::max(0, first_query - window + 1) : 0);
-            };
-            std::stable_sort(blocks.begin(), blocks.end(), [&](const auto& a, const auto& b) {
-                return causal_keys(a) < causal_keys(b);
-            });
-            for (size_t b = 0; b < blocks.size(); b++) {
-                const auto& block = blocks[(b & 1) ? b / 2 : blocks.size() - 1 - b / 2];
-                mapping[2 * b] = block.first;
-                mapping[2 * b + 1] = block.second;
             }
         }
     }
