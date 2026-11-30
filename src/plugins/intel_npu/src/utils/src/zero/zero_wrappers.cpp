@@ -4,12 +4,31 @@
 
 #include "intel_npu/utils/zero/zero_wrappers.hpp"
 
+#include <cstdlib>
 #include <functional>
+#include <string>
 
 #include "intel_npu/utils/zero/zero_api.hpp"
 #include "intel_npu/utils/zero/zero_utils.hpp"
 
 namespace intel_npu {
+
+namespace {
+
+// PROTOTYPE: OPENVINO_NPU_FORCE_TURBO=NO (or OFF, 0) creates the queues as configured; on by default
+bool force_turbo() {
+    static const bool enabled = []() {
+        const char* value = std::getenv("OPENVINO_NPU_FORCE_TURBO");
+        if (value == nullptr) {
+            return true;
+        }
+        const std::string text(value);
+        return !(text == "NO" || text == "OFF" || text == "0");
+    }();
+    return enabled;
+}
+
+}  // namespace
 
 CommandQueueDesc::CommandQueueDesc() {
     updateKey();
@@ -321,14 +340,23 @@ CommandQueue::CommandQueue(const std::shared_ptr<ZeroInitStructsHolder>& init_st
     ze_command_queue_desc_npu_ext_t turbo_cfg = {};
     ze_command_queue_desc_npu_ext_2_t command_queue_desc = {};
 
-    if (_desc.options()) {
+    // PROTOTYPE: every queue runs in turbo mode, whatever NPU_TURBO says, unless OPENVINO_NPU_FORCE_TURBO=NO. Only the
+    // queue the driver creates gets the option: _desc keeps the configured options (the queue pool and the execution
+    // lists compare those), and the TURBO config option, which also goes to the compiler, is left alone.
+    auto options = _desc.options();
+    const bool forced = force_turbo() && _init_structs->getCommandQueueDdiTable().version() >= ZE_MAKE_VERSION(1, 0);
+    if (forced) {
+        options |= ZE_NPU_COMMAND_QUEUE_OPTION_TURBO;
+    }
+
+    if (options) {
         if (_init_structs->getCommandQueueDdiTable().version() == ZE_MAKE_VERSION(1, 0)) {
             turbo_cfg.stype = ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC_NPU_EXT;
-            turbo_cfg.turbo = _desc.options() & ZE_NPU_COMMAND_QUEUE_OPTION_TURBO;
+            turbo_cfg.turbo = options & ZE_NPU_COMMAND_QUEUE_OPTION_TURBO;
             ze_queue_desc.pNext = &turbo_cfg;
         } else if (_init_structs->getCommandQueueDdiTable().version() > ZE_MAKE_VERSION(1, 0)) {
             command_queue_desc.stype = ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC_NPU_EXT_2;
-            command_queue_desc.options = _desc.options();
+            command_queue_desc.options = options;
             ze_queue_desc.pNext = &command_queue_desc;
         }
     }
@@ -336,6 +364,11 @@ CommandQueue::CommandQueue(const std::shared_ptr<ZeroInitStructsHolder>& init_st
     THROW_ON_FAIL_FOR_LEVELZERO(
         "zeCommandQueueCreate",
         zeCommandQueueCreate(_init_structs->getContext(), _init_structs->getDevice(), &ze_queue_desc, &_handle));
+    _log.info("CommandQueue %p created, options %#x (configured %#x%s)",
+              static_cast<void*>(_handle),
+              options,
+              _desc.options(),
+              forced ? ", turbo forced" : "");
 
     if (_desc.workload().has_value()) {
         try {
