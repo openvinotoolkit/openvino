@@ -720,9 +720,6 @@ TEST_P(moe_3gemm_compressed_gpu_random, moe_accuracy_test_random) {
     if (!engine.get_device_info().supports_immad) {
         GTEST_SKIP() << "No immad support";
     }
-    if (param.micro_gemm_prefill && engine.get_device_info().arch < gpu_arch::xe2) {
-        GTEST_SKIP() << "Micro-GEMM prefill needs Xe2 or newer";
-    }
 
     tests::random_generator rg(GET_SUITE_NAME);
     Moe3GemmConfig config;
@@ -740,19 +737,6 @@ TEST_P(moe_3gemm_compressed_gpu_random, moe_accuracy_test_random) {
     // Generate random data
     auto hidden_states = rg.generate_random_1d<ov::float16>(config.batch_size * config.seq_len * config.hidden_size, -1.0f, 1.0f, 1000);
     auto routing_weights = rg.generate_random_1d<ov::float16>(config.batch_size * config.seq_len * config.num_experts, 0.0f, 1.0f, 1000);
-    // Experts after the first routed_experts get a logit below every random one, so top-k never selects them.
-    const size_t routed_experts = param.routed_experts;
-    auto restrict_routing = [&](std::vector<ov::float16>& logits) {
-        if (routed_experts == 0) {
-            return;
-        }
-        for (size_t t = 0; t < config.batch_size * config.seq_len; ++t) {
-            for (size_t e = routed_experts; e < config.num_experts; ++e) {
-                logits[t * config.num_experts + e] = ov::float16(-1.0f);
-            }
-        }
-    };
-    restrict_routing(routing_weights);
 
     auto w0_data = rg.generate_random_1d<float>(config.num_experts * config.hidden_size * config.inter_size, -1.0f, 0.0f, 1000);
     auto w1_data = rg.generate_random_1d<float>(config.num_experts * config.hidden_size * config.inter_size, -1.0f, 0.0f, 1000);
@@ -1077,14 +1061,11 @@ TEST_P(moe_3gemm_compressed_gpu_random, moe_accuracy_test_random) {
     network.set_input_data("hidden_states", hidden_states_mem);
     network.set_input_data("routing_weights", routing_weights_mem);
 
-    // When all routed experts fit in the resident slots, the batched GEMV kernels (seq_len <= 32) and the
-    // micro-GEMM prefill kernels read remapped slot ids from a host buffer. They may still be running when
+    // When all routed experts fit in the resident slots, the batched GEMV kernels (seq_len <= 32)
+    // read remapped slot ids from a host buffer. They may still be running when
     // execute() returns, so the buffer must stay alive. A later call of the same size reuses it.
     const size_t slot_id_bytes = config.seq_len * config.top_k * sizeof(uint32_t);
-    const bool fits_resident_slots =
-        config.seq_len * config.top_k <= param.lru_expert_num || (param.routed_experts > 0 && param.routed_experts <= param.lru_expert_num);
-    // An offloaded layer never runs the micro-GEMM prefill (it reads the scales / zero points of every expert, not of the
-    // slots): with it requested, the per-expert oneDNN prefill runs and reads no slot ids.
+    const bool fits_resident_slots = config.seq_len * config.top_k <= param.lru_expert_num;
     const bool reads_slot_ids = config.seq_len <= 32;
     const bool checks_slot_ids = param.lru_expert_num > 0 && fits_resident_slots && reads_slot_ids;
     if (param.proxy_router) {
@@ -1240,7 +1221,6 @@ TEST_P(moe_3gemm_compressed_gpu_random, moe_accuracy_test_random) {
     for (size_t run = 1; run < param.executions; ++run) {
         run_hidden.push_back(rg.generate_random_1d<ov::float16>(config.batch_size * config.seq_len * config.hidden_size, -1.0f, 1.0f, 1000));
         run_routing.push_back(rg.generate_random_1d<ov::float16>(config.batch_size * config.seq_len * config.num_experts, 0.0f, 1.0f, 1000));
-        restrict_routing(run_routing.back());
         run_inputs.push_back(create_f16_tensor_3d(run_hidden.back(), config.batch_size, config.seq_len, config.hidden_size));
         run_inputs.push_back(create_f16_tensor_3d(run_routing.back(), config.batch_size, config.seq_len, config.num_experts));
     }
@@ -1424,18 +1404,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_batched_gemv_offload,
                                             ::testing::Values(Moe3GemmTestParams{2, false, 256, 256, 8, 2, 256, false, 4},
                                                               Moe3GemmTestParams{2, true, 256, 256, 8, 2, 256, false, 4},
                                                               Moe3GemmTestParams{8, false, 256, 256, 8, 2, 256, false, 4},
-                                                              Moe3GemmTestParams{2, true, 256, 256, 8, 2, 256, false, 4, false, 0, 2})));
-
-// Offloaded expert weights on the micro-GEMM prefill path: 40 tokens is above the batched GEMV threshold (32), and
-// micro-GEMM needs Xe2 and 4-bit weights. Routing restricted to 4 experts fits the 4 resident slots, so the prefill
-// kernels run on remapped slot ids; unrestricted routing can exceed them and fall back to the per-expert loop.
-// The third case calls execute() twice with new inputs of the same size, so the second call reuses the slot-id buffer.
-INSTANTIATE_TEST_SUITE_P(smoke_prefill_micro_gemm_offload,
-                         moe_3gemm_compressed_gpu_random,
-                         ::testing::Combine(::testing::Values(cldnn::MoERouterFused::RoutingType::SOFTMAX),
-                                            ::testing::Values(Moe3GemmTestParams{40, true, 256, 256, 8, 2, 256, false, 4, true, 4},
-                                                              Moe3GemmTestParams{40, true, 256, 256, 8, 2, 256, false, 4, true, 0},
-                                                              Moe3GemmTestParams{40, true, 256, 256, 8, 2, 256, false, 4, true, 4, 2})));
+                                                              Moe3GemmTestParams{2, true, 256, 256, 8, 2, 256, false, 4, 2})));
 
 class moe_3gemm_compressed_gpu_u4 : public ::testing::TestWithParam<cldnn::MoERouterFused::RoutingType> {};
 
