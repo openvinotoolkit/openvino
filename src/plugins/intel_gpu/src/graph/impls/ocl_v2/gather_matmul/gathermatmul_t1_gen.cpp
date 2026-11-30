@@ -18,7 +18,8 @@ namespace {
 size_t t1_groups(const RuntimeParams& params) {
     const auto& weight_shape = params.get_input_layout(gather_matmul::BGMInputIdx::WEIGHT).get_shape();
     const auto& scale_layout = params.get_input_layout(gather_matmul::BGMInputIdx::WEIGHT_SCALE);
-    return scale_layout.count() / (weight_shape[0] * weight_shape[1]);
+    const size_t rows = weight_shape[0] * weight_shape[1];
+    return rows == 0 ? 0 : scale_layout.count() / rows;
 }
 
 // dp4a variant (int8 activations in SLM, SWAR digit/bit extraction): needs 64- or 128-value weight groups and, for
@@ -30,7 +31,11 @@ constexpr size_t kDp4aRowIters = 4;
 bool use_dp4a(const RuntimeParams& params) {
     const auto desc = params.typed_desc<gather_matmul>();
     const auto k = static_cast<size_t>(desc->t1_k);
-    const size_t group = k / t1_groups(params);
+    const size_t groups = t1_groups(params);
+    if (groups == 0 || k % groups != 0) {
+        return false;
+    }
+    const size_t group = k / groups;
     if (group != 64 && group != 128) {
         return false;
     }
