@@ -167,20 +167,14 @@ std::shared_ptr<ov::Model> make_pipeline_pa_model() {
 }
 
 // The layers of a variant take the tokens second, like the NPUW LLM models,
-// the PA ops still take them first, and the variant returns the hidden states
-// the LM head model takes.
+// the PA ops still take them first, and the logits keep their shape.
 TEST(PAVariantModel, TakesTheTokensSecond) {
     constexpr std::size_t tokens = 8;
     const auto pa_model = make_pipeline_pa_model();
     const auto model = PACompiledModel::prepare_variant_model(pa_model);
     model->reshape({{"input_ids", ov::PartialShape{1, tokens}}, {"position_ids", ov::PartialShape{1, tokens}}});
 
-    const auto hidden = PACompiledModel::make_lm_head_model(pa_model)->input(0).get_partial_shape()[2];
-    ASSERT_EQ(model->outputs().size(), 1u);
-    EXPECT_EQ(model->output(0).get_partial_shape(), (ov::PartialShape{1, tokens, hidden}));
-    for (const auto& input : model->inputs()) {
-        EXPECT_NE(input.get_any_name(), "sampled_tokens_indices");
-    }
+    EXPECT_EQ(model->output("logits").get_partial_shape(), pa_model->output("logits").get_partial_shape());
     std::size_t pa_ops = 0;
     for (const auto& node : model->get_ordered_ops()) {
         if (ov::is_type<ov::op::PagedAttentionExtension>(node)) {
@@ -200,18 +194,21 @@ TEST(PAVariantModel, TakesTheTokensSecond) {
     EXPECT_GT(pa_ops, 0u);
 }
 
-// The LM head model takes the hidden states of the sampled rows and returns
-// their logits, as the dynamic model does.
-TEST(PALMHeadModel, TakesTheSampledRowsAndReturnsTheirLogits) {
+// The LM head model takes the hidden state of one sampled row and returns its
+// logits, as the dynamic model does for each row.
+TEST(PALMHeadModel, TakesOneSampledRowAndReturnsItsLogits) {
     const auto pa_model = make_pipeline_pa_model();
     const auto model = PACompiledModel::make_lm_head_model(pa_model);
 
     ASSERT_EQ(model->inputs().size(), 1u);
-    const auto& rows = model->input(0).get_partial_shape();
-    ASSERT_EQ(rows.size(), 3u);
-    EXPECT_TRUE(rows[0].is_dynamic());
-    EXPECT_EQ(rows[1], 1);
-    EXPECT_EQ(model->output(0).get_partial_shape(), pa_model->output("logits").get_partial_shape());
+    const auto& row = model->input(0).get_partial_shape();
+    ASSERT_TRUE(row.is_static());
+    ASSERT_EQ(row.size(), 3u);
+    EXPECT_EQ(row[0], 1);
+    EXPECT_EQ(row[1], 1);
+    auto logits = pa_model->output("logits").get_partial_shape();
+    logits[0] = 1;
+    EXPECT_EQ(model->output(0).get_partial_shape(), logits);
     for (const auto& node : model->get_ordered_ops()) {
         EXPECT_FALSE(ov::is_type<ov::op::PagedAttentionExtension>(node)) << node;
     }
@@ -380,7 +377,7 @@ std::vector<std::vector<float>> prefill_and_decode(ov::CompiledModel& compiled,
 
 // Each prefill runs on the 128-token variant and twice on the 1-token one,
 // the decode batch of 13 on the 8-, 4- and 1-token variants, all through NPUW
-// on CPU, and the LM head once for each dispatch.
+// on CPU, and the LM head once for each sampled row.
 TEST(PACompiledModelEndToEnd, VariantsCompileAndMatchTheDynamicModel) {
     const auto model = make_pipeline_pa_model();
     // The model meets the chunkable contract, so the variants serve it.

@@ -43,14 +43,13 @@ public:
     // shapes through a Reshape. A model whose layers then do not keep the
     // token count gets no variants.
     //
-    // A variant returns the hidden states of its tokens: the pick of the
-    // sampled rows and the LM head run once per dispatch, in the LM head model.
     // Besides, bf16 weights become f16 and the PA settings computed from
     // Constants become Constants, one for all layers where they are alike.
     static std::shared_ptr<ov::Model> prepare_variant_model(const std::shared_ptr<ov::Model>& base_model);
 
-    // The part of the model behind the pick of the sampled rows, the LM head:
-    // it takes the hidden states of the sampled tokens and returns their logits.
+    // The part of the model behind the pick of the sampled rows, the LM head,
+    // for one row: it takes the hidden state of a sampled token and returns its
+    // logits. The variants return the hidden states of their tokens instead.
     static std::shared_ptr<ov::Model> make_lm_head_model(const std::shared_ptr<ov::Model>& base_model);
 
     // The NPUW config the variants compile with: the NPU defaults of the LLM
@@ -73,7 +72,6 @@ public:
 private:
     struct DynamicModel {
         std::string device;
-        ov::AnyMap config;
         ov::SoPtr<ov::ICompiledModel> compiled;
     };
     static DynamicModel compile_dynamic(const std::shared_ptr<ov::Model>& model,

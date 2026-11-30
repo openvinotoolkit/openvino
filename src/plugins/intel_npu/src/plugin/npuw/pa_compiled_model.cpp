@@ -191,6 +191,15 @@ bool pa_settings_alike(const std::shared_ptr<ov::Model>& model) {
 std::shared_ptr<ov::Model> derive_pa_semi_static_model(const std::shared_ptr<ov::Model>& base_model,
                                                        std::size_t chunk_size) {
     auto derived = base_model->clone();
+    // A variant returns the hidden states of its tokens: the pick of the
+    // sampled rows and the LM head run in the LM head model.
+    const auto sampled = derived->input("sampled_tokens_indices").get_node_shared_ptr();
+    const auto logits = derived->get_results();
+    derived->add_results({std::make_shared<ov::op::v0::Result>(sampled_rows_gather(derived)->input_value(0))});
+    for (const auto& result : logits) {
+        derived->remove_result(result);
+    }
+    derived->remove_parameter(ov::as_type_ptr<ov::op::v0::Parameter>(sampled));
     derived->reshape({{"input_ids", ov::PartialShape{1, static_cast<int64_t>(chunk_size)}},
                       {"position_ids", ov::PartialShape{1, static_cast<int64_t>(chunk_size)}}});
     for (const auto& node : derived->get_ops()) {
@@ -235,12 +244,18 @@ ov::npuw::v1::subgraphs::PatternRegistration compile_pa_blocks_with_dynamic_toke
     return pa_blocks;
 }
 
-// The variants are NPUW models, partitioned by make_variant_config().
-std::map<std::size_t, ov::SoPtr<ov::ICompiledModel>> compile_pa_semi_static_variants(
-    const std::shared_ptr<ov::Model>& base_model,
-    const std::shared_ptr<const ov::IPlugin>& plugin,
-    const ov::AnyMap& variant_config,
-    const std::string& pa_device) {
+struct SemiStaticModels {
+    std::map<std::size_t, ov::SoPtr<ov::ICompiledModel>> variants;
+    ov::SoPtr<ov::ICompiledModel> lm_head;
+};
+
+// The variants are NPUW models, partitioned by make_variant_config(). The LM
+// head is one more, compiled for one row like the NPUW LLM shared head, with
+// its weights in the same bank.
+SemiStaticModels compile_pa_semi_static_variants(const std::shared_ptr<ov::Model>& base_model,
+                                                 const std::shared_ptr<const ov::IPlugin>& plugin,
+                                                 const ov::AnyMap& variant_config,
+                                                 const std::string& pa_device) {
     ov::npuw::v1::subgraphs::PatternRegistry pa_blocks;
     ov::npuw::v1::subgraphs::ScopedPatternRegistration gpu_workaround;
     if (is_gpu(pa_device)) {
@@ -270,14 +285,21 @@ std::map<std::size_t, ov::SoPtr<ov::ICompiledModel>> compile_pa_semi_static_vari
         LOG_INFO("PA: the model has dynamic shapes outside its PA ops; its unique subgraphs are no functions");
         config.erase(std::string(::intel_npu::NPUW_FUNCALL_FOR_ALL::key()));
     }
-    std::map<std::size_t, ov::SoPtr<ov::ICompiledModel>> variants;
+    SemiStaticModels compiled;
     for (const auto& [chunk_size, model] : derived) {
-        std::shared_ptr<ov::ICompiledModel> compiled =
-            std::make_shared<ov::npuw::CompiledModel>(model, plugin, config, &pa_blocks);
+        compiled.variants.emplace(chunk_size,
+                                  std::make_shared<ov::npuw::CompiledModel>(model, plugin, config, &pa_blocks));
         LOG_INFO("PA: compiled semi-static variant chunk_size=" << chunk_size << " through NPUW");
-        variants.emplace(chunk_size, std::move(compiled));
     }
-    return variants;
+    auto lm_head_config = config;
+    lm_head_config.erase(std::string(::intel_npu::NPUW_FUNCALL_ASYNC::key()));
+    lm_head_config[std::string(::intel_npu::NPUW_ONLINE_PIPELINE::key())] = std::string("NONE");
+    compiled.lm_head =
+        std::make_shared<ov::npuw::CompiledModel>(ov::npuw::PACompiledModel::make_lm_head_model(prepared),
+                                                  plugin,
+                                                  lm_head_config);
+    LOG_INFO("PA: compiled the LM head through NPUW");
+    return compiled;
 }
 
 }  // anonymous namespace
@@ -341,14 +363,12 @@ std::shared_ptr<ov::Model> ov::npuw::PACompiledModel::prepare_variant_model(
             }
         }
     }
-    // The pick of the sampled rows and the LM head behind it run once per
-    // dispatch, in the LM head model. A variant returns the hidden states.
-    const auto sampled = model->input("sampled_tokens_indices").get_node_shared_ptr();
+    // The Gather of the sampled rows: [tokens, 1, hidden].
     const auto gather = sampled_rows_gather(model);
     if (!gather) {
         return nullptr;
     }
-    const auto hidden = gather->input_value(0);
+    token_first.emplace_back(gather->input(0), gather->get_input_partial_shape(0));
 
     // Settings alike in every layer become one Constant, which the folded PA
     // block keeps in its body.
@@ -382,12 +402,6 @@ std::shared_ptr<ov::Model> ov::npuw::PACompiledModel::prepare_variant_model(
         }
         input.replace_source_output(std::make_shared<ov::op::v1::Reshape>(input.get_source_output(), target, false));
     }
-    const auto logits = model->get_results();
-    model->add_results({std::make_shared<ov::op::v0::Result>(hidden)});
-    for (const auto& result : logits) {
-        model->remove_result(result);
-    }
-    model->remove_parameter(ov::as_type_ptr<ov::op::v0::Parameter>(sampled));
     model->validate_nodes_and_infer_types();
     return model;
 }
@@ -396,8 +410,9 @@ std::shared_ptr<ov::Model> ov::npuw::PACompiledModel::make_lm_head_model(const s
     auto model = base_model->clone();
     const auto gather = sampled_rows_gather(model);
     OPENVINO_ASSERT(gather, "PA: no Gather of the sampled rows before the LM head");
-    auto rows = std::make_shared<ov::op::v0::Parameter>(gather->get_output_element_type(0),
-                                                        gather->get_output_partial_shape(0));
+    auto shape = gather->get_output_partial_shape(0);
+    shape[0] = 1;
+    auto rows = std::make_shared<ov::op::v0::Parameter>(gather->get_output_element_type(0), shape);
     gather->output(0).replace(rows->output(0));
     return std::make_shared<ov::Model>(model->get_results(),
                                        ov::ParameterVector{rows},
@@ -495,7 +510,7 @@ ov::npuw::PACompiledModel::DynamicModel ov::npuw::PACompiledModel::compile_dynam
     LOG_INFO("PA: compiling the dynamic PA model 1:1 on " << device);
     auto compiled = plugin->get_core()->compile_model(model, device, inner_config);
     OPENVINO_ASSERT(compiled != nullptr, "PACompiledModel requires a valid inner compiled model");
-    return {device, std::move(inner_config), std::move(compiled)};
+    return {device, std::move(compiled)};
 }
 
 ov::npuw::PACompiledModel::PACompiledModel(const std::shared_ptr<ov::Model>& model,
@@ -547,10 +562,9 @@ ov::npuw::PACompiledModel::PACompiledModel(const std::shared_ptr<ov::Model>& mod
         for (const auto& key : cache_keys) {
             variant_config[key] = m_compiled_model->get_property(key);
         }
-        m_semi_static_models = compile_pa_semi_static_variants(model, plugin, variant_config, device);
-        if (!m_semi_static_models.empty()) {
-            m_lm_head = plugin->get_core()->compile_model(make_lm_head_model(model), device, dynamic.config);
-        }
+        auto compiled = compile_pa_semi_static_variants(model, plugin, variant_config, device);
+        m_semi_static_models = std::move(compiled.variants);
+        m_lm_head = std::move(compiled.lm_head);
     } else {
         LOG_INFO("PA: model is outside the chunkable flat-token contract; every dispatch runs 1:1");
     }
@@ -806,9 +820,10 @@ void ov::npuw::PAInferRequest::infer_chunked(const pa::Dispatch& d) {
     if (verbose) {
         LOG_VERB("PA dispatch #" << m_dispatch_idx << ": chunked " << plan.str());
     }
-    if (rows > 0u) {
-        m_lm_head_request->set_tensor(lm_head->inputs().front(), m_sampled_hidden);
-        m_lm_head_request->set_tensor(lm_head->outputs().front(), m_chunked_logits);
+    // One row at a time, as the LM head takes one.
+    for (std::size_t row = 0; row < rows; ++row) {
+        m_lm_head_request->set_tensor(lm_head->inputs().front(), ov::npuw::util::view(m_sampled_hidden, 0, row, 1));
+        m_lm_head_request->set_tensor(lm_head->outputs().front(), ov::npuw::util::view(m_chunked_logits, 0, row, 1));
         m_lm_head_request->infer();
     }
 }
