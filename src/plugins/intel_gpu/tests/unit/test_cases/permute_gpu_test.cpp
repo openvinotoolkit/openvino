@@ -20,7 +20,7 @@
 #include <test_utils.h>
 
 #include "permute_inst.h"
-#include "permute/permute_kernel_ref.h"
+#include "permute/permute_kernel_inner_vec.h"
 
 #include <cmath>
 #include <limits>
@@ -2866,7 +2866,7 @@ TEST(permute_gpu_u2, bf_swap_packed_output_matches_permutation) {
     }
 }
 
-// permute_ref vectorized path: static planar permutes that keep the innermost axis in place
+// permute_inner_vec kernel: static planar permutes that keep the innermost axis in place
 // (window/grid partition and reverse) copy several consecutive elements per work item.
 // Results are compared with a host reference.
 namespace {
@@ -2926,7 +2926,7 @@ void expect_equal(const cldnn::memory::ptr& mem, const std::vector<T>& expected)
 }
 
 template <data_types DT>
-void run_permute_ref_inner_vec(const std::vector<ov::Dimension::value_type>& shape, const std::vector<uint16_t>& order) {
+void run_permute_inner_vec(const std::vector<ov::Dimension::value_type>& shape, const std::vector<uint16_t>& order) {
     using T = typename ov::element_type_traits<DT>::value_type;
     auto& engine = get_test_engine();
     auto input = engine.allocate_memory(layout{ov::PartialShape(shape), DT, planar_format(shape.size())});
@@ -2936,45 +2936,86 @@ void run_permute_ref_inner_vec(const std::vector<ov::Dimension::value_type>& sha
     topology topo(input_layout("input", input->get_layout()), permute("output", input_info("input"), order));
     ExecutionConfig config = get_test_default_config(engine);
     config.set_property(ov::intel_gpu::force_implementations(
-        ov::intel_gpu::ImplForcingMap{{"output", {planar_format(shape.size()), "permute_ref"}}}));
+        ov::intel_gpu::ImplForcingMap{{"output", {planar_format(shape.size()), "permute_inner_vec"}}}));
     network net(engine, topo, config);
     net.set_input_data("input", input);
     auto outputs = net.execute();
+    EXPECT_NE(net.get_primitive_info("output").find("permute_inner_vec"), std::string::npos);
     expect_equal(outputs.at("output").get_memory(), permute_host_ref(data, shape, order));
+}
+
+// Unforced selection for a static permute; returns the selected kernel name.
+std::string select_permute_kernel(const std::vector<ov::Dimension::value_type>& shape, const std::vector<uint16_t>& order) {
+    auto& engine = get_test_engine();
+    auto input = engine.allocate_memory(layout{ov::PartialShape(shape), data_types::f16, planar_format(shape.size())});
+    const auto data = make_inner_vec_values<ov::float16>(input->count());
+    set_values(input, data);
+    topology topo(input_layout("input", input->get_layout()), permute("output", input_info("input"), order));
+    network net(engine, topo, get_test_default_config(engine));
+    net.set_input_data("input", input);
+    auto outputs = net.execute();
+    expect_equal(outputs.at("output").get_memory(), permute_host_ref(data, shape, order));
+    return net.get_primitive_info("output");
+}
+
+// IE shape [1, 4, 8, 4, 8, x] (bfwzyx); kernel-selector dims are listed innermost first: x, y, z, w, f, b.
+kernel_selector::permute_params make_window_permute_params(kernel_selector::Datatype dt, size_t x, size_t out_view_offset = 0) {
+    using kernel_selector::DataLayout;
+    using kernel_selector::DataTensor;
+    kernel_selector::permute_params params;
+    params.inputs[0] = DataTensor(std::vector<size_t>{x, 8, 4, 8, 4, 1}, dt, DataLayout::bfwzyx);
+    // IE order {0, 1, 3, 2, 4, 5} swaps w and z; in cldnn numbering (b, f, x, y, z, w) that is {0, 1, 2, 3, 5, 4}.
+    const DataTensor out(std::vector<size_t>{x, 8, 8, 4, 4, 1}, dt, DataLayout::bfwzyx);
+    params.outputs[0] = DataTensor(out.GetDims(), dt, DataLayout::bfwzyx, out_view_offset);
+    params.order = {0, 1, 2, 3, 5, 4};
+    params.engineInfo.maxWorkGroupSize = 256;
+    return params;
+}
+
+kernel_selector::KernelsData get_inner_vec_kernels_data(const kernel_selector::permute_params& params) {
+    kernel_selector::PermuteKernel_inner_vec kernel;
+    return kernel.GetKernelsData(params);
+}
+
+void expect_inner_vec_dispatch(const kernel_selector::permute_params& params, size_t expected_gws0, size_t vec_size) {
+    const auto kernels_data = get_inner_vec_kernels_data(params);
+    ASSERT_EQ(kernels_data.size(), size_t(1));
+    const auto& kernel_data = kernels_data[0].kernels[0];
+    EXPECT_EQ(kernel_data.params.workGroups.global[0], expected_gws0);
+    EXPECT_NE(kernel_data.code.kernelString->jit.find("#define VEC_SIZE " + std::to_string(vec_size)), std::string::npos);
 }
 }  // namespace
 
-struct PermuteRefInnerVecParam {
+struct PermuteInnerVecParam {
     std::vector<ov::Dimension::value_type> shape;
     std::vector<uint16_t> order;
 };
 
-class permute_ref_inner_vec : public ::testing::TestWithParam<PermuteRefInnerVecParam> {};
+class permute_inner_vec : public ::testing::TestWithParam<PermuteInnerVecParam> {};
 
-TEST_P(permute_ref_inner_vec, all_types) {
+TEST_P(permute_inner_vec, all_types) {
     const auto& p = GetParam();
-    run_permute_ref_inner_vec<data_types::f32>(p.shape, p.order);
-    run_permute_ref_inner_vec<data_types::f16>(p.shape, p.order);
-    run_permute_ref_inner_vec<data_types::bf16>(p.shape, p.order);
-    run_permute_ref_inner_vec<data_types::i8>(p.shape, p.order);
+    run_permute_inner_vec<data_types::f32>(p.shape, p.order);
+    run_permute_inner_vec<data_types::f16>(p.shape, p.order);
+    run_permute_inner_vec<data_types::bf16>(p.shape, p.order);
+    run_permute_inner_vec<data_types::i8>(p.shape, p.order);
 }
 
-// The innermost sizes cover vector widths 8 (i8) / 4 / 2 and an odd size using the scalar path.
-INSTANTIATE_TEST_SUITE_P(smoke_permute_ref_inner_vec,
-                         permute_ref_inner_vec,
-                         ::testing::ValuesIn(std::vector<PermuteRefInnerVecParam>{
+// The innermost sizes cover vector widths 8 (i8) / 4 / 2.
+INSTANTIATE_TEST_SUITE_P(smoke_permute_inner_vec,
+                         permute_inner_vec,
+                         ::testing::ValuesIn(std::vector<PermuteInnerVecParam>{
                              {{1, 4, 8, 4, 8, 16}, {0, 1, 3, 2, 4, 5}},  // window partition/reverse
                              {{2, 4, 4, 4, 4, 24}, {0, 2, 4, 1, 3, 5}},  // grid partition
                              {{1, 2, 3, 2, 3, 6}, {0, 3, 1, 4, 2, 5}},   // grid reverse
                              {{3, 5, 2, 7, 12}, {0, 3, 2, 1, 4}},
                              {{2, 6, 10, 6}, {0, 2, 1, 3}},
-                             {{1, 2, 3, 2, 3, 5}, {0, 1, 3, 2, 4, 5}},
                          }));
 
 // A following reorder to a lower planar rank is fused into the permute, which then writes
 // through the linear offset of the permuted shape. The reorder is followed by another permute
 // so that it is not a network output and is fused like in a real graph.
-TEST(permute_ref_inner_vec_fused_reorder, rank_6d_to_4d) {
+TEST(permute_inner_vec_fused_reorder, rank_6d_to_4d) {
     auto& engine = get_test_engine();
     const std::vector<ov::Dimension::value_type> shape = {1, 4, 8, 4, 8, 16};
     const std::vector<uint16_t> order = {0, 1, 3, 2, 4, 5};
@@ -2990,13 +3031,13 @@ TEST(permute_ref_inner_vec_fused_reorder, rank_6d_to_4d) {
     ExecutionConfig config = get_test_default_config(engine);
     config.set_property(ov::intel_gpu::optimize_data(true));
     config.set_property(ov::intel_gpu::force_implementations(
-        ov::intel_gpu::ImplForcingMap{{"permute", {format::bfwzyx, "permute_ref"}}}));
+        ov::intel_gpu::ImplForcingMap{{"permute", {format::bfwzyx, "permute_inner_vec"}}}));
     auto net = get_network(engine, topo, config, get_test_stream_ptr(), false);
     net->set_input_data("input", input);
     auto outputs = net->execute();
 
     // The reorder is fused: the permute itself writes the 4D bfyx output.
-    EXPECT_NE(net->get_primitive_info("permute").find("permute_ref"), std::string::npos);
+    EXPECT_NE(net->get_primitive_info("permute").find("permute_inner_vec"), std::string::npos);
     const auto fused_layout = net->get_primitive("permute")->get_output_layout();
     ASSERT_EQ(fused_layout.format, format::bfyx);
     EXPECT_EQ(net->get_executed_primitives().size(), 3u);  // input_layout, permute, output
@@ -3007,85 +3048,36 @@ TEST(permute_ref_inner_vec_fused_reorder, rank_6d_to_4d) {
     expect_equal(outputs.at("output").get_memory(), expected);
 }
 
-// Dynamic shapes give correct results through the shape-agnostic kernel and its runtime dispatch
-// updates. That this kernel keeps the scalar dispatch is checked in permute_ref_inner_vec_dispatch.
-TEST(permute_ref_inner_vec_dynamic, window_partition) {
-    auto& engine = get_test_engine();
-    const std::vector<uint16_t> order = {0, 1, 3, 2, 4, 5};
-    topology topo(input_layout("input", layout{ov::PartialShape::dynamic(6), data_types::f16, format::bfwzyx}),
-                  permute("output", input_info("input"), order));
-    ExecutionConfig config = get_test_default_config(engine);
-    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
-    network net(engine, topo, config);
-    ASSERT_TRUE(net.get_primitive("output")->get_impl()->is_dynamic());
-
-    for (const auto& shape : std::vector<std::vector<ov::Dimension::value_type>>{{1, 4, 8, 4, 8, 16}, {2, 2, 4, 2, 4, 8}}) {
-        auto input = engine.allocate_memory(layout{ov::PartialShape(shape), data_types::f16, format::bfwzyx});
-        const auto data = make_inner_vec_values<ov::float16>(input->count());
-        set_values(input, data);
-        net.set_input_data("input", input);
-        auto outputs = net.execute();
-        expect_equal(outputs.at("output").get_memory(), permute_host_ref(data, shape, order));
-    }
+// Without forcing, a window-partition permute selects permute_inner_vec; when X is not divisible
+// by a vector width the kernel does not apply and permute_ref is used as before.
+TEST(permute_inner_vec_selection, unforced) {
+    EXPECT_NE(select_permute_kernel({1, 4, 8, 4, 8, 32}, {0, 1, 3, 2, 4, 5}).find("permute_inner_vec"), std::string::npos);
+    EXPECT_NE(select_permute_kernel({1, 2, 3, 2, 3, 5}, {0, 1, 3, 2, 4, 5}).find("permute_ref"), std::string::npos);
 }
 
-// Kernel-selector checks that the vector path is really taken (gws[0] == X / VEC_SIZE and VEC_SIZE
-// in the JIT) and that excluded cases keep the scalar dispatch (gws[0] == X). Without these, a guard
-// regression would silently fall back to the scalar path while the result tests still pass.
-namespace {
-// IE shape [1, 4, 8, 4, 8, x] (bfwzyx); dims are listed innermost first: x, y, z, w, f, b.
-kernel_selector::permute_params make_window_permute_params(kernel_selector::Datatype dt, size_t x, size_t out_view_offset = 0) {
-    using kernel_selector::DataLayout;
-    using kernel_selector::DataTensor;
-    kernel_selector::permute_params params;
-    params.inputs[0] = DataTensor(std::vector<size_t>{x, 8, 4, 8, 4, 1}, dt, DataLayout::bfwzyx);
-    // IE order {0, 1, 3, 2, 4, 5} swaps w and z; in cldnn numbering (b, f, x, y, z, w) that is {0, 1, 2, 3, 5, 4}.
-    const DataTensor out(std::vector<size_t>{x, 8, 8, 4, 4, 1}, dt, DataLayout::bfwzyx);
-    params.outputs[0] = DataTensor(out.GetDims(), dt, DataLayout::bfwzyx, out_view_offset);
-    params.order = {0, 1, 2, 3, 5, 4};
-    params.engineInfo.maxWorkGroupSize = 256;
-    return params;
-}
-
-void expect_permute_ref_dispatch(const kernel_selector::permute_params& params, size_t expected_gws0, bool expect_vec) {
-    kernel_selector::PermuteKernelRef kernel;
-    auto kernels_data = kernel.GetKernelsData(params);
-    ASSERT_EQ(kernels_data.size(), size_t(1));
-    const auto& kernel_data = kernels_data[0].kernels[0];
-    EXPECT_EQ(kernel_data.params.workGroups.global[0], expected_gws0);
-    const auto& jit = kernel_data.code.kernelString->jit;
-    EXPECT_EQ(jit.find("VEC_SIZE") != std::string::npos, expect_vec);
-}
-}  // namespace
-
-TEST(permute_ref_inner_vec_dispatch, vector_path_is_used) {
+// Kernel-selector checks of the dispatch (gws[0] == X / VEC_SIZE, VEC_SIZE in the JIT) and of the
+// cases where the kernel must not be used.
+TEST(permute_inner_vec_dispatch, vector_width_and_gws) {
     // f16: 4 elements (8 bytes) per work item; i8: 8 elements.
-    expect_permute_ref_dispatch(make_window_permute_params(kernel_selector::Datatype::F16, 16), 16 / 4, true);
-    expect_permute_ref_dispatch(make_window_permute_params(kernel_selector::Datatype::INT8, 16), 16 / 8, true);
+    expect_inner_vec_dispatch(make_window_permute_params(kernel_selector::Datatype::F16, 16), 16 / 4, 4);
+    expect_inner_vec_dispatch(make_window_permute_params(kernel_selector::Datatype::INT8, 16), 16 / 8, 8);
 }
 
-TEST(permute_ref_inner_vec_dispatch, scalar_path_when_x_not_divisible) {
-    expect_permute_ref_dispatch(make_window_permute_params(kernel_selector::Datatype::F16, 5), 5, false);
+TEST(permute_inner_vec_dispatch, not_used_when_x_not_divisible) {
+    EXPECT_TRUE(get_inner_vec_kernels_data(make_window_permute_params(kernel_selector::Datatype::F16, 5)).empty());
 }
 
-TEST(permute_ref_inner_vec_dispatch, scalar_path_for_shape_agnostic_kernel) {
+TEST(permute_inner_vec_dispatch, not_used_for_shape_agnostic_kernel) {
     auto params = make_window_permute_params(kernel_selector::Datatype::F16, 16);
     params.is_shape_agnostic = true;
-    expect_permute_ref_dispatch(params, 16, false);
-
-    // The runtime dispatch update of a shape-agnostic kernel must not divide gws[0] either.
-    kernel_selector::PermuteKernelRef kernel;
-    auto kernels_data = kernel.GetKernelsData(params);
-    ASSERT_EQ(kernels_data.size(), size_t(1));
-    kernels_data[0].update_dispatch_data_func(params, kernels_data[0]);
-    EXPECT_EQ(kernels_data[0].kernels[0].params.workGroups.global[0], size_t(16));
+    EXPECT_TRUE(get_inner_vec_kernels_data(params).empty());
 }
 
-TEST(permute_ref_inner_vec_dispatch, scalar_path_when_output_offset_exceeds_uint32) {
+TEST(permute_inner_vec_dispatch, not_used_when_output_offset_exceeds_uint32) {
     const size_t elements = 1 * 4 * 8 * 4 * 8 * 16;
     const size_t max_offset = std::numeric_limits<uint32_t>::max() - elements;
-    // Offset + size still fits in 32 bits: vector path.
-    expect_permute_ref_dispatch(make_window_permute_params(kernel_selector::Datatype::F16, 16, max_offset), 16 / 4, true);
-    // One element further, OUTPUT_OFFSET + index could wrap: scalar path.
-    expect_permute_ref_dispatch(make_window_permute_params(kernel_selector::Datatype::F16, 16, max_offset + 1), 16, false);
+    // Offset + size still fits in 32 bits: the kernel applies.
+    expect_inner_vec_dispatch(make_window_permute_params(kernel_selector::Datatype::F16, 16, max_offset), 16 / 4, 4);
+    // One element further, OUTPUT_OFFSET + index could wrap: the kernel is not used.
+    EXPECT_TRUE(get_inner_vec_kernels_data(make_window_permute_params(kernel_selector::Datatype::F16, 16, max_offset + 1)).empty());
 }
