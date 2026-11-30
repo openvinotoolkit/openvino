@@ -935,6 +935,12 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
                         return;
                     }
 #endif
+                    // oneDNN's jit gelu_erf post-op approximates erf with a one-signed error that f32 results expose, so until oneDNN
+                    // fixes it, GELU behind an f32 oneDNN primitive stays a separate kernel, which uses the OpenCL erf.
+                    if (activation_func == cldnn::activation_func::gelu && input.get_input_layout(0).data_type == data_types::f32 &&
+                        input.get_output_layout().data_type == data_types::f32 && lo.get_preferred_impl_type(input, format::any) == impl_types::onednn) {
+                        return;
+                    }
                 }
             }
 

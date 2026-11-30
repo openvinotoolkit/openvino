@@ -3563,6 +3563,33 @@ INSTANTIATE_TEST_SUITE_P(fusings_gpu, conv_fp32_activation_exp_onednn, ::testing
     convolution_test_params{ CASE_CONV_FP16_4, 2, 2, 3 },
 }));
 
+class conv_fp32_activation_gelu_onednn : public WeightsPrimitiveFusingTestOneDNN {};
+TEST_P(conv_fp32_activation_gelu_onednn, basic) {
+    auto p = GetParam();
+    create_topologies(
+        input_layout("input", get_input_layout(p)),
+        data("weights", get_mem(get_weights_layout(p))),
+        data("bias", get_mem(get_per_channel_layout(p))),
+        convolution("conv_prim", input_info("input"), "weights", "bias", p.groups, p.stride, p.dilation, p.pad, p.pad, format::is_grouped(get_weights_layout(p).format)),
+        activation("activation", input_info("conv_prim"), activation_func::gelu),
+        reorder("reorder_bfyx", input_info("activation"), p.default_format, data_types::f32)
+    );
+
+    tolerance = default_tolerance(p.default_type);
+    if (p.default_type == data_types::f16) {
+        tolerance *= 10;  // the unfused f16 GELU computes erf in half precision
+    }
+    execute(p);
+}
+
+// oneDNN's gelu_erf post-op is biased in f32, so only the f16 convolutions take the GELU.
+INSTANTIATE_TEST_SUITE_P(fusings_gpu, conv_fp32_activation_gelu_onednn, ::testing::ValuesIn(std::vector<convolution_test_params>{
+    convolution_test_params{ CASE_CONV_FP32_2, 2, 3, 3 },
+    convolution_test_params{ CASE_CONV_FP32_3, 2, 3, 3 },
+    convolution_test_params{ CASE_CONV_FP16_2, 2, 2, 3 },
+    convolution_test_params{ CASE_CONV_FP16_3, 2, 2, 3 },
+}));
+
 class conv_int8_quantize_u8_onednn : public WeightsPrimitiveFusingTestOneDNN {};
 TEST_P(conv_int8_quantize_u8_onednn, per_channel) {
     auto p = GetParam();

@@ -183,6 +183,7 @@ public:
 #define CASE_FC_FP32_3D_2 { 2, 1, 1 }, { 2, 1, 32 }, { 32, 1 }, data_types::f32, format::bfyx, data_types::f32, format::oiyx, data_types::f32, format::bfyx
 #define CASE_FC_FP32_3D_3 { 2, 32, 32 }, { 2, 32, 16 }, { 16, 32 }, data_types::f32, format::bfyx, data_types::f32, format::oiyx, data_types::f32, format::bfyx
 #define CASE_FC_FP32_3D_4 { 1, 32, 32 }, { 1, 32, 16 }, { 16, 32 }, data_types::f32, format::bfyx, data_types::f32, format::oiyx, data_types::f32, format::bfyx
+#define CASE_FC_FP32_3D_5 { 1, 128, 32 }, { 1, 128, 256 }, { 256, 32 }, data_types::f32, format::bfyx, data_types::f32, format::oiyx, data_types::f32, format::bfyx
 
 #define DYN_CASE_FC_FP32_3D_1 { 5, 3, 3 }, { 5, 3, 5 }, { 5, 3 }, data_types::f32, format::bfyx, data_types::f32, format::oiyx, data_types::f32, format::bfyx
 #define DYN_CASE_FC_FP32_3D_2 { 2, 1, 1 }, { 2, 1, 32 }, { 32, 1 }, data_types::f32, format::bfyx, data_types::f32, format::oiyx, data_types::f32, format::bfyx
@@ -1217,6 +1218,114 @@ TEST_P(fc_fp32_activation_relu, basic) {
 
 INSTANTIATE_TEST_SUITE_P(fusings_gpu, fc_fp32_activation_relu, ::testing::ValuesIn(std::vector<fully_connected_test_params>{
     fully_connected_test_params{ CASE_FC_FP32_1, 2, 3 }
+}));
+
+// oneDNN's gelu_erf post-op approximates erf with an error of one sign for x in [-4, -3), which biases an f32 GELU there.
+class fc_fp32_activation_gelu : public FullyConnectedFusingTestOneDNN {};
+TEST_P(fc_fp32_activation_gelu, matches_fp64_reference) {
+    if (!engine.get_device_info().supports_immad)
+        GTEST_SKIP();
+
+    auto p = GetParam();
+    const auto ofm = static_cast<size_t>(p.weights_shape[0].get_length());
+    const auto ifm = static_cast<size_t>(p.weights_shape[1].get_length());
+    const size_t rows = get_input_layout(p).count() / ifm;
+
+    // Inputs on a 1/8 grid and weights on a 1/2048 grid in [-1/256, 1/256] keep the FC sums (K = 32) exact in f32 and within
+    // 0.125 of the bias, so the GELU inputs fill [-4, -3] and the output error is the GELU's own.
+    const auto input_data = rg.generate_random_1d<float>(rows * ifm, -1, 1);
+    const auto weights_data = rg.generate_random_1d<float>(ofm * ifm, -1.0 / 256, 1.0 / 256, 2048);
+    std::vector<float> bias_data(ofm);
+    for (size_t o = 0; o < ofm; ++o)
+        bias_data[o] = -3.875f + 0.75f * static_cast<float>(o) / static_cast<float>(ofm);
+
+    auto input_mem = engine.allocate_memory(get_input_layout(p));
+    auto weights_mem = engine.allocate_memory(get_weights_layout(p));
+    auto bias_mem = engine.allocate_memory(get_bias_layout(p));
+    set_values(input_mem, input_data);
+    set_values(weights_mem, weights_data);
+    set_values(bias_mem, bias_data);
+
+    create_topologies(
+        input_layout("input", get_input_layout(p)),
+        data("weights", weights_mem),
+        data("bias", bias_mem),
+        fully_connected("fc_prim", input_info("input"), "weights", "bias", get_output_dim_size(p), get_input_weights_rank(p)),
+        activation("activation", input_info("fc_prim"), activation_func::gelu),
+        reorder("reorder_bfyx", input_info("activation"), p.default_format, data_types::f32)
+    );
+
+    ov::intel_gpu::ImplementationDesc fc_impl = { p.input_format, "", impl_types::onednn };
+    cfg_fused.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{ { "fc_prim", fc_impl } }));
+    auto network_not_fused = get_network(engine, topology_non_fused, cfg_not_fused, get_test_stream_ptr(cfg_not_fused), false);
+    auto network_fused = get_network(engine, topology_fused, cfg_fused, get_test_stream_ptr(cfg_fused), false);
+    network_not_fused->set_input_data("input", input_mem);
+    network_fused->set_input_data("input", input_mem);
+
+    auto outputs = network_fused->execute();
+    const auto output = get_output_values_to_float(*network_fused, outputs.begin()->second);
+    ASSERT_EQ(output.size(), rows * ofm);
+
+    double max_abs_error = 0.0;
+    double error_sum = 0.0;
+    for (size_t r = 0; r < rows; ++r) {
+        for (size_t o = 0; o < ofm; ++o) {
+            double x = bias_data[o];
+            for (size_t i = 0; i < ifm; ++i)
+                x += static_cast<double>(input_data[r * ifm + i]) * weights_data[o * ifm + i];
+            const double error = output[r * ofm + o] - 0.5 * x * std::erfc(-x / std::sqrt(2.0));
+            max_abs_error = std::max(max_abs_error, std::abs(error));
+            error_sum += error;
+        }
+    }
+    // The f32 rounding of erf is unbiased noise, while the one-signed erf error of the post-op adds up in the next layer.
+    const double mean_error = error_sum / static_cast<double>(output.size());
+    EXPECT_LE(max_abs_error, 3e-7);
+    EXPECT_LT(std::abs(mean_error), 3e-8);
+
+    tolerance = 3e-7f;
+    compare(*network_not_fused, *network_fused, p);
+}
+
+INSTANTIATE_TEST_SUITE_P(fusings_gpu, fc_fp32_activation_gelu, ::testing::ValuesIn(std::vector<fully_connected_test_params>{
+    fully_connected_test_params{ CASE_FC_FP32_3D_5, 3, 3 }
+}));
+
+class fc_fp16_activation_gelu : public FullyConnectedFusingTestOneDNN {};
+TEST_P(fc_fp16_activation_gelu, basic) {
+    auto p = GetParam();
+    create_topologies(
+        input_layout("input", get_input_layout(p)),
+        data("weights", get_mem(get_weights_layout(p))),
+        data("bias", get_mem(get_bias_layout(p))),
+        fully_connected("fc_prim", input_info("input"), "weights", "bias", get_output_dim_size(p), get_input_weights_rank(p)),
+        activation("activation", input_info("fc_prim"), activation_func::gelu),
+        reorder("reorder_bfyx", input_info("activation"), p.default_format, data_types::f32)
+    );
+
+    tolerance = 1e-2f;
+    execute(p);
+}
+
+// An f32 output computed from f16 inputs doesn't expose the post-op's bias, so the GELU stays fused there too.
+TEST_P(fc_fp16_activation_gelu, fp32_output) {
+    auto p = GetParam();
+    create_topologies(
+        input_layout("input", get_input_layout(p)),
+        data("weights", get_mem(get_weights_layout(p))),
+        data("bias", get_mem(get_bias_layout(p))),
+        fully_connected("fc_prim", input_info("input"), "weights", "bias", data_types::f32, get_output_dim_size(p), get_input_weights_rank(p)),
+        activation("activation", input_info("fc_prim"), activation_func::gelu),
+        reorder("reorder_bfyx", input_info("activation"), p.default_format, data_types::f32)
+    );
+
+    tolerance = 1e-2f;
+    execute(p);
+}
+
+INSTANTIATE_TEST_SUITE_P(fusings_gpu, fc_fp16_activation_gelu, ::testing::ValuesIn(std::vector<fully_connected_test_params>{
+    fully_connected_test_params{ CASE_FC_FP16_3, 2, 3 },
+    fully_connected_test_params{ CASE_FC_FP16_3D_1, 2, 3 }
 }));
 
 class fc_fp16_eltwise_prod_mul_inplace_basic : public FullyConnectedFusingTestOneDNN {};
