@@ -97,6 +97,7 @@ void OffloadExpertWeightProvider::reset_cache_if_slots_changed(const RoutedWeigh
         _slot_handles = std::move(handles);
         _cache = std::make_shared<LRUCache>(_capacity);
         _cache->set_initialized();
+        _cache->set_name(_metrics_name);
         if (_les_context) {
             _reservations = std::make_unique<ExpertSlotReservations>(_capacity);
             _demand_shadow = std::make_unique<ExpertSlotReservations>(_capacity);

@@ -96,6 +96,13 @@ public:
         return *_cache;
     }
 
+    void set_metrics_name(std::string name) {
+        _metrics_name = std::move(name);
+        if (_cache) {
+            _cache->set_name(_metrics_name);
+        }
+    }
+
     moe_otd::ParallelWeightReader& weight_reader() {
         return _weight_reader;
     }
@@ -110,6 +117,7 @@ private:
     std::vector<size_t> _weight_bin_offsets;
     std::filesystem::path _weights_path;
     std::shared_ptr<LRUCache> _cache;
+    std::string _metrics_name;
     moe_otd::ParallelWeightReader _weight_reader;
     cldnn::moe_weights* _resident = nullptr;
     std::vector<moe_otd::SlicedTensor> _load_tensors;

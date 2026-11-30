@@ -3,11 +3,13 @@
 //
 
 #pragma once
+#include <array>
 #include <list>
 #include <cstdint>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
+#include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -95,6 +97,16 @@ public:
     };
 
     using EventFactory = std::function<cldnn::event::ptr()>;
+
+    struct DurationStats {
+        static constexpr std::array<uint64_t, 8> bounds_us{250, 500, 1000, 2000, 4000, 8000, 16000, 32000};
+        uint64_t count = 0;
+        uint64_t sum_ns = 0;
+        uint64_t max_ns = 0;
+        std::array<uint64_t, bounds_us.size() + 1> histogram{};
+        void add(uint64_t ns);
+    };
+
     std::optional<Partition> partition_3way(const std::vector<uint32_t>& topk_ids,
                                           const EventFactory& make_event,
                                           bool allow_pending_reuse = false);
@@ -133,9 +145,14 @@ public:
     void set_initialized() {
         m_initialized = true;
     }
+    void set_name(std::string name) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_name = std::move(name);
+    }
 
 private:
     bool m_initialized = false;
+    std::string m_name;
     struct Key {
         size_t expert;
         bool operator==(const Key& other) const noexcept {
@@ -149,11 +166,20 @@ private:
         }
     };
 
+    struct LoadTiming {
+        uint64_t reserve_ns = 0;
+        uint64_t start_ns = 0;
+        uint64_t complete_ns = 0;
+        uint64_t demand_ns = 0;
+        bool prefetch = false;
+    };
+
     struct Node {
         size_t expert;
         size_t lru_expert_no;
         CacheItemExtended state{};
         bool unused_prefetch = false;
+        LoadTiming timing{};
     };
 
     uint64_t prefetch_resident = 0;
@@ -162,6 +188,21 @@ private:
     uint64_t demand_ready = 0;
     uint64_t demand_inflight = 0;
     uint64_t demand_missing = 0;
+
+    // Distinct experts of each demand, by the state of their slot when the MoE layer needs them
+    uint64_t need_resident = 0;
+    uint64_t need_prefetch_ready = 0;
+    uint64_t need_prefetch_copying = 0;
+    uint64_t need_prefetch_queued = 0;
+    uint64_t need_demand_inflight = 0;
+    uint64_t need_missing = 0;
+    uint64_t prefetch_cancelled = 0;
+    DurationStats prefetch_queue;
+    DurationStats prefetch_transfer;
+    DurationStats demand_queue;
+    DurationStats demand_transfer;
+    DurationStats prefetch_late;
+    DurationStats prefetch_lead;
 
     size_t m_max_total_experts;
     size_t m_total_experts;

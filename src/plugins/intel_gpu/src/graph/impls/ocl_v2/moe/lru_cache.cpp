@@ -3,10 +3,12 @@
 //
 
 #include "lru_cache.hpp"
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <algorithm>
+#include <string>
 #include <unordered_set>
 #include "openvino/core/except.hpp"
 
@@ -203,6 +205,29 @@ static bool metrics_enabled() {
     return enabled;
 }
 
+static uint64_t now_ns() {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
+void LRUCache::DurationStats::add(uint64_t ns) {
+    ++count;
+    sum_ns += ns;
+    max_ns = std::max(max_ns, ns);
+    const auto bucket = std::upper_bound(bounds_us.begin(), bounds_us.end(), ns / 1000) - bounds_us.begin();
+    ++histogram[static_cast<size_t>(bucket)];
+}
+
+static std::string format_stats(const char* name, const LRUCache::DurationStats& stats) {
+    std::string text = std::string(name) + "_count=" + std::to_string(stats.count) + " " + name +
+                       "_sum_us=" + std::to_string(stats.sum_ns / 1000) + " " + name + "_max_us=" +
+                       std::to_string(stats.max_ns / 1000) + " " + name + "_hist=";
+    for (size_t bucket = 0; bucket < stats.histogram.size(); ++bucket) {
+        text += (bucket ? "/" : "") + std::to_string(stats.histogram[bucket]);
+    }
+    return text;
+}
+
 LRUCache::~LRUCache() {
     if (metrics_enabled()) {
         std::fprintf(stderr, "LES_CACHE_METRICS prefetch_resident=%llu prefetch_loads=%llu prefetch_used=%llu "
@@ -210,6 +235,16 @@ LRUCache::~LRUCache() {
                      static_cast<unsigned long long>(prefetch_resident), static_cast<unsigned long long>(prefetch_loads),
                      static_cast<unsigned long long>(prefetch_used), static_cast<unsigned long long>(demand_ready),
                      static_cast<unsigned long long>(demand_inflight), static_cast<unsigned long long>(demand_missing));
+        std::fprintf(stderr, "LES_PREFETCH_TIMING layer=%s need_resident=%llu need_prefetch_ready=%llu need_prefetch_copying=%llu "
+                     "need_prefetch_queued=%llu need_demand_inflight=%llu need_missing=%llu prefetch_cancelled=%llu %s %s %s %s %s %s\n",
+                     m_name.empty() ? "-" : m_name.c_str(),
+                     static_cast<unsigned long long>(need_resident), static_cast<unsigned long long>(need_prefetch_ready),
+                     static_cast<unsigned long long>(need_prefetch_copying), static_cast<unsigned long long>(need_prefetch_queued),
+                     static_cast<unsigned long long>(need_demand_inflight), static_cast<unsigned long long>(need_missing),
+                     static_cast<unsigned long long>(prefetch_cancelled), format_stats("prefetch_queue", prefetch_queue).c_str(),
+                     format_stats("prefetch_transfer", prefetch_transfer).c_str(), format_stats("demand_queue", demand_queue).c_str(),
+                     format_stats("demand_transfer", demand_transfer).c_str(), format_stats("prefetch_late", prefetch_late).c_str(),
+                     format_stats("prefetch_lead", prefetch_lead).c_str());
     }
 }
 
@@ -270,18 +305,44 @@ std::optional<LRUCache::Partition> LRUCache::partition_3way(const std::vector<ui
         m_list.erase(victim);
         --m_total_experts;
     }
+    const auto demand_ns = metrics_enabled() ? now_ns() : 0;
     for (auto& load : result.missing) {
         load.generation = ++m_generation;
         m_list.push_back(Node{load.expert_id, load.slot,
                              {SlotStatus::PENDING_LOAD, load.ready_event, load.last_use_event, load.generation, true}});
+        m_list.back().timing.reserve_ns = demand_ns;
+        m_list.back().timing.demand_ns = demand_ns;
         m_map.emplace(Key{load.expert_id}, std::prev(m_list.end()));
         m_filled_list[load.slot] = false;
         ++m_total_experts;
     }
     std::unordered_set<uint32_t> waiting;
+    std::unordered_set<uint32_t> classified;
     for (size_t pair = 0; pair < topk_ids.size(); ++pair) {
         const auto expert = topk_ids[pair];
         auto node = m_map.at(Key{expert});
+        if (metrics_enabled() && classified.insert(expert).second) {
+            auto& timing = node->timing;
+            if (missing.count(expert)) {
+                ++need_missing;
+            } else if (node->state.loading) {
+                if (!timing.prefetch) {
+                    ++need_demand_inflight;
+                } else {
+                    ++(node->state.copying ? need_prefetch_copying : need_prefetch_queued);
+                }
+                if (!timing.demand_ns) {
+                    timing.demand_ns = demand_ns;
+                }
+            } else if (node->unused_prefetch) {
+                ++need_prefetch_ready;
+                if (timing.complete_ns) {
+                    prefetch_lead.add(demand_ns - timing.complete_ns);
+                }
+            } else {
+                ++need_resident;
+            }
+        }
         result.slots.push_back(node->lru_expert_no);
         if (missing.count(expert)) {
             result.missing_pairs.push_back(pair);
@@ -366,6 +427,8 @@ std::optional<LRUCache::Load> LRUCache::reserve_speculative(uint32_t expert_id,
     if (metrics_enabled()) {
         ++prefetch_loads;
         m_list.back().unused_prefetch = true;
+        m_list.back().timing.prefetch = true;
+        m_list.back().timing.reserve_ns = now_ns();
     }
     m_map.emplace(Key{expert_id}, std::prev(m_list.end()));
     m_filled_list[slot] = false;
@@ -390,6 +453,9 @@ bool LRUCache::start_load(const Load& load) {
         !found->second->state.loading || found->second->state.copying)
         return false;
     found->second->state.copying = true;
+    if (metrics_enabled()) {
+        found->second->timing.start_ns = now_ns();
+    }
     return true;
 }
 
@@ -409,6 +475,15 @@ bool LRUCache::complete_load(const Load& load) {
         return false;
     }
     auto& node = *found->second;
+    if (metrics_enabled() && node.state.loading && node.timing.start_ns) {
+        auto& timing = node.timing;
+        timing.complete_ns = now_ns();
+        (timing.prefetch ? prefetch_queue : demand_queue).add(timing.start_ns - timing.reserve_ns);
+        (timing.prefetch ? prefetch_transfer : demand_transfer).add(timing.complete_ns - timing.start_ns);
+        if (timing.prefetch && timing.demand_ns) {
+            prefetch_late.add(timing.complete_ns - timing.demand_ns);
+        }
+    }
     node.state.loading = false;
     node.state.copying = false;
     if (node.state.status != SlotStatus::PINNED) {
@@ -424,6 +499,9 @@ bool LRUCache::cancel_load(const Load& load) {
     if (found == m_map.end() || found->second->state.generation != load.generation ||
         found->second->state.demanded || found->second->state.copying || !found->second->state.loading) {
         return false;
+    }
+    if (metrics_enabled() && found->second->timing.prefetch) {
+        ++prefetch_cancelled;
     }
     m_filled_list[found->second->lru_expert_no] = false;
     m_list.erase(found->second);

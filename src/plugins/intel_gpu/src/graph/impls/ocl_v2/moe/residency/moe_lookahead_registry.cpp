@@ -272,6 +272,7 @@ std::shared_ptr<IExpertWeightProvider> LookaheadContext::bind(const cldnn::primi
     }
     auto offload = std::dynamic_pointer_cast<OffloadExpertWeightProvider>(provider);
     if (offload) {
+        offload->set_metrics_name(id);
         m_prefetcher->bind(offload);
         m_providers[id] = std::move(offload);
     }
