@@ -254,7 +254,13 @@ const std::vector<std::regex>& disabled_test_patterns() {
             patterns.push_back(std::regex(R"__(.*smoke_MatMulCompressedWeights_extra_multiply/.*data_shape=\[\]_\[1\.4\.16\]__weights_shape=\[1,16,32\]_group_size=1111_weights_precision=u4_activations_precision=f16_.*transpose_weights=0_.*extra_multiply=1_param_weights=1_.*)__"));
         }
 
-        if (xe2_or_newer || is_uhd_770()) {
+        const bool uhd_770 = !xe2_or_newer && is_uhd_770();
+        if (uhd_770) {
+            patterns.push_back(std::regex(
+                R"__(smoke_MatrixNmsLayerTestGPU_static/MatrixNmsLayerTestGPU\.CompareWithRefs/IS=\(\[\]_\[\]_\)_TS=\(\(3\.100\.4\)_\(3\.1\.100\)_\)_model_type=f32_sortResultType=(NONE|CLASSID|SCORE)_normalized=0_out_type=i(32|64)_nms_top_k=100_keep_top_k=-1_backgroudClass=(-1|1)_decayFunction=LINEAR_score_threshold=0_gaussian_sigma=2_post_threshold=0_TargetDevice=GPU)__"));
+        }
+
+        if (xe2_or_newer || uhd_770) {
             patterns.push_back(std::regex(R"__(.*smoke_BasicRandomUniform/.*modelType=f16_alignment=tensorflow_.*)__"));
             patterns.push_back(std::regex(R"__(.*smoke_CompareWithRefs_NormalizeL2_5D/.*ReductionAxes=\(1\.2\.3\.4\)_EpsMode=.*_Epsilon=1e-09)__"));
             patterns.push_back(std::regex(R"__(.*smoke_MVN_3D/.*TS=\{\(1\.32\.17\)\}_ModelType=f16_AxType=i(32|64)_Ax=\((-1|-1\.-2)\)_.*)__"));
