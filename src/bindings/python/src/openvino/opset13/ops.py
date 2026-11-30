@@ -284,14 +284,14 @@ def scaled_dot_product_attention(
 
 @overloading(
     Union[NumericData, np.number, bool, np.bool_, list],
-    Union[NumericType, Type],
+    Optional[Union[NumericType, Type]],
     Optional[str],
     bool,
 )  # type: ignore
 @nameable_op
 def constant(
     value: Union[NumericData, np.number, bool, np.bool_, list],
-    dtype: Union[NumericType, Type] = None,
+    dtype: Optional[Union[NumericType, Type]] = None,
     name: Optional[str] = None,
     *,
     shared_memory: bool = False,
@@ -312,7 +312,8 @@ def constant(
                           Requires data to be C_CONTIGUOUS if `True`.
                           Disabled by default if:
                           - value is a scalar.
-                          - dtype is one of: Type.u1, Type.u2, Type.u3, Type.i4, Type.u4, Type.u6, Type.nf4, Type.bf16.
+                          - dtype is a packed type: Type.u1, Type.u2, Type.u3, Type.i4, Type.u4, Type.u6, Type.nf4.
+                          - dtype is Type.f4e2m1, Type.bf16, Type.f8e8m0, Type.f8e4m3 or Type.f8e5m2.
                           - dtype force conversion of data.
     :return: The Constant node initialized with provided data.
     """
