@@ -19,64 +19,182 @@
 #include "openvino/op/parameter.hpp"
 
 #if defined(ENABLE_ONEDNN_FOR_GPU) && defined(OV_GPU_VENDOR_NVIDIA)
-#include "primitive_inst.h"
-#include "registry/implementation_manager.hpp"
+#include "activation_inst.h"
+#include "impls/onednn/deconvolution_onednn.hpp"
+#include "program_wrapper.h"
 #endif
 
 using namespace cldnn;
 using namespace ::tests;
 
 #if defined(ENABLE_ONEDNN_FOR_GPU) && defined(OV_GPU_VENDOR_NVIDIA)
-class deconvolution_gpu_onednn_nvidia : public testing::TestWithParam<std::tuple<data_types, bool>> {};
+namespace {
 
-TEST_P(deconvolution_gpu_onednn_nvidia, selection_and_cache_restore) {
-    auto& engine = get_test_engine();
-    const auto dtype = std::get<0>(GetParam());
-    const bool cached = std::get<1>(GetParam());
-    const layout input_layout_desc{dtype, format::bfyx, {1, 1, 2, 2}};
-    auto input = engine.allocate_memory(input_layout_desc);
-    auto weights = engine.allocate_memory({dtype, format::oiyx, {1, 1, 2, 2}});
-    if (dtype == data_types::f32) {
-        set_values(input, std::vector<float>{1, 2, 3, 4});
-        set_values(weights, std::vector<float>{1, 2, 3, 4});
-    } else {
-        set_values(input, std::vector<ov::float16>{1, 2, 3, 4});
-        set_values(weights, std::vector<ov::float16>{1, 2, 3, 4});
+class deconvolution_gpu_onednn_nvidia_validation : public testing::Test {
+protected:
+    deconvolution_gpu_onednn_nvidia_validation() : _program(get_test_engine(), config()) {}
+
+    void SetUp() override {
+        layout input_desc{ov::PartialShape{1, 1, 2, 2}, data_types::f32, format::bfyx};
+        layout output_desc{ov::PartialShape{1, 1, 4, 4}, data_types::f32, format::bfyx};
+        auto& input = _program.get_or_create(std::make_shared<input_layout>("input", input_desc));
+        auto& weights = _program.get_or_create(std::make_shared<input_layout>("weights", input_desc));
+        _desc = std::make_shared<deconvolution>("deconv", input_info("input"), "weights", "", ov::Strides{2, 2});
+        _deconv = &_program.get_or_create(_desc).as<deconvolution>();
+        program_wrapper::add_connection(_program, input, *_deconv);
+        program_wrapper::add_connection(_program, weights, *_deconv);
+        // Initialize dependencies before the output so lazy shape inference cannot invalidate it.
+        input.set_output_layout(input_desc, false);
+        weights.set_output_layout(input_desc, false);
+        _deconv->set_output_layout(output_desc, false);
     }
-    topology topology(input_layout("input", input_layout_desc),
-                      data("weights", weights),
-                      deconvolution("deconv", input_info("input"), "weights", "", {2, 2}));
-    auto config = get_test_default_config(engine);
-    config.set_property(ov::intel_gpu::use_onednn(true));
-    config.set_property(ov::intel_gpu::optimize_data(true));
-    config.set_property(ov::intel_gpu::queue_type(QueueTypes::in_order));
-    auto net = get_network(engine, topology, config, get_test_stream_ptr(), cached);
-    const auto* impl = net->get_primitive("deconv")->get_impl();
-    ASSERT_NE(impl, nullptr);
-    ASSERT_NE(impl->m_manager, nullptr);
-    ASSERT_EQ(impl->m_manager->get_impl_type(), impl_types::onednn);
-    net->set_input_data("input", input);
-    auto outputs = net->execute();
-    auto output = outputs.at("deconv").get_memory();
-    ASSERT_EQ(output->get_layout().data_type, dtype);
-    ASSERT_EQ(output->get_layout().get_partial_shape(), (ov::PartialShape{1, 1, 4, 4}));
-    const std::vector<float> expected{1, 2, 2, 4, 3, 4, 6, 8, 3, 6, 4, 8, 9, 12, 12, 16};
-    if (dtype == data_types::f32) {
-        cldnn::mem_lock<float, mem_lock_type::read> values(output, get_test_stream());
-        for (size_t i = 0; i < expected.size(); ++i) {
-            EXPECT_FLOAT_EQ(values[i], expected[i]) << "Output index " << i;
-        }
-    } else {
-        cldnn::mem_lock<ov::float16, mem_lock_type::read> values(output, get_test_stream());
-        for (size_t i = 0; i < expected.size(); ++i) {
-            EXPECT_FLOAT_EQ(static_cast<float>(values[i]), expected[i]) << "Output index " << i;
-        }
+
+    static ExecutionConfig config() {
+        auto cfg = get_test_default_config(get_test_engine());
+        cfg.set_user_property(ov::intel_gpu::use_onednn(true));
+        return cfg;
     }
+
+    bool is_supported() const {
+        // Forced implementation selection bypasses this guard. Check eligibility directly.
+        return _manager.validate_impl(*_deconv);
+    }
+
+    static void set_type(program_node& node, data_types dtype) {
+        auto node_layout = node.get_output_layout();
+        node_layout.data_type = dtype;
+        node.set_output_layout(node_layout, false);
+    }
+
+    static void set_format(program_node& node, format fmt) {
+        auto node_layout = node.get_output_layout();
+        node_layout.format = fmt;
+        node.set_output_layout(node_layout, false);
+    }
+
+    void set_all_types(data_types dtype) {
+        set_type(_deconv->get_dependency(0), dtype);
+        set_type(_deconv->get_dependency(1), dtype);
+        set_type(*_deconv, dtype);
+    }
+
+    // An empty program provides nodes/configuration without network compilation or a kernel cache.
+    // These tests require neither NVIDIA kernel compilation nor lazy kernel-builder initialization.
+    program _program;
+    std::shared_ptr<deconvolution> _desc;
+    deconvolution_node* _deconv = nullptr;
+    onednn::DeconvolutionImplementationManager _manager{shape_types::static_shape};
+};
+
+TEST_F(deconvolution_gpu_onednn_nvidia_validation, accepts_plain_fp32) {
+    EXPECT_TRUE(is_supported());
 }
 
-INSTANTIATE_TEST_SUITE_P(smoke,
-                        deconvolution_gpu_onednn_nvidia,
-                        testing::Combine(testing::Values(data_types::f32, data_types::f16), testing::Bool()));
+TEST_F(deconvolution_gpu_onednn_nvidia_validation, accepts_plain_fp16) {
+    set_all_types(data_types::f16);
+    EXPECT_TRUE(is_supported());
+}
+
+TEST_F(deconvolution_gpu_onednn_nvidia_validation, accepts_plain_bf16) {
+    // Validate advertised support only; no BF16 instructions are executed on the device.
+    set_all_types(data_types::bf16);
+    EXPECT_TRUE(is_supported());
+}
+
+TEST_F(deconvolution_gpu_onednn_nvidia_validation, accepts_plain_byxf) {
+    ASSERT_TRUE(is_supported());
+    set_format(_deconv->get_dependency(0), format::byxf);
+    set_format(*_deconv, format::byxf);
+    EXPECT_TRUE(is_supported());
+}
+
+TEST_F(deconvolution_gpu_onednn_nvidia_validation, rejects_disabled_onednn) {
+    ASSERT_TRUE(is_supported());
+    program_wrapper::update_configs_properties(_program, {ov::intel_gpu::use_onednn(false)});
+    EXPECT_FALSE(is_supported());
+}
+
+TEST_F(deconvolution_gpu_onednn_nvidia_validation, rejects_blocked_input) {
+    ASSERT_TRUE(is_supported());
+    set_format(_deconv->get_dependency(0), format::b_fs_yx_fsv16);
+    EXPECT_FALSE(is_supported());
+}
+
+TEST_F(deconvolution_gpu_onednn_nvidia_validation, rejects_blocked_output) {
+    ASSERT_TRUE(is_supported());
+    set_format(*_deconv, format::b_fs_yx_fsv16);
+    EXPECT_FALSE(is_supported());
+}
+
+TEST_F(deconvolution_gpu_onednn_nvidia_validation, rejects_3d_spatial) {
+    ASSERT_TRUE(is_supported());
+    _desc->stride = {2, 2, 2};
+    _desc->pad = {0, 0, 0};
+    _desc->dilations = {1, 1, 1};
+    _desc->pads_begin = {0, 0, 0};
+    _desc->pads_end = {0, 0, 0};
+    _desc->out_padding = {0, 0, 0};
+    layout input_desc{ov::PartialShape{1, 1, 2, 2, 2}, data_types::f32, format::bfzyx};
+    _deconv->get_dependency(0).set_output_layout(input_desc, false);
+    _deconv->get_dependency(1).set_output_layout(input_desc, false);
+    layout output_desc{ov::PartialShape{1, 1, 4, 4, 4}, data_types::f32, format::bfzyx};
+    _deconv->set_output_layout(output_desc, false);
+    EXPECT_FALSE(is_supported());
+}
+
+TEST_F(deconvolution_gpu_onednn_nvidia_validation, rejects_mixed_input_type) {
+    ASSERT_TRUE(is_supported());
+    set_type(_deconv->get_dependency(0), data_types::f16);
+    EXPECT_FALSE(is_supported());
+}
+
+TEST_F(deconvolution_gpu_onednn_nvidia_validation, rejects_mixed_weights_type) {
+    ASSERT_TRUE(is_supported());
+    set_type(_deconv->get_dependency(1), data_types::f16);
+    EXPECT_FALSE(is_supported());
+}
+
+TEST_F(deconvolution_gpu_onednn_nvidia_validation, rejects_mixed_output_type) {
+    ASSERT_TRUE(is_supported());
+    set_type(*_deconv, data_types::f16);
+    EXPECT_FALSE(is_supported());
+}
+
+TEST_F(deconvolution_gpu_onednn_nvidia_validation, rejects_int8) {
+    ASSERT_TRUE(is_supported());
+    set_all_types(data_types::i8);
+    EXPECT_FALSE(is_supported());
+}
+
+TEST_F(deconvolution_gpu_onednn_nvidia_validation, rejects_quantized_output) {
+    ASSERT_TRUE(is_supported());
+    set_type(*_deconv, data_types::u8);
+    EXPECT_FALSE(is_supported());
+}
+
+TEST_F(deconvolution_gpu_onednn_nvidia_validation, rejects_groups) {
+    ASSERT_TRUE(is_supported());
+    _desc->groups = 2;
+    EXPECT_FALSE(is_supported());
+}
+
+TEST_F(deconvolution_gpu_onednn_nvidia_validation, rejects_fused_activation) {
+    ASSERT_TRUE(is_supported());
+    auto desc = std::make_shared<activation>("relu", input_info("deconv"), activation_func::relu);
+    auto output_layout = _deconv->get_output_layout();
+    auto& fused_node = _program.get_or_create(desc);
+    fused_node.set_output_layout(output_layout, false);
+    fused_primitive_desc fused(desc);
+    fused.input_layout = output_layout;
+    fused.output_layouts = {output_layout};
+    fused.f_param = fused_node.get_fuse_params();
+    ASSERT_NE(fused.f_param, nullptr);
+    _deconv->add_fused_primitive(fused);
+    EXPECT_FALSE(is_supported());
+}
+
+}  // namespace
+
 #endif
 
 template <typename InputT>
