@@ -61,7 +61,7 @@ bool PhiloxUniformExecutorBase::update(const MemoryArgs& memory) {
     if (m_output_elements_count < PHILOX_PARALLEL_EXECUTION_THRESHOLD) {
         m_threads_num = 1;
     } else {
-        m_threads_num = parallel_get_max_threads();
+        m_threads_num = m_context->getCpuParallel()->get_num_worker_threads();
     }
     m_thread_params.resize(m_threads_num);
 

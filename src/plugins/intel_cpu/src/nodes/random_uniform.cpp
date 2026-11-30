@@ -199,7 +199,6 @@ void RandomUniform::execute([[maybe_unused]] const dnnl::stream& strm) {
     auto* data = getDstDataAtPort(0);
 
     if (m_algo == PHILOX) {
-        m_philox_memory[ARG_PHILOX_OUT] = getDstMemoryAtPort(0);
         m_philox_executor->execute(m_philox_memory);
     } else if (m_algo == MERSENNE_TWISTER) {
         computeMersenneTwister(data, m_output_elements_count);
