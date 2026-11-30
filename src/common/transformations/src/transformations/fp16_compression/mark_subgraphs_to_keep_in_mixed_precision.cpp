@@ -4,8 +4,11 @@
 
 #include "transformations/fp16_compression/mark_subgraphs_to_keep_in_mixed_precision.hpp"
 
+#include <unordered_set>
+
 #include "itt.hpp"
 #include "openvino/op/add.hpp"
+#include "openvino/op/clamp.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
@@ -20,6 +23,7 @@
 #include "openvino/op/less_eq.hpp"
 #include "openvino/op/max_pool.hpp"
 #include "openvino/op/maximum.hpp"
+#include "openvino/op/minimum.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/mvn.hpp"
 #include "openvino/op/normalize_l2.hpp"
@@ -59,6 +63,7 @@ using namespace std;
 namespace v0 = ov::op::v0;
 namespace v1 = ov::op::v1;
 namespace v8 = ov::op::v8;
+namespace v15 = ov::op::v15;
 
 namespace ov::pass {
 
@@ -400,49 +405,46 @@ public:
 };
 
 /**
- * @brief MarkSumDivCount keeps a masked mean (a sum divided by the count of the summed elements) in fp32.
+ * @brief MarkSumDivCount keeps a sum divided by a tensor, or by a static length, in fp32.
  *
- * Mean pooling without eps, as in HF ModernBERT and wav2vec2 heads. The sum grows with the length of the reduced axes
- * and can exceed the fp16 range although the mean does not; an integer count above 2048 may not be exact once converted
- * to fp16. The eps-clamped form (sentence-transformers) is handled by MarkDivWithEps.
+ * Mean pooling without eps, as in HF ModernBERT and wav2vec2 heads, or a hand-written x.sum(1) / x.shape[1]. The sum
+ * grows with the length of the reduced axes and can exceed the fp16 range although the mean does not; a count above
+ * 2048 may not be exact in fp16. Any divisor is accepted: the overflow is in the sum, whatever it is divided by. The
+ * eps-clamped form (sentence-transformers) is also handled by MarkDivWithEps.
  *
- * Pattern (nodes marked with * are kept in fp32, those of the count path when their output is floating-point):
+ * Pattern (nodes marked with * are kept in fp32):
  *
- *        X        Weights           Mask
- *        │           │               │
- *     ┌──┴───────────┴──┐            │
- *     │ Multiply*       │      ┌─────┴─────┐
- *     │ (optional)      │      │ ReduceSum*│
- *     └────────┬────────┘      └─────┬─────┘
- *              │       ┌─────────────┴─────────────┐
- *        ┌─────┴─────┐ │ Reshape|Unsqueeze|Squeeze*│
- *        │ ReduceSum*│ │ (optional)                │
- *        └─────┬─────┘ └─────────────┬─────────────┘
- *              │              ┌──────┴──────┐
- *              │              │ Convert*    │
- *              │              │ (optional)  │
- *              │              └──────┬──────┘
- *              │       ┌─────────────┴─────────────┐
- *              │       │ Reshape|Unsqueeze|Squeeze*│
- *              │       │ (optional)                │
- *              │       └─────────────┬─────────────┘
- *              └───────────┬─────────┘
- *                     ┌────┴────┐
- *                     │ Divide* │
- *                     └─────────┘
+ *        X        Weights                Divisor
+ *        │           │                      │
+ *     ┌──┴───────────┴──┐       ┌───────────┴──────────────┐
+ *     │ Multiply*       │       │ chain of ReduceSum*,     │
+ *     │ (optional)      │       │ Convert*, Reshape*,      │
+ *     └────────┬────────┘       │ Unsqueeze*, Squeeze*,    │
+ *        ┌─────┴─────┐          │ Maximum*, Minimum*,      │
+ *        │ ReduceSum*│          │ Clamp* (optional)        │
+ *        └─────┬─────┘          └───────────┬──────────────┘
+ *   ┌──────────┴───────────────┐            │
+ *   │ chain of Convert*,       │            │
+ *   │ Reshape*, Unsqueeze*,    │            │
+ *   │ Squeeze* (optional)      │            │
+ *   └──────────┬───────────────┘            │
+ *              └──────────┬─────────────────┘
+ *                    ┌────┴──────────────────────────┐
+ *                    │ Divide* | Multiply*(1 / L)    │
+ *                    └───────────────────────────────┘
  *
- * Applied when:
- *  - both ReduceSum have constant axes and an input of static rank, and the same normalized axes;
- *  - the Divide has a floating-point output;
- *  - a Squeeze on the count path has explicit axes.
- * The Multiply is marked only if the sum is its only consumer: a product with other consumers keeps its precision for
- * them. The nodes of the count path are marked when their output is floating-point. Weights and Mask may be different
- * tensors.
+ * The division by a static length L is a Multiply by the Constant 1 / L after ConvertDivideWithConstant (MOC), or by
+ * its decompression Convert in an fp16-compressed model: a Multiply is matched when all the values of its Constant are
+ * in (0, 1); a sum scaled by another factor (e.g. negated) or by a tensor is not a mean. A sum used as the divisor
+ * (e.g. x / x.sum(), as in a softmax) is not matched. The divisor chain goes through Convert, the shape operations and
+ * Clamp by their data input, through Maximum and Minimum by their non-Constant inputs, and stops at a ReduceSum or at
+ * any other operation (e.g. the Gather of a length read from ShapeOf), which is not marked: the integer shape path
+ * keeps its type.
  *
  * Only rt_info is updated. The pass is applied after the mark propagation of a model, to the nodes of that model only
  * (MarkSumDivCountTopLevel), so these marks are not propagated: the producers of the pooled tensor (e.g. the residual
  * stream of an encoder) and the consumers of the mean keep fp16, and the other patterns propagate their marks as they
- * would without this pass.
+ * would without this pass. Marks on integer nodes change nothing.
  */
 class MarkSumDivCount : public MatcherPass {
 public:
@@ -450,55 +452,101 @@ public:
     MarkSumDivCount() {
         MATCHER_SCOPE(MarkSumDivCount);
 
-        auto sum =
-            pattern::wrap_type<v1::ReduceSum>({pattern::any_input(pattern::has_static_rank()), pattern::wrap_const()});
-        auto count =
-            pattern::wrap_type<v1::ReduceSum>({pattern::any_input(pattern::has_static_rank()), pattern::wrap_const()});
-        auto count_reshape = pattern::optional<v1::Reshape, v0::Unsqueeze, v0::Squeeze>({count, pattern::any_input()});
-        auto count_convert = pattern::optional<v0::Convert>(count_reshape);
-        // e.g. mask.sum(1).float().unsqueeze(-1)
-        auto count_convert_reshape =
-            pattern::optional<v1::Reshape, v0::Unsqueeze, v0::Squeeze>({count_convert, pattern::any_input()});
-        auto divide = pattern::wrap_type<v1::Divide>({sum, count_convert_reshape}, [](const Output<Node>& output) {
-            return output.get_element_type().is_real();
-        });
+        const auto is_shape_or_convert = [](const shared_ptr<Node>& node) {
+            return is_type_any_of<v0::Convert, v1::Reshape, v0::Unsqueeze, v0::Squeeze, v15::Squeeze>(node);
+        };
+        auto root = pattern::wrap_type<v1::Divide, v1::Multiply>();
 
         matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](pattern::Matcher& m) {
-            const auto& pattern_map = m.get_pattern_value_map();
-            const auto sum_node = as_type_ptr<v1::ReduceSum>(pattern_map.at(sum).get_node_shared_ptr());
-            const auto count_node = as_type_ptr<v1::ReduceSum>(pattern_map.at(count).get_node_shared_ptr());
-            OPENVINO_ASSERT(sum_node && count_node, "MarkSumDivCount: unexpected nodes matched as ReduceSum");
-            if (transformation_callback(m.get_match_root()))
+            const auto root_node = m.get_match_root();
+            if (transformation_callback(root_node))
                 return false;
-            // a mean divides by the count of the same elements
-            if (sum_node->get_reduction_axes() != count_node->get_reduction_axes())
-                return false;
-
-            disable_conversion(m.get_match_root(), element::f16);
-            disable_conversion(sum_node, element::f16);
-            // the floating-point nodes of the count path: a sum of float weights can exceed the fp16 range, and an
-            // integer count above 2048 may not be exact in fp16 once converted
-            if (count_node->get_output_element_type(0).is_real()) {
-                disable_conversion(count_node, element::f16);
-            }
-            // the optional nodes of the count path, when matched
-            for (const auto& label : {count_reshape, count_convert, count_convert_reshape}) {
-                const auto it = pattern_map.find(label);
-                if (it != pattern_map.end() && it->second.get_element_type().is_real()) {
-                    disable_conversion(it->second.get_node_shared_ptr(), element::f16);
+            // the sum, reached from an input of the root through Convert and shape operations
+            NodeVector marked{root_node};
+            const auto find_sum = [&](size_t port) -> shared_ptr<Node> {
+                auto node = root_node->get_input_node_shared_ptr(port);
+                while (is_shape_or_convert(node)) {
+                    marked.push_back(node);
+                    node = node->get_input_node_shared_ptr(0);
+                }
+                return is_type<v1::ReduceSum>(node) ? node : nullptr;
+            };
+            // 1 / L: a Constant, or its decompression Convert in an fp16-compressed model, whose values are all in
+            // (0, 1); the Convert is marked with the mean
+            const auto is_inverse_length = [&](size_t port) {
+                auto node = root_node->get_input_node_shared_ptr(port);
+                const auto decompression = as_type_ptr<v0::Convert>(node);
+                if (decompression) {
+                    node = decompression->get_input_node_shared_ptr(0);
+                }
+                const auto constant = as_type_ptr<v0::Constant>(node);
+                if (!constant || !constant->get_element_type().is_real())
+                    return false;
+                const auto values = constant->cast_vector<float>();
+                if (values.empty() || !all_of(values.begin(), values.end(), [](float v) {
+                        return v > 0.0f && v < 1.0f;
+                    }))
+                    return false;
+                if (decompression) {
+                    marked.push_back(decompression);
+                }
+                return true;
+            };
+            // Divide(sum, divisor), or Multiply(sum, 1 / L) in either order; the Constant is read only once a sum is
+            // found
+            shared_ptr<Node> sum;
+            if (is_type<v1::Divide>(root_node)) {
+                sum = find_sum(0);
+            } else {
+                for (size_t port : {0, 1}) {
+                    marked.resize(1);
+                    sum = find_sum(port);
+                    if (sum && is_inverse_length(1 - port))
+                        break;
+                    sum = nullptr;
                 }
             }
-            // a product summed only here (e.g. hidden * mask) is kept in fp32 too: float weights can make it exceed
-            // the fp16 range, while a product with other consumers keeps its precision for them
-            const auto product = sum_node->get_input_node_shared_ptr(0);
-            if (is_type<v1::Multiply>(product) && product->get_output_target_inputs(0).size() == 1) {
-                disable_conversion(product, element::f16);
+            if (!sum)
+                return false;
+            marked.push_back(sum);
+            // a product summed here (e.g. hidden * mask) is kept in fp32 too: float weights can make it exceed the
+            // fp16 range, and its other consumers read the same values (a product of fp16 values is exact in fp32)
+            const auto product = sum->get_input_node_shared_ptr(0);
+            if (is_type<v1::Multiply>(product)) {
+                marked.push_back(product);
+            }
+            // the divisor chain: a sum of float weights can exceed the fp16 range, and a count above 2048 may not be
+            // exact in fp16
+            if (is_type<v1::Divide>(root_node)) {
+                std::vector<shared_ptr<Node>> to_visit{root_node->get_input_node_shared_ptr(1)};
+                std::unordered_set<Node*> visited;
+                while (!to_visit.empty()) {
+                    const auto node = to_visit.back();
+                    to_visit.pop_back();
+                    if (!visited.insert(node.get()).second)
+                        continue;
+                    if (is_type<v1::ReduceSum>(node)) {
+                        marked.push_back(node);
+                    } else if (is_shape_or_convert(node) || is_type<v0::Clamp>(node)) {
+                        marked.push_back(node);
+                        to_visit.push_back(node->get_input_node_shared_ptr(0));
+                    } else if (is_type_any_of<v1::Maximum, v1::Minimum>(node)) {
+                        marked.push_back(node);
+                        for (const auto& input : node->input_values()) {
+                            if (!is_type<v0::Constant>(input.get_node()))
+                                to_visit.push_back(input.get_node_shared_ptr());
+                        }
+                    }
+                }
+            }
+            for (const auto& node : marked) {
+                disable_conversion(node, element::f16);
             }
             // only rt_info is updated
             return false;
         };
 
-        auto m = make_shared<pattern::Matcher>(divide, matcher_name);
+        auto m = make_shared<pattern::Matcher>(root, matcher_name);
         register_matcher(m, callback);
     }
 };
@@ -517,7 +565,7 @@ public:
         MarkSumDivCount mark_sum_div_count;
         mark_sum_div_count.set_pass_config(get_pass_config());
         for (const auto& node : m->get_ordered_ops()) {
-            if (is_type<v1::Divide>(node)) {
+            if (is_type_any_of<v1::Divide, v1::Multiply>(node)) {
                 mark_sum_div_count.apply(node);
             }
         }
