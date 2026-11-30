@@ -26,22 +26,23 @@ std::string collect(const hsm::ISectionEncoder& encoder) {
 }
 
 std::shared_ptr<ov::AlignedBuffer> buffer_of(const std::string& bytes) {
-    if (bytes.empty()) {
-        return std::make_shared<ov::AlignedBuffer>();  // AlignedBuffer(0) would hold one byte
-    }
     auto buffer = std::make_shared<ov::AlignedBuffer>(bytes.size());
     std::memcpy(buffer->get_ptr(), bytes.data(), bytes.size());
     return buffer;
 }
 
-hsm::ModelStructEncoder::Producer write(std::string bytes) {
+hsm::ModelStructEncoder::Producer write(std::shared_ptr<const std::string> bytes) {
     return [bytes = std::move(bytes)] {
-        return buffer_of(bytes);
+        return ov::util::MemoryView{reinterpret_cast<const std::byte*>(bytes->data()), bytes->size()};
     };
 }
 
+hsm::ModelStructEncoder::Producer write(std::string bytes) {
+    return write(std::make_shared<const std::string>(std::move(bytes)));
+}
+
 std::string text_of(const ov::AlignedBuffer& buffer) {
-    return buffer.size() ? std::string{buffer.get_ptr<char>(), buffer.size()} : std::string{};
+    return {buffer.get_ptr<char>(), buffer.size()};
 }
 
 }  // namespace
@@ -64,22 +65,21 @@ TEST(HsmModelStructTest, round_trips_xml) {
     EXPECT_EQ(text_of(**decoded), expected);
 }
 
-TEST(HsmModelStructTest, round_trips_empty_xml) {
-    EXPECT_TRUE(collect(hsm::ModelStructEncoder{write({})}).empty());
-
+TEST(HsmModelStructTest, empty_section_does_not_decode) {
     hsm::ManifestEntry entry{};
     entry.tag = hsm::model_tag;
     const hsm::Section section{entry, ov::util::MemoryView{}};
-    const auto decoded = hsm::decode_model_struct(section);
-    ASSERT_TRUE(decoded);
-    EXPECT_EQ((*decoded)->size(), 0u);
+    EXPECT_FALSE(hsm::decode_model_struct(section).has_value());
+}
+
+TEST(HsmModelStructTest, encoder_rejects_empty_structure) {
+    const hsm::ModelStructEncoder encoder{write(std::string{})};
+    EXPECT_THROW(collect(encoder), ov::AssertFailure);
 }
 
 TEST(HsmModelStructTest, encoder_generates_structure_at_encode_time) {
     auto xml = std::make_shared<std::string>();
-    const hsm::ModelStructEncoder encoder{[xml] {
-        return buffer_of(*xml);
-    }};
+    const hsm::ModelStructEncoder encoder{write(xml)};
     *xml = "<net name=\"deferred\"/>";
 
     EXPECT_EQ(collect(encoder), "<net name=\"deferred\"/>");
@@ -95,13 +95,6 @@ TEST(HsmModelStructTest, encoder_writes_same_bytes_on_every_call) {
 
 TEST(HsmModelStructTest, encoder_rejects_empty_producer) {
     EXPECT_THROW(hsm::ModelStructEncoder{nullptr}, ov::AssertFailure);
-}
-
-TEST(HsmModelStructTest, encoder_rejects_null_buffer) {
-    const hsm::ModelStructEncoder encoder{[] {
-        return std::shared_ptr<ov::AlignedBuffer>{};
-    }};
-    EXPECT_THROW(collect(encoder), ov::AssertFailure);
 }
 
 TEST(HsmModelStructTest, decodes_stream_section) {

@@ -11,15 +11,14 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
-#include <utility>
 
 #include "openvino/core/except.hpp"
 #include "openvino/pass/serialize.hpp"
 #include "openvino/runtime/compilation_context.hpp"
 #include "openvino/runtime/hsm_model_struct.hpp"
 #include "openvino/runtime/properties.hpp"
-#include "openvino/runtime/shared_buffer.hpp"
 #include "openvino/util/hash_util.hpp"
+#include "openvino/util/memory.hpp"
 
 namespace ov::template_plugin {
 
@@ -79,55 +78,57 @@ void serialize(const std::shared_ptr<ov::Model>& model, ForwardingStreamBuf& xml
     ov::pass::Serialize(xml_out, bin_out).run_on_model(model);
 }
 
-// One serialization pass that sends the weights to bin_buf and keeps the (small) XML.
-std::shared_ptr<std::string> serialize_keeping_xml(const std::shared_ptr<ov::Model>& model,
-                                                   ForwardingStreamBuf& bin_buf) {
-    auto xml = std::make_shared<std::string>();
-    ForwardingStreamBuf xml_buf{[&xml](ov::util::MemoryView chunk) {
-        xml->append(reinterpret_cast<const char*>(chunk.data()), chunk.size());
-    }};
-    serialize(model, xml_buf, bin_buf);
-    return xml;
-}
-
-// One serialization pass feeds both sections: write_weights() keeps the (small) XML for write_model(), which
-// serializes on its own only when no weights section is written.
-class HsmModelSerialization {
+// Serializes the model in one pass: write_weights() streams the weights as produced and keeps the small XML for
+// model_xml(), so calling them in that order avoids a second pass.
+class ModelSerializer {
 public:
-    explicit HsmModelSerialization(std::shared_ptr<ov::Model> model) : m_model(std::move(model)) {}
+    explicit ModelSerializer(std::shared_ptr<ov::Model> model) : m_model(std::move(model)) {}
 
     void write_weights(const runtime::hsm::SectionSink& sink) {
         ForwardingStreamBuf bin_buf{sink};
-        m_xml = serialize_keeping_xml(m_model, bin_buf);
+        serialize(bin_buf);
     }
 
-    std::shared_ptr<ov::AlignedBuffer> write_model() {
-        auto xml = std::exchange(m_xml, nullptr);
-        if (!xml) {
-            ForwardingStreamBuf discard_weights;
-            xml = serialize_keeping_xml(m_model, discard_weights);
+    // Runs its own pass when write_weights() was not called before.
+    ov::util::MemoryView model_xml() {
+        if (!m_xml) {
+            ForwardingStreamBuf discard_buf;
+            serialize(discard_buf);
         }
-        return std::make_shared<ov::SharedBuffer<std::shared_ptr<std::string>>>(xml->data(), xml->size(), xml);
+        return ov::util::as_memory_view(*m_xml);
     }
 
 private:
+    void serialize(ForwardingStreamBuf& bin_buf) {
+        auto& xml = m_xml.emplace();
+        ForwardingStreamBuf xml_buf{[&xml](ov::util::MemoryView chunk) {
+            xml.append(reinterpret_cast<const char*>(chunk.data()), chunk.size());
+        }};
+        template_plugin::serialize(m_model, xml_buf, bin_buf);
+    }
+
     std::shared_ptr<ov::Model> m_model;
-    std::shared_ptr<std::string> m_xml;
+    std::optional<std::string> m_xml;
 };
 
-class FunctionEncoder final : public runtime::hsm::ISectionEncoder {
+class SerializeEncoder final : public runtime::hsm::ISectionEncoder {
 public:
-    explicit FunctionEncoder(std::function<void(const runtime::hsm::SectionSink&)> encode)
-        : m_encode(std::move(encode)) {}
+    using Write = void (ModelSerializer::*)(const runtime::hsm::SectionSink&);
+
+    SerializeEncoder(std::shared_ptr<ModelSerializer> serializer, Write write)
+        : m_serializer(std::move(serializer)),
+          m_write(write) {}
 
     void encode(const runtime::hsm::SectionSink& sink) const override {
-        m_encode(sink);
+        ((*m_serializer).*m_write)(sink);
     }
 
 private:
-    std::function<void(const runtime::hsm::SectionSink&)> m_encode;
+    std::shared_ptr<ModelSerializer> m_serializer;
+    Write m_write;
 };
 
+// Serializes into counting/hashing buffers only, so nothing of the model is kept in memory.
 ModelStats measure_model(const std::shared_ptr<ov::Model>& model) {
     uint64_t hash = 0;
     ForwardingStreamBuf xml_buf{[&hash](ov::util::MemoryView chunk) {
@@ -209,21 +210,21 @@ HsmWriterHandler::HsmWriterHandler(const std::shared_ptr<ov::Model>& model,
         Slot{hsm::compile_options,
              std::make_shared<BytesEncoder>(encode_compile_options(get_compile_options(cfg, cache_options)))});
 
-    const auto serialization = std::make_shared<HsmModelSerialization>(model);
-    const auto model_encoder = std::make_shared<runtime::hsm::ModelStructEncoder>([serialization] {
-        return serialization->write_model();
-    });
+    const auto serializer = std::make_shared<ModelSerializer>(model);
     m_encoders.emplace(hsm::section_key(hsm::model_struct),
-                       Slot{hsm::model_struct, model_encoder, std::nullopt, page_alignment});
+                       Slot{hsm::model_struct,
+                            std::make_shared<runtime::hsm::ModelStructEncoder>([serializer] {
+                                return serializer->model_xml();
+                            }),
+                            std::nullopt,
+                            page_alignment});
 
     if (is_weights_embedded) {
-        // Streams the weights at IWriter::finalize() time; temporary until a proper weights encoder is implemented.
-        const auto weights_encoder =
-            std::make_shared<FunctionEncoder>([serialization](const runtime::hsm::SectionSink& sink) {
-                serialization->write_weights(sink);
-            });
         m_encoders.emplace(hsm::section_key(hsm::weights),
-                           Slot{hsm::weights, weights_encoder, stats.weights_size, page_alignment});
+                           Slot{hsm::weights,
+                                std::make_shared<SerializeEncoder>(serializer, &ModelSerializer::write_weights),
+                                stats.weights_size,
+                                page_alignment});
     }
     m_encoders.emplace(hsm::section_key(hsm::blob_info), Slot{hsm::blob_info, BytesEncoder::from_value(info)});
 }
@@ -263,7 +264,7 @@ void HsmWriterHandler::handle_section(runtime::hsm::IWriter& writer) const {
         OPENVINO_ASSERT(slot.add_to(writer), "TEMPLATE: cannot add HSM section ", key);
     };
 
-    // Weights first: their serialization pass also produces the XML the structure section reuses.
+    // Weights first: the serialization pass streams them before the structure section is written.
     const auto weights_key = hsm::section_key(hsm::weights);
     if (const auto weights = m_encoders.find(weights_key); weights != m_encoders.end()) {
         add_slot(weights->first, weights->second);
