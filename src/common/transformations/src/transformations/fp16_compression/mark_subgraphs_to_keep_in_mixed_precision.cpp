@@ -52,6 +52,7 @@
 #include "transformations/common_optimizations/mark_precision_sensitive_shapeof_subgraphs.hpp"
 #include "transformations/fp16_compression/mark_floatpoint_range.hpp"
 #include "transformations/rt_info/disable_precision_conversion.hpp"
+#include "transformations/rt_info/precision_boundary.hpp"
 #include "transformations/utils/utils.hpp"
 
 using namespace std;
@@ -107,7 +108,7 @@ const std::shared_ptr<Node> propagate_through_ops =
                        v1::VariadicSplit,
                        v1::Split,
                        v0::Concat,
-                       v0::Convert,  // through Convert can go only to Constants
+                       v0::Convert,  // up through a Convert only to a Constant or through a precision boundary
                        v0::Constant,
                        v0::Tile>();
 
@@ -141,10 +142,12 @@ public:
 
             auto convert_node = as_type_ptr<v0::Convert>(node);
             if (convert_node) {
-                // if during propagating up there is a Convert it must go to Const,
-                // otherwise interrupt propagation
+                // if during propagating up there is a Convert it must go to Const or be a precision boundary that
+                // keeps the type (e.g. inserted by DisableFP16CompForRopeAngles), otherwise interrupt propagation
                 auto const_node = as_type_ptr<v0::Constant>(node->input_value(0).get_node_shared_ptr());
-                if (!const_node)
+                const bool is_boundary = is_precision_boundary(convert_node) &&
+                                         node->get_input_element_type(0) == convert_node->get_destination_type();
+                if (!const_node && !is_boundary)
                     return false;
             }
 

@@ -284,6 +284,7 @@ set(RT_INFO_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/transformations/rt_info/old_api_map_element_type_attribute.cpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/rt_info/old_api_map_order_attribute.cpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/rt_info/original_precision_attribute.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/transformations/rt_info/precision_boundary.cpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/rt_info/preprocessing_attribute.cpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/rt_info/primitives_priority_attribute.cpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/rt_info/strides_property.cpp
