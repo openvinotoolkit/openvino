@@ -25,7 +25,7 @@ std::vector<layout> moe_scatter_reduction_inst::calc_output_layouts(moe_scatter_
     const auto& input_shape = impl_param.input_layouts[0].get<ShapeType>();
     const auto& hidden_size = input_shape[input_shape.size() - 1];
     OPENVINO_ASSERT(hidden_size.is_static(), impl_param.desc->id, " hidden size dimension (shape[1]) must be static");
-    if (desc->use_row_lut) {
+    if (desc->moe_type == moe_scatter_reduction::expert_type::GEMM3_SWIGLU) {
         const auto& weights_shape = impl_param.input_layouts[1].get<ShapeType>();
         return {layout{ShapeType{weights_shape[0], hidden_size}, impl_param.input_layouts[0].data_type, impl_param.input_layouts[0].format}};
     }

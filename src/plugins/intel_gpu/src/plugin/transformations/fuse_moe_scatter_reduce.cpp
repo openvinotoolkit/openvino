@@ -27,50 +27,38 @@ using namespace ov::op;
 
 FuseMoEScatterReduce::FuseMoEScatterReduce() {
     auto row_lut_m = any_input(rank_equals(1) && type_matches_any({ov::element::i32, ov::element::i64}));
-    auto data_m = any_input(rank_equals(2) && has_static_dim(1));
+    auto data_m = any_input(has_static_dim(1) && shape_matches("[?, H]"));
     auto rows_m = wrap_type<v7::Gather, v8::Gather>({data_m, row_lut_m, 0}, consumers_count(1), {{"batch_dims", 0}});
 
-    auto weights_m = any_input(rank_equals(2) && has_static_dim(1));
+    auto weights_m = any_input(has_static_dim(1) && shape_matches("[?, K]"));
     auto flat_weights_m = wrap_type<v1::Reshape>({weights_m, any_input()}, rank_equals(1) && consumers_count(1));
-    auto col_weights_m = wrap_type<v0::Unsqueeze>({flat_weights_m, any_input()}, shape_matches("?, 1") && consumers_count(1));
-    auto weighted_m = wrap_type<v1::Multiply>({rows_m, col_weights_m}, consumers_count(1));
-    auto split_m = wrap_type<v1::Reshape>({weighted_m, any_input()}, rank_equals(3) && consumers_count(1));
-    auto reduce_m = wrap_type<v1::ReduceSum>({split_m, wrap_type<v0::Constant>()}, {{"keep_dims", false}});
+    auto col_weights_m = wrap_type<v0::Unsqueeze>({flat_weights_m, any_input()}, shape_matches("[?, 1]") && consumers_count(1));
+    // MoEScatterReduce takes a weight per row, while for K = 1 the Multiply can also broadcast one weight to all the rows
+    auto weight_per_row = [](PatternSymbolMap& symbols, const Output<Node>& output) {
+        if (symbols.at("K") != PatternSymbolValue(int64_t{1})) {
+            return true;
+        }
+        const auto& rows = output.get_node()->get_input_partial_shape(0)[0];
+        const auto& weights = output.get_node()->get_input_partial_shape(1)[0];
+        return (rows.is_static() && rows == weights) || ov::symbol::are_equal(rows.get_symbol(), weights.get_symbol());
+    };
+    auto weighted_m = wrap_type<v1::Multiply>({rows_m, col_weights_m}, consumers_count(1) && weight_per_row);
+    auto split_m = wrap_type<v1::Reshape>({weighted_m, any_input()}, shape_matches("[?, K, H]") && consumers_count(1));
+    auto reduces_axis_1 = [](const Output<Node>& output) {
+        const auto reduce = ov::as_type_ptr<v1::ReduceSum>(output.get_node_shared_ptr());
+        return reduce->reduction_axes_constant() && reduce->get_reduction_axes() == ov::AxisSet{1};
+    };
+    auto reduce_m = wrap_type<v1::ReduceSum>({split_m, wrap_type<v0::Constant>()}, reduces_axis_1, {{"keep_dims", false}});
 
     ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& m) {
-        const auto reduce = ov::as_type_ptr<v1::ReduceSum>(m.get_match_root());
-        if (!reduce || transformation_callback(reduce)) {
+        const auto reduce = m.get_match_root();
+        if (transformation_callback(reduce)) {
             return false;
         }
         const auto& pm = m.get_pattern_value_map();
-        const auto data = pm.at(data_m);
-        const auto weights = pm.at(weights_m);
-        const auto row_lut = pm.at(row_lut_m);
-        if (!reduce->reduction_axes_constant() || reduce->get_reduction_axes() != ov::AxisSet{1}) {
-            return false;
-        }
-
-        const auto& weights_shape = weights.get_partial_shape();
-        const auto top_k = weights_shape[1];
-        const auto hidden = data.get_partial_shape()[1];
-        const auto& split_shape = pm.at(split_m).get_partial_shape();
-        if (split_shape[1] != top_k || split_shape[2] != hidden) {
-            return false;
-        }
-        // The Multiply gives the T * K weights to the gathered rows, except for K = 1, where it can broadcast one weight to all the rows
-        const auto& rows = row_lut.get_partial_shape()[0];
-        const bool same_num_rows = (weights_shape[0].is_static() && weights_shape[0] == rows) ||
-                                   ov::symbol::are_equal(weights_shape[0].get_symbol(), rows.get_symbol());
-        if (top_k == 1 && !same_num_rows) {
-            return false;
-        }
-
-        auto combine = std::make_shared<ov::intel_gpu::op::MoEScatterReduce>(data, weights, row_lut);
+        auto combine = std::make_shared<ov::intel_gpu::op::MoEScatterReduce>(pm.at(data_m), pm.at(weights_m), pm.at(row_lut_m));
         combine->set_friendly_name(reduce->get_friendly_name());
-        ov::copy_runtime_info({pm.at(rows_m).get_node_shared_ptr(),
-                               pm.at(weighted_m).get_node_shared_ptr(),
-                               pm.at(split_m).get_node_shared_ptr(),
-                               reduce},
+        ov::copy_runtime_info({pm.at(rows_m).get_node_shared_ptr(), pm.at(weighted_m).get_node_shared_ptr(), pm.at(split_m).get_node_shared_ptr(), reduce},
                               combine);
         ov::replace_node(reduce, combine);
         return true;

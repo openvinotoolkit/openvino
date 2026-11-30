@@ -14,8 +14,7 @@ namespace {
 
 MoeScatterReductionRowLut::Dispatch get_dispatch(const RuntimeParams& params) {
     const auto hidden_size = static_cast<size_t>(params.input_layouts[0].get_partial_shape()[1].get_length());
-    const auto max_wgs = params.get_program().get_engine().get_device_info().max_work_group_size;
-    return MoeScatterReductionRowLut::get_dispatch(max_wgs, hidden_size);
+    return MoeScatterReductionRowLut::get_dispatch(params.get_device_info().max_work_group_size, hidden_size);
 }
 
 class MoeScatterReductionRowLutGenerator : public KernelGenerator {

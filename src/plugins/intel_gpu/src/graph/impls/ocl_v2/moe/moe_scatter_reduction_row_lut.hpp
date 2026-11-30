@@ -19,7 +19,7 @@ struct MoeScatterReductionRowLut : public MoeScatterReductionBase {
     explicit MoeScatterReductionRowLut(shape_types shape_type, ValidateFunc vf = nullptr) : MoeScatterReductionBase(shape_type, std::move(vf)) {}
     std::unique_ptr<primitive_impl> create_impl(const program_node& node, const RuntimeParams& params) const override;
     [[nodiscard]] bool validate_impl(const program_node& node) const override {
-        if (!node.as<moe_scatter_reduction>().get_primitive()->use_row_lut) {
+        if (node.as<moe_scatter_reduction>().get_primitive()->moe_type != moe_scatter_reduction::expert_type::GEMM3_SWIGLU) {
             return false;
         }
         const auto& data_layout = node.get_input_layout(0);
@@ -45,6 +45,7 @@ struct MoeScatterReductionRowLut : public MoeScatterReductionBase {
         bool has_tail;              // the last work-items have blocks past the hidden size
     };
 
+    // Also used by the scatter-reduce stage of moe_3gemm_fused_compressed, which runs the same kernel
     static Dispatch get_dispatch(size_t max_wgs, size_t hidden_size) {
         const size_t vec_size = hidden_size % max_vec_size == 0 ? max_vec_size : 1;
         const size_t blocks = hidden_size / vec_size;
