@@ -1119,12 +1119,16 @@ TEST(GGUFAdaptToGenAI, EmbdLeadingAxisSelfCorrectsUnderBothLayouts) {
 TEST(GGUFAdaptToGenAI, InpOutIdsRowSelectionIsLeftToGenAI) {
     const int64_t hidden = 3;
     auto m = build_minimal_gguf_model(/*vocab=*/8, hidden, /*with_inp_out_ids=*/true);
+    m.row_select->get_rt_info()["gguf.test_row_select"] = true;
     auto row_result = std::make_shared<v0::Result>(m.row_select);
     m.model->add_results({row_result});
     ASSERT_TRUE(AdaptToGenAI().run_on_model(m.model));
     m.model->validate_nodes_and_infer_types();
     for (const auto& parameter : m.model->get_parameters())
         EXPECT_EQ(parameter->output(0).get_names().count("inp_out_ids"), 0);
+    const auto& row_rt_info = row_result->get_input_node_ptr(0)->get_rt_info();
+    EXPECT_EQ(row_rt_info.count("gguf.test_row_select"), 1);
+    EXPECT_EQ(row_rt_info.count("gguf.token_embedding"), 1);
 
     ov::Core core;
     auto req = core.compile_model(m.model, "CPU").create_infer_request();

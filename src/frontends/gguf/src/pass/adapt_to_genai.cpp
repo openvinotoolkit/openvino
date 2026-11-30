@@ -135,7 +135,14 @@ public:
         auto p_unsqueeze = wrap_type<v0::Unsqueeze>({p_gather, any_input()});
 
         ov::matcher_pass_callback callback = [=](ov::pass::pattern::Matcher& m) {
-            const auto data = m.get_pattern_value_map().at(p_data_squeeze).get_node_shared_ptr()->input_value(0);
+            const auto& pm = m.get_pattern_value_map();
+            const auto data = pm.at(p_data_squeeze).get_node_shared_ptr()->input_value(0);
+            const auto producer = data.get_node_shared_ptr();
+            ov::copy_runtime_info({producer,
+                                   pm.at(p_data_squeeze).get_node_shared_ptr(),
+                                   pm.at(p_gather).get_node_shared_ptr(),
+                                   m.get_match_root()},
+                                  producer);
             m.get_match_root()->output(0).replace(data);
             return true;
         };
