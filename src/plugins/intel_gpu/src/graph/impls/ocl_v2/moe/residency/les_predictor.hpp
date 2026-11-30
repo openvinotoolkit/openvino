@@ -171,7 +171,7 @@ public:
         cldnn::network::ptr network;
         LookaheadReadback readback;
 
-        LookaheadRouter::Result execute(const cldnn::memory::ptr& current, const cldnn::event::ptr& ready, size_t count) {
+        LookaheadReadback::Result execute(const cldnn::memory::ptr& current, const cldnn::event::ptr& ready, size_t count) {
             const auto rows = static_cast<int64_t>(current->get_layout().count() / hidden);
             cldnn::layout layout{ov::PartialShape{rows, 1, hidden}, cldnn::data_types::f16, cldnn::format::bfyx};
             network->set_input_data("les_current", network->get_engine().reinterpret_buffer(*current, layout));

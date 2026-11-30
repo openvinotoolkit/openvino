@@ -9,7 +9,9 @@
 #include <vector>
 
 #include "intel_gpu/graph/network.hpp"
+#ifdef ENABLE_ONEDNN_FOR_GPU
 #include "impls/onednn/fully_connected_onednn.hpp"
+#endif
 #include "../moe_router_fused_opt.hpp"
 #include "intel_gpu/primitives/moe_router_fused.hpp"
 #include "ocl/ocl_event.hpp"
@@ -70,6 +72,7 @@ private:
     std::deque<std::pair<cldnn::event::ptr, std::shared_ptr<std::vector<uint32_t>>>> m_pending;
 };
 
+#ifdef ENABLE_ONEDNN_FOR_GPU
 class LookaheadRouter {
 public:
     using Result = LookaheadReadback::Result;
@@ -142,5 +145,6 @@ private:
     cldnn::memory::ptr m_indices;
     LookaheadReadback m_readback;
 };
+#endif
 
 }  // namespace ov::intel_gpu::ocl::moe

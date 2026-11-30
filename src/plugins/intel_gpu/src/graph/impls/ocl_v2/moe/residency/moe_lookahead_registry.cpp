@@ -40,7 +40,13 @@ void LookaheadContext::build_once(cldnn::network& network) {
                 break;
             }
         }
-        m_links = network.get_program()->get_les_router_links();
+        const auto& predictor = network.get_config().get_les_predictor();
+#ifdef ENABLE_ONEDNN_FOR_GPU
+        const auto& device = network.get_engine().get_device_info();
+        if (!predictor && network.get_config().get_use_onednn() && device.supports_immad && device.arch != cldnn::gpu_arch::unknown) {
+            m_links = network.get_program()->get_les_router_links();
+        }
+#endif
         for (const auto& id : network.get_executed_primitive_ids()) {
             auto instance = network.get_primitive(id);
             if (instance->type() == cldnn::moe_3gemm_fused_compressed::type_id()) {
@@ -56,7 +62,6 @@ void LookaheadContext::build_once(cldnn::network& network) {
                            << static_cast<int>(link.chain.status) << " router=" << static_cast<int>(link.status) << " " << link.rejection_reason
                            << std::endl;
         }
-        const auto& predictor = network.get_config().get_les_predictor();
         std::optional<LesPredictorModel> predictor_model;
         if (predictor) {
             // The predictor replaces the next-layer router, so only the plain chain topology is required.
@@ -98,13 +103,23 @@ void LookaheadContext::build_once(cldnn::network& network) {
                 !m_layer_indices.count(link.chain.source_moe) || !m_layer_indices.count(link.chain.target_moe)) {
                 continue;
             }
-            m_source_links.emplace(link.chain.source_moe, index);
             const auto target_index = m_layer_indices.at(link.chain.target_moe);
             auto& descriptor = m_layers[target_index];
+#ifdef ENABLE_ONEDNN_FOR_GPU
             if (!predictor_model) {
-                descriptor.router_fc_inst = network.get_primitive(link.projection).get();
+                const auto* projection = network.get_primitive(link.projection).get();
+                const auto* impl = projection->get_impl();
+                if (!projection->is_dynamic() && (!impl || !impl->is_onednn())) {
+                    GPU_DEBUG_INFO << "LES: skipping proxy for " << link.projection << " (FC does not use oneDNN)" << std::endl;
+                    continue;
+                }
+                descriptor.router_fc_inst = projection;
                 descriptor.weight_mem = network.get_primitive(link.weights)->output_memory_ptr();
+                m_routers.emplace(link.chain.target_moe,
+                                  std::make_unique<LookaheadRouter>(network, link.chain.target_hidden, link.router, link.projection));
             }
+#endif
+            m_source_links.emplace(link.chain.source_moe, index);
             descriptor.num_experts = static_cast<uint32_t>(link.experts);
             const auto shape = network.get_program()->get_node(link.chain.target_hidden).get_output_layout().get_partial_shape();
             if (shape.rank().is_static() && shape.size() > 0 && shape[shape.size() - 1].is_static()) {
@@ -112,10 +127,6 @@ void LookaheadContext::build_once(cldnn::network& network) {
             }
             descriptor.is_supported = true;
             m_moe_to_next_index.emplace(network.get_primitive(link.chain.source_moe).get(), target_index);
-            if (!predictor_model) {
-                m_routers.emplace(link.chain.target_moe,
-                                  std::make_unique<LookaheadRouter>(network, link.chain.target_hidden, link.router, link.projection));
-            }
         }
         if (predictor_model) {
             for (const auto& [id, layer] : m_predictor_layers) {
@@ -147,6 +158,12 @@ const LookaheadLayerDesc* LookaheadContext::get_next_layer(const cldnn::primitiv
         return nullptr;
     }
     const auto& descriptor = m_layers[found->second];
+    if (descriptor.router_fc_inst) {
+        const auto* impl = descriptor.router_fc_inst->get_impl();
+        if (!impl || !impl->is_onednn()) {
+            return nullptr;
+        }
+    }
     return descriptor.is_supported ? &descriptor : nullptr;
 }
 
@@ -216,7 +233,7 @@ void LookaheadContext::predict(const LookaheadLayerDesc& next_layer,
     if (state.consumed && !state.consumed->load(std::memory_order_acquire)) {
         return;
     }
-    auto result = [&] {
+    auto result = [&]() -> LookaheadReadback::Result {
         if (auto* head = predictor_head(target)) {
             auto& stream = m_network.get_stream();
             stream.enqueue_barrier({ready});
@@ -243,8 +260,15 @@ void LookaheadContext::predict(const LookaheadLayerDesc& next_layer,
             }
             return head->execute(hidden, stream.enqueue_marker({}, true), tokens * m_predictor->top_k());
         }
+#ifdef ENABLE_ONEDNN_FOR_GPU
         return m_routers.at(target)->enqueue(hidden, ready);
+#else
+        return {};
+#endif
     }();
+    if (!result.ready) {
+        return;
+    }
     state = {hidden, ready, result.indices, result.weights, result.ready,
              std::make_shared<std::atomic<bool>>(true), false, result.cpu_indices, m_epoch};
 }
