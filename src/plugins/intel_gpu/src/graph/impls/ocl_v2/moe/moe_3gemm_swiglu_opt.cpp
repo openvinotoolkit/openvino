@@ -745,8 +745,13 @@ public:
     memory::ptr _expert_index_buffer;
 #ifdef OV_GPU_WITH_OCL_RT
     moe::LookaheadContext* _les_owner = nullptr;
+    struct LesDecodeMetadata {
+        std::vector<memory::ptr> buffers;
+        event::ptr last_use;
+    };
+    std::array<LesDecodeMetadata, 2> _les_decode_metadata;
+    size_t _next_les_decode_metadata = 0;
 #endif
-    std::vector<memory::ptr> _les_decode_metadata = std::vector<memory::ptr>(3);
 
     // --- OTD helper methods (used when _weight_provider->is_offloaded()) ---
 
@@ -1531,8 +1536,9 @@ public:
     #ifdef OV_GPU_WITH_OCL_RT
         cur_moe->_les_owner = nullptr;
         cur_moe->_lookahead.reset();
+        cur_moe->_les_decode_metadata = {};
+        cur_moe->_next_les_decode_metadata = 0;
     #endif
-        cur_moe->_les_decode_metadata.assign(3, nullptr);
         cur_moe->force_gpu_mask_gen_prefill = force_gpu_mask_gen_prefill;
         cur_moe->prefill_impl = prefill_impl;
         cur_moe->decode_impl = decode_impl;
@@ -1815,16 +1821,15 @@ public:
         const bool split_les = demand_les && (token_num == 1 || multi_token_waves == "1");
         const bool compare = demand_les && moe_otd::les_prediction_compare_enabled();
         std::vector<uint32_t> experts;
-        if (split_les) {
-            stream.finish();
+        if (split_les || compare) {
+            experts.resize(token_num * static_cast<size_t>(max_topk));
+            stream.wait_for_events(events);
+            scratch.topk_id->copy_to(stream, experts.data(), 0, 0, experts.size() * sizeof(uint32_t), true);
         }
         if (predict) {
             enqueue_lookahead_prediction(events, instance, token_num);
         }
         if (split_les || compare) {
-            experts.resize(token_num * static_cast<size_t>(max_topk));
-            stream.enqueue_barrier({stream.enqueue_marker({}, true)});
-            scratch.topk_id->copy_to(stream, experts.data(), 0, 0, experts.size() * sizeof(uint32_t), true);
             if (compare) {
                 _lookahead->record_recall(instance.id(), experts);
             }
@@ -1992,8 +1997,13 @@ public:
                                  instance.id().c_str(), token_num, pair_count, provider->resident_capacity(), wave_count);
                 }
                 const size_t metadata_count = wave_count * 3;
-                if (_les_decode_metadata.size() < metadata_count) {
-                    _les_decode_metadata.resize(metadata_count);
+                auto& metadata_bank = _les_decode_metadata[_next_les_decode_metadata];
+                _next_les_decode_metadata = (_next_les_decode_metadata + 1) % _les_decode_metadata.size();
+                if (auto last_use = std::move(metadata_bank.last_use)) {
+                    last_use->wait();
+                }
+                if (metadata_bank.buffers.size() < metadata_count) {
+                    metadata_bank.buffers.resize(metadata_count);
                 }
                 try {
                     for (size_t wave = 0; wave < wave_count; ++wave) {
@@ -2049,7 +2059,7 @@ public:
                             ready_mask[token * compute_experts + max_topk] = 1;
                     }
                     auto upload = [&](const std::vector<int32_t>& values, size_t index) {
-                        auto& memory = _les_decode_metadata[wave * 3 + index];
+                        auto& memory = metadata_bank.buffers[wave * 3 + index];
                         if (!memory || memory->size() != values.size() * sizeof(int32_t)) {
                             auto layout = cldnn::layout({1, 1, 1, static_cast<int64_t>(values.size())},
                                                         ov::element::i32, cldnn::format::bfyx);
@@ -2088,6 +2098,7 @@ public:
                     provider->cache().unpin_all(ret_event);
                     stream.flush();
                     }
+                    metadata_bank.last_use = ret_event;
                     ret = exec_batched_gemv_reduce(ret_event, instance, scratch, token_num);
                     auto complete = stream.enqueue_marker({ret}, true);
                     stream.flush();
