@@ -4,18 +4,18 @@
 
 #ifdef ENABLE_MP
 
-#include "tp_allreduce_recorder.hpp"
-#include "tp_common.hpp"
+#    include "tp_allreduce_recorder.hpp"
 
-#include <algorithm>
-#include <chrono>
-#include <limits>
-#include <mutex>
-#include <sstream>
-#include <string>
+#    include <algorithm>
+#    include <chrono>
+#    include <limits>
+#    include <mutex>
+#    include <sstream>
+#    include <string>
 
-#include "openvino/core/except.hpp"
-#include "intel_gpu/runtime/itt.hpp"
+#    include "intel_gpu/runtime/itt.hpp"
+#    include "openvino/core/except.hpp"
+#    include "tp_common.hpp"
 
 namespace ov::intel_gpu::ocl {
 
@@ -51,20 +51,13 @@ std::size_t collective_payload_bytes(std::size_t n, ov::element::Type dtype) {
                     "[GPU][TP][L0] AllReduce supports f16/bf16/f32 only, got ",
                     dtype);
     OPENVINO_ASSERT(n > 0, "[GPU][TP][L0] zero-sized AllReduce is not supported");
-    OPENVINO_ASSERT(n <= std::numeric_limits<uint32_t>::max(),
-                    "[GPU][TP][L0] AllReduce element count exceeds Level Zero launch range: ",
-                    n);
+    OPENVINO_ASSERT(n <= std::numeric_limits<uint32_t>::max(), "[GPU][TP][L0] AllReduce element count exceeds Level Zero launch range: ", n);
     return checked_multiply(n, dtype.size(), "collective payload");
 }
 
 // Launches the model's reduction kernel (ocl_v2/tp_allreduce.cl):
 // dst = src0 + src1 over `count` elements, 8 elements per work item.
-void append_reduce(ze_command_list_handle_t list,
-                   ze_kernel_handle_t kernel,
-                   void* dst,
-                   void* src0,
-                   void* src1,
-                   std::size_t count) {
+void append_reduce(ze_command_list_handle_t list, ze_kernel_handle_t kernel, void* dst, void* src0, void* src1, std::size_t count) {
     constexpr std::size_t elems_per_item = 8;
     constexpr uint32_t group_size = 256;
     const uint64_t n = count;
@@ -128,11 +121,7 @@ std::string csv_quoted(const std::string& field) {
 }
 
 // Device statistics of a finished splice whose event still holds its timestamps.
-void sample_device_time(cldnn::ze::mp::GroupState& group,
-                        const cldnn::ze::mp::Splice& splice,
-                        uint32_t rank,
-                        uint64_t collective_id,
-                        const std::string& name) {
+void sample_device_time(cldnn::ze::mp::GroupState& group, const cldnn::ze::mp::Splice& splice, uint32_t rank, uint64_t collective_id, const std::string& name) {
     ze_kernel_timestamp_result_t kt{};
     if (ze_api()->zeEventQueryKernelTimestamp(splice.done, &kt) != ZE_RESULT_SUCCESS) {
         return;
@@ -174,8 +163,8 @@ void sample_device_time(cldnn::ze::mp::GroupState& group,
     st.dev_call_max.keep_max(splice.call);
     if (group.profiling_csv()) {
         std::ostringstream row;
-        row << "device," << rank << "," << collective_id << "," << csv_quoted(name) << "," << splice.call << ",,"
-            << splice.bytes << ",,,," << static_cast<double>(ns) / 1.0e3 << "," << gap_us;
+        row << "device," << rank << "," << collective_id << "," << csv_quoted(name) << "," << splice.call << ",," << splice.bytes << ",,,,"
+            << static_cast<double>(ns) / 1.0e3 << "," << gap_us;
         group.write_csv_row(row.str());
     }
 }
@@ -209,8 +198,7 @@ std::size_t TPAllReduceRecorder::chunk_stride(std::size_t payload_bytes, bool ha
 }
 
 std::size_t TPAllReduceRecorder::half_bytes(std::size_t payload_bytes, bool halving) const {
-    return m_world_size > 2 ? checked_multiply(chunk_stride(payload_bytes, halving), m_world_size, "ring staging")
-                            : pair_stride(payload_bytes);
+    return m_world_size > 2 ? checked_multiply(chunk_stride(payload_bytes, halving), m_world_size, "ring staging") : pair_stride(payload_bytes);
 }
 
 void TPAllReduceRecorder::ring_chunk(std::size_t n, uint32_t chunk, std::size_t& offset, std::size_t& count) const {
@@ -233,11 +221,7 @@ void* TPAllReduceRecorder::ring_slot(const Signature& sig, const Piece& piece, u
     return byte_offset(sig.staging[piece.parity][rank], chunk * chunk_stride(piece.n * sig.dtype.size(), false));
 }
 
-void TPAllReduceRecorder::halving_range(std::size_t n,
-                                        uint32_t rank,
-                                        uint32_t level,
-                                        std::size_t& lo,
-                                        std::size_t& hi) const {
+void TPAllReduceRecorder::halving_range(std::size_t n, uint32_t rank, uint32_t level, std::size_t& lo, std::size_t& hi) const {
     lo = 0;
     hi = n;
     for (uint32_t j = 0; j < level; ++j) {
@@ -250,10 +234,7 @@ void TPAllReduceRecorder::halving_range(std::size_t n,
     }
 }
 
-void* TPAllReduceRecorder::halving_stage(const Signature& sig,
-                                         const Piece& piece,
-                                         uint32_t rank,
-                                         uint32_t region) const {
+void* TPAllReduceRecorder::halving_stage(const Signature& sig, const Piece& piece, uint32_t rank, uint32_t region) const {
     // Regions [0, levels) take the scatter steps, [levels, 2 * levels) the
     // gather steps: a partner may deliver the next step while this rank still
     // reads the last.
@@ -374,13 +355,7 @@ void TPAllReduceRecorder::record_pair(ze_command_list_handle_t list, const Signa
 
     // Push our input into the peer's staging, never into the peer's own buffer,
     // which is what lets each rank record on its own. ev_recv[r] tells the peer.
-    OV_ZE_EXPECT(ze_api()->zeCommandListAppendMemoryCopy(list,
-                                                         staging[peer],
-                                                         piece.in,
-                                                         bytes,
-                                                         ev_recv[r],
-                                                         0,
-                                                         nullptr));
+    OV_ZE_EXPECT(ze_api()->zeCommandListAppendMemoryCopy(list, staging[peer], piece.in, bytes, ev_recv[r], 0, nullptr));
     OV_ZE_EXPECT(ze_api()->zeCommandListAppendWaitOnEvents(list, 1, &ev_recv[peer]));
     // This rank is the only waiter; the wait already orders what follows, so
     // the reset needs no barrier.
@@ -421,24 +396,14 @@ void TPAllReduceRecorder::record_ring(ze_command_list_handle_t list, const Signa
             OV_ZE_EXPECT(ze_api()->zeCommandListAppendSignalEvent(list, ev(s, r)));
         } else {
             void* send_src = (s == 0) ? byte_at(piece.in, send_off) : byte_at(piece.out, send_off);
-            OV_ZE_EXPECT(ze_api()->zeCommandListAppendMemoryCopy(list,
-                                                                 ring_slot(sig, piece, next, send_chunk),
-                                                                 send_src,
-                                                                 send_cnt * elem,
-                                                                 ev(s, r),
-                                                                 0,
-                                                                 nullptr));
+            OV_ZE_EXPECT(
+                ze_api()->zeCommandListAppendMemoryCopy(list, ring_slot(sig, piece, next, send_chunk), send_src, send_cnt * elem, ev(s, r), 0, nullptr));
         }
         OV_ZE_EXPECT(ze_api()->zeCommandListAppendWaitOnEvents(list, 1, &ev(s, prev)));
         if (recv_cnt == 0) {
             continue;
         }
-        append_reduce(list,
-                      sig.kernel,
-                      byte_at(piece.out, recv_off),
-                      byte_at(piece.in, recv_off),
-                      ring_slot(sig, piece, r, recv_chunk),
-                      recv_cnt);
+        append_reduce(list, sig.kernel, byte_at(piece.out, recv_off), byte_at(piece.in, recv_off), ring_slot(sig, piece, r, recv_chunk), recv_cnt);
         // The next send reads what this kernel wrote.
         barrier(list);
     }
@@ -463,13 +428,8 @@ void TPAllReduceRecorder::record_ring(ze_command_list_handle_t list, const Signa
             OV_ZE_EXPECT(ze_api()->zeCommandListAppendSignalEvent(list, ev(step, r)));
         } else {
             void* send_src = (s == 0) ? byte_at(piece.out, send_off) : ring_slot(sig, piece, r, send_chunk);
-            OV_ZE_EXPECT(ze_api()->zeCommandListAppendMemoryCopy(list,
-                                                                 ring_slot(sig, piece, next, send_chunk),
-                                                                 send_src,
-                                                                 send_cnt * elem,
-                                                                 ev(step, r),
-                                                                 0,
-                                                                 nullptr));
+            OV_ZE_EXPECT(
+                ze_api()->zeCommandListAppendMemoryCopy(list, ring_slot(sig, piece, next, send_chunk), send_src, send_cnt * elem, ev(step, r), 0, nullptr));
         }
         OV_ZE_EXPECT(ze_api()->zeCommandListAppendWaitOnEvents(list, 1, &ev(step, prev)));
         if (recv_cnt > 0) {
@@ -538,12 +498,7 @@ void TPAllReduceRecorder::record_halving(ze_command_list_handle_t list, const Si
         }
         OV_ZE_EXPECT(ze_api()->zeCommandListAppendWaitOnEvents(list, 1, &ev(j, partner)));
         if (keep_hi > keep_lo) {
-            append_reduce(list,
-                          sig.kernel,
-                          byte_at(piece.out, keep_lo),
-                          byte_at(mine, keep_lo),
-                          halving_stage(sig, piece, r, j),
-                          keep_hi - keep_lo);
+            append_reduce(list, sig.kernel, byte_at(piece.out, keep_lo), byte_at(mine, keep_lo), halving_stage(sig, piece, r, j), keep_hi - keep_lo);
         }
         barrier(list);
     }
@@ -628,7 +583,7 @@ void TPAllReduceRecorder::run(const cldnn::ze::mp::Channel& channel,
         static std::once_flag warned;
         std::call_once(warned, [] {
             GPU_MP_WARN_ALWAYS << "[GPU][TP] skip_collective is set: AllReduce is a no-op, outputs are invalid. "
-                              "Timing-only mode.";
+                                  "Timing-only mode.";
         });
         return;
     }
@@ -657,13 +612,7 @@ void TPAllReduceRecorder::run(const cldnn::ze::mp::Channel& channel,
     const auto t0 = stamp();
     {
         OV_ITT_SCOPED_TASK_BASE(ov::intel_gpu::itt::domains::mp_collective, "tp_allreduce_rendezvous");
-        group.begin_allreduce(rank,
-                              collective_id,
-                              n,
-                              dtype,
-                              half_bytes(plan.chunk_elems * dtype.size(), plan.halving),
-                              plan.count,
-                              m_call);
+        group.begin_allreduce(rank, collective_id, n, dtype, half_bytes(plan.chunk_elems * dtype.size(), plan.halving), plan.count, m_call);
     }
     const auto t1 = stamp();
     const uint32_t parity = m_call.parity;
@@ -756,8 +705,7 @@ void TPAllReduceRecorder::run(const cldnn::ze::mp::Channel& channel,
         }
         if (measure_dev) {
             // The pair exchange sends one payload; ring and halving 2*(N-1)/N of it.
-            splice.bytes = m_world_size > 2 ? std::size_t{2} * (m_world_size - 1) * payload_bytes / m_world_size
-                                            : payload_bytes;
+            splice.bytes = m_world_size > 2 ? std::size_t{2} * (m_world_size - 1) * payload_bytes / m_world_size : payload_bytes;
             splice.call = call;
         }
         te1 = stamp();
@@ -765,8 +713,7 @@ void TPAllReduceRecorder::run(const cldnn::ze::mp::Channel& channel,
         // Every rank submits before it syncs: a rank's list blocks on events
         // its neighbours only signal once they run.
         record_if_stale();
-        const std::string what = "allreduce: queue rank " + std::to_string(rank) + " (n=" + std::to_string(n) +
-                                 (m_world_size > 2 ? ", ring" : "") + ")";
+        const std::string what = "allreduce: queue rank " + std::to_string(rank) + " (n=" + std::to_string(n) + (m_world_size > 2 ? ", ring" : "") + ")";
         OV_ITT_SCOPED_TASK_BASE(ov::intel_gpu::itt::domains::mp_collective, "tp_allreduce_execute_sync");
         group.execute_and_wait(rank, m_rec.list(parity), what.c_str());
         te1 = stamp();
@@ -791,11 +738,9 @@ void TPAllReduceRecorder::run(const cldnn::ze::mp::Channel& channel,
         if (group.profiling_csv()) {
             const char* schedule = m_world_size == 2 ? "pair" : plan.halving ? "halving" : "ring";
             std::ostringstream row;
-            row << "host," << rank << "," << collective_id << "," << csv_quoted(name) << "," << call << ","
-                << schedule << "," << payload_bytes
-                << "," << static_cast<double>(group.last_late_ns(rank)) / 1.0e3 << ","
-                << static_cast<double>(elapsed_ns(t0, t1)) / 1.0e3 << "," << static_cast<double>(elapsed_ns(t1, t2)) / 1.0e3
-                << ",,";
+            row << "host," << rank << "," << collective_id << "," << csv_quoted(name) << "," << call << "," << schedule << "," << payload_bytes << ","
+                << static_cast<double>(group.last_late_ns(rank)) / 1.0e3 << "," << static_cast<double>(elapsed_ns(t0, t1)) / 1.0e3 << ","
+                << static_cast<double>(elapsed_ns(t1, t2)) / 1.0e3 << ",,";
             group.write_csv_row(row.str());
         }
     }

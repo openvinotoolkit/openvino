@@ -33,12 +33,13 @@ TEST(type_prop, tp_all_reduce_keeps_shape_and_type) {
 }
 
 TEST(type_prop, tp_all_reduce_dynamic_rank_and_type) {
-    const auto op = std::make_shared<TPAllReduce>(std::make_shared<Parameter>(element::dynamic, PartialShape::dynamic()),
-                                                  0,
-                                                  2,
-                                                  0,
-                                                  0,
-                                                  ReduceOp::SUM);
+    const auto op =
+        std::make_shared<TPAllReduce>(std::make_shared<Parameter>(element::dynamic, PartialShape::dynamic()),
+                                      0,
+                                      2,
+                                      0,
+                                      0,
+                                      ReduceOp::SUM);
     EXPECT_EQ(op->get_output_element_type(0), element::dynamic);
     EXPECT_EQ(op->get_output_partial_shape(0), PartialShape::dynamic());
 }
@@ -63,7 +64,7 @@ TEST(type_prop, tp_all_reduce_is_a_tp_collective) {
 
 TEST(type_prop, tp_all_reduce_rejects_rank_outside_group) {
     const auto input = std::make_shared<Parameter>(element::f16, PartialShape{2});
-    EXPECT_THROW(std::make_shared<TPAllReduce>(input, 2, 2, 0, 0, ReduceOp::SUM), NodeValidationFailure);
+    EXPECT_THROW(std::ignore = std::make_shared<TPAllReduce>(input, 2, 2, 0, 0, ReduceOp::SUM), NodeValidationFailure);
 }
 
 }  // namespace ov::test
