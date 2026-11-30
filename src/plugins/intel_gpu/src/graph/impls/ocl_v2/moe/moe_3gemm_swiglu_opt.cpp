@@ -1825,6 +1825,11 @@ public:
         const auto* multi_token_waves_env = std::getenv("MOE_LES_MULTITOKEN_WAVES");
         const std::string_view multi_token_waves = multi_token_waves_env ? multi_token_waves_env : "1";
         const bool split_les = demand_les && (token_num == 1 || multi_token_waves == "1");
+        if (split_les) {
+            OPENVINO_ASSERT(mlp_gate_up_masked->kernel != nullptr,
+                            "Split LES execution is missing the masked gate/up kernel. The cached model may have been compiled with ",
+                            "GPU_MOE_LOOKAHEAD_PREFETCH=false.");
+        }
         const bool compare = demand_les && moe_otd::les_prediction_compare_enabled();
         std::vector<uint32_t> experts;
         if (split_les || compare) {
