@@ -163,3 +163,10 @@ TEST(ONNXFeConvertException, exception_if_multi_head_attention_packed_qkv_rank3)
                     ov::AssertFailure,
                     testing::HasSubstr("Packed QKV format requires 'query' of rank 5"));
 }
+
+TEST(ONNXFeConvertException, exception_if_multi_head_attention_present_with_cross_attention) {
+    OV_EXPECT_THROW(convert_model("com.microsoft/multi_head_attention_24_bad_present_with_cross_attn.onnx"),
+                    ov::AssertFailure,
+                    testing::HasSubstr("'present_key'/'present_value' outputs are not supported with packed "
+                                       "QKV/KV or cross-attention input formats"));
+}

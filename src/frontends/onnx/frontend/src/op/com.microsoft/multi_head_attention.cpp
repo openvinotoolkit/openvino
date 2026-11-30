@@ -324,6 +324,17 @@ ov::OutputVector multi_head_attention(const ov::frontend::onnx::Node& node) {
     auto Q = qkv[0], K = qkv[1], V = qkv[2];
     bool is_regular_QKV = qkv_format == detail::QkvFormat::REGULAR;
 
+    size_t num_outputs = node.get_outputs_size();
+    const auto& output_names = node.get_output_names();
+    bool wants_present_key = num_outputs > 1 && !output_names[1].get().empty();
+    bool wants_present_value = num_outputs > 2 && !output_names[2].get().empty();
+    // ORT (CUDA) rejects present_key/present_value outputs for packed QKV/KV and cross-attention formats
+    // outright, even without a past_key/past_value input -- those formats never own a KV cache.
+    CHECK_VALID_NODE(node,
+                     !(wants_present_key || wants_present_value) || is_regular_QKV,
+                     "'present_key'/'present_value' outputs are not supported with packed QKV/KV or "
+                     "cross-attention input formats");
+
     // Optional inputs
     bool has_bias = common::is_input_valid(node, 3);
     bool has_key_padding_mask = common::is_input_valid(node, 4);
@@ -453,8 +464,6 @@ ov::OutputVector multi_head_attention(const ov::frontend::onnx::Node& node) {
     ov::Output<ov::Node> Y;
     ov::Output<ov::Node> qk_debug_output;
 
-    size_t num_outputs = node.get_outputs_size();
-    const auto& output_names = node.get_output_names();
     bool needs_qk_output = output_names.size() > 3 && !output_names[3].get().empty();
 
     if (needs_qk_output) {
@@ -488,18 +497,10 @@ ov::OutputVector multi_head_attention(const ov::frontend::onnx::Node& node) {
     ov::OutputVector results{Y};
 
     if (num_outputs > 1) {
-        if (!output_names[1].get().empty()) {
-            results.push_back(present_key);
-        } else {
-            results.push_back(std::make_shared<NullNode>()->output(0));
-        }
+        results.push_back(wants_present_key ? present_key : std::make_shared<NullNode>()->output(0));
     }
     if (num_outputs > 2) {
-        if (!output_names[2].get().empty()) {
-            results.push_back(present_value);
-        } else {
-            results.push_back(std::make_shared<NullNode>()->output(0));
-        }
+        results.push_back(wants_present_value ? present_value : std::make_shared<NullNode>()->output(0));
     }
     if (num_outputs > 3) {
         if (qk_debug_output.get_node() && !output_names[3].get().empty()) {
