@@ -34,7 +34,7 @@ jobs:
           submodules: 'recursive'
 
       - name: Install OpenCL
-        uses: awalsh128/cache-apt-pkgs-action@acb598e5ddbc6f68a970c5da0688d2f3a9f04d05 # v1.6.0
+        uses: awalsh128/cache-apt-pkgs-action@009d70260b0f2e115cfa77447f8bd04c8e797064 # v2.0.0
         if: runner.os == 'Linux'
         with:
           packages: ocl-icd-opencl-dev opencl-headers
