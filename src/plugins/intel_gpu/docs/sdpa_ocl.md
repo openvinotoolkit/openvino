@@ -235,7 +235,6 @@ and sliding-window bounds, the `S_max_slm` / `S_sum_slm` exchange) and changes w
 | S*V | DPAS(P, V), V gathered per value | DPAS(V, P): V rows read as dwords and interleaved per key pair, the output tile is lane = query |
 | V latency | loads in the S*V loop | the first `HPG_PA_V_LEAD` key blocks of V (6; 3 with 32 value columns per S*V subgroup; 1 at head 512, see "xe_hpg follow-ups") are loaded before the wait of the P barrier and the loop keeps that lead: IGC 2.41 sinks loads that nothing pins toward their use, which left the V latency exposed |
 | Mask | per element | skipped for a subgroup tile wholly below the diagonal and inside the window; with a window, causal and window are one unsigned compare (`0 <= query - key < window`): the two signed compares spilled 2.5 KB on IGC 2.41 |
-| Workgroup order | heaviest, lightest, second heaviest, ... query block by the keys it visits, causal and from its first query's window start (`pair_query_blocks`, `prepare_internal_buffers()`; every `sdpa_ocl` PREFILL since 2026-11-29, "Paged-attention PREFILL: workgroup order") | the same |
 | Softmax rounding | the default rounding (`MICRO_MATH=0`, which gives `sdpa_micro`'s only with Xe2's table tiles) | the same |
 
 Rows past the subsequence are clamped to its last key or query, so no read leaves it, and their scores are masked to
@@ -712,17 +711,45 @@ runs, the "before" from the run of the same day); at 1K / 2K, which MIXED domina
 
 ### Paged-attention PREFILL: workgroup order
 
-Under the causal mask a query block's work grows with its position (block k visits about k + 1 key tiles), and the
-workgroups start roughly in index order (query blocks innermost, then heads), so the heaviest blocks start last and the
-device idles on that tail. With `pair_query_blocks` (`update_rt_params()`) the host rewrites the `(block start,
-subsequence)` pairs of the mapping buffer (`prepare_internal_buffers()`) as heaviest, lightest, second heaviest, ..., the
-keys counted causally from the window start of the block's first query (image groups are not counted). Each workgroup reads
-its own pair, so no result changes. It is on for every `sdpa_ocl` PREFILL; MIXED keeps the subsequence order. Only the
-B70 (Xe2) was measured (below): the xe_hpg PA PREFILL kernel had it first ("xe_hpg PA PREFILL kernel", no separate
-measurement recorded), and xe3 and the generic xe_hpg kernel run it unmeasured.
+The PA PREFILL workgroups read their `(block start, subsequence)` pairs from the mapping buffer that
+`prepare_internal_buffers()` fills in subsequence and block order, and they start roughly in index order (query blocks
+innermost, then heads). Under the causal mask a query block's work grows with its position (block k visits about k + 1
+key tiles), so the heaviest blocks start last. A host reorder of that buffer, `pair_query_blocks`, aimed at that tail:
+heaviest, lightest, second heaviest, ..., the keys counted causally from the window start of the block's first query.
+It came with the xe_hpg PA PREFILL kernel (`ddef3a2d8a`, 2026-10-29), was turned on for every `sdpa_ocl` PREFILL on
+2026-11-29, and was removed on 2026-11-30. Each workgroup reads its own pair, so the order never changed a result.
 
-B70, `sdpa_ocl_prefill` device time with / without the order (cliloader, sum over the layers of 4 prefills per run, the
-median of 2 rounds; the rounds agree within 0.4%), unchunked prompts:
+Reasons for the removal:
+- It no longer moved the first token measurably.
+- On the A770 it cost 12% on gemma-4's head-512 global layers at 32K.
+- With it on, gemma-4-26b-a4b-it's 128K first token on the B70 got slower (not quantified here).
+
+A770 (xe_hpg PA PREFILL kernel), measurement setup:
+- Driver 32.0.101.9175, at `90ec6eeec2`.
+- One build with a temporary `std::getenv` switch, so the arms differ in one environment variable.
+- Unchunked prompts, 2 rounds with the arms in alternating order.
+- `sdpa_ocl_prefill` device time from cliloader, per kernel variant, 2 prefills per run. Global and window layers are told
+  apart by their growth from 16K to 32K.
+
+`sdpa_ocl_prefill` device time with / without the order (range over the rounds):
+
+| with / without | 1K | 4K | 16K | 32K |
+|---|---|---|---|---|
+| gemma-4-e2b (8 / 1 heads), `d_max` 512 global layers | 0.98-1.00 | 0.98-0.99 | 1.02-1.03 | 1.12-1.13 |
+| gemma-3-4b (8 / 4), `d_max` 256 global layers | 0.96-0.97 | 1.00 | 1.02 | 0.99 |
+| llama-3.2-1b (`d_max` 64), qwen3-8b (128), gpt-oss-20b full layers (64) | 0.98-1.00 | 1.00 | 1.00-1.01 | 1.01 |
+| window layers: gemma-4-e2b 512-key, gemma-3-4b 1024-key, gpt-oss-20b 128-key | 0.97-1.01 | 0.98-1.00 | 0.96-1.00 | 0.95-0.98 |
+
+- gpt-oss-20b was not run at 32K.
+- PA PREFILL device time over the whole model, with / without: gemma-4-e2b at 32K 9076 / 8148 ms. Every other cell is
+  between 0.975 and 1.014.
+- First token (llm_bench `-n 3`, median of the rounds), without / with: between 0.989 and 1.015 in every cell measured.
+  gemma-4-e2b at 32K was not measured.
+- Not established: why the order loses at long prompts, or why the window layers gained. One guess is that workgroups
+  running at the same time sit at different points of the key loop and share less K/V in L3.
+
+B70 measurements from before the removal. `sdpa_ocl_prefill` device time with / without the order (cliloader, sum over
+the layers of 4 prefills per run, the median of 2 rounds; the rounds agree within 0.4%), unchunked prompts:
 
 | with / without | 1K | 2K | 4K | 8K | 32K |
 |---|---|---|---|---|---|
@@ -737,8 +764,8 @@ gemma-3-4b's image prompts (p0, 1K; token_type_ids) stay at 1.000. The gain is l
 rows lose: llama-3.2-1b at 32K (+0.2%) and gemma-3-4b's window layers at 4K (+0.7%), both rounds alike; not investigated
 (a guess: the K/V reuse between neighbouring blocks that the alternating order breaks). The first token (llm_bench
 median) moved within 1% (llama-3.2-1b 1K 18.51 to 18.35 ms, 32K 1592 to 1594 ms; qwen3-8b 32K 7492 to 7485 ms). With
-GenAI's default scheduler (256-token chunks) PREFILL is the first chunk only, two query blocks, so the order matters for
-prompts that are not chunked.
+GenAI's default scheduler (256-token chunks) PREFILL is the first chunk only, two query blocks, so the order mattered only
+for prompts that are not chunked.
 
 ### Paged-attention PREFILL: the `d_max` 512 long-prompt knee
 
@@ -4655,6 +4682,16 @@ used a temporary `std::getenv` switch in the same build, removed afterwards):
   (34; 1024-key window, token_type_ids). The mapping buffer differs in every layer; two runs without the order are
   bit-identical (control). The llm_bench output MD5 is equal in every row of the timing table.
 
+### Heaviest-first query-block order removed (2026-11-30)
+
+`pair_query_blocks` is gone: `PagedAttentionRuntimeParams::pair_query_blocks`, its gate in `update_rt_params()` and the
+reorder in `prepare_internal_buffers()`. Every PA PREFILL now dispatches its query blocks in subsequence and block order,
+as MIXED always did. The reasons and the A770 measurements are in "Paged-attention PREFILL: workgroup order". Host only:
+no kernel text changes, and no test referenced the order.
+
+On the A770, the llm_bench output MD5 of the A/B was equal with and without the order in all 73 paired runs: 5 models,
+1K-32K, 2 rounds.
+
 ## Known issues
 
 Found in the 2026-09 review of these files and deliberately left out of the refactor, because each
@@ -5049,11 +5086,6 @@ A writer change needs a byte comparison of the dumped caches ("The u4 token-majo
 ### Performance opportunities
 
 Each needs its own measured change.
-
-- PA PREFILL workgroup order (2026-11-29, "Paged-attention PREFILL: workgroup order"): the heaviest-first order loses
-  0.7% on gemma-3-4b's 1024-key window layers at 4K and 0.2% on llama-3.2-1b at 32K (B70). An order that keeps
-  neighbouring blocks together within a wave, or one that weighs window layers differently, was not tried. On xe3 and
-  with the generic xe_hpg kernel the order is on and unmeasured.
 
 - Plain SDPA at a head whose 2-byte row is not a multiple of 16 B (head % 8 == 4: 36, 44, ..., 100): the K / V rows fail
   the 2D block rules, so `sdpa_ocl` reads them element by element (`k_tile_gather()` / `v_tile_gather()`, 2 B per lane
