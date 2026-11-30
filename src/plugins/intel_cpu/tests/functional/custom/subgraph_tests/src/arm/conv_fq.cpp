@@ -14,6 +14,7 @@
 #include "openvino/op/convolution.hpp"
 #include "openvino/op/fake_quantize.hpp"
 #include "openvino/op/matmul.hpp"
+#include "openvino/op/max_pool.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/swish.hpp"
@@ -279,6 +280,99 @@ INSTANTIATE_TEST_SUITE_P(smoke_ConvAndFQZeroPointRounding_CPU,
                                             ::testing::Values(ConvType::Regular),
                                             ::testing::Values(utils::DEVICE_CPU)),
                          ConvAndFQZeroPointRounding::getTestCaseName);
+
+// conv1 has a signed (i8) input -> its unsigned output FQ is forced to i8, so conv2 gets an i8 zero point
+// i8 zero point is not fusable on ARM, so conv2 must fall back to fp16 instead of i8 with an unfused Subtract
+class ConvAndFQChainedI8ZeroPoint : public ConvAndFQ {
+protected:
+    void SetUp() override {
+        const auto& [inputShape, inputPrecision, quantizationParams, withBias, withSwish, convType, targetName] =
+            GetParam();
+        abs_threshold = quantizationParams.absoluteThreshold;
+        targetDevice = targetName;
+        std::tie(inFmts, outFmts, priority, selectedType) = CPUSpecificParams{{}, {}, {}, CPUTestsBase::any_type};
+        init_input_shapes({inputShape});
+        ov::ParameterVector input_params{std::make_shared<op::v0::Parameter>(inputPrecision, inputDynamicShapes[0])};
+
+        auto convBlock = [](const std::shared_ptr<Node>& input,
+                            size_t inChannels,
+                            float low,
+                            float high,
+                            const std::string& name) -> std::shared_ptr<Node> {
+            const auto weights = utils::make_constant(element::i8, ov::Shape{4, inChannels, 2, 2});
+            const auto scales = op::v0::Constant::create(element::f32, {4, 1, 1, 1}, {0.02F, 0.025F, 0.03F, 0.035F});
+            const auto convert = std::make_shared<op::v0::Convert>(weights, element::f32);
+            const auto multiply = std::make_shared<op::v1::Multiply>(convert, scales);
+            const auto conv = std::make_shared<op::v1::Convolution>(input,
+                                                                    multiply,
+                                                                    Strides{1, 1},
+                                                                    CoordinateDiff{0, 0},
+                                                                    CoordinateDiff{0, 0},
+                                                                    Strides{1, 1},
+                                                                    op::PadType::EXPLICIT);
+            conv->set_friendly_name(name);
+            const auto bias =
+                std::make_shared<op::v0::Convert>(utils::make_constant(element::f16, ov::Shape{1, 4, 1, 1}),
+                                                  element::f32);
+            const auto add = std::make_shared<op::v1::Add>(conv, bias);
+            auto fq_after =
+                ov::test::utils::make_fake_quantize(add, element::f32, 256, {}, {low}, {high}, {low}, {high});
+
+            return fq_after;
+        };
+
+        const auto& inputIntervals = quantizationParams.inputIntervals;
+        const auto& outputIntervals = quantizationParams.outputIntervals;
+        const auto fq_before = utils::make_fake_quantize(input_params[0],
+                                                         inputPrecision,
+                                                         256,
+                                                         quantizationParams.fqConstShapes,
+                                                         inputIntervals[0],
+                                                         inputIntervals[1],
+                                                         inputIntervals[2],
+                                                         inputIntervals[3]);
+        const auto conv1_fq = convBlock(fq_before, 3, outputIntervals[0][0], outputIntervals[1][0], "conv1");
+        const auto conv2_fq = convBlock(conv1_fq, 4, outputIntervals[0][0], outputIntervals[1][0], "conv2");
+        const auto pool =
+            std::make_shared<op::v1::MaxPool>(conv2_fq, Strides{1, 1}, Shape{0, 0}, Shape{0, 0}, Shape{2, 2});
+        function = create_ov_model(inputPrecision, input_params, pool, "ConvChainFQ");
+    }
+};
+
+TEST_P(ConvAndFQChainedI8ZeroPoint, CompareWithRefs) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED();
+    run();
+    const auto convolutions = GetNodesWithTypes(compiledModel.get_runtime_model(), {"Convolution"});
+    ASSERT_EQ(convolutions.size(), 2u);
+    for (const auto& conv : convolutions) {
+        const auto precision = conv->get_rt_info().at(exec_model_info::RUNTIME_PRECISION).as<element::Type>();
+        if (conv->get_friendly_name() == "conv1") {
+            EXPECT_EQ(precision, element::i8);
+        }
+
+        if (conv->get_friendly_name() == "conv2") {
+            EXPECT_EQ(precision, std::get<QuantizationParams>(GetParam()).expectedPrecision);
+        }
+    }
+    CheckPluginRelatedResults(compiledModel, "Convolution");
+}
+
+const QuantizationParams chainedI8ZeroPointParams{{{-1.45F}, {1.44F}, {-1.45F}, {1.44F}},
+                                                  {{0.F}, {2.55F}, {0.F}, {2.55F}},
+                                                  {},
+                                                  element::f16,
+                                                  true};
+
+INSTANTIATE_TEST_SUITE_P(smoke_ConvAndFQChainedI8ZeroPoint_CPU,
+                         ConvAndFQChainedI8ZeroPoint,
+                         ::testing::Combine(::testing::Values(InputShape{{}, {{1, 3, 8, 8}}}),
+                                            ::testing::Values(element::f32),
+                                            ::testing::Values(chainedI8ZeroPointParams),
+                                            ::testing::Values(true),
+                                            ::testing::Values(false),
+                                            ::testing::Values(ConvType::Regular),
+                                            ::testing::Values(utils::DEVICE_CPU)),
+                         ConvAndFQChainedI8ZeroPoint::getTestCaseName);
 #endif
 
 std::vector<InputShape> inputShapes{{{}, {{4, 3, 2, 2}}}, {{-1, 3, -1, 2}, {{1, 3, 4, 2}}}};
