@@ -2,11 +2,14 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include <limits>
 #include <tuple>
 
 #include "core/null_node.hpp"
 #include "core/operator_set.hpp"
 #include "exceptions.hpp"
+#include "openvino/core/type/bfloat16.hpp"
+#include "openvino/core/type/float16.hpp"
 #include "openvino/frontend/exception.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/broadcast.hpp"
@@ -14,6 +17,7 @@
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/convert_like.hpp"
+#include "openvino/op/equal.hpp"
 #include "openvino/op/gather_elements.hpp"
 #include "openvino/op/greater.hpp"
 #include "openvino/op/multiply.hpp"
@@ -21,6 +25,7 @@
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/scaled_dot_product_attention.hpp"
 #include "openvino/op/scatter_update.hpp"
+#include "openvino/op/select.hpp"
 #include "openvino/op/shape_of.hpp"
 #include "openvino/op/slice.hpp"
 #include "openvino/op/squeeze.hpp"
@@ -402,9 +407,16 @@ ov::OutputVector multi_head_attention(const ov::frontend::onnx::Node& node) {
     // alignment according to the ONNX Attention spec (confirmed by onnx/onnx#8068).
     if (unidirectional) {
         auto kind = has_past_key ? CausalKind::PAST : CausalKind::NONE;
-        auto unidirectional_mask = build_causal_mask(Q, K, kind, mask_filter_value);
+        const auto type = Q.get_element_type();
+        const float lowest = type == ov::element::f16 ? static_cast<float>(std::numeric_limits<ov::float16>::lowest())
+                             : type == ov::element::bf16
+                                 ? static_cast<float>(std::numeric_limits<ov::bfloat16>::lowest())
+                                 : std::numeric_limits<float>::lowest();
+        auto unidirectional_mask = build_causal_mask(Q, K, kind, lowest);
         if (has_key_padding_mask) {
-            attn_mask = std::make_shared<v1::Add>(attn_mask, unidirectional_mask);
+            const auto zero = v0::Constant::create(type, ov::Shape{}, {0});
+            const auto allowed = std::make_shared<v1::Equal>(unidirectional_mask, zero);
+            attn_mask = std::make_shared<v1::Select>(allowed, attn_mask, unidirectional_mask);
         } else {
             attn_mask = unidirectional_mask;
         }
@@ -475,7 +487,7 @@ ov::OutputVector multi_head_attention(const ov::frontend::onnx::Node& node) {
                                               attn_mask,
                                               scale_attr,
                                               0.0f /*softcap*/,
-                                              0 /*qk_matmul_output_mode*/,
+                                              2 /*qk_matmul_output_mode*/,
                                               false /*include_safe_softmax*/);
         Y = results[0];
         qk_debug_output = results[1];

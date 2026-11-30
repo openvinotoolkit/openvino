@@ -1685,6 +1685,19 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_multi_head_attention_11_custom_scale) 
     test_case.run_with_tolerance_as_fp(1e-4f);
 }
 
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_multi_head_attention_25_causal_padding) {
+    const auto model = convert_model("com.microsoft/multi_head_attention_25_causal_padding.onnx");
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<float>({1.0f, 2.0f});
+    test_case.add_input<float>({1.0f, 2.0f});
+    test_case.add_input<float>({1.0f, 2.0f});
+    test_case.add_input<int>({0, 1});
+    test_case.add_expected_output<float>({1.0f, 1.9525741f});
+    test_case.add_expected_output<float>({1.0f, 1.9525741f});
+    test_case.add_expected_output<float>({0.0f, -1000.0f, 1.0f, 4.0f});
+    test_case.run_with_tolerance_as_fp(1e-5f);
+}
+
 OPENVINO_TEST(${BACKEND_NAME}, onnx_model_multi_head_attention_12_unidirectional) {
     auto model = convert_model("com.microsoft/multi_head_attention_12_unidirectional.onnx");
     auto test_case = test::TestCase(model, s_device);
