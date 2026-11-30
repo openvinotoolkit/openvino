@@ -95,6 +95,7 @@
 #include "transformations/cpu_opset/common/pass/decompose_rms_norm.hpp"
 #include "transformations/fp16_compression/convert_compression_only_to_legacy.hpp"
 #include "transformations/fp16_compression/disable_bf16_comp_ltx_rope.hpp"
+#include "transformations/fp16_compression/disable_fp16_comp_rope_angles.hpp"
 #include "transformations/fp16_compression/mark_decompression_convert_constant_folding.hpp"
 #include "transformations/fp16_compression/mark_floatpoint_range.hpp"
 #include "transformations/init_node_info.hpp"
@@ -578,6 +579,9 @@ void Transformations::PreLpt(const std::vector<ov::element::Type>& defaultPrecis
 #else
         type_to_fuse_map fuse_map = {{ov::op::PagedAttentionExtension::get_type_info_static(), fuse_type_to_pa}};
 #endif
+        // Runtime RoPE angle tables (integer positions -> ... -> Sin/Cos) are kept in f32: in f16 the angles are off by
+        // up to 1 rad from position 2048. Must run before ConvertPrecision, which applies the marks.
+        CPU_REGISTER_PASS_COMMON(manager, ov::pass::DisableFP16CompForRopeAngles);
         const bool keep_precision_sensitive_in_fp32 = true;
         CPU_REGISTER_PASS_COMMON(manager,
                                  ov::pass::ConvertPrecision,
@@ -1249,8 +1253,9 @@ void Transformations::PostLpt() {
         CPU_REGISTER_PASS_COMMON(postLPTPassManager, ov::pass::MarkRopeInputsToKeepInMixedPrecision);
         CPU_REGISTER_PASS_COMMON(postLPTPassManager, ov::pass::MarkFloatingPointRange);
     }
-    // Only bf16 needs the rope markup: under f16 the angle chain is already kept precise by
-    // ConvertPrecision, and marking it there regresses accuracy.
+    // The LTX-Video and CumSum-Sin markups are for bf16 only: under f16, marking these patterns here regresses
+    // accuracy. Under f16, the runtime RoPE angle chains computed from integer positions are kept in f32 by
+    // DisableFP16CompForRopeAngles before ConvertPrecision (float positions, as in LTX-Video, are not covered).
     if (config.inferencePrecision == ov::element::bf16) {
         CPU_REGISTER_PASS_COMMON(postLPTPassManager, ov::pass::DisableBF16CompForLtxVideoRopePattern);
         CPU_REGISTER_PASS_COMMON(postLPTPassManager, ov::intel_cpu::DisableBF16CompCumSumSinGen);
