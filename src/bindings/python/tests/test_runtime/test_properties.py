@@ -17,6 +17,7 @@ import openvino.properties.intel_gpu.hint as intel_gpu_hint
 import openvino.properties.intel_npu as intel_npu
 import openvino.properties.device as device
 import openvino.properties.log as log
+import openvino.properties.mp as mp
 import openvino.properties.streams as streams
 from openvino import Core, Type, OVAny
 from openvino import properties
@@ -149,6 +150,14 @@ def test_properties_rw_base():
                 (props.QoS.LOW, "QoS.LOW", 3),
                 (props.QoS.UTILITY, "QoS.UTILITY", 4),
                 (props.QoS.ECO, "QoS.ECO", 5),
+            ),
+        ),
+        (
+            mp.Parallelism,
+            (
+                (mp.Parallelism.TENSOR, "Parallelism.TENSOR", 0),
+                (mp.Parallelism.PIPELINE, "Parallelism.PIPELINE", 1),
+                (mp.Parallelism.DATA, "Parallelism.DATA", 2),
             ),
         ),
     ],
@@ -555,6 +564,16 @@ def test_properties_ro(ov_property_ro, expected_value):
              (intel_npu.CompilerType.PREFER_PLUGIN, intel_npu.CompilerType.PREFER_PLUGIN),),
         ),
         (props.enable_weightless, "ENABLE_WEIGHTLESS", ((True, True), (False, False))),
+        (
+            mp.parallelism,
+            "MP_PARALLELISM",
+            ((mp.Parallelism.TENSOR, mp.Parallelism.TENSOR),
+             (mp.Parallelism.PIPELINE, mp.Parallelism.PIPELINE),
+             (mp.Parallelism.DATA, mp.Parallelism.DATA),),
+        ),
+        (mp.communication_backend, "MP_COMMUNICATION_BACKEND", (("AUTO", "AUTO"),)),
+        (mp.communication_timeout_ms, "MP_COMMUNICATION_TIMEOUT_MS", ((0, 0), (5000, 5000))),
+        (mp.communication_buffer_size, "MP_COMMUNICATION_BUFFER_SIZE", ((0, 0), (4096, 4096))),
     ],
 )
 def test_properties_rw(ov_property_rw, expected_value, test_values):

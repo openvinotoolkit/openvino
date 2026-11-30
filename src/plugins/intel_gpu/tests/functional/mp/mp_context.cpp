@@ -41,8 +41,7 @@ TEST_P(GPUMPContextTest, TheBackendIsL0P2P) {
 
 TEST_P(GPUMPContextTest, ExplainsWhatItDoesNotSupport) {
     const auto& d0 = m_devices[0];
-    EXPECT_THAT(support(m_devices, "NO_SUCH_BACKEND"),
-                HasSubstr("Unknown collective backend \"NO_SUCH_BACKEND\"; supported for " + group_list() + ": L0_P2P"));
+    EXPECT_EQ(support(m_devices, "NO_SUCH_BACKEND"), "Unknown communication backend \"NO_SUCH_BACKEND\"");
     EXPECT_TRUE(backends({d0, d0}).empty());
     EXPECT_THAT(support({d0, d0}, ov::mp::auto_backend), HasSubstr("appears in the group more than once"));
     const auto missing = m_device_type + ".99";
@@ -76,14 +75,17 @@ TEST_P(GPUMPContextTest, RejectsWhatTheContextDoesNotSupport) {
                     HasSubstr("unsupported parameter of an MP context"));
 
     params = rank_params(group, 0, "NO_SUCH_BACKEND");
-    OV_EXPECT_THROW(
-        m_core.create_context(m_devices[0], params),
-        ov::Exception,
-        HasSubstr("Unknown collective backend \"NO_SUCH_BACKEND\"; supported for " + group_list() + ": L0_P2P"));
+    OV_EXPECT_THROW(m_core.create_context(m_devices[0], params),
+                    ov::Exception,
+                    HasSubstr("Unknown communication backend \"NO_SUCH_BACKEND\"; communication backends available for " +
+                              group_list() + ": L0_P2P"));
 
     params = rank_params(group, 0);
     params[ov::mp::internal::device_group.name()] = std::vector<std::string>{m_devices[0], m_devices[0]};
-    OV_EXPECT_THROW(m_core.create_context(m_devices[0], params), ov::Exception, HasSubstr("more than once"));
+    OV_EXPECT_THROW(m_core.create_context(m_devices[0], params),
+                    ov::Exception,
+                    HasSubstr("more than once; communication backends available for " + m_devices[0] + "," +
+                              m_devices[0] + ": none"));
 
     OV_EXPECT_THROW(m_core.create_context(m_devices[1], rank_params(group, 0)),
                     ov::Exception,

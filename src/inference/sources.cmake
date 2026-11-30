@@ -85,6 +85,7 @@ set(OV_RUNTIME_PUBLIC_HEADERS
     ${CMAKE_CURRENT_LIST_DIR}/include/openvino/runtime/intel_npu/level_zero/level_zero.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/openvino/runtime/intel_npu/properties.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/openvino/runtime/intel_npu/remote_properties.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/include/openvino/runtime/mp/properties.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/openvino/runtime/plugin_managed_cache.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/openvino/runtime/profiling_info.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/openvino/runtime/properties.hpp

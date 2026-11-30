@@ -338,14 +338,14 @@ TEST(CoreTests, check_if_virtual_device) {
     ASSERT_EQ(ov::is_virtual_device("BATCH:DEVICE.HETERO_DETECT"), true);
     ASSERT_EQ(ov::is_virtual_device("BATCH:DEVICE.BATCH_DETECT"), true);
 
-    // TP: the exact name or a TP: prefix only
+    // MP: the exact name or an MP: prefix only
     ASSERT_EQ(ov::is_virtual_device("MP"), true);
     ASSERT_EQ(ov::is_virtual_device("MP:DEVICE.x"), true);
     ASSERT_EQ(ov::is_virtual_device("MP:DEVICE.x,DEVICE.y"), true);
     ASSERT_EQ(ov::is_virtual_device("TPU"), false);
     ASSERT_EQ(ov::is_virtual_device("TPU.0"), false);
     ASSERT_EQ(ov::is_virtual_device("MP.0"), false);
-    ASSERT_EQ(ov::is_virtual_device("DEVICE:TP"), false);
+    ASSERT_EQ(ov::is_virtual_device("DEVICE:MP"), false);
 }
 
 TEST(CoreTests_parse_device_config, get_device_config) {
@@ -533,7 +533,7 @@ TEST(CoreTests_parse_device_config, get_device_config) {
         ov::AnyMap{ov::device::priorities("MULTI,DEVICE"),
                    ov::device::properties(ov::AnyMap{{"MULTI", ov::AnyMap{ov::device::priorities("DEVICE")}}})});
 
-    // TP: the device list becomes the priorities, device properties are kept for the ranks, core properties stay
+    // MP: the device list becomes the priorities, device properties are kept for the ranks, core properties stay
     check_parsed_config("MP:DEVICE.0,DEVICE.1",
                         ov::AnyMap{},
                         "MP",

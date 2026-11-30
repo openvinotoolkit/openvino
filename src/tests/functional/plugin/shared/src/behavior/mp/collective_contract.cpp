@@ -507,10 +507,9 @@ TEST_P(MPCollectiveContractTest, AnswersTheQueriesWithoutThrowing) {
     for (const auto& name : valid)
         EXPECT_EQ(support(m_devices, name), "") << name;
 
+    // The reason names what was asked for; the backends there are come from MP_COMMUNICATION_BACKENDS.
     const auto unknown = support(m_devices, "NO_SUCH_BACKEND");
-    EXPECT_NE(unknown, "");
-    for (const auto& name : valid)
-        EXPECT_NE(unknown.find(name), std::string::npos) << "the reason does not list " << name << ": " << unknown;
+    EXPECT_NE(unknown.find("NO_SUCH_BACKEND"), std::string::npos) << unknown;
 
     auto missing = m_devices;
     missing.back() = m_device_type + ".99";

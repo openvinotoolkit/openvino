@@ -12,7 +12,7 @@
 #include "openvino/core/except.hpp"
 #include "openvino/runtime/properties.hpp"
 #include "openvino/runtime/mp/collective_contract.hpp"
-#include "mp/properties.hpp"
+#include "openvino/runtime/mp/properties.hpp"
 
 namespace ov {
 namespace mp {

@@ -113,7 +113,9 @@ protected:
     }
 
     static ov::AnyMap tp_config() {
-        return precision_config();
+        auto config = precision_config();
+        config.insert(tensor_parallel());
+        return config;
     }
 
     ov::Core core;

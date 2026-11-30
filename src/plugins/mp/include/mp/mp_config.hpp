@@ -68,6 +68,12 @@ struct MPConfig : public ov::PluginConfig {
         return m_user_properties;
     }
 
+    /// Whether the caller set ov::mp::parallelism, on the plugin or in the call;
+    /// still known after finalize(), which forgets what was set explicitly.
+    bool parallelism_chosen() const {
+        return m_parallelism_chosen;
+    }
+
     // ---- Debug tier ------------------------------------------------------
     //
     // Named accessors rather than MP_DEBUG_OPT at every call site: the macro
@@ -86,14 +92,22 @@ struct MPConfig : public ov::PluginConfig {
         return MP_DEBUG_OPT(*this, shard_only, false);
     }
 
+protected:
+    void finalize_impl(const ov::IRemoteContext*) override {
+        m_parallelism_chosen = is_set_by_user(ov::mp::parallelism);
+    }
+
 private:
     void assign(const MPConfig& other) {
         m_user_properties = other.m_user_properties;
         m_is_finalized = other.m_is_finalized;
+        m_parallelism_chosen = other.m_parallelism_chosen;
         for (const auto& entry : other.m_options_map) {
             m_options_map.at(entry.first)->set_any(entry.second->get_any());
         }
     }
+
+    bool m_parallelism_chosen = false;
 
 #include "mp/options.inl"
 };
