@@ -29,12 +29,12 @@ OutputVector translate_l2_norm(const NodeContext& context) {
             input,
             ov::op::v0::Constant::create(ov::element::i64, {1}, {rank.get_length() - 1}),
             true);
+        const auto type = input.get_element_type();
         const auto eps = context.get_attribute<float>("eps", 0.f);
         if (eps != 0.f) {
-            norm = std::make_shared<ov::op::v1::Add>(norm, ov::op::v0::Constant::create(ov::element::f32, {}, {eps}));
+            norm = std::make_shared<ov::op::v1::Add>(norm, ov::op::v0::Constant::create(type, {}, {eps}));
         }
-        const auto threshold =
-            ov::op::v0::Constant::create(ov::element::f32, {}, {context.get_attribute<float>("threshold")});
+        const auto threshold = ov::op::v0::Constant::create(type, {}, {context.get_attribute<float>("threshold")});
         auto factor =
             std::make_shared<ov::op::v0::Clamp>(std::make_shared<ov::op::v1::Divide>(threshold, norm), 0., 1.);
         return rename_outputs_with_suffix({std::make_shared<ov::op::v1::Multiply>(input, factor)}, context.get_name());

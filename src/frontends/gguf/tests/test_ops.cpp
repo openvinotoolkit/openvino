@@ -4617,6 +4617,32 @@ TEST(GGUFOps, L2NormClipCase) {
         EXPECT_EQ(adds, eps != 0.f ? 1u : 0u);
         auto out = run_on_cpu(model, {{"x", make_f32_tensor({1, 1, 2, 2}, x)}});
         expect_near(out, {1.2f, 1.6f, 0.6f, 0.8f});
+        for (const auto type : {ov::element::f16, ov::element::bf16}) {
+            SCOPED_TRACE(type);
+            auto half = SingleOpBuilder()
+                            .op("GGML_OP_L2_NORM")
+                            .input("x", type, {1, 1, 2, 2})
+                            .output("out", type, {1, 1, 2, 2})
+                            .op_case(100)
+                            .attr<float>("threshold", 2.f)
+                            .attr<float>("eps", eps)
+                            .build();
+            ov::Tensor input(type, {1, 1, 2, 2});
+            for (size_t i = 0; i < x.size(); ++i) {
+                if (type == ov::element::f16)
+                    input.data<ov::float16>()[i] = x[i];
+                else
+                    input.data<ov::bfloat16>()[i] = x[i];
+            }
+            out = run_on_cpu(half, {{"x", input}});
+            ASSERT_EQ(out.get_element_type(), type);
+            const std::vector<float> expected{1.2f, 1.6f, 0.6f, 0.8f};
+            for (size_t i = 0; i < expected.size(); ++i) {
+                const float value = type == ov::element::f16 ? static_cast<float>(out.data<ov::float16>()[i])
+                                                             : static_cast<float>(out.data<ov::bfloat16>()[i]);
+                EXPECT_NEAR(value, expected[i], 2e-2f) << i;
+            }
+        }
     }
 }
 
@@ -4649,30 +4675,40 @@ TEST(GGUFOps, PadWithOpenVinoExtents) {
 TEST(GGUFOps, GetRelPosGathersByClampedDistance) {
     // Table [1, H=2, T=2, extent 3 + fallback]; distances outside [0, 3) select column 3.
     const int64_t heads = 2, tokens = 2, keys = 3, extent = 3;
-    auto model = SingleOpBuilder()
-                     .op("GGML_OP_GET_REL_POS")
-                     .input("table", ov::element::f32, {1, heads, tokens, extent + 1})
-                     .input("distance", ov::element::i64, {1, 1, tokens, keys})
-                     .output("out", ov::element::f32, {1, heads, tokens, keys})
-                     .op_case(2)
-                     .attr<int64_t>("relative_extent", extent)
-                     .build();
     std::vector<float> table(heads * tokens * (extent + 1));
     for (size_t i = 0; i < table.size(); ++i)
         table[i] = static_cast<float>(i);
     const std::vector<int64_t> distance{0, 2, 3, -1, 1, 0};
-    auto out = run_on_cpu(model,
-                          {{"table", make_f32_tensor({1, heads, tokens, extent + 1}, table)},
-                           {"distance", make_i64_tensor({1, 1, tokens, keys}, distance)}});
-    std::vector<float> expected;
-    for (int64_t h = 0; h < heads; ++h)
-        for (int64_t t = 0; t < tokens; ++t)
-            for (int64_t k = 0; k < keys; ++k) {
-                const auto d = distance[t * keys + k];
-                const auto column = d >= 0 && d < extent ? d : extent;
-                expected.push_back(table[(h * tokens + t) * (extent + 1) + column]);
-            }
-    expect_near(out, expected);
+    for (const auto type : {ov::element::i64, ov::element::i32}) {
+        SCOPED_TRACE(type);
+        auto model = SingleOpBuilder()
+                         .op("GGML_OP_GET_REL_POS")
+                         .input("table", ov::element::f32, {1, heads, tokens, extent + 1})
+                         .input("distance", type, {1, 1, tokens, keys})
+                         .output("out", ov::element::f32, {1, heads, tokens, keys})
+                         .op_case(2)
+                         .attr<int64_t>("relative_extent", extent)
+                         .build();
+        ov::Tensor distances(type, {1, 1, static_cast<size_t>(tokens), static_cast<size_t>(keys)});
+        for (size_t i = 0; i < distance.size(); ++i) {
+            if (type == ov::element::i64)
+                distances.data<int64_t>()[i] = distance[i];
+            else
+                distances.data<int32_t>()[i] = static_cast<int32_t>(distance[i]);
+        }
+        auto out =
+            run_on_cpu(model,
+                       {{"table", make_f32_tensor({1, heads, tokens, extent + 1}, table)}, {"distance", distances}});
+        std::vector<float> expected;
+        for (int64_t h = 0; h < heads; ++h)
+            for (int64_t t = 0; t < tokens; ++t)
+                for (int64_t k = 0; k < keys; ++k) {
+                    const auto d = distance[t * keys + k];
+                    const auto column = d >= 0 && d < extent ? d : extent;
+                    expected.push_back(table[(h * tokens + t) * (extent + 1) + column]);
+                }
+        expect_near(out, expected);
+    }
 }
 
 TEST(GGUFOps, MulMatIdExpertMajorCase) {

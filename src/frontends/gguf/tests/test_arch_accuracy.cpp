@@ -246,45 +246,60 @@ TEST(GGUFInkling, PaddedVocabularyAndIntegerPositionState) {
     *unpadded.data<uint32_t>() = 29;
     metadata["inkling2.vocab_size_unpadded"] = unpadded;
     detail::MetadataStore store{metadata};
-    detail::WeightStore tensors{std::get<1>(loaded)};
-    const auto graph = make_inkling_builder({GgufMetadata(store), "inkling2", &tensors})->build();
-    FrontEnd frontend;
-    frontend.add_extension(std::make_shared<GenAIExtension>());
-    std::shared_ptr<GgufDecoder> decoder = std::make_shared<GgufBuilderDecoder>(graph);
-    const auto model = frontend.convert(frontend.load(decoder));
-    ov::Core core;
-    auto request = core.compile_model(model,
-                                      "CPU",
-                                      ov::hint::inference_precision(ov::element::f32),
-                                      ov::hint::dynamic_quantization_group_size(0),
-                                      ov::inference_num_threads(4))
-                       .create_infer_request();
-    set_tensor(request, "input_ids", ov::element::i64, {1, 3}, std::vector<int64_t>{1, 2, 3});
-    set_tensor(request, "position_ids", ov::element::i64, {1, 3}, std::vector<int64_t>{0, 1, 2});
-    set_tensor(request, "attention_mask", ov::element::i64, {1, 3}, std::vector<int64_t>{1, 1, 1});
-    set_tensor(request, "beam_idx", ov::element::i32, {1}, std::vector<int32_t>{0});
-    request.infer();
-    const auto logits = request.get_tensor("logits");
-    ASSERT_EQ(logits.get_shape(), (ov::Shape{1, 1, 29}));
-    const auto& expected = ov_gguf_test::npz_array(arrays, "logits");
-    ov_gguf_test::expect_nmse_below(ov_gguf_test::nmse(logits.data<const float>(), expected.data<float>(), 29), 1e-5);
-    for (auto state : request.query_state())
-        state.reset();
-    const std::vector<int64_t> large_positions{257, 2049, 16777217};
-    set_tensor(request, "position_ids", ov::element::i64, {1, 3}, large_positions);
-    request.infer();
-    bool found_positions = false;
-    for (const auto& state : request.query_state()) {
-        if (state.get_name() != "cache_positions")
+    const auto head = std::get<1>(loaded).at("output.weight");
+    // Leading singleton dimensions must not shift the vocabulary axis that the head trim slices.
+    for (const size_t leading : {0, 1, 2}) {
+        SCOPED_TRACE(leading);
+        auto weights = std::get<1>(loaded);
+        auto& reshaped = weights.at("output.weight");
+        reshaped.shape.insert(reshaped.shape.begin(), leading, 1);
+        if (reshaped.data.get_shape() == head.shape) {
+            reshaped.data = ov::Tensor(head.data.get_element_type(), reshaped.shape);
+            std::memcpy(reshaped.data.data(), head.data.data(), head.data.get_byte_size());
+        }
+        detail::WeightStore tensors{weights};
+        const auto graph = make_inkling_builder({GgufMetadata(store), "inkling2", &tensors})->build();
+        FrontEnd frontend;
+        frontend.add_extension(std::make_shared<GenAIExtension>());
+        std::shared_ptr<GgufDecoder> decoder = std::make_shared<GgufBuilderDecoder>(graph);
+        const auto model = frontend.convert(frontend.load(decoder));
+        ov::Core core;
+        auto request = core.compile_model(model,
+                                          "CPU",
+                                          ov::hint::inference_precision(ov::element::f32),
+                                          ov::hint::dynamic_quantization_group_size(0),
+                                          ov::inference_num_threads(4))
+                           .create_infer_request();
+        set_tensor(request, "input_ids", ov::element::i64, {1, 3}, std::vector<int64_t>{1, 2, 3});
+        set_tensor(request, "position_ids", ov::element::i64, {1, 3}, std::vector<int64_t>{0, 1, 2});
+        set_tensor(request, "attention_mask", ov::element::i64, {1, 3}, std::vector<int64_t>{1, 1, 1});
+        set_tensor(request, "beam_idx", ov::element::i32, {1}, std::vector<int32_t>{0});
+        request.infer();
+        const auto logits = request.get_tensor("logits");
+        ASSERT_EQ(logits.get_shape(), (ov::Shape{1, 1, 29}));
+        const auto& expected = ov_gguf_test::npz_array(arrays, "logits");
+        ov_gguf_test::expect_nmse_below(ov_gguf_test::nmse(logits.data<const float>(), expected.data<float>(), 29),
+                                        1e-5);
+        if (leading != 0)
             continue;
-        found_positions = true;
-        const auto cached = state.get_state();
-        ASSERT_EQ(cached.get_element_type(), ov::element::i32);
-        ASSERT_EQ(cached.get_size(), large_positions.size());
-        for (size_t i = 0; i < large_positions.size(); ++i)
-            EXPECT_EQ(cached.data<const int32_t>()[i], large_positions[i]);
+        for (auto state : request.query_state())
+            state.reset();
+        const std::vector<int64_t> large_positions{257, 2049, 16777217};
+        set_tensor(request, "position_ids", ov::element::i64, {1, 3}, large_positions);
+        request.infer();
+        bool found_positions = false;
+        for (const auto& state : request.query_state()) {
+            if (state.get_name() != "cache_positions")
+                continue;
+            found_positions = true;
+            const auto cached = state.get_state();
+            ASSERT_EQ(cached.get_element_type(), ov::element::i32);
+            ASSERT_EQ(cached.get_size(), large_positions.size());
+            for (size_t i = 0; i < large_positions.size(); ++i)
+                EXPECT_EQ(cached.data<const int32_t>()[i], large_positions[i]);
+        }
+        EXPECT_TRUE(found_positions);
     }
-    EXPECT_TRUE(found_positions);
 }
 
 TEST(GGUFPagedAttention, Qwen3MoeMatchesLlamaCpu) {

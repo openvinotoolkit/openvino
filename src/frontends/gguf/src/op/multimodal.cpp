@@ -271,7 +271,10 @@ OutputVector translate_get_rel_pos(const NodeContext& context) {
     if (context.get_op_case() == 2) {
         // Per-query distance table [B, H, T, extent + 1] gathered by query-key distance [B, 1, T, K]:
         // distances outside [0, extent) select the fallback column `extent`.
-        const auto table = context.get_input(0), distance = context.get_input(1);
+        const auto table = context.get_input(0);
+        auto distance = context.get_input(1);
+        if (distance.get_element_type() != ov::element::i64)
+            distance = std::make_shared<v0::Convert>(distance, ov::element::i64);
         const auto& table_shape = table.get_partial_shape();
         FRONT_END_OP_CONVERSION_CHECK(table_shape.rank() == 4 && table_shape[1].is_static(),
                                       "Relative distance gather requires a rank-4 table with static heads");

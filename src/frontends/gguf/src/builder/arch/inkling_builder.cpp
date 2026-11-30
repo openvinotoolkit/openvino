@@ -137,7 +137,10 @@ public:
         cur = norm(cur, weight("output_norm.weight", {width}), eps);
         cur = operation("GGML_OP_GET_ROWS", {cur, e.value("inp_out_ids")});
         // Trimming the head rows keeps MatMul -> softcap -> Result for GenAI's slice-before-matmul.
-        cur = mm(slice(weight("output.weight", {vocab, width}), 0, 0, unpadded), cur);
+        auto head = weight("output.weight", {vocab, width});
+        if (head.get_partial_shape().rank() != 2)
+            head = reshape(head, {vocab, width});
+        cur = mm(slice(head, 0, 0, unpadded), cur);
         if (final_cap > 0)
             cur = softcap(cur, static_cast<float>(final_cap));
         graph.model_output_names.insert(graph.model_output_names.begin(), save(cur));
