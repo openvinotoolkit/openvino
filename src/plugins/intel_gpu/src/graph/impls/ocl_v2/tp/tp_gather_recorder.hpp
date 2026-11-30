@@ -4,13 +4,12 @@
 
 #pragma once
 
-#include "tp_recording.hpp"
-
 #include <cstddef>
 #include <cstdint>
 #include <vector>
 
 #include "openvino/core/type/element_type.hpp"
+#include "tp_recording.hpp"
 
 namespace ov::intel_gpu::ocl {
 
@@ -54,9 +53,8 @@ private:
         uint64_t root_out_id{0};
 
         bool operator==(const Signature& o) const {
-            return valid == o.valid && in == o.in && out == o.out && in_id == o.in_id && out_id == o.out_id &&
-                   rows == o.rows && slice_elems == o.slice_elems && dtype == o.dtype &&
-                   root_out == o.root_out && root_out_id == o.root_out_id;
+            return valid == o.valid && in == o.in && out == o.out && in_id == o.in_id && out_id == o.out_id && rows == o.rows && slice_elems == o.slice_elems &&
+                   dtype == o.dtype && root_out == o.root_out && root_out_id == o.root_out_id;
         }
     };
 

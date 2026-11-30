@@ -44,8 +44,9 @@ struct tp_allreduce : public primitive_base<tp_allreduce> {
     }
 
     bool operator==(const primitive& rhs) const override {
-        if (!compare_common_params(rhs))
+        if (!compare_common_params(rhs)) {
             return false;
+        }
 
         auto rhs_casted = downcast<const tp_allreduce>(rhs);
         return collective_id == rhs_casted.collective_id &&

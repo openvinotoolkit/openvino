@@ -4,16 +4,13 @@
 
 #ifdef ENABLE_MP
 
-// First: ze_common.hpp keeps the Level Zero symbol list it needs, which a
-// plain include of openvino/zero_api.hpp before it would drop.
-#include "ze/ze_stream.hpp"
-#include "tp_gather_recorder.hpp"
-#include "tp_common.hpp"
+#    include "tp_gather.hpp"
 
-#include "tp_gather.hpp"
-
-#include "../primitive_ocl_base.hpp"
-#include "tp_gather_inst.h"
+#    include "../primitive_ocl_base.hpp"
+#    include "tp_common.hpp"
+#    include "tp_gather_inst.h"
+#    include "tp_gather_recorder.hpp"
+#    include "ze/ze_stream.hpp"
 
 namespace ov::intel_gpu::ocl {
 namespace {
@@ -51,11 +48,7 @@ public:
         const auto shape = input_layout.get_shape();
         const auto rank_len = static_cast<int64_t>(shape.size());
         const int64_t axis = desc->axis;
-        OPENVINO_ASSERT(axis >= 0 && axis < rank_len,
-                        "[GPU][TP] tp_gather axis ",
-                        desc->axis,
-                        " is out of range for ",
-                        input_layout.to_short_string());
+        OPENVINO_ASSERT(axis >= 0 && axis < rank_len, "[GPU][TP] tp_gather axis ", desc->axis, " is out of range for ", input_layout.to_short_string());
         size_t rows = 1;
         for (int64_t i = 0; i < axis; ++i) {
             rows *= shape[static_cast<size_t>(i)];
