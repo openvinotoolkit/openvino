@@ -63,7 +63,6 @@ private:
     std::shared_ptr<ov::ISyncInferRequest> create_sync_infer_request() const override;
 
     ov::SoPtr<ov::ICompiledModel> m_compiled_model;
-    std::size_t m_block_size = 0u;
 
     // Keyed by chunk size.
     std::map<std::size_t, ov::SoPtr<ov::ICompiledModel>> m_semi_static_models;
@@ -80,8 +79,7 @@ public:
     PAInferRequest(const std::shared_ptr<const ov::ICompiledModel>& compiled_model,
                    ov::SoPtr<ov::IAsyncInferRequest> inner_request,
                    const std::map<std::size_t, ov::SoPtr<ov::ICompiledModel>>& variants,
-                   const ov::SoPtr<ov::ICompiledModel>& lm_head,
-                   std::size_t block_size);
+                   const ov::SoPtr<ov::ICompiledModel>& lm_head);
 
     void infer() override;
 
@@ -106,7 +104,6 @@ private:
     void run_chunk(ChunkRequest& chunk, const pa::Dispatch& d, int64_t global_start, int64_t n_chunk_tokens);
 
     ov::SoPtr<ov::IAsyncInferRequest> m_inner_request;
-    std::size_t m_block_size = 0u;
 
     std::unordered_map<std::string, ov::Output<const ov::Node>> m_inputs_by_name;
 

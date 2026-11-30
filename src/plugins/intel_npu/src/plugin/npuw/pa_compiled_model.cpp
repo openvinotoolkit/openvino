@@ -60,19 +60,10 @@ ov::SoPtr<ov::IRemoteContext> pa_device_context(const std::shared_ptr<const ov::
     return is_gpu(device) ? plugin->get_core()->get_default_context(device) : ov::SoPtr<ov::IRemoteContext>{};
 }
 
-// The block size the CB pipeline gives the cache (its KVCacheManager): 32, or
-// on a GPU the one in dim 2 of the value cache, 16 (256 with XAttention).
-std::size_t cache_block_size(const std::string& device, const ov::ICompiledModel& compiled) {
-    if (!is_gpu(device)) {
-        return 32u;
-    }
-    for (const auto& input : compiled.inputs()) {
-        if (input.get_any_name() == "value_cache.0") {
-            return static_cast<std::size_t>(input.get_partial_shape()[2].get_length());
-        }
-    }
-    return 0u;
-}
+// The block size the CPU PA executor and the CB pipeline both use. Not read
+// off the cache ports: a u8 key cache keeps its scales in the block (dim 40).
+// A GPU has smaller blocks, so its block tables pass the same check.
+constexpr std::size_t kBlockSize = 32u;
 
 constexpr std::array<std::size_t, 5> kChunkSizes = {1024u, 128u, 8u, 4u, 1u};
 
@@ -418,10 +409,8 @@ ov::npuw::PACompiledModel::PACompiledModel(const std::shared_ptr<ov::Model>& mod
     LOG_INFO("PA: compiling the dynamic PA model 1:1 on " << device);
     m_compiled_model = plugin->get_core()->compile_model(model, device, inner_config);
     OPENVINO_ASSERT(m_compiled_model != nullptr, "PACompiledModel requires a valid inner compiled model");
-    m_block_size = cache_block_size(device, *m_compiled_model);
 
     if (is_chunkable_pa_model(model)) {
-        OPENVINO_ASSERT(m_block_size > 0u, "PA: no cache block size for ", device);
         // One bank for all the variants, unless the caller names one.
         const auto bank_it = properties.find(std::string(::intel_npu::NPUW_WEIGHTS_BANK::key()));
         const auto caller_bank = bank_it == properties.end() ? std::string{} : bank_it->second.as<std::string>();
@@ -494,21 +483,15 @@ std::shared_ptr<ov::ISyncInferRequest> ov::npuw::PACompiledModel::create_sync_in
     auto self = std::static_pointer_cast<const ov::ICompiledModel>(shared_from_this());
     auto inner_request = m_compiled_model->create_infer_request();
     OPENVINO_ASSERT(inner_request != nullptr, "PACompiledModel requires a valid inner infer request");
-    return std::make_shared<PAInferRequest>(self,
-                                            std::move(inner_request),
-                                            m_semi_static_models,
-                                            m_lm_head,
-                                            m_block_size);
+    return std::make_shared<PAInferRequest>(self, std::move(inner_request), m_semi_static_models, m_lm_head);
 }
 
 ov::npuw::PAInferRequest::PAInferRequest(const std::shared_ptr<const ov::ICompiledModel>& compiled_model,
                                          ov::SoPtr<ov::IAsyncInferRequest> inner_request,
                                          const std::map<std::size_t, ov::SoPtr<ov::ICompiledModel>>& variants,
-                                         const ov::SoPtr<ov::ICompiledModel>& lm_head,
-                                         std::size_t block_size)
+                                         const ov::SoPtr<ov::ICompiledModel>& lm_head)
     : ov::ISyncInferRequest(compiled_model),
-      m_inner_request(std::move(inner_request)),
-      m_block_size(block_size) {
+      m_inner_request(std::move(inner_request)) {
     for (const auto& input : get_inputs()) {
         m_inputs_by_name.emplace(input.get_any_name(), input);
     }
@@ -592,34 +575,26 @@ void ov::npuw::PAInferRequest::run_chunk(ChunkRequest& chunk,
     set("input_ids", tokens("input_ids"));
     set("position_ids", tokens("position_ids"));
 
-    // The chunk is a dispatch of its own, as the pipeline would give it. Its
-    // tokens may be a part of one subsequence (a prefill) or several whole
-    // ones (a decode batch): each comes past its tokens before the chunk,
-    // with the blocks its context fills by the chunk's end. A GPU sizes a
-    // prefill by the length of the block table, so the rest stays out.
+    // The chunk is a dispatch of its own. Its tokens may be a part of one
+    // subsequence (a prefill) or several whole ones (a decode batch): each
+    // comes past its tokens before the chunk, with its block table.
     const auto& sub = d.subsequence_begins;
     const auto first = static_cast<int32_t>(global_start);
     const auto last = static_cast<int32_t>(global_start + n_chunk_tokens);
-    const auto block_size = static_cast<int32_t>(m_block_size);
     const auto seq = std::upper_bound(sub.begin(), sub.end(), first) - sub.begin() - 1;
+    const auto blocks_begin = d.block_indices_begins[seq];
     std::vector<int32_t> past_lens;
     std::vector<int32_t> subsequence_begins = {0};
-    std::vector<int32_t> block_indices;
     std::vector<int32_t> block_indices_begins = {0};
     auto seq_end = seq;
     for (; sub[seq_end] < last; ++seq_end) {
-        const auto begin = std::max(sub[seq_end], first);
-        const auto end = std::min(sub[seq_end + 1], last);
-        const auto past = d.past_lens[seq_end] + (begin - sub[seq_end]);
-        past_lens.push_back(past);
-        subsequence_begins.push_back(end - first);
-        const auto blocks = d.block_indices.begin() + d.block_indices_begins[seq_end];
-        block_indices.insert(block_indices.end(), blocks, blocks + (past + end - begin + block_size - 1) / block_size);
-        block_indices_begins.push_back(static_cast<int32_t>(block_indices.size()));
+        past_lens.push_back(d.past_lens[seq_end] + std::max(first - sub[seq_end], 0));
+        subsequence_begins.push_back(std::min(sub[seq_end + 1], last) - first);
+        block_indices_begins.push_back(d.block_indices_begins[seq_end + 1] - blocks_begin);
     }
     set("past_lens", make_vec_tensor(past_lens));
     set("subsequence_begins", make_vec_tensor(subsequence_begins));
-    set("block_indices", make_vec_tensor(block_indices));
+    set("block_indices", slice("block_indices", blocks_begin, block_indices_begins.back()));
     set("block_indices_begins", make_vec_tensor(block_indices_begins));
     if (m_inputs_by_name.count("score_aggregation_window") > 0) {
         set("score_aggregation_window", slice("score_aggregation_window", seq, seq_end - seq));
@@ -723,7 +698,7 @@ void ov::npuw::PAInferRequest::log_dispatch_io(bool outputs) const {
 void ov::npuw::PAInferRequest::infer() {
     log_dispatch_io(/*outputs=*/false);
     const auto dispatch = parse_dispatch();
-    pa::validate_dispatch(dispatch, m_block_size, m_dispatch_idx);
+    pa::validate_dispatch(dispatch, kBlockSize, m_dispatch_idx);
     LOG_VERB("PA dispatch #" << m_dispatch_idx << ": " << dispatch.sequences() << " subsequence(s), "
                              << dispatch.tokens() << " token(s), " << dispatch.sampled_tokens_indices.size()
                              << " sampled");
