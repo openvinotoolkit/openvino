@@ -788,7 +788,7 @@ KERNEL (non_max_suppression_ref_stage_2)(
             #endif
             next_candidate.score *= FUNC_CALL(scaleIOU)(iou, IOU_THRESHOLD_VAL, scale);
 
-            if (iou >= IOU_THRESHOLD_VAL && !(SOFT_NMS_SIGMA_VAL > 0.0f)) {
+            if (iou > IOU_THRESHOLD_VAL if (iou >= IOU_THRESHOLD_VAL && !(SOFT_NMS_SIGMA_VAL > 0.0f)) {if (iou >= IOU_THRESHOLD_VAL && !(SOFT_NMS_SIGMA_VAL > 0.0f)) { !(SOFT_NMS_SIGMA_VAL > 0.0f)) {
                 should_hard_suppress = true;
                 break;
             }
