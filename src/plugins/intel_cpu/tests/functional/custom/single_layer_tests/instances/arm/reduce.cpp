@@ -113,13 +113,17 @@ const auto params_MultiAxis_5D_ZeroDim_f16_ref =
 
 // The same for an empty i32 input: the initial values (lowest value for ReduceMax, highest for ReduceMin, 1 for
 // ReduceProd) are written in f32 and converted to i32 by the output Reorder.
+std::vector<ov::test::utils::ReductionType> reductionTypesInt32AndNative() {
+    auto types = reductionTypesInt32();
+    types.insert(types.end(), reductionTypesNativeInt32().begin(), reductionTypesNativeInt32().end());
+    return types;
+}
+
 const auto params_MultiAxis_5D_ZeroDim_i32_ref =
     testing::Combine(testing::Combine(testing::ValuesIn(axes5D),
                                       testing::Values(ov::test::utils::OpType::VECTOR),
                                       testing::Values(true),
-                                      testing::Values(ov::test::utils::ReductionType::Max,
-                                                      ov::test::utils::ReductionType::Min,
-                                                      ov::test::utils::ReductionType::Prod),
+                                      testing::ValuesIn(reductionTypesInt32AndNative()),
                                       testing::Values(ElementType::i32),
                                       testing::Values(ElementType::dynamic),
                                       testing::Values(ElementType::dynamic),
@@ -192,32 +196,41 @@ INSTANTIATE_TEST_SUITE_P(
 
 // A long reduction axis under f16. The inputs are integers in [0, 10), exact in f16, while the partial sums exceed
 // 2048 where the f16 step is 2. ACL splits the work over the non-reduced axis, and slices narrower than 8 elements
-// take a scalar loop that accumulates in f32: with a last axis of 4096, each thread gets ceil(4096 / threads) >= 8
-// elements, so the f16 vector loop is exercised on machines with up to 585 threads.
-std::vector<std::vector<ov::test::InputShape>> inputShapes_LongAxis = {
-    {{{}, {{1, 1024, 4096}}}},
-    {{{1, -1, 4096}, {{1, 512, 4096}, {1, 1024, 4096}}}},
+// take a scalar loop that accumulates in f32: with a non-reduced axis of 4096 (axis 1) or 2048 (innermost axis), each
+// thread gets at least 8 elements on machines with up to 585 or 292 threads, so the f16 vector loop is exercised. On
+// the innermost axis ACL sums 8 lanes separately, so the axis has 8192 elements: each lane sum reaches about 4600.
+// Prod is left out: its inputs are in [0.5, 1.5) and a product of 1024 of them underflows. Min and Max check that the
+// exact f16 reductions still run.
+const auto params_LongAxis_f16 = [](std::vector<int> axes, std::vector<std::vector<ov::test::InputShape>> shapes) {
+    return testing::Combine(testing::Combine(testing::Values(axes),
+                                             testing::Values(ov::test::utils::OpType::VECTOR),
+                                             testing::ValuesIn(keepDims()),
+                                             testing::Values(ov::test::utils::ReductionType::Mean,
+                                                             ov::test::utils::ReductionType::Sum,
+                                                             ov::test::utils::ReductionType::L1,
+                                                             ov::test::utils::ReductionType::L2,
+                                                             ov::test::utils::ReductionType::Min,
+                                                             ov::test::utils::ReductionType::Max),
+                                             testing::ValuesIn(inpOutPrc()),
+                                             testing::Values(ElementType::dynamic),
+                                             testing::Values(ElementType::dynamic),
+                                             testing::ValuesIn(shapes)),
+                            testing::Values(emptyCPUSpec),
+                            testing::Values(emptyFusingSpec),
+                            testing::ValuesIn(config_infer_prec_f16));
 };
 
-const auto params_LongAxis_f16 = testing::Combine(testing::Combine(testing::Values(std::vector<int>{1}),
-                                                                   testing::Values(ov::test::utils::OpType::VECTOR),
-                                                                   testing::ValuesIn(keepDims()),
-                                                                   testing::Values(ov::test::utils::ReductionType::Mean,
-                                                                                   ov::test::utils::ReductionType::Sum,
-                                                                                   ov::test::utils::ReductionType::L1,
-                                                                                   ov::test::utils::ReductionType::L2),
-                                                                   testing::ValuesIn(inpOutPrc()),
-                                                                   testing::Values(ElementType::dynamic),
-                                                                   testing::Values(ElementType::dynamic),
-                                                                   testing::ValuesIn(inputShapes_LongAxis)),
-                                                  testing::Values(emptyCPUSpec),
-                                                  testing::Values(emptyFusingSpec),
-                                                  testing::ValuesIn(config_infer_prec_f16));
+INSTANTIATE_TEST_SUITE_P(
+    smoke_Reduce_LongAxis_f16_CPU,
+    ReduceCPULayerTest,
+    params_LongAxis_f16({1}, {{{{}, {{1, 1024, 4096}}}}, {{{1, -1, 4096}, {{1, 512, 4096}, {1, 1024, 4096}}}}}),
+    ReduceCPULayerTest::getTestCaseName);
 
-INSTANTIATE_TEST_SUITE_P(smoke_Reduce_LongAxis_f16_CPU,
-                         ReduceCPULayerTest,
-                         params_LongAxis_f16,
-                         ReduceCPULayerTest::getTestCaseName);
+INSTANTIATE_TEST_SUITE_P(
+    smoke_Reduce_LongInnerAxis_f16_CPU,
+    ReduceCPULayerTest,
+    params_LongAxis_f16({2}, {{{{}, {{1, 2048, 8192}}}}, {{{1, 2048, -1}, {{1, 2048, 4096}, {1, 2048, 8192}}}}}),
+    ReduceCPULayerTest::getTestCaseName);
 
 }  // namespace
 }  // namespace Reduce

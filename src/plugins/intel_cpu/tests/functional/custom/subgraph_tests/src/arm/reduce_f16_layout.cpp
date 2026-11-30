@@ -2,10 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include "common_test_utils/common_utils.hpp"
 #include "common_test_utils/node_builders/constant.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/reduce_mean.hpp"
+#include "openvino/op/reduce_prod.hpp"
+#include "openvino/op/reduce_sum.hpp"
 #include "openvino/runtime/exec_model_info.hpp"
 #include "openvino/runtime/properties.hpp"
 #include "shared_test_classes/base/ov_subgraph.hpp"
@@ -13,26 +16,43 @@
 
 namespace ov::test {
 
-// Under f16 the ACL Reduce runs Sum/Mean/Prod on f32 descriptors (ReduceMean here): the Reduce must keep the planar
-// layout of its producer, so that the Reorder in front of it only converts the precision and does not transpose the
-// tensor.
-class ReduceF16LayoutCPUTest : public SubgraphBaseStaticTest {
+// Under f16 the ACL Reduce runs Sum/Mean/Prod on f32 descriptors: the Reduce must keep the layout of its producer, so
+// that the Reorder in front of it only converts the precision and does not transpose the tensor. The Multiply gives the
+// Reduce an f16 producer. Sum and Prod reduce a single axis (ACL splits a multi-axis Sum/Prod into several nodes) of 4
+// elements (a longer product of the [0, 5) inputs, scaled to [0, 2.5), overflows f16).
+using ReduceF16LayoutParams = std::tuple<ov::NodeTypeInfo, std::vector<int64_t>, ov::Shape>;
+
+class ReduceF16LayoutCPUTest : public SubgraphBaseStaticTest,
+                               public testing::WithParamInterface<ReduceF16LayoutParams> {
+public:
+    static std::string getTestCaseName(const testing::TestParamInfo<ReduceF16LayoutParams>& obj) {
+        const auto& [type, axes, shape] = obj.param;
+        return std::string(type.name) + "_axes=" + ov::test::utils::vec2str(axes) +
+               "_IS=" + ov::test::utils::vec2str(shape);
+    }
+
 protected:
     void SetUp() override {
+        const auto& [type, axes, shape] = GetParam();
         targetDevice = utils::DEVICE_CPU;
         configuration.insert({ov::hint::inference_precision.name(), ov::element::f16});
         abs_threshold = 1e-2;
 
-        init_input_shapes(static_shapes_to_test_representation({{1, 64, 16, 16}}));
+        init_input_shapes(static_shapes_to_test_representation({shape}));
         auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, inputDynamicShapes[0]);
         auto scaled = std::make_shared<ov::op::v1::Multiply>(
             input,
             utils::make_constant(ov::element::f32, ov::Shape{}, std::vector<float>{0.5f}));
-        auto mean = std::make_shared<ov::op::v1::ReduceMean>(
-            scaled,
-            utils::make_constant(ov::element::i64, ov::Shape{2}, std::vector<int64_t>{2, 3}),
-            true);
-        function = std::make_shared<ov::Model>(ov::OutputVector{mean}, ov::ParameterVector{input}, "ReduceF16Layout");
+        const auto axes_const = utils::make_constant(ov::element::i64, ov::Shape{axes.size()}, axes);
+        std::shared_ptr<ov::Node> reduce;
+        if (type == ov::op::v1::ReduceSum::get_type_info_static()) {
+            reduce = std::make_shared<ov::op::v1::ReduceSum>(scaled, axes_const, true);
+        } else if (type == ov::op::v1::ReduceProd::get_type_info_static()) {
+            reduce = std::make_shared<ov::op::v1::ReduceProd>(scaled, axes_const, true);
+        } else {
+            reduce = std::make_shared<ov::op::v1::ReduceMean>(scaled, axes_const, true);
+        }
+        function = std::make_shared<ov::Model>(ov::OutputVector{reduce}, ov::ParameterVector{input}, "ReduceF16Layout");
     }
 
     // The Reduce runs on f32 ACL descriptors and reads the f16 producer through a Reorder. The Reorder and the Reduce
@@ -61,11 +81,19 @@ protected:
     }
 };
 
-TEST_F(ReduceF16LayoutCPUTest, smoke_CompareWithRefs) {
+TEST_P(ReduceF16LayoutCPUTest, CompareWithRefs) {
     if (!ov::intel_cpu::hasHardwareSupport(ov::element::f16)) {
         GTEST_SKIP() << "f16 inference precision is not supported on this platform";
     }
     run();
 }
+
+INSTANTIATE_TEST_SUITE_P(
+    smoke_ReduceF16Layout,
+    ReduceF16LayoutCPUTest,
+    testing::Values(ReduceF16LayoutParams{ov::op::v1::ReduceMean::get_type_info_static(), {2, 3}, {1, 64, 16, 16}},
+                    ReduceF16LayoutParams{ov::op::v1::ReduceSum::get_type_info_static(), {3}, {1, 64, 16, 4}},
+                    ReduceF16LayoutParams{ov::op::v1::ReduceProd::get_type_info_static(), {3}, {1, 64, 16, 4}}),
+    ReduceF16LayoutCPUTest::getTestCaseName);
 
 }  // namespace ov::test
