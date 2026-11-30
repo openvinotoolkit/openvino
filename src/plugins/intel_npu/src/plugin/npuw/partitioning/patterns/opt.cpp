@@ -1339,18 +1339,7 @@ DQLiftGatherSymGQ::DQLiftGatherSymGQ() {
         auto matched_out_ids = uat::_(node_to_output).at_or_at(cvtids, pids);
         const auto& matched_out_gather = node_to_output.at(gather);
 
-        // The Gather's shape, with -1 for a dynamic token count
-        const auto& matched_gather_pshape = matched_out_gather.get_partial_shape();
-        if (matched_gather_pshape.rank().is_dynamic()) {
-            return false;
-        }
-        std::vector<int64_t> matched_gather_shape;
-        for (const auto& dim : matched_gather_pshape) {
-            matched_gather_shape.push_back(dim.is_static() ? dim.get_length() : -1);
-        }
-        if (std::count(matched_gather_shape.begin(), matched_gather_shape.end(), -1) > 1) {
-            return false;
-        }
+        auto matched_gather_shape = matched_out_gather.get_shape();
 
         // Replicate the compute part
         auto new_cvt_w = std::make_shared<ov::op::v0::Convert>(matched_out_w, ov::element::f16);

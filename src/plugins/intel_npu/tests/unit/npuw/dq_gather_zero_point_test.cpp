@@ -40,8 +40,7 @@ size_t count_ops(const std::shared_ptr<ov::Model>& model, const std::string& typ
 //   -> Reshape[V,H] -> Convert(f32) -> Gather(Param(ids)[1,N], axis 0)
 std::shared_ptr<ov::Model> make_group_quantized_vocab_model(const bool with_zero_point,
                                                             const Shape& zero_point_shape = Shape{kVocab, kGroups, 1},
-                                                            const element::Type zero_point_type = element::u2,
-                                                            const int64_t tokens = static_cast<int64_t>(kTokens)) {
+                                                            const element::Type zero_point_type = element::u2) {
     auto weight = op::v0::Constant::create(element::u2,
                                            Shape{kVocab, kGroups, kGroupSize},
                                            std::vector<uint8_t>(kVocab * kGroups * kGroupSize, 1));
@@ -61,7 +60,7 @@ std::shared_ptr<ov::Model> make_group_quantized_vocab_model(const bool with_zero
         op::v0::Constant::create(element::i32, Shape{2}, std::vector<size_t>{kVocab, kGroups * kGroupSize}),
         false);
     auto cvt = std::make_shared<op::v0::Convert>(reshape, element::f32);
-    auto ids = std::make_shared<op::v0::Parameter>(element::i64, PartialShape{1, tokens});
+    auto ids = std::make_shared<op::v0::Parameter>(element::i64, Shape{1, kTokens});
     auto gather = std::make_shared<op::v8::Gather>(cvt, ids, axis0());
     auto out = std::make_shared<op::v0::Relu>(gather);
     return std::make_shared<ov::Model>(OutputVector{out}, ParameterVector{ids});
@@ -70,15 +69,14 @@ std::shared_ptr<ov::Model> make_group_quantized_vocab_model(const bool with_zero
 // The same vocab with the Gather lifted above the dequantization: the weights, the zero point (unless it is
 // broadcast over the vocab rows) and the scales are gathered by the ids, then dequantized.
 std::shared_ptr<ov::Model> make_lifted_vocab_model(const bool with_zero_point,
-                                                   const Shape& zero_point_shape = Shape{kVocab, kGroups, 1},
-                                                   const int64_t tokens = static_cast<int64_t>(kTokens)) {
+                                                   const Shape& zero_point_shape = Shape{kVocab, kGroups, 1}) {
     auto weight = op::v0::Constant::create(element::u2,
                                            Shape{kVocab, kGroups, kGroupSize},
                                            std::vector<uint8_t>(kVocab * kGroups * kGroupSize, 1));
     auto scale = op::v0::Constant::create(element::f16,
                                           Shape{kVocab, kGroups, 1},
                                           std::vector<ov::float16>(kVocab * kGroups, ov::float16(0.5f)));
-    auto ids = std::make_shared<op::v0::Parameter>(element::i64, PartialShape{1, tokens});
+    auto ids = std::make_shared<op::v0::Parameter>(element::i64, Shape{1, kTokens});
     auto gather_w =
         std::make_shared<op::v8::Gather>(std::make_shared<op::v0::Convert>(weight, element::f16), ids, axis0());
     auto gather_s = std::make_shared<op::v8::Gather>(scale, ids, axis0());
@@ -96,9 +94,7 @@ std::shared_ptr<ov::Model> make_lifted_vocab_model(const bool with_zero_point,
     auto mul = std::make_shared<op::v1::Multiply>(dq, gather_s);
     auto reshape = std::make_shared<op::v1::Reshape>(
         mul,
-        op::v0::Constant::create(element::i32,
-                                 Shape{3},
-                                 std::vector<int64_t>{1, tokens, static_cast<int64_t>(kGroups * kGroupSize)}),
+        op::v0::Constant::create(element::i32, Shape{3}, std::vector<size_t>{1, kTokens, kGroups * kGroupSize}),
         false);
     auto cvt = std::make_shared<op::v0::Convert>(reshape, element::f32);
     auto out = std::make_shared<op::v0::Relu>(cvt);
@@ -162,13 +158,6 @@ TEST_F(DQLiftGatherZeroPointTest, LiftsGathersAboveSymmetricDequantization) {
     model = make_group_quantized_vocab_model(false);
     manager.register_pass<DQLiftGatherSymGQ>();
     model_ref = make_lifted_vocab_model(false);
-}
-
-// The PA front-end lifts the gather of models whose token count is dynamic.
-TEST_F(DQLiftGatherZeroPointTest, LiftsGathersWithADynamicTokenCount) {
-    model = make_group_quantized_vocab_model(false, Shape{kVocab, kGroups, 1}, element::u2, -1);
-    manager.register_pass<DQLiftGatherSymGQ>();
-    model_ref = make_lifted_vocab_model(false, Shape{kVocab, kGroups, 1}, -1);
 }
 
 TEST_F(DQLiftGatherZeroPointTest, DoesNotGatherScalarZeroPoint) {

@@ -190,6 +190,19 @@ std::shared_ptr<ov::Model> derive_pa_semi_static_model(const std::shared_ptr<ov:
             return nullptr;  // The layers do not keep the token count
         }
     }
+
+    // Tied embeddings decompress one table for the embedding Gather and the LM
+    // head, which would make the table a link between their subgraphs. The
+    // gather lift has the Gather read the weights itself, so the decompression
+    // is the LM head's alone. NPUW runs it on its own only when every subgraph
+    // is a function, which the variants cannot ask for.
+    ov::pass::Manager manager("PA variants");
+    const auto lift = manager.register_pass<ov::pass::GraphRewrite>();
+    lift->add_matcher<ov::npuw::patterns::opt::DQLiftGatherAsymCW>();
+    lift->add_matcher<ov::npuw::patterns::opt::DQLiftGatherSymCW>();
+    lift->add_matcher<ov::npuw::patterns::opt::DQLiftGatherSymGQ>();
+    lift->add_matcher<ov::npuw::patterns::opt::DQLiftGatherCW>();
+    manager.run_passes(derived);
     derived->set_friendly_name(base_model->get_friendly_name() + "_pa_token_" + std::to_string(chunk_size));
     return derived;
 }
@@ -350,19 +363,6 @@ std::shared_ptr<ov::Model> ov::npuw::PACompiledModel::prepare_variant_model(
         input.replace_source_output(std::make_shared<ov::op::v1::Reshape>(input.get_source_output(), target, false));
     }
     model->validate_nodes_and_infer_types();
-
-    // Tied embeddings decompress one table for the embedding Gather and the LM
-    // head, which would make the table a link between their subgraphs. The
-    // gather lift has the Gather read the weights itself, so the decompression
-    // is the LM head's alone. NPUW runs it on its own only when every subgraph
-    // is a function, which the variants cannot ask for.
-    ov::pass::Manager manager("PA variants");
-    const auto lift = manager.register_pass<ov::pass::GraphRewrite>();
-    lift->add_matcher<ov::npuw::patterns::opt::DQLiftGatherAsymCW>();
-    lift->add_matcher<ov::npuw::patterns::opt::DQLiftGatherSymCW>();
-    lift->add_matcher<ov::npuw::patterns::opt::DQLiftGatherSymGQ>();
-    lift->add_matcher<ov::npuw::patterns::opt::DQLiftGatherCW>();
-    manager.run_passes(model);
     return model;
 }
 
@@ -796,6 +796,9 @@ void ov::npuw::PAInferRequest::log_dispatch_io(bool outputs) const {
     LOG_BLOCK();
     for (const auto& port : outputs ? get_outputs() : get_inputs()) {
         const auto& name = port.get_any_name();
+        if (ov::npuw::util::is_pa_kv_cache_name(name)) {
+            continue;  // The cache pools, on a GPU device tensors
+        }
         const auto tensor = outputs && m_serve_chunked_logits ? m_chunked_logits : m_inner_request->get_tensor(port);
         LOG_VERB(name << ": " << ov::npuw::util::TensorBrief{tensor});
     }
