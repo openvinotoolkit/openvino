@@ -80,7 +80,7 @@ public:
     ///        staging grow with the largest message. Equal on every rank.
     RankCommunicator(std::shared_ptr<ov::mp::IExchange> exchange,
                      const std::string& backend,
-                     TPL0SharedContextPtr shared,
+                     MPL0SharedContextPtr shared,
                      std::chrono::milliseconds timeout,
                      const CollectiveOptions& options,
                      std::size_t communication_buffer_size = 0);
@@ -97,7 +97,7 @@ public:
     const std::string& backend() const {
         return m_backend;
     }
-    const TPL0SharedContextPtr& shared_context() const {
+    const MPL0SharedContextPtr& shared_context() const {
         return m_shared;
     }
     const CollectiveOptions& options() const {
@@ -123,7 +123,7 @@ private:
 
     std::shared_ptr<ov::mp::IExchange> m_exchange;
     std::string m_backend;
-    TPL0SharedContextPtr m_shared;
+    MPL0SharedContextPtr m_shared;
     std::chrono::milliseconds m_timeout;
     CollectiveOptions m_options;
     uint32_t m_rank;

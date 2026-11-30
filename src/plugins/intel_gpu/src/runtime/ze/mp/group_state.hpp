@@ -29,8 +29,8 @@ class engine;
 namespace ze {
 namespace mp {
 
-struct TPL0SharedContext;
-using TPL0SharedContextPtr = std::shared_ptr<TPL0SharedContext>;
+struct MPL0SharedContext;
+using MPL0SharedContextPtr = std::shared_ptr<MPL0SharedContext>;
 
 /// The Level Zero entry points, resolved once. The ov::ze* wrappers take a
 /// process-global lock on every call, which serializes every Level Zero call
@@ -197,7 +197,7 @@ public:
     /// \param fixed_staging_bytes  Size of every rank's staging, a multiple of
     ///        512, handed over with adopt_staging(); zero lets each rank's
     ///        staging grow with the largest payload it has seen.
-    GroupState(TPL0SharedContextPtr shared,
+    GroupState(MPL0SharedContextPtr shared,
                uint32_t world_size,
                std::size_t num_collectives,
                std::chrono::milliseconds collective_timeout = std::chrono::milliseconds{5000},
@@ -210,7 +210,7 @@ public:
     uint32_t world_size() const {
         return m_world_size;
     }
-    const TPL0SharedContextPtr& shared_context() const {
+    const MPL0SharedContextPtr& shared_context() const {
         return m_shared;
     }
     ze_context_handle_t context() const;
@@ -257,7 +257,7 @@ public:
     // ---------------------------------------------------------------
 
     /// Device USM for `rank`'s fixed staging; freed when the last holder lets go.
-    static std::shared_ptr<void> allocate_staging(const TPL0SharedContextPtr& shared,
+    static std::shared_ptr<void> allocate_staging(const MPL0SharedContextPtr& shared,
                                                   uint32_t rank,
                                                   std::size_t bytes);
     /// Gives `rank` its fixed staging, allocated with allocate_staging() for
@@ -520,7 +520,7 @@ private:
     void report_host_totals();
     void report_device();
 
-    TPL0SharedContextPtr m_shared;
+    MPL0SharedContextPtr m_shared;
     uint32_t m_world_size{0};
     std::size_t m_num_collectives{0};
     bool m_ready{false};
