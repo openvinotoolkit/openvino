@@ -69,6 +69,16 @@ void ReduceCPULayerTest::SetUp() {
     netPrecision = _netPrecision;
     configuration.insert(additionalConfig.begin(), additionalConfig.end());
     updateSelectedType(getPrimitiveType(), netPrecision == ElementType::boolean ? ElementType::i8 : netPrecision, configuration);
+#if defined(OV_CPU_WITH_ACL)
+    // Under f16, the accumulating reductions (and the ReduceSum of the decomposed L1/L2) run on f32 tensors because ACL
+    // accumulates in the tensor precision (see Reduce::initSupportedPrimitiveDescriptors).
+    const auto& accumulating_types = Reduce::reductionTypesArithmetic();
+    const bool accumulating =
+        std::find(accumulating_types.begin(), accumulating_types.end(), reductionType) != accumulating_types.end();
+    if (accumulating && selectedType == makeSelectedTypeStr(getPrimitiveType(), ElementType::f16)) {
+        selectedType = makeSelectedTypeStr(getPrimitiveType(), ElementType::f32);
+    }
+#endif
 
     init_input_shapes(inputShapes);
 
