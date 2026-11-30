@@ -53,7 +53,8 @@ namespace {
 
 // Probe each present candidate library and merge the devices they report into one canonical
 // device list, deduped by opaque fingerprint. Probe only (no plugin engine constructed).
-std::vector<ov::DispatchEntry> build_dispatch_entries(const std::vector<std::filesystem::path>& candidate_libs) {
+std::vector<ov::DispatchEntry> build_dispatch_entries(const std::vector<std::filesystem::path>& candidate_libs,
+                                                      const ov::AnyMap& config) {
     std::vector<ov::DispatchEntry> entries;
     for (size_t idx = 0; idx < candidate_libs.size(); ++idx) {
         const auto& lib = candidate_libs[idx];
@@ -66,10 +67,18 @@ std::vector<ov::DispatchEntry> build_dispatch_entries(const std::vector<std::fil
         // probe; a missing symbol is a hard error (an unscoreable library can't share a name).
         std::vector<ov::EnumeratedDevice> enumerated;
         auto probe_so = ov::util::load_shared_object(lib);  // load failures propagate as-is
+        // Prefer the config-aware probe: it can serve a device described by the config, with no driver.
+        ov::EnumerateDevicesWithConfigFunc* probe_with_config = nullptr;
+        try {
+            probe_with_config = reinterpret_cast<ov::EnumerateDevicesWithConfigFunc*>(
+                ov::util::get_symbol(probe_so, ov::enumerate_devices_with_config_function));
+        } catch (const std::exception&) {
+        }
         ov::EnumerateDevicesFunc* probe = nullptr;
         try {
-            probe = reinterpret_cast<ov::EnumerateDevicesFunc*>(
-                ov::util::get_symbol(probe_so, ov::enumerate_devices_function));
+            if (!probe_with_config)
+                probe = reinterpret_cast<ov::EnumerateDevicesFunc*>(
+                    ov::util::get_symbol(probe_so, ov::enumerate_devices_function));
         } catch (const std::exception& ex) {
             OPENVINO_THROW("Library ",
                            lib,
@@ -79,7 +88,7 @@ std::vector<ov::DispatchEntry> build_dispatch_entries(const std::vector<std::fil
                            "), so it cannot be scored: ",
                            ex.what());
         }
-        probe(enumerated);
+        probe_with_config ? probe_with_config(config, enumerated) : probe(enumerated);
         // probe_so is released here; the winner is re-opened lazily on construction.
 
         // An INCOMPATIBLE view is recorded, not skipped: the candidate still enumerates that
@@ -122,6 +131,12 @@ std::vector<ov::DispatchEntry> build_dispatch_entries(const std::vector<std::fil
     for (size_t n = 0; n < entries.size(); ++n)
         entries[n].canonical_id = std::to_string(n);
     return entries;
+}
+
+// Dispatch cache key: a device described by the config (no driver) is resolved apart from the enumerated ones.
+std::string dispatch_key(const std::string& device_name, const ov::AnyMap& config) {
+    const auto it = config.find(ov::compilation_device_descriptor.name());
+    return it == config.end() ? device_name : device_name + '\n' + it->second.as<std::string>();
 }
 
 // Whether two plugin path spellings denote one and the same library: plugins.xml stores a
@@ -838,26 +853,31 @@ void ov::CoreImpl::register_plugins_in_registry(const std::filesystem::path& xml
 }
 
 std::vector<ov::DispatchEntry>& ov::CoreImpl::get_or_build_dispatch_entries_unsafe(const std::string& device_name,
-                                                                                   const PluginDescriptor& desc) const {
-    auto map_it = m_dispatch_map.find(device_name);
+                                                                                   const PluginDescriptor& desc,
+                                                                                   const ov::AnyMap& config) const {
+    const auto key = dispatch_key(device_name, config);
+    auto map_it = m_dispatch_map.find(key);
     if (map_it == m_dispatch_map.end()) {
         std::vector<std::filesystem::path> candidate_libs;
         candidate_libs.reserve(desc.candidate_count());
         for (size_t idx = 0; idx < desc.candidate_count(); ++idx) {
             candidate_libs.push_back(desc.candidate_location(idx));
         }
-        map_it = m_dispatch_map.emplace(device_name, build_dispatch_entries(candidate_libs)).first;
+        map_it = m_dispatch_map.emplace(key, build_dispatch_entries(candidate_libs, config)).first;
     }
     return map_it->second;
 }
 
 std::optional<size_t> ov::CoreImpl::resolve_dispatch_winner_unsafe(const std::string& device_name,
                                                                    const PluginDescriptor& desc,
-                                                                   const std::string& device_id) const {
-    auto& entries = get_or_build_dispatch_entries_unsafe(device_name, desc);
+                                                                   const std::string& device_id,
+                                                                   const ov::AnyMap& config) const {
+    auto& entries = get_or_build_dispatch_entries_unsafe(device_name, desc, config);
 
     // No id given -> the default device ("0"), mirroring the plugin's m_default_device_id rule.
-    const std::string target_id = device_id.empty() ? std::string("0") : device_id;
+    // A described device is the only entry; ".N" is a label, as in a single build.
+    const bool described = config.count(ov::compilation_device_descriptor.name()) != 0;
+    const std::string target_id = (described || device_id.empty()) ? std::string("0") : device_id;
     const auto entry = std::find_if(entries.begin(), entries.end(), [&](const ov::DispatchEntry& e) {
         return e.canonical_id == target_id;
     });
@@ -883,9 +903,10 @@ std::optional<size_t> ov::CoreImpl::resolve_dispatch_winner_unsafe(const std::st
 }
 
 std::map<std::string, std::string> ov::CoreImpl::dispatch_device_id_map_unsafe(const std::string& device_name,
-                                                                               size_t candidate_idx) const {
+                                                                               size_t candidate_idx,
+                                                                               const ov::AnyMap& config) const {
     std::map<std::string, std::string> id_map;
-    const auto map_it = m_dispatch_map.find(device_name);
+    const auto map_it = m_dispatch_map.find(dispatch_key(device_name, config));
     if (map_it == m_dispatch_map.end()) {
         return id_map;
     }
@@ -932,10 +953,12 @@ ov::Plugin ov::CoreImpl::get_plugin(const std::string& plugin_name, const ov::An
     std::string device_id;
     if (auto it = config.find(ov::device::id.name()); it != config.end())
         device_id = it->second.as<std::string>();
-    return get_plugin_impl(plugin_name, device_id);
+    return get_plugin_impl(plugin_name, device_id, config);
 }
 
-ov::Plugin ov::CoreImpl::get_plugin_impl(const std::string& plugin_name, const std::string& device_id) const {
+ov::Plugin ov::CoreImpl::get_plugin_impl(const std::string& plugin_name,
+                                         const std::string& device_id,
+                                         const ov::AnyMap& config) const {
     OV_ITT_SCOPE(FIRST_INFERENCE, ov::itt::domains::LoadTime, "CoreImpl::get_plugin");
 
     auto device_name = plugin_name;
@@ -979,14 +1002,14 @@ ov::Plugin ov::CoreImpl::get_plugin_impl(const std::string& plugin_name, const s
         // Dispatch group: resolve the winner for the requested (or default) id and make it primary
         // (design 3.5/3.7). Ids need no translation - the winner adopts the canonical ones below.
         if (desc.is_dispatch_group()) {
-            const auto winner = resolve_dispatch_winner_unsafe(device_name, desc, device_id);
+            const auto winner = resolve_dispatch_winner_unsafe(device_name, desc, device_id, config);
             OPENVINO_ASSERT(winner.has_value(),
                             "No registered candidate library can serve device \"",
                             device_name,
                             device_id.empty() ? "" : "." + device_id,
                             "\". Please check the plugins registry and device drivers.");
             instance_key = device_name + '#' + std::to_string(*winner);
-            dispatch_id_map = dispatch_device_id_map_unsafe(device_name, *winner);
+            dispatch_id_map = dispatch_device_id_map_unsafe(device_name, *winner, config);
             if (*winner != 0)
                 std::swap(desc.m_candidates[0], desc.m_candidates[*winner]);
         }
@@ -1555,13 +1578,16 @@ std::shared_ptr<const ov::Model> ov::CoreImpl::apply_auto_batching(const std::sh
             return model;
         deviceNameWithoutBatch = device_name;
         // Route by id: for a dispatch group ".N" selects that device's winner, not the default.
-        if (!get_plugin(parsed.m_device_name, parsed.m_config)
+        // The caller's config also routes it, as compile_model will (e.g. a device descriptor).
+        auto routing_config = config;
+        routing_config.insert(parsed.m_config.begin(), parsed.m_config.end());
+        if (!get_plugin(parsed.m_device_name, routing_config)
                  .is_property_supported(ov::optimal_batch_size.name(), parsed.m_config)) {
             return model;
         }
 
         // if applicable, the Auto-Batching is implicitly enabled via the performance hints
-        bool bTputInPlg = get_plugin(parsed.m_device_name, parsed.m_config)
+        bool bTputInPlg = get_plugin(parsed.m_device_name, routing_config)
                               .get_property(ov::hint::performance_mode.name(), parsed.m_config)
                               .as<ov::hint::PerformanceMode>() == ov::hint::PerformanceMode::THROUGHPUT;
         const auto& mode = config.find(ov::hint::performance_mode.name());

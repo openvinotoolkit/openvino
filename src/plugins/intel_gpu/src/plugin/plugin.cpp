@@ -347,6 +347,15 @@ void Plugin::ensure_devices() const {
         } catch (const std::exception& ex) {
             GPU_DEBUG_INFO << "[GPU] device enumeration failed (" << ex.what() << ")" << std::endl;
         }
+        if (m_device_id_map.empty())
+            return;
+        std::map<std::string, cldnn::device::ptr> renamed_devices;
+        for (const auto& [internal_id, device] : m_device_map) {
+            const auto it = m_device_id_map.find(internal_id);
+            OPENVINO_ASSERT(it != m_device_id_map.end(), "[GPU] Core did not assign an id for enumerated device \"", internal_id, "\", so it could not be addressed.");
+            renamed_devices[it->second] = device;
+        }
+        m_device_map = std::move(renamed_devices);
     });
 }
 
@@ -406,13 +415,14 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
     set_gpu_user_properties(config, std::move(user_config));
 
     // The env is read here because finalize() runs after the context is chosen.
-    bool offline = config.get_offline_compile();
-    std::string offline_target = config.get_offline_compile_device();
-    offline = ov::util::getenv_bool("OV_GPU_OFFLINE_COMPILE", offline);
+    std::string offline_target = config.get_compilation_device_descriptor();
+    bool offline = !offline_target.empty() || ov::util::getenv_bool("OV_GPU_OFFLINE_COMPILE");
     if (offline && offline_target.empty()) {
         if (const char* env_dev = std::getenv("OV_GPU_OFFLINE_COMPILE_DEVICE"))
             offline_target = env_dev;
     }
+    if (offline)
+        config.set_property(ov::intel_gpu::offline_compile(true));
 
     std::shared_ptr<RemoteContextImpl> context;
     if (offline) {
@@ -503,19 +513,17 @@ ov::SoPtr<ov::IRemoteContext> Plugin::get_default_context(const AnyMap& params) 
 
 void Plugin::apply_device_id_map(const std::map<std::string, std::string>& id_map) {
     // Core owns the numbering when several libraries share a device name; adopt its ids for every
-    // device we enumerated, so nothing downstream (contexts, configs, metrics) sees our own.
-    if (!ov::util::getenv_bool("OV_GPU_OFFLINE_COMPILE"))
-        ensure_devices();
-    std::map<std::string, cldnn::device::ptr> renamed_devices;
-    for (const auto& [internal_id, device] : m_device_map) {
-        const auto it = id_map.find(internal_id);
-        OPENVINO_ASSERT(it != id_map.end(), "[GPU] Core did not assign an id for enumerated device \"", internal_id, "\", so it could not be addressed.");
-        renamed_devices[it->second] = device;
-    }
-    m_device_map = std::move(renamed_devices);
+    // device we enumerate, so nothing downstream (contexts, configs, metrics) sees our own.
+    // Applied at enumeration (ensure_devices), so a plugin used only for HW-free compilation never enumerates.
+    m_device_id_map = id_map;
     m_user_configs.clear();
     // The assigned ids need not contain "0": another member may hold the device Core numbered 0.
-    m_default_device_id = m_device_map.empty() ? std::string("0") : m_device_map.begin()->first;
+    m_default_device_id = "0";
+    if (!id_map.empty()) {
+        m_default_device_id = std::min_element(id_map.begin(), id_map.end(), [](const auto& a, const auto& b) {
+                                  return a.second < b.second;
+                              })->second;
+    }
 }
 
 void Plugin::set_property(const ov::AnyMap &config) {
@@ -885,7 +893,7 @@ ov::Any Plugin::get_metric(const std::string& name, const ov::AnyMap& options) c
     auto device = iter->second;
     auto device_info = device->get_info();
 
-    if (name == ov::intel_gpu::device_descriptor) {
+    if (name == ov::current_device_descriptor) {
         std::string onednn_version;
         std::vector<uint8_t> onednn_device_info;
 #ifdef ENABLE_ONEDNN_FOR_GPU
@@ -910,7 +918,7 @@ ov::Any Plugin::get_metric(const std::string& name, const ov::AnyMap& options) c
         auto config = get_config(iter->first);
         cldnn::ocl::device_probes probes{cldnn::query_microkernels_supported(engine, config),
                                          cldnn::query_register_file_size_option_supported(engine, config)};
-        return decltype(ov::intel_gpu::device_descriptor)::value_type {
+        return decltype(ov::current_device_descriptor)::value_type {
             cldnn::ocl::serialize_device_info(device_info, probes, onednn_version, onednn_device_info)};
     }
     if (name == ov::intel_gpu::device_total_mem_size) {
@@ -1057,6 +1065,7 @@ std::vector<ov::PropertyName> Plugin::get_caching_properties() {
         ov::PropertyName{ov::intel_gpu::runtime_type.name(), PropertyMutability::RO},
         // Separate legacy and HSM cache entries.
         ov::PropertyName{ov::intel_gpu::export_hsm_format.name(), PropertyMutability::RW},
+        ov::PropertyName{ov::compilation_device_descriptor.name(), PropertyMutability::RW},
     };
 
     return caching_properties;
@@ -1080,7 +1089,7 @@ std::vector<ov::PropertyName> Plugin::get_supported_properties() {
         ov::PropertyName{ov::device::capabilities.name(), PropertyMutability::RO},
         ov::PropertyName{ov::device::pci_info.name(), PropertyMutability::RO},
         ov::PropertyName{ov::intel_gpu::device_id.name(), PropertyMutability::RO},
-        ov::PropertyName{ov::intel_gpu::device_descriptor.name(), PropertyMutability::RO},
+        ov::PropertyName{ov::current_device_descriptor.name(), PropertyMutability::RO},
         ov::PropertyName{ov::intel_gpu::device_total_mem_size.name(), PropertyMutability::RO},
         ov::PropertyName{ov::intel_gpu::device_max_alloc_mem_size.name(), PropertyMutability::RO},
         ov::PropertyName{ov::intel_gpu::uarch_version.name(), PropertyMutability::RO},
@@ -1119,6 +1128,7 @@ std::vector<ov::PropertyName> Plugin::get_supported_properties() {
         ov::PropertyName{ov::hint::model.name(), PropertyMutability::WO},
         ov::PropertyName{ov::intel_gpu::offload_ratio.name(), PropertyMutability::RW},
         ov::PropertyName{ov::intel_gpu::config_file.name(), PropertyMutability::RW},
+        ov::PropertyName{ov::compilation_device_descriptor.name(), PropertyMutability::RW},
     };
 
     return supported_properties;
@@ -1378,21 +1388,24 @@ uint32_t Plugin::get_optimal_batch_size(const ov::AnyMap& options) const {
 
 namespace {
 
+// HW-free: report the descriptor's device; only the library of the descriptor's runtime serves it.
+void report_descriptor_device(const std::string& desc, std::vector<ov::EnumeratedDevice>& out) {
+    ov::EnumeratedDevice e;
+    e.internal_id = "0";
+    e.fingerprint = cldnn::make_fingerprint(cldnn::ocl::deserialize_device_info(desc));
+    e.score = cldnn::ocl::deserialize_runtime(desc) == cldnn::get_runtime_cache_tag() ? ov::PROBE_SCORE_PREFERRED
+                                                                                       : ov::PROBE_SCORE_INCOMPATIBLE;
+    out.push_back(std::move(e));
+}
+
 void enumerate_dispatch_devices(std::vector<ov::EnumeratedDevice>& out) {
     out.clear();  // The probe reports, it does not append: repeated calls must be idempotent.
     try {
         // Read once per process: the debug override cannot change while the library is loaded.
         static const std::string forced = ov::util::getenv_string("OV_GPU_RUNTIME");
 
-        // HW-free: report the descriptor's device; only the library of the descriptor's runtime serves it.
         if (ov::util::getenv_bool("OV_GPU_OFFLINE_COMPILE")) {
-            const auto desc = ov::util::getenv_string("OV_GPU_OFFLINE_COMPILE_DEVICE");
-            ov::EnumeratedDevice e;
-            e.internal_id = "0";
-            e.fingerprint = cldnn::make_fingerprint(cldnn::ocl::deserialize_device_info(desc));
-            e.score = cldnn::ocl::deserialize_runtime(desc) == cldnn::get_runtime_cache_tag() ? ov::PROBE_SCORE_PREFERRED
-                                                                                               : ov::PROBE_SCORE_INCOMPATIBLE;
-            out.push_back(std::move(e));
+            report_descriptor_device(ov::util::getenv_string("OV_GPU_OFFLINE_COMPILE_DEVICE"), out);
             return;
         }
 
@@ -1408,6 +1421,18 @@ void enumerate_dispatch_devices(std::vector<ov::EnumeratedDevice>& out) {
     }
 }
 
+void enumerate_dispatch_devices_with_config(const ov::AnyMap& config, std::vector<ov::EnumeratedDevice>& out) {
+    const auto it = config.find(ov::compilation_device_descriptor.name());
+    if (it == config.end() || it->second.as<std::string>().empty())
+        return enumerate_dispatch_devices(out);
+    out.clear();
+    try {
+        report_descriptor_device(it->second.as<std::string>(), out);
+    } catch (...) {
+        out.clear();
+    }
+}
+
 }  // namespace
 
 static const ov::Version version = { CI_BUILD_NUMBER, "Intel GPU plugin" };
@@ -1416,3 +1441,4 @@ OV_DEFINE_PLUGIN_CREATE_FUNCTION(ov::intel_gpu::Plugin, version)
 // Real implementation of the plugin-ABI enumeration probe (the GPU plugin participates
 // in device-name dispatch); mirrors the stub every other plugin exports.
 OV_DEFINE_PLUGIN_ENUMERATE_FUNCTION(enumerate_dispatch_devices)
+OV_DEFINE_PLUGIN_ENUMERATE_WITH_CONFIG_FUNCTION(enumerate_dispatch_devices_with_config)
