@@ -8,6 +8,7 @@
 #include <memory>
 #include <set>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -1258,7 +1259,7 @@ bool ov::npuw::CompiledModel::CompiledModelDesc::is_host_read_quantized_gather_c
     return false;
 }
 
-template <typename WeightsCtx, bool IsImport>
+template <typename WeightsCtx>
 void ov::npuw::CompiledModel::CompiledModelDesc::serialize_impl(
     ov::npuw::s11n::Stream& stream,
     const WeightsCtx& ctx,
@@ -1267,14 +1268,15 @@ void ov::npuw::CompiledModel::CompiledModelDesc::serialize_impl(
     using namespace ov::npuw::s11n;
 
     auto serialize_weightless_tensors = [&](std::vector<ov::Tensor>& tensors) {
-        if constexpr (IsImport) {
+        if constexpr (std::is_same_v<WeightsCtx, ImportWeightsContext>) {
             deserialize_weightless(stream, tensors, ctx);
         } else {
             serialize_weightless(stream, tensors, ctx);
         }
     };
 
-    OPENVINO_ASSERT(stream.output() == !IsImport,
+    OPENVINO_ASSERT((stream.output() == std::is_same_v<WeightsCtx, ExportWeightsContext>) ||
+                        (stream.input() == std::is_same_v<WeightsCtx, ImportWeightsContext>),
                     "CompiledModelDesc stream direction does not match its import/export context");
     if (stream.output()) {
         LOG_DEBUG("Serializing CompiledModelDesc...");
@@ -1455,7 +1457,7 @@ void ov::npuw::CompiledModel::CompiledModelDesc::serialize_impl(
             for (const auto& idx : non_cpu_tensors_ids) {
                 lazy_closure[idx] = std::move(non_cpu_tensors[ltidx++]);
             }
-            if constexpr (IsImport) {
+            if constexpr (std::is_same_v<WeightsCtx, ImportWeightsContext>) {
                 for (std::size_t cidx = 0; cidx < closure_desc.closure.size(); ++cidx) {
                     if (closure_desc.closure_uid[cidx] != -1 && lazy_closure[cidx]) {
                         lazy_closure[cidx].read_weight(ctx);
@@ -1507,7 +1509,7 @@ void ov::npuw::CompiledModel::CompiledModelDesc::serialize(ov::npuw::s11n::Strea
                                                            const ov::npuw::s11n::ExportWeightsContext& ctx,
                                                            std::optional<std::size_t> orc_device_index) {
     OPENVINO_ASSERT(stream.output(), "CompiledModelDesc serialization requires an output stream");
-    serialize_impl<ov::npuw::s11n::ExportWeightsContext, false>(stream, ctx, orc_device_index, nullptr);
+    serialize_impl<ov::npuw::s11n::ExportWeightsContext>(stream, ctx, orc_device_index, nullptr);
 }
 
 void ov::npuw::CompiledModel::CompiledModelDesc::deserialize(
@@ -1515,7 +1517,7 @@ void ov::npuw::CompiledModel::CompiledModelDesc::deserialize(
     const ov::npuw::s11n::ImportWeightsContext& ctx,
     const ov::npuw::s11n::SubmodelDeserializeCtx* submodel_ctx) {
     OPENVINO_ASSERT(stream.input(), "CompiledModelDesc deserialization requires an input stream");
-    serialize_impl<ov::npuw::s11n::ImportWeightsContext, true>(stream, ctx, std::nullopt, submodel_ctx);
+    serialize_impl<ov::npuw::s11n::ImportWeightsContext>(stream, ctx, std::nullopt, submodel_ctx);
 }
 
 ov::npuw::CompiledModel::~CompiledModel() {
