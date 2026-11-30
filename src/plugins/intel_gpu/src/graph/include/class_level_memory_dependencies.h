@@ -51,7 +51,21 @@ enum pool_reject : uint32_t {
     rj_sum_provenance = 1u << 15,    // L1S-3p: the basic_memory_dependencies marks of the writers do not form a single owner chain rooted at the class root
     rj_sum_writer = 1u << 16,        // L1S-8: a writer is not a plain static frozen in-place sum writer (flags / layout / frozen entry)
     rj_sum_root_padded = 1u << 17,   // L1S-12: the root layout carries padding and kAdmitPaddedSumRoot is false
+    // UIA-3b (memory_optimization_mode=unified_pool)
+    rj_needs_interval_protection = 1u << 18,   // C11: static holder + dynamic reader, or a class with a mul: unconditionally LEGACY until UIA-4
+    rj_storage_class = 1u << 19,               // storage_graph missing / root without a storage class / storage placement is not POOL
 };
+
+// UIA-3b: memory_optimization_mode=unified_pool re-enables the class-level pool identity of the superseded P1 switches (finalize forces those
+// switches off in this mode; the mode itself is the only selector). The three predicates below are the single place that reads them.
+bool unified_pool_mode(const ExecutionConfig& cfg);
+bool concat_pool_enabled(const ExecutionConfig& cfg);          // enable_concat_holder_pool || unified_pool
+bool dynamic_concat_pool_enabled(const ExecutionConfig& cfg);  // enable_dynamic_concat_holder_pool || unified_pool
+bool sum_pool_enabled(const ExecutionConfig& cfg);             // enable_sum_root_pool || unified_pool
+
+// UIA-3b unified admission gate (0 == passes; always 0 outside unified_pool). The storage_graph class of the root must exist, must not carry
+// fb_needs_interval_protection (C11, unconditional: it does not read unified_active) and must be POOL.
+uint32_t unified_storage_gate(const program& p, const program_node* root, uint16_t root_port);
 
 std::string to_string(uint32_t reject_mask);
 

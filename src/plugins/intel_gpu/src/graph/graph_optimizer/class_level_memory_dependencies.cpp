@@ -75,6 +75,8 @@ std::string to_string(uint32_t m) {
         {rj_sum_provenance, "sum_provenance"},
         {rj_sum_writer, "sum_writer"},
         {rj_sum_root_padded, "sum_root_padded"},
+        {rj_needs_interval_protection, "needs_interval_protection"},
+        {rj_storage_class, "storage_class"},
     };
     std::string s;
     for (const auto& n : names) {
@@ -86,12 +88,45 @@ std::string to_string(uint32_t m) {
     return s.empty() ? "admitted" : s;
 }
 
+bool unified_pool_mode(const ExecutionConfig& cfg) {
+    return cfg.get_memory_optimization_mode() == ov::intel_gpu::MemoryOptMode::unified_pool;
+}
+bool concat_pool_enabled(const ExecutionConfig& cfg) {
+    return cfg.get_enable_concat_holder_pool() || unified_pool_mode(cfg);
+}
+bool dynamic_concat_pool_enabled(const ExecutionConfig& cfg) {
+    return cfg.get_enable_dynamic_concat_holder_pool() || unified_pool_mode(cfg);
+}
+bool sum_pool_enabled(const ExecutionConfig& cfg) {
+    return cfg.get_enable_sum_root_pool() || unified_pool_mode(cfg);
+}
+
+uint32_t unified_storage_gate(const program& p, const program_node* root, uint16_t root_port) {
+    if (!unified_pool_mode(p.get_config())) {
+        return 0;
+    }
+    const auto* sg = p.get_storage_graph();
+    if (sg == nullptr || root == nullptr) {
+        return rj_storage_class;
+    }
+    const auto* c = sg->class_of(*root, root_port);
+    if (c == nullptr) {
+        return rj_storage_class;
+    }
+    if (c->fallback & fb_needs_interval_protection) {
+        return rj_needs_interval_protection;
+    }
+    return c->get_placement() == placement::POOL ? 0u : rj_storage_class;
+}
+
 uint32_t pool_admission_reject_mask(const alias_class& k, const program& p, const std::function<bool(uint32_t)>& uid_is_ambiguous,
                                     const std::unordered_set<const program_node*>* deferred_sum_marks) {
     uint32_t m = 0;
     const auto& cfg = p.get_config();
+    // UIA-3b: storage_graph admission (C11 + placement), only in unified_pool
+    m |= unified_storage_gate(p, k.root_node, k.root.index);
     // L1-0
-    if (!cfg.get_enable_concat_holder_pool() || cfg.get_queue_type() != QueueTypes::in_order || p.is_internal_program() || p.is_body_program() ||
+    if (!concat_pool_enabled(cfg) || cfg.get_queue_type() != QueueTypes::in_order || p.is_internal_program() || p.is_body_program() ||
         !cfg.get_enable_memory_pool()) {
         m |= rj_program_level;
     }
@@ -102,7 +137,7 @@ uint32_t pool_admission_reject_mask(const alias_class& k, const program& p, cons
     const program_node* root = k.root_node;
     // P1-B-D: a dynamic holder class is only admitted by the sub-switch (the main switch was checked by L1-0)
     const bool dyn_root = root != nullptr && root->is_dynamic();
-    const bool dyn_ok = dyn_root && cfg.get_enable_dynamic_concat_holder_pool();
+    const bool dyn_ok = dyn_root && dynamic_concat_pool_enabled(cfg);
     // L1-2
     if (root == nullptr || !root->is_type<concatenation>() || !root->can_be_optimized() || k.root.index != 0) {
         m |= rj_root_kind;
@@ -618,7 +653,7 @@ bool sum_root_pool_active(const program& p, std::string* why) {
         }
         return false;
     };
-    if (!cfg.get_enable_sum_root_pool()) {
+    if (!sum_pool_enabled(cfg)) {
         return fail("switch_off");
     }
     if (!cfg.get_enable_inplace_conflict_resolution()) {
@@ -696,6 +731,7 @@ uint32_t sum_class_reject_mask(const alias_class& k, const alias_analysis& aa, c
                                const std::function<bool(uint32_t)>& uid_is_ambiguous, bool include_hypothetical, bool admit_padded_root) {
     uint32_t m = 0;
     const program_node* root = k.root_node;
+    m |= unified_storage_gate(p, root, k.root.index);   // UIA-3b (C11 + storage placement), unified_pool only
     // L1S-0
     if (!sum_root_pool_active(p)) {
         m |= rj_program_level;
@@ -903,7 +939,7 @@ sum_census run_sum_census(const program& p, const sum_root_marks_index* precompu
             c.would_promote_root_bytes += info.root_bytes;
         } else {
             ++c.rejected;
-            for (uint32_t bit = 1; bit != 0 && bit <= rj_sum_root_padded; bit <<= 1) {
+            for (uint32_t bit = 1; bit != 0 && bit <= rj_storage_class; bit <<= 1) {
                 if (info.mask & bit) {
                     ++c.reasons[bit];
                 }
@@ -949,7 +985,7 @@ void class_level_memory_dependencies::run(program& p) {
     // can_share_buffer(false) on the chain roots / owners it deferred, for every node except the promoted sum roots, on EVERY exit of this function
     // (early returns and exceptions included): the flags of a rejected class are then the ones of the switch off (theorem F).
     bool sum_on = false;
-    if (cfg.get_enable_sum_root_pool()) {
+    if (class_level::sum_pool_enabled(cfg)) {
         std::string why;
         sum_on = class_level::sum_root_pool_active(p, &why);
         if (!sum_on) {
@@ -962,9 +998,9 @@ void class_level_memory_dependencies::run(program& p) {
         bf.emplace();
         marks = class_level::collect_sum_root_marks(p, &bf->marked);
     }
-    bool concat_on = cfg.get_enable_concat_holder_pool();
+    bool concat_on = class_level::concat_pool_enabled(cfg);
     if (!concat_on) {
-        GPU_DEBUG_IF(cfg.get_enable_dynamic_concat_holder_pool()) {
+        GPU_DEBUG_IF(class_level::dynamic_concat_pool_enabled(cfg)) {
             GPU_DEBUG_LOG << "[class_level_memory_dependencies] enable_dynamic_concat_holder_pool ignored: enable_concat_holder_pool is off" << std::endl;
         }
     } else if (cfg.get_queue_type() != QueueTypes::in_order) {

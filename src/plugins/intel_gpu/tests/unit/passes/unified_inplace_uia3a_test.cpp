@@ -391,7 +391,7 @@ TEST(unified_inplace_uia3a, PLUGIN_topk_results_on_each_port_return_the_data_of_
 }
 
 TEST(unified_inplace_uia3a, BLOB_v5_version_gate_old_blob_rejected_and_roundtrip_works) {
-    EXPECT_EQ(ov::intel_gpu::CompiledModel::runtime_requirements_version, 5u);
+    EXPECT_GE(ov::intel_gpu::CompiledModel::runtime_requirements_version, 5u);  // UIA-3b raised it to 6; the v6 gate lives in unified_inplace_uia3b
 
     ov::Core core;
     auto compiled = core.compile_model(make_topk_model(false, true), "GPU");
@@ -422,7 +422,7 @@ TEST(unified_inplace_uia3a, BLOB_v5_version_gate_old_blob_rejected_and_roundtrip
             continue;
         }
         std::string patched = blob;
-        const uint32_t old_version = ov::intel_gpu::CompiledModel::runtime_requirements_version - 1;
+        const uint32_t old_version = 4;   // the previous descriptor of UIA-3a-i's predecessor (any older version must be rejected)
         std::memcpy(patched.data() + off, &old_version, sizeof(uint32_t));
         std::stringstream in(patched);
         try {

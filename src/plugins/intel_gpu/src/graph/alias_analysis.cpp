@@ -1577,6 +1577,31 @@ storage_graph storage_graph::build(const program& p, const mutable_alias_graph& 
             return g.po_rank(*a) < g.po_rank(*b);
         });
 
+        // UIA-3b C11 (unconditional, does not read unified_active): before the interval pool (UIA-4) the pool has no protection for a static holder
+        // whose readers or other members are dynamic (P1-B-X), nor for a class with a mul (overwrite_optional edge, decided per round).
+        {
+            const bool root_static = cls.root_node != nullptr && !cls.root_node->is_dynamic();
+            bool dynamic_other = false;
+            bool has_mul = false;
+            for (const auto& m : cls.members) {
+                if (m.node != cls.root_node && m.node->is_dynamic()) {
+                    dynamic_other = true;
+                }
+                const size_t mt = sg.tensor_index(*m.node, m.id.index);
+                if (mt != std::numeric_limits<size_t>::max()) {
+                    for (size_t ei : sg.m_edges_from[mt]) {
+                        has_mul = has_mul || sg.m_edges[ei].origin == edge_origin::onednn_mul;
+                    }
+                }
+            }
+            for (const auto* rd : cls.readers) {
+                dynamic_other = dynamic_other || rd->is_dynamic();
+            }
+            if ((root_static && dynamic_other) || has_mul) {
+                cls.fallback |= fb_needs_interval_protection;
+            }
+        }
+
         if (axis.valid()) {
             bool known = true;
             bool any_pos = false;
