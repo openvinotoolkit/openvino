@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#ifdef OV_GPU_WITH_OCL_RT
 #include <filesystem>
 #include <fstream>
 
@@ -67,6 +68,12 @@ TEST(moe_expert_waves, covers_every_pair_for_variable_capacities) {
 
 class moe_les_upload : public ::testing::Test {
 protected:
+    void SetUp() override {
+        if (get_test_engine().type() != engine_types::ocl) {
+            GTEST_SKIP() << "LES upload tests require the OpenCL runtime";
+        }
+    }
+
     std::filesystem::path path = std::filesystem::temp_directory_path() /
         ("ov_les_upload_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".bin");
 
@@ -282,6 +289,7 @@ TEST_F(moe_les_upload, learned_head_routes_each_row_of_variable_verifier_blocks)
     }
 }
 
+#ifdef ENABLE_ONEDNN_FOR_GPU
 TEST_F(moe_les_upload, native_lookahead_router_keeps_actual_outputs_independent) {
     auto& engine = get_test_engine();
     const layout hidden_layout{ov::PartialShape{1, 1, 16}, data_types::f16, format::bfyx};
@@ -398,6 +406,8 @@ TEST_F(moe_les_upload, native_lookahead_router_keeps_actual_outputs_independent)
     actual.get_primitive("router")->output_memory_ptr(1)->copy_to(compute, &actual_id, true);
     EXPECT_EQ(actual_id, 2U);
 }
+
+#endif
 
 TEST_F(moe_les_upload, lookahead_registry_shares_without_owning_context) {
     auto& engine = get_test_engine();
@@ -1388,3 +1398,4 @@ TEST(moe_expert_weight_provider, offload_loads_weights_from_file_and_params_from
     }
     std::filesystem::remove(path);
 }
+#endif

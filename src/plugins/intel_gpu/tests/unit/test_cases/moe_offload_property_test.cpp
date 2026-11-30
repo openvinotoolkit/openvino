@@ -16,9 +16,11 @@
 #include "intel_gpu/graph/program.hpp"
 #include "intel_gpu/runtime/les_context.hpp"
 #include "program_node.h"
+#ifdef OV_GPU_WITH_OCL_RT
 #include "runtime/ocl/ocl_engine.hpp"
 #include "runtime/ocl/ocl_stream.hpp"
 #include "runtime/ocl/ocl_event.hpp"
+#endif
 
 #include <chrono>
 #include <future>
@@ -430,8 +432,12 @@ TEST_F(moe_les_chain, disabled_and_non_moe_programs_have_no_descriptors) {
     EXPECT_TRUE(plain->get_les_moe_links().empty());
 }
 
+#ifdef OV_GPU_WITH_OCL_RT
 TEST(moe_les_network, transfer_lane_is_retained_until_active_upload_finishes) {
     auto& engine = get_test_engine();
+    if (engine.type() != cldnn::engine_types::ocl) {
+        GTEST_SKIP() << "LES uploads require the OpenCL runtime";
+    }
     auto config = get_test_default_config(engine);
     config.set_property(ov::intel_gpu::queue_type(cldnn::QueueTypes::in_order));
     auto transfer = engine.create_stream(config);
@@ -466,5 +472,6 @@ TEST(moe_les_network, transfer_lane_is_retained_until_active_upload_finishes) {
     EXPECT_FLOAT_EQ(values[0], 2.0f);
     EXPECT_FLOAT_EQ(values[1], 3.0f);
 }
+#endif
 
 }  // namespace ov::test

@@ -9,7 +9,9 @@
 #include "openvino/runtime/shared_buffer.hpp"
 #include "lru_cache.hpp"
 #include "expert_weight_providers.hpp"
+#ifdef OV_GPU_WITH_OCL_RT
 #include "residency/moe_lookahead_registry.hpp"
+#endif
 #include "intel_gpu/runtime/les_context.hpp"
 // clang-format on
 
@@ -56,8 +58,9 @@ using ov::intel_gpu::ocl::moe::RoutedWeightViews;
 #    include "moe_3gemm_fused_inst.h"
 #    include "ocl_v2/utils/jitter.hpp"
 #    include "primitive_inst.h"
-#    include "runtime/ocl/ocl_event.hpp"
-#    include "runtime/ocl/ocl_stream.hpp"
+#    ifdef OV_GPU_WITH_OCL_RT
+#        include "runtime/ocl/ocl_stream.hpp"
+#    endif
 
 namespace ov::intel_gpu::ocl {
 
@@ -733,12 +736,16 @@ public:
     int _shared_intermediate_size;
     int _gate_up_group_size;
     int _down_group_size;
+#ifdef OV_GPU_WITH_OCL_RT
     std::shared_ptr<moe::LookaheadContext> _lookahead;
+#endif
     std::shared_ptr<IExpertWeightProvider> _weight_provider;
     // OTD slot ids read by kernels that are still in flight when execute() returns,
     // so the buffer must outlive the per-call scratch_buffers.
     memory::ptr _expert_index_buffer;
+#ifdef OV_GPU_WITH_OCL_RT
     moe::LookaheadContext* _les_owner = nullptr;
+#endif
     std::vector<memory::ptr> _les_decode_metadata = std::vector<memory::ptr>(3);
 
     // --- OTD helper methods (used when _weight_provider->is_offloaded()) ---
@@ -1520,8 +1527,10 @@ public:
         cur_moe->_gate_up_group_size = _gate_up_group_size;
         cur_moe->_down_group_size = _down_group_size;
         cur_moe->_weight_provider = _weight_provider;  // shared across clones within the same network
+    #ifdef OV_GPU_WITH_OCL_RT
         cur_moe->_les_owner = nullptr;
         cur_moe->_lookahead.reset();
+    #endif
         cur_moe->_les_decode_metadata.assign(3, nullptr);
         cur_moe->force_gpu_mask_gen_prefill = force_gpu_mask_gen_prefill;
         cur_moe->prefill_impl = prefill_impl;
@@ -1796,6 +1805,8 @@ public:
 
         const size_t subgroup_size = instance.get_impl_params()->get_device_info().arch >= gpu_arch::xe2 ? 32 : 16;
 
+        auto batch_mem_ptr = scratch.topk_id;
+    #ifdef OV_GPU_WITH_OCL_RT
         const bool demand_les = _les_owner && predict && _weight_provider->is_offloaded() &&
                     _weight_provider->resident_capacity() > 0;
         const auto* multi_token_waves_env = std::getenv("MOE_LES_MULTITOKEN_WAVES");
@@ -1827,7 +1838,6 @@ public:
             std::unordered_set<uint32_t>(experts.begin(), experts.end()).size() > _weight_provider->resident_capacity()) {
             return exec_split_onednn_waves(events, stream, instance, scratch, experts, token_num);
         }
-        auto batch_mem_ptr = scratch.topk_id;
         if (!split_les) {
             if (demand_les) {
                 _lookahead->demand_partitioned(instance.id());
@@ -1842,13 +1852,19 @@ public:
                     _lookahead->prefetcher().drain();
                 }
             }
+        #else
+            const bool split_les = false;
+            {
+        #endif
             batch_mem_ptr = get_batched_gemv_expert_ids(stream, instance, scratch, token_num);
+        #ifdef OV_GPU_WITH_OCL_RT
             if (predict) {
                 if (!demand_les) {
                     _lookahead->demand_partitioned(instance.id());
                 }
                 _lookahead->prefetch(&instance);
             }
+#endif
             if (!batch_mem_ptr) {
                 return exec_batched_gemv_fallback(events, stream, instance, scratch, token_num);
             }
@@ -1950,6 +1966,7 @@ public:
             };
 
             event::ptr ret_event;
+#ifdef OV_GPU_WITH_OCL_RT
             if (!split_les) {
                 ret_event = enqueue_pairs(events, batch_mem_ptr, nullptr);
             } else {
@@ -2084,6 +2101,9 @@ public:
                 }
             }
 
+#else
+            ret_event = enqueue_pairs(events, batch_mem_ptr, nullptr);
+#endif
             ret = exec_batched_gemv_reduce(ret_event, instance, scratch, token_num);
         }
         return ret;
@@ -2104,6 +2124,7 @@ public:
         return scratch._expert_index_buffer ? scratch._expert_index_buffer : scratch.topk_id;
     }
 
+#ifdef OV_GPU_WITH_OCL_RT
     cldnn::event::ptr exec_split_onednn_waves(const std::vector<cldnn::event::ptr>& events,
                                              cldnn::stream& stream,
                                              typed_primitive_inst<moe_3gemm_fused_compressed>& instance,
@@ -2233,6 +2254,7 @@ public:
 
     // Per-expert onednn loop for a batched GEMV step whose experts cannot all be leased at once, then the shared expert,
     // which the batched GEMV would have computed
+#endif
     cldnn::event::ptr exec_batched_gemv_fallback(const std::vector<cldnn::event::ptr>& events,
                                                  cldnn::stream& stream,
                                                  typed_primitive_inst<moe_3gemm_fused_compressed>& instance,
@@ -3138,6 +3160,7 @@ public:
     }
 
     cldnn::event::ptr execute(const std::vector<cldnn::event::ptr>& events, cldnn::primitive_inst& ins) override {
+#ifdef OV_GPU_WITH_OCL_RT
         auto& network = ins.get_network();
         if (!_lookahead) {
             _lookahead = moe::LookaheadRegistry::acquire(network);
@@ -3161,8 +3184,16 @@ public:
             _lookahead->prefetcher().cancel_all();
             throw;
         }
+#else
+        const auto& config = ins.get_network().get_config();
+        if (config.get_moe_lookahead_prefetch() && config.get_offload_ratio() > 0) {
+            OPENVINO_THROW("LES lookahead prefetch requires the OpenCL runtime");
+        }
+        return execute_impl(events, ins);
+#endif
     }
 
+#ifdef OV_GPU_WITH_OCL_RT
     void enqueue_lookahead_prediction(const std::vector<cldnn::event::ptr>& events, cldnn::primitive_inst& instance, size_t tokens) {
         if (_lookahead) {
             auto& stream = instance.get_network().get_stream();
@@ -3180,6 +3211,7 @@ public:
         }
     }
 
+#endif
     cldnn::event::ptr execute_impl(const std::vector<cldnn::event::ptr>& events, cldnn::primitive_inst& ins) {
         OV_ITT_SCOPED_TASK(ov::intel_gpu::itt::domains::intel_gpu_plugin, openvino::itt::handle("moe_3gemm_swiglu_opt_impl::execute"));
         auto& instance = reinterpret_cast<typed_primitive_inst<moe_3gemm_fused_compressed>&>(ins);
@@ -3215,10 +3247,14 @@ public:
         // Batched GEMV: for small token counts (including single token, MTP/speculative decoding),
         // use optimized GEMV kernels with batch dimension. Avoids gather/scatter overhead.
         const MoeGemmImpl impl = select_impl(token_num);
+    #ifdef OV_GPU_WITH_OCL_RT
         const bool predict = _lookahead && impl == MoeGemmImpl::batched_gemv && _lookahead->prediction_enabled(ins.id(), token_num);
         if (_lookahead && !predict) {
             _lookahead->pause_for_prefill();
         }
+        #else
+            const bool predict = false;
+        #endif
         if (impl == MoeGemmImpl::batched_gemv) {
             return exec_batched_gemv(events, instance, scratch, token_num, predict);
         }

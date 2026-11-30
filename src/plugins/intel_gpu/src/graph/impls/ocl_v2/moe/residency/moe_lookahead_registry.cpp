@@ -353,6 +353,9 @@ std::shared_ptr<LookaheadContext> LookaheadRegistry::acquire(cldnn::network& net
     if (!config.get_moe_lookahead_prefetch() || config.get_offload_ratio() == 0 || network.get_id() == 0) {
         return {};
     }
+    if (network.get_engine().type() != cldnn::engine_types::ocl) {
+        OPENVINO_THROW("LES lookahead prefetch requires the OpenCL runtime");
+    }
     OPENVINO_ASSERT(config.get_offload_ratio() < 100 && config.get_num_streams() == 1 && !config.get_record_replay(),
                     "LES requires offload ratio in [1,99], one stream and no record/replay");
     static std::mutex mutex;

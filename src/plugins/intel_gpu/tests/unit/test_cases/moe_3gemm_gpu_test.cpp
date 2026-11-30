@@ -29,7 +29,9 @@
 #include "common_test_utils/common_utils.hpp"
 #include "common_test_utils/test_assertions.hpp"
 #include "primitive_inst.h"
+#ifdef OV_GPU_WITH_OCL_RT
 #include "ocl_v2/moe/residency/moe_lookahead_registry.hpp"
+#endif
 #include "ocl/kernels_cache.hpp"
 #include "intel_gpu/graph/serialization/binary_buffer.hpp"
 
@@ -717,6 +719,9 @@ protected:
 TEST_P(moe_3gemm_compressed_gpu_random, moe_accuracy_test_random) {
     const auto& [routing_type, param] = GetParam();
     auto& engine = get_test_engine();
+    if (param.proxy_router && engine.type() != engine_types::ocl) {
+        GTEST_SKIP() << "LES proxy routing requires the OpenCL runtime";
+    }
     if (!engine.get_device_info().supports_immad) {
         GTEST_SKIP() << "No immad support";
     }
@@ -1054,10 +1059,12 @@ TEST_P(moe_3gemm_compressed_gpu_random, moe_accuracy_test_random) {
         }
     }
     network network(engine, topology, net_config);
+#ifdef OV_GPU_WITH_OCL_RT
     auto lookahead = ov::intel_gpu::ocl::moe::LookaheadRegistry::acquire(network);
     if (!param.proxy_router) {
         EXPECT_EQ(lookahead, nullptr);
     }
+#endif
     network.set_input_data("hidden_states", hidden_states_mem);
     network.set_input_data("routing_weights", routing_weights_mem);
 
@@ -1068,6 +1075,7 @@ TEST_P(moe_3gemm_compressed_gpu_random, moe_accuracy_test_random) {
     const bool fits_resident_slots = config.seq_len * config.top_k <= param.lru_expert_num;
     const bool reads_slot_ids = config.seq_len <= 32;
     const bool checks_slot_ids = param.lru_expert_num > 0 && fits_resident_slots && reads_slot_ids;
+#ifdef OV_GPU_WITH_OCL_RT
     if (param.proxy_router) {
         ASSERT_NE(lookahead, nullptr);
         auto links = lookahead->links();
@@ -1198,6 +1206,7 @@ TEST_P(moe_3gemm_compressed_gpu_random, moe_accuracy_test_random) {
         return;
     }
 
+#endif
     auto les_links = network.get_program()->get_les_moe_links();
     if (param.enable_les) {
         ASSERT_EQ(les_links.size(), 1U);
@@ -1423,6 +1432,9 @@ protected:
 TEST_P(moe_3gemm_compressed_gpu_shared_random, moe_accuracy_test_shared_expert_random) {
     auto param = GetParam();
     auto& engine = get_test_engine();
+    if (param.enable_les && engine.type() != engine_types::ocl) {
+        GTEST_SKIP() << "LES offload tests require the OpenCL runtime";
+    }
     if (!engine.get_device_info().supports_immad) {
         return;
     }

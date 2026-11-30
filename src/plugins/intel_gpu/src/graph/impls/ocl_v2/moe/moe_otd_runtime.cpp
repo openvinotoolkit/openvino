@@ -12,11 +12,14 @@
 #include <mutex>
 
 #include "intel_gpu/runtime/debug_configuration.hpp"
+#ifdef OV_GPU_WITH_OCL_RT
 #include "runtime/ocl/ocl_stream.hpp"
+#endif
 
 namespace ov::intel_gpu::ocl::moe_otd {
 
 cldnn::stream::ptr create_copy_stream(cldnn::engine& engine, const cldnn::ExecutionConfig& config) {
+#ifdef OV_GPU_WITH_OCL_RT
     auto* native = dynamic_cast<cldnn::ocl::ocl_engine*>(&engine);
     OPENVINO_ASSERT(native && native->extension_supported("cl_intel_command_queue_families"),
                     "LES copy engine requires OpenCL command queue families");
@@ -37,6 +40,9 @@ cldnn::stream::ptr create_copy_stream(cldnn::engine& engine, const cldnn::Execut
         return engine.create_stream(config, queue.get());
     }
     OPENVINO_THROW("LES copy engine requires an exposed BCS queue family");
+#else
+    OPENVINO_THROW("LES copy streams require the OpenCL runtime");
+#endif
 }
 
 bool les_trace_enabled() {
@@ -56,7 +62,10 @@ bool les_prediction_compare_enabled() {
 }
 
 uint64_t les_device_time(cldnn::stream& stream) {
-    auto queue = dynamic_cast<cldnn::ocl::ocl_stream&>(stream).get_cl_queue().get();
+#ifdef OV_GPU_WITH_OCL_RT
+    auto* native = dynamic_cast<cldnn::ocl::ocl_stream*>(&stream);
+    OPENVINO_ASSERT(native, "LES tracing requires an OpenCL stream");
+    auto queue = native->get_cl_queue().get();
     cl_device_id device = nullptr;
     OPENVINO_ASSERT(clGetCommandQueueInfo(queue, CL_QUEUE_DEVICE, sizeof(device), &device, nullptr) == CL_SUCCESS,
                     "LES trace cannot query queue device");
@@ -65,6 +74,9 @@ uint64_t les_device_time(cldnn::stream& stream) {
     OPENVINO_ASSERT(clGetDeviceAndHostTimer(device, &device_time, &host_time) == CL_SUCCESS,
                     "LES trace requires device/host timer support");
     return device_time;
+#else
+    OPENVINO_THROW("LES tracing requires the OpenCL runtime");
+#endif
 }
 
 void les_trace_interval(const char* kind, uint64_t start, uint64_t end) {

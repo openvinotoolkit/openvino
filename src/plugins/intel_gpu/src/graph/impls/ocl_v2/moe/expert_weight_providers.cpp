@@ -14,7 +14,9 @@
 #include "impls/ocl_v2/primitive_ocl_base.hpp"
 #include "moe_otd_runtime.hpp"
 #include "intel_gpu/runtime/les_context.hpp"
+#ifdef OV_GPU_WITH_OCL_RT
 #include "runtime/ocl/ocl_stream.hpp"
+#endif
 
 namespace ov::intel_gpu::ocl::moe {
 
@@ -257,7 +259,13 @@ void OffloadExpertWeightProvider::finish_les_demand(cldnn::stream& stream) {
             release();
             std::rethrow_exception(error);
         }
-        dynamic_cast<cldnn::ocl::ocl_stream&>(stream).enqueue_external_barrier(*_upload_events);
+    #ifdef OV_GPU_WITH_OCL_RT
+        auto* native = dynamic_cast<cldnn::ocl::ocl_stream*>(&stream);
+        OPENVINO_ASSERT(native, "LES uploads require an OpenCL stream");
+        native->enqueue_external_barrier(*_upload_events);
+    #else
+        OPENVINO_THROW("LES uploads require the OpenCL runtime");
+    #endif
         OPENVINO_ASSERT(_reservations->complete(*_reservation), "LES reservation became stale before GPUReady");
         OPENVINO_ASSERT(_demand_shadow->complete(*_shadow_reservation), "LES shadow reservation became stale");
         if (auto* perf = moe_otd::get_perf_counters()) {
