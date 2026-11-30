@@ -110,9 +110,9 @@
 // barrier, weight / epilogue prefetch, exact 16-bit dequant.
 //
 // C[m,n] = epilogue( sum_k A[m,k] * ( (u2_weight[g,n,kk] - zp[g,n]) * scale[g,n] ) ), g = k / 64.
-// Requires N % (16*NCOL) == 0 and K % 64 == 0 (as the original). M is arbitrary (rows >= M read as 0
-// through the buffer bounds check and are never stored); a partial last column work-group keeps its
-// surplus threads in every barrier but skips their weight loads and stores.
+// Requires N % (16*NCOL) == 0 and K % 64 == 0 (as the original). M is arbitrary (rows >= M are
+// zero-filled via an explicit bounds check on M and never stored); a partial last column work-group
+// keeps its surplus threads in every barrier but skips their weight loads and stores.
 
 #ifndef NCOL
 #define NCOL 2          // 16-wide column blocks per thread
@@ -262,12 +262,12 @@ inline void store_hpiece(unsigned slm_off, vector<ushort, 128> shifts, hpiece_ra
 
 
 extern "C" _GENX_MAIN_ void
-KERNEL_NAME(SurfaceIndex A [[type("buffer_t")]],       // half  [M, K]
-           SurfaceIndex Wq [[type("buffer_t")]],      // uchar [KG, N, GS/4]  (WLAYOUT 1: [N, K/4])
-           SurfaceIndex scales [[type("buffer_t")]],  // half  [KG, N]        (WLAYOUT 1: [N, KG])
-           SurfaceIndex zps [[type("buffer_t")]],     // uchar [KG, N]        (WLAYOUT 1: [N, KG])
-           SurfaceIndex epi [[type("buffer_t")]],     // float [M, N] (EPI_F16: half [M, N])
-           SurfaceIndex C [[type("buffer_t")]],       // float [M, N]
+KERNEL_NAME(const half* A [[type("svmptr_t")]],       // half  [M, K]
+           const uchar* Wq [[type("svmptr_t")]],      // uchar [KG, N, GS/4]  (WLAYOUT 1: [N, K/4])
+           const half* scales [[type("svmptr_t")]],   // half  [KG, N]        (WLAYOUT 1: [N, KG])
+           const uchar* zps [[type("svmptr_t")]],     // uchar [KG, N]        (WLAYOUT 1: [N, KG])
+           const void* epi [[type("svmptr_t")]],      // float [M, N] (EPI_F16: half [M, N])
+           void* C [[type("svmptr_t")]],              // float [M, N]
            int M, int K, int N, int epi_mode) {
   cm_slm_init(SLM_BYTES);
 
@@ -355,13 +355,17 @@ KERNEL_NAME(SurfaceIndex A [[type("buffer_t")]],       // half  [M, K]
   // with slice parity `par`.
   auto fetch = [&](unsigned ao, unsigned gN, int par) {
     #pragma unroll
-    for (int r = 0; r < ARPT; r++)
-      ast.row(r) = cm_load<uint, KS / 2>(A, ao + (unsigned)r * K2);
+    for (int r = 0; r < ARPT; r++) {
+      if (m_wg + tl * ARPT + r < M)
+        ast.row(r) = cm_ptr_load<uint, KS / 2>(reinterpret_cast<const uint*>(A), ao + (unsigned)r * K2);
+      else
+        ast.row(r) = 0;
+    }
 #if WLAYOUT == 0
     if (w_ok) {
-      raw.pw = cm_load<ushort, VectorSize::N1, DataSize::U16>(Wq, pw_off + (gN * (unsigned)GB + (unsigned)(par * 8)));
-      raw.sc.format<uint>() = cm_load<uint, 8>(scales, (gN + (unsigned)ncol_h) * 2u);
-      raw.zp.format<uint>() = cm_load<uint, 4>(zps, gN + (unsigned)ncol_h);
+      raw.pw = cm_ptr_load<ushort, VectorSize::N1, DataSize::U16>(reinterpret_cast<const ushort*>(Wq), pw_off + (gN * (unsigned)GB + (unsigned)(par * 8)));
+      raw.sc.format<uint>() = cm_ptr_load<uint, 8>(reinterpret_cast<const uint*>(scales), (gN + (unsigned)ncol_h) * 2u);
+      raw.zp.format<uint>() = cm_ptr_load<uint, 4>(reinterpret_cast<const uint*>(zps), gN + (unsigned)ncol_h);
     }
 #else
     // On the group's first slice: every L1WG groups reload my 4 columns' weight lines, every L1SG
@@ -369,23 +373,27 @@ KERNEL_NAME(SurfaceIndex A [[type("buffer_t")]],       // half  [M, K]
     // group is a contiguous run). The second slice dequantizes the other 8 bytes of raw.w.
     if (w4_ok && par == 0) {
       const unsigned gw = gN % L1WG, gs = gN % L1SG;
-      if (gw == 0) {                                               // gathers are at most N8 per lane
-        wline.select<32, 1>(0) = cm_load<uint, VectorSize::N8, DataSize::U32>(Wq, w_off4 + gN * (unsigned)GB);
-        wline.select<32, 1>(32) = cm_load<uint, VectorSize::N8, DataSize::U32>(Wq, w_off4 + (gN * (unsigned)GB + 32u));
+      if ((gN - gw) + L1WG <= (unsigned)KG) {
+        if (gw == 0) {                                             // gathers are at most N8 per lane
+          wline.select<32, 1>(0) = cm_ptr_load<uint, VectorSize::N8, DataSize::U32>(reinterpret_cast<const uint*>(Wq), w_off4 + gN * (unsigned)GB);
+          wline.select<32, 1>(32) = cm_ptr_load<uint, VectorSize::N8, DataSize::U32>(reinterpret_cast<const uint*>(Wq), w_off4 + (gN * (unsigned)GB + 32u));
+        }
+        raw.w = wline.select<16, 1>(gw * 16);
+      } else {
+        raw.w = cm_ptr_load<uint, VectorSize::N4, DataSize::U32>(reinterpret_cast<const uint*>(Wq), w_off4 + gN * (unsigned)GB);
       }
-      raw.w = wline.select<16, 1>(gw * 16);
-      if (l1wide) {
+      if (l1wide && (gN - gs) + L1SG <= (unsigned)KG) {
         // 16 groups of scales are N8 dwords and of zero points N4 dwords ([dword e][column] -> group
         // 2e+h / 4e+b): U16 / U8 vector gathers and gathers above N8 do not legalize.
         if (gs == 0) {
-          scl = cm_load<uint, VectorSize::N8, DataSize::U32>(scales, sc_off4 + gN * 2u);
-          zpl = cm_load<uint, VectorSize::N4, DataSize::U32>(zps, zp_off4 + gN);
+          scl = cm_ptr_load<uint, VectorSize::N8, DataSize::U32>(reinterpret_cast<const uint*>(scales), sc_off4 + gN * 2u);
+          zpl = cm_ptr_load<uint, VectorSize::N4, DataSize::U32>(reinterpret_cast<const uint*>(zps), zp_off4 + gN);
         }
         raw.sc = scl.format<ushort>().select<4, 2>((gs / 2) * 8 + (gs % 2));
         raw.zp = zpl.format<uchar>().select<4, 4>((gs / 4) * 16 + (gs % 4));
-      } else {                                                     // KG % 4 != 0: rows not dword aligned
-        raw.sc = cm_load<ushort, VectorSize::N1, DataSize::U16>(scales, sc_off4 + gN * 2u);
-        raw.zp = cm_load<uchar, VectorSize::N1, DataSize::U8>(zps, zp_off4 + gN);
+      } else {                                                     // tail or KG % 4 != 0: rows not dword aligned
+        raw.sc = cm_ptr_load<ushort, VectorSize::N1, DataSize::U16>(reinterpret_cast<const ushort*>(scales), sc_off4 + gN * 2u);
+        raw.zp = cm_ptr_load<uchar, VectorSize::N1, DataSize::U8>(zps, zp_off4 + gN);
       }
     }
 #endif
@@ -409,32 +417,40 @@ KERNEL_NAME(SurfaceIndex A [[type("buffer_t")]],       // half  [M, K]
 #if WLAYOUT == 0
     if (w_ok && jh == 0) {
       const unsigned gn = gNp + (unsigned)ncol_h;
-      cm_prefetch<64, DataSize::U32, CacheHint::Cached, CacheHint::Cached>(Wq, gn * (unsigned)GB);
-      cm_prefetch<8, DataSize::U32, CacheHint::Cached, CacheHint::Cached>(scales, gn * 2u);
-      cm_prefetch<4, DataSize::U32, CacheHint::Cached, CacheHint::Cached>(zps, gn);
+      cm_ptr_prefetch<64, DataSize::U32, CacheHint::Cached, CacheHint::Cached>(reinterpret_cast<const unsigned*>(Wq), gn * (unsigned)GB);
+      cm_ptr_prefetch<8, DataSize::U32, CacheHint::Cached, CacheHint::Cached>(reinterpret_cast<const unsigned*>(scales), gn * 2u);
+      cm_ptr_prefetch<4, DataSize::U32, CacheHint::Cached, CacheHint::Cached>(reinterpret_cast<const unsigned*>(zps), gn);
     }
 #elif L1PF == 2
     // Chunked: every L1PC groups, the next L1PC groups of my 4 columns -- L1PC*16 B = 4 adjacent lines
     // per column for L1PC = 16 -- L1PD groups ahead, so DRAM sees whole runs of each column's row.
     const unsigned gq = gNp - (unsigned)(PFD - 1) + (unsigned)L1PD;     // = current group + L1PD
     if (w4_ok && gq % L1PC == 0 && gq < (unsigned)KG) {
-      vector<uint, 4 * (L1PC / 4)> po;
-      #pragma unroll
-      for (int l = 0; l < L1PC / 4; l++)
-        po.select<4, 1>(l * 4) = w_off4 + (gq * (unsigned)GB + (unsigned)(l * 64));
-      cm_prefetch<VectorSize::N1, DataSize::U32, CacheHint::Cached, CacheHint::Cached>(Wq, po);
-      cm_prefetch<VectorSize::N1, DataSize::U32, CacheHint::Cached, CacheHint::Cached>(
+      if (gq + (unsigned)L1PC <= (unsigned)KG) {
+        vector<uint, 4 * (L1PC / 4)> po;
+        #pragma unroll
+        for (int l = 0; l < L1PC / 4; l++)
+          po.select<4, 1>(l * 4) = w_off4 + (gq * (unsigned)GB + (unsigned)(l * 64));
+        cm_ptr_prefetch<VectorSize::N1, DataSize::U32, CacheHint::Cached, CacheHint::Cached>(Wq, po);
+      } else {
+        #pragma unroll
+        for (int l = 0; l < L1PC / 4; l++)
+          if (gq + (unsigned)(4 * l) < (unsigned)KG)
+            cm_ptr_prefetch<VectorSize::N1, DataSize::U32, CacheHint::Cached, CacheHint::Cached>(
+                Wq, w_off4 + (gq * (unsigned)GB + (unsigned)(l * 64)));
+      }
+      cm_ptr_prefetch<VectorSize::N1, DataSize::U32, CacheHint::Cached, CacheHint::Cached>(
           scales, (sc_off4 + gq * 2u) & ~3u);
-      cm_prefetch<VectorSize::N1, DataSize::U32, CacheHint::Cached, CacheHint::Cached>(
+      cm_ptr_prefetch<VectorSize::N1, DataSize::U32, CacheHint::Cached, CacheHint::Cached>(
           zps, (zp_off4 + gq) & ~3u);
     }
 #elif L1PF
     if (w4_ok) {                                                  // my 4 columns, one group
-      cm_prefetch<VectorSize::N1, DataSize::U32, CacheHint::Cached, CacheHint::Cached>(
+      cm_ptr_prefetch<VectorSize::N1, DataSize::U32, CacheHint::Cached, CacheHint::Cached>(
           Wq, w_off4 + gNp * (unsigned)GB);
-      cm_prefetch<VectorSize::N1, DataSize::U32, CacheHint::Cached, CacheHint::Cached>(
+      cm_ptr_prefetch<VectorSize::N1, DataSize::U32, CacheHint::Cached, CacheHint::Cached>(
           scales, (sc_off4 + gNp * 2u) & ~3u);
-      cm_prefetch<VectorSize::N1, DataSize::U32, CacheHint::Cached, CacheHint::Cached>(
+      cm_ptr_prefetch<VectorSize::N1, DataSize::U32, CacheHint::Cached, CacheHint::Cached>(
           zps, (zp_off4 + gNp) & ~3u);
     }
 #endif
@@ -490,11 +506,11 @@ KERNEL_NAME(SurfaceIndex A [[type("buffer_t")]],       // half  [M, K]
       if (m0 + er < M)
 #if EPI_F16
         // Transposed prefetch only supports U32/U64 granularity: same bytes, half the word count.
-        cm_prefetch<NCOL * 8, DataSize::U32, CacheHint::Uncached, CacheHint::Cached>(
-            epi, ((unsigned)(m0 + er) * N + n_base) * 2u);
+        cm_ptr_prefetch<NCOL * 8, DataSize::U32, CacheHint::Uncached, CacheHint::Cached>(
+            reinterpret_cast<const unsigned*>(epi), ((unsigned)(m0 + er) * N + n_base) * 2u);
 #else
-        cm_prefetch<NCOL * 16, DataSize::U32, CacheHint::Uncached, CacheHint::Cached>(
-            epi, ((unsigned)(m0 + er) * N + n_base) * 4u);
+        cm_ptr_prefetch<NCOL * 16, DataSize::U32, CacheHint::Uncached, CacheHint::Cached>(
+            reinterpret_cast<const unsigned*>(epi), ((unsigned)(m0 + er) * N + n_base) * 4u);
 #endif
       er++;
       epf_ao += EPS * KS * 2;
@@ -547,12 +563,12 @@ KERNEL_NAME(SurfaceIndex A [[type("buffer_t")]],       // half  [M, K]
         matrix<half, 8, NCOL * 16> eh;
         #pragma unroll
         for (int i = 0; i < 8; i++)
-          eh.row(i).format<uint>() = cm_load<uint, NCOL * 8>(epi, ((unsigned)(mb + i) * N + (unsigned)n_base) * 2u);
+          eh.row(i).format<uint>() = cm_ptr_load<uint, NCOL * 8>(reinterpret_cast<const uint*>(epi), ((unsigned)(mb + i) * N + (unsigned)n_base) * 2u);
         ev = eh;                                                    // widen half -> float
 #else
         #pragma unroll
         for (int i = 0; i < 8; i++)
-          ev.row(i) = cm_load<float, NCOL * 16>(epi, ((unsigned)(mb + i) * N + (unsigned)n_base) * 4u);
+          ev.row(i) = cm_ptr_load<float, NCOL * 16>(reinterpret_cast<const float*>(epi), ((unsigned)(mb + i) * N + (unsigned)n_base) * 4u);
 #endif
       }
       #pragma unroll
@@ -572,11 +588,11 @@ KERNEL_NAME(SurfaceIndex A [[type("buffer_t")]],       // half  [M, K]
       matrix<half, 8, NCOL * 16> hv = ov;                            // round to nearest even
       #pragma unroll
       for (int i = 0; i < 8; i++)
-        cm_store<uint, NCOL * 8>(C, ((unsigned)(mb + i) * N + (unsigned)n_base) * 2u, hv.row(i).format<uint>());
+        cm_ptr_store<uint, NCOL * 8>(reinterpret_cast<uint*>(C), ((unsigned)(mb + i) * N + (unsigned)n_base) * 2u, hv.row(i).format<uint>());
 #else
       #pragma unroll
       for (int i = 0; i < 8; i++)
-        cm_store<float, NCOL * 16>(C, ((unsigned)(mb + i) * N + (unsigned)n_base) * 4u, ov.row(i));
+        cm_ptr_store<float, NCOL * 16>(reinterpret_cast<float*>(C), ((unsigned)(mb + i) * N + (unsigned)n_base) * 4u, ov.row(i));
 #endif
     } else {
       // M tail: row by row, rows >= M are never touched (as in the original).
@@ -592,14 +608,14 @@ KERNEL_NAME(SurfaceIndex A [[type("buffer_t")]],       // half  [M, K]
             // Transposed load only supports U32/U64 granularity: load as uint, reinterpret as half.
             vector<half, 16> eh;
             if (epi_mode != 0)
-              eh.format<uint>() = cm_load<uint, 8>(epi, off / 2u);
+              eh.format<uint>() = cm_ptr_load<uint, 8>(reinterpret_cast<const uint*>(epi), off / 2u);
             vector<float, 16> ef = eh;                                // widen half -> float
 #endif
             if (epi_mode == 1) {
 #if EPI_F16
               v += ef;
 #else
-              v += cm_load<float, 16>(epi, off);
+              v += cm_ptr_load<float, 16>(reinterpret_cast<const float*>(epi), off);
 #endif
             } else if (epi_mode == 2) {
               vector<float, 16> e = cm_exp(v * -1.4426950408889634f);
@@ -607,14 +623,14 @@ KERNEL_NAME(SurfaceIndex A [[type("buffer_t")]],       // half  [M, K]
 #if EPI_F16
               v *= ef;
 #else
-              v *= cm_load<float, 16>(epi, off);
+              v *= cm_ptr_load<float, 16>(reinterpret_cast<const float*>(epi), off);
 #endif
             }
 #if OUT_F16
             vector<half, 16> h = v;                                    // round to nearest even
-            cm_store<uint, 8>(C, ((unsigned)m * N + (unsigned)(n_base + cb * 16)) * 2u, h.format<uint>());
+            cm_ptr_store<uint, 8>(reinterpret_cast<uint*>(C), ((unsigned)m * N + (unsigned)(n_base + cb * 16)) * 2u, h.format<uint>());
 #else
-            cm_store<float, 16>(C, off, v);
+            cm_ptr_store<float, 16>(reinterpret_cast<float*>(C), off, v);
 #endif
           }
         }
