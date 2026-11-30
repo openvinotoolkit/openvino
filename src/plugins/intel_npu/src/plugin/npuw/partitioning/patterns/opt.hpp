@@ -7,6 +7,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 
 #include "openvino/openvino.hpp"
@@ -19,6 +20,9 @@ namespace npuw {
 namespace patterns {
 namespace opt {
 
+// Embeddings narrower than this are not worth moving to the host gather
+constexpr std::size_t MIN_HOST_GATHER_HIDDEN_SIZE = 2048;
+
 struct Context {
     std::string pmm_dims;
     bool is_spatial = false;
@@ -28,6 +32,13 @@ struct Context {
     using PPtr = std::shared_ptr<ov::op::v0::Parameter>;
     using NPtr = std::shared_ptr<ov::Node>;
     using CPtr = std::shared_ptr<ov::op::v0::Constant>;
+
+    // Parameters [0, param_base_idx) of model are function inputs, not closures.
+    // Passes must not change them.
+    const std::shared_ptr<const ov::Model> model;
+    const std::size_t param_base_idx;
+    Context(std::shared_ptr<const ov::Model> model, std::size_t param_base_idx);
+    bool is_closure(const PPtr& param) const;
 
     using Axes = std::vector<std::size_t>;
     std::map<PPtr, Axes> closures_to_permute;
@@ -285,6 +296,7 @@ public:
 
 // UntangleConst
 void untangleConst(std::shared_ptr<ov::Model> model);
+void untangleWeightConverts(const std::shared_ptr<ov::Model>& model);
 
 }  // namespace opt
 }  // namespace patterns

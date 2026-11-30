@@ -1,5 +1,7 @@
 # Building and validating the GGUF frontend
 
+Run commands from the repository root. Shorthand paths below are relative to `src/frontends/gguf/`.
+
 Use the repository [build prerequisites](../../../../docs/dev/build.md). GGUF defaults to enabled
 (`ENABLE_OV_GGUF_FRONTEND=ON`); C++ tests require `ENABLE_TESTS=ON` and a shared-library build.
 This Linux single-configuration example puts binaries and libraries in an explicit directory:
@@ -7,6 +9,7 @@ This Linux single-configuration example puts binaries and libraries in an explic
 ```sh
 cmake -S . -B build-gguf -DCMAKE_BUILD_TYPE=Release \
   -DENABLE_OV_GGUF_FRONTEND=ON -DENABLE_TESTS=ON -DBUILD_SHARED_LIBS=ON \
+  -DCMAKE_COMPILE_WARNING_AS_ERROR=ON \
   -DCMAKE_RUNTIME_OUTPUT_DIRECTORY="$PWD/build-gguf/bin" \
   -DCMAKE_LIBRARY_OUTPUT_DIRECTORY="$PWD/build-gguf/bin"
 cmake --build build-gguf --target ov_gguf_frontend_tests ov_gguf_architecture_library_tests --parallel
@@ -27,13 +30,37 @@ Multi-configuration generators can add a configuration subdirectory.
 | mmproj | `GGUFMMProj`, `GGUFMMProjAccuracy`, `GGUFMMProjDynamicAccuracy`; relevant real-checkpoint tests |
 | Extension API or packaging | Builder/extension tests plus the separate architecture-library binary and actual shipped plugin |
 | Weight conversion | Weight/dequantization tests and checkpoint comparisons with recorded precision settings |
+| GGUF parsing or shard discovery | `GGUFParser`, `GGUFShards`, then the full frontend binary |
 
 Use `--gtest_list_tests` for exact parameterized names; filter while iterating, for example
 `--gtest_filter='GGUFOps.Scale*'`. A narrowed filter skips the operation-coverage gate. That gate
 runs in environment teardown, so inspect the process exit status even if no individual test failed.
 Shared changes require the affected architecture/projector numerical and structural regressions.
 
+The Cohere2 and Gemma3n PagedAttention parity tests require FP16 KV caches and skip on ARM64,
+whose CPU PagedAttention executor does not support that cache precision. Their architecture
+conversion and stateful SDPA tests still run there. FP32-cache ARM64 PA equivalence is not
+established by these tests.
+
+`GGUFShards` covers discovery from either shard, unordered explicit lists, renamed files in
+different directories, metadata-only first shards, mapping lifetime, invalid or incomplete
+shard sets, repeated scalar/array metadata, and conversion equivalence with a single-file model,
+including Unicode filenames. Its generated fixtures use
+the standard `split.no` (u16), `split.count` (u16) and `split.tensors.count` (i32) metadata.
+
 ## Fixtures and oracles
+
+Regenerate the Q8_1 weight fixtures with a clean llama.cpp checkout at
+`476c01efe88aad7880a8132d5d3a415f2ca75139` and its freshly built `libggml-base`:
+
+```sh
+python3 src/frontends/gguf/tests/gen_q8_1_accuracy.py \
+  --llama-cpp /path/to/llama.cpp --library /path/to/libggml-base.so
+```
+
+The generator calls ggml's Q8_1 reference quantizer, then copies each block's F16 scale
+and signed codes into Q8_0 blocks for real ggml dequantization. Q8_1 has no `to_float`
+callback. The committed arrays and provenance JSON require no ggml dependency in unit tests.
 
 Small NPZ/NPY numerical references are committed and work offline. Missing numerical references
 fail their tests. Architecture header fixtures are generated separately; if none are present,
@@ -101,9 +128,15 @@ Keep registration, structural conversion, numerical agreement, and application f
 as separate evidence. A new architecture needs a nonzero oracle fixture and a real-checkpoint
 comparison; exercise relevant positions, sizes, cache appends/resets, and adaptation paths.
 
-| Check | Acceptance and limit |
+For each model architecture, a working F32/F16 reference path establishes
+architecture support. Implemented quantized formats remain enabled even when their
+checkpoint comparison falls below the numerical or greedy agreement thresholds.
+Record those failed comparisons as accuracy limitations; do not relabel them as
+parity passes. Unsupported tensor encodings and graph/runtime errors remain failures.
+
+| Check | Numerical parity threshold and limit |
 |---|---|
-| Native decoder F32 fixture | Full-logit normalized MSE below `1e-5`; F32 inference, F16 KV, activation quantization disabled |
+| Native decoder F32 fixture | Full-logit normalized MSE below `1e-5`; Gemma3n uses `2e-5` (`3e-4` on ARM64) with every-step greedy equality; F32 inference, F16 KV, activation quantization disabled |
 | Native real decoder replay | Same first prediction and at least 90% matching greedy choices over prefill plus 12 reference-token steps; record full-logit errors |
 | mmproj fixture | Raw and adapted embeddings, normalized MSE below `1e-5`; dynamic cases reuse one compiled model |
 | mmproj real checkpoint | CPU NMSE below `1e-5` unless an explicit model-list override documents the reason; other devices are not calibrated to the CPU limit |
@@ -114,6 +147,24 @@ does not erase a failed comparison against quantized CPU arithmetic, and coheren
 does not establish encoder accuracy or broad answer quality.
 
 CI runs the two C++ binaries through [Smart CI's GGUF component gate](../../../../.github/workflows/job_cxx_unit_tests.yml).
+The jobs invoke GTest directly and upload XML reports. Fixture availability and
+conversion expectations are checked by the architecture suite itself. Run the
+same binaries locally with `--gtest_filter` while editing; use GHA for broader
+coverage and inspect test counts and skips in its artifacts.
 [Model-hub CI](../../../../.github/workflows/job_gguf_models_tests.yml) runs checkpoint lists;
 [llama.cpp compatibility CI](../../../../.github/workflows/job_gguf_llamacpp_validation.yml) records
 the backend revision, operator tests, state scenarios, and exclusions. These validate different contracts.
+
+[GenAI acceptance CI](../../../../.github/workflows/job_gguf_genai_validation.yml)
+uses this workflow's OpenVINO package and wheels and a pinned companion GenAI
+commit on a 4-core/16-GB runner. Precommit runs generated tiny decoder, MoE and
+recurrent models across SDPA, PA, AUTO and continuous batching, plus tiny GGUF
+tokenizer, input, beam-search, streaming and saved-IR regressions. The multimodal
+pytest harness builds an independent pinned llama.cpp CPU oracle, converts pinned
+tiny checkpoints, and runs square/JPEG, SDPA/PA, single/multiple media, video/audio,
+chat, cancellation/reset and beam-search cases. Separate checks cover Optimum
+directory/map loading. Scheduled runs also enable the real Qwen3.5 pure Q4_0 fixture
+through `run-real-models`; precommit uses tiny models only.
+Acceptance reports record required coverage and source/precision provenance;
+Q4_K_M is excluded from accuracy gates pending the plugin fix. Known Gemma4
+window and Unified prefix-cache parity gaps remain documented in [mmproj.md](mmproj.md).

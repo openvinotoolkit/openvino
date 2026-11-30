@@ -1,4 +1,4 @@
-﻿// Copyright (C) 2018-2026 Intel Corporation
+// Copyright (C) 2018-2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
 
@@ -9,6 +9,11 @@
 #include "kernel_selector_utils.h"
 
 namespace kernel_selector {
+namespace {
+bool is_3d_output_layout(DataLayout l) {
+    return l == DataLayout::bfyx || l == DataLayout::byxf;
+}
+}  // namespace
 ParamsKey FullyConnected_bfyx_Ref::GetSupportedKey() const {
     ParamsKey k;
     k.EnableInputDataType(Datatype::F16);
@@ -25,6 +30,7 @@ ParamsKey FullyConnected_bfyx_Ref::GetSupportedKey() const {
     k.EnableInputWeightsType(WeightsType::UINT8);
     k.EnableInputWeightsType(WeightsType::INT8);
     k.EnableInputWeightsType(WeightsType::UINT2);
+    k.EnableInputWeightsType(WeightsType::UINT3);
     k.EnableInputWeightsType(WeightsType::UINT4);
     k.EnableInputWeightsType(WeightsType::INT4);
     k.EnableAllInputLayout();
@@ -33,6 +39,7 @@ ParamsKey FullyConnected_bfyx_Ref::GetSupportedKey() const {
     k.EnableOutputLayout(DataLayout::bf);
     k.EnableOutputLayout(DataLayout::fb);
     k.EnableOutputLayout(DataLayout::bfyx);
+    k.EnableOutputLayout(DataLayout::byxf);
     k.EnableBiasPerOutput();
     k.EnableBiasPerFeature();
     k.EnableNonBiasTerm();
@@ -46,11 +53,12 @@ ParamsKey FullyConnected_bfyx_Ref::GetSupportedKey() const {
 }
 
 FullyConnected_bfyx_Ref::DispatchData FullyConnected_bfyx_Ref::SetDefault(const fully_connected_params& params,
-                                                                          int, int /*kernel_number*/) const {
+                                                                          int /*autoTuneIndex*/,
+                                                                          int /*kernel_number*/) const {
     auto dispatchData = Parent::SetDefault(params);
 
     std::vector<size_t> global = { params.outputs[0].Feature().v, params.outputs[0].Batch().v, 1 };
-    if (params.outputs[0].GetLayout() == DataLayout::bfyx) {
+    if (is_3d_output_layout(params.outputs[0].GetLayout())) {
         global = { params.outputs[0].Feature().v, params.outputs[0].Y().v, params.outputs[0].Batch().v };
     }
 
@@ -75,7 +83,7 @@ JitConstants FullyConnected_bfyx_Ref::GetJitConstants(const fully_connected_para
                                   ? Datatype::F32
                                   : GetAccumulatorType(params);
     Datatype activation_dt = GetActivationType(params);
-    if (params.outputs[0].GetLayout() == DataLayout::bfyx) {
+    if (is_3d_output_layout(params.outputs[0].GetLayout())) {
         jit.AddConstant(MakeJitConstant("OUTPUT_3D", true));
     }
     jit.Merge(MakeTypeJitConstants(activation_dt, "ACTIVATION"));
@@ -89,9 +97,19 @@ JitConstants FullyConnected_bfyx_Ref::GetJitConstants(const fully_connected_para
         jit.Merge(make_sub_byte_packed_type_jit_constant("UINT2_PACKED_TYPE", wt, 4));
     }
 
+    if (params.compressed && params.has_decompression_zp && !params.scalar_zp) {
+        const auto zp_type = params.decompression_zero_point.GetDType();
+        const bool packed_int4 = zp_type == Datatype::INT4 || zp_type == Datatype::UINT4;
+        jit.AddConstant(MakeJitConstant("DECOMPRESSION_ZP_PACKED_INT4", packed_int4));
+        if (packed_int4) {
+            const auto packed_type = zp_type == Datatype::INT4 ? WeightsType::INT4 : WeightsType::UINT4;
+            jit.Merge(make_sub_byte_packed_type_jit_constant("DECOMPRESSION_ZP_PACKED_TYPE", packed_type, 2));
+        }
+    }
+
     if (!params.fused_ops.empty()) {
         std::vector<std::string> idx_order = { "b", "ofm", "0", "0" };
-        if (params.outputs[0].GetLayout() == DataLayout::bfyx) {
+        if (is_3d_output_layout(params.outputs[0].GetLayout())) {
             idx_order = { "b", "ofm", "oym", "0" };
         }
         FusedOpsConfiguration conf = { "", idx_order, "dequantized", activation_dt, 1 };
@@ -126,7 +144,7 @@ bool FullyConnected_bfyx_Ref::Validate(const Params& params) const {
     const auto& fc_params = static_cast<const fully_connected_params&>(params);
 
     // We don't support 4d output
-    if (fc_params.outputs[0].GetLayout() == DataLayout::bfyx && fc_params.outputs[0].X().v > 1) {
+    if (is_3d_output_layout(fc_params.outputs[0].GetLayout()) && fc_params.outputs[0].X().v > 1) {
         DO_NOT_USE_THIS_KERNEL(params.layerID);
     }
 
