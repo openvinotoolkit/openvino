@@ -38,9 +38,54 @@
 #ifdef CPU_DEBUG_CAPS
 #    include "utils/debug_capabilities.h"
 #endif
+#if defined(OPENVINO_ARCH_X86_64)
+#    include <oneapi/dnnl/dnnl_common_types.h>
+
+#    include "common/dnnl_thread.hpp"  // IWYU pragma: keep (defines PRAGMA_OMP_SIMD used by cpu_reorder_pd.hpp)
+#    include "common/primitive_desc_iface.hpp"
+#    include "cpu/x64/jit_uni_reorder.hpp"
+#endif
 using namespace dnnl;
 
 namespace ov::intel_cpu::node {
+
+namespace {
+// True when, ignoring unit dims, the innermost dimension of the output is not the innermost dimension of the
+// input. The generic permute kernel copies such transposes element by element.
+bool innermostDimChanges(const VectorDims& srcDims, const VectorDims& order) {
+    size_t srcInner = srcDims.size();
+    for (size_t i = srcDims.size(); i-- > 0;) {
+        if (srcDims[i] != 1) {
+            srcInner = i;
+            break;
+        }
+    }
+    if (srcInner == srcDims.size()) {
+        return false;
+    }
+    for (size_t i = order.size(); i-- > 0;) {
+        if (srcDims[order[i]] != 1) {
+            return order[i] != srcInner;
+        }
+    }
+    return false;
+}
+
+#if defined(OPENVINO_ARCH_X86_64)
+// True when the created oneDNN JIT reorder runs the transpose in 16x16 tiles (dst-contiguous x src-contiguous).
+// Other reorder kernels can be slower than the permute kernel.
+bool isBlockedReorderKernel(const dnnl::primitive& reorder) {
+    const auto* pd =
+        dynamic_cast<const dnnl::impl::cpu::x64::jit_uni_reorder_t::pd_t*>(reorder.get_primitive_desc()->impl().get());
+    if (pd == nullptr) {
+        return false;
+    }
+    constexpr dnnl::memory::dim blockSize = 16;
+    const auto& prb = pd->ker_desc_.prb;
+    return prb.ndims >= 2 && prb.n(0) == blockSize && prb.n(1) == blockSize && prb.os(0) == 1 && prb.is(1) == 1;
+}
+#endif
+}  // namespace
 
 bool Transpose::isSupportedOperation(const std::shared_ptr<const ov::Node>& op, std::string& errorMessage) noexcept {
     try {
@@ -177,26 +222,10 @@ void Transpose::prepareParams() {
     }
 
     if (performAsReorder) {
-        //  Transpose(order={0,3,1,2}) can be performed as Reorder(acdb=>abcd)
-        auto srcMemPtr = getSrcMemoryAtPort(INPUT_DATA_IDX);
-        auto dstMemPtr = getDstMemoryAtPort(0);
-        auto dstDesc = dstMemPtr->getDescWithType<DnnlMemoryDesc>()->getDnnlDesc();
-        auto srcDesc = dnnl::memory::desc(dstDesc.get_dims(), dstDesc.get_data_type(), memory::format_tag::acdb);
-        auto result = getReorderPrim(context->getParamsCache(), getEngine(), srcDesc, dstDesc);
-        CPU_NODE_ASSERT(result, "reorder primitive descriptor was not found.");
-        prim = result;
-
-        getSelectedPrimitiveDescriptor()->setImplementationType(
-            parse_impl_name(DnnlExtensionUtils::query_impl_info_str(prim.get_primitive_desc())));
-
-        primArgs = {{DNNL_ARG_SRC, srcMemPtr->getPrimitive()}, {DNNL_ARG_DST, dstMemPtr->getPrimitive()}};
-#ifdef CPU_DEBUG_CAPS
-        if (prim) {
-            const auto* pd = prim.get_primitive_desc();
-            DEBUG_LOG("verbose##", getName(), "##", DnnlExtensionUtils::query_pd_info(pd), "\n");
+        if (prepareReorder()) {
+            return;
         }
-#endif
-        return;
+        CPU_NODE_ASSERT(reorderIsOptional, "reorder primitive descriptor was not found.");
     }
 
     auto srcDesc = getParentEdgeAt(INPUT_DATA_IDX)->getMemory().getDescWithType<BlockedMemoryDesc>();
@@ -230,6 +259,48 @@ void Transpose::prepareParams() {
     execPtr = result.first;
 }
 
+bool Transpose::prepareReorder() {
+    prim = {};
+    auto srcMemPtr = getSrcMemoryAtPort(INPUT_DATA_IDX);
+    auto dstMemPtr = getDstMemoryAtPort(0);
+    const auto& srcDims = srcMemPtr->getStaticDims();
+    // The optional case is worth a reorder only when the permute kernel would copy element by element
+    if (reorderIsOptional && !innermostDimChanges(srcDims, order)) {
+        return false;
+    }
+
+    // Reorder from the source viewed with the destination dims: source axis order[i] becomes axis i.
+    // For order {0,3,1,2} this is the acdb => abcd reorder.
+    std::vector<int> axes(order.size());
+    for (size_t i = 0; i < order.size(); i++) {
+        axes[order[i]] = static_cast<int>(i);
+    }
+    const auto srcDesc = srcMemPtr->getDescWithType<DnnlMemoryDesc>()->getDnnlDesc().permute_axes(axes);
+    const auto dstDesc = dstMemPtr->getDescWithType<DnnlMemoryDesc>()->getDnnlDesc();
+
+    auto reorder = getReorderPrim(context->getParamsCache(), getEngine(), srcDesc, dstDesc);
+    if (!reorder) {
+        return false;
+    }
+#if defined(OPENVINO_ARCH_X86_64)
+    // Only a reorder that runs in 16x16 tiles is known to be faster than the permute kernel
+    if (reorderIsOptional && !isBlockedReorderKernel(reorder)) {
+        return false;
+    }
+#endif
+    if (!reorderIsOptional) {
+        getSelectedPrimitiveDescriptor()->setImplementationType(
+            parse_impl_name(DnnlExtensionUtils::query_impl_info_str(reorder.get_primitive_desc())));
+    }
+
+    prim = reorder;
+    primArgs = {{DNNL_ARG_SRC, srcMemPtr->getPrimitive()}, {DNNL_ARG_DST, dstMemPtr->getPrimitive()}};
+#ifdef CPU_DEBUG_CAPS
+    DEBUG_LOG("verbose##", getName(), "##", DnnlExtensionUtils::query_pd_info(reorder.get_primitive_desc()), "\n");
+#endif
+    return true;
+}
+
 void Transpose::createPrimitive() {
     if (isOptimized) {
         return;
@@ -241,9 +312,9 @@ void Transpose::createPrimitive() {
     CPU_NODE_ASSERT(srcMemPtr, "Input memory is null.");
     CPU_NODE_ASSERT(getSelectedPrimitiveDescriptor(), "Preferable primitive descriptor was not set.");
 
-    if (getParentEdgeAt(INPUT_DATA_IDX)->getMemory().getDesc().hasLayoutType(LayoutType::ncsp) &&
-        getChildEdgeAt(0)->getMemory().getDesc().hasLayoutType(LayoutType::ncsp) &&
-        order == std::vector<size_t>{0, 3, 1, 2}) {
+    const bool plainLayouts = getParentEdgeAt(INPUT_DATA_IDX)->getMemory().getDesc().hasLayoutType(LayoutType::ncsp) &&
+                              getChildEdgeAt(0)->getMemory().getDesc().hasLayoutType(LayoutType::ncsp);
+    if (plainLayouts && order == std::vector<size_t>{0, 3, 1, 2}) {
         performAsReorder = true;
     }
 
@@ -254,7 +325,23 @@ void Transpose::createPrimitive() {
     }
 #endif
 
-    if (!performAsReorder) {
+#if defined(OPENVINO_ARCH_X86_64)
+    // Other orders try the reorder per shape in prepareParams() (only when it runs in 16x16 tiles) and otherwise
+    // fall back to the permute kernel.
+    if (!performAsReorder && plainLayouts && order.size() >= 2 && order.size() <= DNNL_MAX_NDIMS &&
+        any_of(prec,
+               ov::element::f32,
+               ov::element::bf16,
+               ov::element::f16,
+               ov::element::i8,
+               ov::element::u8,
+               ov::element::i32)) {
+        performAsReorder = true;
+        reorderIsOptional = true;
+    }
+#endif
+
+    if (!performAsReorder || reorderIsOptional) {  // the transpose executor is used or is the fallback
         transposeParams.permuteParams.data_size =
             getSelectedPrimitiveDescriptor()->getConfig().inConfs[0].getMemDesc()->getPrecision().size();
         if (isInputOrderConst) {
