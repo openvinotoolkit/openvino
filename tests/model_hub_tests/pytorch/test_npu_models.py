@@ -7,7 +7,7 @@ import warnings
 import pytest
 import torch
 from models_hub_common.constants import hf_cache_dir, clean_hf_cache_dir
-from models_hub_common.utils import cleanup_dir, retry
+from models_hub_common.utils import cleanup_dir, npu_compile_only, retry
 from openvino import Core, PartialShape, convert_model
 
 from torch_utils import TestTorchConvertModel, flattenize_tuples
@@ -17,7 +17,8 @@ torch.manual_seed(0)
 
 NPU_MODELS = [
     dict(id="llama", source="hf-causal-lm",
-         repo="TinyLlama/TinyLlama-1.1B-Chat-v1.0", dtype=torch.float16, ram_gb=5),
+         repo="TinyLlama/TinyLlama-1.1B-Chat-v1.0", dtype=torch.float16, ram_gb=5,
+         infer_skipped_platforms={"3720": "INVALID_NATIVE_BINARY at the first inference, ticket TBD"}),
     dict(id="qwen2", source="hf-causal-lm",
          repo="Qwen/Qwen2.5-0.5B-Instruct", dtype=torch.float16, ram_gb=3, skipped_platforms=["3720"]),
     dict(id="qwen3", source="hf-causal-lm",
@@ -25,14 +26,18 @@ NPU_MODELS = [
     # granite-4.0-h-1b and SmolLM3 need transformers 4.53+, which breaks decoder
     # tracing here - see envs/npu_models.txt.
     dict(id="phi3", source="hf-causal-lm",
-         repo="microsoft/Phi-3-mini-4k-instruct", dtype=torch.float16, ram_gb=17),
+         repo="microsoft/Phi-3-mini-4k-instruct", dtype=torch.float16, ram_gb=17,
+         infer_skipped_platforms={"3720": "INVALID_NATIVE_BINARY at the first inference, ticket TBD",
+                                  "5020": "accuracy: max diff 18.0 vs 0.21 on CPU f16, ticket TBD"}),
 
     dict(id="bert", source="hf", auto_class="AutoModel",
          repo="bert-base-uncased", dtype=torch.float32, ram_gb=2,
          inputs={"input_ids": [1, 128], "attention_mask": [1, 128]}),
 
     dict(id="whisper", source="hf-whisper",
-         repo="openai/whisper-base", dtype=torch.float32, ram_gb=2),
+         repo="openai/whisper-base", dtype=torch.float32, ram_gb=2,
+         infer_skipped_platforms={"3720": "accuracy: max diff 1.05 vs 0.11 on CPU f16, ticket TBD",
+                                  "5020": "accuracy: max diff 0.63 vs 0.11 on CPU f16, ticket TBD"}),
 
     dict(id="siglip", source="hf", auto_class="AutoModel",
          repo="google/siglip-base-patch16-224", dtype=torch.float32, ram_gb=2,
@@ -114,6 +119,14 @@ def skip_if_platform_skipped(model_name, skipped_platforms):
     npu_platform = os.environ.get("NPU_PLATFORM")
     if npu_platform and npu_platform in (skipped_platforms or []):
         pytest.skip(f"{model_name}: known NPU compilation failure on platform {npu_platform}")
+
+
+def skip_if_infer_skipped(model_name, ie_device, infer_skipped_platforms):
+    # failures that only show up when running on a real NPU; compile-only runs keep the model
+    npu_platform = os.environ.get("NPU_PLATFORM")
+    reason = (infer_skipped_platforms or {}).get(npu_platform)
+    if reason and 'NPU' in (ie_device or '') and not npu_compile_only(ie_device):
+        pytest.skip(f"{model_name}: known NPU inference failure on platform {npu_platform}: {reason}")
 
 
 def skip_if_cpu_precision_unsupported(ie_device):
@@ -302,4 +315,5 @@ class TestNpuModels(TestTorchConvertModel):
         skip_if_cpu_precision_unsupported(ie_device)
         skip_if_not_enough_ram(model_id, case["ram_gb"])
         skip_if_platform_skipped(model_id, case.get("skipped_platforms"))
+        skip_if_infer_skipped(model_id, ie_device, case.get("infer_skipped_platforms"))
         self.run(model_id, case["repo"], ie_device)

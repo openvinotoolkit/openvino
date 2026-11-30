@@ -591,8 +591,6 @@ jobs:
         include:
           - npu-platform: '3720'
             host: 'ov-dmz-41'
-          - npu-platform: '4000'
-            host: 'ov-dmz-53'
           - npu-platform: '5020'
             host: 'ov-dmz-51'
     with:

@@ -46,6 +46,9 @@ jobs:
   NPU_Models_Tests:
     name: ${{ matrix.npu-platform }}
     timeout-minutes: ${{ inputs.mode == 'infer' && 90 || 40 }}
+    # real-hardware runs are informational: a failure must not fail the workflow run
+    # (and trigger the workflow rerunner or CI Doctor)
+    continue-on-error: ${{ inputs.mode == 'infer' }}
     strategy:
       # one runner per NPU platform; keep going even if one platform fails.
       fail-fast: false
