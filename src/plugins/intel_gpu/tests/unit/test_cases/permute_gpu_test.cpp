@@ -20,6 +20,7 @@
 #include <test_utils.h>
 
 #include "permute_inst.h"
+#include "permute/permute_kernel_ref.h"
 
 #include <cmath>
 #include <limits>
@@ -3006,7 +3007,8 @@ TEST(permute_ref_inner_vec_fused_reorder, rank_6d_to_4d) {
     expect_equal(outputs.at("output").get_memory(), expected);
 }
 
-// Shape-agnostic kernels keep the scalar path, also when the dispatch is updated for a static shape.
+// Dynamic shapes give correct results through the shape-agnostic kernel and its runtime dispatch
+// updates. That this kernel keeps the scalar dispatch is checked in permute_ref_inner_vec_dispatch.
 TEST(permute_ref_inner_vec_dynamic, window_partition) {
     auto& engine = get_test_engine();
     const std::vector<uint16_t> order = {0, 1, 3, 2, 4, 5};
@@ -3025,4 +3027,65 @@ TEST(permute_ref_inner_vec_dynamic, window_partition) {
         auto outputs = net.execute();
         expect_equal(outputs.at("output").get_memory(), permute_host_ref(data, shape, order));
     }
+}
+
+// Kernel-selector checks that the vector path is really taken (gws[0] == X / VEC_SIZE and VEC_SIZE
+// in the JIT) and that excluded cases keep the scalar dispatch (gws[0] == X). Without these, a guard
+// regression would silently fall back to the scalar path while the result tests still pass.
+namespace {
+// IE shape [1, 4, 8, 4, 8, x] (bfwzyx); dims are listed innermost first: x, y, z, w, f, b.
+kernel_selector::permute_params make_window_permute_params(kernel_selector::Datatype dt, size_t x, size_t out_view_offset = 0) {
+    using kernel_selector::DataLayout;
+    using kernel_selector::DataTensor;
+    kernel_selector::permute_params params;
+    params.inputs[0] = DataTensor(std::vector<size_t>{x, 8, 4, 8, 4, 1}, dt, DataLayout::bfwzyx);
+    // IE order {0, 1, 3, 2, 4, 5} swaps w and z; in cldnn numbering (b, f, x, y, z, w) that is {0, 1, 2, 3, 5, 4}.
+    const DataTensor out(std::vector<size_t>{x, 8, 8, 4, 4, 1}, dt, DataLayout::bfwzyx);
+    params.outputs[0] = DataTensor(out.GetDims(), dt, DataLayout::bfwzyx, out_view_offset);
+    params.order = {0, 1, 2, 3, 5, 4};
+    params.engineInfo.maxWorkGroupSize = 256;
+    return params;
+}
+
+void expect_permute_ref_dispatch(const kernel_selector::permute_params& params, size_t expected_gws0, bool expect_vec) {
+    kernel_selector::PermuteKernelRef kernel;
+    auto kernels_data = kernel.GetKernelsData(params);
+    ASSERT_EQ(kernels_data.size(), size_t(1));
+    const auto& kernel_data = kernels_data[0].kernels[0];
+    EXPECT_EQ(kernel_data.params.workGroups.global[0], expected_gws0);
+    const auto& jit = kernel_data.code.kernelString->jit;
+    EXPECT_EQ(jit.find("VEC_SIZE") != std::string::npos, expect_vec);
+}
+}  // namespace
+
+TEST(permute_ref_inner_vec_dispatch, vector_path_is_used) {
+    // f16: 4 elements (8 bytes) per work item; i8: 8 elements.
+    expect_permute_ref_dispatch(make_window_permute_params(kernel_selector::Datatype::F16, 16), 16 / 4, true);
+    expect_permute_ref_dispatch(make_window_permute_params(kernel_selector::Datatype::INT8, 16), 16 / 8, true);
+}
+
+TEST(permute_ref_inner_vec_dispatch, scalar_path_when_x_not_divisible) {
+    expect_permute_ref_dispatch(make_window_permute_params(kernel_selector::Datatype::F16, 5), 5, false);
+}
+
+TEST(permute_ref_inner_vec_dispatch, scalar_path_for_shape_agnostic_kernel) {
+    auto params = make_window_permute_params(kernel_selector::Datatype::F16, 16);
+    params.is_shape_agnostic = true;
+    expect_permute_ref_dispatch(params, 16, false);
+
+    // The runtime dispatch update of a shape-agnostic kernel must not divide gws[0] either.
+    kernel_selector::PermuteKernelRef kernel;
+    auto kernels_data = kernel.GetKernelsData(params);
+    ASSERT_EQ(kernels_data.size(), size_t(1));
+    kernels_data[0].update_dispatch_data_func(params, kernels_data[0]);
+    EXPECT_EQ(kernels_data[0].kernels[0].params.workGroups.global[0], size_t(16));
+}
+
+TEST(permute_ref_inner_vec_dispatch, scalar_path_when_output_offset_exceeds_uint32) {
+    const size_t elements = 1 * 4 * 8 * 4 * 8 * 16;
+    const size_t max_offset = std::numeric_limits<uint32_t>::max() - elements;
+    // Offset + size still fits in 32 bits: vector path.
+    expect_permute_ref_dispatch(make_window_permute_params(kernel_selector::Datatype::F16, 16, max_offset), 16 / 4, true);
+    // One element further, OUTPUT_OFFSET + index could wrap: scalar path.
+    expect_permute_ref_dispatch(make_window_permute_params(kernel_selector::Datatype::F16, 16, max_offset + 1), 16, false);
 }

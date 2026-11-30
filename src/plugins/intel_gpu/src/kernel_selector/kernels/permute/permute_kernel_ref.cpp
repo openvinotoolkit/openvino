@@ -62,9 +62,10 @@ size_t GetInnerVecSize(const permute_params& params) {
     if (in.LogicalSize() != out.LogicalSize() || in.PitchesDifferFromLogicalDims() || out.PitchesDifferFromLogicalDims()) {
         return 0;
     }
-    // The linear output offset is computed in 32-bit uint arithmetic (size_t measured ~4% slower
-    // on Xe2), so larger tensors keep the scalar path.
-    if (out.LogicalSize() > std::numeric_limits<uint32_t>::max()) {
+    // The output address OUTPUT_OFFSET + linear index is computed in 32-bit uint arithmetic
+    // (size_t measured ~4% slower on Xe2), so outputs reaching beyond 2^32 elements, including
+    // views with a nonzero offset, keep the scalar path.
+    if (out.GetFirstElementOffset() + out.LogicalSize() > std::numeric_limits<uint32_t>::max()) {
         return 0;
     }
     const auto& order = params.order;
@@ -78,8 +79,9 @@ size_t GetInnerVecSize(const permute_params& params) {
     if (is_identity) {
         return 0;
     }
+    // With the 8-byte cap and elements of at least 1 byte, 8 is the widest possible vector.
     const size_t elem_bytes = BytesPerElement(in.GetDType());
-    for (const size_t vec : {16, 8, 4, 2}) {
+    for (const size_t vec : {8, 4, 2}) {
         if (vec * elem_bytes <= kInnerVecMaxBytes && in.X().v % vec == 0) {
             return vec;
         }
