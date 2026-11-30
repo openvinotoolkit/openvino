@@ -60,12 +60,7 @@ std::size_t cache_block_size(const std::string& device, const ov::ICompiledModel
     return 0u;
 }
 
-// Prefill chunks: as many tokens of one sequence. The 1-token variant takes a
-// single decode and the last token of a prefill.
-constexpr std::array<std::size_t, 3> kChunkSizes = {1024u, 128u, 1u};
-
-// Decode batches: one token of as many sequences in a row.
-constexpr std::array<std::size_t, 2> kDecodeBatchSizes = {8u, 4u};
+constexpr std::array<std::size_t, 5> kChunkSizes = {1024u, 128u, 8u, 4u, 1u};
 
 // The PA op takes its controls as i32; the lm_head gather index is i64.
 template <typename T>
@@ -233,10 +228,8 @@ std::map<std::size_t, ov::SoPtr<ov::ICompiledModel>> compile_pa_semi_static_vari
         LOG_WARN("PA: the PA settings differ between layers, which a GPU cannot fold; every dispatch runs 1:1");
         return {};
     }
-    std::vector<std::size_t> token_counts(kChunkSizes.begin(), kChunkSizes.end());
-    token_counts.insert(token_counts.end(), kDecodeBatchSizes.begin(), kDecodeBatchSizes.end());
     std::map<std::size_t, std::shared_ptr<ov::Model>> derived;
-    for (const auto chunk_size : token_counts) {
+    for (const auto chunk_size : kChunkSizes) {
         auto variant = prepared ? derive_pa_semi_static_model(prepared, chunk_size) : nullptr;
         if (!variant) {
             LOG_WARN("PA: the model does not take its tokens as [1, tokens]; every dispatch runs 1:1");
@@ -572,18 +565,12 @@ std::shared_ptr<ov::ISyncInferRequest> ov::npuw::PACompiledModel::create_sync_in
     auto self = std::static_pointer_cast<const ov::ICompiledModel>(shared_from_this());
     auto inner_request = m_compiled_model->create_infer_request();
     OPENVINO_ASSERT(inner_request != nullptr, "PACompiledModel requires a valid inner infer request");
-    return std::make_shared<PAInferRequest>(
-        self,
-        std::move(inner_request),
-        m_semi_static_models,
-        std::vector<std::size_t>(kDecodeBatchSizes.begin(), kDecodeBatchSizes.end()),
-        m_block_size);
+    return std::make_shared<PAInferRequest>(self, std::move(inner_request), m_semi_static_models, m_block_size);
 }
 
 ov::npuw::PAInferRequest::PAInferRequest(const std::shared_ptr<const ov::ICompiledModel>& compiled_model,
                                          ov::SoPtr<ov::IAsyncInferRequest> inner_request,
                                          const std::map<std::size_t, ov::SoPtr<ov::ICompiledModel>>& variants,
-                                         const std::vector<std::size_t>& decode_batch_sizes,
                                          std::size_t block_size)
     : ov::ISyncInferRequest(compiled_model),
       m_inner_request(std::move(inner_request)),
@@ -605,9 +592,7 @@ ov::npuw::PAInferRequest::PAInferRequest(const std::shared_ptr<const ov::ICompil
     };
     for (const auto& [chunk_size, compiled] : variants) {
         m_chunk_requests.emplace(chunk_size, make_chunk_request(compiled));
-        const bool decode_batch =
-            std::find(decode_batch_sizes.begin(), decode_batch_sizes.end(), chunk_size) != decode_batch_sizes.end();
-        (decode_batch ? m_decode_batch_sizes : m_chunk_sizes).push_back(chunk_size);
+        m_chunk_sizes.push_back(chunk_size);
     }
     if (!m_chunk_requests.empty()) {
         m_tail_request = make_chunk_request(m_inner_request->get_compiled_model());
@@ -773,7 +758,6 @@ void ov::npuw::PAInferRequest::infer_chunked(const pa::Dispatch& d) {
         while (is_decode(s) && end < d.sequences() && is_decode(end)) {
             ++end;
         }
-        const auto& sizes = end - s > 1 ? m_decode_batch_sizes : m_chunk_sizes;
         const auto seq_len = sub[end] - sub[s];
         int64_t off = 0;
         if (verbose) {
@@ -781,14 +765,11 @@ void ov::npuw::PAInferRequest::infer_chunked(const pa::Dispatch& d) {
         }
         while (off < seq_len) {
             const auto remaining = seq_len - off;
-            // Largest variant of the kind that fits; the 1-token one only for
-            // a single remaining token. Anything else goes to the dynamic model.
+            // Largest variant that fits; the 1-token one only for a single
+            // remaining token. Anything else goes to the dynamic model.
             std::size_t pick = 0u;
             for (const auto& [chunk_size, _] : m_chunk_requests) {
-                const bool of_kind = chunk_size == 1u
-                                         ? remaining == 1
-                                         : std::find(sizes.begin(), sizes.end(), chunk_size) != sizes.end();
-                if (static_cast<int64_t>(chunk_size) <= remaining && of_kind) {
+                if (static_cast<int64_t>(chunk_size) <= remaining && (chunk_size > 1u || remaining == 1)) {
                     pick = chunk_size;
                     break;
                 }
@@ -827,7 +808,7 @@ void ov::npuw::PAInferRequest::infer() {
     LOG_VERB("PA dispatch #" << m_dispatch_idx << ": " << dispatch.sequences() << " subsequence(s), "
                              << dispatch.tokens() << " token(s), " << dispatch.sampled_tokens_indices.size()
                              << " sampled");
-    if (pa::variants_serve(dispatch, m_chunk_sizes, m_decode_batch_sizes)) {
+    if (pa::variants_serve(dispatch, m_chunk_sizes)) {
         infer_chunked(dispatch);
         m_serve_chunked_logits = true;
     } else {

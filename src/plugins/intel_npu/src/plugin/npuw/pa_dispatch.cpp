@@ -57,9 +57,7 @@ void ov::npuw::pa::validate_dispatch(const Dispatch& d, std::size_t block_size, 
     }
 }
 
-bool ov::npuw::pa::variants_serve(const Dispatch& dispatch,
-                                  const std::vector<std::size_t>& chunk_sizes,
-                                  const std::vector<std::size_t>& decode_batch_sizes) {
+bool ov::npuw::pa::variants_serve(const Dispatch& dispatch, const std::vector<std::size_t>& chunk_sizes) {
     if (chunk_sizes.empty() || dispatch.tokens() == 0) {
         return false;
     }
@@ -77,14 +75,11 @@ bool ov::npuw::pa::variants_serve(const Dispatch& dispatch,
         return has_one_token_variant;
     }
 
-    const auto min_decode_batch =
-        decode_batch_sizes.empty() ? 0u : *std::min_element(decode_batch_sizes.begin(), decode_batch_sizes.end());
     int64_t decode_batch = 0;
-    for (int64_t s = 0; s < dispatch.sequences(); ++s) {
+    for (int64_t s = 0; min_multi_token > 0u && s < dispatch.sequences(); ++s) {
         const auto seq_len = dispatch.subsequence_begins[s + 1] - dispatch.subsequence_begins[s];
         decode_batch = seq_len == 1 ? decode_batch + 1 : 0;
-        if ((min_multi_token > 0u && seq_len >= static_cast<int64_t>(min_multi_token)) ||
-            (min_decode_batch > 0u && decode_batch >= static_cast<int64_t>(min_decode_batch))) {
+        if (std::max<int64_t>(seq_len, decode_batch) >= static_cast<int64_t>(min_multi_token)) {
             return true;
         }
     }

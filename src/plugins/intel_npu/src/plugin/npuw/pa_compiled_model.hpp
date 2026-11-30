@@ -97,7 +97,6 @@ public:
     PAInferRequest(const std::shared_ptr<const ov::ICompiledModel>& compiled_model,
                    ov::SoPtr<ov::IAsyncInferRequest> inner_request,
                    const std::map<std::size_t, ov::SoPtr<ov::ICompiledModel>>& variants,
-                   const std::vector<std::size_t>& decode_batch_sizes,
                    std::size_t block_size);
 
     void infer() override;
@@ -130,7 +129,6 @@ private:
     // Largest first. The caller's tensors stay in m_inner_request.
     std::map<std::size_t, ChunkRequest, std::greater<std::size_t>> m_chunk_requests;
     std::vector<std::size_t> m_chunk_sizes;
-    std::vector<std::size_t> m_decode_batch_sizes;
     ChunkRequest m_tail_request;
 
     // The chunked path's result, served by get_tensor().
