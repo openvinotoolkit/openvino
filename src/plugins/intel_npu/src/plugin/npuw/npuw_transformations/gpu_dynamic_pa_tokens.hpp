@@ -12,10 +12,11 @@ namespace ov::npuw {
 
 // GPU workaround, to go when the GPU PA op sizes its buffers at execution.
 //
-// The GPU sizes the internal buffers of a PagedAttention op from its
-// max_context_len value. With a static token count the PA output is static, so
-// the GPU allocates it and those buffers while it builds the network, before
-// any input values exist, and fails.
+// A GPU builds a PagedAttention op only with a dynamic token count, as the CB
+// pipeline's model has it. With a fixed one the output of the op is static, so
+// the GPU allocates the internal buffers of the op while it builds the
+// network, and sizes them from the value of max_context_len. That is an input:
+// it has no value before the first infer, and compile_model() throws.
 //
 // Gives the queries, keys and values of every PA op a dynamic token count where
 // they are model inputs, as in the PA blocks NPUW cuts out of a variant, and

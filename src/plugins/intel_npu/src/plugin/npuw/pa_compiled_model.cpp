@@ -659,8 +659,8 @@ void ov::npuw::PAInferRequest::run_chunk(ChunkRequest& chunk,
     // The chunk is a dispatch of its own, as the pipeline would give it. Its
     // tokens may be a part of one subsequence (a prefill) or several whole
     // ones (a decode batch): each comes past its tokens before the chunk,
-    // with the blocks its context fills by the chunk's end. A PA op sizes its
-    // work by the block table, so the rest of the table stays out.
+    // with the blocks its context fills by the chunk's end. A GPU sizes a
+    // prefill by the length of the block table, so the rest stays out.
     const auto& sub = d.subsequence_begins;
     const auto first = static_cast<int32_t>(global_start);
     const auto last = static_cast<int32_t>(global_start + n_chunk_tokens);
