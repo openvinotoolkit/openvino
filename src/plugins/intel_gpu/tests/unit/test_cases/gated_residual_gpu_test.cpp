@@ -4,13 +4,16 @@
 // Unit tests for the gated_residual primitive.
 //
 // Covered:
-//  - READ / MIX: per-branch, per-channel comparison with an FP32 reference, including
-//    the branch-wise grouped RMSNorm, the 1/C inside SiLU(W_down * Rbar / C) and the
-//    branch mean;
-//  - the optional write gate produced by READ: 2 * sigmoid(W_inject * Rbar / C), and
-//    that it stays inside (0, 2);
+//  - READ / MIX against an FP32 reference: the branch-wise grouped RMSNorm, the 1/C inside SiLU(W_down * Rbar / C), the branch mean,
+//    and the optional write gate 2 * sigmoid(W_inject * Rbar / C), which stays inside (0, 2); a READ without a write gate is the
+//    same branch merge with no gate output;
+//  - every READ route: the OpenCL decode / mid / wide pipeline, the single kernel (with and without the folded gain), the scalar
+//    gr_read.cl and the oneDNN READ, with f16 and compressed (i4 / u4 / i8 / u8, grouped, with and without zero points) weights, the
+//    `auto` routing, and f16-range edge inputs;
 //  - WRITE / COMBINE: R'_c = R_c + S_c * Y for both in-place and out-of-place buffers;
-//  - the READ without a write gate, which is the model-tail mixer that replaces the usual final norm.
+//  - model cache import, dynamic row counts and runtime width checks, at the cldnn and at the ov::Model level;
+//  - the fusion of the decomposed ov::Model subgraphs (f16 and compressed) into one node.
+// The DISABLED_* tests are perf harnesses (run with --gtest_also_run_disabled_tests) and check no values.
 
 #include <algorithm>
 #include <array>
@@ -432,6 +435,35 @@ TEST(gated_residual_auto_path, large_f16_weights) {
 #endif
 }
 
+/// `auto` on small f16 weights on a discrete GPU (D = 1280, L = 64): OpenCL up to 127 rows, oneDNN from there, and from
+/// gr_fold_f16_rows_per_eu (40) rows per EU the single kernel with the folded gain (PRESCALE + READ_DPAS) instead, whose weights stay cache
+/// resident while the oneDNN READ round-trips Rbar through memory.
+TEST(gated_residual_auto_path, small_f16_weights_discrete) {
+#ifdef ENABLE_ONEDNN_FOR_GPU
+    const auto& info = get_test_engine().get_device_info();
+    if (!gr_available() || !info.supports_immad || !caps::uses_dpas_read(64, gr_systolic()) || info.dev_type != cldnn::device_type::discrete_gpu) {
+        GTEST_SKIP() << "the routing under test is that of a discrete GPU with systolic arrays and oneDNN";
+    }
+    const size_t fold_rows = 40 * info.execution_units_count;
+    for (const bool write_gate : {false, true}) {
+        for (const size_t rows : {size_t{200}, fold_rows - 1, fold_rows}) {
+            SCOPED_TRACE(rows);
+            std::vector<std::string> stages = {"RBAR", "DOWN_ONEDNN"};
+            if (write_gate) {
+                stages.emplace_back("GATE");
+            }
+            stages.emplace_back("UP_MICRO");
+            if (rows >= fold_rows) {
+                stages = {"PRESCALE", "READ_DPAS"};
+            }
+            ASSERT_NO_FATAL_FAILURE(check_read_case(gr_read_case{rows, 1280, 64, write_gate}, "", &stages));
+        }
+    }
+#else
+    GTEST_SKIP() << "built without oneDNN for GPU";
+#endif
+}
+
 INSTANTIATE_TEST_SUITE_P(smoke,
                          gated_residual_onednn_read_test,
                          ::testing::Values(gr_read_case{1, 640, 320, false},
@@ -480,7 +512,7 @@ INSTANTIATE_TEST_SUITE_P(smoke,
                                            // several rows, the last group only partially filled.
                                            gr_read_case{100, 48, 16, false},
                                            gr_read_case{65, 2560, 16, true},  // real width: 4 rows per work-group
-                                           // The model tail mixer: READ without a write gate.
+                                           // READ without a write gate.
                                            gr_read_case{17, 64, 32, false},  // DPAS pipeline, decode tiling
                                            // Model cache: the primitive is exported and imported before it runs.
                                            gr_read_case{19, 64, 32, true, true},     // DPAS pipeline with a write gate (two outputs)
@@ -1146,7 +1178,14 @@ TEST_P(gated_residual_read_range_test, matches_fp32_reference) {
     std::vector<float> ref_gate;
     reference_read(p, residual, gain, wd, wu, tc.write_gate ? &wi : nullptr, ref_mixed, ref_gate);
     const auto run = run_gr_read(p, residual, gain, weights, tc.write_gate, tc.path);
-    if (gr_systolic() && (tc.path == "single" || (tc.path.empty() && tc.rows == 0))) {
+    // `rows == 0` runs `auto` on rows enough for the single kernel; a discrete GPU with oneDNN takes the oneDNN READ there instead
+    // (gr_auto_onednn from 128 rows), which the forced "single" cases below cover.
+    bool auto_is_onednn = false;
+#ifdef ENABLE_ONEDNN_FOR_GPU
+    const auto& dev_info = get_test_engine().get_device_info();
+    auto_is_onednn = dev_info.supports_immad && dev_info.dev_type == cldnn::device_type::discrete_gpu && p.rows >= 128;
+#endif
+    if (gr_systolic() && (tc.path == "single" || (tc.path.empty() && tc.rows == 0 && !auto_is_onednn))) {
         ASSERT_FALSE(run.stages.empty());
         EXPECT_EQ(run.stages.back(), "READ_DPAS");
     }
@@ -1194,6 +1233,11 @@ INSTANTIATE_TEST_SUITE_P(smoke,
                              gr_range_case{0, 32, false, true, GrInput::kLarge, 1e-6f, ""},      // u4: predequantized single kernel
                              gr_range_case{0, 32, true, false, GrInput::kLarge, 1e-6f, "ocl3"},  // pipeline on the same rows
                              gr_range_case{300, 32, true, false, GrInput::kLarge, 1e-6f, "single"},
+                             // the same single-kernel cases forced, where auto takes the oneDNN READ (discrete GPU)
+                             gr_range_case{0, 32, true, false, GrInput::kConst256, 1e-6f, "single"},
+                             gr_range_case{0, 32, false, true, GrInput::kConst256, 1e-6f, "single"},
+                             gr_range_case{0, 32, true, false, GrInput::kLarge, 1e-6f, "single"},
+                             gr_range_case{0, 32, false, true, GrInput::kLarge, 1e-6f, "single"},
                              gr_range_case{17, 32, true, false, GrInput::kLarge, 1e-6f, ""},  // pipeline, decode tiling
                              gr_range_case{37, 16, true, false, GrInput::kLarge, 1e-6f, ""},  // scalar gr_read
                              // integral epsilon values ("1f" is not an OpenCL floating constant)

@@ -236,7 +236,6 @@ inline float8 FUNC(gr_ld8)(const __local float* p) {
 
 // 8-bit decode GEMMs (see GR_WQ_FOLD) feed half(q) as the B operand; q < 256 is exact in half
 #define GR_WQ_ONES_U 0x3C003C00u
-#define GR_WQ_ONES ((int8)(GR_WQ_ONES_U))
 #define GR_WQ_U8H16(q, o) as_uint8(convert_half16(as_uchar16((uint4)((q)[(o)], (q)[(o) + 1], (q)[(o) + 2], (q)[(o) + 3]))))
 #define GR_WQ_U8B32(q, o) ((uint16)(GR_WQ_U8H16(q, o), GR_WQ_U8H16(q, (o) + 4)))
 // B operand of the group-fold loops: half(bias + q) of one K32 slice, no arithmetic (GR_WQ_BIAS)

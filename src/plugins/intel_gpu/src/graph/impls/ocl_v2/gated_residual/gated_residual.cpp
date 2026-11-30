@@ -49,7 +49,6 @@ constexpr size_t gr_read_dpas_nt = 2;
 // ~10 us prescale pays off from about 40 rows per EU (PTL: 0.99x at 4K rows, 0.94x at 8K - 64K; 1.05 - 1.07x at 1K - 2K).
 constexpr size_t gr_fold_f16_rows_per_eu = 40;
 
-
 size_t get_num_rows(const layout& l, size_t last_dim) {
     const auto count = l.count();
     const auto& ps = l.get_partial_shape();
@@ -442,6 +441,15 @@ bool gr_auto_onednn(const RuntimeParams& params, size_t rows) {
     if (rows < gr_auto_onednn_min_rows) {
         return false;
     }
+    // Discrete GPU, small f16 weights: from the row count at which the single kernel folds the gain into W_down (gr_fold_f16_rows_per_eu
+    // rows per EU) it beats oneDNN. The weights stay cache resident, while the oneDNN READ writes Rbar (rows * C*D * 2 bytes) and reads it
+    // back twice. Measured on BMG (B580, 160 EU), D = 2560 / L = 320, with the write gate (oneDNN vs single, us): 8192 rows 3097 vs 2871,
+    // 24576 rows 9377 vs 8305, 32768 rows 12267 vs 11048; below 6400 rows both are within 1%. Compressed weights stay on oneDNN: their
+    // single kernel runs on predequantized scratch and is not faster.
+    if (!integrated && !large && wtype == GrWType::f16 &&
+        rows >= gr_fold_f16_rows_per_eu * static_cast<size_t>(params.get_device_info().execution_units_count)) {
+        return false;
+    }
     return !integrated || large || rows < (wtype == GrWType::f16 ? gr_auto_igpu_f16_rows : gr_auto_igpu_q_rows(params));
 }
 
@@ -566,6 +574,7 @@ std::vector<size_t> gr_routing_rows(const RuntimeParams& params) {
         gr_up_micro_mid_rows,
         gr_auto_igpu_f16_rows - 1,
         gr_auto_igpu_q_rows(params) - 1,
+        gr_fold_f16_rows_per_eu * static_cast<size_t>(params.get_device_info().execution_units_count),
         gr_mid_max_rows(params.get_device_info()),
         gr_pd_min_rows(params),
         gr_pd_up_min_rows(params),

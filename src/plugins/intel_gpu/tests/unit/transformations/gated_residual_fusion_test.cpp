@@ -1665,7 +1665,7 @@ TEST(gated_residual_fusion, op_rejects_an_unknown_mode) {
     auto gain = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{C * D});
     auto w_down = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{L, C * D});
     auto w_up = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{C * D, L});
-    // 2 was FINAL_MIX, now a READ without a write gate
+    // only READ (0) and WRITE (1) exist
     EXPECT_THROW(static_cast<void>(std::make_shared<op::GatedResidual>(ov::OutputVector{residual, gain, w_down, w_up},
                                                                        static_cast<op::GatedResidual::Mode>(2),
                                                                        static_cast<size_t>(C),
