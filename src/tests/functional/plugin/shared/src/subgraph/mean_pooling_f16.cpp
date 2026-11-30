@@ -23,8 +23,11 @@ namespace {
 
 constexpr size_t BATCH = 2;
 constexpr size_t HIDDEN = 128;
-// valid tokens of the second sequence when the length exceeds it (4096): 3001 is not exact in f16, the rest is padding
-constexpr size_t PADDED_LENGTH = 3001;
+// the valid tokens of the second sequence, the rest is padding: 1537 for 2048 (the masked sum still exceeds the f16
+// range) and 2049 for 4096 (the first count that is not exact in f16, 2048 in f16)
+size_t valid_tokens(size_t length) {
+    return std::min(length / 4 * 3 + 1, size_t{2049});
+}
 
 }  // namespace
 
@@ -39,7 +42,7 @@ void MeanPoolingF16Test::SetUp() {
     configuration.insert(ov::hint::inference_precision(ov::element::f16));
     // the inputs are exact in f16: an f32 sum and count give errors far below this threshold, which stays above the f16
     // rounding of the mean (1/64 at 55) so that a mean returned in f16 passes; an f16 sum overflows (inf), and an f16
-    // count (3001 -> 3000) with the mean in f16 gives about 0.03
+    // count (2049 -> 2048) with the mean in f16 gives about 0.03
     abs_threshold = 0.02;
     rel_threshold = 0;
 
@@ -75,7 +78,7 @@ void MeanPoolingF16Test::generate_inputs(const std::vector<ov::Shape>& targetInp
     auto* data = mask.data<int64_t>();
     const auto length = mask_shape[1];
     for (size_t b = 0; b < mask_shape[0]; b++) {
-        const auto valid = b == 0 ? length : std::min(length, PADDED_LENGTH);
+        const auto valid = b == 0 ? length : valid_tokens(length);
         for (size_t i = 0; i < length; i++) {
             data[b * length + i] = i < valid ? 1 : 0;
         }
