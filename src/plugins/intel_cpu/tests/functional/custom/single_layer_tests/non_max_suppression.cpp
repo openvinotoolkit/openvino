@@ -2,14 +2,16 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include "shared_test_classes/single_op/non_max_suppression.hpp"
+
+#include <algorithm>
+
 #include "common_test_utils/node_builders/constant.hpp"
 #include "common_test_utils/ov_tensor_utils.hpp"
 #include "common_test_utils/test_enums.hpp"
 #include "shared_test_classes/base/ov_subgraph.hpp"
 #include "shared_test_classes/base/utils/ranges.hpp"
-#include "shared_test_classes/single_op/non_max_suppression.hpp"
 #include "utils/cpu_test_utils.hpp"
-#include "common_test_utils/test_enums.hpp"
 
 using namespace CPUTestUtils;
 
@@ -74,6 +76,37 @@ public:
 
     void generate_inputs(const std::vector<ov::Shape>& targetInputStaticShapes) override {
         SubgraphBaseTest::generate_inputs(targetInputStaticShapes);
+        if (targetInputStaticShapes.size() >= 2 && targetInputStaticShapes[0] == ov::Shape{1, 2, 4} &&
+            targetInputStaticShapes[1] == ov::Shape{1, 1, 2}) {
+            const auto& iv = function->inputs();
+            const std::vector<float> boxes{0.f, 0.f, 2.f, 2.f, 0.f, 0.f, 2.f, 1.f}, scores{0.9f, 0.8f};
+            auto boxes_tensor = ov::Tensor(ov::element::f32, {1, 2, 4});
+            std::copy(boxes.begin(), boxes.end(), boxes_tensor.data<float>());
+            auto scores_tensor = ov::Tensor(ov::element::f32, {1, 1, 2});
+            std::copy(scores.begin(), scores.end(), scores_tensor.data<float>());
+            inputs[iv[0].get_node_shared_ptr()] = boxes_tensor;
+            inputs[iv[1].get_node_shared_ptr()] = scores_tensor;
+        } else if (targetInputStaticShapes.size() >= 2 && targetInputStaticShapes[0] == ov::Shape{1, 17, 4} &&
+                   targetInputStaticShapes[1] == ov::Shape{1, 1, 17}) {
+            const auto& iv = function->inputs();
+            std::vector<float> boxes;
+            std::vector<float> scores;
+            boxes.reserve(17 * 4);
+            scores.reserve(17);
+            for (size_t i = 0; i < 16; ++i) {
+                const float offset = static_cast<float>(i) * 10.f;
+                boxes.insert(boxes.end(), {0.f, offset, 2.f, offset + 2.f});
+                scores.push_back(0.99f - static_cast<float>(i) * 0.01f);
+            }
+            boxes.insert(boxes.end(), {0.f, 50.f, 2.f, 51.f});
+            scores.push_back(0.50f);
+            auto boxes_tensor = ov::Tensor(ov::element::f32, {1, 17, 4});
+            std::copy(boxes.begin(), boxes.end(), boxes_tensor.data<float>());
+            auto scores_tensor = ov::Tensor(ov::element::f32, {1, 1, 17});
+            std::copy(scores.begin(), scores.end(), scores_tensor.data<float>());
+            inputs[iv[0].get_node_shared_ptr()] = boxes_tensor;
+            inputs[iv[1].get_node_shared_ptr()] = scores_tensor;
+        }
         // w/a to fill valid data for port 2
         const auto& funcInputs = function->inputs();
         if (funcInputs.size() < 3) return;
@@ -193,5 +226,27 @@ const auto nmsParams = ::testing::Combine(::testing::ValuesIn(inShapeParams),
 );
 
 INSTANTIATE_TEST_SUITE_P(smoke_NmsLayerCPUTest, NmsLayerCPUTest, nmsParams, NmsLayerCPUTest::getTestCaseName);
+INSTANTIATE_TEST_SUITE_P(
+    smoke_NmsLayerCPUIoUBoundary,
+    NmsLayerCPUTest,
+    ::testing::Values(NmsParams{InputShapeParams{{1, 2, 1}, {TargetShapeParams{1, 2, 1}}},
+                                InputPrecisions{ov::element::f32, ov::element::i32, ov::element::f32},
+                                2,
+                                ThresholdValues{0.5f, 0.f, 0.f},
+                                ov::test::utils::InputLayerType::CONSTANT,
+                                ov::op::v9::NonMaxSuppression::BoxEncodingType::CORNER,
+                                true,
+                                ov::element::i32,
+                                ov::test::utils::DEVICE_CPU},
+                      NmsParams{InputShapeParams{{1, 17, 1}, {TargetShapeParams{1, 17, 1}}},
+                                InputPrecisions{ov::element::f32, ov::element::i32, ov::element::f32},
+                                17,
+                                ThresholdValues{0.5f, 0.f, 0.f},
+                                ov::test::utils::InputLayerType::CONSTANT,
+                                ov::op::v9::NonMaxSuppression::BoxEncodingType::CORNER,
+                                true,
+                                ov::element::i32,
+                                ov::test::utils::DEVICE_CPU}),
+    NmsLayerCPUTest::getTestCaseName);
 
 }  // namespace

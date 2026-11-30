@@ -307,14 +307,14 @@ void NonMaxSuppression<isa>::soft_nms() {
 template <x64::cpu_isa_t isa>
 void NonMaxSuppression<isa>::suppressed_by_iou(bool is_scalar) {
     if (x64::mayiuse(x64::avx512_core)) {
-        vcmpps(k_mask, vmm_temp3, vmm_iou_threshold, 0x0D);  // _CMP_GE_OS. vcmpps w/ kmask only on V5
+        vcmpps(k_mask, vmm_temp3, vmm_iou_threshold, 0x0E);  // _CMP_GT_OS. vcmpps w/ kmask only on V5
         if (is_scalar) {
             kandw(k_mask, k_mask, k_mask_one);
         }
         kortestw(k_mask, k_mask);  // bitwise check if all zero
     } else if (x64::mayiuse(x64::avx)) {
         // vex instructions with xmm on avx and ymm on avx2
-        vcmpps(vmm_temp4, vmm_temp3, vmm_iou_threshold, 0x0D);  // xmm and ymm only on V1.
+        vcmpps(vmm_temp4, vmm_temp3, vmm_iou_threshold, 0x0E);  // _CMP_GT_OS. xmm and ymm only on V1.
         if (is_scalar) {
             uni_vpextrd(reg_temp_32, Xbyak::Xmm(vmm_temp4.getIdx()), 0);
             test(reg_temp_32, reg_temp_32);
@@ -327,8 +327,8 @@ void NonMaxSuppression<isa>::suppressed_by_iou(bool is_scalar) {
         uni_vmovups(vmm_temp4, vmm_temp3);
         cmpps(vmm_temp4, vmm_iou_threshold, 0x07);  // order compare, 0 for at least one is NaN
 
-        uni_vmovups(vmm_temp2, vmm_temp3);
-        cmpps(vmm_temp2, vmm_iou_threshold, 0x05);  // _CMP_GE_US on sse, no direct _CMP_GE_OS supported.
+        uni_vmovups(vmm_temp2, vmm_iou_threshold);
+        cmpps(vmm_temp2, vmm_temp3, 0x01);  // _CMP_LT_OS after swapping operands implements iou > threshold.
 
         uni_vandps(vmm_temp4, vmm_temp4, vmm_temp2);
         if (is_scalar) {

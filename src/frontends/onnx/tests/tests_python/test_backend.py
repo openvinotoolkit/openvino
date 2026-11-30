@@ -764,7 +764,6 @@ tests_expected_to_fail = [
         "OnnxBackendNodeModelTest.test_dft_irfft_opset19_cpu",
         "OnnxBackendNodeModelTest.test_dft_rfft_cpu",
         "OnnxBackendNodeModelTest.test_dft_rfft_opset19_cpu",
-        "OnnxBackendNodeModelTest.test_nonmaxsuppression_iou_threshold_boundary_cpu",
         "OnnxBackendNodeModelTest.test_range_bfloat16_type_positive_delta_cpu",
         "OnnxBackendNodeModelTest.test_range_bfloat16_type_positive_delta_expanded_cpu",
     ),
