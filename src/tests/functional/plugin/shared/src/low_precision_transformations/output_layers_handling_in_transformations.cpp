@@ -12,7 +12,9 @@
 
 #include "common_test_utils/common_utils.hpp"
 #include "common_test_utils/node_builders/fake_quantize.hpp"
+#include "common_test_utils/test_constants.hpp"
 #include "openvino/op/convolution.hpp"
+#include "openvino/runtime/properties.hpp"
 
 
 namespace LayerTestsDefinitions {
@@ -25,6 +27,9 @@ std::string OutputLayers::getTestCaseName(const testing::TestParamInfo<LayerTran
 void OutputLayers::SetUp() {
     auto [ngPrecision, inputShape, device] = this->GetParam();
     targetDevice = device;
+    if (targetDevice == ov::test::utils::DEVICE_GPU) {
+        configuration.insert(ov::hint::allow_auto_batching(false));
+    }
 
     init_input_shapes(ov::PartialShape(inputShape));
 
