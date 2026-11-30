@@ -9,6 +9,7 @@
 #include <tuple>
 
 #include "embedding/redirect_new_kv_to_output.hpp"
+#include "llm_compiled_model_utils.hpp"
 #include "llm_pass_test_fixture.hpp"
 #include "openvino/op/broadcast.hpp"
 #include "openvino/op/concat.hpp"
@@ -445,4 +446,51 @@ INSTANTIATE_TEST_SUITE_P(ShapeOfVersions,
                          OptimizeValueTensorsDynamicShapeTest,
                          ::testing::Combine(::testing::Bool(), ::testing::Bool(), ::testing::Values(0, 1, 2)));
 
+// The prefill SDPA mask is added in f32 (HighPrecisionAttr), except for the boolean mask of the dense QSA SDPA: it is a
+// 0/-inf selection, exact in f16. A float mask of that SDPA and the boolean mask of any other SDPA keep the attribute,
+// and the generate model never gets it.
+class OptimizeValueTensorsMaskPrecisionTest : public ov::test::npuw::LLMPassTestFixture,
+                                              public ::testing::WithParamInterface<std::tuple<bool, bool, bool>> {};
+
+TEST_P(OptimizeValueTensorsMaskPrecisionTest, HighPrecisionAttributeOfTheAttentionMask) {
+    const auto [prefill, dense_qsa, boolean_mask] = GetParam();
+    auto query = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 2, 3, 4});
+    auto key = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 2, 5, 4});
+    auto value = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 2, 5, 4});
+    auto mask = std::make_shared<ov::op::v0::Parameter>(boolean_mask ? ov::element::boolean : ov::element::f32,
+                                                        ov::Shape{1, 1, 3, 5});
+    auto sdpa = std::make_shared<ov::op::v13::ScaledDotProductAttention>(query, key, value, mask, false);
+    if (dense_qsa) {
+        sdpa->get_rt_info()["NPUW_QSA_DENSE_SDPA"] = true;
+    }
+    auto model =
+        std::make_shared<ov::Model>(ov::OutputVector{sdpa->output(0)}, ov::ParameterVector{query, key, value, mask});
+
+    ov::npuw::util::OptimizeValueTensors(prefill).run_on_model(model);
+    ASSERT_EQ(count_ops<ov::op::v13::ScaledDotProductAttention>(model), 0u);
+
+    size_t masks = 0;
+    for (const auto& op : model->get_ordered_ops()) {
+        if (auto softmax = ov::as_type_ptr<ov::op::v8::Softmax>(op)) {
+            auto add = softmax->input_value(0).get_node_shared_ptr();
+            ASSERT_TRUE(ov::is_type<ov::op::v1::Add>(add));
+            const auto& attributes = add->input_value(1).get_rt_info();  // the attribute is set on the output
+            const bool high_precision = attributes.count(ov::npuw::util::HighPrecisionAttr::get_type_info_static()) > 0;
+            EXPECT_EQ(high_precision, prefill && !(dense_qsa && boolean_mask));
+            ++masks;
+        }
+    }
+    EXPECT_EQ(masks, 1u);
+}
+
+INSTANTIATE_TEST_SUITE_P(PrefillAndGenerate,
+                         OptimizeValueTensorsMaskPrecisionTest,
+                         ::testing::Combine(::testing::Bool(), ::testing::Bool(), ::testing::Bool()),
+                         [](const ::testing::TestParamInfo<OptimizeValueTensorsMaskPrecisionTest::ParamType>& info) {
+                             const auto prefill = std::get<0>(info.param);
+                             const auto dense_qsa = std::get<1>(info.param);
+                             const auto boolean_mask = std::get<2>(info.param);
+                             return std::string(prefill ? "Prefill" : "Generate") +
+                                    (dense_qsa ? "_DenseQSA" : "_Other") + (boolean_mask ? "_BoolMask" : "_FloatMask");
+                         });
 }  // namespace

@@ -6,6 +6,8 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <cmath>
 #include <memory>
 #include <string>
 #include <vector>
@@ -13,11 +15,13 @@
 #include "openvino/op/constant.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/qsa_prepare.hpp"
+#include "openvino/op/reshape.hpp"
 #include "openvino/op/result.hpp"
 #include "openvino/op/scaled_dot_product_attention.hpp"
 #include "openvino/op/sparse_attention.hpp"
 #include "openvino/op/sparse_attention_indexer.hpp"
 #include "openvino/op/topk.hpp"
+#include "openvino/op/transpose.hpp"
 #include "openvino/openvino.hpp"
 
 namespace {
@@ -223,5 +227,326 @@ TEST(NPUWConvertSparseAttentionToDense, ReplacesSparseAttentionWithDenseSDPA) {
             EXPECT_EQ(sdpa->get_friendly_name(), "qsa/attention/npuw_dense_sdpa");
             EXPECT_EQ(sdpa->get_input_size(), 5u);  // query, key, value, mask, scale
         }
+    }
+}
+
+namespace {
+
+// Dense SDPA of an explicit selection (the block_indices/block_count come as inputs) against the sparse semantics: a
+// query at the position p attends the keys at the positions <= p of the selected blocks and of its own block.
+constexpr size_t kTopK = 2;
+
+enum class Selection { Recent, Oldest, Empty };
+enum class Tail { None, HeadMerge, Identity };
+
+// the blocks of a query at the logical position p, p = -1 for a padding query
+std::vector<int64_t> select_blocks(Selection rule, int64_t p) {
+    const int64_t visible = p >= 0 ? (p + 1) / static_cast<int64_t>(kBlock) : 0;
+    const int64_t count = rule == Selection::Empty ? 0 : std::min<int64_t>(visible, kTopK);
+    std::vector<int64_t> blocks;
+    for (int64_t i = 0; i < count; ++i) {
+        blocks.push_back(rule == Selection::Recent ? visible - 1 - i : i);
+    }
+    return blocks;
+}
+
+struct DenseInputs {
+    std::vector<float> query, key, value;  // [1, H, L, E], [1, 1, S, E], [1, 1, S, Ev]
+};
+
+DenseInputs make_dense_inputs() {
+    DenseInputs in;
+    for (size_t i = 0; i < kQueryHeads * kSeq * kAttnDim; ++i) {
+        in.query.push_back(std::sin(0.37f * static_cast<float>(i) + 0.5f));
+    }
+    for (size_t i = 0; i < kSeq * kAttnDim; ++i) {
+        in.key.push_back(std::cos(0.23f * static_cast<float>(i)));
+    }
+    for (size_t i = 0; i < kSeq * kValDim; ++i) {
+        in.value.push_back(std::sin(0.11f * static_cast<float>(i) + 1.0f));
+    }
+    return in;
+}
+
+// [H][L][Ev]: the left padding of `pad` slots has the logical position -1, the queries are the last L = S slots
+std::vector<float> dense_reference(size_t pad, const std::vector<Selection>& rules, const DenseInputs& in) {
+    const float scale = 1.0f / std::sqrt(static_cast<float>(kAttnDim));
+    const auto position = [&](size_t slot) {
+        return slot >= pad ? static_cast<int64_t>(slot - pad) : int64_t{-1};
+    };
+    std::vector<float> out(kQueryHeads * kSeq * kValDim, 0.0f);
+    for (size_t h = 0; h < kQueryHeads; ++h) {
+        const auto rule = rules.size() == 1 ? rules[0] : rules[h];
+        for (size_t i = 0; i < kSeq; ++i) {
+            const int64_t p = position(i);
+            const auto blocks = select_blocks(rule, p);
+            std::vector<size_t> keys;
+            std::vector<float> logits;
+            for (size_t s = 0; s < kSeq; ++s) {
+                const int64_t ps = position(s);
+                if (ps < 0 || ps > p) {
+                    continue;
+                }
+                const int64_t block = ps / static_cast<int64_t>(kBlock);
+                const bool selected = std::find(blocks.begin(), blocks.end(), block) != blocks.end();
+                if (!selected && block != (p + 1) / static_cast<int64_t>(kBlock)) {
+                    continue;
+                }
+                float dot = 0.0f;
+                for (size_t d = 0; d < kAttnDim; ++d) {
+                    dot += in.query[(h * kSeq + i) * kAttnDim + d] * in.key[s * kAttnDim + d];
+                }
+                keys.push_back(s);
+                logits.push_back(scale * dot);
+            }
+            if (keys.empty()) {
+                continue;  // a query without attended keys produces zeros
+            }
+            const float max_logit = *std::max_element(logits.begin(), logits.end());
+            float sum = 0.0f;
+            for (auto& logit : logits) {
+                logit = std::exp(logit - max_logit);
+                sum += logit;
+            }
+            for (size_t k = 0; k < keys.size(); ++k) {
+                for (size_t e = 0; e < kValDim; ++e) {
+                    out[(h * kSeq + i) * kValDim + e] += logits[k] / sum * in.value[keys[k] * kValDim + e];
+                }
+            }
+        }
+    }
+    return out;
+}
+
+std::shared_ptr<ov::Model> build_explicit_model(size_t selection_heads, Tail tail) {
+    ov::ParameterVector params;
+    const auto param = [&](ov::element::Type type, const ov::Shape& shape, const std::string& name) {
+        auto p = std::make_shared<ov::op::v0::Parameter>(type, shape);
+        p->set_friendly_name(name);
+        p->get_output_tensor(0).set_names({name});
+        params.push_back(p);
+        return p;
+    };
+    param(ov::element::f32, {1, kSeq}, "attention_mask");
+    // QSAPrepare gives the pass the block size and the states, its keys are not used by the explicit selection
+    auto raw = param(ov::element::f32, {1, kSeq, kHeadDim}, "qsa/raw");
+    auto past_blocks = param(ov::element::f32, {1, kPastCapacity, kHeadDim}, past_state_name("block_index_key"));
+    auto past_inc_raw = param(ov::element::f32, {1, kBlock - 1, kHeadDim}, past_state_name("incomplete_index_key"));
+    auto k_norm = param(ov::element::f32, {kHeadDim}, "qsa/k_norm");
+    const auto empty = std::make_shared<ov::op::v0::Constant>(ov::element::f32, ov::Shape{0});
+    auto key_length =
+        std::make_shared<ov::op::v0::Constant>(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{kSeq});
+    auto prepare = std::make_shared<ov::op::v17::QSAPrepare>(raw->output(0),
+                                                             past_blocks->output(0),
+                                                             key_length->output(0),
+                                                             empty->output(0),
+                                                             empty->output(0),
+                                                             k_norm->output(0),
+                                                             past_inc_raw->output(0),
+                                                             empty->output(0),
+                                                             static_cast<int64_t>(kBlock),
+                                                             1e-6f);
+    auto query = param(ov::element::f32, {1, kQueryHeads, kSeq, kAttnDim}, "query");
+    auto key = param(ov::element::f32, {1, kKVHeads, kSeq, kAttnDim}, "key");
+    auto value = param(ov::element::f32, {1, kKVHeads, kSeq, kValDim}, "value");
+    auto indices = param(ov::element::i32, {1, selection_heads, kSeq, kTopK}, "block_indices");
+    auto count = param(ov::element::i32, {1, selection_heads, kSeq}, "block_count");
+
+    auto attention = std::make_shared<ov::op::v17::SparseAttention>(query->output(0),
+                                                                    key->output(0),
+                                                                    value->output(0),
+                                                                    indices->output(0),
+                                                                    count->output(0),
+                                                                    static_cast<int64_t>(kBlock),
+                                                                    1,
+                                                                    true);
+    attention->set_friendly_name("qsa/attention");
+    ov::Output<ov::Node> out = attention->output(0);
+    if (tail != Tail::None) {
+        // HeadMerge: [N, H, L, Ev] -> [N, L, H, Ev] -> [N, L, H * Ev]; Identity keeps the order, the shape is the same
+        const std::vector<int64_t> order =
+            tail == Tail::HeadMerge ? std::vector<int64_t>{0, 2, 1, 3} : std::vector<int64_t>{0, 1, 2, 3};
+        auto transpose = std::make_shared<ov::op::v1::Transpose>(
+            out,
+            ov::op::v0::Constant::create(ov::element::i64, ov::Shape{4}, order));
+        auto reshape = std::make_shared<ov::op::v1::Reshape>(
+            transpose,
+            ov::op::v0::Constant::create(ov::element::i64,
+                                         ov::Shape{3},
+                                         std::vector<int64_t>{1, static_cast<int64_t>(kSeq), kQueryHeads * kValDim}),
+            false);
+        out = reshape->output(0);
+    }
+    const auto state = [&](const ov::Output<ov::Node>& output, const std::string& name) {
+        auto result = std::make_shared<ov::op::v0::Result>(output);
+        result->get_output_tensor(0).set_names({name});
+        return result;
+    };
+    ov::ResultVector results{std::make_shared<ov::op::v0::Result>(out),
+                             state(prepare->output(0), present_state_name("block_index_key")),
+                             state(prepare->output(1), present_state_name("incomplete_index_key"))};
+    return std::make_shared<ov::Model>(results, params);
+}
+
+bool cpu_plugin_available() {
+    ov::Core core;
+    const auto devices = core.get_available_devices();
+    return std::find(devices.begin(), devices.end(), "CPU") != devices.end();
+}
+// converts the model and runs the dense SDPA on the CPU plugin
+std::vector<float> run_dense(const std::shared_ptr<ov::Model>& model,
+                             size_t pad,
+                             const std::vector<Selection>& rules,
+                             const DenseInputs& in) {
+    EXPECT_TRUE(ov::npuw::ConvertSparseAttentionToDense(kSeq).run_on_model(model));
+
+    const size_t selection_heads = rules.size();
+    std::vector<float> mask(kSeq, 1.0f);
+    std::fill(mask.begin(), mask.begin() + pad, 0.0f);
+    std::vector<int32_t> indices(selection_heads * kSeq * kTopK, 0), counts(selection_heads * kSeq, 0);
+    for (size_t h = 0; h < selection_heads; ++h) {
+        for (size_t i = 0; i < kSeq; ++i) {
+            const int64_t p = i >= pad ? static_cast<int64_t>(i - pad) : int64_t{-1};
+            const auto blocks = select_blocks(rules[h], p);
+            counts[h * kSeq + i] = static_cast<int32_t>(blocks.size());
+            for (size_t k = 0; k < blocks.size(); ++k) {
+                indices[(h * kSeq + i) * kTopK + k] = static_cast<int32_t>(blocks[k]);
+            }
+        }
+    }
+
+    ov::TensorVector inputs;
+    for (const auto& p : model->get_parameters()) {
+        const auto& name = p->get_friendly_name();
+        const auto copy = [&](const auto& data) {
+            ov::Tensor t(p->get_element_type(), p->get_shape());
+            std::copy(data.begin(), data.end(), t.data<typename std::decay_t<decltype(data)>::value_type>());
+            inputs.push_back(t);
+        };
+        if (name == "attention_mask") {
+            copy(mask);
+        } else if (name == "query") {
+            copy(in.query);
+        } else if (name == "key") {
+            copy(in.key);
+        } else if (name == "value") {
+            copy(in.value);
+        } else if (name == "block_indices") {
+            copy(indices);
+        } else if (name == "block_count") {
+            copy(counts);
+        } else {
+            copy(std::vector<float>(p->get_output_tensor(0).get_shape().empty() ? 1 : ov::shape_size(p->get_shape())));
+        }
+    }
+    // only the attention output is evaluated, not the state updates of the decomposed QSAPrepare
+    auto attention_model =
+        std::make_shared<ov::Model>(ov::OutputVector{model->get_results()[0]->input_value(0)}, model->get_parameters());
+    ov::Core core;
+    auto request = core.compile_model(attention_model, "CPU", ov::hint::inference_precision(ov::element::f32))
+                       .create_infer_request();
+    for (size_t i = 0; i < inputs.size(); ++i) {
+        request.set_input_tensor(i, inputs[i]);
+    }
+    request.infer();
+    const auto output = request.get_output_tensor(0);
+    const auto* data = output.data<float>();
+    return std::vector<float>(data, data + output.get_size());
+}
+
+void expect_close(const std::vector<float>& actual, const std::vector<float>& expected) {
+    ASSERT_EQ(actual.size(), expected.size());
+    for (size_t i = 0; i < expected.size(); ++i) {
+        ASSERT_NEAR(actual[i], expected[i], 1e-4f) << "element " << i;
+    }
+}
+
+// the SDPA output reordered like the tail of the model: [H][L][Ev] -> [L][H * Ev] for the head merge
+std::vector<float> merge_heads(const std::vector<float>& heads) {
+    std::vector<float> merged(heads.size());
+    for (size_t h = 0; h < kQueryHeads; ++h) {
+        for (size_t i = 0; i < kSeq; ++i) {
+            for (size_t e = 0; e < kValDim; ++e) {
+                merged[i * kQueryHeads * kValDim + h * kValDim + e] = heads[(h * kSeq + i) * kValDim + e];
+            }
+        }
+    }
+    return merged;
+}
+
+}  // namespace
+
+// The causal tail of a query is its own block up to its position. The queries just before and at a block boundary (p =
+// 2, 3, 4, 7, 8), a left-padded chunk (the padding queries have no keys) and one or two selection heads are covered.
+TEST(NPUWConvertSparseAttentionToDense, DenseMaskFollowsTheSparseSemantics) {
+    if (!cpu_plugin_available()) {
+        GTEST_SKIP() << "the CPU plugin is needed to run the converted graph";
+    }
+    const auto in = make_dense_inputs();
+    const std::vector<std::vector<Selection>> selections{{Selection::Recent},
+                                                         {Selection::Oldest},
+                                                         {Selection::Recent, Selection::Oldest}};
+    for (const size_t pad : {size_t{0}, size_t{3}}) {
+        for (const auto& rules : selections) {
+            SCOPED_TRACE("pad " + std::to_string(pad) + ", selection heads " + std::to_string(rules.size()));
+            auto model = build_explicit_model(rules.size(), Tail::None);
+            expect_close(run_dense(model, pad, rules, in), dense_reference(pad, rules, in));
+        }
+    }
+}
+
+// An explicit selection can be empty: the queries without a tail (p + 1 is a multiple of the block size) have no keys
+// and must produce zeros, not the result of a fully masked SDPA.
+TEST(NPUWConvertSparseAttentionToDense, EmptyExplicitSelectionGivesZeroRows) {
+    if (!cpu_plugin_available()) {
+        GTEST_SKIP() << "the CPU plugin is needed to run the converted graph";
+    }
+    const auto in = make_dense_inputs();
+    const std::vector<Selection> rules{Selection::Empty};
+    for (const size_t pad : {size_t{0}, size_t{3}}) {
+        SCOPED_TRACE("pad " + std::to_string(pad));
+        auto model = build_explicit_model(1, Tail::None);
+        const auto out = run_dense(model, pad, rules, in);
+        const auto expected = dense_reference(pad, rules, in);
+        expect_close(out, expected);
+        // the query at p = 3 (slot pad + 3) ends its block, so its row is zero while p = 2 attends its tail
+        float row3 = 0.0f, row2 = 0.0f;
+        for (size_t e = 0; e < kValDim; ++e) {
+            row3 += std::abs(out[(pad + 3) * kValDim + e]);
+            row2 += std::abs(out[(pad + 2) * kValDim + e]);
+        }
+        EXPECT_EQ(row3, 0.0f);
+        EXPECT_GT(row2, 0.0f);
+    }
+}
+
+// The zeroing of the padding queries follows the head merge (SDPA -> Transpose {0, 2, 1, 3} -> Reshape -> Select), so
+// that the SDPA output goes straight to the merge. Any other Transpose/Reshape pair keeps it on the SDPA output.
+TEST(NPUWConvertSparseAttentionToDense, ZeroingIsMovedOnlyAfterTheHeadMerge) {
+    if (!cpu_plugin_available()) {
+        GTEST_SKIP() << "the CPU plugin is needed to run the converted graph";
+    }
+    const auto in = make_dense_inputs();
+    const std::vector<Selection> rules{Selection::Recent};
+    for (const auto tail : {Tail::HeadMerge, Tail::Identity}) {
+        SCOPED_TRACE(tail == Tail::HeadMerge ? "head merge" : "identity transpose");
+        auto model = build_explicit_model(1, tail);
+        const auto out = run_dense(model, 3, rules, in);
+        const auto heads = dense_reference(3, rules, in);
+        expect_close(out, tail == Tail::HeadMerge ? merge_heads(heads) : heads);
+
+        // the zeroing takes the name of the attention; its data input is the head merge or the SDPA itself
+        std::shared_ptr<ov::Node> zeroing;
+        for (const auto& node : model->get_ordered_ops()) {
+            if (node->get_friendly_name() == "qsa/attention") {
+                EXPECT_EQ(zeroing, nullptr);
+                zeroing = node;
+            }
+        }
+        ASSERT_NE(zeroing, nullptr);
+        EXPECT_EQ(std::string(zeroing->get_type_name()), "Select");
+        const auto data = zeroing->input_value(1).get_node_shared_ptr();
+        EXPECT_EQ(std::string(data->get_type_name()),
+                  tail == Tail::HeadMerge ? "Reshape" : "ScaledDotProductAttention");
     }
 }
