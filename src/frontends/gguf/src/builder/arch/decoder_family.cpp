@@ -169,8 +169,10 @@ DecoderParameters resolve_decoder_parameters(const GgufMetadata& metadata,
         p.attention.sliding_rope.freq_base = p.attention.rope.freq_base;
         p.attention.sliding_rope.freq_scale = p.attention.rope.freq_scale;
     }
-    // llama.cpp Mellum rotates sliding layers with plain RoPE, without YaRN.
+    // llama.cpp Mellum rotates sliding layers with plain RoPE, without YaRN, and does not read the
+    // YaRN log multiplier.
     if (p.architecture == "mellum") {
+        p.attention.yarn_log_multiplier = 0.0f;
         auto& sliding = p.attention.sliding_rope;
         sliding.freq_scale = 1.0f;
         sliding.ext_factor = 0.0f;

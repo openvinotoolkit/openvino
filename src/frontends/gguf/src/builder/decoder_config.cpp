@@ -160,7 +160,8 @@ DecoderConfig::DecoderConfig(const DecoderParameters& p, const GgufWeightTable& 
     if (rope_config.ext_factor != 0.0f && yarn_log_mul != 0.0f && rope_config.freq_scale < 1.0f) {
         const float magnitude = 1.0f + 0.1f * yarn_log_mul * std::log(1.0f / rope_config.freq_scale);
         rope_config.attn_factor /= magnitude;
-        rope_config_swa.attn_factor /= magnitude;
+        if (rope_config_swa.ext_factor != 0.0f)
+            rope_config_swa.attn_factor /= magnitude;
     }
     rope_op_case = p.attention.rope_mode == RopeMode::Interleaved ? ROPE_OP_CASE_IMROPE
                    : p.attention.rope_mode == RopeMode::Neox      ? ROPE_OP_CASE_NEOX

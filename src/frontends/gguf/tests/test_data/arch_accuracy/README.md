@@ -25,7 +25,7 @@ per-layer embeddings and shared KV layers that omit unused K/V weights (`gemma4-
 |---|---|
 | Decoder/embedding fixtures other than the cases below | Upstream `03fa73cb27f5c251b9528489b18d303b1366aca4` (2026-09-08; includes Muse Glimmer) |
 | `lfm2-encoder`, `lfm2-embed-mean`, `lfm2-embed-cls`, `lfm2-embed-last`, `lfm2-colbert`, `lfm3-d1`, `spark2_5` | Upstream `604cc430239c76ff636c443e3400bf552b750421` |
-| `flint`, `flint-rescale`, `mellum-yarn` | Upstream `e087c6c4e7bf6b773a6d3cf6c5bdd41fa6d9e2c1` (2026-11-26) |
+| `flint`, `flint-rescale`, `mellum-yarn`, `mellum-yarn-logmul` | Upstream `e087c6c4e7bf6b773a6d3cf6c5bdd41fa6d9e2c1` (2026-11-26) |
 | `mamba2`, `mamba2-tied`, `nemotron_h` | `476c01efe88aad7880a8132d5d3a415f2ca75139`, recorded when these fixtures were added |
 | `bonsai2-hadamard`, `dspark` | [PrismML-Eng/llama.cpp](https://github.com/PrismML-Eng/llama.cpp/tree/e8fd209c975c80aa7fb36a8423571ff3b1b7e955), `e8fd209c975c80aa7fb36a8423571ff3b1b7e955` |
 | `inkling2`, `inkling2-loop`, `inkling2-loop-varying` | Upstream `a6ac41c757c066941766164439f6876f2deaab04` |
@@ -48,6 +48,8 @@ routed gate/up expert weights by 300 so that both llama.cpp's F16 range rescalin
 frontend's routed-activation rescaling engage; both are exact, so the logits must still match.
 `mellum-yarn` combines YaRN with Mellum's sliding pattern: llama.cpp rotates the sliding layers
 with plain RoPE, while the full-attention layer keeps YaRN.
+`mellum-yarn-logmul` adds `rope.scaling.yarn_log_multiplier = 1`, which llama.cpp Mellum does not
+read, so neither the full-attention nor the sliding layers may apply it.
 
 Inkling fixtures cover full/sliding NoPE attention, relative bias, learned attention sinks,
 norm clipping, depth residual mixing, static/dynamic short convolutions and sigmoid/SITU MoE.
