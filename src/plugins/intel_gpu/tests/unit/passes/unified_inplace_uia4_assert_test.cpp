@@ -1,0 +1,195 @@
+// Copyright (C) 2018-2026 Intel Corporation
+// SPDX-License-Identifier: Apache-2.0
+//
+
+// UIA-4 (S-A3a): pool level assertions in their Debug (throw) and Release (safe direction + counter) form.
+//
+//   A1   an interval-eligible request must carry a valid interval; invalid intervals are counted (fail_closed_*)
+//   A1b  a request without interval information never shares a block with a unified (interval) user
+//   A4   a sub-buffer never enters the pool path: releasing it must not touch the record of its parent
+//   S_A3a_*  the eligibility predicate lives in storage_graph and is the one the leaf filter uses
+//
+// A4(i) (register_live meets an already indexed tracker) is not reachable through the public pool API: new records always hold a fresh allocation.
+// It is only guarded in the code (uncovered by a test).
+#include "test_utils.h"
+
+#include "alias_analysis.h"
+#include "intel_gpu/graph/network.hpp"
+#include "intel_gpu/graph/program.hpp"
+#include "intel_gpu/primitives/activation.hpp"
+#include "intel_gpu/primitives/input_layout.hpp"
+#include "intel_gpu/runtime/internal_properties.hpp"
+#include "intel_gpu/runtime/memory_pool.hpp"
+#include "program_node.h"
+
+using namespace cldnn;
+using namespace ::tests;
+using ov::intel_gpu::MemoryOptMode;
+
+namespace {
+
+pool_request areq(uint32_t uid, uint32_t birth, uint32_t death, bool valid, bool eligible) {
+    pool_request r;
+    r.tkey = tensor_key::make(uid, tensor_space::output, 0);
+    r.interval.birth = birth;
+    r.interval.death = death;
+    r.interval.valid = valid;
+    r.total_exec_len = 100;
+    r.eligible = eligible;
+    return r;
+}
+
+layout flat(int64_t n) {
+    return layout{ov::PartialShape{1, n, 8, 8}, data_types::f32, format::bfyx};
+}
+
+struct assert_fixture : ::testing::Test {
+    engine& eng = get_test_engine();
+    ExecutionConfig config = get_test_default_config(eng);
+    memory_restricter<uint32_t> none;
+    allocation_type type = eng.get_preferred_memory_allocation_type();
+
+    memory::ptr get(memory_pool& pool, const layout& l, size_t uid, const pool_request* r) {
+        return pool.get_memory(l, "n" + std::to_string(uid), uid, 0, none, type, true, true, false, r);
+    }
+};
+
+#ifndef NDEBUG
+constexpr bool kDebug = true;
+#else
+constexpr bool kDebug = false;
+#endif
+
+}  // namespace
+
+TEST_F(assert_fixture, A1_eligible_request_without_interval) {
+    memory_pool pool(eng, config);
+    const auto ra = areq(1, 0, 3, true, true);
+    auto a = get(pool, flat(16), 1, &ra);
+    // a valid eligible request passes
+    EXPECT_EQ(pool.get_uia_diagnostics().eligible_without_interval, 0u);
+    EXPECT_EQ(pool.get_uia_diagnostics().fail_closed_requests, 0u);
+
+    const auto bad = areq(2, 50, 60, /*valid=*/false, /*eligible=*/true);
+    if (kDebug) {
+        EXPECT_THROW(get(pool, flat(16), 2, &bad), ov::Exception);
+        EXPECT_EQ(pool.get_non_padded_pool_size(), 1u) << "the violation is detected before any block is touched";
+    } else {
+        auto b = get(pool, flat(16), 2, &bad);
+        EXPECT_EQ(pool.get_uia_diagnostics().eligible_without_interval, 1u);
+        EXPECT_EQ(pool.get_uia_diagnostics().fail_closed_requests, 1u);
+        EXPECT_NE(a->get_internal_params().mem, b->get_internal_params().mem) << "fail closed: [0, inf) shares nothing";
+        EXPECT_EQ(pool.get_non_padded_pool_size(), 2u);
+    }
+}
+
+TEST_F(assert_fixture, A1_fail_closed_counters) {
+    memory_pool pool(eng, config);
+    const auto r1 = areq(1, 0, 0, /*valid=*/false, /*eligible=*/false);
+    const auto r2 = areq(2, 0, 0, /*valid=*/false, /*eligible=*/false);
+    const auto ok = areq(3, 0, 0, true, false);
+    auto a = get(pool, flat(16), 1, &r1);
+    auto b = get(pool, flat(32), 2, &r2);
+    auto c = get(pool, flat(8), 3, &ok);
+    const auto& d = pool.get_uia_diagnostics();
+    EXPECT_EQ(d.fail_closed_requests, 2u);
+    EXPECT_EQ(d.fail_closed_bytes, flat(16).bytes_count() + flat(32).bytes_count());
+    EXPECT_EQ(d.eligible_without_interval, 0u) << "an ineligible node is allowed to have no interval";
+}
+
+TEST_F(assert_fixture, A1b_null_request_on_unified_block) {
+    memory_pool pool(eng, config);
+    const auto ra = areq(1, 0, 3, true, true);
+    auto a = get(pool, flat(16), 1, &ra);
+    if (kDebug) {
+        EXPECT_THROW(get(pool, flat(16), 2, nullptr), ov::Exception);
+    } else {
+        auto b = get(pool, flat(16), 2, nullptr);
+        EXPECT_NE(a->get_internal_params().mem, b->get_internal_params().mem) << "a legacy request must not share a unified block";
+        EXPECT_EQ(pool.get_uia_diagnostics().legacy_request_on_unified_block, 1u);
+    }
+}
+
+TEST_F(assert_fixture, A1b_legacy_only_network_is_untouched) {
+    memory_pool pool(eng, config);
+    auto a = get(pool, flat(16), 1, nullptr);
+    auto b = get(pool, flat(16), 2, nullptr);
+    EXPECT_EQ(a->get_internal_params().mem, b->get_internal_params().mem);
+    EXPECT_EQ(pool.get_uia_diagnostics().legacy_request_on_unified_block, 0u);
+}
+
+TEST_F(assert_fixture, A4_subbuffer_release_does_not_touch_parent) {
+    if (!memory_capabilities::is_usm_type(type)) {
+        GTEST_SKIP() << "USM only: the sub-buffer pointer differs from the parent only for USM here (uncovered)";
+    }
+    memory_pool pool(eng, config);
+    const auto ra = areq(1, 0, 3, true, true);
+    const layout big = flat(64);
+    auto parent = get(pool, big, 1, &ra);
+    ASSERT_EQ(pool.user_count(0), 1u);
+    const layout small = flat(16);
+    const size_t offset = 256;  // > 0 and aligned
+    ASSERT_LE(offset + small.bytes_count(), parent->size());
+    auto sub = eng.create_subbuffer(*parent, small, offset);
+    ASSERT_NE(sub, nullptr);
+    // precondition of A4(ii): the sub-buffer shares the tracker of its parent (the pool index finds the parent record) but is not the same buffer
+    ASSERT_NE(parent->get_mem_tracker(), nullptr);
+    EXPECT_EQ(sub->get_mem_tracker(), parent->get_mem_tracker()) << "otherwise A4(ii) would be an empty check";
+    EXPECT_FALSE(eng.is_the_same_buffer(*sub, *parent)) << "offset > 0: the sub-buffer must be distinguishable from the parent block";
+    if (kDebug) {
+        EXPECT_THROW(pool.release_memory(sub.get(), 1, "n1", 0), ov::Exception);
+    } else {
+        pool.release_memory(sub.get(), 1, "n1", 0);
+        EXPECT_EQ(pool.get_uia_diagnostics().foreign_buffer_release, 1u);
+    }
+    EXPECT_EQ(pool.user_count(0), 1u) << "the user of the parent block must still be registered";
+    EXPECT_EQ(pool.live_index_size(), 1u);
+    pool.release_memory(parent.get(), 1, "n1", 0);
+    EXPECT_EQ(pool.user_count(0), 0u);
+    EXPECT_EQ(pool.live_index_size(), 0u);
+}
+
+TEST_F(assert_fixture, A4_reinterpreted_release_still_works) {
+    memory_pool pool(eng, config);
+    const auto ra = areq(1, 0, 3, true, true);
+    auto a = get(pool, flat(16), 1, &ra);
+    const auto rb = areq(2, 4, 6, true, true);
+    auto b = get(pool, flat(16), 2, &rb);  // reinterpret of the same block
+    ASSERT_EQ(a->get_internal_params().mem, b->get_internal_params().mem);
+    ASSERT_EQ(pool.user_count(0), 2u);
+    pool.release_memory(b.get(), 2, "n2", 0);
+    EXPECT_EQ(pool.user_count(0), 1u);
+    pool.release_memory(a.get(), 1, "n1", 0);
+    EXPECT_EQ(pool.user_count(0), 0u);
+    EXPECT_EQ(pool.get_uia_diagnostics().foreign_buffer_release, 0u);
+}
+
+TEST(unified_inplace_uia4_assert, S_A3a_eligibility_predicate_in_storage_graph) {
+    auto& eng = get_test_engine();
+    if (eng.type() != engine_types::ocl || eng.runtime_type() != runtime_types::ocl) {
+        GTEST_SKIP() << "the interval pool requires the OCL backend (uncovered)";
+    }
+    ExecutionConfig cfg = get_test_default_config(eng);
+    cfg.set_property(ov::intel_gpu::optimize_data(true));
+    cfg.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    cfg.set_property(ov::intel_gpu::queue_type(QueueTypes::in_order));
+    cfg.set_property(ov::intel_gpu::memory_optimization_mode(MemoryOptMode::unified_pool));
+    topology t;
+    t.add(input_layout("in", layout{ov::PartialShape{4, 8}, data_types::f32, format::bfyx}));
+    t.add(activation("P", input_info("in"), activation_func::relu));
+    t.add(activation("Q", input_info("P"), activation_func::abs));
+    auto prog = program::build_program(eng, t, cfg);
+    const auto* sg = prog->get_storage_graph();
+    ASSERT_NE(sg, nullptr);
+    ASSERT_TRUE(sg->unified_active());
+    EXPECT_TRUE(sg->interval_eligible(prog->get_node("P")));
+    EXPECT_EQ(sg->node_classes(prog->get_node("P")).size(), 1u);
+    EXPECT_EQ(sg->node_classes(prog->get_node("P"))[0], sg->class_of(prog->get_node("P"), 0));
+    // the request of an eligible node carries `eligible` and a valid interval
+    const auto rq = sg->make_output_request(prog->get_node("P"), 0);
+    EXPECT_TRUE(rq.eligible);
+    EXPECT_TRUE(rq.interval.valid);
+    // the external input is not eligible (external root) and its request is not marked eligible
+    EXPECT_FALSE(sg->interval_eligible(prog->get_node("in")));
+    EXPECT_FALSE(sg->make_output_request(prog->get_node("in"), 0).eligible);
+}

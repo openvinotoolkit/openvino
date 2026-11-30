@@ -4,6 +4,8 @@
 
 #include <algorithm>
 #include <fstream>
+#include <iostream>
+#include <mutex>
 #include <vector>
 
 #include "intel_gpu/runtime/memory.hpp"
@@ -36,15 +38,33 @@ memory::ptr memory_pool::alloc_memory(const layout& layout, allocation_type type
 
 memory_pool::~memory_pool() = default;
 
+namespace {
+// Release form of the UIA-4 assertions: print once per process and kind.
+[[maybe_unused]] void uia_report_once(std::once_flag& flag, const char* what) {
+    std::call_once(flag, [what]() {
+        std::cerr << "[GPU] UIA-4 pool invariant violated (counted, safe direction taken): " << what << std::endl;
+    });
+}
+}  // namespace
+
 bool memory_pool::has_conflict(const memory_set& mem_cand,
                                const memory_restricter<uint32_t>& restrictions,
                                size_t req_uid,
-                               const pool_request* req) {
+                               const pool_request* req,
+                               bool* mixed) {
     for (const auto& mem_usr : mem_cand) {
         if (restrictions.contains(static_cast<uint32_t>(mem_usr._unique_id))) {
             return true;
         }
         if (req == nullptr) {
+            // A1b: a legacy request never shares a block with a user placed by an interval request (that user's lifetime is only known to the interval
+            // logic): fail closed, like an invalid interval.
+            if (mem_usr._unified) {
+                if (mixed != nullptr) {
+                    *mixed = true;
+                }
+                return true;
+            }
             continue;
         }
         // UIA-4: same node (several ports / internal buffers) and same storage class never share a block
@@ -66,6 +86,26 @@ bool memory_pool::has_conflict(const memory_set& mem_cand,
     return false;
 }
 
+bool memory_pool::check_conflict(const memory_set& users,
+                                 const memory_restricter<uint32_t>& restrictions,
+                                 size_t req_uid,
+                                 const pool_request* req,
+                                 bool& mixed_seen) {
+    bool mixed = false;
+    const bool conflict = has_conflict(users, restrictions, req_uid, req, &mixed);
+    if (mixed && !mixed_seen) {
+        mixed_seen = true;
+#ifndef NDEBUG
+        OPENVINO_THROW("[GPU] UIA-4 A1b: a request without interval information met a block that holds a unified (interval) user; a network must not mix both kinds");
+#else
+        static std::once_flag flag;
+        ++_uia_diag.legacy_request_on_unified_block;
+        uia_report_once(flag, "A1b legacy request on a unified block");
+#endif
+    }
+    return conflict;
+}
+
 namespace {
 memory_user make_pool_user(size_t unique_id, uint32_t network_id, const primitive_id& prim_id, size_t bytes, const pool_request* req) {
     memory_user u(MEM_USER(unique_id, network_id, prim_id, bytes));
@@ -82,7 +122,19 @@ memory_user make_pool_user(size_t unique_id, uint32_t network_id, const primitiv
 void memory_pool::register_live(const memory_ptr& mem, pool_entry_handle h) {
     const auto tracker = mem->get_mem_tracker();
     OPENVINO_ASSERT(tracker != nullptr, "[GPU] memory_pool: a pooled memory must carry a memory tracker");
-    _live_mem_index[tracker.get()] = h;
+    // A4(i): the memory of a new record is a fresh allocation, so its tracker cannot be indexed yet. A hit means a sub-buffer (shares the tracker of
+    // its parent) or a reinterpreted view entered the pool as a new block.
+    if (_live_mem_index.count(tracker.get()) != 0) {
+#ifndef NDEBUG
+        OPENVINO_THROW("[GPU] UIA-4 A4: a new pool record carries a memory tracker that is already indexed (sub-buffer or view entered the pool)");
+#else
+        static std::once_flag flag;
+        ++_uia_diag.index_collision;
+        uia_report_once(flag, "A4 index collision");
+        return;  // keep the existing index entry
+#endif
+    }
+    _live_mem_index.emplace(tracker.get(), h);
 }
 
 void memory_pool::unregister_live(const memory_ptr& mem) {
@@ -254,6 +306,21 @@ void memory_pool::release_pooled(memory* mem,
                                  const memory_user& key,
                                  uint32_t network_id) {
     const auto h = idx_it->second;
+    // A4(ii): the tracker is shared by every view of one allocation, so a pool record is only valid for memory that is the very buffer of the record.
+    // A sub-buffer (cl_mem: another handle; USM: another pointer when the offset is not 0) shares the tracker of its parent but is not a pool user.
+    {
+        const memory& rec_mem = h.padded ? *h.padded_rec->_memory : *h.non_padded->second._memory;
+        if (!_engine->is_the_same_buffer(*mem, rec_mem)) {
+#ifndef NDEBUG
+            OPENVINO_THROW("[GPU] UIA-4 A4: release of a memory that is not the buffer of the pool record found through its tracker (sub-buffer in the pool path)");
+#else
+            static std::once_flag flag;
+            ++_uia_diag.foreign_buffer_release;
+            uia_report_once(flag, "A4 foreign buffer release");
+            return;  // leave the users untouched (ghost user: conservative)
+#endif
+        }
+    }
     if (!h.padded) {
         auto& rec = h.non_padded->second;
         if (rec._network_id != network_id) {
@@ -372,6 +439,7 @@ memory::ptr memory_pool::get_from_non_padded_pool(const layout& layout,
 #ifdef ENABLE_ONEDNN_FOR_GPU
     const int f_block_size = get_feature_block_size(layout.format);
 #endif // ENABLE_ONEDNN_FOR_GPU
+    bool mixed_seen = false;
     auto it = _non_padded_pool.lower_bound(layout_bytes_count);
     while (it != _non_padded_pool.end()) {
         const auto& mem_layout = it->second._memory->get_layout();
@@ -388,7 +456,7 @@ memory::ptr memory_pool::get_from_non_padded_pool(const layout& layout,
               mem_layout.feature() % f_block_size == layout.feature() % f_block_size)) &&
 #endif // ENABLE_ONEDNN_FOR_GPU
             (!pinning_guard || mem_layout.bytes_count() <= layout_bytes_count + (layout_bytes_count >> 3)) &&
-            !has_conflict(it->second._users, restrictions, unique_id, request))) {
+            !check_conflict(it->second._users, restrictions, unique_id, request, mixed_seen))) {
             it->second._users.insert(make_pool_user(unique_id, network_id, prim_id, layout_bytes_count, request));
             auto ret_mem = _engine->reinterpret_buffer(*it->second._memory, layout);
             ret_mem->from_memory_pool = true;
@@ -434,6 +502,7 @@ memory::ptr memory_pool::get_from_padded_pool(const layout& layout,
     // wrong pitches: sizes must be equal there. Batch is dimension 0 and feature dimension 1 of the padding vectors.
     const bool pad_on_batch = layout.data_padding._lower_size[0] != 0 || layout.data_padding._upper_size[0] != 0;
     const bool pad_on_feature = layout.data_padding._lower_size[1] != 0 || layout.data_padding._upper_size[1] != 0;
+    bool mixed_seen = false;
     auto first_level_cache = _padded_pool.find(layout);
     if (first_level_cache != _padded_pool.end()) {
         for (auto& rec_list : first_level_cache->second) {
@@ -454,7 +523,7 @@ memory::ptr memory_pool::get_from_padded_pool(const layout& layout,
                 layout.bytes_count() <= mem_layout.bytes_count() &&
                 mem_layout.format != format::fs_b_yx_fsv32 &&
                 layout.format != format::fs_b_yx_fsv32 &&
-                !has_conflict(rec_list._users, restrictions, unique_id, request)) {
+                !check_conflict(rec_list._users, restrictions, unique_id, request, mixed_seen)) {
                 auto ret_mem = _engine->reinterpret_buffer(*(rec_list._memory), layout);
                 rec_list._users.insert(make_pool_user(unique_id, network_id, prim_id, ret_mem->size(), request));
                 ret_mem->from_memory_pool = true;
@@ -543,6 +612,20 @@ memory::ptr memory_pool::get_memory(const layout& layout,
         }
 #endif
         return mem;
+    }
+    if (request != nullptr && !request->interval.valid) {
+        // Invalid interval of a unified request: placed as [0, inf) (fail closed in has_conflict). A1: an eligible node must always carry one.
+        ++_uia_diag.fail_closed_requests;
+        _uia_diag.fail_closed_bytes += layout.bytes_count();
+        if (request->eligible) {
+#ifndef NDEBUG
+            OPENVINO_THROW("[GPU] UIA-4 A1: interval-eligible request of '", prim_id, "' (uid ", unique_id, ") carries no valid interval");
+#else
+            static std::once_flag flag;
+            ++_uia_diag.eligible_without_interval;
+            uia_report_once(flag, "A1 eligible request without interval");
+#endif
+        }
     }
     if (!layout.data_padding || is_dynamic) {
         // non-padded buffers. For dynamic shape, use non-padded pool even if it has padding because we will reset the buffer if it is reused

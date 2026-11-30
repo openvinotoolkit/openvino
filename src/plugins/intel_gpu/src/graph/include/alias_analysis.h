@@ -397,6 +397,12 @@ public:
     }
     const storage_class* class_of(const program_node& n, int32_t port = 0) const;
     const storage_class* class_of(tensor_key key) const;
+    // UIA-4 (S-A3a): the single definition of "the node is eligible for interval (lifetime) placement", i.e. not in V_inelig: it has a position on the
+    // execution axis and, for each of its max(1, outputs_count) ports, a storage class that is non-empty, has no fallback, is neither an external root
+    // nor persistent, has a valid class interval and is not in the unmodeled set (selective_ssm, F27). Only meaningful when unified_active().
+    bool interval_eligible(const program_node& n) const;
+    // Storage classes of the output ports of n collected up to (excluding) the first port that makes the node ineligible; all ports when eligible.
+    const std::vector<const storage_class*>& node_classes(const program_node& n) const;
     const exec_axis& axis() const {
         return m_axis;
     }
@@ -411,8 +417,19 @@ private:
     size_t tensor_index(const program_node& n, uint16_t port) const;
 
     void build_pool_tables();
+    void build_unmodeled_classes(const program& p);
+
+    struct node_pool_info {
+        bool eligible = false;
+        std::vector<const storage_class*> classes;
+    };
+    const node_pool_info& pool_info(const program_node& n) const;
 
     bool m_unified_active = false;
+    // F27 / li_unmodeled_alias: classes whose aliasing is not modeled (selective_ssm output ports and the whole class of its input 5). Not a fallback
+    // bit: placement() is unchanged. Only built when m_unified_active.
+    std::unordered_set<const storage_class*> m_unmodeled;
+    mutable std::unordered_map<const program_node*, node_pool_info> m_pool_info_cache;
     uint32_t m_total_exec_len = 0;
     std::unordered_map<tensor_key, pool_interval, tensor_key_hasher> m_tensor_iv;
     exec_axis m_axis;

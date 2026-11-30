@@ -99,6 +99,20 @@ struct pool_request {
     tensor_key class_root{};      // storage class root of the tensor; two tensors of one class never share a block
     pool_interval interval{};
     uint32_t total_exec_len = 0;  // size of the execution axis (for the long-lived dynamic pinning guard)
+    // UIA-4 (A1): the node of the request is interval-eligible (storage_graph::interval_eligible), so a valid interval is mandatory. An eligible
+    // request with an invalid interval is a bug of the interval producer: Debug throws, Release keeps the fail-closed [0, inf) treatment and counts it.
+    bool eligible = false;
+};
+
+// UIA-4 (S-A3a): counters of the Debug assertions A1/A1b/A4 in their Release form (Release never throws: it takes the safe direction, counts, and prints
+// once per process and kind on std::cerr). One memory_pool per network and a network executes on one thread, so plain counters suffice.
+struct uia_pool_diagnostics {
+    uint64_t fail_closed_requests = 0;           // requests with an invalid interval (placed as [0, inf)); eligible ones are also bugs, see below
+    uint64_t fail_closed_bytes = 0;
+    uint64_t eligible_without_interval = 0;      // A1: eligible request whose interval is invalid
+    uint64_t legacy_request_on_unified_block = 0;  // A1b: null request met a unified user (treated as a conflict)
+    uint64_t foreign_buffer_release = 0;         // A4(ii): released memory is not the buffer of the record located through its tracker
+    uint64_t index_collision = 0;                // A4(i): a new record's tracker is already indexed
 };
 
 struct memory_user {
@@ -360,7 +374,14 @@ class memory_pool {
     memory_ptr alloc_memory(const layout& layout, allocation_type type, bool reset = true);
     // Conflict of a request with the users of a block: same uid, restriction hit, and (UIA-4, request != nullptr) same storage class or overlapping
     // intervals (an invalid interval of either side is [0, inf)).
-    static bool has_conflict(const memory_set&, const memory_restricter<uint32_t>&, size_t req_uid = 0, const pool_request* req = nullptr);
+    // `mixed` (optional out) is set when a legacy (null) request meets a user that was inserted by a unified request (A1b); that case is a conflict.
+    static bool has_conflict(const memory_set&,
+                             const memory_restricter<uint32_t>&,
+                             size_t req_uid = 0,
+                             const pool_request* req = nullptr,
+                             bool* mixed = nullptr);
+    // has_conflict plus the A1b diagnostics (Debug throws, Release counts once per scan through `mixed_seen`).
+    bool check_conflict(const memory_set&, const memory_restricter<uint32_t>&, size_t req_uid, const pool_request* req, bool& mixed_seen);
 
     using non_padded_pool_t = std::multimap<uint64_t, memory_record>;
     using padded_pool_t = std::map<layout, std::list<memory_record>, padded_pool_comparer>;
@@ -388,6 +409,7 @@ class memory_pool {
     engine* _engine;
     const ExecutionConfig& _config;
     float _mem_pool_util_threshold = 0.5f;
+    uia_pool_diagnostics _uia_diag;
 #ifdef GPU_DEBUG_CONFIG
     mutable std::mutex _alloc_trace_mutex;
     std::map<uint32_t, alloc_trace_summary> _alloc_trace;
@@ -431,6 +453,9 @@ public:
         return _non_padded_pool.size();
     }
     // UIA-4 read-only accessors (tests and statistics)
+    const uia_pool_diagnostics& get_uia_diagnostics() const {
+        return _uia_diag;
+    }
     size_t live_index_size() const {
         return _live_mem_index.size();
     }

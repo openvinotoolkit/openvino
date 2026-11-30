@@ -23,6 +23,7 @@
 #include "program_helpers.h"
 #include "program_node.h"
 #include "read_value_inst.h"
+#include "selective_ssm_inst.h"
 #include "shape_of_inst.h"
 #include "stateless_kv_inst.h"
 
@@ -1653,8 +1654,61 @@ storage_graph storage_graph::build(const program& p, const mutable_alias_graph& 
 
     if (sg.m_unified_active) {
         sg.build_pool_tables();
+        sg.build_unmodeled_classes(p);
     }
     return sg;
+}
+
+void storage_graph::build_unmodeled_classes(const program& p) {
+    // F27 / li_unmodeled_alias: selective_ssm re-points an output to input 5 without an alias edge: its output classes and the whole class of
+    // input 5 are ineligible.
+    m_unmodeled.clear();
+    m_pool_info_cache.clear();
+    for (const auto* n : p.get_processing_order()) {
+        if (!n->is_type<selective_ssm>()) {
+            continue;
+        }
+        for (size_t port = 0; port < n->get_outputs_count(); ++port) {
+            if (const auto* k = class_of(*n, static_cast<int32_t>(port))) {
+                m_unmodeled.insert(k);
+            }
+        }
+        if (n->get_dependencies().size() > 5) {
+            const auto dep = n->get_dependency_with_port(5);
+            if (const auto* k = class_of(*dep.first, dep.second)) {
+                m_unmodeled.insert(k);
+            }
+        }
+    }
+}
+
+const storage_graph::node_pool_info& storage_graph::pool_info(const program_node& n) const {
+    auto it = m_pool_info_cache.find(&n);
+    if (it != m_pool_info_cache.end()) {
+        return it->second;
+    }
+    node_pool_info r;
+    bool ok = m_axis.position(n).has_value();
+    const size_t ports = std::max<size_t>(1, n.get_outputs_count());
+    for (size_t port = 0; port < ports && ok; ++port) {
+        const auto* k = class_of(n, static_cast<int32_t>(port));
+        if (k == nullptr || k->has_fallback() || (k->domain & (dm_external_root | dm_persistent)) != 0 || !k->class_iv.valid ||
+            m_unmodeled.count(k) != 0) {
+            ok = false;
+            break;
+        }
+        r.classes.push_back(k);
+    }
+    r.eligible = ok;
+    return m_pool_info_cache.emplace(&n, std::move(r)).first->second;
+}
+
+bool storage_graph::interval_eligible(const program_node& n) const {
+    return pool_info(n).eligible;
+}
+
+const std::vector<const storage_class*>& storage_graph::node_classes(const program_node& n) const {
+    return pool_info(n).classes;
 }
 
 bool unified_active(const program& p, const exec_axis& axis) {
@@ -1776,6 +1830,7 @@ pool_request storage_graph::make_output_request(const program_node& n, uint16_t 
     pool_request r;
     r.tkey = tensor_key::make(to_uid32(n), tensor_space::output, port);
     r.total_exec_len = m_total_exec_len;
+    r.eligible = m_unified_active && interval_eligible(n);
     if (const auto* k = class_of(n, port)) {
         r.class_root = k->root;
         if (const auto it = m_tensor_iv.find(r.tkey); it != m_tensor_iv.end()) {
@@ -1789,6 +1844,7 @@ pool_request storage_graph::make_internal_request(const program_node& n, uint16_
     pool_request r;
     r.tkey = tensor_key::make(to_uid32(n), tensor_space::internal_buf, index);
     r.total_exec_len = m_total_exec_len;
+    r.eligible = m_unified_active && interval_eligible(n);
     if (const auto pos = m_axis.position(n)) {
         r.interval.birth = *pos;
         r.interval.death = *pos;
