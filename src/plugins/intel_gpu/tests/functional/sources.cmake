@@ -403,8 +403,8 @@ set(GPU_FUNCTIONAL_TEST_MLIR_SOURCES
 
 # The collectives are built only with the TP plugin.
 set(GPU_FUNCTIONAL_TEST_TP_SOURCES
-    ${CMAKE_CURRENT_LIST_DIR}/shared_tests_instances/behavior/tp/collective_contract.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/tp/tp_context.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/shared_tests_instances/behavior/mp/collective_contract.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/mp/mp_context.cpp
 )
 
 set(GPU_FUNC_TEST_CHECK_SOURCES_EXCLUDE_FILES)
@@ -415,7 +415,7 @@ else()
     list(APPEND GPU_FUNC_TEST_CHECK_SOURCES_EXCLUDE_FILES ${GPU_FUNCTIONAL_TEST_MLIR_SOURCES})
 endif()
 
-if(ENABLE_TP)
+if(ENABLE_MP)
     list(APPEND GPU_FUNCTIONAL_TEST_SOURCES ${GPU_FUNCTIONAL_TEST_TP_SOURCES})
 else()
     list(APPEND GPU_FUNC_TEST_CHECK_SOURCES_EXCLUDE_FILES ${GPU_FUNCTIONAL_TEST_TP_SOURCES})

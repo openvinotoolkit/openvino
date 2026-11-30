@@ -13,9 +13,9 @@
 #include "intel_gpu/runtime/itt.hpp"
 #include "intel_gpu/runtime/device_query.hpp"
 #include "intel_gpu/runtime/utils.hpp"
-#ifdef ENABLE_TP
+#ifdef ENABLE_MP
 #    include "ze/ze_device.hpp"
-#    include "ze/tp/rank_communicator.hpp"
+#    include "ze/mp/rank_communicator.hpp"
 #endif
 #include <memory>
 
@@ -127,7 +127,7 @@ RemoteContextImpl::RemoteContextImpl(const std::map<std::string, RemoteContextIm
     initialize();
 }
 
-#ifdef ENABLE_TP
+#ifdef ENABLE_MP
 RemoteContextImpl::RemoteContextImpl(const std::map<std::string, RemoteContextImpl::Ptr>& known_contexts,
                                      std::shared_ptr<cldnn::ze::tp::RankCommunicator> communicator)
     : m_tp_communicator(std::move(communicator)) {
