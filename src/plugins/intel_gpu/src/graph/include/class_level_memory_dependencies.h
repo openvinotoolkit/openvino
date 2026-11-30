@@ -194,6 +194,30 @@ uint32_t sum_class_reject_mask(const alias_class& k, const alias_analysis& aa, c
                                const std::function<bool(uint32_t)>& uid_is_ambiguous, bool include_hypothetical = false,
                                bool admit_padded_root = kAdmitPaddedSumRoot);
 
+// UIA-3b-rem S-B4 (design 25 r2 section 4.3): the single admission function. The class kind is derived from the structure:
+//   has_holder = the root is an in-place concat (cbo) -> the L1 (holder) rules apply,
+//   has_sum    = some member has an onednn_sum edge   -> the L1S (sum) rules apply,
+// both = a MIXED class (concat slots + in-place sum writer into the holder). Mixed classes are admitted only in a unified_active program (every
+// member and reader static, R5); outside unified_active they keep being rejected (rj_root_kind | rj_member_kind), as before.
+//
+// admission_view::holder / ::sum FORCE the kind (has_holder only / has_sum only) and evaluate EVERY rule of the old function of that name, also for a
+// class that is not a candidate of that kind. They exist for the thin wrappers pool_admission_reject_mask / sum_class_reject_mask, whose masks must
+// stay bit-identical to the pre-merge functions on every class (the three old test files assert single bits). Production code uses ::merged.
+enum class admission_view : uint8_t { merged, holder, sum };
+
+struct admission_context {
+    const program& p;
+    const alias_analysis* aa = nullptr;                                  // required when the sum rules apply (view sum, or merged)
+    const sum_root_marks_index* marks = nullptr;                         // required when the sum rules apply
+    const std::unordered_set<const program_node*>* deferred = nullptr;   // L1-3 (pure holder class): nodes whose sum mark basic_memory_dependencies deferred
+    std::function<bool(uint32_t)> uid_is_ambiguous;
+    bool include_hypothetical = false;
+    bool admit_padded_root = kAdmitPaddedSumRoot;
+};
+
+// 0 == the class may be promoted. A class that is neither a holder nor a sum class (view merged) is never admitted (rj_root_kind).
+uint32_t class_admission_reject_mask(const alias_class& k, const admission_context& ctx, admission_view view = admission_view::merged);
+
 struct sum_class_info {
     const alias_class* cls = nullptr;   // valid while the alias_analysis lives
     std::string root_id;

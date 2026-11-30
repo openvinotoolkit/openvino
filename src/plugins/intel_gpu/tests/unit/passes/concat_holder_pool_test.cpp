@@ -2247,3 +2247,46 @@ TEST(concat_holder_pool, DISABLED_output_view_owner_skipped_fold_shares_block) {
     }
     EXPECT_EQ(out.at("r1"), expect) << "LEGACY: the output view r1 of Y is corrupted when a later pool user takes the block of Y";
 }
+
+// TB12u (S-B4, design 25 r2 MX3). The oneDNN sum writes into the in-place concat itself (the TB12 graph): a MIXED class (concat slots + in-place sum
+// writer into the holder). In unified_pool (unified_active) the class is promoted: the holder C is the single pool user, the slot predecessors allocate
+// nothing, the sum writer keeps can_share_buffer(false) and has no class flag. Outputs equal the memory-pool-off reference; the V2b verdict has no defect.
+// With the P1 switches (TB12 above) the very same class is refused, so on HEAD before S-B4 this test fails (C is not a pool root).
+TEST(concat_holder_pool_onednn, tb12u_unified_sum_into_the_holder_is_promoted) {
+    P1B_SKIP_IF_NO_IMMAD();
+    auto& eng = get_test_engine();
+    auto t_ref = topo_onednn_sum(eng, true);
+    auto t_uni = topo_onednn_sum(eng, true);
+    auto cfg_ref = onednn_cfg(eng, false, onednn_forced(true));
+    cfg_ref.set_property(ov::intel_gpu::enable_memory_pool(false));
+    auto cfg_uni = onednn_cfg(eng, false, onednn_forced(true));
+    cfg_uni.set_property(ov::intel_gpu::memory_optimization_mode(ov::intel_gpu::MemoryOptMode::unified_pool));
+    auto net_ref = get_network(eng, t_ref, cfg_ref, get_test_stream_ptr(), false);
+    auto net_uni = get_network(eng, t_uni, cfg_uni, get_test_stream_ptr(), false);
+    auto& prog = *net_uni->get_program();
+    ASSERT_TRUE(prog.get_node("C").can_be_optimized()) << dump_nodes(prog);
+    ASSERT_NE(onednn_eltwise_fusing_helpers::get_reused_eltwmem_idx(prog.get_node("W")), -1)
+        << "precondition: the sum into the concat is legal in the control graph\n" << dump_nodes(prog);
+    if (prog.get_storage_graph() == nullptr || !prog.get_storage_graph()->unified_active()) {
+        GTEST_SKIP() << "the program is not unified_active (not covered)";
+    }
+    EXPECT_TRUE(prog.get_node("C").is_pool_class_root()) << "the holder of the mixed class is the pool user\n" << dump_nodes(prog);
+    EXPECT_EQ(prog.get_node("C").get_alias_pool_root_uid(), static_cast<uint32_t>(prog.get_node("C").get_unique_id()));
+    EXPECT_EQ(route_of(prog.get_node("C")), primitive_inst::alloc_route::POOL_AS_ROOT);
+    for (const char* id : {"P", "Q"}) {
+        EXPECT_EQ(route_of(prog.get_node(id)), primitive_inst::alloc_route::ZERO_ALLOC_MEMBER) << id;
+        EXPECT_EQ(prog.get_node(id).get_alias_pool_root_uid(), static_cast<uint32_t>(prog.get_node("C").get_unique_id())) << id;
+    }
+    // the writer: not shareable, no class flag, DIRECT; the sum root C is shareable
+    EXPECT_FALSE(prog.get_node("W").can_share_buffer());
+    EXPECT_FALSE(prog.get_node("W").is_pool_class_root());
+    EXPECT_FALSE(prog.get_node("W").has_alias_pool_root());
+    EXPECT_EQ(route_of(prog.get_node("W")), primitive_inst::alloc_route::DIRECT);
+    EXPECT_TRUE(prog.get_node("C").can_share_buffer());
+    EXPECT_EQ(class_level::check_b4_prime(prog), "") << "B4' accepts the promoted root of the writer's own class whatever its node kind";
+    const auto o_ref = run_f16(*net_ref, onednn_inputs(eng, true));
+    const auto o_uni = run_f16(*net_uni, onednn_inputs(eng, true));
+    EXPECT_EQ(o_ref, o_uni);
+    EXPECT_EQ(net_uni->get_unified_oracle_violations(), 0u);
+    EXPECT_TRUE(lifetime_violations(*net_uni).empty());
+}

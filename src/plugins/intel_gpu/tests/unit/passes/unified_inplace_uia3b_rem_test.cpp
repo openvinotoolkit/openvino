@@ -17,6 +17,14 @@
 //   OD8   sum class and mixed (concat + sum) class with an output view keep rj_storage_class
 //   OC3   (DISABLED) concat slot predecessor carrying the output mark through mutable_data
 //   R2-1  a user visible slot predecessor (not reachable over view edges) is rejected by the predicate
+//
+// S-B4 (design 25 r2 section 4): one admission function (class_admission_reject_mask), mixed (concat + sum) classes in unified_active
+//   MX0   pure classes: merged == forced holder / sum view == the old function names; the rs-reader rule differs per kind
+//   MX1   hand mixed class (hypothetical sum edge): admitted in unified_active; MX1b cascaded in-place concats (R3p at any depth) and the negatives
+//   MX1c  a static runtime skippable reader keeps a mixed class out (union rule)
+//   MX2   a mixed class stays rejected outside unified_active (legacy switches, unified_pool + OOOQ)
+//   MX5   a class with a MAY_INPLACE (mul) member is rejected (white-box kind check; the real mul class needs a oneDNN post-op, see the report)
+//   MX7   L3 (materialize_class_restrictions) does not depend on the order of the promoted classes
 #include "test_utils.h"
 
 #include <algorithm>
@@ -664,3 +672,371 @@ TEST(unified_inplace_uia3b_rem, DISABLED_OC2_output_view_of_sum_writer_rebinds_d
               "(program_helpers) does not look at the forward views of W. Fix: reject the sum when the forward view closure of W contains a user "
               "visible member (same shape as forward_view_chain_is_visible_or_concat_slot).";
 }
+
+// ===================================================================================================================================================
+// S-B4: one admission function, mixed classes
+// ===================================================================================================================================================
+#include <random>
+
+namespace {
+
+const auto kNotAmbiguous = [](uint32_t) { return false; };
+
+struct mixed_graph {
+    program::ptr prog;
+    std::unique_ptr<alias_analysis> aa;
+    class_level::sum_root_marks_index marks;
+    const alias_class* k = nullptr;
+    std::string why;
+    bool ok() const {
+        return why.empty();
+    }
+    program_node& node(const std::string& id) const {
+        return prog->get_node(id);
+    }
+};
+
+// P1, P2 -> C (in-place concat, 2 x 16 = 32 ch) ; W = sum(C, in4) (hypothetical in-place edge into C) ; Z = abs(W) (Result)
+// cascaded: Q1, Q2 -> H2 (in-place) ; H2, P3 -> H (in-place, 48 ch) ; W = sum(H, in4) ; Z = abs(W)
+// legacy_flags: legacy mode with the two P1 switches (no storage graph: not unified_active)
+std::unique_ptr<mixed_graph> make_mixed(engine& eng, MemoryOptMode mode, bool cascaded, bool legacy_flags = false, QueueTypes q = QueueTypes::in_order) {
+    auto g = std::make_unique<mixed_graph>();
+    const int64_t total = cascaded ? 48 : 32;
+    topology t;
+    t.add(input_layout("in1", f32_l()));
+    t.add(input_layout("in2", f32_l()));
+    t.add(input_layout("in3", f32_l()));
+    t.add(input_layout("in4", f32_l(ov::PartialShape{1, total, 32, 32})));
+    if (cascaded) {
+        t.add(activation("Q1", input_info("in1"), activation_func::relu));
+        t.add(activation("Q2", input_info("in2"), activation_func::abs));
+        t.add(concatenation("H2", {input_info("Q1"), input_info("Q2")}, 1));
+        t.add(activation("P3", input_info("in3"), activation_func::relu));
+        t.add(concatenation("C", {input_info("H2"), input_info("P3")}, 1));
+    } else {
+        t.add(activation("P1", input_info("in1"), activation_func::relu));
+        t.add(activation("P2", input_info("in2"), activation_func::abs));
+        t.add(concatenation("C", {input_info("P1"), input_info("P2")}, 1));
+    }
+    t.add(eltwise("W", {input_info("C"), input_info("in4")}, eltwise_mode::sum));
+    t.add(activation("Z", input_info("W"), activation_func::abs));
+    auto cfg = cfg_of(eng, mode, {"Z"}, q);
+    if (legacy_flags) {
+        cfg.set_property(ov::intel_gpu::enable_concat_holder_pool(true));
+        cfg.set_property(ov::intel_gpu::enable_sum_root_pool(true));
+    }
+    g->prog = program::build_program(eng, t, cfg, false, /*no_optimizations=*/true, false);
+    for (auto* n : g->prog->get_processing_order()) {
+        n->get_output_layouts(false);
+        n->set_unique_id();
+    }
+    auto& prog = *g->prog;
+    if (cascaded) {
+        make_concat_inplace(prog, "H2");
+    }
+    make_concat_inplace(prog, "C");
+    if (cascaded) {
+        force_order(prog, {"in1", "in2", "in3", "in4", "Q1", "Q2", "H2", "P3", "C", "W", "Z"});
+    } else {
+        force_order(prog, {"in1", "in2", "in3", "in4", "P1", "P2", "C", "W", "Z"});
+    }
+    if (mode == MemoryOptMode::unified_pool) {
+        install_storage(prog);
+    }
+    prog.get_node("W").can_share_buffer(false);
+    std::vector<hypothetical_inplace> extra = {{&prog.get_node("W"), 0}};
+    g->aa = std::make_unique<alias_analysis>(alias_analysis::build(prog, compile_time_envelope{}, &extra));
+    if (!g->aa->rejected_hypotheticals().empty()) {
+        g->why = "the hypothetical sum edge was rejected";
+        return g;
+    }
+    g->k = g->aa->class_of(prog.get_node("C"));
+    if (g->k == nullptr || g->k->root_node != &prog.get_node("C")) {
+        g->why = "C is not the root of its class";
+        return g;
+    }
+    bool has_sub = false, has_inplace = false;
+    for (const auto& m : g->k->members) {
+        has_sub = has_sub || m.kind == alias_kind::MUST_SUBREGION;
+        has_inplace = has_inplace || m.kind == alias_kind::MUST_INPLACE;
+    }
+    if (!has_sub || !has_inplace) {
+        g->why = "the class is not mixed (slots and the sum edge)";
+        return g;
+    }
+    // what basic_memory_dependencies marks for the writer: the legacy root walks through the cbo concat to its first predecessor (defect B)
+    auto* leaf = &prog.get_node(cascaded ? "Q1" : "P1");
+    auto* C = &prog.get_node("C");
+    auto* W = &prog.get_node("W");
+    g->marks.of_writer[W] = {leaf, C};
+    g->marks.writers_marking[leaf] = {W};
+    g->marks.writers_marking[C] = {W};
+    return g;
+}
+
+uint32_t mixed_mask(const mixed_graph& g, class_level::admission_view v = class_level::admission_view::merged, const alias_class* k = nullptr) {
+    const class_level::admission_context ctx{*g.prog, g.aa.get(), &g.marks, nullptr, kNotAmbiguous, /*include_hypothetical=*/true, /*admit_padded_root=*/true};
+    return class_level::class_admission_reject_mask(k != nullptr ? *k : *g.k, ctx, v);
+}
+
+// a hand program has no 1a report: the sum program level bit (L1S-0) always fires and is the only expected one
+uint32_t without_program_level(uint32_t m) {
+    EXPECT_NE(m & class_level::rj_program_level, 0u) << "a hand program has no 1a report: L1S-0 must fire";
+    return m & ~static_cast<uint32_t>(class_level::rj_program_level);
+}
+
+}  // namespace
+
+TEST(unified_inplace_uia3b_rem, MX1_hand_mixed_class_is_admitted_in_unified_active) {
+    auto& eng = get_test_engine();
+    REQUIRE_OCL_RM(eng);
+    auto g = make_mixed(eng, MemoryOptMode::unified_pool, false);
+    ASSERT_TRUE(g->ok()) << g->why;
+    ASSERT_TRUE(g->prog->get_storage_graph()->unified_active());
+    EXPECT_EQ(without_program_level(mixed_mask(*g)), 0u) << class_level::to_string(mixed_mask(*g));
+    // discriminating: the forced holder view (the pre-merge L1 rules) refuses the very same class (MUST_INPLACE member, reused eltwise writer)
+    const auto holder_view = mixed_mask(*g, class_level::admission_view::holder);
+    EXPECT_NE(holder_view & (class_level::rj_member_kind | class_level::rj_reused_eltw), 0u) << class_level::to_string(holder_view);
+    // and the forced sum view refuses a concat root
+    EXPECT_NE(mixed_mask(*g, class_level::admission_view::sum) & class_level::rj_root_kind, 0u);
+}
+
+TEST(unified_inplace_uia3b_rem, MX1_negative_marks_of_the_writer_must_form_one_chain_rooted_at_the_holder) {
+    auto& eng = get_test_engine();
+    REQUIRE_OCL_RM(eng);
+    auto g = make_mixed(eng, MemoryOptMode::unified_pool, false);
+    ASSERT_TRUE(g->ok()) << g->why;
+    auto* W = &g->node("W");
+    auto* C = &g->node("C");
+    auto* Z = &g->node("Z");
+    {   // (c) another writer outside the class also marks the root
+        auto saved = g->marks;
+        g->marks.writers_marking[C].push_back(Z);
+        EXPECT_EQ(without_program_level(mixed_mask(*g)), class_level::rj_sum_provenance);
+        g->marks = saved;
+    }
+    {   // owner is not the root: the relaxation needs o == root
+        auto saved = g->marks;
+        g->marks.of_writer[W] = {&g->node("P1"), &g->node("P2")};
+        EXPECT_NE(without_program_level(mixed_mask(*g)) & class_level::rj_sum_provenance, 0u);
+        g->marks = saved;
+    }
+    {   // the writer is not marked at all
+        auto saved = g->marks;
+        g->marks.of_writer.erase(W);
+        EXPECT_NE(without_program_level(mixed_mask(*g)) & class_level::rj_sum_provenance, 0u);
+        g->marks = saved;
+    }
+    EXPECT_EQ(without_program_level(mixed_mask(*g)), 0u) << "the marks are restored";
+}
+
+TEST(unified_inplace_uia3b_rem, MX1b_cascaded_inplace_concats_any_depth_and_negatives) {
+    auto& eng = get_test_engine();
+    REQUIRE_OCL_RM(eng);
+    auto g = make_mixed(eng, MemoryOptMode::unified_pool, true);
+    ASSERT_TRUE(g->ok()) << g->why;
+    auto* W = &g->node("W");
+    auto* H = &g->node("C");
+    // depth 2: the legacy root Q1 is a slot of H2 which is a slot of H
+    EXPECT_EQ(without_program_level(mixed_mask(*g)), 0u) << class_level::to_string(mixed_mask(*g));
+    {   // depth 1: the legacy root is H2 itself (a slot of H)
+        auto saved = g->marks;
+        g->marks.of_writer[W] = {&g->node("H2"), H};
+        g->marks.writers_marking[&g->node("H2")] = {W};
+        EXPECT_EQ(without_program_level(mixed_mask(*g)), 0u);
+        g->marks = saved;
+    }
+    {   // the legacy root is a member that is not a slot (the writer itself)
+        auto saved = g->marks;
+        g->marks.of_writer[W] = {W, H};
+        g->marks.writers_marking[W] = {W};
+        EXPECT_NE(without_program_level(mixed_mask(*g)) & class_level::rj_sum_provenance, 0u);
+        g->marks = saved;
+    }
+    {   // the legacy root is not in the class at all
+        auto saved = g->marks;
+        g->marks.of_writer[W] = {&g->node("Z"), H};
+        g->marks.writers_marking[&g->node("Z")] = {W};
+        EXPECT_NE(without_program_level(mixed_mask(*g)) & class_level::rj_sum_provenance, 0u);
+        g->marks = saved;
+    }
+    EXPECT_EQ(without_program_level(mixed_mask(*g)), 0u);
+}
+
+TEST(unified_inplace_uia3b_rem, MX1c_mixed_class_with_a_static_runtime_skippable_reader_is_rejected) {
+    auto& eng = get_test_engine();
+    REQUIRE_OCL_RM(eng);
+    auto g = make_mixed(eng, MemoryOptMode::unified_pool, false);
+    ASSERT_TRUE(g->ok()) << g->why;
+    g->node("Z").set_runtime_skippable(true);
+    EXPECT_EQ(without_program_level(mixed_mask(*g)), class_level::rj_dynamic);
+    g->node("Z").set_runtime_skippable(false);
+    EXPECT_EQ(without_program_level(mixed_mask(*g)), 0u);
+    // a dynamic root is refused as well (R5: the mixed class is static)
+    g->node("C").set_runtime_skippable(true);
+    EXPECT_NE(without_program_level(mixed_mask(*g)) & (class_level::rj_dynamic | class_level::rj_root_kind), 0u);
+    g->node("C").set_runtime_skippable(false);
+}
+
+TEST(unified_inplace_uia3b_rem, MX2_mixed_class_stays_rejected_outside_unified_active) {
+    auto& eng = get_test_engine();
+    REQUIRE_OCL_RM(eng);
+    const auto expect_rejected = [&](const mixed_graph& g, const char* what) {
+        ASSERT_TRUE(g.ok()) << what << ": " << g.why;
+        ASSERT_FALSE(g.prog->get_storage_graph() != nullptr && g.prog->get_storage_graph()->unified_active()) << what << ": precondition: not unified_active";
+        const auto m = mixed_mask(g);
+        EXPECT_EQ(m & (class_level::rj_root_kind | class_level::rj_member_kind), class_level::rj_root_kind | class_level::rj_member_kind)
+            << what << ": " << class_level::to_string(m);
+    };
+    expect_rejected(*make_mixed(eng, MemoryOptMode::legacy, false, /*legacy_flags=*/true), "legacy switches");
+    expect_rejected(*make_mixed(eng, MemoryOptMode::unified_pool, false, false, QueueTypes::out_of_order), "unified_pool + out_of_order");
+}
+
+TEST(unified_inplace_uia3b_rem, MX5_a_member_with_a_mul_kind_keeps_the_mixed_class_rejected) {
+    auto& eng = get_test_engine();
+    REQUIRE_OCL_RM(eng);
+    auto g = make_mixed(eng, MemoryOptMode::unified_pool, false);
+    ASSERT_TRUE(g->ok()) << g->why;
+    alias_class k = *g->k;
+    for (auto& m : k.members) {
+        if (m.node == &g->node("W")) {
+            m.kind = alias_kind::MAY_INPLACE;   // what an onednn_mul edge gives its writer
+        }
+    }
+    EXPECT_NE(without_program_level(mixed_mask(*g, class_level::admission_view::merged, &k)) & class_level::rj_member_kind, 0u);
+}
+
+// MX0: for pure classes the derived (merged) view, the forced view and the old function names give the same mask
+TEST(unified_inplace_uia3b_rem, MX0_pure_holder_class_masks_are_equal_and_a_static_rs_reader_is_allowed) {
+    auto& eng = get_test_engine();
+    auto cfg = cfg_of(eng, MemoryOptMode::legacy, {"R", "Y"});
+    cfg.set_property(ov::intel_gpu::enable_concat_holder_pool(true));
+    auto prog = program::build_program(eng, holder_with_output_view(), cfg, false, /*no_optimizations=*/true, false);
+    for (auto* n : prog->get_processing_order()) {
+        n->get_output_layouts(false);
+        n->set_unique_id();
+    }
+    make_concat_inplace(*prog, "C");
+    force_order(*prog, kOrder);
+    auto aa = alias_analysis::build(*prog);
+    const auto* k = aa.class_of(prog->get_node("C"));
+    ASSERT_NE(k, nullptr);
+    ASSERT_EQ(k->root_node, &prog->get_node("C"));
+    const auto all = [&](uint32_t expect_or_max) {
+        const class_level::admission_context ctx{*prog, &aa, nullptr, nullptr, kNotAmbiguous};
+        const auto merged = class_level::class_admission_reject_mask(*k, ctx);
+        const auto holder = class_level::class_admission_reject_mask(*k, ctx, class_level::admission_view::holder);
+        const auto old_name = class_level::pool_admission_reject_mask(*k, *prog, kNotAmbiguous);
+        EXPECT_EQ(merged, holder) << class_level::to_string(merged) << " vs " << class_level::to_string(holder);
+        EXPECT_EQ(merged, old_name);
+        (void)expect_or_max;
+        return merged;
+    };
+    const auto before = all(0);
+    EXPECT_EQ(before & class_level::rj_dynamic, 0u) << class_level::to_string(before);
+    // R reads C: a static runtime skippable reader does not matter to a pure holder class (L1-5 looks at is_dynamic() only)
+    prog->get_node("R").set_runtime_skippable(true);
+    const auto with_rs = all(0);
+    EXPECT_EQ(with_rs, before) << "pure concat class: a static rs reader is allowed";
+    prog->get_node("R").set_runtime_skippable(false);
+}
+
+TEST(unified_inplace_uia3b_rem, MX0b_pure_sum_class_masks_are_equal_and_a_static_rs_reader_is_rejected) {
+    auto& eng = get_test_engine();
+    topology t;
+    t.add(input_layout("in", f32_l(ov::PartialShape{1, 4, 8, 8})));
+    t.add(input_layout("f1", f32_l(ov::PartialShape{1, 4, 8, 8})));
+    t.add(input_layout("f2", f32_l(ov::PartialShape{1, 4, 8, 8})));
+    t.add(activation("R", input_info("in"), activation_func::relu));
+    t.add(eltwise("W1", {input_info("R"), input_info("f1")}, eltwise_mode::sum));
+    t.add(eltwise("W2", {input_info("W1"), input_info("f2")}, eltwise_mode::sum));
+    t.add(activation("Z", input_info("W2"), activation_func::abs));
+    auto cfg = cfg_of(eng, MemoryOptMode::legacy, {"Z"});
+    cfg.set_property(ov::intel_gpu::enable_sum_root_pool(true));
+    auto prog = program::build_program(eng, t, cfg, false, /*no_optimizations=*/true, false);
+    for (auto* n : prog->get_processing_order()) {
+        n->get_output_layouts(false);
+        n->set_unique_id();
+    }
+    auto *R = &prog->get_node("R"), *W1 = &prog->get_node("W1"), *W2 = &prog->get_node("W2");
+    W1->can_share_buffer(false);
+    W2->can_share_buffer(false);
+    std::vector<hypothetical_inplace> extra = {{W1, 0}, {W2, 0}};
+    auto aa = alias_analysis::build(*prog, compile_time_envelope{}, &extra);
+    ASSERT_TRUE(aa.rejected_hypotheticals().empty());
+    const auto* k = aa.class_of(*R);
+    ASSERT_NE(k, nullptr);
+    ASSERT_EQ(k->members.size(), 3u);
+    class_level::sum_root_marks_index marks;
+    marks.of_writer[W1] = {R, R};
+    marks.of_writer[W2] = {W1, W1};
+    marks.writers_marking[R] = {W1};
+    marks.writers_marking[W1] = {W2};
+    const auto all = [&]() {
+        const class_level::admission_context ctx{*prog, &aa, &marks, nullptr, kNotAmbiguous, true, true};
+        const auto merged = class_level::class_admission_reject_mask(*k, ctx);
+        const auto sum_view = class_level::class_admission_reject_mask(*k, ctx, class_level::admission_view::sum);
+        const auto old_name = class_level::sum_class_reject_mask(*k, aa, *prog, marks, kNotAmbiguous, true, true);
+        EXPECT_EQ(merged, sum_view) << class_level::to_string(merged) << " vs " << class_level::to_string(sum_view);
+        EXPECT_EQ(merged, old_name);
+        return merged & ~static_cast<uint32_t>(class_level::rj_program_level);
+    };
+    EXPECT_EQ(all(), 0u);
+    prog->get_node("Z").set_runtime_skippable(true);
+    EXPECT_EQ(all(), class_level::rj_dynamic) << "pure sum class: a static rs reader is rejected (L1S-5)";
+    prog->get_node("Z").set_runtime_skippable(false);
+}
+
+// MX7: the L3 closure is a function of the set of promoted classes, not of their order (lemma O). Random stores and view owner maps; the production
+// pass replays every promotion in reverse order under P1B_DEBUG_CHECKS as well.
+TEST(unified_inplace_uia3b_rem, MX7_materialize_class_restrictions_is_independent_of_the_promotion_order) {
+    std::mt19937 rng(20261130);
+    for (int round = 0; round < 200; ++round) {
+        const size_t n = 12;
+        class_level::simple_restriction_store base;
+        for (size_t i = 0; i < n; ++i) {
+            base.uids.push_back(static_cast<uint32_t>(100 + i));
+            base.sets.emplace_back();
+        }
+        // symmetric random restrictions
+        for (size_t a = 0; a < n; ++a) {
+            for (size_t b = a + 1; b < n; ++b) {
+                if (rng() % 4 == 0) {
+                    base.insert(a, base.uids[b]);
+                    base.insert(b, base.uids[a]);
+                }
+            }
+        }
+        // disjoint classes: roots 0, 4, 8 and members following them
+        std::vector<class_level::promoted_class> classes;
+        for (size_t r : {size_t{0}, size_t{4}, size_t{8}}) {
+            if (rng() % 3 == 0) {
+                continue;
+            }
+            class_level::promoted_class pc;
+            pc.root = r;
+            pc.members = {r, r + 1, r + 2};
+            classes.push_back(pc);
+        }
+        // views: nodes 3, 7, 11 are views whose owner is a random non-view node (a root or a member of any class included)
+        std::vector<std::vector<uint32_t>> owners(n);
+        const std::vector<size_t> non_view = {0, 1, 2, 4, 5, 6, 8, 9, 10};
+        for (size_t v : {size_t{3}, size_t{7}, size_t{11}}) {
+            owners[v].push_back(base.uids[non_view[rng() % non_view.size()]]);
+        }
+        const class_level::view_owner_fn fn = [&](uint32_t u, std::vector<uint32_t>& out) {
+            for (size_t i = 0; i < n; ++i) {
+                if (base.uids[i] == u) {
+                    out.insert(out.end(), owners[i].begin(), owners[i].end());
+                }
+            }
+        };
+        auto fwd = base;
+        class_level::materialize_class_restrictions(fwd, classes, &fn);
+        auto rev = base;
+        std::vector<class_level::promoted_class> reversed(classes.rbegin(), classes.rend());
+        class_level::materialize_class_restrictions(rev, reversed, &fn);
+        ASSERT_EQ(class_level::snapshot_restrictions(fwd), class_level::snapshot_restrictions(rev)) << "round " << round;
+    }
+}
+
