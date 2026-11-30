@@ -10,6 +10,7 @@
 #include "common_test_utils/ov_test_utils.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/broadcast.hpp"
+#include "openvino/op/clamp.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/divide.hpp"
 #include "openvino/op/exp.hpp"
@@ -31,6 +32,7 @@
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/shape_of.hpp"
 #include "openvino/op/sqrt.hpp"
+#include "openvino/op/squeeze.hpp"
 #include "openvino/op/tile.hpp"
 #include "openvino/op/unsqueeze.hpp"
 #include "openvino/opsets/opset10_decl.hpp"
@@ -1398,7 +1400,7 @@ namespace {
 
 // the number of nodes of each type with a floating-point output whose conversion to f16 is disabled, in the model and
 // in the bodies of its subgraph nodes (a mark on an integer node changes nothing)
-map<string, size_t> sum_div_count_marked_ops(const shared_ptr<Model>& model) {
+map<string, size_t> f16_disabled_real_ops(const shared_ptr<Model>& model) {
     map<string, size_t> counts;
     for (const auto& node : model->get_ordered_ops()) {
         if (node->get_output_element_type(0).is_real() && is_conversion_disabled(node, element::f16)) {
@@ -1406,7 +1408,7 @@ map<string, size_t> sum_div_count_marked_ops(const shared_ptr<Model>& model) {
         }
         if (const auto multi_subgraph = as_type_ptr<op::util::MultiSubGraphOp>(node)) {
             for (const auto& body : multi_subgraph->get_functions()) {
-                for (const auto& [type, count] : sum_div_count_marked_ops(body)) {
+                for (const auto& [type, count] : f16_disabled_real_ops(body)) {
                     counts[type] += count;
                 }
             }
@@ -1430,7 +1432,7 @@ public:
         if (test_skipped || HasFailure()) {
             return;
         }
-        EXPECT_EQ(sum_div_count_marked_ops(model), sum_div_count_marked_ops(model_ref));
+        EXPECT_EQ(f16_disabled_real_ops(model), f16_disabled_real_ops(model_ref));
     }
 };
 
@@ -1607,8 +1609,8 @@ TEST_F(MarkSumDivCountTest, MaskedRMSNormKeepsSquareMarked) {
     model_ref = getModel(true);
 }
 
-// the masking product has another consumer: it keeps its precision, only the pooling itself is kept in fp32
-TEST_F(MarkSumDivCountTest, SharedProductIsNotMarked) {
+// the masking product has another consumer: kept in fp32 as well, the other consumer reads the same values
+TEST_F(MarkSumDivCountTest, SharedProductIsMarked) {
     auto getModel = [](bool marked) {
         auto hidden = make_shared<Parameter>(element::f32, PartialShape{2, -1, 8});
         auto weights = make_shared<Parameter>(element::f32, PartialShape{2, -1, 1});
@@ -1618,7 +1620,7 @@ TEST_F(MarkSumDivCountTest, SharedProductIsNotMarked) {
         auto count = make_shared<ReduceSum>(weights, Constant::create(element::i64, Shape{1}, {1}), false);
         auto mean = make_shared<Divide>(sum, count);
         if (marked) {
-            for (const auto& node : NodeVector{sum, count, mean}) {
+            for (const auto& node : NodeVector{weighted, sum, count, mean}) {
                 disable_conversion(node, element::f16);
             }
         }
@@ -1628,16 +1630,131 @@ TEST_F(MarkSumDivCountTest, SharedProductIsNotMarked) {
     model_ref = getModel(true);
 }
 
-// the count comes from the shape, not from a ReduceSum (e.g. a hand-written mean): out of the scope of the pattern, not
-// marked
-TEST_F(MarkSumDivCountTest, ShapeOfDivisorIsNotMarked) {
+// x.sum(1) / x.shape[1]: the length read from the shape, converted to fp32, is the divisor; the integer shape path
+// keeps its type
+TEST_F(MarkSumDivCountTest, ShapeOfLengthDivisor) {
+    auto getModel = [](bool marked) {
+        auto hidden = make_shared<Parameter>(element::f32, PartialShape{2, -1, 8});
+        auto sum = make_shared<ReduceSum>(hidden, Constant::create(element::i64, Shape{1}, {1}), false);
+        auto length = make_shared<Gather>(make_shared<ShapeOf>(hidden),
+                                          Constant::create(element::i64, Shape{1}, {1}),
+                                          Constant::create(element::i64, Shape{}, {0}));
+        auto length_converted = make_shared<Convert>(length, element::f32);
+        auto mean = make_shared<Divide>(sum, length_converted);
+        if (marked) {
+            for (const auto& node : NodeVector{sum, length_converted, mean}) {
+                disable_conversion(node, element::f16);
+            }
+        }
+        return make_shared<Model>(OutputVector{mean}, ParameterVector{hidden});
+    };
+    model = getModel(false);
+    model_ref = getModel(true);
+}
+
+// x.sum(1) / L with a static L, after ConvertDivideWithConstant: a Multiply by the Constant 1 / L
+TEST_F(MarkSumDivCountTest, StaticLengthMultiply) {
+    auto getModel = [](bool marked) {
+        auto hidden = make_shared<Parameter>(element::f32, PartialShape{2, 4096, 8});
+        auto sum = make_shared<ReduceSum>(hidden, Constant::create(element::i64, Shape{1}, {1}), false);
+        auto mean = make_shared<Multiply>(Constant::create(element::f32, Shape{}, {1.0f / 4096}), sum);
+        if (marked) {
+            for (const auto& node : NodeVector{sum, mean}) {
+                disable_conversion(node, element::f16);
+            }
+        }
+        return make_shared<Model>(OutputVector{mean}, ParameterVector{hidden});
+    };
+    model = getModel(false);
+    model_ref = getModel(true);
+}
+
+// x.sum(1) / L in an fp16-compressed model: 1 / L is an f16 Constant with its decompression Convert, marked with the
+// mean
+TEST_F(MarkSumDivCountTest, StaticLengthMultiplyCompressed) {
+    auto getModel = [](bool marked) {
+        auto hidden = make_shared<Parameter>(element::f32, PartialShape{2, 4096, 8});
+        auto sum = make_shared<ReduceSum>(hidden, Constant::create(element::i64, Shape{1}, {1}), false);
+        auto inverse_length =
+            make_shared<Convert>(Constant::create(element::f16, Shape{}, {1.0f / 4096}), element::f32);
+        auto mean = make_shared<Multiply>(sum, inverse_length);
+        if (marked) {
+            for (const auto& node : NodeVector{sum, inverse_length, mean}) {
+                disable_conversion(node, element::f16);
+            }
+        }
+        return make_shared<Model>(OutputVector{mean}, ParameterVector{hidden});
+    };
+    model = getModel(false);
+    model_ref = getModel(true);
+}
+
+// the count clamped with Maximum (ONNX Clip, count.clamp(min=1)); an eps of 1 is not matched by MarkDivWithEps
+TEST_F(MarkSumDivCountTest, MaximumClampedCount) {
+    auto getModel = [](bool marked) {
+        auto hidden = make_shared<Parameter>(element::f32, PartialShape{2, -1, 8});
+        auto mask = make_shared<Parameter>(element::f32, PartialShape{2, -1, 1});
+        auto masked = make_shared<Multiply>(hidden, mask);
+        auto sum = make_shared<ReduceSum>(masked, Constant::create(element::i64, Shape{1}, {1}), false);
+        auto count = make_shared<ReduceSum>(mask, Constant::create(element::i64, Shape{1}, {1}), false);
+        auto count_clamped = make_shared<Maximum>(count, Constant::create(element::f32, Shape{}, {1.0f}));
+        auto mean = make_shared<Divide>(sum, count_clamped);
+        if (marked) {
+            for (const auto& node : NodeVector{masked, sum, count, count_clamped, mean}) {
+                disable_conversion(node, element::f16);
+            }
+        }
+        return make_shared<Model>(OutputVector{mean}, ParameterVector{hidden, mask});
+    };
+    model = getModel(false);
+    model_ref = getModel(true);
+}
+
+// x / x.sum(1) (a normalization, e.g. in a softmax): the sum is the divisor, not a mean, not marked
+TEST_F(MarkSumDivCountTest, DivisionBySumIsNotMarked) {
+    auto x = make_shared<Parameter>(element::f32, PartialShape{2, -1, 8});
+    auto sum = make_shared<ReduceSum>(x, Constant::create(element::i64, Shape{1}, {1}), true);
+    auto normalized = make_shared<Divide>(x, sum);
+    model = make_shared<Model>(OutputVector{normalized}, ParameterVector{x});
+}
+
+// a sum negated, i.e. scaled by a factor that is not 1 / L: not marked
+TEST_F(MarkSumDivCountTest, NegatedSumIsNotMarked) {
     auto hidden = make_shared<Parameter>(element::f32, PartialShape{2, -1, 8});
     auto sum = make_shared<ReduceSum>(hidden, Constant::create(element::i64, Shape{1}, {1}), false);
-    auto length = make_shared<Gather>(make_shared<ShapeOf>(hidden),
-                                      Constant::create(element::i64, Shape{1}, {1}),
-                                      Constant::create(element::i64, Shape{}, {0}));
-    auto mean = make_shared<Divide>(sum, make_shared<Convert>(length, element::f32));
-    model = make_shared<Model>(OutputVector{mean}, ParameterVector{hidden});
+    auto negated = make_shared<Multiply>(sum, Constant::create(element::f32, Shape{1}, {-1.0f}));
+    model = make_shared<Model>(OutputVector{negated}, ParameterVector{hidden});
+}
+
+// a product of a sum by a tensor computed at run time is not a mean: not marked
+TEST_F(MarkSumDivCountTest, MultiplyByTensorIsNotMarked) {
+    auto hidden = make_shared<Parameter>(element::f32, PartialShape{2, -1, 8});
+    auto scale = make_shared<Parameter>(element::f32, PartialShape{2, 8});
+    auto sum = make_shared<ReduceSum>(hidden, Constant::create(element::i64, Shape{1}, {1}), false);
+    auto product = make_shared<Multiply>(sum, scale);
+    model = make_shared<Model>(OutputVector{product}, ParameterVector{hidden, scale});
+}
+
+// a Squeeze without axes after the sum (PyTorch .squeeze(), ONNX Squeeze) and a clamped count (count.clamp(min=1))
+TEST_F(MarkSumDivCountTest, SqueezedSumClampedCount) {
+    auto getModel = [](bool marked) {
+        auto hidden = make_shared<Parameter>(element::f32, PartialShape{2, -1, 8});
+        auto mask = make_shared<Parameter>(element::f32, PartialShape{2, -1, 1});
+        auto masked = make_shared<Multiply>(hidden, mask);
+        auto sum = make_shared<ReduceSum>(masked, Constant::create(element::i64, Shape{1}, {1}), true);
+        auto sum_squeezed = make_shared<Squeeze>(sum);
+        auto count = make_shared<ReduceSum>(mask, Constant::create(element::i64, Shape{1}, {1}), false);
+        auto count_clamped = make_shared<Clamp>(count, 1.0, 1e9);
+        auto mean = make_shared<Divide>(sum_squeezed, count_clamped);
+        if (marked) {
+            for (const auto& node : NodeVector{masked, sum, sum_squeezed, count, count_clamped, mean}) {
+                disable_conversion(node, element::f16);
+            }
+        }
+        return make_shared<Model>(OutputVector{mean}, ParameterVector{hidden, mask});
+    };
+    model = getModel(false);
+    model_ref = getModel(true);
 }
 
 // design marker: the masked means of an If body are not marked by the run on the parent model, ConvertPrecision marks
@@ -1647,43 +1764,43 @@ TEST_F(MarkSumDivCountTest, IfBodyIsNotMarkedFromParent) {
                                            getMaskedMeanPoolingModel(PartialShape{2, 16, 8}, false));
 }
 
-// the same axis written differently (1 and -2 for a rank 3 input): the normalized axes are compared, marked
-TEST_F(MarkSumDivCountTest, SameAxesWrittenDifferently) {
+// an input of dynamic rank and axes computed at run time: marked
+TEST_F(MarkSumDivCountTest, DynamicRankRuntimeAxes) {
     auto getModel = [](bool marked) {
-        auto hidden = make_shared<Parameter>(element::f32, PartialShape{2, -1, 8});
-        auto weights = make_shared<Parameter>(element::f32, PartialShape{2, -1, 8});
-        auto sum = make_shared<ReduceSum>(hidden, Constant::create(element::i64, Shape{1}, {1}), true);
-        auto count = make_shared<ReduceSum>(weights, Constant::create(element::i64, Shape{1}, {-2}), true);
+        auto hidden = make_shared<Parameter>(element::f32, PartialShape::dynamic());
+        auto weights = make_shared<Parameter>(element::f32, PartialShape::dynamic());
+        auto axes = make_shared<Parameter>(element::i64, PartialShape{1});
+        auto sum = make_shared<ReduceSum>(hidden, axes, true);
+        auto count = make_shared<ReduceSum>(weights, axes, true);
         auto mean = make_shared<Divide>(sum, count);
         if (marked) {
             for (const auto& node : NodeVector{sum, count, mean}) {
                 disable_conversion(node, element::f16);
             }
         }
-        return make_shared<Model>(OutputVector{mean}, ParameterVector{hidden, weights});
+        return make_shared<Model>(OutputVector{mean}, ParameterVector{hidden, weights, axes});
     };
     model = getModel(false);
     model_ref = getModel(true);
 }
 
-// an integer division of integer sums: no f16 conversion involved, not marked
-TEST_F(MarkSumDivCountTest, IntegerDivisionIsNotMarked) {
-    auto values = make_shared<Parameter>(element::i64, PartialShape{2, -1});
-    auto mask = make_shared<Parameter>(element::i64, PartialShape{2, -1});
-    auto sum = make_shared<ReduceSum>(values, Constant::create(element::i64, Shape{1}, {1}), true);
-    auto count = make_shared<ReduceSum>(mask, Constant::create(element::i64, Shape{1}, {1}), true);
-    auto ratio = make_shared<Divide>(sum, count);
-    model = make_shared<Model>(OutputVector{ratio}, ParameterVector{values, mask});
-}
-
-// the sum and the count are taken over different axes: not a mean, not marked
-TEST_F(MarkSumDivCountTest, DifferentAxesAreNotMarked) {
-    auto hidden = make_shared<Parameter>(element::f32, PartialShape{2, 16, 8});
-    auto mask = make_shared<Parameter>(element::f32, PartialShape{2, 16, 8});
-    auto sum = make_shared<ReduceSum>(hidden, Constant::create(element::i64, Shape{1}, {1}), true);
-    auto count = make_shared<ReduceSum>(mask, Constant::create(element::i64, Shape{1}, {2}), true);
-    auto ratio = make_shared<Divide>(sum, count);
-    model = make_shared<Model>(OutputVector{ratio}, ParameterVector{hidden, mask});
+// the sum and the divisor are taken over different axes: the sum can still exceed the fp16 range, marked
+TEST_F(MarkSumDivCountTest, DifferentAxes) {
+    auto getModel = [](bool marked) {
+        auto hidden = make_shared<Parameter>(element::f32, PartialShape{2, 16, 8});
+        auto mask = make_shared<Parameter>(element::f32, PartialShape{2, 16, 8});
+        auto sum = make_shared<ReduceSum>(hidden, Constant::create(element::i64, Shape{1}, {1}), true);
+        auto count = make_shared<ReduceSum>(mask, Constant::create(element::i64, Shape{1}, {2}), true);
+        auto ratio = make_shared<Divide>(sum, count);
+        if (marked) {
+            for (const auto& node : NodeVector{sum, count, ratio}) {
+                disable_conversion(node, element::f16);
+            }
+        }
+        return make_shared<Model>(OutputVector{ratio}, ParameterVector{hidden, mask});
+    };
+    model = getModel(false);
+    model_ref = getModel(true);
 }
 
 namespace {
@@ -1782,9 +1899,9 @@ TEST_F(ConvertPrecisionMaskedMeanTest, MaskedMeanPoolingKeptInFP32) {
     model_ref = getMaskedMeanPoolingConvertedModelRef(PartialShape{-1, -1, 8});
 }
 
-// ConvertPrecision marks the nodes of a body (Loop or If) twice: in the run on the parent model, which visits the
-// bodies, and in the run on the body. The masked means of a body are kept in f32 without spreading to the residual
-// Adds.
+// ConvertPrecision runs the marking passes on the parent model, which visits the bodies (Loop or If), then on each
+// body. MarkSumDivCount marks the nodes of the model it runs on only, so the masked means of a body are marked by the
+// run on the body, after its propagation: they are kept in f32 without spreading to the residual Adds.
 TEST_F(ConvertPrecisionMaskedMeanTest, MaskedMeanPoolingInLoopBodyKeptInFP32) {
     model = wrap_masked_mean_pooling_in_loop(getMaskedMeanPoolingModel(PartialShape{2, 16, 8}, false));
     model_ref = wrap_masked_mean_pooling_in_loop(getMaskedMeanPoolingConvertedModelRef(PartialShape{2, 16, 8}));
