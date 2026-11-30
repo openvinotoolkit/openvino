@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include <algorithm>
+#include <random>
+
 #include "common_test_utils/ov_tensor_utils.hpp"
 #include "common_test_utils/ov_test_utils.hpp"
 #include "openvino/core/coordinate_diff.hpp"
@@ -17,6 +20,7 @@
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/result.hpp"
+#include "openvino/op/scaled_dot_product_attention.hpp"
 #include "openvino/op/softmax.hpp"
 #include "openvino/op/split.hpp"
 #include "openvino/opsets/opset13_decl.hpp"
@@ -482,4 +486,213 @@ INSTANTIATE_TEST_SUITE_P(SDPAFusionTests,
                                                              0.1f,
                                                              0.1f,
                                                              GQAMode::DirectBroadcast)));
+
+void fill_boolean_attention_mask(bool* data, const ov::Shape& mask_shape, std::mt19937& rng) {
+    std::uniform_int_distribution<int> bit(0, 1);
+    for (size_t i = 0; i < ov::shape_size(mask_shape); ++i)
+        data[i] = static_cast<bool>(bit(rng));
+    const auto rows = mask_shape[mask_shape.size() - 2];
+    const auto cols = mask_shape[mask_shape.size() - 1];
+    // sdpa_opt covers 256 keys per partition, so mask the whole first one on long KV.
+    const auto masked_keys = (cols >= 512) ? size_t{256} : size_t{0};
+    for (size_t i = 0; i < rows; ++i) {
+        for (size_t k = 0; k < masked_keys; ++k)
+            data[i * cols + k] = false;
+        // Force one kept key per row: a fully masked row gives NaN on both devices, which
+        // the comparator cannot match.
+        data[i * cols + (cols - rows + i)] = true;
+    }
+}
+
+// An SDPA carrying a boolean attention mask stays fused on GPU: the pass rewrites the mask into the
+// additive form the SDPA kernels take. Accuracy is compared against functionRefs, the graph the test
+// harness runs through the template/reference implementation.
+class SDPABooleanMaskFusion : virtual public ov::test::SubgraphBaseStaticTest,
+                              public testing::WithParamInterface<std::tuple<ov::element::Type,  // 0: scores type
+                                                          ov::Shape,          // 1: boolean mask shape
+                                                          size_t,             // 2: Q sequence length
+                                                          size_t>>            // 3: KV sequence length
+{
+protected:
+    const size_t heads = 4;
+    // Below head size 64 the SDPA decomposition callback splits the node on non-XMX devices.
+    const size_t head_size = 64;
+
+    ov::Shape qkv_shape(size_t seq_len) const { return {1, heads, seq_len, head_size}; }
+
+    void create_model() {
+        const auto params = GetParam();
+        const auto scores_type = std::get<0>(params);
+        const auto mask_shape = std::get<1>(params);
+        targetDevice = ov::test::utils::DEVICE_GPU;
+        if (scores_type == ov::element::bf16) {
+            configuration.insert(ov::hint::inference_precision(ov::element::bf16));
+        }
+        // inType is left dynamic on purpose: the base class would re-type every parameter with it,
+        // which would destroy the boolean mask.
+        const auto q_shape = qkv_shape(std::get<2>(params));
+        const auto kv_shape = qkv_shape(std::get<3>(params));
+        const auto query = std::make_shared<ov::op::v0::Parameter>(scores_type, q_shape);
+        const auto key = std::make_shared<ov::op::v0::Parameter>(scores_type, kv_shape);
+        const auto value = std::make_shared<ov::op::v0::Parameter>(scores_type, kv_shape);
+        // A True entry keeps its score, matching Select(mask, 0, -inf) in the decomposition. The mask
+        // broadcasts over batch and heads, so a rank-2 matrix is accepted as well.
+        const auto mask = std::make_shared<ov::op::v0::Parameter>(ov::element::boolean, mask_shape);
+        const auto sdpa = std::make_shared<ov::op::v13::ScaledDotProductAttention>(query, key, value, mask, false);
+
+        function = std::make_shared<ov::Model>(ov::OutputVector{sdpa},
+                                               ov::ParameterVector{query, key, value, mask},
+                                               "sdpa_boolean_mask_model");
+        functionRefs = function->clone();
+        abs_threshold = (scores_type == ov::element::bf16) ? 0.1f : 0.025f;
+        rel_threshold = abs_threshold;
+    }
+
+    void generate_inputs(const std::vector<ov::Shape>& targetInputStaticShapes) override {
+        inputs.clear();
+        const auto mask_shape = std::get<1>(GetParam());
+        std::mt19937 rng(1);
+        for (const auto& param : function->get_parameters()) {
+            if (param->get_output_element_type(0) == ov::element::boolean) {
+                auto tensor = ov::Tensor{ov::element::boolean, mask_shape};
+                fill_boolean_attention_mask(tensor.data<bool>(), mask_shape, rng);
+                inputs.insert({param, tensor});
+            } else {
+                inputs.insert({param,
+                               ov::test::utils::create_and_fill_tensor(param->get_output_element_type(0),
+                                                                       param->get_output_shape(0),
+                                                                       ov::test::utils::InputGenerateData(0, 8, 32, 1))});
+            }
+        }
+    }
+};
+
+TEST_P(SDPABooleanMaskFusion, Inference) {
+    create_model();
+    if (std::get<0>(GetParam()) == ov::element::bf16) {
+        const auto capabilities = core->get_property(targetDevice, ov::device::capabilities);
+        const auto bf16 = std::find(capabilities.cbegin(), capabilities.cend(), ov::device::capability::BF16);
+        if (bf16 == capabilities.cend())
+            GTEST_SKIP() << "Device does not support BF16";
+    }
+    run();
+
+    // The node is fused; a decomposed SDPA shows up as Gemm + SoftMax layers in the runtime graph.
+    ov::test::CheckNumberOfNodesWithType(compiledModel, "scaled_dot_product_attention", 1);
+    ov::test::CheckNumberOfNodesWithTypes(compiledModel, {"Gemm", "SoftMax"}, 0);
+}
+
+INSTANTIATE_TEST_SUITE_P(sdpaBooleanMaskFunctionalTests,
+                         SDPABooleanMaskFusion,
+                         ::testing::Values(std::make_tuple(ov::element::f16,
+                                                           ov::Shape{1, 1, 8, 8},
+                                                           size_t{8},
+                                                           size_t{8}),
+                                           std::make_tuple(ov::element::bf16,
+                                                           ov::Shape{1, 1, 8, 8},
+                                                           size_t{8},
+                                                           size_t{8}),
+                                           std::make_tuple(ov::element::f16,
+                                                           ov::Shape{8, 8},
+                                                           size_t{8},
+                                                           size_t{8}),
+                                           std::make_tuple(ov::element::bf16,
+                                                           ov::Shape{8, 8},
+                                                           size_t{8},
+                                                           size_t{8}),
+                                           std::make_tuple(ov::element::f16,
+                                                           ov::Shape{1, 1, 1, 512},
+                                                           size_t{1},
+                                                           size_t{512})));
+
+// Sinks the kernels cannot take (per-query, bf16) keep the boolean-mask decomposition.
+std::vector<float> make_sink_values(const ov::Shape& sink_shape) {
+    std::vector<float> values(ov::shape_size(sink_shape));
+    for (size_t i = 0; i < values.size(); ++i) {
+        values[i] = (i % 2 == 0 ? 1.f : -1.f) * 0.25f * static_cast<float>(i % 5 + 1);
+    }
+    return values;
+}
+
+class SDPABooleanMaskUnsupportedSink : virtual public ov::test::SubgraphBaseStaticTest {
+protected:
+    const size_t heads = 4;
+    const size_t head_size = 64;
+    size_t seq_len = 8;
+
+    void create_model(const ov::element::Type& scores_et,
+                      const ov::element::Type& sink_et,
+                      const ov::Shape& sink_shape,
+                      const std::vector<float>& sink_values) {
+        targetDevice = ov::test::utils::DEVICE_GPU;
+        if (scores_et == ov::element::bf16) {
+            configuration.insert(ov::hint::inference_precision(ov::element::bf16));
+        }
+        const ov::Shape qkv_shape{1, heads, seq_len, head_size};
+        const auto query = std::make_shared<ov::op::v0::Parameter>(scores_et, qkv_shape);
+        const auto key = std::make_shared<ov::op::v0::Parameter>(scores_et, qkv_shape);
+        const auto value = std::make_shared<ov::op::v0::Parameter>(scores_et, qkv_shape);
+        const auto mask = std::make_shared<ov::op::v0::Parameter>(ov::element::boolean, ov::Shape{1, 1, seq_len, seq_len});
+        const auto scale = ov::op::v0::Constant::create(scores_et, ov::Shape{}, std::vector<float>{0.125f});
+        const auto sink = ov::op::v0::Constant::create(sink_et, sink_shape, sink_values);
+        const auto sdpa = std::make_shared<ov::op::v13::ScaledDotProductAttention>(
+            ov::OutputVector{query, key, value, mask, scale, sink}, false);
+
+        function =
+            std::make_shared<ov::Model>(ov::OutputVector{sdpa}, ov::ParameterVector{query, key, value, mask}, "sdpa_boolean_mask_unsupported_sink_model");
+        functionRefs = function->clone();
+        abs_threshold = (scores_et == ov::element::bf16) ? 0.1f : 0.025f;
+        rel_threshold = abs_threshold;
+    }
+
+    void generate_inputs(const std::vector<ov::Shape>& targetInputStaticShapes) override {
+        inputs.clear();
+        std::mt19937 rng(1);
+        const ov::Shape mask_shape{1, 1, seq_len, seq_len};
+        for (const auto& param : function->get_parameters()) {
+            if (param->get_output_element_type(0) == ov::element::boolean) {
+                auto tensor = ov::Tensor{ov::element::boolean, mask_shape};
+                fill_boolean_attention_mask(tensor.data<bool>(), mask_shape, rng);
+                inputs.insert({param, tensor});
+            } else {
+                inputs.insert({param,
+                               ov::test::utils::create_and_fill_tensor(param->get_output_element_type(0),
+                                                                       param->get_output_shape(0),
+                                                                       ov::test::utils::InputGenerateData(0, 8, 32, 1))});
+            }
+        }
+    }
+};
+
+TEST_F(SDPABooleanMaskUnsupportedSink, PerQuerySink) {
+    const ov::Shape sink_shape{1, heads, seq_len, 1};
+    create_model(ov::element::f16, ov::element::f16, sink_shape, make_sink_values(sink_shape));
+    run();
+
+    ov::test::CheckNumberOfNodesWithType(compiledModel, "scaled_dot_product_attention", 0);
+}
+
+TEST_F(SDPABooleanMaskUnsupportedSink, SinkWithHeadCountElements) {
+    // Per-query sink whose element count equals the head count.
+    seq_len = heads;
+    const ov::Shape sink_shape{1, 1, heads, 1};
+    create_model(ov::element::f16, ov::element::f16, sink_shape, make_sink_values(sink_shape));
+    run();
+
+    ov::test::CheckNumberOfNodesWithType(compiledModel, "scaled_dot_product_attention", 0);
+}
+
+TEST_F(SDPABooleanMaskUnsupportedSink, BF16Sink) {
+    const auto capabilities = core->get_property(ov::test::utils::DEVICE_GPU, ov::device::capabilities);
+    const auto bf16 = std::find(capabilities.cbegin(), capabilities.cend(), ov::device::capability::BF16);
+    if (bf16 == capabilities.cend()) {
+        GTEST_SKIP() << "Device does not support BF16";
+    }
+    const ov::Shape sink_shape{1, heads, 1, 1};
+    create_model(ov::element::bf16, ov::element::bf16, sink_shape, make_sink_values(sink_shape));
+    run();
+
+    ov::test::CheckNumberOfNodesWithType(compiledModel, "scaled_dot_product_attention", 0);
+}
+
 }  // namespace
