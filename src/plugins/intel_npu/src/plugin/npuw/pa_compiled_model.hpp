@@ -43,10 +43,15 @@ public:
     // shapes through a Reshape. A model whose layers then do not keep the
     // token count gets no variants.
     //
-    // Besides, bf16 weights become f16, the PA settings computed from
-    // Constants become Constants, one for all layers where they are alike, and
-    // the embedding Gather reads its compressed table itself (gather lift).
+    // A variant returns the hidden states of its tokens: the pick of the
+    // sampled rows and the LM head run once per dispatch, in the LM head model.
+    // Besides, bf16 weights become f16 and the PA settings computed from
+    // Constants become Constants, one for all layers where they are alike.
     static std::shared_ptr<ov::Model> prepare_variant_model(const std::shared_ptr<ov::Model>& base_model);
+
+    // The part of the model behind the pick of the sampled rows, the LM head:
+    // it takes the hidden states of the sampled tokens and returns their logits.
+    static std::shared_ptr<ov::Model> make_lm_head_model(const std::shared_ptr<ov::Model>& base_model);
 
     // The NPUW config the variants compile with: the NPU defaults of the LLM
     // path plus the partitioning above, under the caller's properties, with one
@@ -68,6 +73,7 @@ public:
 private:
     struct DynamicModel {
         std::string device;
+        ov::AnyMap config;
         ov::SoPtr<ov::ICompiledModel> compiled;
     };
     static DynamicModel compile_dynamic(const std::shared_ptr<ov::Model>& model,
@@ -86,17 +92,19 @@ private:
 
     // Keyed by chunk size.
     std::map<std::size_t, ov::SoPtr<ov::ICompiledModel>> m_semi_static_models;
+    ov::SoPtr<ov::ICompiledModel> m_lm_head;
 };
 
 // Validates each dispatch, then runs it 1:1 or splits every subsequence, and
-// every decode batch, into chunks over the variants, largest first, with a
-// dynamic tail. Chunks fix only the token count: the cache is addressed
-// through the caller's block tables, so nothing is padded.
+// every decode batch, into chunks over the variants, largest first, and runs
+// the LM head once on the sampled rows. Chunks fix only the token count: the
+// cache is addressed through the caller's block tables, so nothing is padded.
 class PAInferRequest final : public ov::ISyncInferRequest {
 public:
     PAInferRequest(const std::shared_ptr<const ov::ICompiledModel>& compiled_model,
                    ov::SoPtr<ov::IAsyncInferRequest> inner_request,
                    const std::map<std::size_t, ov::SoPtr<ov::ICompiledModel>>& variants,
+                   const ov::SoPtr<ov::ICompiledModel>& lm_head,
                    std::size_t block_size);
 
     void infer() override;
@@ -112,7 +120,7 @@ private:
     struct ChunkRequest {
         ov::SoPtr<ov::IAsyncInferRequest> request;
         std::unordered_map<std::string, ov::Output<const ov::Node>> inputs;
-        ov::Output<const ov::Node> logits;
+        ov::Output<const ov::Node> hidden;
     };
 
     pa::Dispatch parse_dispatch() const;
@@ -129,9 +137,10 @@ private:
     // Largest first. The caller's tensors stay in m_inner_request.
     std::map<std::size_t, ChunkRequest, std::greater<std::size_t>> m_chunk_requests;
     std::vector<std::size_t> m_chunk_sizes;
-    ChunkRequest m_tail_request;
+    ov::SoPtr<ov::IAsyncInferRequest> m_lm_head_request;
 
-    // The chunked path's result, served by get_tensor().
+    // The chunked path's sampled rows and their logits, served by get_tensor().
+    ov::SoPtr<ov::ITensor> m_sampled_hidden;
     ov::SoPtr<ov::ITensor> m_chunked_logits;
     bool m_serve_chunked_logits = false;
     const ov::Node* m_logits_node = nullptr;

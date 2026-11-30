@@ -57,18 +57,16 @@ TEST(PAVariantConfig, PartitionsThePAOpsOffNPU) {
     EXPECT_EQ(str(config, "NPUW_ONLINE_AVOID"), "Op:PagedAttentionExtension/NPU");
     EXPECT_EQ(str(config, "NPUW_ONLINE_KEEP_BLOCKS_TAGGED"), "pa");
     EXPECT_EQ(str(config, "NPUW_FOLD"), "YES");
-    EXPECT_EQ(str(config, "NPUW_SUBMODEL_DEVICE"), "last:CPU");
     EXPECT_EQ(str(config, "NPUW_WEIGHTS_BANK"), "bank0");
     EXPECT_EQ(str(config, "NPU_COMPILATION_MODE_PARAMS"),
               "compute-layers-with-higher-precision=Sqrt,Power,ReduceMean,Add_RMSNorm");
 }
 
-TEST(PAVariantConfig, SendsThePAOpsAndTheTailToTheGPUWithF32Links) {
+TEST(PAVariantConfig, SendsThePAOpsToTheGPUWithF32Links) {
     const auto config = PACompiledModel::make_variant_config({}, "GPU", "bank0", std::nullopt);
 
     EXPECT_EQ(str(config, "NPUW_DEVICES"), "NPU,GPU");
     EXPECT_EQ(str(config, "NPUW_ONLINE_AVOID"), "Op:PagedAttentionExtension/NPU");
-    EXPECT_EQ(str(config, "NPUW_SUBMODEL_DEVICE"), "last:GPU");
     EXPECT_EQ(str(config, "NPUW_F16IC"), "NO");
 }
 
@@ -76,7 +74,6 @@ TEST(PAVariantConfig, TreatsAnIndexedGPUAsAGPU) {
     const auto config = PACompiledModel::make_variant_config({}, "GPU.1", "bank0", std::nullopt);
 
     EXPECT_EQ(str(config, "NPUW_DEVICES"), "NPU,GPU.1");
-    EXPECT_EQ(str(config, "NPUW_SUBMODEL_DEVICE"), "last:GPU.1");
     EXPECT_EQ(str(config, "NPUW_F16IC"), "NO");
 }
 
@@ -85,16 +82,14 @@ TEST(PAVariantConfig, StartsFromTheLLMPathNPUDefaults) {
         const auto defaults = ov::npuw::util::get_default_common_config(npudesc);
         const auto config = PACompiledModel::make_variant_config({}, "CPU", "bank0", npudesc);
         for (const auto& [key, value] : defaults) {
-            if (key == "NPUW_DEVICES" || key == "NPUW_SLICE_OUT" || key == "NPUW_FUNCALL_FOR_ALL") {
+            if (key == "NPUW_DEVICES" || key == "NPUW_SLICE_OUT") {
                 continue;
             }
             ASSERT_EQ(config.count(key), 1u) << key;
             EXPECT_EQ(config.at(key).as<std::string>(), value.as<std::string>()) << key;
         }
-        // The PA model picks its logits rows itself, in a tail with a dynamic
-        // row count that cannot be a function.
+        // A variant returns the hidden states of all its tokens.
         EXPECT_EQ(config.count("NPUW_SLICE_OUT"), 0u);
-        EXPECT_EQ(config.count("NPUW_FUNCALL_FOR_ALL"), 0u);
     }
 
     const auto config = PACompiledModel::make_variant_config({}, "CPU", "bank0", npu_with_compiler_dq());
@@ -118,7 +113,7 @@ TEST(PAVariantConfig, ForwardsTheCallerPropertiesButNotTheWholeModelChoices) {
     EXPECT_EQ(config.count("NPUW_LLM_MAX_PROMPT_LEN"), 0u);
     // The id names an NPU, and NPUW would hand it to the PA device as well.
     EXPECT_EQ(config.count("DEVICE_ID"), 0u);
-    EXPECT_EQ(str(config, "NPUW_SUBMODEL_DEVICE"), "last:CPU");
+    EXPECT_EQ(str(config, "NPUW_SUBMODEL_DEVICE"), "0:CPU");
     EXPECT_EQ(str(config, "NPUW_DUMP_SUBS"), "YES");
     EXPECT_EQ(str(config, "KV_CACHE_PRECISION"), "f16");
 }
@@ -172,14 +167,20 @@ std::shared_ptr<ov::Model> make_pipeline_pa_model() {
 }
 
 // The layers of a variant take the tokens second, like the NPUW LLM models,
-// the PA ops still take them first, and the logits keep their shape.
+// the PA ops still take them first, and the variant returns the hidden states
+// the LM head model takes.
 TEST(PAVariantModel, TakesTheTokensSecond) {
     constexpr std::size_t tokens = 8;
     const auto pa_model = make_pipeline_pa_model();
     const auto model = PACompiledModel::prepare_variant_model(pa_model);
     model->reshape({{"input_ids", ov::PartialShape{1, tokens}}, {"position_ids", ov::PartialShape{1, tokens}}});
 
-    EXPECT_EQ(model->output("logits").get_partial_shape(), pa_model->output("logits").get_partial_shape());
+    const auto hidden = PACompiledModel::make_lm_head_model(pa_model)->input(0).get_partial_shape()[2];
+    ASSERT_EQ(model->outputs().size(), 1u);
+    EXPECT_EQ(model->output(0).get_partial_shape(), (ov::PartialShape{1, tokens, hidden}));
+    for (const auto& input : model->inputs()) {
+        EXPECT_NE(input.get_any_name(), "sampled_tokens_indices");
+    }
     std::size_t pa_ops = 0;
     for (const auto& node : model->get_ordered_ops()) {
         if (ov::is_type<ov::op::PagedAttentionExtension>(node)) {
@@ -197,6 +198,23 @@ TEST(PAVariantModel, TakesTheTokensSecond) {
         }
     }
     EXPECT_GT(pa_ops, 0u);
+}
+
+// The LM head model takes the hidden states of the sampled rows and returns
+// their logits, as the dynamic model does.
+TEST(PALMHeadModel, TakesTheSampledRowsAndReturnsTheirLogits) {
+    const auto pa_model = make_pipeline_pa_model();
+    const auto model = PACompiledModel::make_lm_head_model(pa_model);
+
+    ASSERT_EQ(model->inputs().size(), 1u);
+    const auto& rows = model->input(0).get_partial_shape();
+    ASSERT_EQ(rows.size(), 3u);
+    EXPECT_TRUE(rows[0].is_dynamic());
+    EXPECT_EQ(rows[1], 1);
+    EXPECT_EQ(model->output(0).get_partial_shape(), pa_model->output("logits").get_partial_shape());
+    for (const auto& node : model->get_ordered_ops()) {
+        EXPECT_FALSE(ov::is_type<ov::op::PagedAttentionExtension>(node)) << node;
+    }
 }
 
 // NPUW folds the PA blocks and the layers between them only when they are
@@ -360,9 +378,9 @@ std::vector<std::vector<float>> prefill_and_decode(ov::CompiledModel& compiled,
     return logits;
 }
 
-// Each prefill runs as a 128-token chunk on its variant plus a dynamic tail,
+// Each prefill runs on the 128-token variant and twice on the 1-token one,
 // the decode batch of 13 on the 8-, 4- and 1-token variants, all through NPUW
-// on CPU.
+// on CPU, and the LM head once for each dispatch.
 TEST(PACompiledModelEndToEnd, VariantsCompileAndMatchTheDynamicModel) {
     const auto model = make_pipeline_pa_model();
     // The model meets the chunkable contract, so the variants serve it.
