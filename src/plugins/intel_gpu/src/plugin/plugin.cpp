@@ -55,17 +55,17 @@
 #include "transformations/init_node_info.hpp"
 #include "transformations/rt_info/fused_names_attribute.hpp"
 #include "transformations/utils/utils.hpp"
-#include "openvino/runtime/tp/collective_contract.hpp"
+#include "openvino/runtime/mp/collective_contract.hpp"
 
 #ifdef OV_GPU_MLIR_BACKEND_LINKED
 #    include "transformations/mlir/interface/gpu_runtime.hpp"
 #endif
 
-#ifdef ENABLE_TP
+#ifdef ENABLE_MP
 #    include <optional>
 
-#    include "ze/tp/collective_backend.hpp"
-#    include "ze/tp/rank_communicator.hpp"
+#    include "ze/mp/collective_backend.hpp"
+#    include "ze/mp/rank_communicator.hpp"
 #    include "ze/ze_engine.hpp"
 #endif
 
@@ -408,7 +408,7 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
     auto user_config = orig_config;
     auto weight_sharing_context = extract_weight_sharing_context(user_config);
     set_gpu_user_properties(config, std::move(user_config));
-#ifdef ENABLE_TP
+#ifdef ENABLE_MP
     if (const auto& communicator = context_impl->get_tp_communicator()) {
         config.set_property(ov::intel_gpu::tp_collective_backend(communicator->backend()));
     }
@@ -432,18 +432,18 @@ ov::SoPtr<ov::IRemoteContext> Plugin::create_context(const ov::AnyMap& remote_pr
     if (remote_properties.empty()) {
         return get_default_context(m_default_device_id);
     }
-#ifdef ENABLE_TP
+#ifdef ENABLE_MP
     if (remote_properties.count(ov::tp::internal::device_group.name()) != 0) {
         return create_tp_context(remote_properties);
     }
 #else
     OPENVINO_ASSERT(remote_properties.count(ov::tp::internal::device_group.name()) == 0,
-                    "[GPU] tensor-parallel contexts need a GPU plugin built with ENABLE_TP on the Level Zero runtime");
+                    "[GPU] tensor-parallel contexts need a GPU plugin built with ENABLE_MP on the Level Zero runtime");
 #endif
     return std::make_shared<RemoteContextImpl>(get_default_contexts(), remote_properties);
 }
 
-#ifdef ENABLE_TP
+#ifdef ENABLE_MP
 namespace {
 
 /// Removes `property` from `params` and returns its value, if it was there.
@@ -596,7 +596,7 @@ std::shared_ptr<RemoteContextImpl> Plugin::create_tp_context(const ov::AnyMap& p
                                                                            comm_buffer_size);
     return std::make_shared<RemoteContextImpl>(get_default_contexts(), std::move(communicator));
 }
-#endif  // ENABLE_TP
+#endif  // ENABLE_MP
 
 std::shared_ptr<RemoteContextImpl> Plugin::get_default_context(const std::string& device_id, bool initialize) const {
     auto contexts = get_default_contexts();
@@ -744,7 +744,7 @@ std::shared_ptr<CompiledModel> import_blob(std::istream* model,
     auto weight_sharing_context = extract_weight_sharing_context(config_properties);
     ExecutionConfig config = configs.at(device_id);
     set_gpu_user_properties(config, std::move(config_properties));
-#ifdef ENABLE_TP
+#ifdef ENABLE_MP
     if (const auto& communicator = context_impl->get_tp_communicator()) {
         config.set_property(ov::intel_gpu::tp_collective_backend(communicator->backend()));
     }
@@ -897,14 +897,14 @@ ov::Any Plugin::get_property(const std::string& name, const ov::AnyMap& options)
         return decltype(ov::internal::caching_properties)::value_type(get_caching_properties());
     }
     if (name == ov::tp::internal::collective_backends.name() || name == ov::tp::internal::collective_support.name()) {
-#ifdef ENABLE_TP
+#ifdef ENABLE_MP
         return query_tp_collectives(name, options);
 #else
         if (name == ov::tp::internal::collective_backends.name()) {
             return decltype(ov::tp::internal::collective_backends)::value_type{};
         }
         return decltype(ov::tp::internal::collective_support)::value_type{
-            "the GPU plugin is built without tensor-parallel collectives (ENABLE_TP on the Level Zero runtime)"};
+            "the GPU plugin is built without tensor-parallel collectives (ENABLE_MP on the Level Zero runtime)"};
 #endif
     }
 

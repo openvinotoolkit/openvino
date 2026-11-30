@@ -8,7 +8,7 @@
 #include <ostream>
 
 #include "openvino/core/attribute_adapter.hpp"
-#include "openvino/op/util/tp_collective_base.hpp"
+#include "openvino/op/util/mp_collective_base.hpp"
 #include "transformations_visibility.hpp"
 
 namespace ov {

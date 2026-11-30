@@ -4,7 +4,7 @@
 
 #pragma once
 
-#ifdef ENABLE_TP
+#ifdef ENABLE_MP
 
 #include "intel_gpu/primitives/tp_allreduce.hpp"
 #include "primitive_inst.h"
@@ -49,4 +49,4 @@ using tp_allreduce_inst = typed_primitive_inst<tp_allreduce>;
 
 }  // namespace cldnn
 
-#endif  // ENABLE_TP
+#endif  // ENABLE_MP

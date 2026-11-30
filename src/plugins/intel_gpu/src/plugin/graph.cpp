@@ -33,11 +33,11 @@
 #include "fully_connected_inst.h"
 #include "paged_attention_inst.h"
 
-#ifdef ENABLE_TP
+#ifdef ENABLE_MP
 #include "intel_gpu/primitives/tp_allreduce.hpp"
 #include "intel_gpu/primitives/tp_gather.hpp"
 #include "intel_gpu/primitives/paged_attention.hpp"
-#include "ze/tp/rank_communicator.hpp"
+#include "ze/mp/rank_communicator.hpp"
 #endif
 
 #include <list>
@@ -254,7 +254,7 @@ void Graph::build(std::shared_ptr<cldnn::program> program) {
     } else {
         m_network = std::make_shared<cldnn::network>(program, m_stream_id);
     }
-#ifdef ENABLE_TP
+#ifdef ENABLE_MP
     bind_collectives();
 #endif
 
@@ -301,7 +301,7 @@ bool Graph::use_external_queue() const {
     return m_context->get_external_queue() != nullptr;
 }
 
-#ifdef ENABLE_TP
+#ifdef ENABLE_MP
 void Graph::bind_collectives() {
     std::vector<cldnn::ze::tp::CollectiveUse> collectives;
     for (const auto& id : m_network->get_executed_primitive_ids()) {

@@ -148,7 +148,7 @@ OV_CONFIG_DEBUG_OPTION(ov::intel_gpu, force_fp32_layer_names, std::vector<std::s
 OV_CONFIG_DEBUG_OPTION(ov::intel_gpu, qsa_ocl_disable_xmx, false, "QSA OCL: route every stage to the scalar kernels, as on a device without XMX")
 OV_CONFIG_RELEASE_INTERNAL_OPTION(ov::intel_gpu, qsa_score_budget_bytes, 0, "QSA OCL: override the BLOCK_SCORES scratch budget (bytes) shared by the decode and prefill scorers, to force the multi-chunk path with small shapes; 0 keeps the default")
 
-#ifdef ENABLE_TP
+#ifdef ENABLE_MP
 // ---- Tensor parallel ----
 // Collectives of the ranks of a TP compiled model. Read when a TP context is created: from the device's
 // configuration, the context parameters and the environment, e.g. OV_GPU_TP_ENABLE_HALVING.
@@ -163,4 +163,4 @@ OV_CONFIG_DEBUG_OPTION(ov::intel_gpu, tp_dump_profiling_data_path, std::string{}
 OV_CONFIG_DEBUG_OPTION(ov::intel_gpu, tp_force_sync_collective, false, "Force collectives off the spliced model queue onto their own queue with a full drain")
 OV_CONFIG_DEBUG_OPTION(ov::intel_gpu, tp_skip_collective, false, "DANGEROUS: return from every AllReduce and Gather without doing anything. Output buffers keep whatever they held")
 OV_CONFIG_DEBUG_OPTION(ov::intel_gpu, tp_validate_allreduce_output, false, "After every AllReduce, compare a checksum of each rank's output across the ranks and report any difference. Drains the queue at every collective")
-#endif  // ENABLE_TP
+#endif  // ENABLE_MP

@@ -11,7 +11,7 @@
 #include <string>
 #include <memory>
 
-#ifdef ENABLE_TP
+#ifdef ENABLE_MP
 namespace cldnn::ze::tp {
 struct DeviceGroup;
 }  // namespace cldnn::ze::tp
@@ -43,7 +43,7 @@ private:
     std::string get_device_id(const ov::AnyMap& config) const;
     std::shared_ptr<RemoteContextImpl> get_default_context(const std::string& device_id, bool initialize = true) const;
 
-#ifdef ENABLE_TP
+#ifdef ENABLE_MP
     /// create_context() with ov::tp::internal parameters: the context of one rank of a tensor-parallel group.
     std::shared_ptr<RemoteContextImpl> create_tp_context(const ov::AnyMap& params) const;
     /// The devices behind `names` and their ids; does not throw for names that cannot form a group.
