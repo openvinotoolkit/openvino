@@ -88,8 +88,45 @@ const auto params_MultiAxis_5D_ZeroDim_ref =
                      testing::Values(emptyFusingSpec),
                      testing::ValuesIn(additionalConfigFP32()));
 
+// An empty input under f16 runs on the reference implementation, registered in f32 only: the node must write its
+// initial values (lowest value for ReduceMax, highest for ReduceMin, 1 for ReduceProd) in f32, not in f16.
+std::vector<CPUSpecificParams> cpuParams_5D_ref_f32 = {
+    // "$/" keeps "ref_f32" as the expected type whatever the inference precision
+    CPUSpecificParams({ncdhw}, {ncdhw}, {"ref"}, {"ref_f32$/"}),
+};
+
 std::vector<std::map<std::string, ov::element::Type>> config_infer_prec_f16 = {
     {{ov::hint::inference_precision.name(), ov::element::f16}}};
+
+const auto params_MultiAxis_5D_ZeroDim_f16_ref =
+    testing::Combine(testing::Combine(testing::ValuesIn(axes5D),
+                                      testing::Values(ov::test::utils::OpType::VECTOR),
+                                      testing::Values(true),
+                                      testing::ValuesIn(reductionTypes()),
+                                      testing::Values(ElementType::f32),
+                                      testing::Values(ElementType::dynamic),
+                                      testing::Values(ElementType::dynamic),
+                                      testing::ValuesIn(inputShapes_5D_ZeroDim)),
+                     testing::ValuesIn(filterCPUSpecificParams(cpuParams_5D_ref_f32)),
+                     testing::Values(emptyFusingSpec),
+                     testing::ValuesIn(config_infer_prec_f16));
+
+// The same for an empty i32 input: the initial values (lowest value for ReduceMax, highest for ReduceMin, 1 for
+// ReduceProd) are written in f32 and converted to i32 by the output Reorder.
+const auto params_MultiAxis_5D_ZeroDim_i32_ref =
+    testing::Combine(testing::Combine(testing::ValuesIn(axes5D),
+                                      testing::Values(ov::test::utils::OpType::VECTOR),
+                                      testing::Values(true),
+                                      testing::Values(ov::test::utils::ReductionType::Max,
+                                                      ov::test::utils::ReductionType::Min,
+                                                      ov::test::utils::ReductionType::Prod),
+                                      testing::Values(ElementType::i32),
+                                      testing::Values(ElementType::dynamic),
+                                      testing::Values(ElementType::dynamic),
+                                      testing::ValuesIn(inputShapes_5D_ZeroDim)),
+                     testing::ValuesIn(filterCPUSpecificParams(cpuParams_5D_ref_f32)),
+                     testing::Values(emptyFusingSpec),
+                     testing::ValuesIn(additionalConfigFP32()));
 
 std::vector<CPUSpecificParams> cpuParams_4D_ref = {
         CPUSpecificParams({nchw}, {nchw}, {"ref"}, {"ref"}),
@@ -134,6 +171,16 @@ INSTANTIATE_TEST_SUITE_P(
         params_MultiAxis_5D_ZeroDim_ref,
         ReduceCPULayerTest::getTestCaseName
 );
+
+INSTANTIATE_TEST_SUITE_P(smoke_Reduce_MultiAxis_5D_ZeroDim_f16_CPU_ref,
+                         ReduceCPULayerTest,
+                         params_MultiAxis_5D_ZeroDim_f16_ref,
+                         ReduceCPULayerTest::getTestCaseName);
+
+INSTANTIATE_TEST_SUITE_P(smoke_Reduce_MultiAxis_5D_ZeroDim_i32_CPU_ref,
+                         ReduceCPULayerTest,
+                         params_MultiAxis_5D_ZeroDim_i32_ref,
+                         ReduceCPULayerTest::getTestCaseName);
 
 // Reference implementation testing of ACL unsupported case
 INSTANTIATE_TEST_SUITE_P(

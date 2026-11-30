@@ -2197,6 +2197,11 @@ void Reduce::initSupportedPrimitiveDescriptors() {
             }
         }
     } else {
+        // The reference implementation is registered in f32 only: the initial values written by init_dst_data() (e.g.
+        // the lowest value for ReduceMax, 1 for ReduceProd) must follow f32, not the original precision (an empty i32
+        // or f16 input would otherwise get i32 or f16 bit patterns in its f32 output).
+        output_prec = ov::element::f32;
+        dst_data_size = output_prec.size();
         pushDesc(LayoutType::ncsp, LayoutType::ncsp, ov::element::f32, ov::element::f32, impl_desc_type::ref);
     }
 }
