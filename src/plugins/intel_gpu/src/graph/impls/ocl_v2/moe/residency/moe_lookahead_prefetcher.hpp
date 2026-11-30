@@ -46,6 +46,7 @@ public:
     void rethrow_if_failed() const;
     void drain();
     void cancel_all();
+    bool recover(cldnn::stream& compute_stream);
 
 private:
     struct State;

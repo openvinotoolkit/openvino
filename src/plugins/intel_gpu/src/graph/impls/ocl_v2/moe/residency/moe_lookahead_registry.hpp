@@ -48,6 +48,7 @@ public:
     const std::vector<cldnn::program::les_router_link>& links() const { return m_links; }
 
     void enter(const cldnn::primitive_id& id);
+    void recover();
     bool prediction_enabled(const cldnn::primitive_id& id, size_t tokens);
     void record_recall(const cldnn::primitive_id& id, const std::vector<uint32_t>& actual);
     void demand_partitioned(const cldnn::primitive_id& id);

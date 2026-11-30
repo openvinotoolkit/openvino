@@ -166,7 +166,9 @@ struct ExpertPrefetcher::State {
         {
             std::lock_guard<std::mutex> lock(wakeup->mutex);
             stop = true;
+            discard_locked();
         }
+        fail_abandoned();
         wakeup->notify();
         for (auto& worker : workers) {
             if (worker.thread.joinable()) {
@@ -297,15 +299,17 @@ struct ExpertPrefetcher::State {
         {
             std::lock_guard<std::mutex> lock(wakeup->mutex);
             active -= pending.size();
-            if (active == 0) {
-                discard_locked();
-            }
+            pending.clear();
         }
-        fail_abandoned();
         wakeup->notify();
     }
 
     void run(Worker& worker) noexcept {
+        while (run_epoch(worker)) {
+        }
+    }
+
+    bool run_epoch(Worker& worker) noexcept {
         constexpr size_t max_pending = 2;
         std::vector<PendingUpload> pending;
         bool running_job = false;
@@ -329,7 +333,14 @@ struct ExpertPrefetcher::State {
                         if (stop) {
                             lock.unlock();
                             cancel_uploads(pending);
-                            return;
+                            return false;
+                        }
+                        if (cancelled) {
+                            lock.unlock();
+                            cancel_uploads(pending);
+                            lock.lock();
+                            wakeup->cv.wait(lock, [&] { return stop || !cancelled; });
+                            continue;
                         }
                         expire_locked();
                         if (!abandoned.empty()) {
@@ -355,7 +366,7 @@ struct ExpertPrefetcher::State {
                             statuses.emplace(event.get(), event_status(event));
                         }
                         lock.lock();
-                        if (stop) {
+                        if (stop || cancelled) {
                             continue;
                         }
                         expire_locked();
@@ -481,7 +492,7 @@ struct ExpertPrefetcher::State {
                         std::optional<LRUCache::Load> load;
                         {
                             std::lock_guard<std::mutex> lock(wakeup->mutex);
-                            if (stop || prediction->generation != generation || prediction->target_layer_idx <= cursor) {
+                            if (stop || cancelled || prediction->generation != generation || prediction->target_layer_idx <= cursor) {
                                 break;
                             }
                             load = binding->cache->reserve_speculative(expert, binding->config.top_k,
@@ -510,13 +521,20 @@ struct ExpertPrefetcher::State {
                 if (!error) {
                     error = std::current_exception();
                 }
-                stop = true;
-                if (running_job) {
-                    --active;
+                cancelled = true;
+                if (!running_job) {
+                    ++active;
                 }
+                discard_locked();
+            }
+            fail_abandoned();
+            cancel_uploads(pending);
+            {
+                std::lock_guard<std::mutex> lock(wakeup->mutex);
+                --active;
             }
             wakeup->notify();
-            cancel_uploads(pending);
+            return true;
         }
     }
 
@@ -535,6 +553,8 @@ struct ExpertPrefetcher::State {
     uint64_t generation = 0;
     uint32_t cursor = 0;
     bool stop = false;
+    bool cancelled = false;
+    bool recovery_requested = false;
     size_t active = 0;
     std::exception_ptr error;
     std::vector<Worker> workers;
@@ -567,7 +587,7 @@ void ExpertPrefetcher::submit_prefetch(PrefetchTask task) {
     m_state->watch(task.prediction_ready_event);
     {
         std::lock_guard<std::mutex> lock(m_state->wakeup->mutex);
-        OPENVINO_ASSERT(!m_state->stop, "Lookahead prefetcher is stopped");
+        OPENVINO_ASSERT(!m_state->stop && !m_state->cancelled, "Lookahead prefetcher is unavailable");
         m_state->predictions.push_back(std::move(task));
     }
     m_state->wakeup->notify();
@@ -589,7 +609,7 @@ cldnn::event::ptr ExpertPrefetcher::demand_async(OffloadExpertWeightProvider& pr
     }
     {
         std::lock_guard<std::mutex> lock(m_state->wakeup->mutex);
-        OPENVINO_ASSERT(!m_state->stop, "Lookahead prefetcher is stopped");
+        OPENVINO_ASSERT(!m_state->stop && !m_state->cancelled, "Lookahead prefetcher is unavailable");
         auto binding = m_state->bindings.at(&provider);
         for (const auto& load : loads) {
             m_state->demand.push_back({binding, load, batch});
@@ -628,21 +648,48 @@ void ExpertPrefetcher::rethrow_if_failed() const {
 }
 
 void ExpertPrefetcher::cancel_all() {
-    std::lock_guard<std::mutex> lock(m_state->wakeup->mutex);
-    m_state->stop = true;
+    {
+        std::lock_guard<std::mutex> lock(m_state->wakeup->mutex);
+        m_state->recovery_requested = true;
+        m_state->cancelled = true;
+        m_state->discard_locked();
+    }
+    m_state->fail_abandoned();
     m_state->wakeup->notify();
+}
+
+bool ExpertPrefetcher::recover(cldnn::stream& compute_stream) {
+    std::unique_lock<std::mutex> lock(m_state->wakeup->mutex);
+    if (!m_state->recovery_requested) {
+        return false;
+    }
+    m_state->wakeup->cv.wait(lock, [&] { return m_state->active == 0; });
+    compute_stream.finish();
+    for (const auto& entry : m_state->bindings) {
+        entry.second->cache->reset();
+    }
+    {
+        std::lock_guard<std::mutex> completion_lock(m_state->completion_mutex);
+        m_state->completion_closed = false;
+    }
+    m_state->error = nullptr;
+    m_state->cancelled = false;
+    m_state->recovery_requested = false;
+    m_state->wakeup->notify();
+    return true;
 }
 
 void ExpertPrefetcher::drain() {
     std::unique_lock<std::mutex> lock(m_state->wakeup->mutex);
     m_state->wakeup->cv.wait(lock, [&] {
-        return m_state->stop || (m_state->active == 0 && m_state->abandoned.empty() && m_state->demand.empty() &&
-                                m_state->speculative.empty() && m_state->predictions.empty());
+        return m_state->stop || m_state->cancelled ||
+               (m_state->active == 0 && m_state->abandoned.empty() && m_state->demand.empty() &&
+            m_state->speculative.empty() && m_state->predictions.empty());
     });
     if (m_state->error) {
         std::rethrow_exception(m_state->error);
     }
-    OPENVINO_ASSERT(!m_state->stop, "Lookahead prefetcher is stopped");
+    OPENVINO_ASSERT(!m_state->stop && !m_state->cancelled, "Lookahead prefetcher is unavailable");
 }
 
 }

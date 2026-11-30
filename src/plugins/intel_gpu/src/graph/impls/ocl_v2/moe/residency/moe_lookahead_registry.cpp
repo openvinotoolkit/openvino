@@ -188,6 +188,20 @@ bool LookaheadContext::prediction_enabled(const cldnn::primitive_id& id, size_t 
     return input && input->get_layout().get_shape().at(1) == 1;
 }
 
+void LookaheadContext::recover() {
+    if (!m_prefetcher->recover(*m_compute_stream)) {
+        return;
+    }
+    m_cursor.reset();
+    m_last_checked_layer.reset();
+    m_has_past = false;
+    m_predictions.clear();
+    m_previous_epoch.reset();
+    m_previous_values.reset();
+    m_previous_ready.reset();
+    m_prefetcher->advance(++m_epoch, 0);
+}
+
 void LookaheadContext::enter(const cldnn::primitive_id& id) {
     m_prefetcher->rethrow_if_failed();
     auto found = m_layer_indices.find(id);

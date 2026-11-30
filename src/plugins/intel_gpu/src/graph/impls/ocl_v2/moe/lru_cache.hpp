@@ -108,6 +108,7 @@ public:
     bool cancel_load(const Load& load);
     std::optional<Load> get_pending_load(uint32_t expert_id) const;
     void unpin_all(const cldnn::event::ptr& complete_event);
+    void reset();
 
     std::pair<size_t, bool> get_lru_item(size_t expert);
 

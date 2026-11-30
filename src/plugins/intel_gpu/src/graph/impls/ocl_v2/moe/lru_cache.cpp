@@ -444,6 +444,16 @@ void LRUCache::unpin_all(const cldnn::event::ptr& complete_event) {
     }
 }
 
+void LRUCache::reset() {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_map.clear();
+    m_list.clear();
+    std::fill(m_filled_list.begin(), m_filled_list.end(), false);
+    std::fill(m_slot_last_use.begin(), m_slot_last_use.end(), nullptr);
+    m_total_experts = 0;
+    m_to_filled_lru_expert_no = 0;
+}
+
 void LRUCache::evict_one_unlocked() {
     if (m_list.empty()) {
         return;

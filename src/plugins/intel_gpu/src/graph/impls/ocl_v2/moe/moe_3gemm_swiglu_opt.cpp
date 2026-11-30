@@ -3162,17 +3162,19 @@ public:
         if (!_lookahead || !_weight_provider->is_offloaded()) {
             return execute_impl(events, ins);
         }
-        auto* context = _lookahead.get();
-        if (_les_owner != context) {
-            _weight_provider = _weight_provider->clone();
-            _les_owner = context;
-        }
-        auto& instance = reinterpret_cast<typed_primitive_inst<moe_3gemm_fused_compressed>&>(ins);
-        bind_weights_on_first_exec(instance);
-        _weight_provider->configure_routed_views(get_routed_inputs(instance), get_slot_views(instance));
-        _weight_provider = _lookahead->bind(ins.id(), _weight_provider);
-        _lookahead->update_previous(ins.id(), instance.input_memory_ptr(0), events);
         try {
+            _lookahead->recover();
+            _lookahead->prefetcher().rethrow_if_failed();
+            auto* context = _lookahead.get();
+            if (_les_owner != context) {
+                _weight_provider = _weight_provider->clone();
+                _les_owner = context;
+            }
+            auto& instance = reinterpret_cast<typed_primitive_inst<moe_3gemm_fused_compressed>&>(ins);
+            bind_weights_on_first_exec(instance);
+            _weight_provider->configure_routed_views(get_routed_inputs(instance), get_slot_views(instance));
+            _weight_provider = _lookahead->bind(ins.id(), _weight_provider);
+            _lookahead->update_previous(ins.id(), instance.input_memory_ptr(0), events);
             return execute_impl(events, ins);
         } catch (...) {
             _lookahead->prefetcher().cancel_all();

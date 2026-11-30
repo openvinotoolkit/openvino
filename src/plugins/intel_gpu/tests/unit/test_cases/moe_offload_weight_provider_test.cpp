@@ -677,6 +677,10 @@ TEST_F(moe_les_upload, cancellation_terminates_unsubmitted_completion_bridge) {
         consumer = compute->enqueue_marker({}, true);
         compute->flush();
         prefetcher.cancel_all();
+        ASSERT_TRUE(prefetcher.recover(*compute));
+        EXPECT_FALSE(prefetcher.recover(*compute));
+        EXPECT_NE(prefetcher.make_ready_event(), nullptr);
+        EXPECT_NO_THROW(prefetcher.drain());
     }
     auto native = std::dynamic_pointer_cast<cldnn::ocl::ocl_event>(completion);
     ASSERT_NE(native, nullptr);
@@ -796,6 +800,18 @@ TEST_F(moe_les_upload, lookahead_upload_failure_terminates_all_waiters) {
         }
     }
     EXPECT_GE(failed_events, 1U);
+
+    prefetcher.cancel_all();
+    auto compute = lane();
+    ASSERT_TRUE(prefetcher.recover(*compute));
+    EXPECT_EQ(provider->cache().size(), 0U);
+    auto retry = provider->cache().partition_3way({0}, [&] { return prefetcher.make_ready_event(); });
+    ASSERT_TRUE(retry);
+    ASSERT_EQ(retry->missing.size(), 1U);
+    auto retried = prefetcher.demand_async(*provider, {0});
+    ASSERT_NE(retried, nullptr);
+    EXPECT_NO_THROW(prefetcher.drain());
+    EXPECT_NO_THROW(retried->wait());
 }
 
 TEST_F(moe_les_upload, split_demand_release_drains_unfinished_upload) {
