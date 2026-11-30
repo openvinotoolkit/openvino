@@ -240,6 +240,7 @@ void expect_llm_shared_bank_import(const std::string& blob,
         properties["NPUW_DEVICES"] = *allowed_devices;
     }
     if (should_throw) {
+        EXPECT_CALL(*core, get_default_context(testing::_)).Times(0);
         try {
             ov::npuw::LLMCompiledModel::import_model(stream, plugin, properties);
             FAIL() << "Expected shared-bank device to be rejected by NPUW_DEVICES";
