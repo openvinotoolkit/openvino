@@ -511,7 +511,7 @@ void network::add_default_output_chains() {
     GPU_DEBUG_DEFINE_MEM_LOGGER("add_default_output_chains");
     for (const auto& slot : get_output_slots()) {
         auto inst = slot.inst;
-        _output_chains.emplace(slot.endpoint_id, build_output_chain(inst, false, slot.port));
+        _output_chains.emplace(slot.endpoint_id, build_output_chain(inst, false, slot.port, &_output_chain_ports[slot.endpoint_id]));
     }
 }
 
@@ -599,17 +599,24 @@ void network::calculate_weights_cache_capacity() {
     }
 }
 
-std::vector<primitive_inst*> network::build_output_chain(std::shared_ptr<primitive_inst>& p_inst, bool is_remote, size_t port) {
+std::vector<primitive_inst*> network::build_output_chain(std::shared_ptr<primitive_inst>& p_inst,
+                                                         bool is_remote,
+                                                         size_t port,
+                                                         std::unordered_map<const primitive_inst*, size_t>* chain_ports) {
     std::vector<primitive_inst*> chain;
-    if (port != 0) {
-        // UIA-3a-i: a non-zero port of a multi-output instance is bound on its own; the view chains below follow port 0 (port-aware views: UIA-3a-ii)
-        chain.push_back(p_inst.get());
-        return chain;
-    }
-    std::stack<const primitive_inst*> candidates;
+    // UIA-3a-ii: every candidate carries the output port that is followed through it (the data dependency edge names the port of its producer), so a Result
+    // behind a view of port k of a multi-output producer binds port k of that producer and not port 0. Single-output chains follow port 0 as before.
+    std::unordered_map<const primitive_inst*, size_t> local_ports;
+    auto& ports = chain_ports != nullptr ? *chain_ports : local_ports;
+    auto note_port = [&](const primitive_inst* inst, size_t p) {
+        if (p != 0) {
+            ports.emplace(inst, p);
+        }
+    };
+    std::stack<std::pair<const primitive_inst*, size_t>> candidates;
     auto& eng = get_engine();
 
-    const auto& mem_orig = p_inst->output_memory_ptr();
+    const auto& mem_orig = p_inst->output_memory_ptr(port);
 
     auto add_mdata_chain = [&](primitive_inst* p_inst) {
         auto* mdata_ptr = dynamic_cast<mutable_data_inst*>(p_inst);
@@ -642,20 +649,22 @@ std::vector<primitive_inst*> network::build_output_chain(std::shared_ptr<primiti
     };
 
     if (p_inst->can_be_optimized()) {
-        candidates.push(p_inst.get());
+        candidates.push({p_inst.get(), port});
     } else {
         chain.push_back(p_inst.get());
+        note_port(p_inst.get(), port);
     }
     add_mdata_chain(p_inst.get());
 
     // find all dependencies that are 'optimized'
     while (!candidates.empty()) {
-        const auto* cand = candidates.top();
+        const auto [cand, cand_port] = candidates.top();
         candidates.pop();
         // Add cand inst to the chain when cand's output is not allocated yet.
-        if (!p_inst->outputs_allocated() || (cand->outputs_allocated() && eng.is_the_same_buffer(*mem_orig, cand->output_memory()))) {
+        if (!p_inst->outputs_allocated() || (cand->outputs_allocated() && eng.is_the_same_buffer(*mem_orig, cand->output_memory(cand_port)))) {
             auto* nc_cand = const_cast<primitive_inst*>(cand);
             chain.push_back(nc_cand);
+            note_port(nc_cand, cand_port);
             add_mdata_chain(nc_cand);
         }
 
@@ -665,15 +674,22 @@ std::vector<primitive_inst*> network::build_output_chain(std::shared_ptr<primiti
             continue;
 
         for (const auto& dep : cand->dependencies()) {
+            const size_t dep_port = static_cast<size_t>(std::max<int32_t>(dep.second, 0));
+            // UIA-3a-ii: a dynamic remote output locks only the Result itself. An upstream dynamic node whose port is also read by another user
+            // (e.g. two Result reorders behind one port) is not pulled onto the user's buffer; it borrows it at runtime when that is provably safe.
+            if (is_remote && dep.first->is_dynamic() && dep.first->get_node().get_port_users_count(dep_port) != 1) {
+                continue;
+            }
             if (dep.first->can_be_optimized()) {
-                candidates.push(dep.first);
+                candidates.push({dep.first, dep_port});
             } else {
                 if (dep.first->outputs_allocated()) {
-                    const auto& mem_dep = dep.first->output_memory();
+                    const auto& mem_dep = dep.first->output_memory(dep_port);
                     // Add dep inst to the chain when dep's output is not allocated yet.
                     if (!p_inst->outputs_allocated() || eng.is_the_same_buffer(*mem_orig, mem_dep)) {
                         auto* nc_dep = const_cast<primitive_inst*>(dep.first);
                         chain.push_back(nc_dep);
+                        note_port(nc_dep, dep_port);
                         add_mdata_chain(nc_dep);
                     }
                 }
@@ -715,10 +731,19 @@ std::vector<event::ptr> network::set_output_memory(const primitive_id& id, memor
     // permute may become executable after shape inference.
     // Build before invalidation: the chain is filtered by the output's current buffer.
     auto& output_chains = is_remote ? _remote_output_chains : _output_chains;
+    auto& output_chain_ports = is_remote ? _remote_output_chain_ports : _output_chain_ports;
     auto o_iter = output_chains.find(id);
     if (o_iter == output_chains.end()) {
-        o_iter = output_chains.emplace(id, build_output_chain(p_inst, is_remote, out_port)).first;
+        o_iter = output_chains.emplace(id, build_output_chain(p_inst, is_remote, out_port, &output_chain_ports[id])).first;
     }
+    const auto chain_port_of = [&](const primitive_inst* prim) -> size_t {
+        const auto ports_it = output_chain_ports.find(id);
+        if (ports_it == output_chain_ports.end()) {
+            return prim == p_inst.get() ? out_port : 0;
+        }
+        const auto port_it = ports_it->second.find(prim);
+        return port_it != ports_it->second.end() ? port_it->second : 0;
+    };
 
     if (is_remote && p_inst->is_dynamic()) {
         const auto bound_it = _bound_user_output_memory.find(id);
@@ -738,13 +763,15 @@ std::vector<event::ptr> network::set_output_memory(const primitive_id& id, memor
 
     for (auto& prim : o_iter->second) {
         auto mem = mem_new;
-        const size_t prim_port = (prim == p_inst.get()) ? out_port : 0;
+        const size_t prim_port = chain_port_of(prim);
         if (!prim->is_dynamic() && prim->output_memory_ptr(prim_port)) {
             mem = eng.reinterpret_buffer(*mem_new, prim->output_memory(prim_port).get_layout());
         }
 
         ret_ev.push_back(prim->set_output_memory(mem, (!prim->is_dynamic() || !is_remote), prim_port));
-        if (!_reset_arguments &&
+        // UIA-3a-ii: binding one port of a dynamic multi-output node right after its other ports were released leaves them unallocated; the kernel
+        // arguments are then set by the next execute() (realloc re-acquires every cleared port), not here.
+        if (!_reset_arguments && prim->outputs_allocated() &&
             (prim->type() != cldnn::data::type_id() && (prim->type() != cldnn::mutable_data::type_id() || !prim->dependencies().empty()))) {
             prim->set_arguments();
         }
@@ -804,7 +831,15 @@ bool network::does_node_need_lockable_output(const primitive_id& id) const {
 bool network::may_alias(const primitive_id& output_id, const primitive_id& input_id) const {
     const auto output = find_output_instance(output_id);
     const auto input = find_primitive(input_id);
-    if (!output->is_output() || !input->is_input())
+    // UIA-3a-ii: the endpoint is served by one port of the output instance; it must really be a network output port
+    size_t out_port = 0;
+    for (const auto& slot : get_output_slots()) {
+        if (slot.endpoint_id == output_id) {
+            out_port = slot.port;
+            break;
+        }
+    }
+    if (!output->is_output() || !output->get_node().is_output_port(out_port) || !input->is_input())
         return false;
 
     // Processing order doesn't serialize independent readers of the input with the writer on an out-of-order queue.
@@ -835,8 +870,10 @@ bool network::may_alias(const primitive_id& output_id, const primitive_id& input
             return false;
         // The input holds data from the start of execution, so anything running before it would
         // overwrite data that its readers still need; restrictions only cover the range after it.
+        // UIA-3a-ii: strict ordering. A writer at the input's own position can only be the input itself (rejected above) or a node that reads it in
+        // the same step; the carry_out = op(carry_in) shape must never alias, so equality is rejected as well.
         const auto pos_it = _exec_positions.find(inst);
-        if (pos_it == _exec_positions.end() || pos_it->second < input_pos_it->second)
+        if (pos_it == _exec_positions.end() || pos_it->second <= input_pos_it->second)
             return false;
         const auto& node = inst->get_node();
         if (!node.can_be_optimized() && !node.is_runtime_skippable())
@@ -848,9 +885,15 @@ bool network::may_alias(const primitive_id& output_id, const primitive_id& input
         for (size_t i = 0; i < deps.size(); ++i) {
             if (std::find(shape_deps.begin(), shape_deps.end(), i) != shape_deps.end())
                 continue;
-            // Restrictions are per node, so a buffer coming from a non-primary output can't be proven.
-            if (deps[i].second != 0)
-                return false;
+            // UIA-3a-ii: restrictions are per node uid and cover every output port of an ordinary producer (a node never shares a block with a node
+            // it is restricted against, on any port), so the walk may continue through a non-zero dependency port of such a producer. Stateful
+            // in-place writers (kv/variable nodes) update an input in place without a restriction on it, so their non-zero ports stay rejected.
+            if (deps[i].second != 0) {
+                const auto& producer_node = deps[i].first->get_node();
+                if (producer_node.is_type<stateless_kv>() || producer_node.is_type<kv_cache>() || producer_node.is_type<read_value>() ||
+                    producer_node.is_type<assign>())
+                    return false;
+            }
             pending.push(deps[i].first);
             has_data_dep = true;
         }
@@ -1220,7 +1263,7 @@ held_bytes_snapshot network::get_held_bytes_snapshot() const {
         for (const auto& r : refs) {
             if (r.inst->get_node().is_output()) {
                 any_output = true;
-                if (auto* blk = get_output_memory_block(r.inst->id())) {
+                if (auto* blk = r.intermediate ? nullptr : get_output_memory_block(*r.inst, r.port)) {
                     if (blk->memory() && blk->memory()->get_internal_params().mem == kv.first) {
                         ext_block = true;
                     }
@@ -1327,11 +1370,19 @@ void network::release_user_output_memory(const primitive_id& id) {
 
     auto chain_it = _remote_output_chains.find(id);
     if (chain_it != _remote_output_chains.end()) {
+        const auto ports_it = _remote_output_chain_ports.find(id);
         for (auto* prim : chain_it->second) {
             // Only dynamic primitives re-acquire a cleared output; inputs keep their own binding.
             if (!prim->is_dynamic() || prim->is_input() || prim->has_inner_networks())
                 continue;
-            if (prim->output_memory_ptr() && get_engine().is_the_same_buffer(*prim->output_memory_ptr(), *bound))
+            // UIA-3a-ii: compare the port that the chain follows through this primitive (port k of a multi-output producer), not always port 0
+            size_t prim_port = 0;
+            if (ports_it != _remote_output_chain_ports.end()) {
+                if (const auto port_it = ports_it->second.find(prim); port_it != ports_it->second.end())
+                    prim_port = port_it->second;
+            }
+            if (prim_port < prim->outputs_memory_count() && prim->output_memory_ptr(prim_port) &&
+                get_engine().is_the_same_buffer(*prim->output_memory_ptr(prim_port), *bound))
                 prim->clear_output_memory();
         }
     }
@@ -1342,6 +1393,21 @@ void network::release_user_output_memory(const primitive_id& id) {
 ov::intel_gpu::OutputMemoryBlock* network::get_output_memory_block(const primitive_id& id) const {
     auto it = _output_memory_blocks.find(id);
     return (it != _output_memory_blocks.end()) ? it->second : nullptr;
+}
+
+ov::intel_gpu::OutputMemoryBlock* network::get_output_memory_block(const primitive_inst& inst, size_t port) const {
+    if (_output_memory_blocks.empty()) {
+        return nullptr;
+    }
+    for (const auto& slot : get_output_slots()) {
+        if (slot.inst.get() != &inst || slot.port != port) {
+            continue;
+        }
+        if (auto it = _output_memory_blocks.find(slot.endpoint_id); it != _output_memory_blocks.end()) {
+            return it->second;
+        }
+    }
+    return nullptr;
 }
 
 void network::clear_output_memory_blocks() {

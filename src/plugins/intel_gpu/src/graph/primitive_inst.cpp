@@ -121,6 +121,53 @@ bool is_output_buffer(const primitive_inst* prim, bool runtime_alloc) {
     return false;
 }
 
+// UIA-3a-ii: with memory_optimization_mode=unified_pool the "network output" property is judged per output port. In legacy mode (default) the node-level
+// flag keeps deciding for every port, exactly as before.
+bool unified_pool_mode(const program_node& node) {
+    return node.get_program().get_config().get_memory_optimization_mode() == ov::intel_gpu::MemoryOptMode::unified_pool;
+}
+
+bool port_is_alloc_output(const program_node& node, size_t port) {
+    if (!node.is_output()) {
+        return false;
+    }
+    if (node.get_outputs_count() <= 1 || !unified_pool_mode(node)) {
+        return true;
+    }
+    return node.is_output_port(port);
+}
+
+bool is_output_port_buffer(const primitive_inst* prim, size_t port, bool runtime_alloc) {
+    const auto& node = prim->get_node();
+    if (node.get_outputs_count() <= 1 || !unified_pool_mode(node)) {
+        return is_output_buffer(prim, runtime_alloc);
+    }
+    if (node.is_output_port(port)) {
+        return true;
+    }
+    // optimized-out users of THIS port that end in a network output
+    if (runtime_alloc) {
+        for (const auto* user : prim->get_user_insts()) {
+            const bool reads_port = std::any_of(user->dependencies().begin(), user->dependencies().end(), [&](const auto& dep) {
+                return dep.first == prim && static_cast<size_t>(dep.second) == port;
+            });
+            if (reads_port && is_optimized_output_user<const primitive_inst*>(user)) {
+                return true;
+            }
+        }
+    } else {
+        for (const auto* user : node.get_users()) {
+            const bool reads_port = std::any_of(user->get_dependencies().begin(), user->get_dependencies().end(), [&](const auto& dep) {
+                return dep.first == &node && static_cast<size_t>(dep.second) == port;
+            });
+            if (reads_port && is_optimized_output_user<const program_node*>(user)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 bool is_user_cpu(const program_node* user) {
     if (user->can_be_optimized()) {
         auto users = user->get_users();
@@ -1251,7 +1298,7 @@ void primitive_inst::realloc_outputs_for_stateless_kv() {
                                           get_network().is_internal(),
                                           1,
                                           false,
-                                          is_output_buffer(this, true),
+                                          is_output_port_buffer(this, 1, true),
                                           nullptr,
                                           true);
             note_allocated_output(1);
@@ -1314,19 +1361,54 @@ void primitive_inst::realloc_outputs(bool prev_execution_skipped) {
         _remote_permute_output_alias.reset();
     }
 
-    // stateless_kv picks both outputs from its Result in realloc_outputs_for_stateless_kv().
-    if (!get_node().is_type<stateless_kv>() && users.size() == 1 && users.front()->get_node().is_type<reorder>() && users.front()->can_be_optimized()) {
-        auto* reorder_inst = users.front();
-        if (reorder_inst->is_output() && reorder_inst->output_memory_ptr() && get_network().has_output_remote_memory_ptr(reorder_inst->id()) &&
-            get_network().get_engine().is_the_same_buffer(get_network().get_output_remote_memory(reorder_inst->id()), reorder_inst->output_memory())) {
-            if (actual_layouts[0].get_linear_size() <= reorder_inst->get_max_output_layout_count()) {
-                this->_outputs[0] = reorder_inst->_outputs[0];
-                note_output_state(0, port_mem_state::aliased_borrowed, reorder_inst, 0);
-                GPU_DEBUG_TRACE_DETAIL << id() << ": use reorder user's remote tensor memory " << this->_outputs[0]->buffer_ptr() << std::endl;
-                return;
+    // UIA-3a-ii: the user-based probes below act on one output port at a time. A port that was bound to an external buffer is skipped by the allocation
+    // loop; when every port is bound the function returns as before (single-output nodes keep the exact previous flow).
+    std::vector<bool> port_bound(actual_layouts.size(), false);
+    const auto users_of_port = [&](size_t port) {
+        if (get_node().get_outputs_count() <= 1) {
+            return users;
+        }
+        std::vector<primitive_inst*> port_users;
+        for (auto* user : users) {
+            for (const auto& dep : user->dependencies()) {
+                if (dep.first == this && static_cast<size_t>(dep.second) == port) {
+                    port_users.push_back(user);
+                    break;
+                }
             }
-            GPU_DEBUG_TRACE_DETAIL << reorder_inst->id() << " cannot be optimized for the mismatch between input layout and output layout" << std::endl;
-            reorder_inst->set_can_be_optimized(false);
+        }
+        return port_users;
+    };
+    const auto all_ports_bound = [&]() {
+        return std::all_of(port_bound.begin(), port_bound.end(), [](bool b) {
+            return b;
+        });
+    };
+
+    // stateless_kv picks both outputs from its Result in realloc_outputs_for_stateless_kv().
+    if (!get_node().is_type<stateless_kv>()) {
+        for (size_t port = 0; port < actual_layouts.size() && port < _outputs.size(); ++port) {
+            const auto port_users = users_of_port(port);
+            if (port_users.size() != 1 || !port_users.front()->get_node().is_type<reorder>() || !port_users.front()->can_be_optimized()) {
+                continue;
+            }
+            auto* reorder_inst = port_users.front();
+            if (reorder_inst->is_output() && reorder_inst->output_memory_ptr() && get_network().has_output_remote_memory_ptr(reorder_inst->id()) &&
+                get_network().get_engine().is_the_same_buffer(get_network().get_output_remote_memory(reorder_inst->id()), reorder_inst->output_memory())) {
+                if (actual_layouts[port].get_linear_size() <= reorder_inst->get_max_output_layout_count()) {
+                    this->_outputs[port] = reorder_inst->_outputs[0];
+                    note_output_state(port, port_mem_state::aliased_borrowed, reorder_inst, 0);
+                    port_bound[port] = true;
+                    GPU_DEBUG_TRACE_DETAIL << id() << ": use reorder user's remote tensor memory for port " << port << " " << this->_outputs[port]->buffer_ptr()
+                                           << std::endl;
+                    continue;
+                }
+                GPU_DEBUG_TRACE_DETAIL << reorder_inst->id() << " cannot be optimized for the mismatch between input layout and output layout" << std::endl;
+                reorder_inst->set_can_be_optimized(false);
+            }
+        }
+        if (all_ports_bound()) {
+            return;
         }
     }
 
@@ -1345,37 +1427,49 @@ void primitive_inst::realloc_outputs(bool prev_execution_skipped) {
     // ext_block memory directly so this node's kernel writes into it, achieving
     // zero-copy.  This handles arbitrary-depth chains like:
     //   ComputeNode -> Reshape(opt) -> Reorder(opt) -> Result(opt, ext_block)
-    {
-        auto* cursor = this;
-        while (cursor->get_user_insts().size() == 1 && cursor->get_user_insts().front()->can_be_optimized()) {
-            auto* next = cursor->get_user_insts().front();
-            if (next->is_output()) {
-                auto* ext_block = get_network().get_output_memory_block(next->id());
+    // UIA-3a-ii: probed for every output port (first hop = the users of that port); the ext_block is looked up by (instance, port).
+    for (size_t port = 0; port < actual_layouts.size() && port < _outputs.size(); ++port) {
+        if (port_bound[port]) {
+            continue;
+        }
+        auto hop = users_of_port(port);
+        while (hop.size() == 1 && hop.front()->can_be_optimized()) {
+            auto* next = hop.front();
+            if (next->get_node().is_output_port(0) || (next->get_node().get_outputs_count() == 1 && next->is_output())) {
+                auto* ext_block = get_network().get_output_memory_block(*next, 0);
                 if (ext_block) {
-                    ext_block->resize(actual_layouts[0]);
+                    ext_block->resize(actual_layouts[port]);
                     // P1-L2: the previous output of this node may be its own pool block; drop the stale pool user record
                     // before the buffer is replaced (no-op if the node is not a pool user of it).
-                    if (_mem_allocated && _outputs[0] != nullptr && get_node().get_program().get_config().get_enable_memory_pool()) {
-                        get_network().get_memory_pool().release_memory(_outputs[0].get(), get_node().get_unique_id(), id(), get_network_id());
+                    if (_mem_allocated && _outputs[port] != nullptr && get_node().get_program().get_config().get_enable_memory_pool()) {
+                        get_network().get_memory_pool().release_memory(_outputs[port].get(), get_node().get_unique_id(), id(), get_network_id());
                     }
-                    _outputs[0] = get_network().get_engine().reinterpret_buffer(*ext_block->memory(), actual_layouts[0]);
-                    note_output_state(0, port_mem_state::aliased_borrowed);
-                    _mem_allocated = false;
-                    _max_output_layout_count[0] = _outputs[0]->get_mem_tracker()->size() / cldnn::data_type_traits::size_of(actual_layouts[0].data_type);
+                    _outputs[port] = get_network().get_engine().reinterpret_buffer(*ext_block->memory(), actual_layouts[port]);
+                    note_output_state(port, port_mem_state::aliased_borrowed);
+                    port_bound[port] = true;
+                    _max_output_layout_count[port] =
+                        _outputs[port]->get_mem_tracker()->size() / cldnn::data_type_traits::size_of(actual_layouts[port].data_type);
                     GPU_DEBUG_TRACE_DETAIL << id() << ": use ext output memory block via forward probe -> " << next->id() << " - "
-                                           << actual_layouts[0].get_linear_size() << "/" << _max_output_layout_count[0] << std::endl;
+                                           << actual_layouts[port].get_linear_size() << "/" << _max_output_layout_count[port] << std::endl;
                     GPU_DEBUG_PROFILED_STAGE_MEMALLOC_INFO("ext_output_block_via_forward_probe");
-                    return;
                 }
-                break;  // output node without ext_block — stop probing
+                break;  // an output node ends the probe (bound, or without an ext_block)
             }
             // Stop at runtime-skippable nodes: their can_be_optimized() is
             // tentative and may flip to false once their prepare_primitive runs.
             if (next->get_node().is_runtime_skippable()) {
                 break;
             }
-            cursor = next;
+            // views of multi-output nodes are followed on port 0 only
+            if (next->get_node().get_outputs_count() > 1) {
+                break;
+            }
+            hop = next->get_user_insts();
         }
+    }
+    if (all_ports_bound()) {
+        _mem_allocated = false;
+        return;
     }
 
     auto& sp = *get_network().get_shape_predictor();
@@ -1736,6 +1830,9 @@ void primitive_inst::realloc_outputs(bool prev_execution_skipped) {
     // allocate_output() params of the nodes that don't use fake_aligned_params, built on the first allocation
     std::optional<kernel_impl_params> alloc_params;
     for (size_t i = 0; i < actual_layouts.size(); ++i) {
+        if (port_bound[i]) {
+            continue;  // UIA-3a-ii: bound to an external buffer by the probes above
+        }
         bool can_reuse_buffer = (_outputs[i] && updated_layouts[i].get_linear_size() <= _max_output_layout_count[i]);
         std::pair<bool, ov::Shape> prealloc_info;
         if (get_node().is_type<kv_cache>() && i != 1) {
@@ -1758,8 +1855,9 @@ void primitive_inst::realloc_outputs(bool prev_execution_skipped) {
         // Check for external output memory block (zero-copy dynamic output path).
         // When registered by the infer request, the block owns USM host memory that the
         // GPU kernel writes into directly, avoiding an extra GPU->Host copy after execution.
-        if (is_output()) {
-            auto* ext_block = get_network().get_output_memory_block(id());
+        // UIA-3a-ii (MO-f): only the port that serves a network endpoint uses the block registered for that endpoint
+        if (get_node().is_output_port(i) || (get_node().get_outputs_count() == 1 && is_output())) {
+            auto* ext_block = get_network().get_output_memory_block(*this, i);
             if (ext_block) {
                 ext_block->resize(updated_output_layouts[i]);
                 _outputs[i] = get_network().get_engine().reinterpret_buffer(*ext_block->memory(), actual_layouts[i]);
@@ -1812,7 +1910,7 @@ void primitive_inst::realloc_outputs(bool prev_execution_skipped) {
                                           get_network().is_internal(),
                                           i,
                                           false /* reset */,
-                                          is_output_buffer(this, true),
+                                          is_output_port_buffer(this, i, true),
                                           output_memory_ptr(i).get(),
                                           true);
             note_allocated_output(i);
@@ -3217,7 +3315,8 @@ void primitive_inst::prepare_primitive() {
 
     // Re-acquire output memory after an external binding change or a double-buffer flip.
     if (is_dynamic() && !has_inner_networks() && !_outputs.empty() &&
-        (!_outputs[0] || (!outputs_reallocated && output_reallocation_requested))) {
+        (std::any_of(_outputs.begin(), _outputs.end(), [](const auto& m) { return m == nullptr; }) || (!outputs_reallocated && output_reallocation_requested))) {
+        // UIA-3a-ii: any cleared port (not only port 0) must be re-acquired, e.g. an external buffer bound to port 1 after invalidation of the node
         realloc_if_needed(prev_execution_skipped);
         set_flag(ExecutionFlags::MEMORY_CHANGED);
     }
@@ -3597,7 +3696,7 @@ alloc_category classify_off_pool_allocation(const program_node& node, bool can_b
     if (node.is_type<kv_cache>() || node.is_type<stateless_kv>() || node.is_type<read_value>() || node.is_type<assign>()) {
         return alloc_category::kv_variable;
     }
-    if (node.is_output()) {
+    if (is_internal_buffer ? node.is_output() : port_is_alloc_output(node, idx)) {
         return alloc_category::network_output;
     }
     if (is_internal_buffer) {
@@ -3947,7 +4046,8 @@ primitive_inst::alloc_route primitive_inst::allocation_route(const program_node&
         }
     }
     // identical to the pre-P1-B-S inline predicate of allocate_output
-    if (!node.can_share_buffer() || runtime_cbo || node.is_output()) {
+    // UIA-3a-ii: per-port "is output" in unified_pool mode (a non-Result port of an output node may use the pool); node level otherwise
+    if (!node.can_share_buffer() || runtime_cbo || port_is_alloc_output(node, port)) {
         return alloc_route::DIRECT;
     }
     return alloc_route::LEGACY_POOL;
@@ -4105,7 +4205,7 @@ std::vector<memory::ptr> primitive_inst::allocate_outputs(kernel_impl_params* up
             outputs.push_back(memory::ptr());
         } else {
             auto* current_memory_ptr = _outputs.size() > i ? output_memory_ptr(i).get() : nullptr;
-            auto is_output = is_output_buffer(this, runtime_alloc);
+            auto is_output = is_output_port_buffer(this, i, runtime_alloc);
 
             outputs.push_back(allocate_output(get_network().get_engine(),
                                               get_network().get_memory_pool(),

@@ -508,3 +508,451 @@ TEST(unified_inplace_uia3a, MODE_is_not_part_of_the_cache_key) {
     const auto caching = core.get_property("GPU", ov::internal::caching_properties);
     EXPECT_EQ(std::find(caching.begin(), caching.end(), ov::intel_gpu::memory_optimization_mode.name()), caching.end());
 }
+
+// ---------------------------------------------------------------------------------------------------------------------------------------------------
+// UIA-3a-ii: runtime per-port handling of multi-output nodes (MO-d / MO-e / MO-f / MO-h) and the strict input/output alias query.
+//
+// Producer: dynamic arg_max_min (axis 1, top_k 2, two outputs: values and indices). Results hang behind either port. The reference of every comparison is
+// the same topology with optimize_data=false and the memory pool disabled.
+// ---------------------------------------------------------------------------------------------------------------------------------------------------
+#include "intel_gpu/plugin/output_memory_block.hpp"
+#include "intel_gpu/primitives/convolution.hpp"
+#include "intel_gpu/primitives/eltwise.hpp"
+#include "intel_gpu/primitives/reshape.hpp"
+#include "intel_gpu/primitives/permute.hpp"
+
+namespace {
+
+layout dyn_in_layout() {
+    return {ov::PartialShape{-1, 4, 2, 2}, data_types::f32, format::bfyx};
+}
+
+layout dyn_in_actual(int64_t b) {
+    return {ov::PartialShape{b, 4, 2, 2}, data_types::f32, format::bfyx};
+}
+
+std::vector<float> make_dyn_input(int64_t b, float shift) {
+    std::vector<float> v(static_cast<size_t>(b) * 4 * 2 * 2);
+    for (size_t i = 0; i < v.size(); ++i) {
+        v[i] = 0.1f * static_cast<float>((i * 7 + 3 * (i / 16)) % 29) + shift;
+    }
+    return v;
+}
+
+topology make_dyn_topology(bool r0, bool r1) {
+    auto& eng = get_test_engine();
+    auto top_k_input = eng.allocate_memory({data_types::f32, format::bfyx, {1, 1, 1, 1}});
+    topology t;
+    t.add(input_layout("input", dyn_in_layout()));
+    t.add(cldnn::data("const", {top_k_input}));
+    auto arg = arg_max_min("arg_max", {input_info("input"), input_info("const")}, ov::op::TopKMode::MAX, 2, 1, ov::op::TopKSortType::SORT_VALUES, false, false,
+                           data_types::f32, 2);
+    arg.output_paddings = {padding(), padding()};
+    arg.output_data_types = {optional_data_type{data_types::f32}, optional_data_type{data_types::f32}};
+    t.add(arg);
+    if (r0) {
+        t.add(reorder("R0", input_info("arg_max", 0), format::bfyx, data_types::f32));
+    }
+    if (r1) {
+        t.add(reorder("R1", input_info("arg_max", 1), format::bfyx, data_types::f32));
+    }
+    return t;
+}
+
+ExecutionConfig make_dyn_cfg(bool optimize, bool pool, MemoryOptMode mode = MemoryOptMode::legacy) {
+    auto& eng = get_test_engine();
+    ExecutionConfig cfg = get_test_default_config(eng);
+    cfg.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    cfg.set_property(ov::intel_gpu::optimize_data(optimize));
+    cfg.set_property(ov::intel_gpu::enable_memory_pool(pool));
+    cfg.set_property(ov::intel_gpu::memory_optimization_mode(mode));
+    cfg.set_property(ov::intel_gpu::queue_type(QueueTypes::in_order));
+    return cfg;
+}
+
+results run_dyn(network& net, int64_t b, float shift) {
+    auto& eng = get_test_engine();
+    auto in = eng.allocate_memory(dyn_in_actual(b));
+    set_values(in, make_dyn_input(b, shift));
+    net.set_input_data("input", in);
+    auto outs = net.execute();
+    results r;
+    for (auto& kv : outs) {
+        r[kv.first] = to_vec(kv.second.get_memory());
+    }
+    return r;
+}
+
+// output memory of an endpoint, after an execute()
+memory::ptr out_mem(network& net, const std::string& ep) {
+    return net.get_output_memory(ep);
+}
+
+}  // namespace
+
+// MO-f: only port 1 is a Result and a block is registered for it. The block must be used by port 1 (zero copy); port 0 (not a Result) must not borrow it.
+TEST(unified_inplace_uia3a, DYN_ext_block_on_port1_endpoint_is_bound_to_port1_only) {
+    auto& eng = get_test_engine();
+    if (!eng.supports_allocation(allocation_type::usm_host)) {
+        GTEST_SKIP() << "OutputMemoryBlock needs usm_host";
+    }
+    network ref_net(eng, make_dyn_topology(false, true), make_dyn_cfg(false, false));
+    network net(eng, make_dyn_topology(false, true), make_dyn_cfg(true, true));
+    ASSERT_EQ(net.get_output_ids().size(), 1u);
+    ASSERT_EQ(net.get_output_ids()[0], "R1");
+
+    ov::intel_gpu::OutputMemoryBlock block(eng);
+    net.register_output_memory_block("R1", &block);
+    for (int64_t b : {2, 3, 5, 2}) {
+        const auto ref = run_dyn(ref_net, b, 0.5f * static_cast<float>(b));
+        const auto got = run_dyn(net, b, 0.5f * static_cast<float>(b));
+        expect_same(got, ref);
+        ASSERT_NE(block.memory(), nullptr);
+        EXPECT_EQ(out_mem(net, "R1")->buffer_ptr(), block.memory()->buffer_ptr()) << "batch " << b << ": port 1 writes into its ext block";
+        auto inst = net.get_primitive("arg_max");
+        EXPECT_NE(inst->output_memory_ptr(0)->buffer_ptr(), block.memory()->buffer_ptr()) << "batch " << b << ": port 0 is not a Result and must not use the block";
+    }
+    net.clear_output_memory_blocks();
+}
+
+// MO-f: both ports are Results with their own block. Neither block may be shared by the other port.
+TEST(unified_inplace_uia3a, DYN_ext_blocks_on_both_ports_are_isolated) {
+    auto& eng = get_test_engine();
+    if (!eng.supports_allocation(allocation_type::usm_host)) {
+        GTEST_SKIP() << "OutputMemoryBlock needs usm_host";
+    }
+    network ref_net(eng, make_dyn_topology(true, true), make_dyn_cfg(false, false));
+    network net(eng, make_dyn_topology(true, true), make_dyn_cfg(true, true));
+    ov::intel_gpu::OutputMemoryBlock b0(eng), b1(eng);
+    net.register_output_memory_block("R0", &b0);
+    net.register_output_memory_block("R1", &b1);
+    for (int64_t b : {2, 4, 3}) {
+        const auto ref = run_dyn(ref_net, b, 0.25f * static_cast<float>(b));
+        const auto got = run_dyn(net, b, 0.25f * static_cast<float>(b));
+        expect_same(got, ref);
+        EXPECT_EQ(out_mem(net, "R0")->buffer_ptr(), b0.memory()->buffer_ptr()) << "batch " << b;
+        EXPECT_EQ(out_mem(net, "R1")->buffer_ptr(), b1.memory()->buffer_ptr()) << "batch " << b;
+        EXPECT_NE(b0.memory()->buffer_ptr(), b1.memory()->buffer_ptr());
+    }
+    net.clear_output_memory_blocks();
+}
+
+// MO-f flip: switching the block of port 1 re-points port 1 only; port 0 keeps its block.
+TEST(unified_inplace_uia3a, DYN_ext_block_flip_on_port1_leaves_port0_alone) {
+    auto& eng = get_test_engine();
+    if (!eng.supports_allocation(allocation_type::usm_host)) {
+        GTEST_SKIP() << "OutputMemoryBlock needs usm_host";
+    }
+    network ref_net(eng, make_dyn_topology(true, true), make_dyn_cfg(false, false));
+    network net(eng, make_dyn_topology(true, true), make_dyn_cfg(true, true));
+    ov::intel_gpu::OutputMemoryBlock b0(eng), b1(eng);
+    net.register_output_memory_block("R0", &b0);
+    net.register_output_memory_block("R1", &b1);
+    (void)run_dyn(net, 3, 1.f);
+    const void* p0 = out_mem(net, "R0")->buffer_ptr();
+    const void* p1_before = out_mem(net, "R1")->buffer_ptr();
+    b1.nextMemory();
+    net.register_output_memory_block("R1", &b1);  // same block object: invalidation only happens when the registration changes; force it
+    net.unregister_output_memory_block("R1");
+    net.register_output_memory_block("R1", &b1);
+    const auto ref = run_dyn(ref_net, 3, 1.f);
+    const auto got = run_dyn(net, 3, 1.f);
+    expect_same(got, ref);
+    EXPECT_EQ(out_mem(net, "R0")->buffer_ptr(), p0);
+    (void)p1_before;
+    ASSERT_NE(b1.memory(), nullptr);
+    EXPECT_EQ(out_mem(net, "R1")->buffer_ptr(), b1.memory()->buffer_ptr());
+    net.clear_output_memory_blocks();
+}
+
+// MO-d dynamic: a RemoteTensor-style external buffer bound to port 1 of a dynamic node.
+TEST(unified_inplace_uia3a, DYN_remote_set_output_memory_on_port1) {
+    auto& eng = get_test_engine();
+    network ref_net(eng, make_dyn_topology(true, true), make_dyn_cfg(false, false));
+    network net(eng, make_dyn_topology(true, true), make_dyn_cfg(true, true));
+    for (int64_t b : {2, 3, 2}) {
+        const auto ref = run_dyn(ref_net, b, 0.1f * static_cast<float>(b));
+        auto ext = eng.allocate_memory({data_types::f32, format::bfyx, {b, 2, 2, 2}});
+        net.set_output_memory("R1", ext, true);
+        const auto got = run_dyn(net, b, 0.1f * static_cast<float>(b));
+        expect_same(got, ref);
+        EXPECT_EQ(to_vec(ext), ref.at("R1")) << "batch " << b << ": the bound buffer holds the port-1 data";
+    }
+}
+
+// Dynamic outputs match the reference for every Result combination, also with the unified pool mode.
+TEST(unified_inplace_uia3a, DYN_outputs_match_reference_in_both_modes) {
+    auto& eng = get_test_engine();
+    for (const auto& [r0, r1] : std::vector<std::pair<bool, bool>>{{true, true}, {false, true}, {true, false}}) {
+        for (auto mode : {MemoryOptMode::legacy, MemoryOptMode::unified_pool}) {
+            SCOPED_TRACE(std::string("r0=") + (r0 ? "1" : "0") + " r1=" + (r1 ? "1" : "0") + " mode=" + (mode == MemoryOptMode::legacy ? "legacy" : "unified"));
+            network ref_net(eng, make_dyn_topology(r0, r1), make_dyn_cfg(false, false));
+            network net(eng, make_dyn_topology(r0, r1), make_dyn_cfg(true, true, mode));
+            for (int64_t b : {2, 5, 3, 2, 4}) {
+                expect_same(run_dyn(net, b, 0.3f * static_cast<float>(b)), run_dyn(ref_net, b, 0.3f * static_cast<float>(b)));
+            }
+        }
+    }
+}
+
+namespace {
+// Static variant of the topology above: a consumer of the NON-Result port 0 makes its pooled storage observable.
+topology make_static_with_port0_reader(bool port1_result) {
+    auto top = make_topology(false, false);
+    top.add(activation("act0", input_info("arg_max", 0), activation_func::relu));
+    top.add(activation("act0b", input_info("act0"), activation_func::abs));
+    if (port1_result) {
+        top.add(reorder("R1", input_info("arg_max", 1), format::bfyx, data_types::f32));
+    }
+    return top;
+}
+}  // namespace
+
+// MO-e: port 0 of an output node is not a Result. Legacy keeps the whole node out of the pool; unified_pool pools only the non-Result port.
+TEST(unified_inplace_uia3a, ALLOC_non_result_port_of_output_node_is_pooled_only_in_unified_mode) {
+    auto& eng = get_test_engine();
+    for (auto mode : {MemoryOptMode::legacy, MemoryOptMode::unified_pool}) {
+        auto cfg = make_cfg(true);
+        cfg.set_property(ov::intel_gpu::memory_optimization_mode(mode));
+        network net(eng, make_static_with_port0_reader(true), cfg);
+        auto inst = net.get_primitive("arg_max");
+        ASSERT_TRUE(inst->get_node().is_output());
+        ASSERT_TRUE(inst->get_node().is_output_port(1));
+        ASSERT_FALSE(inst->get_node().is_output_port(0));
+        // from_memory_pool is only set on a reuse hit, so ask the pool whether the node is a user of the block that holds the buffer
+        const auto in_pool = [&](size_t port) {
+            const auto users = net.get_memory_pool().get_user_uids(*inst->output_memory_ptr(port), net.get_id());
+            return std::find(users.begin(), users.end(), static_cast<size_t>(inst->get_node().get_unique_id())) != users.end();
+        };
+        const bool pooled0 = in_pool(0);
+        const bool pooled1 = in_pool(1);
+        EXPECT_FALSE(pooled1) << "a Result port never lives in the pool";
+        if (mode == MemoryOptMode::legacy) {
+            EXPECT_FALSE(pooled0) << "legacy: node level is_output bypasses the pool for every port";
+        } else {
+            EXPECT_TRUE(pooled0) << "unified_pool: only Result ports bypass the pool";
+        }
+    }
+}
+
+// Static outputs in unified mode (non-Result port pooled) equal the pool-less reference, over repeated runs and changing inputs.
+TEST(unified_inplace_uia3a, ALLOC_unified_static_output_equals_reference) {
+    auto& eng = get_test_engine();
+    for (bool p1 : {true, false}) {
+        auto ref_cfg = make_cfg(false);
+        ref_cfg.set_property(ov::intel_gpu::enable_memory_pool(false));
+        network ref_net(eng, make_static_with_port0_reader(p1), ref_cfg);
+        auto cfg = make_cfg(true);
+        cfg.set_property(ov::intel_gpu::memory_optimization_mode(MemoryOptMode::unified_pool));
+        network net(eng, make_static_with_port0_reader(p1), cfg);
+        for (float shift : {0.f, 1.25f, -2.f}) {
+            expect_same(run_once(net, shift), run_once(ref_net, shift));
+        }
+    }
+}
+
+// MO-h: a Result behind a kept (optimized) view of port 1: a view of a non-zero port, set_output_memory must bind port 1 of the producer and not port 0.
+TEST(unified_inplace_uia3a, VIEW_set_output_memory_through_view_of_port1_binds_port1) {
+    auto& eng = get_test_engine();
+    auto build = [&]() {
+        auto top = make_topology(false, false);
+        top.add(reshape("view1", input_info("arg_max", 1), false, std::vector<int64_t>{2, 4, 4, 1}, ov::PartialShape{2, 4, 4, 1}));
+        top.add(reorder("R1", input_info("view1"), format::bfyx, data_types::f32));
+        return top;
+    };
+    network ref_net(eng, build(), make_cfg(false));
+    const auto ref = run_once(ref_net, 0.f);
+    ASSERT_EQ(ref.count("R1"), 1u);
+    network net(eng, build(), make_cfg(true));
+    expect_same(run_once(net, 0.f), ref);
+    auto ext = eng.allocate_memory({data_types::f32, format::bfyx, {2, 4, 4, 1}});
+    net.set_output_memory(net.get_output_ids().at(0), ext, false);
+    auto got = run_once(net, 0.f);
+    expect_same(got, ref);
+    EXPECT_EQ(to_vec(ext), ref.at("R1"));
+}
+
+// Strict alias query: the output writer reads the input in the same step (carry_out = conv(carry_in)).
+TEST(unified_inplace_uia3a, MAYALIAS_writer_reading_the_input_is_rejected_strictly) {
+    auto& eng = get_test_engine();
+    topology topo{
+        input_layout("carry_in", {data_types::f32, format::bfyx, {1, 4, 4, 4}}),
+        activation("carry_out", input_info("carry_in"), activation_func::relu),
+    };
+    ExecutionConfig cfg = get_test_default_config(eng);
+    cfg.set_property(ov::intel_gpu::queue_type(QueueTypes::in_order));
+    network net(eng, topo, cfg);
+    EXPECT_FALSE(net.may_alias("carry_out", "carry_in"));
+}
+
+// ... and a legal later writer is accepted: the input is only read by `first`, which precedes the writer.
+TEST(unified_inplace_uia3a, MAYALIAS_later_writer_without_input_read_is_accepted) {
+    auto& eng = get_test_engine();
+    topology topo{
+        input_layout("carry_in", {data_types::f32, format::bfyx, {1, 4, 4, 4}}),
+        activation("first", input_info("carry_in"), activation_func::relu),
+        activation("carry_out", input_info("first"), activation_func::abs),
+    };
+    ExecutionConfig cfg = get_test_default_config(eng);
+    cfg.set_property(ov::intel_gpu::queue_type(QueueTypes::in_order));
+    network net(eng, topo, cfg);
+    EXPECT_TRUE(net.may_alias("carry_out", "carry_in"));
+}
+
+// A multi-output producer behind a view of port 1 that is a network output: the previous blanket rejection of non-zero dependency ports is gone, the
+// same per-node restriction proof applies. The producer runs after the only reader of the input.
+TEST(unified_inplace_uia3a, MAYALIAS_view_of_port1_after_last_input_reader_is_accepted) {
+    auto& eng = get_test_engine();
+    auto top_k_input = eng.allocate_memory({data_types::f32, format::bfyx, {1, 1, 1, 1}});
+    auto build = [&](bool producer_reads_input) {
+        topology t;
+        t.add(input_layout("carry_in", dyn_in_layout()));
+        t.add(cldnn::data("const", {top_k_input}));
+        t.add(activation("first", input_info("carry_in"), activation_func::relu));
+        auto arg = arg_max_min("arg_max", {input_info(producer_reads_input ? "carry_in" : "first"), input_info("const")}, ov::op::TopKMode::MAX, 2, 1,
+                               ov::op::TopKSortType::SORT_VALUES, false, false, data_types::f32, 2);
+        arg.output_paddings = {padding(), padding()};
+        arg.output_data_types = {optional_data_type{data_types::f32}, optional_data_type{data_types::f32}};
+        t.add(arg);
+        // a second reader keeps the output reorder from being merged into the producer; the reorder is a no-op view of port 1
+        t.add(activation("other_reader", input_info("arg_max", 1), activation_func::abs));
+        t.add(reorder("carry_out", input_info("arg_max", 1), format::bfyx, data_types::f32));
+        return t;
+    };
+    ExecutionConfig cfg = make_dyn_cfg(true, true);
+    for (bool reads : {false, true}) {
+        network net(eng, build(reads), cfg);
+        const auto& out = net.get_primitive("carry_out");
+        if (!out->get_node().can_be_optimized() && !out->get_node().is_runtime_skippable()) {
+            GTEST_SKIP() << "the output reorder is neither optimized nor runtime-skippable here: the view path is not exercised";
+        }
+        if (reads) {
+            EXPECT_FALSE(net.may_alias("carry_out", "carry_in")) << "the producer reads the input itself";
+        } else {
+            EXPECT_TRUE(net.may_alias("carry_out", "carry_in")) << "the producer runs after the last reader of the input";
+        }
+    }
+}
+
+// One port feeding two Result reorders: binding an external buffer to one of them must not lock the producer onto it for the other Result.
+TEST(unified_inplace_uia3a, DYN_remote_binding_of_one_of_two_results_on_the_same_port_keeps_the_other_correct) {
+    auto& eng = get_test_engine();
+    auto build = [&]() {
+        auto t = make_dyn_topology(false, false);
+        t.add(reorder("R1a", input_info("arg_max", 1), format::bfyx, data_types::f32));
+        t.add(reorder("R1b", input_info("arg_max", 1), format::bfyx, data_types::f32));
+        return t;
+    };
+    network ref_net(eng, build(), make_dyn_cfg(false, false));
+    network net(eng, build(), make_dyn_cfg(true, true));
+    for (int64_t b : {2, 4, 3, 2}) {
+        const auto ref = run_dyn(ref_net, b, 0.2f * static_cast<float>(b));
+        auto ext = eng.allocate_memory({data_types::f32, format::bfyx, {b, 2, 2, 2}});
+        net.set_output_memory("R1a", ext, true);
+        const auto got = run_dyn(net, b, 0.2f * static_cast<float>(b));
+        expect_same(got, ref);
+        EXPECT_NE(net.get_primitive("arg_max")->output_memory_ptr(1)->buffer_ptr(), ext->buffer_ptr())
+            << "batch " << b << ": the shared producer must not be locked onto the buffer of one of its two Results";
+        // the bound buffer is honoured only when the network really wrote into it; either way every Result carries the right data
+        if (out_mem(net, "R1a")->buffer_ptr() == ext->buffer_ptr()) {
+            EXPECT_EQ(to_vec(ext), ref.at("R1a")) << "batch " << b;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------------------------
+// Plugin level (dynamic): Results behind port 0 / port 1 / both of a dynamic TopK, with host tensors, USM host tensors and the default output tensors.
+// ---------------------------------------------------------------------------------------------------------------------------------------------------
+namespace {
+std::shared_ptr<ov::Model> make_dyn_topk_model(bool dynamic, size_t rows, bool values_result, bool indices_result) {
+    auto p = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, dynamic ? ov::PartialShape{-1, 6} : ov::PartialShape{static_cast<int64_t>(rows), 6});
+    auto k = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {2});
+    auto topk = std::make_shared<ov::op::v11::TopK>(p, k, 1, ov::op::TopKMode::MAX, ov::op::TopKSortType::SORT_VALUES, ov::element::i32);
+    ov::ResultVector res;
+    if (values_result) {
+        res.push_back(std::make_shared<ov::op::v0::Result>(topk->output(0)));
+    }
+    if (indices_result) {
+        res.push_back(std::make_shared<ov::op::v0::Result>(topk->output(1)));
+    }
+    return std::make_shared<ov::Model>(res, ov::ParameterVector{p});
+}
+
+ov::Tensor dyn_topk_input(size_t rows, float shift) {
+    ov::Tensor t(ov::element::f32, ov::Shape{rows, 6});
+    for (size_t i = 0; i < rows * 6; ++i) {
+        t.data<float>()[i] = 0.37f * static_cast<float>((i * 11 + 5 * (i / 6)) % 31) + shift;
+    }
+    return t;
+}
+}  // namespace
+
+TEST(unified_inplace_uia3a, PLUGIN_dynamic_topk_results_on_each_port_match_static_reference) {
+    ov::Core core;
+    for (const auto& [vres, ires] : std::vector<std::pair<bool, bool>>{{true, true}, {false, true}, {true, false}}) {
+        auto dyn = core.compile_model(make_dyn_topk_model(true, 0, vres, ires), "GPU");
+        auto req = dyn.create_infer_request();
+        for (size_t rows : {2u, 5u, 3u, 5u, 2u}) {
+            SCOPED_TRACE("rows=" + std::to_string(rows) + " values=" + std::to_string(vres) + " indices=" + std::to_string(ires));
+            auto ref_compiled = core.compile_model(make_dyn_topk_model(false, rows, vres, ires), "GPU");
+            auto ref_req = ref_compiled.create_infer_request();
+            const auto input = dyn_topk_input(rows, 0.1f * static_cast<float>(rows));
+            ref_req.set_input_tensor(input);
+            ref_req.infer();
+            req.set_input_tensor(input);
+            req.infer();
+            for (size_t o = 0; o < dyn.outputs().size(); ++o) {
+                auto got = req.get_output_tensor(o);
+                auto ref = ref_req.get_output_tensor(o);
+                ASSERT_EQ(got.get_shape(), ref.get_shape());
+                ASSERT_EQ(got.get_element_type(), ref.get_element_type());
+                ASSERT_EQ(std::memcmp(got.data(), ref.data(), ref.get_byte_size()), 0) << "output " << o;
+            }
+        }
+    }
+}
+
+// User-provided output tensors on port 1 (and on both ports), host and USM host memory, across shape changes.
+TEST(unified_inplace_uia3a, PLUGIN_dynamic_topk_user_output_tensors_on_port1) {
+    ov::Core core;
+    auto dyn = core.compile_model(make_dyn_topk_model(true, 0, true, true), "GPU");
+    auto context = dyn.get_context();
+    for (bool usm_host : {false, true}) {
+        auto req = dyn.create_infer_request();
+        for (size_t rows : {2u, 4u, 3u}) {
+            SCOPED_TRACE("rows=" + std::to_string(rows) + " usm_host=" + std::to_string(usm_host));
+            auto ref_compiled = core.compile_model(make_dyn_topk_model(false, rows, true, true), "GPU");
+            auto ref_req = ref_compiled.create_infer_request();
+            const auto input = dyn_topk_input(rows, 0.3f * static_cast<float>(rows));
+            ref_req.set_input_tensor(input);
+            ref_req.infer();
+
+            ov::Tensor idx_out = usm_host ? context.create_host_tensor(ov::element::i32, ov::Shape{rows, 2}) : ov::Tensor(ov::element::i32, ov::Shape{rows, 2});
+            req.set_input_tensor(input);
+            req.set_output_tensor(1, idx_out);
+            req.infer();
+            auto ref_idx = ref_req.get_output_tensor(1);
+            ASSERT_EQ(std::memcmp(idx_out.data(), ref_idx.data(), ref_idx.get_byte_size()), 0) << "user tensor of port 1";
+            auto vals = req.get_output_tensor(0);
+            auto ref_vals = ref_req.get_output_tensor(0);
+            ASSERT_EQ(vals.get_shape(), ref_vals.get_shape());
+            ASSERT_EQ(std::memcmp(vals.data(), ref_vals.data(), ref_vals.get_byte_size()), 0) << "port 0 must be untouched by the port 1 binding";
+        }
+    }
+}
+
+// alias_analysis: a Result on port 1 marks the storage class of port 1 as a user output (port 0 is not a Result and stays unmarked).
+#include "alias_analysis.h"
+TEST(unified_inplace_uia3a, ALIAS_storage_class_of_port1_result_is_a_user_output) {
+    auto& eng = get_test_engine();
+    network net(eng, make_topology(false, true), make_cfg(true));
+    const auto* sg = net.get_program()->get_storage_graph();
+    if (sg == nullptr) {
+        GTEST_SKIP() << "no storage graph built for this configuration";
+    }
+    const auto& node = net.get_program()->get_node("arg_max");
+    ASSERT_TRUE(node.is_output_port(1));
+    const auto* c1 = sg->class_of(node, 1);
+    ASSERT_NE(c1, nullptr);
+    EXPECT_NE(c1->domain & dm_user_output, 0u);
+}

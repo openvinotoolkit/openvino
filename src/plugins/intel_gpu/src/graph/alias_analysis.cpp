@@ -1386,7 +1386,8 @@ storage_graph storage_graph::build(const program& p, const mutable_alias_graph& 
             if (is_persistent_type(n)) {
                 cls.domain |= dm_persistent;
             }
-            if (port == 0 && program_helpers::is_or_becomes_output(n)) {
+            // UIA-3a-ii: a Result on port k > 0 marks the class of that port (union with the previous port-0 reading, so only more conservative)
+            if ((port == 0 && program_helpers::is_or_becomes_output(n)) || n.is_output_port(static_cast<size_t>(port))) {
                 cls.domain |= dm_user_output;
             }
 

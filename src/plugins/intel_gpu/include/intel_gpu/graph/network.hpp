@@ -243,6 +243,9 @@ public:
 
     /// @brief Get the registered output memory block for a primitive, or nullptr if none.
     ov::intel_gpu::OutputMemoryBlock* get_output_memory_block(const primitive_id& id) const;
+    // UIA-3a-ii: the block registered for the endpoint that is served by output `port` of `inst` (nullptr if there is none). The block map stays keyed
+    // by endpoint name (plugin contract); the (instance, port) key is resolved through the endpoint slots, so two ports of one node never share a block.
+    ov::intel_gpu::OutputMemoryBlock* get_output_memory_block(const primitive_inst& inst, size_t port) const;
 
     /// @brief Clear all registered output memory blocks (called on infer request destruction
     /// or when switching to a different graph).
@@ -344,6 +347,10 @@ private:
 
     output_chains_map _output_chains;
     output_chains_map _remote_output_chains;
+    // UIA-3a-ii: output port that is followed through each member of a chain (absent = port 0). A producer may be reached through its port k only.
+    using output_chain_ports_map = std::map<primitive_id, std::unordered_map<const primitive_inst*, size_t>>;
+    output_chain_ports_map _output_chain_ports;
+    output_chain_ports_map _remote_output_chain_ports;
 
     std::shared_ptr<ShapePredictor> _shape_predictor;
 
@@ -357,7 +364,10 @@ private:
     std::shared_ptr<primitive_inst> find_primitive(const primitive_id& id) const;
     void add_default_output_chains();
     void calculate_weights_cache_capacity();
-    std::vector<primitive_inst*> build_output_chain(std::shared_ptr<primitive_inst>& p_inst, bool is_remote, size_t port = 0);
+    std::vector<primitive_inst*> build_output_chain(std::shared_ptr<primitive_inst>& p_inst,
+                                                     bool is_remote,
+                                                     size_t port = 0,
+                                                     std::unordered_map<const primitive_inst*, size_t>* chain_ports = nullptr);
     void set_variables_state_info(const std::string& variable_id,
                                   const layout& variable_layout,
                                   ov::element::Type user_specified_type,
