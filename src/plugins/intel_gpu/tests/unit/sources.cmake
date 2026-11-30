@@ -606,7 +606,7 @@ endif()
 set(GPU_UNIT_TESTS_TP_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/module_tests/ze/tp_collectives_test.cpp
 )
-if(ENABLE_TP AND OV_GPU_TESTS_RT STREQUAL "ZE")
+if(ENABLE_MP AND OV_GPU_TESTS_RT STREQUAL "ZE")
     list(APPEND GPU_UNIT_TESTS_SRCS ${GPU_UNIT_TESTS_TP_SRCS})
 endif()
 

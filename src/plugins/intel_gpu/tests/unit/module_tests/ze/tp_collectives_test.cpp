@@ -17,13 +17,13 @@
 // These need two discrete Intel GPUs under one L0 driver; without them the
 // whole suite skips.
 
-#ifdef ENABLE_TP
+#ifdef ENABLE_MP
 
 // First: ze_common.hpp keeps the Level Zero symbol list it needs, which a
 // plain include of openvino/zero_api.hpp before it would drop.
 #include "impls/ocl_v2/tp/tp_allreduce_recorder.hpp"
 #include "impls/ocl_v2/tp/tp_gather_recorder.hpp"
-#include "ze/tp/tp_l0_shared_context.hpp"
+#include "ze/mp/mp_l0_shared_context.hpp"
 
 #include <gtest/gtest.h>
 
@@ -1857,4 +1857,4 @@ TEST_F(TPCollectivesTest, WatchdogReleasesAPeerThatNeverSignals) {
 
 }  // namespace
 
-#endif  // ENABLE_TP
+#endif  // ENABLE_MP

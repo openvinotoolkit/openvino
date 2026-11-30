@@ -6,7 +6,7 @@
 
 // First: ze_common.hpp keeps the Level Zero symbol list it needs, which a
 // plain include of openvino/zero_api.hpp before it would drop.
-#include "ze/tp/rank_communicator.hpp"
+#include "ze/mp/rank_communicator.hpp"
 
 #include <memory>
 

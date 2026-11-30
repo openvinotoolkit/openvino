@@ -575,7 +575,7 @@ void SyncInferRequest::wait() {
         GPU_DEBUG_IF(true)
         sync_total_time = std::chrono::duration_cast<std::chrono::microseconds>(sync_end - sync_start).count();
     }
-#ifdef ENABLE_TP
+#ifdef ENABLE_MP
     m_graph->throw_if_collectives_failed();
 #endif
 

@@ -6,7 +6,7 @@
 #include "intel_gpu/primitives/tp_allreduce.hpp"
 #include "primitive_inst.h"
 
-#ifdef ENABLE_TP
+#ifdef ENABLE_MP
 
 #if OV_GPU_WITH_OCL
     #include "impls/ocl_v2/tp/tp_allreduce.hpp"
@@ -27,4 +27,4 @@ const std::vector<std::shared_ptr<cldnn::ImplementationManager>>& Registry<tp_al
 
 }  // namespace ov::intel_gpu
 
-#endif  // ENABLE_TP
+#endif  // ENABLE_MP
