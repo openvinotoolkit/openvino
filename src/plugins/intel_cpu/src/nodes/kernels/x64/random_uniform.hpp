@@ -38,6 +38,8 @@ struct PhiloxGeneratorCallArgs {
     const void* n_ptr = nullptr;
     const void* min_ptr = nullptr;
     const void* range_ptr = nullptr;
+    // At least 32 bytes, 32-byte aligned, private to the call: AVX2 and SSE4.1 spill the broadcast min here
+    void* scratch_ptr = nullptr;
     uint64_t work_amount = 0LU;
 };
 

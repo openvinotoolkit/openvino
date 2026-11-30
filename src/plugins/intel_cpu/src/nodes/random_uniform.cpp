@@ -17,13 +17,18 @@
 #include <oneapi/dnnl/dnnl_common.hpp>
 #include <random>
 #include <string>
-#include <utility>
 
+#include "cpu_memory.h"
+#include "cpu_shape.h"
 #include "cpu_types.h"
 #include "graph_context.h"
 #include "memory_desc/cpu_memory_desc.h"
 #include "node.h"
-#include "nodes/kernels/philox_uniform_executor.hpp"
+#include "nodes/common/blocked_desc_creator.h"
+#include "nodes/executors/executor.hpp"
+#include "nodes/executors/executor_factory.hpp"
+#include "nodes/executors/memory_arguments.hpp"
+#include "nodes/executors/philox_uniform_config.hpp"
 #include "onednn/iml_type_mapper.h"
 #include "openvino/core/except.hpp"
 #include "openvino/core/node.hpp"
@@ -169,7 +174,11 @@ void RandomUniform::prepareParams() {
     m_output_elements_count = std::accumulate(m_out_shape.begin(), m_out_shape.end(), 1LU, std::multiplies<>());
 
     if (m_algo == PHILOX) {
-        m_philox_executor->update(m_output_elements_count);
+        m_philox_memory[ARG_PHILOX_OUT] = getDstMemoryAtPort(0);
+        m_philox_executor->update(m_philox_memory);
+        if (auto* selected_pd = getSelectedPrimitiveDescriptor()) {
+            selected_pd->setImplementationType(m_philox_executor->implType());
+        }
     } else if (m_algo == MERSENNE_TWISTER) {
         prepareMersenneTwisterParams();
     }
@@ -190,7 +199,8 @@ void RandomUniform::execute([[maybe_unused]] const dnnl::stream& strm) {
     auto* data = getDstDataAtPort(0);
 
     if (m_algo == PHILOX) {
-        m_state = m_philox_executor->execute(data, &m_min_val, &m_range_val, m_state);
+        m_philox_memory[ARG_PHILOX_OUT] = getDstMemoryAtPort(0);
+        m_philox_executor->execute(m_philox_memory);
     } else if (m_algo == MERSENNE_TWISTER) {
         computeMersenneTwister(data, m_output_elements_count);
     } else if (m_algo == STL) {
@@ -375,12 +385,25 @@ void RandomUniform::prepareMersenneTwisterParams() {
 
 void RandomUniform::prepareGeneratorKernel() {
     if (m_algo == PHILOX) {
-        m_philox_executor = std::make_unique<PhiloxUniformExecutor>(
-            PhiloxUniformConfig{.out_prc = m_output_prc, .global_seed = m_global_seed, .op_seed = m_op_seed});
-        if (const auto impl_type = m_philox_executor->getJitImplType(); impl_type != impl_desc_type::undef) {
-            if (auto* selected_pd = getSelectedPrimitiveDescriptor()) {
-                selected_pd->setImplementationType(impl_type);
-            }
+        const auto& creators_map = BlockedDescCreator::getCommonCreators();
+        const auto& creator = creators_map.at(LayoutType::ncsp);
+        const auto edge_desc = creator->createSharedDesc(m_output_prc, Shape(VectorDims{1}));
+        // min and range are updated in place by the node before every execution
+        m_philox_memory[ARG_PHILOX_MIN] = std::make_shared<Memory>(getEngine(), edge_desc, &m_min_val);
+        m_philox_memory[ARG_PHILOX_RANGE] = std::make_shared<Memory>(getEngine(), edge_desc, &m_range_val);
+        m_philox_memory[ARG_PHILOX_OUT] = getDstMemoryAtPort(0);
+
+        MemoryDescArgs descs{{ARG_PHILOX_MIN, edge_desc},
+                             {ARG_PHILOX_RANGE, edge_desc},
+                             {ARG_PHILOX_OUT, creator->createSharedDesc(m_output_prc, getOutputShapeAtPort(0))}};
+        auto execution_context = std::make_shared<ExecutorContext>(context, getImplPriority(), privateWeightCache);
+        m_philox_factory = std::make_shared<ExecutorFactory<PhiloxUniformAttrs>>(
+            PhiloxUniformAttrs{.global_seed = m_global_seed, .op_seed = m_op_seed, .continue_sequence = true},
+            execution_context,
+            descs);
+        m_philox_executor = m_philox_factory->make(m_philox_memory);
+        if (auto* selected_pd = getSelectedPrimitiveDescriptor()) {
+            selected_pd->setImplementationType(m_philox_executor->implType());
         }
         return;
     }

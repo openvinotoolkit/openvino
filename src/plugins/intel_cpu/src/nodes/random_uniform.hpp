@@ -16,7 +16,10 @@
 
 #include "cpu_types.h"
 #include "graph_context.h"
-#include "nodes/kernels/philox_uniform_executor.hpp"
+#include "nodes/executors/executor.hpp"
+#include "nodes/executors/executor_factory.hpp"
+#include "nodes/executors/memory_arguments.hpp"
+#include "nodes/executors/philox_uniform_config.hpp"
 #include "nodes/kernels/x64/jit_kernel_base.hpp"
 #include "openvino/core/node.hpp"
 #include "openvino/core/type/bfloat16.hpp"
@@ -85,7 +88,6 @@ private:
     ov::element::Type m_output_prc;
     uint64_t m_global_seed = 0LU;
     uint64_t m_op_seed = 0LU;
-    std::pair<uint64_t, uint64_t> m_state{0LU, 0LU};
 
     VectorDims m_out_shape;
     uint64_t m_output_elements_count = 1LU;
@@ -114,7 +116,9 @@ private:
 
     ///// PHILOX /////
 
-    std::unique_ptr<PhiloxUniformExecutor> m_philox_executor;
+    ExecutorFactoryPtr<PhiloxUniformAttrs> m_philox_factory;
+    ExecutorPtr m_philox_executor;
+    MemoryArgs m_philox_memory;
 
     /////////////////////////////////////////////////////////////////////////////////
 

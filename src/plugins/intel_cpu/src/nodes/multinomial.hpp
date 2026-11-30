@@ -13,7 +13,10 @@
 #include "cpu_types.h"
 #include "graph_context.h"
 #include "node.h"
-#include "nodes/kernels/philox_uniform_executor.hpp"
+#include "nodes/executors/executor.hpp"
+#include "nodes/executors/executor_factory.hpp"
+#include "nodes/executors/memory_arguments.hpp"
+#include "nodes/executors/philox_uniform_config.hpp"
 #include "openvino/core/node.hpp"
 #include "openvino/core/type/element_type.hpp"
 
@@ -52,7 +55,6 @@ private:
     bool m_log_probs = false;
     uint64_t m_global_seed = 0;
     uint64_t m_op_seed = 0;
-    bool m_random_seed = false;  // both seeds are zero
 
     /// Shape inference
     static constexpr size_t PROBS_PORT = 0LU;
@@ -75,8 +77,11 @@ private:
     size_t m_output_elements_count = 0;
     size_t m_batches_samples_probs_count = 0;
 
-    std::unique_ptr<PhiloxUniformExecutor> m_philox_executor;
-    PhiloxUniformExecutor::State m_philox_state{0LU, 0LU};
+    ExecutorFactoryPtr<PhiloxUniformAttrs> m_philox_factory;
+    ExecutorPtr m_philox_executor;
+    MemoryArgs m_philox_memory;
+    // uniform samples in [0, 1) of the probs precision
+    MemoryPtr m_samples_memory;
 
     template <typename P>
     void execute_probs_type();

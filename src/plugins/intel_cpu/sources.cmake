@@ -169,6 +169,10 @@ set(CPU_PLUGIN_SRCS
     ${CPU_SRC_DIR}/nodes/executors/common/offset_helper.hpp
     ${CPU_SRC_DIR}/nodes/executors/common/paged_selective_ssm_executor.cpp
     ${CPU_SRC_DIR}/nodes/executors/common/paged_selective_ssm_executor.hpp
+    ${CPU_SRC_DIR}/nodes/executors/common/philox_uniform_executor.cpp
+    ${CPU_SRC_DIR}/nodes/executors/common/philox_uniform_executor.hpp
+    ${CPU_SRC_DIR}/nodes/executors/common/philox_uniform_executor_base.cpp
+    ${CPU_SRC_DIR}/nodes/executors/common/philox_uniform_executor_base.hpp
     ${CPU_SRC_DIR}/nodes/executors/common/ref_convert.cpp
     ${CPU_SRC_DIR}/nodes/executors/common/ref_convert.hpp
     ${CPU_SRC_DIR}/nodes/executors/common/ref_opt_transpose.cpp
@@ -236,6 +240,8 @@ set(CPU_PLUGIN_SRCS
     ${CPU_SRC_DIR}/nodes/executors/mvn_list.hpp
     ${CPU_SRC_DIR}/nodes/executors/paged_selective_ssm_config.hpp
     ${CPU_SRC_DIR}/nodes/executors/paged_selective_ssm_implementations.cpp
+    ${CPU_SRC_DIR}/nodes/executors/philox_uniform_config.hpp
+    ${CPU_SRC_DIR}/nodes/executors/philox_uniform_implementations.cpp
     ${CPU_SRC_DIR}/nodes/executors/pooling.cpp
     ${CPU_SRC_DIR}/nodes/executors/pooling.hpp
     ${CPU_SRC_DIR}/nodes/executors/pooling_list.cpp
@@ -326,8 +332,6 @@ set(CPU_PLUGIN_SRCS
     ${CPU_SRC_DIR}/nodes/kernels/linear_attn/recurrent_linear_attn.hpp
     ${CPU_SRC_DIR}/nodes/kernels/paged_causal_conv1d.cpp
     ${CPU_SRC_DIR}/nodes/kernels/paged_causal_conv1d.hpp
-    ${CPU_SRC_DIR}/nodes/kernels/philox_uniform_executor.cpp
-    ${CPU_SRC_DIR}/nodes/kernels/philox_uniform_executor.hpp
     ${CPU_SRC_DIR}/nodes/kernels/scaled_attn/attn_brgemm_common.hpp
     ${CPU_SRC_DIR}/nodes/kernels/scaled_attn/attn_brgemm_tiles.hpp
     ${CPU_SRC_DIR}/nodes/kernels/scaled_attn/attn_pack_kernels.hpp
@@ -824,6 +828,8 @@ set(CPU_PLUGIN_X64_SRCS
     ${CPU_SRC_DIR}/nodes/executors/x64/jit_transpose.hpp
     ${CPU_SRC_DIR}/nodes/executors/x64/matmul_small.cpp
     ${CPU_SRC_DIR}/nodes/executors/x64/matmul_small.hpp
+    ${CPU_SRC_DIR}/nodes/executors/x64/philox_uniform_jit_executor.cpp
+    ${CPU_SRC_DIR}/nodes/executors/x64/philox_uniform_jit_executor.hpp
     ${CPU_SRC_DIR}/nodes/executors/x64/selective_ssm_jit_executor.cpp
     ${CPU_SRC_DIR}/nodes/executors/x64/selective_ssm_jit_executor.hpp
     ${CPU_SRC_DIR}/nodes/executors/x64/subgraph.cpp

@@ -16,6 +16,7 @@
 #include "nodes/executors/gathermatmul_config.hpp"
 #include "nodes/executors/matmul_config.hpp"
 #include "nodes/executors/paged_selective_ssm_config.hpp"
+#include "nodes/executors/philox_uniform_config.hpp"
 #include "nodes/executors/selective_ssm_config.hpp"
 
 namespace ov::intel_cpu {
@@ -61,6 +62,10 @@ const std::vector<ExecutorImplementation<SelectiveSSMAttrs>>& getImplementations
 // PagedSelectiveSSM
 template <>
 const std::vector<ExecutorImplementation<PagedSelectiveSSMAttrs>>& getImplementations();
+
+// PhiloxUniform
+template <>
+const std::vector<ExecutorImplementation<PhiloxUniformAttrs>>& getImplementations();
 
 // MatMul
 template <>

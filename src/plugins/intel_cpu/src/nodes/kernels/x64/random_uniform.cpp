@@ -226,8 +226,7 @@ void PhiloxGenerator<isa>::initVectors() {
         auto v_aux = getVmm();
         mov(r64_aux, ptr[r64_params + GET_PHILOX_OFFSET(min_ptr)]);
         uni_vpbroadcastd(v_aux, ptr[r64_aux]);
-        static uint32_t min_arr[8];
-        mov(r64_min, reinterpret_cast<uintptr_t>(min_arr));
+        mov(r64_min, ptr[r64_params + GET_PHILOX_OFFSET(scratch_ptr)]);
         uni_vmovups(ptr[r64_min], v_aux);
     } else if (m_jcp.out_data_type == element::i32) {
         r64_f64_pow_52 = getReg64();
@@ -241,8 +240,7 @@ void PhiloxGenerator<isa>::initVectors() {
 
         mov(r64_aux, ptr[r64_params + GET_PHILOX_OFFSET(min_ptr)]);
         uni_vpbroadcastd(v_aux, ptr[r64_aux]);
-        static uint32_t min_arr[8];
-        mov(r64_min, reinterpret_cast<uintptr_t>(min_arr));
+        mov(r64_min, ptr[r64_params + GET_PHILOX_OFFSET(scratch_ptr)]);
         uni_vmovups(ptr[r64_min], v_aux);
 
         uni_vcvtdq2pd(v_range, xmm_range);
