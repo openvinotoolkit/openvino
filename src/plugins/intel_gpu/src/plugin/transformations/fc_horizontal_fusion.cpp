@@ -43,12 +43,12 @@ namespace {
 // with madvise() so the address stays reserved and cannot be handed to another constant (the
 // plugin dedups uploads by data pointer).
 //
-// Every AlignedBuffer::get_ptr() calls hint_prefetch(), which here evaluates the Concat again, so
-// reading the Constant after an evict is transparent. Unlike a buffer mapped from a weights file,
-// the evicted pages themselves read back as zeros, so a raw pointer taken before hint_evict() must
-// not be dereferenced after it. Only this buffer is ever evicted: the source constants, which may
-// be user memory, are only read. Without madvise() nothing is evicted, so the sources are dropped
-// after the first evaluation.
+// hint_prefetch() evaluates the Concat again, so the Constant can be read after an evict once its
+// weights are prefetched (Extension::hint_prefetch(), as the compile-time prefetch scheduler does
+// before the upload). Unlike a buffer mapped from a weights file, the evicted pages read back as
+// zeros until then. Only this buffer is ever evicted: the source constants, which may be user
+// memory, are only read. Without madvise() nothing is evicted, so the sources are dropped after
+// the first evaluation.
 class ConcatConstantBuffer : public ov::AlignedBuffer {
 public:
     ConcatConstantBuffer(std::vector<std::shared_ptr<ov::op::v0::Constant>> sources, int64_t axis)
@@ -63,9 +63,9 @@ public:
 #ifdef __linux__
         void* ptr = mmap(nullptr, m_byte_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         OPENVINO_ASSERT(ptr != MAP_FAILED, "Failed to map ", m_byte_size, " bytes");
-        m_aligned_buffer = static_cast<char*>(ptr);
+        m_aligned_buffer = static_cast<std::byte*>(ptr);
 #else
-        m_aligned_buffer = static_cast<char*>(ov::util::aligned_alloc(m_byte_size, 64));
+        m_aligned_buffer = static_cast<std::byte*>(ov::util::aligned_alloc(m_byte_size, 64));
         OPENVINO_ASSERT(m_aligned_buffer, "Failed to allocate ", m_byte_size, " bytes");
 #endif
         try {
@@ -110,23 +110,17 @@ public:
 #endif
     }
 
-    void hint_prefetch() const override {
+    // Refilling is a copy from the source constants, so it is done synchronously. If it fails, the
+    // buffer stays evicted.
+    ov::util::PrefetchToken hint_prefetch() noexcept override {
         if (m_evicted.load()) {
             std::lock_guard<std::mutex> lock(m_mutex);
             if (m_evicted.load()) {
-                OPENVINO_ASSERT(const_cast<ConcatConstantBuffer*>(this)->fill(), "Failed to restore the fused constant");
-                m_evicted = false;
+                try {
+                    m_evicted = !fill();
+                } catch (...) {
+                }
             }
-        }
-    }
-
-    // Extension::hint_prefetch() (used by the compile-time prefetch scheduler) goes through the async
-    // variant. Refilling is a copy from the source constants, so do it synchronously.
-    using ov::AlignedBuffer::hint_prefetch_async;
-    ov::util::PrefetchToken hint_prefetch_async() const noexcept override {
-        try {
-            hint_prefetch();
-        } catch (...) {
         }
         return {};
     }
@@ -167,8 +161,8 @@ private:
     std::vector<std::shared_ptr<ov::op::v0::Constant>> m_sources;
     std::shared_ptr<ov::op::v0::Concat> m_concat;
     bool m_valid = false;
-    mutable std::mutex m_mutex;
-    mutable std::atomic<bool> m_evicted{false};
+    std::mutex m_mutex;
+    std::atomic<bool> m_evicted{false};
 };
 
 // Concatenates plain constants into an evictable buffer, or returns nullptr if the inputs are not

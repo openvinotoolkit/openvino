@@ -759,10 +759,10 @@ TEST_F(TransformationTestsF, FullyConnectedHorizontalFusion_matching_i8_group32)
     model_ref = make_i8_fc_fused_model();
 }
 
-// The fused weight is released after its upload (hint_evict). Reading the Constant afterwards
-// must give the original data back (AlignedBuffer::get_ptr() prefetches, which evaluates the
-// concatenation again), and the source constants must only be read. The checks run on the
-// transformed model after the fixture has compared it with the reference.
+// The fused weight is released after its upload (hint_evict). Reading the Constant after a
+// prefetch must give the original data back (the prefetch evaluates the concatenation again), and
+// the source constants must only be read. The checks run on the transformed model after the
+// fixture has compared it with the reference.
 class FullyConnectedHorizontalFusionEvictTest : public TransformationTestsF {
 protected:
     void TearDown() override {
@@ -781,8 +781,7 @@ protected:
         const auto expected = fused->get_vector<int8_t>();
 
 #ifdef __linux__
-        // Residency is checked with mincore() on a pointer taken before the evict, because any access
-        // through the Constant would prefetch and refill the buffer.
+        // Residency is checked with mincore(), which does not fault the pages in.
         auto* raw = const_cast<void*>(fused->get_data_ptr());
         auto resident = [&] {
             unsigned char vec = 0;
@@ -792,26 +791,29 @@ protected:
         ASSERT_TRUE(resident());
 #endif
 
+        auto prefetch = [&] {
+            auto token = ov::wsh::Extension::hint_prefetch(*fused);
+            if (token.valid()) {
+                token.wait();
+            }
+        };
+
         ov::wsh::Extension::hint_evict(*fused);
 #ifdef __linux__
         EXPECT_FALSE(resident()) << "the fused weight was not released";
 #endif
-        EXPECT_EQ(fused->get_vector<int8_t>(), expected);
-
-        // Same through the explicit prefetch hint.
-        ov::wsh::Extension::hint_evict(*fused);
-        auto token = ov::wsh::Extension::hint_prefetch(*fused);
-        if (token.valid()) {
-            token.wait();
-        }
+        prefetch();
 #ifdef __linux__
         EXPECT_TRUE(resident());
 #endif
         EXPECT_EQ(fused->get_vector<int8_t>(), expected);
 
-        // Evicting twice is harmless.
+        // Prefetching a resident buffer and evicting twice are harmless.
+        prefetch();
+        EXPECT_EQ(fused->get_vector<int8_t>(), expected);
         ov::wsh::Extension::hint_evict(*fused);
         ov::wsh::Extension::hint_evict(*fused);
+        prefetch();
         EXPECT_EQ(fused->get_vector<int8_t>(), expected);
 
         // The source constants were only read.
