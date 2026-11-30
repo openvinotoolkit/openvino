@@ -7,6 +7,7 @@
 #include <mutex>
 #include <atomic>
 #include <unordered_map>
+#include <vector>
 
 #include "intel_gpu/graph/les_context.hpp"
 #include "lookahead_router.hpp"
@@ -53,6 +54,8 @@ public:
     void record_recall(const cldnn::primitive_id& id, const std::vector<uint32_t>& actual);
     void demand_partitioned(const cldnn::primitive_id& id);
     void pause_for_prefill();
+    // Program-owned partial OTD weight allocations can belong to only one active LES context.
+    void claim_otd_weight_buffers(const RoutedWeightViews& weights);
     std::shared_ptr<IExpertWeightProvider> bind(const cldnn::primitive_id& id,
                                                std::shared_ptr<IExpertWeightProvider> provider);
 
@@ -90,6 +93,7 @@ private:
     std::optional<uint32_t> m_last_checked_layer;
     bool m_has_past = false;
     std::unordered_map<size_t, size_t> m_previous_rows;
+    std::vector<const void*> m_claimed_otd_weight_buffers;
     cldnn::network::ptr m_previous_converter;
     cldnn::memory::ptr m_previous_values;
     cldnn::event::ptr m_previous_ready;

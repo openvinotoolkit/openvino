@@ -6,6 +6,11 @@
 
 namespace ov::intel_gpu::ocl::moe {
 
+namespace {
+std::mutex otd_weight_buffer_mutex;
+std::unordered_map<const void*, const LookaheadContext*> otd_weight_buffer_owners;
+}  // namespace
+
 LookaheadContext::LookaheadContext(cldnn::network& network)
     : m_network(network), m_compute_stream(network.get_stream_ptr()) {
     build_once(network);
@@ -23,6 +28,13 @@ LookaheadContext::~LookaheadContext() {
     } catch (const std::exception& exception) {
         GPU_DEBUG_INFO << "Lookahead compute teardown failed: " << exception.what() << std::endl;
     }
+    std::lock_guard<std::mutex> lock(otd_weight_buffer_mutex);
+    for (const auto* handle : m_claimed_otd_weight_buffers) {
+        const auto owner = otd_weight_buffer_owners.find(handle);
+        if (owner != otd_weight_buffer_owners.end() && owner->second == this) {
+            otd_weight_buffer_owners.erase(owner);
+        }
+    }
 }
 
 void LookaheadContext::pause_for_prefill() {
@@ -30,6 +42,34 @@ void LookaheadContext::pause_for_prefill() {
     m_prefetcher->advance(++m_epoch, std::numeric_limits<uint32_t>::max());
     m_prefetcher->drain();
     m_cursor.reset();
+}
+
+void LookaheadContext::claim_otd_weight_buffers(const RoutedWeightViews& weights) {
+    std::lock_guard<std::mutex> lock(otd_weight_buffer_mutex);
+    for (const auto& weight : weights.weight) {
+        if (!weight) {
+            continue;
+        }
+        const auto* handle = weight->get_internal_params().mem;
+        if (!handle) {
+            continue;
+        }
+        const auto owner = otd_weight_buffer_owners.find(handle);
+        OPENVINO_ASSERT(owner == otd_weight_buffer_owners.end() || owner->second == this,
+                        "LES does not support concurrent networks sharing OTD weight buffers");
+    }
+    for (const auto& weight : weights.weight) {
+        if (!weight) {
+            continue;
+        }
+        const auto* handle = weight->get_internal_params().mem;
+        if (!handle) {
+            continue;
+        }
+        if (otd_weight_buffer_owners.emplace(handle, this).second) {
+            m_claimed_otd_weight_buffers.push_back(handle);
+        }
+    }
 }
 
 void LookaheadContext::build_once(cldnn::network& network) {

@@ -3198,11 +3198,12 @@ public:
             _lookahead->recover();
             _lookahead->prefetcher().rethrow_if_failed();
             auto* context = _lookahead.get();
+            auto& instance = reinterpret_cast<typed_primitive_inst<moe_3gemm_fused_compressed>&>(ins);
             if (_les_owner != context) {
+                _lookahead->claim_otd_weight_buffers(get_routed_inputs(instance));
                 _weight_provider = _weight_provider->clone();
                 _les_owner = context;
             }
-            auto& instance = reinterpret_cast<typed_primitive_inst<moe_3gemm_fused_compressed>&>(ins);
             bind_weights_on_first_exec(instance);
             _weight_provider->configure_routed_views(get_routed_inputs(instance), get_slot_views(instance));
             _weight_provider = _lookahead->bind(ins.id(), _weight_provider);

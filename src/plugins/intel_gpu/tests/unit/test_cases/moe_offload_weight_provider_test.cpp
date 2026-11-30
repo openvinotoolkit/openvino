@@ -433,12 +433,23 @@ TEST_F(moe_les_upload, lookahead_registry_shares_without_owning_context) {
     auto context = ov::intel_gpu::ocl::moe::LookaheadRegistry::acquire(owner);
     ASSERT_NE(context, nullptr);
     EXPECT_EQ(context, ov::intel_gpu::ocl::moe::LookaheadRegistry::acquire(owner));
-    EXPECT_EQ(context->get_next_layer(owner.get_primitive("hidden").get()), nullptr);
+    network other_owner(engine, graph, config);
+    auto other_context = ov::intel_gpu::ocl::moe::LookaheadRegistry::acquire(other_owner);
+    ASSERT_NE(other_context, nullptr);
+    ASSERT_NE(context, other_context);
     MOECompressed::Config expert_config{};
     expert_config.num_expert = 2;
     auto provider = std::make_shared<OffloadExpertWeightProvider>(1, expert_config, std::vector<size_t>(9), path);
     moe_weights weights;
     weights.gate_w = buffer(16, data_types::u8, 2);
+    RoutedWeightViews routed_weights;
+    routed_weights.weight[0] = weights.gate_w;
+    context->claim_otd_weight_buffers(routed_weights);
+    EXPECT_NO_THROW(context->claim_otd_weight_buffers(routed_weights));
+    EXPECT_THROW(other_context->claim_otd_weight_buffers(routed_weights), ov::Exception);
+    routed_weights.weight[0] = buffer(16, data_types::u8, 2);
+    EXPECT_NO_THROW(other_context->claim_otd_weight_buffers(routed_weights));
+    EXPECT_EQ(context->get_next_layer(owner.get_primitive("hidden").get()), nullptr);
     provider->bind(weights);
     auto canonical = context->bind("hidden", provider);
     auto cloned = provider->clone();
@@ -454,6 +465,8 @@ TEST_F(moe_les_upload, lookahead_registry_shares_without_owning_context) {
     context.reset();
     EXPECT_TRUE(observer.expired());
     EXPECT_TRUE(provider_lifetime.expired());
+    routed_weights.weight[0] = weights.gate_w;
+    EXPECT_NO_THROW(other_context->claim_otd_weight_buffers(routed_weights));
 }
 
 TEST_F(moe_les_upload, validates_entire_plan_before_first_upload) {
