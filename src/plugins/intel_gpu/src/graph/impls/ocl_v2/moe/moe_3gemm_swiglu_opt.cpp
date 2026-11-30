@@ -2063,9 +2063,7 @@ public:
                     auto pending_memory = upload(pending_mask, 2);
                     auto dependencies = wave == 0 ? events : std::vector<event::ptr>{ret_event};
                     if (!partition->ready_pairs.empty() || (_has_shared_expert && wave == 0)) {
-                        if (!prefetcher.wait_for_uploads_on_shared_queue(partition->ready_events)) {
-                            dynamic_cast<cldnn::ocl::ocl_stream&>(stream).enqueue_external_barrier(partition->ready_events);
-                        }
+                        dynamic_cast<cldnn::ocl::ocl_stream&>(stream).enqueue_external_barrier(partition->ready_events);
                         pass_a = true;
                         {
                             ret_event = enqueue_pairs(dependencies, indices, ready_memory);
@@ -2079,9 +2077,7 @@ public:
                     }
                     if (!partition->inflight_pairs.empty() || !partition->missing_pairs.empty()) {
                         {
-                            if (!prefetcher.wait_for_uploads_on_shared_queue(copy_events)) {
-                                dynamic_cast<cldnn::ocl::ocl_stream&>(stream).enqueue_external_barrier(copy_events);
-                            }
+                            dynamic_cast<cldnn::ocl::ocl_stream&>(stream).enqueue_external_barrier(copy_events);
                         }
                         pass_a = false;
                         {
@@ -2195,9 +2191,7 @@ public:
                     if (pairs.empty()) {
                         return;
                     }
-                    if (!prefetcher.wait_for_uploads_on_shared_queue(uploads)) {
-                        dynamic_cast<cldnn::ocl::ocl_stream&>(stream).enqueue_external_barrier(uploads);
-                    }
+                    dynamic_cast<cldnn::ocl::ocl_stream&>(stream).enqueue_external_barrier(uploads);
                     for (auto pair : pairs) {
                         const auto expert = wave_experts[pair];
                         bind_expert_slot(expert, partition->slots[pair], instance, scratch.moe_fusion_wei_addr);

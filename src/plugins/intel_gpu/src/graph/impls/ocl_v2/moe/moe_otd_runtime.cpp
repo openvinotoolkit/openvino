@@ -21,25 +21,30 @@ namespace ov::intel_gpu::ocl::moe_otd {
 cldnn::stream::ptr create_copy_stream(cldnn::engine& engine, const cldnn::ExecutionConfig& config) {
 #ifdef OV_GPU_WITH_OCL_RT
     auto* native = dynamic_cast<cldnn::ocl::ocl_engine*>(&engine);
-    OPENVINO_ASSERT(native && native->extension_supported("cl_intel_command_queue_families"),
-                    "LES copy engine requires OpenCL command queue families");
-    const auto families = native->get_cl_device().getInfo<CL_DEVICE_QUEUE_FAMILY_PROPERTIES_INTEL>();
-    for (size_t family = 0; family < families.size(); ++family) {
-        if (families[family].count == 0 || std::strncmp(families[family].name, "bcs", 3) != 0) {
-            continue;
-        }
-        const cl_queue_properties properties[] = {
-            CL_QUEUE_FAMILY_INTEL, static_cast<cl_queue_properties>(family),
-            CL_QUEUE_INDEX_INTEL, 0,
-            CL_QUEUE_PROPERTIES, static_cast<cl_queue_properties>(config.get_enable_profiling() ? CL_QUEUE_PROFILING_ENABLE : 0),
-            0};
+    OPENVINO_ASSERT(native, "LES copy streams require an OpenCL engine");
+    auto copy_config = config.clone();
+    copy_config.set_property(ov::intel_gpu::queue_type(cldnn::QueueTypes::in_order));
+    if (native->extension_supported("cl_intel_command_queue_families")) {
         cl_int status = CL_SUCCESS;
-        cl::CommandQueue queue(clCreateCommandQueueWithProperties(native->get_cl_context().get(),
-                                                                 native->get_cl_device().get(), properties, &status));
-        OPENVINO_ASSERT(status == CL_SUCCESS, "LES BCS queue creation failed: ", status);
-        return engine.create_stream(config, queue.get());
+        const auto families = native->get_cl_device().getInfo<CL_DEVICE_QUEUE_FAMILY_PROPERTIES_INTEL>(&status);
+        for (size_t family = 0; status == CL_SUCCESS && family < families.size(); ++family) {
+            if (families[family].count == 0 || std::strncmp(families[family].name, "bcs", 3) != 0) {
+                continue;
+            }
+            const cl_queue_properties properties[] = {
+                CL_QUEUE_FAMILY_INTEL, static_cast<cl_queue_properties>(family),
+                CL_QUEUE_INDEX_INTEL, 0,
+                CL_QUEUE_PROPERTIES, static_cast<cl_queue_properties>(config.get_enable_profiling() ? CL_QUEUE_PROFILING_ENABLE : 0),
+                0};
+            cl_int queue_status = CL_SUCCESS;
+            cl::CommandQueue queue(clCreateCommandQueueWithProperties(native->get_cl_context().get(),
+                                                                     native->get_cl_device().get(), properties, &queue_status));
+            if (queue_status == CL_SUCCESS && queue.get()) {
+                return engine.create_stream(copy_config, queue.get());
+            }
+        }
     }
-    OPENVINO_THROW("LES copy engine requires an exposed BCS queue family");
+    return engine.create_stream(copy_config);
 #else
     OPENVINO_THROW("LES copy streams require the OpenCL runtime");
 #endif
