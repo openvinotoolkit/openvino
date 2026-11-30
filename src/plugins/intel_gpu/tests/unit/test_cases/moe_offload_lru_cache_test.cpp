@@ -75,13 +75,15 @@ TEST(moe_lookahead_lru, preserves_war_event_on_slot_replacement) {
     EXPECT_FALSE(cache.complete_load(first->missing.front()));
 }
 
-TEST(moe_lookahead_lru, pending_waves_reuse_slots_only_after_consumer_is_recorded) {
+TEST(moe_lookahead_lru, pending_waves_reuse_slots_only_after_upload_is_claimed_and_consumer_is_recorded) {
     LRUCache cache(1);
     auto first = cache.partition_3way({1}, make_lookahead_test_event);
     ASSERT_TRUE(first);
     EXPECT_FALSE(cache.partition_3way({2}, make_lookahead_test_event, true));
     auto consumer = make_lookahead_test_event();
     cache.unpin_all(consumer);
+    EXPECT_FALSE(cache.partition_3way({2}, make_lookahead_test_event, true));
+    ASSERT_TRUE(cache.start_load(first->missing.front()));
     EXPECT_FALSE(cache.partition_3way({2}, make_lookahead_test_event));
     auto next = cache.partition_3way({2}, make_lookahead_test_event, true);
     ASSERT_TRUE(next);

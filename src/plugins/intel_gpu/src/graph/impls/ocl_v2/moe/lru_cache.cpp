@@ -246,7 +246,7 @@ std::optional<LRUCache::Partition> LRUCache::partition_3way(const std::vector<ui
                 return !requested.count(static_cast<uint32_t>(node.expert)) &&
                                              ((node.state.status == SlotStatus::READY && !node.state.loading) ||
                                                 (allow_pending_reuse && node.state.status == SlotStatus::PENDING_LOAD &&
-                                                 node.state.demanded && node.state.last_use_event)) &&
+                                                 node.state.demanded && node.state.copying && node.state.last_use_event)) &&
                        std::none_of(victims.begin(), victims.end(), [&](const auto& chosen) { return &*chosen == &node; });
             });
             if (victim == m_list.end()) {

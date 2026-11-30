@@ -1985,7 +1985,7 @@ public:
                         return provider->cache().partition_3way(wave_experts,
                             [&] { return prefetcher.make_ready_event(); }, token_num == 1 && wave > 0);
                     }();
-                    if (!partition && token_num > 1) {
+                    if (!partition) {
                         prefetcher.promote(*provider, wave_experts);
                         _lookahead->demand_partitioned(instance.id());
                         stream.flush();
