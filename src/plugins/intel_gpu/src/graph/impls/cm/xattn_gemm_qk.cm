@@ -23,21 +23,12 @@ namespace KERNEL_NAME {
 #define FUNC CONCAT(BLOCK_SG_M, BLOCK_SG_N)
 
 extern "C" _GENX_MAIN_ void KERNEL_NAME(
-    #ifdef CM_HAS_LSC_UNTYPED_2D
     svmptr_t key_cache ATTR,
     svmptr_t query ATTR,
-    #else
-    SurfaceIndex key_cache [[type("buffer_t")]],
-    SurfaceIndex query [[type("buffer_t")]],
-    #endif
     svmptr_t block_indices ATTR,
     svmptr_t xattn_subseq_meta ATTR,
     svmptr_t kq_max_wg ATTR,
-    #ifdef CM_HAS_LSC_UNTYPED_2D
     svmptr_t kq_exp_partial_sum ATTR,
-    #else
-    SurfaceIndex kq_exp_partial_sum [[type("buffer_t")]],
-    #endif
     uint query_stride, int num_subseqs) {
     const uint BLOCK_WG_M = BLOCK_SG_M * SG_M;
     const uint BLOCK_WG_N = BLOCK_SG_N * SG_N;

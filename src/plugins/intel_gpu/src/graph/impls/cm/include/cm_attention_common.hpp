@@ -151,48 +151,59 @@ CM_INLINE void svm_read_2d(matrix_ref<T, M, N> out, svmptr_t base, uint pitch) {
 }
 
 template <int M, int N>
-CM_INLINE void cm_load_2d(matrix_ref<uint, M, N> out, SurfaceIndex base, uint offset, uint pitch) {
+CM_INLINE void cm_ptr_load_2d(matrix_ref<uint, M, N> out, svmptr_t base, uint pitch, int valid_rows) {
 #pragma unroll
     for (int i = 0; i < out.n_rows(); i++) {
-        out.row(i).format<uint>() = cm_load<uint, N>(base, offset + i * pitch);
+        if (i < valid_rows)
+            out.row(i).format<uint>() = cm_ptr_load<uint, N>(reinterpret_cast<const uint*>(base + static_cast<uint64_t>(i) * pitch), 0);
+        else
+            out.row(i) = 0;
     }
 }
 
 template <int M, int N>
-CM_INLINE void cm_load_2d(matrix_ref<half, M, N> out, SurfaceIndex base, uint offset, uint pitch) {
+CM_INLINE void cm_ptr_load_2d(matrix_ref<half, M, N> out, svmptr_t base, uint pitch, int valid_rows) {
 #pragma unroll
     for (int i = 0; i < out.n_rows(); i++) {
-        out.row(i).format<uint>() = cm_load<uint, N / 2>(base, offset + i * pitch);
+        if (i < valid_rows)
+            out.row(i).format<uint>() = cm_ptr_load<uint, N / 2>(reinterpret_cast<const uint*>(base + static_cast<uint64_t>(i) * pitch), 0);
+        else
+            out.row(i) = 0;
     }
 }
 
 template <int M, int N, int num_elem>
-CM_INLINE void cm_load_2d_with_tail(matrix_ref<uint, M, N> out, SurfaceIndex base, uint offset, uint pitch) {
+CM_INLINE void cm_ptr_load_2d_with_tail(matrix_ref<uint, M, N> out, svmptr_t base, uint pitch, int valid_rows) {
 #pragma unroll
     for (int i = 0; i < out.n_rows(); i++) {
         auto row_data = out.row(i).format<uint>();
         row_data = 0;
-        auto src = cm_load<uint, N>(base, offset + i * pitch);
-        row_data.select<num_elem, 1>(0) = src.select<num_elem, 1>(0);
+        if (i < valid_rows) {
+            auto src = cm_ptr_load<uint, num_elem>(reinterpret_cast<const uint*>(base + static_cast<uint64_t>(i) * pitch), 0);
+            row_data.select<num_elem, 1>(0) = src;
+        }
     }
 }
 
 template <int M, int N, int num_elem>
-CM_INLINE void cm_load_2d_with_tail(matrix_ref<half, M, N> out, SurfaceIndex base, uint offset, uint pitch) {
+CM_INLINE void cm_ptr_load_2d_with_tail(matrix_ref<half, M, N> out, svmptr_t base, uint pitch, int valid_rows) {
 #pragma unroll
     for (int i = 0; i < out.n_rows(); i++) {
         auto row_data = out.row(i).format<uint>();
         row_data = 0;
-        auto src = cm_load<uint, N / 2>(base, offset + i * pitch);
-        row_data.select<num_elem / 2, 1>(0) = src.select<num_elem / 2, 1>(0);
+        if (i < valid_rows) {
+            auto src = cm_ptr_load<uint, num_elem / 2>(reinterpret_cast<const uint*>(base + static_cast<uint64_t>(i) * pitch), 0);
+            row_data.select<num_elem / 2, 1>(0) = src;
+        }
     }
 }
 
 template <int M, int N>
-CM_INLINE void cm_store_2d(matrix_ref<half, M, N> out, SurfaceIndex base, uint offset, uint pitch) {
+CM_INLINE void cm_ptr_store_2d(matrix_ref<half, M, N> out, svmptr_t base, uint pitch, int valid_rows) {
 #pragma unroll
     for (int i = 0; i < out.n_rows(); i++) {
-        cm_store<uint, N / 2>(base, offset + i * pitch, out.row(i).format<uint>());
+        if (i < valid_rows)
+            cm_ptr_store<uint, N / 2>(reinterpret_cast<uint*>(base + static_cast<uint64_t>(i) * pitch), 0, out.row(i).format<uint>());
     }
 }
 

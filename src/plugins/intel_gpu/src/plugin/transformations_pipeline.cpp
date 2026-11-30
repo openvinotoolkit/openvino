@@ -1053,13 +1053,11 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
                         return true;
                     }
 
-#ifdef GPU_DEBUG_CONFIG
                     if (!config.get_use_cm()) {
-                        OPENVINO_WARN("XAttention optimization is disabled because CM is not enabled. "
+                        OPENVINO_WARN("SDPAToVLSDPA optimization is disabled because CM is not enabled. "
                                     "To enable, set environment variable OV_GPU_USE_CM=ON.");
                         return true;
                     }
-#endif
 
                     if (!check_cm_jit_support(engine, config)) {
                         OPENVINO_WARN("SDPAToVLSDPA optimization for QWenVL model unavailable: IGC version incompatible with CM kernel. "
