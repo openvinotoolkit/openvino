@@ -48,9 +48,12 @@ public:
     static std::shared_ptr<ov::npuw::ICompiledModel> import_model(std::istream& stream,
                                                                   const std::shared_ptr<const ov::IPlugin>& plugin,
                                                                   const ov::AnyMap& properties);
+    ICompiledModel(const std::shared_ptr<ov::Model>& model, const std::shared_ptr<const ov::IPlugin>& plugin);
+    // For a model whose tensors the caller allocates in the context of another device
     ICompiledModel(const std::shared_ptr<ov::Model>& model,
                    const std::shared_ptr<const ov::IPlugin>& plugin,
-                   const ov::SoPtr<ov::IRemoteContext>& context = {});
+                   const ov::SoPtr<ov::IRemoteContext>& context)
+        : ov::ICompiledModel(model, plugin, context) {}
 };
 
 // Minimum interface consumed by LLMCompiledModel from its sub-compiled models

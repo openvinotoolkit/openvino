@@ -21,14 +21,12 @@
 #include "llm_compiled_model_utils.hpp"
 #include "logging.hpp"
 #include "npuw_transformations/gpu_dynamic_pa_tokens.hpp"
-#include "openvino/core/validation_util.hpp"
+#include "npuw_transformations/pa_variant_layout.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/gather.hpp"
 #include "openvino/op/paged_attention.hpp"
 #include "openvino/op/parameter.hpp"
-#include "openvino/op/reshape.hpp"
 #include "openvino/op/result.hpp"
-#include "openvino/op/transpose.hpp"
 #include "openvino/op/unsqueeze.hpp"
 #include "openvino/runtime/iplugin.hpp"
 #include "openvino/runtime/make_tensor.hpp"
@@ -131,22 +129,6 @@ bool is_chunkable_pa_model(const std::shared_ptr<ov::Model>& model) {
            lshape[2].is_static();
 }
 
-// The target of a Reshape to `shape`, whose one dynamic dimension is the
-// token count, or none if it has no such single dimension.
-std::shared_ptr<ov::Node> reshape_target(const ov::PartialShape& shape) {
-    if (shape.rank().is_dynamic()) {
-        return nullptr;
-    }
-    std::vector<int64_t> target;
-    for (const auto& dim : shape) {
-        target.push_back(dim.is_static() ? dim.get_length() : -1);
-    }
-    if (std::count(target.begin(), target.end(), -1) != 1) {
-        return nullptr;
-    }
-    return ov::op::v0::Constant::create(ov::element::i64, ov::Shape{target.size()}, target);
-}
-
 // Copies of the ports of a compiled model, which outlive it.
 std::vector<ov::Output<const ov::Node>> copy_ports(const std::vector<ov::Output<const ov::Node>>& ports, bool outputs) {
     std::vector<ov::Output<const ov::Node>> copies;
@@ -171,11 +153,6 @@ std::shared_ptr<ov::Node> sampled_rows_gather(const std::shared_ptr<ov::Model>& 
         return nullptr;
     }
     return readers.begin()->get_node()->shared_from_this();
-}
-
-bool same_value(const ov::op::v0::Constant& a, const ov::op::v0::Constant& b) {
-    return a.get_element_type() == b.get_element_type() && a.get_shape() == b.get_shape() &&
-           std::memcmp(a.get_data_ptr(), b.get_data_ptr(), a.get_byte_size()) == 0;
 }
 
 // GPU workaround. A GPU builds a PA op with its settings (scale, sliding
@@ -322,10 +299,6 @@ SemiStaticModels compile_pa_semi_static_variants(const std::shared_ptr<ov::Model
 
 std::shared_ptr<ov::Model> ov::npuw::PACompiledModel::prepare_variant_model(
     const std::shared_ptr<ov::Model>& base_model) {
-    for (const char* name : {"input_ids", "position_ids"}) {
-        const auto& rank = base_model->input(name).get_partial_shape().rank();
-        OPENVINO_ASSERT(rank.is_static() && rank.get_length() == 1, "PA: '", name, "' is not a 1-D token stream");
-    }
     auto model = base_model->clone();
 
     // The variants share one weights bank, which tells weights apart by the
@@ -335,90 +308,9 @@ std::shared_ptr<ov::Model> ov::npuw::PACompiledModel::prepare_variant_model(
     // way, so they are converted here, once, as the NPUW LLM path does.
     ov::pass::ConvertPrecision(ov::element::bf16, ov::element::f16).run_on_model(model);
 
-    // The inputs that stay token-first, with the shapes they have for it.
-    std::vector<std::pair<ov::Input<ov::Node>, ov::PartialShape>> token_first;
-    std::vector<std::shared_ptr<ov::Node>> pa_ops;
-    for (const auto& node : model->get_ordered_ops()) {
-        if (!ov::is_type<ov::op::PagedAttentionExtension>(node)) {
-            continue;
-        }
-        pa_ops.push_back(node);
-        // Queries, keys and values: [tokens, heads * head_size].
-        for (std::size_t i = 0; i < 3; ++i) {
-            token_first.emplace_back(node->input(i), node->get_input_partial_shape(i));
-        }
-        // The settings a PA op computes from Constants become Constants. A
-        // model with sliding window attention has such a window in some layers
-        // and a Constant in the others, and the PA blocks must be alike to fold.
-        for (std::size_t i = 3; i < node->get_input_size(); ++i) {
-            if (const auto value = ov::util::get_constant_from_source(node->input_value(i))) {
-                node->input(i).replace_source_output(value);
-            }
-        }
-        // The result returns to the layers through a Reshape to
-        // [tokens, 1, heads, head_size], now to [1, tokens, heads, head_size].
-        for (const auto& reader : node->output(0).get_target_inputs()) {
-            auto shape = reader.get_node()->get_output_partial_shape(0);
-            if (!ov::is_type<ov::op::v1::Reshape>(reader.get_node()) || shape.size() != 4 || shape[1] != 1) {
-                return nullptr;
-            }
-            std::swap(shape[0], shape[1]);
-            const auto target = reshape_target(shape);
-            if (!target) {
-                return nullptr;
-            }
-            reader.get_node()->input(1).replace_source_output(target);
-            // The Transpose that follows shares its order with the ones before
-            // the PA op, which are in another block of a variant. It takes its own.
-            for (const auto& transpose : reader.get_node()->output(0).get_target_inputs()) {
-                if (ov::is_type<ov::op::v1::Transpose>(transpose.get_node())) {
-                    const auto order = transpose.get_node()->input_value(1).get_node_shared_ptr();
-                    transpose.get_node()->input(1).replace_source_output(
-                        order->clone_with_new_inputs(order->input_values()));
-                }
-            }
-        }
-    }
-    // The Gather of the sampled rows: [tokens, 1, hidden].
-    const auto gather = sampled_rows_gather(model);
-    if (!gather) {
+    if (!ov::npuw::PAVariantLayout().run_on_model(model)) {
         return nullptr;
     }
-    token_first.emplace_back(gather->input(0), gather->get_input_partial_shape(0));
-
-    // Settings alike in every layer become one Constant, which the folded PA
-    // block keeps in its body.
-    for (std::size_t i = 3; !pa_ops.empty() && i < pa_ops.front()->get_input_size(); ++i) {
-        const auto first = ov::as_type_ptr<ov::op::v0::Constant>(pa_ops.front()->get_input_node_shared_ptr(i));
-        const auto alike = [&](const std::shared_ptr<ov::Node>& op) {
-            const auto setting = ov::as_type_ptr<ov::op::v0::Constant>(op->get_input_node_shared_ptr(i));
-            return setting && same_value(*setting, *first);
-        };
-        if (!first || !std::all_of(pa_ops.begin(), pa_ops.end(), alike)) {
-            continue;
-        }
-        for (const auto& op : pa_ops) {
-            op->input(i).replace_source_output(first);
-        }
-    }
-
-    for (const char* name : {"input_ids", "position_ids"}) {
-        const auto param = ov::as_type_ptr<ov::op::v0::Parameter>(model->input(name).get_node_shared_ptr());
-        param->set_partial_shape(ov::PartialShape{1, -1});
-        for (const auto& unsqueeze : param->output(0).get_target_inputs()) {
-            for (const auto& reader : unsqueeze.get_node()->output(0).get_target_inputs()) {
-                reader.replace_source_output(param->output(0));
-            }
-        }
-    }
-    for (const auto& [input, shape] : token_first) {
-        const auto target = reshape_target(shape);
-        if (!target) {
-            return nullptr;
-        }
-        input.replace_source_output(std::make_shared<ov::op::v1::Reshape>(input.get_source_output(), target, false));
-    }
-    model->validate_nodes_and_infer_types();
     return model;
 }
 
@@ -755,22 +647,20 @@ void ov::npuw::PAInferRequest::run_chunk(ChunkRequest& chunk,
         return ov::npuw::util::view(inner(name), 0, static_cast<std::size_t>(start), static_cast<std::size_t>(n));
     };
 
-    // A variant takes its tokens as [1, tokens], the dynamic model as [tokens].
+    // A variant takes its tokens as [1, tokens].
     const auto tokens = [&](const char* name) {
         const auto view = slice(name, global_start, n_chunk_tokens);
-        if (chunk.inputs.at(name).get_partial_shape().size() == 1) {
-            return view;
-        }
         const ov::Shape shape = {1, static_cast<std::size_t>(n_chunk_tokens)};
         return ov::get_tensor_impl(ov::Tensor(view->get_element_type(), shape, view->data()));
     };
     set("input_ids", tokens("input_ids"));
     set("position_ids", tokens("position_ids"));
 
-    // The subsequences the chunk's tokens belong to, each past its tokens
-    // before the chunk, with the blocks its context fills by the chunk's end,
-    // as the pipeline gives them for a dispatch. A GPU sizes a prefill by the
-    // length of the block table.
+    // The chunk is a dispatch of its own, as the pipeline would give it. Its
+    // tokens may be a part of one subsequence (a prefill) or several whole
+    // ones (a decode batch): each comes past its tokens before the chunk,
+    // with the blocks its context fills by the chunk's end. A PA op sizes its
+    // work by the block table, so the rest of the table stays out.
     const auto& sub = d.subsequence_begins;
     const auto first = static_cast<int32_t>(global_start);
     const auto last = static_cast<int32_t>(global_start + n_chunk_tokens);

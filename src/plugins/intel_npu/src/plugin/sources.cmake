@@ -140,6 +140,8 @@ set(NPUW_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/npuw_transformations/detect_causal_mask.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/npuw_transformations/gpu_dynamic_pa_tokens.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/npuw_transformations/gpu_dynamic_pa_tokens.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/npuw/npuw_transformations/pa_variant_layout.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/npuw/npuw_transformations/pa_variant_layout.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/npuw_transformations/drop_zp_subtract.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/npuw_transformations/drop_zp_subtract.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/npuw/npuw_transformations/fold_scalar_dq.cpp

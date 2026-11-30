@@ -32,20 +32,9 @@ public:
                     const std::shared_ptr<const ov::IPlugin>& plugin,
                     const ov::AnyMap& properties);
 
-    // The model the variants are reshaped from, made once, or none for a
-    // model whose PA ops or sampled rows are not read as below.
-    //
-    // The CB pipeline's model takes its tokens in the batch position:
-    // SDPAToPagedAttention unsqueezes input_ids and position_ids to
-    // [tokens, 1]. The variants take them as [1, tokens] instead, so their
-    // layers have the layout of the NPUW LLM models, [1, tokens, hidden],
-    // which the NPU compiler and the NPUW patterns are written for. What reads
-    // the tokens first, the PA ops and the pick of the sampled rows, keeps its
-    // shapes through a Reshape. A model whose layers then do not keep the
-    // token count gets no variants.
-    //
-    // Besides, bf16 weights become f16 and the PA settings computed from
-    // Constants become Constants, one for all layers where they are alike.
+    // The model the variants are reshaped from, made once: a clone in the
+    // layout of PAVariantLayout, its bf16 weights converted to f16. None for a
+    // model the pass does not take.
     static std::shared_ptr<ov::Model> prepare_variant_model(const std::shared_ptr<ov::Model>& base_model);
 
     // The part of the model behind the pick of the sampled rows, the LM head,
