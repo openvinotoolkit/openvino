@@ -5,6 +5,8 @@
 #include "fc_horizontal_fusion.hpp"
 
 #include <atomic>
+#include <cstdlib>
+#include <iostream>
 #include <mutex>
 #include <string_view>
 
@@ -46,9 +48,10 @@ namespace {
 // hint_prefetch() evaluates the Concat again, so the Constant can be read after an evict once its
 // weights are prefetched (Extension::hint_prefetch(), as the compile-time prefetch scheduler does
 // before the upload). Unlike a buffer mapped from a weights file, the evicted pages read back as
-// zeros until then. Only this buffer is ever evicted: the source constants, which may be user
-// memory, are only read. Without madvise() nothing is evicted, so the sources are dropped after
-// the first evaluation.
+// zeros until then, and a refill that fails aborts the process rather than leave them for a
+// reader. Only this buffer is ever evicted: the source constants, which may be user memory, are
+// only read. Without madvise() nothing is evicted, so the sources are dropped after the first
+// evaluation.
 class ConcatConstantBuffer : public ov::AlignedBuffer {
 public:
     ConcatConstantBuffer(std::vector<std::shared_ptr<ov::op::v0::Constant>> sources, int64_t axis)
@@ -59,6 +62,9 @@ public:
             params.push_back(std::make_shared<ov::op::v0::Parameter>(source->get_element_type(), source->get_shape()));
         }
         m_concat = std::make_shared<ov::op::v0::Concat>(params, axis);
+        for (const auto& source : m_sources) {
+            m_inputs.push_back(source->get_tensor_view());
+        }
         m_byte_size = ov::util::get_memory_size(m_concat->get_output_element_type(0), ov::shape_size(m_concat->get_output_shape(0)));
 #ifdef __linux__
         void* ptr = mmap(nullptr, m_byte_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -69,12 +75,14 @@ public:
         OPENVINO_ASSERT(m_aligned_buffer, "Failed to allocate ", m_byte_size, " bytes");
 #endif
         try {
+            m_outputs.emplace_back(m_concat->get_output_element_type(0), get_shape(), m_aligned_buffer);
             m_valid = fill();
         } catch (...) {
             unmap();  // the destructor does not run for a partly constructed object
             throw;
         }
 #ifndef __linux__
+        m_inputs.clear();
         m_sources.clear();
 #endif
     }
@@ -110,16 +118,24 @@ public:
 #endif
     }
 
-    // Refilling is a copy from the source constants, so it is done synchronously. If it fails, the
-    // buffer stays evicted.
+    // Refilling is a copy from the source constants, so it is done synchronously. The constructor
+    // has evaluated the same Concat on the same tensors, so a refill fails only if Concat::evaluate
+    // runs out of memory. The weights are then lost, and nothing checks the returned token before
+    // reading them, so the process is stopped instead of carrying on with zeroed weights.
     ov::util::PrefetchToken hint_prefetch() noexcept override {
         if (m_evicted.load()) {
             std::lock_guard<std::mutex> lock(m_mutex);
             if (m_evicted.load()) {
+                bool restored = false;
                 try {
-                    m_evicted = !fill();
+                    restored = fill();
                 } catch (...) {
                 }
+                if (!restored) {
+                    std::cerr << "FullyConnectedHorizontalFusion: failed to restore an evicted fused weight\n";
+                    std::abort();
+                }
+                m_evicted = false;
             }
         }
         return {};
@@ -150,16 +166,13 @@ private:
     }
 
     bool fill() {
-        ov::TensorVector inputs;
-        for (const auto& source : m_sources) {
-            inputs.push_back(source->get_tensor_view());
-        }
-        ov::TensorVector outputs{ov::Tensor(m_concat->get_output_element_type(0), get_shape(), m_aligned_buffer)};
-        return m_concat->evaluate(outputs, inputs);
+        return m_concat->evaluate(m_outputs, m_inputs);
     }
 
     std::vector<std::shared_ptr<ov::op::v0::Constant>> m_sources;
     std::shared_ptr<ov::op::v0::Concat> m_concat;
+    ov::TensorVector m_inputs;   // views of the source constants
+    ov::TensorVector m_outputs;  // view of this buffer
     bool m_valid = false;
     std::mutex m_mutex;
     std::atomic<bool> m_evicted{false};
