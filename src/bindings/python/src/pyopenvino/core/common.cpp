@@ -249,6 +249,19 @@ bool is_contiguous(const py::array& array) {
     return C_CONTIGUOUS == (array.flags() & C_CONTIGUOUS);
 }
 
+// Returns true if the array's byte order differs from host endianness.
+bool is_non_native_endian(const py::array& array) {
+    const char bo = array.dtype().byteorder();
+    if (bo == '|' || bo == '=') {
+        return false;
+    }
+    static const bool little_endian = []() {
+        const int probe = 1;
+        return *reinterpret_cast<const char*>(&probe) == 1;
+    }();
+    return (bo == '>' && little_endian) || (bo == '<' && !little_endian);
+}
+
 std::vector<size_t> get_shape(const py::array& array) {
     return std::vector<size_t>(array.shape(), array.shape() + array.ndim());
 }
@@ -295,8 +308,11 @@ py::array as_contiguous(py::array& array, ov::element::Type type) {
         return array.cast<py::array_t<uint8_t, py::array::c_style | py::array::forcecast>>();
     // need to create a view on array to cast it correctly
     case ov::element::f16:
-    case ov::element::bf16:
-        return array.view("int16").cast<py::array_t<int16_t, py::array::c_style | py::array::forcecast>>();
+    case ov::element::bf16: {
+        const char* view_dtype =
+            is_non_native_endian(array) ? (array.dtype().byteorder() == '>' ? ">i2" : "<i2") : "int16";
+        return array.view(view_dtype).cast<py::array_t<int16_t, py::array::c_style | py::array::forcecast>>();
+    }
     // fixed-width strings keep their numpy dtype
     case ov::element::string: {
         py::array result = py::array::ensure(array, py::array::c_style);
@@ -451,6 +467,10 @@ std::shared_ptr<ov::SharedBuffer<py::array>> get_shared_memory(py::array& array)
     // If memory is going to be shared it needs to be contiguous before passing to the constructor.
     // If ndim is equal to 0, creates scalar Constant.
     // If size is equal to 0, creates empty Constant.
+    if (array_helpers::is_non_native_endian(array)) {
+        OPENVINO_THROW(
+            "SHARED MEMORY MODE FOR THIS CONSTANT IS NOT APPLICABLE! Passed numpy array must have native byte order.");
+    }
     if (array_helpers::is_contiguous(array)) {
         auto buffer = new ov::SharedBuffer<py::array>(
             static_cast<char*>((array.ndim() == 0 || array.size() == 0) ? array.mutable_data() : array.mutable_data(0)),
@@ -476,8 +496,8 @@ ov::op::v0::Constant create_copied(py::array& array) {
     if (array.size() == 0) {
         return ov::op::v0::Constant(type, array_helpers::get_shape(array));
     }
-    // Convert to contiguous array if not already in C-style.
-    if (!array_helpers::is_contiguous(array)) {
+    // Convert to C-contiguous native-endian array before copying raw bytes.
+    if (!array_helpers::is_contiguous(array) || array_helpers::is_non_native_endian(array)) {
         array = array_helpers::as_contiguous(array, type);
     }
     // Special case with string data type of kind "S"(bytes_) or "U"(str_).
@@ -525,8 +545,8 @@ ov::Tensor create_copied(py::array& array) {
     if (array.size() == 0) {
         return tensor;
     }
-    // Convert to contiguous array if not already in C-style.
-    if (!array_helpers::is_contiguous(array)) {
+    // Convert to C-contiguous native-endian array before copying raw bytes.
+    if (!array_helpers::is_contiguous(array) || array_helpers::is_non_native_endian(array)) {
         array = array_helpers::as_contiguous(array, type_helpers::get_ov_type(array));
     }
     // Special case with string data type of kind "S"(bytes_) or "U"(str_).
@@ -547,6 +567,10 @@ ov::Tensor create_shared(py::array& array) {
     if (type_helpers::get_ov_type(array) == ov::element::string) {
         OPENVINO_THROW("SHARED MEMORY MODE FOR THIS TENSOR IS NOT APPLICABLE! String types can be only copied.");
     }
+    if (array_helpers::is_non_native_endian(array)) {
+        OPENVINO_THROW(
+            "SHARED MEMORY MODE FOR THIS TENSOR IS NOT APPLICABLE! Passed numpy array must have native byte order.");
+    }
     // Check if passed array has C-style contiguous memory layout.
     // If memory is going to be shared it needs to be contiguous before passing to the constructor.
     if (array_helpers::is_contiguous(array)) {
@@ -564,6 +588,10 @@ ov::Tensor tensor_from_pointer(py::array& array, const ov::Shape& shape, const o
     if (type_helpers::get_ov_type(array) == ov::element::string) {
         OPENVINO_THROW("SHARED MEMORY MODE FOR THIS TENSOR IS NOT APPLICABLE! String types can be only copied.");
     }
+    if (array_helpers::is_non_native_endian(array)) {
+        OPENVINO_THROW(
+            "SHARED MEMORY MODE FOR THIS TENSOR IS NOT APPLICABLE! Passed numpy array must have native byte order.");
+    }
     auto element_type = (type == ov::element::dynamic) ? Common::type_helpers::get_ov_type(array) : type;
 
     if (array_helpers::is_contiguous(array)) {
@@ -575,6 +603,10 @@ ov::Tensor tensor_from_pointer(py::array& array, const ov::Shape& shape, const o
 ov::Tensor tensor_from_pointer(py::array& array, const ov::Output<const ov::Node>& port) {
     if (type_helpers::get_ov_type(array) == ov::element::string) {
         OPENVINO_THROW("SHARED MEMORY MODE FOR THIS TENSOR IS NOT APPLICABLE! String types can be only copied.");
+    }
+    if (array_helpers::is_non_native_endian(array)) {
+        OPENVINO_THROW(
+            "SHARED MEMORY MODE FOR THIS TENSOR IS NOT APPLICABLE! Passed numpy array must have native byte order.");
     }
 
     auto array_type = type_helpers::get_ov_type(array);
