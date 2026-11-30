@@ -196,6 +196,7 @@ private:
         ov::op::util::visit_path_forward(root, m_visited, collect_nodes_to_scale, make_skip_predicate(true));
     }
 };
+}  // namespace
 
 // Strips FakeQuantize operations with specified levels by replacing them with Clamp operations.
 // FakeQuantize which can't be removed without losing a model output name is replaced with Identity.
@@ -209,7 +210,6 @@ private:
     const std::set<size_t> levels_to_strip;
     const bool need_weights_adjustment;
 };
-}  // namespace
 
 FQStrippingTransformation::FQStrippingTransformation(const std::set<size_t>& levels_to_strip,
                                                      bool need_weights_adjustment)
