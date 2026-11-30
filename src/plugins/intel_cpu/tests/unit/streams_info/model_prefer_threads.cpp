@@ -568,6 +568,57 @@ TEST_F(ModelPreferThreadsIntegrationTest, direct_x86_throughput_isa_threshold_bo
     EXPECT_EQ(unknown_amx_config.modelPreferThreadsThroughput, 1);
 }
 
+TEST_F(ModelPreferThreadsIntegrationTest, direct_x86_throughput_amx_refinements) {
+    const std::vector<std::vector<int>> proc_type_table = {{16, 16, 0, 0, 0, 0, 0}};
+    const float avx512_threshold = ov::MemBandwidthPressure::LIMITED / 1.0f;
+    const float amx_threshold = ov::MemBandwidthPressure::LIMITED / 4.0f;
+    const auto configure = [&](const ov::MemBandwidthPressure& tolerance, float mem_threshold, bool refinements = true) {
+        Config config;
+        configure_x86_throughput_threads(config, proc_type_table, tolerance, mem_threshold, refinements);
+        return config.modelPreferThreadsThroughput;
+    };
+    const auto unknown = [](float compute_convs, float adds) {
+        return MemBandwidthPressureBuilder{}
+            .max_mem_tolerance(ov::MemBandwidthPressure::UNKNOWN)
+            .ratio_compute_convs(compute_convs)
+            .ratio_mem_limited_adds(adds)
+            .build();
+    };
+    const auto known = [](float convs, float adds) {
+        return MemBandwidthPressureBuilder{}
+            .max_mem_tolerance(1.0f)
+            .ratio_mem_limited_convs(convs)
+            .ratio_mem_limited_adds(adds)
+            .build();
+    };
+
+    // UNKNOWN tolerance without conv statistics (RNN-like) prefers 1-thread streams on Granite Rapids only.
+    EXPECT_EQ(configure(unknown(0.0f, 0.0f), amx_threshold), 1);
+    EXPECT_EQ(configure(unknown(0.0f, 0.0f), amx_threshold, false), 0);
+    EXPECT_EQ(configure(unknown(0.0f, 0.0f), avx512_threshold, false), 0);
+
+    // Memory-limited adds above 0.4 fall back to the default width, including UNKNOWN compute-limited models.
+    EXPECT_EQ(configure(known(0.0f, 0.4f), amx_threshold), 1);
+    EXPECT_EQ(configure(known(0.0f, 0.41f), amx_threshold), 0);
+    EXPECT_EQ(configure(unknown(ov::MemBandwidthPressure::ALL, 0.5f), amx_threshold), 0);
+    EXPECT_EQ(configure(unknown(ov::MemBandwidthPressure::ALL, 0.4f), amx_threshold), 1);
+
+    // Memory-limited convs above 0.09 fall back to the default width, but never for UNKNOWN tolerance.
+    EXPECT_EQ(configure(known(0.09f, 0.0f), amx_threshold), 1);
+    EXPECT_EQ(configure(known(0.1f, 0.0f), amx_threshold), 0);
+    const auto unknown_with_convs = MemBandwidthPressureBuilder{}
+                                        .max_mem_tolerance(ov::MemBandwidthPressure::UNKNOWN)
+                                        .ratio_compute_convs(ov::MemBandwidthPressure::ALL)
+                                        .ratio_mem_limited_convs(0.5f)
+                                        .build();
+    EXPECT_EQ(configure(unknown_with_convs, amx_threshold), 1);
+
+    // Without the Granite Rapids flag the baseline behavior is kept, even with the AMX threshold.
+    EXPECT_EQ(configure(known(0.5f, 0.5f), avx512_threshold, false), 1);
+    EXPECT_EQ(configure(known(0.5f, 0.5f), amx_threshold, false), 1);
+    EXPECT_EQ(configure(known(0.5f, 0.0f), amx_threshold, false), 1);
+}
+
 TEST_F(ModelPreferThreadsIntegrationTest, direct_x86_hybrid_lp_auto_case) {
     Config config;
     std::vector<std::vector<int>> proc_type_table = {{12, 4, 0, 8, 0, 0, 0}};

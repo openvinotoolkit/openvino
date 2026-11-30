@@ -175,6 +175,7 @@ void configure_x86_non_hybrid_threads(Config& config, const std::vector<std::vec
 void configure_x86_throughput_threads(Config& config,
                                       const std::vector<std::vector<int>>& proc_type_table,
                                       const ov::MemBandwidthPressure& tolerance,
-                                      float memThresholdAssumeLimitedForISA);
+                                      float memThresholdAssumeLimitedForISA,
+                                      bool granite_rapids_refinements = false);
 #endif
 }  // namespace ov::intel_cpu

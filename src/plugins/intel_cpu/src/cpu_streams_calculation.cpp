@@ -77,6 +77,10 @@ namespace ThreadPreferenceConstants {
 [[maybe_unused]] constexpr float CONV_MEM_LIMITED_RATIO_AUTO_RESIDUAL_VISION = 0.3F;
 [[maybe_unused]] constexpr float ADD_RATIO_AUTO_RESIDUAL_VISION = 0.4F;
 
+// Granite Rapids (AMX-FP16) throughput refinements: above these ratios 1-thread streams contend for memory bandwidth.
+[[maybe_unused]] constexpr float AMX_MEM_LIMITED_ADDS_RATIO_CAP = 0.4F;
+[[maybe_unused]] constexpr float AMX_MEM_LIMITED_CONVS_RATIO_CAP = 0.09F;
+
 [[maybe_unused]] constexpr float GEMM_RATIO_HIGH = 0.14F;
 [[maybe_unused]] constexpr float GEMM_RATIO_LOW = 0.05F;
 [[maybe_unused]] constexpr float GEMM_RATIO_MINIMAL = 0.01F;
@@ -1277,17 +1281,27 @@ void configure_x86_non_hybrid_threads(Config& config, const std::vector<std::vec
 void configure_x86_throughput_threads(Config& config,
                                       const std::vector<std::vector<int>>& proc_type_table,
                                       const ov::MemBandwidthPressure& tolerance,
-                                      float memThresholdAssumeLimitedForISA) {
+                                      float memThresholdAssumeLimitedForISA,
+                                      bool granite_rapids_refinements) {
+    using namespace ThreadPreferenceConstants;
     config.modelPreferThreadsThroughput = 0;
 
-    if (tolerance.max_mem_tolerance == ov::MemBandwidthPressure::UNKNOWN) {
-        if (is_network_compute_limited(tolerance)) {
+    const bool unknown_tolerance = tolerance.max_mem_tolerance == ov::MemBandwidthPressure::UNKNOWN;
+
+    if (unknown_tolerance) {
+        if (is_network_compute_limited(tolerance) || granite_rapids_refinements) {
             config.modelPreferThreadsThroughput = 1;
         }
     } else if (is_below_isa_threshold(tolerance.max_mem_tolerance, memThresholdAssumeLimitedForISA)) {
         config.modelPreferThreadsThroughput = 1;
     } else if (is_below_general_threshold(tolerance.max_mem_tolerance)) {
         config.modelPreferThreadsThroughput = 2;
+    }
+
+    if (granite_rapids_refinements && config.modelPreferThreadsThroughput == 1 &&
+        (tolerance.ratio_mem_limited_adds > AMX_MEM_LIMITED_ADDS_RATIO_CAP ||
+         (!unknown_tolerance && tolerance.ratio_mem_limited_convs > AMX_MEM_LIMITED_CONVS_RATIO_CAP))) {
+        config.modelPreferThreadsThroughput = 0;
     }
 
     // Adjust for hyperthreading on non-hybrid systems
@@ -1319,9 +1333,12 @@ int get_model_prefer_threads(const int num_streams,
         (void)isaSpecificThreshold;
 #else
 
+        bool granite_rapids_refinements = false;
         if (isaSpecificThreshold == -1) {
 #    if defined(OPENVINO_ARCH_X86) || defined(OPENVINO_ARCH_X86_64)
-            isaSpecificThreshold = get_isa_threshold_multiplier(dnnl::get_effective_cpu_isa());
+            const auto effective_isa = dnnl::get_effective_cpu_isa();
+            isaSpecificThreshold = get_isa_threshold_multiplier(effective_isa);
+            granite_rapids_refinements = effective_isa == dnnl::cpu_isa::avx512_core_amx_fp16;
 #    else
             isaSpecificThreshold = 1.0F;
 #    endif
@@ -1370,7 +1387,8 @@ int get_model_prefer_threads(const int num_streams,
         configure_x86_throughput_threads(config,
                                          proc_type_table,
                                          networkToleranceForLowCache,
-                                         memThresholdAssumeLimitedForISA);
+                                         memThresholdAssumeLimitedForISA,
+                                         granite_rapids_refinements);
 #    endif
 #endif
     }
