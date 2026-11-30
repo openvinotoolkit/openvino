@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -237,7 +238,7 @@ namespace {
 constexpr size_t kTopK = 2;
 
 enum class Selection { Recent, Oldest, Empty };
-enum class Tail { None, HeadMerge, Identity };
+enum class Tail { None, HeadMerge, HeadMergeSpecialZero, Identity };
 
 // the blocks of a query at the logical position p, p = -1 for a padding query
 std::vector<int64_t> select_blocks(Selection rule, int64_t p) {
@@ -318,6 +319,39 @@ std::vector<float> dense_reference(size_t pad, const std::vector<Selection>& rul
     return out;
 }
 
+using AddParam =
+    std::function<std::shared_ptr<ov::op::v0::Parameter>(ov::element::Type, const ov::Shape&, const std::string&)>;
+
+// QSAPrepare gives the pass the block size and the states, its keys are not used by the models below
+std::shared_ptr<ov::op::v17::QSAPrepare> add_qsa_prepare(const AddParam& param) {
+    auto raw = param(ov::element::f32, {1, kSeq, kHeadDim}, "qsa/raw");
+    auto past_blocks = param(ov::element::f32, {1, kPastCapacity, kHeadDim}, past_state_name("block_index_key"));
+    auto past_inc_raw = param(ov::element::f32, {1, kBlock - 1, kHeadDim}, past_state_name("incomplete_index_key"));
+    auto k_norm = param(ov::element::f32, {kHeadDim}, "qsa/k_norm");
+    const auto empty = std::make_shared<ov::op::v0::Constant>(ov::element::f32, ov::Shape{0});
+    auto key_length =
+        std::make_shared<ov::op::v0::Constant>(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{kSeq});
+    return std::make_shared<ov::op::v17::QSAPrepare>(raw->output(0),
+                                                     past_blocks->output(0),
+                                                     key_length->output(0),
+                                                     empty->output(0),
+                                                     empty->output(0),
+                                                     k_norm->output(0),
+                                                     past_inc_raw->output(0),
+                                                     empty->output(0),
+                                                     static_cast<int64_t>(kBlock),
+                                                     1e-6f);
+}
+
+ov::ResultVector qsa_state_results(const std::shared_ptr<ov::op::v17::QSAPrepare>& prepare) {
+    const auto state = [&](const ov::Output<ov::Node>& output, const std::string& name) {
+        auto result = std::make_shared<ov::op::v0::Result>(output);
+        result->get_output_tensor(0).set_names({name});
+        return result;
+    };
+    return {state(prepare->output(0), present_state_name("block_index_key")),
+            state(prepare->output(1), present_state_name("incomplete_index_key"))};
+}
 std::shared_ptr<ov::Model> build_explicit_model(size_t selection_heads, Tail tail) {
     ov::ParameterVector params;
     const auto param = [&](ov::element::Type type, const ov::Shape& shape, const std::string& name) {
@@ -328,24 +362,7 @@ std::shared_ptr<ov::Model> build_explicit_model(size_t selection_heads, Tail tai
         return p;
     };
     param(ov::element::f32, {1, kSeq}, "attention_mask");
-    // QSAPrepare gives the pass the block size and the states, its keys are not used by the explicit selection
-    auto raw = param(ov::element::f32, {1, kSeq, kHeadDim}, "qsa/raw");
-    auto past_blocks = param(ov::element::f32, {1, kPastCapacity, kHeadDim}, past_state_name("block_index_key"));
-    auto past_inc_raw = param(ov::element::f32, {1, kBlock - 1, kHeadDim}, past_state_name("incomplete_index_key"));
-    auto k_norm = param(ov::element::f32, {kHeadDim}, "qsa/k_norm");
-    const auto empty = std::make_shared<ov::op::v0::Constant>(ov::element::f32, ov::Shape{0});
-    auto key_length =
-        std::make_shared<ov::op::v0::Constant>(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{kSeq});
-    auto prepare = std::make_shared<ov::op::v17::QSAPrepare>(raw->output(0),
-                                                             past_blocks->output(0),
-                                                             key_length->output(0),
-                                                             empty->output(0),
-                                                             empty->output(0),
-                                                             k_norm->output(0),
-                                                             past_inc_raw->output(0),
-                                                             empty->output(0),
-                                                             static_cast<int64_t>(kBlock),
-                                                             1e-6f);
+    const auto prepare = add_qsa_prepare(param);
     auto query = param(ov::element::f32, {1, kQueryHeads, kSeq, kAttnDim}, "query");
     auto key = param(ov::element::f32, {1, kKVHeads, kSeq, kAttnDim}, "key");
     auto value = param(ov::element::f32, {1, kKVHeads, kSeq, kValDim}, "value");
@@ -363,28 +380,27 @@ std::shared_ptr<ov::Model> build_explicit_model(size_t selection_heads, Tail tai
     attention->set_friendly_name("qsa/attention");
     ov::Output<ov::Node> out = attention->output(0);
     if (tail != Tail::None) {
-        // HeadMerge: [N, H, L, Ev] -> [N, L, H, Ev] -> [N, L, H * Ev]; Identity keeps the order, the shape is the same
+        // HeadMerge: [N, H, L, Ev] -> [N, L, H, Ev] -> [N, L, H * Ev] (the special zero copies N and L, as in the
+        // model); Identity keeps the order, the shape is the same
         const std::vector<int64_t> order =
-            tail == Tail::HeadMerge ? std::vector<int64_t>{0, 2, 1, 3} : std::vector<int64_t>{0, 1, 2, 3};
+            tail == Tail::Identity ? std::vector<int64_t>{0, 1, 2, 3} : std::vector<int64_t>{0, 2, 1, 3};
+        const bool special_zero = tail == Tail::HeadMergeSpecialZero;
+        const std::vector<int64_t> target =
+            special_zero ? std::vector<int64_t>{0, 0, kQueryHeads * kValDim}
+                         : std::vector<int64_t>{1, static_cast<int64_t>(kSeq), kQueryHeads * kValDim};
         auto transpose = std::make_shared<ov::op::v1::Transpose>(
             out,
             ov::op::v0::Constant::create(ov::element::i64, ov::Shape{4}, order));
-        auto reshape = std::make_shared<ov::op::v1::Reshape>(
-            transpose,
-            ov::op::v0::Constant::create(ov::element::i64,
-                                         ov::Shape{3},
-                                         std::vector<int64_t>{1, static_cast<int64_t>(kSeq), kQueryHeads * kValDim}),
-            false);
+        auto reshape =
+            std::make_shared<ov::op::v1::Reshape>(transpose,
+                                                  ov::op::v0::Constant::create(ov::element::i64, ov::Shape{3}, target),
+                                                  special_zero);
         out = reshape->output(0);
     }
-    const auto state = [&](const ov::Output<ov::Node>& output, const std::string& name) {
-        auto result = std::make_shared<ov::op::v0::Result>(output);
-        result->get_output_tensor(0).set_names({name});
-        return result;
-    };
-    ov::ResultVector results{std::make_shared<ov::op::v0::Result>(out),
-                             state(prepare->output(0), present_state_name("block_index_key")),
-                             state(prepare->output(1), present_state_name("incomplete_index_key"))};
+    ov::ResultVector results{std::make_shared<ov::op::v0::Result>(out)};
+    for (const auto& result : qsa_state_results(prepare)) {
+        results.push_back(result);
+    }
     return std::make_shared<ov::Model>(results, params);
 }
 
@@ -528,12 +544,12 @@ TEST(NPUWConvertSparseAttentionToDense, ZeroingIsMovedOnlyAfterTheHeadMerge) {
     }
     const auto in = make_dense_inputs();
     const std::vector<Selection> rules{Selection::Recent};
-    for (const auto tail : {Tail::HeadMerge, Tail::Identity}) {
-        SCOPED_TRACE(tail == Tail::HeadMerge ? "head merge" : "identity transpose");
+    for (const auto tail : {Tail::HeadMerge, Tail::HeadMergeSpecialZero, Tail::Identity}) {
+        SCOPED_TRACE(tail == Tail::Identity ? "identity transpose" : "head merge");
         auto model = build_explicit_model(1, tail);
         const auto out = run_dense(model, 3, rules, in);
         const auto heads = dense_reference(3, rules, in);
-        expect_close(out, tail == Tail::HeadMerge ? merge_heads(heads) : heads);
+        expect_close(out, tail == Tail::Identity ? heads : merge_heads(heads));
 
         // the zeroing takes the name of the attention; its data input is the head merge or the SDPA itself
         std::shared_ptr<ov::Node> zeroing;
@@ -546,7 +562,179 @@ TEST(NPUWConvertSparseAttentionToDense, ZeroingIsMovedOnlyAfterTheHeadMerge) {
         ASSERT_NE(zeroing, nullptr);
         EXPECT_EQ(std::string(zeroing->get_type_name()), "Select");
         const auto data = zeroing->input_value(1).get_node_shared_ptr();
-        EXPECT_EQ(std::string(data->get_type_name()),
-                  tail == Tail::HeadMerge ? "Reshape" : "ScaledDotProductAttention");
+        EXPECT_EQ(std::string(data->get_type_name()), tail == Tail::Identity ? "ScaledDotProductAttention" : "Reshape");
+    }
+}
+
+namespace {
+
+// The index heads of the indexer are summed by slices; the weights make the heads count differently.
+constexpr size_t kWeightedHeads = 3;
+
+struct IndexerData {
+    std::vector<float> query, keys, weights;  // [1, Hi, L, Di], [1, B, Di], [1, L, Hi]
+};
+
+IndexerData make_indexer_data() {
+    IndexerData d;
+    for (size_t i = 0; i < kWeightedHeads * kSeq * kHeadDim; ++i) {
+        d.query.push_back(std::sin(0.31f * static_cast<float>(i) + 0.2f));
+    }
+    for (size_t i = 0; i < kBlocks * kHeadDim; ++i) {
+        d.keys.push_back(std::cos(0.17f * static_cast<float>(i) + 0.4f));
+    }
+    // the blocks 1 and 3 tie for every query
+    std::copy(d.keys.begin() + kHeadDim, d.keys.begin() + 2 * kHeadDim, d.keys.begin() + 3 * kHeadDim);
+    for (size_t row = 0; row < kSeq; ++row) {
+        for (size_t h = 0; h < kWeightedHeads; ++h) {
+            d.weights.push_back(0.4f + 0.7f * static_cast<float>(h * h) +
+                                0.2f * std::sin(0.9f * static_cast<float>(row)));
+        }
+    }
+    return d;
+}
+
+// The selection of the original reduction: the sum over the index heads of relu(q . k) * w for the visible blocks,
+// the stable top-k (equal scores: the smaller block first), -1 for the unused slots. Rows: [L][topk] and counts [L].
+void indexer_reference(size_t pad,
+                       bool weighted,
+                       const IndexerData& d,
+                       std::vector<int32_t>& indices,
+                       std::vector<int32_t>& counts) {
+    indices.assign(kSeq * kTopK, -1);
+    counts.assign(kSeq, 0);
+    for (size_t i = 0; i < kSeq; ++i) {
+        const int64_t p = i >= pad ? static_cast<int64_t>(i - pad) : int64_t{-1};
+        const int64_t visible = p >= 0 ? (p + 1) / static_cast<int64_t>(kBlock) : 0;
+        std::vector<std::pair<float, int32_t>> scored;
+        for (int64_t b = 0; b < visible; ++b) {
+            float sum = 0.0f;
+            for (size_t h = 0; h < kWeightedHeads; ++h) {
+                float dot = 0.0f;
+                for (size_t k = 0; k < kHeadDim; ++k) {
+                    dot += d.query[(h * kSeq + i) * kHeadDim + k] * d.keys[static_cast<size_t>(b) * kHeadDim + k];
+                }
+                sum += std::max(dot, 0.0f) * (weighted ? d.weights[i * kWeightedHeads + h] : 1.0f);
+            }
+            scored.emplace_back(sum, static_cast<int32_t>(b));
+        }
+        std::stable_sort(scored.begin(), scored.end(), [](const auto& a, const auto& b) {
+            return a.first > b.first;
+        });
+        counts[i] = static_cast<int32_t>(std::min<size_t>(scored.size(), kTopK));
+        for (int32_t k = 0; k < counts[i]; ++k) {
+            indices[i * kTopK + k] = scored[k].second;
+        }
+    }
+}
+
+// the indexer alone: it selects kTopK of the kBlocks blocks, so that the scoring and the top-k stay in the graph
+std::shared_ptr<ov::Model> build_indexer_model(bool weighted) {
+    ov::ParameterVector params;
+    const auto param = [&](ov::element::Type type, const ov::Shape& shape, const std::string& name) {
+        auto p = std::make_shared<ov::op::v0::Parameter>(type, shape);
+        p->set_friendly_name(name);
+        p->get_output_tensor(0).set_names({name});
+        params.push_back(p);
+        return p;
+    };
+    param(ov::element::f32, {1, kSeq}, "attention_mask");
+    const auto prepare = add_qsa_prepare(param);
+    auto query = param(ov::element::f32, {1, kWeightedHeads, kSeq, kHeadDim}, "index_query");
+    auto keys = param(ov::element::f32, {1, kBlocks, kHeadDim}, "index_keys");
+    auto weights = weighted ? param(ov::element::f32, {1, kSeq, kWeightedHeads}, "index_weights") : nullptr;
+    auto key_length =
+        std::make_shared<ov::op::v0::Constant>(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{kSeq});
+    const int64_t budget = kTopK * kBlock;
+    std::shared_ptr<ov::op::v17::SparseAttentionIndexer> indexer;
+    if (weighted) {
+        indexer = std::make_shared<ov::op::v17::SparseAttentionIndexer>(query->output(0),
+                                                                        keys->output(0),
+                                                                        key_length->output(0),
+                                                                        weights->output(0),
+                                                                        static_cast<int64_t>(kBlock),
+                                                                        budget,
+                                                                        1);
+    } else {
+        indexer = std::make_shared<ov::op::v17::SparseAttentionIndexer>(query->output(0),
+                                                                        keys->output(0),
+                                                                        key_length->output(0),
+                                                                        static_cast<int64_t>(kBlock),
+                                                                        budget,
+                                                                        1);
+    }
+    ov::ResultVector results{std::make_shared<ov::op::v0::Result>(indexer->output(0)),
+                             std::make_shared<ov::op::v0::Result>(indexer->output(1))};
+    for (const auto& result : qsa_state_results(prepare)) {
+        results.push_back(result);
+    }
+    return std::make_shared<ov::Model>(results, params);
+}
+
+}  // namespace
+
+// The index heads are summed by strided slices instead of a ReduceSum: the selected blocks and their counts must stay
+// those of the reduction, with and without the head weights, for left-padded and not padded chunks, and with tied
+// scores.
+TEST(NPUWConvertSparseAttentionToDense, IndexerSelectsTheBlocksOfTheHeadSum) {
+    if (!cpu_plugin_available()) {
+        GTEST_SKIP() << "the CPU plugin is needed to run the converted graph";
+    }
+    const auto data = make_indexer_data();
+    std::vector<int32_t> weighted_indices, unweighted_indices, counts;
+    indexer_reference(0, true, data, weighted_indices, counts);
+    indexer_reference(0, false, data, unweighted_indices, counts);
+    EXPECT_NE(weighted_indices, unweighted_indices) << "the weights have to change the selection in this data";
+
+    for (const bool weighted : {false, true}) {
+        for (const size_t pad : {size_t{0}, size_t{3}}) {
+            SCOPED_TRACE(std::string(weighted ? "weighted" : "unit weights") + ", pad " + std::to_string(pad));
+            auto model = build_indexer_model(weighted);
+            ASSERT_TRUE(ov::npuw::ConvertSparseAttentionToDense(kSeq).run_on_model(model));
+
+            std::vector<float> mask(kSeq, 1.0f);
+            std::fill(mask.begin(), mask.begin() + pad, 0.0f);
+            ov::TensorVector inputs;
+            for (const auto& p : model->get_parameters()) {
+                const auto& name = p->get_friendly_name();
+                ov::Tensor t(p->get_element_type(), p->get_shape());
+                std::fill_n(static_cast<char*>(t.data()), t.get_byte_size(), char{0});
+                const auto fill = [&](const std::vector<float>& values) {
+                    std::copy(values.begin(), values.end(), t.data<float>());
+                };
+                if (name == "attention_mask") {
+                    fill(mask);
+                } else if (name == "index_query") {
+                    fill(data.query);
+                } else if (name == "index_keys") {
+                    fill(data.keys);
+                } else if (name == "index_weights") {
+                    fill(data.weights);
+                }
+                inputs.push_back(t);
+            }
+            auto selection = std::make_shared<ov::Model>(
+                ov::OutputVector{model->get_results()[0]->input_value(0), model->get_results()[1]->input_value(0)},
+                model->get_parameters());
+            ov::Core core;
+            auto request = core.compile_model(selection, "CPU", ov::hint::inference_precision(ov::element::f32))
+                               .create_infer_request();
+            for (size_t i = 0; i < inputs.size(); ++i) {
+                request.set_input_tensor(i, inputs[i]);
+            }
+            request.infer();
+
+            std::vector<int32_t> expected_indices, expected_counts;
+            indexer_reference(pad, weighted, data, expected_indices, expected_counts);
+            const auto indices = request.get_output_tensor(0);
+            const auto counts_out = request.get_output_tensor(1);
+            ASSERT_EQ(indices.get_size(), expected_indices.size());
+            ASSERT_EQ(counts_out.get_size(), expected_counts.size());
+            EXPECT_EQ(std::vector<int32_t>(indices.data<int32_t>(), indices.data<int32_t>() + indices.get_size()),
+                      expected_indices);
+            EXPECT_EQ(
+                std::vector<int32_t>(counts_out.data<int32_t>(), counts_out.data<int32_t>() + counts_out.get_size()),
+                expected_counts);
+        }
     }
 }
