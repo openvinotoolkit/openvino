@@ -41,9 +41,9 @@ bool MoE3GemmInt3Gemm::is_supported(const RuntimeParams& params) {
 // On Xe2, gate and up run faster on one column block in the 128 GRF mode (twice the threads per EU) than on two
 // blocks in 256 GRF; down is faster on two. The TILE_SG_M subgroups split the 32-value chunks of an activation group
 // times the blocks among them, so one block takes groups of 128 values. See get_build_options().
-size_t MoE3GemmInt3Gemm::get_tile_nb(const RuntimeParams& params, Projection proj) {
-    const bool one_block = params.get_device_info().arch < gpu_arch::xe3 && proj == Projection::GATE_UP;
-    return one_block && MoE3GemmDynQuan::get_activation_group_size(params, proj) / 32 % TILE_SG_M == 0 ? 1 : 2;
+size_t MoE3GemmInt3Gemm::get_tile_nb(const cldnn::device_info& info, Projection proj, size_t activation_group_size) {
+    const bool one_block = info.arch < gpu_arch::xe3 && proj == Projection::GATE_UP;
+    return one_block && activation_group_size / 32 % TILE_SG_M == 0 ? 1 : 2;
 }
 
 size_t MoE3GemmInt3Gemm::get_max_tiles(size_t num_experts, size_t rows) {
@@ -58,13 +58,14 @@ JitConstants MoE3GemmInt3Gemm::get_jit_constants(const RuntimeParams& params) co
     const auto weights = get_int3_matrix_desc(params, down ? 2 : 0);
     jit.make("K_SIZE", k);
     jit.make("N_SIZE", down ? config.hidden_size : config.inter_size);
-    jit.make("GROUP_SIZE", MoE3GemmDynQuan::get_activation_group_size(params, m_proj));
+    const size_t group_size = MoE3GemmDynQuan::get_activation_group_size(params, m_proj);
+    jit.make("GROUP_SIZE", group_size);
     jit.make("WEI_GROUP_SIZE", get_group_size(config, k));
     jit.make("ZP_SCALAR", weights.zp_scalar ? 1 : 0);
     jit.make("ZP_TYPE", weights.zp_type == ov::element::i8 ? "char" : "uchar");
     jit.make("SG_M", TILE_SG_M);
     jit.make("TILE_M", TILE_ROWS / TILE_SG_M);
-    jit.make("NB", get_tile_nb(params, m_proj));
+    jit.make("NB", get_tile_nb(params.get_device_info(), m_proj, group_size));
     if (m_gate) {
         jit.make("GATE_ACT_MUL", 1);
         jit.make("MOE_GATE_ACT_NATIVE", 1);
@@ -78,7 +79,8 @@ JitConstants MoE3GemmInt3Gemm::get_jit_constants(const RuntimeParams& params) co
 std::string MoE3GemmInt3Gemm::get_build_options(const RuntimeParams& params) const {
     auto options = KernelGenerator::get_build_options(params);
     if (params.get_device_info().arch < gpu_arch::xe3) {
-        return get_tile_nb(params, m_proj) == 2 ? options + " -cl-intel-256-GRF-per-thread" : options;
+        const auto group_size = MoE3GemmDynQuan::get_activation_group_size(params, m_proj);
+        return get_tile_nb(params.get_device_info(), m_proj, group_size) == 2 ? options + " -cl-intel-256-GRF-per-thread" : options;
     }
     if (m_proj != Projection::DOWN) {
         return options;

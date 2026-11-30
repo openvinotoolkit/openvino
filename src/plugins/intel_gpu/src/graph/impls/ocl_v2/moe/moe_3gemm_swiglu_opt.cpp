@@ -244,9 +244,10 @@ public:
             return "prefill_gather_i8";
         case MoeGatherRows::dq_hidden_states_scales:
             return "prefill_gather_scales";
-        default:
+        case MoeGatherRows::hidden_states:
             return "prefill_gather";
         }
+        OPENVINO_THROW("Unexpected MoeGatherRows value: ", static_cast<int>(rows));
     }
 
     static ov::element::Type get_data_type(MoeGatherRows rows) {
@@ -2832,7 +2833,8 @@ public:
         // w: weight index (gate, up, down). The gate GEMM reads the up output for its act(gate) * up epilogue.
         const auto gemm = [&](int w, Stage& stage, memory::ptr output) {
             const auto n = static_cast<size_t>(w == 2 ? _hidden_size : _intermediate_size);
-            const auto nb = MoE3GemmInt3Gemm::get_tile_nb(impl_params, w == 2 ? MoE3GemmInt3Gemm::Projection::DOWN : MoE3GemmInt3Gemm::Projection::GATE_UP);
+            const auto proj = w == 2 ? MoE3GemmInt3Gemm::Projection::DOWN : MoE3GemmInt3Gemm::Projection::GATE_UP;
+            const auto nb = MoE3GemmInt3Gemm::get_tile_nb(impl_params.get_device_info(), proj, dyn_quan_group_sizes[static_cast<size_t>(proj)]);
             std::vector<memory::ptr> inputs{gemm_input, gemm_input_scales, wei.weight[w], wei.scale[w], wei.zp[w], offsets, tiles};
             if (w == 0) {
                 inputs.push_back(scratch.up);
