@@ -30,7 +30,7 @@ public:
     OPENVINO_MODEL_PASS_RTTI("low_precision::QDQStripping");
     QDQStripping(const ov::element::TypeVector& quantization_precisions,
                  const std::set<size_t>& levels_to_strip,
-                 bool need_weights_adjustment = false);
+                 bool need_weights_adjustment);
     bool run_on_model(const std::shared_ptr<ov::Model>& m) override;
 
 private:
