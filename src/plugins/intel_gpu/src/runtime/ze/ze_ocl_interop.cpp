@@ -242,7 +242,7 @@ cl_mem ze_ocl_interop::create_cl_buffer(void* usm_ptr, const ocl_buffer_args& ar
     return converted_mem;
 }
 
-cl_mem ze_ocl_interop::create_cl_image(ze_image_handle_t image, const ocl_image_args &args) {
+cl_mem ze_ocl_interop::create_cl_image(ze_image_handle_t image, const ocl_image_args& args) {
     cl_mem_properties properties[] = {CL_L0_IMAGE_HANDLE, reinterpret_cast<cl_mem_properties>(image), 0, 0};
     cl_int error;
     cl_mem converted_mem = clCreateImageWithProperties(args.context, properties, args.flags, &args.format, &args.desc, nullptr, &error);
@@ -250,7 +250,7 @@ cl_mem ze_ocl_interop::create_cl_image(ze_image_handle_t image, const ocl_image_
     return converted_mem;
 }
 
-cl_mem ze_ocl_interop::create_cl_image(const std::vector<ze_image_handle_t>& images, const ocl_image_args &args) {
+cl_mem ze_ocl_interop::create_cl_image(const std::vector<ze_image_handle_t>& images, const ocl_image_args& args) {
     // creating CL image from multiple ZE images
     OPENVINO_ASSERT(!images.empty(), "[GPU] At least one ZE image is required to create an OCL image");
     std::vector<cl_mem_properties> properties{CL_L0_IMAGE_HANDLE};
