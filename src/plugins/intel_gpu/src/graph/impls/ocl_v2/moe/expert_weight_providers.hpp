@@ -67,6 +67,9 @@ public:
     size_t resident_capacity() const override {
         return _capacity;
     }
+    size_t demand_top_k() const {
+        return _config.top_k;
+    }
     bool is_offloaded() const override {
         return true;
     }

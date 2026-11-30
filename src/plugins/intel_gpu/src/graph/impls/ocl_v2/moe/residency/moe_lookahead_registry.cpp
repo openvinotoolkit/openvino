@@ -97,8 +97,7 @@ void LookaheadContext::build_once(cldnn::network& network) {
                 m_predictor_layers.emplace(chain.target_moe, layer);
             }
         }
-        for (size_t index = 0; index < m_links.size(); ++index) {
-            const auto& link = m_links[index];
+        for (const auto& link : m_links) {
             if (link.status != cldnn::program::les_router_status::supported ||
                 !m_layer_indices.count(link.chain.source_moe) || !m_layer_indices.count(link.chain.target_moe)) {
                 continue;
@@ -119,7 +118,6 @@ void LookaheadContext::build_once(cldnn::network& network) {
                                   std::make_unique<LookaheadRouter>(network, link.chain.target_hidden, link.router, link.projection));
             }
 #endif
-            m_source_links.emplace(link.chain.source_moe, index);
             descriptor.num_experts = static_cast<uint32_t>(link.experts);
             const auto shape = network.get_program()->get_node(link.chain.target_hidden).get_output_layout().get_partial_shape();
             if (shape.rank().is_static() && shape.size() > 0 && shape[shape.size() - 1].is_static()) {
@@ -355,18 +353,19 @@ void LookaheadContext::prefetch(const cldnn::primitive_inst* current_moe) {
     const auto& target = next_layer->moe_inst->id();
     auto& state = m_predictions[target];
     auto provider = m_providers.find(target);
-    if (state.submitted || !state.prediction_ready || provider == m_providers.end()) {
+    if (state.submitted || !state.prediction_ready || !state.cpu_indices || state.cpu_indices->empty() ||
+        provider == m_providers.end()) {
         return;
     }
     auto weights = provider->second;
-    const auto& link = m_links.at(m_source_links.at(current_moe->id()));
-    if (!weights || weights->resident_capacity() <= link.top_k) {
+    if (!weights || weights->resident_capacity() <= weights->demand_top_k()) {
         return;
     }
+    const auto predicted_count = state.cpu_indices->size();
     state.submitted = true;
     state.consumed->store(false, std::memory_order_release);
     m_network.get_stream().flush();
-    m_prefetcher->submit_prefetch({m_layer_indices.at(target), m_epoch,
+    m_prefetcher->submit_prefetch({m_layer_indices.at(target), m_epoch, predicted_count,
                                   state.predicted_indices, state.prediction_ready, weights, state.consumed, state.cpu_indices});
 }
 

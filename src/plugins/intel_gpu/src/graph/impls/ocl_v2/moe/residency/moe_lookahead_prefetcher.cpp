@@ -466,20 +466,23 @@ struct ExpertPrefetcher::State {
                         OPENVINO_ASSERT(event_status(prediction->prediction_ready_event) == CL_COMPLETE,
                                         "Lookahead prediction event failed");
                         if (binding) {
-                            const auto count = static_cast<size_t>(binding->config.top_k);
-                            OPENVINO_ASSERT(prediction->prediction_event_mem && prediction->prediction_event_mem->count() >= count,
+                            const auto count = prediction->predicted_count;
+                            OPENVINO_ASSERT(count > 0 && prediction->prediction_event_mem &&
+                                                prediction->prediction_event_mem->count() >= count,
                                             "Invalid lookahead prediction buffer");
-                            experts.resize(count);
                             if (prediction->cpu_indices) {
-                                OPENVINO_ASSERT(!prediction->cpu_indices->empty(), "Empty prediction CPU buffer");
+                                OPENVINO_ASSERT(prediction->cpu_indices->size() == count, "Invalid prediction CPU buffer size");
                                 experts = *prediction->cpu_indices;
-                            } else if (prediction->prediction_event_mem->get_allocation_type() == cldnn::allocation_type::usm_host) {
-                                cldnn::mem_lock<uint32_t, cldnn::mem_lock_type::read> indices(prediction->prediction_event_mem,
-                                                                                              *worker.dma);
-                                std::copy(indices.data(), indices.data() + count, experts.begin());
                             } else {
-                                prediction->prediction_event_mem->copy_to(*worker.dma, experts.data(), 0, 0,
-                                                                         count * sizeof(uint32_t), true);
+                                experts.resize(count);
+                                if (prediction->prediction_event_mem->get_allocation_type() == cldnn::allocation_type::usm_host) {
+                                    cldnn::mem_lock<uint32_t, cldnn::mem_lock_type::read> indices(prediction->prediction_event_mem,
+                                                                                                 *worker.dma);
+                                    std::copy_n(indices.data(), count, experts.begin());
+                                } else {
+                                    prediction->prediction_event_mem->copy_to(*worker.dma, experts.data(), 0, 0,
+                                                                             count * sizeof(uint32_t), true);
+                                }
                             }
                         }
                         consume(*prediction);

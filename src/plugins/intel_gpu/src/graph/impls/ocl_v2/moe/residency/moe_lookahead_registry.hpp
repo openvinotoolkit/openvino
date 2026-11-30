@@ -76,7 +76,6 @@ private:
     std::vector<cldnn::program::les_router_link> m_links;
     std::once_flag m_init_flag;
     std::unordered_map<cldnn::primitive_id, uint32_t> m_layer_indices;
-    std::unordered_map<cldnn::primitive_id, size_t> m_source_links;
     std::vector<LookaheadLayerDesc> m_layers;
     std::unordered_map<const cldnn::primitive_inst*, size_t> m_moe_to_next_index;
     uint64_t m_epoch = 0;

@@ -23,6 +23,7 @@ class OffloadExpertWeightProvider;
 struct PrefetchTask {
     uint32_t target_layer_idx = 0;
     uint64_t generation = 0;
+    size_t predicted_count = 0;
     cldnn::memory::ptr prediction_event_mem;
     cldnn::event::ptr prediction_ready_event;
     std::weak_ptr<OffloadExpertWeightProvider> target_provider;

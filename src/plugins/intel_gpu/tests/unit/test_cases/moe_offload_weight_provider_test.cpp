@@ -407,7 +407,8 @@ TEST_F(moe_les_upload, native_lookahead_router_keeps_actual_outputs_independent)
     EXPECT_EQ(*prediction.cpu_indices, std::vector<uint32_t>{5});
     prefetcher.advance(1, 0);
     auto consumed = std::make_shared<std::atomic<bool>>(false);
-    prefetcher.submit_prefetch({1, 1, prediction.indices, prediction.ready, provider, consumed, prediction.cpu_indices});
+    prefetcher.submit_prefetch({1, 1, prediction.cpu_indices->size(), prediction.indices, prediction.ready,
+                                provider, consumed, prediction.cpu_indices});
     prefetcher.drain();
     EXPECT_TRUE(consumed->load(std::memory_order_acquire));
     auto predicted = provider->cache().partition_3way({5}, [&] { return prefetcher.make_ready_event(); });
@@ -617,7 +618,7 @@ TEST_F(moe_les_upload, current_demand_does_not_wait_for_next_prediction) {
     write(std::vector<uint8_t>(128, 11));
     MOECompressed::Config config{};
     config.num_expert = 8;
-    config.top_k = 1;
+    config.top_k = 2;
     auto provider = std::make_shared<OffloadExpertWeightProvider>(8, config, std::vector<size_t>(9), path);
     moe_weights weights;
     weights.gate_w = buffer(16, data_types::u8, 8);
@@ -641,7 +642,7 @@ TEST_F(moe_les_upload, current_demand_does_not_wait_for_next_prediction) {
     auto current_copy = prefetcher.demand_async(*current_provider, {0});
     cl::UserEvent prediction_gate(dynamic_cast<cldnn::ocl::ocl_engine&>(get_test_engine()).get_cl_context());
     auto consumed = std::make_shared<std::atomic<bool>>(false);
-    prefetcher.submit_prefetch({1, 1, predicted_ids, std::make_shared<cldnn::ocl::ocl_event>(prediction_gate), provider, consumed});
+    prefetcher.submit_prefetch({1, 1, 1, predicted_ids, std::make_shared<cldnn::ocl::ocl_event>(prediction_gate), provider, consumed});
     dynamic_cast<cldnn::ocl::ocl_stream&>(*compute).enqueue_external_barrier({current_copy});
     auto pass_b_ready = compute->enqueue_marker({}, true);
     compute->flush();
@@ -702,7 +703,7 @@ TEST_F(moe_les_upload, stale_prediction_is_cancelled_without_waiting_for_gpu) {
     prefetcher.advance(1, 0);
     cl::UserEvent prediction_gate(dynamic_cast<cldnn::ocl::ocl_engine&>(get_test_engine()).get_cl_context());
     auto consumed = std::make_shared<std::atomic<bool>>(false);
-    prefetcher.submit_prefetch({1, 1, buffer(1, data_types::i32),
+    prefetcher.submit_prefetch({1, 1, 1, buffer(1, data_types::i32),
                                std::make_shared<cldnn::ocl::ocl_event>(prediction_gate), provider, consumed});
     prefetcher.advance(1, 1);
     auto drained = std::async(std::launch::async, [&] { prefetcher.drain(); });
