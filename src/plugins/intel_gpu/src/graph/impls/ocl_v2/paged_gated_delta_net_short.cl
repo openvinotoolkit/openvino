@@ -255,6 +255,20 @@ KERNEL(paged_gated_delta_net_short)
                     output[out_offset] = PGDN_SENC(O_KT, out_val);
                 }
             }
+#if ROUND_STATE
+            // Calls of up to 4 tokens match chained single-token calls bitwise;
+            // round the state to its storage type between tokens.
+            if (token + 1 < token_end) {
+                for (int vi = 0; vi < V_BLOCK_SIZE; ++vi)
+                    for (int kc = 0; kc < K_VEC_COUNT; ++kc)
+#    if K_VEC_SIZE == 1
+                        state[vi][kc] = FUNC(pgdn_round_state)(state[vi][kc]);
+#    else
+                        for (int j = 0; j < K_VEC_SIZE; ++j)
+                            state[vi][kc][j] = FUNC(pgdn_round_state)(state[vi][kc][j]);
+#    endif
+            }
+#endif
         }
 
         const int block_id = block_indices[block_begin + slot];

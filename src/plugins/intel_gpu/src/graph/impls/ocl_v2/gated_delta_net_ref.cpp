@@ -56,6 +56,8 @@ protected:
         jit.make("K_L2_NORM_EPS", desc->k_l2_norm_eps);
         jit.make("SCALE_FACTOR", scale_factor);
         jit.make("OUTPUT_STATE", output_state);
+        const auto state_type = output_state ? params.get_output_layout(1).data_type : params.get_input_layout(3).data_type;
+        jit.make("ROUND_STATE", state_type == ov::element::f16);
 
         return jit;
     }

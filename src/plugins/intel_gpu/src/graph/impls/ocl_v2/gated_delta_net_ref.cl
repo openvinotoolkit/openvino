@@ -8,6 +8,27 @@
 #include "include/batch_headers/sub_group_block_write.cl"
 #include "include/batch_headers/sub_group_shuffle.cl"
 
+#if ROUND_STATE
+// Integer operations prevent the compiler from folding away the half conversion round trip.
+inline float FUNC(round_state)(float x) {
+    uint u = as_uint(x);
+    uint magnitude = u & 0x7fffffffu;
+    uint sign = u & 0x80000000u;
+    if (magnitude >= 0x7f800000u)
+        return x;
+    if (magnitude >= 0x477ff000u)
+        return as_float(sign | 0x7f800000u);
+    if (magnitude >= 0x38800000u)
+        return as_float((u + 0x0fffu + ((u >> 13) & 1u)) & 0xffffe000u);
+    if (magnitude < 0x33000000u)
+        return as_float(sign);
+    uint shift = 126u - (magnitude >> 23);
+    uint mantissa = (magnitude & 0x7fffffu) | 0x800000u;
+    uint rounded = (mantissa + ((1u << (shift - 1u)) - 1u) + ((mantissa >> shift) & 1u)) >> shift;
+    return as_float(as_uint(convert_float(rounded) * 0x1.0p-24f) | sign);
+}
+#endif
+
 inline float FUNC(l2norm_scale)(float sum, float extra_scale, float eps) {
     sum = sub_group_reduce_add(sum);
     sum = sub_group_broadcast(sum, 0);
@@ -199,6 +220,156 @@ KERNEL(gated_delta_net_ref)
     }
 #endif
 
+#if ROUND_STATE
+    if (T_len <= 4) {
+    for (int t = 0; t < T_len; t++) {
+#if (K_HEAD_DIM == 128 && (V_HEAD_DIM % V_BLOCK_SIZE == 0))
+        // 2. LOAD COMMON TIMESTEP DATA
+        int g_idx = (b * T_len + t) * H_len + h;
+        float b_g = exp(convert_float(g[g_idx]));
+        float b_beta = convert_float(beta[g_idx]);
+        const int lane_k_base = lid * (K_HEAD_DIM / SUBGROUP_SIZE);
+
+        int q_offset = b * Q_B_STRIDE + t * Q_T_STRIDE + (hk + query_offset) * K_len;
+        int k_offset = b * K_B_STRIDE + t * K_T_STRIDE + (hk + key_offset) * K_len;
+        int v_offset = b * V_B_STRIDE + t * V_T_STRIDE + (h + value_offset) * V_len;
+        int out_offset = out_bh_base + t * H_len * V_len;
+        float8 b_k[K_CHUNKS];
+        float8 b_q[K_CHUNKS];
+
+        FUNC(prepare_qk)(q, k, q_offset, k_offset, lane_k_base, b_q, b_k);
+
+        // V load
+        float4 b_v_vec = (float4)(0.0f, 0.0f, 0.0f, 0.0f);
+#    if (V_BLOCK_SIZE == 4)
+        b_v_vec = FUNC(load_v4_as_float4)(v + v_offset + start_iv);
+#    else
+#        pragma unroll
+        for (int v_idx = 0; v_idx < V_BLOCK_SIZE; v_idx++) {
+            int curr_iv = start_iv + v_idx;
+            b_v_vec[v_idx] = convert_float(v[v_offset + curr_iv]);
+        }
+#    endif
+
+        // 3. RECURRENT UPDATE
+        float4 dot_part_k_vec = (float4)(0.0f, 0.0f, 0.0f, 0.0f);
+        float4 dot_part_q_vec = (float4)(0.0f, 0.0f, 0.0f, 0.0f);
+
+        for (int v_idx = 0; v_idx < V_BLOCK_SIZE; v_idx++) {
+            float dot_part_k = 0.0f;
+#    pragma unroll
+            for (int c = 0; c < K_CHUNKS; c++) {
+                float8 s = h_state[v_idx][c] * (float8)(b_g);
+                h_state[v_idx][c] = s;
+                dot_part_k += FUNC(dot8_fma)(s, b_k[c]);
+            }
+            dot_part_k_vec[v_idx] = dot_part_k;
+        }
+
+        float4 h_k_vec = (float4)(sub_group_reduce_add(dot_part_k_vec.s0),
+                                  sub_group_reduce_add(dot_part_k_vec.s1),
+                                  sub_group_reduce_add(dot_part_k_vec.s2),
+                                  sub_group_reduce_add(dot_part_k_vec.s3));
+
+        for (int v_idx = 0; v_idx < V_BLOCK_SIZE; v_idx++) {
+            float update_val = (b_v_vec[v_idx] - h_k_vec[v_idx]) * b_beta;
+            float dot_part_q = 0.0f;
+#    pragma unroll
+            for (int c = 0; c < K_CHUNKS; c++) {
+                float8 s = fma(b_k[c], (float8)(update_val), h_state[v_idx][c]);
+                h_state[v_idx][c] = s;
+                dot_part_q += FUNC(dot8_fma)(s, b_q[c]);
+            }
+            dot_part_q_vec[v_idx] = dot_part_q;
+        }
+
+        float4 b_output_vec = (float4)(sub_group_reduce_add(dot_part_q_vec.s0),
+                                       sub_group_reduce_add(dot_part_q_vec.s1),
+                                       sub_group_reduce_add(dot_part_q_vec.s2),
+                                       sub_group_reduce_add(dot_part_q_vec.s3));
+
+        if (lid == 0) {
+            for (int v_idx = 0; v_idx < V_BLOCK_SIZE; v_idx++) {
+                int curr_iv = start_iv + v_idx;
+                output[out_offset + curr_iv] = TO_OUTPUT_TYPE(b_output_vec[v_idx]);
+            }
+        }
+#    if ROUND_STATE
+        // Calls of up to 4 tokens match chained single-token calls bitwise;
+        // round the state to its storage type between tokens.
+        if (t + 1 < T_len) {
+            for (int vi = 0; vi < V_BLOCK_SIZE; ++vi)
+                for (int c = 0; c < K_CHUNKS; ++c)
+                    for (int j = 0; j < 8; ++j)
+                        h_state[vi][c][j] = FUNC(round_state)(h_state[vi][c][j]);
+        }
+#    endif
+#else
+        if (lid == 0) {
+            int g_idx = (b * T_len + t) * H_len + h;
+            float b_g = exp(convert_float(g[g_idx]));
+            float b_beta = convert_float(beta[g_idx]);
+
+            int q_offset = b * Q_B_STRIDE + t * Q_T_STRIDE + (hk + query_offset) * K_len;
+            int k_offset = b * K_B_STRIDE + t * K_T_STRIDE + (hk + key_offset) * K_len;
+            int v_offset = b * V_B_STRIDE + t * V_T_STRIDE + (h + value_offset) * V_len;
+            int out_offset = out_bh_base + t * H_len * V_len;
+
+            float k_scale = 1.0f;
+            float q_scale = SCALE_FACTOR;
+            FUNC(prepare_qk)(q, k, q_offset, k_offset, &k_scale, &q_scale);
+
+            float k_norm[K_HEAD_DIM];
+            float q_norm[K_HEAD_DIM];
+            for (int k_idx = 0; k_idx < K_len; k_idx++) {
+                k_norm[k_idx] = convert_float(k[k_offset + k_idx]) * k_scale;
+                q_norm[k_idx] = convert_float(q[q_offset + k_idx]) * q_scale;
+            }
+
+            float4 b_v_vec = (float4)(0.0f, 0.0f, 0.0f, 0.0f);
+#    pragma unroll
+            for (int v_idx = 0; v_idx < V_BLOCK_SIZE; v_idx++) {
+                int curr_iv = start_iv + v_idx;
+                if (curr_iv < V_len)
+                    b_v_vec[v_idx] = convert_float(v[v_offset + curr_iv]);
+            }
+
+            for (int v_idx = 0; v_idx < V_BLOCK_SIZE; v_idx++) {
+                int curr_iv = start_iv + v_idx;
+                if (curr_iv >= V_len)
+                    continue;
+
+                float h_k = 0.0f;
+                for (int k_idx = 0; k_idx < K_len; k_idx++) {
+                    h_state_f[v_idx][k_idx] *= b_g;
+                    h_k = fma(h_state_f[v_idx][k_idx], k_norm[k_idx], h_k);
+                }
+
+                float update_val = (b_v_vec[v_idx] - h_k) * b_beta;
+
+                float b_output = 0.0f;
+                for (int k_idx = 0; k_idx < K_len; k_idx++) {
+                    h_state_f[v_idx][k_idx] += k_norm[k_idx] * update_val;
+                    b_output = fma(h_state_f[v_idx][k_idx], q_norm[k_idx], b_output);
+                }
+
+                output[out_offset + curr_iv] = TO_OUTPUT_TYPE(b_output);
+#    if ROUND_STATE
+                // Calls of up to 4 tokens match chained single-token calls bitwise;
+                // round the state to its storage type between tokens.
+                if (t + 1 < T_len) {
+                    for (int ki = 0; ki < K_len; ++ki)
+                        h_state_f[v_idx][ki] = FUNC(round_state)(h_state_f[v_idx][ki]);
+                }
+#    endif
+            }
+        }
+#endif
+    }
+
+    } else
+#endif
+    {
     for (int t = 0; t < T_len; t++) {
 #if (K_HEAD_DIM == 128 && (V_HEAD_DIM % V_BLOCK_SIZE == 0))
         // 2. LOAD COMMON TIMESTEP DATA
@@ -324,6 +495,8 @@ KERNEL(gated_delta_net_ref)
             }
         }
 #endif
+    }
+
     }
 
 #if (K_HEAD_DIM == 128 && (V_HEAD_DIM % V_BLOCK_SIZE == 0))

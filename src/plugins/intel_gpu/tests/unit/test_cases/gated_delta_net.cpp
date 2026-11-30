@@ -4,6 +4,7 @@
 
 #include <cmath>
 #include <cstddef>
+#include <cstring>
 #include <intel_gpu/primitives/gated_delta_net.hpp>
 #include <intel_gpu/primitives/input_layout.hpp>
 #include <intel_gpu/runtime/debug_configuration.hpp>
@@ -155,6 +156,9 @@ struct gated_delta_net_gpu_test : public ::testing::TestWithParam<gated_delta_ne
                         float b_output = dot_product(init_state.data(), b_q.data(), this->K);
                         // B, T, H, V
                         output[i_b * this->T * this->H * this->V + i * this->H * this->V + i_h * this->V + i_v] = b_output;
+                        if (this->T <= 4)
+                            for (auto& value : init_state)
+                                value = static_cast<float>(static_cast<T>(value));
                     }
                     // B, H, K, V
                     for (size_t j = 0; j < this->K; j++) {
@@ -320,6 +324,64 @@ struct gated_delta_net_gpu_test : public ::testing::TestWithParam<gated_delta_ne
         return true;
     }
 };
+
+TEST(gated_delta_net_gpu, f16_state_matches_single_token_calls) {
+    auto& engine = get_test_engine();
+    constexpr size_t H = 2, D = 128;
+    using half = ov::float16;
+    auto run = [&](size_t count, size_t first, std::vector<half>& state) {
+        const auto dt = data_types::f16;
+        layout data_layout({1, static_cast<int64_t>(count), H, D}, dt, format::bfyx);
+        layout gate_layout({1, static_cast<int64_t>(count), H}, dt, format::bfyx);
+        layout state_layout({1, H, D, D}, dt, format::bfyx);
+        topology topo;
+        for (const auto& name : {"q", "k", "v"}) topo.add(input_layout(name, data_layout));
+        for (const auto& name : {"g", "beta"}) topo.add(input_layout(name, gate_layout));
+        topo.add(input_layout("state", state_layout));
+        topo.add(gated_delta_net("gdn", {input_info("q"), input_info("k"), input_info("v"), input_info("state"),
+                                        input_info("g"), input_info("beta")}, true, 1e-6f, 1e-6f));
+        topo.add(reorder("output", input_info("gdn", 0), format::bfyx, dt));
+        auto config = get_test_default_config(engine);
+        config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+        auto net = get_network(engine, topo, config, get_test_stream_ptr(), false);
+        for (int j = 0; j < 5; ++j) {
+            const char* name = j == 0 ? "q" : j == 1 ? "k" : j == 2 ? "v" : j == 3 ? "g" : "beta";
+            auto mem = engine.allocate_memory(j < 3 ? data_layout : gate_layout);
+            const size_t stride = j < 3 ? H * D : H;
+            std::vector<half> values(count * stride);
+            for (size_t i = 0; i < values.size(); ++i) {
+                const auto index = first * stride + i;
+                values[i] = half(j == 3 ? -0.03f : j == 4 ? 0.4f : float(int((index * 37 + j * 11) % 101) - 50) / 256.f);
+            }
+            set_values(mem, values);
+            net->set_input_data(name, mem);
+        }
+        auto state_mem = engine.allocate_memory(state_layout);
+        set_values(state_mem, state);
+        net->set_input_data("state", state_mem);
+        auto output = net->execute().at("output").get_memory();
+        std::vector<half> result(output->count());
+        { mem_lock<half, mem_lock_type::read> data(output, get_test_stream());
+          std::copy(data.begin(), data.end(), result.begin()); }
+        { mem_lock<half, mem_lock_type::read> data(state_mem, get_test_stream());
+          std::copy(data.begin(), data.end(), state.begin()); }
+        return result;
+    };
+    std::vector<half> initial(H * D * D);
+    for (size_t i = 0; i < initial.size(); ++i) initial[i] = half(float(int(i % 19) - 9) / 512.f);
+    for (size_t t = 2; t <= 4; ++t) {
+        auto batch_state = initial, chain_state = initial;
+        auto batch = run(t, 0, batch_state);
+        std::vector<half> chain;
+        for (size_t i = 0; i < t; ++i) {
+            auto one = run(1, i, chain_state);
+            chain.insert(chain.end(), one.begin(), one.end());
+        }
+        ASSERT_EQ(batch.size(), chain.size());
+        EXPECT_EQ(0, std::memcmp(batch.data(), chain.data(), batch.size() * sizeof(half))) << "T=" << t;
+        EXPECT_EQ(0, std::memcmp(batch_state.data(), chain_state.data(), batch_state.size() * sizeof(half))) << "T=" << t;
+    }
+}
 
 TEST_P(gated_delta_net_gpu_test, basic) {
     auto p = GetParam();

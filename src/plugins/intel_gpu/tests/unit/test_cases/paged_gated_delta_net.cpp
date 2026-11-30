@@ -64,7 +64,8 @@ struct paged_gated_delta_net_gpu_test : public ::testing::TestWithParam<paged_ga
                               int32_t v_heads,
                               int32_t qk_head_size,
                               int32_t v_head_size,
-                              std::vector<T>& output) {
+                              std::vector<T>& output,
+                              bool round_state) {
         const int32_t tokens = static_cast<int32_t>(query.size()) / (qk_heads * qk_head_size);
 
         OPENVINO_ASSERT(static_cast<int32_t>(key.size()) == tokens * qk_heads * qk_head_size, "Key tensor size does not match inferred qk head size");
@@ -139,6 +140,10 @@ struct paged_gated_delta_net_gpu_test : public ::testing::TestWithParam<paged_ga
 
                         output[(token * v_heads + h) * v_head_size + v_idx] = static_cast<T>(out_v);
                     }
+
+                    if (round_state)
+                        for (auto& value : state)
+                            value = static_cast<float>(static_cast<T>(value));
 
                     const int32_t processed_tokens = (token - token_begin) + 1;
                     const int32_t cached_tokens = prev_nums + processed_tokens;
@@ -315,6 +320,11 @@ struct paged_gated_delta_net_gpu_test : public ::testing::TestWithParam<paged_ga
 
         std::vector<T> ref_output;
         auto ref_state = state;
+        // These test shapes select the optimized implementation; mirror its short-stage dispatch.
+        const auto& device_info = engine.get_device_info();
+        const auto sequences = subsequence_begins.size() - 1;
+        const bool round_state = device_info.num_slices * device_info.num_sub_slices_per_slice > 20 ||
+                                 (sequences == 1 ? tokens <= 4 : tokens <= (std::is_same<T, ov::float16>::value ? 16 : 8) * sequences);
         run_reference(query,
                       key,
                       value,
@@ -330,7 +340,8 @@ struct paged_gated_delta_net_gpu_test : public ::testing::TestWithParam<paged_ga
                       v_heads,
                       head_size,
                       head_size,
-                      ref_output);
+                      ref_output,
+                      round_state);
 
         const float atol = std::is_same<T, ov::float16>::value ? 4e-2f : 1e-3f;
         const float rtol = std::is_same<T, ov::float16>::value ? 5e-4f : 1e-5f;
