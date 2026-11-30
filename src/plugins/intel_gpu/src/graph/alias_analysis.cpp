@@ -15,6 +15,7 @@
 #include "data_inst.h"
 #include "input_layout_inst.h"
 #include "intel_gpu/graph/program.hpp"
+#include "intel_gpu/runtime/engine.hpp"
 #include "intel_gpu/runtime/internal_properties.hpp"
 #include "kv_cache_inst.h"
 #include "lora_inst.h"
@@ -1189,6 +1190,7 @@ void storage_graph::for_each_tensor_user(const program_node& n,
 storage_graph storage_graph::build(const program& p, const mutable_alias_graph& g, const exec_axis& axis) {
     storage_graph sg;
     sg.m_axis = axis;
+    sg.m_unified_active = ::cldnn::unified_active(p, axis);
     const auto& nodes = g.nodes();
 
     std::vector<size_t> nports(nodes.size(), 1);
@@ -1597,7 +1599,9 @@ storage_graph storage_graph::build(const program& p, const mutable_alias_graph& 
             for (const auto* rd : cls.readers) {
                 dynamic_other = dynamic_other || rd->is_dynamic();
             }
-            if ((root_static && dynamic_other) || has_mul) {
+            // UIA-4 (C11): with the interval pool authoritative (unified_active) the pool judges the lifetimes of these classes; everywhere else the
+            // bit stays and the class is rejected as before.
+            if (((root_static && dynamic_other) || has_mul) && !sg.m_unified_active) {
                 cls.fallback |= fb_needs_interval_protection;
             }
         }
@@ -1647,7 +1651,150 @@ storage_graph storage_graph::build(const program& p, const mutable_alias_graph& 
         }
     }
 
+    if (sg.m_unified_active) {
+        sg.build_pool_tables();
+    }
     return sg;
+}
+
+bool unified_active(const program& p, const exec_axis& axis) {
+    const auto& cfg = p.get_config();
+    return cfg.get_memory_optimization_mode() == ov::intel_gpu::MemoryOptMode::unified_pool && cfg.get_queue_type() == QueueTypes::in_order &&
+           p.get_engine().type() == engine_types::ocl && p.get_engine().runtime_type() == runtime_types::ocl && !p.is_internal_program() &&
+           !p.is_body_program() && axis.valid();
+}
+
+void storage_graph::build_pool_tables() {
+    m_total_exec_len = static_cast<uint32_t>(m_axis.size());
+    struct acc {
+        int64_t lo = std::numeric_limits<int64_t>::max();
+        int64_t hi = -1;
+        bool known = true;
+        bool inf = false;
+    };
+    std::unordered_map<tensor_key, acc, tensor_key_hasher> memo;
+    const auto key_of = [](const program_node& n, uint16_t port) {
+        return tensor_key::make(to_uid32(n), tensor_space::output, port);
+    };
+    // own contribution of one tensor: the position of its node, the positions of its readers (pure shape_of readers are skipped), the output mark
+    const auto own = [&](const program_node& n, uint16_t port) {
+        acc a;
+        if (const auto pos = m_axis.position(n)) {
+            a.lo = std::min<int64_t>(a.lo, *pos);
+            a.hi = std::max<int64_t>(a.hi, *pos);
+        } else if (!(n.is_type<data>() || n.is_constant())) {
+            a.known = false;
+        }
+        if ((port == 0 && program_helpers::is_or_becomes_output(n)) || n.is_output_port(port)) {
+            a.inf = true;
+        }
+        for_each_tensor_user(n, port, [&](const program_node& u, size_t) {
+            if (u.is_type<shape_of>()) {
+                return;
+            }
+            if (const auto up = m_axis.position(u)) {
+                a.hi = std::max<int64_t>(a.hi, *up);
+            } else {
+                a.known = false;
+            }
+        });
+        return a;
+    };
+    const auto merge = [](acc& into, const acc& from) {
+        into.lo = std::min(into.lo, from.lo);
+        into.hi = std::max(into.hi, from.hi);
+        into.known = into.known && from.known;
+        into.inf = into.inf || from.inf;
+    };
+    // closure(t) = own(t) united with closure(m) of every member m that aliases t (edges are a forest: one provider per tensor, I-U1).
+    // Iterative post-order walk: view / sum chains can be deep.
+    struct frame {
+        const program_node* n;
+        uint16_t port;
+        size_t next_edge;
+        acc a;
+    };
+    const auto closure = [&](const program_node& n0, uint16_t port0) -> acc {
+        if (auto it = memo.find(key_of(n0, port0)); it != memo.end()) {
+            return it->second;
+        }
+        std::vector<frame> stack;
+        stack.push_back({&n0, port0, 0, own(n0, port0)});
+        std::unordered_set<tensor_key, tensor_key_hasher> on_stack{key_of(n0, port0)};
+        while (!stack.empty()) {
+            auto& f = stack.back();
+            const auto& into = edges_into(*f.n, f.port);
+            if (f.next_edge < into.size()) {
+                const auto& e = m_edges[into[f.next_edge++]];
+                const auto child = key_of(*e.member_node, e.member_port);
+                if (const auto it = memo.find(child); it != memo.end()) {
+                    merge(f.a, it->second);
+                } else if (on_stack.insert(child).second) {
+                    stack.push_back({e.member_node, e.member_port, 0, own(*e.member_node, e.member_port)});
+                } else {
+                    f.a.known = false;  // cycle: cannot happen in a forest, fail closed
+                }
+                continue;
+            }
+            const auto done = f.a;
+            const auto kdone = key_of(*f.n, f.port);
+            memo[kdone] = done;
+            on_stack.erase(kdone);
+            stack.pop_back();
+            if (!stack.empty()) {
+                merge(stack.back().a, done);
+            }
+        }
+        return memo.at(key_of(n0, port0));
+    };
+
+    for (const auto& cls : m_classes) {
+        for (const auto& m : cls.members) {
+            const auto tk = tensor_key::make(m.id.uid, m.id.space, m.id.index);
+            pool_interval iv;  // invalid
+            if (cls.class_iv.valid) {
+                iv = cls.class_iv;
+                const bool is_root = cls.root == tk;
+                if (!is_root && cls.effect_writers.empty()) {
+                    const auto c = closure(*m.node, m.id.index);
+                    // contained in the class interval, otherwise the class interval stays (never drop the member)
+                    if (c.known && c.hi >= 0 && c.lo >= static_cast<int64_t>(cls.class_iv.birth) &&
+                        (cls.class_iv.death_inf || c.hi <= static_cast<int64_t>(cls.class_iv.death))) {
+                        iv.birth = static_cast<uint32_t>(c.lo);
+                        iv.death = static_cast<uint32_t>(c.hi);
+                        iv.death_inf = c.inf;
+                        iv.valid = true;
+                    }
+                }
+            }
+            m_tensor_iv[tk] = iv;
+        }
+    }
+}
+
+pool_request storage_graph::make_output_request(const program_node& n, uint16_t port) const {
+    pool_request r;
+    r.tkey = tensor_key::make(to_uid32(n), tensor_space::output, port);
+    r.total_exec_len = m_total_exec_len;
+    if (const auto* k = class_of(n, port)) {
+        r.class_root = k->root;
+        if (const auto it = m_tensor_iv.find(r.tkey); it != m_tensor_iv.end()) {
+            r.interval = it->second;
+        }
+    }
+    return r;
+}
+
+pool_request storage_graph::make_internal_request(const program_node& n, uint16_t index) const {
+    pool_request r;
+    r.tkey = tensor_key::make(to_uid32(n), tensor_space::internal_buf, index);
+    r.total_exec_len = m_total_exec_len;
+    if (const auto pos = m_axis.position(n)) {
+        r.interval.birth = *pos;
+        r.interval.death = *pos;
+        r.interval.valid = true;
+    }
+    return r;
 }
 
 }  // namespace cldnn

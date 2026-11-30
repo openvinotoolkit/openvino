@@ -291,7 +291,7 @@ topology holder_with_reader(bool dynamic_reader) {
 }
 }  // namespace
 
-TEST(unified_inplace_uia3b, C11a_static_holder_with_dynamic_reader_carries_the_bit_in_every_mode) {
+TEST(unified_inplace_uia3b, C11a_static_holder_with_dynamic_reader_carries_the_bit_outside_unified_active) {
     auto& eng = get_test_engine();
     for (auto mode : {MemoryOptMode::legacy, MemoryOptMode::unified_pool}) {
         SCOPED_TRACE(mode == MemoryOptMode::legacy ? "legacy" : "unified_pool");
@@ -308,8 +308,14 @@ TEST(unified_inplace_uia3b, C11a_static_holder_with_dynamic_reader_carries_the_b
         ASSERT_NE(c, nullptr);
         ASSERT_EQ(c->root_node, &prog->get_node("C"));
         EXPECT_GE(c->members.size(), 3u) << "holder and both slots";
-        EXPECT_NE(c->fallback & fb_needs_interval_protection, 0u);
-        EXPECT_EQ(c->get_placement(), placement::LEGACY);
+        if (mode == MemoryOptMode::legacy) {
+            EXPECT_NE(c->fallback & fb_needs_interval_protection, 0u);
+            EXPECT_EQ(c->get_placement(), placement::LEGACY);
+        } else {
+            // UIA-4 (C11): unified_active replaces the unconditional rejection; the class is judged by the interval pool
+            EXPECT_EQ(c->fallback & fb_needs_interval_protection, 0u);
+            EXPECT_EQ(c->get_placement(), placement::POOL);
+        }
     }
 }
 

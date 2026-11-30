@@ -459,6 +459,11 @@ private:
 // keep oooq). Lifetime of the returned object: until the oooq pass has run.
 std::unique_ptr<inorder_leaf_filter> make_inorder_leaf_filter(const class_lifetimes& lt);
 
+class storage_graph;
+// UIA-4: the leaf filter of the interval pool (unified_active(p)): same skip rule as above, with eligibility and classes taken from the
+// storage_graph. See fallback_boundary_memory_dependencies.cpp. Lifetime of the returned object: until the oooq pass has run.
+std::unique_ptr<inorder_leaf_filter> make_unified_leaf_filter(const program& p, const storage_graph& sg);
+
 class update_inner_program_io_map : public base_pass {
 public:
     update_inner_program_io_map() : base_pass("update_inner_program_io_map") {}

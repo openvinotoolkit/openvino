@@ -16,6 +16,8 @@
 #include <list>
 #include <string>
 #include <atomic>
+#include <unordered_map>
+#include <memory>
 #ifdef GPU_DEBUG_CONFIG
 #include <array>
 #include <cstdint>
@@ -27,6 +29,7 @@ namespace cldnn {
 struct memory;
 struct shared_mem_params;
 class engine;
+class MemoryTracker;
 
 using primitive_id = std::string;
 using memory_ptr = std::shared_ptr<memory>;
@@ -88,10 +91,26 @@ class memory_restricter {
         }
 }; // end of memory_restricter
 
+// UIA-4: per-request lifetime information of the unified pool. Only built for programs where unified_active(p) holds (unified_pool mode, in-order
+// OCL queue, plain program, valid execution axis). A null request (default argument everywhere) keeps the exact restriction-only behaviour of the
+// legacy pool. `interval` is on the execution axis; an invalid interval of a unified request means [0, inf) (fail closed): it conflicts with every user.
+struct pool_request {
+    tensor_key tkey{};            // port-level identity of the requested tensor (tensor_space::internal for internal buffers); diagnostics and Debug checks
+    tensor_key class_root{};      // storage class root of the tensor; two tensors of one class never share a block
+    pool_interval interval{};
+    uint32_t total_exec_len = 0;  // size of the execution axis (for the long-lived dynamic pinning guard)
+};
+
 struct memory_user {
     size_t _unique_id;
     uint32_t _network_id;
     primitive_id _prim_id;
+    // UIA-4 payload. Identity (operator==, hash) stays (network id, unique id): ports and internal buffers of one node conflict with each other by
+    // uid anyway, and every release call site only knows the uid.
+    tensor_key _tkey{};
+    tensor_key _class_root{};
+    pool_interval _interval{};
+    bool _unified = false;        // inserted by a unified request; a legacy user sharing a block with a unified request counts as [0, inf)
 #ifdef GPU_DEBUG_CONFIG
     size_t _mem_size;
 
@@ -308,6 +327,13 @@ struct padded_pool_comparer {
         if (ll.spatial(1) != rl.spatial(1)) {
             return ll.spatial(1) < rl.spatial(1);
         }
+        // UIA-4 (NEW-1): z and w take part in the key. A block of z == 2 must never serve a request of z == 4 (buffer overrun).
+        if (ll.spatial(2) != rl.spatial(2)) {
+            return ll.spatial(2) < rl.spatial(2);
+        }
+        if (ll.spatial(3) != rl.spatial(3)) {
+            return ll.spatial(3) < rl.spatial(3);
+        }
         return ll.data_padding < rl.data_padding;
     }
 };
@@ -332,10 +358,33 @@ struct padded_pool_comparer {
 
 class memory_pool {
     memory_ptr alloc_memory(const layout& layout, allocation_type type, bool reset = true);
-    static bool has_conflict(const memory_set&, const memory_restricter<uint32_t>&);
+    // Conflict of a request with the users of a block: same uid, restriction hit, and (UIA-4, request != nullptr) same storage class or overlapping
+    // intervals (an invalid interval of either side is [0, inf)).
+    static bool has_conflict(const memory_set&, const memory_restricter<uint32_t>&, size_t req_uid = 0, const pool_request* req = nullptr);
 
-    std::multimap<uint64_t, memory_record> _non_padded_pool;
-    std::map<layout, std::list<memory_record>, padded_pool_comparer> _padded_pool;
+    using non_padded_pool_t = std::multimap<uint64_t, memory_record>;
+    using padded_pool_t = std::map<layout, std::list<memory_record>, padded_pool_comparer>;
+    // UIA-4: O(1) location of the pool record that holds a memory object. Key: the memory tracker of the underlying allocation (shared by every
+    // reinterpret_buffer of the same block, unique per allocation). A record is registered when it is created and erased with it (last user
+    // released or clear_pool_for_network), so an entry never outlives the tracker it was keyed by (no ABA). Sub-buffers share the tracker of
+    // their parent and must never enter the pool.
+    struct pool_entry_handle {
+        bool padded = false;
+        non_padded_pool_t::iterator non_padded;
+        padded_pool_t::iterator padded_key;
+        std::list<memory_record>::iterator padded_rec;
+    };
+    void release_pooled(memory* mem,
+                        std::unordered_map<const MemoryTracker*, pool_entry_handle>::iterator idx_it,
+                        allocation_type type,
+                        const memory_user& key,
+                        uint32_t network_id);
+    void register_live(const memory_ptr& mem, pool_entry_handle h);
+    void unregister_live(const memory_ptr& mem);
+
+    non_padded_pool_t _non_padded_pool;
+    padded_pool_t _padded_pool;
+    std::unordered_map<const MemoryTracker*, pool_entry_handle> _live_mem_index;
     engine* _engine;
     const ExecutionConfig& _config;
     float _mem_pool_util_threshold = 0.5f;
@@ -356,7 +405,8 @@ public:
                           allocation_type type,
                           bool reusable = true,
                           bool reset = true,
-                          bool is_dynamic = false);  // get from pool or create memory allocation
+                          bool is_dynamic = false,
+                          const pool_request* request = nullptr);  // get from pool or create memory allocation
     memory_ptr get_memory(const layout& layout, allocation_type type, bool reset = true);
     memory_ptr get_from_non_padded_pool(const layout& layout,
                                         const primitive_id& prim_id,
@@ -365,19 +415,27 @@ public:
                                         const memory_restricter<uint32_t>&,
                                         allocation_type type,
                                         bool reset = true,
-                                        bool is_dynamic = false);
+                                        bool is_dynamic = false,
+                                        const pool_request* request = nullptr);
     memory_ptr get_from_padded_pool(const layout& layout,
                                     const primitive_id& prim_id,
                                     size_t unique_id,
                                     uint32_t network_id,
                                     const memory_restricter<uint32_t>& restrictions,
-                                    allocation_type type);
+                                    allocation_type type,
+                                    const pool_request* request = nullptr);
     void clear_pool_for_network(uint32_t network_id);
     void release_memory(memory* memory, const size_t& unique_id, primitive_id prim_id, uint32_t network_id);
 
     size_t get_non_padded_pool_size() {
         return _non_padded_pool.size();
     }
+    // UIA-4 read-only accessors (tests and statistics)
+    size_t live_index_size() const {
+        return _live_mem_index.size();
+    }
+    // Total number of users over all records of the network (ghost user probe).
+    size_t user_count(uint32_t net_id) const;
 
     // Read-only accessors for tests and statistics (do not affect pool behavior).
     // Unique ids of all users registered on the pool record(s) holding the given memory object in the given network.

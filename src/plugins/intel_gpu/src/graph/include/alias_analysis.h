@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "exec_axis.h"
+#include "intel_gpu/runtime/memory_pool.hpp"
 #include "inplace_contract.h"
 
 namespace cldnn {
@@ -371,9 +372,25 @@ struct storage_class {
     }
 };
 
+// UIA-4 (C7): the single definition of "the interval pool is authoritative for this program": memory_optimization_mode == unified_pool AND in-order
+// queue AND the OCL backend (ZE in-order execution is not established) AND neither an internal nor a body program AND a valid execution axis.
+// Evaluated per program. The mode is the one the program was compiled with (the plugin pins it on import, see Graph::Graph).
+bool unified_active(const program& p, const exec_axis& axis);
+
 class storage_graph {
 public:
     static storage_graph build(const program& p, const mutable_alias_graph& g, const exec_axis& axis);
+
+    // UIA-4: true iff unified_active(p, axis) held when the graph was built. Everything below is only filled in that case.
+    bool unified_active() const {
+        return m_unified_active;
+    }
+    // Pool request of the output tensor (n, port): class root, and the interval of the tensor on the execution axis (closure of the members that
+    // alias it; the class interval for the class root, for classes with effect writers and as the fallback when the closure is unknown or not
+    // contained). Invalid interval (fail closed in the pool) when the class interval is invalid or the node is not part of the graph.
+    pool_request make_output_request(const program_node& n, uint16_t port) const;
+    // Pool request of internal buffer `index` of n: interval [pos, pos] of the node (internal buffers live inside the execution of the node).
+    pool_request make_internal_request(const program_node& n, uint16_t index) const;
 
     const std::vector<storage_class>& classes() const {
         return m_classes;
@@ -393,6 +410,11 @@ public:
 private:
     size_t tensor_index(const program_node& n, uint16_t port) const;
 
+    void build_pool_tables();
+
+    bool m_unified_active = false;
+    uint32_t m_total_exec_len = 0;
+    std::unordered_map<tensor_key, pool_interval, tensor_key_hasher> m_tensor_iv;
     exec_axis m_axis;
     std::vector<storage_class> m_classes;
     std::unordered_map<tensor_key, size_t, tensor_key_hasher> m_class_of_key;

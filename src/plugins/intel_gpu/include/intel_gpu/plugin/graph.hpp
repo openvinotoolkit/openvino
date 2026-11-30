@@ -91,6 +91,9 @@ private:
     // P2-a P-G2b: the imported blob was compiled with GPU_ENABLE_INORDER_LIFETIME_RESTRICTIONS on an in-order queue; its restrictions stay valid only for
     // in-order execution even if the runtime switch is overridden to off on import. Inherited by the per-stream copies.
     bool m_compiled_with_inorder_lifetime = false;
+    // UIA-4 (N-13, N-20): the blob was compiled with memory_optimization_mode=unified_pool on an in-order queue (the interval pool is authoritative and the
+    // oooq entries between eligible nodes are not in the blob). Taken from the restored compile-time configuration, before the import call's properties.
+    bool m_compiled_unified_active = false;
     uint32_t m_state = 0;
     std::condition_variable m_cv;
     std::mutex m_infer_mutex;

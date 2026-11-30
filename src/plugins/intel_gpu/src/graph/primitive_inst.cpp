@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include "alias_analysis.h"
 #include "primitive_inst.h"
 #include <atomic>
 
@@ -260,15 +261,29 @@ static memory::ptr get_memory_from_pool(engine& _engine,
                                         bool reusable_across_network,
                                         const memory_restricter<uint32_t>& memory_dependencies,
                                         bool reset = true,
-                                        memory* curr_memory = nullptr) {
+                                        memory* curr_memory = nullptr,
+                                        bool internal_buffer = false,
+                                        size_t port_or_index = 0) {
     OPENVINO_ASSERT(!layout.is_dynamic() || layout.has_upper_bound(), "[GPU] Can't allocate output for dynamic layout without upper bound");
     // Use layout with max tensor for dynamic shape with upper bound
     if (_node.get_program().get_config().get_enable_memory_pool()) {
         if (curr_memory != nullptr) {
             pool.release_memory(curr_memory, _node.get_unique_id(), _node.id(), net_id);
         }
-        return pool
-            .get_memory(layout, _node.id(), _node.get_unique_id(), net_id, memory_dependencies, type, reusable_across_network, reset, _node.is_dynamic());
+        // UIA-4: with unified_active(p) every pool request carries the tensor interval (invalid interval == [0, inf) in the pool); otherwise null.
+        pool_request request;
+        const pool_request* request_ptr = nullptr;
+        if (const auto* sg = _node.get_program().get_storage_graph(); sg != nullptr && sg->unified_active()) {
+            request = internal_buffer ? sg->make_internal_request(_node, static_cast<uint16_t>(port_or_index))
+                                      : sg->make_output_request(_node, static_cast<uint16_t>(port_or_index));
+            request_ptr = &request;
+            GPU_DEBUG_IF(!request.interval.valid && reusable_across_network) {
+                GPU_DEBUG_LOG << "[UIA-4] pool request of " << _node.id() << (internal_buffer ? " internal buffer " : " output ") << port_or_index
+                              << " has an invalid interval ([0, inf), fail closed)" << std::endl;
+            }
+        }
+        return pool.get_memory(layout, _node.id(), _node.get_unique_id(), net_id, memory_dependencies, type, reusable_across_network, reset, _node.is_dynamic(),
+                               request_ptr);
     }
     return pool.get_memory(layout, type, reset);
 }
@@ -3851,7 +3866,9 @@ memory::ptr primitive_inst::allocate_internal_buffer(const layout& layout, size_
                                         shareable,
                                         _runtime_memory_dependencies,
                                         reset,
-                                        _intermediates_memory.size() > idx ? _intermediates_memory[idx].get() : nullptr);
+                                        _intermediates_memory.size() > idx ? _intermediates_memory[idx].get() : nullptr,
+                                        /*internal_buffer=*/true,
+                                        idx);
     GPU_DEBUG_LOG << " [" << get_network().get_id() << ":" << get_node().id() << ": internal buf " << idx << "] " << alloc_type << " " << ret_mem->buffer_ptr()
                   << std::endl;
 #ifdef GPU_DEBUG_CONFIG
@@ -4136,7 +4153,7 @@ memory::ptr primitive_inst::allocate_output(engine& _engine,
             if (is_internal && is_reorder_weights && _engine.supports_allocation(allocation_type::usm_device)) {
                 alloc_type = allocation_type::usm_device;
             }
-            auto mem = get_memory_from_pool(_engine, net_id, pool, node, layout, alloc_type, false, memory_dependencies, reset, curr_memory);
+            auto mem = get_memory_from_pool(_engine, net_id, pool, node, layout, alloc_type, false, memory_dependencies, reset, curr_memory, false, idx);
             // reusable_across_network is false here, so the block is not registered in the pool
             GPU_DEBUG_CODE(trace(false, "internal_not_reusable");)
             return mem;
@@ -4173,7 +4190,7 @@ memory::ptr primitive_inst::allocate_output(engine& _engine,
     if (route == alloc_route::POOL_AS_ROOT) {
         // P1-B-S: the holder of a promoted in-place concat class is the only pool user of the class (restrictions were merged by the class
         // level generator). Same call as the LEGACY_POOL branch below.
-        auto mem = get_memory_from_pool(_engine, net_id, pool, node, layout, alloc_type, reusable_across_network, memory_dependencies, reset, curr_memory);
+        auto mem = get_memory_from_pool(_engine, net_id, pool, node, layout, alloc_type, reusable_across_network, memory_dependencies, reset, curr_memory, false, idx);
         GPU_DEBUG_CODE(trace(node.get_program().get_config().get_enable_memory_pool() && reusable_across_network,
                              reusable_across_network ? "pool_class_root" : "not_reusable");)
         return mem;
@@ -4189,7 +4206,7 @@ memory::ptr primitive_inst::allocate_output(engine& _engine,
         GPU_DEBUG_CODE(trace(false, direct_reason);)
         return _engine.allocate_memory(layout, alloc_type, reset);
     }
-    auto mem = get_memory_from_pool(_engine, net_id, pool, node, layout, alloc_type, reusable_across_network, memory_dependencies, reset, curr_memory);
+    auto mem = get_memory_from_pool(_engine, net_id, pool, node, layout, alloc_type, reusable_across_network, memory_dependencies, reset, curr_memory, false, idx);
     GPU_DEBUG_CODE(trace(node.get_program().get_config().get_enable_memory_pool() && reusable_across_network, reusable_across_network ? "pool" : "not_reusable");)
     return mem;
 }
