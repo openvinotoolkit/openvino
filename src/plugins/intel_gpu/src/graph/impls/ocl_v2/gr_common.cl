@@ -364,10 +364,13 @@ KERNEL(gr_prescale)(const __global ushort* gain,
 #endif  // GR_PRESCALE
 
 #if GR_DEQUANT_INJECT
-// Dequantizes the compressed write-gate weight W_inject [N = C, K = C*D] (4-bit / 8-bit, scale / zp [G, N]) into a
-// row-major f16 scratch matrix with the arithmetic of the decompression graph: half(half(q - zp) * scale). W_inject has only C rows,
-// so there is no 16-row tile to share a scale block read; one work-item converts one element.
-// JIT: GR_DEQUANT_INJECT, GR_W_TYPE, GR_DQ_N (C), GR_DQ_K (C*D), GR_DQ_GS (group size along K). Dispatch: gws = [N * K], lws = [16].
+// Dequantizes the compressed write-gate weight W_inject [N = C, K = C*D] (4-bit / 8-bit, scale / zp [G, N]) into an f16 scratch
+// matrix with the arithmetic of the decompression graph: half(half(q - zp) * scale). W_inject has only C rows, so there is no 16-row
+// tile to share a scale block read; one work-item converts one element.
+// GR_DQ_PACKED: instead of row-major, the layout of the write-gate tile of the single READ kernel (GR_WD_PACKED in gr_read_dpas.cl): the
+// K32 tile layout of gr_dequant_weights with one 16-row tile, i.e. K32 step s is the 1 KB block at s * 512 halves, dword d of lane n
+// (row n < C) at d * 16 + n; the lanes C..15 are never read as a result.
+// JIT: GR_DEQUANT_INJECT, GR_W_TYPE, GR_DQ_N (C), GR_DQ_K (C*D), GR_DQ_GS (group size along K), GR_DQ_PACKED. Dispatch: gws = [N * K], lws = [16].
 #if GR_W_TYPE == GR_WT_F16
     #error "gr_common.cl: compressed weights only"
 #endif
@@ -395,9 +398,14 @@ KERNEL(gr_dequant_inject)(const __global uchar* w,
     // q - zp is exact in half; one RNE multiply by the scale, as in the decompression graph
     const half d = convert_half((int)q - (int)z);
 #if GR_DQ_GAIN
-    out[i] = as_ushort((d * as_half(scale[zi])) * as_half(gain[k]));
+    const ushort r = as_ushort((d * as_half(scale[zi])) * as_half(gain[k]));
 #else
-    out[i] = as_ushort(d * as_half(scale[zi]));
+    const ushort r = as_ushort(d * as_half(scale[zi]));
+#endif
+#if GR_DQ_PACKED
+    out[(k >> 5) * 512 + (((k & 31) >> 1) * 16 + n) * 2 + (k & 1)] = r;
+#else
+    out[i] = r;
 #endif
 }
 #endif  // GR_DEQUANT_INJECT

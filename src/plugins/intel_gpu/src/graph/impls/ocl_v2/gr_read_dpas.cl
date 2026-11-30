@@ -17,10 +17,13 @@
 //      GR_PRODUCE_WRITE_GATE, GR_WG_SIZE (subgroups), GR_RD_TM (8/16/32), GR_RD_NT, GR_NV_KD (phase 1 chunk halves / 16),
 //      GR_RD_SLM_GAIN (0 = gain from global, 1 = padded SLM copy, 2 = duplicated SLM copy), GR_P3_GB (optional: branches per
 //      phase-3 K loop).
-// GR_WD_PACKED (predequantized W_down only): the f16 W_down scratch is in the K32 tile layout of gr_dequant_weights
+// GR_WD_PACKED (predequantized weights only): the f16 W_down scratch is in the K32 tile layout of gr_dequant_weights
 //      (GR_DQ_PACKED), so the B operand of one 16-column tile and K32 step is one 1 KB block (two subgroup block reads) and a K32 step
 //      of the whole work-group reads L * 64 contiguous bytes. Row-major, every lane reads its own row (C*D * 2 bytes apart): one
-//      K32 step then touches L rows, i.e. L different pages, which makes the kernel very sensitive to TLB misses.
+//      K32 step then touches L rows, i.e. L different pages, which makes the kernel very sensitive to TLB misses. The W_inject scratch
+//      of the write-gate tile has the same layout with a single 16-row tile (rows C..15 are unused), so every B load is the same
+//      instruction pair and only the K32 step stride differs (k32_stride, per task): a per-load branch between the two layouts
+//      costs the folded-gain loop, which has no ALU work to hide the load latency, 1.8x (D = 2560) to 2.5x (D = 5120) on BMG.
 // Compressed weights (GR_W_TYPE 4-bit group 32 / 8-bit per-channel, gr_common.cl; no write gate): GR_WD_KCH / GR_WD_NRAW / GR_WD_RB and
 //      GR_WU_KCH / GR_WU_NRAW / GR_WU_RB give the k values per raw load, its dwords and the row bytes of W_down / W_up.
 // Dispatch: gws = [WG * 16, ceil(rows / TM), 1], lws = [WG * 16, 1, 1].
@@ -86,17 +89,14 @@
 #if GR_WD_PACKED
 // tile (K32 step s, column tile t) at (s * L / 16 + t) * 512 halves; dword i of lane l at i * 16 + l (gr_dequant_weights)
 #define GR_WD_K32_HALVES (GR_LOWRANK * 32)
+// the single-tile W_inject scratch of the write-gate tile: K32 steps one 16-row tile (512 halves) apart
+#define GR_WI_K32_HALVES 512
 #define GR_P2_LDP(dst, j, KK)                                                                                                      \
     {                                                                                                                              \
-        const __global uint* p_ = (const __global uint*)(brow[j] + (size_t)((KK) >> 5) * GR_WD_K32_HALVES);                        \
+        const __global uint* p_ = (const __global uint*)(brow[j] + (size_t)((KK) >> 5) * k32_stride);                              \
         dst = (uint16)(intel_sub_group_block_read8(p_), intel_sub_group_block_read8(p_ + 128));                                    \
     }
-#if GR_PRODUCE_WRITE_GATE
-// the write-gate tile reads the row-major W_inject scratch
-#define GR_P2_LDB(dst, j, KK) { if (is_wgate) { GR_P2_LDR(dst, j, KK); } else { GR_P2_LDP(dst, j, KK); } }
-#else
 #define GR_P2_LDB(dst, j, KK) GR_P2_LDP(dst, j, KK)
-#endif
 #else
 #define GR_P2_LDB(dst, j, KK) GR_P2_LDR(dst, j, KK)
 #endif
@@ -294,7 +294,8 @@ KERNEL(gr_read_dpas)(const __global ushort* residual,
 #if GR_W_TYPE == GR_WT_F16
 #if GR_WD_PACKED
 #if GR_PRODUCE_WRITE_GATE
-            brow[j] = is_wgate ? w + (size_t)row * GR_CD : w + (size_t)(n0 / 16 + j) * 512;
+            // the write-gate tile is the one 16-row tile of W_inject, whatever j (its second column tile is not used)
+            brow[j] = w + (is_wgate ? (size_t)0 : (size_t)(n0 / 16 + j) * 512);
 #else
             brow[j] = w + (size_t)(n0 / 16 + j) * 512;
 #endif
@@ -305,6 +306,14 @@ KERNEL(gr_read_dpas)(const __global ushort* residual,
             brow[j] = w_down + (size_t)row * GR_WD_RB;
 #endif
         }
+#if GR_WD_PACKED
+        // halves between two K32 steps of the tile this task reads: W_down has L / 16 tiles per step, the write-gate tile one
+#if GR_PRODUCE_WRITE_GATE
+        const uint k32_stride = is_wgate ? GR_WI_K32_HALVES : GR_WD_K32_HALVES;
+#else
+        const uint k32_stride = GR_WD_K32_HALVES;
+#endif
+#endif
 #if GR_W_TYPE != GR_WT_F16 && GR_WD_PERCH
         // one group: one scale / zp per output channel for the whole K
         half2 scv[GR_RD_NT];

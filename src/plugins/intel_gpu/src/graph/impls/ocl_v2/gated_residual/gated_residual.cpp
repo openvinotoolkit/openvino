@@ -1555,7 +1555,8 @@ private:
 /// Dequantizes the compressed W_inject into the f16 scratch matrix WI_F16, see gr_common.cl.
 class GrDequantInjectGenerator : public GrGenerator {
 public:
-    /// `fold`: for the single kernel, the gain folded in (GR_FOLD_GAIN); the gate kernels of the pipeline / oneDNN READ read Rbar
+    /// `fold`: for the single kernel, the gain folded in (GR_FOLD_GAIN) and the scratch in the packed write-gate tile layout of
+    /// gr_read_dpas.cl (GR_DQ_PACKED); the gate kernels of the pipeline / oneDNN READ read Rbar and a row-major scratch
     explicit GrDequantInjectGenerator(bool fold = false) : GrGenerator("gr_common", fold ? "inject_g" : "inject", /*large_grf=*/false), m_fold(fold) {}
 
 protected:
@@ -1565,6 +1566,7 @@ protected:
         const size_t k = desc->hc_count * desc->hidden_size;
         jit.make("GR_DEQUANT_INJECT", 1);
         jit.make("GR_DQ_GAIN", m_fold ? 1 : 0);
+        jit.make("GR_DQ_PACKED", m_fold ? 1 : 0);
         add_wq_format_constants(jit, params);
         jit.make("GR_DQ_N", desc->hc_count);
         jit.make("GR_DQ_K", k);
@@ -1809,8 +1811,9 @@ public:
             f16_buffer(!p.single, scratch_rows * desc->lowrank),  // T_SCRATCH
             f16_buffer(p.pd || p.fold, desc->lowrank * cd),       // WD_F16
             f16_buffer(p.pd || p.pd_up, cd * desc->lowrank),      // WU_F16
-            f16_buffer(p.dq_inject || (p.fold && desc->produce_write_gate), desc->hc_count * cd),
-        };  // WI_F16
+            // WI_F16: row-major [C, C*D]; for the single kernel on predequantized weights the packed one-tile layout (16 rows)
+            f16_buffer(p.dq_inject || (p.fold && desc->produce_write_gate), (p.pd && p.single ? gr_dpas_n : desc->hc_count) * cd),
+        };
 #ifdef ENABLE_ONEDNN_FOR_GPU
         if (p.onednn) {
             const auto scratchpad = gr_onednn::down_scratchpad_bytes(params.get_program().get_engine(), onednn_down_problem(params, rows));
