@@ -8,6 +8,7 @@
 #include <functional>
 #include <ios>
 #include <memory>
+#include <optional>
 #include <ostream>
 #include <streambuf>
 #include <string>
@@ -17,7 +18,6 @@
 #include "openvino/core/model.hpp"
 #include "openvino/runtime/hsm_model_struct.hpp"
 #include "openvino/runtime/hsm_writer.hpp"
-#include "openvino/runtime/shared_buffer.hpp"
 #include "openvino/util/memory.hpp"
 #include "utils/graph_serializer/hsm_common.hpp"
 #include "utils/graph_serializer/serializer.hpp"
@@ -58,7 +58,7 @@ private:
 };
 
 // One serialization pass feeds both sections: write_weights() streams the constants out as they are produced and
-// keeps the (small) XML for write_model(), so the encoders must run in that order.
+// keeps the (small) XML for model_xml(), so the encoders must run in that order.
 class HsmModelSerialization {
 public:
     HsmModelSerialization(std::shared_ptr<ov::Model> model,
@@ -71,9 +71,9 @@ public:
     void write_weights(const runtime::hsm::SectionSink& sink) {
         SinkStreamBuf weights_buf{sink};
         std::ostream weights(&weights_buf);
-        auto xml_text = std::make_shared<std::string>();
+        std::string xml_text;
         SinkStreamBuf xml_buf{[&xml_text](ov::util::MemoryView chunk) {
-            xml_text->append(reinterpret_cast<const char*>(chunk.data()), chunk.size());
+            xml_text.append(reinterpret_cast<const char*>(chunk.data()), chunk.size());
         }};
         std::ostream xml(&xml_buf);
         serialize_model(m_model, weights, xml, m_encrypt_fn, m_weightless_mode);
@@ -81,17 +81,16 @@ public:
         m_xml = std::move(xml_text);
     }
 
-    std::shared_ptr<ov::AlignedBuffer> write_model() {
+    ov::util::MemoryView model_xml() const {
         OPENVINO_ASSERT(m_xml, "[CPU] The weights section must be encoded before the model section.");
-        auto xml = std::exchange(m_xml, nullptr);
-        return std::make_shared<ov::SharedBuffer<std::shared_ptr<std::string>>>(xml->data(), xml->size(), xml);
+        return ov::util::as_memory_view(*m_xml);
     }
 
 private:
     std::shared_ptr<ov::Model> m_model;
     ModelSerializer::CacheEncrypt m_encrypt_fn;
     bool m_weightless_mode;
-    std::shared_ptr<std::string> m_xml;
+    std::optional<std::string> m_xml;
 };
 
 class FunctionEncoder final : public runtime::hsm::ISectionEncoder {
@@ -119,7 +118,7 @@ HsmWriterHandler::HsmWriterHandler(std::shared_ptr<ov::Model> model,
         serialization->write_weights(sink);
     });
     m_model_encoder = std::make_shared<runtime::hsm::ModelStructEncoder>([serialization] {
-        return serialization->write_model();
+        return serialization->model_xml();
     });
 }
 
