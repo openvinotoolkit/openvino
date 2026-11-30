@@ -1333,7 +1333,7 @@ int get_model_prefer_threads(const int num_streams,
         (void)isaSpecificThreshold;
 #else
 
-        bool granite_rapids_refinements = false;
+        [[maybe_unused]] bool granite_rapids_refinements = false;
         if (isaSpecificThreshold == -1) {
 #    if defined(OPENVINO_ARCH_X86) || defined(OPENVINO_ARCH_X86_64)
             const auto effective_isa = dnnl::get_effective_cpu_isa();

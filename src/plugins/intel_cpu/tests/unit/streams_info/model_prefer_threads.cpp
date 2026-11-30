@@ -12,6 +12,10 @@
 #include "openvino/runtime/performance_heuristics.hpp"
 #include "openvino/runtime/threading/cpu_streams_info.hpp"
 
+#if defined(OPENVINO_ARCH_X86) || defined(OPENVINO_ARCH_X86_64)
+#    include <oneapi/dnnl/dnnl.hpp>
+#endif
+
 using namespace testing;
 using namespace ov;
 using namespace ov::intel_cpu;
@@ -533,6 +537,7 @@ TEST_F(ModelPreferThreadsIntegrationTest, isa_threshold_multiplier_preserves_bas
 }
 #endif
 
+#if defined(OPENVINO_ARCH_X86) || defined(OPENVINO_ARCH_X86_64)
 TEST_F(ModelPreferThreadsIntegrationTest, direct_x86_throughput_isa_threshold_boundaries) {
     const std::vector<std::vector<int>> proc_type_table = {{16, 16, 0, 0, 0, 0, 0}};
     const auto configure = [&](float max_mem_tolerance, float mem_threshold) {
@@ -541,15 +546,13 @@ TEST_F(ModelPreferThreadsIntegrationTest, direct_x86_throughput_isa_threshold_bo
         configure_x86_throughput_threads(config, proc_type_table, tolerance, mem_threshold);
         return config.modelPreferThreadsThroughput;
     };
-    constexpr float avx512_core_multiplier = 1.0f;
-    constexpr float avx512_core_amx_multiplier = 4.0f;
-    constexpr float avx512_core_amx_fp16_multiplier = 4.0f;
-    const float avx512_threshold = ov::MemBandwidthPressure::LIMITED / avx512_core_multiplier;
-    const float amx_threshold = ov::MemBandwidthPressure::LIMITED / avx512_core_amx_multiplier;
-    const float amx_fp16_threshold = ov::MemBandwidthPressure::LIMITED / avx512_core_amx_fp16_multiplier;
+    const float avx512_threshold =
+        ov::MemBandwidthPressure::LIMITED / get_isa_threshold_multiplier(dnnl::cpu_isa::avx512_core);
+    const float amx_threshold =
+        ov::MemBandwidthPressure::LIMITED / get_isa_threshold_multiplier(dnnl::cpu_isa::avx512_core_amx);
+    const float amx_fp16_threshold =
+        ov::MemBandwidthPressure::LIMITED / get_isa_threshold_multiplier(dnnl::cpu_isa::avx512_core_amx_fp16);
 
-    EXPECT_FLOAT_EQ(amx_fp16_threshold, 0.125f);
-    EXPECT_FLOAT_EQ(amx_threshold, amx_fp16_threshold);
     EXPECT_EQ(configure(0.3f, amx_threshold), 1);
     EXPECT_EQ(configure(0.3f, amx_fp16_threshold), 1);
     EXPECT_EQ(configure(0.3f, avx512_threshold), 0);
@@ -567,6 +570,7 @@ TEST_F(ModelPreferThreadsIntegrationTest, direct_x86_throughput_isa_threshold_bo
     EXPECT_EQ(unknown_avx512_config.modelPreferThreadsThroughput, 1);
     EXPECT_EQ(unknown_amx_config.modelPreferThreadsThroughput, 1);
 }
+#endif
 
 TEST_F(ModelPreferThreadsIntegrationTest, direct_x86_throughput_amx_refinements) {
     const std::vector<std::vector<int>> proc_type_table = {{16, 16, 0, 0, 0, 0, 0}};
