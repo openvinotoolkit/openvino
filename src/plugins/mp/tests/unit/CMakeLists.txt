@@ -23,9 +23,6 @@ target_link_libraries(${TARGET_NAME} PRIVATE
     common_test_utils
     gtest_main)
 
-set_target_properties(${TARGET_NAME} PROPERTIES
-    RUNTIME_OUTPUT_DIRECTORY "${OpenVINO_SOURCE_DIR}/bin/intel64/$<CONFIG>")
-
 add_test(NAME ${TARGET_NAME} COMMAND ${TARGET_NAME})
 set_tests_properties(${TARGET_NAME} PROPERTIES LABELS "MP")
 

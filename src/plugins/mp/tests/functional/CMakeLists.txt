@@ -30,8 +30,5 @@ if(ENABLE_INTEL_GPU)
     add_dependencies(${TARGET_NAME} openvino_intel_gpu_plugin)
 endif()
 
-set_target_properties(${TARGET_NAME} PROPERTIES
-    RUNTIME_OUTPUT_DIRECTORY "${OpenVINO_SOURCE_DIR}/bin/intel64/$<CONFIG>")
-
 add_test(NAME ${TARGET_NAME} COMMAND ${TARGET_NAME})
 set_tests_properties(${TARGET_NAME} PROPERTIES LABELS "MP")

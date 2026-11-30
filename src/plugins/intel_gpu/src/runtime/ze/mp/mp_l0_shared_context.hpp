@@ -17,16 +17,16 @@ namespace mp {
 // tensor-parallel execution. Each rank's RemoteContextImpl adopts this context
 // (with non-owning semantics) and holds a reference, as does the group's
 // coordinator, so it lives until the last of them is released.
-struct TPL0SharedContext {
+struct MPL0SharedContext {
     ze_driver_handle_t              driver{nullptr};
     std::vector<ze_device_handle_t> devices;  // rank order
     ze_context_handle_t             context{nullptr};
 
-    TPL0SharedContext() = default;
-    TPL0SharedContext(const TPL0SharedContext&) = delete;
-    TPL0SharedContext& operator=(const TPL0SharedContext&) = delete;
+    MPL0SharedContext() = default;
+    MPL0SharedContext(const MPL0SharedContext&) = delete;
+    MPL0SharedContext& operator=(const MPL0SharedContext&) = delete;
 
-    ~TPL0SharedContext() {
+    ~MPL0SharedContext() {
         if (context) {
             ov::zeContextDestroy(context);
             context = nullptr;
@@ -34,14 +34,14 @@ struct TPL0SharedContext {
     }
 };
 
-using TPL0SharedContextPtr = std::shared_ptr<TPL0SharedContext>;
+using MPL0SharedContextPtr = std::shared_ptr<MPL0SharedContext>;
 
 /// The shared context over `devices` (rank order, all on `driver`), created on
 /// first request and reused by every later one while anyone still holds it.
 /// Every rank of a group asks for the same list, so they all land on one
 /// context, which is what cross-device copies require. A different rank order
 /// is a different group and gets a context of its own.
-TPL0SharedContextPtr acquire_shared_context(ze_driver_handle_t driver, const std::vector<ze_device_handle_t>& devices);
+MPL0SharedContextPtr acquire_shared_context(ze_driver_handle_t driver, const std::vector<ze_device_handle_t>& devices);
 
 }  // namespace mp
 }  // namespace ze

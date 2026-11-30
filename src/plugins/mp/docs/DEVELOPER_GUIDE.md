@@ -13,19 +13,22 @@ make -j$(nproc) openvino_mp_plugin
 
 `GPU_RT_TYPE` defaults to `OCL`, so leaving it out fails configuration outright.
 `L0` is an alias for `ZE`; both work and are normalized to `ZE`. `COMBINED`
-works too: the TP code is built into its Level Zero twin only, and the OpenCL
+works too: the MP code is built into its Level Zero twin only, and the OpenCL
 twin refuses an MP context.
 The collectives run on Level Zero inside intel_gpu, which an OpenCL-backed
 intel_gpu cannot do.
 
 `ENABLE_INTEL_GPU` must be on as well. It is on by default where the GPU plugin
-is supported at all. With `ENABLE_MP` intel_gpu compiles its TP code: the
-collective primitives and the communicator under `src/runtime/ze/tp/`
+is supported at all. With `ENABLE_MP` intel_gpu compiles its MP code: the
+collective primitives and the communicator under `src/runtime/ze/mp/`
 (`ENABLE_MP` is defined for every target of the Level Zero stack, in
 `ov_gpu_set_runtime_interface_for`). Without it none of that code is built.
 
-Produces `bin/intel64/Release/libopenvino_mp_plugin.so` and
-registers `TP` in `plugins.xml`.
+Produces `bin/intel64/Release/libopenvino_mp_plugin.so`, registered as the
+device `MP` (the list of plugins is fixed when OpenVINO is built).
+
+The public properties are in `src/inference/include/openvino/runtime/mp/properties.hpp`
+(`ov::mp`), as for the other plugins, and in Python in `openvino.properties.mp`.
 
 The MP plugin's debug option tier needs `-DENABLE_MP_DEBUG_CAPS=ON` (implied by
 `-DENABLE_DEBUG_CAPS=ON`). Without it the debug options do not exist at all,
@@ -64,28 +67,28 @@ for the current file layout. Key entry points:
 | `src/compiled_model.cpp`        | `export_model` / state plumbing / port derivation.                                                                                                                               |
 | `src/mp_blob.hpp`               | The container format shared by export and import.                                                                                                                                |
 | `src/mp_config.cpp`             | Device-name resolution and validation.                                                                                                                                           |
-| `include/tp/options.inl`    | The option table: defaults, validators, tiers.                                                                                                                                   |
-| intel_gpu `src/plugin/plugin.cpp` | `Plugin::create_tp_context` — the MP context from the `ov::mp::internal` parameters; `Graph::bind_collectives` in `graph.cpp` binds a model to it.                            |
-| intel_gpu `src/runtime/ze/tp/`  | `rank_communicator.cpp` (publish, connect, bind, group registry), `group_state.cpp` (the group's resources: call rendezvous, staging, peer events, fallback queues, watchdog, profiling report), `collective_backend.cpp` (backend names, the `L0_P2P` support check, resolving `AUTO`), `tp_l0_shared_context.cpp`. |
+| `include/mp/options.inl`    | The option table: defaults, validators, tiers.                                                                                                                                   |
+| intel_gpu `src/plugin/plugin.cpp` | `Plugin::create_mp_context` — the MP context from the `ov::mp::internal` parameters; `Graph::bind_collectives` in `graph.cpp` binds a model to it.                            |
+| intel_gpu `src/runtime/ze/mp/`  | `rank_communicator.cpp` (publish, connect, bind, group registry), `group_state.cpp` (the group's resources: call rendezvous, staging, peer events, fallback queues, watchdog, profiling report), `collective_backend.cpp` (backend names, the `L0_P2P` support check, resolving `AUTO`), `mp_l0_shared_context.cpp`. |
 | intel_gpu `impls/ocl_v2/tp/`, `impls/ocl_v2/tp_allreduce.cl` | `tp_allreduce.*`: the AllReduce impl, builds the reduction kernel with the model. `tp_allreduce_recorder.*`: the three schedules, their staging layout and the chunking of messages larger than a fixed staging. `tp_gather_recorder.*`: the gather's band copies into the root's output and its `ready` handshake. `tp_recording.*`: a primitive instance's command lists, completion events and splice. `tp_common.hpp`: what the impls and the recorders share (overflow-checked sizes, timestamps, the abort guard, the MP channel and the model queue of a network). Registered from `graph/registry/tp_allreduce_impls.cpp`. |
 | intel_gpu `impls/ocl_v2/tp/tp_gather.*`  | The gather impl (no kernel); runs `TPGatherRecorder`. Registered from `graph/registry/tp_gather_impls.cpp`. |
 
 ## Tunables
 
 They are plugin options, not bare environment reads: the table lives in
-`include/tp/options.inl` and the X-macro there gives each entry a typed
+`include/mp/options.inl` and the X-macro there gives each entry a typed
 getter, a default, validation, and environment support. An
 option's environment variable is `OV_` plus its property key.
 
-The device list (`"MP:GPU.0,GPU.1"`), `MP_COMMUNICATION_TIMEOUT_MS` and
-`MP_COMMUNICATION_BUFFER_SIZE` are
+The device list (`"MP:GPU.0,GPU.1"`), `MP_PARALLELISM`, `MP_COMMUNICATION_BACKEND`,
+`MP_COMMUNICATION_TIMEOUT_MS` and `MP_COMMUNICATION_BUFFER_SIZE` are
 documented in [USER_GUIDE.md § Configuration Properties](USER_GUIDE.md#configuration-properties).
 Everything below is reachable through the environment only.
 
 The collectives are tuned in intel_gpu, which runs them: the `GPU_MP_*`
 options, environment `OV_GPU_MP_*`. They are read when a rank context is
 created. Each plugin reads only its own options: the MP plugin does not know
-which device plugin runs its ranks, so it passes none of them down. The TP
+which device plugin runs its ranks, so it passes none of them down. The MP
 plugin's own timings (per-stage infer breakdown, per-rank time, dispatch) are
 ITT tasks, see below.
 
@@ -118,7 +121,7 @@ so the guarded code folds away instead of costing a branch.
 |                               | Adds a kernel-timestamp query per collective, so host figures from such a run are not comparable with a HOST run -- which is why it does not print them.    |                                                      |
 | `OV_GPU_MP_PROFILING=ALL`     | Both of the above.                                                                                                                                          |                                                      |
 | `OV_GPU_MP_DUMP_PERIOD=N`     | Inferences per report of the collectives (an inference runs every collective of the model once). Each report covers only its own N inferences. Unset: one report per inference. | `1` to see a prefill and a decode step apart; larger to average a steady decode. |
-| `OV_GPU_MP_DUMP_PROFILING_DATA_PATH=<dir>` | With `OV_GPU_MP_PROFILING` set: `tp_collectives_<N>ranks_<k>.csv`, a row per AllReduce call and rank -- `host` rows (HOST): schedule, bytes, how late the rank arrived, rendezvous and hand-over time; `device` rows (DEVICE): the queue time of the call's splice and the model's device time since the previous collective, read when the recording is reused (the last call of each collective has none). `collective` is the collective's id and `name` its primitive, `call` is the collective's call number, one per inference, so per-inference and per-rank sums are a group-by. | Stragglers, a step that is slower than the others, anything an average hides. HOST costs nothing measurable; ALL with the CSV adds a small per-token cost. |
+| `OV_GPU_MP_DUMP_PROFILING_DATA_PATH=<dir>` | With `OV_GPU_MP_PROFILING` set: `mp_collectives_<N>ranks_<k>.csv`, a row per AllReduce call and rank -- `host` rows (HOST): schedule, bytes, how late the rank arrived, rendezvous and hand-over time; `device` rows (DEVICE): the queue time of the call's splice and the model's device time since the previous collective, read when the recording is reused (the last call of each collective has none). `collective` is the collective's id and `name` its primitive, `call` is the collective's call number, one per inference, so per-inference and per-rank sums are a group-by. | Stragglers, a step that is slower than the others, anything an average hides. HOST costs nothing measurable; ALL with the CSV adds a small per-token cost. |
 | `OV_MP_TP_DUMP_SHARDING_STATES=<dir>` | `compile_model` writes `tp_sharding_states_<model>_<N>ranks.txt`: the blocks found, the linear layers left whole, then every node of the analyzed model that is split or annotated with its state (Split layout per rank, Partial, rank-dependent sizes), where the state comes from, and its `tp_role` / `tp_shard`. On a verification failure the states up to the failing node, then the error. | A model fails the verification, or a new block pass is being written. |
 
 The analyzed model and the rank models before their device compilation are not an MP option: the pass
@@ -136,10 +139,10 @@ nothing measurable without a collector attached) cover the rest for VTune or any
 
 | Domain | Tasks |
 |---|---|
-| `ov::mp::plugin` | `TP::compile_model`, `TP::check_collective_support`, `TP::create_rank_contexts`, `TP::compile_rank` (one per rank, in rank order), `TP::import_model`, `TP::export_model` |
-| `ov::mp::transforms` | `TPLayerAnalyzer` > `TPBlockPasses`, `TPShardingVerifier`; `TPWeightShardingPass`, `TPInsertCollectives` (per rank) |
-| `ov::mp::inference` | `TP::infer` > `TP::set_rank_inputs`, `TP::run_ranks` > `TP::rank_infer` (on each rank's worker thread), `TP::collect_outputs`; `TP::state_reset` / `state_set` / `state_get` |
-| `ov::mp::collective` (GPU) | per call on the rank's thread: `tp_allreduce_rendezvous`, `tp_allreduce_wait_previous_splice`, `tp_allreduce_record` (only when it re-records), `tp_allreduce_append` or `tp_allreduce_execute_sync`; `tp_gather_rendezvous`, `tp_gather_append`; `tp_communicator_connect`, `tp_staging_grow` |
+| `ov::mp::plugin` | `MP::compile_model`, `MP::check_collective_support`, `MP::create_rank_contexts`, `MP::compile_rank` (one per rank, in rank order), `MP::import_model`, `MP::export_model` |
+| `ov::mp::tp::transforms` | `TPLayerAnalyzer` > `TPBlockPasses`, `TPShardingVerifier`; `TPWeightShardingPass`, `TPInsertCollectives` (per rank) |
+| `ov::mp::inference` | `MP::infer` > `MP::set_rank_inputs`, `MP::run_ranks` > `MP::rank_infer` (on each rank's worker thread), `MP::collect_outputs`; `MP::state_reset` / `state_set` / `state_get` |
+| `ov::mp::collective` (GPU) | per call on the rank's thread: `tp_allreduce_rendezvous`, `tp_allreduce_wait_previous_splice`, `tp_allreduce_record` (only when it re-records), `tp_allreduce_append` or `tp_allreduce_execute_sync`; `tp_gather_rendezvous`, `tp_gather_append`; `mp_communicator_connect`, `mp_staging_grow` |
 
 Without VTune, the ITT API's reference collector logs every task: build
 `thirdparty/ittapi/ittapi/src/ittnotify_refcol/itt_refcol_impl.c` as a shared library and set
@@ -166,23 +169,23 @@ Profile output anatomy (one block per `GPU_MP_DUMP_PERIOD` inferences, covering 
 per-call figures are divided by the window's AllReduce calls):
 
 ```
-[GPU][TP][REPORT] inferences A..B: N AllReduce calls on rank 0, payload mean …KiB
-[GPU][TP][RANK|host] calls=…  arrival spread=…us/call
-[GPU][TP][RANK|host]   rank N: late=…us arrived_last=…%  ph1=…us ph2=…us  segment mean=…us min=…us max=…us
-[GPU][TP][RANK|host]     ph1 staging check=…us  ph2 split: record=…us(Nx) evt_wait=…us evt_reset=…us(Nx, blocked Nx) append=…us rest=…us
-[GPU][TP][RANK|host]     run-ahead: mean=… splices max=…
-[GPU][TP][TOTAL|host] r0 calls=…  rebuilds=… records=…  totals: … per-call: …
-[GPU][TP][TOTAL|host]   schedule of N recordings: pair=… ring=… halving=…
-[GPU][TP][TOTAL|host]   chunked: calls=… chunks/call=… max=…
-[GPU][TP][TOTAL|host]   record breakdown: records=… per-record=…ms (drain=… reset=… append=… close=…)
-[GPU][TP][TOTAL|host]   scratch: payload_capacity=…MB total=…MB grows=… allocations=… stall=…ms fixed=…MB
-[GPU][TP][TOTAL|host]   gather rank N: calls=… spliced=… records=… barrier=…us append=…us close=…ms total
-[GPU][TP][RANK|dev] of the calls handed over in inferences A..B schedule=… world=…
-[GPU][TP][RANK|dev]   rank N: queue busy mean=…us max=…us(cid N)  sent=…MB/call effective=… GB/s (N samples)
-[GPU][TP][RANK|dev]     queue busy under: p50=…us p90=…us p99=…us
-[GPU][TP][RANK|dev]     between collectives: model=…us -> collectives own …% of device time (N gaps)
-[GPU][TP][TOTAL|dev] across N ranks: sent=…MB/call aggregate=… GB/s
-[GPU][TP][RANK|dev]   gather rank N: queue busy mean=…us max=…us  sent=…MB/call (N samples)
+[GPU][MP][REPORT] inferences A..B: N AllReduce calls on rank 0, payload mean …KiB
+[GPU][MP][RANK|host] calls=…  arrival spread=…us/call
+[GPU][MP][RANK|host]   rank N: late=…us arrived_last=…%  ph1=…us ph2=…us  segment mean=…us min=…us max=…us
+[GPU][MP][RANK|host]     ph1 staging check=…us  ph2 split: record=…us(Nx) evt_wait=…us evt_reset=…us(Nx, blocked Nx) append=…us rest=…us
+[GPU][MP][RANK|host]     run-ahead: mean=… splices max=…
+[GPU][MP][TOTAL|host] r0 calls=…  rebuilds=… records=…  totals: … per-call: …
+[GPU][MP][TOTAL|host]   schedule of N recordings: pair=… ring=… halving=…
+[GPU][MP][TOTAL|host]   chunked: calls=… chunks/call=… max=…
+[GPU][MP][TOTAL|host]   record breakdown: records=… per-record=…ms (drain=… reset=… append=… close=…)
+[GPU][MP][TOTAL|host]   scratch: payload_capacity=…MB total=…MB grows=… allocations=… stall=…ms fixed=…MB
+[GPU][MP][TOTAL|host]   gather rank N: calls=… spliced=… records=… barrier=…us append=…us close=…ms total
+[GPU][MP][RANK|dev] of the calls handed over in inferences A..B schedule=… world=…
+[GPU][MP][RANK|dev]   rank N: queue busy mean=…us max=…us(cid N)  sent=…MB/call effective=… GB/s (N samples)
+[GPU][MP][RANK|dev]     queue busy under: p50=…us p90=…us p99=…us
+[GPU][MP][RANK|dev]     between collectives: model=…us -> collectives own …% of device time (N gaps)
+[GPU][MP][TOTAL|dev] across N ranks: sent=…MB/call aggregate=… GB/s
+[GPU][MP][RANK|dev]   gather rank N: queue busy mean=…us max=…us  sent=…MB/call (N samples)
 ```
 
 The tags say what the numbers are about and where they came from.
@@ -276,40 +279,40 @@ support reasons come from the device plugin's own queries
 
 | Suite                     | What it covers                                                                                                                           |
 |---------------------------|------------------------------------------------------------------------------------------------------------------------------------------|
-| `TP/TPAccuracyTest`       | Compiles the same synthetic block on one rank device and on TP, feeds both the same input and compares outputs.                          |
+| `TP/TPAccuracyTest`       | Compiles the same synthetic block on one rank device and on MP, feeds both the same input and compares outputs.                          |
 |                           | Parametrized over world size {2, 3, 4} and precision {f16, f32};                                                                         |
 |                           | Precision is pinned on both sides, because left alone the GPU picks f16 and one ULP there is the same magnitude as a real sharding error |
 | `TPPagedAttentionTest`    | PagedAttention path at world size 2 through `ov::plugin_managed_cache`: offered only for PA models, the model-level group,                |
 |                           | allocate/reallocate/deallocate, available memory following the allocation, a failed reallocation keeping the cache, cache ports          |
 |                           | refused, no inference without a cache; prefill and two-step accuracy against a single device (requests created before and after the    |
 |                           | allocation, a reallocation in between), copy_blocks and zero_blocks checked through decode numerics                                    |
-| `MPSerializationTest`     | export/import round-trip, cache entries per topology and per rank property, foreign and truncated blobs, weightless caching             |
-| `MPDeviceNameTest`        | The device name and the config, refused before any device is touched: too few devices, mixed types, empty entries, several streams, linear attention, unknown strategy |
-| `MPDevicePropertiesTest`  | Properties reaching the ranks, the device plugin's refusals with its reasons, weights that do not fit a nearly full device, the named backend, host tensors of the MP context, two TP models over the same devices |
-| `MPOptionsTest`, `MPOptionsOnDevicesTest` | The listed options, the timeout validation, a fixed staging and input staging end to end, `reset_state`; with TP debug caps the unsharded LM head and the sharding-state dump |
+| `MPSerializationTest`     | export/import round-trip, cache entries per topology and per rank property, foreign and truncated blobs, an import asking for another parallelism, weightless caching |
+| `MPDeviceNameTest`        | The device name and the config, refused before any device is touched: too few devices, mixed types, empty entries, several streams, linear attention, the parallelism missing, not supported or unknown |
+| `MPDevicePropertiesTest`  | Properties reaching the ranks, the device plugin's refusals with its reasons and the backends it has, weights that do not fit a nearly full device, the named backend, host tensors of the MP context, two MP models over the same devices |
+| `MPOptionsTest`, `MPOptionsOnDevicesTest` | The listed options, the parallelism as a caching property and set on the plugin, the timeout validation, a fixed staging and input staging end to end, `reset_state`; with MP debug caps the unsharded LM head and the sharding-state dump |
 
 ### The collective contract: `MPCollectiveContractTest` (shared)
 
 `src/tests/functional/plugin/shared/{include,src}/behavior/mp/collective_contract.*`:
-what a device plugin taking TP ranks guarantees and the op contract, driven through the
+what a device plugin taking MP ranks guarantees and the op contract, driven through the
 `ov::mp::internal` properties only -- MP contexts from `create_context()`,
 hand-sharded rank models with `TPAllReduce` / `TPGather`, no MP plugin. A
-device plugin that wants to take TP ranks instantiates it with its device type
+device plugin that wants to take MP ranks instantiates it with its device type
 and world sizes; intel_gpu does in
 `tests/functional/shared_tests_instances/behavior/mp/collective_contract.cpp`
-(`ov_gpu_func_tests`, `smoke_TP/MPCollectiveContractTest.*`, 2-4 ranks). What
+(`ov_gpu_func_tests`, `smoke_MP/MPCollectiveContractTest.*`, 2-4 ranks). What
 a device may or may not support (MAX / MIN, other groups, the gather, several
 ranks on one device) is checked as "computed exactly or refused".
 
-What a device plugin taking TP ranks guarantees, in the order of the test file:
+What a device plugin taking MP ranks guarantees, in the order of the test file:
 
 | Area                 | The device plugin                                                                                                       |
 |----------------------|-------------------------------------------------------------------------------------------------------------------------|
-| MP context creation  | creates an MP context from the contract parameters without waiting for the other ranks, and rejects a wrong device, an unknown backend (listing the valid ones), an unknown parameter or a missing group |
+| MP context creation  | creates an MP context from the contract parameters without waiting for the other ranks, and rejects a wrong device, an unknown backend, an unknown parameter or a missing group |
 | Compile and import   | compiles and imports rank models with the context; a collective needs an MP context and the context's rank and world size |
-| Binding              | binds collectives only through the context: the TP parameters are not a compile config                                 |
+| Binding              | binds collectives only through the context: the MP parameters are not a compile config                                 |
 | Collective ops       | runs the ops as their contract says: AllReduce within tolerance and bitwise equal on all ranks, other reduce ops and groups exact or refused, ids unique, ranks at different collectives fail the call, the gather on the root or refused, graph order over many inferences |
-| Queries              | answers `MP_COMMUNICATION_BACKENDS` / `MP_COMMUNICATION_SUPPORT` without throwing, consistently with what the contexts accept |
+| Queries              | answers `MP_COMMUNICATION_BACKENDS` / `MP_COMMUNICATION_SUPPORT` without throwing, consistently with what the contexts accept; a refusal names the backend asked for |
 | Channels             | refuses a model whose streams do not fit the context's channels                                                        |
 | Timeout              | times out the setup and a call the peers never join, and keeps the group failed afterwards                             |
 | Host tensors         | reads host tensors of any rank's context on every rank                                                                 |
@@ -325,19 +328,19 @@ What a device plugin taking TP ranks guarantees, in the order of the test file:
 | `ov_gpu_unit_tests` `TPCollectivesTest`   | AllReduce and gather correctness on f16/bf16/f32 with the model's `tp_allreduce.cl`; one f32 rounding per step; all ranks bitwise equal; recording reuse across shifting pointers, sizes and dtypes; scratch growth; chunking through a fixed staging; in-place operation; | yes, >=2   |
 |                                           | allocation churn; wider worlds; ring and halving agreeing on the same payload and the ceiling where one flips to the other;             |            |
 |                                           | the spliced path matching the blocking one; timeout, abort and watchdog behaviour                                                       |            |
-| `ov_gpu_func_tests` `GPUMPContextTest`    | What the GPU adds to the contract: the `L0_P2P` backend, `GPU_MP_*` options as context parameters, its limits (one channel, one model per channel, SUM only, group 0 only), ranks disagreeing on the staging size, `memory_statistics`, and its messages | yes, >=2 |
+| `ov_gpu_func_tests` `GPUMPContextTest`    | What the GPU adds to the contract: the `L0_P2P` backend, `GPU_MP_*` options as context parameters, its limits (one channel, one model per channel, SUM only, group 0 only), ranks disagreeing on the staging size, `memory_statistics`, and its messages (a refused context lists the backends the devices have) | yes, >=2 |
 
 The unit suites need no device at all; the others skip when the machine has
 fewer devices than the world size they ask for.
 
 ### Running them
 
-The binaries are built into `bin/intel64/<CONFIG>`; the TP ones register with
-CTest under the `TP` label:
+The binaries are built into `bin/intel64/<CONFIG>`; the MP ones register with
+CTest under the `MP` label:
 
 ```bash
 cmake --build . --target ov_mp_unit_tests ov_mp_func_tests ov_gpu_unit_tests ov_gpu_func_tests -j$(nproc)
-ctest -L TP
+ctest -L MP
 ```
 
 CTest runs each binary whole, which is needed for a sanity check and
@@ -370,13 +373,13 @@ start at all:
 
 - `ov_mp_unit_tests` links the transformations library `openvino_mp_transformations` --
   the plugin is a MODULE and exports nothing -- so it never loads
-  `libopenvino_mp_plugin.so` and does not care about `plugins.xml`.
+  `libopenvino_mp_plugin.so`.
 - `ov_gpu_unit_tests` links the intel_gpu runtime statically and talks to
   Level Zero and OpenCL directly; `TPCollectivesTest` is in it only in a
   build with `ENABLE_MP` on the Level Zero runtime.
 - `ov_mp_func_tests` goes through `ov::Core` and needs `openvino_mp_plugin`
   and the rank devices' plugin present and registered.
-- `ov_gpu_func_tests` has the TP suites only in a build with `ENABLE_MP`.
+- `ov_gpu_func_tests` has the MP suites only in a build with `ENABLE_MP`.
 
 ## Level Zero Pitfalls
 
@@ -395,7 +398,7 @@ error anywhere is almost always this rule being violated.
 Cross-device copies and events only work when the USM allocations and
 the event pool come from a single `ze_context` created over all
 participating devices (`zeContextCreateEx`). intel_gpu creates it once per
-device list (`acquire_shared_context` in `tp_l0_shared_context.cpp`) and
+device list (`acquire_shared_context` in `mp_l0_shared_context.cpp`) and
 every rank context of the group sits on it.
 
 ### Topology cost
@@ -453,8 +456,8 @@ Find it first. `OV_GPU_VALIDATE_OUTPUT_BUFFER=1` (the GPU plugin's own option) c
 every primitive of every rank, the `tp_allreduce` ones included, for inf / NaN and names the first
 one; `OV_GPU_MP_TP_VALIDATE_ALLREDUCE_OUTPUT=1` compares a checksum of every AllReduce output across the
 ranks -- they must be bit-identical -- and names the collective and the call where they differ
-(`[GPU][TP][CHECK] AllReduce output differs across ranks: <name> (collective 24, call 0): r0=0x.. r1=0x..`,
-the first 20, then a count at the end: `[GPU][TP][CHECK] AllReduce outputs compared across 4 ranks: 98304
+(`[GPU][MP][CHECK] AllReduce output differs across ranks: <name> (collective 24, call 0): r0=0x.. r1=0x..`,
+the first 20, then a count at the end: `[GPU][MP][CHECK] AllReduce outputs compared across 4 ranks: 98304
 calls, 0 differ`). Both drain the queue at every check, so the run is many times slower: use them
 to find the collective, not to time anything.
 
@@ -533,7 +536,7 @@ To support a new pattern:
    `tests/unit/rank_passes_test.cpp`, and a GPU accuracy test in
    `tests/functional/accuracy_test.cpp` -- the only test that shows the numbers are right.
 
-## Adding a New TP Op
+## Adding a New Collective Op
 
 The plugin defines exactly two ops, `TPAllReduce` and `TPGather`, and
 both are inserted by `TPInsertCollectives`. To add a third:
@@ -562,8 +565,10 @@ both are inserted by `TPInsertCollectives`. To add a third:
 
 ## Layout Conventions
 
-- Headers under `include/tp/` belong to this plugin alone; nothing in
+- Headers under `include/mp/` belong to this plugin alone; nothing in
   intel_gpu includes them, and this plugin includes nothing of intel_gpu.
+  Its public properties are the exception: they live with the other plugins'
+  in `openvino/runtime/mp/properties.hpp`.
 - Internal headers (e.g. `compiled_model.hpp`, `plugin.hpp`) stay in `src/`; the transformations library
   exports its own under `src/transformations/include/mp_transformations/`.
 - What the two plugins share is the private collective contract in

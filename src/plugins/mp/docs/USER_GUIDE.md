@@ -2,8 +2,10 @@
 
 ## What It Does
 
-`TP` is an OpenVINO meta-device that runs a single transformer model across
-two or more Intel discrete GPUs using **Megatron-style tensor parallelism**:
+`MP` (Model Parallel) is an OpenVINO meta-device that runs a single transformer
+model across two or more Intel discrete GPUs. The kind of parallelism is chosen
+with `ov::mp::parallelism`; today it is **tensor parallelism**
+(`ov::mp::Parallelism::TENSOR`), Megatron style:
 
 - Q/K/V/gate/up MatMul weights are sharded column-wise across ranks —
   each rank computes a subset of attention heads / FFN channels.
@@ -55,7 +57,7 @@ Level Zero context — no host round-trip and no copy through CPU memory.
 ## Is It Worth It
 
 For small models the per-call dispatch and the cost of the replicated
-norms and softmax dominate, and TP can be **slower** than a single GPU.
+norms and softmax dominate, and tensor parallelism can be **slower** than a single GPU.
 The larger the model, the better the collectives amortize; the ceiling is the
 interconnect on the AllReduce critical path. Measure on your own model and
 hardware rather than assuming a break-even point.
@@ -66,12 +68,13 @@ hardware rather than assuming a break-even point.
 
 ```cpp
 #include <openvino/openvino.hpp>
+#include <openvino/runtime/mp/properties.hpp>
 
 ov::Core core;
 auto model = core.read_model("openvino_model.xml");
 
-// One rank per listed device, in rank order.
-auto compiled = core.compile_model(model, "MP:GPU.0,GPU.1");
+// One rank per listed device, in rank order. The kind of parallelism has no default.
+auto compiled = core.compile_model(model, "MP:GPU.0,GPU.1", ov::mp::parallelism(ov::mp::Parallelism::TENSOR));
 
 auto request = compiled.create_infer_request();
 request.set_input_tensor(input_tensor);
@@ -83,16 +86,28 @@ auto output = request.get_output_tensor();
 
 ```python
 import openvino as ov
+import openvino.properties.mp as mp
 
 core = ov.Core()
 model = core.read_model("openvino_model.xml")
 
-compiled = core.compile_model(model, "MP:GPU.0,GPU.1")
+compiled = core.compile_model(model, "MP:GPU.0,GPU.1", {mp.parallelism: mp.Parallelism.TENSOR})
 
 request = compiled.create_infer_request()
 request.infer({0: input_data})
 output = request.get_output_tensor().data
 ```
+
+### OpenVINO GenAI
+
+```python
+import openvino_genai
+
+pipe = openvino_genai.LLMPipeline(model_dir, "MP:GPU.0,GPU.1", MP_PARALLELISM="TENSOR")
+print(pipe.generate("What is OpenVINO?", max_new_tokens=32))
+```
+
+The same goes for the benchmarking tools: `llm_bench ... -d MP:GPU.0,GPU.1 --ov-config '{"MP_PARALLELISM":"TENSOR"}'`.
 
 ## Configuration Properties
 
@@ -104,29 +119,40 @@ the collectives is the device plugin's answer, asked before anything is
 compiled (GPU: Level Zero devices of one driver with peer access between every
 pair, each listed once). Only GPU devices can host ranks today.
 
-What the list is checked for, before anything is compiled:
+What `compile_model` checks, in this order, before anything is compiled:
 
 | Input | Result |
 |---|---|
-| fewer than two entries (`TP`, `TP:`, `TP:GPU.0`, `TP.0`) | `[TP] requires at least 2 devices, got N ("<list>")` |
-| an empty entry (`TP:GPU.0,,GPU.1`) | refused, naming the list |
-| two device types (`TP:GPU.0,CPU`), another virtual device (`TP:HETERO:GPU.0,GPU.1`) | `all rank devices must have one device type` |
-| a device type without collectives (`TP:CPU,CPU`, `TP:AUTO,AUTO`) | `the CPU plugin does not support model-parallel collectives` |
-| a device type nobody registered (`TP:NPU.0,NPU.1` without an NPU plugin) | the core's `Device with "NPU" name is not registered` |
-| a device that does not exist (`TP:GPU.0,GPU.6`, `GPU.-1`, `GPU.x`) | the device plugin's reason: `device GPU.6 of the group does not exist` |
-| one device twice, also by another name (`TP:GPU.0,GPU.0`, `TP:GPU,GPU.0`) | the device plugin's reason: `device GPU.0 appears in the group more than once` |
-| weights (and a fixed staging) that do not fit a device | see [Troubleshooting](#tp-the-model-does-not-fit-even-split-over-n-devices) |
+| fewer than two entries (`MP`, `MP:`, `MP:GPU.0`, `MP.0`) | `[MP] requires at least 2 devices, got N ("<list>")` |
+| an empty entry (`MP:GPU.0,,GPU.1`) | refused, naming the list |
+| two device types (`MP:GPU.0,CPU`), another virtual device (`MP:HETERO:GPU.0,GPU.1`) | `all rank devices must have one device type` |
+| no `MP_PARALLELISM` | `[MP] compile_model needs the kind of parallelism: set MP_PARALLELISM, ...` |
+| `MP_PARALLELISM` `PIPELINE` or `DATA` | `[MP] MP_PARALLELISM PIPELINE is not supported yet; supported: TENSOR` |
+| a model with linear-attention state | `[MP] does not support models with linear-attention state yet.` |
+| a device type without collectives (`MP:CPU,CPU`, `MP:AUTO,AUTO`) | `the CPU plugin does not support model-parallel collectives` |
+| a device type nobody registered (`MP:NPU.0,NPU.1` without an NPU plugin) | the core's `Device with "NPU" name is not registered` |
+| a device that does not exist (`MP:GPU.0,GPU.6`, `GPU.-1`, `GPU.x`) | the device plugin's reason: `device GPU.6 of the group does not exist` |
+| one device twice, also by another name (`MP:GPU.0,GPU.0`, `MP:GPU,GPU.0`) | the device plugin's reason: `device GPU.0 appears in the group more than once` |
+| a communication backend the devices do not have | the device plugin's reason: `Unknown communication backend "X"` |
+| weights (and a fixed staging) that do not fit a device | see [Troubleshooting](#mp-the-model-does-not-fit-even-split-over-n-devices) |
+
+Every reason of the device plugin comes with the communication backends that do
+serve the devices, e.g. `; communication backends available for GPU.0,GPU.1: L0_P2P`
+(`none` when no backend does).
 
 Entries are trimmed of spaces; names are case-sensitive, like every OpenVINO
 device name. `MP_COMMUNICATION_BUFFER_SIZE` larger than a device allocates
 at once is refused by name; below 512 bytes the GPU refuses it as too small.
 
-| Property                      | Type      | Default      | Description |
-|-------------------------------|-----------|--------------|-------------|
-| `TP_STRATEGY`                 | `string`  | `COLUMN_ROW` | Partitioning strategy (Megatron-style column/row parallelism; the only value). |
-| `MP_COMMUNICATION_BACKEND`       | `string`  | `AUTO`       | Collective implementation of the rank devices' plugin, passed to it unchanged. GPU: `L0_P2P`; an unknown name is rejected with the valid ones. |
-| `MP_COMMUNICATION_TIMEOUT_MS` | `int64_t` | `5000`       | Longest a rank waits inside a collective before the group is aborted. `0` waits forever; a negative value is rejected at `compile_model`. |
-| `MP_COMMUNICATION_BUFFER_SIZE`         | `size_t`  | `0`          | Bytes of collective staging per rank, allocated once when the model is compiled. Larger messages are split into chunks. `0` lets the staging grow with the largest message. |
+The properties are declared in `openvino/runtime/mp/properties.hpp` (`ov::mp`), in
+Python in `openvino.properties.mp`.
+
+| Property                       | Type          | Default | Description |
+|--------------------------------|---------------|---------|-------------|
+| `MP_PARALLELISM` (`ov::mp::parallelism`) | `ov::mp::Parallelism` | none, required | The kind of parallelism: `TENSOR`; `PIPELINE` and `DATA` are named but not supported yet. `compile_model` without it is rejected. Part of the cache key. |
+| `MP_COMMUNICATION_BACKEND` (`ov::mp::communication_backend`) | `string` | `AUTO` | Communication backend of the rank devices' plugin, passed to it unchanged. GPU: `L0_P2P`; a name the devices do not have is rejected with the ones they have. |
+| `MP_COMMUNICATION_TIMEOUT_MS` (`ov::mp::communication_timeout_ms`) | `int64_t` | `5000` | Longest a rank waits inside a collective before the group is aborted. `0` waits forever; a negative value is rejected at `compile_model`. |
+| `MP_COMMUNICATION_BUFFER_SIZE` (`ov::mp::communication_buffer_size`) | `size_t` | `0` | Bytes of collective staging per rank, allocated once when the model is compiled. Larger messages are split into chunks. `0` lets the staging grow with the largest message. |
 
 A collective needs all ranks to participate. If one rank never arrives or its
 device work never completes, `MP_COMMUNICATION_TIMEOUT_MS` is what turns that into
@@ -164,7 +190,7 @@ is rejected.
 
 The compiled model's context (`compiled.get_context()`) gives out host tensors
 (`create_host_tensor()`, readable by every rank device); `create_tensor()` is
-rejected, because a TP model has no single device. The compiled model reports
+rejected, because an MP model has no single device. The compiled model reports
 the rank count as `MP_WORLD_SIZE`.
 
 ## Profiling
@@ -179,14 +205,14 @@ measurements are the GPU plugin's `OV_GPU_MP_PROFILING` (a build with
 
 ## Model Caching
 
-Compiling a large model once per rank is expensive, so `TP` supports
+Compiling a large model once per rank is expensive, so `MP` supports
 both explicit export/import and the standard `ov::cache_dir` flow:
 
 ```cpp
 core.set_property(ov::cache_dir("/path/to/cache"));
 // First call compiles every rank and writes one cache entry.
-auto compiled = core.compile_model(model, "MP:GPU.0,GPU.1");
-// Any later call with the same model and the same TP topology imports it.
+auto compiled = core.compile_model(model, "MP:GPU.0,GPU.1", ov::mp::parallelism(ov::mp::Parallelism::TENSOR));
+// Any later call with the same model, devices and properties imports it.
 ```
 
 Explicit form:
@@ -194,6 +220,7 @@ Explicit form:
 ```cpp
 std::stringstream blob;
 compiled.export_model(blob);
+// The blob holds the parallelism; an import may restate it, but not ask for another.
 auto imported = core.import_model(blob, "MP:GPU.0,GPU.1");
 ```
 
@@ -204,7 +231,7 @@ Things to know:
   Importing it against a different device set is rejected rather than silently
   retargeted. The device list is part of the cache hash, so different
   topologies get separate cache entries. The ranks write no cache entries of
-  their own: the TP entry already contains them.
+  their own: the MP entry already contains them.
 - **It is not portable.** Like any GPU blob, it is tied to the driver and
   hardware it was compiled on.
 - **Weightless caching works** (`ov::cache_mode(ov::CacheMode::OPTIMIZE_SIZE)`
@@ -212,7 +239,7 @@ Things to know:
   weight in the model's `.bin` is read back from there; the others (slices
   across rows) stay in the entry, so for a compressed model it holds a fraction of the weights.
 - **Properties for the rank devices are part of the cache key**, whether given
-  in the call (`ov::device::properties(...)`) or set on `TP`.
+  in the call (`ov::device::properties(...)`) or set on `MP`.
 - `compiled.get_property(ov::loaded_from_cache)` tells you which path was
   taken.
 
@@ -241,7 +268,7 @@ cache.allocate(0, blocks, /*zero_initialize=*/false);  // bound to every infer r
 - **Architecture coverage.** The plugin recognizes attention and MLP blocks by
   their structure, then proves that the split computes what the model does. A
   block it recognizes only partly fails the compilation with a message naming
-  the node (`[TP] Sharding verification failed at node ...`) instead of producing
+  the node (`[MP][TP] Sharding verification failed at node ...`) instead of producing
   wrong output. A weight fed from a live parameter rather than a constant (a LoRA
   adapter) is not supported.
 - **Quantized weights.** Weights of 8 bits and more (f32, f16, bf16, f8e4m3,
@@ -251,7 +278,7 @@ cache.allocate(0, blocks, /*zero_initialize=*/false);  // bound to every infer r
   up with them, the compilation fails, naming the weight (see below).
 - **Single-process.** All ranks execute in the same process on plugin-owned
   threads. Multi-process / multi-host configurations are out of scope.
-- **One MP request at a time per device.** MP requests of every TP model in
+- **One MP request at a time per device.** MP requests of every MP model in
   the process that shares a device with another run one after another.
 - **No linear-attention models.** Models with linear-attention state
   (hybrid models) are rejected at compile time.
@@ -268,25 +295,34 @@ cache.allocate(0, blocks, /*zero_initialize=*/false);  // bound to every infer r
 
 ## Troubleshooting
 
-### `TP` not in `core.get_available_devices()`
+### `Device with "MP" name is not registered`
 
-The plugin failed to load, or was never built. Check:
+The plugin was not built or failed to load. Check:
 
 - OpenVINO was configured with `-DENABLE_MP=ON -DGPU_RT_TYPE=L0` (or `COMBINED`).
-  The plugin is off by default, so a stock build has no TP at all.
-- The shared object exists at `bin/intel64/Release/libopenvino_mp_plugin.so`.
-- It is registered in `plugins.xml` (the build wires this up
-  automatically — a stale `plugins.xml` from a build without the plugin is a
-  common cause; rebuild from scratch).
+  The plugin is off by default, so a stock build has no MP at all.
+- The shared object exists next to the runtime, e.g.
+  `bin/intel64/Release/libopenvino_mp_plugin.so`: the list of plugins is fixed
+  when OpenVINO is built, the library is loaded from there on first use.
 - `LD_LIBRARY_PATH` includes the runtime libs and the L0 loader is
   reachable.
 
-### `[TP] requires at least 2 devices, got 1`
+`MP` is a virtual device, like `HETERO`: `core.get_available_devices()` does
+not list it.
+
+### `[MP] requires at least 2 devices, got 1`
 
 The device name lists fewer than two rank devices (`"MP"` alone lists none). Name
 them: `"MP:GPU.0,GPU.1"`; `core.get_available_devices()` shows which exist.
 
-### `[TP] The model does not fit even split over N devices`
+### `[MP] compile_model needs the kind of parallelism`
+
+Set `MP_PARALLELISM` to `TENSOR`, in the call or once on the plugin
+(`core.set_property("MP", ov::mp::parallelism(ov::mp::Parallelism::TENSOR))`).
+In GenAI and its tools it is one more entry of the configuration:
+`{"MP_PARALLELISM": "TENSOR"}`.
+
+### `[MP] The model does not fit even split over N devices`
 
 Before building any rank, the plugin compares each rank's weights with its
 device's free memory (total minus what every context of the process uses) and
@@ -313,7 +349,7 @@ device's free memory.
 ### Outputs differ slightly from the single-GPU baseline
 
 Expected, within floating-point rounding. The baseline does the
-attention/MLP MatMuls in a single accumulator order; TP splits them
+attention/MLP MatMuls in a single accumulator order; tensor parallelism splits them
 across ranks and re-sums via the AllReduce kernel, which changes the
 order of additions. The functional suite pins the inference precision on
 both sides and compares at `1e-2` for f16 and `1e-5` for f32.
@@ -326,7 +362,7 @@ payload; both are one-time costs per shape.
 A shorter sequence afterwards reuses what is already there, a longer one pays
 again.
 
-### `[TP] '<weight>' (<block>) cannot be split over N ranks: ...`
+### `[MP][TP] '<weight>' (<block>) cannot be split over N ranks: ...`
 
 Every weight is cut at compile time, at the rank boundaries. The message says why this one
 cannot be. Usually a rank's boundary falls inside a quantization group of the attention output
@@ -336,18 +372,18 @@ gives every rank whole groups, or a model compressed with a group size that divi
 share; the message gives that share. A weight chain with an operation the plugin does not know
 how to cut is named the same way; such a model is not supported as it is.
 
-### `[TP] '<down projection>' (<block>): world size N does not divide the MLP's intermediate size ...`
+### `[MP][TP] '<down projection>' (<block>): world size N does not divide the MLP's intermediate size ...`
 
 Every rank takes an equal share of the MLP, in whole quantization groups. The message gives the
 number of units the intermediate dimension has; use a number of devices that divides it.
 
-### `[TP] Model has H Q heads and K KV heads; world size N does not divide them evenly`
+### `[MP][TP] Model has H Q heads and K KV heads; world size N does not divide them evenly`
 
 Every rank takes an equal share of the attention heads: N has to divide the KV
 head count, or, with more ranks than KV heads, be a multiple of the KV head
 count and divide the query head count. Use a number of devices that fits.
 
-### `[TP] Sharding verification failed at node ...`
+### `[MP][TP] Sharding verification failed at node ...`
 
 The plugin could not prove that the split model computes what the original
 does: a block of the model is recognized only partly, or an operation on split

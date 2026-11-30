@@ -91,7 +91,7 @@ std::map<uint64_t, std::weak_ptr<GroupState>> registry;
 
 RankCommunicator::RankCommunicator(std::shared_ptr<ov::mp::IExchange> exchange,
                                    const std::string& backend,
-                                   TPL0SharedContextPtr shared,
+                                   MPL0SharedContextPtr shared,
                                    std::chrono::milliseconds timeout,
                                    const CollectiveOptions& options,
                                    std::size_t communication_buffer_size)

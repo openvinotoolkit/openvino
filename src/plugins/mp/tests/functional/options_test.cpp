@@ -188,7 +188,7 @@ TEST_F(MPOptionsOnDevicesTest, AWholeVocabularyProjectionGivesTheSameLogits) {
 
 // The option changes the rank models, so an entry cached with it is not loaded without it.
 TEST_F(MPOptionsOnDevicesTest, AWholeVocabularyProjectionGetsItsOwnCacheEntry) {
-    const auto dir = std::filesystem::temp_directory_path() / "ov_tp_lm_head_cache_test";
+    const auto dir = std::filesystem::temp_directory_path() / "ov_mp_lm_head_cache_test";
     std::filesystem::remove_all(dir);
     core.set_property(ov::cache_dir(dir.string()));
     const auto model = make_block_with_lm_head(BlockConfig{}, 768);
@@ -209,7 +209,7 @@ TEST_F(MPOptionsOnDevicesTest, AWholeVocabularyProjectionGetsItsOwnCacheEntry) {
 #ifdef ENABLE_MP_DEBUG_CAPS
 
 TEST_F(MPOptionsOnDevicesTest, DumpsTheShardingStates) {
-    const auto dir = std::filesystem::temp_directory_path() / "ov_tp_sharding_states_test";
+    const auto dir = std::filesystem::temp_directory_path() / "ov_mp_sharding_states_test";
     std::filesystem::remove_all(dir);
     std::filesystem::create_directories(dir);
     {
