@@ -68,7 +68,9 @@ protected:
     }
 
     static ov::AnyMap tp_config() {
-        return reference_config();
+        auto config = reference_config();
+        config.insert(tensor_parallel());
+        return config;
     }
 
     ov::CompiledModel compile_reference(const std::shared_ptr<ov::Model>& model) {

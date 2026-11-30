@@ -50,7 +50,7 @@ std::string l0_p2p_support(const DeviceGroup& group) {
             }
             if (!can_access) {
                 return "P2P access from " + group.names[i] + " to " + group.names[j] +
-                       " is not available; collective backend " + l0_p2p_backend +
+                       " is not available; communication backend " + l0_p2p_backend +
                        " needs it between every pair of devices of the group. Check the BIOS settings and the "
                        "GPU driver version";
             }
@@ -63,7 +63,7 @@ std::string support_of(const DeviceGroup& group, const std::string& name) {
     if (name == l0_p2p_backend) {
         return l0_p2p_support(group);
     }
-    OPENVINO_THROW("[GPU][MP] no support check for collective backend ", name);
+    OPENVINO_THROW("[GPU][MP] no support check for communication backend ", name);
 }
 
 }  // namespace
@@ -85,16 +85,22 @@ std::string backend_support(const DeviceGroup& group, const std::string& backend
         return supported_backends(group).empty() ? support_of(group, known.front()) : std::string{};
     }
     if (std::find(known.begin(), known.end(), backend) == known.end()) {
-        const auto supported = supported_backends(group);
-        return "Unknown collective backend \"" + backend + "\"; supported for " + join(group.names) + ": " +
-               (supported.empty() ? std::string("none") : join(supported));
+        return "Unknown communication backend \"" + backend + "\"";
     }
     return support_of(group, backend);
 }
 
 std::string resolve_backend(const DeviceGroup& group, const std::string& requested) {
     const auto reason = backend_support(group, requested);
-    OPENVINO_ASSERT(reason.empty(), "[GPU][MP] ", reason);
+    if (!reason.empty()) {
+        const auto supported = supported_backends(group);
+        OPENVINO_THROW("[GPU][MP] ",
+                       reason,
+                       "; communication backends available for ",
+                       join(group.names),
+                       ": ",
+                       supported.empty() ? std::string("none") : join(supported));
+    }
     return requested == ov::mp::auto_backend ? supported_backends(group).front() : requested;
 }
 

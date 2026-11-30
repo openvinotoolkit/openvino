@@ -9,7 +9,7 @@
 //      Reachable through the environment only.
 // OV_CONFIG_MP_DEBUG_OPTION / OV_CONFIG_MP_DEBUG_GLOBAL_OPTION:
 //      Only present when the plugin is built with ENABLE_MP_DEBUG_CAPS.
-//      These are TP wrappers rather than the OV_CONFIG_DEBUG_* macros: the
+//      These are MP wrappers rather than the OV_CONFIG_DEBUG_* macros: the
 //      stock ones key off ENABLE_DEBUG_CAPS, which would let the options exist
 //      -- and accept an environment value -- in a build where the call sites
 //      have been compiled out, so the value would be taken and then ignored.
@@ -19,7 +19,7 @@
 
 // Namespace, property name, default value, [validator], description
 OV_CONFIG_RELEASE_OPTION(ov::device, priorities, "", "Rank devices, one rank per entry in rank order; set through the device name, e.g. \"MP:GPU.0,GPU.1\"")
-OV_CONFIG_RELEASE_OPTION(ov::mp, tp_strategy, ov::mp::TPStrategy::COLUMN_ROW, "Partitioning strategy. Values: COLUMN_ROW")
+OV_CONFIG_RELEASE_OPTION(ov::mp, parallelism, ov::mp::Parallelism::TENSOR, "Kind of parallelism; compile_model requires it. Values: TENSOR, PIPELINE, DATA; only TENSOR is supported")
 OV_CONFIG_RELEASE_OPTION(ov::mp, communication_backend, std::string{ov::mp::auto_backend}, "Collective implementation of the rank devices' plugin, passed to it unchanged; AUTO lets it choose")
 OV_CONFIG_RELEASE_OPTION(ov::mp, communication_timeout_ms, int64_t{5000}, "Milliseconds a rank waits inside a collective before the whole group is aborted. 0 waits indefinitely", [](int64_t v) { return v >= 0; })
 OV_CONFIG_RELEASE_OPTION(ov::mp, communication_buffer_size, size_t{0}, "Bytes of collective staging per rank, allocated once with the rank contexts; larger messages are split into chunks. 0 lets the staging grow with the largest message")

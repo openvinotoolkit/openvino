@@ -17,6 +17,7 @@
 #include "common_test_utils/ov_tensor_utils.hpp"
 #include "common_test_utils/test_assertions.hpp"
 #include "openvino/runtime/core.hpp"
+#include "openvino/runtime/internal_properties.hpp"
 #include "openvino/util/container_util.hpp"
 #include "rank_devices.hpp"
 #include "mp/internal_properties.hpp"
@@ -73,7 +74,7 @@ TEST(MPOptionsTest, ListsItsReleaseOptions) {
     ov::Core core;
     const auto supported = core.get_property("MP", ov::supported_properties);
     for (const auto* name : {ov::device::priorities.name(),
-                             ov::mp::tp_strategy.name(),
+                             ov::mp::parallelism.name(),
                              ov::mp::communication_backend.name(),
                              ov::mp::communication_timeout_ms.name(),
                              ov::mp::communication_buffer_size.name()}) {
@@ -91,9 +92,16 @@ TEST(MPOptionsTest, RejectsANegativeTimeout) {
     ov::Core core;
     OV_EXPECT_THROW(core.compile_model(make_transformer_block(BlockConfig{}),
                                        "MP:" + rank_device_type() + ".0," + rank_device_type() + ".1",
-                                       {{ov::mp::communication_timeout_ms.name(), int64_t{-1}}}),
+                                       {tensor_parallel(), {ov::mp::communication_timeout_ms.name(), int64_t{-1}}}),
                     ov::Exception,
                     HasSubstr("MP_COMMUNICATION_TIMEOUT_MS"));
+}
+
+// The parallelism is part of the cache key: a blob holds the model split one way.
+TEST(MPOptionsTest, TheParallelismIsACachingProperty) {
+    ov::Core core;
+    const auto caching = core.get_property("MP", ov::internal::caching_properties);
+    EXPECT_TRUE(ov::util::contains(caching, ov::mp::parallelism.name()));
 }
 
 class MPOptionsOnDevicesTest : public ::testing::Test {
@@ -103,13 +111,20 @@ protected:
             GTEST_SKIP() << missing;
     }
 
-    ov::Tensor run(const std::shared_ptr<ov::Model>& model, const ov::Tensor& input, const ov::AnyMap& config = {}) {
+    ov::Tensor run(const std::shared_ptr<ov::Model>& model, const ov::Tensor& input, ov::AnyMap config = {}) {
+        config.insert(tensor_parallel());
         auto request = core.compile_model(model, mp_device(world_size), config).create_infer_request();
         return infer(request, input);
     }
 
     ov::Core core;
 };
+
+// Set on the plugin instead of the call, the parallelism counts as chosen just the same.
+TEST_F(MPOptionsOnDevicesTest, TheParallelismCanBeSetOnThePlugin) {
+    core.set_property("MP", {tensor_parallel()});
+    EXPECT_NO_THROW(core.compile_model(make_transformer_block(BlockConfig{}), mp_device(world_size)));
+}
 
 // A staging smaller than a prefill's messages splits them into chunks; on two
 // ranks the sums are the same, so the result is bit for bit the same.
@@ -126,7 +141,7 @@ TEST_F(MPOptionsOnDevicesTest, ACommBufferSizeReachesTheRankContexts) {
 TEST_F(MPOptionsOnDevicesTest, RejectsAStagingLargerThanADeviceAllocates) {
     OV_EXPECT_THROW(core.compile_model(make_transformer_block(BlockConfig{}),
                                        mp_device(world_size),
-                                       {{ov::mp::communication_buffer_size.name(), size_t{1} << 60}}),
+                                       {tensor_parallel(), {ov::mp::communication_buffer_size.name(), size_t{1} << 60}}),
                     ov::Exception,
                     HasSubstr("MP_COMMUNICATION_BUFFER_SIZE of 1152921504606846976 bytes is more than"));
 }
@@ -145,7 +160,7 @@ TEST_F(MPOptionsOnDevicesTest, InputStagingDoesNotChangeTheResult) {
 TEST_F(MPOptionsOnDevicesTest, ResetStateStartsEveryRankOver) {
     BlockConfig config;
     config.stateful = true;
-    auto compiled = core.compile_model(make_transformer_block(config), mp_device(world_size));
+    auto compiled = core.compile_model(make_transformer_block(config), mp_device(world_size), tensor_parallel());
     auto request = compiled.create_infer_request();
     const auto prompt = make_block_input(config, 16, 1);
     const auto other = make_block_input(config, 16, 2);
@@ -178,7 +193,7 @@ TEST_F(MPOptionsOnDevicesTest, AWholeVocabularyProjectionGetsItsOwnCacheEntry) {
     core.set_property(ov::cache_dir(dir.string()));
     const auto model = make_block_with_lm_head(BlockConfig{}, 768);
     const auto from_cache = [&] {
-        return core.compile_model(model, mp_device(world_size)).get_property(ov::loaded_from_cache);
+        return core.compile_model(model, mp_device(world_size), tensor_parallel()).get_property(ov::loaded_from_cache);
     };
     EXPECT_FALSE(from_cache());
     {
@@ -199,7 +214,7 @@ TEST_F(MPOptionsOnDevicesTest, DumpsTheShardingStates) {
     std::filesystem::create_directories(dir);
     {
         ScopedEnv dump("OV_MP_TP_DUMP_SHARDING_STATES", dir.string());
-        core.compile_model(make_transformer_block(BlockConfig{}), mp_device(world_size));
+        core.compile_model(make_transformer_block(BlockConfig{}), mp_device(world_size), tensor_parallel());
     }
     std::vector<std::filesystem::path> files;
     for (const auto& entry : std::filesystem::directory_iterator(dir))
