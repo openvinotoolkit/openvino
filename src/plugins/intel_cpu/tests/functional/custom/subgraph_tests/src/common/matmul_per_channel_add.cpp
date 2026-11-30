@@ -3,6 +3,7 @@
 //
 
 #include "common_test_utils/node_builders/constant.hpp"
+#include "common_test_utils/ov_tensor_utils.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/matmul.hpp"
 #include "shared_test_classes/base/ov_subgraph.hpp"
@@ -29,6 +30,15 @@ protected:
         const auto infPrec = this->GetParam();
         configuration.insert({ov::hint::inference_precision(infPrec)});
 
+        if (infPrec == ov::element::f16) {
+            rel_threshold = 0.01f;
+            abs_threshold = 0.05f;
+        }
+
+#if defined(OV_CPU_WITH_ACL)
+        selectedType = makeSelectedTypeStr("gemm_acl", infPrec);
+#endif
+
         ov::ParameterVector inputParams{
             std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{2, 4, 24, 32}),
             std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{2, 4, 32, 40})};
@@ -38,10 +48,25 @@ protected:
 
         function = std::make_shared<ov::Model>(ov::OutputVector{add}, inputParams, "MatMulPerChannelAdd");
     }
+
+    void generate_inputs(const std::vector<ov::Shape>& targetInputStaticShapes) override {
+        inputs.clear();
+        const auto& funcInputs = function->inputs();
+        for (size_t i = 0; i < funcInputs.size(); ++i) {
+            const auto& funcInput = funcInputs[i];
+            ov::test::utils::InputGenerateData in_data(-1.0, 2, 1);
+            auto tensor =
+                ov::test::utils::create_and_fill_tensor(funcInput.get_element_type(), targetInputStaticShapes[i], in_data);
+            inputs.insert({funcInput.get_node_shared_ptr(), tensor});
+        }
+    }
 };
 
 TEST_P(MatMulPerChannelAddTest, smoke_CompareWithRefs) {
     run();
+#if defined(OV_CPU_WITH_ACL)
+    CheckPluginRelatedResults(compiledModel, "MatMul");
+#endif
 }
 
 INSTANTIATE_TEST_SUITE_P(smoke_MatMulPerChannelAdd,
