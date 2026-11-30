@@ -1,4 +1,4 @@
-# Tensor Parallel Plugin — User Guide
+# Model Parallel plugin — User Guide
 
 ## What It Does
 
@@ -111,25 +111,25 @@ What the list is checked for, before anything is compiled:
 | fewer than two entries (`TP`, `TP:`, `TP:GPU.0`, `TP.0`) | `[TP] requires at least 2 devices, got N ("<list>")` |
 | an empty entry (`TP:GPU.0,,GPU.1`) | refused, naming the list |
 | two device types (`TP:GPU.0,CPU`), another virtual device (`TP:HETERO:GPU.0,GPU.1`) | `all rank devices must have one device type` |
-| a device type without collectives (`TP:CPU,CPU`, `TP:AUTO,AUTO`) | `the CPU plugin does not support tensor-parallel collectives` |
+| a device type without collectives (`TP:CPU,CPU`, `TP:AUTO,AUTO`) | `the CPU plugin does not support model-parallel collectives` |
 | a device type nobody registered (`TP:NPU.0,NPU.1` without an NPU plugin) | the core's `Device with "NPU" name is not registered` |
 | a device that does not exist (`TP:GPU.0,GPU.6`, `GPU.-1`, `GPU.x`) | the device plugin's reason: `device GPU.6 of the group does not exist` |
 | one device twice, also by another name (`TP:GPU.0,GPU.0`, `TP:GPU,GPU.0`) | the device plugin's reason: `device GPU.0 appears in the group more than once` |
 | weights (and a fixed staging) that do not fit a device | see [Troubleshooting](#tp-the-model-does-not-fit-even-split-over-n-devices) |
 
 Entries are trimmed of spaces; names are case-sensitive, like every OpenVINO
-device name. `TP_COMM_BUFFER_SIZE` larger than a device allocates
+device name. `MP_COMMUNICATION_BUFFER_SIZE` larger than a device allocates
 at once is refused by name; below 512 bytes the GPU refuses it as too small.
 
 | Property                      | Type      | Default      | Description |
 |-------------------------------|-----------|--------------|-------------|
 | `TP_STRATEGY`                 | `string`  | `COLUMN_ROW` | Partitioning strategy (Megatron-style column/row parallelism; the only value). |
-| `TP_COLLECTIVE_BACKEND`       | `string`  | `AUTO`       | Collective implementation of the rank devices' plugin, passed to it unchanged. GPU: `L0_P2P`; an unknown name is rejected with the valid ones. |
-| `TP_COMMUNICATION_TIMEOUT_MS` | `int64_t` | `5000`       | Longest a rank waits inside a collective before the group is aborted. `0` waits forever; a negative value is rejected at `compile_model`. |
-| `TP_COMM_BUFFER_SIZE`         | `size_t`  | `0`          | Bytes of collective staging per rank, allocated once when the model is compiled. Larger messages are split into chunks. `0` lets the staging grow with the largest message. |
+| `MP_COMMUNICATION_BACKEND`       | `string`  | `AUTO`       | Collective implementation of the rank devices' plugin, passed to it unchanged. GPU: `L0_P2P`; an unknown name is rejected with the valid ones. |
+| `MP_COMMUNICATION_TIMEOUT_MS` | `int64_t` | `5000`       | Longest a rank waits inside a collective before the group is aborted. `0` waits forever; a negative value is rejected at `compile_model`. |
+| `MP_COMMUNICATION_BUFFER_SIZE`         | `size_t`  | `0`          | Bytes of collective staging per rank, allocated once when the model is compiled. Larger messages are split into chunks. `0` lets the staging grow with the largest message. |
 
 A collective needs all ranks to participate. If one rank never arrives or its
-device work never completes, `TP_COMMUNICATION_TIMEOUT_MS` is what turns that into
+device work never completes, `MP_COMMUNICATION_TIMEOUT_MS` is what turns that into
 a thrown error instead of a frozen process: the group is marked failed, all
 waiting ranks are released and each of them throws. The compiled model is not
 reusable afterwards — the device queues may still hold unfinished work — so
@@ -139,7 +139,7 @@ Raise the value for very large payloads on slow interconnects; lower it if you
 want a stuck rank reported sooner.
 
 The collectives pass every message through a staging buffer on each rank.
-Without `TP_COMM_BUFFER_SIZE` it grows to the largest message seen:
+Without `MP_COMMUNICATION_BUFFER_SIZE` it grows to the largest message seen:
 a prompt's prefill, which is the hidden size times the prompt length, allocated when that prompt
 first arrives. Setting it reserves the memory up front, before the KV cache is
 sized, and caps it; a message that does not fit is sent in chunks. Every chunk
@@ -150,9 +150,9 @@ run in the last bits, the same way on every run.
 
 The vocabulary projection (LM head) is split across the ranks too. When it shares its weight
 with the embedding (tied weights), the embedding table stays whole on every rank and the split
-adds a cut copy of the table, `table / N`, on each; `OV_TP_VERBOSE=LOG_INFO` (a build with
+adds a cut copy of the table, `table / N`, on each; `OV_MP_VERBOSE=LOG_INFO` (a build with
 `-DENABLE_MP_DEBUG_CAPS=ON`) reports its size.
-The environment variable `OV_TP_DISABLE_LM_HEAD_SHARDING=YES` keeps the LM head whole instead:
+The environment variable `OV_MP_TP_DISABLE_LM_HEAD_SHARDING=YES` keeps the LM head whole instead:
 less device memory, a slower decode step. It is part of the model cache key.
 
 Any additional properties are passed through to the device plugin that
@@ -165,7 +165,7 @@ is rejected.
 The compiled model's context (`compiled.get_context()`) gives out host tensors
 (`create_host_tensor()`, readable by every rank device); `create_tensor()` is
 rejected, because a TP model has no single device. The compiled model reports
-the rank count as `TP_WORLD_SIZE`.
+the rank count as `MP_WORLD_SIZE`.
 
 ## Profiling
 
@@ -173,8 +173,8 @@ the rank count as `TP_WORLD_SIZE`.
 average over ranks. Use it to spot ops that dominate the per-step cost,
 typically attention SDPA or the largest column/row-parallel MatMuls. The
 collectives themselves do not appear there as a separate entry; their
-measurements are the GPU plugin's `OV_GPU_TP_PROFILING` (a build with
-`-DENABLE_DEBUG_CAPS=ON`), and the TP plugin's own timings are ITT tasks, see
+measurements are the GPU plugin's `OV_GPU_MP_PROFILING` (a build with
+`-DENABLE_DEBUG_CAPS=ON`), and the MP plugin's own timings are ITT tasks, see
 [DEVELOPER_GUIDE.md § Tunables](DEVELOPER_GUIDE.md#tunables).
 
 ## Model Caching
@@ -251,7 +251,7 @@ cache.allocate(0, blocks, /*zero_initialize=*/false);  // bound to every infer r
   up with them, the compilation fails, naming the weight (see below).
 - **Single-process.** All ranks execute in the same process on plugin-owned
   threads. Multi-process / multi-host configurations are out of scope.
-- **One TP request at a time per device.** TP requests of every TP model in
+- **One MP request at a time per device.** MP requests of every TP model in
   the process that shares a device with another run one after another.
 - **No linear-attention models.** Models with linear-attention state
   (hybrid models) are rejected at compile time.
@@ -274,7 +274,7 @@ The plugin failed to load, or was never built. Check:
 
 - OpenVINO was configured with `-DENABLE_MP=ON -DGPU_RT_TYPE=L0` (or `COMBINED`).
   The plugin is off by default, so a stock build has no TP at all.
-- The shared object exists at `bin/intel64/Release/libopenvino_tp_plugin.so`.
+- The shared object exists at `bin/intel64/Release/libopenvino_mp_plugin.so`.
 - It is registered in `plugins.xml` (the build wires this up
   automatically — a stale `plugins.xml` from a build without the plugin is a
   common cause; rebuild from scratch).
@@ -304,10 +304,10 @@ The weights fit, but what comes on top does not. The current sharding divides
 the weights of the column- and row-parallel MatMuls and the vocabulary
 projection across ranks, but does **not** shard the embedding table or
 activation memory (a vocabulary projection that shares its weights with the
-embedding adds its slice on top of the whole table; `OV_TP_DISABLE_LM_HEAD_SHARDING=YES` keeps it
+embedding adds its slice on top of the whole table; `OV_MP_TP_DISABLE_LM_HEAD_SHARDING=YES` keeps it
 whole). Effective memory per rank is
 roughly `(sharded weights / N) + (unsharded weights) + (full activation
-budget)`; `OV_TP_VERBOSE=LOG_INFO` prints each rank's weights next to its
+budget)`; `OV_MP_VERBOSE=LOG_INFO` prints each rank's weights next to its
 device's free memory.
 
 ### Outputs differ slightly from the single-GPU baseline
@@ -321,7 +321,7 @@ both sides and compares at `1e-2` for f16 and `1e-5` for f32.
 ### The first inference is much slower than the rest
 
 Expected. Each collective records its command lists on first use and, unless
-`TP_COMM_BUFFER_SIZE` fixes it, the staging arena grows to fit the
+`MP_COMMUNICATION_BUFFER_SIZE` fixes it, the staging arena grows to fit the
 payload; both are one-time costs per shape.
 A shorter sequence afterwards reuses what is already there, a longer one pays
 again.
@@ -360,13 +360,13 @@ as it is; please report it with the message.
 The error names the rank and the stage it gave up at. A rank that never
 arrives usually means the surrounding application is doing something
 uneven across ranks; device work that never completes usually means a
-driver-level problem. Raise `TP_COMMUNICATION_TIMEOUT_MS` for very large
+driver-level problem. Raise `MP_COMMUNICATION_TIMEOUT_MS` for very large
 payloads on slow interconnects. The compiled model is not reusable after an
 abort.
 
 For what each rank's collectives were doing, build with `-DENABLE_DEBUG_CAPS=ON` and set
-`OV_GPU_TP_VERBOSE=LOG_INFO` (group set-up, staging growth); every call is an ITT task of the
-`ov::tp::collective` domain, see [DEVELOPER_GUIDE.md § Tunables](DEVELOPER_GUIDE.md#tunables).
+`OV_GPU_MP_VERBOSE=LOG_INFO` (group set-up, staging growth); every call is an ITT task of the
+`ov::mp::collective` domain, see [DEVELOPER_GUIDE.md § Tunables](DEVELOPER_GUIDE.md#tunables).
 
 ## Pointers
 

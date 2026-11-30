@@ -7,11 +7,13 @@
 #include "openvino/itt.hpp"
 
 namespace ov {
+namespace mp {
 namespace tp {
 namespace itt {
 namespace domains {
-OV_ITT_DOMAIN(tp_transforms, "ov::tp::transforms");
+OV_ITT_DOMAIN(tp_transforms, "ov::mp::tp::transforms");
 }  // namespace domains
 }  // namespace itt
 }  // namespace tp
+}  // namespace mp
 }  // namespace ov

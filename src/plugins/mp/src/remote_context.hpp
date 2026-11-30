@@ -11,9 +11,9 @@
 #include "openvino/runtime/so_ptr.hpp"
 
 namespace ov {
-namespace tp {
+namespace mp {
 
-/// The context of a TP compiled model. A TP model has no single device, so it
+/// The context of an MP compiled model. A TP model has no single device, so it
 /// gives out host memory only: allocated through rank 0's context, which every
 /// rank device can read.
 class RemoteContext : public ov::IRemoteContext {
@@ -37,5 +37,5 @@ private:
     ov::SoPtr<ov::IRemoteContext> m_rank0_context;
 };
 
-}  // namespace tp
+}  // namespace mp
 }  // namespace ov

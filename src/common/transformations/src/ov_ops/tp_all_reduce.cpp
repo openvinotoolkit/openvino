@@ -16,14 +16,14 @@ TPAllReduce::TPAllReduce(const ov::Output<ov::Node>& input,
                          uint32_t group_id,
                          uint64_t collective_id,
                          ReduceOp reduce_op)
-    : TPCollectiveBase({input}, rank, world_size, group_id, collective_id),
+    : MPCollectiveBase({input}, rank, world_size, group_id, collective_id),
       m_reduce_op(reduce_op) {
     constructor_validate_and_infer_types();
 }
 
 bool TPAllReduce::visit_attributes(ov::AttributeVisitor& visitor) {
     INTERNAL_OP_SCOPE(internal_TPAllReduce_visit_attributes);
-    TPCollectiveBase::visit_attributes(visitor);
+    MPCollectiveBase::visit_attributes(visitor);
     visitor.on_attribute("reduce_op", m_reduce_op);
     return true;
 }

@@ -13,6 +13,7 @@
 #include "mp_transformations/annotations.hpp"
 
 namespace ov {
+namespace mp {
 namespace tp {
 namespace blocks {
 
@@ -101,4 +102,5 @@ void annotate_feature_parts(const ov::Output<ov::Node>& output,
 
 }  // namespace blocks
 }  // namespace tp
+}  // namespace mp
 }  // namespace ov

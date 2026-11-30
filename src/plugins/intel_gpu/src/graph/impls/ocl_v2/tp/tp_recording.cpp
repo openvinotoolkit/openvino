@@ -10,7 +10,7 @@
 
 namespace ov::intel_gpu::ocl {
 
-using cldnn::ze::tp::ze_api;
+using cldnn::ze::mp::ze_api;
 
 TPRecording::~TPRecording() {
     if (!m_group) {
@@ -28,18 +28,18 @@ TPRecording::~TPRecording() {
         m_group->untrack(m_rank, &s);
     }
     if (idle) {
-        cldnn::ze::tp::GroupState::destroy_recording_resources(m_res);
+        cldnn::ze::mp::GroupState::destroy_recording_resources(m_res);
     }
 }
 
-void TPRecording::bind(const cldnn::ze::tp::Channel& channel, bool allreduce) {
+void TPRecording::bind(const cldnn::ze::mp::Channel& channel, bool allreduce) {
     if (m_group) {
         OPENVINO_ASSERT(m_group == channel.group() && m_rank == channel.rank(),
                         "[GPU][TP][L0] a collective recording cannot move to another channel");
         return;
     }
     m_res = channel.group()->take_recording_resources(channel.rank());
-    m_splices = std::make_unique<cldnn::ze::tp::Splice[]>(2);
+    m_splices = std::make_unique<cldnn::ze::mp::Splice[]>(2);
     m_group = channel.group();
     m_rank = channel.rank();
     for (uint32_t p = 0; p < 2; ++p) {
@@ -53,10 +53,10 @@ void TPRecording::reset(uint32_t parity, bool timed) {
     auto& st = m_group->stats();
     const bool measure = timed && m_group->options().profiling_host;
     {
-        cldnn::ze::tp::ScopedTime drain(measure, st.rec_drain_ns);
+        cldnn::ze::mp::ScopedTime drain(measure, st.rec_drain_ns);
         m_group->drain(m_rank, "re-record: compute queue drain");
     }
-    cldnn::ze::tp::ScopedTime reset(measure, st.rec_reset_ns);
+    cldnn::ze::mp::ScopedTime reset(measure, st.rec_reset_ns);
     OV_ZE_EXPECT(ze_api()->zeCommandListReset(m_res.lists[parity]));
 }
 

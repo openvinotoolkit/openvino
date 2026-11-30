@@ -11,7 +11,7 @@
 
 namespace cldnn {
 namespace ze {
-namespace tp {
+namespace mp {
 
 // Owns a single L0 context that spans all per-rank GPUs participating in
 // tensor-parallel execution. Each rank's RemoteContextImpl adopts this context
@@ -43,6 +43,6 @@ using TPL0SharedContextPtr = std::shared_ptr<TPL0SharedContext>;
 /// is a different group and gets a context of its own.
 TPL0SharedContextPtr acquire_shared_context(ze_driver_handle_t driver, const std::vector<ze_device_handle_t>& devices);
 
-}  // namespace tp
+}  // namespace mp
 }  // namespace ze
 }  // namespace cldnn

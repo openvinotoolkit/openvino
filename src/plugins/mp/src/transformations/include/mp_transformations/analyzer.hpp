@@ -13,6 +13,7 @@
 #include "openvino/pass/pass.hpp"
 
 namespace ov {
+namespace mp {
 namespace tp {
 
 struct TPAnalyzerConfig {
@@ -102,4 +103,5 @@ public:
 };
 
 }  // namespace tp
+}  // namespace mp
 }  // namespace ov

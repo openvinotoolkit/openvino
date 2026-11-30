@@ -3,7 +3,7 @@
 //
 // The devices the TP functional tests put their ranks on. The tests check the TP
 // plugin; the rank devices only run the rank models, so their type is a parameter:
-// OV_TP_TEST_DEVICE, GPU by default.
+// OV_MP_TEST_DEVICE, GPU by default.
 
 #pragma once
 
@@ -13,12 +13,12 @@
 
 #include "openvino/runtime/core.hpp"
 
-namespace ov::tp::tests {
+namespace ov::mp::tp::tests {
 
 /// Type of the rank devices, e.g. "GPU".
 inline const std::string& rank_device_type() {
     static const std::string type = [] {
-        const char* value = std::getenv("OV_TP_TEST_DEVICE");
+        const char* value = std::getenv("OV_MP_TEST_DEVICE");
         return std::string(value != nullptr && *value != '\0' ? value : "GPU");
     }();
     return type;
@@ -50,12 +50,12 @@ inline std::string missing_rank_devices(size_t count) {
            std::to_string(rank_devices().size());
 }
 
-/// The TP device name for `world_size` ranks on the first rank devices.
-inline std::string tp_device(size_t world_size) {
+/// The MP device name for `world_size` ranks on the first rank devices.
+inline std::string mp_device(size_t world_size) {
     std::string name = "MP:";
     for (size_t rank = 0; rank < world_size; ++rank)
         name += (rank == 0 ? "" : ",") + rank_device(rank);
     return name;
 }
 
-}  // namespace ov::tp::tests
+}  // namespace ov::mp::tp::tests

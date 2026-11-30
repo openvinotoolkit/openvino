@@ -12,7 +12,7 @@
 #include "mp/mp_config.hpp"
 
 namespace ov {
-namespace tp {
+namespace mp {
 
 class Plugin : public ov::IPlugin {
 public:
@@ -57,9 +57,9 @@ private:
     /// communicator; every rank model compiled or imported with its context is
     /// bound to it. Used by both compile and import.
     std::vector<ov::SoPtr<ov::IRemoteContext>> create_rank_contexts(const std::vector<std::string>& device_names,
-                                                                    const TPConfig& config) const;
+                                                                    const MPConfig& config) const;
 
-    /// Restores a compiled model from a TP blob, shared by all four
+    /// Restores a compiled model from an MP blob, shared by all four
     /// `import_model` overloads.
     std::shared_ptr<ov::ICompiledModel> import_blob(std::istream& blob, const ov::AnyMap& properties) const;
 
@@ -68,7 +68,7 @@ private:
     std::vector<std::string> query_devices(const ov::AnyMap& arguments) const;
 
     /// The rank device plugin's cache-defining properties, which are also
-    /// supported: a TP blob is a container of rank blobs.
+    /// supported: an MP blob is a container of rank blobs.
     std::vector<ov::PropertyName> rank_caching_properties(const ov::AnyMap& arguments) const;
 
     /// Answers a device-plugin property on behalf of the whole rank set.
@@ -78,11 +78,11 @@ private:
     /// with, overridden by what the call passed, finalized so the environment
     /// gets its say. Everything that is not supported by TP lands
     /// in `forwarded`, ready for the rank compilations.
-    void build_call_config(const ov::AnyMap& properties, TPConfig& config, ov::AnyMap& forwarded) const;
+    void build_call_config(const ov::AnyMap& properties, MPConfig& config, ov::AnyMap& forwarded) const;
 
     /// Asks the rank devices' plugin whether it can run the collectives of
     /// `device_names` with the configured backend; throws its reason if not.
-    void check_collective_support(const std::vector<std::string>& device_names, const TPConfig& config) const;
+    void check_collective_support(const std::vector<std::string>& device_names, const MPConfig& config) const;
 
     /// Throws, with the fewest devices that would do, when a rank's weights and fixed collective
     /// staging exceed its device's free memory, or the staging its largest allocation. Skipped
@@ -97,12 +97,12 @@ private:
 
     /// Only ever holds what was explicitly set -- defaults and the environment
     /// are resolved per call.
-    TPConfig m_config;
+    MPConfig m_config;
 
     /// Everything else set on the plugin, forwarded verbatim to the rank
     /// compilations.
     ov::AnyMap m_device_config;
 };
 
-}  // namespace tp
+}  // namespace mp
 }  // namespace ov

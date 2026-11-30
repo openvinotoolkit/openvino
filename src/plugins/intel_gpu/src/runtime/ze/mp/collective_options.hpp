@@ -12,9 +12,9 @@
 
 namespace cldnn {
 namespace ze {
-namespace tp {
+namespace mp {
 
-/// Tuning and diagnostics of the collectives, resolved from the GPU_TP_* options when a TP context is created.
+/// Tuning and diagnostics of the collectives, resolved from the GPU_MP_* options when an MP context is created.
 struct CollectiveOptions {
     bool enable_halving = true;
     uint64_t halving_max_bytes = 256 * 1024;
@@ -30,6 +30,6 @@ struct CollectiveOptions {
     ov::log::Level verbosity = ov::log::Level::NO;
 };
 
-}  // namespace tp
+}  // namespace mp
 }  // namespace ze
 }  // namespace cldnn

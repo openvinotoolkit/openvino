@@ -16,10 +16,10 @@
 
 namespace ov::intel_gpu::ocl {
 
-using cldnn::ze::tp::alloc_id_of;
-using cldnn::ze::tp::ScopedTime;
-using cldnn::ze::tp::Stopwatch;
-using cldnn::ze::tp::ze_api;
+using cldnn::ze::mp::alloc_id_of;
+using cldnn::ze::mp::ScopedTime;
+using cldnn::ze::mp::Stopwatch;
+using cldnn::ze::mp::ze_api;
 
 void TPGatherRecorder::record(uint32_t parity) {
     const Signature& sig = m_sig[parity];
@@ -79,7 +79,7 @@ void TPGatherRecorder::record(uint32_t parity) {
     OV_ZE_EXPECT(ze_api()->zeCommandListClose(list));
 }
 
-void TPGatherRecorder::run(const cldnn::ze::tp::Channel& channel,
+void TPGatherRecorder::run(const cldnn::ze::mp::Channel& channel,
                            uint64_t collective_id,
                            const std::string& name,
                            void* in,
@@ -102,7 +102,7 @@ void TPGatherRecorder::run(const cldnn::ze::tp::Channel& channel,
     if (group.options().skip_collective) {
         static std::once_flag warned;
         std::call_once(warned, [] {
-            GPU_TP_WARN_ALWAYS << "[GPU][TP] skip_collective is set: Gather is a no-op, outputs are invalid. "
+            GPU_MP_WARN_ALWAYS << "[GPU][TP] skip_collective is set: Gather is a no-op, outputs are invalid. "
                                   "Timing-only mode.";
         });
         return;
@@ -115,7 +115,7 @@ void TPGatherRecorder::run(const cldnn::ze::tp::Channel& channel,
     const Stopwatch since_entry(g_host);
 
     {
-        OV_ITT_SCOPED_TASK_BASE(ov::intel_gpu::itt::domains::tp_collective, "tp_gather_rendezvous");
+        OV_ITT_SCOPED_TASK_BASE(ov::intel_gpu::itt::domains::mp_collective, "tp_gather_rendezvous");
         group.begin_gather(rank, collective_id, rows, slice_elems, dtype, out, m_call);
     }
     const uint32_t parity = m_call.parity;
@@ -174,7 +174,7 @@ void TPGatherRecorder::run(const cldnn::ze::tp::Channel& channel,
         record_if_stale();
         const Stopwatch splice_time(g_host);
         {
-            OV_ITT_SCOPED_TASK_BASE(ov::intel_gpu::itt::domains::tp_collective, "tp_gather_append");
+            OV_ITT_SCOPED_TASK_BASE(ov::intel_gpu::itt::domains::mp_collective, "tp_gather_append");
             m_rec.splice_into(model_queue, parity);
         }
         if (g_host) {

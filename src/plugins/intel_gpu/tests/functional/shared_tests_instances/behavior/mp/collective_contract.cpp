@@ -8,12 +8,12 @@
 
 namespace {
 
-using ov::test::behavior::TPCollectiveContractTest;
+using ov::test::behavior::MPCollectiveContractTest;
 
-INSTANTIATE_TEST_SUITE_P(smoke_TP,
-                         TPCollectiveContractTest,
+INSTANTIATE_TEST_SUITE_P(smoke_MP,
+                         MPCollectiveContractTest,
                          ::testing::Combine(::testing::Values(std::string(ov::test::utils::DEVICE_GPU)),
                                             ::testing::Values(2u, 3u, 4u)),
-                         TPCollectiveContractTest::get_test_case_name);
+                         MPCollectiveContractTest::get_test_case_name);
 
 }  // namespace

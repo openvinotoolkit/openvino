@@ -18,9 +18,9 @@ namespace internal {
 enum class ReduceOp { SUM, MAX, MIN };
 
 /// \brief Element-wise reduction of the inputs of all ranks of the group; every rank gets the result.
-class TRANSFORMATIONS_API TPAllReduce : public ov::op::util::TPCollectiveBase {
+class TRANSFORMATIONS_API TPAllReduce : public ov::op::util::MPCollectiveBase {
 public:
-    OPENVINO_OP("TPAllReduce", "ie_internal_opset", ov::op::util::TPCollectiveBase);
+    OPENVINO_OP("TPAllReduce", "ie_internal_opset", ov::op::util::MPCollectiveBase);
 
     TPAllReduce() = default;
     TPAllReduce(const ov::Output<ov::Node>& input,

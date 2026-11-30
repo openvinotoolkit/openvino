@@ -15,25 +15,25 @@
 #include "ov_ops/tp_all_reduce.hpp"
 
 namespace ov {
-namespace tp {
+namespace mp {
 struct IExchange;
-}  // namespace tp
+}  // namespace mp
 
 namespace test {
 namespace behavior {
 
 /// Device type (e.g. "GPU") and number of ranks.
-using TPCollectiveContractParams = std::tuple<std::string, uint32_t>;
+using MPCollectiveContractParams = std::tuple<std::string, uint32_t>;
 
 /// Conformance tests of the collective contract: what a device plugin taking part in tensor parallelism
-/// guarantees, the op contract included, checked through the contract only -- TP contexts from the internal
-/// TP properties, hand-sharded rank models, no TP plugin. A device plugin instantiates them with its device type.
-class TPCollectiveContractTest : public ::testing::TestWithParam<TPCollectiveContractParams> {
+/// guarantees, the op contract included, checked through the contract only -- MP contexts from the internal
+/// MP properties, hand-sharded rank models, no MP plugin. A device plugin instantiates them with its device type.
+class MPCollectiveContractTest : public ::testing::TestWithParam<MPCollectiveContractParams> {
 public:
-    static std::string get_test_case_name(const ::testing::TestParamInfo<TPCollectiveContractParams>& info);
+    static std::string get_test_case_name(const ::testing::TestParamInfo<MPCollectiveContractParams>& info);
 
 protected:
-    using Group = std::vector<std::shared_ptr<ov::tp::IExchange>>;
+    using Group = std::vector<std::shared_ptr<ov::mp::IExchange>>;
     using Contexts = std::vector<ov::RemoteContext>;
     using Requests = std::vector<ov::InferRequest>;
 

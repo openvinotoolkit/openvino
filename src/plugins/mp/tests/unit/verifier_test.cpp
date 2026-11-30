@@ -11,7 +11,7 @@
 #include "tp_test_models.hpp"
 #include "transformation_test_utils.hpp"
 
-namespace ov::tp::tests {
+namespace ov::mp::tp::tests {
 namespace {
 
 using ::testing::AllOf;
@@ -117,7 +117,7 @@ TEST(TPShardingVerifierTest, DumpsTheStatesUpToAFailure) {
 
     const auto text = dump.str();
     EXPECT_THAT(text, HasSubstr("MatMul \"row\" [1,?,16]: Partial from MatMul \"row\""));
-    EXPECT_THAT(text, HasSubstr("# Failed\n[TP] Sharding verification failed at node \"act\" (Swish)"));
+    EXPECT_THAT(text, HasSubstr("# Failed\n[MP][TP] Sharding verification failed at node \"act\" (Swish)"));
     EXPECT_THAT(text, ::testing::Not(HasSubstr("# Verified")));
 }
 
@@ -279,4 +279,4 @@ TEST(TPShardingVerifierTest, RejectsAFusedSplitWithGlobalLengths) {
                     AllOf(HasSubstr("(VariadicSplit)"), HasSubstr("is not its share of the global part")));
 }
 
-}  // namespace ov::tp::tests
+}  // namespace ov::mp::tp::tests

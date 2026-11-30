@@ -60,13 +60,13 @@ public:
 
     cldnn::event::ptr execute(const std::vector<cldnn::event::ptr>& events, cldnn::primitive_inst& instance) override {
         auto& stream = instance.get_network().get_stream();
-        const auto& channel = require_channel(instance.get_network().get_tp_channel(), "tp_allreduce");
+        const auto& channel = require_channel(instance.get_network().get_mp_channel(), "tp_allreduce");
         const bool async = channel.run_spliced();
 
         if (channel.options().verbosity >= ov::log::Level::INFO) {
             static std::once_flag reported;
             std::call_once(reported, [&] {
-                cldnn::ze::tp::LogLine{}.stream() << "[GPU][TP] collective rides "
+                cldnn::ze::mp::LogLine{}.stream() << "[GPU][TP] collective rides "
                                             << (async ? "in the model queue" : "on its own queue (synchronous)")
                                             << ", in-order=" << (stream.get_queue_type() == QueueTypes::in_order) << std::endl;
             });

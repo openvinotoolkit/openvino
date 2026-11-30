@@ -19,10 +19,10 @@
 
 namespace ov::intel_gpu::ocl {
 
-using cldnn::ze::tp::alloc_id_of;
-using cldnn::ze::tp::Counter;
-using cldnn::ze::tp::ScopedTime;
-using cldnn::ze::tp::ze_api;
+using cldnn::ze::mp::alloc_id_of;
+using cldnn::ze::mp::Counter;
+using cldnn::ze::mp::ScopedTime;
+using cldnn::ze::mp::ze_api;
 
 namespace {
 
@@ -128,8 +128,8 @@ std::string csv_quoted(const std::string& field) {
 }
 
 // Device statistics of a finished splice whose event still holds its timestamps.
-void sample_device_time(cldnn::ze::tp::GroupState& group,
-                        const cldnn::ze::tp::Splice& splice,
+void sample_device_time(cldnn::ze::mp::GroupState& group,
+                        const cldnn::ze::mp::Splice& splice,
                         uint32_t rank,
                         uint64_t collective_id,
                         const std::string& name) {
@@ -151,10 +151,10 @@ void sample_device_time(cldnn::ze::tp::GroupState& group,
     // Powers of two in microseconds, clamped into the end buckets.
     const uint64_t us = ns / 1000u;
     uint32_t bucket = 0;
-    for (uint64_t v = us; v > 1 && bucket < cldnn::ze::tp::CollectiveStats::kDevBuckets - 1; v >>= 1) {
+    for (uint64_t v = us; v > 1 && bucket < cldnn::ze::mp::CollectiveStats::kDevBuckets - 1; v >>= 1) {
         ++bucket;
     }
-    st.p2_dev_hist[std::size_t{rank} * cldnn::ze::tp::CollectiveStats::kDevBuckets + bucket].bump();
+    st.p2_dev_hist[std::size_t{rank} * cldnn::ze::mp::CollectiveStats::kDevBuckets + bucket].bump();
 
     // Device time between the previous collective and this one: the model's
     // own work. A window starting before the previous one ended means
@@ -591,7 +591,7 @@ void TPAllReduceRecorder::record_halving(ze_command_list_handle_t list, const Si
     }
 }
 
-void TPAllReduceRecorder::run(const cldnn::ze::tp::Channel& channel,
+void TPAllReduceRecorder::run(const cldnn::ze::mp::Channel& channel,
                               uint64_t collective_id,
                               const std::string& name,
                               void* in,
@@ -627,7 +627,7 @@ void TPAllReduceRecorder::run(const cldnn::ze::tp::Channel& channel,
     if (group.options().skip_collective) {
         static std::once_flag warned;
         std::call_once(warned, [] {
-            GPU_TP_WARN_ALWAYS << "[GPU][TP] skip_collective is set: AllReduce is a no-op, outputs are invalid. "
+            GPU_MP_WARN_ALWAYS << "[GPU][TP] skip_collective is set: AllReduce is a no-op, outputs are invalid. "
                               "Timing-only mode.";
         });
         return;
@@ -656,7 +656,7 @@ void TPAllReduceRecorder::run(const cldnn::ze::tp::Channel& channel,
 
     const auto t0 = stamp();
     {
-        OV_ITT_SCOPED_TASK_BASE(ov::intel_gpu::itt::domains::tp_collective, "tp_allreduce_rendezvous");
+        OV_ITT_SCOPED_TASK_BASE(ov::intel_gpu::itt::domains::mp_collective, "tp_allreduce_rendezvous");
         group.begin_allreduce(rank,
                               collective_id,
                               n,
@@ -697,7 +697,7 @@ void TPAllReduceRecorder::run(const cldnn::ze::tp::Channel& channel,
         if (m_sig[parity] == sig) {
             return;
         }
-        OV_ITT_SCOPED_TASK_BASE(ov::intel_gpu::itt::domains::tp_collective, "tp_allreduce_record");
+        OV_ITT_SCOPED_TASK_BASE(ov::intel_gpu::itt::domains::mp_collective, "tp_allreduce_record");
         const auto rec0 = stamp();
         m_sig[parity] = std::move(sig);
         record(parity);
@@ -719,7 +719,7 @@ void TPAllReduceRecorder::run(const cldnn::ze::tp::Channel& channel,
         // Every collective has its own lists, so this asks about work handed
         // over at an earlier inference, which is normally long done.
         if (splice.in_flight.load(std::memory_order_acquire)) {
-            OV_ITT_SCOPED_TASK_BASE(ov::intel_gpu::itt::domains::tp_collective, "tp_allreduce_wait_previous_splice");
+            OV_ITT_SCOPED_TASK_BASE(ov::intel_gpu::itt::domains::mp_collective, "tp_allreduce_wait_previous_splice");
             const auto w0 = stamp();
             bool blocked = false;
             group.wait_splice(splice, rank, collective_id, &blocked);
@@ -744,7 +744,7 @@ void TPAllReduceRecorder::run(const cldnn::ze::tp::Channel& channel,
         record_if_stale();
         const auto a0 = stamp();
         {
-            OV_ITT_SCOPED_TASK_BASE(ov::intel_gpu::itt::domains::tp_collective, "tp_allreduce_append");
+            OV_ITT_SCOPED_TASK_BASE(ov::intel_gpu::itt::domains::mp_collective, "tp_allreduce_append");
             m_rec.splice_into(model_queue, parity);
         }
         if (measure_host) {
@@ -767,7 +767,7 @@ void TPAllReduceRecorder::run(const cldnn::ze::tp::Channel& channel,
         record_if_stale();
         const std::string what = "allreduce: queue rank " + std::to_string(rank) + " (n=" + std::to_string(n) +
                                  (m_world_size > 2 ? ", ring" : "") + ")";
-        OV_ITT_SCOPED_TASK_BASE(ov::intel_gpu::itt::domains::tp_collective, "tp_allreduce_execute_sync");
+        OV_ITT_SCOPED_TASK_BASE(ov::intel_gpu::itt::domains::mp_collective, "tp_allreduce_execute_sync");
         group.execute_and_wait(rank, m_rec.list(parity), what.c_str());
         te1 = stamp();
     }

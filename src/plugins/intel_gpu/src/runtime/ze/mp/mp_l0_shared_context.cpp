@@ -9,22 +9,22 @@
 
 namespace cldnn {
 namespace ze {
-namespace tp {
+namespace mp {
 
 TPL0SharedContextPtr acquire_shared_context(ze_driver_handle_t driver, const std::vector<ze_device_handle_t>& devices) {
-    OPENVINO_ASSERT(driver != nullptr && !devices.empty(), "[GPU][TP] a shared context needs a driver and devices");
+    OPENVINO_ASSERT(driver != nullptr && !devices.empty(), "[GPU][MP] a shared context needs a driver and devices");
 
     static std::mutex mutex;
     static std::map<std::vector<ze_device_handle_t>, std::weak_ptr<TPL0SharedContext>> contexts;
 
     std::lock_guard<std::mutex> lock(mutex);
     if (auto existing = contexts[devices].lock()) {
-        OPENVINO_ASSERT(existing->driver == driver, "[GPU][TP] the devices of a group changed their driver");
+        OPENVINO_ASSERT(existing->driver == driver, "[GPU][MP] the devices of a group changed their driver");
         return existing;
     }
 
     OPENVINO_ASSERT(ov::zeContextCreateEx != nullptr,
-                    "[GPU][TP] the Level Zero loader does not export zeContextCreateEx, which is required to "
+                    "[GPU][MP] the Level Zero loader does not export zeContextCreateEx, which is required to "
                     "share one context across devices. Update the Level Zero loader.");
 
     auto shared = std::make_shared<TPL0SharedContext>();
@@ -44,6 +44,6 @@ TPL0SharedContextPtr acquire_shared_context(ze_driver_handle_t driver, const std
     return shared;
 }
 
-}  // namespace tp
+}  // namespace mp
 }  // namespace ze
 }  // namespace cldnn

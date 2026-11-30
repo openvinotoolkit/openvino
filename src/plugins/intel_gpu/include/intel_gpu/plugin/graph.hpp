@@ -120,7 +120,7 @@ private:
 
     void build(std::shared_ptr<cldnn::program> program);
 #ifdef ENABLE_MP
-    /// Binds the network's tensor-parallel collectives to the context's communicator.
+    /// Binds the network's model-parallel collectives to the context's communicator.
     void bind_collectives();
 #endif
     std::shared_ptr<ov::Model> get_runtime_model(std::vector<cldnn::primitive_info>& primitives_info, bool filter_const_primitives = true);

@@ -62,7 +62,7 @@ public:
         }
         const size_t slice_elems = input_layout.count() / std::max<size_t>(rows, 1);
 
-        const auto& channel = require_channel(instance.get_network().get_tp_channel(), "tp_gather");
+        const auto& channel = require_channel(instance.get_network().get_mp_channel(), "tp_gather");
         const bool async = channel.run_spliced();
         drain_unless_spliced(stream, events, async);
 

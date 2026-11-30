@@ -18,7 +18,7 @@
 #include "tp_test_models.hpp"
 #include "transformation_test_utils.hpp"
 
-namespace ov::tp::tests {
+namespace ov::mp::tp::tests {
 namespace {
 
 using ::testing::HasSubstr;
@@ -270,11 +270,11 @@ TEST(TPAnalyzerTest, LeavesTheVocabularyProjectionWholeOnRequest) {
     EXPECT_EQ(report->unclaimed, std::vector<std::string>{"lm_head"});
 }
 
-// Real models, listed in OV_TP_TEST_MODELS (IR paths separated by ':').
+// Real models, listed in OV_MP_TEST_MODELS (IR paths separated by ':').
 TEST(TPAnalyzerModels, BuildEveryRankModel) {
-    const char* list = std::getenv("OV_TP_TEST_MODELS");
+    const char* list = std::getenv("OV_MP_TEST_MODELS");
     if (list == nullptr || *list == 0)
-        GTEST_SKIP() << "set OV_TP_TEST_MODELS to IR paths separated by ':'";
+        GTEST_SKIP() << "set OV_MP_TEST_MODELS to IR paths separated by ':'";
     ov::Core core;
     std::stringstream paths(list);
     std::string path;
@@ -394,4 +394,4 @@ TEST(TPAnalyzerTest, ReportsTheCopyATiedLmHeadAdds) {
     EXPECT_EQ(analyze(tied(), 4)->lm_head_copy_bytes, on_two / 2);
 }
 
-}  // namespace ov::tp::tests
+}  // namespace ov::mp::tp::tests

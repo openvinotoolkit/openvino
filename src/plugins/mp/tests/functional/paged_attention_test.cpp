@@ -33,7 +33,7 @@
 #include "rank_devices.hpp"
 #include "tp_test_models.hpp"
 
-namespace ov::tp::tests {
+namespace ov::mp::tp::tests {
 namespace {
 
 constexpr uint32_t world_size = 2;
@@ -91,7 +91,7 @@ protected:
     /// The KV cache a single device reports for its compiled model: what the TP model has to look like too.
     static ov::CacheGroupInfo device_cache(const ov::CompiledModel& compiled) {
         const auto groups =
-            compiled.get_property(ov::tp::internal::cache_groups.name()).as<std::vector<ov::CacheGroupInfo>>();
+            compiled.get_property(ov::mp::internal::cache_groups.name()).as<std::vector<ov::CacheGroupInfo>>();
         OPENVINO_ASSERT(groups.size() == 1, "expected one KV cache group, got ", groups.size());
         return groups.front();
     }
@@ -180,7 +180,7 @@ protected:
 // ---------------------------------------------------------------------------
 
 TEST_F(TPPagedAttentionTest, OffersTheCacheOnlyForPagedAttentionModels) {
-    auto paged = core.compile_model(make_paged_attention_block(BlockConfig{}), tp_device(world_size), tp_config());
+    auto paged = core.compile_model(make_paged_attention_block(BlockConfig{}), mp_device(world_size), tp_config());
     EXPECT_TRUE(offers_cache(paged));
     EXPECT_TRUE(static_cast<bool>(cache_of(paged)));
 
@@ -189,7 +189,7 @@ TEST_F(TPPagedAttentionTest, OffersTheCacheOnlyForPagedAttentionModels) {
     // path.
     BlockConfig stateful;
     stateful.stateful = true;
-    auto sdpa = core.compile_model(make_transformer_block(stateful), tp_device(world_size), tp_config());
+    auto sdpa = core.compile_model(make_transformer_block(stateful), mp_device(world_size), tp_config());
     EXPECT_FALSE(offers_cache(sdpa));
 }
 
@@ -203,7 +203,7 @@ TEST_F(TPPagedAttentionTest, ReportsTheModelLevelGroup) {
     for (const auto& config : {BlockConfig{}, one_kv_head}) {
         SCOPED_TRACE(std::to_string(config.num_kv_heads) + " KV heads");
         auto reference = compile_reference(make_paged_attention_block(config));
-        auto parallel = core.compile_model(make_paged_attention_block(config), tp_device(world_size), tp_config());
+        auto parallel = core.compile_model(make_paged_attention_block(config), mp_device(world_size), tp_config());
 
         const auto groups = cache_of(parallel).get_groups();
         ASSERT_EQ(groups.size(), 1u);
@@ -226,7 +226,7 @@ TEST_F(TPPagedAttentionTest, ReportsTheModelLevelGroup) {
 }
 
 TEST_F(TPPagedAttentionTest, AllocatesReallocatesAndDeallocates) {
-    auto compiled = core.compile_model(make_paged_attention_block(BlockConfig{}), tp_device(world_size), tp_config());
+    auto compiled = core.compile_model(make_paged_attention_block(BlockConfig{}), mp_device(world_size), tp_config());
     auto cache = cache_of(compiled);
 
     cache.allocate(kv_group, 4, false);
@@ -252,7 +252,7 @@ TEST_F(TPPagedAttentionTest, AllocatesReallocatesAndDeallocates) {
 }
 
 TEST_F(TPPagedAttentionTest, AvailableMemoryFollowsTheAllocation) {
-    auto compiled = core.compile_model(make_paged_attention_block(BlockConfig{}), tp_device(world_size), tp_config());
+    auto compiled = core.compile_model(make_paged_attention_block(BlockConfig{}), mp_device(world_size), tp_config());
     // A request holds the cache too: freeing must reach it as well.
     auto request = compiled.create_infer_request();
     auto cache = cache_of(compiled);
@@ -276,7 +276,7 @@ TEST_F(TPPagedAttentionTest, FailedReallocationKeepsTheCache) {
     auto model = make_paged_attention_block(config);
     auto reference_model = compile_reference(model);
     auto reference = reference_model.create_infer_request();
-    auto parallel_model = core.compile_model(model, tp_device(world_size), tp_config());
+    auto parallel_model = core.compile_model(model, mp_device(world_size), tp_config());
     auto parallel = parallel_model.create_infer_request();
 
     auto cache = cache_of(parallel_model);
@@ -301,7 +301,7 @@ TEST_F(TPPagedAttentionTest, FailedReallocationKeepsTheCache) {
 }
 
 TEST_F(TPPagedAttentionTest, RejectsTensorsOnCachePorts) {
-    auto compiled = core.compile_model(make_paged_attention_block(BlockConfig{}), tp_device(world_size), tp_config());
+    auto compiled = core.compile_model(make_paged_attention_block(BlockConfig{}), mp_device(world_size), tp_config());
     auto request = compiled.create_infer_request();
     const auto tensor = cache_of(compiled).get_groups()[kv_group].tensors.front();
 
@@ -311,7 +311,7 @@ TEST_F(TPPagedAttentionTest, RejectsTensorsOnCachePorts) {
 }
 
 TEST_F(TPPagedAttentionTest, RefusesToInferWithoutACache) {
-    auto compiled = core.compile_model(make_paged_attention_block(BlockConfig{}), tp_device(world_size), tp_config());
+    auto compiled = core.compile_model(make_paged_attention_block(BlockConfig{}), mp_device(world_size), tp_config());
     auto request = compiled.create_infer_request();
     auto cache = cache_of(compiled);
 
@@ -340,7 +340,7 @@ TEST_F(TPPagedAttentionTest, MatchesSingleDeviceOnAPrefill) {
     auto reference_model = compile_reference(model);
     auto reference = reference_model.create_infer_request();
 
-    auto parallel_model = core.compile_model(model, tp_device(world_size), tp_config());
+    auto parallel_model = core.compile_model(model, mp_device(world_size), tp_config());
     auto cache = cache_of(parallel_model);
     const size_t block_size = block_size_of(cache);
     const size_t blocks = (prompt_tokens + block_size - 1) / block_size;
@@ -383,7 +383,7 @@ TEST_F(TPPagedAttentionTest, MatchesSingleDeviceAcrossTwoSteps) {
         auto reference_model = compile_reference(model);
         auto reference = reference_model.create_infer_request();
 
-        auto parallel_model = core.compile_model(model, tp_device(world_size), tp_config());
+        auto parallel_model = core.compile_model(model, mp_device(world_size), tp_config());
         // Created before the allocation: the cache is bound to it when allocated.
         auto parallel = parallel_model.create_infer_request();
 
@@ -417,7 +417,7 @@ TEST_F(TPPagedAttentionTest, CopiedBlocksHoldTheSameKeysAndValues) {
     auto model = make_paged_attention_block(config);
     auto reference_model = compile_reference(model);
     auto reference = reference_model.create_infer_request();
-    auto parallel_model = core.compile_model(model, tp_device(world_size), tp_config());
+    auto parallel_model = core.compile_model(model, mp_device(world_size), tp_config());
     auto parallel = parallel_model.create_infer_request();
 
     auto cache = cache_of(parallel_model);
@@ -445,7 +445,7 @@ TEST_F(TPPagedAttentionTest, CopiedBlocksHoldTheSameKeysAndValues) {
 
 TEST_F(TPPagedAttentionTest, ZeroedBlocksMatchAZeroInitializedCache) {
     BlockConfig config;
-    auto compiled = core.compile_model(make_paged_attention_block(config), tp_device(world_size), tp_config());
+    auto compiled = core.compile_model(make_paged_attention_block(config), mp_device(world_size), tp_config());
     auto request = compiled.create_infer_request();
     auto cache = cache_of(compiled);
     const size_t block_size = block_size_of(cache);
@@ -468,4 +468,4 @@ TEST_F(TPPagedAttentionTest, ZeroedBlocksMatchAZeroInitializedCache) {
 }
 
 }  // namespace
-}  // namespace ov::tp::tests
+}  // namespace ov::mp::tp::tests

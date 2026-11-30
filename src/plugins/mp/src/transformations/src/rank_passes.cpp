@@ -19,6 +19,7 @@
 #include "mp_transformations/annotations.hpp"
 
 namespace ov {
+namespace mp {
 namespace tp {
 
 namespace {
@@ -33,9 +34,9 @@ std::shared_ptr<ov::op::v0::Constant> slice_constant(const std::shared_ptr<ov::o
     const auto& shape = c->get_shape();
     const auto et = c->get_element_type();
     OPENVINO_ASSERT(axis >= 0 && axis < static_cast<int64_t>(shape.size()),
-                    "[TP] '", c->get_friendly_name(), "': axis ", axis, " out of range for ", shape);
+                    "[MP][TP] '", c->get_friendly_name(), "': axis ", axis, " out of range for ", shape);
     OPENVINO_ASSERT(et.bitwidth() >= 8 || ov::element::is_nibble_type(et),
-                    "[TP] '", c->get_friendly_name(), "': cannot cut elements of type ", et);
+                    "[MP][TP] '", c->get_friendly_name(), "': cannot cut elements of type ", et);
 
     size_t outer = 1;
     for (int64_t d = 0; d < axis; ++d)
@@ -52,7 +53,7 @@ std::shared_ptr<ov::op::v0::Constant> slice_constant(const std::shared_ptr<ov::o
         if (bitwidth >= 8)
             return elems * (bitwidth / 8);
         const size_t per_byte = 8 / bitwidth;
-        OPENVINO_ASSERT(elems % per_byte == 0, "[TP] Element count ", elems, " not byte-aligned for ", et);
+        OPENVINO_ASSERT(elems % per_byte == 0, "[MP][TP] Element count ", elems, " not byte-aligned for ", et);
         return elems / per_byte;
     };
 
@@ -60,7 +61,7 @@ std::shared_ptr<ov::op::v0::Constant> slice_constant(const std::shared_ptr<ov::o
     out_shape[axis] = 0;
     for (const auto& range : ranges) {
         OPENVINO_ASSERT(range.offset + range.length <= shape[axis],
-                        "[TP] '", c->get_friendly_name(), "': range [", range.offset, ", ",
+                        "[MP][TP] '", c->get_friendly_name(), "': range [", range.offset, ", ",
                         range.offset + range.length, ") out of bounds for ", shape[axis]);
         out_shape[axis] += range.length;
     }
@@ -145,7 +146,7 @@ bool TPWeightShardingPass::run_on_model(const std::shared_ptr<ov::Model>& model)
         for (const auto& key : annotation->rt_keys) {
             auto& rt_info = node->get_rt_info();
             const auto it = rt_info.find(key);
-            OPENVINO_ASSERT(it != rt_info.end(), "[TP] '", node->get_friendly_name(), "' has no rt_info '", key, "'");
+            OPENVINO_ASSERT(it != rt_info.end(), "[MP][TP] '", node->get_friendly_name(), "' has no rt_info '", key, "'");
             it->second = static_cast<size_t>(local);
         }
 
@@ -217,4 +218,5 @@ bool TPInsertCollectives::run_on_model(const std::shared_ptr<ov::Model>& model) 
 }
 
 }  // namespace tp
+}  // namespace mp
 }  // namespace ov

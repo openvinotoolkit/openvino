@@ -17,9 +17,9 @@ namespace internal {
 ///
 /// Only rank 0's output holds every slice; the other ranks' output has their input's shape and unspecified
 /// contents.
-class TRANSFORMATIONS_API TPGather : public ov::op::util::TPCollectiveBase {
+class TRANSFORMATIONS_API TPGather : public ov::op::util::MPCollectiveBase {
 public:
-    OPENVINO_OP("TPGather", "ie_internal_opset", ov::op::util::TPCollectiveBase);
+    OPENVINO_OP("TPGather", "ie_internal_opset", ov::op::util::MPCollectiveBase);
 
     TPGather() = default;
     TPGather(const ov::Output<ov::Node>& input,

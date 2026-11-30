@@ -14,7 +14,7 @@ namespace cldnn {
 /// collective group.
 ///
 /// Carries only the metadata that identifies the collective; the channel that
-/// runs it is attached to the network when the model is bound to a TP context,
+/// runs it is attached to the network when the model is bound to an MP context,
 /// which keeps this primitive fully serializable.
 struct tp_allreduce : public primitive_base<tp_allreduce> {
     CLDNN_DECLARE_PRIMITIVE(tp_allreduce)

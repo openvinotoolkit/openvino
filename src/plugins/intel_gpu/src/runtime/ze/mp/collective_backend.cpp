@@ -12,7 +12,7 @@
 
 namespace cldnn {
 namespace ze {
-namespace tp {
+namespace mp {
 
 namespace {
 
@@ -63,7 +63,7 @@ std::string support_of(const DeviceGroup& group, const std::string& name) {
     if (name == l0_p2p_backend) {
         return l0_p2p_support(group);
     }
-    OPENVINO_THROW("[GPU][TP] no support check for collective backend ", name);
+    OPENVINO_THROW("[GPU][MP] no support check for collective backend ", name);
 }
 
 }  // namespace
@@ -80,7 +80,7 @@ std::vector<std::string> supported_backends(const DeviceGroup& group) {
 
 std::string backend_support(const DeviceGroup& group, const std::string& backend) {
     const auto& known = known_backends();
-    if (backend == ov::tp::auto_backend) {
+    if (backend == ov::mp::auto_backend) {
         // Nothing serves the group: report why the preferred backend does not.
         return supported_backends(group).empty() ? support_of(group, known.front()) : std::string{};
     }
@@ -94,10 +94,10 @@ std::string backend_support(const DeviceGroup& group, const std::string& backend
 
 std::string resolve_backend(const DeviceGroup& group, const std::string& requested) {
     const auto reason = backend_support(group, requested);
-    OPENVINO_ASSERT(reason.empty(), "[GPU][TP] ", reason);
-    return requested == ov::tp::auto_backend ? supported_backends(group).front() : requested;
+    OPENVINO_ASSERT(reason.empty(), "[GPU][MP] ", reason);
+    return requested == ov::mp::auto_backend ? supported_backends(group).front() : requested;
 }
 
-}  // namespace tp
+}  // namespace mp
 }  // namespace ze
 }  // namespace cldnn

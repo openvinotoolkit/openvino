@@ -11,6 +11,7 @@
 #include "mp_transformations/annotations.hpp"
 
 namespace ov {
+namespace mp {
 namespace tp {
 namespace {
 
@@ -68,4 +69,5 @@ size_t min_world_size(const RankWeights& weights, size_t free_bytes) {
 }
 
 }  // namespace tp
+}  // namespace mp
 }  // namespace ov

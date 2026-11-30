@@ -16,6 +16,7 @@
 #include "transformations/utils/utils.hpp"
 
 namespace ov {
+namespace mp {
 namespace tp {
 
 using ov::pass::operator|;
@@ -73,7 +74,7 @@ Segment intermediate_split(int64_t size,
         unit = 1;
     const int64_t units = size / unit;
     OPENVINO_ASSERT(units % world_size == 0,
-                    "[TP] '", down->get_friendly_name(), "' (", block, "): world size ", world_size,
+                    "[MP][TP] '", down->get_friendly_name(), "' (", block, "): world size ", world_size,
                     " does not divide the MLP's intermediate size ", size, " evenly",
                     unit > 1 ? " in quantization groups of " + std::to_string(unit) : std::string{}, " (", units,
                     " unit(s)). Every rank takes an equal share of the MLP; use a number of devices that divides ",
@@ -90,7 +91,7 @@ void annotate_mlp(const std::vector<std::shared_ptr<ov::Node>>& columns,
                   TPAnalysisReport& report,
                   const std::string& block) {
     const int64_t size = weight_dim(down, weight_axes(down).in_features);
-    OPENVINO_ASSERT(size > 0, "[TP] '", down->get_friendly_name(), "' has a dynamic intermediate dimension");
+    OPENVINO_ASSERT(size > 0, "[MP][TP] '", down->get_friendly_name(), "' has a dynamic intermediate dimension");
 
     int64_t unit = 1;
     auto fold = [&](const std::shared_ptr<ov::Node>& matmul, int64_t axis) {
@@ -170,7 +171,7 @@ TPFusedGateUpMLPBlock::TPFusedGateUpMLPBlock(const TPAnalyzerConfig& config, TPA
             const auto& shape = part.get_partial_shape();
             const auto& dim = shape[shape.rank().get_length() - 1];
             OPENVINO_ASSERT(dim.is_static() && dim.get_length() == size,
-                            "[TP] '", gate_up->get_friendly_name(), "' is split into parts of ", dim, " features where '",
+                            "[MP][TP] '", gate_up->get_friendly_name(), "' is split into parts of ", dim, " features where '",
                             d->get_friendly_name(), "' takes ", size);
         }
         int64_t unit = 1;
@@ -234,4 +235,5 @@ TPVocabParallelBlock::TPVocabParallelBlock(const TPAnalyzerConfig& config, TPAna
 }
 
 }  // namespace tp
+}  // namespace mp
 }  // namespace ov

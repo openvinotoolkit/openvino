@@ -14,7 +14,7 @@
 #include "openvino/runtime/mp/collective_contract.hpp"
 
 namespace ov {
-namespace tp {
+namespace mp {
 
 namespace {
 
@@ -35,14 +35,14 @@ ov::Output<const ov::Node> input_named(const ov::ICompiledModel& compiled, const
         if (port.get_names().count(name) != 0)
             return port;
     }
-    OPENVINO_THROW("[TP] The rank model reports the cache tensor '", name, "', which is none of its inputs");
+    OPENVINO_THROW("[MP] The rank model reports the cache tensor '", name, "', which is none of its inputs");
 }
 
 /// Cache tensors live in device memory, and a device-to-device copy only works through the owning plugin's own
 /// tensor type, so regions are expressed as byte offsets into the tensor.
 ov::IRemoteTensor& as_remote(const ov::SoPtr<ov::ITensor>& tensor) {
     auto remote = std::dynamic_pointer_cast<ov::IRemoteTensor>(tensor._ptr);
-    OPENVINO_ASSERT(remote, "[TP] The paged-attention cache is expected to live in device memory");
+    OPENVINO_ASSERT(remote, "[MP] The paged-attention cache is expected to live in device memory");
     return *remote;
 }
 
@@ -64,12 +64,12 @@ std::shared_ptr<CacheController> CacheController::create(const std::vector<ov::S
     std::vector<ov::CacheGroupInfo> rank_groups;
     for (size_t r = 0; r < rank_compiled.size(); ++r) {
         const auto groups =
-            rank_compiled[r]->get_property(ov::tp::internal::cache_groups.name()).as<std::vector<ov::CacheGroupInfo>>();
+            rank_compiled[r]->get_property(ov::mp::internal::cache_groups.name()).as<std::vector<ov::CacheGroupInfo>>();
         OPENVINO_ASSERT(groups.size() <= 1 && (groups.empty() || groups.front().kind == ov::CacheKind::KEY_VALUE),
-                        "[TP] Only a paged-attention KV cache can be split across the ranks; ",
+                        "[MP] Only a paged-attention KV cache can be split across the ranks; ",
                         device_names.at(r), " reports ", groups.size(), " cache groups");
         OPENVINO_ASSERT(r == 0 || groups.empty() == rank_groups.empty(),
-                        "[TP] Rank models disagree on whether they use a paged-attention cache");
+                        "[MP] Rank models disagree on whether they use a paged-attention cache");
         if (!groups.empty()) {
             rank_groups.push_back(groups.front());
         }
@@ -83,21 +83,21 @@ std::shared_ptr<CacheController> CacheController::create(const std::vector<ov::S
         OPENVINO_ASSERT(rank_group.block_size > 0 &&
                         rank_group.block_size == rank_groups.front().block_size &&
                         rank_group.tensors.size() == rank_groups.front().tensors.size(),
-                        "[TP] Ranks disagree on the cache layout");
+                        "[MP] Ranks disagree on the cache layout");
         Rank rank;
         rank.device = device_names.at(r);
         for (size_t i = 0; i < rank_group.tensors.size(); ++i) {
             const auto& tensor = rank_group.tensors[i];
             const auto& first = rank_groups.front().tensors[i];
             OPENVINO_ASSERT(tensor.name == first.name && tensor.element_type == first.element_type,
-                            "[TP] Ranks disagree on the cache tensors");
+                            "[MP] Ranks disagree on the cache tensors");
             const auto& pshape = tensor.shape;
             OPENVINO_ASSERT(tensor.element_type.is_static() && pshape.rank().is_static() && pshape.size() > kHeadsAxis,
-                            "[TP] Cache tensor '", tensor.name, "' is reported as ", tensor.element_type,
+                            "[MP] Cache tensor '", tensor.name, "' is reported as ", tensor.element_type,
                             " ", pshape, "; a KV cache is [blocks, kv_heads, ...] of a settled precision");
             ov::Shape shape(pshape.size(), 0);
             for (size_t d = 1; d < shape.size(); ++d) {
-                OPENVINO_ASSERT(pshape[d].is_static(), "[TP] Cache tensor '", tensor.name, "' has shape ", pshape,
+                OPENVINO_ASSERT(pshape[d].is_static(), "[MP] Cache tensor '", tensor.name, "' has shape ", pshape,
                                 "; everything but the block count has to be known to size a block");
                 shape[d] = static_cast<size_t>(pshape[d].get_length());
             }
@@ -135,7 +135,7 @@ std::shared_ptr<CacheController> CacheController::create(const std::vector<ov::S
 }
 
 void CacheController::check_group(size_t group) const {
-    OPENVINO_ASSERT(group == 0, "[TP] The model has one plugin-managed cache group (KEY_VALUE), not group ", group);
+    OPENVINO_ASSERT(group == 0, "[MP] The model has one plugin-managed cache group (KEY_VALUE), not group ", group);
 }
 
 std::vector<ov::CacheGroupInfo> CacheController::get_groups() const {
@@ -147,8 +147,8 @@ size_t CacheController::get_available_memory() const {
     constexpr double used_memory_threshold = 1.1;
     size_t blocks = std::numeric_limits<size_t>::max();
     for (const auto& rank : m_ranks) {
-        const auto memory = m_core->get_property(rank.device, ov::tp::internal::device_memory.name(), {})
-                                .as<ov::tp::internal::DeviceMemory>();
+        const auto memory = m_core->get_property(rank.device, ov::mp::internal::device_memory.name(), {})
+                                .as<ov::mp::internal::DeviceMemory>();
         const auto used = static_cast<uint64_t>(static_cast<double>(memory.used) * used_memory_threshold);
         const uint64_t free = memory.total > used ? memory.total - used : 0;
         blocks = std::min<size_t>(blocks, free / rank.block_bytes);
@@ -166,7 +166,7 @@ size_t CacheController::get_num_allocated_blocks(size_t group) const {
 void CacheController::check_allocated() const {
     std::lock_guard<std::mutex> lock(m_mutex);
     OPENVINO_ASSERT(m_num_blocks > 0,
-                    "[TP] The paged-attention cache has not been allocated. Allocate it through the compiled "
+                    "[MP] The paged-attention cache has not been allocated. Allocate it through the compiled "
                     "model's ov::plugin_managed_cache before inferring.");
 }
 
@@ -229,9 +229,9 @@ void CacheController::bind_all(const RankTensors& tensors) {
 
 void CacheController::allocate(size_t group, size_t num_blocks, bool zero_initialize) {
     check_group(group);
-    OPENVINO_ASSERT(num_blocks > 0, "[TP] A cache of 0 blocks cannot be allocated; deallocate() frees the cache");
+    OPENVINO_ASSERT(num_blocks > 0, "[MP] A cache of 0 blocks cannot be allocated; deallocate() frees the cache");
     std::lock_guard<std::mutex> lock(m_mutex);
-    OPENVINO_ASSERT(m_num_blocks == 0, "[TP] The cache is already allocated (", m_num_blocks, " blocks); use reallocate()");
+    OPENVINO_ASSERT(m_num_blocks == 0, "[MP] The cache is already allocated (", m_num_blocks, " blocks); use reallocate()");
     auto tensors = build(num_blocks, 0, zero_initialize);
     try {
         bind_all(tensors);
@@ -245,9 +245,9 @@ void CacheController::allocate(size_t group, size_t num_blocks, bool zero_initia
 
 void CacheController::reallocate(size_t group, size_t num_blocks, bool zero_initialize_new_blocks) {
     check_group(group);
-    OPENVINO_ASSERT(num_blocks > 0, "[TP] A cache of 0 blocks cannot be allocated; deallocate() frees the cache");
+    OPENVINO_ASSERT(num_blocks > 0, "[MP] A cache of 0 blocks cannot be allocated; deallocate() frees the cache");
     std::lock_guard<std::mutex> lock(m_mutex);
-    OPENVINO_ASSERT(m_num_blocks > 0, "[TP] The cache is not allocated; use allocate()");
+    OPENVINO_ASSERT(m_num_blocks > 0, "[MP] The cache is not allocated; use allocate()");
     // The complete new cache next to the old one: a failure leaves the old cache, its binding and size as they were.
     auto tensors = build(num_blocks, std::min(m_num_blocks, num_blocks), zero_initialize_new_blocks);
     try {
@@ -276,13 +276,13 @@ void CacheController::copy_blocks(size_t group, const std::map<size_t, std::list
     std::lock_guard<std::mutex> lock(m_mutex);
     if (block_copy_map.empty())
         return;
-    OPENVINO_ASSERT(m_num_blocks > 0, "[TP] copy_blocks before the cache was allocated");
+    OPENVINO_ASSERT(m_num_blocks > 0, "[MP] copy_blocks before the cache was allocated");
     for (const auto& [source, destinations] : block_copy_map) {
         OPENVINO_ASSERT(source < m_num_blocks,
-                        "[TP] copy_blocks source block ", source, " is outside the ", m_num_blocks, " allocated blocks");
+                        "[MP] copy_blocks source block ", source, " is outside the ", m_num_blocks, " allocated blocks");
         for (const auto destination : destinations)
             OPENVINO_ASSERT(destination < m_num_blocks,
-                            "[TP] copy_blocks destination block ", destination, " is outside the ", m_num_blocks, " allocated blocks");
+                            "[MP] copy_blocks destination block ", destination, " is outside the ", m_num_blocks, " allocated blocks");
     }
     for (const auto& rank_tensors : m_tensors) {
         for (const auto& tensor : rank_tensors) {
@@ -302,9 +302,9 @@ void CacheController::zero_blocks(size_t group, const std::set<size_t>& block_in
     std::lock_guard<std::mutex> lock(m_mutex);
     if (block_indices.empty())
         return;
-    OPENVINO_ASSERT(m_num_blocks > 0, "[TP] zero_blocks before the cache was allocated");
+    OPENVINO_ASSERT(m_num_blocks > 0, "[MP] zero_blocks before the cache was allocated");
     OPENVINO_ASSERT(*block_indices.rbegin() < m_num_blocks,
-                    "[TP] zero_blocks block ", *block_indices.rbegin(), " is outside the ", m_num_blocks, " allocated blocks");
+                    "[MP] zero_blocks block ", *block_indices.rbegin(), " is outside the ", m_num_blocks, " allocated blocks");
     for (const auto& rank_tensors : m_tensors) {
         for (const auto& tensor : rank_tensors) {
             // Runs of consecutive blocks in one copy each.
@@ -336,5 +336,5 @@ void CacheController::unregister_request(uint64_t id) {
     m_requests.erase(id);
 }
 
-}  // namespace tp
+}  // namespace mp
 }  // namespace ov

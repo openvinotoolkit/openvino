@@ -17,12 +17,12 @@
 #include "mp_blob.hpp"
 
 namespace ov {
-namespace tp {
+namespace mp {
 
 /// The model-level ports of a compiled model restored from a blob.
 struct ImportedPorts {
-    std::vector<tp_blob::Port> inputs;
-    std::vector<tp_blob::Port> outputs;
+    std::vector<mp_blob::Port> inputs;
+    std::vector<mp_blob::Port> outputs;
 };
 
 class CompiledModel : public ov::ICompiledModel {
@@ -40,11 +40,11 @@ public:
                   std::vector<std::string>&& sharded_state_ids = {},
                   uint32_t state_replicas = 1,
                   bool loaded_from_cache = false,
-                  const TPConfig& config = TPConfig{},
+                  const MPConfig& config = MPConfig{},
                   const ImportedPorts& imported_ports = {});
 
     /// The resolved configuration of this compiled model.
-    const TPConfig& config() const {
+    const MPConfig& config() const {
         return m_config;
     }
 
@@ -89,8 +89,8 @@ public:
         return m_cache_controller;
     }
 
-    /// One TP request at a time on the devices of this model, across every
-    /// TP compiled model of the process whose devices overlap: the rank
+    /// One MP request at a time on the devices of this model, across every
+    /// MP compiled model of the process whose devices overlap: the rank
     /// rendezvous and the device queues of the collectives serve one TP
     /// request at a time. Rank execution inside that request remains parallel.
     std::vector<std::unique_lock<std::mutex>> lock_inference() const {
@@ -122,12 +122,12 @@ private:
     std::vector<ov::Output<const ov::Node>> m_imported_outputs;
     CacheControllerPtr m_cache_controller;
     bool m_loaded_from_cache{false};
-    TPConfig m_config;
+    MPConfig m_config;
     DeviceLocks m_device_locks;
     // Declared last so it is destroyed first: the worker threads must be
     // joined before anything they might still be touching goes away.
     mutable std::unique_ptr<RankWorkers> m_rank_workers;
 };
 
-}  // namespace tp
+}  // namespace mp
 }  // namespace ov

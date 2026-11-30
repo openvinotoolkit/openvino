@@ -9,7 +9,7 @@
 #include "tp_test_models.hpp"
 #include "transformation_test_utils.hpp"
 
-namespace ov::tp::tests {
+namespace ov::mp::tp::tests {
 namespace {
 
 /// The constants' bytes the way rank_weights counts them: f32 at two bytes per element.
@@ -51,4 +51,4 @@ TEST(TPRankWeightsTest, MinWorldSize) {
 }
 
 }  // namespace
-}  // namespace ov::tp::tests
+}  // namespace ov::mp::tp::tests

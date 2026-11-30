@@ -27,9 +27,9 @@ struct TPGather : public ImplementationManager {
         static constexpr std::array supported_types = {data_types::f16, data_types::bf16, data_types::f32};
         static constexpr std::array supported_fmts = {format::bfyx, format::bfzyx, format::bfwzyx};
 
-        // Empty without a TP context: binding then reports the missing context, not a missing implementation.
-        const auto& backend = node.get_program().get_config().get_tp_collective_backend();
-        if (node.has_fused_primitives() || !(backend.empty() || backend == cldnn::ze::tp::l0_p2p_backend)) {
+        // Empty without an MP context: binding then reports the missing context, not a missing implementation.
+        const auto& backend = node.get_program().get_config().get_mp_communication_backend();
+        if (node.has_fused_primitives() || !(backend.empty() || backend == cldnn::ze::mp::l0_p2p_backend)) {
             return false;
         }
 

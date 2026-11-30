@@ -54,7 +54,7 @@ bool nodes_are_equal(const std::shared_ptr<Node>& lhs,
     if (!rhs->get_control_dependents().empty() || !rhs->get_control_dependencies().empty())
         return false;
     // a collective is a call the other ranks join: merging two on one rank leaves that rank a call short
-    if (ov::is_type<ov::op::util::TPCollectiveBase>(lhs))
+    if (ov::is_type<ov::op::util::MPCollectiveBase>(lhs))
         return false;
     // skip comparing rt_info. example: fused_name may have different strings
     // compare inputs: should be same Output<Node> or equal constants

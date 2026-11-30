@@ -1,11 +1,11 @@
 // Copyright (C) 2018-2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
-// Tests for the TP collectives: cldnn::ze::tp::GroupState and the recorders of
+// Tests for the TP collectives: cldnn::ze::mp::GroupState and the recorders of
 // the tp_allreduce and tp_gather impls (impls/ocl_v2/tp/).
 //
 // Goal: validate the L0 device-side AllReduce in isolation -- without the
-// graph rewriter, the GPU graph, or the TP plugin's
+// graph rewriter, the GPU graph, or the MP plugin's
 // rendezvous of compile_model().  Catches problems with:
 //   * cross-device USM visibility in a shared multi-device L0 context
 //   * native-binary load into a different L0 context on the same device
@@ -50,11 +50,11 @@
 #include "openvino/core/type/element_type.hpp"
 #include "openvino/core/type/float16.hpp"
 
-using cldnn::ze::tp::Channel;
-using cldnn::ze::tp::CollectiveOptions;
-using cldnn::ze::tp::GroupState;
-using cldnn::ze::tp::TPL0SharedContext;
-using cldnn::ze::tp::TPL0SharedContextPtr;
+using cldnn::ze::mp::Channel;
+using cldnn::ze::mp::CollectiveOptions;
+using cldnn::ze::mp::GroupState;
+using cldnn::ze::mp::TPL0SharedContext;
+using cldnn::ze::mp::TPL0SharedContextPtr;
 using ov::intel_gpu::ocl::TPAllReduceRecorder;
 using ov::intel_gpu::ocl::TPGatherRecorder;
 

@@ -43,7 +43,7 @@ inline uint64_t ticks_to_ns(uint64_t start, uint64_t end, uint64_t mask, uint64_
 /// Aborts the group unless disarmed: a rank that fails leaves the others
 /// waiting for something that will never arrive.
 struct AbortOnFailure {
-    cldnn::ze::tp::GroupState& group;
+    cldnn::ze::mp::GroupState& group;
     uint64_t collective_id;
     const std::string& name;
     uint32_t rank;
@@ -58,13 +58,13 @@ struct AbortOnFailure {
     }
 };
 
-/// The network's TP channel; throws naming `primitive` when the model is not bound to a TP context.
-inline const cldnn::ze::tp::Channel& require_channel(const std::shared_ptr<cldnn::ze::tp::Channel>& channel,
+/// The network's MP channel; throws naming `primitive` when the model is not bound to an MP context.
+inline const cldnn::ze::mp::Channel& require_channel(const std::shared_ptr<cldnn::ze::mp::Channel>& channel,
                                                      const char* primitive) {
     OPENVINO_ASSERT(channel != nullptr,
                     "[GPU][TP] ",
                     primitive,
-                    " has no TP channel; the model must be compiled or imported with a TP context");
+                    " has no MP channel; the model must be compiled or imported with an MP context");
     return *channel;
 }
 

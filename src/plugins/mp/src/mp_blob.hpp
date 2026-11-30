@@ -17,9 +17,9 @@
 #include "openvino/core/type/element_type.hpp"
 
 namespace ov {
-namespace tp {
+namespace mp {
 
-/// \brief On-stream layout of a TP compiled blob.
+/// \brief On-stream layout of an MP compiled blob.
 ///
 /// This is an internal cache artifact, not a portable model format: it embeds
 /// one device-plugin blob per rank and only loads back onto a matching device
@@ -44,7 +44,7 @@ namespace tp {
 /// Everything read back is untrusted input -- a cache file can be stale,
 /// truncated or corrupted -- so every length is bounds-checked before it is
 /// used to size an allocation or to move the stream.
-namespace tp_blob {
+namespace mp_blob {
 
 inline constexpr char magic[8] = {'O', 'V', 'T', 'P', 'B', 'L', 'O', 'B'};
 
@@ -63,7 +63,7 @@ inline constexpr uint32_t max_device_name_length = 256;
 inline constexpr uint32_t max_variable_id_length = 4096;
 
 /// Bounds on the header counts. Not hardware limits, just the point past
-/// which the stream is certainly not a TP blob any more.
+/// which the stream is certainly not an MP blob any more.
 inline constexpr uint32_t max_world_size = 64;
 inline constexpr uint32_t max_sharded_states = 1u << 16;
 inline constexpr uint32_t max_ports = 1u << 16;
@@ -80,7 +80,7 @@ T read_trivial(std::istream& s) {
     static_assert(std::is_trivially_copyable<T>::value, "only trivially copyable types can be read byte-for-byte");
     T v{};
     s.read(reinterpret_cast<char*>(&v), sizeof(T));
-    OPENVINO_ASSERT(s.gcount() == static_cast<std::streamsize>(sizeof(T)), "[TP] truncated compiled blob");
+    OPENVINO_ASSERT(s.gcount() == static_cast<std::streamsize>(sizeof(T)), "[MP] truncated compiled blob");
     return v;
 }
 
@@ -92,11 +92,11 @@ inline void write_string(std::ostream& s, const std::string& v) {
 inline std::string read_string(std::istream& s, uint32_t max_length = max_device_name_length) {
     const auto length = read_trivial<uint32_t>(s);
     OPENVINO_ASSERT(length <= max_length,
-                    "[TP] compiled blob declares a string of ", length,
+                    "[MP] compiled blob declares a string of ", length,
                     " bytes, which is not plausible; the cache entry is corrupted");
     std::string v(length, '\0');
     s.read(v.data(), static_cast<std::streamsize>(length));
-    OPENVINO_ASSERT(s.gcount() == static_cast<std::streamsize>(length), "[TP] truncated compiled blob");
+    OPENVINO_ASSERT(s.gcount() == static_cast<std::streamsize>(length), "[MP] truncated compiled blob");
     return v;
 }
 
@@ -126,7 +126,7 @@ inline Port read_port(std::istream& s) {
     port.shape = ov::PartialShape(read_string(s, max_variable_id_length));
     const auto num_names = read_trivial<uint32_t>(s);
     OPENVINO_ASSERT(num_names <= max_port_names,
-                    "[TP] compiled blob declares a port with ", num_names,
+                    "[MP] compiled blob declares a port with ", num_names,
                     " names, which is not plausible; the cache entry is corrupted");
     for (uint32_t i = 0; i < num_names; ++i) {
         port.names.insert(read_string(s, max_variable_id_length));
@@ -134,6 +134,6 @@ inline Port read_port(std::istream& s) {
     return port;
 }
 
-}  // namespace tp_blob
-}  // namespace tp
+}  // namespace mp_blob
+}  // namespace mp
 }  // namespace ov
