@@ -388,6 +388,26 @@ Known Issues
 | Description:
 | The yolo26s-obb model in INT8 may fail on GPU on Intel® Core™ Ultra Processors (Series 3, Series 2), and Intel® Arc™ A-Series Graphics on Ubuntu 24 and Ubuntu 26 when using OpenVINO 2026.5.
 
+| **Component: NPU Plugin**
+| ID: 197788
+| Description:
+| The llama-3.2-3b-instruct model in INT4 weights performs slower on NPU device on Intel® Core™ Ultra Processors (Series 1, Series 2) using OpenVINO 2026.5, compared to the previous OpenVINO release. Suggested workaround is to use OpenVINO 2026.4.1 for this model and platforms.
+
+| **Component: NPU NN Compiler**
+| ID: 200264
+| Description:
+| The minicpm-ocr-1.0 model isn't able to get compiled on NPU on Intel® Core™ Ultra Processors (Series 1, Series 2). For this model the supported devices are Intel® Core™ Ultra Processors (Series 3) and more recent ones.
+
+| **Component: NPU Plugin**
+| ID: 200255
+| Description:
+| The minicpm5-2b model returns inaccurate results on Intel® NPU in INT4 channel-wise quantization. The recommended quantization for this model is INT4 group-wise with group size 128, symmetrical one.
+
+| **Component: NPU Plugin**
+| ID: 199558
+| Description:
+| The granite-4.0-1B model returns inaccurate results on Intel® NPU in INT4 channel-wise quantization. The recommended quantization for this model is INT4 group-wise with group size 128, symmetrical one.
+
 
 Previous 2026 releases
 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
