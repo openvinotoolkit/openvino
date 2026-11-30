@@ -27,20 +27,20 @@ Level Zero context — no host round-trip and no copy through CPU memory.
 **Hardware and driver**
 
 - Two or more Intel discrete GPUs, all served by the **same** Level Zero
-  driver instance. The plugin builds one context spanning every rank device
-  and refuses to start if the ranks land on different drivers.
+  driver instance. The GPU plugin builds one Level Zero context spanning every
+  rank device and refuses a group whose devices sit on different drivers.
 - Cross-device USM peer copies and `zeContextCreateEx`.
+- The Level Zero loader of the system (`libze_loader.so.1`): OpenVINO does not
+  bundle one.
 - `zeCommandListImmediateAppendCommandListsExp` is optional: with it the
   collectives ride the model's own queue, without it they fall back to
   private queues automatically.
 
 **Build**
 
-- OpenVINO configured with `-DENABLE_MP=ON -DGPU_RT_TYPE=L0` (or `COMBINED`).
-  The plugin is **off** by default, and the intel_gpu plugin has to include
-  the Level Zero runtime rather than only the default OpenCL one -- the
-  collectives run on Level Zero inside intel_gpu. CMake enforces this and
-  fails configuration if the two disagree.
+- OpenVINO built with `-DENABLE_MP=ON` and intel_gpu on the Level Zero runtime
+  (`-DGPU_RT_TYPE=L0` or `COMBINED`); the plugin is off by default. See
+  [DEVELOPER_GUIDE.md § Build](DEVELOPER_GUIDE.md#build).
 
 **Model**
 
@@ -119,21 +119,24 @@ the collectives is the device plugin's answer, asked before anything is
 compiled (GPU: Level Zero devices of one driver with peer access between every
 pair, each listed once). Only GPU devices can host ranks today.
 
-What `compile_model` checks, in this order, before anything is compiled:
+What `compile_model` checks, in this order, before any rank model is compiled:
 
 | Input | Result |
 |---|---|
+| a value a property does not take (`MP_PARALLELISM` `ROW_ONLY`, a negative `MP_COMMUNICATION_TIMEOUT_MS`) | `Invalid value: <value> for property: <key>` |
+| `ov::num_streams` other than 1, also in `ov::device::properties` | `[MP] supports one stream per device (ov::num_streams = 1), got N.` |
 | fewer than two entries (`MP`, `MP:`, `MP:GPU.0`, `MP.0`) | `[MP] requires at least 2 devices, got N ("<list>")` |
-| an empty entry (`MP:GPU.0,,GPU.1`) | refused, naming the list |
-| two device types (`MP:GPU.0,CPU`), another virtual device (`MP:HETERO:GPU.0,GPU.1`) | `all rank devices must have one device type` |
+| an empty entry (`MP:GPU.0,,GPU.1`) | `[MP] the device list "<list>" has an empty entry` |
+| two device types (`MP:GPU.0,CPU`), another virtual device (`MP:HETERO:GPU.0,GPU.1`) | `[MP] all rank devices must have one device type, got <list>` |
 | no `MP_PARALLELISM` | `[MP] compile_model needs the kind of parallelism: set MP_PARALLELISM, ...` |
 | `MP_PARALLELISM` `PIPELINE` or `DATA` | `[MP] MP_PARALLELISM PIPELINE is not supported yet; supported: TENSOR` |
 | a model with linear-attention state | `[MP] does not support models with linear-attention state yet.` |
-| a device type without collectives (`MP:CPU,CPU`, `MP:AUTO,AUTO`) | `the CPU plugin does not support model-parallel collectives` |
+| a device type without collectives (`MP:CPU,CPU`, `MP:AUTO,AUTO`) | `[MP] the CPU plugin does not support model-parallel collectives` |
 | a device type nobody registered (`MP:NPU.0,NPU.1` without an NPU plugin) | the core's `Device with "NPU" name is not registered` |
 | a device that does not exist (`MP:GPU.0,GPU.6`, `GPU.-1`, `GPU.x`) | the device plugin's reason: `device GPU.6 of the group does not exist` |
 | one device twice, also by another name (`MP:GPU.0,GPU.0`, `MP:GPU,GPU.0`) | the device plugin's reason: `device GPU.0 appears in the group more than once` |
 | a communication backend the devices do not have | the device plugin's reason: `Unknown communication backend "X"` |
+| a model the plugin cannot split over N devices | `[MP][TP] ...`, see [Troubleshooting](#troubleshooting) |
 | weights (and a fixed staging) that do not fit a device | see [Troubleshooting](#mp-the-model-does-not-fit-even-split-over-n-devices) |
 
 Every reason of the device plugin comes with the communication backends that do
@@ -141,8 +144,7 @@ serve the devices, e.g. `; communication backends available for GPU.0,GPU.1: L0_
 (`none` when no backend does).
 
 Entries are trimmed of spaces; names are case-sensitive, like every OpenVINO
-device name. `MP_COMMUNICATION_BUFFER_SIZE` larger than a device allocates
-at once is refused by name; below 512 bytes the GPU refuses it as too small.
+device name.
 
 The properties are declared in `openvino/runtime/mp/properties.hpp` (`ov::mp`), in
 Python in `openvino.properties.mp`.
@@ -151,15 +153,14 @@ Python in `openvino.properties.mp`.
 |--------------------------------|---------------|---------|-------------|
 | `MP_PARALLELISM` (`ov::mp::parallelism`) | `ov::mp::Parallelism` | none, required | The kind of parallelism: `TENSOR`; `PIPELINE` and `DATA` are named but not supported yet. `compile_model` without it is rejected. Part of the cache key. |
 | `MP_COMMUNICATION_BACKEND` (`ov::mp::communication_backend`) | `string` | `AUTO` | Communication backend of the rank devices' plugin, passed to it unchanged. GPU: `L0_P2P`; a name the devices do not have is rejected with the ones they have. |
-| `MP_COMMUNICATION_TIMEOUT_MS` (`ov::mp::communication_timeout_ms`) | `int64_t` | `5000` | Longest a rank waits inside a collective before the group is aborted. `0` waits forever; a negative value is rejected at `compile_model`. |
-| `MP_COMMUNICATION_BUFFER_SIZE` (`ov::mp::communication_buffer_size`) | `size_t` | `0` | Bytes of collective staging per rank, allocated once when the model is compiled. Larger messages are split into chunks. `0` lets the staging grow with the largest message. |
+| `MP_COMMUNICATION_TIMEOUT_MS` (`ov::mp::communication_timeout_ms`) | `int64_t` | `5000` | Longest a rank waits inside a collective before the group is aborted. `0` waits forever; a negative value is rejected. |
+| `MP_COMMUNICATION_BUFFER_SIZE` (`ov::mp::communication_buffer_size`) | `size_t` | `0` | Bytes of collective staging per rank, allocated once when the model is compiled. Larger messages are split into chunks. `0` lets the staging grow with the largest message. More than a device allocates at once is refused by name; the GPU rounds it down to a multiple of 512 bytes and refuses less than 512. |
 
 A collective needs all ranks to participate. If one rank never arrives or its
 device work never completes, `MP_COMMUNICATION_TIMEOUT_MS` is what turns that into
 a thrown error instead of a frozen process: the group is marked failed, all
 waiting ranks are released and each of them throws. The compiled model is not
-reusable afterwards — the device queues may still hold unfinished work — so
-every later inference on it fails immediately with the original reason.
+reusable afterwards, see [Limitations](#limitations).
 
 Raise the value for very large payloads on slow interconnects; lower it if you
 want a stuck rank reported sooner.
@@ -185,13 +186,13 @@ Any additional properties are passed through to the device plugin that
 compiles each rank model. Properties for one
 device or device type go through `ov::device::properties`, e.g.
 `ov::device::properties("GPU.1", ...)` reaches rank 1 only. Every rank runs
-one stream: `ov::num_streams` other than 1, here or in `ov::device::properties`,
-is rejected.
+one stream (`ov::num_streams`, see the checks above).
 
 The compiled model's context (`compiled.get_context()`) gives out host tensors
 (`create_host_tensor()`, readable by every rank device); `create_tensor()` is
 rejected, because an MP model has no single device. The compiled model reports
-the rank count as `MP_WORLD_SIZE`.
+the rank devices as `ov::execution_devices` and the rank count as `MP_WORLD_SIZE`;
+any other property it answers is rank 0's.
 
 ## Profiling
 
@@ -280,16 +281,18 @@ cache.allocate(0, blocks, /*zero_initialize=*/false);  // bound to every infer r
   threads. Multi-process / multi-host configurations are out of scope.
 - **One MP request at a time per device.** MP requests of every MP model in
   the process that shares a device with another run one after another.
-- **No linear-attention models.** Models with linear-attention state
-  (hybrid models) are rejected at compile time.
+- **No linear-attention models.** Models with linear-attention state (hybrid
+  models: `PagedGatedDeltaNet`, `PagedCausalConv1D`, `PagedSelectiveSSM`, or
+  `*_state_table.*` inputs) are rejected at compile time.
 - **No KV-cache eviction.** A paged-attention model compiled for cache
   eviction (GenAI `SchedulerConfig::use_cache_eviction`) fails the compilation
   (`The block around it is not fully recognized by any TP block pass`).
 - **No user-supplied remote context.** The plugin always creates the rank
   contexts of its device group itself, so importing into a caller-provided
   context is rejected.
-- **A failed collective is terminal.** After a timeout or an abort the
-  compiled model refuses every later inference; it has to be rebuilt.
+- **A failed collective is terminal.** After a timeout or an abort the device
+  queues may still hold unfinished work, so the compiled model refuses every
+  later inference with the original reason; it has to be rebuilt.
 - **World sizes 2, 3 and 4** are covered by the functional suite. Nothing
   prevents larger ones, but they are untested.
 
@@ -299,12 +302,12 @@ cache.allocate(0, blocks, /*zero_initialize=*/false);  // bound to every infer r
 
 The plugin was not built or failed to load. Check:
 
-- OpenVINO was configured with `-DENABLE_MP=ON -DGPU_RT_TYPE=L0` (or `COMBINED`).
-  The plugin is off by default, so a stock build has no MP at all.
+- OpenVINO was built with the plugin and intel_gpu on Level Zero (see
+  [Requirements](#requirements)); a stock build has no MP at all.
 - The shared object exists next to the runtime, e.g.
   `bin/intel64/Release/libopenvino_mp_plugin.so`: the list of plugins is fixed
   when OpenVINO is built, the library is loaded from there on first use.
-- `LD_LIBRARY_PATH` includes the runtime libs and the L0 loader is
+- `LD_LIBRARY_PATH` includes the runtime libs and the Level Zero loader is
   reachable.
 
 `MP` is a virtual device, like `HETERO`: `core.get_available_devices()` does
@@ -339,12 +342,12 @@ or in the KV cache; one that fails cannot fit.
 The weights fit, but what comes on top does not. The current sharding divides
 the weights of the column- and row-parallel MatMuls and the vocabulary
 projection across ranks, but does **not** shard the embedding table or
-activation memory (a vocabulary projection that shares its weights with the
-embedding adds its slice on top of the whole table; `OV_MP_TP_DISABLE_LM_HEAD_SHARDING=YES` keeps it
-whole). Effective memory per rank is
+activation memory (a vocabulary projection that shares its weight with the
+embedding adds its slice on top of the whole table, see
+[Configuration Properties](#configuration-properties)). Effective memory per rank is
 roughly `(sharded weights / N) + (unsharded weights) + (full activation
-budget)`; `OV_MP_VERBOSE=LOG_INFO` prints each rank's weights next to its
-device's free memory.
+budget)`; `OV_MP_VERBOSE=LOG_INFO` (a build with `-DENABLE_MP_DEBUG_CAPS=ON`) prints each
+rank's weights next to its device's free memory.
 
 ### Outputs differ slightly from the single-GPU baseline
 
@@ -396,9 +399,8 @@ as it is; please report it with the message.
 The error names the rank and the stage it gave up at. A rank that never
 arrives usually means the surrounding application is doing something
 uneven across ranks; device work that never completes usually means a
-driver-level problem. Raise `MP_COMMUNICATION_TIMEOUT_MS` for very large
-payloads on slow interconnects. The compiled model is not reusable after an
-abort.
+driver-level problem; a large payload on a slow interconnect needs a larger
+`MP_COMMUNICATION_TIMEOUT_MS`.
 
 For what each rank's collectives were doing, build with `-DENABLE_DEBUG_CAPS=ON` and set
 `OV_GPU_MP_VERBOSE=LOG_INFO` (group set-up, staging growth); every call is an ITT task of the
