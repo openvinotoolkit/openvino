@@ -1,0 +1,53 @@
+// Copyright (C) 2018-2026 Intel Corporation
+// SPDX-License-Identifier: Apache-2.0
+//
+
+#include "common_test_utils/node_builders/constant.hpp"
+#include "openvino/op/add.hpp"
+#include "openvino/op/matmul.hpp"
+#include "shared_test_classes/base/ov_subgraph.hpp"
+#include "utils/cpu_test_utils.hpp"
+
+using namespace CPUTestUtils;
+
+namespace ov {
+namespace test {
+
+class MatMulPerChannelAddTest : public testing::WithParamInterface<ov::element::Type>,
+                               public CPUTestsBase,
+                               virtual public SubgraphBaseStaticTest {
+public:
+    static std::string getTestCaseName(const testing::TestParamInfo<ov::element::Type>& obj) {
+        std::ostringstream result;
+        result << "infPRC=" << obj.param.to_string();
+        return result.str();
+    }
+
+protected:
+    void SetUp() override {
+        targetDevice = utils::DEVICE_CPU;
+        const auto infPrec = this->GetParam();
+        configuration.insert({ov::hint::inference_precision(infPrec)});
+
+        ov::ParameterVector inputParams{
+            std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{2, 4, 24, 32}),
+            std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{2, 4, 32, 40})};
+        const auto matMul = std::make_shared<ov::op::v0::MatMul>(inputParams[0], inputParams[1], false, false);
+        const auto bias = ov::test::utils::make_constant(ov::element::f32, {40});
+        const auto add = std::make_shared<ov::op::v1::Add>(matMul, bias);
+
+        function = std::make_shared<ov::Model>(ov::OutputVector{add}, inputParams, "MatMulPerChannelAdd");
+    }
+};
+
+TEST_P(MatMulPerChannelAddTest, smoke_CompareWithRefs) {
+    run();
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke_MatMulPerChannelAdd,
+                         MatMulPerChannelAddTest,
+                         ::testing::Values(ov::element::f32, ov::element::f16),
+                         MatMulPerChannelAddTest::getTestCaseName);
+
+}  // namespace test
+}  // namespace ov
