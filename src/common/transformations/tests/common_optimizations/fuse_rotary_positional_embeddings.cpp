@@ -6,6 +6,9 @@
 
 #include <gtest/gtest.h>
 
+#include <tuple>
+#include <utility>
+
 #include "common_test_utils/graph_comparator.hpp"
 #include "common_test_utils/ov_test_utils.hpp"
 #include "openvino/core/node_vector.hpp"
@@ -13,13 +16,17 @@
 #include "openvino/op/broadcast.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/convert.hpp"
+#include "openvino/op/cos.hpp"
 #include "openvino/op/gather.hpp"
 #include "openvino/op/gather_elements.hpp"
 #include "openvino/op/gather_nd.hpp"
+#include "openvino/op/matmul.hpp"
+#include "openvino/op/multiply.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/scatter_nd_update.hpp"
 #include "openvino/op/scatter_update.hpp"
 #include "openvino/op/shape_of.hpp"
+#include "openvino/op/sin.hpp"
 #include "openvino/op/slice.hpp"
 #include "openvino/op/split.hpp"
 #include "openvino/op/squeeze.hpp"
@@ -2747,4 +2754,97 @@ TEST_F(TransformationTestsF, ConvertToROPE_SliceAssign_I32Indices) {
                                          /*i32_indices=*/true);
     manager.register_pass<ov::pass::RoPEFusion>();
     model_ref = make_fused_rope_ref();
+}
+
+namespace {
+
+// Two layers recompute the same Llama cos/sin tables, kept in f32 and converted to f16 before the Unsqueeze (e.g. by
+// DisableFP16CompForRopeAngles and ConvertPrecision). With shared, the second layer reads the tables of the first one.
+// The Llama cos/sin tables of a layer, Unsqueezed for the heads: inv_freq * Broadcast(1) -> MatMul(positions) ->
+// Transpose -> Concat -> Cos/Sin, converted to f16 when converted is set.
+std::pair<std::shared_ptr<ov::Node>, std::shared_ptr<ov::Node>>
+make_cos_sin_tables(const ov::Output<ov::Node>& positions, const ov::Output<ov::Node>& target_shape, bool converted) {
+    auto ones = std::make_shared<v1::Broadcast>(v0::Constant::create(ov::element::f32, ov::Shape{}, {1.0f}),
+                                                target_shape,
+                                                v0::Constant::create(ov::element::u8, ov::Shape{1}, {0}),
+                                                ov::op::AutoBroadcastType::NUMPY);
+    auto inv_freq = v0::Constant::create(ov::element::f32, ov::Shape{1, 4, 1}, {1.0f, 0.1f, 0.01f, 0.001f});
+    auto matmul = std::make_shared<v0::MatMul>(std::make_shared<v1::Multiply>(inv_freq, ones), positions);
+    auto transpose = std::make_shared<v1::Transpose>(matmul, v0::Constant::create(ov::element::i64, {3}, {0, 2, 1}));
+    auto table = std::make_shared<v0::Concat>(ov::OutputVector{transpose, transpose}, -1);
+    ov::Output<ov::Node> cos = std::make_shared<v0::Cos>(table);
+    ov::Output<ov::Node> sin = std::make_shared<v0::Sin>(table);
+    if (converted) {
+        cos = std::make_shared<v0::Convert>(cos, ov::element::f16);
+        sin = std::make_shared<v0::Convert>(sin, ov::element::f16);
+    }
+    const auto head_axis = v0::Constant::create(ov::element::i64, ov::Shape{1}, {1});
+    return {std::make_shared<v0::Unsqueeze>(cos, head_axis), std::make_shared<v0::Unsqueeze>(sin, head_axis)};
+}
+
+std::shared_ptr<ov::Model> make_converted_cos_sin_layers(bool shared) {
+    auto position_ids = std::make_shared<v0::Parameter>(ov::element::i64, ov::PartialShape{1, -1});
+    auto target_shape = std::make_shared<v0::Parameter>(ov::element::i64, ov::PartialShape{3});
+    auto q = std::make_shared<v0::Parameter>(ov::element::f16, ov::PartialShape{1, 2, -1, 8});
+    auto positions = std::make_shared<v0::Convert>(
+        std::make_shared<v0::Unsqueeze>(position_ids, v0::Constant::create(ov::element::i64, ov::Shape{1}, {1})),
+        ov::element::f32);
+    std::shared_ptr<ov::Node> first_cos, first_sin;
+    ov::OutputVector outputs;
+    for (size_t layer = 0; layer < 2; ++layer) {
+        std::shared_ptr<ov::Node> cos, sin;
+        if (shared && layer == 1) {
+            cos = first_cos;
+            sin = first_sin;
+        } else {
+            std::tie(cos, sin) = make_cos_sin_tables(positions, target_shape, true);
+        }
+        if (layer == 0) {
+            first_cos = cos;
+            first_sin = sin;
+        }
+        outputs.push_back(
+            std::make_shared<v1::Add>(std::make_shared<v1::Multiply>(q, cos), std::make_shared<v1::Multiply>(q, sin)));
+    }
+    return std::make_shared<ov::Model>(outputs, ov::ParameterVector{position_ids, target_shape, q});
+}
+
+std::shared_ptr<ov::Model> getConvertedCosSinLayersModel() {
+    return make_converted_cos_sin_layers(false);
+}
+
+std::shared_ptr<ov::Model> getConvertedCosSinLayersModelRef() {
+    return make_converted_cos_sin_layers(true);
+}
+
+}  // namespace
+
+// The cos/sin tables of the layers are shared through the Convert to the inference precision.
+TEST_F(TransformationTestsF, RoPEShareCosSin_ConvertedTables) {
+    // shared tables and identical copies differ by the number of consumers only
+    comparator.enable(FunctionsComparator::CONSUMERS_COUNT);
+    model = getConvertedCosSinLayersModel();
+    manager.register_pass<ov::pass::RoPEShareCosSin>();
+    model_ref = getConvertedCosSinLayersModelRef();
+}
+
+// The tables of the first layer are converted to f16, those of the second one are not (e.g. a layer outside of the
+// matched chains): the tables differ in element type and are not shared.
+TEST_F(TransformationTestsF, RoPEShareCosSin_TablesOfDifferentTypesAreNotShared) {
+    comparator.enable(FunctionsComparator::CONSUMERS_COUNT);
+    auto position_ids = std::make_shared<v0::Parameter>(ov::element::i64, ov::PartialShape{1, -1});
+    auto target_shape = std::make_shared<v0::Parameter>(ov::element::i64, ov::PartialShape{3});
+    auto q_f16 = std::make_shared<v0::Parameter>(ov::element::f16, ov::PartialShape{1, 2, -1, 8});
+    auto q_f32 = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{1, 2, -1, 8});
+    auto positions = std::make_shared<v0::Convert>(
+        std::make_shared<v0::Unsqueeze>(position_ids, v0::Constant::create(ov::element::i64, ov::Shape{1}, {1})),
+        ov::element::f32);
+    ov::OutputVector outputs;
+    for (const auto& q : {q_f16, q_f32}) {
+        const auto [cos, sin] = make_cos_sin_tables(positions, target_shape, q->get_element_type() == ov::element::f16);
+        outputs.push_back(
+            std::make_shared<v1::Add>(std::make_shared<v1::Multiply>(q, cos), std::make_shared<v1::Multiply>(q, sin)));
+    }
+    model = std::make_shared<ov::Model>(outputs, ov::ParameterVector{position_ids, target_shape, q_f16, q_f32});
+    manager.register_pass<ov::pass::RoPEShareCosSin>();
 }
