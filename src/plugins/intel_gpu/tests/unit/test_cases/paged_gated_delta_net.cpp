@@ -2,6 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include <openvino/openvino.hpp>
+#include <openvino/op/paged_gated_delta_net.hpp>
+#include <cstring>
+
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -460,5 +464,87 @@ INSTANTIATE_TEST_SUITE_P(smoke_paged_gated_delta_net_gpu_test,
                              paged_gated_delta_net_test_params{{16, 32, 48, 64}, {1, 17, 33, 49}, {16, 16, 16, 16}, 2, 2, 64, ov::element::f32},
                              paged_gated_delta_net_test_params{{3, 3}, {2, 3}, {2, 3}, 2, 2, 16, ov::element::f16, true}),
                          paged_gated_delta_net_gpu_test::PrintToStringParamName);
+
+TEST(paged_gated_delta_net_gpu_test, f16_state_matches_single_token_calls_and_cache_snapshots) {
+    using F = ov::float16;
+    constexpr size_t D = 128, S = D * D;
+    ov::Core core;
+    ov::ParameterVector params;
+    for (int i = 0; i < 11; ++i) {
+        ov::PartialShape shape;
+        if (i < 3) shape = {ov::Dimension::dynamic(), 1, D};
+        else if (i == 3) shape = {3, 1, D, D};
+        else if (i < 6) shape = {ov::Dimension::dynamic(), 1};
+        else if (i == 7) shape = {3};
+        else if (i == 6 || i == 8) shape = {2};
+        else shape = {1};
+        params.push_back(std::make_shared<ov::op::v0::Parameter>(i < 6 ? ov::element::f16 : ov::element::i32, shape));
+    }
+    ov::OutputVector args;
+    for (const auto& p : params) args.push_back(p);
+    auto op = std::make_shared<ov::op::internal::PagedGatedDeltaNet>(args, true);
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{op}, params);
+    auto compiled = core.compile_model(model, "GPU");
+    auto context = compiled.get_context();
+    std::vector<F> q(4 * D), k(q.size()), v(q.size()), g(4, F(-.03f)), beta(4, F(.4f)), initial(S);
+    for (size_t i = 0; i < q.size(); ++i) {
+        q[i] = F(float(int(i % 31) - 15) * .01f);
+        k[i] = F(float(int(i % 29) - 14) * .01f);
+        v[i] = F(float(int(i % 23) - 11) * .02f);
+    }
+    for (size_t i = 0; i < S; ++i) initial[i] = F(float(int(i % 19) - 9) * .003f);
+    auto run = [&](int first, int count, int interval, const std::vector<F>& state) {
+        auto request = compiled.create_infer_request();
+        for (int i = 0; i < 6; ++i) {
+            ov::Shape shape = i < 3 ? ov::Shape{size_t(count), 1, D} :
+                              i == 3 ? ov::Shape{3, 1, D, D} : ov::Shape{size_t(count), 1};
+            ov::Tensor host(ov::element::f16, shape);
+            auto* dest = host.data<F>();
+            if (i == 3) {
+                std::fill(dest, dest + host.get_size(), F(0));
+                std::copy(state.begin(), state.end(), dest);
+            } else {
+                const F* src = i == 0 ? q.data() + first * D : i == 1 ? k.data() + first * D :
+                               i == 2 ? v.data() + first * D : i == 4 ? g.data() + first : beta.data() + first;
+                std::copy(src, src + host.get_size(), dest);
+            }
+            auto remote = context.create_tensor(ov::element::f16, shape);
+            remote.copy_from(host);
+            request.set_input_tensor(i, remote);
+        }
+        int seq[] = {0, count}, blocks[] = {0, 1, 2}, begins[] = {0, 3}, past[] = {0}, intervals[] = {interval};
+        int* values[] = {seq, blocks, begins, past, intervals};
+        for (int i = 6; i < 11; ++i) {
+            ov::Shape shape{i == 7 ? size_t(3) : i == 6 || i == 8 ? size_t(2) : size_t(1)};
+            ov::Tensor tensor(ov::element::i32, shape);
+            std::copy(values[i - 6], values[i - 6] + shape[0], tensor.data<int32_t>());
+            request.set_input_tensor(i, tensor);
+        }
+        request.infer();
+        ov::Tensor output(ov::element::f16, request.get_output_tensor().get_shape());
+        request.get_output_tensor().copy_to(output);
+        ov::Tensor states(ov::element::f16, {3, 1, D, D});
+        request.get_input_tensor(3).copy_to(states);
+        return std::make_pair(std::vector<F>(output.data<F>(), output.data<F>() + output.get_size()),
+                              std::vector<F>(states.data<F>(), states.data<F>() + states.get_size()));
+    };
+    for (int n : {2, 3, 4}) {
+        SCOPED_TRACE(n);
+        auto multi = run(0, n, 2, initial);
+        auto state = initial;
+        std::vector<F> outputs;
+        for (int t = 0; t < n; ++t) {
+            auto single = run(t, 1, 0, state);
+            outputs.insert(outputs.end(), single.first.begin(), single.first.end());
+            state.assign(single.second.begin() + S, single.second.begin() + 2 * S);
+            if (t == 1 || t == n - 1) {
+                const size_t slot = t < 2 ? 1 : 2;
+                EXPECT_EQ(0, std::memcmp(multi.second.data() + slot * S, state.data(), S * sizeof(F))) << "snapshot after token " << t + 1;
+            }
+        }
+        ASSERT_EQ(outputs.size(), multi.first.size());
+        EXPECT_EQ(0, std::memcmp(outputs.data(), multi.first.data(), outputs.size() * sizeof(F)));
+    }
+}
 
 }  // namespace
