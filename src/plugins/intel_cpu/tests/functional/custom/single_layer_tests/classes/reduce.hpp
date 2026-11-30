@@ -48,7 +48,6 @@ private:
 
 namespace Reduce {
 
-#if defined(OPENVINO_ARCH_X86_64)
 class ReduceNaNLayerTest : public ReduceCPULayerTest {
 protected:
     void runAndCheck();
@@ -63,7 +62,6 @@ protected:
 private:
     bool isMin() const;
 };
-#endif
 
 const std::vector<bool>& keepDims();
 const std::vector<std::vector<int>>& axes();

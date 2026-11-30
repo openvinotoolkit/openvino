@@ -13,7 +13,6 @@
 #include "common_test_utils/test_enums.hpp"
 #include "gtest/gtest.h"
 #include "openvino/runtime/exec_model_info.hpp"
-#include "openvino/runtime/system_conf.hpp"
 #include "shared_test_classes/base/ov_subgraph.hpp"
 #include "utils/cpu_test_utils.hpp"
 
@@ -166,11 +165,7 @@ TEST_P(ReduceCPULayerTest, CompareWithRefs) {
 
 namespace Reduce {
 
-#if defined(OPENVINO_ARCH_X86_64)
 void ReduceNaNLayerTest::runAndCheck() {
-    if (selectedType.find("jit_") == 0 && !ov::with_cpu_x86_avx2()) {
-        GTEST_SKIP() << "Reduce JIT requires AVX2";
-    }
     ASSERT_NO_FATAL_FAILURE(run());
     const auto nodes = compiledModel.get_runtime_model()->get_ops();
     ASSERT_TRUE(std::any_of(nodes.begin(), nodes.end(), [](const auto& node) {
@@ -208,10 +203,6 @@ void ReduceNaNLayerTest::compare(const std::vector<ov::Tensor>& expected, const 
     }
 }
 
-TEST_P(ReduceNaNLayerTest, IgnoreNaN) {
-    runAndCheck();
-}
-
 bool ReduceNonFiniteLayerTest::isMin() const {
     return reductionType == utils::ReductionType::Min;
 }
@@ -225,11 +216,6 @@ void ReduceNonFiniteLayerTest::generate_inputs(const std::vector<ov::Shape>& sha
     data[input.get_size() - 1] = isMin() ? inf : -inf;
     inputs = {{function->get_parameters().front(), input}};
 }
-
-TEST_P(ReduceNonFiniteLayerTest, KeepsInitialValue) {
-    runAndCheck();
-}
-#endif
 
 const std::vector<bool>& keepDims() {
     static const std::vector<bool> keepDims = {

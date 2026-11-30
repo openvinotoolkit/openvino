@@ -52,6 +52,24 @@ const auto reduceNaNJitCases = [] {
     return cases;
 }();
 
+bool isJitUnsupported(const std::string& selectedType) {
+    return selectedType.find("jit_") == 0 && !ov::with_cpu_x86_avx2();
+}
+
+TEST_P(ReduceNaNLayerTest, IgnoreNaN) {
+    if (isJitUnsupported(selectedType)) {
+        GTEST_SKIP() << "Reduce JIT requires AVX2";
+    }
+    runAndCheck();
+}
+
+TEST_P(ReduceNonFiniteLayerTest, KeepsInitialValue) {
+    if (isJitUnsupported(selectedType)) {
+        GTEST_SKIP() << "Reduce JIT requires AVX2";
+    }
+    runAndCheck();
+}
+
 INSTANTIATE_TEST_SUITE_P(smoke_ReduceNaN,
                          ReduceNaNLayerTest,
                          testing::ValuesIn(reduceNaNJitCases),
