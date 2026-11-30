@@ -337,6 +337,10 @@ void LookaheadContext::update_previous(const cldnn::primitive_id& id,
             dependencies.push_back(event);
         }
     }
+    const auto prediction = m_predictions.find(id);
+    if (prediction != m_predictions.end() && prediction->second.prediction_ready) {
+        dependencies.push_back(prediction->second.prediction_ready);
+    }
     auto& stream = m_network.get_stream();
     stream.enqueue_barrier(dependencies);
     // The last row is the newest token of a prefill chunk.
