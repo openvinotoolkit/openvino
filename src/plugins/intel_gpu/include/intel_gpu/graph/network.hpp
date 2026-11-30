@@ -33,9 +33,9 @@ struct MLIRGpuRuntime;
 }  // namespace ov::intel_gpu
 
 #ifdef ENABLE_MP
-namespace cldnn::ze::tp {
+namespace cldnn::ze::mp {
 class Channel;
-}  // namespace cldnn::ze::tp
+}  // namespace cldnn::ze::mp
 #endif
 
 namespace cldnn {
@@ -241,13 +241,13 @@ public:
     const ExecutionConfig& get_config() const { return _program->get_config(); }
 
 #ifdef ENABLE_MP
-    /// The channel this network's tensor-parallel collectives run through. Attached when the model is bound
-    /// to a TP context at compile or import, so neither the graph nor the primitives carry runtime pointers.
-    void set_tp_channel(std::shared_ptr<cldnn::ze::tp::Channel> channel) {
-        _tp_channel = std::move(channel);
+    /// The channel this network's model-parallel collectives run through. Attached when the model is bound
+    /// to an MP context at compile or import, so neither the graph nor the primitives carry runtime pointers.
+    void set_mp_channel(std::shared_ptr<cldnn::ze::mp::Channel> channel) {
+        _mp_channel = std::move(channel);
     }
-    const std::shared_ptr<cldnn::ze::tp::Channel>& get_tp_channel() const {
-        return _tp_channel;
+    const std::shared_ptr<cldnn::ze::mp::Channel>& get_mp_channel() const {
+        return _mp_channel;
     }
 #endif
 
@@ -308,7 +308,7 @@ private:
     std::shared_ptr<ShapePredictor> _shape_predictor;
 
 #ifdef ENABLE_MP
-    std::shared_ptr<cldnn::ze::tp::Channel> _tp_channel;
+    std::shared_ptr<cldnn::ze::mp::Channel> _mp_channel;
 #endif
 
     /// @brief Invalidate the recording of the previous iteration

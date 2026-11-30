@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 
-# The TP transformations. Depends on OpenVINO core and the collective ops (ov_ops/tp_all_reduce.hpp, ov_ops/tp_gather.hpp) only.
+# The MP transformations. Depends on OpenVINO core and the collective ops (ov_ops/tp_all_reduce.hpp, ov_ops/tp_gather.hpp) only.
 set(TARGET_NAME openvino_mp_transformations)
 
 file(GLOB_RECURSE SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp)

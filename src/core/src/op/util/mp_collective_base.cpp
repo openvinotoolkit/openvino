@@ -10,7 +10,7 @@ namespace ov {
 namespace op {
 namespace util {
 
-TPCollectiveBase::TPCollectiveBase(const OutputVector& arguments,
+MPCollectiveBase::MPCollectiveBase(const OutputVector& arguments,
                                    uint32_t rank,
                                    uint32_t world_size,
                                    uint32_t group_id,
@@ -21,8 +21,8 @@ TPCollectiveBase::TPCollectiveBase(const OutputVector& arguments,
       m_group_id(group_id),
       m_collective_id(collective_id) {}
 
-bool TPCollectiveBase::visit_attributes(AttributeVisitor& visitor) {
-    OV_OP_SCOPE(util_TPCollectiveBase_visit_attributes);
+bool MPCollectiveBase::visit_attributes(AttributeVisitor& visitor) {
+    OV_OP_SCOPE(util_MPCollectiveBase_visit_attributes);
     visitor.on_attribute("rank", m_rank);
     visitor.on_attribute("world_size", m_world_size);
     visitor.on_attribute("group_id", m_group_id);

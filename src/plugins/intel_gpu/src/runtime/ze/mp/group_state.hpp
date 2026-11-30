@@ -27,7 +27,7 @@ namespace cldnn {
 class engine;
 
 namespace ze {
-namespace tp {
+namespace mp {
 
 struct TPL0SharedContext;
 using TPL0SharedContextPtr = std::shared_ptr<TPL0SharedContext>;
@@ -90,7 +90,7 @@ struct Counter {
 };
 using CounterVec = std::vector<Counter>;
 
-/// What GPU_TP_PROFILING measures. Written by the recordings and the group,
+/// What GPU_MP_PROFILING measures. Written by the recordings and the group,
 /// printed by the group. Every vector is indexed by rank and written only by
 /// that rank. With profiling off nothing here is written.
 struct CollectiveStats {
@@ -182,7 +182,7 @@ struct CollectiveStats {
     void start_window();
 };
 
-/// \brief The collective resources of one TP group in a process, shared by
+/// \brief The collective resources of one MP group in a process, shared by
 /// every rank's communicator.
 ///
 /// Resources only: the call rendezvous, every rank's staging, the events the
@@ -238,11 +238,11 @@ public:
         return async_supported() && !m_options.force_sync_collective;
     }
 
-    /// GPU_TP_VALIDATE_ALLREDUCE_OUTPUT: `rank`'s checksum of its output of its next call of `collective_id`.
+    /// GPU_MP_TP_VALIDATE_ALLREDUCE_OUTPUT: `rank`'s checksum of its output of its next call of `collective_id`.
     /// The rank completing a call compares the ranks' checksums and reports a difference with `name`.
     void check_output(uint32_t rank, uint64_t collective_id, uint64_t checksum, const std::string& name);
 
-    /// GPU_TP_DUMP_PROFILING_DATA_PATH: whether there is a CSV, and one row of it.
+    /// GPU_MP_DUMP_PROFILING_DATA_PATH: whether there is a CSV, and one row of it.
     bool profiling_csv() const {
         return m_csv.is_open();
     }
@@ -569,7 +569,7 @@ private:
     uint64_t m_rank0_collectives = 0;
     uint64_t m_reported_inferences = 0;
 
-    // GPU_TP_VALIDATE_ALLREDUCE_OUTPUT.
+    // GPU_MP_TP_VALIDATE_ALLREDUCE_OUTPUT.
     struct OutputCheck {
         std::vector<uint64_t> checksums;  // [N]
         uint32_t arrived = 0;
@@ -580,7 +580,7 @@ private:
     uint64_t m_checked = 0;
     uint64_t m_mismatches = 0;
 
-    // GPU_TP_DUMP_PROFILING_DATA_PATH.
+    // GPU_MP_DUMP_PROFILING_DATA_PATH.
     std::mutex m_csv_mutex;
     std::ofstream m_csv;
     std::vector<uint64_t> m_last_late_ns;  // [N], each written by its rank only
@@ -588,6 +588,6 @@ private:
 
 using GroupStatePtr = std::shared_ptr<GroupState>;
 
-}  // namespace tp
+}  // namespace mp
 }  // namespace ze
 }  // namespace cldnn

@@ -602,7 +602,7 @@ if(OV_GPU_TESTS_RT STREQUAL "ZE")
     list(APPEND GPU_UNIT_TESTS_SRCS ${GPU_UNIT_TESTS_ZE_RT_SRCS})
 endif()
 
-# Tensor-parallel collectives: Level Zero runtime, builds with the TP plugin only.
+# Tensor-parallel collectives: Level Zero runtime, builds with the MP plugin only.
 set(GPU_UNIT_TESTS_TP_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/module_tests/ze/tp_collectives_test.cpp
 )

@@ -442,8 +442,8 @@ ov::Any CompiledModel::get_property(const std::string& name) const {
         return decltype(ov::runtime_requirements)::value_type{m_runtime_requirements};
     }
 #ifdef ENABLE_MP
-    if (name == ov::tp::internal::cache_groups.name()) {
-        return decltype(ov::tp::internal::cache_groups)::value_type{get_graph(0)->get_cache_groups(m_inputs)};
+    if (name == ov::mp::internal::cache_groups.name()) {
+        return decltype(ov::mp::internal::cache_groups)::value_type{get_graph(0)->get_cache_groups(m_inputs)};
     }
 #endif
 

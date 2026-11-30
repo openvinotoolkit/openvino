@@ -16,6 +16,7 @@
 #include "transformations/utils/utils.hpp"
 
 namespace ov {
+namespace mp {
 namespace tp {
 
 namespace {
@@ -60,7 +61,7 @@ TPLayerAnalyzer::TPLayerAnalyzer(const TPAnalyzerConfig& config, TPAnalysisRepor
 
 bool TPLayerAnalyzer::run_on_model(const std::shared_ptr<ov::Model>& model) {
     OV_ITT_SCOPED_TASK_BASE(itt::domains::tp_transforms, "TPLayerAnalyzer");
-    OPENVINO_ASSERT(m_config.world_size >= 2, "[TP] the analysis needs at least 2 ranks");
+    OPENVINO_ASSERT(m_config.world_size >= 2, "[MP][TP] the analysis needs at least 2 ranks");
 
     ov::pass::Manager manager("TPLayerAnalyzer");
     manager.set_per_pass_validation(false);
@@ -77,10 +78,10 @@ bool TPLayerAnalyzer::run_on_model(const std::shared_ptr<ov::Model>& model) {
     }
 
     OPENVINO_ASSERT(m_report->attention_blocks > 0,
-                    "[TP] Could not identify transformer layers for TP: the model contains neither "
+                    "[MP][TP] Could not identify transformer layers for TP: the model contains neither "
                     "PagedAttentionExtension nor ScaledDotProductAttention with recognizable projections. "
                     "Model may not be supported.");
-    OPENVINO_ASSERT(m_report->mlp_blocks > 0, "[TP] Could not locate an MLP block. Model may not be supported.");
+    OPENVINO_ASSERT(m_report->mlp_blocks > 0, "[MP][TP] Could not locate an MLP block. Model may not be supported.");
     number_collectives(*model);
 
     for (const auto& node : model->get_ordered_ops()) {
@@ -93,7 +94,7 @@ bool TPLayerAnalyzer::run_on_model(const std::shared_ptr<ov::Model>& model) {
     std::ofstream dump;
     if (!m_config.dump_sharding_states.empty()) {
         dump.open(m_config.dump_sharding_states);
-        OPENVINO_ASSERT(dump, "[TP] Cannot write the sharding states to '", m_config.dump_sharding_states, "'");
+        OPENVINO_ASSERT(dump, "[MP][TP] Cannot write the sharding states to '", m_config.dump_sharding_states, "'");
         dump << "# Sharding states of '" << model->get_friendly_name() << "' on " << m_config.world_size << " ranks\n"
              << "# Blocks: " << m_report->attention_blocks << " attention, " << m_report->mlp_blocks << " MLP, LM head "
              << (m_report->lm_head ? "split" : "whole") << "\n";
@@ -105,4 +106,5 @@ bool TPLayerAnalyzer::run_on_model(const std::shared_ptr<ov::Model>& model) {
 }
 
 }  // namespace tp
+}  // namespace mp
 }  // namespace ov

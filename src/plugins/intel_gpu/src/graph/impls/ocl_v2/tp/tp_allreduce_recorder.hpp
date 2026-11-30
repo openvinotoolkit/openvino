@@ -37,7 +37,7 @@ public:
     /// With `model_queue` -- the in-order immediate list the model runs on --
     /// and run_spliced(), the recording is spliced there and the call returns
     /// without waiting. Otherwise it runs on the group's queue and blocks.
-    void run(const cldnn::ze::tp::Channel& channel,
+    void run(const cldnn::ze::mp::Channel& channel,
              uint64_t collective_id,
              const std::string& name,
              void* in,
@@ -108,7 +108,7 @@ private:
 
     TPRecording m_rec;
     Signature m_sig[2];
-    cldnn::ze::tp::GroupState::AllreduceCall m_call;
+    cldnn::ze::mp::GroupState::AllreduceCall m_call;
     uint32_t m_world_size{0};
     uint64_t m_calls{0};  ///< calls of this collective so far: one per inference
     std::size_t m_max_chunk_elems[2]{};  // by element size: 2, 4 bytes

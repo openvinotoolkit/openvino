@@ -1,7 +1,7 @@
 // Copyright (C) 2018-2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
-// The TP plugin's options end to end: what it lists, what it forwards to the
+// The MP plugin's options end to end: what it lists, what it forwards to the
 // rank contexts, and the state API on a split model.
 //
 // Needs two rank devices (rank_devices.hpp); the suite skips otherwise.
@@ -22,7 +22,7 @@
 #include "mp/internal_properties.hpp"
 #include "tp_test_models.hpp"
 
-namespace ov::tp::tests {
+namespace ov::mp::tp::tests {
 namespace {
 
 using ::testing::HasSubstr;
@@ -69,34 +69,34 @@ private:
 };
 
 // Listed by the plugin: the release options only; tuning knobs and debug options are not.
-TEST(TPOptionsTest, ListsItsReleaseOptions) {
+TEST(MPOptionsTest, ListsItsReleaseOptions) {
     ov::Core core;
     const auto supported = core.get_property("MP", ov::supported_properties);
     for (const auto* name : {ov::device::priorities.name(),
-                             ov::tp::tp_strategy.name(),
-                             ov::tp::collective_backend.name(),
-                             ov::tp::communication_timeout_ms.name(),
-                             ov::tp::comm_buffer_size.name()}) {
+                             ov::mp::tp_strategy.name(),
+                             ov::mp::communication_backend.name(),
+                             ov::mp::communication_timeout_ms.name(),
+                             ov::mp::communication_buffer_size.name()}) {
         EXPECT_TRUE(ov::util::contains(supported, name)) << name;
     }
-    for (const auto* name : {ov::tp::input_stage_max_bytes.name(),
-                             ov::tp::verbose.name(),
-                             ov::tp::shard_only.name(),
-                             ov::tp::dump_sharding_states.name()}) {
+    for (const auto* name : {ov::mp::input_stage_max_bytes.name(),
+                             ov::mp::verbose.name(),
+                             ov::mp::tp::shard_only.name(),
+                             ov::mp::tp::dump_sharding_states.name()}) {
         EXPECT_FALSE(ov::util::contains(supported, name)) << name;
     }
 }
 
-TEST(TPOptionsTest, RejectsANegativeTimeout) {
+TEST(MPOptionsTest, RejectsANegativeTimeout) {
     ov::Core core;
     OV_EXPECT_THROW(core.compile_model(make_transformer_block(BlockConfig{}),
                                        "MP:" + rank_device_type() + ".0," + rank_device_type() + ".1",
-                                       {{ov::tp::communication_timeout_ms.name(), int64_t{-1}}}),
+                                       {{ov::mp::communication_timeout_ms.name(), int64_t{-1}}}),
                     ov::Exception,
-                    HasSubstr("TP_COMMUNICATION_TIMEOUT_MS"));
+                    HasSubstr("MP_COMMUNICATION_TIMEOUT_MS"));
 }
 
-class TPOptionsOnDevicesTest : public ::testing::Test {
+class MPOptionsOnDevicesTest : public ::testing::Test {
 protected:
     void SetUp() override {
         if (const auto missing = missing_rank_devices(world_size); !missing.empty())
@@ -104,7 +104,7 @@ protected:
     }
 
     ov::Tensor run(const std::shared_ptr<ov::Model>& model, const ov::Tensor& input, const ov::AnyMap& config = {}) {
-        auto request = core.compile_model(model, tp_device(world_size), config).create_infer_request();
+        auto request = core.compile_model(model, mp_device(world_size), config).create_infer_request();
         return infer(request, input);
     }
 
@@ -113,39 +113,39 @@ protected:
 
 // A staging smaller than a prefill's messages splits them into chunks; on two
 // ranks the sums are the same, so the result is bit for bit the same.
-TEST_F(TPOptionsOnDevicesTest, ACommBufferSizeReachesTheRankContexts) {
+TEST_F(MPOptionsOnDevicesTest, ACommBufferSizeReachesTheRankContexts) {
     const BlockConfig config;
     const auto model = make_transformer_block(config);
     const auto input = make_block_input(config, 16);
     const auto whole = run(model, input);
-    const auto chunked = run(model, input, {{ov::tp::comm_buffer_size.name(), size_t{4096}}});
+    const auto chunked = run(model, input, {{ov::mp::communication_buffer_size.name(), size_t{4096}}});
     expect_same_bits(whole, chunked);
 }
 
 // A staging no device can allocate is refused by name before any context exists.
-TEST_F(TPOptionsOnDevicesTest, RejectsAStagingLargerThanADeviceAllocates) {
+TEST_F(MPOptionsOnDevicesTest, RejectsAStagingLargerThanADeviceAllocates) {
     OV_EXPECT_THROW(core.compile_model(make_transformer_block(BlockConfig{}),
-                                       tp_device(world_size),
-                                       {{ov::tp::comm_buffer_size.name(), size_t{1} << 60}}),
+                                       mp_device(world_size),
+                                       {{ov::mp::communication_buffer_size.name(), size_t{1} << 60}}),
                     ov::Exception,
-                    HasSubstr("TP_COMM_BUFFER_SIZE of 1152921504606846976 bytes is more than"));
+                    HasSubstr("MP_COMMUNICATION_BUFFER_SIZE of 1152921504606846976 bytes is more than"));
 }
 
 // Inputs copied through plugin-owned host memory or handed over as they are: the same result.
-TEST_F(TPOptionsOnDevicesTest, InputStagingDoesNotChangeTheResult) {
+TEST_F(MPOptionsOnDevicesTest, InputStagingDoesNotChangeTheResult) {
     const BlockConfig config;
     const auto model = make_transformer_block(config);
     const auto input = make_block_input(config, 16);
     const auto staged = run(model, input);
-    ScopedEnv never_staged("OV_TP_INPUT_STAGE_MAX_BYTES", "0");
+    ScopedEnv never_staged("OV_MP_INPUT_STAGE_MAX_BYTES", "0");
     expect_same_bits(staged, run(model, input));
 }
 
 // After a reset every rank's slice of the state starts over: a prompt gives what it gave first.
-TEST_F(TPOptionsOnDevicesTest, ResetStateStartsEveryRankOver) {
+TEST_F(MPOptionsOnDevicesTest, ResetStateStartsEveryRankOver) {
     BlockConfig config;
     config.stateful = true;
-    auto compiled = core.compile_model(make_transformer_block(config), tp_device(world_size));
+    auto compiled = core.compile_model(make_transformer_block(config), mp_device(world_size));
     auto request = compiled.create_infer_request();
     const auto prompt = make_block_input(config, 16, 1);
     const auto other = make_block_input(config, 16, 2);
@@ -161,28 +161,28 @@ TEST_F(TPOptionsOnDevicesTest, ResetStateStartsEveryRankOver) {
     EXPECT_NE(std::memcmp(alone.data(), after_prompt.data(), alone.get_byte_size()), 0);
 }
 
-TEST_F(TPOptionsOnDevicesTest, AWholeVocabularyProjectionGivesTheSameLogits) {
+TEST_F(MPOptionsOnDevicesTest, AWholeVocabularyProjectionGivesTheSameLogits) {
     const BlockConfig config;
     const auto model = make_block_with_lm_head(config, 768);
     const auto input = make_block_input(config, 16);
     const ov::AnyMap f32{ov::hint::inference_precision(ov::element::f32)};
     const auto sharded = run(model, input, f32);
-    ScopedEnv whole("OV_TP_DISABLE_LM_HEAD_SHARDING", "YES");
+    ScopedEnv whole("OV_MP_TP_DISABLE_LM_HEAD_SHARDING", "YES");
     ov::test::utils::compare(sharded, run(model, input, f32), 1e-5, 1e-5);
 }
 
 // The option changes the rank models, so an entry cached with it is not loaded without it.
-TEST_F(TPOptionsOnDevicesTest, AWholeVocabularyProjectionGetsItsOwnCacheEntry) {
+TEST_F(MPOptionsOnDevicesTest, AWholeVocabularyProjectionGetsItsOwnCacheEntry) {
     const auto dir = std::filesystem::temp_directory_path() / "ov_tp_lm_head_cache_test";
     std::filesystem::remove_all(dir);
     core.set_property(ov::cache_dir(dir.string()));
     const auto model = make_block_with_lm_head(BlockConfig{}, 768);
     const auto from_cache = [&] {
-        return core.compile_model(model, tp_device(world_size)).get_property(ov::loaded_from_cache);
+        return core.compile_model(model, mp_device(world_size)).get_property(ov::loaded_from_cache);
     };
     EXPECT_FALSE(from_cache());
     {
-        ScopedEnv whole("OV_TP_DISABLE_LM_HEAD_SHARDING", "YES");
+        ScopedEnv whole("OV_MP_TP_DISABLE_LM_HEAD_SHARDING", "YES");
         EXPECT_FALSE(from_cache());
         EXPECT_TRUE(from_cache());
     }
@@ -193,13 +193,13 @@ TEST_F(TPOptionsOnDevicesTest, AWholeVocabularyProjectionGetsItsOwnCacheEntry) {
 
 #ifdef ENABLE_MP_DEBUG_CAPS
 
-TEST_F(TPOptionsOnDevicesTest, DumpsTheShardingStates) {
+TEST_F(MPOptionsOnDevicesTest, DumpsTheShardingStates) {
     const auto dir = std::filesystem::temp_directory_path() / "ov_tp_sharding_states_test";
     std::filesystem::remove_all(dir);
     std::filesystem::create_directories(dir);
     {
-        ScopedEnv dump("OV_TP_DUMP_SHARDING_STATES", dir.string());
-        core.compile_model(make_transformer_block(BlockConfig{}), tp_device(world_size));
+        ScopedEnv dump("OV_MP_TP_DUMP_SHARDING_STATES", dir.string());
+        core.compile_model(make_transformer_block(BlockConfig{}), mp_device(world_size));
     }
     std::vector<std::filesystem::path> files;
     for (const auto& entry : std::filesystem::directory_iterator(dir))
@@ -212,4 +212,4 @@ TEST_F(TPOptionsOnDevicesTest, DumpsTheShardingStates) {
 #endif  // ENABLE_MP_DEBUG_CAPS
 
 }  // namespace
-}  // namespace ov::tp::tests
+}  // namespace ov::mp::tp::tests

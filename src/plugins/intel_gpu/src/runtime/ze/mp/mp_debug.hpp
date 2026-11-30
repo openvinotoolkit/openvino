@@ -18,7 +18,7 @@
 
 namespace cldnn {
 namespace ze {
-namespace tp {
+namespace mp {
 
 /// One message of the collectives' diagnostics, written whole when the statement ends -- the ranks log
 /// concurrently -- to the GPU plugin's verbose stream (OV_GPU_LOG_TO_FILE or the standard output).
@@ -147,12 +147,12 @@ private:
     uint64_t m_last{0};
 };
 
-}  // namespace tp
+}  // namespace mp
 }  // namespace ze
 }  // namespace cldnn
 
 /// A warning the user sees whatever the verbosity: a real configuration problem, not a diagnostic.
-#define GPU_TP_WARN_ALWAYS ::cldnn::ze::tp::AlwaysWarn{}.stream()
+#define GPU_MP_WARN_ALWAYS ::cldnn::ze::mp::AlwaysWarn{}.stream()
 
 /// Measurement output. Printed whenever profiling is on, whatever the verbosity.
-#define GPU_TP_REPORT ::cldnn::ze::tp::LogLine{}.stream()
+#define GPU_MP_REPORT ::cldnn::ze::mp::LogLine{}.stream()

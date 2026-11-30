@@ -112,7 +112,7 @@ set(GPU_RUNTIME_ZE_COMPUTE_RUNTIME_HEADERS
     ${CMAKE_CURRENT_LIST_DIR}/ze/compute_runtime/zex_event.h
 )
 
-# Tensor-parallel collectives, added to the ZE sources only in builds with the TP plugin.
+# Tensor-parallel collectives, added to the ZE sources only in builds with the MP plugin.
 set(GPU_RUNTIME_ZE_TP_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/ze/mp/collective_backend.cpp
     ${CMAKE_CURRENT_LIST_DIR}/ze/mp/collective_backend.hpp

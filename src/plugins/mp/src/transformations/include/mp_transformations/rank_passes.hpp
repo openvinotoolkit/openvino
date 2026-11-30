@@ -10,6 +10,7 @@
 #include "openvino/pass/pass.hpp"
 
 namespace ov {
+namespace mp {
 namespace tp {
 
 /// How TPWeightShardingPass cut one rank's weights.
@@ -50,4 +51,5 @@ private:
 };
 
 }  // namespace tp
+}  // namespace mp
 }  // namespace ov

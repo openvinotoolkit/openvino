@@ -11,13 +11,13 @@
 
 namespace cldnn {
 namespace ze {
-namespace tp {
+namespace mp {
 
 /// The one collective backend of the GPU plugin: peer copies between the
 /// devices of one Level Zero context.
 inline constexpr const char* l0_p2p_backend = "L0_P2P";
 
-/// The devices of a TP group, as far as the GPU plugin could resolve them.
+/// The devices of an MP group, as far as the GPU plugin could resolve them.
 struct DeviceGroup {
     std::vector<std::string> names;          // as given, e.g. "GPU.1"
     ze_driver_handle_t driver{nullptr};      // valid only without a problem
@@ -37,6 +37,6 @@ std::string backend_support(const DeviceGroup& group, const std::string& backend
 /// one). Throws with backend_support()'s reason if there is none.
 std::string resolve_backend(const DeviceGroup& group, const std::string& requested);
 
-}  // namespace tp
+}  // namespace mp
 }  // namespace ze
 }  // namespace cldnn

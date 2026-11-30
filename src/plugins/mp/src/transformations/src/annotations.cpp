@@ -11,6 +11,7 @@
 #include "openvino/core/model.hpp"
 
 namespace ov {
+namespace mp {
 namespace tp {
 
 namespace {
@@ -34,7 +35,7 @@ ShardStrategy from_string(const std::string& name) {
         return ShardStrategy::ROW_PARALLEL;
     if (name == "REPLICATED")
         return ShardStrategy::REPLICATED;
-    OPENVINO_THROW("[TP] unknown shard strategy ", name);
+    OPENVINO_THROW("[MP][TP] unknown shard strategy ", name);
 }
 
 const char* to_cstr(Collective collective) {
@@ -56,7 +57,7 @@ Collective collective_from_string(const std::string& name) {
         return Collective::ALL_REDUCE;
     if (name == "GATHER")
         return Collective::GATHER;
-    OPENVINO_THROW("[TP] unknown collective ", name);
+    OPENVINO_THROW("[MP][TP] unknown collective ", name);
 }
 
 template <class T>
@@ -66,7 +67,7 @@ void set_annotation(const std::shared_ptr<ov::Node>& node, const T& value) {
     if (it != rt_info.end()) {
         const auto& existing = it->second.template as<T>();
         OPENVINO_ASSERT(existing == value,
-                        "[TP] '",
+                        "[MP][TP] '",
                         node->get_friendly_name(),
                         "' (",
                         node->get_type_name(),
@@ -114,7 +115,7 @@ bool ShardAnnotation::visit_attributes(ov::AttributeVisitor& visitor) {
 
     strategy = from_string(strategy_name);
     OPENVINO_ASSERT(lengths.size() == units.size() && lengths.size() == steps.size() && lengths.size() == counts.size(),
-                    "[TP] tp_shard: ",
+                    "[MP][TP] tp_shard: ",
                     lengths.size(), " lengths, ",
                     units.size(), " units, ",
                     steps.size(), " steps, ",
@@ -127,7 +128,7 @@ bool ShardAnnotation::visit_attributes(ov::AttributeVisitor& visitor) {
                             static_cast<uint32_t>(counts[i])});
     }
     elements.assign(element_list.begin(), element_list.end());
-    OPENVINO_ASSERT(mode >= 0 && mode <= static_cast<int64_t>(Elements::BOUNDS), "[TP] tp_shard: element mode ", mode);
+    OPENVINO_ASSERT(mode >= 0 && mode <= static_cast<int64_t>(Elements::BOUNDS), "[MP][TP] tp_shard: element mode ", mode);
     element_mode = static_cast<Elements>(mode);
     return true;
 }
@@ -217,21 +218,21 @@ void strip_annotations(const ov::Model& model) {
 }
 
 std::vector<Range> rank_ranges(const std::vector<Segment>& segments, uint32_t rank, uint32_t world_size) {
-    OPENVINO_ASSERT(world_size > 0 && rank < world_size, "[TP] rank ", rank, " of ", world_size);
+    OPENVINO_ASSERT(world_size > 0 && rank < world_size, "[MP][TP] rank ", rank, " of ", world_size);
     std::vector<Range> ranges;
     size_t segment_offset = 0;
     for (const auto& segment : segments) {
         OPENVINO_ASSERT(segment.unit > 0 && segment.length % segment.unit == 0,
-                        "[TP] cannot split ",
+                        "[MP][TP] cannot split ",
                         segment.length,
                         " elements in units of ",
                         segment.unit);
         const size_t units = segment.length / segment.unit;
         const uint32_t shares = segment.count ? segment.count : world_size;
         OPENVINO_ASSERT(segment.step > 0 && shares * segment.step <= world_size && world_size % segment.step == 0,
-                        "[TP] ", shares, " shares of ", segment.step, " ranks each do not fit ", world_size, " ranks");
+                        "[MP][TP] ", shares, " shares of ", segment.step, " ranks each do not fit ", world_size, " ranks");
         OPENVINO_ASSERT(units % shares == 0,
-                        "[TP] cannot split ",
+                        "[MP][TP] cannot split ",
                         units,
                         " units of ",
                         segment.unit,
@@ -259,7 +260,7 @@ int64_t localize(const ShardAnnotation& annotation, size_t listed, int64_t globa
     case ShardAnnotation::Elements::SIZE:
         return static_cast<int64_t>(rank_length(segments, rank, world_size));
     case ShardAnnotation::Elements::SEGMENT_SIZES:
-        OPENVINO_ASSERT(listed < segments.size(), "[TP] element ", listed, " of ", segments.size(), " segments");
+        OPENVINO_ASSERT(listed < segments.size(), "[MP][TP] element ", listed, " of ", segments.size(), " segments");
         // -1: the remainder, inferred on the rank as well.
         return global < 0 ? global : static_cast<int64_t>(rank_length({segments[listed]}, rank, world_size));
     case ShardAnnotation::Elements::BOUNDS: {
@@ -274,12 +275,13 @@ int64_t localize(const ShardAnnotation& annotation, size_t listed, int64_t globa
             local += static_cast<int64_t>(rank_length({segments[k]}, rank, world_size));
         }
         // Past the end (INT64_MAX as "to the end"): clamped on the rank as well.
-        OPENVINO_ASSERT(global > boundary, "[TP] ", global, " is not a boundary between the segments of ", annotation.to_string());
+        OPENVINO_ASSERT(global > boundary, "[MP][TP] ", global, " is not a boundary between the segments of ", annotation.to_string());
         return global;
     }
     }
-    OPENVINO_THROW("[TP] unknown element mode");
+    OPENVINO_THROW("[MP][TP] unknown element mode");
 }
 
 }  // namespace tp
+}  // namespace mp
 }  // namespace ov
