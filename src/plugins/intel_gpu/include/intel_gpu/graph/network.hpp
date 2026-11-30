@@ -215,6 +215,11 @@ public:
 
     // Phase 0.5b: runtime oracle of the alias analysis (report only). nullptr when enable_alias_shadow_validation is off.
     const alias_oracle_report* get_alias_oracle_report() const { return _alias_oracle_report.get(); }
+    // UIA-4 (A3): verdict of the runtime oracle for a unified_active program: any V2b defect (an alias class the compile-time model got wrong) is an
+    // invariant violation. Debug throws, Release counts into *violations and prints once on std::cerr. Pure function (no network state).
+    static void enforce_unified_oracle_verdict(const alias_oracle_report& report, bool unified_active, uint64_t* violations);
+    // Number of oracle verdicts that violated A3 on this network (Release form of the check; Debug throws instead).
+    uint64_t get_unified_oracle_violations() const { return _unified_oracle_violations; }
     // Test hooks: sample the oracle again at any time (no first-round flag; exceptions propagate), optionally against an injected axis,
     // and make the next oracle run throw once (to prove that execute() survives it and still resets its per-round flags).
     void run_alias_oracle_for_test(const exec_axis* axis_override = nullptr) { run_alias_oracle(axis_override); }
@@ -307,6 +312,7 @@ private:
     // Phase 0.5b: not serialized. The oracle samples once, at the end of the first execute() (see network::execute_impl).
     bool _alias_oracle_pending = false;
     bool _alias_oracle_fault_for_test = false;
+    uint64_t _unified_oracle_violations = 0;
     std::unique_ptr<alias_oracle_report> _alias_oracle_report;
     void run_alias_oracle(const exec_axis* axis_override);   // defined in alias_oracle.cpp
     bool _internal;

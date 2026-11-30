@@ -24,11 +24,16 @@ namespace cldnn {
 
 namespace {
 
+unified_leaf_filter_override g_filter_override = nullptr;
+
 class unified_leaf_filter final : public inorder_leaf_filter {
 public:
     explicit unified_leaf_filter(const storage_graph& sg) : m_sg(sg) {}
 
     bool skip_insert(const program_node& x, const program_node& y) const override {
+        if (g_filter_override != nullptr) {
+            return g_filter_override(x, y);
+        }
         if (!eligible(x) || !eligible(y)) {
             return false;
         }
@@ -55,6 +60,34 @@ private:
 };
 
 }  // namespace
+
+void set_unified_leaf_filter_override_for_test(unified_leaf_filter_override fn) {
+    g_filter_override = fn;
+}
+
+void verify_fallback_boundary_superset(const storage_graph& sg, const recording_leaf_filter& recorded) {
+    for (const auto& pr : recorded.pairs()) {
+        const program_node& x = *pr.first;
+        const program_node& y = *pr.second;
+        if (x.has_memory_dependency(static_cast<uint32_t>(y.get_unique_id()))) {
+            continue;
+        }
+        bool droppable = sg.interval_eligible(x) && sg.interval_eligible(y);
+        if (droppable) {
+            for (const auto* kx : sg.node_classes(x)) {
+                for (const auto* ky : sg.node_classes(y)) {
+                    droppable = droppable && kx != ky;
+                }
+            }
+        }
+        OPENVINO_ASSERT(droppable,
+                        "[GPU] UIA-4 A2: fallback_boundary does not contain the oooq entry (",
+                        x.id(),
+                        ", ",
+                        y.id(),
+                        "): the pair is dropped although a node is ineligible or both share a storage class");
+    }
+}
 
 std::unique_ptr<inorder_leaf_filter> make_unified_leaf_filter([[maybe_unused]] const program& p, const storage_graph& sg) {
     return std::make_unique<unified_leaf_filter>(sg);

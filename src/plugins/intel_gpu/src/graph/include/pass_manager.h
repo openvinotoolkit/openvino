@@ -464,6 +464,30 @@ class storage_graph;
 // storage_graph. See fallback_boundary_memory_dependencies.cpp. Lifetime of the returned object: until the oooq pass has run.
 std::unique_ptr<inorder_leaf_filter> make_unified_leaf_filter(const program& p, const storage_graph& sg);
 
+// UIA-4 (S-A3b, A2): a filter that skips EVERY insertion and records the skipped pairs. Running oooq_memory_dependencies with it leaves the restrictions
+// untouched (insert_edge is the only writer, see add_memory_dependency) and yields the set S of entries an unfiltered oooq pass would insert.
+class recording_leaf_filter final : public inorder_leaf_filter {
+public:
+    bool skip_insert(const program_node& x, const program_node& y) const override {
+        m_pairs.emplace_back(&x, &y);
+        return true;
+    }
+    const std::vector<std::pair<const program_node*, const program_node*>>& pairs() const {
+        return m_pairs;
+    }
+
+private:
+    mutable std::vector<std::pair<const program_node*, const program_node*>> m_pairs;
+};
+
+// A2 check (Debug only, throws): every (x, y) of `recorded` is either a restriction of the finished (filtered) oooq pass or a pair of eligible nodes
+// without a common output class (the only pairs the unified filter may drop). Call after the filtered oooq pass.
+void verify_fallback_boundary_superset(const storage_graph& sg, const recording_leaf_filter& recorded);
+
+// Test hook: replaces the skip decision of the unified leaf filter (nullptr restores it). Used to prove that A2 detects a wrong filter.
+using unified_leaf_filter_override = bool (*)(const program_node&, const program_node&);
+void set_unified_leaf_filter_override_for_test(unified_leaf_filter_override fn);
+
 class update_inner_program_io_map : public base_pass {
 public:
     update_inner_program_io_map() : base_pass("update_inner_program_io_map") {}

@@ -3,6 +3,9 @@
 //
 
 #include "intel_gpu/graph/network.hpp"
+#include <iostream>
+#include <mutex>
+
 #include "alias_oracle.h"
 #include "class_lifetime.h"
 #include "exec_axis.h"
@@ -1583,8 +1586,10 @@ void network::execute_impl(const std::vector<event::ptr>& events) {
 
     // Phase 0.5b: alias oracle, once, here: the SKIP flags of this round are still set. The pending flag is cleared first, so an oracle that
     // fails is not retried, and nothing may leave this block: the flags below have to be reset (B1).
+    bool oracle_sampled_now = false;
     if (_alias_oracle_pending) {
         _alias_oracle_pending = false;
+        oracle_sampled_now = true;
         try {
             run_alias_oracle(nullptr);
         } catch (const std::exception& e) {
@@ -1608,6 +1613,44 @@ void network::execute_impl(const std::vector<event::ptr>& events) {
     for (auto& inst : _exec_order) {
         inst->reset_flags();
     }
+
+    // UIA-4 A3: after the flags are reset on purpose (a Debug throw must not leave the per-round flags set)
+    if (oracle_sampled_now && _alias_oracle_report) {
+        const auto* sg = _program ? _program->get_storage_graph() : nullptr;
+        enforce_unified_oracle_verdict(*_alias_oracle_report, sg != nullptr && sg->unified_active(), &_unified_oracle_violations);
+    }
+}
+
+void network::enforce_unified_oracle_verdict(const alias_oracle_report& report, bool unified_active, uint64_t* violations) {
+    if (!unified_active || !report.ran) {
+        return;
+    }
+    const size_t defects = report.v2b_defect_count();
+    if (defects == 0) {
+        return;
+    }
+    [[maybe_unused]] std::string first_defect;
+    for (const auto& h : report.v2b_hits) {
+        if (h.sev == severity::defect) {
+            first_defect = h.a + " / " + h.b + ": " + h.detail;
+            break;
+        }
+    }
+#ifndef NDEBUG
+    if (violations != nullptr) {
+        *violations += defects;
+    }
+    OPENVINO_THROW("[GPU] UIA-4 A3: the runtime oracle found ", defects, " V2b defect(s) in a unified_active program (first: ",
+                   first_defect, ")");
+#else
+    static std::once_flag flag;
+    if (violations != nullptr) {
+        *violations += defects;
+    }
+    std::call_once(flag, [defects]() {
+        std::cerr << "[GPU] UIA-4 A3 violated (counted): the runtime oracle found " << defects << " V2b defect(s) in a unified_active program" << std::endl;
+    });
+#endif
 }
 
 void network::invalidate_recording() {

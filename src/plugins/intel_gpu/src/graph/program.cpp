@@ -900,7 +900,22 @@ void program::prepare_memory_dependencies() {
             leaf_filter = make_inorder_leaf_filter(*lifetimes);
         }
     }
+#ifndef NDEBUG
+    // UIA-4 A2 (Debug): trial run of oooq with a filter that skips and records every insertion. It writes no restriction (insert_edge is the only
+    // writer and the filter always skips), so the real pass below sees the same state. Afterwards every recorded entry must either be present or be a
+    // pair the unified filter may drop (eligible, no common class): fallback_boundary >= oooq.
+    std::unique_ptr<recording_leaf_filter> oooq_recorder;
+    if (unified_pool_active) {
+        oooq_recorder = std::make_unique<recording_leaf_filter>();
+        apply_opt_pass<oooq_memory_dependencies>(static_cast<const inorder_leaf_filter*>(oooq_recorder.get()));
+    }
+#endif
     apply_opt_pass<oooq_memory_dependencies>(static_cast<const inorder_leaf_filter*>(leaf_filter.get()));
+#ifndef NDEBUG
+    if (oooq_recorder) {
+        verify_fallback_boundary_superset(*_storage_graph, *oooq_recorder);
+    }
+#endif
     if (lifetimes) {
         size_t added_beyond_g = 0;
         apply_opt_pass<inorder_lifetime_memory_dependencies>(*lifetimes, &added_beyond_g);

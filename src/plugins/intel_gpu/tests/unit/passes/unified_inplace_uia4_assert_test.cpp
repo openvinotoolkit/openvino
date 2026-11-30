@@ -8,15 +8,20 @@
 //   A1b  a request without interval information never shares a block with a unified (interval) user
 //   A4   a sub-buffer never enters the pool path: releasing it must not touch the record of its parent
 //   S_A3a_*  the eligibility predicate lives in storage_graph and is the one the leaf filter uses
+//   A2   fallback_boundary >= oooq (Debug only: trial run of oooq with a recording filter)
+//   A3   a V2b defect of the runtime oracle in a unified_active program (enforce_unified_oracle_verdict)
 //
 // A4(i) (register_live meets an already indexed tracker) is not reachable through the public pool API: new records always hold a fresh allocation.
 // It is only guarded in the code (uncovered by a test).
 #include "test_utils.h"
 
 #include "alias_analysis.h"
+#include "alias_oracle.h"
+#include "pass_manager.h"
 #include "intel_gpu/graph/network.hpp"
 #include "intel_gpu/graph/program.hpp"
 #include "intel_gpu/primitives/activation.hpp"
+#include "intel_gpu/primitives/eltwise.hpp"
 #include "intel_gpu/primitives/input_layout.hpp"
 #include "intel_gpu/runtime/internal_properties.hpp"
 #include "intel_gpu/runtime/memory_pool.hpp"
@@ -192,4 +197,117 @@ TEST(unified_inplace_uia4_assert, S_A3a_eligibility_predicate_in_storage_graph) 
     // the external input is not eligible (external root) and its request is not marked eligible
     EXPECT_FALSE(sg->interval_eligible(prog->get_node("in")));
     EXPECT_FALSE(sg->make_output_request(prog->get_node("in"), 0).eligible);
+}
+
+namespace {
+ExecutionConfig unified_cfg(engine& eng, bool force_cpu_x1 = false) {
+    ExecutionConfig cfg = get_test_default_config(eng);
+    if (force_cpu_x1) {
+        // X1 is a sibling of X0 / X2 that cannot reach them: a CPU node is ineligible, so its oooq entries must stay
+        cfg.set_property(ov::intel_gpu::force_implementations(
+            ov::intel_gpu::ImplForcingMap{{"X1", ov::intel_gpu::ImplementationDesc{format::bfyx, "", impl_types::cpu}}}));
+    }
+    cfg.set_property(ov::intel_gpu::optimize_data(true));
+    cfg.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    cfg.set_property(ov::intel_gpu::queue_type(QueueTypes::in_order));
+    cfg.set_property(ov::intel_gpu::memory_optimization_mode(MemoryOptMode::unified_pool));
+    return cfg;
+}
+
+// Pattern A: N sibling branches that share the upstream P and are structurally unreachable from each other; the input is an external root
+// (ineligible); the branch ends are summed.
+topology two_input_branches() {
+    topology t;
+    const layout l{ov::PartialShape{16, 32}, data_types::f32, format::bfyx};
+    t.add(input_layout("in1", l));
+    t.add(activation("P", input_info("in1"), activation_func::relu));
+    for (int k = 0; k < 3; ++k) {
+        t.add(activation("X" + std::to_string(k), input_info("P"), activation_func::relu));
+        t.add(activation("Y" + std::to_string(k), input_info("X" + std::to_string(k)), activation_func::abs));
+    }
+    t.add(eltwise("J1", {input_info("Y0"), input_info("Y1")}, eltwise_mode::sum));
+    t.add(eltwise("J2", {input_info("J1"), input_info("Y2")}, eltwise_mode::sum));
+    return t;
+}
+
+struct override_guard {
+    explicit override_guard(unified_leaf_filter_override fn) {
+        set_unified_leaf_filter_override_for_test(fn);
+    }
+    ~override_guard() {
+        set_unified_leaf_filter_override_for_test(nullptr);
+    }
+};
+
+bool skip_everything(const program_node&, const program_node&) {
+    return true;
+}
+}  // namespace
+
+TEST(unified_inplace_uia4_assert, A2_real_filter_satisfies_the_superset_check) {
+    auto& eng = get_test_engine();
+    if (eng.type() != engine_types::ocl || eng.runtime_type() != runtime_types::ocl) {
+        GTEST_SKIP() << "the interval pool requires the OCL backend (uncovered)";
+    }
+    std::shared_ptr<program> prog;
+    ASSERT_NO_THROW(prog = program::build_program(eng, two_input_branches(), unified_cfg(eng)));
+    ASSERT_NE(prog->get_storage_graph(), nullptr);
+    ASSERT_TRUE(prog->get_storage_graph()->unified_active());
+    EXPECT_FALSE(prog->get_storage_graph()->interval_eligible(prog->get_node("in1")));
+    // a CPU sibling: ineligible, its entries are kept by the real filter, the superset check holds
+    ASSERT_NO_THROW(prog = program::build_program(eng, two_input_branches(), unified_cfg(eng, true)));
+    ASSERT_NE(prog->get_storage_graph(), nullptr);
+    if (prog->get_node("X1").get_selected_impl() == nullptr || !prog->get_node("X1").get_selected_impl()->is_cpu()) {
+        GTEST_SKIP() << "the CPU implementation was not selected for X1 (the CPU part is uncovered)";
+    }
+    EXPECT_FALSE(prog->get_storage_graph()->interval_eligible(prog->get_node("X1")));
+}
+
+TEST(unified_inplace_uia4_assert, A2_superset_check_catches_a_wrong_filter) {
+    auto& eng = get_test_engine();
+    if (eng.type() != engine_types::ocl || eng.runtime_type() != runtime_types::ocl) {
+        GTEST_SKIP() << "the interval pool requires the OCL backend (uncovered)";
+    }
+    override_guard g(skip_everything);  // also drops the entries of the CPU node X1 although it is ineligible
+#ifndef NDEBUG
+    EXPECT_THROW(program::build_program(eng, two_input_branches(), unified_cfg(eng, true)), ov::Exception);
+    // without an ineligible node every recorded pair is droppable: the same wrong filter is (correctly) not caught
+    EXPECT_NO_THROW(program::build_program(eng, two_input_branches(), unified_cfg(eng, false)));
+#else
+    EXPECT_NO_THROW(program::build_program(eng, two_input_branches(), unified_cfg(eng, true))) << "A2 only runs in Debug";
+#endif
+}
+
+TEST(unified_inplace_uia4_assert, A3_unified_v2b_defect_verdict) {
+    alias_oracle_report defect;
+    defect.ran = true;
+    oracle_hit h;
+    h.id = rule_id::V2;
+    h.sev = severity::defect;
+    h.a = "a";
+    h.b = "b";
+    h.detail = "overlap";
+    defect.v2b_hits.push_back(h);
+    ASSERT_EQ(defect.v2b_defect_count(), 1u);
+
+    alias_oracle_report info_only;
+    info_only.ran = true;
+    h.sev = severity::info;
+    info_only.v2b_hits.push_back(h);
+    ASSERT_EQ(info_only.v2b_defect_count(), 0u);
+
+    uint64_t v = 0;
+    network::enforce_unified_oracle_verdict(info_only, true, &v);   // info hits (padded slots) are not judged
+    network::enforce_unified_oracle_verdict(defect, false, &v);     // not unified_active: not judged
+    alias_oracle_report not_ran = defect;
+    not_ran.ran = false;
+    network::enforce_unified_oracle_verdict(not_ran, true, &v);     // oracle did not run
+    EXPECT_EQ(v, 0u);
+
+    if (kDebug) {
+        EXPECT_THROW(network::enforce_unified_oracle_verdict(defect, true, &v), ov::Exception);
+    } else {
+        network::enforce_unified_oracle_verdict(defect, true, &v);
+    }
+    EXPECT_EQ(v, 1u);
 }
