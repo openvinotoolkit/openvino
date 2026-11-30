@@ -123,6 +123,7 @@ struct DeconvolutionImplementationManager : public ImplementationManager {
         }
 #endif
 
+#ifndef OV_GPU_VENDOR_NVIDIA
         bool f16_deconv = everyone_is(data_types::f16, in_dt, wei_dt) && one_of(out_dt, {data_types::f16, data_types::bf16, data_types::u8, data_types::i8});
         bool bf16_deconv = everyone_is(data_types::bf16, in_dt, wei_dt) &&
                            one_of(out_dt, {data_types::bf16, data_types::f16, data_types::f32, data_types::u8, data_types::i8});
@@ -134,6 +135,7 @@ struct DeconvolutionImplementationManager : public ImplementationManager {
         if (!f16_deconv && !bf16_deconv && !f32_deconv && !u8s8_deconv) {
             return false;
         }
+#endif
 
 #ifdef OV_GPU_VENDOR_NVIDIA
         // NVIDIA cuDNN deconvolution does not support post-ops (fused primitives).
@@ -148,8 +150,8 @@ struct DeconvolutionImplementationManager : public ImplementationManager {
         // an uninitialized logical_index[ndims..4] for 1D/2D problems. A nonzero leftover value there zeroes
         // the output element depending on what ran on the GPU before (fusings_gpu/deconv_bias.basic/6 and /9
         // fail only after fusings_gpu/deconv_actv). Keep oneDNN deconvolution to the cuDNN cases.
-        if (!(in_dt == wei_dt && wei_dt == out_dt &&
-              one_of(in_dt, {data_types::f32, data_types::f16, data_types::bf16}))) {
+        if (in_dt != wei_dt || wei_dt != out_dt ||
+            !one_of(in_dt, {data_types::f32, data_types::f16, data_types::bf16})) {
             return false;
         }
 #endif

@@ -18,8 +18,66 @@
 #include "openvino/op/convolution.hpp"
 #include "openvino/op/parameter.hpp"
 
+#if defined(ENABLE_ONEDNN_FOR_GPU) && defined(OV_GPU_VENDOR_NVIDIA)
+#include "primitive_inst.h"
+#include "registry/implementation_manager.hpp"
+#endif
+
 using namespace cldnn;
 using namespace ::tests;
+
+#if defined(ENABLE_ONEDNN_FOR_GPU) && defined(OV_GPU_VENDOR_NVIDIA)
+class deconvolution_gpu_onednn_nvidia : public testing::TestWithParam<std::tuple<data_types, bool>> {};
+
+TEST_P(deconvolution_gpu_onednn_nvidia, selection_and_cache_restore) {
+    auto& engine = get_test_engine();
+    const auto dtype = std::get<0>(GetParam());
+    const bool cached = std::get<1>(GetParam());
+    const layout input_layout_desc{dtype, format::bfyx, {1, 1, 2, 2}};
+    auto input = engine.allocate_memory(input_layout_desc);
+    auto weights = engine.allocate_memory({dtype, format::oiyx, {1, 1, 2, 2}});
+    if (dtype == data_types::f32) {
+        set_values(input, std::vector<float>{1, 2, 3, 4});
+        set_values(weights, std::vector<float>{1, 2, 3, 4});
+    } else {
+        set_values(input, std::vector<ov::float16>{1, 2, 3, 4});
+        set_values(weights, std::vector<ov::float16>{1, 2, 3, 4});
+    }
+    topology topology(input_layout("input", input_layout_desc),
+                      data("weights", weights),
+                      deconvolution("deconv", input_info("input"), "weights", "", {2, 2}));
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::use_onednn(true));
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    config.set_property(ov::intel_gpu::queue_type(QueueTypes::in_order));
+    auto net = get_network(engine, topology, config, get_test_stream_ptr(), cached);
+    const auto* impl = net->get_primitive("deconv")->get_impl();
+    ASSERT_NE(impl, nullptr);
+    ASSERT_NE(impl->m_manager, nullptr);
+    ASSERT_EQ(impl->m_manager->get_impl_type(), impl_types::onednn);
+    net->set_input_data("input", input);
+    auto outputs = net->execute();
+    auto output = outputs.at("deconv").get_memory();
+    ASSERT_EQ(output->get_layout().data_type, dtype);
+    ASSERT_EQ(output->get_layout().get_partial_shape(), (ov::PartialShape{1, 1, 4, 4}));
+    const std::vector<float> expected{1, 2, 2, 4, 3, 4, 6, 8, 3, 6, 4, 8, 9, 12, 12, 16};
+    if (dtype == data_types::f32) {
+        cldnn::mem_lock<float, mem_lock_type::read> values(output, get_test_stream());
+        for (size_t i = 0; i < expected.size(); ++i) {
+            EXPECT_FLOAT_EQ(values[i], expected[i]) << "Output index " << i;
+        }
+    } else {
+        cldnn::mem_lock<ov::float16, mem_lock_type::read> values(output, get_test_stream());
+        for (size_t i = 0; i < expected.size(); ++i) {
+            EXPECT_FLOAT_EQ(static_cast<float>(values[i]), expected[i]) << "Output index " << i;
+        }
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke,
+                        deconvolution_gpu_onednn_nvidia,
+                        testing::Combine(testing::Values(data_types::f32, data_types::f16), testing::Bool()));
+#endif
 
 template <typename InputT>
 struct deconvolution_traits {
