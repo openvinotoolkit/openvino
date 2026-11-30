@@ -44,11 +44,8 @@ FuseMoEScatterReduce::FuseMoEScatterReduce() {
     };
     auto weighted_m = wrap_type<v1::Multiply>({rows_m, col_weights_m}, consumers_count(1) && weight_per_row);
     auto split_m = wrap_type<v1::Reshape>({weighted_m, any_input()}, shape_matches("[?, K, H]") && consumers_count(1));
-    auto reduces_axis_1 = [](const Output<Node>& output) {
-        const auto reduce = ov::as_type_ptr<v1::ReduceSum>(output.get_node_shared_ptr());
-        return reduce->reduction_axes_constant() && reduce->get_reduction_axes() == ov::AxisSet{1};
-    };
-    auto reduce_m = wrap_type<v1::ReduceSum>({split_m, wrap_type<v0::Constant>()}, reduces_axis_1, {{"keep_dims", false}});
+    auto axis_m = wrap_type<v0::Constant>(value_matches("1") || value_matches("-2"));
+    auto reduce_m = wrap_type<v1::ReduceSum>({split_m, axis_m}, {{"keep_dims", false}});
 
     ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& m) {
         const auto reduce = m.get_match_root();
