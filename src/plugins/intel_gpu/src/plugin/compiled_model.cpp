@@ -75,6 +75,7 @@ CompiledModel::CompiledModel(std::shared_ptr<ov::Model> model,
         auto graph = n == 0 ? graph_base : std::make_shared<Graph>(graph_base, n);
         m_graphs.push_back(graph);
     }
+    clear_les_predictor_config();
 }
 
 CompiledModel::CompiledModel(cldnn::BinaryInputBuffer& ib,
@@ -111,6 +112,7 @@ CompiledModel::CompiledModel(cldnn::BinaryInputBuffer& ib,
     if (requirements_version == external_les_requirements_version) {
         OPENVINO_ASSERT(m_config.get_les_predictor(),
                         "[GPU] Importing this compiled blob requires GPU_LES_PREDICTOR");
+        m_external_les_predictor_required = true;
     } else if (requirements_version != runtime_requirements_version) {
         OPENVINO_THROW("[GPU] Unsupported compatibility descriptor version ", requirements_version,
                        " in compiled blob (expected ", runtime_requirements_version, ").");
@@ -213,7 +215,18 @@ CompiledModel::CompiledModel(cldnn::BinaryInputBuffer& ib,
         auto graph = n == 0 ? graph_base : std::make_shared<Graph>(graph_base, n);
         m_graphs.push_back(graph);
     }
+    clear_les_predictor_config();
     m_config.set_user_property({ov::hint::model(std::shared_ptr<const ov::Model>(nullptr))});
+}
+
+void CompiledModel::clear_les_predictor_config() {
+    for (const auto& graph : m_graphs) {
+        m_external_les_predictor_required |= graph->has_external_les_predictor();
+        graph->clear_les_predictor();
+    }
+    if (m_config.get_les_predictor()) {
+        m_config.set_user_property({ov::intel_gpu::les_predictor(std::shared_ptr<ov::Model>{})});
+    }
 }
 
 std::shared_ptr<ov::IAsyncInferRequest> CompiledModel::create_infer_request() const {
@@ -250,7 +263,7 @@ void CompiledModel::export_model(std::ostream& model) const {
     // Compatibility-descriptor block (see blob format above).
     const uint64_t requirements_magic = runtime_requirements_magic;
     ob << requirements_magic;
-    const uint32_t requirements_version = m_config.get_les_predictor()
+    const uint32_t requirements_version = m_external_les_predictor_required
                                               ? external_les_requirements_version
                                               : runtime_requirements_version;
     ob << requirements_version;
@@ -371,6 +384,7 @@ ov::Any CompiledModel::get_property(const std::string& name) const {
             ov::PropertyName{ov::hint::dynamic_quantization_group_size.name(), PropertyMutability::RO},
             ov::PropertyName{ov::hint::activations_scale_factor.name(), PropertyMutability::RO},
             ov::PropertyName{ov::hint::kv_cache_precision.name(), PropertyMutability::RO},
+            ov::PropertyName{ov::intel_gpu::moe_lookahead_prefetch.name(), PropertyMutability::RO},
             ov::PropertyName{ov::intel_gpu::offload_ratio.name(), PropertyMutability::RO},
             ov::PropertyName{ov::device::id.name(), PropertyMutability::RO},
             ov::PropertyName{ov::execution_devices.name(), PropertyMutability::RO},

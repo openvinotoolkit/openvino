@@ -219,6 +219,15 @@ Graph::~Graph() {
     }
 }
 
+void Graph::clear_les_predictor() {
+    if (m_config.get_les_predictor()) {
+        m_config.set_user_property({ov::intel_gpu::les_predictor(std::shared_ptr<ov::Model>{})});
+    }
+    if (m_network && m_network->get_program()->get_config().get_les_predictor()) {
+        m_network->get_program()->clear_les_predictor();
+    }
+}
+
 void Graph::build(std::shared_ptr<cldnn::program> program) {
     OV_ITT_SCOPED_TASK(itt::domains::intel_gpu_plugin, "Graph::build");
 
@@ -249,6 +258,7 @@ void Graph::build(std::shared_ptr<cldnn::program> program) {
 
     if (m_config.get_les_predictor() && !program->get_les_moe_links().empty()) {
         m_les_context = ocl::moe::LookaheadRegistry::acquire(*m_network);
+        m_external_les_predictor_bound = static_cast<bool>(m_les_context);
     }
 
     std::vector<cldnn::tensor_conversion_key> conversion_keys;

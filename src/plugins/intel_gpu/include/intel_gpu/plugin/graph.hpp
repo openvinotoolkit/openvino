@@ -53,6 +53,8 @@ public:
 
     cldnn::engine& get_engine() const { return m_context->get_engine(); }
     const ExecutionConfig& get_config() const { return m_config; }
+    bool has_external_les_predictor() const { return m_external_les_predictor_bound; }
+    void clear_les_predictor();
 
     const std::map<size_t, cldnn::layout>& get_input_layouts() const { return m_input_layouts; }
     std::shared_ptr<cldnn::network> get_network() const;
@@ -98,6 +100,7 @@ private:
 
     std::shared_ptr<cldnn::network> m_network;
     std::shared_ptr<ocl::moe::LookaheadContext> m_les_context;
+    bool m_external_les_predictor_bound = false;
     std::map<std::string, cldnn::primitive_id> primitiveIDs;
     std::map<size_t, std::vector<cldnn::primitive_id>> inputPrimitiveIDs;
     std::map<size_t, cldnn::primitive_id> prevPrimitiveIDs;

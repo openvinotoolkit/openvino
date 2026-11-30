@@ -102,6 +102,8 @@ public:
     }
 
 private:
+    void clear_les_predictor_config();
+
     RemoteContextImpl::Ptr m_context;
     ExecutionConfig m_config;
     std::shared_ptr<ov::threading::ITaskExecutor> m_wait_executor;
@@ -110,6 +112,7 @@ private:
     std::vector<ov::Output<const ov::Node>> m_outputs;
     std::vector<std::shared_ptr<Graph>> m_graphs;
     bool m_loaded_from_cache;
+    bool m_external_les_predictor_required = false;
     std::string m_runtime_requirements;
     std::shared_ptr<ov::Tensor> _backing_tensor;
 
