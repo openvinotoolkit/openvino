@@ -37,7 +37,7 @@ EmbeddingBag::EmbeddingBag(const std::shared_ptr<ov::Node>& op,
         _withWeights = true;
     }
     if (_withWeights) {
-        if (op->get_input_shape(PER_SAMPLE_WEIGHTS_IDX) != op->get_input_shape(INDICES_IDX)) {
+        if (!op->get_input_partial_shape(PER_SAMPLE_WEIGHTS_IDX).compatible(op->get_input_partial_shape(INDICES_IDX))) {
             OPENVINO_THROW(logPrefix, "must have equal shapes for indices and per_sample_weights inputs.");
         }
     }
