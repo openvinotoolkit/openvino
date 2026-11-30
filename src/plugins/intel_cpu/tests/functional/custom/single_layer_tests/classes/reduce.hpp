@@ -48,6 +48,23 @@ private:
 
 namespace Reduce {
 
+#if defined(OPENVINO_ARCH_X86_64)
+class ReduceNaNLayerTest : public ReduceCPULayerTest {
+protected:
+    void runAndCheck();
+    void generate_inputs(const std::vector<ov::Shape>& shapes) override;
+    void compare(const std::vector<ov::Tensor>& expected, const std::vector<ov::Tensor>& actual) override;
+};
+
+class ReduceNonFiniteLayerTest : public ReduceNaNLayerTest {
+protected:
+    void generate_inputs(const std::vector<ov::Shape>& shapes) override;
+
+private:
+    bool isMin() const;
+};
+#endif
+
 const std::vector<bool>& keepDims();
 const std::vector<std::vector<int>>& axes();
 const std::vector<std::vector<int>>& axesND();
