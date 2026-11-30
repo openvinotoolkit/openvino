@@ -4,10 +4,14 @@
 
 #include <gtest/gtest.h>
 
+#include <map>
+#include <string>
+
 #include "common_test_utils/ov_test_utils.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/broadcast.hpp"
 #include "openvino/op/convert.hpp"
+#include "openvino/op/cos.hpp"
 #include "openvino/op/divide.hpp"
 #include "openvino/op/exp.hpp"
 #include "openvino/op/fake_quantize.hpp"
@@ -23,6 +27,7 @@
 #include "openvino/op/reduce_sum.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/sqrt.hpp"
+#include "openvino/op/subtract.hpp"
 #include "openvino/op/tile.hpp"
 #include "openvino/op/unsqueeze.hpp"
 #include "openvino/opsets/opset10_decl.hpp"
@@ -31,6 +36,7 @@
 #include "transformations/convert_precision.hpp"
 #include "transformations/fp16_compression/mark_subgraphs_to_keep_in_mixed_precision.hpp"
 #include "transformations/rt_info/disable_precision_conversion.hpp"
+#include "transformations/rt_info/precision_boundary.hpp"
 
 using namespace testing;
 using namespace ov;
@@ -1365,6 +1371,122 @@ TEST(TransformationTests, MarkDivWithEpsToKeepInMixedPrecision_disable_for_quant
     ASSERT_TRUE(result.valid) << result.message;
     result = fc(model, model_ref);
     ASSERT_TRUE(result.valid) << result.message;
+}
+
+namespace {
+
+// the number of nodes of each type whose conversion to f16 is disabled
+map<string, size_t> f16_disabled_ops_per_type(const shared_ptr<Model>& model) {
+    map<string, size_t> counts;
+    for (const auto& node : model->get_ordered_ops()) {
+        if (is_conversion_disabled(node, element::f16)) {
+            counts[node->get_type_name()]++;
+        }
+    }
+    return counts;
+}
+
+// The comparison of TransformationTestsF checks that the marks of model_ref are set in model, not the converse: the
+// marks model_ref does not expect are checked here.
+class PrecisionBoundaryPropagationTest : public TransformationTestsF {
+public:
+    void SetUp() override {
+        TransformationTestsF::SetUp();
+        manager.register_pass<pass::MarkSugraphsToKeepInMixedPrecision>();
+    }
+
+    void TearDown() override {
+        TransformationTestsF::TearDown();
+        if (test_skipped || HasFailure()) {
+            return;
+        }
+        EXPECT_EQ(f16_disabled_ops_per_type(model), f16_disabled_ops_per_type(model_ref));
+    }
+};
+
+struct EpsDivisionAfterConvertParams {
+    element::Type input_type;
+    bool boundary;
+};
+
+// 1 / Maximum(1 - Convert(Cos(x), f32), eps): the marks of the eps-guarded division propagate up through the Convert
+// only if it is a precision boundary (e.g. inserted by DisableFP16CompForRopeAngles) that keeps the type
+shared_ptr<Model> make_eps_division_after_convert(const EpsDivisionAfterConvertParams& params, bool reference) {
+    auto input = make_shared<Parameter>(params.input_type, PartialShape{2, -1, 8});
+    auto cos = make_shared<Cos>(input);
+    auto convert = make_shared<Convert>(cos, element::f32);
+    if (params.boundary) {
+        mark_as_precision_boundary(convert);
+    }
+    auto one = Constant::create(element::f32, Shape{}, {1.0f});
+    auto one_minus = make_shared<Subtract>(one, convert);
+    auto eps = Constant::create(element::f32, Shape{}, {1.0e-12f});
+    auto clamped = make_shared<Maximum>(one_minus, eps);
+    auto numerator = Constant::create(element::f32, Shape{}, {1.0f});
+    auto division = make_shared<Divide>(numerator, clamped);
+    if (reference) {
+        for (const auto& node : NodeVector{one, one_minus, eps, clamped, numerator, division}) {
+            disable_conversion(node, element::f16);
+        }
+        if (params.boundary && params.input_type == element::f32) {
+            disable_conversion(convert, element::f16);
+            disable_conversion(cos, element::f16);
+        }
+    }
+    return make_shared<Model>(OutputVector{division}, ParameterVector{input});
+}
+
+class PrecisionBoundaryEpsDivisionTest : public PrecisionBoundaryPropagationTest,
+                                         public WithParamInterface<EpsDivisionAfterConvertParams> {
+public:
+    static string getTestCaseName(const TestParamInfo<EpsDivisionAfterConvertParams>& info) {
+        return info.param.input_type.to_string() + (info.param.boundary ? "_boundary" : "_plain");
+    }
+};
+
+}  // namespace
+
+// Through a precision boundary that keeps the type, the marks propagate up to Cos. They stop at an ordinary Convert,
+// even one that keeps the type (e.g. a Cast to the same type from a frontend), and at a boundary whose input type
+// differs (f16) or is dynamic.
+TEST_P(PrecisionBoundaryEpsDivisionTest, CompareWithRefs) {
+    model = make_eps_division_after_convert(GetParam(), false);
+    model_ref = make_eps_division_after_convert(GetParam(), true);
+}
+
+INSTANTIATE_TEST_SUITE_P(TransformationTests,
+                         PrecisionBoundaryEpsDivisionTest,
+                         Values(EpsDivisionAfterConvertParams{element::f32, true},
+                                EpsDivisionAfterConvertParams{element::f32, false},
+                                EpsDivisionAfterConvertParams{element::f16, true},
+                                EpsDivisionAfterConvertParams{element::dynamic, true}),
+                         PrecisionBoundaryEpsDivisionTest::getTestCaseName);
+
+// An RMSNorm after the residual stream read through a Convert that keeps the type (e.g. an ONNX Cast to float): the
+// norm is kept in f32, the residual Adds keep the inference precision.
+TEST_F(PrecisionBoundaryPropagationTest, OrdinaryNoOpConvertStopsPropagation) {
+    auto build = [](bool reference) {
+        auto hidden = make_shared<Parameter>(element::f32, PartialShape{1, -1, 8});
+        auto residual = make_shared<Parameter>(element::f32, PartialShape{1, -1, 8});
+        auto add_1 = make_shared<Add>(hidden, residual);
+        auto add_2 = make_shared<Add>(add_1, residual);
+        auto cast = make_shared<Convert>(add_2, element::f32);
+        auto square = make_shared<Multiply>(cast, cast);
+        auto axes = Constant::create(element::i64, Shape{1}, {-1});
+        auto mean = make_shared<ReduceMean>(square, axes, true);
+        auto eps = Constant::create(element::f32, Shape{}, {1e-6f});
+        auto add_eps = make_shared<Add>(mean, eps);
+        auto root = make_shared<Sqrt>(add_eps);
+        auto normalized = make_shared<Divide>(cast, root);
+        if (reference) {
+            for (const auto& node : NodeVector{square, mean, eps, add_eps, root, normalized}) {
+                disable_conversion(node, element::f16);
+            }
+        }
+        return make_shared<Model>(OutputVector{normalized, add_2}, ParameterVector{hidden, residual});
+    };
+    model = build(false);
+    model_ref = build(true);
 }
 
 TEST_F(TransformationTestsF, MarkRandomUniformAsPrecisionSensitive) {
