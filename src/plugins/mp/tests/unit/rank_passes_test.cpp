@@ -18,7 +18,7 @@
 #include "tp_test_models.hpp"
 #include "transformation_test_utils.hpp"
 
-namespace ov::tp::tests {
+namespace ov::mp::tp::tests {
 namespace {
 
 /// The number of output features the projection's weight still carries.
@@ -56,7 +56,7 @@ const auto& gather = ov::op::internal::TPGather::get_type_info_static();
 std::vector<std::pair<std::string, uint64_t>> collective_ids(const std::shared_ptr<ov::Model>& model) {
     std::vector<std::pair<std::string, uint64_t>> ids;
     for (const auto& op : model->get_ordered_ops()) {
-        if (const auto collective = ov::as_type_ptr<ov::op::util::TPCollectiveBase>(op))
+        if (const auto collective = ov::as_type_ptr<ov::op::util::MPCollectiveBase>(op))
             ids.emplace_back(collective->get_friendly_name(), collective->get_collective_id());
     }
     return ids;
@@ -431,4 +431,4 @@ INSTANTIATE_TEST_SUITE_P(TPRankPasses,
                              return std::get<0>(info.param).name + "_world" + std::to_string(std::get<1>(info.param));
                          });
 
-}  // namespace ov::tp::tests
+}  // namespace ov::mp::tp::tests

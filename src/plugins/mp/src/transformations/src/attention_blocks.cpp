@@ -14,6 +14,7 @@
 #include "transformations/utils/utils.hpp"
 
 namespace ov {
+namespace mp {
 namespace tp {
 
 namespace {
@@ -70,10 +71,10 @@ Geometry annotate_attention(const std::shared_ptr<ov::Node>& attention,
     std::shared_ptr<ov::Node> qkv[3];
     for (size_t i = 0; i < 3; ++i) {
         OPENVINO_ASSERT(i < attention->get_input_size(),
-                        "[TP] Attention node '", attention->get_friendly_name(), "' has no ", kQkvNames[i], " input");
+                        "[MP][TP] Attention node '", attention->get_friendly_name(), "' has no ", kQkvNames[i], " input");
         const auto producers = nearest_producer_matmuls(attention->input_value(i));
         OPENVINO_ASSERT(producers.size() == 1,
-                        "[TP] Expected exactly one projection feeding the ", kQkvNames[i], " input of '",
+                        "[MP][TP] Expected exactly one projection feeding the ", kQkvNames[i], " input of '",
                         attention->get_friendly_name(), "', found ", producers.size(),
                         ". A projection is a MatMul with a constant weight; none is found when the weight is "
                         "produced at runtime (a LoRA adapter, for instance). Model may not be supported.");
@@ -81,7 +82,7 @@ Geometry annotate_attention(const std::shared_ptr<ov::Node>& attention,
     }
     const auto out = nearest_consumer_matmul(attention);
     OPENVINO_ASSERT(out != nullptr,
-                    "[TP] Could not find the out projection following '", attention->get_friendly_name(),
+                    "[MP][TP] Could not find the out projection following '", attention->get_friendly_name(),
                     "'. Model may not be supported.");
 
     // A fused qkv_proj: one MatMul whose output is split into Q, K and V.
@@ -90,12 +91,12 @@ Geometry annotate_attention(const std::shared_ptr<ov::Node>& attention,
     if (fused) {
         const auto split = feature_parts(projection_output(qkv[0]));
         OPENVINO_ASSERT(split.size() == 3,
-                        "[TP] The fused projection '", qkv[0]->get_friendly_name(), "' feeding '",
+                        "[MP][TP] The fused projection '", qkv[0]->get_friendly_name(), "' feeding '",
                         attention->get_friendly_name(), "' is not split into Q, K and V along its features");
         std::copy(split.begin(), split.end(), parts);
     } else {
         OPENVINO_ASSERT(qkv[0] != qkv[1] && qkv[1] != qkv[2] && qkv[0] != qkv[2],
-                        "[TP] '", attention->get_friendly_name(), "' takes two of its inputs from one projection");
+                        "[MP][TP] '", attention->get_friendly_name(), "' takes two of its inputs from one projection");
         for (size_t i = 0; i < 3; ++i)
             parts[i] = projection_output(qkv[i]);
     }
@@ -107,26 +108,26 @@ Geometry annotate_attention(const std::shared_ptr<ov::Node>& attention,
 
     Geometry g;
     OPENVINO_ASSERT(read_head_layout(parts[0], g.heads, g.head_dim),
-                    "[TP] Could not determine the head layout of '", attention->get_friendly_name(),
+                    "[MP][TP] Could not determine the head layout of '", attention->get_friendly_name(),
                     "': its query projection is not followed by a Reshape with a static shape constant");
     const int64_t q_features = features(parts[0]);
     const int64_t kv_features = features(parts[1]);
     OPENVINO_ASSERT(features(parts[2]) == kv_features,
-                    "[TP] '", attention->get_friendly_name(), "': the key and value projections differ in size");
+                    "[MP][TP] '", attention->get_friendly_name(), "': the key and value projections differ in size");
     OPENVINO_ASSERT(g.heads > 0 && g.head_dim > 0 && kv_features > 0 && kv_features % g.head_dim == 0,
-                    "[TP] '", attention->get_friendly_name(), "': ", g.heads, " heads of ", g.head_dim,
+                    "[MP][TP] '", attention->get_friendly_name(), "': ", g.heads, " heads of ", g.head_dim,
                     " and a key projection of ", kv_features, " features do not form a head layout");
     g.kv_heads = kv_features / g.head_dim;
     OPENVINO_ASSERT(g.heads % g.kv_heads == 0,
-                    "[TP] ", g.heads, " query heads do not group evenly over ", g.kv_heads, " KV heads");
+                    "[MP][TP] ", g.heads, " query heads do not group evenly over ", g.kv_heads, " KV heads");
     OPENVINO_ASSERT(q_features == g.heads * g.head_dim,
-                    "[TP] The query projection produces ", q_features, " features, which does not match ", g.heads,
+                    "[MP][TP] The query projection produces ", q_features, " features, which does not match ", g.heads,
                     " heads x ", g.head_dim, " head_dim");
     const int64_t world_size = config.world_size;
     const bool even = world_size > g.kv_heads ? world_size % g.kv_heads == 0 && g.heads % world_size == 0
                                               : g.kv_heads % world_size == 0;
     OPENVINO_ASSERT(even,
-                    "[TP] Model has ", g.heads, " Q heads and ", g.kv_heads, " KV heads; world size ", world_size,
+                    "[MP][TP] Model has ", g.heads, " Q heads and ", g.kv_heads, " KV heads; world size ", world_size,
                     " does not divide them evenly (required: KV heads % N == 0, or with fewer KV heads than ranks "
                     "N % KV heads == 0 and Q heads % N == 0). Every rank takes an equal share of the attention heads.");
     if (world_size > g.kv_heads)
@@ -211,7 +212,7 @@ void annotate_size(const std::shared_ptr<ov::Node>& consumer,
     if (const auto c = ov::as_type_ptr<ov::op::v0::Constant>(source)) {
         const auto data = c->cast_vector<int64_t>();
         OPENVINO_ASSERT(element < data.size() && data[element] == expected,
-                        "[TP] '", consumer->get_friendly_name(), "' expects ", expected, " at element ", element,
+                        "[MP][TP] '", consumer->get_friendly_name(), "' expects ", expected, " at element ", element,
                         " of its shape input");
         annotate_shape_input(consumer, port, {element}, segments, block);
         return;
@@ -230,7 +231,7 @@ void annotate_size(const std::shared_ptr<ov::Node>& consumer,
             offset += length;
         }
     }
-    OPENVINO_THROW("[TP] The GQA expansion at '", consumer->get_friendly_name(), "' takes its group size from ",
+    OPENVINO_THROW("[MP][TP] The GQA expansion at '", consumer->get_friendly_name(), "' takes its group size from ",
                    source->get_type_name(), " '", source->get_friendly_name(),
                    "', which cannot be given each rank's share of the group");
 }
@@ -246,7 +247,7 @@ int64_t expanded_axis(const std::shared_ptr<ov::Node>& node, size_t group) {
                 return static_cast<int64_t>(a);
         }
     }
-    OPENVINO_THROW("[TP] Could not find the axis the GQA expansion '", node->get_friendly_name(), "' expands to ",
+    OPENVINO_THROW("[MP][TP] Could not find the axis the GQA expansion '", node->get_friendly_name(), "' expands to ",
                    group, " query heads per KV head");
 }
 
@@ -268,7 +269,7 @@ void annotate_group_expansion(const ov::pass::pattern::PatternValueMap& map,
         annotate_size(bcst, 1, static_cast<size_t>(expanded_axis(bcst, group)), static_cast<int64_t>(group), share, block);
         return;
     }
-    OPENVINO_ASSERT(map.count(multiply), "[TP] Unexpected form of the GQA expansion");
+    OPENVINO_ASSERT(map.count(multiply), "[MP][TP] Unexpected form of the GQA expansion");
     const auto mul = map.at(multiply).get_node_shared_ptr();
     if (map.count(computed_bcst)) {
         const auto bcst = map.at(computed_bcst).get_node_shared_ptr();
@@ -279,12 +280,12 @@ void annotate_group_expansion(const ov::pass::pattern::PatternValueMap& map,
                 return;
             }
         }
-        OPENVINO_THROW("[TP] Could not find the group axis of the GQA expansion '", bcst->get_friendly_name(), "'");
+        OPENVINO_THROW("[MP][TP] Could not find the group axis of the GQA expansion '", bcst->get_friendly_name(), "'");
     }
     // Multiply by a tensor of ones shaped [.., group, ..]: every rank keeps its share of it.
     const auto& ones = mul->get_input_partial_shape(1);
     const auto axis = expanded_axis(mul, group) - static_cast<int64_t>(mul->get_output_partial_shape(0).size() - ones.size());
-    OPENVINO_ASSERT(axis >= 0, "[TP] Could not give every rank its share of the GQA expansion '", mul->get_friendly_name(), "'");
+    OPENVINO_ASSERT(axis >= 0, "[MP][TP] Could not give every rank its share of the GQA expansion '", mul->get_friendly_name(), "'");
     annotate_chain(mul->input(1), axis, share, ShardStrategy::COLUMN_PARALLEL, config.world_size, block);
 }
 
@@ -306,7 +307,7 @@ TPPagedAttentionBlock::TPPagedAttentionBlock(const TPAnalyzerConfig& config, TPA
                              if (it == attention->get_rt_info().end())
                                  continue;
                              OPENVINO_ASSERT(it->second.as<int64_t>() == g.kv_heads,
-                                             "[TP] '", attention->get_friendly_name(), "' declares ",
+                                             "[MP][TP] '", attention->get_friendly_name(), "' declares ",
                                              it->second.as<int64_t>(), " for '", key, "' where the model has ",
                                              g.kv_heads, " kv heads");
                              heads.rt_keys.emplace_back(key);
@@ -377,7 +378,7 @@ TPStatefulSDPABlock::TPStatefulSDPABlock(const TPAnalyzerConfig& config, TPAnaly
                 }
             }
             OPENVINO_ASSERT(g.kv_heads == g.heads || broadcasts > 0,
-                            "[TP] The model uses grouped-query attention (", g.kv_heads, " KV heads for ", g.heads,
+                            "[MP][TP] The model uses grouped-query attention (", g.kv_heads, " KV heads for ", g.heads,
                             " Q heads) but no KV broadcast was found to re-shape at '",
                             attention->get_friendly_name(), "'");
             return false;
@@ -385,4 +386,5 @@ TPStatefulSDPABlock::TPStatefulSDPABlock(const TPAnalyzerConfig& config, TPAnaly
 }
 
 }  // namespace tp
+}  // namespace mp
 }  // namespace ov

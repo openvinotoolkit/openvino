@@ -3,7 +3,7 @@
 //
 
 /**
- * @brief Private collective contract between the orchestrator of tensor-parallel ranks (the TP plugin or an
+ * @brief Private collective contract between the orchestrator of model-parallel ranks (the MP plugin or an
  * external harness) and the device plugin that runs the collectives.
  *
  * Backend-neutral: no device types and no backend vocabulary. A backend is an opaque name the device plugin
@@ -29,7 +29,7 @@
 #include "openvino/runtime/properties.hpp"
 
 namespace ov {
-namespace tp {
+namespace mp {
 
 /// Opaque, implementation-defined payload.
 using Blob = std::vector<uint8_t>;
@@ -83,7 +83,7 @@ public:
     }
 
     void publish(const Blob& local) override {
-        OPENVINO_ASSERT(!m_published, "[TP] exchange: rank ", m_rank, " published twice without collecting");
+        OPENVINO_ASSERT(!m_published, "[MP] exchange: rank ", m_rank, " published twice without collecting");
         auto& s = *m_state;
         std::lock_guard<std::mutex> lock(s.mutex);
         auto& round = s.rounds[m_round];
@@ -98,7 +98,7 @@ public:
     }
 
     std::vector<Blob> collect() override {
-        OPENVINO_ASSERT(m_published, "[TP] exchange: rank ", m_rank, " collects without having published");
+        OPENVINO_ASSERT(m_published, "[MP] exchange: rank ", m_rank, " collects without having published");
         auto& s = *m_state;
         std::unique_lock<std::mutex> lock(s.mutex);
         // std::map references stay valid while other ranks add later rounds.
@@ -110,7 +110,7 @@ public:
             s.cv.wait(lock, all_published);
         } else {
             OPENVINO_ASSERT(s.cv.wait_for(lock, s.timeout, all_published),
-                            "[TP] exchange timed out after ",
+                            "[MP] exchange timed out after ",
                             s.timeout.count(),
                             " ms: ",
                             round.published,
@@ -142,8 +142,8 @@ public:
     /// One shared group state and one endpoint per rank. A zero timeout waits indefinitely.
     static std::vector<std::shared_ptr<IExchange>> create_group(uint32_t world_size,
                                                                 std::chrono::milliseconds timeout) {
-        OPENVINO_ASSERT(world_size >= 1, "[TP] exchange: world size must be positive, got ", world_size);
-        OPENVINO_ASSERT(timeout.count() >= 0, "[TP] exchange: timeout must not be negative");
+        OPENVINO_ASSERT(world_size >= 1, "[MP] exchange: world size must be positive, got ", world_size);
+        OPENVINO_ASSERT(timeout.count() >= 0, "[MP] exchange: timeout must not be negative");
         auto state = std::make_shared<detail::InProcessGroupState>();
         state->world_size = world_size;
         state->timeout = timeout;
@@ -187,48 +187,48 @@ namespace internal {
 
 // ---- create_context() parameters ----
 
-/// Devices of the TP group, e.g. {"GPU.0", ..., "GPU.N-1"}.
-static constexpr ov::Property<std::vector<std::string>> device_group{"TP_DEVICE_GROUP"};
+/// Devices of the MP group, e.g. {"GPU.0", ..., "GPU.N-1"}.
+static constexpr ov::Property<std::vector<std::string>> device_group{"MP_DEVICE_GROUP"};
 
 /// group_id -> this rank's configuration of that group. Never serialized.
-static constexpr ov::Property<std::map<uint32_t, CollectiveGroup>> groups{"TP_GROUPS"};
+static constexpr ov::Property<std::map<uint32_t, CollectiveGroup>> groups{"MP_GROUPS"};
 
 /// Number of channels of the communicator (default 1): one per stream of the models bound to the context.
-static constexpr ov::Property<uint32_t> channels{"TP_CHANNELS"};
+static constexpr ov::Property<uint32_t> channels{"MP_CHANNELS"};
 
 /// Optional fixed size of the per-channel collective buffers; larger messages are chunked.
-static constexpr ov::Property<size_t> comm_buffer_size{"TP_COMM_BUFFER_SIZE"};
+static constexpr ov::Property<size_t> communication_buffer_size{"MP_COMMUNICATION_BUFFER_SIZE"};
 
 /// Timeout of the setup rendezvous, the per-call rendezvous, and of collectives that do not complete.
-static constexpr ov::Property<int64_t> communication_timeout_ms{"TP_COMMUNICATION_TIMEOUT_MS"};
+static constexpr ov::Property<int64_t> communication_timeout_ms{"MP_COMMUNICATION_TIMEOUT_MS"};
 
 // ---- compile_model() / import_model() config ----
 
 /// Optional, default 0: stream s of the compiled model uses channel channel_base + s.
-static constexpr ov::Property<uint32_t> channel_base{"TP_CHANNEL_BASE"};
+static constexpr ov::Property<uint32_t> channel_base{"MP_CHANNEL_BASE"};
 
-// ---- Queries, arguments: device_group[, collective_backend] ----
+// ---- Queries, arguments: device_group[, communication_backend] ----
 
 /// Backend names the device plugin supports for the device group, in the order "AUTO" prefers them.
-static constexpr ov::Property<std::vector<std::string>, ov::PropertyMutability::RO> collective_backends{"TP_COLLECTIVE_BACKENDS"};
+static constexpr ov::Property<std::vector<std::string>, ov::PropertyMutability::RO> communication_backends{"MP_COMMUNICATION_BACKENDS"};
 
 /// Empty if the device group is supported with the backend, otherwise the reason. Does not throw for an
 /// unsupported group.
-static constexpr ov::Property<std::string, ov::PropertyMutability::RO> collective_support{"TP_COLLECTIVE_SUPPORT"};
+static constexpr ov::Property<std::string, ov::PropertyMutability::RO> communication_support{"MP_COMMUNICATION_SUPPORT"};
 
 /// Argument of the support query (default "AUTO").
-static constexpr ov::Property<std::string> collective_backend{"TP_COLLECTIVE_BACKEND"};
+static constexpr ov::Property<std::string> communication_backend{"MP_COMMUNICATION_BACKEND"};
 
 /// Memory of one device, in bytes.
 struct DeviceMemory {
     uint64_t total = 0;           ///< device memory
-    uint64_t used = 0;            ///< in use by every context on the device, the TP contexts included
+    uint64_t used = 0;            ///< in use by every context on the device, the MP contexts included
     uint64_t max_allocation = 0;  ///< largest single allocation
 };
 
-/// Memory of the device named by the argument ov::device::id: what the TP plugin sizes the caches it
+/// Memory of the device named by the argument ov::device::id: what the MP plugin sizes the caches it
 /// manages against.
-static constexpr ov::Property<DeviceMemory, ov::PropertyMutability::RO> device_memory{"TP_DEVICE_MEMORY"};
+static constexpr ov::Property<DeviceMemory, ov::PropertyMutability::RO> device_memory{"MP_DEVICE_MEMORY"};
 
 // ---- Compiled-model queries ----
 
@@ -236,8 +236,8 @@ static constexpr ov::Property<DeviceMemory, ov::PropertyMutability::RO> device_m
 /// an input of the model, named, typed and shaped as that input reports; dimension 0 counts blocks and, in a
 /// KEY_VALUE group, dimension 1 the KV heads. block_size is the tokens per block the device uses,
 /// block_size_in_bytes one block of all tensors of the group on this rank.
-static constexpr ov::Property<std::vector<ov::CacheGroupInfo>, ov::PropertyMutability::RO> cache_groups{"TP_CACHE_GROUPS"};
+static constexpr ov::Property<std::vector<ov::CacheGroupInfo>, ov::PropertyMutability::RO> cache_groups{"MP_CACHE_GROUPS"};
 
 }  // namespace internal
-}  // namespace tp
+}  // namespace mp
 }  // namespace ov

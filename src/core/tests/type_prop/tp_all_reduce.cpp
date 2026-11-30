@@ -13,7 +13,7 @@ namespace ov::test {
 
 using op::internal::ReduceOp;
 using op::internal::TPAllReduce;
-using op::util::TPCollectiveBase;
+using op::util::MPCollectiveBase;
 using op::v0::Parameter;
 
 TEST(type_prop, tp_all_reduce_keeps_shape_and_type) {
@@ -57,8 +57,8 @@ TEST(type_prop, tp_all_reduce_clone_keeps_attributes) {
 
 TEST(type_prop, tp_all_reduce_is_a_tp_collective) {
     const auto input = std::make_shared<Parameter>(element::f16, PartialShape{2, 8});
-    EXPECT_TRUE(is_type<TPCollectiveBase>(std::make_shared<TPAllReduce>(input, 0, 2, 0, 0, ReduceOp::SUM)));
-    EXPECT_FALSE(is_type<TPCollectiveBase>(std::make_shared<op::v0::Relu>(input)));
+    EXPECT_TRUE(is_type<MPCollectiveBase>(std::make_shared<TPAllReduce>(input, 0, 2, 0, 0, ReduceOp::SUM)));
+    EXPECT_FALSE(is_type<MPCollectiveBase>(std::make_shared<op::v0::Relu>(input)));
 }
 
 TEST(type_prop, tp_all_reduce_rejects_rank_outside_group) {

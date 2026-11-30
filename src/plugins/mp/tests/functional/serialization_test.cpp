@@ -1,7 +1,7 @@
 // Copyright (C) 2018-2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
-// Export / import of a TP compiled model.
+// Export / import of an MP compiled model.
 //
 // The blob is an internal cache artifact: it carries one rank device blob per
 // rank and only loads back onto the topology it was produced on.  What these
@@ -26,7 +26,7 @@
 #include "rank_devices.hpp"
 #include "tp_test_models.hpp"
 
-namespace ov::tp::tests {
+namespace ov::mp::tp::tests {
 namespace {
 
 constexpr size_t sequence_length = 16;
@@ -35,7 +35,7 @@ constexpr size_t sequence_length = 16;
 /// and a third rank only makes the test slower.
 constexpr uint32_t world_size = 2;
 
-class TPSerializationTest : public ::testing::Test {
+class MPSerializationTest : public ::testing::Test {
 protected:
     void SetUp() override {
         if (const auto missing = missing_rank_devices(world_size); !missing.empty())
@@ -92,7 +92,7 @@ private:
     std::string m_cache_dir;
 };
 
-TEST_F(TPSerializationTest, ImportedModelMatchesExportedOne) {
+TEST_F(MPSerializationTest, ImportedModelMatchesExportedOne) {
     BlockConfig config;
     auto model = make_transformer_block(config);
     const auto input = make_block_input(config, sequence_length);
@@ -100,20 +100,20 @@ TEST_F(TPSerializationTest, ImportedModelMatchesExportedOne) {
     std::stringstream blob;
     ov::Tensor exported;
     {
-        auto compiled = core.compile_model(model, tp_device(world_size), tp_config());
+        auto compiled = core.compile_model(model, mp_device(world_size), tp_config());
         exported = infer_to_host(compiled, input);
         compiled.export_model(blob);
     }
     ASSERT_GT(blob.str().size(), 0u);
 
-    auto imported = core.import_model(blob, tp_device(world_size), tp_config());
+    auto imported = core.import_model(blob, mp_device(world_size), tp_config());
     EXPECT_TRUE(imported.get_property(ov::loaded_from_cache));
     expect_identical(exported, infer_to_host(imported, input));
 }
 
 // The same with a vocabulary projection, whose gather is a collective without
 // a kernel of its own: its impl has to survive the round trip as well.
-TEST_F(TPSerializationTest, ImportedModelWithAGatherMatchesExportedOne) {
+TEST_F(MPSerializationTest, ImportedModelWithAGatherMatchesExportedOne) {
     BlockConfig config;
     auto model = make_block_with_lm_head(config, 768);
     const auto input = make_block_input(config, sequence_length);
@@ -121,26 +121,26 @@ TEST_F(TPSerializationTest, ImportedModelWithAGatherMatchesExportedOne) {
     std::stringstream blob;
     ov::Tensor exported;
     {
-        auto compiled = core.compile_model(model, tp_device(world_size), tp_config());
+        auto compiled = core.compile_model(model, mp_device(world_size), tp_config());
         exported = infer_to_host(compiled, input);
         compiled.export_model(blob);
     }
 
-    auto imported = core.import_model(blob, tp_device(world_size), tp_config());
+    auto imported = core.import_model(blob, mp_device(world_size), tp_config());
     expect_identical(exported, infer_to_host(imported, input));
 }
 
 // With fewer KV heads than ranks the ranks share their KV-cache slices; an imported model reads
 // and writes the whole state with one copy of each head, like the compiled one.
-TEST_F(TPSerializationTest, ImportedModelKeepsTheSharedKvCacheSlices) {
+TEST_F(MPSerializationTest, ImportedModelKeepsTheSharedKvCacheSlices) {
     BlockConfig config;
     config.num_kv_heads = 1;
     config.stateful = true;
     auto model = make_transformer_block(config);
 
     std::stringstream blob;
-    core.compile_model(model, tp_device(world_size), tp_config()).export_model(blob);
-    auto request = core.import_model(blob, tp_device(world_size), tp_config()).create_infer_request();
+    core.compile_model(model, mp_device(world_size), tp_config()).export_model(blob);
+    auto request = core.import_model(blob, mp_device(world_size), tp_config()).create_infer_request();
     request.set_input_tensor(make_block_input(config, sequence_length));
     request.infer();
     for (auto&& state : request.query_state()) {
@@ -153,13 +153,13 @@ TEST_F(TPSerializationTest, ImportedModelKeepsTheSharedKvCacheSlices) {
 // exported model keeps working against the imported one. With paged attention
 // rank 0's cache ports hold only its share of the KV heads, so they cannot
 // stand in for the model's.
-TEST_F(TPSerializationTest, ImportedModelKeepsPorts) {
+TEST_F(MPSerializationTest, ImportedModelKeepsPorts) {
     for (const auto& model : {make_transformer_block(BlockConfig{}), make_paged_attention_block(BlockConfig{})}) {
         std::stringstream blob;
-        auto compiled = core.compile_model(model, tp_device(world_size), tp_config());
+        auto compiled = core.compile_model(model, mp_device(world_size), tp_config());
         compiled.export_model(blob);
 
-        auto imported = core.import_model(blob, tp_device(world_size), tp_config());
+        auto imported = core.import_model(blob, mp_device(world_size), tp_config());
 
         ASSERT_EQ(imported.inputs().size(), compiled.inputs().size());
         ASSERT_EQ(imported.outputs().size(), compiled.outputs().size());
@@ -183,32 +183,32 @@ TEST_F(TPSerializationTest, ImportedModelKeepsPorts) {
 // only offers it to a plugin that advertises EXPORT_IMPORT and a non-empty set
 // of caching properties -- neither of which the plugin can be asked about here
 // directly, so the observable effect stands in for both.
-TEST_F(TPSerializationTest, CacheDirTurnsSecondCompileIntoImport) {
+TEST_F(MPSerializationTest, CacheDirTurnsSecondCompileIntoImport) {
     BlockConfig config;
     auto model = make_transformer_block(config);
     const auto input = make_block_input(config, sequence_length);
 
     core.set_property(ov::cache_dir(cache_dir()));
 
-    auto first = core.compile_model(model, tp_device(world_size), tp_config());
+    auto first = core.compile_model(model, mp_device(world_size), tp_config());
     EXPECT_FALSE(first.get_property(ov::loaded_from_cache));
     const auto reference = infer_to_host(first, input);
 
-    auto second = core.compile_model(model, tp_device(world_size), tp_config());
+    auto second = core.compile_model(model, mp_device(world_size), tp_config());
     EXPECT_TRUE(second.get_property(ov::loaded_from_cache));
     expect_identical(reference, infer_to_host(second, input));
 
     core.set_property(ov::cache_dir(""));
 }
 
-// The TP blob already holds the rank blobs: the ranks must not write cache
+// The MP blob already holds the rank blobs: the ranks must not write cache
 // entries of their own, even with a core-wide cache directory.
-TEST_F(TPSerializationTest, RanksAddNoCacheEntries) {
+TEST_F(MPSerializationTest, RanksAddNoCacheEntries) {
     BlockConfig config;
     auto model = make_transformer_block(config);
 
     core.set_property(ov::cache_dir(cache_dir()));
-    core.compile_model(model, tp_device(world_size), tp_config());
+    core.compile_model(model, mp_device(world_size), tp_config());
     core.set_property(ov::cache_dir(""));
 
     std::vector<std::string> entries;
@@ -221,7 +221,7 @@ TEST_F(TPSerializationTest, RanksAddNoCacheEntries) {
 // A cache entry is keyed on the rank topology as well as on the model: the same
 // IR split two ways and three ways produces different blobs, and handing one to
 // the other would run a graph whose collectives expect ranks that are not there.
-TEST_F(TPSerializationTest, DifferentWorldSizeGetsItsOwnCacheEntry) {
+TEST_F(MPSerializationTest, DifferentWorldSizeGetsItsOwnCacheEntry) {
     if (const auto missing = missing_rank_devices(3); !missing.empty())
         GTEST_SKIP() << missing << " to compare two world sizes";
 
@@ -230,10 +230,10 @@ TEST_F(TPSerializationTest, DifferentWorldSizeGetsItsOwnCacheEntry) {
 
     core.set_property(ov::cache_dir(cache_dir()));
 
-    auto two_ranks = core.compile_model(model, tp_device(2));
+    auto two_ranks = core.compile_model(model, mp_device(2));
     EXPECT_FALSE(two_ranks.get_property(ov::loaded_from_cache));
 
-    auto three_ranks = core.compile_model(model, tp_device(3));
+    auto three_ranks = core.compile_model(model, mp_device(3));
     EXPECT_FALSE(three_ranks.get_property(ov::loaded_from_cache));
 
     core.set_property(ov::cache_dir(""));
@@ -241,7 +241,7 @@ TEST_F(TPSerializationTest, DifferentWorldSizeGetsItsOwnCacheEntry) {
 
 // Explicit import bypasses the cache key, so the mismatch has to be caught by
 // the blob itself.
-TEST_F(TPSerializationTest, ImportRejectsMismatchedTopology) {
+TEST_F(MPSerializationTest, ImportRejectsMismatchedTopology) {
     if (const auto missing = missing_rank_devices(3); !missing.empty())
         GTEST_SKIP() << missing << " to request a topology the blob was not built for";
 
@@ -249,44 +249,44 @@ TEST_F(TPSerializationTest, ImportRejectsMismatchedTopology) {
     auto model = make_transformer_block(config);
 
     std::stringstream blob;
-    core.compile_model(model, tp_device(world_size), tp_config()).export_model(blob);
+    core.compile_model(model, mp_device(world_size), tp_config()).export_model(blob);
 
-    EXPECT_THROW(core.import_model(blob, tp_device(3)), ov::Exception);
+    EXPECT_THROW(core.import_model(blob, mp_device(3)), ov::Exception);
 }
 
-TEST_F(TPSerializationTest, ImportRejectsForeignBlob) {
+TEST_F(MPSerializationTest, ImportRejectsForeignBlob) {
     std::stringstream blob;
-    blob << "this is not a TP blob, not even close";
-    EXPECT_THROW(core.import_model(blob, tp_device(world_size), tp_config()), ov::Exception);
+    blob << "this is not an MP blob, not even close";
+    EXPECT_THROW(core.import_model(blob, mp_device(world_size), tp_config()), ov::Exception);
 }
 
 // A blob that ends inside the TP header must be refused before any of it is
 // acted on -- the world size and the per-rank lengths read from it drive both
 // an allocation and a seek.
-TEST_F(TPSerializationTest, ImportRejectsTruncatedHeader) {
+TEST_F(MPSerializationTest, ImportRejectsTruncatedHeader) {
     BlockConfig config;
     auto model = make_transformer_block(config);
 
     std::stringstream blob;
-    core.compile_model(model, tp_device(world_size), tp_config()).export_model(blob);
+    core.compile_model(model, mp_device(world_size), tp_config()).export_model(blob);
 
     const auto full = blob.str();
     // Past the magic and the version, short of the device names.
     ASSERT_GT(full.size(), 14u);
     std::stringstream truncated(full.substr(0, 14));
 
-    EXPECT_THROW(core.import_model(truncated, tp_device(world_size), tp_config()), ov::Exception);
+    EXPECT_THROW(core.import_model(truncated, mp_device(world_size), tp_config()), ov::Exception);
 }
 
 // A property that changes the rank blobs, given for the rank devices only,
 // must still lead to a cache entry of its own.
-TEST_F(TPSerializationTest, CacheKeyCoversRankDeviceProperties) {
+TEST_F(MPSerializationTest, CacheKeyCoversRankDeviceProperties) {
     auto model = make_transformer_block(BlockConfig{});
     core.set_property(ov::cache_dir(cache_dir()));
     for (const auto precision : {ov::element::f32, ov::element::f16}) {
         auto compiled =
             core.compile_model(model,
-                               tp_device(world_size),
+                               mp_device(world_size),
                                ov::device::properties(rank_device_type(), ov::hint::inference_precision(precision)));
         EXPECT_FALSE(compiled.get_property(ov::loaded_from_cache)) << precision;
         EXPECT_EQ(compiled.get_property(ov::hint::inference_precision), precision);
@@ -294,13 +294,13 @@ TEST_F(TPSerializationTest, CacheKeyCoversRankDeviceProperties) {
     core.set_property(ov::cache_dir(""));
 }
 
-// The same for a property set on the TP plugin, which forwards it to the ranks.
-TEST_F(TPSerializationTest, CacheKeyCoversPropertiesSetOnTP) {
+// The same for a property set on the MP plugin, which forwards it to the ranks.
+TEST_F(MPSerializationTest, CacheKeyCoversPropertiesSetOnTP) {
     auto model = make_transformer_block(BlockConfig{});
     core.set_property(ov::cache_dir(cache_dir()));
     for (const auto precision : {ov::element::f32, ov::element::f16}) {
         core.set_property("MP", ov::hint::inference_precision(precision));
-        auto compiled = core.compile_model(model, tp_device(world_size));
+        auto compiled = core.compile_model(model, mp_device(world_size));
         EXPECT_FALSE(compiled.get_property(ov::loaded_from_cache)) << precision;
         EXPECT_EQ(compiled.get_property(ov::hint::inference_precision), precision);
     }
@@ -309,7 +309,7 @@ TEST_F(TPSerializationTest, CacheKeyCoversPropertiesSetOnTP) {
 
 // Weightless caching keeps the weights out of the blob and reads them back from
 // the model's .bin, where they are whole; every rank needs its own slice.
-TEST_F(TPSerializationTest, WeightlessCacheRestoresTheRankWeights) {
+TEST_F(MPSerializationTest, WeightlessCacheRestoresTheRankWeights) {
     BlockConfig config;
     const auto input = make_block_input(config, sequence_length);
     const auto xml = std::filesystem::path(cache_dir()) / "model" / "block.xml";
@@ -317,7 +317,7 @@ TEST_F(TPSerializationTest, WeightlessCacheRestoresTheRankWeights) {
 
     ov::Tensor reference;
     {
-        auto compiled = core.compile_model(xml.string(), tp_device(world_size), tp_config());
+        auto compiled = core.compile_model(xml.string(), mp_device(world_size), tp_config());
         reference = infer_to_host(compiled, input);
     }
 
@@ -325,11 +325,11 @@ TEST_F(TPSerializationTest, WeightlessCacheRestoresTheRankWeights) {
     config_with_cache[ov::cache_dir.name()] = (std::filesystem::path(cache_dir()) / "blobs").string();
     config_with_cache[ov::cache_mode.name()] = ov::CacheMode::OPTIMIZE_SIZE;
     for (int pass = 0; pass < 2; ++pass) {
-        auto compiled = core.compile_model(xml.string(), tp_device(world_size), config_with_cache);
+        auto compiled = core.compile_model(xml.string(), mp_device(world_size), config_with_cache);
         EXPECT_EQ(compiled.get_property(ov::loaded_from_cache), pass == 1) << "pass " << pass;
         expect_identical(reference, infer_to_host(compiled, input));
     }
 }
 
 }  // namespace
-}  // namespace ov::tp::tests
+}  // namespace ov::mp::tp::tests

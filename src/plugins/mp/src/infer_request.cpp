@@ -21,7 +21,7 @@
 #include "mp/itt.hpp"
 
 namespace ov {
-namespace tp {
+namespace mp {
 
 namespace {
 
@@ -48,14 +48,14 @@ public:
           m_replicas(replicas) {}
 
     void reset() override {
-        OV_ITT_SCOPED_TASK_BASE(itt::domains::tp_inference, "TP::state_reset");
-        if (TP_VERBOSE_AT_LEAST(ov::log::Level::DEBUG)) {
+        OV_ITT_SCOPED_TASK_BASE(itt::domains::mp_inference, "MP::state_reset");
+        if (MP_VERBOSE_AT_LEAST(ov::log::Level::DEBUG)) {
             // Two ranks sharing a pointer would mean the states were aliased
             // rather than paired by name, and reset() would reach one rank --
             // which is why this reports at error level.
             for (size_t r = 1; r < m_per_rank.size(); ++r) {
                 if (m_per_rank[r]._ptr == m_per_rank[0]._ptr) {
-                    TP_LOG_ERR << "[TP][STATE][BUG] FanOut '" << get_name() << "' rank " << r
+                    MP_LOG_ERR << "[MP][STATE][BUG] FanOut '" << get_name() << "' rank " << r
                                << " aliases rank 0 (same pointer)" << std::endl;
                 }
             }
@@ -65,7 +65,7 @@ public:
     }
 
     void set_state(const ov::SoPtr<ov::ITensor>& state) override {
-        OV_ITT_SCOPED_TASK_BASE(itt::domains::tp_inference, "TP::state_set");
+        OV_ITT_SCOPED_TASK_BASE(itt::domains::mp_inference, "MP::state_set");
         if (!m_sharded || m_per_rank.size() == 1) {
             for (auto& s : m_per_rank)
                 s->set_state(state);
@@ -78,12 +78,12 @@ public:
         const auto& heads_per_rank = rank_head_counts();
         const auto full_shape = state->get_shape();
         OPENVINO_ASSERT(full_shape.size() == 4,
-                        "[TP] variable '", get_name(), "' is sharded by kv head but the given state has rank ",
+                        "[MP] variable '", get_name(), "' is sharded by kv head but the given state has rank ",
                         full_shape.size(), " instead of 4");
 
         const size_t heads_total = std::accumulate(heads_per_rank.begin(), heads_per_rank.end(), size_t{0});
         OPENVINO_ASSERT(full_shape[kHeadAxis] == heads_total,
-                        "[TP] variable '", get_name(), "': expected a state covering all ", heads_total,
+                        "[MP] variable '", get_name(), "': expected a state covering all ", heads_total,
                         " kv heads, got ", full_shape[kHeadAxis]);
 
         const size_t head_bytes = per_head_bytes(full_shape, state->get_element_type());
@@ -109,8 +109,8 @@ public:
     }
 
     ov::SoPtr<ov::ITensor> get_state() const override {
-        OV_ITT_SCOPED_TASK_BASE(itt::domains::tp_inference, "TP::state_get");
-        OPENVINO_ASSERT(!m_per_rank.empty(), "[TP] variable '", get_name(), "' has no per-rank states");
+        OV_ITT_SCOPED_TASK_BASE(itt::domains::mp_inference, "MP::state_get");
+        OPENVINO_ASSERT(!m_per_rank.empty(), "[MP] variable '", get_name(), "' has no per-rank states");
         if (!m_sharded || m_per_rank.size() == 1) {
             return m_per_rank.front()->get_state();
         }
@@ -178,18 +178,18 @@ private:
     ov::Shape concat_shape(const std::vector<ov::SoPtr<ov::ITensor>>& shards) const {
         auto shape = shards.front()->get_shape();
         OPENVINO_ASSERT(shape.size() == 4,
-                        "[TP] variable '", get_name(), "' was sharded by kv head but its state has rank ",
+                        "[MP] variable '", get_name(), "' was sharded by kv head but its state has rank ",
                         shape.size(), " instead of 4");
 
         size_t heads = 0;
         for (const auto& shard : shards) {
             auto other = shard->get_shape();
             OPENVINO_ASSERT(shard->get_element_type() == shards.front()->get_element_type(),
-                            "[TP] variable '", get_name(), "': ranks disagree on element type");
+                            "[MP] variable '", get_name(), "': ranks disagree on element type");
             heads += other[kHeadAxis];
             other[kHeadAxis] = shape[kHeadAxis];
             OPENVINO_ASSERT(other == shape,
-                            "[TP] variable '", get_name(),
+                            "[MP] variable '", get_name(),
                             "': ranks disagree on the state shape outside the kv-head axis");
         }
         record_head_counts(shards);
@@ -201,7 +201,7 @@ private:
     /// contiguous, so a shard's data for one batch item is one memcpy.
     size_t per_head_bytes(const ov::Shape& shape, const ov::element::Type& type) const {
         OPENVINO_ASSERT(type.bitwidth() % 8 == 0,
-                        "[TP] variable '", get_name(), "': sub-byte state element type ", type,
+                        "[MP] variable '", get_name(), "': sub-byte state element type ", type,
                         " cannot be sliced by kv head");
         return shape[2] * shape[3] * type.size();
     }
@@ -300,14 +300,14 @@ bool InferRequest::is_cache_port(const ov::Output<const ov::Node>& port) const {
 }
 
 void InferRequest::set_tensor(const ov::Output<const ov::Node>& port, const ov::SoPtr<ov::ITensor>& tensor) {
-    OPENVINO_ASSERT(!is_cache_port(port), "[TP] '", port.get_any_name(),
+    OPENVINO_ASSERT(!is_cache_port(port), "[MP] '", port.get_any_name(),
                     "' is a paged-attention cache input managed by the plugin: allocate it through "
                     "ov::plugin_managed_cache instead of setting a tensor");
     ov::ISyncInferRequest::set_tensor(port, tensor);
 }
 
 ov::SoPtr<ov::ITensor> InferRequest::get_tensor(const ov::Output<const ov::Node>& port) const {
-    OPENVINO_ASSERT(!is_cache_port(port), "[TP] '", port.get_any_name(),
+    OPENVINO_ASSERT(!is_cache_port(port), "[MP] '", port.get_any_name(),
                     "' is a paged-attention cache input managed by the plugin; it is split across the ranks "
                     "and has no tensor of its own");
     return ov::ISyncInferRequest::get_tensor(port);
@@ -337,7 +337,7 @@ ov::SoPtr<ov::ITensor> InferRequest::stage_input(size_t rank,
     if (!slot || slot->get_element_type() != type || bytes > capacity) {
         try {
             const auto& ctx = m_compiled_model->get_rank_compiled()[rank]->get_context();
-            OPENVINO_ASSERT(ctx, "[TP] rank ", rank, " has no remote context");
+            OPENVINO_ASSERT(ctx, "[MP] rank ", rank, " has no remote context");
             // Host memory of the rank's own context, which its device reads directly.
             slot = ctx->create_host_tensor(type, shape);
             capacity = bytes;
@@ -378,7 +378,7 @@ void InferRequest::check_tensors() const {
 }
 
 void InferRequest::set_rank_inputs() {
-    OV_ITT_SCOPED_TASK_BASE(itt::domains::tp_inference, "TP::set_rank_inputs");
+    OV_ITT_SCOPED_TASK_BASE(itt::domains::mp_inference, "MP::set_rank_inputs");
     const auto& user_inputs = m_compiled_model->inputs();
     const auto& rank_ports = m_rank_requests[0]->get_compiled_model()->inputs();
 
@@ -397,20 +397,20 @@ void InferRequest::set_rank_inputs() {
 }
 
 void InferRequest::run_ranks() {
-    OV_ITT_SCOPED_TASK_BASE(itt::domains::tp_inference, "TP::run_ranks");
+    OV_ITT_SCOPED_TASK_BASE(itt::domains::mp_inference, "MP::run_ranks");
     if (m_rank_requests.size() == 1) {
         m_rank_requests[0]->infer();
         return;
     }
 
     m_compiled_model->rank_workers().run([&](std::size_t rank) {
-        OV_ITT_SCOPED_TASK_BASE(itt::domains::tp_inference, "TP::rank_infer");
+        OV_ITT_SCOPED_TASK_BASE(itt::domains::mp_inference, "MP::rank_infer");
         m_rank_requests[rank]->infer();
     });
 }
 
 void InferRequest::collect_outputs() {
-    OV_ITT_SCOPED_TASK_BASE(itt::domains::tp_inference, "TP::collect_outputs");
+    OV_ITT_SCOPED_TASK_BASE(itt::domains::mp_inference, "MP::collect_outputs");
     const auto& outputs = m_compiled_model->outputs();
     const auto& rank_ports = m_rank_requests[0]->get_compiled_model()->outputs();
 
@@ -420,8 +420,8 @@ void InferRequest::collect_outputs() {
 }
 
 void InferRequest::infer() {
-    OV_ITT_SCOPED_TASK_BASE(itt::domains::tp_inference, "TP::infer");
-    // One TP request at a time on these devices, so two requests cannot mix
+    OV_ITT_SCOPED_TASK_BASE(itt::domains::mp_inference, "MP::infer");
+    // One MP request at a time on these devices, so two requests cannot mix
     // their ranks in one collective call.
     [[maybe_unused]] auto inference_guard = m_compiled_model->lock_inference();
 
@@ -452,7 +452,7 @@ std::vector<ov::SoPtr<ov::IVariableState>> InferRequest::query_state() const {
             grouped.reserve(expected);
         }
         OPENVINO_ASSERT(rs.size() == expected,
-                        "[TP] per-rank state count mismatch: rank ", r,
+                        "[MP] per-rank state count mismatch: rank ", r,
                         " has ", rs.size(), " states, expected ", expected);
         for (auto& s : rs) {
             grouped[s->get_name()].push_back(s);
@@ -465,7 +465,7 @@ std::vector<ov::SoPtr<ov::IVariableState>> InferRequest::query_state() const {
     m_fanout_states.reserve(grouped.size());
     for (auto& kv : grouped) {
         OPENVINO_ASSERT(kv.second.size() == m_rank_requests.size(),
-                        "[TP] variable '", kv.first,
+                        "[MP] variable '", kv.first,
                         "' present on only ", kv.second.size(),
                         " of ", m_rank_requests.size(), " ranks");
         m_fanout_states.emplace_back(std::make_shared<FanOutVariableState>(kv.first,
@@ -480,5 +480,5 @@ std::vector<ov::ProfilingInfo> InferRequest::get_profiling_info() const {
     return m_rank_requests[0]->get_profiling_info();
 }
 
-}  // namespace tp
+}  // namespace mp
 }  // namespace ov

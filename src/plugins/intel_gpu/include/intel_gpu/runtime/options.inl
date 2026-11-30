@@ -148,17 +148,17 @@ OV_CONFIG_DEBUG_OPTION(ov::intel_gpu, force_fp32_layer_names, std::vector<std::s
 
 #ifdef ENABLE_MP
 // ---- Tensor parallel ----
-// Collectives of the ranks of a TP compiled model. Read when a TP context is created: from the device's
-// configuration, the context parameters and the environment, e.g. OV_GPU_TP_ENABLE_HALVING.
-OV_CONFIG_RELEASE_INTERNAL_OPTION(ov::intel_gpu, tp_enable_halving, true, "Use recursive halving/doubling instead of the ring for small payloads on power-of-two world sizes")
-OV_CONFIG_RELEASE_INTERNAL_OPTION(ov::intel_gpu, tp_halving_max_bytes, uint64_t{256 * 1024}, "Payload ceiling in bytes above which halving falls back to the ring")
-OV_CONFIG_RELEASE_INTERNAL_OPTION(ov::intel_gpu, tp_collective_backend, std::string{}, "Resolved collective backend of the TP context a model is compiled for; set by the plugin, empty without a TP context")
+// Collectives of the ranks of an MP compiled model. Read when an MP context is created: from the device's
+// configuration, the context parameters and the environment, e.g. OV_GPU_MP_TP_ENABLE_HALVING.
+OV_CONFIG_RELEASE_INTERNAL_OPTION(ov::intel_gpu, mp_tp_enable_halving, true, "Use recursive halving/doubling instead of the ring for small payloads on power-of-two world sizes")
+OV_CONFIG_RELEASE_INTERNAL_OPTION(ov::intel_gpu, mp_tp_halving_max_bytes, uint64_t{256 * 1024}, "Payload ceiling in bytes above which halving falls back to the ring")
+OV_CONFIG_RELEASE_INTERNAL_OPTION(ov::intel_gpu, mp_communication_backend, std::string{}, "Resolved collective backend of the MP context a model is compiled for; set by the plugin, empty without an MP context")
 
-OV_CONFIG_DEBUG_OPTION(ov::intel_gpu, tp_verbose, ov::log::Level::NO, "Verbosity of the collectives' diagnostics. Values: LOG_NONE, LOG_ERROR, LOG_WARNING, LOG_INFO, LOG_DEBUG, LOG_TRACE")
-OV_CONFIG_DEBUG_OPTION(ov::intel_gpu, tp_profiling, ov::intel_gpu::TPProfilingMode::NONE, "Measurement of the collectives. Values: NONE, HOST, DEVICE, ALL")
-OV_CONFIG_DEBUG_OPTION(ov::intel_gpu, tp_dump_period, uint64_t{0}, "Inferences per report of the collectives; each report covers only its own inferences. 0 means one report per inference")
-OV_CONFIG_DEBUG_OPTION(ov::intel_gpu, tp_dump_profiling_data_path, std::string{}, "Directory for a CSV with a row per AllReduce call and rank of what GPU_TP_PROFILING measures")
-OV_CONFIG_DEBUG_OPTION(ov::intel_gpu, tp_force_sync_collective, false, "Force collectives off the spliced model queue onto their own queue with a full drain")
-OV_CONFIG_DEBUG_OPTION(ov::intel_gpu, tp_skip_collective, false, "DANGEROUS: return from every AllReduce and Gather without doing anything. Output buffers keep whatever they held")
-OV_CONFIG_DEBUG_OPTION(ov::intel_gpu, tp_validate_allreduce_output, false, "After every AllReduce, compare a checksum of each rank's output across the ranks and report any difference. Drains the queue at every collective")
+OV_CONFIG_DEBUG_OPTION(ov::intel_gpu, mp_verbose, ov::log::Level::NO, "Verbosity of the collectives' diagnostics. Values: LOG_NONE, LOG_ERROR, LOG_WARNING, LOG_INFO, LOG_DEBUG, LOG_TRACE")
+OV_CONFIG_DEBUG_OPTION(ov::intel_gpu, mp_profiling, ov::intel_gpu::MPProfilingMode::NONE, "Measurement of the collectives. Values: NONE, HOST, DEVICE, ALL")
+OV_CONFIG_DEBUG_OPTION(ov::intel_gpu, mp_dump_period, uint64_t{0}, "Inferences per report of the collectives; each report covers only its own inferences. 0 means one report per inference")
+OV_CONFIG_DEBUG_OPTION(ov::intel_gpu, mp_dump_profiling_data_path, std::string{}, "Directory for a CSV with a row per AllReduce call and rank of what GPU_MP_PROFILING measures")
+OV_CONFIG_DEBUG_OPTION(ov::intel_gpu, mp_force_sync_collective, false, "Force collectives off the spliced model queue onto their own queue with a full drain")
+OV_CONFIG_DEBUG_OPTION(ov::intel_gpu, mp_skip_collective, false, "DANGEROUS: return from every AllReduce and Gather without doing anything. Output buffers keep whatever they held")
+OV_CONFIG_DEBUG_OPTION(ov::intel_gpu, mp_tp_validate_allreduce_output, false, "After every AllReduce, compare a checksum of each rank's output across the ranks and report any difference. Drains the queue at every collective")
 #endif  // ENABLE_MP

@@ -19,7 +19,7 @@ include(${CMAKE_CURRENT_LIST_DIR}/sources.cmake)
 set(LIBRARY_SOURCES_MAIN ${GPU_RUNTIME_MAIN_SOURCES})
 set(LIBRARY_SOURCES_OCL ${GPU_RUNTIME_OCL_SOURCES})
 set(LIBRARY_SOURCES_ZE ${GPU_RUNTIME_ZE_SOURCES})
-# Tensor-parallel collectives: Level Zero only, and only in builds with the TP plugin.
+# Tensor-parallel collectives: Level Zero only, and only in builds with the MP plugin.
 if(ENABLE_MP)
     list(APPEND LIBRARY_SOURCES_ZE ${GPU_RUNTIME_ZE_TP_SOURCES})
 endif()

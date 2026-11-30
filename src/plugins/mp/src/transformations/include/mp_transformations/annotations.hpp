@@ -16,6 +16,7 @@
 namespace ov {
 class Model;
 
+namespace mp {
 namespace tp {
 
 /// A part of a split dimension that is split on its own (one per fused segment).
@@ -146,4 +147,5 @@ size_t rank_length(const std::vector<Segment>& segments, uint32_t rank, uint32_t
 int64_t localize(const ShardAnnotation& annotation, size_t listed, int64_t global, uint32_t rank, uint32_t world_size);
 
 }  // namespace tp
+}  // namespace mp
 }  // namespace ov

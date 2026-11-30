@@ -12,9 +12,9 @@
 #include <memory>
 
 #ifdef ENABLE_MP
-namespace cldnn::ze::tp {
+namespace cldnn::ze::mp {
 struct DeviceGroup;
-}  // namespace cldnn::ze::tp
+}  // namespace cldnn::ze::mp
 #endif
 
 namespace ov::intel_gpu {
@@ -44,13 +44,13 @@ private:
     std::shared_ptr<RemoteContextImpl> get_default_context(const std::string& device_id, bool initialize = true) const;
 
 #ifdef ENABLE_MP
-    /// create_context() with ov::tp::internal parameters: the context of one rank of a tensor-parallel group.
-    std::shared_ptr<RemoteContextImpl> create_tp_context(const ov::AnyMap& params) const;
+    /// create_context() with ov::mp::internal parameters: the context of one rank of a model-parallel group.
+    std::shared_ptr<RemoteContextImpl> create_mp_context(const ov::AnyMap& params) const;
     /// The devices behind `names` and their ids; does not throw for names that cannot form a group.
-    cldnn::ze::tp::DeviceGroup describe_tp_device_group(const std::vector<std::string>& names,
+    cldnn::ze::mp::DeviceGroup describe_mp_device_group(const std::vector<std::string>& names,
                                                         std::vector<std::string>& ids) const;
-    /// ov::tp::internal::collective_backends / collective_support for the device group in `arguments`.
-    ov::Any query_tp_collectives(const std::string& name, const ov::AnyMap& arguments) const;
+    /// ov::mp::internal::communication_backends / communication_support for the device group in `arguments`.
+    ov::Any query_mp_collectives(const std::string& name, const ov::AnyMap& arguments) const;
 #endif
 
     static std::vector<ov::PropertyName> get_caching_properties();

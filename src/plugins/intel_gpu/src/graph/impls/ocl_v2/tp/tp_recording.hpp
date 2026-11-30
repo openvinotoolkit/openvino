@@ -24,9 +24,9 @@ public:
 
     /// Takes over lists and completion events the group made for this rank on
     /// first use, and registers the events with it.
-    void bind(const cldnn::ze::tp::Channel& channel, bool allreduce);
+    void bind(const cldnn::ze::mp::Channel& channel, bool allreduce);
 
-    cldnn::ze::tp::GroupState& group() const {
+    cldnn::ze::mp::GroupState& group() const {
         return *m_group;
     }
     uint32_t rank() const {
@@ -35,7 +35,7 @@ public:
     ze_command_list_handle_t list(uint32_t parity) const {
         return m_res.lists[parity];
     }
-    cldnn::ze::tp::Splice& splice(uint32_t parity) const {
+    cldnn::ze::mp::Splice& splice(uint32_t parity) const {
         return m_splices[parity];
     }
 
@@ -48,10 +48,10 @@ public:
     void splice_into(ze_command_list_handle_t model_queue, uint32_t parity);
 
 private:
-    cldnn::ze::tp::GroupStatePtr m_group;  // null until bound
+    cldnn::ze::mp::GroupStatePtr m_group;  // null until bound
     uint32_t m_rank{0};
-    cldnn::ze::tp::GroupState::RecordingResources m_res;
-    std::unique_ptr<cldnn::ze::tp::Splice[]> m_splices;
+    cldnn::ze::mp::GroupState::RecordingResources m_res;
+    std::unique_ptr<cldnn::ze::mp::Splice[]> m_splices;
 };
 
 }  // namespace ov::intel_gpu::ocl

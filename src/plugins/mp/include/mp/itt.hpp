@@ -3,8 +3,8 @@
 //
 
 /**
- * @brief ITT domains of the TP plugin. The transformations' (ov::tp::transforms) live with them, the collectives'
- *        (ov::tp::collective) in the device plugin.
+ * @brief ITT domains of the MP plugin. The transformations' (ov::mp::transforms) live with them, the collectives'
+ *        (ov::mp::collective) in the device plugin.
  * @file itt.hpp
  */
 
@@ -13,12 +13,12 @@
 #include "openvino/itt.hpp"
 
 namespace ov {
-namespace tp {
+namespace mp {
 namespace itt {
 namespace domains {
-OV_ITT_DOMAIN(tp_plugin, "ov::tp::plugin");
-OV_ITT_DOMAIN(tp_inference, "ov::tp::inference");
+OV_ITT_DOMAIN(mp_plugin, "ov::mp::plugin");
+OV_ITT_DOMAIN(mp_inference, "ov::mp::inference");
 }  // namespace domains
 }  // namespace itt
-}  // namespace tp
+}  // namespace mp
 }  // namespace ov

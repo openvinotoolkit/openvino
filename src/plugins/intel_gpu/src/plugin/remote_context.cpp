@@ -129,11 +129,11 @@ RemoteContextImpl::RemoteContextImpl(const std::map<std::string, RemoteContextIm
 
 #ifdef ENABLE_MP
 RemoteContextImpl::RemoteContextImpl(const std::map<std::string, RemoteContextImpl::Ptr>& known_contexts,
-                                     std::shared_ptr<cldnn::ze::tp::RankCommunicator> communicator)
-    : m_tp_communicator(std::move(communicator)) {
-    OPENVINO_ASSERT(m_tp_communicator != nullptr, "[GPU][TP] a TP context needs a communicator");
-    const auto& shared = m_tp_communicator->shared_context();
-    const auto rank = m_tp_communicator->rank();
+                                     std::shared_ptr<cldnn::ze::mp::RankCommunicator> communicator)
+    : m_mp_communicator(std::move(communicator)) {
+    OPENVINO_ASSERT(m_mp_communicator != nullptr, "[GPU][MP] an MP context needs a communicator");
+    const auto& shared = m_mp_communicator->shared_context();
+    const auto rank = m_mp_communicator->rank();
 
     // Every rank of the group sits on one Level Zero context, which is what
     // lets a rank copy into a peer's memory. The context is borrowed: the
@@ -147,7 +147,7 @@ RemoteContextImpl::RemoteContextImpl(const std::map<std::string, RemoteContextIm
     m_device_name = get_device_name(known_contexts, m_device);
 
     initialize();
-    m_tp_communicator->set_memory_account(m_engine);
+    m_mp_communicator->set_memory_account(m_engine);
 }
 #endif
 

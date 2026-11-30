@@ -17,14 +17,14 @@ TPGather::TPGather(const ov::Output<ov::Node>& input,
                    uint32_t group_id,
                    uint64_t collective_id,
                    int64_t axis)
-    : TPCollectiveBase({input}, rank, world_size, group_id, collective_id),
+    : MPCollectiveBase({input}, rank, world_size, group_id, collective_id),
       m_axis(axis) {
     constructor_validate_and_infer_types();
 }
 
 bool TPGather::visit_attributes(ov::AttributeVisitor& visitor) {
     INTERNAL_OP_SCOPE(internal_TPGather_visit_attributes);
-    TPCollectiveBase::visit_attributes(visitor);
+    MPCollectiveBase::visit_attributes(visitor);
     visitor.on_attribute("axis", m_axis);
     return true;
 }

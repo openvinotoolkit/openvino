@@ -14,7 +14,7 @@ namespace cldnn {
 /// rank 0's buffer.
 ///
 /// This carries only the metadata identifying the collective; the channel that
-/// runs it is attached to the network when the model is bound to a TP context,
+/// runs it is attached to the network when the model is bound to an MP context,
 /// which keeps the primitive serializable.
 struct tp_gather : public primitive_base<tp_gather> {
     CLDNN_DECLARE_PRIMITIVE(tp_gather)

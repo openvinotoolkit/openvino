@@ -12,7 +12,7 @@ namespace ov {
 namespace op {
 namespace util {
 
-/// \brief Base of the tensor-parallel collectives.
+/// \brief Base of the model-parallel collectives.
 ///
 /// Carries the collective group a call belongs to, this rank's place in it and the collective's id; nothing
 /// about how the call is carried out. The device plugin compiling the op provides the communication.
@@ -20,12 +20,12 @@ namespace util {
 /// The id is set by whoever inserts the collectives: unique within the model, the same on every rank for
 /// the same collective, and stable for the same model. Device plugins compare ids across the ranks and
 /// may not assume they are dense or ordered.
-class OPENVINO_API TPCollectiveBase : public Op {
+class OPENVINO_API MPCollectiveBase : public Op {
 public:
-    // Own RTTI, so that is_type<TPCollectiveBase> matches the collectives only.
-    OPENVINO_OP("TPCollectiveBase", "util");
+    // Own RTTI, so that is_type<MPCollectiveBase> matches the collectives only.
+    OPENVINO_OP("MPCollectiveBase", "util");
 
-    TPCollectiveBase() = default;
+    MPCollectiveBase() = default;
 
     uint32_t get_rank() const {
         return m_rank;
@@ -43,7 +43,7 @@ public:
     bool visit_attributes(AttributeVisitor& visitor) override;
 
 protected:
-    TPCollectiveBase(const OutputVector& arguments,
+    MPCollectiveBase(const OutputVector& arguments,
                      uint32_t rank,
                      uint32_t world_size,
                      uint32_t group_id,

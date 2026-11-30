@@ -11,7 +11,7 @@
 namespace ov::test {
 
 using op::internal::TPGather;
-using op::util::TPCollectiveBase;
+using op::util::MPCollectiveBase;
 using op::v0::Parameter;
 
 namespace {
@@ -50,7 +50,7 @@ TEST(type_prop, tp_gather_clone_keeps_attributes) {
 }
 
 TEST(type_prop, tp_gather_is_a_tp_collective) {
-    EXPECT_TRUE(is_type<TPCollectiveBase>(make_gather({2, 8}, 0)));
+    EXPECT_TRUE(is_type<MPCollectiveBase>(make_gather({2, 8}, 0)));
 }
 
 TEST(type_prop, tp_gather_rejects_rank_outside_group) {

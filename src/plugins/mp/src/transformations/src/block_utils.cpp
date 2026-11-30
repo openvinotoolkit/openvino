@@ -21,6 +21,7 @@
 #include "transformations/utils/utils.hpp"
 
 namespace ov {
+namespace mp {
 namespace tp {
 namespace blocks {
 
@@ -115,14 +116,14 @@ ov::Output<ov::Node> projection_output(const std::shared_ptr<ov::Node>& matmul) 
 
 WeightAxes weight_axes(const std::shared_ptr<ov::Node>& matmul) {
     auto mm = ov::as_type_ptr<ov::op::v0::MatMul>(matmul);
-    OPENVINO_ASSERT(mm != nullptr, "[TP] '", matmul->get_friendly_name(), "' is not a MatMul");
+    OPENVINO_ASSERT(mm != nullptr, "[MP][TP] '", matmul->get_friendly_name(), "' is not a MatMul");
     OPENVINO_ASSERT(!mm->get_transpose_a(),
-                    "[TP] Projection '",
+                    "[MP][TP] Projection '",
                     matmul->get_friendly_name(),
                     "' transposes its activation input, which is not supported");
     const auto& weight_shape = matmul->input(1).get_partial_shape();
     OPENVINO_ASSERT(weight_shape.rank().is_static() && weight_shape.rank().get_length() == 2,
-                    "[TP] Projection '",
+                    "[MP][TP] Projection '",
                     matmul->get_friendly_name(),
                     "' has a weight of shape ",
                     weight_shape,
@@ -323,7 +324,7 @@ void check_weight_types(ov::Input<ov::Node> input) {
                 return;
             const auto et = constant->get_element_type();
             OPENVINO_ASSERT(et.bitwidth() >= 8 || ov::element::is_nibble_type(et),
-                            "[TP] '",
+                            "[MP][TP] '",
                             input.get_node()->get_friendly_name(),
                             "' has a weight constant '",
                             constant->get_friendly_name(),
@@ -384,7 +385,7 @@ void annotate_chain(ov::Input<ov::Node> input,
     check_weight_types(input);
     const auto problem = chain_cut_problem(input, axis, segments, world_size);
     OPENVINO_ASSERT(problem.empty(),
-                    "[TP] '",
+                    "[MP][TP] '",
                     input.get_node()->get_friendly_name(),
                     "' (",
                     block,
@@ -406,11 +407,11 @@ void annotate_projection(const std::shared_ptr<ov::Node>& matmul,
     const int64_t axis = strategy == ShardStrategy::ROW_PARALLEL ? axes.in_features : axes.out_features;
     const int64_t full = weight_dim(matmul, axis);
     OPENVINO_ASSERT(full > 0,
-                    "[TP] Projection '",
+                    "[MP][TP] Projection '",
                     matmul->get_friendly_name(),
                     "' has a dynamic weight dimension and cannot be sharded");
     OPENVINO_ASSERT(static_cast<size_t>(full) == total_length(segments),
-                    "[TP] Projection '",
+                    "[MP][TP] Projection '",
                     matmul->get_friendly_name(),
                     "' spans ",
                     full,
@@ -520,14 +521,14 @@ void annotate_feature_parts(const ov::Output<ov::Node>& output,
                             const std::string& block) {
     const auto parts = feature_parts(output);
     OPENVINO_ASSERT(parts.size() == segments.size(),
-                    "[TP] The fused projection output '", output.get_node()->get_friendly_name(),
+                    "[MP][TP] The fused projection output '", output.get_node()->get_friendly_name(),
                     "' is split into ", parts.size()," parts where ", segments.size(), " are expected");
     const auto node = parts.front().get_node_shared_ptr();
     if (ov::is_type<ov::op::v1::Split>(node)) {
         // Equal chunks stay equal on every rank only if the segments split alike.
         for (const auto& segment : segments)
             OPENVINO_ASSERT(segment == segments.front(),
-                            "[TP] '", node->get_friendly_name(), "' splits equal chunks of segments that do not split alike");
+                            "[MP][TP] '", node->get_friendly_name(), "' splits equal chunks of segments that do not split alike");
         return;
     }
     if (ov::is_type<ov::op::v1::VariadicSplit>(node)) {
@@ -535,7 +536,7 @@ void annotate_feature_parts(const ov::Output<ov::Node>& output,
         std::iota(elements.begin(), elements.end(), size_t{0});
         OPENVINO_ASSERT(
             annotate_shape_input(node, 2, elements, segments, block, ShardAnnotation::Elements::SEGMENT_SIZES),
-            "[TP] The split lengths of '", node->get_friendly_name(), "' are not constant");
+            "[MP][TP] The split lengths of '", node->get_friendly_name(), "' are not constant");
         return;
     }
     for (const auto& part : parts) {
@@ -547,4 +548,5 @@ void annotate_feature_parts(const ov::Output<ov::Node>& output,
 
 }  // namespace blocks
 }  // namespace tp
+}  // namespace mp
 }  // namespace ov

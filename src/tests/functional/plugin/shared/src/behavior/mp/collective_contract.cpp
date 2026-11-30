@@ -31,8 +31,8 @@ namespace {
 using ov::op::internal::ReduceOp;
 using ov::op::internal::TPAllReduce;
 using ov::op::internal::TPGather;
-using ov::tp::CollectiveGroup;
-using ov::tp::InProcessExchange;
+using ov::mp::CollectiveGroup;
+using ov::mp::InProcessExchange;
 
 constexpr size_t elements = 4096;
 
@@ -92,7 +92,7 @@ void expect_same_bits(Requests& requests) {
 
 }  // namespace
 
-std::shared_ptr<ov::Model> TPCollectiveContractTest::make_allreduce_model(uint32_t rank,
+std::shared_ptr<ov::Model> MPCollectiveContractTest::make_allreduce_model(uint32_t rank,
                                                                           uint32_t world_size,
                                                                           uint32_t group_id,
                                                                           ReduceOp reduce_op) {
@@ -101,14 +101,14 @@ std::shared_ptr<ov::Model> TPCollectiveContractTest::make_allreduce_model(uint32
     return std::make_shared<ov::Model>(ov::OutputVector{reduce}, ov::ParameterVector{x});
 }
 
-std::string TPCollectiveContractTest::get_test_case_name(
-    const ::testing::TestParamInfo<TPCollectiveContractParams>& info) {
+std::string MPCollectiveContractTest::get_test_case_name(
+    const ::testing::TestParamInfo<MPCollectiveContractParams>& info) {
     std::ostringstream name;
     name << "device=" << std::get<0>(info.param) << "_ranks=" << std::get<1>(info.param);
     return name.str();
 }
 
-void TPCollectiveContractTest::SetUp() {
+void MPCollectiveContractTest::SetUp() {
     std::tie(m_device_type, m_world_size) = GetParam();
     std::vector<std::string> ids;
     try {
@@ -122,31 +122,31 @@ void TPCollectiveContractTest::SetUp() {
         m_devices.push_back(m_device_type + "." + ids[rank]);
 }
 
-uint32_t TPCollectiveContractTest::ranks() const {
+uint32_t MPCollectiveContractTest::ranks() const {
     return m_world_size;
 }
 
-TPCollectiveContractTest::Group TPCollectiveContractTest::make_group(int64_t timeout_ms) const {
+MPCollectiveContractTest::Group MPCollectiveContractTest::make_group(int64_t timeout_ms) const {
     return InProcessExchange::create_group(ranks(), std::chrono::milliseconds{timeout_ms});
 }
 
-ov::AnyMap TPCollectiveContractTest::rank_params(const Group& group,
+ov::AnyMap MPCollectiveContractTest::rank_params(const Group& group,
                                                  uint32_t rank,
                                                  const std::string& backend,
                                                  int64_t timeout_ms) const {
-    return {{ov::tp::internal::device_group.name(), m_devices},
-            {ov::tp::internal::groups.name(),
+    return {{ov::mp::internal::device_group.name(), m_devices},
+            {ov::mp::internal::groups.name(),
              std::map<uint32_t, CollectiveGroup>{{0, CollectiveGroup{group[rank], backend}}}},
-            {ov::tp::internal::communication_timeout_ms.name(), timeout_ms}};
+            {ov::mp::internal::communication_timeout_ms.name(), timeout_ms}};
 }
 
-TPCollectiveContractTest::Contexts TPCollectiveContractTest::create_contexts(
+MPCollectiveContractTest::Contexts MPCollectiveContractTest::create_contexts(
     const std::function<void(ov::AnyMap&)>& adjust,
     int64_t timeout_ms) {
     const auto group = make_group(timeout_ms);
     Contexts contexts;
     for (uint32_t rank = 0; rank < ranks(); ++rank) {
-        auto params = rank_params(group, rank, ov::tp::auto_backend, timeout_ms);
+        auto params = rank_params(group, rank, ov::mp::auto_backend, timeout_ms);
         if (adjust)
             adjust(params);
         contexts.push_back(m_core.create_context(m_devices[rank], params));
@@ -154,7 +154,7 @@ TPCollectiveContractTest::Contexts TPCollectiveContractTest::create_contexts(
     return contexts;
 }
 
-TPCollectiveContractTest::Requests TPCollectiveContractTest::compile(
+MPCollectiveContractTest::Requests MPCollectiveContractTest::compile(
     Contexts& contexts,
     const std::function<std::shared_ptr<ov::Model>(uint32_t)>& make_model,
     const ov::AnyMap& config) {
@@ -167,7 +167,7 @@ TPCollectiveContractTest::Requests TPCollectiveContractTest::compile(
     return requests;
 }
 
-TPCollectiveContractTest::Requests TPCollectiveContractTest::compile_allreduce(Contexts& contexts,
+MPCollectiveContractTest::Requests MPCollectiveContractTest::compile_allreduce(Contexts& contexts,
                                                                                const ov::AnyMap& config) {
     return compile(
         contexts,
@@ -177,7 +177,7 @@ TPCollectiveContractTest::Requests TPCollectiveContractTest::compile_allreduce(C
         config);
 }
 
-void TPCollectiveContractTest::expect_exact_sum(Requests& requests) {
+void MPCollectiveContractTest::expect_exact_sum(Requests& requests) {
     for (size_t rank = 0; rank < requests.size(); ++rank)
         requests[rank].set_input_tensor(exact_input(rank));
     run_ranks(requests);
@@ -189,7 +189,7 @@ void TPCollectiveContractTest::expect_exact_sum(Requests& requests) {
         expect_values(requests[rank].get_output_tensor(), expected, 0.0f, rank);
 }
 
-std::vector<ov::element::Type> TPCollectiveContractTest::supported_precisions() {
+std::vector<ov::element::Type> MPCollectiveContractTest::supported_precisions() {
     const auto capabilities = m_core.get_property(m_devices.front(), ov::device::capabilities);
     std::vector<ov::element::Type> precisions;
     const std::pair<const char*, ov::element::Type> known[] = {{ov::device::capability::FP32, ov::element::f32},
@@ -201,32 +201,32 @@ std::vector<ov::element::Type> TPCollectiveContractTest::supported_precisions() 
     return precisions;
 }
 
-std::vector<std::string> TPCollectiveContractTest::backends(const std::vector<std::string>& devices) {
+std::vector<std::string> MPCollectiveContractTest::backends(const std::vector<std::string>& devices) {
     return m_core
         .get_property(m_device_type,
-                      ov::tp::internal::collective_backends.name(),
-                      {{ov::tp::internal::device_group.name(), devices}})
+                      ov::mp::internal::communication_backends.name(),
+                      {{ov::mp::internal::device_group.name(), devices}})
         .as<std::vector<std::string>>();
 }
 
-std::string TPCollectiveContractTest::support(const std::vector<std::string>& devices, const std::string& backend) {
+std::string MPCollectiveContractTest::support(const std::vector<std::string>& devices, const std::string& backend) {
     return m_core
         .get_property(
             m_device_type,
-            ov::tp::internal::collective_support.name(),
-            {{ov::tp::internal::device_group.name(), devices}, {ov::tp::internal::collective_backend.name(), backend}})
+            ov::mp::internal::communication_support.name(),
+            {{ov::mp::internal::device_group.name(), devices}, {ov::mp::internal::communication_backend.name(), backend}})
         .as<std::string>();
 }
 
 namespace {
 
-ov::tp::internal::DeviceMemory device_memory(ov::Core& core, const std::string& device) {
-    return core.get_property(device, ov::tp::internal::device_memory.name(), {}).as<ov::tp::internal::DeviceMemory>();
+ov::mp::internal::DeviceMemory device_memory(ov::Core& core, const std::string& device) {
+    return core.get_property(device, ov::mp::internal::device_memory.name(), {}).as<ov::mp::internal::DeviceMemory>();
 }
 
-// ---- TP context creation ----
+// ---- MP context creation ----
 
-TEST_P(TPCollectiveContractTest, ContextsAreCreatedOneAfterAnotherWithoutWaiting) {
+TEST_P(MPCollectiveContractTest, ContextsAreCreatedOneAfterAnotherWithoutWaiting) {
     const auto started = std::chrono::steady_clock::now();
     {
         auto contexts = create_contexts();
@@ -236,12 +236,12 @@ TEST_P(TPCollectiveContractTest, ContextsAreCreatedOneAfterAnotherWithoutWaiting
     EXPECT_LT(std::chrono::steady_clock::now() - started, std::chrono::milliseconds{default_timeout_ms});
 }
 
-TEST_P(TPCollectiveContractTest, RejectsAContextOnAnotherDeviceThanItsRank) {
+TEST_P(MPCollectiveContractTest, RejectsAContextOnAnotherDeviceThanItsRank) {
     const auto group = make_group();
     OV_EXPECT_THROW_HAS_SUBSTRING(m_core.create_context(m_devices[1], rank_params(group, 0)), ov::Exception, "");
 }
 
-TEST_P(TPCollectiveContractTest, RejectsAnUnknownBackendListingTheValidOnes) {
+TEST_P(MPCollectiveContractTest, RejectsAnUnknownBackendListingTheValidOnes) {
     const auto valid = backends(m_devices);
     ASSERT_FALSE(valid.empty());
     const auto group = make_group();
@@ -256,35 +256,35 @@ TEST_P(TPCollectiveContractTest, RejectsAnUnknownBackendListingTheValidOnes) {
     }
 }
 
-TEST_P(TPCollectiveContractTest, RejectsAnUnknownParameter) {
+TEST_P(MPCollectiveContractTest, RejectsAnUnknownParameter) {
     const auto group = make_group();
     auto params = rank_params(group, 0);
     params["NO_SUCH_TP_PARAMETER"] = 1;
     OV_EXPECT_THROW_HAS_SUBSTRING(m_core.create_context(m_devices[0], params), ov::Exception, "NO_SUCH_TP_PARAMETER");
 }
 
-TEST_P(TPCollectiveContractTest, RejectsAContextWithoutItsGroup) {
+TEST_P(MPCollectiveContractTest, RejectsAContextWithoutItsGroup) {
     const auto group = make_group();
     auto params = rank_params(group, 0);
-    params.erase(ov::tp::internal::groups.name());
+    params.erase(ov::mp::internal::groups.name());
     OV_EXPECT_THROW_HAS_SUBSTRING(m_core.create_context(m_devices[0], params), ov::Exception, "");
 }
 
 // ---- Compile and import with the context ----
 
-TEST_P(TPCollectiveContractTest, ACollectiveNeedsATPContext) {
+TEST_P(MPCollectiveContractTest, ACollectiveNeedsATPContext) {
     OV_EXPECT_THROW_HAS_SUBSTRING(m_core.compile_model(make_allreduce_model(0, ranks()), m_devices[0]),
                                   ov::Exception,
                                   "");
 }
 
-TEST_P(TPCollectiveContractTest, RanksReduceThroughTheirContexts) {
+TEST_P(MPCollectiveContractTest, RanksReduceThroughTheirContexts) {
     auto contexts = create_contexts();
     auto requests = compile_allreduce(contexts);
     expect_exact_sum(requests);
 }
 
-TEST_P(TPCollectiveContractTest, ImportedRanksReduceThroughFreshContexts) {
+TEST_P(MPCollectiveContractTest, ImportedRanksReduceThroughFreshContexts) {
     std::vector<std::string> blobs;
     {
         auto contexts = create_contexts();
@@ -304,14 +304,14 @@ TEST_P(TPCollectiveContractTest, ImportedRanksReduceThroughFreshContexts) {
     expect_exact_sum(requests);
 }
 
-TEST_P(TPCollectiveContractTest, RejectsACollectiveOfAnotherRank) {
+TEST_P(MPCollectiveContractTest, RejectsACollectiveOfAnotherRank) {
     auto contexts = create_contexts();
     OV_EXPECT_THROW_HAS_SUBSTRING(m_core.compile_model(make_allreduce_model(1, ranks()), contexts[0]),
                                   ov::Exception,
                                   "");
 }
 
-TEST_P(TPCollectiveContractTest, RejectsACollectiveOfAnotherWorldSize) {
+TEST_P(MPCollectiveContractTest, RejectsACollectiveOfAnotherWorldSize) {
     auto contexts = create_contexts();
     OV_EXPECT_THROW_HAS_SUBSTRING(m_core.compile_model(make_allreduce_model(0, ranks() + 1), contexts[0]),
                                   ov::Exception,
@@ -320,7 +320,7 @@ TEST_P(TPCollectiveContractTest, RejectsACollectiveOfAnotherWorldSize) {
 
 // ---- The only binding route ----
 
-TEST_P(TPCollectiveContractTest, TheContextParametersAreNotACompileConfig) {
+TEST_P(MPCollectiveContractTest, TheContextParametersAreNotACompileConfig) {
     const auto group = make_group();
     OV_EXPECT_THROW_HAS_SUBSTRING(
         m_core.compile_model(make_allreduce_model(0, ranks()), m_devices[0], rank_params(group, 0)),
@@ -330,7 +330,7 @@ TEST_P(TPCollectiveContractTest, TheContextParametersAreNotACompileConfig) {
 
 // ---- Collective ops and the op contract ----
 
-TEST_P(TPCollectiveContractTest, AllReduceIsWithinTheToleranceAndBitwiseEqualOnAllRanks) {
+TEST_P(MPCollectiveContractTest, AllReduceIsWithinTheToleranceAndBitwiseEqualOnAllRanks) {
     for (const auto precision : supported_precisions()) {
         SCOPED_TRACE(precision.get_type_name());
         auto contexts = create_contexts();
@@ -356,7 +356,7 @@ TEST_P(TPCollectiveContractTest, AllReduceIsWithinTheToleranceAndBitwiseEqualOnA
 }
 
 // MAX and MIN may be unsupported; then compilation fails instead of computing something else.
-TEST_P(TPCollectiveContractTest, ReduceOpsAreExactOrRejected) {
+TEST_P(MPCollectiveContractTest, ReduceOpsAreExactOrRejected) {
     for (const auto reduce_op : {ReduceOp::MAX, ReduceOp::MIN}) {
         SCOPED_TRACE(reduce_op == ReduceOp::MAX ? "MAX" : "MIN");
         auto contexts = create_contexts();
@@ -379,14 +379,14 @@ TEST_P(TPCollectiveContractTest, ReduceOpsAreExactOrRejected) {
     }
 }
 
-TEST_P(TPCollectiveContractTest, RejectsACollectiveOfAGroupTheContextDoesNotHave) {
+TEST_P(MPCollectiveContractTest, RejectsACollectiveOfAGroupTheContextDoesNotHave) {
     auto contexts = create_contexts();
     OV_EXPECT_THROW_HAS_SUBSTRING(m_core.compile_model(make_allreduce_model(0, ranks(), 1), contexts[0]),
                                   ov::Exception,
                                   "");
 }
 
-TEST_P(TPCollectiveContractTest, RejectsTwoCollectivesWithOneId) {
+TEST_P(MPCollectiveContractTest, RejectsTwoCollectivesWithOneId) {
     auto contexts = create_contexts();
     auto x = make_input();
     auto first = std::make_shared<TPAllReduce>(x, 0, ranks(), 0, 5, ReduceOp::SUM);
@@ -397,7 +397,7 @@ TEST_P(TPCollectiveContractTest, RejectsTwoCollectivesWithOneId) {
 
 // One graph, but rank 0 numbers its two collectives the other way round: the ranks reach different
 // collectives at the first call, which fails instead of reducing one with the other.
-TEST_P(TPCollectiveContractTest, RanksAtDifferentCollectivesFailTheCall) {
+TEST_P(MPCollectiveContractTest, RanksAtDifferentCollectivesFailTheCall) {
     auto contexts = create_contexts();
     auto requests = compile(contexts, [&](uint32_t rank) {
         const uint64_t first_id = rank == 0 ? 2 : 1;
@@ -413,7 +413,7 @@ TEST_P(TPCollectiveContractTest, RanksAtDifferentCollectivesFailTheCall) {
 
 // The root gets the slices of all ranks in rank order, row by row; the others' outputs have the shape of
 // their slice and unspecified contents. A device that does not implement the gather rejects it.
-TEST_P(TPCollectiveContractTest, GatherConcatenatesOnTheRootOrIsRejected) {
+TEST_P(MPCollectiveContractTest, GatherConcatenatesOnTheRootOrIsRejected) {
     for (const ov::Shape& shape : {ov::Shape{2, 3, 128}, ov::Shape{4, 128}, ov::Shape{1, 512}}) {
         SCOPED_TRACE(shape.to_string());
         const size_t slice = shape.back();
@@ -452,7 +452,7 @@ TEST_P(TPCollectiveContractTest, GatherConcatenatesOnTheRootOrIsRejected) {
 // Two chained collectives with rank-local work between them and a third on a parallel branch, over many
 // inferences: every call pairs with the same call on the other ranks. The ids are sparse and against the
 // graph order: they only identify a collective.
-TEST_P(TPCollectiveContractTest, CollectivesRunInGraphOrderAcrossManyInferences) {
+TEST_P(MPCollectiveContractTest, CollectivesRunInGraphOrderAcrossManyInferences) {
     // Rank r scales by r + 2: the rank models differ in constants only, never by a multiplication by one.
     auto scale_of = [](size_t rank) {
         return static_cast<float>(rank + 2);
@@ -500,10 +500,10 @@ TEST_P(TPCollectiveContractTest, CollectivesRunInGraphOrderAcrossManyInferences)
 
 // ---- Queries and backend names ----
 
-TEST_P(TPCollectiveContractTest, AnswersTheQueriesWithoutThrowing) {
+TEST_P(MPCollectiveContractTest, AnswersTheQueriesWithoutThrowing) {
     const auto valid = backends(m_devices);
     ASSERT_FALSE(valid.empty());
-    EXPECT_EQ(support(m_devices, ov::tp::auto_backend), "");
+    EXPECT_EQ(support(m_devices, ov::mp::auto_backend), "");
     for (const auto& name : valid)
         EXPECT_EQ(support(m_devices, name), "") << name;
 
@@ -515,25 +515,25 @@ TEST_P(TPCollectiveContractTest, AnswersTheQueriesWithoutThrowing) {
     auto missing = m_devices;
     missing.back() = m_device_type + ".99";
     EXPECT_TRUE(backends(missing).empty());
-    EXPECT_NE(support(missing, ov::tp::auto_backend), "");
+    EXPECT_NE(support(missing, ov::mp::auto_backend), "");
 }
 
 // Several ranks on one device are the plugin's decision; the queries and the contexts agree on it.
-TEST_P(TPCollectiveContractTest, TheQueriesAndTheContextsAgreeOnARepeatedDevice) {
+TEST_P(MPCollectiveContractTest, TheQueriesAndTheContextsAgreeOnARepeatedDevice) {
     std::vector<std::string> repeated(m_world_size, m_devices[0]);
     const bool supported = !backends(repeated).empty();
-    EXPECT_EQ(support(repeated, ov::tp::auto_backend).empty(), supported);
+    EXPECT_EQ(support(repeated, ov::mp::auto_backend).empty(), supported);
     if (supported)
         GTEST_SKIP() << "several ranks on one device are supported; covered by the other tests";
     const auto group = make_group();
     auto params = rank_params(group, 0);
-    params[ov::tp::internal::device_group.name()] = repeated;
+    params[ov::mp::internal::device_group.name()] = repeated;
     OV_EXPECT_THROW_HAS_SUBSTRING(m_core.create_context(m_devices[0], params), ov::Exception, "");
 }
 
 // ---- Channels ----
 
-TEST_P(TPCollectiveContractTest, RejectsAModelWhoseStreamsDoNotFitTheChannels) {
+TEST_P(MPCollectiveContractTest, RejectsAModelWhoseStreamsDoNotFitTheChannels) {
     auto contexts = create_contexts();
     OV_EXPECT_THROW_HAS_SUBSTRING(
         m_core.compile_model(make_allreduce_model(0, ranks()), contexts[0], {ov::num_streams(2)}),
@@ -541,24 +541,24 @@ TEST_P(TPCollectiveContractTest, RejectsAModelWhoseStreamsDoNotFitTheChannels) {
         "");
     OV_EXPECT_THROW_HAS_SUBSTRING(m_core.compile_model(make_allreduce_model(0, ranks()),
                                                        contexts[0],
-                                                       {{ov::tp::internal::channel_base.name(), uint32_t{1}}}),
+                                                       {{ov::mp::internal::channel_base.name(), uint32_t{1}}}),
                                   ov::Exception,
                                   "");
 }
 
 // ---- Timeout ----
 
-TEST_P(TPCollectiveContractTest, TheSetupTimesOutWithoutThePeers) {
+TEST_P(MPCollectiveContractTest, TheSetupTimesOutWithoutThePeers) {
     constexpr int64_t short_timeout = 500;
     const auto group = make_group(short_timeout);
-    auto context = m_core.create_context(m_devices[0], rank_params(group, 0, ov::tp::auto_backend, short_timeout));
+    auto context = m_core.create_context(m_devices[0], rank_params(group, 0, ov::mp::auto_backend, short_timeout));
     const auto started = std::chrono::steady_clock::now();
     OV_EXPECT_THROW_HAS_SUBSTRING(m_core.compile_model(make_allreduce_model(0, ranks()), context), ov::Exception, "");
     EXPECT_LT(std::chrono::steady_clock::now() - started, std::chrono::milliseconds{30 * short_timeout});
 }
 
 // A call that the peers never join fails after the timeout, and the communicator stays failed.
-TEST_P(TPCollectiveContractTest, ACallTimesOutWithoutThePeersAndTheGroupStaysFailed) {
+TEST_P(MPCollectiveContractTest, ACallTimesOutWithoutThePeersAndTheGroupStaysFailed) {
     constexpr int64_t short_timeout = 500;
     auto contexts = create_contexts({}, short_timeout);
     auto requests = compile_allreduce(contexts);
@@ -574,7 +574,7 @@ TEST_P(TPCollectiveContractTest, ACallTimesOutWithoutThePeersAndTheGroupStaysFai
 
 // ---- Memory ----
 
-TEST_P(TPCollectiveContractTest, HostTensorsOfAnyRankAreReadByEveryRank) {
+TEST_P(MPCollectiveContractTest, HostTensorsOfAnyRankAreReadByEveryRank) {
     auto contexts = create_contexts();
     auto requests = compile_allreduce(contexts);
     for (size_t rank = 0; rank < m_world_size; ++rank) {
@@ -593,7 +593,7 @@ TEST_P(TPCollectiveContractTest, HostTensorsOfAnyRankAreReadByEveryRank) {
 
 // The rank models' constants are views into one host buffer; what the plugin reads after compilation is
 // its own copy, never the buffer in place.
-TEST_P(TPCollectiveContractTest, ConstantsAreViewsAndAreNotReadInPlace) {
+TEST_P(MPCollectiveContractTest, ConstantsAreViewsAndAreNotReadInPlace) {
     ov::Tensor weights(ov::element::f32, {m_world_size, elements});
     for (size_t rank = 0; rank < m_world_size; ++rank) {
         auto* row = weights.data<float>() + rank * elements;
@@ -622,7 +622,7 @@ TEST_P(TPCollectiveContractTest, ConstantsAreViewsAndAreNotReadInPlace) {
         expect_values(requests[rank].get_output_tensor(), expected, 0.0f, rank);
 }
 
-TEST_P(TPCollectiveContractTest, RankLocalTensorsAreReadAndWrittenInPlace) {
+TEST_P(MPCollectiveContractTest, RankLocalTensorsAreReadAndWrittenInPlace) {
     auto contexts = create_contexts();
     auto requests = compile_allreduce(contexts);
     std::vector<ov::RemoteTensor> outputs;
@@ -651,7 +651,7 @@ TEST_P(TPCollectiveContractTest, RankLocalTensorsAreReadAndWrittenInPlace) {
 
 // A fixed staging is allocated before the first inference and counted as used device memory while the
 // contexts live.
-TEST_P(TPCollectiveContractTest, DeviceMemoryCountsTheCollectiveMemoryBeforeTheFirstInference) {
+TEST_P(MPCollectiveContractTest, DeviceMemoryCountsTheCollectiveMemoryBeforeTheFirstInference) {
     constexpr size_t staging = size_t{8} << 20;
     for (const auto& device : m_devices)
         m_core.get_default_context(device);
@@ -661,7 +661,7 @@ TEST_P(TPCollectiveContractTest, DeviceMemoryCountsTheCollectiveMemoryBeforeTheF
     EXPECT_LE(before.used, before.total);
     {
         auto contexts = create_contexts([&](ov::AnyMap& params) {
-            params[ov::tp::internal::comm_buffer_size.name()] = staging;
+            params[ov::mp::internal::communication_buffer_size.name()] = staging;
         });
         auto requests = compile_allreduce(contexts);
         EXPECT_GE(device_memory(m_core, m_devices[0]).used, before.used + staging);
@@ -671,9 +671,9 @@ TEST_P(TPCollectiveContractTest, DeviceMemoryCountsTheCollectiveMemoryBeforeTheF
 }
 
 // 8 KiB of staging is smaller than the 16 KiB message, which therefore goes in chunks.
-TEST_P(TPCollectiveContractTest, AMessageLargerThanTheStagingIsReducedExactly) {
+TEST_P(MPCollectiveContractTest, AMessageLargerThanTheStagingIsReducedExactly) {
     auto contexts = create_contexts([](ov::AnyMap& params) {
-        params[ov::tp::internal::comm_buffer_size.name()] = size_t{8192};
+        params[ov::mp::internal::communication_buffer_size.name()] = size_t{8192};
     });
     auto requests = compile_allreduce(contexts);
     expect_exact_sum(requests);
@@ -681,11 +681,11 @@ TEST_P(TPCollectiveContractTest, AMessageLargerThanTheStagingIsReducedExactly) {
 
 // ---- Caches the orchestrator allocates ----
 
-TEST_P(TPCollectiveContractTest, ReportsNoCacheGroupsForAModelWithoutCaches) {
+TEST_P(MPCollectiveContractTest, ReportsNoCacheGroupsForAModelWithoutCaches) {
     auto contexts = create_contexts();
     const auto compiled = m_core.compile_model(make_allreduce_model(0, ranks()), contexts[0]);
     const auto groups =
-        compiled.get_property(ov::tp::internal::cache_groups.name()).as<std::vector<ov::CacheGroupInfo>>();
+        compiled.get_property(ov::mp::internal::cache_groups.name()).as<std::vector<ov::CacheGroupInfo>>();
     EXPECT_TRUE(groups.empty()) << groups.size() << " cache groups";
 }
 
