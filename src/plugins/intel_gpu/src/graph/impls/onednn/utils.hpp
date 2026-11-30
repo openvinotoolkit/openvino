@@ -38,11 +38,11 @@ dnnl::memory::format_tag convert_gemm_data_format(dnnl::memory::dims dims, forma
 int64_t get_compressed_weights_rank(const layout& weights_layout);
 
 // Returns the oneDNN mask bits for parameter axes broadcast over non-unit weight axes.
-int64_t get_decompression_broadcast_mask(const layout& weights_layout,
-                                         const layout& compressed_layout,
-                                         bool weights_transposed,
-                                         bool compressed_transposed,
-                                         size_t input_rank);
+int get_decompression_broadcast_mask(const layout& weights_layout,
+                                     const layout& compressed_layout,
+                                     bool weights_transposed,
+                                     bool compressed_transposed,
+                                     size_t input_rank);
 
 // Number of decompression groups along IFM, accounting for broadcast parameter axes.
 int64_t get_ngroups(const layout& weights_layout,

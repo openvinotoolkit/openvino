@@ -149,11 +149,11 @@ static int64_t get_param_ifm_dim_idx(const layout& param_layout, bool param_tran
     return std::max<int64_t>(0, base + (param_transposed ? logical_rank - 1 : logical_rank - 2));
 }
 
-int64_t get_decompression_broadcast_mask(const layout& weights_layout,
-                                         const layout& compressed_layout,
-                                         bool weights_transposed,
-                                         bool compressed_transposed,
-                                         size_t input_rank) {
+int get_decompression_broadcast_mask(const layout& weights_layout,
+                                     const layout& compressed_layout,
+                                     bool weights_transposed,
+                                     bool compressed_transposed,
+                                     size_t input_rank) {
     const auto weights_rank = get_compressed_weights_rank(weights_layout);
     const auto param_rank = static_cast<int64_t>(compressed_layout.get_partial_shape().size());
     if (param_rank <= 1) {
@@ -168,9 +168,9 @@ int64_t get_decompression_broadcast_mask(const layout& weights_layout,
         return 0;
     }
 
-    int64_t mask = 0;
+    int mask = 0;
     if (compressed_layout.get_dim(param_oc_dim_idx) == 1 && weights_layout.get_dim(weights_oc_dim_idx) > 1) {
-        mask |= int64_t{1} << (input_rank - 1);
+        mask |= 1 << static_cast<int>(input_rank - 1);
     }
 
     if (weights_rank > 2 && input_rank >= static_cast<size_t>(weights_rank)) {
@@ -179,7 +179,7 @@ int64_t get_decompression_broadcast_mask(const layout& weights_layout,
         const auto weights_batch = weights_layout.get_dim(weights_batch_dim_idx);
         const auto param_batch = logical_rank > 2 ? compressed_layout.get_dim(base) : 1;
         if (weights_batch > 1 && param_batch == 1) {
-            mask |= int64_t{1} << (input_rank - static_cast<size_t>(weights_rank));
+            mask |= 1 << static_cast<int>(input_rank - static_cast<size_t>(weights_rank));
         }
     }
 
