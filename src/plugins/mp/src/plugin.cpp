@@ -30,6 +30,7 @@
 #include "openvino/runtime/properties.hpp"
 #include "openvino/runtime/shared_buffer.hpp"
 #include "openvino/runtime/mp/collective_contract.hpp"
+#include "openvino/util/common_util.hpp"
 #include "openvino/util/container_util.hpp"
 #include "mp/itt.hpp"
 #include "mp/mp_config.hpp"
@@ -68,6 +69,22 @@ void force_one_stream(ov::AnyMap& forwarded) {
         }
     }
     forwarded[ov::num_streams.name()] = ov::streams::Num{1};
+}
+
+/// The kind of parallelism is the caller's choice, never a default: each kind
+/// splits a model differently, and only one of them exists so far.
+void check_parallelism(const MPConfig& config) {
+    OPENVINO_ASSERT(config.parallelism_chosen(),
+                    "[MP] compile_model needs the kind of parallelism: set ",
+                    ov::mp::parallelism.name(),
+                    ", e.g. ov::mp::parallelism(ov::mp::Parallelism::TENSOR); supported: TENSOR");
+    const auto parallelism = config.get_parallelism();
+    OPENVINO_ASSERT(parallelism == Parallelism::TENSOR,
+                    "[MP] ",
+                    ov::mp::parallelism.name(),
+                    " ",
+                    parallelism,
+                    " is not supported yet; supported: TENSOR");
 }
 
 void reject_linear_attention(const ov::Model& model) {
@@ -244,7 +261,7 @@ constexpr const char* kNoRemoteContextImport =
 /// Everything an MP blob declares before the first rank payload.
 struct BlobHeader {
     uint32_t world_size = 0;
-    TPStrategy strategy = TPStrategy::COLUMN_ROW;
+    Parallelism parallelism = Parallelism::TENSOR;
     std::vector<std::string> device_names;
     std::vector<std::string> sharded_state_ids;
     uint32_t state_replicas = 1;
@@ -283,10 +300,11 @@ BlobHeader read_blob_header(std::istream& blob) {
                     "[MP] compiled blob declares ", header.world_size,
                     " ranks, which is outside the supported range [2, ", mp_blob::max_world_size, "]");
 
-    header.strategy = static_cast<TPStrategy>(mp_blob::read_trivial<uint32_t>(blob));
-    OPENVINO_ASSERT(header.strategy == TPStrategy::COLUMN_ROW,
-                    "[MP] compiled blob declares an unknown partitioning strategy ",
-                    static_cast<uint32_t>(header.strategy));
+    const auto parallelism = mp_blob::read_trivial<uint32_t>(blob);
+    OPENVINO_ASSERT(parallelism == static_cast<uint32_t>(Parallelism::TENSOR),
+                    "[MP] compiled blob declares parallelism ", parallelism,
+                    "; this runtime reads TENSOR blobs only");
+    header.parallelism = Parallelism::TENSOR;
 
     const auto num_sharded_states = mp_blob::read_trivial<uint32_t>(blob);
     OPENVINO_ASSERT(num_sharded_states <= mp_blob::max_sharded_states,
@@ -375,18 +393,29 @@ void Plugin::check_collective_support(const std::vector<std::string>& device_nam
     OV_ITT_SCOPED_TASK_BASE(itt::domains::mp_plugin, "MP::check_collective_support");
     const auto type = MPConfig::device_type(device_names);
     const auto internal = get_core()->get_property(type, ov::internal::supported_properties);
-    OPENVINO_ASSERT(ov::util::contains(internal, ov::mp::internal::communication_support.name()),
+    OPENVINO_ASSERT(ov::util::contains(internal, ov::mp::internal::communication_support.name()) &&
+                        ov::util::contains(internal, ov::mp::internal::communication_backends.name()),
                     "[MP] the ", type, " plugin does not support model-parallel collectives");
 
     // The device plugin decides what it can serve, distinct devices included.
+    const ov::AnyMap group{{ov::mp::internal::device_group.name(), device_names}};
+    auto query = group;
+    query[ov::mp::internal::communication_backend.name()] = config.get_communication_backend();
     const auto reason =
-        get_core()
-            ->get_property(type,
-                           ov::mp::internal::communication_support.name(),
-                           {{ov::mp::internal::device_group.name(), device_names},
-                            {ov::mp::internal::communication_backend.name(), config.get_communication_backend()}})
-            .as<std::string>();
-    OPENVINO_ASSERT(reason.empty(), "[MP] ", reason);
+        get_core()->get_property(type, ov::mp::internal::communication_support.name(), query).as<std::string>();
+    if (reason.empty())
+        return;
+
+    // What would serve these devices instead, so the caller does not have to guess.
+    const auto backends = get_core()
+                              ->get_property(type, ov::mp::internal::communication_backends.name(), group)
+                              .as<std::vector<std::string>>();
+    OPENVINO_THROW("[MP] ",
+                   reason,
+                   "; communication backends available for ",
+                   ov::util::join(device_names, ","),
+                   ": ",
+                   backends.empty() ? std::string("none") : ov::util::join(backends, ","));
 }
 
 void Plugin::check_rank_memory(const ov::Model& analyzed,
@@ -471,6 +500,7 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
     build_call_config(properties, cfg, config);
 
     auto device_names = cfg.resolve_device_names();
+    check_parallelism(cfg);
     reject_linear_attention(*model);
     const bool shard_only = cfg.shard_only();
     if (!shard_only) {
@@ -580,7 +610,7 @@ std::vector<ov::PropertyName> Plugin::rank_caching_properties(const ov::AnyMap& 
 }
 
 ov::Any Plugin::aggregate_rank_property(const std::string& name, const ov::AnyMap& arguments) const {
-    // Set on TP, the value reaches every rank in place of the device plugin's own.
+    // Set on MP, the value reaches every rank in place of the device plugin's own.
     if (const auto it = m_device_config.find(name); it != m_device_config.end()) {
         return it->second;
     }
@@ -623,7 +653,7 @@ ov::Any Plugin::get_property(const std::string& name, const ov::AnyMap& argument
     } else if (name == ov::internal::caching_properties.name()) {
         auto properties = rank_caching_properties(arguments);
         properties.emplace_back(ov::device::priorities.name(), ov::PropertyMutability::RW);
-        properties.emplace_back(ov::mp::tp_strategy.name(), ov::PropertyMutability::RW);
+        properties.emplace_back(ov::mp::parallelism.name(), ov::PropertyMutability::RW);
         // Changes the rank models and the collectives baked into the blob.
         properties.emplace_back(ov::mp::tp::disable_lm_head_sharding.name(), ov::PropertyMutability::RW);
         // Properties for single rank devices change their blobs as well.
@@ -649,7 +679,7 @@ ov::Any Plugin::get_property(const std::string& name, const ov::AnyMap& argument
     }
 
     // Everything the device plugin folds into its cache hash has to be answerable
-    // here too, otherwise Core cannot build a compile config for TP.
+    // here too, otherwise Core cannot build a compile config for MP.
     if (ov::util::contains(rank_caching_properties(arguments), name)) {
         return aggregate_rank_property(name, arguments);
     }
@@ -675,7 +705,7 @@ ov::SupportedOpsMap Plugin::query_model(const std::shared_ptr<const ov::Model>& 
     const auto device_names = cfg.resolve_device_names();
 
     // Every rank compiles the same op set, so whatever the device plugin supports
-    // on one rank is what TP supports as a whole. The collectives inserted
+    // on one rank is what MP supports as a whole. The collectives inserted
     // later are invisible at query time -- they do not exist in the user model.
     auto supported = get_core()->query_model(model, device_names.front(), config);
     for (auto& entry : supported) {
@@ -690,7 +720,7 @@ std::shared_ptr<ov::ICompiledModel> Plugin::import_blob(std::istream& blob, cons
     ov::AnyMap config;
     build_call_config(properties, cfg, config);
 
-    // The TP container is what we are reading right now. Forwarding it would
+    // The MP blob is what we are reading right now. Forwarding it would
     // make the device plugin try to import the outer blob instead of its own.
     config.erase(ov::hint::compiled_blob.name());
 
@@ -705,6 +735,14 @@ std::shared_ptr<ov::ICompiledModel> Plugin::import_blob(std::istream& blob, cons
                     "[MP] compiled blob was produced for ",
                     ov::Any(header.device_names).as<std::string>(), " but ",
                     ov::Any(requested_devices).as<std::string>(), " was requested");
+    OPENVINO_ASSERT(!cfg.parallelism_chosen() || cfg.get_parallelism() == header.parallelism,
+                    "[MP] compiled blob was produced for ",
+                    ov::mp::parallelism.name(),
+                    " ",
+                    header.parallelism,
+                    " but ",
+                    cfg.get_parallelism(),
+                    " was requested");
     check_collective_support(header.device_names, cfg);
     auto device_keys = device_uuids(header.device_names);
 

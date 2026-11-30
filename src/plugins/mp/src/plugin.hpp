@@ -51,7 +51,7 @@ public:
                                                      const ov::AnyMap& properties) const override;
 
 private:
-    /// One remote context per rank, created by the device plugin with the TP
+    /// One remote context per rank, created by the device plugin with the MP
     /// parameters of the collective contract: the device group and this rank's
     /// endpoint of an in-process exchange. The device plugin builds the
     /// communicator; every rank model compiled or imported with its context is
@@ -76,7 +76,7 @@ private:
 
     /// Builds the configuration of one call: what the plugin was configured
     /// with, overridden by what the call passed, finalized so the environment
-    /// gets its say. Everything that is not supported by TP lands
+    /// gets its say. Everything that is not supported by MP lands
     /// in `forwarded`, ready for the rank compilations.
     void build_call_config(const ov::AnyMap& properties, MPConfig& config, ov::AnyMap& forwarded) const;
 

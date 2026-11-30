@@ -177,7 +177,7 @@ inline std::ostream& operator<<(std::ostream& os, const CollectiveGroup& group) 
  * of all ranks -- same magic, same resolved backend, a known and equal version -- before parsing the body.
  */
 struct PayloadHeader {
-    uint32_t magic = 0x5054564F;  // "OVTP"
+    uint32_t magic = 0x504D564F;  // "OVMP"
     char backend[32] = {};        // resolved backend name, NUL-padded (at most 31 characters)
     uint32_t version = 0;         // version of the backend-specific body
 };

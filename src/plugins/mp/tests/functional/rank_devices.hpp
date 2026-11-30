@@ -1,7 +1,7 @@
 // Copyright (C) 2018-2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
-// The devices the TP functional tests put their ranks on. The tests check the TP
+// The devices the MP functional tests put their ranks on. The tests check the MP
 // plugin; the rank devices only run the rank models, so their type is a parameter:
 // OV_MP_TEST_DEVICE, GPU by default.
 
@@ -9,9 +9,11 @@
 
 #include <cstdlib>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "openvino/runtime/core.hpp"
+#include "openvino/runtime/mp/properties.hpp"
 
 namespace ov::mp::tp::tests {
 
@@ -56,6 +58,11 @@ inline std::string mp_device(size_t world_size) {
     for (size_t rank = 0; rank < world_size; ++rank)
         name += (rank == 0 ? "" : ",") + rank_device(rank);
     return name;
+}
+
+/// The parallelism every MP compile_model has to state.
+inline std::pair<std::string, ov::Any> tensor_parallel() {
+    return ov::mp::parallelism(ov::mp::Parallelism::TENSOR);
 }
 
 }  // namespace ov::mp::tp::tests

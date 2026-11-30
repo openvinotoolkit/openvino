@@ -100,7 +100,7 @@ TEST(MPCollectiveContractTest, RejectsInvalidGroups) {
 
 TEST(MPCollectiveContractTest, PayloadHeaderLayout) {
     ov::mp::PayloadHeader header;
-    EXPECT_EQ(header.magic, 0x5054564Fu);
+    EXPECT_EQ(header.magic, 0x504D564Fu);
     EXPECT_EQ(header.backend[0], '\0');
     EXPECT_EQ(header.version, 0u);
 }

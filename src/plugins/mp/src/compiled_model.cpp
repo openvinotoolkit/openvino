@@ -101,7 +101,7 @@ void CompiledModel::export_model(std::ostream& stream) const {
     stream.write(mp_blob::magic, sizeof(mp_blob::magic));
     mp_blob::write_trivial<uint32_t>(stream, mp_blob::version);
     mp_blob::write_trivial<uint32_t>(stream, static_cast<uint32_t>(m_rank_compiled.size()));
-    mp_blob::write_trivial<uint32_t>(stream, static_cast<uint32_t>(m_config.get_tp_strategy()));
+    mp_blob::write_trivial<uint32_t>(stream, static_cast<uint32_t>(m_config.get_parallelism()));
     mp_blob::write_trivial<uint32_t>(stream, static_cast<uint32_t>(m_sharded_state_ids.size()));
     mp_blob::write_trivial<uint32_t>(stream, m_state_replicas);
 
@@ -152,7 +152,7 @@ void CompiledModel::set_property(const ov::AnyMap&) {
 
 void CompiledModel::release_memory() {
     // Whatever caches the rank models hold live in their own plugins;
-    // TP wrapper owns nothing releasable of its own.
+    // the MP wrapper owns nothing releasable of its own.
     for (const auto& rank : m_rank_compiled) {
         rank->release_memory();
     }

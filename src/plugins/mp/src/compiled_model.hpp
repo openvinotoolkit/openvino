@@ -91,7 +91,7 @@ public:
 
     /// One MP request at a time on the devices of this model, across every
     /// MP compiled model of the process whose devices overlap: the rank
-    /// rendezvous and the device queues of the collectives serve one TP
+    /// rendezvous and the device queues of the collectives serve one MP
     /// request at a time. Rank execution inside that request remains parallel.
     std::vector<std::unique_lock<std::mutex>> lock_inference() const {
         return m_device_locks.lock();

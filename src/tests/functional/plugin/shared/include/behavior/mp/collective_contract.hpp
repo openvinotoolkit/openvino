@@ -50,7 +50,7 @@ protected:
 
     uint32_t ranks() const;
     Group make_group(int64_t timeout_ms = default_timeout_ms) const;
-    /// The TP parameters of rank `rank` of the group.
+    /// The MP parameters of rank `rank` of the group.
     ov::AnyMap rank_params(const Group& group,
                            uint32_t rank,
                            const std::string& backend = "AUTO",

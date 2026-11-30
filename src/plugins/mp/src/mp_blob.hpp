@@ -25,10 +25,10 @@ namespace mp {
 /// one device-plugin blob per rank and only loads back onto a matching device
 /// topology. The user always feeds a full, unsharded IR to `compile_model`.
 ///
-///     char[8]   magic = "OVTPBLOB"
+///     char[8]   magic = "OVMPBLOB"
 ///     uint32    version
 ///     uint32    world_size
-///     uint32    strategy
+///     uint32    parallelism         (ov::mp::Parallelism)
 ///     uint32    num_sharded_states
 ///     uint32    state_replicas      (consecutive ranks holding the same slice of the sharded states)
 ///     [world_size]         device name       : string
@@ -46,12 +46,12 @@ namespace mp {
 /// used to size an allocation or to move the stream.
 namespace mp_blob {
 
-inline constexpr char magic[8] = {'O', 'V', 'T', 'P', 'B', 'L', 'O', 'B'};
+inline constexpr char magic[8] = {'O', 'V', 'M', 'P', 'B', 'L', 'O', 'B'};
 
 /// Bump on any layout or semantic change. The version is the only field a
 /// reader can act on before it has parsed anything else, so an older blob
 /// must never be handed to a newer runtime.
-inline constexpr uint32_t version = 3;
+inline constexpr uint32_t version = 4;
 
 /// Device names are short identifiers such as "GPU.0"; anything longer means
 /// the stream is not what we think it is.

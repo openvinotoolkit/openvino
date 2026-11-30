@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "common_test_utils/ov_tensor_utils.hpp"
+#include "common_test_utils/test_assertions.hpp"
 #include "openvino/core/graph_util.hpp"
 #include "openvino/runtime/core.hpp"
 #include "rank_devices.hpp"
@@ -54,7 +55,7 @@ protected:
         if (m_cache_dir.empty()) {
             const auto* info = ::testing::UnitTest::GetInstance()->current_test_info();
             m_cache_dir =
-                (std::filesystem::temp_directory_path() / ("ov_tp_cache_" + std::string(info->name()))).string();
+                (std::filesystem::temp_directory_path() / ("ov_mp_cache_" + std::string(info->name()))).string();
             std::error_code ec;
             std::filesystem::remove_all(m_cache_dir, ec);
         }
@@ -62,7 +63,7 @@ protected:
     }
 
     static ov::AnyMap tp_config() {
-        return {ov::hint::inference_precision(ov::element::f32)};
+        return {tensor_parallel(), ov::hint::inference_precision(ov::element::f32)};
     }
 
     static ov::Tensor infer_to_host(ov::CompiledModel& compiled, const ov::Tensor& input) {
@@ -230,10 +231,10 @@ TEST_F(MPSerializationTest, DifferentWorldSizeGetsItsOwnCacheEntry) {
 
     core.set_property(ov::cache_dir(cache_dir()));
 
-    auto two_ranks = core.compile_model(model, mp_device(2));
+    auto two_ranks = core.compile_model(model, mp_device(2), tensor_parallel());
     EXPECT_FALSE(two_ranks.get_property(ov::loaded_from_cache));
 
-    auto three_ranks = core.compile_model(model, mp_device(3));
+    auto three_ranks = core.compile_model(model, mp_device(3), tensor_parallel());
     EXPECT_FALSE(three_ranks.get_property(ov::loaded_from_cache));
 
     core.set_property(ov::cache_dir(""));
@@ -254,13 +255,25 @@ TEST_F(MPSerializationTest, ImportRejectsMismatchedTopology) {
     EXPECT_THROW(core.import_model(blob, mp_device(3)), ov::Exception);
 }
 
+// The blob fixes the parallelism; an import may restate it but not ask for another one.
+TEST_F(MPSerializationTest, ImportRejectsADifferentParallelism) {
+    std::stringstream blob;
+    core.compile_model(make_transformer_block(BlockConfig{}), mp_device(world_size), tp_config()).export_model(blob);
+
+    OV_EXPECT_THROW(core.import_model(blob,
+                                      mp_device(world_size),
+                                      ov::mp::parallelism(ov::mp::Parallelism::PIPELINE)),
+                    ov::Exception,
+                    ::testing::HasSubstr("compiled blob was produced for MP_PARALLELISM TENSOR but PIPELINE was requested"));
+}
+
 TEST_F(MPSerializationTest, ImportRejectsForeignBlob) {
     std::stringstream blob;
     blob << "this is not an MP blob, not even close";
     EXPECT_THROW(core.import_model(blob, mp_device(world_size), tp_config()), ov::Exception);
 }
 
-// A blob that ends inside the TP header must be refused before any of it is
+// A blob that ends inside the MP header must be refused before any of it is
 // acted on -- the world size and the per-rank lengths read from it drive both
 // an allocation and a seek.
 TEST_F(MPSerializationTest, ImportRejectsTruncatedHeader) {
@@ -287,6 +300,7 @@ TEST_F(MPSerializationTest, CacheKeyCoversRankDeviceProperties) {
         auto compiled =
             core.compile_model(model,
                                mp_device(world_size),
+                               tensor_parallel(),
                                ov::device::properties(rank_device_type(), ov::hint::inference_precision(precision)));
         EXPECT_FALSE(compiled.get_property(ov::loaded_from_cache)) << precision;
         EXPECT_EQ(compiled.get_property(ov::hint::inference_precision), precision);
@@ -295,12 +309,12 @@ TEST_F(MPSerializationTest, CacheKeyCoversRankDeviceProperties) {
 }
 
 // The same for a property set on the MP plugin, which forwards it to the ranks.
-TEST_F(MPSerializationTest, CacheKeyCoversPropertiesSetOnTP) {
+TEST_F(MPSerializationTest, CacheKeyCoversPropertiesSetOnMP) {
     auto model = make_transformer_block(BlockConfig{});
     core.set_property(ov::cache_dir(cache_dir()));
     for (const auto precision : {ov::element::f32, ov::element::f16}) {
         core.set_property("MP", ov::hint::inference_precision(precision));
-        auto compiled = core.compile_model(model, mp_device(world_size));
+        auto compiled = core.compile_model(model, mp_device(world_size), tensor_parallel());
         EXPECT_FALSE(compiled.get_property(ov::loaded_from_cache)) << precision;
         EXPECT_EQ(compiled.get_property(ov::hint::inference_precision), precision);
     }

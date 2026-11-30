@@ -1081,7 +1081,7 @@ ov::Any Plugin::get_metric(const std::string& name, const ov::AnyMap& options) c
         return decltype(ov::range_for_streams)::value_type {range};
     }
     if (name == ov::intel_gpu::memory_statistics) {
-        // Device-wide: every context on the device, TP and user contexts included.
+        // Device-wide: every context on the device, MP and user contexts included.
         return decltype(ov::intel_gpu::memory_statistics)::value_type{
             cldnn::engine::get_device_memory_statistics(device_info)};
     }

@@ -13,7 +13,7 @@
 namespace ov {
 namespace mp {
 
-/// The context of an MP compiled model. A TP model has no single device, so it
+/// The context of an MP compiled model. An MP model has no single device, so it
 /// gives out host memory only: allocated through rank 0's context, which every
 /// rank device can read.
 class RemoteContext : public ov::IRemoteContext {

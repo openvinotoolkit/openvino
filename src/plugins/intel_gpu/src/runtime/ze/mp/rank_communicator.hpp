@@ -73,7 +73,7 @@ struct CollectiveUse {
 /// One channel (one stream of one model) at a time.
 class RankCommunicator {
 public:
-    /// \param backend  The resolved collective backend (resolve_backend()),
+    /// \param backend  The resolved communication backend (resolve_backend()),
     ///        published in the payload header; every rank must have the same.
     /// \param communication_buffer_size  Bytes of this rank's staging, fixed for the
     ///        context's lifetime; larger messages are chunked. Zero lets the
