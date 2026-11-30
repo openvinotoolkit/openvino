@@ -165,17 +165,38 @@ jobs:
       build-extra-args: '-k'
       show-sccache-stats: false
 
+  Prepare-gpu-COMBINED:
+    name: Prepare-gpu-COMBINED
+    needs: [Docker, Smart_CI]
+    if: fromJSON(needs.smart_ci.outputs.affected_components).GPU.build && !needs.smart_ci.outputs.skip_workflow
+    uses: ./.github/workflows/job_clang_tidy.yml
+    with:
+      runner: aks-linux-16-cores-32gb
+      cmake-build-parallel-level: '15'
+      image: ${{ fromJSON(needs.docker.outputs.images).ov_build.ubuntu_24_04_x64 }}
+      cmake-generator: 'Ninja Multi-Config'
+      sccache-prefix: ubuntu24_x86_64_Release_itt_faster_build_clang_tidy_gpu_COMBINED
+      build-target: openvino_intel_gpu_plugin_ocl openvino_intel_gpu_plugin
+      compile-commands-artifact: compile_commands_clang_tidy_gpu_x86_64_COMBINED_prepare
+      prepare-only: true
+      prepared-build-artifact: clang_tidy_gpu_COMBINED_prepared
+      initial-cmake-extra-args: -DGPU_RT_TYPE=ZE -DENABLE_ONEDNN_FOR_GPU=OFF
+      initial-build-target: openvino_intel_gpu_plugin
+      initial-prepared-build-artifact: clang_tidy_gpu_ZE_no_oneDNN_prepared
+      cmake-extra-args: -DENABLE_INTEL_GPU=ON -DGPU_RT_TYPE=COMBINED -DENABLE_ONEDNN_FOR_GPU=ON
+      build-extra-args: '--quiet -k 0'
+
   Build-gpu:
     name: Build-gpu-${{ matrix.name }}
-    needs: [Docker, Smart_CI]
-    if: fromJSON(needs.smart_ci.outputs.affected_components).GPU && !needs.smart_ci.outputs.skip_workflow
+    needs: [Docker, Smart_CI, Prepare-gpu-COMBINED]
+    if: fromJSON(needs.smart_ci.outputs.affected_components).GPU.build && !needs.smart_ci.outputs.skip_workflow
     strategy:
       fail-fast: false
       matrix:
         include:
-          - {name: COMBINED-OCL, mode: COMBINED, target: openvino_intel_gpu_plugin_ocl}
-          - {name: COMBINED-ZE, mode: COMBINED, target: openvino_intel_gpu_plugin}
-          - {name: ZE-no-oneDNN, mode: ZE-no-oneDNN, target: openvino_intel_gpu_plugin}
+          - {name: COMBINED-OCL, mode: COMBINED, target: openvino_intel_gpu_plugin_ocl, artifact: clang_tidy_gpu_COMBINED_prepared}
+          - {name: COMBINED-ZE, mode: COMBINED, target: openvino_intel_gpu_plugin, artifact: clang_tidy_gpu_COMBINED_prepared}
+          - {name: ZE-no-oneDNN, mode: ZE-no-oneDNN, target: openvino_intel_gpu_plugin, artifact: clang_tidy_gpu_ZE_no_oneDNN_prepared}
     uses: ./.github/workflows/job_clang_tidy.yml
     with:
       runner: aks-linux-16-cores-32gb
@@ -185,6 +206,10 @@ jobs:
       sccache-prefix: ubuntu24_x86_64_Release_itt_faster_build_clang_tidy_gpu_${{ matrix.mode }}
       build-target: ${{ matrix.target }}
       compile-commands-artifact: compile_commands_clang_tidy_gpu_x86_64_${{ matrix.name }}
+      prepared-build-artifact: ${{ matrix.artifact }}
+      clang-tidy-binary: /usr/bin/clang-tidy-18
+      clang-tidy-runner: /usr/bin/run-clang-tidy-18
+      clang-tidy-use-target-options: true
       cmake-extra-args: >-
         -DENABLE_INTEL_GPU=ON
         -DGPU_RT_TYPE=${{ matrix.mode == 'ZE-no-oneDNN' && 'ZE' || matrix.mode }}
@@ -243,7 +268,7 @@ jobs:
 
   Overall_Status:
     name: ci/gha_overall_status_clang_tidy
-    needs: [Smart_CI, Build-x86_64, Build-aarch64, Build-riscv64, Build-gpu, Prepare-gpu-SYCL, Build-gpu-SYCL]
+    needs: [Smart_CI, Build-x86_64, Build-aarch64, Build-riscv64, Prepare-gpu-COMBINED, Build-gpu, Prepare-gpu-SYCL, Build-gpu-SYCL]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     steps:
