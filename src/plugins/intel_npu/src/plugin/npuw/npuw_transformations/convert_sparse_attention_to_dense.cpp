@@ -458,7 +458,8 @@ ov::OutputVector decompose_indexer(Builder& b,
     }
     const auto& query_shape = index_query.get_partial_shape();
     if (num_selection_heads == 1 && query_shape.rank().is_static() && query_shape[1].is_static()) {
-        // the index heads are added as strided slices: a ReduceSum over the middle axis is several times slower on the NPU
+        // the index heads are added as strided slices: a ReduceSum over the middle axis is several times slower on the
+        // NPU
         Out sum = b.slice(scores, b.i64v({0}), b.i64v({1}), 1);
         for (int64_t head = 1; head < query_shape[1].get_length(); ++head) {
             sum = b.add(sum, b.slice(scores, b.i64v({head}), b.i64v({head + 1}), 1));
@@ -466,9 +467,8 @@ ov::OutputVector decompose_indexer(Builder& b,
         scores = sum;  // [N, 1, L, B + 1]
     } else {
         const auto group_size = b.div(num_index_heads, b.i64(num_selection_heads));
-        scores = b.reshape(
-            scores,
-            b.vec({batch, b.i64(num_selection_heads), group_size, query_length, b.i64(num_blocks + 1)}));
+        scores = b.reshape(scores,
+                           b.vec({batch, b.i64(num_selection_heads), group_size, query_length, b.i64(num_blocks + 1)}));
         scores = b.reduce_sum(scores, b.i64(2));  // [N, Hs, L, B + 1]
     }
 
@@ -628,10 +628,13 @@ Out decompose_sparse_attention(Builder& b,
     sdpa->set_friendly_name(node->get_friendly_name() + "/npuw_dense_sdpa");
     sdpa->get_rt_info()["NPUW_QSA_DENSE_SDPA"] = true;
 
-    // a query without attended keys (a padding query) produces zeros; a valid causal query always sees itself
+    // A query without attended keys produces zeros. The indexer selects min(visible blocks, topk) >= 1 blocks for
+    // p + 1 >= r, and the causal tail of the query is not empty for 0 <= p < r - 1, so a valid causal query of the
+    // indexer always has keys. The explicit block_indices/block_count (block_count == 0) can leave the mask empty.
     if (single_selection) {
-        deferred_has_keys = causal ? b.unsq(b.unsq(b.ge(query_pos, zero), 1), -1)  // [N, 1, L, 1]
-                                   : b.make<op::v1::ReduceLogicalOr>(mask, b.i64(-1), true);
+        const bool has_keys_by_position = causal && selected != selected_blocks.end();
+        deferred_has_keys = has_keys_by_position ? b.unsq(b.unsq(b.ge(query_pos, zero), 1), -1)  // [N, 1, L, 1]
+                                                 : b.make<op::v1::ReduceLogicalOr>(mask, b.i64(-1), true);
         return sdpa->output(0);
     }
     const auto has_keys = b.make<op::v1::ReduceLogicalOr>(mask, b.i64(-1), true);
@@ -650,11 +653,24 @@ void zero_padding_rows(const std::shared_ptr<ov::Node>& attention, const Out& sd
         return users.size() == 1 ? users.begin()->get_node()->shared_from_this() : nullptr;
     };
 
+    // the head merge: [N, H, L, Ev] -> Transpose {0, 2, 1, 3} -> [N, L, H, Ev] -> Reshape -> [N, L, H * Ev]
+    const auto is_head_merge = [&](const std::shared_ptr<op::v1::Transpose>& transpose,
+                                   const std::shared_ptr<op::v1::Reshape>& reshape) {
+        const auto order = ov::as_type_ptr<op::v0::Constant>(transpose->input_value(1).get_node_shared_ptr());
+        if (!order || order->cast_vector<int64_t>() != std::vector<int64_t>{0, 2, 1, 3}) {
+            return false;
+        }
+        const auto& in = sdpa.get_partial_shape();
+        const auto& out = reshape->get_output_partial_shape(0);
+        return in.rank().is_static() && in.size() == 4 && out.rank().is_static() && out.size() == 3 &&
+               in[0].is_static() && in[2].is_static() && out[0] == in[0] && out[1] == in[2];
+    };
+
     Out tail = sdpa;
     Out cond = has_keys;  // [N, 1, L, 1]
     const auto transpose = ov::as_type_ptr<op::v1::Transpose>(single_user(sdpa));
     const auto reshape = transpose ? ov::as_type_ptr<op::v1::Reshape>(single_user(transpose->output(0))) : nullptr;
-    if (reshape) {
+    if (reshape && is_head_merge(transpose, reshape)) {
         tail = reshape->output(0);
         cond = b.make<op::v0::Squeeze>(b.make<op::v1::Transpose>(has_keys, b.i64v({0, 2, 1, 3})), b.i64v({3}));
     }
@@ -664,6 +680,9 @@ void zero_padding_rows(const std::shared_ptr<ov::Node>& attention, const Out& sd
     for (const auto& user : users) {
         user.replace_source_output(select);
     }
+    // replace() has already given the SDPA the name of the attention: the zeroing takes it, the SDPA keeps its suffix
+    select.get_node()->set_friendly_name(attention->get_friendly_name());
+    sdpa.get_node()->set_friendly_name(attention->get_friendly_name() + "/npuw_dense_sdpa");
     ov::copy_runtime_info(attention, b.nodes());
 }
 

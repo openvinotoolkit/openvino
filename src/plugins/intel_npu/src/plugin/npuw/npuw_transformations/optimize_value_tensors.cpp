@@ -463,7 +463,8 @@ public:
                 auto triu = register_new_node<v1::GreaterEqual>(horizontal_range, vertical_range);
                 atten_mask = register_new_node<v1::Select>(triu, mask, zero_f);
             }
-            // The dense QSA mask is a 0/-inf selection of a boolean mask, exact in f16: keeping it f32 doubles its traffic
+            // The dense QSA mask is a 0/-inf selection of a boolean mask, exact in f16: keeping it f32 doubles its
+            // traffic
             const bool exact_bool_mask = node->get_rt_info().count("NPUW_QSA_DENSE_SDPA") != 0 &&
                                          node->get_input_size() > 3 &&
                                          node->input_value(3).get_element_type() == element::boolean;
