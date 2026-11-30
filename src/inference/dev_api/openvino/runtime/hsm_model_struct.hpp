@@ -23,10 +23,11 @@
  * - The format of the bytes is owned by the producing device and may be text or binary, e.g. IR XML for
  *   Template and CPU, a device-specific binary for GPU or NPU. The device is also responsible for versioning
  *   that format and for how it references weights stored in other sections or files.
- * - A zero-size payload is valid and decodes to an empty buffer; whether it is acceptable is up to the device.
+ * - A zero-size payload carries no structure: the encoder rejects an empty structure and the decoder returns
+ *   `std::nullopt` for an empty section.
  *
  * @par Encoding and decoding
- * - The encoder writes the producer's buffer unchanged, at IWriter::finalize() time.
+ * - The encoder writes the producer's bytes unchanged, at IWriter::finalize() time.
  * - The decoder returns the payload bytes unchanged without interpreting them; they are untrusted input and
  *   must be validated by the device that parses them.
  */
@@ -53,9 +54,10 @@ inline namespace v1 {
  * writer variant that forwards to the SectionSink directly (TODO). */
 class ModelStructEncoder final : public ISectionEncoder {
 public:
-    /** @brief Returns the whole structure; a retried finalize() calls it again, so it must return the same bytes.
-     * Return AlignedBuffer() for an empty structure - AlignedBuffer(0) holds one byte. */
-    using Producer = std::function<std::shared_ptr<ov::AlignedBuffer>()>;
+    /** @brief Returns the whole, non-empty structure; a retried finalize() calls it again, so it must return the
+     * same bytes. The producer owns the bytes, which must stay valid until the encode() call that received the
+     * view returns. */
+    using Producer = std::function<ov::util::MemoryView()>;
 
     explicit ModelStructEncoder(Producer producer) : m_producer{std::move(producer)} {
         OPENVINO_ASSERT(m_producer, "HSM model struct encoder requires a producer");
@@ -63,8 +65,8 @@ public:
 
     void encode(const SectionSink& sink) const override {
         const auto structure = m_producer();
-        OPENVINO_ASSERT(structure, "HSM model struct producer returned no buffer");
-        sink({structure->get_ptr<std::byte>(), structure->size()});
+        OPENVINO_ASSERT(!structure.empty(), "HSM model struct producer returned an empty structure");
+        sink(structure);
     }
 
 private:
@@ -72,7 +74,8 @@ private:
 };
 
 /** @brief Returns the section as a buffer: a zero-copy view when it is addressable, valid as long as the
- * container passed to Reader::open() is alive, otherwise an owned copy; `std::nullopt` if it cannot be read. */
+ * container passed to Reader::open() is alive, otherwise an owned copy; `std::nullopt` if the section is empty or
+ * cannot be read. */
 OPENVINO_RUNTIME_API std::optional<std::shared_ptr<ov::AlignedBuffer>> decode_model_struct(const Section& section);
 
 }  // namespace v1
