@@ -4,6 +4,7 @@
 
 #include "matmul_weights_decompression.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <limits>
 
@@ -15,6 +16,16 @@ using namespace CPUTestUtils;
 
 namespace ov {
 namespace test {
+
+#if defined(OPENVINO_ARCH_ARM64) && defined(OV_CPU_WITH_KLEIDIAI)
+namespace {
+bool should_check_kleidiai(const MatmulWeightsDecompressionParams& params, const ov::AnyMap& configuration) {
+    const auto dyn_quant = configuration.find(ov::hint::dynamic_quantization_group_size.name());
+    return std::get<10>(params) && std::get<1>(params).is_integral() && dyn_quant != configuration.end() &&
+           dyn_quant->second.as<uint64_t>() == std::numeric_limits<uint64_t>::max();
+}
+}  // namespace
+#endif
 
 std::string MatmulWeightsDecompression::getTestCaseName(
     const testing::TestParamInfo<MatmulWeightsDecompressionParams>& obj) {
@@ -96,6 +107,11 @@ void MatmulWeightsDecompression::SetUp() {
                  fusing_params,
                  should_fuse] = GetParam();
     configuration.insert(additional_config.begin(), additional_config.end());
+#if defined(OPENVINO_ARCH_ARM64) && defined(OV_CPU_WITH_KLEIDIAI)
+    if (should_check_kleidiai(GetParam(), configuration)) {
+        configuration[ov::enable_profiling.name()] = true;
+    }
+#endif
     std::tie(postOpMgrPtr, fusedOps) = fusing_params;
     init_input_shapes({shape_params.data_shape});
 
@@ -164,14 +180,15 @@ void MatmulWeightsDecompression::check_results() {
 #endif
 
 #if defined(OPENVINO_ARCH_ARM64) && defined(OV_CPU_WITH_KLEIDIAI)
-    // Integer weights kept compressed under dynamic quantization (group size UINT64_MAX) must run
-    // on the KleidiAI executor; the other ARM FC executors would take the decompressed weights.
-    const auto dyn_quant_it = configuration.find(ov::hint::dynamic_quantization_group_size.name());
-    const bool kleidiai_dyn_quant = dyn_quant_it != configuration.end() &&
-                                    dyn_quant_it->second.as<uint64_t>() == std::numeric_limits<uint64_t>::max();
-    if (use_matmul_decompression_impl && kleidiai_dyn_quant && compressed_weights_precision.is_integral()) {
-        const auto implType = fc->get_rt_info().at(ov::exec_model_info::IMPL_TYPE).as<std::string>();
-        EXPECT_NE(implType.find("kleidiai"), std::string::npos) << "unexpected impl type: " << implType;
+    if (should_check_kleidiai(test_param, configuration)) {
+        const auto profiling = inferRequest.get_profiling_info();
+        const auto& fc_name = fc->get_friendly_name();
+        const auto fc_profile = std::find_if(profiling.begin(), profiling.end(), [&fc_name](const ov::ProfilingInfo& info) {
+            return info.node_name == fc_name;
+        });
+        ASSERT_NE(fc_profile, profiling.end()) << "missing profiling entry for " << fc_name;
+        EXPECT_NE(fc_profile->exec_type.find("kleidiai"), std::string::npos)
+            << "unexpected impl type: " << fc_profile->exec_type;
     }
 #endif
 
