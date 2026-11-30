@@ -40,6 +40,10 @@ protected:
     std::shared_ptr<ov::Model> fn_ptr;
 
     void SetUp() override {
+        if (!supports_ocl_remote_context()) {
+            GTEST_SKIP() << "OpenCL remote context requires OCL runtime or ZE with LEO support";
+        }
+
         fn_ptr = ov::test::utils::make_split_multi_conv_concat();
     }
 };
@@ -862,6 +866,9 @@ TEST(OVRemoteTensorTests, smoke_MixedTensorTypes) {
 #if defined(ANDROID)
     GTEST_SKIP();
 #endif
+    if (!supports_ocl_remote_context()) {
+        GTEST_SKIP() << "OpenCL remote context requires OCL runtime or ZE with LEO support";
+    }
     auto core = ov::Core();
     auto model = ov::test::behavior::getDefaultNGraphFunctionForTheDevice();
     std::map<size_t, ov::PartialShape> dynamic_shape = {{0, ov::PartialShape::dynamic(4)}};
@@ -2570,6 +2577,9 @@ TEST(OVRemoteContextGPU, smoke_CustomContextDeviceNames) {
 #if defined(ANDROID)
     GTEST_SKIP();
 #endif
+    if (!supports_ocl_remote_context()) {
+        GTEST_SKIP() << "OpenCL remote context requires OCL runtime or ZE with LEO support";
+    }
     auto core = ov::Core();
     std::vector<std::string> gpuDevices;
     std::vector<std::string> availableDevices = core.get_available_devices();
@@ -2679,6 +2689,9 @@ TEST(OVRemoteContextGPU, smoke_RemoteContextSingleDevice) {
 #if defined(ANDROID)
     GTEST_SKIP();
 #endif
+    if (!supports_ocl_remote_context()) {
+        GTEST_SKIP() << "OpenCL remote context requires OCL runtime or ZE with LEO support";
+    }
     auto core = ov::Core();
 
     auto default_ctx = core.get_default_context(ov::test::utils::DEVICE_GPU).as<ov::intel_gpu::ocl::ClContext>();
@@ -2914,6 +2927,9 @@ TEST(RemoteTensor, smoke_LockableHandling) {
 #if defined(ANDROID)
     GTEST_SKIP();
 #endif
+    if (!supports_ocl_remote_context()) {
+        GTEST_SKIP() << "OpenCL remote context requires OCL runtime or ZE with LEO support";
+    }
 
     auto core = ov::Core();
     auto remote_context = core.get_default_context(ov::test::utils::DEVICE_GPU);
@@ -3202,6 +3218,9 @@ TEST(RemoteTensor, smoke_CanSetRoiRemoteTensor) {
 #if defined(ANDROID)
     GTEST_SKIP();
 #endif
+    if (!supports_ocl_remote_context()) {
+        GTEST_SKIP() << "OpenCL remote context requires OCL runtime or ZE with LEO support";
+    }
     auto core = ov::Core();
     auto model = ov::test::behavior::getDefaultNGraphFunctionForTheDevice();
 
@@ -3363,6 +3382,9 @@ INSTANTIATE_TEST_SUITE_P(smoke_RemoteTensorDataType, OVRemoteTensorDataType_Test
                          OVRemoteTensorDataType_Test::getTestCaseName);
 
 TEST(GpuRemoteTensorFromCpu, smoke_allocAlignedCPUMemory) {
+    if (!supports_ocl_remote_context()) {
+        GTEST_SKIP() << "OpenCL remote context requires OCL runtime or ZE with LEO support";
+    }
     ov::Core core;
     std::string target_device = ov::test::utils::DEVICE_GPU;
     uint32_t cacheline_size = core.get_property(target_device, ov::intel_gpu::cacheline_size);
@@ -3404,6 +3426,9 @@ TEST(GpuRemoteTensorFromCpu, smoke_allocAlignedCPUMemory) {
 }
 
 TEST(GpuRemoteTensorFromCpu, smoke_reuseImportOfSameCPUMemory) {
+    if (!supports_ocl_remote_context()) {
+        GTEST_SKIP() << "OpenCL remote context requires OCL runtime or ZE with LEO support";
+    }
     ov::Core core;
     std::string target_device = ov::test::utils::DEVICE_GPU;
     uint32_t cacheline_size = core.get_property(target_device, ov::intel_gpu::cacheline_size);
@@ -3479,6 +3504,9 @@ protected:
 };
 
 TEST_F(GpuRemoteTensorFromRecycledMapping, smoke_remappedFileIsNotServedFromCache) {
+    if (!supports_ocl_remote_context()) {
+        GTEST_SKIP() << "OpenCL remote context requires OCL runtime or ZE with LEO support";
+    }
     ov::Core core;
     std::string target_device = ov::test::utils::DEVICE_GPU;
     const ov::Shape shape{buffer_size / sizeof(float)};
@@ -3543,6 +3571,9 @@ TEST_F(GpuRemoteTensorFromRecycledMapping, smoke_remappedFileIsNotServedFromCach
 }
 
 TEST_F(GpuRemoteTensorFromRecycledMapping, smoke_reimportsRecycledMappingAfterTensorRelease) {
+    if (!supports_ocl_remote_context()) {
+        GTEST_SKIP() << "OpenCL remote context requires OCL runtime or ZE with LEO support";
+    }
     ov::Core core;
     const ov::Shape shape{buffer_size / sizeof(float)};
     const size_t element_count = ov::shape_size(shape);
