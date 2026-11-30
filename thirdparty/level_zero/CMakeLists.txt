@@ -22,6 +22,7 @@ add_custom_command(OUTPUT "${ZE_HEADERS_STAMP_FILE}"
     DEPENDS ${LEVEL_ZERO_HEADERS}
     COMMAND "${CMAKE_COMMAND}" -E rm -rf "${ze_headers_binary_dir}/level_zero"
     COMMAND "${CMAKE_COMMAND}" -E copy_directory "${ze_headers_source}" "${ze_headers_binary_dir}/level_zero"
+    COMMAND "${CMAKE_COMMAND}" -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/compute_runtime" "${ze_headers_binary_dir}/level_zero"
     COMMAND "${CMAKE_COMMAND}" -E touch "${ZE_HEADERS_STAMP_FILE}"
     COMMENT "Copying Level Zero headers..."
 )
