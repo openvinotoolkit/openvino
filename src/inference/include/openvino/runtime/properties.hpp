@@ -1528,4 +1528,19 @@ inline constexpr Property<std::string, PropertyMutability::RO> runtime_requireme
  * @endcode
  */
 static constexpr Property<CompatibilityCheck, PropertyMutability::RO> compatibility_check{"COMPATIBILITY_CHECK"};
+
+/**
+ * @brief Read-only: a descriptor of the device present in this system, sufficient to compile for that device later
+ * with no driver or hardware present. The format is plugin-defined; pass it back unchanged through
+ * ov::compilation_device_descriptor.
+ * @ingroup ov_runtime_cpp_prop_api
+ */
+static constexpr Property<std::string, PropertyMutability::RO> current_device_descriptor{"CURRENT_DEVICE_DESCRIPTOR"};
+
+/**
+ * @brief Compile-time: the device to compile for, as a descriptor returned by ov::current_device_descriptor.
+ * A value the plugin does not recognise is an error.
+ * @ingroup ov_runtime_cpp_prop_api
+ */
+static constexpr Property<std::string, PropertyMutability::RW> compilation_device_descriptor{"COMPILATION_DEVICE_DESCRIPTOR"};
 }  // namespace ov

@@ -55,8 +55,11 @@ private:
 inline device_info make_offline_device_info(const std::string& descriptor) {
     OPENVINO_ASSERT(!descriptor.empty(),
                     "[GPU] Offline compilation requires a device descriptor. Query it on a machine with "
-                    "the target GPU via core.get_property(\"GPU.x\", \"GPU_DEVICE_DESCRIPTOR\") and pass "
-                    "it back through GPU_OFFLINE_COMPILE_DEVICE.");
+                    "the target GPU via core.get_property(\"GPU.x\", \"CURRENT_DEVICE_DESCRIPTOR\") and pass "
+                    "it back through COMPILATION_DEVICE_DESCRIPTOR.");
+    const auto rt = deserialize_runtime(descriptor);
+    OPENVINO_ASSERT(rt == get_runtime_cache_tag(), "[GPU] Device descriptor was exported by the '", rt,
+                    "' runtime, but this library is '", get_runtime_cache_tag(), "'");
     return deserialize_device_info(descriptor);
 }
 

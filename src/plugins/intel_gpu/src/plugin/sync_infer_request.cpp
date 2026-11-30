@@ -201,7 +201,7 @@ SyncInferRequest::~SyncInferRequest() {
 void SyncInferRequest::infer() {
     // Compile-only models have no network; the request is never run.
     OPENVINO_ASSERT(!m_graph->is_compile_only(),
-                    "[GPU] This model was compiled with GPU_OFFLINE_COMPILE (compile-only); it can be "
+                    "[GPU] This model was compiled with COMPILATION_DEVICE_DESCRIPTOR (compile-only); it can be "
                     "exported but not executed. Import the exported blob on the target GPU to infer.");
     // String can be constructed once in the constructor
     OV_ITT_SCOPED_TASK_BASE(itt::domains::intel_gpu_inference, m_itt_infer_request_str.c_str());
