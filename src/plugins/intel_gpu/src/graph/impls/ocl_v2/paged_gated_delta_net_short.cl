@@ -257,8 +257,9 @@ KERNEL(paged_gated_delta_net_short)
             }
 #if ROUND_STATE
             // Calls of up to 4 tokens match chained single-token calls bitwise;
-            // round the state to its storage type between tokens.
-            if (token + 1 < token_end) {
+            // round the state to its storage type between tokens. Longer calls
+            // (prefill) are not rounded: it would cost ~3x there.
+            if (token_end - token_begin <= 4 && token + 1 < token_end) {
                 for (int vi = 0; vi < V_BLOCK_SIZE; ++vi)
                     for (int kc = 0; kc < K_VEC_COUNT; ++kc)
 #    if K_VEC_SIZE == 1

@@ -145,7 +145,7 @@ struct paged_gated_delta_net_gpu_test : public ::testing::TestWithParam<paged_ga
                         output[(token * v_heads + h) * v_head_size + v_idx] = static_cast<T>(out_v);
                     }
 
-                    if (round_state)
+                    if (round_state && token_end - token_begin <= 4 && token + 1 < token_end)
                         for (auto& value : state)
                             value = static_cast<float>(static_cast<T>(value));
 
