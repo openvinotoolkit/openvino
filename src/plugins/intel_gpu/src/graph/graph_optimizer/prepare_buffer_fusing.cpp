@@ -31,20 +31,20 @@
 #ifdef ENABLE_MLIR_FOR_GPU
 #include "mlir_primitive_inst.h"
 #endif
+#include <algorithm>
+#include <list>
+#include <utility>
+#include <vector>
+
 #include "mvn_inst.h"
 #include "paged_qsa_indexer_inst.h"
-#include "qsa_indexer_inst.h"
-#include "sparse_pa_inst.h"
-#include "sparse_sdpa_inst.h"
-#include "scaled_dot_product_attention_inst.h"
-
 #include "pass_manager.h"
 #include "program_helpers.h"
-
-#include <algorithm>
-#include <utility>
-#include <list>
-#include <vector>
+#include "qsa_indexer_inst.h"
+#include "rms_inst.h"
+#include "scaled_dot_product_attention_inst.h"
+#include "sparse_pa_inst.h"
+#include "sparse_sdpa_inst.h"
 
 using namespace cldnn;
 
@@ -470,7 +470,8 @@ static bool has_fused_dynamic_quantize(const program_node& node) {
 // gemm is here for the same reason (ocl gemm_tiled_opt), reached when a non-f16 precision
 // decomposes sdpa. Unconditional: preferred impl type is not the impl that gets built.
 static bool requires_contiguous_input(const program_node& node) {
-    return node.is_type<scaled_dot_product_attention>() || node.is_type<gemm>() || (node.is_type<mvn>() && has_fused_dynamic_quantize(node));
+    return node.is_type<scaled_dot_product_attention>() || node.is_type<gemm>() ||
+           ((node.is_type<rms>() || node.is_type<mvn>()) && has_fused_dynamic_quantize(node));
 }
 
 bool crop_in_place_optimization::can_crop_be_optimized_along_feature(const layout& crop_layout,
@@ -639,8 +640,8 @@ bool crop_in_place_optimization::match(const program_node& node,
             return false;
         }
 #endif
-        // Fused MVN + DynamicQuantize kernel assumes unpadded contiguous rows.
-        if (user->is_type<mvn>() && has_fused_dynamic_quantize(*user)) {
+        // Fused MVN/RMS + DynamicQuantize kernels assume unpadded contiguous rows.
+        if ((user->is_type<rms>() || user->is_type<mvn>()) && has_fused_dynamic_quantize(*user)) {
             return false;
         }
         // MVN canonicalizes the input shape and reads with contiguous pitches; a strided

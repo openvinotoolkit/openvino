@@ -12,6 +12,7 @@
 #include "pass_manager.h"
 #include "pooling_inst.h"
 #include "program_node.h"
+#include "rms_inst.h"
 #include "sliding_window_utils.hpp"
 
 using namespace cldnn;
@@ -151,7 +152,7 @@ void prepare_padding::run(program& p) {
                     }
                 }
 
-                const bool input_disallows_output_padding = input.is_type<mvn>() && has_fused_dynamic_quantize(input);
+                const bool input_disallows_output_padding = (input.is_type<rms>() || input.is_type<mvn>()) && has_fused_dynamic_quantize(input);
                 if ((input.get_preferred_impl_type() == impl_types::onednn || is_usr_onednn || input_disallows_output_padding) &&
                     node.get_preferred_impl_type() == impl_types::ocl && static_cast<bool>(needed_padding)) {
                     const auto dep_with_port = node.get_dependency_with_port(0);
@@ -332,8 +333,13 @@ void prepare_padding::run(program& p) {
         // because Conv need input_node data with padding but MVN opt with default format and col2im do not support padding.
         const auto dep_with_port = node.get_dependency_with_port(0);
         const auto conv_in_layout = node.get_input_layout(0);
+        const bool rms_has_fused_dq =
+            conv_input_node.is_type<rms>() &&
+            std::any_of(conv_input_node.get_fused_primitives().begin(), conv_input_node.get_fused_primitives().end(), [](const fused_primitive_desc& f_desc) {
+                return f_desc.is_type<dynamic_quantize>();
+            });
         if (node.get_preferred_impl_type() == impl_types::ocl && format::is_default_format(conv_in_layout.format)) {
-            if (conv_input_node.is_type<mvn>() || conv_input_node.is_type<col2im>()) {
+            if (conv_input_node.is_type<mvn>() || conv_input_node.is_type<col2im>() || (rms_has_fused_dq && static_cast<bool>(needed_padding))) {
                 auto new_reorder = std::make_shared<reorder>(node.id() + "_padding_reorder_for_" + conv_input_node.id(),
                                                              input_info(conv_input_node.id(), dep_with_port.second),
                                                              conv_in_layout);
