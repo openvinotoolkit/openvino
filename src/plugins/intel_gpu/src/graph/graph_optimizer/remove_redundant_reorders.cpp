@@ -293,9 +293,12 @@ void remove_redundant_reorders::run(program& p) {
 
         auto& r_node = node->as<reorder>();
         auto& dep_node = r_node.get_dependency(0);
+        // UIA-3a-i (MO-a): the guard is per port of the producer. A multi-output producer whose port is read by exactly this reorder qualifies even though
+        // its other ports have readers; extract() then records the port in the endpoint table instead of renaming the producer.
+        const size_t dep_port = static_cast<size_t>(std::max<int32_t>(r_node.get_dependency_with_port(0).second, 0));
 
-        bool no_output_optimization = remove_output_reorders ? r_node.is_output() && (dep_node.is_output() || dep_node.is_type<input_layout>() ||
-                                                                                      dep_node.can_be_optimized() || dep_node.get_users().size() != 1)
+        bool no_output_optimization = remove_output_reorders ? r_node.is_output() && (dep_node.is_output_port(dep_port) || dep_node.is_type<input_layout>() ||
+                                                                                      dep_node.can_be_optimized() || dep_node.get_port_users_count(dep_port) != 1)
                                                              : r_node.is_output();
 
         // Do not opt out result reorder of Loop body network
@@ -329,7 +332,7 @@ void remove_redundant_reorders::run(program& p) {
         auto o_layout = r_node.get_output_layout();
         const auto& i_layout = r_node.get_input_layout(0);
 
-        auto is_r_node_rank_changed = r_node.get_output_layout().get_rank() != dep_node.get_output_layout().get_rank();
+        auto is_r_node_rank_changed = r_node.get_output_layout().get_rank() != dep_node.get_output_layout(false, dep_port).get_rank();
         if (is_r_node_rank_changed && ((!update_implementations && dep_node.is_type<crop>()) || (dep_node.is_type<crop>() && dep_node.can_be_optimized()))) {
             continue;
         }

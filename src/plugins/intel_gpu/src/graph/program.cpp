@@ -1222,9 +1222,11 @@ void program::replace(program_node& old_node, program_node& new_node) {
     old_node.users.clear();
 
     bool old_was_output = false;
+    std::vector<bool> old_output_ports;
     // copy node's state
     if (old_node.is_output()) {
         old_was_output = true;
+        old_output_ports = old_node.get_output_ports_mask();
         old_node.set_output(false);
         outputs.erase(std::remove(outputs.begin(), outputs.end(), &old_node), outputs.end());
     }
@@ -1247,7 +1249,16 @@ void program::replace(program_node& old_node, program_node& new_node) {
 
     // mark new node as an output after renaming
     if (old_was_output) {
+        // UIA-3a-i: keep the per-port output mask of the replaced node (a node-level set_output(true) would silently move the output to port 0).
         new_node.set_output(true);
+        for (size_t port = 0; port < old_output_ports.size(); ++port) {
+            if (old_output_ports[port]) {
+                new_node.set_output_port(port, true);
+            }
+        }
+        if (!old_output_ports.empty() && !old_output_ports[0]) {
+            new_node.set_output_port(0, false);
+        }
         outputs.push_back(&new_node);
     }
 }
@@ -1270,22 +1281,71 @@ bool program::remove_if_dangling(program_node& node) {
     return true;
 }
 
+void program::retarget_output_endpoints(const primitive_id& from_target_id, program_node& to, int32_t port) {
+    bool found = false;
+    for (auto& ep : _output_endpoints) {
+        if (ep.target_id == from_target_id) {
+            ep.target_id = to.id();
+            ep.target_port = static_cast<uint16_t>(port);
+            found = true;
+        }
+    }
+    if (!found) {
+        // the extracted node was an implicit endpoint (no table entry): its name stays the external name
+        _output_endpoints.push_back({from_target_id, to.id(), static_cast<uint16_t>(port)});
+    }
+}
+
+std::vector<output_endpoint> program::get_effective_output_endpoints() const {
+    std::vector<output_endpoint> res;
+    std::set<std::pair<primitive_id, uint16_t>> covered;
+    for (const auto& ep : _output_endpoints) {
+        auto it = nodes_map.find(ep.target_id);
+        if (it == nodes_map.end() || !it->second->is_output_port(ep.target_port)) {
+            continue;
+        }
+        res.push_back(ep);
+        covered.emplace(ep.target_id, ep.target_port);
+    }
+    // outputs that no endpoint describes keep the legacy contract: external name == node id, data of port 0
+    for (const auto* o : outputs) {
+        if (covered.count({o->id(), static_cast<uint16_t>(0)}) == 0 && o->is_output_port(0) &&
+            std::none_of(res.begin(), res.end(), [&](const output_endpoint& e) { return e.endpoint_id == o->id(); })) {
+            res.push_back({o->id(), o->id(), 0});
+            covered.emplace(o->id(), 0);
+        }
+    }
+    return res;
+}
+
 bool program::extract(program_node& node) {
     if (node.get_dependencies().size() != 1)
         return false;
 
     if (node.is_output()) {
-        auto& prev = node.get_dependency(0);
+        const auto [prev_ptr, dep_port] = node.get_dependency_with_port(0);
+        auto& prev = *prev_ptr;
         auto node_id = node.id();
 
         node.set_output(false);
         outputs.erase(std::remove(outputs.begin(), outputs.end(), &node), outputs.end());
 
-        rename(node, "_cldnn_tmp_" + node_id);
-        rename(prev, node_id);
-
-        prev.set_output(true);
-        outputs.push_back(&prev);
+        // UIA-3a-i (MO-b / MO-g): the output flag may only move by renaming when the producer is a plain single-output node whose port 0 is read. Otherwise
+        // the producer keeps its name (renaming would hide the multi-output node behind one Result) and the output is recorded per port in the endpoint
+        // table, so the host receives the data of the port that was really connected to the Result.
+        const bool plain_rename = !prev.is_output() && prev.get_outputs_count() == 1 && dep_port == 0;
+        if (plain_rename) {
+            rename(node, "_cldnn_tmp_" + node_id);
+            rename(prev, node_id);
+            prev.set_output(true);
+            retarget_output_endpoints(node_id, prev, 0);
+        } else {
+            prev.set_output_port(static_cast<size_t>(dep_port), true);
+            retarget_output_endpoints(node_id, prev, dep_port);
+        }
+        if (std::find(outputs.begin(), outputs.end(), &prev) == outputs.end()) {
+            outputs.push_back(&prev);
+        }
     }
 
     auto input_with_port = node.get_dependency_with_port(0);
@@ -2068,6 +2128,14 @@ void program::save(cldnn::BinaryOutputBuffer& ob) const {
         ob << output->id();
     }
 
+    // UIA-3a-i (blob v5): the host-visible endpoint table.
+    ob << _output_endpoints.size();
+    for (const auto& ep : _output_endpoints) {
+        ob << ep.endpoint_id;
+        ob << ep.target_id;
+        ob << ep.target_port;
+    }
+
     ob << _is_body_program;
     ob << _can_be_optimized;
 
@@ -2321,6 +2389,16 @@ void program::load(cldnn::BinaryInputBuffer& ib,
         ib >> prim_id;
         auto& p_node = get_node(prim_id);
         outputs.emplace_back(&p_node);
+    }
+
+    ib >> num_nodes;
+    _output_endpoints.clear();
+    for (size_t i = 0; i < num_nodes; ++i) {
+        output_endpoint ep;
+        ib >> ep.endpoint_id;
+        ib >> ep.target_id;
+        ib >> ep.target_port;
+        _output_endpoints.push_back(std::move(ep));
     }
 
     ib >> _is_body_program;

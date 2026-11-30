@@ -58,6 +58,37 @@ inline std::istream& operator>>(std::istream& is, QueueTypes& val) {
     return is;
 }
 
+// UIA-3a-i: selector of the memory optimization architecture. `legacy` keeps the P1/P2-a switches and the memory_pool restriction rules; `unified_pool` is the
+// unified in-place architecture (the old switches enable_concat_holder_pool, enable_dynamic_concat_holder_pool, enable_sum_root_pool and
+// enable_inorder_lifetime_restrictions are forced off by ExecutionConfig::finalize). Not part of the model cache key.
+enum class MemoryOptMode : uint8_t {
+    legacy = 0,
+    unified_pool = 1,
+};
+
+inline std::ostream& operator<<(std::ostream& os, const MemoryOptMode& val) {
+    switch (val) {
+        case MemoryOptMode::legacy: os << "legacy"; break;
+        case MemoryOptMode::unified_pool: os << "unified_pool"; break;
+        default: os << "unknown";
+    }
+
+    return os;
+}
+
+inline std::istream& operator>>(std::istream& is, MemoryOptMode& val) {
+    std::string str;
+    is >> str;
+    if (str == "legacy") {
+        val = MemoryOptMode::legacy;
+    } else if (str == "unified_pool") {
+        val = MemoryOptMode::unified_pool;
+    } else {
+        OPENVINO_THROW("Unsupported MemoryOptMode value: ", str);
+    }
+    return is;
+}
+
 enum class DumpFormat : uint8_t {
     binary = 0,
     text = 1,
@@ -131,6 +162,7 @@ static constexpr Property<std::shared_ptr<GpuWeightlessCacheMap>, PropertyMutabi
 static constexpr Property<QueueTypes, PropertyMutability::RW> queue_type{"GPU_QUEUE_TYPE"};
 
 static constexpr Property<bool, PropertyMutability::RW> enable_memory_pool{"GPU_ENABLE_MEMORY_POOL"};
+static constexpr Property<MemoryOptMode, PropertyMutability::RW> memory_optimization_mode{"GPU_MEMORY_OPTIMIZATION_MODE"};
 static constexpr Property<bool, PropertyMutability::RW> enable_concat_holder_pool{"GPU_ENABLE_CONCAT_HOLDER_POOL"};
 static constexpr Property<bool, PropertyMutability::RW> enable_dynamic_concat_holder_pool{"GPU_ENABLE_DYNAMIC_CONCAT_HOLDER_POOL"};
 static constexpr Property<bool, PropertyMutability::RW> enable_sum_root_pool{"GPU_ENABLE_SUM_ROOT_POOL"};

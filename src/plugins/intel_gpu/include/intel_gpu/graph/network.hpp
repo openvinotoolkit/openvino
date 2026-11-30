@@ -38,6 +38,13 @@ struct alias_oracle_report;
 class exec_axis;
 
 /// @brief Represents network output returned by @ref network::get_output().
+// UIA-3a-i: one host-visible output of the network, addressed by its stable endpoint name; `port` is the output port of `inst` that holds the data.
+struct network_output_slot {
+    primitive_id endpoint_id;
+    std::shared_ptr<primitive_inst> inst;
+    uint16_t port = 0;
+};
+
 struct network_output {
     /// @brief Returns @ref event associated with the output.
     event::ptr get_event() const { return _event; }
@@ -126,6 +133,10 @@ public:
     std::vector<event::ptr> set_output_memory(const primitive_id& id, memory::ptr mem, bool is_remote = false);
 
     std::vector<std::shared_ptr<primitive_inst>> const& get_outputs() { return _outputs; }
+    // UIA-3a-i: endpoint-addressed outputs (the program endpoint table plus implicit port-0 slots for output instances nobody describes).
+    const std::vector<network_output_slot>& get_output_slots() const;
+    // The instance behind an output endpoint name; falls back to a primitive of that id.
+    std::shared_ptr<primitive_inst> find_output_instance(const primitive_id& endpoint_or_primitive_id) const;
 
     memory::ptr get_output_memory(const primitive_id& output_id);
     layout get_output_layout(const primitive_id& output_id) const;
@@ -316,6 +327,8 @@ private:
     std::vector<shared_mem_type> _in_out_shared_mem_types;
     std::vector<std::shared_ptr<primitive_inst>> _inputs;
     std::vector<std::shared_ptr<primitive_inst>> _outputs;
+    mutable std::vector<network_output_slot> _output_slots;
+    mutable size_t _output_slots_built_for = static_cast<size_t>(-1);  // _outputs.size() the cache was built for
     std::list<std::shared_ptr<primitive_inst>> _exec_order;
     // First position of each primitive in _exec_order.
     std::unordered_map<const primitive_inst*, size_t> _exec_positions;
@@ -344,7 +357,7 @@ private:
     std::shared_ptr<primitive_inst> find_primitive(const primitive_id& id) const;
     void add_default_output_chains();
     void calculate_weights_cache_capacity();
-    std::vector<primitive_inst*> build_output_chain(std::shared_ptr<primitive_inst>& p_inst, bool is_remote);
+    std::vector<primitive_inst*> build_output_chain(std::shared_ptr<primitive_inst>& p_inst, bool is_remote, size_t port = 0);
     void set_variables_state_info(const std::string& variable_id,
                                   const layout& variable_layout,
                                   ov::element::Type user_specified_type,

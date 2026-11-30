@@ -43,6 +43,14 @@ class ICompilationContext;
 using tensor_conversion_key = std::pair<data_types, data_types>;
 
 
+// UIA-3a-i: one network output as seen by the host. `endpoint_id` is the stable external name (Result / primitiveIDs); `target_id` + `target_port`
+// is where the data really is. They are equal with port 0 until an output reorder is extracted from behind a multi-output producer.
+struct output_endpoint {
+    primitive_id endpoint_id;
+    primitive_id target_id;
+    uint16_t target_port = 0;
+};
+
 struct program {
     using ptr = std::shared_ptr<program>;
     using cptr = std::shared_ptr<const program>;
@@ -169,6 +177,10 @@ public:
     std::vector<program_node*>& get_outputs() {
         return outputs;
     }  // ToDo: redesign reorder-inputs pass to make it const as_well as get_engine and get options
+    // UIA-3a-i: the single source of truth for host-visible outputs. Nodes that are marked as output but have no endpoint (e.g. built by hand or loaded from
+    // an old path) get an implicit {id, id, 0}; endpoints whose target no longer exists are dropped.
+    const std::vector<output_endpoint>& get_output_endpoints() const { return _output_endpoints; }
+    std::vector<output_endpoint> get_effective_output_endpoints() const;
     bool is_body_program() const { return _is_body_program; }
     bool can_be_optimized() const { return _can_be_optimized; }
     bool is_internal_program() const { return is_internal; }
@@ -258,6 +270,8 @@ public:
     bool extract_and_remove(program_node& node);
 
     bool extract(program_node& node);
+    // UIA-3a-i: re-point the endpoints that targeted `from_target_id` at `port` of `to`.
+    void retarget_output_endpoints(const primitive_id& from_target_id, program_node& to, int32_t port);
 
     bool move_node(program_node& node,
                    program_node& new_prev,
@@ -370,6 +384,7 @@ private:
     std::shared_ptr<ov::threading::IStreamsExecutor> _task_executor = nullptr;
     std::list<program_node*> inputs;
     std::vector<program_node*> outputs;
+    std::vector<output_endpoint> _output_endpoints;
     nodes_ordering processing_order;
     std::vector<primitive_id> allocating_order;
     std::unique_ptr<pass_manager> pm;

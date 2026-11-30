@@ -121,6 +121,7 @@ void pre_replace_deconv::run(program& p) {
                     p.remove_connection(*bias_node_ptr, deconv_node);
                 }
                 auto was_output = deconv_node.is_output();
+                const auto was_output_ports = deconv_node.get_output_ports_mask();  // UIA-3a-i: keep the per-port mask
                 if (was_output) {
                     deconv_node.set_output(false);
                     auto& outputs = p.get_outputs();
@@ -169,6 +170,9 @@ void pre_replace_deconv::run(program& p) {
 
                 if (was_output) {
                     conv_node.set_output(true);
+                    for (size_t port = 0; port < was_output_ports.size(); ++port) {
+                        conv_node.set_output_port(port, was_output_ports[port]);
+                    }
                     p.get_outputs().push_back(&conv_node);
                 }
 

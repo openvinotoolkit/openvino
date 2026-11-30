@@ -1386,7 +1386,7 @@ TEST(unified_inplace_uia2a, T_UIA2a_1_p1_12_fault_injection_per_program_isolatio
 }
 
 TEST(unified_inplace_uia2a, T_UIA2a_1_blob_v3_rejected_and_v4_roundtrip_rebuilds_storage_graph) {
-    EXPECT_EQ(ov::intel_gpu::CompiledModel::runtime_requirements_version, 4u);
+    EXPECT_GE(ov::intel_gpu::CompiledModel::runtime_requirements_version, 4u);  // UIA-3a-i raised it to 5; the v5 gate lives in unified_inplace_uia3a
 
     auto& engine = get_test_engine();
     const layout in_l{ov::PartialShape{1, 4, 2, 2}, data_types::f32, format::bfyx};
@@ -1457,9 +1457,9 @@ TEST(unified_inplace_uia2a, T_UIA2a_1_blob_v3_rejected_and_v4_roundtrip_rebuilds
     for (size_t off = 0; off + sizeof(uint32_t) <= std::min<size_t>(blob_bytes.size(), 512); ++off) {
         uint32_t val = 0;
         std::memcpy(&val, blob_bytes.data() + off, sizeof(uint32_t));
-        if (val == 4u) {
+        if (val == ov::intel_gpu::CompiledModel::runtime_requirements_version) {
             std::string patched = blob_bytes;
-            const uint32_t v3 = 3u;
+            const uint32_t v3 = ov::intel_gpu::CompiledModel::runtime_requirements_version - 1;  // an older descriptor (v4 after UIA-3a-i)
             std::memcpy(patched.data() + off, &v3, sizeof(uint32_t));
             std::stringstream in_ss(patched);
             try {

@@ -509,9 +509,45 @@ event::ptr network::set_input_data(const primitive_id& id, memory::ptr data, boo
 
 void network::add_default_output_chains() {
     GPU_DEBUG_DEFINE_MEM_LOGGER("add_default_output_chains");
-    for (auto& output : _outputs) {
-        _output_chains.emplace(output->id(), build_output_chain(output, false));
+    for (const auto& slot : get_output_slots()) {
+        auto inst = slot.inst;
+        _output_chains.emplace(slot.endpoint_id, build_output_chain(inst, false, slot.port));
     }
+}
+
+const std::vector<network_output_slot>& network::get_output_slots() const {
+    if (_output_slots_built_for == _outputs.size()) {
+        return _output_slots;
+    }
+    _output_slots.clear();
+    if (_program != nullptr) {
+        for (const auto& ep : _program->get_effective_output_endpoints()) {
+            auto it = _primitives.find(ep.target_id);
+            if (it != _primitives.end()) {
+                _output_slots.push_back({ep.endpoint_id, it->second, ep.target_port});
+            }
+        }
+    }
+    // output instances that no endpoint describes (e.g. outputs propagated through mutable_data) keep the legacy contract: id of the node, port 0
+    for (const auto& inst : _outputs) {
+        const bool covered = std::any_of(_output_slots.begin(), _output_slots.end(), [&](const network_output_slot& s) {
+            return s.inst == inst;
+        });
+        if (!covered) {
+            _output_slots.push_back({inst->id(), inst, 0});
+        }
+    }
+    _output_slots_built_for = _outputs.size();
+    return _output_slots;
+}
+
+std::shared_ptr<primitive_inst> network::find_output_instance(const primitive_id& id) const {
+    for (const auto& slot : get_output_slots()) {
+        if (slot.endpoint_id == id) {
+            return slot.inst;
+        }
+    }
+    return find_primitive(id);
 }
 
 void network::calculate_weights_cache_capacity() {
@@ -563,8 +599,13 @@ void network::calculate_weights_cache_capacity() {
     }
 }
 
-std::vector<primitive_inst*> network::build_output_chain(std::shared_ptr<primitive_inst>& p_inst, bool is_remote) {
+std::vector<primitive_inst*> network::build_output_chain(std::shared_ptr<primitive_inst>& p_inst, bool is_remote, size_t port) {
     std::vector<primitive_inst*> chain;
+    if (port != 0) {
+        // UIA-3a-i: a non-zero port of a multi-output instance is bound on its own; the view chains below follow port 0 (port-aware views: UIA-3a-ii)
+        chain.push_back(p_inst.get());
+        return chain;
+    }
     std::stack<const primitive_inst*> candidates;
     auto& eng = get_engine();
 
@@ -649,9 +690,16 @@ std::vector<event::ptr> network::set_output_memory(const primitive_id& id, memor
     OPENVINO_ASSERT(mem_new != nullptr, "[GPU] Cannot set null output memory for ", id);
     GPU_DEBUG_TRACE_DETAIL << "Set output " << id << " " << mem_new->get_layout().to_short_string() << std::endl;
     std::vector<event::ptr> ret_ev;
-    std::shared_ptr<primitive_inst> p_inst = find_primitive(id);
+    std::shared_ptr<primitive_inst> p_inst = find_output_instance(id);
+    size_t out_port = 0;
+    for (const auto& slot : get_output_slots()) {
+        if (slot.endpoint_id == id) {
+            out_port = slot.port;
+            break;
+        }
+    }
 
-    const auto prev_out = p_inst->output_memory_ptr();
+    const auto prev_out = p_inst->output_memory_ptr(out_port);
     const bool same_buffer =
         prev_out && get_engine().is_the_same_buffer(*prev_out, *mem_new) && compare_expanded_layout(prev_out->get_layout(), mem_new->get_layout());
     if (!same_buffer)
@@ -669,7 +717,7 @@ std::vector<event::ptr> network::set_output_memory(const primitive_id& id, memor
     auto& output_chains = is_remote ? _remote_output_chains : _output_chains;
     auto o_iter = output_chains.find(id);
     if (o_iter == output_chains.end()) {
-        o_iter = output_chains.emplace(id, build_output_chain(p_inst, is_remote)).first;
+        o_iter = output_chains.emplace(id, build_output_chain(p_inst, is_remote, out_port)).first;
     }
 
     if (is_remote && p_inst->is_dynamic()) {
@@ -690,11 +738,12 @@ std::vector<event::ptr> network::set_output_memory(const primitive_id& id, memor
 
     for (auto& prim : o_iter->second) {
         auto mem = mem_new;
-        if (!prim->is_dynamic() && prim->output_memory_ptr()) {
-            mem = eng.reinterpret_buffer(*mem_new, prim->output_memory().get_layout());
+        const size_t prim_port = (prim == p_inst.get()) ? out_port : 0;
+        if (!prim->is_dynamic() && prim->output_memory_ptr(prim_port)) {
+            mem = eng.reinterpret_buffer(*mem_new, prim->output_memory(prim_port).get_layout());
         }
 
-        ret_ev.push_back(prim->set_output_memory(mem, (!prim->is_dynamic() || !is_remote)));
+        ret_ev.push_back(prim->set_output_memory(mem, (!prim->is_dynamic() || !is_remote), prim_port));
         if (!_reset_arguments &&
             (prim->type() != cldnn::data::type_id() && (prim->type() != cldnn::mutable_data::type_id() || !prim->dependencies().empty()))) {
             prim->set_arguments();
@@ -719,8 +768,8 @@ std::vector<event::ptr> network::set_output_memory(const primitive_id& id, memor
 
     // UIA-1b: the host API pins the memory of the output instance (state external_locked; informational, internal code paths still follow the
     // legacy is_output() rules)
-    if (p_inst->output_memory_ptr())
-        p_inst->note_output_state(0, port_mem_state::external_locked);
+    if (p_inst->output_memory_ptr(out_port))
+        p_inst->note_output_state(out_port, port_mem_state::external_locked);
     return ret_ev;
 }
 
@@ -736,7 +785,7 @@ std::string network::get_primitive_info(const primitive_id& id) const {
 }
 
 bool network::does_node_need_lockable_output(const primitive_id& id) const {
-    auto prim_inst = find_primitive(id);
+    auto prim_inst = find_output_instance(id);
 
     const auto& node = prim_inst->get_node();
     if (node.is_type<input_layout>()) {
@@ -753,7 +802,7 @@ bool network::does_node_need_lockable_output(const primitive_id& id) const {
 }
 
 bool network::may_alias(const primitive_id& output_id, const primitive_id& input_id) const {
-    const auto output = find_primitive(output_id);
+    const auto output = find_output_instance(output_id);
     const auto input = find_primitive(input_id);
     if (!output->is_output() || !input->is_input())
         return false;
@@ -836,10 +885,20 @@ std::string network::get_implementation_info(const primitive_id& id) const {
 }
 
 memory::ptr network::get_output_memory(const primitive_id& output_id) {
+    for (const auto& slot : get_output_slots()) {
+        if (slot.endpoint_id == output_id) {
+            return slot.inst->output_memory_ptr(slot.port);
+        }
+    }
     return get_primitive(output_id)->output_memory_ptr();
 }
 
 layout network::get_output_layout(const primitive_id& output_id) const {
+    for (const auto& slot : get_output_slots()) {
+        if (slot.endpoint_id == output_id) {
+            return slot.inst->get_output_layout(slot.port);
+        }
+    }
     return get_primitive(output_id)->get_output_layout();
 }
 
@@ -1073,7 +1132,7 @@ void network::invalidate_ext_block_compute_nodes(const primitive_id& output_id) 
     //
     // Stop at runtime-skippable nodes: they may have had can_be_optimized flipped
     // to false by do_runtime_skip_*() and should not participate in the ext_block chain.
-    auto cursor = find_primitive(output_id);
+    auto cursor = find_output_instance(output_id);
     while (cursor->can_be_optimized() && !cursor->dependencies().empty()) {
         cursor->clear_output_memory();
         GPU_DEBUG_TRACE_DETAIL << "[double-buffer] cleared output memory on optimized node " << cursor->id() << std::endl;
@@ -1370,14 +1429,14 @@ std::map<primitive_id, network_output> network::execute(const std::vector<event:
     round_guard.armed = false;
 
     std::map<primitive_id, network_output> result;
-    for (auto& inst : _outputs) {
+    for (const auto& slot : get_output_slots()) {
+        const auto& inst = slot.inst;
         event::ptr ev = nullptr;
-        const auto& id = inst->id();
         if (get_stream().get_queue_type() == QueueTypes::out_of_order || _enable_profiling) {
             ev = inst->get_impl_params()->out_event;
         }
 
-        result.emplace(id, network_output(ev, inst->output_memory_ptr(0), get_stream_ptr(), inst->get_output_layout(0)));
+        result.emplace(slot.endpoint_id, network_output(ev, inst->output_memory_ptr(slot.port), get_stream_ptr(), inst->get_output_layout(slot.port)));
     }
 
     return result;
@@ -1547,9 +1606,10 @@ std::vector<layout> network::get_input_layouts() const {
 
 std::vector<primitive_id> network::get_output_ids() const {
     std::vector<primitive_id> ret;
-    ret.reserve(_outputs.size());
-    for (const auto& output : _outputs)
-        ret.push_back(output->id());
+    const auto& slots = get_output_slots();
+    ret.reserve(slots.size());
+    for (const auto& slot : slots)
+        ret.push_back(slot.endpoint_id);
     return ret;
 }
 

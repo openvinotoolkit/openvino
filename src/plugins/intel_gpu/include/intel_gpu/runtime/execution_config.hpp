@@ -31,7 +31,9 @@ struct ExecutionConfig : public ov::PluginConfig {
     ExecutionConfig clone() const;
 
     void finalize(cldnn::engine& engine);
-    using ov::PluginConfig::finalize;
+    // UIA-3a-i: wraps PluginConfig::finalize to apply the memory_optimization_mode exclusions AFTER the environment overrides were applied (the base class
+    // applies environment variables after finalize_impl()). All plugin call sites use an ExecutionConfig object, so the wrapper is the one that runs.
+    void finalize(const IRemoteContext* context, const ov::Model* model);
 
     const ov::AnyMap& get_user_properties() const { return m_user_properties; }
     void apply_weightless_options();
@@ -40,6 +42,9 @@ protected:
     void finalize_impl(const IRemoteContext* context) override;
     void apply_model_specific_options(const IRemoteContext* context, const ov::Model& model) override;
     void apply_rt_info(const IRemoteContext* context, const ov::RTMap& rt_info, bool is_llm, bool is_paged_attention_model, bool has_lora);
+
+    // memory_optimization_mode == unified_pool: the superseded P1/P2-a switches are ignored (forced to false)
+    void apply_memory_optimization_mode_exclusions();
 
     void apply_user_properties(const cldnn::device_info& info);
     void apply_hints(const cldnn::device_info& info);

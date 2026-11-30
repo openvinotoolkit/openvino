@@ -2751,7 +2751,14 @@ TEST(inorder_lifetime_gplus, CE2_probe_head_restrictions_for_cross_class_pair) {
         EXPECT_EQ(aa.class_of(Mn, 0), aa.class_of(Pn, 0)) << "M is a member of the class of P";
         EXPECT_NE(aa.class_of(prog->get_node("dq"), 0), aa.class_of(Pn, 0)) << "dq port 0 is NOT in the class of P (dq does not read P)";
         const auto src = ce2_by_source(*prog);
-        EXPECT_TRUE(src.oooq.count({"dq", "M"}) && src.oooq.count({"M", "dq"})) << "with the switch off (dq, M) comes from the oooq pass, both directions";
+        // UIA-3a-i (MO-a): the Results v / vz sit behind single-reader ports 1 / 2 of dq, so the port-aware guard now removes those reorders and dq itself
+        // becomes a network output (never a pool user: no restriction against M is needed). Before, the node-level guard kept the reorders and the pair
+        // came from the oooq pass in both directions.
+        if (prog->get_node("dq").is_output()) {
+            EXPECT_TRUE(prog->get_node("dq").is_output_port(1) && prog->get_node("dq").is_output_port(2));
+        } else {
+            EXPECT_TRUE(src.oooq.count({"dq", "M"}) && src.oooq.count({"M", "dq"})) << "with the switch off (dq, M) comes from the oooq pass, both directions";
+        }
     }
     }
 }

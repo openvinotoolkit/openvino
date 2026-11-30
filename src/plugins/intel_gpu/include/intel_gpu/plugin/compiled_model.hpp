@@ -68,7 +68,8 @@ public:
     //     attributes of oneDNN fused primitives. The version only gates blob compatibility; it does not encode the
     //     enable_concat_holder_pool switch (the switch is not part of the cache key, see 12 doc: Step 8 must disable the model cache).
     // v4: UIA-2a persists per-node _exec_mode and port_binding_specs, and deterministically rebuilds exec_axis + _storage_graph in program::load().
-    static constexpr uint32_t runtime_requirements_version = 4;
+    // v5: UIA-3a-i persists program_node::output_ports_mask and the program output endpoint table (program::_output_endpoints).
+    static constexpr uint32_t runtime_requirements_version = 5;
 
     // Magic marker that prefixes the compatibility-descriptor block in the exported blob, letting
     // the importer reject blobs that lack it (e.g. produced by an OpenVINO build predating this

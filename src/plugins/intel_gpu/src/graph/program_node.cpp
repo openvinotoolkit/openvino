@@ -835,6 +835,10 @@ void program_node::save(cldnn::BinaryOutputBuffer& ob) const {
     ob << static_cast<uint8_t>(optimized.mode);
 
     ob << output;
+    ob << output_ports_mask.size();
+    for (const bool b : output_ports_mask) {
+        ob << static_cast<uint8_t>(b ? 1 : 0);
+    }
     ob << user_mark;
     ob << port_binding_specs.size();
     for (const auto& ps : port_binding_specs) {
@@ -1053,6 +1057,14 @@ void program_node::load(cldnn::BinaryInputBuffer& ib) {
     optimized.mode = static_cast<exec_mode>(raw_exec_mode);
 
     ib >> output;
+    size_t num_out_ports = 0;
+    ib >> num_out_ports;
+    output_ports_mask.assign(num_out_ports, false);
+    for (size_t i = 0; i < num_out_ports; ++i) {
+        uint8_t b = 0;
+        ib >> b;
+        output_ports_mask[i] = (b != 0);
+    }
     ib >> user_mark;
     size_t num_port_specs = 0;
     ib >> num_port_specs;

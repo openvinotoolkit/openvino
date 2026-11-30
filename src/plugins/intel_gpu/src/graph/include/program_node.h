@@ -357,11 +357,52 @@ public:
     bool is_endpoint() const {
         return users.empty();
     }
+    // UIA-3a-i: `output` is the node-level "any port is a network output" flag (legacy consumers keep reading it); `output_ports_mask` says which ports.
+    // set_output(true) marks port 0 unless some port is already marked; set_output(false) clears every port.
     void set_output(bool out) {
+        if (!out) {
+            output_ports_mask.clear();
+        } else if (std::none_of(output_ports_mask.begin(), output_ports_mask.end(), [](bool b) { return b; })) {
+            output_ports_mask.assign(std::max<size_t>(output_ports_mask.size(), 1), false);
+            output_ports_mask[0] = true;
+        }
         output = out;
     }
     bool is_output() const {
         return output;
+    }
+    void set_output_port(size_t port, bool out) {
+        if (output_ports_mask.size() <= port) {
+            if (!out) {
+                return;
+            }
+            output_ports_mask.resize(port + 1, false);
+        }
+        output_ports_mask[port] = out;
+        output = std::any_of(output_ports_mask.begin(), output_ports_mask.end(), [](bool b) { return b; });
+    }
+    bool is_output_port(size_t port) const {
+        return port < output_ports_mask.size() && output_ports_mask[port];
+    }
+    void copy_output_ports_from(const program_node& other) {
+        output_ports_mask = other.output_ports_mask;
+        output = other.output;
+    }
+    const std::vector<bool>& get_output_ports_mask() const {
+        return output_ports_mask;
+    }
+    // Number of distinct users that read output `port` of this node.
+    size_t get_port_users_count(size_t port) const {
+        size_t cnt = 0;
+        for (const auto* u : users) {
+            for (const auto& d : u->get_dependencies()) {
+                if (d.first == this && static_cast<size_t>(d.second) == port) {
+                    ++cnt;
+                    break;
+                }
+            }
+        }
+        return cnt;
     }
 
     bool is_valid_output_layout(size_t idx = 0) const {
@@ -748,6 +789,7 @@ protected:
     std::set<const program_node*> dependant_shape_of_nodes;
 
     bool output = false;
+    std::vector<bool> output_ports_mask;
     uint8_t user_mark = 0;
     bool share_buffer = true;
     bool orig_share_buffer = true;

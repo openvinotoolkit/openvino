@@ -147,7 +147,7 @@ void basic_memory_dependencies::run(program& p) {
             if (node->is_type<mutable_data>()) {
                 // if output is mutable data, then propagate output flag to its dependencies
                 for (const auto& dep : node->get_dependencies()) {
-                    dep.first->set_output(true);
+                    dep.first->set_output_port(static_cast<size_t>(std::max<int32_t>(dep.second, 0)), true);  // UIA-3a-i: per-port propagation
                 }
             }
         }

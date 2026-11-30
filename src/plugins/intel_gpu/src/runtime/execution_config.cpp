@@ -172,7 +172,30 @@ ExecutionConfig ExecutionConfig::clone() const {
 
 void ExecutionConfig::finalize(cldnn::engine& engine) {
     auto ctx = std::make_shared<RemoteContextImpl>("GPU", std::vector<cldnn::device::ptr>{engine.get_device()});
-    PluginConfig::finalize(ctx.get(), nullptr);
+    finalize(ctx.get(), nullptr);
+}
+
+void ExecutionConfig::finalize(const IRemoteContext* context, const ov::Model* model) {
+    PluginConfig::finalize(context, model);
+    apply_memory_optimization_mode_exclusions();
+}
+
+void ExecutionConfig::apply_memory_optimization_mode_exclusions() {
+    if (m_memory_optimization_mode.value != MemoryOptMode::unified_pool) {
+        return;
+    }
+    // Direct member writes: this runs after finalization (environment overrides included); enable_inplace_conflict_resolution,
+    // enable_alias_shadow_validation and the UIA-2b sub-switches are not affected.
+    const auto force_off = [](auto& option, const char* name) {
+        if (option.value) {
+            GPU_DEBUG_LOG << "[memory_optimization_mode=unified_pool] ignoring " << name << std::endl;
+            option.value = false;
+        }
+    };
+    force_off(m_enable_concat_holder_pool, "enable_concat_holder_pool");
+    force_off(m_enable_dynamic_concat_holder_pool, "enable_dynamic_concat_holder_pool");
+    force_off(m_enable_sum_root_pool, "enable_sum_root_pool");
+    force_off(m_enable_inorder_lifetime_restrictions, "enable_inorder_lifetime_restrictions");
 }
 
 void ExecutionConfig::apply_weightless_options() {
