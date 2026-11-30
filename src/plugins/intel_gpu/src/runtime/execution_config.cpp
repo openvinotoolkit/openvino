@@ -431,7 +431,7 @@ void ExecutionConfig::finalize_impl(const IRemoteContext* context) {
         m_enable_profiling = true;
     }
 #endif
-#ifdef ENABLE_TP
+#ifdef ENABLE_MP
     // A collective is spliced into the model's queue and relies on it running
     // in submission order, which only an in-order queue guarantees.
     if (dynamic_cast<const RemoteContextImpl*>(context)->get_tp_communicator()) {

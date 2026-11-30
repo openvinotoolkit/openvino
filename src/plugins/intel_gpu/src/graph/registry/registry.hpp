@@ -201,7 +201,7 @@ REGISTER_IMPLS(paged_qsa_indexer);
 REGISTER_IMPLS(qsa_indexer);
 REGISTER_IMPLS(sparse_pa);
 REGISTER_IMPLS(sparse_sdpa);
-#ifdef ENABLE_TP
+#ifdef ENABLE_MP
 REGISTER_IMPLS(tp_allreduce);
 REGISTER_IMPLS(tp_gather);
 #endif

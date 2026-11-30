@@ -86,7 +86,7 @@ public:
         return m_weight_sharing_source_buffers;
     }
 
-#ifdef ENABLE_TP
+#ifdef ENABLE_MP
     /// Throws if the model's collective group has failed during or before this
     /// inference: the released device waits leave its outputs undefined.
     void throw_if_collectives_failed() const;
@@ -119,7 +119,7 @@ private:
     std::set<std::shared_ptr<ov::AlignedBuffer>> m_weight_sharing_source_buffers;
 
     void build(std::shared_ptr<cldnn::program> program);
-#ifdef ENABLE_TP
+#ifdef ENABLE_MP
     /// Binds the network's tensor-parallel collectives to the context's communicator.
     void bind_collectives();
 #endif

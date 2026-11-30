@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#ifdef ENABLE_TP
+#ifdef ENABLE_MP
 
 #include "intel_gpu/plugin/program_builder.hpp"
 #include "intel_gpu/plugin/common_utils.hpp"
@@ -40,4 +40,4 @@ REGISTER_FACTORY_IMPL(internal, TPGather);
 
 }  // namespace ov::intel_gpu
 
-#endif  // ENABLE_TP
+#endif  // ENABLE_MP

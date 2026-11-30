@@ -249,7 +249,7 @@ static constexpr Property<std::string, ov::PropertyMutability::RW> gr_kernel_sel
 static constexpr Property<std::vector<std::string>, ov::PropertyMutability::RW> force_fp32_layer_types{"GPU_FORCE_FP32_LAYER_TYPES"};
 static constexpr Property<std::vector<std::string>, ov::PropertyMutability::RW> force_fp32_layer_names{"GPU_FORCE_FP32_LAYER_NAMES"};
 
-#ifdef ENABLE_TP
+#ifdef ENABLE_MP
 // ---- Tensor parallel: collectives of the ranks of a TP compiled model ----
 //
 // Read when a TP context is created (create_context with ov::tp::internal parameters), from the device's
@@ -301,7 +301,7 @@ static constexpr Property<std::string, ov::PropertyMutability::RW> tp_dump_profi
 static constexpr Property<bool, ov::PropertyMutability::RW> tp_force_sync_collective{"GPU_TP_FORCE_SYNC_COLLECTIVE"};
 static constexpr Property<bool, ov::PropertyMutability::RW> tp_skip_collective{"GPU_TP_SKIP_COLLECTIVE"};
 static constexpr Property<bool, ov::PropertyMutability::RW> tp_validate_allreduce_output{"GPU_TP_VALIDATE_ALLREDUCE_OUTPUT"};
-#endif  // ENABLE_TP
+#endif  // ENABLE_MP
 }  // namespace ov::intel_gpu
 
 namespace cldnn {

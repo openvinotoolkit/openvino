@@ -22,7 +22,7 @@
 #include <map>
 #include <memory>
 
-#ifdef ENABLE_TP
+#ifdef ENABLE_MP
 namespace cldnn::ze::tp {
 class RankCommunicator;
 }  // namespace cldnn::ze::tp
@@ -59,7 +59,7 @@ public:
      */
     RemoteContextImpl(const std::map<std::string, RemoteContextImpl::Ptr>& known_contexts, const ov::AnyMap& params);
 
-#ifdef ENABLE_TP
+#ifdef ENABLE_MP
     /**
      * @brief Constructs the context of one rank of a tensor-parallel group.
      *
@@ -124,7 +124,7 @@ private:
 
     void init_properties();
 
-#ifdef ENABLE_TP
+#ifdef ENABLE_MP
     // Declared first so it is destroyed last: the device and the engine below sit on the
     // device-group context the communicator keeps alive.
     std::shared_ptr<cldnn::ze::tp::RankCommunicator> m_tp_communicator;

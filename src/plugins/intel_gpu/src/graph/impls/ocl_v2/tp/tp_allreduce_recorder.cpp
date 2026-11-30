@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#ifdef ENABLE_TP
+#ifdef ENABLE_MP
 
 #include "tp_allreduce_recorder.hpp"
 #include "tp_common.hpp"
@@ -804,4 +804,4 @@ void TPAllReduceRecorder::run(const cldnn::ze::tp::Channel& channel,
 
 }  // namespace ov::intel_gpu::ocl
 
-#endif  // ENABLE_TP
+#endif  // ENABLE_MP

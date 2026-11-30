@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#ifdef ENABLE_TP
+#ifdef ENABLE_MP
 
 // First: ze_common.hpp keeps the Level Zero symbol list it needs, which a
 // plain include of openvino/zero_api.hpp before it would drop.
@@ -122,4 +122,4 @@ std::unique_ptr<primitive_impl> TPAllReduce::create_impl(const program_node& nod
 BIND_BINARY_BUFFER_WITH_TYPE(cldnn::tp_allreduce)
 BIND_BINARY_BUFFER_WITH_TYPE(ov::intel_gpu::ocl::TPAllReduceImpl)
 
-#endif  // ENABLE_TP
+#endif  // ENABLE_MP
