@@ -38,10 +38,10 @@ enum class CacheKind {
  * @ingroup ov_runtime_cpp_api
  */
 struct CacheTensorInfo {
-    std::string name;               ///< e.g. "key_cache.3"
+    std::string name;  ///< e.g. "key_cache.3"
     size_t layer = 0;
     ov::element::Type element_type;
-    ov::PartialShape shape;         ///< as the compiled model reports the input; dimension 0: blocks (dynamic)
+    ov::PartialShape shape;  ///< as the compiled model reports the input; dimension 0: blocks (dynamic)
 };
 
 /**

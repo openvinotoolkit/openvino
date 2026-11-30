@@ -4,11 +4,6 @@
 
 #pragma once
 
-// First: ze_common.hpp keeps the Level Zero symbol list it needs, which a
-// plain include of openvino/zero_api.hpp before it would drop.
-#include "ze/ze_stream.hpp"
-#include "tp_recording.hpp"
-
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -17,18 +12,14 @@
 #include <vector>
 
 #include "openvino/core/except.hpp"
+#include "tp_recording.hpp"
+#include "ze/ze_stream.hpp"
 
 namespace ov::intel_gpu::ocl {
 
 /// `lhs * rhs` bytes; throws naming `what` when the product overflows.
 inline std::size_t checked_multiply(std::size_t lhs, std::size_t rhs, const char* what) {
-    OPENVINO_ASSERT(rhs == 0 || lhs <= std::numeric_limits<std::size_t>::max() / rhs,
-                    "[GPU][TP][L0] ",
-                    what,
-                    " byte count overflow: ",
-                    lhs,
-                    " * ",
-                    rhs);
+    OPENVINO_ASSERT(rhs == 0 || lhs <= std::numeric_limits<std::size_t>::max() / rhs, "[GPU][TP][L0] ", what, " byte count overflow: ", lhs, " * ", rhs);
     return lhs * rhs;
 }
 
@@ -52,19 +43,15 @@ struct AbortOnFailure {
 
     ~AbortOnFailure() {
         if (armed) {
-            group.abort_all("[GPU][TP][L0] rank " + std::to_string(rank) + " failed while " + action + " collective " +
-                            std::to_string(collective_id) + " (" + name + ")");
+            group.abort_all("[GPU][TP][L0] rank " + std::to_string(rank) + " failed while " + action + " collective " + std::to_string(collective_id) + " (" +
+                            name + ")");
         }
     }
 };
 
 /// The network's MP channel; throws naming `primitive` when the model is not bound to an MP context.
-inline const cldnn::ze::mp::Channel& require_channel(const std::shared_ptr<cldnn::ze::mp::Channel>& channel,
-                                                     const char* primitive) {
-    OPENVINO_ASSERT(channel != nullptr,
-                    "[GPU][TP] ",
-                    primitive,
-                    " has no MP channel; the model must be compiled or imported with an MP context");
+inline const cldnn::ze::mp::Channel& require_channel(const std::shared_ptr<cldnn::ze::mp::Channel>& channel, const char* primitive) {
+    OPENVINO_ASSERT(channel != nullptr, "[GPU][TP] ", primitive, " has no MP channel; the model must be compiled or imported with an MP context");
     return *channel;
 }
 
@@ -90,9 +77,7 @@ inline void drain_unless_spliced(cldnn::stream& stream, const std::vector<cldnn:
 
 /// The stream is in-order, so consumers are ordered behind the collective; only a network output needs an event
 /// that completes with it.
-inline cldnn::event::ptr collective_event(cldnn::stream& stream,
-                                          const std::vector<cldnn::event::ptr>& events,
-                                          bool is_output) {
+inline cldnn::event::ptr collective_event(cldnn::stream& stream, const std::vector<cldnn::event::ptr>& events, bool is_output) {
     if (is_output) {
         return stream.enqueue_marker({}, true);
     }

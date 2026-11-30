@@ -17,11 +17,9 @@ namespace ov::intel_gpu::ocl {
 
 struct TPGather : public ImplementationManager {
     OV_GPU_PRIMITIVE_IMPL("ocl::tp_gather")
-    explicit TPGather(shape_types shape_type, ValidateFunc vf = nullptr)
-        : ImplementationManager(impl_types::ocl, shape_type, std::move(vf)) {}
+    explicit TPGather(shape_types shape_type, ValidateFunc vf = nullptr) : ImplementationManager(impl_types::ocl, shape_type, std::move(vf)) {}
 
-    [[nodiscard]] std::unique_ptr<primitive_impl> create_impl(const program_node& node,
-                                                              const RuntimeParams& params) const override;
+    [[nodiscard]] std::unique_ptr<primitive_impl> create_impl(const program_node& node, const RuntimeParams& params) const override;
 
     [[nodiscard]] bool validate_impl(const program_node& node) const override {
         static constexpr std::array supported_types = {data_types::f16, data_types::bf16, data_types::f32};

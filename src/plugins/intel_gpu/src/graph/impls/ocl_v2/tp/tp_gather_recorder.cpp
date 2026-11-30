@@ -4,15 +4,15 @@
 
 #ifdef ENABLE_MP
 
-#include "tp_gather_recorder.hpp"
-#include "tp_common.hpp"
+#    include "tp_gather_recorder.hpp"
 
-#include <mutex>
-#include <string>
-#include <vector>
+#    include <mutex>
+#    include <string>
+#    include <vector>
 
-#include "openvino/core/except.hpp"
-#include "intel_gpu/runtime/itt.hpp"
+#    include "intel_gpu/runtime/itt.hpp"
+#    include "openvino/core/except.hpp"
+#    include "tp_common.hpp"
 
 namespace ov::intel_gpu::ocl {
 
@@ -39,8 +39,7 @@ void TPGatherRecorder::record(uint32_t parity) {
     auto copy_band = [&] {
         for (std::size_t row = 0; row < sig.rows; ++row) {
             OV_ZE_EXPECT(ze_api()->zeCommandListAppendMemoryCopy(list,
-                                                                 static_cast<uint8_t*>(sig.root_out) + row * full_bytes +
-                                                                     rank * slice_bytes,
+                                                                 static_cast<uint8_t*>(sig.root_out) + row * full_bytes + rank * slice_bytes,
                                                                  static_cast<const uint8_t*>(sig.in) + row * slice_bytes,
                                                                  slice_bytes,
                                                                  nullptr,
@@ -92,12 +91,7 @@ void TPGatherRecorder::run(const cldnn::ze::mp::Channel& channel,
     const uint32_t rank = channel.rank();
     OPENVINO_ASSERT(in != nullptr, "[GPU][TP][L0] gather called with a null source on rank ", rank);
     OPENVINO_ASSERT(rank != 0 || out != nullptr, "[GPU][TP][L0] gather called with a null destination on the root rank");
-    OPENVINO_ASSERT(rows > 0 && slice_elems > 0,
-                    "[GPU][TP][L0] gather of an empty slice (rows=",
-                    rows,
-                    ", slice=",
-                    slice_elems,
-                    ")");
+    OPENVINO_ASSERT(rows > 0 && slice_elems > 0, "[GPU][TP][L0] gather of an empty slice (rows=", rows, ", slice=", slice_elems, ")");
     group.throw_if_aborted();
     if (group.options().skip_collective) {
         static std::once_flag warned;
@@ -159,10 +153,7 @@ void TPGatherRecorder::run(const cldnn::ze::mp::Channel& channel,
                 // The event holds the previous instance's timestamps until the release.
                 ze_kernel_timestamp_result_t kt{};
                 if (ze_api()->zeEventQueryKernelTimestamp(splice.done, &kt) == ZE_RESULT_SUCCESS) {
-                    const uint64_t ns = ticks_to_ns(kt.global.kernelStart,
-                                                    kt.global.kernelEnd,
-                                                    group.timestamp_mask(rank),
-                                                    group.timer_ns_per_tick(rank));
+                    const uint64_t ns = ticks_to_ns(kt.global.kernelStart, kt.global.kernelEnd, group.timestamp_mask(rank), group.timer_ns_per_tick(rank));
                     st.gather_dev_ns[rank].add(ns);
                     st.gather_dev_max_ns[rank].keep_max(ns);
                     st.gather_dev_count[rank].bump();
@@ -182,9 +173,7 @@ void TPGatherRecorder::run(const cldnn::ze::mp::Channel& channel,
             st.gather_spliced[rank].bump();
         }
         if (g_dev) {
-            splice.bytes = checked_multiply(checked_multiply(rows, slice_elems, "gather slice"),
-                                            dtype.size(),
-                                            "gather bytes");
+            splice.bytes = checked_multiply(checked_multiply(rows, slice_elems, "gather slice"), dtype.size(), "gather bytes");
         }
     } else {
         record_if_stale();

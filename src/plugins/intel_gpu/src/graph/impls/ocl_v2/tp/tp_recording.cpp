@@ -4,9 +4,9 @@
 
 #ifdef ENABLE_MP
 
-#include "tp_recording.hpp"
+#    include "tp_recording.hpp"
 
-#include "openvino/core/except.hpp"
+#    include "openvino/core/except.hpp"
 
 namespace ov::intel_gpu::ocl {
 
@@ -21,8 +21,7 @@ TPRecording::~TPRecording() {
     bool idle = true;
     for (uint32_t p = 0; p < 2; ++p) {
         auto& s = m_splices[p];
-        if (s.in_flight.load(std::memory_order_acquire) &&
-            ze_api()->zeEventHostSynchronize(s.done, m_group->timeout_ns()) != ZE_RESULT_SUCCESS) {
+        if (s.in_flight.load(std::memory_order_acquire) && ze_api()->zeEventHostSynchronize(s.done, m_group->timeout_ns()) != ZE_RESULT_SUCCESS) {
             idle = false;
         }
         m_group->untrack(m_rank, &s);
@@ -34,8 +33,7 @@ TPRecording::~TPRecording() {
 
 void TPRecording::bind(const cldnn::ze::mp::Channel& channel, bool allreduce) {
     if (m_group) {
-        OPENVINO_ASSERT(m_group == channel.group() && m_rank == channel.rank(),
-                        "[GPU][TP][L0] a collective recording cannot move to another channel");
+        OPENVINO_ASSERT(m_group == channel.group() && m_rank == channel.rank(), "[GPU][TP][L0] a collective recording cannot move to another channel");
         return;
     }
     m_res = channel.group()->take_recording_resources(channel.rank());
@@ -63,12 +61,7 @@ void TPRecording::reset(uint32_t parity, bool timed) {
 void TPRecording::splice_into(ze_command_list_handle_t model_queue, uint32_t parity) {
     // Up before the driver call, so a block inside it still looks outstanding to the watchdog.
     m_splices[parity].in_flight.store(1, std::memory_order_release);
-    OV_ZE_EXPECT(ze_api()->zeCommandListImmediateAppendCommandListsExp(model_queue,
-                                                                      1,
-                                                                      &m_res.lists[parity],
-                                                                      m_splices[parity].done,
-                                                                      0,
-                                                                      nullptr));
+    OV_ZE_EXPECT(ze_api()->zeCommandListImmediateAppendCommandListsExp(model_queue, 1, &m_res.lists[parity], m_splices[parity].done, 0, nullptr));
     m_group->handed_over(m_rank, &m_splices[parity]);
 }
 

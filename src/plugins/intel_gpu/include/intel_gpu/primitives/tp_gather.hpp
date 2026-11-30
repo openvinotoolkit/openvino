@@ -48,8 +48,9 @@ struct tp_gather : public primitive_base<tp_gather> {
     }
 
     bool operator==(const primitive& rhs) const override {
-        if (!compare_common_params(rhs))
+        if (!compare_common_params(rhs)) {
             return false;
+        }
 
         auto rhs_casted = downcast<const tp_gather>(rhs);
         return collective_id == rhs_casted.collective_id &&

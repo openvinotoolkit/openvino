@@ -2,12 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include "openvino/runtime/plugin_managed_cache.hpp"
+
 #include <gtest/gtest.h>
 
 #include "common_test_utils/test_assertions.hpp"
 #include "openvino/core/any.hpp"
 #include "openvino/runtime/iplugin_managed_cache.hpp"
-#include "openvino/runtime/plugin_managed_cache.hpp"
 
 namespace {
 

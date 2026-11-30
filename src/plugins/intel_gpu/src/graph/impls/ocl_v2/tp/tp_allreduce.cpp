@@ -4,20 +4,17 @@
 
 #ifdef ENABLE_MP
 
-// First: ze_common.hpp keeps the Level Zero symbol list it needs, which a
-// plain include of openvino/zero_api.hpp before it would drop.
-#include "ze/ze_kernel.hpp"
-#include "ze/ze_stream.hpp"
-#include "tp_allreduce_recorder.hpp"
-#include "tp_common.hpp"
+#    include "tp_allreduce.hpp"
 
-#include "tp_allreduce.hpp"
+#    include <mutex>
 
-#include <mutex>
-
-#include "../primitive_ocl_base.hpp"
-#include "../utils/kernel_generator.hpp"
-#include "tp_allreduce_inst.h"
+#    include "../primitive_ocl_base.hpp"
+#    include "../utils/kernel_generator.hpp"
+#    include "tp_allreduce_inst.h"
+#    include "tp_allreduce_recorder.hpp"
+#    include "tp_common.hpp"
+#    include "ze/ze_kernel.hpp"
+#    include "ze/ze_stream.hpp"
 
 namespace ov::intel_gpu::ocl {
 namespace {
@@ -66,9 +63,8 @@ public:
         if (channel.options().verbosity >= ov::log::Level::INFO) {
             static std::once_flag reported;
             std::call_once(reported, [&] {
-                cldnn::ze::mp::LogLine{}.stream() << "[GPU][TP] collective rides "
-                                            << (async ? "in the model queue" : "on its own queue (synchronous)")
-                                            << ", in-order=" << (stream.get_queue_type() == QueueTypes::in_order) << std::endl;
+                cldnn::ze::mp::LogLine{}.stream() << "[GPU][TP] collective rides " << (async ? "in the model queue" : "on its own queue (synchronous)")
+                                                  << ", in-order=" << (stream.get_queue_type() == QueueTypes::in_order) << std::endl;
             });
         }
 
