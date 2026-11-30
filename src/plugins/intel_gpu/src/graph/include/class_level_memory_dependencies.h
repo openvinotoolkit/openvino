@@ -75,6 +75,7 @@ uint32_t unified_storage_gate(const program& p, const program_node* root, uint16
 std::string to_string(uint32_t reject_mask);
 
 // L1: 0 if the class is admitted. uid_is_ambiguous is injectable (alias_analysis::uid_is_ambiguous in production).
+// S-B4-2: a thin wrapper of class_admission_reject_mask(..., admission_view::holder) (declared below); the mask is bit identical to the pre-merge function.
 // deferred_sum_marks (P1-C-1, L1-3): nodes basic_memory_dependencies did not mark non-shareable because the sum root pool defers the mark of
 // the chain root / owner of an in-place sum writer. Such a root is non-shareable exactly like with the switch off (concat roots keep the
 // P1-B-S behaviour). nullptr == nothing deferred.
@@ -139,8 +140,9 @@ std::string check_class_invariants(const restriction_store& after, const std::ve
 
 // B4' (structured, replaces moving the legacy B4 assertion): no in-place writer, its reused dependency or the buffer owner of that dependency
 // may carry a class route (POOL_AS_ROOT / ZERO_ALLOC_MEMBER); every promoted root is shareable and no promoted class has an in-place member.
-// P1-C-1: an in-place sum writer may have a POOL_AS_ROOT dependency / owner only if that node is the promoted root of the sum class of the writer;
-// MUST_INPLACE members are only allowed in a promoted sum class (never in a concat class), MAY_INPLACE members never.
+// P1-C-1: an in-place sum writer may have a POOL_AS_ROOT dependency / owner only if that node is the promoted root of the class of the writer (S-B4:
+// whatever its node kind: the holder of a mixed class is a concat); MUST_INPLACE members are only allowed when an onednn_sum edge writes them, MAY_INPLACE
+// members never.
 // Evaluated after the flags were set. Empty string == ok.
 std::string check_b4_prime(const program& p);
 
@@ -186,6 +188,7 @@ struct sum_root_backfill {
 // A class with at least one onednn_sum member edge (hypothetical edges count when include_hypothetical; tests only).
 bool is_sum_candidate_class(const alias_class& k, const alias_analysis& aa, bool include_hypothetical = false);
 
+// S-B4-2: a thin wrapper of class_admission_reject_mask(..., admission_view::sum), bit identical to the pre-merge function.
 // L1S rules of design 18 section 3.5 (0 == the class could be promoted). Pure: every input is a parameter (marks and uid ambiguity are
 // injectable). include_hypothetical: hypothetical edges are treated like onednn_sum and the frozen-entry part of L1S-8 is skipped (hand graphs).
 // L1S-3 (P1-C-1): must be evaluated in the deferred state (switch on: basic_memory_dependencies did not mark the chain root / owner), where
