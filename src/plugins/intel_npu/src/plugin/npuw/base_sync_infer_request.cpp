@@ -357,7 +357,7 @@ void ov::npuw::IBaseInferRequest::unpack_closure(std::size_t idx, RqPtr request)
         auto& closure = desc_closure[cidx];
         const auto closure_param_id = comp_model_desc.get_closure_param_id(cidx);
 
-        if (m_npuw_model->is_gather_closure(idx, cidx)) {
+        if (m_npuw_model->is_host_write_gather_closure(idx, cidx)) {
             // No need to set/copy the host_gather's closure tensor int
             // the subrequest - it is just a dummy. host_gather writes
             // to the right buffer directly.

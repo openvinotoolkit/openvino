@@ -205,7 +205,7 @@ private:
     // API for easily create and manage NPUW infer-requests (promoted to ICompiledModel_v0)
 
     bool is_read_by_host_closure(const std::size_t idx, const std::size_t cidx) const;
-    bool is_gather_closure(const std::size_t idx, const std::size_t cidx) const;
+    bool is_host_write_gather_closure(const std::size_t idx, const std::size_t cidx) const;
     bool unpack_required(const std::size_t idx) const;
     bool unpack_required(const std::size_t idx, const std::size_t cidx) const;
 
@@ -291,20 +291,8 @@ private:
         Subgraph::Gather host_gather;
         Subgraph::QuantUnpackGather quant_unpack_gather;
 
-        bool need_to_share_on_host_with(int64_t closure_id) const {
-            if (host_gather.dst_idx != -1 && host_gather.src_idx == get_closure_param_id(closure_id)) {
-                return true;
-            }
-
-            if (quant_unpack_gather.dst_idx != -1 &&
-                (quant_unpack_gather.src_w_idx == get_closure_param_id(closure_id) ||
-                 quant_unpack_gather.src_z_idx == get_closure_param_id(closure_id) ||
-                 quant_unpack_gather.src_s_idx == get_closure_param_id(closure_id))) {
-                return true;
-            }
-            return false;
-        }
-
+        bool is_host_read_gather_closure(int64_t closure_id) const;
+        bool is_host_read_quantized_gather_closure(int64_t closure_id) const;
         std::optional<ov::npuw::compiled::Spatial> spatial;
         ov::npuw::v1::subgraphs::CompiledPipeline pipeline;
 
