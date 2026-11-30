@@ -202,6 +202,22 @@ std::shared_ptr<ov::Model> derive_pa_semi_static_model(const std::shared_ptr<ov:
     return derived;
 }
 
+// Whether the model has its shapes static outside its PA ops and their inputs.
+// A RoPE table cut to max_context_len, for one, is not.
+bool static_outside_pa(const std::shared_ptr<ov::Model>& model) {
+    for (const auto& node : model->get_ordered_ops()) {
+        if (ov::is_type<ov::op::v0::Parameter>(node) || ov::is_type<ov::op::PagedAttentionExtension>(node)) {
+            continue;
+        }
+        for (const auto& output : node->outputs()) {
+            if (output.get_partial_shape().is_dynamic()) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 // GPU workaround. A GPU cannot build a PA op with a fixed token count, see
 // GPUDynamicPATokens, so the PA blocks NPUW cuts out of a variant compile with a
 // dynamic one. The blocks carry the "pa" tag, and this is their compile stage.
@@ -246,10 +262,18 @@ std::map<std::size_t, ov::SoPtr<ov::ICompiledModel>> compile_pa_semi_static_vari
         derived.emplace(chunk_size, std::move(variant));
     }
 
+    // Every subgraph is a function, its weights in the shared bank, unless a
+    // subgraph that is not repeated has a dynamic shape: then those keep their
+    // weights in each variant.
+    auto config = variant_config;
+    if (!static_outside_pa(derived.begin()->second)) {
+        LOG_INFO("PA: the model has dynamic shapes outside its PA ops; its unique subgraphs are no functions");
+        config.erase(std::string(::intel_npu::NPUW_FUNCALL_FOR_ALL::key()));
+    }
     std::map<std::size_t, ov::SoPtr<ov::ICompiledModel>> variants;
     for (const auto& [chunk_size, model] : derived) {
         std::shared_ptr<ov::ICompiledModel> compiled =
-            std::make_shared<ov::npuw::CompiledModel>(model, plugin, variant_config, &pa_blocks);
+            std::make_shared<ov::npuw::CompiledModel>(model, plugin, config, &pa_blocks);
         LOG_INFO("PA: compiled semi-static variant chunk_size=" << chunk_size << " through NPUW");
         variants.emplace(chunk_size, std::move(compiled));
     }
