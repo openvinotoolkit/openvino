@@ -140,6 +140,39 @@ INSTANTIATE_TEST_SUITE_P(
         ReduceCPULayerTest::getTestCaseName
 );
 
+using ReductionType = ov::test::utils::ReductionType;
+
+// Single-axis f32 Min/Max (rank < 6) is executed by ACL.
+// Multi-axis cases are split into single-axis reductions by ConvertReduceMultiAxis.
+const auto reduceNaNAclCases = [] {
+    std::vector<ReduceLayerCPUTestParamSet> cases;
+    for (const auto type : {ReductionType::Min, ReductionType::Max}) {
+        cases.push_back(reduceNaNParams(type, {5}, {0}, {}, "acl"));
+        cases.push_back(reduceNaNParams(type, {33}, {0}, {}, "acl"));
+        cases.push_back(reduceNaNParams(type, {1, 3, 2, 3}, {3}, {nchw}, "acl"));
+        cases.push_back(reduceNaNParams(type, {1, 19, 2, 17}, {1, 2, 3}, {nchw}, "acl"));
+    }
+    return cases;
+}();
+
+INSTANTIATE_TEST_SUITE_P(smoke_ReduceNaN_ACL,
+                         ReduceNaNLayerTest,
+                         testing::ValuesIn(reduceNaNAclCases),
+                         ReduceNaNLayerTest::getTestCaseName);
+
+// 6D input is not supported by ACL, so the reference implementation is used.
+INSTANTIATE_TEST_SUITE_P(smoke_ReduceMaxNaN_ref,
+                         ReduceNaNLayerTest,
+                         testing::Values(reduceNaNParams(ReductionType::Max, {2, 2, 2, 1, 1, 1}, {0, 2}, {}, "ref")),
+                         ReduceNaNLayerTest::getTestCaseName);
+
+INSTANTIATE_TEST_SUITE_P(smoke_ReduceNonFinite,
+                         ReduceNonFiniteLayerTest,
+                         testing::Values(reduceNaNParams(ReductionType::Min, {2, 17}, {1}, {}, "acl"),
+                                         reduceNaNParams(ReductionType::Max, {2, 17}, {1}, {}, "acl"),
+                                         reduceNaNParams(ReductionType::Min, {2, 2, 2, 1, 1, 1}, {0, 2}, {}, "ref")),
+                         ReduceNonFiniteLayerTest::getTestCaseName);
+
 }  // namespace
 }  // namespace Reduce
 }  // namespace test

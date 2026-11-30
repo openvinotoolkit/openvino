@@ -217,6 +217,32 @@ void ReduceNonFiniteLayerTest::generate_inputs(const std::vector<ov::Shape>& sha
     inputs = {{function->get_parameters().front(), input}};
 }
 
+TEST_P(ReduceNaNLayerTest, IgnoreNaN) {
+    runAndCheck();
+}
+
+TEST_P(ReduceNonFiniteLayerTest, KeepsInitialValue) {
+    runAndCheck();
+}
+
+ReduceLayerCPUTestParamSet reduceNaNParams(utils::ReductionType type,
+                                           const ov::Shape& shape,
+                                           const std::vector<int>& axes,
+                                           const std::vector<cpu_memory_format_t>& formats,
+                                           const std::string& impl) {
+    return {basicReduceParams{axes,
+                              ov::test::utils::OpType::VECTOR,
+                              true,
+                              type,
+                              ElementType::f32,
+                              ElementType::dynamic,
+                              ElementType::dynamic,
+                              {{ov::PartialShape(shape), {shape}}}},
+            CPUSpecificParams{formats, formats, {}, impl},
+            emptyFusingSpec,
+            {{ov::hint::inference_precision.name(), ov::element::f32}}};
+}
+
 const std::vector<bool>& keepDims() {
     static const std::vector<bool> keepDims = {
             true,
