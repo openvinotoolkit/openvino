@@ -264,6 +264,7 @@
 #    include "transformations/cpu_opset/arm/pass/convert_group_conv1d.hpp"
 #    include "transformations/cpu_opset/arm/pass/convert_reduce_multi_axis.hpp"
 #    include "transformations/cpu_opset/arm/pass/convert_reduce_no_keep_dims.hpp"
+#    include "transformations/cpu_opset/arm/pass/decompose_reduce_l2_f16.hpp"
 #    include "transformations/cpu_opset/arm/pass/deconv_1d_decomposition.hpp"
 #    include "transformations/cpu_opset/arm/pass/fallback_unsupported_lp_conv_to_fp16.hpp"
 #    include "transformations/cpu_opset/arm/pass/grid_sample_decomposition.hpp"
@@ -617,6 +618,8 @@ void Transformations::PreLpt(const std::vector<ov::element::Type>& defaultPrecis
             return !node::GatedResidual::isSupportedOperation(node, errorMsg);
         },
         ov::pass::GatedResidualReadFusion);
+    // Before ReduceL2Decomposition (CommonOptimizations): an f16 sum of squares overflows before its square root.
+    CPU_REGISTER_PASS_ARM(manager, DecomposeReduceL2F16);
     CPU_REGISTER_PASS_COMMON(manager, ov::pass::CommonOptimizations);
     CPU_REGISTER_PASS_COMMON(manager, ov::pass::KeepConstPrecision, decompression_precisions, false, true);
     CPU_SET_CALLBACK_COMMON(
