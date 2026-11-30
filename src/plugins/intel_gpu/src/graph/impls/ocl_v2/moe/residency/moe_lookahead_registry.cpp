@@ -22,18 +22,27 @@ LookaheadContext::~LookaheadContext() {
         std::fprintf(stderr, "LES_PREDICTOR_RECALL layer=%zu matched=%llu selections=%llu\n", item.first,
                      static_cast<unsigned long long>(item.second.matched), static_cast<unsigned long long>(item.second.selections));
     }
-    m_prefetcher.reset();
-    try {
-        m_compute_stream->finish();
-    } catch (const std::exception& exception) {
-        GPU_DEBUG_INFO << "Lookahead compute teardown failed: " << exception.what() << std::endl;
-    }
+    shutdown();
     std::lock_guard<std::mutex> lock(otd_weight_buffer_mutex);
     for (const auto* handle : m_claimed_otd_weight_buffers) {
         const auto owner = otd_weight_buffer_owners.find(handle);
         if (owner != otd_weight_buffer_owners.end() && owner->second == this) {
             otd_weight_buffer_owners.erase(owner);
         }
+    }
+}
+
+void LookaheadContext::shutdown() noexcept {
+    if (!m_prefetcher) {
+        return;
+    }
+    m_prefetcher.reset();
+    try {
+        m_compute_stream->finish();
+    } catch (const std::exception& exception) {
+        GPU_DEBUG_INFO << "Lookahead compute teardown failed: " << exception.what() << std::endl;
+    } catch (...) {
+        GPU_DEBUG_INFO << "Lookahead compute teardown failed" << std::endl;
     }
 }
 
@@ -432,6 +441,12 @@ std::shared_ptr<LookaheadContext> LookaheadRegistry::acquire(cldnn::network& net
         context = std::make_shared<LookaheadContext>(network);
         entry = context;
     }
+    std::weak_ptr<LookaheadContext> weak_context = context;
+    network.set_shutdown_callback([weak_context] {
+        if (auto live_context = weak_context.lock()) {
+            live_context->shutdown();
+        }
+    });
     return context;
 }
 

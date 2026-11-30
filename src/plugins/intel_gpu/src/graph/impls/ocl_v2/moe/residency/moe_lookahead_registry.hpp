@@ -42,6 +42,7 @@ public:
 
     explicit LookaheadContext(cldnn::network& network);
     ~LookaheadContext();
+    void shutdown() noexcept;
     void build_once(cldnn::network& network);
     const LookaheadLayerDesc* get_next_layer(const cldnn::primitive_inst* current_moe) const;
     ExpertPrefetcher& prefetcher() { return *m_prefetcher; }

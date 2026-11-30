@@ -113,6 +113,38 @@ TEST(moe_les_network, non_moe_graph_preserves_output) {
     }
 }
 
+#ifdef OV_GPU_WITH_OCL_RT
+TEST(moe_les_network, shutdown_callback_runs_before_stream_finish) {
+    auto& engine = get_test_engine();
+    if (engine.type() != cldnn::engine_types::ocl) {
+        GTEST_SKIP() << "Network shutdown callback test requires OpenCL";
+    }
+
+    cldnn::layout layout{cldnn::data_types::f32, cldnn::format::bfyx, {1, 1, 1, 1}};
+    cldnn::topology topology;
+    topology.add(cldnn::input_layout("input", layout));
+    topology.add(cldnn::activation("output", cldnn::input_info("input"), cldnn::activation_func::relu));
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::queue_type(cldnn::QueueTypes::in_order));
+    auto network = std::make_unique<cldnn::network>(engine, topology, config);
+
+    auto gate = std::make_shared<cl::UserEvent>(dynamic_cast<cldnn::ocl::ocl_engine&>(engine).get_cl_context());
+    auto& stream = dynamic_cast<cldnn::ocl::ocl_stream&>(network->get_stream());
+    stream.enqueue_external_barrier({std::make_shared<cldnn::ocl::ocl_event>(*gate)});
+    stream.flush();
+    network->set_shutdown_callback([gate] { gate->setStatus(CL_COMPLETE); });
+
+    auto destroyed = std::async(std::launch::async, [network = std::move(network)]() mutable { network.reset(); });
+    const auto status = destroyed.wait_for(std::chrono::seconds(2));
+    if (status != std::future_status::ready) {
+        gate->setStatus(CL_COMPLETE);
+    }
+    EXPECT_EQ(status, std::future_status::ready);
+    ASSERT_EQ(destroyed.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    destroyed.get();
+}
+#endif
+
 class moe_les_chain : public testing::Test {
 protected:
     std::unique_ptr<cldnn::program> make_program(bool enabled = true) {
