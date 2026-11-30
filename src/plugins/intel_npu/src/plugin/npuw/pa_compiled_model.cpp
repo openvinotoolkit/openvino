@@ -414,9 +414,11 @@ std::shared_ptr<ov::Model> ov::npuw::PACompiledModel::make_lm_head_model(const s
     shape[0] = 1;
     auto rows = std::make_shared<ov::op::v0::Parameter>(gather->get_output_element_type(0), shape);
     gather->output(0).replace(rows->output(0));
-    return std::make_shared<ov::Model>(model->get_results(),
-                                       ov::ParameterVector{rows},
-                                       base_model->get_friendly_name() + "_lm_head");
+    auto lm_head = std::make_shared<ov::Model>(model->get_results(),
+                                               ov::ParameterVector{rows},
+                                               base_model->get_friendly_name() + "_lm_head");
+    lm_head->validate_nodes_and_infer_types();
+    return lm_head;
 }
 
 ov::AnyMap ov::npuw::PACompiledModel::make_variant_config(const ov::AnyMap& properties,
