@@ -4,7 +4,7 @@ applyTo: "**/*.{cpp,hpp,h,cc,cxx},**/CMakeLists.txt,**/*.cmake"
 
 # LTO-only issues (review checklist)
 
-Some problems appear only in LTO builds (`ENABLE_LTO=ON`), and CI does not build with LTO, so catch suspected code in review. Report each as a suspected issue on the exact line; it is confirmed only by an LTO build. Full details and the registry of known issues: `.agents/skills/ov-lto-issues/SKILL.md`. Keep this checklist and that registry in sync.
+Some problems appear only in LTO builds (`ENABLE_LTO=ON`). The only CI job with LTO is the Android (clang) build, so there is no GCC LTO validation; catch suspected code in review. Report each as a suspected issue on the exact line; it is confirmed only by a GCC LTO build. Full details and the registry of known issues: `.claude/skills/ov-lto-issues/SKILL.md` (also reachable as `.agents/skills/ov-lto-issues/SKILL.md`). Keep this checklist and that registry in sync.
 
 Never suggest suppressing a real defect or any production code; suppression is only for false positives in test targets, scoped per target (`PRIVATE`) with a one-line comment.
 
