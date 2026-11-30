@@ -4,6 +4,8 @@
 
 #include "conversion.hpp"
 
+#include <iostream>
+
 #include "gtest/gtest.h"
 #include "internal_properties.hpp"
 #include "utils/cpu_test_utils.hpp"
@@ -16,6 +18,19 @@ using namespace CPUTestUtils;
 
 namespace ov {
 namespace test {
+
+static void trace_fp8_crash(const convertLayerTestParamsSet& params, const char* phase) {
+#if defined(OPENVINO_ARCH_ARM64)
+    const auto& [shapes, input, output, special, cpu_params] = params;
+    if (shapes.first.is_dynamic() && input == ov::element::f16 && output == ov::element::f8e5m2 &&
+        special == SpecialValue::inf) {
+        std::cerr << "[fp8-crash] " << phase << std::endl;
+    }
+#else
+    static_cast<void>(params);
+    static_cast<void>(phase);
+#endif
+}
 
 static std::string special_value_to_string(const ov::test::SpecialValue& value) {
     if (value == SpecialValue::none) {
@@ -86,6 +101,7 @@ bool ConvertCPULayerTest::isInOutPrecisionSupported(ov::element::Type inPrc, ov:
 }
 
 void ConvertCPULayerTest::SetUp() {
+    trace_fp8_crash(GetParam(), "setup start");
     targetDevice = ov::test::utils::DEVICE_CPU;
     const auto& [shapes, _inPrc, _outPrc, _special_value, cpuParams] = GetParam();
     inPrc = _inPrc;
@@ -158,6 +174,7 @@ void ConvertCPULayerTest::SetUp() {
 }
 
 void ConvertCPULayerTest::generate_inputs(const std::vector<ov::Shape>& targetInputStaticShapes) {
+    trace_fp8_crash(GetParam(), "generate inputs");
     if (outPrc != ov::element::nf4 && special_value == ov::test::SpecialValue::none) {
         SubgraphBaseTest::generate_inputs(targetInputStaticShapes);
         return;
@@ -200,6 +217,7 @@ void ConvertCPULayerTest::validate_out_prc() const {
 }
 
 void ConvertCPULayerTest::validate() {
+    trace_fp8_crash(GetParam(), "validate start");
     if (outPrc == ov::element::nf4) {
         // Use custom bit-exact validation, because common tests infra doesn't support 4bits tensors comparision
         auto actualOutputs = get_plugin_outputs();
@@ -231,6 +249,7 @@ void ConvertCPULayerTest::validate() {
     }
 
     SubgraphBaseTest::validate();
+    trace_fp8_crash(GetParam(), "validate complete");
 }
 
 void ConvertToBooleanCPULayerTest::validate_out_prc() const {
@@ -292,8 +311,11 @@ void ConvertToBooleanCPULayerTest::generate_inputs(const std::vector<ov::Shape>&
 }
 
 TEST_P(ConvertCPULayerTest, CompareWithRefs) {
+    trace_fp8_crash(GetParam(), "run start");
     run();
+    trace_fp8_crash(GetParam(), "implementation check start");
     CheckPluginRelatedResults(compiledModel, std::set<std::string>{"Convert", "Subgraph"});
+    trace_fp8_crash(GetParam(), "implementation check complete");
 }
 
 TEST_P(ConvertToBooleanCPULayerTest, CompareWithRefs) {
