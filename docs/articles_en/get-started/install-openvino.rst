@@ -20,9 +20,9 @@ Install OpenVINO™ 2026.5
 
 .. raw:: html
 
-   <script type="module" crossorigin src="../_static/selector-tool/assets/index-klvebykp.js"></script>
+   <script type="module" crossorigin src="../_static/selector-tool/assets/index-c1lfn3bk.js"></script>
    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-   <iframe id="selector" src="../_static/selector-tool/selector-30c413f.html" style="width: 100%; border: none" title="Download Intel® Distribution of OpenVINO™ Toolkit"></iframe>
+   <iframe id="selector" src="../_static/selector-tool/selector-50d69c8.html" style="width: 100%; border: none" title="Download Intel® Distribution of OpenVINO™ Toolkit"></iframe>
 
 OpenVINO 2026.5, described here, is not a Long-Term-Support version!
 All currently supported versions are:
