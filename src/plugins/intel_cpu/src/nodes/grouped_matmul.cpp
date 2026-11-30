@@ -202,7 +202,7 @@ void GroupedMatMul::initSupportedPrimitiveDescriptors() {
     // GroupedMatMul-17 has no bias; the empty slot is what the executor's make_bias_md() expects
     descs[ARG_BIAS] = MemoryDescUtils::makeEmptyDesc();
     for (auto arg_id : {ARG_GMM_OFFSETS, ARG_GMM_SCALES, ARG_GMM_ZP}) {
-        if (descs.count(arg_id) == 0) {
+        if (!descs.contains(arg_id)) {
             descs[arg_id] = MemoryDescUtils::makeEmptyDesc();
         }
     }
@@ -219,7 +219,7 @@ void GroupedMatMul::initSupportedPrimitiveDescriptors() {
         node_config.inConfs.resize(src_types.size());
 
         for (const auto& [arg_id, port_id] : m_atoi) {
-            if (node_descriptors.count(arg_id)) {
+            if (node_descriptors.contains(arg_id)) {
                 node_config.inConfs[port_id] = PortConfig{node_descriptors.at(arg_id)};
             }
         }
@@ -236,7 +236,7 @@ void GroupedMatMul::createPrimitive() {
     }
 
     for (auto arg_id : {ARG_BIAS, ARG_GMM_OFFSETS, ARG_GMM_SCALES, ARG_GMM_ZP}) {
-        if (m_memory.count(arg_id) == 0) {
+        if (!m_memory.contains(arg_id)) {
             m_memory[arg_id] = MemoryDescUtils::makeEmptyMemory(context);
         }
     }

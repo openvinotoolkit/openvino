@@ -8,6 +8,7 @@
 #include <sstream>
 #include <string>
 
+#include "common_test_utils/common_utils.hpp"
 #include "common_test_utils/ov_tensor_utils.hpp"
 #include "common_test_utils/subgraph_builders/weights_decompression_builders.hpp"
 #include "gtest/gtest.h"
@@ -45,16 +46,6 @@ std::string shapes_to_string(const GroupedMatMulShapeParams& shape_params) {
     return result.str();
 }
 
-std::string config_to_string(const ov::AnyMap& config) {
-    std::ostringstream result;
-    result << "config=(";
-    for (const auto& [key, value] : config) {
-        result << key << "=" << value.as<std::string>() << "_";
-    }
-    result << ")";
-    return result.str();
-}
-
 // bf16 is requested through the property, not through the model precision: the compression pass runs
 // before Graph::EnforceInferencePrecision, so it has to see f32 activations at conversion time.
 ov::element::Type configured_inference_precision(const ov::AnyMap& config) {
@@ -66,12 +57,16 @@ ov::element::Type configured_inference_precision(const ov::AnyMap& config) {
 
 // ---- GroupedMatMulLayerCPUTest ----------------------------------------------------------------
 
-std::string GroupedMatMulLayerCPUTest::get_test_case_name(const testing::TestParamInfo<GroupedMatMulCPUTestParams>& obj) {
+std::string GroupedMatMulLayerCPUTest::get_test_case_name(
+    const testing::TestParamInfo<GroupedMatMulCPUTestParams>& obj) {
     const auto& [shape_params, act_type, config, cpu_params] = obj.param;
     std::ostringstream result;
     result << shapes_to_string(shape_params);
     result << "ActET=" << act_type << "_";
-    result << config_to_string(config);
+    {
+        using ov::test::utils::operator<<;
+        result << "config=" << config;
+    }
     result << CPUTestsBase::getTestCaseName(cpu_params);
     return result.str();
 }
@@ -143,7 +138,10 @@ std::string GroupedMatMulCompressedLayerCPUTest::get_test_case_name(
     result << "Reshape=" << reshape_on_decomp << "_";
     result << "GrpSz=" << group_size << "_";
     result << "Compressed=" << expect_compressed << "_";
-    result << config_to_string(config);
+    {
+        using ov::test::utils::operator<<;
+        result << "config=" << config;
+    }
     result << CPUTestsBase::getTestCaseName(cpu_params);
     return result.str();
 }

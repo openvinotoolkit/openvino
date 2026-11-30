@@ -6,9 +6,9 @@
 
 namespace ov::test::grouped_matmul {
 
-using ov::test::utils::DecompressionType;
 using CPUTestUtils::CPUSpecificParams;
 using CPUTestUtils::CPUTestsBase;
+using ov::test::utils::DecompressionType;
 
 namespace {
 
@@ -16,10 +16,12 @@ namespace {
 // picks for the [M, K] x [N, K] shape of a single group.
 const std::vector<CPUSpecificParams>& filter_specific_params_brgemm() {
     if (ov::with_cpu_x86_avx512_core()) {
-        const static std::vector<CPUSpecificParams> specific_params{CPUSpecificParams{{}, {}, {"brgemm_avx512"}, "brgemm_avx512"}};
+        const static std::vector<CPUSpecificParams> specific_params{
+            CPUSpecificParams{{}, {}, {"brgemm_avx512"}, "brgemm_avx512"}};
         return specific_params;
     } else if (ov::with_cpu_x86_avx2()) {
-        const static std::vector<CPUSpecificParams> specific_params{CPUSpecificParams{{}, {}, {"brgemm_avx2"}, "brgemm_avx2"}};
+        const static std::vector<CPUSpecificParams> specific_params{
+            CPUSpecificParams{{}, {}, {"brgemm_avx2"}, "brgemm_avx2"}};
         return specific_params;
     } else {
         const static std::vector<CPUSpecificParams> specific_params{};
@@ -36,7 +38,8 @@ const std::vector<CPUSpecificParams>& filter_specific_params_jit_gemm() {
 // bf16 comes from the inference_precision property (see the test class), so the impl type is not checked.
 const std::vector<CPUSpecificParams>& filter_specific_params_bf16() {
     if (ov::with_cpu_x86_bfloat16()) {
-        const static std::vector<CPUSpecificParams> specific_params{CPUSpecificParams{{}, {}, {}, CPUTestsBase::any_type}};
+        const static std::vector<CPUSpecificParams> specific_params{
+            CPUSpecificParams{{}, {}, {}, CPUTestsBase::any_type}};
         return specific_params;
     } else {
         const static std::vector<CPUSpecificParams> specific_params{};
@@ -62,16 +65,18 @@ const std::vector<DecompressionType> sub_decompression_types = {DecompressionTyp
 // 3D x 3D: A:[G,M,K] x B:[G,N,K] -> [G,M,N], dynamic M dim.
 const std::vector<GroupedMatMulShapeParams> shapes_3d = {
     {{ov::PartialShape{4, -1, 128}, {{4, 8, 128}, {4, 1, 128}, {4, 16, 128}}}, {4, 256, 128}, {}},
-    {{ov::PartialShape{8, -1, 256}, {{8, 4, 256}, {8, 1, 256}}}, {8, 512, 256}, {}}
-};
+    {{ov::PartialShape{8, -1, 256}, {{8, 4, 256}, {8, 1, 256}}}, {8, 512, 256}, {}}};
 
 // 2D x 3D: A:[T,K] x B:[G,N,K] + offsets[G] -> [T,N], dynamic T dim. Includes inactive experts.
 const std::vector<GroupedMatMulShapeParams> shapes_2d = {
-    {{ov::PartialShape{-1, 128}, {{16, 128}, {32, 128}, {8, 128}}}, {4, 256, 128}, TokensPerExpert{{8, 0, 8, 0}, {0, 16, 0, 16}, {4, 4, 0, 0}}},
+    {{ov::PartialShape{-1, 128}, {{16, 128}, {32, 128}, {8, 128}}},
+     {4, 256, 128},
+     TokensPerExpert{{8, 0, 8, 0}, {0, 16, 0, 16}, {4, 4, 0, 0}}},
     {{ov::PartialShape{-1, 128}, {{12, 128}, {20, 128}}}, {4, 256, 128}, TokensPerExpert{{4, 5, 3, 0}, {0, 7, 6, 7}}},
     {{ov::PartialShape{-1, 128}, {{1, 128}}}, {4, 256, 128}, TokensPerExpert{{0, 1, 0, 0}}},
-    {{ov::PartialShape{-1, 256}, {{16, 256}, {32, 256}}}, {8, 512, 256}, TokensPerExpert{{4, 2, 2, 2, 2, 2, 1, 1}, {2, 6, 4, 4, 4, 4, 4, 4}}}
-};
+    {{ov::PartialShape{-1, 256}, {{16, 256}, {32, 256}}},
+     {8, 512, 256},
+     TokensPerExpert{{4, 2, 2, 2, 2, 2, 1, 1}, {2, 6, 4, 4, 4, 4, 4, 4}}}};
 
 const ov::AnyMap empty_plugin_config{};
 
@@ -123,7 +128,6 @@ INSTANTIATE_TEST_SUITE_P(smoke_2D,
                                             ::testing::ValuesIn(filter_specific_params_brgemm())),
                          GroupedMatMulCompressedLayerCPUTest::get_test_case_name);
 
-
 // N == 1 is rejected by GroupedMatMul::isSupportedCompressedOperation, so the compression pass is
 // vetoed: the dequantization subgraph is folded and the native node runs on plain f32 weights.
 const std::vector<GroupedMatMulShapeParams> shapes_no_decompression_impl = {
@@ -146,7 +150,6 @@ INSTANTIATE_TEST_SUITE_P(smoke_NoDecompressionImpl,
                                             ::testing::Values(empty_plugin_config),
                                             ::testing::ValuesIn(filter_specific_params_jit_gemm())),
                          GroupedMatMulCompressedLayerCPUTest::get_test_case_name);
-
 
 // Corner cases: odd K, non-power-of-2 N
 const std::vector<GroupedMatMulShapeParams> shapes_corner_cases = {
@@ -178,7 +181,6 @@ INSTANTIATE_TEST_SUITE_P(smoke_Compressed_CornerCases,
                                             ::testing::ValuesIn(filter_specific_params_brgemm())),
                          GroupedMatMulCompressedLayerCPUTest::get_test_case_name);
 
-
 // BF16
 INSTANTIATE_TEST_SUITE_P(smoke_2D_bf16,
                          GroupedMatMulLayerCPUTest,
@@ -203,7 +205,6 @@ INSTANTIATE_TEST_SUITE_P(smoke_2D_bf16,
                                             ::testing::Values(bf16_config),
                                             ::testing::ValuesIn(filter_specific_params_bf16())),
                          GroupedMatMulCompressedLayerCPUTest::get_test_case_name);
-
 
 // Routing corner cases of the 2D x 3D form: a single token, all tokens funnelled into one expert
 // (first / last), and exactly one token per expert.
@@ -236,7 +237,6 @@ INSTANTIATE_TEST_SUITE_P(smoke_Compressed_RoutingEdgeCases,
                                             ::testing::Values(empty_plugin_config),
                                             ::testing::ValuesIn(filter_specific_params_brgemm())),
                          GroupedMatMulCompressedLayerCPUTest::get_test_case_name);
-
 
 // Dynamic quantization of activations (requires VNNI): u3 / u4 weights
 const std::vector<ov::element::Type> dyn_quant_weights_precisions = {ov::element::u4, ov::element::u3, ov::element::u8};

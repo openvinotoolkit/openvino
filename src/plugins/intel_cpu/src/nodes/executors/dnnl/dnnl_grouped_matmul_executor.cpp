@@ -47,7 +47,10 @@ GroupedMatMulDnnlExecutor::GroupedMatMulDnnlExecutor(const GroupedMatMulAttrs& a
     const auto& wei_dims = memory.at(ARG_GMM_WEIGHTS)->getShape().getStaticDims();
     const dnnl::memory::dim K = wei_dims[wei_dims.size() - 1];
 
-    auto gemv = utils::prepare_gemv_inner_product(memory, context, attrs.dynamic_quantization_group_size, {ov::element::u3, ov::element::u4, ov::element::u8});
+    auto gemv = utils::prepare_gemv_inner_product(memory,
+                                                  context,
+                                                  attrs.dynamic_quantization_group_size,
+                                                  {ov::element::u3, ov::element::u4, ov::element::u8});
     m_weights_memory = std::move(gemv.weights);
     m_scales_memory = std::move(gemv.scales);
     m_zp_memory = std::move(gemv.zp);

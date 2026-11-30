@@ -29,18 +29,19 @@ protected:
     void validate() override;
 };
 
-using GroupedMatMulCompressedCPUTestParams = std::tuple<GroupedMatMulShapeParams,
-                                                        ov::element::Type,                           // activation precision
-                                                        ov::element::Type,                           // weights (compressed) precision
-                                                        ov::element::Type,                           // decompression precision
-                                                        ov::element::Type,                           // scale precision
-                                                        ov::test::utils::DecompressionType,          // multiply type
-                                                        ov::test::utils::DecompressionType,          // subtract type
-                                                        bool,                                        // reshape on decompression constants
-                                                        int,                                         // decompression group size (-1 = per-OC)
-                                                        bool,                                        // expect the compressed primitive
-                                                        ov::AnyMap,                                  // additional plugin config
-                                                        CPUTestUtils::CPUSpecificParams>;            // expected impl type / layouts
+using GroupedMatMulCompressedCPUTestParams =
+    std::tuple<GroupedMatMulShapeParams,
+               ov::element::Type,                   // activation precision
+               ov::element::Type,                   // weights (compressed) precision
+               ov::element::Type,                   // decompression precision
+               ov::element::Type,                   // scale precision
+               ov::test::utils::DecompressionType,  // multiply type
+               ov::test::utils::DecompressionType,  // subtract type
+               bool,                                // reshape on decompression constants
+               int,                                 // decompression group size (-1 = per-OC)
+               bool,                                // expect the compressed primitive
+               ov::AnyMap,                          // additional plugin config
+               CPUTestUtils::CPUSpecificParams>;    // expected impl type / layouts
 
 class GroupedMatMulCompressedLayerCPUTest : public testing::WithParamInterface<GroupedMatMulCompressedCPUTestParams>,
                                             virtual public GroupedMatMulCompressedBase,

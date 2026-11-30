@@ -88,9 +88,10 @@ TEST_P(GatherMatmulDstPrecisionTest, OutputFollowsDstPrecision) {
     Config conf;
     conf.rtCacheCapacity = 100;
     auto graph_context = std::make_shared<GraphContext>(conf, std::make_shared<WeightsSharing>(), false);
-    auto context = std::make_shared<const ExecutorContext>(graph_context,
-                                                            std::vector<impl_desc_type>{},
-                                                            std::make_shared<std::unordered_map<std::string, MemoryPtr>>());
+    auto context =
+        std::make_shared<const ExecutorContext>(graph_context,
+                                                std::vector<impl_desc_type>{},
+                                                std::make_shared<std::unordered_map<std::string, MemoryPtr>>());
     const auto& eng = graph_context->getEngine();
 
     auto src = make_memory(eng, src_prc, {TOPK, M, K});

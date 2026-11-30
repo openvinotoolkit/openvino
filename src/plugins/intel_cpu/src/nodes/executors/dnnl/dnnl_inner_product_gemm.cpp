@@ -383,10 +383,8 @@ GemvInnerProduct prepare_gemv_inner_product(const MemoryArgs& memory,
 
     const auto src_precision = src_memory->getDesc().getPrecision();
     const auto weights_precision = weights_memory->getDesc().getPrecision();
-    // The primitive output follows the ARG_DST precision, not the source precision, and the two can differ
-    // (e.g. bf16 source -> f32 destination). Callers' temporary output buffers and the copy back to dst must
-    // therefore use the destination precision and element size, otherwise the primitive overflows the buffer
-    // and only part of each row is copied. Covered by gathermatmul_dst_precision_test.cpp.
+    // The output follows the ARG_DST precision, which can differ from the source (e.g. bf16 -> f32): the
+    // temporary output buffer and the copy back to dst use it too.
     const auto dst_precision = memory.at(ARG_DST)->getDesc().getPrecision();
 
     const auto& wei_dims = weights_memory->getShape().getStaticDims();

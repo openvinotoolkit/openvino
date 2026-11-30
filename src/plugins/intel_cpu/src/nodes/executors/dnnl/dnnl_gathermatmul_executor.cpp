@@ -50,7 +50,8 @@ GatherMatmulDnnlExecutor::GatherMatmulDnnlExecutor(const GatherMatmulAttrs& attr
     m_bf16AmxMode =
         (src_precision == ov::element::bf16 && dnnl::impl::cpu::x64::mayiuse(dnnl::impl::cpu::x64::avx512_core_amx));
 
-    auto gemv = utils::prepare_gemv_inner_product(memory, context, attrs.dynamicQuantizationGroupSize, {ov::element::u3});
+    auto gemv =
+        utils::prepare_gemv_inner_product(memory, context, attrs.dynamicQuantizationGroupSize, {ov::element::u3});
     m_weightsMemory = std::move(gemv.weights);
     m_scalesMemory = std::move(gemv.scales);
     m_zpMemory = std::move(gemv.zp);

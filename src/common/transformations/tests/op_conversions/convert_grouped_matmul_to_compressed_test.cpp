@@ -99,16 +99,16 @@ TEST_P(ConvertGMMToCompressed, StructureValuesAndGroups) {
     // [G, N, K]; with it they are stored planar and transposed back to mat_b = [G, N, K].
     auto weights_subgraph =
         ov::test::utils::initMatMulDecompressionSubgraph(ov::Shape{G_EXPERTS, K, N},
-                                                                   p.group_size,
-                                                                   ov::element::f32,
-                                                                   p.weights_type,
-                                                                   ov::element::f32,
-                                                                   ov::element::f32,
-                                                                   !p.has_transpose, /*transpose_weights=*/
-                                                                   p.multiply_type,
-                                                                   p.subtract_type,
-                                                                   p.reshape_on_decompression_constant,
-                                                                   p.has_transpose /*insert_transpose_node=*/);
+                                                         p.group_size,
+                                                         ov::element::f32,
+                                                         p.weights_type,
+                                                         ov::element::f32,
+                                                         ov::element::f32,
+                                                         !p.has_transpose, /*transpose_weights=*/
+                                                         p.multiply_type,
+                                                         p.subtract_type,
+                                                         p.reshape_on_decompression_constant,
+                                                         p.has_transpose /*insert_transpose_node=*/);
     ASSERT_EQ(weights_subgraph->get_output_shape(0), (ov::Shape{G_EXPERTS, N, K}));
 
     ov::ParameterVector params;

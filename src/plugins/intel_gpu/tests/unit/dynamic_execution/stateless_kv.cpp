@@ -456,6 +456,7 @@ TEST(stateless_kv_runtime, swa_runtime_state_refresh) {
     const auto run_and_check = [&](int64_t absolute_past_len, bool expected_rolling) {
         set_values<int64_t>(past_len, {absolute_past_len});
         network.execute();
+        network.get_stream().finish();
 
         const auto instance = std::dynamic_pointer_cast<cldnn::stateless_kv_inst>(network.get_primitive("stateless_kv"));
         ASSERT_NE(instance, nullptr);
