@@ -229,6 +229,21 @@ TEST(GGUFWeight, MoeExpertWeightsRequantizeToQ8_0Groups) {
     }
 }
 
+TEST(GGUFWeight, MoeExpertRequantKeepsF32ArithmeticOutsideF16Range) {
+    // One Q6_K block: d = 32, sub-scales 127, codes -32, so every weight is -130048.
+    std::vector<uint8_t> block(210, 0);
+    std::fill(block.begin() + 192, block.begin() + 208, static_cast<uint8_t>(127));
+    const uint16_t d = ov::float16(32.f).to_bits();
+    std::memcpy(block.data() + 208, &d, sizeof(d));
+    const auto node = make_weight_node(bytes_to_u8_tensor(block), "Q6_K", {1, 256}, "blk.0.ffn_down_exps.weight");
+    const auto model = std::make_shared<ov::Model>(ov::OutputVector{node}, ov::ParameterVector{});
+    EXPECT_EQ(weight_layout(model).scale_groups, 256 / 32);
+    const auto out = run_on_cpu(model, {});
+    ASSERT_EQ(out.get_size(), 256);
+    for (size_t i = 0; i < out.get_size(); ++i)
+        ASSERT_EQ(out.data<float>()[i], -130048.f) << i;
+}
+
 TEST(GGUFWeight, DenseQ6KKeepsGroup16Scales) {
     const auto bytes = load_npy<uint8_t>("q6_k_qbytes");
     const auto node = make_weight_node(bytes_to_u8_tensor(bytes), "Q6_K", {kRows, kCols}, "blk.0.ffn_down.weight");

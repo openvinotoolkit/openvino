@@ -641,6 +641,7 @@ void notify_lossy_weight_approximation(LossyWeightApproximation kind) {
     static std::once_flag zero_point_once;
     static std::once_flag q5_k_zero_point_once;
     static std::once_flag q5_k_symmetric_once;
+    static std::once_flag expert_q8_0_once;
 
     switch (kind) {
     case LossyWeightApproximation::Q8_0_C_REQUANT:
@@ -667,6 +668,15 @@ void notify_lossy_weight_approximation(LossyWeightApproximation kind) {
                          "to symmetric int8 with one f16 scale per 32 weights and no zero point. This adds "
                          "quantization error, so results may differ from the original GGUF weights. "
                          "Reported once per process."
+                      << std::endl;
+        });
+        break;
+    case LossyWeightApproximation::EXPERT_Q8_0_REQUANT:
+        std::call_once(expert_q8_0_once, [] {
+            std::cerr << "[GGUF] accuracy notice: Q6_K / Q5_1 MoE expert weights are faithfully decoded and "
+                         "requantized to symmetric int8 with one f16 scale per 32 weights, the grouping GPU expert "
+                         "matmuls require. This adds quantization error, so results may differ slightly from the "
+                         "original GGUF weights. Reported once per process."
                       << std::endl;
         });
         break;
@@ -718,6 +728,7 @@ bool needs_expert_q8_0_requant(const WeightTensors& t, GgufTensorType qtype, con
 }
 
 WeightTensors requantize_extracted_q8_0_groups(const WeightTensors& t) {
+    notify_lossy_weight_approximation(LossyWeightApproximation::EXPERT_Q8_0_REQUANT);
     const auto& shape = t.weight.get_shape();
     const size_t cols = shape.back();
     const size_t rows = ov::shape_size(shape) / cols;
@@ -754,8 +765,12 @@ std::shared_ptr<ov::Node> make_weight_node(const WeightTensors& tensors,
                                            GgufTensorType qtype,
                                            const std::string& name) {
     OPENVINO_ASSERT(tensors.weight, "[GGUF] missing weight tensor: ", name);
-    if (needs_expert_q8_0_requant(tensors, qtype, name))
-        return make_weight_node(requantize_extracted_q8_0_groups(tensors), GGUF_TYPE_Q8_0, name);
+    if (needs_expert_q8_0_requant(tensors, qtype, name)) {
+        // Keep the source's explicit f32 arithmetic: an f16 multiply can overflow finite weights.
+        auto node = make_compressed(requantize_extracted_q8_0_groups(tensors), ov::element::i8, true);
+        node->set_friendly_name(name);
+        return node;
+    }
     const auto format = get_weight_format(qtype, tensors.weight, tensors.zero_point, name);
     OPENVINO_ASSERT(!format.has_scales() || tensors.scales, "[GGUF] missing scales tensor: ", name);
     OPENVINO_ASSERT(!format.has_zero_point() || tensors.zero_point, "[GGUF] missing zero-point tensor: ", name);

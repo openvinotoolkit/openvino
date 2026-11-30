@@ -71,7 +71,9 @@ Matrix multiplication consumers keep their `u2` representation, including tied w
 The usual graph is `Convert -> [Subtract] -> Multiply -> Reshape -> Convert(F32)`. Decompression
 uses the scale's element type, normally F16. Q6_K, Q8_1 and formats with fractional F16 zero points
 and code widths of at least four bits instead perform subtraction/multiplication in F32.
-Q8_K uses F32 scales and thus F32 arithmetic. MXFP4 uses an F16 multiply. A final F32 output
+Q8_K uses F32 scales and thus F32 arithmetic. Q6_K and Q5_1 MoE expert weights requantized to
+i8 (see [MoE expert weights](#moe-expert-weights)) keep the F32 arithmetic of their source format.
+MXFP4 uses an F16 multiply. A final F32 output
 does not undo rounding in earlier F16 operations, and does not imply that a full F32 weight
 buffer is stored by the frontend.
 
@@ -106,9 +108,11 @@ The type columns describe extracted tensors; their decompression or Convert outp
 | Q4_K, fractional zero point | 256 | 144 | `u4` | `f16` | `f16` | `128 + 16 + 16` = 160 | +11.1% |
 | Q5_0 | 32 | 22 | `i8` | `f16` | — | `32 + 2` = 34 | +54.5% |
 | Q5_1 | 32 | 24 | `i8` | `f16` | `f16` | `32 + 2 + 2` = 36 | +50.0% |
+| Q5_1, MoE expert (`*_exps`) | 32 | 24 | `i8` | `f16` | — | `32 + 2` = 34 | +41.7% |
 | Q5_K, ordinary matrix | 256 | 176 | `i8` | `f16` | — | `256 + 16` = 272 | +54.5% |
 | Q5_K, fractional zero point | 256 | 176 | `u8` | `f16` | `f16` | `256 + 16 + 16` = 288 | +63.6% |
 | Q6_K | 256 | 210 | `i8` | `f16` | — | `256 + 32` = 288 | +37.1% |
+| Q6_K, MoE expert (`*_exps`) | 256 | 210 | `i8` | `f16` | — | `256 + 16` = 272 | +29.5% |
 | Q8_0 | 32 | 34 | `i8` | `f16` | — | `32 + 2` = 34 | 0% |
 | Q8_1 | 32 | 36 | `i8` | `f16` | — | `32 + 2` = 34 | -5.6% |
 | Q8_K | 256 | 292 | `i8` | `f32` | — | `256 + 4` = 260 | -11.0% |
@@ -227,6 +231,7 @@ in F32; import uses zero point 0 when `d` is zero.
 
 Both widen five-bit codes to one byte per weight without code requantization. Q5_1 has the
 affine scale/zero-point limitations described in [graph conventions](#storage-and-graph-conventions).
+Q5_1 MoE expert weights are requantized instead; see [MoE expert weights](#moe-expert-weights).
 
 ### Q3_K
 
@@ -248,7 +253,8 @@ explicitly converts codes and scales to F32 before multiplying.
 
 Code values are preserved, but widening to eight bits and expanding sub-scales increases storage.
 F32 graph arithmetic avoids an F16 multiply, but the combined scales have already been rounded
-to F16 at import.
+to F16 at import. Q6_K MoE expert weights are requantized to 32-weight groups; see
+[MoE expert weights](#moe-expert-weights).
 
 ### Q8_0, Q8_1 and Q8_K
 
@@ -328,6 +334,22 @@ Q4_1 stores `F16 d | F16 m | 16 code bytes` for 32 weights, with values `d*q + m
 The fractional path reorders its `u4` codes, copies `d` and stores F16 zero point `-m/d`,
 then decompresses in F32 with the common affine limitations. The integer path uses the Q4_K
 group requantizer described above with offset `-m`, reducing metadata by one byte per group.
+
+## MoE expert weights
+
+Q6_K and Q5_1 MoE expert weights (tensor names containing `_exps`) are decoded and requantized
+to symmetric `i8` with one F16 scale per 32 weights and no zero point. Each group uses
+`F16(max(abs(value))/127)` and codes rounded against that stored scale. GPU expert matmuls run
+8-bit expert weights through oneDNN grouped matmul, which needs scale groups that are a multiple
+of 32 and an integer zero point; native Q6_K has 16-weight groups and Q5_1 a fractional zero point.
+Conversion does not know the target device, so CPU and exported models use the same representation.
+
+The requantization adds one Q8_0-sized rounding step. On Inkling-2-Mini experts the relative RMS
+error against BF16 rises from 1.8% to 1.9-2.0% for Q6_K, and from 3.82% to 3.86% for Q5_1
+quantized from the same BF16 weights. The
+graph keeps F32 decompression arithmetic, so finite weights outside the F16 range stay finite.
+The new scales are at most 32/127 of the largest source scale in the group. Dense Q6_K and Q5_1
+weights keep their native representation.
 
 ## MXFP4
 
