@@ -1678,8 +1678,11 @@ TEST_F(AutoDynamicInactiveDeviceReleaseTest, model_level_queries_run_concurrentl
 TEST_F(AutoDynamicInactiveDeviceReleaseTest, only_reloadable_inactive_devices_are_released_across_three_devices) {
     track_gpu0_with_cache_blob();
     track_gpu1();
-    // a background pre-compilation of GPU.1 would replace the tracked model of the on-demand compilation
-    ON_CALL(*core, device_supports_model_caching(StrEq("GPU.1"))).WillByDefault(Return(false));
+    // caching is off for GPU.1 only, so it cannot be reloaded and is not pre-compiled in the background either
+    ON_CALL(*core, get_property(StrEq("GPU.1"), StrEq(ov::cache_dir.name()), _))
+        .WillByDefault(Return(ov::Any(std::string{})));
+    ON_CALL(*core, get_property(StrEq("GPU.1"), StrEq(ov::cache_path.name()), _))
+        .WillByDefault(Return(ov::Any(std::filesystem::path{})));
     config.insert(ov::intel_auto::compile_for_all(true));
     expect_selected_devices({"GPU.0", "GPU.1", "CPU", "GPU.0", "GPU.1", "CPU"});
     std::shared_ptr<ov::ICompiledModel> compiled_model;

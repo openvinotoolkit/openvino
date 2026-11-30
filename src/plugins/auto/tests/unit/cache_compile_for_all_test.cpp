@@ -1074,10 +1074,27 @@ TEST_F(AutoCachePrecompileTest, skipsDeviceWithCachingDisabled) {
     EXPECT_EQ(npu_count.load(), 0);
 }
 
-TEST_F(AutoCachePrecompileTest, skipsDeviceWithoutModelCachingSupport) {
+TEST_F(AutoCachePrecompileTest, throwsForAnExplicitDeviceWithoutModelCachingSupport) {
     set_global_cache("test_cache_dir");
     ON_CALL(*core, device_supports_model_caching(StrEq("NPU"))).WillByDefault(Return(false));
     set_devices({cpu_device, "GPU.0", "NPU", actual_device});
+    use_default_startup_compilation();
+    config.insert(ov::intel_auto::compile_for_all(true));
+
+    try {
+        plugin->compile_model(model, config);
+        FAIL() << "compile_for_all must reject a candidate device that cannot cache";
+    } catch (const ov::Exception& ex) {
+        EXPECT_NE(std::string(ex.what()).find("NPU"), std::string::npos) << ex.what();
+    }
+}
+
+TEST_F(AutoCachePrecompileTest, dropsAnAutoSelectedDeviceWithoutModelCachingSupport) {
+    set_global_cache("test_cache_dir");
+    ON_CALL(*core, device_supports_model_caching(StrEq("NPU"))).WillByDefault(Return(false));
+    set_devices({cpu_device, "GPU.0", "NPU", actual_device});
+    // no device list from the user, AUTO picks the candidates itself
+    config.erase(ov::device::priorities.name());
     use_default_startup_compilation();
     std::atomic<int> gpu_count{0};
     std::atomic<int> npu_count{0};
@@ -1098,7 +1115,7 @@ TEST_F(AutoCachePrecompileTest, skipsDeviceWithoutModelCachingSupport) {
         return gpu_count.load() == 1;
     }));
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
-    // a compilation of a device that cannot write a blob would be wasted
+    // it is not a candidate, so it is neither pre-compiled nor selected
     EXPECT_EQ(npu_count.load(), 0);
 }
 

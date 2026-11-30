@@ -461,6 +461,35 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model_impl(const std::filesy
         // AUTO / MULTI don't support caching explicitly, but can redirect this functionality to actual HW plugin
         LOG_INFO_TAG("compile model with model path");
     }
+    const auto has_user_blob_id = [&full_property](const std::vector<DeviceInformation>& devices) {
+        return CacheManager::has_user_blob_id(full_property) ||
+               std::any_of(devices.begin(), devices.end(), [](const DeviceInformation& device) {
+                   return CacheManager::has_user_blob_id(device.config);
+               });
+    };
+    // compile_for_all compiles every candidate for its cache, so a device that cannot cache has no place in the list
+    if (load_config.get_property(ov::intel_auto::compile_for_all) && !is_cumulative &&
+        !has_user_blob_id(support_devices)) {
+        std::vector<DeviceInformation> cacheable_devices;
+        for (const auto& device : support_devices) {
+            const bool is_cpu = ov::DeviceIDParser(device.device_name).get_device_name() == "CPU";
+            if (is_cpu || CacheManager::device_supports_caching(*get_core(), device.device_name)) {
+                cacheable_devices.push_back(device);
+            } else if (!priorities.empty()) {
+                OPENVINO_THROW(ov::intel_auto::compile_for_all.name(),
+                               " requires every candidate device to support model caching, but ",
+                               device.device_name,
+                               " does not");
+            } else {
+                LOG_INFO_TAG("compile_for_all: device %s does not support model caching, it is not a candidate",
+                             device.device_name.c_str());
+            }
+        }
+        OPENVINO_ASSERT(!cacheable_devices.empty(),
+                        ov::intel_auto::compile_for_all.name(),
+                        " found no candidate device that supports model caching");
+        support_devices = std::move(cacheable_devices);
+    }
     if (!is_cumulative) {
         devices_with_priority = get_valid_device(support_devices, model_precision);
     }
@@ -634,13 +663,7 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model_impl(const std::filesy
                 precompile_candidates.push_back(&device);
         }
         // A user blob ID does not identify a device, so blobs compiled for other devices would overwrite each other.
-        const bool has_blob_id =
-            CacheManager::has_user_blob_id(full_property) ||
-            std::any_of(auto_s_context->m_device_priorities_initial.begin(),
-                        auto_s_context->m_device_priorities_initial.end(),
-                        [](const DeviceInformation& device) {
-                            return CacheManager::has_user_blob_id(device.config);
-                        });
+        const bool has_blob_id = has_user_blob_id(auto_s_context->m_device_priorities_initial);
         if (is_cumulative || has_blob_id) {
             LOG_WARNING_TAG("compile_for_all is ignored: %s",
                             is_cumulative ? "not supported in cumulative mode" : "not supported with ov::cache_blob_id");

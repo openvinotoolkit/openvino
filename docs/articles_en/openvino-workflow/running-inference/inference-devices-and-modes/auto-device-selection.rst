@@ -218,6 +218,11 @@ the following setup options:
 |                                              | Requires ``ov::cache_dir`` or ``ov::cache_path``. Without them,    |
 |                                              | compiling the model throws on every host.                          |
 |                                              |                                                                    |
+|                                              | Every candidate device must support model caching. If a device     |
+|                                              | listed in ``ov::device::priorities`` or in the device string does  |
+|                                              | not, compiling the model throws. If AUTO selects the candidates    |
+|                                              | itself, such a device is dropped from the candidates.              |
+|                                              |                                                                    |
 |                                              | Ignored in cumulative throughput mode, when there is no            |
 |                                              | other candidate device to compile, and when ``ov::cache_blob_id``  |
 |                                              | is set for AUTO or for any candidate device.                       |
@@ -233,8 +238,8 @@ the following setup options:
 |                                              | available devices are not. With ``AUTO:GPU,NPU``, if GPU becomes   |
 |                                              | actual device, NPU is compiled in the background (and vice versa). |
 |                                              |                                                                    |
-|                                              | Warm-up compiles one device at a time and releases each compiled   |
-|                                              | model right away.                                                  |
+|                                              | Pre-compilation compiles one device at a time and releases each    |
+|                                              | compiled model right away.                                         |
 |                                              |                                                                    |
 |                                              | The default value is ``false``.                                    |
 +----------------------------------------------+--------------------------------------------------------------------+
