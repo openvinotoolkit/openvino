@@ -185,7 +185,11 @@ bool LookaheadContext::prediction_enabled(const cldnn::primitive_id& id, size_t 
         return m_has_past && (tokens == 1 || m_predictor != nullptr);
     }
     const auto input = m_network.get_primitive(m_previous_input)->output_memory_ptr();
-    return input && input->get_layout().get_shape().at(1) == 1;
+    if (!input) {
+        return false;
+    }
+    const auto shape = input->get_layout().get_shape();
+    return shape.size() >= 2 && shape[1] == 1;
 }
 
 void LookaheadContext::recover() {
