@@ -645,6 +645,12 @@ protected:
     // P1-B-D: restore the slot binding of every predecessor after the holder output buffer may have changed. old_block: _outputs[0] before
     // realloc_outputs() ran (may be null).
     void rebind_concat_slots(const memory::ptr& old_block);
+    // UIA-fix B-1 (not serialized): set by reset_after_exception() on the instances of a network whose round threw. The layout comparison of
+    // update_shape() and the SHAPE_CHANGED gate of the impl/realloc update cannot tell that a previous attempt wrote the new layouts but did not
+    // finish its impl/memory work, so the retry has to redo both. _redo_layouts is cleared when update_shape() runs to its end, _redo_resources when
+    // the preparation of the round has passed the argument update.
+    bool _redo_layouts = false;
+    bool _redo_resources = false;
     bool _enqueued_this_round = false;  // set in execute() when a kernel is enqueued, cleared in reset_flags(); read by rebind_concat_slots (A4)
     void realloc_outputs(bool prev_execution_skipped = false);
     void realloc_outputs_for_stateless_kv();

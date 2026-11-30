@@ -657,6 +657,8 @@ void primitive_inst::update_shape() {
         input_shape_changed = true;
     }
 
+    // UIA-fix B-1: a previous attempt of this round may have stopped after the layouts were written (the comparison above sees no change then)
+    input_shape_changed |= _redo_layouts;
     set_flag(ExecutionFlags::SHAPE_CHANGED, input_shape_changed);
 
     // We assume that tensor ranks are static, thus shape_of doesn't need to update anything even if input shape is dynamic
@@ -680,6 +682,7 @@ void primitive_inst::update_shape() {
             }
         }
 
+        subgraph_input_changed |= _redo_layouts;
         if (!subgraph_input_changed) {
             GPU_DEBUG_TRACE_DETAIL << id() << ": skip shape_update, because it is in shape_of_subgraph and input shape is not changed\n";
             unset_flag(ExecutionFlags::SHAPE_CHANGED);
@@ -869,6 +872,7 @@ void primitive_inst::update_shape() {
             add_dep_event(_outputs[2]->fill(get_network().get_stream(), dep_events));
         }
     }
+    _redo_layouts = false;  // update_shape() ran to its end
 }
 
 kernel_impl_params primitive_inst::get_fake_aligned_params_if_possible(const program_node& node, const kernel_impl_params& orig_impl_param) {
@@ -3130,9 +3134,21 @@ void primitive_inst::reset_round_entry_state() {
 }
 
 void primitive_inst::reset_after_exception() {
-    // Exception path: same effect as the end-of-round reset_flags() plus the shape-update marker. Nothing else is restored (UIA-1 review N-18).
+    // Exception path: same effect as the end-of-round reset_flags() plus the shape-update marker. Nothing else is restored (UIA-1 review N-18;
+    // _allocation_done_by_other is cross-round state, N-17).
     reset_flags();
     _update_shape_done_by_other = false;
+    // UIA-fix B-1: the attempt may have stopped between update_shape() (new layouts already written to _impl_params) and the impl/memory update.
+    // A retry with the same shape compares equal and would run the stale impl/buffers: ask for the construction time state (everything changed).
+    if (!get_node().is_type<data>()) {
+        set_flag(ExecutionFlags::IMPL_CHANGED);
+        set_flag(ExecutionFlags::SHAPE_CHANGED);
+        set_flag(ExecutionFlags::MEMORY_CHANGED);
+        if ((is_dynamic() || get_node().is_in_shape_of_subgraph()) && !has_inner_networks()) {
+            _redo_layouts = true;
+            _redo_resources = true;
+        }
+    }
 }
 
 void primitive_inst::prepare_primitive() {
@@ -3268,6 +3284,10 @@ void primitive_inst::prepare_primitive() {
             }
         }
 
+        // UIA-fix B-1: a previous attempt may have stopped before its impl/memory update was done (see _redo_resources)
+        if (_redo_resources) {
+            set_flag(ExecutionFlags::SHAPE_CHANGED);
+        }
         // Try update impl if current impl is dynamic because opt kernel may be added to impl cache through async compilation.
         // Only try update weight and realloc when impl is updated.
         const bool can_use_async_compilation = use_async_compilation();
@@ -3375,6 +3395,7 @@ void primitive_inst::prepare_primitive() {
         set_flag(ExecutionFlags::ARG_UPDATE_REQUIRED);
         set_arguments();
     }
+    _redo_resources = false;  // the impl, the memory and the arguments of this round are done
     on_execute();
 
     if (!get_node().is_type<condition>() && !get_node().is_type<loop>()) {

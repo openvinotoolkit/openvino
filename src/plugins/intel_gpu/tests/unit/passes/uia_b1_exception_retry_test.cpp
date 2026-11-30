@@ -302,3 +302,29 @@ TEST(uia_b1_exception_retry, T5_weights_reorder_before_enqueue_then_retry) {
     }
     EXPECT_EQ(tw.run(*tw.net, "conv"), tw.run(*tw.ref, "conv")) << "the retry used weights of a reorder that never ran";
 }
+
+// T15: without an exception the two redo markers stay false in every round; they are raised by an exception and cleared by the successful retry.
+TEST(uia_b1_exception_retry, T15_redo_markers_are_false_without_exception) {
+    fault_disarm guard;
+    auto& eng = get_test_engine();
+    twin tw(eng, chain_topo(), b1_cfg(eng));
+    auto check = [&](bool expect_raised) {
+        for (const char* id : {"A", "B"}) {
+            auto inst = tw.net->get_primitive(id);
+            EXPECT_EQ(PrimitiveInstTestHelper::get_redo_layouts(inst), expect_raised) << id;
+            EXPECT_EQ(PrimitiveInstTestHelper::get_redo_resources(inst), expect_raised) << id;
+        }
+    };
+    check(false);
+    for (int r = 0; r < 3; ++r) {
+        tw.feed({"in"}, {r == 1 ? kBig : kSmall}, r);
+        EXPECT_EQ(tw.run(*tw.net, "B"), tw.run(*tw.ref, "B"));
+        check(false);
+    }
+    tw.feed({"in"}, {kBig}, 7);
+    primitive_inst::arm_fault_for_test("A", fault_site::after_update_shape);
+    ASSERT_ANY_THROW(tw.net->execute());
+    check(true);
+    EXPECT_EQ(tw.run(*tw.net, "B"), tw.run(*tw.ref, "B"));
+    check(false);
+}

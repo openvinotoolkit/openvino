@@ -23,6 +23,12 @@ public:
     static bool get_allocation_done_by_other(const std::shared_ptr<primitive_inst>& inst) {
         return inst->_allocation_done_by_other;
     }
+    static bool get_redo_layouts(const std::shared_ptr<primitive_inst>& inst) {
+        return inst->_redo_layouts;
+    }
+    static bool get_redo_resources(const std::shared_ptr<primitive_inst>& inst) {
+        return inst->_redo_resources;
+    }
     static void do_runtime_in_place_crop(const std::shared_ptr<primitive_inst>& inst) {
         inst->do_runtime_in_place_crop();
     }

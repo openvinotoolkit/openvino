@@ -1492,6 +1492,7 @@ std::map<primitive_id, network_output> network::execute(const std::vector<event:
             for (auto& inst : net._exec_order) {
                 inst->reset_after_exception();
             }
+            net._reset_arguments = true;  // UIA-fix B-1: static nodes re-set their arguments in the retry
         }
     } round_guard{*this};
     execute_impl(dependencies);
