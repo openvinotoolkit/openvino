@@ -8,6 +8,10 @@
 #include "random_generator.hpp"
 
 #if defined(ENABLE_ONEDNN_FOR_GPU) && defined(OV_GPU_VENDOR_NVIDIA)
+#include "openvino/core/type/bfloat16.hpp"
+#include "runtime/sycl/sycl_device.hpp"
+#include <sycl/backend/cuda.hpp>
+#include <cuda.h>
 #include "impls/onednn/pooling_onednn.hpp"
 #include "primitive_inst.h"
 #include "program_wrapper.h"
@@ -3439,6 +3443,59 @@ TEST(pooling_gpu_nvidia, onednn_avg_pooling_same_lower_cache_restore) {
         EXPECT_FLOAT_EQ(output[i], expected[i]);
     }
 }
+
+class pooling_gpu_nvidia_bf16 : public testing::TestWithParam<std::tuple<pooling_mode, bool>> {};
+
+TEST_P(pooling_gpu_nvidia_bf16, onednn_selection_and_results) {
+    auto& engine = get_test_engine();
+    const auto device = std::dynamic_pointer_cast<cldnn::sycl::sycl_device>(engine.get_device());
+    ASSERT_NE(device, nullptr);
+    const auto cuda_device = ::sycl::get_native<::sycl::backend::ext_oneapi_cuda>(device->get_device());
+    int compute_major = 0;
+    ASSERT_EQ(cuDeviceGetAttribute(&compute_major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, cuda_device), CUDA_SUCCESS);
+    // Match oneDNN's NVIDIA BF16 capability check (Ampere or newer).
+    if (compute_major < 8) {
+        GTEST_SKIP() << "BF16 pooling requires CUDA compute capability 8.0 or newer";
+    }
+    const auto mode = std::get<0>(GetParam());
+    const bool cached = std::get<1>(GetParam());
+    const layout input_lay{ov::PartialShape{1, 1, 3, 3}, data_types::bf16, format::bfyx};
+    auto input_mem = engine.allocate_memory(input_lay);
+    set_values(input_mem, std::vector<ov::bfloat16>{-1.0F, -2.0F, -3.0F, -4.0F, -5.0F, -6.0F, -7.0F, -8.0F, -9.0F});
+    topology topology(input_layout("input", input_lay),
+                      pooling("pool", input_info("input"), mode, {2, 2}, {2, 2}, {0, 0}, {0, 0},
+                              ov::op::PadType::SAME_LOWER));
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::use_onednn(true));
+    config.set_property(ov::intel_gpu::optimize_data(false));
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::queue_type(QueueTypes::in_order));
+    auto network = get_network(engine, topology, config, get_test_stream_ptr(), cached);
+    const auto* impl = network->get_primitive("pool")->get_impl();
+    ASSERT_NE(impl, nullptr);
+    ASSERT_NE(impl->m_manager, nullptr);
+    ASSERT_EQ(impl->m_manager->get_impl_type(), impl_types::onednn);
+    network->set_input_data("input", input_mem);
+    auto outputs = network->execute();
+    auto output_mem = outputs.at("pool").get_memory();
+    ASSERT_EQ(output_mem->get_layout().data_type, data_types::bf16);
+    ASSERT_EQ(output_mem->get_layout().get_partial_shape(), (ov::PartialShape{1, 1, 2, 2}));
+    const auto expected = mode == pooling_mode::max ? std::vector<float>{-1, -2, -4, -5}
+                        : mode == pooling_mode::average ? std::vector<float>{-0.25F, -1.25F, -2.75F, -7}
+                                                        : std::vector<float>{-1, -2.5F, -5.5F, -7};
+    cldnn::mem_lock<ov::bfloat16, mem_lock_type::read> output(output_mem, get_test_stream());
+    // All inputs and expected results are exactly representable in BF16.
+    for (size_t i = 0; i < expected.size(); ++i) {
+        EXPECT_FLOAT_EQ(static_cast<float>(output[i]), expected[i]) << "Output index " << i;
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke,
+                        pooling_gpu_nvidia_bf16,
+                        testing::Combine(testing::Values(pooling_mode::max,
+                                                         pooling_mode::average,
+                                                         pooling_mode::average_no_padding),
+                                         testing::Bool()));
 
 TEST(pooling_gpu_nvidia, onednn_fp32_max_pooling_cache_restore) {
     auto& engine = get_test_engine();
