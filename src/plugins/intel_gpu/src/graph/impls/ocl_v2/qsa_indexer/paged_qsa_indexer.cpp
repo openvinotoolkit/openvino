@@ -402,7 +402,7 @@ public:
         auto* rtp = &rt();
         auto last = execute_stage(events, instance, prepare);
         const bool decode = is_decode_shape(params);
-        // A chunk can span every sequence of the batch.
+        // A chunk of n rows spans at most n sequences.
         Stage& scorer = use_dpas_prefill(params) ? *score_dpas : *score_partition;
         Stage& finalizer = decode ? *topk_decode : *topk;
         last = qsa::run_score_chunks(
@@ -410,8 +410,8 @@ public:
             last,
             scorer,
             finalizer,
-            [rtp](size_t /*rows*/) {
-                return rtp->num_seqs;
+            [rtp](size_t rows) {
+                return std::min(rtp->num_seqs, rows);
             },
             [&](const std::vector<event::ptr>& deps, Stage& stage) {
                 return execute_stage(deps, instance, stage);

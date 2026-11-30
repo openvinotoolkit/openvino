@@ -1848,6 +1848,31 @@ TEST(qsa_ops_gpu_test, gqa_dense_batch_decode_partial_last_chunk_matches_referen
     run_dense_batch_test(gqa_dims(), 3, 2051, 1, {IndexerPath::Decode, AttnPath::GqaSplit, 2}, 3e-3f);
 }
 
+// The systolic scorer chunks whole 16-query tiles: 96 tokens in 6 chunks, with sequence starts (20, 65) inside a tile.
+TEST(qsa_ops_gpu_test, gqa_paged_batch_prefill_chunked_scores_match_reference) {
+    if (qsa_ops_available() && !xmx_routes_enabled()) {
+        GTEST_SKIP() << "The chunked systolic scorer needs XMX";
+    }
+    scoped_score_budget budget(1);
+    run_paged_batch_test(gqa_dims(), {{2040, 20}, {1990, 45}, {2060, 31}}, {IndexerPath::Dpas, AttnPath::GqaDpas, 6}, 3e-3f);
+}
+
+TEST(qsa_ops_gpu_test, gqa_dense_batch_prefill_chunked_scores_match_reference) {
+    if (qsa_ops_available() && !xmx_routes_enabled()) {
+        GTEST_SKIP() << "The chunked systolic scorer needs XMX";
+    }
+    scoped_score_budget budget(1);
+    run_dense_batch_test(gqa_dims(), {{2044, 64}, {0, 40}, {0, 64}}, {IndexerPath::Dpas, AttnPath::GqaDpas, 12}, 3e-3f);
+}
+
+TEST(qsa_ops_gpu_test, gqa_paged_batch_mixed_model_cache_round_trip_matches_reference) {
+    run_paged_batch_test(gqa_dims(), {{2100, 1}, {1990, 64}, {2060, 1}}, dpas_gqa, 3e-3f, 2e-3f, true);
+}
+
+TEST(qsa_ops_gpu_test, gqa_dense_batch_prefill_model_cache_round_trip_matches_reference) {
+    run_dense_batch_test(gqa_dims(), {{2044, 64}, {0, 40}, {0, 64}}, dpas_gqa, 3e-3f, 2e-3f, true);
+}
+
 // Mixed batches (decode + prefill sequences in one call): dpas Q2 with GQA dims, the
 // fused non-dpas Q2 with the toy dims (Di = 16 fails the dpas score gate).
 TEST(qsa_ops_gpu_test, gqa_paged_batch_mixed_matches_reference) {
@@ -3836,7 +3861,7 @@ INSTANTIATE_TEST_SUITE_P(DISABLED_qsa_ops_perf,
 // SparseSDPA) or paged (PagedQSAIndexer + SparsePA) pair with large-GQA dims, configured via the
 // environment: QSA_PERF_IMPL=dense|paged, QSA_PERF_PHASE=prefill|decode, QSA_PERF_B, QSA_PERF_LEN
 // (prompt length / history length), QSA_PERF_PAST (history before a prefill chunk), QSA_PERF_ITERS, QSA_PERF_WARMUP,
-// QSA_PERF_FLUSH_MB (writes
+// QSA_PERF_SCORE_BUDGET (BLOCK_SCORES budget in bytes, forces chunked scoring), QSA_PERF_FLUSH_MB (writes
 // that many MiB between iterations to evict L2), QSA_PERF_STAGES (comma list of pair|indexer|attention, default pair).
 TEST(qsa_ops_perf_sweep, DISABLED_pair) {
     if (!qsa_ops_available()) {
@@ -3854,6 +3879,7 @@ TEST(qsa_ops_perf_sweep, DISABLED_pair) {
     const int iterations = static_cast<int>(env_size("QSA_PERF_ITERS", 30));
     const size_t flush_mb = env_size("QSA_PERF_FLUSH_MB", 0);
     const int warmup = static_cast<int>(env_size("QSA_PERF_WARMUP", 5));
+    scoped_score_budget budget(env_size("QSA_PERF_SCORE_BUDGET", 0));
 
     auto& engine = get_test_engine();
     const char* impl_env = std::getenv("QSA_PERF_IMPL");

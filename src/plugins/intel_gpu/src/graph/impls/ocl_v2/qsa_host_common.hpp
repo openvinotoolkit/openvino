@@ -133,7 +133,8 @@ inline size_t score_chunk_rows(size_t tokens, size_t capacity_rows, bool whole_t
 /// end in a partial tile); `sequences_in_chunk(n)` returns an upper bound of k.
 /// Proof: tiles restart at every sequence start, so with m_j rows of the chunk in sequence j, only the first of them can
 /// begin mid-tile: tiles <= sum_j ceil(m_j / T) + 1 <= ceil(n / T) + k + 1 <= ceil(n / T) + 2k for k >= 1 (T = dpas_query_tile).
-/// These tiles are consecutive from the one holding chunk_row_begin, where the scorer starts.
+/// These tiles are consecutive from the one holding chunk_row_begin, where the scorer starts. Each of them holds at least one
+/// row of the chunk, so `rows` is a second bound.
 /// The stages are re-dispatched per chunk, hence the explicit refresh.
 /// `execute_stage(events, stage)` runs one stage of the owning impl.
 template <class RuntimeParams, class SequencesInChunk, class ExecuteStage>
@@ -147,7 +148,8 @@ cldnn::event::ptr run_score_chunks(RuntimeParams& rtp,
         rtp.chunk_row_begin = begin;
         rtp.chunk_row_end = std::min<size_t>(rtp.num_tokens, begin + rtp.chunk_rows);
         const size_t rows = rtp.chunk_row_end - rtp.chunk_row_begin;
-        rtp.chunk_tile_count = std::min<size_t>(rtp.score_tile_count, (rows + dpas_query_tile - 1) / dpas_query_tile + 2 * sequences_in_chunk(rows));
+        rtp.chunk_tile_count =
+            std::min({rtp.score_tile_count, rows, (rows + dpas_query_tile - 1) / dpas_query_tile + 2 * static_cast<size_t>(sequences_in_chunk(rows))});
         force_stage_refresh(scorer);
         force_stage_refresh(finalizer);
         auto scored = execute_stage({last}, scorer);
