@@ -763,6 +763,16 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_attention_packed_mask) {
     test_case.run_with_tolerance_as_fp(1e-5f);
 }
 
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_attention_packed_mask_batched) {
+    const auto model = convert_model("com.microsoft/attention_packed_mask.onnx");
+    model->reshape({{"input", ov::PartialShape{2, 2, 1}}, {"mask", ov::PartialShape{8}}});
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<float>({1.0f, 2.0f, 3.0f, 4.0f});
+    test_case.add_input<int>({1, 2, 0, 2, 4, 0, 2, 4});
+    test_case.add_expected_output<float>({1.0f, 1.0f, 3.9525743f, 3.9820137f});
+    test_case.run_with_tolerance_as_fp(1e-5f);
+}
+
 OPENVINO_TEST(${BACKEND_NAME}, onnx_model_attention_dummy_mask) {
     const auto model = convert_model("com.microsoft/attention_dummy_mask.onnx");
     auto test_case = ov::test::TestCase(model, s_device);

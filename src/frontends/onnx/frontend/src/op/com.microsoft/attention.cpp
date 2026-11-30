@@ -10,7 +10,6 @@
 #include "core/null_node.hpp"
 #include "core/operator_set.hpp"
 #include "openvino/core/type/bfloat16.hpp"
-#include "openvino/decompositions/rope.hpp"
 #include "openvino/frontend/exception.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/broadcast.hpp"
@@ -48,6 +47,7 @@
 #include "openvino/op/subtract.hpp"
 #include "openvino/op/transpose.hpp"
 #include "openvino/op/unsqueeze.hpp"
+#include "openvino/op/variadic_split.hpp"
 #include "utils/common.hpp"
 #include "utils/split.hpp"
 using namespace ov::op;
@@ -301,8 +301,14 @@ NodeTuple apply_rotary(const std::shared_ptr<ov::Node>& query,
         if (input->get_element_type() != ov::element::f32) {
             rotary_input = std::make_shared<v0::Convert>(rotary_input, ov::element::f32);
         }
-        ov::pass::NodeRegistry registry;
-        ov::Output<ov::Node> rotated = ov::decomposition::rope(registry, rotary_input, cos, sin, rotary_dim / 2);
+        const auto split_axis = v0::Constant::create(ov::element::i64, ov::Shape{}, {-1});
+        const auto split_sizes = v0::Constant::create(ov::element::i64, ov::Shape{2}, {rotary_dim / 2, rotary_dim / 2});
+        const auto halves = std::make_shared<v1::VariadicSplit>(rotary_input, split_axis, split_sizes);
+        const auto first = std::make_shared<v1::Subtract>(std::make_shared<v1::Multiply>(halves->output(0), cos),
+                                                          std::make_shared<v1::Multiply>(halves->output(1), sin));
+        const auto second = std::make_shared<v1::Add>(std::make_shared<v1::Multiply>(halves->output(1), cos),
+                                                      std::make_shared<v1::Multiply>(halves->output(0), sin));
+        ov::Output<ov::Node> rotated = std::make_shared<v0::Concat>(ov::OutputVector{first, second}, -1);
         if (input->get_element_type() != ov::element::f32) {
             rotated = std::make_shared<v0::Convert>(rotated, input->get_element_type());
         }
@@ -407,6 +413,7 @@ std::shared_ptr<ov::Node> attention_mask_from_indices(const ov::Output<ov::Node>
     const auto mask_index_first_dim = get_dimensions(mask_index.get_node_shared_ptr(), {0});
     const auto two_batch =
         std::make_shared<v1::Multiply>(batch_size, v0::Constant::create(ov::element::i64, ov::Shape{1}, {2}));
+    // ORT CPU ignores the 3B+2 cumulative offsets; CUDA's efficient path uses them.
     const auto has_start = std::make_shared<v1::Equal>(mask_index_first_dim, two_batch);
     const auto end = std::make_shared<v1::Select>(has_start, two_batch, batch_size);
     const auto sliced = std::make_shared<v8::Slice>(mask_index,
