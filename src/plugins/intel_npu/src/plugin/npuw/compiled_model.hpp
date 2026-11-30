@@ -330,7 +330,7 @@ private:
                          const ov::npuw::s11n::SubmodelDeserializeCtx* submodel_ctx = nullptr);
 
     private:
-        template <typename WeightsCtx, bool IsImport>
+        template <typename WeightsCtx>
         void serialize_impl(ov::npuw::s11n::Stream& stream,
                             const WeightsCtx& ctx,
                             std::optional<std::size_t> orc_device_index,
