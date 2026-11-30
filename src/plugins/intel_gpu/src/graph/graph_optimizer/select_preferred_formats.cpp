@@ -230,7 +230,7 @@ void select_preferred_formats::run(program& p) {
             // the preferred formats of an implementation that will not be selected in compile_graph leaves a
             // stale preference behind, which turns into a reorder that changes the layout of this node.
             if (!factory->validate(*n)) {
-                continue;
+                return nullptr;
             }
 #endif
             try {
