@@ -78,6 +78,7 @@ set(GPU_UNIT_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/module_tests/shape_predictor_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/module_tests/sycl/sycl_test_context.hpp
     ${CMAKE_CURRENT_LIST_DIR}/module_tests/test_uqr_distribution.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/module_tests/weight_streaming_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/module_tests/weights_reorder_factory_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/module_tests/ze/ze_test_context.hpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/add_onednn_optimization_attributes_test.cpp

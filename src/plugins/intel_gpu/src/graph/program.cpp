@@ -56,6 +56,7 @@
 #include "concatenation_inst.h"
 #include "crop_inst.h"
 #include "data_inst.h"
+#include "weight_streaming.hpp"
 #include "deconvolution_inst.h"
 #include "detection_output_inst.h"
 #include "generate_proposals_inst.h"
@@ -532,7 +533,7 @@ void program::build_program(bool is_internal) {
 
     if (!is_internal) {
         prim_info = get_current_stage_info();
-        if (get_engine().get_device_info().has_separate_cache) {
+        if (get_engine().get_device_info().has_separate_cache || weight_streaming::device_constants(get_engine(), _config)) {
             transfer_memory_to_device();
         }
     }
@@ -785,7 +786,7 @@ void program::transfer_memory_to_device() {
 
             allocation_type target_alloc_type = alloc_type;
             if ((alloc_type == allocation_type::usm_host || alloc_type == allocation_type::usm_shared) &&
-                get_engine().keeps_constants_in_device_memory()) {
+                weight_streaming::device_constants(get_engine(), _config)) {
                 target_alloc_type = allocation_type::usm_device;
             }
 
@@ -809,9 +810,14 @@ void program::transfer_memory_to_device() {
             }
         }
     }
+    weight_streaming::pack(*this);
 }
 
 program::nodes_ordering& program::get_processing_order() { return processing_order; }
+
+bool program::is_streamed_module(const std::string& id) const {
+    return !_streamed_modules.empty() && _streamed_modules.count(weight_streaming::module_key(id)) != 0;
+}
 
 const program::nodes_ordering& program::get_processing_order() const { return processing_order; }
 
@@ -1940,10 +1946,25 @@ void program::cancel_compilation_context() {
 
 void program::save(cldnn::BinaryOutputBuffer& ob) const {
     std::map<cldnn::memory::ptr, std::vector<const cldnn::program_node*>> mutable_datas_ptrs;
+    // Streamed constants are serialized from their host copies; the device slot only holds the module that ran last.
+    OPENVINO_ASSERT(!_weight_streaming || _config.get_cache_mode() == ov::CacheMode::OPTIMIZE_SPEED,
+                    "[GPU] A model with weight streaming can only be exported with CacheMode::OPTIMIZE_SPEED");
     ob << nodes_map.size();
 
     for (const auto& node : nodes_map) {
         ob.setKernelImplParams(node.second->get_kernel_impl_params().get());
+
+        if (_weight_streaming && node.second->is_type<data>()) {
+            const auto source = _weight_streaming->host_sources.find(node.first);
+            if (source != _weight_streaming->host_sources.end()) {
+                auto& prim_mem = node.second->as<data>().typed_desc()->mem;
+                prim_mem = source->second;
+                ob << true;
+                ob << node.second->desc;
+                prim_mem.reset();
+                continue;
+            }
+        }
 
         if (node.second->is_type<data>() && node.second->as<data>().get_primitive()->mem == nullptr) {
             auto& data_node = node.second->as<data>();
@@ -2333,4 +2354,6 @@ void program::load(cldnn::BinaryInputBuffer& ib,
             ib.seek_current_ptr(pad);
         }
     }
+    // Streamed constants are loaded into host memory; the modules to stream are chosen again for the current budget.
+    weight_streaming::pack(*this);
 }

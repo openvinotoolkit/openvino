@@ -9,6 +9,7 @@
 #include "openvino/op/parameter.hpp"
 
 #include "intel_gpu/plugin/custom_layer.hpp"
+#include "intel_gpu/plugin/weight_streaming_plan.hpp"
 #include "intel_gpu/runtime/engine.hpp"
 #include "intel_gpu/runtime/execution_config.hpp"
 #include "intel_gpu/runtime/compilation_context.hpp"
@@ -150,6 +151,10 @@ public:
     std::shared_ptr<ov::threading::IStreamsExecutor> get_task_executor() const { return m_task_executor; }
     std::shared_ptr<cldnn::ICompilationContext> get_compilation_context() const { return m_compilation_context; }
     std::shared_ptr<ov::Model> get_model() const { return m_model; }
+    // Null unless a weight streaming property asks for constants in host memory.
+    const WeightStreamingPlan* get_weight_streaming_plan() const {
+        return m_weight_streaming_plan.get();
+    }
 
     ov::internal::WeightSharingCtxPtr get_weight_sharing_ctx() const { return m_weight_sharing_ctx; }
     void register_weight_sharing_source_buffer(std::shared_ptr<ov::AlignedBuffer> source);
@@ -160,6 +165,7 @@ private:
     static factories_map_t factories_map;
     std::shared_ptr<cldnn::program> m_program;
     std::shared_ptr<ov::Model> m_model;
+    std::shared_ptr<WeightStreamingPlan> m_weight_streaming_plan;
     ExecutionConfig m_config;
     cldnn::engine& m_engine;
     static std::mutex m_mutex;

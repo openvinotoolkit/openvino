@@ -34,6 +34,9 @@ class program_wrapper;
 class kernels_cache;
 class tensor_conversion;
 class ICompilationContext;
+namespace weight_streaming {
+struct state;
+}
 using tensor_conversion_key = std::pair<data_types, data_types>;
 
 
@@ -319,6 +322,19 @@ public:
     bool is_new_shape_infer() const { return new_shape_infer; }
     layout_optimizer& get_layout_optimizer() const { return *_layout_optimizer; }
 
+    // Weight streaming (see weight_streaming.hpp): shared slots that hold the weights of the streamed modules.
+    const std::shared_ptr<weight_streaming::state>& get_weight_streaming() const {
+        return _weight_streaming;
+    }
+    void set_weight_streaming(std::shared_ptr<weight_streaming::state> streaming) {
+        _weight_streaming = std::move(streaming);
+    }
+    // Decoder modules whose constants live in pinned host memory, so that constants folded from them stay there as well.
+    void set_streamed_modules(std::set<std::string> modules) {
+        _streamed_modules = std::move(modules);
+    }
+    bool is_streamed_module(const std::string& id) const;
+
 private:
     uint32_t prog_id = 0;
     engine& _engine;
@@ -335,6 +351,8 @@ private:
     std::vector<primitive_id> allocating_order;
     std::unique_ptr<pass_manager> pm;
     std::unique_ptr<layout_optimizer> _layout_optimizer;
+    std::shared_ptr<weight_streaming::state> _weight_streaming;
+    std::set<std::string> _streamed_modules;
     bool is_internal = false;
     // Forced oneDNN impls optimization attribute
     std::optional<std::map<primitive_type_id, bool>> _onednn_impls;

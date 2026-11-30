@@ -1,0 +1,274 @@
+// Copyright (C) 2018-2026 Intel Corporation
+// SPDX-License-Identifier: Apache-2.0
+//
+
+#include "weight_streaming.hpp"
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <random>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include "intel_gpu/runtime/internal_properties.hpp"
+#include "openvino/core/model.hpp"
+#include "openvino/op/constant.hpp"
+#include "openvino/op/matmul.hpp"
+#include "openvino/op/parameter.hpp"
+#include "openvino/op/result.hpp"
+#include "openvino/op/tanh.hpp"
+#include "openvino/runtime/core.hpp"
+#include "openvino/runtime/properties.hpp"
+#include "test_utils.h"
+
+namespace {
+
+constexpr size_t layers = 6;
+constexpr size_t width = 512;  // one f32 weight is exactly the 1 MiB minimum unit
+constexpr size_t layer_bytes = width * width * sizeof(float);
+
+ov::AnyMap streaming(uint64_t budget) {
+    return {ov::hint::inference_precision(ov::element::f32), {ov::intel_gpu::weights_streaming_budget.name(), budget}};
+}
+
+// Every layer has different weights, so a wrong slot content changes the result.
+std::shared_ptr<ov::Model> make_model(const std::string& prefix = "model.language_model.layers.") {
+    auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, width});
+    ov::Output<ov::Node> current = input;
+    std::mt19937 gen(7);
+    std::uniform_real_distribution<float> dist(-0.08f, 0.08f);
+    for (size_t i = 0; i < layers; ++i) {
+        std::vector<float> values(width * width);
+        for (auto& v : values) {
+            v = dist(gen);
+        }
+        auto weight = std::make_shared<ov::op::v0::Constant>(ov::element::f32, ov::Shape{width, width}, values);
+        weight->set_friendly_name(prefix + std::to_string(i) + ".mlp.up_proj.weight");
+        auto matmul = std::make_shared<ov::op::v0::MatMul>(current, weight, false, true);
+        matmul->set_friendly_name(prefix + std::to_string(i) + ".mlp.up_proj");
+        current = std::make_shared<ov::op::v0::Tanh>(matmul);
+    }
+    auto result = std::make_shared<ov::op::v0::Result>(current);
+    return std::make_shared<ov::Model>(ov::ResultVector{result}, ov::ParameterVector{input}, "weight_streaming_chain");
+}
+
+ov::Tensor make_input() {
+    ov::Tensor input(ov::element::f32, {1, width});
+    for (size_t i = 0; i < width; ++i) {
+        input.data<float>()[i] = static_cast<float>(static_cast<int>(i % 17) - 8) / 8.0f;
+    }
+    return input;
+}
+
+std::vector<float> infer(ov::CompiledModel& compiled) {
+    auto request = compiled.create_infer_request();
+    request.set_input_tensor(make_input());
+    for (int i = 0; i < 3; ++i) {  // repeated passes check that the slots are reloaded every time
+        request.infer();
+    }
+    auto output = request.get_output_tensor();
+    return {output.data<float>(), output.data<float>() + output.get_size()};
+}
+
+bool streaming_available(ov::Core& core) {
+    const auto devices = core.get_available_devices();
+    return std::find(devices.begin(), devices.end(), "GPU") != devices.end();
+}
+
+}  // namespace
+
+TEST(weight_streaming_module_key, parses_decoder_layer_ids) {
+    using cldnn::weight_streaming::module_key;
+    EXPECT_EQ(module_key("self.model.model.language_model.layers.3.mlp.up_proj/aten::linear/MatMul"), "3.mlp.up_proj");
+    EXPECT_EQ(module_key("model.language_model.layers.12.self_attn.q_proj"), "12.self_attn.q_proj");
+    EXPECT_EQ(module_key("model.language_model.embed_tokens/Gather"), "");
+    EXPECT_EQ(module_key("lm_head/MatMul"), "");
+}
+
+#ifdef OV_GPU_WITH_OCL_RT
+
+TEST(weight_streaming_model, streamed_matches_resident) {
+    ov::Core core;
+    if (!streaming_available(core)) {
+        GTEST_SKIP() << "Weight streaming needs a GPU";
+    }
+    const auto model = make_model();
+    std::vector<float> expected;
+    {
+        auto compiled = core.compile_model(model, "GPU", ov::hint::inference_precision(ov::element::f32));
+        expected = infer(compiled);
+    }
+    // 6 MiB of weights, 4 MiB budget: four modules are streamed through two 1 MiB slots.
+    auto compiled = core.compile_model(model, "GPU", streaming(4 * layer_bytes));
+    const auto actual = infer(compiled);
+    ASSERT_EQ(actual.size(), expected.size());
+    EXPECT_EQ(0, std::memcmp(actual.data(), expected.data(), actual.size() * sizeof(float)));
+}
+
+TEST(weight_streaming_model, export_import_keeps_streaming) {
+    ov::Core core;
+    if (!streaming_available(core)) {
+        GTEST_SKIP() << "Weight streaming needs a GPU";
+    }
+    const auto model = make_model();
+    std::vector<float> expected;
+    {
+        auto compiled = core.compile_model(model, "GPU", ov::hint::inference_precision(ov::element::f32));
+        expected = infer(compiled);
+    }
+    std::stringstream blob;
+    {
+        auto compiled = core.compile_model(model, "GPU", streaming(4 * layer_bytes));
+        compiled.export_model(blob);
+    }
+    auto imported = core.import_model(blob, "GPU");
+    const auto actual = infer(imported);
+    ASSERT_EQ(actual.size(), expected.size());
+    EXPECT_EQ(0, std::memcmp(actual.data(), expected.data(), actual.size() * sizeof(float)));
+}
+
+// The budget is not part of the cache key: a blob is imported under another budget and the streamed modules are chosen again.
+TEST(weight_streaming_model, import_replans_for_the_budget) {
+    ov::Core core;
+    if (!streaming_available(core)) {
+        GTEST_SKIP() << "Weight streaming needs a GPU";
+    }
+    const auto model = make_model();
+    std::vector<float> expected;
+    {
+        auto compiled = core.compile_model(model, "GPU", ov::hint::inference_precision(ov::element::f32));
+        expected = infer(compiled);
+    }
+    auto export_blob = [&](const ov::AnyMap& config) {
+        std::stringstream blob;
+        auto compiled = core.compile_model(model, "GPU", config);
+        compiled.export_model(blob);
+        return blob.str();
+    };
+    auto check = [&](const std::string& blob, uint64_t budget) {
+        std::stringstream stream(blob);
+        auto imported = core.import_model(stream, "GPU", streaming(budget));
+        const auto actual = infer(imported);
+        ASSERT_EQ(actual.size(), expected.size());
+        EXPECT_EQ(0, std::memcmp(actual.data(), expected.data(), actual.size() * sizeof(float))) << "budget " << budget;
+    };
+
+    const auto streamed_blob = export_blob(streaming(4 * layer_bytes));
+    check(streamed_blob, 8 * layer_bytes);  // everything fits: all modules return to device memory
+    check(streamed_blob, 4 * layer_bytes);  // same plan as at export
+    check(streamed_blob, 3 * layer_bytes);  // more modules streamed than at export
+    EXPECT_ANY_THROW({
+        std::stringstream stream(streamed_blob);
+        core.import_model(stream, "GPU", streaming(layer_bytes));  // below two slots
+    });
+
+    const auto resident_blob = export_blob({ov::hint::inference_precision(ov::element::f32)});
+    check(resident_blob, 4 * layer_bytes);  // a blob without streaming is streamed on import
+}
+
+TEST(weight_streaming_model, budget_too_small_is_an_error) {
+    ov::Core core;
+    if (!streaming_available(core)) {
+        GTEST_SKIP() << "Weight streaming needs a GPU";
+    }
+    const auto model = make_model();
+    std::string message;
+    try {
+        core.compile_model(model, "GPU", streaming(layer_bytes));
+    } catch (const std::exception& e) {
+        message = e.what();
+    }
+    // The message names the smallest budget that works; compiling with it has to succeed.
+    const std::string marker = "at least ";
+    const auto pos = message.find(marker);
+    ASSERT_NE(pos, std::string::npos) << message;
+    const uint64_t min_budget = std::stoull(message.substr(pos + marker.size()));
+    EXPECT_GE(min_budget, 2 * layer_bytes);  // two slots of one module
+    EXPECT_NO_THROW(core.compile_model(model, "GPU", streaming(min_budget)));
+    EXPECT_ANY_THROW(core.compile_model(model, "GPU", streaming(min_budget - min_budget / 50)));
+}
+
+// Constants outside decoder layer modules cannot be streamed; the budget is reported as not applied, not as an error.
+TEST(weight_streaming_model, budget_without_streamable_modules_is_ignored) {
+    ov::Core core;
+    if (!streaming_available(core)) {
+        GTEST_SKIP() << "Weight streaming needs a GPU";
+    }
+    const auto model = make_model("model.blocks.");
+    std::vector<float> expected;
+    {
+        auto compiled = core.compile_model(model, "GPU", ov::hint::inference_precision(ov::element::f32));
+        expected = infer(compiled);
+    }
+    auto compiled = core.compile_model(model, "GPU", streaming(layer_bytes));
+    const auto actual = infer(compiled);
+    ASSERT_EQ(actual.size(), expected.size());
+    EXPECT_EQ(0, std::memcmp(actual.data(), expected.data(), actual.size() * sizeof(float)));
+}
+
+// Optional: compares a real stateful Qwen3.5-style language model (inputs_embeds, attention_mask, position_ids, beam_idx)
+// with and without streaming. Set OV_GPU_WS_TEST_MODEL to the IR xml and OV_GPU_WS_TEST_BUDGET to the budget in bytes.
+TEST(weight_streaming_model, real_language_model_matches_resident) {
+    const char* xml = std::getenv("OV_GPU_WS_TEST_MODEL");
+    const char* budget = std::getenv("OV_GPU_WS_TEST_BUDGET");
+    if (!xml || !*xml || !budget || !*budget) {
+        GTEST_SKIP() << "Set OV_GPU_WS_TEST_MODEL and OV_GPU_WS_TEST_BUDGET";
+    }
+    ov::Core core;
+    if (!streaming_available(core)) {
+        GTEST_SKIP() << "Weight streaming needs a GPU";
+    }
+    const auto model = core.read_model(xml);
+    const size_t hidden = model->input("inputs_embeds").get_partial_shape()[2].get_length();
+    auto run = [&](ov::CompiledModel& compiled) {
+        auto request = compiled.create_infer_request();
+        std::vector<std::vector<float>> outputs;
+        for (size_t step = 0; step < 6; ++step) {
+            const size_t count = step == 0 ? 3 : 1;
+            const size_t position = step == 0 ? 0 : step + 2;
+            ov::Tensor embeds(ov::element::f32, {1, count, hidden});
+            for (size_t i = 0; i < count * hidden; ++i) {
+                embeds.data<float>()[i] = static_cast<float>(static_cast<int>((i + position * 13) % 97) - 48) / 64.0f;
+            }
+            ov::Tensor mask(ov::element::i64, {1, position + count});
+            std::fill_n(mask.data<int64_t>(), position + count, 1);
+            ov::Tensor positions(ov::element::i64, {4, 1, count});
+            for (size_t axis = 0; axis < 4; ++axis) {
+                for (size_t i = 0; i < count; ++i) {
+                    positions.data<int64_t>()[axis * count + i] = static_cast<int64_t>(position + i);
+                }
+            }
+            ov::Tensor beam(ov::element::i32, {1});
+            beam.data<int32_t>()[0] = 0;
+            request.set_tensor("inputs_embeds", embeds);
+            request.set_tensor("attention_mask", mask);
+            request.set_tensor("position_ids", positions);
+            request.set_tensor("beam_idx", beam);
+            request.infer();
+            auto output = request.get_output_tensor();
+            outputs.emplace_back(output.data<float>(), output.data<float>() + output.get_size());
+        }
+        return outputs;
+    };
+    std::vector<std::vector<float>> expected;
+    {
+        auto compiled = core.compile_model(model, "GPU", ov::hint::performance_mode(ov::hint::PerformanceMode::LATENCY));
+        expected = run(compiled);
+    }
+    auto compiled = core.compile_model(model,
+                                       "GPU",
+                                       ov::hint::performance_mode(ov::hint::PerformanceMode::LATENCY),
+                                       ov::intel_gpu::weights_streaming_budget(std::stoull(budget)));
+    const auto actual = run(compiled);
+    ASSERT_EQ(actual.size(), expected.size());
+    for (size_t step = 0; step < expected.size(); ++step) {
+        ASSERT_EQ(actual[step].size(), expected[step].size());
+        EXPECT_EQ(0, std::memcmp(actual[step].data(), expected[step].data(), actual[step].size() * sizeof(float))) << "step " << step;
+    }
+}
+
+#endif  // OV_GPU_WITH_OCL_RT

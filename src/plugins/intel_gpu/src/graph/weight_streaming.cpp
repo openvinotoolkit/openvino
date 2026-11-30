@@ -1,0 +1,441 @@
+// Copyright (C) 2018-2026 Intel Corporation
+// SPDX-License-Identifier: Apache-2.0
+//
+
+#include "weight_streaming.hpp"
+
+#include <algorithm>
+#include <iostream>
+#include <optional>
+
+#include "data_inst.h"
+#include "intel_gpu/graph/program.hpp"
+#include "intel_gpu/runtime/execution_config.hpp"
+#include "intel_gpu/runtime/internal_properties.hpp"
+#include "openvino/core/except.hpp"
+#include "program_node.h"
+
+namespace cldnn::weight_streaming {
+
+namespace {
+
+using data_node = typed_program_node<data>;
+
+constexpr size_t slot_alignment = 4096;
+
+// Data node that only this consumer reads and that is not needed on the host, i.e. a candidate for a streamed module.
+data_node* exclusive_constant(program_node* dep) {
+    if (!dep->is_type<data>() || dep->get_users().size() != 1 || dep->is_shape_infer_dep() || dep->need_lockable_memory()) {
+        return nullptr;
+    }
+    auto& node = dep->as<data>();
+    const auto mem = node.get_attached_memory_ptr();
+    return mem && mem->size() > 0 ? &node : nullptr;
+}
+
+// Integrated GPUs keep constants in host-visible memory by default; with a budget they take the discrete GPU placement.
+bool streams_on_integrated(engine& engine, const ExecutionConfig& config) {
+    return config.get_weights_streaming_budget() != 0 && engine.get_device_info().dev_type == device_type::integrated_gpu &&
+           engine.supports_allocation(allocation_type::usm_device);
+}
+
+}  // namespace
+
+bool is_supported(engine& engine, const ExecutionConfig& config) {
+    if (engine.type() != engine_types::ocl) {
+        return false;
+    }
+    const bool discrete = engine.get_device_info().dev_type == device_type::discrete_gpu && engine.keeps_constants_in_device_memory();
+    return discrete || streams_on_integrated(engine, config);
+}
+
+bool device_constants(engine& engine, const ExecutionConfig& config) {
+    return engine.keeps_constants_in_device_memory() || (engine.type() == engine_types::ocl && streams_on_integrated(engine, config));
+}
+
+selection select_modules(const std::vector<candidate>& eligible, size_t total, uint64_t budget) {
+    selection best;
+    const size_t target = budget - budget / 100;
+    std::set<size_t> size_limits;
+    for (const auto& unit : eligible) {
+        size_limits.insert(unit.bytes);
+    }
+    size_t best_copy = SIZE_MAX;
+    size_t min_estimate = SIZE_MAX;
+    for (const size_t limit : size_limits) {
+        std::vector<const candidate*> pool;
+        size_t pool_bytes = 0;
+        for (const auto& unit : eligible) {
+            if (unit.bytes <= limit) {
+                pool.push_back(&unit);
+                pool_bytes += unit.bytes;
+            }
+        }
+        // Streaming the whole pool leaves the least on the device for this slot size.
+        min_estimate = std::min(min_estimate, device_bytes_with(total, pool_bytes, limit, pool.size()));
+        for (size_t count = 1; count <= pool.size(); ++count) {
+            size_t streamed = 0;
+            size_t largest = 0;
+            for (size_t i = 0; i < count; ++i) {
+                const auto& unit = *pool[i * pool.size() / count];
+                streamed += unit.bytes;
+                largest = std::max(largest, unit.bytes);
+            }
+            const size_t estimate = device_bytes_with(total, streamed, largest, count);
+            if (estimate > target) {
+                continue;
+            }
+            if (streamed < best_copy) {
+                best_copy = streamed;
+                best.streamed_bytes = streamed;
+                best.slot_bytes = largest;
+                best.device_bytes = estimate;
+                best.modules.clear();
+                for (size_t i = 0; i < count; ++i) {
+                    best.modules.insert(pool[i * pool.size() / count]->key);
+                }
+            }
+            break;
+        }
+    }
+    if (min_estimate != SIZE_MAX) {
+        best.min_budget = min_estimate + min_estimate / 99;
+        while (best.min_budget - best.min_budget / 100 < min_estimate) {
+            ++best.min_budget;
+        }
+    }
+    return best;
+}
+
+std::set<std::string> streamed_modules(program& p) {
+    std::set<std::string> modules;
+    if (!is_supported(p.get_engine(), p.get_config())) {
+        return modules;
+    }
+    for (auto* node : p.get_processing_order()) {
+        auto* data = exclusive_constant(node);
+        if (data == nullptr || data->get_attached_memory_ptr()->get_allocation_type() != allocation_type::usm_host) {
+            continue;
+        }
+        for (const auto* user : data->get_users()) {
+            if (const auto key = module_key(user->id()); !key.empty()) {
+                modules.insert(key);
+            }
+        }
+    }
+    return modules;
+}
+
+void pack(program& p) {
+    auto& engine = p.get_engine();
+    if (p.get_weight_streaming() || !is_supported(engine, p.get_config())) {
+        return;
+    }
+
+    struct entry {
+        data_node* node;
+        memory::ptr memory;
+    };
+    std::map<std::string, std::vector<entry>> by_module;
+    std::vector<std::string> module_order;
+    std::set<std::string> host_modules;
+    std::set<data_node*> visited;
+    for (auto* consumer : p.get_processing_order()) {
+        const auto key = module_key(consumer->id());
+        if (key.empty()) {
+            continue;
+        }
+        for (const auto& dep : consumer->get_dependencies()) {
+            auto* data = exclusive_constant(dep.first);
+            if (data == nullptr || !visited.insert(data).second) {
+                continue;
+            }
+            auto memory = data->get_attached_memory_ptr();
+            const auto type = memory->get_allocation_type();
+            OPENVINO_ASSERT(type == allocation_type::usm_device || type == allocation_type::usm_host,
+                            "[GPU] Weight streaming expects device or host USM constants: ",
+                            data->id());
+            auto& entries = by_module[key];
+            if (entries.empty()) {
+                module_order.push_back(key);
+            }
+            if (type == allocation_type::usm_host) {
+                host_modules.insert(key);
+            }
+            entries.push_back({data, std::move(memory)});
+        }
+    }
+
+    const auto& config = p.get_config();
+    const uint64_t budget = config.get_weights_streaming_budget();
+    const bool verbose = config.get_weights_streaming_verbose();
+
+    // A blob is reused with any budget, so the modules it was compiled to stream are chosen again from the actual sizes.
+    std::set<std::string> streamed_keys = host_modules;
+    if (p.is_loaded_from_cache() && budget != 0) {
+        std::map<std::string, size_t> module_bytes;
+        std::vector<candidate> eligible;
+        size_t total = 0;
+        for (const auto& key : module_order) {
+            size_t bytes = 0;
+            for (const auto& e : by_module[key]) {
+                bytes = (bytes + slot_alignment - 1) / slot_alignment * slot_alignment;
+                bytes += e.memory->size();
+            }
+            module_bytes[key] = bytes;
+            total += bytes;
+            if (bytes >= min_unit_bytes) {
+                eligible.push_back({key, bytes});
+            }
+        }
+        for (auto* node : p.get_processing_order()) {
+            if (!node->is_type<data>() || visited.count(&node->as<data>()) != 0) {
+                continue;
+            }
+            const auto mem = node->as<data>().get_attached_memory_ptr();
+            if (mem && mem->get_allocation_type() == allocation_type::usm_device) {
+                total += mem->size();
+            }
+        }
+        size_t current_streamed = 0;
+        size_t current_largest = 0;
+        for (const auto& key : host_modules) {
+            current_streamed += module_bytes[key];
+            current_largest = std::max(current_largest, module_bytes[key]);
+        }
+        if (total <= budget) {
+            streamed_keys.clear();
+        } else if (!eligible.empty()) {
+            const auto best = select_modules(eligible, total, budget);
+            OPENVINO_ASSERT(!best.modules.empty(),
+                            "[GPU] ",
+                            ov::intel_gpu::weights_streaming_budget.name(),
+                            " of ",
+                            budget,
+                            " bytes is too small for the ",
+                            total,
+                            " bytes of constants, even streaming all ",
+                            eligible.size(),
+                            " modules needs a budget of at least ",
+                            best.min_budget,
+                            " bytes");
+            const bool current_fits = !host_modules.empty() && device_bytes_with(total, current_streamed, current_largest, host_modules.size()) <= budget;
+            if (!current_fits || current_streamed > best.streamed_bytes) {
+                streamed_keys = best.modules;
+            }
+        }
+        if (verbose) {
+            std::cerr << "[GPU] weight streaming replan on import: constants=" << total << " budget=" << budget << " blob_units=" << host_modules.size()
+                      << " streamed_units=" << streamed_keys.size() << std::endl;
+        }
+    }
+
+    // Modules that are not streamed under the current budget go to device memory.
+    bool moved = false;
+    for (const auto& key : host_modules) {
+        if (streamed_keys.count(key) != 0) {
+            continue;
+        }
+        for (auto& e : by_module[key]) {
+            if (e.memory->get_allocation_type() != allocation_type::usm_host) {
+                continue;
+            }
+            auto device = engine.allocate_memory(e.memory->get_layout(), allocation_type::usm_device, false);
+            device->copy_from(p.get_stream(), *e.memory, 0, 0, e.memory->size(), false);
+            e.node->attach_memory(device, false);
+            const_cast<memory::ptr&>(e.node->get_primitive()->mem).reset();
+            e.memory = device;
+            moved = true;
+        }
+    }
+    if (moved) {
+        p.get_stream().finish();
+    }
+
+    auto streaming = std::make_shared<state>();
+    std::vector<std::vector<entry>> modules;
+    for (const auto& key : module_order) {
+        if (streamed_keys.count(key) == 0) {
+            continue;
+        }
+        modules.push_back(std::move(by_module[key]));
+        streaming->units.push_back({key, {}, 0});
+    }
+    if (modules.empty()) {
+        return;
+    }
+
+    OPENVINO_ASSERT(config.get_num_streams() == 1 && !config.get_record_replay(), "[GPU] Weight streaming requires one stream and no record/replay");
+
+    std::vector<std::vector<size_t>> offsets(modules.size());
+    size_t slot_bytes = 0;
+    size_t streamed_bytes = 0;
+    for (size_t u = 0; u < modules.size(); ++u) {
+        auto& unit = streaming->units[u];
+        for (auto& e : modules[u]) {
+            unit.bytes = (unit.bytes + slot_alignment - 1) / slot_alignment * slot_alignment;
+            offsets[u].push_back(unit.bytes);
+            unit.bytes += e.memory->size();
+
+            // Constants that are not in host memory yet get a host copy, so that the slot holds the only device copy.
+            auto source = e.memory;
+            if (source->get_allocation_type() != allocation_type::usm_host) {
+                source = engine.allocate_memory(source->get_layout(), allocation_type::usm_host, false);
+                source->copy_from(p.get_stream(), *e.memory, 0, 0, e.memory->size(), true);
+            }
+            unit.segments.push_back({source, offsets[u].back()});
+            streaming->host_sources[e.node->id()] = source;
+            streaming->unit_of_constant[e.node->id()] = u;
+        }
+        slot_bytes = std::max(slot_bytes, unit.bytes);
+        streamed_bytes += unit.bytes;
+    }
+    p.get_stream().finish();
+
+    const size_t slot_count = modules.size() > 1 ? 2 : 1;
+    const layout slot_layout{ov::PartialShape{static_cast<int64_t>(slot_bytes)}, data_types::u8, format::bfyx};
+    for (size_t i = 0; i < slot_count; ++i) {
+        streaming->slots[i] = engine.allocate_memory(slot_layout, allocation_type::usm_device, false);
+    }
+    if (slot_count == 2) {
+        ExecutionConfig copy_config;
+        copy_config.set_property(ov::intel_gpu::queue_type(QueueTypes::in_order));
+        streaming->copy_stream = engine.create_stream(copy_config);
+    }
+
+    // Binding to the slots drops the device copies; the state keeps the slots and the host sources alive.
+    for (size_t u = 0; u < modules.size(); ++u) {
+        for (size_t i = 0; i < modules[u].size(); ++i) {
+            auto& e = modules[u][i];
+            auto view = engine.create_subbuffer(*streaming->slots[u % slot_count], e.memory->get_layout(), offsets[u][i]);
+            streaming->views.push_back(view);
+            e.node->attach_memory(memory::ptr(streaming, view.get()), false);
+            const_cast<memory::ptr&>(e.node->get_primitive()->mem).reset();
+        }
+    }
+    modules.clear();
+
+    size_t resident_bytes = 0;
+    for (auto* node : p.get_processing_order()) {
+        if (!node->is_type<data>() || streaming->host_sources.count(node->id()) != 0) {
+            continue;
+        }
+        const auto mem = node->as<data>().get_attached_memory_ptr();
+        if (mem && mem->get_allocation_type() == allocation_type::usm_device) {
+            resident_bytes += mem->size();
+        }
+    }
+    const size_t device_bytes = resident_bytes + slot_bytes * slot_count;
+    if (verbose) {
+        std::cerr << "[GPU] weight streaming packed: units=" << streaming->units.size() << " streamed_bytes=" << streamed_bytes << " slots=" << slot_count
+                  << " slot_bytes=" << slot_bytes << " resident_bytes=" << resident_bytes << " device_bytes=" << device_bytes << " budget=" << budget
+                  << std::endl;
+    }
+    OPENVINO_ASSERT(budget == 0 || device_bytes <= budget,
+                    "[GPU] Weight streaming needs ",
+                    device_bytes,
+                    " bytes of device memory for the constants, more than the budget of ",
+                    budget);
+    p.set_weight_streaming(std::move(streaming));
+}
+
+void state::prepare(const std::vector<exec_node>& exec_order) {
+    std::map<size_t, std::string> last_user;
+    std::vector<bool> seen(units.size(), false);
+    std::optional<size_t> current;
+    for (const auto& node : exec_order) {
+        std::optional<size_t> unit;
+        for (const auto& dep : node.dependencies) {
+            const auto it = unit_of_constant.find(dep);
+            if (it == unit_of_constant.end()) {
+                continue;
+            }
+            OPENVINO_ASSERT(!unit || *unit == it->second, "[GPU] Weight streaming: node ", node.id, " uses constants of two streamed modules");
+            unit = it->second;
+        }
+        if (!unit) {
+            continue;
+        }
+        last_user[*unit] = node.id;
+        if (unit == current) {
+            continue;
+        }
+        // Slots are reused in order, so each module has to run as one contiguous block, in the order of the units.
+        OPENVINO_ASSERT(!seen[*unit] && std::count(seen.begin(), seen.end(), true) == static_cast<std::ptrdiff_t>(*unit),
+                        "[GPU] Weight streaming: module ",
+                        units[*unit].key,
+                        " is not executed as one block in order at node ",
+                        node.id);
+        seen[*unit] = true;
+        triggers[node.id] = *unit;
+        current = unit;
+    }
+    OPENVINO_ASSERT(std::all_of(seen.begin(),
+                                seen.end(),
+                                [](bool v) {
+                                    return v;
+                                }),
+                    "[GPU] Weight streaming: not all streamed modules are used by the execution order");
+    for (const auto& [unit, id] : last_user) {
+        finals[id] = unit;
+    }
+}
+
+event::ptr state::upload(size_t unit_index, memory& slot, stream& target) const {
+    // The queue is in-order, so the event of the last copy covers the earlier ones.
+    event::ptr last;
+    for (const auto& s : units[unit_index].segments) {
+        last = slot.copy_from(target, *s.host, 0, s.offset, s.host->size(), false);
+    }
+    return last;
+}
+
+void state::submit(size_t unit_index, stream& compute) {
+    const auto slot = unit_index % 2;
+    compute.flush();
+    if (last_use[slot]) {
+        copy_stream->enqueue_barrier({last_use[slot]});
+    }
+    ready[slot] = upload(unit_index, *slots[slot], *copy_stream);
+    OPENVINO_ASSERT(ready[slot], "[GPU] Weight streaming copy returned no event");
+    copy_stream->flush();
+}
+
+void state::begin_pass(stream& compute) {
+    OPENVINO_ASSERT(compute.get_queue_type() == QueueTypes::in_order, "[GPU] Weight streaming requires an in-order queue");
+    if (copy_stream) {
+        submit(0, compute);
+        submit(1, compute);
+    }
+}
+
+void state::before_exec(const std::string& node_id, stream& compute) {
+    const auto it = triggers.find(node_id);
+    if (it == triggers.end()) {
+        return;
+    }
+    if (copy_stream) {
+        compute.enqueue_barrier({ready[it->second % 2]});
+    } else {
+        // The in-order compute queue puts the copy after the previous kernels.
+        upload(it->second, *slots[0], compute);
+    }
+}
+
+void state::after_exec(const std::string& node_id, stream& compute) {
+    if (!copy_stream) {
+        return;
+    }
+    const auto it = finals.find(node_id);
+    if (it == finals.end()) {
+        return;
+    }
+    const auto unit_index = it->second;
+    last_use[unit_index % 2] = compute.enqueue_marker({}, true);
+    OPENVINO_ASSERT(last_use[unit_index % 2], "[GPU] Weight streaming: no compute marker");
+    if (unit_index + 2 < units.size()) {
+        submit(unit_index + 2, compute);
+    }
+}
+
+}  // namespace cldnn::weight_streaming

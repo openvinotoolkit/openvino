@@ -89,6 +89,10 @@ OV_CONFIG_RELEASE_INTERNAL_OPTION(ov::intel_gpu, enable_ternocl_int2, true, "Ena
 OV_CONFIG_RELEASE_INTERNAL_OPTION(ov::intel_gpu, enable_rms_rope_fusion, true, "Enable/Disable the pass which folds per-head Q/K RMSNorm into RoPE")
 OV_CONFIG_RELEASE_INTERNAL_OPTION(ov::intel_gpu, ternocl_int2_int8_prefill, false, "TernOCL ternary FullyConnected: run M > 8 on the int2 x int8 DPAS GEMM, quantizing activations to int8 per 128-group")
 OV_CONFIG_RELEASE_INTERNAL_OPTION(ov::intel_gpu, record_replay, false, "Enable level-zero command list through record and replay for static models")
+OV_CONFIG_RELEASE_OPTION(ov::intel_gpu, weights_streaming_budget, 0, "Device memory in bytes available for model constants including streaming slots. Weights of decoder layer modules that do not fit are streamed from pinned host memory. 0 disables streaming")
+OV_CONFIG_RELEASE_OPTION(ov::intel_gpu, weights_streaming_host_gather, false, "Keep large Gather tables (embeddings) in pinned host memory and read the gathered rows in place")
+OV_CONFIG_RELEASE_OPTION(ov::intel_gpu, weights_streaming_host_model_match, std::string(), "Keep all constants of a model that has a constant whose name contains this text in pinned host memory, read in place by the GPU")
+OV_CONFIG_RELEASE_INTERNAL_OPTION(ov::intel_gpu, weights_streaming_verbose, false, "Print the weight streaming plan and packed layout to stderr")
 
 OV_CONFIG_DEBUG_GLOBAL_OPTION(ov::intel_gpu, help, false, "Print help message for all config options")
 OV_CONFIG_DEBUG_GLOBAL_OPTION(ov::intel_gpu, verbose, 0, "Enable logging for debugging purposes. The higher value the more verbose output. 0 - Disabled, 4 - Maximum verbosity")
