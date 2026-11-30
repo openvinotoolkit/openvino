@@ -15,7 +15,7 @@
 #include "mp_transformations/annotations.hpp"
 #include "mp_transformations/rank_passes.hpp"
 
-namespace ov::tp::tests {
+namespace ov::mp::tp::tests {
 
 /// Annotates `model` in place.
 inline TPAnalysisReportPtr analyze(const std::shared_ptr<ov::Model>& model,
@@ -78,4 +78,4 @@ inline std::map<std::string, ov::PartialShape> gather_tables(const std::shared_p
     return tables;
 }
 
-}  // namespace ov::tp::tests
+}  // namespace ov::mp::tp::tests

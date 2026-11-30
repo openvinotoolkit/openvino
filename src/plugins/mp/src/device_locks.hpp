@@ -12,11 +12,11 @@
 #include <vector>
 
 namespace ov {
-namespace tp {
+namespace mp {
 
-/// Process-wide locks of the devices of a TP group, held for a whole TP request.
+/// Process-wide locks of the devices of an MP group, held for a whole MP request.
 ///
-/// TP requests of compiled models whose device groups overlap must not run
+/// MP requests of compiled models whose device groups overlap must not run
 /// their collectives concurrently: a device queue waiting for a peer could hold
 /// back the other model's work on that device while the opposite happens on
 /// another one. Every group takes its devices' locks in one global order (by
@@ -66,5 +66,5 @@ private:
     std::vector<std::shared_ptr<std::mutex>> m_mutexes;
 };
 
-}  // namespace tp
+}  // namespace mp
 }  // namespace ov

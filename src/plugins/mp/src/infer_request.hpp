@@ -16,7 +16,7 @@
 #include "mp/mp_debug.hpp"
 
 namespace ov {
-namespace tp {
+namespace mp {
 
 class CompiledModel;
 
@@ -99,5 +99,5 @@ private:
     std::vector<std::vector<uint8_t>> m_input_stage_refused;
 };
 
-}  // namespace tp
+}  // namespace mp
 }  // namespace ov

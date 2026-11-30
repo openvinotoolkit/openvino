@@ -29,6 +29,7 @@
 #include "mp_transformations/annotations.hpp"
 
 namespace ov {
+namespace mp {
 namespace tp {
 
 namespace {
@@ -360,7 +361,7 @@ private:
 
     [[noreturn]] void fail(const ov::Node& node, const std::string& rule) const {
         std::ostringstream message;
-        message << "[TP] Sharding verification failed at node \"" << node.get_friendly_name() << "\" ("
+        message << "[MP][TP] Sharding verification failed at node \"" << node.get_friendly_name() << "\" ("
                 << node.get_type_name() << "): " << rule << ". Input states:";
         for (size_t i = 0; i < node.get_input_size(); ++i)
             message << "\n  " << i << " " << node.get_input_partial_shape(i) << ": " << describe(input(node, i));
@@ -1137,4 +1138,5 @@ bool TPShardingVerifier::run_on_model(const std::shared_ptr<ov::Model>& model) {
 }
 
 }  // namespace tp
+}  // namespace mp
 }  // namespace ov

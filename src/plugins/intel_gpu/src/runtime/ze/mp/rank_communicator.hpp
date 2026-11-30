@@ -19,10 +19,10 @@
 
 namespace cldnn {
 namespace ze {
-namespace tp {
+namespace mp {
 
 /// One rank's end of its group's collective resources on one channel. A network
-/// bound to a TP context holds one; its collective implementations run over it.
+/// bound to an MP context holds one; its collective implementations run over it.
 class Channel {
 public:
     Channel(GroupStatePtr group, uint32_t rank) : m_group(std::move(group)), m_rank(rank) {}
@@ -60,7 +60,7 @@ struct CollectiveUse {
     uint32_t world_size = 0;
 };
 
-/// \brief The TP communicator of one rank, owned by that rank's GPU remote context.
+/// \brief The MP communicator of one rank, owned by that rank's GPU remote context.
 ///
 /// Created with the context, it publishes this rank's setup payload through the
 /// group's IExchange endpoint and returns without waiting for the other ranks.
@@ -75,15 +75,15 @@ class RankCommunicator {
 public:
     /// \param backend  The resolved collective backend (resolve_backend()),
     ///        published in the payload header; every rank must have the same.
-    /// \param comm_buffer_size  Bytes of this rank's staging, fixed for the
+    /// \param communication_buffer_size  Bytes of this rank's staging, fixed for the
     ///        context's lifetime; larger messages are chunked. Zero lets the
     ///        staging grow with the largest message. Equal on every rank.
-    RankCommunicator(std::shared_ptr<ov::tp::IExchange> exchange,
+    RankCommunicator(std::shared_ptr<ov::mp::IExchange> exchange,
                      const std::string& backend,
                      TPL0SharedContextPtr shared,
                      std::chrono::milliseconds timeout,
                      const CollectiveOptions& options,
-                     std::size_t comm_buffer_size = 0);
+                     std::size_t communication_buffer_size = 0);
 
     RankCommunicator(const RankCommunicator&) = delete;
     RankCommunicator& operator=(const RankCommunicator&) = delete;
@@ -121,7 +121,7 @@ private:
     /// Collects the payloads, validates them and finds or creates the group state.
     void connect(std::size_t num_collectives);
 
-    std::shared_ptr<ov::tp::IExchange> m_exchange;
+    std::shared_ptr<ov::mp::IExchange> m_exchange;
     std::string m_backend;
     TPL0SharedContextPtr m_shared;
     std::chrono::milliseconds m_timeout;
@@ -140,6 +140,6 @@ private:
 
 using RankCommunicatorPtr = std::shared_ptr<RankCommunicator>;
 
-}  // namespace tp
+}  // namespace mp
 }  // namespace ze
 }  // namespace cldnn

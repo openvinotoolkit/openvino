@@ -434,9 +434,9 @@ void ExecutionConfig::finalize_impl(const IRemoteContext* context) {
 #ifdef ENABLE_MP
     // A collective is spliced into the model's queue and relies on it running
     // in submission order, which only an in-order queue guarantees.
-    if (dynamic_cast<const RemoteContextImpl*>(context)->get_tp_communicator()) {
+    if (dynamic_cast<const RemoteContextImpl*>(context)->get_mp_communicator()) {
         OPENVINO_ASSERT(!is_set_by_user(ov::intel_gpu::queue_type) || get_queue_type() == QueueTypes::in_order,
-                        "[GPU][TP] a model compiled for a TP context needs an in-order queue, ",
+                        "[GPU][MP] a model compiled for an MP context needs an in-order queue, ",
                         ov::intel_gpu::queue_type.name(), "=", get_queue_type(), " was requested");
         m_queue_type = QueueTypes::in_order;
     }

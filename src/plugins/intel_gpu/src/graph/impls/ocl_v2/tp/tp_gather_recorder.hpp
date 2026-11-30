@@ -30,7 +30,7 @@ public:
     /// works as for TPAllReduceRecorder::run(); spliced, the root's recording
     /// waits for every other rank's slice, which holds the root's model queue
     /// until the buffer is whole.
-    void run(const cldnn::ze::tp::Channel& channel,
+    void run(const cldnn::ze::mp::Channel& channel,
              uint64_t collective_id,
              const std::string& name,
              void* in,
@@ -64,7 +64,7 @@ private:
 
     TPRecording m_rec;
     Signature m_sig[2];
-    cldnn::ze::tp::GroupState::GatherCall m_call;
+    cldnn::ze::mp::GroupState::GatherCall m_call;
 };
 
 }  // namespace ov::intel_gpu::ocl

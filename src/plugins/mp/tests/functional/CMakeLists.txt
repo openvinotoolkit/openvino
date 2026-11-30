@@ -14,7 +14,7 @@ target_include_directories(${TARGET_NAME} PRIVATE
 
 target_link_libraries(${TARGET_NAME} PRIVATE
     openvino::runtime
-    openvino::runtime::dev  # the TP plugin's internal properties
+    openvino::runtime::dev  # the MP plugin's internal properties
     common_test_utils
     gtest
     gtest_main)
@@ -24,7 +24,7 @@ if(ENABLE_MP_DEBUG_CAPS)
 endif()
 
 # The plugins are loaded at run time, but must exist before the test runs. The
-# rank devices are of type OV_TP_TEST_DEVICE (GPU by default).
+# rank devices are of type OV_MP_TEST_DEVICE (GPU by default).
 add_dependencies(${TARGET_NAME} openvino_mp_plugin)
 if(ENABLE_INTEL_GPU)
     add_dependencies(${TARGET_NAME} openvino_intel_gpu_plugin)

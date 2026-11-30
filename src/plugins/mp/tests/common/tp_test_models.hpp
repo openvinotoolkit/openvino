@@ -20,7 +20,7 @@
 #include "openvino/op/ops.hpp"
 #include "openvino/op/paged_attention.hpp"
 
-namespace ov::tp::tests {
+namespace ov::mp::tp::tests {
 
 /// How a fused projection's output is split into its parts, the way checkpoints export them.
 enum class Fused {
@@ -459,4 +459,4 @@ inline ov::Tensor make_paged_block_input(const BlockConfig& config, size_t token
     return make_block_input(ov::Shape{tokens, 1, config.hidden}, seed);
 }
 
-}  // namespace ov::tp::tests
+}  // namespace ov::mp::tp::tests

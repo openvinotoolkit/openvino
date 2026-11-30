@@ -12,7 +12,7 @@
 #include "openvino/op/constant.hpp"
 #include "openvino/op/parameter.hpp"
 
-namespace ov::tp::tests {
+namespace ov::mp::tp::tests {
 namespace {
 
 using ::testing::HasSubstr;
@@ -75,4 +75,4 @@ TEST(TPAnnotationsTest, AnnotationsSurviveCloneAndConflictsAreRejected) {
 }
 
 }  // namespace
-}  // namespace ov::tp::tests
+}  // namespace ov::mp::tp::tests

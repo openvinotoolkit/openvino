@@ -28,7 +28,7 @@
 #include "rank_devices.hpp"
 #include "tp_test_models.hpp"
 
-namespace ov::tp::tests {
+namespace ov::mp::tp::tests {
 namespace {
 
 constexpr size_t sequence_length = 16;
@@ -60,7 +60,7 @@ protected:
     /// The single-device reference and the TP model over the parameter's world size.
     std::pair<ov::InferRequest, ov::InferRequest> compile_both(const std::shared_ptr<ov::Model>& model) {
         return {core.compile_model(model, rank_device(0), precision_config()).create_infer_request(),
-                core.compile_model(model, tp_device(world_size()), tp_config()).create_infer_request()};
+                core.compile_model(model, mp_device(world_size()), tp_config()).create_infer_request()};
     }
 
     /// Compiles `model` on a single rank device and on TP over the parameter's
@@ -364,4 +364,4 @@ INSTANTIATE_TEST_SUITE_P(TP,
                          });
 
 }  // namespace
-}  // namespace ov::tp::tests
+}  // namespace ov::mp::tp::tests

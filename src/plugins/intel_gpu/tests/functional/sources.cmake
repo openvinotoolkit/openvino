@@ -395,7 +395,7 @@ set(GPU_FUNCTIONAL_TEST_MLIR_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/mlir_op/unary_eltwise.cpp
 )
 
-# The collectives are built only with the TP plugin.
+# The collectives are built only with the MP plugin.
 set(GPU_FUNCTIONAL_TEST_TP_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/shared_tests_instances/behavior/mp/collective_contract.cpp
     ${CMAKE_CURRENT_LIST_DIR}/mp/mp_context.cpp

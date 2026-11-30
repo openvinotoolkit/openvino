@@ -18,7 +18,7 @@
 #include "mp/internal_properties.hpp"
 #include "tp_test_models.hpp"
 
-namespace ov::tp::tests {
+namespace ov::mp::tp::tests {
 namespace {
 
 using ::testing::HasSubstr;
@@ -29,7 +29,7 @@ std::string named(size_t id) {
 }
 
 // Rejected before any device is touched, so no rank device is needed.
-TEST(TPDeviceNameTest, RequiresAtLeastTwoDevices) {
+TEST(MPDeviceNameTest, RequiresAtLeastTwoDevices) {
     ov::Core core;
     const auto model = make_transformer_block(BlockConfig{});
     OV_EXPECT_THROW(core.compile_model(model, "MP"), ov::Exception, HasSubstr("at least 2 devices, got 0"));
@@ -43,14 +43,14 @@ TEST(TPDeviceNameTest, RequiresAtLeastTwoDevices) {
 
 // Other virtual devices cannot host ranks: their names do not share one device type with the rest,
 // or their plugin has no collectives.
-TEST(TPDeviceNameTest, RejectsVirtualDevicesAsRanks) {
+TEST(MPDeviceNameTest, RejectsVirtualDevicesAsRanks) {
     ov::Core core;
     const auto model = make_transformer_block(BlockConfig{});
     for (const auto& list : {"HETERO:" + named(0) + "," + named(1), "MP:" + named(0) + "," + named(1)})
         OV_EXPECT_THROW(core.compile_model(model, "MP:" + list), ov::Exception, HasSubstr("one device type"));
 }
 
-TEST(TPDeviceNameTest, RejectsMixedDeviceTypes) {
+TEST(MPDeviceNameTest, RejectsMixedDeviceTypes) {
     ov::Core core;
     const auto model = make_transformer_block(BlockConfig{});
     OV_EXPECT_THROW(core.compile_model(model, "MP:" + named(0) + ",OTHER.0"),
@@ -58,7 +58,7 @@ TEST(TPDeviceNameTest, RejectsMixedDeviceTypes) {
                     HasSubstr("one device type"));
 }
 
-TEST(TPDeviceNameTest, RejectsEmptyEntry) {
+TEST(MPDeviceNameTest, RejectsEmptyEntry) {
     ov::Core core;
     const auto model = make_transformer_block(BlockConfig{});
     OV_EXPECT_THROW(core.compile_model(model, "MP:" + named(0) + ",," + named(1)),
@@ -67,7 +67,7 @@ TEST(TPDeviceNameTest, RejectsEmptyEntry) {
 }
 
 // A collective call is matched across the ranks by the channel of one stream.
-TEST(TPDeviceNameTest, RejectsSeveralStreams) {
+TEST(MPDeviceNameTest, RejectsSeveralStreams) {
     ov::Core core;
     const auto model = make_transformer_block(BlockConfig{});
     const auto device = "MP:" + named(0) + "," + named(1);
@@ -82,7 +82,7 @@ TEST(TPDeviceNameTest, RejectsSeveralStreams) {
                     HasSubstr("one stream per device"));
 }
 
-TEST(TPDeviceNameTest, RejectsLinearAttentionState) {
+TEST(MPDeviceNameTest, RejectsLinearAttentionState) {
     ov::Core core;
     auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 16});
     auto state = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 16});
@@ -91,10 +91,10 @@ TEST(TPDeviceNameTest, RejectsLinearAttentionState) {
     const auto model = std::make_shared<ov::Model>(ov::OutputVector{sum}, ov::ParameterVector{x, state});
     OV_EXPECT_THROW(core.compile_model(model, "MP:" + named(0) + "," + named(1)),
                     ov::Exception,
-                    HasSubstr("[TP] does not support models with linear-attention state yet."));
+                    HasSubstr("[MP] does not support models with linear-attention state yet."));
 }
 
-TEST(TPDeviceNameTest, RejectsAnUnknownStrategy) {
+TEST(MPDeviceNameTest, RejectsAnUnknownStrategy) {
     ov::Core core;
     const auto model = make_transformer_block(BlockConfig{});
     OV_EXPECT_THROW(
@@ -103,7 +103,7 @@ TEST(TPDeviceNameTest, RejectsAnUnknownStrategy) {
         HasSubstr("Invalid value: ROW_ONLY for property: TP_STRATEGY"));
 }
 
-class TPDevicePropertiesTest : public ::testing::Test {
+class MPDevicePropertiesTest : public ::testing::Test {
 protected:
     void SetUp() override {
         if (const auto missing = missing_rank_devices(2); !missing.empty())
@@ -114,34 +114,34 @@ protected:
     static std::string support(ov::Core& core, const std::vector<std::string>& devices, const std::string& backend) {
         return core
             .get_property(rank_device_type(),
-                          ov::tp::internal::collective_support.name(),
-                          {{ov::tp::internal::device_group.name(), devices},
-                           {ov::tp::internal::collective_backend.name(), backend}})
+                          ov::mp::internal::communication_support.name(),
+                          {{ov::mp::internal::device_group.name(), devices},
+                           {ov::mp::internal::communication_backend.name(), backend}})
             .as<std::string>();
     }
 };
 
 // A property for the device type reaches the ranks; the compiled model answers
 // rank properties from rank 0.
-TEST_F(TPDevicePropertiesTest, DeviceTypePropertiesReachRanks) {
+TEST_F(MPDevicePropertiesTest, DeviceTypePropertiesReachRanks) {
     ov::Core core;
     const auto model = make_transformer_block(BlockConfig{});
     for (const auto precision : {ov::element::f32, ov::element::f16}) {
         auto compiled =
             core.compile_model(model,
-                               tp_device(2),
+                               mp_device(2),
                                ov::device::properties(rank_device_type(), ov::hint::inference_precision(precision)));
         EXPECT_EQ(compiled.get_property(ov::hint::inference_precision), precision);
     }
 }
 
 // A property for one device applies to that rank only, over the device type's.
-TEST_F(TPDevicePropertiesTest, PerDevicePropertiesOverrideDeviceType) {
+TEST_F(MPDevicePropertiesTest, PerDevicePropertiesOverrideDeviceType) {
     ov::Core core;
     const auto model = make_transformer_block(BlockConfig{});
     auto compiled =
         core.compile_model(model,
-                           tp_device(2),
+                           mp_device(2),
                            ov::device::properties(rank_device_type(), ov::hint::inference_precision(ov::element::f16)),
                            ov::device::properties(rank_device(0), ov::hint::inference_precision(ov::element::f32)));
     EXPECT_EQ(compiled.get_property(ov::hint::inference_precision), ov::element::f32);
@@ -149,23 +149,23 @@ TEST_F(TPDevicePropertiesTest, PerDevicePropertiesOverrideDeviceType) {
 
 // What the rank devices can serve is the device plugin's answer, given before
 // anything is compiled, with its reason.
-TEST_F(TPDevicePropertiesTest, RejectsAGroupTheDevicePluginCannotServe) {
+TEST_F(MPDevicePropertiesTest, RejectsAGroupTheDevicePluginCannotServe) {
     ov::Core core;
     const auto model = make_transformer_block(BlockConfig{});
     const auto unknown_backend = support(core, {rank_device(0), rank_device(1)}, "NO_SUCH_BACKEND");
     ASSERT_NE(unknown_backend, "");
-    OV_EXPECT_THROW(core.compile_model(model, tp_device(2), ov::tp::collective_backend("NO_SUCH_BACKEND")),
+    OV_EXPECT_THROW(core.compile_model(model, mp_device(2), ov::mp::communication_backend("NO_SUCH_BACKEND")),
                     ov::Exception,
                     HasSubstr(unknown_backend));
 
-    const auto repeated = support(core, {rank_device(0), rank_device(0)}, ov::tp::auto_backend);
+    const auto repeated = support(core, {rank_device(0), rank_device(0)}, ov::mp::auto_backend);
     if (repeated.empty())
         GTEST_SKIP() << "the device plugin serves several ranks on one device";
     OV_EXPECT_THROW(core.compile_model(model, "MP:" + rank_device(0) + "," + rank_device(0)),
                     ov::Exception,
                     HasSubstr(repeated));
     // The same device under its default name.
-    const auto aliased = support(core, {rank_device_type(), rank_device(0)}, ov::tp::auto_backend);
+    const auto aliased = support(core, {rank_device_type(), rank_device(0)}, ov::mp::auto_backend);
     EXPECT_NE(aliased, "");
     OV_EXPECT_THROW(core.compile_model(model, "MP:" + rank_device_type() + "," + rank_device(0)),
                     ov::Exception,
@@ -173,11 +173,11 @@ TEST_F(TPDevicePropertiesTest, RejectsAGroupTheDevicePluginCannotServe) {
 }
 
 // Device names the device plugin does not know: refused with its reason before anything is compiled.
-TEST_F(TPDevicePropertiesTest, RejectsDevicesThatDoNotExist) {
+TEST_F(MPDevicePropertiesTest, RejectsDevicesThatDoNotExist) {
     ov::Core core;
     const auto model = make_transformer_block(BlockConfig{});
     for (const auto& missing : {rank_device_type() + ".99", rank_device_type() + ".-1", rank_device_type() + ".x"}) {
-        const auto reason = support(core, {rank_device(0), missing}, ov::tp::auto_backend);
+        const auto reason = support(core, {rank_device(0), missing}, ov::mp::auto_backend);
         ASSERT_NE(reason, "") << missing;
         OV_EXPECT_THROW(core.compile_model(model, "MP:" + rank_device(0) + "," + missing),
                         ov::Exception,
@@ -187,11 +187,11 @@ TEST_F(TPDevicePropertiesTest, RejectsDevicesThatDoNotExist) {
 
 // With rank 0's device all but full, the rank weights do not fit: the compilation stops before
 // any rank is built and says how many devices it would take.
-TEST_F(TPDevicePropertiesTest, RejectsWeightsThatDoNotFitTheDevice) {
+TEST_F(MPDevicePropertiesTest, RejectsWeightsThatDoNotFitTheDevice) {
     ov::Core core;
     auto free_memory = [&core] {
-        const auto memory = core.get_property(rank_device(0), ov::tp::internal::device_memory.name(), {})
-                                .as<ov::tp::internal::DeviceMemory>();
+        const auto memory = core.get_property(rank_device(0), ov::mp::internal::device_memory.name(), {})
+                                .as<ov::mp::internal::DeviceMemory>();
         return memory.total > memory.used ? memory.total - memory.used : 0;
     };
     auto context = core.get_default_context(rank_device(0));
@@ -208,47 +208,47 @@ TEST_F(TPDevicePropertiesTest, RejectsWeightsThatDoNotFitTheDevice) {
     if (free_memory() > leave)
         GTEST_SKIP() << "could not fill " << rank_device(0) << " to below " << leave << " bytes free";
 
-    OV_EXPECT_THROW(core.compile_model(make_transformer_block(BlockConfig{}), tp_device(2)),
+    OV_EXPECT_THROW(core.compile_model(make_transformer_block(BlockConfig{}), mp_device(2)),
                     ov::Exception,
                     HasSubstr("The model does not fit even split over 2 devices: rank 0 needs at least"));
 }
 
-TEST_F(TPDevicePropertiesTest, RejectsADevicePluginWithoutCollectives) {
+TEST_F(MPDevicePropertiesTest, RejectsADevicePluginWithoutCollectives) {
     ov::Core core;
     if (!ov::util::contains(core.get_available_devices(), "CPU"))
         GTEST_SKIP() << "no CPU plugin";
     const auto model = make_transformer_block(BlockConfig{});
     OV_EXPECT_THROW(core.compile_model(model, "MP:CPU,CPU"),
                     ov::Exception,
-                    HasSubstr("the CPU plugin does not support tensor-parallel collectives"));
+                    HasSubstr("the CPU plugin does not support model-parallel collectives"));
 }
 
 // The backend name reaches the device plugin unchanged; the compiled model
 // reports its rank count.
-TEST_F(TPDevicePropertiesTest, NamedBackendAndWorldSize) {
+TEST_F(MPDevicePropertiesTest, NamedBackendAndWorldSize) {
     ov::Core core;
     const auto model = make_transformer_block(BlockConfig{});
     const auto backends =
         core.get_property(
                 rank_device_type(),
-                ov::tp::internal::collective_backends.name(),
-                {{ov::tp::internal::device_group.name(), std::vector<std::string>{rank_device(0), rank_device(1)}}})
+                ov::mp::internal::communication_backends.name(),
+                {{ov::mp::internal::device_group.name(), std::vector<std::string>{rank_device(0), rank_device(1)}}})
             .as<std::vector<std::string>>();
     ASSERT_FALSE(backends.empty());
     auto compiled = core.compile_model(model,
-                                       tp_device(2),
-                                       ov::tp::collective_backend(backends.front()),
-                                       ov::tp::tp_strategy(ov::tp::TPStrategy::COLUMN_ROW));
-    EXPECT_EQ(compiled.get_property(ov::tp::internal::world_size.name()).as<uint32_t>(), 2u);
+                                       mp_device(2),
+                                       ov::mp::communication_backend(backends.front()),
+                                       ov::mp::tp_strategy(ov::mp::TPStrategy::COLUMN_ROW));
+    EXPECT_EQ(compiled.get_property(ov::mp::internal::world_size.name()).as<uint32_t>(), 2u);
     EXPECT_EQ(compiled.get_property(ov::num_streams), ov::streams::Num{1});
 }
 
 // A TP model has no single device: its context hands out host memory only, and
 // an input in that memory gives the same result as one in ordinary memory.
-TEST_F(TPDevicePropertiesTest, ContextGivesHostTensorsOnly) {
+TEST_F(MPDevicePropertiesTest, ContextGivesHostTensorsOnly) {
     ov::Core core;
     const BlockConfig config;
-    auto compiled = core.compile_model(make_transformer_block(config), tp_device(2));
+    auto compiled = core.compile_model(make_transformer_block(config), mp_device(2));
     auto context = compiled.get_context();
     EXPECT_EQ(context.get_device_name(), "MP");
     OV_EXPECT_THROW(context.create_tensor(ov::element::f32, ov::Shape{1, 4}, ov::AnyMap{}),
@@ -279,11 +279,11 @@ TEST_F(TPDevicePropertiesTest, ContextGivesHostTensorsOnly) {
 // Two TP models over the same devices, listed in opposite rank order, inferred
 // from two threads at once: their requests take the devices one at a time and
 // in one order, so neither deadlocks nor sees the other's data.
-TEST_F(TPDevicePropertiesTest, OverlappingModelsRunConcurrently) {
+TEST_F(MPDevicePropertiesTest, OverlappingModelsRunConcurrently) {
     ov::Core core;
     const BlockConfig config;
     const auto model = make_transformer_block(config);
-    auto forward = core.compile_model(model, tp_device(2));
+    auto forward = core.compile_model(model, mp_device(2));
     auto backward = core.compile_model(model, "MP:" + rank_device(1) + "," + rank_device(0));
 
     ov::Tensor input(ov::element::f32, ov::Shape{1, 5, config.hidden});
@@ -319,4 +319,4 @@ TEST_F(TPDevicePropertiesTest, OverlappingModelsRunConcurrently) {
 }
 
 }  // namespace
-}  // namespace ov::tp::tests
+}  // namespace ov::mp::tp::tests
