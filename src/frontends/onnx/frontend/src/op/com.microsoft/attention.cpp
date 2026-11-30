@@ -313,11 +313,12 @@ NodeTuple apply_rotary(const std::shared_ptr<ov::Node>& query,
             rotated = std::make_shared<v0::Convert>(rotated, input->get_element_type());
         }
         if (rotary_dim != head_size) {
-            const auto indices = std::make_shared<v4::Range>(std::make_shared<v0::Squeeze>(zero),
-                                                             std::make_shared<v0::Squeeze>(rotary_end),
-                                                             std::make_shared<v0::Squeeze>(one),
-                                                             ov::element::i64);
-            rotated = std::make_shared<v3::ScatterUpdate>(input, indices, rotated, axis);
+            const auto tail = std::make_shared<v8::Slice>(input,
+                                                          rotary_end,
+                                                          get_dimensions(std::make_shared<v3::ShapeOf>(input), {3}),
+                                                          one,
+                                                          axis);
+            rotated = std::make_shared<v0::Concat>(ov::OutputVector{rotated, tail}, 3);
         }
         return rotated.get_node_shared_ptr();
     };
