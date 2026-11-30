@@ -5,6 +5,10 @@
 #include <memory>
 
 #include "convolution_inst.h"
+#if defined(ENABLE_ONEDNN_FOR_GPU) && defined(OV_GPU_VENDOR_NVIDIA)
+#include "deconvolution_inst.h"
+#include "registry/implementation_manager.hpp"
+#endif
 #include "data_inst.h"
 #include "intel_gpu/graph/network.hpp"
 #include "intel_gpu/graph/program.hpp"
@@ -28,6 +32,89 @@
 using namespace cldnn;
 using namespace ::tests;
 using namespace testing;
+
+#if defined(ENABLE_ONEDNN_FOR_GPU) && defined(OV_GPU_VENDOR_NVIDIA)
+namespace {
+
+void check_nvidia_deconvolution_preferred_formats(format input_format, bool supported) {
+    auto& engine = get_test_engine();
+    auto config = get_test_default_config(engine);
+    config.set_user_property(ov::intel_gpu::use_onednn(true));
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::queue_type(QueueTypes::in_order));
+    // Build only the graph needed by this pass, without network compilation or a kernel cache.
+    program prog(engine, config);
+    layout input_desc{ov::PartialShape{1, 16, 2, 2}, data_types::f32, input_format};
+    layout weights_desc{ov::PartialShape{16, 16, 2, 2}, data_types::f32, format::bfyx};
+    auto& input = prog.get_or_create(std::make_shared<input_layout>("input", input_desc));
+    auto& weights = prog.get_or_create(std::make_shared<input_layout>("weights", weights_desc));
+    auto desc = std::make_shared<deconvolution>("deconv", input_info("input"), "weights", "", ov::Strides{2, 2});
+    auto& deconv = prog.get_or_create(desc);
+    program_wrapper::add_connection(prog, input, deconv);
+    program_wrapper::add_connection(prog, weights, deconv);
+    input.set_output_layout(input_desc, false);
+    weights.set_output_layout(weights_desc, false);
+    deconv.recalc_output_layout();
+    auto original_output = deconv.get_output_layout();
+    ASSERT_EQ(original_output.format, input_format);
+
+    auto& order = prog.get_processing_order();
+    order.calc_processing_order_visit(&input);
+    order.calc_processing_order_visit(&weights);
+    for (auto* node : order) {
+        node->unmark();
+    }
+    pass_manager manager(prog);
+    mark_nodes mark;
+    manager.run(prog, mark);
+    ASSERT_TRUE(deconv.is_in_data_flow());
+    prog.get_layout_optimizer().add_all_onednn_impls_optimization_attribute();
+    engine.create_onednn_engine(prog.get_config());
+
+    // Reproduce the pass's temporary plain-layout probe without forcing an implementation.
+    auto candidate = test_format<std::shared_ptr<ImplementationManager>>(deconv, format::any, [](program_node& node) {
+        return test_no_input_pad<std::shared_ptr<ImplementationManager>>(node, [](program_node& unpadded) {
+            return unpadded.type()->choose_impl(unpadded, shape_types::static_shape);
+        });
+    });
+    ASSERT_NE(candidate, nullptr);
+    ASSERT_EQ(candidate->get_impl_type(), impl_types::onednn);
+    ASSERT_EQ(input.get_output_layout(), input_desc);
+    ASSERT_EQ(deconv.get_output_layout(), original_output);
+    ASSERT_EQ(candidate->validate(deconv), supported);
+
+    // Even a rejected candidate can advertise plain formats: this is the stale-preference regression.
+    const auto proposed = candidate->query_formats(deconv);
+    ASSERT_EQ(proposed.first.size(), deconv.get_dependencies().size());
+    ASSERT_EQ(proposed.second.size(), deconv.get_outputs_count());
+    ASSERT_NE(proposed.first[0], format::any);
+    ASSERT_NE(proposed.second[0], format::any);
+    for (size_t i = 0; i < proposed.first.size(); ++i) {
+        ASSERT_EQ(deconv.get_preferred_input_fmt(i), format::any);
+    }
+    ASSERT_EQ(deconv.get_preferred_output_fmt(), format::any);
+
+    select_preferred_formats select;
+    manager.run(prog, select);
+
+    for (size_t i = 0; i < proposed.first.size(); ++i) {
+        EXPECT_EQ(deconv.get_preferred_input_fmt(i), supported ? proposed.first[i] : format::any);
+    }
+    EXPECT_EQ(deconv.get_preferred_output_fmt(), supported ? proposed.second[0] : format::any);
+    EXPECT_EQ(input.get_output_layout(), input_desc);
+    EXPECT_EQ(deconv.get_output_layout(), original_output);
+}
+
+}  // namespace
+
+TEST(test_select_preferred_formats, deconvolution_onednn_nvidia_rejects_restored_blocked_layout) {
+    check_nvidia_deconvolution_preferred_formats(format::b_fs_yx_fsv16, false);
+}
+
+TEST(test_select_preferred_formats, deconvolution_onednn_nvidia_sets_plain_layout_preferences) {
+    check_nvidia_deconvolution_preferred_formats(format::bfyx, true);
+}
+#endif
 
 TEST(test_select_preferred_formats, setting_target_conv_format) {
     auto& engine = get_test_engine();
