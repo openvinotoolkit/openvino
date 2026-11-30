@@ -573,15 +573,15 @@ void Transformations::PreLpt(const std::vector<ov::element::Type>& defaultPrecis
     // It cannot be static data, because it may be difference for different inferencePrecision
     const auto precisions = get_convert_precisions();
     if (config.inferencePrecision == ov::element::f16) {
+        // Runtime RoPE angle tables (positions -> ... -> Sin/Cos) are kept in f32: in f16 the angles are off by up to
+        // 1 rad from position 2048. Must run before ConvertPrecision, which applies the marks.
+        CPU_REGISTER_PASS_COMMON(manager, ov::pass::DisableFP16CompForRopeAngles);
         precisions_map fp_convert_precision_map = {{ov::element::f32, ov::element::f16}};
 #if defined(OPENVINO_ARCH_ARM) || defined(OPENVINO_ARCH_ARM64)
         type_to_fuse_map fuse_map = {};
 #else
         type_to_fuse_map fuse_map = {{ov::op::PagedAttentionExtension::get_type_info_static(), fuse_type_to_pa}};
 #endif
-        // Runtime RoPE angle tables (integer positions -> ... -> Sin/Cos) are kept in f32: in f16 the angles are off by
-        // up to 1 rad from position 2048. Must run before ConvertPrecision, which applies the marks.
-        CPU_REGISTER_PASS_COMMON(manager, ov::pass::DisableFP16CompForRopeAngles);
         const bool keep_precision_sensitive_in_fp32 = true;
         CPU_REGISTER_PASS_COMMON(manager,
                                  ov::pass::ConvertPrecision,
@@ -1254,9 +1254,13 @@ void Transformations::PostLpt() {
         CPU_REGISTER_PASS_COMMON(postLPTPassManager, ov::pass::MarkFloatingPointRange);
     }
     // The LTX-Video and CumSum-Sin markups are for bf16 only: under f16, marking these patterns here regresses
-    // accuracy. Under f16, the runtime RoPE angle chains computed from integer positions are kept in f32 by
-    // DisableFP16CompForRopeAngles before ConvertPrecision (float positions, as in LTX-Video, are not covered).
+    // accuracy. Under f16, the runtime RoPE angle chains, LTX-Video included, are kept in f32 by
+    // DisableFP16CompForRopeAngles before ConvertPrecision.
     if (config.inferencePrecision == ov::element::bf16) {
+        // Under bf16 the angles are off by up to 1 rad from position 256. EnforceInferencePrecision skips the marked
+        // nodes; marks only (no Converts), after the passes that replace marked ops (EinsumDecomposition,
+        // ConvertBroadcast3) without copying the marks.
+        CPU_REGISTER_PASS_COMMON(postLPTPassManager, ov::pass::DisableFP16CompForRopeAngles, false);
         CPU_REGISTER_PASS_COMMON(postLPTPassManager, ov::pass::DisableBF16CompForLtxVideoRopePattern);
         CPU_REGISTER_PASS_COMMON(postLPTPassManager, ov::intel_cpu::DisableBF16CompCumSumSinGen);
         CPU_REGISTER_PASS_COMMON(postLPTPassManager, ov::intel_cpu::DisableBF16CompSinCosEmbedding);

@@ -8,10 +8,12 @@
 #include "common_test_utils/node_builders/constant.hpp"
 #include "common_test_utils/ov_tensor_utils.hpp"
 #include "openvino/op/add.hpp"
+#include "openvino/op/broadcast.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/cos.hpp"
 #include "openvino/op/divide.hpp"
+#include "openvino/op/einsum.hpp"
 #include "openvino/op/gather.hpp"
 #include "openvino/op/greater.hpp"
 #include "openvino/op/matmul.hpp"
@@ -32,12 +34,16 @@
 namespace ov::test {
 
 // Rotary embedding whose cos/sin tables are built at run time from integer positions, as in LLM and encoder
-// exports. Under f16 inference the angle chain must stay f32 (positions beyond 2048 are not exact in f16),
-// while the rotation of q keeps f16.
+// exports, or from float positions. Under f16 inference the angle chain must stay f32 (positions beyond 2048 are not
+// exact in f16), while the rotation of q keeps f16.
 enum class RopeAngleOp {
     MatMulTranspose,
     Multiply,
     LongRope,  // Phi-3 LongRoPE: 1 / (factors * base powers), long or short factors selected from the sequence length
+    LongRopeCompressed,  // LongRope with f16 Constants decompressed to f32, as ovc compresses the IR by default
+    FloatPositions,      // f32 positions with a fractional part (e.g. Flux grids, diffusion timesteps)
+    Einsum,              // torch.einsum("i,j->ij", positions, inv_freq), decomposed by EinsumDecomposition
+    BroadcastV3,         // positions behind a v3 Broadcast (ModernBERT), converted by ConvertBroadcast3
 };
 
 using RopeAnglesF16Params = std::tuple<RopeAngleOp,  // angle operation
@@ -48,7 +54,13 @@ public:
     static std::string getTestCaseName(const testing::TestParamInfo<RopeAnglesF16Params>& obj) {
         const auto& [angle_op, shape] = obj.param;
         std::ostringstream result;
-        const char* ops[] = {"MatMulTranspose", "Multiply", "LongRope"};
+        const char* ops[] = {"MatMulTranspose",
+                             "Multiply",
+                             "LongRope",
+                             "LongRopeCompressed",
+                             "FloatPositions",
+                             "Einsum",
+                             "BroadcastV3"};
         result << ops[static_cast<int>(angle_op)] << "_";
         result << "IS=" << ov::test::utils::partialShape2str({shape.first}) << "_TS=";
         for (const auto& item : shape.second) {
@@ -76,7 +88,8 @@ protected:
         }
         init_input_shapes({positions_shape, q_shape});
 
-        auto position_ids = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, inputDynamicShapes[0]);
+        const auto positions_type = angle_op == RopeAngleOp::FloatPositions ? ov::element::f32 : ov::element::i64;
+        auto position_ids = std::make_shared<ov::op::v0::Parameter>(positions_type, inputDynamicShapes[0]);
         auto q = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, inputDynamicShapes[1]);
 
         std::vector<float> inv_freq(HALF_DIM);
@@ -84,7 +97,25 @@ protected:
             inv_freq[i] = 1.0f / std::pow(10000.0f, static_cast<float>(2 * i) / static_cast<float>(2 * HALF_DIM));
         }
         std::shared_ptr<ov::Node> angles;
-        if (angle_op == RopeAngleOp::MatMulTranspose) {
+        if (angle_op == RopeAngleOp::Einsum) {
+            angles = std::make_shared<ov::op::v7::Einsum>(
+                ov::OutputVector{std::make_shared<ov::op::v0::Convert>(position_ids, ov::element::f32),
+                                 utils::make_constant(ov::element::f32, ov::Shape{HALF_DIM}, inv_freq)},
+                "bi,j->bij");
+        } else if (angle_op == RopeAngleOp::BroadcastV3) {
+            auto positions = std::make_shared<ov::op::v0::Convert>(
+                std::make_shared<ov::op::v0::Unsqueeze>(
+                    position_ids,
+                    utils::make_constant(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{-1})),
+                ov::element::f32);
+            auto broadcast = std::make_shared<ov::op::v3::Broadcast>(
+                positions,
+                utils::make_constant(ov::element::i64, ov::Shape{3}, std::vector<int64_t>{1, 1, 1}),
+                ov::op::BroadcastType::BIDIRECTIONAL);
+            angles = std::make_shared<ov::op::v1::Multiply>(
+                broadcast,
+                utils::make_constant(ov::element::f32, ov::Shape{1, 1, HALF_DIM}, inv_freq));
+        } else if (angle_op == RopeAngleOp::MatMulTranspose) {
             auto positions = std::make_shared<ov::op::v0::Unsqueeze>(
                 position_ids,
                 utils::make_constant(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{1}));
@@ -98,10 +129,21 @@ protected:
             auto positions = std::make_shared<ov::op::v0::Unsqueeze>(
                 position_ids,
                 utils::make_constant(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{-1}));
-            auto converted = std::make_shared<ov::op::v0::Convert>(positions, ov::element::f32);
+            std::shared_ptr<ov::Node> converted = positions;
+            if (angle_op != RopeAngleOp::FloatPositions) {
+                converted = std::make_shared<ov::op::v0::Convert>(positions, ov::element::f32);
+            }
             std::shared_ptr<ov::Node> freq =
                 utils::make_constant(ov::element::f32, ov::Shape{1, 1, HALF_DIM}, inv_freq);
-            if (angle_op == RopeAngleOp::LongRope) {
+            if (angle_op == RopeAngleOp::LongRope || angle_op == RopeAngleOp::LongRopeCompressed) {
+                const auto factor_constant = [&](const std::vector<float>& values) -> std::shared_ptr<ov::Node> {
+                    if (angle_op == RopeAngleOp::LongRopeCompressed) {
+                        return std::make_shared<ov::op::v0::Convert>(
+                            utils::make_constant(ov::element::f16, ov::Shape{HALF_DIM}, values),
+                            ov::element::f32);
+                    }
+                    return utils::make_constant(ov::element::f32, ov::Shape{HALF_DIM}, values);
+                };
                 // factors not exact in f16, so that f16 frequencies give O(1) angle errors at these positions
                 std::vector<float> long_factors(HALF_DIM), short_factors(HALF_DIM), base_powers(HALF_DIM);
                 for (size_t i = 0; i < HALF_DIM; i++) {
@@ -116,13 +158,10 @@ protected:
                 auto is_long = std::make_shared<ov::op::v1::Greater>(
                     sequence_length,
                     utils::make_constant(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{32}));
-                auto factors = std::make_shared<ov::op::v1::Select>(
-                    is_long,
-                    utils::make_constant(ov::element::f32, ov::Shape{HALF_DIM}, long_factors),
-                    utils::make_constant(ov::element::f32, ov::Shape{HALF_DIM}, short_factors));
-                auto scaled = std::make_shared<ov::op::v1::Multiply>(
-                    factors,
-                    utils::make_constant(ov::element::f32, ov::Shape{HALF_DIM}, base_powers));
+                auto factors = std::make_shared<ov::op::v1::Select>(is_long,
+                                                                    factor_constant(long_factors),
+                                                                    factor_constant(short_factors));
+                auto scaled = std::make_shared<ov::op::v1::Multiply>(factors, factor_constant(base_powers));
                 auto inverse = std::make_shared<ov::op::v1::Divide>(
                     utils::make_constant(ov::element::f32, ov::Shape{}, std::vector<float>{1.0f}),
                     scaled);
@@ -156,10 +195,14 @@ protected:
     void generate_inputs(const std::vector<ov::Shape>& targetInputStaticShapes) override {
         inputs.clear();
         const auto& model_inputs = function->inputs();
-        ov::Tensor positions(ov::element::i64, targetInputStaticShapes[0]);
-        auto* data = positions.data<int64_t>();
+        ov::Tensor positions(model_inputs[0].get_element_type(), targetInputStaticShapes[0]);
         for (size_t i = 0; i < positions.get_size(); i++) {
-            data[i] = FIRST_POSITION + static_cast<int64_t>(i);
+            if (positions.get_element_type() == ov::element::f32) {
+                // not exact in f16, whose step is 8 at these positions
+                positions.data<float>()[i] = static_cast<float>(FIRST_POSITION + static_cast<int64_t>(i)) + 0.375f;
+            } else {
+                positions.data<int64_t>()[i] = FIRST_POSITION + static_cast<int64_t>(i);
+            }
         }
         inputs.insert({model_inputs[0].get_node_shared_ptr(), positions});
         utils::InputGenerateData q_data(-1, 2, 1000);
@@ -199,12 +242,17 @@ const std::vector<InputShape> positions_shapes = {
     {{1, -1}, {{1, 64}, {1, 17}}},
 };
 
-INSTANTIATE_TEST_SUITE_P(
-    smoke_RopeAnglesF16_CPU,
-    RopeAnglesF16CPUTest,
-    ::testing::Combine(::testing::Values(RopeAngleOp::MatMulTranspose, RopeAngleOp::Multiply, RopeAngleOp::LongRope),
-                       ::testing::ValuesIn(positions_shapes)),
-    RopeAnglesF16CPUTest::getTestCaseName);
+INSTANTIATE_TEST_SUITE_P(smoke_RopeAnglesF16_CPU,
+                         RopeAnglesF16CPUTest,
+                         ::testing::Combine(::testing::Values(RopeAngleOp::MatMulTranspose,
+                                                              RopeAngleOp::Multiply,
+                                                              RopeAngleOp::LongRope,
+                                                              RopeAngleOp::LongRopeCompressed,
+                                                              RopeAngleOp::FloatPositions,
+                                                              RopeAngleOp::Einsum,
+                                                              RopeAngleOp::BroadcastV3),
+                                            ::testing::ValuesIn(positions_shapes)),
+                         RopeAnglesF16CPUTest::getTestCaseName);
 
 }  // namespace
 
