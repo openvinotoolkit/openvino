@@ -70,7 +70,7 @@ PayloadBody parse_payload(const ov::mp::Blob& blob, uint32_t from_rank, const st
     OPENVINO_ASSERT(header.magic == expected.magic, "[GPU][MP] rank ", from_rank, " published a foreign payload");
     const std::string backend(header.backend, strnlen(header.backend, sizeof(header.backend)));
     OPENVINO_ASSERT(backend == own_backend,
-                    "[GPU][MP] rank ", from_rank, " resolved collective backend \"", backend, "\", this rank \"",
+                    "[GPU][MP] rank ", from_rank, " resolved communication backend \"", backend, "\", this rank \"",
                     own_backend, "\"");
     OPENVINO_ASSERT(header.version == payload_version,
                     "[GPU][MP] rank ", from_rank, " published payload version ", header.version, ", this rank ",
@@ -115,7 +115,7 @@ RankCommunicator::RankCommunicator(std::shared_ptr<ov::mp::IExchange> exchange,
                     "[GPU][MP] the device group has ", m_shared->devices.size(), " devices for ", m_world_size,
                     " ranks");
     OPENVINO_ASSERT(m_backend == l0_p2p_backend,
-                    "[GPU][MP] the communicator runs collective backend ", l0_p2p_backend, ", got \"", m_backend,
+                    "[GPU][MP] the communicator runs communication backend ", l0_p2p_backend, ", got \"", m_backend,
                     "\"");
     OPENVINO_ASSERT(communication_buffer_size == 0 || m_staging_bytes != 0,
                     "[GPU][MP] ", ov::mp::internal::communication_buffer_size.name(), " of ", communication_buffer_size,

@@ -70,7 +70,7 @@ public:
     RemoteContextImpl(const std::map<std::string, RemoteContextImpl::Ptr>& known_contexts,
                       std::shared_ptr<cldnn::ze::mp::RankCommunicator> communicator);
 
-    /// The MP communicator of this context; null for a context created without TP parameters.
+    /// The MP communicator of this context; null for a context created without MP parameters.
     const std::shared_ptr<cldnn::ze::mp::RankCommunicator>& get_mp_communicator() const { return m_mp_communicator; }
 #endif
 
