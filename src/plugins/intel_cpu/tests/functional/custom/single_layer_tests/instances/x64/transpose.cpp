@@ -192,6 +192,103 @@ INSTANTIATE_TEST_SUITE_P(smoke_staticShapes1D_Transpose, TransposeLayerCPUTest,
                                  ::testing::Values(additional_config),
                                  ::testing::Values(CPUSpecificParams{})),
                          TransposeLayerCPUTest::getTestCaseName);
+
+// Transposes that move the innermost dimension (ignoring unit dims) are executed as a oneDNN reorder on x64.
+// The shapes below mix cases that take this path with cases that fall back to the permute kernel (innermost
+// dimension kept, or moved only together with unit dims), including dynamic shapes that switch between the two.
+const std::vector<ov::element::Type> innermostSwapPrecisions = {
+        ov::element::f32,
+        ov::element::bf16,
+        ov::element::i8,
+        ov::element::u8,
+};
+
+// Static 2D shapes: {8400, 256} is run as a reorder in 16x16 tiles. The others fall back to the permute kernel:
+// oneDNN does not tile {8392, 256} and {8400, 85} at all, and {8399, 256} only on the 256 side.
+const std::vector<InputShape> innermostSwapShapes2D = {
+    InputShape{{}, {{255, 84}}},
+    InputShape{{}, {{8400, 256}}},
+    InputShape{{}, {{8392, 256}}},
+    InputShape{{}, {{8399, 256}}},
+    InputShape{{}, {{8400, 85}}},
+    InputShape{{-1, -1}, {{255, 84}, {1, 84}, {17, 1}, {64, 64}, {255, 84}}},
+};
+
+INSTANTIATE_TEST_SUITE_P(smoke_Transpose2D_InnermostSwap, TransposeLayerCPUTest,
+                         ::testing::Combine(
+                                 ::testing::ValuesIn(innermostSwapShapes2D),
+                                 ::testing::Values(std::vector<size_t>{1, 0}),
+                                 ::testing::ValuesIn(innermostSwapPrecisions),
+                                 ::testing::Values(ov::test::utils::DEVICE_CPU),
+                                 ::testing::Values(additional_config),
+                                 ::testing::Values(CPUSpecificParams{})),
+                         TransposeLayerCPUTest::getTestCaseName);
+
+const std::vector<InputShape> innermostSwapShapes3D = {
+    InputShape{{}, {{30, 4, 33}}},
+    InputShape{{-1, -1, -1}, {{30, 4, 33}, {2, 1, 8}, {1, 5, 1}, {3, 8, 8}, {30, 4, 33}}},
+};
+
+const std::vector<std::vector<size_t>> innermostSwapOrders3D = {
+        std::vector<size_t>{0, 2, 1},
+        std::vector<size_t>{2, 1, 0},
+        std::vector<size_t>{1, 0, 2},
+};
+
+INSTANTIATE_TEST_SUITE_P(smoke_Transpose3D_InnermostSwap, TransposeLayerCPUTest,
+                         ::testing::Combine(
+                                 ::testing::ValuesIn(innermostSwapShapes3D),
+                                 ::testing::ValuesIn(innermostSwapOrders3D),
+                                 ::testing::ValuesIn(innermostSwapPrecisions),
+                                 ::testing::Values(ov::test::utils::DEVICE_CPU),
+                                 ::testing::Values(additional_config),
+                                 ::testing::Values(CPUSpecificParams{})),
+                         TransposeLayerCPUTest::getTestCaseName);
+
+const std::vector<InputShape> innermostSwapShapes4D = {
+    InputShape{{}, {{1, 84, 8, 32}}},
+    InputShape{{}, {{1, 8400, 8, 32}}},  // tiled 16x16 for order {0, 2, 3, 1}
+    InputShape{{}, {{4, 145, 6, 64}}},   // not tiled (145 is not a multiple of 16)
+    InputShape{{}, {{30, 4, 33, 1}}},
+    InputShape{{-1, -1, -1, -1}, {{1, 84, 8, 32}, {30, 4, 33, 1}, {2, 1, 1, 7}, {1, 84, 8, 32}}},
+};
+
+const std::vector<std::vector<size_t>> innermostSwapOrders4D = {
+        std::vector<size_t>{0, 2, 3, 1},
+        std::vector<size_t>{0, 2, 1, 3},
+        std::vector<size_t>{3, 2, 1, 0},
+        std::vector<size_t>{1, 0, 3, 2},
+};
+
+INSTANTIATE_TEST_SUITE_P(smoke_Transpose4D_InnermostSwap, TransposeLayerCPUTest,
+                         ::testing::Combine(
+                                 ::testing::ValuesIn(innermostSwapShapes4D),
+                                 ::testing::ValuesIn(innermostSwapOrders4D),
+                                 ::testing::ValuesIn(innermostSwapPrecisions),
+                                 ::testing::Values(ov::test::utils::DEVICE_CPU),
+                                 ::testing::Values(additional_config),
+                                 ::testing::Values(CPUSpecificParams{{nchw}, {}, {}, {}})),
+                         TransposeLayerCPUTest::getTestCaseName);
+
+const std::vector<InputShape> innermostSwapShapes6D = {
+    InputShape{{}, {{1, 4, 7, 4, 7, 24}}},
+};
+
+const std::vector<std::vector<size_t>> innermostSwapOrders6D = {
+        std::vector<size_t>{0, 1, 3, 2, 4, 5},
+        std::vector<size_t>{0, 5, 1, 3, 2, 4},
+        std::vector<size_t>{5, 4, 3, 2, 1, 0},
+};
+
+INSTANTIATE_TEST_SUITE_P(smoke_Transpose6D_InnermostSwap, TransposeLayerCPUTest,
+                         ::testing::Combine(
+                                 ::testing::ValuesIn(innermostSwapShapes6D),
+                                 ::testing::ValuesIn(innermostSwapOrders6D),
+                                 ::testing::ValuesIn(innermostSwapPrecisions),
+                                 ::testing::Values(ov::test::utils::DEVICE_CPU),
+                                 ::testing::Values(additional_config),
+                                 ::testing::Values(CPUSpecificParams{})),
+                         TransposeLayerCPUTest::getTestCaseName);
 }  // namespace
 }  // namespace Transpose
 }  // namespace test
