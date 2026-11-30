@@ -142,7 +142,7 @@ void CollectiveStats::start_window() {
     dev_call_min.v.store(~uint64_t{0}, std::memory_order_relaxed);
 }
 
-GroupState::GroupState(TPL0SharedContextPtr shared,
+GroupState::GroupState(MPL0SharedContextPtr shared,
                        uint32_t world_size,
                        std::size_t num_collectives,
                        std::chrono::milliseconds collective_timeout,
@@ -181,7 +181,7 @@ GroupState::GroupState(TPL0SharedContextPtr shared,
         static std::atomic<uint32_t> groups{0};
         std::filesystem::create_directories(m_options.profiling_csv_dir);
         const auto file = std::filesystem::path(m_options.profiling_csv_dir) /
-                          ("tp_collectives_" + std::to_string(world_size) + "ranks_" + std::to_string(groups++) + ".csv");
+                          ("mp_collectives_" + std::to_string(world_size) + "ranks_" + std::to_string(groups++) + ".csv");
         m_csv.open(file);
         OPENVINO_ASSERT(m_csv, "[GPU][MP][L0] Cannot write the profiling CSV to ", file.string());
         // host: the call's host phases; device: the queue time of a splice, read when its recording is reused.
@@ -519,7 +519,7 @@ void GroupState::ensure_staging(Staging& s,
     }
 }
 
-std::shared_ptr<void> GroupState::allocate_staging(const TPL0SharedContextPtr& shared,
+std::shared_ptr<void> GroupState::allocate_staging(const MPL0SharedContextPtr& shared,
                                                    uint32_t rank,
                                                    std::size_t bytes) {
     OPENVINO_ASSERT(shared && rank < shared->devices.size() && bytes > 0,

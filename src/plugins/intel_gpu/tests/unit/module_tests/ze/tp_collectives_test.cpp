@@ -53,8 +53,8 @@
 using cldnn::ze::mp::Channel;
 using cldnn::ze::mp::CollectiveOptions;
 using cldnn::ze::mp::GroupState;
-using cldnn::ze::mp::TPL0SharedContext;
-using cldnn::ze::mp::TPL0SharedContextPtr;
+using cldnn::ze::mp::MPL0SharedContext;
+using cldnn::ze::mp::MPL0SharedContextPtr;
 using ov::intel_gpu::ocl::TPAllReduceRecorder;
 using ov::intel_gpu::ocl::TPGatherRecorder;
 
@@ -65,7 +65,7 @@ namespace {
 /// them, one thread per rank.
 class Collectives {
 public:
-    Collectives(TPL0SharedContextPtr shared,
+    Collectives(MPL0SharedContextPtr shared,
                 uint32_t world_size,
                 size_t num_collectives,
                 std::chrono::milliseconds timeout = std::chrono::milliseconds{5000},
@@ -115,7 +115,7 @@ public:
                                               rows, slice_elems, dtype, model_queue);
     }
 
-    const TPL0SharedContextPtr& shared_context() const {
+    const MPL0SharedContextPtr& shared_context() const {
         return m_group->shared_context();
     }
     bool is_ready() const {
@@ -161,7 +161,7 @@ private:
 // context.  Returns nullptr when no driver has enough discrete GPUs, which the
 // fixture treats as "skip".
 // ---------------------------------------------------------------------------
-TPL0SharedContextPtr make_shared_ctx(uint32_t min_gpus) {
+MPL0SharedContextPtr make_shared_ctx(uint32_t min_gpus) {
     EXPECT_ZE(ov::zeInit(0));
 
     uint32_t dcount = 0;
@@ -196,7 +196,7 @@ TPL0SharedContextPtr make_shared_ctx(uint32_t min_gpus) {
             ze_context_handle_t ctx = nullptr;
             EXPECT_ZE(ov::zeContextCreateEx(drv, &cd, min_gpus, gpus.data(), &ctx));
 
-            auto shared = std::make_shared<TPL0SharedContext>();
+            auto shared = std::make_shared<MPL0SharedContext>();
             shared->driver = drv;
             shared->devices.assign(gpus.begin(), gpus.begin() + min_gpus);
             shared->context = ctx;
@@ -346,7 +346,7 @@ private:
 /// outlive every group of the test.
 class ReduceKernels {
 public:
-    static ze_kernel_handle_t get(const TPL0SharedContextPtr& shared, uint32_t rank, ov::element::Type dtype) {
+    static ze_kernel_handle_t get(const MPL0SharedContextPtr& shared, uint32_t rank, ov::element::Type dtype) {
         std::lock_guard<std::mutex> lock(mutex());
         auto& built = registry()[shared.get()];
         built.shared = shared;
@@ -376,7 +376,7 @@ private:
         ze_kernel_handle_t kernel{nullptr};
     };
     struct Built {
-        TPL0SharedContextPtr shared;
+        MPL0SharedContextPtr shared;
         std::map<std::pair<uint32_t, ov::element::Type_t>, Entry> kernels;
     };
 
@@ -384,8 +384,8 @@ private:
         static std::mutex m;
         return m;
     }
-    static std::map<const TPL0SharedContext*, Built>& registry() {
-        static std::map<const TPL0SharedContext*, Built> r;
+    static std::map<const MPL0SharedContext*, Built>& registry() {
+        static std::map<const MPL0SharedContext*, Built> r;
         return r;
     }
 
@@ -545,11 +545,11 @@ struct CollectiveBuffers {
     std::vector<RankScratch> rs;
     std::vector<void*> ins, outs;
 
-    CollectiveBuffers(const TPL0SharedContextPtr& shared, uint32_t ranks, size_t bytes)
+    CollectiveBuffers(const MPL0SharedContextPtr& shared, uint32_t ranks, size_t bytes)
         : CollectiveBuffers(shared, ranks, bytes, bytes) {}
 
     /// A gather's output holds every rank's slice, so it is sized apart.
-    CollectiveBuffers(const TPL0SharedContextPtr& shared, uint32_t ranks, size_t in_bytes, size_t out_bytes)
+    CollectiveBuffers(const MPL0SharedContextPtr& shared, uint32_t ranks, size_t in_bytes, size_t out_bytes)
         : rs(ranks),
           ins(ranks),
           outs(ranks) {
