@@ -115,12 +115,13 @@ struct DynamicModelConfig {
     bool nhwcLayout;
 };
 
+// For 6010, small input shapes such as H480xW640 cause compilation issues; use H504xW672 instead.
 inline const std::map<std::string, DynamicModelConfig>& espcnModelConfigs() {
     static const std::map<std::string, DynamicModelConfig> configs = {
-        {"ESPCN_x2_DynHW_H544xW720", {ov::Dimension(1), ov::Dimension(10, 544), ov::Dimension(10, 720), true}},
-        {"ESPCN_x2_DynNHW_H544xW720", {ov::Dimension(1, 10), ov::Dimension(1, 544), ov::Dimension(10, 720), true}},
-        {"ESPCN_x2_DynNHW_H544xW720_NCHW", {ov::Dimension(1, 10), ov::Dimension(10, 544), ov::Dimension(10, 720), false}},
-        {"ESPCN_x2_DynN_H544xW720_NCHW", {ov::Dimension(1, 10), ov::Dimension(544), ov::Dimension(720), false}},
+        {"ESPCN_x2_DynHW_H504xW672", {ov::Dimension(1), ov::Dimension(10, 504), ov::Dimension(10, 672), true}},
+        {"ESPCN_x2_DynNHW_H504xW672", {ov::Dimension(1, 10), ov::Dimension(1, 504), ov::Dimension(10, 672), true}},
+        {"ESPCN_x2_DynNHW_H504xW672_NCHW", {ov::Dimension(1, 10), ov::Dimension(10, 504), ov::Dimension(10, 672), false}},
+        {"ESPCN_x2_DynN_H504xW672_NCHW", {ov::Dimension(1, 10), ov::Dimension(504), ov::Dimension(672), false}},
     };
     return configs;
 }
