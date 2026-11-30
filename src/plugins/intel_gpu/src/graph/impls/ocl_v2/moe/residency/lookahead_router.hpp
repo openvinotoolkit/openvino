@@ -119,7 +119,6 @@ private:
 
     void initialize() {
         m_projection = cldnn::onednn::make_fc_prediction_entry(*m_projection_instance, &m_input_layout);
-        m_router = make_router_prediction_entry(*m_router_instance);
         m_logits = m_engine.allocate_memory(m_projection.output_layout, cldnn::allocation_type::usm_device, false);
         const auto top_k = m_router_instance->get_typed_desc<cldnn::moe_router_fused>()->_config.top_k;
         const ov::PartialShape topk_shape{1, static_cast<int64_t>(top_k)};
@@ -127,6 +126,8 @@ private:
                                              cldnn::allocation_type::usm_device, false);
         m_indices = m_engine.allocate_memory(cldnn::layout{topk_shape, cldnn::data_types::i32, cldnn::format::bfyx},
                                              cldnn::allocation_type::usm_device, false);
+        m_router = make_router_prediction_entry(*m_router_instance, m_logits->get_layout(),
+                               m_weights->get_layout(), m_indices->get_layout());
     }
 
     cldnn::engine& m_engine;

@@ -162,13 +162,24 @@ public:
 
 }  // namespace
 
-RouterPredictionEntry make_router_prediction_entry(cldnn::primitive_inst& instance) {
+RouterPredictionEntry make_router_prediction_entry(cldnn::primitive_inst& instance,
+                                                   const cldnn::layout& logits_layout,
+                                                   const cldnn::layout& weights_layout,
+                                                   const cldnn::layout& indices_layout) {
     auto* implementation = dynamic_cast<MoeRouterFusedImpl*>(instance.get_impl());
     OPENVINO_ASSERT(implementation, "Lookahead requires the compiled fused-router implementation");
     const auto config = instance.get_typed_desc<moe_router_fused>()->_config;
-    auto kernel = config.routing_type == MoERouterFused::RoutingType::SOFTMAX
-                      ? implementation->softmax_topk->kernel : implementation->sigmoid_bias_topk->kernel;
-    auto* stream = &instance.get_network().get_stream();
+    const auto& stage = config.routing_type == MoERouterFused::RoutingType::SOFTMAX
+                            ? implementation->softmax_topk : implementation->sigmoid_bias_topk;
+    auto params = *instance.get_impl_params();
+    params.input_layouts[0] = logits_layout;
+    params.output_layouts = {weights_layout, indices_layout};
+    OPENVINO_ASSERT(!params.is_dynamic(), "Prediction router requires static layouts");
+    auto& network = instance.get_network();
+    auto& cache = network.get_program()->get_kernels_cache();
+    auto compiled = cache.compile(params, {stage->codegen->get_kernel_data(params).code});
+    auto kernel = compiled.at(params).at(0).first;
+    auto* stream = &network.get_stream();
     return [kernel, config, stream](const std::vector<cldnn::memory::ptr>& inputs,
                                     const std::vector<cldnn::memory::ptr>& outputs,
                                     const std::vector<cldnn::event::ptr>& events) {

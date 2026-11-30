@@ -22,7 +22,10 @@ using RouterPredictionEntry = std::function<cldnn::event::ptr(
     const std::vector<cldnn::memory::ptr>&,
     const std::vector<cldnn::event::ptr>&)>;
 
-RouterPredictionEntry make_router_prediction_entry(cldnn::primitive_inst& instance);
+RouterPredictionEntry make_router_prediction_entry(cldnn::primitive_inst& instance,
+                                                   const cldnn::layout& logits_layout,
+                                                   const cldnn::layout& weights_layout,
+                                                   const cldnn::layout& indices_layout);
 
 struct MoeRouterFusedOpt : public ImplementationManager {
     OV_GPU_PRIMITIVE_IMPL("ocl::moe::moe_router_fused_opt")
