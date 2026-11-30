@@ -1136,7 +1136,15 @@ void primitive_inst::realloc_intermediates() {
             const bool need_reset = false;
             const bool shareable = !need_lockable && buffer_descs[i].m_shareable;
             if (i < _intermediates_memory.size()) {
-                _intermediates_memory[i] = allocate_internal_buffer(buffer_descs[i].m_layout, i, need_reset, need_lockable, shareable);
+                try {
+                    _intermediates_memory[i] = allocate_internal_buffer(buffer_descs[i].m_layout, i, need_reset, need_lockable, shareable);
+                } catch (...) {
+                    // UIA-fix B-1: the old block may already be released to the pool when the new request fails; do not keep a buffer the pool no longer
+                    // knows (the retry sees an empty slot and allocates)
+                    _intermediates_memory[i] = nullptr;
+                    _max_intermediates_memory_sizes[i] = 0;
+                    throw;
+                }
                 _max_intermediates_memory_sizes[i] = _intermediates_memory[i]->size();
             } else {
                 // i-th layout has not been allocated yet
@@ -1945,18 +1953,27 @@ void primitive_inst::realloc_outputs(bool prev_execution_skipped) {
             // allocate_output() sizes the buffer from these params, so they must carry the edited layouts
             auto& output_alloc_params = use_fake_aligned_params ? fake_aligned_params : *alloc_params;
             output_alloc_params.output_layouts = updated_output_layouts;
-            _outputs[i] = allocate_output(get_network().get_engine(),
-                                          get_network().get_memory_pool(),
-                                          *_node,
-                                          output_alloc_params,
-                                          _runtime_memory_dependencies,
-                                          get_network_id(),
-                                          get_network().is_internal(),
-                                          i,
-                                          false /* reset */,
-                                          is_output_port_buffer(this, i, true),
-                                          output_memory_ptr(i).get(),
-                                          true);
+            try {
+                _outputs[i] = allocate_output(get_network().get_engine(),
+                                              get_network().get_memory_pool(),
+                                              *_node,
+                                              output_alloc_params,
+                                              _runtime_memory_dependencies,
+                                              get_network_id(),
+                                              get_network().is_internal(),
+                                              i,
+                                              false /* reset */,
+                                              is_output_port_buffer(this, i, true),
+                                              output_memory_ptr(i).get(),
+                                              true);
+            } catch (...) {
+                // UIA-fix B-1: the old block may already be released to the pool when the new request fails; do not keep a buffer the pool no
+                // longer knows (the retry sees an empty port and allocates)
+                _outputs[i] = nullptr;
+                note_output_state(i, port_mem_state::unbound);
+                _max_output_layout_count[i] = 0;
+                throw;
+            }
             note_allocated_output(i);
             _max_output_layout_count[i] = updated_output_layouts[i].get_linear_size();
             set_flag(ExecutionFlags::MEMORY_CHANGED);
@@ -4047,10 +4064,6 @@ void primitive_inst::update_weights() {
             weights_memory = engine.allocate_memory(expected_layout, alloc_type);
         }
 
-        _reordered_weights_cache.add(expected_layout, weights_memory);
-        GPU_DEBUG_TRACE_DETAIL << id() << ": update weights cache: " << expected_layout.to_short_string() << " cache_size=" << _reordered_weights_cache.size()
-                               << "/" << _reordered_weights_cache.capacity() << std::endl;
-
         kernel_arguments_data args;
         args.inputs.push_back(original_weights_memory);
         args.outputs.push_back(weights_memory);
@@ -4059,6 +4072,11 @@ void primitive_inst::update_weights() {
         reorder_impl->set_arguments(*reorder_inst, args);
         inject_fault_if_armed(fault_site::weights_before_enqueue, id());
         add_dep_event(reorder_impl->execute({}, *reorder_inst));
+
+        // UIA-fix B-1: cache the reordered weights only after the reorder was enqueued (a failed enqueue must not leave uninitialised weights in the cache)
+        _reordered_weights_cache.add(expected_layout, weights_memory);
+        GPU_DEBUG_TRACE_DETAIL << id() << ": update weights cache: " << expected_layout.to_short_string() << " cache_size=" << _reordered_weights_cache.size()
+                               << "/" << _reordered_weights_cache.capacity() << std::endl;
 
         GPU_DEBUG_IF(!get_config().get_dump_profiling_data_path().empty() || !get_config().get_average_counters().empty()) {
             stream.wait_for_events(_impl_params->dep_events);
