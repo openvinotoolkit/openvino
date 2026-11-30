@@ -395,7 +395,9 @@ public:
     void reset_flags();
     void reset_round_entry_state();
     void reset_after_exception();
-    // Test hook (process wide, one shot): the next prepare_primitive() of the node with this id throws. Disarmed by passing an empty id.
+    // Test hooks (process wide, one shot): the next pass of the armed site of the node with this id throws. Disarmed by passing an empty id.
+    enum class fault_site { prepare_entry, after_update_shape, in_update_impl_after_attrs, pool_get_after_release, weights_before_enqueue, before_kernel_enqueue };
+    static void arm_fault_for_test(const primitive_id& id, fault_site site);
     static void arm_prepare_fault_for_test(const primitive_id& id);
     // Defers output memory invalidation until prepare_primitive(), after runtime shapes are known.
     void request_output_reallocation() { _output_reallocation_requested = true; }

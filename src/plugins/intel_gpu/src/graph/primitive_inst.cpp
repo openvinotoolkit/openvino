@@ -252,6 +252,30 @@ bool is_any_user_cpu(const std::list<const program_node*>& users) {
     return false;
 }
 
+namespace {
+// Test only fault injection (one shot, process wide): the next pass of the armed site of the armed node throws.
+std::atomic<size_t> g_fault_id_hash{0};
+std::atomic<int> g_fault_site{0};
+
+void inject_fault_if_armed(primitive_inst::fault_site site, const primitive_id& id) {
+    if (auto armed = g_fault_id_hash.load(std::memory_order_relaxed)) {
+        if (g_fault_site.load(std::memory_order_relaxed) == static_cast<int>(site) && armed == std::hash<std::string>{}(id) &&
+            g_fault_id_hash.compare_exchange_strong(armed, 0)) {
+            OPENVINO_THROW("[GPU] injected fault of ", id, " at site ", static_cast<int>(site));
+        }
+    }
+}
+}  // namespace
+
+void primitive_inst::arm_fault_for_test(const primitive_id& id, fault_site site) {
+    g_fault_site.store(static_cast<int>(site));
+    g_fault_id_hash.store(id.empty() ? 0 : std::hash<std::string>{}(id));
+}
+
+void primitive_inst::arm_prepare_fault_for_test(const primitive_id& id) {
+    arm_fault_for_test(id, fault_site::prepare_entry);
+}
+
 static memory::ptr get_memory_from_pool(engine& _engine,
                                         uint32_t net_id,
                                         memory_pool& pool,
@@ -269,6 +293,7 @@ static memory::ptr get_memory_from_pool(engine& _engine,
     if (_node.get_program().get_config().get_enable_memory_pool()) {
         if (curr_memory != nullptr) {
             pool.release_memory(curr_memory, _node.get_unique_id(), _node.id(), net_id);
+            inject_fault_if_armed(primitive_inst::fault_site::pool_get_after_release, _node.id());
         }
         // UIA-4: with unified_active(p) every pool request carries the tensor interval (invalid interval == [0, inf) in the pool); otherwise null.
         pool_request request;
@@ -2273,6 +2298,7 @@ void primitive_inst::update_impl(bool use_async_compilation) {
         }
 #endif
 
+        inject_fault_if_armed(fault_site::in_update_impl_after_attrs, id());
         _impl = _impls_factory->get_primitive_impl_for_params(*this, *_impl_params, use_async_compilation);
         GPU_DEBUG_TRACE_DETAIL << id() << " impl update: was: " << prev_impl_str << " now: " << _impl->get_kernel_name() << std::endl;
     }
@@ -3109,22 +3135,10 @@ void primitive_inst::reset_after_exception() {
     _update_shape_done_by_other = false;
 }
 
-namespace {
-std::atomic<size_t> g_prepare_fault_id_hash{0};
-}  // namespace
-
-void primitive_inst::arm_prepare_fault_for_test(const primitive_id& id) {
-    g_prepare_fault_id_hash.store(id.empty() ? 0 : std::hash<std::string>{}(id));
-}
-
 void primitive_inst::prepare_primitive() {
     OV_ITT_SCOPED_TASK(ov::intel_gpu::itt::domains::intel_gpu_plugin, openvino::itt::handle(id() + "::prepare"));
     const auto& primitive_id = id();
-    if (auto armed = g_prepare_fault_id_hash.load(std::memory_order_relaxed)) {
-        if (armed == std::hash<std::string>{}(primitive_id) && g_prepare_fault_id_hash.compare_exchange_strong(armed, 0)) {
-            OPENVINO_THROW("[GPU] injected prepare fault of ", primitive_id);
-        }
-    }
+    inject_fault_if_armed(primitive_inst::fault_site::prepare_entry, primitive_id);
     if (!_has_valid_input) {
         // For unfused network with dynamic_quantization, we may have empty/unused input
         GPU_DEBUG_TRACE_DETAIL << primitive_id << " does not have valid input. do nothing" << std::endl;
@@ -3148,6 +3162,7 @@ void primitive_inst::prepare_primitive() {
     if ((is_dynamic() || get_node().is_in_shape_of_subgraph()) && !has_inner_networks()) {
         do_runtime_in_place_concat();
         update_shape();
+        inject_fault_if_armed(fault_site::after_update_shape, primitive_id);
 
         if (_impl_params->output_layouts[0].count() == 0) {
             GPU_DEBUG_TRACE_DETAIL << id() << " : Skipping because output data is empty " << std::endl;
@@ -3473,6 +3488,7 @@ void primitive_inst::execute() {
         return;
     }
 
+    inject_fault_if_armed(fault_site::before_kernel_enqueue, id());
     set_out_event(_impl->execute(_impl_params->dep_events, *this));
     _enqueued_this_round = true;
     // UIA-1a (I-U11): the persistent request is consumed only by an execution that really ran the kernels; an optimized-out round keeps it
@@ -4020,6 +4036,7 @@ void primitive_inst::update_weights() {
 
         auto* reorder_impl = reorder_inst->get_impl();
         reorder_impl->set_arguments(*reorder_inst, args);
+        inject_fault_if_armed(fault_site::weights_before_enqueue, id());
         add_dep_event(reorder_impl->execute({}, *reorder_inst));
 
         GPU_DEBUG_IF(!get_config().get_dump_profiling_data_path().empty() || !get_config().get_average_counters().empty()) {

@@ -101,6 +101,7 @@ set(GPU_UNIT_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/passes/unified_inplace_uia0b_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/unified_inplace_uia2a_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/unified_inplace_uia1a_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/passes/uia_b1_exception_retry_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/unified_inplace_uia1_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/unified_inplace_uia2b_sum_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/unified_inplace_uia2b_scatter_test.cpp
