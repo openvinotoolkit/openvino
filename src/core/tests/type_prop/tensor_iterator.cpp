@@ -273,7 +273,8 @@ TEST(type_prop, tensor_iterator_without_body) {
     OV_EXPECT_THROW(tensor_iterator->validate_and_infer_types(),
                     NodeValidationFailure,
                     testing::HasSubstr("Body is not set"));
+    // Cloning an op without a body reports it through validation instead of crashing.
     OV_EXPECT_THROW(std::ignore = tensor_iterator->clone_with_new_inputs({}),
-                    ov::AssertFailure,
-                    testing::HasSubstr("body is not set"));
+                    NodeValidationFailure,
+                    testing::HasSubstr("Body is not set"));
 }

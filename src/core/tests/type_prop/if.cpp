@@ -456,9 +456,16 @@ TEST(type_prop, if_without_bodies) {
     const auto if_op = make_shared<op::v8::If>(cond);
 
     OV_EXPECT_THROW(if_op->validate_and_infer_types(), NodeValidationFailure, testing::HasSubstr("Body is not set"));
+    // Cloning an op without a body reports it through validation instead of crashing.
     OV_EXPECT_THROW(std::ignore = if_op->clone_with_new_inputs(if_op->input_values()),
-                    ov::AssertFailure,
-                    testing::HasSubstr("then and else bodies must be set"));
+                    NodeValidationFailure,
+                    testing::HasSubstr("Body is not set"));
+}
+
+TEST(type_prop, if_default_constructed_clone_throws) {
+    const auto if_op = make_shared<op::v8::If>();
+
+    EXPECT_THROW(std::ignore = if_op->clone_with_new_inputs({}), ov::Exception);
 }
 
 TEST(type_prop, if_constant_condition_validates_only_the_taken_body) {

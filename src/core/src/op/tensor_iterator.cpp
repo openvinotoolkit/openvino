@@ -185,18 +185,13 @@ void op::v0::TensorIterator::try_to_set_num_iterations_if_no_slice_inputs() {
 
 std::shared_ptr<Node> op::v0::TensorIterator::clone_with_new_inputs(const OutputVector& new_args) const {
     OV_OP_SCOPE(v0_TensorIterator_clone_with_new_inputs);
-    OPENVINO_ASSERT(get_function() != nullptr,
-                    "Cannot clone ",
-                    description(),
-                    " operation with name ",
-                    get_friendly_name(),
-                    ": body is not set");
     auto op = std::make_shared<op::v0::TensorIterator>();
     op->set_arguments(new_args);
     op->set_output_size(m_output_descriptions.size());
 
     op->m_num_iterations = m_num_iterations;
-    op->m_bodies[0] = get_function()->clone();
+    // A missing body is copied as it is, and validate_and_infer_types() below reports it.
+    op->m_bodies[0] = get_function() ? get_function()->clone() : nullptr;
 
     for (auto& input_description : m_input_descriptions[0]) {
         op->m_input_descriptions[0].push_back(input_description->copy());

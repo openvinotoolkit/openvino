@@ -390,19 +390,15 @@ bool Loop::has_evaluate() const {
 }
 
 void Loop::clone_to(Loop& dst, const OutputVector& new_args) const {
-    OPENVINO_ASSERT(get_function() != nullptr,
-                    "Cannot clone ",
-                    description(),
-                    " operation with name ",
-                    get_friendly_name(),
-                    ": body is not set");
     dst.set_arguments(new_args);
     dst.set_output_size(m_output_descriptions.size());
 
     dst.m_num_iterations = m_num_iterations;
     dst.m_special_body_ports = m_special_body_ports;
 
-    dst.m_bodies[0] = get_function()->clone();
+    // A missing body is copied as it is, and validate_and_infer_types() below reports it
+    // when the special body ports are set.
+    dst.m_bodies[0] = get_function() ? get_function()->clone() : nullptr;
 
     for (auto& input_description : m_input_descriptions[0]) {
         dst.m_input_descriptions[0].push_back(input_description->copy());
