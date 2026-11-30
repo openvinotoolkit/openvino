@@ -24,27 +24,33 @@ constexpr auto oc16PackedElements = U8Oc16DotKernel::packedElements;
 U8Oc16DotConvolution::U8Oc16DotConvolution(const ConvAttrs&, const MemoryArgs&, const ExecutorContext::CPtr& context)
     : m_parallel(context->getCpuParallel()) {}
 
+bool U8Oc16DotConvolution::supportsGeometry(const VectorDims& input,
+                                            const VectorDims& weights,
+                                            const VectorDims& output) {
+    return hasArmISASupport(ArmISA::DOTPROD) && input.size() == 4 && output.size() == 4 &&
+           weights == VectorDims{oc16Channels, 3, 3, 3} && input[0] != 0 && input[1] == 3 &&
+           output[1] == oc16Channels && input[0] == output[0] && input[2] == output[2] && input[3] == output[3] &&
+           output[3] >= 16 && output[2] * output[3] >= 1024;
+}
+
 bool U8Oc16DotConvolution::supports(const ConvConfig& config) {
     const auto& attrs = config.attrs;
     const auto& src = *config.descs.at(ARG_SRC);
     const auto& weights = *config.descs.at(ARG_WEI);
     const auto& dst = *config.descs.at(ARG_DST);
-    if (!hasArmISASupport(ArmISA::DOTPROD) || attrs.isGrouped || !attrs.constantWeights || attrs.withBias ||
-        !attrs.postOps.empty() || !attrs.dqScales.empty() || attrs.inputZeroPoint != 0 ||
-        attrs.inputZeroPointsType != ZeroPointsType::None || src.getPrecision() != ov::element::u8 ||
-        weights.getPrecision() != ov::element::i8 || dst.getPrecision() != ov::element::f32 ||
-        !src.getShape().isStatic() || !weights.getShape().isStatic() || !dst.getShape().isStatic()) {
+    if (attrs.isGrouped || !attrs.constantWeights || attrs.withBias || !attrs.postOps.empty() ||
+        !attrs.dqScales.empty() || attrs.inputZeroPoint != 0 || attrs.inputZeroPointsType != ZeroPointsType::None ||
+        src.getPrecision() != ov::element::u8 || weights.getPrecision() != ov::element::i8 ||
+        dst.getPrecision() != ov::element::f32 || !src.getShape().isStatic() || !weights.getShape().isStatic() ||
+        !dst.getShape().isStatic()) {
         return false;
     }
 
-    const auto& input = src.getShape().getStaticDims();
-    const auto& filter = weights.getShape().getStaticDims();
-    const auto& output = dst.getShape().getStaticDims();
-    return input.size() == 4 && output.size() == 4 && filter == VectorDims{oc16Channels, 3, 3, 3} && input[1] == 3 &&
-           output[1] == oc16Channels && input[0] == output[0] && input[2] == output[2] && input[3] == output[3] &&
-           output[3] >= 16 && output[2] * output[3] >= 1024 && attrs.stride == std::vector<size_t>{1, 1} &&
-           attrs.dilation == std::vector<size_t>{0, 0} && attrs.paddingL == std::vector<ptrdiff_t>{1, 1} &&
-           attrs.paddingR == std::vector<ptrdiff_t>{1, 1};
+    return supportsGeometry(src.getShape().getStaticDims(),
+                            weights.getShape().getStaticDims(),
+                            dst.getShape().getStaticDims()) &&
+           attrs.stride == std::vector<size_t>{1, 1} && attrs.dilation == std::vector<size_t>{0, 0} &&
+           attrs.paddingL == std::vector<ptrdiff_t>{1, 1} && attrs.paddingR == std::vector<ptrdiff_t>{1, 1};
 }
 
 void U8Oc16DotConvolution::execute(const MemoryArgs& memory) {

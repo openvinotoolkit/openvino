@@ -15,6 +15,7 @@ public:
     U8Oc16DotConvolution(const ConvAttrs&, const MemoryArgs&, const ExecutorContext::CPtr& context);
 
     static bool supports(const ConvConfig& config);
+    static bool supportsGeometry(const VectorDims& input, const VectorDims& weights, const VectorDims& output);
     bool update(const MemoryArgs&) override {
         return true;
     }

@@ -1009,6 +1009,11 @@ void Transformations::runLptPasses(const std::vector<ov::element::Type>& default
     CPU_SET_CALLBACK_ARM(
         lptManager,
         [](const_node_ptr& node) -> bool {
+#if defined(OPENVINO_ARCH_ARM64)
+            if (matches_sdot_u8_oc16_convolution(node)) {
+                return false;
+            }
+#endif
             return match_conv_stride_oc_ic_limit(node, {1, 1}, ov::Shape{3, 3}, 512) ||
                    !match_acl_int8_conv_add_multiply_chain(node);
         },
