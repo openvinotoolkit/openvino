@@ -660,10 +660,22 @@ void zero_padding_rows(const std::shared_ptr<ov::Node>& attention, const Out& sd
         if (!order || order->cast_vector<int64_t>() != std::vector<int64_t>{0, 2, 1, 3}) {
             return false;
         }
+        // The shapes are dynamic here (the conversion runs before ReshapeToStatic): N and L are kept when the target
+        // copies them from the input (special zero) or names the static dimensions.
+        const auto pattern = ov::as_type_ptr<op::v0::Constant>(reshape->input_value(1).get_node_shared_ptr());
         const auto& in = sdpa.get_partial_shape();
-        const auto& out = reshape->get_output_partial_shape(0);
-        return in.rank().is_static() && in.size() == 4 && out.rank().is_static() && out.size() == 3 &&
-               in[0].is_static() && in[2].is_static() && out[0] == in[0] && out[1] == in[2];
+        if (!pattern || in.rank().is_dynamic() || in.size() != 4) {
+            return false;
+        }
+        const auto target = pattern->cast_vector<int64_t>();
+        if (target.size() != 3 || target[2] == 0) {
+            return false;
+        }
+        const auto keeps = [&](size_t dim, const ov::Dimension& source) {
+            const bool copied = reshape->get_special_zero() && target[dim] == 0;
+            return copied || (source.is_static() && target[dim] == source.get_length());
+        };
+        return keeps(0, in[0]) && keeps(1, in[2]);
     };
 
     Out tail = sdpa;
@@ -675,11 +687,8 @@ void zero_padding_rows(const std::shared_ptr<ov::Node>& attention, const Out& sd
         cond = b.make<op::v0::Squeeze>(b.make<op::v1::Transpose>(has_keys, b.i64v({0, 2, 1, 3})), b.i64v({3}));
     }
 
-    const auto users = tail.get_target_inputs();
     const auto select = b.select(cond, tail, zero(tail));
-    for (const auto& user : users) {
-        user.replace_source_output(select);
-    }
+    tail.replace(select);  // the consumers, the tensor names and the runtime info move to the zeroing
     // replace() has already given the SDPA the name of the attention: the zeroing takes it, the SDPA keeps its suffix
     select.get_node()->set_friendly_name(attention->get_friendly_name());
     sdpa.get_node()->set_friendly_name(attention->get_friendly_name() + "/npuw_dense_sdpa");
