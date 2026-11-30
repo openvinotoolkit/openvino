@@ -75,27 +75,15 @@ namespace ov::util {
 
 std::shared_ptr<void> load_shared_object(const std::filesystem::path& path) {
     void* shared_object = nullptr;
-    using GetDllDirectoryW_Fnc = DWORD (*)(DWORD, LPWSTR);
-    static GetDllDirectoryW_Fnc IEGetDllDirectoryW = nullptr;
-    if (HMODULE hm = GetModuleHandleW(L"kernel32.dll")) {
-        IEGetDllDirectoryW = reinterpret_cast<GetDllDirectoryW_Fnc>(GetProcAddress(hm, "GetDllDirectoryW"));
+    // Resolve dependencies from the library's own folder without changing process-wide SetDllDirectory state.
+    if (path.is_absolute()) {
+        shared_object =
+            LoadLibraryExW(path.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+        if (!shared_object && GetLastError() == ERROR_MOD_NOT_FOUND) {
+            // dependency outside the safe search dirs (e.g. on PATH)
+            shared_object = LoadLibraryExW(path.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+        }
     }
-    // ExcludeCurrentDirectory
-#if !WINAPI_PARTITION_SYSTEM
-    if (IEGetDllDirectoryW && IEGetDllDirectoryW(0, NULL) <= 1) {
-        SetDllDirectoryW(L"");
-    }
-    if (IEGetDllDirectoryW) {
-        DWORD nBufferLength = IEGetDllDirectoryW(0, NULL);
-        std::vector<WCHAR> lpBuffer(nBufferLength);
-        IEGetDllDirectoryW(nBufferLength, &lpBuffer.front());
-        const auto& dir_name = path.has_parent_path() ? path.parent_path() : path;
-        SetDllDirectoryW(dir_name.c_str());
-        shared_object = LoadLibraryW(path.c_str());
-
-        SetDllDirectoryW(&lpBuffer.front());
-    }
-#endif
     if (!shared_object) {
         shared_object = LoadLibraryW(path.c_str());
     }

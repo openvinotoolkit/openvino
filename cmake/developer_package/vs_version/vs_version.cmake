@@ -69,7 +69,11 @@ function(ov_add_vs_version_file)
     _vs_ver_update_str_variable(PRODUCTVERSION)
     _vs_ver_update_str_variable(COMMENTS)
 
-    set(OV_VS_VER_ORIGINALFILENAME_STR "${CMAKE_SHARED_LIBRARY_PREFIX}${VS_VER_NAME}${CMAKE_SHARED_LIBRARY_SUFFIX}")
+    get_target_property(output_name ${VS_VER_NAME} RUNTIME_OUTPUT_NAME)
+    if(NOT output_name)
+        set(output_name ${VS_VER_NAME})
+    endif()
+    set(OV_VS_VER_ORIGINALFILENAME_STR "${CMAKE_SHARED_LIBRARY_PREFIX}${output_name}${CMAKE_SHARED_LIBRARY_SUFFIX}")
     set(OV_VS_VER_INTERNALNAME_STR ${VS_VER_NAME})
 
     set(vs_version_output "${CMAKE_CURRENT_BINARY_DIR}/vs_version.rc")
