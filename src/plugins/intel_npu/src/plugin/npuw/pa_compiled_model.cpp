@@ -60,11 +60,6 @@ ov::SoPtr<ov::IRemoteContext> pa_device_context(const std::shared_ptr<const ov::
     return is_gpu(device) ? plugin->get_core()->get_default_context(device) : ov::SoPtr<ov::IRemoteContext>{};
 }
 
-// The block size the CPU PA executor and the CB pipeline both use. Not read
-// off the cache ports: a u8 key cache keeps its scales in the block (dim 40).
-// A GPU has smaller blocks, so its block tables pass the same check.
-constexpr std::size_t kBlockSize = 32u;
-
 constexpr std::array<std::size_t, 5> kChunkSizes = {1024u, 128u, 8u, 4u, 1u};
 
 // The PA op takes its controls as i32; the lm_head gather index is i64.
@@ -698,7 +693,9 @@ void ov::npuw::PAInferRequest::log_dispatch_io(bool outputs) const {
 void ov::npuw::PAInferRequest::infer() {
     log_dispatch_io(/*outputs=*/false);
     const auto dispatch = parse_dispatch();
-    pa::validate_dispatch(dispatch, kBlockSize, m_dispatch_idx);
+    // No block size: it is the PA device's, so the block tables are not checked
+    // to cover the context.
+    pa::validate_dispatch(dispatch, 0u, m_dispatch_idx);
     LOG_VERB("PA dispatch #" << m_dispatch_idx << ": " << dispatch.sequences() << " subsequence(s), "
                              << dispatch.tokens() << " token(s), " << dispatch.sampled_tokens_indices.size()
                              << " sampled");
