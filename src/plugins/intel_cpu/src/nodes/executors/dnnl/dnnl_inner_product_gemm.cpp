@@ -186,20 +186,6 @@ std::unordered_map<int, dnnl::memory> InnerProduct::make_args(dnnl::memory& src,
     return args;
 }
 
-Dim normalize_m_granularity(Dim M) {
-    if (M < 512) {
-        return 16;
-    }
-    if (M < 1024) {
-        return 32;
-    }
-    return 256;
-}
-
-Dim normalize_m(Dim M) {
-    return rnd_up(M, normalize_m_granularity(M));
-}
-
 dnnl::memory::desc make_bias_md(dnnl::memory::dim N, const MemoryPtr& bias_mem) {
     if (!bias_mem || bias_mem->getDesc().empty()) {
         return {};

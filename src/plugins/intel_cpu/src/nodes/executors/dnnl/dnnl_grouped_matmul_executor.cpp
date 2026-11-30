@@ -155,12 +155,12 @@ void GroupedMatMulDnnlExecutor::execute(const MemoryArgs& memory) {
         auto* zp = zp_offset(g);
 
         // Rows are contiguous, so the primitives run in place. Padding the tail is not possible (it would read
-        // and write past the group), so the rows are split into chunks of the normalize_m granularity plus a
+        // and write past the group), so the rows are split into chunks of the normalizeRowsBucket granularity plus a
         // short tail: this keeps the set of distinct row counts small.
         size_t chunk_start = start;
         size_t remaining = rows;
         while (remaining > 0) {
-            const size_t granularity = utils::normalize_m_granularity(remaining);
+            const size_t granularity = utils::normalize_rows_bucket_granularity(remaining);
             const size_t chunk = remaining < granularity ? remaining : remaining - remaining % granularity;
             impl_for(chunk)->exec(src_at(g, chunk_start), dst_at(g, chunk_start), wei, nullptr, scale, zp);
             chunk_start += chunk;

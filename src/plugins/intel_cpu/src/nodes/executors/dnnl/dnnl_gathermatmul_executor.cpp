@@ -200,7 +200,7 @@ void GatherMatmulDnnlExecutor::execute(const MemoryArgs& memory) {
                 continue;
             }
 
-            // Size the GEMM to the rows routed to this gather index (rounded up by normalize_m), not to
+            // Size the GEMM to the rows routed to this gather index (rounded up by normalizeRowsBucket), not to
             // the full input length: with top-k routing most rows of a full-length GEMM are zero padding.
             const size_t gemm_rows = utils::normalizeRowsBucket(num_valid_rows);
             auto& gemmImpl = gemmBySize[gemm_rows];

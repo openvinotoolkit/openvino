@@ -100,14 +100,6 @@ private:
 
 using InnerProductPtr = std::shared_ptr<InnerProduct>;
 
-// Bucket size used by normalize_m for the given M. Callers that split rows into chunks (instead of padding)
-// should use it so that both stay in sync.
-Dim normalize_m_granularity(Dim M);
-
-// Round M up to a bucket boundary to limit the amount of distinct inner_product primitives created
-// for a dynamic M.
-Dim normalize_m(Dim M);
-
 // Descriptor of an optional 1D bias of N elements. Returns an empty descriptor if there is no bias.
 dnnl::memory::desc make_bias_md(dnnl::memory::dim N, const MemoryPtr& bias_mem);
 
