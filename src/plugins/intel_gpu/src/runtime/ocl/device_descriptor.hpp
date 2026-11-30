@@ -10,6 +10,7 @@
 
 #include <iomanip>
 #include <map>
+#include <set>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -185,6 +186,15 @@ inline device_info deserialize_device_info(const std::string& descriptor) {
     OPENVINO_ASSERT(kv.count("version") && kv["version"] == device_descriptor_version,
                     "[GPU] Unsupported device descriptor version '", kv["version"], "' (expected ",
                     device_descriptor_version, ")");
+
+    std::set<std::string> known = {"version", "rt", "onednn_version", "onednn_device_info", "microkernels_supported",
+                                   "register_file_size_option_supported", "dev_type", "arch", "gfx_ver", "pci_info",
+                                   "supported_simd_sizes", "cacheline_size", "sub_buffer_base_alignment", "uuid", "luid"};
+#define OV_GPU_DD_KEY(field) known.insert(#field);
+    OV_GPU_DEVICE_DESCRIPTOR_FIELDS(OV_GPU_DD_KEY, OV_GPU_DD_KEY)
+#undef OV_GPU_DD_KEY
+    for (const auto& kv_pair : kv)
+        OPENVINO_ASSERT(known.count(kv_pair.first), "[GPU] Device descriptor has unknown field '", kv_pair.first, "'");
 
     auto num = [&](const char* k) -> uint64_t {
         auto it = kv.find(k);

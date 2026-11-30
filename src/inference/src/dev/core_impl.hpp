@@ -281,25 +281,30 @@ private:
     // Merged device list of a dispatch group, probing the candidates on first use and caching it
     // in m_dispatch_map. Caller holds the mutex.
     std::vector<DispatchEntry>& get_or_build_dispatch_entries_unsafe(const std::string& device_name,
-                                                                     const PluginDescriptor& desc) const;
+                                                                     const PluginDescriptor& desc,
+                                                                     const ov::AnyMap& config = {}) const;
 
     // Candidate index serving device_id (empty = default): argmax(score), ties -> registry order.
     // Builds m_dispatch_map[device_name] on first use. nullopt if none serves it; caller holds mutex.
     std::optional<size_t> resolve_dispatch_winner_unsafe(const std::string& device_name,
                                                          const PluginDescriptor& desc,
-                                                         const std::string& device_id) const;
+                                                         const std::string& device_id,
+                                                         const ov::AnyMap& config = {}) const;
 
     // Dispatch-aware get_plugin: resolves the winner for config's device id, or behaves like
     // get_plugin(plugin_name) for a single-candidate name.
     ov::Plugin get_plugin(const std::string& plugin_name, const ov::AnyMap& config) const;
 
     // Shared get_plugin core. device_id (empty = default/bare) selects the dispatch-group winner.
-    ov::Plugin get_plugin_impl(const std::string& plugin_name, const std::string& device_id) const;
+    ov::Plugin get_plugin_impl(const std::string& plugin_name,
+                               const std::string& device_id,
+                               const ov::AnyMap& config = {}) const;
 
     // {candidate's own id -> canonical ".N" id} for every device candidate_idx enumerated, pushed
     // to a group member so it adopts Core's numbering. Caller holds the mutex.
     std::map<std::string, std::string> dispatch_device_id_map_unsafe(const std::string& device_name,
-                                                                     size_t candidate_idx) const;
+                                                                     size_t candidate_idx,
+                                                                     const ov::AnyMap& config = {}) const;
 
     // Canonical merged device ids of a dispatch group (each device once, unserviceable omitted);
     // nullopt for a non-group name, empty if no candidate serves any. Builds the map on first use.

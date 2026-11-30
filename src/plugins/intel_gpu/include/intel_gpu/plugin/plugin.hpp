@@ -18,6 +18,7 @@ private:
     std::string m_default_device_id = "0";
     mutable std::map<std::string, cldnn::device::ptr> m_device_map;
     mutable std::once_flag m_devices_once;
+    std::map<std::string, std::string> m_device_id_map;
     std::vector<std::pair<std::string, ov::AnyMap>> m_user_configs;
     ov::AnyMap m_compiled_model_runtime_properties;
 
