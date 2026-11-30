@@ -2,30 +2,32 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 #include "prepare_buffer_fusing.h"
-#include "pooling_inst.h"
-#include "kv_cache_inst.h"
-#include "gather_inst.h"
-#include "primitive_inst.h"
+
 #include "activation_inst.h"
+#include "assign_inst.h"
+#include "border_inst.h"
 #include "concatenation_inst.h"
 #include "crop_inst.h"
-#include "eltwise_inst.h"
-#include "gemm_inst.h"
-#include "assign_inst.h"
-#include "read_value_inst.h"
-#include "reshape_inst.h"
-#include "permute_inst.h"
 #include "depth_to_space_inst.h"
-#include "resample_inst.h"
-#include "loop_inst.h"
-#include "lstm_cell_inst.h"
-#include "strided_slice_inst.h"
-#include "shape_of_inst.h"
-#include "non_max_suppression_inst.h"
+#include "dynamic_quantize_inst.h"
+#include "eltwise_inst.h"
 #include "experimental_detectron_roi_feature_extractor_inst.hpp"
-#include "lstm_seq_inst.h"
-#include "border_inst.h"
+#include "gather_inst.h"
+#include "gemm_inst.h"
+#include "kv_cache_inst.h"
+#include "loop_inst.h"
 #include "lora_inst.h"
+#include "lstm_cell_inst.h"
+#include "lstm_seq_inst.h"
+#include "non_max_suppression_inst.h"
+#include "permute_inst.h"
+#include "pooling_inst.h"
+#include "primitive_inst.h"
+#include "read_value_inst.h"
+#include "resample_inst.h"
+#include "reshape_inst.h"
+#include "shape_of_inst.h"
+#include "strided_slice_inst.h"
 #ifdef ENABLE_MLIR_FOR_GPU
 #include "mlir_primitive_inst.h"
 #endif
@@ -454,6 +456,13 @@ static bool is_optimizable_padding_for_crop(const crop_node& node,
     });
 }
 
+static bool has_fused_dynamic_quantize(const program_node& node) {
+    const auto& fused = node.get_fused_primitives();
+    return std::any_of(fused.begin(), fused.end(), [](const fused_primitive_desc& f_desc) {
+        return f_desc.is_type<dynamic_quantize>();
+    });
+}
+
 // Denylist, not allowlist: eltwise/reorder/rope/vl_sdpa already read padded/strided
 // input correctly via the standard pitch-aware layout addressing; sdpa's 4 kernels
 // (ref/opt/gen_opt/gen_micro) are the only ones known to assume contiguous memory.
@@ -461,7 +470,7 @@ static bool is_optimizable_padding_for_crop(const crop_node& node,
 // gemm is here for the same reason (ocl gemm_tiled_opt), reached when a non-f16 precision
 // decomposes sdpa. Unconditional: preferred impl type is not the impl that gets built.
 static bool requires_contiguous_input(const program_node& node) {
-    return node.is_type<scaled_dot_product_attention>() || node.is_type<gemm>();
+    return node.is_type<scaled_dot_product_attention>() || node.is_type<gemm>() || (node.is_type<mvn>() && has_fused_dynamic_quantize(node));
 }
 
 bool crop_in_place_optimization::can_crop_be_optimized_along_feature(const layout& crop_layout,
@@ -630,6 +639,10 @@ bool crop_in_place_optimization::match(const program_node& node,
             return false;
         }
 #endif
+        // Fused MVN + DynamicQuantize kernel assumes unpadded contiguous rows.
+        if (user->is_type<mvn>() && has_fused_dynamic_quantize(*user)) {
+            return false;
+        }
         // MVN canonicalizes the input shape and reads with contiguous pitches; a strided
         // sub-view from in-place crop would be read incorrectly.
         if (user->is_type<mvn>()) {

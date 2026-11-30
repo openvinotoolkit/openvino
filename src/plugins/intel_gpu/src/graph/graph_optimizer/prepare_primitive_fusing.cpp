@@ -590,15 +590,19 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
     auto& lo = p.get_layout_optimizer();
 
     const auto supports_immad = p.get_engine().get_device_info().supports_immad;
+    auto has_fused_dynamic_quantize = [](const program_node& n) {
+        const auto& fused = n.get_fused_primitives();
+        return std::any_of(fused.begin(), fused.end(), [](const fused_primitive_desc& f_desc) {
+            return f_desc.is_type<dynamic_quantize>();
+        });
+    };
+
     auto itr = p.get_processing_order().begin();
     while (itr != p.get_processing_order().end()) {
         auto node_itr = itr++;
         const auto& node = (*node_itr);
 
-        auto& fused_primitives = node->get_fused_primitives();
-        if (std::any_of(fused_primitives.begin(), fused_primitives.end(), [](const fused_primitive_desc& f_desc) {
-                return f_desc.is_type<dynamic_quantize>();
-            })) {
+        if (has_fused_dynamic_quantize(*node)) {
             GPU_DEBUG_TRACE_DETAIL << node->id() << " has fused dynamic_quantize. Skip fusing more primitives" << std::endl;
             continue;
         }
@@ -927,7 +931,7 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
             }
 
             auto& input = activation_node.get_dependency(0);
-            if (activation_node.get_dependencies().size() >= 3) {
+            if (has_fused_dynamic_quantize(input) || activation_node.get_dependencies().size() >= 3) {
                 return;
             }
 
@@ -1093,7 +1097,7 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
                     return;
             }
             auto& input_data = quantize_node.get_dependency(0);
-            if (input_data.get_users().size() != 1 || input_data.get_dependencies().empty()) {
+            if (has_fused_dynamic_quantize(input_data) || input_data.get_users().size() != 1 || input_data.get_dependencies().empty()) {
                 return;
             }
 
@@ -1240,6 +1244,9 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
             std::vector<bool> can_fuse_parents = { false, false };
 
             for (size_t i = 0; i < parents.size(); i++) {
+                if (has_fused_dynamic_quantize(*parents[i].first)) {
+                    continue;
+                }
                 can_fuse_parents[i] = (parents[i].first->is_type<convolution>() &&
                                        conv_supports_fusings(parents[i].first->as<convolution>())) ||
                                       (parents[i].first->is_type<mvn>() &&
@@ -1578,7 +1585,9 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
                     return;
             }
             auto& input_data = dynamic_quantize_node.get_dependency(0);
-            if (!input_data.is_type<rms>() || input_data.get_users().size() != 1 || input_data.get_dependencies().empty()) {
+            const bool base_is_rms = input_data.is_type<rms>();
+            if (has_fused_dynamic_quantize(input_data) || (!base_is_rms && !input_data.is_type<mvn>()) || input_data.get_users().size() != 1 ||
+                input_data.get_dependencies().empty()) {
                 return;
             }
 
@@ -1586,10 +1595,33 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
                 return;
             }
 
-            // Incompatible with feature axis.
-            const auto rms_prim = input_data.as<rms>().get_primitive();
-            if (rms_prim->axis != static_cast<int64_t>(input_data.get_output_layout().get_rank()) - 1 && rms_prim->axis != -1) {
-                return;
+            // Both fused kernels read unpadded rows, so a padded base node has no fused impl.
+            const auto unpadded = [](const layout& l) {
+                const auto& pad = l.get_padding();
+                return !static_cast<bool>(pad) && !pad.is_dynamic();
+            };
+
+            if (base_is_rms) {
+                // Incompatible with feature axis.
+                const auto rms_prim = input_data.as<rms>().get_primitive();
+                if (rms_prim->axis != static_cast<int64_t>(input_data.get_output_layout().get_rank()) - 1 && rms_prim->axis != -1) {
+                    return;
+                }
+            } else {
+                // The fused kernel normalizes one row per work group and quantizes the blocks of that row,
+                // so its data set has to be the row the standalone dynamic_quantize would have quantized.
+                const auto mvn_prim = input_data.as<mvn>().get_primitive();
+                const auto out_layout = input_data.get_output_layout();
+                const auto in_layout = input_data.get_input_layout(0);
+                const auto mvn_declared_dt = mvn_prim->output_data_types[0].value_or(in_layout.data_type);
+                const auto row_size = mvn_prim->reduction_row_size(out_layout.get_partial_shape());
+                // Reject mixed-type MVN (e.g., f32 MVN with an f16 post-op or output type) because the fused
+                // kernel caches and quantizes in the MVN activation type rather than the DQ input type.
+                if (!mvn_prim->normalize_variance || out_layout.is_dynamic() || out_layout.format != format::bfyx || mvn_declared_dt != in_layout.data_type ||
+                    out_layout.data_type != in_layout.data_type || row_size == 0 || row_size != dynamic_quantize_node.get_primitive()->innermost_size ||
+                    !unpadded(out_layout) || !unpadded(in_layout)) {
+                    return;
+                }
             }
 
             auto dyn_quan_prim = dynamic_quantize_node.get_primitive();
@@ -1597,9 +1629,74 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
 
             bool is_mxfp8 = attrs.scale_dt == ov::element::f8e8m0 &&
                             (attrs.quantization_dt == ov::element::f8e4m3 || attrs.quantization_dt == ov::element::f8e5m2) && attrs.group_sizes.back() == 32;
+            // The MXFP8 payload is emitted by the fused RMS kernel only.
+            const bool is_mxfp8_over_rms = is_mxfp8 && base_is_rms;
 
-            if (!is_mxfp8) {
+            // Symmetric int8 activations over a normalization row: each quantization block is quantized
+            // with the same math the standalone dynamic_quantize kernel applies to it.
+            const bool is_sym_i8 = attrs.quantization_type == ov::op::internal::DynamicQuantize::QuantizationType::Symmetric &&
+                                   attrs.quantization_dt == ov::element::i8 && attrs.scale_dt == ov::element::f16;
+            const bool is_sym_i8_over_mvn = is_sym_i8 && !base_is_rms;
+
+            if (!is_mxfp8_over_rms && !is_sym_i8_over_mvn) {
                 return;
+            }
+
+            if (is_sym_i8_over_mvn) {
+                // Every quantization block has to be a part of exactly one normalized row.
+                const auto row_size = dyn_quan_prim->innermost_size;
+                const uint64_t group_size = attrs.group_sizes.back();
+                // Scales of the other axes have to stay one per batch element, otherwise the fused kernel
+                // cannot address them with a single row index.
+                const bool other_axes_are_alone = std::all_of(attrs.group_sizes.begin(),
+                                                              attrs.group_sizes.end() - 1,
+                                                              [](uint64_t g) { return g == 1; });
+                if (!other_axes_are_alone || row_size == 0 ||
+                    group_size < 32 || group_size == std::numeric_limits<uint64_t>::max() ||
+                    group_size > row_size || row_size % group_size != 0) {
+                    return;
+                }
+                // Fused kernels write scales flat, so only identity scales_zp_output_order may fuse.
+                bool scales_order_is_identity = true;
+                for (size_t i = 0; i < attrs.scales_zp_output_order.size(); ++i) {
+                    if (attrs.scales_zp_output_order[i] != i) {
+                        scales_order_is_identity = false;
+                        break;
+                    }
+                }
+                if (!scales_order_is_identity) {
+                    return;
+                }
+                // MVNKernelBfyxOpt is the only mvn kernel that can carry a fused quantize, so a data set
+                // without a work group layout for its blocks fails the compilation instead of falling back.
+                // Mirrors get_dq_split / get_max_lws in mvn_kernel_bfyx_opt.cpp; kSubgroupSize (16) and
+                // kMaxItemsNum (64) there have to stay in sync with the two constants below.
+                const size_t subgroup_size = 16;
+                const size_t max_items_num = 64;
+                const auto& device_info = p.get_engine().get_device_info();
+                // The normalization reduction needs two elements of local memory per work item, in the input type.
+                const auto local_mem_per_wi = 2 * ov::element::Type(input_data.get_input_layout(0).data_type).size();
+                const auto max_lws = std::min<uint64_t>(device_info.max_work_group_size,
+                                                        device_info.max_local_mem_size / local_mem_per_wi);
+                const size_t blocks = row_size / group_size;
+                bool has_block_layout = false;
+                if (group_size % subgroup_size == 0) {
+                    for (size_t blocks_per_subgroup = 1; blocks_per_subgroup <= blocks; ++blocks_per_subgroup) {
+                        if (blocks % blocks_per_subgroup != 0) {
+                            continue;
+                        }
+                        if ((blocks / blocks_per_subgroup) * subgroup_size > max_lws) {
+                            continue;
+                        }
+                        if (blocks_per_subgroup * (group_size / subgroup_size) <= max_items_num) {
+                            has_block_layout = true;
+                            break;
+                        }
+                    }
+                }
+                if (!has_block_layout) {
+                    return;
+                }
             }
 
             p.fuse_nodes(input_data, dynamic_quantize_node, &fusing_history);
