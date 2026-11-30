@@ -29,7 +29,6 @@ enum class HFATileInputId : uint8_t {
     V_TILE = 4,     // Current V (value) tile slice
     Q = 5,          // Query tensor (full, not tiled)
     MASK_TILE = 6,  // Current attention mask tile slice
-    SCALE = 7,      // Post-QK attention scale
 
     // Sentinel value for enum range
     COUNT
@@ -64,8 +63,6 @@ inline const char* hfa_tile_input_id_to_string(HFATileInputId id) {
         return "Q";
     case HFATileInputId::MASK_TILE:
         return "MASK_TILE";
-    case HFATileInputId::SCALE:
-        return "SCALE";
     default:
         return "UNKNOWN";
     }
@@ -127,7 +124,6 @@ struct HostFlashAttention {
     std::size_t _present_key_param_idx = 0u;
     std::size_t _present_value_param_idx = 0u;
     std::size_t _attention_mask_param_idx = 0u;
-    std::optional<std::size_t> _attention_scale_param_idx;
     std::optional<std::size_t> _attention_sink_param_idx;
     bool _attention_sink_round_to_f16 = false;
 
@@ -155,9 +151,7 @@ struct HostFlashAttention {
         return _tile_model != nullptr && _final_tile_model != nullptr && _past_tile_size > 0 && _final_tile_size > 0;
     }
 
-    // Creates tiled attention from SDPA, preserving an optional scalar post-QK
-    // multiplier and attention sink. The scalar is applied to Q inside each tile;
-    // the sink initializes the running max/sum and is not a Q scale factor.
+    // Creates tiled attention from SDPA, preserving an optional attention sink.
     // if fused_flash_attention is true, uses the FlashAttentionTile Op optimized on compiler side
     // if enable_mask_skipping is true, enables mask skipping optimization for regular tile
     static std::optional<HostFlashAttention> from(const std::shared_ptr<ov::Model>& model,
@@ -194,7 +188,6 @@ struct HostFlashAttentionInfo {
         std::size_t present_key = 0u;
         std::size_t present_value = 0u;
         std::size_t attention_mask = 0u;
-        std::optional<std::size_t> attention_scale;
         std::optional<std::size_t> attention_sink;
     } _sdpa_indices;
 
@@ -208,7 +201,6 @@ struct HostFlashAttentionInfo {
         std::size_t acc = 0u;
         std::size_t max = 0u;
         std::size_t d = 0u;
-        std::optional<std::size_t> scale;
     };
 
     // Pre-cached tile input indices

@@ -8,6 +8,7 @@
 #include <any>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstring>
 #include <functional>
 #include <limits>
@@ -60,7 +61,6 @@ struct EvaluationLog {
     std::mutex mutex;
     std::map<const ov::ICompiledModel*, std::vector<const ov::ISyncInferRequest*>> executions;
     std::vector<float> hfa_initial_max;
-    std::vector<float> hfa_scale;
     std::map<std::string, std::shared_ptr<ov::Model>> exported_models;
     size_t next_export_id = 0;
     std::atomic<size_t> pending{0};
@@ -412,13 +412,6 @@ void FakeSubInferRequest::infer() {
                                         : tensor.data<const float>()[0];
                 std::lock_guard<std::mutex> lock(log->mutex);
                 log->hfa_initial_max.push_back(value);
-            } else if (port.get_names().count("SCALE")) {
-                const auto& tensor = inputs.back();
-                const float value = tensor.get_element_type() == ov::element::f16
-                                        ? static_cast<float>(tensor.data<const ov::float16>()[0])
-                                        : tensor.data<const float>()[0];
-                std::lock_guard<std::mutex> lock(log->mutex);
-                log->hfa_scale.push_back(value);
             }
         }
         for (const auto& port : compiled->outputs())
@@ -1115,7 +1108,6 @@ TEST_F(SubgraphBehaviorInferTest, CustomSinkDecompositionSelectsAttentionModes) 
                 ++attention_calls;
             }
             if (hfa) {
-                EXPECT_FALSE(hfa->_sdpa_attention_info._sdpa_indices.attention_scale.has_value());
                 for (const auto& op : hfa->_compiled_tile_model->get_runtime_model()->get_ordered_ops()) {
                     if (auto tile = ov::as_type_ptr<ov::intel_npu::op::FlashAttentionTile>(op)) {
                         EXPECT_LE(tile->get_input_size(), 7u);
@@ -1154,30 +1146,98 @@ TEST_F(SubgraphBehaviorInferTest, CustomSinkDecompositionSelectsAttentionModes) 
     }
 }
 
+TEST_F(SubgraphBehaviorInferTest, PostQKScaleUsesStaticExecution) {
+    for (const std::string mode : {"HFA", "PYRAMID"}) {
+        SCOPED_TRACE(mode);
+        auto model = ov::test::npuw::build_dynamic_attention_llm_model();
+        ov::npuw::util::OptimizeValueTensors(true).run_on_model(model);
+        ov::npuw::RedirectNewKvToOutput().run_on_model(model);
+        auto unscaled_reference = model->clone();
+        size_t scaled_attention_count = 0;
+        for (const auto& node : model->get_ordered_ops()) {
+            auto softmax = ov::as_type_ptr<ov::op::v8::Softmax>(node);
+            if (!softmax) {
+                continue;
+            }
+            auto add = ov::as_type_ptr<ov::op::v1::Add>(softmax->get_input_node_shared_ptr(0));
+            ASSERT_NE(add, nullptr);
+            const auto scores = add->input_value(0);
+            ASSERT_TRUE(ov::is_type<ov::op::v0::MatMul>(scores.get_node_shared_ptr()));
+            auto scale = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{}, {0.5f});
+            add->input(0).replace_source_output(std::make_shared<ov::op::v1::Multiply>(scores, scale));
+            ++scaled_attention_count;
+        }
+        ASSERT_EQ(scaled_attention_count, 2u);
+        model->validate_nodes_and_infer_types();
+        auto reference = model->clone();
+
+        auto evaluation = std::make_shared<EvaluationLog>();
+        auto plugin = std::make_shared<TestPlugin>();
+        auto core = make_core(plugin, true, evaluation);
+        plugin->set_core(core);
+        auto props = base_props();
+        props["NPUW_ATTN"] = mode;
+        props["NPUW_FALLBACK_EXEC"] = std::string("NO");
+        auto compiled = std::make_shared<ov::npuw::CompiledModel>(model, plugin, props);
+        for (const auto& desc : compiled->m_compiled_submodels) {
+            EXPECT_EQ(ov::npuw::attn::get_compiled_hfa(desc.pipeline.context), nullptr);
+            EXPECT_EQ(ov::npuw::attn::get_compiled_pyramid(desc.pipeline.context), nullptr);
+        }
+
+        auto request = compiled->create_infer_request();
+        ov::TensorVector inputs;
+        for (const auto& input : compiled->inputs()) {
+            ov::Tensor tensor(input.get_element_type(), input.get_shape());
+            std::memset(tensor.data(), 0, tensor.get_byte_size());
+            if (input.get_names().count("position_ids")) {
+                std::iota(tensor.data<int64_t>(), tensor.data<int64_t>() + tensor.get_size(), int64_t{0});
+            } else if (tensor.get_element_type() == ov::element::f32) {
+                for (size_t idx = 0; idx < tensor.get_size(); ++idx) {
+                    tensor.data<float>()[idx] = static_cast<float>(static_cast<int>(idx % 11) - 5) * 0.2f;
+                }
+            }
+            inputs.push_back(tensor);
+            request->set_tensor(input, ov::get_tensor_impl(tensor));
+        }
+        ov::TensorVector expected;
+        for (const auto& output : reference->outputs()) {
+            expected.emplace_back(output.get_element_type(), output.get_shape());
+        }
+        ASSERT_TRUE(reference->evaluate(expected, inputs));
+        ov::TensorVector unscaled_outputs;
+        for (const auto& output : unscaled_reference->outputs()) {
+            unscaled_outputs.emplace_back(output.get_element_type(), output.get_shape());
+        }
+        ASSERT_TRUE(unscaled_reference->evaluate(unscaled_outputs, inputs));
+        bool scale_changes_output = false;
+        for (size_t output_idx = 0; output_idx < expected.size(); ++output_idx) {
+            for (size_t element_idx = 0; element_idx < expected[output_idx].get_size(); ++element_idx) {
+                scale_changes_output |= std::abs(expected[output_idx].data<const float>()[element_idx] -
+                                                 unscaled_outputs[output_idx].data<const float>()[element_idx]) > 1e-3f;
+            }
+        }
+        ASSERT_TRUE(scale_changes_output);
+        ASSERT_NO_THROW(request->infer());
+        for (size_t output_idx = 0; output_idx < expected.size(); ++output_idx) {
+            const auto actual = request->get_tensor(compiled->outputs()[output_idx]);
+            ASSERT_EQ(actual->get_element_type(), ov::element::f32);
+            ASSERT_EQ(actual->get_shape(), expected[output_idx].get_shape());
+            for (size_t element_idx = 0; element_idx < expected[output_idx].get_size(); ++element_idx) {
+                EXPECT_NEAR(actual->data<const float>()[element_idx],
+                            expected[output_idx].data<const float>()[element_idx],
+                            1e-3f);
+            }
+        }
+    }
+}
+
 class HfaClosureInferTest : public SubgraphBehaviorInferTest,
                             public ::testing::WithParamInterface<std::tuple<bool, bool, bool>> {};
 
-TEST_P(HfaClosureInferTest, ReadsDistinctSinkAndScaleClosuresForRepeatedCalls) {
+TEST_P(HfaClosureInferTest, ReadsDistinctSinkClosuresForRepeatedCalls) {
     auto model = ov::test::npuw::build_dynamic_attention_llm_model();
     ov::npuw::util::OptimizeValueTensors(true).run_on_model(model);
     ov::npuw::RedirectNewKvToOutput().run_on_model(model);
-    size_t attention_index = 0;
-    for (const auto& node : model->get_ordered_ops()) {
-        auto softmax = ov::as_type_ptr<ov::op::v8::Softmax>(node);
-        if (!softmax) {
-            continue;
-        }
-        auto add = ov::as_type_ptr<ov::op::v1::Add>(softmax->get_input_node_shared_ptr(0));
-        ASSERT_NE(add, nullptr);
-        const auto scores = add->input_value(0);
-        ASSERT_TRUE(ov::is_type<ov::op::v0::MatMul>(scores.get_node_shared_ptr()));
-        auto scale = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{});
-        scale->set_friendly_name("test_scale." + std::to_string(attention_index++));
-        scale->output(0).set_names({scale->get_friendly_name()});
-        add->input(0).replace_source_output(std::make_shared<ov::op::v1::Multiply>(scores, scale));
-        model->add_parameters({scale});
-    }
-    ASSERT_EQ(attention_index, 2u);
     auto reference_model = model->clone();
     size_t reference_layer = 0;
     for (const auto& node : reference_model->get_ordered_ops()) {
@@ -1216,23 +1276,8 @@ TEST_P(HfaClosureInferTest, ReadsDistinctSinkAndScaleClosuresForRepeatedCalls) {
     props["NPUW_UNFOLD_IREQS"] = std::get<1>(GetParam()) ? std::string("YES") : std::string("NO");
 
     auto sink_model = reference_model->clone();
-    const auto sink_parameters = sink_model->get_parameters();
-    for (const auto& parameter : sink_parameters) {
-        const auto& name = parameter->get_friendly_name();
-        if (name != "test_scale.0" && name != "test_scale.1") {
-            continue;
-        }
-        auto scale =
-            ov::op::v0::Constant::create(ov::element::f32, ov::Shape{}, {name == "test_scale.0" ? 0.125f : 0.25f});
-        for (auto consumer : parameter->output(0).get_target_inputs()) {
-            consumer.replace_source_output(scale);
-        }
-        sink_model->remove_parameter(parameter);
-    }
-    sink_model->validate_nodes_and_infer_types();
     auto sink_compiled = std::make_shared<ov::npuw::CompiledModel>(sink_model, plugin, props);
     size_t sink_hfa_calls = 0;
-    size_t scale_hfa_calls = 0;
     for (const auto& desc : sink_compiled->m_compiled_submodels) {
         if (!desc.replaced_by) {
             continue;
@@ -1243,13 +1288,8 @@ TEST_P(HfaClosureInferTest, ReadsDistinctSinkAndScaleClosuresForRepeatedCalls) {
             *sink_hfa->_sdpa_attention_info._sdpa_indices.attention_sink >= desc.param_base) {
             ++sink_hfa_calls;
         }
-        if (sink_hfa && sink_hfa->_sdpa_attention_info._sdpa_indices.attention_scale &&
-            *sink_hfa->_sdpa_attention_info._sdpa_indices.attention_scale >= desc.param_base) {
-            ++scale_hfa_calls;
-        }
     }
     ASSERT_GE(sink_hfa_calls, 2u);
-    ASSERT_GE(scale_hfa_calls, 2u);
 
     ov::TensorVector inputs;
     for (const auto& input : reference_model->inputs()) {
@@ -1257,10 +1297,6 @@ TEST_P(HfaClosureInferTest, ReadsDistinctSinkAndScaleClosuresForRepeatedCalls) {
         std::memset(tensor.data(), 0, tensor.get_byte_size());
         if (input.get_names().count("position_ids")) {
             std::iota(tensor.data<int64_t>(), tensor.data<int64_t>() + tensor.get_size(), int64_t{0});
-        } else if (input.get_names().count("test_scale.0")) {
-            tensor.data<float>()[0] = 0.125f;
-        } else if (input.get_names().count("test_scale.1")) {
-            tensor.data<float>()[0] = 0.25f;
         }
         inputs.push_back(tensor);
     }
@@ -1283,14 +1319,10 @@ TEST_P(HfaClosureInferTest, ReadsDistinctSinkAndScaleClosuresForRepeatedCalls) {
     }
     for (size_t iteration = 0; iteration < 2; ++iteration) {
         evaluation->hfa_initial_max.clear();
-        evaluation->hfa_scale.clear();
         ASSERT_NO_THROW(sink_request->infer());
         ASSERT_GE(evaluation->hfa_initial_max.size(), 2u);
         EXPECT_FLOAT_EQ(evaluation->hfa_initial_max[0], -2.0f);
         EXPECT_FLOAT_EQ(evaluation->hfa_initial_max[1], 2.0f);
-        ASSERT_GE(evaluation->hfa_scale.size(), 2u);
-        EXPECT_FLOAT_EQ(evaluation->hfa_scale[0], 0.125f);
-        EXPECT_FLOAT_EQ(evaluation->hfa_scale[1], 0.25f);
         for (size_t output_idx = 0; output_idx < expected.size(); ++output_idx) {
             const auto actual = sink_request->get_tensor(sink_compiled->outputs()[output_idx]);
             ASSERT_EQ(actual->get_element_type(), ov::element::f32);
@@ -1328,14 +1360,10 @@ TEST_P(HfaClosureInferTest, ReadsDistinctSinkAndScaleClosuresForRepeatedCalls) {
         imported_request->set_tensor(input, ov::get_tensor_impl(inputs[input_idx]));
     }
     evaluation->hfa_initial_max.clear();
-    evaluation->hfa_scale.clear();
     ASSERT_NO_THROW(imported_request->infer());
     ASSERT_GE(evaluation->hfa_initial_max.size(), 2u);
     EXPECT_FLOAT_EQ(evaluation->hfa_initial_max[0], -2.0f);
     EXPECT_FLOAT_EQ(evaluation->hfa_initial_max[1], 2.0f);
-    ASSERT_GE(evaluation->hfa_scale.size(), 2u);
-    EXPECT_FLOAT_EQ(evaluation->hfa_scale[0], 0.125f);
-    EXPECT_FLOAT_EQ(evaluation->hfa_scale[1], 0.25f);
     for (size_t output_idx = 0; output_idx < expected.size(); ++output_idx) {
         const auto actual = imported_request->get_tensor(imported->outputs()[output_idx]);
         ASSERT_EQ(actual->get_element_type(), ov::element::f32);

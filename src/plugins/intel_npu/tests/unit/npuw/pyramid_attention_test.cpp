@@ -23,11 +23,13 @@
 #include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/matmul.hpp"
+#include "openvino/op/multiply.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/result.hpp"
 #include "openvino/op/slice.hpp"
 #include "openvino/op/softmax.hpp"
+#include "openvino/op/transpose.hpp"
 #include "openvino/op/unsqueeze.hpp"
 #include "openvino/openvino.hpp"
 #include "serialization.hpp"
@@ -234,6 +236,49 @@ TEST(PyramidAttentionTest, ValidateSucceedsOnValidAttentionModel) {
     EXPECT_EQ(contiguous.past_kv_length, 63u);
     EXPECT_FALSE(contiguous.past_key_sequence_dims.empty());
     EXPECT_FALSE(contiguous.past_value_sequence_dims.empty());
+}
+
+TEST(PyramidAttentionTest, RejectsPostQKScale) {
+    for (const bool with_sink : {false, true}) {
+        for (const bool parameter_scale : {false, true}) {
+            SCOPED_TRACE(with_sink);
+            SCOPED_TRACE(parameter_scale);
+            AttentionModelConfig cfg;
+            cfg.with_attention_sink = with_sink;
+            auto model = build_isolated_attention_model(cfg);
+            const auto pattern = ov::npuw::util::find_sdpa_pattern_nodes(model);
+            ASSERT_TRUE(pattern.is_valid());
+            std::shared_ptr<ov::Node> scale;
+            if (parameter_scale) {
+                auto parameter = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{});
+                model->add_parameters({parameter});
+                scale = parameter;
+            } else {
+                scale = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{}, {0.5f});
+            }
+            auto scaled_scores = std::make_shared<ov::op::v1::Multiply>(pattern.matmul1_node, scale);
+            pattern.add_node->input(0).replace_source_output(scaled_scores);
+            model->validate_nodes_and_infer_types();
+            EXPECT_FALSE(ov::npuw::function::PyramidAttention::from(model).has_value());
+        }
+    }
+}
+
+TEST(PyramidAttentionTest, RejectsExplicitKeyTranspose) {
+    for (const bool with_sink : {false, true}) {
+        SCOPED_TRACE(with_sink);
+        AttentionModelConfig cfg;
+        cfg.with_attention_sink = with_sink;
+        auto model = build_isolated_attention_model(cfg);
+        const auto pattern = ov::npuw::util::find_sdpa_pattern_nodes(model);
+        ASSERT_TRUE(pattern.is_valid());
+        auto order = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{4}, {0, 1, 3, 2});
+        auto key = std::make_shared<ov::op::v1::Transpose>(pattern.matmul1_node->input_value(1), order);
+        auto matmul = std::make_shared<ov::op::v0::MatMul>(pattern.matmul1_node->input_value(0), key, false, false);
+        pattern.add_node->input(0).replace_source_output(matmul);
+        model->validate_nodes_and_infer_types();
+        EXPECT_FALSE(ov::npuw::function::PyramidAttention::from(model).has_value());
+    }
 }
 
 TEST(PyramidAttentionTest, ValidateExtractsCorrectSequenceDimForSingleLayer) {

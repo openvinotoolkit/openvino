@@ -1203,9 +1203,6 @@ void ov::npuw::CompiledModel::validate_submodels(const std::vector<CompiledModel
             if (indices.attention_sink) {
                 check_function_input(*indices.attention_sink);
             }
-            if (indices.attention_scale) {
-                check_function_input(*indices.attention_scale);
-            }
         }
 
         validate_submodel_indices(subm.host_gather,

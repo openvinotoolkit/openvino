@@ -374,18 +374,15 @@ void ensure_hfa_requests(ov::npuw::v1::subgraphs::InferContext& ctx, RuntimeStat
             return indices.d;
         case HFATileInputId::Q:
             return indices.q;
-        case HFATileInputId::SCALE:
-            return indices.scale;
         default:
             return std::nullopt;
         }
     };
 
-    constexpr std::array<HFATileInputId, 5> shareable_inputs = {HFATileInputId::Q,
+    constexpr std::array<HFATileInputId, 4> shareable_inputs = {HFATileInputId::Q,
                                                                 HFATileInputId::PAST_ACC,
                                                                 HFATileInputId::PAST_MAX,
-                                                                HFATileInputId::PAST_D,
-                                                                HFATileInputId::SCALE};
+                                                                HFATileInputId::PAST_D};
     auto create_tile_requests = [&](const auto& model, HFARequestSet::TileIdx idx, const auto& indices) {
         if (!model) {
             return;
@@ -1082,10 +1079,6 @@ ov::npuw::v1::subgraphs::RuntimeBehaviorFactory make_runtime_factory() {
                         if (sdpa_in.attention_sink) {
                             attention_sink_tensor = get_hfa_input(*sdpa_in.attention_sink);
                         }
-                        ov::SoPtr<ov::ITensor> attention_scale_tensor;
-                        if (sdpa_in.attention_scale) {
-                            attention_scale_tensor = get_hfa_input(*sdpa_in.attention_scale);
-                        }
                         const auto& regular_tile_in = sdpa_info._tile_input_indices;
                         const auto& final_tile_in = sdpa_info._final_tile_input_indices;
                         const auto& tile_out = sdpa_info._tile_output_indices;
@@ -1098,16 +1091,12 @@ ov::npuw::v1::subgraphs::RuntimeBehaviorFactory make_runtime_factory() {
                                         "HFA tile input index out of range");
                         OPENVINO_ASSERT(!uses_mask || regular_tile_in.mask < n_in,
                                         "HFA regular tile mask input index out of range");
-                        OPENVINO_ASSERT(!regular_tile_in.scale || *regular_tile_in.scale < n_in,
-                                        "HFA regular tile scale input index out of range");
                         const auto n_final_in = hfa_desc->_compiled_final_tile_model->inputs().size();
                         OPENVINO_ASSERT(final_tile_in.q < n_final_in && final_tile_in.k < n_final_in &&
                                             final_tile_in.v < n_final_in && final_tile_in.mask < n_final_in &&
                                             final_tile_in.acc < n_final_in && final_tile_in.max < n_final_in &&
                                             final_tile_in.d < n_final_in,
                                         "HFA final tile input index out of range");
-                        OPENVINO_ASSERT(!final_tile_in.scale || *final_tile_in.scale < n_final_in,
-                                        "HFA final tile scale input index out of range");
                         OPENVINO_ASSERT(tile_out.acc < n_out && tile_out.max < n_out && tile_out.d < n_out,
                                         "HFA tile output index out of range");
 
@@ -1162,21 +1151,6 @@ ov::npuw::v1::subgraphs::RuntimeBehaviorFactory make_runtime_factory() {
                             state_max);
                         final_tile_request->set_tensor(hfa_desc->_compiled_final_tile_model->inputs()[final_tile_in.d],
                                                        state_sum);
-                        if (attention_scale_tensor) {
-                            OPENVINO_ASSERT(regular_tile_in.scale.has_value() && final_tile_in.scale.has_value(),
-                                            "HFA tile scale input index is missing");
-                            regular_tile_request->set_tensor(
-                                hfa_desc->_compiled_tile_model->inputs()[*regular_tile_in.scale],
-                                attention_scale_tensor);
-                            final_tile_request->set_tensor(
-                                hfa_desc->_compiled_final_tile_model->inputs()[*final_tile_in.scale],
-                                attention_scale_tensor);
-                            if (hfa_desc->_compiled_masked_tile_model) {
-                                state.hfa_requests.infer_requests[HFARequestSet::MASKED_TILE]->set_tensor(
-                                    hfa_desc->_compiled_masked_tile_model->inputs()[*final_tile_in.scale],
-                                    attention_scale_tensor);
-                            }
-                        }
                         final_tile_request->set_tensor(hfa_desc->_compiled_final_tile_model->outputs()[0],
                                                        attention_output_tensor);
 

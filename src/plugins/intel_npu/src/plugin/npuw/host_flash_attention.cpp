@@ -28,8 +28,8 @@ namespace function {
 
 namespace opp = ov::pass::pattern;
 
-// Helper struct: Holds input parameters and an optional embedded scale for HFA tile model creation
-// Contains the state, K/V, Q, optional mask, and optional post-QK scale parameters.
+// Helper struct: Holds input parameters for HFA tile model creation
+// Contains the state, K/V, Q, and optional mask parameters.
 struct HFATileInputs {
     std::shared_ptr<ov::op::v0::Parameter> past_acc;
     std::shared_ptr<ov::op::v0::Parameter> past_max;
@@ -38,9 +38,6 @@ struct HFATileInputs {
     std::shared_ptr<ov::op::v0::Parameter> v_tile;
     std::shared_ptr<ov::op::v0::Parameter> q;
     std::shared_ptr<ov::op::v0::Parameter> mask_tile;
-    std::shared_ptr<ov::op::v0::Parameter> scale;
-    std::shared_ptr<ov::op::v0::Constant> scale_constant;
-    std::shared_ptr<ov::Node> scale_value;
 };
 
 // Helper struct: Holds f32-converted nodes from input parameters for computation
@@ -53,7 +50,6 @@ struct HFATileF32Nodes {
     std::shared_ptr<ov::Node> v_tile_f32;
     std::shared_ptr<ov::Node> q_f32;
     std::shared_ptr<ov::Node> mask_tile_f32;
-    std::shared_ptr<ov::Node> scale_f32;
 };
 
 // Helper struct: Flash attention computation results (all in f32 precision)
@@ -93,7 +89,6 @@ static HFATileInputs create_hfa_tile_inputs(const ov::Shape& q_shape,
                                             const ov::element::Type& mask_dtype,
                                             int64_t tile_size,
                                             size_t kv_num_heads,
-                                            const std::shared_ptr<ov::Node>& attention_scale,
                                             bool v_transposed = true) {
     auto batch = q_shape[0];
     auto num_heads = q_shape[1];
@@ -156,33 +151,6 @@ static HFATileInputs create_hfa_tile_inputs(const ov::Shape& q_shape,
                                                 ov::Shape{batch, 1, seq_len, static_cast<size_t>(tile_size)});
     set_param_name(inputs.mask_tile, HFATileInputId::MASK_TILE);
 
-    if (attention_scale) {
-        const auto scale_source = skip_convert_nodes(attention_scale);
-
-        if (auto scale_param = ov::as_type_ptr<ov::op::v0::Parameter>(scale_source)) {
-            inputs.scale = std::make_shared<ov::op::v0::Parameter>(scale_param->get_output_element_type(0),
-                                                                   scale_param->get_shape());
-            set_param_name(inputs.scale, HFATileInputId::SCALE);
-        } else if (auto scale_constant = ov::as_type_ptr<ov::op::v0::Constant>(scale_source)) {
-            inputs.scale_constant =
-                std::make_shared<ov::op::v0::Constant>(scale_constant->get_element_type(),
-                                                       scale_constant->get_shape(),
-                                                       const_cast<void*>(scale_constant->get_data_ptr()));
-        } else {
-            OPENVINO_THROW("HFA attention scale must originate from a Parameter or Constant");
-        }
-
-        std::vector<std::shared_ptr<ov::Node>> scale_conversions;
-        for (auto node = attention_scale; ov::is_type<ov::op::v0::Convert>(node);
-             node = node->get_input_node_shared_ptr(0)) {
-            scale_conversions.push_back(node);
-        }
-        inputs.scale_value = inputs.scale ? std::static_pointer_cast<ov::Node>(inputs.scale) : inputs.scale_constant;
-        for (auto conversion = scale_conversions.rbegin(); conversion != scale_conversions.rend(); ++conversion) {
-            inputs.scale_value = (*conversion)->clone_with_new_inputs({inputs.scale_value});
-        }
-    }
-
     return inputs;
 }
 
@@ -220,16 +188,6 @@ static HFATileF32Nodes convert_inputs_to_f32(const HFATileInputs& inputs,
         } else {
             f32_nodes.mask_tile_f32 = std::make_shared<ov::op::v0::Convert>(inputs.mask_tile, compute_dtype);
             f32_nodes.mask_tile_f32->set_friendly_name("mask_tile_f32");
-        }
-    }
-
-    const auto& scale = inputs.scale_value;
-    if (scale) {
-        if (scale->get_output_element_type(0) == compute_dtype) {
-            f32_nodes.scale_f32 = scale;
-        } else {
-            f32_nodes.scale_f32 = std::make_shared<ov::op::v0::Convert>(scale, compute_dtype);
-            f32_nodes.scale_f32->set_friendly_name("scale_f32");
         }
     }
 
@@ -682,7 +640,6 @@ static std::shared_ptr<ov::Model> create_hfa_tile_model(const ov::Shape& q_shape
                                                         const ov::element::Type& mask_dtype,
                                                         int64_t tile_size,
                                                         size_t kv_num_heads,
-                                                        const std::shared_ptr<ov::Node>& attention_scale,
                                                         bool is_final_tile = false,
                                                         bool fused_flash_attention = false,
                                                         bool enable_mask_skipping = false,
@@ -714,7 +671,6 @@ static std::shared_ptr<ov::Model> create_hfa_tile_model(const ov::Shape& q_shape
                                          mask_dtype,
                                          tile_size,
                                          kv_num_heads,
-                                         attention_scale,
                                          v_transposed);
 
     // Convert all inputs to f32.
@@ -723,11 +679,6 @@ static std::shared_ptr<ov::Model> create_hfa_tile_model(const ov::Shape& q_shape
     // For the non-fused operation all tiles require mask
     const bool use_mask = is_final_tile || !fused_flash_attention || !enable_mask_skipping;
     auto f32_nodes = convert_inputs_to_f32(inputs, mask_dtype, compute_dtype, use_mask);
-    std::shared_ptr<ov::Node> q_for_attention = f32_nodes.q_f32;
-    if (f32_nodes.scale_f32) {
-        q_for_attention = std::make_shared<ov::op::v1::Multiply>(q_for_attention, f32_nodes.scale_f32);
-        q_for_attention->set_friendly_name("q_scaled");
-    }
 
     FlashAttentionResults results;
 
@@ -761,7 +712,7 @@ static std::shared_ptr<ov::Model> create_hfa_tile_model(const ov::Shape& q_shape
     if (fused_flash_attention) {
         // Execute fused flash attention node MHA, GQA
         results = execute_fused_flash_attention(f32_nodes,
-                                                q_for_attention,
+                                                f32_nodes.q_f32,
                                                 f32_nodes.k_tile_f32,
                                                 f32_nodes.v_tile_f32,
                                                 is_final_tile,
@@ -779,7 +730,7 @@ static std::shared_ptr<ov::Model> create_hfa_tile_model(const ov::Shape& q_shape
 
         // Execute flash attention algorithm with broadcasted K/V
         results = execute_host_flash_attention(f32_nodes,
-                                               q_for_attention,  // Q: original 4D
+                                               f32_nodes.q_f32,  // Q: original 4D
                                                k_broadcast,      // K: broadcast to num_heads
                                                v_broadcast,      // V: broadcast to num_heads
                                                batch,
@@ -831,10 +782,6 @@ static std::shared_ptr<ov::Model> create_hfa_tile_model(const ov::Shape& q_shape
     if (use_mask) {
         model_params.push_back(inputs.mask_tile);
     }
-    if (inputs.scale) {
-        model_params.push_back(inputs.scale);
-    }
-
     // Create and return model
     return std::make_shared<ov::Model>(model_results, model_params, model_name);
 }
@@ -898,10 +845,6 @@ static void build_sdpa_param_mapping(HostFlashAttention& hfa,
         hfa._attention_mask_param_idx = model->get_parameter_index(add_param);
     }
 
-    if (auto scale_param = extract_param(pattern_nodes.attention_scale_node)) {
-        hfa._attention_scale_param_idx = model->get_parameter_index(scale_param);
-    }
-
     if (auto sink_param = extract_param(pattern_nodes.attention_sink_node)) {
         hfa._attention_sink_param_idx = model->get_parameter_index(sink_param);
     }
@@ -909,9 +852,6 @@ static void build_sdpa_param_mapping(HostFlashAttention& hfa,
     LOG_INFO("Built SDPA input mapping: query="
              << hfa._query_param_idx << ", present_key=" << hfa._present_key_param_idx
              << ", present_value=" << hfa._present_value_param_idx << ", mask=" << hfa._attention_mask_param_idx);
-    if (hfa._attention_scale_param_idx) {
-        LOG_INFO("  Attention scale: parameter index " << *hfa._attention_scale_param_idx);
-    }
     if (hfa._attention_sink_param_idx) {
         LOG_INFO("  Attention sink: parameter index " << *hfa._attention_sink_param_idx);
     }
@@ -966,8 +906,6 @@ static void build_tile_param_mapping(std::map<HFATileInputId, std::size_t>& mapp
             mapping[HFATileInputId::Q] = i;
         } else if (name == hfa_tile_input_id_to_string(HFATileInputId::MASK_TILE)) {
             mapping[HFATileInputId::MASK_TILE] = i;
-        } else if (name == hfa_tile_input_id_to_string(HFATileInputId::SCALE)) {
-            mapping[HFATileInputId::SCALE] = i;
         } else {
             LOG_WARN("Unknown tile model input name: " << name);
         }
@@ -1251,24 +1189,6 @@ std::optional<HostFlashAttention> HostFlashAttention::from(const std::shared_ptr
         return std::nullopt;
     }
 
-    std::shared_ptr<ov::Node> attention_scale;
-    if (pattern_nodes.attention_scale_node) {
-        const auto scale_shape = pattern_nodes.attention_scale_node->get_output_partial_shape(0);
-        if (!scale_shape.is_static() || ov::shape_size(scale_shape.to_shape()) != 1u) {
-            LOG_WARN("HFA supports only static scalar post-QK scale");
-            return std::nullopt;
-        }
-        auto scale_source = pattern_nodes.attention_scale_node;
-        while (ov::is_type<ov::op::v0::Convert>(scale_source)) {
-            scale_source = scale_source->get_input_node_shared_ptr(0);
-        }
-        if (!ov::is_type<ov::op::v0::Parameter>(scale_source) && !ov::is_type<ov::op::v0::Constant>(scale_source)) {
-            LOG_WARN("HFA attention scale must originate from a Parameter or Constant");
-            return std::nullopt;
-        }
-        attention_scale = pattern_nodes.attention_scale_node;
-    }
-
     // past_tile_size: chunk size for REGULAR tiles. final_tile_size: K/V length processed
     // by the single FINAL tile call -- always equal to query_size (HFA only supports PREFILL,
     // where the KV cache is filled in exact past_tile_size increments, so there is never a
@@ -1341,7 +1261,6 @@ std::optional<HostFlashAttention> HostFlashAttention::from(const std::shared_ptr
                                             mask_dtype,
                                             past_tile_size,
                                             kv_num_heads,
-                                            attention_scale,
                                             false,
                                             fused_flash_attention,
                                             local_enable_mask_skipping,
@@ -1360,7 +1279,6 @@ std::optional<HostFlashAttention> HostFlashAttention::from(const std::shared_ptr
                                                   mask_dtype,
                                                   past_tile_size,
                                                   kv_num_heads,
-                                                  attention_scale,
                                                   false,
                                                   fused_flash_attention,
                                                   false,
@@ -1374,7 +1292,6 @@ std::optional<HostFlashAttention> HostFlashAttention::from(const std::shared_ptr
                                                   mask_dtype,
                                                   final_tile_size,
                                                   kv_num_heads,
-                                                  attention_scale,
                                                   true,
                                                   fused_flash_attention,
                                                   local_enable_mask_skipping,
@@ -1460,7 +1377,6 @@ HostFlashAttention::HostFlashAttention(const function::HostFlashAttention& func_
     _sdpa_attention_info._sdpa_indices.present_key = func_hfa._present_key_param_idx;
     _sdpa_attention_info._sdpa_indices.present_value = func_hfa._present_value_param_idx;
     _sdpa_attention_info._sdpa_indices.attention_mask = func_hfa._attention_mask_param_idx;
-    _sdpa_attention_info._sdpa_indices.attention_scale = func_hfa._attention_scale_param_idx;
     _sdpa_attention_info._sdpa_indices.attention_sink = func_hfa._attention_sink_param_idx;
     _sdpa_attention_info._attention_sink_round_to_f16 = func_hfa._attention_sink_round_to_f16;
 
@@ -1504,11 +1420,6 @@ HostFlashAttention::HostFlashAttention(const function::HostFlashAttention& func_
     final_tile_indices.acc = get_tile_input_idx(func_hfa._final_tile_param_index_map, HFATileInputId::PAST_ACC);
     final_tile_indices.max = get_tile_input_idx(func_hfa._final_tile_param_index_map, HFATileInputId::PAST_MAX);
     final_tile_indices.d = get_tile_input_idx(func_hfa._final_tile_param_index_map, HFATileInputId::PAST_D);
-    if (func_hfa._attention_scale_param_idx) {
-        regular_tile_indices.scale = get_tile_input_idx(func_hfa._tile_param_index_map, HFATileInputId::SCALE);
-        final_tile_indices.scale = get_tile_input_idx(func_hfa._final_tile_param_index_map, HFATileInputId::SCALE);
-    }
-
     // Cache all tile output indices
     _sdpa_attention_info._tile_output_indices.acc = get_tile_output_idx(HFATileOutputId::ACC);
     _sdpa_attention_info._tile_output_indices.max = get_tile_output_idx(HFATileOutputId::MAXX);
@@ -1602,10 +1513,8 @@ bool HostFlashAttention::is_valid() const {
            in_range(final_tin.mask, final_inputs.size()) && in_range(tin.acc, tile_inputs.size()) &&
            in_range(final_tin.acc, final_inputs.size()) && in_range(tin.max, tile_inputs.size()) &&
            in_range(final_tin.max, final_inputs.size()) && in_range(tin.d, tile_inputs.size()) &&
-           in_range(final_tin.d, final_inputs.size()) && (!tin.scale || in_range(*tin.scale, tile_inputs.size())) &&
-           (!final_tin.scale || in_range(*final_tin.scale, final_inputs.size())) &&
-           in_range(tout.acc, tile_outputs.size()) && in_range(tout.max, tile_outputs.size()) &&
-           in_range(tout.d, tile_outputs.size()) && !final_outputs.empty();
+           in_range(final_tin.d, final_inputs.size()) && in_range(tout.acc, tile_outputs.size()) &&
+           in_range(tout.max, tile_outputs.size()) && in_range(tout.d, tile_outputs.size()) && !final_outputs.empty();
 }
 
 }  // namespace compiled

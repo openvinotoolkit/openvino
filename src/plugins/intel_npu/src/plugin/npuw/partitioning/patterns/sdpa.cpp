@@ -8,8 +8,8 @@
 #include <regex>
 
 #include "../../logging.hpp"
-#include "../../util.hpp"
 #include "../../npuw_transformations/detect_causal_mask.hpp"
+#include "../../util.hpp"
 #include "../online/group.hpp"     // online::Group
 #include "../online/snapshot.hpp"  // online::Snapshot
 #include "openvino/core/bound_evaluation_util.hpp"
@@ -226,43 +226,8 @@ SDPADecomposed::SDPADecomposed(const std::shared_ptr<ov::npuw::online::Snapshot>
     auto broadcast2 = opp::optional<ov::op::v3::Broadcast>({unsqueeze2, opp::any_input()}, single_user);
     auto reshape2 = opp::optional<ov::op::v1::Reshape>({broadcast2, opp::any_input()}, single_user);
 
-    auto transpose1 = opp::optional<ov::op::v1::Transpose>({reshape1, opp::any_input()}, single_user);
-    auto matmul1_pred = [](const ov::Output<ov::Node>& output) {
-        const auto matmul = ov::as_type_ptr<ov::op::v0::MatMul>(output.get_node_shared_ptr());
-        if (!matmul || matmul->get_transpose_a()) {
-            return false;
-        }
-
-        const auto key_input = matmul->input_value(1).get_node_shared_ptr();
-        const auto key_transpose = ov::as_type_ptr<ov::op::v1::Transpose>(key_input);
-        if (!key_transpose) {
-            return matmul->get_transpose_b();
-        }
-        if (matmul->get_transpose_b()) {
-            return false;
-        }
-
-        const auto order = ov::util::get_constant_from_source(key_transpose->input_value(1));
-        if (!order) {
-            return false;
-        }
-
-        const auto permutation = order->cast_vector<int64_t>();
-        if (permutation.size() < 2u) {
-            return false;
-        }
-        for (std::size_t index = 0; index + 2u < permutation.size(); ++index) {
-            if (permutation[index] != static_cast<int64_t>(index)) {
-                return false;
-            }
-        }
-        const auto rank = permutation.size();
-        return permutation[rank - 2u] == static_cast<int64_t>(rank - 1u) &&
-               permutation[rank - 1u] == static_cast<int64_t>(rank - 2u);
-    };
-    auto matmul1 = opp::wrap_type<ov::op::v0::MatMul>({opp::any_input(), transpose1});
-    auto score_scale = opp::optional<ov::op::v1::Multiply>({matmul1, opp::any_input()});
-    auto add = opp::wrap_type<ov::op::v1::Add>({score_scale, opp::any_input()});
+    auto matmul1 = opp::wrap_type<ov::op::v0::MatMul>({opp::any_input(), reshape1});
+    auto add = opp::wrap_type<ov::op::v1::Add>({matmul1, opp::any_input()});
     // Six-input SDPA appends a sink score before Softmax and removes its
     // probability before the value MatMul. Both nodes are absent for regular SDPA.
     auto sink_concat = opp::optional<ov::op::v0::Concat>({add, opp::any_input()});
@@ -286,12 +251,12 @@ SDPADecomposed::SDPADecomposed(const std::shared_ptr<ov::npuw::online::Snapshot>
         const auto sink_slice_match = node_to_output.find(sink_slice);
         const bool has_sink_concat = sink_concat_match != node_to_output.end();
         const bool has_sink_slice = sink_slice_match != node_to_output.end();
-        const auto& matched_matmul1 = node_to_output.at(matmul1);
-        const bool has_key_transpose =
-            ov::is_type<ov::op::v1::Transpose>(matched_matmul1.get_node_shared_ptr()->get_input_node_shared_ptr(1));
-        if ((has_sink_concat || has_key_transpose) && !matmul1_pred(matched_matmul1)) {
-            LOG_DEBUG("Attention-sink SDPA or explicit K Transpose requires canonical QK MatMul attributes");
-            return false;
+        if (has_sink_concat) {
+            const auto matmul = ov::as_type_ptr<ov::op::v0::MatMul>(node_to_output.at(matmul1).get_node_shared_ptr());
+            if (matmul->get_transpose_a() || !matmul->get_transpose_b()) {
+                LOG_DEBUG("Attention-sink SDPA requires canonical QK MatMul attributes");
+                return false;
+            }
         }
         if (has_sink_concat != has_sink_slice ||
             (has_sink_concat &&
@@ -338,14 +303,12 @@ SDPADecomposed::SDPADecomposed(const std::shared_ptr<ov::npuw::online::Snapshot>
         isolate_matched(unsqueeze1);
         isolate_matched(broadcast1);
         isolate_matched(reshape1);
-        isolate_matched(transpose1);
 
         isolate_matched(unsqueeze2);
         isolate_matched(broadcast2);
         isolate_matched(reshape2);
 
         isolate_matched(matmul1);
-        isolate_matched(score_scale);
         isolate_matched(add);
         isolate_matched(sink_concat);
         isolate_matched(softmax);

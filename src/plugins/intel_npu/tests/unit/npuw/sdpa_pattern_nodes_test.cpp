@@ -15,11 +15,13 @@
 #include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/matmul.hpp"
+#include "openvino/op/multiply.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/result.hpp"
 #include "openvino/op/slice.hpp"
 #include "openvino/op/softmax.hpp"
+#include "openvino/op/transpose.hpp"
 #include "openvino/openvino.hpp"
 #include "util.hpp"
 
@@ -212,6 +214,29 @@ std::shared_ptr<ov::Model> build_sdpa_model_with_attention_sink(int64_t slice_be
     make_result(matmul2, "attn_out.0");
 
     return std::make_shared<Model>(results, params, "sdpa_attention_sink_model");
+}
+
+TEST(SdpaPatternNodesTest, RejectsPostQKScale) {
+    auto model = build_sdpa_model_with_attention_sink();
+    const auto pattern = ov::npuw::util::find_sdpa_pattern_nodes(model);
+    ASSERT_TRUE(pattern.is_valid());
+    auto scale = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{}, {0.5f});
+    auto scaled_scores = std::make_shared<ov::op::v1::Multiply>(pattern.matmul1_node, scale);
+    pattern.add_node->input(0).replace_source_output(scaled_scores);
+    model->validate_nodes_and_infer_types();
+    EXPECT_FALSE(ov::npuw::util::find_sdpa_pattern_nodes(model).is_valid());
+}
+
+TEST(SdpaPatternNodesTest, RejectsExplicitKeyTranspose) {
+    auto model = build_sdpa_model_with_attention_sink();
+    const auto pattern = ov::npuw::util::find_sdpa_pattern_nodes(model);
+    ASSERT_TRUE(pattern.is_valid());
+    auto order = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{4}, {0, 1, 3, 2});
+    auto key = std::make_shared<ov::op::v1::Transpose>(pattern.matmul1_node->input_value(1), order);
+    auto matmul = std::make_shared<ov::op::v0::MatMul>(pattern.matmul1_node->input_value(0), key, false, false);
+    pattern.add_node->input(0).replace_source_output(matmul);
+    model->validate_nodes_and_infer_types();
+    EXPECT_FALSE(ov::npuw::util::find_sdpa_pattern_nodes(model).is_valid());
 }
 
 void expect_nodes_equal(const ov::npuw::util::SDPAPatternNodes& actual, const ExpectedNodes& expected) {

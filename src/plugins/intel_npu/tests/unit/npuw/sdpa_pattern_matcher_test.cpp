@@ -389,16 +389,14 @@ TEST(SDPAPatternMatcherTest, SDPADecomposedMatchesAttentionSinkModel) {
                                              /*head_dim=*/16,
                                              /*query_len=*/8,
                                              /*past_len=*/8,
-                                             /*with_attention_sink=*/true,
-                                             /*transpose_key=*/true,
-                                             /*scale_scores=*/true);
+                                             /*with_attention_sink=*/true);
     auto cfg = make_cfg({{"NPUW_ONLINE_PIPELINE", "REP"}, {"NPUW_ONLINE_ISOLATE", "P:SDPADecomposed/attn"}});
     auto ens = ov::npuw::online::buildPartitioning(model, cfg);
 
     EXPECT_GE(count_groups_with_tag(ens, "attn"), 1u) << "SDPADecomposed should match the attention-sink subgraph";
 }
 
-TEST(SDPAPatternMatcherTest, SDPADecomposedMatchesCoreAttentionSinkDecomposition) {
+TEST(SDPAPatternMatcherTest, SDPADecomposedRejectsCoreAttentionSinkDecomposition) {
     auto model = build_decomposed_sdpa_model(1, true, 4, 2, 16, 8, 8, true);
     std::shared_ptr<ov::op::v0::MatMul> query_key;
     std::shared_ptr<ov::op::v0::MatMul> probabilities_value;
@@ -440,7 +438,21 @@ TEST(SDPAPatternMatcherTest, SDPADecomposedMatchesCoreAttentionSinkDecomposition
 
     auto cfg = make_cfg({{"NPUW_ONLINE_PIPELINE", "REP"}, {"NPUW_ONLINE_ISOLATE", "P:SDPADecomposed/attn"}});
     auto ensemble = ov::npuw::online::buildPartitioning(model, cfg);
-    EXPECT_GE(count_groups_with_tag(ensemble, "attn"), 1u);
+    EXPECT_EQ(count_groups_with_tag(ensemble, "attn"), 0u);
+}
+
+TEST(SDPAPatternMatcherTest, SDPADecomposedRejectsPostQKScale) {
+    auto model = build_decomposed_sdpa_model(1, true, 4, 2, 16, 8, 8, true, false, true);
+    auto cfg = make_cfg({{"NPUW_ONLINE_PIPELINE", "REP"}, {"NPUW_ONLINE_ISOLATE", "P:SDPADecomposed/attn"}});
+    auto ensemble = ov::npuw::online::buildPartitioning(model, cfg);
+    EXPECT_EQ(count_groups_with_tag(ensemble, "attn"), 0u);
+}
+
+TEST(SDPAPatternMatcherTest, SDPADecomposedRejectsExplicitKeyTranspose) {
+    auto model = build_decomposed_sdpa_model(1, true, 4, 2, 16, 8, 8, true, true, false);
+    auto cfg = make_cfg({{"NPUW_ONLINE_PIPELINE", "REP"}, {"NPUW_ONLINE_ISOLATE", "P:SDPADecomposed/attn"}});
+    auto ensemble = ov::npuw::online::buildPartitioning(model, cfg);
+    EXPECT_EQ(count_groups_with_tag(ensemble, "attn"), 0u);
 }
 
 TEST(SDPAPatternMatcherTest, SDPADecomposedRejectsSharedKeyExpansion) {

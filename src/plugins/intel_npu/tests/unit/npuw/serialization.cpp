@@ -63,7 +63,7 @@ TEST(SerializationTest, RejectsPreviousNpuwVersion) {
     read(current_header, minor);
     read(current_header, patch);
 
-    for (const auto* old_version : {"0.37", "0.38"}) {
+    for (const auto* old_version : {"0.37", "0.38", "0.39"}) {
         std::stringstream old_header;
         write(old_header, serialization_indicator);
         write(old_header, model_indicator);
@@ -659,7 +659,6 @@ void expect_host_flash_attention_equal(const ov::npuw::compiled::HostFlashAttent
     EXPECT_EQ(lhs._sdpa_indices.present_key, rhs._sdpa_indices.present_key);
     EXPECT_EQ(lhs._sdpa_indices.present_value, rhs._sdpa_indices.present_value);
     EXPECT_EQ(lhs._sdpa_indices.attention_mask, rhs._sdpa_indices.attention_mask);
-    EXPECT_EQ(lhs._sdpa_indices.attention_scale, rhs._sdpa_indices.attention_scale);
     EXPECT_EQ(lhs._sdpa_indices.attention_sink, rhs._sdpa_indices.attention_sink);
     EXPECT_EQ(lhs._tile_input_indices.q, rhs._tile_input_indices.q);
     EXPECT_EQ(lhs._tile_input_indices.k, rhs._tile_input_indices.k);
@@ -668,7 +667,6 @@ void expect_host_flash_attention_equal(const ov::npuw::compiled::HostFlashAttent
     EXPECT_EQ(lhs._tile_input_indices.acc, rhs._tile_input_indices.acc);
     EXPECT_EQ(lhs._tile_input_indices.max, rhs._tile_input_indices.max);
     EXPECT_EQ(lhs._tile_input_indices.d, rhs._tile_input_indices.d);
-    EXPECT_EQ(lhs._tile_input_indices.scale, rhs._tile_input_indices.scale);
     EXPECT_EQ(lhs._final_tile_input_indices.q, rhs._final_tile_input_indices.q);
     EXPECT_EQ(lhs._final_tile_input_indices.k, rhs._final_tile_input_indices.k);
     EXPECT_EQ(lhs._final_tile_input_indices.v, rhs._final_tile_input_indices.v);
@@ -676,7 +674,6 @@ void expect_host_flash_attention_equal(const ov::npuw::compiled::HostFlashAttent
     EXPECT_EQ(lhs._final_tile_input_indices.acc, rhs._final_tile_input_indices.acc);
     EXPECT_EQ(lhs._final_tile_input_indices.max, rhs._final_tile_input_indices.max);
     EXPECT_EQ(lhs._final_tile_input_indices.d, rhs._final_tile_input_indices.d);
-    EXPECT_EQ(lhs._final_tile_input_indices.scale, rhs._final_tile_input_indices.scale);
     EXPECT_EQ(lhs._tile_output_indices.acc, rhs._tile_output_indices.acc);
     EXPECT_EQ(lhs._tile_output_indices.max, rhs._tile_output_indices.max);
     EXPECT_EQ(lhs._tile_output_indices.d, rhs._tile_output_indices.d);
@@ -1247,12 +1244,9 @@ TEST(SerializationTest, OVTypes_HostFlashAttention) {
     var._sdpa_attention_info._k_seq_dim = 1;
     var._sdpa_attention_info._v_seq_dim = 2;
     var._sdpa_attention_info._sdpa_indices = {3, {4}, {5}, 6, 7, 8};
-    var._sdpa_attention_info._sdpa_indices.attention_scale = 9;
     var._sdpa_attention_info._sdpa_indices.attention_sink = 9;
     var._sdpa_attention_info._tile_input_indices = {9, 10, 11, 12, 13, 14, 15};
-    var._sdpa_attention_info._tile_input_indices.scale = 16;
     var._sdpa_attention_info._final_tile_input_indices = {17, 18, 19, 20, 21, 22, 23};
-    var._sdpa_attention_info._final_tile_input_indices.scale = 24;
     var._sdpa_attention_info._tile_output_indices = {16, 17, 18};
     var._past_tile_size = 64;
     var._final_tile_size = 8;
@@ -1535,25 +1529,11 @@ TEST(SerializationTest, HostFlashAttention_IndependentFinalTileIndicesValidated)
     EXPECT_TRUE(hfa.is_valid());
 }
 
-TEST(SerializationTest, HostFlashAttention_ScaleIndicesValidatedIndependently) {
-    auto hfa = make_deserialized_hfa(/*k_seq_dim=*/1, /*v_seq_dim=*/2);
-    hfa._sdpa_attention_info._tile_input_indices.scale = 2;
-    hfa._sdpa_attention_info._final_tile_input_indices.scale = 3;
-    EXPECT_TRUE(hfa.is_valid());
-
-    hfa._sdpa_attention_info._tile_input_indices.scale = 3;
-    EXPECT_FALSE(hfa.is_valid());
-
-    hfa._sdpa_attention_info._tile_input_indices.scale = 2;
-    hfa._sdpa_attention_info._final_tile_input_indices.scale = 4;
-    EXPECT_FALSE(hfa.is_valid());
-}
-
 TEST(SerializationTest, HostFlashAttention_MaskCacheUsesIndependentFinalTileIndex) {
     auto hfa = make_deserialized_hfa(/*k_seq_dim=*/1, /*v_seq_dim=*/2);
     auto plugin = std::make_shared<HFAFakePlugin>();
-    auto regular_model = make_hfa_stub_model(7, 3);
-    auto final_model = make_hfa_stub_model(8, 3);
+    auto regular_model = make_hfa_stub_model(6, 3);
+    auto final_model = make_hfa_stub_model(7, 3);
     final_model->get_parameters()[6]->set_partial_shape(ov::Shape{1, 1, 8, 8});
     final_model->validate_nodes_and_infer_types();
     hfa._compiled_tile_model =
@@ -1561,9 +1541,7 @@ TEST(SerializationTest, HostFlashAttention_MaskCacheUsesIndependentFinalTileInde
     hfa._compiled_final_tile_model =
         ov::SoPtr<ov::ICompiledModel>(std::make_shared<HFAFakeCompiledModel>(final_model, plugin));
     hfa._sdpa_attention_info._tile_input_indices = {5, 3, 4, 0, 0, 1, 2};
-    hfa._sdpa_attention_info._tile_input_indices.scale = 6;
     hfa._sdpa_attention_info._final_tile_input_indices = {5, 3, 4, 6, 0, 1, 2};
-    hfa._sdpa_attention_info._final_tile_input_indices.scale = 7;
     ASSERT_TRUE(hfa.is_valid());
 
     ov::npuw::runtime::host_flash_attention::HFARuntimeContext runtime_context;
@@ -2398,7 +2376,6 @@ TEST(SerializationTest, HfaClosureUsesFunctionInputIndices) {
     indices.past_key_blocks = {1};
     indices.past_value_blocks = {2};
     indices.attention_sink = 6;
-    indices.attention_scale = 7;
     ov::npuw::attn::put_compiled_hfa(body.pipeline.context, hfa);
 
     std::stringstream serialized;
@@ -2408,10 +2385,9 @@ TEST(SerializationTest, HfaClosureUsesFunctionInputIndices) {
     ov::npuw::CompiledModelDescTestAccessor::SubmodelVec submodels;
     submodels.push_back(std::move(body));
     EXPECT_NO_THROW(ov::npuw::CompiledModelDescTestAccessor::validate_submodels(submodels));
+    indices.attention_sink = 7;
+    EXPECT_NO_THROW(ov::npuw::CompiledModelDescTestAccessor::validate_submodels(submodels));
     indices.attention_sink = 8;
-    EXPECT_THROW(ov::npuw::CompiledModelDescTestAccessor::validate_submodels(submodels), ov::Exception);
-    indices.attention_sink = 6;
-    indices.attention_scale = 8;
     EXPECT_THROW(ov::npuw::CompiledModelDescTestAccessor::validate_submodels(submodels), ov::Exception);
 }
 
