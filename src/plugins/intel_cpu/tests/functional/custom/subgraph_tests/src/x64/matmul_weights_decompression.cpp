@@ -37,6 +37,18 @@ std::vector<ov::AnyMap> get_additional_config_fp8_wd() {
     return additional_config;
 }
 
+// Native f8 x f8 matmul (AMX-FP8): any of f32 / bf16 / f16 activations are dynamically quantized to fp8.
+std::vector<ov::AnyMap> get_additional_config_fp8_native() {
+    std::vector<ov::AnyMap> additional_config = {};
+    if (ov::intel_cpu::hasFp8NativeMatmulSupport()) {
+        for (const auto& precision : {ov::element::f32, ov::element::bf16, ov::element::f16}) {
+            additional_config.push_back(
+                {{ov::hint::dynamic_quantization_group_size(32), ov::hint::inference_precision(precision)}});
+        }
+    }
+    return additional_config;
+}
+
 std::vector<ov::AnyMap> filter_additional_config_amx() {
     std::vector<ov::AnyMap> additional_config = {};
     if (ov::with_cpu_x86_avx512_core_amx())
@@ -98,6 +110,16 @@ const std::vector<MatMulDecompressionShapeParams> input_shapes_fp8_rank4 = {
     {{{}, {{1, 8, 16, 256}}}, {256, 64}},
     {{{-1, -1, -1, 256}, {{1, 8, 16, 256}, {1, 2, 4, 256}}}, {256, 64}},
 };
+
+// Native fp8 matmul: the fp8 weights decompression shapes plus 3D activations with batch > 1 (the src scales
+// have a batch dim) and an LLM-sized decode shape.
+const std::vector<MatMulDecompressionShapeParams> input_shapes_fp8_native = [] {
+    auto shapes = input_shapes_fp8_wd;
+    shapes.push_back({{{}, {{3, 5, 256}}}, {256, 64}});
+    shapes.push_back({{{-1, -1, -1}, {{2, 7, 96}, {4, 1, 96}, {1, 33, 96}}}, {96, 48}});
+    shapes.push_back({{{}, {{1, 1, 3072}}}, {3072, 512}});
+    return shapes;
+}();
 
 const std::vector<MatMulDecompressionShapeParams> input_shapes_amx = {
     {{{-1, -1, -1}, {{10, 40, 480}, {11, 40, 480}}}, {1, 480, 256}},
@@ -195,6 +217,54 @@ INSTANTIATE_TEST_SUITE_P(smoke_MatMulCompressedWeights_fp8_wd,
                                             ::testing::ValuesIn(get_additional_config_fp8_wd()),
                                             ::testing::ValuesIn(fusing_params),
                                             ::testing::Values(true)),
+                         MatmulWeightsDecompression::getTestCaseName);
+
+// Native f8 x f8 matmul on AMX-FP8: fp8 weights stay compressed for f32 / bf16 / f16 activations. With f32
+// activations no other executor keeps fp8 weights compressed, so it checks that the native path is taken.
+INSTANTIATE_TEST_SUITE_P(smoke_MatMulCompressedWeights_fp8_native,
+                         MatmulWeightsDecompression,
+                         ::testing::Combine(::testing::ValuesIn(input_shapes_fp8_native),
+                                            ::testing::ValuesIn(weights_precisions_fp8),
+                                            ::testing::ValuesIn(decompression_precisions),
+                                            ::testing::Values(ov::element::dynamic),
+                                            ::testing::Values(true),
+                                            ::testing::Values(DecompressionType::full),
+                                            ::testing::Values(DecompressionType::empty),
+                                            ::testing::Values(false),
+                                            ::testing::ValuesIn(get_additional_config_fp8_native()),
+                                            ::testing::ValuesIn(fusing_params),
+                                            ::testing::Values(true)),
+                         MatmulWeightsDecompression::getTestCaseName);
+
+// Grouped (per-IC-group) fp8 scales are not supported by the native path either: the weights are folded.
+INSTANTIATE_TEST_SUITE_P(smoke_MatMulCompressedWeights_fp8_native_grouped_not_supported,
+                         MatmulWeightsDecompression,
+                         ::testing::Combine(::testing::ValuesIn(input_shapes_fp8_grouped),
+                                            ::testing::ValuesIn(weights_precisions_fp8),
+                                            ::testing::ValuesIn(decompression_precisions),
+                                            ::testing::Values(ov::element::dynamic),
+                                            ::testing::Values(true),
+                                            ::testing::Values(DecompressionType::full),
+                                            ::testing::Values(DecompressionType::empty),
+                                            ::testing::Values(false),
+                                            ::testing::ValuesIn(get_additional_config_fp8_native()),
+                                            ::testing::ValuesIn(fusing_params),
+                                            ::testing::Values(false)),
+                         MatmulWeightsDecompression::getTestCaseName);
+
+INSTANTIATE_TEST_SUITE_P(smoke_MatMulCompressedWeights_fp8_native_rank4_not_supported,
+                         MatmulWeightsDecompression,
+                         ::testing::Combine(::testing::ValuesIn(input_shapes_fp8_rank4),
+                                            ::testing::ValuesIn(weights_precisions_fp8),
+                                            ::testing::ValuesIn(decompression_precisions),
+                                            ::testing::Values(ov::element::dynamic),
+                                            ::testing::Values(true),
+                                            ::testing::Values(DecompressionType::full),
+                                            ::testing::Values(DecompressionType::empty),
+                                            ::testing::Values(false),
+                                            ::testing::ValuesIn(get_additional_config_fp8_native()),
+                                            ::testing::ValuesIn(fusing_params),
+                                            ::testing::Values(false)),
                          MatmulWeightsDecompression::getTestCaseName);
 
 // ACCURACY mode without an inference_precision hint must fold fp8 weights on every platform.

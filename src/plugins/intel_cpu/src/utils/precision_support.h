@@ -20,5 +20,7 @@ ov::element::Type defaultFloatPrecision();
  *        correctly resolves to false, same as f32.
  */
 bool hasFp8WeightsDecompressionSupport(ov::element::Type activationPrecision);
+// Native f8 x f8 matmul (AMX-FP8).
+bool hasFp8NativeMatmulSupport();
 
 }  // namespace ov::intel_cpu
