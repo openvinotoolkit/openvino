@@ -1091,8 +1091,9 @@ ov::Any Plugin::get_metric(const std::string& name, const ov::AnyMap& options) c
         ov::mp::internal::DeviceMemory memory;
         memory.total = device_info.max_global_mem_size;
         memory.used = in_use("usm_device") + in_use("cl_mem");
-        if (device_info.dev_type == cldnn::device_type::integrated_gpu)
+        if (device_info.dev_type == cldnn::device_type::integrated_gpu) {
             memory.used += in_use("usm_host");
+        }
         memory.max_allocation = device_info.max_alloc_mem_size;
         return decltype(ov::mp::internal::device_memory)::value_type{memory};
     }

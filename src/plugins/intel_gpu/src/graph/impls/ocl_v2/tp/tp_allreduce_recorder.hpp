@@ -4,13 +4,12 @@
 
 #pragma once
 
-#include "tp_recording.hpp"
-
 #include <cstddef>
 #include <cstdint>
 #include <vector>
 
 #include "openvino/core/type/element_type.hpp"
+#include "tp_recording.hpp"
 
 namespace ov::intel_gpu::ocl {
 
@@ -65,9 +64,8 @@ private:
         std::vector<uint64_t> staging_ids;
 
         bool operator==(const Signature& o) const {
-            return valid == o.valid && in == o.in && out == o.out && in_id == o.in_id && out_id == o.out_id &&
-                   kernel == o.kernel && n == o.n && chunk_elems == o.chunk_elems && halving == o.halving &&
-                   dtype == o.dtype && staging[0] == o.staging[0] && staging[1] == o.staging[1] &&
+            return valid == o.valid && in == o.in && out == o.out && in_id == o.in_id && out_id == o.out_id && kernel == o.kernel && n == o.n &&
+                   chunk_elems == o.chunk_elems && halving == o.halving && dtype == o.dtype && staging[0] == o.staging[0] && staging[1] == o.staging[1] &&
                    staging_ids == o.staging_ids;
         }
     };
@@ -110,7 +108,7 @@ private:
     Signature m_sig[2];
     cldnn::ze::mp::GroupState::AllreduceCall m_call;
     uint32_t m_world_size{0};
-    uint64_t m_calls{0};  ///< calls of this collective so far: one per inference
+    uint64_t m_calls{0};                 ///< calls of this collective so far: one per inference
     std::size_t m_max_chunk_elems[2]{};  // by element size: 2, 4 bytes
 };
 

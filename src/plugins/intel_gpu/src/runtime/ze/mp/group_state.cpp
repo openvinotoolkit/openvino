@@ -121,14 +121,14 @@ CollectiveStats::CollectiveStats(uint32_t world_size) {
 
 void CollectiveStats::start_window() {
     // ahead_now is a live gauge, last_exit / dev_last_* carry over to the next collective.
-    for (auto* c : {&ph1_ns,           &ph2_ns,           &late_ns,          &last_count,     &seg_ns,
-                    &seg_max_ns,       &seg_count,        &p2_gate_ns,       &p2_rec_ns,      &p2_wait_ns,
-                    &p2_reset_ns,      &p2_append_ns,     &p2_rec_count,     &p2_wait_count,  &p2_block_count,
-                    &p2_dev_ns,        &p2_dev_max_ns,    &p2_dev_count,     &p2_dev_max_cid, &dev_gap_ns,
-                    &dev_gap_count,    &dev_bytes,        &n_pair,           &n_ring,         &n_halving,
-                    &gather_barrier_ns, &gather_append_ns, &gather_calls,    &gather_spliced, &gather_records,
-                    &gather_dev_ns,    &gather_dev_max_ns, &gather_dev_count, &gather_bytes,  &ahead_sum,
-                    &ahead_max,        &ahead_count,      &p2_dev_hist,      &ar_calls}) {
+    for (auto* c : {&ph1_ns,            &ph2_ns,            &late_ns,          &last_count,     &seg_ns,
+                    &seg_max_ns,        &seg_count,         &p2_gate_ns,       &p2_rec_ns,      &p2_wait_ns,
+                    &p2_reset_ns,       &p2_append_ns,      &p2_rec_count,     &p2_wait_count,  &p2_block_count,
+                    &p2_dev_ns,         &p2_dev_max_ns,     &p2_dev_count,     &p2_dev_max_cid, &dev_gap_ns,
+                    &dev_gap_count,     &dev_bytes,         &n_pair,           &n_ring,         &n_halving,
+                    &gather_barrier_ns, &gather_append_ns,  &gather_calls,     &gather_spliced, &gather_records,
+                    &gather_dev_ns,     &gather_dev_max_ns, &gather_dev_count, &gather_bytes,   &ahead_sum,
+                    &ahead_max,         &ahead_count,       &p2_dev_hist,      &ar_calls}) {
         for (auto& counter : *c)
             counter.v.store(0, std::memory_order_relaxed);
     }
