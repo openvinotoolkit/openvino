@@ -15,7 +15,6 @@
 #include <intel_gpu/runtime/engine.hpp>
 #include <intel_gpu/runtime/layout.hpp>
 #include <intel_gpu/runtime/memory.hpp>
-#include <intel_gpu/runtime/les_context.hpp>
 #include <iostream>
 #include <cstring>
 #include <numeric>
@@ -1037,20 +1036,15 @@ TEST_P(moe_3gemm_compressed_gpu_random, moe_accuracy_test_random) {
     if (param.enable_les) {
         net_config.set_property({ov::intel_gpu::moe_lookahead_prefetch(true),
                                  ov::enable_profiling(param.profiling),
-                                 ov::intel_gpu::les_queue_capacity(2),
                                  ov::intel_gpu::offload_ratio(param.proxy_router ? 50 : 0),
                                  ov::num_streams(1)});
     }
-    std::unique_ptr<scoped_moe_env> prediction_env;
     std::unique_ptr<scoped_moe_env> prediction_compare_env;
     std::unique_ptr<scoped_moe_env> prediction_perf_env;
-    std::unique_ptr<scoped_moe_env> prediction_prefetch_env;
     if (param.proxy_router) {
         net_config.set_property(ov::weights_path(offload_weights_path.string()));
-        prediction_env = std::make_unique<scoped_moe_env>("OV_GPU_LES_PREDICT", "1");
         prediction_compare_env = std::make_unique<scoped_moe_env>("OV_GPU_LES_PREDICT_COMPARE", "1");
         prediction_perf_env = std::make_unique<scoped_moe_env>("MOE_OTD_PERF_LOG", "1");
-        prediction_prefetch_env = std::make_unique<scoped_moe_env>("OV_GPU_LES_PREFETCH", param.proxy_prefetch ? "1" : "0");
     }
     cldnn::topology baseline_topology;
     if (param.proxy_router) {

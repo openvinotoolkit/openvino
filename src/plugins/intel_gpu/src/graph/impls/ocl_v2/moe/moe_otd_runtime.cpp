@@ -108,7 +108,6 @@ void OtdPerfCounters::dump() const {
                    << ", batched_fallbacks=" << batched_fallbacks.load(std::memory_order_relaxed)
                    << ", grouped_fallbacks=" << grouped_fallbacks.load(std::memory_order_relaxed)
                    << ", created_onednn_kernels=" << created_onednn_kernels.load(std::memory_order_relaxed)
-                   << ", les_worker_tasks=" << les_worker_tasks.load(std::memory_order_relaxed)
                    << ", les_upload_chunks=" << les_upload_chunks.load(std::memory_order_relaxed)
                    << ", les_upload_bytes=" << les_upload_bytes.load(std::memory_order_relaxed)
                    << ", les_upload_read_ms=" << les_upload_read_ns.load(std::memory_order_relaxed) / 1000000
@@ -122,16 +121,7 @@ void OtdPerfCounters::dump() const {
                    << ", les_proxy_fc_ns=" << les_proxy_fc_ns.load(std::memory_order_relaxed)
                    << ", les_proxy_topk_ns=" << les_proxy_topk_ns.load(std::memory_order_relaxed)
                    << ", les_proxy_submit_ns=" << les_proxy_submit_ns.load(std::memory_order_relaxed)
-                   << ", les_prefetch_experts=" << les_prefetch_experts.load(std::memory_order_relaxed)
-                   << ", les_prefetch_failures=" << les_prefetch_failures.load(std::memory_order_relaxed)
-                   << ", les_prefetch_useful_bytes=" << les_prefetch_useful_bytes.load(std::memory_order_relaxed)
-                   << ", les_prefetch_useless_bytes=" << les_prefetch_useless_bytes.load(std::memory_order_relaxed)
-                   << ", les_prefetch_late_bytes=" << les_prefetch_late_bytes.load(std::memory_order_relaxed)
-                   << ", les_prefetch_extra_misses=" << les_prefetch_extra_misses.load(std::memory_order_relaxed)
-                   << ", les_prefetch_deduplicated=" << les_prefetch_deduplicated.load(std::memory_order_relaxed)
-                   << ", les_prefetch_promoted=" << les_prefetch_promoted.load(std::memory_order_relaxed)
-                   << ", les_prefetch_skipped=" << les_prefetch_skipped.load(std::memory_order_relaxed)
-                   << ", les_early_predictions=" << les_early_predictions.load(std::memory_order_relaxed) << std::endl;
+                   << std::endl;
 }
 
 OtdPerfCounters* get_perf_counters() {

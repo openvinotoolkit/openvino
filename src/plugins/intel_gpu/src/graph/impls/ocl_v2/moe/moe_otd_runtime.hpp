@@ -23,20 +23,6 @@ namespace ov::intel_gpu::ocl::moe_otd {
 
 cldnn::stream::ptr create_copy_stream(cldnn::engine& engine, const cldnn::ExecutionConfig& config);
 
-struct LesSpeculationPolicy {
-    static constexpr size_t lookahead_layers = 1;
-    static constexpr size_t predict_k = 4;
-    static constexpr size_t max_experts = 4;
-    static constexpr size_t max_bytes = 16 * 1024 * 1024;
-
-    static size_t expert_budget(size_t capacity, size_t expert_bytes) {
-        if (capacity <= 1 || expert_bytes == 0) {
-            return 0;
-        }
-        return std::min({max_experts, std::max<size_t>(1, capacity / 4), max_bytes / expert_bytes});
-    }
-};
-
 // Lightweight perf counters for OTD profiling.
 // Enabled by setting MOE_OTD_PERF_LOG=1 environment variable.
 // Counters are printed to stderr on process exit.
@@ -49,7 +35,6 @@ struct OtdPerfCounters {
     std::atomic<uint64_t> batched_fallbacks{0};
     std::atomic<uint64_t> grouped_fallbacks{0};
     std::atomic<uint64_t> created_onednn_kernels{0};
-    std::atomic<uint64_t> les_worker_tasks{0};
     std::atomic<uint64_t> les_upload_chunks{0};
     std::atomic<uint64_t> les_upload_bytes{0};
     std::atomic<uint64_t> les_upload_read_ns{0};
@@ -63,17 +48,6 @@ struct OtdPerfCounters {
     std::atomic<uint64_t> les_proxy_fc_ns{0};
     std::atomic<uint64_t> les_proxy_topk_ns{0};
     std::atomic<uint64_t> les_proxy_submit_ns{0};
-    std::atomic<uint64_t> les_prefetch_experts{0};
-    std::atomic<uint64_t> les_prefetch_failures{0};
-    std::atomic<uint64_t> les_prefetch_useful_bytes{0};
-    std::atomic<uint64_t> les_prefetch_useless_bytes{0};
-    std::atomic<uint64_t> les_prefetch_late_bytes{0};
-    std::atomic<uint64_t> les_prefetch_extra_misses{0};
-    std::atomic<uint64_t> les_prefetch_deduplicated{0};
-    std::atomic<uint64_t> les_prefetch_promoted{0};
-    std::atomic<uint64_t> les_prefetch_skipped{0};
-    std::atomic<uint64_t> les_early_predictions{0};
-
     void dump() const;
 };
 

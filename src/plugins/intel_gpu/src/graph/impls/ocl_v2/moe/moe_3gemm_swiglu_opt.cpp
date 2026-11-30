@@ -12,7 +12,6 @@
 #ifdef OV_GPU_WITH_OCL_RT
 #include "residency/moe_lookahead_registry.hpp"
 #endif
-#include "intel_gpu/runtime/les_context.hpp"
 // clang-format on
 
 using ov::intel_gpu::ocl::moe::get_slot_layout;

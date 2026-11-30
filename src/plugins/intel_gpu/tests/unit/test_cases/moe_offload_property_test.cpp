@@ -14,7 +14,6 @@
 #include "intel_gpu/primitives/moe_router_fused.hpp"
 #include "intel_gpu/primitives/moe_3gemm_fused_compressed.hpp"
 #include "intel_gpu/graph/program.hpp"
-#include "intel_gpu/runtime/les_context.hpp"
 #include "program_node.h"
 #ifdef OV_GPU_WITH_OCL_RT
 #include "runtime/ocl/ocl_engine.hpp"
@@ -91,36 +90,6 @@ TEST(moe_les_config, lookahead_property_accepts_user_configuration) {
 TEST(moe_les_config, disabled_by_default) {
     cldnn::ExecutionConfig config;
     EXPECT_FALSE(config.get_moe_lookahead_prefetch());
-    EXPECT_EQ(config.get_les_queue_capacity(), 32U);
-}
-
-TEST(moe_les_config, roundtrip_and_clone) {
-    cldnn::ExecutionConfig config;
-    config.set_property({ov::intel_gpu::moe_lookahead_prefetch(true), ov::intel_gpu::les_queue_capacity(7)});
-    auto cloned = config.clone();
-    EXPECT_TRUE(cloned.get_moe_lookahead_prefetch());
-    EXPECT_EQ(cloned.get_les_queue_capacity(), 7U);
-    config.set_property(ov::intel_gpu::moe_lookahead_prefetch(false));
-    EXPECT_FALSE(config.get_moe_lookahead_prefetch());
-    EXPECT_TRUE(cloned.get_moe_lookahead_prefetch());
-}
-
-TEST(moe_les_config, rejects_zero_capacity) {
-    cldnn::ExecutionConfig config;
-    EXPECT_ANY_THROW(config.set_property(ov::intel_gpu::les_queue_capacity(0)));
-}
-
-TEST(moe_les_config, rejects_excessive_capacity) {
-    cldnn::ExecutionConfig config;
-    EXPECT_ANY_THROW(config.set_property(ov::intel_gpu::les_queue_capacity(1025)));
-}
-
-TEST(moe_les_config, accepts_capacity_boundaries) {
-    cldnn::ExecutionConfig config;
-    config.set_property(ov::intel_gpu::les_queue_capacity(1));
-    EXPECT_EQ(config.get_les_queue_capacity(), 1U);
-    config.set_property(ov::intel_gpu::les_queue_capacity(1024));
-    EXPECT_EQ(config.get_les_queue_capacity(), 1024U);
 }
 
 TEST(moe_les_network, non_moe_graph_preserves_output) {
@@ -431,47 +400,5 @@ TEST_F(moe_les_chain, disabled_and_non_moe_programs_have_no_descriptors) {
     add(*plain, "dense", {"hidden"});
     EXPECT_TRUE(plain->get_les_moe_links().empty());
 }
-
-#ifdef OV_GPU_WITH_OCL_RT
-TEST(moe_les_network, transfer_lane_is_retained_until_active_upload_finishes) {
-    auto& engine = get_test_engine();
-    if (engine.type() != cldnn::engine_types::ocl) {
-        GTEST_SKIP() << "LES uploads require the OpenCL runtime";
-    }
-    auto config = get_test_default_config(engine);
-    config.set_property(ov::intel_gpu::queue_type(cldnn::QueueTypes::in_order));
-    auto transfer = engine.create_stream(config);
-    std::weak_ptr<cldnn::stream> lifetime = transfer;
-    auto context = std::make_unique<cldnn::les_context>(2, std::move(transfer));
-    auto memory = engine.allocate_memory(cldnn::layout{cldnn::data_types::f32, cldnn::format::bfyx, {1, 1, 1, 2}});
-    cl::UserEvent gate(dynamic_cast<cldnn::ocl::ocl_engine&>(engine).get_cl_context());
-    std::promise<void> submitted;
-    auto ready = submitted.get_future();
-    auto ticket = context->submit(context->begin_epoch(), [&, lane = context->get_transfer_stream(), memory] {
-        std::vector<float> source{2.0f, 3.0f};
-        dynamic_cast<cldnn::ocl::ocl_stream&>(*lane).enqueue_external_barrier({std::make_shared<cldnn::ocl::ocl_event>(gate)});
-        auto uploaded = memory->copy_from(*lane, source.data(), false);
-        lane->flush();
-        submitted.set_value();
-        uploaded->wait();
-    });
-    auto status = ready.wait_for(std::chrono::seconds(5));
-    if (status != std::future_status::ready) {
-        gate.setStatus(CL_COMPLETE);
-        ASSERT_EQ(status, std::future_status::ready);
-    }
-    auto destroyed = std::async(std::launch::async, [owned = std::move(context)]() mutable { owned.reset(); });
-    auto blocked = destroyed.wait_for(std::chrono::milliseconds(20));
-    gate.setStatus(CL_COMPLETE);
-    EXPECT_EQ(blocked, std::future_status::timeout);
-    ASSERT_EQ(destroyed.wait_for(std::chrono::seconds(5)), std::future_status::ready);
-    destroyed.get();
-    EXPECT_THROW(ticket.completion.get(), cldnn::les_task_cancelled);
-    EXPECT_TRUE(lifetime.expired());
-    cldnn::mem_lock<float, cldnn::mem_lock_type::read> values(memory, tests::get_test_stream());
-    EXPECT_FLOAT_EQ(values[0], 2.0f);
-    EXPECT_FLOAT_EQ(values[1], 3.0f);
-}
-#endif
 
 }  // namespace ov::test
