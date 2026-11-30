@@ -399,6 +399,133 @@ public:
     }
 };
 
+/**
+ * @brief MarkSumDivCount keeps a masked mean (a sum divided by the count of the summed elements) in fp32.
+ *
+ * Mean pooling without eps, as in HF ModernBERT and wav2vec2 heads. The sum grows with the length of the reduced axes
+ * and can exceed the fp16 range although the mean does not; an integer count above 2048 may not be exact once converted
+ * to fp16. The eps-clamped form (sentence-transformers) is handled by MarkDivWithEps.
+ *
+ * Pattern (nodes marked with * are kept in fp32, those of the count path when their output is floating-point):
+ *
+ *        X        Weights           Mask
+ *        │           │               │
+ *     ┌──┴───────────┴──┐            │
+ *     │ Multiply*       │      ┌─────┴─────┐
+ *     │ (optional)      │      │ ReduceSum*│
+ *     └────────┬────────┘      └─────┬─────┘
+ *              │       ┌─────────────┴─────────────┐
+ *        ┌─────┴─────┐ │ Reshape|Unsqueeze|Squeeze*│
+ *        │ ReduceSum*│ │ (optional)                │
+ *        └─────┬─────┘ └─────────────┬─────────────┘
+ *              │              ┌──────┴──────┐
+ *              │              │ Convert*    │
+ *              │              │ (optional)  │
+ *              │              └──────┬──────┘
+ *              │       ┌─────────────┴─────────────┐
+ *              │       │ Reshape|Unsqueeze|Squeeze*│
+ *              │       │ (optional)                │
+ *              │       └─────────────┬─────────────┘
+ *              └───────────┬─────────┘
+ *                     ┌────┴────┐
+ *                     │ Divide* │
+ *                     └─────────┘
+ *
+ * Applied when:
+ *  - both ReduceSum have constant axes and an input of static rank, and the same normalized axes;
+ *  - the Divide has a floating-point output;
+ *  - a Squeeze on the count path has explicit axes.
+ * The Multiply is marked only if the sum is its only consumer: a product with other consumers keeps its precision for
+ * them. The nodes of the count path are marked when their output is floating-point. Weights and Mask may be different
+ * tensors.
+ *
+ * Only rt_info is updated. The pass is applied after the mark propagation of a model, to the nodes of that model only
+ * (MarkSumDivCountTopLevel), so these marks are not propagated: the producers of the pooled tensor (e.g. the residual
+ * stream of an encoder) and the consumers of the mean keep fp16, and the other patterns propagate their marks as they
+ * would without this pass.
+ */
+class MarkSumDivCount : public MatcherPass {
+public:
+    OPENVINO_MATCHER_PASS_RTTI("MarkSumDivCount");
+    MarkSumDivCount() {
+        MATCHER_SCOPE(MarkSumDivCount);
+
+        auto sum =
+            pattern::wrap_type<v1::ReduceSum>({pattern::any_input(pattern::has_static_rank()), pattern::wrap_const()});
+        auto count =
+            pattern::wrap_type<v1::ReduceSum>({pattern::any_input(pattern::has_static_rank()), pattern::wrap_const()});
+        auto count_reshape = pattern::optional<v1::Reshape, v0::Unsqueeze, v0::Squeeze>({count, pattern::any_input()});
+        auto count_convert = pattern::optional<v0::Convert>(count_reshape);
+        // e.g. mask.sum(1).float().unsqueeze(-1)
+        auto count_convert_reshape =
+            pattern::optional<v1::Reshape, v0::Unsqueeze, v0::Squeeze>({count_convert, pattern::any_input()});
+        auto divide = pattern::wrap_type<v1::Divide>({sum, count_convert_reshape}, [](const Output<Node>& output) {
+            return output.get_element_type().is_real();
+        });
+
+        matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](pattern::Matcher& m) {
+            const auto& pattern_map = m.get_pattern_value_map();
+            const auto sum_node = as_type_ptr<v1::ReduceSum>(pattern_map.at(sum).get_node_shared_ptr());
+            const auto count_node = as_type_ptr<v1::ReduceSum>(pattern_map.at(count).get_node_shared_ptr());
+            OPENVINO_ASSERT(sum_node && count_node, "MarkSumDivCount: unexpected nodes matched as ReduceSum");
+            if (transformation_callback(m.get_match_root()))
+                return false;
+            // a mean divides by the count of the same elements
+            if (sum_node->get_reduction_axes() != count_node->get_reduction_axes())
+                return false;
+
+            disable_conversion(m.get_match_root(), element::f16);
+            disable_conversion(sum_node, element::f16);
+            // the floating-point nodes of the count path: a sum of float weights can exceed the fp16 range, and an
+            // integer count above 2048 may not be exact in fp16 once converted
+            if (count_node->get_output_element_type(0).is_real()) {
+                disable_conversion(count_node, element::f16);
+            }
+            // the optional nodes of the count path, when matched
+            for (const auto& label : {count_reshape, count_convert, count_convert_reshape}) {
+                const auto it = pattern_map.find(label);
+                if (it != pattern_map.end() && it->second.get_element_type().is_real()) {
+                    disable_conversion(it->second.get_node_shared_ptr(), element::f16);
+                }
+            }
+            // a product summed only here (e.g. hidden * mask) is kept in fp32 too: float weights can make it exceed
+            // the fp16 range, while a product with other consumers keeps its precision for them
+            const auto product = sum_node->get_input_node_shared_ptr(0);
+            if (is_type<v1::Multiply>(product) && product->get_output_target_inputs(0).size() == 1) {
+                disable_conversion(product, element::f16);
+            }
+            // only rt_info is updated
+            return false;
+        };
+
+        auto m = make_shared<pattern::Matcher>(divide, matcher_name);
+        register_matcher(m, callback);
+    }
+};
+
+/**
+ * @brief MarkSumDivCountTopLevel applies MarkSumDivCount to the nodes of the model only, not to the bodies of its
+ * If/Loop/TensorIterator nodes as a GraphRewrite would. ConvertPrecision runs MarkSugraphsToKeepInMixedPrecision on
+ * each body after the parent model: the propagation of that run would spread masked-mean marks set in the body by the
+ * parent run, and the body run marks its masked means itself, after its own propagation.
+ */
+class MarkSumDivCountTopLevel : public ModelPass {
+public:
+    OPENVINO_MODEL_PASS_RTTI("MarkSumDivCountTopLevel");
+    bool run_on_model(const shared_ptr<ov::Model>& m) override {
+        RUN_ON_MODEL_SCOPE(MarkSumDivCountTopLevel);
+        MarkSumDivCount mark_sum_div_count;
+        mark_sum_div_count.set_pass_config(get_pass_config());
+        for (const auto& node : m->get_ordered_ops()) {
+            if (is_type<v1::Divide>(node)) {
+                mark_sum_div_count.apply(node);
+            }
+        }
+        // only rt_info is updated
+        return false;
+    }
+};
+
 class PropagateDownDisableSensitivityForQuantized : public MatcherPass {
 public:
     OPENVINO_MATCHER_PASS_RTTI("PropagateDownDisableSensitivityForQuantized");
@@ -478,6 +605,11 @@ bool MarkSugraphsToKeepInMixedPrecision::run_on_model(const shared_ptr<ov::Model
 
     auto propagate_up = manager.register_pass<BackwardGraphRewrite>();
     ADD_MATCHER(propagate_up, PropagateUpMarkToKeepInMixedPrecision)
+
+    // Mark the masked means after the propagation, so that their marks spread neither to their producers nor to their
+    // consumers, and only in this model: the bodies of its subgraph nodes are marked by their own run in
+    // ConvertPrecision
+    REGISTER_PASS(manager, MarkSumDivCountTopLevel)
 
     // Mark nodes in ShapeOf subgraphs to keep in FP32
     REGISTER_PASS(manager, MarkPrecisionSensitiveShapeOfSubgraphs)
