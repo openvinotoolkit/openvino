@@ -364,11 +364,12 @@ TEST_P(GPUHsmRegressionTest, WeightlessExportRoundTripsSharedKernels) {
 }
 
 TEST_P(GPUHsmRegressionTest, CacheHitsUsePerCallExportFormat) {
+    const auto cache_dir = ov::util::path_to_string(cache_path);
     for (const bool use_mmap : {false, true}) {
         core.set_property(ov::enable_mmap(use_mmap));
         for (const bool use_hsm : {false, true}) {
             SCOPED_TRACE(::testing::Message() << "mmap=" << use_mmap << ", HSM=" << use_hsm);
-            ov::test::utils::removeFilesWithExt(ov::util::path_to_string(cache_path), "blob");
+            ASSERT_GE(ov::test::utils::removeFilesWithExt<ov::test::opt::FORCE>(cache_dir, "blob"), 0);
             core.set_property(target_device, ov::intel_gpu::export_hsm_format(!use_hsm));
             const ov::AnyMap config{ov::cache_path(cache_path), ov::intel_gpu::export_hsm_format(use_hsm)};
             auto first = core.compile_model(model, target_device, config);
