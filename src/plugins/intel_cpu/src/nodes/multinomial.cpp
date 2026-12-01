@@ -282,8 +282,9 @@ void Multinomial::execute_convert_type() {
 
             size_t idx_input = idx_batch * m_probs_count + idx_prob;
             size_t idx_output = idx_batch * m_samples_count + idx_sample;
-            if (random_samples[idx_output] <= m_cdf[idx_input] &&
-                (!idx_prob || random_samples[idx_output] > m_cdf[idx_input - 1])) {
+            const P cdf_low = idx_prob ? m_cdf[idx_input - 1] : static_cast<P>(0);
+            if (random_samples[idx_output] <= m_cdf[idx_input] && m_cdf[idx_input] > static_cast<P>(0) &&
+                (random_samples[idx_output] > cdf_low || cdf_low == static_cast<P>(0))) {
                 output[idx_output] = static_cast<O>(idx_prob);
             }
         });
@@ -297,7 +298,8 @@ void Multinomial::execute_convert_type() {
                 size_t selected_class = m_probs_count;
                 P sample_value = random_samples[idx_output];
                 for (size_t idx_prob = 0LU; idx_prob < m_probs_count; ++idx_prob) {
-                    if (sample_value <= m_cdf[idx_input + idx_prob]) {
+                    if (sample_value <= m_cdf[idx_input + idx_prob] &&
+                        m_cdf[idx_input + idx_prob] > static_cast<P>(0)) {
                         output[idx_output] = static_cast<O>(idx_prob);
                         selected_class = idx_prob;
                         class_selected = true;
