@@ -389,6 +389,10 @@ TEST_F(moe_les_upload, learned_head_routes_each_row_of_variable_verifier_blocks)
 #ifdef ENABLE_ONEDNN_FOR_GPU
 TEST_F(moe_les_upload, native_lookahead_router_keeps_actual_outputs_independent) {
     auto& engine = get_test_engine();
+    const auto& device = engine.get_device_info();
+    if (!device.supports_immad || device.arch == cldnn::gpu_arch::unknown) {
+        GTEST_SKIP() << "Native LES routing requires a supported GPU with IMMAD";
+    }
     const layout hidden_layout{ov::PartialShape{1, 1, 16}, data_types::f16, format::bfyx};
     auto actual_hidden = engine.allocate_memory(hidden_layout);
     auto predicted_hidden = engine.allocate_memory(hidden_layout);
