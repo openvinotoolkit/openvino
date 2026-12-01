@@ -281,7 +281,9 @@ TEST_F(moe_les_chain, constant_projection_and_router_parameters_are_qualified) {
 
 TEST_F(moe_les_chain, constant_projection_bias_is_described) {
     auto program = router_program(false, false, true);
-    const auto& link = program->get_les_router_links().back();
+    const auto links = program->get_les_router_links();
+    ASSERT_FALSE(links.empty());
+    const auto& link = links.back();
     EXPECT_EQ(link.status, cldnn::program::les_router_status::supported);
     EXPECT_EQ(link.projection_bias, "projection_bias");
 }
