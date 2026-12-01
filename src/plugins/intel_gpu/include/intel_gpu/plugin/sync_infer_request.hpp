@@ -139,6 +139,14 @@ private:
     std::unordered_map<size_t, TensorWrapper> m_plugin_inputs;
     std::unordered_map<size_t, TensorWrapper> m_plugin_outputs;
 
+    // Static remote inputs bound by the previous enqueue: prepare_input() is skipped while the user tensor and the network's
+    // input memory stay the same
+    struct BoundRemoteInput {
+        std::shared_ptr<ov::ITensor> user_tensor;
+        cldnn::memory::ptr memory;
+    };
+    std::unordered_map<size_t, BoundRemoteInput> m_bound_remote_inputs;
+
     std::unordered_map<size_t, ov::Output<const ov::Node>> m_input_ports_map;
     std::unordered_map<size_t, ov::Output<const ov::Node>> m_output_ports_map;
 
