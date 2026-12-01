@@ -40,6 +40,10 @@ public:
     size_t size() const {
         return m_byte_size;
     }
+
+    const void* get_ptr_without_prefetch() const noexcept {
+        return m_aligned_buffer;
+    }
     void* get_ptr(size_t offset) const {
         hint_prefetch();
         return m_aligned_buffer + offset;

@@ -26,6 +26,10 @@ public:
         return m_descriptor;
     }
 
+    const T& get_shared_object() const noexcept {
+        return m_shared_object;
+    }
+
     virtual ~SharedBufferBase() {
         m_aligned_buffer = nullptr;
         m_byte_size = 0;

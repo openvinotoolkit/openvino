@@ -20,6 +20,8 @@
 
 namespace ov::intel_cpu {
 
+class ConstantEvictionPlan;
+
 namespace node {
 class MemoryStatesRegister;
 }  // namespace node
@@ -45,6 +47,14 @@ public:
 
     [[nodiscard]] WeightsSharing::Ptr getWeightsCache() const {
         return m_weightsCache;
+    }
+
+    void setConstantEvictionPlan(std::shared_ptr<ConstantEvictionPlan> plan) {
+        m_constantEvictionPlan = std::move(plan);
+    }
+
+    [[nodiscard]] const std::shared_ptr<ConstantEvictionPlan>& getConstantEvictionPlan() const {
+        return m_constantEvictionPlan;
     }
 
     [[nodiscard]] MultiCachePtr getParamsCache() const {
@@ -114,6 +124,7 @@ private:
     Config m_config;
     // per NUMA node caches for sharing weights data
     WeightsSharing::Ptr m_weightsCache;
+    std::shared_ptr<ConstantEvictionPlan> m_constantEvictionPlan;
     // primitive cache
     MultiCachePtr m_rtParamsCache;
     MultiCachePtr m_snippetsParamsCache;

@@ -73,7 +73,8 @@ public:
           implPriorities(std::move(implPriorities)),
           privateWeighCache(std::move(privateWeighCache)),
           numNumaNodes(graphContext->getNumNumaNodes()),
-          cpuParallel(graphContext->getCpuParallel()) {
+          cpuParallel(graphContext->getCpuParallel()),
+          constantEvictionPlan(graphContext->getConstantEvictionPlan()) {
         auto cpuStreamsExecutor = graphContext->getCPUStreamExecutor();
         curNumaNodeId = std::max(0, cpuStreamsExecutor ? cpuStreamsExecutor->get_numa_node_id() : curNumaNodeId);
         if (scratchPad) {
@@ -115,6 +116,10 @@ public:
         return cpuParallel->get_thread_pool();
     }
 
+    [[nodiscard]] const std::shared_ptr<ConstantEvictionPlan>& getConstantEvictionPlan() const {
+        return constantEvictionPlan;
+    }
+
 private:
     // weak_ptr is required to avoid cycle dependencies with MultiCache
     // since ExecutorContext is stored in Executor itself
@@ -128,6 +133,7 @@ private:
     int numNumaNodes;
     int curNumaNodeId = -1;
     std::shared_ptr<CpuParallel> cpuParallel;
+    std::shared_ptr<ConstantEvictionPlan> constantEvictionPlan;
 };
 
 class ExecutorFactoryLegacy {

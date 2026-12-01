@@ -133,6 +133,16 @@ struct OPENVINO_API Extension {
      */
     static void hint_evict(ov::op::v0::Constant& constant) noexcept;
 
+    /// Returns the constant's address for range checks without prefetching its data.
+    static const void* get_constant_address(const ov::op::v0::Constant& constant) noexcept;
+
+    /// Returns the backing read-only file mapping if it contains the constant's buffer.
+    static std::shared_ptr<ov::MappedMemory> get_readonly_mapping(const ov::op::v0::Constant& constant);
+
+    /// On Linux, advises eviction of complete pages inside the constant, without touching neighboring pages.
+    /// Returns true if advice was issued, not whether the OS reclaimed memory.
+    static bool hint_evict_full_pages(const ov::op::v0::Constant& constant);
+
     /** @brief Hint to start loading the constant's buffer into physical memory in the background.
      *
      * @note Returns immediately, the data is not guaranteed to be resident when the call returns.

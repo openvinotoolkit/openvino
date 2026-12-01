@@ -25,6 +25,16 @@ CPU Plugin contains the following components:
 * [Selective build (Conditional Compilation)](./docs/selective_build.md)
 * [Workaround for python stack size on AMX hosts](./docs/wa_amx_python_sigaltstack.md)
 
+## Experimental constant eviction on Linux
+
+For single-model, single-stream experiments, set `OV_CPU_ENABLE_CONSTANT_EVICTION=1` and compile with `ov::streams::num(1)`.
+The internal switch is off by default. The CPU plugin can advise eviction of complete pages from read-only mapped
+constants of at least 1 MiB after a supported constant Convert/Reorder or an actual oneDNN MatMul/FullyConnected
+weight repack. It skips shared or overlapping inputs and does not issue advice on a cache hit.
+
+Eviction does not release the mapping. A later repack may fault the original pages back in. Compare separate runs
+with the switch off and on; the advice does not guarantee a reduction in peak RSS.
+
 ## See also
 
  * [OpenVINO™ README](../../../README.md)
