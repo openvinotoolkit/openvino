@@ -153,7 +153,6 @@ const std::vector<std::vector<InputShape>> input_shapes = {
     {{{-1, 32}, {{17, 32}, {1, 32}}}, {{-1, 8}, {{17, 8}, {1, 8}}}, {{-1, 8}, {{17, 8}, {1, 8}}}},
 };
 
-// Mixtral-8x7B, gpt-oss-20b / LFM2-8B-A1B, Qwen3.5-MoE tiny, Granite-4.0-h-tiny, Qwen3-30B-A3B, Qwen3.5/3.6-35B-A3B
 const std::vector<size_t> num_experts = {8, 32, 56, 64, 128, 256};
 
 INSTANTIATE_TEST_SUITE_P(smoke_MoEScatterReduce,
