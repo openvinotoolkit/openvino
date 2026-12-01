@@ -197,6 +197,9 @@ ze_image_handle_t ze_ocl_interop::get_ze_image(cl_mem ocl_mem) {
 }
 
 ze_image_handle_t ze_ocl_interop::get_ze_image(cl_mem ocl_mem, ze_device_handle_t device) {
+    // TODO: Update this function after implementing zeImageGetAllocPropertiesExt in Level Zero API
+    const auto images = get_ze_images(ocl_mem);
+
     cl_context context = nullptr;
     cl_int error = clGetMemObjectInfo(ocl_mem, CL_MEM_CONTEXT, sizeof(context), &context, nullptr);
     expect_success(error, context, "[GPU] Failed to get OCL context from image");
@@ -209,24 +212,38 @@ ze_image_handle_t ze_ocl_interop::get_ze_image(cl_mem ocl_mem, ze_device_handle_
     error = clGetContextInfo(context, CL_CONTEXT_DEVICES, devices_size, context_devices.data(), nullptr);
     OPENVINO_ASSERT(error == CL_SUCCESS, "[GPU] Failed to get OCL context devices (Error code: ", error, ")");
 
-    std::vector<ze_device_handle_t> context_ze_devices(context_devices.size(), nullptr);
-    for (size_t i = 0; i < context_devices.size(); ++i) {
-        error = clGetDeviceInfo(context_devices[i],
-                                CL_L0_DEVICE_HANDLE,
-                                sizeof(context_ze_devices[i]),
-                                &context_ze_devices[i],
-                                nullptr);
-        expect_success(error, context_ze_devices[i], "[GPU] Failed to get ZE device from OCL context device");
+    const auto get_root_device = [](cl_device_id context_device) {
+        cl_device_id parent_device = nullptr;
+        const cl_int query_error = clGetDeviceInfo(context_device,
+                                                   CL_DEVICE_PARENT_DEVICE,
+                                                   sizeof(parent_device),
+                                                   &parent_device,
+                                                   nullptr);
+        OPENVINO_ASSERT(query_error == CL_SUCCESS,
+                        "[GPU] Failed to get OCL parent device (Error code: ", query_error, ")");
+        return parent_device == nullptr ? context_device : parent_device;
+    };
+
+    const auto selected_ocl_device = ze_ocl_interop::get_instance().find_ocl_device(device);
+    const auto selected_root = get_root_device(selected_ocl_device);
+    std::vector<cl_device_id> root_devices;
+    size_t selected_image_index = images.size();
+    for (const auto context_device : context_devices) {
+        const auto root_device = get_root_device(context_device);
+        if (std::find(root_devices.begin(), root_devices.end(), root_device) != root_devices.end()) {
+            continue;
+        }
+        if (root_device == selected_root) {
+            selected_image_index = root_devices.size();
+        }
+        root_devices.push_back(root_device);
     }
 
-    const auto images = get_ze_images(ocl_mem);
-    OPENVINO_ASSERT(images.size() == context_ze_devices.size(),
-                    "[GPU] OCL image has ", images.size(), " ZE handles for ", context_ze_devices.size(),
-                    " devices in its context");
-    const auto selected_device = std::find(context_ze_devices.begin(), context_ze_devices.end(), device);
-    OPENVINO_ASSERT(selected_device != context_ze_devices.end(),
+    OPENVINO_ASSERT(images.size() == root_devices.size(),
+                    "[GPU] OCL image has ", images.size(), " ZE handles for ", root_devices.size(),
+                    " root devices in its context");
+    OPENVINO_ASSERT(selected_image_index < images.size(),
                     "[GPU] Selected ZE device is not present in the OCL image context");
-    const auto selected_image_index = std::distance(context_ze_devices.begin(), selected_device);
     return images[selected_image_index];
 }
 
