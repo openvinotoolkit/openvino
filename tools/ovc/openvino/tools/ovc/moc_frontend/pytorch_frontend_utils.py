@@ -518,9 +518,9 @@ def default_dynamo(model):
     if torch is None or not isinstance(model, torch.nn.Module) or isinstance(
             model, (getattr(torch.jit, "ScriptModule", ()), getattr(torch.jit, "ScriptFunction", ()))):
         return False
+    from torch.torch_version import TorchVersion
     # PyTorch 2.16 removes TorchScript, so torch.export is the only conversion path.
-    match = re.match(r"(\d+)\.(\d+)", str(getattr(torch, "__version__", "")))
-    return match is not None and (int(match.group(1)), int(match.group(2))) >= (2, 16)
+    return TorchVersion(torch.__version__) >= "2.16.0.dev0"
 
 
 def can_suggest_dynamo(model, args):
@@ -646,6 +646,9 @@ def extract_input_info_from_example(args, inputs):
         if len(inputs) == len(input_arg):
             # Match explicit names and unambiguous aliases before positional inputs.
             by_name = {ex.name: ex for ex in input_arg if ex.name is not None}
+            if is_exported:
+                for tensor_id, ex in zip(args.input_model.inputs(), input_arg):
+                    by_name.setdefault(str(tensor_id), ex)
             matched = [by_name.get(desc.name) for desc in args.input]
             used = {id(ex) for ex in matched if ex is not None}
             aliases = _torchscript_input_aliases(args.input_model)
@@ -698,7 +701,11 @@ def to_torch_tensor(tensor, preserve_lists=False):
     if isinstance(tensor, (tuple, list)):
         # TODO: Function to_torch_tensor should be renamed as it handles not only a tensor
         converted = (to_torch_tensor(x, preserve_lists=preserve_lists) for x in tensor)
-        return list(converted) if preserve_lists and isinstance(tensor, list) else tuple(converted)
+        if preserve_lists and isinstance(tensor, list):
+            return list(converted)
+        if preserve_lists and hasattr(type(tensor), "_fields"):
+            return type(tensor)(*converted)
+        return tuple(converted)
     if isinstance(tensor, dict) and all(isinstance(k, str) for k in tensor.keys()):
         return dict((k, to_torch_tensor(x, preserve_lists=preserve_lists)) for k, x in tensor.items())
     if tensor is None:

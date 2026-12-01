@@ -2990,6 +2990,38 @@ class TestConvertModelDynamo:
         result = compile_model(converted, "CPU", default_cfg)([a.numpy(), b.numpy()])[0]
         np.testing.assert_array_equal(result, (a - b).numpy())
 
+    def test_exported_program_numeric_ids_take_precedence_over_example_keys(self):
+        from openvino import convert_model
+        from openvino.tools.ovc.error import Error
+
+        class Model(torch.nn.Module):
+            def forward(self, values):
+                return values["0"].sum() * 2 + values["1"].sum()
+
+        example = ({"1": torch.ones(5, 2), "0": torch.ones(3, 2)},)
+        program = torch.export.export(Model(), example)
+        for inputs in ({"0": [5, 2]}, {"0": [5, 2], "1": [3, 2]}):
+            converted = convert_model(program, example_input=example, input=inputs)
+            assert [inp.get_partial_shape() for inp in converted.inputs] == [PartialShape([5, 2]), PartialShape([3, 2])]
+        with pytest.raises(Error, match="not contained in the exported shape"):
+            convert_model(program, example_input=example, input={"0": [3, 2], "1": [5, 2]})
+
+    def test_exported_program_namedtuple_example(self):
+        from collections import namedtuple
+        from openvino import compile_model, convert_model
+
+        Pair = namedtuple("Pair", "a b")
+
+        class Model(torch.nn.Module):
+            def forward(self, pair):
+                return pair.a - pair.b
+
+        a, b = torch.ones(3), torch.arange(3, dtype=torch.float32)
+        program = torch.export.export(Model(), (Pair(a, b),))
+        converted = convert_model(program, example_input=(Pair(a, b),))
+        result = compile_model(converted, "CPU", default_cfg)([a.numpy(), b.numpy()])[0]
+        np.testing.assert_array_equal(result, (a - b).numpy())
+
     @pytest.mark.parametrize("raw_cli_input", [False, True])
     def test_exported_program_cli_input_checks_bounds(self, raw_cli_input, tmp_path):
         from argparse import Namespace
@@ -3311,7 +3343,8 @@ class TestConvertModelDynamo:
         np.testing.assert_array_equal(result[0], example.numpy())
 
     @pytest.mark.parametrize("version,expected", [
-        ("2.15.1+cpu", False), ("2.16.0.dev20261201+cpu", True), ("2.16.0", True), ("3.0.0", True)])
+        ("2.15.1+cpu", False), ("2.16.0.dev20261201+cpu", True), ("2.16.0a0+git1234", True), ("2.16.0", True),
+        ("3.0.0", True)])
     def test_default_dynamo_depends_on_torch_version(self, monkeypatch, version, expected):
         from openvino import convert_model
         from openvino.tools.ovc.error import Error
