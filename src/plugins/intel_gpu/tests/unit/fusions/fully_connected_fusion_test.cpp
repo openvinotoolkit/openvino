@@ -218,9 +218,8 @@ public:
 #define DYN_CASE_FC_FP16_3D_2 { 1, 1, 3 }, { 1, 1, 32 }, { 32, 3 }, data_types::f16, format::bfyx, data_types::f16, format::oiyx, data_types::f32, format::bfyx
 
 #define DYN_CASE_FC_FP16_4D_1 { 1, 1, 1, 1344 }, { 1, 1, 1, 512 }, { 512, 1344 }, data_types::f16, format::bfyx, data_types::f16, format::oiyx, data_types::f16, format::bfyx
-#define DYN_CASE_FC_FP16_ACT_2D_1 { 6, 64 }, { 6, 32 }, { 32, 64 }, data_types::f16, format::bfyx, data_types::f16, format::oiyx, data_types::f16, format::bfyx
-#define DYN_CASE_FC_FP16_ACT_3D_1 { 1, 6, 64 }, { 1, 6, 32 }, { 32, 64 }, data_types::f16, format::bfyx, data_types::f16, format::oiyx, data_types::f16, format::bfyx
-
+#define DYN_CASE_FC_FP16_ACT_2D_1 {6, 64}, {6, 32}, {32, 64}, data_types::f16, format::bfyx, data_types::f16, format::oiyx, data_types::f16, format::bfyx
+#define DYN_CASE_FC_FP16_ACT_3D_1 {1, 6, 64}, {1, 6, 32}, {32, 64}, data_types::f16, format::bfyx, data_types::f16, format::oiyx, data_types::f16, format::bfyx
 
 #define CASE_FC_FP16_INT4_COMP_1 { 1, 128 }, { 1, 128 }, { 128, 128 }, data_types::f16, format::bfyx, data_types::u4, format::oiyx, data_types::f16, format::bfyx
 #define CASE_FC_FP16_INT4_COMP_3D_1 { 1, 1, 128 }, { 1, 1, 128 }, { 128, 128 }, data_types::f16, format::bfyx, data_types::i4, format::oiyx, data_types::f16, format::bfyx
@@ -357,8 +356,13 @@ public:
         constexpr int64_t ifm = 64;
         constexpr int64_t ofm = 32;
         const auto rank = p.in_shape.size();
-        const std::vector<ov::Shape> input_shapes = rank == 2 ? std::vector<ov::Shape>{{2, ifm}, {7, ifm}}
-                                                              : std::vector<ov::Shape>{{1, 2, ifm}, {2, 3, ifm}};
+        const std::vector<ov::Shape> input_shapes = rank == 2 ? std::vector<ov::Shape>{{2, ifm},
+                                                                                       { 7,
+                                                                                         ifm }}
+                                                              : std::vector<ov::Shape>{{1, 2, ifm},
+                                                                                       { 2,
+                                                                                         3,
+                                                                                         ifm }};
 
         std::vector<ov::float16> weights(ofm * ifm);
         std::vector<ov::float16> bias(ofm);
@@ -385,8 +389,7 @@ public:
         config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
         config.set_property(ov::intel_gpu::optimize_data(true));
         const ov::intel_gpu::ImplementationDesc activation_impl = {format::bfyx, "", impl_types::cpu};
-        config.set_property(ov::intel_gpu::force_implementations(
-            ov::intel_gpu::ImplForcingMap{{"activation", activation_impl}}));
+        config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{{ "activation", activation_impl }}));
         auto network = get_network(engine, topology, config, get_test_stream_ptr(), false);
 
         auto apply_activation = [func](float value) {
@@ -423,12 +426,10 @@ public:
                 for (size_t out_feature = 0; out_feature < ofm; ++out_feature) {
                     float ref = static_cast<float>(bias[out_feature]);
                     for (size_t in_feature = 0; in_feature < ifm; ++in_feature) {
-                        ref += static_cast<float>(input_data[row * ifm + in_feature]) *
-                               static_cast<float>(weights[out_feature * ifm + in_feature]);
+                        ref += static_cast<float>(input_data[row * ifm + in_feature]) * static_cast<float>(weights[out_feature * ifm + in_feature]);
                     }
                     ref = apply_activation(ref);
-                    ASSERT_NEAR(output[row * ofm + out_feature], ref, 2e-2f)
-                        << "shape=" << input_shape << " row=" << row << " ofm=" << out_feature;
+                    ASSERT_NEAR(output[row * ofm + out_feature], ref, 2e-2f) << "shape=" << input_shape << " row=" << row << " ofm=" << out_feature;
                 }
             }
         }
@@ -437,37 +438,30 @@ public:
 
     void run_test(activation_func func) {
         auto p = GetParam();
-        if (engine.get_device_info().supports_immad && func == activation_func::hyperbolic_tan) {
+        if (engine.get_device_info().supports_immad && func == activation_func::hyperbolic_tan)
             p.expected_fused_primitives = p.expected_not_fused_primitives;
-        }
         auto test_input_layout = get_input_layout(p);
-        auto dynamic_input_layout = layout{ov::PartialShape::dynamic(test_input_layout.get_partial_shape().size()),
-                                           test_input_layout.data_type,
-                                           test_input_layout.format};
+        auto dynamic_input_layout =
+            layout{ov::PartialShape::dynamic(test_input_layout.get_partial_shape().size()), test_input_layout.data_type, test_input_layout.format};
         create_topologies(input_layout("input", dynamic_input_layout),
                           data("weights", get_mem(get_weights_layout(p))),
                           data("bias", get_mem(get_bias_layout(p))),
-                          fully_connected("fc_prim",
-                                          input_info("input"),
-                                          "weights",
-                                          "bias",
-                                          get_output_dim_size(p),
-                                          get_input_weights_rank(p)),
+                          fully_connected("fc_prim", input_info("input"), "weights", "bias", get_output_dim_size(p), get_input_weights_rank(p)),
                           activation("activation", input_info("fc_prim"), func),
                           reorder("reorder_bfyx", input_info("activation"), p.default_format, data_types::f32));
 
 #ifdef OV_GPU_VENDOR_NVIDIA
         cfg_fused.set_property(ov::intel_gpu::allow_new_shape_infer(true));
-    auto prog = program::build_program(engine, topology_fused, cfg_fused, false, true);
-    program_wrapper::pre_optimize_graph(*prog, false);
-    program_wrapper::run_graph_compilation(*prog);
+        auto prog = program::build_program(engine, topology_fused, cfg_fused, false, true);
+        program_wrapper::pre_optimize_graph(*prog, false);
+        program_wrapper::run_graph_compilation(*prog);
         const auto& nodes = prog->get_processing_order();
         auto fc_it = std::find_if(nodes.begin(), nodes.end(), [](const program_node* node) {
             return node->is_type<fully_connected>();
         });
         ASSERT_NE(fc_it, nodes.end());
         auto& fc_node = **fc_it;
-        auto fc_impl = fc_node.get_selected_impl();
+        auto* fc_impl = fc_node.get_selected_impl();
         ASSERT_FALSE(fc_impl && fc_impl->is_onednn() && fc_impl->is_dynamic() && !fc_node.get_fused_primitives().empty());
         run_nvidia_inference_test(func, p);
 #else
@@ -499,10 +493,12 @@ TEST_P(fc_fp16_activation_dynamic, relu) {
     run_test(activation_func::relu);
 }
 
-INSTANTIATE_TEST_SUITE_P(fusings_gpu, fc_fp16_activation_dynamic, ::testing::ValuesIn(std::vector<fully_connected_test_params>{
-    fully_connected_test_params{ DYN_CASE_FC_FP16_ACT_2D_1, 2, 3 },
-    fully_connected_test_params{ DYN_CASE_FC_FP16_ACT_3D_1, 2, 3 },
-}));
+INSTANTIATE_TEST_SUITE_P(fusings_gpu,
+                         fc_fp16_activation_dynamic,
+                         ::testing::ValuesIn(std::vector<fully_connected_test_params>{
+                             fully_connected_test_params{DYN_CASE_FC_FP16_ACT_2D_1, 2, 3},
+                             fully_connected_test_params{DYN_CASE_FC_FP16_ACT_3D_1, 2, 3},
+                         }));
 
 class fc_fp32_bias : public FullyConnectedFusingTest {};
 TEST_P(fc_fp32_bias, basic) {
@@ -1545,9 +1541,9 @@ public:
             reorder("reorder_bfyx", input_info("eltwise"), p.default_format, data_types::f32)
         );
 
-        #ifdef OV_GPU_VENDOR_NVIDIA
-            p.expected_fused_primitives = p.expected_not_fused_primitives;
-        #endif
+#ifdef OV_GPU_VENDOR_NVIDIA
+        p.expected_fused_primitives = p.expected_not_fused_primitives;
+#endif
 
         tolerance = 1e-2f;
         execute(p, true);

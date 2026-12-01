@@ -52,11 +52,7 @@ static layout flatten_layout_to_2d(const layout& l, size_t logical_rank) {
     auto pshape = l.get_partial_shape();
     if (logical_rank > 0 && pshape.rank().is_static() && pshape.size() > logical_rank) {
         for (size_t i = logical_rank; i < pshape.size(); ++i) {
-            OPENVINO_ASSERT(pshape[i].is_static() && pshape[i].get_length() == 1,
-                            "flatten_layout_to_2d: cannot trim non-dummy dim ",
-                            i,
-                            " of shape ",
-                            pshape);
+            OPENVINO_ASSERT(pshape[i].is_static() && pshape[i].get_length() == 1, "flatten_layout_to_2d: cannot trim non-dummy dim ", i, " of shape ", pshape);
         }
         pshape.resize(logical_rank);
     }

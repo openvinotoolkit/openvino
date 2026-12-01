@@ -4,17 +4,18 @@
 
 #include "fully_connected_inst.h"
 #include "impls/onednn/utils.hpp"
+#include "intel_gpu/primitives/fully_connected.hpp"
 #include "intel_gpu/primitives/activation.hpp"
 #include "intel_gpu/primitives/eltwise.hpp"
-#include "intel_gpu/primitives/fully_connected.hpp"
 #include "intel_gpu/primitives/quantize.hpp"
-#include "intel_gpu/runtime/device.hpp"
 #include "intel_gpu/runtime/utils.hpp"
 #include "registry/implementation_manager.hpp"
 #include "intel_gpu/runtime/debug_configuration.hpp"
+#include "intel_gpu/runtime/device.hpp"
 #include <memory>
 #include <cmath>
 #include <numeric>
+#include <algorithm>
 
 #define LOG_AND_RETURN_FALSE(node) do {                                         \
     GPU_DEBUG_TRACE << (node).id() << " :  Do not select onednn" << std::endl;  \
@@ -215,8 +216,7 @@ struct FullyConnectedImplementationManager : public ImplementationManager {
                 if (mode == eltwise_mode::sum || mode == eltwise_mode::prod || fc_prim->input_size > 2) {
                     return false;
                 }
-                if (mode == eltwise_mode::div &&
-                    std::any_of(fo.inputs.begin(), fo.inputs.end(), [out_dt](const auto& input) {
+                if (mode == eltwise_mode::div && std::any_of(fo.inputs.begin(), fo.inputs.end(), [out_dt](const auto& input) {
                         return input.m_element_type != out_dt;
                     })) {
                     return false;
@@ -234,7 +234,7 @@ struct FullyConnectedImplementationManager : public ImplementationManager {
                 if (!one_of(func, {activation_func::relu, activation_func::hyperbolic_tan, activation_func::elu, activation_func::logistic})) {
                     return false;
                 }
-                if (act_prim->additional_params.a != 0.0f) {
+                if (act_prim->additional_params.a != 0.0F) {
                     return false;
                 }
             }

@@ -676,9 +676,7 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
             return node.is_dynamic() || data_type_traits::is_i8_u8(in_dt);
         };
 
-        auto nvidia_fc_supports_eltwise_fusion = [&](const program_node& parent,
-                                                      const program_node& peer,
-                                                      eltwise_mode mode) -> bool {
+        auto nvidia_fc_supports_eltwise_fusion = [&](const program_node& parent, const program_node& peer, eltwise_mode mode) -> bool {
             if (p.get_engine().get_device_info().vendor_id != NVIDIA_VENDOR_ID || !parent.is_type<fully_connected>()) {
                 return true;
             }
@@ -688,8 +686,7 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
                 return false;
             }
 
-            return mode != eltwise_mode::div ||
-                   peer.get_output_layout().data_type == parent.get_output_layout().data_type;
+            return mode != eltwise_mode::div || peer.get_output_layout().data_type == parent.get_output_layout().data_type;
         };
 
         auto gemm_supports_fusings = [](gemm_node& node) -> bool {
@@ -1269,10 +1266,8 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
             // Disable fusion to a node on constant path when second input is in data flow
             for (size_t i = 0; i < parents.size(); i++) {
                 can_fuse_parents[i] = can_fuse_parents[i] && (!parents[i].first->is_constant() || parents[parents.size() - 1 - i].first->is_constant());
-                can_fuse_parents[i] = can_fuse_parents[i] &&
-                                      nvidia_fc_supports_eltwise_fusion(*parents[i].first,
-                                                                        *parents[parents.size() - 1 - i].first,
-                                                                        prim->mode);
+                can_fuse_parents[i] =
+                    can_fuse_parents[i] && nvidia_fc_supports_eltwise_fusion(*parents[i].first, *parents[parents.size() - 1 - i].first, prim->mode);
             }
 
             if (node.in_shape_of_subgraph || parents[0].first->in_shape_of_subgraph || parents[1].first->in_shape_of_subgraph) {
