@@ -17,21 +17,25 @@
 #include "openvino/op/reduce_l2.hpp"
 #include "openvino/op/reduce_sum.hpp"
 #include "openvino/op/sqrt.hpp"
+#include "openvino/op/util/op_types.hpp"
 #include "openvino/pass/pattern/matcher.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
+#include "openvino/util/pp.hpp"
 
 ov::intel_cpu::DecomposeReduceL2F16::DecomposeReduceL2F16() {
     MATCHER_SCOPE(DecomposeReduceL2F16);
     auto reduce_l2 =
         ov::pass::pattern::wrap_type<ov::op::v4::ReduceL2>(ov::pass::pattern::type_matches(ov::element::f16));
 
-    ov::matcher_pass_callback callback = [](ov::pass::pattern::Matcher& m) {
+    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](ov::pass::pattern::Matcher& m) {
         const auto reduce_l2 = ov::as_type_ptr<ov::op::v4::ReduceL2>(m.get_match_root());
         OPENVINO_ASSERT(reduce_l2, "DecomposeReduceL2F16: the matched node is not a ReduceL2");
+        if (transformation_callback(reduce_l2)) {
+            return false;
+        }
         const auto data = reduce_l2->input_value(0);
-        const auto square = std::make_shared<ov::op::v1::Power>(
-            data,
-            ov::op::v0::Constant::create(data.get_element_type(), ov::Shape{}, {2.0F}));
+        const auto exponent = ov::op::v0::Constant::create(data.get_element_type(), ov::Shape{}, {2.0F});
+        const auto square = std::make_shared<ov::op::v1::Power>(data, exponent);
         const auto square_f32 = std::make_shared<ov::op::v0::Convert>(square, ov::element::f32);
         const auto sum =
             std::make_shared<ov::op::v1::ReduceSum>(square_f32, reduce_l2->input_value(1), reduce_l2->get_keep_dims());
@@ -39,7 +43,12 @@ ov::intel_cpu::DecomposeReduceL2F16::DecomposeReduceL2F16() {
         const auto result = std::make_shared<ov::op::v0::Convert>(sqrt, ov::element::f16);
 
         result->set_friendly_name(reduce_l2->get_friendly_name());
-        ov::copy_runtime_info(reduce_l2, {square, square_f32, sum, sqrt, result});
+        // as ReduceL2Decomposition: the runtime info of the ReduceL2 and of its constant axes
+        ov::NodeVector sources{reduce_l2};
+        if (ov::op::util::is_constant(reduce_l2->get_input_node_ptr(1))) {
+            sources.push_back(reduce_l2->get_input_node_shared_ptr(1));
+        }
+        ov::copy_runtime_info(sources, {exponent, square, square_f32, sum, sqrt, result});
         ov::replace_node(reduce_l2, result);
         return true;
     };

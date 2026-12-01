@@ -65,3 +65,63 @@ TEST_P(DecomposeReduceL2F16Test, F32Unchanged) {
 }
 
 INSTANTIATE_TEST_SUITE_P(TransformationTests, DecomposeReduceL2F16Test, testing::Values(true, false));
+
+// The transformation callback rejects the ReduceL2: the model is unchanged
+TEST_F(TransformationTestsF, DecomposeReduceL2F16SkippedByCallback) {
+    model = make_reduce_l2(ov::element::f16, true);
+    manager.register_pass<DecomposeReduceL2F16>();
+    manager.get_pass_config()->set_callback<DecomposeReduceL2F16>([](const std::shared_ptr<const ov::Node>&) {
+        return true;
+    });
+}
+
+// The comparator does not check the runtime info of Constants: the exponent of the square is checked after the
+// comparison.
+class DecomposeReduceL2F16RuntimeInfoTest : public TransformationTestsF {
+public:
+    void TearDown() override {
+        TransformationTestsF::TearDown();
+        if (test_skipped || HasFailure()) {
+            return;
+        }
+        for (const auto& node : model->get_ordered_ops()) {
+            if (ov::is_type<ov::op::v1::Power>(node)) {
+                const auto& exponent_info = node->get_input_node_ptr(1)->get_rt_info();
+                EXPECT_TRUE(exponent_info.count("from_reduce_l2"));
+                EXPECT_TRUE(exponent_info.count("from_axes"));
+                return;
+            }
+        }
+        FAIL() << "no Power in the decomposed model";
+    }
+};
+
+// Every node created by the decomposition, the exponent Constant included, gets the runtime info of the ReduceL2 and of
+// its constant axes
+TEST_F(DecomposeReduceL2F16RuntimeInfoTest, CopiesRuntimeInfo) {
+    {
+        auto data = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{2, -1, 8});
+        auto axes = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {1});
+        axes->get_rt_info()["from_axes"] = std::string("axes");
+        auto reduce = std::make_shared<ov::op::v4::ReduceL2>(data, axes, true);
+        reduce->get_rt_info()["from_reduce_l2"] = std::string("reduce_l2");
+        model = std::make_shared<ov::Model>(ov::OutputVector{reduce}, ov::ParameterVector{data});
+        manager.register_pass<DecomposeReduceL2F16>();
+    }
+    {
+        auto data = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{2, -1, 8});
+        auto axes = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {1});
+        axes->get_rt_info()["from_axes"] = std::string("axes");
+        auto exponent = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{}, {2.0F});
+        auto square = std::make_shared<ov::op::v1::Power>(data, exponent);
+        auto square_f32 = std::make_shared<ov::op::v0::Convert>(square, ov::element::f32);
+        auto sum = std::make_shared<ov::op::v1::ReduceSum>(square_f32, axes, true);
+        auto sqrt = std::make_shared<ov::op::v0::Sqrt>(sum);
+        auto result = std::make_shared<ov::op::v0::Convert>(sqrt, ov::element::f16);
+        for (const auto& node : ov::NodeVector{exponent, square, square_f32, sum, sqrt, result}) {
+            node->get_rt_info()["from_reduce_l2"] = std::string("reduce_l2");
+            node->get_rt_info()["from_axes"] = std::string("axes");
+        }
+        model_ref = std::make_shared<ov::Model>(ov::OutputVector{result}, ov::ParameterVector{data});
+    }
+}
