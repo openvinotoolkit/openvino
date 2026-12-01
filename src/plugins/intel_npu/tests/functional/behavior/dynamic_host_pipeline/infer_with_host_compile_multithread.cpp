@@ -303,9 +303,13 @@ protected:
     std::string selectedModelName;
     std::string target_device;
     bool isTargetDevice = false;
-    EspcnReferenceCache templateCache{[this] {
-        return EspcnReferenceCache::getCompiledModel(selectedModelName);
-    }};
+    EspcnReferenceCache templateCache{
+        [this] {
+            return EspcnReferenceCache::getCompiledModel(selectedModelName);
+        },
+        [this] {
+            return selectedModelName;
+        }};
     // Dedicated model with the base configuration only, so it shares no state with the models under test.
     EspcnReferenceCache npuGoldenCache{[this] {
         return core.compile_model(createModelByName(selectedModelName), target_device, configuration);

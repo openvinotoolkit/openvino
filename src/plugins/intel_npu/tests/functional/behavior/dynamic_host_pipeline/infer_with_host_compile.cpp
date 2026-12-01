@@ -153,9 +153,13 @@ protected:
     std::string selectedModelName;
     bool isTargetDevice = false;
     ov::log::Level originalLogLevel = ov::log::Level::ERR;
-    EspcnReferenceCache referenceCache{[this] {
-        return EspcnReferenceCache::getCompiledModel(selectedModelName);
-    }};
+    EspcnReferenceCache referenceCache{
+        [this] {
+            return EspcnReferenceCache::getCompiledModel(selectedModelName);
+        },
+        [this] {
+            return selectedModelName;
+        }};
 };
 
 InferWithHostCompileTests::ScopedLogCapture::ScopedLogCapture()
