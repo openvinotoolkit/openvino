@@ -18,37 +18,20 @@
 namespace ov {
 namespace auto_plugin {
 
-// How far AUTO may decide on its own at run time: Off keeps the current behavior, On re-selects the device for
-// every inference from the measured per-device latency and prepares new devices in the background.
-enum class AdaptiveLevel { Off, On };
-
+// Off keeps the current behavior; On re-selects the device for every inference from the measured per-device latency.
 // Private to the AUTO plugin: not part of the public API and not listed in the supported properties.
-inline constexpr ov::Property<std::string> adaptive_level{"AUTO_ADAPTIVE_LEVEL"};
+inline constexpr ov::Property<std::string> dynamic_adaptive{"AUTO_DYNAMIC_ADAPTIVE"};
 
-inline std::optional<AdaptiveLevel> parse_adaptive_level(std::string value) {
+inline std::optional<bool> parse_dynamic_adaptive(std::string value) {
     std::transform(value.begin(), value.end(), value.begin(), [](unsigned char c) {
         return static_cast<char>(std::toupper(c));
     });
     if (value == "OFF")
-        return AdaptiveLevel::Off;
+        return false;
     if (value == "ON")
-        return AdaptiveLevel::On;
+        return true;
     return std::nullopt;
 }
-
-inline const char* to_string(AdaptiveLevel level) {
-    switch (level) {
-    case AdaptiveLevel::On:
-        return "ON";
-    default:
-        return "OFF";
-    }
-}
-
-// What the decisions are made for, read by every policy.
-struct AdaptiveGoal {
-    AdaptiveLevel level = AdaptiveLevel::Off;
-};
 
 }  // namespace auto_plugin
 }  // namespace ov

@@ -36,7 +36,7 @@ void PluginConfig::set_default() {
         std::make_tuple(ov::device::full_name),
         std::make_tuple(ov::device::capabilities),
         std::make_tuple(ov::supported_properties));
-    register_private_property(adaptive_level(std::string("OFF")), std::make_shared<AdaptiveLevelValidator>());
+    register_private_property(dynamic_adaptive(std::string("OFF")), std::make_shared<DynamicAdaptiveValidator>());
 }
 
 void PluginConfig::register_private_property(const ov::AnyMap::value_type& property, BaseValidator::Ptr validator) {

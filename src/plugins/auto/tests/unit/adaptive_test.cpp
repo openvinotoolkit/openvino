@@ -84,23 +84,23 @@ TEST(DecisionLogTest, summaryHasTheTotalsAndOneLinePerInstance) {
     EXPECT_NE(summary.find("NPU: inference:1, baseline:1600 us, recent:1600 us"), std::string::npos) << summary;
 }
 
-TEST(AdaptiveLevelTest, parsesCaseInsensitively) {
-    EXPECT_EQ(parse_adaptive_level("off"), AdaptiveLevel::Off);
-    EXPECT_EQ(parse_adaptive_level("On"), AdaptiveLevel::On);
-    EXPECT_FALSE(parse_adaptive_level("FULL").has_value());
-    EXPECT_FALSE(parse_adaptive_level("auto").has_value());
+TEST(DynamicAdaptiveTest, parsesCaseInsensitively) {
+    EXPECT_FALSE(parse_dynamic_adaptive("off").value());
+    EXPECT_TRUE(parse_dynamic_adaptive("On").value());
+    EXPECT_FALSE(parse_dynamic_adaptive("FULL").has_value());
+    EXPECT_FALSE(parse_dynamic_adaptive("auto").has_value());
 }
 
-TEST(AdaptiveLevelTest, isAPrivatePropertyOffByDefault) {
+TEST(DynamicAdaptiveTest, isAPrivatePropertyOffByDefault) {
     PluginConfig config;
-    EXPECT_EQ(config.get_property(adaptive_level), "OFF");
+    EXPECT_EQ(config.get_property(dynamic_adaptive), "OFF");
     const auto supported = config.supported_properties();
     EXPECT_TRUE(std::none_of(supported.begin(), supported.end(), [](const ov::PropertyName& name) {
-        return name == adaptive_level.name();
+        return name == dynamic_adaptive.name();
     }));
-    config.set_property(ov::AnyMap{{adaptive_level.name(), "on"}});
-    EXPECT_EQ(config.get_property(adaptive_level), "ON");
-    EXPECT_ANY_THROW(config.set_property(ov::AnyMap{{adaptive_level.name(), "sometimes"}}));
+    config.set_property(ov::AnyMap{{dynamic_adaptive.name(), "on"}});
+    EXPECT_EQ(config.get_property(dynamic_adaptive), "ON");
+    EXPECT_ANY_THROW(config.set_property(ov::AnyMap{{dynamic_adaptive.name(), "sometimes"}}));
 }
 
 TEST(InstanceStatsFloorTest, keepsTheBestMeanWhileThePresentOneGrows) {

@@ -1741,9 +1741,9 @@ TEST_F(AutoDynamicInactiveDeviceReleaseTest, inactive_device_is_kept_without_com
     EXPECT_EQ(m_gpu0_compile_count.load(), 1);
 }
 
-TEST_F(AutoDynamicDeviceSelectionTest, adaptive_level_does_not_follow_a_proposal_of_another_device) {
+TEST_F(AutoDynamicDeviceSelectionTest, dynamic_adaptive_does_not_follow_a_proposal_of_another_device) {
     config.insert(ov::intel_auto::devices_utilization_threshold(std::map<std::string, unsigned>{{"GPU.0", 80}}));
-    config.insert({"AUTO_ADAPTIVE_LEVEL", "ON"});
+    config.insert({"AUTO_DYNAMIC_ADAPTIVE", "ON"});
     // the selection proposes the CPU after the first inference, but nothing says the CPU is faster, so it is never
     // compiled
     expect_selected_devices({"GPU.0", "GPU.0", "CPU", "CPU"});
@@ -1757,9 +1757,9 @@ TEST_F(AutoDynamicDeviceSelectionTest, adaptive_level_does_not_follow_a_proposal
     run_inferences(compiled_model, 3);
 }
 
-TEST_F(AutoDynamicDeviceSelectionTest, adaptive_level_keeps_a_device_over_its_threshold_that_is_not_slower) {
+TEST_F(AutoDynamicDeviceSelectionTest, dynamic_adaptive_keeps_a_device_over_its_threshold_that_is_not_slower) {
     config.insert(ov::intel_auto::devices_utilization_threshold(std::map<std::string, unsigned>{{"GPU.0", 80}}));
-    config.insert({"AUTO_ADAPTIVE_LEVEL", "ON"});
+    config.insert({"AUTO_DYNAMIC_ADAPTIVE", "ON"});
     expect_selected_devices({"GPU.0", "GPU.0", "CPU", "CPU"});
     auto over_threshold = std::make_shared<std::atomic<bool>>(false);
     mock_gpu0_over_threshold(over_threshold);
@@ -1781,9 +1781,9 @@ TEST_F(AutoDynamicDeviceSelectionTest, adaptive_level_keeps_a_device_over_its_th
     OV_ASSERT_NO_THROW(infer_request->infer());
 }
 
-TEST_F(AutoDynamicDeviceSelectionTest, adaptive_level_probes_another_candidate_with_real_requests) {
+TEST_F(AutoDynamicDeviceSelectionTest, dynamic_adaptive_probes_another_candidate_with_real_requests) {
     config.insert(ov::intel_auto::devices_utilization_threshold(std::map<std::string, unsigned>{{"GPU.0", 80}}));
-    config.insert({"AUTO_ADAPTIVE_LEVEL", "ON"});
+    config.insert({"AUTO_DYNAMIC_ADAPTIVE", "ON"});
     expect_selected_devices({"GPU.0"});
     // GPU.0 is never left by the selection, the CPU is compiled for the probe only, once
     EXPECT_CALL(*core,
@@ -1820,7 +1820,7 @@ TEST_F(AutoDynamicDeviceSelectionTest, utilizations_read_by_the_caller_replace_a
     EXPECT_EQ(result.device_name, "GPU.0");
 }
 
-TEST_F(AutoDynamicDeviceSelectionTest, without_the_adaptive_level_the_selection_is_followed_per_inference) {
+TEST_F(AutoDynamicDeviceSelectionTest, without_dynamic_adaptive_the_selection_is_followed_per_inference) {
     config.insert(ov::intel_auto::devices_utilization_threshold(std::map<std::string, unsigned>{{"GPU.0", 80}}));
     expect_selected_devices({"GPU.0", "CPU"});
     EXPECT_CALL(*core,

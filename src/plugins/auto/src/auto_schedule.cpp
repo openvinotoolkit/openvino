@@ -128,7 +128,7 @@ void AutoSchedule::init() {
         }
         m_dynamic_executor = m_plugin->get_executor_manager()->get_idle_cpu_streams_executor(
             ov::threading::IStreamsExecutor::Config{"AutoDynamicSchedule", 1, 0});
-        if (m_context->m_adaptive_goal.level != AdaptiveLevel::Off) {
+        if (m_context->m_dynamic_adaptive) {
             auto devices = m_context->m_device_priorities;
             if (m_context->m_low_power_device) {
                 devices.push_back(*m_context->m_low_power_device);
@@ -141,8 +141,7 @@ void AutoSchedule::init() {
                 [thresholds = m_context->m_selection_policy.utilization_thresholds](const Utilizations& utilizations) {
                     return threshold_headroom(utilizations, thresholds);
                 });
-            LOG_INFO_TAG("[dynamic] adaptive level %s, the utilization is refreshed in the background",
-                         to_string(m_context->m_adaptive_goal.level));
+            LOG_INFO_TAG("[dynamic] adaptive device selection is on, the utilization is refreshed in the background");
         }
         LOG_INFO_TAG("[dynamic] device is re-selected for every inference, inference is serialized per compiled model");
     }
@@ -644,7 +643,7 @@ void AutoSchedule::end_dynamic_dispatch() {
 
 void AutoSchedule::dispatch_dynamic_task(ov::threading::Task& pipeline_task, const DeviceName& preferred_device) {
     try {
-        if (m_context->m_adaptive_goal.level != AdaptiveLevel::Off) {
+        if (m_context->m_dynamic_adaptive) {
             record_last_inference(std::chrono::steady_clock::now());
         }
         DynamicSelection selection;
@@ -763,7 +762,7 @@ std::vector<DeviceName> names_of(const std::vector<DeviceInformation>& devices) 
 }  // namespace
 
 AutoSchedule::DynamicSelection AutoSchedule::select_dynamic_device() {
-    if (m_context->m_adaptive_goal.level != AdaptiveLevel::Off) {
+    if (m_context->m_dynamic_adaptive) {
         return select_adaptive_device();
     }
     const auto start_time = std::chrono::steady_clock::now();
@@ -1182,12 +1181,12 @@ AutoSchedule::DynamicSelection AutoSchedule::select_adaptive_device() {
             continue;
         }
         const auto* other_context = find_device_context(other.name);
-        if (m_context->m_adaptive_goal.level == AdaptiveLevel::On && !(other_context && other_context->is_ready()) &&
+        if (m_context->m_dynamic_adaptive && !(other_context && other_context->is_ready()) &&
             exploration.home_run >= m_exploration.config().stable_samples) {
             start_background_compile(info_of(other.name), now);
         }
         if (!can_probe(other.name)) {
-            if (m_exploration.in_round() && m_context->m_adaptive_goal.level == AdaptiveLevel::On) {
+            if (m_exploration.in_round() && m_context->m_dynamic_adaptive) {
                 exploration.waiting++;
             }
             continue;
@@ -1473,7 +1472,7 @@ AutoSchedule::~AutoSchedule() {
     }
     if (dynamic_executor) {
         std::string adaptive;
-        if (m_context->m_adaptive_goal.level != AdaptiveLevel::Off) {
+        if (m_context->m_dynamic_adaptive) {
             adaptive = "probes:" + std::to_string(m_exploration.probes()) +
                        ", probe requests:" + std::to_string(m_exploration.probe_requests()) + ", estimates: " +
                        m_estimates.describe(names_of(m_context->m_device_priorities), std::chrono::steady_clock::now());

@@ -115,18 +115,18 @@ public:
     }
 };
 
-class AdaptiveLevelValidator : public BaseValidator {
+class DynamicAdaptiveValidator : public BaseValidator {
 public:
     bool is_valid(const ov::Any& v) const override {
         try {
-            return parse_adaptive_level(v.as<std::string>()).has_value();
+            return parse_dynamic_adaptive(v.as<std::string>()).has_value();
         } catch (const ov::Exception&) {
             return false;
         }
     }
 
     ov::Any convert(const ov::Any& v) const override {
-        return ov::Any(std::string(to_string(*parse_adaptive_level(v.as<std::string>()))));
+        return ov::Any(std::string(*parse_dynamic_adaptive(v.as<std::string>()) ? "ON" : "OFF"));
     }
 };
 

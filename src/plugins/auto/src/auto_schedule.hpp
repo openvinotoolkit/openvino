@@ -126,7 +126,7 @@ private:
     std::deque<std::pair<ov::threading::Task, DeviceName>>               m_gate_pending_tasks;
     DecisionLog                                                          m_decision_log;
     SwitchPolicy m_switch_policy;
-    // the members below belong to the dynamic dispatch thread and are only used with the adaptive level set
+    // the members below belong to the dynamic dispatch thread and are only used with dynamic adaptive selection on
     struct Probe {
         DeviceInformation device;
         // requests routed to the probed device so far
@@ -169,7 +169,7 @@ private:
     DeviceName m_last_dispatched;
     std::string m_last_allowed;
     SwitchReason m_last_stay_reason = SwitchReason::Unchanged;
-    // keeps the utilization of the devices fresh in the background, only with the adaptive level set
+    // keeps the utilization of the devices fresh in the background, only with dynamic adaptive selection on
     std::shared_ptr<SignalHub::Subscription> m_telemetry_subscription;
 };
 } // namespace auto_plugin
