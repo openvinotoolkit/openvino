@@ -1,0 +1,13 @@
+
+OpenVINO ONNX Frontend:Ó
+s
+queryoutput-MultiHeadAttention_24_packed_qkv_dynamic_rank"MultiHeadAttention*
+	num_heads :com.microsoft/multi_head_attention_24_packed_qkv_dynamic_rankZ
+query
+b
+output
+
+
+
+BB
+com.microsoft

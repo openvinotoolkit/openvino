@@ -164,6 +164,12 @@ TEST(ONNXFeConvertException, exception_if_multi_head_attention_packed_qkv_rank3)
                     testing::HasSubstr("Packed QKV format requires 'query' of rank 5"));
 }
 
+TEST(ONNXFeConvert, multi_head_attention_packed_qkv_dynamic_rank_not_rejected) {
+    // 'query' has entirely unknown rank; the Split/Reshape/Transpose path downstream specializes
+    // it to rank 5 at runtime, so conversion must not fail the static-rank check.
+    OV_ASSERT_NO_THROW(convert_model("com.microsoft/multi_head_attention_24_packed_qkv_dynamic_rank.onnx"));
+}
+
 TEST(ONNXFeConvertException, exception_if_multi_head_attention_present_with_cross_attention) {
     OV_EXPECT_THROW(convert_model("com.microsoft/multi_head_attention_24_bad_present_with_cross_attn.onnx"),
                     ov::AssertFailure,
