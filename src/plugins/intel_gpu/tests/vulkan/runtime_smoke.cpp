@@ -68,7 +68,14 @@ TEST_F(VulkanRuntimeSmoke, AdvertisesOnlyAvailableProperties) {
     EXPECT_EQ(std::find(properties.begin(), properties.end(), ov::cache_dir.name()), properties.end());
     EXPECT_THROW(m_core.set_property(m_device_name, ov::enable_profiling(true)), ov::Exception);
     EXPECT_GT(m_core.get_property(m_device_name, ov::intel_gpu::device_max_alloc_mem_size), 0U);
-    EXPECT_EQ(m_core.get_property(m_device_name, ov::compatibility_check), ov::CompatibilityCheck::UNSUPPORTED);
+}
+
+TEST_F(VulkanRuntimeSmoke, ReportsModelCompatibility) {
+    const ov::AnyMap empty_requirements{{ov::runtime_requirements.name(), std::string{}}};
+    const ov::AnyMap model_requirements{{ov::runtime_requirements.name(), std::string{"model requirements"}}};
+    EXPECT_EQ(m_core.get_property(m_device_name, ov::compatibility_check), ov::CompatibilityCheck::NOT_APPLICABLE);
+    EXPECT_EQ(m_core.get_property(m_device_name, ov::compatibility_check, empty_requirements), ov::CompatibilityCheck::NOT_APPLICABLE);
+    EXPECT_EQ(m_core.get_property(m_device_name, ov::compatibility_check, model_requirements), ov::CompatibilityCheck::UNSUPPORTED);
 }
 
 TEST_F(VulkanRuntimeSmoke, RejectsUnavailablePciInfo) {

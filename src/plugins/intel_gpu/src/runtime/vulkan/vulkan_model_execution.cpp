@@ -47,8 +47,12 @@ void Plugin::update_config(ExecutionConfig& config, const ov::AnyMap& user_confi
 
 // Model-capable implementations use per-device plugin state for batch metrics.
 // NOLINTNEXTLINE(readability-convert-member-functions-to-static)
-ov::Any Plugin::get_model_metric(const std::string& name, const ov::AnyMap& /*options*/, const cldnn::device_info& /*device_info*/) const {
+ov::Any Plugin::get_model_metric(const std::string& name, const ov::AnyMap& options, const cldnn::device_info& /*device_info*/) const {
     if (name == ov::compatibility_check) {
+        const auto requirements = options.find(ov::runtime_requirements.name());
+        if (requirements == options.end() || requirements->second.as<std::string>().empty()) {
+            return ov::CompatibilityCheck::NOT_APPLICABLE;
+        }
         return ov::CompatibilityCheck::UNSUPPORTED;
     }
     return {};

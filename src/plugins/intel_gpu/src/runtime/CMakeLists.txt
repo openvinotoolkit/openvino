@@ -98,6 +98,8 @@ if(OV_GPU_RT STREQUAL "VULKAN")
     include(CMakePushCheckState)
     cmake_push_check_state(RESET)
     set(CMAKE_REQUIRED_LIBRARIES Vulkan::Vulkan)
+    # Recheck on every configure to account for SDK changes.
+    unset(OV_GPU_VULKAN_HAS_RESULT_HELPER CACHE)
     check_cxx_source_compiles([=[
         #include <vulkan/vk_enum_string_helper.h>
         int main() {

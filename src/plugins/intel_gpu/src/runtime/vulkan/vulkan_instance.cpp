@@ -12,6 +12,19 @@
 
 namespace cldnn {
 namespace vulkan {
+namespace {
+
+#ifdef VK_KHR_portability_enumeration
+constexpr const char* portability_enumeration_extension = VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME;
+constexpr VkInstanceCreateFlags enumerate_portability = VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
+#else
+// The first Vulkan 1.3 headers predate VK_KHR_portability_enumeration.
+// Use the extension's ABI values when the loader advertises it.
+constexpr const char* portability_enumeration_extension = "VK_KHR_portability_enumeration";
+constexpr VkInstanceCreateFlags enumerate_portability = 0x00000001;
+#endif
+
+}  // namespace
 
 vulkan_instance::ptr vulkan_instance::create() {
     const auto extensions =
@@ -20,14 +33,14 @@ vulkan_instance::ptr vulkan_instance::create() {
         });
 
     const auto has_portability_enumeration = std::any_of(extensions.begin(), extensions.end(), [](const auto& extension) {
-        return std::string(extension.extensionName) == VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME;
+        return std::string(extension.extensionName) == portability_enumeration_extension;
     });
 
     std::vector<const char*> enabled_extensions;
     VkInstanceCreateFlags flags = 0;
     if (has_portability_enumeration) {
-        enabled_extensions.push_back(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME);
-        flags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
+        enabled_extensions.push_back(portability_enumeration_extension);
+        flags |= enumerate_portability;
     }
 
     VkApplicationInfo application_info{};
@@ -45,7 +58,7 @@ vulkan_instance::ptr vulkan_instance::create() {
     create_info.enabledExtensionCount = static_cast<uint32_t>(enabled_extensions.size());
     create_info.ppEnabledExtensionNames = enabled_extensions.empty() ? nullptr : enabled_extensions.data();
 
-    auto instance = ptr(new vulkan_instance(VK_NULL_HANDLE, has_portability_enumeration));
+    auto instance = ptr(new vulkan_instance());
     VkInstance handle = VK_NULL_HANDLE;
     const auto result = vkCreateInstance(&create_info, nullptr, &handle);
     if (result == VK_ERROR_INCOMPATIBLE_DRIVER || result == VK_ERROR_INITIALIZATION_FAILED) {

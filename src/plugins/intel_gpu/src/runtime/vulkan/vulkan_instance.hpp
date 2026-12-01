@@ -27,17 +27,10 @@ public:
         return _instance;
     }
 
-    bool portability_enumeration_enabled() const {
-        return _portability_enumeration_enabled;
-    }
-
 private:
-    vulkan_instance(VkInstance instance, bool portability_enumeration_enabled)
-        : _instance(instance),
-          _portability_enumeration_enabled(portability_enumeration_enabled) {}
+    vulkan_instance() = default;
 
     VkInstance _instance = VK_NULL_HANDLE;
-    bool _portability_enumeration_enabled = false;
 };
 
 }  // namespace vulkan
