@@ -804,8 +804,8 @@ protected:
         _outputs[0] = std::move(buffer);
     }
 
-private:
-    bool do_allocate_memory(typed_node const& typ_node) {
+    // Reads only typ_node (no this): usable by derived constructors to decide the allocation before the base is constructed.
+    static bool do_allocate_memory(typed_node const& typ_node) {
         if (typ_node.get_output_layout().is_dynamic() && !typ_node.get_output_layout().has_upper_bound()) {
                 return false;
         }
