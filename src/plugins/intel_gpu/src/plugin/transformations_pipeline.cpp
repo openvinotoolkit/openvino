@@ -993,6 +993,9 @@ void TransformationsPipeline::apply_activation_scaling_transformations(const std
         //   (b) meets a constant, or (c) has max|Z| > 64 (heuristic: the 0.02 test tolerance fails at 100), while no
         //       scaled layer (MatMul, Convolution, MOECompressed) feeds its data. Kept, it is no dequantization for the
         //       next Add, which then moves the scale-up of its other input.
+        // With a constant other input b, a scalar scale S >= 1 still moves when only normalizations (or ShapeOf) take the
+        // Add: no Add follows, and EliminateScalarMul removes S, so a normalization takes y + b / S instead of S * y + b,
+        // which can overflow f16.
         // Data fed by a scaled layer carries a scale-up whose zero point is an activation bias, so it may move. Data behind
         // a normalization or (Log)Softmax carries none: the normalization consumes the scale-up (EliminateScalarMul), and
         // LPT moves no dequantization through (Log)Softmax.
@@ -1020,7 +1023,28 @@ void TransformationsPipeline::apply_activation_scaling_transformations(const std
                 });
             return found;
         };
-        pass_config->set_callback<AddTransformation>([&infer_precision, depends_on_scaled_layer](const std::shared_ptr<const ov::Node>& node) -> bool {
+        // The moved scale is a scalar >= 1 and the Add feeds only the data input of normalizations or ShapeOf, also through a
+        // Convert: EliminateScalarMul removes the scale there.
+        const auto scale_eliminated_below = [](const std::shared_ptr<const ov::Node>& add, const FakeQuantizeDequantization& moved) {
+            const auto& scale = moved.multiplyConstant;
+            if (scale == nullptr || ov::shape_size(scale->get_shape()) != 1 || scale->cast_vector<float>()[0] < 1.0F) {
+                return false;
+            }
+            const auto takes_scale = [](const ov::Input<ov::Node>& input) {
+                return input.get_index() == 0 &&
+                       ov::is_type_any_of<ov::op::internal::RMS, ov::op::v6::MVN, ov::op::v12::GroupNormalization, ov::op::util::ShapeOfBase>(input.get_node());
+            };
+            const auto consumers = add->get_output_target_inputs(0);
+            return std::all_of(consumers.begin(), consumers.end(), [&takes_scale](const ov::Input<ov::Node>& input) {
+                if (!ov::is_type<ov::op::v0::Convert>(input.get_node())) {
+                    return takes_scale(input);
+                }
+                const auto convert_consumers = input.get_node()->get_output_target_inputs(0);
+                return std::all_of(convert_consumers.begin(), convert_consumers.end(), takes_scale);
+            });
+        };
+        pass_config->set_callback<AddTransformation>([&infer_precision, depends_on_scaled_layer, scale_eliminated_below](
+                                                         const std::shared_ptr<const ov::Node>& node) -> bool {
             const auto dq0 = NetworkHelper::getDequantization(node, {infer_precision}, 0);
             const auto dq1 = NetworkHelper::getDequantization(node, {infer_precision}, 1);
             if (dq0.empty() && dq1.empty()) {
@@ -1040,6 +1064,9 @@ void TransformationsPipeline::apply_activation_scaling_transformations(const std
             const auto& moved = (moved_port == 0) ? dq0 : dq1;
             const auto& other = (moved_port == 0) ? dq1 : dq0;
 
+            if ((in0_const || in1_const) && scale_eliminated_below(node, moved)) {
+                return false;
+            }
             const auto convert =
                 moved.convert != nullptr ? moved.convert
                                          : ov::as_type_ptr<ov::op::v0::Convert>(moved.data.get_node_shared_ptr());
