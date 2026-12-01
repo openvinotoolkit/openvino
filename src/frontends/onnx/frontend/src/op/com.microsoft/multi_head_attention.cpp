@@ -161,7 +161,7 @@ std::tuple<ov::OutputVector, QkvFormat> prepare_qkv(const ov::frontend::onnx::No
         // In this case input[0] should have shape (batch_size, kv_sequence_length, num_heads, 3, head_size)
         auto q_rank = inputs[0].get_partial_shape().rank();
         CHECK_VALID_NODE(node,
-                         q_rank.is_dynamic() || q_rank.get_length() == 5,
+                         q_rank.compatible(5),
                          "Packed QKV format requires 'query' of rank 5 (batch, seq, num_heads, 3, head_size), got "
                          "rank: ",
                          q_rank);
@@ -181,7 +181,7 @@ std::tuple<ov::OutputVector, QkvFormat> prepare_qkv(const ov::frontend::onnx::No
         // In this case input[1] should have shape (batch_size, kv_sequence_length, num_heads, 2, head_size)
         auto kv_rank = inputs[1].get_partial_shape().rank();
         CHECK_VALID_NODE(node,
-                         kv_rank.is_dynamic() || kv_rank.get_length() == 5,
+                         kv_rank.compatible(5),
                          "Packed KV format requires 'key' of rank 5 (batch, kv_seq, num_heads, 2, head_size), got "
                          "rank: ",
                          kv_rank);

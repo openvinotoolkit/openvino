@@ -170,6 +170,11 @@ TEST(ONNXFeConvert, multi_head_attention_packed_qkv_dynamic_rank_not_rejected) {
     OV_ASSERT_NO_THROW(convert_model("com.microsoft/multi_head_attention_24_packed_qkv_dynamic_rank.onnx"));
 }
 
+TEST(ONNXFeConvert, multi_head_attention_packed_kv_dynamic_rank_not_rejected) {
+    // Same as above, for the packed-KV ('key') format.
+    OV_ASSERT_NO_THROW(convert_model("com.microsoft/multi_head_attention_25_packed_kv_dynamic_rank.onnx"));
+}
+
 TEST(ONNXFeConvertException, exception_if_multi_head_attention_present_with_cross_attention) {
     OV_EXPECT_THROW(convert_model("com.microsoft/multi_head_attention_24_bad_present_with_cross_attn.onnx"),
                     ov::AssertFailure,
