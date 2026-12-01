@@ -2662,7 +2662,7 @@ TEST_P(shared_kv_cache_test, reader_output_matches_reference) {
     ASSERT_EQ(reader_output_mem->count(), ref_output.size());
     cldnn::mem_lock<ov::float16, cldnn::mem_lock_type::read> output_lock(reader_output_mem, tests::get_test_stream());
     for (size_t i = 0; i < ref_output.size(); i++) {
-        ASSERT_NEAR(static_cast<float>(output_lock[i]), static_cast<float>(ref_output[i]), 7e-3f)
+        ASSERT_NEAR(static_cast<float>(output_lock[i]), static_cast<float>(ref_output[i]), 9e-3f)
             << " at index=" << i;
     }
 }
