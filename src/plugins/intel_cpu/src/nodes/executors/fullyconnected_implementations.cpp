@@ -347,6 +347,30 @@ const std::vector<ExecutorImplementation<FCAttrs>>& getImplementations() {
                     context,
                     false);
             })
+#if defined(OV_CPU_WITH_KLEIDIAI)
+        OV_CPU_INSTANCE_KLEIDIAI(
+            "fullyconnected_kleidiai_sme2",
+            ExecutorType::Kleidiai,
+            OperationType::MatMul,
+            // supports
+            [](const FCConfig& config) -> bool {
+                VERIFY(noWeightsDecompression(config), UNSUPPORTED_WEIGHTS_DECOMPRESSION);
+                VERIFY(ov::with_cpu_arm_sme2(), UNSUPPORTED_ISA);
+                VERIFY(kleidiaiF32FCConfigSupported(config), UNSUPPORTED_BY_EXECUTOR);
+
+                return true;
+            },
+            // createOptimalConfig
+            [](const FCConfig& config) -> std::optional<executor::Config<FCAttrs>> {
+                return createOptimalConfigCommon(config,
+                                                 kleidiaiFCTypeMapping,
+                                                 dnnlFCLayoutConfig,
+                                                 fcMappingNotation);
+            },
+            AcceptsAnyShape<FCAttrs>,
+            CreateDefault<MatMulKleidiAIExecutor, FCAttrs>{}
+            )
+#endif
         OV_CPU_INSTANCE_ACL(
             "fullyconnected_acl",
             ExecutorType::Acl,
@@ -356,12 +380,6 @@ const std::vector<ExecutorImplementation<FCAttrs>>& getImplementations() {
                 VERIFY(noSparseDecompression(config), UNSUPPORTED_SPARSE_WEIGHTS);
                 VERIFY(noWeightsDecompression(config), UNSUPPORTED_WEIGHTS_DECOMPRESSION);
                 VERIFY(ACLFullyConnectedExecutor::supports(config), UNSUPPORTED_BY_EXECUTOR);
-
-#if defined(OV_CPU_WITH_KLEIDIAI)
-                if (ov::with_cpu_arm_sme2() && kleidiaiF32FCConfigSupported(config)) {
-                    return false;
-                }
-#endif
 
                 return true;
             },

@@ -58,15 +58,17 @@ TEST(KleidiAIFCRegression, DefaultFP32ImplementationPrioritizesKleidiAIOverACL) 
         GTEST_SKIP() << "SME2 is not available";
     }
 
-    using namespace ov::intel_cpu;
-    FCAttrs attrs;
-    MemoryDescArgs descs;
-    descs[ARG_SRC] = std::make_shared<CpuBlockedMemoryDesc>(ov::element::f32, Shape({2, 64}));
-    descs[ARG_WEI] = std::make_shared<CpuBlockedMemoryDesc>(ov::element::f32, Shape({17, 64}));
-    descs[ARG_BIAS] = std::make_shared<EmptyMemoryDesc>();
-    descs[ARG_DST] = std::make_shared<CpuBlockedMemoryDesc>(ov::element::f32, Shape({2, 17}));
+    ov::intel_cpu::FCAttrs attrs;
+    ov::intel_cpu::MemoryDescArgs descs;
+    descs[ov::intel_cpu::ARG_SRC] =
+        std::make_shared<ov::intel_cpu::CpuBlockedMemoryDesc>(ov::element::f32, ov::intel_cpu::Shape({2, 64}));
+    descs[ov::intel_cpu::ARG_WEI] =
+        std::make_shared<ov::intel_cpu::CpuBlockedMemoryDesc>(ov::element::f32, ov::intel_cpu::Shape({17, 64}));
+    descs[ov::intel_cpu::ARG_BIAS] = std::make_shared<ov::intel_cpu::EmptyMemoryDesc>();
+    descs[ov::intel_cpu::ARG_DST] =
+        std::make_shared<ov::intel_cpu::CpuBlockedMemoryDesc>(ov::element::f32, ov::intel_cpu::Shape({2, 17}));
 
-    const auto& implementations = getImplementations<FCAttrs>();
+    const auto& implementations = ov::intel_cpu::getImplementations<ov::intel_cpu::FCAttrs>();
     const auto hasImplementation = [&](const char* name) {
         return std::any_of(implementations.begin(), implementations.end(), [&](const auto& implementation) {
             return std::string_view(implementation.name()) == name;
@@ -76,9 +78,17 @@ TEST(KleidiAIFCRegression, DefaultFP32ImplementationPrioritizesKleidiAIOverACL) 
         GTEST_SKIP() << "ACL FullyConnected implementation is not enabled";
     }
 
-    const auto suitableImplementations = ExecutorFactory<FCAttrs>::filter(attrs, descs);
+    const auto suitableImplementations = ov::intel_cpu::ExecutorFactory<ov::intel_cpu::FCAttrs>::filter(attrs, descs);
     ASSERT_FALSE(suitableImplementations.empty());
-    EXPECT_STREQ(suitableImplementations.front().get().name(), "fullyconnected_kleidiai");
+    const auto hasSuitableImplementation = [&](const char* name) {
+        return std::any_of(suitableImplementations.begin(),
+                           suitableImplementations.end(),
+                           [&](const auto& implementation) {
+                               return std::string_view(implementation.get().name()) == name;
+                           });
+    };
+    EXPECT_STREQ(suitableImplementations.front().get().name(), "fullyconnected_kleidiai_sme2");
+    EXPECT_TRUE(hasSuitableImplementation("fullyconnected_acl"));
 }
 #    endif
 
