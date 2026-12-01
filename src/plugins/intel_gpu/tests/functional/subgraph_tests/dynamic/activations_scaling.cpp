@@ -25,6 +25,7 @@
 #include "openvino/op/scaled_dot_product_attention.hpp"
 #include "openvino/op/slice.hpp"
 #include "openvino/op/softmax.hpp"
+#include "openvino/op/squeeze.hpp"
 #include "openvino/op/subtract.hpp"
 #include "openvino/op/transpose.hpp"
 #include "openvino/op/unsqueeze.hpp"
@@ -884,11 +885,20 @@ INSTANTIATE_TEST_SUITE_P(smoke_ActivationsScalingShiftedAddInput,
                          ::testing::Combine(::testing::Values(true, false), ::testing::Values(size_t{0}, size_t{1})),
                          ActivationsScalingShiftedAddInput::getTestCaseName);
 
+// Layout op between the constant Add and the RMS
+enum class LayoutOp { none, reshape, transpose, squeeze, unsqueeze };
+
+// (Multiply and Add kept in f32, layout op between the Add and the RMS)
+using ConstantAddIntoRMSParams = std::tuple<bool, LayoutOp>;
+
 // An activation that no scaled layer feeds is scaled and shifted by constants and normalized, RMS(x * 40 + 128). The
 // product exceeds the f16 range for |x| > 65504 / 40 (about 1638), x itself doesn't. The activations scaling LPT run moves
 // the scale through the Add, (x + 3.2) * 40, and EliminateScalarMul removes it in front of the RMS, rescaling eps. Kept,
-// the Add takes x * 40 in f16 and the RMS returns NaN. The test parameter keeps the Multiply and the Add in f32, so that a
-// Convert to f16 is between the Add and the RMS: kept, the Add gives a sum that the Convert overflows.
+// the Add takes x * 40 in f16 and the RMS returns NaN. The test parameters keep the Multiply and the Add in f32, so that
+// a Convert to f16 is between the Add and the RMS: kept, the Add gives a sum that the Convert overflows. They can also put
+// a Reshape, Transpose, Squeeze or Unsqueeze between the Add and the RMS, which LPT moves the scale through. Behind an f32
+// Add, the plugin converts to f16 after the Reshape, so the Convert is then between the Reshape and the RMS. The Squeeze
+// takes a rank-4 input because NopElimination turns a Squeeze of {?, ?, 64} into a Reshape.
 //
 //         x
 //         |
@@ -896,13 +906,26 @@ INSTANTIATE_TEST_SUITE_P(smoke_ActivationsScalingShiftedAddInput,
 //         |
 //      Add(128)
 //         |
-//     [Convert]   (the Multiply and the Add kept in f32)
+//    [layout op]    (Reshape to {1, 4, 128}, Transpose {1, 0, 2}, Squeeze or Unsqueeze of axis 0)
+//         |
+//     [Convert]     (the Multiply and the Add kept in f32)
 //         |
 //        RMS
-class ActivationsScalingConstantAddIntoRMS : public testing::WithParamInterface<bool>, virtual public ov::test::SubgraphBaseTest {
+class ActivationsScalingConstantAddIntoRMS : public testing::WithParamInterface<ConstantAddIntoRMSParams>, virtual public ov::test::SubgraphBaseTest {
 public:
-    static std::string getTestCaseName(const testing::TestParamInfo<bool>& obj) {
-        return obj.param ? "f32_add" : "f16_add";
+    static std::string getTestCaseName(const testing::TestParamInfo<ConstantAddIntoRMSParams>& obj) {
+        const auto& [f32_add, layout_op] = obj.param;
+        std::string name = f32_add ? "f32_add" : "f16_add";
+        if (layout_op == LayoutOp::reshape) {
+            name += "_reshape";
+        } else if (layout_op == LayoutOp::transpose) {
+            name += "_transpose";
+        } else if (layout_op == LayoutOp::squeeze) {
+            name += "_squeeze";
+        } else if (layout_op == LayoutOp::unsqueeze) {
+            name += "_unsqueeze";
+        }
+        return name;
     }
 
 protected:
@@ -910,7 +933,12 @@ protected:
 
     void SetUp() override {
         targetDevice = ov::test::utils::DEVICE_GPU;
-        init_input_shapes({{{-1, -1, hidden_size}, {{1, 8, hidden_size}}}});
+        const auto& [f32_add, layout_op] = GetParam();
+        if (layout_op == LayoutOp::squeeze) {
+            init_input_shapes({{{-1, -1, -1, hidden_size}, {{1, 1, 8, hidden_size}}}});
+        } else {
+            init_input_shapes({{{-1, -1, hidden_size}, {{1, 8, hidden_size}}}});
+        }
         inType = outType = ov::element::f32;
         abs_threshold = 0.02f;
         configuration.insert(ov::hint::inference_precision(ov::element::f16));
@@ -919,13 +947,29 @@ protected:
         const auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, inputDynamicShapes[0]);
         const auto product = std::make_shared<ov::op::v1::Multiply>(input, ov::op::v0::Constant::create(ov::element::f32, ov::Shape{}, {40.f}));
         const auto sum = std::make_shared<ov::op::v1::Add>(product, ov::op::v0::Constant::create(ov::element::f32, ov::Shape{}, {128.f}));
-        if (GetParam()) {
+        if (f32_add) {
             ov::disable_conversion(product, ov::element::f16);
             ov::disable_conversion(sum, ov::element::f16);
         }
 
-        function =
-            std::make_shared<ov::Model>(ov::OutputVector{make_rms(sum, hidden_size, 2)}, ov::ParameterVector{input}, "ActivationsScalingConstantAddIntoRMS");
+        std::shared_ptr<ov::Node> normalized = sum;
+        int64_t normalized_size = hidden_size;
+        const auto axis_0 = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {0});
+        if (layout_op == LayoutOp::reshape) {
+            normalized_size = 2 * hidden_size;
+            const auto shape = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{3}, std::vector<int64_t>{1, 4, normalized_size});
+            normalized = std::make_shared<ov::op::v1::Reshape>(sum, shape, false);
+        } else if (layout_op == LayoutOp::transpose) {
+            normalized = std::make_shared<ov::op::v1::Transpose>(sum, ov::op::v0::Constant::create(ov::element::i64, ov::Shape{3}, {1, 0, 2}));
+        } else if (layout_op == LayoutOp::squeeze) {
+            normalized = std::make_shared<ov::op::v0::Squeeze>(sum, axis_0);
+        } else if (layout_op == LayoutOp::unsqueeze) {
+            normalized = std::make_shared<ov::op::v0::Unsqueeze>(sum, axis_0);
+        }
+
+        function = std::make_shared<ov::Model>(ov::OutputVector{make_rms(normalized, normalized_size, 2)},
+                                               ov::ParameterVector{input},
+                                               "ActivationsScalingConstantAddIntoRMS");
     }
 
     void generate_inputs(const std::vector<ov::Shape>& target_input_static_shapes) override {
@@ -947,6 +991,12 @@ TEST_P(ActivationsScalingConstantAddIntoRMS, Inference) {
 
 INSTANTIATE_TEST_SUITE_P(smoke_ActivationsScalingConstantAddIntoRMS,
                          ActivationsScalingConstantAddIntoRMS,
-                         ::testing::Values(false, true),
+                         ::testing::Values(ConstantAddIntoRMSParams{false, LayoutOp::none},
+                                           ConstantAddIntoRMSParams{true, LayoutOp::none},
+                                           ConstantAddIntoRMSParams{false, LayoutOp::reshape},
+                                           ConstantAddIntoRMSParams{true, LayoutOp::reshape},
+                                           ConstantAddIntoRMSParams{false, LayoutOp::transpose},
+                                           ConstantAddIntoRMSParams{false, LayoutOp::squeeze},
+                                           ConstantAddIntoRMSParams{false, LayoutOp::unsqueeze}),
                          ActivationsScalingConstantAddIntoRMS::getTestCaseName);
 } // namespace
