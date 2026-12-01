@@ -383,7 +383,7 @@ public:
         }
 
         // oneDNN in-place post-op (sum or binary_mul_inplace): dep's output aliases the buffer of its eltwise input
-        if (auto idx = onednn_eltwise_fusing_helpers::get_reused_eltwmem_idx(*dep); idx != -1) {
+        if (auto idx = onednn_eltwise_fusing_helpers::get_reused_eltwmem_idx_post_freeze(*dep); idx != -1) {
             add_memory_dependency(node, &dep->get_dependency(idx));
             add_memory_dependency(&dep->get_dependency(idx), node);
         }

@@ -3,6 +3,7 @@
 //
 
 #include "program_helpers.h"
+#include <atomic>
 #include "intel_gpu/graph/program.hpp"
 #include "adaptive_pooling_inst.h"
 #include "arg_max_min_inst.h"
@@ -357,8 +358,16 @@ bool reader_is_unmodeled(const program_node& u) {
     return u.get_selected_impl() != nullptr && u.get_selected_impl()->is_cpu();
 }
 
+#ifndef NDEBUG
+std::atomic<uint64_t> g_reachability_sum_verdict_calls{0};
+std::atomic<bool> g_post_freeze_disabled_for_test{false};
+#endif
+
 sum_chain_verdict reachability_sum_verdict(const program_node& p_node, const program_node& dep_node, int32_t dep_port,
                                            program_helpers::view_resolution mode) {
+#ifndef NDEBUG
+    g_reachability_sum_verdict_calls.fetch_add(1, std::memory_order_relaxed);
+#endif
     if (p_node.is_in_shape_of_subgraph() || dep_node.is_in_shape_of_subgraph()) {
         return sum_chain_verdict::unmodeled;
     }
@@ -784,6 +793,66 @@ int32_t onednn_eltwise_fusing_helpers::get_reused_eltwmem_idx(const program_node
         }
     }
     return -1;   // if -1, no reused input memory
+}
+
+#ifndef NDEBUG
+uint64_t onednn_eltwise_fusing_helpers::debug_reachability_sum_verdict_calls() {
+    return g_reachability_sum_verdict_calls.load(std::memory_order_relaxed);
+}
+void onednn_eltwise_fusing_helpers::debug_set_post_freeze_disabled(bool disabled) {
+    g_post_freeze_disabled_for_test.store(disabled, std::memory_order_relaxed);
+}
+#endif
+
+// C5: the same query as get_reused_eltwmem_idx for callers that run after the F5 re-freeze (refreeze_onednn_inplace_post_ops is the last
+// graph mutation before prepare_memory_dependencies). For a static node the live result is "frozen AND live" (M8), and a frozen sum implies a
+// live exact sum (asserted by F5 D1 in Debug, enforced by I-F5-3 in Release), so the sum clause reads the frozen entry instead of re-running
+// the (unbounded) reachability walk for every (node, dependency) pair. Dynamic nodes and every case where the freeze is not authoritative
+// keep the live query.
+int32_t onednn_eltwise_fusing_helpers::get_reused_eltwmem_idx_post_freeze(const program_node& node) {
+#ifdef ENABLE_ONEDNN_FOR_GPU
+    const auto& prog = node.get_program();
+#ifndef NDEBUG
+    const bool disabled_for_test = g_post_freeze_disabled_for_test.load(std::memory_order_relaxed);
+#else
+    const bool disabled_for_test = false;
+#endif
+    if (disabled_for_test || !unbounded_sum_chain_enabled(node) || !prog.has_resolved_inplace_conflicts() || prog.is_loaded_from_cache()) {
+        return get_reused_eltwmem_idx(node);
+    }
+    if (node.get_preferred_impl_type() != impl_types::onednn) {
+        return -1;
+    }
+    const auto& spec0 = node.get_port_binding(0);
+    if (spec0.anchor == provider_anchor::downstream_holder && spec0.relation == alias_relation::slice_write) {
+        return -1;  // G-R1
+    }
+    for (const auto& fused_op : node.get_fused_primitives()) {
+        if (fused_op.is_type<eltwise>() && fused_op.deps.size() == 1) {
+            const auto mode = fused_op.typed_desc<eltwise>()->mode;
+            bool reuse_eligible = false;
+            if (mode == eltwise_mode::sum) {
+                reuse_eligible = node.is_dynamic() ? get_add_fusing_type(node, fused_op) == add_fusing_type::sum
+                                                   : is_frozen_inplace_post_op(node, fused_op.outer_dep_start_idx, eltwise_mode::sum);
+            } else if (mode == eltwise_mode::prod) {
+                reuse_eligible = can_use_mul_inplace(node, fused_op);
+            }
+            if (!reuse_eligible || !fused_op.has_outer_dep())
+                continue;
+            const alias_relation want_rel = (mode == eltwise_mode::sum) ? alias_relation::overwrite_mandatory : alias_relation::overwrite_optional;
+            if (spec0.is_own_storage() || spec0.relation != want_rel || spec0.anchor != provider_anchor::input_dep ||
+                spec0.edge_idx != fused_op.outer_dep_start_idx) {
+                continue;
+            }
+            if (!node.is_dynamic() && !is_frozen_inplace_post_op(node, fused_op.outer_dep_start_idx, mode))
+                continue;
+            return fused_op.outer_dep_start_idx;
+        }
+    }
+    return -1;
+#else
+    return get_reused_eltwmem_idx(node);
+#endif
 }
 
 void program_helpers::default_propose_inplace_bindings(program_node& node) {

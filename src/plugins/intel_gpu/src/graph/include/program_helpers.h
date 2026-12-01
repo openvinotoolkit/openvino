@@ -192,6 +192,14 @@ struct onednn_eltwise_fusing_helpers {
     // Index of the dependency whose buffer dst may alias, or -1. For a static node the fused op's frozen oneDNN post-op type must agree
     // (M8), so the result is "frozen AND live". Binding points must additionally ask primitive_inst::reused_eltw_alias_allowed().
     static int32_t get_reused_eltwmem_idx(const program_node& node);
+    // C5: same result as get_reused_eltwmem_idx, for callers after the F5 re-freeze; reads the frozen sum entry instead of the live reachability
+    // walk when the freeze is authoritative (unbounded sum chain on, conflicts resolved, not loaded from cache), else falls back to the live query.
+    static int32_t get_reused_eltwmem_idx_post_freeze(const program_node& node);
+#ifndef NDEBUG
+    // Debug-only test hooks: number of reachability_sum_verdict calls; force get_reused_eltwmem_idx_post_freeze to use the live query.
+    static uint64_t debug_reachability_sum_verdict_calls();
+    static void debug_set_post_freeze_disabled(bool disabled);
+#endif
     // The frozen oneDNN post-op list (add_onednn_optimization_attributes, possibly downgraded by refreeze_onednn_inplace_post_ops) holds an
     // in-place post-op for the fused op whose outer dependency is outer_dep_idx: sum / optimized_sum for mode == sum, binary_mul_inplace for
     // prod. Always false without oneDNN.

@@ -31,8 +31,23 @@ using namespace cldnn;
 #    endif
 #endif
 
+#if defined(F5_DEBUG_CHECKS) && defined(ENABLE_ONEDNN_FOR_GPU)
+// C5 Debug check: the post-freeze read of the frozen sum result equals the live query for every node. Never evaluated per call inside
+// memory_dependency_pass::add_memory_dependency (the live query is the unbounded reachability walk).
+static void check_post_freeze_equals_live(program& p, const char* where) {
+    for (const auto& node : p.get_processing_order()) {
+        OPENVINO_ASSERT(onednn_eltwise_fusing_helpers::get_reused_eltwmem_idx_post_freeze(*node) ==
+                            onednn_eltwise_fusing_helpers::get_reused_eltwmem_idx(*node),
+                        "[GPU] C5: get_reused_eltwmem_idx_post_freeze differs from the live get_reused_eltwmem_idx for node ", node->id(), " at ", where);
+    }
+}
+#endif
+
 void basic_memory_dependencies::run(program& p) {
     OV_ITT_SCOPED_TASK(ov::intel_gpu::itt::domains::intel_gpu_plugin, "pass::BasicMemoryDependencies");
+#if defined(F5_DEBUG_CHECKS) && defined(ENABLE_ONEDNN_FOR_GPU)
+    check_post_freeze_equals_live(p, "basic_memory_dependencies entry");
+#endif
     auto itr = p.get_processing_order().begin();
     std::vector<size_t> past_outputs;
     size_t owner_diff_count = 0;
@@ -188,5 +203,6 @@ void basic_memory_dependencies::run(program& p) {
                             " but basic_memory_dependencies did not mark it as the in-place writer");
         }
     }
+    check_post_freeze_equals_live(p, "basic_memory_dependencies end");
 #endif  // F5_DEBUG_CHECKS
 }
