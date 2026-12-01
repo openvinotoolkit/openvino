@@ -45,6 +45,7 @@ ze_usm_resource ze_import_usm(cl_mem ocl_buffer, ze_context_resource context, bo
 
 /// @brief Import Level Zero image resource from OpenCL image object.
 /// @param ocl_image OpenCL image object handle.
+/// @param device Selected Level Zero device whose corresponding image should be imported.
 /// @param is_borrowed If true, the resource will not release the OpenCL handle when destroyed.
 /// @return Level Zero image resource extracted from OpenCL image object handle.
 ze_image_resource ze_import_image(cl_mem ocl_image, ze_device_handle_t device, bool is_borrowed = true);
