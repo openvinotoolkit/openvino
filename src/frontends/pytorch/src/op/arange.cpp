@@ -162,7 +162,14 @@ OutputVector translate_arange_fx(const NodeContext& context) {
     step = input_squeeze(step);
     auto range = context.mark_node(std::make_shared<v4::Range>(start, end, step, dtype));
     if (!context.has_attribute("dtype")) {
-        range = context.mark_node(std::make_shared<v1::ConvertLike>(range, context.get_input(0)));
+        // Without dtype, torch.arange returns the default float type if any of start, end or step
+        // is a floating-point value, so only fall back to the input type when all of them are integers.
+        auto is_real = [](const Output<Node>& input) {
+            return input.get_element_type().is_real();
+        };
+        if (!is_real(start) && !is_real(end) && !is_real(step)) {
+            range = context.mark_node(std::make_shared<v1::ConvertLike>(range, context.get_input(0)));
+        }
     }
     return {range};
 };
