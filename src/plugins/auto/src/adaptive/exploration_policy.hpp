@@ -6,6 +6,7 @@
 
 #include <chrono>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -26,7 +27,8 @@ struct ExplorationConfig {
     size_t stable_samples = 16;
     std::chrono::milliseconds min_interval{2000};
     std::chrono::milliseconds max_interval{30000};
-    // share of the requests probes may take, one probe ahead of it is allowed
+    // share of the time probes may take, one probe ahead of it is allowed; the first round of an evaluation does not
+    // keep to it for a device that has no estimate
     double budget = 0.02;
 };
 
@@ -41,8 +43,10 @@ struct ExplorationInput {
     Time now{};
     size_t home_run = 0;
     size_t inferences = 0;
-    // the devices that may be probed: allowed, compiled, not the home device
+    // the devices that may be probed: allowed, compiled, not the home device; in priority order
     std::vector<ProbeCandidate> candidates;
+    // devices of the evaluation that are still being compiled, to be probed once ready
+    size_t waiting = 0;
 };
 
 struct ProbeChoice {
@@ -63,7 +67,13 @@ public:
         m_probe_requests++;
     }
     // the probe changed what the selection knows (a device is faster, or no longer): look again soon
-    void on_probe_done(bool changed, Time now);
+    void on_probe_done(bool changed, Time now, std::chrono::microseconds took = {});
+    // the home device is in trouble: probe every other device once, in priority order, waiting for the ones being
+    // compiled; `forced` lets the round run over the budget
+    void start_round(Time now, const char* reason, bool forced);
+    bool in_round() const {
+        return m_round;
+    }
     // the home device changed: the others are looked at again soon
     void restart(Time now) {
         on_probe_done(true, now);
@@ -84,8 +94,14 @@ public:
     }
 
 private:
-    bool within_budget(size_t inferences) const;
+    bool within_budget(Time now) const;
     ExplorationConfig m_config;
+    Time m_start{};
+    std::chrono::microseconds m_probe_time{};
+    bool m_round = false;
+    bool m_round_forced = false;
+    const char* m_round_reason = "";
+    std::set<DeviceName> m_round_probed;
     std::chrono::milliseconds m_interval = m_config.min_interval;
     Time m_due{};
     const char* m_due_reason = "periodic";

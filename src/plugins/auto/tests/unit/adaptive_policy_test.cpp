@@ -422,54 +422,16 @@ TEST(SwitchPolicyTest, aPreferredDeviceAboutAsFastIsTakenBack) {
     EXPECT_TRUE(policy.decide(input).stay);
 }
 
-TEST(SwitchPolicyTest, withTheDevicesListedByTheUserALowerRankedDeviceIsNotTakenForBeingFaster) {
+TEST(SwitchPolicyTest, aCurrentEstimateThatIsNotSettledIsNoGroundToCallAListedDeviceAboutAsFast) {
     SwitchPolicy policy;
-    // NPU.4000 is the first of the list and serves, GPU.0 is after it
-    auto input = switch_input("NPU.4000", "NPU.4000");
-    input.current_estimate = microseconds(1000);
-    input.current_rank = 0;
-    input.others = {other("GPU.0", microseconds(500), 2)};
-    EXPECT_EQ(policy.decide(input).reason, SwitchReason::Faster);
-    input.honor_priorities = true;
-    auto decision = policy.decide(input);
-    EXPECT_TRUE(decision.stay);
-    EXPECT_EQ(decision.reason, SwitchReason::Unchanged);
-    // a constraint still lets it go
-    input.current_over_threshold = true;
-    decision = policy.decide(input);
-    EXPECT_EQ(decision.target, "GPU.0");
-    EXPECT_EQ(decision.reason, SwitchReason::OverThreshold);
-}
-
-TEST(SwitchPolicyTest, withTheDevicesListedByTheUserAPreferredDeviceIsTakenBackWhenItMayBeUsedAgain) {
-    SwitchPolicy policy;
-    // GPU.0 is preferred, the requests are on NPU.4000 since GPU.0 was over its threshold
-    auto input = switch_input("NPU.4000", "GPU.0");
-    input.honor_priorities = true;
+    auto input = switch_input("GPU.0", "NPU.4000");
     input.current_rank = 1;
-    input.current_estimate = microseconds(1000);
-    input.others = {other("GPU.0")};
-    auto decision = policy.decide(input);
-    EXPECT_EQ(decision.target, "GPU.0");
-    EXPECT_EQ(decision.reason, SwitchReason::PreferredAvailable);
-    EXPECT_FALSE(decision.constrained());
-    // not while it is over its threshold, cooling down or not compiled
-    input.others[0].allowed = false;
+    input.current_estimate = microseconds(15000);
+    input.others = {other("NPU.4000", microseconds(16000))};
+    input.current_settled = false;
     EXPECT_TRUE(policy.decide(input).stay);
-    input.others[0].allowed = true;
-    input.others[0].cooling_down = true;
-    EXPECT_TRUE(policy.decide(input).stay);
-    input.others[0].cooling_down = false;
-    input.others[0].ready = false;
-    EXPECT_TRUE(policy.decide(input).stay);
-    // known to be clearly slower: it is measured, so the measurement counts
-    input.others[0].ready = true;
-    input.others[0].estimate = microseconds(1500);
-    EXPECT_TRUE(policy.decide(input).stay);
-    // without the list the devices are peers and nothing takes the requests back
-    input.honor_priorities = false;
-    input.others[0].estimate.reset();
-    EXPECT_TRUE(policy.decide(input).stay);
+    input.current_settled = true;
+    EXPECT_EQ(policy.decide(input).reason, SwitchReason::PreferredAsFast);
 }
 
 TEST(SwitchPolicyTest, noDeviceIsChosenBeforeTheModelIsReadyOnItUnlessTheHomeDeviceCannotServe) {
@@ -639,19 +601,52 @@ TEST(ExplorationPolicyTest, anUnknownDeviceIsProbedOnceTheHomeDeviceIsStable) {
     EXPECT_STREQ(choice->reason, "no estimate");
 }
 
-TEST(ExplorationPolicyTest, probesStayWithinTheirBudget) {
+TEST(ExplorationPolicyTest, probesStayWithinTheirBudgetOfTime) {
     ExplorationPolicy policy;
     auto input = exploration_input(milliseconds(0), 16, 20);
     input.candidates = {{"NPU.4000", true, {}}};
     ASSERT_TRUE(policy.next(input).has_value());
-    for (int i = 0; i < 4; i++) {
-        policy.on_probe_request();
-    }
-    // 4 probe requests need 200 inferences
-    input.inferences = 199;
+    // a probe of 100 ms needs 5 s
+    policy.on_probe_done(false, at(milliseconds(100)), microseconds(100000));
+    input.now = at(milliseconds(4999));
     EXPECT_FALSE(policy.next(input).has_value());
-    input.inferences = 200;
+    input.now = at(milliseconds(5000));
     EXPECT_TRUE(policy.next(input).has_value());
+}
+
+TEST(ExplorationPolicyTest, aRoundProbesEveryDeviceOnceInOrderAndWaitsForTheOnesBeingCompiled) {
+    ExplorationPolicy policy;
+    auto input = exploration_input(milliseconds(0), 16, 100000);
+    input.candidates = {{"CPU", false, at(milliseconds(0))}};
+    EXPECT_FALSE(policy.next(input).has_value());
+    policy.on_probe_done(false, at(milliseconds(0)), microseconds(1000000));
+    // over the budget, but the first round of an evaluation is not held back
+    policy.start_round(at(milliseconds(100)), "home device over its threshold", true);
+    EXPECT_TRUE(policy.in_round());
+    input.now = at(milliseconds(100));
+    input.candidates = {{"NPU.4000", true, {}}, {"CPU", true, {}}, {"GPU.2", false, at(milliseconds(0))}};
+    input.waiting = 1;
+    auto choice = policy.next(input);
+    ASSERT_TRUE(choice.has_value());
+    EXPECT_EQ(choice->device, "NPU.4000");
+    EXPECT_STREQ(choice->reason, "home device over its threshold");
+    choice = policy.next(input);
+    ASSERT_TRUE(choice.has_value());
+    EXPECT_EQ(choice->device, "CPU");
+    // a device that has an estimate keeps to the budget, the one being compiled is still to come
+    EXPECT_FALSE(policy.next(input).has_value());
+    EXPECT_TRUE(policy.in_round());
+    input.waiting = 0;
+    input.candidates.push_back({"GPU.1", true, {}});
+    choice = policy.next(input);
+    ASSERT_TRUE(choice.has_value());
+    EXPECT_EQ(choice->device, "GPU.1");
+    EXPECT_FALSE(policy.next(input).has_value());
+    EXPECT_FALSE(policy.in_round());
+    // a round that is not the first of the evaluation keeps to the budget
+    policy.start_round(at(milliseconds(200)), "home device over its threshold", false);
+    input.now = at(milliseconds(200));
+    EXPECT_FALSE(policy.next(input).has_value());
 }
 
 TEST(ExplorationPolicyTest, theIntervalDoublesWhileNothingChanges) {

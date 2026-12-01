@@ -94,11 +94,10 @@ struct SwitchInput {
     // the current device is at or over its threshold, once its own load is left out
     bool current_over_threshold = false;
     std::optional<std::chrono::microseconds> current_estimate;
+    // the estimate of the current device is based on enough samples to be compared with another one
+    bool current_settled = true;
     // every candidate but the current device, in priority order
     std::vector<SwitchCandidate> others;
-    // the order of the others is the preference of the user: a device after the current one is only chosen for a
-    // constraint, never for being faster
-    bool honor_priorities = false;
     // how many of the others come before the current device in the priority order
     size_t current_rank = 0;
 };
@@ -114,7 +113,6 @@ enum class SwitchReason {
     OverThresholdStillFaster,
     Faster,
     PreferredAsFast,
-    PreferredAvailable,
 };
 
 const char* to_string(SwitchReason reason);

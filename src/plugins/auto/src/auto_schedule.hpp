@@ -143,10 +143,25 @@ private:
         Time started{};
     };
     std::optional<BackgroundCompile> m_background;
+    // leaves a device alone which is released again right after a background load made it ready
+    LoadChurnPolicy m_churn_policy;
+    // background loads started and instances released, only for the summary
+    size_t m_bg_loads = 0;
+    size_t m_releases = 0;
     DeviceEstimates m_estimates;
     ExplorationPolicy m_exploration;
     SlowConfirmation m_home_slow;
     bool m_home_slow_logged = false;
+    // the home device is in trouble: it runs slower than at its best, or its own reading reached its threshold
+    struct Trigger {
+        bool active = false;
+        // the next round is the first of an evaluation, not held back by the probe budget
+        bool armed = true;
+        Time next{};
+        std::chrono::milliseconds backoff{4000};
+        std::optional<Time> clear_since;
+    } m_trigger;
+    void update_trigger(bool trouble, const char* reason, const DeviceName& home, Time now);
     std::map<DeviceName, Time> m_cooldown_until;
     std::map<DeviceName, size_t> m_faster_streak;
     // the number of inferences recorded per device when its last sample was taken

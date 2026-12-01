@@ -12,6 +12,7 @@
 #include <stdexcept>
 #include <utility>
 
+#include "adaptive/headroom.hpp"
 #include "async_infer_request.hpp"
 #include "plugin.hpp"
 
@@ -880,7 +881,9 @@ std::optional<AutoSchedule::DynamicSelection> AutoSchedule::continue_probe(Time 
     } else {
         streak = 0;
     }
-    m_exploration.on_probe_done(changed, now);
+    m_exploration.on_probe_done(changed,
+                                now,
+                                std::chrono::duration_cast<std::chrono::microseconds>(now - m_probe->started));
     LOG_INFO_TAG(
         "[adaptive] probe of %s done after %s requests in %s ms%s: %s against %s on home device %s, %s "
         "(in a row: %s of %s), next probe in %s s",
@@ -897,6 +900,35 @@ std::optional<AutoSchedule::DynamicSelection> AutoSchedule::continue_probe(Time 
         format_number(std::chrono::duration<double>(m_exploration.interval()).count()).c_str());
     m_probe.reset();
     return std::nullopt;
+}
+
+void AutoSchedule::update_trigger(bool trouble, const char* reason, const DeviceName& home, Time now) {
+    // a trigger that flickers with the readings is one evaluation, it is over once clear for this long
+    constexpr std::chrono::milliseconds clear_hold{2000};
+    constexpr std::chrono::milliseconds max_backoff{16000};
+    if (!trouble) {
+        if (m_trigger.active) {
+            if (!m_trigger.clear_since) {
+                m_trigger.clear_since = now;
+            }
+            if (now - *m_trigger.clear_since >= clear_hold) {
+                LOG_INFO_TAG("[adaptive] home device %s is no longer in trouble", home.c_str());
+                m_trigger = Trigger{};
+            }
+        }
+        return;
+    }
+    m_trigger.clear_since.reset();
+    if (!m_trigger.active) {
+        m_trigger.active = true;
+        LOG_INFO_TAG("[adaptive] evaluate the other devices, %s: %s", reason, home.c_str());
+    }
+    if (now >= m_trigger.next) {
+        m_exploration.start_round(now, reason, m_trigger.armed);
+        m_trigger.armed = false;
+        m_trigger.next = now + m_trigger.backoff;
+        m_trigger.backoff = std::min(max_backoff, m_trigger.backoff * 2);
+    }
 }
 
 bool AutoSchedule::can_probe(const DeviceName& device, Time now) {
@@ -916,9 +948,10 @@ bool AutoSchedule::can_probe(const DeviceName& device, Time now) {
 }
 
 void AutoSchedule::start_background_compile(const DeviceInformation& device, Time now) {
-    if (m_background || !m_dynamic_model) {
+    if (m_background || !m_dynamic_model || !m_churn_policy.is_available(device.device_name, now)) {
         return;
     }
+    m_bg_loads++;
     BackgroundCompile background;
     background.request.m_device_info = device;
     background.request.m_model_precision = m_context->m_model_precision;
@@ -944,6 +977,7 @@ void AutoSchedule::poll_background_compile(Time now) {
     try {
         register_compile_result(background.request, background.result.get());
         m_failure_policy.record_success(name);
+        m_churn_policy.record_ready(name, now);
         LOG_INFO_TAG("[adaptive] device:%s compiled in the background in %s ms",
                      name.c_str(),
                      format_number(elapsed, "%.0f").c_str());
@@ -979,9 +1013,6 @@ AutoSchedule::DynamicSelection AutoSchedule::select_adaptive_device() {
                                : "runs as fast as before, its utilization is taken as its own load",
                      format_ms(home_latency ? std::optional(home_latency->recent_mean) : std::nullopt).c_str(),
                      format_ms(home_latency ? std::optional(home_latency->floor) : std::nullopt).c_str());
-        if (home_slow) {
-            m_exploration.request(now, "home device slower");
-        }
     }
 
     DeviceInformation proposed;
@@ -989,6 +1020,8 @@ AutoSchedule::DynamicSelection AutoSchedule::select_adaptive_device() {
     std::vector<DeviceInformation> devices;
     std::optional<DeviceInformation> low_power_device;
     bool forced = false;
+    // its own reading, before the load of this model is left out
+    bool home_over_threshold = false;
     {
         std::lock_guard<std::mutex> lock(m_context->m_fallback_mutex);
         low_power_device = m_context->m_low_power_device_unavailable ? std::nullopt : m_context->m_low_power_device;
@@ -999,9 +1032,15 @@ AutoSchedule::DynamicSelection AutoSchedule::select_adaptive_device() {
         devices = m_context->m_device_priorities;
         const auto available = available_candidates();
         // read once: the thresholds are compared here only, select_device() gets the same readings
+        auto readings = m_plugin->get_device_utilizations({devices.begin(), devices.end()});
+        if (const auto reading = readings.find(home); reading != readings.end()) {
+            const auto threshold =
+                find_utilization_threshold(m_context->m_selection_policy.utilization_thresholds, home);
+            home_over_threshold = threshold && reading->second >= static_cast<float>(*threshold);
+        }
         constraints = evaluate_constraints(names_of(devices),
                                            names_of(available),
-                                           m_plugin->get_device_utilizations({devices.begin(), devices.end()}),
+                                           std::move(readings),
                                            m_context->m_selection_policy.utilization_thresholds,
                                            home,
                                            home_slow);
@@ -1034,7 +1073,6 @@ AutoSchedule::DynamicSelection AutoSchedule::select_adaptive_device() {
     input.current = home;
     input.proposed = proposed.device_name;
     input.proposed_forced = forced;
-    input.honor_priorities = m_context->m_adaptive_goal.honor_priorities;
     const auto* home_state = constraints.find(home);
     // the low power device in low power mode is no candidate, but it may serve
     const bool home_is_forced = forced && proposed.device_name == home;
@@ -1042,6 +1080,13 @@ AutoSchedule::DynamicSelection AutoSchedule::select_adaptive_device() {
     input.current_over_threshold = !home_is_forced && home_state && home_state->over_threshold();
     if (const auto estimate = m_estimates.fresh(home, now, validity)) {
         input.current_estimate = estimate->latency;
+    }
+    input.current_settled = m_estimates.settled(home);
+    if (!home.empty()) {
+        update_trigger(home_slow || home_over_threshold || input.current_over_threshold,
+                       home_slow ? "home device slower" : "home device over its threshold",
+                       home,
+                       now);
     }
     bool before_home = true;
     for (const auto& candidate : constraints.candidates) {
@@ -1110,6 +1155,7 @@ AutoSchedule::DynamicSelection AutoSchedule::select_adaptive_device() {
         m_faster_streak.clear();
         m_home_slow.reset();
         m_home_slow_logged = false;
+        m_trigger = Trigger{};
         m_exploration.restart(now);
         m_last_stay_reason = SwitchReason::Unchanged;
         return selection;
@@ -1139,7 +1185,7 @@ AutoSchedule::DynamicSelection AutoSchedule::select_adaptive_device() {
     exploration.home_run = m_estimates.run_length(home);
     exploration.inferences = m_decision_log.inferences();
     // a device over its threshold is only measured while there is a reason to look for another device
-    const bool looking_around = input.current_over_threshold || home_slow;
+    const bool looking_around = input.current_over_threshold || m_trigger.active;
     for (size_t i = 0; i < input.others.size(); i++) {
         const auto& other = input.others[i];
         if (!other.available || other.cooling_down || (!other.allowed && !looking_around)) {
@@ -1150,18 +1196,21 @@ AutoSchedule::DynamicSelection AutoSchedule::select_adaptive_device() {
             exploration.home_run >= m_exploration.config().stable_samples) {
             start_background_compile(info_of(other.name), now);
         }
-        // with the devices listed by the user, one they ranked lower is measured only once the current one is in
-        // trouble; it is compiled beforehand so that leaving does not wait for the compilation
-        if (input.honor_priorities && i >= input.current_rank && !looking_around) {
-            continue;
-        }
         if (!can_probe(other.name, now)) {
+            if (m_exploration.in_round() && m_context->m_adaptive_goal.level == AdaptiveLevel::Full) {
+                exploration.waiting++;
+            }
             continue;
         }
         ProbeCandidate candidate;
         candidate.name = other.name;
         const auto latest = m_estimates.latest(other.name);
-        candidate.unknown = !latest;
+        // a device measured much slower before its estimate was invalidated is not rushed to again
+        const bool known_slower =
+            other.stale_estimate && input.current_estimate &&
+            static_cast<double>(other.stale_estimate->count()) >
+                static_cast<double>(input.current_estimate->count()) * m_switch_policy.config().margin;
+        candidate.unknown = !latest && !known_slower;
         candidate.updated = latest ? latest->updated : Time{};
         exploration.candidates.push_back(std::move(candidate));
     }
@@ -1287,6 +1336,7 @@ void AutoSchedule::release_inactive_devices(const DeviceName& active_device) {
     if (!active || !active->is_ready()) {
         return;
     }
+    const auto now = std::chrono::steady_clock::now();
     std::vector<InstanceUsage> inactive;
     m_instances.for_each([&](DeviceExecutionContext& context) {
         // the startup helper is released by its own recycle task
@@ -1299,21 +1349,34 @@ void AutoSchedule::release_inactive_devices(const DeviceName& active_device) {
         usage.reloadable = is_reloadable(context.name());
         usage.stats = m_compile_service->stats(context.name());
         usage.last_used = context.last_used();
+        usage.keep_until = m_churn_policy.keep_until(context.name(), now);
         inactive.push_back(std::move(usage));
     });
     if (inactive.empty()) {
         return;
     }
-    const auto decision = m_eviction_policy->decide(inactive, std::chrono::steady_clock::now());
+    const auto decision = m_eviction_policy->decide(inactive, now);
     for (const auto& instance : decision.keep_resident) {
         LOG_INFO_TAG("[dynamic] device:%s cannot be reloaded from a cache, keeping its compiled model",
                      instance.to_string().c_str());
         get_device_context(instance).keep_alive();
     }
     for (const auto& instance : decision.release) {
-        if (get_device_context(instance).try_release()) {
-            LOG_INFO_TAG("[dynamic] device:%s is inactive, its compiled model is released",
-                         instance.to_string().c_str());
+        auto& context = get_device_context(instance);
+        const auto last_used = context.last_used();
+        if (!context.try_release()) {
+            continue;
+        }
+        m_releases++;
+        LOG_INFO_TAG("[dynamic] device:%s is inactive, its compiled model is released", instance.to_string().c_str());
+        const auto backoff = m_churn_policy.record_release(instance.device, now, last_used);
+        if (backoff) {
+            m_cooldown_until[instance.device] = now + *backoff;
+            const auto ms = format_number(std::chrono::duration<double, std::milli>(*backoff).count(), "%.0f");
+            LOG_INFO_TAG("[dynamic] device:%s was loaded for a probe and released without serving "
+                         "one, looking at it again in %s ms",
+                         instance.to_string().c_str(),
+                         ms.c_str());
         }
     }
 }
@@ -1426,6 +1489,12 @@ AutoSchedule::~AutoSchedule() {
                        m_estimates.describe(names_of(m_context->m_device_priorities), std::chrono::steady_clock::now());
         }
         LOG_INFO_TAG("[dynamic] %s", m_decision_log.summary(m_instance_stats.snapshot(), adaptive).c_str());
+        if (m_eviction_policy) {
+            LOG_INFO_TAG("[dynamic] background loads:%lu, released:%lu, churn:%lu",
+                         static_cast<unsigned long>(m_bg_loads),
+                         static_cast<unsigned long>(m_releases),
+                         static_cast<unsigned long>(m_churn_policy.churn()));
+        }
         LOG_INFO_TAG("[dynamic] %s", m_plugin->telemetry_summary().c_str());
         // do not clear the executor manager's "AutoDynamicSchedule" entry here: clear() works by name and would
         // also evict the executors of other alive AutoSchedule instances. get_idle_cpu_streams_executor() only

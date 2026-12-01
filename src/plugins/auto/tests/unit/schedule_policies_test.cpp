@@ -9,6 +9,7 @@
 using ov::auto_plugin::CompileStats;
 using ov::auto_plugin::FailurePolicy;
 using ov::auto_plugin::InstanceUsage;
+using ov::auto_plugin::LoadChurnPolicy;
 using ov::auto_plugin::ModelInstanceKey;
 using ov::auto_plugin::ReloadablePolicy;
 using ov::auto_plugin::Time;
@@ -80,6 +81,66 @@ TEST(ReloadablePolicyTest, keepsAnInstanceUsedWithinTheMinimumIdleTime) {
         now);
     ASSERT_EQ(decision.release.size(), 1u);
     EXPECT_EQ(decision.release.front(), ModelInstanceKey("CPU"));
+}
+
+TEST(ReloadablePolicyTest, doesNotReleaseAnInstanceTheAdaptiveLayerIsAboutToProbe) {
+    const auto now = std::chrono::steady_clock::now();
+    auto probed = usage("GPU.0", true, now - std::chrono::seconds(10));
+    probed.keep_until = now + std::chrono::milliseconds(500);
+    const auto decision = ReloadablePolicy().decide({probed, usage("CPU", true, now - std::chrono::seconds(10))}, now);
+    ASSERT_EQ(decision.release.size(), 1u);
+    EXPECT_EQ(decision.release.front(), ModelInstanceKey("CPU"));
+    // protected for a while rather than kept for the rest of the compiled model life
+    EXPECT_TRUE(decision.keep_resident.empty());
+}
+
+TEST(LoadChurnPolicyTest, protectsAJustLoadedInstanceLongEnoughToProbeIt) {
+    const auto now = std::chrono::steady_clock::now();
+    LoadChurnPolicy policy;
+    EXPECT_EQ(policy.keep_until("GPU.0", now), Time{});
+    policy.record_ready("GPU.0", now);
+    EXPECT_EQ(policy.keep_until("GPU.0", now + std::chrono::milliseconds(999)), now + std::chrono::seconds(1));
+    EXPECT_EQ(policy.keep_until("GPU.0", now + std::chrono::seconds(1)), Time{});
+}
+
+TEST(LoadChurnPolicyTest, leavesADeviceLoadedForAProbeWhichNeverServedOne) {
+    const auto now = std::chrono::steady_clock::now();
+    const auto at = [](int64_t ms) {
+        return Time{} + std::chrono::milliseconds(ms);
+    };
+    LoadChurnPolicy policy(std::chrono::seconds(1), 3, std::chrono::seconds(2));
+    // last_used is from before the load: the probe never ran on the instance
+    policy.record_ready("GPU.0", at(1000));
+    EXPECT_FALSE(policy.record_release("GPU.0", at(1010), at(10)));
+    EXPECT_TRUE(policy.is_available("GPU.0", at(1010)));
+    policy.record_ready("GPU.0", at(2000));
+    EXPECT_FALSE(policy.record_release("GPU.0", at(2010), at(10)));
+    policy.record_ready("GPU.0", at(3000));
+    const auto backoff = policy.record_release("GPU.0", at(3010), at(10));
+    ASSERT_TRUE(backoff.has_value());
+    EXPECT_EQ(*backoff, std::chrono::seconds(2));
+    EXPECT_FALSE(policy.is_available("GPU.0", at(5009)));
+    EXPECT_TRUE(policy.is_available("GPU.0", at(5010)));
+    EXPECT_TRUE(policy.is_available("CPU", now));
+    EXPECT_EQ(policy.churn(), 3u);
+}
+
+TEST(LoadChurnPolicyTest, countsNoChurnWhenTheInstanceServedTheProbeOrWasNotLoadedForIt) {
+    const auto at = [](int64_t ms) {
+        return Time{} + std::chrono::milliseconds(ms);
+    };
+    LoadChurnPolicy policy(std::chrono::seconds(1), 2, std::chrono::seconds(1));
+    // the probe ran on the instance: an ordinary eviction and the count starts over
+    policy.record_ready("GPU.0", at(1000));
+    EXPECT_FALSE(policy.record_release("GPU.0", at(6000), at(5000)));
+    EXPECT_EQ(policy.churn(), 0u);
+    policy.record_ready("GPU.0", at(7000));
+    EXPECT_FALSE(policy.record_release("GPU.0", at(7010), at(10)));
+    EXPECT_EQ(policy.churn(), 1u);
+    EXPECT_TRUE(policy.is_available("GPU.0", at(7010)));
+    // released without ever being loaded by the adaptive layer: nothing was learned
+    EXPECT_FALSE(policy.record_release("CPU", at(8000), at(10)));
+    EXPECT_EQ(policy.churn(), 1u);
 }
 
 TEST(FailurePolicyTest, backsOffLongerAfterEachFailure) {
