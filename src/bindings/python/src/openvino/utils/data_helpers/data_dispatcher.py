@@ -51,35 +51,67 @@ def _to_bf16_view(value: np.ndarray) -> np.ndarray:
     return bits.astype(np.uint16).view(np.float16)
 
 
+def _exact_value(element: Any) -> Union[int, float]:
+    """Return a list element as a Python int or float, which compare with ints exactly."""
+    return element.item() if hasattr(element, "item") else element
+
+
+def _holds_exactly(dtype: np.dtype, limit: int) -> bool:
+    """Return True if a float dtype represents an integer limit exactly."""
+    with np.errstate(over="ignore"):
+        as_float = dtype.type(limit)
+    return bool(np.isfinite(as_float)) and int(as_float) == limit
+
+
 def _list_to_input_array(value: list, tensor_type: Type) -> Optional[np.ndarray]:
     """Return a numpy array of a list of numbers for an input, or None if the values do not survive the cast.
 
-    Integer and boolean inputs must hold every value exactly. The array is built directly in the input's dtype,
-    so out-of-range values raise instead of wrapping, and it is compared exactly with the original values,
-    which catches truncation of floats and bool coercion.
+    A list whose numpy dtype already matches the input is returned as is, with no checks.
+    bf16 inputs take the list exactly as they take np.array(list).
+    Integer and boolean inputs must hold every value exactly; out-of-range, fractional or non-0/1 values return None.
     Floating-point inputs may round, as numpy does, but must not overflow to infinity.
+    Checks are vectorized. Only float values at an integer limit the float dtype cannot hold are checked one by one.
     """
-    array = np.array(value)
+    try:
+        array = np.array(value)
+    except ValueError:  # ragged lists
+        return None
     if array.dtype.kind not in "biuf":
         return None
+    if tensor_type == Type.bf16:
+        return array
+    target_dtype = np.dtype(tensor_type.to_dtype())
+    if array.dtype == target_dtype:
+        return array
     with np.errstate(all="ignore"):
-        if tensor_type == Type.bf16:
-            # Returned as float32, which the bf16 path converts by value.
-            as_float32 = array.astype(np.float32)
-            bits = _to_bf16_view(as_float32).view(np.uint16)
-            overflow = (bits & 0x7F80) == 0x7F80
-            return as_float32 if np.all(~overflow | ~np.isfinite(array)) else None
-        target_dtype = tensor_type.to_dtype()
-        if np.dtype(target_dtype).kind == "f":
+        if target_dtype.kind == "f":
             cast = array.astype(target_dtype)
             return array if np.all(np.isfinite(cast) | ~np.isfinite(array)) else None
+        if array.dtype.kind != "f":
+            # Integers and bools are exact in the list's own dtype, so one comparison checks range and 0/1.
+            cast = array.astype(target_dtype)
+            return cast if np.array_equal(cast, array) else None
         try:
+            # Built from the original values, so Python ints in a list with floats stay exact (e.g. 2**53 + 1).
             cast = np.array(value, dtype=target_dtype)
-            # Object arrays compare Python ints exactly and work for lists of tuples or arrays.
-            exact = np.array_equal(cast.astype(object), np.array(value, dtype=object))
         except (OverflowError, ValueError, TypeError):
             return None
-        return cast if exact else None
+        if not np.array_equal(cast.astype(array.dtype), array):
+            return None
+        if target_dtype.kind != "b":
+            # Out-of-range floats in numpy elements can saturate to the type's limits. A limit that the list's
+            # float dtype cannot hold exactly compares equal once rounded back (e.g. 2.0**31 -> INT32_MAX in
+            # float32), so values at such a limit are re-checked exactly.
+            info = np.iinfo(target_dtype)
+            at_limit = np.zeros(cast.shape, dtype=bool)
+            for limit in (info.min, info.max):
+                if not _holds_exactly(array.dtype, limit):
+                    at_limit |= cast == limit
+            if at_limit.any():
+                originals = np.array(value, dtype=object)[at_limit]
+                if not all(_exact_value(o) == int(c) for o, c in zip(originals, cast[at_limit])):
+                    return None
+        return cast
 
 
 def _is_bf16_convertible(value: np.ndarray) -> bool:
