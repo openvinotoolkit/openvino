@@ -236,7 +236,6 @@ protected:
         comparator.enable(FunctionsComparator::ATTRIBUTES);
         comparator.enable(FunctionsComparator::TENSOR_NAMES);
         manager.register_pass<ov::intel_gpu::NormalizeInterpolateRank3>();
-        manager.register_pass<ov::intel_gpu::NormalizeInterpolateRank3>();
     }
 };
 
