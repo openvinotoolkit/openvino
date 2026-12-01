@@ -4,6 +4,8 @@
 
 set(TARGET_NAME "ov_npu_unit_tests")
 
+include(sources.cmake)
+
 set(MANDATORY_UNIT_TESTS_LIBS
         "openvino::commonTestUtils"
         "openvino::gmock"
@@ -24,10 +26,7 @@ set(MANDATORY_UNIT_TESTS_LIBS
 
 ov_add_test_target(
         NAME ${TARGET_NAME}
-        ROOT ${CMAKE_CURRENT_SOURCE_DIR}
-        ADDITIONAL_SOURCE_DIRS
-            ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/npuw/partitioning
-            ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/backend/src
+        SOURCES ${OV_NPU_UNIT_TEST_SOURCES}
         DEPENDENCIES
             openvino::runtime
         INCLUDES
@@ -127,6 +126,8 @@ ov_add_test_target(
             ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/npuw/npuw_transformations/cut_lm_head.cpp
             ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/npuw/npuw_transformations/drop_zp_subtract.cpp
             ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/npuw/npuw_transformations/fold_scalar_dq.cpp
+            ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/npuw/npuw_transformations/restore_u2_gather_dequant.cpp
+            ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/npuw/npuw_transformations/strip_noop_gather_ids_reshape.cpp
             ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/npuw/npuw_transformations/untangle_dq_scale.cpp
             ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/npuw/npuw_transformations/lora_stateful_to_stateless.cpp
             ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/npuw/npuw_transformations/mask_linear_attention_padding.cpp
@@ -164,6 +165,7 @@ ov_add_test_target(
             ${MANDATORY_UNIT_TESTS_LIBS}
         LABELS
             NPUW
+        CHECK_SOURCES_LISTED
 )
 
 if(ENABLE_AVX2)
