@@ -60,6 +60,7 @@ TPLayerAnalyzer::TPLayerAnalyzer(const TPAnalyzerConfig& config, TPAnalysisRepor
       m_report(report ? std::move(report) : std::make_shared<TPAnalysisReport>()) {}
 
 bool TPLayerAnalyzer::run_on_model(const std::shared_ptr<ov::Model>& model) {
+    RUN_ON_MODEL_SCOPE(TPLayerAnalyzer);
     OV_ITT_SCOPED_TASK_BASE(itt::domains::tp_transforms, "TPLayerAnalyzer");
     OPENVINO_ASSERT(m_config.world_size >= 2, "[MP][TP] the analysis needs at least 2 ranks");
 

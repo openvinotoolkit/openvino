@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "openvino/cc/pass/itt.hpp"
 #include "openvino/itt.hpp"
 
 namespace ov {

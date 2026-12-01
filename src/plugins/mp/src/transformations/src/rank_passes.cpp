@@ -135,6 +135,7 @@ std::shared_ptr<ov::op::v0::Constant> slice_constant(const std::shared_ptr<ov::o
 }  // namespace
 
 bool TPWeightShardingPass::run_on_model(const std::shared_ptr<ov::Model>& model) {
+    RUN_ON_MODEL_SCOPE(TPWeightShardingPass);
     OV_ITT_SCOPED_TASK_BASE(itt::domains::tp_transforms, "TPWeightShardingPass");
     TPShardingStats stats;
     for (const auto& node : model->get_ordered_ops()) {
@@ -184,6 +185,7 @@ bool TPWeightShardingPass::run_on_model(const std::shared_ptr<ov::Model>& model)
 }
 
 bool TPInsertCollectives::run_on_model(const std::shared_ptr<ov::Model>& model) {
+    RUN_ON_MODEL_SCOPE(TPInsertCollectives);
     OV_ITT_SCOPED_TASK_BASE(itt::domains::tp_transforms, "TPInsertCollectives");
     for (const auto& node : model->get_ordered_ops()) {
         const auto* role = get_role(*node);

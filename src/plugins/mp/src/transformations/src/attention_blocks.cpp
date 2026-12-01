@@ -5,6 +5,7 @@
 #include <unordered_set>
 
 #include "block_utils.hpp"
+#include "itt.hpp"
 #include "openvino/core/except.hpp"
 #include "openvino/op/ops.hpp"
 #include "openvino/op/paged_attention.hpp"
@@ -292,8 +293,9 @@ void annotate_group_expansion(const ov::pass::pattern::PatternValueMap& map,
 }  // namespace
 
 TPPagedAttentionBlock::TPPagedAttentionBlock(const TPAnalyzerConfig& config, TPAnalysisReportPtr report) {
+    MATCHER_SCOPE(TPPagedAttentionBlock);
     auto pa = ov::pass::pattern::wrap_type<ov::op::PagedAttentionExtension>();
-    register_matcher(std::make_shared<ov::pass::pattern::Matcher>(pa, get_type_info().name),
+    register_matcher(std::make_shared<ov::pass::pattern::Matcher>(pa, matcher_name),
                      [=](ov::pass::pattern::Matcher& m) {
                          const auto attention = m.get_match_root();
                          const auto g = annotate_attention(attention, config, *report, "TPPagedAttentionBlock");
@@ -319,9 +321,10 @@ TPPagedAttentionBlock::TPPagedAttentionBlock(const TPAnalyzerConfig& config, TPA
 }
 
 TPStatefulSDPABlock::TPStatefulSDPABlock(const TPAnalyzerConfig& config, TPAnalysisReportPtr report) {
+    MATCHER_SCOPE(TPStatefulSDPABlock);
     auto sdpa = ov::pass::pattern::wrap_type<ov::op::v13::ScaledDotProductAttention>();
     register_matcher(
-        std::make_shared<ov::pass::pattern::Matcher>(sdpa, get_type_info().name),
+        std::make_shared<ov::pass::pattern::Matcher>(sdpa, matcher_name),
         [=](ov::pass::pattern::Matcher& m) {
             const auto attention = m.get_match_root();
             const std::string block = "TPStatefulSDPABlock";
