@@ -25,6 +25,7 @@
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/result.hpp"
+#include "openvino/op/select.hpp"
 #include "openvino/op/slice.hpp"
 #include "openvino/op/transpose.hpp"
 #include "openvino/pass/manager.hpp"
@@ -208,6 +209,14 @@ std::shared_ptr<ov::intel_gpu::op::SDPA> get_decomposed_sdpa(const std::shared_p
 
 std::shared_ptr<ov::intel_gpu::op::SDPA> decompose_and_get_sdpa(const GQAConfig& cfg) {
     return get_decomposed_sdpa(decompose_gqa_model(cfg));
+}
+
+// A causal SDPA with a scale holds a scalar zero in the positional mask slot instead of a mask subgraph.
+void expect_scalar_zero_mask(const ov::Output<ov::Node>& slot) {
+    const auto mask = ov::as_type_ptr<ov::op::v0::Constant>(slot.get_node_shared_ptr());
+    ASSERT_NE(mask, nullptr) << "mask slot holds " << slot.get_node()->get_type_name() << ", not a scalar constant";
+    EXPECT_EQ(mask->get_shape(), ov::Shape{});
+    EXPECT_EQ(mask->cast_vector<float>(), std::vector<float>{0.0f});
 }
 
 void expect_stateless_kv_cache_connections(const GQAConfig& cfg, const std::shared_ptr<ov::Model>& model, bool expect_restored_v_layout = false) {
@@ -412,7 +421,12 @@ std::shared_ptr<ov::Model> expect_no_stateless_kv(const GQAConfig& cfg) {
             expect_sdpa_kv_not_broadcast(sdpa);
             const auto num_data_inputs = sdpa->get_input_size() - sdpa->get_compression_inputs_num();
             if (sdpa->get_causal()) {
-                EXPECT_EQ(num_data_inputs, 3u) << "causal SDPA must not carry an explicit mask";
+                if (cfg.scale != 0.0f) {
+                    EXPECT_EQ(num_data_inputs, 5u) << "causal SDPA with a scale carries Q, K, V, a scalar zero mask and the scale";
+                    expect_scalar_zero_mask(sdpa->input_value(3));
+                } else {
+                    EXPECT_EQ(num_data_inputs, 3u) << "causal SDPA must not carry an explicit mask";
+                }
             } else {
                 EXPECT_GT(num_data_inputs, 3u) << "non-causal SDPA must carry an explicit mask";
                 if (sdpa_kv_dynamic) {
@@ -544,11 +558,25 @@ TEST(GQADecompositionTest, static_indirect_present_skips_stateless_kv) {
     expect_no_stateless_kv(cfg);
 }
 
-// An explicit scale disables mask elision, so SDPA keeps the causal mask; present_key_slice avoids StatelessKV.
-TEST(GQADecompositionTest, explicit_scale_mask_has_dynamic_shapes) {
+// An explicit scale keeps native causal masking on the common-cache fallback (present_key_slice avoids StatelessKV).
+TEST(GQADecompositionTest, explicit_scale_fallback_uses_native_causal) {
     GQAConfig cfg;
     cfg.present_key_slice = true;
     cfg.scale = 0.125f;
+
+    const auto sdpa = get_decomposed_sdpa(expect_no_stateless_kv(cfg));
+    ASSERT_NE(sdpa, nullptr);
+    EXPECT_TRUE(sdpa->get_causal());
+    EXPECT_EQ(sdpa->get_causal_mask_alignment(), ov::intel_gpu::op::SDPA::CausalMaskAlignment::LOWER_RIGHT);
+    expect_scalar_zero_mask(sdpa->input_value(3));
+}
+
+// Non-causal attention with an explicit scale keeps the explicit mask, which follows the dynamic K/V length.
+TEST(GQADecompositionTest, explicit_scale_non_causal_mask_has_dynamic_shapes) {
+    GQAConfig cfg;
+    cfg.present_key_slice = true;
+    cfg.scale = 0.125f;
+    cfg.causal = false;
 
     expect_no_stateless_kv(cfg);
 }
@@ -709,6 +737,53 @@ TEST(GQADecompositionTest, maps_control_fields) {
     }
 }
 
+// Causal attention with an explicit scale keeps native causal masking: a scalar zero fills the mask slot.
+TEST(GQADecompositionTest, explicit_scale_causal_uses_lower_right_without_mask) {
+    GQAConfig cfg;
+    cfg.scale = 0.125f;
+    const auto model = decompose_gqa_model(cfg);
+    const auto sdpa = get_decomposed_sdpa(model);
+
+    ASSERT_NE(sdpa, nullptr);
+    ASSERT_EQ(sdpa->get_input_size(), 5u) << "Q, K, V, scalar zero mask, scale";
+    EXPECT_TRUE(sdpa->get_causal());
+    EXPECT_EQ(sdpa->get_causal_mask_alignment(), ov::intel_gpu::op::SDPA::CausalMaskAlignment::LOWER_RIGHT);
+    expect_scalar_zero_mask(sdpa->input_value(3));
+    const auto scale = ov::as_type_ptr<ov::op::v0::Constant>(sdpa->input_value(4).get_node_shared_ptr());
+    ASSERT_NE(scale, nullptr);
+    EXPECT_EQ(scale->cast_vector<float>(), std::vector<float>{0.125f});
+    for (const auto& node : model->get_ordered_ops()) {
+        EXPECT_FALSE(ov::is_type<ov::op::v1::Select>(node)) << "explicit mask subgraph left in the model: " << node->get_friendly_name();
+    }
+}
+
+// A local window with an explicit scale is applied natively too.
+TEST(GQADecompositionTest, explicit_scale_local_window_uses_native_window) {
+    GQAConfig cfg;
+    cfg.scale = 0.125f;
+    cfg.local_window_size = 128;
+
+    const auto sdpa = decompose_and_get_sdpa(cfg);
+    ASSERT_NE(sdpa, nullptr);
+    ASSERT_EQ(sdpa->get_input_size(), 5u) << "Q, K, V, scalar zero mask, scale";
+    EXPECT_TRUE(sdpa->get_causal());
+    EXPECT_EQ(sdpa->get_sliding_window_size(), cfg.local_window_size);
+    expect_scalar_zero_mask(sdpa->input_value(3));
+}
+
+// An attention bias with an explicit scale keeps the explicit mask.
+TEST(GQADecompositionTest, explicit_scale_with_bias_keeps_mask) {
+    GQAConfig cfg;
+    cfg.scale = 0.125f;
+    cfg.attention_bias = true;
+
+    const auto sdpa = decompose_and_get_sdpa(cfg);
+    ASSERT_NE(sdpa, nullptr);
+    ASSERT_EQ(sdpa->get_input_size(), 5u) << "Q, K, V, mask, scale";
+    EXPECT_FALSE(sdpa->get_causal());
+    EXPECT_TRUE(slot_holds_a_mask(sdpa->input_value(3)));
+}
+
 // Plain causal attention uses lower-right masking without an explicit mask.
 TEST(GQADecompositionTest, causal_uses_lower_right_without_mask) {
     GQAConfig cfg;
@@ -760,6 +835,27 @@ TEST(GQADecompositionTest, per_channel_kv_uses_compressed_sdpa) {
     EXPECT_EQ(sdpa->input_value(num_data_inputs + 1).get_element_type(), ov::element::f16);
     EXPECT_EQ(sdpa->input_value(num_data_inputs).get_partial_shape(), ov::PartialShape({1, kv_num_heads, 1, head_size}));
     EXPECT_EQ(sdpa->input_value(num_data_inputs + 1).get_partial_shape(), ov::PartialShape({1, kv_num_heads, 1, head_size}));
+}
+
+// The scalar zero mask keeps the K/V scales after the data inputs of a compressed SDPA.
+TEST(GQADecompositionTest, per_channel_kv_with_explicit_scale_uses_causal_compressed_sdpa) {
+    GQAConfig cfg;
+    cfg.kv_cache_bit_width = 8;
+    cfg.kv_quant = QuantType::PER_CHANNEL;
+    cfg.out_quant = QuantType::PER_CHANNEL;
+    cfg.key_scale_shape = ov::PartialShape{kv_num_heads * head_size};
+    cfg.value_scale_shape = ov::PartialShape{kv_num_heads * head_size};
+    cfg.scale = 0.125f;
+
+    const auto sdpa = decompose_and_get_sdpa(cfg);
+
+    ASSERT_NE(sdpa, nullptr);
+    ASSERT_TRUE(sdpa->get_kv_compressed());
+    ASSERT_EQ(sdpa->get_input_size(), 7u) << "Q, K, V, scalar zero mask, scale, K scale, V scale";
+    EXPECT_TRUE(sdpa->get_causal());
+    expect_scalar_zero_mask(sdpa->input_value(3));
+    EXPECT_EQ(sdpa->input_value(5).get_element_type(), ov::element::f16);
+    EXPECT_EQ(sdpa->input_value(6).get_element_type(), ov::element::f16);
 }
 
 TEST(GQADecompositionTest, per_channel_kv_without_immad_uses_decompressed_sdpa) {

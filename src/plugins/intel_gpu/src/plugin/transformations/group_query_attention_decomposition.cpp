@@ -275,6 +275,10 @@ std::shared_ptr<ov::Node> GroupQueryAttentionDecomposition::make_sdpa(const ov::
     ov::OutputVector inputs{query, key, value};
     if (mask.get_node()) {
         inputs.push_back(mask);
+    } else if (scale.get_node()) {
+        // make_attention_mask() elided the mask (causal). SDPA inputs are positional, so a scalar zero mask keeps
+        // the scale in its slot, as SDPAScaleFusion does.
+        inputs.push_back(register_new_node(v0::Constant::create(query.get_element_type(), ov::Shape{}, {0.0F})));
     }
     if (scale.get_node()) {
         inputs.push_back(scale);
@@ -346,9 +350,9 @@ std::shared_ptr<ov::Node> GroupQueryAttentionDecomposition::make_attention_mask(
                                                                                 float scale,
                                                                                 bool has_sink,
                                                                                 [[maybe_unused]] const KVCacheMetadata& metadata_) {
-    // The kernel applies the window natively via is_causal + sliding_window_size (see make_sdpa),
+    // The kernel applies the causal mask and the window natively via is_causal + sliding_window_size (see make_sdpa),
     // so the explicit mask subgraph is unneeded whenever that path is reachable.
-    if (causal && !external_bias.get_node() && scale == 0.0F && !has_sink) {
+    if (causal && !external_bias.get_node() && !has_sink) {
         return nullptr;
     }
 

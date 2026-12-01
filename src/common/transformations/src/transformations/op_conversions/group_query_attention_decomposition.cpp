@@ -556,7 +556,7 @@ ov::OutputVector ov::pass::GroupQueryAttentionDecomposition::decompose(
         qga_output = make_sdpa(Q, K, V, mask, make_scale_node(), sink, false, local_window_size, *metadata);
     } else if (scale != 0.0f) {
         auto scale_node = register_new_node(v0::Constant::create(T, Shape{}, {scale}));
-        qga_output = make_sdpa(Q, K, V, mask, scale_node, {}, false, local_window_size, *metadata);
+        qga_output = make_sdpa(Q, K, V, mask, scale_node, {}, !mask, local_window_size, *metadata);
     } else {
         qga_output = make_sdpa(Q, K, V, mask, {}, {}, !mask, local_window_size, *metadata);
     }
