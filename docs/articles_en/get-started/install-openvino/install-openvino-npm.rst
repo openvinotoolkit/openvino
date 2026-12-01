@@ -11,8 +11,9 @@ Install Intel® Distribution of OpenVINO™ Toolkit from npm Registry
    Note that the npm distribution:
 
    * offers the JavaScript API only
-   * is dedicated to users of all major OSes: Windows, Linux, and macOS
-     (all x86_64 / arm64 architectures)
+   * provides prebuilt binaries for Windows x86_64, Linux x86_64 / ARM64,
+     and macOS ARM64
+   * does not provide Windows ARM64 or macOS x86_64 binaries
    * macOS offers support only for CPU inference
 
    Before installing OpenVINO, see the
@@ -22,7 +23,7 @@ Installing OpenVINO Node.js
 ###########################
 
 1. Make sure that you have installed `Node.js and npm <https://nodejs.org/en/download>`__
-   on your system.
+   on your system. Node.js 22.0.0 or higher is required.
 2. Navigate to your project directory and run the following command in the terminal:
 
    .. code-block:: sh
