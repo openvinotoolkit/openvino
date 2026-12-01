@@ -116,7 +116,7 @@ struct scatter_elements_update_impl : typed_primitive_impl_ocl<scatter_elements_
             return;
         }
         auto& copy_kernel = _kernel_data.kernels[0];
-        const bool want = scatter_nocopy::wanted(instance);
+        const bool want = scatter_nocopy::skip_copy(instance);
         // the value of the copy stage without the in-place state, as computed by ScatterElementsUpdateKernelRef::SkipKernelExecution
         const bool head_skip = (params.outputs[0].LogicalSize() != 0 && params.outputs[0] != params.inputs[0])
                                    ? false

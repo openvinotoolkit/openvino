@@ -27,6 +27,7 @@
 #include "intel_gpu/primitives/mutable_data.hpp"
 #include "intel_gpu/primitives/pooling.hpp"
 #include "intel_gpu/primitives/reorder.hpp"
+#include "intel_gpu/primitives/scatter_elements_update.hpp"
 #include "intel_gpu/primitives/scatter_nd_update.hpp"
 #include "intel_gpu/primitives/scatter_update.hpp"
 #include "intel_gpu/primitives/selective_ssm.hpp"
@@ -115,11 +116,11 @@ TEST(uia_review_c1_f2, GR3_single_output_node_port0_is_protected) {
 // C2 / C4 helpers: dynamic ScatterUpdate / ScatterNDUpdate
 // ---------------------------------------------------------------------------------------------------------------------------------
 namespace {
-enum class SK { su, nd };
+enum class SK { su, nd, se };
 constexpr int64_t kCols = 16;
 
 const char* sk_name(SK k) {
-    return k == SK::su ? "ScatterUpdate" : "ScatterNDUpdate";
+    return k == SK::su ? "ScatterUpdate" : k == SK::nd ? "ScatterNDUpdate" : "ScatterElementsUpdate";
 }
 
 layout dyn_l(std::initializer_list<int64_t> d, data_types dt = data_types::f32) {
@@ -136,11 +137,13 @@ ExecutionConfig scatter_cfg(engine& eng) {
 topology scatter_topology(SK k, bool out_reorder) {
     topology t;
     t.add(input_layout("in", dyn_l({-1, kCols})));
-    t.add(input_layout("idx", k == SK::su ? dyn_l({-1}, data_types::i32) : dyn_l({-1, 1}, data_types::i32)));
+    t.add(input_layout("idx", k == SK::su ? dyn_l({-1}, data_types::i32) : k == SK::nd ? dyn_l({-1, 1}, data_types::i32) : dyn_l({-1, kCols}, data_types::i32)));
     t.add(input_layout("upd", dyn_l({-1, kCols})));
     t.add(activation("src", input_info("in"), activation_func::abs));
     if (k == SK::su) {
         t.add(scatter_update("sc", input_info("src"), input_info("idx"), input_info("upd"), 0));
+    } else if (k == SK::se) {
+        t.add(scatter_elements_update("sc", input_info("src"), input_info("idx"), input_info("upd"), 0));
     } else {
         t.add(scatter_nd_update("sc", input_info("src"), input_info("idx"), input_info("upd"), 2));
     }
@@ -196,11 +199,13 @@ memory::ptr alloc_filled(engine& eng, stream& s, const layout& l, const std::vec
 }
 
 memory::ptr alloc_idx(engine& eng, stream& s, SK k, const std::vector<int32_t>& v) {
-    auto m = eng.allocate_memory(k == SK::su ? layout{ov::PartialShape{static_cast<int64_t>(v.size())}, data_types::i32, format::bfyx}
-                                             : layout{ov::PartialShape{static_cast<int64_t>(v.size()), 1}, data_types::i32, format::bfyx});
+    const int64_t n = static_cast<int64_t>(v.size());
+    auto m = eng.allocate_memory(k == SK::su   ? layout{ov::PartialShape{n}, data_types::i32, format::bfyx}
+                                 : k == SK::nd ? layout{ov::PartialShape{n, 1}, data_types::i32, format::bfyx}
+                                               : layout{ov::PartialShape{n, kCols}, data_types::i32, format::bfyx});
     mem_lock<int32_t> lock(m, s);
-    for (size_t i = 0; i < v.size(); ++i) {
-        lock[i] = v[i];
+    for (size_t i = 0; i < lock.size(); ++i) {
+        lock[i] = k == SK::se ? v[i / kCols] : v[i];  // ScatterElementsUpdate: one index per element, equal along the row
     }
     return m;
 }
@@ -235,7 +240,7 @@ size_t executed_kernels(network& net, const std::string& id) {
 class review_scatter : public ::testing::TestWithParam<SK> {};
 INSTANTIATE_TEST_SUITE_P(uia_review,
                          review_scatter,
-                         ::testing::Values(SK::su, SK::nd),
+                         ::testing::Values(SK::su, SK::nd, SK::se),
                          [](const ::testing::TestParamInfo<SK>& i) { return std::string(sk_name(i.param)); });
 }  // namespace
 

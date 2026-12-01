@@ -7,11 +7,9 @@
 #include "primitive_inst.h"
 
 #include <string>
-#include <type_traits>
 
 namespace cldnn {
 struct program_node;
-struct scatter_elements_update;
 
 // UIA-2b-scatter: dynamic ScatterUpdate / ScatterElementsUpdate(NONE) / ScatterNDUpdate may write in place into the buffer of dep(0) instead of
 // copying it first. Sub-switch enable_scatter_inplace_nocopy (default off). The compile-time proposal is an overwrite_optional edge on port 0 (on top of the
@@ -82,10 +80,7 @@ void scatter_nocopy_update_output_memory(Inst& self) {
     const bool aliased = !self._outputs.empty() && static_cast<bool>(self._outputs[0]) && self.dep_memory_ptr(0) != nullptr &&
                          engine.is_the_same_buffer(*self._outputs[0], *self.dep_memory_ptr(0));
     // a user that needs the output zero-filled (padded input of conv/deconv, blocked reduce) would clear the buffer of dep(0) through the alias
-    // ScatterElementsUpdate is excluded until its impl (impls/ocl/scatter_elements_update.cpp, outside the review-fix whitelist) switches from wanted() to
-    // skip_copy(): an unaliased output with a skipped copy stage would be wrong
-    constexpr bool reset_aware = !std::is_same_v<Inst, typed_primitive_inst<scatter_elements_update>>;
-    if (!scatter_nocopy::wanted(self) || (reset_aware && self.need_reset_output_memory())) {
+    if (!scatter_nocopy::wanted(self) || self.need_reset_output_memory()) {
         if (aliased) {
             // the alias is no longer allowed in this round: take an own buffer again
             self._mem_allocated = false;
