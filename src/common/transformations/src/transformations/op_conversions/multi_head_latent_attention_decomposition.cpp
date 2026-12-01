@@ -4,11 +4,13 @@
 
 #include "transformations/op_conversions/multi_head_latent_attention_decomposition.hpp"
 
+#include <cmath>
 #include <limits>
 
 #include "itt.hpp"
 #include "openvino/core/graph_util.hpp"
 #include "openvino/core/rt_info.hpp"
+#include "openvino/core/type/float16.hpp"
 #include "openvino/core/validation_util.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/broadcast.hpp"
@@ -107,12 +109,14 @@ ov::OutputVector ov::pass::MultiHeadLatentAttentionDecomposition::decompose(
     // right-padded, otherwise the S new rows are the last ones: past_rows = total_rows - S.
     const auto q_shape = register_new_node<v3::ShapeOf>(query);
     const auto seq_len = register_new_node<v8::Gather>(q_shape, one, zero);
-    const auto total = register_new_node<v1::Reshape>(
-        register_new_node<v0::Convert>(input(MLAInputs::TOTAL_SEQUENCE_LENGTH), ov::element::i64),
+    const auto total = register_new_node(ov::op::util::make_try_fold<v1::Reshape>(
+        register_new_node(
+            ov::op::util::make_try_fold<v0::Convert>(input(MLAInputs::TOTAL_SEQUENCE_LENGTH), ov::element::i64)),
         one,
-        false);
-    const auto total_rows =
-        register_new_node<v1::Add>(register_new_node<v0::Convert>(input(MLAInputs::SEQLENS_K), ov::element::i64), one);
+        false));
+    const auto total_rows = register_new_node(ov::op::util::make_try_fold<v1::Add>(
+        register_new_node(ov::op::util::make_try_fold<v0::Convert>(input(MLAInputs::SEQLENS_K), ov::element::i64)),
+        one));
     const auto past_rows = register_new_node<v1::Select>(register_new_node<v1::Equal>(seq_len, total),
                                                          zero,
                                                          register_new_node<v1::Subtract>(total_rows, seq_len));
@@ -276,6 +280,21 @@ ov::Output<ov::Node> ov::pass::MultiHeadLatentAttentionDecomposition::make_sdpa(
                                                                                 const ov::Output<ov::Node>& value,
                                                                                 const ov::Output<ov::Node>& mask,
                                                                                 float scale) {
-    const auto scale_node = register_new_node(v0::Constant::create(query.get_element_type(), ov::Shape{}, {scale}));
-    return register_new_node<v13::ScaledDotProductAttention>(query, key, value, mask, scale_node, false);
+    // An f16 scale outside the normal range would overflow/flush to zero, so attend in f32 and convert back.
+    const auto q_type = query.get_element_type();
+    const float scale_f16 = static_cast<float>(ov::float16(scale));
+    const bool wide = q_type == ov::element::f16 &&
+                      (!std::isfinite(scale_f16) || std::abs(scale_f16) < std::numeric_limits<ov::float16>::min());
+    const auto widen = [&](const ov::Output<ov::Node>& x) -> ov::Output<ov::Node> {
+        return wide ? register_new_node<v0::Convert>(x, ov::element::f32)->output(0) : x;
+    };
+    const auto scale_node =
+        register_new_node(v0::Constant::create(wide ? ov::element::f32 : q_type, ov::Shape{}, {scale}));
+    const auto attn = register_new_node<v13::ScaledDotProductAttention>(widen(query),
+                                                                        widen(key),
+                                                                        widen(value),
+                                                                        widen(mask),
+                                                                        scale_node,
+                                                                        false);
+    return wide ? register_new_node<v0::Convert>(attn, q_type)->output(0) : attn->output(0);
 }

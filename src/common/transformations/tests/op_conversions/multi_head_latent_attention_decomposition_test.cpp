@@ -282,6 +282,28 @@ TEST_F(MlaDecompositionF16, MaskedKeyIsExcludedWithLargeLogits) {
     };
 }
 
+// The f32 scale attribute must survive an f16 model: 65536 is not an f16 value, yet the scaled logits are finite.
+TEST_F(MlaDecompositionF16, ScaleOutsideF16RangeIsPreserved) {
+    const MlaCase c{"f16_wide_scale", 1, 2, 0, {1}, 2, 1, 2, 1, 0, true, 65536.0f};
+    model = getModel(c, element::f16);
+    model_ref = getModelRef(c, element::f16, true);
+    check_values = [](const std::shared_ptr<Model>& transformed) {
+        const auto h = [](float v) {
+            return ov::float16(v);
+        };
+        std::vector<ov::float16> q_data{h(1 / 256.f), h(0.f), h(1 / 256.f), h(0.f)};
+        std::vector<ov::float16> k_data{h(1 / 256.f), h(1.f), h(-1 / 256.f), h(-1.f)};
+        std::vector<int32_t> seqlens_data{1};
+        TensorVector inputs{Tensor(element::f16, Shape{1, 2, 2}, q_data.data()),
+                            Tensor(element::f16, Shape{1, 2, 2}, k_data.data()),
+                            Tensor(element::i32, Shape{1}, seqlens_data.data())};
+        TensorVector outputs(2);
+        ASSERT_TRUE(transformed->evaluate(outputs, inputs));
+        // Row 1 attends to both keys with logits {1, -1}.
+        EXPECT_NEAR(static_cast<float>(outputs[0].data<ov::float16>()[1]), 0.7616f / 256.f, 1e-4f);
+    };
+}
+
 // Only the MLA pass runs: every node it creates must carry the MLA node's runtime info, and the outputs its name.
 class MlaDecompositionRuntimeInfo : public TransformationTestsF, public ::testing::WithParamInterface<MlaCase> {
 protected:
