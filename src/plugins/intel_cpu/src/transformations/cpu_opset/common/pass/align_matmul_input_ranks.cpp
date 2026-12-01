@@ -27,6 +27,7 @@
 #include "openvino/pass/pattern/op/label.hpp"
 #include "openvino/pass/pattern/op/pattern.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
+#include "transformations/rt_info/disable_precision_conversion.hpp"
 #include "utils/general_utils.h"
 
 ov::intel_cpu::AlignMatMulInputRanks::AlignMatMulInputRanks() {
@@ -153,10 +154,14 @@ ov::intel_cpu::AlignMatMulInputRanks::AlignMatMulInputRanks() {
             // (in case initial node was an output node)
             squeeze_output->set_friendly_name(matmul->get_friendly_name());
             ov::copy_runtime_info(matmul, new_ops);
+            // not copied by copy_runtime_info
+            ov::copy_disabled_conversions({matmul}, new_ops);
             ov::replace_node(matmul, squeeze_output);
         } else {
             matmul_new->set_friendly_name(matmul->get_friendly_name());
             ov::copy_runtime_info(matmul, new_ops);
+            // not copied by copy_runtime_info
+            ov::copy_disabled_conversions({matmul}, new_ops);
             ov::replace_node(matmul, matmul_new);
         }
 

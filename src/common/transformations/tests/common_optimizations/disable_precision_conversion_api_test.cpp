@@ -129,4 +129,27 @@ TEST(DisablePrecisionConversionAPITest, adapter_empty_roundtrip) {
     ASSERT_TRUE(restored.empty());
 }
 
+TEST(DisablePrecisionConversionAPITest, copy_disabled_conversions_merges_into_targets) {
+    auto data_1 = std::make_shared<op::v0::Parameter>(element::f32, Shape{1, 10});
+    auto data_2 = std::make_shared<op::v0::Parameter>(element::f32, Shape{10, 1});
+    auto first = std::make_shared<op::v0::MatMul>(data_1, data_2);
+    auto second = std::make_shared<op::v0::MatMul>(data_1, data_2);
+    auto unmarked = std::make_shared<op::v0::MatMul>(data_1, data_2);
+    auto target = std::make_shared<op::v0::MatMul>(data_1, data_2);
+    disable_conversion(first, element::f16);
+    disable_conversion(second, element::f32, element::bf16);
+    disable_conversion(target, element::f32, element::i8);
+
+    copy_disabled_conversions({first, second, unmarked}, {target});
+
+    // the conversions of all the sources are added to those of the target
+    ASSERT_TRUE(is_conversion_disabled(target, element::f16));
+    ASSERT_TRUE(is_conversion_disabled(target, element::f32, element::bf16));
+    ASSERT_TRUE(is_conversion_disabled(target, element::f32, element::i8));
+    ASSERT_FALSE(is_conversion_disabled(target, element::f32, element::u8));
+    // the sources are left unchanged
+    ASSERT_FALSE(is_conversion_disabled(first, element::f32, element::bf16));
+    ASSERT_FALSE(is_conversion_disabled(unmarked, element::f16));
+}
+
 }  // namespace ov::test
