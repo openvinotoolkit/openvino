@@ -179,16 +179,10 @@ event::ptr vulkan_buffer::fill(stream& stream, unsigned char pattern, const std:
 
 shared_mem_params vulkan_buffer::get_internal_params(runtime_types runtime_type) const {
     OPENVINO_ASSERT(runtime_type == runtime_types::vulkan, "[GPU][Vulkan] Cannot provide internal params for a non-Vulkan runtime");
-    return {shared_mem_type::shared_mem_empty,
-            nullptr,
-            nullptr,
-            _region.get(),
-#ifdef _WIN32
-            nullptr,
-#else
-            0,
-#endif
-            0};
+    shared_mem_params params{};
+    params.mem_type = shared_mem_type::shared_mem_empty;
+    params.mem = _region.get();
+    return params;
 }
 
 event::ptr vulkan_buffer::copy_from(stream& stream, const void* source, size_t source_offset, size_t destination_offset, size_t size, bool /*blocking*/) {

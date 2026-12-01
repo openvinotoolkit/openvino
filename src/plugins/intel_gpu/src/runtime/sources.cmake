@@ -145,6 +145,7 @@ set(GPU_RUNTIME_SYCL_INTEL_SOURCES
 )
 
 set(GPU_RUNTIME_VULKAN_SOURCES
+    ${CMAKE_CURRENT_LIST_DIR}/vulkan/vulkan_api.cpp
     ${CMAKE_CURRENT_LIST_DIR}/vulkan/vulkan_api.hpp
     ${CMAKE_CURRENT_LIST_DIR}/vulkan/vulkan_device.cpp
     ${CMAKE_CURRENT_LIST_DIR}/vulkan/vulkan_device.hpp

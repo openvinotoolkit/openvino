@@ -92,6 +92,22 @@ ov_gpu_set_runtime_interface_for(${TARGET_NAME} RUNTIME ${OV_GPU_RT})
 
 if(OV_GPU_RT STREQUAL "VULKAN")
     target_link_libraries(${TARGET_NAME} PRIVATE Vulkan::Vulkan)
+
+    # A helper from another SDK revision may require enum declarations missing from the selected headers.
+    include(CheckCXXSourceCompiles)
+    include(CMakePushCheckState)
+    cmake_push_check_state(RESET)
+    set(CMAKE_REQUIRED_LIBRARIES Vulkan::Vulkan)
+    check_cxx_source_compiles([=[
+        #include <vulkan/vk_enum_string_helper.h>
+        int main() {
+            return *string_VkResult(VK_SUCCESS) != 'V';
+        }
+    ]=] OV_GPU_VULKAN_HAS_RESULT_HELPER)
+    cmake_pop_check_state()
+    if(OV_GPU_VULKAN_HAS_RESULT_HELPER)
+        target_compile_definitions(${TARGET_NAME} PRIVATE OV_GPU_VULKAN_HAS_RESULT_HELPER)
+    endif()
 else()
     # The existing runtimes share the OpenCL kernel builder and oneDNN dependencies.
     target_link_libraries(${TARGET_NAME} PRIVATE OpenCL::OpenCL)

@@ -32,7 +32,7 @@ through the application's package dependencies or include them in the app
 bundle. Configure the application to resolve `libvulkan.1.dylib`. For a
 self-contained bundle, ship MoltenVK with its driver manifest and use
 paths relative to the bundle.
-[Vulkan SDK deployment on macOS](https://vulkan.lunarg.com/doc/view/1.4.341.1/mac/getting_started.html)
+[Vulkan SDK deployment on macOS](https://vulkan.lunarg.com/doc/view/latest/mac/getting_started.html)
 
 For development from a shell, set `VULKAN_SDK` to the private SDK's `macOS`
 directory. Set these variables before launching OpenVINO from that shell.
@@ -40,15 +40,4 @@ directory. Set these variables before launching OpenVINO from that shell.
 ```sh
 export DYLD_LIBRARY_PATH="$VULKAN_SDK/lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
 export VK_DRIVER_FILES="$VULKAN_SDK/share/vulkan/icd.d/MoltenVK_icd.json"
-```
-
-## Smoke tests
-
-Configure the Vulkan build with `-DENABLE_TESTS=ON` to enable the smoke tests.
-On macOS and Linux, CTest also checks that the installed Vulkan loader reports
-no OpenVINO GPU devices when a compatible Vulkan driver is unavailable.
-
-```sh
-cmake --build build --target ov_gpu_vulkan_runtime_smoke ov_gpu_vulkan_memory_smoke
-ctest --test-dir build -R '^ov_gpu_vulkan_.*_smoke$' --output-on-failure
 ```
