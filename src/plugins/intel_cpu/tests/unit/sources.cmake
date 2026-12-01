@@ -4,6 +4,7 @@
 
 set(CPU_UNIT_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/caseless_tests.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/cpu_convert_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/cpu_tensor_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/cpu_tensor_test_ext.cpp
     ${CMAKE_CURRENT_LIST_DIR}/dnnl_memory_desc_test.cpp
@@ -84,6 +85,7 @@ set(CPU_UNIT_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/shape_inference_test/extract_image_patches_shape_inference_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/shape_inference_test/eye_shape_inference_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/shape_inference_test/fft_base_shape_inference_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/shape_inference_test/gated_delta_net_shape_inference_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/shape_inference_test/gated_residual_shape_inference_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/shape_inference_test/gather_elements_shape_inference_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/shape_inference_test/gather_nd_shape_inference_test.cpp
