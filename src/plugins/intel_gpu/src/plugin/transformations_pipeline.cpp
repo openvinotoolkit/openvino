@@ -1121,6 +1121,26 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
                 // disabled (e.g. via OV_GPU_USE_ONEDNN=0 on an IMMAD GPU), the
                 // queue stays out-of-order and the oneDNN stream creation may assert.
                 manager.register_pass<ov::intel_gpu::NormalizeMoEOutputReshape>();
+                // The fused MoE prefill runs on oneDNN, which needs scale groups that are multiples of 32
+                // (e.g. not GGUF Q6_K's 16): such blocks keep GatherMatmul.
+                pass_config->set_callback<ov::pass::Convert3GatherMatmulMoeBlockToMoeOp>([](const std::shared_ptr<const ov::Node>& root) {
+                    const auto unsupported_groups = [](const ov::Node* node) {
+                        if (!ov::is_type<ov::op::internal::GatherMatmulCompressed>(node)) {
+                            return false;
+                        }
+                        const auto& weights = node->get_input_partial_shape(1);
+                        const auto& scale = node->get_input_partial_shape(4);
+                        if (!weights.is_static() || !scale.is_static() || scale.size() < 3 || scale[2].get_length() <= 1) {
+                            return false;
+                        }
+                        const auto k = weights.size() == 4 ? weights[2].get_length() * weights[3].get_length() : weights[2].get_length();
+                        return (k / scale[2].get_length()) % 32 != 0;
+                    };
+                    const auto down = root->get_input_node_ptr(0)->get_input_node_ptr(0)->get_input_node_ptr(0);
+                    const auto activation = down->get_input_node_ptr(0);
+                    return unsupported_groups(down) || unsupported_groups(activation->get_input_node_ptr(0)->get_input_node_ptr(0)) ||
+                           unsupported_groups(activation->get_input_node_ptr(1));
+                });
                 manager.register_pass<ov::pass::MoeOpFusion>();
                 manager.register_pass<ov::intel_gpu::FuseMoERouterScale>();
                 manager.register_pass<ov::intel_gpu::FuseMOESharedExpert>();

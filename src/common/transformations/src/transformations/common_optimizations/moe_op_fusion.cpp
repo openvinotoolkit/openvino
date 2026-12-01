@@ -4,6 +4,8 @@
 
 #include "transformations/common_optimizations/moe_op_fusion.hpp"
 
+#include <algorithm>
+#include <array>
 #include <limits>
 
 #include "itt.hpp"
@@ -50,6 +52,12 @@ namespace v8 = ov::op::v8;
 static size_t weight_logical_K(const ov::Shape& shape) {
     OPENVINO_ASSERT(shape.size() == 3 || shape.size() == 4, "MOE weight must be rank 3 or 4, got rank ", shape.size());
     return shape.size() == 4 ? shape[2] * shape[3] : shape[2];
+}
+
+static size_t weight_group_size(const ov::Output<ov::Node>& weights, const ov::Output<ov::Node>& scale) {
+    const auto& scale_shape = scale.get_shape();
+    const size_t groups = scale_shape.size() >= 3 ? scale_shape[2] : 1;
+    return groups <= 1 ? std::numeric_limits<size_t>::max() : weight_logical_K(weights.get_shape()) / groups;
 }
 
 Convert3GatherMatmulMoeBlockToMoeOp::Convert3GatherMatmulMoeBlockToMoeOp() {
@@ -169,6 +177,30 @@ Convert3GatherMatmulMoeBlockToMoeOp::Convert3GatherMatmulMoeBlockToMoeOp() {
                 return false;
             }
 
+            const std::array<ov::Output<ov::Node>, 3> weights{gate_w, up_w, down_w};
+            const std::array<ov::Output<ov::Node>, 3> scales{pm.at(gate_scale_m),
+                                                             pm.at(up_scale_m),
+                                                             pm.at(down_scale_m)};
+            const std::array<ov::Output<ov::Node>, 3> zero_points{pm.at(gate_zp_m), pm.at(up_zp_m), pm.at(down_zp_m)};
+            const auto symmetric = [](const ov::Output<ov::Node>& zp) {
+                return zp.get_element_type() == ov::element::dynamic;
+            };
+            const auto is_signed = [](const ov::Output<ov::Node>& w) {
+                return w.get_element_type() == ov::element::i8 || w.get_element_type() == ov::element::i4;
+            };
+            const bool any_u3 = std::any_of(weights.begin(), weights.end(), [](const ov::Output<ov::Node>& w) {
+                return w.get_element_type() == ov::element::u3;
+            });
+            for (size_t i = 1; i < weights.size(); ++i) {
+                if (weight_group_size(weights[i], scales[i]) != weight_group_size(weights[0], scales[0]))
+                    return false;
+                // Gate and up share a kernel; down may differ in signedness and zero point, except for u3
+                const bool must_match = i == 1 || any_u3;
+                if (must_match && (is_signed(weights[i]) != is_signed(weights[0]) ||
+                                   symmetric(zero_points[i]) != symmetric(zero_points[0])))
+                    return false;
+            }
+
             const auto prepare_zero_point = [](const ov::Output<ov::Node>& zp, const ov::Output<ov::Node>& weights) {
                 // Note: OneDNN groupedMM has no u3 zero points: convert them to u8 (as for FullyConnectedCompressed)
                 if (weights.get_element_type() != ov::element::u3 || zp.get_element_type() != ov::element::u3) {
@@ -185,15 +217,15 @@ Convert3GatherMatmulMoeBlockToMoeOp::Convert3GatherMatmulMoeBlockToMoeOp() {
                 hidden_states,
                 routing,
                 topk_indices,
-                gate_w,
-                pm.at(gate_scale_m),
-                prepare_zero_point(pm.at(gate_zp_m), gate_w),
-                up_w,
-                pm.at(up_scale_m),
-                prepare_zero_point(pm.at(up_zp_m), up_w),
-                down_w,
-                pm.at(down_scale_m),
-                prepare_zero_point(pm.at(down_zp_m), down_w),
+                weights[0],
+                scales[0],
+                prepare_zero_point(zero_points[0], weights[0]),
+                weights[1],
+                scales[1],
+                prepare_zero_point(zero_points[1], weights[1]),
+                weights[2],
+                scales[2],
+                prepare_zero_point(zero_points[2], weights[2]),
             };
 
             // Populate compressed config from weight shapes
@@ -212,7 +244,7 @@ Convert3GatherMatmulMoeBlockToMoeOp::Convert3GatherMatmulMoeBlockToMoeOp() {
             const size_t group_size =
                 (down_num_groups <= 1) ? std::numeric_limits<size_t>::max() : (down_K / down_num_groups);
             // dynamic-typed zp = symmetric placeholder.
-            const bool has_zp = pm.at(gate_zp_m).get_element_type() != ov::element::dynamic;
+            const bool has_zp = !std::all_of(zero_points.begin(), zero_points.end(), symmetric);
 
             MOECompressed::Config compressed_config{
                 {ov::op::internal::MOE::Expert_type::GEMM3_SWIGLU, 0.0f, expert_beta, 0, activation_type},

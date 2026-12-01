@@ -48,6 +48,7 @@
 #include "openvino/op/convert.hpp"
 #include "openvino/op/gated_delta_net.hpp"
 #include "openvino/op/matmul.hpp"
+#include "openvino/op/moe.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/paged_attention.hpp"
 #include "openvino/op/paged_causal_conv1d.hpp"
@@ -62,7 +63,9 @@
 #include "openvino/pass/sdpa_to_paged_attention.hpp"
 #include "openvino/pass/serialize.hpp"
 #include "openvino/util/common_util.hpp"
+#include "ov_ops/gather_matmul.hpp"
 #include "quant/gguf.hpp"
+#include "transformations/common_optimizations/moe_op_fusion.hpp"
 #include "utils.hpp"
 
 namespace {
@@ -366,6 +369,45 @@ TEST(GGUFPagedAttention, Qwen3MoeMatchesLlamaCpu) {
             const auto* row = actual.data<const float>() + actual.get_size() - vocab;
             ov_gguf_test::expect_nmse_below(ov_gguf_test::nmse(row, oracle.data<float>() + step * vocab, vocab), 1e-5);
             past += static_cast<int32_t>(tokens.size());
+        }
+    }
+}
+
+// Routed experts with separate gate and up weights are emitted in the Optimum layout, which the
+// MoE fusion recognizes; a fused gate/up projection keeps MUL_MAT_ID.
+TEST(GGUFMoE, RoutedExpertsMatchTheMoeFusionPattern) {
+    const std::map<std::string, bool> families{{"qwen3moe", true},
+                                               {"qwen3vlmoe", true},
+                                               {"qwen35moe", true},
+                                               {"afmoe", true},
+                                               {"olmoe", true},
+                                               {"ernie4_5-moe", true},
+                                               {"glm4moe", true},
+                                               {"minimax-m2", true},
+                                               {"qwen35moe-fused", false},
+                                               {"gemma4-moe", false}};
+    for (const auto& [family, fused] : families) {
+        SCOPED_TRACE(family);
+        const auto arrays = cnpy::npz_load(ov_gguf_test::test_data_dir() + "/arch_accuracy/" + family + ".npz");
+        const ov_gguf_test::TemporaryGguf temporary(ov_gguf_test::npz_array(arrays, "model"));
+        ov::frontend::gguf::FrontEnd frontend;
+        auto model = frontend.convert(frontend.load(temporary.path));
+        const auto count = [&](const auto& is_target) {
+            const auto ops = model->get_ops();
+            return std::count_if(ops.begin(), ops.end(), is_target);
+        };
+        const auto gather_matmuls = count([](const auto& node) {
+            return ov::is_type<ov::op::internal::GatherMatmul>(node);
+        });
+        ASSERT_GT(gather_matmuls, 0);
+        ov::pass::MoeOpFusion().run_on_model(model);
+        const auto moes = count([](const auto& node) {
+            return ov::is_type<ov::op::internal::MOE>(node);
+        });
+        if (fused) {
+            EXPECT_EQ(moes * 3, gather_matmuls);
+        } else {
+            EXPECT_EQ(moes, 0);
         }
     }
 }

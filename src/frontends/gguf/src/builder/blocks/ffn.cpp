@@ -4,10 +4,25 @@
 
 #include "builder/blocks/ffn.hpp"
 
+#include <array>
 #include <cmath>
 #include <limits>
+#include <optional>
 
 #include "builder/blocks/common.hpp"
+#include "helper_ops/gguf_constant.hpp"
+#include "openvino/op/constant.hpp"
+#include "openvino/op/convert.hpp"
+#include "openvino/op/gelu.hpp"
+#include "openvino/op/multiply.hpp"
+#include "openvino/op/reduce_sum.hpp"
+#include "openvino/op/reshape.hpp"
+#include "openvino/op/swish.hpp"
+#include "openvino/op/transpose.hpp"
+#include "openvino/op/unsqueeze.hpp"
+#include "ov_ops/gather_matmul.hpp"
+#include "transformations/utils/utils.hpp"
+#include "utils.hpp"
 
 namespace ov::frontend::gguf::blocks {
 
@@ -53,6 +68,72 @@ std::string gated_gate_up(GraphEmitter& e,
              {"shape_axes", std::vector<int64_t>{0, 1, 2, -1}}});
     }
     return glu;
+}
+
+// Routed experts in the layout of Optimum MoE IRs (see ConvertTiledMoeBlockTo3GatherMatmuls), so
+// plugins fuse them as they do for Optimum models. Blocks of another form keep MUL_MAT_ID.
+std::optional<std::string> optimum_routed_experts(GraphEmitter& e,
+                                                  const DecoderConfig& cfg,
+                                                  const std::string& p,
+                                                  const std::string& ffn_norm,
+                                                  const std::string& selected,
+                                                  const std::string& weights) {
+    if (cfg.has_moe_expert_bias || cfg.moe_swiglu_oai || !e.has_weight(p + "ffn_gate_exps.weight") ||
+        !e.has_weight(p + "ffn_up_exps.weight"))
+        return std::nullopt;
+    using namespace ov::op;
+    const auto ints = [](std::vector<int64_t> values) {
+        return v0::Constant::create(ov::element::i64, {values.size()}, values);
+    };
+    std::array<ov::Output<ov::Node>, 3> experts;
+    const std::array<std::string, 3> names{p + "ffn_gate_exps.weight",
+                                           p + "ffn_up_exps.weight",
+                                           p + "ffn_down_exps.weight"};
+    for (size_t i = 0; i < names.size(); ++i) {
+        e.add_weight(names[i]);
+        auto value = e.value(names[i]);
+        const auto& shape = value.get_partial_shape();
+        if (!shape.is_static() || shape.size() < 3 || shape.size() > 4 || (shape.size() == 4 && shape[0] != 1) ||
+            !ov::op::util::is_on_path<v0::Constant, GGUFConstant>(value))
+            return std::nullopt;
+        if (shape.size() == 4)
+            value = std::make_shared<v1::Reshape>(
+                value,
+                ints({shape[1].get_length(), shape[2].get_length(), shape[3].get_length()}),
+                false);
+        experts[i] = value;
+    }
+    auto ids = e.value(selected);
+    if (!has_nonnegative_indices(ids))
+        return std::nullopt;
+    const int64_t used = cfg.n_expert_used;
+    ids = std::make_shared<v1::Reshape>(ids, ints({-1, used}), false);
+    if (ids.get_element_type() != ov::element::i32)
+        ids = std::make_shared<v0::Convert>(ids, ov::element::i32);
+
+    ov::Output<ov::Node> x = std::make_shared<v1::Reshape>(e.value(ffn_norm), ints({-1, cfg.n_embd}), false);
+    if (x.get_element_type() != ov::element::f32)
+        x = std::make_shared<v0::Convert>(x, ov::element::f32);
+    const auto tokens = std::make_shared<v0::Unsqueeze>(x, ints({0}));
+    const auto gate = std::make_shared<ov::op::internal::GatherMatmul>(tokens, experts[0], ids);
+    const auto up = std::make_shared<ov::op::internal::GatherMatmul>(tokens, experts[1], ids);
+    std::shared_ptr<ov::Node> activation;
+    if (cfg.is_geglu)
+        activation = std::make_shared<v7::Gelu>(gate, ov::op::GeluApproximationMode::TANH);
+    else
+        activation = std::make_shared<v4::Swish>(gate);
+    const auto down = std::make_shared<ov::op::internal::GatherMatmul>(std::make_shared<v1::Multiply>(activation, up),
+                                                                       experts[2],
+                                                                       ids);  // [K, T, n_embd]
+    const auto slot_weights = std::make_shared<v0::Unsqueeze>(
+        std::make_shared<v1::Transpose>(std::make_shared<v1::Reshape>(e.value(weights), ints({-1, used}), false),
+                                        ints({1, 0})),
+        ints({-1}));  // [K, T, 1]
+    const auto combined =
+        std::make_shared<v1::ReduceSum>(std::make_shared<v1::Multiply>(down, slot_weights), ints({0}), false);
+    const auto name = p + "moe_out";
+    e.add_extra_input_node(name, std::make_shared<v1::Reshape>(combined, ints({1, 1, -1, cfg.n_embd}), false));
+    return name;
 }
 
 }  // namespace
@@ -193,61 +274,6 @@ std::string moe_ffn(GraphEmitter& e,
         weights = scale(e, weights, cfg.expert_weights_scale, p + "moe_w_scaled");
     }
 
-    // expert FFN via MUL_MAT_ID. The routed input x is broadcast to K slots; the
-    // translator gathers each token's selected expert matrices. gpt-oss adds per-expert
-    // biases (ADD_ID gathers the selected experts' bias rows).
-    e.add_weight(p + "ffn_down_exps.weight");
-    const bool eb = cfg.has_moe_expert_bias;
-    std::string gate, up;
-    if (e.has_weight(p + "ffn_gate_up_exps.weight")) {
-        e.add_weight(p + "ffn_gate_up_exps.weight");
-        auto joint =
-            e.add_op("GGML_OP_MUL_MAT_ID", p + "moe_gate_up", {p + "ffn_gate_up_exps.weight", ffn_norm, selected});
-        const auto width = e.value(joint).get_partial_shape()[3].get_length();
-        OPENVINO_ASSERT(width % 2 == 0, "[GGUF] fused expert projection must contain equal gate and up halves");
-        gate = e.add_op("GGML_OP_VIEW",
-                        p + "moe_gate",
-                        {joint},
-                        3,
-                        {{"view_slice", std::vector<int64_t>{3, 0, width / 2}}});
-        up = e.add_op("GGML_OP_VIEW",
-                      p + "moe_up",
-                      {joint},
-                      3,
-                      {{"view_slice", std::vector<int64_t>{3, width / 2, width / 2}}});
-    } else {
-        e.add_weight(p + "ffn_gate_exps.weight");
-        e.add_weight(p + "ffn_up_exps.weight");
-        gate = e.add_op("GGML_OP_MUL_MAT_ID", p + "moe_gate", {p + "ffn_gate_exps.weight", ffn_norm, selected});
-        up = e.add_op("GGML_OP_MUL_MAT_ID", p + "moe_up", {p + "ffn_up_exps.weight", ffn_norm, selected});
-    }
-    if (eb) {
-        e.add_weight(p + "ffn_up_exps.bias");
-        up = e.add_op("GGML_OP_ADD_ID", p + "moe_up_b", {up, p + "ffn_up_exps.bias", selected});
-        e.add_weight(p + "ffn_gate_exps.bias");
-        gate = e.add_op("GGML_OP_ADD_ID", p + "moe_gate_b", {gate, p + "ffn_gate_exps.bias", selected});
-    }
-    std::string act;
-    if (cfg.moe_swiglu_oai) {
-        act = e.add_op("GGML_GLU_OP_SWIGLU_OAI",
-                       p + "moe_act",
-                       {gate, up},
-                       0,  // Attribute names must match the cgraph decoder's (ggml-decoder.cpp), which
-                           // is the external contract the shared translators read: glu_alpha/glu_limit.
-                       {{"swapped", false}, {"glu_alpha", 1.702f}, {"glu_limit", 7.0f}});
-    } else {
-        act = e.add_op(cfg.is_geglu ? "GGML_GLU_OP_GEGLU" : "GGML_GLU_OP_SWIGLU",
-                       p + "moe_act",
-                       {gate, up},
-                       0,
-                       {{"swapped", false}});
-    }
-    auto experts = e.add_op("GGML_OP_MUL_MAT_ID", p + "moe_down", {p + "ffn_down_exps.weight", act, selected});
-    if (eb) {
-        e.add_weight(p + "ffn_down_exps.bias");
-        experts = e.add_op("GGML_OP_ADD_ID", p + "moe_down_b", {experts, p + "ffn_down_exps.bias", selected});
-    }
-
     if (e.has_weight(p + "ffn_down_exps.scale")) {
         e.add_weight(p + "ffn_down_exps.scale");
         auto scales =
@@ -261,18 +287,76 @@ std::string moe_ffn(GraphEmitter& e,
         weights = e.add_op("GGML_OP_MUL", p + "moe_scaled_weights", {weights, scales});
     }
 
-    // Weighted sum over the K selected experts. weights is [1,T,K,1] (per-expert col).
-    //   experts [1,T,K,n_embd] * weights -> [1,T,K,n_embd]
-    //   TRANSPOSE last two axes -> [1,T,n_embd,K]; SUM_ROWS over K -> [1,T,n_embd,1]
-    //   RESHAPE (dynamic) -> [1,1,T,n_embd].
-    auto weighted = e.add_op("GGML_OP_MUL", p + "moe_weighted", {experts, weights});
-    auto tr = e.add_op("GGML_OP_TRANSPOSE", p + "moe_tr", {weighted});
-    auto summed = e.add_op("GGML_OP_SUM_ROWS", p + "moe_sum", {tr});
-    auto moe_out = e.add_op("GGML_OP_RESHAPE",
-                            p + "moe_out",
-                            {summed},
-                            6,
-                            {{"reshape_target", std::vector<int64_t>{1, 1, -1, cfg.n_embd}}, {"special_zero", false}});
+    auto moe_out = optimum_routed_experts(e, cfg, p, ffn_norm, selected, weights).value_or("");
+    if (moe_out.empty()) {
+        // expert FFN via MUL_MAT_ID. The routed input x is broadcast to K slots; the
+        // translator gathers each token's selected expert matrices. gpt-oss adds per-expert
+        // biases (ADD_ID gathers the selected experts' bias rows).
+        e.add_weight(p + "ffn_down_exps.weight");
+        const bool eb = cfg.has_moe_expert_bias;
+        std::string gate, up;
+        if (e.has_weight(p + "ffn_gate_up_exps.weight")) {
+            e.add_weight(p + "ffn_gate_up_exps.weight");
+            auto joint =
+                e.add_op("GGML_OP_MUL_MAT_ID", p + "moe_gate_up", {p + "ffn_gate_up_exps.weight", ffn_norm, selected});
+            const auto width = e.value(joint).get_partial_shape()[3].get_length();
+            OPENVINO_ASSERT(width % 2 == 0, "[GGUF] fused expert projection must contain equal gate and up halves");
+            gate = e.add_op("GGML_OP_VIEW",
+                            p + "moe_gate",
+                            {joint},
+                            3,
+                            {{"view_slice", std::vector<int64_t>{3, 0, width / 2}}});
+            up = e.add_op("GGML_OP_VIEW",
+                          p + "moe_up",
+                          {joint},
+                          3,
+                          {{"view_slice", std::vector<int64_t>{3, width / 2, width / 2}}});
+        } else {
+            e.add_weight(p + "ffn_gate_exps.weight");
+            e.add_weight(p + "ffn_up_exps.weight");
+            gate = e.add_op("GGML_OP_MUL_MAT_ID", p + "moe_gate", {p + "ffn_gate_exps.weight", ffn_norm, selected});
+            up = e.add_op("GGML_OP_MUL_MAT_ID", p + "moe_up", {p + "ffn_up_exps.weight", ffn_norm, selected});
+        }
+        if (eb) {
+            e.add_weight(p + "ffn_up_exps.bias");
+            up = e.add_op("GGML_OP_ADD_ID", p + "moe_up_b", {up, p + "ffn_up_exps.bias", selected});
+            e.add_weight(p + "ffn_gate_exps.bias");
+            gate = e.add_op("GGML_OP_ADD_ID", p + "moe_gate_b", {gate, p + "ffn_gate_exps.bias", selected});
+        }
+        std::string act;
+        if (cfg.moe_swiglu_oai) {
+            act = e.add_op("GGML_GLU_OP_SWIGLU_OAI",
+                           p + "moe_act",
+                           {gate, up},
+                           0,  // Attribute names must match the cgraph decoder's (ggml-decoder.cpp), which
+                               // is the external contract the shared translators read: glu_alpha/glu_limit.
+                           {{"swapped", false}, {"glu_alpha", 1.702f}, {"glu_limit", 7.0f}});
+        } else {
+            act = e.add_op(cfg.is_geglu ? "GGML_GLU_OP_GEGLU" : "GGML_GLU_OP_SWIGLU",
+                           p + "moe_act",
+                           {gate, up},
+                           0,
+                           {{"swapped", false}});
+        }
+        auto experts = e.add_op("GGML_OP_MUL_MAT_ID", p + "moe_down", {p + "ffn_down_exps.weight", act, selected});
+        if (eb) {
+            e.add_weight(p + "ffn_down_exps.bias");
+            experts = e.add_op("GGML_OP_ADD_ID", p + "moe_down_b", {experts, p + "ffn_down_exps.bias", selected});
+        }
+
+        // Weighted sum over the K selected experts. weights is [1,T,K,1] (per-expert col).
+        //   experts [1,T,K,n_embd] * weights -> [1,T,K,n_embd]
+        //   TRANSPOSE last two axes -> [1,T,n_embd,K]; SUM_ROWS over K -> [1,T,n_embd,1]
+        //   RESHAPE (dynamic) -> [1,1,T,n_embd].
+        auto weighted = e.add_op("GGML_OP_MUL", p + "moe_weighted", {experts, weights});
+        auto tr = e.add_op("GGML_OP_TRANSPOSE", p + "moe_tr", {weighted});
+        auto summed = e.add_op("GGML_OP_SUM_ROWS", p + "moe_sum", {tr});
+        moe_out = e.add_op("GGML_OP_RESHAPE",
+                           p + "moe_out",
+                           {summed},
+                           6,
+                           {{"reshape_target", std::vector<int64_t>{1, 1, -1, cfg.n_embd}}, {"special_zero", false}});
+    }
 
     // Shared experts are always active; some checkpoints omit expert_shared_count.
     if (e.has_weight(p + "ffn_gate_shexp.weight")) {

@@ -321,7 +321,8 @@ inline std::shared_ptr<ov::Model> build_3gemm_bgm_model(
     ov::op::internal::MOE::Activation_type activation_type = ov::op::internal::MOE::Activation_type::SWIGLU,
     bool has_batch_dim = true,
     bool restore_output_shape = false,
-    const std::optional<MoeCompression>& compression = std::nullopt) {
+    const std::optional<MoeCompression>& compression = std::nullopt,
+    const std::optional<MoeCompression>& down_compression = std::nullopt) {
     using namespace ov;
 
     const size_t batch = 2;
@@ -357,9 +358,10 @@ inline std::shared_ptr<ov::Model> build_3gemm_bgm_model(
     auto topk_indices = router_topk->output(1);    // [batch*seq, topk]
     auto chosen_experts = router_topk->output(0);  // [batch*seq, topk] (values used as routing weights)
 
-    auto make_bgm = [&](const Output<Node>& a, size_t n, size_t k) -> std::shared_ptr<Node> {
-        const auto w = make_expert_weights(number_of_experts, n, k, compression);
-        if (!compression) {
+    auto make_bgm = [&](const Output<Node>& a, size_t n, size_t k, bool down = false) -> std::shared_ptr<Node> {
+        const auto& gemm_compression = down && down_compression ? down_compression : compression;
+        const auto w = make_expert_weights(number_of_experts, n, k, gemm_compression);
+        if (!gemm_compression) {
             return std::make_shared<GatherMatmul>(a, w[0], topk_indices);
         }
         auto bias = std::make_shared<op::v0::Constant>(element::dynamic, Shape{0});
@@ -378,7 +380,7 @@ inline std::shared_ptr<ov::Model> build_3gemm_bgm_model(
     }
     auto bgm_up = make_bgm(unsqueeze, intermediate_size, hidden_size);
     auto swiglu = std::make_shared<op::v1::Multiply>(gate_act, bgm_up);
-    auto bgm_down = make_bgm(swiglu, hidden_size, intermediate_size);
+    auto bgm_down = make_bgm(swiglu, hidden_size, intermediate_size, true);
 
     // Compact routing: chosen_experts → Transpose({1,0}) → Unsqueeze(-1)
     auto router_transpose = std::make_shared<op::v1::Transpose>(
@@ -994,4 +996,29 @@ TEST_F(TransformationTestsF, Convert3GatherMatmulMoeBlockToMoeOp_compressed_u3_w
                                                        false,
                                                        {{ov::element::u3, DecompressionType::scalar, ov::element::i8}});
     comparator.enable(FunctionsComparator::CmpValues::CONST_VALUES);
+}
+
+// A symmetric GEMM next to asymmetric ones (GGUF Q8_0 down, Q4_K gate/up) gets the exact unsigned form with a zero
+// point, since the fused kernels take the zero-point presence and the signedness from one GEMM.
+TEST(TransformationTests, Convert3GatherMatmulMoeBlockToMoeOp_symmetric_down_next_to_asymmetric_gate_up) {
+    using ov::test::utils::DecompressionType;
+    auto model = build_3gemm_bgm_model(ov::op::internal::MOE::Activation_type::SWIGLU,
+                                       true,
+                                       false,
+                                       MoeCompression{ov::element::u4, DecompressionType::full, ov::element::u8},
+                                       MoeCompression{ov::element::i8, DecompressionType::empty});
+    ov::pass::Manager manager;
+    manager.register_pass<ov::pass::Convert3GatherMatmulMoeBlockToMoeOp>();
+    manager.run_passes(model);
+    std::shared_ptr<ov::op::internal::MOECompressed> moe;
+    for (const auto& node : model->get_ops()) {
+        if (const auto candidate = ov::as_type_ptr<ov::op::internal::MOECompressed>(node))
+            moe = candidate;
+    }
+    ASSERT_NE(moe, nullptr);
+    EXPECT_TRUE(moe->get_config().has_zp);
+    EXPECT_EQ(moe->get_input_element_type(3), ov::element::u4);
+    EXPECT_EQ(moe->get_input_element_type(5), ov::element::u8);
+    EXPECT_EQ(moe->get_input_element_type(9), ov::element::i8);
+    EXPECT_EQ(moe->get_input_element_type(11), ov::element::dynamic);
 }

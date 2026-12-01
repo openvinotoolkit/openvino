@@ -79,11 +79,15 @@ struct moe_3gemm_swiglu_opt : public ImplementationManager {
             if (!one_of(wei_dt, supported_wei_type) || !one_of(dt_of(scales[i]), supported_scale_type)) {
                 return false;
             }
-            // WEIGHT_IS_SIGNED is derived from WEIGHT_0 and applied to all three GEMMs.
-            if (is_signed(wei_dt) != is_signed(dt_of(weights[0]))) {
+            // Signedness and zero points are per GEMV kernel: gate and up share one, down has its own
+            const auto has_zp_of = [&](Idx idx) {
+                return config.has_zp && dt_of(idx) != ov::element::dynamic && node.get_input_layout(static_cast<size_t>(idx)).count() != 0;
+            };
+            const bool has_zp = has_zp_of(zps[i]);
+            if (i == 1 && (is_signed(wei_dt) != is_signed(dt_of(weights[0])) || has_zp != has_zp_of(zps[0]))) {
                 return false;
             }
-            if (config.has_zp) {
+            if (has_zp) {
                 const auto zp_dt = dt_of(zps[i]);
                 // The batched GEMV reads 4-bit zero points packed and 8-bit ones unpacked, but only the 4-bit GEMV
                 // takes both: 4-bit weights accept 4-bit or u8 zero points (GGUF Q4_1/Q4_K), 8-bit weights 8-bit ones.
