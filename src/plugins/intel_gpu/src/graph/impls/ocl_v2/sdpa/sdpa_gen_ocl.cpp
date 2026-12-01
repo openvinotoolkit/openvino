@@ -1241,7 +1241,7 @@ sdpa_ocl_problem make_problem(const kernel_impl_params& params, bool is_prefill,
     const bool few_heads = is_pa && !is_prefill && qkv_heads_num(params, 0) * (256 / 32) * 16 <= static_cast<size_t>(info.execution_units_count) * 4;
     // Plain-SDPA prefill: a static stage's query / key counts steer the mirror-vs-table tiling policy.
     const bool plain_prefill = !is_pa && is_prefill;
-    const bool plain_decode = !is_pa && !is_prefill;
+
     plain_prefill_shape plain_shape;
     plain_shape.shape_agnostic = shape_agnostic;
     plain_shape.f16_qkv = params.input_layouts[0].data_type == data_types::f16 && params.input_layouts[1].data_type == data_types::f16 &&
