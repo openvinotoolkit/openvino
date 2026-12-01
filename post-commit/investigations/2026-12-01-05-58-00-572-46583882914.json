@@ -1,0 +1,46 @@
+{
+    "schema_version": "1.0",
+    "investigation_id": "2026-12-01-05-58-00-572-46583882914",
+    "timestamp": "2026-12-01T05:58:00Z",
+    "run_id": "46583882914",
+    "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/46583882914",
+    "workflow_name": "Windows Conditional Compilation (VS 2022, Python 3.11)",
+    "commit_sha": "09927463dadecf3b8e6e5ed1c2a2876423e249a9",
+    "pr_number": "39891",
+    "pr_url": "https://github.com/openvinotoolkit/openvino/pull/39891",
+    "author": "davidsnam-intel",
+    "category": "Infrastructure",
+    "title": "Windows CC build fails with compiler/linker out-of-memory errors under high parallelism",
+    "signature": "Windows Release build runs out of memory - compiler fatal error C1060 (out of heap space) and linker fatal error LNK1102 (out of memory) under high parallelism|Infrastructure",
+    "signature_hash": "80cfa127185fbf3e",
+    "confidence": "High",
+    "failed_jobs": [
+        {
+            "name": "Build_And_Run_Collect_Mode",
+            "conclusion": "failure",
+            "symptom": "Cmake build - CC COLLECT step fails: MSVC linker runs out of memory (LNK1102) while linking multiple Release executables in parallel, causing downstream artifact-upload steps to fail because the expected zip packages were never produced."
+        },
+        {
+            "name": "ci/gha_overall_status_windows_cc",
+            "conclusion": "failure",
+            "symptom": "Aggregated status check fails because Build_And_Run_Collect_Mode failed."
+        }
+    ],
+    "key_errors": [
+        "FAILED: C:/actions-runner/_work/openvino/openvino/openvino/bin/intel64/Release/sync_benchmark.exe\nLINK : fatal error LNK1102: out of memory",
+        "FAILED: C:/actions-runner/_work/openvino/openvino/openvino/bin/intel64/Release/ov_subgraphs_dumper_tests.exe\nLINK : fatal error LNK1102: out of memory",
+        "FAILED: C:/actions-runner/_work/openvino/openvino/openvino/bin/intel64/Release/ov_api_conformance_tests.exe\nLINK : fatal error LNK1102: out of memory",
+        "FAILED: C:/actions-runner/_work/openvino/openvino/openvino/bin/intel64/Release/python/openvino/_pyopenvino.cp311-win_amd64.pyd\nLINK : fatal error LNK1102: out of memory",
+        "##[error]No files were found with the provided path: C:\\actions-runner\\_work\\openvino\\openvino\\openvino_build/openvino_package.zip. No artifacts will be uploaded."
+    ],
+    "root_cause": "The Windows Conditional Compilation (Build_And_Run_Collect_Mode) job links many large Release-mode executables (sync_benchmark, ov_subgraphs_dumper(_tests), ov_api/op_conformance_tests, _pyopenvino.pyd) concurrently with Ninja's default high job parallelism. MSVC's link.exe is memory-hungry for large static/shared targets, and when several large links run at once on the runner's fixed RAM the linker process runs out of address space and MSVC reports LNK1102. Because several link targets fail, the build step overall fails, no openvino_build/*.zip packages are produced, and the subsequent 'Upload OpenVINO package/PDB/selective build statistics' steps fail with 'No files were found'. This is a recurring resource-constraint (infrastructure) issue on this runner/job combination, not caused by the PR's code change (a GPU LogSoftmax kernel change unrelated to the Windows CC build toolchain).",
+    "reproduction_steps": "N/A - depends on runner memory pressure under high link parallelism; not reliably reproducible locally. To approximate: build the CC-instrumented Release configuration on Windows with MSVC and a high Ninja/CMake parallel job count (-j matching CI) on a machine with limited RAM, and observe link.exe failures with LNK1102 on large binaries.",
+    "recommended_actions": [
+        "Reduce linker/build parallelism for the Windows CC Release build (e.g., lower CMAKE_BUILD_PARALLEL_LEVEL / ninja -j, or serialize the largest link targets) to curb peak memory usage.",
+        "Increase the Windows runner's available memory (larger runner SKU) for the Build_And_Run_Collect_Mode job, or split heavy test/conformance targets into a separate, less-parallel build job.",
+        "Consider enabling /INCREMENTAL or using lld-link on Windows if compatible, which typically uses less memory for large link steps.",
+        "Add automatic retry-with-reduced-parallelism for Windows CC build steps that fail with LNK1102, since this is a well-known transient resource issue (27+ prior occurrences)."
+    ],
+    "prevention_strategies": "Track peak memory usage of the Windows CC build job over time and proactively tune parallelism/runner size before the linker starts failing. Consider gating large new executables (benchmark/conformance tools) behind separate build jobs rather than adding them to the already link-heavy Build_And_Run_Collect_Mode job.",
+    "historical_context": "This exact signature (MSVC compiler/linker out-of-memory under high build parallelism on the Windows CC build) has now recurred 28 times since 2026-11-03, making it the most frequent known post-commit failure pattern for this repository. A related but distinct pattern (job cancelled mid-compilation with no compiler/linker error, hash 73496f939a352d74) was seen once on 2026-11-18 and may share the same underlying resource-pressure root cause."
+}
