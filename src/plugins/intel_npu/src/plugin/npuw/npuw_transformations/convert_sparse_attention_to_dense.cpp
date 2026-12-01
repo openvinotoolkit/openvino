@@ -644,8 +644,12 @@ Out decompose_sparse_attention(Builder& b,
 }
 
 // Zero the rows of the padding queries on the merged heads: SDPA -> Transpose -> Reshape -> Select.
-// Without the Transpose -> Reshape tail the zeroing is applied right on the SDPA output.
-void zero_padding_rows(const std::shared_ptr<ov::Node>& attention, const Out& sdpa, const Out& has_keys) {
+// Without the Transpose -> Reshape tail, with isolate_sdpa off, or with a value head size other than the query one (HFA
+// sizes its tiles and output by the query head size) the zeroing is applied right on the SDPA output.
+void zero_padding_rows(const std::shared_ptr<ov::Node>& attention,
+                       const Out& sdpa,
+                       const Out& has_keys,
+                       bool isolate_sdpa) {
     Builder b;
     const auto zero = [&](const Out& like) {
         return b.scalar_like(0.0f, like.get_element_type());
@@ -680,11 +684,17 @@ void zero_padding_rows(const std::shared_ptr<ov::Node>& attention, const Out& sd
         return keeps(0, in[0]) && keeps(1, in[2]);
     };
 
+    const auto& query_shape = attention->get_input_partial_shape(0);
+    const auto& value_shape = attention->get_input_partial_shape(2);
+    const bool same_head_size = query_shape.rank().is_static() && query_shape.size() == 4 &&
+                                value_shape.rank().is_static() && value_shape.size() == 4 &&
+                                query_shape[3].is_static() && query_shape[3] == value_shape[3];
+
     Out tail = sdpa;
     Out cond = has_keys;  // [N, 1, L, 1]
     const auto transpose = ov::as_type_ptr<op::v1::Transpose>(single_user(sdpa));
     const auto reshape = transpose ? ov::as_type_ptr<op::v1::Reshape>(single_user(transpose->output(0))) : nullptr;
-    if (reshape && is_head_merge(transpose, reshape)) {
+    if (isolate_sdpa && same_head_size && reshape && is_head_merge(transpose, reshape)) {
         tail = reshape->output(0);
         cond = b.make<op::v0::Squeeze>(b.make<op::v1::Transpose>(has_keys, b.i64v({0, 2, 1, 3})), b.i64v({3}));
     }
@@ -826,7 +836,7 @@ bool ov::npuw::ConvertSparseAttentionToDense::run_on_model(const std::shared_ptr
             const auto sdpa = decompose_sparse_attention(b, attention, mask_info, selected_blocks, has_keys);
             replace(node, {sdpa}, b);
             if (has_keys.get_node()) {
-                zero_padding_rows(node, sdpa, has_keys);
+                zero_padding_rows(node, sdpa, has_keys, m_isolate_sdpa);
             }
             ++num_attention;
         }

@@ -254,17 +254,19 @@ std::vector<int64_t> select_blocks(Selection rule, int64_t p) {
 
 struct DenseInputs {
     std::vector<float> query, key, value;  // [1, H, L, E], [1, 1, S, E], [1, 1, S, Ev]
+    size_t value_dim = kValDim;
 };
 
-DenseInputs make_dense_inputs() {
+DenseInputs make_dense_inputs(size_t value_dim = kValDim) {
     DenseInputs in;
+    in.value_dim = value_dim;
     for (size_t i = 0; i < kQueryHeads * kSeq * kAttnDim; ++i) {
         in.query.push_back(std::sin(0.37f * static_cast<float>(i) + 0.5f));
     }
     for (size_t i = 0; i < kSeq * kAttnDim; ++i) {
         in.key.push_back(std::cos(0.23f * static_cast<float>(i)));
     }
-    for (size_t i = 0; i < kSeq * kValDim; ++i) {
+    for (size_t i = 0; i < kSeq * value_dim; ++i) {
         in.value.push_back(std::sin(0.11f * static_cast<float>(i) + 1.0f));
     }
     return in;
@@ -279,7 +281,7 @@ std::vector<float> dense_reference(size_t pad, const BlocksOf& blocks_of, const 
     const auto position = [&](size_t slot) {
         return slot >= pad ? static_cast<int64_t>(slot - pad) : int64_t{-1};
     };
-    std::vector<float> out(kQueryHeads * kSeq * kValDim, 0.0f);
+    std::vector<float> out(kQueryHeads * kSeq * in.value_dim, 0.0f);
     for (size_t h = 0; h < kQueryHeads; ++h) {
         for (size_t i = 0; i < kSeq; ++i) {
             const int64_t p = position(i);
@@ -313,8 +315,8 @@ std::vector<float> dense_reference(size_t pad, const BlocksOf& blocks_of, const 
                 sum += logit;
             }
             for (size_t k = 0; k < keys.size(); ++k) {
-                for (size_t e = 0; e < kValDim; ++e) {
-                    out[(h * kSeq + i) * kValDim + e] += logits[k] / sum * in.value[keys[k] * kValDim + e];
+                for (size_t e = 0; e < in.value_dim; ++e) {
+                    out[(h * kSeq + i) * in.value_dim + e] += logits[k] / sum * in.value[keys[k] * in.value_dim + e];
                 }
             }
         }
@@ -364,7 +366,7 @@ ov::ResultVector qsa_state_results(const std::shared_ptr<ov::op::v17::QSAPrepare
     return {state(prepare->output(0), present_state_name("block_index_key")),
             state(prepare->output(1), present_state_name("incomplete_index_key"))};
 }
-std::shared_ptr<ov::Model> build_explicit_model(size_t selection_heads, Tail tail) {
+std::shared_ptr<ov::Model> build_explicit_model(size_t selection_heads, Tail tail, size_t value_dim = kValDim) {
     ov::ParameterVector params;
     const auto param = [&](ov::element::Type type, const ov::Shape& shape, const std::string& name) {
         auto p = std::make_shared<ov::op::v0::Parameter>(type, shape);
@@ -377,7 +379,7 @@ std::shared_ptr<ov::Model> build_explicit_model(size_t selection_heads, Tail tai
     const auto prepare = add_qsa_prepare(param);
     auto query = param(ov::element::f32, {1, kQueryHeads, kSeq, kAttnDim}, "query");
     auto key = param(ov::element::f32, {1, kKVHeads, kSeq, kAttnDim}, "key");
-    auto value = param(ov::element::f32, {1, kKVHeads, kSeq, kValDim}, "value");
+    auto value = param(ov::element::f32, {1, kKVHeads, kSeq, value_dim}, "value");
     auto indices = param(ov::element::i32, {1, selection_heads, kSeq, kTopK}, "block_indices");
     auto count = param(ov::element::i32, {1, selection_heads, kSeq}, "block_count");
 
@@ -397,9 +399,10 @@ std::shared_ptr<ov::Model> build_explicit_model(size_t selection_heads, Tail tai
         const std::vector<int64_t> order =
             tail == Tail::Identity ? std::vector<int64_t>{0, 1, 2, 3} : std::vector<int64_t>{0, 2, 1, 3};
         const bool special_zero = tail == Tail::HeadMergeSpecialZero;
-        const std::vector<int64_t> target =
-            special_zero ? std::vector<int64_t>{0, 0, kQueryHeads * kValDim}
-                         : std::vector<int64_t>{1, static_cast<int64_t>(kSeq), kQueryHeads * kValDim};
+        const int64_t merged_width = static_cast<int64_t>(kQueryHeads * value_dim);
+        const std::vector<int64_t> target = special_zero
+                                                ? std::vector<int64_t>{0, 0, merged_width}
+                                                : std::vector<int64_t>{1, static_cast<int64_t>(kSeq), merged_width};
         auto transpose = std::make_shared<ov::op::v1::Transpose>(
             out,
             ov::op::v0::Constant::create(ov::element::i64, ov::Shape{4}, order));
@@ -490,12 +493,12 @@ void expect_close(const std::vector<float>& actual, const std::vector<float>& ex
 }
 
 // the SDPA output reordered like the tail of the model: [H][L][Ev] -> [L][H * Ev] for the head merge
-std::vector<float> merge_heads(const std::vector<float>& heads) {
+std::vector<float> merge_heads(const std::vector<float>& heads, size_t value_dim) {
     std::vector<float> merged(heads.size());
     for (size_t h = 0; h < kQueryHeads; ++h) {
         for (size_t i = 0; i < kSeq; ++i) {
-            for (size_t e = 0; e < kValDim; ++e) {
-                merged[i * kQueryHeads * kValDim + h * kValDim + e] = heads[(h * kSeq + i) * kValDim + e];
+            for (size_t e = 0; e < value_dim; ++e) {
+                merged[i * kQueryHeads * value_dim + h * value_dim + e] = heads[(h * kSeq + i) * value_dim + e];
             }
         }
     }
@@ -549,50 +552,55 @@ TEST(NPUWConvertSparseAttentionToDense, EmptyExplicitSelectionGivesZeroRows) {
 }
 
 // The zeroing of the padding queries follows the head merge (SDPA -> Transpose {0, 2, 1, 3} -> Reshape -> Select), so
-// that the SDPA output goes straight to the merge. Any other Transpose/Reshape pair keeps it on the SDPA output.
-// The placement is checked on the graph, without running it.
+// that the SDPA output goes straight to the merge. Any other Transpose/Reshape pair, a value head size other than the
+// query one, or isolate_sdpa off keeps it on the SDPA output. The placement is checked on the graph, without running it.
 TEST(NPUWConvertSparseAttentionToDense, ZeroingIsMovedOnlyAfterTheHeadMerge) {
     for (const auto tail : {Tail::HeadMerge, Tail::HeadMergeSpecialZero, Tail::Identity}) {
-        const bool merged = tail != Tail::Identity;
-        SCOPED_TRACE(merged ? "head merge" : "identity transpose");
-        auto model = build_explicit_model(1, tail);
-        ASSERT_TRUE(ov::npuw::ConvertSparseAttentionToDense(kSeq).run_on_model(model));
+        for (const size_t value_dim : {kAttnDim, kValDim}) {
+            for (const bool isolate_sdpa : {true, false}) {
+                const bool merged = tail != Tail::Identity && value_dim == kAttnDim && isolate_sdpa;
+                SCOPED_TRACE(std::string(merged ? "head merge" : "zeroing on the SDPA") + ", value size " +
+                             std::to_string(value_dim) + ", isolate_sdpa " + std::to_string(isolate_sdpa));
+                auto model = build_explicit_model(1, tail, value_dim);
+                ASSERT_TRUE(ov::npuw::ConvertSparseAttentionToDense(kSeq, isolate_sdpa).run_on_model(model));
 
-        std::shared_ptr<ov::Node> zeroing, sdpa;
-        for (const auto& node : model->get_ordered_ops()) {
-            if (node->get_friendly_name() == "qsa/attention") {
-                EXPECT_EQ(zeroing, nullptr);
-                zeroing = node;
-            } else if (node->get_friendly_name() == "qsa/attention/npuw_dense_sdpa") {
-                EXPECT_EQ(sdpa, nullptr);
-                sdpa = node;
+                std::shared_ptr<ov::Node> zeroing, sdpa;
+                for (const auto& node : model->get_ordered_ops()) {
+                    if (node->get_friendly_name() == "qsa/attention") {
+                        EXPECT_EQ(zeroing, nullptr);
+                        zeroing = node;
+                    } else if (node->get_friendly_name() == "qsa/attention/npuw_dense_sdpa") {
+                        EXPECT_EQ(sdpa, nullptr);
+                        sdpa = node;
+                    }
+                }
+                ASSERT_NE(zeroing, nullptr);
+                ASSERT_NE(sdpa, nullptr);
+                EXPECT_EQ(std::string(sdpa->get_type_name()), "ScaledDotProductAttention");
+                EXPECT_EQ(sdpa->get_rt_info().count("NPUW_QSA_DENSE_SDPA"), 1u);
+
+                // the zeroing takes the name of the attention; its data input is the head merge or the SDPA itself
+                EXPECT_EQ(std::string(zeroing->get_type_name()), "Select");
+                const auto data = zeroing->input_value(1).get_node_shared_ptr();
+                if (merged) {
+                    // SDPA -> Transpose -> Reshape -> Select -> Result, the row condition is brought to [N, L, 1]
+                    ASSERT_EQ(std::string(data->get_type_name()), "Reshape");
+                    const auto transpose = data->input_value(0).get_node_shared_ptr();
+                    EXPECT_EQ(std::string(transpose->get_type_name()), "Transpose");
+                    EXPECT_EQ(transpose->input_value(0).get_node_shared_ptr(), sdpa);
+                    EXPECT_EQ(std::string(zeroing->input_value(0).get_node()->get_type_name()), "Squeeze");
+                    EXPECT_EQ(model->get_results()[0]->input_value(0).get_node_shared_ptr(), zeroing);
+                } else {
+                    // SDPA -> Select -> Transpose -> Reshape -> Result, the row condition stays [N, 1, L, 1]
+                    EXPECT_EQ(data, sdpa);
+                    EXPECT_EQ(std::string(zeroing->input_value(0).get_node()->get_type_name()), "ReduceLogicalOr");
+                    const auto reshape = model->get_results()[0]->input_value(0).get_node_shared_ptr();
+                    ASSERT_EQ(std::string(reshape->get_type_name()), "Reshape");
+                    const auto transpose = reshape->input_value(0).get_node_shared_ptr();
+                    ASSERT_EQ(std::string(transpose->get_type_name()), "Transpose");
+                    EXPECT_EQ(transpose->input_value(0).get_node_shared_ptr(), zeroing);
+                }
             }
-        }
-        ASSERT_NE(zeroing, nullptr);
-        ASSERT_NE(sdpa, nullptr);
-        EXPECT_EQ(std::string(sdpa->get_type_name()), "ScaledDotProductAttention");
-        EXPECT_EQ(sdpa->get_rt_info().count("NPUW_QSA_DENSE_SDPA"), 1u);
-
-        // the zeroing takes the name of the attention; its data input is the head merge or the SDPA itself
-        EXPECT_EQ(std::string(zeroing->get_type_name()), "Select");
-        const auto data = zeroing->input_value(1).get_node_shared_ptr();
-        if (merged) {
-            // SDPA -> Transpose -> Reshape -> Select -> Result, the row condition is brought to [N, L, 1]
-            ASSERT_EQ(std::string(data->get_type_name()), "Reshape");
-            const auto transpose = data->input_value(0).get_node_shared_ptr();
-            EXPECT_EQ(std::string(transpose->get_type_name()), "Transpose");
-            EXPECT_EQ(transpose->input_value(0).get_node_shared_ptr(), sdpa);
-            EXPECT_EQ(std::string(zeroing->input_value(0).get_node()->get_type_name()), "Squeeze");
-            EXPECT_EQ(model->get_results()[0]->input_value(0).get_node_shared_ptr(), zeroing);
-        } else {
-            // SDPA -> Select -> Transpose -> Reshape -> Result, the row condition stays [N, 1, L, 1]
-            EXPECT_EQ(data, sdpa);
-            EXPECT_EQ(std::string(zeroing->input_value(0).get_node()->get_type_name()), "ReduceLogicalOr");
-            const auto reshape = model->get_results()[0]->input_value(0).get_node_shared_ptr();
-            ASSERT_EQ(std::string(reshape->get_type_name()), "Reshape");
-            const auto transpose = reshape->input_value(0).get_node_shared_ptr();
-            ASSERT_EQ(std::string(transpose->get_type_name()), "Transpose");
-            EXPECT_EQ(transpose->input_value(0).get_node_shared_ptr(), zeroing);
         }
     }
 }
@@ -602,14 +610,17 @@ TEST(NPUWConvertSparseAttentionToDense, ZeroedRowsSurviveTheHeadMerge) {
     if (!cpu_plugin_available()) {
         GTEST_SKIP() << "the CPU plugin is needed to run the converted graph";
     }
-    const auto in = make_dense_inputs();
     const std::vector<Selection> rules{Selection::Recent};
-    for (const auto tail : {Tail::HeadMerge, Tail::HeadMergeSpecialZero, Tail::Identity}) {
-        SCOPED_TRACE(tail == Tail::Identity ? "identity transpose" : "head merge");
-        auto model = build_explicit_model(1, tail);
-        const auto out = run_dense(model, 3, rules, in);
-        const auto heads = dense_reference(3, rules, in);
-        expect_close(out, tail == Tail::Identity ? heads : merge_heads(heads));
+    for (const size_t value_dim : {kAttnDim, kValDim}) {
+        const auto in = make_dense_inputs(value_dim);
+        for (const auto tail : {Tail::HeadMerge, Tail::HeadMergeSpecialZero, Tail::Identity}) {
+            SCOPED_TRACE(std::string(tail == Tail::Identity ? "identity transpose" : "head merge") + ", value size " +
+                         std::to_string(value_dim));
+            auto model = build_explicit_model(1, tail, value_dim);
+            const auto out = run_dense(model, 3, rules, in);
+            const auto heads = dense_reference(3, rules, in);
+            expect_close(out, tail == Tail::Identity ? heads : merge_heads(heads, value_dim));
+        }
     }
 }
 
