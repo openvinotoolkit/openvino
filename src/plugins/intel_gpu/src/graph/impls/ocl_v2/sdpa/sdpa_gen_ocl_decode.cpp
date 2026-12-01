@@ -217,7 +217,7 @@ struct decode_tuning {
 // Xe3 with a u4 cache at head 128 and a kv group of 3 or 4 (M = 4) takes 4 subgroups, which gives the low-register
 // layout at M = 4, and no V prefetch. Inside the daily 4-bit models on PTL-H (qwen3-vl-4b, llama-3.1-8b, qwen3-8b,
 // phi-4-mini; 2K-32K keys) that took 0.80-0.97x the attention time of the Xe2 choice (16 subgroups with the plain layout
-// and PREFETCH_DIST 4). Heads 64 / 96 / 256 gained nothing and keep it ("sdpa_ocl_decode" in the docs). i8 / f16 caches
+// and PREFETCH_DIST 4). Heads 64 / 96 / 256 gained nothing and keep it. i8 / f16 caches
 // and other kv groups are not measured.
 decode_tuning xe3_decode_tuning(const decode_shape& s) {
     decode_tuning t;
