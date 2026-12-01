@@ -14,6 +14,7 @@
 // A4(i) (register_live meets an already indexed tracker) is not reachable through the public pool API: new records always hold a fresh allocation.
 // It is only guarded in the code (uncovered by a test).
 #include "test_utils.h"
+#include "primitive_inst_test_helper.h"
 
 #include "alias_analysis.h"
 #include "alias_oracle.h"
@@ -26,6 +27,10 @@
 #include "intel_gpu/runtime/internal_properties.hpp"
 #include "intel_gpu/runtime/memory_pool.hpp"
 #include "program_node.h"
+#include "primitive_inst.h"
+
+#include <atomic>
+#include <thread>
 
 using namespace cldnn;
 using namespace ::tests;
@@ -169,6 +174,31 @@ TEST_F(assert_fixture, A4_reinterpreted_release_still_works) {
     EXPECT_EQ(pool.get_uia_diagnostics().foreign_buffer_release, 0u);
 }
 
+// S-F item 2: A4(ii) applies to records that hold a unified (interval) user only. A legacy record keeps the pre-UIA behavior: no throw in Debug, no
+// counter, and the release through the shared tracker is processed as before (Debug and Release are the same).
+TEST_F(assert_fixture, SF_A4_legacy_record_subbuffer_release_is_not_an_error) {
+    if (!memory_capabilities::is_usm_type(type)) {
+        GTEST_SKIP() << "USM only: the sub-buffer pointer differs from the parent only for USM here (uncovered)";
+    }
+    memory_pool pool(eng, config);
+    const layout big = flat(64);
+    auto parent = get(pool, big, 1, nullptr);
+    ASSERT_EQ(pool.user_count(0), 1u);
+    const layout small = flat(16);
+    auto sub = eng.create_subbuffer(*parent, small, 256);
+    ASSERT_NE(sub, nullptr);
+    ASSERT_EQ(sub->get_mem_tracker(), parent->get_mem_tracker());
+    ASSERT_FALSE(eng.is_the_same_buffer(*sub, *parent));
+    EXPECT_NO_THROW(pool.release_memory(sub.get(), 1, "n1", 0)) << "legacy networks must not see the unified A4 assertion";
+    EXPECT_EQ(pool.get_uia_diagnostics().foreign_buffer_release, 0u);
+    EXPECT_EQ(pool.get_uia_diagnostics().index_collision, 0u);
+    // HEAD (a09d861960) behavior: the record found through the tracker loses the user of that key
+    EXPECT_EQ(pool.user_count(0), 0u);
+    pool.release_memory(parent.get(), 1, "n1", 0);
+    EXPECT_EQ(pool.user_count(0), 0u) << "no ghost user";
+    EXPECT_EQ(pool.live_index_size(), 0u);
+}
+
 TEST(unified_inplace_uia4_assert, S_A3a_eligibility_predicate_in_storage_graph) {
     auto& eng = get_test_engine();
     if (eng.type() != engine_types::ocl || eng.runtime_type() != runtime_types::ocl) {
@@ -230,6 +260,7 @@ topology two_input_branches() {
     return t;
 }
 
+#ifndef NDEBUG
 struct override_guard {
     explicit override_guard(unified_leaf_filter_override fn) {
         set_unified_leaf_filter_override_for_test(fn);
@@ -242,6 +273,7 @@ struct override_guard {
 bool skip_everything(const program_node&, const program_node&) {
     return true;
 }
+#endif
 }  // namespace
 
 TEST(unified_inplace_uia4_assert, A2_real_filter_satisfies_the_superset_check) {
@@ -264,17 +296,17 @@ TEST(unified_inplace_uia4_assert, A2_real_filter_satisfies_the_superset_check) {
 }
 
 TEST(unified_inplace_uia4_assert, A2_superset_check_catches_a_wrong_filter) {
+#ifdef NDEBUG
+    GTEST_SKIP() << "the leaf filter test hook exists in Debug builds only (uncovered)";
+#else
     auto& eng = get_test_engine();
     if (eng.type() != engine_types::ocl || eng.runtime_type() != runtime_types::ocl) {
         GTEST_SKIP() << "the interval pool requires the OCL backend (uncovered)";
     }
     override_guard g(skip_everything);  // also drops the entries of the CPU node X1 although it is ineligible
-#ifndef NDEBUG
     EXPECT_THROW(program::build_program(eng, two_input_branches(), unified_cfg(eng, true)), ov::Exception);
     // without an ineligible node every recorded pair is droppable: the same wrong filter is (correctly) not caught
     EXPECT_NO_THROW(program::build_program(eng, two_input_branches(), unified_cfg(eng, false)));
-#else
-    EXPECT_NO_THROW(program::build_program(eng, two_input_branches(), unified_cfg(eng, true))) << "A2 only runs in Debug";
 #endif
 }
 
@@ -310,4 +342,114 @@ TEST(unified_inplace_uia4_assert, A3_unified_v2b_defect_verdict) {
         network::enforce_unified_oracle_verdict(defect, true, &v);
     }
     EXPECT_EQ(v, 1u);
+}
+
+// S-F item 3: the A3 verdict is judged after the round guard is disarmed. A Debug throw of a successful round must not be treated as a failed round
+// (reset_after_exception would raise IMPL/SHAPE/MEMORY_CHANGED and the redo markers of every instance).
+TEST(unified_inplace_uia4_assert, SF_A3_throw_does_not_mark_the_round_as_failed) {
+#ifdef NDEBUG
+    GTEST_SKIP() << "the A3 throw and its injection hook exist in Debug builds only (uncovered)";
+#else
+    auto& eng = get_test_engine();
+    if (eng.type() != engine_types::ocl || eng.runtime_type() != runtime_types::ocl) {
+        GTEST_SKIP() << "the interval pool requires the OCL backend (uncovered)";
+    }
+    topology t;
+    t.add(input_layout("in", layout{ov::PartialShape{-1, 8}, data_types::f32, format::bfyx}));
+    t.add(activation("A", input_info("in"), activation_func::relu));
+    t.add(activation("B", input_info("A"), activation_func::abs));
+    ExecutionConfig cfg = unified_cfg(eng);
+    network net(eng, t, cfg);
+    const auto* sg = net.get_program()->get_storage_graph();
+    if (sg == nullptr || !sg->unified_active()) {
+        GTEST_SKIP() << "unified_active is false for this program (uncovered)";
+    }
+    auto in = eng.allocate_memory(layout{ov::PartialShape{4, 8}, data_types::f32, format::bfyx});
+    set_values(in, std::vector<float>(32, 1.f));
+    net.set_input_data("in", in);
+    ASSERT_NO_THROW(net.execute());
+
+    alias_oracle_report defect;
+    defect.ran = true;
+    oracle_hit h;
+    h.id = rule_id::V2;
+    h.sev = severity::defect;
+    h.a = "a";
+    h.b = "b";
+    h.detail = "overlap";
+    defect.v2b_hits.push_back(h);
+    net.inject_oracle_report_for_test(defect);
+    EXPECT_THROW(net.execute(), ov::Exception);
+
+    for (const char* id : {"A", "B"}) {
+        auto inst = net.get_primitive(id);
+        EXPECT_FALSE(inst->get_flag(ExecutionFlags::IMPL_CHANGED)) << id;
+        EXPECT_FALSE(inst->get_flag(ExecutionFlags::SHAPE_CHANGED)) << id;
+        EXPECT_FALSE(inst->get_flag(ExecutionFlags::MEMORY_CHANGED)) << id;
+        EXPECT_FALSE(PrimitiveInstTestHelper::get_redo_layouts(inst)) << id;
+        EXPECT_FALSE(PrimitiveInstTestHelper::get_redo_resources(inst)) << id;
+    }
+    // the pending verdict was consumed: the next round runs clean
+    EXPECT_NO_THROW(net.execute());
+#endif
+}
+
+// S-F item 1 (B-1): storage_graph::pool_info is read-only after build(); concurrent readers (several streams share one program) agree and nothing is
+// written. A node that was not part of the graph at build() time gets the safe default instead of a cache insertion.
+TEST(unified_inplace_uia4_assert, SF_B1_storage_graph_queries_are_thread_safe) {
+    auto& eng = get_test_engine();
+    if (eng.type() != engine_types::ocl || eng.runtime_type() != runtime_types::ocl) {
+        GTEST_SKIP() << "the interval pool requires the OCL backend (uncovered)";
+    }
+    auto prog = program::build_program(eng, two_input_branches(), unified_cfg(eng));
+    const auto* sg = prog->get_storage_graph();
+    ASSERT_NE(sg, nullptr);
+    ASSERT_TRUE(sg->unified_active());
+    std::vector<const program_node*> nodes;
+    for (const auto* n : prog->get_processing_order()) {
+        nodes.push_back(n);
+    }
+    ASSERT_FALSE(nodes.empty());
+    struct snap {
+        bool eligible;
+        size_t classes;
+        bool req_eligible;
+        bool req_valid;
+        bool operator==(const snap& o) const {
+            return eligible == o.eligible && classes == o.classes && req_eligible == o.req_eligible && req_valid == o.req_valid;
+        }
+    };
+    auto take = [&](const program_node* n) {
+        const auto rq = sg->make_output_request(*n, 0);
+        return snap{sg->interval_eligible(*n), sg->node_classes(*n).size(), rq.eligible, rq.interval.valid};
+    };
+    std::vector<snap> expected;
+    for (const auto* n : nodes) {
+        expected.push_back(take(n));
+    }
+    std::atomic<int> mismatches{0};
+    std::vector<std::thread> threads;
+    for (int th = 0; th < 8; ++th) {
+        threads.emplace_back([&, th]() {
+            for (int it = 0; it < 500; ++it) {
+                for (size_t k = 0; k < nodes.size(); ++k) {
+                    const size_t i = (k + th) % nodes.size();
+                    if (!(take(nodes[i]) == expected[i])) {
+                        ++mismatches;
+                    }
+                }
+            }
+        });
+    }
+    for (auto& th : threads) {
+        th.join();
+    }
+    EXPECT_EQ(mismatches.load(), 0);
+
+    // a node of another program: unknown to this graph, safe default, and repeated queries still agree (no cache insertion)
+    auto other = program::build_program(eng, two_input_branches(), unified_cfg(eng));
+    const auto& foreign = other->get_node("P");
+    EXPECT_FALSE(sg->interval_eligible(foreign));
+    EXPECT_TRUE(sg->node_classes(foreign).empty());
+    EXPECT_FALSE(sg->interval_eligible(foreign));
 }

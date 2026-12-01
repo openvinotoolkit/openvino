@@ -1657,6 +1657,7 @@ storage_graph storage_graph::build(const program& p, const mutable_alias_graph& 
         sg.build_pool_tables();
         sg.build_unmodeled_classes(p);
     }
+    sg.fill_pool_info_cache(p);
     return sg;
 }
 
@@ -1664,7 +1665,6 @@ void storage_graph::build_unmodeled_classes(const program& p) {
     // F27 / li_unmodeled_alias: selective_ssm re-points an output to input 5 without an alias edge: its output classes and the whole class of
     // input 5 are ineligible.
     m_unmodeled.clear();
-    m_pool_info_cache.clear();
     for (const auto* n : p.get_processing_order()) {
         if (!n->is_type<selective_ssm>()) {
             continue;
@@ -1683,11 +1683,7 @@ void storage_graph::build_unmodeled_classes(const program& p) {
     }
 }
 
-const storage_graph::node_pool_info& storage_graph::pool_info(const program_node& n) const {
-    auto it = m_pool_info_cache.find(&n);
-    if (it != m_pool_info_cache.end()) {
-        return it->second;
-    }
+storage_graph::node_pool_info storage_graph::compute_pool_info(const program_node& n) const {
     node_pool_info r;
     bool ok = m_axis.position(n).has_value();
     const size_t ports = std::max<size_t>(1, n.get_outputs_count());
@@ -1701,7 +1697,23 @@ const storage_graph::node_pool_info& storage_graph::pool_info(const program_node
         r.classes.push_back(k);
     }
     r.eligible = ok;
-    return m_pool_info_cache.emplace(&n, std::move(r)).first->second;
+    return r;
+}
+
+void storage_graph::fill_pool_info_cache(const program& p) {
+    // B-1: the cache is filled eagerly at the end of build() and is read-only afterwards (the runtime may call pool_info() from several streams that
+    // share one program).
+    m_pool_info_cache.clear();
+    for (const auto* n : p.get_processing_order()) {
+        m_pool_info_cache.emplace(n, compute_pool_info(*n));
+    }
+}
+
+const storage_graph::node_pool_info& storage_graph::pool_info(const program_node& n) const {
+    // Never writes the cache. A node that was not part of the processing order at build() time gets the safe default (eligible=false, no classes).
+    static const node_pool_info k_unknown_node{};
+    auto it = m_pool_info_cache.find(&n);
+    return it != m_pool_info_cache.end() ? it->second : k_unknown_node;
 }
 
 bool storage_graph::interval_eligible(const program_node& n) const {

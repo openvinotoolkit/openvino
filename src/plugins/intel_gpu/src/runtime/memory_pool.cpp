@@ -119,11 +119,29 @@ memory_user make_pool_user(size_t unique_id, uint32_t network_id, const primitiv
 }
 }  // namespace
 
+namespace {
+// UIA-4 A4 only applies to records that hold an interval (unified) user. Legacy records keep the pre-UIA behavior bit for bit.
+template <class H>
+bool record_has_unified_user(const H& h) {
+    const memory_set& users = h.padded ? h.padded_rec->_users : h.non_padded->second._users;
+    for (const auto& u : users) {
+        if (u._unified) {
+            return true;
+        }
+    }
+    return false;
+}
+}  // namespace
+
 void memory_pool::register_live(const memory_ptr& mem, pool_entry_handle h) {
     const auto tracker = mem->get_mem_tracker();
     OPENVINO_ASSERT(tracker != nullptr, "[GPU] memory_pool: a pooled memory must carry a memory tracker");
     // A4(i): the memory of a new record is a fresh allocation, so its tracker cannot be indexed yet. A hit means a sub-buffer (shares the tracker of
     // its parent) or a reinterpreted view entered the pool as a new block.
+    if (!record_has_unified_user(h)) {
+        _live_mem_index[tracker.get()] = h;  // legacy record: unchanged behavior
+        return;
+    }
     if (_live_mem_index.count(tracker.get()) != 0) {
 #ifndef NDEBUG
         OPENVINO_THROW("[GPU] UIA-4 A4: a new pool record carries a memory tracker that is already indexed (sub-buffer or view entered the pool)");
@@ -310,7 +328,7 @@ void memory_pool::release_pooled(memory* mem,
     // A sub-buffer (cl_mem: another handle; USM: another pointer when the offset is not 0) shares the tracker of its parent but is not a pool user.
     {
         const memory& rec_mem = h.padded ? *h.padded_rec->_memory : *h.non_padded->second._memory;
-        if (!_engine->is_the_same_buffer(*mem, rec_mem)) {
+        if (record_has_unified_user(h) && !_engine->is_the_same_buffer(*mem, rec_mem)) {
 #ifndef NDEBUG
             OPENVINO_THROW("[GPU] UIA-4 A4: release of a memory that is not the buffer of the pool record found through its tracker (sub-buffer in the pool path)");
 #else

@@ -221,15 +221,6 @@ class_lifetimes class_lifetimes::from_storage_graph(const program&, const storag
     return lt;
 }
 
-class_interval class_lifetimes::interval_of(const storage_class& k) const {
-    class_interval r;
-    r.birth = k.class_iv.birth;
-    r.death = k.class_iv.death;
-    r.death_inf = k.class_iv.death_inf;
-    r.known = k.class_iv.valid;
-    return r;
-}
-
 std::string lifetimes_census(const program& p, const alias_analysis& aa, const class_lifetimes& lt) {
     static const std::pair<uint32_t, const char*> bits[] = {{li_no_position, "no_position"},
                                                              {li_fallback, "fallback"},

@@ -121,8 +121,6 @@ public:
     bool valid() const {
         return m_axis.valid();
     }
-    // Interval of a storage_class directly from storage_graph.
-    class_interval interval_of(const storage_class& k) const;
     // Interval of the whole class (the allocator's block holds every member). Unknown interval for classes of another analysis.
     const class_interval& interval_of(const alias_class& k) const;
     // Interval of one member tensor on its own: from its position to the last reader of the tensor and of everything downstream that

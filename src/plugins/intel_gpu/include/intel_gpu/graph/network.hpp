@@ -224,6 +224,10 @@ public:
     static void enforce_unified_oracle_verdict(const alias_oracle_report& report, bool unified_active, uint64_t* violations);
     // Number of oracle verdicts that violated A3 on this network (Release form of the check; Debug throws instead).
     uint64_t get_unified_oracle_violations() const { return _unified_oracle_violations; }
+#ifndef NDEBUG
+    // Test hook (Debug only): the next execute() judges `report` as if the oracle had sampled it in that round (UIA-4 A3 verdict placement).
+    void inject_oracle_report_for_test(const alias_oracle_report& report);
+#endif
     // Test hooks: sample the oracle again at any time (no first-round flag; exceptions propagate), optionally against an injected axis,
     // and make the next oracle run throw once (to prove that execute() survives it and still resets its per-round flags).
     void run_alias_oracle_for_test(const exec_axis* axis_override = nullptr) { run_alias_oracle(axis_override); }
@@ -317,6 +321,7 @@ private:
     bool _alias_oracle_pending = false;
     bool _alias_oracle_fault_for_test = false;
     uint64_t _unified_oracle_violations = 0;
+    bool _oracle_verdict_pending = false;  // set by execute_impl() when the oracle sampled this round; judged by execute() after the round guard is disarmed
     std::unique_ptr<alias_oracle_report> _alias_oracle_report;
     void run_alias_oracle(const exec_axis* axis_override);   // defined in alias_oracle.cpp
     bool _internal;

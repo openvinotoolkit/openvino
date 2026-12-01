@@ -434,13 +434,15 @@ private:
         bool eligible = false;
         std::vector<const storage_class*> classes;
     };
+    node_pool_info compute_pool_info(const program_node& n) const;
+    void fill_pool_info_cache(const program& p);
     const node_pool_info& pool_info(const program_node& n) const;
 
     bool m_unified_active = false;
     // F27 / li_unmodeled_alias: classes whose aliasing is not modeled (selective_ssm output ports and the whole class of its input 5). Not a fallback
     // bit: placement() is unchanged. Only built when m_unified_active.
     std::unordered_set<const storage_class*> m_unmodeled;
-    mutable std::unordered_map<const program_node*, node_pool_info> m_pool_info_cache;
+    std::unordered_map<const program_node*, node_pool_info> m_pool_info_cache;  // filled in build(), read-only afterwards
     uint32_t m_total_exec_len = 0;
     std::unordered_map<tensor_key, pool_interval, tensor_key_hasher> m_tensor_iv;
     exec_axis m_axis;

@@ -1543,6 +1543,14 @@ std::map<primitive_id, network_output> network::execute(const std::vector<event:
     } round_guard{*this};
     execute_impl(dependencies);
     round_guard.armed = false;
+    // UIA-4 A3 (S-F): judged after the guard is disarmed, a Debug throw must not make the successful round look like a failed one
+    if (_oracle_verdict_pending) {
+        _oracle_verdict_pending = false;
+        if (_alias_oracle_report) {
+            const auto* sg = _program ? _program->get_storage_graph() : nullptr;
+            enforce_unified_oracle_verdict(*_alias_oracle_report, sg != nullptr && sg->unified_active(), &_unified_oracle_violations);
+        }
+    }
 
     std::map<primitive_id, network_output> result;
     for (const auto& slot : get_output_slots()) {
@@ -1657,12 +1665,18 @@ void network::execute_impl(const std::vector<event::ptr>& events) {
         inst->reset_flags();
     }
 
-    // UIA-4 A3: after the flags are reset on purpose (a Debug throw must not leave the per-round flags set)
+    // UIA-4 A3: the verdict is judged by execute() after the round guard is disarmed
     if (oracle_sampled_now && _alias_oracle_report) {
-        const auto* sg = _program ? _program->get_storage_graph() : nullptr;
-        enforce_unified_oracle_verdict(*_alias_oracle_report, sg != nullptr && sg->unified_active(), &_unified_oracle_violations);
+        _oracle_verdict_pending = true;
     }
 }
+
+#ifndef NDEBUG
+void network::inject_oracle_report_for_test(const alias_oracle_report& report) {
+    _alias_oracle_report = std::make_unique<alias_oracle_report>(report);
+    _oracle_verdict_pending = true;
+}
+#endif
 
 void network::enforce_unified_oracle_verdict(const alias_oracle_report& report, bool unified_active, uint64_t* violations) {
     if (!unified_active || !report.ran) {

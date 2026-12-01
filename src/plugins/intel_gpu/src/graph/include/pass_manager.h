@@ -484,9 +484,11 @@ private:
 // without a common output class (the only pairs the unified filter may drop). Call after the filtered oooq pass.
 void verify_fallback_boundary_superset(const storage_graph& sg, const recording_leaf_filter& recorded);
 
-// Test hook: replaces the skip decision of the unified leaf filter (nullptr restores it). Used to prove that A2 detects a wrong filter.
+// Test hook (Debug builds only): replaces the skip decision of the unified leaf filter (nullptr restores it). Used to prove that A2 detects a wrong filter.
+#ifndef NDEBUG
 using unified_leaf_filter_override = bool (*)(const program_node&, const program_node&);
 void set_unified_leaf_filter_override_for_test(unified_leaf_filter_override fn);
+#endif
 
 class update_inner_program_io_map : public base_pass {
 public:
