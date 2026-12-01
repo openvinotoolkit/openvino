@@ -15,6 +15,9 @@
 #include "common_test_utils/ov_tensor_utils.hpp"
 #include "custom/single_layer_tests/classes/comparison.hpp"
 #include "internal_properties.hpp"
+#include "openvino/op/convert.hpp"
+#include "openvino/op/floor.hpp"
+#include "openvino/op/logical_not.hpp"
 #include "shared_test_classes/base/ov_subgraph.hpp"
 
 using namespace CPUTestUtils;
@@ -46,7 +49,7 @@ INSTANTIATE_TEST_SUITE_P(
 
 #if defined(OPENVINO_ARCH_ARM64)
 const InputShape scalar{{}, {{1, 1}}};
-const InputShape vector{{}, {{1, 4}}};
+const InputShape vectorShape{{}, {{1, 4}}};
 const InputShape tail{{}, {{1, 29}}};
 const InputShape broadcast{{}, {{2, 29}}};
 const InputShape dynamic{{-1, -1}, {{1, 29}, {3, 29}, {5, 1}, {2, 29}}};
@@ -58,77 +61,85 @@ const std::vector<ElementType> fourI32Inputs(4, ElementType::i32);
 const std::vector<EltwiseChainOp> mulAdd{EltwiseTypes::MULTIPLY, EltwiseTypes::ADD};
 const std::vector<EltwiseChainOp> addMulAdd{EltwiseTypes::ADD, EltwiseTypes::MULTIPLY, EltwiseTypes::ADD};
 const std::vector<EltwiseChainOp> addDivide{EltwiseTypes::ADD, EltwiseTypes::DIVIDE};
-const std::vector<EltwiseChainOp> comparisonOps{EltwiseTypes::ADD, EltwiseTypes::SUBTRACT, ComparisonTypes::EQUAL};
+const std::vector<EltwiseChainOp> equalOp{ComparisonTypes::EQUAL};
 const std::vector<EltwiseChainOp> multiply{EltwiseTypes::MULTIPLY};
-const std::vector<EltwiseChainOp> floor{ActivationTypes::Floor};
+const std::vector<EltwiseChainOp> floorOp{EltwiseTypes::FLOOR};
 
 EltwiseChainTuple chain_case(std::vector<InputShape> shapes,
                              std::vector<ElementType> precisions,
                              std::vector<EltwiseChainOp> ops,
-                             PostNode post = PostNode::EMPTY,
                              ElementType conversion = ElementType::dynamic) {
     return {std::move(shapes),
             InputLayerType::PARAMETER,
             std::move(precisions),
             std::move(ops),
-            post,
+            PostNode::EMPTY,
             conversion,
             DEVICE_CPU};
 }
 
 const std::vector<EltwiseChainTuple> chainCases = {
     chain_case({scalar, scalar, scalar}, threeI32Inputs, mulAdd),
-    chain_case({vector, vector, vector}, threeI32Inputs, mulAdd),
+    chain_case({vectorShape, vectorShape, vectorShape}, threeI32Inputs, mulAdd),
     chain_case({tail, tail, tail}, threeI32Inputs, mulAdd),
     chain_case({broadcast, scalar, broadcast}, threeI32Inputs, mulAdd),
     chain_case({dynamic, dynamicBroadcast, dynamic}, threeI32Inputs, mulAdd),
     chain_case({tail, tail, tail, tail}, fourI32Inputs, addMulAdd),
-    chain_case({tail, tail, tail, tail}, fourI32Inputs, comparisonOps, PostNode::LOGICAL_NOT),
-    chain_case({tail, tail}, {ElementType::i8, ElementType::i32}, multiply, PostNode::EMPTY, ElementType::i32),
-    chain_case({tail, tail}, {ElementType::u8, ElementType::i32}, multiply, PostNode::EMPTY, ElementType::i32),
-    chain_case({tail, tail}, {ElementType::i32, ElementType::i8}, multiply, PostNode::EMPTY, ElementType::i32),
-    chain_case({tail, tail}, {ElementType::i32, ElementType::u8}, multiply, PostNode::EMPTY, ElementType::i32),
-    chain_case({tail}, {ElementType::f16}, floor, PostNode::EMPTY, ElementType::i32),
-    chain_case({tail}, {ElementType::f32}, floor, PostNode::EMPTY, ElementType::i32),
+    // Cover the boolean fusion boundary separately from the shared comparison chain.
+    chain_case({tail, tail}, twoI32Inputs, equalOp),
+    chain_case({tail, tail}, {ElementType::i8, ElementType::i32}, multiply, ElementType::i32),
+    chain_case({tail, tail}, {ElementType::u8, ElementType::i32}, multiply, ElementType::i32),
+    chain_case({tail, tail}, {ElementType::i32, ElementType::i8}, multiply, ElementType::i32),
+    chain_case({tail, tail}, {ElementType::i32, ElementType::u8}, multiply, ElementType::i32),
+    chain_case({tail}, {ElementType::f16}, floorOp, ElementType::i32),
+    chain_case({tail}, {ElementType::f32}, floorOp, ElementType::i32),
 };
 
 const std::vector<EltwiseChainTuple> eltwiseOnlyCases = {
     chain_case({tail, tail, tail}, threeI32Inputs, addDivide),
-    chain_case({scalar, scalar}, twoI32Inputs, {EltwiseTypes::ADD}, PostNode::EMPTY, ElementType::f32),
-    chain_case({tail, tail}, twoI32Inputs, {EltwiseTypes::ADD}, PostNode::EMPTY, ElementType::f32),
+    chain_case({scalar, scalar}, twoI32Inputs, {EltwiseTypes::ADD}, ElementType::f32),
+    chain_case({tail, tail}, twoI32Inputs, {EltwiseTypes::ADD}, ElementType::f32),
 };
 
-using I32ChainParams = std::tuple<EltwiseChainTuple, bool>;
-
-class EltwiseChainI32Test : public EltwiseChainTestBase,
-                            public testing::WithParamInterface<I32ChainParams>,
-                            public CPUTestsBase {
-public:
-    static std::string getTestCaseName(const testing::TestParamInfo<I32ChainParams>& info) {
-        const auto& [chain, snippets] = info.param;
-        return get_chain_case_name(chain) + (snippets ? "_Snippets" : "_Eltwise");
-    }
-
+template <bool snippets>
+class EltwiseChainI32Test : public EltwiseChainTest, public CPUTestsBase {
 protected:
     void SetUp() override {
-        const auto& [chain, snippets] = GetParam();
-        setup_chain(chain);
+        const auto& [shapes, inputType, precisions, ops, post, conversion, device] = GetParam();
+        if (ops == floorOp) {
+            // The shared chain builder takes two operands. Floor only consumes one.
+            targetDevice = device;
+            init_input_shapes(shapes);
+            const auto param = std::make_shared<ov::op::v0::Parameter>(precisions.front(), inputDynamicShapes.front());
+            const auto convert = std::make_shared<ov::op::v0::Convert>(param, conversion);
+            const auto floorNode = std::make_shared<ov::op::v0::Floor>(convert);
+            function = std::make_shared<ov::Model>(ov::OutputVector{floorNode}, ov::ParameterVector{param});
+        } else {
+            EltwiseChainTest::SetUp();
+            if (ops == equalOp) {
+                auto result = function->get_result();
+                result->input(0).replace_source_output(
+                    std::make_shared<ov::op::v1::LogicalNot>(result->input_value(0)));
+            }
+        }
+
+        // Exact comparison catches rounding errors in integer operations and at Convert boundaries.
         abs_threshold = rel_threshold = 0;
         configuration.insert(ov::intel_cpu::snippets_mode(snippets ? ov::intel_cpu::SnippetsMode::IGNORE_CALLBACK
                                                                    : ov::intel_cpu::SnippetsMode::DISABLE));
-        if (std::get<5>(chain) == ElementType::f32) {
+        if (conversion == ElementType::f32) {
             configuration.insert(ov::hint::inference_precision(ov::element::f32));
         }
     }
 
     void validate() override {
-        SubgraphBaseTest::validate();
-        const auto& [chain, snippets] = GetParam();
-        const auto& [shapes, inputType, precisions, ops, post, conversion, device] = chain;
+        EltwiseChainTest::validate();
+        const auto& [shapes, inputType, precisions, ops, post, conversion, device] = GetParam();
         const bool divide = ops == addDivide;
+        const bool logicalNot = ops == equalOp;
         if (conversion == ElementType::f32) {
             selectedType = "jit_f32";
-        } else if (post == PostNode::LOGICAL_NOT || is_byte(precisions.front())) {
+        } else if (logicalNot || is_byte(precisions.front())) {
             selectedType = "jit_(i32|I8)";
         } else if (divide) {
             selectedType = "(jit|ref)_i32";
@@ -140,7 +151,7 @@ protected:
         if (snippets) {
             CheckNumberOfNodesWithType(compiledModel, "Subgraph", 1);
         } else {
-            CheckNumberOfNodesWithType(compiledModel, "Eltwise", divide || post == PostNode::LOGICAL_NOT ? 3 : 1);
+            CheckNumberOfNodesWithType(compiledModel, "Eltwise", divide ? 3 : logicalNot ? 2 : 1);
         }
         if (conversion == ElementType::i32) {
             CheckNumberOfNodesWithType(compiledModel,
@@ -148,30 +159,17 @@ protected:
                                        snippets || ov::element::Type(precisions.front()).is_real() ? 1 : 0);
         }
         if (divide) {
-            bool hasJit = false;
-            bool hasReference = false;
-            for (const auto& node : compiledModel.get_runtime_model()->get_ops()) {
-                const auto& info = node->get_rt_info();
-                const auto impl = info.find(ov::exec_model_info::IMPL_TYPE);
-                if (impl != info.end()) {
-                    const auto& type = impl->second.as<std::string>();
-                    hasJit |= type == "jit_i32";
-                    hasReference |= type == "ref_i32";
-                }
+            std::set<std::string> implementations;
+            for (const std::shared_ptr<ov::Node>& node :
+                 GetNodesWithTypes(compiledModel.get_runtime_model(), {"Eltwise"})) {
+                implementations.insert(node->get_rt_info().at(ov::exec_model_info::IMPL_TYPE).as<std::string>());
             }
-            EXPECT_TRUE(hasJit);
-            EXPECT_TRUE(hasReference);
+            EXPECT_EQ(implementations, (std::set<std::string>{"jit_i32", "ref_i32"}));
         }
     }
 
-    void generate_inputs(const std::vector<ov::Shape>& shapes) override {
-        inputs.clear();
-        const auto& chain = std::get<0>(GetParam());
-        const auto& parameters = function->get_parameters();
-        for (size_t i = 0; i < parameters.size(); ++i) {
-            const auto type = parameters[i]->get_element_type();
-            inputs.emplace(parameters[i], create_and_fill_tensor(type, shapes[i], input_data(chain, type, i)));
-        }
+    ov::Tensor generate_eltwise_input(const ov::element::Type& type, const ov::Shape& shape, int32_t seed) override {
+        return create_and_fill_tensor(type, shape, input_data(type, seed));
     }
 
 private:
@@ -179,9 +177,9 @@ private:
         return type == ElementType::i8 || type == ElementType::u8;
     }
 
-    static InputGenerateData input_data(const EltwiseChainTuple& chain, const ov::element::Type& type, size_t port) {
-        const auto& [shapes, inputType, precisions, ops, post, conversion, device] = chain;
-        const auto seed = static_cast<int32_t>(port + 1);
+    InputGenerateData input_data(const ov::element::Type& type, int32_t seed) const {
+        const auto& [shapes, inputType, precisions, ops, post, conversion, device] = GetParam();
+        const bool firstInput = seed == 1;
         if (type == ElementType::i8) {
             return {-128, 256, 1, seed};
         }
@@ -194,36 +192,47 @@ private:
         }
         if (conversion == ElementType::f32) {
             // Rounding the left input before Add gives a different result from rounding the sum.
-            return {port == 0 ? (1 << 24) + 1.0 : 1.0, 0, 1, seed};
+            return {firstInput ? (1 << 24) + 1.0 : 1.0, 0, 1, seed};
         }
         if (conversion == ElementType::i32) {
             return {(1 << 23) + 1, 0, 1, seed};
         }
-        if (port == 0 || (ops == comparisonOps && port + 1 == precisions.size())) {
-            const auto& window = *::ov::test::comparison::i32Windows().front();
-            return {window.start_from, window.range, 1, seed};
+        if (firstInput || ops == equalOp) {
+            return comparison::i32_window(comparison::i32WindowAtPositiveF32Boundary, seed);
         }
         if (ops == addDivide) {
-            return {port == 1 ? 1.0 : 2.0, 0, 1, seed};
+            return {seed == 2 ? 1.0 : 2.0, 0, 1, seed};
         }
         // Small operands keep the intermediate results representable.
         return {1, 2, 1, seed};
     }
 };
 
-TEST_P(EltwiseChainI32Test, CompareWithRefs) {
+using EltwiseChainI32EltwiseTest = EltwiseChainI32Test<false>;
+using EltwiseChainI32SnippetsTest = EltwiseChainI32Test<true>;
+
+TEST_P(EltwiseChainI32EltwiseTest, CompareWithRefs) {
+    run();
+}
+
+TEST_P(EltwiseChainI32SnippetsTest, CompareWithRefs) {
     run();
 }
 
 INSTANTIATE_TEST_SUITE_P(smoke_EltwiseChain_I32,
-                         EltwiseChainI32Test,
-                         ::testing::Combine(::testing::ValuesIn(chainCases), ::testing::Bool()),
-                         EltwiseChainI32Test::getTestCaseName);
+                         EltwiseChainI32EltwiseTest,
+                         ::testing::ValuesIn(chainCases),
+                         EltwiseChainTest::getTestCaseName);
 
-INSTANTIATE_TEST_SUITE_P(smoke_EltwiseChain_I32EltwiseOnly,
-                         EltwiseChainI32Test,
-                         ::testing::Combine(::testing::ValuesIn(eltwiseOnlyCases), ::testing::Values(false)),
-                         EltwiseChainI32Test::getTestCaseName);
+INSTANTIATE_TEST_SUITE_P(smoke_EltwiseChain_I32Snippets,
+                         EltwiseChainI32SnippetsTest,
+                         ::testing::ValuesIn(chainCases),
+                         EltwiseChainTest::getTestCaseName);
+
+INSTANTIATE_TEST_SUITE_P(smoke_EltwiseChain_I32Fallback,
+                         EltwiseChainI32EltwiseTest,
+                         ::testing::ValuesIn(eltwiseOnlyCases),
+                         EltwiseChainTest::getTestCaseName);
 #endif
 
 }  // namespace

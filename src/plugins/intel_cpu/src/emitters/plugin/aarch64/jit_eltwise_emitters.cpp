@@ -2539,6 +2539,8 @@ void jit_mul_add_emitter::emit_isa(const std::vector<size_t>& in_vec_idxs,
         return;
     }
 
+    OV_CPU_JIT_EMITTER_ASSERT(exec_prc_ == ov::element::f32, "unsupported precision: " + exec_prc_.to_string());
+
     TReg mul0(in_vec_idxs[0]);
     if (dst.getIdx() == in_vec_idxs[0]) {
         TReg aux(aux_vec_idxs[0]);
@@ -2560,7 +2562,6 @@ void jit_mul_add_emitter::emit_isa(const std::vector<size_t>& in_vec_idxs,
         h->mov(dst.b16, src2.b16);
     }
 
-    OV_CPU_JIT_EMITTER_ASSERT(exec_prc_ == ov::element::f32, "unsupported precision: " + exec_prc_.to_string());
     h->fmla(dst.s, mul0.s, mul1.s);
 }
 

@@ -1553,7 +1553,8 @@ void Transformations::MainSnippets() {
         // Check for supported precision
         auto is_supported_tensor = [&n, ignoreCallback, has_native_i32_support](descriptor::Tensor& t,
                                                                                 bool is_input) -> bool {
-            // Integer tensors require exact i32 emitters; admit only operations with native integer execution.
+            // TODO [105804] Enable general i32 support once all required emitters are exact.
+            // On ARM64, has_native_i32_support admits only operations with exact i32 emitters.
             static const auto supported_element_types = [] {
 #if defined(OPENVINO_ARCH_ARM64)
                 return std::set<ov::element::Type>{ov::element::f32,

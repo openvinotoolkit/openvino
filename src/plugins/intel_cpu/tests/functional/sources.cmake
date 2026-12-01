@@ -294,6 +294,7 @@ set(CPU_FUNC_TESTS_X64_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/x64/selective_ssm_jit.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/single_layer_tests/instances/x64/activation.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/single_layer_tests/instances/x64/col2im.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/custom/single_layer_tests/instances/x64/comparison.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/single_layer_tests/instances/x64/conversion.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/single_layer_tests/instances/x64/convolution_backprop_data.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/single_layer_tests/instances/x64/convolution.cpp
@@ -889,6 +890,25 @@ if(X86_64)
     list(APPEND CPU_FUNC_TESTS_SRCS ${CPU_FUNC_TESTS_X64_SRCS})
 else()
     list(APPEND CPU_FUNC_TESTS_CHECK_SOURCES_EXCLUDE_FILES ${CPU_FUNC_TESTS_X64_SRCS})
+endif()
+
+set(CPU_FUNC_TESTS_ARM64_I32_SRCS
+    ${CMAKE_CURRENT_LIST_DIR}/custom/single_layer_tests/instances/arm/activation.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/custom/single_layer_tests/instances/arm/comparison.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/custom/single_layer_tests/instances/arm/extremum.cpp
+)
+if(AARCH64)
+    list(APPEND CPU_FUNC_TESTS_SRCS ${CPU_FUNC_TESTS_ARM64_I32_SRCS})
+else()
+    list(APPEND CPU_FUNC_TESTS_CHECK_SOURCES_EXCLUDE_FILES ${CPU_FUNC_TESTS_ARM64_I32_SRCS})
+endif()
+
+set(CPU_FUNC_TESTS_I32_COMPARISON_CHAIN_SRC
+    ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/instances/common/eltwise_chain.cpp)
+if(AARCH64 OR X86_64)
+    list(APPEND CPU_FUNC_TESTS_SRCS ${CPU_FUNC_TESTS_I32_COMPARISON_CHAIN_SRC})
+else()
+    list(APPEND CPU_FUNC_TESTS_CHECK_SOURCES_EXCLUDE_FILES ${CPU_FUNC_TESTS_I32_COMPARISON_CHAIN_SRC})
 endif()
 
 if(ARM OR AARCH64)

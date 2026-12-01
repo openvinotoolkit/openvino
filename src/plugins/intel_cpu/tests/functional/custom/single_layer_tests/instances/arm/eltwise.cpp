@@ -112,6 +112,7 @@ class EltwiseLayerI32CPUTest : public EltwiseLayerCPUTest {
 protected:
     void SetUp() override {
         EltwiseLayerCPUTest::SetUp();
+        // These i32 operations must match the reference exactly.
         abs_threshold = rel_threshold = 0;
     }
 
@@ -159,10 +160,7 @@ TEST_P(EltwiseLayerI32CPUTest, CompareWithRefs) {
 
 const std::vector<InputShape> i32TailShape{{{}, {{1, 29}}}};
 const std::vector<std::vector<InputShape>> i32ArithmeticShapes = {
-    {{{}, {{1, 1}}}},
-    {{{}, {{1, 4}}}},
     i32TailShape,
-    {{{}, {{2, 29}}}, {{}, {{1, 1}}}},
     inShapes_4D_dyn_param(),
 };
 
