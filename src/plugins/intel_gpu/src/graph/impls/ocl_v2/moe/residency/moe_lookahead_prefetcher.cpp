@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include "impls/ocl_v2/primitive_ocl_base.hpp"
 #include "moe_lookahead_prefetcher.hpp"
 
 #include <condition_variable>
@@ -13,6 +12,7 @@
 #include <unordered_map>
 
 #include "../expert_weight_providers.hpp"
+#include "impls/ocl_v2/primitive_ocl_base.hpp"
 #include "runtime/ocl/ocl_event.hpp"
 #include "runtime/ocl/ocl_stream.hpp"
 
@@ -30,8 +30,7 @@ public:
 
     void signal(cl_int status) {
         if (!m_terminal.exchange(true)) {
-            OPENVINO_ASSERT(clSetUserEventStatus(get().get(), status) == CL_SUCCESS,
-                            "Cannot signal lookahead completion event");
+            OPENVINO_ASSERT(clSetUserEventStatus(get().get(), status) == CL_SUCCESS, "Cannot signal lookahead completion event");
         }
     }
 
@@ -50,8 +49,7 @@ cl_int event_status(const cldnn::event::ptr& event) {
         return CL_COMPLETE;
     }
     cl_int status = CL_QUEUED;
-    OPENVINO_ASSERT(clGetEventInfo(native_event(event), CL_EVENT_COMMAND_EXECUTION_STATUS,
-                                  sizeof(status), &status, nullptr) == CL_SUCCESS,
+    OPENVINO_ASSERT(clGetEventInfo(native_event(event), CL_EVENT_COMMAND_EXECUTION_STATUS, sizeof(status), &status, nullptr) == CL_SUCCESS,
                     "Cannot query lookahead event status");
     return status;
 }
@@ -83,7 +81,7 @@ size_t worker_count() {
     return 8;
 }
 
-}
+}  // namespace
 
 struct ExpertPrefetcher::State {
     struct Wakeup {
@@ -131,8 +129,7 @@ struct ExpertPrefetcher::State {
         std::vector<cldnn::event::ptr> events;
     };
 
-    State(cldnn::engine& engine, const cldnn::ExecutionConfig& config)
-        : context(dynamic_cast<cldnn::ocl::ocl_engine&>(engine).get_cl_context()) {
+    State(cldnn::engine& engine, const cldnn::ExecutionConfig& config) : context(dynamic_cast<cldnn::ocl::ocl_engine&>(engine).get_cl_context()) {
         workers.resize(worker_count());
         const auto* pipeline = std::getenv("MOE_LES_PIPELINE_UPLOADS");
         pipeline_uploads = pipeline && std::string_view(pipeline) == "1";
@@ -140,14 +137,16 @@ struct ExpertPrefetcher::State {
             worker.dma = moe_otd::create_copy_stream(engine, config);
             for (auto& chunk : worker.staging.chunks) {
                 chunk.memory = engine.allocate_memory(
-                    cldnn::layout{cldnn::data_types::u8, cldnn::format::bfyx,
-                                  {1, 1, 1, static_cast<int32_t>(moe_otd::LookaheadStagingPool::chunk_bytes)}},
-                    cldnn::allocation_type::usm_host, false);
+                    cldnn::layout{cldnn::data_types::u8, cldnn::format::bfyx, {1, 1, 1, static_cast<int32_t>(moe_otd::LookaheadStagingPool::chunk_bytes)}},
+                    cldnn::allocation_type::usm_host,
+                    false);
             }
         }
         try {
             for (auto& worker : workers) {
-                worker.thread = std::thread([this, &worker] { run(worker); });
+                worker.thread = std::thread([this, &worker] {
+                    run(worker);
+                });
             }
         } catch (...) {
             stop_workers();
@@ -187,12 +186,15 @@ struct ExpertPrefetcher::State {
         }
         auto callback_data = std::make_unique<std::shared_ptr<Wakeup>>(wakeup);
         auto* callback_ptr = callback_data.release();
-        const auto result = clSetEventCallback(native_event(event), CL_COMPLETE,
+        const auto result = clSetEventCallback(
+            native_event(event),
+            CL_COMPLETE,
             [](cl_event, cl_int, void* data) {
                 std::unique_ptr<std::shared_ptr<Wakeup>> notification(static_cast<std::shared_ptr<Wakeup>*>(data));
                 auto target = *notification;
                 target->notify();
-            }, callback_ptr);
+            },
+            callback_ptr);
         if (result != CL_SUCCESS) {
             delete callback_ptr;
             OPENVINO_THROW("Cannot subscribe to lookahead event: ", result);
@@ -255,8 +257,12 @@ struct ExpertPrefetcher::State {
         std::lock_guard<std::mutex> lock(completion_mutex);
         OPENVINO_ASSERT(!completion_closed, "Lookahead completion registry is closed");
         auto event = std::make_shared<ReadyEvent>(context);
-        ready_events.erase(std::remove_if(ready_events.begin(), ready_events.end(),
-                                           [](const auto& weak) { return weak.expired(); }), ready_events.end());
+        ready_events.erase(std::remove_if(ready_events.begin(),
+                                          ready_events.end(),
+                                          [](const auto& weak) {
+                                              return weak.expired();
+                                          }),
+                           ready_events.end());
         ready_events.push_back(event);
         return event;
     }
@@ -343,7 +349,9 @@ struct ExpertPrefetcher::State {
                             lock.unlock();
                             cancel_uploads(pending);
                             lock.lock();
-                            wakeup->cv.wait(lock, [&] { return stop || !cancelled; });
+                            wakeup->cv.wait(lock, [&] {
+                                return stop || !cancelled;
+                            });
                             continue;
                         }
                         expire_locked();
@@ -425,7 +433,9 @@ struct ExpertPrefetcher::State {
                             continue;
                         }
                         lock.unlock();
-                        wakeup->notification_cv.wait(notification, [&] { return observed != wakeup->revision; });
+                        wakeup->notification_cv.wait(notification, [&] {
+                            return observed != wakeup->revision;
+                        });
                         notification.unlock();
                         lock.lock();
                     }
@@ -442,13 +452,17 @@ struct ExpertPrefetcher::State {
                     OPENVINO_ASSERT(succeeded, "Lookahead expert upload failed");
                 } else if (selected) {
                     try {
-                        OPENVINO_ASSERT(event_status(selected->load.last_use_event) == CL_COMPLETE,
-                                        "Lookahead consumer event failed");
+                        OPENVINO_ASSERT(event_status(selected->load.last_use_event) == CL_COMPLETE, "Lookahead consumer event failed");
                         auto& source = *selected->binding;
                         OPENVINO_ASSERT(source.cache->start_load(selected->load), "Lookahead slot reservation is stale");
-                        auto events = moe_otd::fill_weights_memory_async(*worker.dma, *source.reader, source.tensors,
-                                                                         {selected->load.expert_id}, {selected->load.slot},
-                                                                         nullptr, &worker.staging, pipeline_uploads);
+                        auto events = moe_otd::fill_weights_memory_async(*worker.dma,
+                                                                         *source.reader,
+                                                                         source.tensors,
+                                                                         {selected->load.expert_id},
+                                                                         {selected->load.slot},
+                                                                         nullptr,
+                                                                         &worker.staging,
+                                                                         pipeline_uploads);
                         if (pipeline_uploads) {
                             pending.push_back({*selected, std::move(events)});
                             running_job = false;
@@ -467,12 +481,10 @@ struct ExpertPrefetcher::State {
                 } else if (prediction) {
                     std::vector<uint32_t> experts;
                     try {
-                        OPENVINO_ASSERT(event_status(prediction->prediction_ready_event) == CL_COMPLETE,
-                                        "Lookahead prediction event failed");
+                        OPENVINO_ASSERT(event_status(prediction->prediction_ready_event) == CL_COMPLETE, "Lookahead prediction event failed");
                         if (binding) {
                             const auto count = prediction->predicted_count;
-                            OPENVINO_ASSERT(count > 0 && prediction->prediction_event_mem &&
-                                                prediction->prediction_event_mem->count() >= count,
+                            OPENVINO_ASSERT(count > 0 && prediction->prediction_event_mem && prediction->prediction_event_mem->count() >= count,
                                             "Invalid lookahead prediction buffer");
                             if (prediction->cpu_indices) {
                                 OPENVINO_ASSERT(prediction->cpu_indices->size() == count, "Invalid prediction CPU buffer size");
@@ -480,12 +492,10 @@ struct ExpertPrefetcher::State {
                             } else {
                                 experts.resize(count);
                                 if (prediction->prediction_event_mem->get_allocation_type() == cldnn::allocation_type::usm_host) {
-                                    cldnn::mem_lock<uint32_t, cldnn::mem_lock_type::read> indices(prediction->prediction_event_mem,
-                                                                                                 *worker.dma);
+                                    cldnn::mem_lock<uint32_t, cldnn::mem_lock_type::read> indices(prediction->prediction_event_mem, *worker.dma);
                                     std::copy_n(indices.data(), count, experts.begin());
                                 } else {
-                                    prediction->prediction_event_mem->copy_to(*worker.dma, experts.data(), 0, 0,
-                                                                             count * sizeof(uint32_t), true);
+                                    prediction->prediction_event_mem->copy_to(*worker.dma, experts.data(), 0, 0, count * sizeof(uint32_t), true);
                                 }
                             }
                         }
@@ -502,8 +512,13 @@ struct ExpertPrefetcher::State {
                             if (stop || cancelled || prediction->generation != generation || prediction->target_layer_idx <= cursor) {
                                 break;
                             }
-                            load = binding->cache->reserve_speculative(expert, binding->config.top_k,
-                                [this] { return make_ready_event(); }, experts);
+                            load = binding->cache->reserve_speculative(
+                                expert,
+                                binding->config.top_k,
+                                [this] {
+                                    return make_ready_event();
+                                },
+                                experts);
                             if (load) {
                                 speculative.push_back({binding, *load, {}, prediction->generation, prediction->target_layer_idx});
                             }
@@ -567,8 +582,7 @@ struct ExpertPrefetcher::State {
     std::vector<Worker> workers;
 };
 
-ExpertPrefetcher::ExpertPrefetcher(cldnn::engine& engine, const cldnn::ExecutionConfig& config)
-    : m_state(std::make_unique<State>(engine, config)) {}
+ExpertPrefetcher::ExpertPrefetcher(cldnn::engine& engine, const cldnn::ExecutionConfig& config) : m_state(std::make_unique<State>(engine, config)) {}
 
 ExpertPrefetcher::~ExpertPrefetcher() = default;
 
@@ -600,8 +614,7 @@ void ExpertPrefetcher::submit_prefetch(PrefetchTask task) {
     m_state->wakeup->notify();
 }
 
-cldnn::event::ptr ExpertPrefetcher::demand_async(OffloadExpertWeightProvider& provider,
-                                              const std::vector<uint32_t>& missing_ids) {
+cldnn::event::ptr ExpertPrefetcher::demand_async(OffloadExpertWeightProvider& provider, const std::vector<uint32_t>& missing_ids) {
     rethrow_if_failed();
     if (missing_ids.empty()) {
         return {};
@@ -670,7 +683,9 @@ bool ExpertPrefetcher::recover(cldnn::stream& compute_stream) {
     if (!m_state->recovery_requested) {
         return false;
     }
-    m_state->wakeup->cv.wait(lock, [&] { return m_state->active == 0; });
+    m_state->wakeup->cv.wait(lock, [&] {
+        return m_state->active == 0;
+    });
     compute_stream.finish();
     for (const auto& entry : m_state->bindings) {
         entry.second->cache->reset();
@@ -690,8 +705,7 @@ void ExpertPrefetcher::drain() {
     std::unique_lock<std::mutex> lock(m_state->wakeup->mutex);
     m_state->wakeup->cv.wait(lock, [&] {
         return m_state->stop || m_state->cancelled ||
-               (m_state->active == 0 && m_state->abandoned.empty() && m_state->demand.empty() &&
-            m_state->speculative.empty() && m_state->predictions.empty());
+               (m_state->active == 0 && m_state->abandoned.empty() && m_state->demand.empty() && m_state->speculative.empty() && m_state->predictions.empty());
     });
     if (m_state->error) {
         std::rethrow_exception(m_state->error);
@@ -699,4 +713,4 @@ void ExpertPrefetcher::drain() {
     OPENVINO_ASSERT(!m_state->stop && !m_state->cancelled, "Lookahead prefetcher is unavailable");
 }
 
-}
+}  // namespace ov::intel_gpu::ocl::moe

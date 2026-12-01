@@ -4,15 +4,15 @@
 
 #pragma once
 #include <array>
-#include <list>
 #include <cstdint>
+#include <functional>
+#include <list>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
-#include <functional>
 
 #include "intel_gpu/runtime/event.hpp"
 
@@ -66,13 +66,11 @@ public:
         void add(uint64_t ns);
     };
 
-    std::optional<Partition> partition_3way(const std::vector<uint32_t>& topk_ids,
-                                          const EventFactory& make_event,
-                                          bool allow_pending_reuse = false);
+    std::optional<Partition> partition_3way(const std::vector<uint32_t>& topk_ids, const EventFactory& make_event, bool allow_pending_reuse = false);
     std::optional<Load> reserve_speculative(uint32_t expert_id,
-                                          size_t top_k,
-                                          const EventFactory& make_event,
-                                          const std::vector<uint32_t>& predicted_experts = {});
+                                            size_t top_k,
+                                            const EventFactory& make_event,
+                                            const std::vector<uint32_t>& predicted_experts = {});
     bool complete_load(const Load& load);
     bool start_load(const Load& load);
     bool fail_load(const Load& load);

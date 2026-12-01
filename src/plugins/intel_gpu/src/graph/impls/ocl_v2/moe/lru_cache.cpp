@@ -3,13 +3,15 @@
 //
 
 #include "lru_cache.hpp"
+
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <algorithm>
 #include <string>
 #include <unordered_set>
+
 #include "openvino/core/except.hpp"
 
 namespace ov::intel_gpu::ocl::moe {
@@ -54,8 +56,7 @@ static bool metrics_enabled() {
 }
 
 static uint64_t now_ns() {
-    return static_cast<uint64_t>(
-        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
 }
 
 void LRUCache::DurationStats::add(uint64_t ns) {
@@ -67,9 +68,8 @@ void LRUCache::DurationStats::add(uint64_t ns) {
 }
 
 static std::string format_stats(const char* name, const LRUCache::DurationStats& stats) {
-    std::string text = std::string(name) + "_count=" + std::to_string(stats.count) + " " + name +
-                       "_sum_us=" + std::to_string(stats.sum_ns / 1000) + " " + name + "_max_us=" +
-                       std::to_string(stats.max_ns / 1000) + " " + name + "_hist=";
+    std::string text = std::string(name) + "_count=" + std::to_string(stats.count) + " " + name + "_sum_us=" + std::to_string(stats.sum_ns / 1000) + " " +
+                       name + "_max_us=" + std::to_string(stats.max_ns / 1000) + " " + name + "_hist=";
     for (size_t bucket = 0; bucket < stats.histogram.size(); ++bucket) {
         text += (bucket ? "/" : "") + std::to_string(stats.histogram[bucket]);
     }
@@ -78,27 +78,36 @@ static std::string format_stats(const char* name, const LRUCache::DurationStats&
 
 LRUCache::~LRUCache() {
     if (metrics_enabled()) {
-        std::fprintf(stderr, "LES_CACHE_METRICS prefetch_resident=%llu prefetch_loads=%llu prefetch_used=%llu "
+        std::fprintf(stderr,
+                     "LES_CACHE_METRICS prefetch_resident=%llu prefetch_loads=%llu prefetch_used=%llu "
                      "demand_ready=%llu demand_inflight=%llu demand_missing=%llu\n",
-                     static_cast<unsigned long long>(prefetch_resident), static_cast<unsigned long long>(prefetch_loads),
-                     static_cast<unsigned long long>(prefetch_used), static_cast<unsigned long long>(demand_ready),
-                     static_cast<unsigned long long>(demand_inflight), static_cast<unsigned long long>(demand_missing));
-        std::fprintf(stderr, "LES_PREFETCH_TIMING layer=%s need_resident=%llu need_prefetch_ready=%llu need_prefetch_copying=%llu "
+                     static_cast<unsigned long long>(prefetch_resident),
+                     static_cast<unsigned long long>(prefetch_loads),
+                     static_cast<unsigned long long>(prefetch_used),
+                     static_cast<unsigned long long>(demand_ready),
+                     static_cast<unsigned long long>(demand_inflight),
+                     static_cast<unsigned long long>(demand_missing));
+        std::fprintf(stderr,
+                     "LES_PREFETCH_TIMING layer=%s need_resident=%llu need_prefetch_ready=%llu need_prefetch_copying=%llu "
                      "need_prefetch_queued=%llu need_demand_inflight=%llu need_missing=%llu prefetch_cancelled=%llu %s %s %s %s %s %s\n",
                      m_name.empty() ? "-" : m_name.c_str(),
-                     static_cast<unsigned long long>(need_resident), static_cast<unsigned long long>(need_prefetch_ready),
-                     static_cast<unsigned long long>(need_prefetch_copying), static_cast<unsigned long long>(need_prefetch_queued),
-                     static_cast<unsigned long long>(need_demand_inflight), static_cast<unsigned long long>(need_missing),
-                     static_cast<unsigned long long>(prefetch_cancelled), format_stats("prefetch_queue", prefetch_queue).c_str(),
-                     format_stats("prefetch_transfer", prefetch_transfer).c_str(), format_stats("demand_queue", demand_queue).c_str(),
-                     format_stats("demand_transfer", demand_transfer).c_str(), format_stats("prefetch_late", prefetch_late).c_str(),
+                     static_cast<unsigned long long>(need_resident),
+                     static_cast<unsigned long long>(need_prefetch_ready),
+                     static_cast<unsigned long long>(need_prefetch_copying),
+                     static_cast<unsigned long long>(need_prefetch_queued),
+                     static_cast<unsigned long long>(need_demand_inflight),
+                     static_cast<unsigned long long>(need_missing),
+                     static_cast<unsigned long long>(prefetch_cancelled),
+                     format_stats("prefetch_queue", prefetch_queue).c_str(),
+                     format_stats("prefetch_transfer", prefetch_transfer).c_str(),
+                     format_stats("demand_queue", demand_queue).c_str(),
+                     format_stats("demand_transfer", demand_transfer).c_str(),
+                     format_stats("prefetch_late", prefetch_late).c_str(),
                      format_stats("prefetch_lead", prefetch_lead).c_str());
     }
 }
 
-std::optional<LRUCache::Partition> LRUCache::partition_3way(const std::vector<uint32_t>& topk_ids,
-                                                        const EventFactory& make_event,
-                                                        bool allow_pending_reuse) {
+std::optional<LRUCache::Partition> LRUCache::partition_3way(const std::vector<uint32_t>& topk_ids, const EventFactory& make_event, bool allow_pending_reuse) {
     std::lock_guard<std::mutex> lock(m_mutex);
     const std::unordered_set<uint32_t> requested(topk_ids.begin(), topk_ids.end());
     if (requested.size() > m_max_total_experts) {
@@ -106,8 +115,7 @@ std::optional<LRUCache::Partition> LRUCache::partition_3way(const std::vector<ui
     }
     for (auto expert : requested) {
         auto found = m_map.find(Key{expert});
-        OPENVINO_ASSERT(found == m_map.end() || found->second->state.loading ||
-                            m_filled_list[found->second->lru_expert_no],
+        OPENVINO_ASSERT(found == m_map.end() || found->second->state.loading || m_filled_list[found->second->lru_expert_no],
                         "Lookahead cannot consume an unfilled OTD slot");
     }
     Partition result;
@@ -127,10 +135,12 @@ std::optional<LRUCache::Partition> LRUCache::partition_3way(const std::vector<ui
         if (free_slot == occupied.end()) {
             auto victim = std::find_if(m_list.begin(), m_list.end(), [&](const Node& node) {
                 return !requested.count(static_cast<uint32_t>(node.expert)) &&
-                                             ((node.state.status == SlotStatus::READY && !node.state.loading) ||
-                                                (allow_pending_reuse && node.state.status == SlotStatus::PENDING_LOAD &&
-                                                 node.state.demanded && node.state.copying && node.state.last_use_event)) &&
-                       std::none_of(victims.begin(), victims.end(), [&](const auto& chosen) { return &*chosen == &node; });
+                       ((node.state.status == SlotStatus::READY && !node.state.loading) ||
+                        (allow_pending_reuse && node.state.status == SlotStatus::PENDING_LOAD && node.state.demanded && node.state.copying &&
+                         node.state.last_use_event)) &&
+                       std::none_of(victims.begin(), victims.end(), [&](const auto& chosen) {
+                           return &*chosen == &node;
+                       });
             });
             if (victim == m_list.end()) {
                 return std::nullopt;
@@ -156,8 +166,7 @@ std::optional<LRUCache::Partition> LRUCache::partition_3way(const std::vector<ui
     const auto demand_ns = metrics_enabled() ? now_ns() : 0;
     for (auto& load : result.missing) {
         load.generation = ++m_generation;
-        m_list.push_back(Node{load.expert_id, load.slot,
-                             {SlotStatus::PENDING_LOAD, load.ready_event, load.last_use_event, load.generation, true}});
+        m_list.push_back(Node{load.expert_id, load.slot, {SlotStatus::PENDING_LOAD, load.ready_event, load.last_use_event, load.generation, true}});
         m_list.back().timing.reserve_ns = demand_ns;
         m_list.back().timing.demand_ns = demand_ns;
         m_map.emplace(Key{load.expert_id}, std::prev(m_list.end()));
@@ -223,9 +232,9 @@ std::optional<LRUCache::Partition> LRUCache::partition_3way(const std::vector<ui
 }
 
 std::optional<LRUCache::Load> LRUCache::reserve_speculative(uint32_t expert_id,
-                                                         size_t top_k,
-                                                         const EventFactory& make_event,
-                                                         const std::vector<uint32_t>& predicted_experts) {
+                                                            size_t top_k,
+                                                            const EventFactory& make_event,
+                                                            const std::vector<uint32_t>& predicted_experts) {
     std::lock_guard<std::mutex> lock(m_mutex);
     const auto existing = m_map.find(Key{expert_id});
     if (metrics_enabled() && existing != m_map.end() && m_filled_list[existing->second->lru_expert_no]) {
@@ -297,8 +306,7 @@ std::optional<LRUCache::Load> LRUCache::get_pending_load(uint32_t expert_id) con
 bool LRUCache::start_load(const Load& load) {
     std::lock_guard<std::mutex> lock(m_mutex);
     auto found = m_map.find(Key{load.expert_id});
-    if (found == m_map.end() || found->second->state.generation != load.generation ||
-        !found->second->state.loading || found->second->state.copying)
+    if (found == m_map.end() || found->second->state.generation != load.generation || !found->second->state.loading || found->second->state.copying)
         return false;
     found->second->state.copying = true;
     if (metrics_enabled()) {
@@ -344,8 +352,8 @@ bool LRUCache::complete_load(const Load& load) {
 bool LRUCache::cancel_load(const Load& load) {
     std::lock_guard<std::mutex> lock(m_mutex);
     auto found = m_map.find(Key{load.expert_id});
-    if (found == m_map.end() || found->second->state.generation != load.generation ||
-        found->second->state.demanded || found->second->state.copying || !found->second->state.loading) {
+    if (found == m_map.end() || found->second->state.generation != load.generation || found->second->state.demanded || found->second->state.copying ||
+        !found->second->state.loading) {
         return false;
     }
     if (metrics_enabled() && found->second->timing.prefetch) {
@@ -430,8 +438,7 @@ std::pair<size_t, bool> LRUCache::get_lru_item(size_t expert) {
         }
         return {to_filled_no, false};
     }
-    OPENVINO_ASSERT(!it->second->state.loading && it->second->state.status != SlotStatus::PINNED,
-                    "Synchronous OTD cannot acquire an active lookahead slot");
+    OPENVINO_ASSERT(!it->second->state.loading && it->second->state.status != SlotStatus::PINNED, "Synchronous OTD cannot acquire an active lookahead slot");
     move_to_end(it->second);
     const bool is_hit = m_filled_list[it->second->lru_expert_no];
     if (metrics_enabled()) {

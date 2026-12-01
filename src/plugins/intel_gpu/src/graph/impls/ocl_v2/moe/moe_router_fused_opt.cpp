@@ -5,6 +5,7 @@
 #include "moe_router_fused_opt.hpp"
 
 #include <algorithm>
+
 #include "../common_utils/dispatch_utils.hpp"
 #include "../common_utils/jitter.hpp"
 #include "../primitive_ocl_base.hpp"
@@ -151,11 +152,7 @@ public:
 
         kernel_dump_info.add_entry_point(routing_stage->kernel->get_id());
 
-        auto actual_routing_ready = stream.enqueue_kernel(*routing_stage->kernel,
-                                                          kargs_desc,
-                                                          {},
-                                                          events,
-                                                          instance.needs_completion_event());
+        auto actual_routing_ready = stream.enqueue_kernel(*routing_stage->kernel, kargs_desc, {}, events, instance.needs_completion_event());
         return actual_routing_ready;
     }
 };
@@ -169,8 +166,7 @@ RouterPredictionEntry make_router_prediction_entry(cldnn::primitive_inst& instan
     auto* implementation = dynamic_cast<MoeRouterFusedImpl*>(instance.get_impl());
     OPENVINO_ASSERT(implementation, "Lookahead requires the compiled fused-router implementation");
     const auto config = instance.get_typed_desc<moe_router_fused>()->_config;
-    const auto& stage = config.routing_type == MoERouterFused::RoutingType::SOFTMAX
-                            ? implementation->softmax_topk : implementation->sigmoid_bias_topk;
+    const auto& stage = config.routing_type == MoERouterFused::RoutingType::SOFTMAX ? implementation->softmax_topk : implementation->sigmoid_bias_topk;
     auto params = *instance.get_impl_params();
     params.input_layouts[0] = logits_layout;
     params.output_layouts = {weights_layout, indices_layout};

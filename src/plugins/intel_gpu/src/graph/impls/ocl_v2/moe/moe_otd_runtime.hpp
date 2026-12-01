@@ -4,9 +4,9 @@
 
 #pragma once
 
-#include <atomic>
-#include <array>
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -127,12 +127,12 @@ struct LookaheadStagingPool {
 };
 
 std::vector<cldnn::event::ptr> fill_weights_memory_async(cldnn::stream& transfer_stream,
-                                                      ParallelWeightReader& weight_reader,
-                                                      const std::vector<SlicedTensor>& tensors,
-                                                      const std::vector<uint32_t>& experts,
-                                                      const std::vector<size_t>& slots,
-                                                      uint64_t* uploaded_bytes = nullptr,
-                                                      LookaheadStagingPool* staging_pool = nullptr,
-                                                      bool defer_completion = false);
+                                                         ParallelWeightReader& weight_reader,
+                                                         const std::vector<SlicedTensor>& tensors,
+                                                         const std::vector<uint32_t>& experts,
+                                                         const std::vector<size_t>& slots,
+                                                         uint64_t* uploaded_bytes = nullptr,
+                                                         LookaheadStagingPool* staging_pool = nullptr,
+                                                         bool defer_completion = false);
 
 }  // namespace ov::intel_gpu::ocl::moe_otd

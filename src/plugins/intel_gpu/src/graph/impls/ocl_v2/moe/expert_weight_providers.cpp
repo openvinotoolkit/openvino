@@ -13,7 +13,7 @@
 #include "impls/ocl_v2/primitive_ocl_base.hpp"
 #include "moe_otd_runtime.hpp"
 #ifdef OV_GPU_WITH_OCL_RT
-#include "runtime/ocl/ocl_stream.hpp"
+#    include "runtime/ocl/ocl_stream.hpp"
 #endif
 
 namespace ov::intel_gpu::ocl::moe {
@@ -112,11 +112,11 @@ void OffloadExpertWeightProvider::configure_routed_views(const RoutedWeightViews
     _load_tensors.clear();
     for (size_t component = 0; component < 3; ++component) {
         if (slots.weight[component]) {
-            _load_tensors.push_back({slots.weight[component], slots.weight[component]->get_layout().bytes_count() / _config.num_expert,
-                                     nullptr, _weight_bin_offsets[component]});
+            _load_tensors.push_back(
+                {slots.weight[component], slots.weight[component]->get_layout().bytes_count() / _config.num_expert, nullptr, _weight_bin_offsets[component]});
         }
-        for (const auto& [destination, source] : {std::pair{slots.scale[component], inputs.scale[component]},
-                                                std::pair{slots.zp[component], inputs.zp[component]}}) {
+        for (const auto& [destination, source] :
+             {std::pair{slots.scale[component], inputs.scale[component]}, std::pair{slots.zp[component], inputs.zp[component]}}) {
             if (destination) {
                 OPENVINO_ASSERT(source, "OTD quantization source is not resident");
                 _load_tensors.push_back({destination, source->get_layout().bytes_count() / _config.num_expert, source});
@@ -130,9 +130,9 @@ std::shared_ptr<IExpertWeightProvider> OffloadExpertWeightProvider::clone() cons
 }
 
 std::optional<ExpertSlotLease> OffloadExpertWeightProvider::try_acquire_simultaneous(const std::vector<uint32_t>& experts,
-                                                                                 const RoutedWeightViews& inputs,
-                                                                                 const RoutedWeightViews& slot_buffers,
-                                                                                 cldnn::stream& stream) {
+                                                                                     const RoutedWeightViews& inputs,
+                                                                                     const RoutedWeightViews& slot_buffers,
+                                                                                     cldnn::stream& stream) {
     configure_routed_views(inputs, slot_buffers);
     // Deduplicate to check capacity
     std::unordered_map<uint32_t, size_t> expert_to_slot;

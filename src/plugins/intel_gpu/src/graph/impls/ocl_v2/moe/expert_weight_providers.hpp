@@ -22,7 +22,9 @@ namespace ov::intel_gpu::ocl::moe {
 // for the network lifetime. This is the behaviour of the non-offloaded (ratio=0) path.
 class ResidentExpertWeightProvider : public IExpertWeightProvider {
 public:
-    std::shared_ptr<IExpertWeightProvider> clone() const override { return std::make_shared<ResidentExpertWeightProvider>(); }
+    std::shared_ptr<IExpertWeightProvider> clone() const override {
+        return std::make_shared<ResidentExpertWeightProvider>();
+    }
     size_t resident_capacity() const override {
         return 0;
     }
@@ -54,6 +56,7 @@ public:
 // at construction from graph-build time information.
 class OffloadExpertWeightProvider : public IExpertWeightProvider {
     friend class ExpertPrefetcher;
+
 public:
     OffloadExpertWeightProvider(size_t capacity,
                                 const cldnn::MOECompressed::Config& config,

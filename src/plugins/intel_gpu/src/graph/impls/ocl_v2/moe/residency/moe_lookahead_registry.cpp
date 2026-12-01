@@ -2,11 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include "impls/ocl_v2/primitive_ocl_base.hpp"
 #include "moe_lookahead_registry.hpp"
-#include "intel_gpu/primitives/reorder.hpp"
+
 #include <cstdio>
 #include <limits>
+
+#include "impls/ocl_v2/primitive_ocl_base.hpp"
+#include "intel_gpu/primitives/reorder.hpp"
 
 namespace ov::intel_gpu::ocl::moe {
 
@@ -15,16 +17,18 @@ std::mutex otd_weight_buffer_mutex;
 std::unordered_map<const void*, const LookaheadContext*> otd_weight_buffer_owners;
 }  // namespace
 
-LookaheadContext::LookaheadContext(cldnn::network& network)
-    : m_network(network), m_compute_stream(network.get_stream_ptr()) {
+LookaheadContext::LookaheadContext(cldnn::network& network) : m_network(network), m_compute_stream(network.get_stream_ptr()) {
     build_once(network);
     m_prefetcher = std::make_unique<ExpertPrefetcher>(network.get_engine(), network.get_config());
 }
 
 LookaheadContext::~LookaheadContext() {
     for (const auto& item : m_recall) {
-        std::fprintf(stderr, "LES_PREDICTOR_RECALL layer=%zu matched=%llu selections=%llu\n", item.first,
-                     static_cast<unsigned long long>(item.second.matched), static_cast<unsigned long long>(item.second.selections));
+        std::fprintf(stderr,
+                     "LES_PREDICTOR_RECALL layer=%zu matched=%llu selections=%llu\n",
+                     item.first,
+                     static_cast<unsigned long long>(item.second.matched),
+                     static_cast<unsigned long long>(item.second.selections));
     }
     shutdown();
     std::lock_guard<std::mutex> lock(otd_weight_buffer_mutex);
@@ -111,9 +115,8 @@ void LookaheadContext::build_once(cldnn::network& network) {
         }
         GPU_DEBUG_INFO << "LES: " << m_layer_indices.size() << " MoE layers, " << m_links.size() << " router links" << std::endl;
         for (const auto& link : m_links) {
-            GPU_DEBUG_INFO << "LES link " << link.chain.source_moe << " -> " << link.chain.target_moe << " chain="
-                           << static_cast<int>(link.chain.status) << " router=" << static_cast<int>(link.status) << " " << link.rejection_reason
-                           << std::endl;
+            GPU_DEBUG_INFO << "LES link " << link.chain.source_moe << " -> " << link.chain.target_moe << " chain=" << static_cast<int>(link.chain.status)
+                           << " router=" << static_cast<int>(link.status) << " " << link.rejection_reason << std::endl;
         }
         std::optional<LesPredictorModel> predictor_model;
         if (predictor) {
@@ -131,8 +134,7 @@ void LookaheadContext::build_once(cldnn::network& network) {
             m_links.clear();
             for (const auto& chain : network.get_program()->get_les_moe_links()) {
                 const auto target = m_layer_indices.find(chain.target_moe);
-                if (chain.status != cldnn::program::les_link_status::candidate || target == m_layer_indices.end() ||
-                    !m_layer_indices.count(chain.source_moe)) {
+                if (chain.status != cldnn::program::les_link_status::candidate || target == m_layer_indices.end() || !m_layer_indices.count(chain.source_moe)) {
                     continue;
                 }
                 const auto layer = les_layer_of(chain.target_moe).value_or(predictor_model->heads.begin()->first + target->second);
@@ -151,8 +153,8 @@ void LookaheadContext::build_once(cldnn::network& network) {
             }
         }
         for (const auto& link : m_links) {
-            if (link.status != cldnn::program::les_router_status::supported ||
-                !m_layer_indices.count(link.chain.source_moe) || !m_layer_indices.count(link.chain.target_moe)) {
+            if (link.status != cldnn::program::les_router_status::supported || !m_layer_indices.count(link.chain.source_moe) ||
+                !m_layer_indices.count(link.chain.target_moe)) {
                 continue;
             }
             const auto target_index = m_layer_indices.at(link.chain.target_moe);
@@ -167,8 +169,7 @@ void LookaheadContext::build_once(cldnn::network& network) {
                 }
                 descriptor.router_fc_inst = projection;
                 descriptor.weight_mem = network.get_primitive(link.weights)->output_memory_ptr();
-                m_routers.emplace(link.chain.target_moe,
-                                  std::make_unique<LookaheadRouter>(network, link.chain.target_hidden, link.router, link.projection));
+                m_routers.emplace(link.chain.target_moe, std::make_unique<LookaheadRouter>(network, link.chain.target_hidden, link.router, link.projection));
             }
 #endif
             descriptor.num_experts = static_cast<uint32_t>(link.experts);
@@ -184,12 +185,21 @@ void LookaheadContext::build_once(cldnn::network& network) {
                 const auto& head = predictor_model->heads.at(layer);
                 const auto& target = m_layers[m_layer_indices.at(id)];
                 OPENVINO_ASSERT(head.experts == target.num_experts && head.hidden == target.hidden_size,
-                                "LES predictor head of layer ", layer, " does not match the model: experts ", head.experts, " vs ",
-                                target.num_experts, ", hidden ", head.hidden, " vs ", target.hidden_size);
+                                "LES predictor head of layer ",
+                                layer,
+                                " does not match the model: experts ",
+                                head.experts,
+                                " vs ",
+                                target.num_experts,
+                                ", hidden ",
+                                head.hidden,
+                                " vs ",
+                                target.hidden_size);
             }
             m_predictor = std::make_unique<LesPredictor>(network, *predictor_model);
             if (!m_previous_input.empty()) {
-                const ov::PartialShape shape{static_cast<int64_t>(m_previous_rows.size()), 1,
+                const ov::PartialShape shape{static_cast<int64_t>(m_previous_rows.size()),
+                                             1,
                                              static_cast<int64_t>(predictor_model->heads.begin()->second.hidden)};
                 cldnn::topology topology;
                 topology.add(cldnn::input_layout("state", {shape, cldnn::data_types::f32, cldnn::format::bfyx}));
@@ -197,8 +207,8 @@ void LookaheadContext::build_once(cldnn::network& network) {
                 auto program = cldnn::program::build_program(network.get_engine(), topology, network.get_config(), true);
                 m_previous_converter = cldnn::network::allocate_network(network.get_stream_ptr(), program, true, true);
             }
-            GPU_DEBUG_INFO << "LES predictor: " << m_predictor->head_count() << " heads, " << m_predictor_layers.size()
-                           << " MoE layers mapped, top_k " << m_predictor->top_k() << std::endl;
+            GPU_DEBUG_INFO << "LES predictor: " << m_predictor->head_count() << " heads, " << m_predictor_layers.size() << " MoE layers mapped, top_k "
+                           << m_predictor->top_k() << std::endl;
         }
     });
 }
@@ -277,8 +287,7 @@ void LookaheadContext::demand_partitioned(const cldnn::primitive_id& id) {
     }
 }
 
-std::shared_ptr<IExpertWeightProvider> LookaheadContext::bind(const cldnn::primitive_id& id,
-                                                            std::shared_ptr<IExpertWeightProvider> provider) {
+std::shared_ptr<IExpertWeightProvider> LookaheadContext::bind(const cldnn::primitive_id& id, std::shared_ptr<IExpertWeightProvider> provider) {
     const auto existing = m_providers.find(id);
     if (existing != m_providers.end()) {
         return existing->second;
@@ -292,9 +301,7 @@ std::shared_ptr<IExpertWeightProvider> LookaheadContext::bind(const cldnn::primi
     return provider;
 }
 
-void LookaheadContext::predict(const LookaheadLayerDesc& next_layer,
-                               const cldnn::memory::ptr& hidden,
-                               const cldnn::event::ptr& ready) {
+void LookaheadContext::predict(const LookaheadLayerDesc& next_layer, const cldnn::memory::ptr& hidden, const cldnn::event::ptr& ready) {
     if (!next_layer.is_supported || !next_layer.moe_inst) {
         return;
     }
@@ -313,8 +320,7 @@ void LookaheadContext::predict(const LookaheadLayerDesc& next_layer,
                 if (m_previous_epoch != m_epoch) {
                     const auto input = m_network.get_primitive(m_previous_input)->output_memory_ptr();
                     const ov::Shape expected{m_previous_rows.size(), 1, head->hidden};
-                    OPENVINO_ASSERT(input && input->get_layout().get_shape() == expected &&
-                                    input->get_layout().data_type == cldnn::data_types::f32,
+                    OPENVINO_ASSERT(input && input->get_layout().get_shape() == expected && input->get_layout().data_type == cldnn::data_types::f32,
                                     "Native LES feedback expects [exported layers, one sequence, hidden] FP32");
                     m_previous_converter->set_input_data("state", input);
                     auto converted = m_previous_converter->execute({ready}).at("packed");
@@ -339,15 +345,13 @@ void LookaheadContext::predict(const LookaheadLayerDesc& next_layer,
     if (!result.ready) {
         return;
     }
-    state = {hidden, ready, result.indices, result.weights, result.ready,
-             std::make_shared<std::atomic<bool>>(true), false, result.cpu_indices, m_epoch};
+    state = {hidden, ready, result.indices, result.weights, result.ready, std::make_shared<std::atomic<bool>>(true), false, result.cpu_indices, m_epoch};
 }
 
 void LookaheadContext::record_recall(const cldnn::primitive_id& id, const std::vector<uint32_t>& actual) {
     const auto layer = m_predictor_layers.find(id);
     const auto prediction = m_predictions.find(id);
-    if (layer == m_predictor_layers.end() || prediction == m_predictions.end() || prediction->second.epoch != m_epoch ||
-        !prediction->second.cpu_indices) {
+    if (layer == m_predictor_layers.end() || prediction == m_predictions.end() || prediction->second.epoch != m_epoch || !prediction->second.cpu_indices) {
         return;
     }
     prediction->second.prediction_ready->wait();
@@ -369,9 +373,7 @@ LesPredictor::Head* LookaheadContext::predictor_head(const cldnn::primitive_id& 
     return m_predictor && layer != m_predictor_layers.end() ? m_predictor->find(layer->second) : nullptr;
 }
 
-void LookaheadContext::update_previous(const cldnn::primitive_id& id,
-                                       const cldnn::memory::ptr& hidden,
-                                       const std::vector<cldnn::event::ptr>& ready) {
+void LookaheadContext::update_previous(const cldnn::primitive_id& id, const cldnn::memory::ptr& hidden, const std::vector<cldnn::event::ptr>& ready) {
     auto* head = predictor_head(id);
     if (m_previous_converter || !head || !hidden) {
         return;
@@ -407,8 +409,7 @@ void LookaheadContext::prefetch(const cldnn::primitive_inst* current_moe) {
     const auto& target = next_layer->moe_inst->id();
     auto& state = m_predictions[target];
     auto provider = m_providers.find(target);
-    if (state.submitted || !state.prediction_ready || !state.cpu_indices || state.cpu_indices->empty() ||
-        provider == m_providers.end()) {
+    if (state.submitted || !state.prediction_ready || !state.cpu_indices || state.cpu_indices->empty() || provider == m_providers.end()) {
         return;
     }
     auto weights = provider->second;
@@ -419,8 +420,8 @@ void LookaheadContext::prefetch(const cldnn::primitive_inst* current_moe) {
     state.submitted = true;
     state.consumed->store(false, std::memory_order_release);
     m_network.get_stream().flush();
-    m_prefetcher->submit_prefetch({m_layer_indices.at(target), m_epoch, predicted_count,
-                                  state.predicted_indices, state.prediction_ready, weights, state.consumed, state.cpu_indices});
+    m_prefetcher->submit_prefetch(
+        {m_layer_indices.at(target), m_epoch, predicted_count, state.predicted_indices, state.prediction_ready, weights, state.consumed, state.cpu_indices});
 }
 
 std::shared_ptr<LookaheadContext> LookaheadRegistry::acquire(cldnn::network& network) {
@@ -454,4 +455,4 @@ std::shared_ptr<LookaheadContext> LookaheadRegistry::acquire(cldnn::network& net
     return context;
 }
 
-}
+}  // namespace ov::intel_gpu::ocl::moe

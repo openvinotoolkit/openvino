@@ -13,7 +13,7 @@
 
 #include "intel_gpu/runtime/debug_configuration.hpp"
 #ifdef OV_GPU_WITH_OCL_RT
-#include "runtime/ocl/ocl_stream.hpp"
+#    include "runtime/ocl/ocl_stream.hpp"
 #endif
 
 namespace ov::intel_gpu::ocl::moe_otd {
@@ -31,14 +31,16 @@ cldnn::stream::ptr create_copy_stream(cldnn::engine& engine, const cldnn::Execut
             if (families[family].count == 0 || std::strncmp(families[family].name, "bcs", 3) != 0) {
                 continue;
             }
-            const cl_queue_properties properties[] = {
-                CL_QUEUE_FAMILY_INTEL, static_cast<cl_queue_properties>(family),
-                CL_QUEUE_INDEX_INTEL, 0,
-                CL_QUEUE_PROPERTIES, static_cast<cl_queue_properties>(config.get_enable_profiling() ? CL_QUEUE_PROFILING_ENABLE : 0),
-                0};
+            const cl_queue_properties properties[] = {CL_QUEUE_FAMILY_INTEL,
+                                                      static_cast<cl_queue_properties>(family),
+                                                      CL_QUEUE_INDEX_INTEL,
+                                                      0,
+                                                      CL_QUEUE_PROPERTIES,
+                                                      static_cast<cl_queue_properties>(config.get_enable_profiling() ? CL_QUEUE_PROFILING_ENABLE : 0),
+                                                      0};
             cl_int queue_status = CL_SUCCESS;
-            cl::CommandQueue queue(clCreateCommandQueueWithProperties(native->get_cl_context().get(),
-                                                                     native->get_cl_device().get(), properties, &queue_status));
+            cl::CommandQueue queue(
+                clCreateCommandQueueWithProperties(native->get_cl_context().get(), native->get_cl_device().get(), properties, &queue_status));
             if (queue_status == CL_SUCCESS && queue.get()) {
                 return engine.create_stream(copy_config, queue.get());
             }
@@ -72,12 +74,10 @@ uint64_t les_device_time(cldnn::stream& stream) {
     OPENVINO_ASSERT(native, "LES tracing requires an OpenCL stream");
     auto queue = native->get_cl_queue().get();
     cl_device_id device = nullptr;
-    OPENVINO_ASSERT(clGetCommandQueueInfo(queue, CL_QUEUE_DEVICE, sizeof(device), &device, nullptr) == CL_SUCCESS,
-                    "LES trace cannot query queue device");
+    OPENVINO_ASSERT(clGetCommandQueueInfo(queue, CL_QUEUE_DEVICE, sizeof(device), &device, nullptr) == CL_SUCCESS, "LES trace cannot query queue device");
     cl_ulong device_time = 0;
     cl_ulong host_time = 0;
-    OPENVINO_ASSERT(clGetDeviceAndHostTimer(device, &device_time, &host_time) == CL_SUCCESS,
-                    "LES trace requires device/host timer support");
+    OPENVINO_ASSERT(clGetDeviceAndHostTimer(device, &device_time, &host_time) == CL_SUCCESS, "LES trace requires device/host timer support");
     return device_time;
 #else
     OPENVINO_THROW("LES tracing requires the OpenCL runtime");
@@ -87,8 +87,7 @@ uint64_t les_device_time(cldnn::stream& stream) {
 void les_trace_interval(const char* kind, uint64_t start, uint64_t end) {
     static std::mutex mutex;
     std::lock_guard<std::mutex> lock(mutex);
-    GPU_DEBUG_INFO << "[LES_TRACE] {\"kind\":\"" << kind << "\",\"start_ns\":" << start
-                   << ",\"end_ns\":" << end << "}" << std::endl;
+    GPU_DEBUG_INFO << "[LES_TRACE] {\"kind\":\"" << kind << "\",\"start_ns\":" << start << ",\"end_ns\":" << end << "}" << std::endl;
 }
 
 void OtdPerfCounters::dump() const {
@@ -111,8 +110,7 @@ void OtdPerfCounters::dump() const {
                    << ", les_upload_chunks=" << les_upload_chunks.load(std::memory_order_relaxed)
                    << ", les_upload_bytes=" << les_upload_bytes.load(std::memory_order_relaxed)
                    << ", les_upload_read_ms=" << les_upload_read_ns.load(std::memory_order_relaxed) / 1000000
-                   << ", les_waves=" << les_waves.load(std::memory_order_relaxed)
-                   << ", les_ready_pairs=" << les_ready_pairs.load(std::memory_order_relaxed)
+                   << ", les_waves=" << les_waves.load(std::memory_order_relaxed) << ", les_ready_pairs=" << les_ready_pairs.load(std::memory_order_relaxed)
                    << ", les_missing_pairs=" << les_missing_pairs.load(std::memory_order_relaxed)
                    << ", les_shared_pairs=" << les_shared_pairs.load(std::memory_order_relaxed)
                    << ", les_prediction_matches=" << les_prediction_matches.load(std::memory_order_relaxed)
@@ -120,8 +118,7 @@ void OtdPerfCounters::dump() const {
                    << ", les_proxy_weight_initializations=" << les_proxy_weight_initializations.load(std::memory_order_relaxed)
                    << ", les_proxy_fc_ns=" << les_proxy_fc_ns.load(std::memory_order_relaxed)
                    << ", les_proxy_topk_ns=" << les_proxy_topk_ns.load(std::memory_order_relaxed)
-                   << ", les_proxy_submit_ns=" << les_proxy_submit_ns.load(std::memory_order_relaxed)
-                   << std::endl;
+                   << ", les_proxy_submit_ns=" << les_proxy_submit_ns.load(std::memory_order_relaxed) << std::endl;
 }
 
 OtdPerfCounters* get_perf_counters() {
@@ -182,13 +179,13 @@ void fill_weights_memory(cldnn::stream& exec_stream, ParallelWeightReader& weigh
 }
 
 std::vector<cldnn::event::ptr> fill_weights_memory_async(cldnn::stream& transfer_stream,
-                                                      ParallelWeightReader& weight_reader,
-                                                      const std::vector<SlicedTensor>& tensors,
-                                                      const std::vector<uint32_t>& experts,
-                                                      const std::vector<size_t>& slots,
-                                                      uint64_t* uploaded_bytes,
-                                                      LookaheadStagingPool* staging_pool,
-                                                      bool defer_completion) {
+                                                         ParallelWeightReader& weight_reader,
+                                                         const std::vector<SlicedTensor>& tensors,
+                                                         const std::vector<uint32_t>& experts,
+                                                         const std::vector<size_t>& slots,
+                                                         uint64_t* uploaded_bytes,
+                                                         LookaheadStagingPool* staging_pool,
+                                                         bool defer_completion) {
     OPENVINO_ASSERT(!defer_completion || staging_pool, "Deferred LES uploads require persistent staging");
     constexpr size_t chunk_bytes = LookaheadStagingPool::chunk_bytes;
     struct ReadPlan {
@@ -227,8 +224,7 @@ std::vector<cldnn::event::ptr> fill_weights_memory_async(cldnn::stream& transfer
         for (const auto& plan : plans) {
             if (plan.source_memory) {
                 auto& upload = device_uploads.emplace_back();
-                upload = plan.memory->copy_from(transfer_stream, *plan.source_memory, plan.source,
-                                                plan.destination, plan.bytes, false);
+                upload = plan.memory->copy_from(transfer_stream, *plan.source_memory, plan.source, plan.destination, plan.bytes, false);
                 events.push_back(upload);
                 if (uploaded_bytes) {
                     *uploaded_bytes += plan.bytes;
@@ -245,18 +241,18 @@ std::vector<cldnn::event::ptr> fill_weights_memory_async(cldnn::stream& transfer
                 auto bytes = std::min(chunk_bytes, plan.bytes - offset);
                 if (!buffer.memory) {
                     buffer.memory = plan.memory->get_engine()->allocate_memory(
-                        cldnn::layout{cldnn::data_types::u8, cldnn::format::bfyx,
-                                      {1, 1, 1, static_cast<int32_t>(chunk_bytes)}},
-                        cldnn::allocation_type::usm_host, false);
+                        cldnn::layout{cldnn::data_types::u8, cldnn::format::bfyx, {1, 1, 1, static_cast<int32_t>(chunk_bytes)}},
+                        cldnn::allocation_type::usm_host,
+                        false);
                 }
                 cldnn::mem_lock<uint8_t, cldnn::mem_lock_type::write> payload(buffer.memory, transfer_stream);
                 const auto read_start = les_trace_enabled() ? les_device_time(transfer_stream) : 0;
                 const auto host_read_start = perf ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                 weight_reader.read(reinterpret_cast<char*>(payload.data()), bytes, plan.source + offset);
                 if (perf) {
-                    perf->les_upload_read_ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                                           std::chrono::steady_clock::now() - host_read_start).count()),
-                                                       std::memory_order_relaxed);
+                    perf->les_upload_read_ns.fetch_add(
+                        static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - host_read_start).count()),
+                        std::memory_order_relaxed);
                 }
                 if (les_trace_enabled()) {
                     les_trace_interval("read", read_start, les_device_time(transfer_stream));

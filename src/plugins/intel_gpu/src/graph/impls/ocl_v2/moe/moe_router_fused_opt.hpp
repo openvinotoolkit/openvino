@@ -17,10 +17,8 @@
 using namespace cldnn;  // TODO: Remove once namespaces are aligned
 namespace ov::intel_gpu::ocl {
 
-using RouterPredictionEntry = std::function<cldnn::event::ptr(
-    const std::vector<cldnn::memory::ptr>&,
-    const std::vector<cldnn::memory::ptr>&,
-    const std::vector<cldnn::event::ptr>&)>;
+using RouterPredictionEntry =
+    std::function<cldnn::event::ptr(const std::vector<cldnn::memory::ptr>&, const std::vector<cldnn::memory::ptr>&, const std::vector<cldnn::event::ptr>&)>;
 
 RouterPredictionEntry make_router_prediction_entry(cldnn::primitive_inst& instance,
                                                    const cldnn::layout& logits_layout,
