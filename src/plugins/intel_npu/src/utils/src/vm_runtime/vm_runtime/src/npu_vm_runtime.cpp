@@ -606,7 +606,8 @@ DLLEXPORT npu_vm_runtime_result_t NPU_VM_RUNTIME_APICALL npuVMRuntimePredictOutp
 
 DLLEXPORT npu_vm_runtime_result_t NPU_VM_RUNTIME_APICALL
 npuVMRuntimeCreateMemRef(int64_t dimsCount, npu_vm_runtime_mem_ref_handle_t* phMemRef) {
-    if (phMemRef == nullptr || dimsCount <= 0) {
+    // dimsCount 0 is a rank-0 tensor: one element, no sizes or strides.
+    if (phMemRef == nullptr || dimsCount < 0) {
         return NPU_VM_RUNTIME_RESULT_ERROR_INVALID_NULL_POINTER;
     }
     // NOLINTNEXTLINE(cppcoreguidelines-owning-memory)
@@ -682,18 +683,25 @@ DLLEXPORT npu_vm_runtime_result_t NPU_VM_RUNTIME_APICALL npuVMRuntimeSetMemRef(n
 DLLEXPORT npu_vm_runtime_result_t NPU_VM_RUNTIME_APICALL
 npuVMRuntimeParseMemRef(npu_vm_runtime_mem_ref_handle_t hMemRef, const void** pBasePtr, const void** pData,
                         int64_t* pOffset, int64_t* pSizes, int64_t* pStrides, int64_t* pDimsCount) {
-    if (hMemRef == nullptr || pBasePtr == nullptr || pData == nullptr || pOffset == nullptr || pSizes == nullptr ||
-        pStrides == nullptr || pDimsCount == nullptr) {
+    if (hMemRef == nullptr || pBasePtr == nullptr || pData == nullptr || pOffset == nullptr || pDimsCount == nullptr) {
         return NPU_VM_RUNTIME_RESULT_ERROR_INVALID_NULL_POINTER;
     }
 
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
     auto memRef = reinterpret_cast<npu_vm_runtime_mem_ref*>(hMemRef);
+    // A rank-0 memref has no sizes or strides to copy out, so the caller may pass the null data() of an empty vector
+    if ((pSizes == nullptr && !memRef->sizes.empty()) || (pStrides == nullptr && !memRef->strides.empty())) {
+        return NPU_VM_RUNTIME_RESULT_ERROR_INVALID_NULL_POINTER;
+    }
     *pBasePtr = memRef->basePtr;
     *pData = memRef->data;
     *pOffset = memRef->offset;
-    std::copy(memRef->sizes.begin(), memRef->sizes.end(), pSizes);
-    std::copy(memRef->strides.begin(), memRef->strides.end(), pStrides);
+    if (pSizes != nullptr) {
+        std::copy(memRef->sizes.begin(), memRef->sizes.end(), pSizes);
+    }
+    if (pStrides != nullptr) {
+        std::copy(memRef->strides.begin(), memRef->strides.end(), pStrides);
+    }
     *pDimsCount = memRef->dimsCount;
     return NPU_VM_RUNTIME_RESULT_SUCCESS;
 }
