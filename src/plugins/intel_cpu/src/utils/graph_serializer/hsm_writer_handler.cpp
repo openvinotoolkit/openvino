@@ -81,7 +81,7 @@ public:
         m_xml = std::move(xml_text);
     }
 
-    ov::util::MemoryView model_xml() const {
+    [[nodiscard]] ov::util::MemoryView model_xml() const {
         OPENVINO_ASSERT(m_xml, "[CPU] The weights section must be encoded before the model section.");
         return ov::util::as_memory_view(*m_xml);
     }
