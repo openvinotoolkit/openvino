@@ -115,6 +115,7 @@ float get_isa_threshold_multiplier(dnnl::cpu_isa isa) {
         return ISA_THRESHOLD_VNNI;
     case dnnl::cpu_isa::avx512_core_amx:
     case dnnl::cpu_isa::avx512_core_amx_fp16:
+    case dnnl::cpu_isa::avx10_2_amx_2:
         return ISA_THRESHOLD_AMX;
     default:
         return ISA_THRESHOLD_AVX2;
