@@ -2196,6 +2196,15 @@ struct Moe3GemmU3TestParams {
     uint64_t dq_group_size_max = UINT64_MAX;
     size_t dq_threshold = 0;  // GPU_MOE_DYNAMIC_QUANTIZATION_THRESHOLD, 0: quantize at every token count
     bool gpu_mask_gen_prefill = false;
+    data_types zp_type = data_types::u8;
+    bool zp_scalar = false;  // one zero point for all the experts, channels and groups
+
+    Moe3GemmU3TestParams with_zp(data_types type, bool scalar) const {
+        auto p = *this;
+        p.zp_type = type;
+        p.zp_scalar = scalar;
+        return p;
+    }
 };
 
 class moe_3gemm_compressed_gpu_u3 : public ::testing::TestWithParam<Moe3GemmU3TestParams> {};
@@ -2261,8 +2270,10 @@ TEST_P(moe_3gemm_compressed_gpu_u3, moe_accuracy_test_u3) {
                 auto one_byte_mem = engine.allocate_memory(cldnn::layout(ov::PartialShape{1}, data_types::u8, format::bfyx), false);
                 return engine.reinterpret_buffer(*one_byte_mem, cldnn::layout(ov::PartialShape{0}, data_types::dynamic, format::bfyx));
             }
-            auto mem = engine.allocate_memory(layout{ov::PartialShape{E, n, groups, 1}, data_types::u8, format::byfx});
-            set_values(mem, v);
+            const auto shape = param.zp_scalar ? ov::PartialShape{1} : ov::PartialShape{E, n, groups, 1};
+            auto mem = engine.allocate_memory(layout{shape, param.zp_type, param.zp_scalar ? format::bfyx : format::byfx});
+            // Zero points are in [0, 7], so their u8 and i8 bytes are the same
+            set_values(mem, param.zp_scalar ? std::vector<uint8_t>{v[0]} : v);
             return mem;
         };
         std::array<std::vector<float>, 3> qdq;
@@ -2279,6 +2290,8 @@ TEST_P(moe_3gemm_compressed_gpu_u3, moe_accuracy_test_u3) {
             // Without a zero point the weights dequantize as q * scale
             if (!param.has_zp) {
                 std::fill(zp.begin(), zp.end(), uint8_t{0});
+            } else if (param.zp_scalar) {
+                std::fill(zp.begin(), zp.end(), uint8_t{4});
             }
             qdq[i] = ref.dequantize(q, scale, zp, experts, k, n, config.group_size);
             const std::string name = prefix + std::to_string(i);
@@ -2412,6 +2425,12 @@ INSTANTIATE_TEST_SUITE_P(smoke,
                              // prefill with the routing masks and the row tiles built on the GPU: several tiles per expert
                              // and a padded tile list
                              Moe3GemmU3TestParams{200, 512, 1024, 4, 2, 128, 32, true, false, false, UINT64_MAX, UINT64_MAX, 0, true},
+                             // prefill with a scalar zero point (ZP_SCALAR) and with an i8 zero point (ZP_TYPE char),
+                             // per group and scalar
+                             Moe3GemmU3TestParams{40, 512, 512, 4, 2, 128}.with_zp(data_types::u8, true),
+                             Moe3GemmU3TestParams{200, 512, 1024, 4, 2, 128}.with_zp(data_types::i8, false),
+                             Moe3GemmU3TestParams{40, 512, 512, 4, 2, 64}.with_zp(data_types::i8, false),
+                             Moe3GemmU3TestParams{40, 512, 512, 4, 2, 128}.with_zp(data_types::i8, true),
                              // no zero point (OneDNN prefill)
                              Moe3GemmU3TestParams{1, 512, 512, 8, 2, 128, 32, false},
                              Moe3GemmU3TestParams{8, 512, 512, 8, 2, 64, 32, false},
