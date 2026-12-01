@@ -1398,29 +1398,31 @@ TEST_F(ConvertKVCacheToPrecisionPassTest, Int4ValueCacheIsNotTransposed) {
     }
 }
 
-TEST_F(ConvertKVCacheToPrecisionPassTest, Int4KVCacheRejectsUnsupportedRuntimePaths) {
-    {
+// Sub-byte tensor views and KV copies are supported, so an INT4 cache works with the generate pyramid,
+// other generate attention hints and chunked prefill as well.
+TEST_F(ConvertKVCacheToPrecisionPassTest, Int4KVCacheSupportsChunkedPrefillAndGenerateAttentionHints) {
+    struct Case {
+        const char* config;
+        std::map<std::string, std::string> extra;
+        ov::element::Type key, value;
+    };
+    for (const auto& c :
+         {Case{"KEY:ASYM:INT4,VALUE:SYM", {{"NPUW_LLM_GENERATE_ATTENTION_HINT", "PYRAMID"}}, ov::element::i4, ov::element::i8},
+          Case{"KEY:ASYM:INT4,VALUE:ASYM:INT4", {{"NPUW_LLM_GENERATE_ATTENTION_HINT", "HFA"}}, ov::element::i4, ov::element::i4},
+          Case{"KEY:SYM,VALUE:SYM:INT4",
+               {{"NPUW_LLM_PREFILL_HINT", "DYNAMIC"}, {"NPUW_LLM_PREFILL_CHUNK_SIZE", "32"}},
+               ov::element::i8,
+               ov::element::i4}}) {
         RecordingFactory recorder;
-        auto props = make_int4_props("KEY:ASYM:INT4,VALUE:SYM");
-        props["NPUW_LLM_GENERATE_ATTENTION_HINT"] = "PYRAMID";
-        try {
-            create_compiled_model(props, recorder);
-            FAIL() << "Expected an exception for an INT4 key cache with PYRAMID generate attention";
-        } catch (const ov::Exception& ex) {
-            EXPECT_NE(std::string(ex.what()).find("NPUW_LLM_GENERATE_ATTENTION_HINT=STATIC"), std::string::npos)
-                << ex.what();
+        auto props = make_int4_props(c.config);
+        for (const auto& [key, value] : c.extra) {
+            props[key] = value;
         }
-    }
-    // Chunked prefill (chunk size below the max prompt length)
-    RecordingFactory recorder;
-    auto props = make_int4_props("KEY:SYM,VALUE:SYM:INT4");
-    props["NPUW_LLM_PREFILL_HINT"] = "DYNAMIC";
-    props["NPUW_LLM_PREFILL_CHUNK_SIZE"] = "32";
-    try {
-        create_compiled_model(props, recorder);
-        FAIL() << "Expected an exception for an INT4 value cache with chunked prefill";
-    } catch (const ov::Exception& ex) {
-        EXPECT_NE(std::string(ex.what()).find("NPUW_LLM_PREFILL_HINT=STATIC"), std::string::npos) << ex.what();
+        ASSERT_NO_THROW(create_compiled_model(props, recorder)) << c.config;
+        const auto& generate = require_sub_model_containing(recorder, "_kv");
+        const auto types = collect_kv_port_types(generate.model, true);
+        EXPECT_EQ(types.key, std::set<ov::element::Type>{c.key}) << c.config;
+        EXPECT_EQ(types.value, std::set<ov::element::Type>{c.value}) << c.config;
     }
 }
 
