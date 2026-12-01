@@ -254,10 +254,11 @@ public:
         return rows == MoeGatherRows::dq_hidden_states ? ov::element::i8 : ov::element::f16;
     }
 
-    static size_t get_row_size(const RuntimeParams& params, MoeGatherRows rows) {
-        const auto hidden_size = params.typed_desc<moe_3gemm_fused_compressed>()->_config.hidden_size;
+    // gate_up_group_size: the gate/up activation group the stage is built with, read only for the scale rows
+    static size_t get_row_size(size_t hidden_size, MoeGatherRows rows, size_t gate_up_group_size) {
         if (rows == MoeGatherRows::dq_hidden_states_scales) {
-            return hidden_size / MoE3GemmDynQuan::get_activation_group_size(params, MoE3GemmDynQuan::Projection::GATE_UP);
+            OPENVINO_ASSERT(gate_up_group_size != 0, "moe_3gemm_swiglu_opt: scale gather without an activation group");
+            return hidden_size / gate_up_group_size;
         }
         return hidden_size;
     }
@@ -272,7 +273,9 @@ protected:
             jit.remove(name);
         }
         const auto data_type = get_data_type(m_rows);
-        const auto hidden_size = get_row_size(params, m_rows);
+        const auto gate_up_group_size =
+            m_rows == MoeGatherRows::dq_hidden_states_scales ? MoE3GemmDynQuan::get_activation_group_size(params, MoE3GemmDynQuan::Projection::GATE_UP) : 0;
+        const auto hidden_size = get_row_size(params.typed_desc<moe_3gemm_fused_compressed>()->_config.hidden_size, m_rows, gate_up_group_size);
         auto block_size = get_vec_size(data_type);
         auto [local_threads_count, batches_per_thread, unaligned_elements] = calc_thread_count(const_cast<RuntimeParams&>(params), block_size, hidden_size);
 
@@ -2207,7 +2210,8 @@ public:
         std::array<exec_args, 3> args;  // gate, up, down
     };
     using grouped_kernel_lru = LruCache<int, std::shared_ptr<grouped_onednn_kernel>>;
-    grouped_kernel_lru _grouped_kernels{128};
+    grouped_kernel_lru _grouped_kernels{128};           // f16 src
+    grouped_kernel_lru _grouped_kernels_dyn_quan{128};  // int8 src (MoE3GemmDynQuan)
     // Gate/up/down zero points shared by all the experts, passed to the grouped GEMM as host scalars (empty otherwise)
     std::array<dnnl::memory, 3> _grouped_zp_host_scalars;
     onednn_kernel& get_kernel(int n_token, int expert_no, typed_primitive_inst<moe_3gemm_fused_compressed>& instance) {
@@ -2307,14 +2311,15 @@ public:
     }
 
     // Build (and cache) three grouped dnnl::matmul primitives for gate/up/down.
-    // Cache key is total_tokens and dyn_quan only — the per-request max_tokens_per_expert
+    // One cache per src precision, keyed by total_tokens only — the per-request max_tokens_per_expert
     // dispatch hint is passed as a runtime argument (DNNL_ARG_HINT_MAX_GROUP_SIZE)
     // at execute() time, so no recompilation is needed when it changes.
     // dyn_quan: the src is int8 with per-group scales (MoE3GemmDynQuan).
     grouped_onednn_kernel& get_grouped_kernel(int total_tokens, bool dyn_quan, typed_primitive_inst<moe_3gemm_fused_compressed>& instance) {
-        auto key = dyn_quan ? -total_tokens : total_tokens;
-        if (_grouped_kernels.has(key)) {
-            return *_grouped_kernels.get(key);
+        auto& cache = dyn_quan ? _grouped_kernels_dyn_quan : _grouped_kernels;
+        const auto key = total_tokens;
+        if (cache.has(key)) {
+            return *cache.get(key);
         }
 
         auto cur_moe = instance.get_typed_desc<moe_3gemm_fused_compressed>();
@@ -2457,8 +2462,8 @@ public:
         }
         gk->hint_mem = dnnl::memory(dnnl::memory::desc::host_scalar(dnnl::memory::data_type::s32), int32_t{0});
 
-        _grouped_kernels.add(key, gk);
-        return *_grouped_kernels.get(key);
+        cache.add(key, gk);
+        return *cache.get(key);
     }
 
     //  inputs 0 is hidden_states, inputs 1 is router_logits[num_tokens, NUM_EXPERTS=128]
@@ -2769,7 +2774,11 @@ public:
         auto& params = const_cast<RuntimeParams&>(*instance.get_impl_params());
         const auto block_size = get_vec_size(MoE3GemmSwigluPrefillGather::get_data_type(rows));
         auto [local_threads_count, batches_per_thread, unaligned_elements] =
-            calc_thread_count(params, block_size, MoE3GemmSwigluPrefillGather::get_row_size(params, rows));
+            calc_thread_count(params,
+                              block_size,
+                              MoE3GemmSwigluPrefillGather::get_row_size(static_cast<size_t>(_hidden_size),
+                                                                        rows,
+                                                                        dyn_quan_group_sizes[static_cast<size_t>(MoE3GemmDynQuan::Projection::GATE_UP)]));
         return execute_stage({ret_event},
                              instance,
                              stage,

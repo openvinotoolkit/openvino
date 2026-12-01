@@ -19,6 +19,8 @@ namespace ov::intel_gpu::ocl {
 
 // int8 activations are accurate enough for zero-centered weights only, so the weights need a zero point. Weight and
 // activation groups of a multiple of 64 values make K and N of both projections multiples of 64 as well.
+// The zero points must be in the u3 range [0, 7] (the NNCF contract): the kernel subtracts them from the decoded
+// weights as int4 values (sub_zp_b4), and their values aren't known here to check.
 bool MoE3GemmInt3Gemm::is_supported(const RuntimeParams& params) {
     const auto& config = params.typed_desc<moe_3gemm_fused_compressed>()->_config;
     const auto& info = params.get_device_info();
