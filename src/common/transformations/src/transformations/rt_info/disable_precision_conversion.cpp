@@ -52,6 +52,25 @@ void ov::disable_conversion(const std::shared_ptr<Node>& node,
     }
 }
 
+void ov::copy_disabled_conversions(const NodeVector& from, const NodeVector& to) {
+    for (const auto& source : from) {
+        const auto& rt_info = source->get_rt_info();
+        const auto it = rt_info.find(DisablePrecisionConversion::get_type_info_static());
+        if (it == rt_info.end()) {
+            continue;
+        }
+        // a copy: a target may be the source itself
+        const auto disabled = it->second.as<DisablePrecisionConversion>().m_disabled_precisions;
+        for (const auto& [from_type, to_types] : disabled) {
+            for (const auto& target : to) {
+                for (const auto& to_type : to_types) {
+                    disable_conversion(target, from_type, to_type);
+                }
+            }
+        }
+    }
+}
+
 void ov::enable_conversion(const std::shared_ptr<Node>& node, const element::Type& to) {
     enable_conversion(node, element::dynamic, to);
 }

@@ -106,6 +106,15 @@ TRANSFORMATIONS_API void enable_conversion(const std::shared_ptr<Node>& node,
                                            const element::TypeVector& to_types);
 
 /**
+ * @brief Copy the disabled precision conversions of nodes to other nodes, e.g. from a node to the nodes that replace
+ * it. They are not copied by copy_runtime_info.
+ *
+ * @param from  Nodes to copy the disabled conversions from (all of them are disabled on each target).
+ * @param to    Nodes to apply them to, in addition to the conversions already disabled on them.
+ */
+TRANSFORMATIONS_API void copy_disabled_conversions(const NodeVector& from, const NodeVector& to);
+
+/**
  * @brief Check if precision conversion from any type (dynamic) to the specified type is disabled on a @ref Node.
  *
  * @param node  Node to check.

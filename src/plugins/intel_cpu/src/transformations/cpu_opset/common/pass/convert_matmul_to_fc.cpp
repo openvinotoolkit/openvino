@@ -255,12 +255,17 @@ ov::intel_cpu::ConvertMatMulToFC::ConvertMatMulToFC() {
                                                                      matmul->get_output_element_type(0));
 
         fc->set_friendly_name(matmul->get_friendly_name());
-        /// todo: CVS-130863 Remove after fp16_compression is copyable
-        if (ov::is_conversion_disabled(matmul, element::f16)) {
-            ov::disable_conversion(fc, element::f16);
-        }
         new_ops.push_back(fc);
         ov::copy_runtime_info(matmul, new_ops);
+        // todo: CVS-130863 Remove after fp16_compression is copyable
+        // not to the Constants (transpose orders, empty bias): they compute nothing
+        ov::NodeVector computing_ops;
+        for (const auto& node : new_ops) {
+            if (!ov::is_type<ov::op::v0::Constant>(node)) {
+                computing_ops.push_back(node);
+            }
+        }
+        ov::copy_disabled_conversions({matmul}, computing_ops);
         ov::replace_node(matmul, fc);
         return true;
     };
