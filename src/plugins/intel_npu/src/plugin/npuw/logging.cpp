@@ -26,7 +26,7 @@ const char* get_env(const std::vector<std::string>& list_to_try) {
 }  // anonymous namespace
 
 ov::npuw::LogLevel ov::npuw::get_log_level() {
-    static LogLevel log_level = LogLevel::None;
+    static LogLevel log_level = LogLevel::Warning;
 #ifdef NPU_PLUGIN_DEVELOPER_BUILD
     static std::once_flag flag;
 

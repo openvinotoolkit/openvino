@@ -9,6 +9,7 @@
 #include <numeric>
 
 #include "logging.hpp"
+#include "logging_tensor.hpp"
 #include "openvino/core/memory_util.hpp"
 #include "openvino/core/parallel.hpp"
 #include "openvino/runtime/intel_npu/remote_properties.hpp"
@@ -90,9 +91,16 @@ ov::Tensor ov::npuw::weights::tensor_factory(std::shared_ptr<ov::IRemoteContext>
                                              const ov::element::Type& type,
                                              const ov::Shape& shape,
                                              std::shared_ptr<ov::AlignedBuffer> staging_buffer_ptr) {
+    std::optional<size_t> source_id;
+    if (staging_buffer_ptr) {
+        if (const auto descriptor = staging_buffer_ptr->get_descriptor()) {
+            source_id = descriptor->get_id();
+        }
+    }                                      
     if (!remote_ctx) {
-        return staging_buffer_ptr ? ov::Tensor(type, shape, staging_buffer_ptr->get_ptr<char>())
-                                  : ov::Tensor(type, shape);
+        auto tensor = staging_buffer_ptr ? ov::Tensor(type, shape, staging_buffer_ptr->get_ptr<char>())
+                                         : ov::Tensor(type, shape);
+        return ov::make_tensor(std::make_shared<LoggingTensor>(ov::get_tensor_impl(tensor), "CPU", source_id));
     }
 
     const auto& device = remote_ctx->get_device_name();
@@ -108,7 +116,8 @@ ov::Tensor ov::npuw::weights::tensor_factory(std::shared_ptr<ov::IRemoteContext>
                                            "staging buffer for its host tensor creation");
     }
 
-    return ov::make_tensor(remote_ctx->create_host_tensor(type, shape));
+    return ov::make_tensor(
+        std::make_shared<LoggingTensor>(remote_ctx->create_host_tensor(type, shape), device, std::nullopt));
 }
 
 ov::Tensor ov::npuw::weights::WeightSharingContextAccessor::tensor_from_shared_buffer(
