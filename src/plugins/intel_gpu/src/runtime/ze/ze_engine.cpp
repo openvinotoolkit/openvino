@@ -152,7 +152,8 @@ memory::ptr ze_engine::reinterpret_handle(const layout& new_layout, shared_mem_p
     }
     if (params.mem_type == shared_mem_type::shared_mem_image) {
         auto* ocl_image = static_cast<cl_mem>(params.mem);
-        auto imported_image = ze_import_image(ocl_image);
+        auto device = get_device();
+        auto imported_image = ze_import_image(ocl_image, device.handle());
         return std::make_shared<ze::gpu_image2d>(this, new_layout, imported_image, nullptr);
     }
     if (params.mem_type == shared_mem_type::shared_mem_vasurface) {

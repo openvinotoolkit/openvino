@@ -144,6 +144,7 @@ TEST_F(ze_image_interop_tests, can_round_trip_ocl_image_handle) {
     auto ocl_handle = static_cast<cl_mem>(image->get_internal_params(runtime_types::ocl).mem);
     ASSERT_NE(ocl_handle, nullptr);
     EXPECT_EQ(interop.get_ze_image(ocl_handle), ze_handle);
+    EXPECT_EQ(interop.get_ze_image(ocl_handle, engine->get_device().handle()), ze_handle);
     EXPECT_EQ(interop.get_ze_images(ocl_handle), std::vector<ze_image_handle_t>{ze_handle});
     EXPECT_EQ(interop.find_ze_driver(device), engine->get_driver().handle());
 
@@ -156,6 +157,50 @@ TEST_F(ze_image_interop_tests, can_round_trip_ocl_image_handle) {
     EXPECT_EQ(properties[1], reinterpret_cast<cl_mem_properties>(ze_handle));
     EXPECT_EQ(properties[2], 0);
     EXPECT_EQ(properties[3], 0);
+}
+
+TEST_F(ze_image_interop_tests, image_handles_follow_context_device_order) {
+    auto engine = std::dynamic_pointer_cast<ze::ze_engine>(ctx.ze_test_engine);
+    ASSERT_NE(engine, nullptr);
+    auto& interop = ze::ze_ocl_interop::get_instance();
+    auto memory = ctx.ze_test_engine->allocate_memory(image_layout, allocation_type::ze_image);
+    auto image = std::dynamic_pointer_cast<ze::gpu_image2d>(memory);
+    ASSERT_NE(image, nullptr);
+    const auto ocl_image = static_cast<cl_mem>(image->get_internal_params(runtime_types::ocl).mem);
+    ASSERT_NE(ocl_image, nullptr);
+    cl_context context = nullptr;
+    ASSERT_EQ(clGetMemObjectInfo(ocl_image, CL_MEM_CONTEXT, sizeof(context), &context, nullptr), CL_SUCCESS);
+    size_t devices_size = 0;
+    ASSERT_EQ(clGetContextInfo(context, CL_CONTEXT_DEVICES, 0, nullptr, &devices_size), CL_SUCCESS);
+    ASSERT_GT(devices_size, 0u);
+    ASSERT_EQ(devices_size % sizeof(cl_device_id), 0u);
+    std::vector<cl_device_id> context_devices(devices_size / sizeof(cl_device_id));
+    ASSERT_EQ(clGetContextInfo(context, CL_CONTEXT_DEVICES, devices_size, context_devices.data(), nullptr), CL_SUCCESS);
+    const auto images = interop.get_ze_images(ocl_image);
+    ASSERT_EQ(images.size(), context_devices.size());
+
+    auto selected_index = context_devices.size();
+    for (size_t i = 0; i < context_devices.size(); ++i) {
+        if (interop.get_ze_device(context_devices[i]) == engine->get_device().handle()) {
+            selected_index = i;
+            break;
+        }
+    }
+    ASSERT_LT(selected_index, images.size());
+    EXPECT_EQ(interop.get_ze_image(ocl_image, engine->get_device().handle()), images[selected_index]);
+}
+
+TEST_F(ze_image_interop_tests, rejects_device_not_in_image_context) {
+    auto engine = std::dynamic_pointer_cast<ze::ze_engine>(ctx.ze_test_engine);
+    ASSERT_NE(engine, nullptr);
+    auto memory = ctx.ze_test_engine->allocate_memory(image_layout, allocation_type::ze_image);
+    auto image = std::dynamic_pointer_cast<ze::gpu_image2d>(memory);
+    ASSERT_NE(image, nullptr);
+    const auto ocl_image = static_cast<cl_mem>(image->get_internal_params(runtime_types::ocl).mem);
+    ASSERT_NE(ocl_image, nullptr);
+
+    auto& interop = ze::ze_ocl_interop::get_instance();
+    EXPECT_ANY_THROW(interop.get_ze_image(ocl_image, static_cast<ze_device_handle_t>(nullptr)));
 }
 
 TEST_F(ze_image_interop_tests, create_cl_image_preserves_handle_and_properties) {
