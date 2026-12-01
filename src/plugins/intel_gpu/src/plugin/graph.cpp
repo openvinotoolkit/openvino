@@ -27,6 +27,7 @@
 #include "intel_gpu/primitives/grouped_matmul.hpp"
 #include "intel_gpu/primitives/fully_connected.hpp"
 #include "intel_gpu/primitives/kv_cache.hpp"
+#include "alias_analysis.h"
 #include "dynamic_quantize_inst.h"
 #include "grouped_matmul_inst.h"
 #include "fully_connected_inst.h"
@@ -164,6 +165,14 @@ Graph::Graph(cldnn::BinaryInputBuffer &ib, const RemoteContextImpl::Ptr& context
     auto imported_prog = std::make_shared<cldnn::program>(get_engine(), m_config);
     // Not passing MODEL_PTR through m_config because values in m_config are immutable after config finalization.
     imported_prog->load(ib, config.get_model(), config.get_weightless_attr());
+    // The restrictions in a unified_pool blob are only complete together with the pool intervals of the storage graph rebuilt by load(): if the
+    // import-time rebuild is not unified_active (e.g. exec_axis invalid), fail so that the core drops the cache and recompiles.
+    if (m_compiled_unified_active) {
+        const auto* sg = imported_prog->get_storage_graph();
+        OPENVINO_ASSERT(sg != nullptr && sg->unified_active(),
+                        "[GPU] The model cache was compiled with memory_optimization_mode=unified_pool, but the storage graph rebuilt on import is not "
+                        "unified_active: its memory restrictions are not valid without the pool intervals.");
+    }
     build(imported_prog);
 }
 
