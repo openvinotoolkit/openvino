@@ -31,18 +31,13 @@ using ov::test::InputShape;
 using MoEScatterReduceTestParams = std::tuple<std::vector<InputShape>,  // hidden states, router ids and router weights
                                               size_t>;                  // number of experts
 
-ov::Output<ov::Node> gather0(const ov::Output<ov::Node>& data, const ov::Output<ov::Node>& indices) {
-    return std::make_shared<ov::op::v8::Gather>(data, indices, ov::op::v0::Constant::create(ov::element::i32, {}, {0}));
-}
-
 std::shared_ptr<ov::Node> argsort(const ov::Output<ov::Node>& data) {
     auto len = std::make_shared<ov::op::v0::Squeeze>(std::make_shared<ov::op::v3::ShapeOf>(data));
     return std::make_shared<ov::op::v11::TopK>(data, len, -1, ov::op::v11::TopK::Mode::MIN, ov::op::v11::TopK::SortType::SORT_VALUES, ov::element::i64);
 }
 
-// A grouped experts forward of a MoE block as exported from transformers (`grouped_mm_experts_forward`):
-// the (token, slot) rows are sorted by expert with an argsort, GroupedMatMul computes the rows of each expert,
-// the rows are gathered back with the argsort of the permutation, weighted by the router weights and summed over the slots.
+// hidden [T, H] -> Gather -> GroupedMatMul -> Gather(row_lut) -> Multiply(weights) -> Reshape [T, K, H] -> ReduceSum(axis 1)
+//                                            └─────────────────── moe_scatter_reduction ──────────────────────────┘
 class MoEScatterReduceTest : public testing::WithParamInterface<MoEScatterReduceTestParams>, virtual public ov::test::SubgraphBaseTest {
 public:
     static std::string getTestCaseName(const testing::TestParamInfo<MoEScatterReduceTestParams>& info) {
@@ -71,22 +66,24 @@ protected:
         auto topk_weights = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, inputDynamicShapes[2]);
         const auto hidden_size = static_cast<size_t>(inputDynamicShapes[0][1].get_length());
         const auto top_k = inputDynamicShapes[1][1].get_length();
+        const auto axis0 = ov::op::v0::Constant::create(ov::element::i32, {}, {0});
 
         // expert sort: permutation of the (token, slot) rows, token of each sorted row and rows of each expert
         auto flat_ids = std::make_shared<ov::op::v1::Reshape>(topk_ids, ov::op::v0::Constant::create(ov::element::i64, {1}, {-1}), false);
         auto perm = argsort(flat_ids)->output(1);
         auto ids_shape = std::make_shared<ov::op::v3::ShapeOf>(topk_ids);
-        auto range = std::make_shared<ov::op::v4::Range>(ov::op::v0::Constant::create(ov::element::i64, {}, {0}),
-                                                         gather0(ids_shape, ov::op::v0::Constant::create(ov::element::i64, {}, {0})),
-                                                         ov::op::v0::Constant::create(ov::element::i64, {}, {1}),
-                                                         ov::element::i64);
+        auto range =
+            std::make_shared<ov::op::v4::Range>(ov::op::v0::Constant::create(ov::element::i64, {}, {0}),
+                                                std::make_shared<ov::op::v8::Gather>(ids_shape, ov::op::v0::Constant::create(ov::element::i64, {}, {0}), axis0),
+                                                ov::op::v0::Constant::create(ov::element::i64, {}, {1}),
+                                                ov::element::i64);
         auto unsqueeze = std::make_shared<ov::op::v0::Unsqueeze>(range, ov::op::v0::Constant::create(ov::element::i64, {}, {1}));
         auto expand = std::make_shared<ov::op::v3::Broadcast>(unsqueeze, ids_shape);
         auto token_src = std::make_shared<ov::op::v1::Reshape>(expand, ov::op::v0::Constant::create(ov::element::i64, {1}, {-1}), false);
         auto ones =
             std::make_shared<ov::op::v3::Broadcast>(ov::op::v0::Constant::create(ov::element::i32, {}, {1}), std::make_shared<ov::op::v3::ShapeOf>(perm));
         auto counts = std::make_shared<ov::op::v12::ScatterElementsUpdate>(ov::op::v0::Constant::create(ov::element::i32, {num_experts}, {0}),
-                                                                           gather0(flat_ids, perm),
+                                                                           std::make_shared<ov::op::v8::Gather>(flat_ids, perm, axis0),
                                                                            ones,
                                                                            ov::op::v0::Constant::create(ov::element::i64, {}, {0}),
                                                                            ov::op::v12::ScatterElementsUpdate::Reduction::SUM);
@@ -95,10 +92,11 @@ protected:
         ov::test::utils::InputGenerateData weights_data(-1, 2, 128);
         auto weights = std::make_shared<ov::op::v0::Constant>(
             ov::test::utils::create_and_fill_tensor(ov::element::f16, ov::Shape{num_experts, hidden_size, hidden_size}, weights_data));
-        auto experts_out = std::make_shared<ov::op::v17::GroupedMatMul>(gather0(hidden, gather0(token_src, perm)), weights, offsets);
+        auto sorted_hidden = std::make_shared<ov::op::v8::Gather>(hidden, std::make_shared<ov::op::v8::Gather>(token_src, perm, axis0), axis0);
+        auto experts_out = std::make_shared<ov::op::v17::GroupedMatMul>(sorted_hidden, weights, offsets);
 
         // combine: back to the (token, slot) order, weighted by the router weights and summed over the slots
-        auto rows = gather0(experts_out, argsort(perm)->output(1));
+        auto rows = std::make_shared<ov::op::v8::Gather>(experts_out, argsort(perm)->output(1), axis0);
         auto flat_weights = std::make_shared<ov::op::v1::Reshape>(topk_weights, ov::op::v0::Constant::create(ov::element::i64, {1}, {-1}), false);
         auto col_weights = std::make_shared<ov::op::v0::Unsqueeze>(flat_weights, ov::op::v0::Constant::create(ov::element::i64, {}, {-1}));
         auto weighted = std::make_shared<ov::op::v1::Multiply>(rows, col_weights);
@@ -152,11 +150,15 @@ const std::vector<std::vector<InputShape>> input_shapes = {
     {{{-1, 128}, {{1, 128}, {30, 128}, {7, 128}}}, {{-1, 2}, {{1, 2}, {30, 2}, {7, 2}}}, {{-1, 2}, {{1, 2}, {30, 2}, {7, 2}}}},
     {{{-1, 64}, {{5, 64}, {1, 64}, {64, 64}}}, {{-1, 4}, {{5, 4}, {1, 4}, {64, 4}}}, {{-1, 4}, {{5, 4}, {1, 4}, {64, 4}}}},
     {{{-1, 66}, {{7, 66}, {30, 66}}}, {{-1, 4}, {{7, 4}, {30, 4}}}, {{-1, 4}, {{7, 4}, {30, 4}}}},
+    {{{-1, 32}, {{17, 32}, {1, 32}}}, {{-1, 8}, {{17, 8}, {1, 8}}}, {{-1, 8}, {{17, 8}, {1, 8}}}},
 };
+
+// Mixtral-8x7B, gpt-oss-20b / LFM2-8B-A1B, Qwen3.5-MoE tiny, Granite-4.0-h-tiny, Qwen3-30B-A3B, Qwen3.5/3.6-35B-A3B
+const std::vector<size_t> num_experts = {8, 32, 56, 64, 128, 256};
 
 INSTANTIATE_TEST_SUITE_P(smoke_MoEScatterReduce,
                          MoEScatterReduceTest,
-                         ::testing::Combine(::testing::ValuesIn(input_shapes), ::testing::Values(8)),
+                         ::testing::Combine(::testing::ValuesIn(input_shapes), ::testing::ValuesIn(num_experts)),
                          MoEScatterReduceTest::getTestCaseName);
 
 }  // namespace

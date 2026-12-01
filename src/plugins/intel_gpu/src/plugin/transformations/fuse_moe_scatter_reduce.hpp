@@ -52,8 +52,6 @@ namespace ov::intel_gpu {
  *                 └────────┬─────────┘
  *                          │
  *                       [T, H]
- *
- * For K = 1 the Multiply can broadcast one weight to all the rows, so then the weights must have the rows of row_lut.
  */
 class FuseMoEScatterReduce : public ov::pass::MatcherPass {
 public:
