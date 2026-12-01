@@ -397,11 +397,13 @@ void GraphOptimizer::FuseConvolutionMatMulDeconvAndBias(Graph& graph) {
 
         if (!deconv) {
 #if defined(OV_CPU_WITH_ACL)
-            // ACL matmul does not support bias; keep Add separate so MatMul uses ACL GEMM.
-            return (node->getType() == Type::Convolution && node->getParentEdges().size() == 2);
-#else
-            return (any_of(node->getType(), Type::Convolution, Type::MatMul) && node->getParentEdges().size() == 2);
+            if (node->getType() == Type::MatMul && node->getParentEdges().size() == 2 &&
+                !node->canBeExecutedInInt8() && node->getOutputShapeAtPort(0).getRank() <= 4) {
+                // Floating-point ACL matmul (rank <= 4) rejects bias; keep Add separate so MatMul uses ACL GEMM.
+                return false;
+            }
 #endif
+            return (any_of(node->getType(), Type::Convolution, Type::MatMul) && node->getParentEdges().size() == 2);
         }
         return deconv->canFuseBias();
     };
