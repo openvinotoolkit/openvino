@@ -29,8 +29,9 @@ ConvertGroupConvBackpropData1DTo2D::ConvertGroupConvBackpropData1DTo2D() {
 
     ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& m) {
         auto deconv = ov::as_type_ptr<ov::op::v1::GroupConvolutionBackpropData>(m.get_match_root());
-        if (!deconv || transformation_callback(deconv))
+        if (!deconv || transformation_callback(deconv)) {
             return false;
+        }
 
         const auto last_axis = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {-1});
         auto data = std::make_shared<ov::op::v0::Unsqueeze>(deconv->input_value(0), last_axis);
@@ -45,8 +46,9 @@ ConvertGroupConvBackpropData1DTo2D::ConvertGroupConvBackpropData1DTo2D() {
         dilations.push_back(1);
         pads_begin.push_back(0);
         pads_end.push_back(0);
-        if (!output_padding.empty())
+        if (!output_padding.empty()) {
             output_padding.push_back(0);
+        }
 
         ov::NodeVector new_ops{data, weights};
         std::shared_ptr<ov::op::v1::GroupConvolutionBackpropData> deconv_2d;
