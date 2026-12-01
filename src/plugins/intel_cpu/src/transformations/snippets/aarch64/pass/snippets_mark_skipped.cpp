@@ -132,7 +132,8 @@ bool isSuitableSubtractAsZeroPointsParent(const std::shared_ptr<const Node>& nod
         return false;
     }
 
-    if (node->get_input_element_type(0) != ov::element::u8) {
+    const auto& activation_type = node->get_input_element_type(0);
+    if (activation_type != ov::element::u8 && activation_type != ov::element::i8) {
         return false;
     }
 

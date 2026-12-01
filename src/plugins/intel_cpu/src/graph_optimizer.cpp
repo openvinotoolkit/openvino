@@ -977,9 +977,12 @@ void GraphOptimizer::FuseConvolutionAndZeroPointsARM(Graph& graph) {
             return false;
         }
 
+        // the zero point and the activations must have the same precision: u8 or i8
         const auto zpNode = dataParent->getParentEdgeAt(1)->getParent();
+        const auto zpPrecision = zpNode->getOriginalOutputPrecisionAtPort(0);
+        const auto activationPrecision = dataParent->getOriginalInputPrecisionAtPort(0);
         if (zpNode->getType() != Type::Input || !zpNode->isConstant() ||
-            zpNode->getOriginalOutputPrecisionAtPort(0) != ov::element::u8) {
+            none_of(zpPrecision, ov::element::u8, ov::element::i8) || activationPrecision != zpPrecision) {
             return false;
         }
 
@@ -987,45 +990,46 @@ void GraphOptimizer::FuseConvolutionAndZeroPointsARM(Graph& graph) {
         OPENVINO_ASSERT(zpInput, "Cannot cast zero point to Input node");
         const auto zpBlob = zpInput->getMemoryPtr();
         OPENVINO_ASSERT(zpBlob && zpBlob->getData(), "zero point blob not allocated");
-        const auto* zpData = static_cast<const uint8_t*>(zpBlob->getData());
 
         // per-tensor only
-        const auto zpShape = dataParent->getInputShapeAtPort(1);
-        const auto zpCount = zpShape.getElementsCount();
-        for (size_t i = 1; i < zpCount; i++) {
-            if (zpData[i] != zpData[0]) {
-                return false;
+        const auto zpCount = dataParent->getInputShapeAtPort(1).getElementsCount();
+        auto getUniformZeroPoint = [zpCount](const auto* zpData) -> std::optional<int32_t> {
+            if (zpCount == 0 || !std::all_of(zpData, zpData + zpCount, [zpData](const auto value) {
+                    return value == zpData[0];
+                })) {
+                return std::nullopt;
             }
+            return static_cast<int32_t>(zpData[0]);
+        };
+        const auto offset = zpPrecision == ov::element::u8 ? getUniformZeroPoint(zpBlob->getDataAs<const uint8_t>())
+                                                           : getUniformZeroPoint(zpBlob->getDataAs<const int8_t>());
+        if (!offset.has_value()) {
+            return false;
         }
 
         // compare precision of Fakequantize output and real activation output to prevent u8->i8 case
         // current ACL has no low-precision with f32 output (ACLConvolutionExecutor::supports has isQuantizedI8DstF32
-        // but no u8 equivalent)
+        // but no u8 equivalent). i8 activations need no guard: any tail is supported.
         // TODO: remove this guard when u8-src f32-output LP conv is supported (u8->f32)
-        NodePtr current = conv;
-        NodePtr fakeQuantizeNode = nullptr;
-        for (int hop = 0; hop < 3; hop++) {
-            if (current->getChildEdges().size() != 1) {
-                break;
+        if (zpPrecision == ov::element::u8) {
+            NodePtr current = conv;
+            NodePtr fakeQuantizeNode = nullptr;
+            for (int hop = 0; hop < 3; hop++) {
+                if (current->getChildEdges().size() != 1) {
+                    break;
+                }
+                current = current->getChildEdgeAt(0)->getChild();
+                if (current->getType() == Type::FakeQuantize) {
+                    fakeQuantizeNode = current;
+                    break;
+                }
             }
-            current = current->getChildEdgeAt(0)->getChild();
-            if (current->getType() == Type::FakeQuantize) {
-                fakeQuantizeNode = current;
-                break;
+            if (!fakeQuantizeNode || fakeQuantizeNode->getOriginalOutputPrecisionAtPort(0) != activationPrecision) {
+                return false;
             }
         }
-        if (!fakeQuantizeNode) {
-            return false;
-        }
 
-        const auto activationPrecision = dataParent->getOriginalInputPrecisionAtPort(0);
-        if (fakeQuantizeNode->getOriginalOutputPrecisionAtPort(0) != activationPrecision) {
-            return false;
-        }
-
-        const auto offset = static_cast<int32_t>(zpData[0]);
-
-        convNode->initializeInputZeroPointsACL(offset);
+        convNode->initializeInputZeroPointsACL(offset.value());
         return true;
     };
 

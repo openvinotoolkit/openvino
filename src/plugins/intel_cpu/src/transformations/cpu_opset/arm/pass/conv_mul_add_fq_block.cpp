@@ -45,11 +45,17 @@ ov::intel_cpu::ConvMulAddFQBlock::ConvMulAddFQBlock(const bool require_int_fq_ou
 
     auto i8_activation = any_input(type_matches(element::i8));
     auto i8_opt_convert = optional<ov::op::v0::Convert>({i8_activation});
-    auto i8_zero_point = any_input();
-    auto i8_opt_subtract = optional<ov::op::v1::Subtract>({i8_opt_convert, i8_zero_point});
+    auto uniform_i8_constant = [](const ov::Output<ov::Node>& out) {
+        return out.get_element_type() == element::i8 &&
+               is_uniform_zero_point(ov::as_type_ptr<ov::op::v0::Constant>(out.get_node_shared_ptr()));
+    };
+    auto i8_zero_point =
+        require_fusable_zero_point ? wrap_type<ov::op::v0::Constant>(uniform_i8_constant) : any_input();
+    auto i8_opt_subtract = require_fusable_zero_point
+                               ? optional<ov::op::v1::Subtract>({i8_opt_convert, i8_zero_point}, rank_equals(4))
+                               : optional<ov::op::v1::Subtract>({i8_opt_convert, i8_zero_point});
     auto i8_weights = any_input(type_matches(element::i8));
-    auto conv_i8 =
-        wrap_type<ov::op::v1::Convolution>({require_fusable_zero_point ? i8_opt_convert : i8_opt_subtract, i8_weights});
+    auto conv_i8 = wrap_type<ov::op::v1::Convolution>({i8_opt_subtract, i8_weights});
 
     auto conv = std::make_shared<ov::pass::pattern::op::Or>(ov::OutputVector{conv_u8, conv_i8});
 

@@ -19,7 +19,7 @@
  *       - u8 (with i8 or u8 weights)
  *       - optional Convert and Subtract (zero-point dequantization)
  *       - If require_fusable_zero_point is set, the Subtract must be fusable: its zero point must be
- *         a Constant with all-equal values and its output must be 4D (ACL limit)
+ *         a Constant of the activation type with all-equal values and its output must be 4D (ACL limit)
  */
 
 namespace ov::intel_cpu {
