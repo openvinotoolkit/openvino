@@ -192,7 +192,7 @@ FullyConnectedHorizontalFusion::FullyConnectedHorizontalFusion(bool fuse_mlp_swi
         // Concatenates and folds the given constant-like nodes into a Constant right away, instead of relying on ConstantFolding pass:
         // unfolded Concat on weights (e.g. in case of unsupported precision) may then fail the pipeline if the GPU also doesn't support this.
         // So if the concatenation at ov::Model is not possible, the transformation just returns false
-        auto concat_and_fold = [evict_folded_weights](const ov::OutputVector& outputs, int64_t axis, std::string_view name_suffix) -> std::shared_ptr<ov::Node> {
+        auto concat_and_fold = [](const ov::OutputVector& outputs, int64_t axis, std::string_view name_suffix) -> std::shared_ptr<ov::Node> {
             const auto& reference_shape = outputs.front().get_partial_shape();
             if (!reference_shape.is_static() || axis < 0 || axis >= reference_shape.rank().get_length()) {
                 return nullptr;
@@ -210,9 +210,6 @@ FullyConnectedHorizontalFusion::FullyConnectedHorizontalFusion(bool fuse_mlp_swi
             }
             auto concat = std::make_shared<ov::op::v0::Concat>(outputs, axis);
             auto folded = ov::util::get_constant_from_source(concat);
-            if (evict_folded_weights) {
-                evict_fold_inputs(concat);
-            }
             if (!folded) {
                 GPU_DEBUG_TRACE_DETAIL << "FullyConnectedHorizontalFusion: failed to constant-fold the concat of " << name_suffix << std::endl;
                 return nullptr;
@@ -235,6 +232,7 @@ FullyConnectedHorizontalFusion::FullyConnectedHorizontalFusion(bool fuse_mlp_swi
         }
 
         std::shared_ptr<ov::Node> fused_zps;
+        bool zps_folded = false;
         if (!zp_nodes.empty()) {
             bool single_zp_value = (ov::shape_size(zp_nodes[0].get_shape()) == 1);
             int32_t scalar_zp_val = 0;
@@ -272,6 +270,7 @@ FullyConnectedHorizontalFusion::FullyConnectedHorizontalFusion(bool fuse_mlp_swi
                 if (!fused_zps) {
                     return false;
                 }
+                zps_folded = true;
             }
         }
 
@@ -315,13 +314,32 @@ FullyConnectedHorizontalFusion::FullyConnectedHorizontalFusion(bool fuse_mlp_swi
         }
 
         std::shared_ptr<ov::Node> fused_bias;
-        if (bias_nodes.size() == fc_nodes.size()) {
+        const bool bias_folded = bias_nodes.size() == fc_nodes.size();
+        if (bias_folded) {
             fused_bias = concat_and_fold(bias_nodes, bias_rank - 1, "_fused_bias");
             if (!fused_bias) {
                 return false;
             }
         } else {
             fused_bias = std::make_shared<op::Placeholder>();
+        }
+
+        // The fusion can no longer be declined, so the folded sources are not read again. Evicting them earlier would make
+        // a declined group re-read them from disk when the callback runs again for its sibling FCs.
+        if (evict_folded_weights) {
+            const auto evict_all = [](const ov::OutputVector& outputs) {
+                for (const auto& output : outputs) {
+                    evict_fold_inputs(output);
+                }
+            };
+            evict_all(weight_nodes);
+            evict_all(scale_nodes);
+            if (zps_folded) {
+                evict_all(zp_nodes);
+            }
+            if (bias_folded) {
+                evict_all(bias_nodes);
+            }
         }
 
         if (bias_from_add_users) {
