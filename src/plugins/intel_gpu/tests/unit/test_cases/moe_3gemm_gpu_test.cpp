@@ -656,7 +656,7 @@ struct Moe3GemmTestParams {
     size_t group_size;
     bool is_signed = false;
     size_t lru_expert_num = 0;        // > 0: expert weights are offloaded to disk (OFFLOAD_RATIO path)
-    bool micro_gemm_prefill = false;  // true: prefill uses the micro-GEMM path (grouped GEMM off)
+    bool per_expert_prefill = false;  // true: disable grouped GEMM for prefill
     size_t routed_experts = 0;        // > 0: tokens are routed only to the first routed_experts experts
     size_t executions = 1;            // > 1: execute() again on new inputs of the same shape
     bool enable_les = false;
@@ -1029,8 +1029,7 @@ TEST_P(moe_3gemm_compressed_gpu_random, moe_accuracy_test_random) {
 
     auto net_config = get_test_default_config(engine);
     net_config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
-    if (param.micro_gemm_prefill) {
-        net_config.set_property(ov::intel_gpu::moe_use_micro_gemm_prefill(true));
+    if (param.per_expert_prefill) {
         net_config.set_property(ov::intel_gpu::moe_use_grouped_gemm_prefill(false));
     }
     if (param.enable_les) {
