@@ -1480,16 +1480,17 @@ std::vector<std::vector<int>> generate_stream_info(const int streams,
         config.threadsPerStream = MULTI_APP_THREAD_SYNC_THREADS_PER_STREAM;
     }
 
-    config.streamExecutorConfig = IStreamsExecutor::Config{"CPUStreamsExecutor",
-                                                           config.streams,
-                                                           config.threadsPerStream,
-                                                           ov::hint::SchedulingCoreType::ANY_CORE,
-                                                           config.enableCpuReservation,
-                                                           config.enableCpuPinning,
-                                                           true,
-                                                           std::move(streams_info_table),
-                                                           {},
-                                                           false};
+    config.streamExecutorConfig =
+        IStreamsExecutor::Config{run_sync_in_caller_thread ? CALLER_THREAD_STREAMS_EXECUTOR_NAME : "CPUStreamsExecutor",
+                                 config.streams,
+                                 config.threadsPerStream,
+                                 ov::hint::SchedulingCoreType::ANY_CORE,
+                                 config.enableCpuReservation,
+                                 config.enableCpuPinning,
+                                 true,
+                                 std::move(streams_info_table),
+                                 {},
+                                 false};
     return proc_type_table;
 }
 

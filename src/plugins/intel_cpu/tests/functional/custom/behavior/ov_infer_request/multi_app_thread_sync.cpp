@@ -14,6 +14,10 @@
 #include <thread>
 #include <vector>
 
+#if defined(__linux__)
+#    include <sched.h>
+#endif
+
 #include "common_test_utils/test_assertions.hpp"
 #include "common_test_utils/test_constants.hpp"
 #include "openvino/core/parallel.hpp"
@@ -44,6 +48,8 @@ struct ControllableOpState {
     // parallel_get_max_threads() as observed from inside evaluate(), i.e. the intra-op thread budget
     // node execution actually ran with (OpenMP ICV or TBB arena concurrency, depending on the backend).
     std::atomic<int> max_threads_during_evaluate{-1};
+    // Number of CPUs in the executing thread's affinity mask inside evaluate() (Linux only, -1 elsewhere).
+    std::atomic<int> affinity_cpus_during_evaluate{-1};
 
     // Blocks the calling (test) thread until some evaluate() call has started.
     void wait_until_entered() {
@@ -69,6 +75,17 @@ struct ControllableOpState {
         released = false;
     }
 };
+
+inline int CurrentThreadAffinityCpuCount() {
+#if defined(__linux__)
+    cpu_set_t mask;
+    CPU_ZERO(&mask);
+    if (sched_getaffinity(0, sizeof(mask), &mask) == 0) {
+        return CPU_COUNT(&mask);
+    }
+#endif
+    return -1;
+}
 
 // Minimal custom op: copies its single input to its single output, optionally blocking until
 // released and/or throwing, and records which thread actually executed it.
@@ -103,6 +120,7 @@ public:
     bool evaluate(ov::TensorVector& outputs, const ov::TensorVector& inputs) const override {
         m_state->executing_thread_id = std::this_thread::get_id();
         m_state->max_threads_during_evaluate = parallel_get_max_threads();
+        m_state->affinity_cpus_during_evaluate = CurrentThreadAffinityCpuCount();
         {
             std::lock_guard<std::mutex> lock(m_state->mutex);
             m_state->entered = true;
@@ -511,4 +529,111 @@ TEST(AsyncInferRequestStreamCollisionTest, smoke_StaysCorrectWhenAppThreadsExcee
         EXPECT_TRUE(succeeded[i]) << "application thread " << i << " did not complete successfully";
         EXPECT_FLOAT_EQ(observed[i], static_cast<float>(i + 1)) << "application thread " << i;
     }
+}
+
+// ExecutorManager caches idle CPUStreamsExecutors by config. A pinned executor left behind by a destroyed
+// model with the same streams/threads must not be handed to a caller-thread model, otherwise inference
+// on the application thread would silently pin it.
+TEST(AsyncInferRequestExecutorReuseTest, smoke_CallerThreadModelDoesNotReusePinnedExecutor) {
+#if !defined(__linux__)
+    GTEST_SKIP() << "thread affinity is only observable on Linux";
+#endif
+    ov::Core core;
+    {
+        auto state = std::make_shared<ControllableOpState>();
+        auto param = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1});
+        auto op = std::make_shared<ControllableOp>(ov::OutputVector{param}, state);
+        auto model = std::make_shared<ov::Model>(ov::ResultVector{std::make_shared<ov::op::v0::Result>(op)},
+                                                 ov::ParameterVector{param},
+                                                 "PinnedModel");
+        auto pinned =
+            core.compile_model(model,
+                               ov::test::utils::DEVICE_CPU,
+                               {ov::num_streams(4), ov::inference_num_threads(4), ov::hint::enable_cpu_pinning(true)});
+        if (!pinned.get_property(ov::hint::enable_cpu_pinning)) {
+            GTEST_SKIP() << "CPU pinning is not supported on this platform/topology";
+        }
+        auto request = pinned.create_infer_request();
+        SetInput(request, pinned.input(), 1.0F);
+        request.infer();
+    }  // pinned model destroyed: its executor stays cached as idle
+
+    const int caller_cpus = CurrentThreadAffinityCpuCount();
+    if (caller_cpus < 4) {
+        GTEST_SKIP() << "caller thread must be allowed on at least 4 CPUs to observe pinning";
+    }
+
+    auto state = std::make_shared<ControllableOpState>();
+    auto param = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1});
+    auto op = std::make_shared<ControllableOp>(ov::OutputVector{param}, state);
+    auto model = std::make_shared<ov::Model>(ov::ResultVector{std::make_shared<ov::op::v0::Result>(op)},
+                                             ov::ParameterVector{param},
+                                             "CallerThreadModel");
+    auto compiled = core.compile_model(model,
+                                       ov::test::utils::DEVICE_CPU,
+                                       {ov::num_streams(4), ov::intel_cpu::multi_app_thread_sync_execution(true)});
+    ASSERT_TRUE(compiled.get_property(ov::intel_cpu::multi_app_thread_sync_execution.name()).as<bool>());
+
+    auto request = compiled.create_infer_request();
+    SetInput(request, compiled.input(), 3.0F);
+    ASSERT_NO_THROW(request.infer());
+    ASSERT_EQ(state->executing_thread_id.load(), std::this_thread::get_id());
+    // A pinned stream with 1 thread per stream binds the thread to exactly one CPU. The unpinned arena may
+    // still narrow the mask to one hardware thread per core (tbbbind max_threads_per_core), so only a
+    // single-CPU mask indicates pinning.
+    EXPECT_GT(state->affinity_cpus_during_evaluate.load(), 1)
+        << "caller thread was pinned during inference by a reused pinned executor";
+    EXPECT_EQ(CurrentThreadAffinityCpuCount(), caller_cpus) << "caller thread affinity was changed after inference";
+    ASSERT_FLOAT_EQ(GetOutput(request, compiled.output()), 3.0F);
+}
+
+// Reverse order: an idle unpinned caller-thread executor must not be handed to a later pinned model,
+// otherwise that model would silently run unpinned.
+TEST(AsyncInferRequestExecutorReuseTest, smoke_PinnedModelDoesNotReuseCallerThreadExecutor) {
+#if !defined(__linux__)
+    GTEST_SKIP() << "thread affinity is only observable on Linux";
+#endif
+    ov::Core core;
+    {
+        auto first_state = std::make_shared<ControllableOpState>();
+        auto first_param = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1});
+        auto first_op = std::make_shared<ControllableOp>(ov::OutputVector{first_param}, first_state);
+        auto first_model = std::make_shared<ov::Model>(ov::ResultVector{std::make_shared<ov::op::v0::Result>(first_op)},
+                                                       ov::ParameterVector{first_param},
+                                                       "CallerThreadModel");
+        // Same ov::Core for both models: destroying a Core destroys the plugin, which clears cached executors.
+        auto caller_thread =
+            core.compile_model(first_model,
+                               ov::test::utils::DEVICE_CPU,
+                               {ov::num_streams(4), ov::intel_cpu::multi_app_thread_sync_execution(true)});
+        ASSERT_TRUE(caller_thread.get_property(ov::intel_cpu::multi_app_thread_sync_execution.name()).as<bool>());
+        auto first_request = caller_thread.create_infer_request();
+        SetInput(first_request, caller_thread.input(), 1.0F);
+        first_request.infer();
+    }  // caller-thread model destroyed: its executor stays cached as idle
+
+    auto state = std::make_shared<ControllableOpState>();
+    auto param = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1});
+    auto op = std::make_shared<ControllableOp>(ov::OutputVector{param}, state);
+    auto model = std::make_shared<ov::Model>(ov::ResultVector{std::make_shared<ov::op::v0::Result>(op)},
+                                             ov::ParameterVector{param},
+                                             "PinnedModel");
+    auto pinned =
+        core.compile_model(model,
+                           ov::test::utils::DEVICE_CPU,
+                           {ov::num_streams(4), ov::inference_num_threads(4), ov::hint::enable_cpu_pinning(true)});
+    if (!pinned.get_property(ov::hint::enable_cpu_pinning)) {
+        GTEST_SKIP() << "CPU pinning is not supported on this platform/topology";
+    }
+    if (CurrentThreadAffinityCpuCount() < 4) {
+        GTEST_SKIP() << "process must be allowed on at least 4 CPUs to observe pinning";
+    }
+
+    auto request = pinned.create_infer_request();
+    SetInput(request, pinned.input(), 2.0F);
+    ASSERT_NO_THROW(request.infer());
+    ASSERT_NE(state->executing_thread_id.load(), std::this_thread::get_id());
+    EXPECT_EQ(state->affinity_cpus_during_evaluate.load(), 1)
+        << "pinned model ran on an unpinned executor reused from a caller-thread model";
+    ASSERT_FLOAT_EQ(GetOutput(request, pinned.output()), 2.0F);
 }

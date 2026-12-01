@@ -24,6 +24,10 @@ namespace ov::intel_cpu {
 // Forced per-stream thread budget under CPU_MULTI_APP_THREAD_SYNC_EXECUTION.
 constexpr int MULTI_APP_THREAD_SYNC_THREADS_PER_STREAM = 1;
 
+// Executor name for caller-thread-sync models. ExecutorManager reuses idle executors by name, streams and
+// threads but not by pinning, so a separate name keeps them from sharing a pinned "CPUStreamsExecutor".
+constexpr const char* CALLER_THREAD_STREAMS_EXECUTOR_NAME = "CPUCallerThreadStreamsExecutor";
+
 /**
  * @brief      Generate streams information table according to processors type table.
  * @param[in]  input_streams is the targeted number of streams set by user via ov::num_streams or the default value.
