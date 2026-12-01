@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 507,
+  "total": 508,
   "entries": [
     {
       "investigation_id": "2026-06-11-19-02-43-000-27365701077",
@@ -5500,6 +5500,15 @@
       "category": "Flaky Test",
       "signature_hash": "43e136cf67333978",
       "pr_number": "40540"
+    },
+    {
+      "investigation_id": "2026-12-01-15-08-40-680-46657096233",
+      "run_id": "46657096233",
+      "timestamp": "2026-12-01T15:08:40Z",
+      "title": "AutoDynamicDeviceSelectionTest.streams_are_not_forced_without_the_per_inference_selection fails intermittently",
+      "category": "Flaky Test",
+      "signature_hash": "f610e1de3d61b811",
+      "pr_number": "40480"
     }
   ]
 }

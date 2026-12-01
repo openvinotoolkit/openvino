@@ -1,0 +1,37 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-01-15-08-40-680-46657096233",
+  "timestamp": "2026-12-01T15:08:40Z",
+  "run_id": "46657096233",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/46657096233",
+  "workflow_name": "Linux (Ubuntu 24.04, Python 3.12)",
+  "pr_number": "40480",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40480",
+  "author": "nshchego",
+  "category": "Flaky Test",
+  "title": "AutoDynamicDeviceSelectionTest.streams_are_not_forced_without_the_per_inference_selection fails intermittently",
+  "signature": "auto_dynamic_device_selection_test streams_are_not_forced_without_the_per_inference_selection expected equality recorder streams device got not recorded expected default sentinel|Flaky Test",
+  "signature_hash": "f610e1de3d61b811",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "C++ unit tests / C++ unit tests",
+      "conclusion": "failure",
+      "symptom": "AUTO plugin unit tests: AutoDynamicDeviceSelectionTest.streams_are_not_forced_without_the_per_inference_selection failed a single EXPECT_EQ assertion"
+    }
+  ],
+  "key_errors": [
+    "src/plugins/auto/tests/unit/dynamic_device_selection_test.cpp:1163: Failure\nExpected equality of these values:\n  recorder.streams(\"GPU.0\")\n    Which is: -200\n  -100",
+    "[  FAILED  ] AutoDynamicDeviceSelectionTest.streams_are_not_forced_without_the_per_inference_selection"
+  ],
+  "root_cause": "This is a second, independent recurrence of a previously recorded flaky test (first seen 2026-11-11 on an unrelated PR #39573 touching only cmake/dependencies.cmake; this run's PR #40480 only touches GPU OpenCL kernels and GPU unit tests, confirming the failure is unrelated to either PR's content). StreamsRecorder.streams(\"GPU.0\") returns -200 (the not-recorded sentinel) instead of -100 (the no-streams-passed sentinel), meaning the ON_CALL compile_model(GPU.0) mock lambda registered by StreamsRecorder::attach never executed before EXPECT_EQ read m_streams. The AUTO plugin dispatches device compilation asynchronously via std::promise/std::future background tasks (src/plugins/auto/src/auto_schedule.cpp), so there is a race between OV_ASSERT_NO_THROW(plugin->compile_model(...)) returning and the mocked compile_model(GPU.0) callback actually firing on the background thread. The test asserts on recorder.streams(\"GPU.0\") immediately after compile_model() returns without waiting for AUTO's internal compile-completion future, so under adverse CI scheduling the callback has not yet run.",
+  "reproduction_steps": "Run the AUTO plugin unit tests repeatedly, ideally under CPU load, to reproduce timing sensitivity: `cmake --build build --target ov_auto_unit_tests -j$(nproc) && for i in $(seq 1 100); do ./bin/intel64/Release/ov_auto_unit_tests --gtest_filter='AutoDynamicDeviceSelectionTest.streams_are_not_forced_without_the_per_inference_selection' --gtest_repeat=1 || break; done`. Running with `--gtest_repeat=200 --gtest_shuffle` concurrently with `stress-ng --cpu $(nproc)` increases reproduction odds.",
+  "recommended_actions": [
+    "Re-run the failed C++ unit tests job for PR #40480 / the merge-queue run to confirm this clears on retry (it is unrelated to the GPU kernel changes in the PR).",
+    "Fix the race in src/plugins/auto/tests/unit/dynamic_device_selection_test.cpp around line 1158-1163: have the test wait on AUTO's compile-completion future/promise (or an explicit synchronization barrier in the AutoTest fixture) before reading recorder.streams(\"GPU.0\"), instead of asserting immediately after compile_model() returns.",
+    "Since this is now the second occurrence across two unrelated PRs within ~3 weeks, prioritize fixing the test over continuing to rely on reruns; file/escalate a ticket against src/plugins/auto owners.",
+    "Consider adding a short bounded wait/poll loop in StreamsRecorder::streams() or the test body with a timeout, to avoid flakiness while still catching genuine regressions."
+  ],
+  "prevention_strategies": "When writing unit tests for AUTO plugin's dynamic/async device selection, never assert on mock-recorded state immediately after a plugin call returns, since AUTO schedules compile_model on background threads tracked by std::future/std::promise. Add explicit synchronization (future.wait(), or an AutoTest helper barrier) before reading mock-recorded values to eliminate the race window. Treat any new flaky-test pattern that is reported twice across unrelated PRs as high priority to fix rather than keep rerunning.",
+  "historical_context": "Exact same failure signature (f610e1de3d61b811) was first recorded on 2026-11-11 (investigation 2026-11-11-18-56-14-980-43068573073, PR #39573, run https://github.com/openvinotoolkit/openvino/actions/runs/43068573073). That investigation already identified the same root cause (race between AUTO's async compile_model mock callback and the test's immediate assertion) and recommended the same fix (synchronize on AUTO's compile-completion future before asserting). This is the second confirmed occurrence, now across two unrelated PRs, strengthening confidence that the test itself is flaky rather than the failure being triggered by either PR's changes."
+}
