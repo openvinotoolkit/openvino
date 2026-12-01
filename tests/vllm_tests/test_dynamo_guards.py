@@ -34,6 +34,7 @@ def _entry(name):
     return SimpleNamespace(name=name)
 
 
+@pytest.mark.precommit
 @pytest.mark.parametrize("name, kept", [
     ("self._modules['model']._modules['layers']", False),
     ("dict(type(self).__dict__)", False),
@@ -69,17 +70,20 @@ def _change_input_rank(model):
     model.forward(torch.randn(2, 4, 8))
 
 
+@pytest.mark.precommit
 @pytest.mark.parametrize("full_guards, expected", [("0", 1), ("1", 2)])
 def test_model_attribute_change(monkeypatch, full_guards, expected):
     monkeypatch.setenv("OV_DYNAMO_FULL_GUARDS", full_guards)
     assert _frames_compiled(_Model(), _change_attribute) == expected
 
 
+@pytest.mark.precommit
 def test_input_rank_change_recompiles(monkeypatch):
     monkeypatch.setenv("OV_DYNAMO_FULL_GUARDS", "0")
     assert _frames_compiled(_Model(), _change_input_rank) == 2
 
 
+@pytest.mark.precommit
 def test_compile_options_left_unchanged(monkeypatch):
     monkeypatch.setenv("OV_DYNAMO_FULL_GUARDS", "0")
     options = {"device": "CPU"}
