@@ -2197,12 +2197,18 @@ struct Moe3GemmU3TestParams {
     size_t dq_threshold = 0;  // GPU_MOE_DYNAMIC_QUANTIZATION_THRESHOLD, 0: quantize at every token count
     bool gpu_mask_gen_prefill = false;
     data_types zp_type = data_types::u8;
-    bool zp_scalar = false;  // one zero point for all the experts, channels and groups
+    bool zp_scalar = false;                 // one zero point for all the experts, channels and groups
+    bool misaligned_hidden_states = false;  // hidden states in a USM view 2 bytes into its allocation
 
     Moe3GemmU3TestParams with_zp(data_types type, bool scalar) const {
         auto p = *this;
         p.zp_type = type;
         p.zp_scalar = scalar;
+        return p;
+    }
+    Moe3GemmU3TestParams with_misaligned_hidden_states() const {
+        auto p = *this;
+        p.misaligned_hidden_states = true;
         return p;
     }
 };
@@ -2315,7 +2321,20 @@ TEST_P(moe_3gemm_compressed_gpu_u3, moe_accuracy_test_u3) {
         moe_inputs.push_back(input_info("s_gate_scalar"));
     }
 
-    auto hidden_states_mem = engine.allocate_memory(layout{ov::PartialShape{1, static_cast<int64_t>(config.seq_len), hidden}, data_types::f16, format::bfyx});
+    const layout hidden_states_layout{ov::PartialShape{1, static_cast<int64_t>(config.seq_len), hidden}, data_types::f16, format::bfyx};
+    memory::ptr hidden_states_mem;
+    memory::ptr hidden_states_parent;  // keeps the misaligned view's allocation alive
+    if (param.misaligned_hidden_states) {
+        if (!engine.supports_allocation(allocation_type::usm_device)) {
+            GTEST_SKIP() << "No USM support";
+        }
+        const size_t offset = sizeof(ov::float16);
+        hidden_states_parent = engine.allocate_memory({ov::PartialShape{static_cast<int64_t>(hidden_states.size() + 1)}, data_types::f16, format::bfyx});
+        hidden_states_mem = engine.create_subbuffer(*hidden_states_parent, hidden_states_layout, offset);
+        ASSERT_NE(reinterpret_cast<uintptr_t>(hidden_states_mem->buffer_ptr()) % 16, 0u);
+    } else {
+        hidden_states_mem = engine.allocate_memory(hidden_states_layout);
+    }
     set_values(hidden_states_mem, hidden_states);
     auto routing_weights_mem = engine.allocate_memory(
         layout{ov::PartialShape{1, static_cast<int64_t>(config.seq_len), static_cast<int64_t>(config.num_experts)}, data_types::f16, format::bfyx});
@@ -2431,6 +2450,10 @@ INSTANTIATE_TEST_SUITE_P(smoke,
                              Moe3GemmU3TestParams{200, 512, 1024, 4, 2, 128}.with_zp(data_types::i8, false),
                              Moe3GemmU3TestParams{40, 512, 512, 4, 2, 64}.with_zp(data_types::i8, false),
                              Moe3GemmU3TestParams{40, 512, 512, 4, 2, 128}.with_zp(data_types::i8, true),
+                             // hidden states not aligned to the vector size: the f16 gather (dynamic quantization off)
+                             // and the quantization read them with element alignment
+                             Moe3GemmU3TestParams{40, 512, 512, 4, 2, 128, 32, true, false, false, 0}.with_misaligned_hidden_states(),
+                             Moe3GemmU3TestParams{40, 512, 512, 4, 2, 128}.with_misaligned_hidden_states(),
                              // no zero point (OneDNN prefill)
                              Moe3GemmU3TestParams{1, 512, 512, 8, 2, 128, 32, false},
                              Moe3GemmU3TestParams{8, 512, 512, 8, 2, 64, 32, false},

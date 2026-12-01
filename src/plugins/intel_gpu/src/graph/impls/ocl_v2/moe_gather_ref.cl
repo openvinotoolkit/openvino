@@ -7,9 +7,10 @@
 #define VLOAD CAT(vload, VEC_BLK_SIZE)
 #define VSTORE CAT(vstore, VEC_BLK_SIZE)
 
-// vload/vstore only assume the alignment of one element. When rows are a multiple of VEC_BLK_SIZE elements, every
-// block starts at a multiple of its own size, and a vector pointer lets the compiler use full-width block accesses.
-#if HIDDEN_SIZE % VEC_BLK_SIZE == 0
+// vload/vstore only assume the alignment of one element. With ALIGNED_BUFFERS (input and output start at a multiple of
+// the vector size) and rows of a multiple of VEC_BLK_SIZE elements, every block is aligned to its own size, and a vector
+// pointer lets the compiler use full-width block accesses.
+#if ALIGNED_BUFFERS && HIDDEN_SIZE % VEC_BLK_SIZE == 0
 #    define VEC_TYPE CAT(INPUT0_TYPE, VEC_BLK_SIZE)
 #    define COPY_BLOCK(src, dst) (*(__global VEC_TYPE*)(dst) = *(const __global VEC_TYPE*)(src))
 #else

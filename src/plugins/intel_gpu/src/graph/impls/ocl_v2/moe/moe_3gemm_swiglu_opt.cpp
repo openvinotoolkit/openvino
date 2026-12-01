@@ -234,18 +234,21 @@ enum class MoeGatherRows : uint8_t { hidden_states, dq_hidden_states, dq_hidden_
 
 class MoE3GemmSwigluPrefillGather : public KernelGenerator {
 public:
-    explicit MoE3GemmSwigluPrefillGather(MoeGatherRows rows = MoeGatherRows::hidden_states)
-        : KernelGenerator("moe_gather_ref", get_kernel_suffix(rows)),
-          m_rows(rows) {}
+    // aligned_input: the f16 hidden states start at a multiple of the vector size (see is_vector_aligned()). The
+    // quantized rows and scales are always aligned: they move between internal buffers.
+    explicit MoE3GemmSwigluPrefillGather(MoeGatherRows rows = MoeGatherRows::hidden_states, bool aligned_input = false)
+        : KernelGenerator("moe_gather_ref", get_kernel_suffix(rows, aligned_input)),
+          m_rows(rows),
+          m_aligned_buffers(aligned_input || rows != MoeGatherRows::hidden_states) {}
 
-    static const char* get_kernel_suffix(MoeGatherRows rows) {
+    static const char* get_kernel_suffix(MoeGatherRows rows, bool aligned_input) {
         switch (rows) {
         case MoeGatherRows::dq_hidden_states:
             return "prefill_gather_i8";
         case MoeGatherRows::dq_hidden_states_scales:
             return "prefill_gather_scales";
         case MoeGatherRows::hidden_states:
-            return "prefill_gather";
+            return aligned_input ? "prefill_gather_aligned" : "prefill_gather";
         }
         OPENVINO_THROW("Unexpected MoeGatherRows value: ", static_cast<int>(rows));
     }
@@ -263,8 +266,20 @@ public:
         return hidden_size;
     }
 
+    // Whether mem starts at a multiple of the gather's vector size (16 bytes). A USM pointer may be a view at any
+    // offset; an OpenCL sub-buffer must start at CL_DEVICE_MEM_BASE_ADDR_ALIGN, at least 16 bytes.
+    static bool is_vector_aligned(const memory& mem) {
+        constexpr uintptr_t alignment = 16;
+        const auto type = mem.get_allocation_type();
+        if (type == allocation_type::cl_mem) {
+            return true;
+        }
+        return memory_capabilities::is_usm_type(type) && reinterpret_cast<uintptr_t>(mem.buffer_ptr()) % alignment == 0;
+    }
+
 protected:
     MoeGatherRows m_rows;
+    bool m_aligned_buffers;
 
     [[nodiscard]] JitConstants get_jit_constants(const RuntimeParams& params) const override {
         auto jit = KernelGenerator::get_jit_constants(params);
@@ -283,6 +298,7 @@ protected:
         jit.make("VEC_BLK_SIZE", block_size);
         jit.make("BATCHES_PER_THREAD", batches_per_thread);
         jit.make("UNALIGNED_ELEMENTS", unaligned_elements);
+        jit.make("ALIGNED_BUFFERS", m_aligned_buffers ? 1 : 0);
 
         const char* type_name = data_type == ov::element::i8 ? "char" : "half";
         jit.make("INPUT0_TYPE", type_name);
@@ -676,6 +692,7 @@ public:
 
     // Grouped GEMM path
     Stage::Ptr grouped_gemm_prefill_gather = make_stage<MoE3GemmSwigluPrefillGather>();
+    Stage::Ptr grouped_gemm_prefill_gather_aligned = make_stage<MoE3GemmSwigluPrefillGather>(MoeGatherRows::hidden_states, /*aligned_input=*/true);
     Stage::Ptr grouped_gemm_prefill_swiglu = make_stage<MoE3GemmSwigluPrefillSwiglu>();
     Stage::Ptr prefill_scatter_reduce_row_lut = make_stage<MoE3GemmSwigluPrefillScatterReduceRowLut>();
     // Single-token decode of weights without a batched GEMV kernel (u3 outside MoE3GemmInt3Gemv::is_supported) goes through grouped GEMM.
@@ -1321,6 +1338,7 @@ public:
         }
         if (is_grouped_gemm(prefill_impl) || is_grouped_gemm(decode_impl)) {
             add_stage(grouped_gemm_prefill_gather, params);
+            add_stage(grouped_gemm_prefill_gather_aligned, params);
             add_stage(grouped_gemm_prefill_swiglu, params);
             add_stage(prefill_scatter_reduce_row_lut, params);
             if (uses_dyn_quan()) {
@@ -2799,7 +2817,8 @@ public:
         auto hidden_states = instance.input_memory_ptr(static_cast<size_t>(MOE3GemmInputIndex::HIDDEN_STATES));
         auto gemm_input = intermediates_memories[MOE_INTERNAL_BUFFER_GATE_UP_INPUT];
         if (!quantize) {
-            return exec_gather_rows(ret_event, instance, *grouped_gemm_prefill_gather, MoeGatherRows::hidden_states, hidden_states, gemm_input, total_rows);
+            auto& gather = MoE3GemmSwigluPrefillGather::is_vector_aligned(*hidden_states) ? *grouped_gemm_prefill_gather_aligned : *grouped_gemm_prefill_gather;
+            return exec_gather_rows(ret_event, instance, gather, MoeGatherRows::hidden_states, hidden_states, gemm_input, total_rows);
         }
         const auto token_num = get_seq_len(instance.get_impl_params()->input_layouts[static_cast<size_t>(MOE3GemmInputIndex::HIDDEN_STATES)]);
         auto dq_hidden_states = intermediates_memories[MOE_INTERNAL_BUFFER_DQ_HIDDEN_STATES];
