@@ -86,12 +86,19 @@ ov::intel_cpu::FallbackUnsupportedLPConv::FallbackUnsupportedLPConv(ov::element:
                 OPENVINO_ASSERT(!zp.empty(), "zero point constant is unexpectedly empty in convolution fallback");
                 const auto activation_out = conv_mul_add_fq->get_anchor("activation", pattern_map);
                 const bool uniform = is_uniform_zero_point(zp_constant);
-                // keep int8 (defer to FuseConvolutionAndZeroPoints) only in the case it fuses: uniform u8 zero point,
-                // u8 activation, u8 tail and 4D conv (ACL limit). Others fall back to floating point.
+                const bool is_4d = conv->get_input_partial_shape(0).rank() == 4;
+                const auto fq_type = fake_quantize->get_output_element_type(0);
+                // keep int8 (defer to FuseConvolutionAndZeroPoints) only in the cases it fuses: a uniform zero point
+                // of the activation type, the same tail type and a 4D conv (ACL limit). Others fall back to floating point.
+                // u8: no activation before the tail
                 // TODO: relax the tail check when u8-src f32-output LP conv is supported (see graph_optimizer.cpp)
                 if (u8_subtract_out && zp_constant->get_element_type() == element::u8 && !activation_out && uniform &&
-                    fake_quantize->get_output_element_type(0) == element::u8 &&
-                    conv->get_input_partial_shape(0).rank() == 4) {
+                    fq_type == element::u8 && is_4d) {
+                    return false;
+                }
+                // i8: an activation before the tail is allowed, the i8-src f32-output LP conv is supported
+                if (i8_subtract_out && zp_constant->get_element_type() == element::i8 && uniform &&
+                    fq_type == element::i8 && is_4d) {
                     return false;
                 }
             }
