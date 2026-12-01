@@ -862,8 +862,11 @@ CM_INLINE void gemm_qk(uint id_wg_m,
                 cm_load<lsc::Transpose, CacheHint::Cached, CacheHint::Cached>(b0_up_s8.format<int>(), desc_b0);
                 cm_load<lsc::Transpose, CacheHint::Cached, CacheHint::Cached>(b0_down_s8.format<int>(), desc_b1);
 #        else
-                b0_up_s8.format<uint>() = cm_ptr_load<uint, VectorSize::N8>(reinterpret_cast<const uint*>(key_cache), offsets_0);
-                b0_down_s8.format<uint>() = cm_ptr_load<uint, VectorSize::N8>(reinterpret_cast<const uint*>(key_cache), offsets_1);
+                // Lookahead load for the next iteration's unroll 0/1; skip on the final iteration.
+                if (hs < HEAD_SIZE / BLOCK_WG_K - 1 || s + 1 < STRIDE) {
+                    b0_up_s8.format<uint>() = cm_ptr_load<uint, VectorSize::N8>(reinterpret_cast<const uint*>(key_cache), offsets_0);
+                    b0_down_s8.format<uint>() = cm_ptr_load<uint, VectorSize::N8>(reinterpret_cast<const uint*>(key_cache), offsets_1);
+                }
 #        endif
 #        if (KV_CACHE_COMPRESSION == 1)
                 dec(b1_up_s8.format<int>().select<KEY_LINES_PER_LOAD * 4, 1>(), b1_down_s8.format<int>().select<KEY_LINES_PER_LOAD * 4, 1>(), b0);
@@ -937,10 +940,13 @@ CM_INLINE void gemm_qk(uint id_wg_m,
                 desc_b0.set_block_x(desc_b0.get_block_x() + 8);
                 desc_b1.set_block_x(desc_b1.get_block_x() + 8);
 #        else
-                b0[0].format<uint>() = cm_ptr_load<uint, VectorSize::N8>(reinterpret_cast<const uint*>(key_cache), offsets_0);
-                b0[1].format<uint>() = cm_ptr_load<uint, VectorSize::N8>(reinterpret_cast<const uint*>(key_cache), offsets_1);
-                offsets_0 += 8 * sizeof(uint);
-                offsets_1 += 8 * sizeof(uint);
+                // Lookahead load for the next iteration's unroll 0; skip on the final iteration to avoid OOB stateless reads.
+                if (hs < HEAD_SIZE / BLOCK_WG_K - 1 || s + 1 < STRIDE) {
+                    b0[0].format<uint>() = cm_ptr_load<uint, VectorSize::N8>(reinterpret_cast<const uint*>(key_cache), offsets_0);
+                    b0[1].format<uint>() = cm_ptr_load<uint, VectorSize::N8>(reinterpret_cast<const uint*>(key_cache), offsets_1);
+                    offsets_0 += 8 * sizeof(uint);
+                    offsets_1 += 8 * sizeof(uint);
+                }
 #        endif
                 dot(a0, b1);
 #    endif
@@ -1096,9 +1102,9 @@ CM_INLINE void gemm_qk(uint id_wg_m,
                 b0[0].format<uint>() = cm_ptr_load<uint, VectorSize::N8>(reinterpret_cast<const uint*>(key_cache), offsets_0);
                 b0[1].format<uint>() = cm_ptr_load<uint, VectorSize::N8>(reinterpret_cast<const uint*>(key_cache), offsets_1);
                 dot(a0, b0);
-#        endif
                 offsets_0 += 8 * sizeof(uint);
                 offsets_1 += 8 * sizeof(uint);
+#        endif
 #    endif
             }
         }
