@@ -668,6 +668,7 @@ struct Moe3GemmTestParams {
     bool proxy_prefetch = false;
     bool proxy_compressed = false;
     bool proxy_runtime_kernels = false;
+    bool proxy_decode_first = false;
 };
 
 class scoped_moe_env {
@@ -836,8 +837,14 @@ TEST_P(moe_3gemm_compressed_gpu_random, moe_accuracy_test_random) {
 
     // Build topology
     topology topology;
-    topology.add(input_layout("hidden_states", hidden_states_mem->get_layout()));
-    topology.add(input_layout("routing_weights", routing_weights_mem->get_layout()));
+    auto hidden_layout = hidden_states_mem->get_layout();
+    auto routing_layout = routing_weights_mem->get_layout();
+    if (param.proxy_decode_first) {
+        hidden_layout.set_partial_shape({1, ov::Dimension::dynamic(), static_cast<int64_t>(config.hidden_size)});
+        routing_layout.set_partial_shape({1, ov::Dimension::dynamic(), static_cast<int64_t>(config.num_experts)});
+    }
+    topology.add(input_layout("hidden_states", hidden_layout));
+    topology.add(input_layout("routing_weights", routing_layout));
     topology.add(data("w0_weight", w0_weight_mem));
     topology.add(data("w0_scale", w0_scale_mem));
     topology.add(data("w0_zp", w0_zp_mem));
@@ -1085,7 +1092,26 @@ TEST_P(moe_3gemm_compressed_gpu_random, moe_accuracy_test_random) {
         EXPECT_EQ(links.back().chain.target_moe, "proxy_target");
         EXPECT_EQ(links.back().router, "proxy_router");
         const auto* projection = network.get_primitive(links.back().projection).get();
-        ASSERT_TRUE(projection->get_impl() && projection->get_impl()->is_onednn());
+        if (param.proxy_decode_first) {
+            ASSERT_EQ(config.seq_len, 1U);
+            ASSERT_TRUE(network.get_primitive(links.back().projection)->is_dynamic());
+            ASSERT_TRUE(network.get_primitive(links.back().router)->is_dynamic());
+
+            auto outputs = network.execute();
+            auto baseline_config = net_config.clone();
+            baseline_config.set_property(ov::intel_gpu::moe_lookahead_prefetch(false));
+            cldnn::network baseline(engine, baseline_topology, baseline_config);
+            baseline.set_input_data("hidden_states", hidden_states_mem);
+            baseline.set_input_data("routing_weights", routing_weights_mem);
+            auto baseline_outputs = baseline.execute();
+            mem_lock<ov::float16, mem_lock_type::read> values(outputs.at("proxy_target").get_memory(), network.get_stream());
+            mem_lock<ov::float16, mem_lock_type::read> reference(baseline_outputs.at("proxy_target").get_memory(), baseline.get_stream());
+            for (size_t index = 0; index < config.hidden_size; ++index) {
+                EXPECT_EQ(std::memcmp(&values[index], &reference[index], sizeof(ov::float16)), 0) << index;
+            }
+            return;
+        }
+            ASSERT_TRUE(projection->get_impl() && projection->get_impl()->is_onednn());
         const auto* next_layer = lookahead->get_next_layer(network.get_primitive("moe_3gemm_fused_compressed").get());
         ASSERT_NE(next_layer, nullptr);
         EXPECT_TRUE(next_layer->is_supported);
@@ -1363,6 +1389,20 @@ INSTANTIATE_TEST_SUITE_P(smoke_les_p4_runtime_proxy,
             parameters.push_back(small_case);
             return parameters;
         }())));
+
+#if defined(OV_GPU_WITH_OCL_RT) && defined(ENABLE_ONEDNN_FOR_GPU)
+INSTANTIATE_TEST_SUITE_P(smoke_les_proxy_decode_first,
+                         moe_3gemm_compressed_gpu_random,
+                         ::testing::Combine(::testing::Values(cldnn::MoERouterFused::RoutingType::SOFTMAX), ::testing::Values([] {
+                                                Moe3GemmTestParams parameter{1, true, 128, 128, 16, 8, 128};
+                                                parameter.enable_les = true;
+                                                parameter.lru_expert_num = 8;
+                                                parameter.proxy_router = true;
+                                                parameter.proxy_decode_first = true;
+                                                return parameter;
+                                            }())));
+#endif
+
 // Sub-128 weight quantization group size (e.g. trinity-mini afmoe uses group_size=64
 // with SIGMOID_BIAS routing). Limited to SIGMOID_BIAS to mirror real model usage and
 // to avoid known accuracy noise of the SOFTMAX path on some platforms.

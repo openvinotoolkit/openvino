@@ -10,7 +10,8 @@
 
 #include "intel_gpu/graph/network.hpp"
 #ifdef ENABLE_ONEDNN_FOR_GPU
-#include "impls/onednn/fully_connected_onednn.hpp"
+#    include "fully_connected_inst.h"
+#    include "impls/onednn/fully_connected_onednn.hpp"
 #endif
 #include "../moe_router_fused_opt.hpp"
 #include "intel_gpu/primitives/moe_router_fused.hpp"
@@ -96,6 +97,9 @@ public:
                             !hidden->get_layout().data_padding,
                         "Invalid lookahead hidden input");
         if (!m_projection.enqueue) {
+            if (!m_router_instance->get_impl() || !static_cast<const cldnn::fully_connected_inst&>(*m_projection_instance).has_prepared_weights()) {
+                return {};
+            }
             initialize();
         }
         auto input = m_engine.reinterpret_buffer(*hidden, m_projection.input_layout);
