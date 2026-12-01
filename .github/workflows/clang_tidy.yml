@@ -256,7 +256,8 @@ jobs:
       prepared-build-artifact: clang_tidy_gpu_SYCL_prepared
       cmake-extra-args: >-
         -DENABLE_INTEL_GPU=ON -DGPU_RT_TYPE=SYCL -DENABLE_ONEDNN_FOR_GPU=ON
-        -DCLANG_TIDY=/__w/openvino/openvino/openvino/.github/scripts/clang_tidy_sycl.py;--sycl-mode=${{ matrix.analysis }} -DCLANG_TIDY_REQUIRED_VERSION=19
+        -DCLANG_TIDY=/__w/openvino/openvino/openvino/.github/scripts/clang_tidy_sycl.py -DCLANG_TIDY_REQUIRED_VERSION=19
+        -DOV_CLANG_TIDY_TOOLCHAIN_FLAGS=--sycl-mode=${{ matrix.analysis }}
         -DCMAKE_COMPILE_WARNING_AS_ERROR=ON -DENABLE_STRICT_DEPENDENCIES=OFF
         -DENABLE_SYSTEM_OPENCL=ON -DENABLE_SYSTEM_FLATBUFFERS=OFF
         -DENABLE_INTEL_CPU=OFF -DENABLE_INTEL_NPU=OFF
