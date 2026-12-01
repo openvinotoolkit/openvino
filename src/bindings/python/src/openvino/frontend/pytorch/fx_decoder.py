@@ -25,7 +25,7 @@ from openvino.frontend.pytorch.decoder_base import TorchDecoderBase
 from openvino import Dimension, PartialShape, Type as OVType, OVAny, Shape
 from openvino.frontend.pytorch.utils import (
     make_constant, fetch_attr, pt_to_ov_type_map, pt_to_scalar_type_map,
-    torch_tensor_to_ov_const)
+    to_ov_float_type, torch_tensor_to_ov_const)
 from openvino.frontend.pytorch.vmap_lowering import lower_vmap_regions
 
 logger = logging.getLogger(__name__)
@@ -239,8 +239,9 @@ class TorchFXPythonDecoder (BaseFXDecoder):
                  mark_node_callback=None, input_shapes=None,
                  input_types=None, dynamic_shapes=False,
                  op_type_mapping=None, output_names=None, shared_memory=True,
-                 constant_inputs=None):
+                 constant_inputs=None, default_float_type=None):
         super().__init__(mark_node_callback)
+        self._set_default_float_type(to_ov_float_type(default_float_type))
         if isinstance(pt_module, torch.fx.GraphModule):
             lowered = lower_vmap_regions(pt_module)
             fx_gm = lowered if fx_gm is pt_module else fx_gm
