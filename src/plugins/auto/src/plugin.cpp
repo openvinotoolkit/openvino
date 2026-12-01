@@ -467,28 +467,27 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model_impl(const std::filesy
                    return CacheManager::has_user_blob_id(device.config);
                });
     };
-    // compile_for_all compiles every candidate for its cache, so a device that cannot cache has no place in the list
+    // compile_for_all compiles every candidate for its cache, so each one must be able to reload its model from it
     if (load_config.get_property(ov::intel_auto::compile_for_all) && !is_cumulative &&
         !has_user_blob_id(support_devices)) {
-        std::vector<DeviceInformation> cacheable_devices;
+        std::vector<DeviceInformation> reloadable_devices;
         for (const auto& device : support_devices) {
-            const bool is_cpu = ov::DeviceIDParser(device.device_name).get_device_name() == "CPU";
-            if (is_cpu || CacheManager::device_supports_caching(*get_core(), device.device_name)) {
-                cacheable_devices.push_back(device);
+            if (CacheManager::is_reloadable(*get_core(), device.device_name, device.config)) {
+                reloadable_devices.push_back(device);
             } else if (!priorities.empty()) {
                 OPENVINO_THROW(ov::intel_auto::compile_for_all.name(),
-                               " requires every candidate device to support model caching, but ",
+                               " requires every candidate device to be reloadable from the cache, but ",
                                device.device_name,
-                               " does not");
+                               " is not");
             } else {
-                LOG_INFO_TAG("compile_for_all: device %s does not support model caching, it is not a candidate",
+                LOG_INFO_TAG("compile_for_all: device %s is not reloadable from the cache, it is not a candidate",
                              device.device_name.c_str());
             }
         }
-        OPENVINO_ASSERT(!cacheable_devices.empty(),
+        OPENVINO_ASSERT(!reloadable_devices.empty(),
                         ov::intel_auto::compile_for_all.name(),
-                        " found no candidate device that supports model caching");
-        support_devices = std::move(cacheable_devices);
+                        " found no candidate device that can be reloaded from the cache");
+        support_devices = std::move(reloadable_devices);
     }
     if (!is_cumulative) {
         devices_with_priority = get_valid_device(support_devices, model_precision);
@@ -668,16 +667,6 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model_impl(const std::filesy
             LOG_WARNING_TAG("compile_for_all is ignored: %s",
                             is_cumulative ? "not supported in cumulative mode" : "not supported with ov::cache_blob_id");
             auto_s_context->m_compile_for_all = false;
-        } else if (!std::any_of(auto_s_context->m_device_priorities_initial.begin(),
-                                auto_s_context->m_device_priorities_initial.end(),
-                                [this](const DeviceInformation& device) {
-                                    return !CacheManager::get_cache_location(*get_core(),
-                                                                             device.config,
-                                                                             device.device_name)
-                                                .empty();
-                                })) {
-            // Independent of how many devices the host has, so the contract of an explicit true is the same everywhere.
-            OPENVINO_THROW(ov::intel_auto::compile_for_all.name(), " requires ov::cache_dir or ov::cache_path to be set");
         } else if (precompile_candidates.empty() || auto_s_context->m_device_priorities_initial.size() < 2) {
             LOG_WARNING_TAG("compile_for_all is ignored: no other candidate device to compile");
             auto_s_context->m_compile_for_all = false;

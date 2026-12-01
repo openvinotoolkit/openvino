@@ -168,14 +168,13 @@ TEST_P(AutoCacheCompileForAllTest, compileForAllCompilesOtherDevicesWhenEnabled)
     config.insert(ov::intel_auto::compile_for_all(compile_for_all));
     const auto baseline = precompile_compiled_model.use_count();
 
-    if (cache_kind == CacheKind::NONE && compile_for_all) {
+    if (compile_for_all && (cache_kind == CacheKind::NONE || cache_kind == CacheKind::CACHE_PATH_FILE)) {
         EXPECT_THROW(plugin->compile_model(model, config), ov::Exception);
         return;
     }
     std::shared_ptr<ov::ICompiledModel> compiled_model;
     OV_ASSERT_NO_THROW(compiled_model = plugin->compile_model(model, config));
-    // A single-file cache is not pre-compiled because concurrent writes into one archive are unsafe.
-    if (cache_kind != CacheKind::NONE && cache_kind != CacheKind::CACHE_PATH_FILE && compile_for_all) {
+    if (compile_for_all) {
         EXPECT_TRUE(wait_until([&] {
             return precompile_count.load() == 1 && precompile_compiled_model.use_count() == baseline;
         }));
@@ -1046,32 +1045,20 @@ TEST_F(AutoCachePrecompileTest, compileServiceKeepsAnOnDemandDeviceOutOfTheBackg
     service.stop_precompile();
 }
 
-TEST_F(AutoCachePrecompileTest, skipsDeviceWithCachingDisabled) {
+TEST_F(AutoCachePrecompileTest, throwsForExplicitDeviceWithCachingDisabled) {
     set_global_cache("test_cache_dir");
     set_devices({cpu_device, "GPU.0", "NPU", actual_device});
     metaDevices[2].config = ov::AnyMap{{ov::cache_dir.name(), std::string{}}};
     ON_CALL(*plugin, parse_meta_devices(_, _)).WillByDefault(Return(metaDevices));
     use_default_startup_compilation();
-    std::atomic<int> gpu_count{0};
-    std::atomic<int> npu_count{0};
-    auto precompile_compiled_model = make_compiled_model();
-    on_compile("GPU.0", [&]() -> ov::SoPtr<ov::ICompiledModel> {
-        gpu_count++;
-        return {precompile_compiled_model, {}};
-    });
-    on_compile("NPU", [&]() -> ov::SoPtr<ov::ICompiledModel> {
-        npu_count++;
-        return {precompile_compiled_model, {}};
-    });
     config.insert(ov::intel_auto::compile_for_all(true));
 
-    std::shared_ptr<ov::ICompiledModel> compiled_model;
-    OV_ASSERT_NO_THROW(compiled_model = plugin->compile_model(model, config));
-    EXPECT_TRUE(wait_until([&] {
-        return gpu_count.load() == 1;
-    }));
-    std::this_thread::sleep_for(std::chrono::milliseconds(200));
-    EXPECT_EQ(npu_count.load(), 0);
+    try {
+        plugin->compile_model(model, config);
+        FAIL() << "compile_for_all must reject a candidate device without a cache";
+    } catch (const ov::Exception& ex) {
+        EXPECT_NE(std::string(ex.what()).find("NPU"), std::string::npos) << ex.what();
+    }
 }
 
 TEST_F(AutoCachePrecompileTest, throwsForAnExplicitDeviceWithoutModelCachingSupport) {
@@ -1119,10 +1106,42 @@ TEST_F(AutoCachePrecompileTest, dropsAnAutoSelectedDeviceWithoutModelCachingSupp
     EXPECT_EQ(npu_count.load(), 0);
 }
 
-TEST_F(AutoCachePrecompileTest, skipsDeviceWithCachingDisabledInCore) {
+TEST_F(AutoCachePrecompileTest, throwsForExplicitDeviceWithCachingDisabledInCore) {
     set_global_cache("test_cache_dir");
     set_device_cache("NPU", "");
     set_devices({cpu_device, "GPU.0", "NPU", actual_device});
+    use_default_startup_compilation();
+    config.insert(ov::intel_auto::compile_for_all(true));
+
+    try {
+        plugin->compile_model(model, config);
+        FAIL() << "compile_for_all must reject a candidate device without a cache";
+    } catch (const ov::Exception& ex) {
+        EXPECT_NE(std::string(ex.what()).find("NPU"), std::string::npos) << ex.what();
+    }
+}
+
+TEST_F(AutoCachePrecompileTest, throwsForCpuWithoutCacheEvenWhenOtherDevicesHaveOne) {
+    set_global_cache("test_cache_dir");
+    set_device_cache(cpu_device, "");
+    set_devices({cpu_device, "GPU.0", actual_device});
+    use_default_startup_compilation();
+    config.insert(ov::intel_auto::compile_for_all(true));
+
+    try {
+        plugin->compile_model(model, config);
+        FAIL() << "compile_for_all must reject a CPU candidate without a cache";
+    } catch (const ov::Exception& ex) {
+        EXPECT_NE(std::string(ex.what()).find(cpu_device), std::string::npos) << ex.what();
+    }
+}
+
+TEST_F(AutoCachePrecompileTest, dropsAnAutoSelectedDeviceWithCachingDisabled) {
+    set_global_cache("test_cache_dir");
+    set_device_cache("NPU", "");
+    set_devices({cpu_device, "GPU.0", "NPU", actual_device});
+    // no device list from the user, AUTO picks the candidates itself
+    config.erase(ov::device::priorities.name());
     use_default_startup_compilation();
     std::atomic<int> gpu_count{0};
     std::atomic<int> npu_count{0};
@@ -1143,11 +1162,13 @@ TEST_F(AutoCachePrecompileTest, skipsDeviceWithCachingDisabledInCore) {
         return gpu_count.load() == 1;
     }));
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    // it is not a candidate, so it is neither pre-compiled nor selected
     EXPECT_EQ(npu_count.load(), 0);
 }
 
 TEST_F(AutoCachePrecompileTest, usesDeviceScopedCacheSetting) {
     set_global_cache("");
+    set_device_cache(cpu_device, "device_cache_dir");
     set_device_cache("GPU.0", "device_cache_dir");
     set_device_cache(actual_device, "device_cache_dir");
     set_devices({cpu_device, "GPU.0", actual_device});

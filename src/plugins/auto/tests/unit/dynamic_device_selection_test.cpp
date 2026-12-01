@@ -1499,21 +1499,17 @@ TEST_F(AutoDynamicInactiveDeviceReleaseTest, profiling_of_a_failed_inference_doe
     EXPECT_THROW(request->get_profiling_info(), ov::Exception);
 }
 
-TEST_F(AutoDynamicInactiveDeviceReleaseTest, device_without_cache_is_kept) {
+TEST_F(AutoDynamicInactiveDeviceReleaseTest, device_without_cache_is_rejected_with_compile_for_all) {
     // The mock Core handles nested device properties, not the DEVICE_PROPERTIES_CPU shorthand.
     config.insert(ov::device::properties(ov::AnyMap{{"CPU", ov::AnyMap{ov::cache_dir("")}}}));
-    std::shared_ptr<ov::ICompiledModel> compiled_model;
-    switch_between_devices(true, &compiled_model);
-    EXPECT_EQ(m_cpu_compile_count.load(), 1);
-    EXPECT_FALSE(m_cpu_model.expired());
+    config.insert(ov::intel_auto::compile_for_all(true));
+    EXPECT_THROW(plugin->compile_model(model, config), ov::Exception);
 }
 
-TEST_F(AutoDynamicInactiveDeviceReleaseTest, device_without_caching_support_is_kept) {
+TEST_F(AutoDynamicInactiveDeviceReleaseTest, device_without_caching_support_is_rejected_with_compile_for_all) {
     ON_CALL(*core, device_supports_model_caching(StrEq(ov::test::utils::DEVICE_CPU))).WillByDefault(Return(false));
-    std::shared_ptr<ov::ICompiledModel> compiled_model;
-    switch_between_devices(true, &compiled_model);
-    EXPECT_EQ(m_cpu_compile_count.load(), 1);
-    EXPECT_FALSE(m_cpu_model.expired());
+    config.insert(ov::intel_auto::compile_for_all(true));
+    EXPECT_THROW(plugin->compile_model(model, config), ov::Exception);
 }
 
 TEST_F(AutoDynamicInactiveDeviceReleaseTest, device_is_kept_once_it_was_not_reloaded_from_cache) {
@@ -1675,25 +1671,30 @@ TEST_F(AutoDynamicInactiveDeviceReleaseTest, model_level_queries_run_concurrentl
     EXPECT_GE(m_gpu0_compile_count.load(), 2);
 }
 
-TEST_F(AutoDynamicInactiveDeviceReleaseTest, only_reloadable_inactive_devices_are_released_across_three_devices) {
+TEST_F(AutoDynamicInactiveDeviceReleaseTest, inactive_devices_are_released_across_three_devices) {
     track_gpu0_with_cache_blob();
     track_gpu1();
-    // caching is off for GPU.1 only, so it cannot be reloaded and is not pre-compiled in the background either
-    ON_CALL(*core, get_property(StrEq("GPU.1"), StrEq(ov::cache_dir.name()), _))
-        .WillByDefault(Return(ov::Any(std::string{})));
-    ON_CALL(*core, get_property(StrEq("GPU.1"), StrEq(ov::cache_path.name()), _))
-        .WillByDefault(Return(ov::Any(std::filesystem::path{})));
     config.insert(ov::intel_auto::compile_for_all(true));
     expect_selected_devices({"GPU.0", "GPU.1", "CPU", "GPU.0", "GPU.1", "CPU"});
     std::shared_ptr<ov::ICompiledModel> compiled_model;
     OV_ASSERT_NO_THROW(compiled_model = plugin->compile_model(model, config));
     for (int i = 0; i < 5; ++i) {
         run_inferences(compiled_model, 1);
-        // GPU.1 can not be reloaded from a cache, so it stays; of the others at most the active one is loaded
+        // of GPU.0 and CPU at most the active one stays loaded
         EXPECT_TRUE(wait_until([this] {
             return !m_gpu0_model.expired() + !m_cpu_model.expired() <= 1;
         }));
     }
+}
+
+TEST_F(AutoDynamicInactiveDeviceReleaseTest, device_without_cache_is_rejected_among_three_devices) {
+    // caching is off for GPU.1 only
+    ON_CALL(*core, get_property(StrEq("GPU.1"), StrEq(ov::cache_dir.name()), _))
+        .WillByDefault(Return(ov::Any(std::string{})));
+    ON_CALL(*core, get_property(StrEq("GPU.1"), StrEq(ov::cache_path.name()), _))
+        .WillByDefault(Return(ov::Any(std::filesystem::path{})));
+    config.insert(ov::intel_auto::compile_for_all(true));
+    EXPECT_THROW(plugin->compile_model(model, config), ov::Exception);
 }
 
 TEST_F(AutoDynamicInactiveDeviceReleaseTest, inactive_device_is_released_after_the_inference_is_started) {
