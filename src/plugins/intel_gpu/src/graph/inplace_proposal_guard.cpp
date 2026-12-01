@@ -201,7 +201,8 @@ bool inplace_proposal_guard::can_propose_alias(const program_node& node,
     }
 
     // G-R3: Refined network output port protection.
-    const bool is_net_out_port = (port == 0 && node.is_output());
+    // port-level mask; the fallback keeps nodes whose mask was never populated (node-level flag only) protected on port 0
+    const bool is_net_out_port = node.is_output_port(port) || (port == 0 && node.is_output() && node.get_output_ports_mask().empty());
     if (is_net_out_port) {
         if (relation == alias_relation::slice_write || relation == alias_relation::overwrite_mandatory) {
             return false;
