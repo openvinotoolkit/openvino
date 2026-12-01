@@ -109,6 +109,8 @@ void LookaheadContext::build_once(cldnn::network& network) {
                 m_layer_indices.emplace(id, static_cast<uint32_t>(m_layer_indices.size()));
                 LookaheadLayerDesc descriptor;
                 descriptor.moe_inst = instance.get();
+                const auto moe = instance->get_typed_desc<cldnn::moe_3gemm_fused_compressed>();
+                descriptor.num_experts = static_cast<uint32_t>(moe->_config.num_expert);
                 m_layers.push_back(std::move(descriptor));
             }
         }
@@ -145,7 +147,7 @@ void LookaheadContext::build_once(cldnn::network& network) {
                 cldnn::program::les_router_link link;
                 link.chain = chain;
                 link.status = cldnn::program::les_router_status::supported;
-                link.experts = head->second.experts;
+                link.experts = m_layers[target->second].num_experts;
                 link.top_k = predictor_model->top_k;
                 link.sigmoid_bias = true;
                 m_links.push_back(std::move(link));
@@ -172,7 +174,6 @@ void LookaheadContext::build_once(cldnn::network& network) {
                 m_routers.emplace(link.chain.target_moe, std::make_unique<LookaheadRouter>(network, link.chain.target_hidden, link.router, link.projection));
             }
 #endif
-            descriptor.num_experts = static_cast<uint32_t>(link.experts);
             const auto shape = network.get_program()->get_node(link.chain.target_hidden).get_output_layout().get_partial_shape();
             if (shape.rank().is_static() && shape.size() > 0 && shape[shape.size() - 1].is_static()) {
                 descriptor.hidden_size = static_cast<uint32_t>(shape[shape.size() - 1].get_length());

@@ -398,24 +398,21 @@ protected:
         second->get_parameters().front()->output(0).replace(function->get_results().front()->input_value(0));
         function = std::make_shared<ov::Model>(second->get_results(), function->get_parameters());
     }
+
+    std::shared_ptr<ov::Model> make_predictor(size_t predictor_experts) const;
 };
 
-TEST_P(MoELearnedPredictorImportTest, ExternalLesPredictorMustBeReattachedOnImport) {
-    SKIP_IF_CURRENT_TEST_IS_DISABLED();
-    if (!core->get_default_context(targetDevice).is<ov::intel_gpu::ocl::ClContext>()) {
-        GTEST_SKIP() << "LES requires the OpenCL runtime";
-    }
-
+std::shared_ptr<ov::Model> MoELearnedPredictorImportTest::make_predictor(size_t predictor_experts) const {
     const ov::PartialShape head_input_shape{-1, hidden_size};
     auto current = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, head_input_shape);
     auto previous = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, head_input_shape);
     previous->set_friendly_name("previous");
-    auto weights = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{expert_count, hidden_size}, {0.01F});
+    auto weights = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{predictor_experts, hidden_size}, {0.01F});
     auto current_logits = std::make_shared<ov::op::v0::MatMul>(current, weights, false, true);
     auto previous_logits = std::make_shared<ov::op::v0::MatMul>(previous, weights, false, true);
     auto logits = std::make_shared<ov::op::v1::Add>(current_logits, previous_logits);
     auto scores = std::make_shared<ov::op::v0::Sigmoid>(logits);
-    auto bias = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{expert_count}, {0.0F});
+    auto bias = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{predictor_experts}, {0.0F});
     auto selection = std::make_shared<ov::op::v1::Add>(scores, bias);
     auto top_k = ov::op::v0::Constant::create(ov::element::i32, ov::Shape{}, {experts_per_token});
     ov::ResultVector results;
@@ -424,12 +421,19 @@ TEST_P(MoELearnedPredictorImportTest, ExternalLesPredictorMustBeReattachedOnImpo
         topk->output(1).get_tensor().set_names({"les_experts." + std::to_string(layer)});
         results.push_back(std::make_shared<ov::op::v0::Result>(topk->output(1)));
     }
-    auto predictor = std::make_shared<ov::Model>(results, ov::ParameterVector{current, previous});
+    return std::make_shared<ov::Model>(results, ov::ParameterVector{current, previous});
+}
+
+TEST_P(MoELearnedPredictorImportTest, ExternalLesPredictorMustBeReattachedOnImport) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED();
+    if (!core->get_default_context(targetDevice).is<ov::intel_gpu::ocl::ClContext>()) {
+        GTEST_SKIP() << "LES requires the OpenCL runtime";
+    }
 
     configuration.insert(ov::num_streams(1));
     configuration.insert(ov::intel_gpu::moe_lookahead_prefetch(true));
     auto with_predictor = configuration;
-    with_predictor.insert(ov::intel_gpu::les_predictor(predictor));
+    with_predictor.insert(ov::intel_gpu::les_predictor(make_predictor(expert_count)));
     auto compiled = core->compile_model(function, targetDevice, with_predictor);
     ov::test::CheckNumberOfNodesWithType(compiled, "moe_3gemm_fused_compressed", 2);
 
@@ -449,6 +453,20 @@ TEST_P(MoELearnedPredictorImportTest, ExternalLesPredictorMustBeReattachedOnImpo
     OV_EXPECT_THROW(core->import_model(without_reattachment, targetDevice, configuration),
                     ov::Exception,
                     testing::HasSubstr("Importing this compiled blob requires GPU_LES_PREDICTOR"));
+}
+
+TEST_P(MoELearnedPredictorImportTest, RejectsMismatchedPredictorExpertCount) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED();
+    if (!core->get_default_context(targetDevice).is<ov::intel_gpu::ocl::ClContext>()) {
+        GTEST_SKIP() << "LES requires the OpenCL runtime";
+    }
+
+    configuration.insert(ov::num_streams(1));
+    configuration.insert(ov::intel_gpu::moe_lookahead_prefetch(true));
+    configuration.insert(ov::intel_gpu::les_predictor(make_predictor(expert_count + 1)));
+    OV_EXPECT_THROW(core->compile_model(function, targetDevice, configuration),
+                    ov::Exception,
+                    testing::HasSubstr("does not match the model: experts 9 vs 8, hidden 256 vs 256"));
 }
 
 INSTANTIATE_TEST_SUITE_P(smoke_GPU,
