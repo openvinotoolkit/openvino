@@ -186,6 +186,11 @@ ExecutionConfig ExecutionConfig::clone() const {
     return new_config;
 }
 
+void ExecutionConfig::clear_les_predictor() {
+    m_user_properties.erase(ov::intel_gpu::les_predictor.name());
+    m_les_predictor.value.reset();
+}
+
 void ExecutionConfig::finalize(cldnn::engine& engine) {
     auto ctx = std::make_shared<RemoteContextImpl>("GPU", std::vector<cldnn::device::ptr>{engine.get_device()});
     PluginConfig::finalize(ctx.get(), nullptr);

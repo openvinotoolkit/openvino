@@ -156,7 +156,7 @@ public:
     engine& get_engine() const { return _engine; }
     const ExecutionConfig& get_config() const { return _config; }
     void clear_les_predictor() {
-        _config.set_user_property({ov::intel_gpu::les_predictor(std::shared_ptr<ov::Model>{})});
+        _config.clear_les_predictor();
     }
     std::shared_ptr<ov::threading::IStreamsExecutor> get_task_executor() const { return _task_executor; }
     std::list<program_node*>& get_inputs() {

@@ -220,10 +220,8 @@ Graph::~Graph() {
 }
 
 void Graph::clear_les_predictor() {
-    if (m_config.get_les_predictor()) {
-        m_config.set_user_property({ov::intel_gpu::les_predictor(std::shared_ptr<ov::Model>{})});
-    }
-    if (m_network && m_network->get_program()->get_config().get_les_predictor()) {
+    m_config.clear_les_predictor();
+    if (m_network) {
         m_network->get_program()->clear_les_predictor();
     }
 }

@@ -224,9 +224,7 @@ void CompiledModel::clear_les_predictor_config() {
         m_external_les_predictor_required |= graph->has_external_les_predictor();
         graph->clear_les_predictor();
     }
-    if (m_config.get_les_predictor()) {
-        m_config.set_user_property({ov::intel_gpu::les_predictor(std::shared_ptr<ov::Model>{})});
-    }
+    m_config.clear_les_predictor();
 }
 
 std::shared_ptr<ov::IAsyncInferRequest> CompiledModel::create_infer_request() const {
