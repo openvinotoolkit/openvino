@@ -1345,13 +1345,13 @@ INSTANTIATE_TEST_SUITE_P(smoke_les_p4_runtime_proxy,
                 parameter.proxy_runtime_kernels = true;
                 parameters.push_back(parameter);
             }
-            Moe3GemmTestParams small{1, true, 128, 128, 4, 2, 128};
-            small.enable_les = true;
-            small.profiling = true;
-            small.lru_expert_num = 2;
-            small.proxy_router = true;
-            small.proxy_runtime_kernels = true;
-            parameters.push_back(small);
+            Moe3GemmTestParams small_case{1, true, 128, 128, 4, 2, 128};
+            small_case.enable_les = true;
+            small_case.profiling = true;
+            small_case.lru_expert_num = 2;
+            small_case.proxy_router = true;
+            small_case.proxy_runtime_kernels = true;
+            parameters.push_back(small_case);
             return parameters;
         }())));
 // Sub-128 weight quantization group size (e.g. trinity-mini afmoe uses group_size=64
