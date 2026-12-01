@@ -18,7 +18,7 @@
 #include "intel_gpu/runtime/layout.hpp"
 #include "ocl_v2/utils/jitter.hpp"
 
-// Host helpers shared by SDPAOclGenerator and SDPAOclDecodeGenerator. The derivations behind them are in
+// Host helpers shared by SDPAOclGenerator and SDPAOclDecodeGenerator. The rules they implement are described in
 // src/plugins/intel_gpu/docs/sdpa_ocl.md.
 namespace ov::intel_gpu::ocl::sdpa_ocl_utils {
 

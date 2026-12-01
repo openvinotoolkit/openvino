@@ -61,8 +61,7 @@
 // workgroup (K zp in SLM, V in registers).
 // i8 with a [key][value] V (HPG_PC_XOR) widens K and V by the 0x6480 XOR alone (half 1152 + code, as sdpa_micro's copy):
 // the K offset and zp shift every logit of a query alike (softmax-invariant, no sink here), the V offset leaves the
-// accumulator once per key tile (pc_v_off), the V zp in the epilogue. A transposed i8 V keeps the code - zp / code reads
-// (docs/sdpa_ocl.md "Per-channel compressed KV on xe_hpg").
+// accumulator once per key tile (pc_v_off), the V zp in the epilogue. A transposed i8 V keeps the code - zp / code reads.
 #define HPG_PC (KV_COMP_PER_CHANNEL && !IS_PAGED_ATTENTION)
 #define HPG_PC_XOR (HPG_PC && !PLAIN_KV_U4 && !V_TRANSPOSED)
 #if defined(HAS_SCALAR_ATTN_MASK) || (defined(STATIC_SCALAR_ATTN_MASK_VALUE) && IS_PAGED_ATTENTION) || WITH_SCALE || \

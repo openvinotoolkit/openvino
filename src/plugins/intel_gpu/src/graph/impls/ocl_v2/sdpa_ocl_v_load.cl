@@ -178,7 +178,7 @@ SDPA_OCL_INLINE void FUNC(v_i8_read)(__private uint *vt, const __global VAL_DATA
 // keys per uint; this cp block uses the 4 uints at vt_half): the byte converts exactly and only the column's zp is
 // subtracted here (an asymmetric cache), exactly for an integer zp. The column's scale multiplies the output instead
 // (v_comp_per_channel()). V_I8_CONVERT (the i8 PREFILL tiling) takes convert_half4(char4) instead of I8_TO_HALF: the same
-// halves, faster there and slower on the decode tiling (docs, "Plain-SDPA PREFILL tiling for the per-channel i8 cache").
+// halves, faster there and slower on the decode tiling.
 SDPA_OCL_INLINE void FUNC(v_i8_dequant_ch)(__private int8 *vb, const __private uint *vt, const int vt_half,
                                            const __private half *v_zp_ch) {
     #pragma unroll
@@ -813,8 +813,7 @@ SDPA_OCL_INLINE void FUNC(v_tile_t)(__private int8 *vb, __private uint *vt_carry
         // Uniform. All value blocks' loads go out before any shift (no branch between them); with no row shifted
         // (vt_shift, uniform) they are the dwords themselves. A shifted row reads keys key0 + 1 .. key0 + 16 (key0 +
         // DPAS_K is a key) and takes (key0 - 1, key0) from the previous cp block's last dword, read here for the first
-        // block: the blocks run in order from cp 0 and a skip drops only the last ones ("Transposed V per-lane read at
-        // any key count" in the docs).
+        // block: the blocks run in order from cp 0 and a skip drops only the last ones.
         uint8 a[sv_value_blocks];
         if (vt_shift) {
             uint mis[sv_value_blocks];
@@ -871,7 +870,7 @@ SDPA_OCL_INLINE void FUNC(v_tile_t)(__private int8 *vb, __private uint *vt_carry
             }
         } else {
             // A block past the last key (a decode tile is 512 keys) reads nothing. Here, not as an early exit: a branch
-            // ahead of the fast path slowed the large decode (docs, "Transposed V read in sdpa_ocl").
+            // ahead of the fast path slowed the large decode.
             #pragma unroll
             for (int i = 0; i < 8; ++i)
                 w[i] = 0u;
@@ -923,8 +922,7 @@ SDPA_OCL_INLINE void FUNC(v_t_i8_read)(__private uint *vt, const __global VAL_DA
     if (key0 + 2 * DPAS_K + 2 < k) {
         // Uniform. With several reads all their loads go out before any shift (no branch between them); with no
         // row shifted (vt_shift, uniform) they are the dwords themselves. The extra dword of a shifted row ends at most 3
-        // keys past the pair, all of them keys; an unshifted row reads its last dword again ("Transposed V per-lane read
-        // at any key count" in the docs).
+        // keys past the pair, all of them keys; an unshifted row reads its last dword again.
         uint8 a[V_T_READS];
         if (vt_shift) {
             uint e[V_T_READS];

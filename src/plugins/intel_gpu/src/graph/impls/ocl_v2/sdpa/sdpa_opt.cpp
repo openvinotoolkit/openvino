@@ -181,10 +181,10 @@ public:
         auto dpas_supported = [&]() {
             return SDPAOpt::sdpa_ocl_serves_op(params, true);
         };
-        // xe_hpg runs a one-query step (decode) of plain SDPA on the opt stages ("Plain SDPA of stateful LLMs on xe_hpg
-        // (2026-11-14)" in the docs). PREFILL keeps sdpa_ocl on every arch, and so does a decode the opt stages do not take
-        // (opt_stages_take_head()), or one with a transposed V they cannot read (only the single-token stage reads it, and
-        // not at a head that is not a multiple of 16: "Transposed V on xe_hpg"), which skips the ARL-H rule below too.
+        // xe_hpg runs a one-query step (decode) of plain SDPA on the opt stages ("Where it runs" in the docs). PREFILL keeps
+        // sdpa_ocl on every arch, and so does a decode the opt stages do not take (opt_stages_take_head()), or one with a
+        // transposed V they cannot read (only the single-token stage reads it, and not at a head that is not a multiple of
+        // 16), which skips the ARL-H rule below too.
         const bool tv_needs_ocl_single_token = SDPABase::has_transposed_v(params) && (!SDPABase::opt_single_token_reads_transposed_v(params) ||
                                                                                       !opt_stages_take_head(params) || unaligned_kv_head(params));
         // Per-channel compressed KV likewise: the opt stages read one scale per token, but for the single-token stage on
