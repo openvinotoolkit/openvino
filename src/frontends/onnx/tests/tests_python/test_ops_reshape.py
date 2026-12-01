@@ -300,6 +300,44 @@ def test_unsqueeze():
     assert np.array_equal(graph_results, [expected_output])
 
 
+def test_unsqueeze_empty_axes():
+    data = np.random.randn(2, 3).astype(np.float32)
+    output_info = [onnx.helper.make_tensor_value_info("y", onnx.TensorProto.FLOAT, data.shape)]
+
+    # Opset 13: an empty axes initializer inserts no dimensions.
+    axes = onnx.numpy_helper.from_array(np.array([], dtype=np.int64), name="axes")
+    node = onnx.helper.make_node("Unsqueeze", inputs=["x", "axes"], outputs=["y"])
+    graph = onnx.helper.make_graph(
+        [node],
+        "test_unsqueeze_empty_axes",
+        [onnx.helper.make_tensor_value_info("x", onnx.TensorProto.FLOAT, data.shape)],
+        output_info,
+        initializer=[axes],
+    )
+    model = onnx.helper.make_model(graph, producer_name="OpenVINO ONNX Frontend")
+    model.opset_import[0].version = 13
+    graph_results = run_model(model, [data])
+    assert graph_results[0].shape == data.shape
+    assert np.array_equal(graph_results, [data])
+
+    # Opset 1-12: an empty axes attribute inserts no dimensions.
+    node = onnx.helper.make_node("Unsqueeze", inputs=["x"], outputs=["y"])
+    node.attribute.append(
+        onnx.helper.make_attribute("axes", [], attr_type=onnx.AttributeProto.INTS),
+    )
+    graph = onnx.helper.make_graph(
+        [node],
+        "test_unsqueeze_empty_axes_attribute",
+        [onnx.helper.make_tensor_value_info("x", onnx.TensorProto.FLOAT, data.shape)],
+        output_info,
+    )
+    model = onnx.helper.make_model(graph, producer_name="OpenVINO ONNX Frontend")
+    model.opset_import[0].version = 11
+    graph_results = run_model(model, [data])
+    assert graph_results[0].shape == data.shape
+    assert np.array_equal(graph_results, [data])
+
+
 @pytest.mark.parametrize(
     ("node", "expected_output"),
     [
