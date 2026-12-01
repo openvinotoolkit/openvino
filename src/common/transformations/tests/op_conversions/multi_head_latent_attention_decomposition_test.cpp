@@ -158,6 +158,12 @@ TEST_P(MlaDecompositionTest, MatchesReference) {
     };
     auto q_data = random(c.batch * c.seq * N * D);
     auto k_data = random(c.batch * c.seq * D);
+    // Padded keys of a right-padded first prompt are never attended: a NaN there must not reach the output.
+    if (static_cast<int64_t>(c.seq) == c.total) {
+        for (size_t b = 0; b < c.batch; ++b)
+            for (size_t r = c.seqlens_k[b] + 1; r < c.seq; ++r)
+                std::fill_n(&k_data[(b * c.seq + r) * D], D, std::numeric_limits<float>::quiet_NaN());
+    }
     auto past_data = random(c.batch * c.past_len * D);
     // Capacity rows no step ever writes are unspecified: poison them, a read of one must not reach the output.
     for (size_t b = 0; b < c.batch; ++b) {
@@ -205,6 +211,8 @@ INSTANTIATE_TEST_SUITE_P(
     MultiHeadLatentAttention,
     MlaDecompositionTest,
     ::testing::Values(MlaCase{"first_prompt_no_past", 1, 5, 0, {4}, 5},
+                      MlaCase{"first_prompt_right_padded_single", 1, 5, 0, {1}, 5},
+                      MlaCase{"first_prompt_right_padded_single_past", 1, 5, 8, {1}, 5},
                       MlaCase{"first_prompt_right_padded", 2, 5, 0, {4, 2}, 5},
                       MlaCase{"first_prompt_preallocated", 2, 4, 16, {3, 1}, 4},
                       MlaCase{"decode_preallocated", 1, 1, 16, {9}, 10},
@@ -218,6 +226,35 @@ INSTANTIATE_TEST_SUITE_P(
     [](const ::testing::TestParamInfo<MlaCase>& info) {
         return info.param.name;
     });
+
+// A masked key must be excluded outright: with a finite f16 fill, a large logit on a future key outweighs a masked
+// key's -65504 and the query would attend to the future.
+TEST(MlaDecompositionF16, MaskedKeyIsExcludedWithLargeLogits) {
+    const auto f16 = element::f16;
+    auto q = std::make_shared<op::v0::Parameter>(f16, Shape{1, 2, 1});
+    auto k = std::make_shared<op::v0::Parameter>(f16, Shape{1, 2, 1});
+    auto seqlens = std::make_shared<op::v0::Parameter>(element::i32, Shape{1});
+    auto total = op::v0::Constant::create(element::i32, Shape{1}, {2});
+    const auto mla = std::make_shared<MultiHeadLatentAttention>(
+        OutputVector{q, k, op::v0::Constant::create(f16, Shape{0}, {}), seqlens, total},
+        MultiHeadLatentAttention::Config{1, 1, 0, 1.0f});
+    auto model = std::make_shared<Model>(OutputVector{mla->output(0)}, ParameterVector{q, k, seqlens});
+    pass::Manager manager;
+    manager.register_pass<pass::MultiHeadLatentAttentionDecomposition>();
+    manager.register_pass<pass::ScaledDotProductAttentionDecomposition>();
+    manager.run_passes(model);
+
+    std::vector<ov::float16> q_data{ov::float16(200.f), ov::float16(200.f)};
+    std::vector<ov::float16> k_data{ov::float16(-200.f), ov::float16(200.f)};
+    std::vector<int32_t> seqlens_data{1};
+    TensorVector inputs{Tensor(f16, Shape{1, 2, 1}, q_data.data()),
+                        Tensor(f16, Shape{1, 2, 1}, k_data.data()),
+                        Tensor(element::i32, Shape{1}, seqlens_data.data())};
+    TensorVector outputs(1);
+    ASSERT_TRUE(model->evaluate(outputs, inputs));
+    EXPECT_EQ(static_cast<float>(outputs[0].data<ov::float16>()[0]), -200.f);
+    EXPECT_EQ(static_cast<float>(outputs[0].data<ov::float16>()[1]), 200.f);
+}
 
 // Structural coverage of both cache writers (ScatterUpdate for batch 1, ScatterNDUpdate for batch > 1): the pass
 // output must match a reference decomposition and carry the MLA node's runtime info on every node it creates.

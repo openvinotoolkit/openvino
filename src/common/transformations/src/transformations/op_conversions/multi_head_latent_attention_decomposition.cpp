@@ -47,15 +47,6 @@ using MLAInputs = ov::op::internal::MultiHeadLatentAttentionInputs;
 
 namespace {
 namespace mla {
-// Finite masked-logit fill: a fully masked row must not softmax to NaN.
-float finite_lowest(const ov::element::Type& type) {
-    if (type == ov::element::f16)
-        return static_cast<float>(std::numeric_limits<ov::float16>::lowest());
-    if (type == ov::element::bf16)
-        return static_cast<float>(std::numeric_limits<ov::bfloat16>::lowest());
-    return std::numeric_limits<float>::lowest();
-}
-
 std::shared_ptr<v0::Constant> i64_const(const std::vector<int64_t>& values) {
     return v0::Constant::create(ov::element::i64, ov::Shape{values.size()}, values);
 }
@@ -133,8 +124,15 @@ ov::OutputVector ov::pass::MultiHeadLatentAttentionDecomposition::decompose(
         !node->has_past() || (past_ps.rank().is_static() && past_ps[2].is_static() && past_ps[2].get_length() == 0);
     if (!empty_past) {
         present = construct_kvcache(past, key_4d, past_rows, total, single_batch);
-        // Attend only to the filled rows: a preallocated buffer may be far larger than total.
-        cache = register_new_node<v8::Slice>(present, zero, total, one, two);
+        // Attend only to the filled rows: a preallocated buffer may be far larger than total, and a single entry's
+        // total_rows (< S for a right-padded first prompt) excludes the padded rows without a masking copy.
+        cache = register_new_node<v8::Slice>(present,
+                                             zero,
+                                             single_batch ? total_rows->output(0) : total->output(0),
+                                             one,
+                                             two);
+    } else if (single_batch) {
+        cache = register_new_node<v8::Slice>(key_4d, zero, total_rows, one, two);
     }
     const auto kv_len =
         register_new_node<v0::Squeeze>(register_new_node<v8::Gather>(register_new_node<v3::ShapeOf>(cache), two, zero));
@@ -159,7 +157,9 @@ ov::OutputVector ov::pass::MultiHeadLatentAttentionDecomposition::decompose(
                                                     one,
                                                     three);
 
-    // Causal mask [B | 1, 1, S, T]: query row i sees key j iff j < min(past_rows + i + 1, total_rows).
+    // Causal mask [B | 1, 1, S, T], -inf so a masked key is excluded outright (a finite fill can lose to large f16
+    // logits). Valid seqlens_k >= 0 leave every row at least one key. Query row i sees key j iff j < min(past_rows + i
+    // + 1, total_rows).
     const auto query_pos =
         register_new_node<v0::Unsqueeze>(register_new_node<v4::Range>(register_new_node(mla::i64_scalar(0)),
                                                                       register_new_node<v0::Squeeze>(seq_len),
@@ -179,7 +179,11 @@ ov::OutputVector ov::pass::MultiHeadLatentAttentionDecomposition::decompose(
     }
     const auto mask = register_new_node<v1::Select>(
         masked,
-        register_new_node(v0::Constant::create(q_type, ov::Shape{}, {mla::finite_lowest(q_type)})),
+        // Constant::create range-checks narrow types, so -inf is converted from f32.
+        register_new_node<v0::Convert>(
+            register_new_node(
+                v0::Constant::create(ov::element::f32, ov::Shape{}, {-std::numeric_limits<float>::infinity()})),
+            q_type),
         register_new_node(v0::Constant::create(q_type, ov::Shape{}, {0})));
 
     // [B, S, N * D] -> [B, N, S, D]
