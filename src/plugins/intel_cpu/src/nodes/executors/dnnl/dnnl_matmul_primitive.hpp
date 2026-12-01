@@ -54,6 +54,12 @@ public:
         return m_srcDesc;
     }
 
+    // The src layout the oneDNN primitive reads: srcDesc(), or the column-major copy of it that execute() makes
+    // (see useColMajorSrc in dnnl_matmul_primitive.cpp).
+    [[nodiscard]] dnnl::memory::desc primitiveSrcDesc() const {
+        return m_primDesc.src_desc();
+    }
+
     [[nodiscard]] DnnlMemoryDescPtr dstDesc() const {
         return m_dstDesc;
     }
