@@ -49,13 +49,14 @@ TEST(aligned_buffer, move) {
     }
 }
 
-TEST(aligned_buffer, mutable_buffer_data_matches_get_ptr) {
+TEST(aligned_buffer, data_accessors_point_to_same_memory) {
     AlignedBuffer buffer(100, 64);
-    auto&& const_buffer = std::as_const(buffer);
+    const auto& const_buffer = std::as_const(buffer);
 
-    EXPECT_EQ(buffer.data(), buffer.data());
-    EXPECT_EQ(const_buffer.data(), const_buffer.data());
-    EXPECT_EQ(buffer.data_as<char>(), buffer.data_as<char>());
+    ASSERT_NE(buffer.data(), nullptr);
+    EXPECT_EQ(const_buffer.data(), buffer.data());
+    EXPECT_EQ(buffer.data_as<char>(), reinterpret_cast<char*>(buffer.data()));
+    EXPECT_EQ(const_buffer.data_as<char>(), reinterpret_cast<const char*>(buffer.data()));
     EXPECT_EQ(buffer.size(), 100);
 }
 
