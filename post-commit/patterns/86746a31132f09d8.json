@@ -1,0 +1,19 @@
+{
+  "schema_version": "1.0",
+  "signature": "onnx zoo model import tests crash in forked subprocess with exit status 3 (pytest INTERNALERROR) across all collected test cases|Dependencies",
+  "signature_hash": "86746a31132f09d8",
+  "title": "ONNX Model Zoo tests all fail with EXITED with status 3 via pytest-forked under pytest 9.2.0",
+  "category": "Dependencies",
+  "count": 1,
+  "first_seen": "2026-12-01T11:46:42Z",
+  "last_seen": "2026-12-01T11:46:42Z",
+  "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/46622268757"
+  ],
+  "affected_commits": [
+    "255a12d664b72930385dfed28141ab43f376f2e2"
+  ],
+  "recent_timestamps": [
+    "2026-12-01T11:46:42Z"
+  ]
+}

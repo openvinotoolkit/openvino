@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 177,
+  "total": 178,
   "entries": [
     {
       "investigation_id": "2026-09-23-19-32-29-000-35899229472",
@@ -1780,6 +1780,15 @@
       "category": "Infrastructure",
       "signature_hash": "80cfa127185fbf3e",
       "commit_sha": "b2edd8b1c2a3e8679ca56198ea97633d7ab8d0c6"
+    },
+    {
+      "investigation_id": "2026-12-01-11-46-42-000-46622268757",
+      "run_id": "46622268757",
+      "timestamp": "2026-12-01T11:46:42Z",
+      "title": "ONNX Model Zoo tests all fail with EXITED with status 3 via pytest-forked under pytest 9.2.0",
+      "category": "Dependencies",
+      "signature_hash": "86746a31132f09d8",
+      "commit_sha": "255a12d664b72930385dfed28141ab43f376f2e2"
     }
   ]
 }
