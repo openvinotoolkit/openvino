@@ -132,7 +132,7 @@ struct ExpertPrefetcher::State {
     State(cldnn::engine& engine, const cldnn::ExecutionConfig& config) : context(dynamic_cast<cldnn::ocl::ocl_engine&>(engine).get_cl_context()) {
         workers.resize(worker_count());
         const auto* pipeline = std::getenv("MOE_LES_PIPELINE_UPLOADS");
-        pipeline_uploads = pipeline && std::string_view(pipeline) == "1";
+        pipeline_uploads = pipeline != nullptr && std::string_view(pipeline) == "1";
         for (auto& worker : workers) {
             worker.dma = moe_otd::create_copy_stream(engine, config);
             for (auto& chunk : worker.staging.chunks) {
@@ -201,7 +201,7 @@ struct ExpertPrefetcher::State {
         }
     }
 
-    void finish(Job& job, cl_int status) {
+    static void finish(Job& job, cl_int status) {
         if (status == CL_COMPLETE) {
             job.binding->cache->complete_load(job.load);
         } else {
@@ -589,7 +589,7 @@ ExpertPrefetcher::~ExpertPrefetcher() = default;
 void ExpertPrefetcher::bind(const std::shared_ptr<OffloadExpertWeightProvider>& provider) {
     OPENVINO_ASSERT(provider && provider->_resident, "Lookahead provider must be bound to partial buffers");
     std::lock_guard<std::mutex> lock(m_state->wakeup->mutex);
-    if (!m_state->bindings.count(provider.get())) {
+    if (m_state->bindings.count(provider.get()) == 0) {
         auto binding = std::make_shared<State::Binding>();
         binding->cache = provider->_cache;
         binding->config = provider->_config;

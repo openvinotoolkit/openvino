@@ -54,4 +54,4 @@ private:
     std::unique_ptr<State> m_state;
 };
 
-}
+}  // namespace ov::intel_gpu::ocl::moe

@@ -51,7 +51,7 @@ void LRUCache::move_to_end(std::list<Node>::iterator it) {
 static bool metrics_enabled() {
     static const bool enabled = [] {
         const char* value = std::getenv("OV_GPU_LES_CACHE_METRICS");
-        return value && std::strcmp(value, "1") == 0;
+        return value != nullptr && std::strcmp(value, "1") == 0;
     }();
     return enabled;
 }
@@ -115,7 +115,7 @@ std::optional<LRUCache::Partition> LRUCache::partition_3way(const std::vector<ui
     }
     std::vector<std::list<Node>::iterator> victims;
     for (auto expert : topk_ids) {
-        if (m_map.count(Key{expert}) || !missing.insert(expert).second) {
+        if (m_map.count(Key{expert}) != 0 || !missing.insert(expert).second) {
             continue;
         }
         auto free_slot = std::find(occupied.begin(), occupied.end(), false);
@@ -123,7 +123,7 @@ std::optional<LRUCache::Partition> LRUCache::partition_3way(const std::vector<ui
         cldnn::event::ptr last_use;
         if (free_slot == occupied.end()) {
             auto victim = std::find_if(m_list.begin(), m_list.end(), [&](const Node& node) {
-                return !requested.count(static_cast<uint32_t>(node.expert)) &&
+                return requested.count(static_cast<uint32_t>(node.expert)) == 0 &&
                        ((node.state.status == SlotStatus::READY && !node.state.loading) ||
                         (allow_pending_reuse && node.state.status == SlotStatus::PENDING_LOAD && node.state.demanded && node.state.copying &&
                          node.state.last_use_event)) &&
@@ -295,8 +295,9 @@ std::optional<LRUCache::Load> LRUCache::get_pending_load(uint32_t expert_id) con
 bool LRUCache::start_load(const Load& load) {
     std::lock_guard<std::mutex> lock(m_mutex);
     auto found = m_map.find(Key{load.expert_id});
-    if (found == m_map.end() || found->second->state.generation != load.generation || !found->second->state.loading || found->second->state.copying)
+    if (found == m_map.end() || found->second->state.generation != load.generation || !found->second->state.loading || found->second->state.copying) {
         return false;
+    }
     found->second->state.copying = true;
     if (metrics_enabled()) {
         found->second->timing.start_ns = now_ns();
@@ -307,8 +308,9 @@ bool LRUCache::start_load(const Load& load) {
 bool LRUCache::fail_load(const Load& load) {
     std::lock_guard<std::mutex> lock(m_mutex);
     auto found = m_map.find(Key{load.expert_id});
-    if (found == m_map.end() || found->second->state.generation != load.generation || !found->second->state.loading)
+    if (found == m_map.end() || found->second->state.generation != load.generation || !found->second->state.loading) {
         return false;
+    }
     found->second->state.copying = false;
     return true;
 }

@@ -221,7 +221,7 @@ public:
             bias_memory->copy_from(*stream, bias.data(), true);
             topology.add(cldnn::data("les_bias." + id, bias_memory));
             auto eps_memory = engine.allocate_memory(cldnn::layout{ov::PartialShape{1}, f16, cldnn::format::bfyx});
-            const ov::float16 eps(1e-6f);
+            const ov::float16 eps(1e-6F);
             eps_memory->copy_from(*stream, &eps, true);
             topology.add(cldnn::data("les_eps." + id, eps_memory));
 

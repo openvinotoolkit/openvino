@@ -1819,7 +1819,7 @@ public:
 
         auto batch_mem_ptr = scratch.topk_id;
 #    ifdef OV_GPU_WITH_OCL_RT
-        const bool demand_les = _les_owner && predict && _weight_provider->is_offloaded() && _weight_provider->resident_capacity() > 0;
+        const bool demand_les = _les_owner != nullptr && predict && _weight_provider->is_offloaded() && _weight_provider->resident_capacity() > 0;
         const auto* multi_token_waves_env = std::getenv("MOE_LES_MULTITOKEN_WAVES");
         const std::string_view multi_token_waves = multi_token_waves_env ? multi_token_waves_env : "1";
         const bool split_les = demand_les && (token_num == 1 || multi_token_waves == "1");
@@ -2080,8 +2080,9 @@ public:
                             pending_mask[mask_index(pair)] = 1;
                         }
                         if (_has_shared_expert && wave == 0) {
-                            for (size_t token = 0; token < token_num; ++token)
+                            for (size_t token = 0; token < token_num; ++token) {
                                 ready_mask[token * compute_experts + max_topk] = 1;
+                            }
                         }
                         auto upload = [&](const std::vector<int32_t>& values, size_t index) {
                             auto& memory = metadata_bank.buffers[wave * 3 + index];

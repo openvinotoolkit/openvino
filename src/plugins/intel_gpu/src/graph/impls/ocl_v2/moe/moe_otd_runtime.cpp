@@ -55,7 +55,7 @@ cldnn::stream::ptr create_copy_stream(cldnn::engine& engine, const cldnn::Execut
 bool les_trace_enabled() {
     static const bool enabled = [] {
         const auto* value = std::getenv("MOE_LES_TRACE");
-        return value && std::strcmp(value, "1") == 0;
+        return value != nullptr && std::strcmp(value, "1") == 0;
     }();
     return enabled;
 }
@@ -63,7 +63,7 @@ bool les_trace_enabled() {
 bool les_prediction_compare_enabled() {
     static const bool enabled = [] {
         const auto* value = std::getenv("OV_GPU_LES_PREDICT_COMPARE");
-        return value && std::strcmp(value, "1") == 0;
+        return value != nullptr && std::strcmp(value, "1") == 0;
     }();
     return enabled;
 }
@@ -72,7 +72,7 @@ uint64_t les_device_time(cldnn::stream& stream) {
 #ifdef OV_GPU_WITH_OCL_RT
     auto* native = dynamic_cast<cldnn::ocl::ocl_stream*>(&stream);
     OPENVINO_ASSERT(native, "LES tracing requires an OpenCL stream");
-    auto queue = native->get_cl_queue().get();
+    auto* queue = native->get_cl_queue().get();
     cl_device_id device = nullptr;
     OPENVINO_ASSERT(clGetCommandQueueInfo(queue, CL_QUEUE_DEVICE, sizeof(device), &device, nullptr) == CL_SUCCESS, "LES trace cannot query queue device");
     cl_ulong device_time = 0;
@@ -124,7 +124,7 @@ void OtdPerfCounters::dump() const {
 OtdPerfCounters* get_perf_counters() {
     static const bool enabled = [] {
         const auto* value = std::getenv("MOE_OTD_PERF_LOG");
-        return value && std::strcmp(value, "1") == 0;
+        return value != nullptr && std::strcmp(value, "1") == 0;
     }();
     if (!enabled) {
         return nullptr;

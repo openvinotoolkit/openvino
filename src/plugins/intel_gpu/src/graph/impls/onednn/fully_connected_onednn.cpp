@@ -596,8 +596,9 @@ FullyConnectedPredictionEntry make_fc_prediction_entry(primitive_inst& instance,
         OPENVINO_ASSERT(shape.rank().is_static() && rank >= 2 && shape.size() >= rank && shape[rank - 1].is_static(),
                         "Lookahead FC requires a static feature dimension");
         shape.resize(rank);
-        for (size_t axis = 0; axis + 1 < shape.size(); ++axis)
+        for (size_t axis = 0; axis + 1 < shape.size(); ++axis) {
             shape[axis] = 1;
+        }
         value.set_partial_shape(shape);
         return value;
     };
@@ -607,8 +608,9 @@ FullyConnectedPredictionEntry make_fc_prediction_entry(primitive_inst& instance,
         OPENVINO_ASSERT(shape.rank().is_static() && shape.size() > 0 && shape[shape.size() - 1].is_static(),
                         "Lookahead hidden requires static feature width");
         ov::PartialShape source_shape;
-        for (size_t axis = 0; axis + 1 < rank; ++axis)
+        for (size_t axis = 0; axis + 1 < rank; ++axis) {
             source_shape.push_back(1);
+        }
         source_shape.push_back(shape[shape.size() - 1]);
         source_layout.set_partial_shape(source_shape);
     }

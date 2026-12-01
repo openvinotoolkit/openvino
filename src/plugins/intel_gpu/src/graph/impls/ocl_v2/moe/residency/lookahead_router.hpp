@@ -62,8 +62,9 @@ public:
             m_pending.emplace_back(completed, cpu);
             return {indices, weights, completed, std::move(cpu)};
         } catch (...) {
-            if (readback())
+            if (readback()) {
                 readback.wait();
+            }
             throw;
         }
     }
@@ -94,13 +95,15 @@ public:
                             hidden->get_layout().data_type == m_input_layout.data_type &&
                             !hidden->get_layout().data_padding,
                         "Invalid lookahead hidden input");
-        if (!m_projection.enqueue)
+        if (!m_projection.enqueue) {
             initialize();
+        }
         auto input = m_engine.reinterpret_buffer(*hidden, m_projection.input_layout);
         const auto projected = m_projection.enqueue(input, m_logits, {ready});
         std::vector<cldnn::memory::ptr> inputs{m_logits};
-        for (size_t index = 1; index < m_router_instance->inputs_memory_count(); ++index)
+        for (size_t index = 1; index < m_router_instance->inputs_memory_count(); ++index) {
             inputs.push_back(m_router_instance->input_memory_ptr(index));
+        }
         const auto routed = m_router(inputs, {m_weights, m_indices}, {projected});
         const auto top_k = m_router_instance->get_typed_desc<cldnn::moe_router_fused>()->_config.top_k;
         return m_readback.read(*m_stream, m_indices, m_weights, routed, top_k);

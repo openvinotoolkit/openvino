@@ -109,4 +109,4 @@ private:
     std::unique_ptr<ExpertPrefetcher> m_prefetcher;
 };
 
-}
+}  // namespace ov::intel_gpu::ocl::moe

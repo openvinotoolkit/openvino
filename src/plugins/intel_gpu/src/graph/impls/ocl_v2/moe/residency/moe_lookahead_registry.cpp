@@ -133,7 +133,8 @@ void LookaheadContext::build_once(cldnn::network& network) {
             m_links.clear();
             for (const auto& chain : network.get_program()->get_les_moe_links()) {
                 const auto target = m_layer_indices.find(chain.target_moe);
-                if (chain.status != cldnn::program::les_link_status::candidate || target == m_layer_indices.end() || !m_layer_indices.count(chain.source_moe)) {
+                if (chain.status != cldnn::program::les_link_status::candidate || target == m_layer_indices.end() ||
+                    m_layer_indices.count(chain.source_moe) == 0) {
                     continue;
                 }
                 const auto layer = les_layer_of(chain.target_moe).value_or(predictor_model->heads.begin()->first + target->second);
@@ -363,7 +364,9 @@ void LookaheadContext::record_recall(const cldnn::primitive_id& id, const std::v
     const size_t actual_k = actual.size() / tokens;
     for (size_t index = 0; index < actual.size(); ++index) {
         const auto first = predicted.begin() + index / actual_k * predicted_k;
-        recall.matched += std::find(first, first + predicted_k, actual[index]) != first + predicted_k;
+        if (std::find(first, first + predicted_k, actual[index]) != first + predicted_k) {
+            ++recall.matched;
+        }
     }
 }
 

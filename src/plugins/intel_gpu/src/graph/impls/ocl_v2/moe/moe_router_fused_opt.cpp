@@ -76,7 +76,7 @@ public:
     Stage::Ptr sigmoid_bias_topk = make_stage<MoeRouterSigmoidBiasTopK>();
 
     MoeRouterFusedImpl() : PrimitiveImplOCL(MoeRouterFusedOpt::get_type_info_static()) {}
-    MoeRouterFusedImpl(const program_node&, const RuntimeParams& params) : MoeRouterFusedImpl() {
+    MoeRouterFusedImpl(const program_node& /*node*/, const RuntimeParams& params) : MoeRouterFusedImpl() {
         auto desc = params.typed_desc<moe_router_fused>();
         if (desc->_config.routing_type == MoERouterFused::RoutingType::SOFTMAX) {
             add_stage(softmax_topk, params);

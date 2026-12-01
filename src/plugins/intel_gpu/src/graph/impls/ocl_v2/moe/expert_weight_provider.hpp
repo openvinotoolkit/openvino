@@ -52,7 +52,7 @@ class IExpertWeightProvider {
 public:
     virtual ~IExpertWeightProvider() = default;
     virtual std::shared_ptr<IExpertWeightProvider> clone() const = 0;
-    virtual void configure_routed_views(const RoutedWeightViews&, const RoutedWeightViews&) {}
+    virtual void configure_routed_views(const RoutedWeightViews& /*inputs*/, const RoutedWeightViews& /*slots*/) {}
 
     // Number of device-resident expert slots. 0 means fully resident (no bound on
     // how many experts can be addressed at once).
