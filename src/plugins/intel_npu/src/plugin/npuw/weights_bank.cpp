@@ -5,11 +5,12 @@
 #include "weights_bank.hpp"
 
 #include <algorithm>
-#include <limits>
-
 #include <cstdlib>
 #include <iostream>
+#include <limits>
+#include <map>
 
+#include "intel_npu/config/npuw.hpp"
 #include "logging.hpp"
 #include "openvino/core/parallel.hpp"
 #include "openvino/runtime/intel_npu/remote_properties.hpp"
@@ -19,6 +20,28 @@
 using ov::npuw::weights::Bank;
 using ov::npuw::weights::LazyTensor;
 using ov::npuw::weights::tensor_factory;
+
+using RemoteCtxCacheKey = std::string;
+using RemoteCtxCacheMap = std::map<RemoteCtxCacheKey, ov::SoPtr<ov::IRemoteContext>>;
+
+namespace {
+ov::SoPtr<ov::IRemoteContext> get_cached_remote_context(RemoteCtxCacheMap& remote_ctxs,
+                                                        const std::shared_ptr<const ov::ICore>& core,
+                                                        const std::string& device,
+                                                        const ov::AnyMap& params) {
+    auto key = ov::npuw::s11n::anyMapToString(params);
+    key.push_back('\0');
+    key += device;
+
+    if (const auto it = remote_ctxs.find(key); it != remote_ctxs.end()) {
+        return it->second;
+    }
+
+    auto context = params.empty() ? core->get_default_context(device) : core->create_context(device, params);
+    remote_ctxs.emplace(std::move(key), context);
+    return context;
+}
+}  // namespace
 
 class BankManager {
 public:
@@ -74,9 +97,10 @@ static void merge_tensor_params(std::optional<ov::AnyMap>& stored_params,
         return;
     }
 
-    // If the stored_params has already the property "ov::intel_npu::tensor_type" and 
+    // If the stored_params has already the property "ov::intel_npu::tensor_type" and
     // next params does not have it, we remove it from the stored_params to indicate it's must be cacheable
-    // and we must not optimize it, as a tensor shared by several closures stays cacheable if any of them is read by the host.
+    // and we must not optimize it, as a tensor shared by several closures stays cacheable if any of them is read by the
+    // host.
     const auto tensor_type = ov::intel_npu::tensor_type.name();
     if (new_params.count(tensor_type) == 0) {
         stored_params->erase(tensor_type);
@@ -158,10 +182,10 @@ struct TensorToAllocate {
     ov::AnyMap params;
 };
 
-void appendStat(Bank::Statistics &stat, const TensorToAllocate &st) {
+void appendStat(Bank::Statistics& stat, const TensorToAllocate& st) {
     if (st.params.count(ov::intel_npu::tensor_type.name())) {
         stat.values["non_coherent_mem_weights"]++;
-        stat.values["non_coherent_mem_bytes"]+= st.allocated_tensor.get_byte_size();
+        stat.values["non_coherent_mem_bytes"] += st.allocated_tensor.get_byte_size();
     }
     stat.values["total_weights"]++;
     stat.values["total_bytes"] += st.allocated_tensor.get_byte_size();
@@ -273,12 +297,12 @@ void Bank::evaluate_and_allocate_on_device(Bank::DeviceBank& device_bank,
 
     // Allocate memory sequentially - in order of UID
     const bool use_wc = wc_weights_requested();
+    RemoteCtxCacheMap remote_ctxs;
     for (auto&& allocated : uids_to_allocated) {
         if (!use_wc) {
             allocated.params.erase(ov::intel_npu::tensor_type.name());
         }
-        auto ctx = allocated.params.empty() ? m_core->get_default_context(device)
-                                            : m_core->create_context(device, allocated.params);
+        auto ctx = get_cached_remote_context(remote_ctxs, m_core, device, allocated.params);
         // The main difference here in comparison to the CPU path is that
         // we don't ask WeightSharingContextAccessor for creating the shared buffer beforehand,
         // because OpenVINO and NPU plugin do not provide an API for constructing a Host Tensor
@@ -288,14 +312,13 @@ void Bank::evaluate_and_allocate_on_device(Bank::DeviceBank& device_bank,
         //
         // Registration here is sequential under Bank::m_mutex. The CPU path uses a bank-scoped mutex because its
         // registration runs in parallel_for.
-        ov::Tensor tensor = tensor_factory(ctx, allocated.meta.type, allocated.meta.shape, nullptr);
+        ov::Tensor tensor = tensor_factory(ctx._ptr, allocated.meta.type, allocated.meta.shape, nullptr);
         this->register_tensor_as_shared_weight_source(allocated.uid, device, tensor);
         allocated = {allocated.meta, std::move(tensor), allocated.uid};
         appendStat(m_statistics[device], allocated);
     }
-    LOG_INFO("[NPUW_WC_WEIGHTS] bank '" << m_bank_name << "' on " << device << 
-             ": WC weights requested: " << (use_wc ? "yes" : "no") << 
-              m_statistics[device].to_string());
+    LOG_INFO("[NPUW_WC_WEIGHTS] bank '" << m_bank_name << "' on " << device << ": WC weights requested: "
+                                        << (use_wc ? "yes" : "no") << m_statistics[device].to_string());
 
     // Evaluate and copy into the device memory
     ov::parallel_for(uids_to_allocated.size(), [&](std::size_t idx) {
