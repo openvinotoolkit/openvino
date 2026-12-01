@@ -2103,6 +2103,101 @@ TEST_F(GQACompiledModelTest, PresentOutputLenReflectsTotalSeqLenEvenWhenPastInpu
     EXPECT_EQ(present_tensor->get_shape().at(2), 5u);  // total_seq_len, not the 16-capacity
 }
 
+// The plan_*() functions decide what happens to a dynamic-axis tensor and touch nothing,
+// so the decisions are checked here directly, without a request.
+TEST(GQATensorPlanTest, InputOfExactlyTheStaticShapeIsBoundDirectlyWithoutCopy) {
+    const ov::Shape static_shape{1, 2, 16, 16};
+    auto full = make_f16_kv_cache_tensor(static_shape);
+
+    for (const ov::npuw::gqa::InputTensor& input :
+         {ov::npuw::gqa::InputTensor{ov::npuw::gqa::InputFromCaller{full}},
+          ov::npuw::gqa::InputTensor{ov::npuw::gqa::InputPlaceholder{full}}}) {
+        const auto plan = ov::npuw::gqa::plan_input_sync(input, "past_keys_0", ov::element::f16, static_shape, 2);
+        const auto* bind = std::get_if<ov::npuw::gqa::BindDirectly>(&plan);
+        ASSERT_NE(bind, nullptr);
+        EXPECT_EQ(bind->tensor._ptr, full._ptr);
+    }
+}
+
+TEST(GQATensorPlanTest, ShorterOrUnsetInputIsPaddedAndCopied) {
+    const ov::Shape static_shape{1, 2, 16, 16};
+
+    const auto unset_plan =
+        ov::npuw::gqa::plan_input_sync(ov::npuw::gqa::InputUnset{}, "past_keys_0", ov::element::f16, static_shape, 2);
+    const auto* unset_copy = std::get_if<ov::npuw::gqa::CopyIntoPadding>(&unset_plan);
+    ASSERT_NE(unset_copy, nullptr);
+    EXPECT_FALSE(unset_copy->source);
+
+    auto shorter = make_f16_kv_cache_tensor({1, 2, 4, 16});
+    const auto short_plan = ov::npuw::gqa::plan_input_sync(ov::npuw::gqa::InputFromCaller{shorter},
+                                                           "past_keys_0",
+                                                           ov::element::f16,
+                                                           static_shape,
+                                                           2);
+    const auto* short_copy = std::get_if<ov::npuw::gqa::CopyIntoPadding>(&short_plan);
+    ASSERT_NE(short_copy, nullptr);
+    EXPECT_EQ(short_copy->source._ptr, shorter._ptr);
+}
+
+TEST(GQATensorPlanTest, InputThatDoesNotFitTheStaticPortIsRejected) {
+    const ov::Shape static_shape{1, 2, 16, 16};
+    const auto plan_for = [&](const ov::SoPtr<ov::ITensor>& tensor) {
+        return ov::npuw::gqa::plan_input_sync(ov::npuw::gqa::InputFromCaller{tensor},
+                                              "past_keys_0",
+                                              ov::element::f16,
+                                              static_shape,
+                                              2);
+    };
+    EXPECT_THROW(plan_for(make_f16_kv_cache_tensor({1, 2, 17, 16})), ov::Exception);  // longer than the capacity
+    EXPECT_THROW(plan_for(make_f16_kv_cache_tensor({1, 3, 4, 16})), ov::Exception);   // another dimension differs
+    EXPECT_THROW(plan_for(make_kv_cache_tensor({1, 2, 4, 16})), ov::Exception);       // f32, not f16
+}
+
+TEST(GQATensorPlanTest, ValidPresentLengthIsTheLongerOfPastAndTotalWithinCapacity) {
+    using ov::npuw::gqa::valid_present_length;
+    EXPECT_EQ(valid_present_length(16, std::nullopt, std::nullopt), 16u);
+    EXPECT_EQ(valid_present_length(16, 4, std::nullopt), 4u);
+    EXPECT_EQ(valid_present_length(16, std::nullopt, 5), 5u);
+    EXPECT_EQ(valid_present_length(16, 4, 7), 7u);
+    EXPECT_EQ(valid_present_length(16, 20, 3), 16u);
+}
+
+TEST(GQATensorPlanTest, PresentRefreshPlanFollowsTheStateOfTheOutput) {
+    namespace gqa = ov::npuw::gqa;
+    const size_t capacity = 16;
+    auto full = make_f16_kv_cache_tensor({1, 2, 16, 16});
+    auto sized = make_f16_kv_cache_tensor({1, 2, 8, 16});
+
+    // The inner model wrote into the caller's full-capacity tensor: never a copy.
+    EXPECT_TRUE(std::holds_alternative<gqa::LeaveAsIs>(
+        gqa::plan_present_refresh(gqa::PresentCallerFull{full}, capacity, 2, 4, 5)));
+
+    // Not caller-bound: the inner buffer itself when all of it is valid, a dense copy of
+    // the valid prefix otherwise -- whatever was published before.
+    for (const gqa::PresentTensor& present : {gqa::PresentTensor{gqa::PresentUnpublished{}},
+                                              gqa::PresentTensor{gqa::PresentInnerBuffer{full}},
+                                              gqa::PresentTensor{gqa::PresentPrivateCopy{sized}}}) {
+        EXPECT_TRUE(std::holds_alternative<gqa::ExposeInnerBuffer>(
+            gqa::plan_present_refresh(present, capacity, 2, std::nullopt, std::nullopt)));
+        const auto plan = gqa::plan_present_refresh(present, capacity, 2, 4, 5);
+        const auto* copy = std::get_if<gqa::CopyToPrivate>(&plan);
+        ASSERT_NE(copy, nullptr);
+        EXPECT_EQ(copy->length, 5u);
+    }
+
+    // Caller-bound and shorter: the valid length when the past length is known...
+    auto plan = gqa::plan_present_refresh(gqa::PresentCallerSized{sized}, capacity, 2, 4, std::nullopt);
+    const auto* to_caller = std::get_if<gqa::CopyToCaller>(&plan);
+    ASSERT_NE(to_caller, nullptr);
+    EXPECT_EQ(to_caller->tensor._ptr, sized._ptr);
+    EXPECT_EQ(to_caller->length, 4u);
+    // ...and the bound length when it is not, even if total_sequence_length says otherwise.
+    plan = gqa::plan_present_refresh(gqa::PresentCallerSized{sized}, capacity, 2, std::nullopt, 3);
+    to_caller = std::get_if<gqa::CopyToCaller>(&plan);
+    ASSERT_NE(to_caller, nullptr);
+    EXPECT_EQ(to_caller->length, 8u);
+}
+
 TEST(GQACompiledModelCopyKvCachePrefixTest, CopiesPrefixAlongAxis2LeftAligned) {
     // [N=1, H=2, S, E=3]: src has S1=2, dst has capacity S2=4.
     auto src = make_kv_cache_tensor({1, 2, 2, 3}, 0.f);
