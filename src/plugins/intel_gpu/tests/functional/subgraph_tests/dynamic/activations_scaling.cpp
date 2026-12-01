@@ -24,6 +24,7 @@
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/scaled_dot_product_attention.hpp"
 #include "openvino/op/slice.hpp"
+#include "openvino/op/softmax.hpp"
 #include "openvino/op/subtract.hpp"
 #include "openvino/op/transpose.hpp"
 #include "openvino/op/unsqueeze.hpp"
@@ -449,8 +450,11 @@ TEST_F(ActivationsScalingFakeQuantizeSDPA, smoke_Inference) {
     run();
 }
 
-// (floating-point attention mask input, value of the masked keys, mask normalized after a MatMul)
-using MaskWithPositionBiasParams = std::tuple<bool, float, bool>;
+// Normalization of the floating-point attention mask after a MatMul
+enum class MaskNormalization { none, rms, softmax };
+
+// (floating-point attention mask input, value of the masked keys, normalization of the mask after a MatMul)
+using MaskWithPositionBiasParams = std::tuple<bool, float, MaskNormalization>;
 
 // T5 adds an integer attention mask, turned into (1 - Convert(mask)) * lowest, to the relative position bias and feeds
 // the sum to SDPA as the attention mask. The activations scaling LPT run sees the mask arithmetic as a dequantization
@@ -460,11 +464,15 @@ using MaskWithPositionBiasParams = std::tuple<bool, float, bool>;
 // -4096 instead of lowest for the masked keys: the scale of the mask is then 8^4, a power of the activations scale
 // factor like a composed scale-up, but no scaled layer feeds the mask. The floating-point mask can also pass a MatMul
 // that repeats each mask value in a row and an RMS normalization of the rows, which gives the mask back: a scaled layer
-// then feeds the mask, but the RMS consumes its scale-up.
+// then feeds the mask, but the RMS consumes its scale-up. Or it passes a MatMul to the logits [20 * mask, 0] and a
+// Softmax over them, whose first probability is the mask for the attended keys (exactly 1) and 0.5 for the masked keys:
+// LPT moves no scale-up through a Softmax, so the scale-up of the MatMul stays in front of it and the probabilities carry
+// none. As the attended keys get exactly 1, the masked value can be lowest here.
 //
 //          input                       bucket        attention_mask
 //            |                           |                 |
-//     +------+------+          Gather(bias table)  [Convert or MatMul + RMS]
+//     +------+------+          Gather(bias table)  [Convert or MatMul + RMS
+//     |      |      |                    |         or MatMul + Softmax]
 //     |      |      |                    |                 |
 //  MatMul  MatMul  MatMul            Transpose       Subtract(1, x)
 //     |      |      |                    |                 |
@@ -483,10 +491,12 @@ class ActivationsScalingSDPAMaskWithPositionBias : public testing::WithParamInte
                                                    virtual public ov::test::SubgraphBaseTest {
 public:
     static std::string getTestCaseName(const testing::TestParamInfo<MaskWithPositionBiasParams>& obj) {
-        const auto& [float_mask, masked_value, normalized_mask] = obj.param;
+        const auto& [float_mask, masked_value, normalization] = obj.param;
         std::string name = float_mask ? "float_mask" : "integer_mask";
-        if (normalized_mask) {
+        if (normalization == MaskNormalization::rms) {
             name += "_after_rms";
+        } else if (normalization == MaskNormalization::softmax) {
+            name += "_after_softmax";
         }
         return masked_value == std::numeric_limits<float>::lowest() ? name : name + "_" + std::to_string(static_cast<int>(-masked_value));
     }
@@ -510,7 +520,7 @@ protected:
 
         const auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, inputDynamicShapes[0]);
         const auto bucket = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, inputDynamicShapes[1]);
-        const auto& [float_mask, masked_value, normalized_mask] = GetParam();
+        const auto& [float_mask, masked_value, normalization] = GetParam();
         const auto attention_mask = std::make_shared<ov::op::v0::Parameter>(float_mask ? ov::element::f32 : ov::element::i64, inputDynamicShapes[2]);
 
         int seed = 1;
@@ -536,18 +546,27 @@ protected:
 
         // Extended attention mask [batch, 1, 1, seq_len]: 0 for tokens to attend to, masked_value for padding
         std::shared_ptr<ov::Node> mask_values = attention_mask;
-        if (normalized_mask) {
-            // [batch, seq_len, 2] (the mask twice) x halves [2, mask_row_size], then x / sqrt(mean(x^2) + eps) over the
-            // rows, which the GPU plugin fuses into RMS: a row of ones becomes 1 up to eps, a row of zeros stays 0. The
-            // masked value is -4096 here: with lowest, the eps left in the reference mask would mask the attended keys.
+        if (normalization != MaskNormalization::none) {
             const auto column = std::make_shared<ov::op::v0::Unsqueeze>(attention_mask, ov::op::v0::Constant::create(ov::element::i64, {1}, {2}));
             const auto pair = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{column, column}, 2);
-            const auto halves = ov::op::v0::Constant::create(ov::element::f32, {2, mask_row_size}, std::vector<float>(2 * mask_row_size, 0.5f));
-            const auto rows = std::make_shared<ov::op::v0::MatMul>(pair, halves, false, false);
-            const auto square = std::make_shared<ov::op::v1::Power>(rows, ov::op::v0::Constant::create(ov::element::f32, {}, {2.f}));
-            const auto mean = std::make_shared<ov::op::v1::ReduceMean>(square, ov::op::v0::Constant::create(ov::element::i64, {1}, {-1}), true);
-            const auto mean_eps = std::make_shared<ov::op::v1::Add>(mean, ov::op::v0::Constant::create(ov::element::f32, {}, {1e-6f}));
-            const auto normalized = std::make_shared<ov::op::v1::Divide>(rows, std::make_shared<ov::op::v0::Sqrt>(mean_eps));
+            std::shared_ptr<ov::Node> normalized;
+            if (normalization == MaskNormalization::rms) {
+                // [batch, seq_len, 2] (the mask twice) x halves [2, mask_row_size], then x / sqrt(mean(x^2) + eps) over the
+                // rows, which the GPU plugin fuses into RMS: a row of ones becomes 1 up to eps, a row of zeros stays 0. The
+                // masked value is -4096 here: with lowest, the eps left in the reference mask would mask the attended keys.
+                const auto halves = ov::op::v0::Constant::create(ov::element::f32, {2, mask_row_size}, std::vector<float>(2 * mask_row_size, 0.5f));
+                const auto rows = std::make_shared<ov::op::v0::MatMul>(pair, halves, false, false);
+                const auto square = std::make_shared<ov::op::v1::Power>(rows, ov::op::v0::Constant::create(ov::element::f32, {}, {2.f}));
+                const auto mean = std::make_shared<ov::op::v1::ReduceMean>(square, ov::op::v0::Constant::create(ov::element::i64, {1}, {-1}), true);
+                const auto mean_eps = std::make_shared<ov::op::v1::Add>(mean, ov::op::v0::Constant::create(ov::element::f32, {}, {1e-6f}));
+                normalized = std::make_shared<ov::op::v1::Divide>(rows, std::make_shared<ov::op::v0::Sqrt>(mean_eps));
+            } else {
+                // [batch, seq_len, 2] (the mask twice) x {{10, 0}, {10, 0}} gives the logits [20 * mask, 0], and their Softmax
+                // the probabilities [1, e^-20] (1 / (1 + e^-20) rounds to 1 in f32 and f16) for a one, [0.5, 0.5] for a zero.
+                const auto weights = ov::op::v0::Constant::create(ov::element::f32, {2, 2}, {10.f, 0.f, 10.f, 0.f});
+                const auto logits = std::make_shared<ov::op::v0::MatMul>(pair, weights, false, false);
+                normalized = std::make_shared<ov::op::v8::Softmax>(logits, 2);
+            }
             mask_values = std::make_shared<ov::op::v8::Gather>(normalized,
                                                                ov::op::v0::Constant::create(ov::element::i64, {}, {0}),
                                                                ov::op::v0::Constant::create(ov::element::i64, {}, {2}));
@@ -607,10 +626,11 @@ TEST_P(ActivationsScalingSDPAMaskWithPositionBias, Inference) {
 
 INSTANTIATE_TEST_SUITE_P(smoke_ActivationsScalingSDPAMaskWithPositionBias,
                          ActivationsScalingSDPAMaskWithPositionBias,
-                         ::testing::Values(MaskWithPositionBiasParams{false, std::numeric_limits<float>::lowest(), false},
-                                           MaskWithPositionBiasParams{true, std::numeric_limits<float>::lowest(), false},
-                                           MaskWithPositionBiasParams{true, -4096.f, false},
-                                           MaskWithPositionBiasParams{true, -4096.f, true}),
+                         ::testing::Values(MaskWithPositionBiasParams{false, std::numeric_limits<float>::lowest(), MaskNormalization::none},
+                                           MaskWithPositionBiasParams{true, std::numeric_limits<float>::lowest(), MaskNormalization::none},
+                                           MaskWithPositionBiasParams{true, -4096.f, MaskNormalization::none},
+                                           MaskWithPositionBiasParams{true, -4096.f, MaskNormalization::rms},
+                                           MaskWithPositionBiasParams{true, std::numeric_limits<float>::lowest(), MaskNormalization::softmax}),
                          ActivationsScalingSDPAMaskWithPositionBias::getTestCaseName);
 
 // gamma * data / sqrt(mean(data^2) + eps) over the last axis, which the GPU plugin fuses into RMS
