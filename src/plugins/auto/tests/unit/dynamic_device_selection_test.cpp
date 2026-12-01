@@ -1205,7 +1205,7 @@ public:
         ON_CALL(*core, get_property(_, StrEq(ov::cache_path.name()), _))
             .WillByDefault(Return(ov::Any(std::filesystem::path())));
         ON_CALL(*core, create_compile_config(_, _))
-            .WillByDefault([this](const std::string& device, const ov::AnyMap& compile_config) {
+            .WillByDefault([](const std::string& device, const ov::AnyMap& compile_config) {
                 // as in Core, different devices never share a cache blob
                 ov::AnyMap key{{"TEST_CACHE_KEY_DEVICE", device}};
                 if (const auto id = compile_config.find(ov::device::id.name()); id != compile_config.end()) {
