@@ -56,6 +56,7 @@
 #include "openvino/op/group_normalization.hpp"
 #include "openvino/op/gru_cell.hpp"
 #include "openvino/op/gru_sequence.hpp"
+#include "openvino/op/log_softmax.hpp"
 #include "openvino/op/lstm_cell.hpp"
 #include "openvino/op/lstm_sequence.hpp"
 #include "openvino/op/multiply.hpp"
@@ -71,6 +72,7 @@
 #include "openvino/op/rnn_cell.hpp"
 #include "openvino/op/rnn_sequence.hpp"
 #include "openvino/op/scaled_dot_product_attention.hpp"
+#include "openvino/op/softmax.hpp"
 #include "openvino/op/subtract.hpp"
 #include "openvino/op/squeeze.hpp"
 #include "openvino/op/paged_attention.hpp"
@@ -991,8 +993,9 @@ void TransformationsPipeline::apply_activation_scaling_transformations(const std
         //   (b) meets a constant, or (c) has max|Z| > 64 (heuristic: the 0.02 test tolerance fails at 100), while no
         //       scaled layer (MatMul, Convolution, MOECompressed) feeds its data. Kept, it is no dequantization for the
         //       next Add, which then moves the scale-up of its other input.
-        // Data fed by a scaled layer carries a scale-up whose zero point is an activation bias, so it may move. A
-        // normalization consumes the scale-up; past other ops, e.g. Softmax, the dependency is a heuristic.
+        // Data fed by a scaled layer carries a scale-up whose zero point is an activation bias, so it may move. Data behind
+        // a normalization or (Log)Softmax carries none: the normalization consumes the scale-up (EliminateScalarMul), and
+        // LPT moves no dequantization through (Log)Softmax.
         // ActivationsScaling copies this PassConfig into its LPT run.
         const auto depends_on_scaled_layer = [](const ov::Output<ov::Node>& data) {
             bool found = false;
@@ -1003,10 +1006,16 @@ void TransformationsPipeline::apply_activation_scaling_transformations(const std
                 [&found](ov::Node* node) {
                     found = found || ov::is_type_any_of<ov::op::v0::MatMul, ov::op::v1::Convolution, ov::op::internal::MOECompressed>(node);
                 },
-                // Shapes, integer data and the output of a normalization carry no scale-up.
+                // Shapes, integer data and the output of a normalization or (Log)Softmax carry no scale-up.
                 [&found](ov::Node* node) {
                     return found ||
-                           ov::is_type_any_of<ov::op::util::ShapeOfBase, ov::op::internal::RMS, ov::op::v6::MVN, ov::op::v12::GroupNormalization>(node) ||
+                           ov::is_type_any_of<ov::op::util::ShapeOfBase,
+                                              ov::op::internal::RMS,
+                                              ov::op::v6::MVN,
+                                              ov::op::v12::GroupNormalization,
+                                              ov::op::v1::Softmax,
+                                              ov::op::v8::Softmax,
+                                              ov::op::v5::LogSoftmax>(node) ||
                            (ov::is_type<ov::op::v0::Convert>(node) && !node->get_input_element_type(0).is_real());
                 });
             return found;
