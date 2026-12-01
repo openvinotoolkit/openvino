@@ -126,9 +126,15 @@ class TRANSFORMATIONS_API DisableFP16CompForRopeAngles;
  * the match root.
  *
  * With bound_marks = false, the pass only marks the chains. The CPU plugin runs it so under bf16 inference, late in
- * its pipeline: there the marks are the "keep original precision" marker that Graph::EnforceInferencePrecision honors
- * node by node, nothing propagates them, and they are not copied to the nodes that replace a marked one (e.g. by
- * EinsumDecomposition or ConvertBroadcast3), which the late run marks again.
+ * its pipeline. A CPU node built from an operation whose conversion to f16 is disabled keeps its original precision,
+ * and Graph::EnforceInferencePrecision skips such a node: all its ports stay f32, and nothing propagates the mark, so
+ * only the marked nodes stay f32 (a disabled f32 -> bf16 conversion would instead seed an f32 region growing up to the
+ * nearest nodes it executes in bf16 for performance, e.g. MatMul, Convolution, RoPE or attention, the rotation of q/k
+ * included). MarkRopeInputsToKeepInMixedPrecision and DisableBF16CompForLtxVideoRopePattern use the same mark under
+ * bf16. The marks are not copied by copy_runtime_info: the late run marks again the nodes that replace marked ones
+ * earlier in the pipeline (e.g. EinsumDecomposition, ConvertBroadcast3), and ConvertMatMulToFC,
+ * FullyConnectedBiasFusion, AlignMatMulInputRanks, TransposeToReshape and ConvertToPowerStatic, which run later, copy
+ * them to the nodes that replace a marked one with copy_disabled_conversions.
  *
  * The GPU plugin keeps the direct Multiply -> Sin/Cos angles (float inputs) in f32 with
  * ov::intel_gpu::DisableFP16CompForDirectMultiplySinCos, with the same disable_conversion(f16) marks, and

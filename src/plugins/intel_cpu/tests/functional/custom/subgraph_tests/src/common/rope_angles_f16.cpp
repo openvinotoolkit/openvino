@@ -34,8 +34,9 @@
 namespace ov::test {
 
 // Rotary embedding whose cos/sin tables are built at run time from integer positions, as in LLM and encoder
-// exports, or from float positions. Under f16 inference the angle chain must stay f32 (positions beyond 2048 are not
-// exact in f16), while the rotation of q keeps f16.
+// exports, or from float positions. Under f16 (bf16) inference the angle chain must stay f32 (positions beyond 2048
+// (256) are not exact), while the rotation of q keeps the inference precision. Under bf16 the model ends with a MatMul,
+// which the CPU plugin executes in bf16, so that the rotation is not part of the graph tail kept in f32.
 enum class RopeAngleOp {
     MatMulTranspose,
     Multiply,
@@ -46,13 +47,14 @@ enum class RopeAngleOp {
     BroadcastV3,         // positions behind a v3 Broadcast (ModernBERT), converted by ConvertBroadcast3
 };
 
-using RopeAnglesF16Params = std::tuple<RopeAngleOp,  // angle operation
-                                       InputShape>;  // position_ids shape
+using RopeAnglesF16Params = std::tuple<RopeAngleOp,         // angle operation
+                                       InputShape,          // position_ids shape
+                                       ov::element::Type>;  // inference precision
 
 class RopeAnglesF16CPUTest : public testing::WithParamInterface<RopeAnglesF16Params>, public SubgraphBaseTest {
 public:
     static std::string getTestCaseName(const testing::TestParamInfo<RopeAnglesF16Params>& obj) {
-        const auto& [angle_op, shape] = obj.param;
+        const auto& [angle_op, shape, precision] = obj.param;
         std::ostringstream result;
         const char* ops[] = {"MatMulTranspose",
                              "Multiply",
@@ -61,7 +63,7 @@ public:
                              "FloatPositions",
                              "Einsum",
                              "BroadcastV3"};
-        result << ops[static_cast<int>(angle_op)] << "_";
+        result << ops[static_cast<int>(angle_op)] << "_" << precision << "_";
         result << "IS=" << ov::test::utils::partialShape2str({shape.first}) << "_TS=";
         for (const auto& item : shape.second) {
             result << ov::test::utils::vec2str(item) << "_";
@@ -75,11 +77,15 @@ protected:
     static constexpr int64_t FIRST_POSITION = 8192;
 
     void SetUp() override {
-        const auto& [angle_op, positions_shape] = GetParam();
+        const auto& [angle_op, positions_shape, precision] = GetParam();
         targetDevice = utils::DEVICE_CPU;
-        configuration.insert({ov::hint::inference_precision.name(), ov::element::f16});
-        // f16 angles give O(1) errors at these positions; f32 angles with an f16 rotation stay well under this
-        abs_threshold = 2e-2;
+        configuration.insert({ov::hint::inference_precision.name(), precision});
+        // From position 8192, the f16 (bf16) step is 8 (64): the positions, hence the angles, are off by up to 4 (32)
+        // times inv_freq rad, i.e. O(1) errors on cos/sin for the high frequencies. With f32 angles, |q| <= 1 and
+        // |cos|, |sin| <= 1, the rotation rounds q, cos/sin, each product and the sum by a relative 2^-11 (2^-8): the
+        // error stays under 2 * 3 * 2^-11 + 2 * 2^-11 = 4e-3 (2 * 3 * 2^-8 + 2 * 2^-8 = 3.1e-2; the identity MatMul
+        // reads the rotation already rounded to bf16).
+        abs_threshold = precision == ov::element::bf16 ? 5e-2 : 2e-2;
 
         const auto& length = positions_shape.first[1];
         InputShape q_shape{ov::PartialShape{1, static_cast<int64_t>(HEADS), length, 2 * HALF_DIM}, {}};
@@ -171,7 +177,9 @@ protected:
             }
             angles = std::make_shared<ov::op::v1::Multiply>(converted, freq);
         }
+        angles->set_friendly_name("rope_angles");
         auto table = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{angles, angles}, -1);
+        table->set_friendly_name("rope_table");
         auto head_axis = utils::make_constant(ov::element::i64, ov::Shape{1}, std::vector<int64_t>{1});
         auto cos = std::make_shared<ov::op::v0::Unsqueeze>(std::make_shared<ov::op::v0::Cos>(table), head_axis);
         auto sin = std::make_shared<ov::op::v0::Unsqueeze>(std::make_shared<ov::op::v0::Sin>(table), head_axis);
@@ -185,8 +193,18 @@ protected:
             ov::OutputVector{std::make_shared<ov::op::v0::Negative>(halves->output(1)), halves->output(0)},
             -1);
         rotated_half->set_friendly_name("rope_rotate_half");
-        auto rotated = std::make_shared<ov::op::v1::Add>(std::make_shared<ov::op::v1::Multiply>(q, cos),
-                                                         std::make_shared<ov::op::v1::Multiply>(rotated_half, sin));
+        std::shared_ptr<ov::Node> rotated =
+            std::make_shared<ov::op::v1::Add>(std::make_shared<ov::op::v1::Multiply>(q, cos),
+                                              std::make_shared<ov::op::v1::Multiply>(rotated_half, sin));
+        if (precision == ov::element::bf16) {
+            std::vector<float> identity(4 * HALF_DIM * HALF_DIM, 0.0f);
+            for (size_t i = 0; i < 2 * HALF_DIM; i++) {
+                identity[i * 2 * HALF_DIM + i] = 1.0f;
+            }
+            rotated = std::make_shared<ov::op::v0::MatMul>(
+                rotated,
+                utils::make_constant(ov::element::f32, ov::Shape{2 * HALF_DIM, 2 * HALF_DIM}, identity));
+        }
         function = std::make_shared<ov::Model>(ov::OutputVector{rotated},
                                                ov::ParameterVector{position_ids, q},
                                                "RopeAnglesF16");
@@ -210,17 +228,25 @@ protected:
                        utils::create_and_fill_tensor(ov::element::f32, targetInputStaticShapes[1], q_data)});
     }
 
-    // the accuracy check covers the f32 angles; check also that their f32 does not spread into the rotation of q
+    // The accuracy check covers the f32 angles. Under f16, check also that their f32 does not spread into the rotation
+    // of q. Under bf16, check that the table and the angle operation, when it is not fused away, stay f32; the
+    // precision of the rotation is not checked there: for a MatMul fed by a Convert of integers (MatMulTranspose),
+    // Graph::EnforceInferencePrecision keeps the whole subgraph down to the next MatMul in f32 on its own.
     void validate() override {
         SubgraphBaseTest::validate();
+        const bool bf16 = std::get<2>(GetParam()) == ov::element::bf16;
+        const std::string checked = bf16 ? "rope_table" : "rope_rotate_half";
         bool found = false;
         for (const auto& node : compiledModel.get_runtime_model()->get_ordered_ops()) {
             const auto& rt_info = node->get_rt_info();
+            const auto precision = rt_info.at(ov::exec_model_info::OUTPUT_PRECISIONS).as<std::string>();
             std::stringstream names(rt_info.at(ov::exec_model_info::ORIGINAL_NAMES).as<std::string>());
             for (std::string name; std::getline(names, name, ',');) {
-                if (name == "rope_rotate_half") {
+                if (name == checked) {
                     found = true;
-                    EXPECT_EQ(rt_info.at(ov::exec_model_info::OUTPUT_PRECISIONS).as<std::string>(), "f16");
+                    EXPECT_EQ(precision, bf16 ? "f32" : "f16") << name;
+                } else if (bf16 && name == "rope_angles") {
+                    EXPECT_EQ(precision, "f32") << name;
                 }
             }
         }
@@ -229,8 +255,9 @@ protected:
 };
 
 TEST_P(RopeAnglesF16CPUTest, CompareWithRefs) {
-    if (!ov::intel_cpu::hasHardwareSupport(ov::element::f16)) {
-        GTEST_SKIP() << "f16 inference precision is not supported on this platform";
+    const auto& precision = std::get<2>(GetParam());
+    if (!ov::intel_cpu::hasHardwareSupport(precision)) {
+        GTEST_SKIP() << precision << " inference precision is not supported on this platform";
     }
     run();
 }
@@ -251,7 +278,8 @@ INSTANTIATE_TEST_SUITE_P(smoke_RopeAnglesF16_CPU,
                                                               RopeAngleOp::FloatPositions,
                                                               RopeAngleOp::Einsum,
                                                               RopeAngleOp::BroadcastV3),
-                                            ::testing::ValuesIn(positions_shapes)),
+                                            ::testing::ValuesIn(positions_shapes),
+                                            ::testing::Values(ov::element::f16, ov::element::bf16)),
                          RopeAnglesF16CPUTest::getTestCaseName);
 
 }  // namespace
