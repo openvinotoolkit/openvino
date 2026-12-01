@@ -29,6 +29,7 @@
 #include "openvino/op/transpose.hpp"
 #include "openvino/op/unsqueeze.hpp"
 #include "openvino/op/variadic_split.hpp"
+#include "transformations/rt_info/disable_precision_conversion.hpp"
 
 namespace {
 using ov::test::InputShape;
@@ -882,4 +883,70 @@ INSTANTIATE_TEST_SUITE_P(smoke_ActivationsScalingShiftedAddInput,
                          ActivationsScalingShiftedAddInput,
                          ::testing::Combine(::testing::Values(true, false), ::testing::Values(size_t{0}, size_t{1})),
                          ActivationsScalingShiftedAddInput::getTestCaseName);
+
+// An activation that no scaled layer feeds is scaled and shifted by constants and normalized, RMS(x * 40 + 128). The
+// product exceeds the f16 range for |x| > 65504 / 40 (about 1638), x itself doesn't. The activations scaling LPT run moves
+// the scale through the Add, (x + 3.2) * 40, and EliminateScalarMul removes it in front of the RMS, rescaling eps. Kept,
+// the Add takes x * 40 in f16 and the RMS returns NaN. The test parameter keeps the Multiply and the Add in f32, so that a
+// Convert to f16 is between the Add and the RMS: kept, the Add gives a sum that the Convert overflows.
+//
+//         x
+//         |
+//    Multiply(40)
+//         |
+//      Add(128)
+//         |
+//     [Convert]   (the Multiply and the Add kept in f32)
+//         |
+//        RMS
+class ActivationsScalingConstantAddIntoRMS : public testing::WithParamInterface<bool>, virtual public ov::test::SubgraphBaseTest {
+public:
+    static std::string getTestCaseName(const testing::TestParamInfo<bool>& obj) {
+        return obj.param ? "f32_add" : "f16_add";
+    }
+
+protected:
+    static constexpr int64_t hidden_size = 64;
+
+    void SetUp() override {
+        targetDevice = ov::test::utils::DEVICE_GPU;
+        init_input_shapes({{{-1, -1, hidden_size}, {{1, 8, hidden_size}}}});
+        inType = outType = ov::element::f32;
+        abs_threshold = 0.02f;
+        configuration.insert(ov::hint::inference_precision(ov::element::f16));
+        configuration.insert(ov::hint::activations_scale_factor(8.f));
+
+        const auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, inputDynamicShapes[0]);
+        const auto product = std::make_shared<ov::op::v1::Multiply>(input, ov::op::v0::Constant::create(ov::element::f32, ov::Shape{}, {40.f}));
+        const auto sum = std::make_shared<ov::op::v1::Add>(product, ov::op::v0::Constant::create(ov::element::f32, ov::Shape{}, {128.f}));
+        if (GetParam()) {
+            ov::disable_conversion(product, ov::element::f16);
+            ov::disable_conversion(sum, ov::element::f16);
+        }
+
+        function =
+            std::make_shared<ov::Model>(ov::OutputVector{make_rms(sum, hidden_size, 2)}, ov::ParameterVector{input}, "ActivationsScalingConstantAddIntoRMS");
+    }
+
+    void generate_inputs(const std::vector<ov::Shape>& target_input_static_shapes) override {
+        inputs.clear();
+        const auto& model_inputs = function->inputs();
+        // values in [-2000, -1800] and [1800, 3000], all of them beyond 65504 / 40 in magnitude
+        ov::Tensor tensor(ov::element::f32, target_input_static_shapes[0]);
+        auto* data = tensor.data<float>();
+        for (size_t i = 0; i < tensor.get_size(); ++i) {
+            data[i] = i % 4 == 0 ? -2000.f + static_cast<float>(i % 5) * 50.f : 3000.f - static_cast<float>(i % 13) * 100.f;
+        }
+        inputs.insert({model_inputs[0].get_node_shared_ptr(), tensor});
+    }
+};
+
+TEST_P(ActivationsScalingConstantAddIntoRMS, Inference) {
+    run();
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke_ActivationsScalingConstantAddIntoRMS,
+                         ActivationsScalingConstantAddIntoRMS,
+                         ::testing::Values(false, true),
+                         ActivationsScalingConstantAddIntoRMS::getTestCaseName);
 } // namespace
