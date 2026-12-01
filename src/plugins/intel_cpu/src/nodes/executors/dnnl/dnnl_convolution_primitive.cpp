@@ -49,9 +49,12 @@
 #include "post_ops.hpp"
 #include "shape_inference/custom/convolution.hpp"
 #include "thread_pool_imp.hpp"
-#include "utils/arm_isa_support.h"
 #include "utils/debug_capabilities.h"
 #include "utils/general_utils.h"
+
+#if defined(OPENVINO_ARCH_ARM64) && defined(OV_CPU_WITH_ACL)
+#    include "utils/arm_isa_support.h"
+#endif
 
 namespace ov::intel_cpu {
 
