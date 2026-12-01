@@ -2,8 +2,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include "intel_gpu/plugin/remote_tensor.hpp"
-
 #include <algorithm>
 #include <cstdint>
 #include <memory>
@@ -11,6 +9,7 @@
 #include "intel_gpu/plugin/common_utils.hpp"
 #include "intel_gpu/plugin/plugin.hpp"
 #include "intel_gpu/plugin/remote_context.hpp"
+#include "intel_gpu/plugin/remote_tensor.hpp"
 #include "intel_gpu/runtime/itt.hpp"
 #include "intel_gpu/runtime/memory_caps.hpp"
 #include "openvino/core/memory_util.hpp"
@@ -39,22 +38,7 @@ namespace ov::intel_gpu {
 
 namespace {
 ov::Strides calculate_strides(const ov::Shape& shape, const ov::element::Type& element_type) {
-    ov::Strides strides{};
-    if (element_type.bitwidth() < 8) {
-        if (ov::util::can_compute_byte_strides(element_type, shape)) {
-            strides = ov::util::get_dense_byte_strides(element_type, shape);
-        }
-        return strides;
-    }
-
-    if (!shape.empty()) {
-        strides.resize(shape.size());
-        strides.back() = shape.back() == 0 ? 0 : element_type.size();
-        std::copy(shape.rbegin(), shape.rend() - 1, strides.rbegin() + 1);
-        std::partial_sum(strides.rbegin(), strides.rend(), strides.rbegin(), std::multiplies<size_t>());
-    }
-
-    return strides;
+    return ov::util::can_compute_byte_strides(element_type, shape) ? ov::util::get_dense_byte_strides(element_type, shape) : ov::Strides{};
 }
 
 struct MemWrapper {
