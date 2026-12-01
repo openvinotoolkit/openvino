@@ -280,13 +280,9 @@ std::shared_ptr<ov::Model> wrap_in_loop(const std::shared_ptr<ov::Model>& body_m
     return std::make_shared<ov::Model>(outputs, parameters);
 }
 
-class DisableFP16CompForRopeAnglesTest : public TransformationTestsF {
+// Checks the marks both ways and the bodies of If nodes; the tests register the passes
+class RopeAnglesMarksTest : public TransformationTestsF {
 public:
-    void SetUp() override {
-        TransformationTestsF::SetUp();
-        manager.register_pass<ov::pass::DisableFP16CompForRopeAngles>();
-    }
-
     void TearDown() override {
         TransformationTestsF::TearDown();
         if (test_skipped || HasFailure()) {
@@ -337,6 +333,23 @@ public:
             }
         }
         return counts;
+    }
+};
+
+class DisableFP16CompForRopeAnglesTest : public RopeAnglesMarksTest {
+public:
+    void SetUp() override {
+        RopeAnglesMarksTest::SetUp();
+        manager.register_pass<ov::pass::DisableFP16CompForRopeAngles>();
+    }
+};
+
+// Marks only, as the CPU plugin runs the pass under bf16
+class DisableFP16CompForRopeAnglesMarksOnlyTest : public RopeAnglesMarksTest {
+public:
+    void SetUp() override {
+        RopeAnglesMarksTest::SetUp();
+        manager.register_pass<ov::pass::DisableFP16CompForRopeAngles>(false);
     }
 };
 
@@ -683,41 +696,67 @@ TEST_F(DisableFP16CompForRopeAnglesTest, MarksConstantPositions) {
     model_ref = getModel(true);
 }
 
-// With integer constant positions, ConvertPrecision folds the cos table in f32 (in f16, the angles would be off by up
-// to 4 rad at these positions), and converts it to f16 in front of the f16 rotation.
-TEST(TransformationTests, DisableFP16CompForRopeAnglesFoldsConstantPositionsInFP32) {
-    const std::vector<int64_t> position_values{8191, 8193, 8195, 8197};
-    auto q = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{1, 4, half_dim});
-    auto positions = v0::Constant::create(ov::element::i64, ov::Shape{1, 4, 1}, position_values);
+namespace {
+
+constexpr int64_t first_constant_position = 8191;
+constexpr size_t constant_positions = 4;
+
+std::vector<float> cos_table() {
+    std::vector<float> values;
+    const auto frequencies = inv_freq();
+    for (size_t p = 0; p < constant_positions; ++p) {
+        for (size_t i = 0; i < half_dim; ++i) {
+            values.push_back(
+                std::cos(static_cast<float>(first_constant_position + 2 * static_cast<int64_t>(p)) * frequencies[i]));
+        }
+    }
+    return values;
+}
+
+// q * cos(Convert(positions) * inv_freq) with constant integer positions 8191, 8193, ...
+std::shared_ptr<ov::Model> getConstantPositionsModel() {
+    std::vector<int64_t> position_values;
+    for (size_t p = 0; p < constant_positions; ++p) {
+        position_values.push_back(first_constant_position + 2 * static_cast<int64_t>(p));
+    }
+    auto q = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{1, constant_positions, half_dim});
+    auto positions = v0::Constant::create(ov::element::i64, ov::Shape{1, constant_positions, 1}, position_values);
     auto freq = v0::Constant::create(ov::element::f32, ov::Shape{1, 1, half_dim}, inv_freq());
     auto angles = std::make_shared<v1::Multiply>(std::make_shared<v0::Convert>(positions, ov::element::f32), freq);
     auto rotated = std::make_shared<v1::Multiply>(q, std::make_shared<v0::Cos>(angles));
-    auto model = std::make_shared<ov::Model>(ov::OutputVector{rotated}, ov::ParameterVector{q});
+    return std::make_shared<ov::Model>(ov::OutputVector{rotated}, ov::ParameterVector{q});
+}
 
-    ov::pass::Manager manager;
-    manager.register_pass<ov::pass::DisableFP16CompForRopeAngles>();
-    manager.register_pass<ov::pass::ConvertPrecision>(precisions_map{{ov::element::f32, ov::element::f16}},
-                                                      type_to_fuse_map{},
-                                                      true);
-    manager.register_pass<ov::pass::ConstantFolding>();
-    manager.run_passes(model);
+// After ConvertPrecision: the f32 table converted to f16 in front of the f16 rotation of q
+std::shared_ptr<ov::Model> getConstantPositionsModelRef() {
+    auto q = std::make_shared<v0::Parameter>(ov::element::f16, ov::PartialShape{1, constant_positions, half_dim});
+    auto table = v0::Constant::create(ov::element::f32, ov::Shape{1, constant_positions, half_dim}, cos_table());
+    auto rotated = std::make_shared<v1::Multiply>(q, std::make_shared<v0::Convert>(table, ov::element::f16));
+    return std::make_shared<ov::Model>(ov::OutputVector{rotated}, ov::ParameterVector{q});
+}
 
-    // the f32 table is converted to f16 in front of the f16 rotation of q
-    const auto convert = ov::as_type_ptr<v0::Convert>(rotated->get_input_node_shared_ptr(1));
-    ASSERT_NE(convert, nullptr);
-    const auto table = ov::as_type_ptr<v0::Constant>(convert->get_input_node_shared_ptr(0));
-    ASSERT_NE(table, nullptr);
-    ASSERT_EQ(table->get_element_type(), ov::element::f32);
-    const auto values = table->cast_vector<float>();
-    const auto frequencies = inv_freq();
-    ASSERT_EQ(values.size(), position_values.size() * half_dim);
-    for (size_t p = 0; p < position_values.size(); ++p) {
-        for (size_t i = 0; i < half_dim; ++i) {
-            const auto expected = std::cos(static_cast<float>(position_values[p]) * frequencies[i]);
-            EXPECT_NEAR(values[p * half_dim + i], expected, 1e-5f)
-                << "position " << position_values[p] << ", frequency " << i;
-        }
+// DisableFP16CompForRopeAngles, ConvertPrecision(f32 -> f16) with the precision sensitive nodes kept in f32, and
+// ConstantFolding
+class DisableFP16CompForRopeAnglesFoldingTest : public TransformationTestsF {
+public:
+    void SetUp() override {
+        TransformationTestsF::SetUp();
+        comparator.enable(FunctionsComparator::CONST_VALUES);
+        manager.register_pass<ov::pass::DisableFP16CompForRopeAngles>();
+        manager.register_pass<ov::pass::ConvertPrecision>(precisions_map{{ov::element::f32, ov::element::f16}},
+                                                          type_to_fuse_map{},
+                                                          true);
+        manager.register_pass<ov::pass::ConstantFolding>();
     }
+};
+
+}  // namespace
+
+// With integer constant positions, ConvertPrecision folds the cos table in f32 (in f16, the angles would be off by up
+// to 4 rad at these positions), and converts it to f16 in front of the f16 rotation.
+TEST_F(DisableFP16CompForRopeAnglesFoldingTest, FoldsConstantPositionsInFP32) {
+    model = getConstantPositionsModel();
+    model_ref = getConstantPositionsModelRef();
 }
 
 // The angle chains in the body of a Loop, nested or not, are kept in f32 there; the Loop itself is not marked.
@@ -1024,21 +1063,29 @@ TEST_F(DisableFP16CompForRopeAnglesTest, MarksAngleChainsInIfBranches) {
                         make_model_ref(AngleForm::Multiply, true, ov::PartialShape{1, -1}));
 }
 
-// A change in a body is reported, and running again changes nothing.
-TEST(TransformationTests, DisableFP16CompForRopeAnglesReportsBodyChanges) {
-    const auto model = wrap_in_loop(make_model(AngleForm::Multiply, true, ov::PartialShape{1, -1}));
+// A change in a body is reported, and running again changes nothing (the return values are checked on a clone).
+TEST_F(DisableFP16CompForRopeAnglesTest, ReportsBodyChanges) {
+    model = wrap_in_loop(make_model(AngleForm::Multiply, true, ov::PartialShape{1, -1}));
+    model_ref = wrap_in_loop(make_model_ref(AngleForm::Multiply, true, ov::PartialShape{1, -1}));
+    const auto clone = model->clone();
     ov::pass::DisableFP16CompForRopeAngles pass;
-    EXPECT_TRUE(pass.run_on_model(model));
-    EXPECT_FALSE(pass.run_on_model(model));
+    EXPECT_TRUE(pass.run_on_model(clone));
+    EXPECT_FALSE(pass.run_on_model(clone));
 }
 
-// Only the insertion of boundary Converts changes the graph: marking alone (Sin/Cos feeding Results) is not reported.
-TEST(TransformationTests, DisableFP16CompForRopeAnglesDoesNotReportMarksOnly) {
-    const auto r = make_angles(AngleForm::Multiply, true, ov::PartialShape{1, -1});
-    const auto model = std::make_shared<ov::Model>(ov::OutputVector{r.sin, r.cos}, ov::ParameterVector{r.position_ids});
-    ov::pass::DisableFP16CompForRopeAngles pass;
-    EXPECT_FALSE(pass.run_on_model(model));
-    EXPECT_TRUE(ov::is_conversion_disabled(r.sin, ov::element::f16));
+// Only the insertion of Converts changes the graph: marking alone (Sin/Cos feeding Results) is not reported (the
+// return value is checked on a clone).
+TEST_F(DisableFP16CompForRopeAnglesTest, DoesNotReportMarksOnly) {
+    const auto getModel = [](bool reference) {
+        const auto r = make_angles(AngleForm::Multiply, true, ov::PartialShape{1, -1});
+        if (reference) {
+            mark_chain(r);
+        }
+        return std::make_shared<ov::Model>(ov::OutputVector{r.sin, r.cos}, ov::ParameterVector{r.position_ids});
+    };
+    model = getModel(false);
+    model_ref = getModel(true);
+    EXPECT_FALSE(ov::pass::DisableFP16CompForRopeAngles().run_on_model(model->clone()));
 }
 
 namespace {
@@ -1088,9 +1135,7 @@ std::shared_ptr<ov::Model> make_rotation_model(AngleForm form, bool sensitive_co
 // and EliminateConvert, as in the CPU plugin: the outcome is the same at top level and in a body. The inputs and
 // outputs are converted too (the plugin keeps them, which only adds Converts at the model boundaries; ConvertPrecision
 // always converts them in a body).
-class DisableFP16CompForRopeAnglesConvertPrecisionTest
-    : public TransformationTestsF,
-      public testing::WithParamInterface<std::tuple<AngleForm, bool>> {
+class RopeAnglesConvertPrecisionTest : public TransformationTestsF {
 public:
     void SetUp() override {
         TransformationTestsF::SetUp();
@@ -1100,7 +1145,12 @@ public:
                                                           true);
         manager.register_pass<ov::pass::EliminateConvert>();
     }
+};
 
+class DisableFP16CompForRopeAnglesConvertPrecisionTest
+    : public RopeAnglesConvertPrecisionTest,
+      public testing::WithParamInterface<std::tuple<AngleForm, bool>> {
+public:
     static std::string getTestCaseName(const testing::TestParamInfo<std::tuple<AngleForm, bool>>& info) {
         const auto& [form, in_loop] = info.param;
         const auto forms = angle_form_names;
@@ -1226,53 +1276,65 @@ TEST_F(DisableFP16CompForRopeAnglesCosSinSharingTest, KeepsCosSinSharing) {
     model_ref = getTwoLayerRopeModelRef();
 }
 
-// Float positions computed by the network: a Fourier head MatMul(LayerNorm(x + y), B) -> Sin, Cos. The angles are kept
-// in f32, and the LayerNorm reaches the angle MatMul through an unmarked Convert, so that ConvertPrecision does not
-// propagate the marks up to the residual stream: the residual Add and the LayerNorm stay in f16.
-TEST(TransformationTests, DisableFP16CompForRopeAnglesStopsMarksAtNetworkProducers) {
+namespace {
+
+std::shared_ptr<ov::Node> filled_constant(const ov::element::Type& type, const ov::Shape& shape, float value) {
+    return v0::Constant::create(type, shape, std::vector<float>(ov::shape_size(shape), value));
+}
+
+// A Fourier head on the residual stream: x + x @ W -> LayerNorm -> @ B -> Sin, Cos -> Concat -> @ W added to the
+// residual stream
+std::shared_ptr<ov::Model> getFourierHeadModel() {
     auto x = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{1, -1, 8});
-    auto residual = std::make_shared<v1::Add>(
-        x,
-        std::make_shared<v0::MatMul>(
-            x,
-            v0::Constant::create(ov::element::f32, ov::Shape{8, 8}, std::vector<float>(64, 0.1f))));
+    auto residual =
+        std::make_shared<v1::Add>(x, std::make_shared<v0::MatMul>(x, filled_constant(ov::element::f32, {8, 8}, 0.1f)));
     auto mvn =
         std::make_shared<ov::op::v6::MVN>(residual, i64_constant({-1}), true, 1e-5f, ov::op::MVNEpsMode::INSIDE_SQRT);
-    auto norm = std::make_shared<v1::Add>(
-        std::make_shared<v1::Multiply>(
-            mvn,
-            v0::Constant::create(ov::element::f32, ov::Shape{8}, std::vector<float>(8, 1.0f))),
-        v0::Constant::create(ov::element::f32, ov::Shape{8}, std::vector<float>(8, 0.0f)));
-    auto angles = std::make_shared<v0::MatMul>(
-        norm,
-        v0::Constant::create(ov::element::f32, ov::Shape{8, 4}, std::vector<float>(32, 3.0f)));
+    auto norm =
+        std::make_shared<v1::Add>(std::make_shared<v1::Multiply>(mvn, filled_constant(ov::element::f32, {8}, 1.0f)),
+                                  filled_constant(ov::element::f32, {8}, 0.0f));
+    auto angles = std::make_shared<v0::MatMul>(norm, filled_constant(ov::element::f32, {8, 4}, 3.0f));
     auto features = std::make_shared<v0::Concat>(
         ov::OutputVector{std::make_shared<v0::Sin>(angles), std::make_shared<v0::Cos>(angles)},
         -1);
     auto next = std::make_shared<v1::Add>(
         residual,
-        std::make_shared<v0::MatMul>(
-            features,
-            v0::Constant::create(ov::element::f32, ov::Shape{8, 8}, std::vector<float>(64, 0.1f))));
-    auto model = std::make_shared<ov::Model>(ov::OutputVector{next}, ov::ParameterVector{x});
+        std::make_shared<v0::MatMul>(features, filled_constant(ov::element::f32, {8, 8}, 0.1f)));
+    return std::make_shared<ov::Model>(ov::OutputVector{next}, ov::ParameterVector{x});
+}
 
-    ov::pass::Manager manager;
-    manager.register_pass<ov::pass::DisableFP16CompForRopeAngles>();
-    manager.register_pass<ov::pass::ConvertPrecision>(precisions_map{{ov::element::f32, ov::element::f16}},
-                                                      type_to_fuse_map{},
-                                                      true);
-    manager.run_passes(model);
+// After ConvertPrecision: the residual stream and the LayerNorm in f16, the angle MatMul, its weights and Sin/Cos in
+// f32
+std::shared_ptr<ov::Model> getFourierHeadModelRef() {
+    auto x = std::make_shared<v0::Parameter>(ov::element::f16, ov::PartialShape{1, -1, 8});
+    auto residual =
+        std::make_shared<v1::Add>(x, std::make_shared<v0::MatMul>(x, filled_constant(ov::element::f16, {8, 8}, 0.1f)));
+    auto mvn =
+        std::make_shared<ov::op::v6::MVN>(residual, i64_constant({-1}), true, 1e-5f, ov::op::MVNEpsMode::INSIDE_SQRT);
+    auto norm =
+        std::make_shared<v1::Add>(std::make_shared<v1::Multiply>(mvn, filled_constant(ov::element::f16, {8}, 1.0f)),
+                                  filled_constant(ov::element::f16, {8}, 0.0f));
+    auto angles = std::make_shared<v0::MatMul>(std::make_shared<v0::Convert>(norm, ov::element::f32),
+                                               filled_constant(ov::element::f32, {8, 4}, 3.0f));
+    auto features = std::make_shared<v0::Concat>(
+        ov::OutputVector{std::make_shared<v0::Convert>(std::make_shared<v0::Sin>(angles), ov::element::f16),
+                         std::make_shared<v0::Convert>(std::make_shared<v0::Cos>(angles), ov::element::f16)},
+        -1);
+    auto next = std::make_shared<v1::Add>(
+        residual,
+        std::make_shared<v0::MatMul>(features, filled_constant(ov::element::f16, {8, 8}, 0.1f)));
+    return std::make_shared<ov::Model>(ov::OutputVector{next}, ov::ParameterVector{x});
+}
 
-    EXPECT_EQ(angles->get_output_element_type(0), ov::element::f32);
-    for (const auto& node : ov::NodeVector{residual, mvn, norm, next}) {
-        EXPECT_EQ(node->get_output_element_type(0), ov::element::f16) << node;
-    }
-    // the stop and the boundaries are removed as no-op Converts
-    for (const auto& node : model->get_ordered_ops()) {
-        if (ov::is_type<v0::Convert>(node)) {
-            EXPECT_NE(node->get_input_element_type(0), node->get_output_element_type(0)) << node;
-        }
-    }
+}  // namespace
+
+// Float positions computed by the network: a Fourier head MatMul(LayerNorm(x + y), B) -> Sin, Cos. The angles are kept
+// in f32, and the LayerNorm reaches the angle MatMul through an unmarked Convert, so that ConvertPrecision does not
+// propagate the marks up to the residual stream: the residual Adds and the LayerNorm stay in f16, and the stop and the
+// boundaries are removed as no-op Converts.
+TEST_F(RopeAnglesConvertPrecisionTest, StopsMarksAtNetworkProducers) {
+    model = getFourierHeadModel();
+    model_ref = getFourierHeadModelRef();
 }
 
 // MatMul(MVN(x), B) -> Sin, Cos with float positions: the MVN reaches the angle MatMul through one unmarked Convert,
@@ -1541,50 +1603,75 @@ TEST_F(DisableFP16CompForRopeAnglesTest, MarksFloatSinCosThroughSeparateShapeOps
 }
 
 // Marks only (bound_marks = false, as under bf16 in the CPU plugin): the chain is marked, no Convert is inserted.
-TEST(TransformationTests, DisableFP16CompForRopeAnglesMarksOnlyWithoutBoundaries) {
-    const auto r = make_angles(AngleForm::ModernBert, true, ov::PartialShape{1, -1});
-    const auto model = make_rotation(r, r.cos, r.sin);
-    const auto count_converts = [&]() {
-        const auto ops = model->get_ordered_ops();
-        return std::count_if(ops.begin(), ops.end(), [](const std::shared_ptr<ov::Node>& node) {
-            return ov::is_type<v0::Convert>(node);
-        });
+TEST_F(DisableFP16CompForRopeAnglesMarksOnlyTest, MarksOnlyWithoutBoundaries) {
+    const auto getModel = [](bool reference) {
+        const auto r = make_angles(AngleForm::ModernBert, true, ov::PartialShape{1, -1});
+        if (reference) {
+            mark_chain(r);
+        }
+        return make_rotation(r, r.cos, r.sin);
     };
-    const auto converts = count_converts();
-    EXPECT_FALSE(ov::pass::DisableFP16CompForRopeAngles(false).run_on_model(model));
-    EXPECT_EQ(count_converts(), converts);
-    for (const auto& node : r.chain) {
-        EXPECT_TRUE(ov::is_conversion_disabled(node, ov::element::f16)) << node;
-    }
-    EXPECT_TRUE(ov::is_conversion_disabled(r.sin, ov::element::f16));
-    EXPECT_TRUE(ov::is_conversion_disabled(r.cos, ov::element::f16));
+    model = getModel(false);
+    model_ref = getModel(true);
 }
 
-// Under bf16 the CPU plugin runs the pass (marks only) after EinsumDecomposition and ConvertBroadcast3, which replace
-// marked ops without copying the marks: every operation from the positions to Sin/Cos ends up marked.
-TEST(TransformationTests, DisableFP16CompForRopeAnglesMarksDecomposedOps) {
-    for (const auto form : {AngleForm::Einsum, AngleForm::ModernBert}) {
-        const auto r = make_angles(form, true, ov::PartialShape{1, -1});
-        const auto model =
-            std::make_shared<ov::Model>(ov::OutputVector{r.sin, r.cos}, ov::ParameterVector{r.position_ids});
-        ov::pass::Manager manager;
+namespace {
+
+// The marks only run, EinsumDecomposition and ConvertBroadcast3, then the marks only run again
+class DisableFP16CompForRopeAnglesDecomposedOpsTest : public RopeAnglesMarksTest,
+                                                      public testing::WithParamInterface<AngleForm> {
+public:
+    void SetUp() override {
+        RopeAnglesMarksTest::SetUp();
         manager.register_pass<ov::pass::DisableFP16CompForRopeAngles>(false);
         manager.register_pass<ov::pass::EinsumDecomposition>();
         manager.register_pass<ov::pass::ConvertBroadcast3>();
         manager.register_pass<ov::pass::DisableFP16CompForRopeAngles>(false);
-        manager.run_passes(model);
-        size_t replaced = 0;
-        for (const auto& node : model->get_ordered_ops()) {
-            if (ov::is_type_any_of<v0::Constant, v0::Parameter, v0::Result>(node) ||
-                !node->get_output_element_type(0).is_real()) {
-                continue;
-            }
-            EXPECT_TRUE(ov::is_conversion_disabled(node, ov::element::f16))
-                << angle_form_names[static_cast<int>(form)] << ": " << node;
-            if (ov::is_type_any_of<v7::Einsum, v3::Broadcast>(node)) {
-                ++replaced;
-            }
-        }
-        EXPECT_EQ(replaced, 0) << "the op of the form is not replaced";
     }
+
+    static std::string getTestCaseName(const testing::TestParamInfo<AngleForm>& info) {
+        return angle_form_names[static_cast<int>(info.param)];
+    }
+};
+
+std::shared_ptr<ov::Model> getDecomposedOpsModel(AngleForm form) {
+    const auto r = make_angles(form, true, ov::PartialShape{1, -1});
+    return std::make_shared<ov::Model>(ov::OutputVector{r.sin, r.cos}, ov::ParameterVector{r.position_ids});
 }
+
+// The Einsum decomposed to Unsqueeze(positions) * Unsqueeze(inv_freq), the v3 Broadcast to positions * ones, all marked
+std::shared_ptr<ov::Model> getDecomposedOpsModelRef(AngleForm form) {
+    auto r = make_angles(form, true, ov::PartialShape{1, -1});
+    const auto& convert = r.chain[0];
+    if (form == AngleForm::Einsum) {
+        const auto& einsum = r.chain[1];
+        auto positions = std::make_shared<v0::Unsqueeze>(convert, i64_constant({2}));
+        auto frequencies = std::make_shared<v0::Unsqueeze>(einsum->input_value(1), i64_constant({0, 1}));
+        auto angles = std::make_shared<v1::Multiply>(positions, frequencies);
+        ov::replace_node(einsum, angles);
+        r.chain[1] = angles;
+        r.chain.insert(r.chain.end(), {positions, frequencies});
+    } else {
+        const auto& broadcast = r.chain[1];
+        auto ones =
+            std::make_shared<v1::Multiply>(convert, v0::Constant::create(ov::element::f32, ov::Shape{1, 1, 1}, {1.0f}));
+        ov::replace_node(broadcast, ones);
+        r.chain[1] = ones;
+    }
+    mark_chain(r);
+    return std::make_shared<ov::Model>(ov::OutputVector{r.sin, r.cos}, ov::ParameterVector{r.position_ids});
+}
+
+}  // namespace
+
+// Under bf16 the CPU plugin runs the pass (marks only) after EinsumDecomposition and ConvertBroadcast3, which replace
+// marked ops without copying the marks: every operation from the positions to Sin/Cos ends up marked.
+TEST_P(DisableFP16CompForRopeAnglesDecomposedOpsTest, MarksDecomposedOps) {
+    model = getDecomposedOpsModel(GetParam());
+    model_ref = getDecomposedOpsModelRef(GetParam());
+}
+
+INSTANTIATE_TEST_SUITE_P(TransformationTests,
+                         DisableFP16CompForRopeAnglesDecomposedOpsTest,
+                         testing::Values(AngleForm::Einsum, AngleForm::ModernBert),
+                         DisableFP16CompForRopeAnglesDecomposedOpsTest::getTestCaseName);
