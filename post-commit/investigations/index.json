@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 173,
+  "total": 174,
   "entries": [
     {
       "investigation_id": "2026-09-23-19-32-29-000-35899229472",
@@ -1738,6 +1738,15 @@
       "category": "Infrastructure",
       "signature_hash": "80cfa127185fbf3e",
       "commit_sha": "cb9ecb0c175d69465a5f188406ea28282588cc2f"
+    },
+    {
+      "investigation_id": "2026-12-01-05-13-34-831-46571846447",
+      "run_id": "46571846447",
+      "timestamp": "2026-12-01T05:13:34Z",
+      "title": "OpenVINO tokenizers wheel build fails: CMake FetchContent download of pcre2 release zip returns HTTP 618",
+      "category": "Network",
+      "signature_hash": "ccb160c523d99c6f",
+      "commit_sha": "8a0f2554c9b5c7ebe3ccd427fb30cf85d5325a94"
     }
   ]
 }

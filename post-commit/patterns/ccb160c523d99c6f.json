@@ -1,0 +1,19 @@
+{
+  "schema_version": "1.0",
+  "signature": "CMake FetchContent download of pcre2 release zip from github.com/release-assets.githubusercontent.com failed with HTTP 618 during py_build_cmake build of openvino_tokenizers wheel|Network",
+  "signature_hash": "ccb160c523d99c6f",
+  "title": "OpenVINO tokenizers wheel build fails: CMake FetchContent download of pcre2 release zip returns HTTP 618",
+  "category": "Network",
+  "count": 1,
+  "first_seen": "2026-12-01T05:13:34Z",
+  "last_seen": "2026-12-01T05:13:34Z",
+  "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/46571846447"
+  ],
+  "affected_commits": [
+    "8a0f2554c9b5c7ebe3ccd427fb30cf85d5325a94"
+  ],
+  "recent_timestamps": [
+    "2026-12-01T05:13:34Z"
+  ]
+}

@@ -1,0 +1,41 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-01-05-13-34-831-46571846447",
+  "timestamp": "2026-12-01T05:13:34Z",
+  "run_id": "46571846447",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/46571846447",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "commit_sha": "8a0f2554c9b5c7ebe3ccd427fb30cf85d5325a94",
+  "pr_number": "39398",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/39398",
+  "author": "azhai219",
+  "category": "Network",
+  "title": "OpenVINO tokenizers wheel build fails: CMake FetchContent download of pcre2 release zip returns HTTP 618",
+  "signature": "CMake FetchContent download of pcre2 release zip from github.com/release-assets.githubusercontent.com failed with HTTP 618 during py_build_cmake build of openvino_tokenizers wheel|Network",
+  "signature_hash": "ccb160c523d99c6f",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "OpenVINO tokenizers extension / OpenVINO tokenizers extension",
+      "conclusion": "failure",
+      "symptom": "pip build of openvino_tokenizers wheel fails during CMake configure because FetchContent cannot download the pcre2-10.48.zip release asset (HTTP 618 from release-assets.githubusercontent.com); downstream 'Upload OpenVINO tokenizers wheel' step then fails because no wheel file was produced"
+    }
+  ],
+  "key_errors": [
+    "gmake[2]: *** [CMakeFiles/pcre2-populate.dir/build.make:100: pcre2-populate-prefix/src/pcre2-populate-stamp/pcre2-populate-download] Error 1\nCMake Error at .../FetchContent.cmake:1918 (message):\n  Build step for pcre2 failed: 2\nsrc/CMakeLists.txt:195 (FetchContent_Populate)\nsrc/CMakeLists.txt:398 (ov_tokenizers_link_pcre2)",
+    "-- Using src='https://github.com/PCRE2Project/pcre2/releases/download/pcre2-10.48/pcre2-10.48.zip'\nCMake Error at pcre2-subbuild/.../download-pcre2-populate.cmake:163 (message):\n  Each download failed!\n    error: downloading '...pcre2-10.48.zip' failed\n          status_code: 22\n          status_string: \"HTTP response code said error\"",
+    "HTTP/2 302 -> location: https://release-assets.githubusercontent.com/github-production-release-asset/398251321/4e4f0607-3684-4860-a085-909530d02094?... (signed redirect URL)",
+    "HTTP/2 618\ncontent-length: 431\nThe requested URL returned error: 618",
+    "subprocess.CalledProcessError: Command ['cmake', ... ] returned non-zero exit status 1.\n##[error]No files were found with the provided path: /__w/openvino/openvino/build/*.whl. No artifacts will be uploaded."
+  ],
+  "root_cause": "The 'OpenVINO tokenizers extension' job builds the openvino_tokenizers Python wheel via py-build-cmake, whose CMakeLists.txt uses FetchContent_Populate to vendor the pcre2 10.48 source as a release zip directly from GitHub (src/CMakeLists.txt:195/398, ov_tokenizers_link_pcre2). curl followed the initial 302 redirect from github.com to the signed CDN URL on release-assets.githubusercontent.com, but that CDN request returned a non-standard HTTP status 618 ('The requested URL returned error: 618') with only 431 bytes of body, instead of serving the asset. This caused curl to report 'status_code: 22 / HTTP response code said error', aborting the CMake download step, failing 'pcre2-populate' configure, and failing the whole wheel build; the subsequent 'Upload OpenVINO tokenizers wheel' step then failed with 'No files were found' because no .whl was produced. The triggering commit (PR #39398, CPU irdft accuracy fix by azhai219) only touches src/plugins/intel_cpu RDFT/IRDFT CPU kernel code and is unrelated to the tokenizers build or its pcre2 dependency, confirming this is an external GitHub release-asset CDN flake, not a regression from the merged change.",
+  "reproduction_steps": "Not reliably reproducible locally; depends on a transient failure of GitHub's release-asset CDN (release-assets.githubusercontent.com). To approximate: cd openvino_tokenizers && pip wheel . -v (or run the py-build-cmake build directly) while the pcre2 FetchContent step is downloading https://github.com/PCRE2Project/pcre2/releases/download/pcre2-10.48/pcre2-10.48.zip; observe the same failure if the CDN returns a non-2xx/non-3xx status for the signed redirect URL (can be simulated by blocking/rate-limiting requests to release-assets.githubusercontent.com).",
+  "recommended_actions": [
+    "Add retry logic (e.g., CMake ExternalProject/FetchContent DOWNLOAD_EXTRACT_TIMESTAMP plus a wrapping retry script, or 'curl --retry') around the pcre2 FetchContent download in openvino_tokenizers/src/CMakeLists.txt so transient CDN errors (like this HTTP 618) don't immediately fail the whole build.",
+    "Mirror/vendor the pcre2-10.48.zip source archive in an internal artifact cache or proxy (similar to the PIP_INDEX_URL pip-proxy already used for Python packages) instead of fetching directly from github.com/release-assets.githubusercontent.com on every build.",
+    "Consider pinning a local copy of pcre2 as a git submodule or committing a checksum-verified mirror URL as a fallback FETCHCONTENT_SOURCE_DIR to avoid dependence on GitHub release-asset CDN availability.",
+    "Add a short automatic retry (2-3 attempts) for the 'Build tokenizers wheel (Linux and macOS)' step specifically, since this is an external-CDN flake class distinct from code regressions."
+  ],
+  "prevention_strategies": "Treat GitHub release-asset downloads performed during CMake FetchContent/ExternalProject steps as external-network dependencies prone to transient CDN failures (non-standard HTTP statuses, timeouts); add retry/backoff and/or an internal mirror for third-party source archives fetched this way (pcre2 and similarly-fetched dependencies), matching the existing pip-proxy pattern already used for PyPI packages in this pipeline.",
+  "historical_context": "No prior post-commit investigation or pattern record for a pcre2/FetchContent/release-assets.githubusercontent.com download failure was found in the knowledge base (searched investigations and patterns for 'pcre2', '618', 'FetchContent', 'release-assets'). This is a new network-flake signature distinct from previously recorded Network-category patterns, such as pattern 574040a2a362751d (apt-get mirror TCP connect timeouts) and investigation 2026-11-05-16-20-24-000-42056033667 (Electron binary fetch failure in the JS E2E test) -- both are different external dependencies (Ubuntu apt mirrors, Electron CDN) failing in unrelated jobs, confirming this CI pipeline has multiple independent external-download points (pip proxy, apt mirrors, Electron CDN, and now GitHub release assets) that each need their own retry/caching hardening."
+}
