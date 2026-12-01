@@ -94,7 +94,6 @@ OV_CONFIG_RELEASE_OPTION(ov::intel_gpu, weights_streaming_host_model_match, std:
 OV_CONFIG_RELEASE_INTERNAL_OPTION(ov::intel_gpu, weights_streaming_verbose, false, "Print the weight streaming plan and packed layout to stderr")
 OV_CONFIG_RELEASE_INTERNAL_OPTION(ov::intel_gpu, enable_mlir, false, "Enable/Disable MLIR/Graph-Compiler execution for supported subgraphs. Requires ENABLE_MLIR_FOR_GPU=ON at build time [EXPERIMENTAL, NOT PRODUCTION-READY]")
 OV_CONFIG_RELEASE_INTERNAL_OPTION(ov::intel_gpu, mlir_patterns, "", "Overrides the subgraph patterns compiled through MLIR/Graph-Compiler: \"name1=Type1,Type2;name2=Type3\", where each entry is a chain of consecutive op types, e.g. \"sdpa=ScaledDotProductAttention;mm_bias=MatMul,Add\" (SDPA and MatMul with bias post-op). Empty keeps the built-in default set, \"*\" matches every supported operation [EXPERIMENTAL, MAY CHANGE OR BE REMOVED]")
->>>>>>> 7a1705b91a0718b80e84baa3c7f4b876c716b7cd
 OV_CONFIG_DEBUG_GLOBAL_OPTION(ov::intel_gpu, help, false, "Print help message for all config options")
 OV_CONFIG_DEBUG_GLOBAL_OPTION(ov::intel_gpu, verbose, 0, "Enable logging for debugging purposes. The higher value the more verbose output. 0 - Disabled, 4 - Maximum verbosity")
 OV_CONFIG_DEBUG_GLOBAL_OPTION(ov::intel_gpu, verbose_color, true, "Enable coloring for verbose logs")
