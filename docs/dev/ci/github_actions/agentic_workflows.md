@@ -407,6 +407,14 @@ already carry the CI Doctor re-add marker comment). It uses the default `GITHUB_
 `actions: write`) for the re-run and status reads, and the `MERGE_QUEUE_TOKEN` secret for the re-queue
 (the default `GITHUB_TOKEN` cannot re-trigger `merge_group` check runs).
 
+Re-add also requires the live PR head to match the pre-analysis `pr-info.json` `head_sha`
+passed to the safe output. The latest queue add/remove timeline event must be a removal with
+reason `failed_checks`, a `beforeCommit` SHA matching the analysed run's synthetic merge-group
+`head_sha` (not the PR head SHA), and a timestamp no earlier than the
+analysed run's creation. New commits, manual removals, newer queue additions, and unavailable
+evidence skip re-add; API errors fail the job. `gh pr merge --match-head-commit` uses the
+investigated SHA rather than the current head, protecting against a push between the check and enqueue.
+
 **`propose-rerun-pattern.md`** defines the `propose-rerun-pattern` job
 ([`propose_rerun_pattern.py`](../../../../.github/scripts/agentic-workflows/propose_rerun_pattern.py)),
 the only path by which a new rerun search string can reach the workflow rerunner. It re-validates the

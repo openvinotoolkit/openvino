@@ -186,6 +186,10 @@ them — see below):
   card shows the right `[MQ]` / `[PC]` badge and uploads the correctly-named statistics artifact.
 - **Secrets** — new Teams/queue-style behavior may need dedicated secrets (e.g. `TEAMS_WEBHOOK_URL`,
   `MERGE_QUEUE_TOKEN`); the default `GITHUB_TOKEN` cannot re-trigger `merge_group` runs.
+- **MQ re-add safety** — pass the pre-analysis PR `head_sha`, never a refreshed head. Re-add
+  requires the latest queue event's `reason: failed_checks` and `beforeCommit` matching the
+  run's synthetic merge-group SHA, not the PR head. Manual removals and missing evidence
+  must not enqueue. See the remediation job documentation.
 - **Import ordering** (`ci-doctor-*.md` fragments) — gh-aw inlines imported bodies *before* the
   workflow's own body, in `imports:` order; workflow-specific text can therefore only follow the shared
   protocol, never interleave with it. Keep the `name:` frontmatter key so the fragment's H1 does not

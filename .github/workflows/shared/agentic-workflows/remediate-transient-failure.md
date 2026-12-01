@@ -21,6 +21,10 @@ safe-outputs:
           description: "Numeric ID of the analysed GitHub Actions workflow run (github.event.workflow_run.id for merge-queue triggers, or the run_id input for workflow_dispatch). Report as a numeric string."
           required: true
           type: string
+        head_sha:
+          description: "Full PR head SHA from the pre-analysis pr-info.json head_sha field, copied verbatim. Re-add is refused if the live PR head differs or the latest queue event is not a failed-check removal of the analysed merge group."
+          required: true
+          type: string
         repository:
           description: "The owner/repo of the repository that owns the analysed run (e.g. 'openvinotoolkit/openvino'). Defaults to the current repository when omitted."
           required: false
@@ -88,6 +92,14 @@ When invoked, the job:
      merge-queue branch) and posts an outcome comment carrying the re-add marker.
      Idempotent and loop-safe: it skips the PR when it is already merged, closed,
      a draft, or when a previous CI Doctor re-add marker comment is present.
+     It also requires the live PR head to match the supplied pre-investigation
+     `head_sha`, and the latest queue add/remove event to be a removal with
+     reason `failed_checks`, a `beforeCommit` SHA matching the analysed run's
+     synthetic merge-group `head_sha` (not the PR head), and a timestamp no
+     earlier than the analysed run's creation. Manual removals, new commits,
+     newer queue additions, and missing evidence all skip re-add. API errors
+     fail the job. The enqueue uses `--match-head-commit` with the investigated
+     SHA so a concurrent push cannot enqueue a different commit.
    - **`merged`** / **`unknown`** — takes no action (fail safe).
 
 It uses two tokens: the default `GITHUB_TOKEN` (with `actions: write`) re-runs the

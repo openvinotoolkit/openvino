@@ -282,7 +282,7 @@ Call the `remediate_transient_failure` safe-output tool **only** when your Root 
 
 When you call `remediate_transient_failure`, the job resolves the PR behind the analysed run, reads its **live** merge-queue status at action time, and picks the remedy itself:
 - **PR still in the queue** (or no PR is associated) → it re-runs only the failed jobs.
-- **PR dropped from the queue** → it re-adds the PR to the merge queue (idempotent: it skips PRs that are already merged, closed, draft, or previously re-added).
+- **PR dropped from the queue** → it re-adds only if the PR head is unchanged since pre-analysis and the latest queue event confirms a failed-check removal of the analysed run's merge group. Manual removals and missing evidence skip re-add, as do PRs already merged, closed, draft, or previously re-added.
 - **PR already merged, or status indeterminate** → it takes no action (fail safe).
 
 Call it **at most once** per investigation. It re-runs only the **failed** jobs (passing jobs are untouched) and refuses to re-run a run already on its second attempt, to avoid restart loops.
@@ -290,6 +290,7 @@ Call it **at most once** per investigation. It re-runs only the **failed** jobs 
 Provide:
 
 - **`run_id`** (required) — Numeric ID of the analysed run: `${{ github.event.workflow_run.id }}` for merge-queue triggers, or the `run_id` input for `workflow_dispatch`. Pass as a numeric string.
+- **`head_sha`** (required) — Copy `head_sha` verbatim from the pre-collected `/tmp/gh-aw/agent/ci-doctor/pr-info.json`. Never fetch a newer head SHA for this call. If no PR head SHA was collected, do not request remediation.
 - **`repository`** (optional) — `owner/repo` of the analysed run. Omit to default to the current repository.
 - **`reason`** (required) — One-line justification for why the failure is transient, matching the cause identified in the investigation.
 
