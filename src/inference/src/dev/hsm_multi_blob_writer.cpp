@@ -117,7 +117,7 @@ std::span<std::byte> MultiBlobWriter::next_buffer(size_t size) {
     if (size == 0) {
         return {};
     } else {
-        m_map = ov::load_mmap_object(m_path, *start, size, false, ov::MmapMode::READ_WRITE);
+        m_map = ov::load_mmap_object(m_path, *start, size, ov::MmapMode::READ_WRITE);
         return {m_map->data(), size};
     }
 }
