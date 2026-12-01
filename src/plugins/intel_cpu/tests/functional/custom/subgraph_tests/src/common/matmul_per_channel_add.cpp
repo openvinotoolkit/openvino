@@ -8,6 +8,7 @@
 #include "openvino/op/matmul.hpp"
 #include "shared_test_classes/base/ov_subgraph.hpp"
 #include "utils/cpu_test_utils.hpp"
+#include "utils/precision_support.h"
 
 using namespace CPUTestUtils;
 
@@ -28,6 +29,9 @@ protected:
     void SetUp() override {
         targetDevice = utils::DEVICE_CPU;
         const auto infPrec = this->GetParam();
+        if (infPrec == ov::element::f16 && !ov::intel_cpu::hasHardwareSupport(ov::element::f16)) {
+            GTEST_SKIP() << "Host does not support f16.";
+        }
         configuration.insert({ov::hint::inference_precision(infPrec)});
 
         if (infPrec == ov::element::f16) {
