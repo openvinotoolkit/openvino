@@ -18,6 +18,7 @@
 #include "openvino/op/equal.hpp"
 #include "openvino/op/gather.hpp"
 #include "openvino/op/greater_eq.hpp"
+#include "openvino/op/less.hpp"
 #include "openvino/op/maximum.hpp"
 #include "openvino/op/minimum.hpp"
 #include "openvino/op/range.hpp"
@@ -45,6 +46,7 @@ namespace v13 = ov::op::v13;
 using MLAInputs = ov::op::internal::MultiHeadLatentAttentionInputs;
 
 namespace {
+namespace mla {
 // Finite masked-logit fill: a fully masked row must not softmax to NaN.
 float finite_lowest(const ov::element::Type& type) {
     if (type == ov::element::f16)
@@ -61,6 +63,7 @@ std::shared_ptr<v0::Constant> i64_const(const std::vector<int64_t>& values) {
 std::shared_ptr<v0::Constant> i64_scalar(int64_t value) {
     return v0::Constant::create(ov::element::i64, ov::Shape{}, {value});
 }
+}  // namespace mla
 }  // namespace
 
 ov::pass::MultiHeadLatentAttentionDecomposition::MultiHeadLatentAttentionDecomposition() {
@@ -72,7 +75,13 @@ ov::pass::MultiHeadLatentAttentionDecomposition::MultiHeadLatentAttentionDecompo
         if (node == nullptr || transformation_callback(node)) {
             return false;
         }
-        ov::replace_node(node, decompose(node));
+        auto outputs = decompose(node);
+        ov::copy_runtime_info(node, get_new_nodes());
+        for (size_t i = 0; i < outputs.size(); ++i) {
+            outputs[i].get_node_shared_ptr()->set_friendly_name(
+                i == 0 ? node->get_friendly_name() : node->get_friendly_name() + "." + std::to_string(i));
+        }
+        ov::replace_node(node, outputs);
         return true;
     };
 
@@ -95,10 +104,10 @@ ov::OutputVector ov::pass::MultiHeadLatentAttentionDecomposition::decompose(
     const auto& q_ps = query.get_partial_shape();
     const bool single_batch = q_ps.rank().is_static() && q_ps[0].is_static() && q_ps[0].get_length() == 1;
 
-    const auto zero = register_new_node(i64_const({0}));
-    const auto one = register_new_node(i64_const({1}));
-    const auto two = register_new_node(i64_const({2}));
-    const auto three = register_new_node(i64_const({3}));
+    const auto zero = register_new_node(mla::i64_const({0}));
+    const auto one = register_new_node(mla::i64_const({1}));
+    const auto two = register_new_node(mla::i64_const({2}));
+    const auto three = register_new_node(mla::i64_const({3}));
 
     // ORT row bookkeeping: total_rows = seqlens_k + 1; a first prompt (S == total) starts at row 0 even when
     // right-padded, otherwise the S new rows are the last ones: past_rows = total_rows - S.
@@ -127,50 +136,61 @@ ov::OutputVector ov::pass::MultiHeadLatentAttentionDecomposition::decompose(
         // Attend only to the filled rows: a preallocated buffer may be far larger than total.
         cache = register_new_node<v8::Slice>(present, zero, total, one, two);
     }
+    const auto kv_len =
+        register_new_node<v0::Squeeze>(register_new_node<v8::Gather>(register_new_node<v3::ShapeOf>(cache), two, zero));
+    const auto key_pos = register_new_node<v4::Range>(register_new_node(mla::i64_scalar(0)),
+                                                      kv_len,
+                                                      register_new_node(mla::i64_scalar(1)),
+                                                      ov::element::i64);
+    if (!single_batch) {
+        // Rows at or beyond a batch entry's total_rows are unwritten capacity: zero them so a NaN there cannot reach
+        // the attention through the masked (not skipped) scores. present_kv keeps its own copy untouched.
+        const auto valid_rows = register_new_node<v1::Less>(
+            register_new_node<v1::Reshape>(key_pos, mla::i64_const({1, 1, -1, 1}), false),
+            register_new_node<v1::Reshape>(total_rows, mla::i64_const({-1, 1, 1, 1}), false));
+        cache = register_new_node<v1::Select>(
+            valid_rows,
+            cache,
+            register_new_node(v0::Constant::create(cache.get_element_type(), ov::Shape{}, {0})));
+    }
     const auto value = register_new_node<v8::Slice>(cache,
-                                                    register_new_node(i64_const({v_offset})),
-                                                    register_new_node(i64_const({v_offset + v_head_size})),
+                                                    register_new_node(mla::i64_const({v_offset})),
+                                                    register_new_node(mla::i64_const({v_offset + v_head_size})),
                                                     one,
                                                     three);
 
     // Causal mask [B | 1, 1, S, T]: query row i sees key j iff j < min(past_rows + i + 1, total_rows).
-    const auto kv_len =
-        register_new_node<v0::Squeeze>(register_new_node<v8::Gather>(register_new_node<v3::ShapeOf>(cache), two, zero));
-    const auto key_pos = register_new_node<v4::Range>(register_new_node(i64_scalar(0)),
-                                                      kv_len,
-                                                      register_new_node(i64_scalar(1)),
-                                                      ov::element::i64);
     const auto query_pos =
-        register_new_node<v0::Unsqueeze>(register_new_node<v4::Range>(register_new_node(i64_scalar(0)),
+        register_new_node<v0::Unsqueeze>(register_new_node<v4::Range>(register_new_node(mla::i64_scalar(0)),
                                                                       register_new_node<v0::Squeeze>(seq_len),
-                                                                      register_new_node(i64_scalar(1)),
+                                                                      register_new_node(mla::i64_scalar(1)),
                                                                       ov::element::i64),
                                          one);  // [S, 1]
     const auto per_batch = [&](const ov::Output<ov::Node>& lengths) -> ov::Output<ov::Node> {
         return single_batch ? lengths
-                            : register_new_node<v1::Reshape>(lengths, i64_const({-1, 1, 1, 1}), false)->output(0);
+                            : register_new_node<v1::Reshape>(lengths, mla::i64_const({-1, 1, 1, 1}), false)->output(0);
     };
     const auto limit = register_new_node<v1::Minimum>(
         register_new_node<v1::Add>(register_new_node<v1::Add>(query_pos, per_batch(past_rows)), one),
         per_batch(total_rows));
     ov::Output<ov::Node> masked = register_new_node<v1::GreaterEqual>(key_pos, limit);
     if (single_batch) {
-        masked = register_new_node<v0::Unsqueeze>(masked, i64_const({0, 1}));
+        masked = register_new_node<v0::Unsqueeze>(masked, mla::i64_const({0, 1}));
     }
     const auto mask = register_new_node<v1::Select>(
         masked,
-        register_new_node(v0::Constant::create(q_type, ov::Shape{}, {finite_lowest(q_type)})),
+        register_new_node(v0::Constant::create(q_type, ov::Shape{}, {mla::finite_lowest(q_type)})),
         register_new_node(v0::Constant::create(q_type, ov::Shape{}, {0})));
 
     // [B, S, N * D] -> [B, N, S, D]
-    const auto perm = register_new_node(i64_const({0, 2, 1, 3}));
-    const auto q_4d =
-        register_new_node<v1::Transpose>(register_new_node<v1::Reshape>(query, i64_const({0, 0, num_heads, -1}), true),
-                                         perm);
+    const auto perm = register_new_node(mla::i64_const({0, 2, 1, 3}));
+    const auto q_4d = register_new_node<v1::Transpose>(
+        register_new_node<v1::Reshape>(query, mla::i64_const({0, 0, num_heads, -1}), true),
+        perm);
     const auto attn = make_sdpa(q_4d, cache, value, mask, node->get_scale());
     // [B, N, S, Dv] -> [B, S, N * Dv]
     const auto output = register_new_node<v1::Reshape>(register_new_node<v1::Transpose>(attn, perm),
-                                                       i64_const({0, 0, num_heads * v_head_size}),
+                                                       mla::i64_const({0, 0, num_heads * v_head_size}),
                                                        true);
     return {output, present};
 }
@@ -181,8 +201,8 @@ ov::Output<ov::Node> ov::pass::MultiHeadLatentAttentionDecomposition::construct_
     const ov::Output<ov::Node>& past_rows,
     const ov::Output<ov::Node>& total,
     bool single_batch) {
-    const auto zero = register_new_node(i64_const({0}));
-    const auto two = register_new_node(i64_const({2}));
+    const auto zero = register_new_node(mla::i64_const({0}));
+    const auto two = register_new_node(mla::i64_const({2}));
 
     // present rows = max(total, L): unchanged for a preallocated buffer, + S for a growing cache.
     ov::Output<ov::Node> buffer = past;
@@ -197,9 +217,9 @@ ov::Output<ov::Node> ov::pass::MultiHeadLatentAttentionDecomposition::construct_
         const auto past_len = register_new_node<v8::Gather>(past_shape, two, zero);
         const auto extra = register_new_node<v1::Subtract>(register_new_node<v1::Maximum>(total, past_len), past_len);
         const auto tail_shape = register_new_node<v0::Concat>(
-            ov::OutputVector{register_new_node<v8::Gather>(past_shape, register_new_node(i64_const({0, 1})), zero),
+            ov::OutputVector{register_new_node<v8::Gather>(past_shape, register_new_node(mla::i64_const({0, 1})), zero),
                              extra,
-                             register_new_node<v8::Gather>(past_shape, register_new_node(i64_const({3})), zero)},
+                             register_new_node<v8::Gather>(past_shape, register_new_node(mla::i64_const({3})), zero)},
             0);
         const auto tail = register_new_node<v3::Broadcast>(
             register_new_node(v0::Constant::create(past.get_element_type(), ov::Shape{}, {0})),
@@ -209,9 +229,9 @@ ov::Output<ov::Node> ov::pass::MultiHeadLatentAttentionDecomposition::construct_
 
     const auto key_shape = register_new_node<v3::ShapeOf>(key);
     const auto seq_len = register_new_node<v0::Squeeze>(register_new_node<v8::Gather>(key_shape, two, zero));
-    const auto steps = register_new_node<v4::Range>(register_new_node(i64_scalar(0)),
+    const auto steps = register_new_node<v4::Range>(register_new_node(mla::i64_scalar(0)),
                                                     seq_len,
-                                                    register_new_node(i64_scalar(1)),
+                                                    register_new_node(mla::i64_scalar(1)),
                                                     ov::element::i64);  // [S]
     if (single_batch) {
         // Rows [past_rows, past_rows + S) along axis 2: the DMA-friendly in-place write plugins expect.
@@ -222,24 +242,24 @@ ov::Output<ov::Node> ov::pass::MultiHeadLatentAttentionDecomposition::construct_
     // Per-batch rows: indices [B, S, 3] = (b, 0, past_rows[b] + s), updates [B, S, D].
     const auto batch = register_new_node<v8::Gather>(key_shape, zero, zero);
     const auto rows =
-        register_new_node<v1::Add>(register_new_node<v0::Unsqueeze>(past_rows, register_new_node(i64_const({1}))),
+        register_new_node<v1::Add>(register_new_node<v0::Unsqueeze>(past_rows, register_new_node(mla::i64_const({1}))),
                                    steps);  // [B, S]
     const auto rows_shape = register_new_node<v3::ShapeOf>(rows);
     const auto batch_idx = register_new_node<v3::Broadcast>(
-        register_new_node<v0::Unsqueeze>(register_new_node<v4::Range>(register_new_node(i64_scalar(0)),
+        register_new_node<v0::Unsqueeze>(register_new_node<v4::Range>(register_new_node(mla::i64_scalar(0)),
                                                                       register_new_node<v0::Squeeze>(batch),
-                                                                      register_new_node(i64_scalar(1)),
+                                                                      register_new_node(mla::i64_scalar(1)),
                                                                       ov::element::i64),
-                                         register_new_node(i64_const({1}))),
+                                         register_new_node(mla::i64_const({1}))),
         rows_shape);
-    const auto head_idx = register_new_node<v3::Broadcast>(register_new_node(i64_scalar(0)), rows_shape);
-    const auto last = register_new_node(i64_const({-1}));
+    const auto head_idx = register_new_node<v3::Broadcast>(register_new_node(mla::i64_scalar(0)), rows_shape);
+    const auto last = register_new_node(mla::i64_const({-1}));
     const auto indices =
         register_new_node<v0::Concat>(ov::OutputVector{register_new_node<v0::Unsqueeze>(batch_idx, last),
                                                        register_new_node<v0::Unsqueeze>(head_idx, last),
                                                        register_new_node<v0::Unsqueeze>(rows, last)},
                                       -1);
-    const auto updates = register_new_node<v0::Squeeze>(key, register_new_node(i64_const({1})));
+    const auto updates = register_new_node<v0::Squeeze>(key, register_new_node(mla::i64_const({1})));
     return register_new_node<v3::ScatterNDUpdate>(buffer, indices, updates);
 }
 
