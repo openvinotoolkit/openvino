@@ -36,6 +36,10 @@ struct TPGather : public ImplementationManager {
         if (!one_of(in_layout.format, supported_fmts) || !one_of(out_layout.format, supported_fmts)) {
             return false;
         }
+        // The recorder copies dense rows out of and into both buffers.
+        if (in_layout.data_padding || out_layout.data_padding || in_layout.data_padding.is_dynamic() || out_layout.data_padding.is_dynamic()) {
+            return false;
+        }
         return one_of(in_layout.data_type, supported_types) && in_layout.data_type == out_layout.data_type;
     }
 };
