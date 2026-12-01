@@ -6,9 +6,10 @@
 
 #include <algorithm>
 #include <chrono>
-#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iostream>
+#include <sstream>
 #include <string>
 #include <unordered_set>
 
@@ -78,32 +79,20 @@ static std::string format_stats(const char* name, const LRUCache::DurationStats&
 
 LRUCache::~LRUCache() {
     if (metrics_enabled()) {
-        std::fprintf(stderr,
-                     "LES_CACHE_METRICS prefetch_resident=%llu prefetch_loads=%llu prefetch_used=%llu "
-                     "demand_ready=%llu demand_inflight=%llu demand_missing=%llu\n",
-                     static_cast<unsigned long long>(prefetch_resident),
-                     static_cast<unsigned long long>(prefetch_loads),
-                     static_cast<unsigned long long>(prefetch_used),
-                     static_cast<unsigned long long>(demand_ready),
-                     static_cast<unsigned long long>(demand_inflight),
-                     static_cast<unsigned long long>(demand_missing));
-        std::fprintf(stderr,
-                     "LES_PREFETCH_TIMING layer=%s need_resident=%llu need_prefetch_ready=%llu need_prefetch_copying=%llu "
-                     "need_prefetch_queued=%llu need_demand_inflight=%llu need_missing=%llu prefetch_cancelled=%llu %s %s %s %s %s %s\n",
-                     m_name.empty() ? "-" : m_name.c_str(),
-                     static_cast<unsigned long long>(need_resident),
-                     static_cast<unsigned long long>(need_prefetch_ready),
-                     static_cast<unsigned long long>(need_prefetch_copying),
-                     static_cast<unsigned long long>(need_prefetch_queued),
-                     static_cast<unsigned long long>(need_demand_inflight),
-                     static_cast<unsigned long long>(need_missing),
-                     static_cast<unsigned long long>(prefetch_cancelled),
-                     format_stats("prefetch_queue", prefetch_queue).c_str(),
-                     format_stats("prefetch_transfer", prefetch_transfer).c_str(),
-                     format_stats("demand_queue", demand_queue).c_str(),
-                     format_stats("demand_transfer", demand_transfer).c_str(),
-                     format_stats("prefetch_late", prefetch_late).c_str(),
-                     format_stats("prefetch_lead", prefetch_lead).c_str());
+        std::ostringstream metrics;
+        metrics << "LES_CACHE_METRICS prefetch_resident=" << prefetch_resident << " prefetch_loads=" << prefetch_loads << " prefetch_used=" << prefetch_used
+                << " demand_ready=" << demand_ready << " demand_inflight=" << demand_inflight << " demand_missing=" << demand_missing << '\n';
+        std::cerr << metrics.str();
+
+        std::ostringstream timing;
+        timing << "LES_PREFETCH_TIMING layer=" << (m_name.empty() ? "-" : m_name) << " need_resident=" << need_resident
+               << " need_prefetch_ready=" << need_prefetch_ready << " need_prefetch_copying=" << need_prefetch_copying
+               << " need_prefetch_queued=" << need_prefetch_queued << " need_demand_inflight=" << need_demand_inflight << " need_missing=" << need_missing
+               << " prefetch_cancelled=" << prefetch_cancelled << ' ' << format_stats("prefetch_queue", prefetch_queue) << ' '
+               << format_stats("prefetch_transfer", prefetch_transfer) << ' ' << format_stats("demand_queue", demand_queue) << ' '
+               << format_stats("demand_transfer", demand_transfer) << ' ' << format_stats("prefetch_late", prefetch_late) << ' '
+               << format_stats("prefetch_lead", prefetch_lead) << '\n';
+        std::cerr << timing.str();
     }
 }
 

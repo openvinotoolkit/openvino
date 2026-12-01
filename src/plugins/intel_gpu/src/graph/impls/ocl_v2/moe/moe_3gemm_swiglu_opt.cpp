@@ -27,7 +27,6 @@ using ov::intel_gpu::ocl::moe::RoutedWeightViews;
 #    include <array>
 #    include <chrono>
 #    include <cstdint>
-#    include <cstdio>
 #    include <cstdlib>
 #    include <fstream>
 #    include <initializer_list>
@@ -881,7 +880,9 @@ public:
         if (!lease) {
             const auto* trace = std::getenv("MOE_LES_WAVE_TRACE");
             if (trace && std::string_view(trace) == "1") {
-                std::fprintf(stderr, "LES_BATCHED_FALLBACK layer=%s pairs=%zu\n", instance.id().c_str(), topk_count);
+                std::ostringstream message;
+                message << "LES_BATCHED_FALLBACK layer=" << instance.id() << " pairs=" << topk_count << '\n';
+                std::cerr << message.str();
             }
             if (auto* perf = moe_otd::get_perf_counters()) {
                 perf->batched_fallbacks.fetch_add(1, std::memory_order_relaxed);
@@ -1864,11 +1865,9 @@ public:
                     const auto start = std::chrono::steady_clock::now();
                     _lookahead->prefetcher().drain();
                     const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start);
-                    std::fprintf(stderr,
-                                 "LES_VERIFIER_DRAIN layer=%s rows=%zu ns=%lld\n",
-                                 instance.id().c_str(),
-                                 static_cast<size_t>(token_num),
-                                 static_cast<long long>(elapsed.count()));
+                    std::ostringstream message;
+                    message << "LES_VERIFIER_DRAIN layer=" << instance.id() << " rows=" << token_num << " ns=" << elapsed.count() << '\n';
+                    std::cerr << message.str();
                 } else {
                     _lookahead->prefetcher().drain();
                 }
@@ -2008,13 +2007,10 @@ public:
                 const size_t wave_count = waves.size();
                 const auto* trace = std::getenv("MOE_LES_WAVE_TRACE");
                 if (token_num > 1 && trace && std::string_view(trace) == "1") {
-                    std::fprintf(stderr,
-                                 "LES_MULTITOKEN_WAVES layer=%s tokens=%zu pairs=%zu slots=%zu waves=%zu\n",
-                                 instance.id().c_str(),
-                                 token_num,
-                                 pair_count,
-                                 provider->resident_capacity(),
-                                 wave_count);
+                    std::ostringstream message;
+                    message << "LES_MULTITOKEN_WAVES layer=" << instance.id() << " tokens=" << token_num << " pairs=" << pair_count
+                            << " slots=" << provider->resident_capacity() << " waves=" << wave_count << '\n';
+                    std::cerr << message.str();
                 }
                 const size_t metadata_count = wave_count * 3;
                 auto& metadata_bank = _les_decode_metadata[_next_les_decode_metadata];
@@ -2200,13 +2196,10 @@ public:
         const auto waves = moe::plan_expert_waves(experts, capacity);
         const auto* trace = std::getenv("MOE_LES_WAVE_TRACE");
         if (trace && std::string_view(trace) == "1") {
-            std::fprintf(stderr,
-                         "LES_MULTITOKEN_WAVES layer=%s tokens=%zu pairs=%zu slots=%zu waves=%zu backend=onednn\n",
-                         instance.id().c_str(),
-                         token_num,
-                         routed_experts.size(),
-                         capacity,
-                         waves.size());
+            std::ostringstream message;
+            message << "LES_MULTITOKEN_WAVES layer=" << instance.id() << " tokens=" << token_num << " pairs=" << routed_experts.size() << " slots=" << capacity
+                    << " waves=" << waves.size() << " backend=onednn\n";
+            std::cerr << message.str();
         }
         const auto down_output = scratch.y;
         const auto down_type = down_output->get_layout().data_type;

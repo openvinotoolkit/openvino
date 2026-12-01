@@ -4,8 +4,9 @@
 
 #include "moe_lookahead_registry.hpp"
 
-#include <cstdio>
+#include <iostream>
 #include <limits>
+#include <sstream>
 
 #include "impls/ocl_v2/primitive_ocl_base.hpp"
 #include "intel_gpu/primitives/reorder.hpp"
@@ -23,12 +24,10 @@ LookaheadContext::LookaheadContext(cldnn::network& network) : m_network(network)
 }
 
 LookaheadContext::~LookaheadContext() {
-    for (const auto& item : m_recall) {
-        std::fprintf(stderr,
-                     "LES_PREDICTOR_RECALL layer=%zu matched=%llu selections=%llu\n",
-                     item.first,
-                     static_cast<unsigned long long>(item.second.matched),
-                     static_cast<unsigned long long>(item.second.selections));
+    for (const auto& [layer, recall] : m_recall) {
+        std::ostringstream message;
+        message << "LES_PREDICTOR_RECALL layer=" << layer << " matched=" << recall.matched << " selections=" << recall.selections << '\n';
+        std::cerr << message.str();
     }
     shutdown();
     std::lock_guard<std::mutex> lock(otd_weight_buffer_mutex);
