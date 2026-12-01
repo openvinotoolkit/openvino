@@ -10,6 +10,19 @@
 #include <utility>
 #include <vector>
 
+#if defined(__linux__)
+#    include <sys/prctl.h>
+#    ifndef PR_SME_SET_VL
+#        define PR_SME_SET_VL 63
+#    endif
+#    ifndef PR_SME_GET_VL
+#        define PR_SME_GET_VL 64
+#    endif
+#    ifndef PR_SME_VL_LEN_MASK
+#        define PR_SME_VL_LEN_MASK 0xffff
+#    endif
+#endif
+
 #include "openvino/runtime/system_conf.hpp"
 
 #if defined(OPENVINO_ARCH_ARM) || defined(OPENVINO_ARCH_ARM64)
@@ -257,6 +270,94 @@ TEST_F(KleidiAIFCInfinityTest, SME2F32PreservesInfiniteOutputsForGemvAndGemm) {
             EXPECT_EQ(actual[row * n + 1], negativeInfinity);
         }
     }
+}
+#    endif
+
+#    if defined(OPENVINO_ARCH_ARM) || defined(OPENVINO_ARCH_ARM64)
+class KleidiAIFCSvlConsistencyTest : public KleidiAIFCFixture<bool> {};
+
+TEST_F(KleidiAIFCSvlConsistencyTest, PreservesResultsAndCallerSvlAfterChangingSvl) {
+    if (!ov::with_cpu_arm_sme2()) {
+        GTEST_SKIP() << "SME2 is not available";
+    }
+
+#        if defined(__linux__)
+    const int packingSvlResult = ::prctl(PR_SME_GET_VL, 0, 0, 0, 0);
+    ASSERT_GE(packingSvlResult, 0) << "Unable to query SME streaming vector length";
+    const size_t packingSvl = static_cast<size_t>(packingSvlResult) & PR_SME_VL_LEN_MASK;
+
+    constexpr size_t n = 17;
+    constexpr size_t k = 64;
+    auto weights = makeKleidiAIFCMemory(engine, makeKleidiAIFCDesc(ov::element::f32, {n, k}));
+    auto* weightData = weights->getDataAs<float>();
+    std::fill_n(weightData, n * k, 0.0F);
+    for (size_t col = 0; col < n; ++col) {
+        weightData[col * k] = static_cast<float>(col + 1);
+    }
+    auto bias = makeKleidiAIFCMemory(engine, makeKleidiAIFCDesc(ov::element::f32, {n}));
+    std::fill_n(bias->getDataAs<float>(), n, 0.0F);
+
+    const auto makeExactArgs = [&](size_t m) {
+        auto memory = makeArgs(m, n, k, true, weights, bias);
+        auto* src = memory.at(ARG_SRC)->getDataAs<float>();
+        std::fill_n(src, m * k, 0.0F);
+        for (size_t row = 0; row < m; ++row) {
+            src[row * k] = static_cast<float>(row + 1);
+        }
+        std::fill_n(bias->getDataAs<float>(), n, 0.0F);
+        return memory;
+    };
+
+    FCAttrs attrs;
+    auto memory = makeExactArgs(1);
+    MatMulKleidiAIExecutor executor(attrs, memory, executorContext);
+    struct RestoreCallerSvl {
+        size_t svl;
+        ~RestoreCallerSvl() {
+            static_cast<void>(::prctl(PR_SME_SET_VL, static_cast<unsigned long>(svl), 0, 0, 0));
+        }
+    } restoreCallerSvl{packingSvl};
+
+    size_t customSvl = 0;
+    for (size_t requestedSvl = 16; requestedSvl <= 256; requestedSvl += 16) {
+        if (requestedSvl == packingSvl) {
+            continue;
+        }
+        static_cast<void>(::prctl(PR_SME_SET_VL, static_cast<unsigned long>(requestedSvl), 0, 0, 0));
+        const int activeSvlResult = ::prctl(PR_SME_GET_VL, 0, 0, 0, 0);
+        if (activeSvlResult >= 0) {
+            const size_t activeSvl = static_cast<size_t>(activeSvlResult) & PR_SME_VL_LEN_MASK;
+            if (activeSvl != packingSvl) {
+                customSvl = activeSvl;
+                break;
+            }
+        }
+        static_cast<void>(::prctl(PR_SME_SET_VL, static_cast<unsigned long>(packingSvl), 0, 0, 0));
+    }
+    if (customSvl == 0) {
+        GTEST_SKIP() << "Only one SME streaming vector length is supported";
+    }
+
+    for (const size_t m : {1, 2}) {
+        SCOPED_TRACE(::testing::Message() << "M=" << m);
+        memory = makeExactArgs(m);
+        ASSERT_TRUE(executor.update(memory));
+        executor.execute(memory);
+
+        const int activeSvlResult = ::prctl(PR_SME_GET_VL, 0, 0, 0, 0);
+        ASSERT_GE(activeSvlResult, 0);
+        EXPECT_EQ(static_cast<size_t>(activeSvlResult) & PR_SME_VL_LEN_MASK, customSvl);
+
+        const auto* actual = memory.at(ARG_DST)->template getDataAs<float>();
+        for (size_t row = 0; row < m; ++row) {
+            for (size_t col = 0; col < n; ++col) {
+                EXPECT_EQ(actual[row * n + col], static_cast<float>((row + 1) * (col + 1)));
+            }
+        }
+    }
+#        else
+    GTEST_SKIP() << "Per-thread SME SVL switching is Linux-specific";
+#        endif
 }
 #    endif
 

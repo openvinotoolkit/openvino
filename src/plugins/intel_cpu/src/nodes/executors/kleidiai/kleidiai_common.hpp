@@ -13,6 +13,19 @@
 #include <variant>
 #include <vector>
 
+#if defined(__linux__)
+#    include <sys/prctl.h>
+#    ifndef PR_SME_SET_VL
+#        define PR_SME_SET_VL 63
+#    endif
+#    ifndef PR_SME_GET_VL
+#        define PR_SME_GET_VL 64
+#    endif
+#    ifndef PR_SME_VL_LEN_MASK
+#        define PR_SME_VL_LEN_MASK 0xffff
+#    endif
+#endif
+
 #include "arm_neon.h"
 #include "cpu_memory.h"
 #include "cpu_types.h"
@@ -76,6 +89,70 @@
 namespace ov::intel_cpu::kai_common {
 inline constexpr float FLOAT_MAX = std::numeric_limits<float>::max();
 inline constexpr float FLOAT_MIN = (-std::numeric_limits<float>::max());
+
+class ScopedSmeSvL {
+public:
+    explicit ScopedSmeSvL(size_t expectedSvl) noexcept {
+#if defined(__linux__)
+        if (expectedSvl == 0) {
+            m_valid = false;
+            return;
+        }
+
+        const int currentSvl = ::prctl(PR_SME_GET_VL, 0, 0, 0, 0);
+        if (currentSvl < 0) {
+            m_valid = false;
+            return;
+        }
+        m_originalSvl = static_cast<unsigned long>(currentSvl);
+        if ((m_originalSvl & PR_SME_VL_LEN_MASK) != expectedSvl) {
+            const auto requestedSvl = static_cast<unsigned long>(expectedSvl) |
+                                      (m_originalSvl & ~static_cast<unsigned long>(PR_SME_VL_LEN_MASK));
+            if (::prctl(PR_SME_SET_VL, requestedSvl, 0, 0, 0) < 0) {
+                m_valid = false;
+                return;
+            }
+            m_restoreSvl = true;
+            const int activeSvl = ::prctl(PR_SME_GET_VL, 0, 0, 0, 0);
+            m_valid = activeSvl >= 0 && (static_cast<size_t>(activeSvl) & PR_SME_VL_LEN_MASK) == expectedSvl;
+        }
+#else
+        static_cast<void>(expectedSvl);
+#endif
+    }
+
+    ScopedSmeSvL(const ScopedSmeSvL&) = delete;
+    ScopedSmeSvL& operator=(const ScopedSmeSvL&) = delete;
+
+    ~ScopedSmeSvL() {
+#if defined(__linux__)
+        if (m_restoreSvl) {
+            static_cast<void>(::prctl(PR_SME_SET_VL, static_cast<unsigned long>(m_originalSvl), 0, 0, 0));
+        }
+#endif
+    }
+
+    [[nodiscard]] bool isValid() const noexcept {
+        return m_valid;
+    }
+
+private:
+    bool m_valid = true;
+#if defined(__linux__)
+    unsigned long m_originalSvl = 0;
+    bool m_restoreSvl = false;
+#endif
+};
+
+inline size_t getCurrentSmeSvL() noexcept {
+#if defined(__linux__)
+    const int currentSvl = ::prctl(PR_SME_GET_VL, 0, 0, 0, 0);
+    return currentSvl < 0 ? 0 : static_cast<size_t>(currentSvl) & PR_SME_VL_LEN_MASK;
+#else
+    return 0;
+#endif
+}
+
 enum class KAIKernelTag : std::uint8_t {
     F32_NEON_MLA,
     F32_SME2_MOPA,
@@ -186,6 +263,36 @@ private:
         kai_run_matmul_clamp_f32_f32_f32p2vlx1b_1x16vl_sme2_mla};
     MemoryPtr rhsPackedMem;
     MemoryPtr& lhsPackedMem;
+    size_t m_packed_n_step = 0;
+    size_t m_packed_m_step = 0;
+    size_t m_packed_svl = 0;
+    bool m_isTransposed = false;
+    std::vector<float> m_fallbackWeights;
+    std::vector<float> m_fallbackBias;
+
+    [[nodiscard]] bool hasCompatiblePackedLayout(size_t activeNStep) const {
+        return m_packed_n_step != 0 && m_packed_m_step != 0 && activeNStep == m_packed_n_step &&
+               mopaInterface.get_n_step() == m_packed_n_step && mopaInterface.get_m_step() == m_packed_m_step;
+    }
+
+    void executeScalarTile(const float* lhs,
+                           float* dst,
+                           size_t mStart,
+                           size_t nStart,
+                           size_t mCount,
+                           size_t nCount,
+                           size_t reductionSize) const {
+        for (size_t m = 0; m < mCount; ++m) {
+            for (size_t n = 0; n < nCount; ++n) {
+                float value = m_fallbackBias[nStart + n];
+                for (size_t k = 0; k < reductionSize; ++k) {
+                    const size_t weightIndex = m_isTransposed ? k * N + nStart + n : (nStart + n) * reductionSize + k;
+                    value += lhs[(mStart + m) * reductionSize + k] * m_fallbackWeights[weightIndex];
+                }
+                dst[(mStart + m) * N + nStart + n] = value;
+            }
+        }
+    }
 
 public:
     uKernel(size_t N, size_t K, MemoryPtr& lhsPackedMem) : lhsPackedMem(lhsPackedMem) {
@@ -204,14 +311,26 @@ public:
     void packData([[maybe_unused]] bool isTransposed,
                   MemoryCPtr weightsMemory,
                   MemoryPtr biasMem,
-                  [[maybe_unused]] bool hasBias,
+                  bool hasBias,
                   [[maybe_unused]] float* rhs_scales,
                   MemoryPtr rhsPackedMemory) override {
         rhsPackedMem = rhsPackedMemory;
+        m_packed_svl = getCurrentSmeSvL();
+        m_packed_n_step = kai_get_n_step_rhs_pack_kxn_f32p2vlx1biasf32_f32_f32_sme();
+        m_packed_m_step = mopaInterface.get_m_step();
+        m_isTransposed = isTransposed;
+        const auto* rawWeights = static_cast<const float*>(weightsMemory->getData());
+        m_fallbackWeights.assign(rawWeights, rawWeights + N * K);
+        m_fallbackBias.assign(N, 0.0F);
+        if (hasBias) {
+            const auto* rawBias = biasMem->getDataAs<float>();
+            std::copy_n(rawBias, N, m_fallbackBias.begin());
+        }
+
         kai_run_rhs_pack_kxn_f32p2vlx1biasf32_f32_f32_sme(1,
                                                           N,
                                                           K,
-                                                          kai_get_n_step_rhs_pack_kxn_f32p2vlx1biasf32_f32_f32_sme(),
+                                                          m_packed_n_step,
                                                           1,
                                                           1,
                                                           N * sizeof(float),
@@ -250,12 +369,22 @@ public:
         const size_t dst_stride_row = N * sizeof(float);
         const size_t dst_stride_col = sizeof(float);
 
+        if (m_packed_n_step == 0 || m_packed_m_step == 0) {
+            executeScalarTile(lhs, dst, 0, 0, M, N, K);
+            return;
+        }
+
         if (M == 1) {
-            const size_t n_step = mlaInterface.get_n_step();
-            const size_t n_blocks = (N + n_step - 1) / n_step;
+            const size_t n_blocks = (N + m_packed_n_step - 1) / m_packed_n_step;
             cpu_parallel->parallel_for(n_blocks, [&](size_t n_block) {
-                const size_t n_start = n_block * n_step;
-                const size_t n_iter = std::min(N - n_start, n_step);
+                ScopedSmeSvL svlGuard(m_packed_svl);
+                const size_t n_start = n_block * m_packed_n_step;
+                const size_t n_iter = std::min(N - n_start, m_packed_n_step);
+                if (!svlGuard.isValid() || !hasCompatiblePackedLayout(mlaInterface.get_n_step())) {
+                    executeScalarTile(lhs, dst, 0, n_start, 1, n_iter, K);
+                    return;
+                }
+
                 const size_t rhs_offset = mlaInterface.get_rhs_packed_offset(n_start, K);
                 const size_t dst_offset = mlaInterface.get_dst_offset(0, n_start, dst_stride_row);
                 kai_run_matmul_clamp_f32_f32_f32p2vlx1b_1x16vl_sme2_mla(1,
@@ -273,41 +402,51 @@ public:
             return;
         }
 
-        const size_t m_step = mopaInterface.get_m_step();
-        const size_t n_step = mopaInterface.get_n_step();
-        auto* lhs_packed = lhsPackedMem->getDataAs<uint8_t>();
-        kai_run_lhs_pack_f32p2vlx1_f32_sme(M,
-                                           K,
-                                           kai_get_m_step_lhs_pack_f32p2vlx1_f32_sme(mr),
-                                           kr,
-                                           sr,
-                                           0,
-                                           lhs,
-                                           K * sizeof(float),
-                                           lhs_packed);
-        const size_t m_blocks = (M + m_step - 1) / m_step;
-        const size_t n_blocks = (N + n_step - 1) / n_step;
-        ParallelNestingContext nested_context;
-        cpu_parallel->parallel_for(m_blocks, [&](size_t m_block) {
-            const size_t m_start = m_block * m_step;
-            const size_t m_iter = std::min(M - m_start, m_step);
+        const size_t m_blocks = (M + m_packed_m_step - 1) / m_packed_m_step;
+        const size_t n_blocks = (N + m_packed_n_step - 1) / m_packed_n_step;
+        {
+            ScopedSmeSvL svlGuard(m_packed_svl);
+            if (!svlGuard.isValid() || !hasCompatiblePackedLayout(mopaInterface.get_n_step())) {
+                executeScalarTile(lhs, dst, 0, 0, M, N, K);
+                return;
+            }
+            auto* lhs_packed = lhsPackedMem->getDataAs<uint8_t>();
+            kai_run_lhs_pack_f32p2vlx1_f32_sme(M,
+                                               K,
+                                               kai_get_m_step_lhs_pack_f32p2vlx1_f32_sme(mr),
+                                               kr,
+                                               sr,
+                                               0,
+                                               lhs,
+                                               K * sizeof(float),
+                                               lhs_packed);
+        }
+
+        cpu_parallel->parallel_for2d(m_blocks, n_blocks, [&](size_t m_block, size_t n_block) {
+            ScopedSmeSvL svlGuard(m_packed_svl);
+            const size_t m_start = m_block * m_packed_m_step;
+            const size_t n_start = n_block * m_packed_n_step;
+            const size_t m_iter = std::min(M - m_start, m_packed_m_step);
+            const size_t n_iter = std::min(N - n_start, m_packed_n_step);
+            if (!svlGuard.isValid() || !hasCompatiblePackedLayout(mopaInterface.get_n_step())) {
+                executeScalarTile(lhs, dst, m_start, n_start, m_iter, n_iter, K);
+                return;
+            }
+
+            auto* lhs_packed = lhsPackedMem->getDataAs<uint8_t>();
             const size_t lhs_offset = mopaInterface.get_lhs_packed_offset(m_start, K);
-            cpu_parallel->parallel_for(n_blocks, [&](size_t n_block) {
-                const size_t n_start = n_block * n_step;
-                const size_t n_iter = std::min(N - n_start, n_step);
-                const size_t rhs_offset = mopaInterface.get_rhs_packed_offset(n_start, K);
-                const size_t dst_offset = mopaInterface.get_dst_offset(m_start, n_start, dst_stride_row);
-                mopaInterface.run_matmul(m_iter,
-                                         n_iter,
-                                         K,
-                                         lhs_packed + lhs_offset,
-                                         rhs_packed + rhs_offset,
-                                         dst + dst_offset / sizeof(float),
-                                         dst_stride_row,
-                                         dst_stride_col,
-                                         -std::numeric_limits<float>::infinity(),
-                                         std::numeric_limits<float>::infinity());
-            });
+            const size_t rhs_offset = mopaInterface.get_rhs_packed_offset(n_start, K);
+            const size_t dst_offset = mopaInterface.get_dst_offset(m_start, n_start, dst_stride_row);
+            mopaInterface.run_matmul(m_iter,
+                                     n_iter,
+                                     K,
+                                     lhs_packed + lhs_offset,
+                                     rhs_packed + rhs_offset,
+                                     dst + dst_offset / sizeof(float),
+                                     dst_stride_row,
+                                     dst_stride_col,
+                                     -std::numeric_limits<float>::infinity(),
+                                     std::numeric_limits<float>::infinity());
         });
     }
 };
