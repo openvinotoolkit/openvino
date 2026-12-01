@@ -67,18 +67,6 @@ on:
         description: 'Artifact containing the initial preparation'
         type: string
         default: ''
-      clang-tidy-binary:
-        description: 'Run standalone analysis with this binary instead of recompiling the prepared build'
-        type: string
-        default: ''
-      clang-tidy-runner:
-        description: 'Official LLVM run-clang-tidy executable'
-        type: string
-        default: /opt/intel/oneapi/compiler/2024.2/bin/run-clang-tidy
-      clang-tidy-use-target-options:
-        description: 'Use the standard LLVM database and target options; false retains SYCL command metadata'
-        type: boolean
-        default: false
 
 permissions: read-all
 
@@ -151,7 +139,7 @@ jobs:
         run: echo 'SCCACHE_DIRECT=false' >> "$GITHUB_ENV"
 
       - name: Prepare SYCL clang-tidy adapter
-        if: inputs.clang-tidy-binary == '/__w/openvino/openvino/openvino/.github/scripts/clang_tidy_sycl.py'
+        if: contains(inputs.cmake-extra-args, '/.github/scripts/clang_tidy_sycl.py')
         run: chmod +x "${OPENVINO_REPO}/.github/scripts/clang_tidy_sycl.py"
 
       - name: CMake configure
@@ -163,13 +151,12 @@ jobs:
           INITIAL_BUILD_TARGET: ${{ inputs.initial-build-target }}
           INITIAL_ARTIFACT: ${{ inputs.initial-prepared-build-artifact }}
           FINAL_ARTIFACT: ${{ inputs.prepared-build-artifact }}
-          CLANG_TIDY_BINARY: ${{ inputs.clang-tidy-binary }}
         run: |
           if [[ -n "${INITIAL_CMAKE_EXTRA_ARGS}${INITIAL_BUILD_TARGET}${INITIAL_ARTIFACT}" ]]; then
-            if [[ "${PREPARE_ONLY}" != true || -n "${CLANG_TIDY_BINARY}" ||
+            if [[ "${PREPARE_ONLY}" != true ||
                   -z "${INITIAL_CMAKE_EXTRA_ARGS}" || -z "${INITIAL_BUILD_TARGET}" ||
                   -z "${INITIAL_ARTIFACT}" || -z "${FINAL_ARTIFACT}" || "${INITIAL_ARTIFACT}" == "${FINAL_ARTIFACT}" ]]; then
-              echo 'Initial preparation requires complete build inputs, two distinct artifacts and no analysis binary'
+              echo 'Initial preparation requires complete build inputs and two distinct artifacts'
               exit 1
             fi
             if [[ -e "${BUILD_DIR}" ]]; then
@@ -195,7 +182,6 @@ jobs:
             ${INITIAL_CMAKE_EXTRA_ARGS}
 
       - name: CMake build
-        if: inputs.clang-tidy-binary == ''
         env:
           BUILD_TARGET: ${{ inputs.initial-prepared-build-artifact != '' && inputs.initial-build-target || inputs.build-target }}
           BUILD_EXTRA_ARGS: ${{ inputs.build-extra-args }}
@@ -240,15 +226,6 @@ jobs:
           read -r -a build_targets <<< "${BUILD_TARGET}"
           cmake --build "${BUILD_DIR}" --parallel "${CMAKE_BUILD_PARALLEL_LEVEL}" \
             --config "${CMAKE_BUILD_TYPE}" --target "${build_targets[@]}" -- ${BUILD_EXTRA_ARGS}
-
-      - name: Run clang-tidy
-        if: inputs.clang-tidy-binary != ''
-        env:
-          BUILD_TARGET: ${{ inputs.build-target }}
-          CLANG_TIDY: ${{ inputs.clang-tidy-binary }}
-          RUN_CLANG_TIDY: ${{ inputs.clang-tidy-runner }}
-          USE_TARGET_OPTIONS: ${{ inputs.clang-tidy-use-target-options }}
-        run: python3 "${OPENVINO_REPO}/.github/scripts/run_clang_tidy.py"
 
       - name: Package prepared build
         if: inputs.prepare-only
