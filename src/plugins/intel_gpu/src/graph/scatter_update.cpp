@@ -45,7 +45,20 @@ bool wanted(const primitive_inst& inst) {
         !(params->get_input_layout(0) == params->get_output_layout(0))) {
         return false;
     }
+    // the queue the instance really runs on (enabled() only sees the configured type; an external out-of-order queue can be passed in)
+    if (inst.get_network().get_stream().get_queue_type() != QueueTypes::in_order) {
+        return false;
+    }
     return inst.dep_memory_ptr(0) != nullptr;
+}
+
+bool skip_copy(const primitive_inst& inst) {
+    if (!wanted(inst) || inst.outputs_memory_count() == 0) {
+        return false;
+    }
+    const auto out = inst.output_memory_ptr(0);
+    const auto dep = inst.dep_memory_ptr(0);
+    return out != nullptr && dep != nullptr && inst.get_network().get_engine().is_the_same_buffer(*out, *dep);
 }
 
 bool propose(program_node& node, bool reduction_is_none) {

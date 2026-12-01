@@ -111,3 +111,190 @@ TEST(uia_review_c1_f2, GR3_single_output_node_port0_is_protected) {
     EXPECT_FALSE(inplace_proposal_guard::can_propose_alias(res, 0, prog->get_node("a"), 0, alias_relation::overwrite_mandatory));
 }
 
+// ---------------------------------------------------------------------------------------------------------------------------------
+// C2 / C4 helpers: dynamic ScatterUpdate / ScatterNDUpdate
+// ---------------------------------------------------------------------------------------------------------------------------------
+namespace {
+enum class SK { su, nd };
+constexpr int64_t kCols = 16;
+
+const char* sk_name(SK k) {
+    return k == SK::su ? "ScatterUpdate" : "ScatterNDUpdate";
+}
+
+layout dyn_l(std::initializer_list<int64_t> d, data_types dt = data_types::f32) {
+    return layout{ov::PartialShape(std::vector<ov::Dimension>(d.begin(), d.end())), dt, format::bfyx};
+}
+
+ExecutionConfig scatter_cfg(engine& eng) {
+    ExecutionConfig cfg = mo_cfg(eng);
+    cfg.set_property(ov::intel_gpu::enable_scatter_inplace_nocopy(true));
+    return cfg;
+}
+
+// in -> abs(src) -> scatter(sc) -> [reorder(out) f32 same layout]
+topology scatter_topology(SK k, bool out_reorder) {
+    topology t;
+    t.add(input_layout("in", dyn_l({-1, kCols})));
+    t.add(input_layout("idx", k == SK::su ? dyn_l({-1}, data_types::i32) : dyn_l({-1, 1}, data_types::i32)));
+    t.add(input_layout("upd", dyn_l({-1, kCols})));
+    t.add(activation("src", input_info("in"), activation_func::abs));
+    if (k == SK::su) {
+        t.add(scatter_update("sc", input_info("src"), input_info("idx"), input_info("upd"), 0));
+    } else {
+        t.add(scatter_nd_update("sc", input_info("src"), input_info("idx"), input_info("upd"), 2));
+    }
+    if (out_reorder) {
+        t.add(reorder("out", input_info("sc"), format::bfyx, data_types::f32));
+    } else {
+        t.add(reorder("out16", input_info("sc"), format::bfyx, data_types::f16));
+    }
+    return t;
+}
+
+struct SData {
+    std::vector<float> in, upd;
+    std::vector<int32_t> idx;
+    int64_t rows, n;
+    std::vector<float> ref;
+};
+
+SData make_sdata(int64_t rows, int64_t n, int seed) {
+    SData d;
+    d.rows = rows;
+    d.n = n;
+    d.in.resize(static_cast<size_t>(rows * kCols));
+    for (size_t i = 0; i < d.in.size(); ++i) {
+        d.in[i] = static_cast<float>(static_cast<int>((i * 7 + seed * 3) % 11) - 5);
+    }
+    d.upd.resize(static_cast<size_t>(n * kCols));
+    for (size_t i = 0; i < d.upd.size(); ++i) {
+        d.upd[i] = static_cast<float>(static_cast<int>((i * 5 + seed) % 13) + 20);
+    }
+    for (int64_t i = 0; i < n; ++i) {
+        d.idx.push_back(static_cast<int32_t>((i + seed) % rows));
+    }
+    d.ref = d.in;
+    for (auto& v : d.ref) {
+        v = std::fabs(v);
+    }
+    for (int64_t i = 0; i < n; ++i) {
+        for (int64_t j = 0; j < kCols; ++j) {
+            d.ref[static_cast<size_t>(d.idx[static_cast<size_t>(i)] * kCols + j)] = d.upd[static_cast<size_t>(i * kCols + j)];
+        }
+    }
+    return d;
+}
+
+memory::ptr alloc_filled(engine& eng, stream& s, const layout& l, const std::vector<float>& v) {
+    auto m = eng.allocate_memory(l);
+    mem_lock<float> lock(m, s);
+    for (size_t i = 0; i < v.size(); ++i) {
+        lock[i] = v[i];
+    }
+    return m;
+}
+
+memory::ptr alloc_idx(engine& eng, stream& s, SK k, const std::vector<int32_t>& v) {
+    auto m = eng.allocate_memory(k == SK::su ? layout{ov::PartialShape{static_cast<int64_t>(v.size())}, data_types::i32, format::bfyx}
+                                             : layout{ov::PartialShape{static_cast<int64_t>(v.size()), 1}, data_types::i32, format::bfyx});
+    mem_lock<int32_t> lock(m, s);
+    for (size_t i = 0; i < v.size(); ++i) {
+        lock[i] = v[i];
+    }
+    return m;
+}
+
+void feed(network& net, engine& eng, stream& s, SK k, const SData& d) {
+    net.set_input_data("in", alloc_filled(eng, s, layout{ov::PartialShape{d.rows, kCols}, data_types::f32, format::bfyx}, d.in));
+    net.set_input_data("idx", alloc_idx(eng, s, k, d.idx));
+    net.set_input_data("upd", alloc_filled(eng, s, layout{ov::PartialShape{d.n, kCols}, data_types::f32, format::bfyx}, d.upd));
+}
+
+std::vector<float> read_f16(memory::ptr m, stream& s) {
+    mem_lock<ov::float16, mem_lock_type::read> l(m, s);
+    std::vector<float> r;
+    for (size_t i = 0; i < l.size(); ++i) {
+        r.push_back(static_cast<float>(l[i]));
+    }
+    return r;
+}
+
+std::vector<float> read_all(memory::ptr m, stream& s) {
+    mem_lock<float, mem_lock_type::read> l(m, s);
+    return std::vector<float>(l.begin(), l.end());
+}
+
+size_t executed_kernels(network& net, const std::string& id) {
+    auto inst = net.get_primitive(id);
+    const auto info = inst->get_impl()->get_kernels_dump_info(*inst->get_impl_params());
+    const auto& e = info.get_entries();
+    return e.empty() ? 0 : static_cast<size_t>(std::count(e.begin(), e.end(), ' ')) + 1;
+}
+
+class review_scatter : public ::testing::TestWithParam<SK> {};
+INSTANTIATE_TEST_SUITE_P(uia_review,
+                         review_scatter,
+                         ::testing::Values(SK::su, SK::nd),
+                         [](const ::testing::TestParamInfo<SK>& i) { return std::string(sk_name(i.param)); });
+}  // namespace
+
+// Sanity: with the real in-order queue the nocopy path is taken (otherwise the OOO test below proves nothing).
+TEST_P(review_scatter, C2_sanity_inorder_queue_aliases_and_skips_copy) {
+    auto& eng = get_test_engine();
+    auto& s = get_test_stream();
+    auto topo = scatter_topology(GetParam(), false);
+    auto net_ptr = get_network(eng, topo, scatter_cfg(eng), get_test_stream_ptr(), false);
+    auto& net = *net_ptr;
+    ASSERT_EQ(net.get_program()->get_node("sc").get_port_binding(0).relation, alias_relation::overwrite_optional);
+    for (int r = 0; r < 3; ++r) {
+        const auto d = make_sdata(8, 3, r + 1);
+        feed(net, eng, s, GetParam(), d);
+        auto outs = net.execute();
+        EXPECT_EQ(read_f16(outs.at("out16").get_memory(), s), d.ref);
+        auto inst = net.get_primitive("sc");
+        EXPECT_TRUE(eng.is_the_same_buffer(inst->dep_memory(0), inst->output_memory(0)));
+        EXPECT_TRUE(scatter_nocopy::skip_copy(*inst));
+        EXPECT_EQ(executed_kernels(net, "sc"), 1u);
+    }
+}
+
+// F3 (queue): wanted() additionally requires the real stream queue type to be in_order. The scenario "config in_order + external out-of-order queue" can no
+// longer reach it: since UIA-0a-ii the ocl_stream constructor taking an external queue rejects the combination (sync method none). This test pins that
+// guard; the queue check in wanted() is defense in depth and has no discriminating unit test (not covered).
+TEST_P(review_scatter, C2_external_out_of_order_stream_with_in_order_config_is_rejected_upstream) {
+    auto& eng = get_test_engine();
+    auto* ocl_eng = dynamic_cast<ocl::ocl_engine*>(&eng);
+    if (!ocl_eng) {
+        GTEST_SKIP() << "OCL backend only";
+    }
+    auto cfg = scatter_cfg(eng);
+    cfg.set_user_property({ov::intel_gpu::use_onednn(false)}, ov::OptionVisibility::RELEASE_INTERNAL);
+    cl_int err = CL_SUCCESS;
+    cl_queue_properties props[] = {CL_QUEUE_PROPERTIES, CL_QUEUE_OUT_OF_ORDER_EXEC_MODE_ENABLE, 0};
+    cl_command_queue q = clCreateCommandQueueWithProperties(ocl_eng->get_cl_context().get(), ocl_eng->get_cl_device().get(), props, &err);
+    ASSERT_EQ(err, CL_SUCCESS);
+    EXPECT_ANY_THROW(eng.create_stream(cfg, q));
+    clReleaseCommandQueue(q);
+}
+
+// F3 (same buffer): the copy stage may only be skipped while the output really is the dep(0) buffer. A state in which the contract wants the alias but the
+// output was rebound elsewhere (white-box: set_output_memory on the instance) must keep the copy.
+TEST_P(review_scatter, C2_skip_copy_requires_same_buffer) {
+    auto& eng = get_test_engine();
+    auto& s = get_test_stream();
+    auto topo = scatter_topology(GetParam(), false);
+    auto net_ptr = get_network(eng, topo, scatter_cfg(eng), get_test_stream_ptr(), false);
+    auto& net = *net_ptr;
+    const auto d = make_sdata(8, 3, 1);
+    feed(net, eng, s, GetParam(), d);
+    net.execute();
+    auto inst = net.get_primitive("sc");
+    ASSERT_TRUE(scatter_nocopy::wanted(*inst));
+    ASSERT_TRUE(scatter_nocopy::skip_copy(*inst));
+    auto fresh = eng.allocate_memory(inst->output_memory(0).get_layout());
+    inst->set_output_memory(fresh, false, 0);
+    EXPECT_TRUE(scatter_nocopy::wanted(*inst));
+    EXPECT_FALSE(scatter_nocopy::skip_copy(*inst)) << "output is not the dep(0) buffer: the copy stage must not be skipped";
+}
+

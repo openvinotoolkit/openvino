@@ -91,7 +91,7 @@ public:
         }
         auto& params = static_cast<kernel_params_t&>(*_kernel_data.params);
         auto& copy_kernel = _kernel_data.kernels[0];
-        const bool want = scatter_nocopy::wanted(instance);
+        const bool want = scatter_nocopy::skip_copy(instance);
         params.is_inplace = false;
         const bool head_skip = kernel_selector::KernelData::SkipKernelExecution(static_cast<const kernel_selector::base_params&>(params));
         copy_kernel.skip_execution = head_skip;

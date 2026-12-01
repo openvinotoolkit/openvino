@@ -306,7 +306,7 @@ public:
     // refresh while it is skipped (update_stages_flags ORs the flags in and only an executed stage clears them).
     void update_rt_params(const cldnn::primitive_inst& instance) override {
         PrimitiveImplOCL::update_rt_params(instance);
-        m_skip_copy_stage = cldnn::scatter_nocopy::wanted(instance);
+        m_skip_copy_stage = cldnn::scatter_nocopy::skip_copy(instance);
     }
 
     std::vector<size_t> get_stages_execution_order(const cldnn::kernel_impl_params& impl_params) const override {
