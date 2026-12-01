@@ -3933,6 +3933,7 @@ TEST(deconvolution_gpu_plugin, static_group_backprop_data_with_new_shape_infer) 
     };
     tests::random_generator rg(GET_SUITE_NAME);
     ov::Core core;
+    const auto device_name = get_engine_gpu_device_name();  // the device selected by --device_suffix
     for (const auto precision : {ov::element::f32, ov::element::f16}) {
         for (const auto& p : test_cases) {
             const size_t rank = p.in_spatial.size();
@@ -3970,7 +3971,7 @@ TEST(deconvolution_gpu_plugin, static_group_backprop_data_with_new_shape_infer) 
             auto relu = std::make_shared<ov::op::v0::Relu>(dyn_data);
             auto model = std::make_shared<ov::Model>(ov::OutputVector{deconv, relu}, ov::ParameterVector{data, dyn_data});
 
-            auto req = core.compile_model(model, "GPU", ov::hint::inference_precision(precision)).create_infer_request();
+            auto req = core.compile_model(model, device_name, ov::hint::inference_precision(precision)).create_infer_request();
             const auto in_data = rg.generate_random_1d<float>(ov::shape_size(in_shape), -1, 1);
             ov::Tensor input(ov::element::f32, in_shape);
             std::copy(in_data.begin(), in_data.end(), input.data<float>());
