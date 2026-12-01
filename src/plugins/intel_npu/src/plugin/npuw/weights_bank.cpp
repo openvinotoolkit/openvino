@@ -9,6 +9,7 @@
 #include <iostream>
 #include <limits>
 #include <map>
+#include <sstream>
 
 #include "intel_npu/config/npuw.hpp"
 #include "logging.hpp"
@@ -29,10 +30,18 @@ ov::SoPtr<ov::IRemoteContext> get_cached_remote_context(RemoteCtxCacheMap& remot
                                                         const std::shared_ptr<const ov::ICore>& core,
                                                         const std::string& device,
                                                         const ov::AnyMap& params) {
-    auto key = ov::npuw::s11n::anyMapToString(params);
+    // stringify the parameters to create a unique key for the cache
+    std::ostringstream key_stream;
+    for (const auto& [name, param] : params) {
+        key_stream << name << ':';
+        param.print(key_stream);
+        key_stream << '\n';
+    }
+    auto key = key_stream.str();
     key.push_back('\0');
     key += device;
 
+    // create a context if it doesn't exist in the cache yet
     if (const auto it = remote_ctxs.find(key); it != remote_ctxs.end()) {
         return it->second;
     }
@@ -314,7 +323,7 @@ void Bank::evaluate_and_allocate_on_device(Bank::DeviceBank& device_bank,
         // registration runs in parallel_for.
         ov::Tensor tensor = tensor_factory(ctx._ptr, allocated.meta.type, allocated.meta.shape, nullptr);
         this->register_tensor_as_shared_weight_source(allocated.uid, device, tensor);
-        allocated = {allocated.meta, std::move(tensor), allocated.uid};
+        allocated = {allocated.meta, std::move(tensor), allocated.uid, allocated.params};
         appendStat(m_statistics[device], allocated);
     }
     LOG_INFO("[NPUW_WC_WEIGHTS] bank '" << m_bank_name << "' on " << device << ": WC weights requested: "
