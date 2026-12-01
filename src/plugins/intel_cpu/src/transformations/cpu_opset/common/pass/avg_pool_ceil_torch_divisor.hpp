@@ -15,8 +15,10 @@ namespace ov::intel_cpu {
  * With ceil rounding the last window can extend past `in + pads_end`. oneDNN's include-padding mode divides by the
  * full kernel size, so that extra area is counted. The pass rewrites the pool as
  *     AvgPool(x, exclude_pad=true) * (real positions / padded positions)
- * where exclude_pad semantics agree on every executor. The ratio only depends on shapes and is constant-folded
- * for static spatial dimensions. Pools whose windows never extend past the padding are left unchanged.
+ * where exclude_pad semantics agree on every executor. The ratio only depends on shapes: for static spatial
+ * dimensions it is one small constant per padded axis, for dynamic ones it is computed in the graph. Windows made
+ * only of explicit padding (possible with dilation) are set to 0. Pools whose windows can never extend past the
+ * padding are left unchanged.
  */
 class AvgPoolCeilTorchDivisor : public ov::pass::MatcherPass {
 public:

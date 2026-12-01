@@ -3,6 +3,20 @@
 //
 
 #include "custom/single_layer_tests/classes/pooling.hpp"
+
+#include <algorithm>
+#include <cstddef>
+#include <memory>
+#include <vector>
+
+#include "gtest/gtest.h"
+#include "openvino/core/model.hpp"
+#include "openvino/op/avg_pool.hpp"
+#include "openvino/op/parameter.hpp"
+#include "openvino/runtime/core.hpp"
+#include "openvino/runtime/infer_request.hpp"
+#include "openvino/runtime/properties.hpp"
+#include "openvino/runtime/tensor.hpp"
 #include "utils/cpu_test_utils.hpp"
 #include "utils/filter_cpu_info.hpp"
 #include "utils/fusing_test_utils.hpp"
@@ -398,6 +412,54 @@ INSTANTIATE_TEST_SUITE_P(smoke_MaxPoolV14CeilTorch_CPU_5D, MaxPoolingV14LayerCPU
                                  ::testing::ValuesIn(filterCPUInfoForDevice(vecCpuConfigsFusing_5D)),
                                  ::testing::Values(CPUTestUtils::empty_plugin_config)),
                          MaxPoolingV14LayerCPUTest::getTestCaseName);
+
+// Dilated include-padding AvgPool-16 with CEIL_TORCH (#39847): kernel 2, dilation 4, stride 2, pads 3/2 on a
+// 1x1xN input of ones. Windows start at -3, -1, 1 with taps (-3, 1), (-1, 3), (1, 5).
+// N = 3: the middle window holds only explicit padding, so its average is 0 (not 0/0 = NaN), and tap 5 of the
+// last window is ceil overhang, so that window is divided by 1. N = 4: every window holds one input value and
+// one padding position. Expected values are explicit so the check does not depend on a reference implementation.
+std::shared_ptr<ov::Model> dilated_avg_pool_model(const ov::PartialShape& shape) {
+    auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, shape);
+    auto pool = std::make_shared<ov::op::v16::AvgPool>(input,
+                                                       ov::Strides{2},
+                                                       ov::Strides{4},
+                                                       ov::Shape{3},
+                                                       ov::Shape{2},
+                                                       ov::Shape{2},
+                                                       false,
+                                                       ov::op::RoundingType::CEIL_TORCH,
+                                                       ov::op::PadType::EXPLICIT);
+    return std::make_shared<ov::Model>(ov::OutputVector{pool}, ov::ParameterVector{input});
+}
+
+std::vector<float> infer_on_ones(ov::InferRequest& request, std::size_t size) {
+    ov::Tensor input(ov::element::f32, ov::Shape{1, 1, size});
+    std::fill_n(input.data<float>(), input.get_size(), 1.0F);
+    request.set_input_tensor(input);
+    request.infer();
+    const auto output = request.get_output_tensor();
+    const auto* values = output.data<const float>();
+    return {values, values + output.get_size()};
+}
+
+TEST(AvgPoolingV16CeilTorchCPUTest, DilatedEmptyWindowStatic) {
+    ov::Core core;
+    auto compiled =
+        core.compile_model(dilated_avg_pool_model({1, 1, 3}), "CPU", {ov::hint::inference_precision(ov::element::f32)});
+    auto request = compiled.create_infer_request();
+    EXPECT_EQ(infer_on_ones(request, 3), (std::vector<float>{0.5F, 0.0F, 1.0F}));
+}
+
+TEST(AvgPoolingV16CeilTorchCPUTest, DilatedEmptyWindowDynamic) {
+    ov::Core core;
+    auto compiled = core.compile_model(dilated_avg_pool_model({1, 1, -1}),
+                                       "CPU",
+                                       {ov::hint::inference_precision(ov::element::f32)});
+    auto request = compiled.create_infer_request();
+    EXPECT_EQ(infer_on_ones(request, 3), (std::vector<float>{0.5F, 0.0F, 1.0F}));
+    EXPECT_EQ(infer_on_ones(request, 4), (std::vector<float>{0.5F, 0.5F, 0.5F}));
+    EXPECT_EQ(infer_on_ones(request, 3), (std::vector<float>{0.5F, 0.0F, 1.0F}));
+}
 }  // namespace
 }  // namespace Pooling
 }  // namespace test
