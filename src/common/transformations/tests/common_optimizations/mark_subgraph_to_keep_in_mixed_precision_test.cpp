@@ -1918,9 +1918,9 @@ TEST_F(ConvertPrecisionMaskedMeanTest, MaskedMeanPoolingInIfBodyKeptInFP32) {
 
 namespace {
 
-// x.sum(1) * c or x.sum(1) / c after ConvertPrecision(f32 -> f16) with precision sensitive nodes kept in f32: the
-// Constant c read by the mean, with an unmarked consumer of c when shared
-shared_ptr<Constant> converted_mean_constant(bool divide, float value, bool shared) {
+// Relu(x.sum(1) * c) or Relu(x.sum(1) / c), with another consumer of c when shared; the Relu is an unmarked consumer of
+// the mean, as a classifier in a model
+shared_ptr<Model> getMeanByConstantModel(bool divide, float value, bool shared) {
     auto hidden = make_shared<Parameter>(element::f32, PartialShape{2, -1, 8});
     auto sum = make_shared<ReduceSum>(hidden, Constant::create(element::i64, Shape{1}, {1}), false);
     auto constant = Constant::create(element::f32, Shape{}, {value});
@@ -1930,51 +1930,91 @@ shared_ptr<Constant> converted_mean_constant(bool divide, float value, bool shar
     } else {
         mean = make_shared<Multiply>(sum, constant);
     }
-    OutputVector outputs{mean};
-    shared_ptr<Node> other;
+    OutputVector outputs{make_shared<Relu>(mean)};
     if (shared) {
-        other = make_shared<Multiply>(hidden, constant);
-        outputs.push_back(other);
+        outputs.push_back(make_shared<Multiply>(hidden, constant));
     }
-    auto model = make_shared<Model>(outputs, ParameterVector{hidden});
-
-    pass::Manager manager;
-    manager.register_pass<pass::ConvertPrecision>(precisions_map{{element::f32, element::f16}},
-                                                  type_to_fuse_map{},
-                                                  true);
-    manager.run_passes(model);
-
-    EXPECT_EQ(mean->get_output_element_type(0), element::f32);
-    if (other) {
-        EXPECT_EQ(other->get_output_element_type(0), element::f16);
-    }
-    return as_type_ptr<Constant>(mean->get_input_node_shared_ptr(1));
+    return make_shared<Model>(outputs, ParameterVector{hidden});
 }
 
-void expect_exact_f32(const shared_ptr<Constant>& constant, float value) {
-    ASSERT_NE(constant, nullptr);
-    EXPECT_EQ(constant->get_element_type(), element::f32);
-    EXPECT_EQ(constant->cast_vector<float>(), vector<float>{value});
+// getMeanByConstantModel after ConvertPrecision(f32 -> f16) with precision sensitive nodes kept in f32: the sum and the
+// mean read the input through a Convert to f32 and c in f32, the Relu reads the mean through a Convert to f16; the
+// other consumer of c reads it through a Convert to f16
+shared_ptr<Model> getMeanByConstantModelRef(bool divide, float value, bool shared) {
+    auto hidden = make_shared<Parameter>(element::f16, PartialShape{2, -1, 8});
+    auto sum = make_shared<ReduceSum>(make_shared<Convert>(hidden, element::f32),
+                                      Constant::create(element::i64, Shape{1}, {1}),
+                                      false);
+    auto constant = Constant::create(element::f32, Shape{}, {value});
+    shared_ptr<Node> mean;
+    if (divide) {
+        mean = make_shared<Divide>(sum, constant);
+    } else {
+        mean = make_shared<Multiply>(sum, constant);
+    }
+    OutputVector outputs{make_shared<Relu>(make_shared<Convert>(mean, element::f16))};
+    if (shared) {
+        outputs.push_back(make_shared<Multiply>(hidden, make_shared<Convert>(constant, element::f16)));
+    }
+    return make_shared<Model>(outputs, ParameterVector{hidden});
 }
+
+// The comparator checks f32 Constants with an absolute tolerance of 1e-4, which a small 1 / L converted to 0 would
+// pass: the f32 Constant read by the mean is also checked for its exact value.
+class ConvertPrecisionMeanConstantTest : public TransformationTestsF {
+public:
+    ConvertPrecisionMeanConstantTest() {
+        comparator.enable(FunctionsComparator::CONST_VALUES);
+    }
+
+    void SetUp() override {
+        TransformationTestsF::SetUp();
+        manager.register_pass<pass::ConvertPrecision>(precisions_map{{element::f32, element::f16}},
+                                                      type_to_fuse_map{},
+                                                      true);
+    }
+
+    void TearDown() override {
+        TransformationTestsF::TearDown();
+        if (test_skipped || HasFailure()) {
+            return;
+        }
+        const auto relu = model->get_results()[0]->get_input_node_ptr(0);
+        const auto mean = relu->get_input_node_ptr(0)->get_input_node_shared_ptr(0);
+        const auto constant = as_type_ptr<Constant>(mean->get_input_node_shared_ptr(1));
+        ASSERT_NE(constant, nullptr);
+        EXPECT_EQ(constant->cast_vector<float>(), vector<float>{value});
+    }
+
+protected:
+    void set_models(bool divide, float constant_value, bool shared) {
+        value = constant_value;
+        model = getMeanByConstantModel(divide, value, shared);
+        model_ref = getMeanByConstantModelRef(divide, value, shared);
+    }
+
+private:
+    float value = 0.0f;
+};
 
 }  // namespace
 
 // 1 / 2^26 rounds to 0 in f16: the mean would be 0
-TEST(ConvertPrecisionMeanConstant, InverseLengthBelowF16Range) {
-    expect_exact_f32(converted_mean_constant(false, 1.0f / 67108864, false), 1.0f / 67108864);
+TEST_F(ConvertPrecisionMeanConstantTest, InverseLengthBelowF16Range) {
+    set_models(false, 1.0f / 67108864, false);
 }
 
 // 1 / 30000 is subnormal in f16 (from L = 16385)
-TEST(ConvertPrecisionMeanConstant, SubnormalInverseLength) {
-    expect_exact_f32(converted_mean_constant(false, 1.0f / 30000, false), 1.0f / 30000);
+TEST_F(ConvertPrecisionMeanConstantTest, SubnormalInverseLength) {
+    set_models(false, 1.0f / 30000, false);
 }
 
 // 100000 is clamped to 65504 in f16: the mean would be 1.5 times too large
-TEST(ConvertPrecisionMeanConstant, StaticDivisorAboveF16Range) {
-    expect_exact_f32(converted_mean_constant(true, 100000.0f, false), 100000.0f);
+TEST_F(ConvertPrecisionMeanConstantTest, StaticDivisorAboveF16Range) {
+    set_models(true, 100000.0f, false);
 }
 
-// the Constant also read by an unmarked node: the mean reads it in f32, the other node keeps f16
-TEST(ConvertPrecisionMeanConstant, SharedInverseLength) {
-    expect_exact_f32(converted_mean_constant(false, 1.0f / 30000, true), 1.0f / 30000);
+// c also read by an unmarked node: the mean reads it in f32, the other node through a Convert to f16
+TEST_F(ConvertPrecisionMeanConstantTest, SharedInverseLength) {
+    set_models(false, 1.0f / 30000, true);
 }
