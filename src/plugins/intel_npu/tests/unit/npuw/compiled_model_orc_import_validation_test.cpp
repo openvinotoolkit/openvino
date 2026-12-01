@@ -160,8 +160,7 @@ std::shared_ptr<ov::npuw::CompiledModel> make_compiled_model_with_input_link(
     }
     auto res = std::make_shared<ov::op::v0::Result>(params.front());
     res->output(0).get_tensor().set_names({"output"});
-    auto model =
-        std::make_shared<ov::Model>(ov::OutputVector{res->output(0)}, params, "test_model");
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{res->output(0)}, params, "test_model");
 
     if (!plugin) {
         plugin = make_test_plugin();
@@ -281,13 +280,11 @@ void add_fake_funcall_submodel(const std::shared_ptr<ov::npuw::CompiledModel>& c
     compiled->m_compiled_submodels.push_back(std::move(desc));
 }
 
-// Attaches a spatial descriptor with a single param to the last submodel, mimicking a
-// deserialized ov::npuw::compiled::Spatial coming from an ORC blob.
-void set_spatial_on_last_submodel(const std::shared_ptr<ov::npuw::CompiledModel>& compiled,
-                                  std::size_t param_idx,
-                                  std::size_t param_base,
-                                  std::size_t tail_size) {
-    auto& desc = compiled->m_compiled_submodels.back();
+// Attaches a spatial descriptor with a single param, as populated by ORC import.
+void set_spatial(ov::npuw::CompiledModel::CompiledModelDesc& desc,
+                 std::size_t param_idx,
+                 std::size_t param_base,
+                 std::size_t tail_size) {
     desc.param_base = param_base;
 
     ov::npuw::compiled::Spatial spatial;
@@ -536,7 +533,7 @@ TEST(CompiledModelOrcImportValidationTest, RejectsNoLinkPrevOutputProducer) {
 TEST(CompiledModelOrcImportValidationTest, AcceptsValidSpatialParamIdx) {
     auto compiled = make_compiled_model_with_input_link(ov::npuw::CompiledModel::NO_LINK);
     add_fake_submodel(compiled);
-    set_spatial_on_last_submodel(compiled, 0u, 1u, 2u);
+    set_spatial(compiled->m_compiled_submodels.back(), 0u, 1u, 2u);
 
     EXPECT_NO_THROW(ov::npuw::CompiledModel::validate_import_routing_tables(compiled));
 }
@@ -546,7 +543,7 @@ TEST(CompiledModelOrcImportValidationTest, RejectsSpatialBlobWithWildParamIdx) {
     add_fake_submodel(compiled);
     // Shape of a crafted blob: an index far past the port count, paired with a param_base
     // large enough that the spatial IO vectors would be resized to accept it.
-    set_spatial_on_last_submodel(compiled, 0xDEADBEEFu, 0xFFFFFFFFu, 2u);
+    set_spatial(compiled->m_compiled_submodels.back(), 0xDEADBEEFu, 0xFFFFFFFFu, 2u);
 
     expect_validation_throw_contains(compiled, "m_compiled_submodels[0].param_base 4294967295");
 }
@@ -554,7 +551,7 @@ TEST(CompiledModelOrcImportValidationTest, RejectsSpatialBlobWithWildParamIdx) {
 TEST(CompiledModelOrcImportValidationTest, RejectsSpatialParamIdxBeyondParamBase) {
     auto compiled = make_compiled_model_with_input_link(ov::npuw::CompiledModel::NO_LINK);
     add_fake_submodel(compiled);
-    set_spatial_on_last_submodel(compiled, 0u, 0u, 2u);
+    set_spatial(compiled->m_compiled_submodels.back(), 0u, 0u, 2u);
 
     expect_validation_throw_contains(compiled, "m_compiled_submodels[0].spatial->params[0] input port index");
 }
@@ -601,16 +598,16 @@ TEST(CompiledModelOrcImportValidationTest, AcceptsFuncallParamBaseWithinBodyInpu
     EXPECT_NO_THROW(ov::npuw::CompiledModel::validate_import_routing_tables(compiled));
 }
 
-TEST(CompiledModelOrcImportValidationTest, BlockKvHfaLogicalInputsSurviveExportImport) {
-    constexpr std::size_t logical_inputs = 8u;
-    auto core = std::make_shared<testing::NiceMock<ov::MockICore>>();
-    auto plugin = make_test_plugin(core);
-    auto compiled = make_compiled_model_with_input_link(ov::npuw::CompiledModel::NO_LINK, logical_inputs, plugin);
-    add_fake_submodel(compiled, 7u);
+constexpr std::size_t hfa_logical_inputs = 8u;
+constexpr std::size_t hfa_tile_inputs = 7u;
+
+std::shared_ptr<ov::npuw::CompiledModel> make_block_kv_hfa_model(std::shared_ptr<TestPlugin> plugin = nullptr) {
+    auto compiled = make_compiled_model_with_input_link(ov::npuw::CompiledModel::NO_LINK, hfa_logical_inputs, plugin);
+    add_fake_submodel(compiled, hfa_tile_inputs);
 
     auto& desc = compiled->m_compiled_submodels.back();
     desc.replaced_by = 0u;
-    desc.param_base = logical_inputs;
+    desc.param_base = hfa_logical_inputs;
     ov::npuw::v1::subgraphs::RuntimeBehaviorSpec behavior;
     behavior.handles_function_prologue = true;
     desc.pipeline.runtime_behavior = std::move(behavior);
@@ -630,10 +627,17 @@ TEST(CompiledModelOrcImportValidationTest, BlockKvHfaLogicalInputsSurviveExportI
     hfa->_compiled_final_tile_model = desc.compiled_model;
     ov::npuw::attn::put_compiled_hfa(desc.pipeline.context, std::move(hfa));
 
-    for (std::size_t i = 0; i < logical_inputs; ++i) {
+    for (std::size_t i = 0; i < hfa_logical_inputs; ++i) {
         compiled->m_inputs_to_submodels_inputs[i] = {0u, i};
     }
-    add_fake_funcall_submodel(compiled, 0u, logical_inputs, 0u);
+    add_fake_funcall_submodel(compiled, 0u, hfa_logical_inputs, 0u);
+    return compiled;
+}
+
+TEST(CompiledModelOrcImportValidationTest, BlockKvHfaLogicalInputsSurviveExportImport) {
+    auto core = std::make_shared<testing::NiceMock<ov::MockICore>>();
+    auto plugin = make_test_plugin(core);
+    auto compiled = make_block_kv_hfa_model(plugin);
     compiled->m_dev_list = {"CPU"};
     compiled->m_cfg.update({{"NPUW_DEVICES", "CPU"}});
 
@@ -641,7 +645,8 @@ TEST(CompiledModelOrcImportValidationTest, BlockKvHfaLogicalInputsSurviveExportI
     ON_CALL(*core, import_model(testing::An<std::istream&>(), testing::An<const std::string&>(), testing::_))
         .WillByDefault([weak_plugin](std::istream&, const std::string&, const ov::AnyMap&) {
             return ov::SoPtr<ov::ICompiledModel>{
-                std::make_shared<FakeSubCompiledModel>(make_simple_model("imported_tile", 7u), weak_plugin.lock())};
+                std::make_shared<FakeSubCompiledModel>(make_simple_model("imported_tile", hfa_tile_inputs),
+                                                       weak_plugin.lock())};
         });
 
     std::stringstream blob;
@@ -649,13 +654,20 @@ TEST(CompiledModelOrcImportValidationTest, BlockKvHfaLogicalInputsSurviveExportI
     auto imported = ov::npuw::CompiledModel::import_model(blob, plugin, {});
 
     ASSERT_EQ(imported->m_compiled_submodels.size(), 2u);
-    EXPECT_EQ(imported->m_compiled_submodels[0].param_base, logical_inputs);
-    EXPECT_EQ(imported->m_compiled_submodels[1].param_base, logical_inputs);
+    EXPECT_EQ(imported->m_compiled_submodels[0].param_base, hfa_logical_inputs);
+    EXPECT_EQ(imported->m_compiled_submodels[1].param_base, hfa_logical_inputs);
     const auto* imported_hfa = ov::npuw::attn::get_compiled_hfa(imported->m_compiled_submodels[0].pipeline.context);
     ASSERT_NE(imported_hfa, nullptr);
     EXPECT_EQ(imported_hfa->_sdpa_attention_info._sdpa_indices.past_key_blocks, (std::vector<std::size_t>{0u, 2u}));
     EXPECT_EQ(imported_hfa->_sdpa_attention_info._sdpa_indices.past_value_blocks, (std::vector<std::size_t>{1u, 3u}));
     EXPECT_TRUE(imported_hfa->is_valid());
+}
+
+TEST(CompiledModelOrcImportValidationTest, RejectsBlockKvHfaSpatialParamIdxAtTileInputCount) {
+    auto compiled = make_block_kv_hfa_model();
+    set_spatial(compiled->m_compiled_submodels.front(), hfa_tile_inputs, hfa_logical_inputs, 2u);
+
+    expect_validation_throw_contains(compiled, "m_compiled_submodels[0].spatial->params[0] input port index");
 }
 
 // The port vector read at the paired site stays in range (idx < inputs()), so only the
@@ -665,7 +677,7 @@ TEST(CompiledModelOrcImportValidationTest, RejectsSpatialParamIdxInClosureRange)
     add_fake_submodel(compiled, 2u);
     auto& desc = compiled->m_compiled_submodels.back();
     desc.closure.get().closure.resize(1u);
-    set_spatial_on_last_submodel(compiled, 1u, 1u, 2u);
+    set_spatial(desc, 1u, 1u, 2u);
 
     expect_validation_throw_contains(compiled, "m_compiled_submodels[0].spatial->params[0] input port index 1");
 }
@@ -675,7 +687,7 @@ TEST(CompiledModelOrcImportValidationTest, RejectsSpatialParamIdxInClosureRange)
 TEST(CompiledModelOrcImportValidationTest, RejectsInflatedParamBaseWithParamIdxAtPortCount) {
     auto compiled = make_compiled_model_with_input_link(ov::npuw::CompiledModel::NO_LINK);
     add_fake_submodel(compiled, 2u);
-    set_spatial_on_last_submodel(compiled, 2u, 3u, 2u);
+    set_spatial(compiled->m_compiled_submodels.back(), 2u, 3u, 2u);
 
     expect_validation_throw_contains(compiled, "m_compiled_submodels[0].param_base 3");
 }
