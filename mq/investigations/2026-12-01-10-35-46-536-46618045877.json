@@ -1,0 +1,38 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-01-10-35-46-536-46618045877",
+  "timestamp": "2026-12-01T10:35:46Z",
+  "run_id": "46618045877",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/46618045877",
+  "workflow_name": "Linux (Ubuntu 24.04, Python 3.12)",
+  "pr_number": "40540",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40540",
+  "author": "michalzx",
+  "category": "Configuration",
+  "title": "Build (C++20) job fails - sccache cannot start because Azure Blob connection string URI is malformed",
+  "signature": "sccache server startup failed cache storage failed to read unexpected permanent at read azbloberror code invaliduri message the requested uri does not represent any resource on the server|Configuration",
+  "signature_hash": "08b993dbdc18ccac",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Build (C++20, non-blocking) / Build",
+      "conclusion": "failure",
+      "symptom": "CMake configure step fails: C compiler ABI/try-compile check fails because sccache cannot reach its Azure Blob remote cache."
+    }
+  ],
+  "key_errors": [
+    "CMake Error at /usr/share/cmake-3.28/Modules/CMakeTestCCompiler.cmake:67 (message): The C compiler \"/usr/bin/cc\" is not able to compile a simple test program.",
+    "sccache: error: Server startup failed: cache storage failed to read: Unexpected (permanent) at read => AzblobError { code: \"InvalidUri\", message: \"The requested URI does not represent any resource on the server. RequestId:34fd52fd-501e-001e-207f-811ce8000000 Time:2026-12-01T10:32:48.2125080Z\" }",
+    "uri: https://ghasccacheblobs.blob.core.windows.net//sccache/ubuntu_24_04_x86_64_Release_cpp20/.sccache_check"
+  ],
+  "root_cause": "The CMake configure step's trivial C-compiler try-compile is wrapped by `sccache`, which is configured to use an Azure Blob Storage backend via SCCACHE_AZURE_CONNECTION_STRING/related env vars. The malformed/misconfigured blob URI (note the doubled slash in `...blob.core.windows.net//sccache/...`) causes Azure to return HTTP 400 InvalidUri, so the sccache server fails to start even before compiling any real OpenVINO source, aborting CMake's compiler sanity check and the whole configure step. This is unrelated to the PR's actual (docs-only) changes and is a pre-existing CI infrastructure/configuration issue affecting the shared sccache Azure cache backend.",
+  "reproduction_steps": "N/A - requires the CI runner's SCCACHE_AZURE_CONNECTION_STRING secret/env and the shared ghasccacheblobs storage account; cannot be reproduced from a local checkout. To reproduce in CI, retrigger the 'Build (C++20, non-blocking)' job on any PR/merge-queue run using the same cache backend.",
+  "recommended_actions": [
+    "Inspect/rotate the SCCACHE_AZURE_CONNECTION_STRING secret and the sccache Azure cache URI construction (look for the doubled '//' between the storage account URL and the 'sccache/<config>' path segment) in the composite action/workflow that sets up sccache.",
+    "Verify the ghasccacheblobs.blob.core.windows.net container/path referenced still exists and that the connection string's account key/SAS token has not expired.",
+    "Consider making the CMake compiler try-compile step tolerant of sccache startup failures (e.g., SCCACHE_IGNORE_SERVER_IO_ERROR is already set to 1 but does not appear to cover this InvalidUri path) or falling back to a non-cached compiler invocation when sccache fails to start.",
+    "Re-run the failed build job once the Azure Blob cache configuration is fixed; this is PR-independent and will recur on any PR/merge-queue run using the same shared cache backend until then."
+  ],
+  "prevention_strategies": "Add a CI health-check/monitor for the shared sccache Azure Blob cache backend (periodic smoke test hitting the same URI construction) so misconfiguration is caught before it blocks every merge-queue build job. Treat sccache startup failures as a distinct, actionable alert category since they silently break unrelated PRs (this one is docs-only) and recur across many PRs.",
+  "historical_context": "This exact signature has now recurred 10 times since 2026-11-06 (pattern 08b993dbdc18ccac), affecting many unrelated PRs (#39266, #39563, #39717, #38204, #39578, #39262, #39034, #39101, and now #40540). It has consistently been categorized as Configuration (misconfigured Azure Blob cache URI) rather than a transient network/external-service blip, since the same malformed-URI error recurs deterministically rather than resolving after retries."
+}
