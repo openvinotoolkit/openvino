@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <string>
 #include <memory>
 #include <tuple>
@@ -578,12 +579,12 @@ bool prepare_quantization::optimize_quantize(program &p, quantize_node& quantize
     return true;
 }
 
-// Floating-point zero points (e.g. GGUF Q4_K) use oneDNN's static_sbzp: w = scale * q - zp * scale.
+// Fractional floating-point zero points (e.g. GGUF Q4_K) use oneDNN's static_sbzp: w = scale * q - zp * scale.
 // Store zp * scale and flag the FC; the OpenCL kernels don't support it.
 static void use_zero_point_after_scale(fully_connected_node& fc_node, program& p) {
 #ifdef ENABLE_ONEDNN_FOR_GPU
     auto fc_prim = fc_node.get_primitive();
-    // static_sbzp needs f16 / bf16 activations (dynamic quantization already skips floating-point zero points)
+    // static_sbzp needs f16 / bf16 activations
     if (!fc_prim->compressed_weights || !fc_prim->decompression_scale.is_valid() || !fc_prim->decompression_zero_point.is_valid() ||
         fc_prim->decompression_zero_point_after_scale || fc_prim->dynamic_quantized_activation) {
         return;
@@ -640,15 +641,33 @@ static void use_zero_point_after_scale(fully_connected_node& fc_node, program& p
         return;
     }
 
+    auto& stream = p.get_stream();
+    auto scale_mem = scale_node.as<data>().get_attached_memory_ptr();
+    auto zp_mem = zp_node.as<data>().get_attached_memory_ptr();
+
+    // Some IRs store integer zero points as f16 / bf16. Their current path is already exact, so they keep it and only
+    // fractional zero points (e.g. GGUF Q4_K) use static_sbzp.
+    auto has_fractional_zp = [&](auto tag) {
+        using T = decltype(tag);
+        mem_lock<T, mem_lock_type::read> zp_lock{zp_mem, stream};
+        for (size_t i = 0; i < zp_layout.count(); i++) {
+            const float v = static_cast<float>(zp_lock[i]);
+            if (v != std::floor(v)) {
+                return true;
+            }
+        }
+        return false;
+    };
+    if (!(in_dt == data_types::f16 ? has_fractional_zp(ov::float16{}) : has_fractional_zp(ov::bfloat16{}))) {
+        return;
+    }
+
     // Write [N, groups] in fbyx, the layout the later reorder would produce, to avoid another copy
     auto out_layout = zp_layout;
     if (n_major) {
         out_layout.format = format::fbyx;
     }
 
-    auto& stream = p.get_stream();
-    auto scale_mem = scale_node.as<data>().get_attached_memory_ptr();
-    auto zp_mem = zp_node.as<data>().get_attached_memory_ptr();
     auto zp_after_scale_mem = p.get_engine().allocate_memory(out_layout, false);
     auto compute = [&](auto tag) {
         using T = decltype(tag);

@@ -8627,7 +8627,7 @@ TEST(fully_connected_onednn_gpu, f32_residual_add_fused_as_binary_post_op) {
 #ifdef ENABLE_ONEDNN_FOR_GPU
 namespace {
 // Each case changes at most one of these from the plain single-FC case
-enum class f16_zp_variant { plain, cached, input_3d, shared_zp, groups_major, group_8 };
+enum class f16_zp_variant { plain, cached, input_3d, shared_zp, groups_major, group_8, integer_zp };
 
 struct compressed_f16_zp_params {
     data_types wei_dt;
@@ -8641,13 +8641,14 @@ class fully_connected_compressed_f16_zp : public ::testing::TestWithParam<compre
 public:
     static std::string GetTestCaseName(const testing::TestParamInfo<compressed_f16_zp_params>& obj) {
         const auto& p = obj.param;
-        static const char* variants[] = {"", "_cached", "_3d", "_shared_zp", "_groups_major", "_group_8"};
+        static const char* variants[] = {"", "_cached", "_3d", "_shared_zp", "_groups_major", "_group_8", "_integer_zp"};
         return std::string(p.wei_dt == data_types::u4 ? "u4" : "u8") + "_b" + std::to_string(p.batch_num) + (p.is_dynamic ? "_dynamic" : "_static") +
                (p.impl == impl_types::onednn ? "_onednn" : "_ocl") + variants[static_cast<size_t>(p.variant)];
     }
 };
 
-// Floating-point zero points (GGUF Q4_K, Q5_K) must be applied exactly: on oneDNN with static_sbzp, on OpenCL as before
+// Floating-point zero points (GGUF Q4_K, Q5_K) must be applied exactly: on oneDNN with static_sbzp, on OpenCL as before.
+// Integer zero points stored as f16 (as in some IRs) are exact without static_sbzp and keep the OpenCL path.
 TEST_P(fully_connected_compressed_f16_zp, compare_with_exact_dequantization) {
     const auto p = GetParam();
     tests::random_generator rg(GET_SUITE_NAME);
@@ -8678,6 +8679,12 @@ TEST_P(fully_connected_compressed_f16_zp, compare_with_exact_dequantization) {
         is_u4 ? rg.generate_random_1d<uint8_t>(ofm_num * ifm_num / 2, 0, 255, 1) : rg.generate_random_1d<uint8_t>(ofm_num * ifm_num, 0, 31, 1);
     auto scale_data = rg.generate_random_1d<ov::float16>(ofm_num * group_num, 0.01f, 0.1f, 1000);
     auto zp_data = rg.generate_random_1d<ov::float16>(ofm_num * group_num, 0.0f, is_u4 ? 15.0f : 31.0f);
+    const bool integer_zp = p.variant == f16_zp_variant::integer_zp;
+    if (integer_zp) {
+        for (auto& zp : zp_data) {
+            zp = ov::float16(std::round(static_cast<float>(zp)));
+        }
+    }
     set_values(input_mem, input_data);
     set_values(weights_mem, weights_data);
     set_values(scale_mem, scale_data);
@@ -8728,8 +8735,9 @@ TEST_P(fully_connected_compressed_f16_zp, compare_with_exact_dequantization) {
     auto outputs = network->execute();
     ASSERT_EQ(outputs.size(), fc_ids.size());
 
-    // oneDNN takes the FC only with a group size it accepts; otherwise the FC keeps its zero point and runs on OpenCL
-    const bool sbzp = use_onednn && group_size % 16 == 0;
+    // oneDNN takes the FC only with a group size it accepts and a fractional zero point; otherwise the FC keeps its zero
+    // point and runs on OpenCL
+    const bool sbzp = use_onednn && group_size % 16 == 0 && !integer_zp;
     const auto ref = reference(false);
     const auto ref_rounded_zp = reference(true);
     for (const auto& id : fc_ids) {
@@ -8753,8 +8761,10 @@ TEST_P(fully_connected_compressed_f16_zp, compare_with_exact_dequantization) {
             err += std::abs(out - ref[i]);
             err_rounded_zp += std::abs(out - ref_rounded_zp[i]);
         }
-        // The output must follow the exact zero point, not a rounded one
-        ASSERT_LT(err * 4, err_rounded_zp) << id;
+        // The output must follow the exact zero point, not a rounded one (the same thing for an integer zero point)
+        if (!integer_zp) {
+            ASSERT_LT(err * 4, err_rounded_zp) << id;
+        }
     }
 }
 
@@ -8773,6 +8783,8 @@ INSTANTIATE_TEST_SUITE_P(smoke,
                                            compressed_f16_zp_params{data_types::u4, 64, false, impl_types::onednn, f16_zp_variant::groups_major},
                                            compressed_f16_zp_params{data_types::u4, 1, true, impl_types::onednn, f16_zp_variant::groups_major},
                                            compressed_f16_zp_params{data_types::u4, 64, false, impl_types::onednn, f16_zp_variant::group_8},
+                                           compressed_f16_zp_params{data_types::u4, 64, false, impl_types::onednn, f16_zp_variant::integer_zp},
+                                           compressed_f16_zp_params{data_types::u8, 1, true, impl_types::onednn, f16_zp_variant::integer_zp},
                                            compressed_f16_zp_params{data_types::u4, 1, false, impl_types::ocl},
                                            compressed_f16_zp_params{data_types::u4, 64, true, impl_types::ocl},
                                            compressed_f16_zp_params{data_types::u4, 64, false, impl_types::ocl, f16_zp_variant::shared_zp}),
