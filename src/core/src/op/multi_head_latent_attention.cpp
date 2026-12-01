@@ -5,6 +5,7 @@
 #include "openvino/op/multi_head_latent_attention.hpp"
 
 #include <algorithm>
+#include <limits>
 
 #include "itt.hpp"
 #include "openvino/core/validation_util.hpp"
@@ -35,6 +36,12 @@ void MultiHeadLatentAttention::validate_and_infer_types() {
         m_config.num_heads > 0 && m_config.v_head_size > 0 && m_config.v_offset >= 0 && m_config.scale > 0.0f,
         "MultiHeadLatentAttention requires num_heads, v_head_size and scale to be positive and "
         "v_offset to be non-negative");
+    // Signed overflow would wrap past the later size checks.
+    NODE_VALIDATION_CHECK(
+        this,
+        m_config.v_offset <= std::numeric_limits<int64_t>::max() - m_config.v_head_size &&
+            m_config.num_heads <= std::numeric_limits<int64_t>::max() / m_config.v_head_size,
+        "MultiHeadLatentAttention v_offset + v_head_size and num_heads * v_head_size must fit in int64");
 
     const auto port = [](Inputs input) {
         return static_cast<size_t>(input);
@@ -103,6 +110,16 @@ void MultiHeadLatentAttention::validate_and_infer_types() {
                               "`key` shape ",
                               k_ps,
                               " must be [batch, sequence_length, head_size] of `query` ",
+                              q_ps);
+    }
+
+    const auto& seqlens_ps = get_input_partial_shape(port(Inputs::SEQLENS_K));
+    if (seqlens_ps.rank().is_static()) {
+        NODE_VALIDATION_CHECK(this,
+                              Dimension::merge(batch, batch, seqlens_ps[0]),
+                              "`seqlens_k` shape ",
+                              seqlens_ps,
+                              " must hold one length per batch entry of `query` ",
                               q_ps);
     }
 

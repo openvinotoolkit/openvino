@@ -6,6 +6,8 @@
 
 #include <gtest/gtest.h>
 
+#include <limits>
+
 #include "common_test_utils/test_assertions.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/parameter.hpp"
@@ -154,5 +156,32 @@ TEST(type_prop, mla_invalid_seqlens_type) {
     auto args = make_args({1, 2, N * D}, {1, 2, D}, no_past(), total_param());
     args[3] = std::make_shared<Parameter>(element::f32, PartialShape{1});
     OV_EXPECT_THROW(std::ignore = make_mla(args), NodeValidationFailure, HasSubstr("must be integral"));
+}
+
+TEST(type_prop, mla_seqlens_batch_mismatch) {
+    auto args = make_args({2, 3, N * D}, {2, 3, D}, no_past(), total_param());
+    args[3] = std::make_shared<Parameter>(element::i32, PartialShape{1});
+    OV_EXPECT_THROW(std::ignore = make_mla(args), NodeValidationFailure, HasSubstr("one length per batch entry"));
+}
+
+TEST(type_prop, mla_seqlens_dynamic_batch_is_merged) {
+    auto args = make_args({-1, 3, N * D}, {-1, 3, D}, no_past(), total_param());
+    args[3] = std::make_shared<Parameter>(element::i32, PartialShape{4});
+    EXPECT_EQ(make_mla(args)->get_output_partial_shape(0), (PartialShape{4, 3, N * DV}));
+}
+
+TEST(type_prop, mla_v_offset_overflow) {
+    OV_EXPECT_THROW(
+        std::ignore = make_mla(make_args({1, 2, N * D}, {1, 2, D}, no_past(), total_param()),
+                               MultiHeadLatentAttention::Config{N, DV, std::numeric_limits<int64_t>::max(), 0.125f}),
+        NodeValidationFailure,
+        HasSubstr("must fit in int64"));
+}
+
+TEST(type_prop, mla_num_heads_product_overflow) {
+    OV_EXPECT_THROW(std::ignore = make_mla(make_args({1, 2, Dimension::dynamic()}, {1, 2, 8}, no_past(), total_param()),
+                                           MultiHeadLatentAttention::Config{int64_t{1} << 62, 4, 0, 0.125f}),
+                    NodeValidationFailure,
+                    HasSubstr("must fit in int64"));
 }
 }  // namespace ov::testing
