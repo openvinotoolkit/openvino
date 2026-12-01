@@ -35,7 +35,7 @@ void cross_queue_event::check_upload_visibility(bool external_barrier, QueueType
     auto other_transfer = external_barrier ? engine.create_stream(config) : nullptr;
     auto compute = engine.create_stream(config);
     auto& transfer_queue = dynamic_cast<ocl::ocl_stream&>(*transfer).get_cl_queue();
-    auto& compute_queue = dynamic_cast<ocl::ocl_stream&>(*compute).get_cl_queue();
+    auto compute_queue = dynamic_cast<ocl::ocl_stream&>(*compute).get_cl_queue();
     const auto& context = dynamic_cast<const ocl::ocl_engine&>(engine).get_cl_context();
 
     std::array<uint32_t, 256> source{};
