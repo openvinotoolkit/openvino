@@ -279,6 +279,10 @@ void propagate_constants::build_kernels(const std::vector<std::vector<program_no
             if (node->is_dynamic()) {
                 node->recalc_output_layouts(true);
             }
+            // Nodes added after compile_graph (e.g. the weights rotation reorder) still have the default unique id
+            if (node->get_selected_impl() == nullptr) {
+                node->set_unique_id();
+            }
             try_reselect_impl_for_node(node);
         }
     }
