@@ -4,10 +4,11 @@
 
 #pragma once
 
-#include "openvino/opsets/opset13.hpp"
-#include "openvino/core/model.hpp"
-#include <limits>
 #include <cmath>
+#include <limits>
+
+#include "openvino/core/model.hpp"
+#include "openvino/opsets/opset13.hpp"
 
 namespace ov::recurrent_replay {
 // Reference pattern for the llama.cpp OpenVINO backend's emitted replay graph.
@@ -15,28 +16,54 @@ namespace ov::recurrent_replay {
 namespace ops = ov::opset13;
 using Value = ov::Output<ov::Node>;
 
-inline Value scalar(int64_t n) { return ops::Constant::create(element::i64, {}, {n}); }
-inline Value vec(std::vector<int64_t> v) { return ops::Constant::create(element::i64, {v.size()}, v); }
-inline Value fp(float x) { return ops::Constant::create(element::f32, {}, {x}); }
+inline Value scalar(int64_t n) {
+    return ops::Constant::create(element::i64, {}, {n});
+}
+inline Value vec(std::vector<int64_t> v) {
+    return ops::Constant::create(element::i64, {v.size()}, v);
+}
+inline Value fp(float x) {
+    return ops::Constant::create(element::f32, {}, {x});
+}
 inline Value f32(Value x) {
     return x.get_element_type() == element::f32 ? x : Value(std::make_shared<ops::Convert>(x, element::f32));
 }
 inline Value gather(Value x, Value i, int axis, int batch = 0) {
     return std::make_shared<ops::Gather>(x, i, scalar(axis), batch);
 }
-inline Value unsqueeze(Value x, int axis) { return std::make_shared<ops::Unsqueeze>(x, scalar(axis)); }
-inline Value squeeze(Value x, int axis) { return std::make_shared<ops::Squeeze>(x, scalar(axis)); }
-inline Value reshape(Value x, std::vector<int64_t> dims) { return std::make_shared<ops::Reshape>(x, vec(dims), true); }
-inline Value dim(Value x, int axis) { return gather(std::make_shared<ops::ShapeOf>(x, element::i64), scalar(axis), 0); }
-inline Value cat(OutputVector xs, int axis) { return std::make_shared<ops::Concat>(xs, axis); }
+inline Value unsqueeze(Value x, int axis) {
+    return std::make_shared<ops::Unsqueeze>(x, scalar(axis));
+}
+inline Value squeeze(Value x, int axis) {
+    return std::make_shared<ops::Squeeze>(x, scalar(axis));
+}
+inline Value reshape(Value x, std::vector<int64_t> dims) {
+    return std::make_shared<ops::Reshape>(x, vec(dims), true);
+}
+inline Value dim(Value x, int axis) {
+    return gather(std::make_shared<ops::ShapeOf>(x, element::i64), scalar(axis), 0);
+}
+inline Value cat(OutputVector xs, int axis) {
+    return std::make_shared<ops::Concat>(xs, axis);
+}
 inline Value slice(Value x, Value begin, Value end, int axis) {
     return std::make_shared<ops::Slice>(x, unsqueeze(begin, 0), unsqueeze(end, 0), vec({1}), vec({axis}));
 }
-inline Value slice_end() { return scalar(std::numeric_limits<int64_t>::max()); }
-inline Value add(Value x, Value y) { return std::make_shared<ops::Add>(x, y); }
-inline Value mul(Value x, Value y) { return std::make_shared<ops::Multiply>(x, y); }
-inline Value swap_time_channels(Value x) { return std::make_shared<ops::Transpose>(x, vec({0, 2, 1})); }
-inline Value linear(Value count) { return std::make_shared<ops::Range>(scalar(0), count, scalar(1), element::i64); }
+inline Value slice_end() {
+    return scalar(std::numeric_limits<int64_t>::max());
+}
+inline Value add(Value x, Value y) {
+    return std::make_shared<ops::Add>(x, y);
+}
+inline Value mul(Value x, Value y) {
+    return std::make_shared<ops::Multiply>(x, y);
+}
+inline Value swap_time_channels(Value x) {
+    return std::make_shared<ops::Transpose>(x, vec({0, 2, 1}));
+}
+inline Value linear(Value count) {
+    return std::make_shared<ops::Range>(scalar(0), count, scalar(1), element::i64);
+}
 
 struct RowSelection {
     Value sources, destinations, extra_src, extra_dst, resets, counts, keep;
@@ -93,11 +120,12 @@ inline OutputVector conv_body(const OutputVector& a) {
     auto window = gather(history, indices, 1, 1);
     auto columns = cat({window, f32(x)}, 1);
     auto weights = reshape(f32(a[3]), {channels, 1, 1, taps});
-    auto convolved = std::make_shared<ops::GroupConvolution>(swap_time_channels(columns), weights, Strides{1},
-                                                             CoordinateDiff{0}, CoordinateDiff{0}, Strides{1});
+    auto convolved =
+        std::make_shared<ops::GroupConvolution>(swap_time_channels(columns), weights, Strides{1}, CoordinateDiff{0}, CoordinateDiff{0}, Strides{1});
     Value result = unsqueeze(swap_time_channels(convolved), 0);
-    if (a[2].get_element_type() != element::f32)
+    if (a[2].get_element_type() != element::f32) {
         result = std::make_shared<ops::Convert>(result, a[2].get_element_type());
+    }
     // Keep the history and pending tokens, or commit only the last history window.
     auto begin = std::make_shared<ops::Select>(rows.keep, scalar(0), dim(x, 1));
     auto update = slice(columns, begin, slice_end(), 1);
@@ -105,11 +133,13 @@ inline OutputVector conv_body(const OutputVector& a) {
 }
 
 inline Value expand_heads(Value x, int64_t heads, int64_t expanded) {
-    if (heads == expanded)
+    if (heads == expanded) {
         return x;
+    }
     std::vector<int64_t> indices(expanded);
-    for (int64_t h = 0; h < expanded; ++h)
+    for (int64_t h = 0; h < expanded; ++h) {
         indices[h] = h % heads;
+    }
     return gather(x, vec(indices), 2);
 }
 inline Value dot(Value state, Value key) {
@@ -138,8 +168,9 @@ inline OutputVector current_tokens(Value state, Value q, Value k, Value v, Value
     loop->set_function(body);
     loop->set_special_body_ports({0, 0});
     loop->set_merged_input(carried, state, next);
-    for (size_t i = 0; i < inputs.size(); ++i)
+    for (size_t i = 0; i < inputs.size(); ++i) {
         loop->set_invariant_input(params[i + 2], inputs[i]);
+    }
     return {loop->get_concatenated_slices(attention, 0, 1, 1, -1, 1), loop->get_iter_value(next, -1)};
 }
 
@@ -162,8 +193,10 @@ inline OutputVector gdn_body(const OutputVector& a) {
         state = std::make_shared<ops::Select>(active, next, state);
     }
     auto q = expand_heads(f32(a[0]), Hq, Hv), k = expand_heads(f32(a[1]), Hk, Hv);
-    auto computed = current_tokens(state, q, k, f32(a[2]), f32(a[4]), f32(a[5]), 1.0f / std::sqrt(float(K)));
-    auto save = [&](Value x) { return slice(f32(x), scalar(0), scalar(P), 1); };
+    auto computed = current_tokens(state, q, k, f32(a[2]), f32(a[4]), f32(a[5]), 1.0F / std::sqrt(float(K)));
+    auto save = [&](Value x) {
+        return slice(f32(x), scalar(0), scalar(P), 1);
+    };
     auto saved_g = save(a[4]), saved_b = save(a[5]);
     auto gb = reshape(gates.destinations, {0, 2 * P, Hv, G});
     auto gb_gate = slice(gb, scalar(0), scalar(P), 1), gb_beta = slice(gb, scalar(P), slice_end(), 1);
@@ -172,10 +205,12 @@ inline OutputVector gdn_body(const OutputVector& a) {
         saved_b = cat({saved_b, slice(old_prefix, scalar(1), slice_end(), 3)}, 3);
     }
     Value output = computed[0];
-    if (a[0].get_element_type() != element::f32)
+    if (a[0].get_element_type() != element::f32) {
         output = std::make_shared<ops::Convert>(output, a[0].get_element_type());
+    }
     auto committed = std::make_shared<ops::Select>(rows.keep, state, computed[1]);
-    return {output, states.write(committed),
+    return {output,
+            states.write(committed),
             keys.write(store_prefix(reshape(keys.destinations, {0, P, Hk, K}), save(a[1]))),
             values.write(store_prefix(reshape(values.destinations, {0, P, Hv, V}), save(a[2]))),
             gates.write(cat({store_prefix(gb_gate, saved_g), store_prefix(gb_beta, saved_b)}, 1))};
@@ -184,4 +219,4 @@ inline OutputVector gdn_body(const OutputVector& a) {
 inline OutputVector build(const OutputVector& args, bool conv) {
     return conv ? conv_body(args) : gdn_body(args);
 }
-} // namespace ov::recurrent_replay
+}  // namespace ov::recurrent_replay

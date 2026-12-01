@@ -10,14 +10,19 @@
 
 namespace cldnn {
 
-template <> struct typed_program_node<recurrent_cache_replay> : public typed_program_node_base<recurrent_cache_replay> {
+template <>
+struct typed_program_node<recurrent_cache_replay> : public typed_program_node_base<recurrent_cache_replay> {
     using parent = typed_program_node_base<recurrent_cache_replay>;
 
-  public:
+public:
     using parent::parent;
 
-    program_node& input(size_t index = 0) const { return get_dependency(index); }
-    std::vector<size_t> get_shape_infer_dependencies() const override { return {}; }
+    program_node& input(size_t index = 0) const {
+        return get_dependency(index);
+    }
+    std::vector<size_t> get_shape_infer_dependencies() const override {
+        return {};
+    }
 };
 using recurrent_cache_replay_node = typed_program_node<recurrent_cache_replay>;
 
@@ -26,10 +31,9 @@ class typed_primitive_inst<recurrent_cache_replay> : public typed_primitive_inst
     using parent = typed_primitive_inst_base<recurrent_cache_replay>;
     using parent::parent;
 
-  public:
+public:
     template <typename ShapeType>
-    static std::vector<layout> calc_output_layouts(const recurrent_cache_replay_node& /*node*/,
-                                                   const kernel_impl_params& impl_params);
+    static std::vector<layout> calc_output_layouts(const recurrent_cache_replay_node& node, const kernel_impl_params& impl_params);
     static layout calc_output_layout(const recurrent_cache_replay_node& node, const kernel_impl_params& impl_params);
 
     static std::string to_string(const recurrent_cache_replay_node& node);
@@ -37,4 +41,4 @@ class typed_primitive_inst<recurrent_cache_replay> : public typed_primitive_inst
 };
 
 using recurrent_cache_replay_inst = typed_primitive_inst<recurrent_cache_replay>;
-} // namespace cldnn
+}  // namespace cldnn

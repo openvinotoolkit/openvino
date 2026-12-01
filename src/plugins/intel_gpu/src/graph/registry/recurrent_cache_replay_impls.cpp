@@ -7,15 +7,14 @@
 #include "registry.hpp"
 
 #if OV_GPU_WITH_OCL
-#include "impls/ocl_v2/recurrent_cache_replay.hpp"
+#    include "impls/ocl_v2/recurrent_cache_replay.hpp"
 #endif
 
 namespace ov::intel_gpu {
 
 using namespace cldnn;
 
-const std::vector<std::shared_ptr<cldnn::ImplementationManager>>&
-Registry<recurrent_cache_replay>::get_implementations() {
+const std::vector<std::shared_ptr<cldnn::ImplementationManager>>& Registry<recurrent_cache_replay>::get_implementations() {
     static const std::vector<std::shared_ptr<ImplementationManager>> impls = {
 #if OV_GPU_WITH_OCL
         OV_GPU_CREATE_INSTANCE_OCL(ocl::RecurrentCacheReplay, shape_types::any)
@@ -25,4 +24,4 @@ Registry<recurrent_cache_replay>::get_implementations() {
     return impls;
 }
 
-} // namespace ov::intel_gpu
+}  // namespace ov::intel_gpu

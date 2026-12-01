@@ -7,8 +7,8 @@
 
 namespace ov::intel_gpu {
 class RecurrentReplayFusion : public ov::pass::ModelPass {
-  public:
+public:
     OPENVINO_MODEL_PASS_RTTI("ov::intel_gpu::RecurrentReplayFusion");
     bool run_on_model(const std::shared_ptr<ov::Model>& model) override;
 };
-} // namespace ov::intel_gpu
+}  // namespace ov::intel_gpu
