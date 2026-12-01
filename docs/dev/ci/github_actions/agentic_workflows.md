@@ -130,6 +130,12 @@ Gemini 3.8 Flash; it is not a global `models.allowed` policy for sub-agents or b
 router only considers shortlisted models that have benchmark data in the pinned AWF release, and
 routing fails if none of the candidates is available. The Weekly Remediation workflow retains its fixed model.
 
+The router classifies the task from the rendered prompt only; it never reads files, so pre-downloaded
+logs cannot influence the choice. To give it real signal, the MQ and Post-Commit investigators render a
+bounded **failure snapshot** and a heuristic **needed effort** estimate into the shared prompt from
+the pre-activation gate's `failure_summary` and `needed_effort` outputs (see the gate description below). The `/ci-doctor` PR investigator has no such snapshot, so its
+routing decision is based on its static prompt.
+
 ## CI Doctor (pull request, on-demand)
 
 **What it is** An on-demand assistant that investigates *all* currently failing CI pipelines on a
@@ -208,6 +214,44 @@ Failures in optional jobs alone do not start an investigation. A missing, succes
 cancelled, or timed-out overall-status job also skips investigation; API errors fail the gate
 instead of allowing investigation. Automatic runs inspect the triggering `run_attempt`; manual
 links may select `/attempts/<N>`, otherwise the latest jobs are checked.
+
+When the gate passes, it also emits `failure_summary`, a plain-text snapshot of at most 4000
+characters. Its script is
+[`failure_snapshot.py`](../../../../.github/scripts/agentic-workflows/failure_snapshot.py). The snapshot contains:
+
+* the workflow name, event, attempt, branch and run duration;
+* job counts by conclusion;
+* up to 8 failed, timed-out or cancelled jobs, each with its duration, runner labels and failed steps;
+* for up to 3 failed jobs, the exit code and up to 5 error lines from before the first failing step
+  exit (each log download is limited to 45 seconds);
+* the head commit's changed-file count, grouped by component directory.
+
+Gate steps run before activation, which renders the prompt. The pre-agent log download runs later,
+in the agent job, so only gate outputs can reach the model router's classifier. Each value is reduced to one
+line, and backticks, `${{`/`{{` and `~~~` are neutralised, because logs and paths come from untrusted
+code. The prompt marks the snapshot as untrusted data and treats the full logs as authoritative. If
+the snapshot fails, the gate prints a workflow warning and still allows the investigation.
+
+The gate also emits `needed_effort`, a `low`/`medium`/`high` estimate with its score and reasons,
+for example `low (score 0: one failure with clear error lines)`. The prompt shows it above the
+snapshot block. Because it is built only from counts and fixed reason strings, never from log text,
+it is not marked as untrusted. The scoring is:
+
+| Signal | Points |
+| ------ | ------ |
+| No failed or timed-out job (only cancelled jobs or `Overall_Status` failed) | +2 |
+| 4 or more failed or timed-out jobs | +1 |
+| Any timed-out job (no error output to read) | +2 |
+| 3 or more distinct failed step names | +1 |
+| Scanned failed-job logs without a non-zero exit or error lines (including unavailable logs) | +1 each, at most +2 |
+| Otherwise, every scanned log shows an infrastructure error (connection reset, DNS, disk full, HTTP 5xx, rate limit) | −1 |
+| More than 100 changed files, or 5 or more changed component areas | +1 |
+
+A score of at most 1 is `low`, 2–3 is `medium` and 4 or more is `high`. Many jobs failing in the
+same step stay `low`, since that usually means a single cause. If the snapshot fails, the estimate is
+`medium (failure snapshot unavailable)`. The estimate only steers model routing; the prompt states
+that it never relaxes the investigation protocol or the source-inspection budget. Log text from the
+code under test can still move the infrastructure signal; that only changes cost, not permissions.
 
 **What it does / benefits**
 
@@ -371,7 +415,7 @@ inputs, permissions, or step wiring, edit the shared `.md` and recompile.
 
 | Shared file | Kind | Used by | Purpose |
 | --- | --- | --- | --- |
-| [`check-overall-status.md`](../../../../.github/workflows/shared/agentic-workflows/check-overall-status.md) | Pre-activation prerequisite job | MQ, Post-Commit | Require a failed `Overall_Status` job before activating either investigator. Importers declare `on.needs: [check_overall_status]` and gate their `if:` on its `should_investigate` output. |
+| [`check-overall-status.md`](../../../../.github/workflows/shared/agentic-workflows/check-overall-status.md) | Pre-activation prerequisite job | MQ, Post-Commit | Require a failed `Overall_Status` job before activating either investigator. Importers declare `on.needs: [check_overall_status]` and gate their `if:` on its `should_investigate` output. Its `failure_summary` and `needed_effort` outputs are rendered into the shared investigation prompt. |
 | [`download-failure-logs.md`](../../../../.github/workflows/shared/agentic-workflows/download-failure-logs.md) | Pre-agent step | all | Pre-download failed logs and pre-locate error hints before the agent starts. |
 | [`collect-pr-info.md`](../../../../.github/workflows/shared/agentic-workflows/collect-pr-info.md) | Pre-agent step | CI Doctor, MQ | Resolve the pull request under investigation and pre-collect its metadata (`pr-info.json` / `pr-info.txt`). |
 | [`collect-ci-doctor-history.md`](../../../../.github/workflows/shared/agentic-workflows/collect-ci-doctor-history.md) | Pre-agent step | Weekly Remediation | Pre-download the recent CI Doctor investigations and patterns from both memory branches (read-only) into `/tmp/gh-aw/agent/ci-doctor-remediation/` with a ranked `summary.txt`. |
@@ -496,14 +540,22 @@ window. Instead, the imported [`download-failure-logs.md`](../../../../.github/w
 step runs **before** the agent and produces a compact, pre-digested view under
 `/tmp/gh-aw/agent/ci-doctor/`:
 
-* `logs/job-<id>.log` — the full log of each failed job.
-* `filtered/*-hints.txt` — pre-located error lines (matched with a generic error/FAIL/panic/fatal regex),
-  so the agent can jump straight to the interesting line numbers.
+* `logs/job-<id>.log` — the full log of each failed, timed-out or cancelled job (each download is
+  limited to 5 minutes).
+* `filtered/*-hints.txt` — up to 30 pre-located error lines per job, with their line numbers, so the
+  agent can jump straight to the interesting lines. Lines are matched after stripping ANSI colours
+  and timestamps. Bare file paths and common build-configuration noise are skipped (CMake
+  `... - Failed` probes, `*_ERROR = OFF` options, submodule names containing `exception`).
 * `summary.txt` — the entry point the agent reads first: the failed jobs/pipelines, file locations, and
   the first few hint matches.
 
 The agent is instructed to read the summary and hint files first, then read ~50 lines of context around
 each hint, and only load a full log if the hints are insufficient.
+
+The log downloader and the gate's failure snapshot share
+[`ci_logs.py`](../../../../.github/scripts/agentic-workflows/ci_logs.py) for job selection, log
+download and error-line matching. As a result, the hint files and the prompt snapshot flag the same
+lines.
 
 ### Repo-memory and the pattern database
 
@@ -565,7 +617,7 @@ Pattern records in `mq/patterns/` still carry a `rerun_search_string`, but it is
 for **transient** categories (`Flaky Test`, `Infrastructure`, `Network`, `External Service`) the agent
 stores a short, stable substring taken verbatim from a log line in a **failed step within a failed
 job**, with both conclusions verified as `failure` and the line mapped to that step. Full failed-job
-logs also contain successful steps, and the downloaded job list includes cancelled jobs; neither is
+logs also contain successful steps, and the downloaded job list includes cancelled and timed-out jobs; neither is
 eligible evidence. If either failure conclusion or the line's step provenance cannot be verified, the
 candidate is `null`. Eligible candidates are verified against the exact `log_analyzer.py` matcher;
 for deterministic categories it also stores `null`. The rerunner does not read this

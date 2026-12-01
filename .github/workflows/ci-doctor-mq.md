@@ -59,6 +59,8 @@ engine:
       - gpt-6.1-sol
       - gpt-6.1-terra
       - gemini-3.8-flash
+      - gpt-6-luna
+      - claude-haiku-5.5
 network: defaults
 
 imports:
@@ -141,7 +143,7 @@ record.rerun_search_string = RERUN_SEARCH_STRING   ← compute per Step C.1 belo
 This field is a **candidate only**. The automated rerunner (`.github/scripts/workflow_rerun`) does **not** read it from `mq/patterns/`; it only reads `.github/scripts/workflow_rerun/errors_to_look_for.json` on `master`, which changes exclusively through reviewed pull requests. Once approved, the rerunner greps every failed monitored run's logs for the string and re-runs the failed jobs on a match — so an over-generic string would restart almost every failing pipeline. A rerun only helps for **transient** failures, and a string that never matches is useless:
 
 - IF `category` is NOT one of `Flaky Test`, `Infrastructure`, `Network`, or `External Service` (i.e. a deterministic `Code Issue`/`Dependencies`/`Configuration` failure a restart cannot fix): set `RERUN_SEARCH_STRING = null`. A search string here would make the rerunner loop on an unfixable failure.
-- ELSE: consider only raw log lines emitted by a **failed step within a failed job**: both the job and that step must have `conclusion == "failure"` in the analysed run's job metadata. Use `logs/failed-jobs.json` to locate failed steps, and `list_workflow_jobs` to confirm both conclusions (the downloaded job list also includes cancelled jobs). Map each candidate line to its step using the log's step boundaries or step timestamps from the job metadata. A match elsewhere in a failed job's full log is **not** sufficient: exclude successful, skipped, cancelled, or unknown-status steps and jobs. If the line's job/step provenance or either failure conclusion cannot be verified, set `RERUN_SEARCH_STRING = null`.
+- ELSE: consider only raw log lines emitted by a **failed step within a failed job**: both the job and that step must have `conclusion == "failure"` in the analysed run's job metadata. Use `logs/failed-jobs.json` to locate failed steps, and `list_workflow_jobs` to confirm both conclusions (the downloaded job list also includes cancelled and timed-out jobs). Map each candidate line to its step using the log's step boundaries or step timestamps from the job metadata. A match elsewhere in a failed job's full log is **not** sufficient: exclude successful, skipped, cancelled, or unknown-status steps and jobs. If the line's job/step provenance or either failure conclusion cannot be verified, set `RERUN_SEARCH_STRING = null`.
 - From those eligible lines only, set `RERUN_SEARCH_STRING` to a **short, stable substring taken verbatim from a single raw log line** that uniquely identifies this failure (e.g., `Could not resolve host`, `Connection reset by peer`, `runner has received a shutdown signal`). Strip everything volatile that changes between runs or across jobs: absolute paths, line/column numbers, hex addresses, PIDs, timestamps, run IDs, commit SHAs, tmp dirs, UUIDs, and embedded job/runner/OS/shard names. If no eligible line provides a suitable substring, set `RERUN_SEARCH_STRING = null`.
 - Always recompute on update so a category change (e.g. `Flaky Test` → `Code Issue`) correctly clears or sets the string.
 

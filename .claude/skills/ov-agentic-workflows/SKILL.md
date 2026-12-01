@@ -140,7 +140,12 @@ them — see below):
 - **Model routing** — remove fixed `model:` settings when enabling `engine.model-routing`.
   Its `allowed-models` shortlist limits only the main agent; `models.allowed` instead restricts
   all inference requests, including sub-agents and built-in agents. See the developer doc for the
-  three investigators' routing configuration.
+  three investigators' routing configuration. The router classifies from the *rendered prompt* only;
+  files (pre-downloaded logs) and agent-job `steps.*` outputs never reach it. Feed routing signal
+  through a pre-activation job output (`needs.check_overall_status.outputs.failure_summary`),
+  bounded and sanitised (no backticks, `${{`, `{{`, multi-line values), and labelled as untrusted data.
+  The `needed_effort` output is rendered outside that block, so build it only from counts and fixed
+  strings (never log text), and keep it a hint that does not relax investigation budgets.
 - **Automatic investigation gate** — MQ and Post-Commit import `check-overall-status.md` and declare
   `on.needs: [check_overall_status]`; preserve the `should_investigate` output guard. The API identifies
   `Overall_Status` by its `ci/gha_overall_status*` display name, not the YAML job ID. Only `failure`
@@ -166,7 +171,7 @@ them — see below):
   Candidate and sample evidence must be single-line: normalization otherwise joins CR/LF boundaries
   into matches the line-by-line rerunner cannot reproduce. Bare test names also match passing logs.
   Require both job and step conclusions to be `failure`, and map the evidence line to that step:
-  downloaded logs include successful steps, and the downloaded job list includes cancelled jobs.
+  downloaded logs include successful steps, and the downloaded job list includes cancelled and timed-out jobs.
 - **Compiler version drift** — before compiling, compare `gh aw version` with the setup-cli `version`
   in [agentic_workflows_check.yml](../../../.github/workflows/agentic_workflows_check.yml).
   If they differ, resolve the latest stable release with

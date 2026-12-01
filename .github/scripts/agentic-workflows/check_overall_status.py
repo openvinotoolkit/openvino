@@ -8,10 +8,12 @@ from __future__ import annotations
 import json
 import os
 import re
+import secrets
 import subprocess
 from urllib.parse import urlsplit
 
-from common import handle_numeric_id, require_env, resolve_repository
+from common import OVERALL_STATUS_RE, handle_numeric_id, require_env, resolve_repository
+from failure_snapshot import build_failure_summary
 
 
 def resolve_target(repository: str, run_id: str, link: str, attempt: str) -> tuple[str, str, str]:
@@ -44,10 +46,7 @@ def overall_status_failed(repository: str, run_id: str, attempt: str) -> bool:
         check=True, stdout=subprocess.PIPE, text=True,
     )
     jobs = [job for page in json.loads(result.stdout) for job in page["jobs"]]
-    overall_jobs = [
-        job for job in jobs
-        if re.fullmatch(r"ci/gha_overall_status(?:_[A-Za-z0-9_.-]+)?", job["name"])
-    ]
+    overall_jobs = [job for job in jobs if OVERALL_STATUS_RE.fullmatch(job["name"])]
     for job in overall_jobs:
         print(f"{job['name']}: {job['conclusion']}")
     if not overall_jobs:
@@ -63,10 +62,23 @@ def main() -> None:
         os.environ.get("RUN_ATTEMPT", "").strip(),
     )
     investigate = bool(run_id) and overall_status_failed(repository, run_id, attempt)
-    if not investigate:
+    summary = effort = ""
+    if investigate:
+        try:
+            summary, effort = build_failure_summary(repository, run_id, attempt)
+        except Exception as error:  # the snapshot only aids routing; never block a gated investigation
+            print(f"::warning::Failure snapshot unavailable: {type(error).__name__}: {error}")
+            summary = f"Failure snapshot unavailable ({type(error).__name__}); use the pre-downloaded logs."
+            effort = "medium (failure snapshot unavailable)"
+        print(summary)
+        print(f"Needed effort: {effort}")
+    else:
         print("Skipping investigation: no failed Overall_Status job.")
+    delimiter = f"EOF_{secrets.token_hex(16)}"
     with open(require_env("GITHUB_OUTPUT"), "a", encoding="utf-8") as handle:
         handle.write(f"should_investigate={str(investigate).lower()}\n")
+        handle.write(f"failure_summary<<{delimiter}\n{summary}\n{delimiter}\n")
+        handle.write(f"needed_effort={effort}\n")
 
 
 if __name__ == "__main__":

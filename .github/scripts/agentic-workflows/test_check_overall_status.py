@@ -64,26 +64,42 @@ class OverallStatusTest(unittest.TestCase):
         with self.assertRaises(SystemExit):
             resolve_target("owner/repo", "../jobs", "", "")
 
+    @patch("check_overall_status.build_failure_summary", return_value=("Workflow: Linux\nFailed jobs:", "low (score 0)"))
     @patch("check_overall_status.overall_status_failed")
-    def test_gate_output_and_no_target(self, failed):
+    def test_gate_output_and_no_target(self, failed, summary):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "output"
             with patch.dict(os.environ, {
                 "REPO": "owner/repo", "RUN_ID": "123", "LINK": "", "RUN_ATTEMPT": "2",
                 "GITHUB_OUTPUT": str(output),
             }):
-                for result in (True, False):
+                for result, text, effort in ((True, "Workflow: Linux\nFailed jobs:", "low (score 0)"), (False, "", "")):
                     failed.return_value = result
                     output.write_text("", encoding="utf-8")
                     main()
-                    self.assertEqual(output.read_text(encoding="utf-8"), f"should_investigate={str(result).lower()}\n")
+                    lines = output.read_text(encoding="utf-8").splitlines()
+                    self.assertEqual(lines[0], f"should_investigate={str(result).lower()}")
+                    delimiter = lines[1].removeprefix("failure_summary<<")
+                    self.assertEqual(lines[-2], delimiter)
+                    self.assertEqual("\n".join(lines[2:-2]), text)
+                    self.assertEqual(lines[-1], f"needed_effort={effort}")
+                summary.assert_called_once_with("owner/repo", "123", "2")
+
+                summary.side_effect = RuntimeError("API down")
+                failed.return_value = True
+                output.write_text("", encoding="utf-8")
+                main()
+                written = output.read_text(encoding="utf-8")
+                self.assertIn("should_investigate=true\n", written)
+                self.assertIn("Failure snapshot unavailable (RuntimeError)", written)
+                self.assertIn("needed_effort=medium (failure snapshot unavailable)\n", written)
+
                 failed.reset_mock()
                 output.write_text("", encoding="utf-8")
                 with patch.dict(os.environ, {"RUN_ID": ""}):
                     main()
                 failed.assert_not_called()
-                self.assertEqual(output.read_text(encoding="utf-8"), "should_investigate=false\n")
-
+                self.assertTrue(output.read_text(encoding="utf-8").startswith("should_investigate=false\n"))
 
 if __name__ == "__main__":
     unittest.main()
