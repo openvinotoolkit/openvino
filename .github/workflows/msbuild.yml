@@ -1,6 +1,6 @@
 name: msbuild
 # Collect Mode uses the Visual Studio (MSBuild) generator. Compiler parallelism is capped with MSBuild MultiToolTask
-# (UseMultiToolTask, EnforceProcessCountAcrossBuilds, MultiProcMaxCount) at NUMBER_OF_PROCESSORS - 1,
+# (UseMultiToolTask, EnforceProcessCountAcrossBuilds, MultiProcMaxCount) at NUMBER_OF_PROCESSORS (16, as in link_jobs_unlimited),
 # instead of /MP, /cgthreads and Ninja link job pools. Compared with link_jobs_unlimited.yml for CPU load.
 # Run Mode is the same as in baseline.yml (master's Build_And_Run_On_Mode).
 on:
@@ -51,7 +51,7 @@ jobs:
       BUILD_DIR: "${{ github.workspace }}\\openvino_build"
       MODELS_PATH: "${{ github.workspace }}\\testdata"
       SELECTIVE_BUILD_STAT_DIR: "${{ github.workspace }}\\selective_build_stat"
-      # CMAKE_BUILD_PARALLEL_LEVEL is not hard-coded: the 'Set build parallelism' step exports NUMBER_OF_PROCESSORS - 1,
+      # CMAKE_BUILD_PARALLEL_LEVEL is not hard-coded: the 'Set build parallelism' step exports NUMBER_OF_PROCESSORS,
       # which nested cmake --build calls (e.g. intel_gpu onednn_gpu ExternalProject) pick up as well
 
       # TODO: specify version of compiler here
@@ -122,9 +122,9 @@ jobs:
       # NUMBER_OF_PROCESSORS is only visible to PowerShell at run time: `env:` values and GitHub expressions can't evaluate it,
       # so the limit is computed here and exported to the following steps through GITHUB_ENV.
       # (The original workflow noted that nproc/NUMBER_OF_PROCESSORS don't respect Kubernetes pod CPU limits; the value is logged.)
-      - name: Set build parallelism (NUMBER_OF_PROCESSORS - 1)
+      - name: Set build parallelism (NUMBER_OF_PROCESSORS)
         run: |
-          $parallel = [Math]::Max(1, [int]$env:NUMBER_OF_PROCESSORS - 1)
+          $parallel = [Math]::Max(1, [int]$env:NUMBER_OF_PROCESSORS)
           Write-Output "NUMBER_OF_PROCESSORS=$env:NUMBER_OF_PROCESSORS, build parallelism=$parallel"
           "CMAKE_BUILD_PARALLEL_LEVEL=$parallel" >> $env:GITHUB_ENV
 
