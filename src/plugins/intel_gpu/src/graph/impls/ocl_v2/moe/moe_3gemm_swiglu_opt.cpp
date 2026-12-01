@@ -266,10 +266,11 @@ public:
         return hidden_size;
     }
 
-    // Whether mem starts at a multiple of the gather's vector size (16 bytes). A USM pointer may be a view at any
-    // offset; an OpenCL sub-buffer must start at CL_DEVICE_MEM_BASE_ADDR_ALIGN, at least 16 bytes.
+    // Whether the f16 hidden states in mem start at a multiple of the gather's vector size. A USM pointer may be a view
+    // at any offset; an OpenCL sub-buffer must start at CL_DEVICE_MEM_BASE_ADDR_ALIGN, at least 128 bytes.
     static bool is_vector_aligned(const memory& mem) {
-        constexpr uintptr_t alignment = 16;
+        const auto data_type = get_data_type(MoeGatherRows::hidden_states);
+        const uintptr_t alignment = get_vec_size(data_type) * data_type.size();
         const auto type = mem.get_allocation_type();
         if (type == allocation_type::cl_mem) {
             return true;
@@ -288,8 +289,7 @@ protected:
             jit.remove(name);
         }
         const auto data_type = get_data_type(m_rows);
-        const auto gate_up_group_size =
-            m_rows == MoeGatherRows::dq_hidden_states_scales ? MoE3GemmDynQuan::get_activation_group_size(params, MoE3GemmDynQuan::Projection::GATE_UP) : 0;
+        const auto gate_up_group_size = MoE3GemmDynQuan::get_activation_group_size(params, MoE3GemmDynQuan::Projection::GATE_UP);
         const auto hidden_size = get_row_size(params.typed_desc<moe_3gemm_fused_compressed>()->_config.hidden_size, m_rows, gate_up_group_size);
         auto block_size = get_vec_size(data_type);
         auto [local_threads_count, batches_per_thread, unaligned_elements] = calc_thread_count(const_cast<RuntimeParams&>(params), block_size, hidden_size);
@@ -2335,9 +2335,8 @@ public:
     // dyn_quan: the src is int8 with per-group scales (MoE3GemmDynQuan).
     grouped_onednn_kernel& get_grouped_kernel(int total_tokens, bool dyn_quan, typed_primitive_inst<moe_3gemm_fused_compressed>& instance) {
         auto& cache = dyn_quan ? _grouped_kernels_dyn_quan : _grouped_kernels;
-        const auto key = total_tokens;
-        if (cache.has(key)) {
-            return *cache.get(key);
+        if (cache.has(total_tokens)) {
+            return *cache.get(total_tokens);
         }
 
         auto cur_moe = instance.get_typed_desc<moe_3gemm_fused_compressed>();
@@ -2480,8 +2479,8 @@ public:
         }
         gk->hint_mem = dnnl::memory(dnnl::memory::desc::host_scalar(dnnl::memory::data_type::s32), int32_t{0});
 
-        cache.add(key, gk);
-        return *cache.get(key);
+        cache.add(total_tokens, gk);
+        return *cache.get(total_tokens);
     }
 
     //  inputs 0 is hidden_states, inputs 1 is router_logits[num_tokens, NUM_EXPERTS=128]
@@ -2791,12 +2790,9 @@ public:
                                        int total_rows) const {
         auto& params = const_cast<RuntimeParams&>(*instance.get_impl_params());
         const auto block_size = get_vec_size(MoE3GemmSwigluPrefillGather::get_data_type(rows));
-        auto [local_threads_count, batches_per_thread, unaligned_elements] =
-            calc_thread_count(params,
-                              block_size,
-                              MoE3GemmSwigluPrefillGather::get_row_size(static_cast<size_t>(_hidden_size),
-                                                                        rows,
-                                                                        dyn_quan_group_sizes[static_cast<size_t>(MoE3GemmDynQuan::Projection::GATE_UP)]));
+        const size_t gate_up_group_size = dyn_quan_group_sizes[static_cast<size_t>(MoE3GemmDynQuan::Projection::GATE_UP)];
+        const size_t row_size = MoE3GemmSwigluPrefillGather::get_row_size(static_cast<size_t>(_hidden_size), rows, gate_up_group_size);
+        auto [local_threads_count, batches_per_thread, unaligned_elements] = calc_thread_count(params, block_size, row_size);
         return execute_stage({ret_event},
                              instance,
                              stage,
