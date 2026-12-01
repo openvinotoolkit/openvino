@@ -68,7 +68,6 @@ protected:
         if (!ov::test::is_mlir_enabled()) {
             return;
         }
-        // Сheck the matmul didn't stay on cldnn
         ov::test::CheckNumberOfNodesWithType(compiledModel, "grouped_matmul", 0);
     }
 };
