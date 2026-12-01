@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 504,
+  "total": 505,
   "entries": [
     {
       "investigation_id": "2026-06-11-19-02-43-000-27365701077",
@@ -5471,6 +5471,17 @@
       "category": "Infrastructure",
       "signature_hash": "bf326e8abc84a5b2",
       "pr_number": "39905"
+    },
+    {
+      "investigation_id": "2026-12-01-08-12-12-000-46589984303",
+      "run_id": "46589984303",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/46589984303",
+      "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+      "timestamp": "2026-12-01T08:12:12Z",
+      "title": "iGPU func tests abort \u2014 runner exposes no GPU device (clinfo reports 0 platforms)",
+      "category": "Infrastructure",
+      "signature_hash": "bf326e8abc84a5b2",
+      "pr_number": "40297"
     }
   ]
 }

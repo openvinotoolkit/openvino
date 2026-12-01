@@ -1,0 +1,42 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-01-08-12-12-000-46589984303",
+  "timestamp": "2026-12-01T08:12:12Z",
+  "run_id": "46589984303",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/46589984303",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "pr_number": "40297",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40297",
+  "author": "almilosz",
+  "category": "Infrastructure",
+  "title": "iGPU func tests abort \u2014 runner exposes no GPU device (clinfo reports 0 platforms)",
+  "signature": "GPU Can't get PERFORMANCE_HINT property as no supported devices found or an error happened during devices query|Infrastructure",
+  "signature_hash": "bf326e8abc84a5b2",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "iGPU Tests (func) / GPU",
+      "conclusion": "failure",
+      "symptom": "ov_gpu_func_tests aborted with SIGABRT at --gtest_list_tests because no GPU device was found on the runner"
+    },
+    {
+      "name": "ci/gha_overall_status",
+      "conclusion": "failure",
+      "symptom": "Aggregate status check failed because the iGPU func tests job failed"
+    }
+  ],
+  "key_errors": [
+    "Number of platforms                               0",
+    "Directory /github/home/.cache does not exist/__w/openvino/openvino/install/tests/ov_gpu_func_tests: Command '['/__w/openvino/openvino/install/tests/ov_gpu_func_tests', '--report_unique_name', '--gtest_filter=*smoke*', '--gtest_list_tests']' died with <Signals.SIGABRT: 6>.",
+    "terminate called after throwing an instance of 'ov::Exception'  what():  Exception from src/inference/src/cpp/core.cpp:272: Exception from src/inference/src/dev/plugin.cpp:112: Check '!m_device_map.empty()' failed at src/plugins/intel_gpu/src/plugin/plugin.cpp:647: [GPU] Can't get OPTIMIZATION_CAPABILITIES property as no supported devices found or an error happened during devices query. [GPU] Please check OpenVINO documentation for GPU drivers setup guide."
+  ],
+  "root_cause": "The self-hosted iGPU runner that executed this merge-queue job did not expose any OpenCL/GPU device: `clinfo` reported 'Number of platforms 0' immediately before the test binary launched. When `ov_gpu_func_tests` initialized the GPU plugin to list its tests, the plugin's device map ended up empty (`m_device_map.empty()`), and OpenVINO threw an uncaught `ov::Exception` while querying the `OPTIMIZATION_CAPABILITIES` capability property (a prior occurrence of the same underlying issue hit the same check at the `PERFORMANCE_HINT` query site instead \u2014 the specific property name is incidental, not the cause). The uncaught exception aborted the process with SIGABRT before a single test ran. This is a runner/host-level GPU driver or device-visibility problem (missing/broken OpenCL ICD, GPU not passed through to the container, or a driver crash), not a defect in the queued PR: PR #40297 only touches `.github/dependency_review.yml` and Python test dependency/constraint files, none of which execute before `--gtest_list_tests` on the GPU runner.",
+  "reproduction_steps": "Not reproducible outside the specific self-hosted iGPU runner. On that runner: run `clinfo` to confirm GPU platform visibility; if it reports 0 platforms, the container/host is missing OpenCL/GPU device passthrough or the driver crashed. Re-running on a healthy iGPU runner should allow `ov_gpu_func_tests --gtest_list_tests` to succeed.",
+  "recommended_actions": [
+    "Re-run the failed iGPU func job once the runner/driver issue is resolved (no code change needed for this PR).",
+    "Check the specific self-hosted runner instance's GPU driver/OpenCL ICD installation and container device passthrough configuration.",
+    "Since this is now the 3rd recorded occurrence of this exact pattern, flag the affected runner pool to CI infra owners for draining/replacement."
+  ],
+  "prevention_strategies": "Add a pre-flight health check step (e.g., `clinfo` platform count > 0) before the GPU test step that fails fast with a clear infra-error message, instead of letting the test binary SIGABRT on an uncaught C++ exception. Consider runner pool monitoring that detects and auto-drains hosts with 0 GPU platforms.",
+  "historical_context": "Same underlying runner/GPU-visibility issue was previously recorded on 2026-09-11 (run 34549097886, PR #37540, property PERFORMANCE_HINT) and again on 2026-12-01T05:25:00Z (run 46573230416, PR #39905, property OPTIMIZATION_CAPABILITIES). This is the 3rd occurrence of this pattern in the knowledge base, and the last two occurrences fall within the same ~3 hour window, suggesting an actively unhealthy iGPU runner rather than a one-off flake."
+}
