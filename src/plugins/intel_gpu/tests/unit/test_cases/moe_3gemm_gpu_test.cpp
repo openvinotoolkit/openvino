@@ -721,6 +721,11 @@ TEST_P(moe_3gemm_compressed_gpu_random, moe_accuracy_test_random) {
     if (param.proxy_router && engine.type() != engine_types::ocl) {
         GTEST_SKIP() << "LES proxy routing requires the OpenCL runtime";
     }
+#ifndef ENABLE_ONEDNN_FOR_GPU
+    if (param.proxy_router) {
+        GTEST_SKIP() << "LES proxy routing requires oneDNN";
+    }
+#endif
     if (!engine.get_device_info().supports_immad) {
         GTEST_SKIP() << "No immad support";
     }
@@ -1041,6 +1046,8 @@ TEST_P(moe_3gemm_compressed_gpu_random, moe_accuracy_test_random) {
     std::unique_ptr<scoped_moe_env> prediction_compare_env;
     std::unique_ptr<scoped_moe_env> prediction_perf_env;
     if (param.proxy_router) {
+        net_config.set_property(ov::intel_gpu::force_implementations(
+            ov::intel_gpu::ImplForcingMap{{"proxy_router_projection", {format::bfyx, "", impl_types::onednn}}}));
         net_config.set_property(ov::weights_path(offload_weights_path.string()));
         prediction_compare_env = std::make_unique<scoped_moe_env>("OV_GPU_LES_PREDICT_COMPARE", "1");
         prediction_perf_env = std::make_unique<scoped_moe_env>("MOE_OTD_PERF_LOG", "1");
@@ -1077,11 +1084,13 @@ TEST_P(moe_3gemm_compressed_gpu_random, moe_accuracy_test_random) {
         EXPECT_EQ(links.back().chain.source_moe, "moe_3gemm_fused_compressed");
         EXPECT_EQ(links.back().chain.target_moe, "proxy_target");
         EXPECT_EQ(links.back().router, "proxy_router");
+        const auto* projection = network.get_primitive(links.back().projection).get();
+        ASSERT_TRUE(projection->get_impl() && projection->get_impl()->is_onednn());
         const auto* next_layer = lookahead->get_next_layer(network.get_primitive("moe_3gemm_fused_compressed").get());
         ASSERT_NE(next_layer, nullptr);
         EXPECT_TRUE(next_layer->is_supported);
         EXPECT_EQ(next_layer->moe_inst, network.get_primitive("proxy_target").get());
-        EXPECT_EQ(next_layer->router_fc_inst, network.get_primitive(links.back().projection).get());
+        EXPECT_EQ(next_layer->router_fc_inst, projection);
         EXPECT_EQ(next_layer->weight_mem, network.get_primitive(links.back().weights)->output_memory_ptr());
         EXPECT_EQ(lookahead->get_next_layer(network.get_primitive("proxy_target").get()), nullptr);
         EXPECT_EQ(lookahead->get_next_layer(nullptr), nullptr);
