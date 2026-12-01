@@ -20,7 +20,6 @@
 #include "openvino/op/greater_eq.hpp"
 #include "openvino/op/maximum.hpp"
 #include "openvino/op/minimum.hpp"
-#include "openvino/op/pad.hpp"
 #include "openvino/op/range.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/scaled_dot_product_attention.hpp"
@@ -192,15 +191,20 @@ ov::Output<ov::Node> ov::pass::MultiHeadLatentAttentionDecomposition::construct_
     const bool fits = total_const && past_ps.rank().is_static() && past_ps[2].is_static() &&
                       total_const->cast_vector<int64_t>().at(0) <= past_ps[2].get_length();
     if (!fits) {
-        const auto past_len = register_new_node<v8::Gather>(register_new_node<v3::ShapeOf>(past), two, zero);
+        // Zero tail of max(total, L) - L rows (empty for a preallocated buffer). Concat rather than Pad: plugins
+        // place Concat inputs in the output in place, so the common preallocated step adds no cache copy.
+        const auto past_shape = register_new_node<v3::ShapeOf>(past);
+        const auto past_len = register_new_node<v8::Gather>(past_shape, two, zero);
         const auto extra = register_new_node<v1::Subtract>(register_new_node<v1::Maximum>(total, past_len), past_len);
-        const auto pads_end = register_new_node<v0::Concat>(ov::OutputVector{zero, zero, extra, zero}, 0);
-        buffer = register_new_node<v1::Pad>(
-            past,
-            register_new_node(i64_const({0, 0, 0, 0})),
-            pads_end,
+        const auto tail_shape = register_new_node<v0::Concat>(
+            ov::OutputVector{register_new_node<v8::Gather>(past_shape, register_new_node(i64_const({0, 1})), zero),
+                             extra,
+                             register_new_node<v8::Gather>(past_shape, register_new_node(i64_const({3})), zero)},
+            0);
+        const auto tail = register_new_node<v3::Broadcast>(
             register_new_node(v0::Constant::create(past.get_element_type(), ov::Shape{}, {0})),
-            ov::op::PadMode::CONSTANT);
+            tail_shape);
+        buffer = register_new_node<v0::Concat>(ov::OutputVector{past, tail}, 2);
     }
 
     const auto key_shape = register_new_node<v3::ShapeOf>(key);

@@ -14,8 +14,8 @@
 
 #include "common_test_utils/ov_test_utils.hpp"
 #include "openvino/core/model.hpp"
+#include "openvino/op/broadcast.hpp"
 #include "openvino/op/constant.hpp"
-#include "openvino/op/pad.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/result.hpp"
 #include "openvino/op/scaled_dot_product_attention.hpp"
@@ -137,7 +137,7 @@ TEST_P(MlaDecompositionTest, MatchesReference) {
         EXPECT_EQ(count_type(model, op::v3::ScatterNDUpdate::get_type_info_static()), c.batch == 1 ? 0u : 1u);
     }
     if (c.constant_total && c.total <= static_cast<int32_t>(c.past_len)) {
-        EXPECT_EQ(count_type(model, op::v1::Pad::get_type_info_static()), 0u)
+        EXPECT_EQ(count_type(model, op::v3::Broadcast::get_type_info_static()), 0u)
             << "preallocated cache must not be padded";
     }
 
