@@ -743,10 +743,9 @@ TEST_P(IsRegularCrossGroupConsumerCaseParametrized, CheckForDifferentCrossGroupC
     ModelBuilder mb;
     // Uses the KV-sharing block structure (Add→Relu→Multiply→Relu) where both Relu
     // nodes share an identical metadesc.  When a head block's interior Relu gains an
-    // external consumer, output_ometa remains {"Relu"} because the boundary Relu
-    // already contributes that metadesc.  All 10 blocks stay in one repeated family,
-    // so isRegularCrossGroupConsumerCase is the first check that can detect the
-    // per-bank connectivity asymmetry.
+    // external consumer, it becomes an extra output layer of that block.  The scanner keeps
+    // all 10 blocks in one family, but Snapshot::splitIrregularOutputs() then separates the
+    // head blocks (different number of output layers) from the regular ones.
     auto model = mb.get_model_with_kv_sharing_repeated_blocks(10, head_block_indices);
 
     // keepBlockSize=4 matches the 4-op block structure (Add→Relu→Multiply→Relu)
@@ -757,52 +756,47 @@ TEST_P(IsRegularCrossGroupConsumerCaseParametrized, CheckForDifferentCrossGroupC
     EXPECT_EQ(ens.irregular_io, expected_result);
 }
 
-// isRegularCrossGroupConsumerCase checks that within each operation bank of a repeated
-// block family, the cross-group (non-Result) consumer pattern is symmetric across all
-// instances.  F16IC inserts a Convert on every cross-group edge; if some instances
-// have an external consumer for a given output port and others do not, the Convert
-// count differs, breaking the operation-bank invariant.
-//
-// The key model property required to trigger this check:
-//   - All blocks must remain in ONE repeated-block family (same MetaInterconnectIO).
-//   - Some blocks' interior node must have an extra external consumer.
-// get_model_with_kv_sharing_repeated_blocks() satisfies both conditions because the
-// interior Relu and the boundary Relu share the same metadesc ("Relu f32{1,1,8}").
-// Adding the interior Relu as an extra output_layer leaves output_ometa unchanged.
+// Blocks whose interior Relu has an extra external consumer expose one more output
+// layer than the others.  Snapshot::splitIrregularOutputs() groups the copies of a
+// repeated block by their number of output layers, so such "head" blocks are split into
+// their own repeated block (and dropped by the keep rules if there are too few of them)
+// instead of staying in one family with an asymmetric cross-group consumer pattern.
+// Every surviving family is therefore uniform and irregular_io stays false.
 INSTANTIATE_TEST_SUITE_P(OnlinePartitioningTest,
                          IsRegularCrossGroupConsumerCaseParametrized,
                          ::testing::Values(
                              // All blocks have a cross-group consumer: symmetric, F16IC safe
                              std::make_tuple(std::vector<std::size_t>{0, 1, 2, 3, 4, 5, 6, 7, 8, 9},
                                              /*irregular_io=*/false),
-                             // Some blocks have a cross-group consumer: interior Relu bank is asymmetric
-                             // (some mask=[true], others mask=[false]) → isRegularCrossGroupConsumerCase
-                             // returns false → irregular_io=true
-                             std::make_tuple(std::vector<std::size_t>{2, 5, 8}, /*irregular_io=*/true),
-                             // Only one block has a cross-group consumer: same asymmetry detected
-                             std::make_tuple(std::vector<std::size_t>{9}, /*irregular_io=*/true),
+                             // Some blocks have a cross-group consumer: they are split into a separate
+                             // repeated block (and dropped, too few copies), the rest is uniform
+                             std::make_tuple(std::vector<std::size_t>{2, 5, 8}, /*irregular_io=*/false),
+                             // Only one block has a cross-group consumer: split off the same way
+                             std::make_tuple(std::vector<std::size_t>{9}, /*irregular_io=*/false),
                              // No blocks have a cross-group consumer: symmetric, F16IC safe
                              std::make_tuple(std::vector<std::size_t>{}, /*irregular_io=*/false)));
 
-// Regression test for isRegularCrossGroupConsumerCase, introduced to handle the
-// Gemma4 KV-sharing pattern.
+// Regression test for the Gemma4 KV-sharing pattern.
 //
 // In Gemma4, ALL transformer layers belong to one repeated-block family.  However,
 // only the "head" layers additionally forward their interior Multiply_1 output to
 // k/v_proj (a different partition group), while non-head layers keep Multiply_1
 // purely internal.  Because Multiply_1's metadesc is already present in output_ometa
 // (via another boundary node of the same op type), gaining an extra output_layer for
-// Multiply_1 leaves output_ometa unchanged, so the family is NOT split by the scanner.
-// isRegularCrossGroupConsumerCase then detects the per-bank inconsistency:
-//   - non-head interior node bank → mask=[false] (no external consumer)
-//   - head interior node bank     → mask=[true]  (external MatMul consumer)
-// → returns false → irregular_io=true, disabling F16IC for this model.
+// Multiply_1 leaves output_ometa unchanged, so the scanner does NOT split the family.
+// Before Snapshot::splitIrregularOutputs() existed, isRegularCrossGroupConsumerCase
+// then detected the per-bank inconsistency (non-head bank mask=[false], head bank
+// mask=[true]), so irregular_io was true and F16IC was disabled for the model.
 //
-// get_model_with_kv_sharing_repeated_blocks() reproduces this same condition by using
+// splitIrregularOutputs() now groups the copies of a repeated block by the number of their
+// output layers, so the head block (one extra output) is separated from the regular blocks.
+// A single head block is below the keep rules and is dropped, leaving a uniform family
+// of the remaining blocks. irregular_io is therefore false.
+//
+// get_model_with_kv_sharing_repeated_blocks() reproduces the Gemma4 condition by using
 // a block structure (Add→Relu(interior)→Multiply→Relu(boundary)) where both Relu
 // nodes share an identical metadesc.  Block 5's interior Relu gains an external
-// MatMul consumer but output_ometa stays {"Relu"}, so all 10 blocks remain in one
-// family and the function's return-false path is exercised.
+// MatMul consumer, which makes it the only block with an extra output layer.
 TEST(OnlinePartitioningTest, IsRegularCrossGroupConsumerCase_Gemma4KVSharingPattern) {
     ModelBuilder mb;
     auto model = mb.get_model_with_kv_sharing_repeated_blocks(10, {5});
@@ -810,10 +804,13 @@ TEST(OnlinePartitioningTest, IsRegularCrossGroupConsumerCase_Gemma4KVSharingPatt
     auto cfg = createConfigWithKeepBlockSize(4);
     auto ens = ov::npuw::online::buildPartitioning(model, cfg);
 
-    EXPECT_GE(ens.repeated.size(), 1u);
-    // isRegularCrossGroupConsumerCase detects the interior-Relu bank asymmetry
-    // (block 5 has external consumer, others do not) → irregular_io=true.
-    EXPECT_TRUE(ens.irregular_io);
+    // Block 5 (the head) is split off and dropped: the family keeps the other 9 blocks.
+    ASSERT_EQ(ens.repeated.size(), 1u);
+    for (const auto& bank : ens.repeated.begin()->second.matches) {
+        EXPECT_EQ(bank.size(), 9u);
+    }
+    // The remaining family is uniform, so F16IC is not disabled.
+    EXPECT_FALSE(ens.irregular_io);
 }
 
 TEST_P(IsRegularCrossGroupConsumerCaseF16Parametrized, IgnoresNonF32SharedTensor) {
@@ -835,6 +832,11 @@ TEST_P(IsRegularCrossGroupConsumerCaseF16Parametrized, IgnoresNonF32SharedTensor
     ASSERT_EQ(ens.repeated.size(), 1u);
     const auto& matches = ens.repeated.begin()->second.matches;
     EXPECT_GE(matches.size(), 4u);
+    // With none or all blocks being heads the output counts are equal, so the family is not split and
+    // the shared outputs are in its banks. A partial set of heads has a different number of output
+    // layers: splitIrregularOutputs() separates it from the regular blocks and the keep rules drop it,
+    // so the shared outputs are not in any surviving bank.
+    const bool heads_in_family = GetParam().empty() || GetParam().size() == 10u;
     bool found_shared_bank = shared_outputs.empty();
     for (const auto& bank : matches) {
         EXPECT_GE(bank.size(), 2u);
@@ -843,13 +845,10 @@ TEST_P(IsRegularCrossGroupConsumerCaseF16Parametrized, IgnoresNonF32SharedTensor
         });
         if (head_count != 0) {
             found_shared_bank = true;
-            if (GetParam().size() < 10u) {
-                EXPECT_EQ(static_cast<std::size_t>(head_count), shared_outputs.size());
-                EXPECT_GT(bank.size(), static_cast<std::size_t>(head_count));
-            }
         }
     }
-    EXPECT_TRUE(found_shared_bank);
+    EXPECT_EQ(found_shared_bank, heads_in_family || shared_outputs.empty());
+    // F16IC stays enabled in all cases
     EXPECT_FALSE(ens.irregular_io);
 }
 
@@ -877,9 +876,12 @@ std::vector<std::size_t> repeatedBlockSizes(const ov::npuw::Ensemble& ens) {
 }
 }  // namespace
 
+// Tap blocks expose an extra output that is read only by an ov::Result (Identity -> Result).
+// splitIrregularOutputs() separates them from the regular blocks so that each repeated
+// block is uniform and the usual keep/drop rules apply.
 TEST(OnlinePartitioningTest, SplitIrregularOutputs_KeepsBothBlocks) {
     ModelBuilder mb;
-    auto model = mb.get_model_with_kv_sharing_repeated_blocks(20, {1, 3, 4, 9, 15, 16});
+    auto model = mb.get_model_with_result_tap_repeated_blocks(20, {1, 3, 4, 9, 15, 16});
 
     auto cfg = createConfigWithKeepBlockSize(4);
     auto ens = ov::npuw::online::buildPartitioning(model, cfg);
@@ -890,7 +892,7 @@ TEST(OnlinePartitioningTest, SplitIrregularOutputs_KeepsBothBlocks) {
 
 TEST(OnlinePartitioningTest, SplitIrregularOutputs_DropsSmallBlock) {
     ModelBuilder mb;
-    auto model = mb.get_model_with_kv_sharing_repeated_blocks(10, {2, 5, 8});
+    auto model = mb.get_model_with_result_tap_repeated_blocks(10, {2, 5, 8});
 
     auto cfg = createConfigWithKeepBlockSize(4);
     auto ens = ov::npuw::online::buildPartitioning(model, cfg);
@@ -902,8 +904,8 @@ TEST(OnlinePartitioningTest, SplitIrregularOutputs_DropsSmallBlock) {
 TEST(OnlinePartitioningTest, SplitIrregularOutputs_RegularBlocksAreNotSplit) {
     ModelBuilder mb;
 
-    for (const auto& heads : {std::vector<std::size_t>{}, std::vector<std::size_t>{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}}) {
-        auto model = mb.get_model_with_kv_sharing_repeated_blocks(10, heads);
+    for (const auto& taps : {std::vector<std::size_t>{}, std::vector<std::size_t>{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}}) {
+        auto model = mb.get_model_with_result_tap_repeated_blocks(10, taps);
 
         auto cfg = createConfigWithKeepBlockSize(4);
         auto ens = ov::npuw::online::buildPartitioning(model, cfg);
