@@ -7,6 +7,7 @@
 #include <gtest/gtest.h>
 
 #include <memory>
+#include <string>
 
 #include "common_test_utils/ov_test_utils.hpp"
 #include "openvino/op/constant.hpp"
@@ -30,20 +31,32 @@ std::shared_ptr<ov::Model> make_reduce_l2(ov::element::Type type, bool keep_dims
 
 }  // namespace
 
-class DecomposeReduceL2F16Test : public TransformationTestsF, public testing::WithParamInterface<bool> {
+class DecomposeReduceL2F16Test : public TransformationTestsF {
 public:
     DecomposeReduceL2F16Test() {
         // the exponent of the square and the keep_dims of the sum
         comparator.enable(FunctionsComparator::CONST_VALUES);
         comparator.enable(FunctionsComparator::ATTRIBUTES);
     }
+
+protected:
+    void SetUp() override {
+        TransformationTestsF::SetUp();
+        manager.register_pass<DecomposeReduceL2F16>();
+    }
+};
+
+class DecomposeReduceL2F16KeepDimsTest : public DecomposeReduceL2F16Test, public testing::WithParamInterface<bool> {
+public:
+    static std::string getTestCaseName(const testing::TestParamInfo<bool>& info) {
+        return info.param ? "KeepDims" : "DropDims";
+    }
 };
 
 // f16: the sum of squares and its square root are computed in f32
-TEST_P(DecomposeReduceL2F16Test, F16SumAndSqrtInF32) {
+TEST_P(DecomposeReduceL2F16KeepDimsTest, F16SumAndSqrtInF32) {
     const bool keep_dims = GetParam();
     model = make_reduce_l2(ov::element::f16, keep_dims);
-    manager.register_pass<DecomposeReduceL2F16>();
 
     auto data = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{2, -1, 8});
     auto square =
@@ -59,17 +72,18 @@ TEST_P(DecomposeReduceL2F16Test, F16SumAndSqrtInF32) {
 }
 
 // f32 does not overflow before the square root: left to ReduceL2Decomposition
-TEST_P(DecomposeReduceL2F16Test, F32Unchanged) {
+TEST_P(DecomposeReduceL2F16KeepDimsTest, F32Unchanged) {
     model = make_reduce_l2(ov::element::f32, GetParam());
-    manager.register_pass<DecomposeReduceL2F16>();
 }
 
-INSTANTIATE_TEST_SUITE_P(TransformationTests, DecomposeReduceL2F16Test, testing::Values(true, false));
+INSTANTIATE_TEST_SUITE_P(TransformationTests,
+                         DecomposeReduceL2F16KeepDimsTest,
+                         testing::Values(true, false),
+                         DecomposeReduceL2F16KeepDimsTest::getTestCaseName);
 
 // The transformation callback rejects the ReduceL2: the model is unchanged
-TEST_F(TransformationTestsF, DecomposeReduceL2F16SkippedByCallback) {
+TEST_F(DecomposeReduceL2F16Test, SkippedByCallback) {
     model = make_reduce_l2(ov::element::f16, true);
-    manager.register_pass<DecomposeReduceL2F16>();
     manager.get_pass_config()->set_callback<DecomposeReduceL2F16>([](const std::shared_ptr<const ov::Node>&) {
         return true;
     });
@@ -77,10 +91,10 @@ TEST_F(TransformationTestsF, DecomposeReduceL2F16SkippedByCallback) {
 
 // The comparator does not check the runtime info of Constants: the exponent of the square is checked after the
 // comparison.
-class DecomposeReduceL2F16RuntimeInfoTest : public TransformationTestsF {
+class DecomposeReduceL2F16RuntimeInfoTest : public DecomposeReduceL2F16Test {
 public:
     void TearDown() override {
-        TransformationTestsF::TearDown();
+        DecomposeReduceL2F16Test::TearDown();
         if (test_skipped || HasFailure()) {
             return;
         }
@@ -106,7 +120,6 @@ TEST_F(DecomposeReduceL2F16RuntimeInfoTest, CopiesRuntimeInfo) {
         auto reduce = std::make_shared<ov::op::v4::ReduceL2>(data, axes, true);
         reduce->get_rt_info()["from_reduce_l2"] = std::string("reduce_l2");
         model = std::make_shared<ov::Model>(ov::OutputVector{reduce}, ov::ParameterVector{data});
-        manager.register_pass<DecomposeReduceL2F16>();
     }
     {
         auto data = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{2, -1, 8});
