@@ -7,7 +7,7 @@
 //  - READ / MIX against an FP32 reference: the branch-wise grouped RMSNorm, the 1/C inside SiLU(W_down * Rbar / C), the branch mean,
 //    and the optional write gate 2 * sigmoid(W_inject * Rbar / C), which stays inside (0, 2); a READ without a write gate is the
 //    same branch merge with no gate output;
-//  - every READ route: the OpenCL decode / mid / wide pipeline, the single kernel (with and without the folded gain), the scalar
+//  - every READ route: the OpenCL decode / mid / wide pipeline, the single kernel, the scalar
 //    gr_read.cl and the oneDNN READ, with f16 and compressed (i4 / u4 / i8 / u8, grouped, with and without zero points) weights, the
 //    `auto` routing, and f16-range edge inputs;
 //  - WRITE / COMBINE: R'_c = R_c + S_c * Y for both in-place and out-of-place buffers;
@@ -229,8 +229,6 @@ std::vector<std::string> executed_stages(network& net, const primitive_id& id) {
             names.emplace_back("READ_DPAS");
         } else if (starts_with("gr_read_")) {
             names.emplace_back("READ");
-        } else if (starts_with("gr_common_prescale")) {
-            names.emplace_back("PRESCALE");
         } else if (starts_with("gr_common_")) {
             names.emplace_back("DEQUANT");
         } else {
@@ -254,10 +252,6 @@ std::vector<std::string> expected_read_stages(size_t rows, size_t D, size_t L) {
     }
     const size_t eu = get_test_engine().get_device_info().execution_units_count;
     if (D % 32 == 0 && rows > 4 * eu) {
-        // from 40 rows per EU the gain is folded into a W_down (W_inject) scratch first (gr_fold_f16_rows_per_eu)
-        if (rows >= 40 * eu) {
-            return {"PRESCALE", "READ_DPAS"};
-        }
         return {"READ_DPAS"};
     }
     return pipeline_stages();
@@ -435,35 +429,6 @@ TEST(gated_residual_auto_path, large_f16_weights) {
 #endif
 }
 
-/// `auto` on small f16 weights on a discrete GPU (D = 1280, L = 64): OpenCL up to 127 rows, oneDNN from there, and from
-/// gr_fold_f16_rows_per_eu (40) rows per EU the single kernel with the folded gain (PRESCALE + READ_DPAS) instead, whose weights stay cache
-/// resident while the oneDNN READ round-trips Rbar through memory.
-TEST(gated_residual_auto_path, small_f16_weights_discrete) {
-#ifdef OV_GPU_WITH_ONEDNN_MICROKERNELS
-    const auto& info = get_test_engine().get_device_info();
-    if (!gr_available() || !info.supports_immad || !caps::uses_dpas_read(64, gr_systolic()) || info.dev_type != cldnn::device_type::discrete_gpu) {
-        GTEST_SKIP() << "the routing under test is that of a discrete GPU with systolic arrays and oneDNN";
-    }
-    const size_t fold_rows = 40 * info.execution_units_count;
-    for (const bool write_gate : {false, true}) {
-        for (const size_t rows : {size_t{200}, fold_rows - 1, fold_rows}) {
-            SCOPED_TRACE(rows);
-            std::vector<std::string> stages = {"RBAR", "DOWN_ONEDNN"};
-            if (write_gate) {
-                stages.emplace_back("GATE");
-            }
-            stages.emplace_back("UP_MICRO");
-            if (rows >= fold_rows) {
-                stages = {"PRESCALE", "READ_DPAS"};
-            }
-            ASSERT_NO_FATAL_FAILURE(check_read_case(gr_read_case{rows, 1280, 64, write_gate}, "", &stages));
-        }
-    }
-#else
-    GTEST_SKIP() << "built without the oneDNN microkernels";
-#endif
-}
-
 INSTANTIATE_TEST_SUITE_P(smoke,
                          gated_residual_onednn_read_test,
                          ::testing::Values(gr_read_case{1, 640, 320, false},
@@ -504,7 +469,7 @@ INSTANTIATE_TEST_SUITE_P(smoke,
                                            gr_read_case{777, 48, 64, false},    // wide tiling, partial tiles (D % 32 != 0)
                                            gr_read_case{1111, 128, 64, true},   // single kernel, partial 32-row tile
                                            gr_read_case{700, 640, 320, false},  // single kernel, production-like width
-                                           // from 40 rows per EU: prescaled W_down / W_inject, folded-gain single kernel
+                                           // many rows per EU, single kernel
                                            gr_read_case{4001, 640, 320, true},      // production width, partial 32-row tile
                                            gr_read_case{4100, 64, 32, false},       // no write gate
                                            gr_read_case{4096, 64, 32, true, true},  // model cache
@@ -783,12 +748,7 @@ TEST_P(gated_residual_quant_test, matches_decompressed_f16_path) {
         if (tc.write_gate) {
             expected_q.emplace_back("DEQUANT");
         }
-        // the dequantization folds the gain itself: no PRESCALE
-        for (const auto& s : expected) {
-            if (s != "PRESCALE") {
-                expected_q.push_back(s);
-            }
-        }
+        expected_q.insert(expected_q.end(), expected.begin(), expected.end());
     } else if (single_q) {
         expected_q = {"READ_DPAS"};
     } else if (p.rows <= 32) {

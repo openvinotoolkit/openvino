@@ -17,13 +17,10 @@
 //      GR_PRODUCE_WRITE_GATE, GR_WG_SIZE (subgroups), GR_RD_TM (8/16/32), GR_RD_NT, GR_NV_KD (phase 1 chunk halves / 16),
 //      GR_RD_SLM_GAIN (0 = gain from global, 1 = padded SLM copy, 2 = duplicated SLM copy), GR_P3_GB (optional: branches per
 //      phase-3 K loop).
-// GR_WD_PACKED (predequantized weights only): the f16 W_down scratch is in the K32 tile layout of gr_dequant_weights
+// GR_WD_PACKED (predequantized W_down only): the f16 W_down scratch is in the K32 tile layout of gr_dequant_weights
 //      (GR_DQ_PACKED), so the B operand of one 16-column tile and K32 step is one 1 KB block (two subgroup block reads) and a K32 step
 //      of the whole work-group reads L * 64 contiguous bytes. Row-major, every lane reads its own row (C*D * 2 bytes apart): one
-//      K32 step then touches L rows, i.e. L different pages, which makes the kernel very sensitive to TLB misses. The W_inject scratch
-//      of the write-gate tile has the same layout with a single 16-row tile (rows C..15 are unused), so every B load is the same
-//      instruction pair and only the K32 step stride differs (k32_stride, per task): a per-load branch between the two layouts
-//      costs the folded-gain loop, which has no ALU work to hide the load latency, 1.8x (D = 2560) to 2.5x (D = 5120) on BMG.
+//      K32 step then touches L rows, i.e. L different pages, which makes the kernel very sensitive to TLB misses.
 // Compressed weights (GR_W_TYPE 4-bit group 32 / 8-bit per-channel, gr_common.cl; no write gate): GR_WD_KCH / GR_WD_NRAW / GR_WD_RB and
 //      GR_WU_KCH / GR_WU_NRAW / GR_WU_RB give the k values per raw load, its dwords and the row bytes of W_down / W_up.
 // Dispatch: gws = [WG * 16, ceil(rows / TM), 1], lws = [WG * 16, 1, 1].
@@ -89,47 +86,23 @@
 #if GR_WD_PACKED
 // tile (K32 step s, column tile t) at (s * L / 16 + t) * 512 halves; dword i of lane l at i * 16 + l (gr_dequant_weights)
 #define GR_WD_K32_HALVES (GR_LOWRANK * 32)
-// the single-tile W_inject scratch of the write-gate tile: K32 steps one 16-row tile (512 halves) apart
-#define GR_WI_K32_HALVES 512
 #define GR_P2_LDP(dst, j, KK)                                                                                                      \
     {                                                                                                                              \
-        const __global uint* p_ = (const __global uint*)(brow[j] + (size_t)((KK) >> 5) * k32_stride);                              \
+        const __global uint* p_ = (const __global uint*)(brow[j] + (size_t)((KK) >> 5) * GR_WD_K32_HALVES);                        \
         dst = (uint16)(intel_sub_group_block_read8(p_), intel_sub_group_block_read8(p_ + 128));                                    \
     }
+#if GR_PRODUCE_WRITE_GATE
+// the write-gate tile reads the row-major W_inject scratch
+#define GR_P2_LDB(dst, j, KK) { if (is_wgate) { GR_P2_LDR(dst, j, KK); } else { GR_P2_LDP(dst, j, KK); } }
+#else
 #define GR_P2_LDB(dst, j, KK) GR_P2_LDP(dst, j, KK)
+#endif
 #else
 #define GR_P2_LDB(dst, j, KK) GR_P2_LDR(dst, j, KK)
 #endif
 
 #define GR_P2_LOAD(AT, GE, GS, B, KK) { GR_RD2D(GR_RD_TM, residual, GR_CD * 2, num_rows, GR_CD * 2, (KK), t0, AT); GR_P2_GAIN(GE, GS, KK); unroll_for (uint j_ = 0; j_ < GR_RD_NT; j_++) { GR_P2_LDB(B[j_], j_, KK); } }
-#define GR_P2_LOAD_RAW(AT, B, KK) { GR_RD2D(GR_RD_TM, residual, GR_CD * 2, num_rows, GR_CD * 2, (KK), t0, AT); unroll_for (uint j_ = 0; j_ < GR_RD_NT; j_++) { GR_P2_LDB(B[j_], j_, KK); } }
 #endif
-
-// GR_FOLD_GAIN: the W_down / W_inject scratch (predequantized, or prescaled f16 weights) already holds gain[k] * W[n, k], so the A operand is
-// the raw residual tile and inv_rms is applied per branch to the accumulator: acc holds S / inv_rms[c] while branch c accumulates
-// (S = the sum over the finished branches), i.e. acc *= inv_rms[c - 1] / inv_rms[c] between branches and acc *= inv_rms[C - 1]
-// at the end. Rows past num_rows have a zero A tile and inv_rms 0, the ratio is 0 there.
-#ifndef GR_FOLD_GAIN
-#define GR_FOLD_GAIN 0
-#endif
-#if GR_FOLD_GAIN && GR_W_TYPE != GR_WT_F16
-    #error "gr_read_dpas.cl: the folded gain needs an f16 W_down scratch (predequantized or prescaled)"
-#endif
-#define GR_P2_MMA_RAW(AT, B)                                                                                                       \
-    {                                                                                                                              \
-        unroll_for (uint m_ = 0; m_ < GR_MT; m_++) {                                                                               \
-            const short8 av_ = as_short8(vload8(m_, (AT)));                                                                        \
-            unroll_for (uint j_ = 0; j_ < GR_RD_NT; j_++) {                                                                        \
-                acc[j_ * GR_MT + m_] = GR_MAD(av_, as_int8((B)[j_].lo), acc[j_ * GR_MT + m_]);                                     \
-            }                                                                                                                      \
-        }                                                                                                                          \
-        unroll_for (uint m_ = 0; m_ < GR_MT; m_++) {                                                                               \
-            const short8 av_ = as_short8(vload8(GR_MT + m_, (AT)));                                                                \
-            unroll_for (uint j_ = 0; j_ < GR_RD_NT; j_++) {                                                                        \
-                acc[j_ * GR_MT + m_] = GR_MAD(av_, as_int8((B)[j_].hi), acc[j_ * GR_MT + m_]);                                     \
-            }                                                                                                                      \
-        }                                                                                                                          \
-    }
 
 // Rbar of 8 token rows (component i = token i, lane = k) in f32, rounded once: the gr_rbar formula, so the A operand stays
 // finite whenever Rbar does (|R * inv_rms| <= sqrt(D), whereas R * gain alone can overflow half).
@@ -294,8 +267,7 @@ KERNEL(gr_read_dpas)(const __global ushort* residual,
 #if GR_W_TYPE == GR_WT_F16
 #if GR_WD_PACKED
 #if GR_PRODUCE_WRITE_GATE
-            // the write-gate tile is the one 16-row tile of W_inject, whatever j (its second column tile is not used)
-            brow[j] = w + (is_wgate ? (size_t)0 : (size_t)(n0 / 16 + j) * 512);
+            brow[j] = is_wgate ? w + (size_t)row * GR_CD : w + (size_t)(n0 / 16 + j) * 512;
 #else
             brow[j] = w + (size_t)(n0 / 16 + j) * 512;
 #endif
@@ -306,14 +278,6 @@ KERNEL(gr_read_dpas)(const __global ushort* residual,
             brow[j] = w_down + (size_t)row * GR_WD_RB;
 #endif
         }
-#if GR_WD_PACKED
-        // halves between two K32 steps of the tile this task reads: W_down has L / 16 tiles per step, the write-gate tile one
-#if GR_PRODUCE_WRITE_GATE
-        const uint k32_stride = is_wgate ? GR_WI_K32_HALVES : GR_WD_K32_HALVES;
-#else
-        const uint k32_stride = GR_WD_K32_HALVES;
-#endif
-#endif
 #if GR_W_TYPE != GR_WT_F16 && GR_WD_PERCH
         // one group: one scale / zp per output channel for the whole K
         half2 scv[GR_RD_NT];
@@ -329,9 +293,6 @@ KERNEL(gr_read_dpas)(const __global ushort* residual,
         for (uint i = 0; i < GR_RD_NT * GR_MT; i++) {
             acc[i] = (float8)(0.0f);
         }
-#if GR_FOLD_GAIN
-        float8 invp[GR_MT];
-#endif
         for (uint c = 0; c < GR_BRANCHES; c++) {
             float8 invv[GR_MT];
 #pragma unroll
@@ -341,36 +302,15 @@ KERNEL(gr_read_dpas)(const __global ushort* residual,
             const uint kbeg = c * GR_HIDDEN;
             const uint kend = kbeg + GR_HIDDEN;
             ushort at0[2 * GR_RD_TM];
-            uint16 b0[GR_RD_NT];
-#if GR_FOLD_GAIN
-            if (c > 0) {
-#pragma unroll
-                for (uint m = 0; m < GR_MT; m++) {
-                    const float8 r = select((float8)(0.0f), invp[m] / invv[m], isgreater(invv[m], (float8)(0.0f)));
-#pragma unroll
-                    for (uint j = 0; j < GR_RD_NT; j++) {
-                        acc[j * GR_MT + m] *= r;
-                    }
-                }
-            }
-#pragma unroll
-            for (uint m = 0; m < GR_MT; m++) {
-                invp[m] = invv[m];
-            }
-            for (uint k = kbeg; k < kend; k += 32) {
-                GR_P2_LOAD_RAW(at0, b0, k);
-                GR_P2_MMA_RAW(at0, b0);
-            }
-#elif GR_W_TYPE == GR_WT_F16
             ushort2 ge0;
             ushort4 gs0;
+            uint16 b0[GR_RD_NT];
+#if GR_W_TYPE == GR_WT_F16
             for (uint k = kbeg; k < kend; k += 32) {
                 GR_P2_LOAD(at0, ge0, gs0, b0, k);
                 GR_P2_MMA(at0, ge0, gs0, b0);
             }
 #else
-            ushort2 ge0;
-            ushort4 gs0;
             for (uint k = kbeg; k < kend; k += GR_WD_KCH) {
                 uint rw[GR_RD_NT][GR_WD_NRAW];
                 unroll_for (uint j_ = 0; j_ < GR_RD_NT; j_++) {
@@ -393,15 +333,6 @@ KERNEL(gr_read_dpas)(const __global ushort* residual,
             }
 #endif
         }
-#if GR_FOLD_GAIN
-#pragma unroll
-        for (uint m = 0; m < GR_MT; m++) {
-#pragma unroll
-            for (uint j = 0; j < GR_RD_NT; j++) {
-                acc[j * GR_MT + m] *= invp[m];
-            }
-        }
-#endif
 
         const float inv_c = GR_INV_C;
 #if GR_PRODUCE_WRITE_GATE
