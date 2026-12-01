@@ -759,6 +759,9 @@ INSTANTIATE_TEST_SUITE_P(
         OVRemoteTensorInputBlob_Test::getTestCaseName);
 
 TEST(OVRemoteTensorTests, smoke_cpuVaTensorParamsRoundTrip) {
+    if (!supports_ocl_remote_context()) {
+        GTEST_SKIP() << "OpenCL remote context requires OCL runtime or ZE with LEO support";
+    }
     ov::Core core;
     auto context = core.get_default_context(ov::test::utils::DEVICE_GPU);
 
@@ -807,6 +810,9 @@ TEST(OVRemoteTensorTests, smoke_cpuVaTensorParamsRoundTrip) {
 }
 
 TEST(OVRemoteTensorTests, smoke_cpuVaTensorDerivedSizeRoundTripReusesBuffer) {
+    if (!supports_ocl_remote_context()) {
+        GTEST_SKIP() << "OpenCL remote context requires OCL runtime or ZE with LEO support";
+    }
     ov::Core core;
     auto context = core.get_default_context(ov::test::utils::DEVICE_GPU);
 
@@ -839,6 +845,9 @@ TEST(OVRemoteTensorTests, smoke_cpuVaTensorDerivedSizeRoundTripReusesBuffer) {
 }
 
 TEST(OVRemoteTensorTests, smoke_cpuVaTensorEmptyShapeReportsImportedSize) {
+    if (!supports_ocl_remote_context()) {
+        GTEST_SKIP() << "OpenCL remote context requires OCL runtime or ZE with LEO support";
+    }
     ov::Core core;
     auto context = core.get_default_context(ov::test::utils::DEVICE_GPU);
 
@@ -2762,6 +2771,9 @@ TEST(OVRemoteContextGPU, smoke_RemoteTensorSetShape) {
 #if defined(ANDROID)
     GTEST_SKIP();
 #endif
+    if (!supports_ocl_remote_context()) {
+        GTEST_SKIP() << "OpenCL remote context requires OCL runtime or ZE with LEO support";
+    }
     auto core = ov::Core();
     auto context = core.get_default_context(ov::test::utils::DEVICE_GPU);
 
@@ -2776,6 +2788,9 @@ TEST(RemoteTensor, smoke_CopyToEmptyTensor) {
 #if defined(ANDROID)
     GTEST_SKIP();
 #endif
+    if (!supports_ocl_remote_context()) {
+        GTEST_SKIP() << "OpenCL remote context requires OCL runtime or ZE with LEO support";
+    }
     auto core = ov::Core();
     auto context = core.get_default_context(ov::test::utils::DEVICE_GPU);
 
@@ -2792,6 +2807,9 @@ TEST(RemoteTensor, smoke_CopyScalar) {
     auto context = core.get_default_context(ov::test::utils::DEVICE_GPU);
     const ov::Shape scalar_shape{};
     constexpr float expected = 3.25f;
+    if (!supports_ocl_remote_context()) {
+        GTEST_SKIP() << "OpenCL remote context requires OCL runtime or ZE with LEO support";
+    }
 
     ov::Tensor input(ov::element::f32, scalar_shape);
     *input.data<float>() = expected;
@@ -2811,6 +2829,11 @@ TEST(RemoteTensor, smoke_CopyScalar) {
 using SubByteTensorParams = std::tuple<ov::element::Type, ov::Shape>;
 
 struct RemoteTensorSubByteStrides : ::testing::TestWithParam<SubByteTensorParams> {
+    void SetUp() override {
+        if (!supports_ocl_remote_context()) {
+            GTEST_SKIP() << "OpenCL remote context requires OCL runtime or ZE with LEO support";
+        }
+    }
     static std::string getTestCaseName(const ::testing::TestParamInfo<SubByteTensorParams>& obj) {
         const auto& [et, shape] = obj.param;
         std::ostringstream name;
@@ -2869,6 +2892,9 @@ TEST(RemoteTensor, smoke_EmptyRoiTensor) {
 #if defined(ANDROID)
     GTEST_SKIP();
 #endif
+    if (!supports_ocl_remote_context()) {
+        GTEST_SKIP() << "OpenCL remote context requires OCL runtime or ZE with LEO support";
+    }
 
     auto empty_remote_tensor = ov::RemoteTensor();
 
