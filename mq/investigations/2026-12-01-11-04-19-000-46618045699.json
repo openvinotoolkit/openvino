@@ -1,0 +1,67 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-01-11-04-19-000-46618045699",
+  "timestamp": "2026-12-01T11:04:19Z",
+  "run_id": "46618045699",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/46618045699",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "pr_number": "40540",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40540",
+  "author": "michalzx",
+  "category": "Flaky Test",
+  "title": "CachingTest LoadMultiWithConfig_race import_model call count mismatch in C++ unit tests (Windows)",
+  "signature": "Actual function call count doesnt match EXPECT_CALL import_model Expected called times Actual called times unsatisfied and active|Flaky Test",
+  "signature_hash": "43e136cf67333978",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "C++ unit tests / C++ unit tests",
+      "conclusion": "failure",
+      "symptom": "CachingTest.LoadMultiWithConfig_race/ByModelName_testCache failed a gmock EXPECT_CALL count assertion on import_model (expected 7, got 6)"
+    },
+    {
+      "name": "NPU Models Tests / 6010",
+      "conclusion": "cancelled",
+      "symptom": "Cancelled mid-run ('The operation was canceled') once the overall Windows workflow was marked failed"
+    },
+    {
+      "name": "NPU Models Tests / 4000",
+      "conclusion": "cancelled",
+      "symptom": "Cancelled mid-run ('The operation was canceled') once the overall Windows workflow was marked failed"
+    },
+    {
+      "name": "NPU Models Tests / 5020",
+      "conclusion": "cancelled",
+      "symptom": "Cancelled mid-run ('The operation was canceled') once the overall Windows workflow was marked failed"
+    },
+    {
+      "name": "NPU Models Tests / 3720",
+      "conclusion": "cancelled",
+      "symptom": "Cancelled mid-run ('The operation was canceled') once the overall Windows workflow was marked failed"
+    },
+    {
+      "name": "NPU Models Tests / 5010",
+      "conclusion": "cancelled",
+      "symptom": "Cancelled mid-run ('The operation was canceled') once the overall Windows workflow was marked failed"
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Aggregated status check failed because C++ unit tests reported failure"
+    }
+  ],
+  "key_errors": [
+    "C:\\actions-runner\\_work\\openvino\\openvino\\openvino\\src\\inference\\tests\\functional\\caching_test.cpp(2670): error: Actual function call count doesn't match EXPECT_CALL(*mockPlugin, import_model(A<std::istream&>(), _))...\n         Expected: to be called 7 times\n           Actual: called 6 times - unsatisfied and active",
+    "C:\\actions-runner\\_work\\openvino\\openvino\\openvino\\src\\inference\\tests\\functional\\caching_test.cpp(315): error: Value of: Mock::VerifyAndClearExpectations(mockPlugin.get())\n  Actual: false\nExpected: true",
+    "[  FAILED  ] CachingTest/CachingTest.LoadMultiWithConfig_race/ByModelName_testCache, where GetParam() = ((4-byte object <02-00 00-00>, \"ByModelName\", false), \"testCache\") (2056 ms)"
+  ],
+  "root_cause": "CachingTest.LoadMultiWithConfig_race exercises a race between multiple threads loading a model through the MULTI/AUTO device and a mocked plugin's import_model(). The test asserts the mock is invoked an exact number of times (7), but under Windows CI scheduling variance one of the racing load attempts occasionally short-circuits (cache hit/contention) before it reaches import_model, so the mock is only invoked 6 times. This is a long-standing, pre-existing timing-sensitive race in the caching test harness, unrelated to the PR under test (a documentation-only change to benchmark pages/FAQ with no C++ source changes). The resulting NPU Models Tests cancellations and the Windows overall-status failure are downstream consequences of the same run being marked failed, not independent root causes.",
+  "reproduction_steps": "Locally on Windows, run the C++ inference functional tests binary repeatedly under load to reproduce the race: `ctest -R CachingTest --repeat-until-fail 50` (or run the specific gtest filter `--gtest_filter=CachingTest/CachingTest.LoadMultiWithConfig_race/*` many times) built from src/inference/tests/functional/caching_test.cpp. The failure is intermittent and more likely under CPU contention similar to shared CI runners.",
+  "recommended_actions": [
+    "Re-run the failed jobs for this merge-queue attempt (requested automatically) — the underlying documentation PR is unaffected.",
+    "Track the recurring flakiness of CachingTest.LoadMultiWithConfig_race/LoadMulti_race in src/inference/tests/functional/caching_test.cpp (around line 2670 and the ByModelName_testCache/ByModel_testCache parameterizations) for a owner follow-up: add retry/backoff or relax the exact call-count EXPECT_CALL to a >= assertion, or add synchronization to deterministically wait for all racing loads to reach import_model before verifying.",
+    "No action needed on PR #40540 itself; it only changes documentation files (performance-benchmarks.rst, model-accuracy-int8-fp32.rst, performance-benchmarks-faq.rst, and two binary benchmark download assets)."
+  ],
+  "prevention_strategies": "Convert the exact EXPECT_CALL(...).Times(N) assertions in CachingTest's race tests to range-based or ON_CALL-based soft assertions when the test design intentionally races multiple loads against a single mock, or add explicit synchronization barriers so all racing calls complete before the mock's call count is verified. Track this specific pattern (signature_hash 43e136cf67333978) in the pattern DB; it has now recurred 13 times since 2026-07-13 and merits a dedicated GitHub issue/owner assignment rather than continued ad-hoc rerun-and-pass handling.",
+  "historical_context": "This exact failure signature (pattern 43e136cf67333978) has been recorded 12 prior times since 2026-07-13, most recently 2026-11-23, across many unrelated PRs (#40019, #39616, #39663, #37653, #37500, #37197, #36684, #37187, #37114, #36872), always in 'C++ unit tests / C++ unit tests' on Windows, always resolved by a plain rerun. Two closely related variants exist in the DB: 0528d54ff68248cd (older/duplicate signature of the same message, 2 occurrences, last 2026-07-01) and 5f5789b1a8659a47 ('Actual called twice' instead of 'Actual called times', 2 occurrences, last 2026-07-07) — these are the same underlying LoadMulti_race/LoadMultiWithConfig_race flakiness with slightly different normalized wording and should eventually be consolidated by a maintainer, but are left untouched per the no-backfill rule."
+}
