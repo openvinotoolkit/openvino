@@ -1406,7 +1406,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_batched_gemv_offload,
                                             ::testing::Values(Moe3GemmTestParams{2, false, 256, 256, 8, 2, 256, false, 4},
                                                               Moe3GemmTestParams{2, true, 256, 256, 8, 2, 256, false, 4},
                                                               Moe3GemmTestParams{8, false, 256, 256, 8, 2, 256, false, 4},
-                                                              Moe3GemmTestParams{2, true, 256, 256, 8, 2, 256, false, 4, 2})));
+                                                              Moe3GemmTestParams{2, true, 256, 256, 8, 2, 256, false, 4, false, 0, 2})));
 
 class moe_3gemm_compressed_gpu_u4 : public ::testing::TestWithParam<cldnn::MoERouterFused::RoutingType> {};
 

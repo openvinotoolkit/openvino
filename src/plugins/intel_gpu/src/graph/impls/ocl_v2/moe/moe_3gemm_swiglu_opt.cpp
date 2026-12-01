@@ -2059,7 +2059,10 @@ public:
                             _lookahead->prefetch(&instance);
                         }
                         std::vector<int32_t> slots(pair_count, 0);
-                        std::copy(partition->slots.begin(), partition->slots.end(), slots.begin() + first_pair);
+                        std::transform(partition->slots.begin(), partition->slots.end(), slots.begin() + first_pair, [](size_t slot) {
+                            OPENVINO_ASSERT(slot <= static_cast<size_t>(std::numeric_limits<int32_t>::max()), "MoE slot ID exceeds int32_t range");
+                            return static_cast<int32_t>(slot);
+                        });
                         std::vector<int32_t> ready_mask(token_num * compute_experts, 0);
                         std::vector<int32_t> pending_mask(token_num * compute_experts, 0);
                         auto mask_index = [&](size_t pair) {
