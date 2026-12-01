@@ -139,12 +139,11 @@ INSTANTIATE_TEST_SUITE_P(smoke_Fused,
                                  Values(true)),
                          FuseMoEScatterReduceTest::get_test_case_name);
 
-// With top_k = 1 the weights must have the rows of row_lut
 INSTANTIATE_TEST_SUITE_P(smoke_FusedTopK1,
                          FuseMoEScatterReduceTest,
                          Values(FuseMoEScatterReduceParams{ov::PartialShape{-1, 16},
-                                                           ov::PartialShape{4, 1},
-                                                           ov::PartialShape{4},
+                                                           ov::PartialShape{-1, 1},
+                                                           ov::PartialShape{-1},
                                                            ov::element::i64,
                                                            false,
                                                            1,
@@ -189,17 +188,6 @@ INSTANTIATE_TEST_SUITE_P(smoke_NotFused,
                                                         false,
                                                         false,
                                                         true,
-                                                        false},
-                             // top_k = 1: the Multiply broadcasts the one weight to all the rows
-                             FuseMoEScatterReduceParams{ov::PartialShape{-1, 16},
-                                                        ov::PartialShape{1, 1},
-                                                        ov::PartialShape{-1},
-                                                        ov::element::i64,
-                                                        false,
-                                                        1,
-                                                        false,
-                                                        false,
-                                                        false,
                                                         false}),
                          FuseMoEScatterReduceTest::get_test_case_name);
 

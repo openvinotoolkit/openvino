@@ -40,9 +40,10 @@ TEST(MoEScatterReduceOp, dynamic_tokens_give_dynamic_tokens) {
     EXPECT_EQ(combine->get_output_partial_shape(0), (ov::PartialShape{-1, 64}));
 }
 
-TEST(MoEScatterReduceOp, dynamic_ranks_give_dynamic_dims) {
-    auto combine = make_combine(ov::PartialShape::dynamic(), ov::PartialShape::dynamic(), ov::PartialShape::dynamic());
-    EXPECT_EQ(combine->get_output_partial_shape(0), (ov::PartialShape{-1, -1}));
+TEST(MoEScatterReduceOp, rejects_dynamic_ranks) {
+    EXPECT_THROW(make_combine(ov::PartialShape::dynamic(), {-1, 2}, {-1}), ov::NodeValidationFailure);
+    EXPECT_THROW(make_combine({-1, 64}, ov::PartialShape::dynamic(), {-1}), ov::NodeValidationFailure);
+    EXPECT_THROW(make_combine({-1, 64}, {-1, 2}, ov::PartialShape::dynamic()), ov::NodeValidationFailure);
 }
 
 TEST(MoEScatterReduceOp, accepts_i32_and_i64_row_lut) {

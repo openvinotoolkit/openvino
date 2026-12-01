@@ -24,13 +24,12 @@ void MoEScatterReduce::validate_and_infer_types() {
 
     const auto& data_shape = get_input_partial_shape(0);
     const auto& weights_shape = get_input_partial_shape(1);
-    NODE_VALIDATION_CHECK(this, data_shape.rank().compatible(2), "MoEScatterReduce expects rank 2 data, got ", data_shape);
-    NODE_VALIDATION_CHECK(this, weights_shape.rank().compatible(2), "MoEScatterReduce expects rank 2 weights, got ", weights_shape);
-    NODE_VALIDATION_CHECK(this, get_input_partial_shape(2).rank().compatible(1), "MoEScatterReduce expects rank 1 row_lut");
+    const auto& lut_shape = get_input_partial_shape(2);
+    NODE_VALIDATION_CHECK(this, data_shape.rank() == 2, "MoEScatterReduce expects rank 2 data, got ", data_shape);
+    NODE_VALIDATION_CHECK(this, weights_shape.rank() == 2, "MoEScatterReduce expects rank 2 weights, got ", weights_shape);
+    NODE_VALIDATION_CHECK(this, lut_shape.rank() == 1, "MoEScatterReduce expects rank 1 row_lut, got ", lut_shape);
 
-    const auto tokens = weights_shape.rank().is_static() ? weights_shape[0] : ov::Dimension::dynamic();
-    const auto hidden = data_shape.rank().is_static() ? data_shape[1] : ov::Dimension::dynamic();
-    set_output_type(0, get_input_element_type(0), ov::PartialShape{tokens, hidden});
+    set_output_type(0, get_input_element_type(0), ov::PartialShape{weights_shape[0], data_shape[1]});
 }
 
 std::shared_ptr<ov::Node> MoEScatterReduce::clone_with_new_inputs(const ov::OutputVector& new_args) const {
