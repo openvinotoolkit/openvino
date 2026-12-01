@@ -150,9 +150,13 @@ fc_decompression_params get_fc_decompression_params(const fully_connected& fc,
     const auto batches = fc.weights_rank > 2 ? weights.get_dim(fc.weights_rank - 3) : 1;
     const bool shared_channels = rank >= 2 && channels > 1 && param.get_dim(base + rank - (param_transposed ? 2 : 1)) == 1;
     const bool shared_batches = batches > 1 && (rank < 3 || param.get_dim(base + rank - 3) == 1);
-    const int64_t ngroups = std::max<int64_t>(1, shared_channels || shared_batches
-                                                    ? (rank < 2 ? 1 : param.get_dim(base + rank - (param_transposed ? 1 : 2)))
-                                                    : static_cast<int64_t>(param.count()) / std::max<int64_t>(1, channels * batches));
+    int64_t group_count = 1;
+    if (!shared_channels && !shared_batches) {
+        group_count = static_cast<int64_t>(param.count()) / std::max<int64_t>(1, channels * batches);
+    } else if (rank >= 2) {
+        group_count = param.get_dim(base + rank - (param_transposed ? 1 : 2));
+    }
+    const auto ngroups = std::max<int64_t>(1, group_count);
     const int per_oc = 1 << (fc.input_size - 1);
     if (ngroups == 1 && !shared_channels && (batches == 1 || shared_batches)) {
         return {1, k_size, per_oc, false};
