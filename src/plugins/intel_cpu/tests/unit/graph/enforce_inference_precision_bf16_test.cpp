@@ -10,13 +10,20 @@
 
 #include "graph.h"
 #include "openvino/core/model.hpp"
+#include "openvino/op/add.hpp"
+#include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
+#include "openvino/op/cos.hpp"
 #include "openvino/op/cum_sum.hpp"
 #include "openvino/op/matmul.hpp"
+#include "openvino/op/multiply.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/result.hpp"
+#include "openvino/op/sin.hpp"
 #include "openvino/op/softmax.hpp"
+#include "openvino/op/unsqueeze.hpp"
+#include "transformations/fp16_compression/disable_fp16_comp_rope_angles.hpp"
 #include "transformations/rt_info/disable_precision_conversion.hpp"
 
 using namespace ov::intel_cpu;
@@ -85,4 +92,75 @@ TEST(EnforceInferencePrecisionBF16Test, KeepsFp32IslandBetweenMandatoryBF16Nodes
     expect_node_precision(find_graph_node_by_name(graph, cumsum_name), ov::element::f32);
     expect_node_precision(find_graph_node_by_name(graph, softmax_name), ov::element::f32);
     expect_node_precision(find_graph_node_by_name(graph, matmul_after_name), ov::element::bf16);
+}
+
+namespace {
+
+// position_ids (i32) -> Unsqueeze -> Convert(f32) * inv_freq -> Concat(x, x) -> Sin, Cos -> q * cos + q * sin ->
+// MatMul. The angles are computed with a Multiply, so that Pattern 1 of Graph::EnforceInferencePrecision (a MatMul fed
+// by a Convert of integers is kept in f32 with the subgraphs around it) does not apply. No node name contains another
+// one: the nodes are looked up by substring.
+std::shared_ptr<ov::Model> create_rope_angles_model() {
+    constexpr size_t length = 16, half_dim = 8;
+    auto position_ids = std::make_shared<ov::op::v0::Parameter>(ov::element::i32, ov::Shape{1, length});
+    auto q = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, length, 2 * half_dim});
+    auto positions = std::make_shared<ov::op::v0::Convert>(
+        std::make_shared<ov::op::v0::Unsqueeze>(position_ids,
+                                                ov::op::v0::Constant::create(ov::element::i32, ov::Shape{1}, {-1})),
+        ov::element::f32);
+    positions->set_friendly_name("positions");
+    auto angles = std::make_shared<ov::op::v1::Multiply>(
+        positions,
+        ov::op::v0::Constant::create(ov::element::f32, ov::Shape{1, 1, half_dim}, std::vector<float>(half_dim, 0.5f)));
+    angles->set_friendly_name("angles");
+    auto table = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{angles, angles}, -1);
+    table->set_friendly_name("table");
+    auto cos = std::make_shared<ov::op::v0::Cos>(table);
+    cos->set_friendly_name("cos");
+    auto sin = std::make_shared<ov::op::v0::Sin>(table);
+    sin->set_friendly_name("sin");
+    auto q_cos = std::make_shared<ov::op::v1::Multiply>(q, cos);
+    q_cos->set_friendly_name("q_rot_c");
+    auto rotated = std::make_shared<ov::op::v1::Add>(q_cos, std::make_shared<ov::op::v1::Multiply>(q, sin));
+    rotated->set_friendly_name("rotated");
+    auto projection = std::make_shared<ov::op::v0::MatMul>(
+        rotated,
+        ov::op::v0::Constant::create(ov::element::f32, ov::Shape{2 * half_dim, 2 * half_dim}, {1.0f}));
+    projection->set_friendly_name("projection");
+    auto output = std::make_shared<ov::op::v0::Convert>(projection, ov::element::bf16);
+    return std::make_shared<ov::Model>(ov::ResultVector{std::make_shared<ov::op::v0::Result>(output)},
+                                       ov::ParameterVector{position_ids, q});
+}
+
+}  // namespace
+
+// Under bf16, DisableFP16CompForRopeAngles marks the angle chain only (no Converts): Node reads the disabled f16
+// conversion as "keep the original precision", which EnforceInferencePrecision honors node by node. The angles stay
+// f32, while the rotation of q and the projection are enforced to bf16.
+TEST(EnforceInferencePrecisionBF16Test, KeepsRopeAnglesMarkedByDisableFP16CompForRopeAngles) {
+    const auto model = create_rope_angles_model();
+    ov::pass::DisableFP16CompForRopeAngles(false).run_on_model(model);
+
+    Config config;
+    config.inferencePrecision = ov::element::bf16;
+    config.inferencePrecisionSetExplicitly = true;
+    auto context = std::make_shared<GraphContext>(config, nullptr, false);
+    Graph graph;
+    graph.Init(model, context);
+
+    for (const auto& name : {"table", "cos", "sin"}) {
+        expect_node_precision(find_graph_node_by_name(graph, name), ov::element::f32);
+    }
+    // the input of the angle Multiply is the integer positions when the Convert is fused into it; q stays f32 at the
+    // input of the rotation, as a model input read by an Eltwise
+    const auto expect_output_precision = [&](const std::string& name, const ov::element::Type& precision) {
+        const auto node = find_graph_node_by_name(graph, name);
+        ASSERT_NE(node, nullptr) << name;
+        EXPECT_EQ(node->getOriginalOutputPrecisionAtPort(0), precision) << name;
+    };
+    expect_output_precision("positions", ov::element::f32);
+    expect_output_precision("angles", ov::element::f32);
+    for (const auto& name : {"q_rot_c", "rotated", "projection"}) {
+        expect_output_precision(name, ov::element::bf16);
+    }
 }

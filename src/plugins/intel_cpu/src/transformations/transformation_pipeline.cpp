@@ -1257,9 +1257,10 @@ void Transformations::PostLpt() {
     // accuracy. Under f16, the runtime RoPE angle chains, LTX-Video included, are kept in f32 by
     // DisableFP16CompForRopeAngles before ConvertPrecision.
     if (config.inferencePrecision == ov::element::bf16) {
-        // Under bf16 the angles are off by up to 1 rad from position 256. EnforceInferencePrecision skips the marked
-        // nodes; marks only (no Converts), after the passes that replace marked ops (EinsumDecomposition,
-        // ConvertBroadcast3) without copying the marks.
+        // Under bf16 the angles are off by up to 1 rad from position 256. Marks only (no Converts): a node whose
+        // conversion to f16 is disabled keeps its original precision, which EnforceInferencePrecision honors for that
+        // node alone. Runs after the passes that replace marked ops without copying the marks (EinsumDecomposition,
+        // ConvertBroadcast3).
         CPU_REGISTER_PASS_COMMON(postLPTPassManager, ov::pass::DisableFP16CompForRopeAngles, false);
         CPU_REGISTER_PASS_COMMON(postLPTPassManager, ov::pass::DisableBF16CompForLtxVideoRopePattern);
         CPU_REGISTER_PASS_COMMON(postLPTPassManager, ov::intel_cpu::DisableBF16CompCumSumSinGen);
