@@ -94,8 +94,9 @@ void pa_lsc_u8(uint slm_K,
             }
 
             rQ[ri] = 0;
-            auto gathered = cm_ptr_load<uint, VectorSize::N1, DataSize::U32, CacheHint::Cached, CacheHint::Cached>(
-                reinterpret_cast<const uint*>(q_base), gather_offsets, gather_pred);
+            auto gathered = cm_ptr_load<uint, VectorSize::N1, DataSize::U32, CacheHint::Cached, CacheHint::Cached>(reinterpret_cast<const uint*>(q_base),
+                                                                                                                   gather_offsets,
+                                                                                                                   gather_pred);
             rQ[ri].format<uint>() = gathered;
             rQ[ri].format<half>() = cm_mul<half>(rQ[ri].format<half>(), (half)q_prescale);
         }
@@ -218,7 +219,8 @@ void pa_lsc_u8(uint slm_K,
                     constexpr int v_row_u32 = REG_N / 4;  // 4
 #        pragma unroll
                     for (int r = 0; r < REG_K; r++) {
-                        uint64_t elem_off_bytes = static_cast<uint64_t>(cur_block_id) * v_quan_blk_stride + (kv_pos % CMPA_BLOCK_SZ) * kv_pitch + r * kv_pitch + k;
+                        uint64_t elem_off_bytes =
+                            static_cast<uint64_t>(cur_block_id) * v_quan_blk_stride + (kv_pos % CMPA_BLOCK_SZ) * kv_pitch + r * kv_pitch + k;
                         auto row_u32 = cm_ptr_load<uint, v_row_u32>(reinterpret_cast<const uint*>(v_cache_base + elem_off_bytes), 0);
                         quanVmat.row(r).format<uint>() = row_u32;
                     }
@@ -471,8 +473,9 @@ void pa_kernel_lsc_prefetch_f16(int wg_local_id,
                 }
             }
             rQ[ri] = 0;
-            auto gathered = cm_ptr_load<uint, VectorSize::N1, DataSize::U32, CacheHint::Cached, CacheHint::Cached>(
-                reinterpret_cast<const uint*>(q_base), gather_offsets, gather_pred);
+            auto gathered = cm_ptr_load<uint, VectorSize::N1, DataSize::U32, CacheHint::Cached, CacheHint::Cached>(reinterpret_cast<const uint*>(q_base),
+                                                                                                                   gather_offsets,
+                                                                                                                   gather_pred);
             rQ[ri].format<uint>() = gathered;
             rQ[ri].format<half>() = cm_mul<half>(rQ[ri].format<half>(), (half)q_prescale);
         }

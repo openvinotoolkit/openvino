@@ -122,7 +122,8 @@ CM_INLINE void cm_ptr_load_2d(matrix_ref<half, M, N> out, svmptr_t base, uint of
     for (int i = 0; i < out.n_rows(); i++) {
         if (i < valid_rows)
             out.row(i).format<uint>() = cm_ptr_load<uint, N / 2, DataSize::U32, CacheHint::Cached, CacheHint::Cached>(
-                reinterpret_cast<const uint*>(base + static_cast<uint64_t>(offset) + static_cast<uint64_t>(i) * pitch), 0);
+                reinterpret_cast<const uint*>(base + static_cast<uint64_t>(offset) + static_cast<uint64_t>(i) * pitch),
+                0);
         else
             out.row(i) = 0;
     }
@@ -135,7 +136,8 @@ CM_INLINE void cm_ptr_prefetch_2d(svmptr_t base, uint offset, uint pitch, int va
     for (int i = 0; i < M; i++) {
         if (i < valid_rows)
             cm_ptr_prefetch<N / 2, DataSize::U32, CacheHint::Cached, CacheHint::Cached>(
-                reinterpret_cast<const uint*>(base + static_cast<uint64_t>(offset) + static_cast<uint64_t>(i) * pitch), 0);
+                reinterpret_cast<const uint*>(base + static_cast<uint64_t>(offset) + static_cast<uint64_t>(i) * pitch),
+                0);
     }
 }
 
@@ -170,7 +172,6 @@ CM_INLINE void gemm_qk(uint id_wg_m,
                        const uint query_stride,
                        const uint q_start_strided,
                        const uint offset_partial_sum) {
-
     constexpr int SG_SIZE = details::get_dpas_execution_size((CmPrecisionType)9);
     // constexpr int BLOCK_WG_K = 64;	// same in sg  // because unroll 4 times along K ??
     // Only SUB_BLOCK_SIZE==STRIDE(16) supported: dec/load_scale_zp assume BLOCK_REG_K==SUB_BLOCK_SIZE.
