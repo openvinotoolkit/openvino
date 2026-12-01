@@ -65,13 +65,12 @@ inline AffineMap get_scale_zp_indexing_map(MLIRContext* ctx, ArrayRef<int64_t> s
 //   out = (w - zp) * scale
 // Steps:
 //   1. Indexing maps: identity for the weights and the output, get_scale_zp_indexing_map() for 'scale/zp'
-//   2. The body: subtract an integer zp in i16 and convert to float (a float zp is subtracted after
-//      the conversion), then multiply by scale.
+//   2. The body: subtract the integer zp in i16, convert to float, then multiply by scale.
 inline Value decompress_weights(ConversionContext& context, Location op_loc, const CompressedWeights& cw, const ov::element::Type& ov_out_type) {
     auto& op_builder = context.builder();
     auto* ctx = context.context;
     const bool has_zp = static_cast<bool>(cw.zero_point);
-    const bool float_zp = has_zp && mlir::isa<FloatType>(getElementTypeOrSelf(cw.zero_point.getType()));
+    OPENVINO_ASSERT(!has_zp || mlir::isa<IntegerType>(getElementTypeOrSelf(cw.zero_point.getType())), "Only integer zero points are supported");
 
     // Inputs of the generic: [weights, scale, (zp)].
     SmallVector<Value> ins{cw.weights, cw.scale};
@@ -119,18 +118,12 @@ inline Value decompress_weights(ConversionContext& context, Location op_loc, con
             const auto i16 = builder.getI16Type();
             OPENVINO_ASSERT(compressed_weight.getType().getIntOrFloatBitWidth() <= 8, "Only up to 8-bit integer weights are supported");
             Value weight_i16 = convertScalarToDtype(builder, loc, compressed_weight, i16, /*isUnsignedCast=*/!cw.weights_signed);
-            if (has_zp && !float_zp) {
+            if (has_zp) {
                 OPENVINO_ASSERT(zero_point.getType().getIntOrFloatBitWidth() <= 8, "Only up to 8-bit integer zero points are supported");
                 weight_i16 =
                     arith::SubIOp::create(builder, loc, weight_i16, convertScalarToDtype(builder, loc, zero_point, i16, /*isUnsignedCast=*/!cw.zp_signed));
             }
             Value dequantized_weight = convertScalarToDtype(builder, loc, weight_i16, out_elem_type, /*isUnsignedCast=*/false);
-            if (float_zp) {
-                dequantized_weight = arith::SubFOp::create(builder,
-                                                           loc,
-                                                           dequantized_weight,
-                                                           convertScalarToDtype(builder, loc, zero_point, out_elem_type, /*isUnsignedCast=*/false));
-            }
             dequantized_weight =
                 arith::MulFOp::create(builder, loc, dequantized_weight, convertScalarToDtype(builder, loc, scale, out_elem_type, /*isUnsignedCast=*/false));
             linalg::YieldOp::create(builder, loc, dequantized_weight);
