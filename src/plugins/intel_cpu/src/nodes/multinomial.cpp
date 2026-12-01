@@ -179,9 +179,9 @@ void Multinomial::prepareParams() {
     m_batches_samples_probs_count = m_output_elements_count * m_probs_count;
 
     const auto& creator = BlockedDescCreator::getCommonCreators().at(LayoutType::ncsp);
-    m_samples_memory = std::make_shared<Memory>(
-        getEngine(),
-        creator->createSharedDesc(m_probs_precision, Shape(VectorDims{m_output_elements_count})));
+    m_samples_memory =
+        std::make_shared<Memory>(getEngine(),
+                                 creator->createSharedDesc(m_probs_precision, Shape({m_output_elements_count})));
     m_philox_memory[ARG_PHILOX_OUT] = m_samples_memory;
     m_philox_executor->update(m_philox_memory);
 }
