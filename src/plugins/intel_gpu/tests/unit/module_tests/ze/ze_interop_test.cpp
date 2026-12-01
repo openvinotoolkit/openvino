@@ -7,6 +7,7 @@
 #include "intel_gpu/runtime/memory.hpp"
 #include "ze/ze_engine.hpp"
 #include "ze/ze_memory.hpp"
+#include "ze/ze_resource_interop.hpp"
 #include "ze/ze_stream.hpp"
 #include "ze/ze_ocl_interop.hpp"
 
@@ -235,6 +236,82 @@ TEST_F(ze_image_interop_tests, create_cl_image_preserves_handle_and_properties) 
         EXPECT_EQ(properties[2], 0);
         EXPECT_EQ(properties[3], 0);
     }
+}
+
+TEST_F(ze_image_interop_tests, imports_image_from_user_subdevice_context) {
+    auto engine = std::dynamic_pointer_cast<ze::ze_engine>(ctx.ze_test_engine);
+    ASSERT_NE(engine, nullptr);
+    auto& interop = ze::ze_ocl_interop::get_instance();
+    const auto root_ocl_device = interop.find_ocl_device(engine->get_device().handle());
+
+    const cl_device_partition_property partition_properties[] = {
+        CL_DEVICE_PARTITION_BY_AFFINITY_DOMAIN,
+        CL_DEVICE_AFFINITY_DOMAIN_NUMA,
+        0,
+    };
+    cl_uint subdevice_count = 0;
+    cl_int error = clCreateSubDevices(root_ocl_device, partition_properties, 0, nullptr, &subdevice_count);
+    if (error != CL_SUCCESS || subdevice_count == 0) {
+        GTEST_SKIP() << "OpenCL device does not expose partitionable subdevices";
+    }
+
+    std::vector<cl_device_id> subdevices(subdevice_count, nullptr);
+    error = clCreateSubDevices(root_ocl_device,
+                               partition_properties,
+                               subdevice_count,
+                               subdevices.data(),
+                               nullptr);
+    ASSERT_EQ(error, CL_SUCCESS);
+    struct subdevice_releaser {
+        std::vector<cl_device_id>& devices;
+        ~subdevice_releaser() {
+            for (const auto device : devices) {
+                if (device != nullptr) {
+                    clReleaseDevice(device);
+                }
+            }
+        }
+    } release_subdevices{subdevices};
+
+    const auto subdevice = subdevices.front();
+    ze_device_handle_t ze_subdevice = nullptr;
+    try {
+        ze_subdevice = interop.get_ze_device(subdevice);
+    } catch (const std::exception&) {
+        GTEST_SKIP() << "OpenCL subdevice does not expose a Level Zero device handle";
+    }
+
+    const cl_context_properties context_properties[] = {
+        0x42B0,
+        reinterpret_cast<cl_context_properties>(engine->get_context().handle()),
+        0,
+    };
+    cl_context context = clCreateContext(context_properties, 1, &subdevice, nullptr, nullptr, &error);
+    if (error != CL_SUCCESS || context == nullptr) {
+        GTEST_SKIP() << "OpenCL runtime does not support a Level Zero interop context for the subdevice";
+    }
+    ze::ocl_owner<ze::ocl_resource_type::context> context_owner(context);
+
+    auto memory = ctx.ze_test_engine->allocate_memory(image_layout, allocation_type::ze_image);
+    auto image = std::dynamic_pointer_cast<ze::gpu_image2d>(memory);
+    ASSERT_NE(image, nullptr);
+
+    ze::ocl_image_args args{};
+    args.context = context;
+    args.flags = CL_MEM_READ_WRITE;
+    args.format = {CL_RGBA, CL_UNSIGNED_INT8};
+    args.desc.image_type = CL_MEM_OBJECT_IMAGE2D;
+    args.desc.image_width = 8;
+    args.desc.image_height = 4;
+    cl_mem ocl_image = nullptr;
+    try {
+        ocl_image = interop.create_cl_image(image->get_resource().handle(), args);
+    } catch (const std::exception&) {
+        GTEST_SKIP() << "OpenCL runtime cannot expose the ZE image in a subdevice context";
+    }
+    ze::ocl_owner<ze::ocl_resource_type::mem_object> image_owner(ocl_image);
+
+    EXPECT_EQ(interop.get_ze_image(ocl_image, ze_subdevice), image->get_resource().handle());
 }
 
 TEST_F(ze_image_interop_tests, create_cl_image_rejects_invalid_arguments) {
