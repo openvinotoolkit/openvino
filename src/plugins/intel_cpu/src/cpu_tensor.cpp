@@ -101,19 +101,6 @@ void Tensor::update_strides() const {
     auto blocked_desc = m_memptr->getDescWithType<BlockedMemoryDesc>();
     OPENVINO_ASSERT(blocked_desc, "not a valid blocked memory descriptor.");
     const auto& strides = blocked_desc->getStrides();
-
-    if (m_element_type.bitwidth() < CHAR_BIT && strides.size() > 1) {
-        // only dense (non-padded) sub-byte strides are representable; remove once CVS-198022 lands.
-        const auto ov_shape = ov::Shape{m_memptr->getDescPtr()->getShape().getStaticDims()};
-        OPENVINO_ASSERT(
-            ov::util::can_compute_byte_strides(m_element_type, ov_shape) && strides == ov::row_major_strides(ov_shape),
-            "intel_cpu::Tensor cannot report byte strides for a non-dense multi-dimensional "
-            "sub-byte tensor of type ",
-            m_element_type);
-        m_strides = ov::util::get_dense_byte_strides(m_element_type, ov_shape);
-        return;
-    }
-
     m_strides.resize(strides.size());
     if (has_unpacked_blocked_desc_byte_size(m_element_type)) {
         std::ranges::copy(strides, m_strides.begin());
