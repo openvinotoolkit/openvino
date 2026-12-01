@@ -1,0 +1,48 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-01-21-27-35-000-46734932069",
+  "timestamp": "2026-12-01T21:27:35Z",
+  "run_id": "46734932069",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/46734932069",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "pr_number": "40519",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40519",
+  "author": "ankitm3k",
+  "category": "Infrastructure",
+  "title": "TF Hub model download fails with Windows tfhub_modules temp-rename Access is denied on NPU Models Tests",
+  "signature": "unknownerror failed to rename tfhub_modules temp directory to final path access is denied on windows runner|Infrastructure",
+  "signature_hash": "6045e62488e3bf4e",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "NPU Models Tests / 4000",
+      "conclusion": "failure",
+      "symptom": "test_tf_convert_model.py::test_convert_model_precommit[NPU-imagenet/mobilenet_v2_100_224/feature_vector-...] failed: tensorflow_hub atomic_download could not rename tfhub_modules temp dir, Access is denied"
+    },
+    {
+      "name": "TensorFlow Layer Tests / TensorFlow Layer Tests",
+      "conclusion": "failure",
+      "symptom": "Job stalled after 'Install Python Layer tests dependencies' step; 'TensorFlow 1 Layer Tests - TF FE' step started at 20:58:14 and never produced further log output before the job was marked failure at 21:16:08 (Windows aks runner)"
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Aggregated status check failed because the NPU Models Tests and TensorFlow Layer Tests jobs failed"
+    }
+  ],
+  "key_errors": [
+    "E           UnknownError: Failed to rename: C:\\Users\\ContainerAdministrator\\AppData\\Local\\Temp\\tfhub_modules\\9aa4c73dc04730d1120583891237b62ce8edb57f.f9bf8d4c4cf147c5bd51b5031694a354.tmp to: C:\\Users\\ContainerAdministrator\\AppData\\Local\\Temp\\tfhub_modules\\9aa4c73dc04730d1120583891237b62ce8edb57f : Access is denied.",
+    "FAILED install\\tests\\model_hub_tests\\tensorflow\\test_tf_convert_model.py::TestTFHubConvertModel::test_convert_model_precommit[NPU-imagenet\\mobilenet_v2_100_224\\feature_vector-...] - multiprocessing.context.ProcessError:",
+    "= 1 failed, 7 passed, 7 skipped, 937 deselected, 1 xfailed, 2 warnings in 179.92s (0:02:59) =",
+    "TensorFlow Layer Tests job log ends with 'Install Python Layer tests dependencies' completed at 20:58:14 and step 14 'TensorFlow 1 Layer Tests - TF FE' left in_progress with no subsequent output; job marked failure at 21:16:08"
+  ],
+  "root_cause": "The NPU Models Tests job failed because tensorflow_hub's atomic_download() tried to rename a per-model temp extraction directory under %TEMP%\\tfhub_modules into its final cache location and Windows returned 'Access is denied', most likely because another concurrent process (an antivirus scanner, Windows Search indexer, or an earlier not-yet-released file handle from a prior test in the same shared runner cache) briefly held a lock on the destination path. This is a well-known Windows-specific race in tensorflow_hub's resolver.py and is unrelated to the PR under test, which only changes the ONNX FE com.microsoft.MultiHeadAttention decomposition (src/frontends/onnx/frontend/src/op/com.microsoft/multi_head_attention.cpp) and has no bearing on TensorFlow Hub downloads. The TensorFlow Layer Tests job failure is a separate, likely-correlated symptom: its log stream stops cleanly after the dependency-install step with no further test output, step 14 remains 'in_progress' in job metadata despite the job being marked completed/failure - consistent with the Windows aks-win runner becoming unresponsive or losing its connection to the Actions service mid-run, rather than an actual test assertion failure. Both symptoms point to instability of the shared Windows self-hosted runner pool (aks-win-4-cores-8gb-test / aks-win-8-cores-16gb-test) during this merge-queue run, not to any code regression introduced by PR #40519.",
+  "reproduction_steps": "Not reliably reproducible locally. The NPU Models Tests failure depends on Windows-specific file-locking timing in tensorflow_hub's tfhub_modules cache directory during parallel/sequential model downloads; approximate by running `python -m pytest install/tests/model_hub_tests/tensorflow/test_tf_convert_model.py -k NPU` repeatedly on a Windows host under file-system load (e.g. with Windows Defender real-time scanning enabled) while downloading TF Hub models. The TensorFlow Layer Tests stall cannot be reproduced outside the runner infrastructure; it requires the runner (aks-win-8-cores-16gb-test) to become unresponsive.",
+  "recommended_actions": [
+    "Re-run the failed NPU Models Tests and TensorFlow Layer Tests jobs for PR #40519; both symptoms match transient Windows runner/filesystem issues rather than a code defect in the PR.",
+    "If the tfhub_modules rename race recurs, consider adding a short retry-with-backoff around tensorflow_hub.load()/atomic_download in model_hub_tests infrastructure, or set TFHUB_CACHE_DIR to a per-job-unique path to avoid any shared-cache contention between concurrently scheduled test processes on the same runner.",
+    "If the TensorFlow Layer Tests job repeatedly stalls after dependency installation on aks-win-8-cores-16gb-test runners, report the runner pool instability to CI infrastructure owners for investigation (possible host-level hang or lost agent connectivity)."
+  ],
+  "prevention_strategies": "Track Windows-runner-specific transient failures (TF Hub cache rename races, job stalls with no further log output) in a dedicated flaky-infra dashboard so unrelated PRs are not blocked. Consider isolating the TFHUB_CACHE_DIR per job/worker to eliminate the rename race entirely, and add a runner health-check/heartbeat timeout so silently-stalled jobs fail fast with a clear timeout message instead of appearing to hang until the overall job timeout.",
+  "historical_context": "No prior pattern record exactly matches this tfhub_modules rename 'Access is denied' signature; however several related NPU Models Tests transient failures have been recorded before, including TF Hub/Kaggle DNS resolution failures (signature_hash 688d70acdbdfc8ce, 3 occurrences) and native STATUS_ACCESS_VIOLATION process crashes during NPU model-hub conversion (signature_hash bd9158503c84555c, 00df33024e43569d), all resolved by re-running without a code fix. This confirms the Windows NPU/TF-Hub model-hub test lane has a recurring pattern of transient, runner/driver/filesystem-level flakiness unrelated to the PR code under test."
+}

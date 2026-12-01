@@ -1,0 +1,20 @@
+{
+  "schema_version": "1.0",
+  "signature": "unknownerror failed to rename tfhub_modules temp directory to final path access is denied on windows runner|Infrastructure",
+  "signature_hash": "6045e62488e3bf4e",
+  "title": "TF Hub model download fails with Windows tfhub_modules temp-rename Access is denied on NPU Models Tests",
+  "category": "Infrastructure",
+  "count": 1,
+  "first_seen": "2026-12-01T21:27:35Z",
+  "last_seen": "2026-12-01T21:27:35Z",
+  "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/46734932069"
+  ],
+  "affected_prs": [
+    "https://github.com/openvinotoolkit/openvino/pull/40519"
+  ],
+  "recent_timestamps": [
+    "2026-12-01T21:27:35Z"
+  ],
+  "rerun_search_string": "Failed to rename: tfhub_modules"
+}

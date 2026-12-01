@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 508,
+  "total": 509,
   "entries": [
     {
       "investigation_id": "2026-06-11-19-02-43-000-27365701077",
@@ -5509,6 +5509,17 @@
       "category": "Flaky Test",
       "signature_hash": "f610e1de3d61b811",
       "pr_number": "40480"
+    },
+    {
+      "investigation_id": "2026-12-01-21-27-35-000-46734932069",
+      "run_id": "46734932069",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/46734932069",
+      "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+      "timestamp": "2026-12-01T21:27:35Z",
+      "title": "TF Hub model download fails with Windows tfhub_modules temp-rename Access is denied on NPU Models Tests",
+      "category": "Infrastructure",
+      "signature_hash": "6045e62488e3bf4e",
+      "pr_number": "40519"
     }
   ]
 }
