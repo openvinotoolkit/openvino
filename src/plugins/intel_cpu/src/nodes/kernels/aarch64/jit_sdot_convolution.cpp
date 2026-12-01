@@ -102,8 +102,8 @@ Oc1DotKernel::Oc1DotKernel(size_t channels, bool unsignedInput) {
     fmov(w5, s2);
     add(w5, w5, w4);
     scvtf(s2, w5);
-    fmul(s2, s2, s0);
     fadd(s2, s2, s1);
+    fmul(s2, s2, s0);
     str(s2, post_ptr(x2, sizeof(float)));
     add(x0, x0, 9 * sizeof(void*));
     subs(x3, x3, 1);

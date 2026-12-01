@@ -100,12 +100,12 @@ void GraphOptimizer::FuseUnsignedOc1ConvolutionZeroPoint(Graph& graph) {
             !conv->getParentEdgeAt(1)->getParent()->isConstant() ||
             conv->getOriginalOutputPrecisionAtPort(0) != ov::element::f32 || !conv->memoryFormatFilter.input.empty() ||
             !aarch64::Oc1DotConvolution::supportsGeometry(conv->getInputShapeAtPort(0).getStaticDims(),
-                                                         conv->getInputShapeAtPort(1).getStaticDims(),
-                                                         conv->getOutputShapeAtPort(0).getStaticDims(),
-                                                         conv->getStride(),
-                                                         conv->getDilation(),
-                                                         conv->getPaddingL(),
-                                                         conv->getPaddingR())) {
+                                                          conv->getInputShapeAtPort(1).getStaticDims(),
+                                                          conv->getOutputShapeAtPort(0).getStaticDims(),
+                                                          conv->getStride(),
+                                                          conv->getDilation(),
+                                                          conv->getPaddingL(),
+                                                          conv->getPaddingR())) {
             continue;
         }
 
@@ -128,8 +128,9 @@ void GraphOptimizer::FuseUnsignedOc1ConvolutionZeroPoint(Graph& graph) {
         OPENVINO_ASSERT(memory && memory->getData(), "zero point blob not allocated");
         const auto count = subtract->getInputShapeAtPort(1).getElementsCount();
         const auto* zeroPoints = static_cast<const uint8_t*>(memory->getData());
-        if (count == 0 ||
-            !std::all_of(zeroPoints, zeroPoints + count, [zeroPoints](uint8_t zp) { return zp == zeroPoints[0]; })) {
+        if (count == 0 || !std::all_of(zeroPoints, zeroPoints + count, [zeroPoints](uint8_t zp) {
+                return zp == zeroPoints[0];
+            })) {
             continue;
         }
 
