@@ -50,6 +50,15 @@ public:
             DEBUG_LOG("ACL common preconditions are not met");
             return false;
         }
+        // The ACL f16 reduction kernels accumulate in f16: a sum stops growing once half the f16 step exceeds the
+        // added values (e.g. at 32768 for values about 11), and a mean overflows to inf although it fits f16.
+        if (srcDescs[0]->getPrecision() == ov::element::f16 &&
+            (reduceAttrs.operation == Algorithm::ReduceSum || reduceAttrs.operation == Algorithm::ReduceMean ||
+             reduceAttrs.operation == Algorithm::ReduceProd || reduceAttrs.operation == Algorithm::ReduceL1 ||
+             reduceAttrs.operation == Algorithm::ReduceL2)) {
+            DEBUG_LOG("ACL accumulates the f16 reductions in f16");
+            return false;
+        }
         if (reduceAttrs.operation == Algorithm::ReduceMean) {
             if (srcDescs[0]->getPrecision() != dstDescs[0]->getPrecision() ||
                 (srcDescs[0]->getPrecision() != ov::element::f32 && srcDescs[0]->getPrecision() != ov::element::f16)) {

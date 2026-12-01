@@ -1040,6 +1040,8 @@ set(CPU_PLUGIN_AARCH64_SRCS
     ${CPU_SRC_DIR}/emitters/snippets/aarch64/utils.hpp
     ${CPU_SRC_DIR}/emitters/snippets/aarch64/verbose.cpp
     ${CPU_SRC_DIR}/emitters/snippets/aarch64/verbose.hpp
+    ${CPU_SRC_DIR}/nodes/executors/aarch64/reduce_f16.cpp
+    ${CPU_SRC_DIR}/nodes/executors/aarch64/reduce_f16.hpp
     ${CPU_SRC_DIR}/nodes/executors/aarch64/subgraph.cpp
     ${CPU_SRC_DIR}/nodes/executors/aarch64/subgraph.hpp
     ${CPU_SRC_DIR}/transformations/snippets/aarch64/op/gemm_copy_b.cpp

@@ -656,6 +656,11 @@ std::string Node::getPrimitiveDescriptorType() const {
 
 #undef SEARCH_TYPE
 
+    // an intrinsics kernel tagged with its ISA only (a jit kernel for this ISA is named after "jit")
+    if (type == impl_desc_type::asimd) {
+        add_type("asimd");
+    }
+
     if (type == impl_desc_type::unknown) {
         str_type = "unknown";
     } else if (str_type.empty()) {

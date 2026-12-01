@@ -2073,18 +2073,6 @@ void Reduce::initSupportedPrimitiveDescriptors() {
         }
     }
 
-#if defined(OV_CPU_WITH_ACL)
-    // ACL reduction kernels accumulate in the tensor precision and need the same input and output precision, so an
-    // f16 sum stops growing once half the f16 step exceeds the added values (e.g. at 32768 for values about 11), and an
-    // f16 mean overflows to inf although the mean fits f16. The x86 jit path above writes these modes in f32; in ACL
-    // builds they also read f32, whichever executor is selected (the ref one is f32 anyway). The members are updated
-    // (not only the descriptors) to keep the data sizes and init_dst_data() consistent.
-    if (input_prec == ov::element::f16 && is_precision_sensitive_reduce(algorithm)) {
-        input_prec = ov::element::f32;
-        output_prec = ov::element::f32;
-    }
-#endif
-
     intermediate_prec = fuse_low_precision ? ov::element::f32 : output_prec;
     precision_change = input_prec != intermediate_prec;
     support_split = algorithm != Algorithm::ReduceL2 && algorithm != Algorithm::ReduceLogSumExp &&
@@ -2111,7 +2099,7 @@ void Reduce::initSupportedPrimitiveDescriptors() {
                         ov::element::Type inPrecision,
                         ov::element::Type outPrecision,
                         impl_desc_type impl_type,
-                        bool useAclExecutor = false) {
+                        bool useAclExecutor = false) -> bool {
         config.inConfs[REDUCE_DATA].setMemDesc(
             creatorsMap.at(inFormat)->createSharedDesc(inPrecision, getInputShapeAtPort(REDUCE_DATA)));
         config.inConfs[REDUCE_INDEXES].setMemDesc(
@@ -2139,11 +2127,13 @@ void Reduce::initSupportedPrimitiveDescriptors() {
                                                         std::make_shared<ExecutorContext>(context, getImplPriority()));
             if (!factory->isEmpty()) {
                 supportedPrimitiveDescriptors.emplace_back(config, impl_type, factory);
+                return true;
             }
 #endif
-        } else {
-            supportedPrimitiveDescriptors.emplace_back(config, impl_type);
+            return false;
         }
+        supportedPrimitiveDescriptors.emplace_back(config, impl_type);
+        return true;
     };
 
 #if defined(OV_CPU_WITH_ACL)
@@ -2159,8 +2149,17 @@ void Reduce::initSupportedPrimitiveDescriptors() {
                 axis += static_cast<int>(getInputShapeAtPort(REDUCE_DATA).getRank());
             }
         }
-        pushDesc(LayoutType::nspc, LayoutType::nspc, input_prec, output_prec, impl_desc_type::acl, true);
-        pushDesc(LayoutType::ncsp, LayoutType::ncsp, input_prec, output_prec, impl_desc_type::acl, true);
+        for (const auto layout : {LayoutType::nspc, LayoutType::ncsp}) {
+            if (pushDesc(layout, layout, input_prec, output_prec, impl_desc_type::acl, true)) {
+                continue;
+            }
+            // No executor reduces this f16 layout with f32 accumulation (the reduced axes are not adjacent in memory,
+            // or the target has no such executor), and the ACL f16 kernels accumulate in f16: the layout runs on f32
+            // tensors, behind a Reorder that converts the precision.
+            if (input_prec == ov::element::f16 && is_precision_sensitive_reduce(algorithm)) {
+                pushDesc(layout, layout, ov::element::f32, ov::element::f32, impl_desc_type::acl, true);
+            }
+        }
         canUseAclExecutor = !supportedPrimitiveDescriptors.empty();
     }
 
@@ -2211,10 +2210,10 @@ void Reduce::initSupportedPrimitiveDescriptors() {
 
 #if defined(OV_CPU_WITH_ACL)
 void Reduce::selectOptimalPrimitiveDescriptor() {
-    // When no ACL descriptor matches the parent layout and precision, e.g. f16 Sum/Mean/Prod that run on f32
-    // descriptors (see initSupportedPrimitiveDescriptors), all descriptors tie in the generic selection and the first
-    // (nspc) one wins. Keep the planar or channels-last layout of the parent instead, so that the inserted Reorder
-    // only converts the precision.
+    // When no executor descriptor matches the parent layout and precision, e.g. f16 Sum/Mean/Prod that run on f32
+    // descriptors when their axes are not adjacent in memory (see initSupportedPrimitiveDescriptors), all descriptors
+    // tie in the generic selection and the first (nspc) one wins. Keep the planar or channels-last layout of the parent
+    // instead, so that the inserted Reorder only converts the precision.
     const auto& parentEdge = getParentEdgeAt(REDUCE_DATA);
     const auto* parentPD = parentEdge->getParent()->getSelectedPrimitiveDescriptor();
     if (canUseAclExecutor && parentPD != nullptr && !parentPD->getConfig().outConfs.empty()) {
@@ -2342,6 +2341,18 @@ void Reduce::createPrimitive() {
     CPU_NODE_ASSERT(dstMemPtr, "has null destination memory.");
     CPU_NODE_ASSERT(srcMemPtr, "has null input memory.");
     CPU_NODE_ASSERT(getSelectedPrimitiveDescriptor() != nullptr, "has nullable preferable primitive descriptor");
+
+#if defined(OV_CPU_WITH_ACL)
+    if (canUseAclExecutor) {
+        // The executor descriptors are f16 or f32 depending on the layout (see initSupportedPrimitiveDescriptors):
+        // follow the selected one, so that init_dst_data() writes an empty input's output in the right precision.
+        const auto& selectedConfig = getSelectedPrimitiveDescriptor()->getConfig();
+        input_prec = selectedConfig.inConfs[REDUCE_DATA].getMemDesc()->getPrecision();
+        output_prec = selectedConfig.outConfs[0].getMemDesc()->getPrecision();
+        src_data_size = input_prec.size();
+        dst_data_size = output_prec.size();
+    }
+#endif
 
     if (srcMemPtr->getDesc().hasLayoutType(LayoutType::ncsp)) {
         layout = ReduceLayoutType::reduce_ncsp;

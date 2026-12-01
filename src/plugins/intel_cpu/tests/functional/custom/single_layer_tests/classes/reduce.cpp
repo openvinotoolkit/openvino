@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <limits>
+#include <numeric>
 #include <string>
 
 #include "common_test_utils/node_builders/reduce.hpp"
@@ -59,6 +60,58 @@ std::string ReduceCPULayerTest::getTestCaseName(const testing::TestParamInfo<Red
     return result.str();
 }
 
+#if defined(OV_CPU_WITH_ACL)
+bool ReduceCPULayerTest::runsOnF16Executor(std::vector<int> axes, const ov::PartialShape& shape) const {
+#    if defined(OPENVINO_ARCH_ARM64)
+    // DecomposeReduceL2F16: the ReduceSum of the squares runs on f32 tensors.
+    if (reductionType == utils::ReductionType::L2) {
+        return false;
+    }
+    const auto rank = static_cast<int>(shape.size());
+    for (auto& axis : axes) {
+        if (axis < 0) {
+            axis += rank;
+        }
+    }
+    // ConvertReduceMultiAxis splits a Sum or a Prod (and the ReduceSum of a decomposed L1) over static axes into
+    // single-axis reductions.
+    const bool split = (reductionType == utils::ReductionType::Sum || reductionType == utils::ReductionType::Prod ||
+                        reductionType == utils::ReductionType::L1) &&
+                       std::all_of(axes.begin(), axes.end(), [&](int axis) {
+                           return shape[axis].is_static();
+                       });
+    if (axes.size() <= 1 || split) {
+        return true;
+    }
+    // The f16 executor needs the reduced axes adjacent in memory (axes of size 1 take no room). The Reduce reads the
+    // planar f32 Parameter, so the planar layout is selected unless the test forces channels-last.
+    std::vector<int> order(rank);
+    std::iota(order.begin(), order.end(), 0);
+    if (!inFmts.empty() && (inFmts[0] == nwc || inFmts[0] == nhwc || inFmts[0] == ndhwc)) {
+        std::rotate(order.begin() + 1, order.begin() + 2, order.end());
+    }
+    bool inRun = false;
+    bool afterRun = false;
+    for (const int axis : order) {
+        if (shape[axis].get_max_length() == 1) {
+            continue;
+        }
+        if (std::find(axes.begin(), axes.end(), axis) != axes.end()) {
+            if (afterRun) {
+                return false;
+            }
+            inRun = true;
+        } else if (inRun) {
+            afterRun = true;
+        }
+    }
+    return true;
+#    else
+    return false;
+#    endif
+}
+#endif
+
 void ReduceCPULayerTest::SetUp() {
     targetDevice = ov::test::utils::DEVICE_CPU;
     const auto& [basicParams, cpuParams, fusingParams, additionalConfig] = this->GetParam();
@@ -70,13 +123,19 @@ void ReduceCPULayerTest::SetUp() {
     configuration.insert(additionalConfig.begin(), additionalConfig.end());
     updateSelectedType(getPrimitiveType(), netPrecision == ElementType::boolean ? ElementType::i8 : netPrecision, configuration);
 #if defined(OV_CPU_WITH_ACL)
-    // Under f16, the accumulating reductions (and the ReduceSum of the decomposed L1/L2) run on f32 tensors because ACL
-    // accumulates in the tensor precision (see Reduce::initSupportedPrimitiveDescriptors).
+    // Under f16, the accumulating reductions (and the ReduceSum of the decomposed L1/L2) do not run on the ACL f16
+    // kernels, which accumulate in f16 (see Reduce::initSupportedPrimitiveDescriptors).
     const auto& accumulating_types = Reduce::reductionTypesArithmetic();
     const bool accumulating =
         std::find(accumulating_types.begin(), accumulating_types.end(), reductionType) != accumulating_types.end();
     if (accumulating && selectedType == makeSelectedTypeStr(getPrimitiveType(), ElementType::f16)) {
-        selectedType = makeSelectedTypeStr(getPrimitiveType(), ElementType::f32);
+        // a static input is given by its target shape only
+        const auto& [dynamicShape, targetShapes] = inputShapes.front();
+        const auto shape = dynamicShape.rank().is_static() && dynamicShape.size() != 0
+                               ? dynamicShape
+                               : ov::PartialShape(targetShapes.front());
+        selectedType = runsOnF16Executor(axes, shape) ? makeSelectedTypeStr("asimd", ElementType::f16)
+                                                      : makeSelectedTypeStr(getPrimitiveType(), ElementType::f32);
     }
 #endif
 

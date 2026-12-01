@@ -220,6 +220,7 @@ private:
 
 #if defined(OV_CPU_WITH_ACL)
     ReduceAttrs reduceAttrs;
+    // The ReduceExecutorFactory executors: ACL, and on AArch64 the f16 one with f32 accumulation
     bool canUseAclExecutor = false;
     std::shared_ptr<ReduceExecutor> aclExecPtr = nullptr;
 #endif

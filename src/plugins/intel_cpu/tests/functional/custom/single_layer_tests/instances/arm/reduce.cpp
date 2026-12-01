@@ -195,10 +195,11 @@ INSTANTIATE_TEST_SUITE_P(
 );
 
 // A long reduction axis under f16. The inputs are integers in [0, 10), exact in f16, while the partial sums exceed
-// 2048 where the f16 step is 2. ACL splits the work over the non-reduced axis, and slices narrower than 8 elements
-// take a scalar loop that accumulates in f32: with a non-reduced axis of 4096 (axis 1) or 2048 (innermost axis), each
-// thread gets at least 8 elements on machines with up to 585 or 292 threads, so the f16 vector loop is exercised. On
-// the innermost axis ACL sums 8 lanes separately, so the axis has 8192 elements: each lane sum reaches about 4600.
+// 2048 where the f16 step is 2. The shapes make the ACL f16 kernels, which accumulate in f16, fail on these reductions:
+// ACL splits the work over the non-reduced axis, and slices narrower than 8 elements take a scalar loop that
+// accumulates in f32: with a non-reduced axis of 4096 (axis 1) or 2048 (innermost axis), each thread gets at least 8
+// elements on machines with up to 585 or 292 threads, so the f16 vector loop is exercised. On the innermost axis ACL
+// sums 8 lanes separately, so the axis has 8192 elements: each lane sum reaches about 4600.
 // Prod is left out: its inputs are in [0.5, 1.5) and a product of 1024 of them underflows. Min and Max check that the
 // exact f16 reductions still run.
 const auto params_LongAxis_f16 = [](std::vector<int> axes, std::vector<std::vector<ov::test::InputShape>> shapes) {
@@ -231,6 +232,61 @@ INSTANTIATE_TEST_SUITE_P(
     ReduceCPULayerTest,
     params_LongAxis_f16({2}, {{{{}, {{1, 2048, 8192}}}}, {{{1, 2048, -1}, {{1, 2048, 4096}, {1, 2048, 8192}}}}}),
     ReduceCPULayerTest::getTestCaseName);
+
+// The reductions of the squeeze-and-excitation blocks (EfficientNet, MobileNetV3) under f16: over the spatial axes, in
+// the channels-last and planar layouts. The spatial axes are adjacent in memory in both layouts, so the f16 executor
+// reduces them with f32 accumulation and the Reduce reads the f16 tensor (see ReduceCPULayerTest::SetUp).
+std::vector<CPUSpecificParams> cpuParams_4D_f16 = {
+    CPUSpecificParams({nhwc}, {nhwc}, {}, {}),
+    CPUSpecificParams({nchw}, {nchw}, {}, {}),
+};
+
+const auto params_SpatialAxes_f16 = [](bool keepDims, std::vector<CPUSpecificParams> cpuParams) {
+    return testing::Combine(
+        testing::Combine(testing::Values(std::vector<int>{2, 3}),
+                         testing::Values(ov::test::utils::OpType::VECTOR),
+                         testing::Values(keepDims),
+                         testing::Values(ov::test::utils::ReductionType::Mean, ov::test::utils::ReductionType::Sum),
+                         testing::ValuesIn(inpOutPrc()),
+                         testing::Values(ElementType::dynamic),
+                         testing::Values(ElementType::dynamic),
+                         testing::Values(std::vector<ov::test::InputShape>{{{}, {{1, 32, 112, 112}}}},
+                                         std::vector<ov::test::InputShape>{{{}, {{1, 1152, 7, 7}}}})),
+        testing::ValuesIn(filterCPUSpecificParams(cpuParams)),
+        testing::Values(emptyFusingSpec),
+        testing::ValuesIn(config_infer_prec_f16));
+};
+
+INSTANTIATE_TEST_SUITE_P(smoke_Reduce_SpatialAxes_f16_CPU,
+                         ReduceCPULayerTest,
+                         params_SpatialAxes_f16(true, cpuParams_4D_f16),
+                         ReduceCPULayerTest::getTestCaseName);
+
+// Without keep_dims the layout is not forced: ConvertReduceNoKeepDims moves the rank change to a Squeeze, which would
+// get the forced 4D format.
+INSTANTIATE_TEST_SUITE_P(smoke_Reduce_SpatialAxes_NoKeepDims_f16_CPU,
+                         ReduceCPULayerTest,
+                         params_SpatialAxes_f16(false, {emptyCPUSpec}),
+                         ReduceCPULayerTest::getTestCaseName);
+
+// A Mean over axes {1, 3} under f16: the axes are adjacent in memory in the channels-last layout only. The planar
+// layout keeps the f32 ACL path (behind a Reorder that converts the precision), the channels-last one runs on the f16
+// executor (see ReduceCPULayerTest::SetUp).
+INSTANTIATE_TEST_SUITE_P(smoke_Reduce_AxesAdjacentInNspcOnly_f16_CPU,
+                         ReduceCPULayerTest,
+                         testing::Combine(testing::Combine(testing::Values(std::vector<int>{1, 3}),
+                                                           testing::Values(ov::test::utils::OpType::VECTOR),
+                                                           testing::Values(true),
+                                                           testing::Values(ov::test::utils::ReductionType::Mean),
+                                                           testing::ValuesIn(inpOutPrc()),
+                                                           testing::Values(ElementType::dynamic),
+                                                           testing::Values(ElementType::dynamic),
+                                                           testing::Values(std::vector<ov::test::InputShape>{
+                                                               {{}, {{2, 19, 3, 9}}}})),
+                                          testing::ValuesIn(filterCPUSpecificParams(cpuParams_4D_f16)),
+                                          testing::Values(emptyFusingSpec),
+                                          testing::ValuesIn(config_infer_prec_f16)),
+                         ReduceCPULayerTest::getTestCaseName);
 
 }  // namespace
 }  // namespace Reduce

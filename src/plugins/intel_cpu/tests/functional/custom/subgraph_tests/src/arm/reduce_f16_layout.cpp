@@ -16,24 +16,28 @@
 
 namespace ov::test {
 
-// Under f16 the ACL Reduce runs Sum/Mean/Prod on f32 descriptors: the Reduce must keep the layout of its producer, so
-// that the Reorder in front of it only converts the precision and does not transpose the tensor. The Multiply gives the
-// Reduce an f16 producer. Sum and Prod reduce a single axis (ACL splits a multi-axis Sum/Prod into several nodes) of 4
-// elements (a longer product of the [0, 5) inputs, scaled to [0, 2.5), overflows f16).
-using ReduceF16LayoutParams = std::tuple<ov::NodeTypeInfo, std::vector<int64_t>, ov::Shape>;
+// Under f16, Sum/Mean/Prod accumulate in f32. When the reduced axes are adjacent in memory, the AArch64 f16 executor
+// reads the f16 producer directly. Otherwise the Reduce runs on f32 ACL descriptors and must keep the layout of its
+// producer, so that the Reorder in front of it only converts the precision and does not transpose the tensor. The
+// Multiply gives the Reduce an f16 producer. Sum and Prod reduce a single axis (ConvertReduceMultiAxis splits a
+// multi-axis Sum/Prod into several nodes) of 4 elements (a longer product of the [0, 5) inputs, scaled to [0, 2.5),
+// overflows f16).
+// The last element: whether the reduced axes are adjacent in memory (in both the planar and channels-last layouts)
+using ReduceF16LayoutParams = std::tuple<ov::NodeTypeInfo, std::vector<int64_t>, ov::Shape, bool>;
 
 class ReduceF16LayoutCPUTest : public SubgraphBaseStaticTest,
                                public testing::WithParamInterface<ReduceF16LayoutParams> {
 public:
     static std::string getTestCaseName(const testing::TestParamInfo<ReduceF16LayoutParams>& obj) {
-        const auto& [type, axes, shape] = obj.param;
+        const auto& [type, axes, shape, adjacent] = obj.param;
         return std::string(type.name) + "_axes=" + ov::test::utils::vec2str(axes) +
-               "_IS=" + ov::test::utils::vec2str(shape);
+               "_IS=" + ov::test::utils::vec2str(shape) + (adjacent ? "_adjacent" : "_notAdjacent");
     }
 
 protected:
     void SetUp() override {
-        const auto& [type, axes, shape] = GetParam();
+        const auto& [type, axes, shape, adjacent] = GetParam();
+        axesAdjacent = adjacent;
         targetDevice = utils::DEVICE_CPU;
         configuration.insert({ov::hint::inference_precision.name(), ov::element::f16});
         abs_threshold = 1e-2;
@@ -55,9 +59,10 @@ protected:
         function = std::make_shared<ov::Model>(ov::OutputVector{reduce}, ov::ParameterVector{input}, "ReduceF16Layout");
     }
 
-    // The Reduce runs on f32 ACL descriptors and reads the f16 producer through a Reorder. The Reorder and the Reduce
-    // keep the layout of the producer: the Reorder only converts the precision. The nodes after the Reduce are not
-    // checked: their layout is chosen by the consumer.
+    // Adjacent axes: the Reduce runs on the f16 executor and reads the f16 producer, without Reorder. Otherwise it runs
+    // on f32 ACL descriptors and reads the f16 producer through a Reorder; the Reorder and the Reduce keep the layout
+    // of the producer: the Reorder only converts the precision. The nodes after the Reduce are not checked: their
+    // layout is chosen by the consumer.
     void validate() override {
         SubgraphBaseStaticTest::validate();
         const auto info = [](const std::shared_ptr<ov::Node>& node, const std::string& key) {
@@ -70,15 +75,26 @@ protected:
             }
         }
         ASSERT_NE(reduce, nullptr);
-        EXPECT_EQ(info(reduce, ov::exec_model_info::IMPL_TYPE), "acl_f32");
-        const auto reorder = reduce->get_input_node_shared_ptr(0);
-        ASSERT_EQ(info(reorder, ov::exec_model_info::LAYER_TYPE), "Reorder");
-        const auto producer = reorder->get_input_node_shared_ptr(0);
+        auto producer = reduce->get_input_node_shared_ptr(0);
+        if (axesAdjacent) {
+            EXPECT_EQ(info(reduce, ov::exec_model_info::IMPL_TYPE), "asimd_f16");
+            ASSERT_NE(info(producer, ov::exec_model_info::LAYER_TYPE), "Reorder");
+            EXPECT_EQ(info(reduce, ov::exec_model_info::OUTPUT_PRECISIONS), "f16");
+        } else {
+            EXPECT_EQ(info(reduce, ov::exec_model_info::IMPL_TYPE), "acl_f32");
+            const auto reorder = producer;
+            ASSERT_EQ(info(reorder, ov::exec_model_info::LAYER_TYPE), "Reorder");
+            producer = reorder->get_input_node_shared_ptr(0);
+            EXPECT_EQ(info(reorder, ov::exec_model_info::OUTPUT_LAYOUTS),
+                      info(producer, ov::exec_model_info::OUTPUT_LAYOUTS));
+        }
         EXPECT_EQ(info(producer, ov::exec_model_info::OUTPUT_PRECISIONS), "f16");
-        const auto producer_layout = info(producer, ov::exec_model_info::OUTPUT_LAYOUTS);
-        EXPECT_EQ(info(reorder, ov::exec_model_info::OUTPUT_LAYOUTS), producer_layout);
-        EXPECT_EQ(info(reduce, ov::exec_model_info::OUTPUT_LAYOUTS), producer_layout);
+        EXPECT_EQ(info(reduce, ov::exec_model_info::OUTPUT_LAYOUTS),
+                  info(producer, ov::exec_model_info::OUTPUT_LAYOUTS));
     }
+
+private:
+    bool axesAdjacent = true;
 };
 
 TEST_P(ReduceF16LayoutCPUTest, CompareWithRefs) {
@@ -91,9 +107,12 @@ TEST_P(ReduceF16LayoutCPUTest, CompareWithRefs) {
 INSTANTIATE_TEST_SUITE_P(
     smoke_ReduceF16Layout,
     ReduceF16LayoutCPUTest,
-    testing::Values(ReduceF16LayoutParams{ov::op::v1::ReduceMean::get_type_info_static(), {2, 3}, {1, 64, 16, 16}},
-                    ReduceF16LayoutParams{ov::op::v1::ReduceSum::get_type_info_static(), {3}, {1, 64, 16, 4}},
-                    ReduceF16LayoutParams{ov::op::v1::ReduceProd::get_type_info_static(), {3}, {1, 64, 16, 4}}),
+    testing::Values(
+        ReduceF16LayoutParams{ov::op::v1::ReduceMean::get_type_info_static(), {2, 3}, {1, 64, 16, 16}, true},
+        ReduceF16LayoutParams{ov::op::v1::ReduceSum::get_type_info_static(), {3}, {1, 64, 16, 4}, true},
+        ReduceF16LayoutParams{ov::op::v1::ReduceProd::get_type_info_static(), {3}, {1, 64, 16, 4}, true},
+        // N and W are not adjacent in memory in the planar layout (C and H between) nor in the channels-last one (H)
+        ReduceF16LayoutParams{ov::op::v1::ReduceMean::get_type_info_static(), {0, 3}, {2, 64, 16, 4}, false}),
     ReduceF16LayoutCPUTest::getTestCaseName);
 
 }  // namespace ov::test
