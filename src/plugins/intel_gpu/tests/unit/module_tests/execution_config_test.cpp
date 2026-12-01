@@ -457,3 +457,21 @@ TEST(execution_config, moe_offload_zero_preserves_default_cache_options) {
     EXPECT_FALSE(config.get_enable_weightless());
     EXPECT_EQ(config.get_cache_mode(), ov::CacheMode::OPTIMIZE_SPEED);
 }
+
+// f4e2m1 inference precision hint selects fp4 dynamic quantization of activations, the graph is computed in f16
+TEST(execution_config, compute_precision_f4e2m1_hint_is_f16) {
+    ExecutionConfig config;
+    config.set_user_property({ov::hint::inference_precision(ov::element::f4e2m1)});
+
+    EXPECT_EQ(config.get_inference_precision(), ov::element::f4e2m1);
+    EXPECT_EQ(config.get_compute_precision(), ov::element::f16);
+}
+
+TEST(execution_config, compute_precision_other_hints_unchanged) {
+    for (const auto& precision : {ov::element::f16, ov::element::f32, ov::element::bf16, ov::element::dynamic}) {
+        ExecutionConfig config;
+        config.set_user_property({ov::hint::inference_precision(precision)});
+
+        EXPECT_EQ(config.get_compute_precision(), precision);
+    }
+}

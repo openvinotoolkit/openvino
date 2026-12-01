@@ -54,7 +54,8 @@ static void CreatePA_KV_ReorderOp(ProgramBuilder& p, const std::shared_ptr<ov::o
     // ConvertPagedAttnInputs rewrites to i8/u8 for RemoteTensor compatibility even when the
     // underlying cache layout is packed u4.
     const auto cache_type = config.get_kv_cache_precision();
-    const auto infer_precision = config.get_inference_precision();
+    // Scales/zp are stored in the compute type, which for the f4e2m1 hint is f16, not the hint itself
+    const auto infer_precision = config.get_compute_precision();
     const auto key_cache_quant_mode = config.get_key_cache_quant_mode();
 
     prim.cache_dt = cldnn::element_type_to_data_type(cache_type);

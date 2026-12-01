@@ -1010,7 +1010,8 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         return false;
     };
     const auto fallback_precision = ov::element::f32;
-    auto infer_precision = config.get_inference_precision();
+    // The f4e2m1 hint is not a compute type: get_compute_precision() maps it to f16 (f32 below if f16 is unsupported)
+    auto infer_precision = config.get_compute_precision();
     if (infer_precision != ov::element::dynamic && !fp_precision_supported(infer_precision)) {
         infer_precision = fallback_precision;
     }
