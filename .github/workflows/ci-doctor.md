@@ -36,8 +36,15 @@ model-routing:
 network: defaults
 
 imports:
-  - shared/agentic-workflows/download-failure-logs.md
-  - shared/agentic-workflows/collect-pr-info.md
+  - uses: shared/agentic-workflows/download-failure-logs.md
+    with:
+      repository: ${{ github.repository }}
+      run_id: ${{ github.event.workflow_run.id || github.event.inputs.run_id }}
+      run_attempt: ${{ github.event.workflow_run.run_attempt || github.event.inputs.run_attempt }}
+  - uses: shared/agentic-workflows/collect-pr-info.md
+    with:
+      repository: ${{ github.repository }}
+      run_id: ${{ github.event.workflow_run.id || github.event.inputs.run_id }}
 
 safe-outputs:
   add-comment:

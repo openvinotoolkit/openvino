@@ -54,6 +54,16 @@ def overall_status_failed(repository: str, run_id: str, attempt: str) -> bool:
     return any(job["conclusion"] == "failure" for job in overall_jobs)
 
 
+def latest_run_attempt(repository: str, run_id: str) -> str:
+    """Resolve the current attempt for manual targets that did not specify one."""
+    result = subprocess.run(
+        ["gh", "api", f"repos/{repository}/actions/runs/{run_id}", "--jq", ".run_attempt"],
+        check=True, stdout=subprocess.PIPE, text=True,
+    )
+    attempt = result.stdout.strip()
+    return handle_numeric_id(attempt, "run_attempt")
+
+
 def main() -> None:
     repository, run_id, attempt = resolve_target(
         require_env("REPO"),
@@ -61,6 +71,8 @@ def main() -> None:
         os.environ.get("LINK", "").strip(),
         os.environ.get("RUN_ATTEMPT", "").strip(),
     )
+    if run_id and not attempt:
+        attempt = latest_run_attempt(repository, run_id)
     investigate = bool(run_id) and overall_status_failed(repository, run_id, attempt)
     summary = effort = ""
     if investigate:
@@ -77,6 +89,9 @@ def main() -> None:
     delimiter = f"EOF_{secrets.token_hex(16)}"
     with open(require_env("GITHUB_OUTPUT"), "a", encoding="utf-8") as handle:
         handle.write(f"should_investigate={str(investigate).lower()}\n")
+        handle.write(f"repository={repository}\n")
+        handle.write(f"run_id={run_id}\n")
+        handle.write(f"run_attempt={attempt}\n")
         handle.write(f"failure_summary<<{delimiter}\n{summary}\n{delimiter}\n")
         handle.write(f"needed_effort={effort}\n")
 

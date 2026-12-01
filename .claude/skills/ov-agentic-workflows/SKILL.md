@@ -152,7 +152,9 @@ them — see below):
   `on.needs: [check_overall_status]`; preserve the `should_investigate` output guard. The API identifies
   `Overall_Status` by its `ci/gha_overall_status*` display name, not the YAML job ID. Only `failure`
   qualifies, including manual dispatches. Shared imports cannot define `on.steps`/`on.permissions`;
-  use an imported custom job with `on.needs` declared in each root workflow.
+  use an imported custom job with `on.needs` declared in each root workflow. Carry its resolved
+  repository/run/attempt outputs to the downloader and prompt; use the attempt-specific jobs endpoint,
+  since a rerun can otherwise make the downloader inspect a different attempt than the gate.
 - **PR comment collapsibles** (`ci-doctor`) — keep the overview visible and use a separate
   collapsed-by-default `<details>` block per pipeline. HTML-escape dynamic `<summary>` text and leave
   blank lines around the Markdown body. This GitHub-only formatting must not leak into Teams reports.

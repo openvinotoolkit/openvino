@@ -68,8 +68,15 @@ network: defaults
 imports:
   - shared/agentic-workflows/check-overall-status.md
   # Pre-agent steps (log pre-download, PR resolution)
-  - shared/agentic-workflows/download-failure-logs.md
-  - shared/agentic-workflows/collect-pr-info.md
+  - uses: shared/agentic-workflows/download-failure-logs.md
+    with:
+      repository: ${{ needs.check_overall_status.outputs.repository }}
+      run_id: ${{ needs.check_overall_status.outputs.run_id }}
+      run_attempt: ${{ needs.check_overall_status.outputs.run_attempt }}
+  - uses: shared/agentic-workflows/collect-pr-info.md
+    with:
+      repository: ${{ needs.check_overall_status.outputs.repository }}
+      run_id: ${{ needs.check_overall_status.outputs.run_id }}
   # Safe-output jobs
   - shared/agentic-workflows/notify-teams.md
   - shared/agentic-workflows/notify-teams-recurring.md

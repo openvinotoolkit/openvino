@@ -16,11 +16,12 @@ from __future__ import annotations
 import glob
 import json
 import os
+import subprocess
 import sys
 from typing import TYPE_CHECKING, Any, TextIO
 
 from ci_logs import PROBLEM_JOB_CONCLUSIONS, fetch_job_log, find_hints
-from common import github_client
+from common import github_client, handle_numeric_id
 
 if TYPE_CHECKING:
     from github.Repository import Repository
@@ -60,15 +61,44 @@ def problem_jobs_for_run(workflow_run: "WorkflowRun") -> list["WorkflowJob"]:
     return [job for job in workflow_run.jobs() if job.conclusion in PROBLEM_JOB_CONCLUSIONS]
 
 
-def job_records(jobs: list["WorkflowJob"]) -> list[dict[str, Any]]:
+def job_records(jobs: list["WorkflowJob"] | list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Serialise jobs and their failed steps for the agent's JSON metadata."""
+    records = []
+    for job in jobs:
+        if isinstance(job, dict):
+            steps = job.get("steps") or []
+            records.append({
+                "id": job["id"],
+                "name": job["name"],
+                "failed_steps": [step["name"] for step in steps if step.get("conclusion") == "failure"],
+            })
+        else:
+            records.append({
+                "id": job.id,
+                "name": job.name,
+                "failed_steps": [step.name for step in (job.steps or []) if step.conclusion == "failure"],
+            })
+    return records
+
+
+def problem_jobs_for_attempt(repository: str, run_id: str, attempt: str) -> list[dict[str, Any]]:
+    """Fetch problem jobs only from the specified workflow-run attempt."""
+    handle_numeric_id(run_id, "run_id")
+    handle_numeric_id(attempt, "run_attempt")
+    endpoint = (
+        f"repos/{repository}/actions/runs/{run_id}/attempts/{attempt}/jobs"
+        "?filter=latest&per_page=100"
+    )
+    result = subprocess.run(
+        ["gh", "api", "--paginate", "--slurp", endpoint],
+        check=True, stdout=subprocess.PIPE, text=True,
+    )
+    pages = json.loads(result.stdout)
     return [
-        {
-            "id": job.id,
-            "name": job.name,
-            "failed_steps": [step.name for step in (job.steps or []) if step.conclusion == "failure"],
-        }
-        for job in jobs
+        job
+        for page in pages
+        for job in page["jobs"]
+        if job.get("conclusion") in PROBLEM_JOB_CONCLUSIONS
     ]
 
 
@@ -92,12 +122,11 @@ def write_summary_footer(handle: TextIO) -> None:
             handle.write(f"    {line}\n")
 
 
-def run_mode(repo: "Repository", run_id: str) -> None:
+def run_mode(repo: "Repository", run_id: str, attempt: str) -> None:
     """Pre-download logs for a single workflow run (CI Doctor — Merge Queue)."""
-    print(f"=== CI Doctor: Pre-downloading logs for run {run_id} ===")
+    print(f"=== CI Doctor: Pre-downloading logs for run {run_id}, attempt {attempt} ===")
 
-    workflow_run = repo.get_workflow_run(int(run_id))
-    jobs = problem_jobs_for_run(workflow_run)
+    jobs = problem_jobs_for_attempt(repo.full_name, run_id, attempt)
     failed_jobs = job_records(jobs)
     with open(os.path.join(LOG_DIR, "failed-jobs.json"), "w", encoding="utf-8") as handle:
         json.dump(failed_jobs, handle, indent=2)
@@ -118,8 +147,8 @@ def run_mode(repo: "Repository", run_id: str) -> None:
         print("No failed jobs found, skipping log download")
     else:
         print(json.dumps(failed_jobs, indent=2))
-        for job in jobs:
-            download_job_log(repo.full_name, job.id)
+        for job in failed_jobs:
+            download_job_log(repo.full_name, job["id"])
 
     with open(SUMMARY_FILE, "a", encoding="utf-8") as handle:
         write_summary_footer(handle)
@@ -198,13 +227,14 @@ def main() -> None:
 
     repo_name = os.environ.get("REPO", "")
     run_id = (os.environ.get("RUN_ID") or "").strip()
+    attempt = (os.environ.get("RUN_ATTEMPT") or "").strip()
     pr_number = (os.environ.get("PR_NUMBER") or "").strip()
     token = os.environ.get("GH_TOKEN", "")
 
     repo = github_client(token).get_repo(repo_name)
 
     if run_id:
-        run_mode(repo, run_id)
+        run_mode(repo, run_id, attempt)
     elif pr_number:
         pr_mode(repo, pr_number)
     else:

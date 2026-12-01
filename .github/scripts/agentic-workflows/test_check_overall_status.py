@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from check_overall_status import main, overall_status_failed, resolve_target
+from check_overall_status import latest_run_attempt, main, overall_status_failed, resolve_target
 
 
 class OverallStatusTest(unittest.TestCase):
@@ -64,6 +64,32 @@ class OverallStatusTest(unittest.TestCase):
         with self.assertRaises(SystemExit):
             resolve_target("owner/repo", "../jobs", "", "")
 
+    @patch("check_overall_status.subprocess.run")
+    def test_latest_run_attempt_for_manual_target(self, run):
+        run.return_value.stdout = "3\n"
+        self.assertEqual(latest_run_attempt("owner/repo", "123"), "3")
+        self.assertEqual(
+            run.call_args.args[0],
+            ["gh", "api", "repos/owner/repo/actions/runs/123", "--jq", ".run_attempt"],
+        )
+
+    @patch("check_overall_status.build_failure_summary", return_value=("Workflow: Linux", "low (score 0)"))
+    @patch("check_overall_status.overall_status_failed", return_value=True)
+    @patch("check_overall_status.latest_run_attempt", return_value="3")
+    def test_gate_resolves_attempt_for_manual_run(self, latest_attempt, failed, summary):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "output"
+            with patch.dict(os.environ, {
+                "REPO": "owner/repo", "RUN_ID": "123", "LINK": "", "RUN_ATTEMPT": "",
+                "GITHUB_OUTPUT": str(output),
+            }):
+                main()
+
+            latest_attempt.assert_called_once_with("owner/repo", "123")
+            failed.assert_called_once_with("owner/repo", "123", "3")
+            summary.assert_called_once_with("owner/repo", "123", "3")
+            self.assertIn("run_attempt=3\n", output.read_text(encoding="utf-8"))
+
     @patch("check_overall_status.build_failure_summary", return_value=("Workflow: Linux\nFailed jobs:", "low (score 0)"))
     @patch("check_overall_status.overall_status_failed")
     def test_gate_output_and_no_target(self, failed, summary):
@@ -79,9 +105,14 @@ class OverallStatusTest(unittest.TestCase):
                     main()
                     lines = output.read_text(encoding="utf-8").splitlines()
                     self.assertEqual(lines[0], f"should_investigate={str(result).lower()}")
-                    delimiter = lines[1].removeprefix("failure_summary<<")
+                    self.assertEqual(lines[1:4], [
+                        "repository=owner/repo",
+                        "run_id=123",
+                        "run_attempt=2",
+                    ])
+                    delimiter = lines[4].removeprefix("failure_summary<<")
                     self.assertEqual(lines[-2], delimiter)
-                    self.assertEqual("\n".join(lines[2:-2]), text)
+                    self.assertEqual("\n".join(lines[5:-2]), text)
                     self.assertEqual(lines[-1], f"needed_effort={effort}")
                 summary.assert_called_once_with("owner/repo", "123", "2")
 

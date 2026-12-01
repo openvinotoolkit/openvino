@@ -5,7 +5,8 @@ description: |
   When it did, also emit `failure_summary`: a bounded, sanitised failure
   snapshot rendered into the agent prompt (and so seen by model routing),
   plus `needed_effort`: a heuristic low/medium/high estimate computed only
-  from job, log and changed-file counts.
+  from job, log and changed-file counts. Emit the resolved repository, run ID
+  and attempt so downstream steps inspect the exact same run attempt.
 jobs:
   check_overall_status:
     name: Check required pipeline status
@@ -17,6 +18,9 @@ jobs:
       contents: read
     outputs:
       should_investigate: ${{ steps.overall_status.outputs.should_investigate }}
+      repository: ${{ steps.overall_status.outputs.repository }}
+      run_id: ${{ steps.overall_status.outputs.run_id }}
+      run_attempt: ${{ steps.overall_status.outputs.run_attempt }}
       failure_summary: ${{ steps.overall_status.outputs.failure_summary }}
       needed_effort: ${{ steps.overall_status.outputs.needed_effort }}
     steps:

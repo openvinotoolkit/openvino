@@ -72,7 +72,11 @@ network: defaults
 imports:
   - shared/agentic-workflows/check-overall-status.md
   # Pre-agent steps (log pre-download)
-  - shared/agentic-workflows/download-failure-logs.md
+  - uses: shared/agentic-workflows/download-failure-logs.md
+    with:
+      repository: ${{ needs.check_overall_status.outputs.repository }}
+      run_id: ${{ needs.check_overall_status.outputs.run_id }}
+      run_attempt: ${{ needs.check_overall_status.outputs.run_attempt }}
   # Safe-output jobs
   - shared/agentic-workflows/notify-teams.md
   # Shared CI Doctor prompt (inlined before this file's body, in this order).

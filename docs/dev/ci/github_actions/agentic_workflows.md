@@ -227,7 +227,10 @@ name, `ci/gha_overall_status` or a platform-suffixed variant, rather than the YA
 Failures in optional jobs alone do not start an investigation. A missing, successful, skipped,
 cancelled, or timed-out overall-status job also skips investigation; API errors fail the gate
 instead of allowing investigation. Automatic runs inspect the triggering `run_attempt`; manual
-links may select `/attempts/<N>`, otherwise the latest jobs are checked.
+links may select `/attempts/<N>`; if omitted, the gate resolves the latest attempt from run
+metadata. The gate passes its resolved repository, run ID and attempt to the downstream steps and
+prompt. The log downloader queries the attempt-specific jobs endpoint, so a concurrent rerun cannot
+replace the failure being investigated.
 
 When the gate passes, it also emits `failure_summary`, a plain-text snapshot of at most 4000
 characters. Its script is
@@ -429,8 +432,8 @@ inputs, permissions, or step wiring, edit the shared `.md` and recompile.
 
 | Shared file | Kind | Used by | Purpose |
 | --- | --- | --- | --- |
-| [`check-overall-status.md`](../../../../.github/workflows/shared/agentic-workflows/check-overall-status.md) | Pre-activation prerequisite job | MQ, Post-Commit | Require a failed `Overall_Status` job before activating either investigator. Importers declare `on.needs: [check_overall_status]` and gate their `if:` on its `should_investigate` output. Its `failure_summary` and `needed_effort` outputs are rendered into the shared investigation prompt. |
-| [`download-failure-logs.md`](../../../../.github/workflows/shared/agentic-workflows/download-failure-logs.md) | Pre-agent step | all | Pre-download failed logs and pre-locate error hints before the agent starts. |
+| [`check-overall-status.md`](../../../../.github/workflows/shared/agentic-workflows/check-overall-status.md) | Pre-activation prerequisite job | MQ, Post-Commit | Require a failed `Overall_Status` job before activating either investigator. Importers declare `on.needs: [check_overall_status]` and gate their `if:` on its `should_investigate` output. Its resolved repository/run/attempt, `failure_summary` and `needed_effort` outputs feed the downstream steps and shared investigation prompt. |
+| [`download-failure-logs.md`](../../../../.github/workflows/shared/agentic-workflows/download-failure-logs.md) | Pre-agent step | all | Pre-download failed logs and pre-locate error hints before the agent starts. For gated runs, request jobs from the exact attempt resolved by `check_overall_status`. |
 | [`collect-pr-info.md`](../../../../.github/workflows/shared/agentic-workflows/collect-pr-info.md) | Pre-agent step | CI Doctor, MQ | Resolve the pull request under investigation and pre-collect its metadata (`pr-info.json` / `pr-info.txt`). |
 | [`collect-ci-doctor-history.md`](../../../../.github/workflows/shared/agentic-workflows/collect-ci-doctor-history.md) | Pre-agent step | Weekly Remediation | Pre-download the recent CI Doctor investigations and patterns from both memory branches (read-only) into `/tmp/gh-aw/agent/ci-doctor-remediation/` with a ranked `summary.txt`. |
 | [`notify-teams.md`](../../../../.github/workflows/shared/agentic-workflows/notify-teams.md) | Safe-output job | MQ, Post-Commit | Send the investigation summary to Microsoft Teams; upload the statistics artifact. A `source` input selects the `[MQ]` / `[PC]` badge and the artifact name. |
@@ -562,6 +565,10 @@ step runs **before** the agent and produces a compact, pre-digested view under
   `... - Failed` probes, `*_ERROR = OFF` options, submodule names containing `exception`).
 * `summary.txt` — the entry point the agent reads first: the failed jobs/pipelines, file locations, and
   the first few hint matches.
+
+For MQ and Post-Commit run investigations, the listed jobs and logs are fetched for the exact
+repository/run/attempt resolved by the gate. Do not replace these with jobs from the latest attempt
+if a rerun starts while the doctor is waiting.
 
 The agent is instructed to read the summary and hint files first, then read ~50 lines of context around
 each hint, and only load a full log if the hints are insufficient.
