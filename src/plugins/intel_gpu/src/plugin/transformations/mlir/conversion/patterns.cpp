@@ -83,13 +83,13 @@ GroupedMatMulPattern::GroupedMatMulPattern()
     : MarkPattern(
           [] {
               using ov::op::internal::GroupedMatMulCompressed;
-              auto lhs = any_input(rank_equals(2) && type_matches_any({element::f16, element::bf16}));
+              auto lhs = any_input(rank_equals(2) && type_matches(element::f16));
               auto offsets = any_input(shape_matches("E"));
-              auto weights = any_input(shape_matches("E, N, K") && type_matches_any({element::f16, element::bf16}));
+              auto weights = any_input(shape_matches("E, N, K") && type_matches(element::f16));
 
               // decompression::decompress_weights builds static indexing maps, so the weights/scale/zp must be static.
               auto compressed_weights = any_input(has_static_shape() && shape_matches("E, N, K") && type_matches_any({element::u4, element::i4, element::u8}));
-              auto scale = any_input(has_static_shape() && shape_matches("E, N, G") && type_matches_any({element::f16, element::bf16}));
+              auto scale = any_input(has_static_shape() && shape_matches("E, N, G") && type_matches(element::f16));
               auto zero_point =
                   any_input(has_static_shape() && shape_matches("E, N, G") && type_matches_any({element::u4, element::i4, element::u8, element::i8}));
 

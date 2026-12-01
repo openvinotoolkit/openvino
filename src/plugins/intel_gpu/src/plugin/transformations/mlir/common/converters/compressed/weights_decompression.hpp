@@ -10,6 +10,7 @@
 #include "../../conversion_context.hpp"
 #include "../../convert_common.hpp"
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Arith/Utils/Utils.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/AffineExpr.h"
@@ -57,33 +58,6 @@ inline AffineMap get_scale_zp_indexing_map(MLIRContext* ctx, ArrayRef<int64_t> s
     const auto k_dim = rank - 1;
     exprs[k_dim] = g == 1 ? getAffineConstantExpr(0, ctx) : exprs[k_dim].floorDiv(k / g);
     return AffineMap::get(/*dimCount=*/rank, /*symbolCount=*/0, exprs, ctx);
-}
-
-// Extends an integer of up to 8 bits to i16 respecting its signedness
-inline Value extend_to_i16(OpBuilder& builder, Location loc, Value source_value, bool is_signed) {
-    const auto i16 = builder.getI16Type();
-    OPENVINO_ASSERT(source_value.getType().getIntOrFloatBitWidth() <= 8, "Only up to 8-bit integers are supported");
-    if (is_signed) {
-        return arith::ExtSIOp::create(builder, loc, i16, source_value);
-    }
-    return arith::ExtUIOp::create(builder, loc, i16, source_value);
-}
-
-// Casts a float to the float `target_type` (no-op if the types already match).
-inline Value cast_float(OpBuilder& builder, Location loc, Value source_value, Type target_type) {
-    const auto source_type = source_value.getType();
-    if (source_type == target_type) {
-        return source_value;
-    }
-    if (source_type.getIntOrFloatBitWidth() < target_type.getIntOrFloatBitWidth()) {
-        return arith::ExtFOp::create(builder, loc, target_type, source_value, /*fastmath=*/arith::FastMathFlagsAttr{});
-    }
-    if (source_type.getIntOrFloatBitWidth() == target_type.getIntOrFloatBitWidth()) {
-        // corner case: f16 <-> bf16: go through f32, since arith.extf/truncf require a strictly wider/narrower result.
-        Value widened = arith::ExtFOp::create(builder, loc, builder.getF32Type(), source_value, /*fastmath=*/arith::FastMathFlagsAttr{});
-        return arith::TruncFOp::create(builder, loc, target_type, widened);
-    }
-    return arith::TruncFOp::create(builder, loc, target_type, source_value);
 }
 
 // Dequantizes the weights into a tensor of the same shape and `ov_out_type` by a single elementwise
@@ -141,15 +115,24 @@ inline Value decompress_weights(ConversionContext& context, Location op_loc, con
             const Value scale = args[1];
             const Value zero_point = has_zp ? args[2] : Value{};
 
-            Value weight_i16 = extend_to_i16(builder, loc, compressed_weight, cw.weights_signed);
+            // i16 holds any difference of two integers of up to 8 bits exactly.
+            const auto i16 = builder.getI16Type();
+            OPENVINO_ASSERT(compressed_weight.getType().getIntOrFloatBitWidth() <= 8, "Only up to 8-bit integer weights are supported");
+            Value weight_i16 = convertScalarToDtype(builder, loc, compressed_weight, i16, /*isUnsignedCast=*/!cw.weights_signed);
             if (has_zp && !float_zp) {
-                weight_i16 = arith::SubIOp::create(builder, loc, weight_i16, extend_to_i16(builder, loc, zero_point, cw.zp_signed));
+                OPENVINO_ASSERT(zero_point.getType().getIntOrFloatBitWidth() <= 8, "Only up to 8-bit integer zero points are supported");
+                weight_i16 =
+                    arith::SubIOp::create(builder, loc, weight_i16, convertScalarToDtype(builder, loc, zero_point, i16, /*isUnsignedCast=*/!cw.zp_signed));
             }
-            Value dequantized_weight = arith::SIToFPOp::create(builder, loc, out_elem_type, weight_i16);
+            Value dequantized_weight = convertScalarToDtype(builder, loc, weight_i16, out_elem_type, /*isUnsignedCast=*/false);
             if (float_zp) {
-                dequantized_weight = arith::SubFOp::create(builder, loc, dequantized_weight, cast_float(builder, loc, zero_point, out_elem_type));
+                dequantized_weight = arith::SubFOp::create(builder,
+                                                           loc,
+                                                           dequantized_weight,
+                                                           convertScalarToDtype(builder, loc, zero_point, out_elem_type, /*isUnsignedCast=*/false));
             }
-            dequantized_weight = arith::MulFOp::create(builder, loc, dequantized_weight, cast_float(builder, loc, scale, out_elem_type));
+            dequantized_weight =
+                arith::MulFOp::create(builder, loc, dequantized_weight, convertScalarToDtype(builder, loc, scale, out_elem_type, /*isUnsignedCast=*/false));
             linalg::YieldOp::create(builder, loc, dequantized_weight);
         });
     return generic.getResult(0);
