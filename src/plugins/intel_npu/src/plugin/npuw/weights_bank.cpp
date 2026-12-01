@@ -259,6 +259,7 @@ void Bank::evaluate_and_allocate_on_device(Bank::DeviceBank& device_bank,
         std::cerr << "[NPUW_WC_WEIGHTS] bank '" << m_bank_name << "' on " << device << ": WC " << n_wc << " tensors "
                   << (bytes_wc >> 20) << " MiB, cached (host-read) " << n_cached << " tensors " << (bytes_cached >> 20)
                   << " MiB" << std::endl;
+    }
 
     // Evaluate and copy into the device memory
     ov::parallel_for(uids_to_allocated.size(), [&](std::size_t idx) {
