@@ -178,6 +178,14 @@ TEST(type_prop, mla_v_offset_overflow) {
         HasSubstr("must fit in int64"));
 }
 
+TEST(type_prop, mla_present_length_bound_does_not_overflow) {
+    const auto huge = std::numeric_limits<int64_t>::max() - 2;
+    auto args = make_args({1, 4, N * D}, {1, 4, D}, past_param({1, 1, huge, D}), total_param());
+    std::shared_ptr<MultiHeadLatentAttention> mla;
+    OV_ASSERT_NO_THROW(mla = make_mla(args));
+    EXPECT_EQ(mla->get_output_partial_shape(1)[2].get_min_length(), huge);
+}
+
 TEST(type_prop, mla_num_heads_product_overflow) {
     OV_EXPECT_THROW(std::ignore = make_mla(make_args({1, 2, Dimension::dynamic()}, {1, 2, 8}, no_past(), total_param()),
                                            MultiHeadLatentAttention::Config{int64_t{1} << 62, 4, 0, 0.125f}),

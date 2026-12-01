@@ -159,15 +159,15 @@ void MultiHeadLatentAttention::validate_and_infer_types() {
         present_len = seq_len;
     } else if (total_const && past_len.is_static()) {
         const auto total = total_const->cast_vector<int64_t>().at(0);
-        NODE_VALIDATION_CHECK(this,
-                              total <= past_len.get_length() || seq_len.is_dynamic() ||
-                                  total - seq_len.get_length() == past_len.get_length(),
-                              "total_sequence_length (",
-                              total,
-                              ") must equal past_sequence_length + sequence_length when it exceeds the cache");
+        NODE_VALIDATION_CHECK(
+            this,
+            total <= past_len.get_length() || seq_len.is_dynamic() || Dimension(total).compatible(past_len + seq_len),
+            "total_sequence_length (",
+            total,
+            ") must equal past_sequence_length + sequence_length when it exceeds the cache");
         present_len = std::max(total, past_len.get_length());
     } else if (past_len.is_static() && seq_len.is_static()) {
-        present_len = Dimension(past_len.get_length(), past_len.get_length() + seq_len.get_length());
+        present_len = Dimension(past_len.get_length(), (past_len + seq_len).get_max_length());
     } else {
         present_len = Dimension::dynamic();
     }
