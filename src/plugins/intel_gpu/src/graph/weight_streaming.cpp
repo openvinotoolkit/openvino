@@ -134,7 +134,7 @@ void pack(program& p) {
 
     struct entry {
         data_node* node;
-        memory::ptr memory;
+        memory::ptr mem;
     };
     std::map<std::string, std::vector<entry>> by_module;
     std::vector<std::string> module_order;
@@ -180,7 +180,7 @@ void pack(program& p) {
             size_t bytes = 0;
             for (const auto& e : by_module[key]) {
                 bytes = (bytes + slot_alignment - 1) / slot_alignment * slot_alignment;
-                bytes += e.memory->size();
+                bytes += e.mem->size();
             }
             module_bytes[key] = bytes;
             total += bytes;
@@ -237,14 +237,14 @@ void pack(program& p) {
             continue;
         }
         for (auto& e : by_module[key]) {
-            if (e.memory->get_allocation_type() != allocation_type::usm_host) {
+            if (e.mem->get_allocation_type() != allocation_type::usm_host) {
                 continue;
             }
-            auto device = engine.allocate_memory(e.memory->get_layout(), allocation_type::usm_device, false);
-            device->copy_from(p.get_stream(), *e.memory, 0, 0, e.memory->size(), false);
+            auto device = engine.allocate_memory(e.mem->get_layout(), allocation_type::usm_device, false);
+            device->copy_from(p.get_stream(), *e.mem, 0, 0, e.mem->size(), false);
             e.node->attach_memory(device, false);
             const_cast<memory::ptr&>(e.node->get_primitive()->mem).reset();
-            e.memory = device;
+            e.mem = device;
             moved = true;
         }
     }
@@ -275,13 +275,13 @@ void pack(program& p) {
         for (auto& e : modules[u]) {
             unit.bytes = (unit.bytes + slot_alignment - 1) / slot_alignment * slot_alignment;
             offsets[u].push_back(unit.bytes);
-            unit.bytes += e.memory->size();
+            unit.bytes += e.mem->size();
 
             // Constants that are not in host memory yet get a host copy, so that the slot holds the only device copy.
-            auto source = e.memory;
+            auto source = e.mem;
             if (source->get_allocation_type() != allocation_type::usm_host) {
                 source = engine.allocate_memory(source->get_layout(), allocation_type::usm_host, false);
-                source->copy_from(p.get_stream(), *e.memory, 0, 0, e.memory->size(), true);
+                source->copy_from(p.get_stream(), *e.mem, 0, 0, e.mem->size(), true);
             }
             unit.segments.push_back({source, offsets[u].back()});
             streaming->host_sources[e.node->id()] = source;
@@ -307,7 +307,7 @@ void pack(program& p) {
     for (size_t u = 0; u < modules.size(); ++u) {
         for (size_t i = 0; i < modules[u].size(); ++i) {
             auto& e = modules[u][i];
-            auto view = engine.create_subbuffer(*streaming->slots[u % slot_count], e.memory->get_layout(), offsets[u][i]);
+            auto view = engine.create_subbuffer(*streaming->slots[u % slot_count], e.mem->get_layout(), offsets[u][i]);
             streaming->views.push_back(view);
             e.node->attach_memory(memory::ptr(streaming, view.get()), false);
             const_cast<memory::ptr&>(e.node->get_primitive()->mem).reset();
