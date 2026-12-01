@@ -348,7 +348,7 @@ public:
             .WillByDefault([](const std::vector<DeviceInformation>& metaDevices, const std::string&) {
                 return std::list<DeviceInformation>(metaDevices.begin(), metaDevices.end());
             });
-        ON_CALL(*plugin, select_device(_, _, _, _, _)).WillByDefault(Return(metaDevices[1]));
+        ON_CALL(*plugin, select_device(_, _, _, _, _, _)).WillByDefault(Return(metaDevices[1]));
         ON_CALL(*mockIExeNet, get_runtime_model()).WillByDefault(Return(model));
     }
 };

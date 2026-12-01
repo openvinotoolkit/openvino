@@ -302,6 +302,76 @@ See the following code for using AUTO and specifying devices:
 Note that OpenVINO Runtime lets you use "GPU" as an alias for "GPU.0" in function calls.
 More details on enumerating devices can be found in :doc:`Inference Devices and Modes <../inference-devices-and-modes>`.
 
+Background Inference on an Idle Platform
+----------------------------------------
+
+Regular AUTO selection picks the best device when the model is compiled and keeps using it. For
+background-type workloads, which are not latency-critical and should yield to foreground usage, you can
+enable the *background* device selection mode. Instead of running right away, every inference of the
+compiled model waits for an "idle window" of the platform and only then is dispatched, to a device that
+is currently idle.
+
+An idle window requires both of the following conditions:
+
+- the platform is not in the low power mode (the EPO power gear reported by the dynamic telemetry
+  framework is not set to a low-power level);
+- at least one candidate device reports an utilization below its threshold, defined with
+  ``ov::intel_auto::devices_utilization_threshold``. Devices without a threshold entry are never gated.
+
+If the platform load rises above the thresholds right after a window opened, the inference does
+not run on a busy device either: the device selection re-checks the telemetry and sends the
+request back to waiting for the next idle window, within the same timeout.
+
+.. tab-set::
+
+   .. tab-item:: Python
+      :sync: py
+
+      .. code-block:: python
+
+       import openvino as ov
+       from openvino.runtime import properties
+
+       core = ov.Core()
+       compiled_model = core.compile_model(model, "AUTO", {
+           "DEVICE_SELECTION_MODE": "BACKGROUND",
+           "DEVICES_UTILIZATION_THRESHOLD": {"GPU.0": 80, "CPU": 80},
+           "BACKGROUND_INFERENCE_TIMEOUT": 60000,  # milliseconds, 0 (default) waits forever
+       })
+
+   .. tab-item:: C++
+      :sync: cpp
+
+      .. code-block:: cpp
+
+       #include "openvino/runtime/auto/properties.hpp"
+
+       ov::Core core;
+       std::map<std::string, unsigned> thresholds{{"GPU.0", 80}, {"CPU", 80}};
+       ov::CompiledModel compiled_model = core.compile_model(model, "AUTO", ov::intel_auto::device_selection_mode(
+                                                                 ov::intel_auto::DeviceSelectionMode::BACKGROUND),
+                                                             ov::intel_auto::devices_utilization_threshold(thresholds),
+                                                             ov::intel_auto::background_inference_timeout(60000));
+
+The wait happens *inside* ``infer()`` / ``start_async()`` dispatch, before the inference is submitted to
+any device. ``ov::intel_auto::background_inference_timeout`` (milliseconds, ``0`` by default, meaning
+"wait as long as needed") bounds this pre-dispatch wait only: when it expires, the request completes with
+a timeout exception and **nothing is cancelled or restarted**, because inferences already running on a
+GPU or an NPU can neither be paused nor moved to another device.
+
+.. note::
+
+   - Background mode builds on the per-inference device selection, so it applies to models eligible for
+     it (an in-memory model, no throughput-oriented hints, no stateful behaviour). When the conditions of
+     the regular selection are not met, the mode is ignored with a warning and the model runs as usual.
+   - The utilization and power states come from the platform telemetry backend, available on Windows
+     platforms with the Intel telemetry service. Without it, background mode has nothing to wait for and
+     is disabled automatically.
+   - ``ov::intel_auto::low_power_device`` (compile-time device pinning for power saving) cannot be
+     combined with background mode.
+   - While a background inference waits, it holds one stream slot of the compiled model, so the effective
+     request concurrency of waiting requests is limited accordingly.
+
 Checking Available Devices
 --------------------------
 

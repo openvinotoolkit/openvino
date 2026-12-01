@@ -4,6 +4,7 @@
 
 set(OV_AUTO_UNIT_TESTS_SRC
     ${CMAKE_CURRENT_LIST_DIR}/auto_unit_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/background_inference_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/cache_compile_for_all_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/compile_model_metric_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/compile_model_property_test.cpp
@@ -38,6 +39,7 @@ set(OV_AUTO_UNIT_TESTS_SRC
     ${OpenVINO_SOURCE_DIR}/src/plugins/auto/src/auto_compiled_model.cpp
     ${OpenVINO_SOURCE_DIR}/src/plugins/auto/src/auto_compiled_model.hpp
     ${OpenVINO_SOURCE_DIR}/src/plugins/auto/src/auto_schedule.cpp
+    ${OpenVINO_SOURCE_DIR}/src/plugins/auto/src/background_gate.cpp
     ${OpenVINO_SOURCE_DIR}/src/plugins/auto/src/auto_schedule.hpp
     ${OpenVINO_SOURCE_DIR}/src/plugins/auto/src/cache_manager.cpp
     ${OpenVINO_SOURCE_DIR}/src/plugins/auto/src/cache_manager.hpp

@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -27,6 +29,7 @@ namespace device_monitor {
 
 #ifdef OV_AUTO_ENABLE_IPF
 void gear_changed_callback(const char* path, const char* event, void* context);
+void ai_selector_event_callback(const char* path, const char* event, void* context);
 #endif
 
 class TelemetryClient {
@@ -46,9 +49,22 @@ public:
     // Lazy-initializes DTT version/gear queries and event registration on first call.
     std::optional<bool> is_low_power_mode();
 
+    using ChangeCallback = std::function<void()>;
+    using ObserverId = uint64_t;
+
+    // Subscribes to platform change notifications: EPO gear changes and, when the platform offers it, data
+    // events of the AI selector node (the source of the utilization snapshot). Callbacks run on the IPF event
+    // thread and must return quickly. @return an id for remove_change_observer(), or 0 when there is no
+    // telemetry backend to notify about (never unsubscribed in that case).
+    ObserverId add_change_observer(ChangeCallback callback);
+
+    // Removes a subscription; after it returns no callback of that id runs anymore.
+    void remove_change_observer(ObserverId id);
+
 private:
 #ifdef OV_AUTO_ENABLE_IPF
     friend void gear_changed_callback(const char* path, const char* event, void* context);
+    friend void ai_selector_event_callback(const char* path, const char* event, void* context);
 #endif
     class Impl;
     std::unique_ptr<Impl> m_impl;

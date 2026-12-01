@@ -242,7 +242,8 @@ public:
                                                 const std::string&,
                                                 unsigned int,
                                                 const ov::auto_plugin::DeviceSelectionPolicy&,
-                                                const std::optional<DeviceInformation>&) {
+                                                const std::optional<DeviceInformation>&,
+                                                bool*) {
                 const auto& expected = device_names[m_select_device_count++ % device_names.size()];
                 for (const auto& device : meta_devices) {
                     if (device.device_name == expected) {
@@ -570,7 +571,8 @@ TEST_F(AutoDynamicDeviceSelectionTest, concurrent_requests_are_queued_and_dispat
                            const std::string&,
                            unsigned int,
                            const ov::auto_plugin::DeviceSelectionPolicy&,
-                           const std::optional<DeviceInformation>&) {
+                           const std::optional<DeviceInformation>&,
+                           bool*) {
             // call #0 happens during compile_model(); block only the first per inference
             // reselection (call #1) so the second start_async() below is guaranteed to observe
             // the execution gate as busy and go through the queueing path.

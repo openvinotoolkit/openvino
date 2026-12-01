@@ -11,6 +11,7 @@
 
 #include "schedule.hpp"
 #include "async_infer_request.hpp"
+#include "background_gate.hpp"
 #include "cache_manager.hpp"
 #include "schedule_policies.hpp"
 
@@ -50,7 +51,9 @@ private:
                                  ov::threading::Task pipeline_task,
                                  const DeviceName& preferred_device);
     void end_dynamic_dispatch();
-    DeviceInformation select_dynamic_device();
+    // @param all_above_threshold receives whether the selection found every candidate above its utilization
+    // threshold and had to fall back to the least loaded device (never happens outside the default mode)
+    DeviceInformation select_dynamic_device(bool* all_above_threshold = nullptr);
     /**
      * @brief Compile the model on the given device unless it is already cached, and create its workers.
      * @note device is updated in place when the compilation falls back to another candidate device.
@@ -97,6 +100,9 @@ private:
     std::condition_variable                                              m_dispatch_done;
     DeviceName                                                           m_gate_current_device;
     std::deque<std::pair<ov::threading::Task, DeviceName>>               m_gate_pending_tasks;
+    // set only in the background selection mode: a dispatch waits on it for an idle platform window.
+    // Lock order: m_gate_mutex may be held while touching the gate, never the other way around
+    std::unique_ptr<BackgroundGate>                                      m_background_gate;
     std::atomic<size_t>                                                  m_dynamic_infer_count = {0};
     std::atomic<size_t>                                                  m_dynamic_switch_count = {0};
 };

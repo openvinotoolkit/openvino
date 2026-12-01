@@ -9,6 +9,7 @@
 #    include <algorithm>
 #    include <atomic>
 #    include <cmath>
+#    include <map>
 #    include <memory>
 #    include <mutex>
 #    include <optional>
@@ -35,6 +36,7 @@ constexpr const char* k_dtt_version_path = "Platform.Features.DTT.Software.Versi
 constexpr const char* k_dtt_epo_status_path = "Platform.Features.DTT.Policy.EPO.Status";
 constexpr const char* k_dtt_current_gear_path = "Platform.Features.DTT.Policy.EPO.CurrentGear";
 constexpr const char* k_dtt_gear_changed_path = "Platform.Features.DTT.Policy.EPO.OnEpoGearChanged";
+constexpr const char* k_ai_selector_path = "Platform.Features.AISelector";
 
 void gear_changed_callback(const char* path, const char* event, void* context);
 
@@ -126,19 +128,52 @@ public:
         return gear;
     }
 
+    // Outlives this client on its own: the IPF event contexts hold shared copies, so a failed
+    // IpfUnregisterEvent() can leak a context without ever letting a late callback touch this Impl.
+    struct ObserverHub {
+        std::mutex mutex;
+        std::map<uint64_t, TelemetryClient::ChangeCallback> observers;
+        uint64_t next_id = 1;
+    };
+
+    struct GearEventSink {
+        std::shared_ptr<std::atomic<int>> gear;
+        std::shared_ptr<ObserverHub> hub;
+    };
+
+    // The @hub mutex must be held by the caller: remove_change_observer() takes the same mutex, so a
+    // subscriber which removes itself is guaranteed that no callback of its id runs after the removal.
+    // Callbacks must return quickly and must not add or remove observers.
+    static void notify_observers_under_lock(const std::shared_ptr<ObserverHub>& hub) {
+        if (!hub) {
+            return;
+        }
+        for (auto& [id, callback] : hub->observers) {
+            try {
+                callback();
+            } catch (const std::exception& e) {
+                LOG_WARNING_TAG("TelemetryClient: change observer threw: %s", e.what());
+            } catch (...) {
+                LOG_WARNING_TAG("TelemetryClient: change observer threw an unknown exception");
+            }
+        }
+    }
+
     static void handle_gear_changed_event(void* context, const std::string& gear_str) {
-        auto* sp = static_cast<std::shared_ptr<std::atomic<int>>*>(context);
-        if (sp == nullptr || !*sp) {
+        auto* sink = static_cast<GearEventSink*>(context);
+        if (sink == nullptr || !sink->gear) {
             return;
         }
         const auto gear = parse_gear(gear_str);
         if (!gear.has_value()) {
             return;
         }
-        const int previous_gear = (*sp)->exchange(*gear);
+        const int previous_gear = sink->gear->exchange(*gear);
         // Suppress repeated same-gear notifications so a spurious event storm can't flood the log.
         if (*gear != previous_gear) {
             LOG_INFO_TAG("TelemetryClient: EPO gear changed to %d", *gear);
+            std::lock_guard<std::mutex> lock(sink->hub->mutex);
+            notify_observers_under_lock(sink->hub);
         }
     }
 
@@ -167,6 +202,20 @@ public:
                                     ipf_ef_error_str(unreg_status),
                                     IpfGetLastErrorMessage());
                     (void)m_callback_context.release();
+                }
+            }
+            if (m_ai_selector_event_registered) {
+                const ipf_err_t unreg_status =
+                    IpfUnregisterEvent(m_handle, k_ai_selector_path, ai_selector_event_callback);
+                if (unreg_status == IpfError::IPF_ERR_OK) {
+                    m_ai_selector_callback_context.reset();
+                } else {
+                    // Unregister failed: the leaked context only owns hub data, late callbacks stay memory-safe.
+                    LOG_WARNING_TAG("TelemetryClient: IpfUnregisterEvent(%s) failed: %s: %s, leaking callback context",
+                                    k_ai_selector_path,
+                                    ipf_ef_error_str(unreg_status),
+                                    IpfGetLastErrorMessage());
+                    (void)m_ai_selector_callback_context.release();
                 }
             }
             IpfDestroy(m_handle);
@@ -231,6 +280,42 @@ public:
         }
     }
 
+    TelemetryClient::ObserverId add_change_observer(TelemetryClient::ChangeCallback callback) {
+        if (m_handle == nullptr) {
+            return 0;
+        }
+        std::lock_guard<std::mutex> lock(m_observer_hub->mutex);
+        const auto id = m_observer_hub->next_id++;
+        m_observer_hub->observers.emplace(id, std::move(callback));
+        if (!m_ai_selector_event_registered) {
+            // Best effort: platforms whose AI selector provider fires data events shorten the detection of an
+            // opening idle window; subscribers still poll, so providers which never notify miss nothing.
+            auto hub_ref = new std::shared_ptr<ObserverHub>(m_observer_hub);
+            const ipf_err_t reg_status =
+                IpfRegisterEvent(m_handle, k_ai_selector_path, ai_selector_event_callback, hub_ref);
+            if (reg_status == IpfError::IPF_ERR_OK) {
+                m_ai_selector_event_registered = true;
+                m_ai_selector_callback_context.reset(hub_ref);
+                LOG_INFO_TAG("TelemetryClient: registered for %s data events", k_ai_selector_path);
+            } else {
+                delete hub_ref;
+                LOG_WARNING_TAG("TelemetryClient: failed to register for %s: %s: %s",
+                                k_ai_selector_path,
+                                ipf_ef_error_str(reg_status),
+                                IpfGetLastErrorMessage());
+            }
+        }
+        return id;
+    }
+
+    void remove_change_observer(TelemetryClient::ObserverId id) {
+        if (id == 0) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(m_observer_hub->mutex);
+        m_observer_hub->observers.erase(id);
+    }
+
 private:
     // DTT is probed once per client
     void ensure_gear_tracking_registered() {
@@ -259,7 +344,7 @@ private:
             log_current_gear();
         }
         // Context is kept alive here; raw pointer passed to IPF and freed only after confirmed unregister.
-        m_callback_context = std::make_unique<std::shared_ptr<std::atomic<int>>>(m_shared_gear);
+        m_callback_context = std::make_unique<GearEventSink>(GearEventSink{m_shared_gear, m_observer_hub});
         const ipf_err_t reg_status =
             IpfRegisterEvent(m_handle, k_dtt_gear_changed_path, gear_changed_callback, m_callback_context.get());
         if (reg_status != IpfError::IPF_ERR_OK) {
@@ -392,8 +477,13 @@ private:
     bool m_gear_event_registered = false;
     std::mutex m_low_power_init_mutex;
     std::shared_ptr<std::atomic<int>> m_shared_gear;
-    // Owns the heap-allocated shared_ptr passed to IpfRegisterEvent; freed only after confirmed unregister.
-    std::unique_ptr<std::shared_ptr<std::atomic<int>>> m_callback_context;
+    // Owns the heap-allocated sink passed to IpfRegisterEvent; freed only after confirmed unregister.
+    std::unique_ptr<GearEventSink> m_callback_context;
+    // Shared between every event context and this client so late callbacks never touch a freed Impl
+    const std::shared_ptr<ObserverHub> m_observer_hub = std::make_shared<ObserverHub>();
+    bool m_ai_selector_event_registered = false;
+    // Owns the heap-allocated hub reference passed to IpfRegisterEvent; freed after confirmed unregister
+    std::unique_ptr<std::shared_ptr<ObserverHub>> m_ai_selector_callback_context;
 };
 
 void gear_changed_callback(const char* path, const char* event, void* context) {
@@ -420,6 +510,18 @@ void gear_changed_callback(const char* path, const char* event, void* context) {
     }
 }
 
+void ai_selector_event_callback(const char* path, const char* event, void* context) {
+    // The payload is the updated node data; subscribers re-read the telemetry they care about.
+    (void)event;
+    LOG_DEBUG_TAG("TelemetryClient: received AI selector data event from %s", path != nullptr ? path : "<null>");
+    auto* hub_ref = static_cast<std::shared_ptr<TelemetryClient::Impl::ObserverHub>*>(context);
+    if (hub_ref == nullptr || !*hub_ref) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock((*hub_ref)->mutex);
+    TelemetryClient::Impl::notify_observers_under_lock(*hub_ref);
+}
+
 TelemetryClient::TelemetryClient() : m_impl(std::make_unique<Impl>()) {}
 
 TelemetryClient::~TelemetryClient() = default;
@@ -435,6 +537,14 @@ std::unordered_map<std::string, float> TelemetryClient::utilizations(
 
 std::optional<bool> TelemetryClient::is_low_power_mode() {
     return m_impl->is_low_power_mode();
+}
+
+TelemetryClient::ObserverId TelemetryClient::add_change_observer(ChangeCallback callback) {
+    return m_impl->add_change_observer(std::move(callback));
+}
+
+void TelemetryClient::remove_change_observer(ObserverId id) {
+    m_impl->remove_change_observer(id);
 }
 
 std::unordered_map<std::string, float> utilization_from_snapshot(
@@ -505,6 +615,12 @@ std::unordered_map<std::string, float> TelemetryClient::utilizations(const std::
 std::optional<bool> TelemetryClient::is_low_power_mode() {
     return std::nullopt;
 }
+
+TelemetryClient::ObserverId TelemetryClient::add_change_observer(ChangeCallback) {
+    return 0;
+}
+
+void TelemetryClient::remove_change_observer(ObserverId) {}
 
 std::unordered_map<std::string, float> utilization_from_snapshot(
     const std::string&,

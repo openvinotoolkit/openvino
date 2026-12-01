@@ -127,6 +127,14 @@ void AutoSchedule::init() {
         m_dynamic_executor = m_plugin->get_executor_manager()->get_idle_cpu_streams_executor(
             ov::threading::IStreamsExecutor::Config{"AutoDynamicSchedule", 1, 0});
         LOG_INFO_TAG("[dynamic] device is re-selected for every inference, inference is serialized per compiled model");
+        if (m_context->m_background_inference) {
+            BackgroundGate::Config gate_config;
+            gate_config.thresholds = m_context->m_selection_policy.utilization_thresholds;
+            gate_config.timeout_ms = m_context->m_background_inference_timeout_ms;
+            m_background_gate = std::make_unique<BackgroundGate>(*m_plugin, std::move(gate_config));
+            LOG_INFO_TAG("[background] inferences wait for an idle platform window, timeout:%u ms (0: wait until it opens)",
+                         m_context->m_background_inference_timeout_ms);
+        }
     }
     // initialize cpuHelpReleasetime
     m_cpuhelp_release_time = std::chrono::steady_clock::now();
@@ -626,6 +634,23 @@ void AutoSchedule::end_dynamic_dispatch() {
 
 void AutoSchedule::dispatch_dynamic_task(ov::threading::Task& pipeline_task, const DeviceName& preferred_device) {
     try {
+        // the total background wait budget of this inference, shared by the first wait and the retries below
+        std::optional<std::chrono::steady_clock::time_point> background_deadline;
+        std::vector<DeviceInformation> background_candidates;
+        if (m_background_gate) {
+            // background inference: wait until the platform offers an idle window before the device is chosen,
+            // so that the wait does not hold up the caller thread and the inference can still be failed with a
+            // timeout through the pipeline if no window opens; a timeout here never cancels a started inference
+            {
+                std::lock_guard<std::mutex> lock(m_context->m_fallback_mutex);
+                background_candidates = available_candidates();
+            }
+            background_deadline = m_context->m_background_inference_timeout_ms == 0
+                                      ? std::chrono::steady_clock::time_point::max()
+                                      : std::chrono::steady_clock::now() +
+                                            std::chrono::milliseconds(m_context->m_background_inference_timeout_ms);
+            m_background_gate->wait_for_idle(background_candidates, preferred_device, *background_deadline);
+        }
         DeviceInformation device;
         if (!preferred_device.empty()) {
             std::lock_guard<std::mutex> lock(m_context->m_fallback_mutex);
@@ -643,6 +668,21 @@ void AutoSchedule::dispatch_dynamic_task(ov::threading::Task& pipeline_task, con
             }
             LOG_DEBUG_TAG("[dynamic] request is pinned to device:%s by a remote tensor, skip device re-selection",
                           device.device_name.c_str());
+        } else if (m_background_gate) {
+            // a background inference must not run on a device above its utilization threshold: the selection
+            // filters the candidates with its own fresh telemetry sample, so a window which closed between the
+            // idle sample of the gate and the selection sends the request back to the gate, to wait within the
+            // same timeout for the next window instead of falling back to a device over the threshold
+            while (true) {
+                bool all_above_threshold = false;
+                device = select_dynamic_device(&all_above_threshold);
+                if (!all_above_threshold) {
+                    break;
+                }
+                LOG_INFO_TAG("[background] the platform exceeded the utilization thresholds before the device"
+                             " was selected, waiting for the next idle window");
+                m_background_gate->wait_for_idle(background_candidates, preferred_device, *background_deadline);
+            }
         } else {
             device = select_dynamic_device();
         }
@@ -722,7 +762,7 @@ void AutoSchedule::dispatch_dynamic_task(ov::threading::Task& pipeline_task, con
     }
 }
 
-DeviceInformation AutoSchedule::select_dynamic_device() {
+DeviceInformation AutoSchedule::select_dynamic_device(bool* all_above_threshold) {
     const auto start_time = std::chrono::steady_clock::now();
     DeviceInformation device;
     {
@@ -742,7 +782,8 @@ DeviceInformation AutoSchedule::select_dynamic_device() {
                                         m_context->m_model_precision,
                                         m_context->m_model_priority,
                                         m_context->m_selection_policy,
-                                        low_power_device);
+                                        low_power_device,
+                                        all_above_threshold);
     }
     // select_device() reserves nothing in the dynamic selection
     LOG_DEBUG_TAG("[dynamic] selected device:%s in %lf ms",
@@ -968,12 +1009,19 @@ AutoSchedule::~AutoSchedule() {
         std::unique_lock<std::mutex> lock(m_gate_mutex);
         m_dynamic_shutdown = true;
         dynamic_executor = std::move(m_dynamic_executor);
+        if (m_background_gate) {
+            // wakes a dispatch parked in the gate so that it fails its request, reports completion and the drain
+            // below can finish; setting the flag only wakes, the polling thread is joined with the gate itself
+            m_background_gate->abort();
+        }
         // in-flight dispatch tasks hold a raw this and may still finish a failed request, and the device completion
         // callback of a running inference still uses this after it has notified the user request, so drain both
         m_dispatch_done.wait(lock, [this] {
             return m_active_dispatch == 0 && !m_gate_busy;
         });
     }
+    // the gate outlives nothing but this schedule: stop and join its polling thread outside any lock
+    m_background_gate.reset();
     if (dynamic_executor) {
         LOG_INFO_TAG("[dynamic] total inference:%lu, device switch:%lu",
                      static_cast<unsigned long>(m_dynamic_infer_count.load()),

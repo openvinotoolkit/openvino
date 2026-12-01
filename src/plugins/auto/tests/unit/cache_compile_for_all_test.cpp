@@ -99,7 +99,7 @@ protected:
             priorities += (priorities.empty() ? "" : ",") + device;
         }
         ON_CALL(*plugin, parse_meta_devices(_, _)).WillByDefault(Return(metaDevices));
-        ON_CALL(*plugin, select_device(_, _, _, _, _)).WillByDefault(Return(metaDevices.back()));
+        ON_CALL(*plugin, select_device(_, _, _, _, _, _)).WillByDefault(Return(metaDevices.back()));
         config.insert(ov::device::priorities(priorities));
     }
 
@@ -609,7 +609,7 @@ TEST_F(AutoCachePrecompileTest, failedActualDeviceIsNotPrecompiled) {
     set_global_cache("test_cache_dir");
     set_devices({cpu_device, "GPU.0", actual_device});
     std::atomic<int> select_count{0};
-    ON_CALL(*plugin, select_device(_, _, _, _, _)).WillByDefault(InvokeWithoutArgs([&]() {
+    ON_CALL(*plugin, select_device(_, _, _, _, _, _)).WillByDefault(InvokeWithoutArgs([&]() {
         return select_count++ == 0 ? metaDevices[2] : metaDevices[1];
     }));
     on_compile(cpu_device, [this]() -> ov::SoPtr<ov::ICompiledModel> {
@@ -643,7 +643,7 @@ TEST_F(AutoCachePrecompileTest, emptyConfigCpuIsRetriedWhenActualDeviceFails) {
     set_devices({cpu_device, actual_device});
     config.insert(ov::intel_auto::enable_startup_fallback(false));
     std::atomic<int> select_count{0};
-    ON_CALL(*plugin, select_device(_, _, _, _, _)).WillByDefault(InvokeWithoutArgs([&]() {
+    ON_CALL(*plugin, select_device(_, _, _, _, _, _)).WillByDefault(InvokeWithoutArgs([&]() {
         return select_count++ == 0 ? metaDevices[1] : metaDevices[0];
     }));
     std::atomic<int> cpu_count{0};
@@ -667,7 +667,7 @@ TEST_F(AutoCachePrecompileTest, precompilesOtherDeviceWhenActualFailsAndCpuTakes
     set_global_cache("test_cache_dir");
     set_devices({actual_device, cpu_device, "GPU.0"});
     std::atomic<int> select_count{0};
-    ON_CALL(*plugin, select_device(_, _, _, _, _)).WillByDefault(InvokeWithoutArgs([&]() {
+    ON_CALL(*plugin, select_device(_, _, _, _, _, _)).WillByDefault(InvokeWithoutArgs([&]() {
         return select_count++ == 0 ? metaDevices[0] : metaDevices[1];
     }));
     std::atomic<int> cpu_count{0};

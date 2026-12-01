@@ -6,6 +6,7 @@
 #pragma once
 
 #include <filesystem>
+#include <functional>
 #include <list>
 #include <map>
 #include <mutex>
@@ -63,7 +64,8 @@ public:
                   const std::string& model_precision = "FP32",
                   unsigned int priority = 0,
                   const DeviceSelectionPolicy& selection_policy = {},
-                  const std::optional<DeviceInformation>& low_power_device = {});
+                  const std::optional<DeviceInformation>& low_power_device = {},
+                  bool* all_above_threshold = nullptr);
     MOCKTESTMACRO std::list<DeviceInformation> sort_device_by_perf_curve(
         const std::unordered_map<std::string, float>& device_utilizations,
         const std::list<DeviceInformation>& valid_devices,
@@ -92,6 +94,14 @@ public:
 
     // Whether the telemetry backend (IPF) is operational; without it the resource aware selection cannot work.
     MOCKTESTMACRO bool is_telemetry_available() const;
+
+    // Subscribes to platform change notifications (EPO gear, AI selector data); see
+    // device_monitor::TelemetryClient::add_change_observer. @return 0 when there is no telemetry backend.
+    MOCKTESTMACRO device_monitor::TelemetryClient::ObserverId subscribe_telemetry_changes(
+        std::function<void()> observer);
+
+    // Removes a subscription made through subscribe_telemetry_changes(); after it returns the callback never runs.
+    MOCKTESTMACRO void unsubscribe_telemetry_changes(device_monitor::TelemetryClient::ObserverId id);
 
     std::shared_ptr<ov::ICompiledModel> import_model(const ov::Tensor& model,
                                                              const ov::AnyMap& properties) const override;

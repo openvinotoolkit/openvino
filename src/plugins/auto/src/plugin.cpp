@@ -561,6 +561,21 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model_impl(const std::filesy
     auto_s_context->m_startup_fallback = load_config.get_property(ov::intel_auto::enable_startup_fallback);
     auto_s_context->m_runtime_fallback = load_config.get_property(ov::intel_auto::enable_runtime_fallback);
     auto_s_context->m_bind_buffer = load_config.get_property(ov::intel_auto::device_bind_buffer);
+    const auto device_selection_mode = load_config.get_property(ov::intel_auto::device_selection_mode);
+    const bool background_mode = device_selection_mode == ov::intel_auto::DeviceSelectionMode::BACKGROUND;
+    if (background_mode) {
+        OPENVINO_ASSERT(!auto_s_context->m_selection_policy.utilization_thresholds.empty(),
+                        ov::intel_auto::device_selection_mode.name(),
+                        "=BACKGROUND requires ov::intel_auto::devices_utilization_threshold: an idle window is ",
+                        "defined as a candidate device below its utilization threshold.");
+        OPENVINO_ASSERT(!auto_s_context->m_low_power_device.has_value(),
+                        ov::intel_auto::device_selection_mode.name(),
+                        "=BACKGROUND cannot be combined with ov::intel_auto::low_power_device: background ",
+                        "inference waits for the platform to leave low power mode instead of preferring a device ",
+                        "during it.");
+        auto_s_context->m_background_inference_timeout_ms =
+            load_config.get_property(ov::intel_auto::background_inference_timeout);
+    }
     const bool has_resource_aware_property = !auto_s_context->m_selection_policy.utilization_thresholds.empty() ||
                                              !auto_s_context->m_selection_policy.perf_curve_table.empty() ||
                                              auto_s_context->m_low_power_device.has_value();
@@ -574,12 +589,19 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model_impl(const std::filesy
          }));
     const bool is_throughput = auto_s_context->m_performance_hint == ov::hint::PerformanceMode::THROUGHPUT;
     const bool is_dynamic_candidate =
-        // dynamic selection requires an in-memory model and is incompatible with bind_buffer
+        // dynamic selection requires an in-memory model and is incompatible with bind_buffer; the background
+        // gate is useful even with a single candidate, waiting for its idle window is the whole point there
         model_path.empty() && !is_cumulative && !is_stateful_model && !auto_s_context->m_bind_buffer &&
-        !is_throughput && has_alternative_device && has_resource_aware_property;
+        !is_throughput && (has_alternative_device || background_mode) && has_resource_aware_property;
     // without the telemetry backend nothing could be evaluated, it would only serialize the inference
     const bool telemetry_available = !is_dynamic_candidate || is_telemetry_available();
     auto_s_context->m_dynamic_device_selection = is_dynamic_candidate && telemetry_available;
+    auto_s_context->m_background_inference = background_mode && auto_s_context->m_dynamic_device_selection;
+    if (background_mode && !auto_s_context->m_background_inference) {
+        LOG_WARNING_TAG("%s=BACKGROUND needs the per inference device selection (in-memory model, no throughput, "
+                        "no stateful model, no bind_buffer and the telemetry backend); it is ignored here",
+                        ov::intel_auto::device_selection_mode.name());
+    }
     if (auto_s_context->m_dynamic_device_selection) {
         auto_s_context->m_selection_policy.reserve_device = false;
         LOG_INFO_TAG("[dynamic] per inference device selection enabled by the resource aware selection properties");
@@ -774,6 +796,20 @@ bool Plugin::is_telemetry_available() const {
     return m_telemetry_client->is_available();
 }
 
+device_monitor::TelemetryClient::ObserverId Plugin::subscribe_telemetry_changes(std::function<void()> observer) {
+    std::call_once(m_telemetry_client_init_once, [this]() {
+        m_telemetry_client = std::make_unique<device_monitor::TelemetryClient>();
+    });
+    return m_telemetry_client->add_change_observer(std::move(observer));
+}
+
+void Plugin::unsubscribe_telemetry_changes(device_monitor::TelemetryClient::ObserverId id) {
+    std::call_once(m_telemetry_client_init_once, [this]() {
+        m_telemetry_client = std::make_unique<device_monitor::TelemetryClient>();
+    });
+    m_telemetry_client->remove_change_observer(id);
+}
+
 std::list<DeviceInformation> Plugin::get_valid_device(const std::vector<DeviceInformation>& meta_devices,
                                                       const std::string& model_precision) const {
     if (meta_devices.empty()) {
@@ -883,8 +919,12 @@ DeviceInformation Plugin::select_device(const std::vector<DeviceInformation>& me
                                         const std::string& model_precision,
                                         unsigned int priority,
                                         const DeviceSelectionPolicy& selection_policy,
-                                        const std::optional<DeviceInformation>& low_power_device) {
+                                        const std::optional<DeviceInformation>& low_power_device,
+                                        bool* all_above_threshold) {
     OV_ITT_SCOPED_TASK(itt::domains::AutoPlugin, "Plugin::SelectDevice");
+    if (all_above_threshold) {
+        *all_above_threshold = false;
+    }
 
     // every candidate has been excluded, only a low power device outside of the list can still run
     if (meta_devices.empty() && low_power_device.has_value() && get_low_power_mode().value_or(false)) {
@@ -995,6 +1035,11 @@ DeviceInformation Plugin::select_device(const std::vector<DeviceInformation>& me
             }
 
             if (threshold_filtered_devices.empty()) {
+                if (all_above_threshold) {
+                    // no candidate is under its utilization threshold: signal it to the background mode, which
+                    // keeps waiting instead of running on a device over the threshold
+                    *all_above_threshold = true;
+                }
                 // Nothing is under its threshold, so take the device with the lowest absolute utilization instead of
                 // the highest priority one. Every candidate has a known utilization here (only those were excluded),
                 // and std::min_element keeps the priority order on ties.
