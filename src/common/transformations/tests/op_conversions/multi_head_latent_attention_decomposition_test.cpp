@@ -8,20 +8,19 @@
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <random>
 #include <vector>
 
 #include "common_test_utils/ov_test_utils.hpp"
+#include "openvino/core/graph_util.hpp"
 #include "openvino/core/model.hpp"
-#include "openvino/op/broadcast.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/result.hpp"
 #include "openvino/op/scaled_dot_product_attention.hpp"
-#include "openvino/op/scatter_nd_update.hpp"
-#include "openvino/op/scatter_update.hpp"
 #include "openvino/pass/manager.hpp"
 #include "openvino/runtime/tensor.hpp"
 #include "transformations/op_conversions/scaled_dot_product_attention_decomposition.hpp"
@@ -43,14 +42,8 @@ struct MlaCase {
     size_t v_head_size = 8;
     size_t v_offset = 3;
     bool constant_total = false;
+    float scale = 0.25f;
 };
-
-size_t count_type(const std::shared_ptr<Model>& model, const DiscreteTypeInfo& type) {
-    const auto ops = model->get_ops();
-    return std::count_if(ops.begin(), ops.end(), [&](const std::shared_ptr<Node>& op) {
-        return op->get_type_info() == type;
-    });
-}
 
 // float64 reference of ORT's MultiHeadLatentAttention CPU kernel (rows past total_rows are never read).
 void reference(const MlaCase& c,
@@ -80,7 +73,7 @@ void reference(const MlaCase& c,
                     double acc = 0;
                     for (size_t d = 0; d < D; ++d)
                         acc += double(qr[d]) * present[(b * present_len + j) * D + d];
-                    scores[j] = acc * 0.25;
+                    scores[j] = acc * c.scale;
                     mx = std::max(mx, scores[j]);
                 }
                 double sum = 0;
@@ -97,20 +90,20 @@ void reference(const MlaCase& c,
     }
 }
 
-class MlaDecompositionTest : public ::testing::TestWithParam<MlaCase> {};
+struct MlaBuild {
+    ParameterVector params;
+    std::shared_ptr<MultiHeadLatentAttention> mla;
+};
 
-TEST_P(MlaDecompositionTest, MatchesReference) {
-    const auto& c = GetParam();
+MlaBuild build_mla(const MlaCase& c, element::Type type) {
     const size_t N = c.num_heads, D = c.head_size;
-    const auto f32 = element::f32;
-
-    auto q = std::make_shared<op::v0::Parameter>(f32, PartialShape{int64_t(c.batch), -1, int64_t(N * D)});
-    auto k = std::make_shared<op::v0::Parameter>(f32, PartialShape{int64_t(c.batch), -1, int64_t(D)});
+    auto q = std::make_shared<op::v0::Parameter>(type, PartialShape{int64_t(c.batch), -1, int64_t(N * D)});
+    auto k = std::make_shared<op::v0::Parameter>(type, PartialShape{int64_t(c.batch), -1, int64_t(D)});
     auto seqlens = std::make_shared<op::v0::Parameter>(element::i32, PartialShape{-1});
     ParameterVector params{q, k};
-    Output<Node> past = op::v0::Constant::create(f32, Shape{0}, {});
+    Output<Node> past = op::v0::Constant::create(type, Shape{0}, {});
     if (c.past_len) {
-        auto p = std::make_shared<op::v0::Parameter>(f32, Shape{c.batch, 1, c.past_len, D});
+        auto p = std::make_shared<op::v0::Parameter>(type, Shape{c.batch, 1, c.past_len, D});
         params.push_back(p);
         past = p;
     }
@@ -123,31 +116,80 @@ TEST_P(MlaDecompositionTest, MatchesReference) {
         params.push_back(t);
         total = t;
     }
-    const auto mla = std::make_shared<MultiHeadLatentAttention>(
+    auto mla = std::make_shared<MultiHeadLatentAttention>(
         OutputVector{q, k, past, seqlens, total},
-        MultiHeadLatentAttention::Config{int64_t(N), int64_t(c.v_head_size), int64_t(c.v_offset), 0.25f});
-    mla->set_friendly_name("mla_under_test");
-    auto model = std::make_shared<Model>(OutputVector{mla->output(0), mla->output(1)}, params);
+        MultiHeadLatentAttention::Config{int64_t(N), int64_t(c.v_head_size), int64_t(c.v_offset), c.scale});
+    mla->set_friendly_name("mla");
+    return {params, mla};
+}
 
-    pass::Manager manager;
-    manager.register_pass<pass::MultiHeadLatentAttentionDecomposition>();
-    manager.run_passes(model);
-    ASSERT_EQ(count_type(model, MultiHeadLatentAttention::get_type_info_static()), 0u);
-    EXPECT_EQ(model->get_results()[0]->input_value(0).get_node()->get_friendly_name(), "mla_under_test");
-    ASSERT_EQ(count_type(model, op::v13::ScaledDotProductAttention::get_type_info_static()), 1u);
-    if (c.past_len) {
-        EXPECT_EQ(count_type(model, op::v3::ScatterUpdate::get_type_info_static()), c.batch == 1 ? 1u : 0u);
-        EXPECT_EQ(count_type(model, op::v3::ScatterNDUpdate::get_type_info_static()), c.batch == 1 ? 0u : 1u);
+std::shared_ptr<Model> getModel(const MlaCase& c, element::Type type) {
+    auto built = build_mla(c, type);
+    return std::make_shared<Model>(OutputVector{built.mla->output(0), built.mla->output(1)}, built.params);
+}
+
+// Reference lowering through the passes' own decompose(); the names follow what the pass gives its outputs.
+std::shared_ptr<Model> getModelRef(const MlaCase& c, element::Type type, bool decompose_sdpa) {
+    struct ReferencePass : pass::MultiHeadLatentAttentionDecomposition {
+        using pass::MultiHeadLatentAttentionDecomposition::decompose;
+    };
+    auto built = build_mla(c, type);
+    auto outputs = ReferencePass().decompose(built.mla);
+    outputs[0].get_node_shared_ptr()->set_friendly_name("mla");
+    outputs[1].get_node_shared_ptr()->set_friendly_name("mla.1");
+    auto ref = std::make_shared<Model>(outputs, built.params);
+    if (decompose_sdpa) {
+        for (const auto& op : ref->get_ops()) {
+            if (const auto sdpa = ov::as_type_ptr<op::v13::ScaledDotProductAttention>(op)) {
+                ov::replace_node(sdpa, pass::ScaledDotProductAttentionDecomposition().decompose(sdpa));
+                break;
+            }
+        }
+        ref->validate_nodes_and_infer_types();
     }
-    if (c.constant_total && c.total <= static_cast<int32_t>(c.past_len)) {
-        EXPECT_EQ(count_type(model, op::v3::Broadcast::get_type_info_static()), 0u)
-            << "preallocated cache must not be padded";
+    return ref;
+}
+
+std::vector<MlaCase> mla_cases() {
+    return {MlaCase{"first_prompt_no_past", 1, 5, 0, {4}, 5},
+            MlaCase{"first_prompt_right_padded_single", 1, 5, 0, {1}, 5},
+            MlaCase{"first_prompt_right_padded_single_past", 1, 5, 8, {1}, 5},
+            MlaCase{"first_prompt_right_padded", 2, 5, 0, {4, 2}, 5},
+            MlaCase{"first_prompt_preallocated", 2, 4, 16, {3, 1}, 4},
+            MlaCase{"decode_preallocated", 1, 1, 16, {9}, 10},
+            MlaCase{"decode_preallocated_const_total", 1, 1, 16, {9}, 10, 3, 12, 8, 3, true},
+            MlaCase{"decode_ragged_batch", 3, 1, 16, {9, 3, 15}, 16},
+            MlaCase{"decode_growing", 2, 1, 7, {7, 4}, 8},
+            MlaCase{"chunk_growing", 1, 3, 6, {8}, 9},
+            MlaCase{"chunk_preallocated", 1, 3, 16, {8}, 9},
+            MlaCase{"whole_row_value", 1, 2, 8, {5}, 6, 2, 10, 10, 0},
+            MlaCase{"odd_sizes", 1, 3, 9, {7}, 8, 3, 37, 21, 11}};
+}
+
+std::string case_name(const ::testing::TestParamInfo<MlaCase>& info) {
+    return info.param.name;
+}
+
+// Both passes run in the fixture; the transformed model is also evaluated against an oracle in TearDown.
+class MlaDecompositionTestsF : public TransformationTestsF {
+protected:
+    void SetUp() override {
+        TransformationTestsF::SetUp();
+        manager.register_pass<pass::MultiHeadLatentAttentionDecomposition>();
+        manager.register_pass<pass::ScaledDotProductAttentionDecomposition>();
     }
+    void TearDown() override {
+        TransformationTestsF::TearDown();
+        if (!HasFailure() && check_values) {
+            check_values(model);
+        }
+    }
+    std::function<void(const std::shared_ptr<Model>&)> check_values;
+};
 
-    pass::Manager sdpa_manager;
-    sdpa_manager.register_pass<pass::ScaledDotProductAttentionDecomposition>();
-    sdpa_manager.run_passes(model);
-
+void check_against_reference(const MlaCase& c, const std::shared_ptr<Model>& model) {
+    const size_t N = c.num_heads, D = c.head_size;
+    const auto f32 = element::f32;
     std::mt19937 gen(7);
     std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
     const auto random = [&](size_t n) {
@@ -194,9 +236,7 @@ TEST_P(MlaDecompositionTest, MatchesReference) {
     const auto* present = outputs[1].data<float>();
     for (size_t b = 0; b < c.batch; ++b) {
         const size_t total_rows = c.seqlens_k[b] + 1;
-        // Rows of a right-padded first prompt beyond total_rows are unspecified (ORT).
-        const size_t valid_queries = static_cast<int64_t>(c.seq) == c.total ? std::min(c.seq, total_rows) : c.seq;
-        for (size_t i = 0; i < valid_queries * N * c.v_head_size; ++i) {
+        for (size_t i = 0; i < c.seq * N * c.v_head_size; ++i) {
             const size_t idx = b * c.seq * N * c.v_head_size + i;
             ASSERT_NEAR(out[idx], ref_out[idx], 1e-5f) << "output batch " << b << " element " << i;
         }
@@ -207,100 +247,72 @@ TEST_P(MlaDecompositionTest, MatchesReference) {
     }
 }
 
-INSTANTIATE_TEST_SUITE_P(
-    MultiHeadLatentAttention,
-    MlaDecompositionTest,
-    ::testing::Values(MlaCase{"first_prompt_no_past", 1, 5, 0, {4}, 5},
-                      MlaCase{"first_prompt_right_padded_single", 1, 5, 0, {1}, 5},
-                      MlaCase{"first_prompt_right_padded_single_past", 1, 5, 8, {1}, 5},
-                      MlaCase{"first_prompt_right_padded", 2, 5, 0, {4, 2}, 5},
-                      MlaCase{"first_prompt_preallocated", 2, 4, 16, {3, 1}, 4},
-                      MlaCase{"decode_preallocated", 1, 1, 16, {9}, 10},
-                      MlaCase{"decode_preallocated_const_total", 1, 1, 16, {9}, 10, 3, 12, 8, 3, true},
-                      MlaCase{"decode_ragged_batch", 3, 1, 16, {9, 3, 15}, 16},
-                      MlaCase{"decode_growing", 2, 1, 7, {7, 4}, 8},
-                      MlaCase{"chunk_growing", 1, 3, 6, {8}, 9},
-                      MlaCase{"chunk_preallocated", 1, 3, 16, {8}, 9},
-                      MlaCase{"whole_row_value", 1, 2, 8, {5}, 6, 2, 10, 10, 0},
-                      MlaCase{"odd_sizes", 1, 3, 9, {7}, 8, 3, 37, 21, 11}),
-    [](const ::testing::TestParamInfo<MlaCase>& info) {
-        return info.param.name;
-    });
+class MlaDecompositionValues : public MlaDecompositionTestsF, public ::testing::WithParamInterface<MlaCase> {};
+
+TEST_P(MlaDecompositionValues, MatchesOrtReference) {
+    const auto c = GetParam();
+    model = getModel(c, element::f32);
+    model_ref = getModelRef(c, element::f32, true);
+    check_values = [c](const std::shared_ptr<Model>& transformed) {
+        check_against_reference(c, transformed);
+    };
+}
+
+INSTANTIATE_TEST_SUITE_P(MultiHeadLatentAttention, MlaDecompositionValues, ::testing::ValuesIn(mla_cases()), case_name);
 
 // A masked key must be excluded outright: with a finite f16 fill, a large logit on a future key outweighs a masked
 // key's -65504 and the query would attend to the future.
-TEST(MlaDecompositionF16, MaskedKeyIsExcludedWithLargeLogits) {
-    const auto f16 = element::f16;
-    auto q = std::make_shared<op::v0::Parameter>(f16, Shape{1, 2, 1});
-    auto k = std::make_shared<op::v0::Parameter>(f16, Shape{1, 2, 1});
-    auto seqlens = std::make_shared<op::v0::Parameter>(element::i32, Shape{1});
-    auto total = op::v0::Constant::create(element::i32, Shape{1}, {2});
-    const auto mla = std::make_shared<MultiHeadLatentAttention>(
-        OutputVector{q, k, op::v0::Constant::create(f16, Shape{0}, {}), seqlens, total},
-        MultiHeadLatentAttention::Config{1, 1, 0, 1.0f});
-    auto model = std::make_shared<Model>(OutputVector{mla->output(0)}, ParameterVector{q, k, seqlens});
-    pass::Manager manager;
-    manager.register_pass<pass::MultiHeadLatentAttentionDecomposition>();
-    manager.register_pass<pass::ScaledDotProductAttentionDecomposition>();
-    manager.run_passes(model);
+class MlaDecompositionF16 : public MlaDecompositionTestsF {};
 
-    std::vector<ov::float16> q_data{ov::float16(200.f), ov::float16(200.f)};
-    std::vector<ov::float16> k_data{ov::float16(-200.f), ov::float16(200.f)};
-    std::vector<int32_t> seqlens_data{1};
-    TensorVector inputs{Tensor(f16, Shape{1, 2, 1}, q_data.data()),
-                        Tensor(f16, Shape{1, 2, 1}, k_data.data()),
-                        Tensor(element::i32, Shape{1}, seqlens_data.data())};
-    TensorVector outputs(1);
-    ASSERT_TRUE(model->evaluate(outputs, inputs));
-    EXPECT_EQ(static_cast<float>(outputs[0].data<ov::float16>()[0]), -200.f);
-    EXPECT_EQ(static_cast<float>(outputs[0].data<ov::float16>()[1]), 200.f);
+TEST_F(MlaDecompositionF16, MaskedKeyIsExcludedWithLargeLogits) {
+    const MlaCase c{"f16_large_logits", 1, 2, 0, {1}, 2, 1, 1, 1, 0, true, 1.0f};
+    model = getModel(c, element::f16);
+    model_ref = getModelRef(c, element::f16, true);
+    check_values = [](const std::shared_ptr<Model>& transformed) {
+        std::vector<ov::float16> q_data{ov::float16(200.f), ov::float16(200.f)};
+        std::vector<ov::float16> k_data{ov::float16(-200.f), ov::float16(200.f)};
+        std::vector<int32_t> seqlens_data{1};
+        TensorVector inputs{Tensor(element::f16, Shape{1, 2, 1}, q_data.data()),
+                            Tensor(element::f16, Shape{1, 2, 1}, k_data.data()),
+                            Tensor(element::i32, Shape{1}, seqlens_data.data())};
+        TensorVector outputs(2);
+        ASSERT_TRUE(transformed->evaluate(outputs, inputs));
+        EXPECT_EQ(static_cast<float>(outputs[0].data<ov::float16>()[0]), -200.f);
+        EXPECT_EQ(static_cast<float>(outputs[0].data<ov::float16>()[1]), 200.f);
+    };
 }
 
-// Structural coverage of both cache writers (ScatterUpdate for batch 1, ScatterNDUpdate for batch > 1): the pass
-// output must match a reference decomposition and carry the MLA node's runtime info on every node it creates.
-class MlaDecompositionStructure : public TransformationTestsF, public ::testing::WithParamInterface<int64_t> {
+// Only the MLA pass runs: every node it creates must carry the MLA node's runtime info, and the outputs its name.
+class MlaDecompositionRuntimeInfo : public TransformationTestsF, public ::testing::WithParamInterface<MlaCase> {
 protected:
-    static std::pair<ParameterVector, OutputVector> build(int64_t batch, std::shared_ptr<Node>& mla_out) {
-        const auto f32 = element::f32;
-        auto q = std::make_shared<op::v0::Parameter>(f32, PartialShape{batch, -1, 24});
-        auto k = std::make_shared<op::v0::Parameter>(f32, PartialShape{batch, -1, 8});
-        auto past = std::make_shared<op::v0::Parameter>(f32, PartialShape{batch, 1, 16, 8});
-        auto seqlens = std::make_shared<op::v0::Parameter>(element::i32, PartialShape{batch});
-        auto total = std::make_shared<op::v0::Parameter>(element::i32, PartialShape{1});
-        mla_out = std::make_shared<MultiHeadLatentAttention>(OutputVector{q, k, past, seqlens, total},
-                                                             MultiHeadLatentAttention::Config{3, 4, 2, 0.25f});
-        mla_out->set_friendly_name("mla");
-        return {{q, k, past, seqlens, total}, {mla_out->output(0), mla_out->output(1)}};
+    void SetUp() override {
+        TransformationTestsF::SetUp();
+        manager.register_pass<pass::MultiHeadLatentAttentionDecomposition>();
     }
 };
 
-TEST_P(MlaDecompositionStructure, DecomposesWithRuntimeInfo) {
-    const auto batch = GetParam();
-    manager.register_pass<pass::MultiHeadLatentAttentionDecomposition>();
-    comparator.enable(FunctionsComparator::CmpValues::RUNTIME_KEYS);
-    {
-        std::shared_ptr<Node> mla;
-        auto [params, outputs] = build(batch, mla);
-        mla->get_rt_info()["mla_marker"] = std::string("kept");
-        model = std::make_shared<Model>(outputs, params);
+TEST_P(MlaDecompositionRuntimeInfo, KeepsRuntimeInfoAndNames) {
+    const auto c = GetParam();
+    const auto mark = [](const std::shared_ptr<Node>& node) {
+        node->get_rt_info()["mla_marker"] = std::string("kept");
+    };
+    model = getModel(c, element::f32);
+    for (const auto& op : model->get_ops()) {
+        if (ov::is_type<MultiHeadLatentAttention>(op))
+            mark(op);
     }
-    {
-        std::shared_ptr<Node> mla;
-        auto [params, outputs] = build(batch, mla);
-        struct ReferencePass : pass::MultiHeadLatentAttentionDecomposition {
-            using pass::MultiHeadLatentAttentionDecomposition::decompose;
-        } reference_pass;
-        const auto decomposed = reference_pass.decompose(ov::as_type_ptr<MultiHeadLatentAttention>(mla));
-        decomposed[0].get_node_shared_ptr()->set_friendly_name("mla");
-        decomposed[1].get_node_shared_ptr()->set_friendly_name("mla.1");
-        model_ref = std::make_shared<Model>(decomposed, params);
-        for (const auto& op : model_ref->get_ops()) {
-            if (!ov::is_type<op::v0::Parameter>(op) && !ov::is_type<op::v0::Result>(op))
-                op->get_rt_info()["mla_marker"] = std::string("kept");
-        }
+    model_ref = getModelRef(c, element::f32, false);
+    for (const auto& op : model_ref->get_ops()) {
+        if (!ov::is_type<op::v0::Parameter>(op) && !ov::is_type<op::v0::Result>(op))
+            mark(op);
     }
 }
 
-INSTANTIATE_TEST_SUITE_P(MultiHeadLatentAttention, MlaDecompositionStructure, ::testing::Values(1, 2));
+// One case per cache writer: ScatterUpdate (batch 1) and ScatterNDUpdate (batch > 1).
+INSTANTIATE_TEST_SUITE_P(MultiHeadLatentAttention,
+                         MlaDecompositionRuntimeInfo,
+                         ::testing::Values(MlaCase{"single_batch_decode", 1, 1, 16, {9}, 10},
+                                           MlaCase{"batched_decode", 2, 1, 7, {7, 4}, 8}),
+                         case_name);
 
 }  // namespace

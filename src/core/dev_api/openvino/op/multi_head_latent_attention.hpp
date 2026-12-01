@@ -20,7 +20,7 @@ enum class MultiHeadLatentAttentionInputs : size_t {
 
 // Absorbed multi-head latent attention (DeepSeek MLA): all heads attend causally over one shared latent cache row;
 // the key is the whole row and the value is row[v_offset : v_offset + v_head_size].
-// This is an experimental operation that is implemented in the plugins.
+// Internal operation: decomposed to existing ops by MultiHeadLatentAttentionDecomposition in CommonOptimizations.
 class OPENVINO_API MultiHeadLatentAttention : public Op {
 public:
     OPENVINO_OP("MultiHeadLatentAttention");
