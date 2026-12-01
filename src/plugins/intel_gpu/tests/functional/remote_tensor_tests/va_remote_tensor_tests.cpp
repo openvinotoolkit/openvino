@@ -41,14 +41,14 @@ protected:
     VASurfaceID surface = VA_INVALID_SURFACE;
 
     void SetUp() override {
-        if (!supports_ocl_remote_context())
-            GTEST_SKIP() << "VA remote tensor tests require OCL runtime or ZE with LEO support";
-
         if (!va_device.is_valid())
             GTEST_SKIP() << "VA-API display is not available on this host";
 
         if (!has_gpu_device())
             GTEST_SKIP() << "GPU plugin has no available device";
+
+        if (!supports_ocl_remote_context())
+            GTEST_SKIP() << "VA remote tensor tests require OCL runtime or ZE with LEO support";
 
         surface = va_device.create_nv12_surface(surface_width, surface_height);
         if (surface == VA_INVALID_SURFACE)
