@@ -91,9 +91,9 @@ TEST(DynamicAdaptiveTest, parsesCaseInsensitively) {
     EXPECT_FALSE(parse_dynamic_adaptive("auto").has_value());
 }
 
-TEST(DynamicAdaptiveTest, isAPrivatePropertyOffByDefault) {
+TEST(DynamicAdaptiveTest, isAPrivatePropertyOnByDefault) {
     PluginConfig config;
-    EXPECT_EQ(config.get_property(dynamic_adaptive), "OFF");
+    EXPECT_EQ(config.get_property(dynamic_adaptive), "ON");
     const auto supported = config.supported_properties();
     EXPECT_TRUE(std::none_of(supported.begin(), supported.end(), [](const ov::PropertyName& name) {
         return name == dynamic_adaptive.name();
