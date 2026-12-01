@@ -126,6 +126,25 @@ When the PR adds a new abstraction anyway, the PR description should say
 which existing component was considered and why it doesn't fit. If it
 doesn't, ask.
 
+### Check code comments
+
+Apply these rules to every comment that the PR adds or changes, in all
+components (nodes, kernels, passes, tests, CMake). Both are **Mandatory**.
+
+- **Keep each comment under 2 lines.** A comment states the constraint or the
+  reason ("why"), not a walkthrough of the code. Move longer design notes,
+  derivations, and benchmark numbers to the PR description or to a README.
+  License and copyright headers are exempt.
+- **Check that the comment and the code agree.** Read each comment next to
+  the code it describes. It must match the current names, conditions,
+  constants, types, ports, and execution order, and it must give the real
+  reason for a constraint. Flag comments that went stale after an edit,
+  comments copied from another node or op, and comments that describe
+  behavior the code doesn't have.
+
+The fix is to shorten the comment, or to update or delete it so that it
+matches the code.
+
 ### Evaluate performance and accuracy impact
 
 For every PR, estimate how much the change can affect performance and
@@ -303,4 +322,5 @@ Use the references for detail. Check at least:
     If it is big, the PR includes before/after performance and accuracy
     results on the affected ISA and precisions, or the review asks for them.
 12. **Hygiene.** No debug prints, `ov::serialize` calls, commented-out code,
-    stale or overlong comments, or benchmark anecdotes left in comments.
+    or benchmark anecdotes left in comments. New or changed comments are
+    under 2 lines and match the code (see "Check code comments" above).
