@@ -704,16 +704,20 @@ void MemoryInput::initOptimalPrimitiveDescriptor() {
     selectedPd->setConfig(config);
 
     if (haveSubgraph()) {
+        // Disable in-place for the inner graph Input/Output nodes, i.e. don't reuse the outer edges' Memory objects.
+        // The inner edges still share the memory blocks of the outer edges (see registerToAllocationContext()), but
+        // get own Memory objects. So the outer graph reshapes don't change the descriptors and don't invalidate the
+        // oneDNN memory objects cached by the init subgraph nodes.
         std::vector<Input::InputConfig> graphInputConfig;
         for (auto&& portConfig : config.inConfs) {
             auto desc = portConfig.getMemDesc();
-            graphInputConfig.emplace_back(node::Input::InputConfig{desc, true});
+            graphInputConfig.emplace_back(node::Input::InputConfig{desc, false});
         }
 
         std::vector<Input::OutputConfig> graphOutputConfig;
         for (auto&& portConfig : config.outConfs) {
             auto desc = portConfig.getMemDesc();
-            graphOutputConfig.emplace_back(desc, true);
+            graphOutputConfig.emplace_back(desc, false);
         }
 
         // configure the inner graph to get the information about output memory descriptors
@@ -787,13 +791,15 @@ void MemoryInput::initOptimalPrimitiveDescriptor() {
 //   outer parent edge[i]  --sharedMemFrom-->  subGraph input node[i] child edges
 //   outer child  edge[i]  <--sharedMemFrom--  subGraph output node[i] parent edge
 //
-//   Resulting zero-copy flow:
+//   Resulting zero-copy flow (the inner boundary edges have own Memory objects over the memory blocks of the
+//   outer edges, so the outer graph reshapes don't affect the descriptors and the oneDNN memory objects cached
+//   by the subgraph nodes):
 //
 //   [outer parent nodes]
 //          |  outer parent edge (owns memory)
 //          v
 //   +------------------+
-//   | subGraph Input   |  (shared from outer parent edge - no allocation)
+//   | subGraph Input   |  (memory block shared with outer parent edge - no allocation)
 //   |    nodes         |
 //   +------------------+
 //          |  inner edges (own memory)
@@ -801,10 +807,10 @@ void MemoryInput::initOptimalPrimitiveDescriptor() {
 //   +------------------+
 //   | subGraph body    |
 //   +------------------+
-//          |  inner output edge (owns memory)
+//          |  inner output edge (memory block shared with outer child edge - no allocation)
 //          v
 //   +------------------+
-//   | subGraph Output  |  (shared from outer child edge - no allocation)
+//   | subGraph Output  |
 //   |    node          |
 //   +------------------+
 //          |  outer child edge (owns memory)
@@ -899,15 +905,13 @@ void MemoryInput::runDynamic([[maybe_unused]] dnnl::stream strm) {
         if (haveSubgraph()) {
             // put PrepareParams into runDynamic, because init graph is not called each time.
             for (size_t i = 0; i < getOriginalInputsNumber(); i++) {
-                // since the external and internal descriptors are compatible, we may pass the descriptor
-                subgraphMemoryPtrs[i]->redefineDesc(getSrcMemoryAtPort(i)->getDescPtr());
-            }
-
-            // External state updates may reshape the shared output without running the initialization subgraph.
-            // Restore its last output descriptor to keep the memory consistent with the subgraph's cached parameters.
-            // Note that ReadValue output shares its Memory object with the initialization subgraph output.
-            if (lastInitGraphOutputDesc && !lastInitGraphOutputDesc->isCompatible(dst->getDesc())) {
-                dst->redefineDesc(lastInitGraphOutputDesc->clone());
+                // since the external and internal descriptors are compatible, we may pass the descriptor.
+                // Redefine only on changes: redefinition drops the oneDNN memory object cached by the consumers,
+                // which don't rebind it unless their input shapes change.
+                const auto& srcDesc = getSrcMemoryAtPort(i)->getDescPtr();
+                if (!subgraphMemoryPtrs[i]->getDesc().isCompatible(*srcDesc)) {
+                    subgraphMemoryPtrs[i]->redefineDesc(srcDesc);
+                }
             }
 
             subGraph->ResetInferCount();
@@ -917,19 +921,6 @@ void MemoryInput::runDynamic([[maybe_unused]] dnnl::stream strm) {
             // memory
             CPU_NODE_ASSERT(subGraph->outputsNumber() == 1, "has unexpected number of outputs");
             src = subGraph->getOutputNodeByIndex(0)->getSrcMemoryAtPort(0);
-            // Keep an independent snapshot: the output memory itself is shared with the outer graph.
-            lastInitGraphOutputDesc = src->getDesc().clone();
-
-            // since the shape inference(InternalDynShapeInfer, do nothing) is performed, a memory of the extra child
-            // edges, attached to the output ports has to be updated after an inference of the inner graph finished
-            const auto& childEdges = getChildEdges();
-            for (size_t j = 1; j < childEdges.size(); j++) {
-                const auto& childEdge = childEdges[j];
-                auto childEdgePtr = childEdge.lock();
-                assert(childEdgePtr);
-                assert(0 == childEdgePtr->getInputNum());
-                childEdgePtr->getMemoryPtr()->redefineDesc(src->getDescPtr());
-            }
         } else {
             src = getSrcMemoryAtPort(0);
         }

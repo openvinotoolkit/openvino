@@ -12,6 +12,7 @@
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/fake_convert.hpp"
 #include "openvino/op/multiply.hpp"
+#include "openvino/op/softmax.hpp"
 
 using namespace ov::test;
 using namespace CPUTestUtils;
@@ -191,11 +192,72 @@ public:
     }
 
     ov::Shape get_state_shape(size_t i) override {
-        return ov::Shape({inputShapes[1].second[i][0], inputShapes[2].second[i][1]});
+        ov::Shape shape{inputShapes[1].second[i][0], inputShapes[2].second[i][1]};
+        if (inputShapes[1].first[0].is_dynamic()) {
+            // reshape the ReadValue output memory, which shares the memory block with the init graph output,
+            // between the init graph runs with the same input shapes
+            shape[0] += 1;
+        }
+        return shape;
     }
 };
 
 TEST_P(InitGraphStatefulModel, CompareWithRefs) {
+    run();
+}
+
+// Init graph ending with Softmax. Unlike Eltwise, which reads the data pointers at the execution time,
+// Softmax binds its oneDNN memory objects in prepareParams() only, i.e. when the input shapes change.
+//
+//      input
+//        |
+//     Softmax
+//        |
+//    ReadValue ..........
+//     /     \           .
+//   Add    Assign .......
+//    |
+//  Result
+class InitGraphStatefulSoftmaxModel : public InitGraphStatefulModelBase {
+public:
+    void SetUp() override {
+        targetDevice = utils::DEVICE_CPU;
+        const auto& [_inputShapes, directPair] = this->GetParam();
+        inputShapes = _inputShapes;
+        init_input_shapes(inputShapes);
+        auto input = std::make_shared<ov::op::v0::Parameter>(netPrc, inputDynamicShapes[0]);
+
+        // init_graph
+        auto softmax = std::make_shared<ov::op::v8::Softmax>(input, 1);
+        softmax->set_friendly_name("init_graph/softmax");
+
+        statePrc = netPrc;
+        auto variable = std::make_shared<ov::op::util::Variable>(
+            ov::op::util::VariableInfo{inputDynamicShapes[0], statePrc, "var_softmax"});
+
+        auto read = std::make_shared<ov::op::v6::ReadValue>(softmax, variable);
+        std::shared_ptr<ov::Node> add =
+            std::make_shared<ov::op::v1::Add>(read, ov::op::v0::Constant::create(netPrc, {1}, {1.0f}));
+        auto assign = std::make_shared<ov::op::v6::Assign>(directPair ? read : add, variable);
+        auto res = std::make_shared<ov::op::v0::Result>(add);
+        function = std::make_shared<ov::Model>(ov::ResultVector({res}), ov::SinkVector({assign}), ov::ParameterVector{input});
+    }
+
+    void check_init_graph_node() override {
+        CheckNumberOfNodesWithType(compiledModel, "Softmax", 0);
+    }
+
+    ov::Shape get_state_shape(size_t i) override {
+        auto shape = inputShapes[0].second[i];
+        if (inputShapes[0].first.is_dynamic()) {
+            // reshape the ReadValue output memory between the init graph runs with the same input shapes
+            shape[0] += 1;
+        }
+        return shape;
+    }
+};
+
+TEST_P(InitGraphStatefulSoftmaxModel, CompareWithRefs) {
     run();
 }
 
@@ -406,7 +468,7 @@ const std::vector<std::vector<InputShape>> inputShapes = {
     {
         // Dynamic shape.
         {{1, -1}, {{1, 2}, {1, 2}, {1, 1}}},
-        {{2, -1}, {{2, 3}, {2, 10}, {2, 1}}},
+        {{-1, -1}, {{2, 3}, {2, 10}, {2, 1}}},
         {{-1, 2}, {{3, 2}, {10, 2}, {1, 2}}},
     },
     {
@@ -427,6 +489,19 @@ INSTANTIATE_TEST_SUITE_P(smoke_StatefulInitGraph,
                          InitGraphStatefulModel,
                          testParams_smoke,
                          InitGraphStatefulModel::getTestCaseName);
+
+const std::vector<std::vector<InputShape>> inputShapesSoftmax = {
+    {
+        // Dynamic shape: a state of another shape reshapes the ReadValue output memory
+        {{-1, -1}, {{2, 8}, {3, 8}, {2, 8}}},
+    },
+};
+
+INSTANTIATE_TEST_SUITE_P(smoke_StatefulInitGraph,
+                         InitGraphStatefulSoftmaxModel,
+                         ::testing::Combine(::testing::ValuesIn(inputShapesSoftmax),
+                                            ::testing::ValuesIn(readValueAssginDirectPair)),
+                         InitGraphStatefulSoftmaxModel::getTestCaseName);
 
 
 const std::vector<std::vector<InputShape>> inputShapesDiffPrecision = {
