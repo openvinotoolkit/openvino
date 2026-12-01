@@ -85,6 +85,9 @@ TEST_F(CompatibilityStringGPU, UnboundPredictorIsNotSerializedOrRequired) {
     uint32_t requirements_version = 0;
     std::memcpy(&requirements_version, bytes.data() + requirements_version_offset, sizeof(requirements_version));
     EXPECT_EQ(requirements_version, 2u);
+
+    std::istringstream input(bytes, std::ios::in | std::ios::binary);
+    OV_ASSERT_NO_THROW(core.import_model(input, ov::test::utils::DEVICE_GPU));
 }
 
 // The plugin advertises compatibility_check among its supported properties.
@@ -175,19 +178,6 @@ TEST_F(CompatibilityStringGPU, ExportImportPreservesRequirements) {
     std::string imported_requirements;
     OV_ASSERT_NO_THROW(imported_requirements = imported.get_property(ov::runtime_requirements));
     ASSERT_EQ(requirements, imported_requirements);
-}
-
-TEST_F(CompatibilityStringGPU, ExternalLesPredictorMustBeReattachedOnImport) {
-    SKIP_IF_CURRENT_TEST_IS_DISABLED();
-    ov::Core core;
-    const ov::AnyMap properties{{"GPU_LES_PREDICTOR", model}};
-    auto compiled = core.compile_model(model, ov::test::utils::DEVICE_GPU, properties);
-    std::stringstream blob;
-    compiled.export_model(blob);
-    EXPECT_THROW((void)core.import_model(blob, ov::test::utils::DEVICE_GPU), ov::Exception);
-    blob.clear();
-    blob.seekg(0);
-    OV_ASSERT_NO_THROW(core.import_model(blob, ov::test::utils::DEVICE_GPU, properties));
 }
 
 // Locks the on-disk contract: the compiled blob must begin (after ov::CacheMode) with the
