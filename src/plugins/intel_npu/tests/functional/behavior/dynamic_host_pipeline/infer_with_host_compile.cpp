@@ -127,7 +127,8 @@ public:
 
     static void compareInferenceResult(const std::shared_ptr<ov::Model>& model,
                                        ov::InferRequest& reqDynamic,
-                                       ov::InferRequest& reqReference);
+                                       ov::InferRequest& reqReference,
+                                       size_t outputIndex = 0);
 
     static void inferAndCompare(const std::shared_ptr<ov::Model>& model,
                                 ov::InferRequest& reqDynamic,
@@ -174,9 +175,10 @@ std::string InferWithHostCompileTests::ScopedLogCapture::str() const {
 
 void InferWithHostCompileTests::compareInferenceResult(const std::shared_ptr<ov::Model>& model,
                                                        ov::InferRequest& reqDynamic,
-                                                       ov::InferRequest& reqReference) {
-    const auto npuOutputTensor = reqDynamic.get_tensor(model->output());
-    const auto referenceOutputTensor = reqReference.get_tensor(model->output());
+                                                       ov::InferRequest& reqReference,
+                                                       size_t outputIndex) {
+    const auto npuOutputTensor = reqDynamic.get_tensor(model->output(outputIndex));
+    const auto referenceOutputTensor = reqReference.get_tensor(model->output(outputIndex));
 
     // NPU HostCompile runs in reduced (f16-class) precision while the TEMPLATE reference is f32, so a few
     // tenths of a percent of difference is expected. Use a tolerance that accepts that gap but stays far
@@ -1789,15 +1791,9 @@ TEST_P(InferWithHostCompileUnboundedTests, CompileAndInferWithRankZeroScaleInput
         EXPECT_EQ(static_cast<float>(doubledScaleOutput.data<ov::float16>()[0]), 2.0f * scaleValues[run])
             << "run " << run;
 
-        // Same tolerance as compareInferenceResult: NPU HostCompile runs in f16-class precision
         for (size_t i = 0; i < model->outputs().size(); ++i) {
-            const auto npuOutput = testContext.reqDynamic.get_output_tensor(i);
             try {
-                ov::test::utils::compare(testContext.reqReference.get_output_tensor(i),
-                                         npuOutput,
-                                         npuOutput.get_element_type(),
-                                         0.02,
-                                         0.02);
+                compareInferenceResult(model, testContext.reqDynamic, testContext.reqReference, i);
             } catch (const ov::Exception& e) {
                 FAIL() << "Output " << i << " differs from the reference at run " << run << ": " << e.what();
             }

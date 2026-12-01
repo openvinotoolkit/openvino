@@ -405,7 +405,7 @@ TEST_F(VirtualMachineApiTest, PredictOutputShapeReturnsInvalidNullPointerForNull
 
 TEST_F(VirtualMachineApiTest, CreateMemRefRejectsNegativeDimsCount) {
     npu_vm_runtime_mem_ref_handle_t memRef = nullptr;
-    EXPECT_EQ(npuVMRuntimeCreateMemRef(/*dimsCount=*/-1, &memRef), NPU_VM_RUNTIME_RESULT_ERROR_INVALID_NULL_POINTER);
+    EXPECT_EQ(npuVMRuntimeCreateMemRef(/*dimsCount=*/-1, &memRef), NPU_VM_RUNTIME_RESULT_ERROR_UNSUPPORTED_DIM_COUNT);
     EXPECT_EQ(memRef, nullptr);
 }
 

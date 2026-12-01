@@ -604,9 +604,10 @@ TEST_F(VirtualMachineInstructionTest, BufferCopyIntoMemRefParameterMatchesByteco
     std::vector<int64_t> sizes = {kNumElements};
     std::vector<int64_t> strides = {1};
 
-    // Destroy on scope exit so a failing assertion below does not leak the memref
     npu_vm_runtime_mem_ref_handle_t outputMemRef = nullptr;
     ASSERT_EQ(npuVMRuntimeCreateMemRef(/*dimsCount=*/1, &outputMemRef), NPU_VM_RUNTIME_RESULT_SUCCESS);
+    // Destroy on scope exit so a failing assertion below does not leak the memref
+    const MemRefGuard outputMemRefGuard(outputMemRef);
     ASSERT_EQ(npuVMRuntimeSetMemRef(outputMemRef, output.data(), output.data(), /*offset=*/0, sizes.data(),
                                     strides.data(), /*dimsCount=*/1),
               NPU_VM_RUNTIME_RESULT_SUCCESS);
@@ -617,8 +618,6 @@ TEST_F(VirtualMachineInstructionTest, BufferCopyIntoMemRefParameterMatchesByteco
 
     EXPECT_EQ(npu_vm_infer(engine, &params), NPU_VM_SUCCESS);
     EXPECT_EQ(output.at(0), kStoredValue);
-
-    EXPECT_EQ(npuVMRuntimeDestroyMemRef(outputMemRef), NPU_VM_RUNTIME_RESULT_SUCCESS);
 }
 
 // The compiler imports a rank-0 network IO as a [1] buffer, while the plugin describes the user tensor with rank 0.
