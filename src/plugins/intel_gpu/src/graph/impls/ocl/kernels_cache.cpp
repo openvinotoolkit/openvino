@@ -277,12 +277,12 @@ kernels_cache::kernels_cache(engine& engine,
                              uint32_t prog_id,
                              std::shared_ptr<ov::threading::ITaskExecutor> task_executor,
                              const std::map<std::string, std::string>& batch_headers)
-    : _engine(engine),
-      _device(engine.get_device()),
-      _task_executor(task_executor),
-      _config(config),
-      _prog_id(prog_id),
-      batch_headers(std::move(batch_headers)) {}
+    : _engine(engine)
+    , _device(engine.get_device())
+    , _task_executor(task_executor)
+    , _config(config)
+    , _prog_id(prog_id)
+    , batch_headers(std::move(batch_headers)) { }
 
 void kernels_cache::ensure_builder() {
     std::call_once(_builder_init_once, [this] {
