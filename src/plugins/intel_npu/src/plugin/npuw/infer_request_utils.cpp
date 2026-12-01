@@ -4,6 +4,7 @@
 
 #include "infer_request_utils.hpp"
 
+#include <climits>
 #include <limits>
 
 #include "logging.hpp"
@@ -79,10 +80,13 @@ void ov::npuw::util::copy_by_planes(ov::SoPtr<ov::ITensor> src_tensor, ov::SoPtr
     const auto num_planes = src_tensor->get_shape()[H];
     const auto num_rows = src_tensor->get_shape()[S];
     const auto num_elems = src_tensor->get_shape()[E];
-    const auto row_bytes = ov::util::get_memory_size(src_tensor->get_element_type(), num_elems);
+    const auto& src_type = src_tensor->get_element_type();
+    const auto row_bytes = ov::util::get_memory_size(src_type, num_elems);
 
-    const auto elem_size = src_tensor->get_element_type().size();
+    const auto elem_size = src_type.size();
     const bool dense_inner = src_strides[E] == elem_size && dst_strides[E] == elem_size;
+    OPENVINO_ASSERT(dense_inner || src_type.bitwidth() >= CHAR_BIT,
+                    "Sub-byte tensors must have a dense innermost axis");
 
     if (dense_inner && src_strides[S] == row_bytes && dst_strides[S] == row_bytes) {
         // Rows are packed back to back in both tensors, so a whole plane is one contiguous run
@@ -136,9 +140,12 @@ void ov::npuw::util::copy_columns_by_row_chunks(ov::SoPtr<ov::ITensor> src, ov::
     const auto H = src_shape[2];
     const auto W = src_shape[3];
 
-    const auto elem_size = src->get_element_type().size();
+    const auto& src_type = src->get_element_type();
+    const auto elem_size = src_type.size();
     const bool dense_inner = src_strides[3] == elem_size && dst_strides[3] == elem_size;
-    const size_t chunk_byte_size = ov::util::get_memory_size(src->get_element_type(), W);
+    OPENVINO_ASSERT(dense_inner || src_type.bitwidth() >= CHAR_BIT,
+                    "Sub-byte tensors must have a dense innermost axis");
+    const size_t chunk_byte_size = ov::util::get_memory_size(src_type, W);
 
     const auto* src_p = static_cast<uint8_t*>(src->data());
     auto* dst_p = static_cast<uint8_t*>(dst->data());
