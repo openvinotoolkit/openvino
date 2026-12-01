@@ -267,7 +267,7 @@ NodeTuple apply_rotary(const std::shared_ptr<ov::Node>& query,
                                                      one,
                                                      false);
         } else {
-            past_len = get_dimensions(op_inputs[4].get_node_shared_ptr(), {3});
+            past_len = get_dimensions(std::make_shared<v3::ShapeOf>(op_inputs[4]), {3});
         }
     }
     const auto positions = std::make_shared<v4::Range>(std::make_shared<v0::Squeeze>(zero),
@@ -429,8 +429,9 @@ std::shared_ptr<ov::Node> attention_mask_from_indices(const ov::Output<ov::Node>
                                                        false);
     const auto greater_eq = std::make_shared<v1::GreaterEqual>(base, tail_range_indices);
     std::shared_ptr<ov::Node> tail_range_mask =
-        std::make_shared<v1::Multiply>(std::make_shared<v0::Convert>(greater_eq, type),
-                                       v0::Constant::create(type, ov::Shape{}, {mask_filter_value}));
+        std::make_shared<v1::Select>(greater_eq,
+                                     v0::Constant::create(type, ov::Shape{}, {mask_filter_value}),
+                                     v0::Constant::create(type, ov::Shape{}, {0}));
     tail_range_mask =
         std::make_shared<v0::Unsqueeze>(tail_range_mask, v0::Constant::create(ov::element::i64, ov::Shape{2}, {1, 2}));
 
@@ -443,8 +444,9 @@ std::shared_ptr<ov::Node> attention_mask_from_indices(const ov::Output<ov::Node>
                                                        false);
     const auto less = std::make_shared<v1::Less>(base, head_range_indices);
     std::shared_ptr<ov::Node> mask = std::make_shared<v1::LogicalOr>(less, greater_eq);
-    mask = std::make_shared<v1::Multiply>(std::make_shared<v0::Convert>(mask, type),
-                                          v0::Constant::create(type, ov::Shape{}, {mask_filter_value}));
+    mask = std::make_shared<v1::Select>(mask,
+                                        v0::Constant::create(type, ov::Shape{}, {mask_filter_value}),
+                                        v0::Constant::create(type, ov::Shape{}, {0}));
     // reshape from (batch_size, all_seq_len) to (batch_size, 1, 1, all_seq_len)
     mask = std::make_shared<v0::Unsqueeze>(mask, v0::Constant::create(ov::element::i64, ov::Shape{2}, {1, 2}));
 
@@ -561,7 +563,7 @@ NodeTuple get_attention_mask(const ov::OutputVector& op_inputs,
                                                          one,
                                                          false);
         } else {
-            past_seq_len = get_dimensions(op_inputs[4].get_node_shared_ptr(), {3});
+            past_seq_len = get_dimensions(std::make_shared<v3::ShapeOf>(op_inputs[4]), {3});
         }
     } else {
         past_seq_len = zero;
@@ -602,8 +604,9 @@ NodeTuple get_attention_mask(const ov::OutputVector& op_inputs,
             mask = raw_mask(mask_index, mask_rank.get_length(), type, mask_filter_value);
             const auto mask_shape = mask_index.get_partial_shape();
             if (mask_rank_val == 2 && (mask_shape[1].is_dynamic() || mask_shape[1].get_length() == 1)) {
-                const auto mask_batch = get_dimensions(mask_index.get_node_shared_ptr(), {0});
-                const auto mask_width = get_dimensions(mask_index.get_node_shared_ptr(), {1});
+                const auto mask_shape_of = std::make_shared<v3::ShapeOf>(mask_index);
+                const auto mask_batch = get_dimensions(mask_shape_of, {0});
+                const auto mask_width = get_dimensions(mask_shape_of, {1});
                 const auto dummy_batch =
                     std::make_shared<v1::LogicalOr>(std::make_shared<v1::Equal>(mask_batch, one),
                                                     std::make_shared<v1::Equal>(mask_batch, batch_size));
