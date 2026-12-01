@@ -389,27 +389,14 @@ private:
 
 namespace {
 
-// ---- normalizeM helper -------------------------------------------------------
-
-Dim normalizeM(Dim M) {
-    if (M < 512) {
-        M = rnd_up(M, 16);
-    } else if (M < 1024) {
-        M = rnd_up(M, 32);
-    } else {
-        M = rnd_up(M, 256);
-    }
-    return M;
-}
-
 // ---- Expert-parallel path (bf16 AMX) ----------------------------------------
 
 // The expert-parallel path cuts the rows routed to each gather index into tasks of at most this many rows, and
 // every thread runs whole tasks with a one-core GEMM. Small tasks keep the threads busy when the row counts per
 // gather index differ a lot.
 constexpr size_t kExpertRowsPerTask = 64;
-// normalizeM() rounds a task of at most kExpertRowsPerTask rows up to a multiple of 16, so the tasks need one
-// one-core GEMM per height 16, 32, 48 and 64.
+// utils::normalizeRowsBucket() rounds a task of at most kExpertRowsPerTask rows up to a multiple of 16, so the
+// tasks need one one-core GEMM per height 16, 32, 48 and 64.
 constexpr size_t kTaskHeightStep = 16;
 constexpr size_t kTaskHeights = kExpertRowsPerTask / kTaskHeightStep;
 
@@ -607,7 +594,7 @@ bool GatherMatmulDnnlExecutor::update(const MemoryArgs& memory) {
         m_implType = m_gemvImpl->get_impl_type();
         return true;
     }
-    const Dim M = normalizeM(srcShape[1]);
+    const Dim M = utils::normalizeRowsBucket(srcShape[1]);
     const auto& creatorsMap = BlockedDescCreator::getCommonCreators();
     const auto srcPrc = srcMem->getDesc().getPrecision();
 
@@ -792,7 +779,7 @@ void GatherMatmulDnnlExecutor::execute(const MemoryArgs& memory) {
 
             // Size the GEMM to the rows routed to this gather index (rounded up by normalizeM), not to
             // the full input length: with top-k routing most rows of a full-length GEMM are zero padding.
-            const size_t gemm_rows = normalizeM(num_valid_rows);
+            const size_t gemm_rows = utils::normalizeRowsBucket(num_valid_rows);
             auto& gemmImpl = gemmBySize[gemm_rows];
             if (!gemmImpl) {
                 gemmImpl = createGemm(gemm_rows);
@@ -895,7 +882,7 @@ void GatherMatmulDnnlExecutor::executeExpertParallel(const MemoryArgs& memory,
         uint8_t* const scratchpad = output + m_epOutBytes;
         for (size_t t = next_task.fetch_add(1); t < tasks.size(); t = next_task.fetch_add(1)) {
             const auto& task = tasks[t];
-            const size_t height = normalizeM(task.rows);
+            const size_t height = utils::normalizeRowsBucket(task.rows);
             const auto& gemm = m_epGemms[height / kTaskHeightStep - 1];
             for (size_t m = 0; m < height; m++) {
                 auto* dst_row = input + m * K_size * element_size;
