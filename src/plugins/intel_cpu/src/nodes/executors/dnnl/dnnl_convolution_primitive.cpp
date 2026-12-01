@@ -49,12 +49,9 @@
 #include "post_ops.hpp"
 #include "shape_inference/custom/convolution.hpp"
 #include "thread_pool_imp.hpp"
+#include "utils/arm_isa_support.h"
 #include "utils/debug_capabilities.h"
 #include "utils/general_utils.h"
-
-#if defined(OPENVINO_ARCH_ARM64) && defined(OV_CPU_WITH_ACL)
-#    include "cpu/aarch64/cpu_isa_traits.hpp"
-#endif
 
 namespace ov::intel_cpu {
 
@@ -787,36 +784,28 @@ DnnlShapeAgnosticDataPtr DnnlConvolutionPrimitive::createShapeAgnosticData(const
     dnnl::primitive_desc preselectedPrimitive;
 
 #if defined(OPENVINO_ARCH_ARM64) && defined(OV_CPU_WITH_ACL)
-    // Keep the native implementation whenever it is optimized. On SVE, ACL can leave
-    // some shapes to oneDNN JIT kernels that are absent from the default priority list.
+    // Keep optimized native kernels and explicit implementation priorities. When ACL
+    // declines a shape and oneDNN selects FP16 reference, try an FP32 SVE kernel.
     if (primitiveDesc && (parse_impl_name(primitiveDesc.impl_info_str()) & impl_desc_type::ref) != 0 &&
-        priorities.front() == impl_desc_type::unknown && !undefinedInputShapes && !attrs.fcSemantic &&
-        !attrs.isGrouped && attrs.stride.size() == 2 && !hasPostOp<SumPostOp>(attrs.postOps) &&
-        dnnl::impl::cpu::aarch64::mayiuse(dnnl::impl::cpu::aarch64::sve)) {
+        !attrs.hasCustomImplPriorities && !undefinedInputShapes && !attrs.fcSemantic && !attrs.isGrouped &&
+        attrs.stride.size() == 2 && !hasPostOp<SumPostOp>(attrs.postOps) &&
+        srcDesc->getPrecision() == ov::element::f16 && weiDesc->getPrecision() == ov::element::f16 &&
+        dstDesc->getPrecision() == ov::element::f16 && hasOneDnnSveSupport()) {
         static const std::vector<impl_desc_type> svePriorities{impl_desc_type::unknown,
                                                                impl_desc_type::brgconv,
                                                                impl_desc_type::jit,
-                                                               parse_impl_name("brgconv_1x1:sve_128"),
-                                                               parse_impl_name("jit_1x1:sve_128")};
+                                                               impl_desc_type::brgconv_1x1,
+                                                               impl_desc_type::jit_1x1};
+        auto useFP32 = [](const MemoryDescPtr& desc) {
+            return MemoryDescUtils::convertToDnnlMemoryDesc(desc->cloneWithNewPrecision(ov::element::f32))
+                ->getDnnlDesc();
+        };
+        auto fp32Attributes = createPrimitiveAttrs(attrs, memory, context, memory::data_type::f32);
+        const auto fp32BiasDesc = biasDesc->empty() ? biaDnnlDesc : useFP32(biasDesc);
         auto [svePrimitive, sveAttrId] =
-            selectPrimitive(srcDnnlDesc, biaDnnlDesc, dstDnnlDesc, primitiveAttributes, svePriorities);
-
-        if (!svePrimitive && srcDesc->getPrecision() == ov::element::f16 &&
-            weiDesc->getPrecision() == ov::element::f16 && dstDesc->getPrecision() == ov::element::f16) {
-            auto useFP32 = [](const MemoryDescPtr& desc) {
-                return MemoryDescUtils::convertToDnnlMemoryDesc(desc->cloneWithNewPrecision(ov::element::f32))
-                    ->getDnnlDesc();
-            };
-            auto fp32Attributes = createPrimitiveAttrs(attrs, memory, context, memory::data_type::f32);
-            const auto fp32BiasDesc = biasDesc->empty() ? biaDnnlDesc : useFP32(biasDesc);
-            std::tie(svePrimitive, sveAttrId) =
-                selectPrimitive(useFP32(srcDesc), fp32BiasDesc, useFP32(dstDesc), fp32Attributes, svePriorities);
-            if (svePrimitive) {
-                primitiveAttributes = std::move(fp32Attributes);
-            }
-        }
-
+            selectPrimitive(useFP32(srcDesc), fp32BiasDesc, useFP32(dstDesc), fp32Attributes, svePriorities);
         if (svePrimitive) {
+            primitiveAttributes = std::move(fp32Attributes);
             primitiveDesc = svePrimitive;
             attrId = sveAttrId;
             preselectedPrimitive = std::move(svePrimitive);

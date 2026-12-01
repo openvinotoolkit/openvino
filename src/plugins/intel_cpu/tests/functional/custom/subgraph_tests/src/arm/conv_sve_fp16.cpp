@@ -16,13 +16,20 @@
 #include "openvino/openvino.hpp"
 #include "openvino/runtime/exec_model_info.hpp"
 #include "openvino/runtime/system_conf.hpp"
+#include "transformations/rt_info/primitives_priority_attribute.hpp"
+#include "utils/arm_isa_support.h"
 
 namespace ov::test {
 namespace {
 
-void checkConvolution(size_t inputChannels, size_t outputChannels, bool withBias, bool expectAcl) {
+enum class Kernel { Sve, Acl, Reference };
+
+void checkConvolution(size_t inputChannels, size_t outputChannels, bool withBias, Kernel expectedKernel) {
     if (!ov::with_cpu_sve() || !ov::with_cpu_neon_fp16()) {
         GTEST_SKIP() << "This test requires SVE and FP16 support";
+    }
+    if (expectedKernel != Kernel::Acl && !ov::intel_cpu::hasOneDnnSveSupport()) {
+        GTEST_SKIP() << "This test requires oneDNN SVE support";
     }
 
     constexpr float inputValue = 0.25f;
@@ -38,6 +45,10 @@ void checkConvolution(size_t inputChannels, size_t outputChannels, bool withBias
                                                                 ov::CoordinateDiff{1, 1},
                                                                 ov::CoordinateDiff{1, 1},
                                                                 ov::Strides{1, 1});
+    if (expectedKernel == Kernel::Reference) {
+        conv->get_rt_info().emplace(ov::PrimitivesPriority::get_type_info_static(),
+                                    ov::PrimitivesPriority("cpu:ref_any"));
+    }
     ov::Output<ov::Node> result = conv;
     if (withBias) {
         auto bias = std::make_shared<ov::op::v0::Constant>(ov::element::f32, ov::Shape{1, outputChannels, 1, 1}, 0.5f);
@@ -69,25 +80,35 @@ void checkConvolution(size_t inputChannels, size_t outputChannels, bool withBias
         ++convolutionCount;
         const auto& implementation = info.at(ov::exec_model_info::IMPL_TYPE).as<std::string>();
         EXPECT_EQ(info.at(ov::exec_model_info::RUNTIME_PRECISION).as<ov::element::Type>(), ov::element::f16);
-        if (expectAcl) {
-            EXPECT_NE(implementation.find("_acl"), std::string::npos) << implementation;
-        } else {
+        switch (expectedKernel) {
+        case Kernel::Sve:
             EXPECT_EQ(implementation.find("brgconv"), 0u) << implementation;
+            break;
+        case Kernel::Acl:
+            EXPECT_NE(implementation.find("_acl"), std::string::npos) << implementation;
+            break;
+        case Kernel::Reference:
+            EXPECT_EQ(implementation.find("ref_any"), 0u) << implementation;
+            break;
         }
     }
     EXPECT_EQ(convolutionCount, 1u);
 }
 
 TEST(smoke_ConvSveFP16, SmallConvolutionUsesBrgConv) {
-    checkConvolution(16, 32, false, false);
+    checkConvolution(16, 32, false, Kernel::Sve);
 }
 
 TEST(smoke_ConvSveFP16, SmallConvolutionWithBiasUsesBrgConv) {
-    checkConvolution(16, 32, true, false);
+    checkConvolution(16, 32, true, Kernel::Sve);
 }
 
 TEST(smoke_ConvSveFP16, OptimizedACLConvolutionKeepsFP16) {
-    checkConvolution(64, 64, false, true);
+    checkConvolution(64, 64, false, Kernel::Acl);
+}
+
+TEST(smoke_ConvSveFP16, RespectsExplicitReferencePriority) {
+    checkConvolution(16, 32, false, Kernel::Reference);
 }
 
 }  // namespace
