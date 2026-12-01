@@ -282,20 +282,21 @@ protected:
 
     // Serial NPU golden output; call before the NPU requests under test start so it never overlaps them.
     ov::Tensor expectedOutput(const ov::Tensor& input) {
-        auto golden = npuGoldenCache.getOutput(input);
-        anchorAgainstTemplate(input, golden);
-        return golden;
+        anchorAgainstTemplate(input.get_shape());
+        return npuGoldenCache.getOutput(input);
     }
 
-    // The NPU golden is only trusted after it matches TEMPLATE once per input shape.
-    void anchorAgainstTemplate(const ov::Tensor& input, const ov::Tensor& golden) {
+    // The NPU golden is only trusted after it matches TEMPLATE once per input shape. A fixed seed keeps the anchor
+    // input independent of thread order and equal to the default single-thread input, so its reference is shared.
+    void anchorAgainstTemplate(const ov::Shape& shape) {
         {
             std::lock_guard<std::mutex> lock(anchorMutex);
-            if (!anchoredShapes.insert(input.get_shape().to_string()).second) {
+            if (!anchoredShapes.insert(shape.to_string()).second) {
                 return;
             }
         }
-        compareWithReference(templateCache.getOutput(input), golden);
+        const auto anchorInput = makeInputTensor(createModelByName(selectedModelName), shape, 1);
+        compareWithReference(templateCache.getOutput(anchorInput), npuGoldenCache.getOutput(anchorInput));
     }
 
     ov::Core core;

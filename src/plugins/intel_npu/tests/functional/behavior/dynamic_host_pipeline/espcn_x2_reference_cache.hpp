@@ -140,7 +140,8 @@ private:
         }
     };
 
-    // Covers op types, attributes, connectivity, shapes and constant data, but not the auto-generated node names.
+    // Covers op types, attributes, connectivity, ranks and constant data. Dynamic bounds are left out because they do
+    // not change the output for a concrete input, so model variants that differ only in bounds share references.
     static uint64_t modelHash(const std::shared_ptr<ov::Model>& model) {
         ModelHasher hasher;
         std::unordered_map<const ov::Node*, size_t> index;
@@ -154,11 +155,12 @@ private:
             }
             for (const auto& output : node->outputs()) {
                 hasher.mix(output.get_element_type().to_string());
-                hasher.mix(output.get_partial_shape().to_string());
+                hasher.mixValue(output.get_partial_shape().rank().get_length());
             }
             if (const auto constant = ov::as_type_ptr<ov::op::v0::Constant>(node)) {
+                hasher.mix(constant->get_shape().to_string());
                 hasher.hash = fnv1a64(constant->get_data_ptr(), constant->get_byte_size(), hasher.hash);
-            } else {
+            } else if (!ov::is_type<ov::op::v0::Parameter>(node)) {
                 node->visit_attributes(hasher);
             }
         }
@@ -172,15 +174,14 @@ private:
     }
 
     std::filesystem::path storePath(const ov::Tensor& input, uint64_t inputHash) {
-        const auto modelName = _storeModelName();
         if (!_modelHash) {
-            _modelHash = modelHash(createESPCNX2ModelByName(modelName));
+            _modelHash = modelHash(createESPCNX2ModelByName(_storeModelName()));
         }
         std::string shape;
         for (const auto dim : input.get_shape()) {
             shape += (shape.empty() ? "" : "x") + std::to_string(dim);
         }
-        const auto fileName = modelName + "_" + toHex(*_modelHash) + "_in" + shape + "_" + toHex(inputHash) + ".bin";
+        const auto fileName = "ESPCN_x2_" + toHex(*_modelHash) + "_in" + shape + "_" + toHex(inputHash) + ".bin";
         return std::filesystem::path(ov::test::utils::NpuTestEnvConfig::getInstance().IE_NPU_TESTS_DUMP_PATH) /
                fileName;
     }
