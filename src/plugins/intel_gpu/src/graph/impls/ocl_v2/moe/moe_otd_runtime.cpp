@@ -48,7 +48,8 @@ void fill_weights_memory(cldnn::stream& exec_stream, ParallelWeightReader& weigh
     auto* perf = get_perf_counters();
     // Sources and slots outlive the device copies
     const bool blocking = exec_stream.get_queue_type() != cldnn::QueueTypes::in_order;
-    std::vector<uint8_t> payload;
+    // Kept between the loads: a fresh buffer is zero-filled and page-faulted for every miss
+    thread_local std::vector<uint8_t> payload;
 
     for (const auto& tensor : tensors) {
         if (tensor.source) {
