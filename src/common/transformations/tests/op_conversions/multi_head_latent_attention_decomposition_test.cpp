@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <memory>
 #include <random>
 #include <vector>
@@ -125,12 +126,14 @@ TEST_P(MlaDecompositionTest, MatchesReference) {
     const auto mla = std::make_shared<MultiHeadLatentAttention>(
         OutputVector{q, k, past, seqlens, total},
         MultiHeadLatentAttention::Config{int64_t(N), int64_t(c.v_head_size), int64_t(c.v_offset), 0.25f});
+    mla->set_friendly_name("mla_under_test");
     auto model = std::make_shared<Model>(OutputVector{mla->output(0), mla->output(1)}, params);
 
     pass::Manager manager;
     manager.register_pass<pass::MultiHeadLatentAttentionDecomposition>();
     manager.run_passes(model);
     ASSERT_EQ(count_type(model, MultiHeadLatentAttention::get_type_info_static()), 0u);
+    EXPECT_EQ(model->get_results()[0]->input_value(0).get_node()->get_friendly_name(), "mla_under_test");
     ASSERT_EQ(count_type(model, op::v13::ScaledDotProductAttention::get_type_info_static()), 1u);
     if (c.past_len) {
         EXPECT_EQ(count_type(model, op::v3::ScatterUpdate::get_type_info_static()), c.batch == 1 ? 1u : 0u);
@@ -156,6 +159,13 @@ TEST_P(MlaDecompositionTest, MatchesReference) {
     auto q_data = random(c.batch * c.seq * N * D);
     auto k_data = random(c.batch * c.seq * D);
     auto past_data = random(c.batch * c.past_len * D);
+    // Capacity rows no step ever writes are unspecified: poison them, a read of one must not reach the output.
+    for (size_t b = 0; b < c.batch; ++b) {
+        const int64_t total_rows = c.seqlens_k[b] + 1;
+        const int64_t written_end = (static_cast<int64_t>(c.seq) == c.total ? 0 : total_rows - c.seq) + c.seq;
+        for (int64_t r = written_end; r < static_cast<int64_t>(c.past_len); ++r)
+            std::fill_n(&past_data[(b * c.past_len + r) * D], D, std::numeric_limits<float>::quiet_NaN());
+    }
     auto seqlens_data = c.seqlens_k;
     std::vector<int32_t> total_data{c.total};
 
@@ -208,5 +218,52 @@ INSTANTIATE_TEST_SUITE_P(
     [](const ::testing::TestParamInfo<MlaCase>& info) {
         return info.param.name;
     });
+
+// Structural coverage of both cache writers (ScatterUpdate for batch 1, ScatterNDUpdate for batch > 1): the pass
+// output must match a reference decomposition and carry the MLA node's runtime info on every node it creates.
+class MlaDecompositionStructure : public TransformationTestsF, public ::testing::WithParamInterface<int64_t> {
+protected:
+    static std::pair<ParameterVector, OutputVector> build(int64_t batch, std::shared_ptr<Node>& mla_out) {
+        const auto f32 = element::f32;
+        auto q = std::make_shared<op::v0::Parameter>(f32, PartialShape{batch, -1, 24});
+        auto k = std::make_shared<op::v0::Parameter>(f32, PartialShape{batch, -1, 8});
+        auto past = std::make_shared<op::v0::Parameter>(f32, PartialShape{batch, 1, 16, 8});
+        auto seqlens = std::make_shared<op::v0::Parameter>(element::i32, PartialShape{batch});
+        auto total = std::make_shared<op::v0::Parameter>(element::i32, PartialShape{1});
+        mla_out = std::make_shared<MultiHeadLatentAttention>(OutputVector{q, k, past, seqlens, total},
+                                                             MultiHeadLatentAttention::Config{3, 4, 2, 0.25f});
+        mla_out->set_friendly_name("mla");
+        return {{q, k, past, seqlens, total}, {mla_out->output(0), mla_out->output(1)}};
+    }
+};
+
+TEST_P(MlaDecompositionStructure, DecomposesWithRuntimeInfo) {
+    const auto batch = GetParam();
+    manager.register_pass<pass::MultiHeadLatentAttentionDecomposition>();
+    comparator.enable(FunctionsComparator::CmpValues::RUNTIME_KEYS);
+    {
+        std::shared_ptr<Node> mla;
+        auto [params, outputs] = build(batch, mla);
+        mla->get_rt_info()["mla_marker"] = std::string("kept");
+        model = std::make_shared<Model>(outputs, params);
+    }
+    {
+        std::shared_ptr<Node> mla;
+        auto [params, outputs] = build(batch, mla);
+        struct ReferencePass : pass::MultiHeadLatentAttentionDecomposition {
+            using pass::MultiHeadLatentAttentionDecomposition::decompose;
+        } reference_pass;
+        const auto decomposed = reference_pass.decompose(ov::as_type_ptr<MultiHeadLatentAttention>(mla));
+        decomposed[0].get_node_shared_ptr()->set_friendly_name("mla");
+        decomposed[1].get_node_shared_ptr()->set_friendly_name("mla.1");
+        model_ref = std::make_shared<Model>(decomposed, params);
+        for (const auto& op : model_ref->get_ops()) {
+            if (!ov::is_type<op::v0::Parameter>(op) && !ov::is_type<op::v0::Result>(op))
+                op->get_rt_info()["mla_marker"] = std::string("kept");
+        }
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(MultiHeadLatentAttention, MlaDecompositionStructure, ::testing::Values(1, 2));
 
 }  // namespace
