@@ -860,16 +860,16 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_attention_rotary_past) {
         weights[channel * 192 + 128 + channel] = 1.0f;
     }
     std::vector<float> output(128, 0.0f);
-    output[0] = output[16] = 1.3059827f;
-    output[32] = 2.8876932f;
-    output[64] = output[80] = 1.5606486f;
-    output[96] = 3.3637633f;
+    output[0] = output[16] = 1.2238855f;
+    output[32] = 2.7561154f;
+    output[64] = output[80] = 1.5900258f;
+    output[96] = 3.3828242f;
     std::vector<float> present(640, 0.0f);
     present[192] = -1.1311125f;
     present[208] = -0.8488725f;
     present[224] = 3.0f;
-    present[256] = -2.262225f;
-    present[272] = -1.697745f;
+    present[256] = 0.2063178f;
+    present[272] = -2.8208923f;
     present[288] = 4.0f;
     present[512] = present[528] = 1.0f;
     present[544] = 3.0f;

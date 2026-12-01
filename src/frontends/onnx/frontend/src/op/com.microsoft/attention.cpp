@@ -280,13 +280,14 @@ NodeTuple apply_rotary(const std::shared_ptr<ov::Node>& query,
             past_len = get_dimensions(std::make_shared<v3::ShapeOf>(op_inputs[4]), {3});
         }
     }
-    const auto positions = std::make_shared<v4::Range>(std::make_shared<v0::Squeeze>(zero),
-                                                       std::make_shared<v0::Squeeze>(seq_len),
-                                                       std::make_shared<v0::Squeeze>(one),
-                                                       ov::element::i64);
-    const auto use_positions = std::make_shared<v1::LogicalOr>(std::make_shared<v1::Equal>(past_len, zero),
-                                                               std::make_shared<v1::Equal>(past_len, seq_len));
-    const auto position_values = std::make_shared<v1::Select>(use_positions, positions, past_len);
+    // Rotary position of each current-step token is its absolute index in the sequence:
+    // [past_len, past_len + seq_len). Generated directly by Range (no separate 0-based range
+    // plus an elementwise Add over it), and covers past_len == 0 (no cache) for free.
+    const auto range_stop = std::make_shared<v1::Add>(past_len, seq_len);
+    const auto position_values = std::make_shared<v4::Range>(std::make_shared<v0::Squeeze>(past_len),
+                                                             std::make_shared<v0::Squeeze>(range_stop),
+                                                             std::make_shared<v0::Squeeze>(one),
+                                                             ov::element::i64);
     const auto position_4d =
         std::make_shared<v0::Unsqueeze>(std::make_shared<v0::Convert>(position_values, ov::element::f32),
                                         v0::Constant::create(ov::element::i64, ov::Shape{3}, {0, 1, 3}));
