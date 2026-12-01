@@ -49,7 +49,7 @@ public:
                     count <= indices->size() / sizeof(uint32_t), "Invalid lookahead readback size");
         auto cpu = std::make_shared<std::vector<uint32_t>>(count);
         auto& ocl = dynamic_cast<cldnn::ocl::ocl_stream&>(stream);
-        auto& queue = ocl.get_cl_queue();
+        auto queue = ocl.get_cl_queue();
         auto wait_list = cldnn::ocl::utils::get_cl_events({routed});
         cl::Event readback;
         try {

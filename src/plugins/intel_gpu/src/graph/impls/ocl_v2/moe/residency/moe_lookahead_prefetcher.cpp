@@ -373,7 +373,7 @@ struct ExpertPrefetcher::State {
                             dependencies.insert(dependencies.end(), upload.events.begin(), upload.events.end());
                         }
                         lock.unlock();
-                        std::unordered_map<const cldnn::event*, cl_int> statuses;
+                        std::unordered_map<const cldnn::event*, int32_t> statuses;
                         for (const auto& event : dependencies) {
                             statuses.emplace(event.get(), event_status(event));
                         }
