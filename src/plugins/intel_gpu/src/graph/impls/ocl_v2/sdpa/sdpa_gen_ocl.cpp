@@ -1967,7 +1967,7 @@ void fill_tiling_info(const sdpa_ocl_config_t& config, size_t d_max, SDPAOclTili
                          config.v_i8_convert};
     info.flags = 0;
     for (size_t i = 0; i < sizeof(bits) / sizeof(bits[0]); i++) {
-        info.flags |= bits[i] ? (1u << i) : 0u;
+        info.flags |= bits[i] ? (1U << i) : 0U;
     }
     info.wide_reads = config.wide_reads;
 }
