@@ -34,7 +34,8 @@ from openvino.tools.ovc.logger import init_logger
 from openvino.tools.ovc.telemetry_utils import send_params_info, send_conversion_result, \
     init_ovc_telemetry
 from openvino.tools.ovc.moc_frontend.pytorch_frontend_utils import get_pytorch_decoder, \
-    extract_input_info_from_example, get_pytorch_decoder_for_model_on_disk, can_suggest_dynamo, add_dynamo_hint
+    extract_input_info_from_example, get_pytorch_decoder_for_model_on_disk, can_suggest_dynamo, add_dynamo_hint, \
+    default_dynamo
 from openvino.tools.ovc.moc_frontend.paddle_frontend_utils import paddle_frontend_converter
 
 try:
@@ -474,6 +475,8 @@ def _convert(cli_parser: argparse.ArgumentParser, args, python_api_used):
                     raise AssertionError(
                         "'example_inputs' argument is not recognized, maybe you meant to provide 'example_input'?")
 
+                if args.get("dynamo") is None:
+                    args["dynamo"] = default_dynamo(args['input_model'])
                 suggest_dynamo = can_suggest_dynamo(args['input_model'], args)
                 get_pytorch_decoder(args['input_model'], example_inputs, args)
             if model_framework == "paddle":

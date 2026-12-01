@@ -2967,10 +2967,11 @@ class TestConvertModelDynamo:
         with pytest.raises(Error, match="does not match.*input structure"):
             convert_model(program, example_input={"values": {"a": a, "b": b, "wrong": 2}})
 
-    @pytest.mark.parametrize("as_file", [False, True])
+    @pytest.mark.parametrize("source", ["program", "file", "decoder"])
     @pytest.mark.parametrize("as_keyword", [False, True])
-    def test_exported_program_nested_list_example(self, as_file, as_keyword, tmp_path):
+    def test_exported_program_nested_list_example(self, source, as_keyword, tmp_path):
         from openvino import compile_model, convert_model
+        from openvino.frontend.pytorch.fx_decoder import TorchFXPythonDecoder
 
         class Model(torch.nn.Module):
             def forward(self, values):
@@ -2978,8 +2979,10 @@ class TestConvertModelDynamo:
 
         a, b = torch.ones(3), torch.arange(3, dtype=torch.float32)
         program = torch.export.export(Model(), ([a, b],))
-        if as_file:
+        if source == "file":
             program = _save_exported_program(program, tmp_path)
+        elif source == "decoder":
+            program = TorchFXPythonDecoder.from_exported_program(program)
         example = {"values": [a, b]} if as_keyword else ([a, b],)
         converted = convert_model(program, example_input=example)
         if as_keyword:
@@ -2987,7 +2990,8 @@ class TestConvertModelDynamo:
         result = compile_model(converted, "CPU", default_cfg)([a.numpy(), b.numpy()])[0]
         np.testing.assert_array_equal(result, (a - b).numpy())
 
-    def test_exported_program_cli_input_checks_bounds(self, tmp_path):
+    @pytest.mark.parametrize("raw_cli_input", [False, True])
+    def test_exported_program_cli_input_checks_bounds(self, raw_cli_input, tmp_path):
         from argparse import Namespace
         from openvino.tools.ovc.cli_parser import _InputCutInfo
         from openvino.tools.ovc.error import Error
@@ -2999,17 +3003,20 @@ class TestConvertModelDynamo:
 
         path = tmp_path / "model.pt2"
         torch.export.save(torch.export.export(Model(), (torch.ones(3, 2),)), path)
+        input_specs = "x[?,2]" if raw_cli_input else [_InputCutInfo("x", PartialShape([-1, 2]), None, None)]
         argv = Namespace(input_model=str(path),
-                         input=[_InputCutInfo("x", PartialShape([-1, 2]), None, None)],
+                         input=input_specs,
                          framework=None,
-                         share_weights=True)
+                         share_weights=True,
+                         is_python_api_used=not raw_cli_input)
 
         with pytest.raises(Error, match="not contained in the exported shape"):
             get_pytorch_decoder_for_model_on_disk(argv, {})
 
-    @pytest.mark.parametrize("as_file", [False, True])
-    def test_exported_program_preserves_specialized_input_shape(self, as_file, tmp_path):
+    @pytest.mark.parametrize("source", ["program", "file", "decoder"])
+    def test_exported_program_preserves_specialized_input_shape(self, source, tmp_path):
         from openvino import convert_model, compile_model
+        from openvino.frontend.pytorch.fx_decoder import TorchFXPythonDecoder
         from openvino.tools.ovc.error import Error
 
         class Model(torch.nn.Module):
@@ -3018,19 +3025,22 @@ class TestConvertModelDynamo:
 
         example = torch.ones(3, 2)
         program = torch.export.export(Model(), (example,))
-        if as_file:
+        if source == "file":
             program = _save_exported_program(program, tmp_path)
         for options in ({}, {"example_input": example}, {"example_input": example, "input": [("x", Type.f32)]}):
             ov_model = convert_model(program, **options)
             assert ov_model.input(0).get_partial_shape() == PartialShape([3, 2])
             actual = compile_model(ov_model, "CPU")([example.numpy()])[0]
             np.testing.assert_array_equal(actual, Model()(example).numpy())
+        def source_model():
+            return TorchFXPythonDecoder.from_exported_program(program) if source == "decoder" else program
+
         with pytest.raises(Error, match="not contained in the exported shape"):
-            convert_model(program, input=PartialShape([-1, 2]), dynamo=True)
-        assert convert_model(program, input={"0": PartialShape([3, 2])}, dynamo=True).input(0).get_partial_shape() == \
-            PartialShape([3, 2])
+            convert_model(source_model(), input=PartialShape([-1, 2]), dynamo=True)
+        assert convert_model(source_model(), input={"0": PartialShape([3, 2])},
+                             dynamo=True).input(0).get_partial_shape() == PartialShape([3, 2])
         with pytest.raises(Error, match="not contained in the exported shape"):
-            convert_model(program, input={"0": PartialShape([-1, 2])}, dynamo=True)
+            convert_model(source_model(), input={"0": PartialShape([-1, 2])}, dynamo=True)
 
     def test_exported_program_retains_symbolic_dimensions(self):
         from openvino import convert_model, compile_model
@@ -3299,6 +3309,23 @@ class TestConvertModelDynamo:
         converted = convert_model(scripted, example_input=example, dynamo=False)
         result = compile_model(converted, "CPU", default_cfg)([example.numpy()])
         np.testing.assert_array_equal(result[0], example.numpy())
+
+    @pytest.mark.parametrize("version,expected", [
+        ("2.15.1+cpu", False), ("2.16.0.dev20261201+cpu", True), ("2.16.0", True), ("3.0.0", True)])
+    def test_default_dynamo_depends_on_torch_version(self, monkeypatch, version, expected):
+        from openvino import convert_model
+        from openvino.tools.ovc.error import Error
+        from openvino.tools.ovc.moc_frontend.pytorch_frontend_utils import default_dynamo
+
+        model = aten_relu()
+        monkeypatch.setattr(torch, "__version__", version)
+        assert default_dynamo(model) is expected
+        assert default_dynamo(torch.jit.script(model)) is False
+        if expected:
+            with pytest.raises(Error, match="example_input is required when dynamo=True"):
+                convert_model(model)
+        else:
+            convert_model(model, example_input=torch.ones(2, 4))
 
     def test_export_failure_is_not_retried_with_torchscript(self, monkeypatch):
         from openvino import convert_model

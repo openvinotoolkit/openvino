@@ -203,7 +203,8 @@ Using the ``dynamo`` parameter
 
 Instead of calling ``torch.export.export`` manually, you can pass ``dynamo=True`` to
 ``openvino.convert_model`` and it will use ``torch.export`` internally. This approach
-requires ``example_input`` and PyTorch >= 2.6:
+requires ``example_input`` and PyTorch >= 2.6. With PyTorch >= 2.16, which removes
+TorchScript, ``dynamo=True`` is the default for ``torch.nn.Module`` objects:
 
 .. code-block:: py
    :force:

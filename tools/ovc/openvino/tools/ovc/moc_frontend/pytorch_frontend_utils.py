@@ -11,7 +11,8 @@ import numpy as np
 
 # pylint: disable=no-name-in-module,import-error
 from openvino import Tensor, PartialShape
-from openvino.tools.ovc.cli_parser import input_to_input_cut_info, single_input_to_input_cut_info, _InputCutInfo
+from openvino.tools.ovc.cli_parser import input_to_input_cut_info, parse_inputs, single_input_to_input_cut_info, \
+    _InputCutInfo
 from openvino.tools.ovc.error import Error
 
 
@@ -218,7 +219,8 @@ def get_pytorch_decoder(model, example_inputs, args):
         raise Error("torch.export does not support torch.jit.ScriptFunction; pass dynamo=False to use TorchScript.")
     use_dynamo = dynamo and isinstance(model, torch.nn.Module)
     is_exported = TorchFXPythonDecoder is not None and isinstance(model, torch.export.ExportedProgram)
-    inputs = prepare_torch_inputs(example_inputs, preserve_lists=use_dynamo or is_exported)
+    is_exported_decoder = getattr(model, "_is_exported_program", False)
+    inputs = prepare_torch_inputs(example_inputs, preserve_lists=use_dynamo or is_exported or is_exported_decoder)
     if use_dynamo and inputs is None:
         raise Error("example_input is required when dynamo=True; pass dynamo=False to use TorchScript.")
     elif use_dynamo and (TorchFXPythonDecoder is None or not hasattr(getattr(torch.export, "Dim", None), "AUTO")):
@@ -310,6 +312,8 @@ def get_pytorch_decoder(model, example_inputs, args):
                 module_extensions=extract_module_extensions(args))
     else:
         decoder = model
+        if is_exported_decoder and args.get("input") is not None and example_inputs is None:
+            _validate_exported_input_shapes(decoder, _input_specs_for_validation(args["input"]))
     args['input_model'] = decoder
     ei = getattr(decoder, "_example_input", None)
     if ei is not None:
@@ -437,6 +441,8 @@ def get_pytorch_decoder_for_model_on_disk(argv, args):
             input_specs = getattr(argv, "input", None)
             if input_specs is None:
                 input_specs = args.get("input")
+            if isinstance(input_specs, str) and not getattr(argv, "is_python_api_used", True):
+                input_specs = parse_inputs(input_specs)
             if input_specs is not None:
                 _validate_exported_input_shapes(argv.input_model, _input_specs_for_validation(input_specs))
         argv.framework = 'pytorch'
@@ -505,6 +511,16 @@ def _torchscript_input_aliases(model):
         return {}
     # TorchScript schema names and graph debug names identify the same inputs.
     return {model.get_input_debug_name(i): argument.name for i, argument in enumerate(schema.arguments)}
+
+
+def default_dynamo(model):
+    torch = sys.modules.get("torch")
+    if torch is None or not isinstance(model, torch.nn.Module) or isinstance(
+            model, (getattr(torch.jit, "ScriptModule", ()), getattr(torch.jit, "ScriptFunction", ()))):
+        return False
+    # PyTorch 2.16 removes TorchScript, so torch.export is the only conversion path.
+    match = re.match(r"(\d+)\.(\d+)", str(getattr(torch, "__version__", "")))
+    return match is not None and (int(match.group(1)), int(match.group(2))) >= (2, 16)
 
 
 def can_suggest_dynamo(model, args):
