@@ -2105,7 +2105,9 @@ public:
                             copy_events.push_back(demand_event);
                         }
                         if (!partition->inflight_pairs.empty() || !partition->missing_pairs.empty()) {
-                            { dynamic_cast<cldnn::ocl::ocl_stream&>(stream).enqueue_external_barrier(copy_events); }
+                            {
+                                dynamic_cast<cldnn::ocl::ocl_stream&>(stream).enqueue_external_barrier(copy_events);
+                            }
                             pass_a = false;
                             { ret_event = enqueue_pairs(dependencies, indices, pending_memory); }
                         }
