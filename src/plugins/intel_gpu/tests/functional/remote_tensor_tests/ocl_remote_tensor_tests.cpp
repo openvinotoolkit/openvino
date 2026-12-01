@@ -5,7 +5,6 @@
 #ifdef OV_GPU_WITH_OCL_RT
 
 #include <algorithm>
-#include <array>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -2848,12 +2847,12 @@ TEST(RemoteTensor, smoke_RejectRoiCopyToInsufficientShape) {
     auto context = core.get_default_context(ov::test::utils::DEVICE_GPU);
     const auto type = ov::element::u8;
     const ov::Shape shape{2, 4};
-    std::array<uint8_t, 8> input{11, 22, 33, 44, 55, 66, 77, 88};
+    std::vector<uint8_t> input{11, 22, 33, 44, 55, 66, 77, 88};
     auto source = context.create_tensor(type, shape);
     source.copy_from(ov::Tensor(type, shape, input.data()));
     ov::RemoteTensor roi(source, {0, 1}, {2, 3});
 
-    const std::array<uint8_t, 8> initial{99, 99, 99, 99, 99, 99, 99, 99};
+    const std::vector<uint8_t> initial(8, 99);
     auto output = initial;
     // Keep enough backing storage while testing rejection of the logical shape.
     ov::Tensor smaller(type, {2, 1}, output.data());
@@ -2863,15 +2862,15 @@ TEST(RemoteTensor, smoke_RejectRoiCopyToInsufficientShape) {
     ov::Tensor larger(type, shape, output.data());
     roi.copy_to(larger);
     EXPECT_EQ(larger.get_shape(), shape);
-    EXPECT_EQ(output, (std::array<uint8_t, 8>{22, 33, 99, 99, 66, 77, 99, 99}));
+    EXPECT_EQ(output, (std::vector<uint8_t>{22, 33, 99, 99, 66, 77, 99, 99}));
 
     const ov::Shape expanded_shape{1, 2, 2};
     roi.set_shape(expanded_shape);
-    std::array<uint8_t, 4> expanded_output{};
+    std::vector<uint8_t> expanded_output(4);
     ov::Tensor expanded(type, expanded_shape, expanded_output.data());
     roi.copy_to(expanded);
     EXPECT_EQ(expanded.get_shape(), expanded_shape);
-    EXPECT_EQ(expanded_output, (std::array<uint8_t, 4>{22, 33, 66, 77}));
+    EXPECT_EQ(expanded_output, (std::vector<uint8_t>{22, 33, 66, 77}));
 }
 
 TEST(RemoteTensor, smoke_CopyRoiWithStridedHostTensor) {
@@ -2881,25 +2880,47 @@ TEST(RemoteTensor, smoke_CopyRoiWithStridedHostTensor) {
     const ov::Shape shape{2, 2};
     const ov::Strides host_strides{4, 2};
     const ov::Shape owner_shape{2, 4};
-    std::array<uint8_t, 8> initial{};
+    std::vector<uint8_t> initial(8);
     auto owner = context.create_tensor(type, owner_shape);
     owner.copy_from(ov::Tensor(type, owner_shape, initial.data()));
     ov::RemoteTensor roi(owner, {0, 1}, {2, 3});
 
-    std::array<uint8_t, 8> strided_input{11, 99, 13, 99, 21, 99, 23, 99};
+    std::vector<uint8_t> strided_input{11, 99, 13, 99, 21, 99, 23, 99};
     roi.copy_from(ov::Tensor(type, shape, strided_input.data(), host_strides));
-    std::array<uint8_t, 4> dense_output{};
+    std::vector<uint8_t> dense_output(4);
     ov::Tensor dense(type, shape, dense_output.data());
     roi.copy_to(dense);
-    EXPECT_EQ(dense_output, (std::array<uint8_t, 4>{11, 13, 21, 23}));
+    EXPECT_EQ(dense_output, (std::vector<uint8_t>{11, 13, 21, 23}));
 
-    std::array<uint8_t, 4> dense_input{31, 33, 41, 43};
+    std::vector<uint8_t> dense_input{31, 33, 41, 43};
     roi.copy_from(ov::Tensor(type, shape, dense_input.data()));
-    std::array<uint8_t, 8> strided_output{};
-    strided_output.fill(99);
+    std::vector<uint8_t> strided_output(8, 99);
     ov::Tensor strided(type, shape, strided_output.data(), host_strides);
     roi.copy_to(strided);
-    EXPECT_EQ(strided_output, (std::array<uint8_t, 8>{31, 99, 33, 99, 41, 99, 43, 99}));
+    EXPECT_EQ(strided_output, (std::vector<uint8_t>{31, 99, 33, 99, 41, 99, 43, 99}));
+}
+
+TEST(RemoteTensor, smoke_CopyPackedRowsWithHostStride) {
+    ov::Core core;
+    auto context = core.get_default_context(ov::test::utils::DEVICE_GPU);
+    const auto type = ov::element::u4;
+    const ov::Shape shape{2, 4};
+    const ov::Strides host_strides{3, 1};
+    auto remote = context.create_tensor(type, shape);
+
+    std::vector<uint8_t> strided_input{0x12, 0x34, 0x99, 0x56, 0x78, 0x99};
+    remote.copy_from(ov::Tensor(type, shape, strided_input.data(), host_strides));
+    std::vector<uint8_t> dense_output(4);
+    ov::Tensor dense(type, shape, dense_output.data());
+    remote.copy_to(dense);
+    EXPECT_EQ(dense_output, (std::vector<uint8_t>{0x12, 0x34, 0x56, 0x78}));
+
+    std::vector<uint8_t> dense_input{0x87, 0x65, 0x43, 0x21};
+    remote.copy_from(ov::Tensor(type, shape, dense_input.data()));
+    std::vector<uint8_t> strided_output(6, 0x99);
+    ov::Tensor strided(type, shape, strided_output.data(), host_strides);
+    remote.copy_to(strided);
+    EXPECT_EQ(strided_output, (std::vector<uint8_t>{0x87, 0x65, 0x99, 0x43, 0x21, 0x99}));
 }
 
 TEST(RemoteTensor, smoke_CopyEmptyRoiWithoutHostBuffer) {
@@ -2907,7 +2928,7 @@ TEST(RemoteTensor, smoke_CopyEmptyRoiWithoutHostBuffer) {
     auto context = core.get_default_context(ov::test::utils::DEVICE_GPU);
     const auto type = ov::element::u8;
     const ov::Shape shape{2, 2};
-    std::array<uint8_t, 4> initial{11, 13, 21, 23};
+    std::vector<uint8_t> initial{11, 13, 21, 23};
     auto owner = context.create_tensor(type, shape);
     owner.copy_from(ov::Tensor(type, shape, initial.data()));
     ov::RemoteTensor roi(owner, {0, 1}, {2, 1});
@@ -2916,7 +2937,7 @@ TEST(RemoteTensor, smoke_CopyEmptyRoiWithoutHostBuffer) {
     EXPECT_NO_THROW(roi.copy_from(empty_host));
     EXPECT_NO_THROW(roi.copy_to(empty_host));
 
-    std::array<uint8_t, 4> output{};
+    std::vector<uint8_t> output(4);
     ov::Tensor host(type, shape, output.data());
     owner.copy_to(host);
     EXPECT_EQ(output, initial);
