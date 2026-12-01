@@ -7,6 +7,7 @@
 
 #include "adaptive/goal.hpp"
 #include <atomic>
+#include <chrono>
 #include <filesystem>
 #include <map>
 #include <optional>
@@ -215,6 +216,8 @@ struct DeviceSelectionPolicy {
     bool                                      reserve_device = true;
     // the utilization the caller already read and adjusted, compared with the thresholds instead of a new reading
     std::optional<std::unordered_map<std::string, float>> utilizations;
+    // the latency of the model on each device from its past inferences, used when every candidate is over its threshold
+    std::optional<std::unordered_map<std::string, std::chrono::microseconds>> latencies;
 };
 
 // What the queries of the AUTO compiled model need from the first compiled model, taken once so that no compiled model

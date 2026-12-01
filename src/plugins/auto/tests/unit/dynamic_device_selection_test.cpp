@@ -253,6 +253,31 @@ public:
             });
     }
 
+    // Keeps every policy handed to select_device() instead of pinning a target, to check what the schedule passes in.
+    void capture_selection_policies() {
+        ON_CALL(*plugin, select_device)
+            .WillByDefault([this](const std::vector<DeviceInformation>& meta_devices,
+                                  const std::string&,
+                                  unsigned int,
+                                  const ov::auto_plugin::DeviceSelectionPolicy& policy,
+                                  const std::optional<DeviceInformation>&) {
+                std::lock_guard<std::mutex> lock(m_policies_mutex);
+                m_captured_policies.push_back(policy);
+                return meta_devices.front();
+            });
+    }
+
+    size_t policies_carrying_latency(const std::string& device) {
+        std::lock_guard<std::mutex> lock(m_policies_mutex);
+        size_t found = 0;
+        for (const auto& policy : m_captured_policies) {
+            if (policy.latencies && policy.latencies->count(device) > 0) {
+                found++;
+            }
+        }
+        return found;
+    }
+
     void run_inferences(const std::shared_ptr<ov::ICompiledModel>& compiled_model, size_t count) {
         std::shared_ptr<ov::IAsyncInferRequest> infer_request;
         OV_ASSERT_NO_THROW(infer_request = compiled_model->create_infer_request());
@@ -294,6 +319,8 @@ public:
     }
 
     std::atomic<size_t> m_select_device_count{0};
+    std::mutex m_policies_mutex;
+    std::vector<ov::auto_plugin::DeviceSelectionPolicy> m_captured_policies;
 };
 
 TEST_F(AutoDynamicDeviceSelectionTest, disabled_by_default_keeps_more_than_one_worker) {
@@ -1831,5 +1858,26 @@ TEST_F(AutoDynamicDeviceSelectionTest, without_dynamic_adaptive_the_selection_is
     std::shared_ptr<ov::ICompiledModel> compiled_model;
     OV_ASSERT_NO_THROW(compiled_model = plugin->compile_model(model, config));
     run_inferences(compiled_model, 4);
+}
+TEST_F(AutoDynamicDeviceSelectionTest, the_selection_carries_the_latency_measured_on_the_serving_device) {
+    // a threshold turns the per inference selection on; with no telemetry reading nothing is excluded
+    config.insert(ov::intel_auto::devices_utilization_threshold(std::map<std::string, unsigned>{{"GPU.0", 80}}));
+    capture_selection_policies();
+    std::shared_ptr<ov::ICompiledModel> compiled_model;
+    OV_ASSERT_NO_THROW(compiled_model = plugin->compile_model(model, config));
+    run_inferences(compiled_model, 6);
+    // every dispatch after the first inference hands the GPU.0 history to the selection
+    EXPECT_GE(policies_carrying_latency("GPU.0"), 4u);
+}
+
+TEST_F(AutoDynamicDeviceSelectionTest, the_adaptive_proposal_carries_the_estimate_of_the_home_device) {
+    config.insert(ov::intel_auto::devices_utilization_threshold(std::map<std::string, unsigned>{{"GPU.0", 80}}));
+    config["AUTO_DYNAMIC_ADAPTIVE"] = std::string("ON");
+    capture_selection_policies();
+    std::shared_ptr<ov::ICompiledModel> compiled_model;
+    OV_ASSERT_NO_THROW(compiled_model = plugin->compile_model(model, config));
+    run_inferences(compiled_model, 12);
+    // the proposal that ranks devices over their thresholds gets the estimate, which needs three samples
+    EXPECT_GE(policies_carrying_latency("GPU.0"), 3u);
 }
 }  // namespace ov::test

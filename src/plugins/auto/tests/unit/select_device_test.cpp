@@ -695,6 +695,23 @@ TEST_F(SelectDeviceThresholdBeforePerfCurveTableTest, leastLoadedDeviceIsSelecte
     plugin->unregister_priority(0, result.unique_name);
 }
 
+TEST_F(SelectDeviceThresholdBeforePerfCurveTableTest, fastestMeasuredDeviceIsSelectedWhenAllExceedThresholds) {
+    std::string netPrecision = "FP32";
+    std::vector<DeviceInformation> devices = {{"CPU", {}, -1, "01", "CPU_01", 1}, {"NPU", {}, -1, "01", "NPU_01", 2}};
+    std::unordered_map<std::string, unsigned> thresholds = {{"CPU", 20}, {"NPU", 20}};
+    std::unordered_map<std::string, std::chrono::microseconds> latencies = {{"CPU", std::chrono::microseconds(2000)},
+                                                                             {"NPU", std::chrono::microseconds(5000)}};
+    deviceUtilization = {{"CPU", 90.f}, {"NPU", 40.f}};
+
+    // Both exceed their thresholds; CPU has the lower measured latency although NPU is less loaded.
+    ov::auto_plugin::DeviceSelectionPolicy policy;
+    policy.utilization_thresholds = thresholds;
+    policy.latencies = latencies;
+    auto result = plugin->select_device(devices, netPrecision, 0, policy, {});
+    EXPECT_EQ(result.unique_name, "CPU_01");
+    plugin->unregister_priority(0, result.unique_name);
+}
+
 TEST_F(SelectDeviceThresholdBeforePerfCurveTableTest, priorityOrderBreaksTieWhenAllExceedThresholds) {
     std::string netPrecision = "FP32";
     // an explicit priority list is needed, the default order puts CPU behind every other device

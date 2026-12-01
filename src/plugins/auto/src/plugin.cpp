@@ -1057,18 +1057,36 @@ DeviceInformation Plugin::select_device(const std::vector<DeviceInformation>& me
             }
 
             if (threshold_filtered_devices.empty()) {
-                // Nothing is under its threshold, so take the device with the lowest absolute utilization instead of
-                // the highest priority one. Every candidate has a known utilization here (only those were excluded),
-                // and std::min_element keeps the priority order on ties.
-                last_device = *std::min_element(valid_devices.begin(),
-                                                valid_devices.end(),
-                                                [&](const DeviceInformation& a, const DeviceInformation& b) {
-                                                    return device_utilizations.at(a.device_name) <
-                                                           device_utilizations.at(b.device_name);
-                                                });
-                LOG_DEBUG_TAG("All candidate devices exceed their utilization thresholds. Falling back to the least "
-                              "loaded one: %s",
-                              last_device.device_name.c_str());
+                // Nothing is under its threshold: take the device with the lowest measured latency of this model,
+                // or the least loaded one when none has one. std::min_element keeps the priority order on ties.
+                std::list<DeviceInformation> measured_devices;
+                for (const auto& device : valid_devices) {
+                    if (selection_policy.latencies && selection_policy.latencies->count(device.device_name) > 0) {
+                        measured_devices.push_back(device);
+                    }
+                }
+                if (!measured_devices.empty()) {
+                    const auto& latencies = *selection_policy.latencies;
+                    last_device = *std::min_element(measured_devices.begin(),
+                                                    measured_devices.end(),
+                                                    [&](const DeviceInformation& a, const DeviceInformation& b) {
+                                                        return latencies.at(a.device_name) <
+                                                               latencies.at(b.device_name);
+                                                    });
+                    LOG_DEBUG_TAG("All candidate devices exceed their utilization thresholds. "
+                                  "Falling back to the fastest measured one: %s",
+                                  last_device.device_name.c_str());
+                } else {
+                    last_device = *std::min_element(valid_devices.begin(),
+                                                    valid_devices.end(),
+                                                    [&](const DeviceInformation& a, const DeviceInformation& b) {
+                                                        return device_utilizations.at(a.device_name) <
+                                                               device_utilizations.at(b.device_name);
+                                                    });
+                    LOG_DEBUG_TAG("All candidate devices exceed their utilization thresholds. "
+                                  "Falling back to the least loaded one: %s",
+                                  last_device.device_name.c_str());
+                }
                 ptr_select_device = &last_device;
             } else {
                 valid_devices = std::move(threshold_filtered_devices);

@@ -780,10 +780,19 @@ AutoSchedule::DynamicSelection AutoSchedule::select_dynamic_device() {
             // every candidate failed recently, retrying one of them early beats failing the inference
             candidates = m_context->m_device_priorities;
         }
+        auto policy = m_context->m_selection_policy;
+        std::unordered_map<std::string, std::chrono::microseconds> latencies;
+        for (const auto& candidate : candidates) {
+            const auto latency = m_instance_stats.latency(ModelInstanceKey(candidate.device_name));
+            if (latency) {
+                latencies[candidate.device_name] = latency->baseline;
+            }
+        }
+        policy.latencies = std::move(latencies);
         selection.device = m_plugin->select_device(candidates,
                                                    m_context->m_model_precision,
                                                    m_context->m_model_priority,
-                                                   m_context->m_selection_policy,
+                                                   policy,
                                                    low_power_device);
     }
     // select_device() reserves nothing in the dynamic selection
@@ -1035,6 +1044,14 @@ AutoSchedule::DynamicSelection AutoSchedule::select_adaptive_device() {
                                            home_slow);
         auto policy = m_context->m_selection_policy;
         policy.utilizations = constraints.readings;
+        // with every candidate over its threshold, select_device() falls back to the fastest device it has measured
+        std::unordered_map<std::string, std::chrono::microseconds> known_latencies;
+        for (const auto& candidate : constraints.candidates) {
+            if (const auto known = m_estimates.latest(candidate.name)) {
+                known_latencies[candidate.name] = known->latency;
+            }
+        }
+        policy.latencies = std::move(known_latencies);
         proposed = m_plugin->select_device(available.empty() ? devices : available,
                                            m_context->m_model_precision,
                                            m_context->m_model_priority,
