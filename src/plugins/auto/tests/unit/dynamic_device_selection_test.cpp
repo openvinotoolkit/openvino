@@ -1743,7 +1743,7 @@ TEST_F(AutoDynamicInactiveDeviceReleaseTest, inactive_device_is_kept_without_com
 
 TEST_F(AutoDynamicDeviceSelectionTest, adaptive_level_does_not_follow_a_proposal_of_another_device) {
     config.insert(ov::intel_auto::devices_utilization_threshold(std::map<std::string, unsigned>{{"GPU.0", 80}}));
-    config.insert({"AUTO_ADAPTIVE_LEVEL", "ROUTE"});
+    config.insert({"AUTO_ADAPTIVE_LEVEL", "ON"});
     // the selection proposes the CPU after the first inference, but nothing says the CPU is faster, so it is never
     // compiled
     expect_selected_devices({"GPU.0", "GPU.0", "CPU", "CPU"});
@@ -1759,7 +1759,7 @@ TEST_F(AutoDynamicDeviceSelectionTest, adaptive_level_does_not_follow_a_proposal
 
 TEST_F(AutoDynamicDeviceSelectionTest, adaptive_level_keeps_a_device_over_its_threshold_that_is_not_slower) {
     config.insert(ov::intel_auto::devices_utilization_threshold(std::map<std::string, unsigned>{{"GPU.0", 80}}));
-    config.insert({"AUTO_ADAPTIVE_LEVEL", "ROUTE"});
+    config.insert({"AUTO_ADAPTIVE_LEVEL", "ON"});
     expect_selected_devices({"GPU.0", "GPU.0", "CPU", "CPU"});
     auto over_threshold = std::make_shared<std::atomic<bool>>(false);
     mock_gpu0_over_threshold(over_threshold);
@@ -1781,9 +1781,9 @@ TEST_F(AutoDynamicDeviceSelectionTest, adaptive_level_keeps_a_device_over_its_th
     OV_ASSERT_NO_THROW(infer_request->infer());
 }
 
-TEST_F(AutoDynamicDeviceSelectionTest, full_adaptive_level_probes_another_candidate_with_real_requests) {
+TEST_F(AutoDynamicDeviceSelectionTest, adaptive_level_probes_another_candidate_with_real_requests) {
     config.insert(ov::intel_auto::devices_utilization_threshold(std::map<std::string, unsigned>{{"GPU.0", 80}}));
-    config.insert({"AUTO_ADAPTIVE_LEVEL", "FULL"});
+    config.insert({"AUTO_ADAPTIVE_LEVEL", "ON"});
     expect_selected_devices({"GPU.0"});
     // GPU.0 is never left by the selection, the CPU is compiled for the probe only, once
     EXPECT_CALL(*core,
@@ -1791,20 +1791,6 @@ TEST_F(AutoDynamicDeviceSelectionTest, full_adaptive_level_probes_another_candid
                               ::testing::Matcher<const std::string&>(_),
                               ::testing::Matcher<const ov::AnyMap&>(_)))
         .Times(2);
-    std::shared_ptr<ov::ICompiledModel> compiled_model;
-    OV_ASSERT_NO_THROW(compiled_model = plugin->compile_model(model, config));
-    run_inferences(compiled_model, 40);
-}
-
-TEST_F(AutoDynamicDeviceSelectionTest, route_adaptive_level_does_not_compile_for_a_probe) {
-    config.insert(ov::intel_auto::devices_utilization_threshold(std::map<std::string, unsigned>{{"GPU.0", 80}}));
-    config.insert({"AUTO_ADAPTIVE_LEVEL", "ROUTE"});
-    expect_selected_devices({"GPU.0"});
-    EXPECT_CALL(*core,
-                compile_model(::testing::Matcher<const std::shared_ptr<const ov::Model>&>(_),
-                              ::testing::Matcher<const std::string&>(_),
-                              ::testing::Matcher<const ov::AnyMap&>(_)))
-        .Times(1);
     std::shared_ptr<ov::ICompiledModel> compiled_model;
     OV_ASSERT_NO_THROW(compiled_model = plugin->compile_model(model, config));
     run_inferences(compiled_model, 40);

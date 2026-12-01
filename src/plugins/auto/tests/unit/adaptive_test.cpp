@@ -86,8 +86,8 @@ TEST(DecisionLogTest, summaryHasTheTotalsAndOneLinePerInstance) {
 
 TEST(AdaptiveLevelTest, parsesCaseInsensitively) {
     EXPECT_EQ(parse_adaptive_level("off"), AdaptiveLevel::Off);
-    EXPECT_EQ(parse_adaptive_level("Route"), AdaptiveLevel::Route);
-    EXPECT_EQ(parse_adaptive_level("FULL"), AdaptiveLevel::Full);
+    EXPECT_EQ(parse_adaptive_level("On"), AdaptiveLevel::On);
+    EXPECT_FALSE(parse_adaptive_level("FULL").has_value());
     EXPECT_FALSE(parse_adaptive_level("auto").has_value());
 }
 
@@ -98,8 +98,8 @@ TEST(AdaptiveLevelTest, isAPrivatePropertyOffByDefault) {
     EXPECT_TRUE(std::none_of(supported.begin(), supported.end(), [](const ov::PropertyName& name) {
         return name == adaptive_level.name();
     }));
-    config.set_property(ov::AnyMap{{adaptive_level.name(), "route"}});
-    EXPECT_EQ(config.get_property(adaptive_level), "ROUTE");
+    config.set_property(ov::AnyMap{{adaptive_level.name(), "on"}});
+    EXPECT_EQ(config.get_property(adaptive_level), "ON");
     EXPECT_ANY_THROW(config.set_property(ov::AnyMap{{adaptive_level.name(), "sometimes"}}));
 }
 

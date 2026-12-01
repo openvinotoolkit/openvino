@@ -72,9 +72,9 @@ private:
     // adds the latency of the inference dispatched last to the estimate of its device
     void record_last_inference(Time now);
     std::chrono::milliseconds estimate_validity() const;
-    // compiled, or ROUTE can load it from a cache blob; FULL compiles in the background first
-    bool can_probe(const DeviceName& device, Time now);
-    // FULL: compiles the model for a candidate on another thread, so that no request waits for the compilation
+    // whether the model is already there on the device; ON prepares a new one in the background first
+    bool can_probe(const DeviceName& device);
+    // ON: compiles the model for a candidate on another thread, so that no request waits for the compilation
     void start_background_compile(const DeviceInformation& device, Time now);
     // registers the background compilation once it has finished
     void poll_background_compile(Time now);
@@ -167,8 +167,6 @@ private:
     // the number of inferences recorded per device when its last sample was taken
     std::map<DeviceName, size_t> m_recorded;
     DeviceName m_last_dispatched;
-    // whether a device has a cache blob, and when that was last checked; a blob only appears, so true is kept
-    std::map<DeviceName, std::pair<bool, Time>> m_reloadable;
     std::string m_last_allowed;
     SwitchReason m_last_stay_reason = SwitchReason::Unchanged;
     // keeps the utilization of the devices fresh in the background, only with the adaptive level set

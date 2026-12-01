@@ -931,20 +931,10 @@ void AutoSchedule::update_trigger(bool trouble, const char* reason, const Device
     }
 }
 
-bool AutoSchedule::can_probe(const DeviceName& device, Time now) {
+bool AutoSchedule::can_probe(const DeviceName& device) {
     const auto* context = find_device_context(device);
-    if (context && context->is_ready()) {
-        return true;
-    }
-    if (m_context->m_adaptive_goal.level == AdaptiveLevel::Full) {
-        return false;
-    }
-    // a compilation would stall the requests for far longer than the probe: ROUTE only loads a cached blob
-    auto& checked = m_reloadable[device];
-    if (!checked.first && now - checked.second >= std::chrono::seconds(1)) {
-        checked = {is_reloadable(device), now};
-    }
-    return checked.first;
+    // a probe runs only where the model is already there; ON prepares a new device in the background first
+    return context && context->is_ready();
 }
 
 void AutoSchedule::start_background_compile(const DeviceInformation& device, Time now) {
@@ -1192,12 +1182,12 @@ AutoSchedule::DynamicSelection AutoSchedule::select_adaptive_device() {
             continue;
         }
         const auto* other_context = find_device_context(other.name);
-        if (m_context->m_adaptive_goal.level == AdaptiveLevel::Full && !(other_context && other_context->is_ready()) &&
+        if (m_context->m_adaptive_goal.level == AdaptiveLevel::On && !(other_context && other_context->is_ready()) &&
             exploration.home_run >= m_exploration.config().stable_samples) {
             start_background_compile(info_of(other.name), now);
         }
-        if (!can_probe(other.name, now)) {
-            if (m_exploration.in_round() && m_context->m_adaptive_goal.level == AdaptiveLevel::Full) {
+        if (!can_probe(other.name)) {
+            if (m_exploration.in_round() && m_context->m_adaptive_goal.level == AdaptiveLevel::On) {
                 exploration.waiting++;
             }
             continue;
