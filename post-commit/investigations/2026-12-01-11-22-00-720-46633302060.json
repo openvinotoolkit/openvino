@@ -1,0 +1,44 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-01-11-22-00-720-46633302060",
+  "timestamp": "2026-12-01T11:22:00Z",
+  "run_id": "46633302060",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/46633302060",
+  "workflow_name": "Windows Conditional Compilation (VS 2022, Python 3.11)",
+  "commit_sha": "b2edd8b1c2a3e8679ca56198ea97633d7ab8d0c6",
+  "pr_number": null,
+  "pr_url": null,
+  "author": null,
+  "category": "Infrastructure",
+  "title": "Windows CC build fails with linker out-of-memory errors under high parallelism",
+  "signature": "Windows Release build runs out of memory - compiler fatal error C1060 (out of heap space) and linker fatal error LNK1102 (out of memory) under high parallelism|Infrastructure",
+  "signature_hash": "80cfa127185fbf3e",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Build_And_Run_Collect_Mode",
+      "conclusion": "failure",
+      "symptom": "Ninja build stopped: link.exe failed with LNK1102 fatal error out of memory for multiple targets (ov_subgraphs_dumper_tests.exe, sync_benchmark.exe, ov_subgraphs_dumper.exe, ov_api_conformance_tests.exe)"
+    },
+    {
+      "name": "ci/gha_overall_status_windows_cc",
+      "conclusion": "failure",
+      "symptom": "Overall status check failed because upstream Build_And_Run_Collect_Mode job failed"
+    }
+  ],
+  "key_errors": [
+    "FAILED: C:/actions-runner/_work/openvino/openvino/openvino/bin/intel64/Release/ov_subgraphs_dumper_tests.exe\nLINK : fatal error LNK1102: out of memory",
+    "FAILED: C:/actions-runner/_work/openvino/openvino/openvino/bin/intel64/Release/sync_benchmark.exe\nLINK : fatal error LNK1102: out of memory",
+    "FAILED: C:/actions-runner/_work/openvino/openvino/openvino/bin/intel64/Release/ov_api_conformance_tests.exe\nLINK : fatal error LNK1102: out of memory\nninja: build stopped: subcommand failed."
+  ],
+  "root_cause": "The Windows Conditional Compilation (Collect Mode) job builds with CMAKE_BUILD_PARALLEL_LEVEL=31 on a single Windows runner. With this many concurrent ninja/MSVC link jobs, the runner's available RAM/address space is exhausted during the final link phase of several large test/sample binaries (ov_subgraphs_dumper_tests.exe, sync_benchmark.exe, ov_subgraphs_dumper.exe, ov_api_conformance_tests.exe), causing link.exe to fail with LNK1102 (out of memory). This is a known, recurring infrastructure limitation of the Windows CC runner's memory headroom versus the configured parallelism level, not a code regression introduced by this commit's revert.",
+  "reproduction_steps": "Not reliably reproducible outside CI without the same runner memory constraints. Locally: build with Ninja Multi-Config Release, CMAKE_COMPILE_WARNING_AS_ERROR=ON, and a high -j/CMAKE_BUILD_PARALLEL_LEVEL (e.g., 31) on a machine with limited RAM to trigger the same link.exe out-of-memory condition.",
+  "recommended_actions": [
+    "Reduce CMAKE_BUILD_PARALLEL_LEVEL for the Windows CC (Collect Mode) job, or cap link-step parallelism specifically (e.g., via Ninja pool for link targets) to limit concurrent linker memory usage.",
+    "Increase available memory/swap on the Windows CC runner pool, or move to a larger runner SKU for this job.",
+    "Investigate splitting large conformance/test binaries to reduce per-link memory footprint.",
+    "Add automatic retry-on-LNK1102 logic for this specific job given its high recurrence (29+ occurrences)."
+  ],
+  "prevention_strategies": "Tune parallelism/runner sizing for memory-intensive Windows link steps; consider a dedicated lower-concurrency pool for large binary targets; monitor runner memory usage trends to catch regressions in binary size growth that reduce available headroom.",
+  "historical_context": "This exact signature (Windows Release build out-of-memory during link.exe, LNK1102/C1060 under high parallelism) has recurred 29 times since 2026-11-03, most recently a few hours before this run (2026-12-01T10:20:06Z, run 46622266842). This is the most frequently recorded Infrastructure pattern in the post-commit knowledge base and remains unresolved."
+}
