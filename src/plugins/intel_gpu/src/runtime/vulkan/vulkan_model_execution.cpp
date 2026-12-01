@@ -41,7 +41,9 @@ bool Plugin::supports_runtime_property(const std::string& name) {
 
 void Plugin::register_primitives() {}
 
-void Plugin::validate_custom_layer_config(const ov::AnyMap& /*config*/) {}
+void Plugin::update_config(ExecutionConfig& config, const ov::AnyMap& user_config) {
+    config.set_user_property(user_config, OptionVisibility::RELEASE);
+}
 
 // Model-capable implementations use per-device plugin state for batch metrics.
 // NOLINTNEXTLINE(readability-convert-member-functions-to-static)

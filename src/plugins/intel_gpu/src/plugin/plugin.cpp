@@ -159,11 +159,6 @@ void Plugin::set_property(const ov::AnyMap &config) {
         OPENVINO_ASSERT(supports_runtime_property(name), "[GPU] Property ", name, " is not in a list of supported properties");
     }
 
-    auto update_config = [](ExecutionConfig& config, const ov::AnyMap& user_config) {
-        config.set_user_property(user_config, OptionVisibility::RELEASE);
-        validate_custom_layer_config(user_config);
-    };
-
     auto rest = config;
     if (auto id_map = rest.extract(ov::internal::device_id_map.name()); !id_map.empty()) {
         apply_device_id_map(id_map.mapped().as<std::map<std::string, std::string>>());
@@ -261,7 +256,7 @@ ov::Any Plugin::get_property(const std::string& name, const ov::AnyMap& options)
     OPENVINO_ASSERT(!m_device_map.empty(), "[GPU] Can't get ", name, " property as no supported devices found or an error happened during devices query.\n"
                                            "[GPU] Please check OpenVINO documentation for GPU drivers setup guide.\n");
 
-    if (is_metric(name)) {
+    if (name != ov::internal::emit_hsm_format.name() && is_metric(name)) {
         return get_metric(name, options);
     }
 
@@ -272,6 +267,14 @@ ov::Any Plugin::get_property(const std::string& name, const ov::AnyMap& options)
     OPENVINO_ASSERT(m_configs_map.find(device_id) != m_configs_map.end(), "[GPU] get_property: Couldn't find config for GPU with id ", device_id);
 
     const auto& c = m_configs_map.at(device_id);
+    if (name == ov::internal::emit_hsm_format || name == ov::intel_gpu::export_hsm_format) {
+        if (const auto option = options.find(ov::intel_gpu::export_hsm_format.name()); option != options.end()) {
+            auto config = c;
+            config.set_user_property({*option}, OptionVisibility::RELEASE_INTERNAL);
+            return config.get_export_hsm_format();
+        }
+        return c.get_property(ov::intel_gpu::export_hsm_format.name(), OptionVisibility::RELEASE_INTERNAL).as<bool>();
+    }
     return c.get_property(name, OptionVisibility::RELEASE);
 }
 
@@ -444,6 +447,8 @@ std::vector<ov::PropertyName> Plugin::get_caching_properties() {
         ov::PropertyName{ov::hint::activations_scale_factor.name(), PropertyMutability::RW},
         ov::PropertyName{ov::hint::kv_cache_precision.name(), PropertyMutability::RW},
         ov::PropertyName{ov::intel_gpu::runtime_type.name(), PropertyMutability::RO},
+        // Separate legacy and HSM cache entries.
+        ov::PropertyName{ov::intel_gpu::export_hsm_format.name(), PropertyMutability::RW},
     });
 
     return caching_properties;
@@ -512,6 +517,8 @@ std::vector<ov::PropertyName> Plugin::get_supported_properties() {
 std::vector<ov::PropertyName> Plugin::get_supported_internal_properties() {
     static const auto supported_internal_properties = filter_runtime_properties({
         ov::PropertyName{ov::internal::caching_properties.name(), ov::PropertyMutability::RO},
+        ov::PropertyName{ov::internal::emit_hsm_format.name(), ov::PropertyMutability::RO},
+        ov::PropertyName{ov::intel_gpu::export_hsm_format.name(), ov::PropertyMutability::RW},
         ov::PropertyName{ov::internal::config_device_id.name(), ov::PropertyMutability::WO},
         ov::PropertyName{ov::internal::exclusive_async_requests.name(), ov::PropertyMutability::RW},
         ov::PropertyName{ov::internal::compiled_model_runtime_properties.name(), ov::PropertyMutability::RO},
