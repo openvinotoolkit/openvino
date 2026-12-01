@@ -75,10 +75,12 @@ private:
     bool m_bf16AmxMode = false;
 
     // Expert-parallel path (bf16 AMX). One one-core GEMM per task height (16, 32, 48, 64 rows), and m_epSlots work
-    // areas of m_epSlotBytes in m_tmpInpBuffer: input rows, then output rows, then the GEMM scratchpad.
+    // areas of m_epSlotBytes in m_tmpInpBuffer: input rows, then output rows, then the GEMM scratchpad. Each slot
+    // also has its own single-thread stream in m_epStreams.
     bool m_expertParallelOk = false;
     bool m_epGemmsTried = false;
     std::vector<InnerProductPtr> m_epGemms;
+    std::vector<dnnl::stream> m_epStreams;
     size_t m_epSlots = 0;
     size_t m_epSlotBytes = 0;
     size_t m_epInBytes = 0;

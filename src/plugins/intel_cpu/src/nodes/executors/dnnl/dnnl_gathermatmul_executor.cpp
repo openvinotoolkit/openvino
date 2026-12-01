@@ -5,7 +5,6 @@
 #include "dnnl_gathermatmul_executor.hpp"
 
 #include <oneapi/dnnl/dnnl_common_types.h>
-#include <oneapi/dnnl/dnnl_threadpool.h>
 #include <oneapi/dnnl/dnnl_types.h>
 
 #include <algorithm>
@@ -16,13 +15,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <functional>
 #include <limits>
 #include <memory>
 #include <oneapi/dnnl/dnnl.hpp>
 #include <oneapi/dnnl/dnnl_common.hpp>
-#include <oneapi/dnnl/dnnl_threadpool.hpp>
-#include <oneapi/dnnl/dnnl_threadpool_iface.hpp>
 #include <tuple>
 #include <unordered_map>
 #include <utility>
@@ -136,31 +132,6 @@ static std::pair<size_t, dnnl::memory::data_type> dynQuantParams(uint64_t dq_gro
     return {static_cast<size_t>(dq_group_size), zp_dt};
 }
 
-#if OV_THREAD == OV_THREAD_TBB_ADAPTIVE
-namespace {
-// oneDNN thread pool that runs all work on the calling thread. A one-core inner product executes on a stream
-// over this pool, so it never starts a parallel region of its own.
-class OneThreadPool : public dnnl::threadpool_interop::threadpool_iface {
-public:
-    [[nodiscard]] int get_num_threads() const override {
-        return 1;
-    }
-    [[nodiscard]] bool get_in_parallel() const override {
-        return true;
-    }
-    [[nodiscard]] uint64_t get_flags() const override {
-        return 0;
-    }
-    void parallel_for(int n, const std::function<void(int, int)>& fn) override {
-        for (int i = 0; i < n; i++) {
-            fn(i, n);
-        }
-    }
-    void wait() override {}
-};
-}  // namespace
-#endif
-
 // ---- InnerProduct (oneDNN inner_product wrapper) ----------------------------
 
 class GatherMatmulDnnlExecutor::InnerProduct {
@@ -226,30 +197,19 @@ public:
         };
         dnnl::inner_product_forward::primitive_desc ip_prim_desc;
         if (key.single_thread) {
-#if OV_THREAD == OV_THREAD_TBB_ADAPTIVE
-            // oneDNN picks the kernel and its work split for the concurrency of the creating thread (a thread-local
-            // value), so the primitive is created with a concurrency of one and the previous value is restored.
-            int prev_concurrency = 0;
-            dnnl_threadpool_interop_get_max_concurrency(&prev_concurrency);
-            dnnl_threadpool_interop_set_max_concurrency(1);
-            try {
-                ip_prim_desc = create_prim_desc();
-            } catch (...) {
-                dnnl_threadpool_interop_set_max_concurrency(prev_concurrency);
-                throw;
-            }
-            dnnl_threadpool_interop_set_max_concurrency(prev_concurrency);
+            // oneDNN picks the kernel and its work split for the concurrency of the creating thread, so the
+            // descriptor and the primitive are created with a concurrency of one.
+            const ScopedOneDnnMaxConcurrency one_thread(1);
+            ip_prim_desc = create_prim_desc();
+            m_prim = dnnl::inner_product_forward(ip_prim_desc);
             m_scratch_md = ip_prim_desc.scratchpad_desc();
-#else
-            OPENVINO_THROW("GatherMatmul: the one-core inner product needs the oneDNN threadpool runtime");
-#endif
         } else {
             ip_prim_desc = create_prim_desc();
+            m_prim = dnnl::inner_product_forward(ip_prim_desc);
         }
 
         m_impl_type = parse_impl_name(ip_prim_desc.impl_info_str());
         m_wei_md = ip_prim_desc.weights_desc();
-        m_prim = dnnl::inner_product_forward(ip_prim_desc);
 
         dnnl::memory inp_memory(m_input_md, eng, DNNL_MEMORY_NONE);
         dnnl::memory out_memory(m_output_md, eng, DNNL_MEMORY_NONE);
@@ -291,16 +251,16 @@ public:
     }
 
     // Runs a one-core inner product (key.single_thread) on the calling thread. Several threads may call it on the
-    // same object at the same time: every call builds its own arguments, and each thread uses its own stream and
-    // its own scratchpad of scratchpad_size() bytes.
-    void exec_single_thread(void* src, void* dst, void* weight, void* bias, void* scale, void* zp, void* scratch)
-        const {
-#if OV_THREAD == OV_THREAD_TBB_ADAPTIVE
-        thread_local OneThreadPool one_thread_pool;
-        thread_local dnnl::stream one_thread_stream;
-        if (!one_thread_stream || one_thread_stream.get_engine() != m_eng) {
-            one_thread_stream = dnnl::threadpool_interop::make_stream(m_eng, &one_thread_pool);
-        }
+    // same object at the same time: every call builds its own arguments, and each caller passes its own stream
+    // from get_single_thread_stream() and its own scratchpad of scratchpad_size() bytes.
+    void exec_single_thread(const dnnl::stream& stream,
+                            void* src,
+                            void* dst,
+                            void* weight,
+                            void* bias,
+                            void* scale,
+                            void* zp,
+                            void* scratch) const {
         std::unordered_map<int, dnnl::memory> args;
         args.emplace(DNNL_ARG_SRC, dnnl::memory(m_input_md, m_eng, src));
         args.emplace(DNNL_ARG_DST, dnnl::memory(m_output_md, m_eng, dst));
@@ -317,10 +277,7 @@ public:
         if (!m_scratch_md.is_zero()) {
             args.emplace(DNNL_ARG_SCRATCHPAD, dnnl::memory(m_scratch_md, m_eng, scratch));
         }
-        m_prim.execute(one_thread_stream, args);
-#else
-        OPENVINO_THROW("GatherMatmul: the one-core inner product needs the oneDNN threadpool runtime");
-#endif
+        m_prim.execute(stream, args);
     }
 
     [[nodiscard]] dnnl::memory::desc get_weights_md() const {
@@ -621,7 +578,9 @@ bool GatherMatmulDnnlExecutor::update(const MemoryArgs& memory) {
 }
 
 bool GatherMatmulDnnlExecutor::initExpertParallel(size_t K, size_t N, const ov::element::Type& precision) {
-#if OV_THREAD == OV_THREAD_TBB_ADAPTIVE
+    if (!single_thread_stream_supported()) {
+        return false;
+    }
     if (!m_epGemmsTried) {
         m_epGemmsTried = true;
         std::vector<InnerProductPtr> gemms;
@@ -657,13 +616,15 @@ bool GatherMatmulDnnlExecutor::initExpertParallel(size_t K, size_t N, const ov::
     // execute() runs exactly this many slots, so a slot index always names a valid region, whatever number of
     // threads the parallel region gets.
     m_epSlots = static_cast<size_t>(parallel_get_max_threads());
+    // One stream per slot, made here so that execute() makes none. A slot runs on one thread at a time.
+    if (m_epStreams.size() != m_epSlots) {
+        m_epStreams.clear();
+        m_epStreams.reserve(m_epSlots);
+        for (size_t slot = 0; slot < m_epSlots; slot++) {
+            m_epStreams.push_back(get_single_thread_stream(m_context->getEngine()));
+        }
+    }
     return m_epSlots > 0;
-#else
-    (void)K;
-    (void)N;
-    (void)precision;
-    return false;
-#endif
 }
 
 GatherMatmulDnnlExecutor::InnerProductPtr GatherMatmulDnnlExecutor::createGemm(size_t rows, bool single_thread) const {
@@ -873,6 +834,7 @@ void GatherMatmulDnnlExecutor::executeExpertParallel(const MemoryArgs& memory,
 
     OPENVINO_ASSERT(m_tmpInpBuffer && m_tmpInpBuffer->getSize() >= m_epSlots * m_epSlotBytes,
                     "GatherMatmul: the expert-parallel work areas are not allocated");
+    OPENVINO_ASSERT(m_epStreams.size() == m_epSlots, "GatherMatmul: the expert-parallel streams are not allocated");
     auto* const regions = m_tmpInpBuffer->getDataAs<uint8_t>();
 
     std::atomic<size_t> next_task{0};
@@ -880,6 +842,7 @@ void GatherMatmulDnnlExecutor::executeExpertParallel(const MemoryArgs& memory,
         uint8_t* const input = regions + slot * m_epSlotBytes;
         uint8_t* const output = input + m_epInBytes;
         uint8_t* const scratchpad = output + m_epOutBytes;
+        const auto& stream = m_epStreams[slot];
         for (size_t t = next_task.fetch_add(1); t < tasks.size(); t = next_task.fetch_add(1)) {
             const auto& task = tasks[t];
             const size_t height = utils::normalizeRowsBucket(task.rows);
@@ -893,7 +856,8 @@ void GatherMatmulDnnlExecutor::executeExpertParallel(const MemoryArgs& memory,
                     std::memset(dst_row, 0, K_size * element_size);
                 }
             }
-            gemm->exec_single_thread(input,
+            gemm->exec_single_thread(stream,
+                                     input,
                                      output,
                                      wei_offset(task.gather_index),
                                      bias_offset(task.gather_index),
