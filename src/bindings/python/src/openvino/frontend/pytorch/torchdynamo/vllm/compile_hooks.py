@@ -115,7 +115,8 @@ def symint_shape_sources(gm: "torch.fx.GraphModule | None", args: Sequence[Any])
 def symbolic_tensor_dims(gm: "torch.fx.GraphModule | None", args: Sequence[Any]) -> dict[int, set[int]]:
     """{tensor_arg_index: dims dynamo traced symbolically}, read off meta['val'].
 
-    Empty when gm is None, placeholders don't match args, or the trace is static."""
+    Empty when gm is None, placeholders don't match args, or the trace is static.
+    """
     if gm is None:
         return {}
     import torch

@@ -194,7 +194,7 @@ def _mark_token_dim_dynamic(compiled_forward: "Callable[..., Any]",
             if tensor is None and name in param_names and param_names.index(name) < len(args):
                 tensor = args[param_names.index(name)]
             if isinstance(tensor, torch.Tensor) and tensor.dim() > 0:
-                torch._dynamo.maybe_mark_dynamic(tensor, dim % tensor.dim())
+                torch._dynamo.maybe_mark_dynamic(tensor, dim if dim >= 0 else tensor.dim() + dim)
         return compiled_forward(*args, **kwargs)
 
     return forward
