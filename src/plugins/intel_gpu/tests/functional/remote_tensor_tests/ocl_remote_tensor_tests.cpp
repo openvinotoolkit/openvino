@@ -2884,7 +2884,13 @@ struct TestParams {
     ov::Coordinate end;
 };
 
-struct RemoteTensor : ::testing::TestWithParam<std::tuple<ov::element::Type, RemoteTensorSharingType, TestParams>> {};
+struct RemoteTensor : ::testing::TestWithParam<std::tuple<ov::element::Type, RemoteTensorSharingType, TestParams>> {
+    void SetUp() override {
+        if (!supports_ocl_remote_context()) {
+            GTEST_SKIP() << "OpenCL remote context requires OCL runtime or ZE with LEO support";
+        }
+    }
+};
 
 namespace {
 template <class T>
@@ -3169,6 +3175,11 @@ void expect_bytes_eq(const ov::Tensor& expected, const ov::Tensor& actual) {
 using RemoteTensorSubByteParams = std::tuple<ov::element::Type, RemoteTensorSharingType, ov::Shape>;
 
 struct RemoteTensorSubByte : ::testing::TestWithParam<RemoteTensorSubByteParams> {
+    void SetUp() override {
+        if (!supports_ocl_remote_context()) {
+            GTEST_SKIP() << "OpenCL remote context requires OCL runtime or ZE with LEO support";
+        }
+    }
     static std::string getTestCaseName(const testing::TestParamInfo<RemoteTensorSubByteParams>& obj) {
         const auto& [type, sharing_type, shape] = obj.param;
         std::ostringstream result;
