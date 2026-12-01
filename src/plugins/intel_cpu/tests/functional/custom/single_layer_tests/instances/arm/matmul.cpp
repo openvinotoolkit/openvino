@@ -162,7 +162,7 @@ const std::vector<ShapeRelatedParams> IS_BatchFold = {
     {static_shapes_to_test_representation({{2, 4, 24, 32}, {2, 1, 32, 40}}), {false, false}},
     {static_shapes_to_test_representation({{1, 1, 2, 4, 24, 32}, {1, 1, 2, 1, 32, 40}}), {false, false}},
     // decode: one query row per head; the f32 query-key products, and the larger f16 ones, run with a column-major
-    // copy of the query
+    // copy of the query (the copy itself is checked by the DnnlMatMulPrimitive unit test)
     {static_shapes_to_test_representation({{1, 2, 4, 1, 32}, {1, 2, 1, 32, 40}}), {false, false}},
     {static_shapes_to_test_representation({{1, 2, 4, 1, 32}, {1, 2, 1, 32, 40}}), {false, true}},
     {static_shapes_to_test_representation({{1, 2, 4, 1, 128}, {1, 2, 1, 128, 512}}), {false, true}},
