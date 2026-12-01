@@ -699,6 +699,19 @@ TEST_P(rope_gpu_test, rope_qwen) {
 }
 
 // RoPE QWEN per-head variant, 8 heads x 16 positions x 64 dims - VEC_SIZE=16 path
+// Partial Qwen RoPE (rotary_ndims < head_size): the tail is copied, also when it is longer than the rotated half
+TEST_P(rope_gpu_test, rope_qwen_partial) {
+    run_rope(GetParam(), ov::PartialShape{1, 8, 4 * 128}, 4, 128, false, false, rope_variant::qwen_per_head, false, false, false, 64);
+}
+
+TEST_P(rope_gpu_test, rope_qwen_partial_long_tail) {
+    run_rope(GetParam(), ov::PartialShape{1, 8, 4 * 128}, 4, 128, false, false, rope_variant::qwen_per_head, false, false, false, 32);
+}
+
+TEST_P(rope_gpu_test, rope_qwen_partial_scalar) {
+    run_rope(GetParam(), ov::PartialShape{2, 4, 2 * 24}, 2, 24, false, false, rope_variant::qwen_per_head, false, false, false, 8);
+}
+
 TEST_P(rope_gpu_test, rope_qwen_large) {
     run_rope(GetParam(), ov::PartialShape{1, 16, 512}, 8, 64, false, false, rope_variant::qwen_per_head);
 }

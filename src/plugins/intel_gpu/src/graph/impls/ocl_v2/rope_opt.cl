@@ -412,6 +412,8 @@ KERNEL(rope_opt)(
     *(OUTPUT_VEC_TYPE*)(output + output_idx + HALF_ROTARY_NDIMS + r) = out2;
     #endif
 #endif
+
+    ROPE_COPY_TAIL(r / VEC_SIZE, input_idx, output_idx)
 }
 #endif
 
