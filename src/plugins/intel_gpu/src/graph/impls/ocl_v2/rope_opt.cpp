@@ -41,7 +41,8 @@ size_t get_vec_size(const RuntimeParams& params) {
     }
 
     if (desc->config.is_qwen) {
-        auto count = desc->config.head_cnt * std::max(desc->config.rotary_ndims / 2UL, desc->config.head_size - desc->config.rotary_ndims);
+        // One work item per VEC_SIZE rotated pairs of a head; the same items copy the unrotated tail.
+        auto count = desc->config.head_cnt * (desc->config.rotary_ndims / 2UL);
         if (count % vec_size != 0) {
             vec_size = 1;
         }
@@ -198,7 +199,7 @@ protected:
                 if (cfg.is_qwen) {
                     auto b = extract_channel(ChannelName::BATCH, in_l);
                     auto f = extract_channel(ChannelName::FEATURE, in_l);
-                    wgs.global = {b, f, cfg.head_cnt * std::max(cfg.rotary_ndims / 2UL, cfg.head_size - cfg.rotary_ndims) / vec_size};
+                    wgs.global = {b, f, cfg.head_cnt * (cfg.rotary_ndims / 2UL) / vec_size};
                 } else if (cfg.is_chatglm) {
                     auto b = extract_channel(ChannelName::BATCH, in_l);
                     auto f = extract_channel(ChannelName::FEATURE, in_l);
