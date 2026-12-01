@@ -1,0 +1,45 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-01-10-20-06-588-46622266842",
+  "timestamp": "2026-12-01T10:20:06Z",
+  "run_id": "46622266842",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/46622266842",
+  "workflow_name": "Windows Conditional Compilation (VS 2022, Python 3.11)",
+  "commit_sha": "255a12d664b72930385dfed28141ab43f376f2e2",
+  "pr_number": "40437",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40437",
+  "author": "not_found",
+  "category": "Infrastructure",
+  "title": "Windows CC build fails with linker out-of-memory errors under high parallelism",
+  "signature": "Windows Release build runs out of memory - compiler fatal error C1060 (out of heap space) and linker fatal error LNK1102 (out of memory) under high parallelism|Infrastructure",
+  "signature_hash": "80cfa127185fbf3e",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Build_And_Run_Collect_Mode",
+      "conclusion": "failure",
+      "symptom": "ninja link step fails with LNK1102 fatal error: out of memory while linking multiple targets in parallel"
+    },
+    {
+      "name": "ci/gha_overall_status_windows_cc",
+      "conclusion": "failure",
+      "symptom": "Aggregate status check fails because Build_And_Run_Collect_Mode failed"
+    }
+  ],
+  "key_errors": [
+    "LINK: command \"...link.exe /nologo @CMakeFiles\\pybind_mock_frontend.Release.rsp ...\" failed (exit code 1102) with the following output:\nLINK : fatal error LNK1102: out of memory",
+    "LINK: command \"...link.exe /nologo @CMakeFiles\\pyopenvino.Release.rsp ...\" failed (exit code 1102) with the following output:\nLINK : fatal error LNK1102: out of memory",
+    "LINK: command \"...link.exe /nologo @CMakeFiles\\ov_op_conformance_tests.Release.rsp ...\" failed (exit code 1102) with the following output:\nLINK : fatal error LNK1102: out of memory",
+    "LINK: command \"...link.exe /nologo @CMakeFiles\\ov_subgraphs_dumper.Release.rsp ...\" failed (exit code 1102) with the following output:\nLINK : fatal error LNK1102: out of memory\nninja: build stopped: subcommand failed."
+  ],
+  "root_cause": "The Windows CC (conditional compilation collect mode) build runs ninja with CMAKE_BUILD_PARALLEL_LEVEL=31 on a shared Windows runner. Multiple large linker invocations (pybind_mock_frontend, _pyopenvino, ov_op_conformance_tests, ov_subgraphs_dumper) are scheduled concurrently near the end of the build and MSVC link.exe exhausts available memory, failing with LNK1102. This is a recurring infrastructure/runner-capacity issue (pattern seen 29 times since 2026-11-03), not caused by the PR's actual code change (a GPU unit-test-only addition, PR #40437), which never touches Windows-build-affecting code.",
+  "reproduction_steps": "N/A - requires reproducing high memory pressure on a Windows runner with CMAKE_BUILD_PARALLEL_LEVEL=31 while linking several large binaries concurrently; not reliably reproducible locally outside the CI runner's resource constraints.",
+  "recommended_actions": [
+    "Lower CMAKE_BUILD_PARALLEL_LEVEL for the Windows CC job, or cap link-step parallelism specifically (e.g., via Ninja pool for heavy link targets) to avoid concurrent large-memory linker invocations.",
+    "Investigate moving to a Windows runner SKU with more RAM for this job, since 28+ recurrences indicate the current runner capacity is undersized for this build configuration.",
+    "Consider enabling /INCREMENTAL or splitting the largest targets (ov_op_conformance_tests, pyopenvino) to reduce peak linker memory usage.",
+    "Re-run (merge queue) the failed job; this is an infra-only failure and not expected to repro deterministically on retry."
+  ],
+  "prevention_strategies": "Tune parallelism/memory limits for the Windows CC workflow so linker invocations for large targets (_pyopenvino, ov_op_conformance_tests, ov_subgraphs_dumper, pybind_mock_frontend) do not overlap; monitor runner memory headroom for this job going forward given the high recurrence count.",
+  "historical_context": "Same signature (LNK1102 out-of-memory under high parallelism in Windows Release builds) recorded 28 times previously since 2026-11-03T07:07:04Z, most recently on 2026-12-01T05:58:00Z (run 46583882914). This is the single most frequent recurring pattern in the post-commit knowledge base and is purely an infra/runner-capacity issue unrelated to the triggering PR's code changes."
+}
