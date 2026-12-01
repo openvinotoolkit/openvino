@@ -1657,9 +1657,10 @@ TEST_F(MarkSumDivCountTest, StaticLengthMultiply) {
     auto getModel = [](bool marked) {
         auto hidden = make_shared<Parameter>(element::f32, PartialShape{2, 4096, 8});
         auto sum = make_shared<ReduceSum>(hidden, Constant::create(element::i64, Shape{1}, {1}), false);
-        auto mean = make_shared<Multiply>(Constant::create(element::f32, Shape{}, {1.0f / 4096}), sum);
+        auto inverse_length = Constant::create(element::f32, Shape{}, {1.0f / 4096});
+        auto mean = make_shared<Multiply>(inverse_length, sum);
         if (marked) {
-            for (const auto& node : NodeVector{sum, mean}) {
+            for (const auto& node : NodeVector{sum, inverse_length, mean}) {
                 disable_conversion(node, element::f16);
             }
         }
@@ -1669,17 +1670,17 @@ TEST_F(MarkSumDivCountTest, StaticLengthMultiply) {
     model_ref = getModel(true);
 }
 
-// x.sum(1) / L in an fp16-compressed model: 1 / L is an f16 Constant with its decompression Convert, marked with the
-// mean
+// x.sum(1) / L in an fp16-compressed model: 1 / L is an f16 Constant with its decompression Convert, both marked with
+// the mean
 TEST_F(MarkSumDivCountTest, StaticLengthMultiplyCompressed) {
     auto getModel = [](bool marked) {
         auto hidden = make_shared<Parameter>(element::f32, PartialShape{2, 4096, 8});
         auto sum = make_shared<ReduceSum>(hidden, Constant::create(element::i64, Shape{1}, {1}), false);
-        auto inverse_length =
-            make_shared<Convert>(Constant::create(element::f16, Shape{}, {1.0f / 4096}), element::f32);
+        auto inverse_length_f16 = Constant::create(element::f16, Shape{}, {1.0f / 4096});
+        auto inverse_length = make_shared<Convert>(inverse_length_f16, element::f32);
         auto mean = make_shared<Multiply>(sum, inverse_length);
         if (marked) {
-            for (const auto& node : NodeVector{sum, inverse_length, mean}) {
+            for (const auto& node : NodeVector{sum, inverse_length_f16, inverse_length, mean}) {
                 disable_conversion(node, element::f16);
             }
         }
@@ -1697,10 +1698,11 @@ TEST_F(MarkSumDivCountTest, MaximumClampedCount) {
         auto masked = make_shared<Multiply>(hidden, mask);
         auto sum = make_shared<ReduceSum>(masked, Constant::create(element::i64, Shape{1}, {1}), false);
         auto count = make_shared<ReduceSum>(mask, Constant::create(element::i64, Shape{1}, {1}), false);
-        auto count_clamped = make_shared<Maximum>(count, Constant::create(element::f32, Shape{}, {1.0f}));
+        auto min_count = Constant::create(element::f32, Shape{}, {1.0f});
+        auto count_clamped = make_shared<Maximum>(count, min_count);
         auto mean = make_shared<Divide>(sum, count_clamped);
         if (marked) {
-            for (const auto& node : NodeVector{masked, sum, count, count_clamped, mean}) {
+            for (const auto& node : NodeVector{masked, sum, count, min_count, count_clamped, mean}) {
                 disable_conversion(node, element::f16);
             }
         }
@@ -1912,4 +1914,67 @@ TEST_F(ConvertPrecisionMaskedMeanTest, MaskedMeanPoolingInIfBodyKeptInFP32) {
                                            getMaskedMeanPoolingModel(PartialShape{2, 16, 8}, false));
     model_ref = wrap_masked_mean_pooling_in_if(getMaskedMeanPoolingConvertedModelRef(PartialShape{2, 16, 8}),
                                                getMaskedMeanPoolingConvertedModelRef(PartialShape{2, 16, 8}));
+}
+
+namespace {
+
+// x.sum(1) * c or x.sum(1) / c after ConvertPrecision(f32 -> f16) with precision sensitive nodes kept in f32: the
+// Constant c read by the mean, with an unmarked consumer of c when shared
+shared_ptr<Constant> converted_mean_constant(bool divide, float value, bool shared) {
+    auto hidden = make_shared<Parameter>(element::f32, PartialShape{2, -1, 8});
+    auto sum = make_shared<ReduceSum>(hidden, Constant::create(element::i64, Shape{1}, {1}), false);
+    auto constant = Constant::create(element::f32, Shape{}, {value});
+    shared_ptr<Node> mean;
+    if (divide) {
+        mean = make_shared<Divide>(sum, constant);
+    } else {
+        mean = make_shared<Multiply>(sum, constant);
+    }
+    OutputVector outputs{mean};
+    shared_ptr<Node> other;
+    if (shared) {
+        other = make_shared<Multiply>(hidden, constant);
+        outputs.push_back(other);
+    }
+    auto model = make_shared<Model>(outputs, ParameterVector{hidden});
+
+    pass::Manager manager;
+    manager.register_pass<pass::ConvertPrecision>(precisions_map{{element::f32, element::f16}},
+                                                  type_to_fuse_map{},
+                                                  true);
+    manager.run_passes(model);
+
+    EXPECT_EQ(mean->get_output_element_type(0), element::f32);
+    if (other) {
+        EXPECT_EQ(other->get_output_element_type(0), element::f16);
+    }
+    return as_type_ptr<Constant>(mean->get_input_node_shared_ptr(1));
+}
+
+void expect_exact_f32(const shared_ptr<Constant>& constant, float value) {
+    ASSERT_NE(constant, nullptr);
+    EXPECT_EQ(constant->get_element_type(), element::f32);
+    EXPECT_EQ(constant->cast_vector<float>(), vector<float>{value});
+}
+
+}  // namespace
+
+// 1 / 2^26 rounds to 0 in f16: the mean would be 0
+TEST(ConvertPrecisionMeanConstant, InverseLengthBelowF16Range) {
+    expect_exact_f32(converted_mean_constant(false, 1.0f / 67108864, false), 1.0f / 67108864);
+}
+
+// 1 / 30000 is subnormal in f16 (from L = 16385)
+TEST(ConvertPrecisionMeanConstant, SubnormalInverseLength) {
+    expect_exact_f32(converted_mean_constant(false, 1.0f / 30000, false), 1.0f / 30000);
+}
+
+// 100000 is clamped to 65504 in f16: the mean would be 1.5 times too large
+TEST(ConvertPrecisionMeanConstant, StaticDivisorAboveF16Range) {
+    expect_exact_f32(converted_mean_constant(true, 100000.0f, false), 100000.0f);
+}
+
+// the Constant also read by an unmarked node: the mean reads it in f32, the other node keeps f16
+TEST(ConvertPrecisionMeanConstant, SharedInverseLength) {
+    expect_exact_f32(converted_mean_constant(false, 1.0f / 30000, true), 1.0f / 30000);
 }
