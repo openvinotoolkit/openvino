@@ -20,6 +20,7 @@ set(CPU_FUNC_TESTS_ARM_SRCS
 
 set(CPU_FUNC_TESTS_RISCV64_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/custom/single_layer_tests/instances/riscv64/eltwise.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/custom/single_layer_tests/instances/riscv64/reduce.cpp
     ${CMAKE_CURRENT_LIST_DIR}/utils/riscv64/filter_cpu_info.cpp
 )
 
