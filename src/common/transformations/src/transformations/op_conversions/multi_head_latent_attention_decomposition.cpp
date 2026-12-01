@@ -34,6 +34,7 @@
 #include "openvino/op/transpose.hpp"
 #include "openvino/op/unsqueeze.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
+#include "transformations/utils/utils.hpp"
 
 using ov::pass::pattern::Matcher;
 
@@ -62,8 +63,10 @@ ov::pass::MultiHeadLatentAttentionDecomposition::MultiHeadLatentAttentionDecompo
     auto pattern_node = ov::pass::pattern::wrap_type<ov::op::internal::MultiHeadLatentAttention>();
 
     matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& m) {
-        auto node = ov::as_type_ptr<ov::op::internal::MultiHeadLatentAttention>(m.get_match_root());
-        if (node == nullptr || transformation_callback(node)) {
+        const auto node = ov::as_type_ptr<ov::op::internal::MultiHeadLatentAttention>(
+            m.get_pattern_value_map().at(pattern_node).get_node_shared_ptr());
+        OPENVINO_ASSERT(node, "MultiHeadLatentAttentionDecomposition: matched node is expected to be MLA");
+        if (transformation_callback(node)) {
             return false;
         }
         auto outputs = decompose(node);
@@ -179,11 +182,10 @@ ov::OutputVector ov::pass::MultiHeadLatentAttentionDecomposition::decompose(
     }
     const auto mask = register_new_node<v1::Select>(
         masked,
-        // Constant::create range-checks narrow types, so -inf is converted from f32.
-        register_new_node<v0::Convert>(
-            register_new_node(
-                v0::Constant::create(ov::element::f32, ov::Shape{}, {-std::numeric_limits<float>::infinity()})),
-            q_type),
+        // Constant::create range-checks narrow types, so -inf is converted from f32 and folded here.
+        register_new_node(ov::op::util::make_try_fold<v0::Convert>(
+            v0::Constant::create(ov::element::f32, ov::Shape{}, {-std::numeric_limits<float>::infinity()}),
+            q_type)),
         register_new_node(v0::Constant::create(q_type, ov::Shape{}, {0})));
 
     // [B, S, N * D] -> [B, N, S, D]
@@ -215,8 +217,10 @@ ov::Output<ov::Node> ov::pass::MultiHeadLatentAttentionDecomposition::construct_
     const bool fits = total_const && past_ps.rank().is_static() && past_ps[2].is_static() &&
                       total_const->cast_vector<int64_t>().at(0) <= past_ps[2].get_length();
     if (!fits) {
-        // Zero tail of max(total, L) - L rows (empty for a preallocated buffer). Concat rather than Pad: plugins
-        // place Concat inputs in the output in place, so the common preallocated step adds no cache copy.
+        // Zero tail of max(total, L) - L rows (empty for a preallocated buffer). total is not a constant here, so the
+        // buffer cannot be proven large enough; when past is a graph input the Concat copies it into the output.
+        // Concat rather than Pad: Pad copied the whole cache even for a zero-row pad, Concat leaves plugins free to
+        // place its inputs in the output in place.
         const auto past_shape = register_new_node<v3::ShapeOf>(past);
         const auto past_len = register_new_node<v8::Gather>(past_shape, two, zero);
         const auto extra = register_new_node<v1::Subtract>(register_new_node<v1::Maximum>(total, past_len), past_len);
