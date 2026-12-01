@@ -42,6 +42,7 @@ int get_decompression_broadcast_mask(const layout& weights_layout,
                                      const layout& compressed_layout,
                                      bool weights_transposed,
                                      bool compressed_transposed,
+                                     size_t weights_rank,
                                      size_t input_rank);
 
 // Number of decompression groups along IFM, accounting for broadcast parameter axes.
@@ -49,6 +50,7 @@ int64_t get_ngroups(const layout& weights_layout,
                     const layout& compressed_layout,
                     bool weights_transposed,
                     bool compressed_transposed,
+                    size_t weights_rank,
                     size_t input_rank);
 
 // Returns {ngroups, group_size} of the weight-decompression scale along IFM.
@@ -56,6 +58,7 @@ std::pair<int64_t, int64_t> get_scale_groups(const layout& weights_layout,
                                              const layout& scale_layout,
                                              bool weights_transposed,
                                              bool scale_transposed,
+                                             size_t weights_rank,
                                              size_t input_rank);
 
 // oneDNN grouped weight scales need group_size == 1, a single group, or group_size % 16 == 0.

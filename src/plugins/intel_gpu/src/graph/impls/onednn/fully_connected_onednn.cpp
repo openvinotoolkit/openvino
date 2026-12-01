@@ -365,7 +365,7 @@ public:
 
         const kernel_impl_params* impl_params = reinterpret_cast<kernel_impl_params*>(ib.getKernelImplParams());
         auto prim = impl_params->typed_desc<fully_connected>();
-        const auto weight_rank = get_compressed_weights_rank(impl_params->get_input_layout(1));
+        const auto weight_rank = prim->weights_rank;
         const bool has_batch_dim = weight_rank > 2;
 
         auto shift_size = std::max<size_t>(prim->input_size - 2, 0);
@@ -386,6 +386,7 @@ public:
                                              scale_layout,
                                              prim->weights_transposed,
                                              prim->transpose_b_scale,
+                                             prim->weights_rank,
                                              prim->input_size);
             if (scale_layout.count() == 1) {
                 _attrs->set_scales(DNNL_ARG_WEIGHTS, COMMON, dnnl::memory::dims{}, _ds_data_type);
@@ -396,6 +397,7 @@ public:
                                                                               scale_layout,
                                                                               prim->weights_transposed,
                                                                               prim->transpose_b_scale,
+                                                                              prim->weights_rank,
                                                                               prim->input_size);
                 const auto mask = grouped & ~broadcast_mask;
                 _attrs->set_scales(DNNL_ARG_WEIGHTS, mask, {_ds_group_size, 1}, _ds_data_type);
@@ -417,6 +419,7 @@ public:
                                                                            dzp_layout,
                                                                            prim->weights_transposed,
                                                                            prim->transpose_b_zp,
+                                                                           prim->weights_rank,
                                                                            prim->input_size);
                     if (ngroups == 1 && !has_batch_dim) {
                         _attrs->set_zero_points(DNNL_ARG_WEIGHTS, per_oc, dnnl::memory::dims{}, _dzp_data_type);
@@ -425,6 +428,7 @@ public:
                                                                                       dzp_layout,
                                                                                       prim->weights_transposed,
                                                                                       prim->transpose_b_zp,
+                                                                                      prim->weights_rank,
                                                                                       prim->input_size);
                         const auto mask = grouped & ~broadcast_mask;
                         _attrs->set_zero_points(DNNL_ARG_WEIGHTS, mask, {zp_group_size, 1}, _dzp_data_type);
@@ -498,7 +502,7 @@ public:
             }
 
             auto weights_layout = impl_params.get_input_layout(1);
-            const auto weight_rank = get_compressed_weights_rank(weights_layout);
+            const auto weight_rank = prim->weights_rank;
             OPENVINO_ASSERT(weight_rank <= 3, "Currently only weights with equal to or less than 3D is supported");
             const bool has_batch_dim = weight_rank > 2;
             auto shift_size = std::max<size_t>(prim->input_size - 2, 0);
@@ -513,6 +517,7 @@ public:
                                                                           scale_layout,
                                                                           prim->weights_transposed,
                                                                           prim->transpose_b_scale,
+                                                                          prim->weights_rank,
                                                                           prim->input_size);
                 group_size = static_cast<int>(scale_group_size);
                 OPENVINO_ASSERT(is_supported_scale_group(ngroups, group_size),
@@ -530,6 +535,7 @@ public:
                                                                                   scale_layout,
                                                                                   prim->weights_transposed,
                                                                                   prim->transpose_b_scale,
+                                                                                  prim->weights_rank,
                                                                                   prim->input_size);
                     const auto mask = grouped & ~broadcast_mask;
                     attr->set_scales(DNNL_ARG_WEIGHTS, mask, {group_size, 1}, ds_data_type);
@@ -552,6 +558,7 @@ public:
                                                                            dzp_layout,
                                                                            prim->weights_transposed,
                                                                            prim->transpose_b_zp,
+                                                                           prim->weights_rank,
                                                                            prim->input_size);
                     if (ngroups == 1 && dzp_rank <= 2 && !has_batch_dim) {
                         attr->set_zero_points(DNNL_ARG_WEIGHTS, per_oc, dnnl::memory::dims{}, dzp_data_type);
@@ -561,6 +568,7 @@ public:
                                                                                       dzp_layout,
                                                                                       prim->weights_transposed,
                                                                                       prim->transpose_b_zp,
+                                                                                      prim->weights_rank,
                                                                                       prim->input_size);
                         const auto mask = grouped & ~broadcast_mask;
                         attr->set_zero_points(DNNL_ARG_WEIGHTS, mask, {zp_group_size, 1}, dzp_data_type);

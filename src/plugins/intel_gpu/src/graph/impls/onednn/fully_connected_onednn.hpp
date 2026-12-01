@@ -96,6 +96,7 @@ struct FullyConnectedImplementationManager : public ImplementationManager {
                                                      zero_point_layout,
                                                      fc_prim->weights_transposed,
                                                      fc_prim->transpose_b_zp,
+                                                     fc_prim->weights_rank,
                                                      fc_prim->input_size);
                 if (!is_supported_scale_group(groups.first, groups.second)) {
                     LOG_AND_RETURN_FALSE(node);
@@ -112,7 +113,7 @@ struct FullyConnectedImplementationManager : public ImplementationManager {
                 const auto wei_layout = fc_node.weights().get_output_layout(false);
                 if (wei_layout.is_static()) {
                     const auto elems_per_byte = std::lcm<size_t>(wei_bits, 8) / wei_bits;
-                    const auto last = static_cast<size_t>(get_compressed_weights_rank(wei_layout) - 1);
+                    const auto last = fc_prim->weights_rank - 1;
                     const auto& padding = wei_layout.data_padding;
                     const size_t innermost = wei_layout.get_dim(last) + padding._lower_size[last] + padding._upper_size[last];
                     if (innermost > 1 && innermost % elems_per_byte != 0) {
@@ -127,6 +128,7 @@ struct FullyConnectedImplementationManager : public ImplementationManager {
                 const auto groups = get_scale_groups(fc_node.weights().get_output_layout(false), scale_layout,
                                                      fc_prim->weights_transposed,
                                                      fc_prim->transpose_b_scale,
+                                                     fc_prim->weights_rank,
                                                      fc_prim->input_size);
                 if (!is_supported_scale_group(groups.first, groups.second)) {
                     LOG_AND_RETURN_FALSE(node);

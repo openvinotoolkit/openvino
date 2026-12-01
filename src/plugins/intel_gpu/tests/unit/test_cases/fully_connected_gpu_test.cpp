@@ -3429,14 +3429,12 @@ void test_compressed_int4_scale_dynamic_batch_gemv(bool is_caching_test,
         }
     }
 
-    void test_compressed_int8_batched_broadcast_scale_zp() {
+    void test_compressed_int8_batched_broadcast_scale_zp(int64_t batch, int64_t ofm) {
         auto& engine = get_test_engine();
         if (!engine.get_device_info().supports_immad) {
             GTEST_SKIP() << "The test requires the oneDNN IMMAD FC implementation.";
         }
 
-        constexpr int64_t batch = 2;
-        constexpr int64_t ofm = 3;
         constexpr int64_t ifm = 64;
         constexpr int64_t scale_groups = 4;
         constexpr int64_t zp_groups = 2;
@@ -6730,6 +6728,7 @@ TEST_F(fully_connected_gpu_tests, compressed_int8_transpose_scale_zp) {
     this->test_compressed_int8_transpose_scale_zp(true);
 }
 
+#ifdef ENABLE_ONEDNN_FOR_GPU
 TEST_F(fully_connected_gpu_tests, compressed_int8_broadcast_scale_zp) {
     this->test_compressed_int8_broadcast_scale_zp(false, 3);
 }
@@ -6747,8 +6746,17 @@ TEST_F(fully_connected_gpu_tests, compressed_int8_single_output_scale_zp_transpo
 }
 
 TEST_F(fully_connected_gpu_tests, compressed_int8_batched_broadcast_scale_zp_different_groups) {
-    this->test_compressed_int8_batched_broadcast_scale_zp();
+    this->test_compressed_int8_batched_broadcast_scale_zp(2, 3);
 }
+
+TEST_F(fully_connected_gpu_tests, compressed_int8_batched_single_output_scale_zp) {
+    this->test_compressed_int8_batched_broadcast_scale_zp(2, 1);
+}
+
+TEST_F(fully_connected_gpu_tests, compressed_int8_singleton_batch_scale_zp) {
+    this->test_compressed_int8_batched_broadcast_scale_zp(1, 3);
+}
+#endif  // ENABLE_ONEDNN_FOR_GPU
 
 TEST_F(fully_connected_gpu_tests, compressed_int8_parameter_scale_zp_per_channel) {
     this->test_compressed_int8_parameter_scale_zp(false, false);
