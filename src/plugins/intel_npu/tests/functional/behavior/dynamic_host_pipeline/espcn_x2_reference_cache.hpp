@@ -5,29 +5,18 @@
 #pragma once
 
 #include <algorithm>
-#include <chrono>
 #include <cstdint>
-#include <exception>
 #include <filesystem>
 #include <fstream>
-#include <functional>
-#include <future>
 #include <iomanip>
-#include <iostream>
-#include <map>
-#include <mutex>
-#include <optional>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <string_view>
-#include <thread>
-#include <tuple>
 #include <unordered_map>
 #include <vector>
 
 #include "common/npu_test_env_cfg.hpp"
-#include "common_test_utils/ov_plugin_cache.hpp"
-#include "common_test_utils/test_constants.hpp"
 #include "espcn_x2_model.hpp"
 #include "openvino/core/attribute_visitor.hpp"
 #include "openvino/op/constant.hpp"
@@ -35,58 +24,21 @@
 
 namespace ov::test::behavior {
 
-// Reference outputs depend only on the reference compiled model and the input data, never on the NPU configuration
-// under test, so each distinct input is inferred once per cache instance.
-// With a model name, IE_NPU_TESTS_IMPORT_REF / IE_NPU_TESTS_EXPORT_REF read / write the outputs as files under
-// IE_NPU_TESTS_DUMP_PATH; only pass it for TEMPLATE references, NPU outputs depend on the driver and compiler.
-class EspcnReferenceCache {
+// Precomputed TEMPLATE outputs from npu_host_compile_refs, copied by the build into OV_NPU_TESTS_BLOBS_PATH. File names
+// carry the model fingerprint and the input hash, so a changed model or input never matches a stale reference.
+class EspcnReference {
 public:
-    using CompiledModelProvider = std::function<ov::CompiledModel()>;
-    using ModelNameProvider = std::function<std::string()>;
-
-    // TEMPLATE model compiled once per process and shared by all tests; throws ov::Exception if TEMPLATE is unavailable.
-    static ov::CompiledModel getCompiledModel(const std::string& modelName) {
-        static ReferenceModels models;
-        std::lock_guard<std::mutex> lock(models.mutex);
-        auto it = models.compiled.find(modelName);
-        if (it == models.compiled.end()) {
-            auto compiledModel =
-                models.core.compile_model(createESPCNX2ModelByName(modelName), ov::test::utils::DEVICE_TEMPLATE);
-            it = models.compiled.emplace(modelName, std::move(compiledModel)).first;
+    static ov::Tensor load(const std::string& modelName, const ov::Tensor& input) {
+        const uint64_t fingerprint = modelHash(createESPCNX2ModelByName(modelName));
+        const uint64_t inputHash = fnv1a64(input.data(), input.get_byte_size());
+        std::string shape;
+        for (const auto dim : input.get_shape()) {
+            shape += (shape.empty() ? "" : "x") + std::to_string(dim);
         }
-        return it->second;
-    }
-
-    // The provider is resolved on the first cache miss, so the reference model is only compiled when needed.
-    explicit EspcnReferenceCache(CompiledModelProvider provider, ModelNameProvider storeModelName = {})
-        : _provider(std::move(provider)),
-          _storeModelName(std::move(storeModelName)) {}
-
-    // Thread-safe; concurrent lookups of the same input wait for a single reference inference.
-    ov::Tensor getOutput(const ov::Tensor& input) {
-        const Key key{input.get_shape().to_string(), fnv1a64(input.data(), input.get_byte_size())};
-
-        std::promise<ov::Tensor> promise;
-        std::shared_future<ov::Tensor> output;
-        bool owner = false;
-        {
-            std::lock_guard<std::mutex> lock(_mutex);
-            auto [it, inserted] = _outputs.try_emplace(key);
-            if (inserted) {
-                it->second = promise.get_future().share();
-                owner = true;
-            }
-            output = it->second;
-        }
-
-        if (owner) {
-            try {
-                promise.set_value(resolve(input, std::get<1>(key)));
-            } catch (...) {
-                promise.set_exception(std::current_exception());
-            }
-        }
-        return output.get();
+        const auto path =
+            std::filesystem::path(ov::test::utils::NpuTestEnvConfig::getInstance().OV_NPU_TESTS_BLOBS_PATH) /
+            ("ESPCN_x2_" + toHex(fingerprint) + "_in" + shape + "_" + toHex(inputHash) + ".bin");
+        return read(path, fingerprint, inputHash);
     }
 
 private:
@@ -173,73 +125,16 @@ private:
         return os.str();
     }
 
-    std::filesystem::path storePath(const ov::Tensor& input, uint64_t inputHash) {
-        if (!_modelHash) {
-            _modelHash = modelHash(createESPCNX2ModelByName(_storeModelName()));
-        }
-        std::string shape;
-        for (const auto dim : input.get_shape()) {
-            shape += (shape.empty() ? "" : "x") + std::to_string(dim);
-        }
-        const auto fileName = "ESPCN_x2_" + toHex(*_modelHash) + "_in" + shape + "_" + toHex(inputHash) + ".bin";
-        return std::filesystem::path(ov::test::utils::NpuTestEnvConfig::getInstance().IE_NPU_TESTS_DUMP_PATH) /
-               fileName;
-    }
-
     static constexpr char kMagic[8] = {'O', 'V', 'N', 'P', 'U', 'R', 'E', 'F'};
     static constexpr uint32_t kFormatVersion = 1;
 
     // Layout: magic, version, model hash, input hash, element type, rank, dims, byte size, raw output data.
-    void writeReference(const std::filesystem::path& path, const ov::Tensor& output, uint64_t inputHash) const {
-        if (path.has_parent_path()) {
-            std::filesystem::create_directories(path.parent_path());
-        }
-        // Write to a unique temporary file and rename, so an interrupted or concurrent export never leaves a
-        // truncated file under the final name.
-        auto tmpPath = path;
-        tmpPath += ".tmp" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + "_" +
-                   std::to_string(std::hash<std::thread::id>{}(std::this_thread::get_id()));
-        {
-            std::ofstream file(tmpPath, std::ios::binary | std::ios::trunc);
-            const auto writeValue = [&file](const auto& value) {
-                file.write(reinterpret_cast<const char*>(&value), sizeof(value));
-            };
-            const auto typeName = output.get_element_type().to_string();
-            file.write(kMagic, sizeof(kMagic));
-            writeValue(kFormatVersion);
-            writeValue(*_modelHash);
-            writeValue(inputHash);
-            writeValue(static_cast<uint32_t>(typeName.size()));
-            file.write(typeName.data(), typeName.size());
-            writeValue(static_cast<uint32_t>(output.get_shape().size()));
-            for (const auto dim : output.get_shape()) {
-                writeValue(static_cast<uint64_t>(dim));
-            }
-            writeValue(static_cast<uint64_t>(output.get_byte_size()));
-            file.write(static_cast<const char*>(output.data()), output.get_byte_size());
-            if (!file) {
-                std::filesystem::remove(tmpPath);
-                OPENVINO_THROW("Failed to write reference file ", tmpPath.string());
-            }
-        }
-        std::error_code error;
-        std::filesystem::rename(tmpPath, path, error);
-        if (error) {
-            std::filesystem::remove(tmpPath);
-            OPENVINO_ASSERT(std::filesystem::exists(path),
-                            "Failed to move reference file to ",
-                            path.string(),
-                            ": ",
-                            error.message());
-        }
-    }
-
-    // Returns nullopt when the file is missing; a present but invalid file is an error, never silently ignored.
-    std::optional<ov::Tensor> readReference(const std::filesystem::path& path, uint64_t inputHash) const {
+    static ov::Tensor read(const std::filesystem::path& path, uint64_t fingerprint, uint64_t inputHash) {
         std::ifstream file(path, std::ios::binary);
-        if (!file.is_open()) {
-            return std::nullopt;
-        }
+        OPENVINO_ASSERT(file.is_open(),
+                        "Missing precomputed TEMPLATE reference ",
+                        path.string(),
+                        "; the model or the test input changed, or the file was not deployed");
         const auto readValue = [&file](auto& value) {
             file.read(reinterpret_cast<char*>(&value), sizeof(value));
         };
@@ -254,7 +149,7 @@ private:
         readValue(storedInputHash);
         readValue(typeNameSize);
         OPENVINO_ASSERT(file && std::equal(magic, magic + sizeof(magic), kMagic) && version == kFormatVersion &&
-                            storedModelHash == *_modelHash && storedInputHash == inputHash && typeNameSize < 16,
+                            storedModelHash == fingerprint && storedInputHash == inputHash && typeNameSize < 16,
                         "Invalid reference file header: ",
                         path.string());
         std::string typeName(typeNameSize, '\0');
@@ -279,80 +174,6 @@ private:
                         path.string());
         return output;
     }
-
-    static void printReference(std::string_view action, const std::filesystem::path& path, const ov::Tensor& output) {
-        std::ostringstream os;
-        os << "[ REFERENCE ] " << action << " " << path.string() << " type=" << output.get_element_type()
-           << " shape=" << output.get_shape();
-        if (output.get_element_type() == ov::element::f32 && output.get_size() > 0) {
-            const auto* data = output.data<const float>();
-            const auto [minIt, maxIt] = std::minmax_element(data, data + output.get_size());
-            double sum = 0.0;
-            for (size_t i = 0; i < output.get_size(); ++i) {
-                sum += data[i];
-            }
-            os << " min=" << *minIt << " max=" << *maxIt << " mean=" << sum / output.get_size() << " first=[";
-            for (size_t i = 0; i < std::min<size_t>(output.get_size(), 8); ++i) {
-                os << (i ? ", " : "") << data[i];
-            }
-            os << "]";
-        }
-        std::cout << os.str() << std::endl;
-    }
-
-    // Reference inferences run one at a time on a single request, so a reference is never produced concurrently.
-    ov::Tensor resolve(const ov::Tensor& input, uint64_t inputHash) {
-        std::lock_guard<std::mutex> lock(_inferMutex);
-        const auto& cfg = ov::test::utils::NpuTestEnvConfig::getInstance();
-        const bool useStore = _storeModelName && (cfg.IE_NPU_TESTS_IMPORT_REF || cfg.IE_NPU_TESTS_EXPORT_REF);
-        const auto path = useStore ? storePath(input, inputHash) : std::filesystem::path{};
-        if (useStore && cfg.IE_NPU_TESTS_IMPORT_REF) {
-            if (auto stored = readReference(path, inputHash)) {
-                printReference("imported", path, *stored);
-                return *stored;
-            }
-            std::cout << "[ REFERENCE ] " << path.string() << " not found, inferring on the reference device"
-                      << std::endl;
-        }
-
-        if (!_request) {
-            _request = _provider().create_infer_request();
-        }
-        _request.set_input_tensor(input);
-        _request.infer();
-        const auto result = _request.get_output_tensor();
-        ov::Tensor copy(result.get_element_type(), result.get_shape());
-        result.copy_to(copy);
-
-        if (useStore && cfg.IE_NPU_TESTS_EXPORT_REF) {
-            writeReference(path, copy, inputHash);
-            printReference("exported", path, copy);
-        }
-        return copy;
-    }
-
-    struct ReferenceModels {
-        ReferenceModels() {
-#if !defined(OPENVINO_STATIC_LIBRARY) && !defined(USE_STATIC_IE)
-            ov::test::utils::register_template_plugin(core);
-#endif  // !OPENVINO_STATIC_LIBRARY && !USE_STATIC_IE
-        }
-
-        ov::Core core;
-        std::mutex mutex;
-        std::map<std::string, ov::CompiledModel> compiled;
-    };
-
-    // Input shape and hash of the input bytes.
-    using Key = std::tuple<std::string, uint64_t>;
-
-    CompiledModelProvider _provider;
-    ModelNameProvider _storeModelName;
-    std::mutex _inferMutex;
-    ov::InferRequest _request;
-    std::optional<uint64_t> _modelHash;
-    std::mutex _mutex;
-    std::map<Key, std::shared_future<ov::Tensor>> _outputs;
 };
 
 }  // namespace ov::test::behavior

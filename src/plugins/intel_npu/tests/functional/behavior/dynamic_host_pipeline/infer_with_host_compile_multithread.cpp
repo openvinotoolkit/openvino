@@ -19,7 +19,6 @@
 #include <tuple>
 #include <vector>
 
-#include "common_test_utils/ov_plugin_cache.hpp"
 #include "common/utils.hpp"
 #include "espcn_x2_model.hpp"
 #include "espcn_x2_reference_cache.hpp"
@@ -61,9 +60,6 @@ public:
 
         std::tie(target_device, configuration, selectedModelName) = this->GetParam();
         configuration[ov::intel_npu::compile_log_level.name()] = ov::log::Level::ERR;
-        #if !defined(OPENVINO_STATIC_LIBRARY) && !defined(USE_STATIC_IE)
-            ov::test::utils::register_template_plugin(core);
-        #endif  // !OPENVINO_STATIC_LIBRARY && !USE_STATIC_IE
 
         std::vector<std::string> deviceNames =
             core.get_property("NPU", ov::available_devices.name()).as<std::vector<std::string>>();
@@ -283,11 +279,11 @@ protected:
     // Serial NPU golden output; call before the NPU requests under test start so it never overlaps them.
     ov::Tensor expectedOutput(const ov::Tensor& input) {
         anchorAgainstTemplate(input.get_shape());
-        return npuGoldenCache.getOutput(input);
+        return goldenOutput(input);
     }
 
-    // The NPU golden is only trusted after it matches TEMPLATE once per input shape. A fixed seed keeps the anchor
-    // input independent of thread order and equal to the default single-thread input, so its reference is shared.
+    // The NPU golden is only trusted after it matches the precomputed TEMPLATE reference once per input shape. The
+    // seed-1 input is the default single-thread input, so its reference file exists for every tested shape.
     void anchorAgainstTemplate(const ov::Shape& shape) {
         {
             std::lock_guard<std::mutex> lock(anchorMutex);
@@ -296,7 +292,23 @@ protected:
             }
         }
         const auto anchorInput = makeInputTensor(createModelByName(selectedModelName), shape, 1);
-        compareWithReference(templateCache.getOutput(anchorInput), npuGoldenCache.getOutput(anchorInput));
+        compareWithReference(EspcnReference::load(selectedModelName, anchorInput), goldenOutput(anchorInput));
+    }
+
+    // Dedicated model with the base configuration only, so it shares no state with the models under test.
+    ov::Tensor goldenOutput(const ov::Tensor& input) {
+        std::lock_guard<std::mutex> lock(goldenMutex);
+        if (!goldenRequest) {
+            goldenRequest =
+                core.compile_model(createModelByName(selectedModelName), target_device, configuration)
+                    .create_infer_request();
+        }
+        goldenRequest.set_input_tensor(input);
+        goldenRequest.infer();
+        const auto output = goldenRequest.get_output_tensor();
+        ov::Tensor copy(output.get_element_type(), output.get_shape());
+        output.copy_to(copy);
+        return copy;
     }
 
     ov::Core core;
@@ -304,17 +316,8 @@ protected:
     std::string selectedModelName;
     std::string target_device;
     bool isTargetDevice = false;
-    EspcnReferenceCache templateCache{
-        [this] {
-            return EspcnReferenceCache::getCompiledModel(selectedModelName);
-        },
-        [this] {
-            return selectedModelName;
-        }};
-    // Dedicated model with the base configuration only, so it shares no state with the models under test.
-    EspcnReferenceCache npuGoldenCache{[this] {
-        return core.compile_model(createModelByName(selectedModelName), target_device, configuration);
-    }};
+    std::mutex goldenMutex;
+    ov::InferRequest goldenRequest;
     std::mutex anchorMutex;
     std::set<std::string> anchoredShapes;
 };
@@ -328,11 +331,6 @@ TEST_P(InferWithHostCompileMultithreadTests, MT_PerThreadCompileCreateInfer) {
     constexpr size_t kThreadCount = 4;
     auto referenceModel = createModelByName(selectedModelName);
     const ov::Shape shape = makeInputShape(referenceModel, 1, false);
-    try {
-        EspcnReferenceCache::getCompiledModel(selectedModelName);
-    } catch (const ov::Exception& e) {
-        GTEST_SKIP() << "TEMPLATE plugin unavailable" << e.what();
-    }
 
     for (bool sharedQueue : {true, false}) {
         const auto cfg = makeConfig(sharedQueue);
@@ -369,11 +367,6 @@ TEST_P(InferWithHostCompileMultithreadTests, MT_CrossRequestOutputMismatchIsReje
 
     auto referenceModel = createModelByName(selectedModelName);
     const ov::Shape shape = makeInputShape(referenceModel, 1, false);
-    try {
-        EspcnReferenceCache::getCompiledModel(selectedModelName);
-    } catch (const ov::Exception& e) {
-        GTEST_SKIP() << "TEMPLATE plugin unavailable" << e.what();
-    }
 
     const auto cfg = makeConfig(/*sharedQueue=*/true);
     auto model = createModelByName(selectedModelName);
@@ -422,11 +415,6 @@ TEST_P(InferWithHostCompileMultithreadTests, MT_SingleCompileParallelCreateReque
     constexpr size_t kThreadCount = 8;
     auto referenceModel = createModelByName(selectedModelName);
     const ov::Shape shape = makeInputShape(referenceModel, 1, false);
-    try {
-        EspcnReferenceCache::getCompiledModel(selectedModelName);
-    } catch (const ov::Exception& e) {
-        GTEST_SKIP() << "TEMPLATE plugin unavailable" << e.what();
-    }
 
     for (bool sharedQueue : {true, false}) {
         const auto cfg = makeConfig(sharedQueue);
@@ -463,11 +451,6 @@ TEST_P(InferWithHostCompileMultithreadTests, MT_ConcurrentInferThenSetPriorityAn
     constexpr size_t kThreadCount = 8;
     auto referenceModel = createModelByName(selectedModelName);
     const ov::Shape shape = makeInputShape(referenceModel, 1, false);
-    try {
-        EspcnReferenceCache::getCompiledModel(selectedModelName);
-    } catch (const ov::Exception& e) {
-        GTEST_SKIP() << "TEMPLATE plugin unavailable" << e.what();
-    }
 
     for (bool sharedQueue : {true, false}) {
         auto cfg = makeConfig(sharedQueue);
@@ -556,11 +539,6 @@ TEST_P(InferWithHostCompileMultithreadTests, MT_MultiCompiledModelsMultiRequests
     auto referenceModel = createModelByName(selectedModelName);
     const ov::Shape shapeLarge = makeInputShape(referenceModel, 1, true);
     const ov::Shape shapeSmall = makeInputShape(referenceModel, 1, false);
-    try {
-        EspcnReferenceCache::getCompiledModel(selectedModelName);
-    } catch (const ov::Exception& e) {
-        GTEST_SKIP() << "TEMPLATE plugin unavailable" << e.what();
-    }
 
     for (bool sharedQueue : {true, false}) {
         const auto cfg = makeConfig(sharedQueue);
@@ -652,11 +630,6 @@ TEST_P(InferWithHostCompileMultithreadTests, MT_SingleCompileParallelZeroInputOu
     auto referenceModel = createModelByName(selectedModelName);
     const ov::Shape shapeLarge = makeInputShape(referenceModel, 1, true);
     const ov::Shape shapeSmall = makeInputShape(referenceModel, 1, false);
-    try {
-        EspcnReferenceCache::getCompiledModel(selectedModelName);
-    } catch (const ov::Exception& e) {
-        GTEST_SKIP() << "TEMPLATE plugin unavailable" << e.what();
-    }
 
     for (bool sharedQueue : {true, false}) {
         const auto cfg = makeConfig(sharedQueue);
@@ -720,11 +693,6 @@ TEST_P(InferWithHostCompileMultithreadTests, MT_PerThreadCompileZeroInputOutputT
     auto referenceModel = createModelByName(selectedModelName);
     const ov::Shape shapeLarge = makeInputShape(referenceModel, 1, true);
     const ov::Shape shapeSmall = makeInputShape(referenceModel, 1, false);
-    try {
-        EspcnReferenceCache::getCompiledModel(selectedModelName);
-    } catch (const ov::Exception& e) {
-        GTEST_SKIP() << "TEMPLATE plugin unavailable" << e.what();
-    }
 
     for (bool sharedQueue : {true, false}) {
         const auto cfg = makeConfig(sharedQueue);
@@ -790,11 +758,6 @@ TEST_P(InferWithHostCompileMultithreadTests, MT_CompileAndInferOverlap) {
     constexpr size_t kThreadCount = 4;
     auto referenceModel = createModelByName(selectedModelName);
     const ov::Shape shape = makeInputShape(referenceModel, 1, false);
-    try {
-        EspcnReferenceCache::getCompiledModel(selectedModelName);
-    } catch (const ov::Exception& e) {
-        GTEST_SKIP() << "TEMPLATE plugin unavailable" << e.what();
-    }
 
     // Each worker uses the input seeded by its thread index; precompute the references before the overlap starts.
     std::vector<ov::Tensor> inputs(kThreadCount);
