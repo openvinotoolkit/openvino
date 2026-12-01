@@ -2463,11 +2463,12 @@ static void run_sdpa_transposed_v(const sdpa_tv_case& c) {
         ASSERT_LE(diff.max_abs_err, 4e-3f) << "vs the host reference: max abs error at index " << diff.max_abs_idx;
         // A dynamic network may run its shape-agnostic or (compiled in the background) static kernel at a step, so the
         // layout check is for the static cases: bit-exact, but within one ULP at 1 (the outputs are within the V range [-1, 1];
-        // 2^-12 measured on the B70) where the transposed V takes its own tiling: Xe2 and xe_hpc, d_max 512, several queries,
-        // no mask input (16 key subgroups instead of the table tile's 8 x 2, so the softmax sums group differently).
+        // 2^-12 measured on the B70) where the transposed V takes its own tiling: Xe2's d_max 512 tiling (xe_hpc and every arch
+        // from Xe2 on, "Tuning by arch" in docs/sdpa_ocl.md), several queries, no mask input (16 key subgroups instead of the
+        // table tile's 8 x 2, so the softmax sums group differently).
         if (!c.dynamic && same_family) {
             const auto arch = engine.get_device_info().arch;
-            const bool own_tiling = (arch == gpu_arch::xe2 || arch == gpu_arch::xe_hpc) && D > 256 && seq_q > 1 && !c.mask;
+            const bool own_tiling = arch >= gpu_arch::xe_hpc && D > 256 && seq_q > 1 && !c.mask;
             const float plain_tv_tol = own_tiling ? 1.0f / 1024.0f : 0.0f;
             const auto plain = sdpa_to_float<ov::float16>(plain_out);
             ASSERT_EQ(plain.size(), tv.size());
@@ -3668,10 +3669,11 @@ static void run_sdpa_transposed_v_i8(const sdpa_tv_i8_case& c) {
         // A dynamic network may run its shape-agnostic or (compiled in the background) static kernel at a step, so the
         // layout check is for the static cases: bit-exact, but on xe_hpg's multi-query steps within two half ULPs at 1 (the
         // outputs are within the V range [-1, 1]; one ULP measured on the A770): its PREFILL kernel widens a [key][value]
-        // i8 V by the 0x6480 XOR and a transposed one by conversion, which round differently. On Xe2 / xe_hpc above head
-        // 256 within one ULP at 1: the plain V's multi-query stage takes another tiling than the transposed one's (i8 only).
+        // i8 V by the 0x6480 XOR and a transposed one by conversion, which round differently. Where Xe2's tilings apply (xe_hpc
+        // and every arch from Xe2 on, "Tuning by arch" in docs/sdpa_ocl.md) above head 256 within one ULP at 1: the plain V's
+        // multi-query stage takes another tiling than the transposed one's (i8 only).
         if (!c.dynamic) {
-            const bool own_tiling = c.bits == 8 && (arch == gpu_arch::xe2 || arch == gpu_arch::xe_hpc) && D > 256 && seq_q > 1;
+            const bool own_tiling = c.bits == 8 && arch >= gpu_arch::xe_hpc && D > 256 && seq_q > 1;
             const float plain_tv_tol = (arch == gpu_arch::xe_hpg && seq_q > 1) ? 1.0f / 512.0f : (own_tiling ? 1.0f / 1024.0f : 0.0f);
             const auto plain = sdpa_to_float<ov::float16>(plain_out);
             ASSERT_EQ(plain.size(), tv.size());

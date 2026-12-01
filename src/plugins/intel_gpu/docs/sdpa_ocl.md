@@ -23,7 +23,7 @@ The end-to-end performance investigation, including the B70 Xe2 gap closure and 
 Whether the DPAS kernel serves plain SDPA and PA PREFILL/MIXED is decided per device,
 `paged_attention::sdpa_ocl_selected()`: `sdpa_ocl` on xe_hpc, Xe2+ and xe_hpg XMX (xe_hpg since 2026-11-09, below),
 the opt kernels on every other device (non-XMX, and an XMX device whose arch is unknown or xe_hp). Since 2026-11-11
-xe_hpc runs the SG16 arms as Xe2 does, `sdpa_ocl_decode` and Xe2's tuned tilings included (`xe2_tuned()`); nothing was
+xe_hpc runs the SG16 arms as Xe2 does, `sdpa_ocl_decode` and Xe2's tuned tilings included ("Tuning by arch"); nothing was
 measured on xe_hpc (no such device on the test PC). `sdpa_micro`, the oneDNN-derived DPAS kernel
 that served the other XMX parts, was removed on 2026-11-02 together with `TEST_USE_SDPA_OCL`, which selected it; what
 that changed off Xe2 is listed in "Change history". The `sdpa_ocl` lane needs XMX and a oneDNN build (the
@@ -534,13 +534,50 @@ block path strictly better, but makes the scalar fallback path spill more, monot
 
 It only matters where `DKS_FULL < DKS` and a scalar fallback is still taken.
 
+### Tuning by arch
+
+Each arch takes the settings of its tuned arch (`get_tuned_arch()`, `sdpa_ocl_utils.hpp`):
+- xe_hpc and Xe2 take Xe2's.
+- Xe3, xe3p and every later arch take Xe3's.
+- xe_hpg and older keep their own paths (SG8, "xe_hpg bring-up (DG2, SG8)").
+
+Where the tuned arch has no setting of its own for a request, the previous tuned arch's applies, down to Xe2; with none,
+the table tiling. Two dispatchers implement this with a fallthrough switch:
+
+- `solve_tuned_tiling()` (`sdpa_ocl`) runs `solve_xe3_tiling()`, then `solve_xe2_tiling()`.
+  - Each picks among its `solve_<arch>_<stage>_tiling()` functions per stage (`tiling_stage`: PA PREFILL, PA MIXED,
+    plain PREFILL, plain decode). Those functions do not check the arch.
+  - `tiling_request` carries the stage and what the stage's tilings read.
+- `get_decode_tuning()` (`sdpa_ocl_decode`) applies `xe3_decode_tuning()`'s overrides (`sg_per_wg`, `prefetch_dist`) to
+  the Xe2 heuristic: `sg_per_wg_for()` with its M, and `PREFETCH_DIST` 4. A field a tuned arch leaves unset keeps the
+  older one's value.
+
+| setting | Xe2 | Xe3 |
+|---|---|---|
+| PA PREFILL | `solve_xe2_pa_prefill_tiling()` | Xe2's |
+| PA MIXED | `solve_xe2_pa_mixed_tiling()` | Xe2's |
+| plain PREFILL, `d_max` 128, f16 | the mirror tile on large static shapes (`solve_xe2_plain_mirror_tiling()`), else the table tile with the loop changes | `solve_xe3_plain_d128_tiling()`; Xe2's mirror tile where it applies |
+| plain PREFILL, `d_max` 128, per-channel i8 | `solve_xe2_plain_prefill_i8_tiling()` | Xe2's |
+| plain PREFILL, `d_max` 64 / 512 | `solve_xe2_plain_prefill_d64_tiling()` / `solve_xe2_plain_prefill_d512_tiling()` | Xe2's |
+| plain decode | `solve_xe2_plain_decode_tiling()` | `solve_xe3_plain_d128_tiling()` at `d_max` 128 (f16, per-channel i8), else Xe2's |
+| plain, `d_max` 512, per-channel i8 / u4 | `solve_xe2_plain_per_channel_d512_tiling()` | Xe2's |
+| `sdpa_ocl_decode` | the heuristic | `xe3_decode_tuning()`: u4, head 128, kv group 3 / 4 take `SG_PER_WG` 4 and `PREFETCH_DIST` 0; else Xe2's |
+
+To tune a new arch:
+1. Append it to `tuned_arch` and map it in `get_tuned_arch()`.
+2. Add its `case` above the newest one in both switches.
+3. Write `solve_<arch>_tiling()` / `<arch>_decode_tuning()` with only the settings it changes.
+
+`SdpaOclTiling.LaterArchesTakeXe3Tilings`, `Xe3FallsBackToXe2Tilings` and `DecodeTuningByArch` pin the rule (host only,
+`sdpa_ocl_tiling_test.cpp`).
+
 ### Paged-attention PREFILL tiling
 
-PA PREFILL on Xe2 at `d_max` 64, 128, 256 and 512 does not use the table row: `solve_pa_prefill_tiling()`
-gives it the workgroup of `sdpa_micro`'s PA prefill config for that head size, compiled with 256 GRF (one
-workgroup per Xe-core). MIXED has its own tiles at `d_max` 128, 256 and 512 ("Paged-attention MIXED tiling");
-plain SDPA (except f16 `d_max` 128 and, on Xe2, `d_max` 64 and 512: "Plain-SDPA PREFILL tiling" below), `d_max` 32
-and xe_hpg keep the table. The PA query-block stride follows the stage, which is why `get_query_block_size()` takes it.
+PA PREFILL on every arch that takes Xe2's tilings (xe_hpc, Xe2, Xe3 and later: "Tuning by arch") at `d_max` 64,
+128, 256 and 512 does not use the table row: `solve_xe2_pa_prefill_tiling()` gives it the workgroup of `sdpa_micro`'s PA
+prefill config for that head size, compiled with 256 GRF (one workgroup per Xe-core). MIXED has its own tiles at
+`d_max` 128, 256 and 512 ("Paged-attention MIXED tiling"); plain SDPA (except `d_max` 64, 128 and 512: "Plain-SDPA PREFILL
+tiling" below), `d_max` 32 and xe_hpg keep the table. The PA query-block stride follows the stage, which is why `get_query_block_size()` takes it.
 
 | `d_max` | KQ subgroup tile, subgroups | Workgroup, keys x queries | `sdpa_micro` | Local memory |
 |---|---|---|---|---|
@@ -615,7 +652,7 @@ changes only the 512 layers, changes it. Per call against `sdpa_micro` at 2K / 4
 1.006x / 0.956x / 0.931x / 0.962x / 1.012x.
 
 The `d_max` 512 tile is now `xehpc_h512`'s 256 x 64 from 32-key subgroup tiles, without `MICRO_MATH` (`micro_math`
-false in `solve_pa_prefill_tiling()`). `MICRO_MATH`'s second S*V accumulator cost the 128 x 64 tile 22% and the
+false in `solve_xe2_pa_prefill_tiling()`). `MICRO_MATH`'s second S*V accumulator cost the 128 x 64 tile 22% and the
 256 x 64 one 21-26%: per subgroup the output tile is 512 values x 64 queries / 32 subgroups = 64 GRF, `A_tile1` is
 another 64, and the ISA showed the S*V loop waiting on every V block read right after issuing it, where without
 `A_tile1` it reads V one or two key blocks ahead (loop 1,021 vs 790 instructions, spill 1,344 B vs 0, 128 x 64 tile).
@@ -841,7 +878,7 @@ lines land: the 64 B wide block prefetch asks for each 256 B line of a 1 KiB V r
 atomics and inside the split barrier, the workgroup prefetches this key tile's V rows into L3 only: one
 `__builtin_IB_lsc_prefetch_global_uchar(..., LSC_LDCC_L1UC_L3C)` per 256 B line, the lines of `kq_wg_tile_keys` rows dealt
 over all lanes (1,024 lines over 512 lanes at head 512), rows clamped to the last key so that no address leaves the
-tensor. The byte form needs no alignment. `v_prefetch_l3` is set at `d_max` 512 only (`solve_pa_prefill_tiling()`);
+tensor. The byte form needs no alignment. `v_prefetch_l3` is set at `d_max` 512 only (`solve_xe2_pa_prefill_tiling()`);
 `SDPA_OCL_V_PREFETCH_L3=0/1` forces it on any PA PREFILL and replaces `PREFETCH_V` when on; MIXED has no V input surface
 and `#error`s. The builtin is declared here with its cache control as a `uint`: `tile_ops.cl` declares it with
 `enum LSC_LDCC`, which is compatible, but an enum cannot be defined in this file, because the codegen `#undef`s every
@@ -898,7 +935,7 @@ spill and did not move. VTune at 8K, head 512 kernel: XMX active 60.9% against `
 26.5% against 5.1%. Per subgroup and key tile the kernel issued 64 K block reads and 64 V block reads of 512 B and 96 SLM
 reads of 256 B; `sdpa_micro`'s final binary (iga64) reads K in 2 KB and V in 1 KB blocks and SLM in 512 B messages.
 
-**`WIDE_READS`** (bits 1 / 2 / 4; `wide_reads` in `solve_pa_prefill_tiling()`: 7 at `d_max` 512, the other tilings
+**`WIDE_READS`** (bits 1 / 2 / 4; `wide_reads` in `solve_xe2_pa_prefill_tiling()`: 7 at `d_max` 512, the other tilings
 in "Wide reads at `d_max` 64 / 128 / 256" below):
 
 - K: one `16b_32r16x2c` read per depth-tile pair (`16b_16r16x2c` at 16-key subgroup tiles), block-major, so `k_raw`
@@ -993,7 +1030,7 @@ covered: other Xe2 devices, and `d_max` 128 / 256 kernels with a sink input (no 
 
 ### Plain-SDPA PREFILL tiling (`d_max` 128)
 
-Plain (non-PA) multi-token SDPA with f16 Q / K / V at `d_max` 128 on Xe2+ (`solve_plain_prefill_tiling()`): a static
+Plain (non-PA) multi-token SDPA with f16 Q / K / V at `d_max` 128 on Xe2 and later (`solve_xe2_plain_mirror_tiling()`): a static
 stage with at least 128 queries and 2K keys takes the PA PREFILL `d_max` 128 workgroup (16 x 64 subgroup tiles, 16 x 2
 subgroups = 256 keys x 128 queries, 256 GRF, `sdpa_micro`'s `xehpc_h128`) with `WIDE_READS` 1, `PREFETCH_V`,
 `SOFTMAX_BRANCHLESS` and `MAX_SPLIT_BARRIER`. Every other f16 `d_max` 128 multi-token stage, shape-agnostic ones
@@ -1049,8 +1086,8 @@ f16 gate stays), `SDPA_OCL_PLAIN_TABLE_FLAGS=0` the bare table (both need a `SDP
 
 ### Plain-SDPA PREFILL tiling (`d_max` 64)
 
-Plain (non-PA) multi-token SDPA with f16 Q / K / V at `d_max` 64 (`k` and `v` head 33-64) on Xe2
-(`solve_plain_prefill_d64_tiling()`). Without an attention mask input: 32-key x 32-query subgroup tiles, 4 x 2 subgroups
+Plain (non-PA) multi-token SDPA with f16 Q / K / V at `d_max` 64 (`k` and `v` head 33-64) on Xe2 and later
+(`solve_xe2_plain_prefill_d64_tiling()`). Without an attention mask input: 32-key x 32-query subgroup tiles, 4 x 2 subgroups
 (128 keys x 64 queries), 256 GRF, with `PREFETCH_V`, `WIDE_READS` 1 (the K pair), `SOFTMAX_BRANCHLESS` and
 `MAX_SPLIT_BARRIER`, and on a non-causal stage the KQ branch (`CAUSAL_TILE_SKIP`, "Plain-SDPA causal tile skip"); a causal
 stage does not take the causal tile skip (below), as it does not on PA `d_max` 64. With a mask input (tensor or
@@ -1137,8 +1174,8 @@ branch or the causal skip), and the masked and causal `d_max` 64 rows, which tak
 
 ### Plain-SDPA PREFILL tiling (`d_max` 512)
 
-Plain (non-PA) multi-token SDPA with f16 Q / K / V at `d_max` 512 (`k` and `v` head 257-512) on Xe2
-(`solve_plain_prefill_d512_tiling()`): 256 GRF with the PA PREFILL `d_max` 512 loop changes (`PREFETCH_V_L3`,
+Plain (non-PA) multi-token SDPA with f16 Q / K / V at `d_max` 512 (`k` and `v` head 257-512) on Xe2 and later
+(`solve_xe2_plain_prefill_d512_tiling()`): 256 GRF with the PA PREFILL `d_max` 512 loop changes (`PREFETCH_V_L3`,
 `WIDE_READS` 7, `SOFTMAX_BRANCHLESS`, `MAX_SPLIT_BARRIER`) and no causal tile skip (`causal_skip_off`). Without an
 attention mask input it keeps the table tile (16 x 16 subgroup tiles, 8 x 2 subgroups, 128 keys x 32 queries); with
 one (tensor or single-element) it takes the PA PREFILL `d_max` 512 workgroup (32 x 16 subgroup tiles, 8 x 4 subgroups,
@@ -1266,7 +1303,8 @@ build is checked with ocloc only).
 ### Plain-SDPA decode tiling
 
 Plain (non-PA) SDPA with one query (the `SDPAOptImpl` single-token stage, kernel `sdpa_ocl_mixed_*`; a stateful LLM's
-decode with `ATTENTION_BACKEND=SDPA`, optimum-intel, Whisper) with f16 Q / K / V on Xe2 (`solve_plain_decode_tiling()`):
+decode with `ATTENTION_BACKEND=SDPA`, optimum-intel, Whisper) with f16 Q / K / V on Xe2 and later
+(`solve_xe2_plain_decode_tiling()`; Xe3 takes its own at `d_max` 128, "Plain-SDPA tilings on Xe3" in the Change history):
 32-key x 16-query subgroup tiles in a single row of subgroups (`kq_sg_per_wg_queries` 1), 16 subgroups = 512 keys per
 workgroup at `d_max` 128 / 256 / 512 and 8 = 256 keys at `d_max` 64 (no S*V split of a 64-wide head over 16 subgroups
 keeps value tiles of 16 columns and score tiles of 8 rows), 256 GRF, with `PREFETCH_V`, `WIDE_READS` 1 (K), `SOFTMAX_BRANCHLESS` and `MAX_SPLIT_BARRIER`.
@@ -1509,7 +1547,7 @@ tiles at 128 GRF, which spilled 4,480 B at `d_max` 256 and 12,992 B at 512, whil
 cache, 8K prompt, cliloader, B70 at 1800 MHz) `sdpa_ocl_mixed` took 1,431 us per call against `sdpa_micro`'s 862.
 
 A subgroup dequantizes its K and V cache tiles once for the queries of its tile, so the subgroup query tile sets the
-dequant cost per query. `solve_pa_mixed_tiling()` (Xe2, MIXED only) gives MIXED its own tiles:
+dequant cost per query. `solve_xe2_pa_mixed_tiling()` (Xe2 and later, MIXED only) gives MIXED its own tiles:
 
 | `d_max` | KQ subgroup tile, subgroups | Workgroup, keys x queries | 256 GRF |
 |---|---|---|---|
@@ -2171,7 +2209,8 @@ subgroup reductions instead of an SLM tile plus an alpha rescale. Almost nothing
   take", 16 measured 0.85-0.98x the time of 8 from 700 to 13K keys for u4, i8 and f16 (probe), 1.06-1.09x
   at 1.1K (5 partitions: 2560 threads, just over one wave of B70's 2048) and parity past 18K; with the
   old byte gather it had measured mixed. `SG_PER_WG` must divide `SEQ_LEN_PARTITION_SIZE /
-  SUBGROUP_SIZE` and not exceed the subgroup size.
+  SUBGROUP_SIZE` and not exceed the subgroup size. All of this is B70 data. Xe3 takes 4 subgroups for a u4 cache at head
+  128 with a kv group of 3 or 4 ("Decode tiling on Xe3 for a u4 cache at head 128 (2026-12-01)").
 - The cache is f16, i8 or u4. i8 only among the 8-bit types: the dequant widens the byte as signed,
   as `kv_cache_update` wrote it, so a u8 cache would decode with the wrong sign. i4 is rejected. qq_bias
   is accepted: one new token per sequence makes the tree mask the 1 x 1 identity, which plain causal
@@ -2223,7 +2262,8 @@ moves where the prefetches are issued, never how many: `min(PREFETCH_DIST, chunk
 pre-S*V barrier window and the rest one iteration group ahead. Against 1.1194e9 ns with prefetch
 off, distance 1, 2 and 4 measured 1.1031e9, 1.0984e9 and 1.0958e9 ns, so the barrier window is the
 better place for them; the prefetches issued in the barrier wait account for 0.7 points of the
-2.1% win at distance 4.
+2.1% win at distance 4. On Xe3 the same shape ran faster without the prefetch (qwen3-vl-4b, 16 subgroups: 0.96x), and
+the Xe3 u4 head-128 tiling turns it off.
 
 ### Compressed pages block2d does not take (2026-11-06)
 
@@ -4692,6 +4732,196 @@ no kernel text changes, and no test referenced the order.
 On the A770, the llm_bench output MD5 of the A/B was equal with and without the order in all 73 paired runs: 5 models,
 1K-32K, 2 rounds.
 
+### PA PREFILL tiling on Xe3 (2026-12-01)
+
+`solve_pa_prefill_tiling()` takes Xe3 as well (`arch == xe3`; xe3p is not measured and not included), so PA PREFILL on
+Xe3 gets the Xe2 tile of "Paged-attention PREFILL tiling" instead of the table tile (128 x 32, 16 subgroups, 128 GRF).
+`xe2_tuned()` names xe2 and xe_hpc only, and the Xe3 tilings of 2026-11-21 were for plain SDPA, so Xe3 had kept the table
+tile in PA PREFILL. MIXED keeps it there ("Performance opportunities"). The kernel source is unchanged; the stage compiles with the tile's
+defines.
+
+- Found on qwen3-vl-4b-instruct (32 / 8 heads, head 128; llm_bench, video prompts of 4907 / 4937 tokens, PA backend, the
+  daily command) on PTL-H (Arc B390, gfx 30.0.4, Windows): `sdpa_ocl_prefill` 8.23-8.36 ms per layer against master's
+  `sdpa_micro__prefill` 6.43 ms (1.28x; cliloader device time, 144 calls). With this tile 6.28 ms (0.98x), with
+  `sdpa_micro`'s geometry (REG256, SLM 107008, LWS 16 x 32, GWS 624 x 1024).
+- Per head and prompt length (`DISABLED_smoke_paged_attention_perf_prefill_heads`, new; PTL-H, one build per arm, arms
+  alternated, 2 rounds of 2 x 21 calls; us, minimum / average without the maximum, table tile -> this tile):
+
+  | case (heads, head, tokens) | table tile | this tile | ratio (min / avg) |
+  |---|---|---|---|
+  | 32 / 8, 128, 512 | 109-115 / 133-208 | 139 / 155-158 | 1.21-1.27 / 0.75-1.19 |
+  | 32 / 8, 128, 1K | 373-834 / 652-940 | 388-891 / 630-978 | about 1.0 |
+  | 32 / 8, 128, 2K | 1318-1325 / 2426-2609 | 1318-1324 / 2154-2165 | 1.00 / 0.83-0.89 |
+  | 32 / 8, 128, 4K | 4827-4829 / 5643-5676 | 4030 / 5019-5021 | 0.83 / 0.88-0.89 |
+  | 32 / 8, 128, 8K | 18694-18740 / 19355-19381 | 14718-14728 / 15202-15284 | 0.79 / 0.78-0.79 |
+  | 32 / 8, 64, 4K | 2406-2414 / 3457-3526 | 2331-2332 / 3374-3525 | 0.97 / 0.96-1.02 |
+  | 32 / 32, 96, 4K | 4300 / 5116-5176 | 4023-4045 / 4696-4954 | 0.94 / 0.91-0.97 |
+  | 16 / 8, 256, 4K | 6424-6425 / 7558-7578 | 3862-3864 / 4786-4827 | 0.60 / 0.63-0.64 |
+  | 8 / 1, 512, 4K | 4530-4572 / 5595-5731 | 3073-3091 / 4081-4304 | 0.67-0.68 / 0.71-0.77 |
+
+  The 512-token prompt costs 25 us per layer at the minimum (the average went the other way); `sdpa_micro` ran this tile
+  at every length. The suite's perf cases now queue the network 21 times: one isolated 4907-token PREFILL took 7.1-19 ms
+  on PTL-H (8.3 ms inside the model), as the iGPU stays at a low clock; with 21 calls the 4907-token row gave 6.9 ms at
+  the minimum, 7.5-8.0 ms on average. Device memory for Q / K / V instead of the tests' usm_host changed nothing there.
+- End to end, the daily command (`-n 3`, 3 x 2 prompts per run, 5 rounds alternating master's nightly 2027.0.0-24115,
+  this build and the same build with the table tile; a Release build with `/O2`, see below). Every arm, master
+  included, had iterations about 390 ms slower than the rest (14-16 of 30 per arm, a system effect of that session), so
+  the medians are per mode, fast / slow, ms:
+
+  | | first infer | first token | second token |
+  |---|---|---|---|
+  | master (`sdpa_micro`) | 950 / 1330 | 1574 / 2083 | 26.38 |
+  | table tile | 1020 / 1400 | 1668 / 2105 | 26.62 |
+  | this tile | 923 / 1308 | 1563 / 2074 | 26.58 |
+
+  The second token's +0.2 ms against master is `sdpa_ocl_decode` (82 against 77 us per layer for
+  `pa_gqa_single_token`; not changed here, see "Decode tiling on Xe3 for a u4 cache at head 128 (2026-12-01)").
+- The build first measured here had empty `CMAKE_C_FLAGS*` / `CMAKE_CXX_FLAGS*` in its cache, so OpenVINO's own targets
+  compiled without `/O2` and `NDEBUG` (the GPU plugin with its `/Os` only; oneDNN, an ExternalProject, had `/O2`). Host
+  time per primitive was 2.5-3x master's (`openvino.dll` and the GPU plugin about 4x CPU per decode second, WPR), which
+  put about +3-5 ms on every decode token and part of the first-infer gap. Not a code issue; check `build.ninja` for
+  `/O2` before comparing against a nightly.
+- Output: the llm_bench MD5 differs from the table tile's (another accumulation order) and is constant per arm over its
+  5 runs; P1's text matches master's over its first 263 characters, the table tile's differs from the first token
+  (both read as valid answers).
+- Tests (PTL-H, Release): `*paged_attention*:*qq_bias*:*kv_reorder*:*kv_cache*:SdpaOcl*` 1249 passed, 4 skipped, 1
+  failed: `smoke_shared_kv_cache_cm/...reader_output_matches_reference/0` (a CM decode case, no PREFILL), which passed 13
+  of 13 reruns on this build and 3 of 3 on the one before the change ("which fails without them too" in an entry above).
+- Not measured: xe3p, PA MIXED on Xe3, bf16 and sliding-window PREFILL on Xe3, other Xe3 SKUs, Linux.
+
+### Decode tiling on Xe3 for a u4 cache at head 128 (2026-12-01)
+
+`sdpa_ocl_decode` had no Xe3 case: every choice in `sg_per_wg_for()` / `q_tiling_with()` and `PREFETCH_DIST` was tuned on
+the B70 and applied to every SG16 arch. On Xe3, with a u4 cache at head 128 and a kv group of 3 or 4 (target M = 4),
+`xe3_u4_head128_tiling()` now takes `SG_PER_WG` 4 and `PREFETCH_DIST` 0. Before, it ran 16 subgroups with the plain layout
+at M = 4 and prefetch distance 4. At 4 subgroups the plain estimate caps M at 1, so `q_tiling_with()` takes the
+low-register layout at M = 4 (`Q_IN_SLM`, `K_COMP_PER_READ`, `V_COMP_IN_SLM`, `V_TWIN_PAIR`): REG128, SLM 3712,
+LWS 16 x 4. xe3p, i8 / f16 caches and other kv groups are not measured and keep the old choice. The kernel source is
+unchanged.
+
+- Found on qwen3-vl-4b-instruct (32 / 8 heads, head 128, u4 cache; the daily command, 4907-token prompts) on PTL-H (Arc
+  B390): `sdpa_ocl_decode` 82 us per layer against 77 us for master's `pa_gqa_single_token`.
+- Sweep on that model, us per call (cliloader device time over its 36720 decode calls; llm_bench `-n 1`; 2 rounds in
+  reversed order; one temporary plugin build with the `SDPA_OCL_DECODE_*` switches read in `sdpa_gen_ocl_decode.cpp`
+  only, as this build compiles them out):
+
+  | arm | us | arm | us |
+  |---|---|---|---|
+  | old choice (16, plain, M 4, prefetch 4) | 81.1-82.5 | master `pa_gqa_single_token` | 76.1-77.0 |
+  | prefetch 0 | 78.2-79.1 | prefetch 8 | 84.4-85.2 |
+  | 256 GRF | 86.0-87.8 | low-register layout | 74.9-75.4 |
+  | low-register, prefetch 0 | 72.3-72.6 | M 2 / M 1 | 99.0-99.7 / 129.6-130.9 |
+  | 8 subgroups (low-register, M 4) | 78.1-79.1 | 8, plain M 2 | 76.8-77.2 |
+  | 8, low-register, prefetch 0 | 78.9-79.0 | 2 subgroups | 119.0-119.4 |
+  | 4 subgroups (low-register, M 4) | 69.7-70.1 | 4, plain layout (REG192) | 96.0-96.1 |
+  | 4, prefetch 2 / 8 | 68.6-68.8 / 73.5-73.6 | 4, 256 GRF | 71.1-71.3 |
+  | **4, prefetch 0 (this change)** | **67.5-67.6** | | |
+
+- Other daily 4-bit models (u4 cache), the same method. Values are the decode attention kernel's device time against the
+  old choice, the smaller of the 2 rounds, then us per call (old / 4 + prefetch 0 / 16 low-register + prefetch 0). Master
+  is one round of the nightly:
+
+  | model (heads, head) | keys | 4, prefetch 0 | 16, low-register, prefetch 0 | us per call | master |
+  |---|---|---|---|---|---|
+  | qwen3-8b (32 / 8, 128) | 2K | 0.878 | 0.879 | 44.3 / 38.9 / 39.0 | 86.0 (`pa_single_token`, below 4096) |
+  | phi-4-mini (24 / 8, 128) | 3.6K | 0.881 | 0.911 | 60.2 / 53.0 / 54.8 | 111.6 |
+  | llama-3.1-8b (32 / 8, 128) | 4.1K | 0.804 | 0.892 | 73.1 / 58.8 / 65.2 | |
+  | qwen3-vl-4b (32 / 8, 128) | 4.9K | 0.832 | 0.891 | 81.1 / 67.5 / 72.3 | 76.1 |
+  | qwen3-8b | 8K | 0.931 | 0.914 | 125.3 / 116.7 / 114.5 | 117.0 |
+  | qwen3-8b | 32K | 0.974 | 0.951 | 425.1 / 414.1 / 404.4 | |
+  | llama-3.2-1b (32 / 8, 64) | 4.1K | 1.023 | 1.032 | 32.6 / 33.3 / 33.6 | 36.2 |
+  | phi-3.5-mini (32 / 32, 96) | 4.1K | 1.020 | 0.992 | 158.3 / 161.5 / 157.0 | 167.8 |
+  | gemma-3-4b (8 / 4, 256) | 4K | 1.581 | 0.976 | 32.7 / 51.6 / 31.9 | 33.4 |
+
+  Both arms beat the old choice at head 128 at every length. 4 subgroups lead to 4.9K and the 16-subgroup low-register
+  layout from 8K. One kernel serves every key count, so this change takes the better average (0.88 against 0.91). Heads
+  64 / 96 / 256 gain at most 3% and keep the old choice: the gate is head 128 only.
+- With the change built in (no switches), qwen3-vl-4b runs it at 68.4 us per layer (cliloader: LWS 16 x 4, REG128,
+  SLM 3712; master 77.0, the old choice 81.1).
+- End to end, the daily command (`-n 3`, 3 rounds alternating with master's nightly, 18 iterations per arm; no slow mode
+  this session), ms:
+
+  | | first infer | first token | second token (per round) |
+  |---|---|---|---|
+  | master | 943.3 | 1555.9 | 26.45 (25.91 / 26.63 / 26.52) |
+  | this change | 929.3 | 1530.2 | 26.08 (25.92 / 26.30 / 26.13) |
+
+  This puts the second token 0.37 ms under master's. The kernel alone predicts 0.31 ms (8.6 us x 36 layers). Before this
+  change, the second token was +0.2 ms against master ("PA PREFILL tiling on Xe3").
+- Tests (PTL-H, Release): `*paged_attention*:*qq_bias*:*kv_reorder*:*kv_cache*:SdpaOcl*` 1250 passed, 4 skipped, none
+  failed; the CM case of the entry above passed this time. In `smoke_paged_attention`, 7 kernels ran LWS 16 x 4 and
+  passed against the reference. They cover u4 head 128 at kv groups 3 (24 / 8) and 4 (32 / 8, 8 / 2), with 1 to 17
+  partitions (10 to 4200 keys).
+- Output: the low-register layout alone is bit-identical (the llm_bench MD5 of every model above equals the old choice's).
+  4 subgroups split the keys differently, so the MD5 changes, constant per arm. qwen3-vl-4b's texts read as valid
+  answers and match master's over their first 198 / 231 characters (the old choice: 116 / 263).
+- Not measured: the B70 at this shape with 4 subgroups. Its `SG_PER_WG` 4 data point is gemma-4 head 512 at M = 1, 2.2x
+  slower, a different shape. Also not measured: xe3p, other Xe3 SKUs, Linux, batch > 1.
+
+### Tuning by arch (2026-12-01)
+
+The sdpa_ocl and sdpa_ocl_decode settings now go by tuned arch ("Tuning by arch" under "sdpa_ocl"). Before, each tiling
+checked the arch itself: `xe2_tuned()` (xe2, xe_hpc), `== xe3`, `>= xe_hpc`. So xe3p took only the `>= xe_hpc` ones
+(the plain mirror tile and the table tile's PREFILL loop changes), and Xe3 kept the table tile wherever a tiling named
+Xe2 alone. Now Xe3, xe3p and every later arch take Xe3's settings, and
+Xe2's where Xe3 has none.
+
+- Renamed (the arch checks moved to `solve_tuned_tiling()` / `get_decode_tuning()`):
+
+  | before | now |
+  |---|---|
+  | `solve_pa_prefill_tiling()`, `solve_pa_mixed_tiling()` | `solve_xe2_pa_prefill_tiling()`, `solve_xe2_pa_mixed_tiling()` |
+  | `solve_plain_prefill_tiling()` | `solve_xe2_plain_mirror_tiling()`; its condition is `plain_mirror_requested()` |
+  | `solve_plain_prefill_d64_tiling()`, `_d512_`, `_i8_` | `solve_xe2_plain_prefill_d64_tiling()`, `_d512_`, `_i8_` |
+  | `solve_plain_decode_tiling()`, `solve_plain_per_channel_d512_tiling()` | `solve_xe2_plain_decode_tiling()`, `solve_xe2_plain_per_channel_d512_tiling()` |
+  | `solve_plain_xe3_tiling()` | `solve_xe3_plain_d128_tiling()` |
+  | `xe3_u4_head128_tiling()` | `xe3_decode_tuning()` |
+  | `xe2_tuned()` | `get_tuned_arch()` (`sdpa_ocl_utils.hpp`) |
+
+  `solve_tiling()` and `choose_config()` take a `tiling_request` (d_max, vd_max, stage, few_heads, plain shape)
+  instead of five flags. `sdpa_ocl_describe_tiling()` gained a `SDPAOclTilingRequest` overload, and `SDPAOclTilingInfo`
+  now carries the jit flags. `sdpa_ocl_describe_decode_tuning()` is new. Both are for the host-only tests.
+- Xe2 and xe_hpc are unchanged: same functions and order. On Xe3, the settings of the two entries above and of
+  "Plain-SDPA tilings on Xe3" are unchanged. This includes the static plain PREFILL shapes the mirror tile takes, which
+  keep it (`solve_xe3_tiling()` defers to Xe2 there). The daily qwen3-vl-4b command gives the same MD5 as before
+  (2997f871 / 4f8548ff).
+- Xe3 newly takes Xe2's tilings for:
+  - PA MIXED at `d_max` 128 / 256 / 512
+  - plain PREFILL at `d_max` 64 / 512
+  - plain per-channel `d_max` 512
+  - plain decode at `d_max` 64 / 256 / 512
+
+  The table tile ran these before.
+- xe3p newly takes everything Xe3 has. No xe3p device; the host tests pin it.
+- Those Xe3 paths on PTL-H (Arc B390). The old arm is the build before this change (Xe3 on the table tile), the new arm
+  this build. Values are cliloader device time summed over the run, the smaller of 2 rounds in alternating order
+  (llm_bench `-n 1`):
+
+  | model (heads, head) | run | kernel: old -> new | latency: old -> new |
+  |---|---|---|---|
+  | qwen3-vl-4b (32 / 8, 128) | PA, `max_num_batched_tokens` 1024 (MIXED) | MIXED 2839 -> 2261 ms (0.80) | first token 2080-2178 -> 1982-2039 ms |
+  | gemma-3-4b (8 / 4, 256) | the same | MIXED 270 -> 161 ms (0.60) | first token 718-723 -> 654-668 ms |
+  | gemma-4-e2b (8 / 1, 256 / 512) | the same | MIXED 388 -> 239 ms (0.62) | first token 845-943 -> 757-864 ms |
+  | llama-3.2-1b (32 / 8, 64) | `ATTENTION_BACKEND=SDPA` | decode 2040 -> 800 ms (0.39); PREFILL 577 -> 595 ms (1.03) | second token 13.1-13.2 -> 11.0-11.3 ms; first 464 -> 475-476 ms |
+  | gemma-3-4b | the same | decode 5065 -> 3101 ms (0.61); PREFILL unchanged (`d_max` 256) | second token 36.0-36.3 -> 32.4 ms |
+  | gemma-4-e2b | the same | decode 6731 -> 5178 ms (0.77); PREFILL 527 -> 439 ms (0.83) | second token 34.8-37.2 -> 33.8-37.0 ms (noisy); first 907-955 -> 834-875 ms |
+
+  - The one loss is llama-3.2-1b's masked `d_max` 64 PREFILL (+3%, the first token +12 ms). With a mask input, Xe2's
+    `d_max` 64 tiling is the table tile plus the PREFILL loop changes. A `d_max` 64 PREFILL stage on the same tile in
+    gemma-4-e2b's PA run went from 990 to 729 us a call, so it stays ("Performance opportunities").
+  - gemma-4-e2b's head-512 MIXED spills on both arms (8384 / 8128 bytes, REG256).
+  - The MD5 changes on gemma-4-e2b only, constant per arm.
+- Tests:
+  - PTL-H, Release: `*paged_attention*:*qq_bias*:*kv_reorder*:*kv_cache*:SdpaOcl*:*sdpa*:*SDPA*:*Sdpa*`, 2865 tests:
+    2854 passed, 6 skipped, 5 failed.
+  - The 5 failures were `sdpa_gpu_transposed_v*` d384 / d512 cases. The test let only xe2 / xe_hpc differ by one ULP
+    from the plain layout, where Xe2's `d_max` 512 tiling gives the transposed V its own tile. Xe3 now takes that tiling,
+    so the test reads `arch >= xe_hpc`. After that all 99 cases of those suites pass; the old build passes them too.
+  - New host-only tests: `SdpaOclTiling.LaterArchesTakeXe3Tilings`, `Xe3FallsBackToXe2Tilings` and
+    `DecodeTuningByArch`.
+- Not measured: xe3p (no device), other Xe3 SKUs, Linux, the plain per-channel `d_max` 512 tilings on Xe3 (no model at
+  hand).
+
 ## Known issues
 
 Found in the 2026-09 review of these files and deliberately left out of the refactor, because each
@@ -4876,7 +5106,7 @@ re-measures against the opt kernels.
   the i8 transposed V (1.16-1.47x, kernel 2106 us against 1245 with the Transpose); the f16 transposed-V decode at head 100
   on `sdpa_ocl_mixed` (1.50x: 4318 us against 2620 + 148 on the opt multi-query kernel). Head-100 decode is slow in either
   layout (plain V: SDPA 5723 us on 4095 keys; the opt single-token kernel takes 181 us at head 512), not analysed. The
-  B70 counterparts are the `xe2_tuned()` `d_max` 512 tilings. The head-100 transposed-V stages take the per-lane read
+  B70 counterparts are the Xe2 `d_max` 512 tilings ("Tuning by arch"). The head-100 transposed-V stages take the per-lane read
   of "Transposed V per-lane read at any key count" since 2026-11-25: kernel 0.85-0.92 of before on DG2; the decode row
   above 3946 us (4331 before it in the same run), still 1.43x the opt kernel with the Transpose of the earlier run.
 - The xe_hpg PREFILL kernel reading the 4-bit per-channel cache with a transposed V ("The 4-bit cache with a transposed
@@ -5086,6 +5316,16 @@ A writer change needs a byte comparison of the dumped caches ("The u4 token-majo
 ### Performance opportunities
 
 Each needs its own measured change.
+
+- Xe3's masked plain PREFILL at `d_max` 64 takes Xe2's table tile with the PREFILL loop changes ("Tuning by arch
+  (2026-12-01)"):
+  - On llama-3.2-1b (`ATTENTION_BACKEND=SDPA`, 4K prompt) that is 1.03x the bare table tile, the first token +12 ms.
+  - The same tile in gemma-4-e2b's PA run is 0.74x.
+  - An Xe3 setting for this stage would need a sweep over more models first.
+- `sdpa_ocl_decode` on Xe3 ("Decode tiling on Xe3 for a u4 cache at head 128"):
+  - From 8K keys, the 16-subgroup low-register layout without prefetch beats the 4 subgroups now taken (qwen3-8b 0.914
+    against 0.931 at 8K, 0.951 against 0.974 at 32K). Keeping both needs a second stage or a gate on the key count.
+  - Not measured: i8 / f16 caches, kv groups other than 3 / 4, and heads 64 / 96 / 256 beyond the three daily models.
 
 - Plain SDPA at a head whose 2-byte row is not a multiple of 16 B (head % 8 == 4: 36, 44, ..., 100): the K / V rows fail
   the 2D block rules, so `sdpa_ocl` reads them element by element (`k_tile_gather()` / `v_tile_gather()`, 2 B per lane
