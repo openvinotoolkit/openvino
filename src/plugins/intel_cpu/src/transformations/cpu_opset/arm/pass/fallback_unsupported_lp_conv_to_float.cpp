@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "conv_mul_add_fq_block.hpp"
+#include "openvino/core/except.hpp"
 #include "openvino/core/graph_util.hpp"
 #include "openvino/core/node.hpp"
 #include "openvino/core/node_output.hpp"
@@ -26,7 +27,6 @@
 #include "openvino/op/fake_quantize.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/reshape.hpp"
-#include "openvino/op/subtract.hpp"
 #include "openvino/pass/matcher_pass.hpp"
 #include "openvino/pass/pattern/matcher.hpp"
 #include "openvino/pass/pattern/op/pattern.hpp"
@@ -73,17 +73,36 @@ ov::intel_cpu::FallbackUnsupportedLPConvToFloat::FallbackUnsupportedLPConvToFloa
             return false;
         }
 
-        // If there's a Subtract (zero-point dequantization), always apply fallback —
-        // int8 ACL convolution executor does not support zero-point yet
-        const bool has_subtract = ov::is_type<ov::op::v1::Subtract>(conv->get_input_node_ptr(0));
-        if (!has_subtract && fake_quantize->get_output_element_type(0) == conv->get_input_element_type(0)) {
+        const auto u8_subtract_out = conv_mul_add_fq->get_anchor("u8_subtract", pattern_map);
+        const auto i8_subtract_out = conv_mul_add_fq->get_anchor("i8_subtract", pattern_map);
+        const bool has_subtract = u8_subtract_out.has_value() || i8_subtract_out.has_value();
+
+        if (has_subtract) {
+            const auto u8_zero_point_out = conv_mul_add_fq->get_anchor("u8_zero_point", pattern_map);
+            const auto i8_zero_point_out = conv_mul_add_fq->get_anchor("i8_zero_point", pattern_map);
+            const auto zero_point_out = u8_zero_point_out ? u8_zero_point_out : i8_zero_point_out;
+            if (const auto zp_constant = ov::as_type_ptr<ov::op::v0::Constant>(zero_point_out->get_node_shared_ptr())) {
+                const auto zp = zp_constant->cast_vector<float>();
+                OPENVINO_ASSERT(!zp.empty(), "zero point constant is unexpectedly empty in floating fallback");
+                const auto activation_out = conv_mul_add_fq->get_anchor("activation", pattern_map);
+                const bool uniform = is_uniform_zero_point(zp_constant);
+                // Defer to FuseConvolutionAndZeroPoints for a 4D convolution with a uniform u8 zero point,
+                // u8 input and output, and no Swish.
+                // TODO: relax the tail check when u8-src f32-output LP conv is supported (see graph_optimizer.cpp)
+                if (u8_subtract_out && zp_constant->get_element_type() == element::u8 && !activation_out && uniform &&
+                    fake_quantize->get_output_element_type(0) == element::u8 &&
+                    conv->get_input_partial_shape(0).rank() == 4) {
+                    return false;
+                }
+            }
+        } else if (fake_quantize->get_output_element_type(0) == conv->get_input_element_type(0)) {
             return false;
         }
 
         // Match the floating Add output so ACL receives consistent source, weights,
         // bias, and destination types. A mixed f16 -> f32 convolution uses reference.
-        const auto precision =
-            add->get_output_element_type(0) == ov::element::f32 ? ov::element::f32 : ov::element::f16;
+        const auto add_precision = add->get_output_element_type(0);
+        const auto precision = add_precision == ov::element::f32 ? ov::element::f32 : ov::element::f16;
         const std::string precision_suffix = precision == ov::element::f32 ? "FP32" : "FP16";
         constexpr size_t scales_port = 1;
         const auto rank_value = conv->get_input_shape(1).size();
@@ -125,16 +144,15 @@ ov::intel_cpu::FallbackUnsupportedLPConvToFloat::FallbackUnsupportedLPConvToFloa
         }
         ov::copy_runtime_info(rt_info_sources, {reshape_const, scales_reshape, scales_to_weights, conv_scaled});
 
-        ov::replace_node(mul, conv_scaled);
-
         // Preserve the matched floating output precision after cloning the type-relaxed Convolution.
-        if (add->get_output_element_type(0) == precision) {
+        if (add_precision == precision) {
             if (auto type_relaxed = std::dynamic_pointer_cast<ov::op::TypeRelaxedBase>(conv_scaled)) {
                 type_relaxed->set_overridden_output_type(precision, 0);
                 conv_scaled->validate_and_infer_types();
             }
         }
 
+        ov::replace_node(mul, conv_scaled);
         return true;
     };
 

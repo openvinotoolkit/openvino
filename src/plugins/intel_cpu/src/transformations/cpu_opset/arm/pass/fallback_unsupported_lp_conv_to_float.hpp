@@ -12,10 +12,10 @@
  *     Convolution -> Multiply -> Add -> (Swish) -> FakeQuantize that cannot execute as int8.
  *
  *     The pass fires when either:
- *       1. The Convolution activation comes from a Subtract (zero-point dequantization),
- *          indicating the int8 path is broken for this Conv (unconditional fallback).
- *       2. The FakeQuantize output precision differs from Conv activation precision
- *          (original type-mismatch case).
+ *       1. The Convolution activation comes from a Subtract with a zero point that ACL cannot fuse.
+ *          A 4D convolution with a uniform u8 zero point and u8 input and output remains in int8
+ *          when there is no Swish.
+ *       2. There is no Subtract, and the FakeQuantize output precision differs from the activation precision.
  *
  *     The pass moves DQ scaling from Convolution output path to Convolution weights:
  *     post-conv DQ Multiply is removed, and equivalent scaling is applied on weights

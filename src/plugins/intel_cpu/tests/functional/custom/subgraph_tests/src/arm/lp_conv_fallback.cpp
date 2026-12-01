@@ -64,7 +64,7 @@ protected:
                 GTEST_SKIP() << "CPU does not support FP16 inference";
             }
         }
-        selectedType = makeSelectedTypeStr(".*acl", expectedPrecision);
+        selectedType = makeSelectedTypeStr(".*" + selectedType, expectedPrecision);
 
         ov::ParameterVector params{std::make_shared<op::v0::Parameter>(element::f32, Shape{1, 16, 32, 32})};
         const auto inputFQ =
