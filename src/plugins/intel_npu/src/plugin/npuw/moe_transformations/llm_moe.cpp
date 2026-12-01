@@ -244,8 +244,8 @@ void apply_moe_fusion(const std::shared_ptr<ov::Model>& model) {
     ov::pass::Manager manager("NPUW:MoEFusion");
     manager.register_pass<ov::pass::ConvertTiledMoeBlockToGatherMatmuls>(supported_weights_types);
     manager.register_pass<ov::pass::Validate>();
-    // No SupportsPredicate yet: accept every matched config until NPU kernel limits are finalized
-    // with the kernel team, then gate IC/OC/group_size here.
+    // MOECompressed is backend-agnostic; the selected backend validates its own
+    // expert forms, precisions, dimensions, and group sizes during compilation.
     manager.register_pass<ov::pass::ConvertGatherMatmulToGatherMatmulCompressed>(supported_activation_types,
                                                                                  supported_weights_types);
     manager.register_pass<ov::pass::MoeOpFusion>();

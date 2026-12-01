@@ -507,6 +507,27 @@ std::map<ov::Output<const ov::Node>, std::size_t> find_other_outputs_with_seqdim
     return other_outputs_with_seqdim;
 }
 
+std::shared_ptr<ov::npuw::ICompiledModel_v0> compile_moe_stage(
+    const ov::npuw::LLMCompiledModel::CompiledModelFactory& factory,
+    const std::shared_ptr<ov::Model>& model,
+    const std::shared_ptr<const ov::IPlugin>& plugin,
+    const ov::AnyMap& config,
+    const char* stage,
+    bool fused_moe) {
+    if (!fused_moe) {
+        return factory(model, plugin, config);
+    }
+    try {
+        return factory(model, plugin, config);
+    } catch (const ov::Exception& error) {
+        OPENVINO_THROW("Backend compilation failed with NPUW_LLM_",
+                       stage,
+                       "_MOE_HINT=FUSED. Check backend support for the resulting MOECompressed operations. "
+                       "Original error: ",
+                       error.what());
+    }
+}
+
 }  // namespace
 
 std::vector<std::shared_ptr<ov::Model>> ov::npuw::LLMCompiledModel::create_generate_model_variants(
@@ -613,7 +634,8 @@ std::shared_ptr<ov::npuw::ICompiledModel_v0> ov::npuw::LLMCompiledModel::make_co
 void ov::npuw::LLMCompiledModel::compile_generate_model_variants(
     const std::vector<std::shared_ptr<ov::Model>>& generate_model_variants,
     const std::shared_ptr<const ov::IPlugin>& plugin,
-    const ov::AnyMap& generate_config) {
+    const ov::AnyMap& generate_config,
+    bool fused_moe) {
     // Compile multiple generate model variants with different sizes
     LOG_INFO("Compiling " << m_kvcache_sizes.size() << " generate model variants...");
     m_generate_compiled_variants.reserve(m_kvcache_sizes.size());
@@ -627,7 +649,12 @@ void ov::npuw::LLMCompiledModel::compile_generate_model_variants(
         auto& generate_variant = generate_model_variants[i];
 
         // Compile the variant
-        auto compiled_variant = m_compiled_model_factory(generate_variant, plugin, generate_config);
+        auto compiled_variant = compile_moe_stage(m_compiled_model_factory,
+                                                  generate_variant,
+                                                  plugin,
+                                                  generate_config,
+                                                  "GENERATE",
+                                                  fused_moe);
         NPUW_ASSERT(compiled_variant && "Can't create ov::npuw::CompiledModel for generate variant!");
 
         m_generate_compiled_variants.push_back(compiled_variant);
@@ -1474,9 +1501,14 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
     }
 
     // Compile multiple generate model variants with different sizes
-    compile_generate_model_variants(generate_model_variants, plugin, generate_config);
+    const bool fused_generate =
+        is_moe && m_cfg.get<::intel_npu::NPUW_LLM_GENERATE_MOE_HINT>() == ::intel_npu::npuw::llm::MoEHint::FUSED;
+    compile_generate_model_variants(generate_model_variants, plugin, generate_config, fused_generate);
 
-    m_prefill_compiled = m_compiled_model_factory(prefill_model, plugin, prefill_config);
+    const bool fused_prefill =
+        is_moe && m_cfg.get<::intel_npu::NPUW_LLM_PREFILL_MOE_HINT>() == ::intel_npu::npuw::llm::MoEHint::FUSED;
+    m_prefill_compiled =
+        compile_moe_stage(m_compiled_model_factory, prefill_model, plugin, prefill_config, "PREFILL", fused_prefill);
     NPUW_ASSERT(m_prefill_compiled && "Can't create ov::npuw::CompiledModel for passed prefill "
                                       "model and its config, please check passed config.");
     if (m_use_chunk_prefill) {

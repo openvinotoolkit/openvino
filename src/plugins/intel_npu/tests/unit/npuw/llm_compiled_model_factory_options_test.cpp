@@ -30,6 +30,7 @@
 #include "openvino/op/convert.hpp"
 #include "openvino/op/gather.hpp"
 #include "openvino/op/matmul.hpp"
+#include "openvino/op/minimum.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/relu.hpp"
@@ -95,6 +96,23 @@ size_t count_moe_nodes(const std::shared_ptr<ov::Model>& model) {
         }
     }
     return count;
+}
+
+void expect_gptoss_fused_attributes(const std::shared_ptr<ov::Model>& model, size_t gate_idx) {
+    size_t count = 0;
+    for (const auto& node : model->get_ops()) {
+        const auto moe = ov::as_type_ptr<ov::op::internal::MOECompressed>(node);
+        if (!moe) {
+            continue;
+        }
+        const auto& config = moe->get_config();
+        EXPECT_EQ(config.expert_type, ov::op::internal::MOE::Expert_type::GEMM2_BIAS_SWIGLU_CLAMP);
+        EXPECT_FLOAT_EQ(config.expert_alpha, 7.0f);
+        EXPECT_FLOAT_EQ(config.expert_beta, 1.702f);
+        EXPECT_EQ(config.gate_idx, gate_idx);
+        ++count;
+    }
+    EXPECT_GT(count, 0u);
 }
 
 class ArchAwarePlugin final : public NullPlugin {
@@ -1268,6 +1286,7 @@ TEST_F(LLMCompiledModelFactoryOptionsTest, MoeFusedHintFusesGptOssExpertsWithInt
     for (const auto* call : {&prefill, &generate}) {
         EXPECT_EQ(count_nodes<ov::op::v0::Tile>(call->model), 0u) << "Expert Tile should be fused away";
         EXPECT_GE(count_moe_nodes(call->model), 1u) << "Expected at least one fused MOE(Compressed) op";
+        expect_gptoss_fused_attributes(call->model, 0);
         expect_missing_prop(call->props, "NPUW_ONLINE_ISOLATE");
     }
 }
@@ -1295,6 +1314,109 @@ TEST_F(LLMCompiledModelFactoryOptionsTest, MoeFusedHintFusesGptOssExpertsWithNeg
     for (const auto* call : {&require_call(recorder, "_prefill"), &require_call_containing(recorder, "_kv")}) {
         EXPECT_GE(count_moe_nodes(call->model), 1u);
         EXPECT_EQ(count_nodes<ov::op::v0::Tile>(call->model), 0u);
+        expect_gptoss_fused_attributes(call->model, 0);
+    }
+}
+
+TEST_F(LLMCompiledModelFactoryOptionsTest, MoeFusedHintFusesGptOssExpertsWithSwappedLanes) {
+    auto model = build_moe_llm_model();
+    size_t updated_slices = 0;
+    for (const auto& node : model->get_ops()) {
+        auto slice = ov::as_type_ptr<ov::op::v8::Slice>(node);
+        if (!slice) {
+            continue;
+        }
+        const auto& name = slice->get_friendly_name();
+        const bool swish_lane = name.find(".expert.slice_act") != std::string::npos;
+        const bool clamp_lane = name.find(".expert.slice_gate") != std::string::npos;
+        if (swish_lane || clamp_lane) {
+            slice->input(1).replace_source_output(
+                ov::op::v0::Constant::create(ov::element::i32, ov::Shape{1}, {swish_lane ? 1 : 0}));
+            ++updated_slices;
+        }
+    }
+    ASSERT_GE(updated_slices, 2u);
+    model->validate_nodes_and_infer_types();
+
+    RecordingFactory recorder;
+    ASSERT_NO_THROW(create_compiled_model(model,
+                                          {{"NPUW_LLM_SHARED_HEAD", "NO"},
+                                           {"NPUW_LLM_PREFILL_MOE_HINT", "FUSED"},
+                                           {"NPUW_LLM_GENERATE_MOE_HINT", "FUSED"}},
+                                          recorder));
+    for (const auto* call : {&require_call(recorder, "_prefill"), &require_call_containing(recorder, "_kv")}) {
+        expect_gptoss_fused_attributes(call->model, 1);
+    }
+}
+
+TEST_F(LLMCompiledModelFactoryOptionsTest, MoeFusedHintRejectsDifferentGptOssActivationBounds) {
+    auto model = build_moe_llm_model();
+    size_t updated = 0;
+    for (const auto& node : model->get_ops()) {
+        auto minimum = ov::as_type_ptr<ov::op::v1::Minimum>(node);
+        if (minimum && minimum->get_friendly_name().find(".expert.minimum") != std::string::npos) {
+            minimum->input(1).replace_source_output(
+                ov::op::v0::Constant::create(minimum->get_element_type(), ov::Shape{1}, {10.0f}));
+            ++updated;
+        }
+    }
+    ASSERT_GT(updated, 0u);
+    model->validate_nodes_and_infer_types();
+    RecordingFactory recorder;
+    OV_EXPECT_THROW_HAS_SUBSTRING(
+        create_compiled_model(model,
+                              {{"NPUW_LLM_SHARED_HEAD", "NO"}, {"NPUW_LLM_GENERATE_MOE_HINT", "FUSED"}},
+                              recorder),
+        ov::Exception,
+        "MoE hint FUSED");
+    EXPECT_TRUE(recorder.calls().empty());
+}
+
+TEST_F(LLMCompiledModelFactoryOptionsTest, MoeFusedHintReportsBackendFailureForEachStage) {
+    for (const auto& stage : {std::pair{"PREFILL", "_prefill"}, std::pair{"GENERATE", "_kv"}}) {
+        SCOPED_TRACE(stage.first);
+        auto props = base_props();
+        props["NPUW_LLM_SHARED_HEAD"] = "NO";
+        props[std::string("NPUW_LLM_") + stage.first + "_MOE_HINT"] = "FUSED";
+        bool rejected_fused_model = false;
+        const auto factory = [&](const std::shared_ptr<ov::Model>& model,
+                                 const std::shared_ptr<const ov::IPlugin>& plugin,
+                                 const ov::AnyMap& config) -> std::shared_ptr<ov::npuw::ICompiledModel_v0> {
+            if (model->get_friendly_name().find(stage.second) != std::string::npos) {
+                EXPECT_GT(count_nodes<ov::op::internal::MOECompressed>(model), 0u);
+                rejected_fused_model = true;
+                OPENVINO_THROW("Simulated backend: unsupported MOECompressed configuration");
+            }
+            return std::make_shared<ov::test::npuw::MockSubCompiledModel>(model, plugin, config);
+        };
+        try {
+            ov::npuw::LLMCompiledModel compiled(build_qwen3_moe_llm_model(), m_plugin, props, factory);
+            FAIL() << "Expected backend compilation failure";
+        } catch (const ov::Exception& error) {
+            const std::string message = error.what();
+            EXPECT_NE(message.find(std::string("NPUW_LLM_") + stage.first + "_MOE_HINT=FUSED"), std::string::npos);
+            EXPECT_NE(message.find("Simulated backend: unsupported MOECompressed configuration"), std::string::npos);
+        }
+        EXPECT_TRUE(rejected_fused_model);
+    }
+}
+
+TEST_F(LLMCompiledModelFactoryOptionsTest, FusedHintDoesNotRelabelNonMoeBackendFailure) {
+    auto props = base_props();
+    props["NPUW_LLM_SHARED_HEAD"] = "NO";
+    props["NPUW_LLM_GENERATE_MOE_HINT"] = "FUSED";
+    const auto factory = [](const std::shared_ptr<ov::Model>&,
+                            const std::shared_ptr<const ov::IPlugin>&,
+                            const ov::AnyMap&) -> std::shared_ptr<ov::npuw::ICompiledModel_v0> {
+        OPENVINO_THROW("Simulated unrelated backend failure");
+    };
+    try {
+        ov::npuw::LLMCompiledModel compiled(build_llm_model(), m_plugin, props, factory);
+        FAIL() << "Expected backend compilation failure";
+    } catch (const ov::Exception& error) {
+        const std::string message = error.what();
+        EXPECT_NE(message.find("Simulated unrelated backend failure"), std::string::npos);
+        EXPECT_EQ(message.find("NPUW_LLM_GENERATE_MOE_HINT=FUSED"), std::string::npos);
     }
 }
 
