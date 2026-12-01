@@ -267,8 +267,8 @@ public:
                                                                         dst + dst_offset / sizeof(float),
                                                                         dst_stride_row,
                                                                         dst_stride_col,
-                                                                        FLOAT_MIN,
-                                                                        FLOAT_MAX);
+                                                                        -std::numeric_limits<float>::infinity(),
+                                                                        std::numeric_limits<float>::infinity());
             });
             return;
         }
@@ -305,8 +305,8 @@ public:
                                          dst + dst_offset / sizeof(float),
                                          dst_stride_row,
                                          dst_stride_col,
-                                         FLOAT_MIN,
-                                         FLOAT_MAX);
+                                         -std::numeric_limits<float>::infinity(),
+                                         std::numeric_limits<float>::infinity());
             });
         });
     }

@@ -4,6 +4,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <limits>
 #include <memory>
 #include <string_view>
 #include <utility>
@@ -215,6 +216,49 @@ protected:
     ExecutorContext::CPtr executorContext;
     DnnlScratchPadPtr scratchPad;
 };
+
+#    if defined(OPENVINO_ARCH_ARM) || defined(OPENVINO_ARCH_ARM64)
+class KleidiAIFCInfinityTest : public KleidiAIFCFixture<bool> {};
+
+TEST_F(KleidiAIFCInfinityTest, SME2F32PreservesInfiniteOutputsForGemvAndGemm) {
+    if (!ov::with_cpu_arm_sme2()) {
+        GTEST_SKIP() << "SME2 is not available";
+    }
+
+    constexpr size_t n = 17;
+    constexpr size_t k = 64;
+    const float positiveInfinity = std::numeric_limits<float>::infinity();
+    const float negativeInfinity = -positiveInfinity;
+    auto weights = makeKleidiAIFCMemory(engine, makeKleidiAIFCDesc(ov::element::f32, {n, k}));
+    std::fill_n(weights->getDataAs<float>(), n * k, 0.0F);
+    auto bias = makeKleidiAIFCMemory(engine, makeKleidiAIFCDesc(ov::element::f32, {n}));
+    std::fill_n(bias->getDataAs<float>(), n, 0.0F);
+
+    const auto makeInfinityArgs = [&](size_t m) {
+        auto memory = makeArgs(m, n, k, true, weights, bias);
+        auto* biasData = bias->getDataAs<float>();
+        biasData[0] = positiveInfinity;
+        biasData[1] = negativeInfinity;
+        return memory;
+    };
+
+    FCAttrs attrs;
+    auto memory = makeInfinityArgs(1);
+    MatMulKleidiAIExecutor executor(attrs, memory, executorContext);
+    for (const size_t m : {1, 2}) {
+        SCOPED_TRACE(::testing::Message() << "M=" << m);
+        memory = makeInfinityArgs(m);
+        ASSERT_TRUE(executor.update(memory));
+        executor.execute(memory);
+
+        const auto* actual = memory.at(ARG_DST)->template getDataAs<float>();
+        for (size_t row = 0; row < m; ++row) {
+            EXPECT_EQ(actual[row * n], positiveInfinity);
+            EXPECT_EQ(actual[row * n + 1], negativeInfinity);
+        }
+    }
+}
+#    endif
 
 class KleidiAIFCLayoutSupportTest : public ::testing::TestWithParam<bool> {};
 
