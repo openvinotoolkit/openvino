@@ -75,8 +75,7 @@ INSTANTIATE_TEST_SUITE_P(
                            {{1, 3, 4, 4}, {1, 3, 5, 5}, {1, 3, 6, 6}, {1, 3, 7, 7}, {1, 3, 5, 5}, {1, 3, 4, 4}}}),
                        ::testing::Values(ov::element::f32),
                        ::testing::Values(false),
-                       // The divisor rewrite adds an auxiliary ACL pool alongside the fallback pool.
-                       ::testing::Values(CPUSpecificParams{{}, {}, {}, "(ref_any|acl)"}),
+                       ::testing::Values(CPUSpecificParams{{}, {}, {}, "ref_any"}),
                        ::testing::Values(emptyFusingSpec),
                        ::testing::Values(ov::AnyMap{}, ov::AnyMap{ov::hint::inference_precision(ov::element::f32)})),
     AvgPoolingV14LayerCPUTest::getTestCaseName);
@@ -131,7 +130,7 @@ INSTANTIATE_TEST_SUITE_P(
     AvgPoolingV14LayerCPUTest::getTestCaseName);
 
 // Use an explicit expected value because the shared reference counts ceil overhang in the divisor.
-TEST(AvgPoolingV14DynamicCPUTest, IncludePaddingDivisor) {
+TEST(smoke_AvgPoolingV14DynamicCPUTest, IncludePaddingDivisor) {
     auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, 1, -1, -1});
     auto pool = std::make_shared<ov::op::v14::AvgPool>(input,
                                                        ov::Strides{2, 2},
@@ -159,8 +158,8 @@ TEST(AvgPoolingV14DynamicCPUTest, IncludePaddingDivisor) {
     }
 }
 
-// Use an explicit expected value because the shared reference counts ceil overhang in the divisor.
-TEST(AvgPoolingV14DynamicCPUTest, Stride3IncludePaddingDivisor) {
+// Dependency regression: fallback needs the divisor correction tracked in #39847 / PR #40141.
+TEST(smoke_AvgPoolingV14DynamicCPUTest, Stride3IncludePaddingDivisor) {
     auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, 1, -1, -1});
     auto pool = std::make_shared<ov::op::v14::AvgPool>(input,
                                                        ov::Strides{3, 3},
