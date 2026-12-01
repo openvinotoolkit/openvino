@@ -553,7 +553,7 @@ TEST(NPUWConvertSparseAttentionToDense, EmptyExplicitSelectionGivesZeroRows) {
 
 // The zeroing of the padding queries follows the head merge (SDPA -> Transpose {0, 2, 1, 3} -> Reshape -> Select), so
 // that the SDPA output goes straight to the merge. Any other Transpose/Reshape pair, a value head size other than the
-// query one, or isolate_sdpa off keeps it on the SDPA output. The placement is checked on the graph, without running it.
+// query one, or isolate_sdpa off keeps it on the SDPA output. The placement is checked on the graph only.
 TEST(NPUWConvertSparseAttentionToDense, ZeroingIsMovedOnlyAfterTheHeadMerge) {
     for (const auto tail : {Tail::HeadMerge, Tail::HeadMergeSpecialZero, Tail::Identity}) {
         for (const size_t value_dim : {kAttnDim, kValDim}) {

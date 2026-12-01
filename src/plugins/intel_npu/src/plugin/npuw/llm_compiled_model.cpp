@@ -957,10 +957,9 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
     ov::npuw::LoraStatefulToStatelessPass().run_on_model(kvcache_model);
 
     // The DYNAMIC attention hint cannot run the boolean mask of the dense SDPA, so the SDPA is not isolated for it.
-    const bool dyn_attn = m_cfg.get<::intel_npu::NPUW_LLM_PREFILL_ATTENTION_HINT>() ==
-                              ::intel_npu::npuw::llm::AttentionHint::DYNAMIC ||
-                          m_cfg.get<::intel_npu::NPUW_LLM_GENERATE_ATTENTION_HINT>() ==
-                              ::intel_npu::npuw::llm::AttentionHint::DYNAMIC;
+    const bool dyn_attn =
+        m_cfg.get<::intel_npu::NPUW_LLM_PREFILL_ATTENTION_HINT>() == ::intel_npu::npuw::llm::AttentionHint::DYNAMIC ||
+        m_cfg.get<::intel_npu::NPUW_LLM_GENERATE_ATTENTION_HINT>() == ::intel_npu::npuw::llm::AttentionHint::DYNAMIC;
 
     // QSA layers reuse the lincache path; however, the prefix cache only stores and restores
     // per-token KV blocks and never restores lincache states, so a prefix hit would leave the
