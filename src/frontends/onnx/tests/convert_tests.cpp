@@ -133,3 +133,15 @@ TEST(ONNXFeConvertException, exception_if_crop_border_empty) {
                     ov::AssertFailure,
                     testing::HasSubstr("expects at least 2 values in 'border' attribute, found: 0"));
 }
+
+TEST(ONNXFeConvert, attention_rotary_dynamic_head_size_not_rejected) {
+    // 'weights' has a symbolic output-hidden-size dim, so the default rotary width must be
+    // derived at runtime instead of requiring a statically-known head size.
+    OV_ASSERT_NO_THROW(convert_model("com.microsoft/attention_rotary_dynamic_head_size.onnx"));
+}
+
+TEST(ONNXFeConvert, attention_mask_index_1_split_sourced_not_rejected) {
+    // 'mask_index' comes from an uneven Split (VariadicSplit, which has no default output), so
+    // building ShapeOf from its raw node instead of its Output would throw, not just misread it.
+    OV_ASSERT_NO_THROW(convert_model("com.microsoft/attention_mask_index_1_split_sourced.onnx"));
+}
