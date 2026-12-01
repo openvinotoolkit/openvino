@@ -63,4 +63,10 @@ TEST(type_prop, tp_gather_rejects_an_axis_its_input_does_not_have) {
     EXPECT_THROW(make_gather(PartialShape{}, 0), NodeValidationFailure);
 }
 
+TEST(type_prop, tp_gather_checks_the_axis_on_every_rank) {
+    EXPECT_THROW(make_gather({2, 8}, 3, 2), NodeValidationFailure);
+    EXPECT_THROW(make_gather({2, 8}, 3, -3), NodeValidationFailure);
+    EXPECT_THROW(make_gather(PartialShape{}, 3), NodeValidationFailure);
+}
+
 }  // namespace ov::test

@@ -272,7 +272,7 @@ std::map<std::string, uint64_t> engine::get_memory_statistics() const {
     return statistics;
 }
 
-std::map<std::string, uint64_t> engine::get_device_memory_statistics(const device_info& info) {
+std::map<std::string, uint64_t> engine::get_device_memory_statistics(const device::ptr& device) {
     std::map<std::string, uint64_t> statistics;
     for (const auto type : {allocation_type::unknown,
                             allocation_type::cl_mem,
@@ -286,7 +286,7 @@ std::map<std::string, uint64_t> engine::get_device_memory_statistics(const devic
     std::lock_guard<std::mutex> lock(live_engines_mutex);
     for (const auto& weak : live_engines) {
         const auto e = weak.lock();
-        if (!e || e->get_device_info().uuid.uuid != info.uuid.uuid) {
+        if (!e || !e->get_device()->is_same(device)) {
             continue;
         }
         for (const auto& [type, bytes] : e->get_memory_statistics()) {

@@ -1083,10 +1083,10 @@ ov::Any Plugin::get_metric(const std::string& name, const ov::AnyMap& options) c
     if (name == ov::intel_gpu::memory_statistics) {
         // Device-wide: every context on the device, MP and user contexts included.
         return decltype(ov::intel_gpu::memory_statistics)::value_type{
-            cldnn::engine::get_device_memory_statistics(device_info)};
+            cldnn::engine::get_device_memory_statistics(device)};
     }
     if (name == ov::mp::internal::device_memory.name()) {
-        const auto statistics = cldnn::engine::get_device_memory_statistics(device_info);
+        const auto statistics = cldnn::engine::get_device_memory_statistics(device);
         auto in_use = [&](const char* type) -> uint64_t {
             const auto it = statistics.find(type);
             return it == statistics.end() ? 0 : it->second;

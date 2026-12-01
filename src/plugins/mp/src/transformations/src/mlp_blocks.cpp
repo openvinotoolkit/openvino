@@ -6,6 +6,7 @@
 #include <unordered_set>
 
 #include "block_utils.hpp"
+#include "itt.hpp"
 #include "openvino/core/except.hpp"
 #include "openvino/op/ops.hpp"
 #include "openvino/op/util/unary_elementwise_arithmetic.hpp"
@@ -120,6 +121,7 @@ bool claimed(const std::shared_ptr<ov::Node>& node) {
 }  // namespace
 
 TPGatedMLPBlock::TPGatedMLPBlock(const TPAnalyzerConfig& config, TPAnalysisReportPtr report) {
+    MATCHER_SCOPE(TPGatedMLPBlock);
     auto src = any_input();
     auto gate = wrap_type<ov::op::v0::MatMul>({src, any_input()});
     auto up = wrap_type<ov::op::v0::MatMul>({src, any_input()});
@@ -128,7 +130,7 @@ TPGatedMLPBlock::TPGatedMLPBlock(const TPAnalyzerConfig& config, TPAnalysisRepor
     auto mul = wrap_type<ov::op::v1::Multiply>({act, up_out}) | wrap_type<ov::op::v1::Multiply>({up_out, act});
     auto down = wrap_type<ov::op::v0::MatMul>({mul, any_input()});
 
-    register_matcher(std::make_shared<Matcher>(down, get_type_info().name), [=](Matcher& m) {
+    register_matcher(std::make_shared<Matcher>(down, matcher_name), [=](Matcher& m) {
         const auto& map = m.get_pattern_value_map();
         const auto d = map.at(down).get_node_shared_ptr();
         const auto g = map.at(gate).get_node_shared_ptr();
@@ -142,13 +144,14 @@ TPGatedMLPBlock::TPGatedMLPBlock(const TPAnalyzerConfig& config, TPAnalysisRepor
 }
 
 TPFusedGateUpMLPBlock::TPFusedGateUpMLPBlock(const TPAnalyzerConfig& config, TPAnalysisReportPtr report) {
+    MATCHER_SCOPE(TPFusedGateUpMLPBlock);
     auto gate = any_input();
     auto up = any_input();
     auto act = activation(gate);
     auto mul = wrap_type<ov::op::v1::Multiply>({act, up}) | wrap_type<ov::op::v1::Multiply>({up, act});
     auto down = wrap_type<ov::op::v0::MatMul>({mul, any_input()});
 
-    register_matcher(std::make_shared<Matcher>(down, get_type_info().name), [=](Matcher& m) {
+    register_matcher(std::make_shared<Matcher>(down, matcher_name), [=](Matcher& m) {
         const auto& map = m.get_pattern_value_map();
         const auto d = map.at(down).get_node_shared_ptr();
         const auto g = map.at(gate);
@@ -194,10 +197,11 @@ TPFusedGateUpMLPBlock::TPFusedGateUpMLPBlock(const TPAnalyzerConfig& config, TPA
 }
 
 TPDenseMLPBlock::TPDenseMLPBlock(const TPAnalyzerConfig& config, TPAnalysisReportPtr report) {
+    MATCHER_SCOPE(TPDenseMLPBlock);
     auto up = wrap_type<ov::op::v0::MatMul>({any_input(), any_input()});
     auto down = wrap_type<ov::op::v0::MatMul>({activation(with_bias(up)), any_input()});
 
-    register_matcher(std::make_shared<Matcher>(down, get_type_info().name), [=](Matcher& m) {
+    register_matcher(std::make_shared<Matcher>(down, matcher_name), [=](Matcher& m) {
         const auto& map = m.get_pattern_value_map();
         const auto d = map.at(down).get_node_shared_ptr();
         const auto u = map.at(up).get_node_shared_ptr();
@@ -209,11 +213,12 @@ TPDenseMLPBlock::TPDenseMLPBlock(const TPAnalyzerConfig& config, TPAnalysisRepor
 }
 
 TPVocabParallelBlock::TPVocabParallelBlock(const TPAnalyzerConfig& config, TPAnalysisReportPtr report) {
+    MATCHER_SCOPE(TPVocabParallelBlock);
     auto matmul = wrap_type<ov::op::v0::MatMul>({any_input(), any_input()});
     auto convert = wrap_type<ov::op::v0::Convert>({matmul});
     auto result = wrap_type<ov::op::v0::Result>({matmul | convert});
 
-    register_matcher(std::make_shared<Matcher>(result, get_type_info().name), [=](Matcher& m) {
+    register_matcher(std::make_shared<Matcher>(result, matcher_name), [=](Matcher& m) {
         const auto lm_head = m.get_pattern_value_map().at(matmul).get_node_shared_ptr();
         // Plain form only: a bias or a second reader leaves it whole.
         if (!is_linear_layer(lm_head.get()) || claimed(lm_head) || lm_head->output(0).get_target_inputs().size() != 1)

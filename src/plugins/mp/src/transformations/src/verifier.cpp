@@ -1132,6 +1132,7 @@ private:
 }  // namespace
 
 bool TPShardingVerifier::run_on_model(const std::shared_ptr<ov::Model>& model) {
+    RUN_ON_MODEL_SCOPE(TPShardingVerifier);
     OV_ITT_SCOPED_TASK_BASE(itt::domains::tp_transforms, "TPShardingVerifier");
     Verifier(m_world_size, m_dump).run(*model);
     return false;

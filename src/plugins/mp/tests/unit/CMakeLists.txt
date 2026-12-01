@@ -4,26 +4,28 @@
 
 set(TARGET_NAME ov_mp_unit_tests)
 
-file(GLOB SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/*.cpp)
-
-add_executable(${TARGET_NAME} ${SOURCES})
-
-target_include_directories(${TARGET_NAME} PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/../common
-    ${CMAKE_CURRENT_SOURCE_DIR}/../../include
-    ${CMAKE_CURRENT_SOURCE_DIR}/../../src)
+ov_add_test_target(
+    NAME ${TARGET_NAME}
+    SOURCES
+        ${CMAKE_CURRENT_SOURCE_DIR}/analyzer_test.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/annotations_test.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/rank_passes_test.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/rank_weights_test.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/verifier_test.cpp
+    INCLUDES
+        ${CMAKE_CURRENT_SOURCE_DIR}/../common
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../include
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../src
+    LINK_LIBRARIES
+        openvino_mp_transformations
+        openvino::runtime::dev
+        common_test_utils
+        gtest_main
+    ADD_CLANG_FORMAT
+    LABELS
+        MP
+    CHECK_SOURCES_LISTED)
 
 if(ENABLE_MP_DEBUG_CAPS)
     target_compile_definitions(${TARGET_NAME} PRIVATE MP_DEBUG_CONFIG=1)
 endif()
-
-target_link_libraries(${TARGET_NAME} PRIVATE
-    openvino_mp_transformations
-    openvino::runtime::dev
-    common_test_utils
-    gtest_main)
-
-add_test(NAME ${TARGET_NAME} COMMAND ${TARGET_NAME})
-set_tests_properties(${TARGET_NAME} PROPERTIES LABELS "MP")
-
-ov_add_clang_format_target(${TARGET_NAME}_clang FOR_TARGETS ${TARGET_NAME})

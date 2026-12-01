@@ -130,11 +130,11 @@ TEST(device_memory_statistics, sums_every_engine_of_the_device) {
     if (!first->supports_allocation(allocation_type::usm_device)) {
         GTEST_SKIP() << "no USM device allocations";
     }
-    const auto info = first->get_device_info();
-    auto usm_device = [&info] {
+    const auto device = first->get_device();
+    auto usm_device = [&device] {
         std::ostringstream key;
         key << allocation_type::usm_device;
-        return engine::get_device_memory_statistics(info).at(key.str());
+        return engine::get_device_memory_statistics(device).at(key.str());
     };
     const auto before = usm_device();
 

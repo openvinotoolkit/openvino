@@ -544,7 +544,9 @@ verifier rules.
 To support a new pattern:
 
 1. Add a block pass next to the existing ones (`attention_blocks.cpp`, `mlp_blocks.cpp`) and
-   register it in `TPLayerAnalyzer`. Annotate with the helpers of `block_utils.hpp`:
+   register it in `TPLayerAnalyzer`. Open its constructor with `MATCHER_SCOPE(<pass>)` and name
+   its matcher `matcher_name`; a new source file goes into the list in
+   `src/transformations/CMakeLists.txt`. Annotate with the helpers of `block_utils.hpp`:
    `annotate_projection` (role, weight chain, column-parallel bias), `annotate_shape_input`
    (shape constants: a split size, the lengths or bounds of a fused split), `annotate_chain`.
    Choose the segments' units so that every rank gets whole heads / groups.

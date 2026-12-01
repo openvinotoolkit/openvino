@@ -27,10 +27,16 @@ public:
         for (std::size_t i = 0; i < num_ranks; ++i) {
             m_workers.push_back(std::make_unique<Worker>());
         }
-        for (std::size_t i = 0; i < num_ranks; ++i) {
-            m_workers[i]->thread = std::thread([this, i] {
-                worker_loop(i);
-            });
+        try {
+            for (std::size_t i = 0; i < num_ranks; ++i) {
+                m_workers[i]->thread = std::thread([this, i] {
+                    worker_loop(i);
+                });
+            }
+        } catch (...) {
+            // The destructor does not run for a half-built object, and a joinable thread would terminate.
+            stop_and_join();
+            throw;
         }
     }
 
@@ -38,18 +44,7 @@ public:
     RankWorkers& operator=(const RankWorkers&) = delete;
 
     ~RankWorkers() {
-        for (auto& w : m_workers) {
-            {
-                std::lock_guard<std::mutex> lock(w->mtx);
-                w->stop = true;
-            }
-            w->cv.notify_one();
-        }
-        for (auto& w : m_workers) {
-            if (w->thread.joinable()) {
-                w->thread.join();
-            }
-        }
+        stop_and_join();
     }
 
     /// Calls `body(rank)` for every rank and returns once all of them have
@@ -93,6 +88,21 @@ private:
         bool stop{false};
         std::exception_ptr error;
     };
+
+    void stop_and_join() {
+        for (auto& w : m_workers) {
+            {
+                std::lock_guard<std::mutex> lock(w->mtx);
+                w->stop = true;
+            }
+            w->cv.notify_one();
+        }
+        for (auto& w : m_workers) {
+            if (w->thread.joinable()) {
+                w->thread.join();
+            }
+        }
+    }
 
     void worker_loop(std::size_t index) {
         Worker& w = *m_workers[index];
