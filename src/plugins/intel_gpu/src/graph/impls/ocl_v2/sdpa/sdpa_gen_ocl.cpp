@@ -156,12 +156,6 @@ size_t get_subgroup_size(gpu_arch arch) {
     }
 }
 
-// Arches that take the Xe2-tuned tilings: Xe2 and xe_hpc (same SG16 DPAS / 2D block IO / 256 GRF paths); xe3+ keeps
-// the table tiling where a check names Xe2 alone.
-bool xe2_tuned(gpu_arch arch) {
-    return arch == gpu_arch::xe2 || arch == gpu_arch::xe_hpc;
-}
-
 inline size_t get_d_max(size_t head_size) {
     for (size_t i = 32; i <= 1024; i *= 2) {
         if (head_size <= i) {
@@ -280,13 +274,13 @@ sdpa_ocl_config_t choose_config_kq_only(gpu_arch arch, size_t d_max) {
     return config;
 }
 
-// PA PREFILL on xe2_tuned() arches at d_max 64 / 128 / 256 / 512: wider 256 GRF workgroups with the loop changes of
+// The solve_<tuned arch>_*_tiling() functions below are the tuned arches' settings. solve_tuned_tiling() picks the arch
+// ("Tuning by arch" in the docs), so they do not check it. False: that arch has no setting for the request.
+
+// Xe2 PA PREFILL at d_max 64 / 128 / 256 / 512: wider 256 GRF workgroups with the loop changes of
 // add_prefill_pipeline_jit(). d_max 512 needs 32-key subgroup tiles: 16-key ones would take 1024 work-items, which a
-// 256 GRF kernel cannot dispatch ("Paged-attention PREFILL tiling" in the docs). False: keep the table tiling.
-bool solve_pa_prefill_tiling(gpu_arch arch, size_t d_max, size_t vd_max, sdpa_ocl_config_t& config) {
-    if (!xe2_tuned(arch)) {
-        return false;
-    }
+// 256 GRF kernel cannot dispatch ("Paged-attention PREFILL tiling" in the docs).
+bool solve_xe2_pa_prefill_tiling(gpu_arch arch, size_t d_max, size_t vd_max, sdpa_ocl_config_t& config) {
     sdpa_ocl_config_t wide;
     wide.subgroup_size = static_cast<int>(get_subgroup_size(arch));
     wide.kq_sg_tile_keys = 16;
@@ -338,13 +332,10 @@ bool solve_pa_prefill_tiling(gpu_arch arch, size_t d_max, size_t vd_max, sdpa_oc
     return true;
 }
 
-// PA MIXED on xe2_tuned() arches at d_max 128 / 256 / 512: 16-key x 32-query subgroup tiles with 256 GRF, so each K / V
-// cache tile a subgroup dequantizes serves 32 queries. 8 x 2 subgroups, or 16 x 1 at d_max 512 and at d_max 256 with
-// few_heads ("Paged-attention MIXED tiling" in the docs). False: keep the table tiling.
-bool solve_pa_mixed_tiling(gpu_arch arch, size_t d_max, size_t vd_max, bool few_heads, sdpa_ocl_config_t& config) {
-    if (!xe2_tuned(arch)) {
-        return false;
-    }
+// Xe2 PA MIXED at d_max 128 / 256 / 512: 16-key x 32-query subgroup tiles with 256 GRF, so each K / V cache tile a
+// subgroup dequantizes serves 32 queries. 8 x 2 subgroups, or 16 x 1 at d_max 512 and at d_max 256 with few_heads
+// ("Paged-attention MIXED tiling" in the docs).
+bool solve_xe2_pa_mixed_tiling(gpu_arch arch, size_t d_max, size_t vd_max, bool few_heads, sdpa_ocl_config_t& config) {
     sdpa_ocl_config_t mixed;
     mixed.subgroup_size = static_cast<int>(get_subgroup_size(arch));
     mixed.kq_sg_tile_keys = 16;
@@ -384,17 +375,33 @@ struct plain_prefill_shape {
     bool v_transposed = false;       // V read as [value][key] (V_TRANSPOSED): the op's order, so compile time and dispatch agree
 };
 
-// Plain (non-PA) SDPA PREFILL on xe_hpc and Xe2+ at d_max 128 with f16 Q / K / V: the "mirror" workgroup of 256 keys x
-// 128 queries (16 x 2 subgroups, 256 GRF) with the PA PREFILL loop changes; micro_math off (plain SDPA never emits
-// MICRO_MATH). Only a static stage with at least one workgroup query tile and 2K keys takes it; a shape-agnostic stage
-// keeps the table tile ("Plain-SDPA PREFILL tiling (d_max 128)" in the docs). SDPA_OCL_PLAIN_MIRROR=0/1 forces either.
-bool solve_plain_prefill_tiling(gpu_arch arch, size_t d_max, size_t vd_max, const plain_prefill_shape& shape, sdpa_ocl_config_t& config) {
-    if (d_max != 128 || vd_max != 128 || arch < gpu_arch::xe_hpc || !shape.f16_qkv) {
+using tiling_stage = SDPAOclTilingStage;
+
+// What a tiling is chosen for: the head sizes' d_max, the stage, and what the stage's tilings read.
+struct tiling_request {
+    size_t d_max = 0;
+    size_t vd_max = 0;
+    tiling_stage stage = tiling_stage::base;
+    bool few_heads = false;     // PA MIXED: a 256-token chunk fills one wave (make_problem())
+    plain_prefill_shape shape;  // plain SDPA
+};
+
+// Whether a plain-SDPA PREFILL stage takes the mirror tile: d_max 128, f16 Q / K / V, a static stage with at least one
+// workgroup query tile and 2K keys. SDPA_OCL_PLAIN_MIRROR=0/1 forces either.
+bool plain_mirror_requested(size_t d_max, size_t vd_max, const plain_prefill_shape& shape) {
+    if (d_max != 128 || vd_max != 128 || !shape.f16_qkv) {
         return false;
     }
     const bool fixed_shape_mirror = !shape.shape_agnostic && shape.q_len >= 128 && shape.n_keys >= 2048;
     const int force = env_int("SDPA_OCL_PLAIN_MIRROR", -1);
-    if (force == 0 || (force < 0 && !fixed_shape_mirror)) {
+    return force == 1 || (force < 0 && fixed_shape_mirror);
+}
+
+// Xe2 plain (non-PA) SDPA PREFILL where plain_mirror_requested(): the "mirror" workgroup of 256 keys x 128 queries
+// (16 x 2 subgroups, 256 GRF) with the PA PREFILL loop changes; micro_math off (plain SDPA never emits MICRO_MATH). A
+// shape-agnostic stage keeps the table tile ("Plain-SDPA PREFILL tiling (d_max 128)" in the docs).
+bool solve_xe2_plain_mirror_tiling(gpu_arch arch, size_t d_max, size_t vd_max, const plain_prefill_shape& shape, sdpa_ocl_config_t& config) {
+    if (!plain_mirror_requested(d_max, vd_max, shape)) {
         return false;
     }
     sdpa_ocl_config_t mirror;
@@ -416,13 +423,13 @@ bool solve_plain_prefill_tiling(gpu_arch arch, size_t d_max, size_t vd_max, cons
     return true;
 }
 
-// Plain (non-PA) SDPA PREFILL on xe2_tuned() arches at d_max 64 with f16 Q / K / V. Without an attention mask input:
+// Xe2 plain (non-PA) SDPA PREFILL at d_max 64 with f16 Q / K / V. Without an attention mask input:
 // 32-key x 32-query subgroup tiles, 4 x 2 subgroups, 256 GRF, with the PA PREFILL loop changes and, on a non-causal
 // stage, the KQ branch (add_prefill_pipeline_jit()); with one: the table tile with those loop changes. The choice reads
 // the op's mask input, never a query or key count, so the compiled stage and its dispatch (shape-agnostic or not) agree
 // ("Plain-SDPA PREFILL tiling (d_max 64)" in the docs). False (also with SDPA_OCL_PLAIN_D64=0): keep the bare table.
-bool solve_plain_prefill_d64_tiling(gpu_arch arch, size_t d_max, size_t vd_max, const plain_prefill_shape& shape, sdpa_ocl_config_t& config) {
-    if (d_max != 64 || vd_max != 64 || !xe2_tuned(arch) || !shape.f16_qkv || env_int("SDPA_OCL_PLAIN_D64", 1) == 0) {
+bool solve_xe2_plain_prefill_d64_tiling(gpu_arch arch, size_t d_max, size_t vd_max, const plain_prefill_shape& shape, sdpa_ocl_config_t& config) {
+    if (d_max != 64 || vd_max != 64 || !shape.f16_qkv || env_int("SDPA_OCL_PLAIN_D64", 1) == 0) {
         return false;
     }
     sdpa_ocl_config_t t;
@@ -449,15 +456,15 @@ bool solve_plain_prefill_d64_tiling(gpu_arch arch, size_t d_max, size_t vd_max, 
     return true;
 }
 
-// Plain (non-PA) SDPA PREFILL on xe2_tuned() arches at d_max 512 with f16 Q / K / V: 256 GRF with the PA PREFILL d_max 512
+// Xe2 plain (non-PA) SDPA PREFILL at d_max 512 with f16 Q / K / V: 256 GRF with the PA PREFILL d_max 512
 // loop changes (L3-only V prefetch, wide K / V / Q_slm reads), no causal tile skip. Without an attention mask input the
 // table tile, with one the PA PREFILL d_max 512 workgroup. A transposed V without a mask input takes one row of 16
 // subgroups (16-key x 32-query tiles, 256 keys x 32 queries) with the causal tile skip instead, so each V tile is read once
 // per workgroup ("Transposed V at d_max 512" in the docs). The choice reads the op's mask input and V order only, so the
 // compiled stage and its dispatch agree ("Plain-SDPA PREFILL tiling (d_max 512)" in the docs). False (also with
 // SDPA_OCL_PLAIN_D512=0): keep the bare table.
-bool solve_plain_prefill_d512_tiling(gpu_arch arch, size_t d_max, size_t vd_max, const plain_prefill_shape& shape, sdpa_ocl_config_t& config) {
-    if (d_max != 512 || vd_max != 512 || !xe2_tuned(arch) || !shape.f16_qkv || env_int("SDPA_OCL_PLAIN_D512", 1) == 0) {
+bool solve_xe2_plain_prefill_d512_tiling(gpu_arch arch, size_t d_max, size_t vd_max, const plain_prefill_shape& shape, sdpa_ocl_config_t& config) {
+    if (d_max != 512 || vd_max != 512 || !shape.f16_qkv || env_int("SDPA_OCL_PLAIN_D512", 1) == 0) {
         return false;
     }
     sdpa_ocl_config_t t;
@@ -490,14 +497,14 @@ bool solve_plain_prefill_d512_tiling(gpu_arch arch, size_t d_max, size_t vd_max,
     return true;
 }
 
-// Plain (non-PA) SDPA PREFILL on xe2_tuned() arches and Xe3 at d_max 128 with f16 Q and the per-channel compressed i8 K / V of the
-// GQA decomposition: 16-key x 32-query subgroup tiles, 4 x 1 subgroups (64 keys x 32 queries), 256 GRF, with the PA
+// Xe2 plain (non-PA) SDPA PREFILL at d_max 128 with f16 Q and the per-channel compressed i8 K / V of the GQA
+// decomposition: 16-key x 32-query subgroup tiles, 4 x 1 subgroups (64 keys x 32 queries), 256 GRF, with the PA
 // PREFILL loop changes (the 8-bit reads take neither PREFETCH_V nor WIDE_READS). Each subgroup widens its V tile once for
 // 32 queries instead of the table tile's 16, by convert_half4 (v_i8_convert; slower on the decode tiling, which keeps the
 // shift-based widening). The choice reads no query or key count, so the compiled stage and its
 // dispatch (shape-agnostic or not) agree ("Plain-SDPA PREFILL tiling for the per-channel i8 cache" in the docs).
-bool solve_plain_prefill_i8_tiling(gpu_arch arch, size_t d_max, size_t vd_max, const plain_prefill_shape& shape, sdpa_ocl_config_t& config) {
-    if (d_max != 128 || vd_max != 128 || (!xe2_tuned(arch) && arch != gpu_arch::xe3) || !shape.i8_per_channel_kv) {
+bool solve_xe2_plain_prefill_i8_tiling(gpu_arch arch, size_t d_max, size_t vd_max, const plain_prefill_shape& shape, sdpa_ocl_config_t& config) {
+    if (d_max != 128 || vd_max != 128 || !shape.i8_per_channel_kv) {
         return false;
     }
     sdpa_ocl_config_t t;
@@ -518,19 +525,19 @@ bool solve_plain_prefill_i8_tiling(gpu_arch arch, size_t d_max, size_t vd_max, c
     return true;
 }
 
-// Plain (non-PA) SDPA on xe2_tuned() arches at d_max 512 with f16 Q and the per-channel compressed i8 or 4-bit K / V of the
+// Xe2 plain (non-PA) SDPA at d_max 512 with f16 Q and the per-channel compressed i8 or 4-bit K / V of the
 // GQA decomposition, where no other tiling took the stage (the i8 decode has its own): 256 GRF (the table tile spilled 7-11
 // KB at 128 GRF), PREFILL with the PA PREFILL loop changes (the 8-bit / 4-bit reads take neither PREFETCH_V nor WIDE_READS).
 // A PREFILL stage with a plain V or a 4-bit cache takes one row of 16 subgroups (16-key x 32-query tiles, 256 keys x 32
 // queries), the i8 V widened by convert_half4 and prefetched into L3; a transposed i8 V and the 4-bit decode keep the table
 // tile. Reads the op's V order, no query or key count ("Plain-SDPA d_max 512 tiling for the per-channel cache" in the docs).
-bool solve_plain_per_channel_d512_tiling(gpu_arch arch,
-                                         size_t d_max,
-                                         size_t vd_max,
-                                         bool prefill,
-                                         const plain_prefill_shape& shape,
-                                         sdpa_ocl_config_t& config) {
-    if (d_max != 512 || vd_max != 512 || !xe2_tuned(arch) || (!shape.i8_per_channel_kv && !shape.u4_per_channel_kv)) {
+bool solve_xe2_plain_per_channel_d512_tiling(gpu_arch arch,
+                                             size_t d_max,
+                                             size_t vd_max,
+                                             bool prefill,
+                                             const plain_prefill_shape& shape,
+                                             sdpa_ocl_config_t& config) {
+    if (d_max != 512 || vd_max != 512 || (!shape.i8_per_channel_kv && !shape.u4_per_channel_kv)) {
         return false;
     }
     sdpa_ocl_config_t t = choose_config_kq_only(arch, d_max);
@@ -555,15 +562,14 @@ bool solve_plain_per_channel_d512_tiling(gpu_arch arch,
     return true;
 }
 
-// Plain (non-PA) SDPA decode (one query) on xe2_tuned() arches with f16 Q / K / V, or f16 Q with the per-channel
+// Xe2 plain (non-PA) SDPA decode (one query) with f16 Q / K / V, or f16 Q with the per-channel
 // compressed i8 K / V of the GQA decomposition (types_ok): every subgroup takes keys, 32-key x 16-query subgroup tiles in
 // one row of 16 subgroups (8 at d_max 64, whose S*V cannot split a 64-wide head over 16), 256 GRF, and the PREFILL loop
 // changes except CAUSAL_TILE_SKIP (add_prefill_pipeline_jit()). The i8 cache keeps its 8-bit K / V reads, so no
 // WIDE_READS, and its V prefetch is PREFETCH_V_I8. The tiling reads no query or key count, so a shape-agnostic
-// stage gets the same one at compile time and dispatch ("Plain-SDPA decode tiling" in the docs). False: keep the table
-// tile.
-bool solve_plain_decode_tiling(gpu_arch arch, size_t d_max, size_t vd_max, bool types_ok, sdpa_ocl_config_t& config) {
-    if (!xe2_tuned(arch) || !types_ok || env_int("SDPA_OCL_PLAIN_DECODE", 1) == 0) {
+// stage gets the same one at compile time and dispatch ("Plain-SDPA decode tiling" in the docs).
+bool solve_xe2_plain_decode_tiling(gpu_arch arch, size_t d_max, size_t vd_max, bool types_ok, sdpa_ocl_config_t& config) {
+    if (!types_ok || env_int("SDPA_OCL_PLAIN_DECODE", 1) == 0) {
         return false;
     }
     sdpa_ocl_config_t dec;
@@ -595,12 +601,12 @@ bool solve_plain_decode_tiling(gpu_arch arch, size_t d_max, size_t vd_max, bool 
     return true;
 }
 
-// Plain (non-PA) SDPA on Xe3 at d_max 128, chosen by a PTL-H sweep ("Plain-SDPA tilings on Xe3" in the docs): decode with
+// Xe3 plain (non-PA) SDPA at d_max 128, chosen by a PTL-H sweep ("Plain-SDPA tilings on Xe3" in the docs): decode with
 // 16-key (f16) or 32-key (per-channel i8) x 16-query subgroup tiles in one row of 8 subgroups, the same for both V layouts
 // so a transposed V gives the plain layout's bits; f16 PREFILL with 16-key x 32-query tiles, 4 x 2 subgroups; 256 GRF and
-// the PREFILL loop changes. Neither reads a query or key count. False: the other tilings (the i8 PREFILL has its own).
-bool solve_plain_xe3_tiling(gpu_arch arch, size_t d_max, size_t vd_max, bool decode, const plain_prefill_shape& shape, sdpa_ocl_config_t& config) {
-    if (arch != gpu_arch::xe3 || d_max != 128 || vd_max != 128) {
+// the PREFILL loop changes. Neither reads a query or key count. The i8 PREFILL is Xe2's.
+bool solve_xe3_plain_d128_tiling(gpu_arch arch, size_t d_max, size_t vd_max, bool decode, const plain_prefill_shape& shape, sdpa_ocl_config_t& config) {
+    if (d_max != 128 || vd_max != 128) {
         return false;
     }
     sdpa_ocl_config_t t;
@@ -636,50 +642,73 @@ bool solve_plain_xe3_tiling(gpu_arch arch, size_t d_max, size_t vd_max, bool dec
     return true;
 }
 
-// The tuned tiling for d_max, with the S*V split re-derived for vd_max when they differ. Tier 2 (a 64 x 64
-// KQ workgroup tile) covers the pairs the tuned query tile cannot split, e.g. k >= 72 with v <= 32; it is
-// unreachable for k_head_size == v_head_size, so the tuned tilings stay as they are. False: no tiling.
-bool solve_tiling(gpu_arch arch,
-                  size_t d_max,
-                  size_t vd_max,
-                  sdpa_ocl_config_t& config,
-                  bool pa_prefill = false,
-                  bool pa_mixed = false,
-                  bool few_heads = false,
-                  bool plain_prefill = false,
-                  const plain_prefill_shape& plain_shape = {},
-                  bool plain_decode = false) {
-    if (pa_prefill && solve_pa_prefill_tiling(arch, d_max, vd_max, config)) {
-        return true;
+// Xe2's settings, per stage. Within a stage, the first tiling that takes the request wins.
+bool solve_xe2_tiling(gpu_arch arch, const tiling_request& r, sdpa_ocl_config_t& config) {
+    const auto& shape = r.shape;
+    switch (r.stage) {
+    case tiling_stage::pa_prefill:
+        return solve_xe2_pa_prefill_tiling(arch, r.d_max, r.vd_max, config);
+    case tiling_stage::pa_mixed:
+        return solve_xe2_pa_mixed_tiling(arch, r.d_max, r.vd_max, r.few_heads, config);
+    case tiling_stage::plain_prefill:
+        return solve_xe2_plain_mirror_tiling(arch, r.d_max, r.vd_max, shape, config) ||
+               solve_xe2_plain_prefill_d64_tiling(arch, r.d_max, r.vd_max, shape, config) ||
+               solve_xe2_plain_prefill_d512_tiling(arch, r.d_max, r.vd_max, shape, config) ||
+               solve_xe2_plain_prefill_i8_tiling(arch, r.d_max, r.vd_max, shape, config) ||
+               solve_xe2_plain_per_channel_d512_tiling(arch, r.d_max, r.vd_max, true, shape, config);
+    case tiling_stage::plain_decode:
+        return solve_xe2_plain_decode_tiling(arch, r.d_max, r.vd_max, shape.f16_qkv || shape.i8_per_channel_kv, config) ||
+               solve_xe2_plain_per_channel_d512_tiling(arch, r.d_max, r.vd_max, false, shape, config);
+    case tiling_stage::base:
+        return false;
     }
-    if (pa_mixed && solve_pa_mixed_tiling(arch, d_max, vd_max, few_heads, config)) {
-        return true;
+    return false;
+}
+
+// Xe3's settings, per stage; the rest is Xe2's. A static plain PREFILL that the mirror tile takes keeps it.
+bool solve_xe3_tiling(gpu_arch arch, const tiling_request& r, sdpa_ocl_config_t& config) {
+    switch (r.stage) {
+    case tiling_stage::plain_prefill:
+        return !plain_mirror_requested(r.d_max, r.vd_max, r.shape) && solve_xe3_plain_d128_tiling(arch, r.d_max, r.vd_max, false, r.shape, config);
+    case tiling_stage::plain_decode:
+        return solve_xe3_plain_d128_tiling(arch, r.d_max, r.vd_max, true, r.shape, config);
+    default:
+        return false;
     }
-    if (plain_prefill && solve_plain_prefill_tiling(arch, d_max, vd_max, plain_shape, config)) {
-        return true;
+}
+
+// The tuned arch's setting for the request, else the previous tuned arch's, down to Xe2 ("Tuning by arch" in the docs).
+// A newly tuned arch adds its case above the newest one. False: no tuned setting, so the table tiling.
+bool solve_tuned_tiling(gpu_arch arch, const tiling_request& r, sdpa_ocl_config_t& config) {
+    switch (get_tuned_arch(arch)) {
+    case tuned_arch::xe3:
+        if (solve_xe3_tiling(arch, r, config)) {
+            return true;
+        }
+        [[fallthrough]];
+    case tuned_arch::xe2:
+        return solve_xe2_tiling(arch, r, config);
+    case tuned_arch::none:
+        return false;
     }
-    if ((plain_prefill || plain_decode) && solve_plain_xe3_tiling(arch, d_max, vd_max, plain_decode, plain_shape, config)) {
-        return true;
-    }
-    if (plain_prefill && solve_plain_prefill_d64_tiling(arch, d_max, vd_max, plain_shape, config)) {
-        return true;
-    }
-    if (plain_prefill && solve_plain_prefill_d512_tiling(arch, d_max, vd_max, plain_shape, config)) {
-        return true;
-    }
-    if (plain_prefill && solve_plain_prefill_i8_tiling(arch, d_max, vd_max, plain_shape, config)) {
-        return true;
-    }
-    if (plain_decode && solve_plain_decode_tiling(arch, d_max, vd_max, plain_shape.f16_qkv || plain_shape.i8_per_channel_kv, config)) {
-        return true;
-    }
-    if ((plain_prefill || plain_decode) && solve_plain_per_channel_d512_tiling(arch, d_max, vd_max, plain_prefill, plain_shape, config)) {
+    return false;
+}
+
+// The tuned tiling for the request (solve_tuned_tiling()), else the table tiling for d_max with the S*V split re-derived
+// for vd_max when they differ. Tier 2 (a 64 x 64 KQ workgroup tile) covers the pairs the tuned query tile cannot split,
+// e.g. k >= 72 with v <= 32; it is unreachable for k_head_size == v_head_size, so the tuned tilings stay as they are.
+// False: no tiling.
+bool solve_tiling(gpu_arch arch, const tiling_request& r, sdpa_ocl_config_t& config) {
+    const size_t d_max = r.d_max;
+    const size_t vd_max = r.vd_max;
+    if (solve_tuned_tiling(arch, r, config)) {
         return true;
     }
     config = choose_config_kq_only(arch, d_max);
     // A tuned table row has its S*V split filled in; the xe_hpg seed leaves it zero when it found none.
     const bool tuned_split = config.sv_sg_tile_values > 0;
-    if (plain_prefill && plain_shape.f16_qkv && d_max == 128 && arch >= gpu_arch::xe_hpc && env_int("SDPA_OCL_PLAIN_TABLE_FLAGS", 1) != 0) {
+    if (r.stage == tiling_stage::plain_prefill && r.shape.f16_qkv && d_max == 128 && get_tuned_arch(arch) != tuned_arch::none &&
+        env_int("SDPA_OCL_PLAIN_TABLE_FLAGS", 1) != 0) {
         // The table tile below the mirror threshold still takes the PA PREFILL loop changes; the jit gates keep
         // them off the decode / MIXED stages that share this row.
         config.prefill_pipeline = true;
@@ -726,7 +755,10 @@ void read_kq_override(sdpa_ocl_config_t& config) {
 // choose_config() without the asserts: the tiling for these head sizes with the overrides applied, and whether it exists
 // and fits the device.
 bool resolve_tiling(gpu_arch arch, size_t d_max, size_t vd_max, sdpa_ocl_config_t& config) {
-    if (d_max > 512 || vd_max > 512 || !solve_tiling(arch, d_max, vd_max, config)) {
+    tiling_request r;
+    r.d_max = d_max;
+    r.vd_max = vd_max;
+    if (d_max > 512 || vd_max > 512 || !solve_tiling(arch, r, config)) {
         return false;
     }
     if (kq_override_requested()) {
@@ -737,19 +769,13 @@ bool resolve_tiling(gpu_arch arch, size_t d_max, size_t vd_max, sdpa_ocl_config_
 }
 
 // d_max drives the KQ side (the Q/K contraction depth, hence DKS and the query tile), vd_max the S*V side.
-sdpa_ocl_config_t choose_config(gpu_arch arch,
-                                size_t d_max,
-                                size_t vd_max,
-                                bool pa_prefill,
-                                bool pa_mixed,
-                                bool few_heads,
-                                bool plain_prefill = false,
-                                const plain_prefill_shape& plain_shape = {},
-                                bool plain_decode = false) {
+sdpa_ocl_config_t choose_config(gpu_arch arch, const tiling_request& r) {
+    const size_t d_max = r.d_max;
+    const size_t vd_max = r.vd_max;
     OPENVINO_ASSERT(vd_max <= 512, "[GPU] sdpa_ocl: unsupported value head size (vd_max=", vd_max, "); the tiling table covers vd_max <= 512 only");
 
     sdpa_ocl_config_t config;
-    const bool solved = solve_tiling(arch, d_max, vd_max, config, pa_prefill, pa_mixed, few_heads, plain_prefill, plain_shape, plain_decode);
+    const bool solved = solve_tiling(arch, r, config);
     OPENVINO_ASSERT(solved,
                     "[GPU] sdpa_ocl: no valid S*V split for d_max=",
                     d_max,
@@ -1239,9 +1265,21 @@ sdpa_ocl_problem make_problem(const kernel_impl_params& params, bool is_prefill,
         is_pa ? hpg_pa_prefill_ok(params, is_prefill, p.k_head_size, p.v_head_size) : is_prefill && hpg_plain_prefill_ok(params, p.k_head_size, p.v_head_size);
     // hpg_pa_prefill_ok() admits a MIXED on a cache that is not f16 only when the cache is compressed (HPG_COMP).
     const bool comp_mixed = is_pa && !is_prefill && params.input_layouts[PagedAttentionInputIdx::KEY_CACHE].data_type != data_types::f16;
-    p.tiling =
-        hpg_fast ? hpg_pa_prefill_tiling(p.k_head_size, comp_mixed)
-                 : choose_config(info.arch, p.d_max, p.vd_max, is_pa && is_prefill, is_pa && !is_prefill, few_heads, plain_prefill, plain_shape, plain_decode);
+    if (hpg_fast) {
+        p.tiling = hpg_pa_prefill_tiling(p.k_head_size, comp_mixed);
+        return p;
+    }
+    tiling_request r;
+    r.d_max = p.d_max;
+    r.vd_max = p.vd_max;
+    if (is_pa) {
+        r.stage = is_prefill ? tiling_stage::pa_prefill : tiling_stage::pa_mixed;
+    } else {
+        r.stage = is_prefill ? tiling_stage::plain_prefill : tiling_stage::plain_decode;
+    }
+    r.few_heads = few_heads;
+    r.shape = plain_shape;
+    p.tiling = choose_config(info.arch, r);
     return p;
 }
 
@@ -1385,7 +1423,7 @@ void add_micro_math_jit(JitConstants& jit, const jit_inputs& in) {
 // the ternary did, the split barrier orders the same accesses, and the last-tile mask skips only elements no mask touches,
 // taking the maxima in the same order.
 void add_prefill_pipeline_jit(JitConstants& jit, const jit_inputs& in) {
-    // PREFILL stages, and the plain decode tiling (solve_plain_decode_tiling()).
+    // PREFILL stages, and the plain decode tilings (solve_xe2_plain_decode_tiling(), solve_xe3_plain_d128_tiling()).
     if (!in.is_prefill && !in.problem.tiling.plain_decode) {
         return;
     }
@@ -1901,6 +1939,39 @@ void add_strides_jit(JitConstants& jit, const jit_inputs& in) {
     }
 }
 
+void fill_tiling_info(const sdpa_ocl_config_t& config, size_t d_max, SDPAOclTilingInfo& info) {
+    info.subgroup_size = config.subgroup_size;
+    info.sg_per_wg = config.sg_per_wg();
+    info.wg_size = config.sg_per_wg() * config.subgroup_size;
+    info.kq_sg_tile_keys = config.kq_sg_tile_keys;
+    info.kq_sg_tile_queries = config.kq_sg_tile_queries;
+    info.kq_sg_per_wg_keys = config.kq_sg_per_wg_keys;
+    info.kq_sg_per_wg_queries = config.kq_sg_per_wg_queries;
+    info.sv_sg_tile_values = config.sv_sg_tile_values;
+    info.sv_sg_tile_scores = config.sv_sg_tile_scores;
+    info.sv_sg_per_wg_values = config.sv_sg_per_wg_values;
+    info.sv_sg_per_wg_scores = config.sv_sg_per_wg_scores;
+    info.kq_wg_tile_keys = config.kq_wg_tile_keys();
+    info.kq_wg_tile_queries = config.kq_wg_tile_queries();
+    info.slm_bytes = slm_bytes(config, d_max);
+    const bool bits[] = {config.large_grf,
+                         config.prefill_pipeline,
+                         config.v_prefetch,
+                         config.v_prefetch_l3,
+                         config.micro_math,
+                         config.mixed_prefetch_v,
+                         config.mixed_prefetch_k,
+                         config.noncausal_kq_branch,
+                         config.plain_decode,
+                         config.causal_skip_off,
+                         config.v_i8_convert};
+    info.flags = 0;
+    for (size_t i = 0; i < sizeof(bits) / sizeof(bits[0]); i++) {
+        info.flags |= bits[i] ? (1u << i) : 0u;
+    }
+    info.wide_reads = config.wide_reads;
+}
+
 }  // namespace
 
 std::string SDPAOclGenerator::get_build_options(const kernel_impl_params& params_in) const {
@@ -1937,7 +2008,10 @@ bool SDPAOclGenerator::supports_head_sizes(gpu_arch arch, size_t k_head_size, si
         return false;
     }
     sdpa_ocl_config_t config;
-    return solve_tiling(arch, d_max, vd_max, config);
+    tiling_request r;
+    r.d_max = d_max;
+    r.vd_max = vd_max;
+    return solve_tiling(arch, r, config);
 }
 
 bool sdpa_ocl_describe_tiling(gpu_arch arch, size_t k_head_size, size_t v_head_size, SDPAOclTilingInfo& info) {
@@ -1949,20 +2023,34 @@ bool sdpa_ocl_describe_tiling(gpu_arch arch, size_t k_head_size, size_t v_head_s
     if (!resolve_tiling(arch, d_max, get_d_max(v_head_size), config)) {
         return false;
     }
-    info.subgroup_size = config.subgroup_size;
-    info.sg_per_wg = config.sg_per_wg();
-    info.wg_size = config.sg_per_wg() * config.subgroup_size;
-    info.kq_sg_tile_keys = config.kq_sg_tile_keys;
-    info.kq_sg_tile_queries = config.kq_sg_tile_queries;
-    info.kq_sg_per_wg_keys = config.kq_sg_per_wg_keys;
-    info.kq_sg_per_wg_queries = config.kq_sg_per_wg_queries;
-    info.sv_sg_tile_values = config.sv_sg_tile_values;
-    info.sv_sg_tile_scores = config.sv_sg_tile_scores;
-    info.sv_sg_per_wg_values = config.sv_sg_per_wg_values;
-    info.sv_sg_per_wg_scores = config.sv_sg_per_wg_scores;
-    info.kq_wg_tile_keys = config.kq_wg_tile_keys();
-    info.kq_wg_tile_queries = config.kq_wg_tile_queries();
-    info.slm_bytes = slm_bytes(config, d_max);
+    fill_tiling_info(config, d_max, info);
+    return true;
+}
+
+bool sdpa_ocl_describe_tiling(gpu_arch arch, const SDPAOclTilingRequest& request, SDPAOclTilingInfo& info) {
+    const size_t k = request.k_head_size;
+    const size_t v = request.v_head_size;
+    if (k == 0 || v == 0 || k > 512 || v > 512) {
+        return false;
+    }
+    tiling_request r;
+    r.d_max = get_d_max(k);
+    r.vd_max = get_d_max(v);
+    r.stage = request.stage;
+    r.few_heads = request.few_heads;
+    r.shape.shape_agnostic = request.shape_agnostic;
+    r.shape.q_len = request.q_len;
+    r.shape.n_keys = request.n_keys;
+    r.shape.f16_qkv = request.f16_qkv;
+    r.shape.mask_input = request.mask_input;
+    r.shape.i8_per_channel_kv = request.i8_per_channel_kv;
+    r.shape.u4_per_channel_kv = request.u4_per_channel_kv;
+    r.shape.v_transposed = request.v_transposed;
+    sdpa_ocl_config_t config;
+    if (!solve_tiling(arch, r, config)) {
+        return false;
+    }
+    fill_tiling_info(config, r.d_max, info);
     return true;
 }
 

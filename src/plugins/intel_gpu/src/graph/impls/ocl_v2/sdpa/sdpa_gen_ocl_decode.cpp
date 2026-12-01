@@ -7,11 +7,13 @@
 #include <algorithm>
 #include <cassert>
 #include <cstddef>
+#include <optional>
 #include <string>
 
 #include "common_utils/jitter.hpp"
 #include "intel_gpu/runtime/device_info.hpp"
 #include "intel_gpu/runtime/utils.hpp"  // ceil_div
+#include "sdpa_ocl_hpg.hpp"             // sdpa_ocl_describe_decode_tuning()
 #include "sdpa_ocl_utils.hpp"
 
 namespace ov::intel_gpu::ocl {
@@ -197,6 +199,70 @@ bool v_twin_pair_legal(const RuntimeParams& params, const decode_config& c, size
     return c.kv_u4 && c.v_2d != 0 && v_tiles == 2 * v_reads && v_reads % get_sv_dim_sgs(sg_per_wg, v_tiles, false) == 0;
 }
 
+// What the per-arch decode tunings read: the cache and the head shape.
+struct decode_shape {
+    bool kv_u4 = false;
+    size_t k_head_size = 0;
+    size_t v_head_size = 0;
+    size_t kv_group_size = 0;
+};
+
+// A tuned arch's overrides of the Xe2 heuristic (sg_per_wg_for(), its M, PREFETCH_DIST 4); an unset field keeps the previous
+// tuned arch's value, in the end the Xe2 heuristic ("Tuning by arch" in the docs).
+struct decode_tuning {
+    std::optional<size_t> sg_per_wg;
+    std::optional<int> prefetch_dist;
+};
+
+// Xe3 with a u4 cache at head 128 and a kv group of 3 or 4 (M = 4) takes 4 subgroups, which gives the low-register
+// layout at M = 4, and no V prefetch. Inside the daily 4-bit models on PTL-H (qwen3-vl-4b, llama-3.1-8b, qwen3-8b,
+// phi-4-mini; 2K-32K keys) that took 0.80-0.97x the attention time of the Xe2 choice (16 subgroups with the plain layout
+// and PREFETCH_DIST 4). Heads 64 / 96 / 256 gained nothing and keep it ("sdpa_ocl_decode" in the docs). i8 / f16 caches
+// and other kv groups are not measured.
+decode_tuning xe3_decode_tuning(const decode_shape& s) {
+    decode_tuning t;
+    if (s.kv_u4 && s.k_head_size == 128 && s.v_head_size == 128 && (s.kv_group_size == 3 || s.kv_group_size == 4)) {
+        t.sg_per_wg = 4;
+        t.prefetch_dist = 0;
+    }
+    return t;
+}
+
+// The newer tuned arch's value wins; fields it leaves unset take the older one's.
+void fill_unset(decode_tuning& t, const decode_tuning& older) {
+    if (!t.sg_per_wg) {
+        t.sg_per_wg = older.sg_per_wg;
+    }
+    if (!t.prefetch_dist) {
+        t.prefetch_dist = older.prefetch_dist;
+    }
+}
+
+// The tuned arch's overrides, with the previous tuned arch's where it has none. A newly tuned arch adds its case above the
+// newest one. Xe2 overrides nothing: its heuristic is the default.
+decode_tuning get_decode_tuning(gpu_arch arch, const decode_shape& s) {
+    decode_tuning t;
+    switch (get_tuned_arch(arch)) {
+    case tuned_arch::xe3:
+        fill_unset(t, xe3_decode_tuning(s));
+        [[fallthrough]];
+    case tuned_arch::xe2:
+    case tuned_arch::none:
+        break;
+    }
+    return t;
+}
+
+decode_tuning get_decode_tuning(const RuntimeParams& params, const decode_config& c) {
+    const auto desc = params.typed_desc<paged_attention>();
+    decode_shape s;
+    s.kv_u4 = c.kv_u4;
+    s.k_head_size = desc->k_head_size;
+    s.v_head_size = desc->v_head_size;
+    s.kv_group_size = desc->heads_num / desc->kv_heads_num;
+    return get_decode_tuning(params.get_device_info().arch, s);
+}
+
 // Local memory the kernel declares for a given M. The output staging term vanishes whenever one subgroup
 // per head-dim tile covers all the keys (v_tiles >= sg_per_wg). The low-register layout adds the query
 // (M halves per head dim) and, for a compressed cache, the staged V zero points. V_PAGE_1D stages a partial
@@ -313,12 +379,15 @@ size_t q_per_wg_for(const RuntimeParams& params, const decode_config& c, size_t 
 size_t sg_per_wg_for(const RuntimeParams& params, const decode_config& c) {
     // 16 subgroups with at least 16 V head-dim tiles (past V_TILES the surplus subgroups split the keys, which
     // adds the slm_out staging and a barrier), or for u4 head 64 / 128 at M >= 4, where a partition costs no
-    // more threads than 8 subgroups at M = 2. Everything else keeps 8 ("sdpa_ocl_decode" in the docs).
+    // more threads than 8 subgroups at M = 2. Everything else keeps 8 ("sdpa_ocl_decode" in the docs). That is the Xe2
+    // heuristic; a tuned arch's sg_per_wg (get_decode_tuning()) replaces it.
     const auto desc = params.typed_desc<paged_attention>();
     const size_t v_tiles = desc->v_head_size / c.sg;
     size_t value = 8;
     // SG8: at most 8 subgroups (the cross-subgroup combine below).
-    if (c.sg == 16 && (v_tiles >= 16 || (c.kv_u4 && (v_tiles == 4 || v_tiles == 8) && q_per_wg_for(params, c, 16) >= 4))) {
+    if (const auto tuned = get_decode_tuning(params, c).sg_per_wg) {
+        value = *tuned;
+    } else if (c.sg == 16 && (v_tiles >= 16 || (c.kv_u4 && (v_tiles == 4 || v_tiles == 8) && q_per_wg_for(params, c, 16) >= 4))) {
         value = 16;
     }
     // Head 96 MHA also takes 16: six V tiles split unevenly over 8 subgroups, so S*V reduces over key slots
@@ -438,8 +507,9 @@ JitConstants SDPAOclDecodeGenerator::get_jit_constants(const RuntimeParams& para
     jit.make("V_TWIN_PAIR", (q.low_reg && v_twin_pair_legal(params, c, sg_per_wg)) ? 1 : 0);
 
     // V prefetch distance in loop iterations, 0 = off ("sdpa_ocl_decode" in the docs); a 2D block prefetch, so not on
-    // xe_hpg.
-    jit.make("PREFETCH_DIST", c.sg == 16 ? std::max(0, env_int("SDPA_OCL_DECODE_PREFETCH", 4)) : 0);
+    // xe_hpg. 4 is the Xe2 choice; a tuned arch's prefetch_dist (get_decode_tuning()) replaces it.
+    const int prefetch_dist = get_decode_tuning(params, c).prefetch_dist.value_or(4);
+    jit.make("PREFETCH_DIST", c.sg == 16 ? std::max(0, env_int("SDPA_OCL_DECODE_PREFETCH", prefetch_dist)) : 0);
     // SDPA_OCL_NEG_SG8: the negative controls of the SG8 reader (30-35 in sdpa_ocl_hpg_decode.cl).
     if (c.sg == 8) {
         if (const int neg = env_int("SDPA_OCL_NEG_SG8", 0); neg != 0) {
@@ -549,6 +619,24 @@ DispatchDataFunc SDPAOclDecodeGenerator::get_dispatch_data_func() const {
         wgs.local = {subgroup_size, sg_per_wg, 1};
         wgs.global = {subgroup_size, sg_per_wg * head_groups * total_tokens, rtp->num_of_partitions};
     }};
+}
+
+SDPAOclDecodeTuningInfo sdpa_ocl_describe_decode_tuning(gpu_arch arch,
+                                                        bool kv_u4,
+                                                        size_t k_head_size,
+                                                        size_t v_head_size,
+                                                        size_t heads_num,
+                                                        size_t kv_heads_num) {
+    decode_shape s;
+    s.kv_u4 = kv_u4;
+    s.k_head_size = k_head_size;
+    s.v_head_size = v_head_size;
+    s.kv_group_size = kv_heads_num == 0 ? 0 : heads_num / kv_heads_num;
+    const auto t = get_decode_tuning(arch, s);
+    SDPAOclDecodeTuningInfo info;
+    info.sg_per_wg = t.sg_per_wg.value_or(0);
+    info.prefetch_dist = t.prefetch_dist.value_or(-1);
+    return info;
 }
 
 }  // namespace ov::intel_gpu::ocl

@@ -14,12 +14,28 @@
 #include "intel_gpu/graph/kernel_impl_params.hpp"
 #include "intel_gpu/graph/program.hpp"
 #include "intel_gpu/primitives/paged_attention.hpp"
+#include "intel_gpu/runtime/device_info.hpp"
 #include "intel_gpu/runtime/layout.hpp"
 #include "ocl_v2/utils/jitter.hpp"
 
 // Host helpers shared by SDPAOclGenerator and SDPAOclDecodeGenerator. The derivations behind them are in
 // src/plugins/intel_gpu/docs/sdpa_ocl.md.
 namespace ov::intel_gpu::ocl::sdpa_ocl_utils {
+
+// The arch whose tuned settings an arch takes ("Tuning by arch" in the docs), oldest first; a newly tuned arch is
+// appended. Where the tuned arch has no setting of its own, the previous one's applies: the fallthrough switches in
+// solve_tuned_tiling() and get_decode_tuning().
+enum class tuned_arch { none, xe2, xe3 };
+
+inline tuned_arch get_tuned_arch(cldnn::gpu_arch arch) {
+    if (arch >= cldnn::gpu_arch::xe3) {
+        return tuned_arch::xe3;  // xe3, xe3p and every later arch
+    }
+    if (arch >= cldnn::gpu_arch::xe_hpc) {
+        return tuned_arch::xe2;  // xe_hpc and xe2: the same SG16 DPAS / 2D block IO / 256 GRF paths
+    }
+    return tuned_arch::none;  // xe_hpg and older: their own (SG8) paths
+}
 
 // Debug and tuning switches, read when a kernel is generated.
 // TEMP(ttft32): SDPA_OCL_NO_GETENV (ON by default, cmake -DSDPA_OCL_NO_GETENV=OFF restores the switches) makes every

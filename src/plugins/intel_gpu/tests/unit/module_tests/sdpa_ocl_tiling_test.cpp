@@ -83,6 +83,141 @@ TEST(SdpaOclTiling, XeHpgCoversEveryHead) {
     }
 }
 
+namespace {
+bool same_tiling(const SDPAOclTilingInfo& a, const SDPAOclTilingInfo& b) {
+    return a.subgroup_size == b.subgroup_size && a.sg_per_wg == b.sg_per_wg && a.wg_size == b.wg_size && a.kq_sg_tile_keys == b.kq_sg_tile_keys &&
+           a.kq_sg_tile_queries == b.kq_sg_tile_queries && a.kq_sg_per_wg_keys == b.kq_sg_per_wg_keys && a.kq_sg_per_wg_queries == b.kq_sg_per_wg_queries &&
+           a.sv_sg_tile_values == b.sv_sg_tile_values && a.sv_sg_tile_scores == b.sv_sg_tile_scores && a.sv_sg_per_wg_values == b.sv_sg_per_wg_values &&
+           a.sv_sg_per_wg_scores == b.sv_sg_per_wg_scores && a.slm_bytes == b.slm_bytes && a.flags == b.flags && a.wide_reads == b.wide_reads;
+}
+
+std::string describe(const SDPAOclTilingRequest& r) {
+    return "stage " + std::to_string(static_cast<int>(r.stage)) + " head " + std::to_string(r.k_head_size) + "/" + std::to_string(r.v_head_size) +
+           " few_heads " + std::to_string(r.few_heads) + " static " + std::to_string(!r.shape_agnostic) + " f16 " + std::to_string(r.f16_qkv) + " mask " +
+           std::to_string(r.mask_input) + " i8pc " + std::to_string(r.i8_per_channel_kv) + " u4pc " + std::to_string(r.u4_per_channel_kv) + " vT " +
+           std::to_string(r.v_transposed);
+}
+
+// Every stage at heads 64-512, with the inputs the plain-SDPA tilings read (cache, mask, V order, a static shape the
+// mirror tile takes).
+std::vector<SDPAOclTilingRequest> stage_requests() {
+    std::vector<SDPAOclTilingRequest> out;
+    for (const size_t h : {64, 96, 128, 256, 512}) {
+        SDPAOclTilingRequest r;
+        r.k_head_size = h;
+        r.v_head_size = h;
+        r.stage = SDPAOclTilingStage::pa_prefill;
+        out.push_back(r);
+        for (const bool few : {false, true}) {
+            r.stage = SDPAOclTilingStage::pa_mixed;
+            r.few_heads = few;
+            out.push_back(r);
+        }
+        r.few_heads = false;
+        for (const auto stage : {SDPAOclTilingStage::plain_prefill, SDPAOclTilingStage::plain_decode}) {
+            r.stage = stage;
+            for (int kv = 0; kv < 3; kv++) {  // f16, per-channel i8, per-channel u4
+                r.f16_qkv = kv == 0;
+                r.i8_per_channel_kv = kv == 1;
+                r.u4_per_channel_kv = kv == 2;
+                for (const bool mask : {false, true}) {
+                    for (const bool vt : {false, true}) {
+                        r.mask_input = mask;
+                        r.v_transposed = vt;
+                        r.shape_agnostic = true;
+                        out.push_back(r);
+                        if (stage == SDPAOclTilingStage::plain_prefill) {
+                            r.shape_agnostic = false;
+                            r.q_len = 1024;
+                            r.n_keys = 4096;
+                            out.push_back(r);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return out;
+}
+
+// The requests Xe3 has a setting of its own for ("Tuning by arch" in the docs): plain SDPA at d_max 128, f16 PREFILL
+// (except where the mirror tile takes it) and the f16 / per-channel i8 decode.
+bool xe3_has_own_setting(const SDPAOclTilingRequest& r) {
+    if (pow2_ceil(r.k_head_size) != 128 || pow2_ceil(r.v_head_size) != 128) {
+        return false;
+    }
+    if (r.stage == SDPAOclTilingStage::plain_prefill) {
+        return r.f16_qkv && r.shape_agnostic;
+    }
+    return r.stage == SDPAOclTilingStage::plain_decode && (r.f16_qkv || r.i8_per_channel_kv);
+}
+}  // namespace
+
+// Every arch from xe3 on takes xe3's tilings, so xe3p resolves every request as xe3 does.
+TEST(SdpaOclTiling, LaterArchesTakeXe3Tilings) {
+    for (const auto& r : stage_requests()) {
+        SCOPED_TRACE(describe(r));
+        SDPAOclTilingInfo xe3, xe3p;
+        const bool ok3 = sdpa_ocl_describe_tiling(gpu_arch::xe3, r, xe3);
+        ASSERT_EQ(ok3, sdpa_ocl_describe_tiling(gpu_arch::xe3p, r, xe3p));
+        if (ok3) {
+            EXPECT_TRUE(same_tiling(xe3, xe3p));
+        }
+    }
+}
+
+// Xe3 falls back to Xe2's tiling wherever it has none of its own, and xe_hpc takes Xe2's throughout.
+TEST(SdpaOclTiling, Xe3FallsBackToXe2Tilings) {
+    size_t own = 0;
+    for (const auto& r : stage_requests()) {
+        SCOPED_TRACE(describe(r));
+        SDPAOclTilingInfo xe2, xe3, hpc;
+        const bool ok2 = sdpa_ocl_describe_tiling(gpu_arch::xe2, r, xe2);
+        ASSERT_EQ(ok2, sdpa_ocl_describe_tiling(gpu_arch::xe3, r, xe3));
+        ASSERT_EQ(ok2, sdpa_ocl_describe_tiling(gpu_arch::xe_hpc, r, hpc));
+        if (!ok2) {
+            continue;
+        }
+        EXPECT_TRUE(same_tiling(xe2, hpc));
+        if (xe3_has_own_setting(r)) {
+            own++;
+            EXPECT_FALSE(same_tiling(xe2, xe3)) << "Xe3's own tiling should differ from Xe2's here";
+        } else {
+            EXPECT_TRUE(same_tiling(xe2, xe3));
+        }
+    }
+    EXPECT_GT(own, 0u);
+}
+
+// sdpa_ocl_decode: Xe3's overrides (u4, head 128, kv group 3 / 4) on every arch from xe3 on, none on Xe2 / xe_hpc (the
+// Xe2 heuristic) or for other shapes.
+TEST(SdpaOclTiling, DecodeTuningByArch) {
+    struct shape {
+        bool u4;
+        size_t head, heads, kv_heads;
+        bool xe3_tuned;
+    };
+    const std::vector<shape> shapes = {
+        {true, 128, 32, 8, true},    // kv group 4 (qwen3, llama-3.1)
+        {true, 128, 24, 8, true},    // kv group 3 (phi-4-mini)
+        {true, 128, 8, 2, true},     // kv group 4
+        {true, 128, 16, 8, false},   // kv group 2
+        {true, 128, 32, 32, false},  // MHA
+        {true, 64, 32, 8, false},
+        {true, 256, 8, 4, false},
+        {false, 128, 32, 8, false},  // i8 / f16
+    };
+    for (const auto& s : shapes) {
+        SCOPED_TRACE("u4 " + std::to_string(s.u4) + " head " + std::to_string(s.head) + " heads " + std::to_string(s.heads) + "/" + std::to_string(s.kv_heads));
+        for (const auto arch : {gpu_arch::xe_hpc, gpu_arch::xe2, gpu_arch::xe3, gpu_arch::xe3p}) {
+            const auto t = sdpa_ocl_describe_decode_tuning(arch, s.u4, s.head, s.head, s.heads, s.kv_heads);
+            const bool expect = s.xe3_tuned && arch >= gpu_arch::xe3;
+            EXPECT_EQ(t.sg_per_wg, expect ? 4u : 0u) << "arch " << static_cast<int>(arch);
+            EXPECT_EQ(t.prefetch_dist, expect ? 0 : -1) << "arch " << static_cast<int>(arch);
+        }
+    }
+}
+
 TEST(SdpaOclTiling, HeadSizeBounds) {
     SDPAOclTilingInfo t;
     for (const auto arch : {gpu_arch::xe_hpg, gpu_arch::xe2}) {

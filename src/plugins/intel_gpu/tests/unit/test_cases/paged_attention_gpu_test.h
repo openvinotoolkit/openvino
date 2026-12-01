@@ -2486,6 +2486,14 @@ public:
         last_block_indices = pam.block_indices;
         last_block_indices_begins = pam.block_indices_begins;
 
+        // Perf cases queue the network several times back to back: one isolated call leaves an iGPU at a low clock (PTL-H:
+        // 7.1-19 ms for one 4907-token PREFILL that takes 8.3 ms inside a model). Same inputs every time, so the stage and
+        // the cache contents do not change; read the minimum / average per kernel from cliloader -d -dv.
+        if (!p.run_reference) {
+            for (int i = 0; i < 20; i++) {
+                network->execute();
+            }
+        }
         result.outputs = network->execute();
         result.network = network;
 
