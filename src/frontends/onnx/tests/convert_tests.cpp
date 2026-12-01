@@ -181,3 +181,32 @@ TEST(ONNXFeConvertException, exception_if_multi_head_attention_present_with_cros
                     testing::HasSubstr("'present_key'/'present_value' outputs are not supported with packed "
                                        "QKV/KV or cross-attention input formats"));
 }
+
+TEST(ONNXFeConvertException, exception_if_multi_head_attention_bad_attention_bias_dim0) {
+    OV_EXPECT_THROW(convert_model("com.microsoft/multi_head_attention_26_bad_attention_bias_dim0.onnx"),
+                    ov::AssertFailure,
+                    testing::HasSubstr("attention_bias dimension 0 must be batch_size or 1"));
+}
+
+TEST(ONNXFeConvertException, exception_if_multi_head_attention_bad_attention_bias_dim1) {
+    OV_EXPECT_THROW(convert_model("com.microsoft/multi_head_attention_27_bad_attention_bias_dim1.onnx"),
+                    ov::AssertFailure,
+                    testing::HasSubstr("attention_bias dimension 1 must be num_heads or 1"));
+}
+
+TEST(ONNXFeConvertException, exception_if_multi_head_attention_bad_attention_bias_dim2) {
+    OV_EXPECT_THROW(convert_model("com.microsoft/multi_head_attention_28_bad_attention_bias_dim2.onnx"),
+                    ov::AssertFailure,
+                    testing::HasSubstr("attention_bias dimension 2 must equal sequence_length"));
+}
+
+TEST(ONNXFeConvertException, exception_if_multi_head_attention_bad_attention_bias_dim3) {
+    OV_EXPECT_THROW(convert_model("com.microsoft/multi_head_attention_29_bad_attention_bias_dim3.onnx"),
+                    ov::AssertFailure,
+                    testing::HasSubstr("attention_bias dimension 3 must equal total_sequence_length"));
+}
+
+TEST(ONNXFeConvert, multi_head_attention_attention_bias_batch_head_broadcast_not_rejected) {
+    // attention_bias with batch=1, heads=1 must broadcast against query's batch=2, num_heads=2.
+    OV_ASSERT_NO_THROW(convert_model("com.microsoft/multi_head_attention_30_attention_bias_batch_head_broadcast.onnx"));
+}
