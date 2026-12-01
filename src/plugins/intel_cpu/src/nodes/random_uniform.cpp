@@ -386,7 +386,7 @@ void RandomUniform::prepareGeneratorKernel() {
     if (m_algo == PHILOX) {
         const auto& creators_map = BlockedDescCreator::getCommonCreators();
         const auto& creator = creators_map.at(LayoutType::ncsp);
-        const auto edge_desc = creator->createSharedDesc(m_output_prc, Shape(VectorDims{1}));
+        const auto edge_desc = creator->createSharedDesc(m_output_prc, Shape({size_t{1}}));
         // min and range are updated in place by the node before every execution
         m_philox_memory[ARG_PHILOX_MIN] = std::make_shared<Memory>(getEngine(), edge_desc, &m_min_val);
         m_philox_memory[ARG_PHILOX_RANGE] = std::make_shared<Memory>(getEngine(), edge_desc, &m_range_val);

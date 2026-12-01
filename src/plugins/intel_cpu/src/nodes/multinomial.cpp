@@ -126,7 +126,7 @@ MemoryPtr createScalarMemory(const dnnl::engine& engine, const MemoryDescPtr& de
 
 void Multinomial::createPrimitive() {
     const auto& creator = BlockedDescCreator::getCommonCreators().at(LayoutType::ncsp);
-    const auto scalar_desc = creator->createSharedDesc(m_probs_precision, Shape(VectorDims{1}));
+    const auto scalar_desc = creator->createSharedDesc(m_probs_precision, Shape({size_t{1}}));
     m_samples_memory = std::make_shared<Memory>(getEngine(), scalar_desc);
     // Uniform samples in [0, 1)
     m_philox_memory[ARG_PHILOX_MIN] = createScalarMemory(getEngine(), scalar_desc, 0.F);
