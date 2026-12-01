@@ -68,20 +68,21 @@ void checkConvolution(size_t inputChannels, size_t outputChannels, bool withBias
         }
         ++convolutionCount;
         const auto& implementation = info.at(ov::exec_model_info::IMPL_TYPE).as<std::string>();
-        EXPECT_EQ(implementation.find("ref"), std::string::npos) << implementation;
         EXPECT_EQ(info.at(ov::exec_model_info::RUNTIME_PRECISION).as<ov::element::Type>(), ov::element::f16);
         if (expectAcl) {
             EXPECT_NE(implementation.find("_acl"), std::string::npos) << implementation;
+        } else {
+            EXPECT_EQ(implementation.find("brgconv"), 0u) << implementation;
         }
     }
     EXPECT_EQ(convolutionCount, 1u);
 }
 
-TEST(smoke_ConvSveFP16, SmallConvolutionUsesOptimizedKernel) {
+TEST(smoke_ConvSveFP16, SmallConvolutionUsesBrgConv) {
     checkConvolution(16, 32, false, false);
 }
 
-TEST(smoke_ConvSveFP16, SmallConvolutionWithBiasUsesOptimizedKernel) {
+TEST(smoke_ConvSveFP16, SmallConvolutionWithBiasUsesBrgConv) {
     checkConvolution(16, 32, true, false);
 }
 
