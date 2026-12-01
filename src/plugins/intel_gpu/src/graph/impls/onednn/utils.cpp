@@ -3,6 +3,7 @@
 //
 
 #include "utils.hpp"
+#include "intel_gpu/primitives/fully_connected.hpp"
 
 #include <oneapi/dnnl/dnnl_debug.h>
 
@@ -128,105 +129,42 @@ int64_t get_compressed_weights_rank(const layout& weights_layout) {
     return std::max<int64_t>(2, rank);
 }
 
-static std::pair<int64_t, int64_t> get_param_axis_layout(const layout& param_layout, int64_t weights_rank) {
-    const auto& pshape = param_layout.get_partial_shape();
-    const auto rank = static_cast<int64_t>(pshape.size());
-    const auto logical_rank = std::min<int64_t>(rank, std::max<int64_t>(2, weights_rank));
-    const bool trailing_padded = std::all_of(pshape.begin() + logical_rank, pshape.end(), [](const ov::Dimension& d) {
-        return d.is_static() && d.get_length() == 1;
-    });
-    const int64_t base = trailing_padded ? 0 : rank - logical_rank;
-    return {base, logical_rank};
-}
-
-static int64_t get_param_ifm_dim_idx(const layout& param_layout, bool param_transposed, int64_t weights_rank) {
-    const auto rank = static_cast<int64_t>(param_layout.get_partial_shape().size());
-    if (rank <= 1) {
-        return rank;
+fc_decompression_params get_fc_decompression_params(const fully_connected& fc,
+                                                    const layout& weights,
+                                                    const layout& param,
+                                                    bool param_transposed,
+                                                    bool new_shape_infer) {
+    const auto k_size = weights.get_dim(fc.weights_rank - (fc.weights_transposed ? 1 : 2));
+    if (param.count() == 1) {
+        return {1, k_size, 0, false};
     }
-
-    const auto [base, logical_rank] = get_param_axis_layout(param_layout, weights_rank);
-    return std::max<int64_t>(0, base + (param_transposed ? logical_rank - 1 : logical_rank - 2));
-}
-
-int get_decompression_broadcast_mask(const layout& weights_layout,
-                                     const layout& compressed_layout,
-                                     bool weights_transposed,
-                                     bool compressed_transposed,
-                                     size_t weights_rank,
-                                     size_t input_rank) {
-    const auto logical_weights_rank = static_cast<int64_t>(weights_rank);
-    const auto param_rank = static_cast<int64_t>(compressed_layout.get_partial_shape().size());
-    if (param_rank <= 1) {
-        return 0;
+    const auto& shape = param.get_partial_shape();
+    const size_t rank = std::min(fc.weights_rank, shape.size());
+    const size_t extra = shape.size() - rank;
+    const auto unit = [](const ov::Dimension& dim) { return dim == 1; };
+    const bool leading_ones = std::all_of(shape.begin(), shape.begin() + extra, unit);
+    const bool trailing_ones = std::all_of(shape.begin() + rank, shape.end(), unit);
+    const bool legacy_padded = !new_shape_infer && param.format != format::any && shape.size() == param.format.dimension();
+    const size_t base = ((!legacy_padded && leading_ones) || !trailing_ones) ? extra : 0;
+    const auto channels = weights.get_dim(fc.weights_rank - (fc.weights_transposed ? 2 : 1));
+    const auto batches = fc.weights_rank > 2 ? weights.get_dim(fc.weights_rank - 3) : 1;
+    const bool shared_channels = rank >= 2 && channels > 1 && param.get_dim(base + rank - (param_transposed ? 2 : 1)) == 1;
+    const bool shared_batches = batches > 1 && (rank < 3 || param.get_dim(base + rank - 3) == 1);
+    const int64_t ngroups = std::max<int64_t>(1, shared_channels || shared_batches
+                                                    ? (rank < 2 ? 1 : param.get_dim(base + rank - (param_transposed ? 1 : 2)))
+                                                    : static_cast<int64_t>(param.count()) / std::max<int64_t>(1, channels * batches));
+    const int per_oc = 1 << (fc.input_size - 1);
+    if (ngroups == 1 && !shared_channels && (batches == 1 || shared_batches)) {
+        return {1, k_size, per_oc, false};
     }
-
-    const auto ifm_dim_idx = get_param_ifm_dim_idx(compressed_layout, compressed_transposed, logical_weights_rank);
-    const auto param_oc_dim_idx = compressed_transposed ? ifm_dim_idx - 1 : ifm_dim_idx + 1;
-    const auto weights_oc_dim_idx = weights_transposed ? logical_weights_rank - 2 : logical_weights_rank - 1;
-    if (param_oc_dim_idx < 0 || param_oc_dim_idx >= param_rank || weights_oc_dim_idx < 0 ||
-        weights_oc_dim_idx >= static_cast<int64_t>(weights_layout.get_partial_shape().size())) {
-        return 0;
+    int mask = (1 << fc.input_size) - 1;
+    if (shared_channels) {
+        mask &= ~per_oc;
     }
-
-    int mask = 0;
-    if (compressed_layout.get_dim(param_oc_dim_idx) == 1 && weights_layout.get_dim(weights_oc_dim_idx) > 1) {
-        mask |= 1 << static_cast<int>(input_rank - 1);
+    if (shared_batches) {
+        mask &= ~(1 << (fc.input_size - fc.weights_rank));
     }
-
-    if (logical_weights_rank > 2 && input_rank >= weights_rank) {
-        const auto [base, logical_rank] = get_param_axis_layout(compressed_layout, logical_weights_rank);
-        const auto weights_batch_dim_idx = logical_weights_rank - 3;
-        const auto weights_batch = weights_layout.get_dim(weights_batch_dim_idx);
-        const auto param_batch = logical_rank > 2 ? compressed_layout.get_dim(base) : 1;
-        if (weights_batch > 1 && param_batch == 1) {
-            mask |= 1 << static_cast<int>(input_rank - weights_rank);
-        }
-    }
-
-    return mask;
-}
-
-int64_t get_ngroups(const layout& weights_layout,
-                    const layout& compressed_layout,
-                    bool weights_transposed,
-                    bool compressed_transposed,
-                    size_t weights_rank,
-                    size_t input_rank) {
-    const auto logical_weights_rank = static_cast<int64_t>(weights_rank);
-    const auto ifm_dim_idx = weights_transposed ? (logical_weights_rank - 1) : (logical_weights_rank - 2);
-    const auto oc_dim_idx = weights_transposed ? (logical_weights_rank - 2) : (logical_weights_rank - 1);
-    const auto ifm = std::max<int64_t>(1, weights_layout.get_dim(ifm_dim_idx));
-    const auto oc = std::max<int64_t>(1, weights_layout.get_dim(oc_dim_idx));
-    const auto batch = std::max<int64_t>(1, static_cast<int64_t>(weights_layout.count()) / (ifm * oc));
-    if (get_decompression_broadcast_mask(weights_layout,
-                                         compressed_layout,
-                                         weights_transposed,
-                                         compressed_transposed,
-                                         weights_rank,
-                                         input_rank) != 0) {
-        return std::max<int64_t>(1, compressed_layout.get_dim(get_param_ifm_dim_idx(compressed_layout,
-                                                                                    compressed_transposed,
-                                                                                    logical_weights_rank)));
-    }
-    return std::max<int64_t>(1, static_cast<int64_t>(compressed_layout.count()) / (oc * batch));
-}
-
-std::pair<int64_t, int64_t> get_scale_groups(const layout& weights_layout,
-                                             const layout& scale_layout,
-                                             bool weights_transposed,
-                                             bool scale_transposed,
-                                             size_t weights_rank,
-                                             size_t input_rank) {
-    const auto logical_weights_rank = static_cast<int64_t>(weights_rank);
-    const int64_t ifm = weights_layout.get_dim(weights_transposed ? logical_weights_rank - 1 : logical_weights_rank - 2);
-    const int64_t ngroups = get_ngroups(weights_layout,
-                                        scale_layout,
-                                        weights_transposed,
-                                        scale_transposed,
-                                        weights_rank,
-                                        input_rank);
-    return {ngroups, ifm / ngroups};
+    return {ngroups, k_size / ngroups, mask, true};
 }
 
 bool is_supported_scale_group(int64_t ngroups, int64_t group_size) {

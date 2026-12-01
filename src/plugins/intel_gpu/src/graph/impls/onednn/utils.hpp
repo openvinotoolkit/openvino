@@ -17,6 +17,7 @@
 #include <utility>
 
 namespace cldnn {
+struct fully_connected;
 namespace onednn {
 
 // common utils
@@ -37,29 +38,22 @@ dnnl::memory::format_tag convert_gemm_data_format(dnnl::memory::dims dims, forma
 // Rank of compressed weights, ignoring size-1 dims; at least 2.
 int64_t get_compressed_weights_rank(const layout& weights_layout);
 
-// Returns the oneDNN mask bits for parameter axes broadcast over non-unit weight axes.
-int get_decompression_broadcast_mask(const layout& weights_layout,
-                                     const layout& compressed_layout,
-                                     bool weights_transposed,
-                                     bool compressed_transposed,
-                                     size_t weights_rank,
-                                     size_t input_rank);
+struct fc_decompression_params {
+    int64_t group_count;
+    int64_t group_size;
+    int mask;
+    bool grouped;
 
-// Number of decompression groups along IFM, accounting for broadcast parameter axes.
-int64_t get_ngroups(const layout& weights_layout,
-                    const layout& compressed_layout,
-                    bool weights_transposed,
-                    bool compressed_transposed,
-                    size_t weights_rank,
-                    size_t input_rank);
+    dnnl::memory::dims groups() const {
+        return grouped ? dnnl::memory::dims{group_size, 1} : dnnl::memory::dims{};
+    }
+};
 
-// Returns {ngroups, group_size} of the weight-decompression scale along IFM.
-std::pair<int64_t, int64_t> get_scale_groups(const layout& weights_layout,
-                                             const layout& scale_layout,
-                                             bool weights_transposed,
-                                             bool scale_transposed,
-                                             size_t weights_rank,
-                                             size_t input_rank);
+fc_decompression_params get_fc_decompression_params(const fully_connected& fc,
+                                                    const layout& weights,
+                                                    const layout& param,
+                                                    bool param_transposed,
+                                                    bool new_shape_infer);
 
 // oneDNN grouped weight scales need group_size == 1, a single group, or group_size % 16 == 0.
 bool is_supported_scale_group(int64_t ngroups, int64_t group_size);
