@@ -439,7 +439,8 @@ public:
  * (e.g. x / x.sum(), as in a softmax) is not matched. The divisor chain goes through Convert, the shape operations and
  * Clamp by their data input, through Maximum and Minimum by their non-Constant inputs, and stops at a ReduceSum or at
  * any other operation (e.g. the Gather of a length read from ShapeOf), which is not marked: the integer shape path
- * keeps its type.
+ * keeps its type. The floating-point Constants read by the marked nodes (1 / L, a static divisor, clamp bounds) are
+ * marked as well.
  *
  * Only rt_info is updated. The pass is applied after the mark propagation of a model, to the nodes of that model only
  * (MarkSumDivCountTopLevel), so these marks are not propagated: the producers of the pooled tensor (e.g. the residual
@@ -536,6 +537,17 @@ public:
                             if (!is_type<v0::Constant>(input.get_node()))
                                 to_visit.push_back(input.get_node_shared_ptr());
                         }
+                    }
+                }
+            }
+            // the floating-point Constants read by these nodes (e.g. 1 / L, a static divisor, clamp bounds): they are
+            // kept in f32 too, as the mark propagation, which ran before this pass, would have kept them (in f16, 1 / L
+            // is subnormal from L = 16385 and a divisor above 65504 is clamped to 65504)
+            const auto marked_ops = marked;
+            for (const auto& node : marked_ops) {
+                for (const auto& input : node->input_values()) {
+                    if (is_type<v0::Constant>(input.get_node()) && input.get_element_type().is_real()) {
+                        marked.push_back(input.get_node_shared_ptr());
                     }
                 }
             }
