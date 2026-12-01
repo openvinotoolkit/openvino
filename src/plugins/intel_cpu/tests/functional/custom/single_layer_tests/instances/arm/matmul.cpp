@@ -135,10 +135,14 @@ const std::vector<ShapeRelatedParams> sme2FCShapes = {
 };
 
 static const std::vector<CPUSpecificParams>& sme2FCSpecificParams() {
+#if defined(OV_CPU_WITH_KLEIDIAI)
     static const std::vector<CPUSpecificParams> specificParams =
         ov::with_cpu_arm_sme2() ? std::vector<CPUSpecificParams>{CPUSpecificParams{{}, {}, {"kleidiai"}, "kleidiai"}}
                                 : std::vector<CPUSpecificParams>{};
     return specificParams;
+#else
+    return {};
+#endif
 }
 
 const auto sme2FCParams = ::testing::Combine(::testing::Combine(::testing::ValuesIn(sme2FCShapes),

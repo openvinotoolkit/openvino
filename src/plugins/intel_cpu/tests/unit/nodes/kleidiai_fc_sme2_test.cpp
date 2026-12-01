@@ -1,9 +1,11 @@
-// Copyright (C) 2026 Intel Corporation
+// Copyright (C) 2018-2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <memory>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -31,6 +33,7 @@ TEST(KleidiAIFCRegression, SME2CapabilityDetectionIsConsistent) {
 #    include "memory_desc/cpu_blocked_memory_desc.h"
 #    include "memory_desc/empty_memory_desc.h"
 #    include "nodes/executors/executor.hpp"
+#    include "nodes/executors/executor_factory.hpp"
 #    include "nodes/executors/fullyconnected_config.hpp"
 #    include "nodes/executors/kleidiai/kleidiai_mm.hpp"
 #    include "nodes/executors/memory_arguments.hpp"
@@ -38,12 +41,44 @@ TEST(KleidiAIFCRegression, SME2CapabilityDetectionIsConsistent) {
 
 #    if defined(OPENVINO_ARCH_ARM) || defined(OPENVINO_ARCH_ARM64)
 TEST(KleidiAIFCRegression, SME2LhsPackingNeedsNoBufferForAtMostOneRow) {
+    if (!ov::with_cpu_arm_sme2()) {
+        GTEST_SKIP() << "SME2 is not available";
+    }
+
     ov::intel_cpu::MemoryPtr lhsPackedMemory;
     ov::intel_cpu::kai_common::uKernel<ov::intel_cpu::kai_common::KAIKernelTag::F32_SME2_MOPA> kernel(17,
                                                                                                       64,
                                                                                                       lhsPackedMemory);
     EXPECT_EQ(kernel.getLHSPackedSize(0), 0U);
     EXPECT_EQ(kernel.getLHSPackedSize(1), 0U);
+}
+
+TEST(KleidiAIFCRegression, DefaultFP32ImplementationPrioritizesKleidiAIOverACL) {
+    if (!ov::with_cpu_arm_sme2()) {
+        GTEST_SKIP() << "SME2 is not available";
+    }
+
+    using namespace ov::intel_cpu;
+    FCAttrs attrs;
+    MemoryDescArgs descs;
+    descs[ARG_SRC] = std::make_shared<CpuBlockedMemoryDesc>(ov::element::f32, Shape({2, 64}));
+    descs[ARG_WEI] = std::make_shared<CpuBlockedMemoryDesc>(ov::element::f32, Shape({17, 64}));
+    descs[ARG_BIAS] = std::make_shared<EmptyMemoryDesc>();
+    descs[ARG_DST] = std::make_shared<CpuBlockedMemoryDesc>(ov::element::f32, Shape({2, 17}));
+
+    const auto& implementations = getImplementations<FCAttrs>();
+    const auto hasImplementation = [&](const char* name) {
+        return std::any_of(implementations.begin(), implementations.end(), [&](const auto& implementation) {
+            return std::string_view(implementation.name()) == name;
+        });
+    };
+    if (!hasImplementation("fullyconnected_acl")) {
+        GTEST_SKIP() << "ACL FullyConnected implementation is not enabled";
+    }
+
+    const auto suitableImplementations = ExecutorFactory<FCAttrs>::filter(attrs, descs);
+    ASSERT_FALSE(suitableImplementations.empty());
+    EXPECT_STREQ(suitableImplementations.front().get().name(), "fullyconnected_kleidiai");
 }
 #    endif
 
@@ -179,7 +214,7 @@ TEST_P(KleidiAIFCLayoutSupportTest, SupportsFP32Weights) {
     FCConfig config;
     config.attrs.weightsNonTransposed = weightsNonTransposed;
     config.descs[ARG_WEI] = std::make_shared<CpuBlockedMemoryDesc>(ov::element::f32, Shape({17, 64}));
-    EXPECT_TRUE(MatMulKleidiAIExecutor::supports(config));
+    EXPECT_EQ(MatMulKleidiAIExecutor::supports(config), ov::with_cpu_arm_sme2());
 #    else
     GTEST_SKIP() << "KleidiAI FP32 executor is ARM-only";
 #    endif

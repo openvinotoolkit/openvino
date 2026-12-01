@@ -68,8 +68,11 @@ bool MatMulKleidiAIExecutor::supports(const FCConfig& config) {
         return false;
     }
 
-    return config.descs.at(ARG_WEI)->getPrecision() == element::f32 ||
-           useDynamicQuantizationImpl(config.attrs, config.descs.at(ARG_WEI));
+    if (weiPrec == element::f32) {
+        return hasArmISASupport(ArmISA::SME2);
+    }
+
+    return useDynamicQuantizationImpl(config.attrs, config.descs.at(ARG_WEI));
 }
 
 bool MatMulKleidiAIExecutor::isGroupQuantizationEnabled(const MemoryArgs& memory) {
