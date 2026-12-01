@@ -454,7 +454,7 @@
 // L a channel PAIR, never the contiguous (base + L) a DPAS tile wants. Depth is a contraction axis,
 // so K and Q both adopt this labelling instead; Q pays for it once, in the SLM staging:
 //     PA_K_U4_CHANNEL(db, L) = win + 2L + (db & 1),  win = (db >> 1) * 32,  byte = win/2 + L
-// Derivation and per-path consequences: docs/sdpa_ocl.md.
+// Per-path consequences: "u4 K: the permuted depth axis" in the docs.
 #if PA_K_PERMUTED
 #  define PA_K_U4_WIN(db)        (((db) >> 1) * (2 * DPAS_K))
 #  define PA_K_U4_PAR(db)        ((db) & 1)
@@ -539,7 +539,7 @@
 // places (token t, 16-byte column group c) with no shuffle. r and i must stay compile-time
 // constants (a runtime i turns the uchar16 subscript into indirect addressing), so a caller with a
 // runtime c biases the base by SUBGROUP_SIZE * c and passes c = 0. Reads may overhang into the
-// page's own comp arrays, never past the allocation. Derivation and bounds: docs/sdpa_ocl.md.
+// page's own comp arrays, never past the allocation ("u4 1D page read" in the docs).
 #define PA_PAGE_UC16          16                                     // components of a uchar16
 #define PA_PAGE_RD_BYTES      (SUBGROUP_SIZE * PA_PAGE_UC16)
 #define PA_PAGE_COLS(ROW)     ((ROW) / SUBGROUP_SIZE)                // 16-byte column groups per row

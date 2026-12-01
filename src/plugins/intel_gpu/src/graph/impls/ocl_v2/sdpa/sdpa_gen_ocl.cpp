@@ -460,7 +460,7 @@ bool solve_xe2_plain_prefill_d64_tiling(gpu_arch arch, size_t d_max, size_t vd_m
 // loop changes (L3-only V prefetch, wide K / V / Q_slm reads), no causal tile skip. Without an attention mask input the
 // table tile, with one the PA PREFILL d_max 512 workgroup. A transposed V without a mask input takes one row of 16
 // subgroups (16-key x 32-query tiles, 256 keys x 32 queries) with the causal tile skip instead, so each V tile is read once
-// per workgroup ("Transposed V at d_max 512" in the docs). The choice reads the op's mask input and V order only, so the
+// per workgroup. The choice reads the op's mask input and V order only, so the
 // compiled stage and its dispatch agree ("Plain-SDPA PREFILL tiling (d_max 512)" in the docs). False (also with
 // SDPA_OCL_PLAIN_D512=0): keep the bare table.
 bool solve_xe2_plain_prefill_d512_tiling(gpu_arch arch, size_t d_max, size_t vd_max, const plain_prefill_shape& shape, sdpa_ocl_config_t& config) {
@@ -502,7 +502,7 @@ bool solve_xe2_plain_prefill_d512_tiling(gpu_arch arch, size_t d_max, size_t vd_
 // PREFILL loop changes (the 8-bit reads take neither PREFETCH_V nor WIDE_READS). Each subgroup widens its V tile once for
 // 32 queries instead of the table tile's 16, by convert_half4 (v_i8_convert; slower on the decode tiling, which keeps the
 // shift-based widening). The choice reads no query or key count, so the compiled stage and its
-// dispatch (shape-agnostic or not) agree ("Plain-SDPA PREFILL tiling for the per-channel i8 cache" in the docs).
+// dispatch (shape-agnostic or not) agree.
 bool solve_xe2_plain_prefill_i8_tiling(gpu_arch arch, size_t d_max, size_t vd_max, const plain_prefill_shape& shape, sdpa_ocl_config_t& config) {
     if (d_max != 128 || vd_max != 128 || !shape.i8_per_channel_kv) {
         return false;
@@ -530,7 +530,7 @@ bool solve_xe2_plain_prefill_i8_tiling(gpu_arch arch, size_t d_max, size_t vd_ma
 // KB at 128 GRF), PREFILL with the PA PREFILL loop changes (the 8-bit / 4-bit reads take neither PREFETCH_V nor WIDE_READS).
 // A PREFILL stage with a plain V or a 4-bit cache takes one row of 16 subgroups (16-key x 32-query tiles, 256 keys x 32
 // queries), the i8 V widened by convert_half4 and prefetched into L3; a transposed i8 V and the 4-bit decode keep the table
-// tile. Reads the op's V order, no query or key count ("Plain-SDPA d_max 512 tiling for the per-channel cache" in the docs).
+// tile. Reads the op's V order, no query or key count.
 bool solve_xe2_plain_per_channel_d512_tiling(gpu_arch arch,
                                              size_t d_max,
                                              size_t vd_max,
@@ -601,7 +601,7 @@ bool solve_xe2_plain_decode_tiling(gpu_arch arch, size_t d_max, size_t vd_max, b
     return true;
 }
 
-// Xe3 plain (non-PA) SDPA at d_max 128, chosen by a PTL-H sweep ("Plain-SDPA tilings on Xe3" in the docs): decode with
+// Xe3 plain (non-PA) SDPA at d_max 128, chosen by a PTL-H sweep: decode with
 // 16-key (f16) or 32-key (per-channel i8) x 16-query subgroup tiles in one row of 8 subgroups, the same for both V layouts
 // so a transposed V gives the plain layout's bits; f16 PREFILL with 16-key x 32-query tiles, 4 x 2 subgroups; 256 GRF and
 // the PREFILL loop changes. Neither reads a query or key count. The i8 PREFILL is Xe2's.
