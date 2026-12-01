@@ -30,7 +30,14 @@ std::shared_ptr<ov::Model> make_reduce_l2(ov::element::Type type, bool keep_dims
 
 }  // namespace
 
-class DecomposeReduceL2F16Test : public TransformationTestsF, public testing::WithParamInterface<bool> {};
+class DecomposeReduceL2F16Test : public TransformationTestsF, public testing::WithParamInterface<bool> {
+public:
+    DecomposeReduceL2F16Test() {
+        // the exponent of the square and the keep_dims of the sum
+        comparator.enable(FunctionsComparator::CONST_VALUES);
+        comparator.enable(FunctionsComparator::ATTRIBUTES);
+    }
+};
 
 // f16: the sum of squares and its square root are computed in f32
 TEST_P(DecomposeReduceL2F16Test, F16SumAndSqrtInF32) {

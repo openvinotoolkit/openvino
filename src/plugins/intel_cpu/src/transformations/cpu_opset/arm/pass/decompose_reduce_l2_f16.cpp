@@ -6,6 +6,8 @@
 
 #include <memory>
 
+#include "openvino/cc/pass/itt.hpp"
+#include "openvino/core/except.hpp"
 #include "openvino/core/graph_util.hpp"
 #include "openvino/core/rt_info.hpp"
 #include "openvino/core/type.hpp"
@@ -19,14 +21,13 @@
 #include "openvino/pass/pattern/op/wrap_type.hpp"
 
 ov::intel_cpu::DecomposeReduceL2F16::DecomposeReduceL2F16() {
+    MATCHER_SCOPE(DecomposeReduceL2F16);
     auto reduce_l2 =
         ov::pass::pattern::wrap_type<ov::op::v4::ReduceL2>(ov::pass::pattern::type_matches(ov::element::f16));
 
     ov::matcher_pass_callback callback = [](ov::pass::pattern::Matcher& m) {
         const auto reduce_l2 = ov::as_type_ptr<ov::op::v4::ReduceL2>(m.get_match_root());
-        if (!reduce_l2) {
-            return false;
-        }
+        OPENVINO_ASSERT(reduce_l2, "DecomposeReduceL2F16: the matched node is not a ReduceL2");
         const auto data = reduce_l2->input_value(0);
         const auto square = std::make_shared<ov::op::v1::Power>(
             data,
@@ -43,6 +44,6 @@ ov::intel_cpu::DecomposeReduceL2F16::DecomposeReduceL2F16() {
         return true;
     };
 
-    auto m = std::make_shared<ov::pass::pattern::Matcher>(reduce_l2, "DecomposeReduceL2F16");
+    auto m = std::make_shared<ov::pass::pattern::Matcher>(reduce_l2, matcher_name);
     register_matcher(m, callback);
 }
