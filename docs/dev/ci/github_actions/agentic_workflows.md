@@ -59,8 +59,8 @@ A `gh-aw` workflow is a Markdown file with a YAML frontmatter block and a natura
 
 * **Frontmatter** configures the workflow the same way a normal GitHub Actions workflow is configured —
   `on:` triggers, `permissions:`, `concurrency:`, plus `gh-aw`-specific keys:
-  * `engine:` — the agent runtime (`copilot`) and model selection: a fixed `model:` or
-    `engine.model-routing` for per-run selection.
+  * `engine:` and `model:` — the agent runtime (`copilot`) and model selection: a fixed `model:` or
+    `model: router` (with a top-level `model-routing:` block) for per-run selection.
   * `network:` — the network policy enforced by a firewall proxy around the agent.
   * `tools:` — which tool servers the agent may use (for example the GitHub MCP server toolsets, and
     the `repo-memory` store).
@@ -108,27 +108,41 @@ See [Maintaining the workflows](#maintaining-the-workflows) for details.
 | Remediation | Report only | Can re-run failed jobs, re-add the PR to the merge queue, escalate recurring failures | Report only (never re-runs or re-queues) |
 | Engine / model | `copilot` / automatic cost routing | `copilot` / automatic cost routing | `copilot` / automatic cost routing |
 
-The three investigators use experimental
-[model routing](https://github.github.com/gh-aw/reference/model-routing/) to select the main agent's
-model and reasoning effort for each run:
+All four agentic workflows (the three investigators and Weekly Remediation) use experimental
+[model routing](https://github.github.com/gh-aw/reference/model-routing/) with the same settings to
+select the main agent's model and reasoning effort for each run:
 
 ```yaml
 engine:
   id: copilot
-  model-routing:
-    goal: cost
-    mode: auto
-    allowed-models:
-      - claude-sonnet-5.5
-      - gpt-6.1-sol
-      - gpt-6.1-terra
-      - gemini-3.8-flash
+model: router
+model-routing:
+  learning: observe
+  allowed-models:
+    - claude-sonnet-5.5
+    - gpt-6.2-sol
+    - gpt-6.1-terra
+    - gemini-3.8-flash
+    - gpt-6-luna
+    - claude-haiku-5.5
+    - mai-code-2
+    - mai-code-2-flash
 ```
 
-The shortlist limits the main agent to Claude Sonnet 5.5, GPT-6.1 Sol, GPT-6.1 Terra and
-Gemini 3.8 Flash; it is not a global `models.allowed` policy for sub-agents or built-in agents. The
-router only considers shortlisted models that have benchmark data in the pinned AWF release, and
-routing fails if none of the candidates is available. The Weekly Remediation workflow retains its fixed model.
+`model: router` lets each task choose the cost level; it replaces the deprecated
+`engine.model-routing` with `goal: cost` and `mode: auto`. The shortlist limits only the main agent;
+it is not a global `models.allowed` policy for sub-agents or built-in agents. The router only
+considers shortlisted models that have benchmark data in the pinned AWF release (GPT-6.2 Sol and
+the MAI models need AWF v0.29.21 or newer), and routing fails if none of the candidates is
+available. Keep the four shortlists identical when changing one of them.
+
+[`learning: observe`](https://github.github.com/gh-aw/reference/adaptive-routing/) records the selected
+model and effort, the outcome and the cost of each eligible run without changing the router's pick.
+Only first attempts whose workflow definition comes from the default branch are recorded. Opting in
+adds a `push_routing_history` job (`contents: write`, `actions: read`, using `GITHUB_TOKEN`) that
+appends to the `memory/adaptive-routing/<workflow>` branch; the agent never sees that branch. Use
+`gh aw routing status <workflow>` to inspect the evidence before considering `learning: true`, which
+lets the firewall test and switch models on its own.
 
 The router classifies the task from the rendered prompt only; it never reads files, so pre-downloaded
 logs cannot influence the choice. To give it real signal, the MQ and Post-Commit investigators render a

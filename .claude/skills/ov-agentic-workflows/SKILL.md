@@ -137,10 +137,12 @@ General, applies to any agentic workflow:
 
 Known pitfalls from existing workflows (check whether they still apply, and add new ones as you find
 them — see below):
-- **Model routing** — remove fixed `model:` settings when enabling `engine.model-routing`.
+- **Model routing** — use top-level `model: router` plus one top-level `model-routing:` block
+  (`allowed-models`, `learning`); `engine.model-routing` is deprecated. `learning: observe` adds a
+  `push_routing_history` job with `contents: write` on `memory/adaptive-routing/<workflow>`.
   Its `allowed-models` shortlist limits only the main agent; `models.allowed` instead restricts
-  all inference requests, including sub-agents and built-in agents. See the developer doc for the
-  three investigators' routing configuration. The router classifies from the *rendered prompt* only;
+  all inference requests, including sub-agents and built-in agents. All four workflows share one
+  shortlist (see the developer doc); keep them identical. The router classifies from the *rendered prompt* only;
   files (pre-downloaded logs) and agent-job `steps.*` outputs never reach it. Feed routing signal
   through a pre-activation job output (`needs.check_overall_status.outputs.failure_summary`),
   bounded and sanitised (no backticks, `${{`, `{{`, multi-line values), and labelled as untrusted data.
@@ -176,8 +178,8 @@ them — see below):
   in [agentic_workflows_check.yml](../../../.github/workflows/agentic_workflows_check.yml).
   If they differ, resolve the latest stable release with
   `gh release view --repo github/gh-aw --json tagName --jq .tagName`, update the workflow's version,
-  and install that same release locally (`gh extension upgrade gh-aw --force --pin <version>`, or
-  `gh extension install github/gh-aw --pin <version>` if not installed). Verify both versions match
+  and install that same release locally (`gh extension remove gh-aw && gh extension install
+  github/gh-aw --pin <version>`; `gh extension upgrade` has no `--pin`). Verify both versions match
   before running `gh aw compile`. A compiler upgrade can regenerate every lock file; include all
   affected generated files, since the CI check recompiles every workflow and rejects any diff.
   Do not keep an older compiler just to match existing lock-file metadata. Review action-pin changes:
