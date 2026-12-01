@@ -33,6 +33,7 @@
 #include "openvino/op/maximum.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/pad.hpp"
+#include "openvino/op/power.hpp"
 #include "openvino/op/range.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/scaled_dot_product_attention.hpp"
@@ -42,12 +43,12 @@
 #include "openvino/op/sin.hpp"
 #include "openvino/op/slice.hpp"
 #include "openvino/op/softmax.hpp"
+#include "openvino/op/split.hpp"
 #include "openvino/op/sqrt.hpp"
 #include "openvino/op/squeeze.hpp"
 #include "openvino/op/subtract.hpp"
 #include "openvino/op/transpose.hpp"
 #include "openvino/op/unsqueeze.hpp"
-#include "openvino/op/variadic_split.hpp"
 #include "utils/common.hpp"
 #include "utils/split.hpp"
 using namespace ov::op;
@@ -247,13 +248,22 @@ NodeTuple apply_rotary(const std::shared_ptr<ov::Node>& query,
     const auto query_shape = query->get_output_partial_shape(0);
     FRONT_END_GENERAL_CHECK(query_shape.rank().is_static() && query_shape.rank().get_length() == 4,
                             "'do_rotary' requires a rank-4 query");
-    const auto head_size = query_shape[3].is_static() ? query_shape[3].get_length() : -1;
-    FRONT_END_GENERAL_CHECK(rotary_dim != 0 || head_size > 0,
-                            "'do_rotary' requires a static head size when rotary_embedding_dim is omitted");
-    rotary_dim = rotary_dim == 0 ? head_size : rotary_dim;
-    FRONT_END_GENERAL_CHECK(
-        (rotary_dim == 32 || rotary_dim == 64 || rotary_dim == 128) && (head_size < 0 || rotary_dim <= head_size),
-        "'rotary_embedding_dim' must be 32, 64, or 128 and no greater than the head size");
+    const bool head_size_is_static = query_shape[3].is_static();
+    const auto head_size = head_size_is_static ? query_shape[3].get_length() : -1;
+    if (rotary_dim != 0) {
+        FRONT_END_GENERAL_CHECK(rotary_dim == 32 || rotary_dim == 64 || rotary_dim == 128,
+                                "'rotary_embedding_dim' must be 32, 64, or 128");
+        FRONT_END_GENERAL_CHECK(!head_size_is_static || rotary_dim <= head_size,
+                                "'rotary_embedding_dim' must not exceed the head size");
+    } else if (head_size_is_static) {
+        rotary_dim = head_size;
+        FRONT_END_GENERAL_CHECK(rotary_dim == 32 || rotary_dim == 64 || rotary_dim == 128,
+                                "'rotary_embedding_dim' must be 32, 64, or 128 and no greater than the head size");
+    }
+    // rotary_dim == 0 here means the head size is runtime-only; ORT's default is then the full head,
+    // so no slicing is needed and the frequency table must come from ShapeOf(query), not a constant.
+    const bool rotary_dim_is_dynamic = rotary_dim == 0;
+    const bool rotate_full_head = rotary_dim_is_dynamic || rotary_dim == head_size;
 
     const auto zero = v0::Constant::create(ov::element::i64, ov::Shape{1}, {0});
     const auto one = v0::Constant::create(ov::element::i64, ov::Shape{1}, {1});
@@ -280,30 +290,53 @@ NodeTuple apply_rotary(const std::shared_ptr<ov::Node>& query,
     const auto position_4d =
         std::make_shared<v0::Unsqueeze>(std::make_shared<v0::Convert>(position_values, ov::element::f32),
                                         v0::Constant::create(ov::element::i64, ov::Shape{3}, {0, 1, 3}));
-    std::vector<float> inverse_frequencies;
-    inverse_frequencies.reserve(static_cast<size_t>(rotary_dim / 2));
-    for (int64_t frequency_index = 0; frequency_index < rotary_dim / 2; ++frequency_index) {
-        inverse_frequencies.push_back(std::pow(10000.0f, -2.0f * static_cast<float>(frequency_index) / rotary_dim));
+    std::shared_ptr<ov::Node> frequencies;
+    std::shared_ptr<ov::Node> rotary_end;
+    if (rotary_dim_is_dynamic) {
+        // rotary_dim is the (runtime) full head size here; build the frequency table with graph ops.
+        const auto rotary_dim_node = get_dimensions(std::make_shared<v3::ShapeOf>(query), {3});
+        const auto half_count =
+            std::make_shared<v1::Divide>(rotary_dim_node, v0::Constant::create(ov::element::i64, ov::Shape{1}, {2}));
+        const auto k = std::make_shared<v4::Range>(std::make_shared<v0::Squeeze>(zero),
+                                                   std::make_shared<v0::Squeeze>(half_count),
+                                                   std::make_shared<v0::Squeeze>(one),
+                                                   ov::element::f32);
+        std::shared_ptr<ov::Node> exponent =
+            std::make_shared<v1::Multiply>(k, v0::Constant::create(ov::element::f32, ov::Shape{}, {-2.0f}));
+        exponent = std::make_shared<v1::Divide>(
+            exponent,
+            std::make_shared<v0::Convert>(std::make_shared<v0::Squeeze>(rotary_dim_node, zero), ov::element::f32));
+        std::shared_ptr<ov::Node> freq_1d =
+            std::make_shared<v1::Power>(v0::Constant::create(ov::element::f32, ov::Shape{}, {10000.0f}), exponent);
+        frequencies =
+            std::make_shared<v0::Unsqueeze>(freq_1d, v0::Constant::create(ov::element::i64, ov::Shape{3}, {0, 1, 2}));
+    } else {
+        std::vector<float> inverse_frequencies;
+        inverse_frequencies.reserve(static_cast<size_t>(rotary_dim / 2));
+        for (int64_t frequency_index = 0; frequency_index < rotary_dim / 2; ++frequency_index) {
+            inverse_frequencies.push_back(std::pow(10000.0f, -2.0f * static_cast<float>(frequency_index) / rotary_dim));
+        }
+        frequencies = v0::Constant::create(ov::element::f32,
+                                           ov::Shape{1, 1, 1, static_cast<size_t>(rotary_dim / 2)},
+                                           inverse_frequencies);
+        if (!rotate_full_head) {
+            rotary_end = v0::Constant::create(ov::element::i64, ov::Shape{1}, {rotary_dim});
+        }
     }
-    const auto frequencies = v0::Constant::create(ov::element::f32,
-                                                  ov::Shape{1, 1, 1, static_cast<size_t>(rotary_dim / 2)},
-                                                  inverse_frequencies);
     const auto angles = std::make_shared<v1::Multiply>(position_4d, frequencies);
     const auto cos = std::make_shared<v0::Cos>(angles);
     const auto sin = std::make_shared<v0::Sin>(angles);
-    const auto rotary_end = v0::Constant::create(ov::element::i64, ov::Shape{1}, {rotary_dim});
     const auto axis = v0::Constant::create(ov::element::i64, ov::Shape{1}, {3});
     const auto rotate = [&](const std::shared_ptr<ov::Node>& input) -> std::shared_ptr<ov::Node> {
         ov::Output<ov::Node> rotary_input = input;
-        if (rotary_dim != head_size) {
+        if (!rotate_full_head) {
             rotary_input = std::make_shared<v8::Slice>(input, zero, rotary_end, one, axis);
         }
         if (input->get_element_type() != ov::element::f32) {
             rotary_input = std::make_shared<v0::Convert>(rotary_input, ov::element::f32);
         }
         const auto split_axis = v0::Constant::create(ov::element::i64, ov::Shape{}, {-1});
-        const auto split_sizes = v0::Constant::create(ov::element::i64, ov::Shape{2}, {rotary_dim / 2, rotary_dim / 2});
-        const auto halves = std::make_shared<v1::VariadicSplit>(rotary_input, split_axis, split_sizes);
+        const auto halves = std::make_shared<v1::Split>(rotary_input, split_axis, 2);
         const auto first = std::make_shared<v1::Subtract>(std::make_shared<v1::Multiply>(halves->output(0), cos),
                                                           std::make_shared<v1::Multiply>(halves->output(1), sin));
         const auto second = std::make_shared<v1::Add>(std::make_shared<v1::Multiply>(halves->output(1), cos),
@@ -312,7 +345,7 @@ NodeTuple apply_rotary(const std::shared_ptr<ov::Node>& query,
         if (input->get_element_type() != ov::element::f32) {
             rotated = std::make_shared<v0::Convert>(rotated, input->get_element_type());
         }
-        if (rotary_dim != head_size) {
+        if (!rotate_full_head) {
             const auto tail = std::make_shared<v8::Slice>(input,
                                                           rotary_end,
                                                           get_dimensions(std::make_shared<v3::ShapeOf>(input), {3}),
@@ -411,7 +444,7 @@ std::shared_ptr<ov::Node> attention_mask_from_indices(const ov::Output<ov::Node>
         ov::NodeVector{v0::Constant::create(ov::element::i64, ov::Shape{1}, {-1}), batch_size},
 
         0);
-    const auto mask_index_first_dim = get_dimensions(mask_index.get_node_shared_ptr(), {0});
+    const auto mask_index_first_dim = get_dimensions(std::make_shared<v3::ShapeOf>(mask_index), {0});
     const auto two_batch =
         std::make_shared<v1::Multiply>(batch_size, v0::Constant::create(ov::element::i64, ov::Shape{1}, {2}));
     // ORT CPU ignores the 3B+2 cumulative offsets; CUDA's efficient path uses them.
