@@ -12,11 +12,11 @@ namespace ov::intel_cpu::aarch64 {
 
 class U8Oc16DotConvolution : public Executor {
 public:
-    U8Oc16DotConvolution(const ConvAttrs&, const MemoryArgs&, const ExecutorContext::CPtr& context);
+    U8Oc16DotConvolution(const ConvAttrs& attrs, const MemoryArgs& memory, const ExecutorContext::CPtr& context);
 
     static bool supports(const ConvConfig& config);
     static bool supportsGeometry(const VectorDims& input, const VectorDims& weights, const VectorDims& output);
-    bool update(const MemoryArgs&) override {
+    bool update(const MemoryArgs& /*memory*/) override {
         return true;
     }
     void execute(const MemoryArgs& memory) override;

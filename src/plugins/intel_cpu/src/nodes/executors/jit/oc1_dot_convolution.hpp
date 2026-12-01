@@ -22,7 +22,7 @@ public:
                                  const std::vector<size_t>& dilations,
                                  const std::vector<ptrdiff_t>& padsBegin,
                                  const std::vector<ptrdiff_t>& padsEnd);
-    bool update(const MemoryArgs&) override {
+    bool update(const MemoryArgs& /*memory*/) override {
         return true;
     }
     void execute(const MemoryArgs& memory) override;

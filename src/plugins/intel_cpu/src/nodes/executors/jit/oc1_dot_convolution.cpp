@@ -6,10 +6,16 @@
 
 #include <algorithm>
 #include <array>
+#include <cstddef>
+#include <cstdint>
 #include <numeric>
+#include <vector>
 
-#include "cpu_parallel.hpp"
+#include "cpu_types.h"
+#include "nodes/executors/convolution_config.hpp"
+#include "nodes/executors/executor.hpp"
 #include "nodes/executors/memory_arguments.hpp"
+#include "openvino/core/type/element_type.hpp"
 #include "utils/arm_isa_support.h"
 
 namespace ov::intel_cpu::aarch64 {
@@ -88,7 +94,7 @@ void Oc1DotConvolution::execute(const MemoryArgs& memory) {
     const auto inputHeight = srcDims[2];
     const auto outputWidth = dstDims[3];
     const auto outputHeight = dstDims[2];
-    std::array<int8_t, 128> padding;
+    std::array<int8_t, 128> padding{};
     padding.fill(static_cast<int8_t>(m_zero_point));
     // SDOT reads U8 bytes rebased by 128; restore (input - zero point) in the accumulator.
     const int32_t correction =
@@ -96,7 +102,7 @@ void Oc1DotConvolution::execute(const MemoryArgs& memory) {
 
     m_parallel->parallel_for(srcDims[0] * outputHeight, [&](size_t row) {
         constexpr size_t tile = 64;
-        std::array<const int8_t*, tile * 9> taps;
+        std::array<const int8_t*, tile * 9> taps{};
         const auto y = row % outputHeight;
         const auto* image = src + (row / outputHeight) * inputHeight * inputWidth * m_channels;
         for (size_t x = 0; x < outputWidth; x += tile) {

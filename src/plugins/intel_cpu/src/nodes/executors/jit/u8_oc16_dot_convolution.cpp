@@ -6,10 +6,17 @@
 
 #include <algorithm>
 #include <array>
+#include <cstddef>
+#include <cstdint>
 #include <cstring>
+#include <vector>
 
-#include "cpu_parallel.hpp"
+#include "cpu_types.h"
+#include "nodes/executors/convolution_config.hpp"
+#include "nodes/executors/executor.hpp"
 #include "nodes/executors/memory_arguments.hpp"
+#include "nodes/kernels/aarch64/jit_sdot_convolution.hpp"
+#include "openvino/core/type/element_type.hpp"
 #include "utils/arm_isa_support.h"
 
 namespace ov::intel_cpu::aarch64 {
@@ -21,7 +28,9 @@ constexpr auto oc16PackedElements = U8Oc16DotKernel::packedElements;
 
 }  // namespace
 
-U8Oc16DotConvolution::U8Oc16DotConvolution(const ConvAttrs&, const MemoryArgs&, const ExecutorContext::CPtr& context)
+U8Oc16DotConvolution::U8Oc16DotConvolution(const ConvAttrs& /*attrs*/,
+                                           const MemoryArgs& /*memory*/,
+                                           const ExecutorContext::CPtr& context)
     : m_parallel(context->getCpuParallel()) {}
 
 bool U8Oc16DotConvolution::supportsGeometry(const VectorDims& input,
@@ -74,7 +83,7 @@ void U8Oc16DotConvolution::execute(const MemoryArgs& memory) {
     }
     m_parallel->parallel_for(batch * height, [&](size_t row) {
         constexpr size_t tile = 64;
-        std::array<uint8_t, tile * oc16PackedElements> patches;
+        std::array<uint8_t, tile * oc16PackedElements> patches{};
         const auto y = row % height;
         const auto* image = src + (row / height) * width * height * 3;
         for (size_t x = 0; x < width; x += tile) {

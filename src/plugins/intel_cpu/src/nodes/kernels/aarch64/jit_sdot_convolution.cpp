@@ -4,6 +4,14 @@
 
 #include "jit_sdot_convolution.hpp"
 
+#include <xbyak_aarch64/xbyak_aarch64_adr.h>
+#include <xbyak_aarch64/xbyak_aarch64_gen.h>
+#include <xbyak_aarch64/xbyak_aarch64_label.h>
+#include <xbyak_aarch64/xbyak_aarch64_reg.h>
+
+#include <cstddef>
+#include <cstdint>
+
 namespace ov::intel_cpu::aarch64 {
 
 using namespace Xbyak_aarch64;
@@ -61,7 +69,13 @@ Oc1DotKernel::Oc1DotKernel(size_t channels, bool unsignedInput) {
     for (size_t tap = 0; tap < 9; ++tap) {
         ldr(x5, ptr(x0, static_cast<int32_t>(tap * sizeof(void*))));
         for (size_t c = 0; c < channels;) {
-            const auto bytes = channels - c >= 16 ? 16 : channels - c >= 8 ? 8 : 4;
+            const auto remaining = channels - c;
+            size_t bytes = 4;
+            if (remaining >= 16) {
+                bytes = 16;
+            } else if (remaining >= 8) {
+                bytes = 8;
+            }
             add(x6, x1, static_cast<uint32_t>(tap * channels + c));
             const auto input = ptr(x5, static_cast<int32_t>(c));
             if (bytes == 16) {

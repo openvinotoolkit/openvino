@@ -179,7 +179,7 @@ bool matches_sdot_u8_oc16_convolution(const std::shared_ptr<const ov::Node>& nod
 
     // Keep the floating bias and PReLU outside the SDOT executor.
     const auto bias = ov::as_type_ptr<ov::op::v1::Add>(get_consumer(conv->output(0)));
-    if (!bias || bias->input_value(0) != conv->output(0) ||
+    if (!bias || bias->get_input_node_ptr(0) != conv.get() ||
         !NetworkHelper::isConstantPath(bias->get_input_node_shared_ptr(1))) {
         return false;
     }
