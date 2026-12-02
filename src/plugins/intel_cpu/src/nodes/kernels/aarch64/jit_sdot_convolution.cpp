@@ -12,6 +12,8 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "cpu/jit_utils/jit_utils.hpp"
+
 namespace ov::intel_cpu::aarch64 {
 
 using namespace Xbyak_aarch64;
@@ -45,6 +47,7 @@ U8Oc16DotKernel::U8Oc16DotKernel() {
     L(done);
     ret();
     ready();
+    dnnl::impl::cpu::jit_utils::register_jit_code(getCode(), getSize() * CSIZE, "U8Oc16DotKernel", __FILE__);
 }
 
 void U8Oc16DotKernel::operator()(const uint8_t* src,
@@ -111,6 +114,7 @@ Oc1DotKernel::Oc1DotKernel(size_t channels, bool unsignedInput) {
     L(done);
     ret();
     ready();
+    dnnl::impl::cpu::jit_utils::register_jit_code(getCode(), getSize() * CSIZE, "Oc1DotKernel", __FILE__);
 }
 
 void Oc1DotKernel::operator()(const int8_t* const* src,

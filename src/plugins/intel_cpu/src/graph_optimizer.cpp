@@ -137,6 +137,7 @@ void GraphOptimizer::FuseUnsignedOc1ConvolutionZeroPoint(Graph& graph) {
         // The compiled epilogue remains separate; the JIT returns the unscaled accumulator in FP32.
         conv->initializeUnsignedOc1JitZeroPoint(zeroPoints[0]);
         conv->setOriginalInputPrecisionAtPort(0, ov::element::u8);
+        conv->addOriginalLayer(subtract->getOriginalLayers());
         graph.RemoveEdge(zpEdge);
         graph.DropNode(subtract);
     }

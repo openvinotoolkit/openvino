@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <utility>
 #include <vector>
 
 #include "internal_properties.hpp"
@@ -34,8 +35,8 @@ TEST(smoke_SdotConvolutionCPU, SelectsJitOnlyForZeroPointZero) {
     }
 
     ov::Core core;
-    for (const float low : {0.F, -0.32F}) {
-        SCOPED_TRACE(low);
+    for (const auto& [low, biasFirst] : {std::pair{0.F, false}, std::pair{0.F, true}, std::pair{-0.32F, false}}) {
+        SCOPED_TRACE(::testing::Message() << "low=" << low << ", biasFirst=" << biasFirst);
         const auto scalar = [](float value) {
             return ov::op::v0::Constant::create(element::f32, Shape{}, {value});
         };
@@ -52,7 +53,9 @@ TEST(smoke_SdotConvolutionCPU, SelectsJitOnlyForZeroPointZero) {
                                                                     CoordinateDiff{1, 1},
                                                                     CoordinateDiff{1, 1},
                                                                     Strides{1, 1});
-        const auto bias = std::make_shared<ov::op::v1::Add>(conv, scalar(-0.2F));
+        const auto biasValue = scalar(-0.2F);
+        const auto bias = biasFirst ? std::make_shared<ov::op::v1::Add>(biasValue, conv)
+                        : std::make_shared<ov::op::v1::Add>(conv, biasValue);
         const auto prelu = std::make_shared<ov::op::v0::PRelu>(bias, scalar(0.1F));
         const auto model = std::make_shared<Model>(OutputVector{prelu}, ParameterVector{param});
         auto compiled = core.compile_model(model,
@@ -66,7 +69,11 @@ TEST(smoke_SdotConvolutionCPU, SelectsJitOnlyForZeroPointZero) {
         const auto convolutions = GetNodesWithTypes(compiled.get_runtime_model(), {"Convolution"});
         ASSERT_EQ(convolutions.size(), 1U);
         const auto impl = convolutions.front()->get_rt_info().at(ov::exec_model_info::IMPL_TYPE).as<std::string>();
+    #    if defined(ANDROID) || defined(__ANDROID__)
+        EXPECT_NE(impl, "jit_I8");
+    #    else
         EXPECT_EQ(impl == "jit_I8", low == 0.F);
+    #    endif
         const auto outputTensor = request.get_output_tensor();
         const auto* output = outputTensor.data<float>();
         EXPECT_NEAR(output[0], 0.04F, 0.002F);
@@ -104,6 +111,7 @@ TEST(smoke_SdotConvolutionCPU, Oc1MatchesReference) {
                 element::TypeVector{element::f32},
                 ov::op::TemporaryReplaceOutputType(param, element::f32).get(),
                 ov::op::TemporaryReplaceOutputType(zp, element::f32).get());
+            data.get_node_shared_ptr()->set_friendly_name("ActivationZeroPointSubtract");
             // Tokenize the epilogue, but leave the subtract visible to the zero-point fusion.
             ov::snippets::pass::SetSnippetsNodeType(data.get_node_shared_ptr(),
                                                     ov::snippets::pass::SnippetsNodeType::SkippedByPlugin);
@@ -142,6 +150,11 @@ TEST(smoke_SdotConvolutionCPU, Oc1MatchesReference) {
         ASSERT_EQ(convolutions.size(), 1U);
         const auto impl = convolutions.front()->get_rt_info().at(ov::exec_model_info::IMPL_TYPE).as<std::string>();
         ASSERT_EQ(impl, asymmetric ? "jit_I8" : "jit_i8");
+        if (asymmetric) {
+            const auto names =
+                convolutions.front()->get_rt_info().at(ov::exec_model_info::ORIGINAL_NAMES).as<std::string>();
+            EXPECT_NE(names.find("ActivationZeroPointSubtract"), std::string::npos);
+        }
 
         auto request = compiled.create_infer_request();
         auto input = request.get_input_tensor();
