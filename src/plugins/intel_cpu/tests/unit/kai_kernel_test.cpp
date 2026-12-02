@@ -41,7 +41,7 @@ using ov::test::utils::create_and_fill_tensor_real_distribution;
 using ov::test::utils::InputGenerateData;
 
 // Values of a tensor as f32, with i4/u4 unpacked.
-std::vector<float> toFloat(const ov::Tensor& tensor) {
+static std::vector<float> toFloat(const ov::Tensor& tensor) {
     return ov::op::v0::Constant(tensor).cast_vector<float>();
 }
 
@@ -108,7 +108,7 @@ const std::vector<ShapeInfo> kShapes = {
 };
 
 // set absThreshold based on Memory Formats
-double absThreshold(const MemoryFormat& format) {
+static double absThreshold(const MemoryFormat& format) {
     const bool f16 = format.srcPrc == ov::element::f16;
     switch (format.weiPrc) {
     case ov::element::f32:
@@ -126,7 +126,7 @@ double absThreshold(const MemoryFormat& format) {
     }
 }
 
-FCConfig makeConfig(const MemoryArgs& memory, bool transposed, bool quantized_weights) {
+static FCConfig makeConfig(const MemoryArgs& memory, bool transposed, bool quantized_weights) {
     FCConfig config;
     config.attrs.weightsNonTransposed = transposed;
     if (quantized_weights) {

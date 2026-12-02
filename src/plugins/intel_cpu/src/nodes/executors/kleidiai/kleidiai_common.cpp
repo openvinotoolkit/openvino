@@ -6,30 +6,26 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <limits>
 #include <memory>
-#include <oneapi/dnnl/dnnl.hpp>
-#include <variant>
+#include <string>
+#include <utility>
 #include <vector>
 
 #include "arm_neon.h"
 #include "cpu_memory.h"
+#include "cpu_parallel.hpp"
 #include "cpu_types.h"
 #include "kai/kai_common.h"
 #include "kai/ukernels/matmul/pack/kai_rhs_pack_kxn_qsi4cxp_qs4cxs1s0.h"
-#include "memory_desc/cpu_blocked_memory_desc.h"
 #include "memory_desc/cpu_memory_desc.h"
 #include "memory_desc/cpu_memory_desc_utils.h"
-#include "nodes/executors/acl/acl_fullyconnected_utils.hpp"
-#include "nodes/executors/executor.hpp"
 #include "nodes/executors/fullyconnected_config.hpp"
 #include "nodes/executors/memory_arguments.hpp"
 #include "openvino/core/except.hpp"
 #include "openvino/core/parallel.hpp"
 #include "openvino/core/type/element_type.hpp"
 #include "utils/arm_isa_support.h"
-#include "utils/cpu_utils.hpp"
 #include "utils/debug_capabilities.h"
 
 // Headers for F32_NEON_MLA
@@ -96,10 +92,10 @@
 
 // Register one KernelTag for each common KAI uKernel Interface
 #define REGISTER_KERNEL(KernelTag)                                                                      \
-    {&uKernel<KernelTag>::supports,                                                                     \
+    {&uKernel<(KernelTag)>::supports,                                                                   \
      [](size_t N, size_t K, const MemoryArgs& memory, MemoryPtr& rhsPackedMem, MemoryPtr& lhsPackedMem) \
          -> std::unique_ptr<uKernelBase> {                                                              \
-         return std::make_unique<uKernel<KernelTag>>(N, K, memory, rhsPackedMem, lhsPackedMem);         \
+         return std::make_unique<uKernel<(KernelTag)>>(N, K, memory, rhsPackedMem, lhsPackedMem);       \
      }}
 
 namespace ov::intel_cpu::kai_common {
@@ -110,12 +106,12 @@ class uKernelBase;
 template <KAIKernelTag tag>
 class uKernel;
 
-auto isAsymmetricQuantizationEnabled = [](const FCConfig& config) {
+const auto isAsymmetricQuantizationEnabled = [](const FCConfig& config) {
     const auto zp = config.descs.find(ARG_WEI | ARG_ATTR_ZERO_POINTS);
     return zp != config.descs.end() && zp->second != nullptr && !zp->second->empty();
 };
 
-auto isGroupQuantizationEnabled = [](const FCConfig& config) {
+const auto isGroupQuantizationEnabled = [](const FCConfig& config) {
     const auto scalesDesc = config.descs.find(ARG_WEI | ARG_ATTR_SCALES);
     if (scalesDesc == config.descs.end() || scalesDesc->second == nullptr || scalesDesc->second->empty()) {
         return false;
@@ -143,18 +139,19 @@ float* uKernelBase::getBiasAsFloat(std::vector<float>& biasMem) {
     if (memory.at(ARG_BIAS)->getDesc().empty()) {
         biasMem = std::vector<float>(N, 0);
         return biasMem.data();
-    } else if (memory.at(ARG_BIAS)->getDescPtr()->getPrecision() == element::f32) {
+    }
+    if (memory.at(ARG_BIAS)->getDescPtr()->getPrecision() == element::f32) {
         return memory.at(ARG_BIAS)->getDataAs<float>();
-    } else if (memory.at(ARG_BIAS)->getDescPtr()->getPrecision() == element::f16) {
+    }
+    if (memory.at(ARG_BIAS)->getDescPtr()->getPrecision() == element::f16) {
         auto* biasf16ptr = static_cast<float16_t*>(memory.at(ARG_BIAS)->getData());
         biasMem.resize(N);
         for (size_t i = 0; i < N; ++i) {
             biasMem[i] = biasf16ptr[i];
         }
         return biasMem.data();
-    } else {
-        OPENVINO_THROW_NOT_IMPLEMENTED(" BIAS are expected in F32 or F16 ");
     }
+    OPENVINO_THROW_NOT_IMPLEMENTED(" BIAS are expected in F32 or F16 ");
 }
 
 float* uKernelBase::getScalesAsFloat(std::vector<float>& scalesMem, bool isTransposed) {
@@ -644,7 +641,7 @@ public:
         return kai_get_rhs_packed_size_rhs_pack_kxn_f32p8x1biasf32_f32_f32_neon(N, K);
     }
 
-    size_t get_LHSPackedSize(size_t m) override {
+    size_t get_LHSPackedSize([[maybe_unused]] size_t m) override {
         return 0;
     }
 
@@ -903,9 +900,7 @@ public:
     static std::pair<bool, std::string> supports(const FCConfig& config, [[maybe_unused]] size_t K) {
         KAI_KERNEL_SUPPORTS(config.descs.at(ARG_SRC)->getPrecision() == ov::element::f32, "Source must be f32.")
         KAI_KERNEL_SUPPORTS(config.descs.at(ARG_WEI)->getPrecision() == ov::element::i8, "Weights must be i8.")
-        const auto scalesIt = config.descs.find(ARG_WEI | ARG_ATTR_SCALES);
-        KAI_KERNEL_SUPPORTS(scalesIt != config.descs.end() && scalesIt->second != nullptr && !scalesIt->second->empty(),
-                            "Quantized weights require scales.")
+        KAI_KERNEL_SUPPORTS(hasWeightScales(config), "Quantized weights require scales.")
         KAI_KERNEL_SUPPORTS(!isGroupQuantizationEnabled(config),
                             "Per-channel kernel does not support group quantization.")
         KAI_KERNEL_SUPPORTS(!isAsymmetricQuantizationEnabled(config),
@@ -1232,9 +1227,7 @@ public:
     static std::pair<bool, std::string> supports(const FCConfig& config, [[maybe_unused]] size_t K) {
         KAI_KERNEL_SUPPORTS(config.descs.at(ARG_SRC)->getPrecision() == ov::element::f32, "Source must be f32.")
         KAI_KERNEL_SUPPORTS(config.descs.at(ARG_WEI)->getPrecision() == ov::element::i4, "Weights must be i4.")
-        const auto scalesIt = config.descs.find(ARG_WEI | ARG_ATTR_SCALES);
-        KAI_KERNEL_SUPPORTS(scalesIt != config.descs.end() && scalesIt->second != nullptr && !scalesIt->second->empty(),
-                            "Quantized weights require scales.")
+        KAI_KERNEL_SUPPORTS(hasWeightScales(config), "Quantized weights require scales.")
         KAI_KERNEL_SUPPORTS(!isGroupQuantizationEnabled(config),
                             "Per-channel kernel does not support group quantization.")
         KAI_KERNEL_SUPPORTS(!isAsymmetricQuantizationEnabled(config),

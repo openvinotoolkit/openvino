@@ -10,11 +10,9 @@
 #include <functional>
 #include <limits>
 #include <memory>
-#include <utility>
 #include <vector>
 
 #include "cpu_memory.h"
-#include "cpu_types.h"
 #include "kleidiai_common.hpp"
 #include "memory_desc/cpu_blocked_memory_desc.h"
 #include "memory_desc/cpu_memory_desc.h"
@@ -28,7 +26,6 @@
 #include "openvino/core/except.hpp"
 #include "openvino/core/type/element_type.hpp"
 #include "utils/arm_isa_support.h"
-#include "utils/cpu_utils.hpp"
 #include "utils/debug_capabilities.h"
 #include "utils/general_utils.h"
 
@@ -72,8 +69,8 @@ bool MatMulKleidiAIExecutor::supports(const FCConfig& config) {
 MatMulKleidiAIExecutor::MatMulKleidiAIExecutor(const FCAttrs& attrs,
                                                const MemoryArgs& memory,
                                                const ExecutorContext::CPtr& context)
-    : executorContext(context) {
-    kaiMemory = memory;
+    : kaiMemory(memory),
+      executorContext(context) {
     auto srcMem = kaiMemory.at(ARG_SRC);
     auto weiMem = kaiMemory.at(ARG_WEI);
     auto weiDims = weiMem->getDesc().getShape().getDims();
