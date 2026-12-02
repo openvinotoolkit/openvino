@@ -104,6 +104,12 @@
     const float ls0_ = (float)S[lg_];                                                                       \
     const float ls1_ = (float)S[lg_ + 1];                                                                   \
     LOAD_ZP(lg_)
+// A 4-bit term's 2 * SUBGROUP_SIZE K-elements span two groups when GS == SUBGROUP_SIZE, the first in lanes below GS / 2:
+// two uniform broadcasts and a select are ~3x faster on Xe2 than a shuffle whose source lane differs per lane.
+#define MOE_SPLIT_PICK_U4(v, OFF, GS)                                                                                                       \
+    (2 * SUBGROUP_SIZE / (GS) == 2                                                                                                          \
+         ? (id_local >= (GS) / 2 ? sub_group_broadcast(v, (uint)((OFF) / (GS) + 1)) : sub_group_broadcast(v, (uint)((OFF) / (GS)))) \
+         : intel_sub_group_shuffle(v, k_))
 // One weight byte per row: K-elements OFF + 2 * lane (low nibble, activation A_LO) and OFF + 2 * lane + 1 (high, A_HI)
 #define MOE_SPLIT_U4_TERM(OFF, A_LO, A_HI, W0, W1, GS)                                                     \
     {                                                                                                      \
@@ -111,8 +117,8 @@
         const half p0_ = fma(A_HI, DEQUANT_4BIT_HI(W0), (A_LO) * DEQUANT_4BIT_LO(W0));                     \
         const half p1_ = fma(A_HI, DEQUANT_4BIT_HI(W1), (A_LO) * DEQUANT_4BIT_LO(W1));                     \
         const float x_ = (float)(A_LO) + (float)(A_HI);                                                    \
-        sum_all0 += ((float)p0_ - x_ * MOE_SPLIT_ZP(intel_sub_group_shuffle(lz0_, k_))) * intel_sub_group_shuffle(ls0_, k_); \
-        sum_all1 += ((float)p1_ - x_ * MOE_SPLIT_ZP(intel_sub_group_shuffle(lz1_, k_))) * intel_sub_group_shuffle(ls1_, k_); \
+        sum_all0 += ((float)p0_ - x_ * MOE_SPLIT_ZP(MOE_SPLIT_PICK_U4(lz0_, OFF, GS))) * MOE_SPLIT_PICK_U4(ls0_, OFF, GS); \
+        sum_all1 += ((float)p1_ - x_ * MOE_SPLIT_ZP(MOE_SPLIT_PICK_U4(lz1_, OFF, GS))) * MOE_SPLIT_PICK_U4(ls1_, OFF, GS); \
     }
 // Block-read element J of a lane: K-element J * SUBGROUP_SIZE + lane, whose group is common to the subgroup when GS covers it
 #define MOE_SPLIT_PICK_U8(v, J, GS) \
