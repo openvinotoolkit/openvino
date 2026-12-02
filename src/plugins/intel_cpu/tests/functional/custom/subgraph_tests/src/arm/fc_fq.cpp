@@ -4,11 +4,15 @@
 
 #include "common_test_utils/node_builders/constant.hpp"
 #include "common_test_utils/node_builders/fake_quantize.hpp"
+#include "internal_properties.hpp"
 #include "openvino/op/add.hpp"
+#include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/fake_quantize.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/multiply.hpp"
+#include "openvino/op/parameter.hpp"
+#include "openvino/runtime/properties.hpp"
 #include "shared_test_classes/base/ov_subgraph.hpp"
 #include "utils/cpu_test_utils.hpp"
 #include "utils/filter_cpu_info.hpp"
@@ -172,6 +176,91 @@ INSTANTIATE_TEST_SUITE_P(smoke_FCAndFQ_CPU,
                                             ::testing::ValuesIn(filterCPUInfo(cpuParams)),
                                             ::testing::Values(ov::test::utils::DEVICE_CPU)),
                          FCAndFQ::getTestCaseName);
+
+}  // namespace
+
+/*
+ * Floating-point FullyConnected followed by a FakeQuantize whose output ranges vary along the last axis:
+ *   MatMul(f32, const f32 weights) -> FakeQuantize(output high [1, 2, 3, 4] on the last axis)
+ * The output scale is not 1, so the FakeQuantize cannot be folded into an ACL int8 destination, but the
+ * FullyConnected is f32 and never runs on the ACL int8 executor: the FakeQuantize must still be fused.
+ * With snippets disabled FakeQuantizeDecomposition does not run, so the FakeQuantize reaches graph fusion as is;
+ * a standalone FakeQuantize on axis 2 is not supported by the node.
+ */
+class FCAndNonFoldableFQ : public testing::WithParamInterface<InputShape>,
+                           virtual public SubgraphBaseTest,
+                           public CPUTestsBase {
+public:
+    static std::string getTestCaseName(const testing::TestParamInfo<InputShape>& obj) {
+        std::ostringstream results;
+        results << "IS=" << obj.param;
+        return results.str();
+    }
+
+protected:
+    static constexpr size_t channels = 4;
+
+    void SetUp() override {
+        targetDevice = ov::test::utils::DEVICE_CPU;
+        configuration.insert(ov::hint::inference_precision(element::f32));
+        configuration.insert(ov::intel_cpu::snippets_mode(ov::intel_cpu::SnippetsMode::DISABLE));
+        init_input_shapes({GetParam()});
+
+        ov::ParameterVector params{std::make_shared<ov::op::v0::Parameter>(element::f32, inputDynamicShapes[0])};
+
+        // Permutation weights: every output is exactly one input value, so the FakeQuantize input is exact.
+        std::vector<float> weightsData(channels * channels, 0.0f);
+        for (size_t o = 0; o < channels; o++) {
+            weightsData[o * channels + (channels - 1 - o)] = 1.0f;
+        }
+        auto weights = op::v0::Constant::create(element::f32, ov::Shape{channels, channels}, weightsData);
+        auto fc = std::make_shared<ov::op::v0::MatMul>(params[0], weights, false, true);
+
+        auto inputLow = op::v0::Constant::create(element::f32, ov::Shape{}, {0.0f});
+        auto inputHigh = op::v0::Constant::create(element::f32, ov::Shape{}, {1.0f});
+        auto outputLow = op::v0::Constant::create(element::f32, ov::Shape{}, {0.0f});
+        auto outputHigh =
+            op::v0::Constant::create(element::f32, ov::Shape{1, 1, channels}, std::vector<float>{1.f, 2.f, 3.f, 4.f});
+        auto fq = std::make_shared<ov::op::v0::FakeQuantize>(fc, inputLow, inputHigh, outputLow, outputHigh, 17);
+
+        function = create_ov_model(element::f32, params, fq, "FCAndNonFoldableFQ");
+    }
+
+    void generate_inputs(const std::vector<ov::Shape>& targetInputStaticShapes) override {
+        inputs.clear();
+        const auto funcInputs = function->inputs();
+        const auto& funcInput = funcInputs[0];
+        // Multiples of 1/16 in [-1, 2): below, inside and above the input range, and never halfway between two of
+        // the 17 levels, so rounding is exact.
+        ov::test::utils::InputGenerateData in_data;
+        in_data.start_from = -1;
+        in_data.range = 3;
+        in_data.resolution = 16;
+        auto tensor =
+            ov::test::utils::create_and_fill_tensor(funcInput.get_element_type(), targetInputStaticShapes[0], in_data);
+        inputs.insert({funcInput.get_node_shared_ptr(), tensor});
+    }
+};
+
+TEST_P(FCAndNonFoldableFQ, CompareWithRefs) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED();
+    run();
+
+    CheckNumberOfNodesWithType(compiledModel, "FullyConnected", 1);
+    CheckNumberOfNodesWithType(compiledModel, "FakeQuantize", 0);
+}
+
+namespace {
+
+const std::vector<InputShape> nonFoldableFQInputShapes{
+    {{}, {{1, 2, 4}}},
+    {{-1, -1, 4}, {{1, 2, 4}, {2, 5, 4}}},
+};
+
+INSTANTIATE_TEST_SUITE_P(smoke_FCAndNonFoldableFQ_CPU,
+                         FCAndNonFoldableFQ,
+                         ::testing::ValuesIn(nonFoldableFQInputShapes),
+                         FCAndNonFoldableFQ::getTestCaseName);
 
 }  // namespace
 }  // namespace test

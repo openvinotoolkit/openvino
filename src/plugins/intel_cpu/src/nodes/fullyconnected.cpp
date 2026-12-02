@@ -514,10 +514,11 @@ bool FullyConnected::canFuse(const NodePtr& node) const {
             return false;
         }
 #if defined(OV_CPU_WITH_ACL)
-        // ACL int8 FullyConnected applies a fused FakeQuantize only through the destination scale and zero point,
-        // so only a FakeQuantize whose output scale/shift folds into them can be fused
-        // (see ACLLowpFullyConnectedExecutor).
-        if (!canFoldFakeQuantizeOutputShift(fq->getOutputScale(), fq->getOutputShift())) {
+        // ACL int8 FullyConnected (u8/i8 activations) applies a fused FakeQuantize only through the destination
+        // scale and zero point, so only a FakeQuantize whose output scale/shift folds into them can be fused
+        // (see ACLLowpFullyConnectedExecutor). Floating-point FullyConnected keeps the generic FakeQuantize post-op.
+        if (any_of(getOriginalInputPrecisionAtPort(DATA), ov::element::u8, ov::element::i8) &&
+            !canFoldFakeQuantizeOutputShift(fq->getOutputScale(), fq->getOutputShift())) {
             return false;
         }
 #endif
