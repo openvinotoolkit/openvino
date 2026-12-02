@@ -493,7 +493,9 @@ bool gathermatmul_u2_is_t1(const std::shared_ptr<ov::Node>& node) {
     const auto weights = ov::as_type_ptr<ov::op::v0::Constant>(node->get_input_node_shared_ptr(1));
     const auto zp = ov::as_type_ptr<ov::op::v0::Constant>(node->get_input_node_shared_ptr(5));
     const auto scales = node->input_value(4);
-    if (!weights || !zp || ov::shape_size(zp->get_shape()) != 1 || zp->cast_vector<int64_t>()[0] != 1 ||
+    // The ternary kernels hard-code a zero point of 1: compare exactly in floating point, so a fractional value such
+    // as 1.5 (which an int64 cast truncates to 1) keeps the generic path.
+    if (!weights || !zp || ov::shape_size(zp->get_shape()) != 1 || zp->cast_vector<double>()[0] != 1.0 ||
         node->get_input_partial_shape(3).is_dynamic() || ov::shape_size(node->get_input_shape(3)) > 1 ||
         scales.get_partial_shape().is_dynamic()) {
         return false;
