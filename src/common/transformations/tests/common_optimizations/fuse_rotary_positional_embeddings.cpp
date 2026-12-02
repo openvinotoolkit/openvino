@@ -2763,7 +2763,8 @@ ov::Output<ov::Node> make_gather_interleaved_rope(const ov::Output<ov::Node>& x,
                                                   InterleavedEvenHalf form,
                                                   int64_t odd_x1_index = 1,
                                                   const ov::NodeVector& tables = make_gather_interleaved_rope_inputs(),
-                                                  float output_scale = 1.f) {
+                                                  float output_scale = 1.f,
+                                                  const ov::Shape& output_scale_shape = {}) {
     constexpr size_t half = interleaved_head_size / 2;
     auto table = [&](size_t i) {
         return tables[i];
@@ -2808,7 +2809,8 @@ ov::Output<ov::Node> make_gather_interleaved_rope(const ov::Output<ov::Node>& x,
         std::make_shared<v0::Concat>(ov::OutputVector{unsqueeze_last(y0), unsqueeze_last(y1)}, -1);
     if (output_scale != 1.f) {
         concat =
-            std::make_shared<v1::Multiply>(concat, v0::Constant::create(ov::element::f32, ov::Shape{}, {output_scale}));
+            std::make_shared<v1::Multiply>(concat,
+                                           v0::Constant::create(ov::element::f32, output_scale_shape, {output_scale}));
     }
     return std::make_shared<v1::Reshape>(
         concat,
@@ -2947,6 +2949,43 @@ TEST_F(RoPEFusionInterleavedGatherSingleTest, ScaledOutput) {
             ov::OutputVector{make_gather_interleaved_rope_ref(x, make_gather_interleaved_rope_tables(0.5f))},
             ov::ParameterVector{x});
     }
+}
+
+// A single-element output scale of rank 5 is folded the same way and keeps the tables 4D
+TEST_F(RoPEFusionInterleavedGatherSingleTest, ScaledOutputRank5) {
+    const ov::PartialShape shape{1, interleaved_heads, interleaved_seq, interleaved_head_size};
+    {
+        auto x = std::make_shared<v0::Parameter>(ov::element::f32, shape);
+        auto rope = make_gather_interleaved_rope(x,
+                                                 InterleavedEvenHalf::SubtractX0First,
+                                                 1,
+                                                 make_gather_interleaved_rope_inputs(),
+                                                 0.5f,
+                                                 ov::Shape{1, 1, 1, 1, 1});
+        model = std::make_shared<ov::Model>(ov::OutputVector{rope}, ov::ParameterVector{x});
+    }
+    {
+        auto x = std::make_shared<v0::Parameter>(ov::element::f32, shape);
+        model_ref = std::make_shared<ov::Model>(
+            ov::OutputVector{make_gather_interleaved_rope_ref(x, make_gather_interleaved_rope_tables(0.5f))},
+            ov::ParameterVector{x});
+    }
+}
+
+// cos tables per position and sin tables broadcast along the sequence: RoPE indexes both with the cos offsets
+TEST_F(RoPEFusionInterleavedGatherSingleTest, MixedTableBroadcastNotFused) {
+    auto x =
+        std::make_shared<v0::Parameter>(ov::element::f32,
+                                        ov::PartialShape{1, interleaved_heads, interleaved_seq, interleaved_head_size});
+    auto tables = make_gather_interleaved_rope_inputs();
+    for (const size_t i : {size_t{1}, size_t{2}}) {
+        tables[i] = v0::Constant::create(ov::element::f32,
+                                         ov::Shape{1, 1, 1, interleaved_head_size / 2},
+                                         std::vector<float>(interleaved_head_size / 2, 0.5f));
+    }
+    model = std::make_shared<ov::Model>(
+        ov::OutputVector{make_gather_interleaved_rope(x, InterleavedEvenHalf::SubtractX0First, 1, tables)},
+        ov::ParameterVector{x});
 }
 
 // Both products of the odd half read the same element of each pair: not a rotation

@@ -1604,7 +1604,10 @@ struct InterleavedCoefficient {
         Output<Node> result = table;
         for (const auto& factor : {scale, output_scale}) {
             if (factor.get_node()) {
-                result = rg.add(op_util::make_try_fold<v1::Multiply>(result, factor));
+                // a single-element factor of any rank, e.g. [1,1,1,1,1], must not change the table rank
+                auto scalar_shape = rg.add(v0::Constant::create(element::i64, Shape{0}, {}));
+                auto scalar = rg.add(op_util::make_try_fold<v1::Reshape>(factor, scalar_shape, false));
+                result = rg.add(op_util::make_try_fold<v1::Multiply>(result, scalar));
             }
         }
         if (negative) {
@@ -1724,11 +1727,11 @@ RoPEFusionInterleavedGather::RoPEFusionInterleavedGather() {
         // cos = interleave(A0, B1), sin = interleave(-A1, B0)
         a1.negative = !a1.negative;
 
-        // tables are broadcast to x, and the interleaved ones are concatenated
-        if (!broadcastable_to(a0.table.get_partial_shape(), x_val.get_partial_shape()) ||
-            !broadcastable_to(a1.table.get_partial_shape(), x_val.get_partial_shape()) ||
-            a0.table.get_partial_shape() != b1.table.get_partial_shape() ||
-            a1.table.get_partial_shape() != b0.table.get_partial_shape()) {
+        // tables are broadcast to x, and the interleaved ones are concatenated. RoPE kernels index cos and sin
+        // with the same offsets, so all four tables must have the same shape.
+        const auto& table_shape = a0.table.get_partial_shape();
+        if (!broadcastable_to(table_shape, x_val.get_partial_shape()) || a1.table.get_partial_shape() != table_shape ||
+            b0.table.get_partial_shape() != table_shape || b1.table.get_partial_shape() != table_shape) {
             return false;
         }
 
