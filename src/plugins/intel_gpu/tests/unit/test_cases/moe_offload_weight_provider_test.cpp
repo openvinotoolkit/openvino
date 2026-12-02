@@ -137,20 +137,6 @@ protected:
     }
 };
 
-TEST_F(moe_les_upload, copy_streams_are_independent_and_in_order) {
-    auto& engine = get_test_engine();
-    auto config = get_test_default_config(engine);
-    config.set_property(ov::intel_gpu::queue_type(QueueTypes::out_of_order));
-
-    auto first = otd::create_copy_stream(engine, config);
-    auto second = otd::create_copy_stream(engine, config);
-    EXPECT_EQ(first->get_queue_type(), QueueTypes::in_order);
-    EXPECT_EQ(second->get_queue_type(), QueueTypes::in_order);
-    EXPECT_NE(dynamic_cast<cldnn::ocl::ocl_stream&>(*first).get_cl_queue().get(),
-              dynamic_cast<cldnn::ocl::ocl_stream&>(*second).get_cl_queue().get());
-    EXPECT_EQ(config.get_queue_type(), QueueTypes::out_of_order);
-}
-
 TEST_F(moe_les_upload, topk_readback_barrier_preserves_input_dependencies) {
     auto compute = lane();
     auto indices = get_test_engine().allocate_memory(

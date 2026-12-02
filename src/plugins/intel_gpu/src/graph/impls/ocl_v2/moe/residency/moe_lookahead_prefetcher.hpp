@@ -14,6 +14,7 @@
 
 namespace cldnn {
 class engine;
+class stream;
 }
 
 namespace ov::intel_gpu::ocl::moe {
@@ -33,8 +34,9 @@ struct PrefetchTask {
 
 class ExpertPrefetcher {
 public:
-    ExpertPrefetcher(cldnn::engine& engine, const cldnn::ExecutionConfig& config);
+    ExpertPrefetcher(cldnn::engine& engine, const cldnn::ExecutionConfig& config, std::shared_ptr<cldnn::stream> compute_stream = {});
     ~ExpertPrefetcher();
+    bool wait_for_uploads_on_shared_queue(const std::vector<cldnn::event::ptr>& events) const;
     ExpertPrefetcher(const ExpertPrefetcher&) = delete;
     ExpertPrefetcher& operator=(const ExpertPrefetcher&) = delete;
 

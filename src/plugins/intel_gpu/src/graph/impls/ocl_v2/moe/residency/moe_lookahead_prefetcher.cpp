@@ -129,12 +129,16 @@ struct ExpertPrefetcher::State {
         std::vector<cldnn::event::ptr> events;
     };
 
-    State(cldnn::engine& engine, const cldnn::ExecutionConfig& config) : context(dynamic_cast<cldnn::ocl::ocl_engine&>(engine).get_cl_context()) {
+    State(cldnn::engine& engine, const cldnn::ExecutionConfig& config, cldnn::stream::ptr compute_stream)
+        : context(dynamic_cast<cldnn::ocl::ocl_engine&>(engine).get_cl_context()) {
+        const auto* use_new_stream = std::getenv("MOE_LES_USE_NEW_STREAM");
         workers.resize(worker_count());
+        shares_compute_queue = compute_stream &&
+                               !(use_new_stream && std::string_view(use_new_stream) == "1");
         const auto* pipeline = std::getenv("MOE_LES_PIPELINE_UPLOADS");
-        pipeline_uploads = pipeline != nullptr && std::string_view(pipeline) == "1";
+        pipeline_uploads = shares_compute_queue && pipeline && std::string_view(pipeline) == "1";
         for (auto& worker : workers) {
-            worker.dma = moe_otd::create_copy_stream(engine, config);
+            worker.dma = shares_compute_queue ? compute_stream : moe_otd::create_copy_stream(engine, config);
             for (auto& chunk : worker.staging.chunks) {
                 chunk.memory = engine.allocate_memory(
                     cldnn::layout{cldnn::data_types::u8, cldnn::format::bfyx, {1, 1, 1, static_cast<int32_t>(moe_otd::LookaheadStagingPool::chunk_bytes)}},
@@ -156,11 +160,13 @@ struct ExpertPrefetcher::State {
 
     ~State() {
         stop_workers();
-        for (auto& worker : workers) {
-            try {
-                worker.dma->finish();
-            } catch (const std::exception& exception) {
-                GPU_DEBUG_INFO << "Lookahead DMA teardown failed: " << exception.what() << std::endl;
+        if (!shares_compute_queue) {
+            for (auto& worker : workers) {
+                try {
+                    worker.dma->finish();
+                } catch (const std::exception& exception) {
+                    GPU_DEBUG_INFO << "Lookahead DMA teardown failed: " << exception.what() << std::endl;
+                }
             }
         }
     }
@@ -561,6 +567,7 @@ struct ExpertPrefetcher::State {
     }
 
     std::shared_ptr<Wakeup> wakeup = std::make_shared<Wakeup>();
+    bool shares_compute_queue = false;
     bool pipeline_uploads = false;
     cl::Context context;
     std::unordered_map<OffloadExpertWeightProvider*, std::shared_ptr<Binding>> bindings;
@@ -582,9 +589,20 @@ struct ExpertPrefetcher::State {
     std::vector<Worker> workers;
 };
 
-ExpertPrefetcher::ExpertPrefetcher(cldnn::engine& engine, const cldnn::ExecutionConfig& config) : m_state(std::make_unique<State>(engine, config)) {}
+ExpertPrefetcher::ExpertPrefetcher(cldnn::engine& engine, const cldnn::ExecutionConfig& config, cldnn::stream::ptr compute_stream)
+    : m_state(std::make_unique<State>(engine, config, std::move(compute_stream))) {}
 
 ExpertPrefetcher::~ExpertPrefetcher() = default;
+
+bool ExpertPrefetcher::wait_for_uploads_on_shared_queue(const std::vector<cldnn::event::ptr>& events) const {
+    if (m_state->shares_compute_queue && !events.empty()) {
+        m_state->workers.front().dma->flush();
+        for (const auto& event : events) {
+            event->wait();
+        }
+    }
+    return m_state->shares_compute_queue;
+}
 
 void ExpertPrefetcher::bind(const std::shared_ptr<OffloadExpertWeightProvider>& provider) {
     OPENVINO_ASSERT(provider && provider->_resident, "Lookahead provider must be bound to partial buffers");
