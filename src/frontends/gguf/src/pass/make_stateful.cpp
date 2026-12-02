@@ -373,15 +373,35 @@ bool GGUFMakeStateful::run_on_model(const std::shared_ptr<ov::Model>& model) {
         if (ov::as_type_ptr<SetRows>(node)) {
             write.new_rows = node->input_value(0);
             write.cache = ov::as_type_ptr<v0::Parameter>(node->input_value(2).get_node_shared_ptr());
-        } else if (node->get_rt_info().count(kv_cache_write_key())) {
-            const auto scatter = ov::as_type_ptr<v3::ScatterUpdate>(node->get_input_node_shared_ptr(0));
-            const auto flat = scatter ? ov::as_type_ptr<v1::Reshape>(scatter->get_input_node_shared_ptr(0)) : nullptr;
-            write.cache = flat ? ov::as_type_ptr<v0::Parameter>(flat->get_input_node_shared_ptr(0)) : nullptr;
-            OPENVINO_ASSERT(ov::is_type<v1::Reshape>(node) && write.cache,
+        } else if (node->get_rt_info().count(kv_cache_write_key()) &&
+                   (ov::is_type<v3::ScatterUpdate>(node) || ov::is_type<v1::Reshape>(node))) {
+            // Two lowered forms: Reshape(ScatterUpdate(Reshape(cache))) for a flattened write, and
+            // ScatterUpdate(cache, Reshape(rows)) for a [1, ctx, n_heads_kv, head_size] cache written in
+            // place. Constant folding copies the marker onto the Constants it creates, hence the type check.
+            auto scatter = ov::as_type_ptr<v3::ScatterUpdate>(node);
+            if (scatter) {
+                write.cache = ov::as_type_ptr<v0::Parameter>(scatter->get_input_node_shared_ptr(0));
+            } else {
+                scatter = ov::as_type_ptr<v3::ScatterUpdate>(node->get_input_node_shared_ptr(0));
+                const auto flat =
+                    scatter ? ov::as_type_ptr<v1::Reshape>(scatter->get_input_node_shared_ptr(0)) : nullptr;
+                write.cache = flat ? ov::as_type_ptr<v0::Parameter>(flat->get_input_node_shared_ptr(0)) : nullptr;
+            }
+            OPENVINO_ASSERT(write.cache,
                             "[GGUF] GGUFMakeStateful: malformed lowered KV cache write '",
                             node->get_friendly_name(),
                             "'");
             write.new_rows = scatter->input_value(2);
+            // The in-place form regrouped the rows per token; take the rows SetRows wrote, as the
+            // split below re-splits them against the cache layout anyway.
+            if (node == scatter) {
+                const auto regroup = ov::as_type_ptr<v1::Reshape>(write.new_rows.get_node_shared_ptr());
+                OPENVINO_ASSERT(regroup,
+                                "[GGUF] GGUFMakeStateful: malformed lowered KV cache write '",
+                                node->get_friendly_name(),
+                                "'");
+                write.new_rows = regroup->input_value(0);
+            }
         }
         if (write.cache && !m_skip_caches.count(write.cache->get_friendly_name())) {
             cache_writes.push_back(std::move(write));
