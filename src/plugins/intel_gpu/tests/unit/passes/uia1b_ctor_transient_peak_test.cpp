@@ -172,7 +172,12 @@ ExecutionConfig cfg_for(engine& e, bool pool, int trace = 0) {
 }
 
 // Builds the scenario on a fresh engine, checks construction peak and outputs. Returns false (m.skip_reason set) if the scenario premise fails.
-bool run_scenario(const scenario& s, bool pool, measured& m, std::vector<alloc_trace_record>* trace_out = nullptr) {
+#ifdef GPU_DEBUG_CONFIG
+using trace_records_t = std::vector<alloc_trace_record>;
+#else
+using trace_records_t = std::vector<int>;  // placeholder: alloc trace exists only with debug caps
+#endif
+bool run_scenario(const scenario& s, bool pool, measured& m, trace_records_t* trace_out = nullptr) {
     auto eng = create_test_engine();
     m.cur0 = used_device_total(*eng);
     auto cfg = cfg_for(*eng, pool, trace_out ? 2 : 0);
@@ -200,9 +205,11 @@ bool run_scenario(const scenario& s, bool pool, measured& m, std::vector<alloc_t
             return false;
         }
     }
+#ifdef GPU_DEBUG_CONFIG
     if (trace_out) {
         *trace_out = net.get_alloc_trace_records();
     }
+#endif
     m.pool_bytes = net.get_memory_pool().get_total_mem_pool_size(allocation_type::usm_device);
 
     auto in_data = make_input(s.in_layout.count(), 1);
@@ -357,7 +364,7 @@ TEST(uia1b_ctor_transient_peak, V6_trace_has_no_static_cbo_crop_direct_records) 
     auto s = make_split(true);
     for (bool pool : {true, false}) {
         measured m;
-        std::vector<alloc_trace_record> recs;
+        trace_records_t recs;
         if (!run_scenario(s, pool, m, &recs)) {
             GTEST_SKIP() << m.skip_reason;
         }
