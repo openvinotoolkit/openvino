@@ -147,7 +147,7 @@ TEST(GGUFQwenMtpAccuracy, TargetAndDraftPrefillDecodeMatchGgmlCpu) {
                 const auto actual = request.get_tensor(output);
                 const bool logits = std::string(output) == "logits";
                 const ov::Shape shape = logits ? ov::Shape{1, 1, 32} : expected.shape;
-                EXPECT_EQ(actual.get_shape(), shape);
+                ASSERT_EQ(actual.get_shape(), shape);
                 const auto* reference = expected.data<float>() + (logits ? expected.num_vals - 32 : 0);
                 ov_gguf_test::expect_nmse_below(
                     ov_gguf_test::nmse(actual.data<const float>(), reference, actual.get_size()),

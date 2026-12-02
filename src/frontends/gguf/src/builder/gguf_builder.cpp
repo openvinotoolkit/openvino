@@ -62,7 +62,7 @@ ov::AnyMap extract_generation_config(const GgufMetadata& metadata) {
         config[name] = text.str();
     };
     if (const auto top_k = metadata.get_int("general.sampling.top_k"))
-        put("top_k", double(*top_k));
+        config["top_k"] = std::to_string(*top_k);
     for (const auto& [key, name] : {std::pair<const char*, const char*>{"top_p", "top_p"},
                                     {"min_p", "min_p"},
                                     {"temp", "temperature"},

@@ -121,7 +121,7 @@ TEST(GGUFArchitectureLibrary, RecommendedSamplingIsExposedAsGenerationConfig) {
     } cleanup{path};
     ov_gguf_test::GgufWriter writer;
     writer.kv_str("general.architecture", "example-projector");
-    writer.kv_i32("general.sampling.top_k", 20);
+    writer.kv_i32("general.sampling.top_k", 1000000);
     writer.kv_f32("general.sampling.top_p", 0.95f);
     writer.kv_f32("general.sampling.temp", 0.6f);
     writer.kv_f32("general.sampling.penalty_repeat", 1.1f);
@@ -134,7 +134,7 @@ TEST(GGUFArchitectureLibrary, RecommendedSamplingIsExposedAsGenerationConfig) {
     const auto model = frontend.convert(frontend.load(path.string()));
     const auto config = model->get_rt_info<ov::AnyMap>("generation_config");
     const std::map<std::string, std::string> expected{{"do_sample", "true"},
-                                                      {"top_k", "20"},
+                                                      {"top_k", "1000000"},
                                                       {"top_p", "0.95"},
                                                       {"temperature", "0.6"},
                                                       {"repetition_penalty", "1.1"}};
