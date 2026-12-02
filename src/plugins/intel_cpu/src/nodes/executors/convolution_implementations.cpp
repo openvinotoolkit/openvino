@@ -3,12 +3,10 @@
 //
 
 #include <optional>
-#include <utility>
 #include <vector>
 
 #include "memory_desc/cpu_memory_desc.h"
 #include "memory_format_filter.hpp"
-#include "nodes/common/blocked_desc_creator.h"
 #include "nodes/executors/convolution_config.hpp"
 #include "nodes/executors/debug_messages.hpp"
 #include "nodes/executors/dnnl/dnnl_convolution_primitive.hpp"
@@ -35,6 +33,9 @@
 #    include "nodes/executors/acl/acl_conv.hpp"
 #endif
 #if defined(OPENVINO_ARCH_ARM64)
+#    include <utility>
+
+#    include "nodes/common/blocked_desc_creator.h"
 #    include "nodes/executors/jit/oc1_dot_convolution.hpp"
 #    include "nodes/executors/jit/u8_oc16_dot_convolution.hpp"
 #endif

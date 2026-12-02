@@ -25,7 +25,6 @@
 #include "openvino/op/fake_quantize.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/max_pool.hpp"
-#include "openvino/op/prelu.hpp"
 #include "openvino/op/swish.hpp"
 #include "openvino/op/util/attr_types.hpp"
 #include "openvino/op/util/avg_pool_base.hpp"
@@ -37,6 +36,7 @@
 
 #if defined(OPENVINO_ARCH_ARM64)
 #    include "nodes/executors/jit/u8_oc16_dot_convolution.hpp"
+#    include "openvino/op/prelu.hpp"
 #endif
 
 using namespace ov::pass::pattern;
