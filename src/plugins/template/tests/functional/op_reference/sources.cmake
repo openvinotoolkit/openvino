@@ -183,6 +183,7 @@ set(OV_TEMPLATE_TESTS_OP_REFERENCE_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/roll.cpp
     ${CMAKE_CURRENT_LIST_DIR}/round.cpp
     ${CMAKE_CURRENT_LIST_DIR}/scaled_dot_product_attention.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/sparse_attention.cpp
     ${CMAKE_CURRENT_LIST_DIR}/scatter_elements_update.cpp
     ${CMAKE_CURRENT_LIST_DIR}/scatter_nd_update.cpp
     ${CMAKE_CURRENT_LIST_DIR}/scatter_update.cpp
