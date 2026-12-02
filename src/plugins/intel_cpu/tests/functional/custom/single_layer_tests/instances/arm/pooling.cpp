@@ -129,6 +129,68 @@ INSTANTIATE_TEST_SUITE_P(
                        ::testing::Values(ov::AnyMap{}, ov::AnyMap{ov::hint::inference_precision(ov::element::f32)})),
     AvgPoolingV14LayerCPUTest::getTestCaseName);
 
+// SAME with unit dilation and kernel >= stride cannot drop the last CEIL window.
+const std::vector<poolSpecificParams> paramsAvgV14CeilTorchSame = [] {
+    std::vector<poolSpecificParams> params;
+    for (const auto pad : {ov::op::PadType::SAME_UPPER, ov::op::PadType::SAME_LOWER}) {
+        for (std::size_t stride : {1, 2, 3}) {
+            for (bool excludePad : {false, true}) {
+                params.emplace_back(utils::PoolingTypes::AVG,
+                                    ov::Shape{3},
+                                    ov::Strides{stride},
+                                    ov::Shape{0},
+                                    ov::Shape{0},
+                                    ov::op::RoundingType::CEIL_TORCH,
+                                    pad,
+                                    excludePad);
+            }
+        }
+    }
+    return params;
+}();
+
+INSTANTIATE_TEST_SUITE_P(
+    smoke_AvgPoolV14CeilTorchSameAcl_CPU_3D,
+    AvgPoolingV14LayerCPUTest,
+    ::testing::Combine(::testing::ValuesIn(paramsAvgV14CeilTorchSame),
+                       ::testing::Values(InputShape{
+                           {1, 3, -1},
+                           {{1, 3, 1}, {1, 3, 2}, {1, 3, 3}, {1, 3, 4}, {1, 3, 7}, {1, 3, 8}, {1, 3, 1}}}),
+                       ::testing::Values(ov::element::f32),
+                       ::testing::Values(false),
+                       ::testing::Values(CPUSpecificParams{{}, {}, {}, "acl"}),
+                       ::testing::Values(emptyFusingSpec),
+                       ::testing::Values(ov::AnyMap{}, ov::AnyMap{ov::hint::inference_precision(ov::element::f32)})),
+    AvgPoolingV14LayerCPUTest::getTestCaseName);
+
+INSTANTIATE_TEST_SUITE_P(
+    smoke_AvgPoolV14CeilTorchSameFallback_CPU_3D,
+    AvgPoolingV14LayerCPUTest,
+    ::testing::Combine(
+        ::testing::Values(poolSpecificParams{utils::PoolingTypes::AVG,
+                                             {2},
+                                             {3},
+                                             {0},
+                                             {0},
+                                             ov::op::RoundingType::CEIL_TORCH,
+                                             ov::op::PadType::SAME_UPPER,
+                                             true},
+                          poolSpecificParams{utils::PoolingTypes::AVG,
+                                             {2},
+                                             {3},
+                                             {0},
+                                             {0},
+                                             ov::op::RoundingType::CEIL_TORCH,
+                                             ov::op::PadType::SAME_LOWER,
+                                             true}),
+        ::testing::Values(InputShape{{1, 3, -1}, {{1, 3, 2}, {1, 3, 3}, {1, 3, 4}, {1, 3, 7}, {1, 3, 8}, {1, 3, 3}}}),
+        ::testing::Values(ov::element::f32),
+        ::testing::Values(false),
+        ::testing::Values(CPUSpecificParams{{}, {}, {}, "ref_any"}),
+        ::testing::Values(emptyFusingSpec),
+        ::testing::Values(ov::AnyMap{}, ov::AnyMap{ov::hint::inference_precision(ov::element::f32)})),
+    AvgPoolingV14LayerCPUTest::getTestCaseName);
+
 // Use an explicit expected value because the shared reference counts ceil overhang in the divisor.
 TEST(smoke_AvgPoolingV14DynamicCPUTest, IncludePaddingDivisor) {
     auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, 1, -1, -1});

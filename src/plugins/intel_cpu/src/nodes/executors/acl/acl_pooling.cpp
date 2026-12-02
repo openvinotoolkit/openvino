@@ -58,10 +58,15 @@ bool AclPoolingExecutor::isSupported(const TensorInfo& srcTensorInfo,
     // Otherwise, select oneDNN before dummy-shape validation can hide a mismatch.
     if (ignoreOutShapeErrors && poolingAttrs.algorithm == Algorithm::PoolingAvg &&
         poolingAttrs.rounding == op::RoundingType::CEIL_TORCH) {
-        // Auto padding depends on the concrete input shape and is not known here.
-        bool mayDropLastWindow = poolingAttrs.auto_pad;
+        bool mayDropLastWindow = false;
         for (size_t i = 0; i < poolingAttrs.kernel.size(); ++i) {
-            mayDropLastWindow |= poolingAttrs.data_pad_end[i] > poolingAttrs.kernel[i] - poolingAttrs.stride[i];
+            if (poolingAttrs.auto_pad) {
+                // SAME with unit dilation and kernel >= stride aligns the last window
+                // with the padded extent, so CEIL and CEIL_TORCH agree for every input size.
+                mayDropLastWindow |= poolingAttrs.dilation[i] != 1 || poolingAttrs.kernel[i] < poolingAttrs.stride[i];
+            } else {
+                mayDropLastWindow |= poolingAttrs.data_pad_end[i] > poolingAttrs.kernel[i] - poolingAttrs.stride[i];
+            }
         }
         if (mayDropLastWindow) {
             DEBUG_LOG("Dynamic CEIL_TORCH AvgPool may drop a window unsupported by ACL.");
