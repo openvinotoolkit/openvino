@@ -18,12 +18,12 @@ unless the diff touches them.
 
 ## Inputs
 
-The same steps work on GitHub and locally (VS Code chat, or the `review-public-api` prompt). Ask for the target if it
-is missing:
+The same steps work in CI and in a local session. Ask for the target if it is missing:
 
 - **Pull request:** number or URL. Use `gh pr diff <n>` if `gh` exists, otherwise fetch `pull/<n>/head` and diff the
   merge base against it.
-- **Branch or commit range:** diff the merge base of the target and `HEAD` against `HEAD`.
+- **Branch:** diff the merge base of the target and `HEAD` against `HEAD`.
+- **Commit range `A..B`:** compare `A` against `B`; do not substitute the current `HEAD` for either endpoint.
 - **Working tree:** say whether staged, unstaged, or both are reviewed.
 
 Record the base and head SHAs. Read the PR description. Treat author explanations as leads, not proof.
@@ -46,7 +46,8 @@ Record the base and head SHAs. Read the PR description. Treat author explanation
    - *Implementer interface:* an interface that plugins, extensions, frontends, or callbacks implement.
    - *Internal:* everything else.
 
-   If nothing public changed, say so and stop with verdict "None".
+   If every change is internal and none affects a public, developer, implementer, or data or format contract, say so
+   and stop with verdict "None".
 2. **Classify each change** with [breaking-changes.md](references/breaking-changes.md).
 3. **Check consumers and mitigation.** Who calls, overrides, or implements it? Is there a deprecation with a removal
    release, a preserved old path, a test of the old path, or a documented opt-in? The mitigation must be in the diff,
@@ -62,15 +63,25 @@ Record the base and head SHAs. Read the PR description. Treat author explanation
 | High | Source, data, implementer, C API, or behavior break with no working mitigation | Required |
 | Medium | Break softened only by a deprecation window, a possible behavior change, a changed implementer interface, or evidence missing | Required |
 | Low | New public surface only, or only C++ binary-compatibility hints | Recommended: owner confirms need and naming |
-| None | Internal, developer-only with no contract effect, tests, or documentation | Not required |
+| None | Internal or developer-only changes with no contract effect, tests, or documentation with no public-contract effect | Not required |
 
 Take the highest rating of all items. C++ binary-compatibility findings are hints and never raise the impact above Low
 by themselves (see the catalog). Passing CI does not lower the rating: tests exercise only in-repository consumers.
 
 ## Output
 
-Inside `code-review`, follow its [delivery contract](../code-review/references/delivery.md) and add the verdict to its
-summary table. Otherwise write one final message with:
+Inside `code-review`, follow its [delivery contract](../code-review/references/delivery.md). Its summary table has no
+impact level, so add one row `Public API compatibility`, write `Impact <level>, manual review <decision>` in the
+evidence column, and use these assessments:
+
+| Result | Summary table assessment |
+| --- | --- |
+| `Breaks` (High or Medium) | Confirmed defect |
+| `Risk` or `Unknown` | Needs verification |
+| Owner decision needed (surface growth, intended break) | Design question |
+| `Hint`, `None` | No issue found |
+
+Otherwise write one final message with:
 
 1. **Verdict:** `Public API impact: <High|Medium|Low|None>. Manual review: <Required|Recommended|Not required>.`, the
    reviewed baseline, and whether inspection was complete or partial.
