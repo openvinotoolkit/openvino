@@ -12,6 +12,7 @@
 #include <random>
 #include <string>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 #include "cpu_parallel.hpp"
@@ -233,6 +234,25 @@ std::vector<ov::float16> reduceProd(const std::vector<ov::float16>& input,
     return output;
 }
 
+// The slicing of long ReduceProd reductions, on small tensors: slices of kShortProdSliceRows = 6144 rows (6144 rows of
+// 32 values, 196608 values, for a contiguous run) instead of 6 * 2^18.
+static_assert(ov::intel_cpu::reduce_f16_detail::kShortProdSliceRows == 6144);
+
+std::vector<ov::float16> reduceProdSliced(const std::vector<ov::float16>& input,
+                                          const ReduceF16Dims& dims,
+                                          size_t rowChunks) {
+    std::vector<ov::float16> output(dims.outer * dims.inner);
+    std::vector<float> partials(ov::intel_cpu::reduceF16PartialsSize(dims, Algorithm::ReduceProd, rowChunks));
+    ov::intel_cpu::CpuParallel parallel(ov::intel_cpu::TbbPartitioner::STATIC);
+    ov::intel_cpu::reduce_f16_detail::reduceProdWithShortSlices(input.data(),
+                                                                output.data(),
+                                                                dims,
+                                                                rowChunks,
+                                                                partials.data(),
+                                                                parallel);
+    return output;
+}
+
 // The product does not depend on the grouping of the values (the lanes of the contiguous kernel, the chunks of rows):
 // the partial products of a grouping may leave the f32 range although the product is exact in f16.
 class ReduceF16ProdGroupingTest : public testing::TestWithParam<size_t> {};
@@ -391,6 +411,157 @@ TEST(ReduceF16ProdRenormalizationTest, MatchesRenormalizationAfterEachMultiplica
             }
         }
     }
+}
+
+// Reductions longer than a slice (6144 rows here) are split into slices whose exponents are summed in int64. With
+// 1 and 4 chunks of rows, the run and the channels below cross several slices; 63 channels (32 + 16 + 8 + 4 + 3) cover
+// every column kernel. Half the values 2, then half 0.5, give 1 exactly.
+TEST_P(ReduceF16ProdGroupingTest, LongReductionsAcrossSlices) {
+    const size_t rowChunks = GetParam();
+    constexpr size_t half = size_t{1} << 20;
+    std::vector<ov::float16> run(2 * half, ov::float16(0.5F));
+    std::fill_n(run.begin(), half, ov::float16(2.0F));
+    EXPECT_EQ(static_cast<float>(reduceProdSliced(run, ReduceF16Dims{1, run.size(), 1}, rowChunks)[0]), 1.0F);
+    constexpr size_t rows = size_t{1} << 16;
+    constexpr size_t inner = 63;
+    std::vector<ov::float16> channels(rows * inner, ov::float16(0.5F));
+    std::fill_n(channels.begin(), rows / 2 * inner, ov::float16(2.0F));
+    const auto output = reduceProdSliced(channels, ReduceF16Dims{1, rows, inner}, rowChunks);
+    for (size_t i = 0; i < inner; ++i) {
+        EXPECT_EQ(static_cast<float>(output[i]), 1.0F) << "i=" << i;
+    }
+}
+
+// The accumulators carry over from slice to slice: across 4 slices, the products are bitwise the ones of a
+// renormalization after each multiplication, in order (one chunk of rows). The run holds the values in lane 0 (1 in
+// the other lanes, and in the 5 values after the last block of 32); each channel holds its own values.
+TEST(ReduceF16ProdRenormalizationTest, MatchesRenormalizationAfterEachMultiplicationAcrossSlices) {
+    constexpr size_t rows = (3 * 6144) + 7;
+    std::mt19937 gen(7);
+    std::uniform_real_distribution<float> aroundOne(-1.0F / 64, 1.0F / 64);
+    auto sequence = [&]() {
+        std::vector<float> values(rows);
+        for (auto& value : values) {
+            value = static_cast<float>(ov::float16(1.0F + aroundOne(gen)));
+        }
+        return values;
+    };
+    const auto lane = sequence();
+    std::vector<ov::float16> run((32 * rows) + 5, ov::float16(1.0F));
+    for (size_t r = 0; r < rows; ++r) {
+        run[32 * r] = ov::float16(lane[r]);
+    }
+    EXPECT_EQ(reduceProdSliced(run, ReduceF16Dims{1, run.size(), 1}, 1)[0].to_bits(),
+              ov::float16(sequentialScaledProduct(lane)).to_bits());
+    constexpr size_t inner = 63;
+    std::vector<ov::float16> channels(rows * inner);
+    std::vector<uint16_t> expected(inner);
+    for (size_t i = 0; i < inner; ++i) {
+        const auto values = sequence();
+        for (size_t r = 0; r < rows; ++r) {
+            channels[(r * inner) + i] = ov::float16(values[r]);
+        }
+        expected[i] = ov::float16(sequentialScaledProduct(values)).to_bits();
+    }
+    const auto output = reduceProdSliced(channels, ReduceF16Dims{1, rows, inner}, 1);
+    for (size_t i = 0; i < inner; ++i) {
+        EXPECT_EQ(output[i].to_bits(), expected[i]) << "i=" << i;
+    }
+}
+
+// The same at the slice boundaries: 6144 rows (one kernel call), 6145 (a last slice of 1 row), 2 * 6144 (two full
+// slices), with 2 outputs along the outer axis for the offset of the second one; runs of 196608 values (one kernel
+// call) and 196609 (a last slice of 1 value, 0.5: an exact factor, whatever the order).
+TEST(ReduceF16ProdRenormalizationTest, MatchesRenormalizationAfterEachMultiplicationAtSliceBoundaries) {
+    std::mt19937 gen(11);
+    std::uniform_real_distribution<float> aroundOne(-1.0F / 64, 1.0F / 64);
+    auto sequence = [&](size_t n) {
+        std::vector<float> values(n);
+        for (auto& value : values) {
+            value = static_cast<float>(ov::float16(1.0F + aroundOne(gen)));
+        }
+        return values;
+    };
+    constexpr size_t inner = 35;
+    for (const auto& [outer, rows] :
+         std::vector<std::pair<size_t, size_t>>{{1, 6144}, {1, 6145}, {1, 2 * 6144}, {2, 6145}}) {
+        std::vector<ov::float16> channels(outer * rows * inner);
+        std::vector<uint16_t> expected(outer * inner);
+        for (size_t o = 0; o < outer; ++o) {
+            for (size_t i = 0; i < inner; ++i) {
+                const auto values = sequence(rows);
+                for (size_t r = 0; r < rows; ++r) {
+                    channels[(((o * rows) + r) * inner) + i] = ov::float16(values[r]);
+                }
+                expected[(o * inner) + i] = ov::float16(sequentialScaledProduct(values)).to_bits();
+            }
+        }
+        const auto output = reduceProdSliced(channels, ReduceF16Dims{outer, rows, inner}, 1);
+        for (size_t j = 0; j < outer * inner; ++j) {
+            EXPECT_EQ(output[j].to_bits(), expected[j]) << "outer=" << outer << " rows=" << rows << " j=" << j;
+        }
+    }
+    for (const size_t length : {size_t{196608}, size_t{196609}}) {
+        auto lane = sequence(196608 / 32);
+        std::vector<ov::float16> run(length, ov::float16(1.0F));
+        for (size_t r = 0; r < lane.size(); ++r) {
+            run[32 * r] = ov::float16(lane[r]);
+        }
+        if (length > 196608) {
+            run.back() = ov::float16(0.5F);
+            lane.push_back(0.5F);
+        }
+        EXPECT_EQ(reduceProdSliced(run, ReduceF16Dims{1, length, 1}, 1)[0].to_bits(),
+                  ov::float16(sequentialScaledProduct(lane)).to_bits())
+            << "length=" << length;
+    }
+}
+
+using ov::intel_cpu::reduce_f16_detail::multiplyScaledProducts;
+using ov::intel_cpu::reduce_f16_detail::ScaledProduct;
+using ov::intel_cpu::reduce_f16_detail::scaledProductToFloat;
+
+// 2^x as a renormalized scaled product (mantissa 2^20).
+ScaledProduct powerOfTwo(int64_t x) {
+    return {1048576.0F, x - 20};
+}
+
+// The exponents of the scaled products are not saturated: a running product beyond 2^(2^31) (e.g. 153391694 factors
+// 2^14 in a column of a dense [306783388, 2] tensor) comes back to 1 with as many factors 2^-14, and so do partial
+// products of chunks of rows beyond the int32 range.
+TEST(ReduceF16ProdExponentTest, CancellationBeyondInt32) {
+    const int64_t big = int64_t{1} << 31;  // above INT32_MAX
+    ScaledProduct running = multiplyScaledProducts(powerOfTwo(big), powerOfTwo(big));
+    EXPECT_EQ(running.e, (2 * big) - 20);
+    running = multiplyScaledProducts(running, powerOfTwo(-big));
+    running = multiplyScaledProducts(running, powerOfTwo(-big));
+    EXPECT_EQ(scaledProductToFloat(running), 1.0F);
+    // two halves of 153391694 factors 2^14 (153391694 * 14 = 2147483716 > INT32_MAX), then of as many 2^-14
+    constexpr int64_t halfExponent = 153391694 / 2 * 14;
+    const ScaledProduct up = multiplyScaledProducts(powerOfTwo(halfExponent), powerOfTwo(halfExponent));
+    const ScaledProduct down = multiplyScaledProducts(powerOfTwo(-halfExponent), powerOfTwo(-halfExponent));
+    EXPECT_EQ(scaledProductToFloat(multiplyScaledProducts(up, down)), 1.0F);
+    // a partial product -1.5 * 2^(2^40) of a chunk of rows, merged with 2^(-2^40)
+    const ScaledProduct partial{-1.5F * 1048576.0F, (int64_t{1} << 40) - 20};
+    EXPECT_EQ(scaledProductToFloat(multiplyScaledProducts(partial, powerOfTwo(-(int64_t{1} << 40)))), -1.5F);
+}
+
+// Only the final conversion clamps the exponent: out of the int range, the result is still inf or 0 with its sign.
+TEST(ReduceF16ProdExponentTest, FinalConversionOutOfRange) {
+    const float inf = std::numeric_limits<float>::infinity();
+    for (const int64_t e :
+         {int64_t{1} << 31, int64_t{1} << 32, int64_t{1} << 40, std::numeric_limits<int64_t>::max()}) {
+        EXPECT_EQ(scaledProductToFloat({1048576.0F, e}), inf) << e;
+        EXPECT_EQ(scaledProductToFloat({-1048576.0F, e}), -inf) << e;
+        const float small = scaledProductToFloat({1048576.0F, -e});
+        EXPECT_EQ(small, 0.0F) << e;
+        EXPECT_FALSE(std::signbit(small)) << e;
+        const float negativeSmall = scaledProductToFloat({-1048576.0F, -e});
+        EXPECT_EQ(negativeSmall, 0.0F) << e;
+        EXPECT_TRUE(std::signbit(negativeSmall)) << e;
+    }
+    EXPECT_EQ(scaledProductToFloat({1.5F * 1048576.0F, 107}), std::ldexp(1.5F, 127));
+    EXPECT_EQ(scaledProductToFloat({1048576.0F, -169}), std::ldexp(1.0F, -149));
 }
 
 TEST(ReduceF16RowChunksTest, SplitsTheReducedAxisOnlyWithoutEnoughOutputs) {

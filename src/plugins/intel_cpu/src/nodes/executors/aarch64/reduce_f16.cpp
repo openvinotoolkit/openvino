@@ -7,7 +7,6 @@
 #include <arm_neon.h>
 
 #include <algorithm>
-#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -28,6 +27,7 @@
 #include "openvino/core/except.hpp"
 #include "openvino/core/type/element_type.hpp"
 #include "openvino/core/type/float16.hpp"
+#include "utils/cpp/bit_cast.hpp"
 #include "utils/debug_capabilities.h"
 
 // Only baseline ARMv8.0 Advanced SIMD intrinsics are used: the f16 <-> f32 conversions (FCVTL, FCVTL2, FCVTN) and f32
@@ -94,14 +94,23 @@ inline float32x4_t load4(const float16_t* p) {
     return vcvt_f32_f16(vld1_f16(p));
 }
 
-// ReduceProd accumulates scaled products m * 2^e: a mantissa m (f32) and an int32 exponent e. The renormalization
-// moves the exponent of m beyond kProdMantissaExponent into e (|m| in [2^20, 2^21)); it runs every kProdRenormInterval
-// multiplications (see below), so the partial products do not overflow or underflow, whatever way the values are
-// grouped (into lanes, accumulators or chunks of rows): as with an exact product, the grouping only changes the f32
-// roundings, never the range of the result. The scaling by a power of two is exact: each multiplication rounds once,
-// as a plain f32 product. Zero, inf and NaN mantissas are kept as they are and propagate with the IEEE semantics
-// (0 * inf gives NaN). The exponents add with saturation; the product is m * 2^e, rounded to f32 (inf above the f32
-// range, 0 below), then to f16.
+// ReduceProd accumulates scaled products m * 2^e: a mantissa m (f32) and an integer exponent e (int32 in the kernels,
+// int64 across slices and row chunks). The renormalization moves the exponent of m beyond kProdMantissaExponent into e
+// (|m| in [2^20, 2^21)); it runs every kProdRenormInterval multiplications (see below), so the partial products do not
+// overflow or underflow, whatever way the values are grouped (into lanes, accumulators or chunks of rows): as with an
+// exact product, the grouping only changes the f32 roundings, never the range of the result. The scaling by a power of
+// two is exact: each multiplication rounds once, as a plain f32 product. Zero, inf and NaN mantissas are kept as they
+// are and propagate with the IEEE semantics (0 * inf gives NaN). The exponents add exactly; the product is m * 2^e,
+// rounded to f32 (inf above the f32 range, 0 below), then to f16.
+//
+// The kernels keep int32 exponents. A renormalization after k factors moves e by at most 24k (see below), the identity
+// starts at -20 and a merge of two partial products adds at most 21, so a partial product of n values of one kernel
+// call (with the identities and merges of its 32 lanes) has |e| < 24n + 2^11. A kernel call reduces at most
+// kProdSliceRows rows (6 * 2^18; 32 times as many values, as rows of 32 values, for a contiguous run): |e| < 2^31, no
+// int32 overflow. Longer reductions are split into slices of kProdSliceRows rows; the accumulators carry over from
+// slice to slice, only their exponents are moved into int64 (WideScaledProd) between the slices, and the partial
+// products of the chunks of rows are merged in int64: the mantissas and the exponents are exactly the ones of one
+// unsplit call. Only the conversion of an int64 exponent clamps it (to the int range of ldexp).
 struct ScaledProd4 {
     float32x4_t m;
     int32x4_t e;
@@ -111,6 +120,8 @@ struct ScaledProd {
     float m;
     int32_t e;
 };
+
+using WideScaledProd = reduce_f16_detail::ScaledProduct;
 
 constexpr uint32_t kF32ExpMask = 0xFFU;
 constexpr int32_t kF32ExpBias = 127;
@@ -127,6 +138,15 @@ constexpr uint32_t kF32SignMantissaMask = 0x807FFFFFU;
 // [2^40, 2^42), normal too. The partial products are renormalized before they are combined and before the final ldexp.
 constexpr int32_t kProdMantissaExponent = 20;
 constexpr size_t kProdRenormInterval = 6;
+// rows reduced by one kernel call, a multiple of kProdRenormInterval: the slices end on a renormalization. Slicing
+// costs time (up to 1.3x on reductions of a few thousand rows with 16 threads on Graviton4), so the slices are as long
+// as the int32 bound allows: slicing only starts beyond 1.5 million rows.
+constexpr size_t kProdSliceRows = kProdRenormInterval * (size_t{1} << 18U);
+static_assert(kProdSliceRows % kProdRenormInterval == 0);
+// the exponent bound of one kernel call (|e| < 24n + 2^11, n = kBlock * kProdSliceRows values at most) fits in int32
+static_assert((24 * kBlock * kProdSliceRows) + (1U << 11U) <= static_cast<size_t>(std::numeric_limits<int32_t>::max()));
+// floats of the `partials` buffer per int64 exponent
+constexpr size_t kProdExponentFloats = sizeof(int64_t) / sizeof(float);
 constexpr int32_t kProdMantissaField = kF32ExpBias + kProdMantissaExponent;
 constexpr uint32_t kProdMantissaBits = static_cast<uint32_t>(kProdMantissaField) << kF32MantissaBits;
 constexpr float kProdIdentityMantissa = 1048576.0F;  // 2^20
@@ -141,23 +161,26 @@ inline ScaledProd4 renormalize(float32x4_t m, int32x4_t e) {
     const uint32x4_t scaled =
         vorrq_u32(vandq_u32(bits, vdupq_n_u32(kF32SignMantissaMask)), vdupq_n_u32(kProdMantissaBits));
     return {vreinterpretq_f32_u32(vbslq_u32(finiteNonzero, scaled, bits)),
-            vqaddq_s32(e, vandq_s32(shift, vreinterpretq_s32_u32(finiteNonzero)))};
+            vaddq_s32(e, vandq_s32(shift, vreinterpretq_s32_u32(finiteNonzero)))};
 }
 
-inline int32_t addExponents(int32_t a, int32_t b) {
-    const int64_t sum = static_cast<int64_t>(a) + b;
-    return static_cast<int32_t>(
-        std::clamp<int64_t>(sum, std::numeric_limits<int32_t>::min(), std::numeric_limits<int32_t>::max()));
-}
-
-inline ScaledProd renormalize(float m, int32_t e) {
-    const auto bits = std::bit_cast<uint32_t>(m);
+template <typename Prod>
+inline Prod renormalizeScalar(float m, decltype(Prod::e) e) {
+    const auto bits = bit_cast<uint32_t>(m);
     const uint32_t field = (bits >> kF32MantissaBits) & kF32ExpMask;
     if (field == 0 || field == kF32ExpMask) {
         return {m, e};
     }
-    return {std::bit_cast<float>((bits & kF32SignMantissaMask) | kProdMantissaBits),
-            addExponents(e, static_cast<int32_t>(field) - kProdMantissaField)};
+    return {bit_cast<float>((bits & kF32SignMantissaMask) | kProdMantissaBits),
+            e + (static_cast<int32_t>(field) - kProdMantissaField)};
+}
+
+inline ScaledProd renormalize(float m, int32_t e) {
+    return renormalizeScalar<ScaledProd>(m, e);
+}
+
+inline WideScaledProd renormalize(float m, int64_t e) {
+    return renormalizeScalar<WideScaledProd>(m, e);
 }
 
 inline ScaledProd4 renormalize(const ScaledProd4& a) {
@@ -181,12 +204,18 @@ inline ScaledProd4 scaledProdIdentity4() {
     return {vdupq_n_f32(kProdIdentityMantissa), vdupq_n_s32(-kProdMantissaExponent)};
 }
 
+// The sum of the exponents does not overflow (see kProdSliceRows): vqaddq_s32 is the exact sum, and keeps clang from
+// reassociating the exponent sums of the merges of reduceRunProd (with vaddq_s32, 4 more callee-saved registers).
 inline ScaledProd4 multiply(const ScaledProd4& a, const ScaledProd4& b) {
     return renormalize(vmulq_f32(a.m, b.m), vqaddq_s32(a.e, b.e));
 }
 
 inline ScaledProd multiply(const ScaledProd& a, const ScaledProd& b) {
-    return renormalize(a.m * b.m, addExponents(a.e, b.e));
+    return renormalize(a.m * b.m, a.e + b.e);
+}
+
+inline WideScaledProd multiply(const WideScaledProd& a, const WideScaledProd& b) {
+    return renormalize(a.m * b.m, a.e + b.e);
 }
 
 inline ScaledProd lane(const ScaledProd4& v, int i) {
@@ -206,12 +235,33 @@ inline float toFloat(const ScaledProd& s) {
     return std::ldexp(s.m, s.e);
 }
 
-// Reduces `len` contiguous values (inner == 1) into a scaled product.
-ScaledProd reduceRunProd(const float16_t* p, size_t len) {
-    ScaledProd4 acc[8];
-    for (auto& a : acc) {
-        a = scaledProdIdentity4();
+// The mantissa is renormalized (|m| < 2^21) or zero, inf or NaN, so clamping e to the int range keeps the result.
+inline float toFloat(const WideScaledProd& s) {
+    return std::ldexp(
+        s.m,
+        static_cast<int>(std::clamp<int64_t>(s.e, std::numeric_limits<int>::min(), std::numeric_limits<int>::max())));
+}
+
+// The accumulators start at 1, or with Resume at the scaled products (m[c], e[c]) left by the previous slice.
+template <bool Resume, size_t N>
+inline void initProd(ScaledProd4 (&acc)[N], [[maybe_unused]] const float* m, [[maybe_unused]] const int32_t* e) {
+    if constexpr (Resume) {
+        for (size_t k = 0; k < N; ++k) {
+            acc[k] = {vld1q_f32(m + (4 * k)), vld1q_s32(e + (4 * k))};
+        }
+    } else {
+        for (auto& a : acc) {
+            a = scaledProdIdentity4();
+        }
     }
+}
+
+// Reduces `len` contiguous values (inner == 1) into a scaled product. With Resume, the 8 accumulators start at the 32
+// lanes (m[c], e[c]) of the previous slices (reduced as rows of 32 values by reduceColumnsProd<8>).
+template <bool Resume>
+ScaledProd reduceRunProd(const float16_t* p, size_t len, const float* m, const int32_t* e) {
+    ScaledProd4 acc[8];
+    initProd<Resume>(acc, m, e);
     auto multiplyBlock = [&](size_t r) {
         for (size_t k = 0; k < 4; ++k) {
             const float16x8_t v = vld1q_f16(p + r + (8 * k));
@@ -253,12 +303,10 @@ ScaledProd reduceRunProd(const float16_t* p, size_t len) {
 }
 
 // Reduces 4 * N adjacent channels over `rows` rows of `stride` elements into the scaled products (m[c], e[c]).
-template <size_t N>
+template <size_t N, bool Resume>
 void reduceColumnsProd(const float16_t* p, size_t rows, size_t stride, float* m, int32_t* e) {
     ScaledProd4 acc[N];
-    for (auto& a : acc) {
-        a = scaledProdIdentity4();
-    }
+    initProd<Resume>(acc, m, e);
     auto multiplyRow = [&](const float16_t* row) {
         if constexpr (N % 2 == 0) {
             for (size_t k = 0; k < N / 2; ++k) {
@@ -295,9 +343,15 @@ void reduceColumnsProd(const float16_t* p, size_t rows, size_t stride, float* m,
 }
 
 // Reduces fewer than 4 adjacent channels into scaled products.
+template <bool Resume>
 void reduceColumnsScalarProd(const float16_t* p, size_t rows, size_t stride, size_t width, float* m, int32_t* e) {
     constexpr ScaledProd identity{kProdIdentityMantissa, -kProdMantissaExponent};
     ScaledProd acc[3] = {identity, identity, identity};
+    if constexpr (Resume) {
+        for (size_t c = 0; c < width; ++c) {
+            acc[c] = {m[c], e[c]};
+        }
+    }
     for (size_t r = 1; r <= rows; ++r, p += stride) {
         for (size_t c = 0; c < width; ++c) {
             acc[c] = multiplyRaw(acc[c], static_cast<float>(p[c]));
@@ -312,35 +366,77 @@ void reduceColumnsScalarProd(const float16_t* p, size_t rows, size_t stride, siz
     }
 }
 
-// Reduces the channels [0, width) (width <= kBlock) of `rows` rows of `inner` elements into the scaled products
-// (m[c], e[c]), c in [0, width).
+// Reduces the channels [0, width) (width <= kBlock) of `rows` rows (rows <= kProdSliceRows, or rows <= kBlock *
+// kProdSliceRows values when inner == 1) of `inner` elements into the scaled products (m[c], e[c]), c in [0, width).
+template <bool Resume>
 void reduceBlockProd(const float16_t* src, size_t rows, size_t inner, size_t width, float* m, int32_t* e) {
     if (inner == 1) {
-        const ScaledProd res = reduceRunProd(src, rows);
+        const ScaledProd res = reduceRunProd<Resume>(src, rows, m, e);
         m[0] = res.m;
         e[0] = res.e;
         return;
     }
     size_t c = 0;
     if (c + 32 <= width) {
-        reduceColumnsProd<8>(src + c, rows, inner, m + c, e + c);
+        reduceColumnsProd<8, Resume>(src + c, rows, inner, m + c, e + c);
         c += 32;
     }
     if (c + 16 <= width) {
-        reduceColumnsProd<4>(src + c, rows, inner, m + c, e + c);
+        reduceColumnsProd<4, Resume>(src + c, rows, inner, m + c, e + c);
         c += 16;
     }
     if (c + 8 <= width) {
-        reduceColumnsProd<2>(src + c, rows, inner, m + c, e + c);
+        reduceColumnsProd<2, Resume>(src + c, rows, inner, m + c, e + c);
         c += 8;
     }
     if (c + 4 <= width) {
-        reduceColumnsProd<1>(src + c, rows, inner, m + c, e + c);
+        reduceColumnsProd<1, Resume>(src + c, rows, inner, m + c, e + c);
         c += 4;
     }
     if (c < width) {
-        reduceColumnsScalarProd(src + c, rows, inner, width - c, m + c, e + c);
+        reduceColumnsScalarProd<Resume>(src + c, rows, inner, width - c, m + c, e + c);
     }
+}
+
+// Rows of `src` reduced by one kernel call (values when inner == 1).
+template <size_t SliceRows>
+constexpr size_t prodSliceRows(size_t inner) {
+    return inner == 1 ? kBlock * SliceRows : SliceRows;
+}
+
+// As reduceBlockProd, for rows > prodSliceRows<SliceRows>(inner), with int64 exponents: the rows are reduced in slices
+// of prodSliceRows<SliceRows>(inner) rows, the accumulators carry over from slice to slice (sliceM, sliceE) and the
+// int32 exponents of each slice are moved into e. A contiguous run is reduced as rows of kBlock values (one lane each)
+// except its last slice, which multiplies its lanes into one product.
+template <size_t SliceRows>
+void reduceBlockProdSliced(const float16_t* src, size_t rows, size_t inner, size_t width, float* m, int64_t* e) {
+    OPENVINO_DEBUG_ASSERT(rows > prodSliceRows<SliceRows>(inner),
+                          "reduceBlockProdSliced expects more than one slice of rows");
+    const bool run = inner == 1;
+    // in values for a contiguous run (SliceRows rows of kBlock values), in rows of `inner` elements otherwise
+    const size_t slice = prodSliceRows<SliceRows>(inner);
+    const size_t outputs = run ? 1 : width;
+    const size_t lanes = run ? kBlock : width;
+    const size_t stride = run ? kBlock : inner;
+    float sliceM[kBlock];
+    int32_t sliceE[kBlock];
+    std::fill_n(e, outputs, 0);
+    auto fold = [&](size_t n) {
+        for (size_t c = 0; c < n; ++c) {
+            e[run ? 0 : c] += sliceE[c];
+            sliceE[c] = 0;
+        }
+    };
+    reduceBlockProd<false>(src, SliceRows, stride, lanes, sliceM, sliceE);
+    fold(lanes);
+    size_t r = slice;
+    for (; rows - r > slice; r += slice) {
+        reduceBlockProd<true>(src + (r * inner), SliceRows, stride, lanes, sliceM, sliceE);
+        fold(lanes);
+    }
+    reduceBlockProd<true>(src + (r * inner), rows - r, inner, width, sliceM, sliceE);
+    fold(outputs);
+    std::copy_n(sliceM, outputs, m);
 }
 
 // Reduces `len` contiguous values (inner == 1).
@@ -459,8 +555,18 @@ void finalizeStore(float* acc, size_t width, Algorithm algorithm, size_t reduced
     }
 }
 
+// Stores the exponents e[0, n) as int64 values into the float buffer `dst`.
+template <typename E>
+void storeExponents(const E* e, size_t n, float* dst) {
+    for (size_t c = 0; c < n; ++c) {
+        const int64_t wide = e[c];
+        std::memcpy(dst + (c * kProdExponentFloats), &wide, sizeof(wide));
+    }
+}
+
 // ReduceProd: as reduceF16Impl, with scaled products. With rowChunks > 1, `partials` holds the mantissas of the partial
-// products of the chunks (rowChunks * outer * inner floats), followed by their exponents (as many int32 values).
+// products of the chunks (rowChunks * outer * inner floats), followed by their exponents (as many int64 values).
+template <size_t SliceRows = kProdSliceRows>
 void reduceF16Prod(const float16_t* src,
                    float16_t* dst,
                    const ReduceF16Dims& dims,
@@ -468,20 +574,36 @@ void reduceF16Prod(const float16_t* src,
                    size_t rowChunks,
                    float* partials,
                    const CpuParallel& parallel) {
+    static_assert(SliceRows > 0 && SliceRows <= kProdSliceRows && SliceRows % kProdRenormInterval == 0);
     const size_t outer = dims.outer;
     const size_t reduced = dims.reduced;
     const size_t inner = dims.inner;
     const size_t blocks = (inner + kBlock - 1) / kBlock;
 
-    if (rowChunks <= 1) {
+    if (rowChunks <= 1 && reduced <= prodSliceRows<SliceRows>(inner)) {
+        // kept separate from the sliced path below, so its code stays as before the slicing
         parallel.parallel_for2d(outer, blocks, [&](size_t o, size_t b) {
             const size_t c0 = b * kBlock;
             const size_t width = std::min(kBlock, inner - c0);
             float m[kBlock];
             int32_t e[kBlock];
-            reduceBlockProd(src + (o * reduced * inner) + c0, reduced, inner, width, m, e);
+            reduceBlockProd<false>(src + (o * reduced * inner) + c0, reduced, inner, width, m, e);
             for (size_t c = 0; c < width; ++c) {
-                m[c] = toFloat({m[c], e[c]});
+                m[c] = toFloat(ScaledProd{m[c], e[c]});
+            }
+            finalizeStore(m, width, algorithm, reduced, dst + (o * inner) + c0);
+        });
+        return;
+    }
+    if (rowChunks <= 1) {
+        parallel.parallel_for2d(outer, blocks, [&](size_t o, size_t b) {
+            const size_t c0 = b * kBlock;
+            const size_t width = std::min(kBlock, inner - c0);
+            float m[kBlock];
+            int64_t e[kBlock];
+            reduceBlockProdSliced<SliceRows>(src + (o * reduced * inner) + c0, reduced, inner, width, m, e);
+            for (size_t c = 0; c < width; ++c) {
+                m[c] = toFloat(WideScaledProd{m[c], e[c]});
             }
             finalizeStore(m, width, algorithm, reduced, dst + (o * inner) + c0);
         });
@@ -496,20 +618,28 @@ void reduceF16Prod(const float16_t* src,
         const size_t c0 = b * kBlock;
         const size_t width = std::min(kBlock, inner - c0);
         const size_t offset = (((t * outer) + o) * inner) + c0;
-        int32_t e[kBlock];
-        reduceBlockProd(src + (((o * reduced) + r0) * inner) + c0, r1 - r0, inner, width, partials + offset, e);
-        std::memcpy(exponents + offset, e, width * sizeof(int32_t));
+        const float16_t* chunk = src + (((o * reduced) + r0) * inner) + c0;
+        float* chunkExponents = exponents + (offset * kProdExponentFloats);
+        if (r1 - r0 <= prodSliceRows<SliceRows>(inner)) {
+            int32_t e[kBlock];
+            reduceBlockProd<false>(chunk, r1 - r0, inner, width, partials + offset, e);
+            storeExponents(e, width, chunkExponents);
+        } else {
+            int64_t e[kBlock];
+            reduceBlockProdSliced<SliceRows>(chunk, r1 - r0, inner, width, partials + offset, e);
+            storeExponents(e, width, chunkExponents);
+        }
     });
     parallel.parallel_for2d(outer, blocks, [&](size_t o, size_t b) {
         const size_t c0 = b * kBlock;
         const size_t width = std::min(kBlock, inner - c0);
-        ScaledProd acc[kBlock];
+        WideScaledProd acc[kBlock];
         for (size_t t = 0; t < rowChunks; ++t) {
             const size_t offset = (((t * outer) + o) * inner) + c0;
-            int32_t e[kBlock];
-            std::memcpy(e, exponents + offset, width * sizeof(int32_t));
+            int64_t e[kBlock];
+            std::memcpy(e, exponents + (offset * kProdExponentFloats), width * sizeof(int64_t));
             for (size_t c = 0; c < width; ++c) {
-                const ScaledProd partial{partials[offset + c], e[c]};
+                const WideScaledProd partial{partials[offset + c], e[c]};
                 acc[c] = t == 0 ? partial : multiply(acc[c], partial);
             }
         }
@@ -682,10 +812,37 @@ size_t reduceF16PartialsSize(const ReduceF16Dims& dims, Algorithm algorithm, siz
     if (rowChunks <= 1) {
         return 0;
     }
-    // ReduceProd keeps a mantissa and an exponent per partial product
-    const size_t perPartial = algorithm == Algorithm::ReduceProd ? 2 : 1;
+    // ReduceProd keeps an f32 mantissa and an int64 exponent per partial product
+    const size_t perPartial = algorithm == Algorithm::ReduceProd ? 1 + kProdExponentFloats : 1;
     return perPartial * rowChunks * dims.outer * dims.inner;
 }
+
+namespace reduce_f16_detail {
+
+ScaledProduct multiplyScaledProducts(const ScaledProduct& a, const ScaledProduct& b) {
+    return multiply(a, b);
+}
+
+float scaledProductToFloat(const ScaledProduct& s) {
+    return toFloat(s);
+}
+
+void reduceProdWithShortSlices(const ov::float16* src,
+                               ov::float16* dst,
+                               const ReduceF16Dims& dims,
+                               size_t rowChunks,
+                               float* partials,
+                               const CpuParallel& parallel) {
+    reduceF16Prod<kShortProdSliceRows>(reinterpret_cast<const float16_t*>(src),
+                                       reinterpret_cast<float16_t*>(dst),
+                                       dims,
+                                       Algorithm::ReduceProd,
+                                       rowChunks,
+                                       partials,
+                                       parallel);
+}
+
+}  // namespace reduce_f16_detail
 
 size_t reduceF16RowChunks(const ReduceF16Dims& dims, size_t threads) {
     const size_t blocks = (dims.inner + kBlock - 1) / kBlock;
