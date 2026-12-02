@@ -278,7 +278,6 @@ JitConstants ResampleKernelBase::GetJitConstants(const resample_params& params, 
         jit.AddConstant(MakeJitConstant("FEATURE_BLOCK_SIZE", feature_block_size));
         if (params.outputs[0].Feature().v % feature_block_size != 0) {
             jit.AddConstant(MakeJitConstant("LEFTOVERS", 1));
-            jit.AddConstant(MakeJitConstant("FEATURE_LEFTOVER", params.outputs[0].Feature().v % feature_block_size));
         }
     }
 

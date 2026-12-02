@@ -601,10 +601,11 @@ KERNEL (resample_gpu_ref)(OPTIONAL_SHAPE_INFO_ARG
 #ifndef LEFTOVERS
     const int fp_max = FEATURE_BLOCK_SIZE;
 #else
-    const int fp_max = min(FEATURE_BLOCK_SIZE, FEATURE_LEFTOVER);
+    // Only the last feature block is partial.
+    const int fp_max = min(FEATURE_BLOCK_SIZE, OUTPUT_FEATURE_NUM - feature);
 #endif
-    ACCUMULATOR_TYPE sum[fp_max] = {0};
-    ACCUMULATOR_TYPE wsum[fp_max] = {0};
+    ACCUMULATOR_TYPE sum[FEATURE_BLOCK_SIZE] = {0};
+    ACCUMULATOR_TYPE wsum[FEATURE_BLOCK_SIZE] = {0};
 
     for (int b = b_init; b < b_max; b++) {
         for (int f = f_init; f < f_max; f++) {

@@ -3922,6 +3922,7 @@ struct deconv_dynamic_params {
     bool expect_shape_agnostic;
     std::string expected_kernel;
     impl_types forced_impl = impl_types::any;
+    bool is_caching_test = false;
 };
 
 template <typename T>
@@ -3976,7 +3977,9 @@ void test_deconv_dynamic_vs_static(const deconv_dynamic_params& p, tests::random
     for (size_t i = 2; i < dyn_shape.size(); ++i) {
         dyn_shape[i] = ov::Dimension::dynamic();
     }
-    network net_dyn(engine, create_topology(dyn_shape), config);
+    // With is_caching_test the dynamic network is exported to a blob and imported from it, as with the model cache.
+    auto topology_dyn = create_topology(dyn_shape);
+    auto net_dyn = get_network(engine, topology_dyn, config, get_test_stream_ptr(), p.is_caching_test);
     const float tolerance = p.dt == data_types::f16 ? 2e-2f : 1e-4f;
     std::vector<ov::Shape> seen_shapes;
     for (const auto& shape : p.shapes) {
@@ -3988,9 +3991,9 @@ void test_deconv_dynamic_vs_static(const deconv_dynamic_params& p, tests::random
         auto out_static = net_static.execute().at("out").get_memory();
 
         auto run_dynamic = [&](bool expect_shape_agnostic) {
-            net_dyn.set_input_data("input", input);
-            auto outputs_dyn = net_dyn.execute();
-            auto impl = net_dyn.get_primitive("deconv")->get_impl();
+            net_dyn->set_input_data("input", input);
+            auto outputs_dyn = net_dyn->execute();
+            auto impl = net_dyn->get_primitive("deconv")->get_impl();
             ASSERT_NE(impl, nullptr);
             ASSERT_EQ(impl->is_dynamic(), expect_shape_agnostic) << "shape " << shape;
             if (expect_shape_agnostic) {
@@ -4010,7 +4013,7 @@ void test_deconv_dynamic_vs_static(const deconv_dynamic_params& p, tests::random
         seen_shapes.push_back(shape);
         ASSERT_NO_FATAL_FAILURE(run_dynamic(p.expect_shape_agnostic && new_shape));
         if (p.expect_shape_agnostic && new_shape) {
-            net_dyn.get_program()->get_compilation_context().wait_all();
+            net_dyn->get_program()->get_compilation_context().wait_all();
             ASSERT_NO_FATAL_FAILURE(run_dynamic(false));
         }
     }
@@ -4045,6 +4048,20 @@ TEST(deconvolution_gpu_dynamic, shape_agnostic_1d_fsv16_f32_stride2) {
     tests::random_generator rg(GET_SUITE_NAME);
     test_deconv_dynamic_vs_static({data_types::f32, format::b_fs_yx_fsv16, 1, 40, 24, {4}, {2}, {1}, {1}, {0},
                                    deconv_shapes_1d_c40, true, "gen9_common_conv_bwd_data"}, rg);
+}
+
+// The model cache stores neither kernel params nor the dispatch callback: the impl restores the callback on load and rebuilds the
+// params on its first run.
+TEST(deconvolution_gpu_dynamic, shape_agnostic_grouped_1d_bfyx_f32_cached) {
+    tests::random_generator rg(GET_SUITE_NAME);
+    test_deconv_dynamic_vs_static({data_types::f32, format::bfyx, 24, 24, 24, {3}, {2}, {1}, {1}, {1},
+                                   deconv_shapes_1d_c24, true, "deconvolution_gpu_ref", impl_types::any, true}, rg);
+}
+
+TEST(deconvolution_gpu_dynamic, shape_agnostic_1d_fsv16_f32_stride2_cached) {
+    tests::random_generator rg(GET_SUITE_NAME);
+    test_deconv_dynamic_vs_static({data_types::f32, format::b_fs_yx_fsv16, 1, 40, 24, {4}, {2}, {1}, {1}, {0},
+                                   deconv_shapes_1d_c40, true, "gen9_common_conv_bwd_data", impl_types::any, true}, rg);
 }
 
 TEST(deconvolution_gpu_dynamic, shape_agnostic_1d_fsv16_f32_stride6) {

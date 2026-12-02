@@ -3302,6 +3302,7 @@ struct resample_dynamic_params {
     std::vector<ov::Shape> shapes;
     bool expect_shape_agnostic;
     impl_types forced_impl = impl_types::any;
+    bool is_caching_test = false;
 };
 
 // One dynamic network runs every shape; each result must match a network compiled for that static shape. A new shape runs the
@@ -3325,7 +3326,9 @@ void test_resample_dynamic_vs_static(const resample_dynamic_params& p, tests::ra
     // impl_types::any only pins the format, so the shape-agnostic impl still goes through its validator; a forced impl type skips it.
     config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{{"interp", {p.fmt, "", p.forced_impl}}}));
 
-    network net_dyn(engine, create_topology(p.dyn_shape), config);
+    // With is_caching_test the dynamic network is exported to a blob and imported from it, as with the model cache.
+    auto topology_dyn = create_topology(p.dyn_shape);
+    auto net_dyn = get_network(engine, topology_dyn, config, get_test_stream_ptr(), p.is_caching_test);
     const float tolerance = p.dt == data_types::f16 ? 1e-2f : 1e-5f;
     std::vector<ov::Shape> seen_shapes;
     for (const auto& shape : p.shapes) {
@@ -3337,9 +3340,9 @@ void test_resample_dynamic_vs_static(const resample_dynamic_params& p, tests::ra
         auto out_static = net_static.execute().at("out").get_memory();
 
         auto run_dynamic = [&](bool expect_shape_agnostic) {
-            net_dyn.set_input_data("input", input);
-            auto outputs_dyn = net_dyn.execute();
-            auto impl = net_dyn.get_primitive("interp")->get_impl();
+            net_dyn->set_input_data("input", input);
+            auto outputs_dyn = net_dyn->execute();
+            auto impl = net_dyn->get_primitive("interp")->get_impl();
             ASSERT_NE(impl, nullptr);
             ASSERT_EQ(impl->is_dynamic(), expect_shape_agnostic) << "shape " << shape;
 
@@ -3356,7 +3359,7 @@ void test_resample_dynamic_vs_static(const resample_dynamic_params& p, tests::ra
         seen_shapes.push_back(shape);
         ASSERT_NO_FATAL_FAILURE(run_dynamic(p.expect_shape_agnostic && new_shape));
         if (p.expect_shape_agnostic && new_shape) {
-            net_dyn.get_program()->get_compilation_context().wait_all();
+            net_dyn->get_program()->get_compilation_context().wait_all();
             ASSERT_NO_FATAL_FAILURE(run_dynamic(false));
         }
     }
@@ -3412,6 +3415,81 @@ TEST(resample_gpu_dynamic, shape_agnostic_nearest_2d_fsv16_i8_large) {
     tests::random_generator rg(GET_SUITE_NAME);
     test_resample_dynamic_vs_static({InterpMode::NEAREST, CalcMode::SCALES, CoordMode::ASYMMETRIC, NearestMode::FLOOR, {}, {2.f, 2.f}, {2, 3},
                                      data_types::i8, format::b_fs_yx_fsv16, {1, 32, -1, -1}, {{1, 32, 64, 64}, {1, 32, 48, 80}}, true}, rg);
+}
+
+// LINEAR splits the features into blocks (4 wide for 37 features), and only the last block is partial. The static impl of a bfyx
+// network is the same reference kernel, so the expected values are computed instead: with ASYMMETRIC coordinates and scale 2,
+// out[c][x] = (c + 1) * 10 + x / 2 for in[c][x] = (c + 1) * 10 + x, clamped to the last input element.
+TEST(resample_gpu_dynamic, shape_agnostic_linear_feature_leftover_bfyx_f32) {
+    auto& engine = get_test_engine();
+    const size_t channels = 37;
+    auto create_topology = [&](const ov::PartialShape& in_shape) {
+        topology topology;
+        topology.add(input_layout("input", layout{in_shape, data_types::f32, format::bfyx}));
+        topology.add(reorder("cast", input_info("input"), format::bfyx, data_types::f32));
+        topology.add(resample("interp", input_info("cast"), {}, {2.f}, {2}, {}, {}, 0, -0.75f, InterpMode::LINEAR, CalcMode::SCALES,
+                              CoordMode::ASYMMETRIC, NearestMode::FLOOR));
+        topology.add(reorder("out", input_info("interp"), format::bfyx, data_types::f32));
+        return topology;
+    };
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{{"interp", {format::bfyx, "", impl_types::any}}}));
+
+    network net(engine, create_topology({1, static_cast<int64_t>(channels), -1}), config);
+    const std::vector<size_t> lengths = {5, 8, 5};
+    std::vector<size_t> seen_lengths;
+    for (const size_t in_x : lengths) {
+        std::vector<float> in_data(channels * in_x);
+        for (size_t c = 0; c < channels; ++c) {
+            for (size_t x = 0; x < in_x; ++x) {
+                in_data[c * in_x + x] = static_cast<float>((c + 1) * 10 + x);
+            }
+        }
+        auto input = engine.allocate_memory(layout{ov::PartialShape(ov::Shape{1, channels, in_x}), data_types::f32, format::bfyx});
+        set_values(input, in_data);
+
+        auto run = [&](bool expect_shape_agnostic) {
+            net.set_input_data("input", input);
+            auto outputs = net.execute();
+            auto impl = net.get_primitive("interp")->get_impl();
+            ASSERT_NE(impl, nullptr);
+            ASSERT_EQ(impl->is_dynamic(), expect_shape_agnostic) << "length " << in_x;
+            // The dynamic network may reuse a larger buffer, so take the shape from the output, not from its memory.
+            ASSERT_EQ(outputs.at("out").get_layout().get_shape(), (ov::Shape{1, channels, 2 * in_x}));
+            cldnn::mem_lock<float, mem_lock_type::read> out_ptr(outputs.at("out").get_memory(), get_test_stream());
+            for (size_t c = 0; c < channels; ++c) {
+                for (size_t x = 0; x < 2 * in_x; ++x) {
+                    const float expected = static_cast<float>((c + 1) * 10) + std::min(0.5f * static_cast<float>(x), static_cast<float>(in_x - 1));
+                    ASSERT_NEAR(out_ptr[c * 2 * in_x + x], expected, 1e-4f) << "length " << in_x << ", c = " << c << ", x = " << x;
+                }
+            }
+        };
+
+        const bool new_length = std::find(seen_lengths.begin(), seen_lengths.end(), in_x) == seen_lengths.end();
+        seen_lengths.push_back(in_x);
+        ASSERT_NO_FATAL_FAILURE(run(new_length));
+        if (new_length) {
+            net.get_program()->get_compilation_context().wait_all();
+            ASSERT_NO_FATAL_FAILURE(run(false));
+        }
+    }
+}
+
+// The model cache stores neither kernel params nor the dispatch callback: the impl restores the callback on load and rebuilds the
+// params on its first run.
+TEST(resample_gpu_dynamic, shape_agnostic_nearest_2d_fsv16_f32_cached) {
+    tests::random_generator rg(GET_SUITE_NAME);
+    test_resample_dynamic_vs_static({InterpMode::NEAREST, CalcMode::SCALES, CoordMode::ASYMMETRIC, NearestMode::FLOOR, {}, {2.f, 3.f}, {2, 3},
+                                     data_types::f32, format::b_fs_yx_fsv16, {1, 24, -1, -1}, shapes_2d, true, impl_types::any, true}, rg);
+}
+
+TEST(resample_gpu_dynamic, shape_agnostic_linear_pytorch_half_pixel_1d_bfyx_f32_cached) {
+    tests::random_generator rg(GET_SUITE_NAME);
+    test_resample_dynamic_vs_static({InterpMode::LINEAR, CalcMode::SCALES, CoordMode::PYTORCH_HALF_PIXEL, NearestMode::FLOOR, {}, {5.f}, {2},
+                                     data_types::f32, format::bfyx, {1, 16, -1}, shapes_1d, true, impl_types::any, true}, rg);
 }
 
 // Cases the shape-agnostic kernel cannot serve must keep the per-shape static impl (and stay correct).
