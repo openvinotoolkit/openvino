@@ -1411,7 +1411,7 @@ TEST(loop_gpu, zero_bytes_layout) {
     test_loop_gpu_zero_bytes_layout<float>(false);
 }
 
-#ifdef ENABLE_DEBUG_CAPS
+#ifdef GPU_DEBUG_CONFIG
 namespace {
 // Sets an environment variable for the lifetime of the guard and restores the previous state on destruction.
 class scoped_env_var {
@@ -1496,4 +1496,4 @@ TEST(loop_gpu, profiling_dump_with_dynamic_lstm_sequence) {
     }
     std::filesystem::remove_all(dump_dir);
 }
-#endif  // ENABLE_DEBUG_CAPS
+#endif  // GPU_DEBUG_CONFIG
