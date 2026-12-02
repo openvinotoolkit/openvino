@@ -108,11 +108,6 @@ DEFINE_string(nrmse_prefill_seq_len_size, "",
         "e.g. 'present.0.key:7;present.0.value:7;Result_logits:7'. Used together with "
         "--nrmse_prefill_seq_len_axis. If either flag is missing for a given layer, the full tensor "
         "is compared.");
-DEFINE_string(sorted_pair_keys, "",
-        "Optional. For 'sorted_nrmse' mode: semicolon-separated 'values_output:keys_output' pairs. Each values "
-        "output is treated as records whose keys are in the paired output (e.g. TopK values and indices). "
-        "Records are matched by key and sorted before NRMSE and cosine are computed. Outputs not listed are "
-        "compared with the plain NRMSE.");
 DEFINE_string(align_outputs, "",
         "Optional. Align the keypoints / matches / match-scores outputs of a LightGlue-style model before the "
         "'nrmse' or 'cosim' metric is applied. Three output names separated by ';' in this order: "
