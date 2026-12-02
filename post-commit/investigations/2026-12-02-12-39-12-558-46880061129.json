@@ -1,0 +1,51 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-02-12-39-12-558-46880061129",
+  "timestamp": "2026-12-02T12:39:12Z",
+  "run_id": "46880061129",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/46880061129",
+  "workflow_name": "Windows Conditional Compilation (VS 2022, Python 3.11)",
+  "commit_sha": "53f47bef2844832c03a789b90da04ed894d3fe53",
+  "pr_number": "39958",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/39958",
+  "author": "akashchi",
+  "category": "Infrastructure",
+  "title": "Windows CC build fails with linker out-of-memory errors under high parallelism",
+  "signature": "Windows Release build runs out of memory - compiler fatal error C1060 (out of heap space) and linker fatal error LNK1102 (out of memory) under high parallelism|Infrastructure",
+  "signature_hash": "80cfa127185fbf3e",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Build_And_Run_Collect_Mode",
+      "conclusion": "failure",
+      "symptom": "Ninja build stops after four test executables fail to link with 'LINK : fatal error LNK1102: out of memory' (ov_ir_frontend_tests, ov_subgraphs_dumper_tests, ov_op_conformance_tests, ov_transformations_tests); 'ninja: build stopped: subcommand failed.' Package, PDB and selective-build-stat uploads then find no files."
+    },
+    {
+      "name": "ci/gha_overall_status_windows_cc",
+      "conclusion": "failure",
+      "symptom": "'Check status of all jobs' exits 1 because Build_And_Run_Collect_Mode failed."
+    }
+  ],
+  "key_errors": [
+    "FAILED: C:/actions-runner/_work/openvino/openvino/openvino/bin/intel64/Release/ov_ir_frontend_tests.exe",
+    "LINK : fatal error LNK1102: out of memory",
+    "FAILED: C:/actions-runner/_work/openvino/openvino/openvino/bin/intel64/Release/ov_subgraphs_dumper_tests.exe",
+    "LINK : fatal error LNK1102: out of memory",
+    "FAILED: C:/actions-runner/_work/openvino/openvino/openvino/bin/intel64/Release/ov_op_conformance_tests.exe",
+    "LINK : fatal error LNK1102: out of memory",
+    "FAILED: C:/actions-runner/_work/openvino/openvino/openvino/bin/intel64/Release/ov_transformations_tests.exe",
+    "LINK : fatal error LNK1102: out of memory",
+    "ninja: build stopped: subcommand failed.",
+    "##[error]Process completed with exit code 1."
+  ],
+  "root_cause": "Repeat of tracked signature 80cfa127185fbf3e (count 31 before this run). Four test executables link in a roughly 25-second window (12:30:58-12:31:22 UTC) and each fails with LNK1102 out of memory. The CC COLLECT configure step caps concurrent link jobs with CMAKE_JOB_POOLS=link_jobs=20 and CMAKE_JOB_POOL_LINK=link_jobs. That cap is in the Windows CC workflow file that commit 53f47bef (PR #39958) adds, and it is still too high: up to 20 concurrent link.exe processes on the unity-build test binaries exhausts memory on the Windows CC runner. The workflow comment already says to lower the link-job count when this happens. The failure is build-resource configuration, not a code defect in the commit; the upload steps fail only because the package was never produced.",
+  "reproduction_steps": "N/A - not reliably reproducible outside the Windows CC runner. Locally, run a Release CC COLLECT configure with -DCMAKE_JOB_POOLS=link_jobs=20 -DCMAKE_JOB_POOL_LINK=link_jobs and -DENABLE_UNITY_BUILD=ON, then build with ninja at high parallelism on a memory-constrained Windows host.",
+  "recommended_actions": [
+    "Lower the link_jobs pool in .github/workflows/windows_conditional_compilation.yml (CMAKE_JOB_POOLS=link_jobs=20 in the CC COLLECT configure step) to a much smaller value, for example 4-6, and re-run.",
+    "Measure peak commit charge and memory on aks-win-32-cores-128gb-build during the link phase before choosing the value. Earlier records estimate 7-14 GB of RAM, but this run's runner label says 128 GB, so that estimate needs re-checking.",
+    "Consider moving the large test binaries (ov_ir_frontend_tests, ov_subgraphs_dumper_tests, ov_op_conformance_tests, ov_transformations_tests) out of the collect-mode job, or splitting them into a separate job, to reduce peak link memory.",
+    "Escalate to CI infrastructure owners: this signature has 32 recorded occurrences since 2026-11-03 and is still unresolved."
+  ],
+  "prevention_strategies": "Keep Windows link-job concurrency explicit and well below compile parallelism. Monitor peak commit charge during the link phase of the Windows CC job and alert on LNK1102 in that job.",
+  "historical_context": "Same signature 80cfa127185fbf3e: 31 prior recorded occurrences, first seen 2026-11-03T07:07:04Z, most recent prior 2026-12-02T11:37:21Z (run 46870108244, commit 82a68ada). The link_jobs=20 pool present in this run's configure step did not prevent the failure."
+}
