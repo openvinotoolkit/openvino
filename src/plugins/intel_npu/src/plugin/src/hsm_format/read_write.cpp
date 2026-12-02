@@ -13,6 +13,7 @@ namespace {
 
 constexpr std::string_view PARSE_FAILURE_MESSAGE = "Failed to parse the mandatory section ";
 constexpr std::string_view OPTIONAL_SECTION_PARSING_FAILED_MESSAGE = "The parsing of optional section %s has failed.";
+constexpr std::string_view ADD_SECTION_FAILURE_MESSAGE = "Failed to add the following section: ";
 
 const ov::runtime::hsm::SectionTag RUNTIME_REQUIREMENTS_TAG =
     ov::runtime::hsm::SectionTag::make(static_cast<uint32_t>(SectionTypeCode::RUNTIME_REQUIREMENTS), false);
@@ -31,7 +32,6 @@ SectionID tag_reserved_bytes_to_section_id(const std::array<uint8_t, 4>& reserve
  * store the section ID. The last two remain unused.
  */
 ov::runtime::hsm::SectionTagReserved build_section_tag(const std::shared_ptr<ISection>& section) {
-    OPENVINO_ASSERT(section->get_id().has_value());
     const SectionID id = section->get_id().value();
 
     const ov::runtime::hsm::SectionTag tag =
@@ -279,34 +279,43 @@ void write_to(std::ostream& stream, const BlobSectionsRegistry& blob_sections_re
     logger.debug("Writing into stream using the HSM format");
 
     auto deferred_writer = ov::runtime::hsm::DeferredWriter::open(stream);
-    OPENVINO_ASSERT(deferred_writer.has_value(), "A blob writer could not be created. The stream may be invalid");
+    OPENVINO_ASSERT(deferred_writer.has_value(), "Cannot export in HSM format: the output stream must be seekable.");
 
     const auto runtime_requirements_section = blob_sections_registry.build_runtime_requirements_section();
-    deferred_writer->add_section(static_cast<ov::runtime::hsm::DeviceId>(ov::runtime::hsm::Devices::npu),
-                                 build_section_tag(runtime_requirements_section),
-                                 runtime_requirements_section,
-                                 runtime_requirements_section->get_alignment());
+    OPENVINO_ASSERT(
+        deferred_writer->add_section(static_cast<ov::runtime::hsm::DeviceId>(ov::runtime::hsm::Devices::npu),
+                                     build_section_tag(runtime_requirements_section),
+                                     runtime_requirements_section,
+                                     runtime_requirements_section->get_alignment()),
+        "Failed to add the runtime requirements section");
 
     std::queue<std::shared_ptr<ISection>> write_queue = blob_sections_registry.get_write_queue();
     while (!write_queue.empty()) {
         const std::shared_ptr<ISection> section = write_queue.front();
+        OPENVINO_ASSERT(section->get_id().has_value());
         write_queue.pop();
 
         if (section->is_inline()) {
-            deferred_writer->add_section(static_cast<ov::runtime::hsm::DeviceId>(ov::runtime::hsm::Devices::npu),
-                                         build_section_tag(section),
-                                         section->encode(),
-                                         section->get_alignment());
+            if (!deferred_writer->add_section(static_cast<ov::runtime::hsm::DeviceId>(ov::runtime::hsm::Devices::npu),
+                                              build_section_tag(section),
+                                              section->encode(),
+                                              section->get_alignment())) {
+                OPENVINO_THROW(ADD_SECTION_FAILURE_MESSAGE,
+                               section_type_and_id_to_string(section->get_type(), section->get_id().value()));
+            }
         } else {
-            deferred_writer->add_section(static_cast<ov::runtime::hsm::DeviceId>(ov::runtime::hsm::Devices::npu),
-                                         build_section_tag(section),
-                                         section,
-                                         section->get_alignment());
+            if (!deferred_writer->add_section(static_cast<ov::runtime::hsm::DeviceId>(ov::runtime::hsm::Devices::npu),
+                                              build_section_tag(section),
+                                              section,
+                                              section->get_alignment())) {
+                OPENVINO_THROW(ADD_SECTION_FAILURE_MESSAGE,
+                               section_type_and_id_to_string(section->get_type(), section->get_id().value()));
+            }
         }
     }
 
     const auto error = deferred_writer->finalize();
-    OPENVINO_ASSERT(!error, "[NPU] HSM export failed: ", error.message());
+    OPENVINO_ASSERT(!error, "HSM export failed: ", error.message());
 }
 
 }  // namespace intel_npu::hsm

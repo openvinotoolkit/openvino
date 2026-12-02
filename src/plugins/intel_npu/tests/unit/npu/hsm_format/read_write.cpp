@@ -163,6 +163,20 @@ TEST_P(HSMReadWriteTest, MultipleRuntimeRequirements) {
 }
 
 /**
+ * @brief Attempting to add inline sections carrying more than 24 bytes of payload should lead to failure.
+ */
+TEST_P(HSMReadWriteTest, AddInlineSectionPayloadTooBig) {
+    const std::vector<uint8_t> payload(25, 0);
+    sections_registry.register_section(std::make_shared<MockSection>(std::vector<std::shared_ptr<CREToken>>{},
+                                                                     std::nullopt,
+                                                                     ov::runtime::hsm::SectionAlignment{},
+                                                                     ov::util::as_memory_view(payload)));
+    OV_EXPECT_THROW_HAS_SUBSTRING(hsm::write_to(stream, sections_registry),
+                                  ov::Exception,
+                                  "Failed to add the following section");
+}
+
+/**
  * @brief Finding the same section ID more than once within the same blob should lead to failure.
  */
 TEST_P(HSMReadWriteTest, SameIdTwice) {

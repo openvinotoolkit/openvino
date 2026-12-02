@@ -46,15 +46,17 @@ ov::CompatibilityCheck MockInstanceEvaluator::evaluate(std::string_view runtime_
 
 MockSection::MockSection(const std::vector<std::shared_ptr<CREToken>>& cre_tokens,
                          const std::optional<std::string>& individual_requirements,
-                         const ov::runtime::hsm::SectionAlignment& alignment)
+                         const ov::runtime::hsm::SectionAlignment& alignment,
+                         const ov::util::MemoryView& payload)
     : ISection(SectionTypeCode::IO_LAYOUTS,  // Cannot define a new section type, so we're reusing the layouts one
                alignment,
                true),
+      m_payload(payload),
       m_cre_tokens(cre_tokens),
       m_individual_requirements(individual_requirements) {}
 
 ov::util::MemoryView MockSection::encode() const {
-    return {};
+    return m_payload;
 }
 
 ov::runtime::hsm::SectionDecoder<std::shared_ptr<ISection>> MockSection::decode =

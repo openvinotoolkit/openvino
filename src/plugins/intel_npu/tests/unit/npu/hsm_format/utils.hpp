@@ -39,9 +39,10 @@ public:
 
 class MockSection : public ISection {
 public:
-    MockSection(const std::vector<std::shared_ptr<CREToken>>& cre_tokens,
-                const std::optional<std::string>& individual_requirements,
-                const ov::runtime::hsm::SectionAlignment& alignment = {});
+    MockSection(const std::vector<std::shared_ptr<CREToken>>& cre_tokens = {},
+                const std::optional<std::string>& individual_requirements = std::nullopt,
+                const ov::runtime::hsm::SectionAlignment& alignment = {},
+                const ov::util::MemoryView& payload = {});
 
     ov::util::MemoryView encode() const override;
 
@@ -53,6 +54,7 @@ public:
         const std::unordered_map<SectionID, std::shared_ptr<ISection>>& all_registered_sections) const override;
 
 private:
+    ov::util::MemoryView m_payload;
     std::vector<std::shared_ptr<CREToken>> m_cre_tokens;
     std::optional<std::string> m_individual_requirements;
 };
