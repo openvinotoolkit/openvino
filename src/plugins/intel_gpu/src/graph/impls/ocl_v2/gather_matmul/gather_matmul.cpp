@@ -273,7 +273,7 @@ public:
                 descs.emplace_back(gathermatmul_t1_dpas_xd_elems(params, max_sub), ov::element::u16);  // 11: XD
                 descs.emplace_back(2 * max_sub, ov::element::i32);                                     // 12: subtiles
                 descs.emplace_back(3 * max_sub, ov::element::i32);                                     // 13: tiles
-                descs.emplace_back(static_cast<size_t>(2), ov::element::i32);                          // 14: meta
+                descs.emplace_back(static_cast<size_t>(3), ov::element::i32);                          // 14: meta (subtiles, tiles, rows)
                 descs.emplace_back(n_all_experts, ov::element::i32);                                   // 15: counts
                 descs.emplace_back(n_all_experts, ov::element::i32);                                   // 16: offsets
                 descs.emplace_back(rows, ov::element::i32);                                            // 17: pos

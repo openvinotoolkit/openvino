@@ -18,7 +18,7 @@ enum GatherMatmulT1DpasBufferIdx {
     T1D_XD = 11,         // u16, max_subtiles * units * chunks * 128: activations in the DPAS A order
     T1D_SUBTILES = 12,   // i32, 2 * max_subtiles: first packed row, live rows
     T1D_TILES = 13,      // i32, 3 * max_subtiles: expert, first subtile, subtiles
-    T1D_META = 14,       // i32, 2: subtiles, tiles
+    T1D_META = 14,       // i32, 3: subtiles, tiles, populated rows
     T1D_COUNTS = 15,     // i32, E: rows per expert
     T1D_OFFSETS = 16,    // i32, E: first packed row per expert
     T1D_POS = 17,        // i32, rows: position of a (token, slot) within its expert
