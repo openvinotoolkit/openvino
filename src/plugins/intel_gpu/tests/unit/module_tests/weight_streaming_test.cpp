@@ -25,6 +25,8 @@
 #include "openvino/runtime/properties.hpp"
 #include "test_utils.h"
 
+#ifdef OV_GPU_WITH_OCL_RT
+
 namespace {
 
 constexpr size_t layers = 6;
@@ -80,6 +82,8 @@ bool streaming_available(ov::Core& core) {
 }
 
 }  // namespace
+
+#endif  // OV_GPU_WITH_OCL_RT
 
 TEST(weight_streaming_module_key, parses_decoder_layer_ids) {
     using cldnn::weight_streaming::module_key;

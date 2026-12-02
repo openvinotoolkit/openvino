@@ -432,6 +432,11 @@ void ExecutionConfig::finalize_impl(const IRemoteContext* context) {
     }
 #endif
 
+    // Weight streaming orders its copies with the in-order compute queue.
+    if (get_weights_streaming_budget() != 0 && dynamic_cast<const RemoteContextImpl*>(context)->get_external_queue() == nullptr) {
+        m_queue_type = QueueTypes::in_order;
+    }
+
     // Enable dynamic quantization by default for non-systolic platforms
     if (!is_set_by_user(ov::hint::dynamic_quantization_group_size) && get_dynamic_quantization_group_size() == 0) {
          if (info.supports_immad) {
