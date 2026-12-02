@@ -13,6 +13,8 @@
 #include <type_traits>
 #include <utility>
 
+#include "openvino/util/memory.hpp"
+
 namespace ov::test {
 namespace hsm = ov::runtime::hsm;
 namespace {
@@ -33,7 +35,7 @@ std::shared_ptr<ov::AlignedBuffer> buffer_of(const std::string& bytes) {
 
 hsm::ModelStructEncoder::Producer write(std::shared_ptr<const std::string> bytes) {
     return [bytes = std::move(bytes)] {
-        return ov::util::MemoryView{reinterpret_cast<const std::byte*>(bytes->data()), bytes->size()};
+        return ov::util::as_memory_view(*bytes);
     };
 }
 
@@ -59,7 +61,7 @@ TEST(HsmModelStructTest, round_trips_xml) {
     hsm::ManifestEntry entry{};
     entry.tag = hsm::model_tag;
     entry.size = encoded.size();
-    const hsm::Section section{entry, {reinterpret_cast<const std::byte*>(encoded.data()), encoded.size()}};
+    const hsm::Section section{entry, ov::util::as_memory_view(encoded)};
     const auto decoded = hsm::decode_model_struct(section);
     ASSERT_TRUE(decoded);
     EXPECT_EQ(text_of(**decoded), expected);
