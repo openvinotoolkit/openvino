@@ -43,11 +43,9 @@ LowerSetRowsStateless::LowerSetRowsStateless() {
             // which writes the new rows in place instead of copying the whole cache first. Indices are per token.
             const int64_t n_heads_kv = dst_shape[2].get_length();
             const int64_t head_size = dst_shape[3].get_length();
-            // translate_set_rows flattened the rows to [.., 1, tokens * n_heads_kv, head_size]; regroup them from the
-            // rows it started with, in one reshape.
-            if (const auto flatten = ov::as_type_ptr<ov::op::v1::Reshape>(data.get_node_shared_ptr())) {
-                data = flatten->input_value(0);
-            }
+            // translate_set_rows flattened the rows to [.., 1, tokens * n_heads_kv, head_size]; regroup them per
+            // token. Keep reading the flattened rows (the plugins fuse the two Reshapes), so GGUFMakeStateful
+            // recovers exactly what the SetRows wrote.
             auto tokens = std::make_shared<ov::op::v1::Reshape>(
                 data,
                 ov::op::v0::Constant::create(ov::element::i64, {4}, std::vector<int64_t>{1, -1, n_heads_kv, head_size}),
@@ -57,6 +55,9 @@ LowerSetRowsStateless::LowerSetRowsStateless() {
             std::shared_ptr<ov::Node> scattered = std::make_shared<ov::op::v3::ScatterUpdate>(dst, indices, tokens, axis);
             scattered->set_friendly_name(set_rows->get_friendly_name());
             ov::copy_runtime_info(set_rows, scattered);
+            // Mark it like the flattened write below, so GGUFMakeStateful still finds the cache write.
+            if (ov::as_type_ptr<ov::op::v0::Parameter>(dst.get_node_shared_ptr()))
+                scattered->get_rt_info()[kv_cache_write_key()] = true;
             ov::replace_node(set_rows, scattered);
             return true;
         }
