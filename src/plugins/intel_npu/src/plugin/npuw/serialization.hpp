@@ -117,6 +117,18 @@ class Bank;
 // --------------------------------------------------------------------------
 namespace s11n {
 
+class ImportDepthGuard {
+public:
+    explicit ImportDepthGuard(bool only_if_depth_is_zero = false);
+    ~ImportDepthGuard();
+
+    ImportDepthGuard(const ImportDepthGuard&) = delete;
+    ImportDepthGuard& operator=(const ImportDepthGuard&) = delete;
+
+private:
+    bool m_active = false;
+};
+
 class PairHash {
 public:
     template <typename T, typename U>
