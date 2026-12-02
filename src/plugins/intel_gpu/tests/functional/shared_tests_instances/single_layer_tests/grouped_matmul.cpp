@@ -115,6 +115,14 @@ TEST_P(GroupedMatMulCompressedLayerTest_GPU, Inference) {
 // bf16 activations run as bf16 on devices with bf16 support and are converted to f32 on the others.
 class GroupedMatMulCompressedBf16LayerTest_GPU : public GroupedMatMulCompressedLayerTest_GPU {
 protected:
+    void SetUp() override {
+        GroupedMatMulCompressedLayerTest_GPU::SetUp();
+        // Without bf16 support the plugin computes bf16 in f32; the reference would otherwise accumulate in bf16.
+        if (!bf16_supported()) {
+            convert_precisions = {{ov::element::bf16, ov::element::f32}};
+        }
+    }
+
     void check_runtime_precision() {
         if (!onednn_grouped_gemm_supported()) {
             return;
@@ -367,5 +375,21 @@ INSTANTIATE_TEST_SUITE_P(smoke_GroupedMatMul_Compressed_bf16_2d3d,
                                             ::testing::Values(ov::test::utils::DEVICE_GPU),
                                             ::testing::Values(expected_2d3d_primitive("GroupedMatMulCompressed", "FullyConnected")),
                                             ::testing::Values(ov::AnyMap{ov::hint::inference_precision(ov::element::bf16)})),
+                         GroupedMatMulCompressedBf16LayerTest_GPU::getTestCaseName);
+
+INSTANTIATE_TEST_SUITE_P(smoke_GroupedMatMul_Compressed_DynamicPrecision_bf16_2d3d,
+                         GroupedMatMulCompressedBf16LayerTest_GPU,
+                         ::testing::Combine(::testing::ValuesIn(shapes_2d_3d),
+                                            ::testing::Values(ov::element::bf16),
+                                            ::testing::ValuesIn(weights_precisions),
+                                            ::testing::ValuesIn(decompression_precisions),
+                                            ::testing::Values(ov::element::f16),
+                                            ::testing::Values(DecompressionType::full),
+                                            ::testing::ValuesIn(subtract_types),
+                                            ::testing::Values(true),
+                                            ::testing::Values(-1, 128),
+                                            ::testing::Values(ov::test::utils::DEVICE_GPU),
+                                            ::testing::Values(expected_2d3d_primitive("GroupedMatMulCompressed", "FullyConnected")),
+                                            ::testing::Values(dynamic_precision_config)),
                          GroupedMatMulCompressedBf16LayerTest_GPU::getTestCaseName);
 }  // namespace
