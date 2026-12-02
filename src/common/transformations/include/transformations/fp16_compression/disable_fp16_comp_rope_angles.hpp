@@ -95,10 +95,11 @@ class TRANSFORMATIONS_API DisableFP16CompForRopeAngles;
  * the angle MatMul of float positions, is read through a Convert that keeps the type and is not marked: the upward
  * propagation of the marks stops at a Convert that does not read a Constant, so that it does not go up to the residual
  * stream of the network. The producers that get none are the marked ones (by this pass or before it), those kept in
- * f32 from a float Range (see below), Constants (kept in f32 with their consumer by that propagation), Parameters,
- * ReadValues and Converts (the propagation does not go through them). A producer marked later, inside ConvertPrecision
- * (e.g. by MarkDivWithEps on a decomposed RMSNorm feeding float positions), then reads f32 -> f16 -> f32 through its
- * Convert, as the downward propagation stops at a Convert; no such model is known.
+ * f32 from a float Range (see below), Constants (kept in f32 with their consumer by that propagation), Converts, and
+ * the producers that propagation does not go up to (propagates_marks_up), e.g. Parameters, ReadValues or MatMuls.
+ * A producer marked later, inside ConvertPrecision (e.g. by MarkDivWithEps on a decomposed RMSNorm feeding float
+ * positions), then reads f32 -> f16 -> f32 through its Convert, as the downward propagation stops at a Convert; no such
+ * model is known.
  *
  * Applied only when:
  *  - the Sin/Cos is f32, and its input leads to angle operations with an f32 output as above;
@@ -106,12 +107,14 @@ class TRANSFORMATIONS_API DisableFP16CompForRopeAngles;
  *    (the node reached from the input of the Sin/Cos through shape operations) feeds both a Sin and a Cos: a Sin alone
  *    of float values is an activation (e.g. Snake: x + sin(a * x)^2 / a);
  *  - the transformation callback does not reject the Sin/Cos.
- * No boundary is inserted in front of a Result, a Convert, a ShapeOf (it reads only the shape) or a consumer already
- * kept in f32, nor after a node that MarkSugraphsToKeepInMixedPrecision keeps in f32 from a float Range (the Range,
- * the Convert, Reshape, Squeeze and Unsqueeze directly behind it, and the operations its marks are propagated down
- * through, e.g. torch.arange(dtype=float) * inv_freq -> Sin/Cos): that downward propagation keeps the rotation of q/k
- * in f32 as without this pass, and the chain itself is still marked (e.g. integer positions with frequencies computed
- * from a float Range).
+ * No boundary is inserted in front of a consumer already kept in f32 or that the downward propagation of the marks
+ * does not reach (propagates_marks_down), e.g. a Result, a Convert, a ShapeOf or a MatMul, nor after a node that
+ * MarkSugraphsToKeepInMixedPrecision keeps in f32 from a float Range, as computed with the rules of
+ * MarkFloatingPointRange (is_floating_point_range, propagates_range_path: the Range, the producers of its inputs and
+ * the range path) and of the downward propagation (propagates_marks_down), e.g. torch.arange(dtype=float) * inv_freq ->
+ * Sin/Cos, or a length feeding both a Range and the angles: that propagation keeps the rotation of q/k in f32 as
+ * without this pass, and the chain itself is still marked (e.g. integer positions with frequencies computed from a
+ * float Range).
  *
  * The bodies of If, Loop and TensorIterator that allow transformations are processed as separate models: a chain is
  * matched in the body that holds the Sin/Cos, up to the body Parameters. A body Parameter is converted to f16 with the

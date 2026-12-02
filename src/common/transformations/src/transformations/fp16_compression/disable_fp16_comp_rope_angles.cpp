@@ -20,22 +20,11 @@
 #include "openvino/op/einsum.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/multiply.hpp"
-#include "openvino/op/mvn.hpp"
-#include "openvino/op/normalize_l2.hpp"
 #include "openvino/op/parameter.hpp"
-#include "openvino/op/range.hpp"
-#include "openvino/op/reduce_mean.hpp"
-#include "openvino/op/reduce_sum.hpp"
 #include "openvino/op/reshape.hpp"
-#include "openvino/op/result.hpp"
 #include "openvino/op/select.hpp"
 #include "openvino/op/sin.hpp"
-#include "openvino/op/slice.hpp"
-#include "openvino/op/split.hpp"
-#include "openvino/op/squeeze.hpp"
-#include "openvino/op/strided_slice.hpp"
 #include "openvino/op/subtract.hpp"
-#include "openvino/op/tile.hpp"
 #include "openvino/op/transpose.hpp"
 #include "openvino/op/unsqueeze.hpp"
 #include "openvino/op/util/binary_elementwise_arithmetic.hpp"
@@ -43,19 +32,17 @@
 #include "openvino/op/util/gather_base.hpp"
 #include "openvino/op/util/multi_subgraph_base.hpp"
 #include "openvino/op/util/read_value_base.hpp"
-#include "openvino/op/util/shape_of_base.hpp"
 #include "openvino/op/util/squeeze_base.hpp"
 #include "openvino/op/util/unary_elementwise_arithmetic.hpp"
-#include "openvino/op/variadic_split.hpp"
+#include "transformations/fp16_compression/mark_floatpoint_range.hpp"
+#include "transformations/fp16_compression/mark_subgraphs_to_keep_in_mixed_precision.hpp"
 #include "transformations/rt_info/disable_precision_conversion.hpp"
 #include "transformations/rt_info/precision_boundary.hpp"
 #include "transformations/utils/utils.hpp"
 
 namespace v0 = ov::op::v0;
 namespace v1 = ov::op::v1;
-namespace v4 = ov::op::v4;
 namespace v7 = ov::op::v7;
-namespace v8 = ov::op::v8;
 
 namespace {
 
@@ -75,11 +62,6 @@ bool is_constant(const ov::Output<ov::Node>& output) {
     return ov::is_type<v0::Constant>(node) ||
            (ov::is_type<v0::Convert>(node) && ov::is_type<v0::Constant>(node->get_input_node_ptr(0)) &&
             node->get_input_element_type(0).is_real());
-}
-
-// the seed of MarkFloatingPointRange
-bool is_float_range(const ov::Node* node) {
-    return ov::is_type<v4::Range>(node) && node->get_output_element_type(0).is_real();
 }
 
 // moves or replicates its first input (the data) without computing on it
@@ -153,7 +135,7 @@ std::vector<std::shared_ptr<ov::Node>> collect_producers(const ov::Output<ov::No
         if (!visited.insert(node.get()).second) {
             continue;
         }
-        if (is_constant(current) || ov::is_precision_boundary(node) || is_float_range(node.get()) ||
+        if (is_constant(current) || ov::is_precision_boundary(node) || ov::pass::is_floating_point_range(node) ||
             ov::is_type_any_of<v0::Parameter, ov::op::util::ReadValueBase>(node)) {
             continue;
         }
@@ -239,72 +221,75 @@ ov::Node* table_root(const std::shared_ptr<ov::Node>& trig) {
     return node.get();
 }
 
-// The nodes that MarkSugraphsToKeepInMixedPrecision keeps in f32 from the float Ranges: MarkFloatingPointRange marks
-// each float Range and the Convert, Reshape, Squeeze and Unsqueeze directly behind it, then PropagateDownMark marks
-// every consumer in propagate_through_ops (Convert and Constant excepted: the downward propagation stops at a Convert)
-// that reads a marked node.
-std::unordered_set<ov::Node*> float_range_reach(const std::shared_ptr<ov::Model>& model) {
+// The nodes that MarkSugraphsToKeepInMixedPrecision keeps in f32 from the float Ranges, with its own rules:
+// MarkFloatingPointRange marks each float Range and the producers of its inputs, and continues the range path through
+// the operations it propagates it through; then the downward propagation marks every consumer of a floating-point
+// output of a marked node that it propagates the marks to (down), and the upward propagation every producer of a
+// floating-point input of a marked node that it propagates the marks to (marked, a superset of down).
+struct FloatRangeReach {
+    std::unordered_set<ov::Node*> down;
+    std::unordered_set<ov::Node*> marked;
+};
+
+FloatRangeReach float_range_reach(const std::shared_ptr<ov::Model>& model) {
     std::unordered_set<ov::Node*> reach, range_path;
-    std::vector<ov::Node*> to_visit;
+    std::vector<std::shared_ptr<ov::Node>> to_visit;
+    const auto add = [&](const std::shared_ptr<ov::Node>& node) {
+        if (reach.insert(node.get()).second) {
+            to_visit.push_back(node);
+        }
+    };
     for (const auto& node : model->get_ordered_ops()) {
-        if (is_float_range(node.get())) {
-            reach.insert(node.get());
+        if (ov::pass::is_floating_point_range(node)) {
             range_path.insert(node.get());
-            to_visit.push_back(node.get());
+            add(node);
+            for (const auto& input : node->input_values()) {
+                add(input.get_node_shared_ptr());
+            }
         }
     }
     while (!to_visit.empty()) {
         const auto node = to_visit.back();
         to_visit.pop_back();
         for (const auto& output : node->outputs()) {
-            if (!output.get_element_type().is_real()) {
-                continue;
-            }
             for (const auto& input : output.get_target_inputs()) {
-                const auto consumer = input.get_node();
-                const bool on_range_path =
-                    range_path.count(node) &&
-                    ov::is_type_any_of<v0::Convert, v1::Reshape, v0::Squeeze, v0::Unsqueeze>(consumer);
-                const bool propagated = ov::is_type_any_of<v0::Squeeze,
-                                                           v0::Unsqueeze,
-                                                           v1::Reshape,
-                                                           ov::op::util::BroadcastBase,
-                                                           ov::op::util::BinaryElementwiseArithmetic,
-                                                           ov::op::util::UnaryElementwiseArithmetic,
-                                                           ov::op::v6::MVN,
-                                                           v0::MVN,
-                                                           v0::NormalizeL2,
-                                                           v1::StridedSlice,
-                                                           v1::ReduceSum,
-                                                           v1::ReduceMean,
-                                                           v8::Slice,
-                                                           v1::VariadicSplit,
-                                                           v1::Split,
-                                                           v0::Concat,
-                                                           v0::Tile>(consumer);
-                if (on_range_path) {
-                    range_path.insert(consumer);
-                }
-                if ((on_range_path || propagated) && reach.insert(consumer).second) {
-                    to_visit.push_back(consumer);
+                const auto consumer = input.get_node()->shared_from_this();
+                if (range_path.count(node.get()) && ov::pass::propagates_range_path(consumer)) {
+                    range_path.insert(consumer.get());
+                    add(consumer);
+                } else if (output.get_element_type().is_real() && ov::pass::propagates_marks_down(consumer)) {
+                    add(consumer);
                 }
             }
         }
     }
-    return reach;
+    auto marked = reach;
+    std::vector<ov::Node*> up(reach.begin(), reach.end());
+    while (!up.empty()) {
+        const auto node = up.back();
+        up.pop_back();
+        for (const auto& input : node->inputs()) {
+            const auto producer = input.get_source_output().get_node_shared_ptr();
+            if (input.get_element_type().is_real() && ov::pass::propagates_marks_up(producer) &&
+                marked.insert(producer.get()).second) {
+                up.push_back(producer.get());
+            }
+        }
+    }
+    return {std::move(reach), std::move(marked)};
 }
 
 // Inserts a Convert keeping the type, marked as a precision boundary, between a node kept in f32 and each of its
-// consumers that is not: see the class description. One Convert per consumer: the marks propagated up from a precision
-// sensitive consumer through its Convert do not reach the other consumers. PR #38368 proposes a similar boundary (one
-// per Sin/Cos, untagged) for GPU DisableFP16CompForDirectMultiplySinCos: to be shared when the passes are merged.
+// consumers that is not and that the downward propagation of the marks in ConvertPrecision would reach: see the class
+// description. One Convert per consumer: the marks propagated up from a precision sensitive consumer through its
+// Convert do not reach the other consumers. PR #38368 proposes a similar boundary (one per Sin/Cos, untagged) for GPU
+// DisableFP16CompForDirectMultiplySinCos: to be shared when the passes are merged.
 bool insert_boundaries(const std::shared_ptr<ov::Node>& node, const std::unordered_set<ov::Node*>& kept) {
     bool inserted = false;
     for (const auto& output : node->outputs()) {
         for (auto input : output.get_target_inputs()) {
             const auto consumer = input.get_node()->shared_from_this();
-            if (kept.count(consumer.get()) ||
-                ov::is_type_any_of<v0::Result, v0::Convert, ov::op::util::ShapeOfBase>(consumer) ||
+            if (kept.count(consumer.get()) || !ov::pass::propagates_marks_down(consumer) ||
                 ov::is_conversion_disabled(consumer, ov::element::f32, ov::element::f16)) {
                 continue;
             }
@@ -322,20 +307,21 @@ bool insert_boundaries(const std::shared_ptr<ov::Node>& node, const std::unorder
 }
 
 // Inserts a Convert keeping the type, not marked, between a node kept in f32 and each of its floating-point producers
-// through which the upward propagation of the marks in ConvertPrecision would continue (e.g. a LayerNorm feeding the
-// angle MatMul of float positions): that propagation stops at a Convert that does not read a Constant. None is needed
-// for a producer that is kept, already marked, or kept in f32 from a float Range (reach), nor for a Constant (meant to
-// be kept in f32 with its consumer), a Parameter, a ReadValue or a Convert (the propagation does not go through them).
+// that the upward propagation of the marks in ConvertPrecision would go up to (e.g. a LayerNorm feeding the angle
+// MatMul of float positions): that propagation stops at a Convert that does not read a Constant. None is needed for a
+// producer that is kept, already marked, or kept in f32 from a float Range (marked), nor for a Constant (meant to be
+// kept in f32 with its consumer) or a Convert (the propagation stops there, or goes up to a Constant or a marked node).
 bool insert_stops(const std::shared_ptr<ov::Node>& node,
                   const std::unordered_set<ov::Node*>& kept,
-                  const std::unordered_set<ov::Node*>& reach) {
+                  const std::unordered_set<ov::Node*>& marked) {
     bool inserted = false;
     for (auto input : node->inputs()) {
         const auto producer = input.get_source_output();
         const auto producer_node = producer.get_node_shared_ptr();
         if (!producer.get_element_type().is_real() || kept.count(producer_node.get()) ||
-            reach.count(producer_node.get()) || ov::is_conversion_disabled(producer_node, ov::element::f16) ||
-            ov::is_type_any_of<v0::Constant, v0::Convert, v0::Parameter, ov::op::util::ReadValueBase>(producer_node)) {
+            marked.count(producer_node.get()) || ov::is_conversion_disabled(producer_node, ov::element::f16) ||
+            !ov::pass::propagates_marks_up(producer_node) ||
+            ov::is_type_any_of<v0::Constant, v0::Convert>(producer_node)) {
             continue;
         }
         const auto stop = std::make_shared<v0::Convert>(producer, producer.get_element_type());
@@ -407,12 +393,14 @@ bool ov::pass::DisableFP16CompForRopeAngles::run_on_model(const std::shared_ptr<
     // MarkSugraphsToKeepInMixedPrecision keeps in f32 from a float Range gets no boundary: its downward propagation
     // keeps the rotation of q/k in f32 as without this pass (e.g. torch.arange(dtype=float) * inv_freq), which a
     // boundary would stop.
+    // the nodes the downward propagation reaches get no boundary; a node marked only by the upward propagation still
+    // needs its boundaries, as the downward propagation ran before it and did not mark its other consumers
     const auto reach = float_range_reach(model);
     for (const auto& node : kept_nodes) {
-        if (!reach.count(node.get())) {
+        if (!reach.down.count(node.get())) {
             is_changed |= insert_boundaries(node, kept);
         }
-        is_changed |= insert_stops(node, kept, reach);
+        is_changed |= insert_stops(node, kept, reach.marked);
     }
     return is_changed;
 }
