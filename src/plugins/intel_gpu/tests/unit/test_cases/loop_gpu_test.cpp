@@ -22,6 +22,7 @@
 
 #include "program_wrapper.h"
 
+#include "common_test_utils/common_utils.hpp"
 #include "openvino/core/model.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/gather.hpp"
@@ -1412,23 +1413,47 @@ TEST(loop_gpu, zero_bytes_layout) {
 
 #ifdef ENABLE_DEBUG_CAPS
 namespace {
-// Sets an environment variable and removes it again at the end of the scope.
-struct scoped_env_var {
-    scoped_env_var(const std::string& name, const std::string& value) : m_name(name) {
+// Sets an environment variable for the lifetime of the guard and restores the previous state on destruction.
+class scoped_env_var {
+public:
+    scoped_env_var(std::string name, const std::string& value) : m_name(std::move(name)) {
+        if (const char* prev = std::getenv(m_name.c_str())) {
+            m_had_prev = true;
+            m_prev = prev;
+        }
+        set(value);
+    }
+
+    ~scoped_env_var() {
+        if (m_had_prev)
+            set(m_prev);
+        else
+            unset();
+    }
+
+    scoped_env_var(const scoped_env_var&) = delete;
+    scoped_env_var& operator=(const scoped_env_var&) = delete;
+
+private:
+    void set(const std::string& value) {
 #    ifdef _WIN32
         _putenv_s(m_name.c_str(), value.c_str());
 #    else
         ::setenv(m_name.c_str(), value.c_str(), 1);
 #    endif
     }
-    ~scoped_env_var() {
+
+    void unset() {
 #    ifdef _WIN32
         _putenv_s(m_name.c_str(), "");
 #    else
         ::unsetenv(m_name.c_str());
 #    endif
     }
+
     std::string m_name;
+    std::string m_prev;
+    bool m_had_prev = false;
 };
 }  // namespace
 
@@ -1448,7 +1473,7 @@ TEST(loop_gpu, profiling_dump_with_dynamic_lstm_sequence) {
     auto lstm = std::make_shared<ov::op::v5::LSTMSequence>(x, h0, h0, seq_len, w, r, b, hidden_size, ov::op::RecurrentSequenceDirection::FORWARD);
     auto model = std::make_shared<ov::Model>(ov::OutputVector{lstm->output(0)}, ov::ParameterVector{x});
 
-    const auto dump_dir = std::filesystem::temp_directory_path() / "ov_gpu_unit_tests_profiling_dump";
+    const auto dump_dir = std::filesystem::temp_directory_path() / (ov::test::utils::generateTestFilePrefix() + "_profiling_dump");
     // The dump option takes a directory, the average counters option a file name prefix
     const std::vector<std::pair<std::string, std::filesystem::path>> options = {{"OV_GPU_DUMP_PROFILING_DATA_PATH", dump_dir},
                                                                                 {"OV_GPU_AVERAGE_COUNTERS", dump_dir / "average_counters"}};

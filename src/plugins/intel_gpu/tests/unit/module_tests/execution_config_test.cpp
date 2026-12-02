@@ -357,23 +357,47 @@ TEST(execution_config, profiling_not_auto_enabled_without_onednn_verbose) {
 #endif  // ENABLE_ONEDNN_FOR_GPU
 
 #ifdef ENABLE_DEBUG_CAPS
-// Sets an environment variable and removes it again at the end of the scope.
-struct ScopedEnvVar {
-    ScopedEnvVar(const char* name, const char* value) : m_name(name) {
-#    ifdef _WIN32
-        _putenv_s(m_name, value);
-#    else
-        ::setenv(m_name, value, 1);
-#    endif
+// Sets an environment variable for the lifetime of the guard and restores the previous state on destruction.
+class ScopedEnvVar {
+public:
+    ScopedEnvVar(std::string name, const std::string& value) : m_name(std::move(name)) {
+        if (const char* prev = std::getenv(m_name.c_str())) {
+            m_had_prev = true;
+            m_prev = prev;
+        }
+        set(value);
     }
+
     ~ScopedEnvVar() {
+        if (m_had_prev)
+            set(m_prev);
+        else
+            unset();
+    }
+
+    ScopedEnvVar(const ScopedEnvVar&) = delete;
+    ScopedEnvVar& operator=(const ScopedEnvVar&) = delete;
+
+private:
+    void set(const std::string& value) {
 #    ifdef _WIN32
-        _putenv_s(m_name, "");
+        _putenv_s(m_name.c_str(), value.c_str());
 #    else
-        ::unsetenv(m_name);
+        ::setenv(m_name.c_str(), value.c_str(), 1);
 #    endif
     }
-    const char* m_name;
+
+    void unset() {
+#    ifdef _WIN32
+        _putenv_s(m_name.c_str(), "");
+#    else
+        ::unsetenv(m_name.c_str());
+#    endif
+    }
+
+    std::string m_name;
+    std::string m_prev;
+    bool m_had_prev = false;
 };
 
 // The profiling dump options turn on queue profiling. PluginConfig::finalize() applies environment variables after
