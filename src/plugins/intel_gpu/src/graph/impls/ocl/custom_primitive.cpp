@@ -348,20 +348,18 @@ static std::unique_ptr<primitive_impl> create(const custom_gpu_primitive_node& a
     OPENVINO_ASSERT(orig_output_layout.is_static(), "out layouts should be static for create primitive_impl!");
 
     std::vector<size_t> gws, lws;
-    ov::PartialShape work_size_input;
-    if (primitive->calcWgDimInputIdx >= 0) {
-        const auto input_index = static_cast<size_t>(primitive->calcWgDimInputIdx);
-        OPENVINO_ASSERT(input_index < impl_param.get_input_layout_size(), "[GPU] Invalid work-size input index");
-        work_size_input = impl_param.get_input_layout(input_index).get_partial_shape();
+    if (primitive->calcWgDimInputIdx < 0) {
+        custom_gpu_primitive::update_work_group_size(orig_output_layout.get_partial_shape(),
+                                                     -1,
+                                                     {},
+                                                     primitive->globalSizeRules,
+                                                     primitive->localSizeRules,
+                                                     gws,
+                                                     lws);
     }
-    custom_gpu_primitive::update_work_group_size(orig_output_layout.get_partial_shape(),
-                                                 primitive->calcWgDimInputIdx,
-                                                 work_size_input,
-                                                 primitive->globalSizeRules,
-                                                 primitive->localSizeRules,
-                                                 gws,
-                                                 lws);
 
+    // Input rules are resolved from the static logical shape in CreateCustomOp.
+    // A legacy BFYX layout can pad or move those axes before we get here.
     if (gws.empty()) {
         gws = primitive->gws;
     }

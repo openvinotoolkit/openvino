@@ -62,7 +62,25 @@ private:
     int64_t m_axis = 1;
 };
 
-class DynamicCustomCache : public ::testing::TestWithParam<CacheCase> {
+class StaticInputWorkSize : public ov::op::Op {
+public:
+    OPENVINO_OP("StaticInputWorkSize", "cache_test_extension");
+
+    StaticInputWorkSize() = default;
+    explicit StaticInputWorkSize(const ov::Output<ov::Node>& input) : Op({input}) {
+        constructor_validate_and_infer_types();
+    }
+
+    void validate_and_infer_types() override {
+        set_output_type(0, get_input_element_type(0), ov::Shape{1, 1, 1, 4});
+    }
+
+    std::shared_ptr<ov::Node> clone_with_new_inputs(const ov::OutputVector& inputs) const override {
+        return std::make_shared<StaticInputWorkSize>(inputs.at(0));
+    }
+};
+
+class CustomCacheFiles : public ::testing::Test {
 protected:
     void SetUp() override {
         auto path = ov::test::utils::generateTestFilePrefix() + "_dynamic_custom_cache";
@@ -78,6 +96,54 @@ protected:
         }
     }
 
+    std::filesystem::path directory;
+};
+
+TEST_F(CustomCacheFiles, smoke_StaticInputWorkSizesKeepLogicalAxis) {
+    {
+        std::ofstream kernel(directory / "custom.cl");
+        kernel << R"(
+__kernel void copy_input(__global const float* input, __global float* output) {
+    const size_t index = get_global_id(0);
+    output[index] = input[index];
+})";
+        ASSERT_TRUE(kernel.good());
+        std::ofstream xml(directory / "custom.xml");
+        xml << R"(
+<CustomLayer name="StaticInputWorkSize" type="SimpleGPU" version="1">
+    <Kernel entry="copy_input"><Source filename="custom.cl"/></Kernel>
+    <Buffers>
+        <Tensor arg-index="0" type="input" port-index="0" format="BFYX"/>
+        <Tensor arg-index="1" type="output" port-index="0" format="BFYX"/>
+    </Buffers>
+    <WorkSizes dim="input" global="X,1,1" local="X,1,1"/>
+</CustomLayer>)";
+        ASSERT_TRUE(xml.good());
+    }
+
+    const ov::Shape input_shape{1, 4};
+    const auto parameter = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, input_shape);
+    const auto custom = std::make_shared<StaticInputWorkSize>(parameter);
+    const auto model = std::make_shared<ov::Model>(ov::OutputVector{custom}, ov::ParameterVector{parameter});
+    ov::Core core;
+    auto compiled = core.compile_model(model,
+                                       ov::test::utils::DEVICE_GPU,
+                                       {{"CONFIG_FILE", (directory / "custom.xml").string()}});
+    auto request = compiled.create_infer_request();
+    ov::Tensor input(ov::element::f32, input_shape);
+    const std::vector<float> expected{1.f, 2.f, 3.f, 4.f};
+    std::copy(expected.begin(), expected.end(), input.data<float>());
+    request.set_input_tensor(input);
+    request.infer();
+
+    const auto output = request.get_output_tensor();
+    ASSERT_EQ(output.get_shape(), (ov::Shape{1, 1, 1, 4}));
+    const auto* data = output.data<const float>();
+    EXPECT_EQ(std::vector<float>(data, data + output.get_size()), expected);
+}
+
+class DynamicCustomCache : public CustomCacheFiles, public ::testing::WithParamInterface<CacheCase> {
+protected:
     void write_kernel_config(const char* layer, bool concat, bool half) {
         std::ofstream kernel(directory / "custom.cl");
         if (concat) {
@@ -112,8 +178,6 @@ __kernel void custom(__global const float* x, __global const float* y, __global 
 </CustomLayer>)";
         ASSERT_TRUE(xml.good());
     }
-
-    std::filesystem::path directory;
 };
 
 TEST_P(DynamicCustomCache, RestoresCachedAndExportedPrograms) {
