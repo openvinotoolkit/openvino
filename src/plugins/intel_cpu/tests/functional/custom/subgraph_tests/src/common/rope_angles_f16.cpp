@@ -142,8 +142,11 @@ protected:
             std::shared_ptr<ov::Node> freq =
                 utils::make_constant(ov::element::f32, ov::Shape{1, 1, HALF_DIM}, inv_freq);
             if (angle_op == RopeAngleOp::LongRope || angle_op == RopeAngleOp::LongRopeCompressed) {
-                const auto factor_constant = [&](const std::vector<float>& values) -> std::shared_ptr<ov::Node> {
-                    if (angle_op == RopeAngleOp::LongRopeCompressed) {
+                // a regular local: C++17 does not allow a lambda to capture a structured binding
+                const bool compressed = angle_op == RopeAngleOp::LongRopeCompressed;
+                const auto factor_constant =
+                    [compressed](const std::vector<float>& values) -> std::shared_ptr<ov::Node> {
+                    if (compressed) {
                         return std::make_shared<ov::op::v0::Convert>(
                             utils::make_constant(ov::element::f16, ov::Shape{HALF_DIM}, values),
                             ov::element::f32);
