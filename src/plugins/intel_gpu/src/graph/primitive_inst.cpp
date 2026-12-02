@@ -1715,7 +1715,12 @@ bool primitive_inst::use_async_compilation() {
         }
     }
 
-    return (compile_conv_impls || compile_fc_impls || compile_gemm_impls || compile_concat_impls ||
+    // Some shape-agnostic kernels are much slower than the static kernels of the same primitive (e.g. resample_ref and
+    // resample_opt for blocked layouts), so repeated shapes get a static impl compiled in the background.
+    const auto* selected_impl = node.get_selected_impl();
+    const bool compile_static_impls = selected_impl != nullptr && selected_impl->is_dynamic() && node.is_type<resample>();
+
+    return (compile_conv_impls || compile_fc_impls || compile_gemm_impls || compile_concat_impls || compile_static_impls ||
             (get_node().is_type<softmax>() && (get_node().get_selected_impl() != nullptr) &&
              get_node().get_selected_impl()->get_kernel_name().find("softmax_gpu_ref") != std::string::npos));
 }

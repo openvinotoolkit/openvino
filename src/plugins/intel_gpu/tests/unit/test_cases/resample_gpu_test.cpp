@@ -10,6 +10,8 @@
 #include <intel_gpu/primitives/reorder.hpp>
 #include <intel_gpu/primitives/data.hpp>
 #include <intel_gpu/primitives/eltwise.hpp>
+#include "resample_inst.h"
+#include "intel_gpu/runtime/compilation_context.hpp"
 
 using namespace cldnn;
 using namespace ::tests;
@@ -3283,4 +3285,149 @@ TEST(resample_gpu, opt_nearest_fused_eltwise_builds) {
         }
         ASSERT_TRUE(found) << "Output " << v << " at " << i << " is not 0.5 * any input value.";
     }
+}
+
+namespace {
+struct resample_dynamic_params {
+    resample::InterpolateOp::InterpolateMode mode;
+    resample::InterpolateOp::ShapeCalcMode calc_mode;
+    resample::InterpolateOp::CoordinateTransformMode ctm;
+    resample::InterpolateOp::NearestMode nm;
+    std::vector<int64_t> sizes;
+    std::vector<float> scales;
+    std::vector<int64_t> axes;
+    data_types dt;
+    format::type fmt;
+    ov::PartialShape dyn_shape;
+    std::vector<ov::Shape> shapes;
+    bool expect_shape_agnostic;
+};
+
+// One dynamic network runs every shape; each result must match a network compiled for that static shape. A new shape runs the
+// shape-agnostic impl and queues a static impl in the background, which the same shape runs once it is compiled.
+void test_resample_dynamic_vs_static(const resample_dynamic_params& p, tests::random_generator& rg) {
+    auto& engine = get_test_engine();
+
+    auto create_topology = [&](const ov::PartialShape& in_shape) {
+        topology topology;
+        topology.add(input_layout("input", layout{in_shape, data_types::f32, format::bfyx}));
+        topology.add(reorder("cast", input_info("input"), format::bfyx, p.dt));
+        topology.add(resample("interp", input_info("cast"), p.sizes, p.scales, p.axes, {}, {}, 0, -0.75f,
+                              p.mode, p.calc_mode, p.ctm, p.nm));
+        topology.add(reorder("out", input_info("interp"), format::bfyx, data_types::f32));
+        return topology;
+    };
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    // impl_types::any only pins the format, so the shape-agnostic impl still goes through its validator.
+    config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{{"interp", {p.fmt, "", impl_types::any}}}));
+
+    network net_dyn(engine, create_topology(p.dyn_shape), config);
+    const float tolerance = p.dt == data_types::f16 ? 1e-2f : 1e-5f;
+    std::vector<ov::Shape> seen_shapes;
+    for (const auto& shape : p.shapes) {
+        auto input = engine.allocate_memory(layout{ov::PartialShape(shape), data_types::f32, format::bfyx});
+        set_values(input, rg.generate_random_1d<float>(ov::shape_size(shape), -1, 1));
+
+        network net_static(engine, create_topology(ov::PartialShape(shape)), config);
+        net_static.set_input_data("input", input);
+        auto out_static = net_static.execute().at("out").get_memory();
+
+        auto run_dynamic = [&](bool expect_shape_agnostic) {
+            net_dyn.set_input_data("input", input);
+            auto outputs_dyn = net_dyn.execute();
+            auto impl = net_dyn.get_primitive("interp")->get_impl();
+            ASSERT_NE(impl, nullptr);
+            ASSERT_EQ(impl->is_dynamic(), expect_shape_agnostic) << "shape " << shape;
+
+            // The dynamic network may reuse a larger buffer, so take the shape from the output, not from its memory.
+            ASSERT_EQ(outputs_dyn.at("out").get_layout().get_partial_shape(), out_static->get_layout().get_partial_shape());
+            cldnn::mem_lock<float, mem_lock_type::read> dyn_ptr(outputs_dyn.at("out").get_memory(), get_test_stream());
+            cldnn::mem_lock<float, mem_lock_type::read> static_ptr(out_static, get_test_stream());
+            for (size_t i = 0; i < out_static->count(); ++i) {
+                ASSERT_NEAR(dyn_ptr[i], static_ptr[i], tolerance) << "shape " << shape << ", i = " << i;
+            }
+        };
+
+        const bool new_shape = std::find(seen_shapes.begin(), seen_shapes.end(), shape) == seen_shapes.end();
+        seen_shapes.push_back(shape);
+        ASSERT_NO_FATAL_FAILURE(run_dynamic(p.expect_shape_agnostic && new_shape));
+        if (p.expect_shape_agnostic && new_shape) {
+            net_dyn.get_program()->get_compilation_context().wait_all();
+            ASSERT_NO_FATAL_FAILURE(run_dynamic(false));
+        }
+    }
+}
+
+using InterpMode = resample::InterpolateOp::InterpolateMode;
+using CalcMode = resample::InterpolateOp::ShapeCalcMode;
+using CoordMode = resample::InterpolateOp::CoordinateTransformMode;
+using NearestMode = resample::InterpolateOp::NearestMode;
+
+const std::vector<ov::Shape> shapes_1d = {{1, 16, 7}, {1, 16, 12}, {1, 16, 5}, {1, 16, 7}};
+const std::vector<ov::Shape> shapes_2d = {{1, 24, 4, 6}, {1, 24, 7, 3}, {1, 24, 5, 5}};
+}  // namespace
+
+TEST(resample_gpu_dynamic, shape_agnostic_nearest_1d_bfyx_f32) {
+    tests::random_generator rg(GET_SUITE_NAME);
+    test_resample_dynamic_vs_static({InterpMode::NEAREST, CalcMode::SCALES, CoordMode::ASYMMETRIC, NearestMode::FLOOR, {}, {2.f}, {2},
+                                     data_types::f32, format::bfyx, {1, 16, -1}, shapes_1d, true}, rg);
+}
+
+TEST(resample_gpu_dynamic, shape_agnostic_nearest_1d_fsv16_f16) {
+    tests::random_generator rg(GET_SUITE_NAME);
+    test_resample_dynamic_vs_static({InterpMode::NEAREST, CalcMode::SCALES, CoordMode::ASYMMETRIC, NearestMode::FLOOR, {}, {2.f}, {2},
+                                     data_types::f16, format::b_fs_yx_fsv16, {1, 16, -1}, shapes_1d, true}, rg);
+}
+
+TEST(resample_gpu_dynamic, shape_agnostic_nearest_2d_fsv16_f32) {
+    tests::random_generator rg(GET_SUITE_NAME);
+    test_resample_dynamic_vs_static({InterpMode::NEAREST, CalcMode::SCALES, CoordMode::ASYMMETRIC, NearestMode::FLOOR, {}, {2.f, 3.f}, {2, 3},
+                                     data_types::f32, format::b_fs_yx_fsv16, {1, 24, -1, -1}, shapes_2d, true}, rg);
+}
+
+TEST(resample_gpu_dynamic, shape_agnostic_nearest_half_pixel_round_bfyx_f32) {
+    tests::random_generator rg(GET_SUITE_NAME);
+    test_resample_dynamic_vs_static({InterpMode::NEAREST, CalcMode::SCALES, CoordMode::HALF_PIXEL, NearestMode::ROUND_PREFER_FLOOR, {}, {2.f, 2.f},
+                                     {2, 3}, data_types::f32, format::bfyx, {1, 24, -1, -1}, shapes_2d, true}, rg);
+}
+
+TEST(resample_gpu_dynamic, shape_agnostic_linear_pytorch_half_pixel_1d_bfyx_f32) {
+    tests::random_generator rg(GET_SUITE_NAME);
+    test_resample_dynamic_vs_static({InterpMode::LINEAR, CalcMode::SCALES, CoordMode::PYTORCH_HALF_PIXEL, NearestMode::FLOOR, {}, {5.f}, {2},
+                                     data_types::f32, format::bfyx, {1, 16, -1}, shapes_1d, true}, rg);
+}
+
+TEST(resample_gpu_dynamic, shape_agnostic_linear_half_pixel_2d_fsv16_f16) {
+    tests::random_generator rg(GET_SUITE_NAME);
+    test_resample_dynamic_vs_static({InterpMode::LINEAR, CalcMode::SCALES, CoordMode::HALF_PIXEL, NearestMode::FLOOR, {}, {2.f, 2.f}, {2, 3},
+                                     data_types::f16, format::b_fs_yx_fsv16, {1, 24, -1, -1}, shapes_2d, true}, rg);
+}
+
+// Large blocked int8 outputs take the feature-packing path in the static kernel, which the shape-agnostic kernel must not use.
+TEST(resample_gpu_dynamic, shape_agnostic_nearest_2d_fsv16_i8_large) {
+    tests::random_generator rg(GET_SUITE_NAME);
+    test_resample_dynamic_vs_static({InterpMode::NEAREST, CalcMode::SCALES, CoordMode::ASYMMETRIC, NearestMode::FLOOR, {}, {2.f, 2.f}, {2, 3},
+                                     data_types::i8, format::b_fs_yx_fsv16, {1, 32, -1, -1}, {{1, 32, 64, 64}, {1, 32, 48, 80}}, true}, rg);
+}
+
+// Cases the shape-agnostic kernel cannot serve must keep the per-shape static impl (and stay correct).
+TEST(resample_gpu_dynamic, sizes_mode_uses_static_impl) {
+    tests::random_generator rg(GET_SUITE_NAME);
+    test_resample_dynamic_vs_static({InterpMode::NEAREST, CalcMode::SIZES, CoordMode::ASYMMETRIC, NearestMode::FLOOR, {20}, {}, {2},
+                                     data_types::f32, format::bfyx, {1, 16, -1}, shapes_1d, false}, rg);
+}
+
+TEST(resample_gpu_dynamic, linear_onnx_uses_static_impl) {
+    tests::random_generator rg(GET_SUITE_NAME);
+    test_resample_dynamic_vs_static({InterpMode::LINEAR_ONNX, CalcMode::SCALES, CoordMode::HALF_PIXEL, NearestMode::FLOOR, {}, {2.f, 2.f}, {2, 3},
+                                     data_types::f32, format::bfyx, {1, 24, -1, -1}, shapes_2d, false}, rg);
+}
+
+TEST(resample_gpu_dynamic, feature_axis_uses_static_impl) {
+    tests::random_generator rg(GET_SUITE_NAME);
+    test_resample_dynamic_vs_static({InterpMode::NEAREST, CalcMode::SCALES, CoordMode::ASYMMETRIC, NearestMode::FLOOR, {}, {2.f, 2.f}, {1, 2},
+                                     data_types::f32, format::bfyx, {1, 16, -1}, shapes_1d, false}, rg);
 }
