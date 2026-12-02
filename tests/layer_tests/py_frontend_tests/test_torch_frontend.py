@@ -3572,6 +3572,56 @@ class TestConvertModelDynamo:
             {"values_first": first.numpy(), "values_second": second.numpy()})
         np.testing.assert_allclose(result[0], model({"first": first, "second": second}).numpy())
 
+    @pytest.mark.parametrize("as_keyword", [False, True])
+    @pytest.mark.parametrize("name", ["values_a_b", "values_a_b_1", "values_a_b_1_1"])
+    def test_colliding_nested_input_names(self, as_keyword, name):
+        from openvino import compile_model, convert_model
+        from openvino.frontend.pytorch.fx_decoder import TorchFXPythonDecoder
+
+        class Model(torch.nn.Module):
+            def forward(self, values):
+                return values["a-b"].sum() + values["a_b"].sum() + values["a_b_1"].sum()
+
+        model = Model()
+        values = {key: torch.ones(size, 3) for key, size in zip(("a-b", "a_b", "a_b_1"), (3, 4, 5))}
+        example = {"values": values} if as_keyword else (values,)
+        preview = TorchFXPythonDecoder.from_model(model, example)
+        names = [preview.get_input_signature_name(i) for i in range(len(preview.inputs()))]
+        assert names == ["values_a_b", "values_a_b_1", "values_a_b_1_1"]
+        converted = convert_model(model, example_input=example, input={name: [-1, 3]}, dynamo=True)
+        assert [port.partial_shape for port in converted.inputs] == [
+            PartialShape([-1 if port_name == name else size, 3])
+            for port_name, size in zip(names, (3, 4, 5))
+        ]
+        values = dict(values)
+        key = ("a-b", "a_b", "a_b_1")[names.index(name)]
+        values[key] = torch.ones(7, 3)
+        actual = compile_model(converted, "CPU", default_cfg)(
+            {port_name: values[key].numpy() for port_name, key in zip(names, values)})[0]
+        np.testing.assert_array_equal(actual, model(values).numpy())
+
+    def test_nested_input_alias_rejects_changed_export_names(self, monkeypatch):
+        from openvino import convert_model
+        from openvino.frontend.pytorch.fx_decoder import TorchFXPythonDecoder
+        from openvino.tools.ovc.error import Error
+
+        class Model(torch.nn.Module):
+            def forward(self, values):
+                return values["x"].sin()
+
+        original_export = TorchFXPythonDecoder.from_model.__func__
+
+        def change_dynamic_input_name(cls, *args, **kwargs):
+            decoder = original_export(cls, *args, **kwargs)
+            if kwargs.get("dynamic_shapes") is not None:
+                decoder._input_names[0] = "changed"
+            return decoder
+
+        monkeypatch.setattr(TorchFXPythonDecoder, "from_model", classmethod(change_dynamic_input_name))
+        with pytest.raises(Error, match="Input names changed during torch.export"):
+            convert_model(Model(), example_input=({"x": torch.ones(3, 3)},),
+                          input={"values_x": [-1, 3]}, dynamo=True)
+
     def test_reordered_nested_list_input_names(self):
         from openvino import convert_model, compile_model
 

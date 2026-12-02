@@ -150,11 +150,15 @@ def _build_dynamic_shapes(inputs, input_specs=None, input_names=None, input_alia
     assigned = [None] * len(flat_leaves)
     remaining = set(range(len(input_specs)))
     for j, spec in enumerate(input_specs):
-        if spec is None or spec.name is None or not spec.name.isdecimal():
+        if spec is None or spec.name is None:
             continue
         leaf_idx = (input_aliases or {}).get(spec.name)
         if leaf_idx is None:
-            raise Error(f"Cannot match input '{spec.name}' to an exported PyTorch input.")
+            if spec.name.isdecimal():
+                raise Error(f"Cannot match input '{spec.name}' to an exported PyTorch input.")
+            continue
+        if assigned[leaf_idx] is not None:
+            raise Error(f"Input '{spec.name}' is specified more than once.")
         assigned[leaf_idx] = j
         remaining.remove(j)
     for candidate_names in (canonical_names, names):
@@ -236,7 +240,7 @@ def get_pytorch_decoder(model, example_inputs, args):
                 _validate_exported_input_shapes(decoder, _input_specs_for_validation(args["input"]))
         elif use_dynamo:
             import inspect
-            from torch.utils._pytree import tree_flatten
+            from torch.utils._pytree import tree_flatten, tree_flatten_with_path
             # Extract user-provided input shape specs to constrain dynamic dims.
             # Normalize raw user input (PartialShape, list, etc.) to list of _InputCutInfo
             # because _build_dynamic_shapes expects _InputCutInfo objects with .shape attribute.
@@ -277,12 +281,16 @@ def get_pytorch_decoder(model, example_inputs, args):
                 input_ids = export_decoder.inputs()
                 if len(leaf_indices) != len(input_ids):
                     raise Error("The exported PyTorch input IDs do not match its input metadata.")
-                return {str(tensor_id): index for tensor_id, index in zip(input_ids, leaf_indices)}
+                aliases = {export_decoder.get_input_signature_name(i): index
+                           for i, index in enumerate(leaf_indices)}
+                aliases.update({str(tensor_id): index for tensor_id, index in zip(input_ids, leaf_indices)})
+                return aliases
 
             preview = None
             input_aliases = None
-            if numeric_names:
-                # Numeric aliases are FX node IDs, including state and specialized placeholders.
+            has_nested_inputs = any(len(path) > 1 for path, _ in tree_flatten_with_path(shape_inputs)[0])
+            if numeric_names or (has_nested_inputs and input_names):
+                # Exported names and numeric IDs can differ from names inferred from the input pytree.
                 preview = TorchFXPythonDecoder.from_model(
                     model, example_inputs=inputs, module_extensions=module_extensions, shared_memory=shared_memory)
                 input_aliases = exported_aliases(preview)
@@ -304,6 +312,9 @@ def get_pytorch_decoder(model, example_inputs, args):
                     final_aliases = exported_aliases(decoder)
                     if any(final_aliases.get(name) != input_aliases[name] for name in numeric_names):
                         raise Error("Numeric input aliases changed during torch.export. Use input names instead.")
+                    if any(final_aliases.get(spec.name) != input_aliases[spec.name]
+                           for spec in input_specs if spec.name in input_aliases):
+                        raise Error("Input names changed during torch.export. Use positional inputs instead.")
         else:
             decoder = TorchScriptPythonDecoder(
                 model,

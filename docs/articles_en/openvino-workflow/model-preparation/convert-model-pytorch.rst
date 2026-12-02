@@ -220,6 +220,8 @@ TorchScript, ``dynamo=True`` is the default for ``torch.nn.Module`` objects:
 By default, the exported model has fully static shapes taken from ``example_input``.
 To make certain dimensions dynamic, combine ``dynamo=True`` with the ``input`` parameter.
 Dimensions marked as ``-1`` become dynamic, while fixed values remain static:
+Use example sizes greater than 1 for dimensions that should remain dynamic:
+``torch.export`` can specialize dimensions of size 0 or 1.
 
 .. code-block:: py
    :force:
@@ -229,7 +231,7 @@ Dimensions marked as ``-1`` become dynamic, while fixed values remain static:
    # Only the batch dimension is dynamic
    ov_model = ov.convert_model(
        model,
-       example_input=torch.randn(1, 3, 224, 224),
+       example_input=torch.randn(2, 3, 224, 224),
        dynamo=True,
        input=PartialShape([-1, 3, 224, 224]),
    )
@@ -246,7 +248,7 @@ validation during export:
    # Batch between 1 and 8, spatial dims between 128 and 512
    ov_model = ov.convert_model(
        model,
-       example_input=torch.randn(1, 3, 224, 224),
+       example_input=torch.randn(2, 3, 224, 224),
        dynamo=True,
        input=PartialShape([Dimension(1, 8), 3, Dimension(128, 512), Dimension(128, 512)]),
    )
