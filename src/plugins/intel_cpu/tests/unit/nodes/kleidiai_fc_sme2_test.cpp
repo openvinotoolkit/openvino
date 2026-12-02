@@ -284,27 +284,25 @@ TEST_F(KleidiAIFCSvlConsistencyTest, PreservesResultsAndCallerSvlAfterChangingSv
 #        if defined(__linux__)
     const int packingSvlResult = ::prctl(PR_SME_GET_VL, 0, 0, 0, 0);
     ASSERT_GE(packingSvlResult, 0) << "Unable to query SME streaming vector length";
-    const size_t packingSvl = static_cast<size_t>(packingSvlResult) & PR_SME_VL_LEN_MASK;
+    const auto packingSvlControl = static_cast<unsigned long>(packingSvlResult);
+    const size_t packingSvl = packingSvlControl & PR_SME_VL_LEN_MASK;
 
-    constexpr size_t n = 17;
+    constexpr size_t n = 257;
     constexpr size_t k = 64;
     auto weights = makeKleidiAIFCMemory(engine, makeKleidiAIFCDesc(ov::element::f32, {n, k}));
     auto* weightData = weights->getDataAs<float>();
-    std::fill_n(weightData, n * k, 0.0F);
     for (size_t col = 0; col < n; ++col) {
-        weightData[col * k] = static_cast<float>(col + 1);
+        for (size_t reduction = 0; reduction < k; ++reduction) {
+            weightData[col * k + reduction] = kleidiAIFCWeightValue(col, reduction);
+        }
     }
     auto bias = makeKleidiAIFCMemory(engine, makeKleidiAIFCDesc(ov::element::f32, {n}));
-    std::fill_n(bias->getDataAs<float>(), n, 0.0F);
+    for (size_t col = 0; col < n; ++col) {
+        bias->getDataAs<float>()[col] = kleidiAIFCBiasValue(col);
+    }
 
     const auto makeExactArgs = [&](size_t m) {
         auto memory = makeArgs(m, n, k, true, weights, bias);
-        auto* src = memory.at(ARG_SRC)->getDataAs<float>();
-        std::fill_n(src, m * k, 0.0F);
-        for (size_t row = 0; row < m; ++row) {
-            src[row * k] = static_cast<float>(row + 1);
-        }
-        std::fill_n(bias->getDataAs<float>(), n, 0.0F);
         return memory;
     };
 
@@ -312,18 +310,20 @@ TEST_F(KleidiAIFCSvlConsistencyTest, PreservesResultsAndCallerSvlAfterChangingSv
     auto memory = makeExactArgs(1);
     MatMulKleidiAIExecutor executor(attrs, memory, executorContext);
     struct RestoreCallerSvl {
-        size_t svl;
+        unsigned long svl;
         ~RestoreCallerSvl() {
-            static_cast<void>(::prctl(PR_SME_SET_VL, static_cast<unsigned long>(svl), 0, 0, 0));
+            static_cast<void>(::prctl(PR_SME_SET_VL, svl, 0, 0, 0));
         }
-    } restoreCallerSvl{packingSvl};
+    } restoreCallerSvl{packingSvlControl};
 
     size_t customSvl = 0;
     for (size_t requestedSvl = 16; requestedSvl <= 256; requestedSvl += 16) {
         if (requestedSvl == packingSvl) {
             continue;
         }
-        static_cast<void>(::prctl(PR_SME_SET_VL, static_cast<unsigned long>(requestedSvl), 0, 0, 0));
+        const auto requestedSvlControl = static_cast<unsigned long>(requestedSvl) |
+                                         (packingSvlControl & ~static_cast<unsigned long>(PR_SME_VL_LEN_MASK));
+        static_cast<void>(::prctl(PR_SME_SET_VL, requestedSvlControl, 0, 0, 0));
         const int activeSvlResult = ::prctl(PR_SME_GET_VL, 0, 0, 0, 0);
         if (activeSvlResult >= 0) {
             const size_t activeSvl = static_cast<size_t>(activeSvlResult) & PR_SME_VL_LEN_MASK;
@@ -332,7 +332,7 @@ TEST_F(KleidiAIFCSvlConsistencyTest, PreservesResultsAndCallerSvlAfterChangingSv
                 break;
             }
         }
-        static_cast<void>(::prctl(PR_SME_SET_VL, static_cast<unsigned long>(packingSvl), 0, 0, 0));
+        static_cast<void>(::prctl(PR_SME_SET_VL, packingSvlControl, 0, 0, 0));
     }
     if (customSvl == 0) {
         GTEST_SKIP() << "Only one SME streaming vector length is supported";
@@ -351,13 +351,85 @@ TEST_F(KleidiAIFCSvlConsistencyTest, PreservesResultsAndCallerSvlAfterChangingSv
         const auto* actual = memory.at(ARG_DST)->template getDataAs<float>();
         for (size_t row = 0; row < m; ++row) {
             for (size_t col = 0; col < n; ++col) {
-                EXPECT_EQ(actual[row * n + col], static_cast<float>((row + 1) * (col + 1)));
+                float expected = kleidiAIFCBiasValue(col);
+                for (size_t reduction = 0; reduction < k; ++reduction) {
+                    expected += kleidiAIFCInputValue(row, reduction) * kleidiAIFCWeightValue(col, reduction);
+                }
+                EXPECT_NEAR(actual[row * n + col], expected, 1.0e-4F);
             }
         }
     }
 #        else
     GTEST_SKIP() << "Per-thread SME SVL switching is Linux-specific";
 #        endif
+}
+#    endif
+
+#    if defined(OPENVINO_ARCH_ARM) || defined(OPENVINO_ARCH_ARM64)
+class KleidiAIFCNonuniformSme2Test : public KleidiAIFCFixture<bool> {};
+
+TEST_F(KleidiAIFCNonuniformSme2Test, SupportsBothSourceLayoutsForGemvAndGemm) {
+    if (!ov::with_cpu_arm_sme2()) {
+        GTEST_SKIP() << "SME2 is not available";
+    }
+
+    constexpr size_t n = 257;
+    constexpr size_t k = 64;
+    for (const bool weightsNonTransposed : {false, true}) {
+        SCOPED_TRACE(::testing::Message() << "weightsNonTransposed=" << weightsNonTransposed);
+        runAndCompare(KleidiAIFCMatMulCase{1, n, k, weightsNonTransposed, true}, {1});
+        runAndCompare(KleidiAIFCMatMulCase{2, n, k, weightsNonTransposed, true}, {2});
+    }
+}
+
+class KleidiAIFCScalarFallbackTest : public KleidiAIFCFixture<bool> {};
+
+TEST_F(KleidiAIFCScalarFallbackTest, UsesKByNWeightsWhenLhsScratchIsUnavailable) {
+    if (!ov::with_cpu_arm_sme2()) {
+        GTEST_SKIP() << "SME2 is not available";
+    }
+
+    constexpr size_t m = 2;
+    constexpr size_t n = 17;
+    constexpr size_t k = 64;
+    auto weights = makeKleidiAIFCMemory(engine, makeKleidiAIFCDesc(ov::element::f32, {k, n}));
+    auto* weightData = weights->getDataAs<float>();
+    for (size_t reduction = 0; reduction < k; ++reduction) {
+        for (size_t col = 0; col < n; ++col) {
+            weightData[reduction * n + col] = kleidiAIFCWeightValue(col, reduction);
+        }
+    }
+    auto bias = makeKleidiAIFCMemory(engine, makeKleidiAIFCDesc(ov::element::f32, {n}));
+    for (size_t col = 0; col < n; ++col) {
+        bias->getDataAs<float>()[col] = kleidiAIFCBiasValue(col);
+    }
+
+    MemoryPtr lhsPackedMemory;
+    kai_common::uKernel<kai_common::KAIKernelTag::F32_SME2_MOPA> kernel(n, k, lhsPackedMemory);
+    auto rhsPackedMemory =
+        makeKleidiAIFCMemory(engine, makeKleidiAIFCDesc(ov::element::u8, {kernel.get_rhsPackedSize()}));
+    kernel.packData(false, weights, bias, true, nullptr, rhsPackedMemory);
+
+    auto srcMemory = makeKleidiAIFCMemory(engine, makeKleidiAIFCDesc(ov::element::f32, {m, k}));
+    auto dstMemory = makeKleidiAIFCMemory(engine, makeKleidiAIFCDesc(ov::element::f32, {m, n}));
+    auto* src = srcMemory->getDataAs<float>();
+    for (size_t row = 0; row < m; ++row) {
+        for (size_t reduction = 0; reduction < k; ++reduction) {
+            src[row * k + reduction] = kleidiAIFCInputValue(row, reduction);
+        }
+    }
+
+    kernel.execute(cpuParallel, m, k, dstMemory, srcMemory);
+    const auto* actual = dstMemory->getDataAs<float>();
+    for (size_t row = 0; row < m; ++row) {
+        for (size_t col = 0; col < n; ++col) {
+            float expected = kleidiAIFCBiasValue(col);
+            for (size_t reduction = 0; reduction < k; ++reduction) {
+                expected += kleidiAIFCInputValue(row, reduction) * kleidiAIFCWeightValue(col, reduction);
+            }
+            EXPECT_NEAR(actual[row * n + col], expected, 1.0e-4F) << "row=" << row << ", col=" << col;
+        }
+    }
 }
 #    endif
 

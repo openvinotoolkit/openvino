@@ -266,7 +266,6 @@ private:
     size_t m_packed_n_step = 0;
     size_t m_packed_m_step = 0;
     size_t m_packed_svl = 0;
-    bool m_isTransposed = false;
     std::vector<float> m_fallbackWeights;
     std::vector<float> m_fallbackBias;
 
@@ -286,8 +285,7 @@ private:
             for (size_t n = 0; n < nCount; ++n) {
                 float value = m_fallbackBias[nStart + n];
                 for (size_t k = 0; k < reductionSize; ++k) {
-                    const size_t weightIndex = m_isTransposed ? k * N + nStart + n : (nStart + n) * reductionSize + k;
-                    value += lhs[(mStart + m) * reductionSize + k] * m_fallbackWeights[weightIndex];
+                    value += lhs[(mStart + m) * reductionSize + k] * m_fallbackWeights[k * N + nStart + n];
                 }
                 dst[(mStart + m) * N + nStart + n] = value;
             }
@@ -318,7 +316,6 @@ public:
         m_packed_svl = getCurrentSmeSvL();
         m_packed_n_step = kai_get_n_step_rhs_pack_kxn_f32p2vlx1biasf32_f32_f32_sme();
         m_packed_m_step = mopaInterface.get_m_step();
-        m_isTransposed = isTransposed;
         const auto* rawWeights = static_cast<const float*>(weightsMemory->getData());
         m_fallbackWeights.assign(rawWeights, rawWeights + N * K);
         m_fallbackBias.assign(N, 0.0F);
@@ -354,7 +351,12 @@ public:
         if (m <= 1) {
             return 0;
         }
-        packedlhs_block_in_bytes = kai_get_lhs_packed_size_lhs_pack_f32p2vlx1_f32_sme(m, K, mr, kr, sr);
+        ScopedSmeSvL svlGuard(m_packed_svl);
+        if (!svlGuard.isValid() || m_packed_m_step == 0 || m_packed_n_step == 0 ||
+            !hasCompatiblePackedLayout(mopaInterface.get_n_step())) {
+            return 0;
+        }
+        packedlhs_block_in_bytes = kai_get_lhs_packed_size_lhs_pack_f32p2vlx1_f32_sme(m, K, m_packed_m_step, kr, sr);
         return packedlhs_block_in_bytes;
     }
 
@@ -375,12 +377,26 @@ public:
         }
 
         if (M == 1) {
-            const size_t n_blocks = (N + m_packed_n_step - 1) / m_packed_n_step;
+            size_t n_step = 0;
+            size_t n_blocks = 0;
+            {
+                ScopedSmeSvL svlGuard(m_packed_svl);
+                if (!svlGuard.isValid()) {
+                    executeScalarTile(lhs, dst, 0, 0, 1, N, K);
+                    return;
+                }
+                n_step = mlaInterface.get_n_step();
+                if (n_step == 0 || !hasCompatiblePackedLayout(mlaInterface.get_nr())) {
+                    executeScalarTile(lhs, dst, 0, 0, 1, N, K);
+                    return;
+                }
+                n_blocks = (N + n_step - 1) / n_step;
+            }
             cpu_parallel->parallel_for(n_blocks, [&](size_t n_block) {
                 ScopedSmeSvL svlGuard(m_packed_svl);
-                const size_t n_start = n_block * m_packed_n_step;
-                const size_t n_iter = std::min(N - n_start, m_packed_n_step);
-                if (!svlGuard.isValid() || !hasCompatiblePackedLayout(mlaInterface.get_n_step())) {
+                const size_t n_start = n_block * n_step;
+                const size_t n_iter = std::min(N - n_start, n_step);
+                if (!svlGuard.isValid() || !hasCompatiblePackedLayout(mlaInterface.get_nr())) {
                     executeScalarTile(lhs, dst, 0, n_start, 1, n_iter, K);
                     return;
                 }
@@ -406,7 +422,9 @@ public:
         const size_t n_blocks = (N + m_packed_n_step - 1) / m_packed_n_step;
         {
             ScopedSmeSvL svlGuard(m_packed_svl);
-            if (!svlGuard.isValid() || !hasCompatiblePackedLayout(mopaInterface.get_n_step())) {
+            if (!svlGuard.isValid() || !hasCompatiblePackedLayout(mopaInterface.get_n_step()) || !lhsPackedMem ||
+                lhsPackedMem->getSize() <
+                    kai_get_lhs_packed_size_lhs_pack_f32p2vlx1_f32_sme(M, K, m_packed_m_step, kr, sr)) {
                 executeScalarTile(lhs, dst, 0, 0, M, N, K);
                 return;
             }
