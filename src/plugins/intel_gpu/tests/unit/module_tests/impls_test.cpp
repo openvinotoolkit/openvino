@@ -463,3 +463,51 @@ TEST(impls_test, reorder_ocl_dynamic_available_in_shape_flow_with_nonsimple_inpu
     ASSERT_TRUE(has_ocl_dynamic) << "OCL dynamic reorder impl should be available for "
                                     "non-simple(fsv16) -> simple(bfyx) reorder in shape-of subgraph";
 }
+
+#ifdef OV_GPU_VENDOR_NVIDIA
+namespace {
+bool has_onednn_reorder_impl(const layout& input_lay, const layout& output_lay) {
+    auto& engine = get_test_engine();
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::use_onednn(true));
+    program p(engine, config);
+
+    auto input_prim = std::make_shared<input_layout>("input", input_lay);
+    auto& input_node = p.get_or_create(input_prim);
+    auto reorder_prim = std::make_shared<reorder>("reorder", input_info("input"), output_lay);
+    auto& reorder_node = p.get_or_create(reorder_prim);
+    p.add_connection(input_node, reorder_node);
+    reorder_node.recalc_output_layout();
+
+    const auto supported_impls = reorder::type_id()->get_supported_implementations(reorder_node);
+    return std::any_of(supported_impls.begin(), supported_impls.end(), [](const auto& impl) {
+        return impl->get_impl_type() == impl_types::onednn;
+    });
+}
+}  // namespace
+
+TEST(impls_test, reorder_onednn_rejects_unsupported_nvidia_cases) {
+    const layout f32_bfyx{{1, 2, 2, 2}, data_types::f32, format::bfyx};
+    const std::vector<data_types> unsupported_types = {
+        data_types::i32,
+        data_types::i4,
+        data_types::u4,
+        data_types::f8e4m3,
+        data_types::f8e5m2,
+        data_types::f8e8m0,
+    };
+
+    for (const auto data_type : unsupported_types) {
+        const layout unsupported_layout{{1, 2, 2, 2}, data_type, format::bfyx};
+        EXPECT_FALSE(has_onednn_reorder_impl(unsupported_layout, f32_bfyx));
+        EXPECT_FALSE(has_onednn_reorder_impl(f32_bfyx, unsupported_layout));
+    }
+
+    const layout i8_bfyx{{1, 2, 2, 2}, data_types::i8, format::bfyx};
+    EXPECT_FALSE(has_onednn_reorder_impl(f32_bfyx, i8_bfyx));
+
+    const layout blocked_f32{{1, 16, 2, 2}, data_types::f32, format::b_fs_yx_fsv16};
+    EXPECT_FALSE(has_onednn_reorder_impl(blocked_f32, f32_bfyx));
+    EXPECT_FALSE(has_onednn_reorder_impl(f32_bfyx, blocked_f32));
+}
+#endif

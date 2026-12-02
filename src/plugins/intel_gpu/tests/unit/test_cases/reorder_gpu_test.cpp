@@ -6314,6 +6314,36 @@ TEST(reorder_onednn_gpu, nvidia_plain_format) {
     for (size_t i = 0; i < expected.size(); ++i)
         ASSERT_EQ(output_ptr[i], expected[i]);
 }
+
+TEST(reorder_onednn_gpu, nvidia_plain_formats_with_type_conversion) {
+    auto& engine = get_test_engine();
+    const std::vector<std::pair<layout, layout>> layouts = {
+        {{ov::PartialShape{1, 2, 2, 2}, data_types::f32, format::bfyx}, {ov::PartialShape{1, 2, 2, 2}, data_types::f16, format::bfyx}},
+        {{ov::PartialShape{1, 2, 2, 2, 2}, data_types::f32, format::bfzyx}, {ov::PartialShape{1, 2, 2, 2, 2}, data_types::f16, format::bfzyx}},
+    };
+
+    for (const auto& [input_layout, output_layout] : layouts) {
+        auto input = engine.allocate_memory(input_layout);
+        std::vector<float> input_values(input_layout.count());
+        std::iota(input_values.begin(), input_values.end(), 1.0f);
+        set_values(input, input_values);
+
+        topology topology(cldnn::input_layout("input", input_layout), reorder("reorder", input_info("input"), output_layout));
+        auto config = get_test_default_config(engine);
+        config.set_property(ov::intel_gpu::use_onednn(true));
+        config.set_property(ov::intel_gpu::optimize_data(true));
+        config.set_property(ov::intel_gpu::queue_type(QueueTypes::in_order));
+        network network(engine, topology, config);
+        ASSERT_TRUE(network.get_primitive("reorder")->get_impl()->is_onednn());
+
+        network.set_input_data("input", input);
+        const auto output = network.execute().at("reorder").get_memory();
+        mem_lock<ov::float16, mem_lock_type::read> output_ptr(output, get_test_stream());
+        ASSERT_EQ(output_ptr.size(), input_values.size());
+        for (size_t i = 0; i < input_values.size(); ++i)
+            ASSERT_EQ(output_ptr[i], ov::float16(input_values[i]));
+    }
+}
 #    endif
 
 TEST(reorder_onednn_gpu, basic_convert_int8) {
