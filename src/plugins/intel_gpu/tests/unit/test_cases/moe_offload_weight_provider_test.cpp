@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <fstream>
 
+#include "common_test_utils/common_utils.hpp"
 #include "ocl_v2/moe/expert_weight_providers.hpp"
 #include "test_utils/test_utils.h"
 #include "ocl_v2/moe/residency/lookahead_router.hpp"
@@ -73,12 +74,21 @@ protected:
         if (get_test_engine().type() != engine_types::ocl) {
             GTEST_SKIP() << "LES upload tests require the OpenCL runtime";
         }
+        const auto candidate = std::filesystem::temp_directory_path() /
+                               ("ov_les_upload_" + ov::test::utils::generateTestFilePrefix());
+        ASSERT_TRUE(std::filesystem::create_directory(candidate));
+        directory = candidate;
+        path = directory / "weights.bin";
     }
 
-    std::filesystem::path path = std::filesystem::temp_directory_path() /
-        ("ov_les_upload_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".bin");
+    std::filesystem::path directory;
+    std::filesystem::path path;
 
-    void TearDown() override { std::filesystem::remove(path); }
+    void TearDown() override {
+        if (!directory.empty()) {
+            std::filesystem::remove_all(directory);
+        }
+    }
 
     void write(const std::vector<uint8_t>& bytes) {
         std::ofstream output(path, std::ios::binary);
