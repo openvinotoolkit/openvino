@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 189,
+  "total": 190,
   "entries": [
     {
       "investigation_id": "2026-09-23-19-32-29-000-35899229472",
@@ -1894,6 +1894,17 @@
       "category": "Infrastructure",
       "signature_hash": "80cfa127185fbf3e",
       "commit_sha": "53f47bef2844832c03a789b90da04ed894d3fe53"
+    },
+    {
+      "investigation_id": "2026-12-02-14-22-53-000-46897227945",
+      "run_id": "46897227945",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/46897227945",
+      "workflow_name": "Windows Conditional Compilation (VS 2022, Python 3.11)",
+      "timestamp": "2026-12-02T14:22:53Z",
+      "title": "Windows CC build fails with linker out-of-memory errors under high parallelism",
+      "category": "Infrastructure",
+      "signature_hash": "80cfa127185fbf3e",
+      "commit_sha": "7b9941bbde803a88ce4d2ece0ab73af1980b047e"
     }
   ]
 }

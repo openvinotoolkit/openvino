@@ -1,0 +1,48 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-02-14-22-53-000-46897227945",
+  "timestamp": "2026-12-02T14:22:53Z",
+  "run_id": "46897227945",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/46897227945",
+  "workflow_name": "Windows Conditional Compilation (VS 2022, Python 3.11)",
+  "commit_sha": "7b9941bbde803a88ce4d2ece0ab73af1980b047e",
+  "pr_number": "40378",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40378",
+  "author": "dependabot[bot]",
+  "category": "Infrastructure",
+  "title": "Windows CC build fails with linker out-of-memory errors under high parallelism",
+  "signature": "Windows Release build runs out of memory - compiler fatal error C1060 (out of heap space) and linker fatal error LNK1102 (out of memory) under high parallelism|Infrastructure",
+  "signature_hash": "80cfa127185fbf3e",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Build_And_Run_Collect_Mode",
+      "conclusion": "failure",
+      "symptom": "Six test executables fail at link.exe with fatal error LNK1102 (out of memory); ninja stops and the package upload steps find no build outputs"
+    },
+    {
+      "name": "ci/gha_overall_status_windows_cc",
+      "conclusion": "failure",
+      "symptom": "Aggregate status-check job fails because the upstream Build_And_Run_Collect_Mode job failed"
+    }
+  ],
+  "key_errors": [
+    "FAILED: C:/actions-runner/_work/openvino/openvino/openvino/bin/intel64/Release/ov_util_tests.exe\nLINK : fatal error LNK1102: out of memory",
+    "FAILED: C:/actions-runner/_work/openvino/openvino/openvino/bin/intel64/Release/ov_gpu_unit_tests.exe\nLINK : fatal error LNK1102: out of memory",
+    "FAILED: C:/actions-runner/_work/openvino/openvino/openvino/bin/intel64/Release/ov_ir_frontend_tests.exe\nLINK : fatal error LNK1102: out of memory",
+    "FAILED: C:/actions-runner/_work/openvino/openvino/openvino/bin/intel64/Release/ov_snippets_func_tests.exe\nLINK : fatal error LNK1102: out of memory",
+    "FAILED: C:/actions-runner/_work/openvino/openvino/openvino/bin/intel64/Release/ov_tensorflow_lite_frontend_tests.exe\nLINK : fatal error LNK1102: out of memory",
+    "FAILED: C:/actions-runner/_work/openvino/openvino/openvino/bin/intel64/Release/ov_lp_transformations_tests.exe\nLINK : fatal error LNK1102: out of memory\nninja: build stopped: subcommand failed.",
+    "##[error]No files were found with the provided path: C:/actions-runner/_work/openvino/openvino/openvino_build/openvino_package.zip. No artifacts will be uploaded."
+  ],
+  "root_cause": "Build_And_Run_Collect_Mode configures the CC COLLECT build with CMAKE_BUILD_PARALLEL_LEVEL=31 and a link job pool capped at link_jobs=20 (.github/workflows/windows_conditional_compilation.yml, 'CMake configure - CC COLLECT' step). With ENABLE_UNITY_BUILD=ON and BUILD_SHARED_LIBS=OFF, each test executable link is memory-heavy. Six of them linked concurrently between 14:15:44 and 14:15:58 UTC, and link.exe reported LNK1102 out of memory, which stopped ninja. This is a resource-exhaustion problem in the runner and build-parallelism configuration, not a defect in commit 7b9941b (a Dependabot npm bump of tar-fs and typescript-eslint under src/bindings/js/node and samples/js, with no C++ sources changed). The upload-step failures are downstream: they found no build outputs because the build stopped.",
+  "reproduction_steps": "Not practically reproducible outside CI. It needs a Windows runner with about 128 GB RAM and MSVC 14.42, using cmake -G 'Ninja Multi-Config' -DSELECTIVE_BUILD=COLLECT -DENABLE_UNITY_BUILD=ON -DCMAKE_JOB_POOLS:STRING=link_jobs=20 -DCMAKE_JOB_POOL_LINK:STRING=link_jobs, then cmake --build --parallel 31.",
+  "recommended_actions": [
+    "Lower link_jobs=20 in the 'CMake configure - CC COLLECT' step of .github/workflows/windows_conditional_compilation.yml to a smaller value (for example 8 to 10). The workflow comment already anticipates this fix for RAM exhaustion.",
+    "Optionally lower CMAKE_BUILD_PARALLEL_LEVEL (currently 31) or move the largest test-binary links into a separate, lower-concurrency pool.",
+    "Re-run Build_And_Run_Collect_Mode and confirm there are no LNK1102 or C1060 errors and that the package uploads succeed.",
+    "Record the resolution in the post-commit investigation memory so the recurrence count for signature 80cfa127185fbf3e can be closed out."
+  ],
+  "prevention_strategies": "Cap the link job pool according to the runner's RAM rather than a fixed number, and track peak link memory on Windows CC runners. Treat repeated LNK1102 or C1060 failures as a build-configuration issue, not as a code regression, unless the diff touches C++ build inputs.",
+  "historical_context": "Signature 80cfa127185fbf3e has been recorded 33 times since 2026-11-03 (first_seen 2026-11-03T07:07:04Z), including 2026-12-02 runs 46880061129 and 46870108244 and an earlier run 44713156387 (PR 40041). Those runs had the same Windows CC link out-of-memory pattern. No resolution is recorded in memory, so the link_jobs=20 setting appears unchanged."
+}

@@ -4,10 +4,11 @@
   "signature_hash": "80cfa127185fbf3e",
   "title": "Windows CC build fails with linker out-of-memory errors under high parallelism",
   "category": "Infrastructure",
-  "count": 32,
+  "count": 33,
   "first_seen": "2026-11-03T07:07:04Z",
-  "last_seen": "2026-12-02T12:39:12Z",
+  "last_seen": "2026-12-02T14:22:53Z",
   "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/46897227945",
     "https://github.com/openvinotoolkit/openvino/actions/runs/46880061129",
     "https://github.com/openvinotoolkit/openvino/actions/runs/46870108244",
     "https://github.com/openvinotoolkit/openvino/actions/runs/46633302060",
@@ -16,10 +17,10 @@
     "https://github.com/openvinotoolkit/openvino/actions/runs/45485903008",
     "https://github.com/openvinotoolkit/openvino/actions/runs/45472216132",
     "https://github.com/openvinotoolkit/openvino/actions/runs/45414061327",
-    "https://github.com/openvinotoolkit/openvino/actions/runs/45375937751",
-    "https://github.com/openvinotoolkit/openvino/actions/runs/45341885273"
+    "https://github.com/openvinotoolkit/openvino/actions/runs/45375937751"
   ],
   "affected_commits": [
+    "7b9941bbde803a88ce4d2ece0ab73af1980b047e",
     "53f47bef2844832c03a789b90da04ed894d3fe53",
     "82a68ada4b031aa4da7eb2e621f494283f600431",
     "b2edd8b1c2a3e8679ca56198ea97633d7ab8d0c6",
@@ -28,10 +29,10 @@
     "cb9ecb0c175d69465a5f188406ea28282588cc2f",
     "65a61e5043ad8b05324392ab1b4b93b81dc5a31a",
     "e8f95c0862b5425b9efadb5f367bf71f43aced0b",
-    "bea795b42b2694de92937efbff58a8f21d87070f",
-    "619890384b153707d3e070b60f90b247e38a606b"
+    "bea795b42b2694de92937efbff58a8f21d87070f"
   ],
   "recent_timestamps": [
+    "2026-12-02T14:22:53Z",
     "2026-12-02T12:39:12Z",
     "2026-12-02T11:37:21Z"
   ]
