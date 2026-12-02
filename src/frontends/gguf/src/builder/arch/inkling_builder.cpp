@@ -224,13 +224,12 @@ private:
 
     Value operation(const std::string& type,
                     const std::vector<Value>& inputs,
-                    int op_case = 0,
                     const std::map<std::string, ov::Any>& attrs = {}) {
         std::vector<std::string> names;
         for (const auto& input : inputs)
             names.push_back(save(input));
         const auto name = next_name();
-        e.add_op(type, name, names, op_case, attrs);
+        e.add_op(type, name, names, attrs);
         return e.value(name);
     }
 
@@ -259,7 +258,7 @@ private:
     }
 
     Value norm(const Value& value, const Value& w, float epsilon) {
-        auto normalized = operation("GGML_OP_RMS_NORM", {value}, 0, {{"eps", epsilon}});
+        auto normalized = operation("GGML_OP_RMS_NORM", {value}, {{"eps", epsilon}});
         return w.get_node() ? mul(normalized, w) : normalized;
     }
 
@@ -326,7 +325,7 @@ private:
         const auto update = save(slice(history, 3, -(kernel - 1), -1));
         e.graph()->recurrent_states.emplace_back(name, update);
         e.graph()->model_output_names.push_back(update);
-        Value out = operation("GGML_OP_SSM_CONV", {history, filters}, 0, {{"batch_major", true}});
+        Value out = operation("GGML_OP_SSM_CONV", {history, filters}, {{"batch_major", true}});
         if (copies > 1) {
             const auto heads = dynamic.get_partial_shape()[3].get_length() / kernel;
             auto taps = reshape(dynamic, {0, -1, heads, kernel}, true);
@@ -405,10 +404,13 @@ private:
         // The zero sink represents the removed query-dependent sink logit.
         auto sinks_zero = op::Constant::create(ov::element::f32, {1, 1, 1, static_cast<size_t>(heads)}, {0.f});
         auto out =
+            // FLASH_ATTN_EXT takes ggml's operand layout [B, n_head, n_tokens, head_size].
             operation("GGML_OP_FLASH_ATTN_EXT",
-                      {q, k, v, bias, sinks_zero},
-                      100,
-                      {{"scale", 1.f / std::sqrt(static_cast<float>(head))}, {"is_swa", swa}, {"explicit_mask", true}});
+                      {transpose(q, {0, 2, 1, 3}), transpose(k, {0, 2, 1, 3}), transpose(v, {0, 2, 1, 3}), bias, sinks_zero},
+                      {{"scale", 1.f / std::sqrt(static_cast<float>(head))},
+                       {"has_mask", true},
+                       {"is_swa", swa},
+                       {"explicit_mask", true}});
         out = reshape(out, {0, 1, -1, heads * head}, true);
         out = mul(out,
                   std::make_shared<op::Sigmoid>(mm(weight(p + "attn_gate.weight", {heads * head, width}), inputs[0])));
@@ -424,8 +426,8 @@ private:
         Value selection = probs;
         if (e.has_weight(p + "exp_probs_b.bias"))
             selection = add(probs, weight(p + "exp_probs_b.bias", {experts}));
-        auto selected = operation("GGML_OP_TOP_K", {selection}, 0, {{"k", used}});
-        auto weights = operation("GGML_OP_GET_ROWS", {probs, selected}, 10);
+        auto selected = operation("GGML_OP_TOP_K", {selection}, {{"k", used}});
+        auto weights = operation("GGML_OP_GET_ROWS", {probs, selected}, {{"gather_row_elements", true}});
         // Same floor as llama.cpp; Clamp rather than Maximum keeps this chain out of GPU f32 islands.
         auto sum = std::make_shared<op::Clamp>(std::make_shared<op::ReduceSum>(weights, ints({2}), true),
                                                6.103515625e-5,
@@ -455,8 +457,7 @@ private:
         if (e.has_weight(p + "ffn_down_exps.scale")) {
             auto scales = operation("GGML_OP_GET_ROWS",
                                     {reshape(weight(p + "ffn_down_exps.scale"), {1, 1, 1, experts}), selected},
-                                    10,
-                                    {{"shared_row", true}});
+                                    {{"gather_row_elements", true}, {"shared_row", true}});
             weights = mul(weights, scales);
         }
         auto slot_weights = std::make_shared<op::Unsqueeze>(transpose(reshape(weights, {-1, used}), {1, 0}), ints({2}));

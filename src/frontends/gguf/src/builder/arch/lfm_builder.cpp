@@ -193,7 +193,7 @@ private:
     // Pools [1, 1, T, D] like llama.cpp build_pooling, then applies the optional dense_2 projection.
     GgufValue encoder_output(GgufValue cur, const GgufValue& dense, int pooling) {
         const auto tokens = [&](int64_t start) {
-            return g.node("GGML_OP_VIEW", {cur}, 3, {{"view_slice", std::vector<int64_t>{2, start, 1}}});
+            return g.node("GGML_OP_VIEW", {cur}, {{"view_slice", std::vector<int64_t>{2, start, 1}}});
         };
         if (pooling == 1)
             cur = g.node("GGML_OP_TRANSPOSE", {g.node("GGML_OP_MEAN", {g.node("GGML_OP_TRANSPOSE", {cur})})});
@@ -213,7 +213,7 @@ private:
                 cur = g.node("GGML_OP_ADD", {cur, bias});
             }
         }
-        return g.node("GGML_OP_RESHAPE", {cur}, 0, {{"reshape_target", std::vector<int64_t>{-1, width}}});
+        return g.node("GGML_OP_RESHAPE", {cur}, {{"reshape_target", std::vector<int64_t>{-1, width}}});
     }
 
     GgufGraphContext g;
@@ -228,7 +228,7 @@ GgufValue build_lfm_short_conv(GgufGraphContext& g,
                                bool batch_major,
                                LfmConvPadding padding) {
     const auto slice = [&](const GgufValue& value, int64_t start, int64_t length) {
-        return g.node("GGML_OP_VIEW", {value}, 3, {{"view_slice", std::vector<int64_t>{3, start, length}}});
+        return g.node("GGML_OP_VIEW", {value}, {{"view_slice", std::vector<int64_t>{3, start, length}}});
     };
     const auto taps = conv_weight.ne(0) - 1;
     const auto bx =
@@ -240,7 +240,7 @@ GgufValue build_lfm_short_conv(GgufGraphContext& g,
         return g.add_constant(state_name + suffix, value);
     };
     const auto concat = [&](const GgufValue& left, const GgufValue& right) {
-        return g.node("GGML_OP_CONCAT", {left, right}, 0, {{"concat_axis", 0}});
+        return g.node("GGML_OP_CONCAT", {left, right}, {{"concat_axis", 0}});
     };
     GgufValue window;
     if (padding == LfmConvPadding::STATE) {
@@ -254,7 +254,7 @@ GgufValue build_lfm_short_conv(GgufGraphContext& g,
         const auto pad = zeros(".pad", taps / 2);
         window = concat(concat(pad, bx), pad);
     }
-    const auto conv = g.node("GGML_OP_SSM_CONV", {window, conv_weight}, 0, {{"batch_major", batch_major}});
+    const auto conv = g.node("GGML_OP_SSM_CONV", {window, conv_weight}, {{"batch_major", batch_major}});
     return g.node("GGML_OP_MUL", {slice(projected, channels, channels), conv});
 }
 std::shared_ptr<ModelBuilder> make_lfm_builder(const BuildContext& context) {

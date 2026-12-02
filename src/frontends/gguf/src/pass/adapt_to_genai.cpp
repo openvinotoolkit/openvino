@@ -32,6 +32,7 @@
 #include "openvino/op/logical_and.hpp"
 #include "openvino/op/logical_or.hpp"
 #include "openvino/op/matmul.hpp"
+#include "openvino/op/maximum.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/non_zero.hpp"
 #include "openvino/op/not_equal.hpp"
@@ -85,7 +86,7 @@ bool has_output_name(const std::shared_ptr<ov::op::v0::Result>& result, const st
 // old approach) misses pe_tok_flat: it would then disagree with the fixed embd/projection branch
 // on which axis holds the leading placeholder, and their eventual sum broadcasts to a spurious
 // [tokens, tokens, ...] shape instead of [tokens, ...]. Axis 1, not 0, because attention's own
-// "merge heads back" reshape (op_case 2 in reshape.cpp) already puts a literal 1 there and infers
+// "merge heads back" reshape ([0, 1, -1, H*S] with special_zero) already puts a literal 1 there and infers
 // axis 2 from whatever is left, so the two must agree on which axis holds the placeholder for
 // their sum (ffn_inp) to broadcast correctly; inserting at axis 1 also leaves the pre-PA layout
 // numerically unchanged (indices' own leading axis is already 1 there), and still gives Q/K/V's
@@ -238,6 +239,9 @@ bool AdaptToGenAI::run_on_model(const std::shared_ptr<ov::Model>& model) {
     auto inp_tokens = find_parameter(model, "inp_tokens");
     auto inp_pos = find_parameter(model, "inp_pos");
     auto self_kq_mask = find_parameter(model, "self_kq_mask");
+    // A model whose attention layers all use the sliding window reads only self_kq_mask_swa, so
+    // conversion prunes the unused global mask; either mask identifies an attention decoder.
+    const bool has_attention_mask = self_kq_mask || find_parameter(model, "self_kq_mask_swa");
     auto token_len_per_seq = find_parameter(model, "token_len_per_seq");
     const bool has_recurrent_states = model->get_rt_info().count(gguf_recurrent_states_key()) != 0;
     const auto operations = model->get_ops();
@@ -259,8 +263,8 @@ bool AdaptToGenAI::run_on_model(const std::shared_ptr<ov::Model>& model) {
     };
     const bool batchable_recurrent =
         has_recurrent_states && (contract.batchable_recurrent ? *contract.batchable_recurrent : has_gated_delta_net());
-    const bool recurrent_only = !inp_pos && !self_kq_mask && has_recurrent_states;
-    if (!inp_tokens || (!recurrent_only && !self_kq_mask)) {
+    const bool recurrent_only = !inp_pos && !has_attention_mask && has_recurrent_states;
+    if (!inp_tokens || (!recurrent_only && !has_attention_mask)) {
         return false;
     }
 
@@ -730,15 +734,30 @@ bool AdaptToGenAI::run_on_model(const std::shared_ptr<ov::Model>& model) {
             if (source != sliding_mask)
                 continue;
             const auto type = convert->get_destination_type();
+            // FLASH_ATTN_EXT clamps the mask to a finite floor (Maximum with a scalar) so a fully masked
+            // key block gives no NaN. Fold that floor into the Select as well, so the Select still feeds
+            // SDPA directly for the PA matcher.
+            float masked_value = NEG_INF;
+            std::shared_ptr<ov::Node> clamp;
+            const auto consumers = convert->output(0).get_target_inputs();
+            if (consumers.size() == 1) {
+                const auto maximum = ov::as_type_ptr<v1::Maximum>(consumers.begin()->get_node()->shared_from_this());
+                const auto floor =
+                    maximum ? ov::as_type_ptr<v0::Constant>(maximum->get_input_node_shared_ptr(1)) : nullptr;
+                if (floor && ov::shape_size(floor->get_shape()) == 1) {
+                    masked_value = std::max(masked_value, floor->cast_vector<float>()[0]);
+                    clamp = maximum;
+                }
+            }
             ov::Output<ov::Node> mask = make_shared<v1::Select>(sliding_mask->input_value(0),
                                                                 v0::Constant::create(type, {}, {0}),
-                                                                v0::Constant::create(type, {}, {NEG_INF}));
+                                                                v0::Constant::create(type, {}, {masked_value}));
             for (auto it = slices.rbegin(); it != slices.rend(); ++it) {
                 auto inputs = (*it)->input_values();
                 inputs[0] = mask;
                 mask = (*it)->clone_with_new_inputs(inputs);
             }
-            ov::replace_output_update_name(convert->output(0), mask);
+            ov::replace_output_update_name(clamp ? clamp->output(0) : convert->output(0), mask);
         }
     }
 

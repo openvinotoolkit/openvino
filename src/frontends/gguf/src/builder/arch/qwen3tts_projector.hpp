@@ -40,16 +40,16 @@ private:
         return constant({value}, {1, 1, 1, 1});
     }
     GgufValue reshape(const GgufValue& x, std::vector<int64_t> shape) {
-        return g.node("GGML_OP_RESHAPE", {x}, 0, {{"reshape_target", std::move(shape)}});
+        return g.node("GGML_OP_RESHAPE", {x}, {{"reshape_target", std::move(shape)}});
     }
     GgufValue transpose(const GgufValue& x, std::vector<int64_t> order) {
-        return g.node("GGML_OP_TRANSPOSE", {x}, 0, {{"perm", std::move(order)}});
+        return g.node("GGML_OP_TRANSPOSE", {x}, {{"perm", std::move(order)}});
     }
     GgufValue slice(const GgufValue& x, int64_t axis, int64_t begin, int64_t count) {
-        return g.node("GGML_OP_VIEW", {x}, 3, {{"view_slice", std::vector<int64_t>{axis, begin, count}}});
+        return g.node("GGML_OP_VIEW", {x}, {{"view_slice", std::vector<int64_t>{axis, begin, count}}});
     }
     GgufValue cast(const GgufValue& x, ov::element::Type type) {
-        return g.node("GGML_OP_CPY", {x}, 0, {{"dst_type", type}});
+        return g.node("GGML_OP_CPY", {x}, {{"dst_type", type}});
     }
     GgufValue add(const GgufValue& a, const GgufValue& b) {
         return g.node("GGML_OP_ADD", {a, b});
@@ -58,10 +58,10 @@ private:
         return g.node("GGML_OP_MUL", {a, b});
     }
     GgufValue scale(const GgufValue& x, float factor, float bias = 0) {
-        return g.node("GGML_OP_SCALE", {x}, 0, {{"scale", factor}, {"bias", bias}});
+        return g.node("GGML_OP_SCALE", {x}, {{"scale", factor}, {"bias", bias}});
     }
     GgufValue concat(const GgufValue& a, const GgufValue& b, int64_t axis) {
-        return g.node("GGML_OP_CONCAT", {a, b}, 0, {{"concat_axis", int(a.shape().rank().get_length() - 1 - axis)}});
+        return g.node("GGML_OP_CONCAT", {a, b}, {{"concat_axis", int(a.shape().rank().get_length() - 1 - axis)}});
     }
     GgufValue linear(const GgufValue& x, const std::string& base) {
         auto y = g.node("GGML_OP_MUL_MAT", {g.tensors().require(base + ".weight"), x});
@@ -82,7 +82,7 @@ private:
         r.freq_base = theta;
         r.freq_scale = r.attn_factor = 1.f;
         r.per_op = true;
-        return g.node("GGML_OP_ROPE", {x, pos}, 1 << 16, {{"rope_config", r}});
+        return g.node("GGML_OP_ROPE", {x, pos}, {{"rope_config", r}, {"rope_mode", std::string("neox")}});
     }
     GgufValue rows(const GgufValue& table, const GgufValue& ids) {
         return g.node("GGML_OP_GET_ROWS", {table, reshape(ids, {1, 1, 1, -1})});
@@ -101,7 +101,7 @@ private:
         std::vector<float> vocabulary(static_cast<size_t>(vocab));
         for (int64_t i = 0; i < vocab; ++i)
             vocabulary[size_t(i)] = float(i);
-        auto indices = filter_k || top_p < 1 ? g.node("GGML_OP_TOP_K", {logits}, 0, {{"k", count}})
+        auto indices = filter_k || top_p < 1 ? g.node("GGML_OP_TOP_K", {logits}, {{"k", count}})
                                              : cast(constant(vocabulary, {1, 1, 1, size_t(vocab)}), ov::element::i32);
         // Match the pinned ggml CPU candidate order used by on-device sampling.
         if (top_p == 1 && count > 1 && filter_k) {
@@ -119,7 +119,7 @@ private:
             auto before = scale(cumulative, -1, float(top_p));
             auto keep = g.node("GGML_UNARY_OP_STEP", {before});
             auto crossing = g.node("GGML_OP_SUM_ROWS", {keep});
-            crossing = g.node("GGML_OP_CLAMP", {crossing}, 0, {{"clamp_min", 0.f}, {"clamp_max", float(count - 1)}});
+            crossing = g.node("GGML_OP_CLAMP", {crossing}, {{"clamp_min", 0.f}, {"clamp_max", float(count - 1)}});
             std::vector<float> offsets(static_cast<size_t>(count));
             for (int64_t i = 0; i < count; ++i)
                 offsets[size_t(i)] = float(i);
@@ -176,10 +176,14 @@ private:
                 v = reshape(v, {1, 1, kv_heads, width});
                 keys[size_t(il)] = pos ? concat(keys[size_t(il)], k, 1) : k;
                 values[size_t(il)] = pos ? concat(values[size_t(il)], v, 1) : v;
+                // FLASH_ATTN_EXT takes ggml's operand layout [B, n_head, n_tokens, head_size].
                 auto attn = g.node("GGML_OP_FLASH_ATTN_EXT",
-                                   {q, keys[size_t(il)], values[size_t(il)]},
-                                   100,
-                                   {{"scale", 1.f / std::sqrt(float(width))}, {"f32_attention", true}});
+                                   {transpose(q, {0, 2, 1, 3}),
+                                    transpose(keys[size_t(il)], {0, 2, 1, 3}),
+                                    transpose(values[size_t(il)], {0, 2, 1, 3})},
+                                   {{"scale", 1.f / std::sqrt(float(width))},
+                                    {"f32_attention", true},
+                                    {"has_mask", false}});
                 x = add(x, linear(reshape(attn, {1, 1, 1, heads * width}), base + "attn_out"));
                 x = add(x, ffn(norm(x, base + "ln2", eps), base));
             }
@@ -227,7 +231,6 @@ private:
         auto w = reshape(weight, {output_channels, weight.ne(1), 1, kernel});
         auto y = g.node("GGML_OP_CONV_2D",
                         {w, x},
-                        0,
                         {{"conv_params", std::vector<int64_t>{1, 1, 0, 0, dilation, 1}},
                          {"depthwise", depthwise},
                          {"im2col_precision_f16", f16_im2col}});
@@ -240,7 +243,6 @@ private:
         const auto channels = weight.ne(1), trim = weight.ne(0) - stride, emit = x.ne(0) * stride;
         auto y = g.node("GGML_OP_CONV_TRANSPOSE_1D",
                         {reshape(weight, {weight.ne(2), channels, weight.ne(0)}), reshape(x, {1, x.ne(2), x.ne(0)})},
-                        0,
                         {{"stride", stride}});
         y = reshape(y, {1, channels, 1, emit + trim});
         if (trim) {
@@ -316,10 +318,13 @@ private:
             };
             auto full_k = cache(k, "tfm_k_" + std::to_string(il));
             auto full_v = cache(v, "tfm_v_" + std::to_string(il));
+            // FLASH_ATTN_EXT takes ggml's operand layout [B, n_head, n_tokens, head_size].
             auto attn = g.node("GGML_OP_FLASH_ATTN_EXT",
-                               {q, full_k, full_v, mask},
-                               100,
-                               {{"scale", 1.f / std::sqrt(float(width))}, {"f32_attention", true}});
+                               {transpose(q, {0, 2, 1, 3}),
+                                transpose(full_k, {0, 2, 1, 3}),
+                                transpose(full_v, {0, 2, 1, 3}),
+                                mask},
+                               {{"scale", 1.f / std::sqrt(float(width))}, {"f32_attention", true}, {"has_mask", true}});
             auto out = linear(reshape(attn, {1, 1, frames, heads * width}), base + "attn_out");
             if (auto scale_weight = g.tensors()(base + "ls1.weight"))
                 out = mul(out, scale_weight);
@@ -359,7 +364,7 @@ private:
             }
         }
         x = causal_conv(snake(x, root + "dac.post_snake"), root + "dac.post_conv", 1, "dac_post_conv");
-        x = g.node("GGML_OP_CLAMP", {x}, 0, {{"clamp_min", -1.f}, {"clamp_max", 1.f}});
+        x = g.node("GGML_OP_CLAMP", {x}, {{"clamp_min", -1.f}, {"clamp_max", 1.f}});
         g.set_output(reshape(x, {-1}), "gen_audio.waveform");
         codec_outputs.push_back("gen_audio.waveform");
     }

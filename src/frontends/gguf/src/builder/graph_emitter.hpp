@@ -65,7 +65,6 @@ public:
     std::string add_op(const std::string& op_type,
                        const std::string& name,
                        const std::vector<std::string>& inputs,
-                       int op_case = 0,
                        std::map<std::string, ov::Any> attrs = {},
                        std::vector<std::string> extra_outputs = {});
 
@@ -84,7 +83,6 @@ public:
     std::string derive_weight(const std::string& name,
                               const std::string& op_type,
                               const std::vector<std::string>& sources,
-                              int op_case,
                               std::map<std::string, ov::Any> attrs = {});
 
     bool weight_emitted(const std::string& name) const {
@@ -116,6 +114,8 @@ private:
     std::shared_ptr<GgufGraph> m_graph;
     std::shared_ptr<ConstantCache> m_constant_cache = std::make_shared<ConstantCache>();
     std::unordered_map<std::string, CreatorFunction> m_translators;
+    // Tensor names that alias another tensor's storage (RESHAPE of a cache), rebound by in-place writes.
+    std::map<std::string, std::string> m_storage_aliases;
     // Names of weights already emitted as GGML_OP_NONE leaves, so a weight referenced by several
     // ops (or tied, e.g. MQA tie-V) is emitted once.
     std::set<std::string> m_emitted_weights;
