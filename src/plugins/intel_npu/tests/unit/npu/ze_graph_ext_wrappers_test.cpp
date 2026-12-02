@@ -12,6 +12,7 @@
 #include <optional>
 #include <string>
 #include <unordered_set>
+#include <vector>
 
 #include "common_test_utils/test_assertions.hpp"
 
@@ -364,6 +365,37 @@ TEST(ZeGraphExtWrappersTest, Properties4ReportsDynamicStridesSupportOnlyUpToTheS
     }
 }
 
+namespace {
+
+// An argument added by the compiler: no IR metadata, so the rank comes from the dimensions the driver padded with `padding`
+ov::Shape shapeOfArgumentWithoutMetadata(const std::vector<uint32_t>& shape, const uint32_t padding) {
+    ze_graph_argument_properties_4_t arg = {};
+    arg.stype = ZE_STRUCTURE_TYPE_GRAPH_ARGUMENT_PROPERTIES_4;
+    arg.type = ZE_GRAPH_ARGUMENT_TYPE_INPUT;
+    arg.precision = ZE_GRAPH_ARGUMENT_PRECISION_FP32;
+    std::fill(std::begin(arg.dims), std::end(arg.dims), padding);
+    std::copy(shape.begin(), shape.end(), std::begin(arg.dims));
+
+    return intel_npu::createIODescriptorFromLevelZero(kArgumentIndex, arg, "state", "state_node", {}, std::nullopt)
+        .shapeFromCompiler.to_shape();
+}
+
+}  // namespace
+
+TEST(ZeGraphExtWrappersTest, Properties4WithoutMetadataKeepsTrailingOnesWhenTheDriverPadsWithZeros) {
+    const std::vector<std::vector<uint32_t>> shapes = {{2, 3, 2, 3, 2, 1}, {2, 3, 1}, {2, 3, 2, 3, 2, 3, 2}, {1}, {}};
+    for (const auto& shape : shapes) {
+        EXPECT_EQ(shapeOfArgumentWithoutMetadata(shape, 0), ov::Shape(shape.begin(), shape.end()));
+    }
+}
+
+TEST(ZeGraphExtWrappersTest, Properties4WithoutMetadataDropsTheOnesOfDriversPaddingWithOnes) {
+    EXPECT_EQ(shapeOfArgumentWithoutMetadata({2, 3, 2, 3, 2, 3}, 1), (ov::Shape{2, 3, 2, 3, 2, 3}));
+    // A trailing dimension of 1 looks like padding, so it is lost: the number of elements stays the same
+    EXPECT_EQ(shapeOfArgumentWithoutMetadata({2, 3, 2, 3, 2, 1}, 1), (ov::Shape{2, 3, 2, 3, 2}));
+    EXPECT_EQ(shapeOfArgumentWithoutMetadata({}, 1), ov::Shape{});
+}
+
 TEST(ZeGraphExtWrappersTest, Properties3WithProperties4TakesTheRankAboveFiveFromProperties4) {
     for (const uint32_t padding : {0u, 1u}) {
         for (uint32_t rank = ZE_MAX_GRAPH_ARGUMENT_DIMENSIONS_SIZE + 1; rank <= kMaxRank; ++rank) {
@@ -417,7 +449,7 @@ TEST(ZeGraphExtWrappersTest, ParseTensorNamesDropsTheTerminatorOfTheDocumentedLi
 }
 
 TEST(ZeGraphExtWrappersTest, ParseTensorNamesSplitsNulPaddedSlots) {
-    // Layout seen from drivers: 32 slots of 256 bytes, the unused ones zeroed
+    // Layout of the driver bug: 32 slots of 256 bytes, the unused ones zeroed
     std::string slots(32 * 256, '\0');
     slots.replace(0, 4, "data");
     slots.replace(256, 3, "in1");
