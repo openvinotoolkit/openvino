@@ -9,6 +9,7 @@
 #include <memory>
 #include <set>
 #include <string>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -407,12 +408,29 @@ protected:
     // P2-a: only oooq_memory_dependencies sets it; basic / skipped_branch keep nullptr (then insert_edge is exactly node->add_memory_dependency).
     const inorder_leaf_filter* m_leaf_filter = nullptr;
     // (node, dep) pairs whose actual insertion was skipped by the filter in this pass
-    std::set<std::pair<const program_node*, const program_node*>> m_skipped_edges;
+    // Only membership is queried (never iterated), so hash based lookup keeps outputs independent of container order.
+    struct skipped_edge_hash {
+        size_t operator()(const std::pair<const program_node*, const program_node*>& e) const noexcept {
+            auto mix = [](uint64_t x) {
+                x ^= x >> 33;
+                x *= 0xff51afd7ed558ccdULL;
+                x ^= x >> 33;
+                x *= 0xc4ceb9fe1a85ec53ULL;
+                x ^= x >> 33;
+                return x;
+            };
+            return static_cast<size_t>(mix(reinterpret_cast<uintptr_t>(e.first)) * 31 + mix(reinterpret_cast<uintptr_t>(e.second)));
+        }
+    };
+    std::unordered_set<std::pair<const program_node*, const program_node*>, skipped_edge_hash> m_skipped_edges;
 
     // The four real insertion points of add_memory_dependency go through here (C2): lora x2 and the two of the final branch. Only the
     // insertion is replaced, the recursion around it is untouched.
     void insert_edge(program_node* node, program_node* dep) {
         if (m_leaf_filter != nullptr && m_leaf_filter->skip_insert(*node, *dep)) {
+            if (m_skipped_edges.empty()) {
+                m_skipped_edges.reserve(4096);
+            }
             m_skipped_edges.insert({node, dep});
             return;
         }
