@@ -1832,10 +1832,9 @@ public:
         std::vector<uint32_t> experts;
         if (split_les || compare) {
             experts.resize(token_num * static_cast<size_t>(max_topk));
+            stream.wait_for_events(events);
             if (stream.get_queue_type() == cldnn::QueueTypes::in_order) {
                 stream.finish();
-            } else {
-                stream.wait_for_events(events);
             }
             scratch.topk_id->copy_to(stream, experts.data(), 0, 0, experts.size() * sizeof(uint32_t), true);
         }
@@ -2910,7 +2909,10 @@ public:
                                     num_actually_used_experts,
                                     events)) {
             if (_weight_provider->is_offloaded()) {
-                if (instance.get_network().get_config().get_moe_lookahead_prefetch() && !_has_shared_expert && token_num > batched_gemv_threshold) {
+                const auto* prefill_waves_env = std::getenv("MOE_LES_PREFILL_WAVES");
+                const bool enable_prefill_waves = prefill_waves_env && std::string_view(prefill_waves_env) == "1";
+                if (enable_prefill_waves && instance.get_network().get_config().get_moe_lookahead_prefetch() && !_has_shared_expert &&
+                    token_num > batched_gemv_threshold) {
                     const auto is_u4 = [&](MOE3GemmInputIndex index) {
                         return instance.input_memory_ptr(static_cast<size_t>(index))->get_layout().data_type == data_types::u4;
                     };
