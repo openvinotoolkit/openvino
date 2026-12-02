@@ -825,11 +825,12 @@ bool AdaptToGenAI::run_on_model(const std::shared_ptr<ov::Model>& model) {
     auto logits_src = old_result->input_value(0);
 
     // genai's gather/slice-before-matmul only finds the LM head as Result <- MatMul (optionally
-    // behind Add / Transpose / Divide -> Tanh -> Multiply) with a rank-3 input. Without it, PA
+    // behind Add / Transpose / [Multiply ->] Divide -> Tanh -> Multiply) with a rank-3 input. Without it, PA
     // prefill projects every prompt token to vocab, which exhausts GPU memory at long context.
     std::shared_ptr<v0::MatMul> lm_head;
     std::vector<std::shared_ptr<ov::Node>> head_chain;  // ops between the head and the Result
-    for (auto out = logits_src; head_chain.size() < 4;) {
+    constexpr size_t max_head_chain = 5;
+    for (auto out = logits_src; head_chain.size() < max_head_chain;) {
         const auto node = out.get_node_shared_ptr();
         if ((lm_head = ov::as_type_ptr<v0::MatMul>(node))) {
             break;
@@ -861,15 +862,15 @@ bool AdaptToGenAI::run_on_model(const std::shared_ptr<ov::Model>& model) {
             make_shared<v1::Reshape>(lm_head->input_value(0), hidden_3d_shape, false);  // [batch, seq, hidden]
         lm_head->input(0).replace_source_output(hidden_3d);
         lm_head->revalidate_and_infer_types();
-        // Softcap (x * (1/cap) -> tanh -> * cap): scalar constants keep the chain rank-3, and the
-        // first scale becomes x / cap, the form genai matches (MatMul -> Divide -> Tanh).
+        // Softcap: scalar constants keep the chain rank-3, and the scale feeding Tanh becomes x / cap.
         for (auto it = head_chain.rbegin(); it != head_chain.rend(); ++it) {
             auto node = *it;
             if (ov::is_type<v1::Multiply>(node)) {
                 const auto c = ov::as_type_ptr<v0::Constant>(node->get_input_node_shared_ptr(1));
                 if (c && ov::shape_size(c->get_shape()) == 1) {
                     const float value = c->cast_vector<float>()[0];
-                    const bool first_scale = it == head_chain.rbegin() && head_chain.size() == 3;
+                    const bool first_scale =
+                        std::next(it) != head_chain.rend() && ov::is_type<v0::Tanh>(*std::next(it));
                     const auto scalar =
                         v0::Constant::create(c->get_element_type(), {}, {first_scale ? 1.0f / value : value});
                     if (first_scale) {
