@@ -98,7 +98,7 @@ topology make_plain_topology(engine& eng, int blocks, int depth) {
 }
 
 // Negative variant: the sum dependency is a concat holder. S_b = concat(act(prev), act(prev)); res_b = p_b + S_b; prev_{b+1} = FC(res_b) (2k -> k).
-topology make_concat_topology(engine& eng, int blocks, int depth) {
+[[maybe_unused]] topology make_concat_topology(engine& eng, int blocks, int depth) {
     topology t;
     t.add(input_layout("in", layout{ov::PartialShape{16, 32}, data_types::f32, format::bfyx}));
     std::string prev = "in";
@@ -131,7 +131,7 @@ size_t count_frozen_sums(program& prog) {
 }
 
 // Restrictions by node id (uids differ between programs): same content as program::get_memory_dependencies_string() with uids mapped to ids.
-std::string memdeps_by_id(program& prog) {
+[[maybe_unused]] std::string memdeps_by_id(program& prog) {
     std::map<size_t, std::string> id_of;
     for (const auto* n : prog.get_processing_order())
         id_of[n->get_unique_id()] = n->id();
