@@ -44,11 +44,6 @@ private:
         std::vector<MemoryPtr> innerView;
     };
 
-    /*
-    innerArgs : holds `view` (modified by update()) for SRC(after gathering) and DST(to be scattered) in Scratchpad.
-    lhs_scratch : holds `view` for lhspacking in scratchpad
-    kernels : the corresponding kai kernel used for matrix multiplication
-    */
     struct ParallelWorkItem {
         std::vector<MemoryArgs> innerArgs;
         std::vector<MemoryPtr> lhs_scratch;
@@ -61,9 +56,6 @@ private:
         }
     };
 
-    // Scratchpad with one slot per expert that gets rows: [packed LHS | src rows | dst rows] for a block of up to
-    // blockRows rows. The scratchpad is shared between nodes and moves when another node grows it, so execute()
-    // recreates the slot views every time.
     struct Scratchpad {
         MemoryPtr memory;
         MemoryDescPtr lhsDesc;

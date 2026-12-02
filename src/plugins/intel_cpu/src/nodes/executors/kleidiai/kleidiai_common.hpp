@@ -18,7 +18,7 @@
 #include "nodes/executors/memory_arguments.hpp"
 namespace ov::intel_cpu::kai_common {
 
-// Each tag corresponds to one KernelInetrface below
+// Each tag corresponds to one Kernel Interface below
 enum class KAIKernelTag : std::uint8_t {
     F32_NEON_MLA,
     F32_I8_NEON_CHANNEL_SYM,
