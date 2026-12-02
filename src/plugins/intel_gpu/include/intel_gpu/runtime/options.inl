@@ -58,6 +58,7 @@ OV_CONFIG_RELEASE_OPTION(ov::intel_gpu, offload_ratio, 0, "Percentage (0-100) of
 OV_CONFIG_RELEASE_OPTION(ov::intel_gpu, moe_lookahead_prefetch, false, "Enable decode lookahead expert prefetching")
 OV_CONFIG_RELEASE_OPTION(ov::intel_gpu, les_predictor, nullptr, "LES expert predictor model. Null uses the next-layer router as the predictor")
 OV_CONFIG_RELEASE_OPTION(ov, enable_weightless, false, "Enable/Disable weightless blob")
+OV_CONFIG_RELEASE_INTERNAL_OPTION(ov::intel_gpu, export_hsm_format, false, "Select HSM instead of legacy compiled-model payload export")
 
 OV_CONFIG_RELEASE_INTERNAL_OPTION(ov::intel_gpu, enable_zero_copy_cache_load, false, "Enable/Disable zero-copy mode for model cache blob load")
 OV_CONFIG_RELEASE_INTERNAL_OPTION(ov::intel_gpu, shape_predictor_settings, {10, 16 * 1024, 2, 1.1f}, "Preallocation settings")
