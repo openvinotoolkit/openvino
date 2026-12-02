@@ -4,7 +4,6 @@
 
 #include "openvino/op/multi_head_latent_attention.hpp"
 
-#include "core/null_node.hpp"
 #include "core/operator_set.hpp"
 #include "exceptions.hpp"
 #include "openvino/op/constant.hpp"
@@ -62,13 +61,7 @@ ov::OutputVector multi_head_latent_attention(const ov::frontend::onnx::Node& nod
                      "MultiHeadLatentAttention requires positive num_heads, v_head_size and scale and a "
                      "non-negative v_offset");
 
-    const auto mla = std::make_shared<ov::op::internal::MultiHeadLatentAttention>(inputs, config);
-    ov::OutputVector results{mla->output(0)};
-    const auto& output_names = node.get_output_names();
-    if (output_names.size() > 1) {
-        results.push_back(output_names[1].get().empty() ? std::make_shared<NullNode>()->output(0) : mla->output(1));
-    }
-    return results;
+    return std::make_shared<ov::op::internal::MultiHeadLatentAttention>(inputs, config)->outputs();
 }
 
 ONNX_OP("MultiHeadLatentAttention",
