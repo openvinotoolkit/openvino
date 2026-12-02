@@ -362,6 +362,7 @@ private:
     }
 
     void build_primitive(const ExecutionConfig& config) {
+        _disallow_runtime_compilation = config.get_disallow_runtime_compilation() && !_engine->is_hw_free();
         auto cache_outpath = get_cache_directory(config);
 
         if (!config.get_allow_new_shape_infer() || _engine->is_hw_free()) {
@@ -369,11 +370,11 @@ private:
         }
 
         if (cache_outpath.empty()) {
-            _prim = PrimType(_pd);
+            _prim = make_primitive_from_blob({});
         } else {
             std::vector<uint8_t> key = _pd.get_cache_blob_id();
             if (key.empty()) {  // runtime does not support cache blobs (e.g. SYCL)
-                _prim = PrimType(_pd);
+                _prim = make_primitive_from_blob({});
                 return;
             }
             assert(!key.empty());
@@ -385,7 +386,7 @@ private:
             }
 
             if (cache.empty()) {
-                _prim = PrimType(_pd);
+                _prim = make_primitive_from_blob({});
                 cache = _prim.get_cache_blob();
 
                 {
