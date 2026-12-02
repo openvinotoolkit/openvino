@@ -1,0 +1,46 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-02-20-33-52-211-46941624433",
+  "timestamp": "2026-12-02T20:33:52Z",
+  "run_id": "46941624433",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/46941624433",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "pr_number": "40589",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40589",
+  "author": "mryzhov",
+  "category": "Network",
+  "title": "PyTorch LLM model-hub test fails: Hugging Face proxy drops connection (RemoteProtocolError)",
+  "signature": "remoteprotocolerror server disconnected without sending a response|Network",
+  "signature_hash": "6ca45aa965b378ca",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "PyTorch Models tests / PyTorch Models tests",
+      "conclusion": "failure",
+      "symptom": "test_convert_model_precommit[CPU-gpt2-openai-community/gpt2] failed in the 'PyTorch LLM Model Tests' step: snapshot_download metadata GET was disconnected by the server (httpx RemoteProtocolError); the other 6 LLM cases passed."
+    },
+    {
+      "name": "ci/gha_overall_status",
+      "conclusion": "failure",
+      "symptom": "Aggregate status step exits 1 because the PyTorch Models tests job failed; no independent root cause."
+    }
+  ],
+  "key_errors": [
+    "2026-12-02T19:29:38.4056234Z E           RemoteProtocolError: Server disconnected without sending a response.",
+    "install/tests/model_hub_tests/models_hub_common/multiprocessing_utils.py:73: ProcessError",
+    "FAILED install/tests/model_hub_tests/pytorch/test_llm.py::TestLLMModel::test_convert_model_precommit[CPU-gpt2-openai-community/gpt2] - multiprocessing.context.ProcessError:",
+    "install/tests/model_hub_tests/pytorch/test_llm.py:453 load_model -> snapshot_download -> hf_api.model_info -> httpx _send_single_request",
+    "Captured stderr: Request ...: GET http://hf-proxy.hf-proxy.svc.cluster.local/api/models/openai-community/gpt2/revision/main (authenticated: True)",
+    "============ 1 failed, 6 passed, 31 deselected in 154.63s (0:02:34) ============"
+  ],
+  "root_cause": "The gpt2 precommit case calls snapshot_download('openai-community/gpt2') via load_model (test_llm.py:449-453). The metadata GET to the CI Hugging Face proxy was accepted and then closed by the server before any response, so httpx raised RemoteProtocolError. load_model is decorated with @retry(3, exceptions=(OSError,), delay=1) (test_llm.py:448). Per httpx's exception hierarchy, RemoteProtocolError derives from TransportError, not OSError, so the retry wrapper did not re-attempt; the failing pytest output contains no 'Attempt N of 3' lines. One transient disconnect therefore failed the case. The PR changes only .github/workflows/windows_conditional_compilation.yml, which is not on this code path. Classification: transient network/proxy-side connection drop.",
+  "reproduction_steps": "N/A - the disconnect is produced by the CI Hugging Face proxy at run time and is not reproducible outside CI. To exercise the retry path locally, mock snapshot_download to raise httpx.RemoteProtocolError and observe that load_model does not retry.",
+  "recommended_actions": [
+    "Remediation requested for this run (re-run failed jobs or re-queue, decided by the remediation job at run time); no code change is required for this occurrence.",
+    "In install/tests/model_hub_tests/pytorch/test_llm.py:448, widen the retry on load_model to also retry httpx/huggingface_hub transport errors (for example httpx.TransportError) with a bounded backoff, instead of only OSError with delay=1.",
+    "Consider one shared, bounded-retry helper for Hugging Face Hub calls in models_hub_common so every model-hub test handles transient proxy disconnects the same way.",
+    "Review hf-proxy health: two other merge-queue runs today (46895778769, 46897268372) failed on hf-proxy metadata calls (HTTP 429), so this path is a recurring source of transient failures."
+  ],
+  "prevention_strategies": "Treat transport-level disconnects and HTTP 429 from the model-hub proxy as retryable with bounded backoff in test fixtures, and resolve each model snapshot once per job rather than once per parametrized case.",
+  "historical_context": "Signature 6ca45aa965b378ca is new: no prior pattern record or investigation contains 'Server disconnected without sending a response'. Same-day investigations for the Hugging Face proxy (signature 391fe92c2ec33482, HTTP 429 quota, runs 46895778769 and 46897268372) hit the same download path but a different signature, so they are not counted here."
+}

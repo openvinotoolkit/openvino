@@ -1,0 +1,20 @@
+{
+  "schema_version": "1.0",
+  "signature": "remoteprotocolerror server disconnected without sending a response|Network",
+  "signature_hash": "6ca45aa965b378ca",
+  "title": "PyTorch LLM model-hub test fails: Hugging Face proxy drops connection (RemoteProtocolError)",
+  "category": "Network",
+  "count": 1,
+  "first_seen": "2026-12-02T20:33:52Z",
+  "last_seen": "2026-12-02T20:33:52Z",
+  "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/46941624433"
+  ],
+  "affected_prs": [
+    "https://github.com/openvinotoolkit/openvino/pull/40589"
+  ],
+  "recent_timestamps": [
+    "2026-12-02T20:33:52Z"
+  ],
+  "rerun_search_string": "RemoteProtocolError: Server disconnected without sending a response"
+}

@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 511,
+  "total": 512,
   "entries": [
     {
       "investigation_id": "2026-06-11-19-02-43-000-27365701077",
@@ -5540,6 +5540,17 @@
       "category": "External Service",
       "signature_hash": "391fe92c2ec33482",
       "pr_number": "40419"
+    },
+    {
+      "investigation_id": "2026-12-02-20-33-52-211-46941624433",
+      "run_id": "46941624433",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/46941624433",
+      "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+      "timestamp": "2026-12-02T20:33:52Z",
+      "title": "PyTorch LLM model-hub test fails: Hugging Face proxy drops connection (RemoteProtocolError)",
+      "category": "Network",
+      "signature_hash": "6ca45aa965b378ca",
+      "pr_number": "40589"
     }
   ]
 }
