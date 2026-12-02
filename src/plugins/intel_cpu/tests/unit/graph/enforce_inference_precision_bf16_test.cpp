@@ -134,12 +134,27 @@ std::shared_ptr<ov::Model> create_rope_angles_model() {
 
 }  // namespace
 
-// Under bf16, DisableFP16CompForRopeAngles marks the angle chain only (no Converts): Node reads the disabled f16
-// conversion as "keep the original precision", which EnforceInferencePrecision honors node by node. The angles stay
-// f32, while the rotation of q and the projection are enforced to bf16.
+// Under bf16, DisableFP16CompForRopeAngles marks the angle chain with the (f32, f16) form (rt_info only): Node reads it
+// as "keep the original precision", which EnforceInferencePrecision honors node by node. The angles stay f32, while the
+// rotation of q and the projection are enforced to bf16.
 TEST(EnforceInferencePrecisionBF16Test, KeepsRopeAnglesMarkedByDisableFP16CompForRopeAngles) {
     const auto model = create_rope_angles_model();
-    ov::pass::DisableFP16CompForRopeAngles(false).run_on_model(model);
+    const auto nodes = model->get_ordered_ops().size();
+    EXPECT_FALSE(ov::pass::DisableFP16CompForRopeAngles().run_on_model(model));
+    EXPECT_EQ(model->get_ordered_ops().size(), nodes);
+    for (const auto& node : model->get_ordered_ops()) {
+        const auto& name = node->get_friendly_name();
+        // the node-local form only: disable_conversion(node, f16) would be propagated by
+        // MarkSugraphsToKeepInMixedPrecision (run inside ConvertPrecision)
+        EXPECT_FALSE(ov::is_conversion_disabled(node, ov::element::f16)) << name;
+        const bool angle = name == "positions" || name == "angles" || name == "table" || name == "cos" || name == "sin";
+        if (angle) {
+            EXPECT_TRUE(ov::is_conversion_disabled(node, ov::element::f32, ov::element::f16)) << name;
+        }
+        if (name == "q_rot_c" || name == "rotated" || name == "projection") {
+            EXPECT_FALSE(ov::is_conversion_disabled(node, ov::element::f32, ov::element::f16)) << name;
+        }
+    }
 
     Config config;
     config.inferencePrecision = ov::element::bf16;
@@ -149,7 +164,10 @@ TEST(EnforceInferencePrecisionBF16Test, KeepsRopeAnglesMarkedByDisableFP16CompFo
     graph.Init(model, context);
 
     for (const auto& name : {"table", "cos", "sin"}) {
-        expect_node_precision(find_graph_node_by_name(graph, name), ov::element::f32);
+        const auto node = find_graph_node_by_name(graph, name);
+        ASSERT_NE(node, nullptr) << name;
+        expect_node_precision(node, ov::element::f32);
+        EXPECT_TRUE(node->keepOrigPrecision()) << name;
     }
     // the input of the angle Multiply is the integer positions when the Convert is fused into it; q stays f32 at the
     // input of the rotation, as a model input read by an Eltwise
@@ -161,6 +179,9 @@ TEST(EnforceInferencePrecisionBF16Test, KeepsRopeAnglesMarkedByDisableFP16CompFo
     expect_output_precision("positions", ov::element::f32);
     expect_output_precision("angles", ov::element::f32);
     for (const auto& name : {"q_rot_c", "rotated", "projection"}) {
+        const auto node = find_graph_node_by_name(graph, name);
+        ASSERT_NE(node, nullptr) << name;
         expect_output_precision(name, ov::element::bf16);
+        EXPECT_FALSE(node->keepOrigPrecision()) << name;
     }
 }

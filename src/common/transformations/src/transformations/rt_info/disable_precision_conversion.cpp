@@ -4,6 +4,7 @@
 
 #include "transformations/rt_info/disable_precision_conversion.hpp"
 
+#include <algorithm>
 #include <sstream>
 
 #include "openvino/util/common_util.hpp"
@@ -52,21 +53,23 @@ void ov::disable_conversion(const std::shared_ptr<Node>& node,
     }
 }
 
-void ov::copy_disabled_conversions(const NodeVector& from, const NodeVector& to) {
-    for (const auto& source : from) {
-        const auto& rt_info = source->get_rt_info();
+void ov::copy_disabled_conversion(const NodeVector& from,
+                                  const NodeVector& to,
+                                  const element::Type& from_type,
+                                  const element::Type& to_type) {
+    const auto has_entry = [&](const std::shared_ptr<Node>& node) {
+        const auto& rt_info = node->get_rt_info();
         const auto it = rt_info.find(DisablePrecisionConversion::get_type_info_static());
         if (it == rt_info.end()) {
-            continue;
+            return false;
         }
-        // a copy: a target may be the source itself
-        const auto disabled = it->second.as<DisablePrecisionConversion>().m_disabled_precisions;
-        for (const auto& [from_type, to_types] : disabled) {
-            for (const auto& target : to) {
-                for (const auto& to_type : to_types) {
-                    disable_conversion(target, from_type, to_type);
-                }
-            }
+        const auto& disabled = it->second.as<DisablePrecisionConversion>().m_disabled_precisions;
+        const auto from_it = disabled.find(from_type);
+        return from_it != disabled.end() && from_it->second.count(to_type) != 0;
+    };
+    if (std::any_of(from.begin(), from.end(), has_entry)) {
+        for (const auto& node : to) {
+            disable_conversion(node, from_type, to_type);
         }
     }
 }

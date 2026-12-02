@@ -2758,8 +2758,6 @@ TEST_F(TransformationTestsF, ConvertToROPE_SliceAssign_I32Indices) {
 
 namespace {
 
-// Two layers recompute the same Llama cos/sin tables, kept in f32 and converted to f16 before the Unsqueeze (e.g. by
-// DisableFP16CompForRopeAngles and ConvertPrecision). With shared, the second layer reads the tables of the first one.
 // The Llama cos/sin tables of a layer, Unsqueezed for the heads: inv_freq * Broadcast(1) -> MatMul(positions) ->
 // Transpose -> Concat -> Cos/Sin, converted to f16 when converted is set.
 std::pair<std::shared_ptr<ov::Node>, std::shared_ptr<ov::Node>>
@@ -2782,6 +2780,8 @@ make_cos_sin_tables(const ov::Output<ov::Node>& positions, const ov::Output<ov::
     return {std::make_shared<v0::Unsqueeze>(cos, head_axis), std::make_shared<v0::Unsqueeze>(sin, head_axis)};
 }
 
+// Two layers recompute the same Llama cos/sin tables, kept in f32 and converted to f16 before the Unsqueeze (e.g. by
+// DisableFP16CompForRopeAngles and ConvertPrecision). With shared, the second layer reads the tables of the first one.
 std::shared_ptr<ov::Model> make_converted_cos_sin_layers(bool shared) {
     auto position_ids = std::make_shared<v0::Parameter>(ov::element::i64, ov::PartialShape{1, -1});
     auto target_shape = std::make_shared<v0::Parameter>(ov::element::i64, ov::PartialShape{3});

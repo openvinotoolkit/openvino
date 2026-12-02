@@ -22,17 +22,6 @@ public:
     MarkFloatingPointRange();
 };
 
-/**
- * @brief Whether MarkFloatingPointRange starts a range path at the node (a Range with a floating-point output), marking
- * it and the producers of its inputs.
- */
-TRANSFORMATIONS_API bool is_floating_point_range(const std::shared_ptr<Node>& node);
-
-/**
- * @brief Whether MarkFloatingPointRange continues a range path through the node, when one of its inputs is on the path.
- */
-TRANSFORMATIONS_API bool propagates_range_path(const std::shared_ptr<Node>& node);
-
 OPENVINO_API void mark_range_path(const std::shared_ptr<Node>& node);
 OPENVINO_API bool is_range_path(const std::shared_ptr<const Node>& node);
 OPENVINO_API void erase_range_path(const std::shared_ptr<Node>& node);

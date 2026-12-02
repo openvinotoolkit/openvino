@@ -154,14 +154,14 @@ ov::intel_cpu::AlignMatMulInputRanks::AlignMatMulInputRanks() {
             // (in case initial node was an output node)
             squeeze_output->set_friendly_name(matmul->get_friendly_name());
             ov::copy_runtime_info(matmul, new_ops);
-            // not copied by copy_runtime_info
-            ov::copy_disabled_conversions({matmul}, new_ops);
+            // the node-local f32 mark of DisableFP16CompForRopeAngles, not copied by copy_runtime_info
+            ov::copy_disabled_conversion({matmul}, new_ops, ov::element::f32, ov::element::f16);
             ov::replace_node(matmul, squeeze_output);
         } else {
             matmul_new->set_friendly_name(matmul->get_friendly_name());
             ov::copy_runtime_info(matmul, new_ops);
-            // not copied by copy_runtime_info
-            ov::copy_disabled_conversions({matmul}, new_ops);
+            // the node-local f32 mark of DisableFP16CompForRopeAngles, not copied by copy_runtime_info
+            ov::copy_disabled_conversion({matmul}, new_ops, ov::element::f32, ov::element::f16);
             ov::replace_node(matmul, matmul_new);
         }
 

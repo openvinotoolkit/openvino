@@ -14,7 +14,6 @@
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/squeeze.hpp"
 #include "openvino/op/unsqueeze.hpp"
-#include "openvino/pass/pattern/matcher.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
 #include "transformations/rt_info/disable_precision_conversion.hpp"
 #include "transformations/utils/utils.hpp"
@@ -24,32 +23,6 @@ namespace v1 = ov::op::v1;
 namespace v4 = ov::op::v4;
 
 namespace ov::pass {
-
-namespace {
-
-// the operations a range path goes through
-std::shared_ptr<Node> make_range_propagating_nodes() {
-    return pattern::wrap_type<v0::Convert,
-                              v1::Greater,
-                              v1::GreaterEqual,
-                              v1::Less,
-                              v1::LessEqual,
-                              v1::Reshape,
-                              v4::Range,
-                              v0::Squeeze,
-                              v0::Unsqueeze>();
-}
-
-}  // namespace
-
-bool is_floating_point_range(const std::shared_ptr<Node>& node) {
-    const auto range = ov::as_type_ptr<v4::Range>(node);
-    return range && range->get_output_type().is_real();
-}
-
-bool propagates_range_path(const std::shared_ptr<Node>& node) {
-    return pattern::Matcher(make_range_propagating_nodes()).match(node->output(0));
-}
 
 void mark_range_path(const std::shared_ptr<Node>& node) {
     node->get_rt_info().emplace("range_path", true);
@@ -67,7 +40,15 @@ void erase_range_path(const std::shared_ptr<Node>& node) {
 MarkFloatingPointRange::MarkFloatingPointRange() {
     MATCHER_SCOPE(MarkFloatingPointRange);
     // through these nodes
-    const auto range_propagating_nodes = make_range_propagating_nodes();
+    const auto range_propagating_nodes = pattern::wrap_type<v0::Convert,
+                                                            v1::Greater,
+                                                            v1::GreaterEqual,
+                                                            v1::Less,
+                                                            v1::LessEqual,
+                                                            v1::Reshape,
+                                                            v4::Range,
+                                                            v0::Squeeze,
+                                                            v0::Unsqueeze>();
 
     ov::matcher_pass_callback callback = [=](pattern::Matcher& m) {
         const auto& node = m.get_match_root();
@@ -76,12 +57,13 @@ MarkFloatingPointRange::MarkFloatingPointRange() {
 
         bool is_changed = false;
 
-        if (is_floating_point_range(node)) {
+        auto range = ov::as_type_ptr<v4::Range>(node);
+        if (range && range->get_output_type().is_real()) {
             mark_range_path(node);
             ov::disable_conversion(node, element::f16);
 
             // mark inputs as well
-            for (const auto& range_input : node->input_values()) {
+            for (const auto& range_input : range->input_values()) {
                 ov::disable_conversion(range_input.get_node_shared_ptr(), element::f16);
             }
             is_changed = true;

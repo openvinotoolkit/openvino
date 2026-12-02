@@ -294,13 +294,14 @@ public:
 
 }  // namespace
 
-// The Reshape that replaces a Transpose keeps the disabled precision conversions of the Transpose (not copied by
-// copy_runtime_info), e.g. the marks of an angle table kept in f32.
-TEST_F(TransposeToReshapeDisabledConversionsTest, KeepsDisabledConversions) {
+// The Reshape that replaces a Transpose keeps its node-local (f32, f16) mark (not copied by copy_runtime_info), e.g. of
+// an angle table kept in f32 by DisableFP16CompForRopeAngles. The other forms are not copied, as without that pass.
+TEST_F(TransposeToReshapeDisabledConversionsTest, KeepsNodeLocalF16Mark) {
     {
         auto data = std::make_shared<opset3::Parameter>(element::f32, Shape{1, 4, 8});
         auto transpose =
             std::make_shared<opset3::Transpose>(data, opset3::Constant::create(element::i64, Shape{3}, {1, 0, 2}));
+        disable_conversion(transpose, element::f32, element::f16);
         disable_conversion(transpose, element::f16);
         disable_conversion(transpose, element::f32, element::bf16);
         auto relu = std::make_shared<opset3::Relu>(transpose);
@@ -311,8 +312,7 @@ TEST_F(TransposeToReshapeDisabledConversionsTest, KeepsDisabledConversions) {
         auto data = std::make_shared<opset3::Parameter>(element::f32, Shape{1, 4, 8});
         auto reshape =
             std::make_shared<opset3::Reshape>(data, opset3::Constant::create(element::i64, Shape{3}, {4, 1, 8}), true);
-        disable_conversion(reshape, element::f16);
-        disable_conversion(reshape, element::f32, element::bf16);
+        disable_conversion(reshape, element::f32, element::f16);
         auto relu = std::make_shared<opset3::Relu>(reshape);
         model_ref = std::make_shared<ov::Model>(OutputVector{relu}, ParameterVector{data});
     }

@@ -218,6 +218,7 @@ ConvertFullyConnectedToFullyConnectedCompressed::ConvertFullyConnectedToFullyCon
         if (ov::is_conversion_disabled(fc, element::f16)) {
             ov::disable_conversion(new_fc, element::f16);
         }
+        ov::copy_disabled_conversion({fc}, {new_fc}, element::f32, element::f16);
         if (ov::is_conversion_disabled(fc, element::f32, element::bf16)) {
             ov::disable_conversion(new_fc, element::f32, element::bf16);
         }

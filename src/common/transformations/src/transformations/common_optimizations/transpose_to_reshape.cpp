@@ -111,8 +111,8 @@ TransposeToReshape::TransposeToReshape() {
 
         reshape_op->set_friendly_name(transpose->get_friendly_name());
         copy_runtime_info(transpose, new_ops);
-        // not copied by copy_runtime_info
-        copy_disabled_conversions({transpose}, {reshape_op});
+        // the node-local f32 mark of DisableFP16CompForRopeAngles, not copied by copy_runtime_info
+        copy_disabled_conversion({transpose}, {reshape_op}, element::f32, element::f16);
         replace_node(transpose, reshape_op);
         return true;
     };

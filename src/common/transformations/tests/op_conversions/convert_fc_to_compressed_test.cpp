@@ -20,6 +20,7 @@
 #include "openvino/pass/manager.hpp"
 #include "ov_ops/fully_connected.hpp"
 #include "ov_ops/fully_connected_compressed.hpp"
+#include "transformations/rt_info/disable_precision_conversion.hpp"
 
 namespace {
 struct ConvertFCToCompressedParams {
@@ -269,5 +270,54 @@ TEST_F(TransformationTestsF, ConvertFCToCompressedRank0ScaleZpWithTranspose) {
         auto fc_compressed =
             std::make_shared<ov::op::internal::FullyConnectedCompressed>(input, weights_t, bias, scale_const, zp_const);
         model_ref = std::make_shared<ov::Model>(ov::OutputVector{fc_compressed}, ov::ParameterVector{input});
+    }
+}
+
+// The disabled f16 conversion of the FullyConnected, in either form, is set on the FullyConnectedCompressed in the same
+// form (the flags are not copyable): the node-local disable_conversion(node, f32, f16) form is not turned into the
+// disable_conversion(node, f16) one, which MarkSugraphsToKeepInMixedPrecision would propagate.
+TEST(TransformationTests, ConvertFCToCompressedKeepsDisabledF16ConversionForm) {
+    for (const bool node_local : {true, false}) {
+        const auto compressed_type = ov::element::u8;
+        auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{10, 16});
+        auto weights_const = ov::op::v0::Constant::create(compressed_type, ov::Shape{16, 5}, {1});
+        auto wei_convert = std::make_shared<ov::op::v0::Convert>(weights_const, ov::element::f32);
+        auto zp_convert =
+            std::make_shared<ov::op::v0::Convert>(ov::op::v0::Constant::create(compressed_type, ov::Shape{}, {1}),
+                                                  ov::element::f32);
+        auto wei_sub = std::make_shared<ov::op::v1::Subtract>(wei_convert, zp_convert);
+        auto wei_scale =
+            std::make_shared<ov::op::v1::Multiply>(wei_sub,
+                                                   ov::op::v0::Constant::create(ov::element::f32, ov::Shape{}, {1}));
+        auto perm = ov::op::v0::Constant::create(ov::element::i32, ov::Shape{2}, std::vector<int32_t>{1, 0});
+        auto wei_t = std::make_shared<ov::op::v1::Transpose>(wei_scale, perm);
+        auto bias = std::make_shared<ov::op::v0::Constant>(ov::element::f32, ov::Shape{0});
+        auto fc = std::make_shared<ov::op::internal::FullyConnected>(input, wei_t, bias);
+        if (node_local) {
+            ov::disable_conversion(fc, ov::element::f32, ov::element::f16);
+        } else {
+            ov::disable_conversion(fc, ov::element::f16);
+        }
+        auto model = std::make_shared<ov::Model>(ov::OutputVector{fc}, ov::ParameterVector{input});
+
+        ov::pass::Manager manager;
+        manager.register_pass<ov::pass::ConvertFullyConnectedToFullyConnectedCompressed>(
+            std::vector<ov::element::Type>{ov::element::f32},
+            std::vector<ov::element::Type>{compressed_type});
+        manager.run_passes(model);
+
+        std::shared_ptr<ov::Node> compressed;
+        for (const auto& node : model->get_ordered_ops()) {
+            if (ov::is_type<ov::op::internal::FullyConnectedCompressed>(node)) {
+                compressed = node;
+            }
+        }
+        ASSERT_NE(compressed, nullptr) << node_local;
+        const auto& rt_info = compressed->get_rt_info();
+        const auto it = rt_info.find(ov::DisablePrecisionConversion::get_type_info_static());
+        ASSERT_NE(it, rt_info.end()) << node_local;
+        ov::DisabledPrecisionMap expected;
+        expected[node_local ? ov::element::f32 : ov::element::dynamic].insert(ov::element::f16);
+        EXPECT_EQ(it->second.as<ov::DisablePrecisionConversion>().m_disabled_precisions, expected) << node_local;
     }
 }
