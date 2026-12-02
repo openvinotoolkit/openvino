@@ -314,8 +314,7 @@ FullyConnectedHorizontalFusion::FullyConnectedHorizontalFusion(bool fuse_mlp_swi
         }
 
         std::shared_ptr<ov::Node> fused_bias;
-        const bool bias_folded = bias_nodes.size() == fc_nodes.size();
-        if (bias_folded) {
+        if (bias_nodes.size() == fc_nodes.size()) {
             fused_bias = concat_and_fold(bias_nodes, bias_rank - 1, "_fused_bias");
             if (!fused_bias) {
                 return false;
