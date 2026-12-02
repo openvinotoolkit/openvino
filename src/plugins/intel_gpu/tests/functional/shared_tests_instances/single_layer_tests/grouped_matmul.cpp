@@ -268,7 +268,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_GroupedMatMul_Compressed_f32_2d3d,
                          GroupedMatMulCompressedLayerTest_GPU::getTestCaseName);
 
 // With dynamic inference precision (also selected by ov::hint::ExecutionMode::ACCURACY) the activation type is kept
-// as is: f16 and f32 activations stay native, other types are decomposed.
+// as is: both f16 and f32 activations stay native.
 const ov::AnyMap dynamic_precision_config = {ov::hint::inference_precision(ov::element::dynamic)};
 
 INSTANTIATE_TEST_SUITE_P(smoke_GroupedMatMul_Compressed_DynamicPrecision_f32_2d3d,
