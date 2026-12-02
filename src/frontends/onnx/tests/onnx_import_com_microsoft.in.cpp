@@ -1685,6 +1685,19 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_multi_head_attention_11_custom_scale) 
     test_case.run_with_tolerance_as_fp(1e-4f);
 }
 
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_multi_head_attention_25_causal_padding) {
+    const auto model = convert_model("com.microsoft/multi_head_attention_25_causal_padding.onnx");
+    auto test_case = ov::test::TestCase(model, s_device);
+    test_case.add_input<float>({1.0f, 2.0f});
+    test_case.add_input<float>({1.0f, 2.0f});
+    test_case.add_input<float>({1.0f, 2.0f});
+    test_case.add_input<int>({0, 1});
+    test_case.add_expected_output<float>({1.0f, 1.9525741f});
+    test_case.add_expected_output<float>({1.0f, 1.9525741f});
+    test_case.add_expected_output<float>({0.0f, -1000.0f, 1.0f, 4.0f});
+    test_case.run_with_tolerance_as_fp(1e-5f);
+}
+
 OPENVINO_TEST(${BACKEND_NAME}, onnx_model_multi_head_attention_12_unidirectional) {
     auto model = convert_model("com.microsoft/multi_head_attention_12_unidirectional.onnx");
     auto test_case = test::TestCase(model, s_device);
@@ -2300,6 +2313,52 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_multi_head_attention_19_cache_bias) {
          0.197333f,  -0.550965f, -1.947071f, -0.335638f, -1.325481f, -0.174132f, -0.659972f, -0.141652f,
          1.895308f,  -0.216392f, -1.360164f, 0.633614f,  1.452875f,  -0.871034f});
 
+    test_case.run_with_tolerance_as_fp(1e-4f);
+}
+
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_multi_head_attention_20_cross_attn_bias) {
+    auto model = convert_model("com.microsoft/multi_head_attention_20_cross_attn_bias.onnx");
+    auto test_case = test::TestCase(model, s_device);
+    // Q: (1, 4, 6)
+    test_case.add_input<float>({-0.035826f, 1.564644f,  -2.619745f, -0.808494f, -0.501757f, 0.915402f,
+                                0.821903f,  0.087047f,  -0.299007f, 0.328751f,  -0.529760f, 0.513267f,
+                                0.091761f,  -1.987569f, -0.219672f, 0.097078f,  0.968645f,  -0.702053f,
+                                0.357113f,  1.477894f,  -0.518270f, -0.327662f, -0.392108f, -1.463515f});
+    // K: (1, 2, 4, 3)
+    test_case.add_input<float>({0.296120f,  0.261055f,  0.005113f,  -0.234587f, -1.415371f, -0.420645f,
+                                -0.342715f, -0.802277f, -0.161286f, 0.404051f,  1.886186f,  0.174578f,
+                                0.257550f,  -0.074446f, -1.918771f, -0.026514f, 0.060230f,  2.463242f,
+                                -0.192361f, 0.301547f,  -0.034712f, -1.168678f, 1.142823f,  0.751933f});
+    // V: (1, 2, 4, 3)
+    test_case.add_input<float>({0.791032f,  -0.909387f, 1.402794f,  -1.401851f, 0.586857f,  2.190456f,
+                                -0.990536f, -0.566298f, 0.099651f,  -0.503476f, -1.550663f, 0.068563f,
+                                -1.062304f, 0.473592f,  -0.919424f, 1.549934f,  -0.783253f, -0.322062f,
+                                0.813517f,  -1.230864f, 0.227460f,  1.307143f,  -1.607483f, 0.184634f});
+    // Bias: (18) -- only the Q portion (first 6 values) is applied; cross-attention K/V bias is assumed
+    // zero per ORT semantics (multihead_attention.cc: "we assume that bias for key and value are zeros").
+    test_case.add_input<float>({-1.584188f,
+                                -0.921880f,
+                                -1.485478f,
+                                0.448456f,
+                                0.559887f,
+                                -1.520577f,
+                                1.551526f,
+                                0.704305f,
+                                0.177998f,
+                                0.591930f,
+                                0.842607f,
+                                1.271139f,
+                                -0.742549f,
+                                0.999647f,
+                                -0.208352f,
+                                0.588757f,
+                                -0.206641f,
+                                1.173998f});
+    test_case.add_expected_output<float>(
+        Shape{1, 4, 6},
+        {-0.781590f, -0.352165f, 1.097216f,  0.205187f,  -0.552098f, -0.322804f, -0.972352f, -0.045881f,
+         1.349357f,  -0.399677f, -0.070023f, -0.588547f, -1.266015f, 0.293530f,  1.696338f,  -0.758861f,
+         0.205137f,  -0.754912f, -0.625855f, -0.566579f, 0.929292f,  -0.968015f, 0.389174f,  -0.865630f});
     test_case.run_with_tolerance_as_fp(1e-4f);
 }
 
