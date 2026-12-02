@@ -5,6 +5,7 @@
 #include <gtest/gtest.h>
 
 #include <memory>
+#include <ranges>
 #include <sstream>
 #include <string>
 #include <vector>
