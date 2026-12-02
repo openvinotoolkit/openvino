@@ -656,7 +656,8 @@ TEST_P(OVGetMetricPropsTest_CACHING_PROPERTIES, smoke_GetMetricAndPrintNoThrow) 
                                                                ov::hint::kv_cache_precision.name(),
                                                                ov::intel_gpu::weights_streaming_host_gather.name(),
                                                                ov::intel_gpu::weights_streaming_host_model_match.name(),
-                                                               ov::intel_gpu::runtime_type.name()};
+                                                               ov::intel_gpu::runtime_type.name(),
+                                                               ov::intel_gpu::export_hsm_format.name()};
 
     OV_ASSERT_NO_THROW(caching_properties = ie.get_property(target_device, ov::internal::caching_properties));
 
