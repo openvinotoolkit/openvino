@@ -3275,6 +3275,15 @@ public:
             if (layout.data_type == data_types::f16 && layout.format == format::bfyx && layout.count() == tokens * layout.get_shape().back() &&
                 layout.get_linear_size() == layout.count()) {
                 _lookahead->enter(instance.id());
+                if (_lookahead->cpu_predictor_enabled()) {
+                    if (const auto* next_layer = _lookahead->get_next_layer(&instance)) {
+                        const auto& dep = instance.dependencies().at(0).first;
+                        const auto& hidden_ready = dep->get_impl_params()->out_event;
+                        if (hidden_ready && _lookahead->predict(*next_layer, hidden, nullptr, hidden_ready)) {
+                            return;
+                        }
+                    }
+                }
                 auto ready = stream.enqueue_marker(events, true);
                 if (const auto* next_layer = _lookahead->get_next_layer(&instance)) {
                     _lookahead->predict(*next_layer, hidden, ready);

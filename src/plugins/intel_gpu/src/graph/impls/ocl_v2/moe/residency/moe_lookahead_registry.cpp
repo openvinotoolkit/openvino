@@ -8,8 +8,10 @@
 #include <limits>
 #include <sstream>
 
+#include "../moe_otd_runtime.hpp"
 #include "impls/ocl_v2/primitive_ocl_base.hpp"
 #include "intel_gpu/primitives/reorder.hpp"
+#include "openvino/runtime/threading/cpu_streams_executor.hpp"
 
 namespace ov::intel_gpu::ocl::moe {
 
@@ -44,6 +46,10 @@ void LookaheadContext::shutdown() noexcept {
         return;
     }
     m_prefetcher.reset();
+    if (m_cpu_executor) {
+        std::cerr << "LES_CPU_PREDICTOR submitted=" << m_cpu_predictions << " fallback=" << m_cpu_fallbacks << '\n';
+    }
+    m_cpu_executor.reset();
     try {
         m_compute_stream->finish();
     } catch (const std::exception& exception) {
@@ -197,7 +203,17 @@ void LookaheadContext::build_once(cldnn::network& network) {
                                 " vs ",
                                 target.hidden_size);
             }
-            m_predictor = std::make_unique<LesPredictor>(network, *predictor_model);
+            const auto* cpu_env = std::getenv("OV_GPU_LES_CPU_PREDICTOR");
+            const bool cpu = cpu_env != nullptr && std::string_view(cpu_env) == "1";
+            if (cpu) {
+                m_cpu_read_stream = moe_otd::create_copy_stream(network.get_engine(), network.get_config());
+                m_cpu_executor = std::make_shared<ov::threading::CPUStreamsExecutor>(ov::threading::IStreamsExecutor::Config{"LES predictor", 1, 1});
+                for (const auto& layer : m_layers) {
+                    const auto& producer = layer.moe_inst->dependencies().at(0).first;
+                    network.get_primitive(producer->id())->require_completion_event();
+                }
+            }
+            m_predictor = std::make_unique<LesPredictor>(network, *predictor_model, cpu);
             if (!m_previous_input.empty()) {
                 const ov::PartialShape shape{static_cast<int64_t>(m_previous_rows.size()),
                                              1,
@@ -302,17 +318,105 @@ std::shared_ptr<IExpertWeightProvider> LookaheadContext::bind(const cldnn::primi
     return provider;
 }
 
-void LookaheadContext::predict(const LookaheadLayerDesc& next_layer, const cldnn::memory::ptr& hidden, const cldnn::event::ptr& ready) {
+LookaheadReadback::Result LookaheadContext::predict_cpu(const LesPredictor::Head& head,
+                                                        size_t layer,
+                                                        const cldnn::memory::ptr& hidden,
+                                                        const cldnn::event::ptr& ready) {
+    auto& copy = dynamic_cast<cldnn::ocl::ocl_stream&>(*m_cpu_read_stream);
+    auto queue = copy.get_cl_queue();
+    const bool native_feedback = !m_previous_input.empty();
+    const auto previous = native_feedback ? m_network.get_primitive(m_previous_input)->output_memory_ptr() : head.previous;
+    const size_t rows = hidden->get_layout().count() / head.hidden;
+    const size_t top_k = m_predictor->top_k();
+    auto current_data = std::make_shared<std::vector<ov::float16>>(rows * head.hidden);
+    auto previous_data = std::make_shared<std::vector<float>>(native_feedback ? head.hidden : 0);
+    auto previous_half = std::make_shared<std::vector<ov::float16>>(head.hidden);
+    auto indices = std::make_shared<std::vector<uint32_t>>(rows * top_k);
+    auto dependencies = cldnn::ocl::utils::get_cl_events({ready});
+    if (dependencies.empty() || !hidden->buffer_ptr() || !previous || !previous->buffer_ptr()) {
+        return {};
+    }
+    const void* previous_ptr = previous->buffer_ptr();
+    if (native_feedback) {
+        const ov::Shape expected{m_previous_rows.size(), 1, head.hidden};
+        OPENVINO_ASSERT(previous->get_layout().get_shape() == expected && previous->get_layout().data_type == cldnn::data_types::f32,
+                        "Native LES feedback expects [exported layers, one sequence, hidden] FP32");
+        previous_ptr = static_cast<const float*>(previous_ptr) + m_previous_rows.at(layer) * head.hidden;
+    }
+    const auto previous_ready =
+        native_feedback ? (m_network.has_event(m_previous_input) ? m_network.get_primitive_event(m_previous_input) : nullptr) : head.previous_ready;
+    if (previous_ready) {
+        auto previous_events = cldnn::ocl::utils::get_cl_events({previous_ready});
+        if (previous_events.empty()) {
+            return {};
+        }
+        dependencies.insert(dependencies.end(), previous_events.begin(), previous_events.end());
+    }
+    cl::UserEvent completed(queue.getInfo<CL_QUEUE_CONTEXT>());
+    auto prediction_ready = std::make_shared<cldnn::ocl::ocl_event>(completed);
+    cl::Event current_read;
+    cl::Event previous_read;
+    try {
+        copy.get_usm_helper()
+            .enqueue_memcpy(queue, current_data->data(), hidden->buffer_ptr(), current_data->size() * sizeof(ov::float16), false, &dependencies, &current_read);
+        void* previous_destination = native_feedback ? static_cast<void*>(previous_data->data()) : previous_half->data();
+        copy.get_usm_helper().enqueue_memcpy(queue,
+                                             previous_destination,
+                                             previous_ptr,
+                                             head.hidden * (native_feedback ? sizeof(float) : sizeof(ov::float16)),
+                                             false,
+                                             &dependencies,
+                                             &previous_read);
+        m_compute_stream->flush();
+        copy.flush();
+        auto& compute = dynamic_cast<cldnn::ocl::ocl_stream&>(*m_compute_stream);
+        compute.enqueue_external_barrier({std::make_shared<cldnn::ocl::ocl_event>(current_read), std::make_shared<cldnn::ocl::ocl_event>(previous_read)});
+        m_cpu_executor->run([&head, current_data, previous_data, previous_half, indices, current_read, previous_read, completed, rows, top_k]() mutable {
+            try {
+                current_read.wait();
+                previous_read.wait();
+                std::copy(previous_data->begin(), previous_data->end(), previous_half->begin());
+                les_detail::predict_cpu(head.cpu_weights, head.cpu_bias, current_data->data(), previous_half->data(), rows, head.hidden, top_k, *indices);
+                completed.setStatus(CL_COMPLETE);
+            } catch (...) {
+                completed.setStatus(CL_EXEC_STATUS_ERROR_FOR_EVENTS_IN_WAIT_LIST);
+            }
+        });
+    } catch (...) {
+        m_compute_stream->flush();
+        copy.finish();
+        throw;
+    }
+    return {nullptr, nullptr, std::move(prediction_ready), std::move(indices)};
+}
+
+bool LookaheadContext::predict(const LookaheadLayerDesc& next_layer,
+                               const cldnn::memory::ptr& hidden,
+                               const cldnn::event::ptr& ready,
+                               const cldnn::event::ptr& hidden_ready) {
     if (!next_layer.is_supported || !next_layer.moe_inst) {
-        return;
+        return false;
     }
     const auto& target = next_layer.moe_inst->id();
     auto& state = m_predictions[target];
     if (state.consumed && !state.consumed->load(std::memory_order_acquire)) {
-        return;
+        return true;
     }
     auto result = [&]() -> LookaheadReadback::Result {
         if (auto* head = predictor_head(target)) {
+            if (m_cpu_executor) {
+                if (hidden_ready) {
+                    auto cpu_result = predict_cpu(*head, m_predictor_layers.at(target), hidden, hidden_ready);
+                    if (cpu_result.ready) {
+                        ++m_cpu_predictions;
+                        return cpu_result;
+                    }
+                }
+                if (!ready) {
+                    return {};
+                }
+                ++m_cpu_fallbacks;
+            }
             auto& stream = m_network.get_stream();
             stream.enqueue_barrier({ready});
             const size_t bytes = size_t{head->hidden} * sizeof(ov::float16);
@@ -344,9 +448,10 @@ void LookaheadContext::predict(const LookaheadLayerDesc& next_layer, const cldnn
 #endif
     }();
     if (!result.ready) {
-        return;
+        return false;
     }
     state = {hidden, ready, result.indices, result.weights, result.ready, std::make_shared<std::atomic<bool>>(true), false, result.cpu_indices, m_epoch};
+    return true;
 }
 
 void LookaheadContext::record_recall(const cldnn::primitive_id& id, const std::vector<uint32_t>& actual) {
@@ -355,7 +460,14 @@ void LookaheadContext::record_recall(const cldnn::primitive_id& id, const std::v
     if (layer == m_predictor_layers.end() || prediction == m_predictions.end() || prediction->second.epoch != m_epoch || !prediction->second.cpu_indices) {
         return;
     }
-    prediction->second.prediction_ready->wait();
+    if (!prediction->second.predicted_indices) {
+        auto* completion = dynamic_cast<cldnn::ocl::ocl_base_event*>(prediction->second.prediction_ready.get());
+        if (!completion || completion->get().getInfo<CL_EVENT_COMMAND_EXECUTION_STATUS>() != CL_COMPLETE) {
+            return;
+        }
+    } else {
+        prediction->second.prediction_ready->wait();
+    }
     const auto& predicted = *prediction->second.cpu_indices;
     auto& recall = m_recall[layer->second];
     recall.selections += actual.size();
@@ -395,13 +507,16 @@ void LookaheadContext::update_previous(const cldnn::primitive_id& id, const cldn
         }
     }
     const auto prediction = m_predictions.find(id);
-    if (prediction != m_predictions.end() && prediction->second.prediction_ready) {
+    if (prediction != m_predictions.end() && prediction->second.predicted_indices && prediction->second.prediction_ready) {
         dependencies.push_back(prediction->second.prediction_ready);
     }
     auto& stream = m_network.get_stream();
     stream.enqueue_barrier(dependencies);
     // The last row is the newest token of a prefill chunk.
-    head->previous->copy_from(stream, *hidden, layout.count() * sizeof(ov::float16) - row_bytes, 0, row_bytes, false);
+    auto previous_ready = head->previous->copy_from(stream, *hidden, layout.count() * sizeof(ov::float16) - row_bytes, 0, row_bytes, false);
+    if (m_cpu_executor) {
+        head->previous_ready = std::move(previous_ready);
+    }
 }
 
 void LookaheadContext::prefetch(const cldnn::primitive_inst* current_moe) {

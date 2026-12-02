@@ -30,11 +30,11 @@
 #include "program_node.h"
 
 // TODO: add generic interface for weights_reorder_params and get rid of this dependency
-#include "impls/ocl/kernel_selector_helper.h"
-
 #include <memory>
-#include <vector>
 #include <string>
+#include <vector>
+
+#include "impls/ocl/kernel_selector_helper.h"
 
 namespace cldnn {
 
@@ -50,8 +50,7 @@ class PrimitiveInstTestHelper;
 struct ImplementationManager;
 
 struct BufferDescriptor {
-    explicit BufferDescriptor(const layout& l, bool lockable = false, bool shareable = true)
-        : m_lockable(lockable), m_shareable(shareable), m_layout(l) {}
+    explicit BufferDescriptor(const layout& l, bool lockable = false, bool shareable = true) : m_lockable(lockable), m_shareable(shareable), m_layout(l) {}
     BufferDescriptor(const ov::PartialShape& shape, ov::element::Type type, bool lockable = false, bool shareable = true)
         : BufferDescriptor(layout(shape, type, format::bfyx), lockable, shareable) {}
     BufferDescriptor(size_t elements_count, ov::element::Type type, bool lockable = false, bool shareable = true)
@@ -67,10 +66,10 @@ struct BufferDescriptor {
 struct primitive_impl {
     primitive_impl() = default;
     explicit primitive_impl(const std::shared_ptr<WeightsReorderParams>& params, std::string kernel_name = "", bool is_dynamic = false)
-        : _weights_reorder_params(params), _kernel_name(kernel_name), _is_dynamic(is_dynamic) {
-    }
-    explicit primitive_impl(std::string kernel_name, bool is_dynamic = false) :
-        primitive_impl(nullptr, std::move(kernel_name), is_dynamic) {}
+        : _weights_reorder_params(params),
+          _kernel_name(kernel_name),
+          _is_dynamic(is_dynamic) {}
+    explicit primitive_impl(std::string kernel_name, bool is_dynamic = false) : primitive_impl(nullptr, std::move(kernel_name), is_dynamic) {}
     virtual ~primitive_impl() = default;
 
     virtual std::vector<BufferDescriptor> get_internal_buffer_descs(const kernel_impl_params& impl_params) const = 0;
@@ -79,11 +78,17 @@ struct primitive_impl {
     virtual void set_arguments(primitive_inst& instance) = 0;
     virtual void set_arguments(primitive_inst& instance, kernel_arguments_data& args) = 0;
     virtual event::ptr execute(const std::vector<event::ptr>& events, primitive_inst& instance) = 0;
-    const std::string& get_kernel_name() const { return _kernel_name; }
+    const std::string& get_kernel_name() const {
+        return _kernel_name;
+    }
 
     // class typed_primitive_gpu_impl override this with return false;
-    virtual bool is_cpu() const { return true; }
-    virtual bool is_onednn() const { return false; }
+    virtual bool is_cpu() const {
+        return true;
+    }
+    virtual bool is_onednn() const {
+        return false;
+    }
 
     // Recording captures GPU API calls made during execute()
     // Implementation supports replay only when captured calls remain valid and host side logic can be skipped.
@@ -91,23 +96,31 @@ struct primitive_impl {
     //  * Kernel dispatch logic depends on the tensor data instead of tensor shape
     //  * Results are calculated on the CPU
     // By default non-cpu implementations are considered to support replay.
-    virtual bool supports_replay() const { return !is_cpu(); }
+    virtual bool supports_replay() const {
+        return !is_cpu();
+    }
 
     // Whether this impl needs its inputs to be in host-accessible (lockable) memory.
     // Defaults to is_cpu(), because CPU impls typically read/write tensor data from the host.
     // Impls whose execute path only performs GPU-side USM operations (e.g. an enqueue_memcpy
     // between USM buffers) or that never touch tensor data (e.g. shape_of) should override
     // this to return false so their input producers are not forced to allocate lockable memory.
-    virtual bool requires_lockable_input() const { return is_cpu(); }
+    virtual bool requires_lockable_input() const {
+        return is_cpu();
+    }
     virtual void init_kernels(const kernels_cache& kernels_cache, const kernel_impl_params& params) = 0;
     virtual void init_by_cached_kernels(const kernels_cache& /*unused*/, std::vector<std::string>& cached_kernel_ids) {}
     virtual std::vector<std::string> get_cached_kernel_ids(const kernels_cache& /*unused*/) {
         return {};
     }
     virtual std::unique_ptr<primitive_impl> clone() const = 0;
-    virtual std::vector<std::shared_ptr<cldnn::kernel_string>> get_kernels_source() { return {}; }
+    virtual std::vector<std::shared_ptr<cldnn::kernel_string>> get_kernels_source() {
+        return {};
+    }
     virtual void reset_kernels_source() {}
-    virtual std::vector<kernel::ptr> get_kernels() const { return {}; }
+    virtual std::vector<kernel::ptr> get_kernels() const {
+        return {};
+    }
     virtual void save(cldnn::BinaryOutputBuffer& ob) const {
         ob << can_reuse_memory;
         ob << _kernel_name;
@@ -160,10 +173,14 @@ struct primitive_impl {
     bool can_reuse_memory = true;
     bool can_share_kernels = false;
 
-    void set_dynamic(bool val) { _is_dynamic = val; }
-    bool is_dynamic() const { return _is_dynamic; }
+    void set_dynamic(bool val) {
+        _is_dynamic = val;
+    }
+    bool is_dynamic() const {
+        return _is_dynamic;
+    }
 
-    virtual void update(primitive_inst& inst, const kernel_impl_params& impl_params) { }
+    virtual void update(primitive_inst& inst, const kernel_impl_params& impl_params) {}
 
     virtual bool requires_update(primitive_inst& inst, const kernel_impl_params& impl_params) const {
         OPENVINO_ASSERT(_is_dynamic, "[GPU] requires_update() is called for static shape implementation ", _kernel_name);
@@ -178,8 +195,12 @@ struct primitive_impl {
 
     virtual void set_kernels(cldnn::kernels_cache::compiled_kernels kernels) {}
 
-    bool need_weights_reorder() const { return _weights_reorder_params != nullptr; }
-    std::shared_ptr<WeightsReorderParams> get_weights_reorder_params() const { return _weights_reorder_params; }
+    bool need_weights_reorder() const {
+        return _weights_reorder_params != nullptr;
+    }
+    std::shared_ptr<WeightsReorderParams> get_weights_reorder_params() const {
+        return _weights_reorder_params;
+    }
 
     std::shared_ptr<kernel_impl_params> get_weights_reorder_kernel_params() const;
 
@@ -219,7 +240,7 @@ public:
     virtual ~primitive_inst() = default;
 
     const std::vector<std::pair<const primitive_inst*, int32_t>>& dependencies() const {
-        return reinterpret_cast<std::vector<std::pair<const primitive_inst*, int32_t>> const&>(_deps);
+        return reinterpret_cast<const std::vector<std::pair<const primitive_inst*, int32_t>>&>(_deps);
     }
 
     memory& dep_memory(size_t index) const {
@@ -230,46 +251,72 @@ public:
         auto dep = dependencies().at(index);
         return dep.first->output_memory_ptr(dep.second);
     }
-    memory& output_memory(size_t index = 0) const { return *_outputs[index]; }
-    memory::ptr output_memory_ptr(size_t index = 0) const { return _outputs[index]; }
-    size_t inputs_memory_count() const { return _inputs_memory_count; }
-    size_t outputs_memory_count() const { return _outputs_memory_count; }
+    memory& output_memory(size_t index = 0) const {
+        return *_outputs[index];
+    }
+    memory::ptr output_memory_ptr(size_t index = 0) const {
+        return _outputs[index];
+    }
+    size_t inputs_memory_count() const {
+        return _inputs_memory_count;
+    }
+    size_t outputs_memory_count() const {
+        return _outputs_memory_count;
+    }
     bool outputs_allocated() const {
         return !_outputs.empty() && std::all_of(_outputs.begin(), _outputs.end(), [](const auto& output) {
             return output != nullptr;
         });
     }
-    primitive_type_id type() const { return _type; }
-    const primitive_id& id() const { return _id; }
-    const primitive_id& org_id() const { return _org_id; }
-    bool can_be_optimized() const { return _can_be_optimized; }
+    primitive_type_id type() const {
+        return _type;
+    }
+    const primitive_id& id() const {
+        return _id;
+    }
+    const primitive_id& org_id() const {
+        return _org_id;
+    }
+    bool can_be_optimized() const {
+        return _can_be_optimized;
+    }
     void set_can_be_optimized(bool optimized) {
         // TODO: consolidate to _impl_param in the future
         _impl_params->_can_be_optimized = optimized;
-         this->_can_be_optimized = optimized;
+        this->_can_be_optimized = optimized;
     }
-    std::shared_ptr<const primitive> desc() const { return _impl_params->desc; }
-    program_node const& get_node() const {
+    std::shared_ptr<const primitive> desc() const {
+        return _impl_params->desc;
+    }
+    const program_node& get_node() const {
         OPENVINO_ASSERT(_node != nullptr, "_node should not be nullptr for build_deps.");
         return *_node;
     }
-    network& get_network() const { return _network; }
+    network& get_network() const {
+        return _network;
+    }
     uint32_t get_network_id() const;
-    const ExecutionConfig& get_config() const { return get_network().get_config(); }
+    const ExecutionConfig& get_config() const {
+        return get_network().get_config();
+    }
 
     virtual event::ptr set_output_memory(memory::ptr mem, bool check = true, size_t idx = 0);
     /**
-    * Validates whether the provided memory object can be set for a primitive.
-    * This function checks that:
-    * - The memory layout matches the layout.
-    * - The memory is allocated by the same engine as the network.
-    * - Shared memory types (e.g., image, buffer, DX buffer, USM) are correctly matched with layout formats
-    *
-    * Throws an assertion or exception if any of these conditions are not met.
-    */
+     * Validates whether the provided memory object can be set for a primitive.
+     * This function checks that:
+     * - The memory layout matches the layout.
+     * - The memory is allocated by the same engine as the network.
+     * - Shared memory types (e.g., image, buffer, DX buffer, USM) are correctly matched with layout formats
+     *
+     * Throws an assertion or exception if any of these conditions are not met.
+     */
     void check_memory_compatibility(const memory& mem, const layout& layout) const;
-    const std::list<const cldnn::program_node *>& get_users() const { return get_node().get_users(); }
-    const std::vector<primitive_inst*>& get_user_insts() const { return _users; }
+    const std::list<const cldnn::program_node*>& get_users() const {
+        return get_node().get_users();
+    }
+    const std::vector<primitive_inst*>& get_user_insts() const {
+        return _users;
+    }
     void init_users() {
         std::vector<primitive_id> users;
         for (const auto* u : get_users()) {
@@ -278,13 +325,23 @@ public:
         _users = get_network().get_primitives(users);
     }
 
-    const memory_restricter<uint32_t>& get_runtime_memory_dependencies() const { return _runtime_memory_dependencies; }
+    const memory_restricter<uint32_t>& get_runtime_memory_dependencies() const {
+        return _runtime_memory_dependencies;
+    }
 
-    const kernel_impl_params* get_impl_params() const { return _impl_params.get(); }
+    const kernel_impl_params* get_impl_params() const {
+        return _impl_params.get();
+    }
     // return pointer to const to prevent arbitrary 'execute' call -> use primitive_inst.execute() instead
-    const primitive_impl* get_impl() const { return _impl.get(); }
-    primitive_impl* get_impl() { return _impl.get(); }
-    void set_impl(std::unique_ptr<primitive_impl> impl) { _impl = std::move(impl); }
+    const primitive_impl* get_impl() const {
+        return _impl.get();
+    }
+    primitive_impl* get_impl() {
+        return _impl.get();
+    }
+    void set_impl(std::unique_ptr<primitive_impl> impl) {
+        _impl = std::move(impl);
+    }
 
     memory& input_memory(size_t index = 0) const {
         if (index >= inputs_memory_count()) {
@@ -300,7 +357,9 @@ public:
         return dep_memory_ptr(index);
     }
 
-    memory::ptr shape_info_memory_ptr() const { return _shape_info_memory; }
+    memory::ptr shape_info_memory_ptr() const {
+        return _shape_info_memory;
+    }
     void set_shape_info_memory(memory::ptr addr);
 
     void add_dep_events(const std::vector<event::ptr>& events);
@@ -312,7 +371,9 @@ public:
     bool get_flag(size_t flag) const;
     void reset_flags();
     // Defers output memory invalidation until prepare_primitive(), after runtime shapes are known.
-    void request_output_reallocation() { _output_reallocation_requested = true; }
+    void request_output_reallocation() {
+        _output_reallocation_requested = true;
+    }
 
     void clear_events();
     void reset_out_event();
@@ -337,21 +398,54 @@ public:
         return dep_memory_ptr(get_fused_mem_offset() + dep_id);
     }
 
-    bool has_fused_primitives() const { return _impl_params->has_fused_primitives(); }
-    size_t get_fused_mem_count() const { return _fused_mem_count; }
-    size_t get_fused_mem_offset() const { return _fused_mem_offset; }
-    bool has_mutable_input() const { return _has_mutable_input; }
-    void set_mutable_input(bool val) { _has_mutable_input = val; }
-    bool is_input() const { return _is_input; }
-    bool is_output() const { return _is_output; }
-    bool mem_allocated() const { return _mem_allocated; }
-    bool is_dynamic() const { return _is_dynamic; }
-    bool can_share_buffer() const { return _can_share_buffer; }
-    bool is_constant() const { return _is_constant; }
-    bool needs_completion_event() const { return _needs_completion_event; }
-    bool has_unfused_subgraph() const { return (_unfused_subgraph != nullptr); }
-    bool use_unfused_subgraph() const { return _use_unfused_subgraph; }
-    bool has_node() const { return _node != nullptr; }
+    bool has_fused_primitives() const {
+        return _impl_params->has_fused_primitives();
+    }
+    size_t get_fused_mem_count() const {
+        return _fused_mem_count;
+    }
+    size_t get_fused_mem_offset() const {
+        return _fused_mem_offset;
+    }
+    bool has_mutable_input() const {
+        return _has_mutable_input;
+    }
+    void set_mutable_input(bool val) {
+        _has_mutable_input = val;
+    }
+    bool is_input() const {
+        return _is_input;
+    }
+    bool is_output() const {
+        return _is_output;
+    }
+    bool mem_allocated() const {
+        return _mem_allocated;
+    }
+    bool is_dynamic() const {
+        return _is_dynamic;
+    }
+    bool can_share_buffer() const {
+        return _can_share_buffer;
+    }
+    bool is_constant() const {
+        return _is_constant;
+    }
+    bool needs_completion_event() const {
+        return _needs_completion_event;
+    }
+    void require_completion_event() {
+        _needs_completion_event = true;
+    }
+    bool has_unfused_subgraph() const {
+        return (_unfused_subgraph != nullptr);
+    }
+    bool use_unfused_subgraph() const {
+        return _use_unfused_subgraph;
+    }
+    bool has_node() const {
+        return _node != nullptr;
+    }
     bool has_inner_networks() const;
     void allocate_internal_buffers(bool reset = true);
 
@@ -368,18 +462,32 @@ public:
                                        memory* curr_memory = nullptr,
                                        bool runtime_alloc = false);
 
-    const std::vector<memory::ptr>& get_intermediates_memories() const { return _intermediates_memory; }
-    size_t get_max_output_layout_count(size_t idx = 0) const { return _max_output_layout_count[idx]; }
+    const std::vector<memory::ptr>& get_intermediates_memories() const {
+        return _intermediates_memory;
+    }
+    size_t get_max_output_layout_count(size_t idx = 0) const {
+        return _max_output_layout_count[idx];
+    }
 
     std::string get_implementation_name() const;
 
     void add_profiling_data(instrumentation::pipeline_stage stage, bool cache_hit, std::string memalloc_info, int64_t time, bool per_iter_mode = false);
-    const std::unordered_map<size_t, std::tuple<int64_t, size_t>>& get_profiling_data() const { return _profiling_data; }
-    const std::unordered_map<size_t, instrumentation::perf_counter_key>& get_profiling_info() const { return _profiling_info; }
+    const std::unordered_map<size_t, std::tuple<int64_t, size_t>>& get_profiling_data() const {
+        return _profiling_data;
+    }
+    const std::unordered_map<size_t, instrumentation::perf_counter_key>& get_profiling_info() const {
+        return _profiling_info;
+    }
 
-    const layout& get_input_layout(size_t idx = 0) const { return _impl_params->get_input_layout(idx); }
-    const layout& get_output_layout(size_t idx = 0) const { return _impl_params->get_output_layout(idx); }
-    layout get_node_output_layout() const { return _node_output_layout; }
+    const layout& get_input_layout(size_t idx = 0) const {
+        return _impl_params->get_input_layout(idx);
+    }
+    const layout& get_output_layout(size_t idx = 0) const {
+        return _impl_params->get_output_layout(idx);
+    }
+    layout get_node_output_layout() const {
+        return _node_output_layout;
+    }
     void set_output_layout(const layout& new_out_lay, size_t idx = 0) {
         _impl_params->output_layouts[idx] = new_out_lay;
     }
@@ -387,28 +495,34 @@ public:
         _impl_params->inner_nets = inner_nets;
     }
 #ifdef ENABLE_ONEDNN_FOR_GPU
-    std::vector<cldnn::fused_primitive_desc_onednn>& get_fused_primitives_onednn() const { return _impl_params->fused_desc_onednn; }
-#endif // ENABLE_ONEDNN_FOR_GPU
+    std::vector<cldnn::fused_primitive_desc_onednn>& get_fused_primitives_onednn() const {
+        return _impl_params->fused_desc_onednn;
+    }
+#endif  // ENABLE_ONEDNN_FOR_GPU
     template <class PType>
-    std::shared_ptr<const PType> get_typed_desc() const { return _impl_params->typed_desc<PType>(); }
+    std::shared_ptr<const PType> get_typed_desc() const {
+        return _impl_params->typed_desc<PType>();
+    }
 
     virtual void update_output_memory() {}
     void clear_output_memory();
     // Unlike clear_output_memory(), also returns pool-owned output memory so the next allocation can reuse it.
     void release_and_clear_output_memory();
 
-    virtual int32_t get_prealloc_iter_num() { return -1; }
+    virtual int32_t get_prealloc_iter_num() {
+        return -1;
+    }
     virtual void update_shape_info_tensor(const kernel_impl_params& params);
-    kernel_impl_params get_fake_aligned_params_if_possible(program_node const& node, kernel_impl_params const& orig_impl_param);
+    kernel_impl_params get_fake_aligned_params_if_possible(const program_node& node, const kernel_impl_params& orig_impl_param);
     bool all_dependencies_cpu_impl() const;
 
 protected:
     friend class PrimitiveInstTestHelper;
 
-    primitive_inst(network& network, program_node const& node, bool allocate_memory);
+    primitive_inst(network& network, const program_node& node, bool allocate_memory);
 
     network& _network;
-    program_node const* _node;
+    const program_node* _node;
     layout _node_output_layout;
 
     bool _update_shape_done_by_other = false;
@@ -481,13 +595,10 @@ protected:
     std::vector<size_t> _max_output_layout_count;
     std::vector<size_t> _max_intermediates_memory_sizes;
 
-    std::vector<memory::ptr> allocate_outputs(kernel_impl_params* updated_params = nullptr,
-                                              bool reset_mem = true,
-                                              bool runtime_alloc = false);
+    std::vector<memory::ptr> allocate_outputs(kernel_impl_params* updated_params = nullptr, bool reset_mem = true, bool runtime_alloc = false);
     memory::ptr allocate_internal_buffer(const layout& layout, size_t idx, bool reset = true, bool lockable = false, bool shareable = true);
     void allocate_shape_info_memory();
-    static std::vector<primitive_inst*> build_exec_deps(
-        std::vector<std::pair<primitive_inst*, int32_t>> const& mem_deps);
+    static std::vector<primitive_inst*> build_exec_deps(const std::vector<std::pair<primitive_inst*, int32_t>>& mem_deps);
     int32_t get_index_in_deps(memory::cptr arg) const;
 
     // event function called by primitive_inst::execute after checking if primitive should rerun and before calling
@@ -525,9 +636,9 @@ protected:
     // and then using this method in runtime we check if the fusion was valid or not
     bool is_valid_fusion() const;
 
-    static std::string generic_to_string(program_node const& node, const char* type_name);
+    static std::string generic_to_string(const program_node& node, const char* type_name);
 
-    template<typename ShapeType>
+    template <typename ShapeType>
     static std::vector<layout> forward_input0_shape(const kernel_impl_params& impl_param) {
         auto in_layout = impl_param.get_input_layout(0);
         auto output_type = impl_param.desc->output_data_types[0].value_or(in_layout.data_type);
@@ -536,7 +647,7 @@ protected:
             output_type = impl_param.get_output_element_type();
         }
 
-        return { layout(in_layout.get<ShapeType>(), output_type, in_layout.format) };
+        return {layout(in_layout.get<ShapeType>(), output_type, in_layout.format)};
     }
 
     virtual bool need_reset_input_memory(size_t /*unused*/) const {
@@ -573,8 +684,7 @@ GPU implementations should derive from typed_primitive_gpu_impl<convolution>;
 */
 template <class PType>
 struct typed_primitive_impl : public primitive_impl {
-    static_assert(meta::is_primitive<PType>::value,
-                  "PType should be a non-const, non-volatile class derived from primitive");
+    static_assert(meta::is_primitive<PType>::value, "PType should be a non-const, non-volatile class derived from primitive");
 
     using primitive_impl::primitive_impl;
 
@@ -583,8 +693,7 @@ struct typed_primitive_impl : public primitive_impl {
             throw std::invalid_argument("Implementation type does not match primitive type");
         }
         if (instance.get_impl() != this) {
-            throw std::invalid_argument(
-                "Trying to execute primitive implementation with mismatching primitive instance");
+            throw std::invalid_argument("Trying to execute primitive implementation with mismatching primitive instance");
         }
 
         return execute_impl(event, reinterpret_cast<typed_primitive_inst<PType>&>(instance));
@@ -599,19 +708,20 @@ struct typed_primitive_impl : public primitive_impl {
             throw std::invalid_argument("Implementation type does not match primitive type");
         }
         if (instance.get_impl() != this) {
-            throw std::invalid_argument(
-                "Trying to set_arguments for primitive implementation with mismatching primitive instance");
+            throw std::invalid_argument("Trying to set_arguments for primitive implementation with mismatching primitive instance");
         }
 
         return set_arguments_impl(reinterpret_cast<typed_primitive_inst<PType>&>(instance));
     }
 
     void set_arguments(primitive_inst& instance, kernel_arguments_data& args) override {
-        OPENVINO_ASSERT(instance.type() == PType::type_id(), "[GPU] Implementation type ", instance.type(),
-                                                             " does not match primitive type ", PType::type_id());
+        OPENVINO_ASSERT(instance.type() == PType::type_id(),
+                        "[GPU] Implementation type ",
+                        instance.type(),
+                        " does not match primitive type ",
+                        PType::type_id());
         if (instance.get_impl() != this) {
-            throw std::invalid_argument(
-                "Trying to set_arguments for primitive implementation with mismatching primitive instance");
+            throw std::invalid_argument("Trying to set_arguments for primitive implementation with mismatching primitive instance");
         }
 
         return set_arguments_impl(reinterpret_cast<typed_primitive_inst<PType>&>(instance), args);
@@ -630,35 +740,37 @@ public:
 
     std::shared_ptr<const PType> argument;
 
-    template<typename T>
-    static std::vector<layout> calc_output_layouts(const typed_node& node, const kernel_impl_params& impl_param) { return {}; }
+    template <typename T>
+    static std::vector<layout> calc_output_layouts(const typed_node& node, const kernel_impl_params& impl_param) {
+        return {};
+    }
 
-    static kernel_impl_params get_fake_aligned_params(kernel_impl_params const& orig_impl_param) {
+    static kernel_impl_params get_fake_aligned_params(const kernel_impl_params& orig_impl_param) {
         return std::move(orig_impl_param);
     }
     // Must return true in every type that overrides get_fake_aligned_params(), otherwise realloc_outputs() allocates
     // its outputs without the fake alignment
-    static bool has_fake_alignment() { return false; }
+    static bool has_fake_alignment() {
+        return false;
+    }
 
-    typed_primitive_inst_base(network& network, typed_node const& node)
-        : typed_primitive_inst_base(network, node, do_allocate_memory(node)) {}
+    typed_primitive_inst_base(network& network, const typed_node& node) : typed_primitive_inst_base(network, node, do_allocate_memory(node)) {}
 
-    typed_primitive_inst_base(network& network)
-        : primitive_inst(network), argument(nullptr) {}
+    typed_primitive_inst_base(network& network) : primitive_inst(network), argument(nullptr) {}
 
 protected:
-    typed_primitive_inst_base(network& network, typed_node const& node, bool allocate_memory)
-        : primitive_inst(network, node, allocate_memory), argument(node.get_primitive()) {}
+    typed_primitive_inst_base(network& network, const typed_node& node, bool allocate_memory)
+        : primitive_inst(network, node, allocate_memory),
+          argument(node.get_primitive()) {}
 
-    typed_primitive_inst_base(network& network, typed_node const& node, memory::ptr buffer)
-        : typed_primitive_inst_base(network, node, false) {
+    typed_primitive_inst_base(network& network, const typed_node& node, memory::ptr buffer) : typed_primitive_inst_base(network, node, false) {
         _outputs[0] = std::move(buffer);
     }
 
 private:
-    bool do_allocate_memory(typed_node const& typ_node) {
+    bool do_allocate_memory(const typed_node& typ_node) {
         if (typ_node.get_output_layout().is_dynamic() && !typ_node.get_output_layout().has_upper_bound()) {
-                return false;
+            return false;
         }
 
         // check if the only user is concat

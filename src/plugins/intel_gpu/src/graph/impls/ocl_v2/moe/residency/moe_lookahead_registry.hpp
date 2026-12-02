@@ -14,6 +14,7 @@
 #include "les_predictor.hpp"
 #include "lookahead_router.hpp"
 #include "moe_lookahead_prefetcher.hpp"
+#include "openvino/runtime/threading/itask_executor.hpp"
 
 namespace ov::intel_gpu::ocl::moe {
 
@@ -70,13 +71,20 @@ public:
         return found == m_predictions.end() ? Prediction{} : found->second;
     }
 
-    void predict(const LookaheadLayerDesc& next_layer, const cldnn::memory::ptr& hidden, const cldnn::event::ptr& ready);
+    bool predict(const LookaheadLayerDesc& next_layer,
+                 const cldnn::memory::ptr& hidden,
+                 const cldnn::event::ptr& ready,
+                 const cldnn::event::ptr& hidden_ready = {});
+    bool cpu_predictor_enabled() const {
+        return static_cast<bool>(m_cpu_executor);
+    }
     void prefetch(const cldnn::primitive_inst* current_moe);
     // Stores the layer input as the "previous token" half of its predictor head; a no-op without a predictor.
     void update_previous(const cldnn::primitive_id& id, const cldnn::memory::ptr& hidden, const std::vector<cldnn::event::ptr>& ready);
 
 private:
     LesPredictor::Head* predictor_head(const cldnn::primitive_id& id);
+    LookaheadReadback::Result predict_cpu(const LesPredictor::Head& head, size_t layer, const cldnn::memory::ptr& hidden, const cldnn::event::ptr& ready);
 
     cldnn::network& m_network;
     cldnn::stream::ptr m_compute_stream;
@@ -92,6 +100,10 @@ private:
     std::unordered_map<cldnn::primitive_id, std::unique_ptr<LookaheadRouter>> m_routers;
 #endif
     std::unique_ptr<LesPredictor> m_predictor;
+    cldnn::stream::ptr m_cpu_read_stream;
+    std::shared_ptr<ov::threading::ITaskExecutor> m_cpu_executor;
+    size_t m_cpu_predictions = 0;
+    size_t m_cpu_fallbacks = 0;
     cldnn::primitive_id m_previous_input;
     cldnn::primitive_id m_past_lens_input;
     std::optional<uint32_t> m_last_checked_layer;

@@ -490,12 +490,13 @@ struct ExpertPrefetcher::State {
                         OPENVINO_ASSERT(event_status(prediction->prediction_ready_event) == CL_COMPLETE, "Lookahead prediction event failed");
                         if (binding) {
                             const auto count = prediction->predicted_count;
-                            OPENVINO_ASSERT(count > 0 && prediction->prediction_event_mem && prediction->prediction_event_mem->count() >= count,
-                                            "Invalid lookahead prediction buffer");
+                            OPENVINO_ASSERT(count > 0, "Empty lookahead prediction");
                             if (prediction->cpu_indices) {
                                 OPENVINO_ASSERT(prediction->cpu_indices->size() == count, "Invalid prediction CPU buffer size");
                                 experts = *prediction->cpu_indices;
                             } else {
+                                OPENVINO_ASSERT(prediction->prediction_event_mem && prediction->prediction_event_mem->count() >= count,
+                                                "Invalid lookahead prediction buffer");
                                 experts.resize(count);
                                 if (prediction->prediction_event_mem->get_allocation_type() == cldnn::allocation_type::usm_host) {
                                     cldnn::mem_lock<uint32_t, cldnn::mem_lock_type::read> indices(prediction->prediction_event_mem, *worker.dma);

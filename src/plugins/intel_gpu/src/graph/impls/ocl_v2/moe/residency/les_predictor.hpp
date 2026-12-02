@@ -5,8 +5,10 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
 #include <map>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <regex>
 #include <string>
@@ -15,13 +17,13 @@
 #include "intel_gpu/graph/network.hpp"
 #include "intel_gpu/graph/program.hpp"
 #include "intel_gpu/graph/topology.hpp"
-#include "intel_gpu/primitives/data.hpp"
 #include "intel_gpu/primitives/broadcast.hpp"
 #include "intel_gpu/primitives/concatenation.hpp"
-#include "intel_gpu/primitives/shape_of.hpp"
+#include "intel_gpu/primitives/data.hpp"
 #include "intel_gpu/primitives/fully_connected.hpp"
 #include "intel_gpu/primitives/input_layout.hpp"
 #include "intel_gpu/primitives/moe_router_fused.hpp"
+#include "intel_gpu/primitives/shape_of.hpp"
 #include "lookahead_router.hpp"
 #include "openvino/core/type/float16.hpp"
 #include "openvino/op/add.hpp"
@@ -51,6 +53,45 @@ struct LesPredictorModel {
 };
 
 namespace les_detail {
+
+inline void predict_cpu(const std::vector<float>& packed_weights,
+                        const std::vector<ov::float16>& bias,
+                        const ov::float16* current,
+                        const ov::float16* previous,
+                        size_t rows,
+                        size_t hidden,
+                        size_t top_k,
+                        std::vector<uint32_t>& output) {
+    std::vector<float> input(2 * hidden);
+    std::transform(previous, previous + hidden, input.begin() + hidden, [](ov::float16 value) {
+        return float(value);
+    });
+    std::vector<float> scores(bias.size());
+    std::vector<uint32_t> indices(bias.size());
+    for (size_t row = 0; row < rows; ++row) {
+        const auto* row_input = current + row * hidden;
+        std::transform(row_input, row_input + hidden, input.begin(), [](ov::float16 value) {
+            return float(value);
+        });
+        for (size_t expert = 0; expert < bias.size(); ++expert) {
+            const auto* weights = packed_weights.data() + expert * input.size();
+            const auto logit = ov::float16(std::inner_product(input.begin(), input.end(), weights, 0.0f));
+            const auto sigmoid = ov::float16(1.0f / (1.0f + std::exp(-float(logit))));
+            scores[expert] = float(ov::float16(float(sigmoid) + float(bias[expert])));
+        }
+        std::iota(indices.begin(), indices.end(), uint32_t{0});
+        std::partial_sort(indices.begin(), indices.begin() + top_k, indices.end(), [&](uint32_t left, uint32_t right) {
+            if (scores[left] > scores[right]) {
+                return true;
+            }
+            if (scores[left] < scores[right]) {
+                return false;
+            }
+            return left < right;
+        });
+        std::copy_n(indices.begin(), top_k, output.begin() + row * top_k);
+    }
+}
 
 inline std::shared_ptr<ov::op::v0::Constant> as_constant(ov::Output<ov::Node> output) {
     auto node = output.get_node_shared_ptr();
@@ -167,7 +208,10 @@ class LesPredictor {
 public:
     struct Head {
         uint32_t hidden = 0;
+        std::vector<float> cpu_weights;
+        std::vector<ov::float16> cpu_bias;
         cldnn::memory::ptr previous;
+        cldnn::event::ptr previous_ready;
         cldnn::network::ptr network;
         LookaheadReadback readback;
 
@@ -183,13 +227,13 @@ public:
         }
     };
 
-    LesPredictor(cldnn::network& main, const LesPredictorModel& model) {
+    LesPredictor(cldnn::network& main, const LesPredictorModel& model, bool cpu = false) {
         auto& engine = main.get_engine();
         auto stream = main.get_stream_ptr();
         constexpr auto f16 = cldnn::data_types::f16;
         cldnn::ExecutionConfig predictor_config{ov::intel_gpu::allow_new_shape_infer(true),
-                            ov::intel_gpu::use_onednn(main.get_config().get_use_onednn()),
-                            ov::enable_profiling(main.get_config().get_enable_profiling())};
+                                                ov::intel_gpu::use_onednn(main.get_config().get_use_onednn()),
+                                                ov::enable_profiling(main.get_config().get_enable_profiling())};
         for (const auto& [layer, head] : model.heads) {
             cldnn::topology topology;
             const auto id = std::to_string(layer);
@@ -199,8 +243,11 @@ public:
             topology.add(cldnn::input_layout("les_current", cldnn::layout{ov::PartialShape{-1, 1, hidden}, f16, cldnn::format::bfyx}));
             topology.add(cldnn::input_layout("les_previous", row_layout));
             topology.add(cldnn::shape_of("les_shape", cldnn::input_info("les_current"), cldnn::data_types::i32));
-            topology.add(cldnn::broadcast("les_previous_rows", cldnn::input_info("les_previous"), cldnn::input_info("les_shape"),
-                                          ov::AxisSet{}, ov::op::BroadcastType::NUMPY));
+            topology.add(cldnn::broadcast("les_previous_rows",
+                                          cldnn::input_info("les_previous"),
+                                          cldnn::input_info("les_shape"),
+                                          ov::AxisSet{},
+                                          ov::op::BroadcastType::NUMPY));
             topology.add(cldnn::concatenation("les_in", {cldnn::input_info("les_current"), cldnn::input_info("les_previous_rows")}, 2));
 
             // Row e of the weights is [W[e, :] | W'[e, :]], so one FC computes both products.
@@ -217,6 +264,11 @@ public:
             topology.add(cldnn::fully_connected("les_fc." + id, cldnn::input_info("les_in"), "les_w." + id, "", 3));
 
             std::vector<ov::float16> bias(head.bias.begin(), head.bias.end());
+            if (cpu) {
+                auto& compiled = m_heads[layer];
+                compiled.cpu_weights.assign(packed.begin(), packed.end());
+                compiled.cpu_bias = bias;
+            }
             auto bias_memory = engine.allocate_memory(cldnn::layout{ov::PartialShape{experts}, f16, cldnn::format::bfyx});
             bias_memory->copy_from(*stream, bias.data(), true);
             topology.add(cldnn::data("les_bias." + id, bias_memory));
@@ -237,7 +289,7 @@ public:
             compiled.network = cldnn::network::allocate_network(stream, program, true, true);
             compiled.hidden = static_cast<uint32_t>(hidden);
             compiled.previous = engine.allocate_memory(row_layout, cldnn::allocation_type::usm_device, false);
-            compiled.previous->fill(*stream, 0);
+            compiled.previous_ready = compiled.previous->fill(*stream, 0);
         }
         stream->finish();
         m_top_k = model.top_k;
