@@ -224,6 +224,8 @@ the change to the default:
 By default, the exported model has fully static shapes taken from ``example_input``.
 To make certain dimensions dynamic, combine ``dynamo=True`` with the ``input`` parameter.
 Dimensions marked as ``-1`` become dynamic, while fixed values remain static:
+Use example sizes greater than 1 for dimensions that should remain dynamic:
+``torch.export`` can specialize dimensions of size 0 or 1.
 
 .. code-block:: py
    :force:

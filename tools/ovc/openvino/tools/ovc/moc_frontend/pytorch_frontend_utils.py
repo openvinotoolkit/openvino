@@ -6,13 +6,14 @@ import pathlib
 import re
 import sys
 import warnings
-from collections import Counter
+from collections import Counter, deque
 
 import numpy as np
 
 # pylint: disable=no-name-in-module,import-error
 from openvino import Tensor, PartialShape
-from openvino.tools.ovc.cli_parser import input_to_input_cut_info, single_input_to_input_cut_info, _InputCutInfo
+from openvino.tools.ovc.cli_parser import input_to_input_cut_info, parse_inputs, single_input_to_input_cut_info, \
+    _InputCutInfo
 from openvino.tools.ovc.error import Error
 
 
@@ -149,13 +150,16 @@ def _build_dynamic_shapes(inputs, input_specs=None, input_names=None, input_alia
         [canonical_name(path) for path, _ in flat_paths], [len(path) > 1 for path, _ in flat_paths])
     assigned = [None] * len(flat_leaves)
     remaining = set(range(len(input_specs)))
-    for j in sorted(remaining):
-        spec = input_specs[j]
-        if spec is None or spec.name is None or not spec.name.isdecimal():
+    for j, spec in enumerate(input_specs):
+        if spec is None or spec.name is None:
             continue
         leaf_idx = (input_aliases or {}).get(spec.name)
         if leaf_idx is None:
-            raise Error(f"Cannot match input '{spec.name}' to an exported PyTorch input.")
+            if spec.name.isdecimal():
+                raise Error(f"Cannot match input '{spec.name}' to an exported PyTorch input.")
+            continue
+        if assigned[leaf_idx] is not None:
+            raise Error(f"Input '{spec.name}' is specified more than once.")
         assigned[leaf_idx] = j
         remaining.remove(j)
     for candidate_names in (canonical_names, names):
@@ -170,14 +174,10 @@ def _build_dynamic_shapes(inputs, input_specs=None, input_names=None, input_alia
                     raise Error(f"Input '{name}' is specified more than once.")
                 assigned[i] = matches[0]
                 remaining.remove(matches[0])
+    unnamed = deque(j for j, spec in enumerate(input_specs) if spec is None or spec.name is None)
     for i, leaf in enumerate(flat_leaves):
-        if assigned[i] is not None or not isinstance(leaf, torch.Tensor):
-            continue
-        match = next((j for j in sorted(remaining)
-                      if input_specs[j] is None or input_specs[j].name is None), None)
-        if match is not None:
-            assigned[i] = match
-            remaining.remove(match)
+        if unnamed and assigned[i] is None and isinstance(leaf, torch.Tensor):
+            assigned[i] = unnamed.popleft()
     flat_dim_specs = []
     for i, leaf in enumerate(flat_leaves):
         spec = input_specs[assigned[i]] if assigned[i] is not None else None
@@ -223,7 +223,9 @@ def get_pytorch_decoder(model, example_inputs, args):
     if dynamo and isinstance(model, getattr(torch.jit, "ScriptFunction", ())):
         raise Error("torch.export does not support torch.jit.ScriptFunction; pass dynamo=False to use TorchScript.")
     use_dynamo = dynamo and isinstance(model, torch.nn.Module)
-    inputs = prepare_torch_inputs(example_inputs, preserve_lists=use_dynamo)
+    is_exported = TorchFXPythonDecoder is not None and isinstance(model, torch.export.ExportedProgram)
+    is_exported_decoder = getattr(model, "_is_exported_program", False)
+    inputs = prepare_torch_inputs(example_inputs, preserve_lists=use_dynamo or is_exported or is_exported_decoder)
     if use_dynamo and inputs is None:
         raise Error("example_input is required when dynamo=True; pass dynamo=False to use TorchScript.")
     elif use_dynamo and (TorchFXPythonDecoder is None or not hasattr(getattr(torch.export, "Dim", None), "AUTO")):
@@ -233,18 +235,23 @@ def get_pytorch_decoder(model, example_inputs, args):
     if TorchFXPythonDecoder is not None:
         decoder_types += (TorchFXPythonDecoder,)
     if not isinstance(model, decoder_types):
-        if TorchFXPythonDecoder is not None and isinstance(model, torch.export.ExportedProgram):
+        if is_exported:
             decoder = TorchFXPythonDecoder.from_exported_program(model, shared_memory=args.get("share_weights", True))
             if args.get("input") is not None and example_inputs is None:
                 _validate_exported_input_shapes(decoder, _input_specs_for_validation(args["input"]))
         elif use_dynamo:
             import inspect
-            from torch.utils._pytree import tree_flatten
+            from torch.utils._pytree import tree_flatten, tree_flatten_with_path
             warnings.warn("PyTorch conversion now defaults to torch.export (dynamo=True) instead of TorchScript. "
                           "Pass dynamo=False to retain the previous behavior.", DeprecationWarning, stacklevel=4)
+            # Extract user-provided input shape specs to constrain dynamic dims.
+            # Normalize raw user input (PartialShape, list, etc.) to list of _InputCutInfo
+            # because _build_dynamic_shapes expects _InputCutInfo objects with .shape attribute.
+            raw_input = args.get('input', None) or None
+            input_specs = input_to_input_cut_info(raw_input) if raw_input is not None else None
+            signature = inspect.signature(model.forward) if input_specs or isinstance(inputs, dict) else None
             if isinstance(inputs, dict):
-                ordered_inputs = {name: inputs[name] for name in inspect.signature(model.forward).parameters
-                                  if name in inputs}
+                ordered_inputs = {name: inputs[name] for name in signature.parameters if name in inputs}
                 ordered_inputs.update({name: value for name, value in inputs.items() if name not in ordered_inputs})
                 inputs = ordered_inputs
             leaves, _ = tree_flatten(inputs)
@@ -252,14 +259,8 @@ def get_pytorch_decoder(model, example_inputs, args):
             if len(tensor_ids) != len(set(tensor_ids)):
                 raise Error("example_input contains the same tensor in multiple positions; torch.export can "
                             "specialize these inputs as aliases. Provide separate tensors or use dynamo=False.")
-            # Extract user-provided input shape specs to constrain dynamic dims.
-            # Normalize raw user input (PartialShape, list, etc.) to list of _InputCutInfo
-            # because _build_dynamic_shapes expects _InputCutInfo objects with .shape attribute.
-            raw_input = args.get('input', None) or None
-            input_specs = input_to_input_cut_info(raw_input) if raw_input is not None else None
             input_names = None
             shape_inputs = inputs
-            signature = inspect.signature(model.forward) if input_specs else None
             if input_specs and any(spec.name for spec in input_specs):
                 input_names = [param.name for param in signature.parameters.values()
                                if param.kind in (inspect.Parameter.POSITIONAL_ONLY,
@@ -283,12 +284,16 @@ def get_pytorch_decoder(model, example_inputs, args):
                 input_ids = export_decoder.inputs()
                 if len(leaf_indices) != len(input_ids):
                     raise Error("The exported PyTorch input IDs do not match its input metadata.")
-                return {str(tensor_id): index for tensor_id, index in zip(input_ids, leaf_indices)}
+                aliases = {export_decoder.get_input_signature_name(i): index
+                           for i, index in enumerate(leaf_indices)}
+                aliases.update({str(tensor_id): index for tensor_id, index in zip(input_ids, leaf_indices)})
+                return aliases
 
             preview = None
             input_aliases = None
-            if numeric_names:
-                # Numeric aliases are FX node IDs, including state and specialized placeholders.
+            has_nested_inputs = any(len(path) > 1 for path, _ in tree_flatten_with_path(shape_inputs)[0])
+            if numeric_names or (has_nested_inputs and input_names):
+                # Exported names and numeric IDs can differ from names inferred from the input pytree.
                 preview = TorchFXPythonDecoder.from_model(
                     model, example_inputs=inputs, module_extensions=module_extensions, shared_memory=shared_memory)
                 input_aliases = exported_aliases(preview)
@@ -310,6 +315,9 @@ def get_pytorch_decoder(model, example_inputs, args):
                     final_aliases = exported_aliases(decoder)
                     if any(final_aliases.get(name) != input_aliases[name] for name in numeric_names):
                         raise Error("Numeric input aliases changed during torch.export. Use input names instead.")
+                    if any(final_aliases.get(spec.name) != input_aliases[spec.name]
+                           for spec in input_specs if spec.name in input_aliases):
+                        raise Error("Input names changed during torch.export. Use positional inputs instead.")
         else:
             decoder = TorchScriptPythonDecoder(
                 model,
@@ -318,6 +326,8 @@ def get_pytorch_decoder(model, example_inputs, args):
                 module_extensions=extract_module_extensions(args))
     else:
         decoder = model
+        if is_exported_decoder and args.get("input") is not None and example_inputs is None:
+            _validate_exported_input_shapes(decoder, _input_specs_for_validation(args["input"]))
     args['input_model'] = decoder
     ei = getattr(decoder, "_example_input", None)
     if ei is not None:
@@ -439,10 +449,14 @@ def get_pytorch_decoder_for_model_on_disk(argv, args):
     if isinstance(exported_program, torch.export.ExportedProgram):
         argv.input_model = TorchFXPythonDecoder.from_exported_program(
             exported_program, shared_memory=args.get("share_weights", True))
-        if example_inputs is None:
+        if example_inputs is not None:
+            argv.example_input = prepare_torch_inputs(example_inputs, preserve_lists=True)
+        else:
             input_specs = getattr(argv, "input", None)
             if input_specs is None:
                 input_specs = args.get("input")
+            if isinstance(input_specs, str) and not getattr(argv, "is_python_api_used", True):
+                input_specs = parse_inputs(input_specs)
             if input_specs is not None:
                 _validate_exported_input_shapes(argv.input_model, _input_specs_for_validation(input_specs))
         argv.framework = 'pytorch'
@@ -531,9 +545,10 @@ def add_dynamo_hint(error):
 
 
 def _validate_exported_input_shapes(model, input_specs):
-    shapes = [model.get_input_shape(i) for i in range(len(model.inputs()))]
+    input_ids = model.inputs()
+    shapes = [model.get_input_shape(i) for i in range(len(input_ids))]
     by_name = {}
-    for i, tensor_id in enumerate(model.inputs()):
+    for i, tensor_id in enumerate(input_ids):
         by_name.setdefault(str(tensor_id), shapes[i])
         by_name.setdefault(model.get_input_signature_name(i), shapes[i])
     for i, desc in enumerate(input_specs):
@@ -573,11 +588,37 @@ def extract_input_info_from_example(args, inputs):
     input_names = args.input_model._input_signature or None
     if input_names and input_names[0] == "self":
         input_names = input_names[1:]
-    if input_names and not is_dict_input:
-        example_inputs = dict(zip(input_names, example_inputs))
-    example_inputs = flatten_inputs(example_inputs, input_names)
-    input_arg = []
     is_exported = getattr(args.input_model, "_is_exported_program", False)
+    if is_exported and not is_dict_input and len(example_inputs) != len(input_names or []):
+        raise Error("example_input does not match the exported PyTorch model's input arguments.")
+    if (input_names or is_exported) and not is_dict_input:
+        example_inputs = dict(zip(input_names or [], example_inputs))
+    input_names = input_names or []
+    if is_exported:
+        from torch.utils._pytree import tree_unflatten
+        from openvino.frontend.pytorch.fx_decoder import spec_children
+
+        spec = args.input_model.pt_module._in_spec
+        args_spec, kwargs_spec = spec_children(spec)
+        positional_names = input_names[:args_spec.num_children]
+        keyword_names = kwargs_spec.context
+        expected_names = positional_names + list(keyword_names)
+        if not isinstance(example_inputs, dict) or set(example_inputs) != set(expected_names):
+            raise Error("example_input does not match the exported PyTorch model's input arguments.")
+        try:
+            ordered_leaves = spec.flatten_up_to((
+                tuple(example_inputs[name] for name in positional_names),
+                {name: example_inputs[name] for name in keyword_names},
+            ))
+        except (ValueError, TypeError) as error:
+            raise Error(f"example_input does not match the exported PyTorch model's input structure: {error}") from error
+        positional, keyword = tree_unflatten(ordered_leaves, spec)
+        ordered_inputs = dict(zip(positional_names, positional))
+        ordered_inputs.update(keyword)
+        example_inputs = flatten_inputs(ordered_inputs, expected_names)
+    else:
+        example_inputs = flatten_inputs(example_inputs, input_names)
+    input_arg = []
     if is_exported and len(example_inputs) != len(args.input_model._flat_input_is_constant):
         raise Error("The number of example inputs does not match the exported PyTorch model inputs.")
     example_aliases = {}
@@ -605,6 +646,9 @@ def extract_input_info_from_example(args, inputs):
         if len(inputs) == len(input_arg):
             # Match explicit names and unambiguous aliases before positional inputs.
             by_name = {ex.name: ex for ex in input_arg if ex.name is not None}
+            if is_exported:
+                for tensor_id, ex in zip(args.input_model.inputs(), input_arg):
+                    by_name.setdefault(str(tensor_id), ex)
             matched = [by_name.get(desc.name) for desc in args.input]
             used = {id(ex) for ex in matched if ex is not None}
             aliases = _torchscript_input_aliases(args.input_model)
@@ -657,7 +701,11 @@ def to_torch_tensor(tensor, preserve_lists=False):
     if isinstance(tensor, (tuple, list)):
         # TODO: Function to_torch_tensor should be renamed as it handles not only a tensor
         converted = (to_torch_tensor(x, preserve_lists=preserve_lists) for x in tensor)
-        return list(converted) if preserve_lists and isinstance(tensor, list) else tuple(converted)
+        if preserve_lists and isinstance(tensor, list):
+            return list(converted)
+        if preserve_lists and hasattr(type(tensor), "_fields"):
+            return type(tensor)(*converted)
+        return tuple(converted)
     if isinstance(tensor, dict) and all(isinstance(k, str) for k in tensor.keys()):
         return dict((k, to_torch_tensor(x, preserve_lists=preserve_lists)) for k, x in tensor.items())
     if tensor is None:
@@ -677,10 +725,10 @@ def prepare_torch_inputs(example_inputs, preserve_lists=False):
             inputs = [to_torch_tensor(x, preserve_lists=preserve_lists) for x in inputs]
             inputs = tuple(inputs)
         elif isinstance(inputs, dict):
-            for name, tensor in inputs.items():
+            for name in inputs:
                 assert isinstance(name, str), "Expected dictionary where keys are input names of string type and" \
                                               " values are tensors. Got key of type {}".format(type(name))
-                inputs[name] = to_torch_tensor(tensor, preserve_lists=preserve_lists)
+            inputs = {name: to_torch_tensor(tensor, preserve_lists=preserve_lists) for name, tensor in inputs.items()}
         else:
             inputs = to_torch_tensor(inputs, preserve_lists=preserve_lists)
     else:

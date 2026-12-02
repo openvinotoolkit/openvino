@@ -19,6 +19,12 @@ import pytest
 from openvino.frontend import FrontEndManager, ConversionExtension, NodeContext
 from openvino import PartialShape, Type
 import openvino.opset10 as ops
+
+
+def _save_exported_program(program, tmp_path):
+    path = tmp_path / "model.pt2"
+    torch.export.save(program, path)
+    return path
 import openvino.properties.hint as hints
 
 logging.basicConfig(level=logging.DEBUG)
@@ -2912,9 +2918,7 @@ class TestConvertModelDynamo:
             model, example,
             dynamic_shapes=({"first": {0: Dim("first_batch", min=3, max=7)}, "second": None},))
         if as_file:
-            path = tmp_path / "model.pt2"
-            torch.export.save(program, path)
-            program = path
+            program = _save_exported_program(program, tmp_path)
 
         requested_shape = PartialShape([Dimension(3, 7), 3])
         converted = convert_model(program, example_input=example, input={"first": requested_shape})
@@ -2928,7 +2932,105 @@ class TestConvertModelDynamo:
             convert_model(program, example_input=example,
                           input={"first": PartialShape([Dimension(2, 6), 3])})
 
-    def test_exported_program_cli_input_checks_bounds(self, tmp_path):
+    @pytest.mark.parametrize("as_file", [False, True])
+    @pytest.mark.parametrize("export_as_kwargs", [False, True])
+    @pytest.mark.parametrize("example_as_kwargs", [False, True])
+    def test_exported_program_reordered_nested_examples(self, as_file, export_as_kwargs, example_as_kwargs, tmp_path):
+        from openvino import Dimension, Type, compile_model, convert_model
+        from openvino.tools.ovc.error import Error
+        from torch.export import Dim
+
+        class Model(torch.nn.Module):
+            def forward(self, values):
+                return values["a"] + values["b"].sum() + values["scale"]
+
+        a = torch.ones(3, 2, dtype=torch.float32)
+        b = torch.arange(4, dtype=torch.int64)
+        values = {"a": a, "scale": 2, "b": b}
+        shapes = {"a": {0: Dim("batch", min=3, max=7)}, "scale": None, "b": None}
+        program = torch.export.export(
+            Model(), () if export_as_kwargs else (values,),
+            kwargs={"values": values} if export_as_kwargs else None,
+            dynamic_shapes={"values": shapes} if export_as_kwargs else (shapes,))
+        if as_file:
+            program = _save_exported_program(program, tmp_path)
+
+        reordered = {"b": b, "a": a, "scale": 2}
+        example = {"values": reordered} if example_as_kwargs else (reordered,)
+        inferred = convert_model(program, example_input=example)
+        assert inferred.input("values_a").get_element_type() == Type.f32
+        assert inferred.input("values_b").get_element_type() == Type.i64
+        converted = convert_model(program, example_input=example,
+                                  input={"a": PartialShape([Dimension(3, 7), 2])})
+        assert converted.input("values_a").get_element_type() == Type.f32
+        assert converted.input("values_b").get_element_type() == Type.i64
+        assert converted.input("values_a").get_partial_shape() == PartialShape([Dimension(3, 7), 2])
+        sample = torch.ones(5, 2)
+        actual = compile_model(converted, "CPU", default_cfg)(
+            {"values_a": sample.numpy(), "values_b": b.numpy()})[0]
+        np.testing.assert_array_equal(actual, Model()({"a": sample, "scale": 2, "b": b}).numpy())
+        with pytest.raises(Error, match="not contained in the exported shape"):
+            convert_model(program, example_input=example, input={"a": [2, 2]})
+        with pytest.raises(Error, match="does not match.*input structure"):
+            convert_model(program, example_input={"values": {"a": a, "b": b, "wrong": 2}})
+
+    @pytest.mark.parametrize("source", ["program", "file", "decoder"])
+    @pytest.mark.parametrize("as_keyword", [False, True])
+    def test_exported_program_nested_list_example(self, source, as_keyword, tmp_path):
+        from openvino import compile_model, convert_model
+        from openvino.frontend.pytorch.fx_decoder import TorchFXPythonDecoder
+
+        class Model(torch.nn.Module):
+            def forward(self, values):
+                return values[0] - values[1]
+
+        a, b = torch.ones(3), torch.arange(3, dtype=torch.float32)
+        program = torch.export.export(Model(), ([a, b],))
+        if source == "file":
+            program = _save_exported_program(program, tmp_path)
+        elif source == "decoder":
+            program = TorchFXPythonDecoder.from_exported_program(program)
+        example = {"values": [a, b]} if as_keyword else ([a, b],)
+        converted = convert_model(program, example_input=example)
+        if as_keyword:
+            assert isinstance(example["values"], list)
+        result = compile_model(converted, "CPU", default_cfg)([a.numpy(), b.numpy()])[0]
+        np.testing.assert_array_equal(result, (a - b).numpy())
+
+    def test_exported_program_numeric_ids_take_precedence_over_example_keys(self):
+        from openvino import convert_model
+        from openvino.tools.ovc.error import Error
+
+        class Model(torch.nn.Module):
+            def forward(self, values):
+                return values["0"].sum() * 2 + values["1"].sum()
+
+        example = ({"1": torch.ones(5, 2), "0": torch.ones(3, 2)},)
+        program = torch.export.export(Model(), example)
+        for inputs in ({"0": [5, 2]}, {"0": [5, 2], "1": [3, 2]}):
+            converted = convert_model(program, example_input=example, input=inputs)
+            assert [inp.get_partial_shape() for inp in converted.inputs] == [PartialShape([5, 2]), PartialShape([3, 2])]
+        with pytest.raises(Error, match="not contained in the exported shape"):
+            convert_model(program, example_input=example, input={"0": [3, 2], "1": [5, 2]})
+
+    def test_exported_program_namedtuple_example(self):
+        from collections import namedtuple
+        from openvino import compile_model, convert_model
+
+        Pair = namedtuple("Pair", "a b")
+
+        class Model(torch.nn.Module):
+            def forward(self, pair):
+                return pair.a - pair.b
+
+        a, b = torch.ones(3), torch.arange(3, dtype=torch.float32)
+        program = torch.export.export(Model(), (Pair(a, b),))
+        converted = convert_model(program, example_input=(Pair(a, b),))
+        result = compile_model(converted, "CPU", default_cfg)([a.numpy(), b.numpy()])[0]
+        np.testing.assert_array_equal(result, (a - b).numpy())
+
+    @pytest.mark.parametrize("raw_cli_input", [False, True])
+    def test_exported_program_cli_input_checks_bounds(self, raw_cli_input, tmp_path):
         from argparse import Namespace
         from openvino.tools.ovc.cli_parser import _InputCutInfo
         from openvino.tools.ovc.error import Error
@@ -2940,17 +3042,20 @@ class TestConvertModelDynamo:
 
         path = tmp_path / "model.pt2"
         torch.export.save(torch.export.export(Model(), (torch.ones(3, 2),)), path)
+        input_specs = "x[?,2]" if raw_cli_input else [_InputCutInfo("x", PartialShape([-1, 2]), None, None)]
         argv = Namespace(input_model=str(path),
-                         input=[_InputCutInfo("x", PartialShape([-1, 2]), None, None)],
+                         input=input_specs,
                          framework=None,
-                         share_weights=True)
+                         share_weights=True,
+                         is_python_api_used=not raw_cli_input)
 
         with pytest.raises(Error, match="not contained in the exported shape"):
             get_pytorch_decoder_for_model_on_disk(argv, {})
 
-    @pytest.mark.parametrize("as_file", [False, True])
-    def test_exported_program_preserves_specialized_input_shape(self, as_file, tmp_path):
+    @pytest.mark.parametrize("source", ["program", "file", "decoder"])
+    def test_exported_program_preserves_specialized_input_shape(self, source, tmp_path):
         from openvino import convert_model, compile_model
+        from openvino.frontend.pytorch.fx_decoder import TorchFXPythonDecoder
         from openvino.tools.ovc.error import Error
 
         class Model(torch.nn.Module):
@@ -2959,21 +3064,22 @@ class TestConvertModelDynamo:
 
         example = torch.ones(3, 2)
         program = torch.export.export(Model(), (example,))
-        if as_file:
-            path = tmp_path / "model.pt2"
-            torch.export.save(program, path)
-            program = path
+        if source == "file":
+            program = _save_exported_program(program, tmp_path)
         for options in ({}, {"example_input": example}, {"example_input": example, "input": [("x", Type.f32)]}):
             ov_model = convert_model(program, **options)
             assert ov_model.input(0).get_partial_shape() == PartialShape([3, 2])
             actual = compile_model(ov_model, "CPU")([example.numpy()])[0]
             np.testing.assert_array_equal(actual, Model()(example).numpy())
+        def source_model():
+            return TorchFXPythonDecoder.from_exported_program(program) if source == "decoder" else program
+
         with pytest.raises(Error, match="not contained in the exported shape"):
-            convert_model(program, input=PartialShape([-1, 2]), dynamo=True)
-        assert convert_model(program, input={"0": PartialShape([3, 2])}, dynamo=True).input(0).get_partial_shape() == \
-            PartialShape([3, 2])
+            convert_model(source_model(), input=PartialShape([-1, 2]), dynamo=True)
+        assert convert_model(source_model(), input={"0": PartialShape([3, 2])},
+                             dynamo=True).input(0).get_partial_shape() == PartialShape([3, 2])
         with pytest.raises(Error, match="not contained in the exported shape"):
-            convert_model(program, input={"0": PartialShape([-1, 2])}, dynamo=True)
+            convert_model(source_model(), input={"0": PartialShape([-1, 2])}, dynamo=True)
 
     def test_exported_program_retains_symbolic_dimensions(self):
         from openvino import convert_model, compile_model
@@ -3434,9 +3540,7 @@ class TestConvertModelDynamo:
             model, example,
             dynamic_shapes=({0: Dim("a_batch", min=3, max=7)}, None, {0: Dim("b_batch", min=8, max=12)}))
         if as_file:
-            path = tmp_path / "model.pt2"
-            torch.export.save(program, path)
-            program = path
+            program = _save_exported_program(program, tmp_path)
 
         converted = convert_model(program, dynamo=True)
         assert converted.input("a").get_partial_shape() == PartialShape([Dimension(3, 7), 3])
@@ -3498,6 +3602,56 @@ class TestConvertModelDynamo:
         result = compile_model(converted, "CPU", default_cfg)(
             {"values_first": first.numpy(), "values_second": second.numpy()})
         np.testing.assert_allclose(result[0], model({"first": first, "second": second}).numpy())
+
+    @pytest.mark.parametrize("as_keyword", [False, True])
+    @pytest.mark.parametrize("name", ["values_a_b", "values_a_b_1", "values_a_b_1_1"])
+    def test_colliding_nested_input_names(self, as_keyword, name):
+        from openvino import compile_model, convert_model
+        from openvino.frontend.pytorch.fx_decoder import TorchFXPythonDecoder
+
+        class Model(torch.nn.Module):
+            def forward(self, values):
+                return values["a-b"].sum() + values["a_b"].sum() + values["a_b_1"].sum()
+
+        model = Model()
+        values = {key: torch.ones(size, 3) for key, size in zip(("a-b", "a_b", "a_b_1"), (3, 4, 5))}
+        example = {"values": values} if as_keyword else (values,)
+        preview = TorchFXPythonDecoder.from_model(model, example)
+        names = [preview.get_input_signature_name(i) for i in range(len(preview.inputs()))]
+        assert names == ["values_a_b", "values_a_b_1", "values_a_b_1_1"]
+        converted = convert_model(model, example_input=example, input={name: [-1, 3]}, dynamo=True)
+        assert [port.partial_shape for port in converted.inputs] == [
+            PartialShape([-1 if port_name == name else size, 3])
+            for port_name, size in zip(names, (3, 4, 5))
+        ]
+        values = dict(values)
+        key = ("a-b", "a_b", "a_b_1")[names.index(name)]
+        values[key] = torch.ones(7, 3)
+        actual = compile_model(converted, "CPU", default_cfg)(
+            {port_name: values[key].numpy() for port_name, key in zip(names, values)})[0]
+        np.testing.assert_array_equal(actual, model(values).numpy())
+
+    def test_nested_input_alias_rejects_changed_export_names(self, monkeypatch):
+        from openvino import convert_model
+        from openvino.frontend.pytorch.fx_decoder import TorchFXPythonDecoder
+        from openvino.tools.ovc.error import Error
+
+        class Model(torch.nn.Module):
+            def forward(self, values):
+                return values["x"].sin()
+
+        original_export = TorchFXPythonDecoder.from_model.__func__
+
+        def change_dynamic_input_name(cls, *args, **kwargs):
+            decoder = original_export(cls, *args, **kwargs)
+            if kwargs.get("dynamic_shapes") is not None:
+                decoder._input_names[0] = "changed"
+            return decoder
+
+        monkeypatch.setattr(TorchFXPythonDecoder, "from_model", classmethod(change_dynamic_input_name))
+        with pytest.raises(Error, match="Input names changed during torch.export"):
+            convert_model(Model(), example_input=({"x": torch.ones(3, 3)},),
+                          input={"values_x": [-1, 3]}, dynamo=True)
 
     def test_reordered_nested_list_input_names(self):
         from openvino import convert_model, compile_model
@@ -4531,3 +4685,243 @@ def test_compressed_tensors_missing_format_still_converts():
         assert four_bit_consts, "Expected a packed 4-bit weight constant when format is None"
     finally:
         _restore_ct_modules(prior)
+
+
+class _Fn(torch.nn.Module):
+    """A stateless module around `fn`."""
+
+    def __init__(self, fn):
+        super().__init__()
+        self.fn = fn
+
+    def forward(self, x):
+        return self.fn(x)
+
+
+class _Bf16Linear(torch.nn.Module):
+    """A bf16 Linear (large weight, small bias), optionally followed by `then(y, x)`."""
+
+    def __init__(self, out_features=64, then=None):
+        super().__init__()
+        self.linear = torch.nn.Linear(64, out_features, dtype=torch.bfloat16)
+        self.then = then
+
+    def forward(self, x):
+        y = self.linear(x)
+        return self.then(y, x) if self.then else y
+
+
+def _convert_fx(module, example, default_float_type):
+    from openvino.frontend.pytorch.fx_decoder import TorchFXPythonDecoder
+
+    with torch.no_grad():
+        ep = torch.export.export(module.eval(), (example,))
+    # Keep the decoder referenced until convert() is done: the frontend calls back into it.
+    decoder = TorchFXPythonDecoder(ep.module(), default_float_type=default_float_type)
+    fe = FrontEndManager().load_by_framework("pytorch")
+    return fe.convert(fe.load(decoder))
+
+
+_BF16_X = torch.randn(2, 64, dtype=torch.bfloat16)
+_F32_X = torch.randn(2, 8)
+
+
+def _ops_of_type(ov_model, op_type):
+    return [op for op in ov_model.get_ordered_ops() if op.get_type_name() == op_type]
+
+
+def _narrow_ops(ov_model, skip):
+    return [op.get_type_name() for op in ov_model.get_ordered_ops()
+            if op.get_type_name() not in skip and op.get_output_element_type(0) in (Type.bf16, Type.f16)]
+
+
+def _output_names(ov_model):
+    return [sorted(o.get_names()) for o in ov_model.outputs]
+
+
+@pytest.mark.parametrize("default_float_type", [None, torch.float32], ids=["not_given", "f32"])
+def test_canonicalize_float_precision_is_opt_in(default_float_type):
+    ov_model = _convert_fx(_Bf16Linear(), _BF16_X, default_float_type)
+    assert [op.get_output_element_type(0) for op in _ops_of_type(ov_model, "MatMul")] == [Type.bf16]
+    assert not ov_model.has_rt_info("default_float_type")
+
+
+def test_decoder_default_float_type():
+    """Shared by the TorchScript and FX decoders: f32 unless given."""
+    from openvino.frontend.pytorch.fx_decoder import TorchFXPythonDecoder
+    from openvino.frontend.pytorch.ts_decoder import TorchScriptPythonDecoder
+
+    with torch.no_grad():
+        gm = torch.export.export(_Bf16Linear().eval(), (_BF16_X,)).module()
+
+    def ts_decoder(**kwargs):
+        return TorchScriptPythonDecoder(_Bf16Linear().eval(), example_input=(_BF16_X,), **kwargs)
+
+    for make in (lambda **kw: TorchFXPythonDecoder(gm, **kw), ts_decoder):
+        assert make().get_default_float_type() == Type.f32
+        assert make(default_float_type=torch.bfloat16).get_default_float_type() == Type.bf16
+        assert make(default_float_type=Type.f16).get_default_float_type() == Type.f16
+        with pytest.raises(ValueError):
+            make(default_float_type=torch.int32)
+
+
+def test_canonicalize_float_precision():
+    """f32 activations, the large weight kept bf16 behind a Convert, the small bias folded to f32, bf16 I/O."""
+    ov_model = _convert_fx(_Bf16Linear(), _BF16_X, torch.bfloat16)
+    assert ov_model.get_rt_info("default_float_type").astype(str) == "bf16"
+    assert [op.get_output_element_type(0) for op in _ops_of_type(ov_model, "MatMul")] == [Type.f32]
+    assert ov_model.inputs[0].get_element_type() == Type.bf16
+    assert ov_model.outputs[0].get_element_type() == Type.bf16
+    weight_converts = [op for op in _ops_of_type(ov_model, "Convert")
+                       if op.input_value(0).get_node().get_type_name() == "Constant"]
+    assert len(weight_converts) == 1
+    assert weight_converts[0].input_value(0).get_element_type() == Type.bf16
+    assert weight_converts[0].input_value(0).get_shape() == [64, 64]
+    assert any(op.get_element_type() == Type.f32 and op.get_shape() == [64]
+               for op in _ops_of_type(ov_model, "Constant"))
+
+
+class _Bf16Passthrough(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.register_buffer("w", torch.randn(128, 64, dtype=torch.bfloat16))
+
+    def forward(self, x):
+        return x, self.w, x @ self.w.t()
+
+
+class _F32CastToBf16SmallWeight(torch.nn.Module):
+    """A bf16 weight small enough (<= 1024 elements) not to be read through."""
+
+    def __init__(self):
+        super().__init__()
+        self.register_buffer("w", torch.randn(8, 8, dtype=torch.bfloat16))
+
+    def forward(self, x):
+        return x.to(torch.bfloat16) @ self.w
+
+
+@pytest.mark.parametrize("module, example, n_outputs", [
+    (_Bf16Passthrough(), _BF16_X, 3),
+    (_Fn(lambda x: (torch.relu(x.to(torch.bfloat16)),) * 2 + (x.to(torch.bfloat16) * 2,)), _F32_X, 3),
+], ids=["passthrough", "shared"])
+def test_canonicalize_float_precision_keeps_output_names_and_types(module, example, n_outputs):
+    """Results fed by a Parameter, a Constant or one shared tensor keep their bf16 type and tensor names."""
+    canonical = _convert_fx(module, example, torch.bfloat16)
+    assert [o.get_element_type() for o in canonical.outputs] == [Type.bf16] * n_outputs
+    assert all(_output_names(canonical)), f"outputs lost their names: {_output_names(canonical)}"
+    assert _output_names(canonical) == _output_names(_convert_fx(module, example, None))
+
+
+@pytest.mark.parametrize("module", [_Fn(lambda x: torch.relu(x.to(torch.bfloat16))), _F32CastToBf16SmallWeight()],
+                         ids=["relu", "small_weight"])
+def test_canonicalize_float_precision_restores_outputs_without_narrow_inputs(module):
+    ov_model = _convert_fx(module, _F32_X, torch.bfloat16)
+    assert ov_model.inputs[0].get_element_type() == Type.f32
+    assert ov_model.outputs[0].get_element_type() == Type.bf16
+
+
+def test_canonicalize_float_precision_leaves_f32_model_unchanged():
+    module = _Fn(lambda x: torch.relu(x) + 1.0)
+    expected, canonical = _convert_fx(module, _F32_X, None), _convert_fx(module, _F32_X, torch.bfloat16)
+
+    def summary(m):
+        return [(op.get_type_name(), op.get_output_element_type(0)) for op in m.get_ordered_ops()]
+    assert summary(canonical) == summary(expected)
+    assert _output_names(canonical) == _output_names(expected)
+
+
+def _bf16_round_then_int(x):
+    return x.to(torch.bfloat16).to(torch.int32)
+
+
+def _bf16_round_compare(x):
+    y = x.to(torch.bfloat16)
+    return y >= 2.0, (y * 2).to(torch.float32)
+
+
+def _bf16_round_transpose_widen_floor(x):
+    y = x.to(torch.bfloat16).t().float()
+    return y.floor(), y * 2
+
+
+_ROUNDING_X = torch.tensor([[1.999, 2.996, -0.001, 255.5]])
+# case -> (fn, input); the expected values are the bf16 roundings, e.g. 1.999 -> 2 and 257 -> 256.
+_ROUNDING_CASES = {
+    "f32_source": (_bf16_round_then_int, torch.tensor([[1.999, 2.996, 255.5, -1.999, 0.4, 7.97, 100.9, -3.999]])),
+    "int_source": (_bf16_round_then_int, torch.tensor([[257, 513, 1025, 7, -257, 2049, 255, 0]], dtype=torch.int32)),
+    "f16_source": (_bf16_round_then_int,
+                   torch.tensor([[1.9990234375, 3.998046875, 1.5, -1.9990234375]], dtype=torch.float16)),
+    "floor": (lambda x: x.to(torch.bfloat16).floor().to(torch.int32), _ROUNDING_X),
+    # Float math reading the rounding cast is retyped to f32 and reads the unrounded value as before.
+    "compare": (_bf16_round_compare, torch.tensor([[1.999, 2.0, 1.9, 2.004]])),
+    # 1.999 and 2.0 tie in bf16, so the first one wins.
+    "argmax": (lambda x: x.to(torch.bfloat16).argmax(-1), torch.tensor([[1.999, 2.0, 0.5], [0.1, 0.2, 0.3]])),
+    "arange": (lambda x: torch.arange(256, 266, dtype=torch.bfloat16).to(torch.int64) + x,
+               torch.zeros(10, dtype=torch.int64)),
+    "widen_int": (lambda x: x.to(torch.bfloat16).float().to(torch.int32), _ROUNDING_X),
+    "reshape_int": (lambda x: x.to(torch.bfloat16).reshape(-1)[1:].to(torch.int32), _ROUNDING_X),
+    "transpose_widen_floor": (_bf16_round_transpose_widen_floor, _ROUNDING_X),
+}
+
+
+@pytest.mark.parametrize("case", list(_ROUNDING_CASES))
+def test_canonicalize_float_precision_keeps_rounding_before_sensitive_consumer(case):
+    """A bf16 rounding point feeding an integer, boolean or step result keeps its rounding; float math stays f32."""
+    from openvino import Core
+
+    fn, x = _ROUNDING_CASES[case]
+    module = _Fn(fn)
+    ov_model = _convert_fx(module, x, torch.bfloat16)
+    got = Core().compile_model(ov_model, "CPU", {"INFERENCE_PRECISION_HINT": "f32"})(x.numpy())
+    expected = module(x)
+    expected = expected if isinstance(expected, tuple) else (expected,)
+    for i, exp in enumerate(expected):
+        if exp.is_floating_point():
+            assert np.allclose(got[i], exp.numpy(), rtol=1e-2), f"output {i}: {got[i]} vs {exp.numpy()}"
+        else:
+            assert np.array_equal(got[i], exp.numpy()), f"output {i}: {got[i]} vs {exp.numpy()}"
+    assert _narrow_ops(ov_model, ("Parameter", "Convert")) == []
+
+
+@pytest.mark.parametrize("then", [
+    lambda y, x: y * torch.arange(64, dtype=torch.bfloat16),
+    lambda y, x: y @ torch.eye(64, dtype=torch.bfloat16),
+    lambda y, x: y * torch.bernoulli(torch.full_like(x, 0.5)),
+], ids=["range", "eye", "random_uniform"])
+def test_canonicalize_float_precision_attribute_typed_ops(then):
+    """Range, Eye and RandomUniform (from aten.bernoulli) carry their output type as an attribute; retype them too."""
+    ov_model = _convert_fx(_Bf16Linear(then=then), _BF16_X, torch.bfloat16)
+    assert {"Range", "Eye", "RandomUniform"} & {op.get_type_name() for op in ov_model.get_ordered_ops()}
+    assert ov_model.outputs[0].get_element_type() == Type.bf16
+    assert _narrow_ops(ov_model, ("Constant", "Parameter", "Result", "Convert")) == []
+
+
+def test_canonicalize_float_precision_bias_then_add(tmp_path):
+    """FC -> Add(bias) -> Add(const): an IR round trip keeps the Convert marks, and CPU keeps the bias."""
+    import copy
+    from openvino import Core, Tensor, Shape, serialize
+
+    torch.manual_seed(0)
+    module = _Bf16Linear(2048, then=lambda y, x: y + torch.arange(2048, dtype=torch.bfloat16) / 2048)
+    x = torch.randn(2, 64, dtype=torch.bfloat16)
+    ov_model = _convert_fx(module, x, torch.bfloat16)
+
+    xml_path = str(tmp_path / "model.xml")
+    serialize(ov_model, xml_path, str(tmp_path / "model.bin"))
+
+    def convert_marks(model):
+        return sorted(sorted(op.get_rt_info().keys()) for op in _ops_of_type(model, "Convert")
+                      if op.input_value(0).get_node().get_type_name() == "Constant")
+    assert convert_marks(ov_model) == convert_marks(Core().read_model(xml_path))
+    assert ["decompression_0"] in convert_marks(ov_model)
+
+    linear = copy.deepcopy(module.linear).double()
+    with torch.no_grad():
+        expected = (linear(x.double()) + torch.arange(2048, dtype=torch.float64) / 2048).numpy()
+    tensor = Tensor(Type.bf16, Shape([2, 64]))
+    tensor.data[...] = x.view(torch.int16).numpy().view(np.float16)
+    result = Core().compile_model(ov_model, "CPU", {"INFERENCE_PRECISION_HINT": "f32"})([tensor])[0]
+    result = (result.view(np.uint16).astype(np.uint32) << 16).view(np.float32)
+    # A dropped bias is off by its magnitude (~0.125); bf16 rounding alone stays below 0.02.
+    assert np.abs(result - expected).max() < 0.05
