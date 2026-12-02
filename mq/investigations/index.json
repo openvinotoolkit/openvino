@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 510,
+  "total": 511,
   "entries": [
     {
       "investigation_id": "2026-06-11-19-02-43-000-27365701077",
@@ -5529,6 +5529,17 @@
       "category": "External Service",
       "signature_hash": "391fe92c2ec33482",
       "pr_number": "40358"
+    },
+    {
+      "investigation_id": "2026-12-02-15-33-32-117-46897268372",
+      "run_id": "46897268372",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/46897268372",
+      "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+      "timestamp": "2026-12-02T15:33:32Z",
+      "title": "Hugging Face Hub 429 rate limit fails PyTorch model-hub tests",
+      "category": "External Service",
+      "signature_hash": "391fe92c2ec33482",
+      "pr_number": "40419"
     }
   ]
 }

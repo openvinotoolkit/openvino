@@ -1,0 +1,44 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-02-15-33-32-117-46897268372",
+  "timestamp": "2026-12-02T15:33:32Z",
+  "run_id": "46897268372",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/46897268372",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "pr_number": "40419",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40419",
+  "author": "mvafin",
+  "category": "External Service",
+  "title": "Hugging Face Hub 429 rate limit fails PyTorch model-hub tests",
+  "signature": "429 Too Many Requests you have reached your api rate limit|External Service",
+  "signature_hash": "391fe92c2ec33482",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "PyTorch Models tests / PyTorch Models tests",
+      "conclusion": "failure",
+      "symptom": "All 6 test_stateful_to_stateless_precommit cases fail during model download with HTTP 429 from the Hugging Face proxy (StatefulToStateless Test step)"
+    },
+    {
+      "name": "ci/gha_overall_status",
+      "conclusion": "failure",
+      "symptom": "Aggregate status job fails because the PyTorch Models tests job failed"
+    }
+  ],
+  "key_errors": [
+    "E   huggingface_hub.errors.HfHubHTTPError: 429 Client Error: Too Many Requests for url: http://hf-proxy.hf-proxy.svc.cluster.local/api/models/hf-internal-testing/tiny-random-OPTForCausalLM/revision/main",
+    "E   We had to rate limit you, you hit the quota of 1000 api requests per 5 minutes period. Upgrade to a PRO user or Team/Enterprise organization account (https://hf.co/pricing) to get higher limits. See https://huggingface.co/docs/hub/rate-limits",
+    "Attempt 1 of 3 failed: An error happened while trying to locate the files on the Hub and we cannot find the appropriate snapshot folder for the specified revision on the local disk. Waiting 1 seconds before retry",
+    "FAILED install/tests/model_hub_tests/transformation_tests/test_stateful_to_stateless_transformation.py::test_stateful_to_stateless_precommit[CPU-hf-internal-testing/tiny-random-OPTForCausalLM-...] - huggingface_hub.errors.LocalEntryNotFoundError"
+  ],
+  "root_cause": "The test at tests/model_hub_tests/transformation_tests/test_stateful_to_stateless_transformation.py calls snapshot_download(model_id) at line 56 for each of the 6 parametrized precommit models. The call goes through hf-proxy, which returned HTTP 429 because the shared quota of 1000 API requests per 5 minutes was exhausted. The @retry(3, exceptions=(OSError,), delay=1) decorator at line 54 does retry, but it waits only 1 second between attempts, far shorter than the quota window. Each attempt fails within about a second, and each case ends in LocalEntryNotFoundError after the third attempt. The PR's changed files (src/frontends/gguf/** and the ov-gguf skill) are not on this code path.",
+  "reproduction_steps": "N/A - the failure depends on the Hugging Face proxy quota at run time, not on the code under test.",
+  "recommended_actions": [
+    "Re-run the failed PyTorch Models tests job (remediation requested for this PR); no code change is needed for this occurrence.",
+    "In test_stateful_to_stateless_transformation.py, make the retry wait long enough for an HTTP 429 (about the 5-minute quota window, or honour Retry-After) instead of 1 second (line 54).",
+    "Resolve each model snapshot once per session (module- or session-scoped fixture) instead of once per parametrized case, so the test does not hit the Hub API six times in a burst.",
+    "Check the hf-proxy quota for the CI organisation; the same signature occurred earlier today in run 46895778769."
+  ],
+  "prevention_strategies": "Cache Hugging Face model snapshots once per job, avoid per-test Hub API calls, and treat HTTP 429 as a retry-with-long-backoff condition rather than an immediate failure.",
+  "historical_context": "Pattern 391fe92c2ec33482 (External Service, 429 Too Many Requests / api rate limit) now has 6 recorded occurrences including this one, first seen 2026-08-27 (PRs 37473, 37616, 37694, 38197, 40358). Earlier today, run 46895778769 (PR 40358, GatedDeltaNet fusion tests) failed with the same quota message. The rerun list already contains the entry '429 Too Many Requests'; the pattern's rerun candidate 'We had to rate limit you, you hit the quota' is verified against this run and submitted for review."
+}
