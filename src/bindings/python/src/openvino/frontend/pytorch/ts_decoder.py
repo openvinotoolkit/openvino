@@ -584,7 +584,7 @@ class TorchScriptPythonDecoder(TorchDecoderBase):
             extension = self.get_op_extension()
             if extension is None or not isinstance(extension[1], ModuleExtension):
                 return OVAny(-1)
-            
+
             if len(self.raw_outputs) != 1:
                 return OVAny(-1)
 
