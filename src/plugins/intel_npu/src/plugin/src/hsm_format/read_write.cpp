@@ -305,7 +305,8 @@ void write_to(std::ostream& stream, const BlobSectionsRegistry& blob_sections_re
         }
     }
 
-    deferred_writer->finalize();
+    const auto error = deferred_writer->finalize();
+    OPENVINO_ASSERT(!error, "[NPU] HSM export failed: ", error.message());
 }
 
 }  // namespace intel_npu::hsm

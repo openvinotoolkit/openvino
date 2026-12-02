@@ -162,7 +162,7 @@ TEST_F(BlobFormatImportersTest, BlobFormatV2MissingBackendAndOptionHelper) {
     std::stringstream input_stream;
     auto writer = ov::runtime::hsm::DeferredWriter::open(input_stream);
     ASSERT_TRUE(writer);
-    writer->finalize();
+    ASSERT_FALSE(writer->finalize());
 
     input_stream.seekg(0);
     const std::string blob = input_stream.str();

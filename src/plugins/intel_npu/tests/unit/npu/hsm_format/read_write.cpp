@@ -154,7 +154,7 @@ TEST_P(HSMReadWriteTest, MultipleRuntimeRequirements) {
                                  runtime_requirements_section,
                                  runtime_requirements_section->get_alignment());
 
-    deferred_writer->finalize();
+    ASSERT_FALSE(deferred_writer->finalize());
 
     ov::runtime::hsm::Reader base_reader = create_base_reader(stream, use_tensor_source);
     OV_EXPECT_THROW(hsm::read_from(base_reader, section_readers, type_evaluators, instance_evaluators),
@@ -175,7 +175,7 @@ TEST_P(HSMReadWriteTest, SameIdTwice) {
     auto section_tag = build_section_tag(section);
     deferred_writer->add_section(NPU_DEVICE_ID, section_tag, section->encode(), section->get_alignment());
     deferred_writer->add_section(NPU_DEVICE_ID, section_tag, section->encode(), section->get_alignment());
-    deferred_writer->finalize();
+    ASSERT_FALSE(deferred_writer->finalize());
 
     ov::runtime::hsm::Reader base_reader = create_base_reader(stream, use_tensor_source);
     OV_EXPECT_THROW(hsm::read_from(base_reader, section_readers, type_evaluators, instance_evaluators),
@@ -208,7 +208,7 @@ TEST_P(HSMReadWriteTest, OptionalSectionsIfMissingRuntimeRequirements) {
                                  build_section_tag(batch_size_section_1),
                                  batch_size_section_1->encode(),
                                  batch_size_section_1->get_alignment());
-    deferred_writer->finalize();
+    ASSERT_FALSE(deferred_writer->finalize());
 
     ov::runtime::hsm::Reader base_reader = create_base_reader(stream, use_tensor_source);
     BlobSectionsRegistry resulted_registry;
@@ -234,7 +234,7 @@ TEST_P(HSMReadWriteTest, OptionalSectionsIfIncompatibleRuntimeRequirements) {
                                  build_section_tag(batch_size_section_1),
                                  batch_size_section_1->encode(),
                                  batch_size_section_1->get_alignment());
-    deferred_writer->finalize();
+    ASSERT_FALSE(deferred_writer->finalize());
 
     ov::runtime::hsm::Reader base_reader = create_base_reader(stream, use_tensor_source);
     BlobSectionsRegistry resulted_registry;
