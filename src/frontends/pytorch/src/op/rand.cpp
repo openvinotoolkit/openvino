@@ -80,19 +80,18 @@ OutputVector translate_random_fx(const NodeContext& context, bool like, bool nor
     auto dtype = element::dynamic;
     const auto dtype_attr = context.get_attribute_as_any("dtype");
     const auto output_dtype_attr = context.get_attribute_as_any("__openvino_fx_output_dtype");
-    const bool is_out_overload = context.get_schema().find(".out(") != std::string::npos;
+    const bool has_out = context.has_attribute("out");
+    const auto dtype_like = has_out ? context.get_input("out") : input;
     if (!dtype_attr.empty() && !dtype_attr.is<type::PyNone>()) {
         dtype = dtype_attr.as<element::Type>();
-    } else if (like && !is_out_overload) {
-        dtype = input.get_element_type();
+    } else if (like || has_out) {
+        dtype = dtype_like.get_element_type();
     } else if (!output_dtype_attr.empty()) {
         dtype = output_dtype_attr.as<element::Type>();
-    } else if (like) {
-        dtype = input.get_element_type();
     } else {
         dtype = element::f32;
     }
-    const bool convert_like = like && dtype.is_dynamic();
+    const bool convert_like = (like || has_out) && dtype.is_dynamic();
     PYTORCH_OP_CONVERSION_CHECK(convert_like || (dtype.is_static() && dtype.is_real()),
                                 "Unable to determine a floating-point random dtype");
 
@@ -110,11 +109,11 @@ OutputVector translate_random_fx(const NodeContext& context, bool like, bool nor
         result = context.mark_node(std::make_shared<v8::RandomUniform>(generation_sizes, low, high, generation_type));
     }
     if (convert_like) {
-        result = context.mark_node(std::make_shared<v1::ConvertLike>(result, input));
+        result = context.mark_node(std::make_shared<v1::ConvertLike>(result, dtype_like));
         if (!normal) {
             auto limit_like = [&](float value) {
                 auto constant = context.mark_node(v0::Constant::create(element::f32, Shape{}, {value}));
-                return context.mark_node(std::make_shared<v1::ConvertLike>(constant, input));
+                return context.mark_node(std::make_shared<v1::ConvertLike>(constant, dtype_like));
             };
             const auto one = limit_like(1.0f);
             const auto half_max = limit_like(max_below_one(element::f16));

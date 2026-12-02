@@ -125,7 +125,7 @@ def make_pt_model_with_dict_input():
 @pytest.mark.parametrize("make_model,num_inputs", [
     (make_pt_model_one_input, 1),
     (make_pt_model_two_inputs, 2),
-])
+], ids=["one_input", "two_inputs"])
 def test_convert_model_modes(make_model, num_inputs, dynamo, ie_device, precision):
     model = make_model().eval()
     example = tuple(torch.randn(2, 3) for _ in range(num_inputs))
