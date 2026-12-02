@@ -55,6 +55,12 @@ std::string expected_2d3d_primitive(const std::string& native, const std::string
     return onednn_grouped_gemm_supported() ? native : decomposed;
 }
 
+bool bf16_supported() {
+    auto core = ov::test::utils::create_core();
+    const auto caps = core.get_property(ov::test::utils::DEVICE_GPU, ov::device::capabilities);
+    return std::find(caps.begin(), caps.end(), ov::device::capability::BF16) != caps.end();
+}
+
 class GroupedMatMulCompressedLayerTest_GPU : public GroupedMatMulCompressedLayerTest {
 protected:
     void check_results() {
@@ -104,6 +110,33 @@ TEST_P(GroupedMatMulCompressedLayerTest_GPU, Inference) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED();
     run();
     check_results();
+}
+
+// bf16 activations run as bf16 on devices with bf16 support and are converted to f32 on the others.
+class GroupedMatMulCompressedBf16LayerTest_GPU : public GroupedMatMulCompressedLayerTest_GPU {
+protected:
+    void check_runtime_precision() {
+        if (!onednn_grouped_gemm_supported()) {
+            return;
+        }
+        const auto expected_prec = bf16_supported() ? ov::element::bf16 : ov::element::f32;
+        auto nodes = ov::test::GetNodesWithTypes(compiledModel.get_runtime_model(), {"grouped_matmul"});
+        ASSERT_FALSE(nodes.empty()) << "No grouped_matmul node found in the runtime model";
+        for (const auto& n : nodes) {
+            const auto& rt = n->get_rt_info();
+            auto it = rt.find(ov::exec_model_info::RUNTIME_PRECISION);
+            ASSERT_TRUE(it != rt.end()) << "Node '" << n->get_friendly_name() << "' has no runtime precision";
+            ASSERT_EQ(ov::element::Type(it->second.as<std::string>()), expected_prec)
+                << "Node '" << n->get_friendly_name() << "' runs with unexpected precision";
+        }
+    }
+};
+
+TEST_P(GroupedMatMulCompressedBf16LayerTest_GPU, Inference) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED();
+    run();
+    check_results();
+    check_runtime_precision();
 }
 
 const std::vector<GroupedMatMulShapeParams> shapes_3d_3d = {
@@ -319,4 +352,20 @@ INSTANTIATE_TEST_SUITE_P(smoke_GroupedMatMul_Compressed_DynamicPrecision_f16_2d3
                                             ::testing::Values(expected_2d3d_primitive("GroupedMatMulCompressed", "FullyConnectedCompressed")),
                                             ::testing::Values(dynamic_precision_config)),
                          GroupedMatMulCompressedLayerTest_GPU::getTestCaseName);
+
+INSTANTIATE_TEST_SUITE_P(smoke_GroupedMatMul_Compressed_bf16_2d3d,
+                         GroupedMatMulCompressedBf16LayerTest_GPU,
+                         ::testing::Combine(::testing::ValuesIn(shapes_2d_3d),
+                                            ::testing::Values(ov::element::f32),
+                                            ::testing::ValuesIn(weights_precisions),
+                                            ::testing::ValuesIn(decompression_precisions),
+                                            ::testing::Values(ov::element::f16),
+                                            ::testing::Values(DecompressionType::full),
+                                            ::testing::ValuesIn(subtract_types),
+                                            ::testing::Values(true),
+                                            ::testing::Values(-1, 128),
+                                            ::testing::Values(ov::test::utils::DEVICE_GPU),
+                                            ::testing::Values(expected_2d3d_primitive("GroupedMatMulCompressed", "FullyConnected")),
+                                            ::testing::Values(ov::AnyMap{ov::hint::inference_precision(ov::element::bf16)})),
+                         GroupedMatMulCompressedBf16LayerTest_GPU::getTestCaseName);
 }  // namespace
