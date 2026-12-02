@@ -2913,8 +2913,8 @@ public:
                                     num_actually_used_experts,
                                     events)) {
             if (_weight_provider->is_offloaded()) {
-                const auto* prefill_waves_env = std::getenv("MOE_LES_PREFILL_WAVES");
-                const bool enable_prefill_waves = prefill_waves_env && std::string_view(prefill_waves_env) == "1";
+                const auto* waves_env = std::getenv("MOE_LES_PREFILL_WAVES");
+                const bool enable_prefill_waves = waves_env != nullptr && std::string_view(waves_env) == "1";
                 if (enable_prefill_waves && instance.get_network().get_config().get_moe_lookahead_prefetch() && !_has_shared_expert &&
                     token_num > batched_gemv_threshold) {
                     const auto is_u4 = [&](MOE3GemmInputIndex index) {

@@ -133,9 +133,10 @@ struct ExpertPrefetcher::State {
         : context(dynamic_cast<cldnn::ocl::ocl_engine&>(engine).get_cl_context()) {
         const auto* use_new_stream = std::getenv("MOE_LES_USE_NEW_STREAM");
         workers.resize(worker_count());
-        shares_compute_queue = compute_stream && !(use_new_stream && std::string_view(use_new_stream) == "1");
+        const bool use_dedicated_queue = use_new_stream != nullptr && std::string_view(use_new_stream) == "1";
+        shares_compute_queue = compute_stream && !use_dedicated_queue;
         const auto* pipeline = std::getenv("MOE_LES_PIPELINE_UPLOADS");
-        pipeline_uploads = shares_compute_queue && pipeline && std::string_view(pipeline) == "1";
+        pipeline_uploads = shares_compute_queue && pipeline != nullptr && std::string_view(pipeline) == "1";
         for (auto& worker : workers) {
             worker.dma = shares_compute_queue ? compute_stream : moe_otd::create_copy_stream(engine, config);
             for (auto& chunk : worker.staging.chunks) {
