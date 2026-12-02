@@ -120,6 +120,46 @@ TEST_F(TransformationTestsF, ScaleDownSingleLayerTest_f32) {
     }
 }
 
+// The Convert to f32 of the scaled MatMul inserted by AlignMixedFP32FP16Types in front of a node kept in f32 with the
+// node-local disable_conversion(node, f32, f16) mark (e.g. by DisableFP16CompForRopeAngles): the scale-up is placed
+// after it, in f32, as for the disable_conversion(node, f16) mark.
+TEST_F(TransformationTestsF, ScaleDownSingleLayerTest_f32_NodeLocalKeptConvert) {
+    float scale_factor = 128.f;
+    {
+        auto input = std::make_shared<v0::Parameter>(ov::element::f16, ov::PartialShape{1, 16});
+        auto weights_const0 = v0::Constant::create(ov::element::f16, ov::Shape{16, 8}, {1});
+        auto matmul0 = std::make_shared<v0::MatMul>(input, weights_const0);
+        auto weights_const1 = v0::Constant::create(ov::element::f16, ov::Shape{8, 16}, {1});
+        auto matmul1 = std::make_shared<v0::MatMul>(matmul0, weights_const1);
+        auto convert = std::make_shared<v0::Convert>(matmul1, ov::element::f32);
+        disable_conversion(convert, ov::element::f32, ov::element::f16);
+        disable_constant_folding(convert);
+        auto convert_f16 = std::make_shared<v0::Convert>(convert, ov::element::f16);
+        auto result = std::make_shared<v0::Result>(convert_f16);
+
+        model = std::make_shared<ov::Model>(ov::ResultVector{result}, ov::ParameterVector{input});
+        manager.register_pass<ov::pass::activations_scaling::ScaleDownSingleLayer>(scale_factor, ov::element::f16);
+        manager.register_pass<ov::pass::MultiplyMultiplyFusion>();
+        manager.register_pass<ov::pass::EliminateEltwise>();
+    }
+    {
+        auto input = std::make_shared<v0::Parameter>(ov::element::f16, ov::PartialShape{1, 16});
+        auto weights_const0 = v0::Constant::create(ov::element::f16, ov::Shape{16, 8}, {1});
+        auto scale_down_const = v0::Constant::create(ov::element::f16, ov::Shape{}, {1.f / scale_factor});
+        auto scale_down = std::make_shared<v1::Multiply>(input, scale_down_const);
+        auto matmul0 = std::make_shared<v0::MatMul>(scale_down, weights_const0);
+        auto weights_const1 = v0::Constant::create(ov::element::f16, ov::Shape{8, 16}, {1});
+        auto matmul1 = std::make_shared<v0::MatMul>(matmul0, weights_const1);
+        auto convert = std::make_shared<v0::Convert>(matmul1, ov::element::f32);
+        auto scale_up_const = v0::Constant::create(ov::element::f32, ov::Shape{}, {scale_factor});
+        auto scale_up = std::make_shared<v1::Multiply>(convert, scale_up_const);
+        auto convert_f16 = std::make_shared<v0::Convert>(scale_up, ov::element::f16);
+        auto result = std::make_shared<v0::Result>(convert_f16);
+
+        model_ref = std::make_shared<ov::Model>(ov::ResultVector{result}, ov::ParameterVector{input});
+    }
+}
+
 TEST(ScaleDownSingleLayerRegression, PreserveF32OutputOfTypeRelaxedBiasAdd) {
     constexpr float scale_factor = 8.f;
 

@@ -20,6 +20,7 @@
 #include "openvino/op/bucketize.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
+#include "openvino/op/convert.hpp"
 #include "openvino/op/divide.hpp"
 #include "openvino/op/equal.hpp"
 #include "openvino/op/exp.hpp"
@@ -43,6 +44,7 @@
 #include "openvino/op/non_max_suppression.hpp"
 #include "openvino/op/non_zero.hpp"
 #include "openvino/op/not_equal.hpp"
+#include "openvino/op/parameter.hpp"
 #include "openvino/op/power.hpp"
 #include "openvino/op/range.hpp"
 #include "openvino/op/reduce_max.hpp"
@@ -3206,4 +3208,67 @@ TEST(TransformationTests, ConvertPrecision_ReleasesOldConstantsDuringLoop) {
 
     // Sanity: after the pass no f32 outputs remain in the converted model.
     ASSERT_FALSE(has_type<element::Type_t::f32>(model));
+}
+
+// A Constant kept in f32 with the node-local disable_conversion(node, f32, f16) mark, shared by a kept node and an
+// unmarked one: it stays f32, the kept node reads it directly, and the unmarked one through an f32 -> f16 Convert.
+TEST(TransformationTests, ConvertPrecision_NodeLocalKeptConstantSharedWithUnmarkedConsumer) {
+    std::shared_ptr<Model> model, model_ref;
+    std::shared_ptr<v0::Constant> constant;
+    {
+        auto x = std::make_shared<v0::Parameter>(element::f32, Shape{1, 4});
+        auto y = std::make_shared<v0::Parameter>(element::f32, Shape{1, 4});
+        constant = v0::Constant::create(element::f32, Shape{4}, {1.0f, 2.0f, 3.0f, 4.0f});
+        disable_conversion(constant, element::f32, element::f16);
+        auto kept = std::make_shared<v1::Multiply>(x, constant);
+        disable_conversion(kept, element::f32, element::f16);
+        auto unmarked = std::make_shared<v1::Add>(y, constant);
+        model = std::make_shared<Model>(OutputVector{kept, unmarked}, ParameterVector{x, y});
+
+        pass::Manager manager;
+        manager.register_pass<pass::ConvertPrecision>(precisions_map{{element::f32, element::f16}},
+                                                      type_to_fuse_map{},
+                                                      true);
+        manager.run_passes(model);
+    }
+    {
+        auto x = std::make_shared<v0::Parameter>(element::f16, Shape{1, 4});
+        auto y = std::make_shared<v0::Parameter>(element::f16, Shape{1, 4});
+        auto constant_ref = v0::Constant::create(element::f32, Shape{4}, {1.0f, 2.0f, 3.0f, 4.0f});
+        auto kept = std::make_shared<v1::Multiply>(std::make_shared<v0::Convert>(x, element::f32), constant_ref);
+        auto unmarked = std::make_shared<v1::Add>(y, std::make_shared<v0::Convert>(constant_ref, element::f16));
+        model_ref = std::make_shared<Model>(OutputVector{std::make_shared<v0::Convert>(kept, element::f16), unmarked},
+                                            ParameterVector{x, y});
+    }
+    const auto res = FunctionsComparator::with_default()
+                         .enable(FunctionsComparator::PRECISIONS)
+                         .enable(FunctionsComparator::CONST_VALUES)
+                         .compare(model, model_ref);
+    ASSERT_TRUE(res.valid) << res.message;
+    EXPECT_EQ(constant->get_output_element_type(0), element::f32);
+}
+
+// A node kept with the node-local mark feeding an unmarked node: AlignMixedFP32FP16Types inserts the Convert to f16
+// between them, so that the model is valid; the kept node stays f32.
+TEST(TransformationTests, ConvertPrecision_NodeLocalKeptNodeFeedsConvertedNode) {
+    auto x = std::make_shared<v0::Parameter>(element::f32, Shape{1, 4});
+    auto q = std::make_shared<v0::Parameter>(element::f32, Shape{1, 4});
+    auto relu = std::make_shared<v0::Relu>(x);
+    disable_conversion(relu, element::f32, element::f16);
+    auto multiply = std::make_shared<v1::Multiply>(q, relu);
+    auto model = std::make_shared<Model>(OutputVector{multiply}, ParameterVector{x, q});
+
+    pass::Manager manager;
+    manager.register_pass<pass::ConvertPrecision>(precisions_map{{element::f32, element::f16}},
+                                                  type_to_fuse_map{},
+                                                  true);
+    OV_ASSERT_NO_THROW(manager.run_passes(model));
+    OV_ASSERT_NO_THROW(model->validate_nodes_and_infer_types());
+
+    EXPECT_EQ(relu->get_output_element_type(0), element::f32);
+    EXPECT_EQ(multiply->get_output_element_type(0), element::f16);
+    const auto convert = as_type_ptr<v0::Convert>(multiply->get_input_node_shared_ptr(1));
+    ASSERT_NE(convert, nullptr);
+    EXPECT_EQ(convert->get_input_node_shared_ptr(0), relu);
+    EXPECT_EQ(convert->get_output_element_type(0), element::f16);
 }
