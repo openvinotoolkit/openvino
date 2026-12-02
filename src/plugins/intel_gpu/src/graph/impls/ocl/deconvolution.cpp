@@ -130,11 +130,14 @@ attach_deconvolution_impl::attach_deconvolution_impl() {
         format::b_fs_yx_fsv16,
     };
 
-    // The shape-agnostic kernels have the pads in the JIT, so SAME_UPPER/SAME_LOWER pads, which depend on the runtime shapes,
-    // keep static impls. The node validator checks this as well, but validators are skipped when an impl type is forced.
+    // The runtime passes static params here only when the node has no shape-agnostic impl; a kernel built for them would be cached
+    // as the dynamic impl and reused for other shapes. SAME_UPPER/SAME_LOWER pads, which depend on the runtime shapes, and dynamic
+    // weights do not fit the shape-agnostic kernels either, which have the pads and the filter dims in the JIT. All of these keep
+    // static impls; the node validator rejects the last two as well, but validators are skipped when an impl type is forced.
     auto create_shape_agnostic = [](const deconvolution_node& arg, const kernel_impl_params& impl_param) -> std::unique_ptr<primitive_impl> {
         const auto auto_pad = impl_param.typed_desc<deconvolution>()->auto_pad;
-        if (auto_pad == ov::op::PadType::SAME_UPPER || auto_pad == ov::op::PadType::SAME_LOWER) {
+        if (!impl_param.is_dynamic() || auto_pad == ov::op::PadType::SAME_UPPER || auto_pad == ov::op::PadType::SAME_LOWER ||
+            arg.weights().get_output_layout().is_dynamic()) {
             return nullptr;
         }
         return typed_primitive_impl_ocl<deconvolution>::create<deconvolution_impl>(arg, impl_param);

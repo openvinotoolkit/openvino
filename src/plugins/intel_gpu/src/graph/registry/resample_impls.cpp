@@ -17,8 +17,8 @@ const std::vector<std::shared_ptr<cldnn::ImplementationManager>>& Registry<resam
         OV_GPU_GET_INSTANCE_OCL(resample, shape_types::static_shape)
         OV_GPU_GET_INSTANCE_OCL(resample, shape_types::dynamic_shape,
             [](const program_node& node) {
-                // Mirrors the shape-agnostic checks in ResampleKernelBase::Validate(): if the kernel rejected the node
-                // at build time, the runtime would fall back to a shape-specific kernel posing as the dynamic impl.
+                // Mirrors the shape-agnostic checks in ResampleKernelBase::Validate(), so the nodes the kernel rejects go
+                // straight to the static impls.
                 using Op = resample::InterpolateOp;
                 const auto& prim = node.as<resample>().get_primitive();
                 if (prim->operation_type != Op::InterpolateMode::NEAREST && prim->operation_type != Op::InterpolateMode::LINEAR)

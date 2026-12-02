@@ -4,6 +4,7 @@
 
 #include "registry.hpp"
 #include "intel_gpu/primitives/deconvolution.hpp"
+#include "deconvolution_inst.h"
 #include "primitive_inst.h"
 
 #if OV_GPU_WITH_ONEDNN
@@ -22,12 +23,16 @@ const std::vector<std::shared_ptr<cldnn::ImplementationManager>>& Registry<decon
             [](const program_node& node) {
                 if (node.can_use(impl_types::onednn))
                     return false;
+                const auto& deconv_node = node.as<deconvolution>();
                 // SAME_UPPER/SAME_LOWER pads depend on the runtime shapes, but the shape-agnostic kernels have them in the JIT.
-                const auto auto_pad = node.as<deconvolution>().get_primitive()->auto_pad;
+                const auto auto_pad = deconv_node.get_primitive()->auto_pad;
                 if (auto_pad == ov::op::PadType::SAME_UPPER || auto_pad == ov::op::PadType::SAME_LOWER)
                     return false;
+                // The filter dims are in the JIT as well, so runtime weights must have a static shape.
+                if (deconv_node.weights().get_output_layout().is_dynamic())
+                    return false;
                 // Grouped deconvolutions use the shape-agnostic reference kernel.
-                if (node.as<deconvolution>().get_primitive()->groups > 1)
+                if (deconv_node.get_primitive()->groups > 1)
                     return true;
                 // Non-grouped ones only take the shape-agnostic path when the blocked fsv16 kernel accepts them
                 // (static X and fused inputs); the reference kernel would be far slower than the static kernels.

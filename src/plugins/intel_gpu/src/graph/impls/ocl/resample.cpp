@@ -242,7 +242,16 @@ attach_resample_impl::attach_resample_impl() {
             dyn_keys.emplace(type, format);
         }
     }
-    implementation_map<resample>::add(impl_types::ocl, shape_types::dynamic_shape, typed_primitive_impl_ocl<resample>::create<resample_impl>, dyn_keys);
+    // The runtime passes static params here only when the node has no shape-agnostic impl, e.g. a case the node validator rejects
+    // (validators are skipped when an impl type is forced). A kernel built for them would be cached as the dynamic impl and reused
+    // for other shapes, so these shapes keep static impls.
+    auto create_shape_agnostic = [](const resample_node& arg, const kernel_impl_params& impl_param) -> std::unique_ptr<primitive_impl> {
+        if (!impl_param.is_dynamic()) {
+            return nullptr;
+        }
+        return typed_primitive_impl_ocl<resample>::create<resample_impl>(arg, impl_param);
+    };
+    implementation_map<resample>::add(impl_types::ocl, shape_types::dynamic_shape, create_shape_agnostic, dyn_keys);
 }
 
 }  // namespace detail

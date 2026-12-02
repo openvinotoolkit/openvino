@@ -3921,6 +3921,7 @@ struct deconv_dynamic_params {
     std::vector<ov::Shape> shapes;
     bool expect_shape_agnostic;
     std::string expected_kernel;
+    impl_types forced_impl = impl_types::any;
 };
 
 template <typename T>
@@ -3968,8 +3969,8 @@ void test_deconv_dynamic_vs_static(const deconv_dynamic_params& p, tests::random
     ExecutionConfig config = get_test_default_config(engine);
     config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
     config.set_property(ov::intel_gpu::optimize_data(true));
-    // impl_types::any only pins the format, so the shape-agnostic impl still goes through its validator.
-    config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{{"deconv", {p.fmt, "", impl_types::any}}}));
+    // impl_types::any only pins the format, so the shape-agnostic impl still goes through its validator; a forced impl type skips it.
+    config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{{"deconv", {p.fmt, "", p.forced_impl}}}));
 
     ov::PartialShape dyn_shape(p.shapes.front());
     for (size_t i = 2; i < dyn_shape.size(); ++i) {
@@ -4126,6 +4127,75 @@ TEST(deconvolution_gpu_dynamic, grouped_same_upper_uses_static_impl) {
             ASSERT_NEAR(dyn_ptr[i], static_ptr[i], 1e-5f) << "shape " << input_shape << ", i = " << i << ", pads_begin " << ref_op->get_pads_begin();
         }
     }
+}
+
+// A forced impl type skips the validators, so the dynamic factory gets a rank-5 node that the shape-agnostic kernels reject and must
+// not cache a kernel built for the first shape.
+TEST(deconvolution_gpu_dynamic, forced_ocl_3d_uses_static_impl) {
+    tests::random_generator rg(GET_SUITE_NAME);
+    test_deconv_dynamic_vs_static({data_types::f32, format::bfzyx, 1, 8, 8, {3, 3, 3}, {2, 2, 2}, {1, 1, 1}, {1, 1, 1}, {0, 0, 0},
+                                   {{1, 8, 3, 4, 5}, {1, 8, 5, 3, 4}, {1, 8, 3, 4, 5}}, false, "", impl_types::ocl}, rg);
+}
+
+// Runtime weights may change their shape (only the groups count has to be static), but the shape-agnostic kernels have the filter
+// dims in the JIT, so a grouped deconvolution with dynamic weights keeps the per-shape static impl.
+static void test_grouped_deconv_dynamic_weights(impl_types impl_type, tests::random_generator& rg) {
+    auto& engine = get_test_engine();
+    const int64_t channels = 16;
+    auto create_topology = [&](const ov::PartialShape& in_shape, const ov::PartialShape& w_shape) {
+        topology topology(input_layout("input", layout{in_shape, data_types::f32, format::bfyx}),
+                          input_layout("weights", layout{w_shape, data_types::f32, format::bfzyx}));
+        topology.add(deconvolution("deconv", input_info("input"), "weights", "", static_cast<uint32_t>(channels), ov::Strides{2, 2},
+                                   ov::CoordinateDiff{0, 0}, ov::Strides{1, 1}, ov::CoordinateDiff{0, 0}, ov::CoordinateDiff{0, 0},
+                                   ov::CoordinateDiff{0, 0}, true));
+        topology.add(reorder("output", input_info("deconv"), format::bfyx, data_types::f32));
+        return topology;
+    };
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{{"deconv", {format::bfyx, "", impl_type}}}));
+
+    network net_dyn(engine, create_topology({1, channels, -1, -1}, {channels, 1, 1, -1, -1}), config);
+    const std::vector<std::pair<ov::Shape, ov::Shape>> shapes = {{{1, 16, 5, 6}, {16, 1, 1, 3, 3}},
+                                                                 {{1, 16, 5, 6}, {16, 1, 1, 5, 5}},
+                                                                 {{1, 16, 4, 7}, {16, 1, 1, 3, 3}}};
+    for (const auto& [in_shape, w_shape] : shapes) {
+        auto input = engine.allocate_memory(layout{ov::PartialShape(in_shape), data_types::f32, format::bfyx});
+        auto weights = engine.allocate_memory(layout{ov::PartialShape(w_shape), data_types::f32, format::bfzyx});
+        set_random_values<float>(input, rg);
+        set_random_values<float>(weights, rg);
+
+        network net_static(engine, create_topology(ov::PartialShape(in_shape), ov::PartialShape(w_shape)), config);
+        net_static.set_input_data("input", input);
+        net_static.set_input_data("weights", weights);
+        auto out_static = net_static.execute().at("output").get_memory();
+
+        net_dyn.set_input_data("input", input);
+        net_dyn.set_input_data("weights", weights);
+        auto out_dyn = net_dyn.execute().at("output").get_memory();
+        auto impl = net_dyn.get_primitive("deconv")->get_impl();
+        ASSERT_NE(impl, nullptr);
+        ASSERT_FALSE(impl->is_dynamic()) << "input " << in_shape << ", weights " << w_shape;
+
+        ASSERT_EQ(out_dyn->get_layout().get_partial_shape(), out_static->get_layout().get_partial_shape());
+        cldnn::mem_lock<float, mem_lock_type::read> dyn_ptr(out_dyn, get_test_stream());
+        cldnn::mem_lock<float, mem_lock_type::read> static_ptr(out_static, get_test_stream());
+        for (size_t i = 0; i < out_static->count(); ++i) {
+            ASSERT_NEAR(dyn_ptr[i], static_ptr[i], 1e-5f) << "input " << in_shape << ", weights " << w_shape << ", i = " << i;
+        }
+    }
+}
+
+TEST(deconvolution_gpu_dynamic, grouped_dynamic_weights_uses_static_impl) {
+    tests::random_generator rg(GET_SUITE_NAME);
+    test_grouped_deconv_dynamic_weights(impl_types::any, rg);
+}
+
+TEST(deconvolution_gpu_dynamic, grouped_dynamic_weights_forced_ocl_uses_static_impl) {
+    tests::random_generator rg(GET_SUITE_NAME);
+    test_grouped_deconv_dynamic_weights(impl_types::ocl, rg);
 }
 
 // A static GroupConvolutionBackpropData in a model compiled with new shape inference (here because of the dynamic Relu

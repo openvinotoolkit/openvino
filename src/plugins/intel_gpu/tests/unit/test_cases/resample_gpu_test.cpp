@@ -3301,6 +3301,7 @@ struct resample_dynamic_params {
     ov::PartialShape dyn_shape;
     std::vector<ov::Shape> shapes;
     bool expect_shape_agnostic;
+    impl_types forced_impl = impl_types::any;
 };
 
 // One dynamic network runs every shape; each result must match a network compiled for that static shape. A new shape runs the
@@ -3321,8 +3322,8 @@ void test_resample_dynamic_vs_static(const resample_dynamic_params& p, tests::ra
     ExecutionConfig config = get_test_default_config(engine);
     config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
     config.set_property(ov::intel_gpu::optimize_data(true));
-    // impl_types::any only pins the format, so the shape-agnostic impl still goes through its validator.
-    config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{{"interp", {p.fmt, "", impl_types::any}}}));
+    // impl_types::any only pins the format, so the shape-agnostic impl still goes through its validator; a forced impl type skips it.
+    config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{{"interp", {p.fmt, "", p.forced_impl}}}));
 
     network net_dyn(engine, create_topology(p.dyn_shape), config);
     const float tolerance = p.dt == data_types::f16 ? 1e-2f : 1e-5f;
@@ -3418,6 +3419,13 @@ TEST(resample_gpu_dynamic, sizes_mode_uses_static_impl) {
     tests::random_generator rg(GET_SUITE_NAME);
     test_resample_dynamic_vs_static({InterpMode::NEAREST, CalcMode::SIZES, CoordMode::ASYMMETRIC, NearestMode::FLOOR, {20}, {}, {2},
                                      data_types::f32, format::bfyx, {1, 16, -1}, shapes_1d, false}, rg);
+}
+
+// A forced impl type skips the validator, so the dynamic factory gets the node and must not cache a kernel built for the first shape.
+TEST(resample_gpu_dynamic, sizes_mode_forced_ocl_uses_static_impl) {
+    tests::random_generator rg(GET_SUITE_NAME);
+    test_resample_dynamic_vs_static({InterpMode::NEAREST, CalcMode::SIZES, CoordMode::ASYMMETRIC, NearestMode::FLOOR, {20}, {}, {2},
+                                     data_types::f32, format::bfyx, {1, 16, -1}, shapes_1d, false, impl_types::ocl}, rg);
 }
 
 TEST(resample_gpu_dynamic, linear_onnx_uses_static_impl) {
