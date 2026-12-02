@@ -164,7 +164,8 @@ TEST(weight_streaming_model, import_replans_for_the_budget) {
     const auto streamed_blob = export_blob(streaming(4 * layer_bytes));
     check(streamed_blob, 8 * layer_bytes);  // everything fits: all modules return to device memory
     check(streamed_blob, 4 * layer_bytes);  // same plan as at export
-    check(streamed_blob, 3 * layer_bytes);  // more modules streamed than at export
+    // More modules streamed than at export; a bit above 3 MiB because the minimum for 5 streamed modules is slightly over it.
+    check(streamed_blob, 3 * layer_bytes + layer_bytes / 8);
     EXPECT_ANY_THROW({
         std::stringstream stream(streamed_blob);
         core.import_model(stream, "GPU", streaming(layer_bytes));  // below two slots
