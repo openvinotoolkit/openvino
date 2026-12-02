@@ -132,40 +132,30 @@ inline void Log::print(std::stringstream& stream) {
 }
 
 inline void Log::checkFormat(const char* fmt) {
-    const char* charIter = fmt;
-    std::string fmtStr = "";
-    bool  bCollectFmtStr = false;
-    while (*charIter != '\0') {
-        if (bCollectFmtStr) {
-            fmtStr += *charIter;
-            switch (fmtStr.size()) {
-                case 1:
-                case 2:
-                    {
-                        auto iter = std::find(valid_format.begin(), valid_format.end(), fmtStr);
-                        if (iter != valid_format.end()) {
-                            bCollectFmtStr = false;
-                            fmtStr = "";
-                        }
-                        break;
-                    }
-                default:
-                    {
-                        throw std::runtime_error("format %" + fmtStr + " is not valid in log");
-                        break;
-                    }
-            }
-            charIter++;
+    for (const char* p = fmt; *p != '\0'; ++p) {
+        if (*p != '%') {
             continue;
         }
-
-        if (*charIter == '%') {
-            bCollectFmtStr = true;
+        const char* spec_begin = p + 1;
+        const char* q = spec_begin;
+        if (*q == '.') {
+            ++q;
+            while (*q >= '0' && *q <= '9') {
+                ++q;
+            }
         }
-        charIter++;
-    }
-    if (bCollectFmtStr) {
-        throw std::runtime_error("format %" + fmtStr + " is not valid in log");
+        std::string spec;
+        while (*q == 'l' || *q == 'z') {
+            spec += *q++;
+        }
+        if (*q != '\0') {
+            spec += *q;
+        }
+        if (std::find(valid_format.begin(), valid_format.end(), spec) == valid_format.end()) {
+            const size_t length = static_cast<size_t>(q - spec_begin) + (*q != '\0' ? 1 : 0);
+            throw std::runtime_error("format %" + std::string(spec_begin, length) + " is not valid in log");
+        }
+        p = q;
     }
 }
 
@@ -203,7 +193,7 @@ inline void Log::do_log(bool on, bool isTraceCallStack, ov::log::Level level, co
         std::snprintf(buffer.data(), buffer.size(), compatibleString.c_str(), "", args...);
         stream << ' ' << buffer.data() << suffix << colorEnd(level);
     } catch (std::runtime_error& err) {
-        stream << ' ' << err.what() << colorEnd(level);
+        stream << ' ' << err.what() << " [" << fmt << ']' << colorEnd(level);
     }
 
     std::lock_guard<std::mutex> autoLock(mutex);

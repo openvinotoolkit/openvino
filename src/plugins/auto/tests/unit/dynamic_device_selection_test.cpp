@@ -10,6 +10,7 @@
 #include "openvino/runtime/iremote_tensor.hpp"
 #include "openvino/runtime/threading/immediate_executor.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <functional>
@@ -234,6 +235,7 @@ public:
     void TearDown() override {
         testing::Mock::VerifyAndClearExpectations(core.get());
         testing::Mock::VerifyAndClearExpectations(plugin.get());
+        MockLog::release();
     }
 
     // Pins the device returned by every select_device() call, so that the schedule behavior can be driven
@@ -1883,4 +1885,47 @@ TEST_F(AutoDynamicDeviceSelectionTest, the_adaptive_proposal_carries_the_estimat
     // the proposal that ranks devices over their thresholds gets the estimate, which needs three samples
     EXPECT_GE(policies_carrying_latency("GPU.0"), 3u);
 }
+
+TEST_F(AutoDynamicDeviceSelectionTest, adaptive_log_lines_are_formatted_without_errors) {
+    struct Captured {
+        std::mutex mutex;
+        std::vector<std::string> lines;
+    };
+    auto captured = std::make_shared<Captured>();
+    EXPECT_CALL(*(HLogger), print(_)).Times(::testing::AnyNumber()).WillRepeatedly([captured](std::stringstream& stream) {
+        std::lock_guard<std::mutex> lock(captured->mutex);
+        captured->lines.push_back(stream.str());
+    });
+    ov::auto_plugin::set_log_level("LOG_DEBUG");
+    config.insert(ov::intel_auto::devices_utilization_threshold(std::map<std::string, unsigned>{{"GPU.0", 80}}));
+    config["AUTO_DYNAMIC_ADAPTIVE"] = std::string("ON");
+    expect_selected_devices({"GPU.0"});
+    EXPECT_CALL(*core,
+                compile_model(::testing::Matcher<const std::shared_ptr<const ov::Model>&>(_),
+                              ::testing::Matcher<const std::string&>(_),
+                              ::testing::Matcher<const ov::AnyMap&>(_)))
+        .Times(2);
+    std::shared_ptr<ov::ICompiledModel> compiled_model;
+    OV_ASSERT_NO_THROW(compiled_model = plugin->compile_model(model, config));
+
+    const auto probe_done_logged = [captured]() {
+        std::lock_guard<std::mutex> lock(captured->mutex);
+        return std::any_of(captured->lines.begin(), captured->lines.end(), [](const std::string& line) {
+            return line.find("[adaptive] probe of") != std::string::npos && line.find("done after") != std::string::npos;
+        });
+    };
+    // a probe ends only after its minimum wall time, so keep inferring until its result is logged
+    for (int round = 0; round < 400 && !probe_done_logged(); ++round) {
+        run_inferences(compiled_model, 10);
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    ov::auto_plugin::set_log_level("LOG_NO");
+
+    EXPECT_TRUE(probe_done_logged());
+    std::lock_guard<std::mutex> lock(captured->mutex);
+    for (const auto& line : captured->lines) {
+        EXPECT_EQ(line.find("is not valid in log"), std::string::npos) << line;
+    }
+}
+
 }  // namespace ov::test
