@@ -131,17 +131,23 @@ TEST(ExecutionModeTest, AccuracyModeDisablesFullyConnectedDynamicQuantization) {
 
     const auto group_size = ov::hint::dynamic_quantization_group_size(32);
 
-    // Control: PERFORMANCE mode must still apply dynamic quantization, otherwise the check below proves nothing.
+    // Control: PERFORMANCE mode must still apply dynamic quantization, otherwise the checks below prove nothing.
     auto perf_model = core.compile_model(model,
                                          ov::test::utils::DEVICE_GPU,
-                                         ov::hint::execution_mode(ov::hint::ExecutionMode::PERFORMANCE),
-                                         group_size);
+                                         ov::hint::execution_mode(ov::hint::ExecutionMode::PERFORMANCE));
     ASSERT_GT(count_dynamic_quantize(perf_model), 0u);
 
+    // ACCURACY without an explicit group size turns dynamic quantization off.
     auto acc_model = core.compile_model(model,
                                         ov::test::utils::DEVICE_GPU,
-                                        ov::hint::execution_mode(ov::hint::ExecutionMode::ACCURACY),
-                                        group_size);
+                                        ov::hint::execution_mode(ov::hint::ExecutionMode::ACCURACY));
     ASSERT_EQ(count_dynamic_quantize(acc_model), 0u);
+
+    // An explicit group size has higher priority than the ACCURACY hint.
+    auto acc_explicit_model = core.compile_model(model,
+                                                 ov::test::utils::DEVICE_GPU,
+                                                 ov::hint::execution_mode(ov::hint::ExecutionMode::ACCURACY),
+                                                 group_size);
+    ASSERT_GT(count_dynamic_quantize(acc_explicit_model), 0u);
 }
 } // namespace

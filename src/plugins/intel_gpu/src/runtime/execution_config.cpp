@@ -203,7 +203,11 @@ void ExecutionConfig::apply_rt_info(const IRemoteContext* context, const ov::RTM
         apply_rt_info_property(ov::hint::activations_scale_factor, rt_info);
     }
 
-    apply_rt_info_property(ov::hint::dynamic_quantization_group_size, rt_info);
+    // ACCURACY mode keeps dynamic quantization off, so the model's runtime_options must not turn it back on.
+    // An explicit user value still wins (apply_rt_info_property skips properties set by the user).
+    if (get_execution_mode() != ov::hint::ExecutionMode::ACCURACY) {
+        apply_rt_info_property(ov::hint::dynamic_quantization_group_size, rt_info);
+    }
     apply_rt_info_property(ov::intel_gpu::hint::dynamic_quantization_group_size_max, rt_info);
 
     // WEIGHTS_PATH is used for the weightless cache mechanism which is used only as defined by
@@ -390,8 +394,10 @@ void ExecutionConfig::finalize_impl(const IRemoteContext* context) {
     }
 #endif
 
-    // Enable dynamic quantization by default for non-systolic platforms
-    if (!is_set_by_user(ov::hint::dynamic_quantization_group_size) && get_dynamic_quantization_group_size() == 0) {
+    // Enable dynamic quantization by default, unless accuracy is prioritized.
+    // The group size is the single switch for all DQ consumers (FC graph pass, bf_tiled FC kernel, MoE GEMMs).
+    if (!is_set_by_user(ov::hint::dynamic_quantization_group_size) && get_dynamic_quantization_group_size() == 0 &&
+        get_execution_mode() != ov::hint::ExecutionMode::ACCURACY) {
          if (info.supports_immad) {
             m_dynamic_quantization_group_size = std::numeric_limits<uint64_t>::max();
          } else {
