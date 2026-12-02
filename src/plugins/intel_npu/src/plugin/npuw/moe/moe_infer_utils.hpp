@@ -19,6 +19,12 @@ namespace ov {
 namespace npuw {
 namespace moe {
 
+constexpr size_t small_expert_tensor_threshold_bytes = 11520;
+
+inline bool should_copy_expert_tensor(size_t bytes) {
+    return bytes <= small_expert_tensor_threshold_bytes;
+}
+
 /**
  * @brief MoE performance profiling structure.
  *

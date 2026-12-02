@@ -335,6 +335,32 @@ TEST_P(MoEExecutorRuntimeTest, PreservesScoresAndBindingsAcrossSelections) {
     }
 }
 
+TEST(MoEExecutorRuntimeTest, CachedSmallExpertWeightsArePrivateToEachRequest) {
+    ExecutorHarness harness(1, ov::element::f32, 2);
+    for (const auto& experts :
+         {std::array<size_t, 2>{0, 1}, std::array<size_t, 2>{1, 3}, std::array<size_t, 2>{0, 1}}) {
+        std::memset(harness.scores.data(), 0, harness.scores.get_byte_size());
+        harness.set_score(experts[0], 0, 0.5f);
+        harness.set_score(experts[1], 0, 0.25f);
+        harness.bind(0.5f);
+        harness.check();
+    }
+
+    ASSERT_EQ(harness.log->calls.size(), 3u);
+    const auto* first = harness.log->calls[0];
+    const auto* second = harness.log->calls[1];
+    EXPECT_NE(first, second);
+    EXPECT_EQ(first, harness.log->calls[2]);
+    for (const auto [index, first_expert, second_expert] : {std::tuple<size_t, size_t, size_t>{2, 0, 1}, {4, 1, 3}}) {
+        const auto& port = first->get_inputs()[index];
+        const auto first_tensor = first->get_tensor(port);
+        const auto second_tensor = second->get_tensor(port);
+        EXPECT_NE(first_tensor->data(), second_tensor->data());
+        EXPECT_NE(first_tensor->data(), harness.weights.data<float>() + first_expert * ExecutorHarness::hidden);
+        EXPECT_NE(second_tensor->data(), harness.weights.data<float>() + second_expert * ExecutorHarness::hidden);
+    }
+}
+
 TEST_P(MoEExecutorRuntimeTest, RejectsNonfiniteScoresInsteadOfReturningZeroAndRemainsReusable) {
     const auto [half_scores, tokens, pool] = GetParam();
     ExecutorHarness harness(tokens, half_scores ? ov::element::f16 : ov::element::f32, pool);
@@ -510,6 +536,28 @@ TEST(MoEExecutorUtilitiesTest, OnlyExactZeroIsInactiveAndNonfiniteScoresFail) {
                               std::numeric_limits<float>::quiet_NaN()}) {
         EXPECT_THROW(ov::npuw::moe::is_nonzero(value), ov::Exception);
         EXPECT_THROW(ov::npuw::moe::is_nonzero(ov::float16(value)), ov::Exception);
+    }
+}
+
+TEST(MoEExecutorUtilitiesTest, CopiesSmallExpertTensorsAndBindsLargeTensors) {
+    for (const size_t elements : {size_t{2880}, size_t{2881}}) {
+        SCOPED_TRACE(elements);
+        auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{elements});
+        auto model = std::make_shared<ov::Model>(ov::OutputVector{input}, ov::ParameterVector{input});
+        auto compiled = std::make_shared<EvaluatedModel>(model, std::make_shared<ExecutionLog>());
+        auto request = ov::SoPtr<ov::IAsyncInferRequest>{compiled->create_infer_request(), {}};
+        ov::Tensor source(ov::element::f32, ov::Shape{elements});
+        std::fill_n(source.data<float>(), elements, 2.0f);
+
+        const auto& port = compiled->inputs()[0];
+        ov::npuw::moe::set_tensor_optimized(request, port, ov::get_tensor_impl(source));
+        auto result = request->get_tensor(port);
+        if (elements == 2880) {
+            EXPECT_NE(result->data(), source.data());
+            EXPECT_EQ(std::memcmp(result->data(), source.data(), source.get_byte_size()), 0);
+        } else {
+            EXPECT_EQ(result->data(), source.data());
+        }
     }
 }
 
