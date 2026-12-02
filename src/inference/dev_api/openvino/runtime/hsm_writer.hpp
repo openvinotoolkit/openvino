@@ -7,7 +7,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <ios>
 #include <memory>
+#include <streambuf>
 #include <system_error>
 #include <utility>
 #include <vector>
@@ -44,6 +46,46 @@ public:
      * state read here must outlive finalize().
      */
     virtual void encode(const SectionSink& sink) const = 0;
+};
+
+/**
+ * @brief std::streambuf forwarding every write straight to a #SectionSink, for producers that write to an
+ * std::ostream; it never stores data. An empty sink only counts the bytes.
+ * @note Reports the position (tellp) but does not seek.
+ */
+class SinkStreamBuf final : public std::streambuf {
+public:
+    explicit SinkStreamBuf(SectionSink sink = {}) : m_sink{std::move(sink)} {}
+
+    /** @brief Number of bytes written so far. */
+    size_t size() const noexcept {
+        return static_cast<size_t>(m_pos);
+    }
+
+protected:
+    std::streamsize xsputn(const char* data, std::streamsize count) override {
+        if (m_sink) {
+            m_sink({reinterpret_cast<const std::byte*>(data), static_cast<size_t>(count)});
+        }
+        m_pos += count;
+        return count;
+    }
+
+    int_type overflow(int_type ch) override {
+        if (!traits_type::eq_int_type(ch, traits_type::eof())) {
+            const auto c = traits_type::to_char_type(ch);
+            xsputn(&c, 1);
+        }
+        return traits_type::not_eof(ch);
+    }
+
+    pos_type seekoff(off_type off, std::ios_base::seekdir dir, std::ios_base::openmode) override {
+        return off == 0 && dir == std::ios_base::cur ? pos_type(m_pos) : pos_type(off_type(-1));
+    }
+
+private:
+    SectionSink m_sink;
+    off_type m_pos = 0;
 };
 
 /**

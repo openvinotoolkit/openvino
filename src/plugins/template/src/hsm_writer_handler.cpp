@@ -7,7 +7,6 @@
 #include <functional>
 #include <optional>
 #include <ostream>
-#include <streambuf>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -16,6 +15,7 @@
 #include "openvino/pass/serialize.hpp"
 #include "openvino/runtime/compilation_context.hpp"
 #include "openvino/runtime/hsm_model_struct.hpp"
+#include "openvino/runtime/hsm_weights.hpp"
 #include "openvino/runtime/properties.hpp"
 #include "openvino/util/hash_util.hpp"
 #include "openvino/util/memory.hpp"
@@ -26,54 +26,15 @@ namespace {
 // Page-aligned start keeps the large sections mmap/DMA friendly; no slot padding, nothing follows that needs it.
 constexpr runtime::hsm::SectionAlignment page_alignment{util::min_page_alignment, 0};
 
-// Forwards written chunks to a sink (may be empty) and tracks the position for tellp(); never stores data.
-class ForwardingStreamBuf final : public std::streambuf {
-public:
-    using Callback = runtime::hsm::SectionSink;
-
-    explicit ForwardingStreamBuf(Callback callback = {}) : m_callback(std::move(callback)), m_pos(0) {}
-
-    size_t size() const noexcept {
-        return static_cast<size_t>(m_pos);
-    }
-
-protected:
-    std::streamsize xsputn(const char* s, std::streamsize n) override {
-        put(s, static_cast<size_t>(n));
-        return n;
-    }
-
-    int_type overflow(int_type ch) override {
-        if (!traits_type::eq_int_type(ch, traits_type::eof())) {
-            const auto c = traits_type::to_char_type(ch);
-            put(&c, 1);
-        }
-        return traits_type::not_eof(ch);
-    }
-
-    pos_type seekoff(off_type off, std::ios_base::seekdir dir, std::ios_base::openmode) override {
-        return off == 0 && dir == std::ios_base::cur ? pos_type(m_pos) : pos_type(off_type(-1));
-    }
-
-private:
-    void put(const char* data, size_t size) {
-        if (m_callback) {
-            m_callback({reinterpret_cast<const std::byte*>(data), size});
-        }
-        m_pos += static_cast<off_type>(size);
-    }
-
-    Callback m_callback;
-    off_type m_pos;
-};
+using runtime::hsm::SinkStreamBuf;
 
 struct ModelStats {
     size_t weights_size = 0;
     uint64_t hash = 0;  // of the serialized structure and the weights size, not the weight values
 };
 
-// Streams the IR XML and weights to the given callbacks (either may be empty); nothing is kept in memory.
-void serialize(const std::shared_ptr<ov::Model>& model, ForwardingStreamBuf& xml_buf, ForwardingStreamBuf& bin_buf) {
+// Streams the IR XML and weights to the sinks of the given buffers (either may be empty); nothing is kept in memory.
+void serialize(const std::shared_ptr<ov::Model>& model, SinkStreamBuf& xml_buf, SinkStreamBuf& bin_buf) {
     std::ostream xml_out(&xml_buf), bin_out(&bin_buf);
     ov::pass::Serialize(xml_out, bin_out).run_on_model(model);
 }
@@ -84,58 +45,42 @@ class ModelSerializer {
 public:
     explicit ModelSerializer(std::shared_ptr<ov::Model> model) : m_model(std::move(model)) {}
 
-    void write_weights(const runtime::hsm::SectionSink& sink) {
-        ForwardingStreamBuf bin_buf{sink};
-        serialize(bin_buf);
+    void write_weights(std::ostream& weights) {
+        serialize(weights);
     }
 
     // Runs its own pass when write_weights() was not called before.
     ov::util::MemoryView model_xml() {
         if (!m_xml) {
-            ForwardingStreamBuf discard_buf;
-            serialize(discard_buf);
+            SinkStreamBuf discard_buf;
+            std::ostream discard(&discard_buf);
+            serialize(discard);
         }
         return ov::util::as_memory_view(*m_xml);
     }
 
 private:
-    void serialize(ForwardingStreamBuf& bin_buf) {
+    void serialize(std::ostream& weights) {
         auto& xml = m_xml.emplace();
-        ForwardingStreamBuf xml_buf{[&xml](ov::util::MemoryView chunk) {
+        SinkStreamBuf xml_buf{[&xml](ov::util::MemoryView chunk) {
             xml.append(reinterpret_cast<const char*>(chunk.data()), chunk.size());
         }};
-        template_plugin::serialize(m_model, xml_buf, bin_buf);
+        std::ostream xml_out(&xml_buf);
+        ov::pass::Serialize(xml_out, weights).run_on_model(m_model);
     }
 
     std::shared_ptr<ov::Model> m_model;
     std::optional<std::string> m_xml;
 };
 
-class SerializeEncoder final : public runtime::hsm::ISectionEncoder {
-public:
-    using Write = void (ModelSerializer::*)(const runtime::hsm::SectionSink&);
-
-    SerializeEncoder(std::shared_ptr<ModelSerializer> serializer, Write write)
-        : m_serializer(std::move(serializer)),
-          m_write(write) {}
-
-    void encode(const runtime::hsm::SectionSink& sink) const override {
-        ((*m_serializer).*m_write)(sink);
-    }
-
-private:
-    std::shared_ptr<ModelSerializer> m_serializer;
-    Write m_write;
-};
-
 // Serializes into counting/hashing buffers only, so nothing of the model is kept in memory.
 ModelStats measure_model(const std::shared_ptr<ov::Model>& model) {
     uint64_t hash = 0;
-    ForwardingStreamBuf xml_buf{[&hash](ov::util::MemoryView chunk) {
+    SinkStreamBuf xml_buf{[&hash](ov::util::MemoryView chunk) {
         const std::string_view text{reinterpret_cast<const char*>(chunk.data()), chunk.size()};
         hash = util::u64_hash_combine(hash, std::hash<std::string_view>{}(text));
     }};
-    ForwardingStreamBuf bin_buf;
+    SinkStreamBuf bin_buf;
     serialize(model, xml_buf, bin_buf);
     return {bin_buf.size(), util::u64_hash_combine(hash, bin_buf.size())};
 }
@@ -222,7 +167,9 @@ HsmWriterHandler::HsmWriterHandler(const std::shared_ptr<ov::Model>& model,
     if (is_weights_embedded) {
         m_encoders.emplace(hsm::section_key(hsm::weights),
                            Slot{hsm::weights,
-                                std::make_shared<SerializeEncoder>(serializer, &ModelSerializer::write_weights),
+                                std::make_shared<runtime::hsm::WeightsEncoder>([serializer](std::ostream& weights) {
+                                    serializer->write_weights(weights);
+                                }),
                                 stats.weights_size,
                                 page_alignment});
     }

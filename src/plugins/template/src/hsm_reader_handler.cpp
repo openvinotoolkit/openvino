@@ -10,7 +10,7 @@
 #include "openvino/core/except.hpp"
 #include "openvino/runtime/hsm_model_id_codec.hpp"
 #include "openvino/runtime/hsm_model_struct.hpp"
-#include "openvino/runtime/shared_buffer.hpp"
+#include "openvino/runtime/hsm_weights.hpp"
 
 namespace ov::template_plugin {
 
@@ -23,22 +23,6 @@ std::optional<std::string> decode_string(const runtime::hsm::Section& section) {
 std::optional<hsm::BlobInfo> decode_blob_info(const runtime::hsm::Section& section) {
     hsm::BlobInfo info{};
     return section.size() >= sizeof(info) && section.read(0, sizeof(info), &info) ? std::optional(info) : std::nullopt;
-}
-
-// Zero-copy only when the section's bytes are addressable AND something keeps them alive past this call
-// (m_source_blob) - a stream-backed import has neither, so it always copies into an owned buffer.
-std::shared_ptr<ov::AlignedBuffer> decode_buffer(const HsmReaderHandler& handler,
-                                                 const runtime::hsm::Section& section) {
-    const auto section_view = section.view();
-    if (handler.m_source_blob && !section_view.empty()) {
-        return std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(
-            const_cast<std::byte*>(section_view.data()),
-            section_view.size(),
-            handler.m_source_blob);
-    } else {
-        auto buffer = std::make_shared<ov::AlignedBuffer>(section.size());
-        return section.read(buffer->get_ptr()) ? buffer : nullptr;
-    }
 }
 
 // Inverse of encode_compile_options() in hsm_writer_handler.cpp - one `key=value` per line, split on the first '='.
@@ -70,7 +54,7 @@ void set_model(HsmReaderHandler& handler, const runtime::hsm::Section& section) 
 void set_weights(HsmReaderHandler& handler, const runtime::hsm::Section& section) {
     // An empty section means "no weights embedded" (weightless) - a null buffer represents that, matching
     // check_mandatory_sections()/read_hsm_blob()'s "falsy means absent" convention.
-    handler.m_weights = section.size() == 0 ? nullptr : decode_buffer(handler, section);
+    handler.m_weights = runtime::hsm::decode_weights(section, handler.m_source_blob).value_or(nullptr);
 }
 
 void set_compile_options(HsmReaderHandler& handler, const runtime::hsm::Section& section) {

@@ -5,18 +5,16 @@
 #include "utils/graph_serializer/hsm_writer_handler.hpp"
 
 #include <cstddef>
-#include <functional>
-#include <ios>
 #include <memory>
 #include <optional>
 #include <ostream>
-#include <streambuf>
 #include <string>
 #include <utility>
 
 #include "openvino/core/except.hpp"
 #include "openvino/core/model.hpp"
 #include "openvino/runtime/hsm_model_struct.hpp"
+#include "openvino/runtime/hsm_weights.hpp"
 #include "openvino/runtime/hsm_writer.hpp"
 #include "openvino/util/memory.hpp"
 #include "utils/graph_serializer/hsm_common.hpp"
@@ -27,35 +25,6 @@ namespace ov::intel_cpu {
 namespace {
 // Page-aligned start and slot size: each section covers whole pages
 constexpr runtime::hsm::SectionAlignment section_alignment{ov::util::min_page_alignment, 0};
-
-// Forwards every written chunk to the sink without storing it; tellp() is the only position query it supports.
-class SinkStreamBuf final : public std::streambuf {
-public:
-    explicit SinkStreamBuf(runtime::hsm::SectionSink sink) : m_sink(std::move(sink)) {}
-
-protected:
-    std::streamsize xsputn(const char* s, std::streamsize n) override {
-        m_sink({reinterpret_cast<const std::byte*>(s), static_cast<size_t>(n)});
-        m_pos += n;
-        return n;
-    }
-
-    int_type overflow(int_type ch) override {
-        if (!traits_type::eq_int_type(ch, traits_type::eof())) {
-            const auto c = traits_type::to_char_type(ch);
-            xsputn(&c, 1);
-        }
-        return traits_type::not_eof(ch);
-    }
-
-    pos_type seekoff(off_type off, std::ios_base::seekdir dir, std::ios_base::openmode /*mode*/) override {
-        return off == 0 && dir == std::ios_base::cur ? pos_type(m_pos) : pos_type(static_cast<off_type>(-1));
-    }
-
-private:
-    runtime::hsm::SectionSink m_sink;
-    off_type m_pos = 0;
-};
 
 // One serialization pass feeds both sections: write_weights() streams the constants out as they are produced and
 // keeps the (small) XML for model_xml(), so the encoders must run in that order.
@@ -68,16 +37,14 @@ public:
           m_encrypt_fn(std::move(encrypt_fn)),
           m_weightless_mode(weightless_mode) {}
 
-    void write_weights(const runtime::hsm::SectionSink& sink) {
-        SinkStreamBuf weights_buf{sink};
-        std::ostream weights(&weights_buf);
+    void write_weights(std::ostream& weights) {
         std::string xml_text;
-        SinkStreamBuf xml_buf{[&xml_text](ov::util::MemoryView chunk) {
+        runtime::hsm::SinkStreamBuf xml_buf{[&xml_text](ov::util::MemoryView chunk) {
             xml_text.append(reinterpret_cast<const char*>(chunk.data()), chunk.size());
         }};
         std::ostream xml(&xml_buf);
         serialize_model(m_model, weights, xml, m_encrypt_fn, m_weightless_mode);
-        OPENVINO_ASSERT(weights.good() && xml.good(), "[CPU] Cannot serialize the model into the HSM blob.");
+        OPENVINO_ASSERT(xml.good(), "[CPU] Cannot serialize the model into the HSM blob.");
         m_xml = std::move(xml_text);
     }
 
@@ -92,19 +59,6 @@ private:
     bool m_weightless_mode;
     std::optional<std::string> m_xml;
 };
-
-class FunctionEncoder final : public runtime::hsm::ISectionEncoder {
-public:
-    explicit FunctionEncoder(std::function<void(const runtime::hsm::SectionSink&)> encode)
-        : m_encode(std::move(encode)) {}
-
-    void encode(const runtime::hsm::SectionSink& sink) const override {
-        m_encode(sink);
-    }
-
-private:
-    std::function<void(const runtime::hsm::SectionSink&)> m_encode;
-};
 }  // namespace
 
 HsmWriterHandler::HsmWriterHandler(std::shared_ptr<ov::Model> model,
@@ -114,8 +68,8 @@ HsmWriterHandler::HsmWriterHandler(std::shared_ptr<ov::Model> model,
     : m_runtime_requirements(std::move(runtime_requirements)) {
     const auto serialization =
         std::make_shared<HsmModelSerialization>(std::move(model), std::move(encrypt_fn), weightless_mode);
-    m_weights_encoder = std::make_shared<FunctionEncoder>([serialization](const runtime::hsm::SectionSink& sink) {
-        serialization->write_weights(sink);
+    m_weights_encoder = std::make_shared<runtime::hsm::WeightsEncoder>([serialization](std::ostream& weights) {
+        serialization->write_weights(weights);
     });
     m_model_encoder = std::make_shared<runtime::hsm::ModelStructEncoder>([serialization] {
         return serialization->model_xml();

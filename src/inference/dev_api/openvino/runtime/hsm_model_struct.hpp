@@ -23,8 +23,8 @@
  * - The format of the bytes is owned by the producing device and may be text or binary, e.g. IR XML for
  *   Template and CPU, a device-specific binary for GPU or NPU. The device is also responsible for versioning
  *   that format and for how it references weights stored in other sections or files.
- * - A zero-size payload carries no structure: the encoder rejects an empty structure and the decoder returns
- *   `std::nullopt` for an empty section.
+ * - A zero-size payload carries no structure: the encoder rejects an empty structure and the decoder returns a
+ *   null buffer for an empty section, leaving the device to reject it.
  *
  * @par Encoding and decoding
  * - The encoder writes the producer's bytes unchanged, at IWriter::finalize() time.
@@ -74,8 +74,8 @@ private:
 };
 
 /** @brief Returns the section as a buffer: a zero-copy view when it is addressable, valid as long as the
- * container passed to Reader::open() is alive, otherwise an owned copy; `std::nullopt` if the section is empty or
- * cannot be read. */
+ * container passed to Reader::open() is alive, otherwise an owned copy; a null buffer if the section is empty, or
+ * `std::nullopt` if it cannot be read. */
 OPENVINO_RUNTIME_API std::optional<std::shared_ptr<ov::AlignedBuffer>> decode_model_struct(const Section& section);
 
 }  // namespace v1

@@ -10,7 +10,7 @@ namespace ov::runtime::hsm {
 inline namespace v1 {
 std::optional<std::shared_ptr<ov::AlignedBuffer>> decode_model_struct(const Section& section) {
     if (section.size() == 0) {
-        return std::nullopt;
+        return std::shared_ptr<ov::AlignedBuffer>{};
     }
     if (const auto view = section.view(); !view.empty()) {
         // Non-owning, read-only wrap: the container's owner keeps the bytes alive.

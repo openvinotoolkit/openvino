@@ -65,11 +65,14 @@ TEST(HsmModelStructTest, round_trips_xml) {
     EXPECT_EQ(text_of(**decoded), expected);
 }
 
-TEST(HsmModelStructTest, empty_section_does_not_decode) {
+TEST(HsmModelStructTest, empty_section_decodes_to_null_buffer) {
     hsm::ManifestEntry entry{};
     entry.tag = hsm::model_tag;
     const hsm::Section section{entry, ov::util::MemoryView{}};
-    EXPECT_FALSE(hsm::decode_model_struct(section).has_value());
+
+    const auto decoded = hsm::decode_model_struct(section);
+    ASSERT_TRUE(decoded);
+    EXPECT_EQ(*decoded, nullptr);
 }
 
 TEST(HsmModelStructTest, encoder_rejects_empty_structure) {

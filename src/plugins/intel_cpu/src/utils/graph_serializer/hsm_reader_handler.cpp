@@ -4,10 +4,10 @@
 
 #include "utils/graph_serializer/hsm_reader_handler.hpp"
 
-#include <cstddef>
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_set>
 #include <utility>
@@ -16,8 +16,9 @@
 #include "openvino/runtime/aligned_buffer.hpp"
 #include "openvino/runtime/hsm_format.hpp"
 #include "openvino/runtime/hsm_model_id_codec.hpp"
+#include "openvino/runtime/hsm_model_struct.hpp"
 #include "openvino/runtime/hsm_reader.hpp"
-#include "openvino/runtime/shared_buffer.hpp"
+#include "openvino/runtime/hsm_weights.hpp"
 #include "utils/graph_serializer/hsm_common.hpp"
 #include "utils/graph_serializer/serializer.hpp"
 
@@ -31,21 +32,9 @@ std::string read_string(const runtime::hsm::Section& section) {
     return value;
 }
 
-// Maps the section from the source blob when the bytes are addressable and kept alive by it, otherwise copies.
-std::shared_ptr<ov::AlignedBuffer> read_buffer(const std::shared_ptr<ov::AlignedBuffer>& source_blob,
-                                               const runtime::hsm::Section& section) {
-    if (section.size() == 0) {
-        return nullptr;
-    }
-    if (const auto view = section.view(); source_blob && !view.empty()) {
-        return std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(
-            const_cast<std::byte*>(view.data()),
-            view.size(),
-            source_blob);
-    }
-    auto buffer = std::make_shared<ov::AlignedBuffer>(section.size());
-    OPENVINO_ASSERT(section.read(buffer->get_ptr()), "[CPU] Cannot import compiled blob: failed to read a section.");
-    return buffer;
+std::shared_ptr<ov::AlignedBuffer> check_buffer(std::optional<std::shared_ptr<ov::AlignedBuffer>> buffer) {
+    OPENVINO_ASSERT(buffer, "[CPU] Cannot import compiled blob: failed to read a section.");
+    return *std::move(buffer);
 }
 
 // Rejected before the payload sections that follow are read.
@@ -74,13 +63,13 @@ const std::map<uint32_t, HsmReaderHandler::Decoder> HsmReaderHandler::s_decoders
      }},
     {model_struct_key,
      [](HsmReaderHandler& handler, const runtime::hsm::Section& section) {
-         handler.model_struct = read_buffer(handler.m_source_blob, section);
+         handler.model_struct = check_buffer(runtime::hsm::decode_model_struct(section));
      }},
     {hsm::section_key(hsm::weights),
      [](HsmReaderHandler& handler, const runtime::hsm::Section& section) {
          // TODO: a mapped blob can prefetch these pages here so that reading a cold file overlaps the rest of the
          // import.
-         handler.weights = read_buffer(handler.m_source_blob, section);
+         handler.weights = check_buffer(runtime::hsm::decode_weights(section, handler.m_source_blob));
      }},
 };
 
