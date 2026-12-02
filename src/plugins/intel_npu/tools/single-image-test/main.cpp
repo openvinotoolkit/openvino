@@ -1676,30 +1676,6 @@ bool computeNRMSE(const ov::Tensor& output, const ov::Tensor& reference, double 
     return nrmseLoss <= threshold;
 }
 
-//
-// Sorted-pair NRMSE mode
-// (using 'nrmse_loss_threshold' for the values output and '--sorted_pair_keys' to name the key output)
-// e.g. '--mode sorted_nrmse --nrmse_loss_threshold 0.01 --sorted_pair_keys "cut_Result_/extractor/TopK:/extractor/TopK_output_1"'
-//
-// Each values output named in --sorted_pair_keys is treated as records: value i belongs to key i of the paired
-// output. For every row (last axis) the keys present on both sides are kept, sorted by key, and the values are
-// compared as aligned lists. Keys present on only one side are counted, not scored as zeros.
-// The key output itself is used only as keys. Outputs not listed are compared with the plain NRMSE.
-// NRMSE = RMSE / (max - min of the reference list); cosine = dot / (|reference| * |output|).
-//
-
-// Parse "values:keys;values2:keys2" into a map from the values output name to the keys output name.
-static std::map<std::string, std::string> parseSortedPairKeys(const std::string& spec) {
-    std::map<std::string, std::string> pairs;
-    for (const auto& entry : splitStringList(spec, ';')) {
-        const auto colon = entry.rfind(':');
-        OPENVINO_ASSERT(colon != std::string::npos && colon > 0 && colon + 1 < entry.size(),
-                        "--sorted_pair_keys entry '", entry, "' must look like 'values_output:keys_output'");
-        pairs[entry.substr(0, colon)] = entry.substr(colon + 1);
-    }
-    return pairs;
-}
-
 // Integer view of a key tensor: i64 and i32 are read exactly, anything else is rounded from FP32.
 static std::vector<int64_t> keysAsInt64(const ov::Tensor& keys) {
     std::vector<int64_t> out(keys.get_size());
@@ -1717,156 +1693,6 @@ static std::vector<int64_t> keysAsInt64(const ov::Tensor& keys) {
         }
     }
     return out;
-}
-
-// Compare one row of records. Returns false if no keys are common, keys repeat, or NRMSE exceeds the threshold.
-static bool comparePairedRow(const std::vector<float>& refVals,
-                             const std::vector<int64_t>& refKeys,
-                             const std::vector<float>& outVals,
-                             const std::vector<int64_t>& outKeys,
-                             double threshold,
-                             const std::string& label) {
-    std::unordered_map<int64_t, size_t> refIndex;
-    refIndex.reserve(refKeys.size());
-    for (size_t i = 0; i < refKeys.size(); ++i) {
-        if (!refIndex.emplace(refKeys[i], i).second) {
-            std::cout << label << ": duplicate key " << refKeys[i] << " in reference, cannot pair records" << std::endl;
-            return false;
-        }
-    }
-
-    std::vector<std::pair<int64_t, size_t>> common;  // (key, position in output row)
-    for (size_t j = 0; j < outKeys.size(); ++j) {
-        if (refIndex.count(outKeys[j]) != 0) {
-            common.emplace_back(outKeys[j], j);
-        }
-    }
-    const size_t outOnly = outKeys.size() - common.size();
-    const size_t refOnly = refKeys.size() - common.size();
-    if (common.empty()) {
-        std::cout << label << ": no common keys" << std::endl;
-        return false;
-    }
-
-    std::sort(common.begin(), common.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
-
-    std::vector<float> refAligned;
-    std::vector<float> outAligned;
-    refAligned.reserve(common.size());
-    outAligned.reserve(common.size());
-    for (const auto& [key, j] : common) {
-        refAligned.push_back(refVals[refIndex.at(key)]);
-        outAligned.push_back(outVals[j]);
-    }
-
-    double err = 0.0, dot = 0.0, normRef = 0.0, normOut = 0.0;
-    float refMin = refAligned.front(), refMax = refAligned.front();
-    for (size_t i = 0; i < refAligned.size(); ++i) {
-        const double r = refAligned[i];
-        const double o = outAligned[i];
-        err += (o - r) * (o - r);
-        dot += r * o;
-        normRef += r * r;
-        normOut += o * o;
-        refMin = std::min(refMin, refAligned[i]);
-        refMax = std::max(refMax, refAligned[i]);
-    }
-    const double range = std::max(static_cast<double>(refMax) - static_cast<double>(refMin), 1e-12);
-    const double nrmseLoss = std::sqrt(err / static_cast<double>(refAligned.size())) / range;
-    const double cosine = (normRef == 0.0 || normOut == 0.0) ? 0.0 : dot / (std::sqrt(normRef) * std::sqrt(normOut));
-
-    std::cout << label << ": common " << common.size() << " | ref-only " << refOnly << " | output-only " << outOnly
-              << " | NRMSE " << std::fixed << std::setprecision(6) << nrmseLoss << " | cosine " << cosine
-              << "   NRMSE threshold " << std::defaultfloat << threshold << std::endl;
-    return nrmseLoss <= threshold;
-}
-
-bool testSortedPairNRMSE(const TensorMap& outputs, const TensorMap& references, const LayoutMap& outputLayouts) {
-    (void)outputLayouts;
-    if (outputs.size() != references.size()) {
-        std::cout << "Actual and reference has different number of output blobs" << std::endl;
-        return false;
-    }
-
-    const auto pairMap = parseSortedPairKeys(FLAGS_sorted_pair_keys);
-    std::set<std::string> keyNames;
-    for (const auto& [valuesName, keysName] : pairMap) {
-        keyNames.insert(keysName);
-    }
-    auto thresholdMap = utils::parsePerLayerValues(FLAGS_nrmse_loss_threshold, metric_defaults::nrmse_loss_threshold);
-
-    bool allPassed = true;
-    for (const auto& [tensorName, output] : outputs) {
-        auto referencesIterator = references.find(tensorName);
-        OPENVINO_ASSERT(referencesIterator != references.end());
-
-        if (keyNames.count(tensorName) != 0) {
-            std::cout << "Skipping \"" << tensorName << "\": used as the sort key of a paired output" << std::endl;
-            continue;
-        }
-
-        const double layerThreshold = utils::getValueForLayer(thresholdMap, tensorName);
-        const auto pairIt = pairMap.find(tensorName);
-        if (pairIt == pairMap.end()) {
-            std::cout << "Compare \"" << tensorName << "\" with reference (plain NRMSE)" << std::endl;
-            if (!computeNRMSE(output, referencesIterator->second, layerThreshold)) {
-                allPassed = false;
-            }
-            continue;
-        }
-
-        const std::string& keysName = pairIt->second;
-        const auto outKeysIt = outputs.find(keysName);
-        const auto refKeysIt = references.find(keysName);
-        if (outKeysIt == outputs.end() || refKeysIt == references.end()) {
-            std::cout << "Key output \"" << keysName << "\" for \"" << tensorName << "\" is missing" << std::endl;
-            allPassed = false;
-            continue;
-        }
-
-        const ov::Tensor& refVals = referencesIterator->second;
-        const ov::Tensor& refKeys = refKeysIt->second;
-        const ov::Tensor& outKeys = outKeysIt->second;
-        if (output.get_shape() != refVals.get_shape() || output.get_shape() != outKeys.get_shape() ||
-            output.get_shape() != refKeys.get_shape()) {
-            std::cout << "Shapes of \"" << tensorName << "\" and \"" << keysName << "\" differ between output and reference"
-                      << std::endl;
-            allPassed = false;
-            continue;
-        }
-
-        const auto& shape = output.get_shape();
-        if (shape.empty() || shape.back() == 0) {
-            std::cout << "Tensor \"" << tensorName << "\" has no records to pair" << std::endl;
-            allPassed = false;
-            continue;
-        }
-        const size_t rowLen = shape.back();
-        const size_t rows = output.get_size() / rowLen;
-
-        const ov::Tensor outValsF = npu::utils::toFP32(output);
-        const ov::Tensor refValsF = npu::utils::toFP32(refVals);
-        const auto* outValsData = outValsF.data<const float>();
-        const auto* refValsData = refValsF.data<const float>();
-        const auto outKeysData = keysAsInt64(outKeys);
-        const auto refKeysData = keysAsInt64(refKeys);
-
-        std::cout << "Compare \"" << tensorName << "\" paired with \"" << keysName << "\" (" << rows << " row(s))"
-                  << std::endl;
-        for (size_t r = 0; r < rows; ++r) {
-            const size_t off = r * rowLen;
-            const std::vector<float> rv(refValsData + off, refValsData + off + rowLen);
-            const std::vector<float> ov_(outValsData + off, outValsData + off + rowLen);
-            const std::vector<int64_t> rk(refKeysData.begin() + off, refKeysData.begin() + off + rowLen);
-            const std::vector<int64_t> ok(outKeysData.begin() + off, outKeysData.begin() + off + rowLen);
-            const std::string label = "  " + tensorName + " row " + std::to_string(r);
-            if (!comparePairedRow(rv, rk, ov_, ok, layerThreshold, label)) {
-                allPassed = false;
-            }
-        }
-    }
-
-    return allPassed;
 }
 
 //
@@ -3497,7 +3323,6 @@ static int runSingleImageTest() {
                      {"cosim", &testCoSim},
                      {"mean_iou", &testMeanIoU},
                      {"nrmse", &testNRMSE},
-                     {"sorted_nrmse", &testSortedPairNRMSE},
                      {"l2norm", &testL2Norm},
                      {"raw", &testRAW},
                      {"rrmse", &testRRMSE},
