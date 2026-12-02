@@ -165,16 +165,11 @@ TEST_F(BlobSectionsRegistryTest, NormalRegistryGetters) {
     ASSERT_TRUE(retrieved_sections.at(1) == retrieved_section_1 || retrieved_sections.at(1) == retrieved_section_2);
     ASSERT_TRUE(registry.retrieve_sections(SectionTypeCode::IO_LAYOUTS).empty());
 
-    std::queue<std::shared_ptr<ISection>> write_queue = registry.get_write_queue();
+    const std::vector<std::shared_ptr<ISection>>& write_queue = registry.get_write_queue();
     ASSERT_EQ(write_queue.size(), 3);
-    retrieved_section = write_queue.front();
-    ASSERT_EQ(retrieved_section, retrieved_section_1);
-    write_queue.pop();
-    retrieved_section = write_queue.front();
-    ASSERT_EQ(retrieved_section, retrieved_section_2);
-    write_queue.pop();
-    retrieved_section = write_queue.front();
-    ASSERT_EQ(retrieved_section, retrieved_section_3);
+    ASSERT_EQ(write_queue.at(0), retrieved_section_1);
+    ASSERT_EQ(write_queue.at(1), retrieved_section_2);
+    ASSERT_EQ(write_queue.at(2), retrieved_section_3);
 
     ASSERT_TRUE(registry.has_section_of_type(SectionTypeCode::BATCH_SIZE));
     ASSERT_TRUE(registry.has_section_of_type(SectionTypeCode::COMPILER_VERSION));

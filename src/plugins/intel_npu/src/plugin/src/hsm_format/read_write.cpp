@@ -286,11 +286,9 @@ void write_to(std::ostream& stream, const BlobSectionsRegistry& blob_sections_re
                                                  runtime_requirements_section->get_alignment()),
                     "Failed to add the runtime requirements section");
 
-    std::queue<std::shared_ptr<ISection>> write_queue = blob_sections_registry.get_write_queue();
-    while (!write_queue.empty()) {
-        const std::shared_ptr<ISection> section = write_queue.front();
+    const std::vector<std::shared_ptr<ISection>>& write_queue = blob_sections_registry.get_write_queue();
+    for (const auto& section : write_queue) {
         OPENVINO_ASSERT(section->get_id().has_value());
-        write_queue.pop();
 
         if (section->is_inline()) {
             if (!deferred_writer->add_section(ov::runtime::hsm::npu_device_id,

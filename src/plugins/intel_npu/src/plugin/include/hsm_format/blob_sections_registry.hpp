@@ -72,7 +72,7 @@ public:
     /**
      * @return The writing queue where all registered sections reside
      */
-    std::queue<std::shared_ptr<ISection>> get_write_queue() const;
+    const std::vector<std::shared_ptr<ISection>>& get_write_queue() const;
 
     /**
      * @return true if at least one section of the given type has been registered
@@ -112,7 +112,7 @@ private:
     /**
      * @brief Queue that holds all sections to be written at export time.
      */
-    std::queue<std::shared_ptr<ISection>> m_write_queue;
+    std::vector<std::shared_ptr<ISection>> m_write_queue;
     std::unordered_map<SectionID, std::shared_ptr<ISection>> m_ids_to_sections;
     std::unordered_map<SectionType, std::vector<std::shared_ptr<ISection>>> m_types_to_sections;
 

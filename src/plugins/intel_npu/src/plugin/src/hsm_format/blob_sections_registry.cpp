@@ -41,7 +41,7 @@ SectionID BlobSectionsRegistry::register_section(const std::shared_ptr<ISection>
     }
 
     section->set_id(section_id);
-    m_write_queue.push(section);
+    m_write_queue.push_back(section);
     m_ids_to_sections[section_id] = section;
     m_types_to_sections[section_type].push_back(section);
 
@@ -82,7 +82,7 @@ std::vector<std::shared_ptr<ISection>> BlobSectionsRegistry::retrieve_sections(c
     return {};
 }
 
-std::queue<std::shared_ptr<ISection>> BlobSectionsRegistry::get_write_queue() const {
+const std::vector<std::shared_ptr<ISection>>& BlobSectionsRegistry::get_write_queue() const {
     return m_write_queue;
 }
 

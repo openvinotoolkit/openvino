@@ -180,10 +180,9 @@ TEST_P(HSMReadWriteTest, AddInlineSectionPayloadTooBig) {
 TEST_P(HSMReadWriteTest, SameIdTwice) {
     auto deferred_writer = ov::runtime::hsm::DeferredWriter::open(stream);
 
-    std::queue<std::shared_ptr<ISection>> write_queue = sections_registry.get_write_queue();
+    const std::vector<std::shared_ptr<ISection>>& write_queue = sections_registry.get_write_queue();
     ASSERT_FALSE(write_queue.empty());
-    const std::shared_ptr<ISection> section = write_queue.front();
-    write_queue.pop();
+    const std::shared_ptr<ISection> section = write_queue.at(0);
     auto section_tag = build_section_tag(section);
     deferred_writer->add_section(ov::runtime::hsm::npu_device_id,
                                  section_tag,
