@@ -19,7 +19,12 @@ struct ReorderImplementationManager : public ImplementationManager {
     bool validate_impl(const program_node& node) const override {
         assert(node.is_type<reorder>());
 
-        static const std::vector<format::type> supported_formats = {
+        static const std::vector<format::type> nvidia_supported_formats = {
+            format::bfyx,
+            format::bfzyx,
+            format::byxf,
+        };
+        static const std::vector<format::type> intel_supported_formats = {
             format::bfyx,
             format::bfzyx,
             format::byxf,
@@ -52,15 +57,16 @@ struct ReorderImplementationManager : public ImplementationManager {
         auto in_dt = input_layout.data_type;
         auto out_dt = output_layout.data_type;
 
+        const auto& config = node.get_program().get_config();
+        const auto& info = node.get_program().get_engine().get_device_info();
+        const bool is_nvidia = info.vendor_id == NVIDIA_VENDOR_ID;
+        if (!config.get_use_onednn() || (!is_nvidia && (!info.supports_immad || info.arch == gpu_arch::unknown))) {
+            return false;
+        }
+
         // custom layout is requested by onednn only, so we ignore other checks
         if (output_fmt == format::custom) {
             return true;
-        }
-
-        const auto& config = node.get_program().get_config();
-        const auto& info = node.get_program().get_engine().get_device_info();
-        if (!info.supports_immad || info.arch == gpu_arch::unknown || !config.get_use_onednn()) {
-            return false;
         }
 
         const auto& reorder_node = node.as<reorder>();
@@ -69,6 +75,7 @@ struct ReorderImplementationManager : public ImplementationManager {
             return false;
         }
 
+        const auto& supported_formats = is_nvidia ? nvidia_supported_formats : intel_supported_formats;
         if (!one_of(input_fmt.value, supported_formats) || !one_of(output_fmt.value, supported_formats)) {
             return false;
         }
@@ -79,7 +86,7 @@ struct ReorderImplementationManager : public ImplementationManager {
         }
 
         // Native impl works faster for this type of reorder
-        if (input_fmt == format::bfyx && output_fmt == format::bfyx) {
+        if (!is_nvidia && input_fmt == format::bfyx && output_fmt == format::bfyx) {
             return false;
         }
 
@@ -91,6 +98,19 @@ struct ReorderImplementationManager : public ImplementationManager {
         if (in_dt == data_types::u16 || in_dt == data_types::u32 || in_dt == data_types::i16 || in_dt == data_types::i64 || out_dt == data_types::u16
             || out_dt == data_types::u32 || out_dt == data_types::i16 || out_dt == data_types::i64) {
             return false;
+        }
+
+        if (is_nvidia) {
+            if (one_of(in_dt, {data_types::i32, data_types::i4, data_types::u4, data_types::f8e4m3, data_types::f8e5m2, data_types::f8e8m0}) ||
+                one_of(out_dt, {data_types::i32, data_types::i4, data_types::u4, data_types::f8e4m3, data_types::f8e5m2, data_types::f8e8m0})) {
+                return false;
+            }
+
+            if (data_type_traits::is_floating_point(in_dt) && !data_type_traits::is_floating_point(out_dt)) {
+                return false;
+            }
+
+            return true;
         }
 
         // For mixed precision case, oneDNN is slower than clDNN

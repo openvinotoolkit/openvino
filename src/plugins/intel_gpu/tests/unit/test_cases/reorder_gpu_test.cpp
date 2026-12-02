@@ -14,6 +14,7 @@
 #include "intel_gpu/primitives/permute.hpp"
 #include <intel_gpu/primitives/data.hpp>
 #include <intel_gpu/primitives/random_uniform.hpp>
+#include <intel_gpu/runtime/device.hpp>
 
 #include "reorder_inst.h"
 
@@ -81,10 +82,14 @@ static void check_fast_dtype_only_batch_offset(data_types input_type, data_types
 }
 
 TEST(reorder_gpu, fast_dtype_only_f32_to_f16_batch_offset) {
+    if (get_test_engine().get_device_info().vendor_id == NVIDIA_VENDOR_ID)
+        GTEST_SKIP() << "This test requires OCL reorder kernels";
     check_fast_dtype_only_batch_offset<float, ov::float16>(data_types::f32, data_types::f16);
 }
 
 TEST(reorder_gpu, fast_dtype_only_f16_to_f32_batch_offset) {
+    if (get_test_engine().get_device_info().vendor_id == NVIDIA_VENDOR_ID)
+        GTEST_SKIP() << "This test requires OCL reorder kernels";
     check_fast_dtype_only_batch_offset<ov::float16, float>(data_types::f16, data_types::f32);
 }
 
@@ -2131,6 +2136,8 @@ TEST(reorder_gpu, basic_convert_f16_f32_f16) {
     //
 
     auto& engine = get_test_engine();
+    if (engine.get_device_info().vendor_id == NVIDIA_VENDOR_ID)
+        GTEST_SKIP() << "NVIDIA oneDNN reorder supports plain formats only";
 
     if (!engine.get_device_info().supports_fp16)
     {
@@ -2212,6 +2219,8 @@ TEST(reorder_gpu, basic_convert_bf16_f32_bf16) {
     //
 
     auto& engine = get_test_engine();
+    if (engine.get_device_info().vendor_id == NVIDIA_VENDOR_ID)
+        GTEST_SKIP() << "NVIDIA oneDNN reorder supports plain formats only";
 
     std::vector<ov::bfloat16> expected_values;
     expected_values.resize(0xFF04);
@@ -2288,6 +2297,8 @@ TEST(reorder_gpu, basic_convert_f8e4m3_f32_f8e4m3) {
     //
 
     auto& engine = get_test_engine();
+    if (engine.get_device_info().vendor_id == NVIDIA_VENDOR_ID)
+        GTEST_SKIP() << "NVIDIA oneDNN reorder does not support FP8 data types";
 
     std::vector<ov::float8_e4m3> expected_values;
     expected_values.resize(0x100);
@@ -2358,6 +2369,8 @@ TEST(reorder_gpu, basic_convert_f8e5m2_f32_f8e5m2) {
     //
 
     auto& engine = get_test_engine();
+    if (engine.get_device_info().vendor_id == NVIDIA_VENDOR_ID)
+        GTEST_SKIP() << "NVIDIA oneDNN reorder does not support FP8 data types";
 
     std::vector<ov::float8_e5m2> expected_values;
     expected_values.resize(0x100);
@@ -2448,6 +2461,8 @@ TEST(reorder_gpu, basic_convert_f8e8m0_f32_f8e8m0) {
     //
 
     auto& engine = get_test_engine();
+    if (engine.get_device_info().vendor_id == NVIDIA_VENDOR_ID)
+        GTEST_SKIP() << "NVIDIA oneDNN reorder does not support FP8 data types";
 
     std::vector<ov::float8_e8m0> expected_values;
     expected_values.resize(0x100);
@@ -2501,6 +2516,8 @@ TEST(reorder_gpu, basic_convert_f8e8m0_f32_f8e8m0) {
 TEST(reorder_gpu, basic_convert_int8) {
 
     auto& engine = get_test_engine();
+    if (engine.get_device_info().vendor_id == NVIDIA_VENDOR_ID)
+        GTEST_SKIP() << "NVIDIA oneDNN reorder uses different float-to-int8 rounding and OCL fallback is unavailable";
     layout in_layout = { ov::element::from<float>(),format::byxf,{ 1, 1, 3, 3 } };
     layout byte_layout = { ov::element::from<int8_t>(), format::bfyx,{ 1, 1, 3, 3 } };
     std::initializer_list<float> input_f = { 1.0f, -2.5f, 3.1f, -4.0f, 5.03f, -6.99f, 7.0f, -8.0f, 9.0f };
@@ -2551,6 +2568,8 @@ TEST(reorder_gpu, basic_convert_int8) {
 
 TEST(reorder_gpu, basic_convert_uint8) {
     auto& engine = get_test_engine();
+    if (engine.get_device_info().vendor_id == NVIDIA_VENDOR_ID)
+        GTEST_SKIP() << "NVIDIA oneDNN reorder uses different float-to-uint8 rounding and OCL fallback is unavailable";
     layout in_layout = { ov::element::from<float>(),format::byxf,{ 1, 1, 3, 3 } };
     layout byte_layout = { ov::element::from<uint8_t>(), format::bfyx,{ 1, 1, 3, 3 } };
     std::initializer_list<float> input_f = { 1.0f, -2.5f, 3.1f, -4.0f, 5.03f, -6.99f, 7.0f, -8.0f, 9.0f };
@@ -2610,6 +2629,8 @@ TEST(reorder_gpu, basic_convert_uint8rgbabyxf_to_fp32_bfyx) {
     const int kernel_size = 5;
     const int feature_size = 4;
     auto& engine = get_test_engine();
+    if (engine.get_device_info().vendor_id == NVIDIA_VENDOR_ID)
+        GTEST_SKIP() << "This test requires OCL crop support";
 
     if (!engine.get_device_info().supports_fp16)
     {
@@ -5589,6 +5610,8 @@ TEST(reorder_gpu_f32, b_fs_yx_fsv16_to_bfyx_opt_padded)
 TEST(reorder_gpu, any_format) {
     tests::random_generator rg(GET_SUITE_NAME);
     auto& engine = get_test_engine();
+    if (engine.get_device_info().vendor_id == NVIDIA_VENDOR_ID)
+        GTEST_SKIP() << "NVIDIA oneDNN reorder supports explicit plain formats only";
 
     auto input = engine.allocate_memory(layout(data_types::f32, format::yxfb, tensor(5, 7, 13, 9)));
 
@@ -6267,6 +6290,32 @@ INSTANTIATE_TEST_SUITE_P(reorder_gpu_testing_1d_removal, testing_removal_feature
                                             }));
 
 #ifdef ENABLE_ONEDNN_FOR_GPU
+#    ifdef OV_GPU_VENDOR_NVIDIA
+TEST(reorder_onednn_gpu, nvidia_plain_format) {
+    auto& engine = get_test_engine();
+    const layout input_layout{ov::PartialShape{1, 2, 2, 2}, data_types::u8, format::byxf};
+    const layout output_layout{ov::PartialShape{1, 2, 2, 2}, data_types::f32, format::bfyx};
+    auto input = engine.allocate_memory(input_layout);
+    set_values(input, std::vector<uint8_t>{1, 2, 3, 4, 5, 6, 7, 8});
+
+    topology topology(cldnn::input_layout("input", input_layout), reorder("reorder", input_info("input"), output_layout));
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::use_onednn(true));
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    config.set_property(ov::intel_gpu::queue_type(QueueTypes::in_order));
+    network network(engine, topology, config);
+    ASSERT_TRUE(network.get_primitive("reorder")->get_impl()->is_onednn());
+
+    network.set_input_data("input", input);
+    const auto output = network.execute().at("reorder").get_memory();
+    const std::vector<float> expected{1, 3, 5, 7, 2, 4, 6, 8};
+    mem_lock<float, mem_lock_type::read> output_ptr(output, get_test_stream());
+    ASSERT_EQ(output_ptr.size(), expected.size());
+    for (size_t i = 0; i < expected.size(); ++i)
+        ASSERT_EQ(output_ptr[i], expected[i]);
+}
+#    endif
+
 TEST(reorder_onednn_gpu, basic_convert_int8) {
     auto& engine = get_test_engine();
     if (!engine.get_device_info().supports_immad)
