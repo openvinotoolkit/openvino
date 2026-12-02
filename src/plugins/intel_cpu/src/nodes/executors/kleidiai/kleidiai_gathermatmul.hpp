@@ -43,7 +43,7 @@ private:
         MemoryPtr buffer;
         std::vector<MemoryPtr> innerView;
     };
-    
+
     /*
     innerArgs : holds `view` (modified by update()) for SRC(after gathering) and DST(to be scattered) in Scratchpad.
     lhs_scratch : holds `view` for lhspacking in scratchpad
