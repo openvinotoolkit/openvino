@@ -7,7 +7,6 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
-#include <ostream>
 #include <string>
 #include <vector>
 
@@ -45,43 +44,6 @@ public:
 };
 
 }  // namespace
-
-// --- SinkStreamBuf ---
-
-TEST(HsmSinkStreamBufTest, forwards_writes_in_order) {
-    std::string written;
-    hsm::SinkStreamBuf buf{[&written](ov::util::MemoryView chunk) {
-        written.append(reinterpret_cast<const char*>(chunk.data()), chunk.size());
-    }};
-    std::ostream out{&buf};
-
-    out << "ab" << 'c';
-    out.write("de", 2);
-
-    EXPECT_TRUE(out.good());
-    EXPECT_EQ(written, "abcde");
-    EXPECT_EQ(buf.size(), 5u);
-}
-
-TEST(HsmSinkStreamBufTest, empty_sink_only_counts) {
-    hsm::SinkStreamBuf buf;
-    std::ostream out{&buf};
-
-    out << "abc";
-
-    EXPECT_TRUE(out.good());
-    EXPECT_EQ(buf.size(), 3u);
-}
-
-TEST(HsmSinkStreamBufTest, reports_position_but_does_not_seek) {
-    hsm::SinkStreamBuf buf;
-    std::ostream out{&buf};
-    out << "abc";
-
-    EXPECT_EQ(out.tellp(), std::streampos{3});
-    out.seekp(0);
-    EXPECT_TRUE(out.fail());
-}
 
 // --- add_sections() - IWriter's one concrete (non-pure-virtual) member ---
 

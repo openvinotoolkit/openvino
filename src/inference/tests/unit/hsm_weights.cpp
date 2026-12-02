@@ -103,6 +103,31 @@ TEST(HsmWeightsTest, encoder_reports_stream_position) {
     EXPECT_EQ(position, std::streampos{3});
 }
 
+TEST(HsmWeightsTest, encoder_stream_does_not_seek) {
+    bool seek_failed = false;
+    const hsm::WeightsEncoder encoder{[&seek_failed](std::ostream& out) {
+        out << "abc";
+        out.seekp(0);
+        seek_failed = out.fail();
+        out.clear();
+    }};
+
+    EXPECT_EQ(collect(encoder), "abc");
+    EXPECT_TRUE(seek_failed);
+}
+
+TEST(HsmWeightsTest, size_counts_bytes_without_encoding) {
+    const hsm::WeightsEncoder encoder{write(weights_bytes)};
+    EXPECT_EQ(encoder.size(), weights_bytes.size());
+}
+
+TEST(HsmWeightsTest, size_rejects_failed_stream) {
+    const hsm::WeightsEncoder encoder{[](std::ostream& out) {
+        out.setstate(std::ios::badbit);
+    }};
+    EXPECT_THROW(encoder.size(), ov::AssertFailure);
+}
+
 TEST(HsmWeightsTest, encoder_generates_weights_at_encode_time) {
     auto calls = std::make_shared<int>(0);
     const hsm::WeightsEncoder encoder{[calls](std::ostream& out) {

@@ -35,6 +35,7 @@
 
 #pragma once
 
+#include <cstddef>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -60,6 +61,10 @@ public:
 
     /** @throw ov::Exception if the producer leaves the stream in a failed state. */
     void encode(const SectionSink& sink) const override;
+
+    /** @brief Number of bytes the producer writes; runs it once and stores nothing.
+     * @throw ov::Exception if the producer leaves the stream in a failed state. */
+    size_t size() const;
 
 private:
     Producer m_producer;

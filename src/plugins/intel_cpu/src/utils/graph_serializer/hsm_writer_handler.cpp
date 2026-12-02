@@ -8,6 +8,7 @@
 #include <memory>
 #include <optional>
 #include <ostream>
+#include <sstream>
 #include <string>
 #include <utility>
 
@@ -38,14 +39,10 @@ public:
           m_weightless_mode(weightless_mode) {}
 
     void write_weights(std::ostream& weights) {
-        std::string xml_text;
-        runtime::hsm::SinkStreamBuf xml_buf{[&xml_text](ov::util::MemoryView chunk) {
-            xml_text.append(reinterpret_cast<const char*>(chunk.data()), chunk.size());
-        }};
-        std::ostream xml(&xml_buf);
+        std::ostringstream xml;
         serialize_model(m_model, weights, xml, m_encrypt_fn, m_weightless_mode);
         OPENVINO_ASSERT(xml.good(), "[CPU] Cannot serialize the model into the HSM blob.");
-        m_xml = std::move(xml_text);
+        m_xml = std::move(xml).str();
     }
 
     [[nodiscard]] ov::util::MemoryView model_xml() const {
