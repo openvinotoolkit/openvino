@@ -463,5 +463,10 @@
         "error_text": "Unable to connect to archive.ubuntu.com:80",
         "ticket": 9999999,
         "category": "Network"
+    },
+    {
+        "error_text": "We had to rate limit you, you hit the quota",
+        "ticket": 9999999,
+        "category": "External Service"
     }
 ]
