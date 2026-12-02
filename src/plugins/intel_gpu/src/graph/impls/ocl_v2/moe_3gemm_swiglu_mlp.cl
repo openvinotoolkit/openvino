@@ -104,12 +104,14 @@
     const float ls0_ = (float)S[lg_];                                                                       \
     const float ls1_ = (float)S[lg_ + 1];                                                                   \
     LOAD_ZP(lg_)
-// A 4-bit term's 2 * SUBGROUP_SIZE K-elements span two groups when GS == SUBGROUP_SIZE, the first in lanes below GS / 2:
-// two uniform broadcasts and a select are ~3x faster on Xe2 than a shuffle whose source lane differs per lane.
-#define MOE_SPLIT_PICK_U4(v, OFF, GS)                                                                                                       \
-    (2 * SUBGROUP_SIZE / (GS) == 2                                                                                                          \
-         ? (id_local >= (GS) / 2 ? sub_group_broadcast(v, (uint)((OFF) / (GS) + 1)) : sub_group_broadcast(v, (uint)((OFF) / (GS)))) \
-         : intel_sub_group_shuffle(v, k_))
+// A 4-bit term's 2 * SUBGROUP_SIZE K-elements span two groups when GS == SUBGROUP_SIZE, the first in lanes below GS / 2.
+// Two uniform broadcasts and a select are ~3x faster on Xe2 than a shuffle whose source lane differs per lane; both
+// broadcasts are evaluated by every lane (as select arguments), since sub-group functions must not run divergently.
+#define MOE_SPLIT_PICK_U4(v, OFF, GS)                                                                      \
+    (2 * SUBGROUP_SIZE / (GS) == 2 ? select(sub_group_broadcast(v, (uint)((OFF) / (GS))),                  \
+                                            sub_group_broadcast(v, (uint)((OFF) / (GS) + 1)),              \
+                                            (int)(id_local >= (GS) / 2))                                   \
+                                   : intel_sub_group_shuffle(v, k_))
 // One weight byte per row: K-elements OFF + 2 * lane (low nibble, activation A_LO) and OFF + 2 * lane + 1 (high, A_HI)
 #define MOE_SPLIT_U4_TERM(OFF, A_LO, A_HI, W0, W1, GS)                                                     \
     {                                                                                                      \
