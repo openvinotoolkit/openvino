@@ -38,8 +38,6 @@ const auto ID_4_PTR = std::make_shared<SectionID>(4);
 
 const SectionType IO_LAYOUTS_TYPE(SectionTypeCode::IO_LAYOUTS);
 
-const auto NPU_DEVICE_ID = static_cast<ov::runtime::hsm::DeviceId>(ov::runtime::hsm::Devices::npu);
-
 class IncompatibleRuntimeRequirementsWriter : public ov::runtime::hsm::ISectionEncoder {
 public:
     void encode(const ov::runtime::hsm::SectionSink& sink) const override {
@@ -145,11 +143,11 @@ TEST_P(HSMReadWriteTest, MultipleRuntimeRequirements) {
     auto deferred_writer = ov::runtime::hsm::DeferredWriter::open(stream);
     const auto runtime_requirements_section = sections_registry.build_runtime_requirements_section();
     const auto runtime_requirements_tag = build_section_tag(runtime_requirements_section);
-    deferred_writer->add_section(NPU_DEVICE_ID,
+    deferred_writer->add_section(ov::runtime::hsm::npu_device_id,
                                  runtime_requirements_tag,
                                  runtime_requirements_section,
                                  runtime_requirements_section->get_alignment());
-    deferred_writer->add_section(NPU_DEVICE_ID,
+    deferred_writer->add_section(ov::runtime::hsm::npu_device_id,
                                  runtime_requirements_tag,
                                  runtime_requirements_section,
                                  runtime_requirements_section->get_alignment());
@@ -187,8 +185,14 @@ TEST_P(HSMReadWriteTest, SameIdTwice) {
     const std::shared_ptr<ISection> section = write_queue.front();
     write_queue.pop();
     auto section_tag = build_section_tag(section);
-    deferred_writer->add_section(NPU_DEVICE_ID, section_tag, section->encode(), section->get_alignment());
-    deferred_writer->add_section(NPU_DEVICE_ID, section_tag, section->encode(), section->get_alignment());
+    deferred_writer->add_section(ov::runtime::hsm::npu_device_id,
+                                 section_tag,
+                                 section->encode(),
+                                 section->get_alignment());
+    deferred_writer->add_section(ov::runtime::hsm::npu_device_id,
+                                 section_tag,
+                                 section->encode(),
+                                 section->get_alignment());
     ASSERT_FALSE(deferred_writer->finalize());
 
     ov::runtime::hsm::Reader base_reader = create_base_reader(stream, use_tensor_source);
@@ -218,7 +222,7 @@ TEST_P(HSMReadWriteTest, OptionalSectionsIfMissingRuntimeRequirements) {
     section_readers.erase(SectionTypeCode::BATCH_SIZE);
     auto deferred_writer = ov::runtime::hsm::DeferredWriter::open(stream);
 
-    deferred_writer->add_section(NPU_DEVICE_ID,
+    deferred_writer->add_section(ov::runtime::hsm::npu_device_id,
                                  build_section_tag(batch_size_section_1),
                                  batch_size_section_1->encode(),
                                  batch_size_section_1->get_alignment());
@@ -241,10 +245,10 @@ TEST_P(HSMReadWriteTest, OptionalSectionsIfIncompatibleRuntimeRequirements) {
     section_readers.erase(SectionTypeCode::BATCH_SIZE);
     auto deferred_writer = ov::runtime::hsm::DeferredWriter::open(stream);
 
-    deferred_writer->add_section(NPU_DEVICE_ID,
+    deferred_writer->add_section(ov::runtime::hsm::npu_device_id,
                                  build_section_tag(SectionTypeCode::RUNTIME_REQUIREMENTS, 5, false),
                                  std::make_shared<IncompatibleRuntimeRequirementsWriter>());
-    deferred_writer->add_section(NPU_DEVICE_ID,
+    deferred_writer->add_section(ov::runtime::hsm::npu_device_id,
                                  build_section_tag(batch_size_section_1),
                                  batch_size_section_1->encode(),
                                  batch_size_section_1->get_alignment());

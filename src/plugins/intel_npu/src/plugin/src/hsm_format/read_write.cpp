@@ -52,10 +52,9 @@ parse_and_evaluate_runtime_requirements(
     const Logger& logger) {
     OPENVINO_ASSERT(section_readers.count(SectionTypeCode::RUNTIME_REQUIREMENTS),
                     "No reader found for the runtime requirements section");
-    const auto decode_result =
-        base_reader.decode(static_cast<ov::runtime::hsm::DeviceId>(ov::runtime::hsm::Devices::npu),
-                           RUNTIME_REQUIREMENTS_TAG.id(),
-                           section_readers.at(SectionTypeCode::RUNTIME_REQUIREMENTS));
+    const auto decode_result = base_reader.decode(ov::runtime::hsm::npu_device_id,
+                                                  RUNTIME_REQUIREMENTS_TAG.id(),
+                                                  section_readers.at(SectionTypeCode::RUNTIME_REQUIREMENTS));
     if (!decode_result.has_value()) {
         logger.warning(
             "Failed to parse the runtime requirements of the compiled model. The NPU plugin is unable to "
@@ -137,8 +136,7 @@ std::pair<BlobSectionsRegistry, std::optional<RuntimeRequirements>> read_from(
     std::optional<RuntimeRequirements> runtime_requirements;
     std::optional<RuntimeRequirementsEvaluationResult> runtime_requirements_evaluation_result;
     const size_t n_runtime_requirements =
-        base_reader.count(static_cast<ov::runtime::hsm::DeviceId>(ov::runtime::hsm::Devices::npu),
-                          RUNTIME_REQUIREMENTS_TAG.id());
+        base_reader.count(ov::runtime::hsm::npu_device_id, RUNTIME_REQUIREMENTS_TAG.id());
     OPENVINO_ASSERT(n_runtime_requirements < 2, "Found more than one runtime requirements section");
 
     if (n_runtime_requirements) {
@@ -282,12 +280,11 @@ void write_to(std::ostream& stream, const BlobSectionsRegistry& blob_sections_re
     OPENVINO_ASSERT(deferred_writer.has_value(), "Cannot export in HSM format: the output stream must be seekable.");
 
     const auto runtime_requirements_section = blob_sections_registry.build_runtime_requirements_section();
-    OPENVINO_ASSERT(
-        deferred_writer->add_section(static_cast<ov::runtime::hsm::DeviceId>(ov::runtime::hsm::Devices::npu),
-                                     build_section_tag(runtime_requirements_section),
-                                     runtime_requirements_section,
-                                     runtime_requirements_section->get_alignment()),
-        "Failed to add the runtime requirements section");
+    OPENVINO_ASSERT(deferred_writer->add_section(ov::runtime::hsm::npu_device_id,
+                                                 build_section_tag(runtime_requirements_section),
+                                                 runtime_requirements_section,
+                                                 runtime_requirements_section->get_alignment()),
+                    "Failed to add the runtime requirements section");
 
     std::queue<std::shared_ptr<ISection>> write_queue = blob_sections_registry.get_write_queue();
     while (!write_queue.empty()) {
@@ -296,7 +293,7 @@ void write_to(std::ostream& stream, const BlobSectionsRegistry& blob_sections_re
         write_queue.pop();
 
         if (section->is_inline()) {
-            if (!deferred_writer->add_section(static_cast<ov::runtime::hsm::DeviceId>(ov::runtime::hsm::Devices::npu),
+            if (!deferred_writer->add_section(ov::runtime::hsm::npu_device_id,
                                               build_section_tag(section),
                                               section->encode(),
                                               section->get_alignment())) {
@@ -304,7 +301,7 @@ void write_to(std::ostream& stream, const BlobSectionsRegistry& blob_sections_re
                                section_type_and_id_to_string(section->get_type(), section->get_id().value()));
             }
         } else {
-            if (!deferred_writer->add_section(static_cast<ov::runtime::hsm::DeviceId>(ov::runtime::hsm::Devices::npu),
+            if (!deferred_writer->add_section(ov::runtime::hsm::npu_device_id,
                                               build_section_tag(section),
                                               section,
                                               section->get_alignment())) {

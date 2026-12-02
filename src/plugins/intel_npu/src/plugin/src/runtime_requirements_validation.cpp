@@ -27,7 +27,7 @@ ov::CompatibilityCheck validateCompatibilityDescriptorFormatV2(
     ov::runtime::hsm::ManifestEntry manifest_entry;
     manifest_entry.tag =
         ov::runtime::hsm::SectionTag::make(static_cast<uint32_t>(SectionTypeCode::RUNTIME_REQUIREMENTS), false);
-    manifest_entry.device = static_cast<ov::runtime::hsm::DeviceId>(ov::runtime::hsm::Devices::npu);
+    manifest_entry.device = ov::runtime::hsm::npu_device_id;
     manifest_entry.offset = 0;
     manifest_entry.size = runtimeRequirements.size();
 
