@@ -38,7 +38,9 @@ OutputVector translate_hardshrink(const NodeContext& context) {
 
     auto abs_x = context.mark_node(std::make_shared<v0::Abs>(x));
     auto gt = context.mark_node(std::make_shared<v1::Greater>(abs_x, lambd));
-    auto is_nan = context.mark_node(std::make_shared<v10::IsNaN>(x));
+    auto is_nan_x = context.mark_node(std::make_shared<v10::IsNaN>(x));
+    auto is_nan_lambd = context.mark_node(std::make_shared<v10::IsNaN>(lambd));
+    auto is_nan = context.mark_node(std::make_shared<v1::LogicalOr>(is_nan_x, is_nan_lambd));
     auto mask = context.mark_node(std::make_shared<v1::LogicalOr>(gt, is_nan));
     auto res = context.mark_node(std::make_shared<v1::Select>(mask, x, zero));
 
@@ -56,9 +58,9 @@ OutputVector translate_softshrink(const NodeContext& context) {
     } else {
         lambd = context.get_input(1);
         if (auto const_lambd = ov::as_type_ptr<v0::Constant>(lambd.get_node_shared_ptr())) {
-            auto val = const_lambd->cast_vector<float>();
+            auto val = const_lambd->cast_vector<double>();
             if (!val.empty()) {
-                PYTORCH_OP_CONVERSION_CHECK(val[0] >= 0.0f, "lambda for aten::softshrink must be non-negative");
+                PYTORCH_OP_CONVERSION_CHECK(val[0] >= 0.0, "lambda for aten::softshrink must be non-negative");
             }
         }
     }

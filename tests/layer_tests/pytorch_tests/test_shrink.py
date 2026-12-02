@@ -1,6 +1,7 @@
 # Copyright (C) 2018-2026 Intel Corporation
 # SPDX-License-Identifier: Apache-2.0
 
+import numpy as np
 import pytest
 import torch
 import torch.nn.functional as F
@@ -41,6 +42,55 @@ class aten_softshrink(torch.nn.Module):
         return F.softshrink(x_copy)
 
 
+class aten_shrink_out(torch.nn.Module):
+    def __init__(self, eager_op, aten_out_op, lambd):
+        super().__init__()
+        self.lambd = lambd
+        self.out_op = PytorchLayerTest.out_variant(eager_op, aten_out_op)
+
+    def forward(self, x, out):
+        return self.out_op(x, self.lambd, out=out), out
+
+
+def _make_adversarial_input(rng, case):
+    if case == "scalar":
+        return np.array(0.75, dtype=np.float32)
+    if case == "1d":
+        return np.linspace(-2.0, 2.0, 21, dtype=np.float32)
+    if case == "5d":
+        return rng.randn(2, 3, 4, 5, 6)
+    if case == "empty":
+        return np.empty((0, 4), dtype=np.float32)
+    raise ValueError(f"Unknown case: {case}")
+
+
+def _make_special_floats_input():
+    return np.array(
+        [
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            0.0,
+            -0.0,
+            0.5,
+            -0.5,
+            0.5001,
+            -0.5001,
+            0.75,
+            -0.75,
+        ],
+        dtype=np.float32,
+    )
+
+
+def _make_boundary_input():
+    # Explicit values crossing boundaries: -2.0, -0.5, -0.2, 0.0, 0.2, 0.5, 2.0
+    return np.array(
+        [[-2.0, -0.5, -0.2], [0.0, 0.2, 0.5], [1.0, 2.0, -1.0]],
+        dtype=np.float32,
+    )
+
+
 class TestHardshrink(PytorchLayerTest):
     def _prepare_input(self):
         return (self.random.randn(2, 4, 16, 16),)
@@ -64,15 +114,31 @@ class TestHardshrink(PytorchLayerTest):
         )
 
 
+class TestHardshrinkOut(PytorchLayerTest):
+    def _prepare_input(self, dtype=np.float32):
+        x = self.random.randn(2, 4, 8, 8, dtype=dtype)
+        out = np.full_like(x, 42.0)
+        return (x, out)
+
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    @pytest.mark.precommit_torch_export
+    @pytest.mark.parametrize("lambd", [0.5, 0.0])
+    @pytest.mark.parametrize("dtype", [np.float32, np.float64])
+    def test_hardshrink_out(self, lambd, dtype, ie_device, precision, ir_version):
+        self._test(
+            aten_shrink_out(torch.hardshrink, torch.ops.aten.hardshrink.out, lambd),
+            "aten::hardshrink",
+            ie_device,
+            precision,
+            ir_version,
+            kwargs_to_prepare_input={"dtype": dtype},
+        )
+
+
 class TestHardshrinkBoundary(PytorchLayerTest):
     def _prepare_input(self):
-        # Explicit values crossing boundaries: -2.0, -0.5, -0.2, 0.0, 0.2, 0.5, 2.0
-        return (
-            torch.tensor(
-                [[-2.0, -0.5, -0.2], [0.0, 0.2, 0.5], [1.0, 2.0, -1.0]],
-                dtype=torch.float32,
-            ),
-        )
+        return (_make_boundary_input(),)
 
     @pytest.mark.nightly
     @pytest.mark.precommit
@@ -89,56 +155,35 @@ class TestHardshrinkBoundary(PytorchLayerTest):
 
 
 class TestHardshrinkAdversarial(PytorchLayerTest):
-    def _prepare_input(self):
-        return (self.input_tensor,)
+    def _prepare_input(self, case):
+        return (_make_adversarial_input(self.random, case),)
 
     @pytest.mark.nightly
     @pytest.mark.precommit
-    @pytest.mark.parametrize(
-        "input_tensor",
-        [
-            torch.tensor(0.75, dtype=torch.float32),  # Rank-0 scalar
-            torch.linspace(-2.0, 2.0, 21, dtype=torch.float32),  # 1D
-            torch.randn(2, 3, 4, 5, 6, dtype=torch.float32),  # 5D High-rank
-            torch.empty((0, 4), dtype=torch.float32),  # Empty tensor
-        ],
-    )
+    @pytest.mark.precommit_torch_export
+    @pytest.mark.parametrize("case", ["scalar", "1d", "5d", "empty"])
     @pytest.mark.parametrize("lambd", [0.5, 1.25])
     def test_hardshrink_adversarial(
-        self, input_tensor, lambd, ie_device, precision, ir_version
+        self, case, lambd, ie_device, precision, ir_version
     ):
-        self.input_tensor = input_tensor
         self._test(
             aten_hardshrink(lambd, torch.float32),
             "aten::hardshrink",
             ie_device,
             precision,
             ir_version,
+            kwargs_to_prepare_input={"case": case},
         )
 
 
 class TestHardshrinkSpecialFloats(PytorchLayerTest):
     def _prepare_input(self):
-        return (
-            torch.tensor(
-                [
-                    float("nan"),
-                    float("inf"),
-                    float("-inf"),
-                    0.0,
-                    -0.0,
-                    0.5,
-                    -0.5,
-                    0.5001,
-                    -0.5001,
-                ],
-                dtype=torch.float32,
-            ),
-        )
+        return (_make_special_floats_input(),)
 
     @pytest.mark.nightly
     @pytest.mark.precommit
-    @pytest.mark.parametrize("lambd", [0.5, 0.0])
+    @pytest.mark.precommit_torch_export
+    @pytest.mark.parametrize("lambd", [0.5, 0.0, float("nan")])
     def test_hardshrink_special_floats(self, lambd, ie_device, precision, ir_version):
         self._test(
             aten_hardshrink(lambd, torch.float32),
@@ -172,15 +217,31 @@ class TestSoftshrink(PytorchLayerTest):
         )
 
 
+class TestSoftshrinkOut(PytorchLayerTest):
+    def _prepare_input(self, dtype=np.float32):
+        x = self.random.randn(2, 4, 8, 8, dtype=dtype)
+        out = np.full_like(x, 42.0)
+        return (x, out)
+
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    @pytest.mark.precommit_torch_export
+    @pytest.mark.parametrize("lambd", [0.5, 0.0])
+    @pytest.mark.parametrize("dtype", [np.float32, np.float64])
+    def test_softshrink_out(self, lambd, dtype, ie_device, precision, ir_version):
+        self._test(
+            aten_shrink_out(torch._C._nn.softshrink, torch.ops.aten.softshrink.out, lambd),
+            "aten::softshrink",
+            ie_device,
+            precision,
+            ir_version,
+            kwargs_to_prepare_input={"dtype": dtype},
+        )
+
+
 class TestSoftshrinkBoundary(PytorchLayerTest):
     def _prepare_input(self):
-        # Explicit values crossing boundaries: -2.0, -0.5, -0.2, 0.0, 0.2, 0.5, 2.0
-        return (
-            torch.tensor(
-                [[-2.0, -0.5, -0.2], [0.0, 0.2, 0.5], [1.0, 2.0, -1.0]],
-                dtype=torch.float32,
-            ),
-        )
+        return (_make_boundary_input(),)
 
     @pytest.mark.nightly
     @pytest.mark.precommit
@@ -197,55 +258,34 @@ class TestSoftshrinkBoundary(PytorchLayerTest):
 
 
 class TestSoftshrinkAdversarial(PytorchLayerTest):
-    def _prepare_input(self):
-        return (self.input_tensor,)
+    def _prepare_input(self, case):
+        return (_make_adversarial_input(self.random, case),)
 
     @pytest.mark.nightly
     @pytest.mark.precommit
-    @pytest.mark.parametrize(
-        "input_tensor",
-        [
-            torch.tensor(0.75, dtype=torch.float32),  # Rank-0 scalar
-            torch.linspace(-2.0, 2.0, 21, dtype=torch.float32),  # 1D
-            torch.randn(2, 3, 4, 5, 6, dtype=torch.float32),  # 5D High-rank
-            torch.empty((0, 4), dtype=torch.float32),  # Empty tensor
-        ],
-    )
+    @pytest.mark.precommit_torch_export
+    @pytest.mark.parametrize("case", ["scalar", "1d", "5d", "empty"])
     @pytest.mark.parametrize("lambd", [0.5, 1.25])
     def test_softshrink_adversarial(
-        self, input_tensor, lambd, ie_device, precision, ir_version
+        self, case, lambd, ie_device, precision, ir_version
     ):
-        self.input_tensor = input_tensor
         self._test(
             aten_softshrink(lambd, torch.float32),
             "aten::softshrink",
             ie_device,
             precision,
             ir_version,
+            kwargs_to_prepare_input={"case": case},
         )
 
 
 class TestSoftshrinkSpecialFloats(PytorchLayerTest):
     def _prepare_input(self):
-        return (
-            torch.tensor(
-                [
-                    float("nan"),
-                    float("inf"),
-                    float("-inf"),
-                    0.0,
-                    -0.0,
-                    0.5,
-                    -0.5,
-                    0.5001,
-                    -0.5001,
-                ],
-                dtype=torch.float32,
-            ),
-        )
+        return (_make_special_floats_input(),)
 
     @pytest.mark.nightly
     @pytest.mark.precommit
+    @pytest.mark.precommit_torch_export
     @pytest.mark.parametrize("lambd", [0.5, 0.0])
     def test_softshrink_special_floats(self, lambd, ie_device, precision, ir_version):
         self._test(
