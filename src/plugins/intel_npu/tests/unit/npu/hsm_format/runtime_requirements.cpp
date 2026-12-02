@@ -404,9 +404,8 @@ TEST_F(RuntimeRequirementsSectionTest, WrongTagToDecoder) {
     ov::runtime::hsm::ManifestEntry manifest_entry = create_manifest_entry_of_type(SectionTypeCode::BATCH_SIZE);
     manifest_entry.size = payload.size();
 
-    OV_EXPECT_THROW(RuntimeRequirementsSection::decode(ov::runtime::hsm::Section(
-                        manifest_entry,
-                        ov::util::MemoryView(reinterpret_cast<const std::byte*>(payload.data()), payload.size()))),
+    OV_EXPECT_THROW(RuntimeRequirementsSection::decode(
+                        ov::runtime::hsm::Section(manifest_entry, ov::util::as_memory_view(payload))),
                     ov::Exception,
                     _);
 }
@@ -495,10 +494,7 @@ protected:
         manifest_entry.size = serialized_requirements.size();
 
         if (is_tensor_source) {
-            section = ov::runtime::hsm::Section(
-                manifest_entry,
-                ov::util::MemoryView(reinterpret_cast<std::byte*>(serialized_requirements.data()),
-                                     serialized_requirements.size()));
+            section = ov::runtime::hsm::Section(manifest_entry, ov::util::as_memory_view(serialized_requirements));
         } else {
             stream = std::istringstream(serialized_requirements);
             section = ov::runtime::hsm::Section(manifest_entry, stream, 0);

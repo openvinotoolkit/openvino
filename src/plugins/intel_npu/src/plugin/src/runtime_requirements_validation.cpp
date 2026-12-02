@@ -31,10 +31,7 @@ ov::CompatibilityCheck validateCompatibilityDescriptorFormatV2(
     manifest_entry.offset = 0;
     manifest_entry.size = runtimeRequirements.size();
 
-    const ov::runtime::hsm::Section section(
-        manifest_entry,
-        ov::util::MemoryView(reinterpret_cast<const std::byte*>(runtimeRequirements.data()),
-                             runtimeRequirements.size()));
+    const ov::runtime::hsm::Section section(manifest_entry, ov::util::as_memory_view(runtimeRequirements));
 
     std::shared_ptr<RuntimeRequirementsSection> runtimeRequirementsSection;
     try {

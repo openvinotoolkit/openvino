@@ -24,7 +24,7 @@ std::vector<std::shared_ptr<CREToken>> EncryptedSchedulesFlagSection::get_cre_to
 
 ov::util::MemoryView EncryptedSchedulesFlagSection::encode() const {
     m_logger.debug("Encoding the encryption flag %d", m_flag);
-    return ov::util::MemoryView(reinterpret_cast<const std::byte*>(&m_flag), sizeof(m_flag));
+    return ov::util::as_memory_view(m_flag);
 }
 
 bool EncryptedSchedulesFlagSection::get_flag() const {

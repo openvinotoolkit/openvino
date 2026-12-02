@@ -45,9 +45,7 @@ TEST_P(ValidLayouts, WriteRead) {
     ov::runtime::hsm::ManifestEntry manifest_entry = create_manifest_entry_of_type(SectionTypeCode::IO_LAYOUTS);
     manifest_entry.size = buffer.size();
 
-    auto read_section = section->decode(ov::runtime::hsm::Section(
-        manifest_entry,
-        ov::util::MemoryView(reinterpret_cast<const std::byte*>(buffer.data()), buffer.size())));
+    auto read_section = section->decode(ov::runtime::hsm::Section(manifest_entry, ov::util::as_memory_view(buffer)));
     ASSERT_TRUE(read_section);
     auto layouts_result = std::dynamic_pointer_cast<IOLayoutsSection>(read_section.value());
     ASSERT_TRUE(layouts_result);
@@ -95,9 +93,8 @@ TEST_F(IOLayoutsSectionRead, TooSmallSectionLength) {
     ov::runtime::hsm::ManifestEntry manifest_entry = create_manifest_entry_of_type(SectionTypeCode::IO_LAYOUTS);
     manifest_entry.size = payload.size();
 
-    auto read_section = IOLayoutsSection::decode(ov::runtime::hsm::Section(
-        manifest_entry,
-        ov::util::MemoryView(reinterpret_cast<const std::byte*>(payload.data()), payload.size())));
+    auto read_section =
+        IOLayoutsSection::decode(ov::runtime::hsm::Section(manifest_entry, ov::util::as_memory_view(payload)));
     ASSERT_FALSE(read_section);
 }
 
@@ -106,11 +103,10 @@ TEST_F(IOLayoutsSectionRead, WrongTagToDecoder) {
     ov::runtime::hsm::ManifestEntry manifest_entry = create_manifest_entry_of_type(SectionTypeCode::BATCH_SIZE);
     manifest_entry.size = payload.size();
 
-    OV_EXPECT_THROW(IOLayoutsSection::decode(ov::runtime::hsm::Section(
-                        manifest_entry,
-                        ov::util::MemoryView(reinterpret_cast<const std::byte*>(payload.data()), payload.size()))),
-                    ov::Exception,
-                    testing::_);
+    OV_EXPECT_THROW(
+        IOLayoutsSection::decode(ov::runtime::hsm::Section(manifest_entry, ov::util::as_memory_view(payload))),
+        ov::Exception,
+        testing::_);
 }
 
 /**
@@ -141,9 +137,7 @@ TEST_F(IOLayoutsSectionRead, LessLayoutsThanExpected) {
     ov::runtime::hsm::ManifestEntry manifest_entry = create_manifest_entry_of_type(SectionTypeCode::IO_LAYOUTS);
     manifest_entry.size = buffer.size();
 
-    const ov::runtime::hsm::Section section(
-        manifest_entry,
-        ov::util::MemoryView(reinterpret_cast<const std::byte*>(buffer.data()), buffer.size()));
+    const ov::runtime::hsm::Section section(manifest_entry, ov::util::as_memory_view(buffer));
     auto decode_result = IOLayoutsSection::decode(section);
     ASSERT_FALSE(decode_result);
 
@@ -172,9 +166,7 @@ TEST_F(IOLayoutsSectionRead, MoreLayoutsThanExpected) {
     ov::runtime::hsm::ManifestEntry manifest_entry = create_manifest_entry_of_type(SectionTypeCode::IO_LAYOUTS);
     manifest_entry.size = buffer.size();
 
-    const ov::runtime::hsm::Section section(
-        manifest_entry,
-        ov::util::MemoryView(reinterpret_cast<const std::byte*>(buffer.data()), buffer.size()));
+    const ov::runtime::hsm::Section section(manifest_entry, ov::util::as_memory_view(buffer));
     auto decode_result = IOLayoutsSection::decode(section);
     ASSERT_FALSE(decode_result);
 
@@ -200,9 +192,7 @@ TEST_F(IOLayoutsSectionRead, DidNotReadWholeSection) {
     ov::runtime::hsm::ManifestEntry manifest_entry = create_manifest_entry_of_type(SectionTypeCode::IO_LAYOUTS);
     manifest_entry.size = buffer.size();
 
-    const ov::runtime::hsm::Section section(
-        manifest_entry,
-        ov::util::MemoryView(reinterpret_cast<const std::byte*>(buffer.data()), buffer.size()));
+    const ov::runtime::hsm::Section section(manifest_entry, ov::util::as_memory_view(buffer));
     auto decode_result = IOLayoutsSection::decode(section);
     ASSERT_FALSE(decode_result);
 }
@@ -226,9 +216,8 @@ TEST_F(IOLayoutsSectionRead, InvalidLayoutNoThrow) {
     ov::runtime::hsm::ManifestEntry manifest_entry = create_manifest_entry_of_type(SectionTypeCode::IO_LAYOUTS);
     manifest_entry.size = buffer.size();
 
-    auto read_section = IOLayoutsSection::decode(ov::runtime::hsm::Section(
-        manifest_entry,
-        ov::util::MemoryView(reinterpret_cast<const std::byte*>(buffer.data()), buffer.size())));
+    auto read_section =
+        IOLayoutsSection::decode(ov::runtime::hsm::Section(manifest_entry, ov::util::as_memory_view(buffer)));
     ASSERT_TRUE(read_section);
 
     const auto layouts_result = std::dynamic_pointer_cast<IOLayoutsSection>(read_section.value());
@@ -254,9 +243,8 @@ TEST_F(IOLayoutsSectionRead, AlteredLayoutSizeTooBig) {
     ov::runtime::hsm::ManifestEntry manifest_entry = create_manifest_entry_of_type(SectionTypeCode::IO_LAYOUTS);
     manifest_entry.size = buffer.size();
 
-    auto read_section = IOLayoutsSection::decode(ov::runtime::hsm::Section(
-        manifest_entry,
-        ov::util::MemoryView(reinterpret_cast<const std::byte*>(buffer.data()), buffer.size())));
+    auto read_section =
+        IOLayoutsSection::decode(ov::runtime::hsm::Section(manifest_entry, ov::util::as_memory_view(buffer)));
     ASSERT_FALSE(read_section);
 }
 

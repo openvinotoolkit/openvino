@@ -12,6 +12,7 @@
 #include "openvino/runtime/hsm_deferred_writer.hpp"
 #include "openvino/runtime/hsm_reader.hpp"
 #include "openvino/util/codec_xor.hpp"
+#include "openvino/util/memory.hpp"
 #include "utils.hpp"
 
 using namespace intel_npu;
@@ -145,11 +146,10 @@ TEST_F(ELFMainScheduleSectionTest, WrongTagToDecoder) {
     ov::runtime::hsm::ManifestEntry manifest_entry = create_manifest_entry_of_type(SectionTypeCode::BATCH_SIZE);
     manifest_entry.size = payload.size();
 
-    OV_EXPECT_THROW(ELFMainScheduleSection::decode(ov::runtime::hsm::Section(
-                        manifest_entry,
-                        ov::util::MemoryView(reinterpret_cast<const std::byte*>(payload.data()), payload.size()))),
-                    ov::Exception,
-                    testing::_);
+    OV_EXPECT_THROW(
+        ELFMainScheduleSection::decode(ov::runtime::hsm::Section(manifest_entry, ov::util::as_memory_view(payload))),
+        ov::Exception,
+        testing::_);
 }
 
 TEST_F(ELFMainScheduleSectionTest, InlineTagToDecoder) {
@@ -186,9 +186,7 @@ protected:
         manifest_entry.size = section_content.size();
 
         if (is_tensor_source) {
-            section = ov::runtime::hsm::Section(
-                manifest_entry,
-                ov::util::MemoryView(reinterpret_cast<std::byte*>(section_content.data()), section_content.size()));
+            section = ov::runtime::hsm::Section(manifest_entry, ov::util::as_memory_view(section_content));
         } else {
             stream = std::istringstream(section_content);
             section = ov::runtime::hsm::Section(manifest_entry, stream, 0);

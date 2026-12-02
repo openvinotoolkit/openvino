@@ -27,7 +27,7 @@ int64_t BatchSizeSection::get_batch_size() const {
 ov::util::MemoryView BatchSizeSection::encode() const {
     m_logger.debug("Encoding batch size %ld", m_batch_size);
 
-    return ov::util::MemoryView(reinterpret_cast<const std::byte*>(&m_batch_size), sizeof(m_batch_size));
+    return ov::util::as_memory_view(m_batch_size);
 }
 
 ov::runtime::hsm::SectionDecoder<std::shared_ptr<ISection>> BatchSizeSection::decode =

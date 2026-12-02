@@ -175,7 +175,7 @@ uint64_t DynamicGraph::export_main_blob(const ov::runtime::hsm::SectionSink& sin
     size_t paddingSize = size - blobSize;
     if (paddingSize > 0) {
         const std::vector<uint8_t> padding(paddingSize, 0);
-        sink(ov::util::MemoryView(reinterpret_cast<const std::byte*>(padding.data()), padding.size()));
+        sink(ov::util::as_memory_view(padding));
         _logger.info("Blob size with padding: %zu", size);
     }
     _logger.info("Write blob to stream successfully.");

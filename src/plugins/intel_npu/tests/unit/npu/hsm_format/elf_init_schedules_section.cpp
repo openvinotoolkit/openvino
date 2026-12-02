@@ -12,6 +12,7 @@
 #include "openvino/runtime/hsm_deferred_writer.hpp"
 #include "openvino/runtime/hsm_reader.hpp"
 #include "openvino/util/codec_xor.hpp"
+#include "openvino/util/memory.hpp"
 #include "utils.hpp"
 
 using namespace intel_npu;
@@ -152,9 +153,8 @@ TEST_F(ELFInitSchedulesSectionTest, ReadingATooSmallSection) {
     ov::runtime::hsm::ManifestEntry manifest_entry = create_manifest_entry_of_type(SectionTypeCode::ELF_INIT_SCHEDULES);
     manifest_entry.size = section_content.size();
 
-    auto read_section = ELFInitSchedulesSection::decode(ov::runtime::hsm::Section(
-        manifest_entry,
-        ov::util::MemoryView(reinterpret_cast<const std::byte*>(section_content.data()), section_content.size())));
+    auto read_section = ELFInitSchedulesSection::decode(
+        ov::runtime::hsm::Section(manifest_entry, ov::util::as_memory_view(section_content)));
     ASSERT_FALSE(read_section);
 
     std::istringstream stream(section_content);
@@ -173,9 +173,8 @@ TEST_F(ELFInitSchedulesSectionTest, ReadNumberOfInitsTooBig) {
     ov::runtime::hsm::ManifestEntry manifest_entry = create_manifest_entry_of_type(SectionTypeCode::ELF_INIT_SCHEDULES);
     manifest_entry.size = section_content.size();
 
-    auto read_section = ELFInitSchedulesSection::decode(ov::runtime::hsm::Section(
-        manifest_entry,
-        ov::util::MemoryView(reinterpret_cast<const std::byte*>(section_content.data()), section_content.size())));
+    auto read_section = ELFInitSchedulesSection::decode(
+        ov::runtime::hsm::Section(manifest_entry, ov::util::as_memory_view(section_content)));
     ASSERT_FALSE(read_section);
 
     std::istringstream stream(section_content);
@@ -194,9 +193,8 @@ TEST_F(ELFInitSchedulesSectionTest, ReadNumberOfInitsTooSmall) {
     ov::runtime::hsm::ManifestEntry manifest_entry = create_manifest_entry_of_type(SectionTypeCode::ELF_INIT_SCHEDULES);
     manifest_entry.size = section_content.size();
 
-    auto read_section = ELFInitSchedulesSection::decode(ov::runtime::hsm::Section(
-        manifest_entry,
-        ov::util::MemoryView(reinterpret_cast<const std::byte*>(section_content.data()), section_content.size())));
+    auto read_section = ELFInitSchedulesSection::decode(
+        ov::runtime::hsm::Section(manifest_entry, ov::util::as_memory_view(section_content)));
     ASSERT_FALSE(read_section);
 
     std::istringstream stream(section_content);
@@ -215,9 +213,8 @@ TEST_F(ELFInitSchedulesSectionTest, ReadInitSizeTooBig) {
     ov::runtime::hsm::ManifestEntry manifest_entry = create_manifest_entry_of_type(SectionTypeCode::ELF_INIT_SCHEDULES);
     manifest_entry.size = section_content.size();
 
-    auto read_section = ELFInitSchedulesSection::decode(ov::runtime::hsm::Section(
-        manifest_entry,
-        ov::util::MemoryView(reinterpret_cast<const std::byte*>(section_content.data()), section_content.size())));
+    auto read_section = ELFInitSchedulesSection::decode(
+        ov::runtime::hsm::Section(manifest_entry, ov::util::as_memory_view(section_content)));
     ASSERT_FALSE(read_section);
 
     std::istringstream stream(section_content);
@@ -238,9 +235,8 @@ TEST_F(ELFInitSchedulesSectionTest, ReadIntegerOverflow) {
     ov::runtime::hsm::ManifestEntry manifest_entry = create_manifest_entry_of_type(SectionTypeCode::ELF_INIT_SCHEDULES);
     manifest_entry.size = section_content.size();
 
-    auto read_section = ELFInitSchedulesSection::decode(ov::runtime::hsm::Section(
-        manifest_entry,
-        ov::util::MemoryView(reinterpret_cast<const std::byte*>(section_content.data()), section_content.size())));
+    auto read_section = ELFInitSchedulesSection::decode(
+        ov::runtime::hsm::Section(manifest_entry, ov::util::as_memory_view(section_content)));
     ASSERT_FALSE(read_section);
 
     std::istringstream stream(section_content);
@@ -263,9 +259,8 @@ TEST_F(ELFInitSchedulesSectionTest, ReadEmptySchedule) {
     ov::runtime::hsm::ManifestEntry manifest_entry = create_manifest_entry_of_type(SectionTypeCode::ELF_INIT_SCHEDULES);
     manifest_entry.size = section_content.size();
 
-    auto read_section = ELFInitSchedulesSection::decode(ov::runtime::hsm::Section(
-        manifest_entry,
-        ov::util::MemoryView(reinterpret_cast<const std::byte*>(section_content.data()), section_content.size())));
+    auto read_section = ELFInitSchedulesSection::decode(
+        ov::runtime::hsm::Section(manifest_entry, ov::util::as_memory_view(section_content)));
     ASSERT_TRUE(read_section);
     casted_section = std::dynamic_pointer_cast<ELFInitSchedulesSection>(read_section.value());
     ASSERT_TRUE(casted_section);
@@ -289,11 +284,10 @@ TEST_F(ELFInitSchedulesSectionTest, WrongTagToDecoder) {
     ov::runtime::hsm::ManifestEntry manifest_entry = create_manifest_entry_of_type(SectionTypeCode::BATCH_SIZE);
     manifest_entry.size = payload.size();
 
-    OV_EXPECT_THROW(ELFInitSchedulesSection::decode(ov::runtime::hsm::Section(
-                        manifest_entry,
-                        ov::util::MemoryView(reinterpret_cast<const std::byte*>(payload.data()), payload.size()))),
-                    ov::Exception,
-                    testing::_);
+    OV_EXPECT_THROW(
+        ELFInitSchedulesSection::decode(ov::runtime::hsm::Section(manifest_entry, ov::util::as_memory_view(payload))),
+        ov::Exception,
+        testing::_);
 }
 
 TEST_F(ELFInitSchedulesSectionTest, InlineTagToDecoder) {
@@ -348,9 +342,7 @@ protected:
         manifest_entry.size = section_content.size();
 
         if (is_tensor_source) {
-            section = ov::runtime::hsm::Section(
-                manifest_entry,
-                ov::util::MemoryView(reinterpret_cast<std::byte*>(section_content.data()), section_content.size()));
+            section = ov::runtime::hsm::Section(manifest_entry, ov::util::as_memory_view(section_content));
         } else {
             stream = std::istringstream(section_content);
             section = ov::runtime::hsm::Section(manifest_entry, stream, 0);

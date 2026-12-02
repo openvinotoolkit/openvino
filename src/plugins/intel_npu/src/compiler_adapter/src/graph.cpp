@@ -140,7 +140,7 @@ std::tuple<uint64_t, uint64_t, std::optional<uint32_t>> Graph::write_blob(
     size_t paddingSize = sizeWithPadding - blobSize;
     if (paddingSize > 0) {
         const std::vector<uint8_t> padding(paddingSize, 0);
-        sink(ov::util::MemoryView(reinterpret_cast<const std::byte*>(padding.data()), padding.size()));
+        sink(ov::util::as_memory_view(padding));
     }
 
     return {blobSize, sizeWithPadding, blobHash};

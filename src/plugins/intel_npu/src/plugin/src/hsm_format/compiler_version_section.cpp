@@ -16,7 +16,7 @@ CompilerVersionSection::CompilerVersionSection(const int32_t version)
 ov::util::MemoryView CompilerVersionSection::encode() const {
     m_logger.debug("Encoding compiler version %lu", m_compiler_version);
 
-    return ov::util::MemoryView(reinterpret_cast<const std::byte*>(&m_compiler_version), sizeof(m_compiler_version));
+    return ov::util::as_memory_view(m_compiler_version);
 }
 
 int32_t CompilerVersionSection::get_compiler_version() const {
