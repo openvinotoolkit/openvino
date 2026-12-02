@@ -1,9 +1,10 @@
 # C++ Review
 
-Applies to every changed `*.cpp`, `*.hpp`, `*.h`, and `*.inl` file, together with the owning component reference. C++20
-is the minimum language standard: do not ask for alternatives that support older standards, and do not flag C++20
-features. Formatting, naming, and clang-format are enforced by tooling, see `ov-ensure-coding-style`; do not report
-them here.
+Applies to every changed `*.cpp`, `*.hpp`, `*.h`, and `*.inl` file that is C++, together with the owning component
+reference. Headers that must also compile as C (such as the C API) keep C-compatible declarations: do not request
+C++-only constructs there. C++20 is the project baseline: do not ask for alternatives that support older standards, and
+do not flag C++20 features, unless the target's CMake explicitly pins an older standard. Formatting, naming, and
+clang-format are enforced by tooling, see `ov-ensure-coding-style`; do not report them here.
 
 The rules describe patterns, not specific classes or functions. When a rule refers to "the project's" macro, helper, or
 type, find it by reading the surrounding code and the component guide; do not assume a name.
@@ -48,10 +49,12 @@ Search the diff for these tokens and inspect each hit: `auto `, `for (`, `std::s
   reference, pointer, iterator, or non-owning view of any type) when the referred object is a local, a temporary, or an
   element of a container that may be resized or destroyed. Check views created from a temporary owner and iterators
   kept across a container modification.
-- Every allocation, handle, file, lock, and mapping is released on all paths; use RAII. Raw `new`, `delete`, `malloc`,
+- Every allocation, handle, file, lock, and mapping is released on all paths, unless it is deliberately kept for the
+  process lifetime; use RAII. Raw `new`, `delete`, `malloc`,
   and `free` need a strong reason; prefer containers, smart pointers, or the project's owning buffer types.
-- Use `std::weak_ptr` when holding an object owned elsewhere (in a graph, a cache, or a registry) would extend its
-  lifetime or create a reference cycle.
+- A holder that only observes an object it does not own (a back-pointer, a cache, a registry) uses a non-owning or
+  weak reference when a strong one would keep the object alive unintentionally or form a reference cycle. Strong
+  references stay where the holder is meant to own the object.
 - A view or borrowed handle states the object whose lifetime it depends on. Per-call data is passed explicitly, not
   through thread-local or global state, unless the state is intentionally per-thread.
 - Do not use a moved-from object in a way that assumes its value or has a precondition the move may have broken;
@@ -165,7 +168,7 @@ Search the diff for these tokens and inspect each hit: `auto `, `for (`, `std::s
   `const char*` arrays.
 - `nullptr`, not `0` or `NULL`; `enum class` for new enums; `using`, not `typedef`; `static_cast` and friends, not C
   casts. Single-argument constructors are `explicit` unless implicit conversion is intended; overrides use `override`
-  without repeating `virtual`; classes not meant for inheritance are `final`.
+  without repeating `virtual`; classes not meant for inheritance may be `final`.
 - Prefer `if constexpr` for body-level dispatch when it is equivalent to `enable_if` or tag dispatch; keep constraints
   (`requires` or `enable_if`) that decide overload participation, detection, or specialization selection. Use the
   project's variant-visitor helper for `std::visit` if it exists, and structured bindings and `if`/`switch`
@@ -179,7 +182,7 @@ Search the diff for these tokens and inspect each hit: `auto `, `for (`, `std::s
   `std::optional` instead of sentinel values and out parameters, `std::array` for fixed sizes. No `std::endl` in loops.
 - No inheritance from STL containers and no `using namespace` in headers. Add declarations to `std` only where the
   standard permits it, such as specializations of standard templates for program-defined types.
-- A `switch` over an enum handles every enumerator or has a failing `default`; intended fall-through is marked
+- A `switch` over an enum handles every enumerator or has a deliberate `default`; intended fall-through is marked
   `[[fallthrough]]`.
 - No shadowing of members, parameters, or outer locals. Remove unused variables, includes, and private functions; leave
   unused parameters unnamed.
@@ -215,7 +218,8 @@ Search the diff for these tokens and inspect each hit: `auto `, `for (`, `std::s
 - New code uses nested one-line namespaces (`namespace a::b {`) that follow the component's existing names; tests live
   in the component's test namespace; names are singular like existing ones; no legacy namespaces from older APIs.
 - Project headers are included with quotes; each file includes what it uses and nothing else.
-- Helpers local to one `.cpp` are in an anonymous namespace; a generic utility lives in a generic namespace, not in the
+- Helpers local to one `.cpp` have internal linkage (anonymous namespace or `static`); a generic utility lives in a
+  generic namespace, not in the
   feature that first needed it.
 
 ### Test style
@@ -228,4 +232,4 @@ Search the diff for these tokens and inspect each hit: `auto `, `for (`, `std::s
 ### Comments
 
 - Comments state the non-obvious why in one short line. Remove comments that restate code, long explanatory blocks, and
-  doxygen on internal code. Public headers keep concise doxygen.
+  long doxygen blocks on internal code. Public headers keep concise doxygen.
