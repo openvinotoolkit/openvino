@@ -30,16 +30,7 @@ namespace ov::intel_cpu::node {
 
 class RandomUniform : public Node {
 public:
-    union OutputType {
-        double f64;
-        float f32;
-        float16 f16;
-        bfloat16 bf16;
-        int64_t i64;
-        int32_t i32;
-        uint32_t u32;
-        uint16_t u16;
-    };
+    using OutputType = PhiloxScalar;
 
     RandomUniform(const std::shared_ptr<ov::Node>& op, const GraphContext::CPtr& context);
 

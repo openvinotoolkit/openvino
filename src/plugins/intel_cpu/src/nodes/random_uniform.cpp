@@ -387,12 +387,12 @@ void RandomUniform::prepareGeneratorKernel() {
         const auto& creators_map = BlockedDescCreator::getCommonCreators();
         const auto& creator = creators_map.at(LayoutType::ncsp);
         const auto edge_desc = creator->createSharedDesc(m_output_prc, Shape({size_t{1}}));
-        // min and range are updated in place by the node before every execution
-        m_philox_memory[ARG_PHILOX_MIN] = std::make_shared<Memory>(getEngine(), edge_desc, &m_min_val);
+        // min is the node's input. The range has no input: the node computes it before every execution.
+        m_philox_memory[ARG_PHILOX_MIN] = getSrcMemoryAtPort(MIN_VAL);
         m_philox_memory[ARG_PHILOX_RANGE] = std::make_shared<Memory>(getEngine(), edge_desc, &m_range_val);
         m_philox_memory[ARG_PHILOX_OUT] = getDstMemoryAtPort(0);
 
-        MemoryDescArgs descs{{ARG_PHILOX_MIN, edge_desc},
+        MemoryDescArgs descs{{ARG_PHILOX_MIN, m_philox_memory[ARG_PHILOX_MIN]->getDescPtr()},
                              {ARG_PHILOX_RANGE, edge_desc},
                              {ARG_PHILOX_OUT, creator->createSharedDesc(m_output_prc, getOutputShapeAtPort(0))}};
         auto execution_context = std::make_shared<ExecutorContext>(context, getImplPriority(), privateWeightCache);

@@ -107,30 +107,32 @@ bool Multinomial::needPrepareParams() const {
 
 namespace {
 
-MemoryPtr createScalarMemory(const dnnl::engine& engine, const MemoryDescPtr& desc, float value) {
-    auto memory = std::make_shared<Memory>(engine, desc);
-    switch (desc->getPrecision()) {
-    case ov::element::f32:
-        *memory->getDataAs<float>() = value;
-        break;
-    case ov::element::f16:
-        *memory->getDataAs<float16>() = float16(value);
-        break;
-    default:
-        *memory->getDataAs<ov::bfloat16>() = ov::bfloat16(value);
-    }
-    return memory;
-}
+// The samples live in their own child pad: the JIT executor keeps its per-thread scratch in the parent pad, and memory
+// of one pad overlaps.
+constexpr size_t SAMPLES_SCRATCH_PAD = 0;
 
 }  // namespace
 
 void Multinomial::createPrimitive() {
     const auto& creator = BlockedDescCreator::getCommonCreators().at(LayoutType::ncsp);
     const auto scalar_desc = creator->createSharedDesc(m_probs_precision, Shape({size_t{1}}));
-    m_samples_memory = std::make_shared<Memory>(getEngine(), scalar_desc);
-    // Uniform samples in [0, 1)
-    m_philox_memory[ARG_PHILOX_MIN] = createScalarMemory(getEngine(), scalar_desc, 0.F);
-    m_philox_memory[ARG_PHILOX_RANGE] = createScalarMemory(getEngine(), scalar_desc, 1.F);
+    m_samples_memory = context->getScratchPad()->child(SAMPLES_SCRATCH_PAD)->createScratchPadMem(scalar_desc);
+    // The node has no min and range inputs to reuse: wrap constant members like RandomUniform does. Samples in [0, 1).
+    switch (m_probs_precision) {
+    case ov::element::f32:
+        m_min_val.f32 = 0.F;
+        m_range_val.f32 = 1.F;
+        break;
+    case ov::element::f16:
+        m_min_val.f16 = ov::float16(0.F);
+        m_range_val.f16 = ov::float16(1.F);
+        break;
+    default:
+        m_min_val.bf16 = ov::bfloat16(0.F);
+        m_range_val.bf16 = ov::bfloat16(1.F);
+    }
+    m_philox_memory[ARG_PHILOX_MIN] = std::make_shared<Memory>(getEngine(), scalar_desc, &m_min_val);
+    m_philox_memory[ARG_PHILOX_RANGE] = std::make_shared<Memory>(getEngine(), scalar_desc, &m_range_val);
     m_philox_memory[ARG_PHILOX_OUT] = m_samples_memory;
 
     MemoryDescArgs descs{{ARG_PHILOX_MIN, scalar_desc},
@@ -180,8 +182,9 @@ void Multinomial::prepareParams() {
 
     const auto& creator = BlockedDescCreator::getCommonCreators().at(LayoutType::ncsp);
     m_samples_memory =
-        std::make_shared<Memory>(getEngine(),
-                                 creator->createSharedDesc(m_probs_precision, Shape({m_output_elements_count})));
+        context->getScratchPad()
+            ->child(SAMPLES_SCRATCH_PAD)
+            ->createScratchPadMem(creator->createSharedDesc(m_probs_precision, Shape({m_output_elements_count})));
     m_philox_memory[ARG_PHILOX_OUT] = m_samples_memory;
     m_philox_executor->update(m_philox_memory);
 }

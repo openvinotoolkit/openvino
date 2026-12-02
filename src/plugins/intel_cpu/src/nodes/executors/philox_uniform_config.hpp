@@ -8,6 +8,8 @@
 
 #include "executor_config.hpp"
 #include "nodes/executors/memory_arguments.hpp"
+#include "openvino/core/type/bfloat16.hpp"
+#include "openvino/core/type/float16.hpp"
 
 namespace ov::intel_cpu {
 
@@ -21,6 +23,19 @@ struct PhiloxUniformAttrs {
 };
 
 using PhiloxUniformConfig = executor::Config<PhiloxUniformAttrs>;
+
+// Storage of one min or range value in any output precision. A node keeps it as a member and wraps it into a
+// non-owning 1-element Memory.
+union PhiloxScalar {
+    double f64;
+    float f32;
+    ov::float16 f16;
+    ov::bfloat16 bf16;
+    int64_t i64;
+    int32_t i32;
+    uint32_t u32;
+    uint16_t u16;
+};
 
 // min and range are 1-element arguments of the output precision (f32, f16, bf16, i32 or i64).
 // Values are generated in [min, min + range).

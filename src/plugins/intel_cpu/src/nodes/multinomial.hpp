@@ -82,6 +82,9 @@ private:
     MemoryArgs m_philox_memory;
     // uniform samples in [0, 1) of the probs precision
     MemoryPtr m_samples_memory;
+    // Uniform samples in [0, 1)
+    PhiloxScalar m_min_val = {};
+    PhiloxScalar m_range_val = {};
 
     template <typename P>
     void execute_probs_type();
