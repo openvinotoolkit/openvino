@@ -234,7 +234,7 @@ def test_conv2d_same_dynamic_kernel_after_pad(capture, groups, kernel_parity, di
             (x, weight),
             dynamic_shapes=({}, {2: kernel_h, 3: kernel_w}),
         )
-        converted = ov.convert_model(exported)
+        converted = ov.convert_model(exported, dynamo=True)
     if capture == "trace":
         kernel_shapes = ((2, 2), (2, 4), (4, 4)) if kernel_parity == "even" else ((3, 3), (3, 5), (5, 5))
 

@@ -809,7 +809,7 @@ def f(x, y):
 def test_pytorch_decoder_can_convert_scripted_function():
     from openvino import convert_model, Type
     scripted = torch.jit.script(f)
-    model = convert_model(scripted, input=[Type.f32, Type.f32])
+    model = convert_model(scripted, input=[Type.f32, Type.f32], dynamo=False)
     assert model is not None
 
 

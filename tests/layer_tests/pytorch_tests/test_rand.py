@@ -192,7 +192,7 @@ class TestStatistics():
 
         example = torch.tensor(1.0)
         program = torch.export.export(Model(), (example,))
-        converted = ov.convert_model(program)
+        converted = ov.convert_model(program, dynamo=True)
         assert converted.output(0).get_partial_shape() == ov.PartialShape([])
         config = {"INFERENCE_PRECISION_HINT": "f32"} if precision == "FP32" else {}
         compiled = ov.Core().compile_model(converted, ie_device, config)
@@ -218,7 +218,7 @@ class TestStatistics():
         example = torch.zeros(3, 256, dtype=dtype)
         dynamic = ({0: torch.export.Dim("batch")},) if operation == "rand" else None
         program = torch.export.export(Model(), (example,), dynamic_shapes=dynamic)
-        converted = ov.convert_model(program)
+        converted = ov.convert_model(program, dynamo=True)
         config = {"INFERENCE_PRECISION_HINT": "f32"} if precision == "FP32" else {}
         compiled = ov.Core().compile_model(converted, ie_device, config)
         sample = torch.zeros(5 if dynamic else 3, 256, dtype=dtype)
@@ -246,7 +246,7 @@ class TestStatistics():
 
         example = torch.zeros(3, 256)
         program = torch.export.export(Model(), (example,))
-        converted = ov.convert_model(program)
+        converted = ov.convert_model(program, dynamo=True)
         config = {"INFERENCE_PRECISION_HINT": "f32"} if precision == "FP32" else {}
         outputs = ov.Core().compile_model(converted, ie_device, config)([example.numpy()])
         first, second = outputs[0], outputs[1]
@@ -274,7 +274,7 @@ class TestStatistics():
             program = torch.export.export(Model(), (torch.ones(3, 5, dtype=torch.float32),))
         finally:
             torch.set_default_dtype(previous_dtype)
-        converted = ov.convert_model(program)
+        converted = ov.convert_model(program, dynamo=True)
         assert converted.output(0).get_element_type() == ov.Type.f64
         config = {"INFERENCE_PRECISION_HINT": "f32"} if precision == "FP32" else {}
         result = ov.Core().compile_model(converted, ie_device, config)()[0]
@@ -300,7 +300,7 @@ class TestStatistics():
         example = torch.ones(5, 4096, dtype=torch.float64)
         program = torch.export.export(model, (example,), dynamic_shapes=({0: torch.export.Dim("batch")},))
         assert any(str(node.target) == f"aten.{operation}.default" for node in program.graph.nodes)
-        converted = ov.convert_model(program)
+        converted = ov.convert_model(program, dynamo=True)
         reference_dtype = model(example).dtype
         if reference_dtype == torch.bfloat16:
             assert converted.output(0).get_element_type() == ov.Type.bf16
@@ -345,7 +345,7 @@ class TestStatistics():
             input_model = torch.export.export(model, (std,))
         else:
             input_model = torch.jit.trace(model, (std,), check_trace=False)
-        ov_model = ov.convert_model(input_model)
+        ov_model = ov.convert_model(input_model, dynamo=PytorchLayerTest.use_torch_export())
         config = {"INFERENCE_PRECISION_HINT": "f32"} if precision == "FP32" else {}
         compiled_model = ov.Core().compile_model(ov_model, ie_device, config)
         result = compiled_model([std.numpy()])[0]
@@ -366,6 +366,7 @@ class TestStatistics():
 
     @pytest.mark.nightly
     @pytest.mark.precommit
+    @pytest.mark.parametrize("dynamo", [False, True])
     @pytest.mark.parametrize("fw_model,inputs", [
         (aten_normal(), (0, 1, (1000000,))),
         (aten_normal(), (0, 1, (10000, 100))),
@@ -378,7 +379,7 @@ class TestStatistics():
         (aten_randn(), (0, 1, (10000, 100))),
         (aten_randn(), (0, 1, (100000, 100))),
     ])
-    def test_normal_statistics(self, fw_model, inputs, ie_device, precision):
+    def test_normal_statistics(self, fw_model, inputs, ie_device, precision, dynamo):
         import numpy.testing as npt
         import numpy as np
         import openvino as ov
@@ -393,7 +394,8 @@ class TestStatistics():
             example_input = (mean, std)
             input_size = [size, size]
 
-        ov_model = ov.convert_model(input_model=fw_model, example_input=example_input, input=input_size)
+        ov_model = ov.convert_model(input_model=fw_model, example_input=example_input, input=input_size,
+                                    dynamo=dynamo)
         if ie_device == 'GPU' and precision == 'FP32':
             config = {'INFERENCE_PRECISION_HINT': 'f32'}
         else:

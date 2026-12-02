@@ -119,6 +119,58 @@ def make_pt_model_with_dict_input():
     return NeuralNetwork()
 
 
+@pytest.mark.precommit
+@pytest.mark.nightly
+@pytest.mark.parametrize("dynamo", [False, True])
+@pytest.mark.parametrize("make_model,num_inputs", [
+    (make_pt_model_one_input, 1),
+    (make_pt_model_two_inputs, 2),
+])
+def test_convert_model_modes(make_model, num_inputs, dynamo, ie_device, precision):
+    model = make_model().eval()
+    example = tuple(torch.randn(2, 3) for _ in range(num_inputs))
+    converted = ov.convert_model(model, example_input=example, input=[[2, 3]] * num_inputs, dynamo=dynamo)
+    config = {"INFERENCE_PRECISION_HINT": "f32"} if precision == "FP32" else {}
+    result = ov.Core().compile_model(converted, ie_device, config)([x.numpy() for x in example])[0]
+    tolerance = 1e-4 if precision == "FP32" else 5e-2
+    np.testing.assert_allclose(result, model(*example).detach().numpy(), rtol=tolerance, atol=tolerance)
+
+
+@pytest.mark.precommit
+@pytest.mark.nightly
+@pytest.mark.parametrize("dynamo", [False, True])
+@pytest.mark.parametrize("structure", ["optional", "tuple", "dict"])
+def test_convert_model_nested_inputs_modes(structure, dynamo, ie_device, precision):
+    tensors = tuple(torch.randn(2, 3) for _ in range(4))
+    if structure == "optional":
+        model = make_pt_model_with_optional_input()
+        example = tensors[:2]
+        inputs = tensors[:2]
+    elif structure == "tuple":
+        model = make_pt_model_with_tuple_input()
+        example = (tensors[:3], tensors[3])
+        inputs = tensors
+    else:
+        model = make_pt_model_with_dict_input()
+        example = (dict(zip(("x", "y", "z"), tensors)),)
+        inputs = tensors[:3]
+    converted = ov.convert_model(model.eval(), example_input=example, dynamo=dynamo)
+    config = {"INFERENCE_PRECISION_HINT": "f32"} if precision == "FP32" else {}
+    result = ov.Core().compile_model(converted, ie_device, config)([x.numpy() for x in inputs])[0]
+    tolerance = 1e-4 if precision == "FP32" else 5e-2
+    np.testing.assert_allclose(result, model(*example).detach().numpy(), rtol=tolerance, atol=tolerance)
+
+
+@pytest.mark.precommit
+@pytest.mark.nightly
+@pytest.mark.parametrize("dynamo", [False, True])
+@pytest.mark.parametrize("input_spec", ["missing", "input1,input2", "input1[1, 10]"])
+def test_convert_model_invalid_input_name_modes(dynamo, input_spec, ie_device, precision):
+    with pytest.raises(RuntimeError, match="Input for tensor name"):
+        ov.convert_model(make_pt_model_one_input(), example_input=torch.randn(2, 3),
+                         input=input_spec, dynamo=dynamo)
+
+
 def make_ref_pt_model_one_input(shape, dtype=np.float32):
     shape = PartialShape(shape)
     param1 = ov.opset8.parameter(shape, name="input_0", dtype=dtype)
@@ -1173,7 +1225,7 @@ class TestMoConvertPyTorch(CommonMOConvertTest):
                                    temp_dir):
         fw_model, graph_ref, mo_params = eval(create_model)(temp_dir)
 
-        test_params = {'input_model': fw_model}
+        test_params = {'input_model': fw_model, 'dynamo': False}
         if mo_params is not None:
             test_params.update(mo_params)
         self._test_by_ref_graph(temp_dir, test_params,
@@ -1189,7 +1241,7 @@ class TestMoConvertPyTorch(CommonMOConvertTest):
                                             temp_dir):
         fw_model, graph_ref, mo_params = eval(create_model)(temp_dir)
 
-        test_params = {'input_model': fw_model}
+        test_params = {'input_model': fw_model, 'dynamo': False}
         if mo_params is not None:
             test_params.update(mo_params)
         with pytest.raises(exception):
@@ -1228,7 +1280,7 @@ class ConvertRaises(unittest.TestCase):
         pytorch_model, _, _ = create_pytorch_nn_module_case1('')
 
         with self.assertRaisesRegex(Exception, "Input for tensor name \'input1\[1, 10\]\' is not found."):
-            convert_model(pytorch_model, input='input1[1, 10]')
+            convert_model(pytorch_model, input='input1[1, 10]', dynamo=False)
 
     def test_incorrect_inputs_2(self):
         from openvino.tools.ovc import convert_model
@@ -1236,7 +1288,7 @@ class ConvertRaises(unittest.TestCase):
 
         # check that it accepts specified names as is, without parsing into 2 different inputs
         with self.assertRaisesRegex(Exception, 'Input for tensor name \'input1,input2\' is not found.'):
-            convert_model(pytorch_model, input='input1,input2')
+            convert_model(pytorch_model, input='input1,input2', dynamo=False)
 
     def test_incorrect_inputs_3(self):
         from openvino.tools.ovc import convert_model
@@ -1244,7 +1296,7 @@ class ConvertRaises(unittest.TestCase):
 
         # check that it accepts specified names as is, without parsing into 2 different inputs
         with self.assertRaisesRegex(Exception, 'Input for tensor name \'input1\[1, 10\],input2\[2, 100\]\' is not found.'):
-            convert_model(pytorch_model, input='input1[1, 10],input2[2, 100]')
+            convert_model(pytorch_model, input='input1[1, 10],input2[2, 100]', dynamo=False)
 
     def test_incorrect_inputs_4(self):
         from openvino.tools.ovc import convert_model
@@ -1253,7 +1305,7 @@ class ConvertRaises(unittest.TestCase):
         # check that it accepts specified names as is, without parsing into 2 different inputs
         with self.assertRaisesRegex(Exception, 'Input for tensor name \'input1\[1, 10\]\' is not found.'):
             convert_model(pytorch_model, input=[
-                          'input1[1, 10]', 'input2[2, 100]'])
+                          'input1[1, 10]', 'input2[2, 100]'], dynamo=False)
 
     def test_failed_extension(self):
         from openvino.tools.ovc import convert_model
@@ -1349,7 +1401,7 @@ class TestPytorchConversionParams(CommonMOConvertTest):
         test_params = params['params_test']
         ref_model = params['ref_model']
 
-        test_params.update({'input_model': fw_model})
+        test_params = {**test_params, 'input_model': fw_model, 'dynamo': False}
         self._test_by_ref_graph(temp_dir, test_params,
                                 ref_model, compare_tensor_names=False)
 
