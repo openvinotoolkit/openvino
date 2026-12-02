@@ -10,7 +10,9 @@
 #include <memory>
 #include <sstream>
 #include <string>
+#include <tuple>
 
+#include "common_test_utils/test_assertions.hpp"
 #include "openvino/runtime/hsm_deferred_writer.hpp"
 
 namespace ov::test {
@@ -158,6 +160,44 @@ TEST(HsmWeightsTest, encoder_rejects_failed_stream) {
         out.setstate(std::ios::badbit);
     }};
     EXPECT_THROW(collect(encoder), ov::AssertFailure);
+}
+
+TEST(HsmWeightsTest, encoder_propagates_sink_exception) {
+    const hsm::WeightsEncoder encoder{write(weights_bytes)};
+
+    OV_EXPECT_THROW(encoder.encode([](ov::util::MemoryView) {
+        OPENVINO_THROW("sink failure");
+    }),
+                    ov::Exception,
+                    testing::HasSubstr("sink failure"));
+}
+
+TEST(HsmWeightsTest, encoder_prefers_sink_exception_over_producer_reaction) {
+    const hsm::WeightsEncoder encoder{[](std::ostream& out) {
+        out << "w";
+        OPENVINO_ASSERT(out.good(), "producer saw a broken stream");
+    }};
+
+    OV_EXPECT_THROW(encoder.encode([](ov::util::MemoryView) {
+        OPENVINO_THROW("sink failure");
+    }),
+                    ov::Exception,
+                    testing::HasSubstr("sink failure"));
+}
+
+TEST(HsmWeightsTest, encoder_reports_overflow_through_deferred_writer) {
+    std::stringstream stream(std::ios::in | std::ios::out | std::ios::binary);
+    auto writer = hsm::DeferredWriter::open(stream);
+    ASSERT_TRUE(writer);
+    ASSERT_TRUE(writer->add_section(hsm::any_device_id,
+                                    hsm::weights_tag,
+                                    weights_bytes.size() - 1,
+                                    std::make_shared<hsm::WeightsEncoder>(write(weights_bytes)),
+                                    {ov::util::min_page_alignment, 0}));
+
+    OV_EXPECT_THROW(std::ignore = writer->finalize(),
+                    ov::Exception,
+                    testing::HasSubstr("wrote past its declared size"));
 }
 
 TEST(HsmWeightsTest, encoder_rejects_empty_producer) {

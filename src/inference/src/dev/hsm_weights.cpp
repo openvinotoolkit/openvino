@@ -4,6 +4,7 @@
 
 #include "openvino/runtime/hsm_weights.hpp"
 
+#include <exception>
 #include <ios>
 #include <streambuf>
 #include <utility>
@@ -24,10 +25,22 @@ public:
         return static_cast<size_t>(m_pos);
     }
 
+    // std::ostream turns a throwing streambuf into badbit and drops the exception; this restores it.
+    void rethrow_if_failed() const {
+        if (m_error) {
+            std::rethrow_exception(m_error);
+        }
+    }
+
 protected:
     std::streamsize xsputn(const char* data, std::streamsize count) override {
         if (m_sink) {
-            m_sink({reinterpret_cast<const std::byte*>(data), static_cast<size_t>(count)});
+            try {
+                m_sink({reinterpret_cast<const std::byte*>(data), static_cast<size_t>(count)});
+            } catch (...) {
+                m_error = std::current_exception();
+                return 0;
+            }
         }
         m_pos += count;
         return count;
@@ -36,7 +49,9 @@ protected:
     int_type overflow(int_type ch) override {
         if (!traits_type::eq_int_type(ch, traits_type::eof())) {
             const auto c = traits_type::to_char_type(ch);
-            xsputn(&c, 1);
+            if (xsputn(&c, 1) != 1) {
+                return traits_type::eof();
+            }
         }
         return traits_type::not_eof(ch);
     }
@@ -48,13 +63,21 @@ protected:
 private:
     const SectionSink& m_sink;
     off_type m_pos = 0;
+    std::exception_ptr m_error;
 };
 
 size_t run(const WeightsEncoder::Producer& producer, const SectionSink& sink) {
     SinkStreamBuf buf{sink};
     std::ostream out{&buf};
-    producer(out);
+    try {
+        producer(out);
+    } catch (...) {
+        // The sink's failure is the cause; the producer may only have reacted to the broken stream.
+        buf.rethrow_if_failed();
+        throw;
+    }
     out.flush();
+    buf.rethrow_if_failed();
     OPENVINO_ASSERT(out.good(), "HSM weights producer failed to write the weights");
     return buf.size();
 }
