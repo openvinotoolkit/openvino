@@ -325,11 +325,6 @@ kernel_impl_params fully_connected_inst::get_fake_aligned_params(kernel_impl_par
         can_apply_fake_alignment = false;
     }
 
-    // Don't apply fake alignment for f32 data type due to memory usage issues
-    if (orig_output_layout.data_type == data_types::f32) {
-        can_apply_fake_alignment = false;
-    }
-
     GPU_DEBUG_IF(orig_impl_param.get_program().get_config().get_disable_fake_alignment()) {
         can_apply_fake_alignment = false;
     }
@@ -363,6 +358,14 @@ kernel_impl_params fully_connected_inst::get_fake_aligned_params(kernel_impl_par
             auto is_8bit = weights_layout_dt == data_types::i8 || weights_layout_dt == data_types::u8;
             auto is_extra_alignment_needed = batch_size >= 256;
             fake_align_base = (is_4bit || is_8bit) && is_extra_alignment_needed ? 64 : 16;
+        }
+
+        // f32 output is not aligned to limit memory usage, except for f16 input with 64-row alignment (SLM kernel) and a bounded output width.
+        // Heuristic cap: padding adds at most 63 rows * 32768 * 4 B = 8 MiB, enough for MLP-sized outputs but not for vocab-sized (lm_head) ones.
+        constexpr size_t max_f32_aligned_output_features = 32768;
+        if (orig_output_layout.data_type == data_types::f32 &&
+            !(fake_align_base == 64 && orig_input_layout.data_type == data_types::f16 && output_shape.back() <= max_f32_aligned_output_features)) {
+            return std::move(orig_impl_param);
         }
 
         std::fill(input_shape.begin(), input_shape.end() - 1, 1);

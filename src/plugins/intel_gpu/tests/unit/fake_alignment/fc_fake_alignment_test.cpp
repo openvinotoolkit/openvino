@@ -216,6 +216,44 @@ INSTANTIATE_TEST_SUITE_P(smoke, fully_connected_fake_align_test,
             layout{ov::PartialShape{264, 1, 511}, data_types::f16, format::bfyx},                      // fake_aligned input layout_dgpu
             layout{ov::PartialShape{264, 1, 800}, data_types::f16, format::bfyx}                       // fake_aligned output layout_dgpu
         },
+
+        /* f32 output: aligned only on iGPU for f16 input, 8-bit weights and >= 256 rows */
+        {
+            layout{ov::PartialShape{257, 1, 511}, data_types::f16, format::bfyx},                      // input_layout
+            layout{ov::PartialShape{800, 511}, data_types::u8, format::bfyx},                          // weight layout
+            data_types::f32,
+            layout{ov::PartialShape{320, 1, 511}, data_types::f16, format::bfyx},                      // fake_aligned input layout_igpu
+            layout{ov::PartialShape{320, 1, 800}, data_types::f32, format::bfyx},                      // fake_aligned output layout_igpu
+            layout{ov::PartialShape{257, 1, 511}, data_types::f16, format::bfyx},                      // fake_aligned input layout_dgpu
+            layout{ov::PartialShape{257, 1, 800}, data_types::f32, format::bfyx}                       // fake_aligned output layout_dgpu
+        },
+        {
+            layout{ov::PartialShape{241, 1, 511}, data_types::f16, format::bfyx},                      // input_layout
+            layout{ov::PartialShape{800, 511}, data_types::u8, format::bfyx},                          // weight layout
+            data_types::f32,
+            layout{ov::PartialShape{241, 1, 511}, data_types::f16, format::bfyx},                      // fake_aligned input layout_igpu
+            layout{ov::PartialShape{241, 1, 800}, data_types::f32, format::bfyx},                      // fake_aligned output layout_igpu
+            layout{ov::PartialShape{241, 1, 511}, data_types::f16, format::bfyx},                      // fake_aligned input layout_dgpu
+            layout{ov::PartialShape{241, 1, 800}, data_types::f32, format::bfyx}                       // fake_aligned output layout_dgpu
+        },
+        {
+            layout{ov::PartialShape{257, 1, 511}, data_types::f16, format::bfyx},                      // input_layout
+            layout{ov::PartialShape{65536, 511}, data_types::u8, format::bfyx},                        // weight layout
+            data_types::f32,
+            layout{ov::PartialShape{257, 1, 511}, data_types::f16, format::bfyx},                      // fake_aligned input layout_igpu
+            layout{ov::PartialShape{257, 1, 65536}, data_types::f32, format::bfyx},                    // fake_aligned output layout_igpu
+            layout{ov::PartialShape{257, 1, 511}, data_types::f16, format::bfyx},                      // fake_aligned input layout_dgpu
+            layout{ov::PartialShape{257, 1, 65536}, data_types::f32, format::bfyx}                     // fake_aligned output layout_dgpu
+        },
+        {
+            layout{ov::PartialShape{257, 1, 511}, data_types::f16, format::bfyx},                      // input_layout
+            layout{ov::PartialShape{800, 511}, data_types::f16, format::bfyx},                         // weight layout
+            data_types::f32,
+            layout{ov::PartialShape{257, 1, 511}, data_types::f16, format::bfyx},                      // fake_aligned input layout_igpu
+            layout{ov::PartialShape{257, 1, 800}, data_types::f32, format::bfyx},                      // fake_aligned output layout_igpu
+            layout{ov::PartialShape{257, 1, 511}, data_types::f16, format::bfyx},                      // fake_aligned input layout_dgpu
+            layout{ov::PartialShape{257, 1, 800}, data_types::f32, format::bfyx}                       // fake_aligned output layout_dgpu
+        },
     }));
 
 struct fc_fake_align_int4_small_batch_params {
