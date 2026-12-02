@@ -46,7 +46,7 @@ public:
 
     /**
      * @brief Exports the schedule being held by the graph, either in plain format or encrypted.
-     * @details The compiler schedule is page aligned at both boundaries. The starting padding region is placed by the
+     * @details The compiler schedule has both boundaries page aligned. The starting padding region is placed by the
      * OV HSM writer. The tailing one is added in this method.
      * @note The compiler schedule is encrypted before writing only if an encryption callback is available.
      */
@@ -142,7 +142,7 @@ public:
      * is used:
      * <padding><schedule 1 content><padding> ... <schedule n content><padding>
      * <schedule 1 size> ... <schedule n size> <number of schedules>
-     * @details Each padding region ensures the i-th compiler schedule is page aligned at both boundaries. The starting
+     * @details Each padding region ensures the i-th compiler schedule has both boundaries page aligned. The starting
      * padding region is placed by the OV HSM writer.
      * @note The compiler schedules are encrypted before writing only if an encryption callback is available.
      */
@@ -172,7 +172,7 @@ public:
      * The following format is expected:
      * <padding><schedule 1 content><padding> ... <schedule n content><padding>
      * <schedule 1 size> ... <schedule n size> <number of schedules>
-     * @details Each padding region ensures the i-th compiler schedule is page aligned at both boundaries. The starting
+     * @details Each padding region ensures the i-th compiler schedule has both boundaries page aligned. The starting
      * padding region is skipped by the OV HSM writer.
      * @note No decryption is performed at this stage. Decryption should be requested separately using the @ref decrypt
      * call.
@@ -234,7 +234,7 @@ public:
 
     /**
      * @brief Exports the schedule being held by the graph, either in plain format or encrypted.
-     * @details The compiler schedule is page aligned at both boundaries. The starting padding region is placed by the
+     * @details The compiler schedule has both boundaries page aligned. The starting padding region is placed by the
      * OV HSM writer. The tailing one is added in this method.
      * @note The compiler schedule is encrypted before writing only if an encryption callback is available.
      */

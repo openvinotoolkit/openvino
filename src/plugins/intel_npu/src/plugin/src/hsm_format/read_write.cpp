@@ -289,7 +289,7 @@ void write_to(std::ostream& stream, const BlobSectionsRegistry& blob_sections_re
 
     std::queue<std::shared_ptr<ISection>> write_queue = blob_sections_registry.get_write_queue();
     while (!write_queue.empty()) {
-        const std::shared_ptr<ISection>& section = write_queue.front();
+        const std::shared_ptr<ISection> section = write_queue.front();
         write_queue.pop();
 
         if (section->is_inline()) {

@@ -170,7 +170,7 @@ TEST_P(HSMReadWriteTest, SameIdTwice) {
 
     std::queue<std::shared_ptr<ISection>> write_queue = sections_registry.get_write_queue();
     ASSERT_FALSE(write_queue.empty());
-    const std::shared_ptr<ISection>& section = write_queue.front();
+    const std::shared_ptr<ISection> section = write_queue.front();
     write_queue.pop();
     auto section_tag = build_section_tag(section);
     deferred_writer->add_section(NPU_DEVICE_ID, section_tag, section->encode(), section->get_alignment());
