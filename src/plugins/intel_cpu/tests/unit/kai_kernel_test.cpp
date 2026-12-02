@@ -112,15 +112,15 @@ static double absThreshold(const MemoryFormat& format) {
     const bool f16 = format.srcPrc == ov::element::f16;
     switch (format.weiPrc) {
     case ov::element::f32:
-        return 2e-5;  // max error 6.5e-6
+        return 2e-5;
     case ov::element::f16:
-        return 0.1;  // max error 0.042
+        return 0.1;
     case ov::element::i8:
-        return f16 ? 0.5 : 0.05;  // max error: f16 0.177, f32 0.0108
+        return f16 ? 0.5 : 0.05;
     case ov::element::i4:
-        return f16 ? 0.2 : 0.02;  // max error: f16 0.087, f32 0.0055
+        return f16 ? 0.2 : 0.02;
     case ov::element::u4:
-        return f16 ? 0.2 : 0.05;  // max error: f16 0.081, f32 0.0226
+        return f16 ? 0.2 : 0.05;
     default:
         OPENVINO_THROW("No threshold for ", format.getDescAsString());
     }
