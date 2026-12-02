@@ -40,12 +40,25 @@ protected:
     void SetUp() override;
     void generate_inputs(const std::vector<ov::Shape>& targetInputStaticShapes) override;
 
-private:
     utils::ReductionType reductionType;
+
+private:
     ElementType netPrecision;
 };
 
 namespace Reduce {
+
+class ReduceNaNLayerTest : public ReduceCPULayerTest {
+protected:
+    void runAndCheck();
+    void generate_inputs(const std::vector<ov::Shape>& shapes) override;
+    void compare(const std::vector<ov::Tensor>& expected, const std::vector<ov::Tensor>& actual) override;
+};
+
+class ReduceNonFiniteLayerTest : public ReduceNaNLayerTest {
+protected:
+    void generate_inputs(const std::vector<ov::Shape>& shapes) override;
+};
 
 const std::vector<bool>& keepDims();
 const std::vector<std::vector<int>>& axes();
