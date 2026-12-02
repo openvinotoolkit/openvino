@@ -314,6 +314,109 @@ TEST(oooq_unified_fixpoint, core_matches_the_reference_recursion) {
     EXPECT_GT(with_expansion, graphs / 4) << "the random graphs hardly exercise the expansion";
 }
 
+// I-1 (Release too): the extraction of the wrapper (fallback_boundary_memory_dependencies.cpp, "extraction" block) is replicated here on plain arrays, because it
+// lives in a src file that is not exposed (this is a REPLICA, not the production code: a change of the production extraction must be mirrored here).
+// R_after = P0 + {pairs of G, both can use the pool, and (one node ineligible, or both share a storage class)}; it must equal the write set of the full
+// recursion with the unified leaf filter as skip rule.
+TEST(oooq_unified_fixpoint, extraction_replica_matches_the_full_recursion_with_leaf_filter) {
+    std::mt19937_64 rng(20261203);
+    size_t with_inelig = 0, with_same_class = 0, graphs = 0;
+    for (int it = 0; it < 3000; ++it) {
+        const size_t n = 2 + rng() % 47;
+        auto rg = make_rnd_graph(rng, n);
+        std::vector<uint8_t> el(n);
+        std::vector<std::vector<unsigned>> cls(n);
+        for (size_t i = 0; i < n; ++i) {
+            el[i] = (rng() % 100) < 70;
+            if (el[i]) {
+                const size_t k = 1 + rng() % 2;
+                for (size_t c = 0; c < k; ++c)
+                    cls[i].push_back(static_cast<unsigned>(rng() % (n / 2 + 1)));
+                std::sort(cls[i].begin(), cls[i].end());
+                cls[i].erase(std::unique(cls[i].begin(), cls[i].end()), cls[i].end());
+            }
+        }
+        auto shares = [&](unsigned a, unsigned b) {
+            for (unsigned c : cls[a])
+                if (std::binary_search(cls[b].begin(), cls[b].end(), c))
+                    return true;
+            return false;
+        };
+        const double dens = std::array<double, 3>{0.0, 0.05, 0.3}[rng() % 3];
+        pair_set p0;
+        for (unsigned x = 0; x < n; ++x)
+            for (unsigned y = 0; y < n; ++y)
+                if (x != y && rg.mp[x] && rg.mp[y] && (rng() % 1000) < dens * 1000)
+                    p0.insert({x, y});
+        auto skip = [&](unsigned x, unsigned y) {
+            return el[x] && el[y] && !shares(x, y);
+        };
+        reference_pass ref{rg.g, rg.mp, skip, p0, {}, {}};
+        ref.run();
+
+        oooq_fixpoint::solution sol;
+        oooq_fixpoint::solve_stats ss;
+        std::string why;
+        auto blocked = [&](unsigned x, unsigned y) {
+            return p0.count({x, y}) != 0;
+        };
+        ASSERT_TRUE(oooq_fixpoint::solve(rg.g, blocked, sol, ss, why)) << why;
+
+        pair_set got = p0;
+        auto write = [&](unsigned x, unsigned y) {
+            if (rg.mp[x] && rg.mp[y])
+                got.insert({x, y});
+        };
+        for (size_t i = 0; i < n; ++i) {
+            if (!rg.mp[i] || el[i])
+                continue;
+            const unsigned iu = static_cast<unsigned>(i);
+            const uint64_t* row = sol.row(i);
+            for (size_t w = 0; w < sol.row_words(i); ++w) {
+                uint64_t v = row[w];
+                while (v != 0) {
+                    unsigned bit = 0;
+                    while (((v >> bit) & 1ULL) == 0)
+                        ++bit;
+                    v &= v - 1;
+                    const unsigned j = static_cast<unsigned>(w * 64 + bit);
+                    write(iu, j);
+                    write(j, iu);
+                }
+            }
+            for (size_t m = i + 1; m < n; ++m) {
+                if ((sol.row(m)[i >> 6] >> (i & 63U)) & 1ULL) {
+                    write(iu, static_cast<unsigned>(m));
+                    write(static_cast<unsigned>(m), iu);
+                }
+            }
+        }
+        std::map<unsigned, std::vector<unsigned>> members;
+        for (size_t i = 0; i < n; ++i)
+            if (rg.mp[i] && el[i])
+                for (unsigned c : cls[i])
+                    members[c].push_back(static_cast<unsigned>(i));
+        for (const auto& kv : members) {
+            const auto& v = kv.second;
+            for (size_t a = 0; a < v.size(); ++a)
+                for (size_t b = a + 1; b < v.size(); ++b)
+                    if (sol.has(v[a], v[b])) {
+                        write(v[a], v[b]);
+                        write(v[b], v[a]);
+                    }
+        }
+        ASSERT_EQ(got, ref.restr) << "iteration " << it << " n=" << n << ": extraction replica differs from the full recursion";
+        ++graphs;
+        for (size_t i = 0; i < n; ++i)
+            with_inelig += rg.mp[i] && !el[i];
+        for (const auto& kv : members)
+            with_same_class += kv.second.size() > 1;
+    }
+    std::cout << "[fixpoint] extraction replica: graphs=" << graphs << " ineligible_nodes=" << with_inelig << " multi_member_classes=" << with_same_class << std::endl;
+    EXPECT_GT(with_inelig, 0u);
+    EXPECT_GT(with_same_class, 0u);
+}
+
 // Complexity: the solver issues no add_memory_dependency call, the number of expansions grows linearly with the graph, G is bounded by N^2 / 2.
 TEST(oooq_unified_fixpoint, complexity_is_linear_in_expansions) {
     auto& eng = get_test_engine();
@@ -649,6 +752,7 @@ TEST(oooq_unified_fixpoint, counter_example_1_directed_blocking) {
     auto& eng = get_test_engine();
     if (!ocl_only(eng))
         GTEST_SKIP() << "the interval pool requires the OCL backend (uncovered)";
+    bool structure_formed = false;
     for (const bool v0 : {false, true}) {
         const std::string s = v0 ? "in" : "s";
         for (const bool both : {false, true}) {
@@ -664,9 +768,9 @@ TEST(oooq_unified_fixpoint, counter_example_1_directed_blocking) {
                     std::cout << "  " << n->id() << " type=" << n->get_primitive()->type_string() << " cbo=" << n->can_be_optimized() << " rs=" << n->is_runtime_skippable() << std::endl;
             }
             if (!prog.get_node("y").can_be_optimized()) {
-                std::cout << "[fixpoint] counter example 1: y is not can_be_optimized, the targeted expansion path is not exercised (uncovered)" << std::endl;
                 continue;
             }
+            structure_formed = true;
             if (!both) {
                 // characterization of the full enumeration (the differential above ties the solver to it)
                 EXPECT_FALSE(prog.get_node("x").has_memory_dependency(static_cast<uint32_t>(prog.get_node(s).get_unique_id())))
@@ -674,6 +778,8 @@ TEST(oooq_unified_fixpoint, counter_example_1_directed_blocking) {
             }
         }
     }
+    if (!structure_formed)
+        GTEST_SKIP() << "counter example 1: y is not can_be_optimized in any variant, the targeted expansion path is not exercised (uncovered)";
 }
 
 // Counter example 2 of appendix A (kappa suppression): two static can_be_optimized crops of one producer that are not runtime skippable. For the
@@ -689,6 +795,7 @@ TEST(oooq_unified_fixpoint, counter_example_2_kappa_suppression) {
     t.add(crop("cropB", input_info("P"), tensor(1, static_cast<int32_t>(kC), 4, 4), tensor(0, static_cast<int32_t>(kC), 0, 0)));
     t.add(eltwise("J", {input_info("cropA"), input_info("cropB")}, eltwise_mode::sum));
     t.add(activation("tailK", input_info("J"), activation_func::abs));
+    bool kappa_formed = false;
     for (const double dens : {0.0, 0.3}) {
         build_result fast;
         expect_same(eng, t, make_cfg(eng, mode::unified), make_p0_hook(5, dens), "kappa", nullptr, &fast);
@@ -699,9 +806,10 @@ TEST(oooq_unified_fixpoint, counter_example_2_kappa_suppression) {
         }
         const bool kappa_form = prog.get_node("cropA").can_be_optimized() && !prog.get_node("cropA").is_runtime_skippable() && prog.get_node("cropB").can_be_optimized() &&
                                 !prog.get_node("cropB").is_runtime_skippable();
-        if (!kappa_form)
-            std::cout << "[fixpoint] kappa case: the crops are not (cbo, !rs) here, the suppression path is not exercised (uncovered)" << std::endl;
+        kappa_formed = kappa_formed || kappa_form;
     }
+    if (!kappa_formed)
+        GTEST_SKIP() << "kappa case: the crops are not (cbo, !rs) here, the suppression path is not exercised (uncovered)";
 }
 
 // users clause, suspect segment, shape_of user edge, cbo/rs chains over an input, past_outputs (custom outputs in the middle of the graph)
@@ -764,7 +872,7 @@ TEST(oooq_unified_fixpoint, dynamic_concat_and_runtime_skippable) {
     }
     std::cout << "[fixpoint] dynamic concat: cbo=" << acc.cbo << " cbo&rs=" << acc.cbo_rs << " concat_cbo_rs=" << acc.concat_cbo_rs << std::endl;
     if (acc.concat_cbo_rs == 0)
-        std::cout << "[fixpoint] no cbo+rs concat was formed (the concat expansion entry is not exercised here; uncovered)" << std::endl;
+        GTEST_SKIP() << "no cbo+rs concat was formed (the concat expansion entry is not exercised here; uncovered)";
 }
 
 // oneDNN in-place sum (reused eltwise dependency)

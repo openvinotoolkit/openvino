@@ -349,6 +349,10 @@ public:
     // Since Reshape MAY or MAY NOT be optimized out in runtime, Permute should be memory-dependent to all of its two predecessors. Otherwise
     // Permute may allocate from the same block of Node2 and override its input; Similarly, since Reshape and Permute MAY or MAY NOT be optimized
     // out in runtime, Node3 should be memory-dependent to all of its three predecessors, to avoid memory conflicting.
+    // SYNC (S1'): the semantics of this recursion (expansion entries, truncation by has_memory_dependency / skipped edges, blocked and kappa tests,
+    // the places that write a restriction) have a second implementation: oooq_fixpoint::solve (oooq_memory_dependencies.cpp,
+    // fallback_boundary_memory_dependencies.cpp). Any change here (new expansion entry, new truncation, new write point, new blocked/kappa condition)
+    // must be mirrored in the solver. Guards: the Debug equality assertion (verify_recorded) and the oooq_unified_fixpoint tests.
     void add_memory_dependency(program_node* node, program_node* dep) {
         ++m_add_calls;
         if (node->get_unique_id() == dep->get_unique_id()) {
