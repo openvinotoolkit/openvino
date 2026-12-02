@@ -491,7 +491,9 @@ TEST(impls_test, reorder_onednn_rejects_unsupported_nvidia_cases) {
     const std::vector<data_types> unsupported_types = {
         data_types::i32,
         data_types::i4,
+        data_types::u1,
         data_types::u4,
+        data_types::u6,
         data_types::f8e4m3,
         data_types::f8e5m2,
         data_types::f8e8m0,
@@ -504,7 +506,10 @@ TEST(impls_test, reorder_onednn_rejects_unsupported_nvidia_cases) {
     }
 
     const layout i8_bfyx{{1, 2, 2, 2}, data_types::i8, format::bfyx};
+    const layout u8_bfyx{{1, 2, 2, 2}, data_types::u8, format::bfyx};
     EXPECT_FALSE(has_onednn_reorder_impl(f32_bfyx, i8_bfyx));
+    EXPECT_FALSE(has_onednn_reorder_impl(i8_bfyx, u8_bfyx));
+    EXPECT_FALSE(has_onednn_reorder_impl(u8_bfyx, i8_bfyx));
 
     const layout blocked_f32{{1, 16, 2, 2}, data_types::f32, format::b_fs_yx_fsv16};
     EXPECT_FALSE(has_onednn_reorder_impl(blocked_f32, f32_bfyx));

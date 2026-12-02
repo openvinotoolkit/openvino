@@ -101,8 +101,15 @@ struct ReorderImplementationManager : public ImplementationManager {
         }
 
         if (is_nvidia) {
-            if (one_of(in_dt, {data_types::i32, data_types::i4, data_types::u4, data_types::f8e4m3, data_types::f8e5m2, data_types::f8e8m0}) ||
-                one_of(out_dt, {data_types::i32, data_types::i4, data_types::u4, data_types::f8e4m3, data_types::f8e5m2, data_types::f8e8m0})) {
+            if (one_of(in_dt, {data_types::i32, data_types::i4, data_types::u1, data_types::u4, data_types::u6,
+                               data_types::f8e4m3, data_types::f8e5m2, data_types::f8e8m0}) ||
+                one_of(out_dt, {data_types::i32, data_types::i4, data_types::u1, data_types::u4, data_types::u6,
+                                data_types::f8e4m3, data_types::f8e5m2, data_types::f8e8m0})) {
+                return false;
+            }
+
+            if ((in_dt == data_types::i8 && out_dt == data_types::u8) ||
+                (in_dt == data_types::u8 && out_dt == data_types::i8)) {
                 return false;
             }
 
