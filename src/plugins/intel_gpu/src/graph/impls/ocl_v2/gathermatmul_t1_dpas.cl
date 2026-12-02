@@ -133,6 +133,7 @@ KERNEL(gathermatmul_t1_dpas)(const __global int* counts, __global int* offsets, 
     }
     meta[0] = ns;
     meta[1] = nt;
+    meta[2] = off;  // packed rows populated by this pass (stages 2 and 4 skip entries < 0)
 }
 
 #elif STAGE == 4
@@ -158,12 +159,15 @@ KERNEL(gathermatmul_t1_dpas)(const __global half* X,
                              const __global int* row_slot,
                              __global float* XS,
                              __global int* XSUM,
+                             const __global int* meta,
                              int rows,
                              int n_tokens,
                              int n_act) {
     const uint sgid = get_global_id(0) / SIMD, lane = get_sub_group_local_id();
     const uint r = sgid / NG, g = sgid % NG;
-    if (r >= (uint)rows)
+    // Only the first meta[2] packed rows have row_token / row_slot for this pass: with OFFLOAD_RATIO the other
+    // entries belong to other passes, and their mappings are stale or (first inference) uninitialized.
+    if (r >= (uint)rows || r >= (uint)meta[2])
         return;
     const __global half* a = X + SRC_ROW(r) * K_SIZE + g * G;
     float mx = 0.f;
