@@ -1,0 +1,44 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-02-22-06-46-243-46964672806",
+  "timestamp": "2026-12-02T22:06:46Z",
+  "run_id": "46964672806",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/46964672806",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "pr_number": "40358",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40358",
+  "author": "mvafin",
+  "category": "Flaky Test",
+  "title": "TestKerasLSTM test_keras_lstm_flags_float32 numerical accuracy mismatch with dropout",
+  "signature": "test keras lstm flags numerical mismatch with dropout float32|Flaky Test",
+  "signature_hash": "a284d27dfee44614",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "TensorFlow Layer Tests / TensorFlow Layer Tests",
+      "conclusion": "failure",
+      "symptom": "test_tf2_keras_lstm.py::TestKerasLSTM::test_keras_lstm_flags_float32 (dropouts=(0.1, 0.3), units=3, use_bias=False, flags=True) failed on CPU with 'Comparing with Framework failed'; max diff 0.0916 vs eps 5e-2; 1 failed, 2113 passed."
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Aggregate status step exits 1 because the TensorFlow Layer Tests job failed; no independent root cause."
+    }
+  ],
+  "key_errors": [
+    "[gw0] [ 94%] FAILED install\\tests\\layer_tests\\tensorflow2_keras_tests\\test_tf2_keras_lstm.py::TestKerasLSTM::test_keras_lstm_flags_float32[... 'dropouts': (0.1, 0.3), 'units': 3, 'activation': 'relu', 'use_bias': False, 'recurrent_activation': 'tanh', 'flags': True]",
+    "E AssertionError: Comparing with Framework failed: ie_res={'output_0': array([[-0. , -1.054193 , -2.0388691 ], [-9.715582 , 0. , 1.6141179 ] ...",
+    "install\\tests\\layer_tests\\common\\layer_test_class.py:111: AssertionError",
+    "Max diff is 0.09160864353179932",
+    "= 1 failed, 2113 passed, 111 skipped, 6 xfailed, 27 xpassed, 240 warnings in 651.97s (0:10:51) ="
+  ],
+  "root_cause": "A single parametrization of the Keras LSTM layer test with dropout (0.1, 0.3) and relu activation produced outputs differing from TensorFlow by up to 0.0916, above the 5e-2 tolerance. The mismatch is a small numeric drift on one row (1.6141 vs 1.5225), not a structural failure; all other 2113 TF layer tests passed. The same test and signature has failed 12 times before across unrelated PRs. This PR only changes src/frontends/gguf and one model_hub test file, which are not on the TF frontend/CPU LSTM path. Classified as a known flaky test.",
+  "reproduction_steps": "N/A - intermittent; run pytest tests/layer_tests/tensorflow2_keras_tests/test_tf2_keras_lstm.py -k test_keras_lstm_flags_float32 repeatedly to observe sporadic failures.",
+  "recommended_actions": [
+    "Re-run the failed jobs; no change in PR #40358 is needed.",
+    "Stabilize test_keras_lstm_flags_float32: fix random seeds / disable dropout at inference, or loosen custom_eps for relu LSTM cases.",
+    "Consider tracking the test as known-flaky with a ticket given 13 occurrences."
+  ],
+  "prevention_strategies": "Seed the TF/numpy RNGs and avoid stochastic dropout in layer tests compared against framework output; use tolerance appropriate for relu LSTM with random weights.",
+  "historical_context": "Pattern a284d27dfee44614 previously recorded 12 occurrences (first seen 2026-08-27, last 2026-11-24); older pattern 134f01149f41adcc covers the same test with 3 occurrences."
+}
