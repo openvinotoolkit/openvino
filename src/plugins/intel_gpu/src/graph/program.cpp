@@ -881,12 +881,14 @@ void program::prepare_memory_dependencies() {
     // eligible nodes' oooq entries are replaced by the interval based restrictions of inorder_lifetime_memory_dependencies (design 19 3.3).
     std::optional<class_lifetimes> lifetimes;
     std::unique_ptr<inorder_leaf_filter> leaf_filter;
+    std::unique_ptr<oooq_pair_pruner> oooq_pruner;  // dev3: unified_pool only
     // UIA-4: with unified_active the memory pool judges the lifetimes of eligible tensors by interval; the oooq closure only keeps the entries that
     // involve an ineligible node (fallback boundary). The two P2-a mechanisms are mutually exclusive with it (finalize forces the P2-a switch off).
     const bool unified_pool_active = _storage_graph != nullptr && _storage_graph->unified_active();
     if (unified_pool_active) {
         OPENVINO_ASSERT(!_config.get_enable_inorder_lifetime_restrictions(), "[GPU] UIA-4: unified_pool and enable_inorder_lifetime_restrictions are mutually exclusive");
         leaf_filter = make_unified_leaf_filter(*this, *_storage_graph);
+        oooq_pruner = make_unified_oooq_pair_pruner(*_storage_graph);
         GPU_DEBUG_LOG << "[UIA-4] unified_active: interval pool authoritative, oooq restricted to the fallback boundary" << std::endl;
     } else if (_config.get_memory_optimization_mode() == ov::intel_gpu::MemoryOptMode::unified_pool) {
         GPU_DEBUG_LOG << "[UIA-4] memory_optimization_mode=unified_pool requested but not active for this program (needs an in-order OCL queue, a plain "
@@ -912,7 +914,7 @@ void program::prepare_memory_dependencies() {
         apply_opt_pass<oooq_memory_dependencies>(static_cast<const inorder_leaf_filter*>(oooq_recorder.get()));
     }
 #endif
-    apply_opt_pass<oooq_memory_dependencies>(static_cast<const inorder_leaf_filter*>(leaf_filter.get()));
+    apply_opt_pass<oooq_memory_dependencies>(static_cast<const inorder_leaf_filter*>(leaf_filter.get()), oooq_pruner.get());
 #ifndef NDEBUG
     if (oooq_recorder) {
         verify_fallback_boundary_superset(*_storage_graph, *oooq_recorder);

@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "intel_gpu/graph/program.hpp"
+#include "intel_gpu/runtime/debug_configuration.hpp"
 #include "intel_gpu/runtime/itt.hpp"
 #include "pass_manager.h"
 #include "program_node.h"
@@ -63,7 +64,13 @@ protected:
     std::vector<uint64_t> storage;
 };
 
+thread_local oooq_prune_stats g_last_stats;
+
 }  // namespace
+
+const oooq_prune_stats& cldnn::last_oooq_prune_stats() {
+    return g_last_stats;
+}
 
 void oooq_memory_dependencies::run(program& p) {
     OV_ITT_SCOPED_TASK(ov::intel_gpu::itt::domains::intel_gpu_plugin, "pass::OooqMemoryDependencies");
@@ -144,6 +151,26 @@ void oooq_memory_dependencies::run(program& p) {
                 }
             }
         }
+    }
+
+    g_last_stats = oooq_prune_stats{};
+    g_last_stats.nodes = num_nodes;
+    // dev3 S0 (census only): the pruner is prepared and reported, the full enumeration below still runs unchanged.
+    if (m_pruner != nullptr && is_topological) {
+        const std::vector<program_node*> order_vec(processing_order_except_const.begin(), processing_order_except_const.end());
+        std::string why;
+        if (m_pruner->prepare(p, order_vec, why)) {
+            m_pruner->fill_census(g_last_stats);
+            GPU_DEBUG_LOG << "[dev3 census] N=" << num_nodes << " I=" << g_last_stats.inelig << " T=" << g_last_stats.tainted << " sumM=" << g_last_stats.sum_m
+                          << " sumM2=" << g_last_stats.sum_m2 << " kept_pairs=" << m_pruner->count_kept_pairs()
+                          << " total_pairs=" << (num_nodes > 1 ? static_cast<size_t>(num_nodes - 1) * num_nodes / 2 : 0) << std::endl;
+            GPU_DEBUG_LOG << "[dev3 census] " << g_last_stats.detail << std::endl;
+        } else {
+            g_last_stats.why_not = why;
+            GPU_DEBUG_LOG << "[dev3 census] pruner not applicable: " << why << std::endl;
+        }
+    } else if (m_pruner != nullptr) {
+        g_last_stats.why_not = "PO is not topological";
     }
 
     // Connection query:

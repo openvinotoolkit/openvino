@@ -432,12 +432,51 @@ public:
     void run(program& p) override;
 };
 
+// dev3 (deviation 3): equivalence preserving pruning of the oooq pair enumeration under unified_pool (design 29). The oooq pass asks the pruner
+// which (a, b) pairs of the PO-indexed node vector can still produce a restriction that survives the unified leaf filter; every other pair is not
+// visited. Indices are positions in the non-data processing order, exactly the oooq user_map indices.
+struct oooq_prune_stats {
+    size_t nodes = 0;               // N: non-data nodes of the program
+    size_t top_level_calls = 0;     // calls of add_memory_dependency issued by the oooq loop (both directions counted)
+    size_t pairs_visited = 0;       // (a, b) pairs of the main loop that were processed
+    size_t inelig = 0;              // |I|
+    size_t tainted = 0;             // |T|
+    size_t sum_m = 0;               // sum_K |M(K)|
+    size_t sum_m2 = 0;              // sum_K |M(K)|^2
+    bool pruned = false;            // the pruner took effect in this run
+    std::string detail;             // census: type histograms of I and T (debug log only)
+    std::string why_not;            // reason for the fallback to the full enumeration (empty when pruned or no pruner)
+};
+// Stats of the last oooq_memory_dependencies::run on this thread (reset at the start of each run).
+const oooq_prune_stats& last_oooq_prune_stats();
+
+class oooq_pair_pruner {
+public:
+    virtual ~oooq_pair_pruner() = default;
+    // Builds the tables for the program. `order` = the non-data processing order. Returns false (and sets `why`) when the full enumeration must run.
+    virtual bool prepare(const program& p, const std::vector<program_node*>& order, std::string& why) = 0;
+    // a is in T: every partner b > a has to be visited
+    virtual bool tainted(unsigned a) const = 0;
+    // The pair (x, y) of the suspect loop may produce a surviving restriction
+    virtual bool keep(unsigned x, unsigned y) const = 0;
+    // Ascending, unique partners b > a of a (a is not tainted)
+    virtual void partners_after(unsigned a, std::vector<unsigned>& out) const = 0;
+    // Number of pairs of the main loop that partners_after / tainted would visit (census; O(visited))
+    virtual size_t count_kept_pairs() const = 0;
+    virtual void fill_census(oooq_prune_stats& st) const = 0;
+};
+
 class oooq_memory_dependencies : public memory_dependency_pass {
 public:
-    explicit oooq_memory_dependencies(const inorder_leaf_filter* leaf_filter = nullptr) : memory_dependency_pass("oooq_memory_dependencies") {
+    explicit oooq_memory_dependencies(const inorder_leaf_filter* leaf_filter = nullptr, oooq_pair_pruner* pruner = nullptr)
+        : memory_dependency_pass("oooq_memory_dependencies"),
+          m_pruner(pruner) {
         m_leaf_filter = leaf_filter;
     }
     void run(program& p) override;
+
+private:
+    oooq_pair_pruner* m_pruner = nullptr;
 };
 
 class class_lifetimes;
@@ -463,6 +502,8 @@ class storage_graph;
 // UIA-4: the leaf filter of the interval pool (unified_active(p)): same skip rule as above, with eligibility and classes taken from the
 // storage_graph. See fallback_boundary_memory_dependencies.cpp. Lifetime of the returned object: until the oooq pass has run.
 std::unique_ptr<inorder_leaf_filter> make_unified_leaf_filter(const program& p, const storage_graph& sg);
+// dev3: the pair pruner matching make_unified_leaf_filter (same eligibility and classes). Lifetime: until the oooq pass has run.
+std::unique_ptr<oooq_pair_pruner> make_unified_oooq_pair_pruner(const storage_graph& sg);
 
 // UIA-4 (S-A3b, A2): a filter that skips EVERY insertion and records the skipped pairs. Running oooq_memory_dependencies with it leaves the restrictions
 // untouched (insert_edge is the only writer, see add_memory_dependency) and yields the set S of entries an unfiltered oooq pass would insert.
