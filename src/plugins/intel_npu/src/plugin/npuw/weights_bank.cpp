@@ -5,6 +5,7 @@
 #include "weights_bank.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdlib>
 #include <iostream>
 #include <limits>
@@ -200,11 +201,20 @@ void appendStat(Bank::Statistics& stat, const TensorToAllocate& st) {
     stat.values["total_bytes"] += st.allocated_tensor.get_byte_size();
 }
 
-// PoC gate (HSD 22023555429): NPUW_WC_WEIGHTS=1 allocates NPU-only weights write-combined, i.e. not snooped by the NPU.
 static bool wc_weights_requested() {
     static const bool enabled = [] {
+        // NPUW_WC_WEIGHTS=1 allocates NPU-only weights write-combined, i.e. not snooped by the NPU.
+        // Default value or absent is write-combined enabled (1).
         const char* v = std::getenv("NPUW_WC_WEIGHTS");
-        return v != nullptr && std::string(v) == "1";
+        if (v == nullptr) {
+            // turn on by default
+            return true;
+        }
+        std::string wc_value(v);
+        std::transform(wc_value.begin(), wc_value.end(), wc_value.begin(), [](unsigned char c) {
+            return std::tolower(c);
+        });
+        return wc_value.empty() || wc_value == "1" || wc_value == "true" || wc_value == "yes";
     }();
     return enabled;
 }
