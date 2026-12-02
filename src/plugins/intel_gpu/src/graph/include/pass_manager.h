@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <functional>
+
 #include <fstream>
 #include <list>
 #include <memory>
@@ -449,6 +451,17 @@ struct oooq_prune_stats {
 };
 // Stats of the last oooq_memory_dependencies::run on this thread (reset at the start of each run).
 const oooq_prune_stats& last_oooq_prune_stats();
+
+#ifndef NDEBUG
+// Test hooks (Debug builds only), see oooq_unified_fixpoint_test.cpp.
+// force_full_path: the oooq pass never uses the pair solver of unified_pool and runs the full enumeration (the baseline of the differential tests).
+void set_oooq_force_full_path_for_test(bool force);
+bool oooq_force_full_path_for_test();
+// pre_pass_hook: called at the very beginning of every oooq_memory_dependencies::run (also of the recording trial run), e.g. to inject restrictions
+// that exist before oooq (P0). The hook must be idempotent.
+using oooq_pre_pass_hook = std::function<void(program&)>;
+void set_oooq_pre_pass_hook_for_test(oooq_pre_pass_hook fn);
+#endif
 
 class oooq_pair_pruner {
 public:

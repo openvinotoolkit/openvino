@@ -1,0 +1,583 @@
+// Copyright (C) 2018-2026 Intel Corporation
+// SPDX-License-Identifier: Apache-2.0
+//
+
+// Deviation 3 (S1'): under unified_pool the oooq closure is computed by an exact fixpoint solver instead of the O(N^2) enumeration of
+// node pairs (design 30, appendix A). The restrictions must be byte for byte the ones of the full enumeration.
+//
+// Baseline of every differential test here: the same program built with the Debug hook set_oooq_force_full_path_for_test(true) (the oooq pass
+// never takes the solver). Both builds get the same pre-pass injection of restrictions (P0), so the blocking logic (has_memory_dependency
+// truncation of the recursion) is exercised, too. Every Debug build of a unified_active program additionally checks
+// dedup(recorded calls of the full enumeration) == solver result inside prepare_memory_dependencies.
+//
+// SKIP means "not covered".
+#include "test_utils.h"
+
+#include "intel_gpu/graph/program.hpp"
+#include "intel_gpu/primitives/activation.hpp"
+#include "intel_gpu/primitives/concatenation.hpp"
+#include "intel_gpu/primitives/crop.hpp"
+#include "intel_gpu/primitives/data.hpp"
+#include "intel_gpu/primitives/eltwise.hpp"
+#include "intel_gpu/primitives/fully_connected.hpp"
+#include "intel_gpu/primitives/input_layout.hpp"
+#include "intel_gpu/primitives/lora.hpp"
+#include "intel_gpu/primitives/reshape.hpp"
+#include "intel_gpu/primitives/shape_of.hpp"
+#include "intel_gpu/primitives/softmax.hpp"
+#include "intel_gpu/runtime/internal_properties.hpp"
+
+#include "alias_analysis.h"
+#include "pass_manager.h"
+#include "program_node.h"
+#include "program_wrapper.h"
+
+#include <algorithm>
+#include <iostream>
+#include <map>
+#include <random>
+#include <set>
+#include <string>
+#include <vector>
+
+using namespace cldnn;
+using namespace ::tests;
+using ov::intel_gpu::MemoryOptMode;
+
+// The solver tests need the Debug hooks of the oooq pass (force full path, P0 injection): nothing is compiled in Release builds.
+#ifndef NDEBUG
+
+namespace {
+
+constexpr int64_t kC = 32;
+
+enum class mode { unified, legacy, ooo };
+
+ExecutionConfig make_cfg(engine& eng, mode m, const std::vector<std::string>& outputs = {}) {
+    ExecutionConfig cfg = get_test_default_config(eng);
+    cfg.set_property(ov::intel_gpu::optimize_data(true));
+    cfg.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    if (m == mode::ooo) {
+        // T-OOOQ: oneDNN forces the in-order queue unless a user property decides
+        cfg.set_user_property({ov::intel_gpu::use_onednn(false)}, ov::OptionVisibility::RELEASE_INTERNAL);
+        cfg.set_property(ov::intel_gpu::queue_type(QueueTypes::out_of_order));
+    } else {
+        cfg.set_property(ov::intel_gpu::queue_type(QueueTypes::in_order));
+    }
+    if (m == mode::unified) {
+        cfg.set_property(ov::intel_gpu::memory_optimization_mode(MemoryOptMode::unified_pool));
+    }
+    if (!outputs.empty()) {
+        cfg.set_property(ov::intel_gpu::custom_outputs(outputs));
+    }
+    return cfg;
+}
+
+bool ocl_only(engine& eng) {
+    return eng.type() == engine_types::ocl && eng.runtime_type() == runtime_types::ocl;
+}
+
+// restrictions by node id (uids differ between programs)
+std::string memdeps_by_id(program& prog) {
+    std::map<size_t, std::string> id_of;
+    for (const auto* n : prog.get_processing_order())
+        id_of[n->get_unique_id()] = n->id();
+    std::string s;
+    for (const auto* n : prog.get_processing_order()) {
+        std::vector<std::string> ids;
+        for (auto uid : n->get_memory_dependencies()) {
+            auto it = id_of.find(uid);
+            ids.push_back(it == id_of.end() ? "?" + std::to_string(uid) : it->second);
+        }
+        std::sort(ids.begin(), ids.end());
+        s += n->id() + ":";
+        for (const auto& i : ids)
+            s += i + ",";
+        s += "\n";
+    }
+    return s;
+}
+
+struct flag_census {
+    size_t nodes = 0, cbo = 0, rs = 0, cbo_rs = 0, concat_cbo_rs = 0, reused = 0, shape_of_users = 0, suspects = 0;
+    void add(program& p) {
+        for (const auto* n : p.get_processing_order()) {
+            if (n->is_type<data>())
+                continue;
+            nodes++;
+            cbo += n->can_be_optimized();
+            rs += n->is_runtime_skippable();
+            cbo_rs += n->can_be_optimized() && n->is_runtime_skippable();
+            concat_cbo_rs += n->is_type<concatenation>() && n->can_be_optimized() && n->is_runtime_skippable();
+            reused += onednn_eltwise_fusing_helpers::get_reused_eltwmem_idx_post_freeze(*n) != -1;
+            for (const auto* u : n->get_users())
+                shape_of_users += u->is_type<shape_of>();
+            size_t nc = 0;
+            for (const auto& d : n->get_dependencies())
+                nc += !d.first->is_constant();
+            suspects += nc > 1;
+        }
+    }
+};
+
+// ---- Debug hooks ------------------------------------------------------------------------------------------------------------------------
+struct hook_guard {
+    ~hook_guard() {
+        set_oooq_force_full_path_for_test(false);
+        set_oooq_pre_pass_hook_for_test(nullptr);
+    }
+};
+
+// Injects P0: random ordered pairs (one direction or both) between the non-data nodes, plus explicitly named pairs. Idempotent and
+// deterministic (it is also called by the recording trial run and by the real pass of the same program).
+oooq_pre_pass_hook make_p0_hook(uint64_t seed, double density, std::vector<std::pair<std::string, std::string>> named = {}) {
+    return [seed, density, named](program& p) {
+        std::vector<program_node*> nodes;
+        for (auto* n : p.get_processing_order()) {
+            if (!n->is_type<data>())
+                nodes.push_back(n);
+        }
+        std::mt19937_64 rng(seed);
+        std::uniform_real_distribution<double> u(0.0, 1.0);
+        for (size_t i = 0; i < nodes.size(); ++i) {
+            for (size_t j = i + 1; j < nodes.size(); ++j) {
+                if (u(rng) >= density)
+                    continue;
+                const double dir = u(rng);
+                if (dir < 0.4 || dir >= 0.7)
+                    nodes[i]->add_memory_dependency(*nodes[j]);
+                if (dir >= 0.4)
+                    nodes[j]->add_memory_dependency(*nodes[i]);
+            }
+        }
+        for (const auto& pr : named) {
+            if (p.has_node(pr.first) && p.has_node(pr.second))
+                p.get_node(pr.first).add_memory_dependency(p.get_node(pr.second));
+        }
+    };
+}
+
+struct build_result {
+    std::string memdeps;
+    oooq_prune_stats stats;
+    flag_census census;
+    std::shared_ptr<program> prog;
+};
+
+build_result build(engine& eng, const topology& t, const ExecutionConfig& cfg, bool force_full, const oooq_pre_pass_hook& p0) {
+    hook_guard g;
+    set_oooq_force_full_path_for_test(force_full);
+    set_oooq_pre_pass_hook_for_test(p0);
+    build_result r;
+    r.prog = program::build_program(eng, t, cfg);
+    r.stats = last_oooq_prune_stats();
+    r.memdeps = memdeps_by_id(*r.prog);
+    r.census.add(*r.prog);
+    return r;
+}
+
+// full enumeration vs solver for one (topology, config, P0) combination
+void expect_same(engine& eng, const topology& t, const ExecutionConfig& cfg, const oooq_pre_pass_hook& p0, const std::string& what, flag_census* acc = nullptr,
+                 build_result* fast_out = nullptr) {
+    build_result full, fast;
+    try {
+        full = build(eng, t, cfg, true, p0);
+        fast = build(eng, t, cfg, false, p0);
+    } catch (const std::exception& e) {
+        FAIL() << what << ": exception " << e.what();
+    }
+    EXPECT_EQ(full.memdeps, fast.memdeps) << what;
+    EXPECT_FALSE(full.stats.pruned) << what << ": the forced full enumeration must not use the solver";
+    if (acc != nullptr)
+        acc->add(*fast.prog);
+    if (fast_out != nullptr)
+        *fast_out = std::move(fast);
+}
+
+// ---- random DAG generator -----------------------------------------------------------------------------------------------------------------
+struct value {
+    std::string id;
+    std::vector<int64_t> shape;
+};
+
+struct gen_result {
+    topology t;
+    std::vector<std::string> ids;
+};
+
+gen_result gen_topology(engine& eng, uint64_t seed, bool dynamic, int ops) {
+    gen_result g;
+    std::mt19937_64 rng(seed);
+    auto pick = [&](size_t n) {
+        return static_cast<size_t>(rng() % n);
+    };
+    std::vector<value> vals;
+    int id = 0;
+    auto next_id = [&](const char* pfx) {
+        auto s = std::string(pfx) + std::to_string(id++);
+        g.ids.push_back(s);
+        return s;
+    };
+    const ov::PartialShape in_shape = dynamic ? ov::PartialShape{-1, kC, 4, 4} : ov::PartialShape{1, kC, 4, 4};
+    for (int k = 0; k < 2; ++k) {
+        auto n = next_id("in");
+        g.t.add(input_layout(n, layout{in_shape, data_types::f32, format::bfyx}));
+        vals.push_back({n, {1, kC, 4, 4}});
+    }
+    {
+        auto m = eng.allocate_memory(layout{ov::PartialShape{1, kC, 4, 4}, data_types::f32, format::bfyx});
+        mem_lock<float> l(m, get_test_stream());
+        for (size_t i = 0; i < l.size(); i++)
+            l[i] = 0.5f;
+        g.t.add(data("const0", m));
+    }
+    auto same_shape = [&](const value& v) {
+        std::vector<size_t> r;
+        for (size_t i = 0; i < vals.size(); ++i) {
+            if (vals[i].shape == v.shape)
+                r.push_back(i);
+        }
+        return r;
+    };
+    for (int o = 0; o < ops; ++o) {
+        const value v = vals[pick(vals.size())];
+        const auto kind = pick(10);
+        const int64_t c = v.shape[1];
+        const bool plain4 = v.shape == std::vector<int64_t>{1, c, 4, 4};
+        if (kind <= 2) {
+            auto n = next_id("act");
+            g.t.add(activation(n, input_info(v.id), (o % 2) ? activation_func::abs : activation_func::relu));
+            vals.push_back({n, v.shape});
+        } else if (kind <= 4) {
+            auto cand = same_shape(v);
+            const auto& w = vals[cand[pick(cand.size())]];
+            auto n = next_id("sum");
+            g.t.add(eltwise(n, {input_info(v.id), input_info(w.id)}, eltwise_mode::sum));
+            vals.push_back({n, v.shape});
+        } else if (kind == 5 || kind == 6) {
+            auto cand = same_shape(v);
+            const size_t k = 2 + pick(2);
+            std::vector<input_info> ins{input_info(v.id)};
+            for (size_t i = 1; i < k; ++i)
+                ins.emplace_back(vals[cand[pick(cand.size())]].id);
+            if (c * static_cast<int64_t>(k) > 4 * kC)
+                continue;
+            auto n = next_id("cat");
+            g.t.add(concatenation(n, ins, 1));
+            auto shp = v.shape;
+            shp[1] = c * static_cast<int64_t>(k);
+            vals.push_back({n, shp});
+        } else if (kind == 7) {
+            if (dynamic || !plain4 || c < 2 * kC)
+                continue;
+            const int64_t off = (pick(2) == 0) ? 0 : c / 2;
+            auto n = next_id("crop");
+            g.t.add(crop(n, input_info(v.id), tensor(1, static_cast<int32_t>(c / 2), 4, 4), tensor(0, static_cast<int32_t>(off), 0, 0)));
+            auto shp = v.shape;
+            shp[1] = c / 2;
+            vals.push_back({n, shp});
+        } else if (kind == 8) {
+            auto n = next_id("rsh");
+            const bool to_flat = plain4;
+            const std::vector<int64_t> shp = to_flat ? std::vector<int64_t>{1, c, 1, 16} : std::vector<int64_t>{1, c, 4, 4};
+            if (!to_flat && v.shape != std::vector<int64_t>{1, c, 1, 16})
+                continue;
+            if (dynamic) {
+                g.t.add(reshape(n,
+                                input_info(v.id),
+                                true,
+                                std::vector<int64_t>{0, c, shp[2], shp[3]},
+                                ov::PartialShape{-1, c, shp[2], shp[3]},
+                                reshape::reshape_mode::base));
+            } else {
+                g.t.add(reshape(n, input_info(v.id), tensor(1, static_cast<int32_t>(c), static_cast<int32_t>(shp[3]), static_cast<int32_t>(shp[2]))));
+            }
+            vals.push_back({n, shp});
+        } else {
+            auto n = next_id("so");
+            g.t.add(shape_of(n, input_info(v.id), data_types::i32));
+        }
+    }
+    return g;
+}
+
+}  // namespace
+
+// Random DAGs, static and dynamic, with and without P0 injection.
+TEST(oooq_unified_fixpoint, random_dag_differential_static) {
+    auto& eng = get_test_engine();
+    if (!ocl_only(eng))
+        GTEST_SKIP() << "the interval pool (unified_active) requires the OCL backend (uncovered)";
+    flag_census acc;
+    size_t unified_cases = 0;
+    for (uint64_t seed = 1; seed <= 16; ++seed) {
+        auto g = gen_topology(eng, seed, false, 12 + static_cast<int>(seed % 9));
+        for (const double dens : {0.0, 0.08, 0.35}) {
+            build_result fast;
+            expect_same(eng, g.t, make_cfg(eng, mode::unified), make_p0_hook(seed * 7919, dens), "static seed=" + std::to_string(seed) + " dens=" + std::to_string(dens), &acc, &fast);
+            unified_cases += fast.prog->get_storage_graph() != nullptr && fast.prog->get_storage_graph()->unified_active();
+        }
+    }
+    std::cout << "[fixpoint] static census: nodes=" << acc.nodes << " cbo=" << acc.cbo << " rs=" << acc.rs << " cbo&rs=" << acc.cbo_rs << " reused=" << acc.reused
+              << " shape_of_users=" << acc.shape_of_users << " suspects=" << acc.suspects << " unified_cases=" << unified_cases << std::endl;
+    EXPECT_GT(unified_cases, 0u) << "no program was unified_active";
+    EXPECT_GT(acc.cbo, 0u) << "the random graphs never produced a can_be_optimized node";
+    EXPECT_GT(acc.suspects, 0u);
+    EXPECT_GT(acc.shape_of_users, 0u);
+}
+
+TEST(oooq_unified_fixpoint, random_dag_differential_dynamic) {
+    auto& eng = get_test_engine();
+    if (!ocl_only(eng))
+        GTEST_SKIP() << "the interval pool (unified_active) requires the OCL backend (uncovered)";
+    flag_census acc;
+    size_t built = 0;
+    for (uint64_t seed = 101; seed <= 112; ++seed) {
+        auto g = gen_topology(eng, seed, true, 12 + static_cast<int>(seed % 7));
+        for (const double dens : {0.0, 0.2}) {
+            try {
+                expect_same(eng, g.t, make_cfg(eng, mode::unified), make_p0_hook(seed * 104729, dens), "dynamic seed=" + std::to_string(seed) + " dens=" + std::to_string(dens), &acc);
+                built++;
+            } catch (const std::exception& e) {
+                GTEST_SKIP() << "dynamic random graph could not be built here: " << e.what() << " (uncovered)";
+            }
+        }
+    }
+    std::cout << "[fixpoint] dynamic census: nodes=" << acc.nodes << " cbo=" << acc.cbo << " rs=" << acc.rs << " cbo&rs=" << acc.cbo_rs
+              << " concat_cbo_rs=" << acc.concat_cbo_rs << " builds=" << built << std::endl;
+    EXPECT_GT(built, 0u);
+}
+
+// Counter example 1 of appendix A (directed P0): s -> y -> {u, w -> x}; y is a can_be_optimized reshape. P0 = {(x, y)} only: the expansion of (x, y)
+// into deps(y) = {s} must not happen, so x and s do not restrict each other. A solver that treats G as undirected would add (x, s) / (s, x).
+static topology counter_example_1(bool index0_variant) {
+    topology t;
+    t.add(input_layout("in", layout{ov::PartialShape{1, kC, 4, 4}, data_types::f32, format::bfyx}));
+    if (!index0_variant) {
+        t.add(activation("s", input_info("in"), activation_func::relu));
+        t.add(reshape("y", input_info("s"), tensor(1, kC, 16, 1)));
+        t.add(activation("u", input_info("y"), activation_func::abs));
+        t.add(activation("w", input_info("y"), activation_func::relu));
+        t.add(activation("x", input_info("w"), activation_func::abs));
+    } else {
+        // s is the PO index 0 node (the input itself); y is a view of it
+        t.add(reshape("y", input_info("in"), tensor(1, kC, 16, 1)));
+        t.add(activation("yy", input_info("y"), activation_func::abs));
+        t.add(activation("w", input_info("in"), activation_func::relu));
+        t.add(activation("x", input_info("w"), activation_func::abs));
+        t.add(activation("u", input_info("w"), activation_func::abs));
+    }
+    return t;
+}
+
+TEST(oooq_unified_fixpoint, counter_example_1_directed_blocking) {
+    auto& eng = get_test_engine();
+    if (!ocl_only(eng))
+        GTEST_SKIP() << "the interval pool requires the OCL backend (uncovered)";
+    for (const bool v0 : {false, true}) {
+        const std::string s = v0 ? "in" : "s";
+        for (const bool both : {false, true}) {
+            std::vector<std::pair<std::string, std::string>> named{{"x", "y"}};
+            if (both)
+                named.emplace_back("y", "x");
+            build_result fast;
+            expect_same(eng, counter_example_1(v0), make_cfg(eng, mode::unified), make_p0_hook(0, 0.0, named),
+                        std::string("counter example 1 index0=") + (v0 ? "1" : "0") + " both_directions=" + (both ? "1" : "0"), nullptr, &fast);
+            const auto& prog = *fast.prog;
+            if (std::getenv("OV_FIXPOINT_DUMP")) {
+                for (const auto* n : prog.get_processing_order())
+                    std::cout << "  " << n->id() << " type=" << n->get_primitive()->type_string() << " cbo=" << n->can_be_optimized() << " rs=" << n->is_runtime_skippable() << std::endl;
+            }
+            if (!prog.get_node("y").can_be_optimized()) {
+                std::cout << "[fixpoint] counter example 1: y is not can_be_optimized, the targeted expansion path is not exercised (uncovered)" << std::endl;
+                continue;
+            }
+            if (!both) {
+                // characterization of the full enumeration (the differential above ties the solver to it)
+                EXPECT_FALSE(prog.get_node("x").has_memory_dependency(static_cast<uint32_t>(prog.get_node(s).get_unique_id())))
+                    << "x gained a restriction on " << s << " although (x, y) was blocked";
+            }
+        }
+    }
+}
+
+// Counter example 2 of appendix A (kappa suppression): two static can_be_optimized crops of one producer that are not runtime skippable. For the
+// pair (cropA, cropB) the expansion must not happen (cond1), a node-set approximation would expand deps(cropB).
+TEST(oooq_unified_fixpoint, counter_example_2_kappa_suppression) {
+    auto& eng = get_test_engine();
+    if (!ocl_only(eng))
+        GTEST_SKIP() << "the interval pool requires the OCL backend (uncovered)";
+    topology t;
+    t.add(input_layout("in", layout{ov::PartialShape{1, 2 * kC, 4, 4}, data_types::f32, format::bfyx}));
+    t.add(activation("P", input_info("in"), activation_func::relu));
+    t.add(crop("cropA", input_info("P"), tensor(1, static_cast<int32_t>(kC), 4, 4), tensor(0, 0, 0, 0)));
+    t.add(crop("cropB", input_info("P"), tensor(1, static_cast<int32_t>(kC), 4, 4), tensor(0, static_cast<int32_t>(kC), 0, 0)));
+    t.add(eltwise("J", {input_info("cropA"), input_info("cropB")}, eltwise_mode::sum));
+    t.add(activation("tailK", input_info("J"), activation_func::abs));
+    for (const double dens : {0.0, 0.3}) {
+        build_result fast;
+        expect_same(eng, t, make_cfg(eng, mode::unified), make_p0_hook(5, dens), "kappa", nullptr, &fast);
+        const auto& prog = *fast.prog;
+        if (std::getenv("OV_FIXPOINT_DUMP")) {
+            for (const auto* n : prog.get_processing_order())
+                std::cout << "  " << n->id() << " type=" << n->get_primitive()->type_string() << " cbo=" << n->can_be_optimized() << " rs=" << n->is_runtime_skippable() << std::endl;
+        }
+        const bool kappa_form = prog.get_node("cropA").can_be_optimized() && !prog.get_node("cropA").is_runtime_skippable() && prog.get_node("cropB").can_be_optimized() &&
+                                !prog.get_node("cropB").is_runtime_skippable();
+        if (!kappa_form)
+            std::cout << "[fixpoint] kappa case: the crops are not (cbo, !rs) here, the suppression path is not exercised (uncovered)" << std::endl;
+    }
+}
+
+// users clause, suspect segment, shape_of user edge, cbo/rs chains over an input, past_outputs (custom outputs in the middle of the graph)
+TEST(oooq_unified_fixpoint, structure_cases) {
+    auto& eng = get_test_engine();
+    if (!ocl_only(eng))
+        GTEST_SKIP() << "the interval pool requires the OCL backend (uncovered)";
+    const layout l{ov::PartialShape{1, kC, 4, 4}, data_types::f32, format::bfyx};
+    // P has users {shape_of (not in the bitmap), a, c}; (a -> b) and (c -> d) are siblings that merge in J (suspect node)
+    topology t1;
+    t1.add(input_layout("in", l));
+    t1.add(activation("P", input_info("in"), activation_func::relu));
+    t1.add(shape_of("so", input_info("P"), data_types::i32));
+    t1.add(activation("a", input_info("P"), activation_func::abs));
+    t1.add(activation("b", input_info("a"), activation_func::relu));
+    t1.add(activation("c", input_info("P"), activation_func::relu));
+    t1.add(activation("d", input_info("c"), activation_func::abs));
+    t1.add(eltwise("J", {input_info("b"), input_info("d")}, eltwise_mode::sum));
+    t1.add(activation("K", input_info("J"), activation_func::abs));
+    // reshape chain on an input (cbo views over input_layout) feeding a concat
+    topology t2;
+    t2.add(input_layout("in", l));
+    t2.add(input_layout("second", l));
+    t2.add(reshape("r1", input_info("in"), tensor(1, kC, 16, 1)));
+    t2.add(activation("a0", input_info("r1"), activation_func::relu));
+    t2.add(reshape("r2", input_info("a0"), tensor(1, kC, 4, 4)));
+    t2.add(activation("a1", input_info("r2"), activation_func::relu));
+    t2.add(activation("a2", input_info("second"), activation_func::abs));
+    t2.add(concatenation("cat", {input_info("a1"), input_info("a2")}, 1));
+    t2.add(activation("tail", input_info("cat"), activation_func::abs));
+    flag_census acc;
+    for (const double dens : {0.0, 0.25}) {
+        expect_same(eng, t1, make_cfg(eng, mode::unified), make_p0_hook(11, dens), "users/suspect/shape_of", &acc);
+        // past_outputs: an output in the middle of the graph
+        expect_same(eng, t1, make_cfg(eng, mode::unified, {"b", "K"}), make_p0_hook(12, dens), "custom output b", &acc);
+        expect_same(eng, t2, make_cfg(eng, mode::unified), make_p0_hook(13, dens), "reshape chain + in-place concat", &acc);
+        expect_same(eng, t2, make_cfg(eng, mode::unified, {"r2", "cat"}), make_p0_hook(14, dens), "reshape chain with outputs", &acc);
+    }
+    EXPECT_GT(acc.shape_of_users, 0u);
+    EXPECT_GT(acc.suspects, 0u);
+    EXPECT_GT(acc.cbo, 0u);
+}
+
+// dynamic in-place concat and cbo + runtime skippable nodes
+TEST(oooq_unified_fixpoint, dynamic_concat_and_runtime_skippable) {
+    auto& eng = get_test_engine();
+    if (!ocl_only(eng))
+        GTEST_SKIP() << "the interval pool requires the OCL backend (uncovered)";
+    const layout dl{ov::PartialShape{-1, kC, 4, 4}, data_types::f32, format::bfyx};
+    topology t;
+    t.add(input_layout("in", dl));
+    t.add(input_layout("in2", dl));
+    t.add(activation("a1", input_info("in"), activation_func::relu));
+    t.add(activation("a2", input_info("in2"), activation_func::abs));
+    t.add(concatenation("cat", {input_info("a1"), input_info("a2")}, 1));
+    t.add(activation("tail", input_info("cat"), activation_func::abs));
+    flag_census acc;
+    for (const double dens : {0.0, 0.3}) {
+        expect_same(eng, t, make_cfg(eng, mode::unified), make_p0_hook(21, dens), "dynamic concat", &acc);
+    }
+    std::cout << "[fixpoint] dynamic concat: cbo=" << acc.cbo << " cbo&rs=" << acc.cbo_rs << " concat_cbo_rs=" << acc.concat_cbo_rs << std::endl;
+    if (acc.concat_cbo_rs == 0)
+        std::cout << "[fixpoint] no cbo+rs concat was formed (the concat expansion entry is not exercised here; uncovered)" << std::endl;
+}
+
+// oneDNN in-place sum (reused eltwise dependency)
+#ifdef ENABLE_ONEDNN_FOR_GPU
+TEST(oooq_unified_fixpoint, onednn_sum_reused_eltwise) {
+    auto& eng = get_test_engine();
+    if (!ocl_only(eng))
+        GTEST_SKIP() << "the interval pool requires the OCL backend (uncovered)";
+    if (!eng.get_device_info().supports_immad)
+        GTEST_SKIP() << "oneDNN sum post-op requires supports_immad (not covered)";
+    auto cmem = [&](const ov::PartialShape& shape, float v) {
+        auto m = eng.allocate_memory(layout{shape, data_types::f32, format::bfyx});
+        mem_lock<float> lk(m, get_test_stream());
+        for (size_t i = 0; i < lk.size(); i++)
+            lk[i] = v;
+        return m;
+    };
+    topology t;
+    t.add(input_layout("in", layout{ov::PartialShape{16, 32}, data_types::f32, format::bfyx}));
+    t.add(data("w0", cmem(ov::PartialShape{32, 32}, 0.01f)));
+    t.add(fully_connected("s0", input_info("in"), "w0"));
+    std::string s = "s0";
+    for (int b = 0; b < 4; ++b) {
+        const std::string pre = "b" + std::to_string(b);
+        t.add(activation(pre + "_a0", input_info(s), activation_func::relu));
+        t.add(activation(pre + "_a1", input_info(pre + "_a0"), activation_func::abs));
+        t.add(data(pre + "_w", cmem(ov::PartialShape{32, 32}, 0.01f)));
+        t.add(fully_connected(pre + "_p", input_info(pre + "_a1"), pre + "_w"));
+        t.add(eltwise(pre + "_res", input_info(pre + "_p"), input_info(s), eltwise_mode::sum));
+        s = pre + "_res";
+    }
+    t.add(softmax("out", input_info(s), 1));
+    flag_census acc;
+    for (const double dens : {0.0, 0.15}) {
+        expect_same(eng, t, make_cfg(eng, mode::unified), make_p0_hook(31, dens), "oneDNN sum chain", &acc);
+    }
+    if (acc.reused == 0) {
+        GTEST_SKIP() << "no oneDNN in-place sum was formed (uncovered)";
+    }
+}
+#endif
+
+// lora: the program contains a lora node (lossy memoization): the solver must not be used; the result is the full enumeration
+TEST(oooq_unified_fixpoint, lora_program_uses_the_full_enumeration) {
+    auto& eng = get_test_engine();
+    if (!ocl_only(eng))
+        GTEST_SKIP() << "the interval pool requires the OCL backend (uncovered)";
+    topology t;
+    t.add(input_layout("main", layout{ov::PartialShape{1, 1, 256}, data_types::f32, format::bfyx}));
+    t.add(input_layout("input", layout{ov::PartialShape{1, 1, 128}, data_types::f32, format::bfyx}));
+    t.add(input_layout("a", layout{ov::PartialShape{16, 128}, data_types::f32, format::bfyx}));
+    t.add(input_layout("alpha", layout{ov::PartialShape{1, 16}, data_types::f32, format::bfyx}));
+    t.add(input_layout("b", layout{ov::PartialShape{256, 16}, data_types::f32, format::bfyx}));
+    t.add(activation("fc_like", input_info("main"), activation_func::relu));
+    t.add(lora("lora", {input_info("fc_like"), input_info("input"), input_info("a"), input_info("alpha"), input_info("b")}, true));
+    t.add(activation("O", input_info("lora"), activation_func::abs));
+    build_result fast;
+    try {
+        (void)program::build_program(eng, t, make_cfg(eng, mode::unified));
+    } catch (const std::exception& e) {
+        GTEST_SKIP() << "lora hand graph cannot be built here: " << e.what() << " (uncovered)";
+    }
+    expect_same(eng, t, make_cfg(eng, mode::unified), make_p0_hook(41, 0.0), "lora", nullptr, &fast);
+    EXPECT_FALSE(fast.stats.pruned) << "a program with lora must not take the solver";
+}
+
+// OOOQ and LEGACY never take the solver (white box): the pass runs without a pruner object.
+TEST(oooq_unified_fixpoint, ooo_and_legacy_do_not_use_the_solver) {
+    auto& eng = get_test_engine();
+    if (!ocl_only(eng))
+        GTEST_SKIP() << "the OCL backend is required (uncovered)";
+    auto g = gen_topology(eng, 77, false, 16);
+    for (const mode m : {mode::legacy, mode::ooo}) {
+        build_result fast;
+        expect_same(eng, g.t, make_cfg(eng, m), make_p0_hook(77, 0.1), m == mode::ooo ? "ooo" : "legacy", nullptr, &fast);
+        EXPECT_FALSE(fast.stats.pruned);
+        EXPECT_TRUE(fast.stats.why_not.empty()) << "no pruner is constructed outside unified_active: " << fast.stats.why_not;
+        if (m == mode::ooo) {
+            EXPECT_EQ(fast.prog->get_config().get_queue_type(), QueueTypes::out_of_order) << "the OOOQ variant must really run out of order";
+        }
+    }
+}
+
+// LEGACY finding of the design review (design 30, appendix A, not fixed here): with s -> y, y -> u, y -> w -> x and y a static can_be_optimized output
+// reorder (is_output + requires_reinterpret, C-P2-1 shape), past_outputs puts (x, y) into P0, which truncates the oooq recursion; x then has y's uid in
+// its restriction but not s's, although y is an output view living on the block of s. Reading of the code only, not reproduced.
+TEST(oooq_unified_fixpoint, DISABLED_past_outputs_truncates_output_view_protection) {
+    FAIL() << "characterization not written (registered per the Pre-0 closure rule)";
+}
+
+#endif  // NDEBUG

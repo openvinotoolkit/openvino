@@ -66,14 +66,38 @@ protected:
 
 thread_local oooq_prune_stats g_last_stats;
 
+#ifndef NDEBUG
+bool g_force_full_path = false;
+oooq_pre_pass_hook g_pre_pass_hook;
+#endif
+
 }  // namespace
 
 const oooq_prune_stats& cldnn::last_oooq_prune_stats() {
     return g_last_stats;
 }
 
+#ifndef NDEBUG
+void cldnn::set_oooq_force_full_path_for_test(bool force) {
+    g_force_full_path = force;
+}
+
+bool cldnn::oooq_force_full_path_for_test() {
+    return g_force_full_path;
+}
+
+void cldnn::set_oooq_pre_pass_hook_for_test(oooq_pre_pass_hook fn) {
+    g_pre_pass_hook = std::move(fn);
+}
+#endif
+
 void oooq_memory_dependencies::run(program& p) {
     OV_ITT_SCOPED_TASK(ov::intel_gpu::itt::domains::intel_gpu_plugin, "pass::OooqMemoryDependencies");
+#ifndef NDEBUG
+    if (g_pre_pass_hook) {
+        g_pre_pass_hook(p);
+    }
+#endif
     // For oooq memory dependencies nodes A and B can't share memory if
     // processing_num(A) < processing_num(B) and there is no path from A to B.
 
