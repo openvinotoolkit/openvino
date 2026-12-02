@@ -48,7 +48,7 @@ std::optional<std::string> ISection::get_individual_runtime_requirements() const
     return std::nullopt;
 }
 
-void ISection::set_id(const SectionID& id) const {
+void ISection::set_id(const SectionID& id) {
     OPENVINO_ASSERT(!m_id.has_value(),
                     "Attempted to set an instance ID to a section that already had one. Section type: ",
                     m_type,

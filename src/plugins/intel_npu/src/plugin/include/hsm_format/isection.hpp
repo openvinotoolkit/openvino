@@ -112,13 +112,13 @@ private:
      * denotes, by convention, the order in which the sections of the given type have been registered within the writing
      * queue.
      */
-    void set_id(const SectionID& id) const;
+    void set_id(const SectionID& id);
 
     SectionType m_type;
     /**
      * @note This value exists only if the current section has been added to a blob sections registry.
      */
-    mutable std::optional<SectionID> m_id;
+    std::optional<SectionID> m_id;
     /**
      * @brief The alignment requirements of the payload within the blob
      */
