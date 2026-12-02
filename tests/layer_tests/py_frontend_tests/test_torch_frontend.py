@@ -3578,9 +3578,14 @@ class TestConvertModelDynamo:
         from openvino import compile_model, convert_model
         from openvino.frontend.pytorch.fx_decoder import TorchFXPythonDecoder
 
-        class Model(torch.nn.Module):
-            def forward(self, values):
-                return values["a-b"].sum() + values["a_b"].sum() + values["a_b_1"].sum()
+        if as_keyword:
+            class Model(torch.nn.Module):
+                def forward(self, *, values):
+                    return values["a-b"].sum() + values["a_b"].sum() + values["a_b_1"].sum()
+        else:
+            class Model(torch.nn.Module):
+                def forward(self, values):
+                    return values["a-b"].sum() + values["a_b"].sum() + values["a_b_1"].sum()
 
         model = Model()
         values = {key: torch.ones(size, 3) for key, size in zip(("a-b", "a_b", "a_b_1"), (3, 4, 5))}
@@ -3598,7 +3603,8 @@ class TestConvertModelDynamo:
         values[key] = torch.ones(7, 3)
         actual = compile_model(converted, "CPU", default_cfg)(
             {port_name: values[key].numpy() for port_name, key in zip(names, values)})[0]
-        np.testing.assert_array_equal(actual, model(values).numpy())
+        expected = model(values=values) if as_keyword else model(values)
+        np.testing.assert_array_equal(actual, expected.numpy())
 
     def test_nested_input_alias_rejects_changed_export_names(self, monkeypatch):
         from openvino import convert_model

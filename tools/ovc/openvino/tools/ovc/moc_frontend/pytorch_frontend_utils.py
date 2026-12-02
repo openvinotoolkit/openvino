@@ -261,7 +261,8 @@ def get_pytorch_decoder(model, example_inputs, args):
             if input_specs and any(spec.name for spec in input_specs):
                 input_names = [param.name for param in signature.parameters.values()
                                if param.kind in (inspect.Parameter.POSITIONAL_ONLY,
-                                                 inspect.Parameter.POSITIONAL_OR_KEYWORD)]
+                                                 inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                                                 inspect.Parameter.KEYWORD_ONLY)]
             if input_specs and not isinstance(inputs, dict):
                 if any(param.kind == inspect.Parameter.VAR_POSITIONAL for param in signature.parameters.values()):
                     positional_inputs = inputs if isinstance(inputs, (list, tuple)) else (inputs,)

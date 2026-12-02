@@ -64,7 +64,7 @@ class TestTorchConvertModel(TestConvertModel):
             return flattenize_structure(inputs)
 
     def convert_model_impl(self, model_obj):
-        mode = getattr(self, "mode", "export")
+        mode = getattr(self, "mode", "trace")
         if mode == "export":
             export_kwargs = {}
             if getattr(self, "dynamo_input", None):
