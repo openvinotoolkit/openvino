@@ -36,10 +36,12 @@ protected:
     static constexpr size_t E = 8, N = 256, K = 512, G = 128, TOP_K = 2;
 
     // Expert weight codes with one scale per (expert, row, group of G); also returns the decompressed values.
-    static void make_weights(ov::element::Type wt, ov::Tensor& codes, ov::Tensor& scales, std::vector<float>& dense, float& zp) {
+    // zp_override > 0 replaces the format's zero point (1 for u2, 0.5 for u1).
+    static void make_weights(ov::element::Type wt, ov::Tensor& codes, ov::Tensor& scales, std::vector<float>& dense, float& zp,
+                             float zp_override = 0.f) {
         std::mt19937 rng(7);
         const uint32_t levels = wt == ov::element::u2 ? 3 : 2;
-        zp = wt == ov::element::u2 ? 1.0f : 0.5f;
+        zp = zp_override > 0.f ? zp_override : (wt == ov::element::u2 ? 1.0f : 0.5f);
         codes = ov::Tensor(wt, ov::Shape{E, N, K / G, G});
         scales = ov::Tensor(ov::element::f32, ov::Shape{E, N, K / G, 1});
         auto* c = static_cast<uint8_t*>(codes.data());
@@ -167,6 +169,50 @@ TEST_P(GatherMatmulLowBit, MatchesDecompressedWeights) {
         max_diff = std::max(max_diff, std::fabs(ref.data<float>()[i] - got.data<float>()[i]));
     }
     EXPECT_LE(max_diff, 0.02f * max_ref) << "max |diff| " << max_diff << " vs max |ref| " << max_ref;
+}
+
+// u2 codes {0, 1, 2} with a fractional zero point are not ternary: the ternary kernels hard-code a zero point of 1, so
+// the model must stay on the generic path and still match its decompressed weights. A zero point check that truncates
+// 1.5 to 1 (int64 cast) would route it to the ternary kernels and give (code - 1) * scale instead of (code - 1.5) * scale.
+TEST_F(GatherMatmulLowBit, FractionalU2ZeroPointIsNotTernary) {
+    for (const size_t tokens : {size_t{1}, size_t{32}}) {
+        ov::Tensor codes, scales;
+        std::vector<float> dense;
+        float zp = 0;
+        make_weights(ov::element::u2, codes, scales, dense, zp, 1.5f);
+        ASSERT_EQ(zp, 1.5f);
+        const auto final_shape = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{3}, {int64_t(E), int64_t(N), int64_t(K)});
+        const auto compressed = make_model(ov::decomposition::low_precision_dequantize(std::make_shared<ov::op::v0::Constant>(codes),
+                                                                                       std::make_shared<ov::op::v0::Constant>(scales),
+                                                                                       ov::op::v0::Constant::create(ov::element::f32, ov::Shape{}, {zp}),
+                                                                                       final_shape));
+        ov::Tensor dense_t(ov::element::f32, ov::Shape{E, N, K});
+        std::copy(dense.begin(), dense.end(), dense_t.data<float>());
+        const auto reference = make_model(std::make_shared<ov::op::v0::Constant>(dense_t));
+        std::mt19937 rng(13);
+        std::normal_distribution<float> act(0.f, 1.f);
+        ov::Tensor a(ov::element::f32, ov::Shape{1, tokens, K});
+        for (size_t i = 0; i < a.get_size(); ++i) {
+            a.data<float>()[i] = act(rng);
+        }
+        ov::Tensor ids(ov::element::i32, ov::Shape{tokens, TOP_K});
+        for (size_t t = 0; t < tokens; ++t) {
+            for (size_t k = 0; k < TOP_K; ++k) {
+                ids.data<int32_t>()[t * TOP_K + k] = static_cast<int32_t>((t * 3 + k * 5) % E);
+            }
+        }
+        uint64_t ref_mem = 0, got_mem = 0;
+        const auto ref = run(reference, a, ids, ref_mem);
+        const auto got = run(compressed, a, ids, got_mem);
+        ASSERT_EQ(got.get_shape(), ref.get_shape());
+        float max_ref = 0.f, max_diff = 0.f;
+        for (size_t i = 0; i < ref.get_size(); ++i) {
+            max_ref = std::max(max_ref, std::fabs(ref.data<float>()[i]));
+            max_diff = std::max(max_diff, std::fabs(ref.data<float>()[i] - got.data<float>()[i]));
+        }
+        // (code - 1) instead of (code - 1.5) shifts every output by 0.5 * sum(scale * a): far beyond this bound.
+        EXPECT_LE(max_diff, 0.02f * max_ref) << "T=" << tokens << " max |diff| " << max_diff << " vs max |ref| " << max_ref;
+    }
 }
 
 INSTANTIATE_TEST_SUITE_P(smoke_GatherMatmulLowBit,
