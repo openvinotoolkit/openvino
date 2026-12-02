@@ -106,11 +106,21 @@ OutputVector translate_flash_attn_ext(const NodeContext& context) {
 
     ov::Output<ov::Node> mask_sliced, res;
     if (has_mask) {
-        auto zero = ov::op::v0::Constant::create(ov::element::i64, {1}, {0});
-        auto one = ov::op::v0::Constant::create(ov::element::i64, {1}, {1});
-        auto two = ov::op::v0::Constant::create(ov::element::i64, {1}, {2});
-        auto token_len = get_dimensions(q, {token_axis});
-        mask_sliced = std::make_shared<ov::op::v8::Slice>(context.get_input(3), zero, token_len, one, two);
+        auto mask = context.get_input(3);
+        const bool is_swa = context.get_attribute<bool>("is_swa", false) ||
+                            context.get_input_names()[3].find("swa") != std::string::npos;
+        const std::string mask_name = is_swa ? "KQ_mask_swa_sliced" : "KQ_mask_sliced";
+        if (context.get_attribute<bool>("explicit_mask", false)) {
+            mask_sliced = mask;
+        } else if (context.has_input(mask_name)) {
+            mask_sliced = context.get_input(mask_name);
+        } else {
+            auto zero = ov::op::v0::Constant::create(ov::element::i64, {1}, {0});
+            auto one = ov::op::v0::Constant::create(ov::element::i64, {1}, {1});
+            auto two = ov::op::v0::Constant::create(ov::element::i64, {1}, {2});
+            auto token_len = get_dimensions(q, {token_axis});
+            mask_sliced = std::make_shared<ov::op::v8::Slice>(mask, zero, token_len, one, two);
+        }
 
         if (mask_sliced.get_element_type() != sdpa_type) {
             mask_sliced = std::make_shared<ov::op::v0::Convert>(mask_sliced, sdpa_type);
