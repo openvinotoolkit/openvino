@@ -133,6 +133,17 @@ Running the application with the `-help` option yields the following usage messa
 single-image-test.exe: Usage: Release\single-image-test.exe[<options>]
 
   Flags from C:\Users\mdoronin\work\applications.ai.vpu-accelerators.vpux-plugin\tools\single-image-test\main.cpp:
+    -align_min_overlap (Optional. With --align_outputs: minimum fraction (0..1)
+      of the reference keypoints (per image) that must be shared with the
+      output, and of the reference matches that must be found in the output.
+      The test fails when either fraction is below this value. 0 disables the
+      check.) type: double default: 0
+    -align_outputs (Optional. Align the keypoints / matches / match-scores
+      outputs of a LightGlue-style model before the 'nrmse' or 'cosim' metric
+      is applied. Three output names separated by ';' in this order:
+      '<keypoints>;<matches>;<match_scores>', e.g.
+      'keypoints;matches;/matcher/Reshape_2_output_0'.) type: string
+      default: ""
     -apply_soft_max (Apply SoftMax for 'nrmse' mode) type: bool default: false
     -box_tolerance (Box tolerance for 'detection' mode. Can be a single value
       or per-layer: 'layer1:0.01;layer2:0.02') type: string default: "0.000100"
@@ -280,6 +291,37 @@ single-image-test.exe: Usage: Release\single-image-test.exe[<options>]
       separated list of output layers) type: string default: ""
     -top_k (Top K parameter for 'classification' mode) type: uint32 default: 1
 ```
+
+### Comparing keypoint / match outputs (`--align_outputs`)
+
+Models such as SuperPoint + LightGlue return keypoints, matches (indices into the keypoints) and match scores, ordered by
+score. On different devices near-tied entries swap places and a few keypoints at the selection cutoff differ, so a
+position-by-position `nrmse` or `cosim` mostly measures that reordering. `--align_outputs` aligns the three outputs
+first, then runs the chosen metric (`--mode nrmse` or `--mode cosim`) on the aligned tensors:
+
+1. **Keypoints**: per image, the `(x, y)` coordinates present in both the output and the reference are kept.
+2. **Matches**: a match is kept when both of its endpoints are shared keypoints. Each is keyed by its two coordinate pairs,
+   and the matches present on both sides are kept.
+3. **Scores**: the scores of those matches, in the same order on both sides.
+
+The aligned keypoint and match tensors hold the shared coordinates, so their metric is 0 (NRMSE) or 100% (cosim) by
+construction; the information is in the printed overlap fractions. The aligned scores tensor is where output and reference
+can differ. The tool prints the counts per stage, the rank shift of the shared keypoints and the Pearson correlation of the
+aligned scores. Use NRMSE or the Pearson value for the scores: the cosine of all-positive scores is high even for
+unrelated values. The reference may have a different number of matches than the output.
+
+```
+single-image-test.exe --network model.xml --override_model_batch_size 2 \
+    --input "a.bin|b.bin" --img_as_bin --img_bin_precision FP16 --device NPU --config config.conf \
+    --run_test --ref_dir <dir with the CPU reference blobs> --blob_name_prefix <prefix> \
+    --align_outputs "keypoints;matches;/matcher/Reshape_2_output_0" --align_min_overlap 0.95 \
+    --mode nrmse --nrmse_loss_threshold 0.06 -il NCHW -ip FP16
+```
+
+The three names are the output names printed in the `Compare "..."` lines. The match outputs must hold the real match
+count (not a padded maximum); the tool prints the shapes it compares and a warning if they look padded. For a trustworthy
+reference, run the CPU with `INFERENCE_PRECISION_HINT f32` in its config file: the CPU plugin's default precision may be
+bfloat16 on some machines.
 
 For example, to run inference with mobilenet-v2 model on Intel® Core™ Ultra NPU on Windows 11 OS, run the commands below:
 
