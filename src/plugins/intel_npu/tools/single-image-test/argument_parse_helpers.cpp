@@ -108,6 +108,24 @@ DEFINE_string(nrmse_prefill_seq_len_size, "",
         "e.g. 'present.0.key:7;present.0.value:7;Result_logits:7'. Used together with "
         "--nrmse_prefill_seq_len_axis. If either flag is missing for a given layer, the full tensor "
         "is compared.");
+DEFINE_string(sorted_pair_keys, "",
+        "Optional. For 'sorted_nrmse' mode: semicolon-separated 'values_output:keys_output' pairs. Each values "
+        "output is treated as records whose keys are in the paired output (e.g. TopK values and indices). "
+        "Records are matched by key and sorted before NRMSE and cosine are computed. Outputs not listed are "
+        "compared with the plain NRMSE.");
+DEFINE_string(align_outputs, "",
+        "Optional. Align the keypoints / matches / match-scores outputs of a LightGlue-style model before the "
+        "'nrmse' or 'cosim' metric is applied. Three output names separated by ';' in this order: "
+        "'<keypoints>;<matches>;<match_scores>', e.g. "
+        "'keypoints;matches;/matcher/Reshape_2_output_0'. Keypoints ([2,K,2], coordinates) are intersected between "
+        "output and reference; matches ([N,3] = batch,idx0,idx1) are kept when both endpoints are shared "
+        "keypoints and are keyed by their two coordinate pairs; the scores of the matches present on both sides "
+        "are then compared. The three outputs are replaced by the aligned tensors, so the chosen metric runs on "
+        "them. The reference row count may differ from the output row count.");
+DEFINE_double(align_min_overlap, 0.0,
+        "Optional. With --align_outputs: minimum fraction (0..1) of the reference keypoints (per image) that must "
+        "be shared with the output, and of the reference matches that must be found in the output. The test fails "
+        "when either fraction is below this value. 0 disables the check.");
 DEFINE_string(l2norm_threshold, std::to_string(metric_defaults::l2norm_threshold),
         "Threshold for 'l2norm' mode. Can be a single value or per-layer: 'layer1:1.0;layer2:2.0'");
 DEFINE_string(l2norm_dequant_scale, "",
@@ -202,6 +220,10 @@ void utils::parseCommandLine(int argc, char* argv[]) {
             std::cout << "    Tolerance:        " << FLAGS_raw_tolerance << std::endl;
         } else if (strEq(FLAGS_mode, "cosim")) {
             std::cout << "    Threshold:        " << FLAGS_cosim_threshold << std::endl;
+            if (!FLAGS_align_outputs.empty()) {
+                std::cout << "    Align outputs:    " << FLAGS_align_outputs << std::endl;
+                std::cout << "    Min overlap:      " << FLAGS_align_min_overlap << std::endl;
+            }
         } else if (strEq(FLAGS_mode, "psnr")) {
             std::cout << "    Reference:        " << FLAGS_psnr_reference << std::endl;
             std::cout << "    Tolerance:        " << FLAGS_psnr_tolerance << std::endl;
@@ -214,6 +236,10 @@ void utils::parseCommandLine(int argc, char* argv[]) {
             std::cout << "    mAP Threshold:     " << FLAGS_map_threshold << std::endl;
         } else if (strEq(FLAGS_mode, "nrmse")) {
             std::cout << "    Threshold:        " << FLAGS_nrmse_loss_threshold << std::endl;
+            if (!FLAGS_align_outputs.empty()) {
+                std::cout << "    Align outputs:    " << FLAGS_align_outputs << std::endl;
+                std::cout << "    Min overlap:      " << FLAGS_align_min_overlap << std::endl;
+            }
             if (!FLAGS_nrmse_prefill_seq_len_axis.empty() || !FLAGS_nrmse_prefill_seq_len_size.empty()) {
                 std::cout << "    Prefill seq-len axis: " << FLAGS_nrmse_prefill_seq_len_axis << std::endl;
                 std::cout << "    Prefill seq-len size: " << FLAGS_nrmse_prefill_seq_len_size << std::endl;
