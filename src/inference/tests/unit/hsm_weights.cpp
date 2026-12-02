@@ -11,6 +11,7 @@
 #include <sstream>
 #include <string>
 #include <tuple>
+#include <type_traits>
 
 #include "common_test_utils/test_assertions.hpp"
 #include "openvino/runtime/hsm_deferred_writer.hpp"
@@ -53,6 +54,10 @@ std::string text_of(const ov::AlignedBuffer& buffer) {
 const std::string weights_bytes{"\x00\x01\x7f\x80\xfe\xff", 6};
 
 }  // namespace
+
+static_assert(
+    std::is_convertible_v<decltype(&hsm::decode_weights), hsm::SectionDecoder<std::shared_ptr<ov::AlignedBuffer>>>,
+    "decode_weights must be usable as a SectionDecoder<std::shared_ptr<ov::AlignedBuffer>>.");
 
 TEST(HsmWeightsTest, round_trips_weights) {
     const auto encoded = collect(hsm::WeightsEncoder{write(weights_bytes)});
@@ -214,30 +219,12 @@ TEST(HsmWeightsTest, empty_section_decodes_to_null_buffer) {
     EXPECT_EQ(*decoded, nullptr);
 }
 
-TEST(HsmWeightsTest, decode_is_zero_copy_and_keeps_source_blob_alive) {
-    auto blob = buffer_of(weights_bytes);
-    const auto* const data = blob->data();
-    const auto section = section_of(*blob);
-
-    auto decoded = hsm::decode_weights(section, blob);
-    ASSERT_TRUE(decoded);
-    EXPECT_EQ((*decoded)->data(), data);
-
-    const std::weak_ptr<ov::AlignedBuffer> source = blob;
-    blob.reset();
-    EXPECT_FALSE(source.expired());
-    EXPECT_EQ(text_of(**decoded), weights_bytes);
-
-    decoded.reset();
-    EXPECT_TRUE(source.expired());
-}
-
-TEST(HsmWeightsTest, decode_copies_without_source_blob) {
+TEST(HsmWeightsTest, decode_is_zero_copy_for_addressable_section) {
     const auto blob = buffer_of(weights_bytes);
 
     const auto decoded = hsm::decode_weights(section_of(*blob));
     ASSERT_TRUE(decoded);
-    EXPECT_NE((*decoded)->data(), blob->data());
+    EXPECT_EQ((*decoded)->data(), blob->data());
     EXPECT_EQ(text_of(**decoded), weights_bytes);
 }
 
@@ -248,7 +235,7 @@ TEST(HsmWeightsTest, decodes_stream_section) {
     entry.size = weights_bytes.size();
     const hsm::Section section{entry, stream, std::streampos{0}};
 
-    const auto decoded = hsm::decode_weights(section, buffer_of("unused"));
+    const auto decoded = hsm::decode_weights(section);
     ASSERT_TRUE(decoded);
     EXPECT_EQ(text_of(**decoded), weights_bytes);
 }

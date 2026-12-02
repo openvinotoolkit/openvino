@@ -11,6 +11,7 @@
 #include "openvino/runtime/hsm_model_id_codec.hpp"
 #include "openvino/runtime/hsm_model_struct.hpp"
 #include "openvino/runtime/hsm_weights.hpp"
+#include "openvino/runtime/shared_buffer.hpp"
 
 namespace ov::template_plugin {
 
@@ -54,7 +55,14 @@ void set_model(HsmReaderHandler& handler, const runtime::hsm::Section& section) 
 void set_weights(HsmReaderHandler& handler, const runtime::hsm::Section& section) {
     // An empty section means "no weights embedded" (weightless) - a null buffer represents that, matching
     // check_mandatory_sections()/read_hsm_blob()'s "falsy means absent" convention.
-    handler.m_weights = runtime::hsm::decode_weights(section, handler.m_source_blob).value_or(nullptr);
+    auto weights = runtime::hsm::decode_weights(section).value_or(nullptr);
+    if (weights && handler.m_source_blob) {
+        // The view must keep the blob alive: the compiled model uses the weights after the import.
+        weights = std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(weights->data(),
+                                                                                          weights->size(),
+                                                                                          handler.m_source_blob);
+    }
+    handler.m_weights = std::move(weights);
 }
 
 void set_compile_options(HsmReaderHandler& handler, const runtime::hsm::Section& section) {

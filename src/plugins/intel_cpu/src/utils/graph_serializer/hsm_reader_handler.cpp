@@ -19,6 +19,7 @@
 #include "openvino/runtime/hsm_model_struct.hpp"
 #include "openvino/runtime/hsm_reader.hpp"
 #include "openvino/runtime/hsm_weights.hpp"
+#include "openvino/runtime/shared_buffer.hpp"
 #include "utils/graph_serializer/hsm_common.hpp"
 #include "utils/graph_serializer/serializer.hpp"
 
@@ -69,7 +70,14 @@ const std::map<uint32_t, HsmReaderHandler::Decoder> HsmReaderHandler::s_decoders
      [](HsmReaderHandler& handler, const runtime::hsm::Section& section) {
          // TODO: a mapped blob can prefetch these pages here so that reading a cold file overlaps the rest of the
          // import.
-         handler.weights = check_buffer(runtime::hsm::decode_weights(section, handler.m_source_blob));
+         auto weights = check_buffer(runtime::hsm::decode_weights(section));
+         if (weights && handler.m_source_blob) {
+             // The view must keep the blob alive: the compiled model uses the weights after the import.
+             weights = std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(weights->data(),
+                                                                                               weights->size(),
+                                                                                               handler.m_source_blob);
+         }
+         handler.weights = std::move(weights);
      }},
 };
 

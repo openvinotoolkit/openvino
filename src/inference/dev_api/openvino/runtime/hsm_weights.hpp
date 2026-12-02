@@ -71,16 +71,13 @@ private:
 };
 
 /**
- * @brief Returns the section as a buffer: a zero-copy view of the section when it is addressable and
- * @p source_blob is given, otherwise an owned copy.
- * @param section Section to decode; its tag must be #weights_tag.
- * @param source_blob The buffer the container was opened from; the view keeps it alive, since the weights are used
- * long after the import that decoded them.
+ * @brief Returns the section as a buffer: a zero-copy view when it is addressable, valid as long as the container
+ * passed to Reader::open() is alive, otherwise an owned copy.
+ * @note The weights are used long after the import that decoded them, so the caller keeps the container alive for
+ * a view, e.g. by wrapping it in a buffer that owns the container.
  * @return The weights, a null buffer if the section is empty, or `std::nullopt` if it cannot be read.
  */
-OPENVINO_RUNTIME_API std::optional<std::shared_ptr<ov::AlignedBuffer>> decode_weights(
-    const Section& section,
-    std::shared_ptr<ov::AlignedBuffer> source_blob = nullptr);
+OPENVINO_RUNTIME_API std::optional<std::shared_ptr<ov::AlignedBuffer>> decode_weights(const Section& section);
 
 }  // namespace v1
 }  // namespace ov::runtime::hsm

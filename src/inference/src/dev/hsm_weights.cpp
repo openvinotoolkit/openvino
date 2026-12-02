@@ -96,16 +96,14 @@ size_t WeightsEncoder::size() const {
     return run(m_producer, {});
 }
 
-std::optional<std::shared_ptr<ov::AlignedBuffer>> decode_weights(const Section& section,
-                                                                 std::shared_ptr<ov::AlignedBuffer> source_blob) {
+std::optional<std::shared_ptr<ov::AlignedBuffer>> decode_weights(const Section& section) {
     if (section.size() == 0) {
         return std::shared_ptr<ov::AlignedBuffer>{};
     }
-    if (const auto view = section.view(); source_blob && !view.empty()) {
-        return std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(
-            const_cast<std::byte*>(view.data()),
-            view.size(),
-            std::move(source_blob));
+    if (const auto view = section.view(); !view.empty()) {
+        return std::make_shared<ov::SharedBuffer<std::nullptr_t>>(const_cast<std::byte*>(view.data()),
+                                                                  view.size(),
+                                                                  nullptr);
     }
     auto buffer = std::make_shared<ov::AlignedBuffer>(section.size());
     return section.read(buffer->data()) ? std::optional(std::move(buffer)) : std::nullopt;
