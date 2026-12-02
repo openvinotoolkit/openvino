@@ -1,0 +1,50 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-02-11-37-21-000-46870108244",
+  "timestamp": "2026-12-02T11:37:21Z",
+  "run_id": "46870108244",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/46870108244",
+  "workflow_name": "Windows Conditional Compilation (VS 2022, Python 3.11)",
+  "commit_sha": "82a68ada4b031aa4da7eb2e621f494283f600431",
+  "pr_number": "39447",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/39447",
+  "author": "not_found",
+  "category": "Infrastructure",
+  "title": "Windows CC build fails with linker out-of-memory errors under high parallelism",
+  "signature": "Windows Release build runs out of memory - compiler fatal error C1060 (out of heap space) and linker fatal error LNK1102 (out of memory) under high parallelism|Infrastructure",
+  "signature_hash": "80cfa127185fbf3e",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Build_And_Run_Collect_Mode",
+      "conclusion": "failure",
+      "symptom": "Ninja/CMake build fails: multiple link.exe invocations (pyopenvino, ov_op_conformance_tests, ov_gpu_unit_tests, ov_subgraphs_dumper, ov_subgraphs_dumper_tests, ov_transformations_tests, ov_api_conformance_tests, openvino_intel_npu_vm_runtime) all fail with 'LINK : fatal error LNK1102: out of memory', causing 'ninja: build stopped: subcommand failed.'"
+    },
+    {
+      "name": "ci/gha_overall_status_windows_cc",
+      "conclusion": "failure",
+      "symptom": "Overall status check fails because the upstream Build_And_Run_Collect_Mode job failed ('Check status of all jobs' exits 1)."
+    }
+  ],
+  "key_errors": [
+    "LINK: command \"...link.exe /nologo @CMakeFiles\\pyopenvino.Release.rsp /out:...\\_pyopenvino.cp311-win_amd64.pyd ... /MANIFEST:EMBED,ID=2\" failed (exit code 1102) with the following output:",
+    "LINK : fatal error LNK1102: out of memory",
+    "FAILED: C:/actions-runner/_work/openvino/openvino/openvino/bin/intel64/Release/ov_op_conformance_tests.exe",
+    "LINK : fatal error LNK1102: out of memory",
+    "FAILED: C:/actions-runner/_work/openvino/openvino/openvino/bin/intel64/Release/ov_gpu_unit_tests.exe",
+    "LINK : fatal error LNK1102: out of memory",
+    "LINK : /LTCG specified but no code generation required; remove /LTCG from the link command line to improve linker performance",
+    "ninja: build stopped: subcommand failed.",
+    "##[error]Process completed with exit code 1."
+  ],
+  "root_cause": "This is at least the 31st recurrence of a previously-diagnosed, unresolved pattern (signature_hash 80cfa127185fbf3e), first recorded 2026-11-03T07:07:04Z and recurring nearly daily since, most recently 2026-12-01T11:22:00Z. The Windows Conditional Compilation build runs many link.exe invocations concurrently (ninja's default parallelism on the Windows runner), and once the build reaches the large set of test/tool targets (pyopenvino, ov_op_conformance_tests, ov_gpu_unit_tests, ov_subgraphs_dumper(_tests), ov_transformations_tests, ov_api_conformance_tests, openvino_intel_npu_vm_runtime), several link.exe processes run simultaneously and each needs substantial working-set memory for /INCREMENTAL:NO /OPT:REF /OPT:ICF full-image linking of large static libraries. On the runner's available RAM this concurrent linking exhausts process/address-space resources, producing cascading LNK1102 'out of memory' failures once the first link saturates memory headroom for the rest. The commit that triggered this run (82a68ada4, PR #39447, a small GPU legacy-broadcasting fix limited to src/plugins/intel_gpu) does not touch build configuration, CMake link flags, or parallelism settings, so it is not the cause -- it is simply the commit unlucky enough to run on a resource-constrained Windows CC runner.",
+  "reproduction_steps": "N/A - not reliably reproducible outside the specific Windows CI runner's memory/CPU constraints. Locally, building the full windows_conditional_compilation CMake target set with ninja -j<high-parallelism> on a machine with limited RAM (comparable to the GitHub-hosted Windows runner, e.g. 7-14 GB) while linking Release configuration with /OPT:REF /OPT:ICF /INCREMENTAL:NO for the listed large targets can reproduce intermittent LNK1102 failures.",
+  "recommended_actions": [
+    "Reduce ninja/CMake link-step parallelism on the Windows CC job (e.g., via CMAKE_JOB_POOLS or -j limits specifically for the link pool) so fewer link.exe processes run concurrently, independent of compile-step parallelism.",
+    "Investigate moving to incremental or thin linking for non-shipping test/tool targets (ov_*_tests, ov_subgraphs_dumper, openvino_intel_npu_vm_runtime) to reduce per-link memory footprint, since these are not the primary conditional-compilation deliverable.",
+    "Evaluate whether all of pyopenvino, the conformance test suites and vm_runtime truly need to be built in the Collect-Mode CC job; trimming unnecessary targets from this job would reduce peak concurrent memory pressure.",
+    "Escalate to CI infrastructure owners: this is a 31-occurrence, month-old unresolved recurring blocker on the Windows CC workflow; a corrective PR (link job-pool limit or runner memory increase) is overdue."
+  ],
+  "prevention_strategies": "Add an explicit CMake JOB_POOLS constraint capping concurrent link.exe invocations on memory-constrained Windows runners, decoupled from compiler parallelism. Monitor peak memory usage during the link phase of the Windows CC job and alert before it regresses further. Consider splitting the Collect-Mode CC job's test/tool target set across multiple jobs/matrix legs to lower peak concurrent linker memory.",
+  "historical_context": "Exact recurrence (signature_hash 80cfa127185fbf3e) of at least 30 prior investigations beginning 2026-11-03T07:07:04Z, most recently 2026-12-01T11:22:00Z, all diagnosing the identical Windows Release build linker out-of-memory failure (LNK1102, and sometimes compiler C1060) under high link-step parallelism on the Windows Conditional Compilation job. No corrective PR (reduced link parallelism, runner resize, or target trimming) has landed in this span despite near-daily recurrence across unrelated commits and PRs."
+}
