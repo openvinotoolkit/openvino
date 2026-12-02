@@ -4,16 +4,16 @@
 
 #pragma once
 
-#include <mutex>
 #include <atomic>
+#include <mutex>
 #include <unordered_map>
 #include <vector>
 
-#include "intel_gpu/graph/les_context.hpp"
-#include "lookahead_router.hpp"
-#include "les_predictor.hpp"
-#include "moe_lookahead_prefetcher.hpp"
 #include "../expert_weight_providers.hpp"
+#include "intel_gpu/graph/les_context.hpp"
+#include "les_predictor.hpp"
+#include "lookahead_router.hpp"
+#include "moe_lookahead_prefetcher.hpp"
 
 namespace ov::intel_gpu::ocl::moe {
 
@@ -45,9 +45,15 @@ public:
     void shutdown() noexcept;
     void build_once(cldnn::network& network);
     const LookaheadLayerDesc* get_next_layer(const cldnn::primitive_inst* current_moe) const;
-    ExpertPrefetcher& prefetcher() { return *m_prefetcher; }
-    uint64_t epoch() const { return m_epoch; }
-    const std::vector<cldnn::program::les_router_link>& links() const { return m_links; }
+    ExpertPrefetcher& prefetcher() {
+        return *m_prefetcher;
+    }
+    uint64_t epoch() const {
+        return m_epoch;
+    }
+    const std::vector<cldnn::program::les_router_link>& links() const {
+        return m_links;
+    }
 
     void enter(const cldnn::primitive_id& id);
     void recover();
@@ -57,17 +63,14 @@ public:
     void pause_for_prefill();
     // Program-owned partial OTD weight allocations can belong to only one active LES context.
     void claim_otd_weight_buffers(const RoutedWeightViews& weights);
-    std::shared_ptr<IExpertWeightProvider> bind(const cldnn::primitive_id& id,
-                                               std::shared_ptr<IExpertWeightProvider> provider);
+    std::shared_ptr<IExpertWeightProvider> bind(const cldnn::primitive_id& id, std::shared_ptr<IExpertWeightProvider> provider);
 
     Prediction prediction(const cldnn::primitive_id& id) const {
         auto found = m_predictions.find(id);
         return found == m_predictions.end() ? Prediction{} : found->second;
     }
 
-    void predict(const LookaheadLayerDesc& next_layer,
-                 const cldnn::memory::ptr& hidden,
-                 const cldnn::event::ptr& ready);
+    void predict(const LookaheadLayerDesc& next_layer, const cldnn::memory::ptr& hidden, const cldnn::event::ptr& ready);
     void prefetch(const cldnn::primitive_inst* current_moe);
     // Stores the layer input as the "previous token" half of its predictor head; a no-op without a predictor.
     void update_previous(const cldnn::primitive_id& id, const cldnn::memory::ptr& hidden, const std::vector<cldnn::event::ptr>& ready);
@@ -104,7 +107,6 @@ private:
     struct Recall {
         uint64_t matched = 0;
         uint64_t selections = 0;
-        uint64_t steps = 0;
     };
     std::unordered_map<size_t, Recall> m_recall;
     std::unique_ptr<ExpertPrefetcher> m_prefetcher;

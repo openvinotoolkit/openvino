@@ -4,7 +4,6 @@
 
 #include "moe_lookahead_registry.hpp"
 
-#include <cstdlib>
 #include <iostream>
 #include <limits>
 #include <sstream>
@@ -17,14 +16,6 @@ namespace ov::intel_gpu::ocl::moe {
 namespace {
 std::mutex otd_weight_buffer_mutex;
 std::unordered_map<const void*, const LookaheadContext*> otd_weight_buffer_owners;
-
-uint64_t recall_trace_limit() {
-    static const uint64_t limit = [] {
-        const char* value = std::getenv("OV_GPU_LES_STEP_TRACE");
-        return value != nullptr ? std::strtoull(value, nullptr, 10) : 0ULL;
-    }();
-    return limit;
-}
 }  // namespace
 
 LookaheadContext::LookaheadContext(cldnn::network& network) : m_network(network), m_compute_stream(network.get_stream_ptr()) {
@@ -360,40 +351,23 @@ void LookaheadContext::predict(const LookaheadLayerDesc& next_layer, const cldnn
 
 void LookaheadContext::record_recall(const cldnn::primitive_id& id, const std::vector<uint32_t>& actual) {
     const auto layer = m_predictor_layers.find(id);
-    if (layer == m_predictor_layers.end()) {
-        return;
-    }
-    auto& recall = m_recall[layer->second];
-    const bool trace = ++recall.steps <= recall_trace_limit();
     const auto prediction = m_predictions.find(id);
-    if (prediction == m_predictions.end() || prediction->second.epoch != m_epoch || !prediction->second.cpu_indices) {
-        if (trace) {
-            std::ostringstream message;
-            message << "LES_RECALL_TRACE layer=" << layer->second << " step=" << recall.steps << " matched=-1 selections=" << actual.size() << '\n';
-            std::cerr << message.str();
-        }
+    if (layer == m_predictor_layers.end() || prediction == m_predictions.end() || prediction->second.epoch != m_epoch || !prediction->second.cpu_indices) {
         return;
     }
     prediction->second.prediction_ready->wait();
     const auto& predicted = *prediction->second.cpu_indices;
+    auto& recall = m_recall[layer->second];
     recall.selections += actual.size();
     const size_t predicted_k = m_predictor->top_k();
     const size_t tokens = predicted.size() / predicted_k;
     OPENVINO_ASSERT(tokens && actual.size() % tokens == 0, "Invalid LES recall row count");
     const size_t actual_k = actual.size() / tokens;
-    uint64_t matched = 0;
     for (size_t index = 0; index < actual.size(); ++index) {
         const auto first = predicted.begin() + index / actual_k * predicted_k;
         if (std::find(first, first + predicted_k, actual[index]) != first + predicted_k) {
-            ++matched;
+            ++recall.matched;
         }
-    }
-    recall.matched += matched;
-    if (trace) {
-        std::ostringstream message;
-        message << "LES_RECALL_TRACE layer=" << layer->second << " step=" << recall.steps << " matched=" << matched << " selections=" << actual.size()
-                << '\n';
-        std::cerr << message.str();
     }
 }
 

@@ -5,7 +5,6 @@
 #include "lru_cache.hpp"
 
 #include <algorithm>
-#include <array>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -61,15 +60,6 @@ static uint64_t now_ns() {
     return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
 }
 
-// Number of leading partition_3way() calls per cache to trace, 0 when disabled
-static uint64_t step_trace_limit() {
-    static const uint64_t limit = [] {
-        const char* value = std::getenv("OV_GPU_LES_STEP_TRACE");
-        return metrics_enabled() && value != nullptr ? std::strtoull(value, nullptr, 10) : 0ULL;
-    }();
-    return limit;
-}
-
 void LRUCache::DurationStats::add(uint64_t ns) {
     ++count;
     sum_ns += ns;
@@ -98,9 +88,7 @@ LRUCache::~LRUCache() {
         timing << "LES_PREFETCH_TIMING layer=" << (m_name.empty() ? "-" : m_name) << " need_resident=" << need_resident
                << " need_prefetch_ready=" << need_prefetch_ready << " need_prefetch_copying=" << need_prefetch_copying
                << " need_prefetch_queued=" << need_prefetch_queued << " need_demand_inflight=" << need_demand_inflight << " need_missing=" << need_missing
-               << " prefetch_cancelled=" << prefetch_cancelled << " wrong_prefetch_done=" << wrong_prefetch_done
-               << " wrong_prefetch_copying=" << wrong_prefetch_copying << " wrong_prefetch_queued=" << wrong_prefetch_queued
-               << " wrong_prefetch_evicted=" << wrong_prefetch_evicted << ' ' << format_stats("prefetch_queue", prefetch_queue) << ' '
+               << " prefetch_cancelled=" << prefetch_cancelled << ' ' << format_stats("prefetch_queue", prefetch_queue) << ' '
                << format_stats("prefetch_transfer", prefetch_transfer) << ' ' << format_stats("demand_queue", demand_queue) << ' '
                << format_stats("demand_transfer", demand_transfer) << ' ' << format_stats("prefetch_late", prefetch_late) << ' '
                << format_stats("prefetch_lead", prefetch_lead) << '\n';
@@ -176,7 +164,6 @@ std::optional<LRUCache::Partition> LRUCache::partition_3way(const std::vector<ui
     }
     std::unordered_set<uint32_t> waiting;
     std::unordered_set<uint32_t> classified;
-    std::array<uint64_t, 6> step{};  // resident, prefetch ready, copying, queued, demand in flight, missing
     for (size_t pair = 0; pair < topk_ids.size(); ++pair) {
         const auto expert = topk_ids[pair];
         auto node = m_map.at(Key{expert});
@@ -184,27 +171,22 @@ std::optional<LRUCache::Partition> LRUCache::partition_3way(const std::vector<ui
             auto& timing = node->timing;
             if (missing.count(expert)) {
                 ++need_missing;
-                ++step[5];
             } else if (node->state.loading) {
                 if (!timing.prefetch) {
                     ++need_demand_inflight;
-                    ++step[4];
                 } else {
                     ++(node->state.copying ? need_prefetch_copying : need_prefetch_queued);
-                    ++step[node->state.copying ? 2 : 3];
                 }
                 if (!timing.demand_ns) {
                     timing.demand_ns = demand_ns;
                 }
             } else if (node->unused_prefetch) {
                 ++need_prefetch_ready;
-                ++step[1];
                 if (timing.complete_ns) {
                     prefetch_lead.add(demand_ns - timing.complete_ns);
                 }
             } else {
                 ++need_resident;
-                ++step[0];
             }
         }
         result.slots.push_back(node->lru_expert_no);
@@ -234,43 +216,6 @@ std::optional<LRUCache::Partition> LRUCache::partition_3way(const std::vector<ui
         demand_ready += result.ready_pairs.size();
         demand_inflight += result.inflight_pairs.size();
         demand_missing += result.missing_pairs.size();
-        std::array<uint64_t, 4> wrong{};  // done, copying, queued, evicted
-        std::array<uint64_t, 5> used{};
-        std::array<uint64_t, 5> unused{};
-        for (const auto& [expert, state] : m_prediction_states) {
-            const bool is_used = classified.count(expert) != 0;
-            ++(is_used ? used : unused)[state];
-            if (state != 2 || is_used) {
-                continue;
-            }
-            const auto found = m_map.find(Key{expert});
-            ++wrong[found == m_map.end() ? 3 : !found->second->state.loading ? 0 : found->second->state.copying ? 1 : 2];
-        }
-        wrong_prefetch_done += wrong[0];
-        wrong_prefetch_copying += wrong[1];
-        wrong_prefetch_queued += wrong[2];
-        wrong_prefetch_evicted += wrong[3];
-        if (++m_partition_calls <= step_trace_limit()) {
-            std::ostringstream trace;
-            trace << "LES_STEP_TRACE layer=" << (m_name.empty() ? "-" : m_name) << " step=" << m_partition_calls << " rows=" << topk_ids.size()
-                  << " experts=" << classified.size() << " resident=" << step[0] << " prefetch_ready=" << step[1] << " prefetch_copying=" << step[2]
-                  << " prefetch_queued=" << step[3] << " demand_inflight=" << step[4] << " missing=" << step[5]
-                  << " prefetch_issued=" << prefetch_loads - m_traced_prefetch_loads
-                  << " prefetch_cancelled=" << prefetch_cancelled - m_traced_prefetch_cancelled << " predicted_seen=" << m_prediction_states.size();
-            static constexpr std::array<const char*, 5> names{"resident", "loading", "issued", "over_quota", "no_victim"};
-            for (size_t state = 0; state < names.size(); ++state) {
-                trace << " used_predicted_" << names[state] << '=' << used[state];
-            }
-            for (size_t state = 0; state < names.size(); ++state) {
-                trace << " unused_predicted_" << names[state] << '=' << unused[state];
-            }
-            trace << " wrong_prefetch_done=" << wrong[0] << " wrong_prefetch_copying=" << wrong[1] << " wrong_prefetch_queued=" << wrong[2]
-                  << " wrong_prefetch_evicted=" << wrong[3] << '\n';
-            std::cerr << trace.str();
-        }
-        m_prediction_states.clear();
-        m_traced_prefetch_loads = prefetch_loads;
-        m_traced_prefetch_cancelled = prefetch_cancelled;
     }
     return result;
 }
@@ -281,16 +226,8 @@ std::optional<LRUCache::Load> LRUCache::reserve_speculative(uint32_t expert_id,
                                                             const std::vector<uint32_t>& predicted_experts) {
     std::lock_guard<std::mutex> lock(m_mutex);
     const auto existing = m_map.find(Key{expert_id});
-    const auto note = [&](uint8_t state) {
-        if (metrics_enabled()) {
-            m_prediction_states.emplace(expert_id, state);
-        }
-    };
     if (metrics_enabled() && existing != m_map.end() && m_filled_list[existing->second->lru_expert_no]) {
         ++prefetch_resident;
-    }
-    if (existing != m_map.end()) {
-        note(m_filled_list[existing->second->lru_expert_no] ? 0 : 1);
     }
     if (top_k >= m_max_total_experts || existing != m_map.end()) {
         return std::nullopt;
@@ -300,7 +237,6 @@ std::optional<LRUCache::Load> LRUCache::reserve_speculative(uint32_t expert_id,
         return node.state.loading;
     }));
     if (pending >= quota) {
-        note(3);
         return std::nullopt;
     }
     std::vector<bool> occupied(m_max_total_experts, false);
@@ -317,13 +253,11 @@ std::optional<LRUCache::Load> LRUCache::reserve_speculative(uint32_t expert_id,
                    std::find(predicted_experts.begin(), predicted_experts.end(), node.expert) == predicted_experts.end();
         });
         if (victim == m_list.end()) {
-            note(4);
             return std::nullopt;
         }
         slot = victim->lru_expert_no;
         last_use = victim->state.last_use_event;
     }
-    note(2);
     auto ready = make_event();
     if (victim == m_list.end()) {
         last_use = m_slot_last_use[slot];
