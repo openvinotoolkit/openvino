@@ -4,8 +4,10 @@
 
 #include "nodes/executors/aarch64/reduce_f16.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <limits>
 #include <random>
 #include <string>
@@ -94,7 +96,7 @@ TEST_P(ReduceF16KernelTest, MatchesDoubleReference) {
     const ReduceF16Dims dims{outer, reduced, inner};
     const auto input = makeInput(outer * reduced * inner, algorithm);
     std::vector<ov::float16> output(outer * inner);
-    std::vector<float> partials(rowChunks * outer * inner);
+    std::vector<float> partials(ov::intel_cpu::reduceF16PartialsSize(dims, algorithm, rowChunks));
     ov::intel_cpu::CpuParallel parallel(ov::intel_cpu::TbbPartitioner::STATIC);
 
     ov::intel_cpu::reduceF16(input.data(), output.data(), dims, algorithm, rowChunks, partials.data(), parallel);
@@ -196,12 +198,13 @@ TEST_P(ReduceF16SpecialValuesTest, OverflowAndNaN) {
         input[(r * inner) + 2] = ov::float16(1.0F);
     }
     std::vector<ov::float16> output(inner);
-    std::vector<float> partials(rowChunks * inner);
+    const ReduceF16Dims dims{1, reduced, inner};
+    std::vector<float> partials(ov::intel_cpu::reduceF16PartialsSize(dims, Algorithm::ReduceSum, rowChunks));
     ov::intel_cpu::CpuParallel parallel(ov::intel_cpu::TbbPartitioner::STATIC);
 
     ov::intel_cpu::reduceF16(input.data(),
                              output.data(),
-                             ReduceF16Dims{1, reduced, inner},
+                             dims,
                              Algorithm::ReduceSum,
                              rowChunks,
                              partials.data(),
@@ -213,6 +216,182 @@ TEST_P(ReduceF16SpecialValuesTest, OverflowAndNaN) {
 }
 
 INSTANTIATE_TEST_SUITE_P(smoke_ReduceF16Kernel, ReduceF16SpecialValuesTest, testing::Values(1, 4));
+
+std::vector<ov::float16> reduceProd(const std::vector<ov::float16>& input,
+                                    const ReduceF16Dims& dims,
+                                    size_t rowChunks) {
+    std::vector<ov::float16> output(dims.outer * dims.inner);
+    std::vector<float> partials(ov::intel_cpu::reduceF16PartialsSize(dims, Algorithm::ReduceProd, rowChunks));
+    ov::intel_cpu::CpuParallel parallel(ov::intel_cpu::TbbPartitioner::STATIC);
+    ov::intel_cpu::reduceF16(input.data(),
+                             output.data(),
+                             dims,
+                             Algorithm::ReduceProd,
+                             rowChunks,
+                             partials.data(),
+                             parallel);
+    return output;
+}
+
+// The product does not depend on the grouping of the values (the lanes of the contiguous kernel, the chunks of rows):
+// the partial products of a grouping may leave the f32 range although the product is exact in f16.
+class ReduceF16ProdGroupingTest : public testing::TestWithParam<size_t> {};
+
+TEST_P(ReduceF16ProdGroupingTest, ContiguousRunOfPartialProductsOutOfF32Range) {
+    const size_t rowChunks = GetParam();
+    // [1, 640] over the last axis: each block of 32 values holds 256 at offset 0 and 1/256 at offset 8 (1 elsewhere),
+    // a plain f32 product per lane of 32 lanes would reach 256^20 = 2^160 (inf) in one lane and 2^-160 (0) in another.
+    // [1, 2560]: the same within each of 4 chunks of rows.
+    for (const size_t reduced : {640, 2560}) {
+        std::vector<ov::float16> input(reduced, ov::float16(1.0F));
+        for (size_t r = 0; r < reduced; r += 32) {
+            input[r] = ov::float16(256.0F);
+            input[r + 8] = ov::float16(1.0F / 256);
+        }
+        EXPECT_EQ(static_cast<float>(reduceProd(input, ReduceF16Dims{1, reduced, 1}, rowChunks)[0]), 1.0F)
+            << "reduced=" << reduced;
+    }
+}
+
+TEST_P(ReduceF16ProdGroupingTest, ChunksOfRowsWithPartialProductsOutOfF32Range) {
+    const size_t rowChunks = GetParam();
+    // 80 rows: rows [0, 20) hold 256 (2^160 in total), rows [20, 40) hold 1/256 (2^-160 in total), the others 1. With 4
+    // chunks, the partial products of chunks 0 and 1 leave the f32 range; with 1 chunk, the running product does.
+    constexpr size_t reduced = 80;
+    for (const size_t inner : {3, 4, 8, 16, 32, 33}) {
+        std::vector<ov::float16> input(reduced * inner, ov::float16(1.0F));
+        for (size_t r = 0; r < 40; ++r) {
+            for (size_t i = 0; i < inner; ++i) {
+                input[(r * inner) + i] = ov::float16(r < 20 ? 256.0F : 1.0F / 256);
+            }
+        }
+        const auto output = reduceProd(input, ReduceF16Dims{1, reduced, inner}, rowChunks);
+        for (size_t i = 0; i < inner; ++i) {
+            EXPECT_EQ(static_cast<float>(output[i]), 1.0F) << "inner=" << inner << " i=" << i;
+        }
+    }
+}
+
+// Products above the f16 range give inf (with the sign of the product), products below it give 0, a zero factor gives
+// 0 (even after partial products above the f32 range), a NaN factor or inf * 0 gives NaN.
+TEST_P(ReduceF16ProdGroupingTest, OverflowUnderflowZeroAndNaN) {
+    const size_t rowChunks = GetParam();
+    constexpr size_t reduced = 256;
+    constexpr size_t columns = 6;
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+    auto value = [&](size_t r, size_t c) {
+        switch (c) {
+        case 0:
+            return 2.0F;  // 2^256
+        case 1:
+            return 0.5F;  // 2^-256
+        case 2:
+            return r == reduced - 1 ? 0.0F : 256.0F;  // 0 after 256^255
+        case 3:
+            return r == reduced / 2 ? nan : 1.0F;
+        case 4:
+            return r == 0 ? -1.0F : 2.0F;  // -2^255
+        default:
+            return r == 0 ? inf : (r == reduced - 1 ? 0.0F : 1.0F);  // inf * 0
+        }
+    };
+    auto check = [&](const std::vector<ov::float16>& output, const std::string& layout) {
+        const auto out = [&](size_t c) {
+            return static_cast<float>(output[c]);
+        };
+        EXPECT_EQ(out(0), inf) << layout;
+        EXPECT_EQ(out(1), 0.0F) << layout;
+        EXPECT_EQ(out(2), 0.0F) << layout;
+        EXPECT_TRUE(std::isnan(out(3))) << layout;
+        EXPECT_EQ(out(4), -inf) << layout;
+        EXPECT_TRUE(std::isnan(out(5))) << layout;
+    };
+    // the columns as channels (inner = 6) and as contiguous runs (outer = 6, inner = 1)
+    std::vector<ov::float16> channels(reduced * columns);
+    std::vector<ov::float16> runs(reduced * columns);
+    for (size_t r = 0; r < reduced; ++r) {
+        for (size_t c = 0; c < columns; ++c) {
+            channels[(r * columns) + c] = ov::float16(value(r, c));
+            runs[(c * reduced) + r] = ov::float16(value(r, c));
+        }
+    }
+    check(reduceProd(channels, ReduceF16Dims{1, reduced, columns}, rowChunks), "channels");
+    check(reduceProd(runs, ReduceF16Dims{columns, reduced, 1}, rowChunks), "runs");
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke_ReduceF16Kernel, ReduceF16ProdGroupingTest, testing::Values(1, 4));
+
+// Product of the values in order, as a scaled product renormalized after each multiplication.
+float sequentialScaledProduct(const std::vector<float>& values) {
+    float m = 1.0F;
+    int e = 0;
+    for (const float x : values) {
+        m *= x;
+        if (std::isfinite(m) && m != 0.0F) {
+            int exponent = 0;
+            m = 2.0F * std::frexp(m, &exponent);  // [1, 2)
+            e += exponent - 1;
+        }
+    }
+    return std::ldexp(m, e);
+}
+
+// The kernel renormalizes the scaled products every few multiplications only: the products are bitwise the ones of a
+// renormalization after each multiplication, also with factors at the ends of the f16 range (65504, 2^-24) on both
+// sides of the renormalizations. One chunk of rows: the products of one channel (or lane) are taken in order.
+TEST(ReduceF16ProdRenormalizationTest, MatchesRenormalizationAfterEachMultiplication) {
+    const float tiny = std::ldexp(1.0F, -24);  // smallest f16 subnormal
+    std::vector<std::vector<float>> sequences;
+    // 1.875 * 61440^8 = 1.875^9 * 2^120 is above the f32 range, then 2^-120 brings the product back to 1.875^9 (about
+    // 285)
+    std::vector<float> large(16, 1.0F);
+    large[0] = 1.875F;
+    std::fill(large.begin() + 8, large.end(), 61440.0F);
+    large.insert(large.end(), 5, tiny);
+    sequences.push_back(large);
+    // large and small factors alternate (65504 * 2^-16 = 1 - 2^-11), the product stays about 1
+    std::vector<float> alternating;
+    for (size_t i = 0; i < 16; ++i) {
+        alternating.push_back(65504.0F);
+        alternating.push_back(std::ldexp(1.0F, -16));
+    }
+    alternating.insert(alternating.end(), {tiny, 65504.0F, 65504.0F, std::ldexp(1.0F, -8), 65504.0F, tiny, 256.0F});
+    sequences.push_back(alternating);
+    // 65504 = (2 - 2^-10) * 2^15, then 15 factors 2^-24 (6 or 7 of them between two renormalizations, after the
+    // renormalizations every 6 or 7 multiplications from the first value) and 24 factors 2^15: the product is 65504.
+    // From a mantissa in [1, 2), 6 factors 2^-24 underflow (2^-144); from [2^20, 2^21), 7 factors 2^-24 do (2^-148):
+    // the subnormal product loses bits of the mantissa.
+    std::vector<float> small(6, 1.0F);
+    small[0] = 65504.0F;
+    small.insert(small.end(), 15, tiny);
+    small.insert(small.end(), 24, 32768.0F);
+    sequences.push_back(small);
+
+    for (size_t s = 0; s < sequences.size(); ++s) {
+        const auto& values = sequences[s];
+        const size_t reduced = values.size();
+        const uint16_t expected = ov::float16(sequentialScaledProduct(values)).to_bits();
+        ASSERT_TRUE(std::isfinite(static_cast<float>(ov::float16::from_bits(expected))));
+        // the values in lane 0 of a contiguous run (1 in the other lanes)
+        std::vector<ov::float16> run(32 * reduced, ov::float16(1.0F));
+        for (size_t r = 0; r < reduced; ++r) {
+            run[32 * r] = ov::float16(values[r]);
+        }
+        EXPECT_EQ(reduceProd(run, ReduceF16Dims{1, run.size(), 1}, 1)[0].to_bits(), expected) << "run, sequence " << s;
+        // the values in each channel
+        for (const size_t inner : {3, 4, 8, 16, 32, 35}) {
+            std::vector<ov::float16> channels(reduced * inner);
+            for (size_t r = 0; r < reduced; ++r) {
+                std::fill_n(channels.begin() + static_cast<std::ptrdiff_t>(r * inner), inner, ov::float16(values[r]));
+            }
+            const auto output = reduceProd(channels, ReduceF16Dims{1, reduced, inner}, 1);
+            for (size_t i = 0; i < inner; ++i) {
+                EXPECT_EQ(output[i].to_bits(), expected) << "sequence " << s << " inner=" << inner << " i=" << i;
+            }
+        }
+    }
+}
 
 TEST(ReduceF16RowChunksTest, SplitsTheReducedAxisOnlyWithoutEnoughOutputs) {
     // [1, 32, 112, 112] nspc over the spatial axes: 32 channels are one task

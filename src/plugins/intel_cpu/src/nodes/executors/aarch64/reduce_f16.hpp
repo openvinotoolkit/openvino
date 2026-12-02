@@ -43,9 +43,14 @@ bool mergeReduceF16Axes(const VectorDims& srcDims,
 // Number of contiguous slices of the reduced axis that are reduced in parallel (1: each output is reduced by one task).
 size_t reduceF16RowChunks(const ReduceF16Dims& dims, size_t threads);
 
+// Number of floats of the `partials` buffer of reduceF16: 0 when rowChunks <= 1, rowChunks * outer * inner (twice as
+// many for ReduceProd, which keeps a mantissa and an exponent per partial product) otherwise.
+size_t reduceF16PartialsSize(const ReduceF16Dims& dims, Algorithm algorithm, size_t rowChunks);
+
 // Reduces src [outer, reduced, inner] into dst [outer, inner] with the ReduceSum, ReduceMean, ReduceProd, ReduceL1 or
-// ReduceL2 algorithm. The f16 values are converted to f32 (exactly), accumulated in f32 and rounded once to f16. With
-// rowChunks > 1, `partials` holds rowChunks * outer * inner floats.
+// ReduceL2 algorithm. The f16 values are converted to f32 (exactly), accumulated in f32 (ReduceProd as scaled products,
+// an f32 mantissa and an int32 exponent, independent of the grouping of the values) and rounded once to f16.
+// `partials` holds reduceF16PartialsSize(dims, algorithm, rowChunks) floats.
 void reduceF16(const ov::float16* src,
                ov::float16* dst,
                const ReduceF16Dims& dims,
