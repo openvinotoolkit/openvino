@@ -356,6 +356,43 @@ TEST(execution_config, profiling_not_auto_enabled_without_onednn_verbose) {
 }
 #endif  // ENABLE_ONEDNN_FOR_GPU
 
+#ifdef ENABLE_DEBUG_CAPS
+// Sets an environment variable and removes it again at the end of the scope.
+struct ScopedEnvVar {
+    ScopedEnvVar(const char* name, const char* value) : m_name(name) {
+#    ifdef _WIN32
+        _putenv_s(m_name, value);
+#    else
+        ::setenv(m_name, value, 1);
+#    endif
+    }
+    ~ScopedEnvVar() {
+#    ifdef _WIN32
+        _putenv_s(m_name, "");
+#    else
+        ::unsetenv(m_name);
+#    endif
+    }
+    const char* m_name;
+};
+
+// The profiling dump options turn on queue profiling. PluginConfig::finalize() applies environment variables after
+// finalize_impl(), so an option that comes from the environment has to be detected as well.
+TEST(execution_config, profiling_auto_enabled_by_profiling_dump_env_options) {
+    auto& engine = get_test_engine();
+    auto ctx = std::make_shared<RemoteContextImpl>("GPU", std::vector<cldnn::device::ptr>{engine.get_device()});
+
+    for (const char* env_name : {"OV_GPU_DUMP_PROFILING_DATA_PATH", "OV_GPU_AVERAGE_COUNTERS"}) {
+        ScopedEnvVar env(env_name, "profiling_dump");
+
+        ExecutionConfig config;
+        config.finalize(ctx.get(), nullptr);
+
+        ASSERT_TRUE(config.get_enable_profiling()) << env_name;
+    }
+}
+#endif  // ENABLE_DEBUG_CAPS
+
 // finish_after_enqueue only works in debug builds and is turned on by an env var.
 // Check that it is set up and stays OFF by default so normal runs are not affected.
 TEST(execution_config, finish_after_enqueue_default_off) {
