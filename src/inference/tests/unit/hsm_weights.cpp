@@ -29,7 +29,7 @@ std::string collect(const hsm::ISectionEncoder& encoder) {
 
 std::shared_ptr<ov::AlignedBuffer> buffer_of(const std::string& bytes) {
     auto buffer = std::make_shared<ov::AlignedBuffer>(bytes.size());
-    std::memcpy(buffer->get_ptr(), bytes.data(), bytes.size());
+    std::memcpy(buffer->data(), bytes.data(), bytes.size());
     return buffer;
 }
 
@@ -43,11 +43,11 @@ hsm::Section section_of(const ov::AlignedBuffer& blob) {
     hsm::ManifestEntry entry{};
     entry.tag = hsm::weights_tag;
     entry.size = blob.size();
-    return hsm::Section{entry, {blob.get_ptr<std::byte>(), blob.size()}};
+    return hsm::Section{entry, blob.view()};
 }
 
 std::string text_of(const ov::AlignedBuffer& buffer) {
-    return {buffer.get_ptr<char>(), buffer.size()};
+    return {buffer.data_as<char>(), buffer.size()};
 }
 
 const std::string weights_bytes{"\x00\x01\x7f\x80\xfe\xff", 6};
@@ -216,12 +216,12 @@ TEST(HsmWeightsTest, empty_section_decodes_to_null_buffer) {
 
 TEST(HsmWeightsTest, decode_is_zero_copy_and_keeps_source_blob_alive) {
     auto blob = buffer_of(weights_bytes);
-    const auto* const data = blob->get_ptr();
+    const auto* const data = blob->data();
     const auto section = section_of(*blob);
 
     auto decoded = hsm::decode_weights(section, blob);
     ASSERT_TRUE(decoded);
-    EXPECT_EQ((*decoded)->get_ptr(), data);
+    EXPECT_EQ((*decoded)->data(), data);
 
     const std::weak_ptr<ov::AlignedBuffer> source = blob;
     blob.reset();
@@ -237,7 +237,7 @@ TEST(HsmWeightsTest, decode_copies_without_source_blob) {
 
     const auto decoded = hsm::decode_weights(section_of(*blob));
     ASSERT_TRUE(decoded);
-    EXPECT_NE((*decoded)->get_ptr(), blob->get_ptr());
+    EXPECT_NE((*decoded)->data(), blob->data());
     EXPECT_EQ(text_of(**decoded), weights_bytes);
 }
 

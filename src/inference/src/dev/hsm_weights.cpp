@@ -108,7 +108,7 @@ std::optional<std::shared_ptr<ov::AlignedBuffer>> decode_weights(const Section& 
             std::move(source_blob));
     }
     auto buffer = std::make_shared<ov::AlignedBuffer>(section.size());
-    return section.read(buffer->get_ptr()) ? std::optional(std::move(buffer)) : std::nullopt;
+    return section.read(buffer->data()) ? std::optional(std::move(buffer)) : std::nullopt;
 }
 
 }  // namespace v1
