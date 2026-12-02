@@ -334,7 +334,14 @@ TEST_F(KleidiAIFCInfinityTest, SME2F32PreservesInfiniteOutputsForGemvAndGemm) {
     }
 }
 
-enum class KleidiAIFCNanSource { Activation, Weights, Bias };
+enum class KleidiAIFCNanSource {
+    Activation,
+    Weights,
+    Bias,
+    InfinityTimesZero,
+    InfinityCancellation,
+    FiniteOverflowCancellation
+};
 
 class KleidiAIFCNanPropagationTest : public KleidiAIFCFixture<bool> {};
 
@@ -351,8 +358,12 @@ TEST_F(KleidiAIFCNanPropagationTest, PreservesNaNsForGemvAndGemm) {
     const float quietNan = std::numeric_limits<float>::quiet_NaN();
 
     for (const size_t m : {1, 2}) {
-        for (const auto nanSource :
-             {KleidiAIFCNanSource::Activation, KleidiAIFCNanSource::Weights, KleidiAIFCNanSource::Bias}) {
+        for (const auto nanSource : {KleidiAIFCNanSource::Activation,
+                                     KleidiAIFCNanSource::Weights,
+                                     KleidiAIFCNanSource::Bias,
+                                     KleidiAIFCNanSource::InfinityTimesZero,
+                                     KleidiAIFCNanSource::InfinityCancellation,
+                                     KleidiAIFCNanSource::FiniteOverflowCancellation}) {
             SCOPED_TRACE(::testing::Message() << "M=" << m << ", nanSource=" << static_cast<int>(nanSource));
             auto weights = makeKleidiAIFCMemory(engine, makeKleidiAIFCDesc(ov::element::f32, {k, n}));
             auto* weightData = weights->getDataAs<float>();
@@ -378,8 +389,21 @@ TEST_F(KleidiAIFCNanPropagationTest, PreservesNaNsForGemvAndGemm) {
                 src[2] = quietNan;
             } else if (nanSource == KleidiAIFCNanSource::Weights) {
                 weightData[nanWeightK * n + nanWeightN] = quietNan;
-            } else {
+            } else if (nanSource == KleidiAIFCNanSource::Bias) {
                 biasData[nanBiasN] = quietNan;
+            } else if (nanSource == KleidiAIFCNanSource::InfinityTimesZero) {
+                src[0] = std::numeric_limits<float>::infinity();
+                weightData[0] = 0.0F;
+            } else if (nanSource == KleidiAIFCNanSource::InfinityCancellation) {
+                src[0] = std::numeric_limits<float>::infinity();
+                src[1] = std::numeric_limits<float>::infinity();
+                weightData[0] = 1.0F;
+                weightData[n] = -1.0F;
+            } else {
+                src[0] = 1.0e38F;
+                src[1] = 1.0e38F;
+                weightData[0] = 10.0F;
+                weightData[n] = -10.0F;
             }
 
             MemoryPtr lhsPackedMemory;
@@ -401,15 +425,15 @@ TEST_F(KleidiAIFCNanPropagationTest, PreservesNaNsForGemvAndGemm) {
                     const bool shouldBeNan = (nanSource == KleidiAIFCNanSource::Activation && row == 0) ||
                                              (nanSource == KleidiAIFCNanSource::Weights && col == nanWeightN) ||
                                              (nanSource == KleidiAIFCNanSource::Bias && col == nanBiasN);
-                    if (shouldBeNan) {
-                        EXPECT_TRUE(std::isnan(actual[row * n + col]));
-                        continue;
-                    }
-                    float expected = kleidiAIFCBiasValue(col);
+                    float expected = biasData[col];
                     for (size_t reduction = 0; reduction < k; ++reduction) {
-                        expected += kleidiAIFCInputValue(row, reduction) * kleidiAIFCWeightValue(col, reduction);
+                        expected += src[row * k + reduction] * weightData[reduction * n + col];
                     }
-                    EXPECT_EQ(actual[row * n + col], expected);
+                    if (shouldBeNan || std::isnan(expected)) {
+                        EXPECT_TRUE(std::isnan(actual[row * n + col]));
+                    } else {
+                        EXPECT_EQ(actual[row * n + col], expected);
+                    }
                 }
             }
         }
@@ -584,8 +608,33 @@ TEST_P(KleidiAIFCLayoutSupportTest, SupportsFP32Weights) {
     const bool weightsNonTransposed = GetParam();
     FCConfig config;
     config.attrs.weightsNonTransposed = weightsNonTransposed;
-    config.descs[ARG_WEI] = std::make_shared<CpuBlockedMemoryDesc>(ov::element::f32, Shape({17, 64}));
-    EXPECT_EQ(MatMulKleidiAIExecutor::supports(config), ov::with_cpu_arm_sme2());
+    config.descs[ARG_WEI] =
+        std::make_shared<CpuBlockedMemoryDesc>(ov::element::f32,
+                                               weightsNonTransposed ? Shape({64, 17}) : Shape({17, 64}));
+    EXPECT_EQ(MatMulKleidiAIExecutor::supports(config), hasArmISASupport(ArmISA::ASIMD));
+
+    FCAttrs attrs;
+    attrs.weightsNonTransposed = weightsNonTransposed;
+    MemoryDescArgs descs;
+    descs[ARG_SRC] = std::make_shared<CpuBlockedMemoryDesc>(ov::element::f32, Shape({2, 64}));
+    descs[ARG_WEI] = config.descs[ARG_WEI];
+    descs[ARG_BIAS] = std::make_shared<EmptyMemoryDesc>();
+    descs[ARG_DST] = std::make_shared<CpuBlockedMemoryDesc>(ov::element::f32, Shape({2, 17}));
+    const auto suitableImplementations = ExecutorFactory<FCAttrs>::filter(attrs, descs);
+    ASSERT_FALSE(suitableImplementations.empty());
+    const auto hasSuitableImplementation = [&](const char* name) {
+        return std::any_of(suitableImplementations.begin(),
+                           suitableImplementations.end(),
+                           [&](const auto& implementation) {
+                               return std::string_view(implementation.get().name()) == name;
+                           });
+    };
+    if (ov::with_cpu_arm_sme2()) {
+        EXPECT_STREQ(suitableImplementations.front().get().name(), "fullyconnected_kleidiai_sme2");
+    } else if (hasArmISASupport(ArmISA::ASIMD)) {
+        EXPECT_FALSE(hasSuitableImplementation("fullyconnected_kleidiai_sme2"));
+        EXPECT_STREQ(suitableImplementations.front().get().name(), "fullyconnected_acl");
+    }
 #    else
     GTEST_SKIP() << "KleidiAI FP32 executor is ARM-only";
 #    endif

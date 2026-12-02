@@ -269,7 +269,7 @@ private:
     size_t m_packed_svl = 0;
     MemoryCPtr m_fallbackWeightsMem;
     MemoryCPtr m_fallbackBiasMem;
-    bool m_rhsHasNaN = false;
+    bool m_rhsHasNonFinite = false;
 
     [[nodiscard]] bool hasCompatiblePackedLayout(size_t activeNStep) const {
         return m_packed_n_step != 0 && m_packed_m_step != 0 && activeNStep == m_packed_n_step &&
@@ -327,14 +327,14 @@ public:
         const auto* rawWeights = static_cast<const float*>(weightsMemory->getData());
         m_fallbackWeightsMem = weightsMemory;
         m_fallbackBiasMem = hasBias ? biasMem : nullptr;
-        m_rhsHasNaN = std::any_of(rawWeights, rawWeights + N * K, [](float value) {
-            return std::isnan(value);
+        m_rhsHasNonFinite = std::any_of(rawWeights, rawWeights + N * K, [](float value) {
+            return !std::isfinite(value);
         });
         if (hasBias && biasMem != nullptr) {
             const auto* rawBias = biasMem->getDataAs<float>();
-            m_rhsHasNaN = m_rhsHasNaN || std::any_of(rawBias, rawBias + N, [](float value) {
-                              return std::isnan(value);
-                          });
+            m_rhsHasNonFinite = m_rhsHasNonFinite || std::any_of(rawBias, rawBias + N, [](float value) {
+                                    return !std::isfinite(value);
+                                });
         }
 
         kai_run_rhs_pack_kxn_f32p2vlx1biasf32_f32_f32_sme(1,
@@ -384,8 +384,8 @@ public:
         const size_t dst_stride_row = N * sizeof(float);
         const size_t dst_stride_col = sizeof(float);
 
-        if (m_rhsHasNaN || std::any_of(lhs, lhs + M * K, [](float value) {
-                return std::isnan(value);
+        if (m_rhsHasNonFinite || std::any_of(lhs, lhs + M * K, [](float value) {
+                return !std::isfinite(value);
             })) {
             executeScalarTile(lhs, dst, 0, 0, M, N, K);
             return;
@@ -420,85 +420,74 @@ public:
                 ScopedSmeSvL svlGuard(m_packed_svl);
                 if (!svlGuard.isValid() || !hasCompatiblePackedLayout(mlaInterface.get_nr()) ||
                     mlaInterface.get_n_step() != n_step) {
-                    for (size_t n_block = start_block; n_block < end_block; ++n_block) {
-                        const size_t n_start = n_block * n_step;
-                        const size_t n_iter = std::min(N - n_start, n_step);
-                        executeScalarTile(lhs, dst, 0, n_start, 1, n_iter, K);
-                    }
+                    const size_t n_start = start_block * n_step;
+                    const size_t n_iter = std::min(N, end_block * n_step) - n_start;
+                    executeScalarTile(lhs, dst, 0, n_start, 1, n_iter, K);
                     return;
                 }
 
-                for (size_t n_block = start_block; n_block < end_block; ++n_block) {
-                    const size_t n_start = n_block * n_step;
-                    const size_t n_iter = std::min(N - n_start, n_step);
-                    const size_t rhs_offset = mlaInterface.get_rhs_packed_offset(n_start, K);
-                    const size_t dst_offset = mlaInterface.get_dst_offset(0, n_start, dst_stride_row);
-                    kai_run_matmul_clamp_f32_f32_f32p2vlx1b_1x16vl_sme2_mla(1,
-                                                                            n_iter,
-                                                                            K,
-                                                                            lhs,
-                                                                            K * sizeof(float),
-                                                                            rhs_packed + rhs_offset,
-                                                                            dst + dst_offset / sizeof(float),
-                                                                            dst_stride_row,
-                                                                            dst_stride_col,
-                                                                            -std::numeric_limits<float>::infinity(),
-                                                                            std::numeric_limits<float>::infinity());
-                }
+                const size_t n_start = start_block * n_step;
+                const size_t n_iter = std::min(N, end_block * n_step) - n_start;
+                const size_t rhs_offset = mlaInterface.get_rhs_packed_offset(n_start, K);
+                const size_t dst_offset = mlaInterface.get_dst_offset(0, n_start, dst_stride_row);
+                kai_run_matmul_clamp_f32_f32_f32p2vlx1b_1x16vl_sme2_mla(1,
+                                                                        n_iter,
+                                                                        K,
+                                                                        lhs,
+                                                                        K * sizeof(float),
+                                                                        rhs_packed + rhs_offset,
+                                                                        dst + dst_offset / sizeof(float),
+                                                                        dst_stride_row,
+                                                                        dst_stride_col,
+                                                                        -std::numeric_limits<float>::infinity(),
+                                                                        std::numeric_limits<float>::infinity());
             });
-            return;
-        }
-
-        const size_t m_blocks = (M + m_packed_m_step - 1) / m_packed_m_step;
-        const size_t n_blocks = (N + m_packed_n_step - 1) / m_packed_n_step;
-        {
-            ScopedSmeSvL svlGuard(m_packed_svl);
-            if (!svlGuard.isValid() || !hasCompatiblePackedLayout(mopaInterface.get_n_step()) || !lhsPackedMem ||
-                lhsPackedMem->getSize() <
-                    kai_get_lhs_packed_size_lhs_pack_f32p2vlx1_f32_sme(M, K, m_packed_m_step, kr, sr)) {
-                executeScalarTile(lhs, dst, 0, 0, M, N, K);
-                return;
-            }
-            auto* lhs_packed = lhsPackedMem->getDataAs<uint8_t>();
-            kai_run_lhs_pack_f32p2vlx1_f32_sme(M,
-                                               K,
-                                               kai_get_m_step_lhs_pack_f32p2vlx1_f32_sme(mr),
-                                               kr,
-                                               sr,
-                                               0,
-                                               lhs,
-                                               K * sizeof(float),
-                                               lhs_packed);
-        }
-
-        const size_t total_tiles = m_blocks * n_blocks;
-        const size_t num_threads = std::max<size_t>(1, static_cast<size_t>(cpu_parallel->get_num_threads()));
-        const size_t num_chunks = std::min(total_tiles, num_threads);
-        cpu_parallel->parallel_for(num_chunks, [&](size_t chunk_idx) {
-            const size_t start_tile = (chunk_idx * total_tiles) / num_chunks;
-            const size_t end_tile = ((chunk_idx + 1) * total_tiles) / num_chunks;
-            ScopedSmeSvL svlGuard(m_packed_svl);
-            if (!svlGuard.isValid() || !hasCompatiblePackedLayout(mopaInterface.get_n_step())) {
-                for (size_t tile_idx = start_tile; tile_idx < end_tile; ++tile_idx) {
-                    const size_t m_block = tile_idx / n_blocks;
-                    const size_t n_block = tile_idx % n_blocks;
-                    const size_t m_start = m_block * m_packed_m_step;
-                    const size_t n_start = n_block * m_packed_n_step;
-                    const size_t m_iter = std::min(M - m_start, m_packed_m_step);
-                    const size_t n_iter = std::min(N - n_start, m_packed_n_step);
-                    executeScalarTile(lhs, dst, m_start, n_start, m_iter, n_iter, K);
+        } else {
+            const size_t m_blocks = (M + m_packed_m_step - 1) / m_packed_m_step;
+            const size_t n_blocks = (N + m_packed_n_step - 1) / m_packed_n_step;
+            {
+                ScopedSmeSvL svlGuard(m_packed_svl);
+                if (!svlGuard.isValid() || !hasCompatiblePackedLayout(mopaInterface.get_n_step()) || !lhsPackedMem ||
+                    lhsPackedMem->getSize() <
+                        kai_get_lhs_packed_size_lhs_pack_f32p2vlx1_f32_sme(M, K, m_packed_m_step, kr, sr)) {
+                    executeScalarTile(lhs, dst, 0, 0, M, N, K);
+                    return;
                 }
-                return;
+                auto* lhs_packed = lhsPackedMem->getDataAs<uint8_t>();
+                kai_run_lhs_pack_f32p2vlx1_f32_sme(M,
+                                                   K,
+                                                   kai_get_m_step_lhs_pack_f32p2vlx1_f32_sme(mr),
+                                                   kr,
+                                                   sr,
+                                                   0,
+                                                   lhs,
+                                                   K * sizeof(float),
+                                                   lhs_packed);
             }
 
-            auto* lhs_packed = lhsPackedMem->getDataAs<uint8_t>();
-            for (size_t tile_idx = start_tile; tile_idx < end_tile; ++tile_idx) {
-                const size_t m_block = tile_idx / n_blocks;
-                const size_t n_block = tile_idx % n_blocks;
-                const size_t m_start = m_block * m_packed_m_step;
-                const size_t n_start = n_block * m_packed_n_step;
-                const size_t m_iter = std::min(M - m_start, m_packed_m_step);
-                const size_t n_iter = std::min(N - n_start, m_packed_n_step);
+            const size_t total_tiles = m_blocks * n_blocks;
+            const size_t num_threads = std::max<size_t>(1, static_cast<size_t>(cpu_parallel->get_num_threads()));
+            const size_t m_chunks = std::min(m_blocks, num_threads);
+            const size_t n_chunks = std::min(n_blocks, std::max<size_t>(1, num_threads / m_chunks));
+            const size_t total_chunks = m_chunks * n_chunks;
+            cpu_parallel->parallel_for(total_chunks, [&](size_t chunk_idx) {
+                const size_t m_chunk = chunk_idx / n_chunks;
+                const size_t n_chunk = chunk_idx % n_chunks;
+                const size_t start_m_block = (m_chunk * m_blocks) / m_chunks;
+                const size_t end_m_block = ((m_chunk + 1) * m_blocks) / m_chunks;
+                const size_t start_n_block = (n_chunk * n_blocks) / n_chunks;
+                const size_t end_n_block = ((n_chunk + 1) * n_blocks) / n_chunks;
+                const size_t m_start = start_m_block * m_packed_m_step;
+                const size_t m_iter = std::min(M, end_m_block * m_packed_m_step) - m_start;
+                const size_t n_start = start_n_block * m_packed_n_step;
+                const size_t n_iter = std::min(N, end_n_block * m_packed_n_step) - n_start;
+                ScopedSmeSvL svlGuard(m_packed_svl);
+                if (!svlGuard.isValid() || !hasCompatiblePackedLayout(mopaInterface.get_n_step())) {
+                    executeScalarTile(lhs, dst, m_start, n_start, m_iter, n_iter, K);
+                    return;
+                }
+
+                auto* lhs_packed = lhsPackedMem->getDataAs<uint8_t>();
                 const size_t lhs_offset = mopaInterface.get_lhs_packed_offset(m_start, K);
                 const size_t rhs_offset = mopaInterface.get_rhs_packed_offset(n_start, K);
                 const size_t dst_offset = mopaInterface.get_dst_offset(m_start, n_start, dst_stride_row);
@@ -512,8 +501,14 @@ public:
                                          dst_stride_col,
                                          -std::numeric_limits<float>::infinity(),
                                          std::numeric_limits<float>::infinity());
-            }
-        });
+            });
+        }
+
+        if (std::any_of(dst, dst + M * N, [](float value) {
+                return !std::isfinite(value);
+            })) {
+            executeScalarTile(lhs, dst, 0, 0, M, N, K);
+        }
     }
 };
 
