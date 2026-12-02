@@ -1,0 +1,19 @@
+{
+  "schema_version": "1.0",
+  "signature": "huggingface_hub LocalEntryNotFoundError after ConnectionRefusedError [Errno 111] and MaxRetryError to internal hf-proxy on api/models repo_info (model_hub transformation tests)|Network",
+  "signature_hash": "2927ab6a0a2f360e",
+  "title": "HF hub proxy unreachable: PyTorch Models RoPE transformation tests fail with LocalEntryNotFoundError",
+  "category": "Network",
+  "count": 1,
+  "first_seen": "2026-12-02T19:39:53Z",
+  "last_seen": "2026-12-02T19:39:53Z",
+  "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/46943977542"
+  ],
+  "affected_commits": [
+    "00aa47bb1171544f1f0c8d5c554697888976f18d"
+  ],
+  "recent_timestamps": [
+    "2026-12-02T19:39:53Z"
+  ]
+}

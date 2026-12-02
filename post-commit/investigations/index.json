@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 191,
+  "total": 192,
   "entries": [
     {
       "investigation_id": "2026-09-23-19-32-29-000-35899229472",
@@ -1916,6 +1916,17 @@
       "category": "Dependencies",
       "signature_hash": "86746a31132f09d8",
       "commit_sha": "084cbd448b29ee95f668dc535dbe4b0a7f54efc1"
+    },
+    {
+      "investigation_id": "2026-12-02-19-39-53-662-46943977542",
+      "run_id": "46943977542",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/46943977542",
+      "workflow_name": "Linux ARM64 (Ubuntu 22.04, Python 3.11)",
+      "timestamp": "2026-12-02T19:39:53Z",
+      "title": "HF hub proxy unreachable: PyTorch Models RoPE transformation tests fail with LocalEntryNotFoundError",
+      "category": "Network",
+      "signature_hash": "2927ab6a0a2f360e",
+      "commit_sha": "00aa47bb1171544f1f0c8d5c554697888976f18d"
     }
   ]
 }

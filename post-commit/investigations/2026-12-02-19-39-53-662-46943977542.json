@@ -1,0 +1,46 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-02-19-39-53-662-46943977542",
+  "timestamp": "2026-12-02T19:39:53Z",
+  "run_id": "46943977542",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/46943977542",
+  "workflow_name": "Linux ARM64 (Ubuntu 22.04, Python 3.11)",
+  "commit_sha": "00aa47bb1171544f1f0c8d5c554697888976f18d",
+  "pr_number": "40354",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40354",
+  "author": "mvafin",
+  "category": "Network",
+  "title": "HF hub proxy unreachable: PyTorch Models RoPE transformation tests fail with LocalEntryNotFoundError",
+  "signature": "huggingface_hub LocalEntryNotFoundError after ConnectionRefusedError [Errno 111] and MaxRetryError to internal hf-proxy on api/models repo_info (model_hub transformation tests)|Network",
+  "signature_hash": "2927ab6a0a2f360e",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "PyTorch Models tests / PyTorch Models tests",
+      "conclusion": "failure",
+      "symptom": "RoPE Test step: 2 failed, 33 passed, 3 skipped; test_transformations_precommit for hf-internal-testing/Mixtral-tiny and hf-internal-testing/tiny-random-GPTNeoXForCausalLM fail with LocalEntryNotFoundError after the HF proxy closes or refuses connections"
+    },
+    {
+      "name": "ci/gha_overall_status_linux_arm64",
+      "conclusion": "failure",
+      "symptom": "Aggregate gate exits 1 because PyTorch Models tests failed"
+    }
+  ],
+  "key_errors": [
+    "2026-12-02T19:28:33.6363060Z E   urllib3.exceptions.ProtocolError: ('Connection aborted.', RemoteDisconnected('Remote end closed connection without response'))",
+    "2026-12-02T19:28:33.6424166Z E   ConnectionRefusedError: [Errno 111] Connection refused",
+    "2026-12-02T19:28:33.6435807Z E   urllib3.exceptions.MaxRetryError: HTTPConnectionPool(host='hf-proxy.hf-proxy.svc.cluster.local', port=80): Max retries exceeded with url: /api/models/hf-internal-testing/tiny-random-GPTNeoXForCausalLM/revision/main",
+    "2026-12-02T19:28:33.6454716Z E   huggingface_hub.errors.LocalEntryNotFoundError: An error happened while trying to locate the files on the Hub and we cannot find the appropriate snapshot folder for the specified revision on the local disk. Please check your internet connection and try again.",
+    "2026-12-02T19:28:33.6684241Z ======= 2 failed, 33 passed, 3 skipped, 214 warnings in 73.22s (0:01:13) ======="
+  ],
+  "root_cause": "The model_hub transformation tests (test_transformations_precommit) resolve models through HF_ENDPOINT=http://hf-proxy.hf-proxy.svc.cluster.local, set by .github/actions/setup_hf_proxy. During the run the in-cluster HF proxy was unavailable: one request was closed without a response (RemoteDisconnected) and another was refused at the TCP level (Errno 111) after urllib3 retries. huggingface_hub then raised LocalEntryNotFoundError because the requested revision was not in the local cache at /mount/caches/huggingface. The other 33 tests passed, and the two failures depend only on live proxy metadata calls, which points to an external infrastructure outage rather than a code regression. The triggering commit 00aa47bb (PR #40354, GGUF Flint support) changes only src/frontends/gguf per the failure snapshot, which is not on the failing HF-download path.",
+  "reproduction_steps": "N/A outside CI: reproducing requires the in-cluster hf-proxy service (hf-proxy.hf-proxy.svc.cluster.local), reachable only from CI runners. Locally, run `python3 -m pytest <install>/tests/model_hub_tests/transformation_tests/test_transformations.py -m \"precommit and not transformations_legacy\" -v` with network access to huggingface.co or with the two test models pre-cached.",
+  "recommended_actions": [
+    "Check health of the hf-proxy service in the hf-proxy namespace (pod restarts, readiness, endpoints) and escalate to the infrastructure owners if it is down.",
+    "Re-run the failed PyTorch Models tests job once the proxy is healthy to confirm the failure is transient.",
+    "Pre-seed /mount/caches/huggingface with hf-internal-testing/Mixtral-tiny and hf-internal-testing/tiny-random-GPTNeoXForCausalLM so these precommit tests do not depend on live proxy metadata calls.",
+    "Add a fast readiness check (for example, an HTTP GET to the HF_ENDPOINT) to .github/actions/setup_hf_proxy that fails with a clear infrastructure message instead of a per-test LocalEntryNotFoundError."
+  ],
+  "prevention_strategies": "Cache the small test models on the runner image or in the shared HF cache, add a proxy health check before model tests start, and monitor hf-proxy availability so outages are caught before they fail CI. Keep tests that need only tiny models offline-capable.",
+  "historical_context": "Checked 191 prior post-commit investigations, 61 pattern records and issue search (no matches for hf-proxy or LocalEntryNotFoundError). Related but distinct: pattern 4dd69b5f0be10a15 (HF Hub 429 rate limit, External Service) and pattern 9cd22413ebd3589c (pip-proxy malformed JSON, Infrastructure). No prior record with this hf-proxy connection-refused signature was found, so this is a new pattern."
+}
