@@ -46,6 +46,8 @@ public:
 
     /**
      * @brief Exports the schedule being held by the graph, either in plain format or encrypted.
+     * @details The compiler schedule is page aligned at both boundaries. The starting padding region is placed by the
+     * OV HSM writer. The tailing one is added in this method.
      * @note The compiler schedule is encrypted before writing only if an encryption callback is available.
      */
     void encode(const ov::runtime::hsm::SectionSink& sink) const override;
@@ -138,7 +140,10 @@ public:
     /**
      * @brief Exports the schedules being held by the graph, either in plain format or encrypted. The following format
      * is used:
-     * <schedule 1 content> ... <schedule n content> <schedule 1 size> ... <schedule n size> <number of schedules>
+     * <padding><schedule 1 content><padding> ... <schedule n content><padding>
+     * <schedule 1 size> ... <schedule n size> <number of schedules>
+     * @details Each padding region ensures the i-th compiler schedule is page aligned at both boundaries. The starting
+     * padding region is placed by the OV HSM writer.
      * @note The compiler schedules are encrypted before writing only if an encryption callback is available.
      */
     void encode(const ov::runtime::hsm::SectionSink& sink) const override;
@@ -165,7 +170,10 @@ public:
     /**
      * @brief Extracts the schedules from the HSM section, and creates a new @ref ELFInitSchedulesSection to hold them.
      * The following format is expected:
-     * <schedule 1 content> ... <schedule n content> <schedule 1 size> ... <schedule n size> <number of schedules>
+     * <padding><schedule 1 content><padding> ... <schedule n content><padding>
+     * <schedule 1 size> ... <schedule n size> <number of schedules>
+     * @details Each padding region ensures the i-th compiler schedule is page aligned at both boundaries. The starting
+     * padding region is skipped by the OV HSM writer.
      * @note No decryption is performed at this stage. Decryption should be requested separately using the @ref decrypt
      * call.
      */
@@ -226,6 +234,8 @@ public:
 
     /**
      * @brief Exports the schedule being held by the graph, either in plain format or encrypted.
+     * @details The compiler schedule is page aligned at both boundaries. The starting padding region is placed by the
+     * OV HSM writer. The tailing one is added in this method.
      * @note The compiler schedule is encrypted before writing only if an encryption callback is available.
      */
     void encode(const ov::runtime::hsm::SectionSink& sink) const override;
