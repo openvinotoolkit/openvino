@@ -168,8 +168,11 @@ public:
             const bool src_is_integral = cldnn::one_of(input_dt, {data_types::i8, data_types::u8});
             const bool weights_is_integral = cldnn::one_of(weights_dt, {data_types::i8, data_types::u8, data_types::i4, data_types::u4});
             if (!src_is_integral && weights_is_integral) {
-                // f32 activations keep f32 math; apply_to_int is required either way.
-                attr->set_fpmath_mode(input_dt == data_types::f32 ? dnnl::fpmath_mode::strict : dnnl::fpmath_mode::f16, true);
+                // Math in the activation type; apply_to_int is required either way.
+                const auto fpmath = input_dt == data_types::f16    ? dnnl::fpmath_mode::f16
+                                    : input_dt == data_types::bf16 ? dnnl::fpmath_mode::bf16
+                                                                   : dnnl::fpmath_mode::strict;
+                attr->set_fpmath_mode(fpmath, true);
             }
 
             size_t idx = grouped_matmul::GroupedMatmulInputIdx::OFFSETS + 1;
