@@ -155,6 +155,8 @@ jobs:
           $linkJobs = [math]::Max(1, [math]::Floor([int]$env:NUMBER_OF_PROCESSORS / 2))
           Write-Output "NUMBER_OF_PROCESSORS: $env:NUMBER_OF_PROCESSORS, link jobs: $linkJobs"
           "LINK_JOBS=$linkJobs" >> $env:GITHUB_ENV
+          # Nested cmake --build (e.g. intel_gpu onednn_gpu ExternalProject) does not inherit --parallel from the top-level build
+          "CMAKE_BUILD_PARALLEL_LEVEL=$env:NUMBER_OF_PROCESSORS" >> $env:GITHUB_ENV
 
       - name: CMake configure - CC COLLECT
         run: |
