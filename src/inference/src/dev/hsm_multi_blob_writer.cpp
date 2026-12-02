@@ -102,8 +102,12 @@ std::span<std::byte> MultiBlobWriter::next_buffer(size_t size) {
     m_map.reset();  // a mapped file can't be resized on Windows
 
     std::error_code ec;
-    const auto end = static_cast<size_t>(std::filesystem::file_size(m_path, ec));
+    const auto file_size = std::filesystem::file_size(m_path, ec);
     OPENVINO_ASSERT(!ec, "HSM multi-blob writer: can't get the size of ", m_path, ": ", ec.message());
+    OPENVINO_ASSERT(file_size <= std::numeric_limits<size_t>::max(),
+                    "HSM multi-blob writer: file size exceeds the addressable range: ",
+                    m_path);
+    const auto end = static_cast<size_t>(file_size);
     const auto start = ov::util::align_size_up_overflow(end, blob_alignment);
     OPENVINO_ASSERT(start && size <= std::numeric_limits<size_t>::max() - *start,
                     "HSM multi-blob writer: a blob of ",
