@@ -8,7 +8,6 @@
 #include <cmath>
 #include <string>
 
-#include "openvino/cc/pass/itt.hpp"
 #include "openvino/core/graph_util.hpp"
 #include "openvino/core/rt_info.hpp"
 #include "openvino/op/constant.hpp"
@@ -90,12 +89,11 @@ bool can_normalize(const ov::Output<ov::Node>& output) {
 }  // namespace
 
 NormalizeInterpolateRank3::NormalizeInterpolateRank3() {
-    MATCHER_SCOPE(NormalizeInterpolateRank3);
     const auto interpolate =
         ov::pass::pattern::wrap_type<ov::op::v4::Interpolate, ov::op::v11::Interpolate>(can_normalize,
                                                                                         {{"mode", std::string("linear_onnx")}, {"antialias", false}});
 
-    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](ov::pass::pattern::Matcher& matcher) {
+    ov::matcher_pass_callback callback = [this, interpolate](ov::pass::pattern::Matcher& matcher) {
         const auto& pattern_map = matcher.get_pattern_value_map();
         const auto op = ov::as_type_ptr<Interpolate>(pattern_map.at(interpolate).get_node_shared_ptr());
         OPENVINO_ASSERT(op, "NormalizeInterpolateRank3 expects Interpolate-4 or Interpolate-11");
@@ -139,6 +137,6 @@ NormalizeInterpolateRank3::NormalizeInterpolateRank3() {
         return true;
     };
 
-    register_matcher(std::make_shared<ov::pass::pattern::Matcher>(interpolate, matcher_name), callback);
+    register_matcher(std::make_shared<ov::pass::pattern::Matcher>(interpolate, "NormalizeInterpolateRank3"), callback);
 }
 }  // namespace ov::intel_gpu
