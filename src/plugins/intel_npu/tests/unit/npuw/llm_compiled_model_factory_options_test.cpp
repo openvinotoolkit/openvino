@@ -150,6 +150,25 @@ TEST(LLMMoEAutoRoutingTest, UsesDeviceOnlyForSupportedSingleTokenGraphs) {
     }
 }
 
+TEST(LLMMoEAutoRoutingTest, ForwardsExpertWeightCopyOptionToGenerateModel) {
+    constexpr int64_t compiler_8_3 = (8 << 16) | 3;
+    auto plugin = std::make_shared<ArchAwarePlugin>("4000", 2, compiler_8_3);
+    auto core = attach_mock_core_with_npu_device(plugin);
+    ov::AnyMap props{{"NPUW_LLM", "YES"},
+                     {"NPUW_LLM_MAX_PROMPT_LEN", "128"},
+                     {"NPUW_LLM_MIN_RESPONSE_LEN", "64"},
+                     {"NPUW_LLM_GENERATE_MOE_HINT", "HOST_ROUTED"},
+                     {"NPUW_MOE_COPY_EXPERT_WEIGHTS", "YES"}};
+    RecordingFactory recorder;
+    ov::npuw::LLMCompiledModel compiled(ov::test::npuw::build_qwen3_moe_llm_test_model(),
+                                        plugin,
+                                        props,
+                                        recorder.make_factory());
+    const auto* generate = recorder.find_contains("_kv");
+    ASSERT_NE(generate, nullptr);
+    EXPECT_EQ(generate->props.at("NPUW_MOE_COPY_EXPERT_WEIGHTS").as<std::string>(), "YES");
+}
+
 TEST(LLMMoEAutoRoutingTest, NameHintAloneDoesNotSelectDeviceRouting) {
     constexpr int64_t compiler_8_3 = (8 << 16) | 3;
     auto plugin = std::make_shared<ArchAwarePlugin>("5010", 3, compiler_8_3);
@@ -770,9 +789,10 @@ TEST_F(LLMCompiledModelFactoryOptionsTest, ArchIn5000SeriesSetsNpuTilesInDefault
 
     for (const auto* call : {&prefill, &generate, &head}) {
         EXPECT_EQ(prop_i64(call->props, "NPU_TILES"), 3);
-        expect_prop(call->props,
-                    "NPU_COMPILATION_MODE_PARAMS",
-                    "compute-layers-with-higher-precision=Sqrt,Power,ReduceMean,Add_RMSNorm");
+        expect_prop(
+            call->props,
+            "NPU_COMPILATION_MODE_PARAMS",
+            "compute-layers-with-higher-precision=Sqrt,Power,ReduceMean,Add_RMSNorm");
     }
 }
 
@@ -895,10 +915,9 @@ TEST_F(LLMCompiledModelFactoryOptionsTest, ArchAutoDetectSkipsNpuTilesInDefaultS
 
     for (const auto* call : {&prefill, &generate, &head}) {
         expect_missing_prop(call->props, "NPU_TILES");
-        expect_prop(
-            call->props,
-            "NPU_COMPILATION_MODE_PARAMS",
-            "compute-layers-with-higher-precision=Sqrt,Power,ReduceMean,Add_RMSNorm");
+        expect_prop(call->props,
+                    "NPU_COMPILATION_MODE_PARAMS",
+                    "compute-layers-with-higher-precision=Sqrt,Power,ReduceMean,Add_RMSNorm");
     }
 }
 

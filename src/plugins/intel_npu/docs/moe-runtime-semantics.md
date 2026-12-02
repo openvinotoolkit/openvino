@@ -32,6 +32,13 @@ Expert slices of that size are copied into those inputs, while larger slices
 remain zero-copy bindings. This keeps cached small weights independent across
 expert selections.
 
+The experimental `NPUW_MOE_COPY_EXPERT_WEIGHTS` configuration property can be
+set to `YES` to copy larger expert slices into request-owned device host tensors
+on cache misses. This avoids binding the entire expert weight bank to the
+device, at the cost of copying weights and additional memory for each populated
+request cache entry. The default is `NO`; the option affects cached single-token
+decode only.
+
 ### Multi-token prefill
 
 The host uses `EXPERT_ITERATIVE`: tokens are grouped by expert and split into

@@ -19,11 +19,15 @@ namespace ov {
 namespace npuw {
 namespace moe {
 
-MoEExecutor::MoEExecutor(ISubrequestAccessor& accessor, AllocatorFn allocator)
+MoEExecutor::MoEExecutor(ISubrequestAccessor& accessor, AllocatorFn allocator, bool copy_expert_weights)
     : m_accessor(accessor),
-      m_allocator(std::move(allocator)) {
+      m_allocator(std::move(allocator)),
+      m_copy_expert_weights(copy_expert_weights) {
     // Profile will be initialized using profiling_enabled() in MoEProfile constructor
     m_profile.emplace();  // MoEProfile constructor reads profiling_enabled()
+    if (m_copy_expert_weights) {
+        LOG_INFO("MoE: copying large expert slices into cached request-owned buffers");
+    }
     LOG_DEBUG("MoEExecutor created");
 }
 
@@ -871,11 +875,28 @@ void MoEExecutor::unpack_multiple_experts_closure(std::size_t idx,
             const size_t expert_id = expert_ids[position];
             const auto& iport = compiled_inputs[unrolled_indices[position]];
 
-            // Slice expert weight (zero-copy view) and bind directly to the request port.
+            // Slice expert weight from the batched closure.
             ov::Tensor sliced_expert = ov::npuw::moe::slice_expert_weight(batched_closure, expert_id, num_experts);
             auto sliced_impl = ov::get_tensor_impl(sliced_expert);
 
-            ov::npuw::moe::set_tensor_optimized(request, iport, sliced_impl);
+            if (m_copy_expert_weights && m_resources.request_cache &&
+                !ov::npuw::moe::should_copy_expert_tensor(sliced_impl->get_byte_size())) {
+                auto& buffers = m_expert_weight_buffers[request._ptr.get()];
+                auto it = buffers.find(unrolled_indices[position]);
+                if (it == buffers.end()) {
+                    auto buffer = m_allocator(sliced_impl->get_element_type(),
+                                              sliced_impl->get_shape(),
+                                              get_device_name(idx, &func_desc));
+                    OPENVINO_ASSERT(buffer._ptr, "MoE: failed to allocate private expert weight tensor");
+                    sliced_impl->copy_to(buffer._ptr);
+                    request->set_tensor(iport, buffer);
+                    buffers.emplace(unrolled_indices[position], std::move(buffer));
+                } else {
+                    sliced_impl->copy_to(it->second._ptr);
+                }
+            } else {
+                ov::npuw::moe::set_tensor_optimized(request, iport, sliced_impl);
+            }
         }  // for each expert
     }  // for each closure parameter
 
