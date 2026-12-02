@@ -1,0 +1,51 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-02-15-58-49-219-46897241083",
+  "timestamp": "2026-12-02T15:58:49Z",
+  "run_id": "46897241083",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/46897241083",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "commit_sha": "084cbd448b29ee95f668dc535dbe4b0a7f54efc1",
+  "pr_number": "40375",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40375",
+  "author": "sungeunk",
+  "category": "Dependencies",
+  "title": "ONNX Model Zoo tests all fail with EXITED with status 3 via pytest-forked under pytest 9.2.0",
+  "signature": "onnx zoo model import tests crash in forked subprocess with exit status 3 (pytest INTERNALERROR) across all collected test cases|Dependencies",
+  "signature_hash": "86746a31132f09d8",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "ONNX Models Tests / ONNX Models tests",
+      "conclusion": "failure",
+      "symptom": "507 failed, 21 xfailed; every --forked test case exits with 'running the test EXITED with status 3' and no captured output"
+    },
+    {
+      "name": "iGPU Tests (func) / GPU",
+      "conclusion": "cancelled",
+      "symptom": "Cancelled at the 80-minute job timeout at test 40302/44689 with no gtest failures"
+    },
+    {
+      "name": "ci/gha_overall_status",
+      "conclusion": "failure",
+      "symptom": "Aggregate gate exits 1 because the ONNX job failed and the iGPU job was cancelled"
+    }
+  ],
+  "key_errors": [
+    "/__w/openvino/openvino/install/tests/onnx/tests/tests_python/test_zoo_models.py:144: running the test EXITED with status 3",
+    "=========== 507 failed, 21 xfailed, 21 warnings in 445.21s (0:07:25) ===========",
+    "2026-12-02T15:52:59.5759583Z [40300/44689] ... 2026-12-02T15:53:02.0418189Z [40302/44689]",
+    "2026-12-02T15:53:02.6701929Z context canceled / 2026-12-02T15:53:02.6809842Z ##[error]The operation was canceled."
+  ],
+  "root_cause": "ONNX Models Tests installs pytest-forked without a pin (.github/workflows/job_onnx_models_tests.yml:120: pip install -c constraints.txt pytest-xdist[psutil] pytest-forked), while src/bindings/python/constraints.txt allows pytest>=5.0,<9.3. The job resolved pytest 9.2.0 with pytest-forked 1.7.5. All 507 failing --forked cases in test_zoo_models.py (528 collected, 21 xfail) exit with status 3 before any test code runs and produce no captured output. That points to a harness-level incompatibility between the forked runner and pytest 9.2.0, not to model or product regressions. This was not reproduced locally because the sandbox has no package-index access. The iGPU job is a separate, timeout-driven issue: it ran for the full 80-minute timeout-minutes budget in job_gpu_tests.yml, reached test 40302/44689, and was cancelled with no test failures. This indicates the suite is too long for its budget, not a GPU regression. Head commit 084cbd44 (PR 40375, grouped FC scale mask) changes only src/plugins/intel_gpu, so neither failure is attributable to it.",
+  "reproduction_steps": "ONNX (not reproduced in this run): in an environment with the OpenVINO test package installed, run pip install -c <install>/bindings/python/constraints.txt pytest-xdist[psutil] pytest-forked, then python3 -m pytest --backend=CPU --model_zoo_dir=<models> <install>/tests/onnx/tests/tests_python/test_zoo_models.py -n auto --forked -k 'not _cuda' --model_zoo_xfail. Confirm the versions with pytest --version (expected 9.2.0) and pip show pytest-forked (expected 1.7.5). iGPU: N/A, requires an Intel GPU runner.",
+  "recommended_actions": [
+    "Pin pytest-forked to a version verified against pytest 9.2.x in src/bindings/python/constraints.txt or the ONNX models test requirements, or cap pytest below 9.2 for this job (install line: .github/workflows/job_onnx_models_tests.yml:120).",
+    "Alternatively, drop pytest-forked and use pytest-xdist process isolation for test_zoo_models.py runs.",
+    "Add a canary step that runs one --forked test before the full 528-item matrix so harness breakage fails with a clear diagnostic.",
+    "Escalate to ONNX Models Tests owners: this is the 11th recurrence since 2026-12-01 and no corrective change has merged.",
+    "For iGPU Tests (func): compare current suite duration against the 80-minute timeout in .github/workflows/job_gpu_tests.yml, then raise the timeout or split the 44,689-test run. Track against pattern a9c74b1ea2c2e7f5."
+  ],
+  "prevention_strategies": "Pin every pytest plugin used by test harnesses (pytest-forked, pytest-xdist) in constraints files and bump them together with pytest. Add a canary test before large --forked matrices so harness breakage is reported as one clear failure. Track suite duration against job timeouts so that slowdowns are caught before cancellation.",
+  "historical_context": "Signature 86746a31132f09d8 was first recorded 2026-12-01T11:46:42Z (run 46622268757) and recurred in runs 46633303587, 46636106551, 46639420737, 46638435594, 46673429208, 46686227771, 46686214212, 46767310387 and 46815685132. This run is occurrence 11 and the cause is still unresolved. Signature a9c74b1ea2c2e7f5 (iGPU 80-minute timeout) was first recorded 2026-10-30 (run 41072340950) and again on 2026-11-11 (run 43030477056). This run is occurrence 3."
+}

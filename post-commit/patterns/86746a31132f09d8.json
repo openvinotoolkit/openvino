@@ -4,10 +4,11 @@
   "signature_hash": "86746a31132f09d8",
   "title": "ONNX Model Zoo tests all fail with EXITED with status 3 via pytest-forked under pytest 9.2.0",
   "category": "Dependencies",
-  "count": 10,
+  "count": 11,
   "first_seen": "2026-12-01T11:46:42Z",
-  "last_seen": "2026-12-02T06:52:33Z",
+  "last_seen": "2026-12-02T15:58:49Z",
   "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/46897241083",
     "https://github.com/openvinotoolkit/openvino/actions/runs/46815685132",
     "https://github.com/openvinotoolkit/openvino/actions/runs/46767310387",
     "https://github.com/openvinotoolkit/openvino/actions/runs/46686214212",
@@ -16,10 +17,10 @@
     "https://github.com/openvinotoolkit/openvino/actions/runs/46638435594",
     "https://github.com/openvinotoolkit/openvino/actions/runs/46639420737",
     "https://github.com/openvinotoolkit/openvino/actions/runs/46636106551",
-    "https://github.com/openvinotoolkit/openvino/actions/runs/46633303587",
-    "https://github.com/openvinotoolkit/openvino/actions/runs/46622268757"
+    "https://github.com/openvinotoolkit/openvino/actions/runs/46633303587"
   ],
   "affected_commits": [
+    "084cbd448b29ee95f668dc535dbe4b0a7f54efc1",
     "5614201fe0691da772d6547c71fd682703b96646",
     "fa33e148019c81c6024f7fbda5eaeb37442723be",
     "16c9f51202d15e2f30ec1c4b9a19d96a757f8064",
@@ -28,19 +29,14 @@
     "ae9172f2eca0b289159aebdfef7451b16ccc87c8",
     "685b6ef1daac03733e396caa9a2dc780a4e9c462",
     "58194c8b9e7130be276dd0723cd09626a9a3c406",
-    "b2edd8b1c2a3e8679ca56198ea97633d7ab8d0c6",
-    "255a12d664b72930385dfed28141ab43f376f2e2"
+    "b2edd8b1c2a3e8679ca56198ea97633d7ab8d0c6"
   ],
   "recent_timestamps": [
+    "2026-12-02T15:58:49Z",
     "2026-12-02T06:52:33Z",
     "2026-12-02T00:53:10Z",
     "2026-12-01T17:57:04Z",
     "2026-12-01T17:35:20Z",
-    "2026-12-01T16:12:09Z",
-    "2026-12-01T13:33:24Z",
-    "2026-12-01T13:10:00Z",
-    "2026-12-01T12:53:00Z",
-    "2026-12-01T12:28:30Z",
-    "2026-12-01T11:46:42Z"
+    "2026-12-01T16:12:09Z"
   ]
 }
