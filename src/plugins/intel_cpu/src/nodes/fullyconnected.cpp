@@ -166,7 +166,7 @@ bool FullyConnected::isSupportedCompressedOperation([[maybe_unused]] const std::
             // f32 counts as bf16 under the bf16 hint (enforced later) unless the node is excluded from it.
             auto activationPrecision = op->get_input_element_type(DATA);
             if (activationPrecision == ov::element::f32 && config.inferencePrecision == ov::element::bf16 &&
-                !ov::is_conversion_disabled(op, ov::element::f16) &&
+                !ov::is_conversion_disabled(op, ov::element::f32, ov::element::f16) &&
                 !ov::is_conversion_disabled(op, ov::element::f32, ov::element::bf16)) {
                 activationPrecision = ov::element::bf16;
             }

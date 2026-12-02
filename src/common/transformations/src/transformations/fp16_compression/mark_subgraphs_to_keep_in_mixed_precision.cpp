@@ -52,7 +52,6 @@
 #include "transformations/common_optimizations/mark_precision_sensitive_shapeof_subgraphs.hpp"
 #include "transformations/fp16_compression/mark_floatpoint_range.hpp"
 #include "transformations/rt_info/disable_precision_conversion.hpp"
-#include "transformations/rt_info/precision_boundary.hpp"
 #include "transformations/utils/utils.hpp"
 
 using namespace std;
@@ -108,31 +107,11 @@ const std::shared_ptr<Node> propagate_through_ops =
                        v1::VariadicSplit,
                        v1::Split,
                        v0::Concat,
-                       v0::Convert,  // up through a Convert only to a Constant or through a precision boundary
+                       v0::Convert,  // through Convert can go only to Constants
                        v0::Constant,
                        v0::Tile>();
 
 }  // namespace
-
-bool propagates_marks_down(const std::shared_ptr<Node>& node) {
-    // the downward propagation is interrupted at a Convert (see PropagateDownMarkToKeepInMixedPrecision)
-    return !as_type_ptr<v0::Convert>(node) && pattern::Matcher(propagate_through_ops).match(node->output(0));
-}
-
-bool propagates_marks_up(const std::shared_ptr<Node>& node) {
-    if (!pattern::Matcher(propagate_through_ops).match(node->output(0))) {
-        return false;
-    }
-    const auto convert_node = as_type_ptr<v0::Convert>(node);
-    if (!convert_node) {
-        return true;
-    }
-    // if during propagating up there is a Convert it must go to Const or be a precision boundary that keeps the type
-    // (e.g. inserted by DisableFP16CompForRopeAngles), otherwise interrupt propagation
-    const bool is_boundary =
-        is_precision_boundary(convert_node) && node->get_input_element_type(0) == convert_node->get_destination_type();
-    return as_type_ptr<v0::Constant>(node->input_value(0).get_node_shared_ptr()) || is_boundary;
-}
 
 /* After PropagateDownMark we need to go also once up to include side branches of ops with several args:
  * Elementwise, Concat and so. E.g. if one of the argument of Concat was marked
@@ -160,9 +139,14 @@ public:
             if (!has_marked_output)
                 return false;
 
-            // e.g. a Convert that does not read a Constant interrupts the propagation
-            if (!propagates_marks_up(node))
-                return false;
+            auto convert_node = as_type_ptr<v0::Convert>(node);
+            if (convert_node) {
+                // if during propagating up there is a Convert it must go to Const,
+                // otherwise interrupt propagation
+                auto const_node = as_type_ptr<v0::Constant>(node->input_value(0).get_node_shared_ptr());
+                if (!const_node)
+                    return false;
+            }
 
             disable_conversion(node, element::f16);
             return true;
@@ -188,7 +172,7 @@ public:
             if (!node)
                 return false;
 
-            // on convert down propagation should be interrupted (see propagates_marks_down)
+            // on convert down propagation should be interrupted
             auto convert_node = as_type_ptr<v0::Convert>(node);
             if (convert_node)
                 return false;

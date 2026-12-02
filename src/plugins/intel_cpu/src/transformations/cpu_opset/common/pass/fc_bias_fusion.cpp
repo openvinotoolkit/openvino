@@ -84,8 +84,8 @@ ov::intel_cpu::FullyConnectedBiasFusion::FullyConnectedBiasFusion() {
 
         fc_with_bias->set_friendly_name(add->get_friendly_name());
         ov::copy_runtime_info({fc, add}, new_ops);
-        // not copied by copy_runtime_info
-        ov::copy_disabled_conversions({fc, add}, {fc_with_bias});
+        // the node-local f32 mark of DisableFP16CompForRopeAngles, not copied by copy_runtime_info
+        ov::copy_disabled_conversion({fc, add}, {fc_with_bias}, ov::element::f32, ov::element::f16);
         ov::replace_node(add, fc_with_bias);
         return true;
     };

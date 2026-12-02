@@ -5,12 +5,15 @@
 #include "transformations/fp16_compression/disable_fp16_comp_rope_angles.hpp"
 
 #include <algorithm>
+#include <cstddef>
+#include <memory>
 #include <optional>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
+#include <vector>
 
 #include "itt.hpp"
-#include "openvino/core/rt_info.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
@@ -21,6 +24,7 @@
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/parameter.hpp"
+#include "openvino/op/range.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/select.hpp"
 #include "openvino/op/sin.hpp"
@@ -34,14 +38,12 @@
 #include "openvino/op/util/read_value_base.hpp"
 #include "openvino/op/util/squeeze_base.hpp"
 #include "openvino/op/util/unary_elementwise_arithmetic.hpp"
-#include "transformations/fp16_compression/mark_floatpoint_range.hpp"
-#include "transformations/fp16_compression/mark_subgraphs_to_keep_in_mixed_precision.hpp"
 #include "transformations/rt_info/disable_precision_conversion.hpp"
-#include "transformations/rt_info/precision_boundary.hpp"
 #include "transformations/utils/utils.hpp"
 
 namespace v0 = ov::op::v0;
 namespace v1 = ov::op::v1;
+namespace v4 = ov::op::v4;
 namespace v7 = ov::op::v7;
 
 namespace {
@@ -67,7 +69,7 @@ bool is_constant(const ov::Output<ov::Node>& output) {
 // moves or replicates its first input (the data) without computing on it
 bool is_shape_op(const std::shared_ptr<ov::Node>& node) {
     if (ov::is_type<v0::Convert>(node)) {
-        return node->get_input_element_type(0) == node->get_output_element_type(0) && !ov::is_precision_boundary(node);
+        return node->get_input_element_type(0) == node->get_output_element_type(0);
     }
     return ov::is_type_any_of<v1::Reshape,
                               v0::Unsqueeze,
@@ -111,18 +113,17 @@ bool collect_integer_positions(const ov::Output<ov::Node>& input, std::vector<st
     return true;
 }
 
-// The frequencies are kept in f32 by the upward propagation of the marks through Constants, Broadcasts and elementwise
-// operations, which stops at a Select or a Gather: e.g. Phi-3 LongRoPE selects long or short scaling factors with
-// torch.where. Collects the producers of the frequencies (and of float positions) when their floating-point inputs all
-// come from leaves through Convert, Select, Gather, Concat, shape or elementwise operations, so that they are marked
-// with the chain. The walk follows the floating-point inputs only (not a condition, indices or a target shape), so a
-// Convert of integers is a producer whose input is not followed. The leaves are not returned:
-//  - Parameters and ReadValues are not converted by the marks;
-//  - precision boundaries read a marked node;
-//  - a float Range is marked by MarkFloatingPointRange;
-//  - Constants and their decompression Converts are left to the upward propagation of the marks in ConvertPrecision,
-//    which marks them after the downward one: marking them here would spread a mark set by this pass to the other
-//    consumers of a shared Constant.
+bool is_float_range(const std::shared_ptr<ov::Node>& node) {
+    return ov::is_type_any_of<v0::Range, v4::Range>(node) && node->get_output_element_type(0).is_real();
+}
+
+// Collects the producers of the frequencies (and of float positions) when their floating-point inputs all come from
+// leaves through Convert, Select, Gather, Concat, shape or elementwise operations, so that they are kept with the chain
+// (e.g. Phi-3 LongRoPE selects long or short scaling factors with torch.where). The walk follows the floating-point
+// inputs only (not a condition, indices or a target shape), so a Convert of integers ends it. The leaves are not
+// returned: Parameters and ReadValues are not converted, and Constants are kept as inputs of a kept node. A float Range
+// is returned, and each of its inputs is walked on its own: its scalar start, stop and step stay exact, and an input
+// that the walk cannot follow leaves out only its own producers.
 // Returns no producer when the walk meets another operation.
 std::vector<std::shared_ptr<ov::Node>> collect_producers(const ov::Output<ov::Node>& output) {
     std::vector<std::shared_ptr<ov::Node>> nodes;
@@ -135,8 +136,17 @@ std::vector<std::shared_ptr<ov::Node>> collect_producers(const ov::Output<ov::No
         if (!visited.insert(node.get()).second) {
             continue;
         }
-        if (is_constant(current) || ov::is_precision_boundary(node) || ov::pass::is_floating_point_range(node) ||
-            ov::is_type_any_of<v0::Parameter, ov::op::util::ReadValueBase>(node)) {
+        if (is_constant(current) || ov::is_type_any_of<v0::Parameter, ov::op::util::ReadValueBase>(node)) {
+            continue;
+        }
+        if (is_float_range(node)) {
+            nodes.push_back(node);
+            for (const auto& input : node->input_values()) {
+                if (input.get_element_type().is_real()) {
+                    const auto producers = collect_producers(input);
+                    nodes.insert(nodes.end(), producers.begin(), producers.end());
+                }
+            }
             continue;
         }
         if (!ov::is_type_any_of<v0::Convert,
@@ -221,126 +231,11 @@ ov::Node* table_root(const std::shared_ptr<ov::Node>& trig) {
     return node.get();
 }
 
-// The nodes that MarkSugraphsToKeepInMixedPrecision keeps in f32 from the float Ranges, with its own rules:
-// MarkFloatingPointRange marks each float Range and the producers of its inputs, and continues the range path through
-// the operations it propagates it through; then the downward propagation marks every consumer of a floating-point
-// output of a marked node that it propagates the marks to (down), and the upward propagation every producer of a
-// floating-point input of a marked node that it propagates the marks to (marked, a superset of down).
-struct FloatRangeReach {
-    std::unordered_set<ov::Node*> down;
-    std::unordered_set<ov::Node*> marked;
-};
-
-FloatRangeReach float_range_reach(const std::shared_ptr<ov::Model>& model) {
-    std::unordered_set<ov::Node*> reach, range_path;
-    std::vector<std::shared_ptr<ov::Node>> to_visit;
-    const auto add = [&](const std::shared_ptr<ov::Node>& node) {
-        if (reach.insert(node.get()).second) {
-            to_visit.push_back(node);
-        }
-    };
-    for (const auto& node : model->get_ordered_ops()) {
-        if (ov::pass::is_floating_point_range(node)) {
-            range_path.insert(node.get());
-            add(node);
-            for (const auto& input : node->input_values()) {
-                add(input.get_node_shared_ptr());
-            }
-        }
-    }
-    while (!to_visit.empty()) {
-        const auto node = to_visit.back();
-        to_visit.pop_back();
-        for (const auto& output : node->outputs()) {
-            for (const auto& input : output.get_target_inputs()) {
-                const auto consumer = input.get_node()->shared_from_this();
-                if (range_path.count(node.get()) && ov::pass::propagates_range_path(consumer)) {
-                    range_path.insert(consumer.get());
-                    add(consumer);
-                } else if (output.get_element_type().is_real() && ov::pass::propagates_marks_down(consumer)) {
-                    add(consumer);
-                }
-            }
-        }
-    }
-    auto marked = reach;
-    std::vector<ov::Node*> up(reach.begin(), reach.end());
-    while (!up.empty()) {
-        const auto node = up.back();
-        up.pop_back();
-        for (const auto& input : node->inputs()) {
-            const auto producer = input.get_source_output().get_node_shared_ptr();
-            if (input.get_element_type().is_real() && ov::pass::propagates_marks_up(producer) &&
-                marked.insert(producer.get()).second) {
-                up.push_back(producer.get());
-            }
-        }
-    }
-    return {std::move(reach), std::move(marked)};
-}
-
-// Inserts a Convert keeping the type, marked as a precision boundary, between a node kept in f32 and each of its
-// consumers that is not and that the downward propagation of the marks in ConvertPrecision would reach: see the class
-// description. One Convert per consumer: the marks propagated up from a precision sensitive consumer through its
-// Convert do not reach the other consumers. PR #38368 proposes a similar boundary (one per Sin/Cos, untagged) for GPU
-// DisableFP16CompForDirectMultiplySinCos: to be shared when the passes are merged.
-bool insert_boundaries(const std::shared_ptr<ov::Node>& node, const std::unordered_set<ov::Node*>& kept) {
-    bool inserted = false;
-    for (const auto& output : node->outputs()) {
-        for (auto input : output.get_target_inputs()) {
-            const auto consumer = input.get_node()->shared_from_this();
-            if (kept.count(consumer.get()) || !ov::pass::propagates_marks_down(consumer) ||
-                ov::is_conversion_disabled(consumer, ov::element::f32, ov::element::f16)) {
-                continue;
-            }
-            const auto boundary = std::make_shared<v0::Convert>(output, output.get_element_type());
-            // deterministic: independent of the order of the consumers
-            boundary->set_friendly_name(node->get_friendly_name() + "/rope_angle_boundary/" +
-                                        consumer->get_friendly_name() + ":" + std::to_string(input.get_index()));
-            ov::copy_runtime_info(node, boundary);
-            ov::mark_as_precision_boundary(boundary);
-            input.replace_source_output(boundary);
-            inserted = true;
-        }
-    }
-    return inserted;
-}
-
-// Inserts a Convert keeping the type, not marked, between a node kept in f32 and each of its floating-point producers
-// that the upward propagation of the marks in ConvertPrecision would go up to (e.g. a LayerNorm feeding the angle
-// MatMul of float positions): that propagation stops at a Convert that does not read a Constant. None is needed for a
-// producer that is kept, already marked, or kept in f32 from a float Range (marked), nor for a Constant (meant to be
-// kept in f32 with its consumer) or a Convert (the propagation stops there, or goes up to a Constant or a marked node).
-bool insert_stops(const std::shared_ptr<ov::Node>& node,
-                  const std::unordered_set<ov::Node*>& kept,
-                  const std::unordered_set<ov::Node*>& marked) {
-    bool inserted = false;
-    for (auto input : node->inputs()) {
-        const auto producer = input.get_source_output();
-        const auto producer_node = producer.get_node_shared_ptr();
-        if (!producer.get_element_type().is_real() || kept.count(producer_node.get()) ||
-            marked.count(producer_node.get()) || ov::is_conversion_disabled(producer_node, ov::element::f16) ||
-            !ov::pass::propagates_marks_up(producer_node) ||
-            ov::is_type_any_of<v0::Constant, v0::Convert>(producer_node)) {
-            continue;
-        }
-        const auto stop = std::make_shared<v0::Convert>(producer, producer.get_element_type());
-        stop->set_friendly_name(node->get_friendly_name() + "/rope_angle_stop:" + std::to_string(input.get_index()));
-        ov::copy_runtime_info(node, stop);
-        input.replace_source_output(stop);
-        inserted = true;
-    }
-    return inserted;
-}
-
 }  // namespace
-
-ov::pass::DisableFP16CompForRopeAngles::DisableFP16CompForRopeAngles(bool bound_marks) : m_bound_marks(bound_marks) {}
 
 bool ov::pass::DisableFP16CompForRopeAngles::run_on_model(const std::shared_ptr<ov::Model>& model) {
     RUN_ON_MODEL_SCOPE(DisableFP16CompForRopeAngles);
 
-    bool is_changed = false;
     std::vector<AngleChain> chains;
     // the Sin and Cos types reading each table root, for the Sin/Cos pair of float positions
     std::unordered_map<ov::Node*, std::unordered_set<const ov::DiscreteTypeInfo*>> root_trigs;
@@ -348,7 +243,7 @@ bool ov::pass::DisableFP16CompForRopeAngles::run_on_model(const std::shared_ptr<
         // the bodies of If, Loop and TensorIterator are separate models, which ConvertPrecision converts too
         const auto multi_subgraph = ov::as_type_ptr<ov::op::util::MultiSubGraphOp>(node);
         if (multi_subgraph && multi_subgraph->get_transformations_allowed()) {
-            is_changed |= ov::op::util::process_subgraph(*this, node);
+            ov::op::util::process_subgraph(*this, node);
         }
         if (!ov::is_type_any_of<v0::Sin, v0::Cos>(node) || node->get_output_element_type(0) != element::f32) {
             continue;
@@ -371,14 +266,26 @@ bool ov::pass::DisableFP16CompForRopeAngles::run_on_model(const std::shared_ptr<
                                 }),
                  chains.end());
 
-    // Mark the chains and their producers, then bound them: ConvertPrecision would otherwise propagate the marks down
-    // to their other consumers, and up to their other producers.
+    // Marks a node with its floating-point Constant inputs (and their decompression Converts): the marks are not
+    // propagated, so an unmarked Constant would be converted to f16 (inv_freq rounded by up to 2^-11 is 4 rad off at
+    // position 8192). A Constant shared with other consumers gets a Convert to f16 for them from
+    // AlignMixedFP32FP16Types.
     std::unordered_set<ov::Node*> kept;
-    std::vector<std::shared_ptr<ov::Node>> kept_nodes;
-    const auto keep = [&](const std::shared_ptr<ov::Node>& node) {
+    const auto mark = [&](const std::shared_ptr<ov::Node>& node) {
         if (kept.insert(node.get()).second) {
-            kept_nodes.push_back(node);
-            ov::disable_conversion(node, element::f16);
+            ov::disable_conversion(node, element::f32, element::f16);
+        }
+    };
+    const auto keep = [&](const std::shared_ptr<ov::Node>& node) {
+        mark(node);
+        for (const auto& input : node->input_values()) {
+            if (input.get_element_type().is_real() && is_constant(input)) {
+                const auto constant = input.get_node_shared_ptr();
+                mark(constant);
+                if (ov::is_type<v0::Convert>(constant)) {
+                    mark(constant->get_input_node_shared_ptr(0));
+                }
+            }
         }
     };
     for (const auto& chain : chains) {
@@ -386,21 +293,6 @@ bool ov::pass::DisableFP16CompForRopeAngles::run_on_model(const std::shared_ptr<
         std::for_each(chain.producers.begin(), chain.producers.end(), keep);
         keep(chain.trig);
     }
-    if (!m_bound_marks) {
-        return is_changed;
-    }
-    // Only the insertion of Converts changes the graph, the marks are rt_info. A node that
-    // MarkSugraphsToKeepInMixedPrecision keeps in f32 from a float Range gets no boundary: its downward propagation
-    // keeps the rotation of q/k in f32 as without this pass (e.g. torch.arange(dtype=float) * inv_freq), which a
-    // boundary would stop.
-    // the nodes the downward propagation reaches get no boundary; a node marked only by the upward propagation still
-    // needs its boundaries, as the downward propagation ran before it and did not mark its other consumers
-    const auto reach = float_range_reach(model);
-    for (const auto& node : kept_nodes) {
-        if (!reach.down.count(node.get())) {
-            is_changed |= insert_boundaries(node, kept);
-        }
-        is_changed |= insert_stops(node, kept, reach.marked);
-    }
-    return is_changed;
+    // only rt_info is changed
+    return false;
 }

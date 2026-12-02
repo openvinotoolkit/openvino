@@ -14,18 +14,6 @@ class TRANSFORMATIONS_API MarkSugraphsToKeepInMixedPrecision;
 
 constexpr auto float16_min_normalized = float16::from_bits(0x0400);
 
-/**
- * @brief Whether MarkSugraphsToKeepInMixedPrecision propagates the marks down to the node from a marked producer of a
- * floating-point input.
- */
-TRANSFORMATIONS_API bool propagates_marks_down(const std::shared_ptr<Node>& node);
-
-/**
- * @brief Whether MarkSugraphsToKeepInMixedPrecision propagates the marks up to the node from a marked consumer of a
- * floating-point output.
- */
-TRANSFORMATIONS_API bool propagates_marks_up(const std::shared_ptr<Node>& node);
-
 }  // namespace pass
 }  // namespace ov
 

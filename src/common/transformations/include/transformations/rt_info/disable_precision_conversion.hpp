@@ -56,6 +56,10 @@ TRANSFORMATIONS_API void disable_conversion(const std::shared_ptr<Node>& node, c
 /**
  * @brief Disable precision conversion from one type to another on a @ref Node.
  *
+ * The (f32, f16) form keeps the node in f32 for ConvertPrecision and AlignMixedFP32FP16Types, like the
+ * disable_conversion(node, f16) form, but it is node-local: MarkSugraphsToKeepInMixedPrecision neither reads nor
+ * propagates it.
+ *
  * @param node  Node to apply the attribute to.
  * @param from  Source element type.
  * @param to    Target element type.
@@ -106,13 +110,19 @@ TRANSFORMATIONS_API void enable_conversion(const std::shared_ptr<Node>& node,
                                            const element::TypeVector& to_types);
 
 /**
- * @brief Copy the disabled precision conversions of nodes to other nodes, e.g. from a node to the nodes that replace
- * it. They are not copied by copy_runtime_info.
+ * @brief Disable the conversion from one type to another on nodes, e.g. on the nodes that replace a node, when it is
+ * disabled with that explicit (from, to) entry on one of the source nodes (copy_runtime_info does not copy it). The
+ * other entries, the disable_conversion(node, to) form included, are not copied.
  *
- * @param from  Nodes to copy the disabled conversions from (all of them are disabled on each target).
- * @param to    Nodes to apply them to, in addition to the conversions already disabled on them.
+ * @param from       Nodes to check.
+ * @param to         Nodes to apply the attribute to.
+ * @param from_type  Source element type of the entry.
+ * @param to_type    Target element type of the entry.
  */
-TRANSFORMATIONS_API void copy_disabled_conversions(const NodeVector& from, const NodeVector& to);
+TRANSFORMATIONS_API void copy_disabled_conversion(const NodeVector& from,
+                                                  const NodeVector& to,
+                                                  const element::Type& from_type,
+                                                  const element::Type& to_type);
 
 /**
  * @brief Check if precision conversion from any type (dynamic) to the specified type is disabled on a @ref Node.

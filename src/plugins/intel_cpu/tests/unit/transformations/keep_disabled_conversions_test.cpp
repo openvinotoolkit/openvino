@@ -26,11 +26,17 @@
 
 namespace {
 
-// The marks of a node kept in the original precision: the "keep original precision" marker (to f16, read by the CPU
-// plugin under bf16 as well) and the f32 -> bf16 one
-void mark_original_precision(const std::shared_ptr<ov::Node>& node) {
+// The source node carries every form: the node-local (f32, f16) one of DisableFP16CompForRopeAngles, and the
+// disable_conversion(node, f16) and (f32, bf16) ones set without that pass
+void mark_all_forms(const std::shared_ptr<ov::Node>& node) {
+    ov::disable_conversion(node, ov::element::f32, ov::element::f16);
     ov::disable_conversion(node, ov::element::f16);
     ov::disable_conversion(node, ov::element::f32, ov::element::bf16);
+}
+
+// Only the (f32, f16) form is copied to the nodes that replace it
+void mark_node_local(const std::shared_ptr<ov::Node>& node) {
+    ov::disable_conversion(node, ov::element::f32, ov::element::f16);
 }
 
 ov::DisabledPrecisionMap disabled_conversions_of(const std::shared_ptr<ov::Node>& node) {
@@ -40,9 +46,9 @@ ov::DisabledPrecisionMap disabled_conversions_of(const std::shared_ptr<ov::Node>
                                : it->second.as<ov::DisablePrecisionConversion>().m_disabled_precisions;
 }
 
-// The passes that replace a node keep its disabled precision conversions (not copied by copy_runtime_info) on the
-// nodes that replace it. The comparator checks the attribute key only, so the disabled conversions are compared node by
-// node too.
+// The passes that replace a node copy its (f32, f16) mark (not copied by copy_runtime_info) to the nodes that replace
+// it, and handle the other forms as without the pass. The comparator checks the attribute key only, so the disabled
+// conversions are compared node by node too.
 class KeepDisabledConversionsTest : public TransformationTestsF {
 public:
     void TearDown() override {
@@ -61,21 +67,22 @@ public:
 
 }  // namespace
 
-// MatMul with constant weights -> FullyConnected, with Transposes of both inputs: all the computing nodes are marked.
+// MatMul with constant weights -> FullyConnected, with Transposes of both inputs: (f32, f16) goes to all the computing
+// nodes; the disable_conversion(node, f16) form goes to the FullyConnected only, as without the pass.
 TEST_F(KeepDisabledConversionsTest, ConvertMatMulToFC) {
     manager.register_pass<ov::intel_cpu::ConvertMatMulToFC>();
     {
         auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{3, 2, 2});
         auto weights = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{1, 2, 2}, {1});
         auto matmul = std::make_shared<ov::op::v0::MatMul>(input, weights, true, false);
-        mark_original_precision(matmul);
+        mark_all_forms(matmul);
         model = std::make_shared<ov::Model>(ov::OutputVector{matmul}, ov::ParameterVector{input});
     }
     {
         auto make_transpose = [](const std::shared_ptr<ov::Node>& node) {
             auto order = ov::op::v0::Constant::create(ov::element::i32, ov::Shape{3}, std::vector<int32_t>{0, 2, 1});
             auto transpose = std::make_shared<ov::op::v1::Transpose>(node, order);
-            mark_original_precision(transpose);
+            mark_node_local(transpose);
             return transpose;
         };
         auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{3, 2, 2});
@@ -84,12 +91,41 @@ TEST_F(KeepDisabledConversionsTest, ConvertMatMulToFC) {
             make_transpose(input),
             make_transpose(weights),
             std::make_shared<ov::op::v0::Constant>(ov::element::dynamic, ov::Shape{0}));
-        mark_original_precision(fc);
+        mark_node_local(fc);
+        ov::disable_conversion(fc, ov::element::f16);
         model_ref = std::make_shared<ov::Model>(ov::OutputVector{fc}, ov::ParameterVector{input});
     }
 }
 
-// FullyConnected + Add(bias) -> FullyConnected with bias: marked as the FullyConnected.
+// Without the (f32, f16) form, as without the pass: disable_conversion(node, f16) goes to the FullyConnected only, and
+// (f32, bf16) is not copied.
+TEST_F(KeepDisabledConversionsTest, ConvertMatMulToFCBaselineForms) {
+    manager.register_pass<ov::intel_cpu::ConvertMatMulToFC>();
+    {
+        auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{3, 2, 2});
+        auto weights = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{1, 2, 2}, {1});
+        auto matmul = std::make_shared<ov::op::v0::MatMul>(input, weights, true, false);
+        ov::disable_conversion(matmul, ov::element::f16);
+        ov::disable_conversion(matmul, ov::element::f32, ov::element::bf16);
+        model = std::make_shared<ov::Model>(ov::OutputVector{matmul}, ov::ParameterVector{input});
+    }
+    {
+        auto make_transpose = [](const std::shared_ptr<ov::Node>& node) {
+            auto order = ov::op::v0::Constant::create(ov::element::i32, ov::Shape{3}, std::vector<int32_t>{0, 2, 1});
+            return std::make_shared<ov::op::v1::Transpose>(node, order);
+        };
+        auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{3, 2, 2});
+        auto weights = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{1, 2, 2}, {1});
+        auto fc = std::make_shared<ov::op::internal::FullyConnected>(
+            make_transpose(input),
+            make_transpose(weights),
+            std::make_shared<ov::op::v0::Constant>(ov::element::dynamic, ov::Shape{0}));
+        ov::disable_conversion(fc, ov::element::f16);
+        model_ref = std::make_shared<ov::Model>(ov::OutputVector{fc}, ov::ParameterVector{input});
+    }
+}
+
+// FullyConnected + Add(bias) -> FullyConnected with bias: (f32, f16) only.
 TEST_F(KeepDisabledConversionsTest, FullyConnectedBiasFusion) {
     manager.register_pass<ov::intel_cpu::FullyConnectedBiasFusion>();
     const auto weights = [] {
@@ -104,26 +140,26 @@ TEST_F(KeepDisabledConversionsTest, FullyConnectedBiasFusion) {
             input,
             weights(),
             std::make_shared<ov::op::v0::Constant>(ov::element::dynamic, ov::Shape{0}));
-        mark_original_precision(fc);
+        mark_all_forms(fc);
         auto add = std::make_shared<ov::op::v1::Add>(fc, bias());
         model = std::make_shared<ov::Model>(ov::OutputVector{add}, ov::ParameterVector{input});
     }
     {
         auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{2, 3});
         auto fc = std::make_shared<ov::op::internal::FullyConnected>(input, weights(), bias());
-        mark_original_precision(fc);
+        mark_node_local(fc);
         model_ref = std::make_shared<ov::Model>(ov::OutputVector{fc}, ov::ParameterVector{input});
     }
 }
 
-// MatMul of inputs of different ranks -> Unsqueeze of the lower-rank input and a new MatMul: both are marked.
+// MatMul of inputs of different ranks -> Unsqueeze of the lower-rank input and a new MatMul: (f32, f16) only, on both.
 TEST_F(KeepDisabledConversionsTest, AlignMatMulInputRanks) {
     manager.register_pass<ov::intel_cpu::AlignMatMulInputRanks>();
     {
         auto input_a = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{2, 3, 4});
         auto input_b = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{4, 5});
         auto matmul = std::make_shared<ov::op::v0::MatMul>(input_a, input_b);
-        mark_original_precision(matmul);
+        mark_all_forms(matmul);
         model = std::make_shared<ov::Model>(ov::OutputVector{matmul}, ov::ParameterVector{input_a, input_b});
     }
     {
@@ -132,21 +168,21 @@ TEST_F(KeepDisabledConversionsTest, AlignMatMulInputRanks) {
         auto unsqueeze =
             std::make_shared<ov::op::v0::Unsqueeze>(input_b,
                                                     ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {0}));
-        mark_original_precision(unsqueeze);
+        mark_node_local(unsqueeze);
         auto matmul = std::make_shared<ov::op::v0::MatMul>(input_a, unsqueeze);
-        mark_original_precision(matmul);
+        mark_node_local(matmul);
         model_ref = std::make_shared<ov::Model>(ov::OutputVector{matmul}, ov::ParameterVector{input_a, input_b});
     }
 }
 
-// MatMul with a 1-D second input -> Unsqueeze of it, a new MatMul and a Squeeze of its output: all are marked.
+// MatMul with a 1-D second input -> Unsqueeze of it, a new MatMul and a Squeeze of its output: (f32, f16) only, on all.
 TEST_F(KeepDisabledConversionsTest, AlignMatMulInputRanksOneDimensional) {
     manager.register_pass<ov::intel_cpu::AlignMatMulInputRanks>();
     {
         auto input_a = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{2, 3, 4});
         auto input_b = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{4});
         auto matmul = std::make_shared<ov::op::v0::MatMul>(input_a, input_b);
-        mark_original_precision(matmul);
+        mark_all_forms(matmul);
         model = std::make_shared<ov::Model>(ov::OutputVector{matmul}, ov::ParameterVector{input_a, input_b});
     }
     {
@@ -155,31 +191,31 @@ TEST_F(KeepDisabledConversionsTest, AlignMatMulInputRanksOneDimensional) {
         auto unsqueeze = std::make_shared<ov::op::v0::Unsqueeze>(
             input_b,
             ov::op::v0::Constant::create(ov::element::i64, ov::Shape{2}, {0, 2}));
-        mark_original_precision(unsqueeze);
+        mark_node_local(unsqueeze);
         auto matmul = std::make_shared<ov::op::v0::MatMul>(input_a, unsqueeze);
-        mark_original_precision(matmul);
+        mark_node_local(matmul);
         auto squeeze =
             std::make_shared<ov::op::v0::Squeeze>(matmul,
                                                   ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {2}));
-        mark_original_precision(squeeze);
+        mark_node_local(squeeze);
         model_ref = std::make_shared<ov::Model>(ov::OutputVector{squeeze}, ov::ParameterVector{input_a, input_b});
     }
 }
 
-// Multiply by a scalar Constant -> PowerStatic: marked as the Multiply.
+// Multiply by a scalar Constant -> PowerStatic: all the forms, as without the pass (the attribute is re-inserted).
 TEST_F(KeepDisabledConversionsTest, ConvertToPowerStatic) {
     manager.register_pass<ov::intel_cpu::ConvertToPowerStatic>();
     {
         auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 4});
         auto multiply =
             std::make_shared<ov::op::v1::Multiply>(input, ov::op::v0::Constant::create(ov::element::f32, {}, {2.0f}));
-        mark_original_precision(multiply);
+        mark_all_forms(multiply);
         model = std::make_shared<ov::Model>(ov::OutputVector{multiply}, ov::ParameterVector{input});
     }
     {
         auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 4});
         auto power = std::make_shared<ov::intel_cpu::PowerStaticNode>(input, 1.0f, 2.0f, 0.0f, ov::element::f32);
-        mark_original_precision(power);
+        mark_all_forms(power);
         model_ref = std::make_shared<ov::Model>(ov::OutputVector{power}, ov::ParameterVector{input});
     }
 }
