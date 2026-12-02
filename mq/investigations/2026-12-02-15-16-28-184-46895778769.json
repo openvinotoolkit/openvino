@@ -1,0 +1,45 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-02-15-16-28-184-46895778769",
+  "timestamp": "2026-12-02T15:16:28.184Z",
+  "run_id": "46895778769",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/46895778769",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "pr_number": "40358",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40358",
+  "author": "mvafin",
+  "category": "External Service",
+  "title": "GatedDeltaNet fusion tests blocked by Hugging Face API rate limit",
+  "signature": "429 Too Many Requests you have reached your api rate limit|External Service",
+  "signature_hash": "391fe92c2ec33482",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "PyTorch Models tests / PyTorch Models tests",
+      "conclusion": "failure",
+      "symptom": "GatedDeltaNet Fusion Test: all three CPU cases failed in model fixture retrieval (HTTP 429 and no cached snapshot)."
+    },
+    {
+      "name": "ci/gha_overall_status",
+      "conclusion": "failure",
+      "symptom": "Aggregate check reported the failed PyTorch Models job; no independent root cause."
+    }
+  ],
+  "key_errors": [
+    "E   requests.exceptions.HTTPError: 429 Client Error: Too Many Requests",
+    "E   We had to rate limit you, you hit the quota of 1000 api requests per 5 minutes period.",
+    "install/tests/model_hub_tests/transformation_tests/test_gated_delta_net_transformation.py:127: in run_gated_delta_net_pa",
+    "install/tests/model_hub_tests/transformation_tests/test_gated_delta_net_transformation.py:140: in run_gated_delta_net_pa_grouped_query",
+    "E   huggingface_hub.errors.LocalEntryNotFoundError: An error happened while trying to locate the files on the Hub and we cannot find the appropriate snapshot folder for the specified revision on the local disk. Please check your internet connection and try again.",
+    "============================== 3 failed in 13.03s =============================="
+  ],
+  "root_cause": "The Hugging Face Hub metadata request for tiny-random-qwen3-next at revision main returned HTTP 429 with an explicit five-minute API quota notice. Calls to snapshot_download(model_id) at lines 127 and 140 could not fall back to a local snapshot for the revision and raised LocalEntryNotFoundError. Each of the three variants exhausted its retries within seconds, before reaching any fusion assertion. The GGUF classifier and nightly model-list changes in PR #40358 do not touch this fixture path. Attempt 1 used Python 3.11.18, pytest 7.2.0, huggingface-hub 0.36.2 and transformers 4.57.6; unrelated package warnings do not explain this trace.",
+  "reproduction_steps": "In the Linux CI test environment, run `python3 -m pytest install/tests/model_hub_tests/transformation_tests/test_gated_delta_net_transformation.py -m precommit -vv -s --tb=short`. A live quota failure is not reproducible on demand. To exercise the same error path locally, mock the Hub metadata call to return 429 and use an empty test fixture cache; do not generate live traffic to exhaust quotas.",
+  "recommended_actions": [
+    "Retry after the quota window rolls over; CI Doctor remediation chooses the eligible queue action at execution time.",
+    "At test_gated_delta_net_transformation.py:127 and :140, reuse one pre-staged, revision-pinned model snapshot for all three variants.",
+    "If remote resolution is necessary, respect the service rate-limit reset or Retry-After with bounded backoff and jitter; preserve the causal 429 in setup errors."
+  ],
+  "prevention_strategies": "Pin and prefetch the fixture once, share the checked snapshot with all parameterized cases, and test 429 backoff independently from fusion behavior.",
+  "historical_context": "This is observation 5 for the explicit Hugging Face API quota signature. The last earlier matching run was https://github.com/openvinotoolkit/openvino/actions/runs/41683559401; it hit the same service quota during model metadata lookup in a different suite. The earlier recommendation was to retry after cooldown and cache the fixture; a successful retry was not verified. A separate prior LocalEntryNotFoundError was DNS-related and is not included in this count. A targeted issue search found no matching OpenVINO issue."
+}
