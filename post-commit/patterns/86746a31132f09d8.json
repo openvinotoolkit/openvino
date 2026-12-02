@@ -4,10 +4,11 @@
   "signature_hash": "86746a31132f09d8",
   "title": "ONNX Model Zoo tests all fail with EXITED with status 3 via pytest-forked under pytest 9.2.0",
   "category": "Dependencies",
-  "count": 9,
+  "count": 10,
   "first_seen": "2026-12-01T11:46:42Z",
-  "last_seen": "2026-12-02T00:53:10Z",
+  "last_seen": "2026-12-02T06:52:33Z",
   "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/46815685132",
     "https://github.com/openvinotoolkit/openvino/actions/runs/46767310387",
     "https://github.com/openvinotoolkit/openvino/actions/runs/46686214212",
     "https://github.com/openvinotoolkit/openvino/actions/runs/46686227771",
@@ -19,6 +20,7 @@
     "https://github.com/openvinotoolkit/openvino/actions/runs/46622268757"
   ],
   "affected_commits": [
+    "5614201fe0691da772d6547c71fd682703b96646",
     "fa33e148019c81c6024f7fbda5eaeb37442723be",
     "16c9f51202d15e2f30ec1c4b9a19d96a757f8064",
     "c890661014fc58be1fd088ae8dec142df74e4fdb",
@@ -30,6 +32,7 @@
     "255a12d664b72930385dfed28141ab43f376f2e2"
   ],
   "recent_timestamps": [
+    "2026-12-02T06:52:33Z",
     "2026-12-02T00:53:10Z",
     "2026-12-01T17:57:04Z",
     "2026-12-01T17:35:20Z",

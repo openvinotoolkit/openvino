@@ -1,0 +1,41 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-02-06-52-33-000-46815685132",
+  "timestamp": "2026-12-02T06:52:33Z",
+  "run_id": "46815685132",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/46815685132",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "commit_sha": "5614201fe0691da772d6547c71fd682703b96646",
+  "pr_number": "40546",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40546",
+  "author": "andrew-k-park",
+  "category": "Dependencies",
+  "title": "ONNX Model Zoo tests all fail with EXITED with status 3 via pytest-forked under pytest 9.2.0",
+  "signature": "onnx zoo model import tests crash in forked subprocess with exit status 3 (pytest INTERNALERROR) across all collected test cases|Dependencies",
+  "signature_hash": "86746a31132f09d8",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "ONNX Models Tests / ONNX Models tests",
+      "conclusion": "failure",
+      "symptom": "All 507 selected OnnxBackendModelImportTest/OnnxBackendModelExecutionTest cases fail identically with 'running the test EXITED with status 3' and no test-specific stack trace or captured output."
+    }
+  ],
+  "key_errors": [
+    "install/tests/onnx/tests/tests_python/test_zoo_models.py:144: running the test EXITED with status 3",
+    "install/tests/onnx/tests/tests_python/test_zoo_models.py:156: running the test EXITED with status 3",
+    "=========== 507 failed, 21 xfailed, 21 warnings in 402.62s (0:06:42) ===========",
+    "plugins: forked-1.7.5, xdist-3.8.0",
+    "python3 -m pytest --backend=\"CPU\" --model_zoo_dir=\"${MODELS_SHARE_PATH}\" ${INSTALL_TEST_DIR}/onnx/tests/tests_python/test_zoo_models.py -v -n auto --forked -k 'not _cuda' --model_zoo_xfail"
+  ],
+  "root_cause": "This is at least the tenth recurrence of a previously-diagnosed, unresolved pattern (signature_hash 86746a31132f09d8), first recorded 2026-12-01T11:46:42Z. The ONNX Models Tests job installs an unpinned 'pytest-forked' (resolved to 1.7.5) alongside pytest 9.2.0, which constraints.txt's broad pytest version range allows. Every one of the 507 collected --forked test cases in test_zoo_models.py exits immediately with 'running the test EXITED with status 3' and zero captured stdout/stderr -- the exact signature of pytest-forked's forked child crashing before any test body executes, consistent with pytest-forked 1.7.5 being incompatible with pytest 9.x's internal hook/reporting APIs. The triggering commit here (5614201fe0691da772d6547c71fd682703b96646, PR #40546 by andrew-k-park) only changes GPU plugin GroupConvolutionBackpropData shape-inference handling in src/plugins/intel_gpu/src/plugin/ops/convolution.cpp; it does not touch pytest/pytest-forked pins, the ONNX test harness, or test_zoo_models.py, so this commit is not the cause. The uniform, instantaneous, 100% failure rate across unrelated model families (classification, detection, style-transfer) confirms a harness/dependency-level break rather than a product regression.",
+  "reproduction_steps": "On a Linux x86_64 host with the OpenVINO wheels installed: pip install -c src/bindings/python/constraints.txt pytest-xdist[psutil] pytest-forked; pip install -r tests/requirements_onnx; then run: python3 -m pytest --backend=CPU --model_zoo_dir=<model_zoo_dir> install/tests/onnx/tests/tests_python/test_zoo_models.py -v -n auto --forked -k 'not _cuda' --model_zoo_xfail. Confirm the resolved pytest-forked version (1.7.5) against the installed pytest (9.2.0) to reproduce the forked-worker crash.",
+  "recommended_actions": [
+    "Pin an explicit, known-good 'pytest-forked' version (or cap pytest to <9) in src/bindings/python/constraints.txt immediately -- this is the tenth unresolved occurrence spanning roughly a day and is blocking every post-commit ONNX Models Tests run.",
+    "Verify whether a pytest-forked release compatible with pytest 9.2.x exists; if not, pin pytest-forked's working predecessor pytest version or replace --forked isolation with a different mechanism.",
+    "Add a fast-failing smoke/canary test that runs a single trivial --forked case before the full 507-test matrix, to distinguish harness breaks from product regressions immediately.",
+    "Escalate to the ONNX Models Tests job owners as a P0 recurring post-commit blocker: no corrective PR has landed across ten occurrences spanning multiple unrelated commits and PRs."
+  ],
+  "prevention_strategies": "Pin the full transitive pytest plugin stack (pytest, pytest-xdist, pytest-forked, pytest-timeout, etc.) together in constraints.txt and validate the combination in CI before widening any pytest version range. Add a canary test that fails loudly and distinctly from product test failures when the pytest-forked/pytest-xdist harness itself breaks, so infrastructure regressions are never conflated with ONNX model-import regressions again.",
+  "historical_context": "Exact recurrence (same signature_hash 86746a31132f09d8) of at least nine prior investigations beginning 2026-12-01T11:46:42Z (run 46622268757) through 2026-12-02T00:53:10Z (run 46767310387), all diagnosing the identical pytest-forked/pytest 9.2.0 incompatibility across unrelated commits/PRs. No fix has been merged in the hours since the last occurrence. Earlier, unrelated ONNX Models Tests failures (2026-10-13, 2026-10-30) were Network-category artifact timeout issues."
+}
