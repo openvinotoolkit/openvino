@@ -44,6 +44,9 @@ struct ExecutionConfig : public ov::PluginConfig {
         return precision == ov::element::f4e2m1 ? ov::element::f16 : precision;
     }
 
+    // The GPU graph codec visits ExecutionConfig directly; PluginConfig's visitor is non-virtual.
+    bool visit_attributes(ov::AttributeVisitor& visitor);
+
 protected:
     void finalize_impl(const IRemoteContext* context) override;
     void apply_model_specific_options(const IRemoteContext* context, const ov::Model& model) override;
