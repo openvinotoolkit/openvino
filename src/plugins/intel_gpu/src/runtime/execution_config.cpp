@@ -290,11 +290,13 @@ void ExecutionConfig::apply_model_specific_options(const IRemoteContext* context
             m_use_onednn = true;
         }
 
+#ifdef ENABLE_ONEDNN_FOR_GPU
         // oneDNN grouped GEMM runs MoE (2Dx3D GroupedMatMul) much faster than the per-expert MatMul decomposition
         if (ov::is_type<ov::op::v17::GroupedMatMul>(op) && op->get_input_partial_shape(0).rank() == 2 && !info.supports_immad &&
             info.arch >= cldnn::gpu_arch::xe_hpg && !is_set_by_user(ov::intel_gpu::use_onednn)) {
             m_use_onednn = true;
         }
+#endif
 
         if (auto multi_subgraph_op = ov::as_type_ptr<ov::op::util::MultiSubGraphOp>(op)) {
             for (const auto& sub_graph : multi_subgraph_op->get_functions()) {
