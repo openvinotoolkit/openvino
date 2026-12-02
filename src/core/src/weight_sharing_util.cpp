@@ -109,51 +109,10 @@ void Extension::hint_evict(ov::op::v0::Constant& constant) noexcept {
     }
 }
 
-const void* Extension::get_constant_address(const ov::op::v0::Constant& constant) noexcept {
-    return constant.m_data ? constant.m_data->get_ptr_without_prefetch() : nullptr;
-}
-
-std::shared_ptr<ov::MappedMemory> Extension::get_readonly_mapping(const ov::op::v0::Constant& constant) {
-    using BufferView = ov::SharedBufferBase<std::shared_ptr<ov::AlignedBuffer>>;
-    using MappedBuffer = ov::SharedBufferBase<std::shared_ptr<ov::MappedMemory>>;
-    auto* buffer = constant.m_data.get();
-    while (const auto* view = dynamic_cast<const BufferView*>(buffer)) {
-        buffer = view->get_shared_object().get();
+void Extension::hint_evict_full_pages(ov::op::v0::Constant& constant) noexcept {
+    if (constant.m_data) {
+        constant.m_data->hint_evict_full_pages();
     }
-    const auto* mapped = dynamic_cast<const MappedBuffer*>(buffer);
-    auto mapping = mapped ? mapped->get_shared_object() : nullptr;
-    if (!mapping || !mapping->get_id()) {
-        return {};
-    }
-    const auto base = reinterpret_cast<uintptr_t>(mapping->data());
-    const auto start = reinterpret_cast<uintptr_t>(get_constant_address(constant));
-    if (!start || !base || start < base || start - base > mapping->size() ||
-        constant.get_byte_size() > mapping->size() - (start - base) || constant.get_byte_size() > constant.m_data->size()) {
-        return {};
-    }
-    return mapping;
-}
-
-bool Extension::hint_evict_full_pages(const ov::op::v0::Constant& constant) {
-#ifdef __linux__
-    if (const auto mapping = get_readonly_mapping(constant)) {
-        const auto page = static_cast<size_t>(ov::util::get_system_page_size());
-        const auto start = reinterpret_cast<uintptr_t>(get_constant_address(constant));
-        const auto size = constant.get_byte_size();
-        const auto head = (page - start % page) % page;
-        if (head < size) {
-            const auto length = (size - head) / page * page;
-            if (length != 0) {
-                const auto base = reinterpret_cast<uintptr_t>(mapping->data());
-                mapping->hint_evict(start - base + head, length);
-                return true;
-            }
-        }
-    }
-#else
-    (void)constant;
-#endif
-    return false;
 }
 
 ov::util::PrefetchToken Extension::hint_prefetch(const ov::op::v0::Constant& constant) noexcept {

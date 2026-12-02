@@ -38,7 +38,7 @@ public:
             if (!constant || !constant->get_byte_size()) {
                 continue;
             }
-            const auto begin = reinterpret_cast<uintptr_t>(ov::wsh::Extension::get_constant_address(*constant));
+            const auto begin = reinterpret_cast<uintptr_t>(constant->get_data_ptr());
             if (begin) {
                 ranges.push_back({begin, begin + constant->get_byte_size(), std::move(constant)});
             }
@@ -54,7 +54,7 @@ public:
             precedingEnd = std::max(precedingEnd, range.end);
             if (!overlaps && range.end - range.begin >= minBytes &&
                 range.constant->output(0).get_target_inputs().size() == 1 &&
-                ov::wsh::Extension::get_readonly_mapping(*range.constant)) {
+                ov::wsh::Extension::get_constant_source_id(*range.constant) != ov::wsh::invalid_source_id) {
                 m_candidates.emplace(range.constant.get(), range.constant);
             }
         }
@@ -62,7 +62,7 @@ public:
 
     void bind(const ov::op::v0::Constant& constant, const MemoryCPtr& memory, ReadKind kind) {
         const auto candidate = m_candidates.find(&constant);
-        if (candidate != m_candidates.end() && memory->getData() == ov::wsh::Extension::get_constant_address(constant) &&
+        if (candidate != m_candidates.end() && memory->getData() == constant.get_data_ptr() &&
             memory->getSize() == constant.get_byte_size()) {
             m_pending.emplace(memory.get(), Pending{memory, candidate->second, kind});
         }
@@ -75,7 +75,7 @@ public:
     void onSourceReadComplete(const MemoryCPtr& memory, ReadKind kind) {
         const auto it = m_pending.find(memory.get());
         if (it != m_pending.end() && it->second.kind == kind && it->second.memory.lock() == memory &&
-            memory->getData() == ov::wsh::Extension::get_constant_address(*it->second.constant) &&
+            memory->getData() == it->second.constant->get_data_ptr() &&
             memory->getSize() == it->second.constant->get_byte_size()) {
             ov::wsh::Extension::hint_evict_full_pages(*it->second.constant);
             m_pending.erase(it);

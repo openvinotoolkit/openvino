@@ -10,6 +10,7 @@
 
 #include "openvino/core/except.hpp"
 #include "openvino/util/memory.hpp"
+#include "openvino/util/mmap_object.hpp"
 
 namespace ov {
 IBufferDescriptor::~IBufferDescriptor() = default;
@@ -50,6 +51,18 @@ std::shared_ptr<IBufferDescriptor> AlignedBuffer::get_descriptor() const {
 void AlignedBuffer::hint_evict() noexcept {}
 
 void AlignedBuffer::hint_evict(size_t offset, size_t size) noexcept {}
+
+void AlignedBuffer::hint_evict_full_pages() noexcept {
+    if (const auto descriptor = get_descriptor()) {
+        const auto page = static_cast<size_t>(util::get_system_page_size());
+        const auto head = (page - reinterpret_cast<uintptr_t>(m_aligned_buffer) % page) % page;
+        if (head < m_byte_size) {
+            if (const auto size = (m_byte_size - head) / page * page; size != 0) {
+                hint_evict(descriptor->get_offset() + head, size);
+            }
+        }
+    }
+}
 
 void AlignedBuffer::invoke_evict(AlignedBuffer& buffer, size_t offset, size_t size) noexcept {
     buffer.hint_evict(offset, size);

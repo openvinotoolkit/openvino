@@ -40,10 +40,6 @@ public:
     size_t size() const {
         return m_byte_size;
     }
-
-    const void* get_ptr_without_prefetch() const noexcept {
-        return m_aligned_buffer;
-    }
     void* get_ptr(size_t offset) const {
         hint_prefetch();
         return m_aligned_buffer + offset;
@@ -78,6 +74,9 @@ public:
     AlignedBuffer& operator=(const AlignedBuffer&) = delete;
 
     virtual void hint_evict() noexcept;
+
+    /// \brief Same as hint_evict(), but only for the pages lying completely inside this buffer.
+    void hint_evict_full_pages() noexcept;
 
     /// \brief Ensures the buffer is available and populated with actual data.
     virtual void hint_prefetch() const;

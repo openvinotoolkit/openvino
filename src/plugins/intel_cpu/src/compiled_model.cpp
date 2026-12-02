@@ -217,12 +217,10 @@ CompiledModel::GraphGuard::Lock CompiledModel::get_graph() const {
                 }
 
                 const std::shared_ptr<const ov::Model> model = m_model;
-#ifdef __linux__
                 if (m_graphs.size() == 1 && m_cfg.numSubStreams == 0 && !m_sub_memory_manager &&
                     !m_cfg.enableNodeSplit && ov::util::getenv_string("OV_CPU_ENABLE_CONSTANT_EVICTION") == "1") {
                     ctx->setConstantEvictionPlan(std::make_shared<ConstantEvictionPlan>(*model));
                 }
-#endif
                 graphLock._graph.Init(model, ctx);
                 graphLock._graph.Activate();
             } catch (...) {
