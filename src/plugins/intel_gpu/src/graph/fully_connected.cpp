@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <numeric>
 #include <optional>
+#include <functional>
 #include "utils.hpp"
 #include "swiglu_inst.h"
 
@@ -445,6 +446,41 @@ bool fully_connected_inst::can_view_fused_peer_in_2d(const layout& peer, const o
     // A single value reads the same with any view, even if its rank differs from the output's
     const bool is_static_scalar = peer.is_static() && peer.count() == 1;
     return is_static_scalar || get_fused_peer_2d_layout(peer, output_shape).has_value();
+}
+
+bool fully_connected_inst::fused_peers_stay_readable_in_2d(const fully_connected_node& node,
+                                                           const std::function<std::optional<layout>(size_t)>& peer_override) {
+    const auto prim = node.get_primitive();
+    // The kernels only flatten the iteration space for input_size > 3; other FCs read peers in the output's own shape.
+    if (prim->input_size <= 3) {
+        return true;
+    }
+
+    // Peers are only folded for the OCL impl. A oneDNN impl consumes the N-D layouts, so a changed peer is harmless there.
+    // The impl type is not selected yet when this runs (build_implementations is a later pass), so this has to stay a
+    // preference check. Being conservative here is safe: it only skips an unrelated buffer optimization.
+    const auto preferred_impl = node.get_preferred_impl_type();
+    if (preferred_impl != impl_types::any && preferred_impl != impl_types::ocl) {
+        return true;
+    }
+
+    const auto& out_pshape = node.get_output_layout().get_partial_shape();
+
+    for (const auto& fd : node.get_fused_primitives()) {
+        if (!fd.has_outer_dep()) {
+            continue;
+        }
+        for (size_t i = 0; i < fd.deps.size(); ++i) {
+            const size_t dep_idx = static_cast<size_t>(fd.outer_dep_start_idx) + i;
+            auto peer = peer_override ? peer_override(dep_idx) : std::optional<layout>{};
+            const layout& peer_layout = peer.has_value() ? *peer : node.get_input_layout(dep_idx);
+            if (!can_view_fused_peer_in_2d(peer_layout, out_pshape)) {
+                return false;
+            }
+        }
+    }
+
+    return true;
 }
 
 template std::vector<layout> fully_connected_inst::calc_output_layouts<ov::PartialShape>(fully_connected_node const& node,

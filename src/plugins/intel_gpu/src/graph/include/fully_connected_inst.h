@@ -10,6 +10,7 @@
 #include <string>
 #include <memory>
 #include <optional>
+#include <functional>
 
 namespace cldnn {
 template <>
@@ -58,6 +59,16 @@ public:
     static std::optional<layout> get_fused_peer_2d_layout(const layout& peer, const ov::PartialShape& output_shape);
     // True if the peer can be reshaped to the 2D view, or is a single value, which reads the same with any view
     static bool can_view_fused_peer_in_2d(const layout& peer, const ov::PartialShape& output_shape);
+
+    // An OCL FC with input_size > 3 reads every fused op peer through the 2D [B*H*W, N] view of its output. A pass running
+    // after prepare_primitive_fusing can still change a peer (e.g. prepare_buffer_fusing pads the output of an in-place crop
+    // that feeds a fused activation slope / eltwise input), and a static FC has no unfused subgraph to fall back to. Callers
+    // that are about to change a peer layout must use this to keep the fusion valid, instead of leaving it to the impl
+    // creation, which can only fail.
+    // @p peer_override returns the candidate layout of dependency @p dep_idx; return std::nullopt to keep the current one.
+    // Returns true when the FC keeps every fused op peer readable in 2D, or when the FC does not use the 2D view at all.
+    static bool fused_peers_stay_readable_in_2d(const fully_connected_node& node,
+                                                const std::function<std::optional<layout>(size_t)>& peer_override = {});
 
     typed_primitive_inst(network& network, fully_connected_node const& node);
 

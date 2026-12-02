@@ -11,6 +11,7 @@
 #include "crop_inst.h"
 #include "eltwise_inst.h"
 #include "gemm_inst.h"
+#include "fully_connected_inst.h"
 #include "assign_inst.h"
 #include "read_value_inst.h"
 #include "reshape_inst.h"
@@ -481,6 +482,30 @@ bool crop_in_place_optimization::can_crop_be_optimized_simple_data_format(const 
     return format::is_simple_data_format(format) && !out_padding && !in_padding;
 }
 
+bool crop_in_place_optimization::keeps_fc_fused_peers_readable(const crop_node& node, const layout& candidate_crop_layout) {
+    for (const auto* user : node.get_users()) {
+        if (!user->is_type<fully_connected>()) {
+            continue;
+        }
+        const auto& fc = user->as<fully_connected>();
+        const auto padded_peer = [&node, &candidate_crop_layout, &fc](size_t dep_idx) -> std::optional<layout> {
+            // get_dependency() hands out a non-const reference even from a const node, so compare against the const base
+            // pointer explicitly instead of relying on pointer identity of different cv-qualified types.
+            if (static_cast<const program_node*>(&node) != &fc.get_dependency(dep_idx)) {
+                return std::nullopt;
+            }
+            return candidate_crop_layout;
+        };
+        if (!fully_connected_inst::fused_peers_stay_readable_in_2d(fc, padded_peer)) {
+            GPU_DEBUG_TRACE_DETAIL << "[prepare_buffer_fusing] : " << node.id()
+                                   << " stays out of place: its padding can't be described in the 2D fused op view of FC "
+                                   << fc.id() << std::endl;
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool can_read_value_be_optimize(const read_value_node& node) {
     std::unordered_set<const cldnn::program_node*> unique_users;
     for (const auto* const user : node.get_users()) {
@@ -720,6 +745,17 @@ bool crop_in_place_optimization::optimize(crop_node& node) {
             node.get_users().front()->set_output_layout(user_info.second);
         }
     }
+
+    // A crop user of an FC fused op is fed to the FC as an external fused dep, so the padding computed above becomes the
+    // layout the FC kernel reads that peer through. An OCL FC with input_size > 3 folds the peer to the 2D [B*H*W, N] view
+    // of its output, and this padding is not expressible in that view, so the fold would read the peer at the wrong
+    // offsets. prepare_primitive_fusing could not see this: the padding is decided here, well after the fusion.
+    // A static FC has no unfused subgraph to fall back to, so leaving the fusion in place would either assert in the impl
+    // creation or, worse, compute garbage. Give up this buffer optimization instead; it costs a copy, the fusion stays.
+    if (!crop_in_place_optimization::keeps_fc_fused_peers_readable(node, crop_layout)) {
+        return false;
+    }
+
     node.set_output_layout(crop_layout);
     node.can_be_optimized(true);
     propagate_padding_to_opt_out_users(node, node.get_output_layout().data_padding);
@@ -1146,6 +1182,12 @@ void prepare_buffer_fusing::run(program& p) {
                     node.get_users().front()->set_output_layout(user_info.second);
                 }
 
+                // Same guard as crop_in_place_optimization::optimize(): this later pass re-does the padding update, so it has
+                // to re-check that an FC user can still read this crop as a fused op peer.
+                if (!crop_in_place_optimization::keeps_fc_fused_peers_readable(node, crop_layout)) {
+                    return;
+                }
+
                 // In case that the rank of weight node of gemm is less than 4 and,
                 // it transforms to extend to 4 dims by adding 1 to begin().
                 // Therefore, the padding of crop_layout should be shifted properly.
@@ -1167,6 +1209,13 @@ void prepare_buffer_fusing::run(program& p) {
                     }
                 }
             }
+
+            // Same guard as crop_in_place_optimization::optimize(): the padding computed above must stay readable by an FC
+            // user that consumes this crop as a fused op peer on the 2D view.
+            if (!crop_in_place_optimization::keeps_fc_fused_peers_readable(node, crop_layout)) {
+                return;
+            }
+
             node.set_output_layout(crop_layout);
             node.can_be_optimized(true);
             propagate_padding_to_opt_out_users(node, node.get_output_layout().data_padding);

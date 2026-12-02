@@ -1768,9 +1768,10 @@ TEST_P(fc_int8_activation_4d, partial_broadcast_slope_not_fused) {
     execute(p);
 }
 
-// prepare_buffer_fusing runs after prepare_primitive_fusing and makes the crop in place, which pads the fused slope along H. A
-// static FC can't fall back to the unfused subgraph, so the OCL impl rejects a peer that the 2D view can't describe.
-TEST_P(fc_int8_activation_4d, full_tensor_slope_padded_peer_rejected) {
+// prepare_buffer_fusing runs after prepare_primitive_fusing and would make the crop in place, which pads the fused slope
+// along H so that the 2D fused op view can't describe it. The crop must then stay out of place instead of rejecting the
+// model: the fusion is kept and the network compiles and runs.
+TEST_P(fc_int8_activation_4d, full_tensor_slope_padded_peer_stays_out_of_place) {
     auto p = GetParam();
     const auto& out = p.out_shape;
     const int64_t h = out[1].get_length();
@@ -1781,7 +1782,47 @@ TEST_P(fc_int8_activation_4d, full_tensor_slope_padded_peer_rejected) {
     add_output(p, "activation");
     force_ocl_fc();
     cfg_fused.set_property(ov::intel_gpu::allow_new_shape_infer(false));
-    OV_EXPECT_THROW(network net(engine, topology_fused, cfg_fused), ov::Exception, ::testing::HasSubstr("can't read its fused op input"));
+    cfg_not_fused.set_property(ov::intel_gpu::allow_new_shape_infer(false));
+
+    network network_fused(engine, topology_fused, cfg_fused);
+
+    network network_not_fused(engine, topology_non_fused, cfg_not_fused);
+    auto input_prim = get_mem(get_input_layout(p));
+    auto slope_prim = get_mem(layout{ov::PartialShape{out[0], 2 * h, out[2], out[3]}, p.default_type, p.default_format}, 0, 1);
+    network_fused.set_input_data("input", input_prim);
+    network_fused.set_input_data("slope_src", slope_prim);
+    network_not_fused.set_input_data("input", input_prim);
+    network_not_fused.set_input_data("slope_src", slope_prim);
+
+    auto outputs_ref = network_not_fused.execute();
+    auto outputs_fused = network_fused.execute();
+
+    // The activation still has the FC as its fused predecessor, and the crop it reads stayed out of place. Both are looked
+    // up by type because optimization can rename the FC (e.g. when the output reorder is fused into it), and by running
+    // first because network::get_primitive() only creates instances that are in the processing order.
+    program_node* fc_node = nullptr;
+    program_node* crop_node = nullptr;
+    for (auto& n : network_fused.get_program()->get_processing_order()) {
+        if (n->is_type<fully_connected>())
+            fc_node = n;
+        else if (n->is_type<crop>())
+            crop_node = n;
+    }
+    ASSERT_NE(fc_node, nullptr) << "no fully_connected node left in the fused graph";
+    ASSERT_NE(crop_node, nullptr) << "no crop node left in the fused graph";
+    ASSERT_FALSE(fc_node->get_fused_primitives().empty()) << "the FC lost its fused activation";
+    ASSERT_FALSE(network_fused.get_primitive(fc_node->id())->can_be_optimized());
+    ASSERT_FALSE(network_fused.get_primitive(crop_node->id())->can_be_optimized())
+        << "the crop was made in place, so the FC would read a padded fused op peer";
+
+    const size_t out_count = ov::shape_size(out.to_shape());
+    auto val_ref = get_output_values_to_float(network_not_fused, outputs_ref.begin()->second, out_count);
+    auto val_opt = get_output_values_to_float(network_fused, outputs_fused.begin()->second, out_count);
+    ASSERT_EQ(val_ref.size(), out_count);
+    ASSERT_EQ(val_opt.size(), out_count);
+    for (size_t i = 0; i < out_count; i++) {
+        ASSERT_NEAR(val_ref[i], val_opt[i], std::max(tolerance, std::fabs(val_ref[i]) * 2e-3f)) << "i = " << i;
+    }
 }
 
 INSTANTIATE_TEST_SUITE_P(fusings_gpu, fc_int8_activation_4d, ::testing::ValuesIn(std::vector<fully_connected_test_params>{
@@ -1876,9 +1917,10 @@ TEST_P(fc_fp_eltwise_4d_dynamic, dynamic_peer_not_fused) {
     check_not_fused();
 }
 
-// prepare_buffer_fusing runs after prepare_primitive_fusing and makes the crop in place, which pads the fused [1, 1, 1, N] peer
-// along H. The 2D view can't describe that, so is_valid_fusion() runs fc_prim with the unfused subgraph.
-TEST_P(fc_fp_eltwise_4d_dynamic, per_channel_padded_peer_unfused) {
+// prepare_buffer_fusing runs after prepare_primitive_fusing and would make the crop in place, which pads the fused
+// [1, 1, 1, N] peer along H. The 2D view can't describe that, so the crop stays out of place and the shape-agnostic FC
+// keeps running with its fused op instead of falling back to the unfused subgraph.
+TEST_P(fc_fp_eltwise_4d_dynamic, per_channel_padded_peer_stays_out_of_place) {
     auto p = GetParam();
     const int64_t n = p.out_shape[3].get_length();
     add_fc(p, true);
@@ -1889,7 +1931,7 @@ TEST_P(fc_fp_eltwise_4d_dynamic, per_channel_padded_peer_unfused) {
     get_peer_shape = [n](const ov::PartialShape&) {
         return ov::PartialShape{1, 2, 1, n};
     };
-    execute_dynamic(p, get_dynamic_input_shapes(p), true);
+    execute_dynamic(p, get_dynamic_input_shapes(p), /*expect_unfused_subgraph=*/false);
 }
 
 INSTANTIATE_TEST_SUITE_P(fusings_gpu, fc_fp_eltwise_4d_dynamic, ::testing::ValuesIn(std::vector<fully_connected_test_params>{
