@@ -781,10 +781,6 @@ set(TMP_LIST_OF_ARM_SUBGRAPH_TESTS
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/arm/stateful_sdpa_bool_mask.cpp
 )
 
-set(TMP_LIST_OF_AARCH64_SUBGRAPH_TESTS
-    ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/arm/lp_conv_fallback.cpp
-)
-
 set(TMP_LIST_OF_COMMON_SUBGRAPH_TESTS
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/activations_scaling.cpp
     ${CMAKE_CURRENT_LIST_DIR}/custom/subgraph_tests/src/common/add_convert_to_reorder.cpp
@@ -902,12 +898,6 @@ if(X86_64)
     list(APPEND CPU_FUNC_TESTS_SRCS ${CPU_FUNC_TESTS_X64_SRCS})
 else()
     list(APPEND CPU_FUNC_TESTS_CHECK_SOURCES_EXCLUDE_FILES ${CPU_FUNC_TESTS_X64_SRCS})
-endif()
-
-if(AARCH64)
-    list(APPEND TMP_LIST_OF_ARM_SUBGRAPH_TESTS ${TMP_LIST_OF_AARCH64_SUBGRAPH_TESTS})
-else()
-    list(APPEND CPU_FUNC_TESTS_CHECK_SOURCES_EXCLUDE_FILES ${TMP_LIST_OF_AARCH64_SUBGRAPH_TESTS})
 endif()
 
 if(ARM OR AARCH64)

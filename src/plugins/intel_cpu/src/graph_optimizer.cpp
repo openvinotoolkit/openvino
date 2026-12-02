@@ -959,6 +959,7 @@ void GraphOptimizer::FuseConvolutionAndZeroPoints(Graph& graph) {
 void GraphOptimizer::FuseConvolutionAndZeroPointsARM(Graph& graph) {
     const auto& graphNodes = graph.GetNodes();
     // ACL applies the zero point only in 4D non-grouped convolutions with 8-bit weights.
+    // Floating fallback weights bypass ACL quantization, so keep the explicit Subtract in that case.
     auto isSuitableConvNode = [](const NodePtr& node) {
         const auto conv = std::dynamic_pointer_cast<Convolution>(node);
         return conv && conv->getGroupNum() == 1 && conv->getInputShapeAtPort(0).getRank() == 4 &&

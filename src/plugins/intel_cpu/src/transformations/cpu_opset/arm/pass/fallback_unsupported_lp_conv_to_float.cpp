@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "conv_mul_add_fq_block.hpp"
+#include "openvino/cc/pass/itt.hpp"
 #include "openvino/core/except.hpp"
 #include "openvino/core/graph_util.hpp"
 #include "openvino/core/node.hpp"
@@ -53,6 +54,7 @@ std::pair<ov::Output<ov::Node>, std::shared_ptr<ov::Node>> ensure_precision(
 }  // namespace
 
 ov::intel_cpu::FallbackUnsupportedLPConvToFloat::FallbackUnsupportedLPConvToFloat() {
+    MATCHER_SCOPE(FallbackUnsupportedLPConvToFloat);
     auto conv_mul_add_fq = std::make_shared<ov::intel_cpu::ConvMulAddFQBlock>(false);
 
     ov::matcher_pass_callback callback = [=](pattern::Matcher& m) {
@@ -156,6 +158,6 @@ ov::intel_cpu::FallbackUnsupportedLPConvToFloat::FallbackUnsupportedLPConvToFloa
         return true;
     };
 
-    auto matcher = std::make_shared<pattern::Matcher>(conv_mul_add_fq, "FallbackUnsupportedLPConvToFloat");
+    auto matcher = std::make_shared<pattern::Matcher>(conv_mul_add_fq, matcher_name);
     register_matcher(matcher, callback);
 }
