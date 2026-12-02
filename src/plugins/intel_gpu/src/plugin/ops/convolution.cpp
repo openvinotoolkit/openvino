@@ -15,6 +15,8 @@
 #include "intel_gpu/primitives/deconvolution.hpp"
 #include "intel_gpu/primitives/permute.hpp"
 
+#include <algorithm>
+
 namespace ov {
 namespace op {
 namespace internal {
@@ -25,6 +27,18 @@ using Convolution = ov::intel_gpu::op::Convolution;
 
 namespace ov::intel_gpu {
 
+
+// True if the zero-point is a Constant whose elements are all equal
+static bool is_uniform_zero_point(const std::shared_ptr<ov::Node>& node) {
+    auto zp_const = ov::as_type_ptr<ov::op::v0::Constant>(node);
+    if (!zp_const || ov::shape_size(zp_const->get_shape()) == 0) {
+        return false;
+    }
+    const auto values = zp_const->cast_vector<double>();
+    return std::all_of(values.begin(), values.end(), [&](double v) {
+        return v == values[0];
+    });
+}
 
 static void CreateConvolutionOp(ProgramBuilder& p, const std::shared_ptr<ov::intel_gpu::op::Convolution>& op) {
     validate_inputs_count(op, {3, 6});
@@ -74,6 +88,7 @@ static void CreateConvolutionOp(ProgramBuilder& p, const std::shared_ptr<ov::int
                                                     op->get_output_element_type(0),
                                                     auto_pad,
                                                     filter_rank);
+        prim->activations_zero_point_per_tensor = is_uniform_zero_point(op->get_input_node_shared_ptr(op::Convolution::Args::AZP));
     } else {
         prim = std::make_shared<cldnn::convolution>(layerName,
                                                     inputs[op::Convolution::Args::INPUT],
@@ -107,7 +122,8 @@ static void CreateConvolutionBackpropDataOp(ProgramBuilder& p, const std::shared
     // For Constant node on input transpose is not needed, because the data is transposed on const node creation
     {
         std::string permuteName = layerName + "_cldnn_weights_permute";
-        auto weights_rank = op->get_input_shape(1).size();
+        // Runtime weights may have a dynamic shape, only the rank is needed here
+        auto weights_rank = op->get_input_partial_shape(1).size();
         std::vector<uint16_t> permute_order(weights_rank);
         std::iota(std::begin(permute_order), std::end(permute_order), 0);
         // Should be 1, 0, 2, 3 {, 4} to swap O and I
@@ -157,6 +173,8 @@ static void CreateConvolutionBackpropDataOp(ProgramBuilder& p, const std::shared
                                                pads_end,
                                                output_padding,
                                                weights_have_group_dim);
+        // The pads of the op are zero if auto_pad is SAME_UPPER/SAME_LOWER and spatial dims are dynamic.
+        deconvPrim.auto_pad = op->get_auto_pad();
         if (op->get_input_size() == 3) {
             auto output_shape_constant = ov::as_type_ptr<ov::op::v0::Constant>(op->get_input_node_shared_ptr(2));
             if (output_shape_constant) {
@@ -180,7 +198,10 @@ static void CreateGroupConvolutionBackpropDataOp(ProgramBuilder& p, const std::s
 
     auto dilations = op->get_dilations();
 
-    uint32_t groups = static_cast<uint32_t>(op->get_input_shape(1)[0]);
+    const auto& weights_pshape = op->get_input_partial_shape(1);
+    OPENVINO_ASSERT(weights_pshape.rank().is_static() && weights_pshape[0].is_static(),
+                    "[GPU] GroupConvolutionBackpropData ", op->get_friendly_name(), " requires static groups count, but weights shape is ", weights_pshape);
+    uint32_t groups = static_cast<uint32_t>(weights_pshape[0].get_length());
 
     auto weightsName = inputs[1];
     // WA: For the cases like Const(weights)->Sub(zp)->Deconv. And also for the cases with real runtime weights.
@@ -189,7 +210,7 @@ static void CreateGroupConvolutionBackpropDataOp(ProgramBuilder& p, const std::s
     // For Constant node on input transpose is not needed, because the data is transposed on const node creation
     {
         std::string permuteName = layerName + "_cldnn_weights_permute";
-        auto weights_rank = op->get_input_shape(1).size();
+        auto weights_rank = weights_pshape.size();
         std::vector<uint16_t> permute_order(weights_rank);
         std::iota(std::begin(permute_order), std::end(permute_order), 0);
         // Should be 0, 2, 1, 3, 4 {, 5} to swap O and I
@@ -243,6 +264,8 @@ static void CreateGroupConvolutionBackpropDataOp(ProgramBuilder& p, const std::s
                                                pads_end,
                                                output_padding,
                                                weights_have_group_dim);
+        // The pads of the op are zero if auto_pad is SAME_UPPER/SAME_LOWER and spatial dims are dynamic.
+        deconvPrim.auto_pad = op->get_auto_pad();
         if (op->get_input_size() == 3) {
             auto output_shape_constant = ov::as_type_ptr<ov::op::v0::Constant>(op->get_input_node_shared_ptr(2));
             if (output_shape_constant) {
