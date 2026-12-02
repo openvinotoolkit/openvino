@@ -5,6 +5,7 @@ import logging as log
 import pathlib
 import re
 import sys
+import warnings
 from collections import Counter, deque
 
 import numpy as np
@@ -236,6 +237,17 @@ def get_pytorch_decoder(model, example_inputs, args):
     if not isinstance(model, decoder_types):
         if is_exported:
             decoder = TorchFXPythonDecoder.from_exported_program(model, shared_memory=args.get("share_weights", True))
+            if args.get("input") is None and any(
+                isinstance(shape, PartialShape) and any(dim.is_static for dim in shape)
+                for shape in decoder.input_shapes
+            ):
+                warnings.warn(
+                    "Converting a supplied torch.export.ExportedProgram preserves its captured shape constraints. "
+                    "Dimensions exported without dynamic_shapes remain static; export with dynamic_shapes to allow "
+                    "varying input sizes.",
+                    UserWarning,
+                    stacklevel=3,
+                )
             if args.get("input") is not None and example_inputs is None:
                 _validate_exported_input_shapes(decoder, _input_specs_for_validation(args["input"]))
         elif use_dynamo:

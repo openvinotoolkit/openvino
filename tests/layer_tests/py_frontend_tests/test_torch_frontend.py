@@ -3074,6 +3074,18 @@ class TestConvertModelDynamo:
         with pytest.raises(Error, match="not contained in the exported shape"):
             convert_model(source_model(), input={"0": PartialShape([-1, 2])}, dynamo=True)
 
+    def test_exported_program_warns_when_captured_shapes_are_static(self):
+        from openvino import convert_model
+
+        class Model(torch.nn.Module):
+            def forward(self, x):
+                return x * 2
+
+        program = torch.export.export(Model(), (torch.ones(3, 2),))
+        with pytest.warns(UserWarning, match="preserves its captured shape constraints"):
+            converted = convert_model(program)
+        assert converted.input(0).get_partial_shape() == PartialShape([3, 2])
+
     def test_exported_program_retains_symbolic_dimensions(self):
         from openvino import convert_model, compile_model
 
@@ -3396,7 +3408,7 @@ class TestConvertModelDynamo:
         model, example = torch.nn.ReLU(), torch.ones(2, 3)
         monkeypatch.delattr(torch.jit, "trace", raising=False)
         with pytest.raises(RuntimeError, match=r"Try convert_model\(.*dynamo=True"):
-            convert_model(model, example_input=example)
+            convert_model(model, example_input=example, dynamo=False)
         converted = convert_model(model, example_input=example, dynamo=True)
         assert converted.input(0).get_partial_shape() == PartialShape([2, 3])
 

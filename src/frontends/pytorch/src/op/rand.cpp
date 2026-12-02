@@ -3,6 +3,7 @@
 //
 #include <cmath>
 #include <random>
+#include <string>
 
 #include "openvino/frontend/common/random_normal_helper.hpp"
 #include "openvino/frontend/pytorch/node_context.hpp"
@@ -79,8 +80,11 @@ OutputVector translate_random_fx(const NodeContext& context, bool like, bool nor
     auto dtype = element::dynamic;
     const auto dtype_attr = context.get_attribute_as_any("dtype");
     const auto output_dtype_attr = context.get_attribute_as_any("__openvino_fx_output_dtype");
+    const bool is_out_overload = context.get_schema().find(".out(") != std::string::npos;
     if (!dtype_attr.empty() && !dtype_attr.is<type::PyNone>()) {
         dtype = dtype_attr.as<element::Type>();
+    } else if (like && !is_out_overload) {
+        dtype = input.get_element_type();
     } else if (!output_dtype_attr.empty()) {
         dtype = output_dtype_attr.as<element::Type>();
     } else if (like) {

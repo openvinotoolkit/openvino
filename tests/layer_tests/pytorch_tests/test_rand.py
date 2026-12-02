@@ -143,6 +143,25 @@ class TestStatistics():
         if operation == "rand_like":
             assert np.all((result >= 0) & (result < 1))
 
+    @pytest.mark.precommit
+    @pytest.mark.precommit_torch_export
+    @pytest.mark.parametrize("operation", ["rand_like", "randn_like"])
+    def test_export_random_like_uses_input_dtype_with_output_metadata(self, operation):
+        import openvino as ov
+
+        class Model(torch.nn.Module):
+            def forward(self, x):
+                return getattr(torch, operation)(x)
+
+        example = torch.ones(3, dtype=torch.float32)
+        program = torch.export.export(Model(), (example,))
+        random_node = next(node for node in program.graph.nodes if node.op == "call_function")
+        assert random_node.meta["val"].dtype == torch.float32
+
+        converted = ov.convert_model(program, input=[("x", ov.Type.f16)], dynamo=True)
+        assert converted.input(0).get_element_type() == ov.Type.f16
+        assert converted.output(0).get_element_type() == ov.Type.f16
+
     @pytest.mark.nightly
     @pytest.mark.precommit
     @pytest.mark.precommit_torch_export
@@ -247,6 +266,9 @@ class TestStatistics():
         example = torch.zeros(3, 256)
         program = torch.export.export(Model(), (example,))
         converted = ov.convert_model(program, dynamo=True)
+        converted_with_changed_input_type = ov.convert_model(
+            program, input=[("x", ov.Type.f16)], dynamo=True)
+        assert converted_with_changed_input_type.output(0).get_element_type() == ov.Type.f32
         config = {"INFERENCE_PRECISION_HINT": "f32"} if precision == "FP32" else {}
         outputs = ov.Core().compile_model(converted, ie_device, config)([example.numpy()])
         first, second = outputs[0], outputs[1]
