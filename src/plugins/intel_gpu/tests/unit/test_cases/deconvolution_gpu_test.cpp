@@ -14,6 +14,7 @@
 #include <intel_gpu/primitives/permute.hpp>
 
 #include "deconvolution_inst.h"
+#include "intel_gpu/runtime/compilation_context.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convolution.hpp"
 #include "openvino/op/group_conv.hpp"
@@ -3904,6 +3905,228 @@ TEST(deconvolution_gpu_onednn, input_b_fs_zyx_fsv16_output_bfzyx_stride2_nopad) 
     }
 }
 #endif
+
+namespace {
+struct deconv_dynamic_params {
+    data_types dt;
+    format::type fmt;
+    uint32_t groups;
+    int64_t in_f;
+    int64_t out_f;
+    std::vector<size_t> kernel;
+    std::vector<size_t> stride;
+    std::vector<ptrdiff_t> pads_begin;
+    std::vector<ptrdiff_t> pads_end;
+    std::vector<ptrdiff_t> out_padding;
+    std::vector<ov::Shape> shapes;
+    bool expect_shape_agnostic;
+    std::string expected_kernel;
+};
+
+template <typename T>
+void set_random_values(memory::ptr mem, tests::random_generator& rg) {
+    set_values(mem, rg.generate_random_1d<T>(mem->count(), -1, 1));
+}
+
+// One dynamic network runs every shape; each result must match a network compiled for that static shape. A new shape runs the
+// shape-agnostic impl and queues a static impl in the background, which the same shape runs once it is compiled.
+void test_deconv_dynamic_vs_static(const deconv_dynamic_params& p, tests::random_generator& rg) {
+    auto& engine = get_test_engine();
+    const bool grouped = p.groups > 1;
+    const size_t spatial_rank = p.kernel.size();
+
+    ov::Shape w_shape = grouped ? ov::Shape{p.groups, static_cast<size_t>(p.out_f) / p.groups, static_cast<size_t>(p.in_f) / p.groups}
+                                : ov::Shape{static_cast<size_t>(p.out_f), static_cast<size_t>(p.in_f)};
+    w_shape.insert(w_shape.end(), p.kernel.begin(), p.kernel.end());
+    auto weights = engine.allocate_memory(layout{ov::PartialShape(w_shape), p.dt, format::get_default_format(w_shape.size())});
+    ov::Shape bias_shape(spatial_rank + 2, 1);
+    bias_shape[1] = static_cast<size_t>(p.out_f);
+    auto bias = engine.allocate_memory(layout{ov::PartialShape(bias_shape), p.dt, format::get_default_format(bias_shape.size())});
+    if (p.dt == data_types::f16) {
+        set_random_values<ov::float16>(weights, rg);
+        set_random_values<ov::float16>(bias, rg);
+    } else {
+        set_random_values<float>(weights, rg);
+        set_random_values<float>(bias, rg);
+    }
+
+    auto create_topology = [&](const ov::PartialShape& in_shape) {
+        const ov::CoordinateDiff pads_begin(p.pads_begin.begin(), p.pads_begin.end());
+        topology topology;
+        topology.add(input_layout("input", layout{in_shape, data_types::f32, format::get_default_format(in_shape.size())}));
+        topology.add(reorder("cast", input_info("input"), format::get_default_format(in_shape.size()), p.dt));
+        topology.add(data("weights", weights));
+        topology.add(data("bias", bias));
+        topology.add(deconvolution("deconv", input_info("cast"), "weights", "", p.groups, ov::Strides(p.stride), pads_begin,
+                                   ov::Strides(spatial_rank, 1), pads_begin, ov::CoordinateDiff(p.pads_end.begin(), p.pads_end.end()),
+                                   ov::CoordinateDiff(p.out_padding.begin(), p.out_padding.end()), grouped));
+        topology.add(eltwise("bias_add", {input_info("deconv"), input_info("bias")}, eltwise_mode::sum));
+        topology.add(reorder("out", input_info("bias_add"), format::get_default_format(in_shape.size()), data_types::f32));
+        return topology;
+    };
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    // impl_types::any only pins the format, so the shape-agnostic impl still goes through its validator.
+    config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{{"deconv", {p.fmt, "", impl_types::any}}}));
+
+    ov::PartialShape dyn_shape(p.shapes.front());
+    for (size_t i = 2; i < dyn_shape.size(); ++i) {
+        dyn_shape[i] = ov::Dimension::dynamic();
+    }
+    network net_dyn(engine, create_topology(dyn_shape), config);
+    const float tolerance = p.dt == data_types::f16 ? 2e-2f : 1e-4f;
+    std::vector<ov::Shape> seen_shapes;
+    for (const auto& shape : p.shapes) {
+        auto input = engine.allocate_memory(layout{ov::PartialShape(shape), data_types::f32, format::get_default_format(shape.size())});
+        set_random_values<float>(input, rg);
+
+        network net_static(engine, create_topology(ov::PartialShape(shape)), config);
+        net_static.set_input_data("input", input);
+        auto out_static = net_static.execute().at("out").get_memory();
+
+        auto run_dynamic = [&](bool expect_shape_agnostic) {
+            net_dyn.set_input_data("input", input);
+            auto outputs_dyn = net_dyn.execute();
+            auto impl = net_dyn.get_primitive("deconv")->get_impl();
+            ASSERT_NE(impl, nullptr);
+            ASSERT_EQ(impl->is_dynamic(), expect_shape_agnostic) << "shape " << shape;
+            if (expect_shape_agnostic) {
+                ASSERT_EQ(impl->get_kernel_name(), p.expected_kernel);
+            }
+
+            // The dynamic network may reuse a larger buffer, so take the shape from the output, not from its memory.
+            ASSERT_EQ(outputs_dyn.at("out").get_layout().get_partial_shape(), out_static->get_layout().get_partial_shape());
+            cldnn::mem_lock<float, mem_lock_type::read> dyn_ptr(outputs_dyn.at("out").get_memory(), get_test_stream());
+            cldnn::mem_lock<float, mem_lock_type::read> static_ptr(out_static, get_test_stream());
+            for (size_t i = 0; i < out_static->count(); ++i) {
+                ASSERT_NEAR(dyn_ptr[i], static_ptr[i], tolerance * std::max(1.0f, std::abs(static_ptr[i]))) << "shape " << shape << ", i = " << i;
+            }
+        };
+
+        const bool new_shape = std::find(seen_shapes.begin(), seen_shapes.end(), shape) == seen_shapes.end();
+        seen_shapes.push_back(shape);
+        ASSERT_NO_FATAL_FAILURE(run_dynamic(p.expect_shape_agnostic && new_shape));
+        if (p.expect_shape_agnostic && new_shape) {
+            net_dyn.get_program()->get_compilation_context().wait_all();
+            ASSERT_NO_FATAL_FAILURE(run_dynamic(false));
+        }
+    }
+}
+
+const std::vector<ov::Shape> deconv_shapes_1d_c24 = {{1, 24, 5}, {1, 24, 9}, {1, 24, 3}, {1, 24, 5}};
+const std::vector<ov::Shape> deconv_shapes_1d_c40 = {{1, 40, 5}, {1, 40, 9}, {1, 40, 3}, {1, 40, 5}};
+}  // namespace
+
+// Depthwise 1D upsampling as in Kokoro: kernel 3, stride 2, pad 1, output padding 1.
+TEST(deconvolution_gpu_dynamic, shape_agnostic_grouped_1d_bfyx_f32) {
+    tests::random_generator rg(GET_SUITE_NAME);
+    test_deconv_dynamic_vs_static({data_types::f32, format::bfyx, 24, 24, 24, {3}, {2}, {1}, {1}, {1},
+                                   deconv_shapes_1d_c24, true, "deconvolution_gpu_ref"}, rg);
+}
+
+TEST(deconvolution_gpu_dynamic, shape_agnostic_grouped_1d_fsv16_f16) {
+    tests::random_generator rg(GET_SUITE_NAME);
+    test_deconv_dynamic_vs_static({data_types::f16, format::b_fs_yx_fsv16, 40, 40, 40, {3}, {2}, {1}, {1}, {1},
+                                   deconv_shapes_1d_c40, true, "deconvolution_gpu_ref"}, rg);
+}
+
+// Pure depthwise: with static shapes the blocked depthwise kernel would be used instead.
+TEST(deconvolution_gpu_dynamic, shape_agnostic_depthwise_2d_fsv16_f32) {
+    tests::random_generator rg(GET_SUITE_NAME);
+    test_deconv_dynamic_vs_static({data_types::f32, format::b_fs_yx_fsv16, 16, 16, 16, {4, 4}, {2, 2}, {1, 1}, {1, 1}, {0, 0},
+                                   {{1, 16, 4, 6}, {1, 16, 7, 3}, {1, 16, 4, 6}}, true, "deconvolution_gpu_ref"}, rg);
+}
+
+// Non-grouped f32 deconvolutions are not taken by oneDNN; the blocked kernel serves them when only Y is dynamic.
+TEST(deconvolution_gpu_dynamic, shape_agnostic_1d_fsv16_f32_stride2) {
+    tests::random_generator rg(GET_SUITE_NAME);
+    test_deconv_dynamic_vs_static({data_types::f32, format::b_fs_yx_fsv16, 1, 40, 24, {4}, {2}, {1}, {1}, {0},
+                                   deconv_shapes_1d_c40, true, "gen9_common_conv_bwd_data"}, rg);
+}
+
+TEST(deconvolution_gpu_dynamic, shape_agnostic_1d_fsv16_f32_stride6) {
+    tests::random_generator rg(GET_SUITE_NAME);
+    test_deconv_dynamic_vs_static({data_types::f32, format::b_fs_yx_fsv16, 1, 24, 32, {12}, {6}, {3}, {3}, {0},
+                                   deconv_shapes_1d_c24, true, "gen9_common_conv_bwd_data"}, rg);
+}
+
+TEST(deconvolution_gpu_dynamic, non_grouped_planar_uses_static_impl) {
+    tests::random_generator rg(GET_SUITE_NAME);
+    test_deconv_dynamic_vs_static({data_types::f32, format::bfyx, 1, 24, 16, {4}, {2}, {1}, {1}, {0},
+                                   deconv_shapes_1d_c24, false, ""}, rg);
+}
+
+TEST(deconvolution_gpu_dynamic, non_grouped_2d_dynamic_x_uses_static_impl) {
+    tests::random_generator rg(GET_SUITE_NAME);
+    test_deconv_dynamic_vs_static({data_types::f32, format::b_fs_yx_fsv16, 1, 16, 16, {3, 3}, {2, 2}, {1, 1}, {1, 1}, {0, 0},
+                                   {{1, 16, 4, 6}, {1, 16, 7, 3}}, false, ""}, rg);
+}
+
+// SAME_UPPER pads change with the runtime spatial dims (see deconvolution_dynamic_auto_pad_test), but a shape-agnostic kernel
+// has its pads in the JIT, so a grouped deconvolution with them keeps the per-shape static impl.
+TEST(deconvolution_gpu_dynamic, grouped_same_upper_uses_static_impl) {
+    auto& engine = get_test_engine();
+    tests::random_generator rg(GET_SUITE_NAME);
+    const int64_t channels = 16;
+    const ov::Strides strides{2, 2};
+    const ov::Strides dilations{1, 1};
+    const ov::CoordinateDiff zero_pads{0, 0};
+    const std::vector<int64_t> output_spatial_shape{13, 14};
+
+    const ov::Shape w_shape{static_cast<size_t>(channels), 1, 1, 3, 3};
+    auto weights = engine.allocate_memory(layout{ov::PartialShape(w_shape), data_types::f32, format::get_default_format(w_shape.size())});
+    set_random_values<float>(weights, rg);
+
+    auto create_topology = [&](const layout& in_layout, ov::op::PadType pad_type, const ov::CoordinateDiff& pads_begin,
+                               const ov::CoordinateDiff& pads_end) {
+        auto deconv_prim = deconvolution("deconv", input_info("input"), "weights", "", static_cast<uint32_t>(channels), strides, pads_begin,
+                                         dilations, pads_begin, pads_end, zero_pads, true);
+        deconv_prim.auto_pad = pad_type;
+        deconv_prim.output_partial_shape = ov::PartialShape{output_spatial_shape[0], output_spatial_shape[1]};
+        topology topology(input_layout("input", in_layout), data("weights", weights));
+        topology.add(deconv_prim);
+        topology.add(reorder("output", input_info("deconv"), format::bfyx, data_types::f32));
+        return topology;
+    };
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    // impl_types::any only pins the format, so the node validators still run.
+    config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{{"deconv", {format::bfyx, "", impl_types::any}}}));
+
+    network net_dyn(engine, create_topology(layout{ov::PartialShape{1, channels, -1, -1}, data_types::f32, format::bfyx},
+                                            ov::op::PadType::SAME_UPPER, zero_pads, zero_pads), config);
+    for (const auto& input_shape : {ov::Shape{1, 16, 7, 7}, ov::Shape{1, 16, 6, 9}}) {
+        const auto ref_op = std::make_shared<ov::op::v1::GroupConvolutionBackpropData>(
+            std::make_shared<ov::op::v0::Parameter>(ov::element::f32, input_shape),
+            std::make_shared<ov::op::v0::Parameter>(ov::element::f32, w_shape),
+            ov::op::v0::Constant::create(ov::element::i64, ov::Shape{2}, output_spatial_shape),
+            strides, zero_pads, zero_pads, dilations, ov::op::PadType::SAME_UPPER);
+        auto input = engine.allocate_memory(layout{ov::PartialShape(input_shape), data_types::f32, format::bfyx});
+        set_random_values<float>(input, rg);
+
+        network net_static(engine, create_topology(layout{ov::PartialShape(input_shape), data_types::f32, format::bfyx},
+                                                   ov::op::PadType::EXPLICIT, ref_op->get_pads_begin(), ref_op->get_pads_end()), config);
+        net_static.set_input_data("input", input);
+        auto out_static = net_static.execute().at("output").get_memory();
+
+        net_dyn.set_input_data("input", input);
+        auto out_dyn = net_dyn.execute().at("output").get_memory();
+        auto impl = net_dyn.get_primitive("deconv")->get_impl();
+        ASSERT_NE(impl, nullptr);
+        ASSERT_FALSE(impl->is_dynamic()) << "shape " << input_shape;
+
+        ASSERT_EQ(out_dyn->get_layout().get_partial_shape(), out_static->get_layout().get_partial_shape());
+        cldnn::mem_lock<float, mem_lock_type::read> dyn_ptr(out_dyn, get_test_stream());
+        cldnn::mem_lock<float, mem_lock_type::read> static_ptr(out_static, get_test_stream());
+        for (size_t i = 0; i < out_static->count(); ++i) {
+            ASSERT_NEAR(dyn_ptr[i], static_ptr[i], 1e-5f) << "shape " << input_shape << ", i = " << i << ", pads_begin " << ref_op->get_pads_begin();
+        }
+    }
+}
 
 // A static GroupConvolutionBackpropData in a model compiled with new shape inference (here because of the dynamic Relu
 // branch) keeps its strides, pads and output_shape, as ConvolutionBackpropData does. The legacy conversion extended 1D
