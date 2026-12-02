@@ -33,6 +33,8 @@
 #include "program_wrapper.h"
 
 #include <algorithm>
+#include <array>
+#include <functional>
 #include <iostream>
 #include <map>
 #include <random>
@@ -43,9 +45,6 @@
 using namespace cldnn;
 using namespace ::tests;
 using ov::intel_gpu::MemoryOptMode;
-
-// The solver tests need the Debug hooks of the oooq pass (force full path, P0 injection): nothing is compiled in Release builds.
-#ifndef NDEBUG
 
 namespace {
 
@@ -77,27 +76,6 @@ bool ocl_only(engine& eng) {
     return eng.type() == engine_types::ocl && eng.runtime_type() == runtime_types::ocl;
 }
 
-// restrictions by node id (uids differ between programs)
-std::string memdeps_by_id(program& prog) {
-    std::map<size_t, std::string> id_of;
-    for (const auto* n : prog.get_processing_order())
-        id_of[n->get_unique_id()] = n->id();
-    std::string s;
-    for (const auto* n : prog.get_processing_order()) {
-        std::vector<std::string> ids;
-        for (auto uid : n->get_memory_dependencies()) {
-            auto it = id_of.find(uid);
-            ids.push_back(it == id_of.end() ? "?" + std::to_string(uid) : it->second);
-        }
-        std::sort(ids.begin(), ids.end());
-        s += n->id() + ":";
-        for (const auto& i : ids)
-            s += i + ",";
-        s += "\n";
-    }
-    return s;
-}
-
 struct flag_census {
     size_t nodes = 0, cbo = 0, rs = 0, cbo_rs = 0, concat_cbo_rs = 0, reused = 0, shape_of_users = 0, suspects = 0;
     void add(program& p) {
@@ -119,6 +97,297 @@ struct flag_census {
         }
     }
 };
+
+}  // namespace
+
+// ---- pure core: the fixpoint against a literal transcription of the oooq recursion -------------------------------------------------------
+namespace {
+
+struct rnd_graph {
+    oooq_fixpoint::graph g;
+    std::vector<uint64_t> store;
+    std::vector<uint8_t> mp;
+};
+
+rnd_graph make_rnd_graph(std::mt19937_64& rng, size_t n) {
+    rnd_graph r;
+    auto& g = r.g;
+    g.n = n;
+    g.words = n / 64 + 1;
+    g.cbo.assign(n, 0);
+    g.rs.assign(n, 0);
+    g.concat_cbo_rs.assign(n, 0);
+    g.suspect.assign(n, 0);
+    g.reused.assign(n, -1);
+    g.deps.resize(n);
+    g.users.resize(n);
+    g.closure_users.resize(n);
+    r.mp.assign(n, 1);
+    auto pct = [&](unsigned p) {
+        return (rng() % 100) < p;
+    };
+    for (size_t i = 0; i < n; ++i) {
+        if (i > 0) {
+            const size_t nd = rng() % 4;
+            std::set<unsigned> ds;
+            for (size_t k = 0; k < nd; ++k)
+                ds.insert(static_cast<unsigned>(rng() % i));
+            g.deps[i].assign(ds.begin(), ds.end());
+        }
+        const bool is_shape_of = !g.deps[i].empty() && pct(10);
+        for (unsigned d : g.deps[i]) {
+            g.users[d].push_back(static_cast<unsigned>(i));
+            if (!is_shape_of)
+                g.closure_users[d].push_back(static_cast<unsigned>(i));
+        }
+        g.cbo[i] = pct(40);
+        g.rs[i] = pct(35);
+        g.concat_cbo_rs[i] = g.cbo[i] && g.rs[i] && !g.deps[i].empty() && pct(50);
+        g.suspect[i] = g.deps[i].size() >= 2 && pct(70);
+        if (!g.deps[i].empty() && pct(15))
+            g.reused[i] = static_cast<int32_t>(g.deps[i][rng() % g.deps[i].size()]);
+        r.mp[i] = pct(88);
+    }
+    const size_t W = g.words;
+    r.store.assign(n * W, 0);
+    g.desc.resize(n);
+    for (size_t a = n; a-- > 0;) {
+        uint64_t* row = &r.store[a * W];
+        for (unsigned u : g.closure_users[a]) {
+            const uint64_t* ru = &r.store[static_cast<size_t>(u) * W];
+            for (size_t w = 0; w < W; ++w)
+                row[w] |= ru[w];
+            row[u >> 6] |= 1ULL << (u & 63U);
+        }
+        g.desc[a] = row;
+    }
+    return r;
+}
+
+using pair_set = std::set<std::pair<unsigned, unsigned>>;
+
+// literal transcription of memory_dependency_pass::add_memory_dependency (without lora) and of the loops of oooq_memory_dependencies::run
+struct reference_pass {
+    const oooq_fixpoint::graph& g;
+    const std::vector<uint8_t>& mp;
+    std::function<bool(unsigned, unsigned)> skip;
+    pair_set restr;     // P0 + insertions
+    pair_set skipped;
+    pair_set called;    // arguments of every insert_edge that was reached (executed calls)
+
+    void insert_edge(unsigned x, unsigned y) {
+        called.insert({x, y});
+        if (skip && skip(x, y)) {
+            skipped.insert({x, y});
+            return;
+        }
+        if (mp[x] && mp[y])
+            restr.insert({x, y});
+    }
+    void add(unsigned x, unsigned y) {
+        if (x == y)
+            return;
+        if (restr.count({x, y}) != 0)
+            return;
+        if (skip && skipped.count({x, y}) != 0)
+            return;
+        const bool direct = std::find(g.deps[x].begin(), g.deps[x].end(), y) != g.deps[x].end();
+        if (g.concat_cbo_rs[x] && direct) {
+            for (unsigned s : g.deps[y]) {
+                add(x, s);
+                add(s, x);
+            }
+        }
+        if (g.reused[y] >= 0) {
+            add(x, static_cast<unsigned>(g.reused[y]));
+            add(static_cast<unsigned>(g.reused[y]), x);
+        }
+        if ((!g.cbo[y] || !g.rs[y]) && ((g.cbo[x] && !g.rs[x]) || !g.cbo[y])) {
+            insert_edge(x, y);
+        } else {
+            if (g.rs[x] || g.rs[y] || g.cbo[y])
+                insert_edge(x, y);
+            for (unsigned s : g.deps[y]) {
+                add(x, s);
+                add(s, x);
+            }
+        }
+    }
+    bool conn(unsigned a, unsigned b) const {
+        return (g.desc[a][b >> 6] >> (b & 63U)) & 1ULL;
+    }
+    void run() {
+        const size_t n = g.n;
+        for (unsigned aold = 0; aold < n; ++aold) {
+            if (g.suspect[aold]) {
+                auto d = g.deps[aold];
+                std::sort(d.begin(), d.end());
+                for (size_t i = 0; i < d.size(); ++i) {
+                    for (size_t j = i + 1; j < d.size(); ++j) {
+                        if (conn(d[i], d[j])) {
+                            for (unsigned w : g.users[d[j]]) {
+                                add(d[i], w);
+                                add(w, d[i]);
+                            }
+                        }
+                    }
+                }
+            }
+            const unsigned a = aold + 1;
+            for (unsigned b = a + 1; b < n; ++b) {
+                if (!conn(a, b)) {
+                    add(a, b);
+                    add(b, a);
+                } else {
+                    for (unsigned u : g.users[a]) {
+                        if (u != b && !conn(b, u) && !conn(u, b)) {
+                            add(a, b);
+                            add(b, a);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+};
+
+}  // namespace
+
+TEST(oooq_unified_fixpoint, core_matches_the_reference_recursion) {
+    std::mt19937_64 rng(20261202);
+    size_t graphs = 0, with_expansion = 0, with_block = 0, total_v = 0;
+    for (int it = 0; it < 4000; ++it) {
+        const size_t n = 2 + rng() % 47;
+        auto rg = make_rnd_graph(rng, n);
+        const double dens = std::array<double, 4>{0.0, 0.02, 0.1, 0.4}[rng() % 4];
+        pair_set p0;
+        for (unsigned x = 0; x < n; ++x) {
+            for (unsigned y = 0; y < n; ++y) {
+                if (x != y && (rng() % 1000) < dens * 1000)
+                    p0.insert({x, y});
+            }
+        }
+        // the mempool gate of add_memory_dependency decides what is stored: P0 holds stored pairs only
+        for (auto i = p0.begin(); i != p0.end();) {
+            i = (rg.mp[i->first] && rg.mp[i->second]) ? std::next(i) : p0.erase(i);
+        }
+        std::vector<uint8_t> all(n, 1);
+
+        // (1) every executed call, nothing skipped, every node can use the pool: restr == P0 + V
+        reference_pass ref{rg.g, all, nullptr, p0, {}, {}};
+        ref.run();
+        oooq_fixpoint::solution sol;
+        oooq_fixpoint::solve_stats ss;
+        std::string why;
+        auto blocked = [&](unsigned x, unsigned y) {
+            return p0.count({x, y}) != 0;
+        };
+        ASSERT_TRUE(oooq_fixpoint::solve(rg.g, blocked, sol, ss, why)) << why;
+        pair_set v;
+        for (unsigned x = 0; x < n; ++x) {
+            for (unsigned y = 0; y < n; ++y) {
+                if (x != y && sol.has(x, y) && !blocked(x, y))
+                    v.insert({x, y});
+            }
+        }
+        // every executed insert_edge is a V pair; a V pair is reached by an executed call
+        ASSERT_EQ(v, ref.called) << "iteration " << it << " n=" << n << ": V differs from the executed insertions of the reference";
+        // (2) with the pool gate and a skip rule: restr == P0 + {V, both can use the pool, not skipped}
+        auto skip = [&](unsigned x, unsigned y) {
+            return ((x * 2654435761u) ^ (y * 40503u) ^ static_cast<unsigned>(it)) % 3 == 0;
+        };
+        reference_pass ref2{rg.g, rg.mp, skip, p0, {}, {}};
+        ref2.run();
+        pair_set got = p0;
+        for (const auto& pr : v) {
+            if (rg.mp[pr.first] && rg.mp[pr.second] && !skip(pr.first, pr.second))
+                got.insert(pr);
+        }
+        ASSERT_EQ(got, ref2.restr) << "iteration " << it << " n=" << n << ": restrictions differ";
+        graphs++;
+        with_expansion += ss.applied > 0;
+        with_block += !p0.empty();
+        total_v += v.size();
+    }
+    std::cout << "[fixpoint] core: graphs=" << graphs << " with_expansion=" << with_expansion << " with_P0=" << with_block << " total_V=" << total_v << std::endl;
+    EXPECT_GT(with_expansion, graphs / 4) << "the random graphs hardly exercise the expansion";
+}
+
+// Complexity: the solver issues no add_memory_dependency call, the number of expansions grows linearly with the graph, G is bounded by N^2 / 2.
+TEST(oooq_unified_fixpoint, complexity_is_linear_in_expansions) {
+    auto& eng = get_test_engine();
+    if (!ocl_only(eng))
+        GTEST_SKIP() << "the interval pool (unified_active) requires the OCL backend (uncovered)";
+    std::vector<size_t> applied;
+    std::vector<size_t> sizes;
+    for (const int target : {64, 256, 1024}) {
+        topology t;
+        t.add(input_layout("in", layout{ov::PartialShape{1, kC, 4, 4}, data_types::f32, format::bfyx}));
+        std::string prev = "in";
+        const int blocks = std::max(1, target / 6);
+        for (int b = 0; b < blocks; ++b) {
+            const std::string p = "b" + std::to_string(b);
+            t.add(activation(p + "a", input_info(prev), activation_func::relu));
+            t.add(reshape(p + "ra", input_info(p + "a"), tensor(1, static_cast<int32_t>(kC), 16, 1)));
+            t.add(activation(p + "b", input_info(prev), activation_func::abs));
+            t.add(reshape(p + "rb", input_info(p + "b"), tensor(1, static_cast<int32_t>(kC), 16, 1)));
+            t.add(eltwise(p + "s", {input_info(p + "ra"), input_info(p + "rb")}, eltwise_mode::sum));
+            t.add(reshape(p + "u", input_info(p + "s"), tensor(1, static_cast<int32_t>(kC), 4, 4)));
+            prev = p + "u";
+        }
+        t.add(activation("tail", input_info(prev), activation_func::abs));
+        auto prog = program::build_program(eng, t, make_cfg(eng, mode::unified));
+        const auto* sg = prog->get_storage_graph();
+        ASSERT_NE(sg, nullptr);
+        ASSERT_TRUE(sg->unified_active());
+        const auto st = last_oooq_prune_stats();
+        flag_census c;
+        c.add(*prog);
+        std::cout << "[fixpoint] complexity target=" << target << " nodes=" << st.nodes << " cbo=" << c.cbo << " pruned=" << st.pruned << " add_calls=" << st.add_calls
+                  << " applied=" << st.solver_applied << " G=" << st.solver_g_pairs << " written=" << st.solver_written << " us(anc/init/prop/extract)=" << st.us_anc
+                  << "/" << st.us_init << "/" << st.us_prop << "/" << st.us_extract << std::endl;
+        ASSERT_TRUE(st.pruned) << st.why_not;
+        EXPECT_EQ(st.add_calls, 0u) << "no add_memory_dependency call may be issued when the solver takes effect";
+        EXPECT_LE(st.solver_g_pairs, st.nodes * st.nodes / 2);
+        EXPECT_LE(st.solver_applied, st.nodes * (c.cbo + 1) * 4) << "expansions exceed N * |Q| * d";
+        applied.push_back(st.solver_applied);
+        sizes.push_back(st.nodes);
+    }
+    // expansions grow with the graph, not with the number of pairs: 16x nodes must not give much more than 16x expansions (quadratic would be 256x)
+    if (applied.front() > 0) {
+        const double growth = static_cast<double>(applied.back()) / static_cast<double>(applied.front());
+        const double nodes_growth = static_cast<double>(sizes.back()) / static_cast<double>(sizes.front());
+        EXPECT_LE(growth, 2.0 * nodes_growth) << "expansions grow super linearly";
+    }
+}
+
+
+// The program level differential tests need the Debug hooks of the oooq pass (force full path, P0 injection): they are not compiled in Release builds.
+#ifndef NDEBUG
+
+namespace {
+
+// restrictions by node id (uids differ between programs)
+std::string memdeps_by_id(program& prog) {
+    std::map<size_t, std::string> id_of;
+    for (const auto* n : prog.get_processing_order())
+        id_of[n->get_unique_id()] = n->id();
+    std::string s;
+    for (const auto* n : prog.get_processing_order()) {
+        std::vector<std::string> ids;
+        for (auto uid : n->get_memory_dependencies()) {
+            auto it = id_of.find(uid);
+            ids.push_back(it == id_of.end() ? "?" + std::to_string(uid) : it->second);
+        }
+        std::sort(ids.begin(), ids.end());
+        s += n->id() + ":";
+        for (const auto& i : ids)
+            s += i + ",";
+        s += "\n";
+    }
+    return s;
+}
 
 // ---- Debug hooks ------------------------------------------------------------------------------------------------------------------------
 struct hook_guard {
@@ -178,7 +447,7 @@ build_result build(engine& eng, const topology& t, const ExecutionConfig& cfg, b
 
 // full enumeration vs solver for one (topology, config, P0) combination
 void expect_same(engine& eng, const topology& t, const ExecutionConfig& cfg, const oooq_pre_pass_hook& p0, const std::string& what, flag_census* acc = nullptr,
-                 build_result* fast_out = nullptr) {
+                 build_result* fast_out = nullptr, bool expect_solver = true) {
     build_result full, fast;
     try {
         full = build(eng, t, cfg, true, p0);
@@ -188,6 +457,12 @@ void expect_same(engine& eng, const topology& t, const ExecutionConfig& cfg, con
     }
     EXPECT_EQ(full.memdeps, fast.memdeps) << what;
     EXPECT_FALSE(full.stats.pruned) << what << ": the forced full enumeration must not use the solver";
+    EXPECT_GT(full.stats.add_calls, 0u) << what << ": the full enumeration issues add_memory_dependency calls";
+    const auto* sg = fast.prog->get_storage_graph();
+    if (expect_solver && sg != nullptr && sg->unified_active()) {
+        EXPECT_TRUE(fast.stats.pruned) << what << ": the solver did not take effect: " << fast.stats.why_not;
+        EXPECT_EQ(fast.stats.add_calls, 0u) << what << ": no add_memory_dependency call is issued when the solver takes effect";
+    }
     if (acc != nullptr)
         acc->add(*fast.prog);
     if (fast_out != nullptr)
@@ -554,6 +829,29 @@ TEST(oooq_unified_fixpoint, lora_program_uses_the_full_enumeration) {
     }
     expect_same(eng, t, make_cfg(eng, mode::unified), make_p0_hook(41, 0.0), "lora", nullptr, &fast);
     EXPECT_FALSE(fast.stats.pruned) << "a program with lora must not take the solver";
+}
+
+// Debug override of the leaf filter (A2 test hook): the solver is not used (its extraction would ignore the override) and the result is the full
+// enumeration.
+TEST(oooq_unified_fixpoint, filter_override_falls_back_to_the_full_enumeration) {
+    auto& eng = get_test_engine();
+    if (!ocl_only(eng))
+        GTEST_SKIP() << "the interval pool requires the OCL backend (uncovered)";
+    auto g = gen_topology(eng, 5, false, 14);
+    struct guard {
+        explicit guard(unified_leaf_filter_override fn) {
+            set_unified_leaf_filter_override_for_test(fn);
+        }
+        ~guard() {
+            set_unified_leaf_filter_override_for_test(nullptr);
+        }
+    } gd([](const program_node&, const program_node&) {
+        return false;  // never skip: nothing the unified filter would drop is lost, so A2 holds
+    });
+    build_result fast;
+    expect_same(eng, g.t, make_cfg(eng, mode::unified), make_p0_hook(5, 0.1), "override", nullptr, &fast, false);
+    EXPECT_FALSE(fast.stats.pruned);
+    EXPECT_NE(fast.stats.why_not.find("override"), std::string::npos) << fast.stats.why_not;
 }
 
 // OOOQ and LEGACY never take the solver (white box): the pass runs without a pruner object.

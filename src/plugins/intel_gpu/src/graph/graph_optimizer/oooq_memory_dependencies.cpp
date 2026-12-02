@@ -25,6 +25,9 @@ public:
         uint64_t mask = 1ULL << (idx & 0x3F);
         return (storage[storage_idx] & mask) != 0u;
     }
+    const uint64_t* data() const {
+        return storage.data();
+    }
     void set(size_t idx) {
         size_t storage_idx = idx >> 6;
         uint64_t mask = 1ULL << (idx & 0x3F);
@@ -179,20 +182,38 @@ void oooq_memory_dependencies::run(program& p) {
 
     g_last_stats = oooq_prune_stats{};
     g_last_stats.nodes = num_nodes;
-    // dev3 S0 (census only): the pruner is prepared and reported, the full enumeration below still runs unchanged.
     if (m_pruner != nullptr && is_topological) {
         const std::vector<program_node*> order_vec(processing_order_except_const.begin(), processing_order_except_const.end());
         std::string why;
-        if (m_pruner->prepare(p, order_vec, why)) {
-            m_pruner->fill_census(g_last_stats);
-            GPU_DEBUG_LOG << "[dev3 census] N=" << num_nodes << " I=" << g_last_stats.inelig << " T=" << g_last_stats.tainted << " sumM=" << g_last_stats.sum_m
-                          << " sumM2=" << g_last_stats.sum_m2 << " kept_pairs=" << m_pruner->count_kept_pairs()
-                          << " total_pairs=" << (num_nodes > 1 ? static_cast<size_t>(num_nodes - 1) * num_nodes / 2 : 0) << std::endl;
-            GPU_DEBUG_LOG << "[dev3 census] " << g_last_stats.detail << std::endl;
-        } else {
-            g_last_stats.why_not = why;
-            GPU_DEBUG_LOG << "[dev3 census] pruner not applicable: " << why << std::endl;
+        // dev3 census (debug log only)
+        GPU_DEBUG_IF(ov::intel_gpu::ExecutionConfig::get_verbose() >= 2) {
+            if (m_pruner->prepare(p, order_vec, why)) {
+                m_pruner->fill_census(g_last_stats);
+                GPU_DEBUG_LOG << "[dev3 census] N=" << num_nodes << " I=" << g_last_stats.inelig << " T=" << g_last_stats.tainted << " sumM=" << g_last_stats.sum_m
+                              << " sumM2=" << g_last_stats.sum_m2 << " kept_pairs=" << m_pruner->count_kept_pairs()
+                              << " total_pairs=" << (num_nodes > 1 ? static_cast<size_t>(num_nodes - 1) * num_nodes / 2 : 0) << std::endl;
+                GPU_DEBUG_LOG << "[dev3 census] " << g_last_stats.detail << std::endl;
+            } else {
+                GPU_DEBUG_LOG << "[dev3 census] pruner not applicable: " << why << std::endl;
+            }
+            why.clear();
         }
+        std::vector<const uint64_t*> rows(num_nodes);
+        std::vector<uint8_t> suspect(num_nodes);
+        for (unsigned i = 0; i < num_nodes; ++i) {
+            rows[i] = user_bitmap[i].data();
+            suspect[i] = suspect_nodes.is_set(i) ? 1 : 0;
+        }
+        if (m_pruner->solve(p, order_vec, rows, (static_cast<size_t>(num_nodes) / 64) + 1, suspect, g_last_stats, why)) {
+            g_last_stats.pruned = true;
+            g_last_stats.add_calls = m_add_calls;
+            GPU_DEBUG_LOG << "[dev3 solver] N=" << num_nodes << " G=" << g_last_stats.solver_g_pairs << " applied=" << g_last_stats.solver_applied
+                          << " written=" << g_last_stats.solver_written << " us(anc/init/prop/extract)=" << g_last_stats.us_anc << "/" << g_last_stats.us_init
+                          << "/" << g_last_stats.us_prop << "/" << g_last_stats.us_extract << std::endl;
+            return;
+        }
+        g_last_stats.why_not = why;
+        GPU_DEBUG_LOG << "[dev3 solver] not applicable: " << why << std::endl;
     } else if (m_pruner != nullptr) {
         g_last_stats.why_not = "PO is not topological";
     }
@@ -250,4 +271,5 @@ void oooq_memory_dependencies::run(program& p) {
             B++;
         }
     }
+    g_last_stats.add_calls = m_add_calls;
 }

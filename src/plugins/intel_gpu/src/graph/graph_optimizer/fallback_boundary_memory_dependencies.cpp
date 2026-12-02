@@ -14,6 +14,10 @@
 // Deviation from the design text: the compile-time closure is still computed over the whole graph (O(N^2) worst case); only the entries between
 // eligible nodes are not materialized. A linear boundary pass can replace this later without touching the pool.
 #include <algorithm>
+#include <chrono>
+#if defined(_MSC_VER)
+#    include <intrin.h>
+#endif
 #include <functional>
 #include <memory>
 #include <unordered_map>
@@ -23,8 +27,258 @@
 #include "intel_gpu/graph/program.hpp"
 #include "pass_manager.h"
 #include "program_node.h"
+#include "data_inst.h"
+#include "shape_of_inst.h"
 
 namespace cldnn {
+
+namespace bitops {
+#if defined(_MSC_VER)
+inline unsigned highest_bit(uint64_t v) {
+    unsigned long r = 0;
+    _BitScanReverse64(&r, v);
+    return static_cast<unsigned>(r);
+}
+inline unsigned lowest_bit(uint64_t v) {
+    unsigned long r = 0;
+    _BitScanForward64(&r, v);
+    return static_cast<unsigned>(r);
+}
+inline size_t popcount(uint64_t v) {
+    return static_cast<size_t>(__popcnt64(v));
+}
+#else
+inline unsigned highest_bit(uint64_t v) {
+    return 63U - static_cast<unsigned>(__builtin_clzll(v));
+}
+inline unsigned lowest_bit(uint64_t v) {
+    return static_cast<unsigned>(__builtin_ctzll(v));
+}
+inline size_t popcount(uint64_t v) {
+    return static_cast<size_t>(__builtin_popcountll(v));
+}
+#endif
+}  // namespace bitops
+
+namespace oooq_fixpoint {
+
+namespace {
+
+inline uint64_t bit_of(unsigned i) {
+    return 1ULL << (i & 63U);
+}
+
+inline unsigned highest_bit(uint64_t v) {
+    return bitops::highest_bit(v);
+}
+
+}  // namespace
+
+bool solve(const graph& g, const blocked_fn& blocked, solution& sol, solve_stats& st, std::string& why) {
+    using clock = std::chrono::steady_clock;
+    const size_t n = g.n;
+    const size_t W = g.words;
+    if (n < 2) {
+        sol.n = n;
+        sol.off.assign(n + 1, 0);
+        sol.bits.clear();
+        return true;
+    }
+    for (size_t i = 0; i < n; ++i) {
+        for (unsigned d : g.deps[i]) {
+            if (d >= i) {
+                why = "dependency order is not topological";
+                return false;
+            }
+        }
+        for (unsigned u : g.closure_users[i]) {
+            if (u <= i) {
+                why = "closure user order is not topological";
+                return false;
+            }
+        }
+    }
+    auto t0 = clock::now();
+    auto us_since = [](clock::time_point a) {
+        return static_cast<int64_t>(std::chrono::duration_cast<std::chrono::microseconds>(clock::now() - a).count());
+    };
+
+    // G: lower triangle, row m holds the bits of the nodes l < m
+    sol.n = n;
+    sol.off.assign(n + 1, 0);
+    for (size_t m = 0; m < n; ++m) {
+        sol.off[m + 1] = sol.off[m] + (m + 63) / 64;
+    }
+    sol.bits.assign(sol.off[n], 0);
+    auto setp = [&](unsigned a, unsigned b) {
+        if (a == b) {
+            return;
+        }
+        const unsigned hi = std::max(a, b);
+        const unsigned lo = std::min(a, b);
+        sol.bits[sol.off[hi] + (lo >> 6)] |= bit_of(lo);
+    };
+
+    // ancestors: anc[u] bit a <=> a reaches u over the closure edges (transposed bitmap)
+    std::vector<uint64_t> anc(n * W, 0);
+    for (size_t p = 0; p < n; ++p) {
+        const uint64_t* ap = &anc[p * W];
+        for (unsigned u : g.closure_users[p]) {
+            uint64_t* au = &anc[static_cast<size_t>(u) * W];
+            for (size_t w = 0; w < W; ++w) {
+                au[w] |= ap[w];
+            }
+            au[p >> 6] |= bit_of(static_cast<unsigned>(p));
+        }
+    }
+    st.us_anc = us_since(t0);
+    t0 = clock::now();
+
+    // initial G: the pairs the loops of the pass call add_memory_dependency for
+    // (a) main loop, not connected: pairs (a, b), 1 <= a < b, a does not reach b
+    for (size_t b = 2; b < n; ++b) {
+        uint64_t* row = &sol.bits[sol.off[b]];
+        const uint64_t* ab = &anc[b * W];
+        const size_t nw = (b + 63) / 64;
+        for (size_t w = 0; w < nw; ++w) {
+            uint64_t v = ~ab[w];
+            if (w == 0) {
+                v &= ~1ULL;  // a == 0 is not a loop index of the main loop
+            }
+            if (w + 1 == nw && (b & 63U) != 0) {
+                v &= (1ULL << (b & 63U)) - 1;
+            }
+            row[w] |= v;
+        }
+    }
+    // (a') main loop, connected (a reaches b): called when a user u != b of a is unrelated to b
+    {
+        std::vector<uint64_t> acc(W);
+        for (size_t a = 1; a < n; ++a) {
+            if (g.users[a].empty()) {
+                continue;
+            }
+            const uint64_t* da = g.desc[a];
+            const size_t w0 = a >> 6;
+            std::fill(acc.begin() + static_cast<std::ptrdiff_t>(w0), acc.end(), 0ULL);
+            for (unsigned u : g.users[a]) {
+                const uint64_t* du = g.desc[u];
+                const uint64_t* au = &anc[static_cast<size_t>(u) * W];
+                for (size_t w = w0; w < W; ++w) {
+                    uint64_t t = ~(du[w] | au[w]);
+                    if (w == (u >> 6)) {
+                        t &= ~bit_of(u);
+                    }
+                    acc[w] |= t;
+                }
+            }
+            for (size_t w = w0; w < W; ++w) {
+                uint64_t v = da[w] & acc[w];
+                while (v != 0) {
+                    const unsigned bit = highest_bit(v);
+                    v &= ~(1ULL << bit);
+                    setp(static_cast<unsigned>(a), static_cast<unsigned>(w * 64 + bit));
+                }
+            }
+        }
+    }
+    // (b) suspect segment: for every node with several non-constant dependencies, a dependency that reaches a later one restricts the users of the later one
+    for (size_t a = 0; a < n; ++a) {
+        if (!g.suspect[a]) {
+            continue;
+        }
+        std::vector<unsigned> d = g.deps[a];
+        std::sort(d.begin(), d.end());
+        for (size_t i = 0; i < d.size(); ++i) {
+            for (size_t j = i + 1; j < d.size(); ++j) {
+                if ((g.desc[d[i]][d[j] >> 6] & bit_of(d[j])) != 0) {
+                    for (unsigned w : g.users[d[j]]) {
+                        setp(d[i], w);
+                    }
+                }
+            }
+        }
+    }
+    st.us_init = us_since(t0);
+    t0 = clock::now();
+
+    // fixpoint over ordered pairs (design 30, appendix A P0-1). The expansion of (x, y) adds {x, s} for the children s of y; it only runs for the
+    // direction (x, y) that is not blocked by P0. Children are smaller than y, so rows are visited from the largest node down and, inside a row, from
+    // the largest partner down: every pair that is added lies behind the current position.
+    std::vector<uint64_t> qmask(W, 0);  // y has an expansion for some x: can_be_optimized or a reused eltwise dependency
+    std::vector<uint8_t> qy(n, 0);
+    for (size_t y = 0; y < n; ++y) {
+        qy[y] = g.cbo[y] || g.reused[y] >= 0;
+        if (qy[y]) {
+            qmask[y >> 6] |= bit_of(static_cast<unsigned>(y));
+        }
+    }
+    std::vector<std::vector<unsigned>> kdeps(n);  // sorted direct dependencies of the cbo + runtime skippable concats
+    for (size_t x = 0; x < n; ++x) {
+        if (g.concat_cbo_rs[x]) {
+            kdeps[x] = g.deps[x];
+            std::sort(kdeps[x].begin(), kdeps[x].end());
+        }
+    }
+    auto cond1 = [&](unsigned x, unsigned y) {
+        return (!g.cbo[y] || !g.rs[y]) && ((g.cbo[x] && !g.rs[x]) || !g.cbo[y]);
+    };
+    auto apply = [&](unsigned x, unsigned y) {
+        const bool all = (g.concat_cbo_rs[x] && std::binary_search(kdeps[x].begin(), kdeps[x].end(), y)) || !cond1(x, y);
+        const int32_t ru = g.reused[y];
+        if (!all && ru < 0) {
+            return;
+        }
+        if (blocked(x, y)) {
+            return;
+        }
+        ++st.applied;
+        if (all) {
+            for (unsigned s : g.deps[y]) {
+                setp(x, s);
+            }
+        }
+        if (ru >= 0) {
+            setp(x, static_cast<unsigned>(ru));
+        }
+    };
+    std::vector<uint64_t> kbits;
+    for (size_t mm = n - 1; mm >= 1; --mm) {
+        const unsigned m = static_cast<unsigned>(mm);
+        const size_t nw = (mm + 63) / 64;
+        const bool qm = qy[m] != 0;
+        const bool km = g.concat_cbo_rs[m] != 0;
+        if (km) {
+            kbits.assign(nw, 0);
+            for (unsigned d : kdeps[m]) {
+                kbits[d >> 6] |= bit_of(d);
+            }
+        }
+        for (size_t w = nw; w-- > 0;) {
+            uint64_t done = 0;
+            const uint64_t imask = qm ? ~0ULL : (qmask[w] | (km ? kbits[w] : 0ULL));
+            for (;;) {
+                uint64_t cur = sol.bits[sol.off[mm] + w] & ~done & imask;
+                if (cur == 0) {
+                    break;
+                }
+                const unsigned bit = highest_bit(cur);
+                done |= 1ULL << bit;
+                const unsigned l = static_cast<unsigned>(w * 64 + bit);
+                apply(m, l);            // (x = m, y = l): children of l join m
+                if (qm) {
+                    apply(l, m);        // (x = l, y = m): children of m join l
+                }
+            }
+        }
+    }
+    st.us_prop = us_since(t0);
+    return true;
+}
+
+}  // namespace oooq_fixpoint
+
+
 
 namespace {
 
@@ -221,6 +475,247 @@ public:
         return true;
     }
 
+    bool solve(program& p,
+               const std::vector<program_node*>& order,
+               const std::vector<const uint64_t*>& desc,
+               size_t words,
+               const std::vector<uint8_t>& suspect,
+               oooq_prune_stats& st,
+               std::string& why) override {
+        (void)p;
+#ifndef NDEBUG
+        m_dbg_valid = false;
+        if (g_filter_override != nullptr) {
+            why = "filter override hook is set";
+            return false;
+        }
+        if (oooq_force_full_path_for_test()) {
+            why = "full path forced (test hook)";
+            return false;
+        }
+#endif
+        using clock = std::chrono::steady_clock;
+        const size_t n = order.size();
+        std::unordered_map<const program_node*, unsigned> idx;
+        idx.reserve(n * 2);
+        for (size_t i = 0; i < n; ++i) {
+            idx.emplace(order[i], static_cast<unsigned>(i));
+        }
+        oooq_fixpoint::graph g;
+        g.n = n;
+        g.words = words;
+        g.desc = desc;
+        g.suspect = suspect;
+        g.cbo.assign(n, 0);
+        g.rs.assign(n, 0);
+        g.concat_cbo_rs.assign(n, 0);
+        g.reused.assign(n, -1);
+        g.deps.resize(n);
+        g.users.resize(n);
+        g.closure_users.resize(n);
+        std::vector<uint8_t> mp(n), el(n);
+        for (size_t i = 0; i < n; ++i) {
+            const program_node& nd = *order[i];
+            if (nd.is_type<lora>()) {
+                why = "program contains lora (lossy memoization, design 29 lemma E)";
+                return false;
+            }
+            g.cbo[i] = nd.can_be_optimized();
+            g.rs[i] = nd.is_runtime_skippable();
+            g.concat_cbo_rs[i] = nd.is_type<concatenation>() && g.cbo[i] && g.rs[i];
+            for (const auto& d : nd.get_dependencies()) {
+                if (d.first->is_type<data>()) {
+                    continue;  // data nodes cannot use the pool: no pair with them is ever written
+                }
+                auto it = idx.find(d.first);
+                if (it == idx.end()) {
+                    why = "a dependency is outside the processing order";
+                    return false;
+                }
+                g.deps[i].push_back(it->second);
+            }
+            for (const auto* u : nd.get_users()) {
+                auto it = idx.find(u);
+                if (it == idx.end()) {
+                    why = "a user is outside the processing order";
+                    return false;
+                }
+                g.users[i].push_back(it->second);
+                if (!u->is_type<shape_of>()) {
+                    g.closure_users[i].push_back(it->second);
+                }
+            }
+            const auto r = onednn_eltwise_fusing_helpers::get_reused_eltwmem_idx_post_freeze(nd);
+            if (r != -1) {
+                const auto& rd = nd.get_dependency(static_cast<size_t>(r));
+                if (!rd.is_type<data>()) {
+                    auto it = idx.find(&rd);
+                    if (it == idx.end()) {
+                        why = "the reused dependency is outside the processing order";
+                        return false;
+                    }
+                    g.reused[i] = static_cast<int32_t>(it->second);
+                }
+            }
+            mp[i] = nd.may_use_mempool();
+            el[i] = m_sg.interval_eligible(nd);
+        }
+        // P0: the restrictions before this pass. Nothing is written until solve() has finished.
+        auto blocked = [&](unsigned x, unsigned y) {
+            return order[x]->has_memory_dependency(static_cast<uint32_t>(order[y]->get_unique_id()));
+        };
+        oooq_fixpoint::solution sol;
+        oooq_fixpoint::solve_stats ss;
+        if (!oooq_fixpoint::solve(g, blocked, sol, ss, why)) {
+            return false;
+        }
+        st.solver_applied = ss.applied;
+        st.us_anc = ss.us_anc;
+        st.us_init = ss.us_init;
+        st.us_prop = ss.us_prop;
+        {
+            size_t cnt = 0;
+            for (uint64_t w : sol.bits) {
+                cnt += bitops::popcount(w);
+            }
+            st.solver_g_pairs = cnt;
+        }
+#ifndef NDEBUG
+        // ordered V (before any write): (x, y) with {x, y} in G that is not blocked
+        m_dbg_n = n;
+        m_dbg_words = words;
+        m_dbg_idx = idx;
+        m_dbg_mp = mp;
+        m_dbg_v.assign(n * words, 0);
+        for (size_t m = 1; m < n; ++m) {
+            const uint64_t* row = sol.row(m);
+            for (size_t w = 0; w < sol.row_words(m); ++w) {
+                uint64_t v = row[w];
+                while (v != 0) {
+                    const unsigned bit = bitops::lowest_bit(v);
+                    v &= v - 1;
+                    const unsigned l = static_cast<unsigned>(w * 64 + bit);
+                    if (!blocked(static_cast<unsigned>(m), l)) {
+                        m_dbg_v[m * words + (l >> 6)] |= 1ULL << (l & 63U);
+                    }
+                    if (!blocked(l, static_cast<unsigned>(m))) {
+                        m_dbg_v[static_cast<size_t>(l) * words + (m >> 6)] |= 1ULL << (m & 63U);
+                    }
+                }
+            }
+        }
+        m_dbg_valid = true;
+#endif
+        // extraction: R_after = P0 + {(x, y) in V : both can use the pool and the unified leaf filter does not skip the pair}. A pair is not skipped when a
+        // node is ineligible or both nodes share a storage class. Blocked pairs are already in P0 (re-inserting is a no-op), so G is enough here.
+        const auto t0 = clock::now();
+        size_t written = 0;
+        auto write = [&](unsigned x, unsigned y) {
+            if (mp[x] && mp[y]) {
+                order[x]->add_memory_dependency(*order[y]);
+                ++written;
+            }
+        };
+        for (size_t i = 0; i < n; ++i) {
+            if (!mp[i] || el[i]) {
+                continue;
+            }
+            const unsigned iu = static_cast<unsigned>(i);
+            const uint64_t* row = sol.row(i);
+            for (size_t w = 0; w < sol.row_words(i); ++w) {
+                uint64_t v = row[w];
+                while (v != 0) {
+                    const unsigned bit = bitops::lowest_bit(v);
+                    v &= v - 1;
+                    const unsigned j = static_cast<unsigned>(w * 64 + bit);
+                    write(iu, j);
+                    write(j, iu);
+                }
+            }
+            for (size_t m = i + 1; m < n; ++m) {
+                if ((sol.row(m)[i >> 6] >> (i & 63U)) & 1ULL) {
+                    write(iu, static_cast<unsigned>(m));
+                    write(static_cast<unsigned>(m), iu);
+                }
+            }
+        }
+        std::unordered_map<const storage_class*, std::vector<unsigned>> members;
+        for (size_t i = 0; i < n; ++i) {
+            if (mp[i] && el[i]) {
+                for (const auto* k : m_sg.node_classes(*order[i])) {
+                    auto& v = members[k];
+                    if (v.empty() || v.back() != i) {
+                        v.push_back(static_cast<unsigned>(i));
+                    }
+                }
+            }
+        }
+        for (const auto& kv : members) {
+            const auto& v = kv.second;
+            for (size_t a = 0; a < v.size(); ++a) {
+                for (size_t b = a + 1; b < v.size(); ++b) {
+                    if (sol.has(v[a], v[b])) {
+                        write(v[a], v[b]);
+                        write(v[b], v[a]);
+                    }
+                }
+            }
+        }
+        st.solver_written = written;
+        st.us_extract = static_cast<int64_t>(std::chrono::duration_cast<std::chrono::microseconds>(clock::now() - t0).count());
+        return true;
+    }
+
+#ifndef NDEBUG
+    void verify_recorded(const std::vector<std::pair<const program_node*, const program_node*>>& recorded) const override {
+        if (!m_dbg_valid) {
+            return;
+        }
+        const size_t n = m_dbg_n;
+        const size_t words = m_dbg_words;
+        std::vector<uint64_t> seen(n * words, 0);
+        size_t distinct = 0;
+        for (const auto& pr : recorded) {
+            if (!(pr.first->may_use_mempool() && pr.second->may_use_mempool())) {
+                continue;  // never written by add_memory_dependency; data nodes are not part of the solver graph
+            }
+            const auto ix = m_dbg_idx.find(pr.first);
+            const auto iy = m_dbg_idx.find(pr.second);
+            OPENVINO_ASSERT(ix != m_dbg_idx.end() && iy != m_dbg_idx.end(), "[dev3] fixpoint check: a recorded pool user is outside the solver graph");
+            const unsigned x = ix->second;
+            const unsigned y = iy->second;
+            OPENVINO_ASSERT((m_dbg_v[static_cast<size_t>(x) * words + (y >> 6)] >> (y & 63U)) & 1ULL,
+                            "[dev3] fixpoint check: the full enumeration calls add_memory_dependency(",
+                            pr.first->id(),
+                            ", ",
+                            pr.second->id(),
+                            ") but the fixpoint does not contain the pair");
+            uint64_t& sw = seen[static_cast<size_t>(x) * words + (y >> 6)];
+            if (((sw >> (y & 63U)) & 1ULL) == 0) {
+                sw |= 1ULL << (y & 63U);
+                ++distinct;
+            }
+        }
+        size_t vcount = 0;
+        for (size_t x = 0; x < n; ++x) {
+            if (!m_dbg_mp[x]) {
+                continue;
+            }
+            for (size_t y = 0; y < n; ++y) {
+                if (m_dbg_mp[y] && ((m_dbg_v[x * words + (y >> 6)] >> (y & 63U)) & 1ULL)) {
+                    ++vcount;
+                }
+            }
+        }
+        OPENVINO_ASSERT(distinct == vcount,
+                        "[dev3] fixpoint check: the fixpoint has ",
+                        vcount,
+                        " pool pairs, the full enumeration called ",
+                        distinct,
+                        " distinct ones");
+    }
+#endif
+
     bool tainted(unsigned a) const override {
         return m_tainted[a] != 0;
     }
@@ -318,6 +813,14 @@ private:
     std::vector<std::vector<unsigned>> m_m;  // M(K), ascending positions
     std::vector<std::vector<unsigned>> m_c;  // C(n): ascending class ids
     mutable std::vector<unsigned> m_mark;
+#ifndef NDEBUG
+    bool m_dbg_valid = false;
+    size_t m_dbg_n = 0;
+    size_t m_dbg_words = 0;
+    std::unordered_map<const program_node*, unsigned> m_dbg_idx;
+    std::vector<uint8_t> m_dbg_mp;
+    std::vector<uint64_t> m_dbg_v;  // ordered V, n x words bits
+#endif
 };
 
 }  // namespace

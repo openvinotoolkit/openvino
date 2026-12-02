@@ -350,6 +350,7 @@ public:
     // Permute may allocate from the same block of Node2 and override its input; Similarly, since Reshape and Permute MAY or MAY NOT be optimized
     // out in runtime, Node3 should be memory-dependent to all of its three predecessors, to avoid memory conflicting.
     void add_memory_dependency(program_node* node, program_node* dep) {
+        ++m_add_calls;
         if (node->get_unique_id() == dep->get_unique_id()) {
             return;
         }
@@ -408,6 +409,8 @@ public:
 protected:
     // P2-a: only oooq_memory_dependencies sets it; basic / skipped_branch keep nullptr (then insert_edge is exactly node->add_memory_dependency).
     const inorder_leaf_filter* m_leaf_filter = nullptr;
+    // number of add_memory_dependency invocations of this pass object (recursive calls included), reported in oooq_prune_stats::add_calls
+    size_t m_add_calls = 0;
     // (node, dep) pairs whose actual insertion was skipped by the filter in this pass
     std::set<std::pair<const program_node*, const program_node*>> m_skipped_edges;
 
@@ -448,6 +451,12 @@ struct oooq_prune_stats {
     bool pruned = false;            // the pruner took effect in this run
     std::string detail;             // census: type histograms of I and T (debug log only)
     std::string why_not;            // reason for the fallback to the full enumeration (empty when pruned or no pruner)
+    // S1' (fixpoint solver)
+    size_t add_calls = 0;           // add_memory_dependency invocations (0 when the solver took effect)
+    size_t solver_applied = 0;      // expansions (x, y) executed by the fixpoint
+    size_t solver_g_pairs = 0;      // unordered pairs of G after the fixpoint
+    size_t solver_written = 0;      // restriction insertions issued by the extraction
+    int64_t us_anc = 0, us_init = 0, us_prop = 0, us_extract = 0;  // solver segments, microseconds
 };
 // Stats of the last oooq_memory_dependencies::run on this thread (reset at the start of each run).
 const oooq_prune_stats& last_oooq_prune_stats();
@@ -463,9 +472,72 @@ using oooq_pre_pass_hook = std::function<void(program&)>;
 void set_oooq_pre_pass_hook_for_test(oooq_pre_pass_hook fn);
 #endif
 
+// S1' (design 30): the oooq closure as an exact least fixpoint over ordered pairs. The core works on plain arrays so that it can be tested against a
+// literal transcription of the recursion of memory_dependency_pass::add_memory_dependency.
+namespace oooq_fixpoint {
+using blocked_fn = std::function<bool(unsigned, unsigned)>;
+
+// Nodes are indexed by their position in the non-data processing order (the oooq user_map index). Data nodes are not part of the graph: a pair with a
+// data node is never written (a data node cannot use the pool), so the children of an expansion that are data nodes are dropped.
+struct graph {
+    size_t n = 0;
+    std::vector<uint8_t> cbo, rs, concat_cbo_rs, suspect;
+    std::vector<int32_t> reused;                       // index of the oneDNN in-place eltwise dependency of y, -1 if none
+    std::vector<std::vector<unsigned>> deps;           // non-data dependencies
+    std::vector<std::vector<unsigned>> users;          // every user
+    std::vector<std::vector<unsigned>> closure_users;  // users that are an edge of the user bitmap (no shape_of user)
+    size_t words = 0;                                  // words per bitmap row: n / 64 + 1
+    std::vector<const uint64_t*> desc;                 // desc[a] bit b: a reaches b (the user bitmap of the oooq pass)
+};
+
+struct solve_stats {
+    size_t applied = 0;
+    int64_t us_anc = 0, us_init = 0, us_prop = 0;
+};
+
+// G: unordered pairs {a, b} (lower triangle). (x, y) of V <=> {x, y} in G and not blocked(x, y).
+struct solution {
+    size_t n = 0;
+    std::vector<size_t> off;
+    std::vector<uint64_t> bits;
+    const uint64_t* row(size_t m) const {
+        return bits.data() + off[m];
+    }
+    size_t row_words(size_t m) const {
+        return (m + 63) / 64;
+    }
+    bool has(unsigned a, unsigned b) const {
+        if (a == b) {
+            return false;
+        }
+        const unsigned hi = a > b ? a : b;
+        const unsigned lo = a > b ? b : a;
+        return (bits[off[hi] + (lo >> 6)] >> (lo & 63U)) & 1ULL;
+    }
+};
+
+// Returns false (and sets `why`) when the dependencies or users are not in topological order: then the full enumeration has to run.
+// `blocked(x, y)` is the state of the restrictions before the pass (P0): it must not change while solve() runs.
+bool solve(const graph& g, const blocked_fn& blocked, solution& out, solve_stats& st, std::string& why);
+}  // namespace oooq_fixpoint
+
 class oooq_pair_pruner {
 public:
     virtual ~oooq_pair_pruner() = default;
+    // S1': computes the oooq restrictions with the fixpoint and writes them. Returns false (nothing written, `why` set) when the full enumeration has to
+    // run. `desc` are the rows of the user bitmap (closure), `suspect` flags the nodes with several non-constant dependencies.
+    virtual bool solve(program& p,
+                       const std::vector<program_node*>& order,
+                       const std::vector<const uint64_t*>& desc,
+                       size_t words,
+                       const std::vector<uint8_t>& suspect,
+                       oooq_prune_stats& st,
+                       std::string& why) = 0;
+#ifndef NDEBUG
+    // Debug: dedup(recorded calls of the full enumeration that touch two pool users) must equal the pairs of the last solve(); throws otherwise. No-op
+    // when the last solve() did not take effect.
+    virtual void verify_recorded(const std::vector<std::pair<const program_node*, const program_node*>>& recorded) const = 0;
+#endif
     // Builds the tables for the program. `order` = the non-data processing order. Returns false (and sets `why`) when the full enumeration must run.
     virtual bool prepare(const program& p, const std::vector<program_node*>& order, std::string& why) = 0;
     // a is in T: every partner b > a has to be visited

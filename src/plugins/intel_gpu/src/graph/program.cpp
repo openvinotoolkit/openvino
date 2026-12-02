@@ -917,6 +917,10 @@ void program::prepare_memory_dependencies() {
     apply_opt_pass<oooq_memory_dependencies>(static_cast<const inorder_leaf_filter*>(leaf_filter.get()), oooq_pruner.get());
 #ifndef NDEBUG
     if (oooq_recorder) {
+        // dev3 S1': the fixpoint solver (if it took effect) must have exactly the pairs the full enumeration called
+        if (oooq_pruner) {
+            oooq_pruner->verify_recorded(oooq_recorder->pairs());
+        }
         verify_fallback_boundary_superset(*_storage_graph, *oooq_recorder);
     }
 #endif
