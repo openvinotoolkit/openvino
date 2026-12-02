@@ -11,6 +11,7 @@ description: |
   the body of this file only holds the merge-queue-specific additions.
 
 on:
+  needs: [check_overall_status]
   workflow_dispatch:
     inputs:
       run_id:
@@ -43,20 +44,39 @@ on:
 concurrency:
   group: gh-aw-${{ github.workflow }}
 
-# Only trigger for merge-queue failures, or manual workflow_dispatch for testing
-if: ${{ github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.event == 'merge_group') }}
+# Only investigate a failed Overall_Status job, preserving the event guard and manual testing.
+if: ${{ github.event_name == 'workflow_dispatch' || (needs.check_overall_status.outputs.should_investigate == 'true' && github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.event == 'merge_group') }}
 
 permissions: read-all
 
-model: claude-sonnet-5
 engine:
   id: copilot
+model: router
+model-routing:
+  learning: observe
+  allowed-models:
+    - claude-sonnet-5.5
+    - gpt-6.2-sol
+    - gpt-6.1-terra
+    - gemini-3.8-flash
+    - gpt-6-luna
+    - claude-haiku-5.5
+    - mai-code-2
+    - mai-code-2-flash
 network: defaults
 
 imports:
+  - shared/agentic-workflows/check-overall-status.md
   # Pre-agent steps (log pre-download, PR resolution)
-  - shared/agentic-workflows/download-failure-logs.md
-  - shared/agentic-workflows/collect-pr-info.md
+  - uses: shared/agentic-workflows/download-failure-logs.md
+    with:
+      repository: ${{ needs.check_overall_status.outputs.repository }}
+      run_id: ${{ needs.check_overall_status.outputs.run_id }}
+      run_attempt: ${{ needs.check_overall_status.outputs.run_attempt }}
+  - uses: shared/agentic-workflows/collect-pr-info.md
+    with:
+      repository: ${{ needs.check_overall_status.outputs.repository }}
+      run_id: ${{ needs.check_overall_status.outputs.run_id }}
   # Safe-output jobs
   - shared/agentic-workflows/notify-teams.md
   - shared/agentic-workflows/notify-teams-recurring.md
@@ -132,7 +152,7 @@ record.rerun_search_string = RERUN_SEARCH_STRING   ← compute per Step C.1 belo
 This field is a **candidate only**. The automated rerunner (`.github/scripts/workflow_rerun`) does **not** read it from `mq/patterns/`; it only reads `.github/scripts/workflow_rerun/errors_to_look_for.json` on `master`, which changes exclusively through reviewed pull requests. Once approved, the rerunner greps every failed monitored run's logs for the string and re-runs the failed jobs on a match — so an over-generic string would restart almost every failing pipeline. A rerun only helps for **transient** failures, and a string that never matches is useless:
 
 - IF `category` is NOT one of `Flaky Test`, `Infrastructure`, `Network`, or `External Service` (i.e. a deterministic `Code Issue`/`Dependencies`/`Configuration` failure a restart cannot fix): set `RERUN_SEARCH_STRING = null`. A search string here would make the rerunner loop on an unfixable failure.
-- ELSE: consider only raw log lines emitted by a **failed step within a failed job**: both the job and that step must have `conclusion == "failure"` in the analysed run's job metadata. Use `logs/failed-jobs.json` to locate failed steps, and `list_workflow_jobs` to confirm both conclusions (the downloaded job list also includes cancelled jobs). Map each candidate line to its step using the log's step boundaries or step timestamps from the job metadata. A match elsewhere in a failed job's full log is **not** sufficient: exclude successful, skipped, cancelled, or unknown-status steps and jobs. If the line's job/step provenance or either failure conclusion cannot be verified, set `RERUN_SEARCH_STRING = null`.
+- ELSE: consider only raw log lines emitted by a **failed step within a failed job**: both the job and that step must have `conclusion == "failure"` in the analysed run's job metadata. Use `logs/failed-jobs.json` to locate failed steps, and `list_workflow_jobs` to confirm both conclusions (the downloaded job list also includes cancelled and timed-out jobs). Map each candidate line to its step using the log's step boundaries or step timestamps from the job metadata. A match elsewhere in a failed job's full log is **not** sufficient: exclude successful, skipped, cancelled, or unknown-status steps and jobs. If the line's job/step provenance or either failure conclusion cannot be verified, set `RERUN_SEARCH_STRING = null`.
 - From those eligible lines only, set `RERUN_SEARCH_STRING` to a **short, stable substring taken verbatim from a single raw log line** that uniquely identifies this failure (e.g., `Could not resolve host`, `Connection reset by peer`, `runner has received a shutdown signal`). Strip everything volatile that changes between runs or across jobs: absolute paths, line/column numbers, hex addresses, PIDs, timestamps, run IDs, commit SHAs, tmp dirs, UUIDs, and embedded job/runner/OS/shard names. If no eligible line provides a suitable substring, set `RERUN_SEARCH_STRING = null`.
 - Always recompute on update so a category change (e.g. `Flaky Test` → `Code Issue`) correctly clears or sets the string.
 
@@ -273,7 +293,7 @@ Call the `remediate_transient_failure` safe-output tool **only** when your Root 
 
 When you call `remediate_transient_failure`, the job resolves the PR behind the analysed run, reads its **live** merge-queue status at action time, and picks the remedy itself:
 - **PR still in the queue** (or no PR is associated) → it re-runs only the failed jobs.
-- **PR dropped from the queue** → it re-adds the PR to the merge queue (idempotent: it skips PRs that are already merged, closed, draft, or previously re-added).
+- **PR dropped from the queue** → it re-adds only if the PR head is unchanged since pre-analysis and the latest queue event confirms a failed-check removal of the analysed run's merge group. Manual removals and missing evidence skip re-add, as do PRs already merged, closed, draft, or previously re-added.
 - **PR already merged, or status indeterminate** → it takes no action (fail safe).
 
 Call it **at most once** per investigation. It re-runs only the **failed** jobs (passing jobs are untouched) and refuses to re-run a run already on its second attempt, to avoid restart loops.
@@ -281,6 +301,7 @@ Call it **at most once** per investigation. It re-runs only the **failed** jobs 
 Provide:
 
 - **`run_id`** (required) — Numeric ID of the analysed run: `${{ github.event.workflow_run.id }}` for merge-queue triggers, or the `run_id` input for `workflow_dispatch`. Pass as a numeric string.
+- **`head_sha`** (required) — Copy `head_sha` verbatim from the pre-collected `/tmp/gh-aw/agent/ci-doctor/pr-info.json`. Never fetch a newer head SHA for this call. If no PR head SHA was collected, do not request remediation.
 - **`repository`** (optional) — `owner/repo` of the analysed run. Omit to default to the current repository.
 - **`reason`** (required) — One-line justification for why the failure is transient, matching the cause identified in the investigation.
 
