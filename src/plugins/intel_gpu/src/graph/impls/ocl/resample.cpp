@@ -164,7 +164,7 @@ struct resample_impl : typed_primitive_impl_ocl<resample> {
         auto scales_port = primitive->scales_port;
         bool scales_calc_mod = primitive->shape_calc_mode == resample::InterpolateOp::ShapeCalcMode::SCALES;
         // Shape-agnostic kernels are built without memory deps; non-constant scales then make the kernel unusable.
-        if (scales_calc_mod && impl_param.input_layouts.size() > 1 && scales.empty() && (!is_shape_agnostic || impl_param.memory_deps.count(scales_port))) {
+        if (scales_calc_mod && impl_param.input_layouts.size() > 1 && scales.empty() && (!is_shape_agnostic || impl_param.memory_deps.count(scales_port) > 0)) {
             auto mem = impl_param.memory_deps.at(scales_port);
             scales = read_vector<float>(std::move(mem), impl_param.get_stream());
         }

@@ -179,7 +179,7 @@ JitConstants ResampleKernelBase::GetJitConstants(const resample_params& params, 
 
     if (legacy_scale) {
         if (is_dynamic) {
-            std::fill(scales.begin(), scales.end(), 1.f);
+            std::fill(scales.begin(), scales.end(), 1.F);
         } else {
             scales[0] = static_cast<float>(b_size_padded) / static_cast<float>(out_b_size_padded);
             scales[1] = static_cast<float>(f_size_padded) / static_cast<float>(out_f_size_padded);
@@ -196,7 +196,7 @@ JitConstants ResampleKernelBase::GetJitConstants(const resample_params& params, 
         }
     } else {
         if (is_dynamic) {
-            std::fill(scales.begin(), scales.end(), 1.f);
+            std::fill(scales.begin(), scales.end(), 1.F);
         } else {
             scales[0] = static_cast<float>(out_b_size_padded) / static_cast<float>(b_size_padded);
             scales[1] = static_cast<float>(out_f_size_padded) / static_cast<float>(f_size_padded);
