@@ -1845,7 +1845,12 @@ pool_request storage_graph::make_output_request(const program_node& n, uint16_t 
     r.total_exec_len = m_total_exec_len;
     r.eligible = m_unified_active && interval_eligible(n);
     if (const auto* k = class_of(n, port)) {
-        r.class_root = k->root;
+        // The same-class exclusion in the pool only protects a root that is itself a pool user (members may alias the root's block). A root
+        // that never lives in the pool (constant/data, shape_of subgraph) cannot be overwritten through a pool block; members that allocate
+        // on their own are then ordered by their intervals alone.
+        if (k->root_node != nullptr && k->root_node->may_use_mempool() && !k->root_node->is_in_shape_of_subgraph()) {
+            r.class_root = k->root;
+        }
         r.interval = tensor_interval(n, port);
     }
     return r;
