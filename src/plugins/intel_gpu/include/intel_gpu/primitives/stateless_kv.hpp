@@ -20,6 +20,7 @@ struct stateless_kv : public primitive_base<stateless_kv> {
                  const int64_t window_size = -1,
                  const bool has_pos_idx = false,
                  const bool sliding_window_cache = false,
+                 const bool should_zero_tail = false,
                  const bool force_no_growth = false)
         : primitive_base(id, inputs),
           concat_axis(concat_axis),
@@ -27,6 +28,7 @@ struct stateless_kv : public primitive_base<stateless_kv> {
           window_size(window_size),
           has_pos_idx(has_pos_idx),
           sliding_window_cache(sliding_window_cache),
+          should_zero_tail(should_zero_tail),
           force_no_growth(force_no_growth) {
         OPENVINO_ASSERT(concat_axis >= 0, "[GPU] stateless_kv concat_axis must be normalized");
         OPENVINO_ASSERT(window_size == -1 || window_size > 0, "[GPU] stateless_kv window_size must be -1 or > 0");
@@ -47,6 +49,7 @@ struct stateless_kv : public primitive_base<stateless_kv> {
     int64_t window_size = -1;
     bool has_pos_idx = false;
     bool sliding_window_cache = false;
+    bool should_zero_tail = false;
     bool force_no_growth = false;
 
     bool has_cur_len() const {
@@ -60,6 +63,7 @@ struct stateless_kv : public primitive_base<stateless_kv> {
         seed = hash_combine(seed, window_size);
         seed = hash_combine(seed, has_pos_idx);
         seed = hash_combine(seed, sliding_window_cache);
+        seed = hash_combine(seed, should_zero_tail);
         seed = hash_combine(seed, force_no_growth);
         return seed;
     }
@@ -73,7 +77,7 @@ struct stateless_kv : public primitive_base<stateless_kv> {
 
         return concat_axis == rhs_casted.concat_axis && is_seq_len_present_len == rhs_casted.is_seq_len_present_len && window_size == rhs_casted.window_size &&
                has_pos_idx == rhs_casted.has_pos_idx && sliding_window_cache == rhs_casted.sliding_window_cache &&
-               force_no_growth == rhs_casted.force_no_growth;
+               should_zero_tail == rhs_casted.should_zero_tail && force_no_growth == rhs_casted.force_no_growth;
     }
 
     void save(BinaryOutputBuffer& ob) const override {
@@ -83,6 +87,7 @@ struct stateless_kv : public primitive_base<stateless_kv> {
         ob << window_size;
         ob << has_pos_idx;
         ob << sliding_window_cache;
+        ob << should_zero_tail;
         ob << force_no_growth;
     }
 
@@ -93,6 +98,7 @@ struct stateless_kv : public primitive_base<stateless_kv> {
         ib >> window_size;
         ib >> has_pos_idx;
         ib >> sliding_window_cache;
+        ib >> should_zero_tail;
         ib >> force_no_growth;
     }
 };

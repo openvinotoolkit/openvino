@@ -230,19 +230,15 @@ GroupQueryAttentionDecomposition::KVCacheOutputs GroupQueryAttentionDecompositio
 
     outputs.present_key = key_cache->output(0);
     outputs.present_value = value_cache->output(0);
-    if (need_qk_output) {
-        outputs.sdpa_key = key_cache->output(0);
-        outputs.sdpa_value = value_cache->output(0);
-    } else {
-        outputs.sdpa_key = key_cache->output(1);
-        outputs.sdpa_value = value_cache->output(1);
-    }
+    // qk_output also uses output1 since common logic already pads to total_seq_len
+    outputs.sdpa_key = key_cache->output(1);
+    outputs.sdpa_value = value_cache->output(1);
 
     const auto zero = register_new_node(v0::Constant::create(ov::element::i64, ov::Shape{1}, {0}));
     if (sliding_window) {
         OPENVINO_ASSERT(!need_qk_output, "[GPU] SWA does not support qk output");
     }
-    if (local_window_size > 0 && !need_qk_output) {
+    if (local_window_size > 0) {
         // Must match StatelessKV's sdpa_front = max(0, P - window + 1).
         const auto zero_scalar = register_new_node(v0::Constant::create(ov::element::i64, ov::Shape{}, {0}));
         const auto window_minus_one = register_new_node(v0::Constant::create(ov::element::i64, ov::Shape{}, {local_window_size - 1}));

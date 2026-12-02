@@ -60,11 +60,13 @@ struct stateless_kv_runtime_state {
         return window_size > 0 ? present_seq_len - sdpa_front_idx : present_seq_len;
     }
 
-    layout get_new_input_layout(const layout& input_layout, int64_t concat_axis) const;
+    layout get_new_input_layout(const layout& input_layout, int64_t concat_axis, bool should_zero_tail) const;
+
+    layout get_new_to_present_input_layout(const layout& input_layout, const layout& present_layout, int64_t concat_axis, bool should_zero_tail) const;
 
     layout get_past_to_sdpa_input_layout(const layout& input_layout, int64_t concat_axis) const;
 
-    layout get_sdpa_to_present_input_layout(const layout& input_layout, int64_t concat_axis) const;
+    layout get_sdpa_to_present_input_layout(const layout& input_layout, const layout& present_layout, int64_t concat_axis, bool should_zero_tail) const;
 };
 
 template <>
@@ -106,10 +108,10 @@ public:
         };
         // concat-based always treats input0 as dynamic in case input0 need to be copied
         layouts[0] = get_dynamic_layout(layouts[0]);
-        // only the first new_seq_len tokens of input1 are copied
         layouts[1] = get_dynamic_layout(layouts[1]);
         if (get_primitive()->sliding_window_cache) {
             layouts.push_back(layouts[0]);
+            layouts.push_back(layouts[1]);
             layouts.push_back(is_valid_output_layout(1) ? get_dynamic_layout(get_output_layout(1)) : layouts[0]);
         }
         return layouts;

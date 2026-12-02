@@ -63,6 +63,7 @@ TEST_P(stateless_kv_test, shape_infer) {
                                                             p.window_size,
                                                             p.has_pos_idx,
                                                             p.window_size > 0 && p.is_swc,
+                                                            false,
                                                             p.force_no_growth);
     stateless_kv_prim->num_outputs = 2;
     stateless_kv_prim->output_data_types = {p.input_layouts[0].data_type, p.input_layouts[0].data_type};

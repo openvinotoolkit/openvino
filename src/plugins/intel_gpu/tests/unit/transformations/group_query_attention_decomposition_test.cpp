@@ -268,11 +268,10 @@ void expect_stateless_kv_cache_connections(const GQAConfig& cfg, const std::shar
         return std::nullopt;
     };
 
-    const size_t kv_output_index = need_qk_output ? 0 : 1;
     for (const auto& stateless_kv : statelesskvs) {
         EXPECT_EQ(stateless_kv->get_sliding_window_cache(), cfg.sliding_window_cache);
         EXPECT_EQ(stateless_kv->get_window_size(), cfg.local_window_size);
-        const auto sdpa_index = find_sdpa_index(stateless_kv->output(kv_output_index).get_target_inputs(), find_sdpa_index);
+        const auto sdpa_index = find_sdpa_index(stateless_kv->output(1).get_target_inputs(), find_sdpa_index);
         if (sdpa_index == 1) {
             ASSERT_EQ(key, nullptr);
             key = stateless_kv;
@@ -290,14 +289,8 @@ void expect_stateless_kv_cache_connections(const GQAConfig& cfg, const std::shar
     EXPECT_EQ(value->output(0).get_element_type(), expected_cache_type);
     EXPECT_EQ(value->output(1).get_element_type(), expected_cache_type);
 
-    // qk reads the full present (output 0, shaped like the cache input); SDPA reads the trimmed view (output 1).
-    if (need_qk_output) {
-        EXPECT_EQ(key->output(0).get_partial_shape().is_static(), parameters[3]->get_partial_shape().is_static());
-        EXPECT_EQ(value->output(0).get_partial_shape().is_static(), parameters[4]->get_partial_shape().is_static());
-    } else {
-        EXPECT_TRUE(key->output(1).get_partial_shape().is_dynamic());
-        EXPECT_TRUE(value->output(1).get_partial_shape().is_dynamic());
-    }
+    EXPECT_TRUE(key->output(1).get_partial_shape().is_dynamic());
+    EXPECT_TRUE(value->output(1).get_partial_shape().is_dynamic());
 
     const bool fused_transpose_v = cfg.transpose_v && !need_qk_output;
     const auto present_key_source = model->output(1).get_node()->input_value(0);

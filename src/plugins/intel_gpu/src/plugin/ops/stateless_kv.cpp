@@ -31,6 +31,7 @@ void CreateStatelessKVOp(ProgramBuilder& p, const std::shared_ptr<ov::op::intern
                                     op->get_window_size(),
                                     op->get_has_pos_idx(),
                                     op->get_sliding_window_cache(),
+                                    op->get_should_zero_tail(),
                                     op->get_force_no_growth());
 
     prim.num_outputs = op->get_output_size();

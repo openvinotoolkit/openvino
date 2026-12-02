@@ -25,6 +25,7 @@ public:
                 bool is_seq_len_present_len,
                 int64_t window_size = -1,
                 bool sliding_window_cache = false,
+                bool should_zero_tail = true,
                 std::optional<bool> force_no_growth = std::nullopt);
     StatelessKV(const Output<Node>& past,
                 const Output<Node>& new_token_data,
@@ -32,6 +33,7 @@ public:
                 const Output<Node>& pos_idx,
                 int64_t concat_axis,
                 bool is_seq_len_present_len,
+                bool should_zero_tail = true,
                 std::optional<bool> force_no_growth = std::nullopt);
     StatelessKV(const Output<Node>& past,
                 const Output<Node>& new_token_data,
@@ -42,6 +44,7 @@ public:
                 bool is_seq_len_present_len,
                 int64_t window_size = -1,
                 bool sliding_window_cache = false,
+                bool should_zero_tail = true,
                 std::optional<bool> force_no_growth = std::nullopt);
 
     bool visit_attributes(ov::AttributeVisitor& visitor) override;
@@ -77,6 +80,10 @@ public:
     }
     void set_sliding_window_cache(bool sliding_window_cache) {
         m_sliding_window_cache = sliding_window_cache;
+    }
+
+    bool get_should_zero_tail() const {
+        return m_should_zero_tail;
     }
 
     std::optional<int64_t> get_past_seq_len() const {
@@ -119,6 +126,7 @@ protected:
                 int64_t window_size,
                 bool has_pos_idx,
                 bool sliding_window_cache = false,
+                bool should_zero_tail = false,
                 std::optional<bool> force_no_growth = std::nullopt);
 
     int64_t m_concat_axis = 0;
@@ -129,6 +137,7 @@ protected:
     int64_t m_window_size = -1;
     bool m_has_pos_idx = false;
     bool m_sliding_window_cache = false;
+    bool m_should_zero_tail = false;
     std::optional<bool> m_force_no_growth;
 };
 
