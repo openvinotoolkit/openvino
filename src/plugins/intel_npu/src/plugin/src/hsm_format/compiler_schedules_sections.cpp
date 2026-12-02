@@ -4,6 +4,8 @@
 
 #include "hsm_format/compiler_schedules_sections.hpp"
 
+#include <inttypes.h>
+
 #include "intel_npu/common/itt.hpp"
 #include "intel_npu/utils/tensor_decryption.hpp"
 #include "intel_npu/utils/utils.hpp"
@@ -270,7 +272,7 @@ ov::runtime::hsm::SectionDecoder<std::shared_ptr<ISection>> ELFInitSchedulesSect
         return std::nullopt;
     }
 
-    logger.debug("Parsed number of init schedules: %lu", number_of_inits);
+    logger.debug("Parsed number of init schedules: %" PRIu16, number_of_inits);
 
     std::vector<ov::Tensor> init_schedules;
     if (number_of_inits == 0) {
@@ -298,7 +300,7 @@ ov::runtime::hsm::SectionDecoder<std::shared_ptr<ISection>> ELFInitSchedulesSect
         }
         total_init_sizes += value;
 
-        logger.debug("Init schedule parsed size: %lu", value);
+        logger.debug("Init schedule parsed size: %" PRIu64, value);
     }
 
     if (total_init_sizes != section.size() - sizeof(number_of_inits) - number_of_inits * SIZE_OF_INIT_SCHEDULE_SIZE) {

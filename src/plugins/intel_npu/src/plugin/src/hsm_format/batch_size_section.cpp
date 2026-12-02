@@ -4,6 +4,8 @@
 
 #include "hsm_format/batch_size_section.hpp"
 
+#include <inttypes.h>
+
 namespace intel_npu {
 
 BatchSizeSection::BatchSizeSection(const int64_t batch_size)
@@ -25,7 +27,7 @@ int64_t BatchSizeSection::get_batch_size() const {
 }
 
 ov::util::MemoryView BatchSizeSection::encode() const {
-    m_logger.debug("Encoding batch size %ld", m_batch_size);
+    m_logger.debug("Encoding batch size %" PRId64, m_batch_size);
 
     return ov::util::as_memory_view(m_batch_size);
 }
@@ -40,7 +42,7 @@ ov::runtime::hsm::SectionDecoder<std::shared_ptr<ISection>> BatchSizeSection::de
 
     int64_t batch_size;
     section.read(0, sizeof(batch_size), &batch_size);
-    logger.debug("Read batch size %lu", batch_size);
+    logger.debug("Read batch size %" PRId64, batch_size);
 
     return std::make_shared<BatchSizeSection>(batch_size);
 };

@@ -4,6 +4,8 @@
 
 #include "hsm_format/compiler_version_section.hpp"
 
+#include <inttypes.h>
+
 namespace intel_npu {
 
 CompilerVersionSection::CompilerVersionSection(const int32_t version)
@@ -14,7 +16,7 @@ CompilerVersionSection::CompilerVersionSection(const int32_t version)
 }
 
 ov::util::MemoryView CompilerVersionSection::encode() const {
-    m_logger.debug("Encoding compiler version %lu", m_compiler_version);
+    m_logger.debug("Encoding compiler version %" PRId32, m_compiler_version);
 
     return ov::util::as_memory_view(m_compiler_version);
 }
@@ -33,7 +35,7 @@ ov::runtime::hsm::SectionDecoder<std::shared_ptr<ISection>> CompilerVersionSecti
 
     int32_t compiler_version;
     section.read(0, sizeof(compiler_version), &compiler_version);
-    logger.debug("Read compiler version %lu", compiler_version);
+    logger.debug("Read compiler version %" PRId32, compiler_version);
 
     return std::make_shared<CompilerVersionSection>(compiler_version);
 };

@@ -4,6 +4,8 @@
 
 #include "hsm_format/io_layouts_section.hpp"
 
+#include <inttypes.h>
+
 namespace {
 
 // The size of the number of input + output layouts, assuming these values are "0"
@@ -27,7 +29,7 @@ void IOLayoutsSection::encode(const ov::runtime::hsm::SectionSink& sink) const {
     sink({reinterpret_cast<const std::byte*>(&number_of_input_layouts), sizeof(number_of_input_layouts)});
     sink({reinterpret_cast<const std::byte*>(&number_of_output_layouts), sizeof(number_of_output_layouts)});
 
-    m_logger.debug("Writting %lu input layouts and %lu output layouts",
+    m_logger.debug("Writting %" PRIu32 " input layouts and %" PRIu32 " output layouts",
                    number_of_input_layouts,
                    number_of_output_layouts);
 
@@ -84,7 +86,9 @@ ov::runtime::hsm::SectionDecoder<std::shared_ptr<ISection>> IOLayoutsSection::de
         return std::nullopt;
     }
 
-    logger.debug("Reading %lu input layouts and %lu output layouts", number_of_input_layouts, number_of_output_layouts);
+    logger.debug("Reading %" PRIu32 " input layouts and %" PRIu32 " output layouts",
+                 number_of_input_layouts,
+                 number_of_output_layouts);
 
     const auto read_n_layouts = [&](const uint32_t number_of_layouts, const char* logger_addition) {
         std::vector<ov::Layout> layouts;
@@ -107,10 +111,11 @@ ov::runtime::hsm::SectionDecoder<std::shared_ptr<ISection>> IOLayoutsSection::de
             offset += string_length;
 
             try {
+                logger.trace("Reading the layout %s", layout_string.data());
                 layouts.push_back(ov::Layout(std::move(layout_string)));
-                logger.trace("Read layout %s", layout_string.data());
             } catch (const ov::Exception&) {
-                logger.warning("Error encountered while constructing an ov::Layout object. %s index: %d. Value "
+                logger.warning("Error encountered while constructing an ov::Layout object. %s index: %" PRIu32
+                               ". Value "
                                "read from blob: %s. A default value will be used instead.",
                                logger_addition,
                                layout_index,

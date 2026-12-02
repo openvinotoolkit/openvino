@@ -355,12 +355,12 @@ void CRE::append_to_expression(const std::shared_ptr<CREToken> requirement_token
 
     const std::vector<std::shared_ptr<CREToken>> subexpression{requirement_token};
     if (subexpression_already_registered(subexpression)) {
-        m_logger.trace("CREToken %u was already registered", requirement_token->to_string().data());
+        m_logger.trace("CREToken %s was already registered", requirement_token->to_string().data());
         return;
     }
 
     m_subexpressions.push_back(subexpression);
-    m_logger.trace("Appended token %u", requirement_token->to_string().data());
+    m_logger.trace("Appended token %s", requirement_token->to_string().data());
 }
 
 void CRE::append_to_expression(const std::vector<std::shared_ptr<CREToken>>& subexpression) {
@@ -711,7 +711,7 @@ std::string CRE::to_string() const {
 
 CRE CRE::from_string(const std::string_view cre) {
     Logger logger("CRE::from_string", Logger::global().level());
-    logger.debug("Converting the string CRE \"%s\" to internal tokens", cre.data());
+    logger.debug("Converting the string CRE \"%s\" to internal tokens", std::string(cre).data());
     if (cre.empty()) {
         return CRE();
     }
