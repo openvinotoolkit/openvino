@@ -86,24 +86,17 @@ void Graph::set_qos(const ov::QoS qos) {
     _commandQueueDesc.setQos(zeQos);
 }
 
-ov::QoSInfo Graph::get_qos_info(const CommandQueueParams& commandQueueParams) const {
+ov::QoSInfo Graph::get_qos_info() const {
     OPENVINO_ASSERT(_zeroInitStruct, "Driver is not initialized");
+    OPENVINO_ASSERT(init_completed(), "QOS info is available only after the graph is initialized");
 
     std::lock_guard<std::mutex> lock(_commandQueueDescMutex);
 
-    std::shared_ptr<CommandQueue> commandQueue;
-    if (init_completed()) {
-        // If the graph already holds a command queue, that queue is the one used for execution, so query it directly.
-        // Otherwise, get the queue matching the current descriptor from the pool.
-        commandQueue = _commandQueue
-                           ? _commandQueue
-                           : ZeroCmdQueuePool::getInstance().getCommandQueue(_zeroInitStruct, _commandQueueDesc);
-    } else {
-        // The command queue descriptor is not built yet. Build it from the given parameters, the same way the graph
-        // initialization does, and get the matching queue from the pool (creating it if needed).
-        commandQueue = ZeroCmdQueuePool::getInstance().getCommandQueue(_zeroInitStruct,
-                                                                       create_command_queue_desc(commandQueueParams));
-    }
+    // If the graph holds a command queue, that queue is the one used for execution, so query it directly.
+    // Otherwise, the shared queue matching the current descriptor is used; get it from the pool.
+    const auto commandQueue = _commandQueue
+                                  ? _commandQueue
+                                  : ZeroCmdQueuePool::getInstance().getCommandQueue(_zeroInitStruct, _commandQueueDesc);
 
     auto zeQosProperties = commandQueue->getQos();
     return ov::QoSInfo{zeroUtils::toOVQos(zeQosProperties.qos), static_cast<bool>(zeQosProperties.isOverridden)};

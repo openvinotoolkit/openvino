@@ -9,7 +9,7 @@
 
 namespace intel_npu {
 
-CommandQueueParams CommandQueueParams::from_config(const Config& config) {
+IGraph::CommandQueueParams IGraph::CommandQueueParams::from_config(const Config& config) {
     CommandQueueParams params;
     params.modelPriority = config.get<MODEL_PRIORITY>();
     params.workloadType = config.has<WORKLOAD_TYPE>() ? std::optional(config.get<WORKLOAD_TYPE>()) : std::nullopt;
@@ -90,7 +90,7 @@ void IGraph::set_qos(const ov::QoS) {
     OPENVINO_THROW("set_qos not implemented");
 }
 
-ov::QoSInfo IGraph::get_qos_info(const CommandQueueParams&) const {
+ov::QoSInfo IGraph::get_qos_info() const {
     OPENVINO_THROW("get_qos_info not implemented");
 }
 

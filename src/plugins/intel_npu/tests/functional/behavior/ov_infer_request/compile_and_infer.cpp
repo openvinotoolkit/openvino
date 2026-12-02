@@ -719,7 +719,7 @@ TEST_P(OVCompileAndInferRequestQoS, QosAtCompileTimeIsReportedAndUsedForInferenc
         compileConfiguration[ov::qos.name()] = level;
 
         OV_ASSERT_NO_THROW(execNet = core->compile_model(function, target_device, compileConfiguration));
-        // Queried before any infer request is created, the graph may not be initialized yet.
+        // Queried before any infer request is created: with deferred weights load, querying initializes the graph.
         expectRequestedQos(execNet);
 
         ov::InferRequest req;
@@ -774,8 +774,8 @@ TEST_P(OVCompileAndInferRequestQoS, QosUpdateAfterCompilation) {
 TEST_P(OVCompileAndInferRequestQoS, QosUpdateBeforeFirstInferRequest) {
     OV_ASSERT_NO_THROW(execNet = core->compile_model(function, target_device, configuration));
 
-    // No infer request yet: with deferred weights load the graph is not initialized, so the level must still be
-    // applied and reported.
+    // No infer request yet: with deferred weights load, setting QoS only updates the configuration and querying
+    // QOS_INFO initializes the graph, so the level must still be applied and reported.
     OV_ASSERT_NO_THROW(execNet.set_property({ov::qos(ov::QoS::LOW)}));
     expectRequestedQos(execNet);
 

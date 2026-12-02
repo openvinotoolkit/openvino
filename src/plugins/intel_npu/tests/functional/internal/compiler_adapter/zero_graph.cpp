@@ -5,6 +5,8 @@
 #include <gtest/gtest.h>
 #include <stdlib.h>
 
+#include <tuple>
+
 #include <common_test_utils/test_assertions.hpp>
 
 #include "common/npu_test_env_cfg.hpp"
@@ -428,8 +430,8 @@ TEST_P(EncryptionCallbacks, EncryptionCallbacksSetSecureCompileFlag) {
     }
 }
 
-// Exercises Graph::set_qos and Graph::get_qos_info directly, both before the graph is initialized (no command queue
-// yet, the queue is created from the given parameters) and after (the queue used for execution is queried).
+// Exercises Graph::set_qos and Graph::get_qos_info directly. get_qos_info queries the command queue used for execution,
+// so it requires an initialized graph; the plugin initializes a deferred graph before querying QOS_INFO.
 class ZeroGraphQosTest : public ZeroGraphTest {
 protected:
     void SetUp() override {
@@ -472,13 +474,6 @@ protected:
         return config;
     }
 
-    static CommandQueueParams createParams(bool sharedCommonQueue, std::optional<ov::QoS> qos = std::nullopt) {
-        CommandQueueParams params;
-        params.sharedCommonQueue = sharedCommonQueue;
-        params.qos = qos;
-        return params;
-    }
-
     // The effective level may be adjusted by the driver/OS based on other properties, so only check that it is
     // reported as requested by the user. The requested level itself is checked on the command queue descriptor.
     static void expectRequestedQos(const ov::QoSInfo& qosInfo) {
@@ -498,26 +493,16 @@ protected:
     }
 };
 
-TEST_P(ZeroGraphQosTest, GetQosInfoBeforeInitializeUsesTheGivenParameters) {
-    for (bool sharedCommonQueue : {true, false}) {
-        auto graph = createGraph();
-        ASSERT_FALSE(graph->init_completed());
+TEST_P(ZeroGraphQosTest, GetQosInfoBeforeInitializeThrows) {
+    auto graph = createGraph();
+    ASSERT_FALSE(graph->init_completed());
 
-        ov::QoSInfo qosInfo{};
-        OV_ASSERT_NO_THROW(qosInfo = graph->get_qos_info(createParams(sharedCommonQueue)));
-        expectDriverDefaultQos(qosInfo);
+    OV_EXPECT_THROW(std::ignore = graph->get_qos_info(),
+                    ov::Exception,
+                    testing::HasSubstr("only after the graph is initialized"));
 
-        OV_ASSERT_NO_THROW(qosInfo = graph->get_qos_info(createParams(sharedCommonQueue, ov::QoS::DEFAULT)));
-        expectDriverDefaultQos(qosInfo);
-
-        for (auto level : {ov::QoS::HIGH, ov::QoS::MEDIUM, ov::QoS::LOW, ov::QoS::UTILITY, ov::QoS::ECO}) {
-            OV_ASSERT_NO_THROW(qosInfo = graph->get_qos_info(createParams(sharedCommonQueue, level)));
-            expectRequestedQos(qosInfo);
-        }
-
-        // Querying must not initialize the graph as a side effect.
-        ASSERT_FALSE(graph->init_completed());
-    }
+    // The graph itself doesn't initialize as a side effect; the plugin initializes it before querying.
+    ASSERT_FALSE(graph->init_completed());
 }
 
 TEST_P(ZeroGraphQosTest, SetQosBeforeInitializeUpdatesTheCommandQueueDescriptor) {
@@ -545,9 +530,8 @@ TEST_P(ZeroGraphQosTest, InitializeAppliesTheConfiguredQos) {
         expectDescriptorQos(graph, ZE_COMMAND_QUEUE_QOS_EXT_HIGH);
         EXPECT_EQ(graph->get_command_queue_desc().sharedCommonQueue(), sharedCommonQueue);
 
-        // Once initialized, the queue used for execution is queried and the given parameters are ignored.
         ov::QoSInfo qosInfo{};
-        OV_ASSERT_NO_THROW(qosInfo = graph->get_qos_info(createParams(sharedCommonQueue, ov::QoS::ECO)));
+        OV_ASSERT_NO_THROW(qosInfo = graph->get_qos_info());
         expectRequestedQos(qosInfo);
         expectDescriptorQos(graph, ZE_COMMAND_QUEUE_QOS_EXT_HIGH);
     }
@@ -561,7 +545,7 @@ TEST_P(ZeroGraphQosTest, InitializeWithoutQosUsesTheDriverDefault) {
         EXPECT_FALSE(graph->get_command_queue_desc().qos().has_value());
 
         ov::QoSInfo qosInfo{};
-        OV_ASSERT_NO_THROW(qosInfo = graph->get_qos_info(createParams(sharedCommonQueue)));
+        OV_ASSERT_NO_THROW(qosInfo = graph->get_qos_info());
         expectDriverDefaultQos(qosInfo);
     }
 }
@@ -575,13 +559,13 @@ TEST_P(ZeroGraphQosTest, SetQosAfterInitializeIsReportedByGetQosInfo) {
             OV_ASSERT_NO_THROW(graph->set_qos(level));
 
             ov::QoSInfo qosInfo{};
-            OV_ASSERT_NO_THROW(qosInfo = graph->get_qos_info(createParams(sharedCommonQueue)));
+            OV_ASSERT_NO_THROW(qosInfo = graph->get_qos_info());
             expectRequestedQos(qosInfo);
         }
 
         OV_ASSERT_NO_THROW(graph->set_qos(ov::QoS::DEFAULT));
         ov::QoSInfo qosInfo{};
-        OV_ASSERT_NO_THROW(qosInfo = graph->get_qos_info(createParams(sharedCommonQueue)));
+        OV_ASSERT_NO_THROW(qosInfo = graph->get_qos_info());
         expectDriverDefaultQos(qosInfo);
     }
 }
@@ -595,7 +579,7 @@ TEST_P(ZeroGraphQosTest, QosSetBeforeInitializeIsReplacedByTheInitializationConf
         OV_ASSERT_NO_THROW(graph->initialize(createConfig(sharedCommonQueue, ov::QoS::UTILITY)));
 
         ov::QoSInfo qosInfo{};
-        OV_ASSERT_NO_THROW(qosInfo = graph->get_qos_info(createParams(sharedCommonQueue)));
+        OV_ASSERT_NO_THROW(qosInfo = graph->get_qos_info());
         expectRequestedQos(qosInfo);
         expectDescriptorQos(graph, ZE_COMMAND_QUEUE_QOS_EXT_UTILITY);
     }
@@ -610,8 +594,8 @@ TEST_P(ZeroGraphQosTest, QosOfOneGraphDoesNotAffectAnother) {
 
         OV_ASSERT_NO_THROW(graph->set_qos(ov::QoS::ECO));
 
-        expectRequestedQos(graph->get_qos_info(createParams(sharedCommonQueue)));
-        expectDriverDefaultQos(otherGraph->get_qos_info(createParams(sharedCommonQueue)));
+        expectRequestedQos(graph->get_qos_info());
+        expectDriverDefaultQos(otherGraph->get_qos_info());
     }
 }
 
@@ -633,17 +617,17 @@ TEST_P(ZeroGraphQosTest, ModelPriorityChangeAfterInitializeKeepsQos) {
         OV_ASSERT_NO_THROW(graph->set_qos(ov::QoS::ECO));
         for (auto priority : {ov::hint::Priority::HIGH, ov::hint::Priority::LOW, ov::hint::Priority::MEDIUM}) {
             OV_ASSERT_NO_THROW(graph->set_model_priority(priority));
-            EXPECT_TRUE(graph->get_qos_info(createParams(sharedCommonQueue)).is_overridden)
+            EXPECT_TRUE(graph->get_qos_info().is_overridden)
                 << "sharedCommonQueue=" << sharedCommonQueue << " priority=" << priority;
         }
 
         // Priority first, then QoS, then priority again.
         OV_ASSERT_NO_THROW(graph->set_model_priority(ov::hint::Priority::HIGH));
         OV_ASSERT_NO_THROW(graph->set_qos(ov::QoS::UTILITY));
-        EXPECT_TRUE(graph->get_qos_info(createParams(sharedCommonQueue)).is_overridden)
+        EXPECT_TRUE(graph->get_qos_info().is_overridden)
             << "sharedCommonQueue=" << sharedCommonQueue;
         OV_ASSERT_NO_THROW(graph->set_model_priority(ov::hint::Priority::LOW));
-        EXPECT_TRUE(graph->get_qos_info(createParams(sharedCommonQueue)).is_overridden)
+        EXPECT_TRUE(graph->get_qos_info().is_overridden)
             << "sharedCommonQueue=" << sharedCommonQueue;
     }
 }

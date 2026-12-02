@@ -1048,6 +1048,12 @@ TEST_P(DisableIdleMemoryPruningPropertyTests, MergedConfigurationDoesNotChangeTh
     ASSERT_FALSE(propertiesManager->getProperty(ov::intel_npu::disable_idle_memory_prunning.name()).as<bool>());
 }
 
+// CommandQueueParams is a protected detail of the graphs; re-expose it for testing only.
+struct CommandQueueParamsAccessor : ::intel_npu::IGraph {
+    using IGraph::CommandQueueParams;
+};
+using CommandQueueParams = CommandQueueParamsAccessor::CommandQueueParams;
+
 // QOS is registered only when the driver exposes the command queue QoS extension. It is a write-only runtime option.
 class QosPropertyTests : public PropertiesManagerTests {
 protected:
@@ -1131,7 +1137,7 @@ TEST_P(QosPropertyTests, IsKeptByTheMergedConfigurationOnEveryPath) {
             ASSERT_EQ(config.get<::intel_npu::QOS>(), level);
             ASSERT_TRUE(unknownProperties.empty());
 
-            const auto commandQueueParams = ::intel_npu::CommandQueueParams::from_config(config);
+            const auto commandQueueParams = CommandQueueParams::from_config(config);
             ASSERT_TRUE(commandQueueParams.qos.has_value());
             ASSERT_EQ(commandQueueParams.qos.value(), level);
         }
@@ -1144,7 +1150,7 @@ TEST_P(QosPropertyTests, IsNotForwardedToTheCommandQueueWhenNotRequested) {
         propertiesManager->getMergedConfigAndUnknownProperties({}, ::intel_npu::ConfigMergeMode::Compile);
 
     ASSERT_FALSE(config.has<::intel_npu::QOS>());
-    ASSERT_FALSE(::intel_npu::CommandQueueParams::from_config(config).qos.has_value());
+    ASSERT_FALSE(CommandQueueParams::from_config(config).qos.has_value());
 }
 
 // DEVICE_ARCHITECTURE must always report the name of the resolved device, no matter how DEVICE_ID identifies it.

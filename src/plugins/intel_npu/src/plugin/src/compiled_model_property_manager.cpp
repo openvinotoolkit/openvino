@@ -276,14 +276,19 @@ void CompiledModelPropertyManager::registerProperties() {
         }
     );
 
+    // QOS_INFO is reported by the command queue the graph uses for execution, so a deferred graph initialization
+    // (DEFER_WEIGHTS_LOAD or CREATE_EXECUTOR disabled) must be completed before querying it
     register_property(ov::qos_info.name(), true, ov::PropertyMutability::RO,
         [this, isQosSupportedByGraph](const ov::AnyMap&) {
             // The QOS option is registered only when the driver supports the command queue QoS extension
             return _config.hasOpt(ov::qos.name()) && _device != nullptr && isQosSupportedByGraph();
         },
         [this](const ov::AnyMap&) -> ov::Any {
-            OPENVINO_ASSERT(_graph != nullptr, "QOS info is not available because the graph was not created");
-            return _graph->get_qos_info(CommandQueueParams::from_config(_config));
+            OPENVINO_ASSERT(_graph != nullptr, "QOS is not available because the graph was not created");
+            if (!_graph->init_completed()) {
+                _graph->initialize(_config);
+            }
+            return _graph->get_qos_info();
         },
         readOnlySetter
     );

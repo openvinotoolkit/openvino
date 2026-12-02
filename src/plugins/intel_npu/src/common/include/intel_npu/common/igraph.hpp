@@ -35,20 +35,6 @@ constexpr const char* to_string(GraphKind kind) noexcept {
     return "unknown";
 }
 
-/**
- * @brief The subset of the configuration needed to create the command queue of a graph.
- */
-struct CommandQueueParams {
-    ov::hint::Priority modelPriority = ov::hint::Priority::MEDIUM;
-    std::optional<ov::WorkloadType> workloadType = std::nullopt;
-    std::optional<ov::QoS> qos = std::nullopt;
-    bool turbo = false;
-    bool runInferencesSequentially = false;
-    bool sharedCommonQueue = false;
-
-    static CommandQueueParams from_config(const Config& config);
-};
-
 class IGraph : public std::enable_shared_from_this<IGraph> {
 public:
     IGraph() = default;
@@ -105,7 +91,7 @@ public:
     virtual CommandQueueDesc get_command_queue_desc() const;
     virtual void set_workload_type(const ov::WorkloadType workloadType);
     virtual void set_qos(const ov::QoS qos);
-    virtual ov::QoSInfo get_qos_info(const CommandQueueParams& commandQueueParams) const;
+    virtual ov::QoSInfo get_qos_info() const;
     virtual void set_model_priority(const ov::hint::Priority modelPriority);
 
     std::mutex& get_mutex() {
@@ -145,6 +131,20 @@ public:
     virtual std::optional<std::string_view> get_compatibility_descriptor() const;
 
 protected:
+    /**
+     * @brief The subset of the configuration needed to create the command queue of a graph.
+     */
+    struct CommandQueueParams {
+        ov::hint::Priority modelPriority = ov::hint::Priority::MEDIUM;
+        std::optional<ov::WorkloadType> workloadType = std::nullopt;
+        std::optional<ov::QoS> qos = std::nullopt;
+        bool turbo = false;
+        bool runInferencesSequentially = false;
+        bool sharedCommonQueue = false;
+
+        static CommandQueueParams from_config(const Config& config);
+    };
+
     virtual void initialize_impl(const Config& config);
 
     // Used to protect graph initialization (including zero pipeline creation) in the graph. Initialization should
