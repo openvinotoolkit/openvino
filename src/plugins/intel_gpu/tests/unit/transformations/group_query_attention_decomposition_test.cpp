@@ -494,10 +494,10 @@ TEST(GQADecompositionTest, padded_query_uses_stateless_kv_present_length) {
 
     ASSERT_EQ(statelesskvs.size(), 2u);
     for (const auto& stateless_kv : statelesskvs) {
-        ASSERT_EQ(stateless_kv->get_input_size(), 4u);
-        // Input 2 is the total seqlens (present length); input 3 is query_seqlens as cur_len.
+        ASSERT_EQ(stateless_kv->get_input_size(), 5u);
         EXPECT_TRUE(ov::is_type<ov::op::v1::Reshape>(stateless_kv->input_value(2).get_node())) << "StatelessKV present length is not the total seqlens_1d";
         EXPECT_EQ(stateless_kv->input_value(3).get_node_shared_ptr(), parameters.back()) << "StatelessKV cur_len is not query_seqlens";
+        EXPECT_EQ(stateless_kv->input_value(4).get_node_shared_ptr(), parameters.at(6)) << "StatelessKV total_seq_len is not total_sequence_length";
     }
 }
 

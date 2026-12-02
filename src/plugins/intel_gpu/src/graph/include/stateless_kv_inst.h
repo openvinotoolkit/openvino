@@ -81,7 +81,7 @@ public:
 
     std::vector<size_t> get_shape_infer_dependencies() const override {
         if (get_primitive()->has_cur_len()) {
-            return {2, 3};
+            return {2, 3, 4};
         }
         return {2};
     }

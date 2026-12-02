@@ -218,14 +218,19 @@ std::vector<layout> stateless_kv_inst::calc_output_layouts(const stateless_kv_no
     ov::intel_gpu::op::StatelessKV op;
     op.set_output_size(2);
     op.set_concat_axis(concat_axis);
-    op.set_is_seq_len_present_len(desc->is_seq_len_present_len);
     op.set_window_size(desc->window_size);
     op.set_sliding_window_cache(desc->sliding_window_cache);
+    op.set_force_no_growth(desc->force_no_growth);
     const auto runtime_state = stateless_kv_inst::compute_runtime_state(impl_param, *desc);
     if (runtime_state) {
-        op.set_update_offset(runtime_state->get_new_in_present_offset());
-        op.set_is_capacity_overflow(runtime_state->is_capacity_overflow());
         op.set_past_seq_len(runtime_state->past_seq_len);
+    }
+    const bool has_query_seqlens = desc->has_cur_len();
+    op.set_has_query_seqlens(has_query_seqlens);
+    if (has_query_seqlens && !desc->sliding_window_cache) {
+        if (const auto total_len_mem = impl_param.memory_deps.find(4); total_len_mem != impl_param.memory_deps.end()) {
+            op.set_total_seq_len(read_len_value(total_len_mem->second, impl_param));
+        }
     }
 
     auto output_shapes = shape_infer(&op, input_shapes);

@@ -133,13 +133,18 @@ GroupQueryAttentionDecomposition::KVCacheOutputs GroupQueryAttentionDecompositio
     KVCacheOutputs outputs;
     const bool sliding_window = node->get_sliding_window_cache();
     const int64_t local_window_size = node->get_local_window_size();
-    std::optional<ov::Output<ov::Node>> cur_seq_len;
-    if (query_seqlens) {
-        cur_seq_len = node->input_value(static_cast<size_t>(ov::op::internal::GroupQueryAttentionInputs::QUERY_SEQLENS));
-    }
     const auto make_stateless_kv = [&](const ov::Output<ov::Node>& past, const ov::Output<ov::Node>& current, int64_t concat_axis) {
         if (query_seqlens) {
-            return register_new_node<op::StatelessKV>(past, current, seqlens_1d, *cur_seq_len, concat_axis, true, local_window_size, sliding_window);
+            using GQAInputs = ov::op::internal::GroupQueryAttentionInputs;
+            return register_new_node<op::StatelessKV>(past,
+                                                      current,
+                                                      seqlens_1d,
+                                                      node->input_value(static_cast<size_t>(GQAInputs::QUERY_SEQLENS)),
+                                                      node->input_value(static_cast<size_t>(GQAInputs::TOTAL_SEQUENCE_LENGTH)),
+                                                      concat_axis,
+                                                      true,
+                                                      local_window_size,
+                                                      sliding_window);
         }
         return register_new_node<op::StatelessKV>(past, current, seqlens_1d, concat_axis, true, local_window_size, sliding_window);
     };
