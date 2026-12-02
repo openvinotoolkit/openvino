@@ -575,6 +575,33 @@ class TorchScriptPythonDecoder(TorchDecoderBase):
                     return pt_value is None
         return False
 
+    def get_attribute(self, name):
+        if name == "module_extension_tuple_size":
+            # -1 means ModuleExtension tuple adaptation does not apply.
+            if not isinstance(self.graph_element, torch.Node):
+                return OVAny(-1)
+
+            extension = self.get_op_extension()
+            if extension is None or not isinstance(extension[1], ModuleExtension):
+                return OVAny(-1)
+            
+            if len(self.raw_outputs) != 1:
+                return OVAny(-1)
+
+            output_type = self.raw_outputs[0].type()
+            if not isinstance(output_type, torch.TupleType):
+                return OVAny(-1)
+
+            elements = output_type.elements()
+            if not all(isinstance(element, torch.TensorType) for element in elements):
+                raise RuntimeError(
+                    "ModuleExtension tuple adaptation supports only flat tuples of tensors"
+                )
+
+            return OVAny(len(elements))
+        else:
+            return super().get_attribute(name)
+
     def get_input_sequences(self) -> dict:
         if (isinstance(self.graph_element, torch.Node)
                 and self.graph_element.kind() in ("prim::ListUnpack", "prim::TupleUnpack")):

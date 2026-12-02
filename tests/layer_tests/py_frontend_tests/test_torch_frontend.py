@@ -444,6 +444,107 @@ def test_module_extension():
         "Parameter", "Sin", "Result"]
 
 
+def test_module_extension_multiple_outputs():
+    import openvino as ov
+    from openvino.frontend.pytorch import ModuleExtension, ConversionExtension
+
+    class SplitModule(torch.nn.Module):
+        def forward(self, x):
+            return torch.chunk(x, 2, dim=0)
+
+    class ModelWithMultipleOutputs(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.split_module = SplitModule()
+            self.relu_module = torch.nn.ReLU()
+
+        def forward(self, x):
+            part1, part2 = self.split_module(x)
+            return self.relu_module(part1), self.relu_module(part2)
+
+    def convert_split(context):
+        return ops.split(context.get_input(0), ops.constant(0, dtype=np.int64), 2).outputs()
+
+    model = ModelWithMultipleOutputs().eval()
+    example = torch.arange(-6, 6, dtype=torch.float32).reshape(2, 6).transpose(0, 1)
+    expected = model(example)
+    converted = ov.convert_model(
+        model, example_input=(example,), dynamo=False,
+        extension=[ModuleExtension(SplitModule, "SplitOp"), ConversionExtension("SplitOp", convert_split)])
+
+    assert len(converted.outputs) == 2
+    actual_ops = [node.get_type_name() for node in converted.get_ordered_ops()]
+    assert actual_ops.count("Split") == 1
+    assert not {"Concat", "Reshape", "Slice"}.intersection(actual_ops)
+
+    compiled = ov.compile_model(converted, "CPU", default_cfg)
+    result = compiled((example.numpy(),))
+    for index, reference in enumerate(expected):
+        np.testing.assert_array_equal(result[index], reference.numpy())
+
+
+def test_module_extension_singleton_tuple():
+    import openvino as ov
+    from openvino.frontend.pytorch import ModuleExtension, ConversionExtension
+
+    class TupleModule(torch.nn.Module):
+        def forward(self, x):
+            return (-x,)
+
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.tuple_module = TupleModule()
+
+        def forward(self, x):
+            value, = self.tuple_module(x)
+            return torch.relu(value)
+
+    def convert_tuple(context):
+        return ops.negative(context.get_input(0)).outputs()
+
+    model = Model().eval()
+    example = torch.tensor([-2.0, 1.0, -3.0])
+    expected = model(example)
+    converted = ov.convert_model(
+        model, example_input=(example,), dynamo=False,
+        extension=[ModuleExtension(TupleModule, "TupleOp"), ConversionExtension("TupleOp", convert_tuple)])
+
+    assert len(converted.outputs) == 1
+    compiled = ov.compile_model(converted, "CPU", default_cfg)
+    result = compiled((example.numpy(),))
+    np.testing.assert_array_equal(result[0], expected.numpy())
+
+
+@pytest.mark.parametrize("num_outputs", [1, 3])
+def test_module_extension_tuple_output_count_mismatch(num_outputs):
+    import openvino as ov
+    from openvino.frontend import OpConversionFailure
+    from openvino.frontend.pytorch import ModuleExtension, ConversionExtension
+
+    class SplitModule(torch.nn.Module):
+        def forward(self, x):
+            return torch.chunk(x, 2, dim=0)
+
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.split_module = SplitModule()
+
+        def forward(self, x):
+            part1, part2 = self.split_module(x)
+            return part1 + part2
+
+    def convert_split(context):
+        return ops.split(context.get_input(0), ops.constant(0, dtype=np.int64), num_outputs).outputs()
+
+    message = f"ModuleExtension tuple result expects 2 tensor outputs, but converter returned {num_outputs}\\."
+    with pytest.raises(OpConversionFailure, match=message):
+        ov.convert_model(
+            Model().eval(), example_input=(torch.arange(6, dtype=torch.float32),), dynamo=False,
+            extension=[ModuleExtension(SplitModule, "SplitOp"), ConversionExtension("SplitOp", convert_split)])
+
+
 def test_multiple_module_extension():
     from openvino.frontend.pytorch.ts_decoder import TorchScriptPythonDecoder
     from openvino.frontend.pytorch import ModuleExtension
