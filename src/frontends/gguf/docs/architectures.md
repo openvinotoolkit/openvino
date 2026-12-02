@@ -37,7 +37,7 @@ residual and output ordering; the shared sublayer methods do not assemble those.
 | [`blocks/`](../src/builder/blocks) | Reusable fragments: `common`, `ffn` (dense/GeGLU/MoE), `attention`, `gated_delta_net`, `qkv_repack` |
 | [`decoder_config.hpp`](../src/builder/decoder_config.hpp) | Per-architecture detection and per-layer accessors |
 | [`arch/decoder_builder.cpp`](../src/builder/arch/decoder_builder.cpp) | Decoder assembly order |
-| [`arch/inkling_builder.cpp`](../src/builder/arch/inkling_builder.cpp) | Inkling 2 depth mixing, relative attention, short convolutions and Mini loop unrolling using shared operation converters |
+| [`arch/inkling_builder.cpp`](../src/builder/arch/inkling_builder.cpp) | Inkling 2 depth mixing, relative attention, short convolutions and Mini loop unrolling, emitted as GGML operations only |
 | [`arch_registry.cpp`](../src/builder/arch_registry.cpp) | The `architectures` catalog returned by `builtin_architectures()` |
 | [`model_kind.hpp`](../src/builder/model_kind.hpp) | Diagnostic family detection for an unclaimed file |
 | [`gguf_builder.cpp`](../src/builder/gguf_builder.cpp) | Parse, resolve the definition, invoke its builder |
@@ -125,6 +125,7 @@ helpers remain internal migration adapters under builder. The topology never rer
 | Scalar scales (minicpm) | `embedding_scale` / `residual_scale` / `logit_scale` |
 | Soft-caps (gemma2/3) | `attn_logit_softcapping` / `final_logit_softcapping` |
 | Sliding-window attention | `attention.sliding_window(_pattern)`, or sinks |
+| NoPE layers | `attention.rope_pattern` (per-layer boolean array or scalar) |
 | Per-layer KV heads | `attention.head_count_kv` as an array |
 
 Attention output gates may provide one sigmoid value per channel or per head.
@@ -143,7 +144,7 @@ Files with an explicit `logit_scale` retain its value.
 
 Per-layer variation goes through `DecoderConfig` accessors, not inline ternaries in `build_layer()`:
 `layer_is_swa`, `layer_is_moe`, `layer_head_size`, `layer_n_head_kv`, `layer_kq_scale`,
-`layer_rope_config` and `is_recurrent_layer`. Extend them for a new per-layer dimension.
+`layer_rope_config`, `layer_has_rope` and `is_recurrent_layer`. Extend them for a new per-layer dimension.
 
 ### Extend the decoder topology
 
@@ -361,7 +362,11 @@ For a missing one, express it exactly with existing nodes or add a converter: ex
 [`ConversionExtension`](extensions.md#add-or-override-an-operation-converter)
 (`ConverterRegisteredAfterLoadInfersBuilderValues` is a working test), or built in through
 [how_to_add_op.md](how_to_add_op.md). Converters are the only operation-support layer: never add a
-builder-specific enum, shape rule or `GgufGraphContext` method. An unsupported quantization format
+builder-specific enum, shape rule or `GgufGraphContext` method. Builders never construct OpenVINO
+operations: inputs, constants and states come from the builder API, and every computation is a
+GGML operation (`GgufGraphContext::node`, or `GraphEmitter::add_op` inside built-ins). A missing
+semantic becomes an `op_case` or converter, so the llama.cpp backend and `ConversionExtension`
+overrides see the same operations. An unsupported quantization format
 belongs to the weight loader in [`src/quant/`](../src/quant).
 
 For state, make previous-state inputs, the update and retained outputs explicit and declare them as
