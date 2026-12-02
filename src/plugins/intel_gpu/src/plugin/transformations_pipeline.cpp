@@ -1136,8 +1136,8 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
                         const auto k = weights.size() == 4 ? weights[2].get_length() * weights[3].get_length() : weights[2].get_length();
                         return (k / scale[2].get_length()) % 32 != 0;
                     };
-                    const auto down = root->get_input_node_ptr(0)->get_input_node_ptr(0)->get_input_node_ptr(0);
-                    const auto activation = down->get_input_node_ptr(0);
+                    auto* const down = root->get_input_node_ptr(0)->get_input_node_ptr(0)->get_input_node_ptr(0);
+                    auto* const activation = down->get_input_node_ptr(0);
                     return unsupported_groups(down) || unsupported_groups(activation->get_input_node_ptr(0)->get_input_node_ptr(0)) ||
                            unsupported_groups(activation->get_input_node_ptr(1));
                 });

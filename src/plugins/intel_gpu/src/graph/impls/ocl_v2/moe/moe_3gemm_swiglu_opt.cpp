@@ -378,7 +378,12 @@ void check_gemv_shape(const RuntimeParams& params) {
     // 4 (or, when the sizes are not multiples of that, 2) elements per lane.
     const size_t min_gs = std::min(gate_up_group_size, down_group_size);
     const bool wide_split = min_gs < 2 * sg && hidden_size % (4 * sg) == 0 && inter_size % (4 * sg) == 0;
-    const size_t fake_gs = wide_split ? 4 * sg : min_gs < 2 * sg ? 2 * sg : std::min(min_gs, size_t{128});
+    size_t fake_gs = std::min(min_gs, size_t{128});
+    if (wide_split) {
+        fake_gs = 4 * sg;
+    } else if (min_gs < 2 * sg) {
+        fake_gs = 2 * sg;
+    }
     // A split iteration loads one group per lane
     const auto fits = [&](size_t group_size) {
         return group_size < fake_gs ? fake_gs % group_size == 0 && group_size % 2 == 0 && fake_gs / group_size <= sg : group_size % fake_gs == 0;
