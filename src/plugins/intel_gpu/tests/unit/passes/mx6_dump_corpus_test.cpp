@@ -210,7 +210,7 @@ memory::ptr fill_f16(engine& eng, const layout& l, int variant) {
     return mem;
 }
 
-void dump_one(engine& eng, const std::string& dir, const std::string& tag, graph_item& g, bool concat, bool dynamic_concat, bool sum) {
+void dump_one(engine& eng, const std::string& dir, const std::string& tag, graph_item& g, bool concat, bool dynamic_concat, bool sum, bool unified = false) {
     ExecutionConfig cfg = get_test_default_config(eng);
     cfg.set_property(ov::intel_gpu::optimize_data(true));
     cfg.set_property(ov::intel_gpu::allow_new_shape_infer(true));
@@ -219,6 +219,9 @@ void dump_one(engine& eng, const std::string& dir, const std::string& tag, graph
     cfg.set_property(ov::intel_gpu::enable_concat_holder_pool(concat));
     cfg.set_property(ov::intel_gpu::enable_dynamic_concat_holder_pool(dynamic_concat));
     cfg.set_property(ov::intel_gpu::enable_sum_root_pool(sum));
+    if (unified) {   // dev3 corpus dimension (finalize forces the P1 switches off in this mode)
+        cfg.set_property(ov::intel_gpu::memory_optimization_mode(ov::intel_gpu::MemoryOptMode::unified_pool));
+    }
 #ifdef GPU_DEBUG_CONFIG
     cfg.set_user_property({ov::intel_gpu::dump_alloc_trace(2)});
 #endif
@@ -277,15 +280,15 @@ TEST(mx6_dump, DISABLED_corpus) {
     }
     struct config_item {
         const char* tag;
-        bool concat, dyn, sum;
+        bool concat, dyn, sum, unified;
     };
-    const std::vector<config_item> configs = {{"legacy", false, false, false}, {"p1bs", true, false, false}, {"p1all", true, true, true}};
+    const std::vector<config_item> configs = {{"legacy", false, false, false, false}, {"p1bs", true, false, false, false}, {"p1all", true, true, true, false}, {"uni", false, false, false, true}};
     const std::vector<std::function<graph_item(engine&)>> makers = {
         [](engine& e) { return tb12_graph(e, true); }, [](engine& e) { return tb12_graph(e, false); }, intersect_graph, fc_chain_graph, fc_chain_mid_graph};
     for (const auto& mk : makers) {
         for (const auto& c : configs) {
             auto g = mk(eng);   // the optimizer rewrites the topology in place: a fresh one per run
-            dump_one(eng, dir, g.name + "." + c.tag, g, c.concat, c.dyn, c.sum);
+            dump_one(eng, dir, g.name + "." + c.tag, g, c.concat, c.dyn, c.sum, c.unified);
         }
     }
 }
