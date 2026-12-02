@@ -1,10 +1,9 @@
 # C++ Review
 
-Applies to every changed `*.cpp`, `*.hpp`, `*.h`, and `*.inl` file, together with the owning component reference. Check
-the language requirements of the affected target: the project default is set in the developer package compile flags
-(`cmake/developer_package/compile_flags/os_flags.cmake`), a target may override it, and headers consumed by external
-code follow what the installed package promises. Do not flag a language feature the target already builds with.
-Formatting, naming, and clang-format are enforced by tooling, see `ov-ensure-coding-style`; do not report them here.
+Applies to every changed `*.cpp`, `*.hpp`, `*.h`, and `*.inl` file, together with the owning component reference. C++20
+is the minimum language standard: do not ask for alternatives that support older standards, and do not flag C++20
+features. Formatting, naming, and clang-format are enforced by tooling, see `ov-ensure-coding-style`; do not report
+them here.
 
 The rules describe patterns, not specific classes or functions. When a rule refers to "the project's" macro, helper, or
 type, find it by reading the surrounding code and the component guide; do not assume a name.
@@ -55,7 +54,8 @@ Search the diff for these tokens and inspect each hit: `auto `, `for (`, `std::s
   lifetime or create a reference cycle.
 - A view or borrowed handle states the object whose lifetime it depends on. Pass data explicitly, not through
   thread-local or hidden global state.
-- Do not use an object after it was moved from; after a move the source is only assigned or destroyed. A forwarding
+- Do not use a moved-from object in a way that assumes its value or has a precondition the move may have broken;
+  assigning, destroying, or calling operations without preconditions (such as `clear()`) is fine. A forwarding
   reference is passed on with `std::forward`, not `std::move`.
 
 ### Initialization and object invariants (Coverity UNINIT_CTOR, UNINIT, UNCAUGHT_EXCEPT)
@@ -80,16 +80,19 @@ Search the diff for these tokens and inspect each hit: `auto `, `for (`, `std::s
   dereferenced.
 - Arithmetic on sizes, offsets, and element-count products uses an unsigned size type and checks overflow before the
   operation, with the project's overflow-checked helpers if they exist (search the utility headers before writing one).
-  A product that feeds an allocation or index is the typical defect. Division and modulo guard zero.
+  A product that feeds an allocation or index is the typical defect. Integer division and modulo guard zero; floating
+  point division follows the operation's numerical contract.
 - No comparison or subtraction of mixed signed and unsigned types (`size_t - int`, `i < v.size() - 1` on an empty `v`);
   no sizes in `int`. Narrowing conversions use `static_cast` after a range check, never C-style casts.
 - Shift counts are below the bit width and the operand is unsigned. Bit manipulation uses fixed-width unsigned types.
 - Sub-byte and custom element types (4-bit, 3-bit, 8-bit float, bfloat): byte sizes come from the type's own size
   helper, not from `elements * bits / 8`; values of dynamic or undefined element type are checked before use.
-- Floating point: no `==` on computed values; conversions between float formats consider NaN, infinity, subnormals,
-  signed zero, and double rounding.
-- `reinterpret_cast` and pointer arithmetic need an alignment and aliasing justification; `const_cast` to modify is a
-  defect; `memcpy` and `memset` are only for trivially copyable types and use `sizeof` of the right object.
+- Floating point: no `==` to test approximate equality of computed results; exact comparison is correct for exact-zero
+  guards, sentinel values, and equality an operation requires. Conversions between float formats consider NaN,
+  infinity, subnormals, signed zero, and double rounding.
+- `reinterpret_cast` and pointer arithmetic need an alignment and aliasing justification (use `std::bit_cast` for type
+  punning); `const_cast` to modify is a defect; `memcpy` and `memset` are only for trivially copyable types and use
+  `sizeof` of the right object.
 
 ### Errors and exceptions (Coverity CHECKED_RETURN)
 
@@ -127,14 +130,14 @@ Search the diff for these tokens and inspect each hit: `auto `, `for (`, `std::s
 - A large or memory-owning value (string, container, map, callable, shape or tensor-like type) passed by value to a
   function that only reads it: take `const T&` (or a non-owning view where one exists). If the function stores it, take
   by value and `std::move` it into the member (constructors and setters).
-- The last use of a local, a by-value parameter, or a temporary that is passed on or stored is `std::move`d: `m_x =
-  std::move(x);`, `vec.push_back(std::move(item));`, `return Result{std::move(a), std::move(b)};`. Check member
-  initializer lists and `emplace_back` calls.
+- The last use of an lvalue (a local or by-value parameter) that is passed on or stored is `std::move`d: `m_x =
+  std::move(x);`, `vec.push_back(std::move(item));`, `return Result{std::move(a), std::move(b)};`. Do not wrap a
+  prvalue temporary or a returned local in `std::move`. Check member initializer lists and `emplace_back` calls.
 - Moves that do nothing or hurt: `std::move` on a `const` object (silently copies), and `return std::move(local);`
   (blocks copy elision).
 - Captures: `[=]` and `[x]` copy each captured object into the closure; capture large objects by move (`[x =
   std::move(x)]`) or by reference when the closure does not outlive them. `[=]` also captures `this` implicitly
-  (deprecated in C++20); write `[this]` when that is the intent.
+  (deprecated); write `[this]` when that is the intent.
 - Return containers and similar values by value; do not return `const` values. Do not build a temporary only to copy it
   into its final object when the data can be written in place.
 - In loops: hoist containers and strings that are rebuilt each iteration; `reserve` before `push_back` when the size is
@@ -157,10 +160,14 @@ Search the diff for these tokens and inspect each hit: `auto `, `for (`, `std::s
   casts. Single-argument constructors are `explicit`; overrides use `override` without repeating `virtual`; classes not
   meant for inheritance are `final`.
 - Prefer `if constexpr` for body-level dispatch when it is equivalent to `enable_if` or tag dispatch; keep constraints
-  that decide overload participation, detection, or specialization selection. Use the project's variant-visitor helper
-  for `std::visit` if it exists, and structured bindings and `if`/`switch` initializers where they narrow scope.
+  (`requires` or `enable_if`) that decide overload participation, detection, or specialization selection. Use the
+  project's variant-visitor helper for `std::visit` if it exists, and structured bindings and `if`/`switch`
+  initializers where they narrow scope.
 - Standard algorithms where they state the intent (`std::any_of`, `std::find_if`, `std::copy_n`, `std::equal`,
-  `std::iota`, `std::fill_n`). `std::accumulate` with a non-fundamental accumulator copies it on each iteration.
+  `std::iota`, `std::fill_n`), including their range versions.
+- Prefer C++20 facilities where they replace manual code: `std::bit_cast` for type punning, `std::span` for
+  pointer-and-size pairs, `contains()` for membership tests, `starts_with` and `ends_with` for prefix and suffix checks,
+  `std::erase_if` for conditional erasure, and `std::cmp_*` for intended mixed signed and unsigned comparison.
 - `std::string_view` for read-only strings, `std::filesystem::path` or the project's path type for paths,
   `std::optional` instead of sentinel values and out parameters, `std::array` for fixed sizes. No `std::endl` in loops.
 - No inheritance from STL containers and no `using namespace` in headers. Add declarations to `std` only where the

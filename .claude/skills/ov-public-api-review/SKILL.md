@@ -50,8 +50,8 @@ Record the base and head SHAs. Read the PR description. Treat author explanation
    and stop with verdict "None".
 2. **Classify each change** with [breaking-changes.md](references/breaking-changes.md).
 3. **Check consumers and mitigation.** Who calls, overrides, or implements it? Is there a deprecation with a removal
-   release, a preserved old path, a test of the old path, or a documented opt-in? The mitigation must be in the diff,
-   not only in the description.
+   release, a preserved old path, a test of the old path, or a documented opt-in? Verify the mitigation at the reviewed
+   head, including unchanged code and tests; a description alone is not evidence.
 4. **Challenge each candidate.** Name the consumer, the mechanism, and the counterevidence (not exported, no consumer,
    old path kept). Report a break only when the mechanism is shown; otherwise report a risk.
 5. **Give the verdict.**

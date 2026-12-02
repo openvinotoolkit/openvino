@@ -19,8 +19,10 @@ Existing client code stops compiling or changes meaning.
 - **Enumerations:** removed or renamed enumerators; an added enumerator breaks exhaustive `switch` under
   warnings-as-errors.
 - **Macros and constants:** renamed, removed, or changed value or type.
-- **Header requirements:** a newer language standard, a new include path, a new third-party header, or a transitive
-  include that clients relied on is gone.
+- **Header requirements:** a language standard newer than the project baseline, a new include path, a new third-party
+  header, or a transitive include that clients relied on is gone.
+- **Visibility:** an export macro removed from, or missing on, an out-of-line symbol that clients call. Symbols are
+  hidden by default, so unchanged client source fails to link after a rebuild.
 
 ## 2. Binary compatibility
 
@@ -40,8 +42,8 @@ where a change makes already built clients fail or behave inconsistently, and wh
 - **Layout:** added, removed, or reordered data members; changed member types, alignment, or size of a type that
   clients allocate, embed, or pass by value; changed base classes.
 - **Virtual interface:** added, removed, reordered, or re-signed virtual functions; changed destructor virtualness.
-- **Symbols:** a changed mangled name (namespace, parameter types, constness, exception specification); removed export
-  visibility; a function moved between exported and header-inline.
+- **Symbols:** a changed mangled name (namespace, parameter types, constness, exception specification); a function moved
+  between exported and header-inline.
 - **Code compiled into clients:** a changed body of a header-inline function, template, `constexpr` function, or
   default argument. Old clients keep the old code, so old and new behavior can coexist.
 - **Standard-library types** added to exported signatures or layouts.
