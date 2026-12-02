@@ -78,7 +78,7 @@ void namespace_model_variables(const std::shared_ptr<ov::Model>& model, const st
     OPENVINO_ASSERT(!prefix.empty(), "[GGUF] empty MTP variable prefix");
     const auto variables = model->get_variables();
     ov::op::util::VariableVector renamed_variables;
-    std::unordered_map<ov::op::util::Variable::Ptr, ov::op::util::Variable::Ptr> replacements;
+    std::unordered_map<const ov::op::util::Variable*, size_t> replacements;
     for (const auto& variable : variables) {
         auto info = variable->get_info();
         if (restore) {
@@ -89,18 +89,19 @@ void namespace_model_variables(const std::shared_ptr<ov::Model>& model, const st
         } else {
             info.variable_id = prefix + info.variable_id;
         }
-        auto renamed = std::make_shared<ov::op::util::Variable>(info);
-        OPENVINO_ASSERT(replacements.emplace(variable, renamed).second, "[GGUF] duplicate MTP variable");
-        renamed_variables.push_back(std::move(renamed));
+        OPENVINO_ASSERT(replacements.emplace(variable.get(), renamed_variables.size()).second,
+                        "[GGUF] duplicate MTP variable");
+        renamed_variables.push_back(std::make_shared<ov::op::util::Variable>(info));
     }
     for (const auto& node : model->get_ordered_ops()) {
         const auto variable_op = std::dynamic_pointer_cast<ov::op::util::VariableExtension>(node);
         if (!variable_op)
             continue;
-        const auto found = replacements.find(variable_op->get_variable());
+        const auto found = replacements.find(variable_op->get_variable().get());
         OPENVINO_ASSERT(found != replacements.end(), "[GGUF] MTP operation references an unregistered variable");
-        variable_op->set_variable(found->second);
-        const auto& id = found->second->get_info().variable_id;
+        const auto& renamed = renamed_variables[found->second];
+        variable_op->set_variable(renamed);
+        const auto& id = renamed->get_info().variable_id;
         if (variable_op->get_variable_id() != id) {
             // Older state operations keep the ID in an attribute rather than in the Variable.
             VariableIdVisitor visitor(id);
