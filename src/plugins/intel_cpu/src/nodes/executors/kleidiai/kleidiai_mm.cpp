@@ -69,7 +69,7 @@ bool MatMulKleidiAIExecutor::supports(const FCConfig& config) {
     }
 
     if (weiPrec == element::f32) {
-        return hasArmISASupport(ArmISA::SME2);
+        return true;
     }
 
     return useDynamicQuantizationImpl(config.attrs, config.descs.at(ARG_WEI));

@@ -4,6 +4,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <cmath>
 #include <limits>
 #include <memory>
 #include <string_view>
@@ -231,6 +232,67 @@ protected:
 };
 
 #    if defined(OPENVINO_ARCH_ARM) || defined(OPENVINO_ARCH_ARM64)
+class KleidiAIFCLegacyFallbackTest : public KleidiAIFCFixture<bool> {};
+
+TEST_F(KleidiAIFCLegacyFallbackTest, SelectsLegacyNeonForRankFiveActivations) {
+    if (ov::with_cpu_arm_sme2()) {
+        GTEST_SKIP() << "Test requires the non-SME2 KleidiAI path";
+    }
+    if (!hasArmISASupport(ArmISA::ASIMD)) {
+        GTEST_SKIP() << "ASIMD is not available";
+    }
+
+    constexpr size_t n = 17;
+    constexpr size_t k = 64;
+    constexpr size_t m = 24;
+    auto weights = makeKleidiAIFCMemory(engine, makeKleidiAIFCDesc(ov::element::f32, {n, k}));
+    auto* weightData = weights->getDataAs<float>();
+    for (size_t col = 0; col < n; ++col) {
+        for (size_t reduction = 0; reduction < k; ++reduction) {
+            weightData[col * k + reduction] = kleidiAIFCWeightValue(col, reduction);
+        }
+    }
+    auto source = makeKleidiAIFCMemory(engine, makeKleidiAIFCDesc(ov::element::f32, {2, 2, 2, 3, k}));
+    auto destination = makeKleidiAIFCMemory(engine, makeKleidiAIFCDesc(ov::element::f32, {2, 2, 2, 3, n}));
+    auto bias = makeKleidiAIFCMemory(engine, std::make_shared<EmptyMemoryDesc>());
+    auto* sourceData = source->getDataAs<float>();
+    for (size_t row = 0; row < m; ++row) {
+        for (size_t reduction = 0; reduction < k; ++reduction) {
+            sourceData[row * k + reduction] = kleidiAIFCInputValue(row, reduction);
+        }
+    }
+
+    FCAttrs attrs;
+    MemoryDescArgs descs;
+    descs[ARG_SRC] = source->getDescPtr();
+    descs[ARG_WEI] = weights->getDescPtr();
+    descs[ARG_BIAS] = bias->getDescPtr();
+    descs[ARG_DST] = destination->getDescPtr();
+    const auto suitableImplementations = ExecutorFactory<FCAttrs>::filter(attrs, descs);
+    ASSERT_FALSE(suitableImplementations.empty());
+    EXPECT_STREQ(suitableImplementations.front().get().name(), "fullyconnected_kleidiai");
+
+    MemoryArgs memory;
+    memory[ARG_SRC] = source;
+    memory[ARG_WEI] = weights;
+    memory[ARG_BIAS] = bias;
+    memory[ARG_DST] = destination;
+    MatMulKleidiAIExecutor executor(attrs, memory, executorContext);
+    ASSERT_TRUE(executor.update(memory));
+    executor.execute(memory);
+
+    const auto* actual = destination->getDataAs<float>();
+    for (size_t row = 0; row < m; ++row) {
+        for (size_t col = 0; col < n; ++col) {
+            float expected = 0.0F;
+            for (size_t reduction = 0; reduction < k; ++reduction) {
+                expected += kleidiAIFCInputValue(row, reduction) * kleidiAIFCWeightValue(col, reduction);
+            }
+            EXPECT_NEAR(actual[row * n + col], expected, 1.0e-4F);
+        }
+    }
+}
+
 class KleidiAIFCInfinityTest : public KleidiAIFCFixture<bool> {};
 
 TEST_F(KleidiAIFCInfinityTest, SME2F32PreservesInfiniteOutputsForGemvAndGemm) {
@@ -268,6 +330,88 @@ TEST_F(KleidiAIFCInfinityTest, SME2F32PreservesInfiniteOutputsForGemvAndGemm) {
         for (size_t row = 0; row < m; ++row) {
             EXPECT_EQ(actual[row * n], positiveInfinity);
             EXPECT_EQ(actual[row * n + 1], negativeInfinity);
+        }
+    }
+}
+
+enum class KleidiAIFCNanSource { Activation, Weights, Bias };
+
+class KleidiAIFCNanPropagationTest : public KleidiAIFCFixture<bool> {};
+
+TEST_F(KleidiAIFCNanPropagationTest, PreservesNaNsForGemvAndGemm) {
+    if (!ov::with_cpu_arm_sme2()) {
+        GTEST_SKIP() << "SME2 is not available";
+    }
+
+    constexpr size_t n = 17;
+    constexpr size_t k = 64;
+    constexpr size_t nanWeightK = 5;
+    constexpr size_t nanWeightN = 3;
+    constexpr size_t nanBiasN = 7;
+    const float quietNan = std::numeric_limits<float>::quiet_NaN();
+
+    for (const size_t m : {1, 2}) {
+        for (const auto nanSource :
+             {KleidiAIFCNanSource::Activation, KleidiAIFCNanSource::Weights, KleidiAIFCNanSource::Bias}) {
+            SCOPED_TRACE(::testing::Message() << "M=" << m << ", nanSource=" << static_cast<int>(nanSource));
+            auto weights = makeKleidiAIFCMemory(engine, makeKleidiAIFCDesc(ov::element::f32, {k, n}));
+            auto* weightData = weights->getDataAs<float>();
+            for (size_t reduction = 0; reduction < k; ++reduction) {
+                for (size_t col = 0; col < n; ++col) {
+                    weightData[reduction * n + col] = kleidiAIFCWeightValue(col, reduction);
+                }
+            }
+            auto bias = makeKleidiAIFCMemory(engine, makeKleidiAIFCDesc(ov::element::f32, {n}));
+            auto* biasData = bias->getDataAs<float>();
+            for (size_t col = 0; col < n; ++col) {
+                biasData[col] = kleidiAIFCBiasValue(col);
+            }
+            auto srcMemory = makeKleidiAIFCMemory(engine, makeKleidiAIFCDesc(ov::element::f32, {m, k}));
+            auto* src = srcMemory->getDataAs<float>();
+            for (size_t row = 0; row < m; ++row) {
+                for (size_t reduction = 0; reduction < k; ++reduction) {
+                    src[row * k + reduction] = kleidiAIFCInputValue(row, reduction);
+                }
+            }
+
+            if (nanSource == KleidiAIFCNanSource::Activation) {
+                src[2] = quietNan;
+            } else if (nanSource == KleidiAIFCNanSource::Weights) {
+                weightData[nanWeightK * n + nanWeightN] = quietNan;
+            } else {
+                biasData[nanBiasN] = quietNan;
+            }
+
+            MemoryPtr lhsPackedMemory;
+            kai_common::uKernel<kai_common::KAIKernelTag::F32_SME2_MOPA> kernel(n, k, lhsPackedMemory);
+            auto rhsPackedMemory =
+                makeKleidiAIFCMemory(engine, makeKleidiAIFCDesc(ov::element::u8, {kernel.get_rhsPackedSize()}));
+            kernel.packData(false, weights, bias, true, nullptr, rhsPackedMemory);
+            if (m > 1) {
+                const size_t lhsPackedSize = kernel.getLHSPackedSize(m);
+                ASSERT_GT(lhsPackedSize, 0U);
+                lhsPackedMemory = makeKleidiAIFCMemory(engine, makeKleidiAIFCDesc(ov::element::u8, {lhsPackedSize}));
+            }
+            auto dstMemory = makeKleidiAIFCMemory(engine, makeKleidiAIFCDesc(ov::element::f32, {m, n}));
+            kernel.execute(cpuParallel, m, k, dstMemory, srcMemory);
+
+            const auto* actual = dstMemory->getDataAs<float>();
+            for (size_t row = 0; row < m; ++row) {
+                for (size_t col = 0; col < n; ++col) {
+                    const bool shouldBeNan = (nanSource == KleidiAIFCNanSource::Activation && row == 0) ||
+                                             (nanSource == KleidiAIFCNanSource::Weights && col == nanWeightN) ||
+                                             (nanSource == KleidiAIFCNanSource::Bias && col == nanBiasN);
+                    if (shouldBeNan) {
+                        EXPECT_TRUE(std::isnan(actual[row * n + col]));
+                        continue;
+                    }
+                    float expected = kleidiAIFCBiasValue(col);
+                    for (size_t reduction = 0; reduction < k; ++reduction) {
+                        expected += kleidiAIFCInputValue(row, reduction) * kleidiAIFCWeightValue(col, reduction);
+                    }
+                    EXPECT_EQ(actual[row * n + col], expected);
+                }
+            }
         }
     }
 }
