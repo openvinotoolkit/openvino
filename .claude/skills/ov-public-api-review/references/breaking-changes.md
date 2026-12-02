@@ -1,7 +1,8 @@
 # Compatibility Change Catalog
 
-Match each changed declaration or contract to a section. "Strict" items can break the verdict; "Hint" items are advice
-only. Report an item only after a mechanism and an affected consumer are shown; otherwise report it as a risk.
+Match each changed declaration or contract to a section. "Strict" items can raise the verdict to Medium or High;
+"Hint" items are advice only. Report an item only after a mechanism and an affected consumer are shown; otherwise
+report it as a risk.
 
 ## 1. Source compatibility (strict)
 
@@ -19,8 +20,8 @@ Existing client code stops compiling or changes meaning.
 - **Enumerations:** removed or renamed enumerators; an added enumerator breaks exhaustive `switch` under
   warnings-as-errors.
 - **Macros and constants:** renamed, removed, or changed value or type.
-- **Header requirements:** a language standard newer than the project baseline, a new include path, a new third-party
-  header, or a transitive include that clients relied on is gone.
+- **Header requirements:** the header needs a language standard newer than the project baseline, a new include path, or
+  a new third-party header, or it no longer provides a transitive include that clients relied on.
 - **Visibility:** an export macro removed from, or missing on, an out-of-line symbol that clients call. Symbols are
   hidden by default, so unchanged client source fails to link after a rebuild.
 
@@ -28,7 +29,7 @@ Existing client code stops compiling or changes meaning.
 
 ### 2a. C API (strict)
 
-The C API is expected to stay binary compatible.
+Treat the C API as a binary-compatibility boundary.
 
 - Changed struct layout, function signature, enumerator values, or calling convention.
 - Changed ownership or lifetime rules of returned handles and buffers.
@@ -36,8 +37,8 @@ The C API is expected to stay binary compatible.
 
 ### 2b. C++ API (hint only)
 
-The C++ API is not binary compatible by design. Report these as hints with `Hint` and never as blockers. They show
-where a change makes already built clients fail or behave inconsistently, and where a safer form exists.
+C++ binary compatibility is not a project guarantee. Report these as hints with `Hint` and never as blockers. They show
+where a change makes already built clients fail or behave inconsistently.
 
 - **Layout:** added, removed, or reordered data members; changed member types, alignment, or size of a type that
   clients allocate, embed, or pass by value; changed base classes.

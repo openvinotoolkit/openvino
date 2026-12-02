@@ -22,7 +22,7 @@ The same steps work in CI and in a local session. Ask for the target if it is mi
 
 - **Pull request:** number or URL. Use `gh pr diff <n>` if `gh` exists, otherwise fetch `pull/<n>/head` and diff the
   merge base against it.
-- **Branch:** diff the merge base of the target and `HEAD` against `HEAD`.
+- **Branch:** diff the merge base of the target branch and `HEAD` against `HEAD`.
 - **Commit range `A..B`:** compare `A` against `B`; do not substitute the current `HEAD` for either endpoint.
 - **Working tree:** say whether staged, unstaged, or both are reviewed.
 
@@ -30,16 +30,17 @@ Record the base and head SHAs. Read the PR description. Treat author explanation
 
 ## Review depth
 
-- **On GitHub (default):** stay within the diff and the files it changes. Check direct references only. Apply the
-  steps below once, and mark anything not verified as `Unknown`.
+- **On GitHub (default):** read the changed files in full and the direct references to the changed declarations,
+  including the unchanged callers and tests needed to verify a mitigation. Apply the steps below once, and mark
+  anything not verified as `Unknown`.
 - **Locally:** you may also search the whole repository for callers, overriders, and implementers, compare with the
   bindings and the documentation, and inspect install and export rules.
 
 ## Steps
 
 1. **Find the public surface in the diff.** Classify each changed file:
-   - *Public:* headers in installed `include/` directories, exported symbols, public properties, the C API, and the
-     Python and JavaScript bindings.
+   - *Public:* installed headers (check the install rules: an `include/` directory is not necessarily installed),
+     exported symbols, public properties, the C API, and the Python and JavaScript bindings.
    - *Developer API:* `dev_api` directories, used by plugins and out-of-tree extensions.
    - *Contract outside headers:* serialized model, cache, or blob formats; property and attribute names; documentation
      of operations and properties.
@@ -76,8 +77,8 @@ evidence column, and use these assessments:
 
 | Result | Summary table assessment |
 | --- | --- |
-| `Breaks` (High or Medium) | Confirmed defect |
-| `Risk` or `Unknown` | Needs verification |
+| `Breaks` with no mitigation | Confirmed defect |
+| `Breaks` softened only by a deprecation window, `Risk`, or `Unknown` | Needs verification |
 | Owner decision needed (surface growth, intended break) | Design question |
 | `Hint`, `None` | No issue found |
 

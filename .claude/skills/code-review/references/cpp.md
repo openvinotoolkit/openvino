@@ -8,7 +8,7 @@ them here.
 The rules describe patterns, not specific classes or functions. When a rule refers to "the project's" macro, helper, or
 type, find it by reading the surrounding code and the component guide; do not assume a name.
 
-Most of OpenVINO core has no clang-tidy configuration, and a nightly Coverity scan (`.github/workflows/coverity.yml`)
+Most of the core runtime has no clang-tidy configuration, and a nightly Coverity scan (`.github/workflows/coverity.yml`)
 reports what review misses. Treat the analyzer defect classes below as part of the review, not as follow-up work.
 
 The rules have two levels:
@@ -44,28 +44,30 @@ Search the diff for these tokens and inspect each hit: `auto `, `for (`, `std::s
 
 ### Ownership and lifetime (Coverity RETURN_LOCAL, USE_AFTER_FREE, INVALIDATE_ITERATOR, RESOURCE_LEAK)
 
-- Do not return, store, or capture anything that only refers to another object (a reference, pointer, iterator, or
-  non-owning view of any type) when the referred object is a local, a temporary, or an element of a container that may
-  be resized or destroyed. Check views created from a temporary owner and iterators kept across a container
-  modification.
+- Do not return or store, or capture in a closure that outlives it, anything that only refers to another object (a
+  reference, pointer, iterator, or non-owning view of any type) when the referred object is a local, a temporary, or an
+  element of a container that may be resized or destroyed. Check views created from a temporary owner and iterators
+  kept across a container modification.
 - Every allocation, handle, file, lock, and mapping is released on all paths; use RAII. Raw `new`, `delete`, `malloc`,
   and `free` need a strong reason; prefer containers, smart pointers, or the project's owning buffer types.
 - Use `std::weak_ptr` when holding an object owned elsewhere (in a graph, a cache, or a registry) would extend its
   lifetime or create a reference cycle.
-- A view or borrowed handle states the object whose lifetime it depends on. Pass data explicitly, not through
-  thread-local or hidden global state.
+- A view or borrowed handle states the object whose lifetime it depends on. Per-call data is passed explicitly, not
+  through thread-local or global state, unless the state is intentionally per-thread.
 - Do not use a moved-from object in a way that assumes its value or has a precondition the move may have broken;
   assigning, destroying, or calling operations without preconditions (such as `clear()`) is fine. A forwarding
   reference is passed on with `std::forward`, not `std::move`.
 
 ### Initialization and object invariants (Coverity UNINIT_CTOR, UNINIT, UNCAUGHT_EXCEPT)
 
-- Every member is initialized in its declaration (`size_t m_size = 0;`, `T* m_ptr = nullptr;`) or in the constructor
-  initializer list, including members added to classes with several constructors. Initializer order follows declaration
-  order. Locals are initialized at the declaration.
-- Base classes with virtual functions have a `virtual` destructor or are `final`.
+- Every member of fundamental, pointer, or enum type is initialized in its declaration (`size_t m_size = 0;`,
+  `T* m_ptr = nullptr;`) or in the constructor initializer list, including members added to classes with several
+  constructors; members with a default constructor need no initializer. Initializer order follows declaration order.
+  Locals of those types are initialized at the declaration.
+- A class that can be deleted through a base pointer has a `virtual` destructor; other polymorphic bases have a
+  `virtual` or a protected non-virtual destructor.
 - Destructors and `noexcept` functions do not throw. Give cleanup a non-throwing path rather than wrapping a throwing
-  call in `catch (...)`. `noexcept` is correct only if the body cannot throw.
+  call in `catch (...)`. `noexcept` is correct only if the body cannot throw or a failure is deliberately fatal.
 - Do not call a virtual function during construction or destruction when the result depends on dispatch to a
   more-derived override, and do not make unqualified pure-virtual calls there. A framework hook that a base class
   documents as called at the end of a derived constructor (for example a validation step) is intentional and stays.
@@ -78,44 +80,49 @@ Search the diff for these tokens and inspect each hit: `auto `, `for (`, `std::s
 - Indexing with `operator[]` or `data()` is preceded by a size or range check when the index depends on input. Empty
   containers, zero-size tensors or arrays, and scalar shapes are handled before `front()`, `back()`, or `begin()` is
   dereferenced.
-- Arithmetic on sizes, offsets, and element-count products uses an unsigned size type and checks overflow before the
-  operation, with the project's overflow-checked helpers if they exist (search the utility headers before writing one).
-  A product that feeds an allocation or index is the typical defect. Integer division and modulo guard zero; floating
-  point division follows the operation's numerical contract.
-- No comparison or subtraction of mixed signed and unsigned types (`size_t - int`, `i < v.size() - 1` on an empty `v`);
-  no sizes in `int`. Narrowing conversions use `static_cast` after a range check, never C-style casts.
-- Shift counts are below the bit width and the operand is unsigned. Bit manipulation uses fixed-width unsigned types.
+- Arithmetic on sizes, offsets, and element-count products uses a type that cannot overflow for valid inputs, or checks
+  overflow before the operation, with the project's overflow-checked helpers if they exist (search the utility headers
+  before writing one). A product that feeds an allocation or index is the typical defect. Integer division and modulo
+  guard zero; floating point division follows the operation's numerical contract.
+- No unintended comparison or subtraction of mixed signed and unsigned types (`size_t - int`, `i < v.size() - 1` on an
+  empty `v`); sizes that can exceed the range of `int` are not stored in `int`. Narrowing conversions are explicit
+  (`static_cast`, not C-style casts) and range-checked where the value is not known to fit.
+- Shift counts are below the bit width of the promoted operand type. Bit manipulation whose result depends on the sign
+  uses fixed-width unsigned types.
 - Sub-byte and custom element types (4-bit, 3-bit, 8-bit float, bfloat): byte sizes come from the type's own size
   helper, not from `elements * bits / 8`; values of dynamic or undefined element type are checked before use.
 - Floating point: no `==` to test approximate equality of computed results; exact comparison is correct for exact-zero
   guards, sentinel values, and equality an operation requires. Conversions between float formats consider NaN,
   infinity, subnormals, signed zero, and double rounding.
 - `reinterpret_cast` and pointer arithmetic need an alignment and aliasing justification (use `std::bit_cast` for type
-  punning); `const_cast` to modify is a defect; `memcpy` and `memset` are only for trivially copyable types and use
-  `sizeof` of the right object.
+  punning); `const_cast` to modify an object that was defined `const` is a defect; `memcpy` and `memset` are only for
+  trivially copyable types and use `sizeof` of the right object.
 
 ### Errors and exceptions (Coverity CHECKED_RETURN)
 
-- Errors are raised through the project's assertion and throw macros (follow the macro used in the surrounding code and
-  its shape-inference variant where one exists), not by throwing standard exception types directly and not through
-  legacy macros. Messages name the violated condition and the offending values; do not repeat values the macro already
+- In runtime code, errors are raised through the project's assertion and throw macros (follow the macro used in the
+  surrounding code and its shape-inference variant where one exists), not by throwing standard exception types directly
+  or through legacy macros; a standard exception type is fine where an interface requires it or the macros are not
+  available. Messages name the violated condition and the offending values; do not repeat values the macro already
   prints.
 - Return values of functions that report failure (status, `bool`, `optional`, `error_code`, stream state, `fread`) are
-  checked.
-- No empty `catch` and no `catch (...)` that drops the error. Do not add a `try`/`catch` only to silence an analyzer.
+  checked, or explicitly ignored with a reason.
+- No empty `catch` and no `catch (...)` that drops the error, except in destructors and documented cleanup paths. Do not
+  add a `try`/`catch` only to silence an analyzer.
 
 ### Concurrency
 
 - State shared by several requests, streams, or threads is synchronized or read-only after construction.
 - Check lock ordering, locks held while calling user callbacks or virtual functions, and a `std::lock_guard` without a
   name (a temporary that unlocks at once).
-- Lazy initialization uses `std::call_once` or a function-local static, not a hand-written double-checked flag.
+- Lazy initialization uses `std::call_once` or a function-local static, not a hand-written double-checked flag without
+  atomics.
 
 ### Tests
 
-- A bug fix has a test that fails without it and uses the reported input.
-- Cover dynamic and interval dimensions, empty and zero-size inputs, special values (`-1`, min, max, NaN, signed zero),
-  embedded NUL in strings, and every supported element type the change touches.
+- A testable bug fix has a test that fails without it and uses the reported input.
+- Cover the boundary cases the change can reach: dynamic and interval dimensions, empty and zero-size inputs, special
+  values (`-1`, min, max, NaN, signed zero), embedded NUL in strings, and the element types the change touches.
 
 ## Recommendations
 
@@ -157,8 +164,8 @@ Search the diff for these tokens and inspect each hit: `auto `, `for (`, `std::s
   (`inline constexpr` in headers, `static constexpr std::array`) instead of `#define`, function-local statics, or
   `const char*` arrays.
 - `nullptr`, not `0` or `NULL`; `enum class` for new enums; `using`, not `typedef`; `static_cast` and friends, not C
-  casts. Single-argument constructors are `explicit`; overrides use `override` without repeating `virtual`; classes not
-  meant for inheritance are `final`.
+  casts. Single-argument constructors are `explicit` unless implicit conversion is intended; overrides use `override`
+  without repeating `virtual`; classes not meant for inheritance are `final`.
 - Prefer `if constexpr` for body-level dispatch when it is equivalent to `enable_if` or tag dispatch; keep constraints
   (`requires` or `enable_if`) that decide overload participation, detection, or specialization selection. Use the
   project's variant-visitor helper for `std::visit` if it exists, and structured bindings and `if`/`switch`
@@ -176,7 +183,8 @@ Search the diff for these tokens and inspect each hit: `auto `, `for (`, `std::s
   `[[fallthrough]]`.
 - No shadowing of members, parameters, or outer locals. Remove unused variables, includes, and private functions; leave
   unused parameters unnamed.
-- Macros only for what the language cannot express (source location, stringification, visibility); arguments are
+- Macros only for what the language cannot express (source location, stringification, visibility, conditional
+  compilation, platform differences); arguments are
   parenthesized and evaluated once.
 - New status-returning APIs are `[[nodiscard]]`. Validation already done by an earlier layer is not repeated, and
   unreachable error branches are not added.
