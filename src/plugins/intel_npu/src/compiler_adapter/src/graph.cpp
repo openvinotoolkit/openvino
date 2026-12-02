@@ -103,26 +103,24 @@ void* Graph::get_handle() const {
 }
 
 std::tuple<uint64_t, uint64_t, std::optional<uint32_t>> Graph::write_blob(
-    const std::variant<std::reference_wrapper<const GraphDescriptor>, std::reference_wrapper<const ov::Tensor>>&
-        graphDescriptorOrTensor,
+    const std::variant<const GraphDescriptor, const ov::Tensor>& graphDescriptorOrTensor,
     const ov::runtime::hsm::SectionSink& sink,
     const bool computeHash) const {
     uint64_t blobSize;
     const uint8_t* blobRawPtr = nullptr;
     std::vector<uint8_t> blob;
 
-    if (const std::reference_wrapper<const GraphDescriptor>* graphDescriptor =
-            std::get_if<std::reference_wrapper<const GraphDescriptor>>(&graphDescriptorOrTensor)) {
+    if (const GraphDescriptor* graphDescriptor = std::get_if<const GraphDescriptor>(&graphDescriptorOrTensor)) {
         OPENVINO_ASSERT(_zeGraphExt != nullptr, "Zero compiler adapter wasn't initialized");
 
         // when compiling the model using Compiler in Driver, the blob is handled by the driver
         _zeGraphExt->getGraphBinary(*graphDescriptor, blob, blobRawPtr, blobSize);
     } else {
-        const auto& blobTensor = std::get<std::reference_wrapper<const ov::Tensor>>(graphDescriptorOrTensor);
+        const auto& blobTensor = std::get<const ov::Tensor>(graphDescriptorOrTensor);
 
         // in all other cases, the blob is handled by the plugin
-        blobRawPtr = static_cast<const uint8_t*>(blobTensor.get().data());
-        blobSize = blobTensor.get().get_byte_size();
+        blobRawPtr = static_cast<const uint8_t*>(blobTensor.data());
+        blobSize = blobTensor.get_byte_size();
     }
 
     if (blobSize > static_cast<decltype(blobSize)>(std::numeric_limits<std::streamsize>::max())) {

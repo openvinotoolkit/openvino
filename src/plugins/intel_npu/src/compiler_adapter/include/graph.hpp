@@ -93,8 +93,7 @@ protected:
      * requested.
      */
     std::tuple<uint64_t, uint64_t, std::optional<uint32_t>> write_blob(
-        const std::variant<std::reference_wrapper<const GraphDescriptor>, std::reference_wrapper<const ov::Tensor>>&
-            graphDescriptorOrTensor,
+        const std::variant<const GraphDescriptor, const ov::Tensor>& graphDescriptorOrTensor,
         const ov::runtime::hsm::SectionSink& sink,
         const bool computeHash) const;
 
