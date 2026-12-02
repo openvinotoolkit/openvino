@@ -19,6 +19,7 @@
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/cos.hpp"
+#include "openvino/op/cum_sum.hpp"
 #include "openvino/op/divide.hpp"
 #include "openvino/op/einsum.hpp"
 #include "openvino/op/gather.hpp"
@@ -483,6 +484,29 @@ TEST_F(DisableFP16CompForRopeAnglesTest, NoBoundaryBeforeResult) {
         mark_chain(r);
         model_ref = std::make_shared<ov::Model>(ov::OutputVector{r.sin, r.cos}, ov::ParameterVector{r.position_ids});
     }
+}
+
+// A Sin/Cos consumer that the downward propagation of the marks does not reach (a MatMul) reads the table directly.
+TEST_F(DisableFP16CompForRopeAnglesTest, NoBoundaryBeforeUnpropagatedConsumer) {
+    const auto getModel = [](bool reference) {
+        const auto r = make_angles(AngleForm::Multiply, true, ov::PartialShape{1, -1});
+        ov::Output<ov::Node> cos = r.cos, sin = r.sin;
+        if (reference) {
+            mark_chain(r);
+            cos = boundary(r.cos);
+            sin = boundary(r.sin);
+        }
+        auto rotated = make_rotation(r, cos, sin)->get_results()[0]->input_value(0);
+        auto projected =
+            std::make_shared<v0::MatMul>(r.cos,
+                                         v0::Constant::create(ov::element::f32,
+                                                              ov::Shape{2 * half_dim, 2 * half_dim},
+                                                              std::vector<float>(4 * half_dim * half_dim, 0.5f)));
+        return std::make_shared<ov::Model>(ov::OutputVector{rotated, projected},
+                                           ov::ParameterVector{r.position_ids, r.q});
+    };
+    model = getModel(false);
+    model_ref = getModel(true);
 }
 
 // A Sin/Cos consumer already kept in f32 reads the table directly.
@@ -1335,6 +1359,143 @@ std::shared_ptr<ov::Model> getFourierHeadModelRef() {
 TEST_F(RopeAnglesConvertPrecisionTest, StopsMarksAtNetworkProducers) {
     model = getFourierHeadModel();
     model_ref = getFourierHeadModelRef();
+}
+
+namespace {
+
+std::shared_ptr<v4::Range> make_float_range(const ov::Output<ov::Node>& length) {
+    return std::make_shared<v4::Range>(v0::Constant::create(ov::element::f32, {}, {0.0f}),
+                                       length,
+                                       v0::Constant::create(ov::element::f32, {}, {1.0f}),
+                                       ov::element::f32);
+}
+
+std::shared_ptr<ov::Node> make_first(const ov::Output<ov::Node>& data) {
+    return std::make_shared<ov::op::v8::Gather>(data,
+                                                v0::Constant::create(ov::element::i64, ov::Shape{1}, {0}),
+                                                v0::Constant::create(ov::element::i64, {}, {0}));
+}
+
+// A length feeding both a float Range and the angles: length * inv_freq -> Sin, Cos -> q * cos + q * sin. The Range and
+// the rotation are read by ops that ConvertPrecision converts (a Gather, a MatMul), so that no Convert is inserted in
+// front of a Result.
+std::shared_ptr<ov::Model> getSharedRangeInputModel() {
+    auto length = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{});
+    auto q = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{2, half_dim});
+    auto first = make_first(make_float_range(length));
+    auto angles =
+        std::make_shared<v1::Multiply>(length, v0::Constant::create(ov::element::f32, ov::Shape{half_dim}, inv_freq()));
+    auto rotated = std::make_shared<v1::Add>(std::make_shared<v1::Multiply>(q, std::make_shared<v0::Cos>(angles)),
+                                             std::make_shared<v1::Multiply>(q, std::make_shared<v0::Sin>(angles)));
+    auto projected =
+        std::make_shared<v0::MatMul>(rotated, filled_constant(ov::element::f32, {half_dim, half_dim}, 0.5f));
+    return std::make_shared<ov::Model>(ov::OutputVector{first, projected}, ov::ParameterVector{length, q});
+}
+
+// After ConvertPrecision: MarkFloatingPointRange marks the length as an input of the Range, and its downward
+// propagation keeps the angles and the rotation in f32; q, the Gather and the MatMul are converted to f16.
+std::shared_ptr<ov::Model> getSharedRangeInputModelRef() {
+    auto length = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{});
+    auto q = std::make_shared<v0::Parameter>(ov::element::f16, ov::PartialShape{2, half_dim});
+    auto first = make_first(std::make_shared<v0::Convert>(make_float_range(length), ov::element::f16));
+    auto angles =
+        std::make_shared<v1::Multiply>(length, v0::Constant::create(ov::element::f32, ov::Shape{half_dim}, inv_freq()));
+    auto rotated =
+        std::make_shared<v1::Add>(std::make_shared<v1::Multiply>(std::make_shared<v0::Convert>(q, ov::element::f32),
+                                                                 std::make_shared<v0::Cos>(angles)),
+                                  std::make_shared<v1::Multiply>(std::make_shared<v0::Convert>(q, ov::element::f32),
+                                                                 std::make_shared<v0::Sin>(angles)));
+    auto projected = std::make_shared<v0::MatMul>(std::make_shared<v0::Convert>(rotated, ov::element::f16),
+                                                  filled_constant(ov::element::f16, {half_dim, half_dim}, 0.5f));
+    return std::make_shared<ov::Model>(ov::OutputVector{first, projected}, ov::ParameterVector{length, q});
+}
+
+}  // namespace
+
+// The length of a float Range also feeds the angles: MarkFloatingPointRange marks it as an input of the Range, and the
+// downward propagation of that mark keeps the rotation of q in f32 as without the pass, which a boundary would stop.
+TEST_F(RopeAnglesConvertPrecisionTest, KeepsRotationOfSharedRangeInput) {
+    model = getSharedRangeInputModel();
+    model_ref = getSharedRangeInputModelRef();
+}
+
+namespace {
+
+// Float positions ReduceMean(x) times frequencies from a float Range: ReduceMean(x) * Unsqueeze(Range(0, length, 1)) ->
+// Sin, Cos -> q * cos + q * sin, read by a Transpose (converted by ConvertPrecision, so that no Convert is inserted in
+// front of a Result)
+std::shared_ptr<ov::Model> getRangeFrequenciesModel() {
+    auto length = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{});
+    auto x = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{-1, 4});
+    auto q = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{-1, -1});
+    auto positions = std::make_shared<ov::op::v1::ReduceMean>(x, i64_constant({1}), true);
+    auto angles =
+        std::make_shared<v1::Multiply>(positions,
+                                       std::make_shared<v0::Unsqueeze>(make_float_range(length), i64_constant({0})));
+    auto rotated = std::make_shared<v1::Add>(std::make_shared<v1::Multiply>(q, std::make_shared<v0::Cos>(angles)),
+                                             std::make_shared<v1::Multiply>(q, std::make_shared<v0::Sin>(angles)));
+    auto transposed = std::make_shared<v1::Transpose>(rotated, i64_constant({1, 0}));
+    return std::make_shared<ov::Model>(ov::OutputVector{transposed}, ov::ParameterVector{length, x, q});
+}
+
+// After ConvertPrecision: the Range keeps the angles and the rotation in f32, and the upward propagation of its marks
+// the ReduceMean too; x, q and the Transpose are converted to f16.
+std::shared_ptr<ov::Model> getRangeFrequenciesModelRef() {
+    auto length = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{});
+    auto x = std::make_shared<v0::Parameter>(ov::element::f16, ov::PartialShape{-1, 4});
+    auto q = std::make_shared<v0::Parameter>(ov::element::f16, ov::PartialShape{-1, -1});
+    auto positions = std::make_shared<ov::op::v1::ReduceMean>(std::make_shared<v0::Convert>(x, ov::element::f32),
+                                                              i64_constant({1}),
+                                                              true);
+    auto angles =
+        std::make_shared<v1::Multiply>(positions,
+                                       std::make_shared<v0::Unsqueeze>(make_float_range(length), i64_constant({0})));
+    auto rotated =
+        std::make_shared<v1::Add>(std::make_shared<v1::Multiply>(std::make_shared<v0::Convert>(q, ov::element::f32),
+                                                                 std::make_shared<v0::Cos>(angles)),
+                                  std::make_shared<v1::Multiply>(std::make_shared<v0::Convert>(q, ov::element::f32),
+                                                                 std::make_shared<v0::Sin>(angles)));
+    auto transposed =
+        std::make_shared<v1::Transpose>(std::make_shared<v0::Convert>(rotated, ov::element::f16), i64_constant({1, 0}));
+    return std::make_shared<ov::Model>(ov::OutputVector{transposed}, ov::ParameterVector{length, x, q});
+}
+
+}  // namespace
+
+// Float positions computed by an op that the pass does not walk (a ReduceMean), with frequencies computed from a float
+// Range: the upward propagation of the marks of MarkFloatingPointRange keeps the positions in f32 as without the pass,
+// so no stop Convert is inserted in front of them.
+TEST_F(RopeAnglesConvertPrecisionTest, KeepsPositionsOfRangeFrequencies) {
+    model = getRangeFrequenciesModel();
+    model_ref = getRangeFrequenciesModelRef();
+}
+
+// Float positions computed by an op that the upward propagation of the marks does not go up to (a CumSum): no stop
+// Convert is inserted in front of it.
+TEST_F(DisableFP16CompForRopeAnglesTest, NoStopBeforeUnpropagatedProducer) {
+    const auto getModel = [](bool reference) {
+        auto x = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{1, -1, 1});
+        auto q = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{1, -1, half_dim});
+        auto positions = std::make_shared<ov::op::v0::CumSum>(x, v0::Constant::create(ov::element::i64, {}, {1}));
+        auto angles = std::make_shared<v1::Multiply>(
+            positions,
+            v0::Constant::create(ov::element::f32, ov::Shape{1, 1, half_dim}, inv_freq()));
+        auto cos = std::make_shared<v0::Cos>(angles);
+        auto sin = std::make_shared<v0::Sin>(angles);
+        ov::Output<ov::Node> cos_out = cos, sin_out = sin;
+        if (reference) {
+            for (const auto& node : ov::NodeVector{angles, cos, sin}) {
+                ov::disable_conversion(node, ov::element::f16);
+            }
+            cos_out = boundary(cos);
+            sin_out = boundary(sin);
+        }
+        auto rotated = std::make_shared<v1::Add>(std::make_shared<v1::Multiply>(q, cos_out),
+                                                 std::make_shared<v1::Multiply>(q, sin_out));
+        return std::make_shared<ov::Model>(ov::OutputVector{rotated}, ov::ParameterVector{x, q});
+    };
+    model = getModel(false);
+    model_ref = getModel(true);
 }
 
 // MatMul(MVN(x), B) -> Sin, Cos with float positions: the MVN reaches the angle MatMul through one unmarked Convert,
