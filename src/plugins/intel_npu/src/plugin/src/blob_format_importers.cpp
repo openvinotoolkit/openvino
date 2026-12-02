@@ -59,22 +59,28 @@ std::optional<ov::runtime::hsm::Reader> open_hsm_reader(BlobSource& blob_source)
 
     // The functions provided by OV for creating the reader require either a stream or a buffer object
     std::visit(
-        ov::util::VariantVisitor{[&](std::reference_wrapper<std::istream> stream) {
-                                     const auto position_before_read = stream.get().tellg();
+        ov::util::VariantVisitor{
+            [&](std::reference_wrapper<std::istream> stream) {
+                const auto position_before_read = stream.get().tellg();
 
-                                     reader = ov::runtime::hsm::Reader::open(stream);
-                                     if (!reader.has_value()) {
-                                         // The attempt of reading the HSM format may have put the stream in a bad
-                                         // status
-                                         stream.get().clear();
-                                         stream.get().seekg(position_before_read);
-                                     }
-                                 },
-                                 [&](std::pair<std::reference_wrapper<const ov::Tensor>, size_t> tensor_and_cursor) {
-                                     reader = ov::runtime::hsm::Reader::open(
-                                         reinterpret_cast<const std::byte*>(tensor_and_cursor.first.get().data()),
-                                         tensor_and_cursor.first.get().get_byte_size());
-                                 }},
+                reader = ov::runtime::hsm::Reader::open(stream);
+                if (!reader.has_value()) {
+                    // The attempt of reading the HSM format may have put the stream in a bad
+                    // status
+                    stream.get().clear();
+                    stream.get().seekg(position_before_read);
+                }
+            },
+            [&](std::pair<std::reference_wrapper<const ov::Tensor>, size_t> tensor_and_cursor) {
+                // Start reading from the position indicated by the cursor
+                const auto [tensor, cursor] = tensor_and_cursor;
+                const size_t size = tensor.get().get_byte_size();
+                OPENVINO_ASSERT(cursor <= size, "The cursor of the blob source points outside its designated buffer");
+
+                reader =
+                    ov::runtime::hsm::Reader::open(reinterpret_cast<const std::byte*>(tensor.get().data()) + cursor,
+                                                   size - cursor);
+            }},
         blob_source.get_source());
 
     return reader;
