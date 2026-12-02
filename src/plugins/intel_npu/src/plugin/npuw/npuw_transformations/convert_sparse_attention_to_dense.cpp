@@ -11,6 +11,7 @@
 #include <map>
 #include <optional>
 #include <regex>
+#include <set>
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -651,6 +652,45 @@ void replace(const std::shared_ptr<ov::Node>& node, const ov::OutputVector& outp
 }
 
 }  // namespace
+
+bool ov::npuw::normalize_qsa_state_names(const std::shared_ptr<ov::Model>& model) {
+    std::vector<std::pair<QSAState, std::shared_ptr<op::v0::Parameter>>> past;
+    std::vector<std::pair<QSAState, std::shared_ptr<op::v0::Result>>> present;
+    for (const auto& param : model->get_parameters()) {
+        if (auto state = qsa_state(param->get_output_tensor(0), "input")) {
+            past.emplace_back(std::move(*state), param);
+        }
+    }
+    for (const auto& result : model->get_results()) {
+        if (auto state = qsa_state(result->get_output_tensor(0), "output")) {
+            present.emplace_back(std::move(*state), result);
+        }
+    }
+    OPENVINO_ASSERT(past.size() == present.size(),
+                    "QSA state normalization found ",
+                    past.size(),
+                    " past states and ",
+                    present.size(),
+                    " present states.");
+    std::set<std::pair<std::string, std::string>> past_keys;
+    std::set<std::pair<std::string, std::string>> present_keys;
+    for (const auto& entry : past) {
+        OPENVINO_ASSERT(past_keys.emplace(entry.first.kind, entry.first.index).second,
+                        "QSA state normalization found a duplicate past state.");
+    }
+    for (const auto& entry : present) {
+        OPENVINO_ASSERT(present_keys.emplace(entry.first.kind, entry.first.index).second,
+                        "QSA state normalization found a duplicate present state.");
+    }
+    OPENVINO_ASSERT(past_keys == present_keys, "QSA state normalization found mismatched past and present states.");
+    for (const auto& [state, param] : past) {
+        ov::op::util::set_name(*param, "cache_params.past." + state.kind + "." + state.index);
+    }
+    for (const auto& [state, result] : present) {
+        ov::op::util::set_name(*result, "cache_params.present." + state.kind + "." + state.index);
+    }
+    return !past.empty();
+}
 
 bool ov::npuw::ConvertSparseAttentionToDense::run_on_model(const std::shared_ptr<ov::Model>& model) {
     std::vector<std::shared_ptr<ov::Node>> qsa_ops;

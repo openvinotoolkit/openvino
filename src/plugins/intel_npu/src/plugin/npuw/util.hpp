@@ -287,6 +287,12 @@ const std::string& qsa_state_kinds_alternation();
 // The linear-attention states of hybrid models (conv/ssm).
 bool matchLinCacheString(const std::string& input, const std::string& past_or_present = "past");
 
+bool matchQSAIndexCacheString(const std::string& input, const std::string& past_or_present = "past");
+
+bool isQSABlockIndexCache(const std::string& input, const std::string& past_or_present = "past");
+
+size_t qsaIndexBlockSize(const std::shared_ptr<const ov::Model>& model, const std::string& block_cache_name);
+
 bool starts_with_past_lincache(const std::string& input_name);
 
 // The QSA states renamed by ConvertSparseAttentionToDense (see get_qsa_state_kinds above).

@@ -138,12 +138,21 @@ void reshape_to_static(std::shared_ptr<ov::Model> model,
                 new_shape = ov::PartialShape({1, input_size, num_layers, proj_dim});
             }
         } else if (ov::npuw::util::matchQSAStateString(input_name)) {
-            // The QSA states (see ConvertSparseAttentionToDense) are batch-first, [N, ...], and their
-            // other dimensions are already static: only the batch is set
-            const auto& partial_shape = input.get_partial_shape();
-            new_shape = partial_shape;
-            NPUW_ASSERT(partial_shape[0].is_dynamic() || partial_shape[0].get_length() <= 1);
-            new_shape[0] = 1;  // batch_dim
+            new_shape = input.get_partial_shape();
+            OPENVINO_ASSERT(new_shape.rank().is_static() && new_shape.size() >= 2,
+                            "QSA index cache has an invalid rank: ",
+                            input_name);
+            NPUW_ASSERT(new_shape[0].is_dynamic() || new_shape[0].get_length() <= 1);
+            new_shape[0] = 1;
+            if (ov::npuw::util::isQSABlockIndexCache(input_name) && new_shape[1].is_dynamic()) {
+                OPENVINO_ASSERT(new_shape.size() == 3 && new_shape[2].is_static(),
+                                "QSA block-index cache must have shape [batch, blocks, head_dim]: ",
+                                input_name,
+                                " has ",
+                                new_shape);
+                const auto block_size = ov::npuw::util::qsaIndexBlockSize(model, input_name);
+                new_shape[1] = static_cast<int64_t>(kvcache_size / block_size);
+            }
         } else if (ov::npuw::util::matchLinCacheString(input_name)) {
             const auto& partial_shape = input.get_partial_shape();
             new_shape = partial_shape;
