@@ -39,7 +39,7 @@ class TestBuiltinDivmod():
         inputs = SeededRandom(42).torch_randn(2, 3, 28)
 
         example_input = inputs
-        ov_model = ov.convert_model(input_model=fw_model, example_input=example_input)
+        ov_model = ov.convert_model(input_model=fw_model, example_input=example_input, dynamo=False)
         if ie_device == 'GPU' and precision == 'FP32':
             config = {'INFERENCE_PRECISION_HINT': 'f32'}
         else:
@@ -67,7 +67,8 @@ class TestBuiltinDivmod():
         example_input = x
         ov_model = ov.convert_model(input_model=fw_model,
                                     input=[ov.PartialShape([-1])],
-                                    example_input=example_input)
+                                    example_input=example_input,
+                                    dynamo=False)
 
         if ie_device == 'GPU' and precision == 'FP32':
             config = {'INFERENCE_PRECISION_HINT': 'f32'}
@@ -95,7 +96,7 @@ def test_export_symbolic_remainder(divisor, ie_device, precision):
     example = torch.ones(6, 3)
     program = torch.export.export(model, (example,), dynamic_shapes=({0: torch.export.Dim("batch")},))
     assert any(str(node.target) == "<built-in function mod>" for node in program.graph.nodes)
-    converted = ov.convert_model(program)
+    converted = ov.convert_model(program, dynamo=True)
     config = {"INFERENCE_PRECISION_HINT": "f32"} if precision == "FP32" else {}
     compiled = ov.Core().compile_model(converted, ie_device, config)
     for batch in (2, 6, 9):
