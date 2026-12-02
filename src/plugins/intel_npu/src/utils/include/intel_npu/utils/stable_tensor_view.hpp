@@ -24,6 +24,9 @@ public:
         OPENVINO_ASSERT(m_owner->get_size() == ov::shape_size(shape));
         m_view = ov::make_tensor(m_owner->get_element_type(), shape, m_owner->data());
         OPENVINO_ASSERT(m_view->get_byte_size() == m_owner->get_byte_size());
+        while (const auto view = std::dynamic_pointer_cast<StableTensorView>(m_owner._ptr)) {
+            m_owner = view->owner();
+        }
     }
 
     const ov::SoPtr<ov::ITensor>& owner() const {

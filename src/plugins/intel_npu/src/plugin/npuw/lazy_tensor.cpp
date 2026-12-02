@@ -5,6 +5,7 @@
 #include "lazy_tensor.hpp"
 
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <tuple>
 #include <type_traits>
@@ -81,6 +82,14 @@ bool Const::operator==(const Const& other) const {
            (m_offset == other.m_offset && m_byte_size == other.m_byte_size && m_weights_path == other.m_weights_path);
 }
 
+bool Const::mark_canonical_offset() {
+    if (!m_has_offset) {
+        return false;
+    }
+    m_canonical_offset = true;
+    return true;
+}
+
 void Const::validate_weight_range(std::size_t weights_size) const {
     // m_cached_type, m_cached_shape, m_offset and m_byte_size are read verbatim from the
     // (untrusted) blob - see serialize(). Check them before any pointer into the weights
@@ -132,6 +141,7 @@ ov::Tensor Const::eval() const {
 }
 
 LazyTensor::Meta Const::eval_meta() const {
+    // Metadata remains available after detach so reshape views can be bound to allocated owners.
     return {m_cached_shape, m_cached_type};
 }
 
@@ -409,6 +419,14 @@ void Subtract128::detach() {
     tensor.detach();
 }
 
+Reshape::Reshape(const LazyTensor& source, ov::Shape target_shape, bool canonical)
+    : tensor(source),
+      shape(std::move(target_shape)),
+      canonical_offset(canonical) {
+    OPENVINO_ASSERT(tensor, "Cannot reshape an uninitialized LazyTensor");
+    eval_meta();
+}
+
 std::size_t Reshape::hash() const {
     auto seed = tensor.get_hash() + 0x9e3779b9;
     for (const auto dim : shape) {
@@ -674,8 +692,12 @@ void Subtract128::serialize(ov::npuw::orc::Stream& stream) {
 
 void Reshape::serialize(ov::npuw::orc::Stream& stream) {
     stream & tensor & shape & canonical_offset;
-    if (stream.input() && canonical_offset) {
-        OPENVINO_ASSERT(tensor.mark_canonical_offset(), "Malformed LazyTensor Reshape canonical source");
+    if (stream.input()) {
+        OPENVINO_ASSERT(tensor, "Malformed LazyTensor Reshape source");
+        if (canonical_offset) {
+            OPENVINO_ASSERT(tensor.mark_canonical_offset(), "Malformed LazyTensor Reshape canonical source");
+        }
+        eval_meta();
     }
 }
 
@@ -845,7 +867,6 @@ LazyTensor LazyTensorImpl::canonicalize_constant_shape() const {
     const bool canonical = source.mark_canonical_offset();
     LazyTensor result;
     result.m_impl = std::make_shared<LazyTensorImpl>(op::Reshape(source, c->m_cached_shape, canonical));
-    result.eval_meta();
     return result;
 }
 
@@ -938,7 +959,6 @@ LazyTensor LazyTensor::reshape(const ov::Shape& shape) const {
     NPUW_ASSERT(m_impl && "Cannot reshape an uninitialized LazyTensor");
     LazyTensor new_lt;
     new_lt.m_impl = std::make_shared<LazyTensorImpl>(op::Reshape(*this, shape));
-    new_lt.eval_meta();
     return new_lt;
 }
 
@@ -951,10 +971,9 @@ bool LazyTensor::mark_canonical_offset() {
         return false;
     }
     auto* c = std::get_if<op::Const>(&m_impl->m_transform);
-    if (c == nullptr || !c->m_has_offset) {
+    if (c == nullptr || !c->mark_canonical_offset()) {
         return false;
     }
-    c->m_canonical_offset = true;
     m_impl->m_hash = c->hash();
     return true;
 }
@@ -1020,16 +1039,44 @@ const void* LazyTensor::const_data_ptr() const {
     return m_impl->const_data_ptr();
 }
 
-ov::Tensor LazyTensor::imported_const_for_comparison() const {
-    return m_impl ? m_impl->imported_const_for_comparison() : ov::Tensor();
-}
-
-bool LazyTensor::is_plain_constant() const {
-    return m_impl && std::holds_alternative<op::Const>(m_impl->m_transform);
-}
-
-bool LazyTensor::shares_impl_with(const LazyTensor& other) const {
-    return m_impl == other.m_impl;
+bool LazyTensor::is_duplicate_of(const LazyTensor& other, const ov::Tensor& allocated) const {
+    if (*this != other) {
+        return false;
+    }
+    const void* source = const_data_ptr();
+    ov::Tensor imported;
+    if (!source && m_impl) {
+        imported = m_impl->imported_const_for_comparison();
+        if (imported) {
+            source = imported.data();
+        }
+    }
+    if (!source && m_impl && std::holds_alternative<op::Const>(m_impl->m_transform) && m_impl != other.m_impl) {
+        return false;
+    }
+    const void* previous = nullptr;
+    ov::Tensor previous_imported;
+    if (allocated) {
+        previous = allocated.data();
+    } else {
+        previous = other.const_data_ptr();
+        if (!previous && other.m_impl) {
+            previous_imported = other.m_impl->imported_const_for_comparison();
+            if (previous_imported) {
+                previous = previous_imported.data();
+            }
+        }
+    }
+    if (source && !previous) {
+        return false;
+    }
+    if (source && previous && source != previous) {
+        const auto meta = eval_meta();
+        const auto size = ov::util::get_memory_size_safe(meta.type, meta.shape);
+        OPENVINO_ASSERT(size, "Weights bank tensor size overflows");
+        return std::memcmp(source, previous, *size) == 0;
+    }
+    return true;
 }
 
 std::vector<LazyTensor::Transform> LazyTensor::get_transformations() const {

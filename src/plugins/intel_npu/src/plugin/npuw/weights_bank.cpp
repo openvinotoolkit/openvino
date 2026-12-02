@@ -17,6 +17,7 @@
 
 using ov::npuw::weights::Bank;
 using ov::npuw::weights::LazyTensor;
+using ov::npuw::weights::tensor_factory;
 
 class BankManager {
 public:
@@ -34,7 +35,8 @@ public:
     // Public API
     std::shared_ptr<Bank> getBank(const std::string& bank_name,
                                   const std::shared_ptr<const ov::ICore>& core,
-                                  const std::string& alloc_device);
+                                  const std::string& alloc_device,
+                                  std::shared_ptr<ov::weight_sharing::Context> weight_shared_context = nullptr);
 
 private:
     // Data
@@ -42,8 +44,12 @@ private:
     std::mutex m_mutex;
 };
 
-Bank::Bank(const std::shared_ptr<const ov::ICore>& core, const std::string& alloc_device, const std::string& bank_name)
-    : m_core(core),
+Bank::Bank(const std::shared_ptr<const ov::ICore>& core,
+           const std::string& alloc_device,
+           const std::string& bank_name,
+           std::shared_ptr<ov::weight_sharing::Context> weight_sharing_ctx)
+    : WeightSharingContextAccessor(weight_sharing_ctx),
+      m_core(core),
       m_alloc_device(alloc_device),
       m_bank_name(bank_name) {
     if (m_bank_name.empty()) {
@@ -54,7 +60,7 @@ Bank::Bank(const std::shared_ptr<const ov::ICore>& core, const std::string& allo
 }
 
 int64_t Bank::registerLT(const LazyTensor& tensor, const std::string& device) {
-    const std::string& device_for_alloc = m_alloc_device.empty() ? device : m_alloc_device;
+    const std::string& device_for_alloc = allocation_device(device);
 
     std::unique_lock guard(m_mutex);
 
@@ -71,51 +77,11 @@ int64_t Bank::register_tensor(DeviceBank& device_bank, const LazyTensor& tensor,
         }
     }
 
-    const void* source = nullptr;
-    ov::Tensor imported;
-    bool source_initialized = false;
     const auto range = device_bank.registered_tensors.equal_range(tensor);
     for (auto iter = range.first; iter != range.second; ++iter) {
         const auto& stored = device_bank.storage.at(iter->second);
-        if (owner_uid != stored.owner_uid) {
+        if (owner_uid != stored.owner_uid || !tensor.is_duplicate_of(stored.lt, stored.tensor)) {
             continue;
-        }
-        if (!source_initialized) {
-            source = tensor.const_data_ptr();
-            if (!source) {
-                imported = tensor.imported_const_for_comparison();
-                if (imported) {
-                    source = imported.data();
-                }
-            }
-            source_initialized = true;
-        }
-        if (!source && tensor.is_plain_constant() && !tensor.shares_impl_with(stored.lt)) {
-            continue;
-        }
-        const void* previous = nullptr;
-        ov::Tensor previous_imported;
-        if (stored.tensor) {
-            previous = stored.tensor.data();
-        } else {
-            previous = stored.lt.const_data_ptr();
-            if (!previous) {
-                previous_imported = stored.lt.imported_const_for_comparison();
-                if (previous_imported) {
-                    previous = previous_imported.data();
-                }
-            }
-        }
-        if (source && !previous) {
-            continue;
-        }
-        if (source && previous && source != previous) {
-            const auto meta = tensor.eval_meta();
-            const auto size = ov::util::get_memory_size_safe(meta.type, meta.shape);
-            OPENVINO_ASSERT(size, "Weights bank tensor size overflows");
-            if (std::memcmp(source, previous, *size) != 0) {
-                continue;
-            }
         }
         // A duplicate may share its source with another tensor in this pass.
         device_bank.duplicates.push_back(tensor);
@@ -129,7 +95,7 @@ int64_t Bank::register_tensor(DeviceBank& device_bank, const LazyTensor& tensor,
 }
 
 ov::Tensor Bank::get(int64_t uid, const std::string& device) {
-    const std::string& device_for_alloc = m_alloc_device.empty() ? device : m_alloc_device;
+    const std::string& device_for_alloc = allocation_device(device);
 
     std::unique_lock guard(m_mutex);
 
@@ -258,7 +224,9 @@ void Bank::bind_views(DeviceBank& device_bank, const Views& views, const std::st
         const auto& owner = device_bank.storage.at(owner_uid).tensor;
         NPUW_ASSERT(owner && "Owner of a shared tensor should be allocated first!");
         auto& stored_tensor = device_bank.storage.at(uid);
-        stored_tensor.tensor = make_alias_view(owner, stored_tensor.lt.eval_meta());
+        auto view = make_alias_view(owner, stored_tensor.lt.eval_meta());
+        register_tensor_as_shared_weight_source(uid, device, view);
+        stored_tensor.tensor = std::move(view);
         shared_bytes += owner.get_byte_size();
     }
     if (!views.empty()) {
@@ -279,7 +247,7 @@ void Bank::evaluate_and_allocate() {
         to_process.reserve(device_bank.storage.size());
         for (const auto& el : device_bank.storage) {
             // Add non-allocated tensors for furter evaluation and allocation
-            if (!el.second.tensor) {
+            if (!el.second.is_evaluated()) {
                 to_process.emplace_back(el.first, el.second.lt);
                 to_detach.push_back(el.second.lt);
             }
@@ -308,9 +276,33 @@ void Bank::evaluate_cpu(Bank::DeviceBank& device_bank, const Pending& to_process
     ov::parallel_for(to_process.size(), [&](std::size_t idx) {
         const auto& [uid, lt] = to_process[idx];
         auto t = lt.eval();
-        device_bank.storage.at(uid).tensor = ov::Tensor(t.get_element_type(), t.get_shape());
+
+        auto& stored_tensor = device_bank.storage.at(uid);
+
+        // Each LazyTensor describes either a shared `constant` or a shared `transformation` of such constants.
+        // "Shared" means that, once allocated, the tensor's memory may be reused across different compiled-model
+        // instances if the same `transformation` is repeated. If other models repeat the same `transformations`, the
+        // LazyTensor representing a given `transformation` will have the same UID in the `Bank`. Encountering the same
+        // UID while compiling another model using the same `Bank` means that the `transformation` has already been
+        // encountered and its memory may already be allocated. The memory for a shared `transformation` is allocated as
+        // follows:
+        // 1. Allocate memory for the shared `transformation`, aligned to the page size for subsequent use.
+        // 2. Register the allocated memory as a `source_id` in `ov::weight_sharing::Context`.
+        //    The `source_id` has the same value as the UID of the shared `transformation` represented by the
+        //    LazyTensor.
+        // 3. Create an `ov::Tensor` using the allocated memory.
+        // `WeightSharingContextAccessor` only introduces step 2, while encapsulating step 1 internally.
+        // `WeightSharingContextAccessor` owns and manages access to the shared weight memory.
+        // It also provides access to `ov::weight_sharing::Context`.
+        {
+            // Serialize mapper and context updates among workers in this parallel_for.
+            std::lock_guard weight_sharing_guard(m_weight_sharing_mutex);
+            auto shared_source =
+                this->request_shared_weight_source_buffer(uid, t.get_element_type(), t.get_shape(), "CPU");
+            stored_tensor.tensor = tensor_factory(nullptr, t.get_element_type(), t.get_shape(), shared_source);
+        }
         // Get ownership of the weights, might be a mmaped object during import
-        t.copy_to(device_bank.storage.at(uid).tensor);
+        t.copy_to(stored_tensor.tensor);
     });
 }
 
@@ -352,9 +344,7 @@ void Bank::evaluate_and_allocate_on_device(Bank::DeviceBank& device_bank,
     // Allocate memory sequentially - in order of UID
     auto remote_ctx = m_core->get_default_context(device)._ptr;
     for (auto&& allocated : uids_to_allocated) {
-        ov::SoPtr<ov::ITensor> remote_tensor =
-            remote_ctx->create_host_tensor(allocated.meta.type, allocated.meta.shape);
-        allocated.allocated_tensor = ov::make_tensor(remote_tensor);
+        allocated.allocated_tensor = tensor_factory(remote_ctx, allocated.meta.type, allocated.meta.shape, nullptr);
     }
 
     // Evaluate and copy into the device memory
@@ -364,8 +354,14 @@ void Bank::evaluate_and_allocate_on_device(Bank::DeviceBank& device_bank,
 
         auto transformed = stored_tensor.lt.eval();
         transformed.copy_to(allocated.allocated_tensor);
-        stored_tensor.tensor = std::move(allocated.allocated_tensor);
     });
+
+    for (const auto& allocated : uids_to_allocated) {
+        register_tensor_as_shared_weight_source(allocated.uid, device, allocated.allocated_tensor);
+    }
+    for (auto& allocated : uids_to_allocated) {
+        device_bank.storage.at(allocated.uid).tensor = std::move(allocated.allocated_tensor);
+    }
 
     // Published only once the owners are allocated, so a failed pass leaves no entry behind
     for (const auto& [key, new_owners] : owners) {
@@ -403,10 +399,16 @@ bool Bank::is_remote(int64_t uid) const {
 }
 
 void Bank::serialize(ov::npuw::orc::Stream& stream, bool preserve_views) {
+    NPUW_ASSERT(stream.output() && "Bank::serialize must use an output stream");
     LOG_INFO("Serializing weights bank...");
     LOG_BLOCK();
 
     std::unique_lock guard(m_mutex);
+    // The native context format writes every UID separately; v1 must retain owner/view relationships.
+    if (!preserve_views && this->serialize_native_format(stream)) {
+        LOG_INFO("Bank has been serialized using OV weight sharing.");
+        return;
+    }
 
     if (preserve_views) {
         // The reserved bank count distinguishes this payload from the frozen v0 layout.
@@ -480,6 +482,7 @@ void Bank::read_and_add_view(int64_t uid, int64_t owner_uid, const ov::Shape& sh
                 "Malformed blob: weights bank view shape does not match owner");
     device_bank.storage[uid].tensor = make_alias_view(owner, {shape, owner.get_element_type()});
     device_bank.storage[uid].owner_uid = owner_uid;
+    register_tensor_as_shared_weight_source(uid, device, device_bank.storage[uid].tensor);
     uid_count = std::max(uid_count, uid + 1);
 }
 
@@ -497,8 +500,12 @@ void Bank::read_and_add_tensor(ov::npuw::orc::Stream& stream, int64_t uid, const
     uid_count = std::max(uid_count, uid + 1);
 
     if (device == "CPU") {
-        // Just read deserialized tensor into the bank
-        transfer_tensor(stream, device_bank.storage[uid].tensor);
+        transfer_tensor(stream,
+                        device_bank.storage[uid].tensor,
+                        [&](const ov::element::Type& type, const ov::Shape& shape) {
+                            auto source = request_shared_weight_source_buffer(uid, type, shape, device);
+                            return tensor_factory(nullptr, type, shape, source);
+                        });
         return;
     }
 
@@ -512,13 +519,27 @@ void Bank::read_and_add_tensor(ov::npuw::orc::Stream& stream, int64_t uid, const
                     });
     NPUW_ASSERT(device_bank.storage[uid].tensor && "Remote tensor should be initialized during bank deserialize");
     device_bank.storage[uid].lt = LazyTensor();
+    register_tensor_as_shared_weight_source(uid, device, device_bank.storage[uid].tensor);
 }
 
 std::string Bank::get_name() const {
     return m_bank_name;
 }
 
+const std::string& Bank::allocation_device(const std::string& device) const {
+    return m_alloc_device.empty() ? device : m_alloc_device;
+}
+
+bool Bank::supports_reshape_views(const std::string& device) const {
+    return allocation_device(device) != "CPU";
+}
+
+ov::npuw::orc::Version Bank::serialization_version(bool ensure_compatibility) {
+    return ensure_compatibility ? 0u : kOrcVersion;
+}
+
 void Bank::deserialize(ov::npuw::orc::Stream& stream, std::optional<ov::npuw::orc::Version> expected_version) {
+    NPUW_ASSERT(stream.input() && "Bank::deserialize must use an input stream");
     LOG_INFO("Deserializing weights bank...");
     LOG_BLOCK();
 
@@ -534,6 +555,11 @@ void Bank::deserialize(ov::npuw::orc::Stream& stream, std::optional<ov::npuw::or
     }
     OPENVINO_ASSERT(!expected_version || *expected_version == (preserve_views ? 1u : 0u),
                     "Weights bank section and payload versions do not match");
+
+    if (!preserve_views && m_context) {
+        deserialize_weight_context(stream, bank_size);
+        return;
+    }
 
     for (std::size_t i = 0; i < bank_size; ++i) {
         std::string device;
@@ -560,6 +586,45 @@ void Bank::deserialize(ov::npuw::orc::Stream& stream, std::optional<ov::npuw::or
     LOG_INFO("DONE.");
 }
 
+void Bank::deserialize_weight_context(ov::npuw::orc::Stream& stream, std::size_t bank_size) {
+    std::unique_lock guard(m_mutex);
+    OPENVINO_ASSERT(m_core, "Bank::deserialize requires a core for the weight-sharing context");
+    const auto uids = consume_from(stream, *m_core, bank_size);
+    for (const auto uid : uids) {
+        NPUW_ASSERT(uid >= 0 && uid < std::numeric_limits<int64_t>::max() &&
+                    "Malformed blob: invalid weights bank uid");
+        for (const auto& bank : m_device_banks) {
+            NPUW_ASSERT(bank.second.storage.count(uid) == 0 && "Malformed blob: duplicate weights bank uid");
+        }
+        uid_count = std::max(uid_count, uid + 1);
+        const auto context_ids = ids_mapper.get_ov_context_ids(uid);
+        NPUW_ASSERT(context_ids.has_value() && "Bank::deserialize: Context IDs not found for UID");
+        const auto source_id = context_ids->first;
+        const auto registry_it = m_context->m_weight_registry.find(source_id);
+        NPUW_ASSERT(registry_it != m_context->m_weight_registry.end() &&
+                    "Bank::deserialize: Source ID not found in weight registry");
+        NPUW_ASSERT(registry_it->second.size() == 1 &&
+                    "Bank::deserialize: weight_meta_map must contain exactly one entry");
+        const auto weight_source = ov::weight_sharing::get_runtime_weight_source(*m_context, source_id);
+        const auto shared_source = weight_source.m_weights.lock();
+        NPUW_ASSERT(shared_source && "Bank::deserialize: WeightSource must provide a valid shared source buffer");
+        for (const auto& [constant_id, weight_meta] : registry_it->second) {
+            NPUW_ASSERT(constant_id == 0 && weight_meta.m_offset == 0 &&
+                        "Bank::deserialize: invalid transformed constant");
+            auto constant_buffer = ov::weight_sharing::get_buffer(*m_context, shared_source, constant_id);
+            const auto& constant = get_transformed_constant(weight_source.m_device, uid);
+            auto& stored = m_device_banks[weight_source.m_device].storage[uid];
+            stored.tensor = weight_source.m_device == "CPU"
+                                ? tensor_factory(nullptr, weight_meta.m_type, constant.get_shape(), constant_buffer)
+                                : tensor_from_shared_buffer(shared_source);
+        }
+    }
+}
+
+bool Bank::StoredTensor::is_evaluated() const {
+    return static_cast<bool>(tensor);
+}
+
 void ov::npuw::orc::serialize(Stream& stream, ov::npuw::weights::Bank& var) {
     if (stream.output()) {
         var.serialize(stream);
@@ -570,12 +635,13 @@ void ov::npuw::orc::serialize(Stream& stream, ov::npuw::weights::Bank& var) {
 
 std::shared_ptr<Bank> BankManager::getBank(const std::string& bank_name,
                                            const std::shared_ptr<const ov::ICore>& core,
-                                           const std::string& alloc_device) {
+                                           const std::string& alloc_device,
+                                           std::shared_ptr<ov::weight_sharing::Context> weight_shared_context) {
     std::unique_lock guard(m_mutex);
 
     auto iter = m_bank_map.find(bank_name);
     if (iter == m_bank_map.end() || iter->second.expired()) {
-        auto bank = std::make_shared<Bank>(core, alloc_device, bank_name);
+        auto bank = std::make_shared<Bank>(core, alloc_device, bank_name, weight_shared_context);
         m_bank_map[bank_name] = bank;
         return bank;
     }
@@ -584,12 +650,13 @@ std::shared_ptr<Bank> BankManager::getBank(const std::string& bank_name,
 
 std::shared_ptr<Bank> ov::npuw::weights::bank(const std::string& bank_name,
                                               const std::shared_ptr<const ov::ICore>& core,
-                                              const std::string& alloc_device) {
+                                              const std::string& alloc_device,
+                                              std::shared_ptr<ov::weight_sharing::Context> weight_shared_context) {
     if (bank_name.empty()) {
         // Don't share this bank in manager
-        return std::make_shared<Bank>(core, alloc_device, bank_name);
+        return std::make_shared<Bank>(core, alloc_device, bank_name, weight_shared_context);
     }
 
     auto& instance = BankManager::getInstance();
-    return instance.getBank(bank_name, core, alloc_device);
+    return instance.getBank(bank_name, core, alloc_device, weight_shared_context);
 }

@@ -7,7 +7,6 @@
 #include <map>
 #include <memory>
 #include <mutex>
-#include <tuple>
 #include <unordered_map>
 
 #include "lazy_tensor.hpp"
@@ -18,6 +17,18 @@
 #include "openvino/runtime/tensor.hpp"
 #include "orc.hpp"
 #include "orc/schema_npuw.hpp"
+#include "weight_sharing_context_adapter.hpp"
+
+namespace ov {
+namespace npuw {
+namespace weights {
+class Bank;
+}  // namespace weights
+namespace orc {
+void serialize(ov::npuw::orc::Stream& stream, ov::npuw::weights::Bank& var);
+}  // namespace orc
+}  // namespace npuw
+}  // namespace ov
 
 namespace ov {
 namespace npuw {
@@ -26,13 +37,16 @@ class LLMCompiledModel;
 class CompiledModel;
 namespace weights {
 
-class Bank {
+class Bank : public WeightSharingContextAccessor {
 public:
     static constexpr ov::npuw::orc::TypeId kOrcType =
         static_cast<ov::npuw::orc::TypeId>(ov::npuw::orc::schema_npuw::WeightsBank::ID);
     static constexpr ov::npuw::orc::Version kOrcVersion = 1u;
 
-    Bank(const std::shared_ptr<const ov::ICore>& core, const std::string& alloc_device, const std::string& bank_name);
+    Bank(const std::shared_ptr<const ov::ICore>& core,
+         const std::string& alloc_device,
+         const std::string& bank_name,
+         std::shared_ptr<ov::weight_sharing::Context> weight_sharing_context = nullptr);
 
     // Register LazyTensor in a bank if it's not there. Returns LazyTensor's unique id
     int64_t registerLT(const LazyTensor& tensor, const std::string& device);
@@ -46,6 +60,8 @@ public:
     bool is_remote(int64_t uid) const;
 
     std::string get_name() const;
+    bool supports_reshape_views(const std::string& device) const;
+    static ov::npuw::orc::Version serialization_version(bool ensure_compatibility);
 
 private:
     friend class ov::npuw::LLMCompiledModel;
@@ -56,6 +72,7 @@ private:
         LazyTensor lt;
         ov::Tensor tensor;
         std::optional<int64_t> owner_uid;
+        bool is_evaluated() const;
     };
     // Constant data pointer -> allocation uids, one per element type and size
     using BufferOwners = std::unordered_map<const void*, std::vector<int64_t>>;
@@ -77,18 +94,21 @@ private:
 
     static Views find_earlier_owners(const DeviceBank& device_bank, const Candidates& candidates);
     static BufferOwners split_owners_and_views(const Candidates& candidates, Views& views);
-    static void bind_views(DeviceBank& device_bank, const Views& views, const std::string& device);
+    void bind_views(DeviceBank& device_bank, const Views& views, const std::string& device);
 
     int64_t register_tensor(DeviceBank& device_bank, const LazyTensor& tensor, bool use_reshape_views);
+    const std::string& allocation_device(const std::string& device) const;
     void evaluate_cpu(DeviceBank& device_bank, const Pending& to_process);
     void evaluate_and_allocate_on_device(DeviceBank& device_bank, const Pending& to_process, const std::string& device);
 
     void serialize(ov::npuw::orc::Stream& stream, bool preserve_views = true);
     void deserialize(ov::npuw::orc::Stream& stream, std::optional<ov::npuw::orc::Version> expected_version = {});
+    void deserialize_weight_context(ov::npuw::orc::Stream& stream, std::size_t bank_size);
     void read_and_add_tensor(ov::npuw::orc::Stream& stream, int64_t uid, const std::string& device);
     void read_and_add_view(int64_t uid, int64_t owner_uid, const ov::Shape& shape, const std::string& device);
 
     mutable std::mutex m_mutex;
+    std::mutex m_weight_sharing_mutex;
     std::shared_ptr<const ov::ICore> m_core = nullptr;
     std::string m_alloc_device;
     int64_t uid_count = 0;
@@ -97,7 +117,8 @@ private:
 
 std::shared_ptr<Bank> bank(const std::string& bank_name,
                            const std::shared_ptr<const ov::ICore>& core,
-                           const std::string& alloc_device);
+                           const std::string& alloc_device,
+                           std::shared_ptr<ov::weight_sharing::Context> weight_shared_context = nullptr);
 
 }  // namespace weights
 }  // namespace npuw

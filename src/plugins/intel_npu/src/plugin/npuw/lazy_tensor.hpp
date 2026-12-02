@@ -84,9 +84,8 @@ public:
     // Data pointer of the Constant behind a plain Constant-backed tensor. nullptr for tensors with
     // transformations, detached tensors and imported (weightless) ones.
     const void* const_data_ptr() const;
-    ov::Tensor imported_const_for_comparison() const;
-    bool is_plain_constant() const;
-    bool shares_impl_with(const LazyTensor& other) const;
+    // Checks identity and, where available, source bytes against the registered allocation.
+    bool is_duplicate_of(const LazyTensor& other, const ov::Tensor& allocated) const;
 
     void read_weight(const ov::npuw::s11n::WeightsContext& ctx);
     operator bool() const;
@@ -106,7 +105,6 @@ namespace op {
 // instead of changing the existing v0 layout.
 class Const {
     friend struct ov::npuw::weights::LazyTensorImpl;
-    friend class ov::npuw::weights::LazyTensor;
 
 public:
     static constexpr std::uint16_t kVersion = 0u;
@@ -120,6 +118,7 @@ public:
     void read_weight(const ov::npuw::s11n::WeightsContext& ctx);
     void detach();
     void serialize(ov::npuw::orc::Stream& stream);
+    bool mark_canonical_offset();
 
 private:
     // Checks the deserialized weight description (type/shape/offset/byte_size) against the
@@ -267,10 +266,7 @@ public:
     static constexpr std::uint16_t kVersion = 0u;
 
     Reshape() = default;
-    Reshape(const LazyTensor& source, ov::Shape target_shape, bool canonical = false)
-        : tensor(source),
-          shape(std::move(target_shape)),
-          canonical_offset(canonical) {}
+    Reshape(const LazyTensor& source, ov::Shape target_shape, bool canonical = false);
 
     std::size_t hash() const;
     bool operator==(const Reshape& other) const;
