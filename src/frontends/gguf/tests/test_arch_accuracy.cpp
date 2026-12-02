@@ -248,54 +248,68 @@ TEST(GGUFInkling, PaddedVocabularyAndIntegerPositionState) {
     *unpadded.data<uint32_t>() = 29;
     metadata["inkling2.vocab_size_unpadded"] = unpadded;
     detail::MetadataStore store{metadata};
-    detail::WeightStore tensors{std::get<1>(loaded)};
-    const auto graph = make_inkling_builder({GgufMetadata(store), "inkling2", &tensors})->build();
-    FrontEnd frontend;
-    frontend.add_extension(std::make_shared<GenAIExtension>());
-    std::shared_ptr<GgufDecoder> decoder = std::make_shared<GgufBuilderDecoder>(graph);
-    const auto model = frontend.convert(frontend.load(decoder));
-    // GenAI selects the sampled rows before the LM head, so it must reach the head MatMul from the
-    // logits through the softcap only.
-    auto head = model->output("logits").get_node()->input_value(0).get_node_shared_ptr();
-    while (ov::is_type_any_of<ov::op::v1::Multiply, ov::op::v1::Divide, ov::op::v0::Tanh>(head))
-        head = head->get_input_node_shared_ptr(0);
-    ASSERT_TRUE(ov::is_type<ov::op::v0::MatMul>(head));
-    EXPECT_EQ(head->get_output_partial_shape(0)[2], 29);
-    ov::Core core;
-    auto request = core.compile_model(model,
-                                      "CPU",
-                                      ov::hint::inference_precision(ov::element::f32),
-                                      ov::hint::dynamic_quantization_group_size(0),
-                                      ov::inference_num_threads(4))
-                       .create_infer_request();
-    set_tensor(request, "input_ids", ov::element::i64, {1, 3}, std::vector<int64_t>{1, 2, 3});
-    set_tensor(request, "position_ids", ov::element::i64, {1, 3}, std::vector<int64_t>{0, 1, 2});
-    set_tensor(request, "attention_mask", ov::element::i64, {1, 3}, std::vector<int64_t>{1, 1, 1});
-    set_tensor(request, "beam_idx", ov::element::i32, {1}, std::vector<int32_t>{0});
-    request.infer();
-    const auto logits = request.get_tensor("logits");
-    ASSERT_EQ(logits.get_shape(), (ov::Shape{1, 3, 29}));
-    const auto& expected = ov_gguf_test::npz_array(arrays, "logits");
-    ov_gguf_test::expect_nmse_below(
-        ov_gguf_test::nmse(ov_gguf_test::last_position_logits(logits).data(), expected.data<float>(), 29),
-        1e-5);
-    for (auto state : request.query_state())
-        state.reset();
-    const std::vector<int64_t> large_positions{257, 2049, 16777217};
-    set_tensor(request, "position_ids", ov::element::i64, {1, 3}, large_positions);
-    request.infer();
-    bool found_positions = false;
-    for (const auto& state : request.query_state()) {
-        if (state.get_name() != "cache_positions")
+    const auto head = std::get<1>(loaded).at("output.weight");
+    // Leading singleton dimensions must not shift the vocabulary axis that the head trim slices.
+    for (const size_t leading : {0, 1, 2}) {
+        SCOPED_TRACE(leading);
+        auto weights = std::get<1>(loaded);
+        auto& reshaped = weights.at("output.weight");
+        reshaped.shape.insert(reshaped.shape.begin(), leading, 1);
+        if (reshaped.data.get_shape() == head.shape) {
+            reshaped.data = ov::Tensor(head.data.get_element_type(), reshaped.shape);
+            std::memcpy(reshaped.data.data(), head.data.data(), head.data.get_byte_size());
+        }
+        detail::WeightStore tensors{weights};
+        const auto graph = make_inkling_builder({GgufMetadata(store), "inkling2", &tensors})->build();
+        FrontEnd frontend;
+        frontend.add_extension(std::make_shared<GenAIExtension>());
+        std::shared_ptr<GgufDecoder> decoder = std::make_shared<GgufBuilderDecoder>(graph);
+        const auto model = frontend.convert(frontend.load(decoder));
+        // GenAI selects the sampled rows before the LM head, so it must reach the head MatMul from the
+        // logits through the softcap only.
+        auto head_mm = model->output("logits").get_node()->input_value(0).get_node_shared_ptr();
+        while (ov::is_type_any_of<ov::op::v1::Multiply, ov::op::v1::Divide, ov::op::v0::Tanh>(head_mm))
+            head_mm = head_mm->get_input_node_shared_ptr(0);
+        ASSERT_TRUE(ov::is_type<ov::op::v0::MatMul>(head_mm));
+        EXPECT_EQ(head_mm->get_output_partial_shape(0)[2], 29);
+        ov::Core core;
+        auto request = core.compile_model(model,
+                                          "CPU",
+                                          ov::hint::inference_precision(ov::element::f32),
+                                          ov::hint::dynamic_quantization_group_size(0),
+                                          ov::inference_num_threads(4))
+                           .create_infer_request();
+        set_tensor(request, "input_ids", ov::element::i64, {1, 3}, std::vector<int64_t>{1, 2, 3});
+        set_tensor(request, "position_ids", ov::element::i64, {1, 3}, std::vector<int64_t>{0, 1, 2});
+        set_tensor(request, "attention_mask", ov::element::i64, {1, 3}, std::vector<int64_t>{1, 1, 1});
+        set_tensor(request, "beam_idx", ov::element::i32, {1}, std::vector<int32_t>{0});
+        request.infer();
+        const auto logits = request.get_tensor("logits");
+        ASSERT_EQ(logits.get_shape(), (ov::Shape{1, 3, 29}));
+        const auto& expected = ov_gguf_test::npz_array(arrays, "logits");
+        ov_gguf_test::expect_nmse_below(
+            ov_gguf_test::nmse(ov_gguf_test::last_position_logits(logits).data(), expected.data<float>(), 29),
+            1e-5);
+        if (leading != 0)
             continue;
-        found_positions = true;
-        const auto cached = state.get_state();
-        ASSERT_EQ(cached.get_element_type(), ov::element::i32);
-        ASSERT_EQ(cached.get_size(), large_positions.size());
-        for (size_t i = 0; i < large_positions.size(); ++i)
-            EXPECT_EQ(cached.data<const int32_t>()[i], large_positions[i]);
+        for (auto state : request.query_state())
+            state.reset();
+        const std::vector<int64_t> large_positions{257, 2049, 16777217};
+        set_tensor(request, "position_ids", ov::element::i64, {1, 3}, large_positions);
+        request.infer();
+        bool found_positions = false;
+        for (const auto& state : request.query_state()) {
+            if (state.get_name() != "cache_positions")
+                continue;
+            found_positions = true;
+            const auto cached = state.get_state();
+            ASSERT_EQ(cached.get_element_type(), ov::element::i32);
+            ASSERT_EQ(cached.get_size(), large_positions.size());
+            for (size_t i = 0; i < large_positions.size(); ++i)
+                EXPECT_EQ(cached.data<const int32_t>()[i], large_positions[i]);
+        }
+        EXPECT_TRUE(found_positions);
     }
-    EXPECT_TRUE(found_positions);
 }
 
 TEST(GGUFPagedAttention, Qwen3MoeMatchesLlamaCpu) {
@@ -456,6 +470,55 @@ TEST(GGUFAFMoE, ExplicitRoutingWindowAndRopeOverrides) {
     options.rope_skip_period = 0;
     const auto with_rope = resolve_decoder_parameters(GgufMetadata(store), RopeMode::Neox, options);
     EXPECT_EQ(DecoderConfig(with_rope, std::get<1>(loaded)).rope_skip_period, 0);
+}
+
+TEST(GGUFFlint, RopePatternSlidingRopeAndLayerOverrides) {
+    using namespace ov::frontend::gguf;
+    const auto arrays = cnpy::npz_load(ov_gguf_test::test_data_dir() + "/arch_accuracy/flint.npz");
+    const ov_gguf_test::TemporaryGguf temporary(ov_gguf_test::npz_array(arrays, "model"));
+    auto loaded = get_gguf_data(temporary.path);
+    auto& metadata = std::get<0>(loaded);
+    const auto& weights = std::get<1>(loaded);
+    {
+        detail::MetadataStore store{metadata};
+        auto parameters = resolve_decoder_parameters(GgufMetadata(store), RopeMode::Neox);
+        EXPECT_EQ(parameters.attention.rope_layers, (std::vector<int32_t>{0, 1, 1, 0}));
+        EXPECT_FLOAT_EQ(parameters.attention.sliding_rope.freq_base, parameters.attention.rope.freq_base);
+        const DecoderConfig config(parameters, weights);
+        EXPECT_TRUE(config.has_sinks);
+        EXPECT_TRUE(config.moe_sigmoid_gating);
+        EXPECT_TRUE(config.expert_weights_norm);
+        EXPECT_TRUE(config.moe_rescale_down_input);
+        for (int layer = 0; layer < 4; ++layer) {
+            const bool sliding = layer == 1 || layer == 2;
+            EXPECT_EQ(config.layer_is_swa(layer), sliding);
+            EXPECT_EQ(config.layer_has_rope(layer), sliding);
+            EXPECT_EQ(config.layer_is_moe(layer), layer > 0);
+            EXPECT_FLOAT_EQ(config.layer_rope_config(layer).freq_base, 100.0f);
+        }
+        parameters.layers.resize(4);
+        parameters.layers[0].rope_enabled = true;
+        parameters.layers[1].rope_enabled = false;
+        const DecoderConfig overridden(parameters, weights);
+        EXPECT_TRUE(overridden.layer_has_rope(0));
+        EXPECT_FALSE(overridden.layer_has_rope(1));
+        EXPECT_TRUE(overridden.layer_has_rope(2));
+        parameters.layers.clear();
+        parameters.attention.rope_skip_period = 2;
+        const DecoderConfig periodic(parameters, weights);
+        for (int layer = 0; layer < 4; ++layer)
+            EXPECT_EQ(periodic.layer_has_rope(layer), layer % 2 == 0);
+        parameters.attention.rope_skip_period = 0;
+        parameters.attention.rope_layers = {1, 0};
+        EXPECT_THROW(DecoderConfig(parameters, weights), ov::Exception);
+    }
+    ov::Tensor no_rope(ov::element::boolean, {});
+    *no_rope.data<bool>() = false;
+    metadata["flint.attention.rope_pattern"] = no_rope;
+    detail::MetadataStore store{metadata};
+    const DecoderConfig config(resolve_decoder_parameters(GgufMetadata(store), RopeMode::Neox), weights);
+    for (int layer = 0; layer < 4; ++layer)
+        EXPECT_FALSE(config.layer_has_rope(layer));
 }
 
 TEST(GGUFDSparkAccuracy, ConfidenceAndMarkovHeadsAreIndependent) {
@@ -2531,6 +2594,10 @@ INSTANTIATE_TEST_SUITE_P(Architectures,
                                            "smollm3",
                                            "spark2_5",
                                            "mellum",
+                                           "mellum-yarn",
+                                           "mellum-yarn-logmul",
+                                           "flint",
+                                           "flint-rescale",
                                            "muse-glimmer",
                                            "deepseek2-ocr",
                                            "devstral-small",
