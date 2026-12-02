@@ -186,9 +186,9 @@ TEST_F(BlobSectionsRegistryTest, NormalRegistryGetters) {
 
     const std::unordered_map<SectionType, size_t> summary = registry.get_content_summary();
     ASSERT_EQ(summary.size(), 2);
-    ASSERT_TRUE(summary.count(SectionTypeCode::BATCH_SIZE));
-    ASSERT_TRUE(summary.count(SectionTypeCode::COMPILER_VERSION));
-    ASSERT_FALSE(summary.count(SectionTypeCode::IO_LAYOUTS));
+    ASSERT_TRUE(summary.contains(SectionTypeCode::BATCH_SIZE));
+    ASSERT_TRUE(summary.contains(SectionTypeCode::COMPILER_VERSION));
+    ASSERT_FALSE(summary.contains(SectionTypeCode::IO_LAYOUTS));
     ASSERT_EQ(summary.at(SectionTypeCode::BATCH_SIZE), 2);
     ASSERT_EQ(summary.at(SectionTypeCode::COMPILER_VERSION), 1);
 }
@@ -228,14 +228,14 @@ TEST_F(BlobSectionsRegistryTest, NormalRegistryRuntimeRequirements) {
 
     const std::map<SectionID, std::string> sections_requirements = runtime_requirements.get_sections_requirements();
     ASSERT_EQ(sections_requirements.size(), 1);
-    ASSERT_TRUE(sections_requirements.count(2));
+    ASSERT_TRUE(sections_requirements.contains(2));
     ASSERT_EQ(sections_requirements.at(2), STRING_THAT_EVALUATES_TO_SUPPORTED.data());
 
     const std::unordered_map<SectionID, SectionType> id_to_type = runtime_requirements.get_section_id_to_type_mapping();
     ASSERT_EQ(id_to_type.size(), 3);
-    ASSERT_TRUE(id_to_type.count(0));
-    ASSERT_TRUE(id_to_type.count(1));
-    ASSERT_TRUE(id_to_type.count(2));
+    ASSERT_TRUE(id_to_type.contains(0));
+    ASSERT_TRUE(id_to_type.contains(1));
+    ASSERT_TRUE(id_to_type.contains(2));
     ASSERT_EQ(id_to_type.at(0), SectionType(SectionTypeCode::BATCH_SIZE));
     ASSERT_EQ(id_to_type.at(1), SectionType(SectionTypeCode::COMPILER_VERSION));
     ASSERT_EQ(id_to_type.at(2), SectionType(SectionTypeCode::IO_LAYOUTS));

@@ -27,7 +27,7 @@ SectionID BlobSectionsRegistry::register_section(const std::shared_ptr<ISection>
                     "volatile and depends on all other registered sections");
 
     const SectionID section_id = parsed_id.has_value() ? parsed_id.value() : SectionID(m_next_section_id++);
-    OPENVINO_ASSERT(!m_ids_to_sections.count(section_id),
+    OPENVINO_ASSERT(!m_ids_to_sections.contains(section_id),
                     "The same section ID has been attributed to two distinct sections");
 
     if (parsed_id.has_value()) {
@@ -87,11 +87,11 @@ std::queue<std::shared_ptr<ISection>> BlobSectionsRegistry::get_write_queue() co
 }
 
 bool BlobSectionsRegistry::has_section_of_type(const SectionType section_type) const {
-    return m_types_to_sections.count(section_type) ? m_types_to_sections.at(section_type).size() > 0 : false;
+    return m_types_to_sections.contains(section_type) ? m_types_to_sections.at(section_type).size() > 0 : false;
 }
 
 size_t BlobSectionsRegistry::count_sections_of_type(const SectionType section_type) const {
-    return m_types_to_sections.count(section_type) ? m_types_to_sections.at(section_type).size() : 0;
+    return m_types_to_sections.contains(section_type) ? m_types_to_sections.at(section_type).size() : 0;
 }
 
 std::unordered_map<SectionType, size_t> BlobSectionsRegistry::get_content_summary() const {

@@ -536,7 +536,7 @@ ov::CompatibilityCheck CRE::evaluate(
                 const auto section_type = std::dynamic_pointer_cast<SectionType>(*expression_iterator);
 
                 type_evaluation_results[*section_type] = *section_type == SectionTypeCode::UNKNOWN ? false
-                                                         : section_type_evaluators.count(*section_type)
+                                                         : section_type_evaluators.contains(*section_type)
                                                              ? section_type_evaluators.at(*section_type)->get_result()
                                                              : true;
                 ov::CompatibilityCheck operand = bool_to_compatibility_check(type_evaluation_results.at(*section_type));
@@ -554,7 +554,7 @@ ov::CompatibilityCheck CRE::evaluate(
                         CRE_ASSERT(section_id, "Expected a section ID token to follow the section type", *section_type);
 
                         instance_evaluation_results[*section_id] =
-                            section_instance_evaluators.count(*section_id)
+                            section_instance_evaluators.contains(*section_id)
                                 ? section_instance_evaluators.at(*section_id).get_result()
                                 : ov::CompatibilityCheck::SUPPORTED;
                         operand = instance_evaluation_results.at(*section_id);

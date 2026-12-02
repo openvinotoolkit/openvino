@@ -124,34 +124,34 @@ TEST_F(RuntimeRequirementsTest, EvaluationResultWithEvaluators) {
     RuntimeRequirementsEvaluationResult evaluation_result =
         runtime_requirements.check_compatibility(type_evaluators, instance_evaluators);
     ASSERT_EQ(evaluation_result.final_result, ov::CompatibilityCheck::UNSUPPORTED);
-    ASSERT_TRUE(evaluation_result.type_evaluations.count(SectionTypeCode::ELF_MAIN_SCHEDULE));
+    ASSERT_TRUE(evaluation_result.type_evaluations.contains(SectionTypeCode::ELF_MAIN_SCHEDULE));
     ASSERT_FALSE(evaluation_result.type_evaluations.at(SectionTypeCode::ELF_MAIN_SCHEDULE));
-    ASSERT_FALSE(evaluation_result.instance_evaluations.count(0));
+    ASSERT_FALSE(evaluation_result.instance_evaluations.contains(0));
 
     type_evaluators[SectionTypeCode::ELF_MAIN_SCHEDULE] = MOCK_TYPE_EVALUATOR_TRUE;
     evaluation_result = runtime_requirements.check_compatibility(type_evaluators, instance_evaluators);
     ASSERT_EQ(evaluation_result.final_result, ov::CompatibilityCheck::SUPPORTED);
-    ASSERT_TRUE(evaluation_result.type_evaluations.count(SectionTypeCode::ELF_MAIN_SCHEDULE));
+    ASSERT_TRUE(evaluation_result.type_evaluations.contains(SectionTypeCode::ELF_MAIN_SCHEDULE));
     ASSERT_TRUE(evaluation_result.type_evaluations.at(SectionTypeCode::ELF_MAIN_SCHEDULE));
-    ASSERT_TRUE(evaluation_result.instance_evaluations.count(0));
+    ASSERT_TRUE(evaluation_result.instance_evaluations.contains(0));
     ASSERT_EQ(evaluation_result.instance_evaluations.at(0), ov::CompatibilityCheck::SUPPORTED);
 
     runtime_requirements =
         RuntimeRequirements({{SectionID(0), STRING_THAT_EVALUATES_TO_UNSUPPORTED.data()}}, cre, section_id_to_type);
     evaluation_result = runtime_requirements.check_compatibility(type_evaluators, instance_evaluators);
     ASSERT_EQ(evaluation_result.final_result, ov::CompatibilityCheck::UNSUPPORTED);
-    ASSERT_TRUE(evaluation_result.type_evaluations.count(SectionTypeCode::ELF_MAIN_SCHEDULE));
+    ASSERT_TRUE(evaluation_result.type_evaluations.contains(SectionTypeCode::ELF_MAIN_SCHEDULE));
     ASSERT_TRUE(evaluation_result.type_evaluations.at(SectionTypeCode::ELF_MAIN_SCHEDULE));
-    ASSERT_TRUE(evaluation_result.instance_evaluations.count(0));
+    ASSERT_TRUE(evaluation_result.instance_evaluations.contains(0));
     ASSERT_EQ(evaluation_result.instance_evaluations.at(0), ov::CompatibilityCheck::UNSUPPORTED);
 
     runtime_requirements =
         RuntimeRequirements({{SectionID(0), STRING_THAT_EVALUATES_TO_UNKNOWN.data()}}, cre, section_id_to_type);
     evaluation_result = runtime_requirements.check_compatibility(type_evaluators, instance_evaluators);
     ASSERT_EQ(evaluation_result.final_result, ov::CompatibilityCheck::NOT_APPLICABLE);
-    ASSERT_TRUE(evaluation_result.type_evaluations.count(SectionTypeCode::ELF_MAIN_SCHEDULE));
+    ASSERT_TRUE(evaluation_result.type_evaluations.contains(SectionTypeCode::ELF_MAIN_SCHEDULE));
     ASSERT_TRUE(evaluation_result.type_evaluations.at(SectionTypeCode::ELF_MAIN_SCHEDULE));
-    ASSERT_TRUE(evaluation_result.instance_evaluations.count(0));
+    ASSERT_TRUE(evaluation_result.instance_evaluations.contains(0));
     ASSERT_EQ(evaluation_result.instance_evaluations.at(0), ov::CompatibilityCheck::NOT_APPLICABLE);
 }
 
@@ -174,22 +174,22 @@ TEST_F(RuntimeRequirementsTest, EvaluationResultWithMissingEvaluators) {
     RuntimeRequirementsEvaluationResult evaluation_result =
         runtime_requirements.check_compatibility(type_evaluators, {});
     ASSERT_EQ(evaluation_result.final_result, ov::CompatibilityCheck::UNSUPPORTED);
-    ASSERT_TRUE(evaluation_result.type_evaluations.count(SectionTypeCode::ELF_MAIN_SCHEDULE));
+    ASSERT_TRUE(evaluation_result.type_evaluations.contains(SectionTypeCode::ELF_MAIN_SCHEDULE));
     ASSERT_FALSE(evaluation_result.type_evaluations.at(SectionTypeCode::ELF_MAIN_SCHEDULE));
-    ASSERT_FALSE(evaluation_result.instance_evaluations.count(0));
+    ASSERT_FALSE(evaluation_result.instance_evaluations.contains(0));
 
     evaluation_result = runtime_requirements.check_compatibility({}, instance_evaluators);
     ASSERT_EQ(evaluation_result.final_result, ov::CompatibilityCheck::NOT_APPLICABLE);
-    ASSERT_TRUE(evaluation_result.type_evaluations.count(SectionTypeCode::ELF_MAIN_SCHEDULE));
+    ASSERT_TRUE(evaluation_result.type_evaluations.contains(SectionTypeCode::ELF_MAIN_SCHEDULE));
     ASSERT_TRUE(evaluation_result.type_evaluations.at(SectionTypeCode::ELF_MAIN_SCHEDULE));
-    ASSERT_TRUE(evaluation_result.instance_evaluations.count(0));
+    ASSERT_TRUE(evaluation_result.instance_evaluations.contains(0));
     ASSERT_EQ(evaluation_result.instance_evaluations.at(0), ov::CompatibilityCheck::NOT_APPLICABLE);
 
     evaluation_result = runtime_requirements.check_compatibility({}, {});
     ASSERT_EQ(evaluation_result.final_result, ov::CompatibilityCheck::SUPPORTED);
-    ASSERT_TRUE(evaluation_result.type_evaluations.count(SectionTypeCode::ELF_MAIN_SCHEDULE));
+    ASSERT_TRUE(evaluation_result.type_evaluations.contains(SectionTypeCode::ELF_MAIN_SCHEDULE));
     ASSERT_TRUE(evaluation_result.type_evaluations.at(SectionTypeCode::ELF_MAIN_SCHEDULE));
-    ASSERT_TRUE(evaluation_result.instance_evaluations.count(0));
+    ASSERT_TRUE(evaluation_result.instance_evaluations.contains(0));
     ASSERT_EQ(evaluation_result.instance_evaluations.at(0), ov::CompatibilityCheck::SUPPORTED);
 }
 
@@ -217,14 +217,14 @@ TEST_F(RuntimeRequirementsTest, MoreComplexEvaluation) {
     const RuntimeRequirementsEvaluationResult evaluation_result =
         runtime_requirements.check_compatibility(type_evaluators, instance_evaluators);
     ASSERT_EQ(evaluation_result.final_result, ov::CompatibilityCheck::UNSUPPORTED);
-    ASSERT_TRUE(evaluation_result.type_evaluations.count(SectionTypeCode::BATCH_SIZE));
+    ASSERT_TRUE(evaluation_result.type_evaluations.contains(SectionTypeCode::BATCH_SIZE));
     ASSERT_TRUE(evaluation_result.type_evaluations.at(SectionTypeCode::BATCH_SIZE));
-    ASSERT_FALSE(evaluation_result.type_evaluations.count(SectionTypeCode::COMPILER_VERSION));
-    ASSERT_TRUE(evaluation_result.type_evaluations.count(SectionTypeCode::ELF_MAIN_SCHEDULE));
+    ASSERT_FALSE(evaluation_result.type_evaluations.contains(SectionTypeCode::COMPILER_VERSION));
+    ASSERT_TRUE(evaluation_result.type_evaluations.contains(SectionTypeCode::ELF_MAIN_SCHEDULE));
     ASSERT_FALSE(evaluation_result.type_evaluations.at(SectionTypeCode::ELF_MAIN_SCHEDULE));
-    ASSERT_FALSE(evaluation_result.instance_evaluations.count(0));
-    ASSERT_FALSE(evaluation_result.instance_evaluations.count(1));
-    ASSERT_TRUE(evaluation_result.instance_evaluations.count(2));
+    ASSERT_FALSE(evaluation_result.instance_evaluations.contains(0));
+    ASSERT_FALSE(evaluation_result.instance_evaluations.contains(1));
+    ASSERT_TRUE(evaluation_result.instance_evaluations.contains(2));
     ASSERT_EQ(evaluation_result.instance_evaluations.at(2), ov::CompatibilityCheck::SUPPORTED);
 }
 

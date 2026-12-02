@@ -50,7 +50,7 @@ parse_and_evaluate_runtime_requirements(
     const std::unordered_map<SectionType, std::shared_ptr<ISectionTypeEvaluator>>& type_evaluators,
     const std::unordered_map<SectionType, std::shared_ptr<ISectionInstanceEvaluator>>& instance_evaluators,
     const Logger& logger) {
-    OPENVINO_ASSERT(section_readers.count(SectionTypeCode::RUNTIME_REQUIREMENTS),
+    OPENVINO_ASSERT(section_readers.contains(SectionTypeCode::RUNTIME_REQUIREMENTS),
                     "No reader found for the runtime requirements section");
     const auto decode_result = base_reader.decode(ov::runtime::hsm::npu_device_id,
                                                   RUNTIME_REQUIREMENTS_TAG.id(),
@@ -89,7 +89,7 @@ void parse_section(
     const Logger& logger) {
     if (is_mandatory) {
         logger.trace("Parsing the mandatory section %s", debug_name.data());
-        OPENVINO_ASSERT(section_readers.count(section_type),
+        OPENVINO_ASSERT(section_readers.contains(section_type),
                         "No section reader found for mandatory section ",
                         debug_name);
 
@@ -103,7 +103,7 @@ void parse_section(
     }
 
     logger.trace("Parsing the optional section %s", debug_name.data());
-    if (!section_readers.count(section_type)) {
+    if (!section_readers.contains(section_type)) {
         logger.debug("No section reader found for optional section %s", debug_name.data());
         logger.warning(OPTIONAL_SECTION_PARSING_FAILED_MESSAGE.data(), debug_name.data());
         return;
@@ -196,12 +196,12 @@ std::pair<BlobSectionsRegistry, std::optional<RuntimeRequirements>> read_from(
         //  failure of parsing.
 
         const std::optional<bool> type_evaluation_result =
-            runtime_requirements_evaluation_result->type_evaluations.count(section_type)
+            runtime_requirements_evaluation_result->type_evaluations.contains(section_type)
                 ? std::make_optional(runtime_requirements_evaluation_result->type_evaluations.at(section_type))
                 : std::nullopt;
 
         std::optional<bool> instance_evaluation_result;
-        if (runtime_requirements_evaluation_result->instance_evaluations.count(section_id)) {
+        if (runtime_requirements_evaluation_result->instance_evaluations.contains(section_id)) {
             switch (runtime_requirements_evaluation_result->instance_evaluations.at(section_id)) {
             case ov::CompatibilityCheck::SUPPORTED: {
                 instance_evaluation_result = true;

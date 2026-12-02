@@ -670,27 +670,27 @@ TEST_F(CRETests, TypeAndInstanceEvaluationResults) {
         cre.check_compatibility(section_type_evaluators, section_instance_evaluators);
     ASSERT_EQ(result.final_result, ov::CompatibilityCheck::SUPPORTED);
     // Types and instances evaluate to true by default
-    ASSERT_TRUE(result.type_evaluations.count(BATCH_SIZE_CODE));
+    ASSERT_TRUE(result.type_evaluations.contains(BATCH_SIZE_CODE));
     ASSERT_TRUE(result.type_evaluations.at(BATCH_SIZE_CODE));
-    ASSERT_TRUE(result.instance_evaluations.count(0));
+    ASSERT_TRUE(result.instance_evaluations.contains(0));
     ASSERT_EQ(result.instance_evaluations.at(0), ov::CompatibilityCheck::SUPPORTED);
 
-    ASSERT_TRUE(result.type_evaluations.count(COMPILER_VERSION_CODE));
+    ASSERT_TRUE(result.type_evaluations.contains(COMPILER_VERSION_CODE));
     ASSERT_TRUE(result.type_evaluations.at(COMPILER_VERSION_CODE));
-    ASSERT_TRUE(result.instance_evaluations.count(2));
+    ASSERT_TRUE(result.instance_evaluations.contains(2));
     ASSERT_EQ(result.instance_evaluations.at(2), ov::CompatibilityCheck::NOT_APPLICABLE);
 
-    ASSERT_TRUE(result.type_evaluations.count(ELF_MAIN_SCHEDULE_CODE));
+    ASSERT_TRUE(result.type_evaluations.contains(ELF_MAIN_SCHEDULE_CODE));
     ASSERT_FALSE(result.type_evaluations.at(ELF_MAIN_SCHEDULE_CODE));
-    ASSERT_FALSE(result.instance_evaluations.count(1));
+    ASSERT_FALSE(result.instance_evaluations.contains(1));
 
-    ASSERT_TRUE(result.type_evaluations.count(ELF_INIT_SCHEDULES_CODE));
+    ASSERT_TRUE(result.type_evaluations.contains(ELF_INIT_SCHEDULES_CODE));
     ASSERT_TRUE(result.type_evaluations.at(ELF_INIT_SCHEDULES_CODE));
-    ASSERT_TRUE(result.instance_evaluations.count(4));
+    ASSERT_TRUE(result.instance_evaluations.contains(4));
     ASSERT_EQ(result.instance_evaluations.at(4), ov::CompatibilityCheck::UNSUPPORTED);
 
-    ASSERT_FALSE(result.type_evaluations.count(UNKNOWN_CODE));
-    ASSERT_FALSE(result.instance_evaluations.count(3));
+    ASSERT_FALSE(result.type_evaluations.contains(UNKNOWN_CODE));
+    ASSERT_FALSE(result.instance_evaluations.contains(3));
 }
 
 /**
@@ -823,15 +823,15 @@ TEST_F(CRETests, AndDeepEvaluation) {
     ASSERT_FALSE(section_instance_evaluators.at(SectionID(0)).evaluated());
     ASSERT_FALSE(section_instance_evaluators.at(SectionID(1)).evaluated());
 
-    ASSERT_TRUE(evaluation_result.type_evaluations.count(RUNTIME_REQUIREMENTS_CODE));
+    ASSERT_TRUE(evaluation_result.type_evaluations.contains(RUNTIME_REQUIREMENTS_CODE));
     ASSERT_TRUE(evaluation_result.type_evaluations.at(RUNTIME_REQUIREMENTS_CODE));
-    ASSERT_TRUE(evaluation_result.type_evaluations.count(BATCH_SIZE_CODE));
+    ASSERT_TRUE(evaluation_result.type_evaluations.contains(BATCH_SIZE_CODE));
     ASSERT_FALSE(evaluation_result.type_evaluations.at(BATCH_SIZE_CODE));
-    ASSERT_FALSE(evaluation_result.type_evaluations.count(ELF_MAIN_SCHEDULE_CODE));
-    ASSERT_TRUE(evaluation_result.type_evaluations.count(ELF_INIT_SCHEDULES_CODE));
+    ASSERT_FALSE(evaluation_result.type_evaluations.contains(ELF_MAIN_SCHEDULE_CODE));
+    ASSERT_TRUE(evaluation_result.type_evaluations.contains(ELF_INIT_SCHEDULES_CODE));
     ASSERT_TRUE(evaluation_result.type_evaluations.at(ELF_INIT_SCHEDULES_CODE));
-    ASSERT_FALSE(evaluation_result.instance_evaluations.count(0));
-    ASSERT_FALSE(evaluation_result.instance_evaluations.count(1));
+    ASSERT_FALSE(evaluation_result.instance_evaluations.contains(0));
+    ASSERT_FALSE(evaluation_result.instance_evaluations.contains(1));
 }
 
 /**
@@ -879,16 +879,16 @@ TEST_F(CRETests, OrDeepEvaluation) {
     ASSERT_TRUE(section_instance_evaluators.at(SectionID(0)).evaluated());
     ASSERT_FALSE(section_instance_evaluators.at(SectionID(1)).evaluated());
 
-    ASSERT_TRUE(evaluation_result.type_evaluations.count(RUNTIME_REQUIREMENTS_CODE));
+    ASSERT_TRUE(evaluation_result.type_evaluations.contains(RUNTIME_REQUIREMENTS_CODE));
     ASSERT_TRUE(evaluation_result.type_evaluations.at(RUNTIME_REQUIREMENTS_CODE));
-    ASSERT_TRUE(evaluation_result.type_evaluations.count(BATCH_SIZE_CODE));
+    ASSERT_TRUE(evaluation_result.type_evaluations.contains(BATCH_SIZE_CODE));
     ASSERT_TRUE(evaluation_result.type_evaluations.at(BATCH_SIZE_CODE));
-    ASSERT_FALSE(evaluation_result.type_evaluations.count(ELF_MAIN_SCHEDULE_CODE));
-    ASSERT_TRUE(evaluation_result.type_evaluations.count(ELF_INIT_SCHEDULES_CODE));
+    ASSERT_FALSE(evaluation_result.type_evaluations.contains(ELF_MAIN_SCHEDULE_CODE));
+    ASSERT_TRUE(evaluation_result.type_evaluations.contains(ELF_INIT_SCHEDULES_CODE));
     ASSERT_TRUE(evaluation_result.type_evaluations.at(ELF_INIT_SCHEDULES_CODE));
-    ASSERT_TRUE(evaluation_result.instance_evaluations.count(0));
+    ASSERT_TRUE(evaluation_result.instance_evaluations.contains(0));
     ASSERT_EQ(evaluation_result.instance_evaluations.at(0), ov::CompatibilityCheck::SUPPORTED);
-    ASSERT_FALSE(evaluation_result.instance_evaluations.count(1));
+    ASSERT_FALSE(evaluation_result.instance_evaluations.contains(1));
 }
 
 class CREEvaluationTests : public ::testing::TestWithParam<CREParams> {

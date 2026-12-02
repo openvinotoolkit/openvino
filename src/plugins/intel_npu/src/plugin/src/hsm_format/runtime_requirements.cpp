@@ -84,12 +84,12 @@ RuntimeRequirements::build_single_section_instance_evaluators(
     std::unordered_map<SectionID, SingleSectionInstanceEvaluator> single_instance_evaluators;
 
     for (const auto& [section_id, section_runtime_requirements] : m_sections_requirements) {
-        OPENVINO_ASSERT(!single_instance_evaluators.count(section_id),
+        OPENVINO_ASSERT(!single_instance_evaluators.contains(section_id),
                         "Found a section that has at least two entries within the runtime requirements");
-        OPENVINO_ASSERT(m_section_id_to_type.count(section_id));
+        OPENVINO_ASSERT(m_section_id_to_type.contains(section_id));
         const SectionType section_type = m_section_id_to_type.at(section_id);
 
-        if (instance_evaluators.count(section_type)) {
+        if (instance_evaluators.contains(section_type)) {
             m_logger.trace("Building an instance evaluator for section %s",
                            section_type_and_id_to_string(section_type, section_id).data());
 
@@ -107,8 +107,8 @@ RuntimeRequirementsEvaluationResult RuntimeRequirements::check_compatibility(
     const std::unordered_map<SectionType, std::shared_ptr<ISectionInstanceEvaluator>>& instance_evaluators) {
     m_logger.debug("Evaluating the runtime requirements");
     // "Unknown" should implicitly evaluate to unsupported. Therefore, no evalutors need to be registered for this type.
-    OPENVINO_ASSERT(!type_evaluators.count(SectionTypeCode::UNKNOWN) &&
-                    !instance_evaluators.count(SectionTypeCode::UNKNOWN));
+    OPENVINO_ASSERT(!type_evaluators.contains(SectionTypeCode::UNKNOWN) &&
+                    !instance_evaluators.contains(SectionTypeCode::UNKNOWN));
 
     return m_cre.check_compatibility(type_evaluators, build_single_section_instance_evaluators(instance_evaluators));
 }
@@ -140,7 +140,7 @@ void RuntimeRequirementsSection::encode(const ov::runtime::hsm::SectionSink& sin
         m_runtime_requirements.get_section_id_to_type_mapping();
 
     for (const auto& [section_id, section_requirements] : sections_requirements) {
-        OPENVINO_ASSERT(section_id_to_type.count(section_id));
+        OPENVINO_ASSERT(section_id_to_type.contains(section_id));
         const SectionType section_type = section_id_to_type.at(section_id);
         std::string key = section_type_and_id_to_string(section_type, section_id);
         string_to_lower(key);
@@ -182,7 +182,7 @@ ov::runtime::hsm::SectionDecoder<std::shared_ptr<ISection>> RuntimeRequirementsS
         return std::nullopt;
     }
 
-    if (!parsed_content.count(VERSION_KEY.data())) {
+    if (!parsed_content.contains(VERSION_KEY.data())) {
         logger.warning("Missing runtime requirements version");
         return std::nullopt;
     }
@@ -200,7 +200,7 @@ ov::runtime::hsm::SectionDecoder<std::shared_ptr<ISection>> RuntimeRequirementsS
 
     // Parse the CRE if available
     CRE cre;
-    if (parsed_content.count(CRE_KEY.data())) {
+    if (parsed_content.contains(CRE_KEY.data())) {
         const std::string& serialized_cre = parsed_content.at(CRE_KEY.data());
         logger.debug("Parsing the CRE %s", serialized_cre.data());
 
@@ -233,7 +233,7 @@ ov::runtime::hsm::SectionDecoder<std::shared_ptr<ISection>> RuntimeRequirementsS
                 "section type and ID");
             return std::nullopt;
         }
-        if (sections_requirements.count(section_id.value()) || section_id_to_type.count(section_id.value())) {
+        if (sections_requirements.contains(section_id.value()) || section_id_to_type.contains(section_id.value())) {
             logger.warning("Found the same section ID more than once within the runtime requirements");
             return std::nullopt;
         }
@@ -250,7 +250,7 @@ bool is_runtime_requirements_format_v2(std::string_view runtime_requirements) {
     std::string serialized_version;
     try {
         compat::Parser parser(runtime_requirements, std::vector<std::string>());
-        if (!parser.getAttributes().count(VERSION_KEY.data())) {
+        if (!parser.getAttributes().contains(VERSION_KEY.data())) {
             return false;
         }
         serialized_version = parser.getAttribute(VERSION_KEY.data());
