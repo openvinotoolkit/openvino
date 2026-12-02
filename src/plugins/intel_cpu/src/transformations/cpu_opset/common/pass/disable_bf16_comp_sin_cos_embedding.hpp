@@ -24,7 +24,9 @@ namespace ov::intel_cpu {
  *  The node computing x, an Unsqueeze or Reshape between it and the Multiply,
  *  the Multiply, Sin and Cos are marked with @ref ov::disable_conversion(node, f16),
  *  so EnforceInferencePrecision keeps exactly these nodes in fp32, without
- *  spreading to their neighbours.
+ *  spreading to their neighbours. The node computing x is not marked when it is
+ *  a Parameter or Constant, since EnforceInferencePrecision never lowers such
+ *  input nodes to BF16.
  */
 class DisableBF16CompSinCosEmbedding : public ov::pass::MatcherPass {
 public:
