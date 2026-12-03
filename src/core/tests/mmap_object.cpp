@@ -14,6 +14,7 @@
 #include <numeric>
 #include <random>
 #include <sstream>
+#include <string_view>
 #include <thread>
 #include <utility>
 
@@ -85,10 +86,10 @@ TEST(MappedMemory, get_id_same_for_same_file) {
 
 TEST(MappedMemory, load_from_handle_takes_handle_ownership) {
     const std::filesystem::path file_path = utils::generateTestFilePrefix() + "_handle_ownership";
-    const char test_data[] = "Test data for handle ownership";
+    std::string_view test_data = "Test data for handle ownership";
     {
         std::ofstream os(file_path, std::ios::binary);
-        os.write(test_data, sizeof(test_data));
+        os.write(test_data.data(), test_data.size());
     }
 
     const auto handle = utils::open_ro_file(file_path);
@@ -96,7 +97,7 @@ TEST(MappedMemory, load_from_handle_takes_handle_ownership) {
     {
         auto mapped = load_mmap_object(handle);
         ASSERT_NE(mapped, nullptr);
-        EXPECT_EQ(std::string(mapped->data_as<char>(), mapped->size()), std::string(test_data, sizeof(test_data)));
+        EXPECT_EQ(std::string_view(mapped->data_as<char>(), mapped->size()), test_data);
     }
     EXPECT_FALSE(utils::is_file_handle_open(handle));
 
@@ -105,15 +106,15 @@ TEST(MappedMemory, load_from_handle_takes_handle_ownership) {
 
 TEST(MappedMemory, load_from_handle_closes_handle_on_failure) {
     const std::filesystem::path file_path = utils::generateTestFilePrefix() + "_handle_ownership_failure";
-    const char test_data[] = "Test data for handle ownership";
+    std::string_view test_data = "Test data for handle ownership";
     {
         std::ofstream os(file_path, std::ios::binary);
-        os.write(test_data, sizeof(test_data));
+        os.write(test_data.data(), test_data.size());
     }
 
     const auto handle = utils::open_ro_file(file_path);
     ASSERT_TRUE(utils::is_file_handle_open(handle));
-    EXPECT_ANY_THROW(std::ignore = load_mmap_object(handle, 0, sizeof(test_data) + 1));
+    EXPECT_ANY_THROW(std::ignore = load_mmap_object(handle, 0, test_data.size() + 1));
     EXPECT_FALSE(utils::is_file_handle_open(handle));
 
     std::filesystem::remove(file_path);

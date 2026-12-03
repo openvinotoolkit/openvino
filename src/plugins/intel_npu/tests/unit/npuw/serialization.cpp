@@ -3145,8 +3145,8 @@ TEST(SerializationTest, OVTypes_LazyTensor_weightless_mmap_file_shrunk_after_imp
     OV_EXPECT_THROW_HAS_SUBSTRING(res.eval(), ov::AssertFailure, "[NPU] ORC weight offset/size out of range");
 }
 
-// The FileHandleProvider hands over ownership of each handle; mmap_weights() must not leak it (CVS-201098).
 TEST(SerializationTest, MmapWeights_releases_provider_handle) {
+    // FileHandleProvider hands over handle ownership to mmap_weights().
     const std::vector<uint8_t> file_bytes(64, 0x5Au);
     const ScopedFile weights_file = write_binary_file("handle_provider", file_bytes);
 
