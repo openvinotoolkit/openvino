@@ -170,7 +170,10 @@ class TestMaskedScatterRows(PytorchLayerTest):
     @pytest.mark.parametrize("mask_form", ROW_MASK_FORMS)
     @pytest.mark.parametrize("capture", ["trace", "export"])
     def test_masked_scatter_rows_without_nonzero(self, mask_form, capture, ie_device, precision, ir_version):
+        if ie_device != "CPU" or precision != "FP32":
+            pytest.skip("graph structure does not depend on device or precision")
         model, _ = self.create_model(mask_form)
+        self._reset_random_state()
         inputs_list = []
         for array in self._prepare_input([2, 7, 16], mask_form, partial_row=False):
             inputs_list.append(torch.from_numpy(array))

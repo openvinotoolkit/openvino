@@ -128,6 +128,7 @@ Output<Node> scatter_rows(const NodeContext& context,
 
     auto data_and_source_rows =
         context.mark_node(std::make_shared<v0::Concat>(OutputVector{data_rows, source_rows}, 0));
+    // If source has too few rows (torch raises), Gather-8 fills the rows it can't read with zeros.
     auto result_rows = context.mark_node(std::make_shared<v8::Gather>(data_and_source_rows, row_index, zero_scalar));
     return context.mark_node(std::make_shared<v1::Reshape>(result_rows, data_shape, false));
 }
