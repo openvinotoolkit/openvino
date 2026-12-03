@@ -9,6 +9,8 @@
 
 #include "host_flash_attention.hpp"
 
+#include <algorithm>
+
 #include "intel_npu/ops/flash_attention_tile.hpp"
 #include "logging.hpp"
 #include "npuw_transformations/detect_causal_mask.hpp"
@@ -26,8 +28,8 @@ namespace function {
 
 namespace opp = ov::pass::pattern;
 
-// Helper struct: Holds all input parameter nodes for HFA tile model creation
-// Contains 7 parameters: past_acc, past_max, past_d, k_tile, v_tile, q, mask_tile
+// Helper struct: Holds input parameters for HFA tile model creation
+// Contains the state, K/V, Q, and optional mask parameters.
 struct HFATileInputs {
     std::shared_ptr<ov::op::v0::Parameter> past_acc;
     std::shared_ptr<ov::op::v0::Parameter> past_max;
@@ -58,6 +60,18 @@ struct FlashAttentionResults {
     ov::Output<ov::Node> d;
 };
 
+static std::shared_ptr<ov::Node> skip_convert_nodes(const std::shared_ptr<ov::Node>& node) {
+    auto current = node;
+    while (current && ov::is_type<ov::op::v0::Convert>(current.get())) {
+        if (current->get_input_size() > 0) {
+            current = current->get_input_node_shared_ptr(0);
+        } else {
+            break;
+        }
+    }
+    return current;
+}
+
 // ============================================================================
 // Helper function: Create input parameters for HFA tile model
 // ============================================================================
@@ -83,7 +97,7 @@ static HFATileInputs create_hfa_tile_inputs(const ov::Shape& q_shape,
 
     HFATileInputs inputs;
 
-    auto set_param_name = [](std::shared_ptr<ov::op::v0::Parameter>& param, HFATileInputId id) {
+    auto set_param_name = [](const std::shared_ptr<ov::op::v0::Parameter>& param, HFATileInputId id) {
         const char* name = hfa_tile_input_id_to_string(id);
         param->set_friendly_name(name);
         param->output(0).get_tensor().set_names({name});
@@ -768,24 +782,8 @@ static std::shared_ptr<ov::Model> create_hfa_tile_model(const ov::Shape& q_shape
     if (use_mask) {
         model_params.push_back(inputs.mask_tile);
     }
-
     // Create and return model
     return std::make_shared<ov::Model>(model_results, model_params, model_name);
-}
-
-// ============================================================================
-// Helper function: Extract actual Parameter by skipping Convert nodes
-// ============================================================================
-static std::shared_ptr<ov::Node> skip_convert_nodes(const std::shared_ptr<ov::Node>& node) {
-    auto current = node;
-    while (current && ov::is_type<ov::op::v0::Convert>(current.get())) {
-        if (current->get_input_size() > 0) {
-            current = current->get_input_node_shared_ptr(0);
-        } else {
-            break;
-        }
-    }
-    return current;
 }
 
 // ============================================================================
@@ -847,9 +845,16 @@ static void build_sdpa_param_mapping(HostFlashAttention& hfa,
         hfa._attention_mask_param_idx = model->get_parameter_index(add_param);
     }
 
+    if (auto sink_param = extract_param(pattern_nodes.attention_sink_node)) {
+        hfa._attention_sink_param_idx = model->get_parameter_index(sink_param);
+    }
+
     LOG_INFO("Built SDPA input mapping: query="
              << hfa._query_param_idx << ", present_key=" << hfa._present_key_param_idx
              << ", present_value=" << hfa._present_value_param_idx << ", mask=" << hfa._attention_mask_param_idx);
+    if (hfa._attention_sink_param_idx) {
+        LOG_INFO("  Attention sink: parameter index " << *hfa._attention_sink_param_idx);
+    }
     LOG_INFO("  Past key blocks: " << hfa._past_key_block_indices.size());
     LOG_INFO("  Past value blocks: " << hfa._past_value_block_indices.size());
 
@@ -870,7 +875,8 @@ static void build_sdpa_param_mapping(HostFlashAttention& hfa,
 // ============================================================================
 // Helper function: Build tile model parameter index mapping
 // ============================================================================
-static void build_tile_param_mapping(HostFlashAttention& hfa, const std::shared_ptr<ov::Model>& tile_model) {
+static void build_tile_param_mapping(std::map<HFATileInputId, std::size_t>& mapping,
+                                     const std::shared_ptr<ov::Model>& tile_model) {
     LOG_INFO("Building HFA Tile Model input index mapping...");
 
     // Parse tile model inputs by their tensor names
@@ -887,19 +893,19 @@ static void build_tile_param_mapping(HostFlashAttention& hfa, const std::shared_
 
         // Map tensor name to enum ID
         if (name == hfa_tile_input_id_to_string(HFATileInputId::PAST_ACC)) {
-            hfa._tile_param_index_map[HFATileInputId::PAST_ACC] = i;
+            mapping[HFATileInputId::PAST_ACC] = i;
         } else if (name == hfa_tile_input_id_to_string(HFATileInputId::PAST_MAX)) {
-            hfa._tile_param_index_map[HFATileInputId::PAST_MAX] = i;
+            mapping[HFATileInputId::PAST_MAX] = i;
         } else if (name == hfa_tile_input_id_to_string(HFATileInputId::PAST_D)) {
-            hfa._tile_param_index_map[HFATileInputId::PAST_D] = i;
+            mapping[HFATileInputId::PAST_D] = i;
         } else if (name == hfa_tile_input_id_to_string(HFATileInputId::K_TILE)) {
-            hfa._tile_param_index_map[HFATileInputId::K_TILE] = i;
+            mapping[HFATileInputId::K_TILE] = i;
         } else if (name == hfa_tile_input_id_to_string(HFATileInputId::V_TILE)) {
-            hfa._tile_param_index_map[HFATileInputId::V_TILE] = i;
+            mapping[HFATileInputId::V_TILE] = i;
         } else if (name == hfa_tile_input_id_to_string(HFATileInputId::Q)) {
-            hfa._tile_param_index_map[HFATileInputId::Q] = i;
+            mapping[HFATileInputId::Q] = i;
         } else if (name == hfa_tile_input_id_to_string(HFATileInputId::MASK_TILE)) {
-            hfa._tile_param_index_map[HFATileInputId::MASK_TILE] = i;
+            mapping[HFATileInputId::MASK_TILE] = i;
         } else {
             LOG_WARN("Unknown tile model input name: " << name);
         }
@@ -908,9 +914,9 @@ static void build_tile_param_mapping(HostFlashAttention& hfa, const std::shared_
     // Print the tile input mapping
     LOG_DEBUG("");
     LOG_DEBUG("========== HFA Tile Model Input Mapping ==========");
-    LOG_DEBUG("Total entries: " << hfa._tile_param_index_map.size());
+    LOG_DEBUG("Total entries: " << mapping.size());
 
-    for (const auto& [input_id, input_idx] : hfa._tile_param_index_map) {
+    for (const auto& [input_id, input_idx] : mapping) {
         LOG_DEBUG("  " << hfa_tile_input_id_to_string(input_id) << " -> input[" << input_idx << "]");
     }
     LOG_DEBUG("==================================================");
@@ -1038,6 +1044,39 @@ std::optional<HostFlashAttention> HostFlashAttention::from(const std::shared_ptr
         return std::nullopt;
     }
 
+    bool sink_round_to_f16 = false;
+    if (pattern_nodes.attention_sink_node) {
+        auto sink_source = pattern_nodes.attention_sink_node;
+        while (const auto convert = ov::as_type_ptr<ov::op::v0::Convert>(sink_source)) {
+            const auto type = convert->get_output_element_type(0);
+            if (type != ov::element::f16 && type != ov::element::f32) {
+                LOG_WARN("HFA attention sink conversions must use f16 or f32");
+                return std::nullopt;
+            }
+            sink_round_to_f16 |= type == ov::element::f16;
+            sink_source = convert->get_input_node_shared_ptr(0);
+        }
+        const auto sink_param = ov::as_type_ptr<ov::op::v0::Parameter>(sink_source);
+        if (!sink_param || (sink_param->get_element_type() != ov::element::f16 &&
+                            sink_param->get_element_type() != ov::element::f32)) {
+            LOG_WARN("HFA attention sink must originate from an f16 or f32 Parameter");
+            return std::nullopt;
+        }
+        const auto sink_concat = pattern_nodes.softmax_node->get_input_node_shared_ptr(0);
+        const auto sink = sink_concat->get_input_node_shared_ptr(1);
+        if (const auto broadcast = ov::as_type_ptr<ov::op::v1::Broadcast>(sink)) {
+            if (broadcast->get_broadcast_spec().m_type != ov::op::AutoBroadcastType::NUMPY) {
+                LOG_WARN("HFA attention sink requires NumPy broadcast");
+                return std::nullopt;
+            }
+        } else if (const auto broadcast = ov::as_type_ptr<ov::op::v3::Broadcast>(sink)) {
+            if (broadcast->get_broadcast_spec().m_type != ov::op::BroadcastType::NUMPY) {
+                LOG_WARN("HFA attention sink requires NumPy broadcast");
+                return std::nullopt;
+            }
+        }
+    }
+
     auto q_input = pattern_nodes.matmul1_node->get_input_node_shared_ptr(0);
     auto k_concat = pattern_nodes.past_key_concat_node;
 
@@ -1087,6 +1126,10 @@ std::optional<HostFlashAttention> HostFlashAttention::from(const std::shared_ptr
     // down to 1, in which case actual_query_size below no longer reflects the original chunk size.
     std::size_t actual_query_size = q_shape_static[2];  // Actual Q seq_len (may be sliced to 1)
     std::size_t query_size = ov::npuw::resolve_original_query_length(actual_query_size, pattern_nodes.matmul2_node);
+    if (query_size == 1) {
+        LOG_WARN("HFA does not support GENERATE attention; keeping the original attention graph");
+        return std::nullopt;
+    }
 
     auto mask_param = ov::npuw::util::find_mask_parameter(pattern_nodes.add_node);
     if (!mask_param) {
@@ -1263,6 +1306,7 @@ std::optional<HostFlashAttention> HostFlashAttention::from(const std::shared_ptr
     // Step 6: Create HostFlashAttention structure and set configuration
     // ========================================================================
     HostFlashAttention hfa;
+    hfa._attention_sink_round_to_f16 = sink_round_to_f16;
     hfa._tile_model = tile_model;
     hfa._masked_tile_model = masked_tile_model;
     hfa._final_tile_model = final_tile_model;
@@ -1279,11 +1323,10 @@ std::optional<HostFlashAttention> HostFlashAttention::from(const std::shared_ptr
     build_sdpa_param_mapping(hfa, model, pattern_nodes);
 
     // ========================================================================
-    // Step 8: Build tile model parameter index mapping
-    // The first 6 input indices are identical in both models regular and final
-    // final_tile_model has mask_tile (index 6)
+    // Step 8: Build tile model parameter index mappings
     // ========================================================================
-    build_tile_param_mapping(hfa, final_tile_model);
+    build_tile_param_mapping(hfa._tile_param_index_map, tile_model);
+    build_tile_param_mapping(hfa._final_tile_param_index_map, final_tile_model);
 
     // ========================================================================
     // Step 9: Build tile model output index mapping
@@ -1334,14 +1377,21 @@ HostFlashAttention::HostFlashAttention(const function::HostFlashAttention& func_
     _sdpa_attention_info._sdpa_indices.present_key = func_hfa._present_key_param_idx;
     _sdpa_attention_info._sdpa_indices.present_value = func_hfa._present_value_param_idx;
     _sdpa_attention_info._sdpa_indices.attention_mask = func_hfa._attention_mask_param_idx;
+    _sdpa_attention_info._sdpa_indices.attention_sink = func_hfa._attention_sink_param_idx;
+    _sdpa_attention_info._attention_sink_round_to_f16 = func_hfa._attention_sink_round_to_f16;
 
-    // Pre-cache tile input indices
-    auto get_tile_input_idx = [&](HFATileInputId input_id) -> std::size_t {
-        auto it = func_hfa._tile_param_index_map.find(input_id);
-        if (it == func_hfa._tile_param_index_map.end()) {
+    auto get_tile_input_idx = [](const std::map<HFATileInputId, std::size_t>& mapping,
+                                 HFATileInputId input_id) -> std::size_t {
+        auto it = mapping.find(input_id);
+        if (it == mapping.end()) {
             OPENVINO_THROW("HFA: Tile input mapping not found for input ID: ", static_cast<uint8_t>(input_id));
         }
         return it->second;
+    };
+    auto get_optional_tile_input_idx = [](const std::map<HFATileInputId, std::size_t>& mapping,
+                                          HFATileInputId input_id) -> std::optional<std::size_t> {
+        auto it = mapping.find(input_id);
+        return it == mapping.end() ? std::nullopt : std::optional<std::size_t>{it->second};
     };
 
     auto get_tile_output_idx = [&](HFATileOutputId output_id) -> std::size_t {
@@ -1352,15 +1402,24 @@ HostFlashAttention::HostFlashAttention(const function::HostFlashAttention& func_
         return it->second;
     };
 
-    // Cache all tile input indices
-    _sdpa_attention_info._tile_input_indices.q = get_tile_input_idx(HFATileInputId::Q);
-    _sdpa_attention_info._tile_input_indices.k = get_tile_input_idx(HFATileInputId::K_TILE);
-    _sdpa_attention_info._tile_input_indices.v = get_tile_input_idx(HFATileInputId::V_TILE);
-    _sdpa_attention_info._tile_input_indices.mask = get_tile_input_idx(HFATileInputId::MASK_TILE);
-    _sdpa_attention_info._tile_input_indices.acc = get_tile_input_idx(HFATileInputId::PAST_ACC);
-    _sdpa_attention_info._tile_input_indices.max = get_tile_input_idx(HFATileInputId::PAST_MAX);
-    _sdpa_attention_info._tile_input_indices.d = get_tile_input_idx(HFATileInputId::PAST_D);
-
+    auto& regular_tile_indices = _sdpa_attention_info._tile_input_indices;
+    regular_tile_indices.q = get_tile_input_idx(func_hfa._tile_param_index_map, HFATileInputId::Q);
+    regular_tile_indices.k = get_tile_input_idx(func_hfa._tile_param_index_map, HFATileInputId::K_TILE);
+    regular_tile_indices.v = get_tile_input_idx(func_hfa._tile_param_index_map, HFATileInputId::V_TILE);
+    if (const auto mask_idx = get_optional_tile_input_idx(func_hfa._tile_param_index_map, HFATileInputId::MASK_TILE)) {
+        regular_tile_indices.mask = *mask_idx;
+    }
+    regular_tile_indices.acc = get_tile_input_idx(func_hfa._tile_param_index_map, HFATileInputId::PAST_ACC);
+    regular_tile_indices.max = get_tile_input_idx(func_hfa._tile_param_index_map, HFATileInputId::PAST_MAX);
+    regular_tile_indices.d = get_tile_input_idx(func_hfa._tile_param_index_map, HFATileInputId::PAST_D);
+    auto& final_tile_indices = _sdpa_attention_info._final_tile_input_indices;
+    final_tile_indices.q = get_tile_input_idx(func_hfa._final_tile_param_index_map, HFATileInputId::Q);
+    final_tile_indices.k = get_tile_input_idx(func_hfa._final_tile_param_index_map, HFATileInputId::K_TILE);
+    final_tile_indices.v = get_tile_input_idx(func_hfa._final_tile_param_index_map, HFATileInputId::V_TILE);
+    final_tile_indices.mask = get_tile_input_idx(func_hfa._final_tile_param_index_map, HFATileInputId::MASK_TILE);
+    final_tile_indices.acc = get_tile_input_idx(func_hfa._final_tile_param_index_map, HFATileInputId::PAST_ACC);
+    final_tile_indices.max = get_tile_input_idx(func_hfa._final_tile_param_index_map, HFATileInputId::PAST_MAX);
+    final_tile_indices.d = get_tile_input_idx(func_hfa._final_tile_param_index_map, HFATileInputId::PAST_D);
     // Cache all tile output indices
     _sdpa_attention_info._tile_output_indices.acc = get_tile_output_idx(HFATileOutputId::ACC);
     _sdpa_attention_info._tile_output_indices.max = get_tile_output_idx(HFATileOutputId::MAXX);
@@ -1371,6 +1430,9 @@ HostFlashAttention::HostFlashAttention(const function::HostFlashAttention& func_
              << ", present_key=" << _sdpa_attention_info._sdpa_indices.present_key
              << ", present_value=" << _sdpa_attention_info._sdpa_indices.present_value
              << ", attention_mask=" << _sdpa_attention_info._sdpa_indices.attention_mask << "]");
+    if (_sdpa_attention_info._sdpa_indices.attention_sink) {
+        LOG_INFO("Attention sink parameter index: " << *_sdpa_attention_info._sdpa_indices.attention_sink);
+    }
     LOG_INFO("  Past key blocks: " << _sdpa_attention_info._sdpa_indices.past_key_blocks.size());
     LOG_INFO("  Past value blocks: " << _sdpa_attention_info._sdpa_indices.past_value_blocks.size());
     LOG_INFO("Attention configuration: query_size="
@@ -1413,13 +1475,21 @@ bool HostFlashAttention::is_valid() const {
     const auto& tile_outputs = _compiled_tile_model->outputs();
     const auto& final_outputs = _compiled_final_tile_model->outputs();
     const auto& tin = _sdpa_attention_info._tile_input_indices;
+    const auto& final_tin = _sdpa_attention_info._final_tile_input_indices;
     const auto& tout = _sdpa_attention_info._tile_output_indices;
 
-    if (_compiled_masked_tile_model &&
-        (_compiled_masked_tile_model->inputs().size() != tile_inputs.size() + 1 ||
-         _compiled_masked_tile_model->outputs().size() != tile_outputs.size() || tin.mask < tile_inputs.size() ||
-         tin.mask >= _compiled_masked_tile_model->inputs().size())) {
-        return false;
+    if (_compiled_masked_tile_model) {
+        const auto& masked_inputs = _compiled_masked_tile_model->inputs();
+        const bool regular_uses_mask = std::any_of(tile_inputs.begin(), tile_inputs.end(), [](const auto& input) {
+            return input.get_names().count("MASK_TILE") != 0;
+        });
+        if (regular_uses_mask || masked_inputs.size() != tile_inputs.size() + 1 ||
+            masked_inputs.size() != final_inputs.size() ||
+            _compiled_masked_tile_model->outputs().size() != tile_outputs.size() ||
+            final_tin.mask >= masked_inputs.size() ||
+            masked_inputs[final_tin.mask].get_names().count("MASK_TILE") == 0) {
+            return false;
+        }
     }
 
     auto in_range = [](std::size_t idx, std::size_t size) {
@@ -1432,20 +1502,18 @@ bool HostFlashAttention::is_valid() const {
     };
 
     // q/k/v/acc/max/d are always present on both the regular and the final tile model.
-    // mask may legitimately be absent from the regular tile model (mask-skipping optimization);
-    // the runtime detects that case by comparing tin.mask against inputs().size(), so it is only
-    // required to be in range for the final tile model, which always consumes a mask.
-    return in_range(tin.q, tile_inputs.size()) && in_range(tin.q, final_inputs.size()) &&
-           in_range(tin.k, tile_inputs.size()) && in_range(tin.k, final_inputs.size()) &&
-           in_range(tin.v, tile_inputs.size()) && in_range(tin.v, final_inputs.size()) &&
+    // The two models use independent indices; only the final tile always consumes a mask.
+    return in_range(tin.q, tile_inputs.size()) && in_range(final_tin.q, final_inputs.size()) &&
+           in_range(tin.k, tile_inputs.size()) && in_range(final_tin.k, final_inputs.size()) &&
+           in_range(tin.v, tile_inputs.size()) && in_range(final_tin.v, final_inputs.size()) &&
            seq_dim_in_range(_sdpa_attention_info._k_seq_dim, tile_inputs[tin.k]) &&
-           seq_dim_in_range(_sdpa_attention_info._k_seq_dim, final_inputs[tin.k]) &&
+           seq_dim_in_range(_sdpa_attention_info._k_seq_dim, final_inputs[final_tin.k]) &&
            seq_dim_in_range(_sdpa_attention_info._v_seq_dim, tile_inputs[tin.v]) &&
-           seq_dim_in_range(_sdpa_attention_info._v_seq_dim, final_inputs[tin.v]) &&
-           in_range(tin.mask, final_inputs.size()) && in_range(tin.acc, tile_inputs.size()) &&
-           in_range(tin.acc, final_inputs.size()) && in_range(tin.max, tile_inputs.size()) &&
-           in_range(tin.max, final_inputs.size()) && in_range(tin.d, tile_inputs.size()) &&
-           in_range(tin.d, final_inputs.size()) && in_range(tout.acc, tile_outputs.size()) &&
+           seq_dim_in_range(_sdpa_attention_info._v_seq_dim, final_inputs[final_tin.v]) &&
+           in_range(final_tin.mask, final_inputs.size()) && in_range(tin.acc, tile_inputs.size()) &&
+           in_range(final_tin.acc, final_inputs.size()) && in_range(tin.max, tile_inputs.size()) &&
+           in_range(final_tin.max, final_inputs.size()) && in_range(tin.d, tile_inputs.size()) &&
+           in_range(final_tin.d, final_inputs.size()) && in_range(tout.acc, tile_outputs.size()) &&
            in_range(tout.max, tile_outputs.size()) && in_range(tout.d, tile_outputs.size()) && !final_outputs.empty();
 }
 
@@ -1604,7 +1672,9 @@ void HFARuntimeContext::clear_mask_cache() {
 
 void HFARuntimeContext::initialize_state_tensors(ov::SoPtr<ov::ITensor>& acc,
                                                  ov::SoPtr<ov::ITensor>& max,
-                                                 ov::SoPtr<ov::ITensor>& sum) {
+                                                 ov::SoPtr<ov::ITensor>& sum,
+                                                 const ov::SoPtr<ov::ITensor>& attention_sink,
+                                                 bool sink_round_to_f16) {
     const auto type = acc->get_element_type();
     if (type == ov::element::f16) {
         std::memset(acc->data<ov::float16>(), 0, acc->get_byte_size());
@@ -1616,6 +1686,31 @@ void HFARuntimeContext::initialize_state_tensors(ov::SoPtr<ov::ITensor>& acc,
         std::memset(sum->data<float>(), 0, sum->get_byte_size());
     } else {
         throw std::runtime_error("HFA: Unsupported state tensor type");
+    }
+
+    if (!attention_sink) {
+        return;
+    }
+
+    OPENVINO_ASSERT(attention_sink->get_element_type() == ov::element::f16 ||
+                        attention_sink->get_element_type() == ov::element::f32,
+                    "HFA: Attention sink must have f16 or f32 element type");
+    if (type == ov::element::f16) {
+        std::fill_n(sum->data<ov::float16>(), sum->get_size(), ov::float16(1.0f));
+    } else {
+        std::fill_n(sum->data<float>(), sum->get_size(), 1.0f);
+    }
+    if (sink_round_to_f16 && attention_sink->get_element_type() == ov::element::f32) {
+        OPENVINO_ASSERT(attention_sink->is_continuous(), "HFA: Attention sink must be contiguous");
+        ov::Tensor rounded(ov::element::f16, attention_sink->get_shape());
+        const auto* source = attention_sink->data<const float>();
+        auto* destination = rounded.data<ov::float16>();
+        for (size_t index = 0; index < attention_sink->get_size(); ++index) {
+            destination[index] = ov::float16(source[index]);
+        }
+        ov::npuw::util::broadcast_tensor(ov::get_tensor_impl(rounded), max);
+    } else {
+        ov::npuw::util::broadcast_tensor(attention_sink, max);
     }
 }
 
