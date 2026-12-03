@@ -4,9 +4,12 @@
 
 #include "moe_lookahead_prefetcher.hpp"
 
+#include <algorithm>
 #include <condition_variable>
 #include <cstdlib>
 #include <deque>
+#include <iterator>
+#include <optional>
 #include <string_view>
 #include <thread>
 #include <unordered_map>
