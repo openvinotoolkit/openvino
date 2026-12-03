@@ -86,11 +86,11 @@ std::optional<ov::runtime::hsm::Reader> open_hsm_reader(BlobSource& blob_source)
     return reader;
 }
 
-std::shared_ptr<void> get_shared_object_pointer(BlobSource& blob_source) {
+std::shared_ptr<void> get_tensor_source_as_pointer(BlobSource& blob_source) {
     const auto source = blob_source.get_source();
     if (const auto* tensor_and_cursor =
             std::get_if<std::pair<std::reference_wrapper<const ov::Tensor>, size_t>>(&source)) {
-        return ov::get_tensor_impl(tensor_and_cursor->first)._so;
+        return std::make_shared<ov::Tensor>(tensor_and_cursor->first);
     }
 
     return nullptr;
@@ -633,14 +633,24 @@ private:
         const auto dynamic_schedule_section = std::dynamic_pointer_cast<DynamicScheduleSection>(
             m_blob_sections_registry.retrieve_unique_section_of_type(SectionTypeCode::DYNAMIC_SCHEDULE));
         OPENVINO_ASSERT(dynamic_schedule_section, MISSING_MAIN_SCHEDULE_MESSAGE);
-        return dynamic_schedule_section->get_schedule();
+        return ov::Tensor(dynamic_schedule_section->get_schedule(), m_blob_so);
     }
 
     std::optional<std::vector<ov::Tensor>> extract_init_schedules() const override {
         const auto init_schedules_section = std::dynamic_pointer_cast<ELFInitSchedulesSection>(
             m_blob_sections_registry.retrieve_unique_section_of_type(SectionTypeCode::ELF_INIT_SCHEDULES));
+        if (!init_schedules_section) {
+            return std::nullopt;
+        }
 
-        return init_schedules_section ? std::make_optional<>(init_schedules_section->get_schedules()) : std::nullopt;
+        std::vector<ov::Tensor> init_schedules = init_schedules_section->get_schedules();
+        for (ov::Tensor& schedule : init_schedules) {
+            // If `import_model(ov::Tensor)` was called, then the shared object corresponds to the tensor that we want
+            // to keep alive. Otherwise, it's just a nullptr.
+            schedule = ov::Tensor(schedule, m_blob_so);
+        }
+
+        return init_schedules;
     }
 
     std::optional<int64_t> extract_batch_size() const override {
@@ -830,9 +840,9 @@ std::unique_ptr<IBlobFormatImporter> create(BlobSource& blob_source,
 
     std::optional<ov::runtime::hsm::Reader> reader = open_hsm_reader(blob_source);
     if (reader.has_value()) {
-        logger.debug("Creating a blob format v2 import handler using the factory");
+        logger.debug("Creating an HSM format import handler using the factory");
         return std::make_unique<HSMFormatImporter>(reader.value(),
-                                                   get_shared_object_pointer(blob_source),
+                                                   get_tensor_source_as_pointer(blob_source),
                                                    original_model,
                                                    backend,
                                                    option_helper,
@@ -851,7 +861,7 @@ std::unique_ptr<IBlobFormatImporter> create(BlobSource& blob_source,
     OPENVINO_ASSERT(MAGIC_BYTES == blob_magic_bytes, MISSING_METADATA_MESSAGE);
     blob_source.seekg(compiler_payload_beginning, std::ios::beg);
 
-    logger.debug("Creating a blob format v1 import handler using the factory");
+    logger.debug("Creating a metadata-based format import handler using the factory");
     return std::make_unique<MetadataFormatImporter>(blob_source, original_model, backend, config);
 }
 

@@ -192,7 +192,8 @@ ov::runtime::hsm::SectionDecoder<std::shared_ptr<ISection>> RuntimeRequirementsS
     logger.debug("Parsing the version %s", serialized_version.data());
 
     const MajorMinorVersion parsed_version = MajorMinorVersion::from_string(serialized_version);
-    if (parsed_version != CURRENT_RUNTIME_REQUIREMENTS_VERSION) {
+    if (parsed_version.get_major() != CURRENT_RUNTIME_REQUIREMENTS_VERSION.get_major() ||
+        parsed_version.get_minor() > CURRENT_RUNTIME_REQUIREMENTS_VERSION.get_minor()) {
         logger.warning("Unsupported runtime requirements version: %s", parsed_version.to_string().data());
         return std::nullopt;
     }
