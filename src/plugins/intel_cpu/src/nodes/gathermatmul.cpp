@@ -3,6 +3,7 @@
 //
 
 #include "gathermatmul.h"
+#include "utils/precision_support.h"
 
 #include <cstddef>
 #include <memory>
@@ -102,7 +103,34 @@ bool GatherMatmul::isSupportedCompressedOperation([[maybe_unused]] const std::sh
             return false;
         }
 
-        if (!utils::is_supported_compressed_inner_product(IC, OC, group_size, config.inferencePrecision)) {
+        if (!hasAvx2Support()) {
+            return false;
+        }
+
+        if (dnnl::impl::cpu::x64::mayiuse(dnnl::impl::cpu::x64::avx512_core_amx) &&
+            config.inferencePrecision == ov::element::bf16) {
+            // OneDNN AMX IP implementation has limited shapes support due to performance considerations. As a
+            // current solution conditions below are copied from OneDNN to make sure correct IP impl will be
+            // used since fallback one doesn't support weights decompression feature.
+            constexpr size_t simdWidth = 16;
+            constexpr size_t vnniFactor = 2;
+            constexpr size_t maxSize = 512;
+            constexpr size_t amxRow = vnniFactor * simdWidth;
+
+            if ((IC <= amxRow && OC <= amxRow) || (IC <= maxSize && OC <= maxSize && IC % amxRow != 0)) {
+                return false;
+            }
+        }
+
+        if (IC % group_size != 0) {
+            return false;  // sanity check IC must be evenly divided by the group size
+        }
+
+        if (group_size < 4) {
+            return false;  // minimal group size should be 4
+        }
+
+        if (OC == 1) {
             return false;
         }
     } catch (...) {

@@ -23,8 +23,10 @@
 #include "nodes/executors/jit/eltwise.h"
 #include "nodes/executors/memory_arguments.hpp"
 #include "nodes/executors/precision_translation.hpp"
+#include "utils/precision_support.h"
 #include "nodes/executors/type_mask.hpp"
 #include "openvino/core/type/element_type.hpp"
+#include "openvino/runtime/system_conf.hpp"
 #include "utils/arch_macros.h"
 #include "utils/general_utils.h"
 
@@ -50,6 +52,44 @@ static bool isBitwiseAlgorithm(const EltwiseConfig& config) {
                   Algorithm::EltwiseBitwiseXor,
                   Algorithm::EltwiseBitwiseLeftShift,
                   Algorithm::EltwiseBitwiseRightShift);
+}
+
+static bool isI32Comparison(const EltwiseConfig& config) {
+    return config.attrs.postOps.empty() && config.descs.size() == 3 &&
+        config.descs.at(ARG_SRC)->getPrecision() == i32 &&
+        config.descs.at(ARG_SRC_1)->getPrecision() == i32 &&
+        any_of(config.attrs.data.algo,
+            Algorithm::EltwiseEqual,
+            Algorithm::EltwiseNotEqual,
+            Algorithm::EltwiseGreater,
+            Algorithm::EltwiseGreaterEqual,
+            Algorithm::EltwiseLess,
+            Algorithm::EltwiseLessEqual);
+}
+
+static bool isI32Clamp(const EltwiseConfig& config) {
+#if defined(OPENVINO_ARCH_X86_64)
+    return !ov::with_cpu_x86_avx2() && config.attrs.postOps.empty() && config.descs.size() == 2 &&
+        config.attrs.data.algo == Algorithm::EltwiseClamp && config.descs.at(ARG_SRC)->getPrecision() == i32 &&
+        config.descs.at(ARG_DST)->getPrecision() == i32;
+#else
+    return false;
+#endif
+}
+
+static bool isI32Arithmetic(const EltwiseConfig& config) {
+#if defined(OPENVINO_ARCH_X86_64)
+    return !hasAvx2Support() && config.attrs.postOps.empty() && config.descs.size() == 3 &&
+           config.descs.at(ARG_SRC)->getPrecision() == i32 && config.descs.at(ARG_SRC_1)->getPrecision() == i32 &&
+           config.descs.at(ARG_DST)->getPrecision() == i32 &&
+            any_of(config.attrs.data.algo,
+                Algorithm::EltwiseAdd,
+                Algorithm::EltwiseSubtract,
+                Algorithm::EltwiseMultiply,
+                Algorithm::EltwiseSquaredDifference);
+#else
+    return false;
+#endif
 }
 
 [[maybe_unused]] static bool isChannelFirstApplicable(const EltwiseConfig& config) {
@@ -118,6 +158,29 @@ static bool isBitwiseAlgorithm(const EltwiseConfig& config) {
 
 using LayoutConfig = std::vector<LayoutType>;
 
+[[maybe_unused]] static bool isBlockedReferenceApplicable(const EltwiseConfig& config) {
+    if (!config.attrs.postOps.empty()) {
+        return false;
+    }
+    if (config.descs.size() == 2) {
+        return isBlockedApplicable(config);
+    }
+    // Physical blocked dimensions support same-rank f32 binary broadcast, including C=1
+    // inputs normalized to planar by createOptimalConfigEltwise. Rank-one inputs require
+    // a separate blocked broadcast mapping and are intentionally not enabled here.
+    if (ov::with_cpu_x86_avx2() || config.descs.size() != 3 ||
+        !any_of(config.attrs.data.algo, Algorithm::EltwiseAdd, Algorithm::EltwiseSubtract,
+                Algorithm::EltwiseMultiply, Algorithm::EltwiseDivide, Algorithm::EltwiseFloorMod,
+                Algorithm::EltwiseMod, Algorithm::EltwiseSquaredDifference)) {
+        return false;
+    }
+    const auto rank = dstRank(config);
+    return isBlockedApplicable(config) &&
+        std::all_of(config.descs.begin(), config.descs.end(), [&](const auto& entry) {
+            return entry.second->getPrecision() == f32 && entry.second->getShape().getRank() == rank;
+        });
+}
+
 using namespace TypeMaskAlias;
 
 static const MappingNotation eltwiseMappingNotation{{ARG_SRC, 0},
@@ -149,6 +212,11 @@ static const TypeMapping integerDivideReferenceTypeMapping {
     {{_i8 | _i16 | _i32 | _i64 | _u8 | _u16 | _u32 | _u64,
       _i8 | _i16 | _i32 | _i64 | _u8 | _u16 | _u32 | _u64},
      {bypass(), bypass()}},
+};
+
+static const TypeMapping i32ComparisonReferenceTypeMapping {
+    // Keep integer inputs exact. Store 0/1 as i32, then reorder to the boolean output.
+    {{_i32, _any}, {just<i32>(), just<i32>()}},
 };
 
 static const TypeMapping bitwiseReferenceTypeMapping {
@@ -379,14 +447,13 @@ const std::vector<ExecutorImplementation<EltwiseAttrs>>& getImplementations() {
             AcceptsAnyShape<EltwiseAttrs>,
             CreateDefault<AclEltwiseExecutor, EltwiseAttrs>{}
             )
-        // Unfused unary operations can run over physical blocked dimensions without broadcast remapping.
-        // Keep multi-input and fused operations out of this fallback until their blocked semantics are supported.
+        // Unfused unary and same-rank f32 binary operations can run over physical blocked dimensions.
         OV_CPU_INSTANCE_X64(
             "eltwise_ref_nCsp8c", ExecutorType::Reference, OperationType::Eltwise,
             [](const EltwiseConfig& config, const MemoryFormatFilter& memoryFormatFilter) -> bool {
                 VERIFY(MatchesMemoryFormatFilter(config.descs, LayoutConfig{LayoutType::nCsp8c, LayoutType::nCsp8c},
                                                  memoryFormatFilter, eltwiseMappingNotation), MEMORY_FORMAT_MISMATCH);
-                VERIFY(config.descs.size() == 2 && config.attrs.postOps.empty(), UNSUPPORTED_BY_EXECUTOR);
+                VERIFY(isBlockedReferenceApplicable(config), UNSUPPORTED_BY_EXECUTOR);
                 VERIFY(isBlockedApplicable(config), HEURISTICS_MISMATCH);
                 return true;
             },
@@ -406,7 +473,7 @@ const std::vector<ExecutorImplementation<EltwiseAttrs>>& getImplementations() {
             [](const EltwiseConfig& config, const MemoryFormatFilter& memoryFormatFilter) -> bool {
                 VERIFY(MatchesMemoryFormatFilter(config.descs, LayoutConfig{LayoutType::nCsp16c, LayoutType::nCsp16c},
                                                  memoryFormatFilter, eltwiseMappingNotation), MEMORY_FORMAT_MISMATCH);
-                VERIFY(config.descs.size() == 2 && config.attrs.postOps.empty(), UNSUPPORTED_BY_EXECUTOR);
+                VERIFY(isBlockedReferenceApplicable(config), UNSUPPORTED_BY_EXECUTOR);
                 VERIFY(isBlockedApplicable(config), HEURISTICS_MISMATCH);
                 return true;
             },
@@ -433,6 +500,7 @@ const std::vector<ExecutorImplementation<EltwiseAttrs>>& getImplementations() {
                 const bool isIntegerDivide = config.attrs.data.algo == Algorithm::EltwiseDivide &&
                                              config.descs.at(ARG_SRC)->getPrecision().is_integral_number();
                 const auto& typeMapping = isBitwiseAlgorithm(config) ? bitwiseReferenceTypeMapping
+                                           : (isI32Comparison(config) || isI32Clamp(config) || isI32Arithmetic(config)) ? i32ComparisonReferenceTypeMapping
                                            : isIntegerDivide    ? integerDivideReferenceTypeMapping
                                                                 : eltwiseReferenceTypeMapping;
                 return createOptimalConfigCommon(config,
@@ -457,6 +525,7 @@ const std::vector<ExecutorImplementation<EltwiseAttrs>>& getImplementations() {
                 const bool isIntegerDivide = config.attrs.data.algo == Algorithm::EltwiseDivide &&
                                              config.descs.at(ARG_SRC)->getPrecision().is_integral_number();
                 const auto& typeMapping = isBitwiseAlgorithm(config) ? bitwiseReferenceTypeMapping
+                                           : (isI32Comparison(config) || isI32Clamp(config) || isI32Arithmetic(config)) ? i32ComparisonReferenceTypeMapping
                                            : isIntegerDivide    ? integerDivideReferenceTypeMapping
                                                                 : eltwiseReferenceTypeMapping;
                 return createOptimalConfigCommon(config,
