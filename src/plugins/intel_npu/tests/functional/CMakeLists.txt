@@ -10,7 +10,6 @@ if(SUGGEST_OVERRIDE_SUPPORTED)
 endif()
 
 set(TARGET_NAME ov_npu_func_tests)
-set(EXCLUDED_FUNC_TESTS_DIR "")
 set(OPTIONAL_FUNC_TESTS_INCLUDES "")
 set(OPTIONAL_FUNC_TESTS_LIBS "")
 
@@ -20,18 +19,18 @@ set(SKIP_CONFIG_PATH ${CMAKE_CURRENT_SOURCE_DIR}/shared_tests_instances/${SKIP_C
 list(APPEND OPTIONAL_FUNC_TESTS_INCLUDES
       "${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/compiler_adapter/include"
       "${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/include"
+      "${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/utils/src/vm_runtime/vm_runtime/src/utils"
 )
 
 list(APPEND OPTIONAL_FUNC_TESTS_LIBS openvino_npu_common openvino_npu_compiler_adapter
       openvino_npu_level_zero_backend openvino_npu_zero_utils openvino_npu_logger_utils)
 
+include(sources.cmake)
+
 ov_add_test_target(
   NAME
   ${TARGET_NAME}
-  ROOT
-  ${CMAKE_CURRENT_SOURCE_DIR}
-  EXCLUDED_SOURCE_PATHS
-  ${EXCLUDED_FUNC_TESTS_DIR}
+  SOURCES ${OV_NPU_FUNCTIONAL_TEST_SOURCES}
   INCLUDES
   ${CMAKE_CURRENT_SOURCE_DIR}
   ${OPTIONAL_FUNC_TESTS_INCLUDES}
@@ -56,7 +55,9 @@ ov_add_test_target(
   openvino::format_reader
   openvino::reference
   openvino::runtime
-  openvino::npu_al)
+  openvino::npu_al
+  openvino::intel_npu_vm_runtime
+  CHECK_SOURCES_LISTED)
 
 if(ENABLE_INTEL_CPU)
     add_dependencies(${TARGET_NAME} openvino_intel_cpu_plugin)
@@ -68,7 +69,15 @@ if(WIN32)
 endif()
 
 set_target_properties(
-  ${TARGET_NAME} PROPERTIES CXX_STANDARD 17)
+  ${TARGET_NAME} PROPERTIES CXX_STANDARD ${CMAKE_CXX_STANDARD})
+
+if(ENABLE_LTO AND CMAKE_COMPILER_IS_GNUCXX AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 15)
+  # GCC 15 can emit false-positive string operation warnings in std::unordered_map::emplace during LTO.
+  # Keep these diagnostics visible without failing the Release link of this test executable.
+  target_link_options(${TARGET_NAME} PRIVATE
+    $<$<CONFIG:Release>:-Wno-error=stringop-overflow>
+    $<$<CONFIG:Release>:-Wno-error=stringop-overread>)
+endif()
 
 if(MSVC)
   # Enforce standards conformance on MSVC
