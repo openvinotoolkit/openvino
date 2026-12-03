@@ -153,7 +153,7 @@ const auto sme2FCParams = ::testing::Combine(::testing::Combine(::testing::Value
                                                                 ::testing::Values(ov::test::utils::DEVICE_CPU),
                                                                 ::testing::Values(emptyAdditionalConfig())),
                                              ::testing::Values(MatMulNodeType::FullyConnected),
-                                             ::testing::Values(emptyFusingSpec, fusingBias, fusingRelu),
+                                             ::testing::Values(emptyFusingSpec, fusingBias),
                                              ::testing::ValuesIn(sme2FCSpecificParams()));
 
 INSTANTIATE_TEST_SUITE_P(smoke_SME2_F32_FullyConnected,

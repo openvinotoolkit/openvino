@@ -9,6 +9,8 @@
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/relu.hpp"
 #include "openvino/runtime/core.hpp"
+#include "openvino/runtime/exec_model_info.hpp"
+#include "openvino/runtime/properties.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -82,10 +84,6 @@ TEST(KleidiAIFCRegression, DefaultFP32ImplementationPrioritizesKleidiAIOverACL) 
     }
 
     ov::intel_cpu::FCAttrs attrs;
-    using ov::intel_cpu::ARG_BIAS;
-    using ov::intel_cpu::ARG_DST;
-    using ov::intel_cpu::ARG_SRC;
-    using ov::intel_cpu::ARG_WEI;
     ov::intel_cpu::MemoryDescArgs descs;
     descs[ARG_SRC] =
         std::make_shared<ov::intel_cpu::CpuBlockedMemoryDesc>(ov::element::f32, ov::intel_cpu::Shape({2, 64}));
@@ -250,89 +248,115 @@ TEST_F(KleidiAIFCSharedWeightsCacheTest, SharedWeightsRemainCorrectForUnfusedAnd
         GTEST_SKIP() << "SME2 is not available";
     }
 
-    constexpr size_t m = 2;
-    constexpr size_t n = 17;
-    constexpr size_t k = 64;
-    auto weights = makeKleidiAIFCMemory(engine, makeKleidiAIFCDesc(ov::element::f32, {n, k}));
-    auto* weightData = weights->template getDataAs<float>();
-    for (size_t row = 0; row < n; ++row) {
-        for (size_t reduction = 0; reduction < k; ++reduction) {
-            weightData[row * k + reduction] = kleidiAIFCWeightValue(row, reduction);
-        }
+    const auto& implementations = getImplementations<FCAttrs>();
+    const auto findImpl = [&](const char* name) {
+        return std::find_if(implementations.begin(), implementations.end(), [&](const auto& impl) {
+            return std::string_view(impl.name()) == name;
+        });
+    };
+    const auto kleidiaiSme2 = findImpl("fullyconnected_kleidiai_sme2");
+    const auto kleidiaiLegacy = findImpl("fullyconnected_kleidiai");
+    const auto acl = findImpl("fullyconnected_acl");
+    if (acl == implementations.end()) {
+        GTEST_SKIP() << "ACL FullyConnected implementation is not enabled";
     }
-    auto bias = makeKleidiAIFCMemory(engine, makeKleidiAIFCDesc(ov::element::f32, {n}));
-    auto unfusedMemory = makeArgs(m, n, k, true, weights, bias);
-    auto fusedMemory = makeArgs(m, n, k, true, weights, bias);
+    ASSERT_NE(kleidiaiSme2, implementations.end());
+    ASSERT_NE(kleidiaiLegacy, implementations.end());
+
+    constexpr size_t m = 2, n = 17, k = 64;
+    MemoryDescArgs descs;
+    descs[ARG_SRC] = makeKleidiAIFCDesc(ov::element::f32, {m, k});
+    descs[ARG_WEI] = makeKleidiAIFCDesc(ov::element::f32, {n, k});
+    descs[ARG_BIAS] = std::make_shared<EmptyMemoryDesc>();
+    descs[ARG_DST] = makeKleidiAIFCDesc(ov::element::f32, {m, n});
 
     FCAttrs unfusedAttrs;
+    const FCConfig unfusedConfig{descs, unfusedAttrs};
+    const auto firstUnfused = std::find_if(implementations.begin(), implementations.end(), [&](const auto& impl) {
+        return impl.supports(unfusedConfig, {});
+    });
+    ASSERT_NE(firstUnfused, implementations.end());
+    EXPECT_EQ(firstUnfused, kleidiaiSme2);
+
     FCAttrs fusedReluAttrs;
     fusedReluAttrs.postOps.emplace_back(ActivationPostOp{ActivationPostOp::Type::relu, 0.0F, 0.0F, 0.0F});
-    MatMulKleidiAIExecutor unfusedExecutor(unfusedAttrs, unfusedMemory, executorContext);
-    MatMulKleidiAIExecutor fusedReluExecutor(fusedReluAttrs, fusedMemory, executorContext);
-    ASSERT_TRUE(unfusedExecutor.update(unfusedMemory));
-    ASSERT_TRUE(fusedReluExecutor.update(fusedMemory));
-    unfusedExecutor.execute(unfusedMemory);
-    fusedReluExecutor.execute(fusedMemory);
+    const FCConfig fusedConfig{descs, fusedReluAttrs};
+    EXPECT_FALSE(kleidiaiSme2->supports(fusedConfig, {}));
+    EXPECT_FALSE(kleidiaiLegacy->supports(fusedConfig, {}));
+    const auto firstFused = std::find_if(implementations.begin(), implementations.end(), [&](const auto& impl) {
+        return impl.supports(fusedConfig, {});
+    });
+    ASSERT_NE(firstFused, implementations.end());
+    EXPECT_EQ(firstFused, acl);
 
-    const auto* unfusedOutput = unfusedMemory.at(ARG_DST)->template getDataAs<float>();
-    const auto* fusedReluOutput = fusedMemory.at(ARG_DST)->template getDataAs<float>();
-    for (size_t row = 0; row < m; ++row) {
-        for (size_t col = 0; col < n; ++col) {
-            float expected = kleidiAIFCBiasValue(col);
-            for (size_t reduction = 0; reduction < k; ++reduction) {
-                expected += kleidiAIFCInputValue(row, reduction) * kleidiAIFCWeightValue(col, reduction);
-            }
-            EXPECT_EQ(unfusedOutput[row * n + col], expected);
-            // FC applies the fused activation after the KleidiAI matmul kernel.
-            EXPECT_EQ(std::max(fusedReluOutput[row * n + col], 0.0F), std::max(expected, 0.0F));
-        }
-    }
-
-    // Verify end-to-end compilation when one weight constant feeds both
-    // an unfused MatMul (KleidiAI SME2) and a MatMul+Relu branch (ACL).
     std::vector<float> sharedConstWeights(n * k);
     for (size_t row = 0; row < n; ++row) {
+        const float sign = (row % 2 == 0) ? 1.0F : -1.0F;
         for (size_t reduction = 0; reduction < k; ++reduction) {
-            sharedConstWeights[row * k + reduction] = kleidiAIFCWeightValue(row, reduction);
+            sharedConstWeights[row * k + reduction] = sign * kleidiAIFCWeightValue(row, reduction);
         }
     }
-    auto inputUnfused = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{m, k});
-    auto inputFused = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{m, k});
-    auto constWeights = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{n, k}, sharedConstWeights);
-    auto unfusedMatMul = std::make_shared<ov::op::v0::MatMul>(inputUnfused, constWeights, false, true);
-    auto fusedMatMul = std::make_shared<ov::op::v0::MatMul>(inputFused, constWeights, false, true);
-    auto relu = std::make_shared<ov::op::v0::Relu>(fusedMatMul);
-    auto model =
-        std::make_shared<ov::Model>(ov::OutputVector{unfusedMatMul, relu}, ov::ParameterVector{inputUnfused, inputFused});
+    auto in0 = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{m, k});
+    auto in1 = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{m, k});
+    auto weights = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{n, k}, sharedConstWeights);
+    auto mm0 = std::make_shared<ov::op::v0::MatMul>(in0, weights, false, true);
+    mm0->set_friendly_name("unfused_mm");
+    auto mm1 = std::make_shared<ov::op::v0::MatMul>(in1, weights, false, true);
+    mm1->set_friendly_name("fused_mm");
+    auto relu = std::make_shared<ov::op::v0::Relu>(mm1);
+    relu->set_friendly_name("fused_relu");
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{mm0, relu}, ov::ParameterVector{in0, in1});
 
     ov::Core core;
-    auto compiled = core.compile_model(model, "CPU");
-    auto inferRequest = compiled.create_infer_request();
-    ov::Tensor inputTensor0(ov::element::f32, ov::Shape{m, k});
-    ov::Tensor inputTensor1(ov::element::f32, ov::Shape{m, k});
-    auto* inputData0 = inputTensor0.data<float>();
-    auto* inputData1 = inputTensor1.data<float>();
-    for (size_t row = 0; row < m; ++row) {
-        for (size_t reduction = 0; reduction < k; ++reduction) {
-            const float val = kleidiAIFCInputValue(row, reduction);
-            inputData0[row * k + reduction] = val;
-            inputData1[row * k + reduction] = val;
+    auto compiled = core.compile_model(model, "CPU", ov::hint::inference_precision(ov::element::f32));
+    const auto rtModel = compiled.get_runtime_model();
+    ASSERT_NE(rtModel, nullptr);
+
+    bool verifiedSme2 = false, verifiedAcl = false;
+    for (const auto& op : rtModel->get_ordered_ops()) {
+        const auto& info = op->get_rt_info();
+        const auto layer = info.at(ov::exec_model_info::LAYER_TYPE).as<std::string>();
+        EXPECT_NE(layer, "Eltwise");
+        EXPECT_NE(layer, "Relu");
+        if (layer != "FullyConnected") {
+            continue;
+        }
+        const auto impl = info.at(ov::exec_model_info::IMPL_TYPE).as<std::string>();
+        const auto names = info.at(ov::exec_model_info::ORIGINAL_NAMES).as<std::string>();
+        if (names.find("unfused_mm") != std::string::npos) {
+            EXPECT_EQ(impl, "fullyconnected_kleidiai_sme2");
+            verifiedSme2 = true;
+        } else if (names.find("fused_mm") != std::string::npos || names.find("fused_relu") != std::string::npos) {
+            EXPECT_EQ(impl, "fullyconnected_acl");
+            verifiedAcl = true;
         }
     }
-    inferRequest.set_input_tensor(0, inputTensor0);
-    inferRequest.set_input_tensor(1, inputTensor1);
-    inferRequest.infer();
+    EXPECT_TRUE(verifiedSme2);
+    EXPECT_TRUE(verifiedAcl);
 
-    const auto* modelUnfused = inferRequest.get_output_tensor(0).data<const float>();
-    const auto* modelFusedRelu = inferRequest.get_output_tensor(1).data<const float>();
+    auto req = compiled.create_infer_request();
+    ov::Tensor t0(ov::element::f32, ov::Shape{m, k}), t1(ov::element::f32, ov::Shape{m, k});
+    for (size_t row = 0; row < m; ++row) {
+        for (size_t col = 0; col < k; ++col) {
+            const float val = kleidiAIFCInputValue(row, col);
+            t0.data<float>()[row * k + col] = val;
+            t1.data<float>()[row * k + col] = val;
+        }
+    }
+    req.set_input_tensor(0, t0);
+    req.set_input_tensor(1, t1);
+    req.infer();
+
+    const auto* out0 = req.get_output_tensor(0).data<const float>();
+    const auto* out1 = req.get_output_tensor(1).data<const float>();
     for (size_t row = 0; row < m; ++row) {
         for (size_t col = 0; col < n; ++col) {
             float expected = 0.0F;
             for (size_t reduction = 0; reduction < k; ++reduction) {
-                expected += kleidiAIFCInputValue(row, reduction) * kleidiAIFCWeightValue(col, reduction);
+                expected += kleidiAIFCInputValue(row, reduction) * sharedConstWeights[col * k + reduction];
             }
-            EXPECT_NEAR(modelUnfused[row * n + col], expected, 1.0e-4F);
-            EXPECT_NEAR(modelFusedRelu[row * n + col], std::max(expected, 0.0F), 1.0e-4F);
+            EXPECT_NEAR(out0[row * n + col], expected, 1.0e-4F);
+            EXPECT_NEAR(out1[row * n + col], std::max(expected, 0.0F), 1.0e-4F);
         }
     }
 }
