@@ -2,8 +2,7 @@ name: link_jobs_unlimited
 # Collect Mode runs on the 16-core / 32 GB runner (baseline.yml: 32 cores / 128 GB) with the Ninja Multi-Config generator
 # and --parallel (ninja -j) = NUMBER_OF_PROCESSORS (16).
 # Link concurrency is not limited: no link pool is configured, links only share the --parallel value with the compilers.
-# /Zc:inline (os_flags.cmake) brings link.exe of the Ninja build down to the MSBuild level, so the link concurrency
-# doesn't have to be limited any more.
+# Comparison run: /Zc:inline is not in os_flags.cmake (as in master), so cl.exe compiles without it.
 # Run Mode is the same as in baseline.yml (master's Build_And_Run_On_Mode: Visual Studio generator with MultiToolTask).
 on:
   workflow_dispatch:

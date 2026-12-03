@@ -4,6 +4,7 @@ name: link_jobs_half_available
 # Links get their own Ninja job pool of NUMBER_OF_PROCESSORS / 2 (8) slots: without a pool almost all test executables
 # link at the very end of the build at the same time (up to 16 links, 36.6 GB with a warm compiler cache), while MSBuild
 # spreads them over the build (at most 7 at once).
+# Comparison run: /Zc:inline is not in os_flags.cmake (as in master), so cl.exe compiles without it.
 # Run Mode is the same as in baseline.yml (master's Build_And_Run_On_Mode: Visual Studio generator with MultiToolTask).
 on:
   workflow_dispatch:

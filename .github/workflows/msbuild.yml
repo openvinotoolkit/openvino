@@ -3,6 +3,7 @@ name: msbuild
 # (UseMultiToolTask, EnforceProcessCountAcrossBuilds, MultiProcMaxCount) at NUMBER_OF_PROCESSORS (16, as in link_jobs_unlimited),
 # instead of /MP, /cgthreads and Ninja link job pools. Compared with link_jobs_unlimited.yml for CPU load.
 # Run Mode is the same as in baseline.yml (master's Build_And_Run_On_Mode).
+# Comparison run: Collect Mode compiles with /Zc:inline- (the Visual Studio default /Zc:inline is turned off).
 on:
   workflow_dispatch:
     inputs:
@@ -40,6 +41,10 @@ jobs:
       CMAKE_BUILD_TYPE: 'Release'
       CMAKE_COMPILE_WARNING_AS_ERROR: 'ON'
       CMAKE_GENERATOR: 'Visual Studio 17 2022' # MSBuild generator; it can't use ccache (the CCACHE_* variables below are unused)
+      # Comparison run without /Zc:inline: Visual Studio projects compile with it by default (RemoveUnreferencedCodeData),
+      # CMake turns /Zc:inline- from CMAKE_<LANG>_FLAGS (initialized from these variables) into RemoveUnreferencedCodeData=false
+      CXXFLAGS: '/Zc:inline-'
+      CFLAGS: '/Zc:inline-'
       CCACHE_SECONDARY_STORAGE: "file:///C:/mount/caches/ccache/shared/windows/vs2022/x86_64/Release_collect|update-mtime=true"
       CCACHE_DIR: ${{ github.workspace }}\\ccache
       CCACHE_MAXSIZE: 3G
