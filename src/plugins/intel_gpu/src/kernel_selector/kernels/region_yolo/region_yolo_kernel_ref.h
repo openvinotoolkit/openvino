@@ -33,7 +33,7 @@ struct region_yolo_params : public base_params {
 class RegionYoloKernelRef : public KernelBaseOpenCL {
 public:
     RegionYoloKernelRef() : KernelBaseOpenCL("region_yolo_gpu_ref") {}
-    ~RegionYoloKernelRef() override {}
+    ~RegionYoloKernelRef() override = default;
 
     using DispatchData = CommonDispatchData;
     KernelsData GetKernelsData(const Params& params) const override;
@@ -41,7 +41,7 @@ public:
     ParamsKey GetSupportedKey() const override;
 
 protected:
-    virtual JitConstants GetJitConstants(const region_yolo_params& params) const;
+    virtual JitConstants GetJitConstants(const region_yolo_params& ry) const;
     bool Validate(const Params& p) const override;
     std::vector<FusedOpType> GetSupportedFusedOps() const override {
         return { FusedOpType::REORDER };

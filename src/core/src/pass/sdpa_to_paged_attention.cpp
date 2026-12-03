@@ -11,16 +11,22 @@
 #include "openvino/op/gather.hpp"
 #include "openvino/op/scaled_dot_product_attention.hpp"
 #include "openvino/op/shape_of.hpp"
+#include "openvino/op/sparse_attention.hpp"
 #include "openvino/op/subtract.hpp"
 #include "openvino/op/unsqueeze.hpp"
 #include "openvino/pass/manager.hpp"
 #include "transformations/common_optimizations/fuse_gated_delta_net.hpp"
+#include "transformations/common_optimizations/fuse_qsa_indexer.hpp"
+#include "transformations/common_optimizations/fuse_ssm.hpp"
 #include "transformations/common_optimizations/sdpa_fusion.hpp"
 #include "transformations/op_conversions/convert_slice_to_strided_slice.hpp"
-#include "transformations/paged_attention/attention_mask_shape_replacer.hpp"
 #include "transformations/paged_attention/eliminate_conv_padding_mask_gating.hpp"
+#include "transformations/paged_attention/gemma4_mtp_state_management_pattern.hpp"
 #include "transformations/paged_attention/paged_causal_conv1d_fusion.hpp"
 #include "transformations/paged_attention/paged_gated_delta_net_fusion.hpp"
+#include "transformations/paged_attention/paged_qsa_indexer_fusion.hpp"
+#include "transformations/paged_attention/paged_selective_ssm_fusion.hpp"
+#include "transformations/paged_attention/paged_sparse_attention_fusion.hpp"
 #include "transformations/paged_attention/position_ids_replacer.hpp"
 #include "transformations/paged_attention/prev_sequence_length_pattern.hpp"
 #include "transformations/paged_attention/state_management_pattern.hpp"
@@ -59,26 +65,31 @@ ov::pass::SDPAToPagedAttention::SDPAToPagedAttention(bool use_per_layer_block_in
                                                      bool allow_cache_rotation,
                                                      bool allow_xattention,
                                                      bool allow_adaptive_rkv,
-                                                     bool allow_qq_bias)
+                                                     bool allow_qq_bias,
+                                                     bool is_draft_model)
     : m_options{use_per_layer_block_indices_inputs,
                 use_score_outputs,
                 allow_score_aggregation,
                 allow_cache_rotation,
                 allow_xattention,
                 allow_adaptive_rkv,
-                allow_qq_bias} {}
+                allow_qq_bias,
+                is_draft_model} {}
 
 bool ov::pass::SDPAToPagedAttention::run_on_model(const std::shared_ptr<ov::Model>& model) {
     RUN_ON_MODEL_SCOPE(SDPAToPagedAttention);
 
-    OPENVINO_ASSERT(!model->get_variables().empty(),
+    // Gemma4 MTP draft model reads the target model's KV cache through its inputs and has no state of its own.
+    OPENVINO_ASSERT(m_options.is_draft_model || !model->get_variables().empty(),
                     "Model is supposed to be stateful, cannot perform "
                     "the SDPAToPagedAttention transformation. "
                     "For proper conversion run: optimum-cli export openvino --task text-generation-with-past instead "
                     "of --task text-generation");
 
-    OPENVINO_ASSERT(ov::op::util::has_op_with_type<ov::op::v13::ScaledDotProductAttention>(model),
-                    "No ScaledDotProductAttention operation observed in the graph, cannot perform "
+    const bool has_attention =
+        ov::op::util::has_op_with_type<ov::op::v13::ScaledDotProductAttention, ov::op::v17::SparseAttention>(model);
+    OPENVINO_ASSERT(has_attention,
+                    "No ScaledDotProductAttention or SparseAttention operation observed in the graph, cannot perform "
                     "the SDPAToPagedAttention transformation.");
 
     m_params = PaParams{model->get_parameters()};
@@ -113,44 +124,65 @@ bool ov::pass::SDPAToPagedAttention::run_on_model(const std::shared_ptr<ov::Mode
         target.replace_source_output(processed_input_ids);
     }
 
-    std::unordered_set<std::string> var_ids_to_remove;
+    if (const auto ngram_embeddings = get_parameter(model, "ngram_embeddings")) {
+        const auto ngram_shape = ngram_embeddings->get_partial_shape();
+        OPENVINO_ASSERT(ngram_shape.rank().is_static() && ngram_shape.rank().get_length() == 4,
+                        "Unexpected shape for ngram_embeddings input: expected rank 4 "
+                        "[batch, seq_len, num_ngrams, embedding_size], observed ",
+                        ngram_shape);
+        ngram_embeddings->set_partial_shape(PartialShape{-1, 1, ngram_shape[2], ngram_shape[3]});
+    }
 
-    std::shared_ptr<v0::Parameter> position_ids = m_params.get("position_ids");
+    std::unordered_set<std::string> var_ids_to_remove;
+    std::unordered_set<std::string> params_to_remove{"beam_idx", "attention_mask"};
+
+    // Get-or-create the flattened position_ids parameter and restore its rank at each existing consumer with a
+    // single shared Unsqueeze(-1). The PositionIDsReplacer* passes below consume the raw parameter and add their
+    // own rank-restoring nodes; EliminateDropBatch handles the batch-drop select branch separately.
+    auto position_ids = m_params.get("position_ids");
     if (!position_ids) {
         position_ids = m_params.add("position_ids", element::i64, PartialShape{-1});
     } else {
         const auto& position_ids_shape = position_ids->get_partial_shape();
-
         if (position_ids_shape.rank().is_static() && position_ids_shape.rank().get_length() == 2) {
             position_ids->set_partial_shape(PartialShape{-1});
         } else if (position_ids_shape.rank().is_static() && position_ids_shape.rank().get_length() == 3) {
-            // Qwen2.5 VL M-RoPE: set position_ids to [3, total_token_num] -> Unsqueeze(axis=-1) -> [3, total_token_num,
-            // 1]
+            // Qwen2.5 VL M-RoPE: [3, total_token_num] -> Unsqueeze(axis=-1) -> [3, total_token_num, 1]
             position_ids->set_partial_shape(PartialShape{position_ids_shape[0], -1});
         } else {
             OPENVINO_THROW("Unexpected shape for position_ids input: expected rank 2 or 3, observed ",
                            position_ids_shape.rank().is_static() ? position_ids_shape.rank().get_length() : -1);
         }
-
-        position_ids->validate_and_infer_types();
     }
-    auto position_ids_target_inputs = position_ids->get_output_target_inputs(0);
-
-    std::shared_ptr<ov::Node> unsqueezed_position_ids =
+    const auto position_ids_target_inputs = position_ids->output(0).get_target_inputs();
+    auto unsqueezed_position_ids =
         std::make_shared<v0::Unsqueeze>(position_ids, v0::Constant::create(element::i32, Shape{}, {-1}));
-
     for (const auto& target : position_ids_target_inputs) {
         target.replace_source_output(unsqueezed_position_ids);
     }
 
+    // Refresh shapes after the input_ids/position_ids changes above; per-pass validation is disabled below.
+    model->validate_nodes_and_infer_types();
+
     ov::pass::Manager manager("SDPA to PA");
     manager.set_per_pass_validation(false);
+    manager.register_pass<EliminateDropBatch>();
+    manager.register_pass<RoPEUnsqueezeAxisReplacer>();
     manager.register_pass<ov::pass::GatedDeltaNetFusion>();  // This pass is required to ensure that all GatedDeltaNet
                                                              // nodes are in the expected form before running
                                                              // PagedGatedDeltaNetFusion.
-    manager.register_pass<StateManagementPattern>(m_params, m_results, m_options, var_ids_to_remove);
+    auto ssm_fusion = manager.register_pass<SelectiveSSMFusion>();
+    // The dense block-key cache is replaced by the paged one, so it is not padded.
+    manager.register_pass<FuseQSAIndexer>(false);
+    manager.register_pass<PagedQSAIndexerFusion>(m_params, var_ids_to_remove);
+    if (m_options.is_draft_model) {
+        manager.register_pass<Gemma4MTPStateManagementPattern>(m_params, params_to_remove, m_options);
+    } else {
+        manager.register_pass<StateManagementPattern>(m_params, m_results, m_options, var_ids_to_remove);
+    }
+    manager.register_pass<PagedSparseAttentionFusion>(m_params, m_options, var_ids_to_remove);
     manager.register_pass<EliminateConvPaddingMaskGating>();
-    manager.register_pass<AttentionMaskShapeReplacer>(input_ids_node);
+    auto paged_ssm_fusion = manager.register_pass<PagedSelectiveSSMFusion>(m_params, var_ids_to_remove);
     manager.register_pass<PagedCausalConv1DFusion>(m_params, var_ids_to_remove);
     manager.register_pass<PagedGatedDeltaNetFusion>(m_params, var_ids_to_remove);
     manager.register_pass<PrevSequenceLengthPattern>(processed_input_ids, max_context_len, position_ids);
@@ -161,7 +193,16 @@ bool ov::pass::SDPAToPagedAttention::run_on_model(const std::shared_ptr<ov::Mode
     manager.register_pass<PositionIDsReplacerQwen>(unsqueezed_position_ids);
     manager.register_pass<PositionIDsReplacerCodeGen2>(position_ids);
     manager.register_pass<PositionIDsReplacerLFM2>(position_ids);
+    manager.register_pass<PositionIDsReplacerGranite>(unsqueezed_position_ids);
+    manager.register_pass<PositionIDsReplacerQwen3_5>(unsqueezed_position_ids);
     manager.run_passes(model);
+
+    OPENVINO_ASSERT(ssm_fusion->get_fused_count() == paged_ssm_fusion->get_fused_count(),
+                    "SelectiveSSMFusion fused ",
+                    ssm_fusion->get_fused_count(),
+                    " SelectiveSSM node(s), but PagedSelectiveSSMFusion converted ",
+                    paged_ssm_fusion->get_fused_count(),
+                    ". Stateful SSM nodes cannot be left in the graph.");
 
     {
         // Remove all Assigns aggressively, the path from the kv-cache concat to Assign can be complicated,
@@ -178,7 +219,7 @@ bool ov::pass::SDPAToPagedAttention::run_on_model(const std::shared_ptr<ov::Mode
         }
     }
 
-    for (auto& param_name : {"beam_idx", "attention_mask"}) {
+    for (const auto& param_name : params_to_remove) {
         if (auto param = get_parameter(model, param_name)) {
             model->remove_parameter(param);
 

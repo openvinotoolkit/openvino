@@ -11,7 +11,6 @@
 #include <string>
 #include <vector>
 
-#include "cpu/x64/cpu_isa_traits.hpp"
 #include "graph_context.h"
 #include "memory_desc/cpu_memory_desc.h"
 #include "node.h"
@@ -20,6 +19,7 @@
 #include "openvino/core/node.hpp"
 #include "openvino/core/type.hpp"
 #include "openvino/core/type/element_type.hpp"
+#include "openvino/runtime/system_conf.hpp"
 #include "shape_inference/shape_inference_cpu.hpp"
 #include "transformations/cpu_opset/x64/op/qkv_proj.hpp"
 #include "utils/debug_capabilities.h"
@@ -253,10 +253,12 @@ struct QKVProjection::Executor : public QKVProjection::ExecutorBase {
         const auto& dstStrides1 = m_node->getDstMemoryAtPort(1)->getDescWithType<BlockedMemoryDesc>()->getStrides();
         const auto& dstStrides2 = m_node->getDstMemoryAtPort(2)->getDescWithType<BlockedMemoryDesc>()->getStrides();
 
-        int stride_src = srcStrides[1] * sizeof(T);
-        auto stride_dst_0 = dstStrides0[1];
-        auto stride_dst_1 = dstStrides1[1];
-        auto stride_dst_2 = dstStrides2[1];
+        // leading dims are flattened into M, so rows are strided by the second-to-last dim for any rank >= 2
+        int src_row_stride = srcStrides[srcStrides.size() - 2];
+        int stride_src = src_row_stride * sizeof(T);
+        auto stride_dst_0 = dstStrides0[dstStrides0.size() - 2];
+        auto stride_dst_1 = dstStrides1[dstStrides1.size() - 2];
+        auto stride_dst_2 = dstStrides2[dstStrides2.size() - 2];
 
         auto asym = true;
         for (int m = 0; m < M;) {
@@ -271,7 +273,7 @@ struct QKVProjection::Executor : public QKVProjection::ExecutorBase {
             if (m_node->m_config.quantized) {
                 // quantize psrc0 into m_quantized_act buffer
                 // per-token asym
-                m_quant_act.quantize(BM, reinterpret_cast<T*>(psrc0), srcStrides[1]);
+                m_quant_act.quantize(BM, reinterpret_cast<T*>(psrc0), src_row_stride);
                 pA = reinterpret_cast<uint8_t*>(m_quant_act.data);
                 strideA = m_quant_act.K;
             }
@@ -383,9 +385,9 @@ void QKVProjection::initSupportedPrimitiveDescriptors() {
 
     if (rtPrecision == ov::element::f32) {
         // fallback to supported precision if possible
-        if (dnnl::impl::cpu::x64::mayiuse(dnnl::impl::cpu::x64::avx512_core_amx_fp16)) {
+        if (ov::with_cpu_x86_avx512_core_amx_fp16()) {
             rtPrecision = ov::element::f16;
-        } else if (dnnl::impl::cpu::x64::mayiuse(dnnl::impl::cpu::x64::avx512_core_amx)) {
+        } else if (ov::with_cpu_x86_avx512_core_amx()) {
             rtPrecision = ov::element::bf16;
         }
     }

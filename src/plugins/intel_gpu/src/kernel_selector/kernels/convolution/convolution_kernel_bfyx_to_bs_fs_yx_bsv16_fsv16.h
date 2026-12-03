@@ -1,4 +1,4 @@
-﻿// Copyright (C) 2018-2026 Intel Corporation
+// Copyright (C) 2018-2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
 
@@ -14,14 +14,14 @@ namespace kernel_selector {
 class ConvolutionKernel_bfyx_to_bfyx_bsv16_fsv16 : public ConvolutionKernel_bfyx_to_bfyx_f16 {
 public:
     ConvolutionKernel_bfyx_to_bfyx_bsv16_fsv16();
-    ~ConvolutionKernel_bfyx_to_bfyx_bsv16_fsv16() override {}
+    ~ConvolutionKernel_bfyx_to_bfyx_bsv16_fsv16() override = default;
 
     ParamsKey GetSupportedKey() const override;
     DeviceFeaturesKey get_required_device_features_key(const Params& params) const override;
     KernelsPriority GetKernelsPriority(const Params& params) const override;
 
 protected:
-    WeightsLayout GetPreferredWeightsLayout(const convolution_params&) const override {
+    WeightsLayout GetPreferredWeightsLayout(const convolution_params& /*unused*/) const override {
         return WeightsLayout::os_is_yx_isv16_osv16;
     }
     std::vector<FusedOpType> GetSupportedFusedOps() const override {
@@ -31,6 +31,6 @@ protected:
     }
 
     bool Validate(const Params& p) const override;
-    DispatchData SetDefault(const convolution_params& arg, int autoTuneIndex = -1) const override;
+    DispatchData SetDefault(const convolution_params& params, int autoTuneIndex = -1) const override;
 };
 }  // namespace kernel_selector

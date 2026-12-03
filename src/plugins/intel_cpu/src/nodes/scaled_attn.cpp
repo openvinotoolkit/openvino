@@ -16,7 +16,6 @@
 #include <oneapi/dnnl/dnnl.hpp>
 #include <oneapi/dnnl/dnnl_common.hpp>
 
-#include "cpu/x64/cpu_isa_traits.hpp"
 #include "cpu_memory.h"
 #include "cpu_parallel.hpp"
 #include "dnnl_extension_utils.h"
@@ -31,7 +30,6 @@
 #include "onednn/iml_type_mapper.h"
 #include "openvino/core/except.hpp"
 #include "openvino/core/node.hpp"
-#include "openvino/core/parallel.hpp"
 #include "openvino/core/type.hpp"
 #include "openvino/core/type/element_type.hpp"
 #include "openvino/op/scaled_dot_product_attention.hpp"
@@ -43,9 +41,13 @@
 #include "utils/plain_tensor.hpp"
 
 #if defined(OPENVINO_ARCH_X86_64) || defined(OPENVINO_ARCH_X86)
+#    include "kernels/scaled_attn/softmax.hpp"
+#    include "openvino/core/parallel.hpp"
 #    include "openvino/core/type/bfloat16.hpp"
 #    include "openvino/core/type/float16.hpp"
 #elif defined(OPENVINO_ARCH_ARM) || defined(OPENVINO_ARCH_ARM64)
+#    include "kernels/scaled_attn/softmax.hpp"
+#    include "openvino/core/parallel.hpp"
 #    include "openvino/core/type/float16.hpp"
 #endif
 
@@ -74,22 +76,18 @@
 #include "kernels/scaled_attn/codecs/turboq_rotation.hpp"
 #include "kernels/scaled_attn/mha_kv_cache_codec.hpp"
 #include "kernels/scaled_attn/mha_single_token.hpp"
-#include "kernels/scaled_attn/softmax.hpp"
-#include "kernels/x64/brgemm_kernel.hpp"
 #include "utils/precision_support.h"
+#if defined(OPENVINO_ARCH_X86_64)
+#    include "kernels/x64/brgemm_kernel.hpp"
+#endif
 #if defined(OPENVINO_ARCH_ARM) || defined(OPENVINO_ARCH_ARM64)
 #    include "nodes/common/cpu_convert.h"
 #endif
 
 using namespace ov::Extensions::Cpu::XARCH;
 using namespace dnnl::impl;
-using namespace dnnl::impl::cpu::x64;
 
 namespace ov::intel_cpu::node {
-
-static bool is_quantized_cache(ov::element::Type prec) {
-    return prec == ov::element::u8 || prec == ov::element::u4;
-}
 
 // Compress and write cur tensor into the KV cache (dst) at position L0.
 // Handles encoded (TurboQ), quantized (u8/u4 with scale/zp), or raw (f32/f16/bf16 memcpy).
@@ -97,7 +95,7 @@ static bool is_quantized_cache(ov::element::Type prec) {
 static void compress_cache(const PlainTensor& cur,
                            PlainTensor& dst,
                            size_t L0,
-                           const ov::Extensions::Cpu::CacheSpec& spec,
+                           const ov::intel_cpu::CacheSpec& spec,
                            PlainTensor& scale_zp,
                            PlainTensor& meta_data,
                            const CpuParallelPtr& cpu_parallel,
@@ -193,13 +191,13 @@ struct MHAKernel {
 #endif
         float sum = 0.0F;
         for (int i = 0; i < len; i++) {
-            a[i] = exp(a[i] - max);
+            a[i] = std::exp(a[i] - max);
             sum += a[i];
         }
         if (sink != nullptr) {
-            sum += exp((*sink) - max);
+            sum += std::exp((*sink) - max);
         }
-        float scale = 1.0F / sum;
+        float scale = (sum != 0.0F) ? (1.0F / sum) : 0.0F;
         for (int i = 0; i < len; i++) {
             a[i] *= scale;
         }
@@ -316,6 +314,7 @@ struct MHAKernel {
     }
 };
 
+#if defined(OPENVINO_ARCH_X86_64)
 template <typename T>
 struct MHAKernel<ScaledDotProductAttention::KT_ONEDNN, T> {
     // q: [B, H, q_len, S]
@@ -655,6 +654,7 @@ struct MHAKernel<ScaledDotProductAttention::KT_ONEDNN, T> {
                        d_scale);
     }
 };
+#endif  // OPENVINO_ARCH_X86_64
 
 #ifdef OV_CPU_WITH_ACL
 template <typename T>
@@ -1428,8 +1428,8 @@ struct ScaledDotProductAttention::AttentionExecutor : public ScaledDotProductAtt
                  const MemoryPtr beam_input,
                  const PlainTensor& k_scale_zp,
                  const PlainTensor& v_scale_zp,
-                 const ov::Extensions::Cpu::CacheSpec& k_param,
-                 const ov::Extensions::Cpu::CacheSpec& v_param,
+                 const ov::intel_cpu::CacheSpec& k_param,
+                 const ov::intel_cpu::CacheSpec& v_param,
                  float* per_thread_head_scratch,
                  size_t per_thread_head_stride,
                  const PlainTensor& k_quant_meta_data,
@@ -1595,7 +1595,7 @@ struct ScaledDotProductAttention::AttentionExecutor : public ScaledDotProductAtt
 
             // Use mha_kv_cache pipeline for all single-token decoding.
             // This unifies quantized (u8/u4) and raw paths through a single codec-generic pipeline.
-            // temporary OV_TURBOQ_LEGACY_ATTN=1 reverts to the old per-type dispatch.
+            // temporary OV_CPU_LEGACY_ATTN=1 reverts to the old per-type dispatch.
             // ARM SIMD abstraction not yet wired through mha_kv_cache — fall back to legacy.
 #if defined(OPENVINO_ARCH_ARM) || defined(OPENVINO_ARCH_ARM64)
             const bool use_new_pipeline = false;
@@ -1884,13 +1884,9 @@ ScaledDotProductAttention::ScaledDotProductAttention(const std::shared_ptr<ov::N
                             prec);
         }
     }
-    m_key_spec.group_size = (cpuConfig.keyCacheGroupSize == 0 || keyS % cpuConfig.keyCacheGroupSize != 0)
-                                ? keyS
-                                : cpuConfig.keyCacheGroupSize;
+    m_key_spec.group_size = ov::intel_cpu::resolve_group_size(cpuConfig.keyCacheGroupSize, keyS);
     m_key_spec.precision = keyCachePrecision;
-    m_value_spec.group_size = (cpuConfig.valueCacheGroupSize == 0 || valueS % cpuConfig.valueCacheGroupSize != 0)
-                                  ? valueS
-                                  : cpuConfig.valueCacheGroupSize;
+    m_value_spec.group_size = ov::intel_cpu::resolve_group_size(cpuConfig.valueCacheGroupSize, valueS);
     m_value_spec.precision = valueCachePrecision;
 
     if (const auto node = ov::as_type_ptr<const ov::op::v13::ScaledDotProductAttention>(op)) {
@@ -2276,7 +2272,7 @@ static std::shared_ptr<CpuBlockedMemoryDesc> make_kv_cache_desc(ov::element::Typ
 }
 
 // Per-channel groups along L; per-token groups along inner. L_total is (L0+L1)*2.
-static std::vector<size_t> compute_scale_zp_shape(const ov::Extensions::Cpu::CacheSpec& quant_param,
+static std::vector<size_t> compute_scale_zp_shape(const ov::intel_cpu::CacheSpec& quant_param,
                                                   size_t hidden_states,
                                                   size_t B,
                                                   size_t H,
@@ -2421,7 +2417,7 @@ void ScaledDotProductAttention::resetBeamTablePastkv(const MemoryPtr& mem_cur_k,
                     compute_scale_zp_shape(m_value_spec, SV, B, H, (L0 + L1) * 2, order, real_order));
             }
             if (L0 > 0) {
-                auto update_scales_zp = [&](const ov::Extensions::Cpu::CacheSpec& quant_param,
+                auto update_scales_zp = [&](const ov::intel_cpu::CacheSpec& quant_param,
                                             PlainTensor& new_scale_zp,
                                             PlainTensor& old_scale_zp) {
                     if (quant_param.by_channel) {
@@ -2771,13 +2767,13 @@ void ScaledDotProductAttention::updatePastkv(const MemoryPtr& mem_cur_k, const M
     // Grow the norm buffer if needed; preserve old content for L0 tokens so subsequent
     // decodes see the correct norms (this path grows in place, no beam reorder).
     auto grow_meta_data = [&](PlainTensor& meta_data) {
-        if (meta_data && meta_data.size(2) >= L0 + L1) {
+        if (meta_data && meta_data.size(0) == B && meta_data.size(1) == H && meta_data.size(2) >= L0 + L1) {
             return;
         }
         PlainTensor old = meta_data;
         meta_data = PlainTensor{};
         meta_data.resize<float>({B, H, L0 + L1, 1});
-        if (old && L0 > 0 && !is_reset) {
+        if (old && L0 > 0 && !is_reset && old.size(0) == B && old.size(1) == H) {
             for (size_t b = 0; b < B; ++b) {
                 for (size_t h = 0; h < H; ++h) {
                     std::memcpy(meta_data.ptr<float>(b, h, 0), old.ptr<float>(b, h, 0), sizeof(float) * L0);
@@ -2837,7 +2833,7 @@ void ScaledDotProductAttention::updatePastkv(const MemoryPtr& mem_cur_k, const M
                     compute_scale_zp_shape(m_value_spec, SV, B, H, (L0 + L1) * 2, order, real_order));
             }
             if (L0 > 0 && !is_reset) {
-                auto update_scales_zp = [&](const ov::Extensions::Cpu::CacheSpec& quant_param,
+                auto update_scales_zp = [&](const ov::intel_cpu::CacheSpec& quant_param,
                                             PlainTensor& new_scale_zp,
                                             PlainTensor& old_scale_zp) {
                     if (quant_param.by_channel) {
@@ -2895,17 +2891,29 @@ void ScaledDotProductAttention::updatePastkv(const MemoryPtr& mem_cur_k, const M
         };
         internal_mem_k->redefineDesc(reset_desc(k_kvcache_precision, S_cache));
         internal_mem_v->redefineDesc(reset_desc(v_kvcache_precision, SV_cache));
-        if ((is_quantized_cache(k_kvcache_precision) || is_quantized_cache(v_kvcache_precision)) && !is_k_turboq &&
-            !is_v_turboq) {
-            auto& old_scale_zp_k = m_k_state->get_scale_zp();
-            auto& old_scale_zp_v = m_v_state->get_scale_zp();
-            // only dim0, dim1 need change
-            // LBHS
-            old_scale_zp_k.m_strides[0] = m_key_spec.by_channel ? H * B * S : H * B * S / m_key_spec.group_size * 2;
-            old_scale_zp_k.m_strides[1] = m_key_spec.by_channel ? H * S : H * S / m_key_spec.group_size * 2;
-            old_scale_zp_v.m_strides[0] =
-                m_value_spec.by_channel ? H * B * SV : H * B * SV / m_value_spec.group_size * 2;
-            old_scale_zp_v.m_strides[1] = m_value_spec.by_channel ? H * SV : H * SV / m_value_spec.group_size * 2;
+
+        const bool need_k_szp = is_quantized_cache(k_kvcache_precision) && !is_k_turboq;
+        const bool need_v_szp = is_quantized_cache(v_kvcache_precision) && !is_v_turboq;
+        if (need_k_szp || need_v_szp) {
+            auto reset_scale_zp =
+                [&](const ov::intel_cpu::CacheSpec& quant_param, size_t hidden_states, size_t cache_max_size) {
+                    const size_t capacity_L = cache_max_size / (B * H * hidden_states);
+                    PlainTensor scale_zp;
+                    scale_zp.resize<float>(compute_scale_zp_shape(quant_param,
+                                                                  hidden_states,
+                                                                  B,
+                                                                  H,
+                                                                  std::max(capacity_L, (L0 + L1) * 2),
+                                                                  order,
+                                                                  real_order));
+                    return scale_zp;
+                };
+            if (need_k_szp) {
+                m_k_state->set_scale_zp(reset_scale_zp(m_key_spec, S, m_k_state->internal_state_max_size()));
+            }
+            if (need_v_szp) {
+                m_v_state->set_scale_zp(reset_scale_zp(m_value_spec, SV, m_v_state->internal_state_max_size()));
+            }
         }
     }
     if (need_redefine) {
@@ -2996,7 +3004,7 @@ ov::element::Type ScaledDotProductAttention::getKeyCachePrecision() {
     const auto rtPrecision = getRuntimePrecision();
     const auto keyHint = context->getConfig().keyCachePrecision;
     const auto valueHint = context->getConfig().valueCachePrecision;
-    const bool enableKVCacheFP16 = m_config.config.fuse_concat && mayiuse(cpu_isa_t::avx2) &&
+    const bool enableKVCacheFP16 = m_config.config.fuse_concat && ov::with_cpu_x86_avx2() &&
                                    rtPrecision != ov::element::bf16 && all_of(ov::element::f16, keyHint, valueHint);
     return side_cache_precision(m_key_spec.alg == ov::internal::CacheQuantAlgorithm::TURBO,
                                 keyHint,
@@ -3008,7 +3016,7 @@ ov::element::Type ScaledDotProductAttention::getValueCachePrecision() {
     const auto rtPrecision = getRuntimePrecision();
     const auto keyHint = context->getConfig().keyCachePrecision;
     const auto valueHint = context->getConfig().valueCachePrecision;
-    const bool enableKVCacheFP16 = m_config.config.fuse_concat && mayiuse(cpu_isa_t::avx2) &&
+    const bool enableKVCacheFP16 = m_config.config.fuse_concat && ov::with_cpu_x86_avx2() &&
                                    rtPrecision != ov::element::bf16 && all_of(ov::element::f16, keyHint, valueHint);
     return side_cache_precision(m_value_spec.alg == ov::internal::CacheQuantAlgorithm::TURBO,
                                 valueHint,
@@ -3019,7 +3027,7 @@ ov::element::Type ScaledDotProductAttention::getValueCachePrecision() {
 ov::element::Type ScaledDotProductAttention::getRuntimePrecision() const {
     auto rtPrecision = getOriginalInputPrecisionAtPort(0);
     // bf16 should be enabled only when platform supports
-    if (rtPrecision == ov::element::bf16 && (ov::with_cpu_x86_bfloat16() || mayiuse(cpu_isa_t::avx2_vnni_2))) {
+    if (rtPrecision == ov::element::bf16 && (ov::with_cpu_x86_bfloat16() || ov::with_cpu_x86_avx2_vnni_2())) {
         rtPrecision = ov::element::bf16;
     } else if (rtPrecision == ov::element::f16 && ov::intel_cpu::hasHardwareSupport(ov::element::f16)) {
         rtPrecision = ov::element::f16;

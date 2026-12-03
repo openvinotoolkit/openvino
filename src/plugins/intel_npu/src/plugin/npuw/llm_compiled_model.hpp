@@ -5,14 +5,20 @@
 #pragma once
 
 #include <memory>
+#include <mutex>
 
 #include "compiled_model.hpp"
 #include "npuw_transformations/kv_axes_position.hpp"
+#include "partitioning/patterns/pre_compute.hpp"
 
 namespace ov {
 namespace test {
 namespace npuw {
 struct LLMVariantSwitchTestAccess;
+struct LLMTrimKVCacheTestAccess;
+struct LLMContinuedPrefillTestAccess;
+struct LLMLongRopeModeTestAccess;
+struct LLMSwaCacheTestAccess;
 }  // namespace npuw
 }  // namespace test
 }  // namespace ov
@@ -30,7 +36,10 @@ class LLMCompiledModel : public ov::npuw::ICompiledModel {
         std::map<std::string, std::tuple<ov::PropertyMutability, std::function<ov::Any(const ::intel_npu::Config&)>>>;
 
 public:
-    static constexpr const char* output_embeds = "npuw_output_embed";
+    struct layer_names {
+        static constexpr const char* output_embeds = "npuw_output_embed";
+        static constexpr const char* logits = "logits";
+    };
 
     static constexpr uint32_t whisper_batch_dim = 0u;
     static constexpr uint32_t whisper_seq_len_dim = 2u;
@@ -69,6 +78,7 @@ public:
                      const std::shared_ptr<const ov::IPlugin>& plugin,
                      const bool serialized);
     LLMCompiledModel() = delete;
+    ~LLMCompiledModel() = default;
 
     void export_model(std::ostream& model) const override;
     static std::shared_ptr<LLMCompiledModel> import_model(std::istream& stream,
@@ -80,18 +90,25 @@ public:
     void set_property(const ov::AnyMap& properties) override;
     ov::Any get_property(const std::string& name) const override;
 
-private:
+protected:
     friend class LLMInferBaseRequest;
     friend class LLMInferRequest;
     friend class WhisperInferRequest;
     friend class EmbeddingInferRequest;
     friend class LLMBlockKVCacheStrategy;
     friend class LLMContinuousKVCacheStrategy;
+    friend class SwaKVCacheHelper;
     friend struct ov::test::npuw::LLMVariantSwitchTestAccess;
+    friend struct ov::test::npuw::LLMTrimKVCacheTestAccess;
+    friend struct ov::test::npuw::LLMContinuedPrefillTestAccess;
+    friend struct ov::test::npuw::LLMLongRopeModeTestAccess;
+    friend struct ov::test::npuw::LLMSwaCacheTestAccess;
+    friend class EncoderEmbeddingInferRequest;
 
     std::shared_ptr<ov::ISyncInferRequest> create_llm_infer_request();
     std::shared_ptr<ov::ISyncInferRequest> create_whisper_infer_request();
     std::shared_ptr<ov::ISyncInferRequest> create_embedding_infer_request();
+    std::shared_ptr<ov::ISyncInferRequest> create_encoder_embedding_infer_request();
     std::shared_ptr<ov::ISyncInferRequest> create_sync_infer_request() const override;
     void implement_properties();
 
@@ -100,6 +117,15 @@ private:
                                                          const std::shared_ptr<const ov::IPlugin>& plugin,
                                                          const ov::AnyMap& properties,
                                                          const ov::npuw::s11n::CompiledContext& ctx);
+
+    std::map<std::string, std::size_t> serialize_prefill_other_outs_seqdims() const;
+    void deserialize_prefill_other_outs_seqdims(const std::map<std::string, std::size_t>& by_name);
+
+    // Trust-boundary check for imported blobs: KVCacheDesc::dim and the V-transposed flags are read
+    // from the stream and select the axis used to subscript shape vectors in the KV-slice helpers.
+    // Reject them unless that axis is valid for every KV input/output of the restored prefill and
+    // generate models.
+    void validate_imported_kvcache_dim() const;
 
     std::string m_name;
     std::shared_ptr<::intel_npu::OptionsDesc> m_options_desc;
@@ -116,8 +142,13 @@ private:
     bool m_is_block_kv_cache = false;
     std::shared_ptr<ov::npuw::ICompiledModel_v0> m_kvcache_compiled;
     std::shared_ptr<ov::npuw::ICompiledModel_v0> m_prefill_compiled;
+    std::map<ov::Output<const ov::Node>, std::size_t> m_prefill_other_outs_seqdims;
     // This model is optional, so can be null.
     std::shared_ptr<ov::npuw::ICompiledModel_v0> m_lm_head_compiled;
+
+    // Each stage serializes only its own update, so set_property() holds this for the whole
+    // propagation: concurrent calls can't leave the stages with different values
+    std::mutex m_set_property_mutex;
 
     CompiledModelFactory m_compiled_model_factory;
 
@@ -134,6 +165,20 @@ private:
     uint64_t m_prefix_caching_max_num_blocks = 0;
     uint64_t m_longrope_context_limit = 0;
 
+    // Host-side LongRoPE cos/sin coefficient tables used to fill the npuw_lr_cos/
+    // npuw_lr_sin model inputs at runtime (see LongRopeCosSin, pre_compute.hpp) -
+    // only valid (is_valid() == true) when the model matched LongRopePatternPhi_v5.
+    // Sized to the longest LUT in the model; prefill and the smaller generate
+    // variants take its leading rows. Part of the exported blob (see serialize()).
+    ov::npuw::patterns::pre_compute::LongRopeCosSin m_longrope_tables;
+
+    // Continuous prefill is on whenever this compiled model can serve it, unless
+    // NPUW_LLM_ENABLE_CONTINUOUS_PREFILL is set to NO. Resolved once after compilation
+    // or import and written back, so the option reports the effective state.
+    bool m_enable_continuous_prefill = false;
+    void resolve_continuous_prefill();
+    bool can_continue_prefill() const;
+
     // Friend declarations for PrefixCachingHelper to access protected members
     friend class PrefixCachingHelper;
 
@@ -142,6 +187,14 @@ private:
     size_t m_decomposed_sdpa_size = 0;
 
     bool m_is_embedding = false;
+    // True when the model expects additive attention_mask in [B, 1, Q, K] float layout.
+    bool m_attention_mask_is_4d_float = false;
+    // True when the embedding model is a non-autoregressive bidirectional encoder (e.g. BERT):
+    // routed to the dedicated KV/RoPE-free encoder embedding path.
+    bool m_is_encoder_embedding = false;
+
+    // SWA (sliding-window attention) window size, 0 if none.
+    uint32_t m_swa_window_size = 0;
 
     // Create generate model variants with different sizes
     std::vector<std::shared_ptr<ov::Model>> create_generate_model_variants(

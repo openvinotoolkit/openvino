@@ -1,4 +1,4 @@
-﻿// Copyright (C) 2018-2026 Intel Corporation
+// Copyright (C) 2018-2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
 
@@ -13,7 +13,7 @@ class MVNKernelRef : public MVNKernelBase {
 public:
     using Parent = MVNKernelBase;
     MVNKernelRef() : MVNKernelBase("mvn_gpu_ref") {}
-    ~MVNKernelRef() override {}
+    ~MVNKernelRef() override = default;
 
     KernelsData GetKernelsData(const Params& params) const override;
     KernelsPriority GetKernelsPriority(const Params& params) const override;
@@ -29,6 +29,6 @@ protected:
             FusedOpType::REORDER
         };
     }
-    std::string GetKernelName(const mvn_params&) const override;
+    std::string GetKernelName(const mvn_params& /*params*/) const override;
 };
 }  // namespace kernel_selector

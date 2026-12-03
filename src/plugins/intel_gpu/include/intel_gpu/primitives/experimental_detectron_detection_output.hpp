@@ -75,8 +75,6 @@ struct experimental_detectron_detection_output : public primitive_base<experimen
                                             std::vector<float> deltas_weights)
         : primitive_base{id,
                          {input_rois, input_deltas, input_scores, input_im_info}},
-          output_classes{},
-          output_scores{},
           score_threshold{score_threshold},
           nms_threshold{nms_threshold},
           num_classes{num_classes},
@@ -88,13 +86,13 @@ struct experimental_detectron_detection_output : public primitive_base<experimen
 
     input_info output_classes;
     input_info output_scores;
-    float score_threshold = 0.0f;
-    float nms_threshold = 0.0f;
+    float score_threshold = 0.0F;
+    float nms_threshold = 0.0F;
     int num_classes = 0;
     int post_nms_count = 0;
     int max_detections_per_image = 0;
     bool class_agnostic_box_regression = false;
-    float max_delta_log_wh  = 0.0f;
+    float max_delta_log_wh = 0.0F;
     std::vector<float> deltas_weights;
 
     size_t hash() const override {
@@ -113,8 +111,9 @@ struct experimental_detectron_detection_output : public primitive_base<experimen
     }
 
     bool operator==(const primitive& rhs) const override {
-        if (!compare_common_params(rhs))
+        if (!compare_common_params(rhs)) {
             return false;
+        }
 
         auto rhs_casted = downcast<const experimental_detectron_detection_output>(rhs);
 
@@ -165,11 +164,13 @@ protected:
         auto ret = std::map<size_t, const input_info*>{};
         auto idx = input.size();
 
-        if (output_classes.is_valid())
+        if (output_classes.is_valid()) {
             ret[idx++] = &output_classes;
+        }
 
-        if (output_scores.is_valid())
+        if (output_scores.is_valid()) {
             ret[idx++] = &output_scores;
+        }
 
         return ret;
     }

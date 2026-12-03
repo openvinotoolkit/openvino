@@ -18,6 +18,7 @@
 #include <openvino/core/except.hpp>
 #include <openvino/reference/adaptive_rkv_diversity.hpp>
 #include <openvino/reference/xattention.hpp>
+#include <cstring>
 #include <optional>
 
 #include "openvino/runtime/properties.hpp"
@@ -89,6 +90,7 @@ struct PagedAttentionManager {
     bool kv_cache_compression;
     ov::internal::CacheQuantMode key_cache_quant_mode;
     ov::element::Type kv_cache_precision = ov::element::dynamic;
+    ov::element::Type qkv_precision = ov::element::f16;
     bool has_score_aggregation;
     CacheRotationDescriptor rotation_config;
     std::vector<SubsequenceDescriptor> subsequence_descs;
@@ -130,7 +132,8 @@ struct PagedAttentionManager {
     std::vector<std::vector<uint8_t>> qq_bias;
     std::vector<int> qq_bias_begins;
 
-    // optional token_type_ids; when empty, a default single-element {0} buffer is used
+    // optional token_type_ids: one value per scheduled token (all subsequences, no past).
+    // When empty, a single {0} is used (only if has_token_type_ids is false).
     std::vector<int> token_type_ids;
     cldnn::engine& test_engine;
     cldnn::stream& test_stream;
@@ -151,7 +154,8 @@ struct PagedAttentionManager {
                           bool has_score_aggregation,
                           bool has_xattention,
                           CacheRotationDescriptor rotation_config,
-                          ov::element::Type kv_cache_precision = ov::element::dynamic)
+                          ov::element::Type kv_cache_precision = ov::element::dynamic,
+                          ov::element::Type qkv_precision = ov::element::f16)
         : num_heads(num_heads),
           num_kv_heads(num_kv_heads),
           k_head_size(k_head_size),
@@ -161,6 +165,7 @@ struct PagedAttentionManager {
           kv_cache_compression(kv_cache_compression),
           key_cache_quant_mode(key_cache_quant_mode),
           kv_cache_precision(kv_cache_precision),
+          qkv_precision(qkv_precision),
           has_score_aggregation(has_score_aggregation),
           rotation_config(rotation_config),
           subsequence_descs(subsequence_descs),
@@ -363,12 +368,29 @@ struct PagedAttentionManager {
         return memory;
     }
 
+    // Writes f16 source values into a memory whose data type is f16 or f32.
+    static void set_values_typed(cldnn::stream& stream, cldnn::memory::ptr mem, const ov::float16* vals, size_t size, size_t dst_offset) {
+        const auto data_type = mem->get_layout().data_type;
+        OPENVINO_ASSERT(data_type == cldnn::data_types::f16 || data_type == cldnn::data_types::f32, "Unsupported data type: ", data_type);
+        if (data_type == cldnn::data_types::f32) {
+            cldnn::mem_lock<float> mem_ptr(mem, stream);
+            for (size_t i = 0; i < size; i++) {
+                mem_ptr[dst_offset + i] = static_cast<float>(vals[i]);
+            }
+        } else {
+            cldnn::mem_lock<ov::float16> mem_ptr(mem, stream);
+            for (size_t i = 0; i < size; i++) {
+                mem_ptr[dst_offset + i] = vals[i];
+            }
+        }
+    }
+
     bool is_int4_kv_cache() const {
         return kv_cache_precision == ov::element::u4 || kv_cache_precision == ov::element::i4;
     }
 
     cldnn::memory::ptr get_key_cache_memory() {
-        auto key_cache_dt = cldnn::data_types::f16;
+        auto key_cache_dt = kv_cache_precision == ov::element::f32 ? cldnn::data_types::f32 : cldnn::data_types::f16;
         auto adjusted_head_size = k_head_size;
         auto adjusted_block_size = block_size;
         if (kv_cache_compression) {
@@ -566,7 +588,7 @@ struct PagedAttentionManager {
                                     size_t output_offset = (start_block_idx + block_idx) * num_kv_heads * k_head_size * block_size +
                                                            head_idx * k_head_size * block_size + k_head_size_idx * block_size + token_idx;
 
-                                    set_values(test_stream, memory, data_ptr, 1, output_offset);
+                                    set_values_typed(test_stream, memory, data_ptr, 1, output_offset);
                                 }
                             }
                         }
@@ -579,7 +601,7 @@ struct PagedAttentionManager {
     }
 
     cldnn::memory::ptr get_value_cache_memory() {
-        auto value_cache_dt = cldnn::data_types::f16;
+        auto value_cache_dt = kv_cache_precision == ov::element::f32 ? cldnn::data_types::f32 : cldnn::data_types::f16;
         const int head_size = v_head_size;
         int scale_zp_bytes = 0;
         if (kv_cache_compression) {
@@ -622,7 +644,7 @@ struct PagedAttentionManager {
                                                  static_cast<size_t>(block_size) * static_cast<size_t>(head_size)) +
                                                 (static_cast<size_t>(head_idx) * static_cast<size_t>(block_size) * static_cast<size_t>(head_size));
                             const size_t off = base + static_cast<size_t>(token_idx) * static_cast<size_t>(head_size);
-                            set_values(test_stream, memory, src_ptr, head_size, off);
+                            set_values_typed(test_stream, memory, src_ptr, head_size, off);
                         } else if (is_int4_kv_cache()) {
                             // INT4 (u4) BY_TOKEN value cache: inline per-token comp layout.
                             // [num_blocks, kv_heads, block_size, PACKED_ADJUSTED_V_HEAD_SIZE] u8
@@ -871,7 +893,7 @@ private:
             total_tokens += subsequence_desc.num_tokens;
 
         auto query_shape = ov::PartialShape{total_tokens, num_heads * head_size};
-        auto query_layout = cldnn::layout{query_shape, cldnn::data_types::f16, cldnn::format::bfyx};
+        auto query_layout = cldnn::layout{query_shape, qkv_precision, cldnn::format::bfyx};
         auto memory = test_engine.allocate_memory(query_layout);
 
         for (int subsequence_idx = 0; subsequence_idx < static_cast<int>(subsequence_descs.size()); subsequence_idx++) {
@@ -887,7 +909,7 @@ private:
                     size_t output_token_offset = subsequence_begins[subsequence_idx] + token_idx;
                     size_t output_offset = output_token_offset * num_heads * head_size + head_idx * head_size;
 
-                    set_values(test_stream, memory, data_ptr, head_size, output_offset);
+                    set_values_typed(test_stream, memory, data_ptr, head_size, output_offset);
                 }
             }
         }
@@ -1053,8 +1075,25 @@ struct PagedAttentionReference {
         std::vector<ov::float16> ref_scores_output;
         std::vector<ov::float16> ref_diversity_output;
         size_t qq_bias_offset = 0;
+        size_t total_tokens = 0;
+        for (const auto& subsequence_desc : pam.subsequence_descs) {
+            total_tokens += subsequence_desc.num_tokens;
+        }
+        OPENVINO_ASSERT(pam.token_type_ids.empty() || pam.token_type_ids.size() == total_tokens,
+                        "token_type_ids size (",
+                        pam.token_type_ids.size(),
+                        ") must match the number of scheduled tokens (",
+                        total_tokens,
+                        ")");
+        size_t token_offset = 0;
         for (size_t i = 0; i < pam.subsequence_descs.size(); i++) {
             const auto& subsequence_desc = pam.subsequence_descs[i];
+            std::vector<int> token_type_ids;
+            if (!pam.token_type_ids.empty()) {
+                const auto subsequence_begin = pam.token_type_ids.begin() + token_offset;
+                token_type_ids.assign(subsequence_begin, subsequence_begin + subsequence_desc.num_tokens);
+            }
+            token_offset += subsequence_desc.num_tokens;
             const auto kv_seq_len = subsequence_desc.num_tokens + subsequence_desc.past_len;
 
             auto key_data = pam.key_data[i];
@@ -1119,7 +1158,8 @@ struct PagedAttentionReference {
                                                          pam.get_default_scale(),
                                                          xattn_threshold,
                                                          xattn_block_size,
-                                                         qq_bias_ptr);
+                                                         qq_bias_ptr,
+                                                         token_type_ids);
 
             // concatenate all subsequences into one vector
             ref_data_output.insert(ref_data_output.end(), subsequence_ref_results.first.begin(), subsequence_ref_results.first.end());
@@ -1150,6 +1190,7 @@ private:
                                                                                 double xattention_threshold,
                                                                                 size_t block_size,
                                                                                 const std::vector<uint8_t>* qq_bias = nullptr,
+                                                                                const std::vector<int>& token_type_ids = {},
                                                                                 size_t stride = 16) {
         auto query_shape = ov::PartialShape{1, num_queries, num_heads, k_head_size};
         auto key_shape = ov::PartialShape{1, num_keys, num_kv_heads, k_head_size};
@@ -1273,7 +1314,8 @@ private:
                                                          sliding_window_size,
                                                          retained_blocks,
                                                          static_cast<int>(block_size),
-                                                         qq_bias);
+                                                         qq_bias,
+                                                         token_type_ids);
         cldnn::topology topology;
         if (num_heads == num_kv_heads) {
             topology.add(
@@ -1367,7 +1409,8 @@ private:
                                                         int sliding_window_size,
                                                         const ov::reference::XAttentionRetainedBlockIndicesForAllHeads& retained_blocks,
                                                         int block_size,
-                                                        const std::vector<uint8_t>* qq_bias) {
+                                                        const std::vector<uint8_t>* qq_bias,
+                                                        const std::vector<int>& token_type_ids = {}) {
         int heads_per_kv = num_heads / num_kv_heads;
 
         ov::PartialShape mask_shape;
@@ -1409,6 +1452,22 @@ private:
 
                         mem_ptr[i * num_keys + j] = is_min ? std::numeric_limits<ov::float16>::lowest() : ov::float16(0.f);
                     }
+                }
+            }
+            // A type-1 query also sees its whole run of type-1 tokens, inside a sliding window as well
+            if (!token_type_ids.empty()) {
+                const int past = num_keys - num_queries;
+                for (int i = 0; i < num_queries; i++) {
+                    if (token_type_ids[i] != 1)
+                        continue;
+                    int begin = i;
+                    while (begin > 0 && token_type_ids[begin - 1] == 1)
+                        begin--;
+                    int end = i + 1;
+                    while (end < num_queries && token_type_ids[end] == 1)
+                        end++;
+                    for (int j = past + begin; j < past + end; j++)
+                        mem_ptr[i * num_keys + j] = ov::float16(0.f);
                 }
             }
         } else {
@@ -1799,7 +1858,14 @@ public:
                     p.scores_mode == ScoresMode::SNAPKV,
                     p.has_xattention,
                     p.rotation_config,
-                    p.kv_cache_precision);
+                    p.kv_cache_precision,
+                    p.qkv_precision == ov::element::dynamic ? ov::element::f16 : p.qkv_precision);
+
+        if (p.zero_key_data) {
+            for (auto& sequence_key_data : pam->key_data) {
+                std::fill(sequence_key_data.begin(), sequence_key_data.end(), ov::float16{0.0f});
+            }
+        }
     }
 
     std::vector<ov::float16> get_output_data() {
@@ -1822,8 +1888,43 @@ public:
     struct gpu_outputs {
         std::map<cldnn::primitive_id, cldnn::network_output> outputs;
         cldnn::memory::ptr key_cache_mem;
+        cldnn::memory::ptr value_cache_mem;
         cldnn::network::ptr network;
     };
+
+    void validate_zero_key_cache_scales(const cldnn::memory::ptr& key_cache_mem, const T& p) {
+        ASSERT_TRUE(p.kv_cache_compression);
+        ASSERT_EQ(p.key_cache_quant_mode, ov::internal::CacheQuantMode::BY_CHANNEL);
+
+        constexpr float zero_range = 0.004f;
+        const bool is_int4 = p.kv_cache_precision == ov::element::u4 || p.kv_cache_precision == ov::element::i4;
+        const size_t quantized_values = is_int4 ? p.block_size / 2 : p.block_size;
+        const size_t adjusted_block_size = quantized_values + 2 * sizeof(ov::float16);
+        const float expected_inv_scale = zero_range / (is_int4 ? 15.0f : 255.0f);
+        const float tolerance = is_int4 ? 1e-5f : 1e-6f;
+        cldnn::mem_lock<uint8_t, cldnn::mem_lock_type::read> cache_bytes(key_cache_mem,
+                                                                         tests::get_test_stream());
+
+        for (const int physical_block : pam->block_indices) {
+            for (size_t head = 0; head < static_cast<size_t>(p.num_kv_heads); ++head) {
+                const size_t block_head_offset =
+                    (static_cast<size_t>(physical_block) * p.num_kv_heads + head) * p.k_head_size * adjusted_block_size;
+                for (size_t dim = 0; dim < static_cast<size_t>(p.k_head_size); ++dim) {
+                    const size_t scale_offset = block_head_offset + dim * adjusted_block_size + quantized_values;
+                    ov::float16 stored_inv_scale;
+                    std::memcpy(&stored_inv_scale, cache_bytes.data() + scale_offset, sizeof(stored_inv_scale));
+                    const float inv_scale = static_cast<float>(stored_inv_scale);
+
+                    EXPECT_TRUE(std::isfinite(inv_scale))
+                        << "block=" << physical_block << ", head=" << head << ", dim=" << dim;
+                    EXPECT_GT(inv_scale, 0.0f)
+                        << "block=" << physical_block << ", head=" << head << ", dim=" << dim;
+                    EXPECT_NEAR(inv_scale, expected_inv_scale, tolerance)
+                        << "block=" << physical_block << ", head=" << head << ", dim=" << dim;
+                }
+            }
+        }
+    }
 
     gpu_outputs run_gpu_inference(PagedAttentionManager& pam, T& p) {
         gpu_outputs result;
@@ -1874,9 +1975,18 @@ public:
             pam.qq_bias_begins = p.qq_bias_config.qq_bias_begins;
         }
 
+        // token_type_ids: one value per scheduled token (all subsequences, no past).
+        size_t total_scheduled_tokens = 0;
+        for (const auto& desc : pam.subsequence_descs) {
+            total_scheduled_tokens += static_cast<size_t>(desc.num_tokens);
+        }
+
         if (p.token_type_ids.has_value()) {
             pam.token_type_ids = p.token_type_ids.value();
-            EXPECT_EQ(pam.token_type_ids.size(), static_cast<size_t>(pam.subsequence_descs.back().num_tokens + pam.subsequence_descs.back().past_len));
+            EXPECT_EQ(pam.token_type_ids.size(), total_scheduled_tokens);
+        } else if (p.has_sink_input) {
+            // Sink tests force has_token_type_ids on, so pass valid all-zero ids (text only).
+            pam.token_type_ids.assign(total_scheduled_tokens, 0);
         }
 
         if (p.has_sink_input && p.sink_values.has_value()) {
@@ -1897,7 +2007,7 @@ public:
         } else {
             result.key_cache_mem = pam.get_key_cache_memory();
         }
-        auto value_cache_mem = pam.get_value_cache_memory();
+        result.value_cache_mem = pam.get_value_cache_memory();
 
         auto past_lens_mem = pam.get_past_lens_memory();
         auto subsequence_begins_mem = pam.get_subsequence_begins_memory();
@@ -1933,7 +2043,7 @@ public:
         auto key_layout = key_mem->get_layout();
         auto value_layout = value_mem->get_layout();
         auto key_cache_layout = result.key_cache_mem->get_layout();
-        auto value_cache_layout = value_cache_mem->get_layout();
+        auto value_cache_layout = result.value_cache_mem->get_layout();
         auto past_lens_layout = past_lens_mem->get_layout();
         auto subsequence_begins_layout = subsequence_begins_mem->get_layout();
         auto block_indices_layout = block_indices_mem->get_layout();
@@ -2130,7 +2240,7 @@ public:
         config.set_property(ov::intel_gpu::optimize_data(true));
         config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
         // FlashAttn v1 or v2?
-        config.set_property(ov::intel_gpu::could_use_flashattn_v2(p.force_flashattn_v2 ? true : p.disable_flashattn_v2));
+        config.set_property(ov::intel_gpu::could_use_flashattn_v2(p.force_flashattn_v2 ? true : !p.disable_flashattn_v2));
         config.set_property(ov::internal::key_cache_quant_mode(p.key_cache_quant_mode));
         if (kv_cache_precision != ov::element::dynamic) {
             config.set_property(ov::hint::kv_cache_precision(kv_cache_precision));
@@ -2140,7 +2250,7 @@ public:
         network->set_input_data("key", key_mem);
         network->set_input_data("value", value_mem);
         network->set_input_data("key_cache", result.key_cache_mem);
-        network->set_input_data("value_cache", value_cache_mem);
+        network->set_input_data("value_cache", result.value_cache_mem);
         network->set_input_data("past_lens", past_lens_mem);
         network->set_input_data("subsequence_begins", subsequence_begins_mem);
         network->set_input_data("block_indices", block_indices_mem);
@@ -2183,6 +2293,10 @@ public:
         auto& pam = *this->pam;
 
         auto result = run_gpu_inference(pam, p);
+
+        if (p.zero_key_data) {
+            validate_zero_key_cache_scales(result.key_cache_mem, p);
+        }
 
         if (!run_reference) {
             return;
@@ -2932,6 +3046,7 @@ struct paged_attention_test_params {
     std::optional<std::vector<int>> xattention_block_size = std::nullopt;
 
     ov::element::Type kv_cache_precision = ov::element::dynamic;
+    ov::element::Type qkv_precision = ov::element::dynamic;
 
     // test query-to-query attention bias
     bool has_qq_bias = false;
@@ -2949,6 +3064,9 @@ struct paged_attention_test_params {
     std::optional<std::vector<ov::float16>> sink_values = std::nullopt;
     // When true, forces could_use_flashattn_v2(true) to guarantee the FA_V2 kernel path.
     bool force_flashattn_v2 = false;
+
+    // Replaces generated Key inputs with zeros and validates BY_CHANNEL cache scales.
+    bool zero_key_data = false;
 };
 
 const auto ENABLE_CACHE_COMPRESSION = true;

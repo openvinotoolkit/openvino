@@ -82,11 +82,7 @@ struct memory {
             return true;
         }
 
-        if (_bytes_count == l.bytes_count()) {
-            return false;
-        }
-
-        return true;
+        return _bytes_count != l.bytes_count();
     }
 
     // Device <== Host
@@ -158,8 +154,12 @@ struct simple_attached_memory : memory {
 
     void* lock(const stream& /* stream */, mem_lock_type /* type */) override { return _pointer; }
     void unlock(const stream& /* stream */) override {}
-    event::ptr fill(stream& /* stream */, unsigned char, const std::vector<event::ptr>&, bool) override { return nullptr; }
-    event::ptr fill(stream& /* stream */, const std::vector<event::ptr>&, bool) override { return nullptr; }
+    event::ptr fill(stream& /* stream */, unsigned char /*pattern*/, const std::vector<event::ptr>& /*dep_events*/, bool /*blocking*/) override {
+        return nullptr;
+    }
+    event::ptr fill(stream& /* stream */, const std::vector<event::ptr>& /*dep_events*/, bool /*blocking*/) override {
+        return nullptr;
+    }
     shared_mem_params get_internal_params(runtime_types rt_type) const override { return { shared_mem_type::shared_mem_empty, nullptr, nullptr, nullptr,
 #ifdef _WIN32
         nullptr,
@@ -251,28 +251,28 @@ inline std::vector<T> read_vector(cldnn::memory::ptr mem, const cldnn::stream& s
     if (mem->get_allocation_type() == allocation_type::usm_host || mem->get_allocation_type() == allocation_type::usm_shared) {
         switch (mem_dtype) {
             case data_types::i32: {
-                auto p_mem = reinterpret_cast<int32_t*>(mem->buffer_ptr());
+                auto* p_mem = reinterpret_cast<int32_t*>(mem->buffer_ptr());
                 for (size_t i = 0; i < mem->count(); ++i) {
                     out_vecs.push_back(static_cast<T>(p_mem[i]));
                 }
                 break;
             }
             case data_types::i64: {
-                auto p_mem = reinterpret_cast<int64_t*>(mem->buffer_ptr());
+                auto* p_mem = reinterpret_cast<int64_t*>(mem->buffer_ptr());
                 for (size_t i = 0; i < mem->count(); ++i) {
                     out_vecs.push_back(static_cast<T>(p_mem[i]));
                 }
                 break;
             }
             case data_types::f16: {
-                auto p_mem = reinterpret_cast<uint16_t*>(mem->buffer_ptr());
+                auto* p_mem = reinterpret_cast<uint16_t*>(mem->buffer_ptr());
                 for (size_t i = 0; i < mem->count(); ++i) {
                     out_vecs.push_back(static_cast<T>(ov::float16::from_bits(p_mem[i])));
                 }
                 break;
             }
             case data_types::f32: {
-                auto p_mem = reinterpret_cast<float*>(mem->buffer_ptr());
+                auto* p_mem = reinterpret_cast<float*>(mem->buffer_ptr());
                 for (size_t i = 0; i < mem->count(); ++i) {
                     out_vecs.push_back(static_cast<T>(p_mem[i]));
                 }
@@ -283,8 +283,9 @@ inline std::vector<T> read_vector(cldnn::memory::ptr mem, const cldnn::stream& s
     } else {
         auto append_from_lock = [](auto& lock, std::vector<T>& out) {
             out.reserve(lock.end() - lock.begin());
-            for (auto it = lock.begin(); it != lock.end(); ++it)
+            for (auto it = lock.begin(); it != lock.end(); ++it) {
                 out.push_back(static_cast<T>(*it));
+            }
         };
         switch (mem_dtype) {
             case data_types::i32: {

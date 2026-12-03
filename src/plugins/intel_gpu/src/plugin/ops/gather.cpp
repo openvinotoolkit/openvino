@@ -101,9 +101,10 @@ void CreateGatherOpBase(ProgramBuilder& p, const std::shared_ptr<T>& op, const i
     const auto& indices = op->input_value(1);
     const auto& indices_node = indices.get_node_shared_ptr();
     auto indices_constant = ov::as_type_ptr<ov::op::v0::Constant>(indices_node);
-    bool is_indices_constant = (indices_constant) ? true : false;
+    bool is_indices_constant = static_cast<bool>(indices_constant);
 
     if (is_static && axis == 0 && input_rank > 1 && indices.get_partial_shape().rank().get_length() == 0 &&
+        out_shape.size() == static_cast<size_t>(input_rank) &&
         std::equal(input_shape.begin()+1, input_shape.end(), out_shape.begin()+1) && is_indices_constant) {
         // Gather -> Crop
         // this Gather simply divides an input tensor along Batch axis
@@ -112,7 +113,7 @@ void CreateGatherOpBase(ProgramBuilder& p, const std::shared_ptr<T>& op, const i
         };
 
         // Get indices info to calculate offset
-        float result = 0.f;
+        float result = 0.F;
         OPENVINO_ASSERT(ov::op::util::get_single_value(indices_constant, result),
                         "Unsupported indices node in ", op->get_friendly_name(), " (", op->get_type_name(), ")");
 
@@ -145,7 +146,7 @@ void CreateGatherOpBase(ProgramBuilder& p, const std::shared_ptr<T>& op, const i
                                             support_neg_ind);
             p.add_primitive(*op, gatherPrim);
         } else {
-            float zp_value = 0.0f;
+            float zp_value = 0.0F;
             bool has_scalar_zp = false;
             if (op->get_input_size() == 5) {
                 std::shared_ptr<ov::op::v0::Constant> zp_const = ov::as_type_ptr<ov::op::v0::Constant>(op->get_input_node_shared_ptr(4));

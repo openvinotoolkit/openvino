@@ -11,11 +11,341 @@ TEST_P(paged_attention_test, basic) {
     execute(p, p.run_reference);
 }
 
+#ifdef ENABLE_ONEDNN_FOR_GPU
+class paged_attention_u4_mixed_micro_test : public PagedAttentionTest<paged_attention_test_params> {};
+
+TEST_P(paged_attention_u4_mixed_micro_test, matches_cpu_reference) {
+    if (!tests::get_test_engine().get_device_info().supports_immad)
+        GTEST_SKIP() << "Micro SDPA requires DPAS/XMX support";
+
+    auto p = GetParam();
+    ASSERT_TRUE(this->pam.has_value());
+    auto& pam = *this->pam;
+
+    for (size_t sequence = 0; sequence < pam.subsequence_descs.size(); ++sequence) {
+        std::fill(pam.query_data[sequence].begin(), pam.query_data[sequence].end(), ov::float16{8.0f});
+        std::fill(pam.key_data[sequence].begin(), pam.key_data[sequence].end(), ov::float16{-1.0f});
+        std::fill(pam.value_data[sequence].begin(), pam.value_data[sequence].end(), ov::float16{0.0f});
+
+        const int past_len = pam.subsequence_descs[sequence].past_len;
+        const int num_tokens = pam.subsequence_descs[sequence].num_tokens;
+        for (int token = 0; token < num_tokens; ++token) {
+            const float key_value = -0.2f + 0.4f * static_cast<float>(token % p.block_size) /
+                                                     static_cast<float>(p.block_size - 1);
+            const ov::float16 value = token % 2 == 0 ? ov::float16{-1.0f} : ov::float16{1.0f};
+            for (int head = 0; head < p.num_kv_heads; ++head) {
+                const size_t key_offset = (static_cast<size_t>(past_len + token) * p.num_kv_heads + head) *
+                                          p.k_head_size;
+                const size_t value_offset = (static_cast<size_t>(past_len + token) * p.num_kv_heads + head) *
+                                            p.v_head_size;
+                std::fill_n(pam.key_data[sequence].begin() + key_offset, p.k_head_size, ov::float16{key_value});
+                std::fill_n(pam.value_data[sequence].begin() + value_offset, p.v_head_size, value);
+            }
+        }
+    }
+
+    auto result = run_gpu_inference(pam, p);
+    auto pa_inst = result.network->get_primitive("paged_attention");
+    ASSERT_NE(pa_inst, nullptr);
+    auto* impl = pa_inst->get_impl();
+    ASSERT_NE(impl, nullptr);
+    const auto dump_info = impl->get_kernels_dump_info(*pa_inst->get_impl_params());
+    ASSERT_NE(dump_info.get_entries().find("sdpa_micro"), std::string::npos)
+        << "Regression must exercise micro SDPA: " << dump_info.get_entries();
+
+    this->tolerance = 1e-2f;
+    const auto reference = PagedAttentionReference(pam).get_reference(result.key_cache_mem);
+    compare(result.outputs.at("output_data").get_memory(), nullptr, nullptr, reference);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    regression_paged_attention_u4_mixed_micro,
+    paged_attention_u4_mixed_micro_test,
+    ::testing::Values(
+        paged_attention_test_params{{{25, 34}}, 32, 2, 128, 128, 16, 0, ENABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_CHANNEL, DYNAMIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, false, {}, {}, ov::element::u4},
+        paged_attention_test_params{{{25, 128}}, 32, 2, 128, 128, 16, 0, ENABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_CHANNEL, DYNAMIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, false, {}, {}, ov::element::u4}));
+
+
+class paged_attention_h256_mixed_qtile64_test : public PagedAttentionTest<paged_attention_test_params> {};
+
+TEST_P(paged_attention_h256_mixed_qtile64_test, matches_cpu_reference) {
+    const auto& device_info = tests::get_test_engine().get_device_info();
+    if (!(device_info.supports_immad && (device_info.arch == cldnn::gpu_arch::xe2 || device_info.arch == cldnn::gpu_arch::xe3)))
+        GTEST_SKIP() << "xe2_h256_pa_mixed (q tile 64) applies to Xe2/Xe3 with DPAS only";
+
+    auto p = GetParam();
+    ASSERT_TRUE(this->pam.has_value());
+    auto& pam = *this->pam;
+
+    auto result = run_gpu_inference(pam, p);
+    auto pa_inst = result.network->get_primitive("paged_attention");
+    ASSERT_NE(pa_inst, nullptr);
+    auto* impl = pa_inst->get_impl();
+    ASSERT_NE(impl, nullptr);
+    const auto dump_info = impl->get_kernels_dump_info(*pa_inst->get_impl_params());
+    ASSERT_NE(dump_info.get_entries().find("sdpa_micro"), std::string::npos)
+        << "Cases must run micro SDPA to cover the h256 MIXED q tile 64 config: " << dump_info.get_entries();
+
+    // 8-bit caches keep the tolerance the fixture already uses for 8-bit compression
+    // (run_gpu_inference in paged_attention_gpu_test.h: 25e-3 for i8/u8, 75e-3 for int4);
+    // int4 keeps 5e-2 here, which is tighter than the fixture default and already met by the
+    // existing cases. This keeps the pre-existing cases at exactly 5e-2 while guarding the
+    // new 8-bit rows with the tighter, precision-appropriate bound.
+    const bool is_8bit_kv_cache =
+        p.kv_cache_compression && (p.kv_cache_precision == ov::element::i8 || p.kv_cache_precision == ov::element::u8);
+    this->tolerance = is_8bit_kv_cache ? 25e-3f : 5e-2f;
+    const auto reference = PagedAttentionReference(pam).get_reference(result.key_cache_mem);
+    compare(result.outputs.at("output_data").get_memory(), nullptr, nullptr, reference);
+}
+
+static paged_attention_test_params make_h256_mixed_qtile64_params(std::vector<SubsequenceDescriptor> subsequences,
+                                                                   ov::element::Type kv_cache_precision,
+                                                                   ov::internal::CacheQuantMode key_cache_quant_mode) {
+    paged_attention_test_params p{subsequences,
+                                  8,
+                                  2,
+                                  256,
+                                  256,
+                                  16,
+                                  0,
+                                  ENABLE_CACHE_COMPRESSION,
+                                  key_cache_quant_mode,
+                                  DYNAMIC_INPUT_PAD,
+                                  DISABLE_SCORES,
+                                  DISABLE_ROTATION,
+                                  DISABLE_FA_V2};
+    p.kv_cache_precision = kv_cache_precision;
+    return p;
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    paged_attention_h256_mixed_qtile64,
+    paged_attention_h256_mixed_qtile64_test,
+    ::testing::Values(
+        // u4 BY_CHANNEL, GQA 8/2, MIXED with q_len 100 (1 full q tile 64 + 36 leftover tokens)
+        paged_attention_test_params{{{100, 300}}, 8, 2, 256, 256, 16, 0, ENABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_CHANNEL, DYNAMIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, false, {}, {}, ov::element::u4},
+        // multi-subsequence MIXED: q_len 130 and 65 over different past_lens
+        paged_attention_test_params{{{130, 70}, {65, 400}}, 8, 2, 256, 256, 16, 0, ENABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_CHANNEL, DYNAMIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, false, {}, {}, ov::element::u4},
+        // f16 KV cache (no compression) variant of the first case
+        paged_attention_test_params{{{100, 300}}, 8, 2, 256, 256, 16, 0, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, DYNAMIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, false},
+        // i8/u8 KV cache, both quant modes, BY_CHANNEL and BY_TOKEN
+        make_h256_mixed_qtile64_params({{100, 300}}, ov::element::i8, ov::internal::CacheQuantMode::BY_CHANNEL),
+        make_h256_mixed_qtile64_params({{100, 300}}, ov::element::i8, ov::internal::CacheQuantMode::BY_TOKEN),
+        make_h256_mixed_qtile64_params({{100, 300}}, ov::element::u8, ov::internal::CacheQuantMode::BY_CHANNEL),
+        make_h256_mixed_qtile64_params({{100, 300}}, ov::element::u8, ov::internal::CacheQuantMode::BY_TOKEN),
+        make_h256_mixed_qtile64_params({{100, 8}}, ov::element::i8, ov::internal::CacheQuantMode::BY_CHANNEL),
+        make_h256_mixed_qtile64_params({{65, 1}}, ov::element::i8, ov::internal::CacheQuantMode::BY_TOKEN),
+        make_h256_mixed_qtile64_params({{128, 300}}, ov::element::u4, ov::internal::CacheQuantMode::BY_CHANNEL),
+        make_h256_mixed_qtile64_params({{63, 200}}, ov::element::i8, ov::internal::CacheQuantMode::BY_CHANNEL),
+        make_h256_mixed_qtile64_params({{65, 200}}, ov::element::u4, ov::internal::CacheQuantMode::BY_CHANNEL)));
+#endif
+
+class paged_attention_u4_swa_tail_test : public PagedAttentionTest<paged_attention_test_params> {};
+
+TEST_P(paged_attention_u4_swa_tail_test, ignores_invalid_value_cache_rows) {
+    auto p = GetParam();
+    ASSERT_TRUE(this->pam.has_value());
+    auto& pam = *this->pam;
+
+    auto result = run_gpu_inference(pam, p);
+
+    const size_t valid_tokens_in_last_block = (p.subsequences[0].past_len + 1) % p.block_size;
+    const size_t packed_head_size = p.v_head_size / 2;
+    const size_t adjusted_head_size = packed_head_size + 2 * sizeof(ov::float16);
+    const size_t physical_block = pam.block_indices.back();
+    const ov::float16 nan = std::numeric_limits<ov::float16>::quiet_NaN();
+    {
+        cldnn::mem_lock<uint8_t, cldnn::mem_lock_type::write> cache(result.value_cache_mem, tests::get_test_stream());
+        for (int head = 0; head < p.num_kv_heads; ++head) {
+            const size_t block_head_offset = (physical_block * p.num_kv_heads + head) * p.block_size * adjusted_head_size;
+            for (size_t token = valid_tokens_in_last_block; token < static_cast<size_t>(p.block_size); ++token) {
+                const size_t scale_offset = block_head_offset + token * adjusted_head_size + packed_head_size;
+                std::memcpy(cache.data() + scale_offset, &nan, sizeof(nan));
+            }
+        }
+    }
+
+    result.outputs = result.network->execute();
+    this->tolerance = 0.1f;
+    const auto reference = PagedAttentionReference(pam).get_reference(result.key_cache_mem);
+    compare(result.outputs.at("output_data").get_memory(), nullptr, nullptr, reference);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    regression_paged_attention_u4_swa_tail,
+    paged_attention_u4_swa_tail_test,
+    ::testing::Values(paged_attention_test_params{{{1, 35}}, 8, 2, 128, 128, 16, 16, ENABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_CHANNEL, DYNAMIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, false, {}, {}, ov::element::u4}));
+
+class paged_attention_swa_partition_finalization_test : public PagedAttentionTest<paged_attention_test_params> {};
+
+TEST_P(paged_attention_swa_partition_finalization_test, ignores_inactive_partition) {
+    auto p = GetParam();
+    execute(p, true);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    regression_paged_attention_swa_partition_finalization,
+    paged_attention_swa_partition_finalization_test,
+    ::testing::Values(paged_attention_test_params{{{1, 511}, {1, 512}}, 8, 2, 128, 128, 16, 256, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, DYNAMIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, false}));
+
+// The FlashAttention-2 prefill (sdpa_opt) normalizes each key partition with the running maximum of the partitions so
+// far, while the scores output keeps every partition relative to its own maximum. Here the keys of the second partition
+// score more than 100 above all others, so all weights of the last partition relative to the running maximum underflow
+// to 0. The scores exported from them were 0 / 0 = NaN, and the scores calculation spread the NaN over all keys.
+// The keys of the second partition have the elements high_key, the others low_key, and element 0 adds up to 32, so the
+// scores of a partition differ by up to 4: 16 and 2 give scores around 128 and 16, 8192 and 8160 scores beyond the f16
+// range, around 65536 and 65280.
+struct paged_attention_fa2_partition_scores_params : paged_attention_test_params {
+    float high_key = 0.0f;
+    float low_key = 0.0f;
+};
+
+class paged_attention_fa2_partition_scores_test : public PagedAttentionTest<paged_attention_fa2_partition_scores_params> {};
+
+TEST_P(paged_attention_fa2_partition_scores_test, matches_reference) {
+    auto p = GetParam();
+    ASSERT_TRUE(this->pam.has_value());
+    auto& pam = *this->pam;
+    ASSERT_EQ(p.subsequences.size(), 1u);
+    ASSERT_EQ(p.subsequences[0].past_len, 0);
+    ASSERT_EQ(p.num_heads, p.num_kv_heads);
+    ASSERT_EQ(p.k_head_size, 64);
+    ASSERT_EQ(p.v_head_size, p.k_head_size);
+
+    const int num_tokens = p.subsequences[0].num_tokens;
+    const int num_heads = p.num_heads;
+    const int head_size = p.k_head_size;
+    // Prefill key partitions of sdpa_opt are 2 * head_size keys wide (see get_partitioning_size)
+    const int partition_size = 2 * head_size;
+    ASSERT_GT(num_tokens, 2 * partition_size);
+
+    // Q = 1 and scale 1/8: the score of a key is 8 * key element + (its offset on element 0) / 8
+    std::fill(pam.query_data[0].begin(), pam.query_data[0].end(), ov::float16(1.0f));
+    for (int token = 0; token < num_tokens; ++token) {
+        const bool high = token >= partition_size && token < 2 * partition_size;
+        for (int head = 0; head < num_heads; ++head) {
+            const size_t offset = (static_cast<size_t>(token) * num_heads + head) * head_size;
+            std::fill_n(pam.key_data[0].begin() + offset, head_size, ov::float16(high ? p.high_key : p.low_key));
+            pam.key_data[0][offset] = ov::float16((high ? p.high_key : p.low_key) + 8.0f * static_cast<float>((token + head) % 5));
+            for (int e = 0; e < head_size; ++e) {
+                pam.value_data[0][offset + e] = ov::float16(static_cast<float>((token + 2 * e + head) % 9 - 4) / 8.0f);
+            }
+        }
+    }
+
+    auto result = run_gpu_inference(pam, p);
+    auto pa_inst = result.network->get_primitive("paged_attention");
+    const auto kernels = pa_inst->get_impl()->get_kernels_dump_info(*pa_inst->get_impl_params()).get_entries();
+    ASSERT_NE(kernels.find("sdpa_opt"), std::string::npos) << "Executed kernels: " << kernels;
+
+    // Double reference on the f16 inputs
+    const double scale = pam.get_default_scale();
+    const int window_size = p.scores_mode == ScoresMode::SNAPKV ? pam.score_aggregation[0] : 1;
+    std::vector<double> expected_output(static_cast<size_t>(num_tokens) * num_heads * head_size, 0.0);
+    std::vector<double> expected_scores(num_tokens, 0.0);
+    std::vector<double> weights(num_tokens);
+    for (int head = 0; head < num_heads; ++head) {
+        for (int row = 0; row < num_tokens; ++row) {
+            double max_logit = -std::numeric_limits<double>::infinity();
+            for (int key = 0; key <= row; ++key) {
+                double dot = 0.0;
+                for (int e = 0; e < head_size; ++e) {
+                    dot += static_cast<double>(pam.query_data[0][(static_cast<size_t>(row) * num_heads + head) * head_size + e]) *
+                           static_cast<double>(pam.key_data[0][(static_cast<size_t>(key) * num_heads + head) * head_size + e]);
+                }
+                weights[key] = dot * scale;
+                max_logit = std::max(max_logit, weights[key]);
+            }
+            double sum = 0.0;
+            for (int key = 0; key <= row; ++key) {
+                weights[key] = std::exp(weights[key] - max_logit);
+                sum += weights[key];
+            }
+            auto* out = &expected_output[(static_cast<size_t>(row) * num_heads + head) * head_size];
+            for (int key = 0; key <= row; ++key) {
+                const double probability = weights[key] / sum;
+                for (int e = 0; e < head_size; ++e) {
+                    out[e] += probability * static_cast<double>(pam.value_data[0][(static_cast<size_t>(key) * num_heads + head) * head_size + e]);
+                }
+                if (row >= num_tokens - window_size) {
+                    expected_scores[key] += probability;
+                }
+            }
+        }
+    }
+
+    auto check = [](const cldnn::memory::ptr& mem, const std::vector<double>& expected, const std::string& name) {
+        ASSERT_EQ(mem->count(), expected.size()) << name;
+        cldnn::mem_lock<ov::float16, cldnn::mem_lock_type::read> data(mem, tests::get_test_stream());
+        double max_diff = 0.0;
+        for (size_t i = 0; i < expected.size(); ++i) {
+            const double value = static_cast<float>(data[i]);
+            ASSERT_TRUE(std::isfinite(value)) << name << " index " << i;
+            ASSERT_NEAR(value, expected[i], 2e-3) << name << " index " << i;
+            max_diff = std::max(max_diff, std::abs(value - expected[i]));
+        }
+        ::testing::Test::RecordProperty(name + "_max_abs_diff", std::to_string(max_diff));
+    };
+    check(result.outputs.at("output_data").get_memory(), expected_output, "output");
+    check(result.outputs.at("output_scores").get_memory(), expected_scores, "scores");
+}
+
+static paged_attention_fa2_partition_scores_params make_fa2_partition_scores_params(ScoresMode scores_mode, float high_key, float low_key) {
+    // 300 tokens: three key partitions, the last one partial
+    return {paged_attention_test_params{{{300, 0}},
+                                        2,
+                                        2,
+                                        64,
+                                        64,
+                                        16,
+                                        0,
+                                        DISABLE_CACHE_COMPRESSION,
+                                        ov::internal::CacheQuantMode::BY_TOKEN,
+                                        STATIC_INPUT_PAD,
+                                        scores_mode,
+                                        DISABLE_ROTATION,
+                                        ENABLE_FA_V2},
+            high_key,
+            low_key};
+}
+
+INSTANTIATE_TEST_SUITE_P(regression_paged_attention_fa2_partition_scores,
+                         paged_attention_fa2_partition_scores_test,
+                         ::testing::Values(make_fa2_partition_scores_params(ENABLE_SCORES, 16.0f, 2.0f),
+                                           make_fa2_partition_scores_params(ENABLE_SCORES, 8192.0f, 8160.0f),
+                                           make_fa2_partition_scores_params(ENABLE_SCORES_SNAPKV, 16.0f, 2.0f),
+                                           make_fa2_partition_scores_params(ENABLE_SCORES_SNAPKV, 8192.0f, 8160.0f)));
+
 class xattention_test : public PagedAttentionTest<paged_attention_test_params> {};
 TEST_P(xattention_test, basic) {
     auto p = GetParam();
     if (!check_cm_available())
         GTEST_SKIP() << "CM JIT support is required for XAttention tests, and the device must be Xe1 or later";
+
+    execute(p, p.run_reference);
+}
+
+// Subsequences with q_len in (1, SMALL_Q_THRESHOLD] and past_len > 0 are routed to the CM
+// pa_small_q kernel in split-mixed mode (the default GPU_PA_MIXED_ROUTE_MODE). Reaching CM at all
+// requires has_xattention, since ocl::PagedAttentionOpt is registered first and only bails out on
+// that flag.
+class cm_small_q_test : public PagedAttentionTest<paged_attention_test_params> {};
+TEST_P(cm_small_q_test, basic) {
+    auto p = GetParam();
+    if (!check_cm_available())
+        GTEST_SKIP() << "CM JIT support is required for CM paged attention tests, and the device must be Xe1 or later";
+
+    execute(p, p.run_reference);
+}
+
+// qq_bias on the CM kernels. smoke_qq_bias covers the same masks on the OCL path; these cases add
+// has_xattention so the CM kernels carry the mask instead - pa_small_q.cm for the small-q
+// subsequences and cm_pa_xe*.hpp for the rest.
+class cm_qq_bias_test : public PagedAttentionTest<paged_attention_test_params> {};
+TEST_P(cm_qq_bias_test, basic) {
+    auto p = GetParam();
+    if (!check_cm_available())
+        GTEST_SKIP() << "CM JIT support is required for CM paged attention tests, and the device must be Xe1 or later";
 
     execute(p, p.run_reference);
 }
@@ -67,6 +397,37 @@ TEST_P(qq_bias_test, basic) {
 static paged_attention_test_params disable_reference_compare(paged_attention_test_params p) {
     p.run_reference = false;
     return p;
+}
+
+// n x n speculative-decoding tree mask: query i may attend key j when j is i itself or one of its
+// ancestors in a binary tree (parent of j is (j - 1) / 2), which is the shape EAGLE-style drafts
+// produce. The diagonal is always set, so no query row ends up fully masked.
+static std::vector<uint8_t> make_tree_mask(int n) {
+    std::vector<uint8_t> mask(static_cast<size_t>(n) * static_cast<size_t>(n), 0);
+    for (int i = 0; i < n; i++) {
+        for (int j = i;; j = (j - 1) / 2) {
+            mask[static_cast<size_t>(i) * static_cast<size_t>(n) + static_cast<size_t>(j)] = 1;
+            if (j == 0)
+                break;
+        }
+    }
+    return mask;
+}
+
+// One entry per subsequence, in order; 0 means "this subsequence carries no mask" (which is what
+// the harness expects for past_len == 0). qq_bias_begins holds cumulative element offsets.
+static QueryToQueryAttentionDescriptor make_tree_qq_bias(const std::vector<int>& masked_q_lens) {
+    QueryToQueryAttentionDescriptor desc;
+    int offset = 0;
+    desc.qq_bias_begins.push_back(0);
+    for (int q_len : masked_q_lens) {
+        if (q_len > 0) {
+            desc.qq_bias.push_back(make_tree_mask(q_len));
+            offset += q_len * q_len;
+        }
+        desc.qq_bias_begins.push_back(offset);
+    }
+    return desc;
 }
 
 static std::vector<int32_t> gen_tokens_ids_test_data(size_t seq_len, int num_images, size_t avg_img_len) {
@@ -138,6 +499,62 @@ INSTANTIATE_TEST_SUITE_P(smoke_paged_attention_sink_v2_effect, paged_attention_s
     // GQA prompt
     paged_attention_test_params{ {{64, 0}}, 8, 2, 64, 64, 16, 0, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, ENABLE_FA_V2, false, 0, {}, false },
 }));
+
+static paged_attention_test_params make_zero_key_regression_params(const ov::element::Type& kv_cache_precision) {
+    paged_attention_test_params p{{{32, 0}},
+                                  32,
+                                  8,
+                                  128,
+                                  128,
+                                  16,
+                                  0,
+                                  ENABLE_CACHE_COMPRESSION,
+                                  ov::internal::CacheQuantMode::BY_CHANNEL,
+                                  DYNAMIC_INPUT_PAD,
+                                  DISABLE_SCORES,
+                                  DISABLE_ROTATION,
+                                  DISABLE_FA_V2};
+    p.kv_cache_precision = kv_cache_precision;
+    p.zero_key_data = true;
+    p.run_reference = false;
+    return p;
+}
+
+INSTANTIATE_TEST_SUITE_P(regression_paged_attention,
+                         paged_attention_test,
+                         ::testing::Values(make_zero_key_regression_params(ov::element::u8),
+                                           make_zero_key_regression_params(ov::element::u4)));
+
+// Uncompressed KV cache whose precision differs from the inference precision (f32 inference + f16 cache,
+// f16 inference + f32 cache). Scores disabled and static query padding, so no extra stage or padded-query writer.
+static paged_attention_test_params make_mixed_precision_params(const std::vector<SubsequenceDescriptor>& subsequences,
+                                                               bool disable_flashattn_v2,
+                                                               const ov::element::Type& qkv_precision,
+                                                               const ov::element::Type& kv_cache_precision) {
+    paged_attention_test_params p{subsequences,
+                                  2,
+                                  2,
+                                  64,
+                                  64,
+                                  16,
+                                  0,
+                                  DISABLE_CACHE_COMPRESSION,
+                                  ov::internal::CacheQuantMode::BY_TOKEN,
+                                  STATIC_INPUT_PAD,
+                                  DISABLE_SCORES,
+                                  DISABLE_ROTATION,
+                                  disable_flashattn_v2};
+    p.qkv_precision = qkv_precision;
+    p.kv_cache_precision = kv_cache_precision;
+    return p;
+}
+
+INSTANTIATE_TEST_SUITE_P(regression_paged_attention_mixed_precision,
+                         paged_attention_test,
+                         ::testing::Values(make_mixed_precision_params({{40, 0}}, ENABLE_FA_V2, ov::element::f32, ov::element::f16),     // 1st token
+                                           make_mixed_precision_params({{40, 0}}, ENABLE_FA_V2, ov::element::f16, ov::element::f32),     // 1st token
+                                           make_mixed_precision_params({{1, 40}}, DISABLE_FA_V2, ov::element::f32, ov::element::f16),    // 2nd token
+                                           make_mixed_precision_params({{1, 40}}, DISABLE_FA_V2, ov::element::f16, ov::element::f32)));  // 2nd token
 
 INSTANTIATE_TEST_SUITE_P(smoke_paged_attention, paged_attention_test, ::testing::ValuesIn(std::vector<paged_attention_test_params>{
     /* with scores output, use SnapKV */
@@ -305,6 +722,19 @@ INSTANTIATE_TEST_SUITE_P(smoke_paged_attention, paged_attention_test, ::testing:
     paged_attention_test_params{ {{1, 4200}}, 8, 2, 64, 64, 16, 8, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, ENABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, false }, // GQA 8/2 + scores + sw=8, kv_group_size=4 -> QUERIES_PER_WI=4
     paged_attention_test_params{ {{1, 4200}}, 4, 2, 64, 64, 16, 8, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, ENABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, false }, // GQA 4/2 + scores + sw=8, kv_group_size=2 -> QUERIES_PER_WI=2
     paged_attention_test_params{ {{1, 5000}}, 16, 4, 128, 128, 16, 16, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, ENABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, false }, // GQA 16/4 + scores + sw=16, k_head_size=128, kv_group_size=4
+
+    /* SWA block skip: decode with past_len >> sliding_window */
+    paged_attention_test_params{ {{1, 1024}}, 2, 2, 64, 64, 16, 32, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, false }, // decode, past_len=1024 >> sw=32
+    paged_attention_test_params{ {{1, 2048}}, 8, 2, 128, 128, 16, 512, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, false }, // GQA decode, Gemma4-like config (sw=512)
+    paged_attention_test_params{ {{1, 4096}}, 8, 2, 128, 128, 16, 512, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, false }, // GQA decode, triggers GQA kernel path (context>=4096)
+    paged_attention_test_params{ {{1, 2048}}, 8, 2, 128, 128, 16, 512, ENABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, false }, // GQA decode + KV compression + SWA
+    paged_attention_test_params{ {{1, 1024}, {1, 2048}}, 8, 2, 128, 128, 16, 512, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, false }, // multi-seq GQA decode with SWA
+    // The window covers one more block when a length is not block-aligned, so the longest sequence is
+    // not always the one that needs the most partitions. Here the longest one is aligned (2047 + 1 = 2048)
+    // while the shorter one ends 15 tokens into a block (1038 + 1 = 1039) and needs one partition more.
+    // Sizing the dispatch from the longest sequence drops those 15 tokens, the newest ones it must attend.
+    paged_attention_test_params{ {{1, 2047}, {1, 1038}}, 8, 2, 128, 128, 16, 512, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, false }, // multi-seq SWA decode, mixed block alignment
+    paged_attention_test_params{ {{1, 1023}, {1, 526}}, 2, 2, 64, 64, 16, 256, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, false }, // same, non-GQA
 }));
 
 INSTANTIATE_TEST_SUITE_P(smoke_cm_xattention, xattention_test, ::testing::ValuesIn(std::vector<paged_attention_test_params>{
@@ -630,17 +1060,400 @@ INSTANTIATE_TEST_SUITE_P(smoke_adaptive_rkv, adaptive_rkv_diversity_test, ::test
 
 INSTANTIATE_TEST_SUITE_P(smoke_qq_bias, qq_bias_test, ::testing::ValuesIn(std::vector<paged_attention_test_params>{
     // basic tests with 1 sequence
-    paged_attention_test_params{ {{4, 32}}, 2, 2, 64, 64, 16, 0, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, ENABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, DISABLE_DIVERSITY, 0, {}, false, std::nullopt, std::nullopt, ov::element::dynamic ,true, ENABLE_QQ_BIAS },
-    paged_attention_test_params{ {{4, 32}}, 2, 2, 64, 64, 16, 0, ENABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, ENABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, DISABLE_DIVERSITY, 0, {}, false, std::nullopt, std::nullopt, ov::element::dynamic, true, ENABLE_QQ_BIAS },
-    paged_attention_test_params{ {{4, 32}}, 2, 2, 64, 64, 16, 0, ENABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_CHANNEL, STATIC_INPUT_PAD, ENABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, DISABLE_DIVERSITY, 0, {}, false, std::nullopt, std::nullopt, ov::element::dynamic, true, ENABLE_QQ_BIAS },
+    paged_attention_test_params{ {{4, 32}}, 2, 2, 64, 64, 16, 0, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, ENABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, DISABLE_DIVERSITY, 0, {}, false, std::nullopt, std::nullopt, ov::element::dynamic , ov::element::dynamic,true, ENABLE_QQ_BIAS },
+    paged_attention_test_params{ {{4, 32}}, 2, 2, 64, 64, 16, 0, ENABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, ENABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, DISABLE_DIVERSITY, 0, {}, false, std::nullopt, std::nullopt, ov::element::dynamic, ov::element::dynamic, true, ENABLE_QQ_BIAS },
+    paged_attention_test_params{ {{4, 32}}, 2, 2, 64, 64, 16, 0, ENABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_CHANNEL, STATIC_INPUT_PAD, ENABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, DISABLE_DIVERSITY, 0, {}, false, std::nullopt, std::nullopt, ov::element::dynamic, ov::element::dynamic, true, ENABLE_QQ_BIAS },
 
     // multi sequences tests
-    paged_attention_test_params{ {{4, 32}, {128, 0}}, 2, 2, 64, 64, 16, 0, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, ENABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, DISABLE_DIVERSITY, 0, {}, false, std::nullopt, std::nullopt, ov::element::dynamic, true, QueryToQueryAttentionDescriptor{{{{1, 0, 0, 0, 1, 1, 0, 0, 1, 0, 1, 0, 1, 0, 1, 1}}}, {0, 16, 16}} },
-    paged_attention_test_params{ {{128, 0}, {4, 32}}, 2, 2, 64, 64, 16, 0, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, ENABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, DISABLE_DIVERSITY, 0, {}, false, std::nullopt, std::nullopt, ov::element::dynamic, true, QueryToQueryAttentionDescriptor{{{{1, 0, 0, 0, 1, 1, 0, 0, 1, 0, 1, 0, 1, 0, 1, 1}}}, {0, 0, 16}} },
-    paged_attention_test_params{ {{4, 20}, {4, 32}}, 2, 2, 64, 64, 16, 0, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, ENABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, DISABLE_DIVERSITY, 0, {}, false, std::nullopt, std::nullopt, ov::element::dynamic, true, QueryToQueryAttentionDescriptor{{{{1, 0, 0, 0, 1, 1, 0, 0, 1, 0, 1, 0, 1, 0, 1, 1}, {1, 0, 0, 0, 1, 1, 0, 0, 1, 0, 1, 0, 1, 0, 1, 1}}}, {0, 16, 32}} },
+    paged_attention_test_params{ {{4, 32}, {128, 0}}, 2, 2, 64, 64, 16, 0, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, ENABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, DISABLE_DIVERSITY, 0, {}, false, std::nullopt, std::nullopt, ov::element::dynamic, ov::element::dynamic, true, QueryToQueryAttentionDescriptor{{{{1, 0, 0, 0, 1, 1, 0, 0, 1, 0, 1, 0, 1, 0, 1, 1}}}, {0, 16, 16}} },
+    paged_attention_test_params{ {{128, 0}, {4, 32}}, 2, 2, 64, 64, 16, 0, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, ENABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, DISABLE_DIVERSITY, 0, {}, false, std::nullopt, std::nullopt, ov::element::dynamic, ov::element::dynamic, true, QueryToQueryAttentionDescriptor{{{{1, 0, 0, 0, 1, 1, 0, 0, 1, 0, 1, 0, 1, 0, 1, 1}}}, {0, 0, 16}} },
+    paged_attention_test_params{ {{4, 20}, {4, 32}}, 2, 2, 64, 64, 16, 0, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, ENABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, DISABLE_DIVERSITY, 0, {}, false, std::nullopt, std::nullopt, ov::element::dynamic, ov::element::dynamic, true, QueryToQueryAttentionDescriptor{{{{1, 0, 0, 0, 1, 1, 0, 0, 1, 0, 1, 0, 1, 0, 1, 1}, {1, 0, 0, 0, 1, 1, 0, 0, 1, 0, 1, 0, 1, 0, 1, 1}}}, {0, 16, 32}} },
 
     // multi sequence with different qq bias patterns
-    paged_attention_test_params{ {{4, 20}, {2, 32}, {4, 25}}, 2, 2, 64, 64, 16, 0, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, ENABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, DISABLE_DIVERSITY, 0, {}, false, std::nullopt, std::nullopt, ov::element::dynamic, true, QueryToQueryAttentionDescriptor{{{{1, 0, 0, 0, 1, 1, 0, 0, 1, 0, 1, 0, 1, 0, 1, 1}, {1, 0, 1, 1}, {1, 0, 0, 0, 1, 1, 0, 0, 1, 0, 1, 0, 1, 0, 1, 1}}}, {0, 16, 20, 36}} },
+    paged_attention_test_params{ {{4, 20}, {2, 32}, {4, 25}}, 2, 2, 64, 64, 16, 0, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, ENABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, DISABLE_DIVERSITY, 0, {}, false, std::nullopt, std::nullopt, ov::element::dynamic, ov::element::dynamic, true, QueryToQueryAttentionDescriptor{{{{1, 0, 0, 0, 1, 1, 0, 0, 1, 0, 1, 0, 1, 0, 1, 1}, {1, 0, 1, 1}, {1, 0, 0, 0, 1, 1, 0, 0, 1, 0, 1, 0, 1, 0, 1, 1}}}, {0, 16, 20, 36}} },
+}));
+
+// Test memory is typically zero-filled, so a kernel that reads rows past the context or skips a write can still match
+// the reference. The second run fills such locations with NaN to make those bugs visible.
+class paged_attention_gqa_multi_tokens_test_base : public PagedAttentionTest<paged_attention_test_params> {
+protected:
+    void check_accuracy_with_poisoned_memory(gpu_outputs& result, const paged_attention_test_params& p) {
+        auto pa_inst = result.network->get_primitive("paged_attention");
+        ASSERT_NE(pa_inst, nullptr);
+        SCOPED_TRACE(pa_inst->get_impl()->get_kernels_dump_info(*pa_inst->get_impl_params()).get_entries());
+
+        const auto reference = PagedAttentionReference(*pam).get_reference(result.key_cache_mem);
+        ASSERT_NO_FATAL_FAILURE(compare(result.outputs.at("output_data").get_memory(), nullptr, nullptr, reference));
+
+        poison_kv_cache_tail_rows(result.key_cache_mem, result.value_cache_mem, p);
+        poison_kernel_written_buffers(*pa_inst, result.outputs.at("output_data").get_memory());
+        result.outputs = result.network->execute();
+        {
+            SCOPED_TRACE("rerun with NaN in unused KV cache rows and kernel-written buffers");
+            compare(result.outputs.at("output_data").get_memory(), nullptr, nullptr, reference);
+        }
+    }
+
+private:
+    // Rows past the context in each subsequence's last block. By-channel key scales are shared with valid rows, so only
+    // uncompressed and by-token keys are poisoned there; every value cache format is.
+    void poison_kv_cache_tail_rows(const cldnn::memory::ptr& key_cache, const cldnn::memory::ptr& value_cache, const paged_attention_test_params& p) {
+        const ov::float16 nan = std::numeric_limits<ov::float16>::quiet_NaN();
+        constexpr size_t f16 = sizeof(ov::float16);
+        cldnn::mem_lock<uint8_t, cldnn::mem_lock_type::write> k(key_cache, tests::get_test_stream());
+        cldnn::mem_lock<uint8_t, cldnn::mem_lock_type::write> v(value_cache, tests::get_test_stream());
+        auto put_nan = [&](uint8_t* base, size_t byte_offset) {
+            std::memcpy(base + byte_offset, &nan, f16);
+        };
+
+        const bool int4 = pam->is_int4_kv_cache();
+        const bool key_by_token = p.key_cache_quant_mode == ov::internal::CacheQuantMode::BY_TOKEN;
+        const size_t bs = p.block_size, kv_heads = p.num_kv_heads, kh = p.k_head_size, vh = p.v_head_size;
+        for (size_t i = 0; i < p.subsequences.size(); ++i) {
+            const size_t valid_rows = static_cast<size_t>(p.subsequences[i].past_len + p.subsequences[i].num_tokens) % bs;
+            if (valid_rows == 0)
+                continue;
+            const size_t block = pam->block_indices[pam->block_indices_begins[i + 1] - 1];
+            for (size_t h = 0; h < kv_heads; ++h) {
+                const size_t block_head = block * kv_heads + h;
+                for (size_t t = valid_rows; t < bs; ++t) {
+                    // key: [blocks, kv_heads, head_size (+ per-token scale/zp), block_size]
+                    if (!p.kv_cache_compression) {
+                        for (size_t d = 0; d < kh; ++d)
+                            put_nan(k.data(), ((block_head * kh + d) * bs + t) * f16);
+                    } else if (key_by_token) {
+                        const size_t data_rows = int4 ? kh / 2 : kh;
+                        put_nan(k.data(), block_head * (data_rows + 2 * f16) * bs + data_rows * bs + t * f16);
+                    }
+                    // value: [blocks, kv_heads, block_size, head_size (+ scale/zp)]
+                    if (!p.kv_cache_compression) {
+                        for (size_t d = 0; d < vh; ++d)
+                            put_nan(v.data(), ((block_head * bs + t) * vh + d) * f16);
+                    } else if (int4) {
+                        put_nan(v.data(), (block_head * bs + t) * (vh / 2 + 2 * f16) + vh / 2);
+                    } else {
+                        put_nan(v.data(), block_head * bs * (vh + 2 * f16) + bs * vh + t * f16);
+                    }
+                }
+            }
+        }
+    }
+
+    static void poison_kernel_written_buffers(cldnn::primitive_inst& pa_inst, const cldnn::memory::ptr& output) {
+        std::vector<cldnn::memory::ptr> buffers{output};
+        const auto& intermediates = pa_inst.get_intermediates_memories();
+        // MIXED without scores: kv update indexes [0..2], exp_sums [3], max_logits [4], tmp_out [5], subsequence mapping [6]
+        if (intermediates.size() == 7)
+            buffers.insert(buffers.end(), {intermediates[3], intermediates[4], intermediates[5]});
+        for (const auto& buffer : buffers) {
+            cldnn::mem_lock<uint8_t, cldnn::mem_lock_type::write> bytes(buffer, tests::get_test_stream());
+            std::fill(bytes.begin(), bytes.end(), uint8_t{0xFF});  // NaN for both f16 and f32
+        }
+    }
+};
+
+// Speculative decoding MIXED step with GQA: subsequences of at most 16 query tokens go to pa_small_q_opt.cl on DPAS
+// platforms when the KV group size divides 8 and query tokens x context is large enough, otherwise to the GQA
+// multi-token path of paged_attention_opt.cl.
+class paged_attention_gqa_multi_tokens_test : public paged_attention_gqa_multi_tokens_test_base {};
+TEST_P(paged_attention_gqa_multi_tokens_test, basic) {
+    auto p = GetParam();
+    ASSERT_TRUE(this->pam.has_value());
+    auto& pam = *this->pam;
+
+    auto result = run_gpu_inference(pam, p);
+
+    // Mirrors supports_gqa_multi_tokens_dpas_kernel() and prefer_gqa_multi_tokens_fallback_kernel()
+    const auto& info = tests::get_test_engine().get_device_info();
+    const int kv_group_size = p.num_heads / p.num_kv_heads;
+    const bool expect_dpas = info.supports_immad && info.arch >= cldnn::gpu_arch::xe_hpc && 8 % kv_group_size == 0 &&
+                             p.k_head_size == p.v_head_size && p.k_head_size % 32 == 0 && p.k_head_size <= 256;
+    size_t max_tokens = 0;
+    size_t max_context_len = 0;
+    for (const auto& s : p.subsequences) {
+        max_tokens = std::max(max_tokens, static_cast<size_t>(s.num_tokens));
+        max_context_len = std::max(max_context_len, static_cast<size_t>(s.past_len + s.num_tokens));
+    }
+    const bool prefer_fallback = max_tokens * max_tokens * max_context_len <= 64 * 1024;
+    const std::string expected_kernel = expect_dpas && !prefer_fallback ? "pa_small_q_opt" : "_gqa_multi_tokens_fallback";
+    auto pa_inst = result.network->get_primitive("paged_attention");
+    ASSERT_NE(pa_inst, nullptr);
+    const auto entries = pa_inst->get_impl()->get_kernels_dump_info(*pa_inst->get_impl_params()).get_entries();
+    ASSERT_NE(entries.find(expected_kernel), std::string::npos) << "Expected " << expected_kernel << ", executed: " << entries;
+
+    check_accuracy_with_poisoned_memory(result, p);
+}
+
+// f16 means an uncompressed KV cache; i8 and u4 enable compression with the given key quantization mode
+static paged_attention_test_params make_gqa_multi_tokens_params(std::vector<SubsequenceDescriptor> subsequences,
+                                                                int num_heads,
+                                                                int num_kv_heads,
+                                                                int head_size,
+                                                                ov::element::Type kv_cache_precision = ov::element::f16,
+                                                                ov::internal::CacheQuantMode key_cache_quant_mode = ov::internal::CacheQuantMode::BY_TOKEN) {
+    const bool compressed = kv_cache_precision != ov::element::f16;
+    paged_attention_test_params p{std::move(subsequences), num_heads, num_kv_heads, head_size, head_size, 16, 0, compressed, key_cache_quant_mode,
+                                  STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2};
+    p.kv_cache_precision = kv_cache_precision == ov::element::u4 ? ov::element::u4 : ov::element::dynamic;
+    return p;
+}
+
+static paged_attention_test_params with_sliding_window(paged_attention_test_params p, int sliding_window_size) {
+    p.sliding_window_size = sliding_window_size;
+    return p;
+}
+
+static paged_attention_test_params with_dynamic_paddings(paged_attention_test_params p) {
+    p.dynamic_paddings = DYNAMIC_INPUT_PAD;
+    return p;
+}
+
+static paged_attention_test_params with_qq_bias(paged_attention_test_params p, QueryToQueryAttentionDescriptor qq_bias_config) {
+    p.has_qq_bias = true;
+    p.qq_bias_config = std::move(qq_bias_config);
+    return p;
+}
+
+static paged_attention_test_params with_token_type_ids(paged_attention_test_params p, std::vector<int> token_type_ids) {
+    p.token_type_ids = std::move(token_type_ids);
+    return p;
+}
+
+// Token types of DFlash draft rows: per subsequence, context rows (type 0) followed by a bidirectional block (type 1)
+static std::vector<int> dflash_token_types(std::initializer_list<std::pair<int, int>> context_and_block_rows) {
+    std::vector<int> token_type_ids;
+    for (const auto& [context_rows, block_rows] : context_and_block_rows) {
+        token_type_ids.insert(token_type_ids.end(), context_rows, 0);
+        token_type_ids.insert(token_type_ids.end(), block_rows, 1);
+    }
+    return token_type_ids;
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke_paged_attention_gqa_multi_tokens, paged_attention_gqa_multi_tokens_test, ::testing::ValuesIn(std::vector<paged_attention_test_params>{
+    // token_type_ids: DFlash draft rows (context rows, then a bidirectional block)
+    with_token_type_ids(make_gqa_multi_tokens_params({{13, 600}}, 32, 8, 128), dflash_token_types({{5, 8}})),
+    with_token_type_ids(make_gqa_multi_tokens_params({{16, 250}}, 32, 8, 128), dflash_token_types({{8, 8}})),  // crosses a partition
+    with_token_type_ids(make_gqa_multi_tokens_params({{9, 40}, {16, 520}}, 32, 8, 128), dflash_token_types({{1, 8}, {8, 8}})),
+    // type-1 rows whose causal length fits in the first partition, while their block crosses it
+    with_token_type_ids(make_gqa_multi_tokens_params({{16, 245}}, 32, 8, 128), dflash_token_types({{2, 14}})),
+    with_sliding_window(with_token_type_ids(make_gqa_multi_tokens_params({{16, 245}}, 32, 8, 128), dflash_token_types({{2, 14}})), 8),
+    with_sliding_window(with_token_type_ids(make_gqa_multi_tokens_params({{16, 600}}, 32, 8, 128, ov::element::u4, ov::internal::CacheQuantMode::BY_CHANNEL),
+                                            dflash_token_types({{8, 8}})), 256),
+    with_token_type_ids(make_gqa_multi_tokens_params({{12, 500}}, 16, 4, 128, ov::element::i8, ov::internal::CacheQuantMode::BY_TOKEN),
+                        dflash_token_types({{4, 8}})),
+    // window shorter than the block: type-1 rows keep their whole block
+    with_sliding_window(with_token_type_ids(make_gqa_multi_tokens_params({{10, 600}}, 8, 2, 128), dflash_token_types({{2, 8}})), 5),
+    // block in the middle, block at the start, and short contexts that keep the fallback
+    with_token_type_ids(make_gqa_multi_tokens_params({{8, 2000}}, 16, 4, 256), {0, 0, 1, 1, 1, 0, 0, 0}),
+    with_token_type_ids(make_gqa_multi_tokens_params({{8, 1200}}, 8, 2, 64), {1, 1, 1, 1, 1, 1, 1, 1}),
+    with_token_type_ids(make_gqa_multi_tokens_params({{8, 300}}, 8, 2, 64), {1, 1, 1, 1, 1, 1, 1, 1}),
+    with_token_type_ids(make_gqa_multi_tokens_params({{9, 20}}, 32, 8, 128), dflash_token_types({{1, 8}})),
+
+    // GQA ratios 2/4/8, single and double-buffered K/V SLM (cut-off at 4 subgroups)
+    make_gqa_multi_tokens_params({{4, 32}}, 8, 2, 64),
+    make_gqa_multi_tokens_params({{16, 40}}, 4, 2, 64),
+    make_gqa_multi_tokens_params({{16, 300}}, 8, 2, 128),
+    make_gqa_multi_tokens_params({{6, 600}}, 4, 2, 128),
+    make_gqa_multi_tokens_params({{8, 1000}}, 16, 2, 64),
+    make_gqa_multi_tokens_params({{5, 250}}, 8, 2, 256),
+    // query tokens straddle the 256-token partition boundary: some write output directly, others go through finalization
+    make_gqa_multi_tokens_params({{8, 252}}, 8, 2, 128),
+    // few query tokens with a context long enough for pa_small_q_opt.cl: subgroup rows beyond the query are masked
+    make_gqa_multi_tokens_params({{4, 4200}}, 8, 2, 128),
+    make_gqa_multi_tokens_params({{5, 2700}}, 8, 4, 64, ov::element::u4, ov::internal::CacheQuantMode::BY_CHANNEL),
+    make_gqa_multi_tokens_params({{8, 1600}}, 8, 2, 128, ov::element::i8, ov::internal::CacheQuantMode::BY_TOKEN),
+
+    // multiple subsequences with different lengths, including a single-token one
+    make_gqa_multi_tokens_params({{8, 34}, {3, 600}, {1, 100}}, 8, 2, 128),
+    make_gqa_multi_tokens_params({{2, 10}, {16, 520}}, 8, 4, 64),
+
+    // compressed KV cache
+    make_gqa_multi_tokens_params({{8, 300}}, 8, 2, 128, ov::element::i8, ov::internal::CacheQuantMode::BY_TOKEN),
+    make_gqa_multi_tokens_params({{8, 300}}, 8, 2, 128, ov::element::i8, ov::internal::CacheQuantMode::BY_CHANNEL),
+    make_gqa_multi_tokens_params({{8, 300}}, 8, 2, 128, ov::element::u4, ov::internal::CacheQuantMode::BY_CHANNEL),
+    make_gqa_multi_tokens_params({{16, 520}}, 16, 4, 256, ov::element::u4, ov::internal::CacheQuantMode::BY_CHANNEL),
+
+    // sliding window, padded query, speculative tree mask
+    with_sliding_window(make_gqa_multi_tokens_params({{8, 300}}, 8, 2, 128), 64),
+    // The window starts inside a KV block and wholly after the first context partition.
+    with_sliding_window(make_gqa_multi_tokens_params({{8, 300}}, 8, 2, 128), 17),
+    with_dynamic_paddings(make_gqa_multi_tokens_params({{8, 34}}, 8, 2, 128)),
+    with_qq_bias(make_gqa_multi_tokens_params({{8, 34}}, 8, 2, 64), make_tree_qq_bias({8})),
+    with_qq_bias(make_gqa_multi_tokens_params({{16, 40}, {1, 100}, {8, 300}}, 8, 2, 64), make_tree_qq_bias({16, 1, 8})),
+
+    // KV group size 3 does not fit the DPAS tile and always takes the fallback kernel
+    make_gqa_multi_tokens_params({{8, 300}}, 6, 2, 64),
+    make_gqa_multi_tokens_params({{8, 300}}, 12, 4, 128, ov::element::i8, ov::internal::CacheQuantMode::BY_CHANNEL),
+    // Multiple subsequences with different query lengths; GQA ratio 3 forces fallback even on DPAS devices.
+    make_gqa_multi_tokens_params({{4, 32}, {3, 256}, {2, 600}}, 6, 2, 64),
+
+    // Last KV block partially filled (context % 16 != 0) in single and multiple partitions, per cache format
+    make_gqa_multi_tokens_params({{8, 35}}, 8, 2, 128),
+    make_gqa_multi_tokens_params({{8, 35}}, 8, 2, 128, ov::element::i8, ov::internal::CacheQuantMode::BY_TOKEN),
+    make_gqa_multi_tokens_params({{8, 35}}, 8, 2, 128, ov::element::u4, ov::internal::CacheQuantMode::BY_CHANNEL),
+    make_gqa_multi_tokens_params({{8, 291}}, 8, 2, 128, ov::element::u4, ov::internal::CacheQuantMode::BY_CHANNEL),
+    make_gqa_multi_tokens_params({{8, 300}}, 8, 2, 128, ov::element::u4, ov::internal::CacheQuantMode::BY_TOKEN),
+    make_gqa_multi_tokens_params({{5, 27}, {8, 300}, {3, 513}}, 8, 2, 128, ov::element::i8, ov::internal::CacheQuantMode::BY_TOKEN),
+
+    // Fallback with fewer subgroups (v_head_size / 16 * sg_scale) than heads per work-item: every head must still
+    // write its partition statistics
+    make_gqa_multi_tokens_params({{8, 300}}, 4, 2, 16),
+    make_gqa_multi_tokens_params({{8, 300}}, 6, 2, 16),
+    make_gqa_multi_tokens_params({{8, 300}}, 8, 2, 16),
+    make_gqa_multi_tokens_params({{8, 300}}, 6, 2, 32),
+    make_gqa_multi_tokens_params({{8, 300}}, 8, 2, 48),
+    make_gqa_multi_tokens_params({{8, 300}}, 6, 2, 32, ov::element::u4, ov::internal::CacheQuantMode::BY_CHANNEL),
+    make_gqa_multi_tokens_params({{8, 300}}, 6, 2, 16, ov::element::i8, ov::internal::CacheQuantMode::BY_TOKEN),
+    make_gqa_multi_tokens_params({{8, 1000}}, 6, 2, 16),
+    make_gqa_multi_tokens_params({{3, 600}, {8, 20}, {5, 290}}, 6, 2, 32),
+    // KV group sizes 5 and 7 span several work-items, the last one holding leftover heads
+    make_gqa_multi_tokens_params({{8, 300}}, 10, 2, 32),
+    make_gqa_multi_tokens_params({{8, 300}}, 14, 2, 64),
+    // Controls: a single partition, and enough subgroups for every head
+    make_gqa_multi_tokens_params({{8, 35}}, 6, 2, 32),
+    make_gqa_multi_tokens_params({{8, 300}}, 6, 2, 64),
+}));
+
+// Accuracy-only coverage for the default-mode GQA multi-token decode path. Unlike
+// paged_attention_gqa_multi_tokens_test it does not assert the executed kernel name, so it stays valid
+// whichever kernel the current device selects (pa_small_q_opt DPAS variant or the OCL fallback).
+class paged_attention_gqa_multi_tokens_accuracy_test : public paged_attention_gqa_multi_tokens_test_base {};
+TEST_P(paged_attention_gqa_multi_tokens_accuracy_test, matches_reference) {
+    auto p = GetParam();
+    ASSERT_TRUE(this->pam.has_value());
+    auto& pam = *this->pam;
+
+    auto result = run_gpu_inference(pam, p);
+    check_accuracy_with_poisoned_memory(result, p);
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke_paged_attention_gqa_multi_tokens_accuracy, paged_attention_gqa_multi_tokens_accuracy_test, ::testing::ValuesIn(std::vector<paged_attention_test_params>{
+    // Speculative width sweep across the (1, SMALL_Q_THRESHOLD] window at GQA 8/2
+    make_gqa_multi_tokens_params({{2, 48}}, 8, 2, 128),
+    make_gqa_multi_tokens_params({{3, 48}}, 8, 2, 128),
+    make_gqa_multi_tokens_params({{7, 48}}, 8, 2, 128),
+    make_gqa_multi_tokens_params({{9, 48}}, 8, 2, 128),
+    make_gqa_multi_tokens_params({{11, 48}}, 8, 2, 128),
+    make_gqa_multi_tokens_params({{13, 48}}, 8, 2, 128),
+    make_gqa_multi_tokens_params({{16, 48}}, 8, 2, 128),
+
+    // past_len boundaries: unaligned start, block (16) aligned, partition (256) boundary
+    make_gqa_multi_tokens_params({{8, 1}}, 8, 2, 128),
+    make_gqa_multi_tokens_params({{8, 15}}, 8, 2, 128),
+    make_gqa_multi_tokens_params({{8, 16}}, 8, 2, 128),
+    make_gqa_multi_tokens_params({{8, 255}}, 8, 2, 128),
+    make_gqa_multi_tokens_params({{8, 256}}, 8, 2, 128),
+    make_gqa_multi_tokens_params({{8, 257}}, 8, 2, 128),
+
+    // GQA ratios: group 2/4/8 (DPAS tile) and group 3 (fallback)
+    make_gqa_multi_tokens_params({{8, 300}}, 16, 8, 128),
+    make_gqa_multi_tokens_params({{8, 300}}, 16, 4, 128),
+    make_gqa_multi_tokens_params({{8, 300}}, 32, 8, 64),
+    make_gqa_multi_tokens_params({{8, 300}}, 8, 1, 64),
+    make_gqa_multi_tokens_params({{8, 300}}, 24, 8, 128, ov::element::i8, ov::internal::CacheQuantMode::BY_CHANNEL),
+
+    // head size variety
+    make_gqa_multi_tokens_params({{8, 300}}, 8, 2, 96),
+    make_gqa_multi_tokens_params({{8, 300}}, 8, 2, 192),
+
+    // multi-subsequence speculative batches with mixed widths and past lengths
+    make_gqa_multi_tokens_params({{4, 16}, {8, 256}, {16, 600}}, 8, 2, 128),
+    make_gqa_multi_tokens_params({{1, 50}, {5, 50}, {12, 50}}, 8, 4, 64),
+
+    // compressed KV cache combined with sliding window / dynamic paddings / speculative tree mask
+    make_gqa_multi_tokens_params({{12, 300}}, 8, 2, 128, ov::element::i8, ov::internal::CacheQuantMode::BY_TOKEN),
+    make_gqa_multi_tokens_params({{12, 300}}, 16, 4, 256, ov::element::u4, ov::internal::CacheQuantMode::BY_CHANNEL),
+    with_sliding_window(make_gqa_multi_tokens_params({{8, 300}}, 8, 2, 128, ov::element::i8, ov::internal::CacheQuantMode::BY_CHANNEL), 128),
+    with_dynamic_paddings(make_gqa_multi_tokens_params({{8, 300}}, 8, 2, 128, ov::element::u4, ov::internal::CacheQuantMode::BY_CHANNEL)),
+    with_qq_bias(make_gqa_multi_tokens_params({{12, 40}}, 8, 2, 64, ov::element::i8, ov::internal::CacheQuantMode::BY_TOKEN), make_tree_qq_bias({12})),
+
+    // context aligned to a KV block, and one row into a new block
+    make_gqa_multi_tokens_params({{8, 24}}, 8, 2, 128),
+    make_gqa_multi_tokens_params({{8, 25}}, 8, 2, 128),
+    make_gqa_multi_tokens_params({{8, 25}}, 6, 2, 64),
+
+    // small head sizes combined with the widest speculation, group size 8, sliding window and tree mask
+    make_gqa_multi_tokens_params({{16, 300}}, 6, 2, 32),
+    make_gqa_multi_tokens_params({{8, 300}}, 16, 2, 16),
+    with_sliding_window(make_gqa_multi_tokens_params({{8, 300}}, 6, 2, 32), 17),
+    with_qq_bias(make_gqa_multi_tokens_params({{8, 300}}, 6, 2, 32), make_tree_qq_bias({8})),
+    make_gqa_multi_tokens_params({{2, 700}, {16, 40}, {7, 256}}, 12, 4, 64, ov::element::i8, ov::internal::CacheQuantMode::BY_CHANNEL),
+}));
+
+INSTANTIATE_TEST_SUITE_P(smoke_cm_small_q, cm_small_q_test, ::testing::ValuesIn(std::vector<paged_attention_test_params>{
+    // q_len sweep across the (1, SMALL_Q_THRESHOLD] window
+    paged_attention_test_params{ {{2, 34}},  2, 2, 64, 64, 256, 0, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, true, std::vector<float>{100.0f}, std::vector<int>{128} },
+    paged_attention_test_params{ {{3, 34}},  2, 2, 64, 64, 256, 0, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, true, std::vector<float>{100.0f}, std::vector<int>{128} },
+    paged_attention_test_params{ {{5, 34}},  2, 2, 64, 64, 256, 0, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, true, std::vector<float>{100.0f}, std::vector<int>{128} },
+    paged_attention_test_params{ {{8, 34}},  2, 2, 64, 64, 256, 0, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, true, std::vector<float>{100.0f}, std::vector<int>{128} },
+    paged_attention_test_params{ {{15, 34}}, 2, 2, 64, 64, 256, 0, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, true, std::vector<float>{100.0f}, std::vector<int>{128} },
+    paged_attention_test_params{ {{16, 34}}, 2, 2, 64, 64, 256, 0, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, true, std::vector<float>{100.0f}, std::vector<int>{128} },  // inclusive upper bound
+    paged_attention_test_params{ {{17, 34}}, 2, 2, 64, 64, 256, 0, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, true, std::vector<float>{100.0f}, std::vector<int>{128} },  // control: just above the bound, must take the multi-token path
+
+    // past_len variations at a fixed q_len, including the KV block/partition boundaries
+    paged_attention_test_params{ {{8, 1}},    2, 2, 64, 64, 256, 0, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, true, std::vector<float>{100.0f}, std::vector<int>{128} },
+    paged_attention_test_params{ {{8, 15}},   2, 2, 64, 64, 256, 0, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, true, std::vector<float>{100.0f}, std::vector<int>{128} },
+    paged_attention_test_params{ {{8, 255}},  2, 2, 64, 64, 256, 0, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, true, std::vector<float>{100.0f}, std::vector<int>{128} },
+    paged_attention_test_params{ {{8, 256}},  2, 2, 64, 64, 256, 0, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, true, std::vector<float>{100.0f}, std::vector<int>{128} },
+    paged_attention_test_params{ {{8, 300}},  2, 2, 64, 64, 256, 0, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, true, std::vector<float>{100.0f}, std::vector<int>{128} },
+    paged_attention_test_params{ {{8, 1023}}, 2, 2, 64, 64, 256, 0, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, true, std::vector<float>{100.0f}, std::vector<int>{128} },
+
+    // GQA ratios and head sizes
+    paged_attention_test_params{ {{8, 34}}, 4, 2, 64, 64, 256, 0, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, true, std::vector<float>{100.0f}, std::vector<int>{128} },
+    paged_attention_test_params{ {{8, 34}}, 8, 2, 64, 64, 256, 0, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, true, std::vector<float>{100.0f}, std::vector<int>{128} },
+    paged_attention_test_params{ {{8, 34}}, 4, 2, 128, 128, 256, 0, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, true, std::vector<float>{100.0f}, std::vector<int>{128} },
+    paged_attention_test_params{ {{5, 34}}, 28, 28, 128, 128, 256, 0, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, true, std::vector<float>{100.0f}, std::vector<int>{128} },
+
+    // compressed KV cache, both quantization modes
+    paged_attention_test_params{ {{8, 34}},  2, 2, 64, 64, 256, 0, ENABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, true, std::vector<float>{100.0f}, std::vector<int>{128} },
+    paged_attention_test_params{ {{8, 34}},  2, 2, 64, 64, 256, 0, ENABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_CHANNEL, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, true, std::vector<float>{100.0f}, std::vector<int>{128} },
+    paged_attention_test_params{ {{16, 34}}, 4, 2, 64, 64, 256, 0, ENABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_CHANNEL, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, true, std::vector<float>{100.0f}, std::vector<int>{128} },
+    paged_attention_test_params{ {{8, 300}}, 2, 2, 64, 64, 256, 0, ENABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_CHANNEL, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, true, std::vector<float>{100.0f}, std::vector<int>{128} },
+
+    // small-q alongside the other routes the split-mixed path dispatches
+    paged_attention_test_params{ {{8, 34}, {1, 100}},  2, 2, 64, 64, 256, 0, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, true, std::vector<float>{100.0f, 100.0f}, std::vector<int>{128, 128} },                       // small-q + single-token
+    paged_attention_test_params{ {{8, 34}, {32, 0}},   2, 2, 64, 64, 256, 0, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, true, std::vector<float>{100.0f, 100.0f}, std::vector<int>{128, 128} },                       // small-q + prefill
+    paged_attention_test_params{ {{4, 20}, {8, 34}, {16, 50}}, 2, 2, 64, 64, 256, 0, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, true, std::vector<float>{100.0f, 100.0f, 100.0f}, std::vector<int>{128, 128, 128} },   // three small-q of different lengths
+    paged_attention_test_params{ {{2, 34}, {1, 515}, {40, 0}, {16, 7}}, 4, 2, 64, 64, 256, 0, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, true, std::vector<float>{100.0f, 100.0f, 100.0f, 100.0f}, std::vector<int>{128, 128, 128, 128} },  // all four routes at once
+    paged_attention_test_params{ {{8, 34}, {1, 100}},  2, 2, 64, 64, 256, 0, ENABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_CHANNEL, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, true, std::vector<float>{100.0f, 100.0f}, std::vector<int>{128, 128} },
+
+    // dynamic input padding on the small-q route
+    paged_attention_test_params{ {{8, 34}},  2, 2, 64, 64, 256, 0, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, DYNAMIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, true, std::vector<float>{100.0f}, std::vector<int>{128} },
+}));
+
+INSTANTIATE_TEST_SUITE_P(smoke_cm_qq_bias, cm_qq_bias_test, ::testing::ValuesIn(std::vector<paged_attention_test_params>{
+    // single sequence, q_len sweep - all of these are small-q subsequences
+    paged_attention_test_params{ {{2, 32}},  2, 2, 64, 64, 256, 0, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, DISABLE_DIVERSITY, 0, {}, true, std::vector<float>{100.0f}, std::vector<int>{128}, ov::element::dynamic, ov::element::dynamic, true, make_tree_qq_bias({2}) },
+    paged_attention_test_params{ {{4, 32}},  2, 2, 64, 64, 256, 0, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, DISABLE_DIVERSITY, 0, {}, true, std::vector<float>{100.0f}, std::vector<int>{128}, ov::element::dynamic, ov::element::dynamic, true, make_tree_qq_bias({4}) },
+    paged_attention_test_params{ {{8, 34}},  2, 2, 64, 64, 256, 0, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, DISABLE_DIVERSITY, 0, {}, true, std::vector<float>{100.0f}, std::vector<int>{128}, ov::element::dynamic, ov::element::dynamic, true, make_tree_qq_bias({8}) },
+    paged_attention_test_params{ {{16, 40}}, 2, 2, 64, 64, 256, 0, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, DISABLE_DIVERSITY, 0, {}, true, std::vector<float>{100.0f}, std::vector<int>{128}, ov::element::dynamic, ov::element::dynamic, true, make_tree_qq_bias({16}) },  // spec_num 16, the typical EAGLE draft width
+
+    // above the small-q bound: the mask is applied by the multi-token kernel instead
+    paged_attention_test_params{ {{17, 40}}, 2, 2, 64, 64, 256, 0, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, DISABLE_DIVERSITY, 0, {}, true, std::vector<float>{100.0f}, std::vector<int>{128}, ov::element::dynamic, ov::element::dynamic, true, make_tree_qq_bias({17}) },
+    paged_attention_test_params{ {{32, 40}}, 2, 2, 64, 64, 256, 0, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, DISABLE_DIVERSITY, 0, {}, true, std::vector<float>{100.0f}, std::vector<int>{128}, ov::element::dynamic, ov::element::dynamic, true, make_tree_qq_bias({32}) },
+
+    // past_len crossing the KV block and partition boundaries with the mask on
+    paged_attention_test_params{ {{8, 255}},  2, 2, 64, 64, 256, 0, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, DISABLE_DIVERSITY, 0, {}, true, std::vector<float>{100.0f}, std::vector<int>{128}, ov::element::dynamic, ov::element::dynamic, true, make_tree_qq_bias({8}) },
+    paged_attention_test_params{ {{8, 256}},  2, 2, 64, 64, 256, 0, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, DISABLE_DIVERSITY, 0, {}, true, std::vector<float>{100.0f}, std::vector<int>{128}, ov::element::dynamic, ov::element::dynamic, true, make_tree_qq_bias({8}) },
+    paged_attention_test_params{ {{8, 1023}}, 2, 2, 64, 64, 256, 0, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, DISABLE_DIVERSITY, 0, {}, true, std::vector<float>{100.0f}, std::vector<int>{128}, ov::element::dynamic, ov::element::dynamic, true, make_tree_qq_bias({8}) },
+
+    // GQA: the mask depends only on the query, so it must be shared correctly across the heads
+    // that replicate one KV head.
+    paged_attention_test_params{ {{8, 34}}, 4, 2, 64, 64, 256, 0, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, DISABLE_DIVERSITY, 0, {}, true, std::vector<float>{100.0f}, std::vector<int>{128}, ov::element::dynamic, ov::element::dynamic, true, make_tree_qq_bias({8}) },
+    paged_attention_test_params{ {{8, 34}}, 8, 2, 64, 64, 256, 0, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, DISABLE_DIVERSITY, 0, {}, true, std::vector<float>{100.0f}, std::vector<int>{128}, ov::element::dynamic, ov::element::dynamic, true, make_tree_qq_bias({8}) },
+    paged_attention_test_params{ {{8, 34}}, 4, 2, 128, 128, 256, 0, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, DISABLE_DIVERSITY, 0, {}, true, std::vector<float>{100.0f}, std::vector<int>{128}, ov::element::dynamic, ov::element::dynamic, true, make_tree_qq_bias({8}) },
+
+    // compressed KV cache, both quantization modes
+    paged_attention_test_params{ {{8, 34}},  2, 2, 64, 64, 256, 0, ENABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, DISABLE_DIVERSITY, 0, {}, true, std::vector<float>{100.0f}, std::vector<int>{128}, ov::element::dynamic, ov::element::dynamic, true, make_tree_qq_bias({8}) },
+    paged_attention_test_params{ {{8, 34}},  2, 2, 64, 64, 256, 0, ENABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_CHANNEL, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, DISABLE_DIVERSITY, 0, {}, true, std::vector<float>{100.0f}, std::vector<int>{128}, ov::element::dynamic, ov::element::dynamic, true, make_tree_qq_bias({8}) },
+    paged_attention_test_params{ {{16, 40}}, 4, 2, 64, 64, 256, 0, ENABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_CHANNEL, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, DISABLE_DIVERSITY, 0, {}, true, std::vector<float>{100.0f}, std::vector<int>{128}, ov::element::dynamic, ov::element::dynamic, true, make_tree_qq_bias({16}) },
+
+    // multi-sequence: only the subsequences with past_len > 0 carry a mask
+    paged_attention_test_params{ {{8, 34}, {64, 0}},  2, 2, 64, 64, 256, 0, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, DISABLE_DIVERSITY, 0, {}, true, std::vector<float>{100.0f, 100.0f}, std::vector<int>{128, 128}, ov::element::dynamic, ov::element::dynamic, true, make_tree_qq_bias({8, 0}) },
+    paged_attention_test_params{ {{64, 0}, {8, 34}},  2, 2, 64, 64, 256, 0, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, DISABLE_DIVERSITY, 0, {}, true, std::vector<float>{100.0f, 100.0f}, std::vector<int>{128, 128}, ov::element::dynamic, ov::element::dynamic, true, make_tree_qq_bias({0, 8}) },
+    paged_attention_test_params{ {{4, 20}, {8, 34}},  2, 2, 64, 64, 256, 0, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, DISABLE_DIVERSITY, 0, {}, true, std::vector<float>{100.0f, 100.0f}, std::vector<int>{128, 128}, ov::element::dynamic, ov::element::dynamic, true, make_tree_qq_bias({4, 8}) },
+    paged_attention_test_params{ {{16, 40}, {1, 100}, {8, 34}}, 4, 2, 64, 64, 256, 0, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, DISABLE_DIVERSITY, 0, {}, true, std::vector<float>{100.0f, 100.0f, 100.0f}, std::vector<int>{128, 128, 128}, ov::element::dynamic, ov::element::dynamic, true, make_tree_qq_bias({16, 1, 8}) },
+    paged_attention_test_params{ {{8, 34}, {32, 0}, {2, 16}},   2, 2, 64, 64, 256, 0, ENABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_CHANNEL, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, DISABLE_DIVERSITY, 0, {}, true, std::vector<float>{100.0f, 100.0f, 100.0f}, std::vector<int>{128, 128, 128}, ov::element::dynamic, ov::element::dynamic, true, make_tree_qq_bias({8, 0, 2}) },
 }));
 
 // Performance-focused tests with larger sequence lengths, single/multi-subsequences, and CM v.s. OCL/micro path (which is triggered with xattention ON/OFF).
@@ -685,8 +1498,8 @@ INSTANTIATE_TEST_SUITE_P(DISABLED_smoke_paged_attention_perf_cm, xattention_test
 
 static constexpr int TOKEN_IDS_SEQ_LEN = 8192;
 INSTANTIATE_TEST_SUITE_P(DISABLED_smoke_paged_attention_perf_token_ids_ocl, paged_attention_test, ::testing::ValuesIn(std::vector<paged_attention_test_params>{
-    disable_reference_compare(paged_attention_test_params{ {{TOKEN_IDS_SEQ_LEN, 0}}, 1, 1, 128, 128, 16, 0, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, ENABLE_FA_V2, false, 0, {}, false, std::nullopt, std::nullopt, ov::element::dynamic, false, {}, true, gen_tokens_ids_test_data(TOKEN_IDS_SEQ_LEN, 3, TOKEN_IDS_SEQ_LEN/4) }),
-    disable_reference_compare(paged_attention_test_params{ {{TOKEN_IDS_SEQ_LEN, 0}}, 1, 1, 128, 128, 16, 0, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, ENABLE_FA_V2, false, 0, {}, false, std::nullopt, std::nullopt, ov::element::dynamic, false, {}, true, gen_tokens_ids_test_data(TOKEN_IDS_SEQ_LEN, 1, TOKEN_IDS_SEQ_LEN) }),
+    disable_reference_compare(paged_attention_test_params{ {{TOKEN_IDS_SEQ_LEN, 0}}, 1, 1, 128, 128, 16, 0, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, ENABLE_FA_V2, false, 0, {}, false, std::nullopt, std::nullopt, ov::element::dynamic, ov::element::dynamic, false, {}, true, gen_tokens_ids_test_data(TOKEN_IDS_SEQ_LEN, 3, TOKEN_IDS_SEQ_LEN/4) }),
+    disable_reference_compare(paged_attention_test_params{ {{TOKEN_IDS_SEQ_LEN, 0}}, 1, 1, 128, 128, 16, 0, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, ENABLE_FA_V2, false, 0, {}, false, std::nullopt, std::nullopt, ov::element::dynamic, ov::element::dynamic, false, {}, true, gen_tokens_ids_test_data(TOKEN_IDS_SEQ_LEN, 1, TOKEN_IDS_SEQ_LEN) }),
 }));
 
 // Shared KV-cache test: simulates writer (write_kv_cache=true) + reader (write_kv_cache=false)

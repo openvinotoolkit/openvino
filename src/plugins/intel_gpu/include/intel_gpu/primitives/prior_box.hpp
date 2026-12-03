@@ -49,8 +49,8 @@ struct prior_box : public primitive_base<prior_box> {
               const bool flip = true,
               const bool clip = false,
               const std::vector<float>& variance = {},
-              const float step = 0.0f,
-              const float offset = 0.5f,
+              const float step = 0.0F,
+              const float offset = 0.5F,
               const bool scale_all_sizes = true,
               const std::vector<float>& fixed_ratio = {},
               const std::vector<float>& fixed_size = {},
@@ -151,44 +151,44 @@ struct prior_box : public primitive_base<prior_box> {
     }
 
     /// @brief Spatial size of generated grid with boxes.
-    tensor output_size{};
+    tensor output_size;
     /// @brief Image width and height.
-    tensor img_size{};
+    tensor img_size;
     /// @brief  Minimum box sizes in pixels.
-    std::vector<float> min_sizes{};
+    std::vector<float> min_sizes;
     /// @brief Maximum box sizes in pixels.
-    std::vector<float> max_sizes{};
+    std::vector<float> max_sizes;
     /// @brief Various of aspect ratios. Duplicate ratios will be ignored.
-    std::vector<float> aspect_ratios{};
+    std::vector<float> aspect_ratios;
     /// @brief If true, will flip each aspect ratio. For example, if there is aspect ratio "r", aspect ratio "1.0/r" we will generated as well.
     bool flip{false};
     /// @brief If true, will clip the prior so that it is within [0, 1].
     bool clip{false};
     /// @brief Variance for adjusting the prior boxes.
-    std::vector<float> variance{};
+    std::vector<float> variance;
     /// @brief Step width for clustered version.
-    float step_width{0.0f};
+    float step_width{0.0F};
     /// @brief Step height for clustered version.
-    float step_height{0.0f};
+    float step_height{0.0F};
     /// @brief Step.
-    float step{0.0f};
+    float step{0.0F};
     /// @brief Offset to the top left corner of each cell.
-    float offset{0.0f};
+    float offset{0.0F};
     /// @brief If false, only first min_size is scaled by aspect_ratios
     bool scale_all_sizes{true};
 
-    std::vector<float> fixed_ratio{};
-    std::vector<float> fixed_size{};
-    std::vector<float> density{};
+    std::vector<float> fixed_ratio;
+    std::vector<float> fixed_size;
+    std::vector<float> density;
 
     // required for v8
     bool support_opset8{false};
     bool min_max_aspect_ratios_order{true};
 
     /// @brief Required for clustered version.
-    std::vector<float> widths{};
+    std::vector<float> widths;
     /// @brief Required for clustered version.
-    std::vector<float> heights{};
+    std::vector<float> heights;
 
     bool is_clustered() const { return clustered; }
     bool is_v8_support() const { return support_opset8;}
@@ -227,8 +227,9 @@ struct prior_box : public primitive_base<prior_box> {
     }
 
     bool operator==(const primitive& rhs) const override {
-        if (!compare_common_params(rhs))
+        if (!compare_common_params(rhs)) {
             return false;
+        }
 
         auto rhs_casted = downcast<const prior_box>(rhs);
 
@@ -310,7 +311,7 @@ private:
     bool clustered = false;
 
     void init(const std::vector<float>& ratios, const std::vector<float>& variances) {
-        constexpr auto default_aspect_ratio = 1.0f;
+        constexpr auto default_aspect_ratio = 1.0F;
         aspect_ratios.push_back(default_aspect_ratio);
         constexpr auto aspect_ratio_threshold = 1e-6;
         for (auto new_aspect_ratio : ratios) {
@@ -327,14 +328,14 @@ private:
                 }
                 aspect_ratios.push_back(new_aspect_ratio);
                 if (flip) {
-                    aspect_ratios.push_back(1.0f / new_aspect_ratio);
+                    aspect_ratios.push_back(1.0F / new_aspect_ratio);
                 }
             }
         }
 
         const auto variances_size = variances.size();
         if (variances_size == 0) {
-            constexpr auto default_variance = 0.1f;
+            constexpr auto default_variance = 0.1F;
             variance.push_back(default_variance);
         } else if (variances_size == 1 || variances_size == 4) {
             variance.resize(variances_size);

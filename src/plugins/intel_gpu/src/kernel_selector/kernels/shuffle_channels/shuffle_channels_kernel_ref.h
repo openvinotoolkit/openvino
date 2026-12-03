@@ -20,12 +20,12 @@ struct shuffle_channels_params : public base_params {
 class ShuffleChannelsKernelRef : public KernelBaseOpenCL {
 public:
     ShuffleChannelsKernelRef() : KernelBaseOpenCL("shuffle_channels_ref") {}
-    ~ShuffleChannelsKernelRef() override {}
+    ~ShuffleChannelsKernelRef() override = default;
     KernelsData GetKernelsData(const Params& params) const override;
     KernelsPriority GetKernelsPriority(const Params& params) const override;
     ParamsKey GetSupportedKey() const override;
 protected:
-    bool Validate(const Params&) const override;
+    bool Validate(const Params& /*unused*/) const override;
     virtual CommonDispatchData SetDefault(const shuffle_channels_params& params) const;
     virtual JitConstants GetJitConstants(const shuffle_channels_params& params) const;
 };

@@ -41,12 +41,12 @@ struct space_to_batch_fuse_params : fuse_params {
 class SpaceToBatchKernelBase : public KernelBaseOpenCL {
 public:
     using KernelBaseOpenCL::KernelBaseOpenCL;
-    ~SpaceToBatchKernelBase() override {}
+    ~SpaceToBatchKernelBase() override = default;
 
     struct DispatchData : public CommonDispatchData {};
 
 protected:
-    bool Validate(const Params&) const override;
+    bool Validate(const Params& /*unused*/) const override;
     virtual JitConstants GetJitConstants(const space_to_batch_params& params) const;
     virtual CommonDispatchData SetDefault(const space_to_batch_params& params) const;
     KernelsData GetCommonKernelsData(const Params& params) const;

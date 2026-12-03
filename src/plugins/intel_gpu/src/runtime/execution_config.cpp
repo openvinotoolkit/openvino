@@ -2,27 +2,35 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include "intel_gpu/runtime/execution_config.hpp"
+
 #include <algorithm>
 #include <cstdlib>
 
+#include "intel_gpu/op/gated_residual.hpp"
 #include "intel_gpu/op/indirect_sdpa.hpp"
 #include "intel_gpu/op/kv_cache.hpp"
 #include "intel_gpu/op/sdpa.hpp"
 #include "intel_gpu/plugin/remote_context.hpp"
 #include "intel_gpu/primitives/paged_attention.hpp"
-#include "intel_gpu/runtime/execution_config.hpp"
 #include "intel_gpu/runtime/internal_properties.hpp"
+#include "intel_gpu/runtime/stream.hpp"
 #include "openvino/core/any.hpp"
 #include "openvino/core/except.hpp"
 #include "openvino/core/model.hpp"
+#include "openvino/op/gated_delta_net.hpp"
+#include "openvino/op/grouped_matmul.hpp"
 #include "openvino/op/gru_sequence.hpp"
 #include "openvino/op/istft.hpp"
 #include "openvino/op/loop.hpp"
 #include "openvino/op/lstm_sequence.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/paged_attention.hpp"
+#include "openvino/op/paged_selective_ssm.hpp"
+#include "openvino/op/paged_sparse_attention.hpp"
 #include "openvino/op/scaled_dot_product_attention.hpp"
 #include "openvino/op/search_sorted.hpp"
+#include "openvino/op/selective_ssm.hpp"
 #include "openvino/op/sparse_fill_empty_rows.hpp"
 #include "openvino/op/stft.hpp"
 #include "openvino/runtime/internal_properties.hpp"
@@ -31,17 +39,23 @@
 #include "openvino/runtime/weightless_properties_utils.hpp"
 #include "ov_ops/dynamic_quantize.hpp"
 #include "ov_ops/rms.hpp"
-#include "openvino/op/gated_delta_net.hpp"
 #include "transformations/utils/utils.hpp"
+
+#ifdef ENABLE_ONEDNN_FOR_GPU
+#include <oneapi/dnnl/dnnl.hpp>
+#endif
 
 namespace ov::intel_gpu {
 
 namespace {
 
+constexpr float optimum_intel_default_asf = 8.0F;
+
 ov::RTMap get_rt_info(const ov::Model& model) {
     ov::RTMap rt_info;
-    if (model.has_rt_info("runtime_options"))
+    if (model.has_rt_info("runtime_options")) {
         rt_info = model.get_rt_info<ov::AnyMap>("runtime_options");
+    }
 
     if (model.has_rt_info("__weights_path")) {
         rt_info[ov::weights_path.name()] = model.get_rt_info<ov::Any>("__weights_path");
@@ -62,19 +76,35 @@ bool requires_new_shape_infer(const std::shared_ptr<ov::Node>& op) {
     if (ov::is_type<ov::op::v15::SearchSorted>(op)||
         ov::is_type<ov::op::v15::STFT>(op) ||
         ov::is_type<ov::op::v16::ISTFT>(op) ||
-        ov::is_type<ov::op::v16::SparseFillEmptyRows>(op))
+        ov::is_type<ov::op::v16::SparseFillEmptyRows>(op)) {
         return true;
+    }
 
-    if (ov::is_type<ov::op::internal::DynamicQuantize>(op) || ov::is_type<ov::op::internal::RMS>(op))
+    if (ov::is_type<ov::op::internal::DynamicQuantize>(op) || ov::is_type<ov::op::internal::RMS>(op)) {
         return true;
+    }
 
-    if (ov::is_type<ov::op::internal::GatedDeltaNet>(op))
+    // cldnn::grouped_matmul (2D x 3D) and the batched FC (3D x 3D), incl. GroupedMatMulCompressed, need the original
+    // ranks; legacy shape infer pads them to 4D.
+    if (ov::is_type<ov::op::v17::GroupedMatMul>(op)) {
         return true;
+    }
+
+    // A READ with a write gate has two outputs, which the legacy shape inference cannot address by port.
+    if (ov::is_type<ov::intel_gpu::op::GatedResidual>(op)) {
+        return true;
+    }
+
+    if (ov::is_type<ov::op::internal::GatedDeltaNet>(op) || ov::is_type<ov::op::internal::SelectiveSSM>(op) ||
+        ov::is_type<ov::op::internal::PagedSelectiveSSM>(op)) {
+        return true;
+    }
 
     if (ov::is_type<ov::op::v5::Loop>(op)) {
         const auto body_function = std::static_pointer_cast<ov::op::v5::Loop>(op)->get_function();
-        if (body_function->is_dynamic())
+        if (body_function->is_dynamic()) {
             return true;
+        }
     }
 
     if (ov::is_type<ov::op::v5::GRUSequence>(op) || ov::is_type<ov::op::v5::LSTMSequence>(op) || ov::is_type<ov::op::v4::LSTMCell>(op)) {
@@ -109,18 +139,21 @@ bool requires_new_shape_infer(const std::shared_ptr<ov::Node>& op) {
     // because op.is_dynamic() which only checks input shapes return false.
     // So, in the case of input data, we need to check output shape.
     for (size_t i = 0; i < op->get_output_size(); i++) {
-        if (op->get_output_partial_shape(i).is_dynamic())
+        if (op->get_output_partial_shape(i).is_dynamic()) {
             return true;
+        }
     }
 
     for (size_t i = 0; i < op->get_output_size(); i++) {
-        if (op->get_output_partial_shape(i).size() > 6)
+        if (op->get_output_partial_shape(i).size() > 6) {
             return true;
+        }
     }
 
     for (size_t i = 0; i < op->get_input_size(); i++) {
-        if (op->get_input_partial_shape(i).size() > 6)
+        if (op->get_input_partial_shape(i).size() > 6) {
             return true;
+        }
     }
 
     return false;
@@ -128,7 +161,7 @@ bool requires_new_shape_infer(const std::shared_ptr<ov::Node>& op) {
 
 } // namespace
 
-ExecutionConfig::ExecutionConfig() : ov::PluginConfig() { }
+ExecutionConfig::ExecutionConfig() = default;
 
 ExecutionConfig::ExecutionConfig(const ExecutionConfig& other) : ExecutionConfig() {
     m_user_properties = other.m_user_properties;
@@ -153,9 +186,39 @@ ExecutionConfig ExecutionConfig::clone() const {
     return new_config;
 }
 
+bool ExecutionConfig::visit_attributes(ov::AttributeVisitor& visitor) {
+    // The envelope selector is not part of the existing positional graph codec.
+    auto properties = m_user_properties;
+    properties.erase(ov::intel_gpu::export_hsm_format.name());
+    visitor.on_attribute("m_user_properties", properties);
+    if (const auto it = m_user_properties.find(ov::intel_gpu::export_hsm_format.name()); it != m_user_properties.end()) {
+        properties.insert(*it);
+    }
+    m_user_properties = std::move(properties);
+    for (auto& [name, option] : m_options_map) {
+        if (name != ov::intel_gpu::export_hsm_format.name()) {
+            visitor.on_attribute(name + "__internal", option);
+        }
+    }
+    return true;
+}
+
 void ExecutionConfig::finalize(cldnn::engine& engine) {
     auto ctx = std::make_shared<RemoteContextImpl>("GPU", std::vector<cldnn::device::ptr>{engine.get_device()});
     PluginConfig::finalize(ctx.get(), nullptr);
+}
+
+void ExecutionConfig::apply_weightless_options() {
+    const auto enable_weightless = ov::util::is_weightless_enabled(get_user_properties());
+    if (get_offload_ratio() > 0) {
+        OPENVINO_ASSERT(enable_weightless.value_or(true) &&
+                            (!is_set_by_user(ov::cache_mode) || get_cache_mode() != ov::CacheMode::OPTIMIZE_SPEED),
+                        "OFFLOAD_RATIO requires weightless cache. Do not set ENABLE_WEIGHTLESS=false or "
+                        "CACHE_MODE=OPTIMIZE_SPEED when using OFFLOAD_RATIO.");
+        set_property({ov::enable_weightless(true), ov::cache_mode(ov::CacheMode::OPTIMIZE_SIZE)});
+    } else if (enable_weightless) {
+        set_property(ov::enable_weightless(*enable_weightless));
+    }
 }
 
 void ExecutionConfig::apply_rt_info(const IRemoteContext* context, const ov::RTMap& rt_info, bool is_llm, bool is_paged_attention_model, bool has_lora) {
@@ -166,19 +229,24 @@ void ExecutionConfig::apply_rt_info(const IRemoteContext* context, const ov::RTM
         apply_rt_info_property(ov::hint::kv_cache_precision, rt_info);
     }
 
-    if (!is_llm || (has_lora && !info.supports_immad)) {
+    // WA: Optimum Intel writes the default ASF to every LLM IR, so only a non-default value is applied. Remove when old IRs are gone.
+    const auto asf_it = rt_info.find(ov::hint::activations_scale_factor.name());
+    const bool has_non_default_asf = asf_it != rt_info.end() && asf_it->second.as<float>() != optimum_intel_default_asf;
+    if (!is_llm || (has_lora && !info.supports_immad) || has_non_default_asf) {
         apply_rt_info_property(ov::hint::activations_scale_factor, rt_info);
     }
 
-    apply_rt_info_property(ov::hint::dynamic_quantization_group_size, rt_info);
+    // ACCURACY mode keeps dynamic quantization off, so the model's runtime_options must not turn it back on.
+    // An explicit user value still wins (apply_rt_info_property skips properties set by the user).
+    if (get_execution_mode() != ov::hint::ExecutionMode::ACCURACY) {
+        apply_rt_info_property(ov::hint::dynamic_quantization_group_size, rt_info);
+    }
     apply_rt_info_property(ov::intel_gpu::hint::dynamic_quantization_group_size_max, rt_info);
 
     // WEIGHTS_PATH is used for the weightless cache mechanism which is used only as defined by
     // ov::util::is_weightless_enabled. Not setting WEIGHTS_PATH will result in not
-    // using that mechanism.  OTD (MoE offload) also requires the .bin path.
-    if (const auto enable_weightless = ov::util::is_weightless_enabled(get_user_properties()); enable_weightless) {
-        set_property({ov::enable_weightless(*enable_weightless)});
-    }
+    // using that mechanism. OTD (MoE offload) also requires the .bin path.
+    apply_weightless_options();
     if (get_enable_weightless() || get_offload_ratio() > 0) {
         apply_rt_info_property(ov::weights_path, rt_info);
     }
@@ -187,14 +255,12 @@ void ExecutionConfig::apply_rt_info(const IRemoteContext* context, const ov::RTM
 void ExecutionConfig::apply_model_specific_options(const IRemoteContext* context, const ov::Model& model) {
     auto is_paged_attention_model = false;
     const auto is_LLM = ov::op::util::is_large_language_model(model, [&is_paged_attention_model](std::shared_ptr<ov::Node> node) {
-        if (ov::is_type<ov::op::PagedAttentionExtension>(node)) {
+        // PagedSparseAttention layers use the paged KV cache too, so they get the same KV cache defaults and checks.
+        if (ov::is_type_any_of<ov::op::PagedAttentionExtension, ov::op::internal::PagedSparseAttention>(node)) {
             is_paged_attention_model = true;
             return true;
-        } else if (ov::is_type<ov::intel_gpu::op::KVCache>(node)) {
-            return true;
         }
-
-        return false;
+        return ov::is_type<ov::intel_gpu::op::KVCache>(node);
     });
     const auto has_lora = std::any_of(model.get_variables().begin(), model.get_variables().end(),
         [](const std::shared_ptr<ov::op::util::Variable>& var) {
@@ -250,12 +316,14 @@ void ExecutionConfig::apply_model_specific_options(const IRemoteContext* context
     // Trace MatMul weight input through the decompression subgraph
     // (Convert→Subtract→Multiply→Reshape→Convert→Constant) to check for 4-bit weights.
     auto has_4bit_matmul_weights = [](const std::shared_ptr<Node>& op) -> bool {
-        if (!ov::is_type<ov::op::v0::MatMul>(op))
+        if (!ov::is_type<ov::op::v0::MatMul>(op)) {
             return false;
+        }
         auto weight = op->get_input_node_shared_ptr(1);
         for (int depth = 0; depth < 8 && weight->get_input_size() > 0; ++depth) {
-            if (ov::is_type<ov::op::v0::Constant>(weight))
+            if (ov::is_type<ov::op::v0::Constant>(weight)) {
                 break;
+            }
             weight = weight->get_input_node_shared_ptr(0);
         }
         if (auto constant = ov::as_type_ptr<ov::op::v0::Constant>(weight)) {
@@ -328,6 +396,8 @@ void ExecutionConfig::apply_model_specific_options(const IRemoteContext* context
 }
 
 void ExecutionConfig::finalize_impl(const IRemoteContext* context) {
+    apply_weightless_options();
+
     GPU_DEBUG_IF(get_help()) {
         print_help();
         exit(-1);
@@ -338,19 +408,43 @@ void ExecutionConfig::finalize_impl(const IRemoteContext* context) {
     if (!is_set_by_user(ov::internal::enable_lp_transformations)) {
         m_enable_lp_transformations = info.supports_imad || info.supports_immad;
     }
-    if (!is_set_by_user(ov::intel_gpu::use_onednn) && info.supports_immad) {
+#ifdef ENABLE_ONEDNN_FOR_GPU
+    if (!is_set_by_user(ov::intel_gpu::use_onednn)) {
+#    if defined(OV_GPU_VENDOR_NVIDIA)
+        // oneDNN is the main backend on NVIDIA GPUs
         m_use_onednn = true;
+#    else
+        if (info.supports_immad) {
+            m_use_onednn = true;
+        }
+#    endif
     }
-    if (get_use_onednn()) {
+    if (auto* const external_queue = dynamic_cast<const RemoteContextImpl*>(context)->get_external_queue()) {
+        m_queue_type = dynamic_cast<const RemoteContextImpl*>(context)->get_engine().create_stream(*this, external_queue)->get_queue_type();
+        // oneDNN requires an in-order queue, including when the queue belongs to the user.
+        if (m_use_onednn && m_queue_type == QueueTypes::out_of_order) {
+            GPU_DEBUG_LOG << "oneDNN is disabled because the external OpenCL queue is out of order." << std::endl;
+            m_use_onednn = false;
+        }
+    }
+    if (m_use_onednn) {
         m_queue_type = QueueTypes::in_order;
     }
+    if (m_use_onednn && dnnl::verbose_profiling_enabled()) {
+        // Auto-enable profiling when OneDNN verbose profiling is enabled.
+        m_enable_profiling = true;
+    }
+#endif
 
-    // Enable dynamic quantization by default for non-systolic platforms
-    if (!is_set_by_user(ov::hint::dynamic_quantization_group_size) && get_dynamic_quantization_group_size() == 0) {
-         if (info.supports_immad)
+    // Enable dynamic quantization by default, unless accuracy is prioritized.
+    // The group size is the single switch for all DQ consumers (FC graph pass, bf_tiled FC kernel, MoE GEMMs).
+    if (!is_set_by_user(ov::hint::dynamic_quantization_group_size) && get_dynamic_quantization_group_size() == 0 &&
+        get_execution_mode() != ov::hint::ExecutionMode::ACCURACY) {
+         if (info.supports_immad) {
             m_dynamic_quantization_group_size = std::numeric_limits<uint64_t>::max();
-         else
+         } else {
             m_dynamic_quantization_group_size = 32;
+         }
     }
 
     if (!get_force_implementations().empty()) {
@@ -375,7 +469,15 @@ void ExecutionConfig::finalize_impl(const IRemoteContext* context) {
     // Without this, OCL/ZE streams are created without CL_QUEUE_PROFILING_ENABLE and
     // event::get_profiling_info() yields no data, leaving average_counters with zero times.
     // Mirrors CPU plugin's Config::applyDebugCapsProperties().
-    if (!get_dump_profiling_data_path().empty() || !get_average_counters().empty()) {
+    // PluginConfig::finalize() applies environment variables only after finalize_impl(), so check them as well.
+    // Otherwise OV_GPU_DUMP_PROFILING_DATA_PATH / OV_GPU_AVERAGE_COUNTERS leave the queue without profiling,
+    // and oneDNN primitives fail with "could not reset profiling".
+    const auto env_options = read_env();
+    const auto is_requested = [&env_options](const std::string& value, const std::string& name) {
+        return !value.empty() || env_options.count(name) != 0;
+    };
+    if (is_requested(get_dump_profiling_data_path(), ov::intel_gpu::dump_profiling_data_path.name()) ||
+        is_requested(get_average_counters(), ov::intel_gpu::average_counters.name())) {
         m_enable_profiling = true;
     }
 #endif // ENABLE_DEBUG_CAPS
@@ -394,10 +496,11 @@ void ExecutionConfig::apply_execution_hints(const cldnn::device_info& info) {
             if (mode == ov::hint::ExecutionMode::ACCURACY) {
                 m_inference_precision = ov::element::dynamic;
             } else if (mode == ov::hint::ExecutionMode::PERFORMANCE) {
-                if (info.supports_fp16)
+                if (info.supports_fp16) {
                     m_inference_precision = ov::element::f16;
-                else
+                } else {
                     m_inference_precision = ov::element::f32;
+                }
             }
         }
     }

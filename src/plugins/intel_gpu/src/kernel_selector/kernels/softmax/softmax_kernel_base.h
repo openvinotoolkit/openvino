@@ -1,4 +1,4 @@
-﻿// Copyright (C) 2018-2026 Intel Corporation
+// Copyright (C) 2018-2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
 
@@ -15,6 +15,7 @@ struct softmax_params : public base_params {
     softmax_params() : base_params(KernelType::SOFT_MAX) {}
 
     SoftmaxDim dim = SoftmaxDim::FEATURE;
+    bool log_softmax = false;
 
     ParamsKey GetParamsKey() const override {
         auto k = base_params::GetParamsKey();
@@ -29,7 +30,7 @@ struct softmax_params : public base_params {
 class SoftmaxKernelBase : public KernelBaseOpenCL {
 public:
     using KernelBaseOpenCL::KernelBaseOpenCL;
-    ~SoftmaxKernelBase() override {}
+    ~SoftmaxKernelBase() override = default;
 
     struct DispatchData : public CommonDispatchData {
         size_t itemsNum;
@@ -42,15 +43,15 @@ public:
     };
 
 protected:
-    bool Validate(const Params&) const override;
+    bool Validate(const Params& /*unused*/) const override;
     virtual JitConstants GetJitConstants(const softmax_params& params, DispatchData dispatchData) const;
     virtual DispatchData SetDefault(const softmax_params& params) const;
     KernelsData GetCommonKernelsData(const Params& params) const;
-    Datatype GetActivationType(const softmax_params& params) const {
-        if (params.inputs[0].GetDType() == Datatype::F16)
+    static Datatype GetActivationType(const softmax_params& params) {
+        if (params.inputs[0].GetDType() == Datatype::F16) {
             return Datatype::F16;
-        else
-            return Datatype::F32;
+        }
+        return Datatype::F32;
     }
 };
 
@@ -58,10 +59,10 @@ class SoftmaxKernelBaseBF : public SoftmaxKernelBase {
 public:
     using Parent = SoftmaxKernelBase;
     using Parent::Parent;
-    ~SoftmaxKernelBaseBF() override {}
+    ~SoftmaxKernelBaseBF() override = default;
 
 protected:
-    bool Validate(const Params&) const override;
+    bool Validate(const Params& /*unused*/) const override;
     DispatchData SetDefault(const softmax_params& params) const override;
 };
 }  // namespace kernel_selector

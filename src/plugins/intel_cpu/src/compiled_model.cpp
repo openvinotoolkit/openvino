@@ -5,6 +5,7 @@
 #include "compiled_model.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <cstring>
 #include <exception>
 #include <memory>
@@ -24,6 +25,7 @@
 #include "openvino/core/any.hpp"
 #include "openvino/core/except.hpp"
 #include "openvino/core/model.hpp"
+#include "openvino/runtime/hsm_deferred_writer.hpp"
 #include "openvino/runtime/iasync_infer_request.hpp"
 #include "openvino/runtime/icompiled_model.hpp"
 #include "openvino/runtime/intel_cpu/properties.hpp"
@@ -37,6 +39,7 @@
 #include "sub_memory_manager.hpp"
 #include "utils/debug_capabilities.h"
 #include "utils/general_utils.h"
+#include "utils/graph_serializer/hsm_writer_handler.hpp"
 #include "utils/graph_serializer/serializer.hpp"
 #ifdef CPU_DEBUG_CAPS
 #    include "utils/memory_stats_dump.hpp"
@@ -86,6 +89,7 @@ CompiledModel::CompiledModel(const std::shared_ptr<ov::Model>& model,
       m_loaded_from_cache(loaded_from_cache),
       m_sub_memory_manager(std::move(sub_memory_manager)) {
     m_mutex = std::make_shared<std::mutex>();
+    m_runtime_requirements = build_runtime_requirements();
     const auto& core = m_plugin->get_core();
     OPENVINO_ASSERT(core, "Unable to get API version. Core is unavailable");
 
@@ -305,11 +309,13 @@ ov::Any CompiledModel::get_property(const std::string& name) const {
             RO_property(ov::intel_cpu::enable_tensor_parallel.name()),
             RO_property(ov::intel_cpu::tbb_partitioner.name()),
             RO_property(ov::hint::dynamic_quantization_group_size.name()),
+            RO_property(ov::hint::activations_scale_factor.name()),
             RO_property(ov::hint::kv_cache_precision.name()),
             RO_property(ov::key_cache_precision.name()),
             RO_property(ov::value_cache_precision.name()),
             RO_property(ov::key_cache_group_size.name()),
-            RO_property(ov::value_cache_group_size.name())};
+            RO_property(ov::value_cache_group_size.name()),
+            RO_property(ov::runtime_requirements.name())};
 
         return ro_properties;
     }
@@ -393,6 +399,9 @@ ov::Any CompiledModel::get_property(const std::string& name) const {
         return static_cast<decltype(ov::hint::dynamic_quantization_group_size)::value_type>(
             config.fcDynamicQuantizationGroupSize);
     }
+    if (name == ov::hint::activations_scale_factor) {
+        return static_cast<decltype(ov::hint::activations_scale_factor)::value_type>(config.activationsScaleFactor);
+    }
     if (name == ov::hint::kv_cache_precision) {
         return decltype(ov::hint::kv_cache_precision)::value_type(config.kvCachePrecision);
     }
@@ -411,12 +420,35 @@ ov::Any CompiledModel::get_property(const std::string& name) const {
     if (name == ov::weights_path) {
         return static_cast<decltype(ov::weights_path)::value_type>("");
     }
+    if (name == ov::runtime_requirements) {
+        return static_cast<decltype(ov::runtime_requirements)::value_type>(m_runtime_requirements);
+    }
     OPENVINO_THROW("Unsupported property: ", name);
 }
 
+static void write_header(std::ostream& modelStream, const std::string& runtime_requirements) {
+    modelStream.write(reinterpret_cast<const char*>(&runtime_requirements_magic), sizeof(runtime_requirements_magic));
+    modelStream.write(reinterpret_cast<const char*>(&runtime_requirements_version),
+                      sizeof(runtime_requirements_version));
+    uint64_t reqs_size = runtime_requirements.size();
+    modelStream.write(reinterpret_cast<const char*>(&reqs_size), sizeof(reqs_size));
+    modelStream.write(runtime_requirements.data(), reqs_size);
+}
+
 void CompiledModel::export_model(std::ostream& modelStream) const {
-    ModelSerializer serializer(modelStream, m_cfg.cacheEncrypt, m_cfg.m_cache_mode == ov::CacheMode::OPTIMIZE_SIZE);
-    serializer << m_model;
+    const bool weightless_mode = m_cfg.m_cache_mode == ov::CacheMode::OPTIMIZE_SIZE;
+    if (m_cfg.exportHsmFormat) {
+        HsmWriterHandler handler{m_model, m_runtime_requirements, m_cfg.cacheEncrypt, weightless_mode};
+        auto writer = ov::runtime::hsm::DeferredWriter::open(modelStream);
+        OPENVINO_ASSERT(writer, "[CPU] Cannot export in HSM format: the output stream must be seekable.");
+        writer->add_sections({&handler});
+        const auto error = writer->finalize();
+        OPENVINO_ASSERT(!error, "[CPU] HSM export failed: ", error.message());
+    } else {
+        write_header(modelStream, m_runtime_requirements);
+        ModelSerializer serializer(modelStream, m_cfg.cacheEncrypt, weightless_mode);
+        serializer << m_model;
+    }
 }
 
 void CompiledModel::release_memory() {

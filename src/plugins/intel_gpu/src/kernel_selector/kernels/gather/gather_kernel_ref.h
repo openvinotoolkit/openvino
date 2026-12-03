@@ -20,7 +20,7 @@ struct gather_params : public base_params {
     bool compressed = false;
     bool has_decompression_zp = false;
     bool scalar_zp = false;
-    float zp_value = 0.0f;
+    float zp_value = 0.0F;
     DataTensor decompression_scale;
     DataTensor decompression_zero_point;
 };
@@ -28,7 +28,7 @@ struct gather_params : public base_params {
 class GatherKernelRef : public KernelBaseOpenCL {
 public:
     GatherKernelRef() : KernelBaseOpenCL("gather_ref") {}
-    ~GatherKernelRef() override {}
+    ~GatherKernelRef() override = default;
     virtual JitConstants GetJitConstants(const gather_params& params) const;
     virtual CommonDispatchData SetDefault(const gather_params& params) const;
     KernelsData GetKernelsData(const Params& params) const override;

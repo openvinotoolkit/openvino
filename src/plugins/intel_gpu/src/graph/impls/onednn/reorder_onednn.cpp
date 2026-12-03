@@ -75,9 +75,7 @@ public:
 #ifdef ONEDNN_PRIMITIVE_SERIALIZATION
         parent::save(ob);
 
-        std::vector<uint8_t> prim_cache;
-        prim_cache = _prim.get_cache_blob();
-        ob << prim_cache;
+        ob << get_cache_blob();
 #endif
     }
 
@@ -90,22 +88,18 @@ public:
         auto input_md = onednn::layout_to_memory_desc_blocked(impl_params->get_input_layout(0), dnnl::memory::format_tag::undef);
         auto output_md = onednn::layout_to_memory_desc_blocked(impl_params->get_output_layout(), dnnl::memory::format_tag::undef);
 
-        auto prim_desc = std::make_shared<dnnl::reorder::primitive_desc>(
-            ib.get_engine().get_onednn_engine(),
-            input_md,
-            ib.get_engine().get_onednn_engine(),
-            output_md,
-            *_attrs.get());
+        auto prim_desc = std::make_shared<dnnl::reorder::primitive_desc>(ib.get_engine().get_onednn_engine(),
+                                                                         input_md,
+                                                                         ib.get_engine().get_onednn_engine(),
+                                                                         output_md,
+                                                                         *_attrs);
         _pd = *prim_desc;
 
         std::vector<uint8_t> prim_cache;
         ib >> prim_cache;
 
         _scratchpad_md = _pd.scratchpad_desc();
-        if (!prim_cache.empty())
-            _prim = dnnl::reorder(_pd, prim_cache);
-        else
-            _prim = dnnl::reorder(_pd);
+        _prim = make_primitive_from_blob(prim_cache);
 #endif
     }
 
@@ -114,13 +108,12 @@ public:
                                   format::is_weights_format(impl_params.get_output_layout().format);
         if (is_reorder_weights) {
             return create_reorder_weights(impl_params);
-        } else {
-            auto& engine = impl_params.prog->get_engine();
-            auto& config = impl_params.prog->get_config();
-            auto attr = impl_params.attrs_onednn;
-            auto prim_desc = get_reorder_primitive_descriptor(impl_params, *attr);
-            return std::make_unique<reorder_onednn>(engine, config, attr, *prim_desc);
         }
+        auto& engine = impl_params.prog->get_engine();
+        const auto& config = impl_params.prog->get_config();
+        auto attr = impl_params.attrs_onednn;
+        auto prim_desc = get_reorder_primitive_descriptor(impl_params, *attr);
+        return std::make_unique<reorder_onednn>(engine, config, attr, *prim_desc);
     }
 
     static std::unique_ptr<primitive_impl> create_reorder_weights(const kernel_impl_params& impl_param) {

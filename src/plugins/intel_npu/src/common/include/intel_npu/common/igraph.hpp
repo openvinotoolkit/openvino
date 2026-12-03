@@ -5,18 +5,33 @@
 #pragma once
 
 #include <atomic>
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <vector>
 
-#include "intel_npu/common/filtered_config.hpp"
 #include "intel_npu/common/network_metadata.hpp"
+#include "intel_npu/config/config.hpp"
 #include "intel_npu/utils/zero/zero_wrappers.hpp"
-#include "openvino/runtime/itensor.hpp"
 #include "openvino/runtime/profiling_info.hpp"
-#include "openvino/runtime/so_ptr.hpp"
 
 namespace intel_npu {
+
+enum class BlobType : uint8_t { ELF, BYTECODE };
+
+enum class GraphKind : uint8_t { Weightful, Weightless, Dynamic };
+
+constexpr const char* to_string(GraphKind kind) noexcept {
+    switch (kind) {
+    case GraphKind::Weightful:
+        return "weightful";
+    case GraphKind::Weightless:
+        return "weightless";
+    case GraphKind::Dynamic:
+        return "dynamic";
+    }
+    return "unknown";
+}
 
 class IGraph : public std::enable_shared_from_this<IGraph> {
 public:
@@ -32,14 +47,28 @@ public:
      */
     virtual std::pair<uint64_t, std::optional<std::vector<uint64_t>>> export_blob(std::ostream& stream) const;
 
+    /**
+     * @brief Turns raw, driver-queried profiling bytes into per-layer records.
+     * @note Throws if this graph has no compiler-specific decoder, if the compiled blob it needs is
+     * unavailable, or if the decoder itself fails to decode. Check has_profiling_decoder() first to
+     * distinguish the expected "no decoder" case (fall back to driver layer statistics) from the other
+     * two, which indicate a real error.
+     */
     virtual std::vector<ov::ProfilingInfo> process_profiling_output(const std::vector<uint8_t>& profData) const;
+
+    /**
+     * @brief Whether this graph can decode raw profiling bytes via process_profiling_output().
+     * @note Non-throwing, so callers can pick the driver's own layer statistics up front instead of
+     * relying on a catch block to detect the "no decoder" case.
+     */
+    virtual bool has_profiling_decoder() const;
 
     virtual void set_argument_value(uint32_t id, const void* data) const;
     virtual void set_argument_value_with_strides(uint32_t id,
                                                  const void* data,
                                                  const std::vector<size_t>& strides) const;
 
-    void initialize(const FilteredConfig& config);
+    void initialize(const Config& config);
 
     virtual ~IGraph() = default;
 
@@ -50,8 +79,10 @@ public:
     // Callers must static_cast the result to the type matching the concrete graph implementation.
     virtual void* get_handle() const;
 
-    // Returns true if the graph is executed through the VM runtime (dynamic graph), false otherwise.
-    virtual bool is_dynamic() const;
+    // Returns the concrete kind of this graph. Derived classes override to identify themselves.
+    virtual GraphKind get_kind() const;
+
+    virtual BlobType get_blob_type() const;
 
     virtual void update_network_name(std::string_view name);
 
@@ -96,7 +127,7 @@ public:
     virtual std::optional<std::string_view> get_compatibility_descriptor() const;
 
 protected:
-    virtual void initialize_impl(const FilteredConfig& config);
+    virtual void initialize_impl(const Config& config);
 
     // Used to protect graph initialization (including zero pipeline creation) in the graph. Initialization should
     // happen only once per graph, typically when the graph is first used (e.g. when the first inference starts)

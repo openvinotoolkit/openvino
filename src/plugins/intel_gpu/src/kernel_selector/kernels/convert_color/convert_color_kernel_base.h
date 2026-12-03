@@ -29,12 +29,12 @@ struct convert_color_fuse_params : fuse_params {
 class ConvertColorKernelBase : public KernelBaseOpenCL {
 public:
     using KernelBaseOpenCL::KernelBaseOpenCL;
-    ~ConvertColorKernelBase() override {}
+    ~ConvertColorKernelBase() override = default;
 
     struct DispatchData : public CommonDispatchData {};
 
 protected:
-    bool Validate(const Params&) const override;
+    bool Validate(const Params& /*unused*/) const override;
     virtual JitConstants GetJitConstants(const convert_color_params& params) const;
     virtual CommonDispatchData SetDefault(const convert_color_params& params) const;
     KernelsData GetCommonKernelsData(const Params& params) const;

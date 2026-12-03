@@ -28,7 +28,7 @@ struct reorg_yolo_params : public base_params {
 class ReorgYoloKernelRef : public KernelBaseOpenCL {
 public:
     ReorgYoloKernelRef() : KernelBaseOpenCL("reorg_yolo_gpu_ref") {}
-    ~ReorgYoloKernelRef() override {}
+    ~ReorgYoloKernelRef() override = default;
 
     using DispatchData = CommonDispatchData;
     KernelsData GetKernelsData(const Params& params) const override;
@@ -37,6 +37,6 @@ public:
     bool Validate(const Params& params) const override;
 
 protected:
-    virtual JitConstants GetJitConstants(const reorg_yolo_params& params) const;
+    virtual JitConstants GetJitConstants(const reorg_yolo_params& ry) const;
 };
 }  // namespace kernel_selector

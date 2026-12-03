@@ -2,18 +2,20 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include <cinttypes>
-
 #include "jitter.h"
-#include "kernel_selector_utils.h"
-#include "tensor_type.h"
-#include <string>
+
+#include <activation/activation_kernel_base.h>
+#include <eltwise/eltwise_kernel_base.h>
+#include <quantize/quantize_kernel_params.h>
+
+#include <cinttypes>
 #include <memory>
+#include <string>
 #include <utility>
 
-#include <quantize/quantize_kernel_params.h>
-#include <eltwise/eltwise_kernel_base.h>
-#include <activation/activation_kernel_base.h>
+#include "intel_gpu/op/swoosh.hpp"
+#include "kernel_selector_utils.h"
+#include "tensor_type.h"
 
 namespace {
 class JitTerm {
@@ -40,6 +42,11 @@ public:
 
     JitTerm eq(const JitTerm& rhs) const {
         JitTerm jit_term {"(" + text + "==" + rhs.str() + ")"};
+        return jit_term;
+    }
+
+    JitTerm ne(const JitTerm& rhs) const {
+        JitTerm jit_term {"(" + text + "!=" + rhs.str() + ")"};
         return jit_term;
     }
 
@@ -88,6 +95,11 @@ JitTerm isinf(const JitTerm& arg) {
     return jit_term;
 }
 
+JitTerm isnan(const JitTerm& arg) {
+    JitTerm jit_term{"(isnan(" + arg.str() + "))"};
+    return jit_term;
+}
+
 JitTerm exp(const JitTerm& arg) {
     JitTerm jit_term{"(exp(" + arg.str() + "))"};
     return jit_term;
@@ -118,7 +130,7 @@ JitTerm fabs(const JitTerm& arg) {
     return jit_term;
 }
 
-JitTerm operator"" _jit(const char* str, size_t) {
+JitTerm operator""_jit(const char* str, size_t /*unused*/) {
     JitTerm jit_term{str};
     return jit_term;
 }
@@ -131,11 +143,17 @@ std::string toCLType(WeightsType wType) {
         case WeightsType::INT4:
         case WeightsType::INT8:
             return GetTypeName<int8_t>();
+        case WeightsType::UINT2:
         case WeightsType::UINT4:
         case WeightsType::UINT8:
+        case WeightsType::F8E4M3:
+        case WeightsType::F8E5M2:
+        case WeightsType::F8E8M0:
             return GetTypeName<uint8_t>();
         case WeightsType::F16:
             return "half";
+        case WeightsType::BF16:
+            return GetTypeName<uint16_t>();
         case WeightsType::F32:
             return GetTypeName<float>();
         case WeightsType::INT32:
@@ -150,12 +168,17 @@ std::string toCLType(Datatype dType) {
         case Datatype::INT4:
         case Datatype::INT8:
             return GetTypeName<int8_t>();
+        case Datatype::UINT2:
         case Datatype::UINT4:
         case Datatype::UINT8:
+        case Datatype::F8E4M3:
+        case Datatype::F8E5M2:
+        case Datatype::F8E8M0:
             return GetTypeName<uint8_t>();
         case Datatype::INT16:
             return GetTypeName<int16_t>();
         case Datatype::UINT16:
+        case Datatype::BF16:
             return GetTypeName<uint16_t>();
         case Datatype::INT32:
             return GetTypeName<int32_t>();
@@ -227,16 +250,18 @@ std::string toCodeString(const Tensor::Dim& dim, size_t offset, bool padded, boo
 }
 
 std::string toCodeString(float val) {
-    if (std::isinf(val))
+    if (std::isinf(val)) {
         return std::signbit(val) ? "-INFINITY" : "INFINITY";
+    }
     // Workaround GCC compiler/STL bug
     snprintf(buf, sizeof(buf), "as_float(0x%" PRIx32 ")/*%.6e*/", *reinterpret_cast<uint32_t*>(&val), val);
     return buf;
 }
 
 std::string toCodeString(double val) {
-    if (std::isinf(val))
+    if (std::isinf(val)) {
         return std::signbit(val) ? "-INFINITY" : "INFINITY";
+    }
     // Workaround GCC compiler/STL bug
     snprintf(buf, sizeof(buf), "as_double(0x%" PRIx64 ")/*%.6e*/", *reinterpret_cast<uint64_t*>(&val), val);
     return buf;
@@ -253,7 +278,7 @@ JitDefinitions JitConstants::GetDefinitions() const {
     JitDefinitions definitons;
     definitons.reserve(_constants.size() * 6);  // assuming max 6 pairs per jit_constant
 
-    for (auto& constant : _constants) {
+    for (const auto& constant : _constants) {
         auto def = constant->GetDefinitions();
         definitons.insert(definitons.end(), def.begin(), def.end());
     }
@@ -303,8 +328,9 @@ public:
             std::string offset_str = "(";
             for (size_t i = 0; i < padded_pitches.size(); ++i) {
                 offset_str += padded_pitches[i];
-                if (i < padded_pitches.size() - 1)
+                if (i < padded_pitches.size() - 1) {
                     offset_str += " + ";
+                }
             }
             offset_str += ")";
             definitions.push_back({_name + "_OFFSET", offset_str});
@@ -407,6 +433,35 @@ JitDefinitions DataTensorJitConstant::GetDefinitions() const {
                                                       dims_padded.u(),
                                                       dims_padded.v(),
                                                       dims_padded.f()})});
+        } else if (_tensor.GetLayout() == DataLayout::byxf) {
+            definitions.push_back({_name + "_FEATURE_PITCH", "1"});
+            definitions.push_back({_name + "_X_PITCH", dims_padded.f()});
+            definitions.push_back({_name + "_Y_PITCH", toVectorMulString({dims_padded.f(), dims_padded.x()})});
+            definitions.push_back(
+                {_name + "_Z_PITCH", toVectorMulString({dims_padded.f(), dims_padded.x(), dims_padded.y()})});
+            definitions.push_back(
+                {_name + "_W_PITCH",
+                 toVectorMulString({dims_padded.f(), dims_padded.x(), dims_padded.y(), dims_padded.z()})});
+            definitions.push_back(
+                {_name + "_U_PITCH",
+                 toVectorMulString(
+                     {dims_padded.f(), dims_padded.x(), dims_padded.y(), dims_padded.z(), dims_padded.w()})});
+            definitions.push_back(
+                {_name + "_V_PITCH",
+                 toVectorMulString({dims_padded.f(),
+                                    dims_padded.x(),
+                                    dims_padded.y(),
+                                    dims_padded.z(),
+                                    dims_padded.w(),
+                                    dims_padded.u()})});
+            definitions.push_back({_name + "_BATCH_PITCH",
+                                   toVectorMulString({dims_padded.f(),
+                                                      dims_padded.x(),
+                                                      dims_padded.y(),
+                                                      dims_padded.z(),
+                                                      dims_padded.w(),
+                                                      dims_padded.u(),
+                                                      dims_padded.v()})});
         } else {
             OPENVINO_ASSERT(false, "[GPU] Jitter couldn't generate dynamic pitches for given layout");
         }
@@ -660,9 +715,8 @@ JitDefinitions DataTensorJitConstant::GetDefinitions() const {
             definitions.push_back({ safe_index_func_name, safe_index_func_val });
             definitions.push_back({ index_func_name, index_func_val });
         } else {
-            auto f_pad = toCodeString(_tensor.Feature().pad.before);
             auto f_size = toCodeString(_tensor.Feature().v);
-            definitions.push_back({ safe_index_func_name, "((" + offset + " + (f)) % " + f_size + ")" });
+            definitions.push_back({ safe_index_func_name, "(" + offset + " + ((f) % " + f_size + "))" });
             definitions.push_back({ index_func_name, "(" + offset + " + (f))" });
         }
     } else {
@@ -692,8 +746,9 @@ class WeightTensorJitConstant : public TensorBaseTJitConstant<WeightsType, Weigh
 
         WeightIndexFuncDesc() = default;
         WeightIndexFuncDesc(std::string tensor_name, const WeightsLayout l) {
-            if (tensor_name == "FILTER")
+            if (tensor_name == "FILTER") {
                 return;
+            }
             const auto layout_name = toString(l);
             using args = std::initializer_list<std::string>;
             if (l == WeightsLayout::oiyx ||
@@ -789,7 +844,7 @@ class WeightTensorJitConstant : public TensorBaseTJitConstant<WeightsType, Weigh
                                  "int o_size",
                                  "int osv_size",
                                  "int isv_size"};
-                const auto body = R"V0G0N( \
+                const auto* const body = R"V0G0N( \
     const uint isv = i % isv_size; \
     const uint osv = o % osv_size; \
     const uint is = i / isv_size; \
@@ -811,15 +866,17 @@ class WeightTensorJitConstant : public TensorBaseTJitConstant<WeightsType, Weigh
                 )V0G0N";
                 this->macroName = MacroName(tensor_name, layout_name, macroNameArgs);
                 this->calcFunction = FuncBody(layout_name, funcArgs, body);
-                if (l == WeightsLayout::os_is_yx_osv16_isv16)
+                if (l == WeightsLayout::os_is_yx_osv16_isv16) {
                     this->macroBody = FuncCall(layout_name, {"o", "i", "0", "y", "x",
                                                Cat("_SIZE_X"), Cat("_SIZE_Y"), "1", Cat("_IFM_NUM"), Cat("_OFM_NUM"), "16", "16"});
-                else if (l == WeightsLayout::os_is_zyx_osv32_isv16)
+                } else if (l == WeightsLayout::os_is_zyx_osv32_isv16) {
                     this->macroBody = FuncCall(layout_name, {"o", "i", "z", "y", "x",
                                                Cat("_SIZE_X"), Cat("_SIZE_Y"), Cat("_SIZE_Z"), Cat("_IFM_NUM"), Cat("_OFM_NUM"), "32", "16"});
-                else if (l == WeightsLayout::os_is_zyx_osv64_isv16)
-                    this->macroBody = FuncCall(layout_name, {"o", "i", "z", "y", "x",
-                                               Cat("_SIZE_X"), Cat("_SIZE_Y"), Cat("_SIZE_Z"), Cat("_IFM_NUM"), Cat("_OFM_NUM"), "64", "16"});
+                } else if (l == WeightsLayout::os_is_zyx_osv64_isv16) {
+                    this->macroBody =
+                        FuncCall(layout_name,
+                                 {"o", "i", "z", "y", "x", Cat("_SIZE_X"), Cat("_SIZE_Y"), Cat("_SIZE_Z"), Cat("_IFM_NUM"), Cat("_OFM_NUM"), "64", "16"});
+                }
             } else if (l == WeightsLayout::g_os_zyx_is_osv16_isv16 || l == WeightsLayout::g_os_zyx_is_osv16_isv32 ||
                        l == WeightsLayout::g_os_zyx_is_osv32_isv16 || l == WeightsLayout::g_os_zyx_is_osv32_isv32) {
                 args macroNameArgs = {"prefix", "g", "o", "i", "z", "y", "x"};
@@ -837,7 +894,7 @@ class WeightTensorJitConstant : public TensorBaseTJitConstant<WeightsType, Weigh
                                  "int x_size",
                                  "int osv",
                                  "int isv"};
-                const auto body = R"V0G0N( \
+                const auto* const body = R"V0G0N( \
     uint is_size = (i_size + isv - 1) / isv; \
     uint os_size = (o_size + osv - 1) / osv; \
     uint isv_index = i % isv; \
@@ -881,7 +938,7 @@ class WeightTensorJitConstant : public TensorBaseTJitConstant<WeightsType, Weigh
                 args macroNameArgs = {"prefix", "o", "i", "y", "x"};
                 args funcArgs =
                     {"int o", "int i", "int y", "int x", "int i_size", "int o_size", "int x_size", "int otd"};
-                const auto body = R"V0G0N( \
+                const auto* const body = R"V0G0N( \
     uint out_depth_tile = o / otd; \
     uint od             = o - out_depth_tile * otd; \
     const uint tile = 4; \
@@ -897,40 +954,44 @@ class WeightTensorJitConstant : public TensorBaseTJitConstant<WeightsType, Weigh
                 )V0G0N";
                 this->macroName = MacroName(tensor_name, layout_name, macroNameArgs);
                 this->calcFunction = FuncBody(layout_name, funcArgs, body);
-                if (l == WeightsLayout::os_is_yx_osv16_isv4)
+                if (l == WeightsLayout::os_is_yx_osv16_isv4) {
                     this->macroBody = FuncCall(layout_name, {"o", "i", "y", "x", Cat("_IFM_PITCH"), Cat("_OFM_PITCH"), Cat("_SIZE_X"), "16"});
-                else if (l == WeightsLayout::os_is_yx_osv32_isv4)
+                } else if (l == WeightsLayout::os_is_yx_osv32_isv4) {
                     this->macroBody = FuncCall(layout_name, {"o", "i", "y", "x", Cat("_IFM_PITCH"), Cat("_OFM_PITCH"), Cat("_SIZE_X"), "32"});
+                }
             } else {
                 // throw error?
             }
         }
 
-        static const std::string Cat(std::string name, std::string prefix = "prefix") {
+        static std::string Cat(std::string name, std::string prefix = "prefix") {
             return "CAT(" + prefix + ", " + name + ")";
         }
 
-        static const std::string FuncCall(std::string name, std::initializer_list<std::string> args) {
+        static std::string FuncCall(std::string name, std::initializer_list<std::string> args) {
             std::string args_str;
             size_t counter = 0;
-            for (auto& arg : args)
+            for (const auto& arg : args) {
                 args_str += (++counter == args.size()) ? (arg) : (arg + ", ");
+            }
             return "FUNC_CALL(" + name + ")(" + args_str + ")";
         }
 
-        static const std::string MacroName(std::string tensor_name, std::string layout_name, std::initializer_list<std::string> args) {
+        static std::string MacroName(std::string tensor_name, std::string layout_name, std::initializer_list<std::string> args) {
             std::string args_str;
             size_t counter = 0;
-            for (auto& arg : args)
+            for (const auto& arg : args) {
                 args_str += (++counter == args.size()) ? (arg) : (arg + ", ");
+            }
             return "GET_" + tensor_name + "_" + layout_name + "_INDEX(" + args_str + ")";
         }
 
-        static const std::string FuncBody(std::string name, std::initializer_list<std::string> args = {}, std::string body = "return 0;") {
+        static std::string FuncBody(std::string name, std::initializer_list<std::string> args = {}, std::string body = "return 0;") {
             std::string args_str;
             size_t counter = 0;
-            for (auto& arg : args)
+            for (const auto& arg : args) {
                 args_str += (++counter == args.size()) ? (arg) : (arg + ", ");
+            }
             return "inline uint FUNC(" + name + ")(" + args_str + "){" + body + "}";
         }
     };
@@ -994,16 +1055,17 @@ JitDefinitions WeightTensorJitConstant::GetDefinitions() const {
             bool is_grouped_4d_layout = is_common_nd_layout(grouped_4d_channels, layout);
             if (is_grouped_4d_layout) {
                 index_macro_name = _name + "_GET_INDEX(g, o, i, y, x)";
-                if (layout == WeightsLayout::goiyx || layout == WeightsLayout::gioyx)
+                if (layout == WeightsLayout::goiyx || layout == WeightsLayout::gioyx) {
                     index_func_val = called_func_name + "(" + _name + ", g, o, i, 0, y, x)";
-                else if (layout == WeightsLayout::g_os_is_yx_isv16_osv16)
+                } else if (layout == WeightsLayout::g_os_is_yx_isv16_osv16) {
                     index_func_val = called_func_name + "(" + _name + ", g, o, i, 0, y, x, 16)";
-                else if (layout == WeightsLayout::g_os_iyx_osv8)
+                } else if (layout == WeightsLayout::g_os_iyx_osv8) {
                     index_func_val = called_func_name + "(" + _name + ", g, o, i, y, x, 8)";
-                else if (layout == WeightsLayout::g_os_iyx_osv16)
+                } else if (layout == WeightsLayout::g_os_iyx_osv16) {
                     index_func_val = called_func_name + "(" + _name + ", g, o, i, y, x, 16)";
-                else if (layout == WeightsLayout::g_is_os_yx_isv16_osv16)
+                } else if (layout == WeightsLayout::g_is_os_yx_isv16_osv16) {
                     index_func_val = called_func_name + "(" + _name + ", g, o, i, 0, y, x, 16)";
+                }
             } else {
                 assert(0);
             }
@@ -1019,12 +1081,13 @@ JitDefinitions WeightTensorJitConstant::GetDefinitions() const {
             bool is_grouped_5d_layout = is_common_nd_layout(grouped_5d_channels, layout);
             if (is_grouped_5d_layout) {
                 index_macro_name = _name + "_GET_INDEX(g, o, i, z, y, x)";
-                if (layout == WeightsLayout::goizyx || layout == WeightsLayout::giozyx)
+                if (layout == WeightsLayout::goizyx || layout == WeightsLayout::giozyx) {
                     index_func_val = called_func_name + "(" + _name + ", g, o, i, z, y, x)";
-                else if (layout == WeightsLayout::g_os_is_zyx_isv16_osv16)
+                } else if (layout == WeightsLayout::g_os_is_zyx_isv16_osv16) {
                     index_func_val = called_func_name + "(" + _name + ", g, o, i, z, y, x, 16)";
-                else if (layout == WeightsLayout::g_is_os_zyx_isv16_osv16)
+                } else if (layout == WeightsLayout::g_is_os_zyx_isv16_osv16) {
                     index_func_val = called_func_name + "(" + _name + ", g, o, i, z, y, x, 16)";
+                }
             } else {
                 assert(0);
             }
@@ -1040,21 +1103,20 @@ JitDefinitions WeightTensorJitConstant::GetDefinitions() const {
             bool is_common_4d_layout = is_common_nd_layout(base_4d_channels, layout);
             if (is_common_4d_layout) {
                 index_macro_name = _name + "_GET_INDEX(o, i, y, x)";
-                if (layout == WeightsLayout::oiyx || layout == WeightsLayout::ioyx ||
-                    layout == WeightsLayout::oyxi || layout == WeightsLayout::oyix ||
-                    layout == WeightsLayout::oxiy || layout == WeightsLayout::iyxo ||
-                    layout == WeightsLayout::yxio)
+                if (layout == WeightsLayout::oiyx || layout == WeightsLayout::ioyx || layout == WeightsLayout::oyxi || layout == WeightsLayout::oyix ||
+                    layout == WeightsLayout::oxiy || layout == WeightsLayout::iyxo || layout == WeightsLayout::yxio) {
                     index_func_val = called_func_name + "(" + _name + ", 0, o, i, 0, y, x)";
-                else if (layout == WeightsLayout::os_is_yx_isv16_osv16)
+                } else if (layout == WeightsLayout::os_is_yx_isv16_osv16) {
                     index_func_val = called_func_name + "(" + _name + ", 0, o, i, 0, y, x, 16)";
-                else if (layout == WeightsLayout::os_iyx_osv16)
+                } else if (layout == WeightsLayout::os_iyx_osv16) {
                     index_func_val = called_func_name + "(" + _name + ", 0, o, i, y, x, 16)";
-                else if (layout == WeightsLayout::os_iyx_osv32 || layout == WeightsLayout::os_iyx_osv32__ai32)
+                } else if (layout == WeightsLayout::os_iyx_osv32 || layout == WeightsLayout::os_iyx_osv32__ai32) {
                     index_func_val = called_func_name + "(" + _name + ", 0, o, i, y, x, 32)";
-                else if (layout == WeightsLayout::is_os_yx_isv16_osv16)
+                } else if (layout == WeightsLayout::is_os_yx_isv16_osv16) {
                     index_func_val = called_func_name + "(" + _name + ", 0, o, i, 0, y, x, 16)";
-                else if (layout == WeightsLayout::os_is_yx_osv16_isv16)
+                } else if (layout == WeightsLayout::os_is_yx_osv16_isv16) {
                     index_func_val = called_func_name + "(" + _name + ", o, i, 0, y, x)";
+                }
             } else {
                 assert(0);
             }
@@ -1069,14 +1131,15 @@ JitDefinitions WeightTensorJitConstant::GetDefinitions() const {
             bool is_common_5d_layout = is_common_nd_layout(base_5d_channels, layout);
             if (is_common_5d_layout) {
                 index_macro_name = _name + "_GET_INDEX(o, i, z, y, x)";
-                if (layout == WeightsLayout::oizyx || layout == WeightsLayout::iozyx)
+                if (layout == WeightsLayout::oizyx || layout == WeightsLayout::iozyx) {
                     index_func_val = called_func_name + "(" + _name + ", 0, o, i, z, y, x)";
-                else if (layout == WeightsLayout::os_is_zyx_isv16_osv16)
+                } else if (layout == WeightsLayout::os_is_zyx_isv16_osv16) {
                     index_func_val = called_func_name + "(" + _name + ", 0, o, i, z, y, x, 16)";
-                else if (layout == WeightsLayout::is_os_zyx_isv16_osv16)
+                } else if (layout == WeightsLayout::is_os_zyx_isv16_osv16) {
                     index_func_val = called_func_name + "(" + _name + ", 0, o, i, z, y, x, 16)";
-                else if (layout == WeightsLayout::os_is_zyx_osv32_isv16 || layout == WeightsLayout::os_is_zyx_osv64_isv16)
+                } else if (layout == WeightsLayout::os_is_zyx_osv32_isv16 || layout == WeightsLayout::os_is_zyx_osv64_isv16) {
                     index_func_val = called_func_name + "(" + _name + ", o, i, z, y, x)";
+                }
             } else {
                 assert(0);
             }
@@ -1108,22 +1171,23 @@ JitConstants MakeActivationJitConstants(ActivationFunction activation_function,
     // See the comment in the jitter.h regarding `use_type_parameter`.
     // The "CAT" macro is expected to be defined through the inlcusion of
     // 'common.cl' in the kernel.
-    auto type_handler =
-        [use_type_parameter, name](const std::string& prefix,
-                                   const std::string& suffix) -> std::string {
-        if (!use_type_parameter)
+    auto type_handler = [use_type_parameter, name](const std::string& prefix, const std::string& suffix) -> std::string {
+        if (!use_type_parameter) {
             return prefix + name + suffix;
+        }
 
         std::string result = "jit_type";
 
         // Process the prefix first, otherwise when doing "CAT(TO_,
         // CAT(NAME, _TYPE))" the second concatenation will be expanded
         // fully first resulting in something like "TO_float".
-        if (!prefix.empty())
+        if (!prefix.empty()) {
             result = "CAT(" + prefix + ", " + result + ")";
+        }
 
-        if (!suffix.empty())
+        if (!suffix.empty()) {
             result = "CAT(" + result + ", " + suffix + ")";
+        }
 
         return result;
     };
@@ -1146,7 +1210,7 @@ JitConstants MakeActivationJitConstants(ActivationFunction activation_function,
         return jit_term;
     };
     auto to_type = [type_handler](const JitTerm& arg) -> JitTerm {
-        JitTerm jit_term{type_handler("TO_", "_TYPE") + "(" + arg.str() + ")"};
+        JitTerm jit_term{type_handler("TO_", "_COMPUTE_TYPE") + "(" + arg.str() + ")"};
         return jit_term;
     };
 
@@ -1168,12 +1232,17 @@ JitConstants MakeActivationJitConstants(ActivationFunction activation_function,
             break;
         case ActivationFunction::RELU_NEGATIVE_SLOPE: {
             const JitTerm slope = disable_type_conversion ? "m"_jit : to_type("m"_jit);
-            jitConstants.AddConstant(MakeJitConstant(
-                macro_def,
-                ternary(isinf(slope),
-                        ternary(input.ge(zero), input, neg(slope)),
-                        max_func(input, zero) + (slope * min_func(input, zero)))
-                    .str()));
+            // OpenCL fmax/fmin return the non-NaN operand, so the naive
+            // fmax(x, 0) + slope * fmin(x, 0) form silently turns a NaN input
+            // into zero. Select on the input explicitly to keep NaN propagating.
+            // A ternary is used for the NaN branch instead of select(): select()
+            // requires the condition to be a signed integer of the same width as
+            // the operands (short for half), while isnan() returns int, so f16
+            // kernels do not compile with select().
+            const JitTerm prelu_body = ternary(isinf(slope),
+                                               ternary(input.ge(zero), input, neg(slope)),
+                                               max_func(input, zero) + (slope * min_func(input, zero)));
+            jitConstants.AddConstant(MakeJitConstant(macro_def, ternary(isnan(input), input, prelu_body).str()));
             break;
         }
         case ActivationFunction::ELU: {
@@ -1196,10 +1265,11 @@ JitConstants MakeActivationJitConstants(ActivationFunction activation_function,
             jitConstants.AddConstant(MakeJitConstant(macro_def, log(one + exp(input)).str()));
             break;
         case ActivationFunction::ABS:
-            if (out_dt == Datatype::F32 || out_dt == Datatype::F16)
+            if (out_dt == Datatype::F32 || out_dt == Datatype::F16) {
                 jitConstants.AddConstant(MakeJitConstant(macro_def, "(fabs(input))"));
-            else
+            } else {
                 jitConstants.AddConstant(MakeJitConstant(macro_def, "(abs(input))"));
+            }
             break;
         case ActivationFunction::LINEAR: {
             const JitTerm m = disable_type_conversion ? "m"_jit : to_type("m"_jit);
@@ -1261,16 +1331,18 @@ JitConstants MakeActivationJitConstants(ActivationFunction activation_function,
             jitConstants.AddConstant(MakeJitConstant(macro_def, "(atanh(input))"));
             break;
         case ActivationFunction::FLOOR:
-            if (out_dt == Datatype::F32 || out_dt == Datatype::F16)
+            if (out_dt == Datatype::F32 || out_dt == Datatype::F16) {
                 jitConstants.AddConstant(MakeJitConstant(macro_def, "(floor(input))"));
-            else
+            } else {
                 jitConstants.AddConstant(MakeJitConstant(macro_def, "(input)"));
+            }
             break;
         case ActivationFunction::CEIL:
-            if (out_dt == Datatype::F32 || out_dt == Datatype::F16)
+            if (out_dt == Datatype::F32 || out_dt == Datatype::F16) {
                 jitConstants.AddConstant(MakeJitConstant(macro_def, "(ceil(input))"));
-            else
+            } else {
                 jitConstants.AddConstant(MakeJitConstant(macro_def, "(input)"));
+            }
             break;
         case ActivationFunction::NEGATIVE:
             jitConstants.AddConstant(MakeJitConstant(macro_def, "(-input)"));
@@ -1298,7 +1370,8 @@ JitConstants MakeActivationJitConstants(ActivationFunction activation_function,
         case ActivationFunction::SIGN:
             jitConstants.AddConstant(MakeJitConstant(
                     macro_def,
-                    ternary(input.gt(zero), one, ternary(input.eq(zero), zero, neg(one))).str()));
+                    ternary(input.ne(input), input,
+                            ternary(input.gt(zero), one, ternary(input.eq(zero), zero, neg(one)))).str()));
             break;
         case ActivationFunction::RECIPROCAL:
             jitConstants.AddConstant(MakeJitConstant(macro_def, (one / input).str()));
@@ -1312,10 +1385,20 @@ JitConstants MakeActivationJitConstants(ActivationFunction activation_function,
             break;
         }
         case ActivationFunction::SOFTPLUS: {
-            const JitTerm input_f = out_dt == Datatype::F16 ? JitTerm{"convert_float(input)"} : input;
-            const JitTerm output =
-                out_dt == Datatype::F16 ? JitTerm{"convert_half(" + (log(exp(input_f) + one)).str() + ")"} : JitTerm{(log(exp(input_f) + one)).str()};
-            jitConstants.AddConstant(MakeJitConstant(macro_def, output.str()));
+            const auto threshold = (out_dt == Datatype::F32) ? "20.0f"_jit : "11.0h"_jit;
+            jitConstants.AddConstant(MakeJitConstant(macro_def, ternary(input.lt(threshold), log(exp(input) + one), input).str()));
+            break;
+        }
+        case ActivationFunction::SWOOSH: {
+            auto offset = disable_type_conversion ? "m"_jit : to_type("m"_jit);
+            auto bias = disable_type_conversion ? "n"_jit : to_type("n"_jit);
+            const JitTerm shifted = input - offset;
+            const JitTerm softplus = max_func(shifted, zero) + log(one + exp(neg(abs_func(shifted))));
+            const JitTerm slope_literal{std::to_string(ov::intel_gpu::op::swoosh_constants::slope)};
+            const JitTerm slope = disable_type_conversion ? slope_literal : to_type(slope_literal);
+            jitConstants.AddConstant(MakeJitConstant(
+                    macro_def,
+                    (softplus - slope * input - bias).str()));
             break;
         }
         case ActivationFunction::SOFTSIGN: {
@@ -1394,14 +1477,13 @@ JitConstants MakeActivationJitConstants(ActivationFunction activation_function,
           const std::string type_suffix = is_f32 ? "f" : "h";
           const JitTerm elem_inf{is_f32 ? "INFINITY" : "((half)INFINITY)"};
           auto cf = [&](const char* lit) { return JitTerm{lit + type_suffix}; };
-          auto horner = [&](const JitTerm& s,
-                            std::initializer_list<JitTerm> coefs) {
-            auto it = coefs.begin();
-            JitTerm r = *it++;
-            for (; it != coefs.end(); ++it) {
-              r = r * s + *it;
-            }
-            return r;
+          auto horner = [&](const JitTerm& s, std::initializer_list<JitTerm> coefs) {
+              const auto* it = coefs.begin();
+              JitTerm r = *it++;
+              for (; it != coefs.end(); ++it) {
+                  r = r * s + *it;
+              }
+              return r;
           };
           const JitTerm& x = input;
           const JitTerm w = neg(log((cf("1.0") - x) * (cf("1.0") + x)));
@@ -1451,7 +1533,15 @@ JitConstants MakeTypeJitConstants(Datatype dataType, const std::string& macroNam
     std::string min_func = "undefined";
     std::string abs_func = "undefined";
     std::string type_size = "undefined";
+    std::string compute_type;
+    std::string to_compute_type;
+    std::string decode_compute_type;
+    std::string decode_compute_vector_type;
+    std::string to_vector_type = "undefined";
+    std::string to_vector_type_sat = "undefined";
     bool is_fp;
+    bool is_bf16 = false;
+    bool is_f8 = false;
     switch (dataType) {
         case Datatype::INT8:
             type = "char";
@@ -1461,6 +1551,8 @@ JitConstants MakeTypeJitConstants(Datatype dataType, const std::string& macroNam
             val_zero = "(char) 0";
             to_type = "convert_char(v)";
             to_type_sat = "convert_char_sat(v)";
+            to_vector_type = "CAT(convert_, MAKE_VECTOR_TYPE(char, size))(v)";
+            to_vector_type_sat = "CAT(CAT(convert_, MAKE_VECTOR_TYPE(char, size)), _sat)(v)";
             as_type = "as_char(v)";
             max_func = "max";
             min_func = "min";
@@ -1476,6 +1568,8 @@ JitConstants MakeTypeJitConstants(Datatype dataType, const std::string& macroNam
             val_zero = "(uchar) 0";
             to_type = "convert_uchar(v)";
             to_type_sat = "convert_uchar_sat(v)";
+            to_vector_type = "CAT(convert_, MAKE_VECTOR_TYPE(uchar, size))(v)";
+            to_vector_type_sat = "CAT(CAT(convert_, MAKE_VECTOR_TYPE(uchar, size)), _sat)(v)";
             as_type = "as_uchar(v)";
             max_func = "max";
             min_func = "min";
@@ -1491,6 +1585,8 @@ JitConstants MakeTypeJitConstants(Datatype dataType, const std::string& macroNam
             val_zero = "(short) 0";
             to_type = "convert_short(v)";
             to_type_sat = "convert_short_sat(v)";
+            to_vector_type = "CAT(convert_, MAKE_VECTOR_TYPE(short, size))(v)";
+            to_vector_type_sat = "CAT(CAT(convert_, MAKE_VECTOR_TYPE(short, size)), _sat)(v)";
             as_type = "as_short(v)";
             max_func = "max";
             min_func = "min";
@@ -1506,6 +1602,8 @@ JitConstants MakeTypeJitConstants(Datatype dataType, const std::string& macroNam
             val_zero = "(ushort) 0";
             to_type = "convert_ushort(v)";
             to_type_sat = "convert_ushort_sat(v)";
+            to_vector_type = "CAT(convert_, MAKE_VECTOR_TYPE(ushort, size))(v)";
+            to_vector_type_sat = "CAT(CAT(convert_, MAKE_VECTOR_TYPE(ushort, size)), _sat)(v)";
             as_type = "as_ushort(v)";
             max_func = "max";
             min_func = "min";
@@ -1521,6 +1619,8 @@ JitConstants MakeTypeJitConstants(Datatype dataType, const std::string& macroNam
             val_zero = "(int) 0";
             to_type = "convert_int(v)";
             to_type_sat = "convert_int_sat(v)";
+            to_vector_type = "CAT(convert_, MAKE_VECTOR_TYPE(int, size))(v)";
+            to_vector_type_sat = "CAT(CAT(convert_, MAKE_VECTOR_TYPE(int, size)), _sat)(v)";
             as_type = "as_int(v)";
             max_func = "max";
             min_func = "min";
@@ -1536,6 +1636,8 @@ JitConstants MakeTypeJitConstants(Datatype dataType, const std::string& macroNam
             val_zero = "(uint) 0";
             to_type = "convert_uint(v)";
             to_type_sat = "convert_uint_sat(v)";
+            to_vector_type = "CAT(convert_, MAKE_VECTOR_TYPE(uint, size))(v)";
+            to_vector_type_sat = "CAT(CAT(convert_, MAKE_VECTOR_TYPE(uint, size)), _sat)(v)";
             as_type = "as_uint(v)";
             max_func = "max";
             min_func = "min";
@@ -1551,6 +1653,8 @@ JitConstants MakeTypeJitConstants(Datatype dataType, const std::string& macroNam
             val_zero = "(long) 0";
             to_type = "convert_long(v)";
             to_type_sat = "convert_long_sat(v)";
+            to_vector_type = "CAT(convert_, MAKE_VECTOR_TYPE(long, size))(v)";
+            to_vector_type_sat = "CAT(CAT(convert_, MAKE_VECTOR_TYPE(long, size)), _sat)(v)";
             as_type = "as_long(v)";
             max_func = "max";
             min_func = "min";
@@ -1566,6 +1670,8 @@ JitConstants MakeTypeJitConstants(Datatype dataType, const std::string& macroNam
             val_zero = "0.0h";
             to_type = "convert_half(v)";
             to_type_sat = "convert_half(v)";
+            to_vector_type = "CAT(convert_, MAKE_VECTOR_TYPE(half, size))(v)";
+            to_vector_type_sat = "CAT(convert_, MAKE_VECTOR_TYPE(half, size))(v)";
             as_type = "as_half(v)";
             max_func = "fmax";
             min_func = "fmin";
@@ -1577,60 +1683,119 @@ JitConstants MakeTypeJitConstants(Datatype dataType, const std::string& macroNam
             type = "char";
             to_type = "convert_char(v)";
             to_type_sat = "convert_char_sat(v)";
+            to_vector_type = "CAT(convert_, MAKE_VECTOR_TYPE(char, size))(v)";
+            to_vector_type_sat = "CAT(CAT(convert_, MAKE_VECTOR_TYPE(char, size)), _sat)(v)";
             type_size = "0.5f";
+            is_fp = false;
+            break;
+        case Datatype::UINT2:
+            type = "uchar";
+            to_type = "convert_uchar(v)";
+            to_type_sat = "convert_uchar_sat(v)";
+            type_size = "0.25f";
+            is_fp = false;
+            break;
+        case Datatype::UINT3:
+            type = "uchar";
+            to_type = "convert_uchar(v)";
+            to_type_sat = "convert_uchar_sat(v)";
+            type_size = "0.375f";
             is_fp = false;
             break;
         case Datatype::UINT4:
             type = "uchar";
             to_type = "convert_uchar(v)";
             to_type_sat = "convert_uchar_sat(v)";
+            to_vector_type = "CAT(convert_, MAKE_VECTOR_TYPE(uchar, size))(v)";
+            to_vector_type_sat = "CAT(CAT(convert_, MAKE_VECTOR_TYPE(uchar, size)), _sat)(v)";
             type_size = "0.5f";
             is_fp = false;
             break;
         case Datatype::BF16:
             type = "ushort";
-            val_one = "(ushort) 1";
-            val_zero = "(ushort) 0";
-            to_type = "_convert_bfloat16_as_ushort(v)";
-            to_type_sat = "_convert_bfloat16_as_ushort(v)";
+            max_val = "_convert_as_bfloat16_float((ushort)0x7f7f)";
+            min_val = "-" + macroName + "_VAL_MAX";
+            val_one = "1.0f";
+            val_zero = "0.0f";
+            to_type = "_convert_bfloat16_as_ushort(convert_float(v))";
+            to_type_sat = "_convert_bfloat16_as_ushort(convert_float(v))";
+            to_vector_type = "CONVERT_BFLOAT16_AS_USHORT(CAT(convert_, MAKE_VECTOR_TYPE(float, size))(v), size)";
+            to_vector_type_sat = "CONVERT_BFLOAT16_AS_USHORT(CAT(convert_, MAKE_VECTOR_TYPE(float, size))(v), size)";
+            compute_type = "float";
+            to_compute_type = "convert_float(v)";
+            decode_compute_type = "_convert_as_bfloat16_float(v)";
+            decode_compute_vector_type = "CONVERT_AS_BFLOAT16_FLOAT(v, size)";
+            max_func = "fmax";
+            min_func = "fmin";
+            abs_func = "fabs";
             type_size = "2";
-            is_fp = false;
+            is_fp = true;
+            is_bf16 = true;
+            break;
+        case Datatype::F4E2M1:
+            type = "fp4e2m1_t";
+            max_val = "(fp4e2m1_t){as_uchar((uchar)0x7)}"; // 6.0
+            min_val = "(fp4e2m1_t){as_uchar((uchar)0xF)}"; // -6.0
+            val_one = "(fp4e2m1_t){as_uchar((uchar)0x2)}";
+            val_zero = "(fp4e2m1_t){as_uchar((uchar)0x0)}";
+            to_type = "_convert_fp4e2m1_t(v)";
+            to_type_sat = "_convert_fp4e2m1_t_sat(v)";
+            as_type = "as_fp4e2m1_t(v)";
+            type_size = "0.5f";
+            is_fp = true;
             break;
         case Datatype::F8E4M3:
-            type = "fp8e4m3_t";
-            max_val = "(fp8e4m3_t){as_char((char)0x7E)}"; // 448.0
-            min_val = "(fp8e4m3_t){as_char((char)0xFE)}"; // -448.0
-            val_one = "(fp8e4m3_t){as_char((char)0x38)}";
-            val_zero = "(fp8e4m3_t){as_char((char)0x0)}";
-            to_type = "_convert_fp8e4m3_t(v)";
-            to_type_sat = "_convert_fp8e4m3_t_sat(v)";
-            as_type = "as_fp8e4m3_t(v)";
+            type = "uchar";
+            max_val = "_intel_convert_hf8_to_f16((uchar)0x7E)"; // 448.0
+            min_val = "_intel_convert_hf8_to_f16((uchar)0xFE)"; // -448.0
+            val_one = "_intel_convert_hf8_to_f16((uchar)0x38)";
+            val_zero = "_intel_convert_hf8_to_f16((uchar)0x0)";
+            to_type = "_intel_convert_f16_to_hf8(convert_half(v))";
+            to_type_sat = "_intel_convert_f16_to_hf8_sat(_f8_f32_to_f16_sat(convert_float(v)))";
+            to_vector_type = "CONVERT_F8E4M3_AS_UCHAR(CAT(convert_, MAKE_VECTOR_TYPE(half, size))(v), size)";
+            to_vector_type_sat = "CONVERT_F8E4M3_AS_UCHAR_SAT(CAT(convert_, MAKE_VECTOR_TYPE(half, size))(v), size)";
+            compute_type = "half";
+            to_compute_type = "convert_half(v)";
+            decode_compute_type = "_intel_convert_hf8_to_f16(v)";
+            decode_compute_vector_type = "CONVERT_AS_F8E4M3_HALF(v, size)";
             type_size = "1";
             is_fp = true;
+            is_f8 = true;
             break;
         case Datatype::F8E5M2:
-            type = "fp8e5m2_t";
-            max_val = "(fp8e5m2_t){as_uchar((uchar)0x7B)}"; // 57344.0
-            min_val = "(fp8e5m2_t){as_uchar((uchar)0xFB)}"; // -57344.0
-            val_one = "(fp8e5m2_t){as_uchar((uchar)0x3C)}";
-            val_zero = "(fp8e5m2_t){as_uchar((uchar)0x0)}";
-            to_type = "_convert_fp8e5m2_t(v)";
-            to_type_sat = "_convert_fp8e5m2_t_sat(v)";
-            as_type = "as_fp8e5m2_t(v)";
+            type = "uchar";
+            max_val = "_intel_convert_bf8_to_f16((uchar)0x7B)";  // 57344.0
+            min_val = "_intel_convert_bf8_to_f16((uchar)0xFB)";  // -57344.0
+            val_one = "_intel_convert_bf8_to_f16((uchar)0x3C)";
+            val_zero = "_intel_convert_bf8_to_f16((uchar)0x0)";
+            to_type = "_intel_convert_f16_to_bf8(convert_half(v))";
+            to_type_sat = "_intel_convert_f16_to_bf8_sat(_f8_f32_to_f16_sat(convert_float(v)))";
+            to_vector_type = "CONVERT_F8E5M2_AS_UCHAR(CAT(convert_, MAKE_VECTOR_TYPE(half, size))(v), size)";
+            to_vector_type_sat = "CONVERT_F8E5M2_AS_UCHAR_SAT(CAT(convert_, MAKE_VECTOR_TYPE(half, size))(v), size)";
+            compute_type = "half";
+            to_compute_type = "convert_half(v)";
+            decode_compute_type = "_intel_convert_bf8_to_f16(v)";
+            decode_compute_vector_type = "CONVERT_AS_F8E5M2_HALF(v, size)";
             type_size = "1";
             is_fp = true;
+            is_f8 = true;
             break;
         case Datatype::F8E8M0:
-            type = "fp8e8m0_t";
-            max_val = "(fp8e8m0_t){as_uchar((uchar)0xFE)}"; // 2^127
-            min_val = "(fp8e8m0_t){as_uchar((uchar)0x00)}"; // 2^(-127)
-            val_one = "(fp8e8m0_t){as_uchar((uchar)0x7F)}";
-            val_zero = ""; // There is no representation of zero in FP8E8M0
-            to_type = "_convert_fp8e8m0_t(v)";
-            to_type_sat = "_convert_fp8e8m0_t_sat(v)";
-            as_type = "as_fp8e8m0_t(v)";
+            type = "uchar";
+            max_val = "_intel_convert_e8m0_to_f32((uchar)0xFE)";  // 2^127
+            min_val = "_intel_convert_e8m0_to_f32((uchar)0x00)";  // 2^(-127)
+            val_one = "_intel_convert_e8m0_to_f32((uchar)0x7F)";
+            to_type = "_intel_convert_f32_to_e8m0(convert_float(v))";
+            to_type_sat = "_intel_convert_f32_to_e8m0_sat(convert_float(v))";
+            to_vector_type = "CONVERT_F8E8M0_AS_UCHAR(CAT(convert_, MAKE_VECTOR_TYPE(float, size))(v), size)";
+            to_vector_type_sat = "CONVERT_F8E8M0_AS_UCHAR(CAT(convert_, MAKE_VECTOR_TYPE(float, size))(v), size)";
+            compute_type = "float";
+            to_compute_type = "convert_float(v)";
+            decode_compute_type = "_intel_convert_e8m0_to_f32(v)";
+            decode_compute_vector_type = "CONVERT_AS_F8E8M0_FLOAT(v, size)";
             type_size = "1";
             is_fp = true;
+            is_f8 = true;
             break;
         default:
             type = "float";
@@ -1640,6 +1805,8 @@ JitConstants MakeTypeJitConstants(Datatype dataType, const std::string& macroNam
             val_zero = "0.0f";
             to_type = "convert_float(v)";
             to_type_sat = "convert_float(v)";
+            to_vector_type = "CAT(convert_, MAKE_VECTOR_TYPE(float, size))(v)";
+            to_vector_type_sat = "CAT(convert_, MAKE_VECTOR_TYPE(float, size))(v)";
             as_type = "as_float(v)";
             max_func = "fmax";
             min_func = "fmin";
@@ -1647,6 +1814,19 @@ JitConstants MakeTypeJitConstants(Datatype dataType, const std::string& macroNam
             type_size = "4";
             is_fp = true;
             break;
+    }
+
+    if (compute_type.empty()) {
+        compute_type = type;
+    }
+    if (to_compute_type.empty()) {
+        to_compute_type = to_type;
+    }
+    if (decode_compute_type.empty()) {
+        decode_compute_type = "(v)";
+    }
+    if (decode_compute_vector_type.empty()) {
+        decode_compute_vector_type = "(v)";
     }
 
     return JitConstants{
@@ -1657,12 +1837,20 @@ JitConstants MakeTypeJitConstants(Datatype dataType, const std::string& macroNam
         MakeJitConstant(macroName + "_VAL_ZERO", val_zero),
         MakeJitConstant("TO_" + macroName + "_TYPE(v)", to_type),
         MakeJitConstant("TO_" + macroName + "_TYPE_SAT(v)", to_type_sat),
+        MakeJitConstant("TO_" + macroName + "_VECTOR_TYPE(v, size)", to_vector_type),
+        MakeJitConstant("TO_" + macroName + "_VECTOR_TYPE_SAT(v, size)", to_vector_type_sat),
         MakeJitConstant("AS_" + macroName + "_TYPE(v)", as_type),
         MakeJitConstant(macroName + "_MAX_FUNC", max_func),
         MakeJitConstant(macroName + "_MIN_FUNC", min_func),
         MakeJitConstant(macroName + "_ABS_FUNC", abs_func),
         MakeJitConstant(macroName + "_TYPE_SIZE", type_size),
         MakeJitConstant(macroName + "_IS_FP", is_fp),
+        MakeJitConstant(macroName + "_IS_BF16", is_bf16),
+        MakeJitConstant(macroName + "_IS_F8", is_f8),
+        MakeJitConstant(macroName + "_COMPUTE_TYPE", compute_type),
+        MakeJitConstant("TO_" + macroName + "_COMPUTE_TYPE(v)", to_compute_type),
+        MakeJitConstant("DECODE_" + macroName + "_COMPUTE_TYPE(v)", decode_compute_type),
+        MakeJitConstant("DECODE_" + macroName + "_COMPUTE_VECTOR_TYPE(v, size)", decode_compute_vector_type),
     };
 }
 JitConstants MakeTypeJitConstants(WeightsType weightsType, const std::string& macroName) {
@@ -1677,6 +1865,10 @@ JitConstants MakeTypeJitConstants(WeightsType weightsType, const std::string& ma
             return MakeTypeJitConstants(Datatype::INT8, macroName);
         case WeightsType::UINT8:
             return MakeTypeJitConstants(Datatype::UINT8, macroName);
+        case WeightsType::UINT2:
+            return MakeTypeJitConstants(Datatype::UINT2, macroName);
+        case WeightsType::UINT3:
+            return MakeTypeJitConstants(Datatype::UINT3, macroName);
         case WeightsType::INT4:
             return MakeTypeJitConstants(Datatype::INT4, macroName);
         case WeightsType::UINT4:
@@ -1685,6 +1877,8 @@ JitConstants MakeTypeJitConstants(WeightsType weightsType, const std::string& ma
             return MakeTypeJitConstants(Datatype::INT32, macroName);
         case WeightsType::BF16:
             return MakeTypeJitConstants(Datatype::BF16, macroName);
+        case WeightsType::F4E2M1:
+            return MakeTypeJitConstants(Datatype::F4E2M1, macroName);
         case WeightsType::F8E4M3:
             return MakeTypeJitConstants(Datatype::F8E4M3, macroName);
         case WeightsType::F8E5M2:
@@ -1697,10 +1891,12 @@ JitConstants MakeTypeJitConstants(WeightsType weightsType, const std::string& ma
     return MakeTypeJitConstants(Datatype::UNSUPPORTED, macroName);
 }
 
-JitConstants make_int4_packed_type_jit_constant(const std::string& macro_name, WeightsType wt, size_t pack_size) {
+JitConstants make_sub_byte_packed_type_jit_constant(const std::string& macro_name, WeightsType wt, size_t pack_size) {
     OPENVINO_ASSERT(pack_size % 2 == 0 && pack_size != 0 && pack_size <= 16);
     std::string type_string;
+    OPENVINO_ASSERT(wt != WeightsType::UINT2 || pack_size % 4 == 0);
     switch (wt) {
+        case WeightsType::UINT2: type_string = "uint2x"; break;
         case WeightsType::UINT4: type_string = "uint4x"; break;
         case WeightsType::INT4: type_string = "int4x"; break;
         default: OPENVINO_THROW("[GPU] Unsupported compressed type");
@@ -1728,8 +1924,7 @@ JitConstants MakeActivationJitConstants(std::vector<kernel_selector::base_activa
                                         bool convert_input_to_output_dt) {
     JitConstants res = {};
     if (params.empty()) {
-        return MakeActivationJitConstants({ActivationFunction::NONE, 0.f, 0.f}, out_dt,
-                                          suffix, use_type_parameter, disable_type_conversion);
+        return MakeActivationJitConstants({ActivationFunction::NONE, 0.F, 0.F}, out_dt, suffix, use_type_parameter, disable_type_conversion);
     }
     std::string res_activation;
     std::string activation_params;
@@ -1742,7 +1937,7 @@ JitConstants MakeActivationJitConstants(std::vector<kernel_selector::base_activa
                 nl_m = toCodeString(std::max<float>(params[i].m, std::numeric_limits<signed char>::min()));
                 nl_n = toCodeString(std::min<float>(params[i].n, std::numeric_limits<signed char>::max()));
             } else if (out_dt == Datatype::UINT8) {
-                nl_m = toCodeString(std::max(params[i].m, 0.0f));
+                nl_m = toCodeString(std::max(params[i].m, 0.0F));
                 nl_n = toCodeString(std::min<float>(params[i].n, std::numeric_limits<unsigned char>::max()));
             }
         }
@@ -1812,13 +2007,14 @@ JitConstants MakeConstantLoopUnrollJitConstants(uint32_t loopCount) {
 }
 
 bool FusedOpsCodeGenerator::CanPreloadData(const FusedOpsConfiguration& conf) const {
-    if (conf.loop_axes.empty())
+    if (conf.loop_axes.empty()) {
         return true;
+    }
 
     bool can_preload = true;
     // Check that tensor offset doesn't have dependency from the loop dimensions
-    for (auto& d : conf.loop_axes) {
-        for (auto& t : desc.tensors) {
+    for (const auto& d : conf.loop_axes) {
+        for (const auto& t : desc.tensors) {
             auto idx = idx_desc{conf.bfzyx_idx_order, t};
             switch (d) {
                 case Tensor::DataChannelName::BATCH:   can_preload &= idx.b == "0"; break;
@@ -1852,7 +2048,9 @@ JitConstants FusedOpsCodeGenerator::MakeFusedTensorJitConstants(const FusedOpsCo
         jit.AddConstant(MakeJitConstant(name, desc.tensors[op_input_id]));
     }
     // Use shape_ids from output tensor as won't support fused ops which changes out shape for now
-    jit.AddConstant(MakeJitConstant(GetOutputTensorName(), desc.output_tensor));
+    for (size_t i = 0; i < desc.output_tensors.size(); ++i) {
+        jit.AddConstant(MakeJitConstant(GetOutputTensorName(i), desc.output_tensors[i]));
+    }
     return jit;
 }
 
@@ -1893,8 +2091,9 @@ JitConstants FusedOpsCodeGenerator::MakeLoadJitConstants(const FusedOpsConfigura
     if (desc.GetType() == KernelType::ELTWISE && conf.load_type == FusedOpsConfiguration::LoadType::FEATURE_SHUFFLE) {
         std::string sub_group_local_id_str = "get_sub_group_local_id()";
         size_t found_sub = conf.bfzyx_idx_order[1].rfind(sub_group_local_id_str);
-        if (found_sub != std::string::npos)
+        if (found_sub != std::string::npos) {
             fused_op_config.bfzyx_idx_order[1].replace(found_sub, sub_group_local_id_str.length(), fused_op_config.shuffle_var_name);
+        }
     }
 
     for (auto op_input_id : GetRequiredInputs()) {
@@ -1918,7 +2117,7 @@ JitConstants FusedOpsCodeGenerator::MakeOpJitConstants(const FusedOpsConfigurati
     bool is_shuffled = false;
     bool floor_integer_div = false;
 
-    auto& dep_data = desc.dep_data;
+    const auto& dep_data = desc.dep_data;
     int first_fused_ops_idx = -1;
     size_t dep_idx = 0;
     for (auto dep : dep_data) {
@@ -1931,21 +2130,11 @@ JitConstants FusedOpsCodeGenerator::MakeOpJitConstants(const FusedOpsConfigurati
 
     std::vector<std::string> input_vars;
 
-    out_var = GetOutputVarName(in_var, desc.op_id);
-    const auto& out_type = desc.output_tensor.GetDType();
+	out_var = GetOutputVarName(in_var, desc.op_id);
 
     if (conf.load_type == FusedOpsConfiguration::LoadType::FEATURE_SHUFFLE &&
         desc.GetType() == KernelType::QUANTIZE) {
         is_shuffled = true;
-    }
-
-    std::vector<std::string> in_vars_converted;
-    for (size_t i = 0; i < desc.tensors.size(); i++) {
-        auto in_name = GetInputVarName(i, is_shuffled, shuffle_var);
-        if (desc.tensors[0].GetDType() != desc.output_tensor.GetDType()) {
-            in_name = ConvertToOutputType(in_name, vec_size);
-        }
-        in_vars_converted.push_back(in_name);
     }
 
     if (desc.GetType() == KernelType::ELTWISE) {
@@ -1953,21 +2142,25 @@ JitConstants FusedOpsCodeGenerator::MakeOpJitConstants(const FusedOpsConfigurati
         OPENVINO_ASSERT(p != nullptr, "[GPU] Eltwise fuse params can't be nullptr");
 
         if (p->mode == kernel_selector::EltwiseMode::DIV) {
-            if (p->m_pythondiv)
+            if (p->m_pythondiv) {
                 floor_integer_div = true;
+            }
         }
     }
 
     auto get_acc_t = [&]() -> Datatype {
-        std::vector<Datatype> input_types = {desc.output_tensor.GetDType()};
-        for (auto& dep : dep_data) {
+        std::vector<Datatype> input_types;
+        for (const auto& output_tensor : desc.output_tensors) {
+            input_types.push_back(output_tensor.GetDType());
+        }
+        for (const auto& dep : dep_data) {
             input_types.push_back(dep.data_type);
         }
 
         std::vector<Datatype> types_prioritized = { };
         if (floor_integer_div) {
             if (std::all_of(input_types.begin(), input_types.end(),
-                            [=](const Datatype& t) -> bool { return (t != Datatype::F32 && t != Datatype::F16); })) {
+                            [=](const Datatype& t) -> bool { return (t != Datatype::F32 && t != Datatype::F16 && t != Datatype::BF16); })) {
                 types_prioritized = { Datatype::INT64, Datatype::INT32, Datatype::UINT32, Datatype::INT16, Datatype::UINT16, Datatype::INT8, Datatype::UINT8 };
                 for (auto& type : types_prioritized) {
                     if (std::any_of(input_types.begin(), input_types.end(),
@@ -1977,8 +2170,13 @@ JitConstants FusedOpsCodeGenerator::MakeOpJitConstants(const FusedOpsConfigurati
                 }
             }
         }
-
         floor_integer_div = false;
+
+        // If at least one type is BF16, do calculations in F32
+        if (std::find(input_types.begin(), input_types.end(), Datatype::BF16) != input_types.end()) {
+            return Datatype::F32;
+        }
+
         types_prioritized.clear();
         types_prioritized = { Datatype::F32, Datatype::F16 };
         for (auto& type : types_prioritized) {
@@ -1992,16 +2190,25 @@ JitConstants FusedOpsCodeGenerator::MakeOpJitConstants(const FusedOpsConfigurati
 
     auto get_input = [&](size_t index) -> std::string {
         const auto dep = dep_data[index];
-        auto input_name = (dep.dep_type == kernel_selector::DepType::ORIGINAL)? in_var :
-                            (dep.dep_type == kernel_selector::DepType::INTERNAL)? GetOutputVarName(in_var, dep.op_id)
-                                : GetInputVarName(dep.op_id, is_shuffled, shuffle_var);
+        auto input_name = [&]() -> std::string {
+            if (dep.dep_type == kernel_selector::DepType::ORIGINAL) {
+                return in_var;
+            }
+            if (dep.dep_type == kernel_selector::DepType::INTERNAL) {
+                return GetOutputVarName(in_var, dep.op_id);
+            }
+            return GetInputVarName(dep.op_id, is_shuffled, shuffle_var);
+        }();
         auto input_type = (dep.dep_type == kernel_selector::DepType::ORIGINAL)? in_type : dep.data_type;
+        // Decode bf16 inputs
+        input_name = DecodeComputeType(input_name, input_type, vec_size);
+        input_type = GetComputeDatatype(input_type);
         auto acc_t = get_acc_t();
 
-        if (input_type != acc_t)
+        if (input_type != acc_t) {
             return ConvertToType(input_name, acc_t, vec_size);
-        else
-            return input_name;
+        }
+        return input_name;
     };
 
     for (size_t i = 0; i < dep_data.size(); i++) {
@@ -2042,11 +2249,15 @@ JitConstants FusedOpsCodeGenerator::MakeOpJitConstants(const FusedOpsConfigurati
         }
         case KernelType::QUANTIZE: {
             auto p = desc.GetOpParams<quantize_fuse_params>();
-            if (!p)
+            if (!p) {
                 throw std::runtime_error("[clDNN] Quantize fuse params can't be nullptr");
+            }
 
             std::string in_converted = (first_fused_ops_idx < 0) ? in_var : GetOutputVarName(in_var, dep_data[first_fused_ops_idx].op_id);
             Datatype input_type = (first_fused_ops_idx < 0) ? in_type : dep_data[first_fused_ops_idx].data_type;
+            // Decode bf16 inputs
+            in_converted = DecodeComputeType(in_converted, input_type, vec_size);
+            input_type = GetComputeDatatype(input_type);
             Datatype tmp_type = Datatype::F32;
             std::string tmp_type_str = GetType(tmp_type, vec_size);
             std::string tmp_var = out_var + "_tmp";
@@ -2056,34 +2267,39 @@ JitConstants FusedOpsCodeGenerator::MakeOpJitConstants(const FusedOpsConfigurati
             }
 
             auto post_scale = p->per_tensor_output_scale ? Broadcast(toCodeString(p->out_scale), tmp_type, vec_size)
-                                                         : ConvertToType(GetInputVarName(p->out_scale_idx, is_shuffled, shuffle_var), tmp_type, vec_size);
+                                                         : ConvertToType(GetDecodedInputVarName(p->out_scale_idx, is_shuffled, shuffle_var, vec_size), tmp_type, vec_size);
             auto post_shift = p->per_tensor_output_shift ? Broadcast(toCodeString(p->out_shift), tmp_type, vec_size)
-                                                         : ConvertToType(GetInputVarName(p->out_shift_idx, is_shuffled, shuffle_var), tmp_type, vec_size);
+                                  : ConvertToType(GetDecodedInputVarName(p->out_shift_idx, is_shuffled, shuffle_var, vec_size), tmp_type, vec_size);
             auto pre_scale = p->per_tensor_input_scale ? Broadcast(toCodeString(p->in_scale), tmp_type, vec_size)
-                                                       : ConvertToType(GetInputVarName(p->in_scale_idx, is_shuffled, shuffle_var), tmp_type, vec_size);
+                                 : ConvertToType(GetDecodedInputVarName(p->in_scale_idx, is_shuffled, shuffle_var, vec_size), tmp_type, vec_size);
             auto pre_shift = p->per_tensor_input_shift ? Broadcast(toCodeString(p->in_shift), tmp_type, vec_size)
-                                                       : ConvertToType(GetInputVarName(p->in_shift_idx, is_shuffled, shuffle_var), tmp_type, vec_size);
+                                 : ConvertToType(GetDecodedInputVarName(p->in_shift_idx, is_shuffled, shuffle_var, vec_size), tmp_type, vec_size);
 
             if (p->per_tensor_output_range && p->out_lo < p->out_hi) {
                 // Input scale
                 op_decls += "\\\n\t" + tmp_type_str + " " + tmp_var + " = " + in_converted + " * " + pre_scale + ";";
 
                 // Input shift
-                if (p->has_pre_shift)
+                if (p->has_pre_shift) {
                     op_decls += "\\\n\t" + tmp_var + " = " + tmp_var + " + " + pre_shift + ";";
+                }
 
                 // Round operation isn't needed if output type is int8/uint8 and scale coefficient in all output channels is equal to 1.0
-                bool output_type_is_int8 = desc.output_tensor.GetDType() == Datatype::UINT8 || desc.output_tensor.GetDType() == Datatype::INT8;
-                if (((p->has_post_scale || p->has_post_shift) && output_type_is_int8) || !output_type_is_int8)
+                OPENVINO_ASSERT(desc.output_tensors.size() == 1, "Design changed to allow multiple layouts, this path is not expected to be impacted.");
+                bool output_type_is_int8 = desc.output_tensors[0].GetDType() == Datatype::UINT8 || desc.output_tensors[0].GetDType() == Datatype::INT8;
+                if (((p->has_post_scale || p->has_post_shift) && output_type_is_int8) || !output_type_is_int8) {
                     op_decls += "\\\n\t" + tmp_var + " = round(" + tmp_var + ");";
+                }
 
                 // Output scale
-                if (p->has_post_scale)
+                if (p->has_post_scale) {
                     op_decls += "\\\n\t" + tmp_var + " = (" + tmp_var + " * " + post_scale + ");";
+                }
 
                 // Output shift
-                if (p->has_post_shift)
+                if (p->has_post_shift) {
                     op_decls += "\\\n\t" + tmp_var + " = (" + tmp_var + " + " + post_shift + ");";
+                }
 
                 // Output range
                 auto out_lo = Broadcast(std::to_string(p->out_lo), tmp_type, vec_size);
@@ -2091,32 +2307,33 @@ JitConstants FusedOpsCodeGenerator::MakeOpJitConstants(const FusedOpsConfigurati
 
                 // Output clamp
                 if (p->has_clamp) {
-                    if (p->has_min_clamp && p->has_max_clamp)
+                    if (p->has_min_clamp && p->has_max_clamp) {
                         op_decls += "\\\n\t" + tmp_var + " = clamp(" + tmp_var + ", " + out_lo + ", " + out_hi + ");";
-                    else if (p->has_min_clamp)
+                    } else if (p->has_min_clamp) {
                         op_decls += "\\\n\t" + tmp_var + " = max(" + tmp_var + ", " + out_lo + ");";
-                    else
+                    } else {
                         op_decls += "\\\n\t" + tmp_var + " = min(" + tmp_var + ", " + out_hi + ");";
+                    }
                 }
 
                 // Output conversion with rounding and saturation
                 op_decls += "\\\n\t" + GetOutputType(vec_size) + " " + out_var + " = " + ConvertToOutputTypeSat(tmp_var, vec_size) + ";";
                 break;
-            } else {
-                // Input range
+            }  // Input range
                 auto in_lo = p->per_tensor_input_range ? Broadcast(std::to_string(p->in_lo), tmp_type, vec_size)
-                                                       : ConvertToType(GetInputVarName(p->in_range_lo_idx, is_shuffled, shuffle_var), tmp_type, vec_size);
+                                 : ConvertToType(GetDecodedInputVarName(p->in_range_lo_idx, is_shuffled, shuffle_var, vec_size), tmp_type, vec_size);
                 auto in_hi = p->per_tensor_input_range ? Broadcast(std::to_string(p->in_hi), tmp_type, vec_size)
-                                                       : ConvertToType(GetInputVarName(p->in_range_hi_idx, is_shuffled, shuffle_var), tmp_type, vec_size);
+                                 : ConvertToType(GetDecodedInputVarName(p->in_range_hi_idx, is_shuffled, shuffle_var, vec_size), tmp_type, vec_size);
 
                 // Input clamp
                 if (p->has_clamp) {
-                    if (p->has_min_clamp && p->has_max_clamp)
+                    if (p->has_min_clamp && p->has_max_clamp) {
                         op_decls += "\\\n\t" + tmp_type_str + " " + tmp_var + " = clamp(" + in_converted + ", " + in_lo + ", " + in_hi + ");";
-                    else if (p->has_min_clamp)
+                    } else if (p->has_min_clamp) {
                         op_decls += "\\\n\t" + tmp_type_str + " " + tmp_var + " = max(" + in_converted + ", " + in_lo + ");";
-                    else
+                    } else {
                         op_decls += "\\\n\t" + tmp_type_str + " " + tmp_var + " = min(" + in_converted + ", " + in_hi + ");";
+                    }
                 } else {
                     op_decls += "\\\n\t" + tmp_type_str + " " + tmp_var + " = " + in_converted + ";";
                 }
@@ -2125,31 +2342,40 @@ JitConstants FusedOpsCodeGenerator::MakeOpJitConstants(const FusedOpsConfigurati
                 op_decls += "\\\n\t" + tmp_var + " = " + tmp_var + " * " + pre_scale + ";";
 
                 // Input shift
-                if (p->has_pre_shift)
+                if (p->has_pre_shift) {
                     op_decls += "\\\n\t" + tmp_var + " = " + tmp_var + " + " + pre_shift + ";";
+                }
 
                 // Round operation isn't needed if output type is int8/uint8 and scale coefficient in all output channels is equal to 1.0
-                bool output_type_is_int8 = desc.output_tensor.GetDType() == Datatype::UINT8 || desc.output_tensor.GetDType() == Datatype::INT8;
-                if (((p->has_post_scale || p->has_post_shift) && output_type_is_int8) || !output_type_is_int8)
+                OPENVINO_ASSERT(desc.output_tensors.size() == 1, "Design changed to allow multiple layouts, this path is not expected to be impacted.");
+                bool output_type_is_int8 = desc.output_tensors[0].GetDType() == Datatype::UINT8 || desc.output_tensors[0].GetDType() == Datatype::INT8;
+                if (((p->has_post_scale || p->has_post_shift) && output_type_is_int8) || !output_type_is_int8) {
                     op_decls += "\\\n\t" + tmp_var + " = round(" + tmp_var + ");";
+                }
 
                 // Output scale
-                if (p->has_post_scale)
+                if (p->has_post_scale) {
                     op_decls += "\\\n\t" + tmp_var + " = (" + tmp_var + " * " + post_scale + ");";
+                }
 
                 // Output shift
-                if (p->has_post_shift)
+                if (p->has_post_shift) {
                     op_decls += "\\\n\t" + tmp_var + " = (" + tmp_var + " + " + post_shift + ");";
+                }
 
                 // Output conversion with rounding and saturation
                 op_decls += "\\\n\t" + GetOutputType(vec_size) + " " + out_var + " = " + ConvertToOutputTypeSat(tmp_var, vec_size) + ";";
                 break;
-            }
         }
         case KernelType::ACTIVATION: {
+            OPENVINO_ASSERT(desc.output_tensors.size() == 1, "Design changed to allow multiple layouts, this path is not expected to be impacted.");
+            const auto& out_type = desc.output_tensors[0].GetDType();
             auto p = desc.GetOpParams<activation_fuse_params>();
             base_activation_params activation_p = p->param;
             std::string new_in_var = (first_fused_ops_idx < 0) ? in_var : GetOutputVarName(in_var, dep_data[first_fused_ops_idx].op_id);
+            Datatype input_type = (first_fused_ops_idx < 0) ? in_type : dep_data[first_fused_ops_idx].data_type;
+            // Decode bf16 inputs
+            new_in_var = DecodeComputeType(new_in_var, input_type, vec_size);
             op_decls += "\\\n\t" + GetOutputType(vec_size) + " " + out_var + " = " + ConvertToOutputType(new_in_var, vec_size) + ";";
             if (activation_p.function != ActivationFunction::NONE) {
                 auto suffix = "_FUSED_OP"+toCodeString(desc.op_id) + conf.suffix;
@@ -2161,28 +2387,28 @@ JitConstants FusedOpsCodeGenerator::MakeOpJitConstants(const FusedOpsConfigurati
                         nl_m = toCodeString(std::max<float>(activation_p.m, std::numeric_limits<signed char>::min()));
                         nl_n = toCodeString(std::min<float>(activation_p.n, std::numeric_limits<signed char>::max()));
                     } else if (out_type == Datatype::UINT8) {
-                        nl_m = toCodeString(std::max(activation_p.m, 0.0f));
+                        nl_m = toCodeString(std::max(activation_p.m, 0.0F));
                         nl_n = toCodeString(std::min<float>(activation_p.n, std::numeric_limits<unsigned char>::max()));
                     }
                 }
-
+                auto out_compute_type = GetComputeDatatype(out_type);
                 if (desc.tensors.size() == 1) {
                     if (desc.tensors[0].GetDType() != out_type) {
-                        nl_m = ConvertToOutputType(GetInputVarName(0), vec_size);
+                        nl_m = ConvertToType(GetDecodedInputVarName(0, false, "", vec_size), out_compute_type, vec_size);
                     } else {
-                        nl_m = GetInputVarName(0);
+                        nl_m = GetDecodedInputVarName(0, false, "", vec_size);
                     }
                 } else {
-                    nl_m = Broadcast(nl_m, out_type, vec_size);
+                    nl_m = Broadcast(nl_m, out_compute_type, vec_size);
                 }
 
-                nl_n = Broadcast(nl_n, out_type, vec_size);
+                nl_n = Broadcast(nl_n, out_compute_type, vec_size);
 
                 // Disable type casts in activation, since current jit generator for activation don't respect vector size of parameters.
                 // So conversion is explicitly done in params declaration
-                jit.Merge(MakeActivationJitConstants(activation_p.function, out_type, suffix, false, true));
+                jit.Merge(MakeActivationJitConstants(activation_p.function, out_compute_type, suffix, false, true));
                 std::string params = nl_m + ","+ nl_n;
-                op_decls += "\\\n\t" + out_var + " = ACTIVATION_FUNC" + suffix + "(" + out_var + ", " + params + ");";
+                op_decls += "\\\n\t" + out_var + " = " + ConvertToOutputType("ACTIVATION_FUNC" + suffix + "(" + DecodeComputeType(out_var, out_type, vec_size) + ", " + params + ")", vec_size) + ";";
             }
             break;
         }
@@ -2204,18 +2430,19 @@ std::string GetTensorHasMultipleElementsCondition(const std::string& tensor_name
            tensor_name + "_FEATURE_NUM > 1 || " + tensor_name + "_BATCH_NUM > 1";
 }
 
-std::string FusedOpsCodeGenerator::GetOutputTensorName() const {
-    return "FUSED_OP_" + toCodeString(desc.op_id) + "_OUTPUT";
+std::string FusedOpsCodeGenerator::GetOutputTensorName(size_t idx) const {
+    return "FUSED_OP_" + toCodeString(desc.op_id) + "_OUTPUT" + toCodeString(idx);
 }
 
 std::string FusedOpsCodeGenerator::GetInputTypeName(size_t input_id, size_t vec_size) const {
-    if (vec_size == 0 || vec_size > 8)
+    if (vec_size == 0 || vec_size > 8) {
         throw std::invalid_argument("Invalid vector size in jit definitions: " + std::to_string(vec_size));
+    }
     std::string scalar_type = GetInputTensorName(input_id) + "_TYPE";
-    if (vec_size > 1)
+    if (vec_size > 1) {
         return "MAKE_VECTOR_TYPE(" + scalar_type + "," + toCodeString(vec_size) + ")";
-    else
-        return scalar_type;
+    }
+    return scalar_type;
 }
 
 std::string FusedOpsCodeGenerator::GetIdx(size_t input_id, idx_desc idx, bool should_be_safe) const {
@@ -2235,14 +2462,13 @@ std::string FusedOpsCodeGenerator::GetIdx(size_t input_id, idx_desc idx, bool sh
 
     if (should_be_safe) {
         return GetInputTensorName(input_id) + "_GET_INDEX_SAFE(" + idx_order + ")";
-    } else {
-        return GetInputTensorName(input_id) + "_GET_INDEX(" + idx_order + ")";
     }
+    return GetInputTensorName(input_id) + "_GET_INDEX(" + idx_order + ")";
 }
 
 std::string FusedOpsCodeGenerator::GetJitLoad(const FusedOpsConfiguration& conf, size_t input_id, const DataTensor prim_output,
                                               bool reuse_index, std::string reused_idx) const {
-    auto& input_tensor = desc.tensors[input_id];
+    const auto& input_tensor = desc.tensors[input_id];
     size_t vec_size = 1;
     auto input_dt = input_tensor.GetDType();
 
@@ -2266,8 +2492,9 @@ std::string FusedOpsCodeGenerator::GetJitLoad(const FusedOpsConfiguration& conf,
     }
 
     auto idx = conf.bfzyx_idx_order;
-    if (vec_size == 0 || vec_size > 8)
+    if (vec_size == 0 || vec_size > 8) {
         throw std::invalid_argument("Invalid vector size in jit definitions: " + toCodeString(vec_size));
+    }
 
     bool safe_load = conf.boundary_check == FusedOpsConfiguration::BoundaryCheck::ENABLED;
 
@@ -2299,24 +2526,22 @@ std::string FusedOpsCodeGenerator::GetJitLoad(const FusedOpsConfiguration& conf,
             load_str += "for (uint loop_var = 0; loop_var < " + std::to_string(vec_size)  + "; loop_var++) { ";
             load_str += GetInputVarName(input_id) + "[loop_var] = " + GetInputPtrName(input_id) + "[" + new_index_func_call + "]; }";
             return load_str;
-        } else {
-            return GetInputPtrName(input_id) + "[" + new_index_func_call + "]";
         }
+        return GetInputPtrName(input_id) + "[" + new_index_func_call + "]";
     }
 
     std::string index_func_call_vec = reuse_index ? reused_idx : GetIdx(input_id, idx_desc{idx, desc.tensors[input_id]}, safe_load);
     std::string index_func_call = reuse_index ? reused_idx : GetIdx(input_id, idx_desc{idx, desc.tensors[input_id]}, safe_load);
     if (conf.index_type == FusedOpsConfiguration::IndexType::LINEAR_OFFSET) {
         std::string offset = conf.bfzyx_idx_order[0];
-        if (safe_load)
+        if (safe_load) {
             offset = "(" + offset + " % " + toCodeString(input_tensor.LogicalSize()) + ")";
-        if (vec_size > 1)
-            return "((const __global " + toCLType(input_dt) + toCodeString(vec_size) + "*)(" +
-                   GetInputPtrName(input_id) + " + " + offset + "))[0]";
-        else
-            return GetInputPtrName(input_id) + "[" + offset + "]";
-    } else {
-        // TODO: Need to add smarter vectors handling:
+        }
+        if (vec_size > 1) {
+            return "((const __global " + toCLType(input_dt) + toCodeString(vec_size) + "*)(" + GetInputPtrName(input_id) + " + " + offset + "))[0]";
+        }
+        return GetInputPtrName(input_id) + "[" + offset + "]";
+    }  // TODO: Need to add smarter vectors handling:
         // 1. Boundary checks for safe load
         // 2. If in given configuration data can't be loaded by a simple UNIT_BLOCK_READx call or load from casted ptr,
         //    we can gather the data to vector
@@ -2324,15 +2549,15 @@ std::string FusedOpsCodeGenerator::GetJitLoad(const FusedOpsConfiguration& conf,
             std::string vs = vec_size > 1 ? toCodeString(vec_size)  : "";
             std::string block_read;
 
-            if (input_dt == Datatype::F32 || input_dt == Datatype::INT32 || input_dt == Datatype::UINT32) {
+            if (cldnn::one_of(input_dt, {Datatype::F32, Datatype::INT32, Datatype::UINT32})) {
                 block_read = CastToType(" _sub_group_block_read" + vs + "("
                                         + "(const __global uint*)(" + GetInputPtrName(input_id) + " + " + index_func_call_vec + "))",
                                         input_dt, vec_size);
-            } else if (input_dt == Datatype::F16) {
+            } else if (cldnn::one_of(input_dt, {Datatype::F16, Datatype::BF16})) {
                 block_read = CastToType(" _sub_group_block_read_us" + vs + "("
                                         + "(const __global ushort*)(" + GetInputPtrName(input_id) + " + " + index_func_call_vec + "))",
                                         input_dt, vec_size);
-            } else if (input_dt == Datatype::UINT8 || input_dt == Datatype::INT8) {
+            } else if (cldnn::one_of(input_dt, {Datatype::UINT8, Datatype::INT8, Datatype::F8E4M3, Datatype::F8E5M2, Datatype::F8E8M0})) {
                 block_read = CastToType(" _sub_group_block_read_uc" + vs + "("
                                         + "(const __global uchar*)(" + GetInputPtrName(input_id) + " + " + index_func_call_vec + "))",
                                         input_dt, vec_size);
@@ -2356,19 +2581,14 @@ std::string FusedOpsCodeGenerator::GetJitLoad(const FusedOpsConfiguration& conf,
             if (input_tensor.LogicalSize() > 1) {
                 // Currently we assume that in such scenario we can safely load sub_group_size elements from the pointer
                 return Broadcast(block_read, input_dt, vec_size);
-            } else {
-                // Input has only one element, so broadcast it for the whole vector size
+            }  // Input has only one element, so broadcast it for the whole vector size
                 return Broadcast(GetInputPtrName(input_id) + "[" + index_func_call + "]", input_dt, vec_size);
-            }
-        } else {
-            if (vec_size > 1) {
-                return "((const __global " + toCLType(input_dt) + toCodeString(vec_size) + "*)(" +
-                       GetInputPtrName(input_id) + " + " + index_func_call_vec + "))[0]";
-            } else {
-                return GetInputPtrName(input_id) + "[" + index_func_call + "]";
-            }
         }
-    }
+        if (vec_size > 1) {
+            return "((const __global " + toCLType(input_dt) + toCodeString(vec_size) + "*)(" + GetInputPtrName(input_id) + " + " + index_func_call_vec +
+                   "))[0]";
+        }
+        return GetInputPtrName(input_id) + "[" + index_func_call + "]";
 }
 
 std::string FusedOpsCodeGenerator::GetInputPtrName(size_t input_id) const {
@@ -2376,13 +2596,17 @@ std::string FusedOpsCodeGenerator::GetInputPtrName(size_t input_id) const {
 }
 
 std::string FusedOpsCodeGenerator::GetInputVarName(size_t input_id, bool is_shuffled, std::string shuffle_var) const {
-    if (is_shuffled)
-        return "_sub_group_shuffle(" + GetTypeStr() + toCodeString(desc.op_id) + "_data" +
-               toCodeString(input_id) + ", " + shuffle_var + ")";
+    if (is_shuffled) {
+        return "_sub_group_shuffle(" + GetTypeStr() + toCodeString(desc.op_id) + "_data" + toCodeString(input_id) + ", " + shuffle_var + ")";
+    }
     return GetTypeStr() + toCodeString(desc.op_id) + "_data" + toCodeString(input_id);
 }
 
-std::string FusedOpsCodeGenerator::GetOutputVarName(std::string input_var, size_t op_id) const {
+std::string FusedOpsCodeGenerator::GetDecodedInputVarName(size_t input_id, bool is_shuffled, std::string shuffle_var, size_t vec_size) const {
+    return "DECODE_" + GetInputTensorName(input_id) + "_COMPUTE_VECTOR_TYPE(" + GetInputVarName(input_id, is_shuffled, shuffle_var) + ", " + toCodeString(vec_size) + ")";
+}
+
+std::string FusedOpsCodeGenerator::GetOutputVarName(std::string input_var, size_t op_id) {
     std::replace(input_var.begin(), input_var.end(), '[', '_');
     std::replace(input_var.begin(), input_var.end(), ']', '_');
     std::replace(input_var.begin(), input_var.end(), ' ', '_');
@@ -2390,38 +2614,65 @@ std::string FusedOpsCodeGenerator::GetOutputVarName(std::string input_var, size_
     return input_var + "_out_" + toCodeString(op_id);
 }
 
-std::string FusedOpsCodeGenerator::GetType(Datatype dt, size_t vec_size) const {
-    if (vec_size > 1)
+std::string FusedOpsCodeGenerator::GetType(Datatype dt, size_t vec_size) {
+    if (vec_size > 1) {
         return toCLType(dt) + toCodeString(vec_size);
-    else
-        return toCLType(dt);
+    }
+    return toCLType(dt);
 }
 
-std::string FusedOpsCodeGenerator::GetOutputType(size_t vec_size) const {
-    return GetType(desc.output_tensor.GetDType(), vec_size);
+std::string FusedOpsCodeGenerator::GetOutputType(size_t vec_size, size_t idx) const {
+    return GetType(desc.output_tensors[idx].GetDType(), vec_size);
 }
 
-std::string FusedOpsCodeGenerator::ConvertToType(std::string var, Datatype dt, size_t vec_size) const {
-    return "convert_" + GetType(dt, vec_size) + "(" + var + ")";
+std::string FusedOpsCodeGenerator::ConvertToType(std::string var, Datatype dt, size_t vec_size) {
+    std::string ret = "convert_" + GetType(dt, vec_size) + "(" + var + ")";
+    if (dt == Datatype::BF16) {
+        ret = "CONVERT_BFLOAT16_AS_USHORT(" + var + ", " + toCodeString(vec_size) + ")";
+    } else if (dt == Datatype::F8E4M3) {
+        ret = "CONVERT_F8E4M3_AS_UCHAR(convert_" + GetType(Datatype::F16, vec_size) + "(" + var + "), " + toCodeString(vec_size) + ")";
+    } else if (dt == Datatype::F8E5M2) {
+        ret = "CONVERT_F8E5M2_AS_UCHAR(convert_" + GetType(Datatype::F16, vec_size) + "(" + var + "), " + toCodeString(vec_size) + ")";
+    } else if (dt == Datatype::F8E8M0) {
+        ret = "CONVERT_F8E8M0_AS_UCHAR(convert_" + GetType(Datatype::F32, vec_size) + "(" + var + "), " + toCodeString(vec_size) + ")";
+    } else {
+        ret = "convert_" + GetType(dt, vec_size) + "(" + var + ")";
+    }
+
+    return ret;
 }
 
-std::string FusedOpsCodeGenerator::CastToType(std::string var, Datatype dt, size_t vec_size) const {
+std::string FusedOpsCodeGenerator::CastToType(std::string var, Datatype dt, size_t vec_size) {
     return "as_" + GetType(dt, vec_size) + "(" + var + ")";
 }
 
-std::string FusedOpsCodeGenerator::ConvertToOutputType(std::string var, size_t vec_size) const {
-    return ConvertToType(var, desc.output_tensor.GetDType(), vec_size);
+std::string FusedOpsCodeGenerator::ConvertToOutputType(std::string var, size_t vec_size, size_t idx) const {
+    return ConvertToType(var, desc.output_tensors[idx].GetDType(), vec_size);
 }
 
-std::string FusedOpsCodeGenerator::Broadcast(std::string var, Datatype dt, size_t vec_size) const {
+std::string FusedOpsCodeGenerator::DecodeComputeType(std::string var, Datatype dt, size_t vec_size) {
+    std::string ret = var;
+    if (dt == Datatype::BF16) {
+        ret = "CONVERT_AS_BFLOAT16_FLOAT(" + var + ", " + toCodeString(vec_size) + ")";
+    } else if (dt == Datatype::F8E4M3) {
+        ret = "CONVERT_AS_F8E4M3_HALF(" + var + ", " + toCodeString(vec_size) + ")";
+    } else if (dt == Datatype::F8E5M2) {
+        ret = "CONVERT_AS_F8E5M2_HALF(" + var + ", " + toCodeString(vec_size) + ")";
+    } else if (dt == Datatype::F8E8M0) {
+        ret = "CONVERT_AS_F8E8M0_FLOAT(" + var + ", " + toCodeString(vec_size) + ")";
+    }
+    return ret;
+}
+
+std::string FusedOpsCodeGenerator::Broadcast(std::string var, Datatype dt, size_t vec_size) {
     return "(" + GetType(dt, vec_size) + ")(" + var + ")";
 }
 
-std::string FusedOpsCodeGenerator::ConvertToOutputTypeSat(std::string var, size_t vec_size) const {
-    if (desc.output_tensor.GetDType() == Datatype::F32 || desc.output_tensor.GetDType() == Datatype::F16)
-        return "convert_" + GetOutputType(vec_size) + "(" + var + ")";
-    else
-        return "convert_" + GetOutputType(vec_size) + "_sat_rte(" + var + ")";
+std::string FusedOpsCodeGenerator::ConvertToOutputTypeSat(std::string var, size_t vec_size, size_t idx) const {
+    if (desc.output_tensors[idx].GetDType() == Datatype::F32 || desc.output_tensors[idx].GetDType() == Datatype::F16 || desc.output_tensors[idx].GetDType() == Datatype::BF16) {
+        return ConvertToOutputType(var, vec_size, idx);
+    }
+    return "convert_" + GetOutputType(vec_size, idx) + "_sat_rte(" + var + ")";
 }
 
 std::vector<size_t> FusedOpsCodeGenerator::GetRequiredInputs() const {
@@ -2435,14 +2686,18 @@ std::vector<size_t> FusedOpsCodeGenerator::GetRequiredInputs() const {
                     res.push_back(p->in_range_lo_idx);
                     res.push_back(p->in_range_hi_idx);
                 }
-                if (!p->per_tensor_input_scale)
+                if (!p->per_tensor_input_scale) {
                     res.push_back(p->in_scale_idx);
-                if (p->has_pre_shift && !p->per_tensor_input_shift)
+                }
+                if (p->has_pre_shift && !p->per_tensor_input_shift) {
                     res.push_back(p->in_shift_idx);
-                if (p->has_post_scale && !p->per_tensor_output_scale)
+                }
+                if (p->has_post_scale && !p->per_tensor_output_scale) {
                     res.push_back(p->out_scale_idx);
-                if (p->has_post_shift && !p->per_tensor_output_shift)
+                }
+                if (p->has_post_shift && !p->per_tensor_output_shift) {
                     res.push_back(p->out_shift_idx);
+                }
 
                 return res;
             }

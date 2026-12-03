@@ -1,4 +1,4 @@
-﻿// Copyright (C) 2018-2026 Intel Corporation
+// Copyright (C) 2018-2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
 
@@ -38,9 +38,8 @@ DeviceFeaturesKey ConvolutionKernel_yxfb_yxio_b16::get_required_device_features_
 std::string ConvolutionKernel_yxfb_yxio_b16::GetKernelName(const convolution_params& params) const {
     if (params.inputs[0].GetDType() == Datatype::F32) {
         return kernelName + "_fp32";
-    } else {
-        return kernelName + "_fp16";
     }
+    return kernelName + "_fp16";
 }
 
 namespace {
@@ -52,25 +51,24 @@ size_t GetBatchesPerWorkItem(size_t batch_size, Datatype dataType) {
 
         if (batch_size % (4 * min_batches_per_wi * min_lws) == 0) {
             return 4 * min_batches_per_wi;  // USE_BLOCK_READ_2 + as_half4
-        } else if (batch_size % (2 * min_batches_per_wi * min_lws) == 0) {
-            return 2 * min_batches_per_wi;  // USE_BLOCK_READ_1 + as_half2
-        } else {
-            return min_batches_per_wi;
         }
-    } else {
-        return 2;
+        if (batch_size % (2 * min_batches_per_wi * min_lws) == 0) {
+            return 2 * min_batches_per_wi;  // USE_BLOCK_READ_1 + as_half2
+        }
+        return min_batches_per_wi;
     }
+    return 2;
 }
 
 size_t GetOfmPerWorkitem(Datatype dataType) {
-    if (dataType == Datatype::F16)
+    if (dataType == Datatype::F16) {
         return 16;
+    }
     return 8;
 }
 }  // namespace
 
-ConvolutionKernelBase::DispatchData ConvolutionKernel_yxfb_yxio_b16::SetDefault(const convolution_params& arg,
-                                                                                int) const {
+ConvolutionKernelBase::DispatchData ConvolutionKernel_yxfb_yxio_b16::SetDefault(const convolution_params& arg, int /*autoTuneIndex*/) const {
     DispatchData dispatchData = ConvolutionKernelBase::SetDefault(arg);
 
     const auto filter_ofm_num = arg.weights.OFM().v * arg.weights.G().v;
@@ -131,6 +129,10 @@ bool ConvolutionKernel_yxfb_yxio_b16::Validate(const Params& p) const {
         }
     } else {
         if ((filter_ofm_num * batch_size) % min_lws != 0 || batch_size < 32) {  // TODO: check why it's not supported
+            DO_NOT_USE_THIS_KERNEL(p.layerID);
+        }
+        // The kernel always processes OFM_PER_WORK_ITEM output features per work item.
+        if (filter_ofm_num % GetOfmPerWorkitem(Datatype::F32) != 0) {
             DO_NOT_USE_THIS_KERNEL(p.layerID);
         }
     }

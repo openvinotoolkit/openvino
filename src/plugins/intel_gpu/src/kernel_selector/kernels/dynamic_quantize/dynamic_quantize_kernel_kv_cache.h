@@ -14,7 +14,7 @@ namespace kernel_selector {
 class DynamicQuantizeKernelKVCache : public KernelBaseOpenCL {
 public:
     DynamicQuantizeKernelKVCache() : KernelBaseOpenCL("dynamic_quantize_gpu_kv_cache") {}
-    ~DynamicQuantizeKernelKVCache() override {}
+    ~DynamicQuantizeKernelKVCache() override = default;
 
     virtual JitConstants GetJitConstants(const dynamic_quantize_params& params) const;
     virtual CommonDispatchData SetDefault(const dynamic_quantize_params& params) const;
@@ -24,7 +24,7 @@ public:
     ParamsKey GetSupportedKey() const override;
 
 protected:
-    bool Validate(const Params&) const override;
+    bool Validate(const Params& /*unused*/) const override;
     void GetUpdateDispatchDataFunc(KernelData& kd) const override;
 };
 }  // namespace kernel_selector

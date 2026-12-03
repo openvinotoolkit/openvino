@@ -37,6 +37,7 @@ set(OV_CORE_TESTS_TYPE_PROP_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/convert.cpp
     ${CMAKE_CURRENT_LIST_DIR}/convert_color_i420.cpp
     ${CMAKE_CURRENT_LIST_DIR}/convert_color_nv12.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/convert_color_to_nv12.cpp
     ${CMAKE_CURRENT_LIST_DIR}/convert_promote_types.cpp
     ${CMAKE_CURRENT_LIST_DIR}/convolution.cpp
     ${CMAKE_CURRENT_LIST_DIR}/convolution_backprop_data.cpp
@@ -78,6 +79,7 @@ set(OV_CORE_TESTS_TYPE_PROP_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/floor_mod.cpp
     ${CMAKE_CURRENT_LIST_DIR}/framework_node.cpp
     ${CMAKE_CURRENT_LIST_DIR}/gated_delta_net.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/gated_residual.cpp
     ${CMAKE_CURRENT_LIST_DIR}/gather.cpp
     ${CMAKE_CURRENT_LIST_DIR}/gather_elements.cpp
     ${CMAKE_CURRENT_LIST_DIR}/gather_matmul_compressed_test.cpp
@@ -92,9 +94,11 @@ set(OV_CORE_TESTS_TYPE_PROP_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/group_convolution_backprop_data.cpp
     ${CMAKE_CURRENT_LIST_DIR}/group_normalization.cpp
     ${CMAKE_CURRENT_LIST_DIR}/grouped_matmul.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/group_query_attention.cpp
     ${CMAKE_CURRENT_LIST_DIR}/gru_cell.cpp
     ${CMAKE_CURRENT_LIST_DIR}/gru_sequence.cpp
     ${CMAKE_CURRENT_LIST_DIR}/hard_sigmoid.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/histc.cpp
     ${CMAKE_CURRENT_LIST_DIR}/hsigmoid.cpp
     ${CMAKE_CURRENT_LIST_DIR}/hswish.cpp
     ${CMAKE_CURRENT_LIST_DIR}/identity.cpp
@@ -122,11 +126,13 @@ set(OV_CORE_TESTS_TYPE_PROP_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/minimum.cpp
     ${CMAKE_CURRENT_LIST_DIR}/mish.cpp
     ${CMAKE_CURRENT_LIST_DIR}/mod.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/msda.cpp
     ${CMAKE_CURRENT_LIST_DIR}/multiclass_nms.cpp
     ${CMAKE_CURRENT_LIST_DIR}/multinomial.cpp
     ${CMAKE_CURRENT_LIST_DIR}/multiply.cpp
     ${CMAKE_CURRENT_LIST_DIR}/mvn.cpp
     ${CMAKE_CURRENT_LIST_DIR}/negative.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/ngram_hash_function.cpp
     ${CMAKE_CURRENT_LIST_DIR}/nms_rotated.cpp
     ${CMAKE_CURRENT_LIST_DIR}/non_max_suppression.cpp
     ${CMAKE_CURRENT_LIST_DIR}/non_zero.cpp
@@ -137,6 +143,9 @@ set(OV_CORE_TESTS_TYPE_PROP_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/paged_attention.cpp
     ${CMAKE_CURRENT_LIST_DIR}/paged_causal_conv1d.cpp
     ${CMAKE_CURRENT_LIST_DIR}/paged_gated_delta_net.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/paged_qsa_indexer.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/paged_selective_ssm.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/paged_sparse_attention.cpp
     ${CMAKE_CURRENT_LIST_DIR}/parameter.cpp
     ${CMAKE_CURRENT_LIST_DIR}/power.cpp
     ${CMAKE_CURRENT_LIST_DIR}/prelu.cpp
@@ -144,6 +153,8 @@ set(OV_CORE_TESTS_TYPE_PROP_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/prior_box_clustered.cpp
     ${CMAKE_CURRENT_LIST_DIR}/proposal.cpp
     ${CMAKE_CURRENT_LIST_DIR}/psroi_pooling.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/qsa_indexer.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/qsa_prepare.cpp
     ${CMAKE_CURRENT_LIST_DIR}/random_uniform.cpp
     ${CMAKE_CURRENT_LIST_DIR}/range.cpp
     ${CMAKE_CURRENT_LIST_DIR}/rdft.cpp
@@ -180,6 +191,7 @@ set(OV_CORE_TESTS_TYPE_PROP_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/search_sorted.cpp
     ${CMAKE_CURRENT_LIST_DIR}/segment_max.cpp
     ${CMAKE_CURRENT_LIST_DIR}/select.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/selective_ssm.cpp
     ${CMAKE_CURRENT_LIST_DIR}/selu.cpp
     ${CMAKE_CURRENT_LIST_DIR}/shape_of.cpp
     ${CMAKE_CURRENT_LIST_DIR}/shuffle_channels.cpp
@@ -194,6 +206,8 @@ set(OV_CORE_TESTS_TYPE_PROP_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/softsign.cpp
     ${CMAKE_CURRENT_LIST_DIR}/space_to_batch.cpp
     ${CMAKE_CURRENT_LIST_DIR}/space_to_depth.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/sparse_attention.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/sparse_attention_indexer.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sparse_fill_empty_rows.cpp
     ${CMAKE_CURRENT_LIST_DIR}/split.cpp
     ${CMAKE_CURRENT_LIST_DIR}/sqrt.cpp

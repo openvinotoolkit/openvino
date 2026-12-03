@@ -22,8 +22,7 @@ layout deconvolution_inst::calc_output_layout(deconvolution_node const& node, ke
     auto desc = impl_param.typed_desc<deconvolution>();
 
     auto input_layout = impl_param.get_input_layout();
-    auto weights_layout = *impl_param.weights_layout;
-    weights_layout = weights_layout.convert_to_weights_layout(desc->grouped_weights_shape);
+    auto weights_layout = get_deconvolution_weights_layout(*impl_param.weights_layout, desc->grouped_weights_shape);
 
     auto data_type = input_layout.data_type;
     if ((input_layout.data_type == data_types::i8 || input_layout.data_type == data_types::u8) && !impl_param.has_fused_primitives()) {
@@ -113,8 +112,11 @@ std::vector<layout> deconvolution_inst::calc_output_layouts(deconvolution_node c
         output_type = impl_param.get_output_element_type();
     }
 
-    if (input_layout.is_dynamic())
+    // Runtime weights can have a dynamic shape as well (e.g. filters computed from a dynamic input), then the output
+    // shape is known at execution time only, like for dynamic data
+    if (input_layout.is_dynamic() || weights_layout.is_dynamic()) {
         return {layout{ShapeType::dynamic(input_layout.get<ShapeType>().rank()), output_type, input_layout.format}};
+    }
 
     auto strides = desc->stride;
     auto dilations = desc->dilations;
@@ -162,25 +164,20 @@ std::vector<layout> deconvolution_inst::calc_output_layouts(deconvolution_node c
         input_layout.get<ShapeType>()
     };
     std::vector<ShapeType> output_shapes;
-    auto& memory_deps = impl_param.memory_deps;
+    const auto& memory_deps = impl_param.memory_deps;
     // Dimensions order of weights is IOYX, but the selected format is OIYX by default and I/O dimensions are
     // already swapped when creating constant op. So we need to swap I/O dimensions according to the original
     // dimension order for shape inference.
     auto weights_pshape = weights_layout.get_partial_shape();
-    if (desc->groups > 1) {
-        ov::op::v1::GroupConvolutionBackpropData op;
-        op.set_strides(strides);
-        op.set_dilations(dilations);
-        op.set_output_padding(output_padding);
-        op.set_auto_pad(ov::op::PadType::EXPLICIT);
-        std::swap(weights_pshape[2], weights_pshape[1]);
-        input_shapes.push_back(weights_pshape);
+    const auto shape_infer_deps = node.get_shape_infer_dependencies();
+
+    auto infer_output_shapes = [&](auto& op) {
         if (output_partial_shape.size() != 0) {
             op.set_output_shape(output_partial_shape.to_shape());
             input_shapes.push_back(ov::Shape{output_partial_shape.size()});
             output_shapes = ov::op::v1::shape_infer(&op, input_shapes, pads_begin, pads_end);
-        } else if (memory_deps.count(2)) {
-            auto mem = memory_deps.at(2);
+        } else if (!shape_infer_deps.empty() && memory_deps.count(shape_infer_deps.front())) {
+            auto mem = memory_deps.at(shape_infer_deps.front());
             auto dims = read_vector<int64_t>(mem, impl_param.get_stream());
             auto dims_shape = ov::Shape{dims.size()};
             auto const_data =
@@ -191,6 +188,18 @@ std::vector<layout> deconvolution_inst::calc_output_layouts(deconvolution_node c
         } else {
             output_shapes = ov::op::v1::shape_infer(&op, input_shapes, pads_begin, pads_end);
         }
+    };
+
+    // A GroupConvolutionBackpropData with one group still has grouped weights
+    if (desc->groups > 1 || desc->grouped_weights_shape) {
+        ov::op::v1::GroupConvolutionBackpropData op;
+        op.set_strides(strides);
+        op.set_dilations(dilations);
+        op.set_output_padding(output_padding);
+        op.set_auto_pad(ov::op::PadType::EXPLICIT);
+        std::swap(weights_pshape[2], weights_pshape[1]);
+        input_shapes.push_back(weights_pshape);
+        infer_output_shapes(op);
     } else {
         ov::op::v1::ConvolutionBackpropData op;
         op.set_strides(strides);
@@ -199,29 +208,54 @@ std::vector<layout> deconvolution_inst::calc_output_layouts(deconvolution_node c
         op.set_auto_pad(ov::op::PadType::EXPLICIT);
         std::swap(weights_pshape[1], weights_pshape[0]);
         input_shapes.push_back(weights_pshape);
-        if (output_partial_shape.size() != 0) {
-            op.set_output_shape(output_partial_shape.to_shape());
-            input_shapes.push_back(ov::Shape{output_partial_shape.size()});
-            output_shapes = ov::op::v1::shape_infer(&op, input_shapes, pads_begin, pads_end);
-        } else if ((desc->output_shape_id.is_valid() || desc->output_partial_shape.size() > 0) && memory_deps.count(2)) {
-            auto mem = memory_deps.at(2);
-            auto dims = read_vector<int64_t>(mem, impl_param.get_stream());
-            auto dims_shape = ov::Shape{dims.size()};
-            auto const_data =
-                std::unordered_map<size_t, ov::Tensor>{{2, ov::Tensor(ov::element::i64, dims_shape, dims.data())}};
-            input_shapes.push_back(dims_shape);
-
-            output_shapes =
-                ov::op::v1::shape_infer(&op, input_shapes, pads_begin, pads_end, ov::make_tensor_accessor(const_data));
-        } else {
-            output_shapes = ov::op::v1::shape_infer(&op, input_shapes, pads_begin, pads_end);
-        }
+        infer_output_shapes(op);
     }
     return {layout{output_shapes[0], output_type, out_fmt.value}};
 }
 
 template std::vector<layout> deconvolution_inst::calc_output_layouts<ov::PartialShape>(deconvolution_node const& node,
                                                                                        const kernel_impl_params& impl_param);
+
+ov::CoordinateDiff deconvolution_inst::get_pads_begin(const kernel_impl_params& impl_param) {
+    const auto desc = impl_param.typed_desc<deconvolution>();
+    if (desc->auto_pad != ov::op::PadType::SAME_UPPER && desc->auto_pad != ov::op::PadType::SAME_LOWER) {
+        return desc->pad;
+    }
+
+    // Shapes may be extended with trailing 1s for the kernels, so take the spatial dims that follow
+    // the batch and feature dims (the group, output and input feature dims for weights).
+    const auto num_spatial = desc->stride.size();
+    const auto& weights_layout = impl_param.get_input_layout(1);
+    const bool grouped_weights = desc->grouped_weights_shape || format::is_grouped(weights_layout.format);
+    auto get_spatial_dims = [&](const layout& l, size_t offset) {
+        const auto& pshape = l.get_partial_shape();
+        if (pshape.rank().is_dynamic()) {
+            return ov::PartialShape::dynamic(num_spatial);
+        }
+        OPENVINO_ASSERT(pshape.size() >= offset + num_spatial, "[GPU] Unexpected rank of ", pshape, " for deconvolution ", desc->id);
+        return ov::PartialShape(std::vector<ov::Dimension>(pshape.begin() + offset, pshape.begin() + offset + num_spatial));
+    };
+
+    ov::op::v1::ConvolutionBackpropData op;
+    op.set_strides(desc->stride);
+    auto dilations = desc->dilations;
+    dilations.resize(num_spatial, 1);
+    op.set_dilations(dilations);
+    auto out_padding = desc->out_padding;
+    out_padding.resize(num_spatial, 0);
+    op.set_output_padding(out_padding);
+    op.set_auto_pad(desc->auto_pad);
+
+    ov::CoordinateDiff pads_begin(num_spatial, 0);
+    ov::CoordinateDiff pads_end(num_spatial, 0);
+    ov::op::convolution::apply_auto_pad(&op,
+                                        get_spatial_dims(impl_param.get_input_layout(0), 2),
+                                        get_spatial_dims(weights_layout, grouped_weights ? 3 : 2),
+                                        get_spatial_dims(impl_param.get_output_layout(0), 2),
+                                        pads_begin.begin(),
+                                        pads_end.begin());
+    return pads_begin;
+}
 
 std::string deconvolution_inst::to_string(deconvolution_node const& node) {
     auto desc = node.get_primitive();
@@ -257,8 +291,9 @@ std::string deconvolution_inst::to_string(deconvolution_node const& node) {
 
 deconvolution_inst::typed_primitive_inst(network& network, deconvolution_node const& node)
     : parent(network, node) {
-    if (node.is_dynamic())
+    if (node.is_dynamic()) {
         return;
+    }
     auto stride = argument->stride;
     auto pad = argument->pad;
 
@@ -286,7 +321,7 @@ deconvolution_inst::typed_primitive_inst(network& network, deconvolution_node co
                             "");
     }
 
-    auto filter_inst = node.weights().get_output_layout().convert_to_weights_layout(argument->grouped_weights_shape);
+    auto filter_inst = get_deconvolution_weights_layout(node.weights().get_output_layout(), argument->grouped_weights_shape);
 
     if (argument->bias.is_valid()) {
         auto bias_inst = node.bias().get_output_layout();

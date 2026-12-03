@@ -26,6 +26,46 @@
     #define DISABLE_QK_LOOP_UNROLL
 #endif
 
+#if HAS_TOKEN_TYPE_IDS && MULTI_TOKENS_PROCESSING
+// An empty token_type_ids input (runtime size 0) disables the bidirectional masking.
+#define TT_PRESENT (TOKEN_TYPE_IDS_BATCH_NUM > 0)
+// token_type_ids has one value per scheduled token (all subsequences joined). Indexes below are global token indexes.
+// A group is a run of 1s (type-1 tokens). All lanes of the sub-group get the same result.
+
+// End (exclusive) of the group that contains `token`.
+inline uint FUNC(pa_bidir_group_end)(const __global int* token_type_ids, const uint token, const uint subsequence_end) {
+    const uint sglid = get_sub_group_local_id();
+    uint e = token + 1;
+    while (true) {
+        const uint idx = e + sglid;
+        const bool is_boundary = (idx >= subsequence_end) || (token_type_ids[idx] != 1);
+        const uint first = sub_group_reduce_min(is_boundary ? idx : UINT_MAX);
+        if (first != UINT_MAX) {
+            return first;
+        }
+        e += SUBGROUP_SIZE;
+    }
+}
+
+// Start (inclusive) of the group that contains `token`.
+inline uint FUNC(pa_bidir_group_begin)(const __global int* token_type_ids, const uint token, const uint subsequence_begin) {
+    const int sglid = (int)get_sub_group_local_id();
+    const int lowest = (int)subsequence_begin - 1;  // boundary just before the subsequence
+    int e = (int)token;                              // lane l checks e - 1 - l
+    while (true) {
+        const int idx = e - 1 - sglid;
+        // a token that is not type 1, or the subsequence start, ends the group
+        const bool is_boundary = (idx <= lowest) || (token_type_ids[idx] != 1);
+        // the nearest boundary has the largest index
+        const int nearest = sub_group_reduce_max(is_boundary ? max(idx, lowest) : INT_MIN);
+        if (nearest != INT_MIN) {
+            return (uint)(nearest + 1);
+        }
+        e -= SUBGROUP_SIZE;
+    }
+}
+#endif
+
 #ifdef SDPA_STAGE_0
 
 #if SEQ_LEN_PARTITION_SIZE % PAGED_ATTENTION_BLOCK_SIZE != 0
@@ -84,6 +124,9 @@ KERNEL(pa_sdpa_opt)(
 #if HAS_QQ_BIAS
     const __global QQ_BIAS_DATA_T* qq_bias,
     const __global QQ_BIAS_BEGINS_DATA_T* qq_bias_begins,
+#endif
+#if HAS_TOKEN_TYPE_IDS && MULTI_TOKENS_PROCESSING
+    const __global int* token_type_ids,
 #endif
     __global OUTPUT_TYPE* output,
 #if PAGED_ATTENTION_SCORES_OUTPUT
@@ -165,8 +208,23 @@ KERNEL(pa_sdpa_opt)(
     const int subsequence_idx = gws_subseq_mapping[seq_idx];
     const int subsequence_begin = subsequence_begins[subsequence_idx];
     const int subsequence_end = subsequence_begins[subsequence_idx + 1];
+#if !HAS_TOKEN_TYPE_IDS
     const uint seq_len = past_lens[subsequence_idx] + 1 + (seq_idx - subsequence_begin);
+#endif
     const uint past_len = past_lens[subsequence_idx];
+#if HAS_TOKEN_TYPE_IDS
+    // causal_len: keys up to the query itself (used by ALiBi and the sliding window).
+    // seq_len: keys really read. A type-1 token also reads the rest of its group.
+    const uint causal_len = past_len + 1 + (seq_idx - subsequence_begin);
+    uint seq_len = causal_len;
+    uint sliding_window_begin_ext = 0xFFFFFFFFu;  // window start of a type-1 token: its group start
+    if (TT_PRESENT && token_type_ids[seq_idx] == 1) {
+        seq_len = past_len + (FUNC_CALL(pa_bidir_group_end)(token_type_ids, seq_idx, subsequence_end) - subsequence_begin);
+    #if SLIDING_WINDOW_SIZE != 0
+        sliding_window_begin_ext = past_len + (FUNC_CALL(pa_bidir_group_begin)(token_type_ids, seq_idx, subsequence_begin) - subsequence_begin);
+    #endif
+    }
+#endif
     #if HAS_QQ_BIAS
         const uint qq_bias_num = qq_bias_begins[subsequence_idx + 1] - qq_bias_begins[subsequence_idx];
         const uint qq_bias_spec_num = (uint)native_sqrt((float)qq_bias_num);
@@ -179,11 +237,21 @@ KERNEL(pa_sdpa_opt)(
 
     const uint partition_idx = get_group_id(2);
 
-    if (partition_idx * SEQ_LEN_PARTITION_SIZE >= seq_len) {
+    const uint total_blocks_num = CEIL_DIV(seq_len, PAGED_ATTENTION_BLOCK_SIZE);
+
+#if SWA_BLOCK_SKIP_ENABLED && !MULTI_TOKENS_PROCESSING
+    const uint swa_start_block = (seq_len > SLIDING_WINDOW_SIZE) ? ((seq_len - SLIDING_WINDOW_SIZE) / PAGED_ATTENTION_BLOCK_SIZE) : 0;
+    const uint swa_start_token = swa_start_block * PAGED_ATTENTION_BLOCK_SIZE;
+    const uint effective_blocks_num = total_blocks_num - swa_start_block;
+#else
+    const uint swa_start_block = 0;
+    const uint swa_start_token = 0;
+    const uint effective_blocks_num = total_blocks_num;
+#endif
+
+    if (partition_idx * SEQ_LEN_PARTITION_SIZE >= effective_blocks_num * PAGED_ATTENTION_BLOCK_SIZE) {
         return;
     }
-
-    const uint total_blocks_num = CEIL_DIV(seq_len, PAGED_ATTENTION_BLOCK_SIZE);
 
 #ifdef STORE_QUERY_TO_SLM
     // SLM buffer for query inputs
@@ -247,16 +315,17 @@ KERNEL(pa_sdpa_opt)(
         }
 #endif // STORE_QUERY_TO_SLM
 
-        const uint blocks_num_per_partition = min(total_blocks_num - partition_idx * PAGED_ATTENTION_BLOCKS_PER_PARTITION, (uint)PAGED_ATTENTION_BLOCKS_PER_PARTITION);
+        const uint blocks_num_per_partition = min(effective_blocks_num - partition_idx * PAGED_ATTENTION_BLOCKS_PER_PARTITION, (uint)PAGED_ATTENTION_BLOCKS_PER_PARTITION);
 
         uint blocks_num = blocks_num_per_partition / SUBGROUPS_PER_WG;
         if (sgid < blocks_num_per_partition % SUBGROUPS_PER_WG)
             blocks_num++;
 
-        const uint start_block_idx = block_indices_begins[subsequence_idx] + partition_idx * PAGED_ATTENTION_BLOCKS_PER_PARTITION + sgid;
+        const uint start_block_idx = block_indices_begins[subsequence_idx] + swa_start_block + partition_idx * PAGED_ATTENTION_BLOCKS_PER_PARTITION + sgid;
         for (uint block_num = 0; block_num < blocks_num; block_num++) {
             const uint head_idx = head_num_idx / KV_HEADS_GROUP_SIZE;
             const uint block_indice = block_indices[start_block_idx + block_num * SUBGROUPS_PER_WG];
+
 
             SOFTMAX_ACCUMULATOR_VEC_TYPE qk_acc = SOFTMAX_ACCUMULATOR_VAL_ZERO;
 
@@ -273,7 +342,7 @@ KERNEL(pa_sdpa_opt)(
             const uint key_block_offset = block_offset;
             const uint hidden_stride = SUBGROUP_SIZE;
             const uint key_comp_offset = key_block_offset + phys_k_head_size * PAGED_ATTENTION_BLOCK_SIZE;
-            INPUT0_TYPE* key_comp_ptr = key_cache + key_comp_offset;
+            INPUT0_TYPE* key_comp_ptr = (INPUT0_TYPE*)(key_cache + key_comp_offset);
             INPUT0_TYPE comp_scale = key_comp_ptr[0 + sglid];
             INPUT0_TYPE comp_zp = key_comp_ptr[PAGED_ATTENTION_BLOCK_SIZE + sglid];
     #endif
@@ -420,17 +489,27 @@ KERNEL(pa_sdpa_opt)(
             }
 #endif  // !(IS_KV_COMPRESSED && IS_INT4_COMPRESSED)
 
-            const uint token_idx = partition_idx * SEQ_LEN_PARTITION_SIZE + block_num * SUBGROUPS_PER_WG * SUBGROUP_SIZE + sgid * SUBGROUP_SIZE + sglid;
+            const uint token_idx = swa_start_token + partition_idx * SEQ_LEN_PARTITION_SIZE + block_num * SUBGROUPS_PER_WG * SUBGROUP_SIZE + sgid * SUBGROUP_SIZE + sglid;
 
 #ifdef HAS_ALIBI
+#if HAS_TOKEN_TYPE_IDS && MULTI_TOKENS_PROCESSING
+            const int alibi_val = (1 - (int)causal_len) + token_idx;
+#else
             const int alibi_val = (1 - seq_len) + token_idx;
+#endif
             unroll_for (uint q_idx = 0; q_idx < HEADS_PER_WI; q_idx++) {
                 GET_VECTOR_ELEMENT(qk_acc, q_idx) += alibi_slopes[head_num_idx + q_idx] * alibi_val;
             }
 #endif
 
 #if SLIDING_WINDOW_SIZE != 0
+    #if HAS_TOKEN_TYPE_IDS && MULTI_TOKENS_PROCESSING
+            // a type-1 token keeps its whole group inside the window
+            if (token_idx >= seq_len ||
+                (causal_len > SLIDING_WINDOW_SIZE && token_idx < min(causal_len - SLIDING_WINDOW_SIZE, sliding_window_begin_ext)))
+    #else
             if (token_idx >= seq_len || (seq_len > SLIDING_WINDOW_SIZE && token_idx < (seq_len - SLIDING_WINDOW_SIZE)))
+    #endif
 #else
             if (token_idx >= seq_len)
 #endif
@@ -438,6 +517,7 @@ KERNEL(pa_sdpa_opt)(
 
 #if HAS_QQ_BIAS && MULTI_TOKENS_PROCESSING
             // token_idx < seq_len, speculative tree mask
+            // (seq_len includes the group, so a key hidden by qq_bias stays hidden)
             if (qq_bias_num > 0 && token_idx >= past_len && token_idx < seq_len) {
                 const uint spec_offset = token_idx - past_len;
                 if (spec_offset < qq_bias_spec_num) {
@@ -503,8 +583,8 @@ KERNEL(pa_sdpa_opt)(
         const uint qk_iters_num = CEIL_DIV(SEQ_LEN_PARTITION_SIZE, SUBGROUPS_PER_WG * SUBGROUP_SIZE);
         for (uint qk_idx = 0; qk_idx < qk_iters_num; qk_idx++) {
             const uint local_data_idx = qk_idx * (SUBGROUPS_PER_WG * SUBGROUP_SIZE) + sgid * SUBGROUP_SIZE + sglid;
-            // TODO: const uint global_data_idx = partition_idx * SEQ_LEN_PARTITION_SIZE + local_data_idx
-            const uint global_data_idx = partition_idx * SEQ_LEN_PARTITION_SIZE + qk_idx * (SUBGROUPS_PER_WG * SUBGROUP_SIZE) + sgid * SUBGROUP_SIZE + sglid;
+            // TODO: const uint global_data_idx = swa_start_token + partition_idx * SEQ_LEN_PARTITION_SIZE + local_data_idx
+            const uint global_data_idx = swa_start_token + partition_idx * SEQ_LEN_PARTITION_SIZE + qk_idx * (SUBGROUPS_PER_WG * SUBGROUP_SIZE) + sgid * SUBGROUP_SIZE + sglid;
 
 #if (SEQ_LEN_PARTITION_SIZE % (SUBGROUPS_PER_WG * SUBGROUP_SIZE)) == 0
             if (global_data_idx < seq_len) {
@@ -552,7 +632,7 @@ KERNEL(pa_sdpa_opt)(
 
         for (uint qk_idx = 0; qk_idx < qk_iters_num; qk_idx++) {
             const uint local_data_idx = qk_idx * (SUBGROUPS_PER_WG * SUBGROUP_SIZE) + sgid * SUBGROUP_SIZE + sglid;
-            const uint global_data_idx = partition_idx * SEQ_LEN_PARTITION_SIZE + qk_idx * (SUBGROUPS_PER_WG * SUBGROUP_SIZE) + sgid * SUBGROUP_SIZE + sglid;
+            const uint global_data_idx = swa_start_token + partition_idx * SEQ_LEN_PARTITION_SIZE + qk_idx * (SUBGROUPS_PER_WG * SUBGROUP_SIZE) + sgid * SUBGROUP_SIZE + sglid;
 
 #if (SEQ_LEN_PARTITION_SIZE % (SUBGROUPS_PER_WG * SUBGROUP_SIZE)) == 0
             if (global_data_idx < seq_len) {
@@ -564,30 +644,39 @@ KERNEL(pa_sdpa_opt)(
                     SOFTMAX_ACCUMULATOR_TYPE qk_new = TO_SOFTMAX_ACCUMULATOR_TYPE(slm_qk_vals[slm_idx]) / GET_VECTOR_ELEMENT(exp_sum, q_idx);
                     slm_qk_vals[slm_idx] = qk_new;
                 }
+            } else if (local_data_idx < SEQ_LEN_PARTITION_SIZE) {
+                unroll_for (uint q_idx = 0; q_idx < QUERIES_PER_WI; q_idx++) {
+                    slm_qk_vals[q_idx * SEQ_LEN_PARTITION_SIZE + local_data_idx] = 0;
+                }
             }
         }
 
         barrier(CLK_LOCAL_MEM_FENCE);
 
         {
-            // Save temporary exm_sums and max_logits values for each partition_num
+            // Save temporary exm_sums and max_logits values for each partition_num.
+            // Subgroups stride over heads: with small head sizes SUBGROUPS_PER_WG may be smaller than HEADS_PER_WI.
 #if HEADS_PER_WI > 1 && HEADS_LEFTOVERS_NUM > 0
-            if (seq_len > SEQ_LEN_PARTITION_SIZE && sgid < HEADS_PER_WI && sgid < iter_heads_num) {
+            const uint stats_heads_num = iter_heads_num;
 #else
-            if (seq_len > SEQ_LEN_PARTITION_SIZE && sgid < HEADS_PER_WI) {
+            const uint stats_heads_num = HEADS_PER_WI;
 #endif
-                const uint head_idx = GET_MULTIPLE_HEAD_IDX_OR_FIXED_VAL(sgid, 0);
-                const uint exp_sums_offset = seq_idx * HEADS_NUM * total_partitions_num +
-                                             (head_num_idx + head_idx) * total_partitions_num +
-                                             partition_idx;
-                exp_sums[exp_sums_offset] = GET_VECTOR_ELEMENT(exp_sum, head_idx);
+            if (seq_len > SEQ_LEN_PARTITION_SIZE) {
+                for (uint q_idx = sgid; q_idx < stats_heads_num; q_idx += SUBGROUPS_PER_WG) {
+                    const uint head_idx = GET_MULTIPLE_HEAD_IDX_OR_FIXED_VAL(q_idx, 0);
+                    const uint exp_sums_offset = seq_idx * HEADS_NUM * total_partitions_num +
+                                                 (head_num_idx + head_idx) * total_partitions_num +
+                                                 partition_idx;
+                    exp_sums[exp_sums_offset] = GET_VECTOR_ELEMENT(exp_sum, head_idx);
 
-                const uint max_logits_offset = exp_sums_offset;
-                max_logits[max_logits_offset] = GET_VECTOR_ELEMENT(qk_max, head_idx);
+                    const uint max_logits_offset = exp_sums_offset;
+                    max_logits[max_logits_offset] = GET_VECTOR_ELEMENT(qk_max, head_idx);
+                }
             }
 
 #if PAGED_ATTENTION_SCORES_OUTPUT
 #if MULTI_TOKENS_PROCESSING
+            // NOTE: scores output with token_type_ids is not tested. A type-1 token saves its whole group range.
             const uint subsequence_idx = gws_subseq_mapping[seq_idx];
             const uint subsequence_start_pos = subsequence_begins[subsequence_idx];
             const uint subsequence_end_pos = subsequence_begins[subsequence_idx + 1];
@@ -643,7 +732,12 @@ KERNEL(pa_sdpa_opt)(
         MAKE_VECTOR_TYPE(OUTPUT_TYPE, QUERIES_PER_WI) acc = OUTPUT_VAL_ZERO;
 #endif
 
-        const uint partition_seq_len = min(seq_len - partition_idx * SEQ_LEN_PARTITION_SIZE, (uint)SEQ_LEN_PARTITION_SIZE);
+#if SWA_BLOCK_SKIP_ENABLED && !MULTI_TOKENS_PROCESSING
+        const uint effective_seq_len = seq_len - swa_start_token;
+#else
+        const uint effective_seq_len = seq_len;
+#endif
+        const uint partition_seq_len = min(effective_seq_len - partition_idx * SEQ_LEN_PARTITION_SIZE, (uint)SEQ_LEN_PARTITION_SIZE);
 
 #if SG_SCALE_FACTOR > 1
         const uint block_start_idx = (sgid / (SUBGROUPS_PER_WG / SG_SCALE_FACTOR)) * (SEQ_LEN_PARTITION_SIZE / SG_SCALE_FACTOR / SUBGROUP_SIZE);
@@ -653,7 +747,7 @@ KERNEL(pa_sdpa_opt)(
         const uint block_end_idx = partition_seq_len / SUBGROUP_SIZE;
 #endif
 
-        uint blocks_num_per_partition = min(total_blocks_num - partition_idx * PAGED_ATTENTION_BLOCKS_PER_PARTITION, (uint)PAGED_ATTENTION_BLOCKS_PER_PARTITION);
+        uint blocks_num_per_partition = min(effective_blocks_num - partition_idx * PAGED_ATTENTION_BLOCKS_PER_PARTITION, (uint)PAGED_ATTENTION_BLOCKS_PER_PARTITION);
 
         uint leftovers = blocks_num_per_partition * PAGED_ATTENTION_BLOCK_SIZE - partition_seq_len;
         if (leftovers != 0) {
@@ -661,13 +755,14 @@ KERNEL(pa_sdpa_opt)(
             blocks_num_per_partition = blocks_num_per_partition - 1;
         }
 
-        const uint start_block_idx = block_indices_begins[subsequence_idx] + partition_idx * PAGED_ATTENTION_BLOCKS_PER_PARTITION;
+        const uint start_block_idx = block_indices_begins[subsequence_idx] + swa_start_block + partition_idx * PAGED_ATTENTION_BLOCKS_PER_PARTITION;
 
         for (uint block_num = block_start_idx; block_num < block_end_idx; block_num++) {
             const uint head_idx = head_num_idx / KV_HEADS_GROUP_SIZE;
             const uint block_offset = block_indices[start_block_idx + block_num] * KV_HEADS_NUM * ADJUSTED_V_HEAD_SIZE * PAGED_ATTENTION_BLOCK_SIZE + head_idx * ADJUSTED_V_HEAD_SIZE * PAGED_ATTENTION_BLOCK_SIZE;
 
             const uint value_offset = block_offset + head_size_idx;
+
 
 #if IS_KV_COMPRESSED
             const uint packed_block_offset = block_indices[start_block_idx + block_num] * KV_HEADS_NUM * phys_adjusted_v_head_size * PAGED_ATTENTION_BLOCK_SIZE
@@ -679,7 +774,7 @@ KERNEL(pa_sdpa_opt)(
             INPUT0_TYPE comp_zp = my_token_comp_ptr[1];
 #else
             const uint value_comp_offset = packed_block_offset + phys_v_head_size * PAGED_ATTENTION_BLOCK_SIZE;
-            INPUT0_TYPE* value_comp_ptr = value_cache + value_comp_offset;
+            INPUT0_TYPE* value_comp_ptr = (INPUT0_TYPE*)(value_cache + value_comp_offset);
             INPUT0_TYPE comp_scale = value_comp_ptr[0 + sglid];
             INPUT0_TYPE comp_zp = value_comp_ptr[PAGED_ATTENTION_BLOCK_SIZE + sglid];
 #endif
@@ -691,6 +786,7 @@ KERNEL(pa_sdpa_opt)(
             #define VALUE_BLOCK MAKE_VECTOR_TYPE(INPUT2_TYPE, VALUE_VEC_SIZE)
             #define VALUE_BLOCK_UNCOMPRESSED MAKE_VECTOR_TYPE(INPUT0_TYPE, VALUE_VEC_SIZE)
             #define TO_VALUE_UNCOMPRESSED_TYPE(val) CAT(convert_, VALUE_UNCOMPRESSED)(val)
+            #define TO_VALUE_BLOCK_UNCOMPRESSED_TYPE(v) CAT(convert_, VALUE_BLOCK_UNCOMPRESSED)(v)
 
 
 #ifdef USE_DUAL_NIBBLE_V_OPT
@@ -754,7 +850,7 @@ KERNEL(pa_sdpa_opt)(
                 value_vals[i] = (TO_VALUE_UNCOMPRESSED_TYPE(v_vals_packed[i]) - sub_group_broadcast(comp_zp, i)) * sub_group_broadcast(comp_scale, i);
             }
 #else
-            VALUE_BLOCK value_vals = v_vals_packed;
+            VALUE_BLOCK_UNCOMPRESSED value_vals = TO_VALUE_BLOCK_UNCOMPRESSED_TYPE(v_vals_packed);
 #endif
 
             unroll_for (uint q_idx = 0; q_idx < QUERIES_PER_WI; q_idx++) {
@@ -814,7 +910,7 @@ KERNEL(pa_sdpa_opt)(
             INPUT0_TYPE comp_zp = my_token_comp_ptr[1];
 #elif IS_KV_COMPRESSED && !IS_INT4_COMPRESSED
             const uint value_comp_offset = block_offset + V_HEAD_SIZE * PAGED_ATTENTION_BLOCK_SIZE;
-            INPUT0_TYPE* value_comp_ptr = value_cache + value_comp_offset;
+            INPUT0_TYPE* value_comp_ptr = (INPUT0_TYPE*)(value_cache + value_comp_offset);
             INPUT0_TYPE comp_scale = value_comp_ptr[0 + sglid];
             INPUT0_TYPE comp_zp = value_comp_ptr[PAGED_ATTENTION_BLOCK_SIZE + sglid];
 #endif
@@ -898,7 +994,7 @@ KERNEL(pa_sdpa_opt)(
 #endif
 
 #ifdef USE_DUAL_NIBBLE_V_OPT
-        if (seq_len > SEQ_LEN_PARTITION_SIZE) {
+        if (effective_seq_len > SEQ_LEN_PARTITION_SIZE && total_partitions_num > 1) {
             unroll_for (uint q_idx = 0; q_idx < HEADS_PER_WI; q_idx++) {
 #if HEADS_LEFTOVERS_NUM > 0
                 if (q_idx >= iter_heads_num)
@@ -925,7 +1021,7 @@ KERNEL(pa_sdpa_opt)(
             }
         }
 #else  // !USE_DUAL_NIBBLE_V_OPT
-        if (seq_len > SEQ_LEN_PARTITION_SIZE) {
+        if (effective_seq_len > SEQ_LEN_PARTITION_SIZE && total_partitions_num > 1) {
             unroll_for (uint q_idx = 0; q_idx < HEADS_PER_WI; q_idx++) {
 #if HEADS_LEFTOVERS_NUM > 0
                 if (q_idx >= iter_heads_num)
@@ -975,9 +1071,15 @@ KERNEL(pa_sdpa_opt)(
 
 REQD_SUB_GROUP_SIZE(SUBGROUP_SIZE)
 KERNEL(pa_sdpa_finalization_stage)(
+#if HAS_TOKEN_TYPE_IDS && MULTI_TOKENS_PROCESSING
+    OPTIONAL_SHAPE_INFO_ARG
+#endif
     const __global INPUT3_TYPE* past_lens,
 #if MULTI_TOKENS_PROCESSING
     const __global INPUT6_TYPE* subsequence_begins,
+#endif
+#if HAS_TOKEN_TYPE_IDS && MULTI_TOKENS_PROCESSING
+    const __global int* token_type_ids,
 #endif
     __global OUTPUT_TYPE* output,
 #if PAGED_ATTENTION_SCORES_OUTPUT
@@ -1002,14 +1104,29 @@ KERNEL(pa_sdpa_finalization_stage)(
 #if MULTI_TOKENS_PROCESSING
     const int subsequence_idx = gws_subseq_mapping[seq_idx];
     const int subsequence_begin = subsequence_begins[subsequence_idx];
+#if HAS_TOKEN_TYPE_IDS
+    // same as the main kernel
+    uint seq_len = past_lens[subsequence_idx] + 1 + (seq_idx - subsequence_begin);
+    if (TT_PRESENT && token_type_ids[seq_idx] == 1) {
+        const int subsequence_end = subsequence_begins[subsequence_idx + 1];
+        seq_len = past_lens[subsequence_idx] + (FUNC_CALL(pa_bidir_group_end)(token_type_ids, seq_idx, subsequence_end) - subsequence_begin);
+    }
+#else
     const uint seq_len = past_lens[subsequence_idx] + 1 + (seq_idx - subsequence_begin);
+#endif
 #else
     const uint seq_len = past_lens[seq_idx] + 1;
 #endif
 
-    const uint num_of_partitions = CEIL_DIV(seq_len, SEQ_LEN_PARTITION_SIZE);
+#if SWA_BLOCK_SKIP_ENABLED && !MULTI_TOKENS_PROCESSING
+    const uint swa_start_block = (seq_len > SLIDING_WINDOW_SIZE) ? ((seq_len - SLIDING_WINDOW_SIZE) / PAGED_ATTENTION_BLOCK_SIZE) : 0;
+    const uint effective_seq_len = seq_len - swa_start_block * PAGED_ATTENTION_BLOCK_SIZE;
+#else
+    const uint effective_seq_len = seq_len;
+#endif
+    const uint num_of_partitions = min((uint)CEIL_DIV(effective_seq_len, SEQ_LEN_PARTITION_SIZE), total_partitions_num);
 
-    if (seq_len <= SEQ_LEN_PARTITION_SIZE) {
+    if (num_of_partitions <= 1) {
         /* Short path, no need any actions for currently processing sequence */
         return;
     } else if (num_of_partitions <= SUBGROUP_SIZE * REG_VERSION_MAX_VALUES_PER_WI) {
@@ -1150,7 +1267,7 @@ KERNEL(pa_sdpa_scores_calculation)(
     const int subsequence_end = subsequence_begins[subsequence_idx + 1];
     const uint seq_len = (subsequence_end - subsequence_begin) + past_lens[subsequence_idx];
 
-    const uint num_of_partitions = CEIL_DIV(seq_len, partition_size);
+    const uint num_of_partitions = min((uint)CEIL_DIV(seq_len, partition_size), max_partitions_num);
 
     if (partition_idx >= num_of_partitions)
         return;
@@ -1303,4 +1420,69 @@ KERNEL(pa_sdpa_scores_calculation)(
 }
 
 #undef MAX_PARTITIONS_NUM
+#endif
+
+#ifdef TT_BOUNDS_STAGE
+/* Per-token bidirectional group bounds from token_type_ids, consumed by sdpa_micro (USE_TT_BOUNDS).
+   One work-group of TT_BOUNDS_WG work-items per subsequence. For token u (index among the subsequence's new tokens):
+   bounds[2 * (subsequence_begin + u)]     = first index of its type-1 run,
+   bounds[2 * (subsequence_begin + u) + 1] = last index of its type-1 run (inclusive).
+   Text tokens, and every token when token_type_ids is empty, get the empty range (1, 0). */
+#define TT_BOUNDS_WG 256
+__attribute__((reqd_work_group_size(TT_BOUNDS_WG, 1, 1)))
+KERNEL(pa_tt_bounds)(
+    const __global int* subsequence_begins,
+    const __global int* token_type_ids,
+    __global int* bounds,
+    int num_seqs,
+    int tt_count) {
+    const int s = get_group_id(0);
+    if (s >= num_seqs) {
+        return;
+    }
+    const int lid = get_local_id(0);
+    const int b = subsequence_begins[s];
+    const int n = subsequence_begins[s + 1] - b;
+
+    /* run begin = running max of run-start indices */
+    int carry = -1;
+    for (int c0 = 0; c0 < n; c0 += TT_BOUNDS_WG) {
+        const int u = c0 + lid;
+        int tt = 0;
+        int start = -1;
+        if (u < n && tt_count > 0) {
+            tt = token_type_ids[b + u];
+            if (tt == 1 && (u == 0 || token_type_ids[b + u - 1] != 1)) {
+                start = u;
+            }
+        }
+        const int pm = max(work_group_scan_inclusive_max(start), carry);
+        carry = max(carry, work_group_reduce_max(start));
+        if (u < n) {
+            bounds[2 * (b + u)] = (tt == 1) ? pm : 1;
+        }
+    }
+
+    /* run end = running min of run-end indices, scanning the chunks from the back (lane order reversed) */
+    const int big = 0x7fffffff;
+    int carry_end = big;
+    const int last_chunk = ((n + TT_BOUNDS_WG - 1) / TT_BOUNDS_WG - 1) * TT_BOUNDS_WG;
+    for (int c0 = last_chunk; c0 >= 0; c0 -= TT_BOUNDS_WG) {
+        const int u = c0 + (TT_BOUNDS_WG - 1 - lid);
+        int tt = 0;
+        int end = big;
+        if (u < n && tt_count > 0) {
+            tt = token_type_ids[b + u];
+            if (tt == 1 && (u == n - 1 || token_type_ids[b + u + 1] != 1)) {
+                end = u;
+            }
+        }
+        const int sm = min(work_group_scan_inclusive_min(end), carry_end);
+        carry_end = min(carry_end, work_group_reduce_min(end));
+        if (u < n) {
+            bounds[2 * (b + u) + 1] = (tt == 1) ? sm : 0;
+        }
+    }
+}
+#undef TT_BOUNDS_WG
 #endif

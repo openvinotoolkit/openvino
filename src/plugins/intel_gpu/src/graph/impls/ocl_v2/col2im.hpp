@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <memory>
 #include <utility>
 
@@ -39,17 +40,16 @@ struct Col2Im : public ImplementationManager {
             return false;
         }
 
-        for (auto& input : node.get_input_layouts()) {
-            if (input.data_padding)
+        for (const auto& input : node.get_input_layouts()) {
+            if (input.data_padding) {
                 return false;
+            }
         }
 
-        for (auto& output : node.get_output_layouts()) {
-            if (output.data_padding)
-                return false;
-        }
-
-        return true;
+        const auto& output_layouts = node.get_output_layouts();
+        return std::all_of(output_layouts.begin(), output_layouts.end(), [](const auto& output) {
+            return !output.data_padding;
+        });
     }
 };
 

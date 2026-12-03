@@ -14,13 +14,16 @@
 #include "openvino/op/convolution.hpp"
 #include "openvino/op/divide.hpp"
 #include "openvino/op/fake_quantize.hpp"
+#include "openvino/op/identity.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/mvn.hpp"
 #include "openvino/op/parameter.hpp"
+#include "openvino/op/relu.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/shape_of.hpp"
 #include "openvino/op/softmax.hpp"
+#include "openvino/op/split.hpp"
 #include "openvino/op/subtract.hpp"
 
 namespace ov {
@@ -28,29 +31,32 @@ namespace builder {
 namespace subgraph {
 ov::Output<ov::Node> QDQStrippingFunction::build_fq(const ov::Output<ov::Node>& input,
                                                     const QuantizationParams& qp,
-                                                    size_t levels) {
+                                                    size_t levels,
+                                                    bool mixed_precision) {
+    auto out_precision = mixed_precision ? ov::element::f16 : ov::element::f32;
     auto il = ov::op::v0::Constant::create(ov::element::f32, {}, {qp.i_l});
     auto ih = ov::op::v0::Constant::create(ov::element::f32, {}, {qp.i_h});
-    auto ol = ov::op::v0::Constant::create(ov::element::f32, {}, {qp.o_l});
-    auto oh = ov::op::v0::Constant::create(ov::element::f32, {}, {qp.o_h});
+    auto ol = ov::op::v0::Constant::create(out_precision, {}, {qp.o_l});
+    auto oh = ov::op::v0::Constant::create(out_precision, {}, {qp.o_h});
     return std::make_shared<ov::op::v0::FakeQuantize>(input, il, ih, ol, oh, levels);
 }
 
 ov::Output<ov::Node> QDQStrippingFunction::build_dq(const ov::Output<ov::Node>& input,
                                                     const ov::element::Type& quantization_precision,
                                                     const QuantizationParams& qp,
-                                                    bool convert_on_zero_point) {
+                                                    bool convert_on_zero_point,
+                                                    const ov::element::Type& float_precision) {
     std::shared_ptr<ov::Node> sub;
     if (convert_on_zero_point) {
         auto act_zero_point = ov::op::v0::Constant::create(quantization_precision, {}, {qp.zero_point});
-        auto act_zp_convert = std::make_shared<ov::op::v0::Convert>(act_zero_point, ov::element::f32);
+        auto act_zp_convert = std::make_shared<ov::op::v0::Convert>(act_zero_point, float_precision);
         sub = std::make_shared<ov::op::v1::Subtract>(input, act_zp_convert);
     } else {
-        auto act_zero_point = ov::op::v0::Constant::create(ov::element::f32, {}, {qp.zero_point});
+        auto act_zero_point = ov::op::v0::Constant::create(float_precision, {}, {qp.zero_point});
         sub = std::make_shared<ov::op::v1::Subtract>(input, act_zero_point);
     }
     float scale_value = (qp.i_h - qp.i_l) / (qp.o_h - qp.o_l);
-    auto act_scale = ov::op::v0::Constant::create(ov::element::f32, {}, {scale_value});
+    auto act_scale = ov::op::v0::Constant::create(float_precision, {}, {scale_value});
     return std::make_shared<ov::op::v1::Multiply>(sub, act_scale);
 }
 
@@ -598,6 +604,134 @@ std::shared_ptr<ov::Model> QDQStrippingFunction::build_forward_bias_pattern_ref(
         std::make_shared<ov::op::v6::MVN>(matmul2_biased, reduction_axes, true, 1e-3f, ov::op::MVNEpsMode::INSIDE_SQRT);
     return std::make_shared<ov::Model>(ov::OutputVector{mvn}, params, "QDQStripping");
 }
+
+std::shared_ptr<ov::Model> QDQStrippingFunction::build_mixed_precision_pattern(
+    const ov::PartialShape& input_shape,
+    const ov::element::Type& quantization_precision) {
+    ov::ParameterVector params{std::make_shared<ov::op::v0::Parameter>(ov::element::f32, input_shape)};
+    static const std::unordered_map<ov::element::Type_t, QuantizationParams>
+        quantization_params{
+            {ov::element::Type_t::u8, {0.f, 10.f, 0.f, 255.f, 0}},
+            {ov::element::Type_t::i8, {-5.0000762939453125f, 4.9999237060546875f, -128.f, 127.f, 0}},
+        };
+
+    const auto& q_params = quantization_params.at(quantization_precision);
+    auto input_fq = build_fq(params[0], q_params, 256, true);
+
+    auto input_convert1 = std::make_shared<ov::op::v0::Convert>(input_fq, quantization_precision);
+    auto input_convert2 = std::make_shared<ov::op::v0::Convert>(input_convert1, ov::element::f16);
+
+    size_t seed = 1;
+    auto input_dequantized = build_dq(input_convert2, quantization_precision, q_params, false, ov::element::f16);
+
+    ov::test::utils::InputGenerateData weights_gen_data;
+    weights_gen_data.seed = seed;
+    auto weight_quantized =
+        ov::test::utils::make_constant(ov::element::i8, ov::Shape{32, 3, 3, 3}, weights_gen_data);
+    auto weight_convert = std::make_shared<ov::op::v0::Convert>(weight_quantized, ov::element::f16);
+    auto weight_scale = ov::test::utils::make_constant(ov::element::f16, {}, std::vector<float>{1e-4f});
+    auto weight_dequantized = std::make_shared<ov::op::v1::Multiply>(weight_convert, weight_scale);
+
+    auto conv = std::make_shared<ov::op::v1::Convolution>(input_dequantized,
+                                                          weight_dequantized,
+                                                          ov::Strides{1, 1},
+                                                          ov::CoordinateDiff{1, 1},
+                                                          ov::CoordinateDiff{1, 1},
+                                                          ov::Strides{1, 1});
+
+    ov::test::utils::InputGenerateData bias_gen_data(-2.0, 4, 100, seed++);
+    auto bias_const = ov::test::utils::make_constant(ov::element::f16, ov::Shape{1, 32, 1, 1}, bias_gen_data);
+    auto conv_biased = std::make_shared<ov::op::v1::Add>(conv, bias_const);
+
+    return std::make_shared<ov::Model>(ov::OutputVector{conv_biased}, params, "QDQStripping");
+}
+
+std::shared_ptr<ov::Model> QDQStrippingFunction::build_mixed_precision_pattern_ref(const ov::PartialShape& input_shape,
+                                                                                   bool need_weights_adjustment) {
+    ov::ParameterVector params{std::make_shared<ov::op::v0::Parameter>(ov::element::f32, input_shape)};
+    auto input_convert = std::make_shared<ov::op::v0::Convert>(params[0], ov::element::f16);
+
+    size_t seed = 1;
+    ov::test::utils::InputGenerateData weights_gen_data;
+    weights_gen_data.seed = seed;
+    auto weight_quantized =
+        ov::test::utils::make_constant(ov::element::i8, ov::Shape{32, 3, 3, 3}, weights_gen_data);
+    auto weight_convert = std::make_shared<ov::op::v0::Convert>(weight_quantized, ov::element::f16);
+    auto weight_scale = ov::test::utils::make_constant(ov::element::f16, {}, std::vector<float>{1e-4f});
+    auto weight_dequantized = std::make_shared<ov::op::v1::Multiply>(weight_convert, weight_scale);
+
+    auto conv = std::make_shared<ov::op::v1::Convolution>(input_convert,
+                                                          weight_dequantized,
+                                                          ov::Strides{1, 1},
+                                                          ov::CoordinateDiff{1, 1},
+                                                          ov::CoordinateDiff{1, 1},
+                                                          ov::Strides{1, 1});
+
+    ov::test::utils::InputGenerateData bias_gen_data(-2.0, 4, 100, seed++);
+    auto bias_const = ov::test::utils::make_constant(ov::element::f16, ov::Shape{1, 32, 1, 1}, bias_gen_data);
+    auto conv_biased = std::make_shared<ov::op::v1::Add>(conv, bias_const);
+
+    return std::make_shared<ov::Model>(ov::OutputVector{conv_biased}, params, "QDQStripping");
+}
+
+namespace {
+QuantizationParams get_fq_on_model_output_qp(const ov::element::Type& quantization_precision) {
+    static const std::unordered_map<ov::element::Type_t, QuantizationParams> quantization_params{
+        {ov::element::Type_t::u16, {0.f, 10.f, 0.f, 65535.f, 0}},
+        {ov::element::Type_t::i16, {-5.0000762939453125f, 4.9999237060546875f, -32768.f, 32767.f, 0}},
+    };
+    return quantization_params.at(quantization_precision);
+}
+}  // namespace
+
+std::shared_ptr<ov::Model> QDQStrippingFunction::build_fq_on_model_output_pattern(
+    const ov::PartialShape& input_shape,
+    const ov::element::Type& quantization_precision) {
+    auto param = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, input_shape);
+    const auto qp = get_fq_on_model_output_qp(quantization_precision);
+    auto qdq = [&](const ov::Output<ov::Node>& input) {
+        auto fq = build_fq(input, qp);
+        auto convert1 = std::make_shared<ov::op::v0::Convert>(fq, quantization_precision);
+        auto convert2 = std::make_shared<ov::op::v0::Convert>(convert1, ov::element::f32);
+        return build_dq(convert2, quantization_precision, qp);
+    };
+
+    // Parameter -> QDQ -> output: FQ is replaced with Identity
+    auto param_qdq = qdq(param);
+
+    // Mul -> QDQ -> output: FQ is removed
+    auto half = ov::op::v0::Constant::create(ov::element::f32, {}, {0.5f});
+    auto mul = std::make_shared<ov::op::v1::Multiply>(param, half);
+    auto mul_qdq = qdq(mul);
+
+    // output -> QDQ -> output: FQ is replaced with Identity, and Relu must use it as well
+    auto output_qdq = qdq(mul_qdq);
+    auto relu = std::make_shared<ov::op::v0::Relu>(output_qdq);
+
+    // Split (multi-output) -> QDQ -> output: FQ is replaced with Identity
+    auto split = std::make_shared<ov::op::v1::Split>(param, ov::op::v0::Constant::create(ov::element::i64, {}, {2}), 2);
+    auto split_qdq = qdq(split->output(0));
+
+    ov::OutputVector outputs{param_qdq, mul_qdq, output_qdq, relu, split_qdq, split->output(1)};
+    return std::make_shared<ov::Model>(outputs, ov::ParameterVector{param}, "QDQStripping");
+}
+
+std::shared_ptr<ov::Model> QDQStrippingFunction::build_fq_on_model_output_pattern_ref(
+    const ov::PartialShape& input_shape) {
+    auto param = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, input_shape);
+
+    auto param_identity = std::make_shared<ov::op::v16::Identity>(param);
+    auto half = ov::op::v0::Constant::create(ov::element::f32, {}, {0.5f});
+    auto mul = std::make_shared<ov::op::v1::Multiply>(param, half);
+    auto output_identity = std::make_shared<ov::op::v16::Identity>(mul);
+    auto relu = std::make_shared<ov::op::v0::Relu>(output_identity);
+    auto split = std::make_shared<ov::op::v1::Split>(param, ov::op::v0::Constant::create(ov::element::i64, {}, {2}), 2);
+    auto split_identity = std::make_shared<ov::op::v16::Identity>(split->output(0));
+
+    ov::OutputVector outputs{param_identity, mul, output_identity, relu, split_identity, split->output(1)};
+    return std::make_shared<ov::Model>(outputs, ov::ParameterVector{param}, "QDQStripping");
+}
+
 }  // namespace subgraph
 }  // namespace builder
 }  // namespace ov

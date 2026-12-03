@@ -2,19 +2,22 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include "intel_gpu/runtime/layout.hpp"
-#include "test_utils.h"
-#include "random_generator.hpp"
-
-#include <intel_gpu/primitives/input_layout.hpp>
+#include <cstring>
+#include <intel_gpu/primitives/data.hpp>
 #include <intel_gpu/primitives/eltwise.hpp>
 #include <intel_gpu/primitives/gather.hpp>
+#include <intel_gpu/primitives/input_layout.hpp>
 #include <intel_gpu/primitives/reorder.hpp>
 #include <intel_gpu/primitives/reshape.hpp>
-#include <intel_gpu/primitives/data.hpp>
 
+#include "eltwise/eltwise_kernel_blocked_opt.h"
+#include "eltwise/eltwise_kernel_vload8.h"
 #include "eltwise_inst.h"
+#include "intel_gpu/runtime/layout.hpp"
+#include "openvino/core/type/bfloat16.hpp"
+#include "random_generator.hpp"
 #include "reshape_inst.h"
+#include "test_utils.h"
 
 using namespace cldnn;
 using namespace ::tests;
@@ -153,7 +156,7 @@ void generic_eltwise_test(cldnn::format test_input_fmt, int input_b, int input_f
         << "input_padding_x = " << input_padding_x << std::endl
         << "output_padding_y = " << output_padding_y << std::endl
         << "output_padding_x = " << output_padding_x << std::endl
-        << "type = " << (sizeof(T) == 2 ? "float16" : "float32") << std::endl;
+        << "type = " << (std::is_same<T, ov::float16>::value ? "float16" : (std::is_same<T, ov::bfloat16>::value ? "bfloat16" : "float32")) << std::endl;
 }
 
 void run_eltwise_generic_test(cldnn::eltwise_mode mode) {
@@ -1343,6 +1346,91 @@ TEST(eltwise_gpu_f32, isnan_in1_float_out1_int) {
     }
 }
 
+// Maximum/Minimum must follow the OpenVINO reference (std::max/std::min):
+// max(a, b) == ((a < b) ? b : a) and min(a, b) == ((b < a) ? b : a), so a NaN
+// in the first operand propagates to the output while a NaN in the second
+// operand loses to the finite first operand. OpenCL fmax/fmin return the
+// non-NaN operand in both orders and silently dropped NaN (ticket 37730).
+template <typename T>
+void run_extremum_nan_propagation_test(cldnn::eltwise_mode mode) {
+    auto& engine = get_test_engine();
+
+    const auto nan = std::numeric_limits<float>::quiet_NaN();
+    const std::vector<float> in0 = {nan, 1.f, nan, 2.f, nan, 1.f, nan, 2.f,
+                                    nan, 1.f, nan, 2.f, nan, 1.f, nan, 2.f};
+    const std::vector<float> in1 = {1.5f, 1.5f, 1.5f, 1.5f,
+                                    -1.5f, -1.5f, -1.5f, -1.5f,
+                                    nan, nan, nan, nan,
+                                    1.f, 3.f, 0.5f, 2.5f};
+
+    std::vector<float> expected;
+    expected.reserve(in0.size());
+    for (size_t i = 0; i < in0.size(); ++i) {
+        const float a = in0[i];
+        const float b = in1[i];
+        expected.push_back(mode == eltwise_mode::max ? (a < b ? b : a) : (b < a ? b : a));
+    }
+
+    std::vector<T> buf0, buf1;
+    for (size_t i = 0; i < in0.size(); ++i) {
+        buf0.push_back(static_cast<T>(in0[i]));
+        buf1.push_back(static_cast<T>(in1[i]));
+    }
+
+    auto input1 = engine.allocate_memory({ ov::element::from<T>(), format::bfyx, { 1, 4, 1, 4 } });
+    auto input2 = engine.allocate_memory({ ov::element::from<T>(), format::bfyx, { 1, 4, 1, 4 } });
+    set_values(input1, buf0);
+    set_values(input2, buf1);
+
+    topology topology;
+    topology.add(input_layout("input1", input1->get_layout()));
+    topology.add(input_layout("input2", input2->get_layout()));
+    topology.add(eltwise("eltwise", { input_info("input1"), input_info("input2") }, mode, DEFAULT_BROADCAST_SPEC));
+
+    network network(engine, topology, get_test_default_config(engine));
+    network.set_input_data("input1", input1);
+    network.set_input_data("input2", input2);
+
+    const auto outputs = network.execute();
+    ASSERT_EQ(outputs.size(), size_t(1));
+    ASSERT_EQ(outputs.begin()->first, "eltwise");
+
+    const auto output = outputs.at("eltwise").get_memory();
+    const cldnn::mem_lock<T, mem_lock_type::read> output_ptr(output, get_test_stream());
+
+    for (size_t i = 0; i < expected.size(); ++i) {
+        if (std::isnan(expected[i])) {
+            ASSERT_TRUE(std::isnan(static_cast<float>(output_ptr[i]))) << "at index " << i << ": expected NaN";
+        } else {
+            ASSERT_TRUE(floating_point_equal(static_cast<T>(expected[i]), output_ptr[i])) << "at index " << i;
+        }
+    }
+}
+
+TEST(eltwise_gpu_f32, nan_propagation_max) {
+    run_extremum_nan_propagation_test<float>(eltwise_mode::max);
+}
+
+TEST(eltwise_gpu_f32, nan_propagation_min) {
+    run_extremum_nan_propagation_test<float>(eltwise_mode::min);
+}
+
+TEST(eltwise_gpu_f16, nan_propagation_max) {
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_fp16) {
+        GTEST_SKIP() << "float16 combinations are skipped (cl_khr_fp16 is not supported).";
+    }
+    run_extremum_nan_propagation_test<ov::float16>(eltwise_mode::max);
+}
+
+TEST(eltwise_gpu_f16, nan_propagation_min) {
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_fp16) {
+        GTEST_SKIP() << "float16 combinations are skipped (cl_khr_fp16 is not supported).";
+    }
+    run_extremum_nan_propagation_test<ov::float16>(eltwise_mode::min);
+}
+
 TEST(eltwise_gpu_f32, dynamic_kernel_no_broadcast) {
     auto& engine = get_test_engine();
 
@@ -1400,15 +1488,23 @@ TEST(eltwise_gpu_f32, dynamic_kernel_no_broadcast) {
     }
 }
 
-TEST(eltwise_gpu_f32, dynamic_kernel_broadcast) {
+struct eltwise_dynamic_broadcast_params {
+    format::type input_format;
+    std::vector<float> expected_output;
+};
+
+class eltwise_gpu_f32_dynamic_kernel_broadcast : public ::testing::TestWithParam<eltwise_dynamic_broadcast_params> {};
+
+TEST_P(eltwise_gpu_f32_dynamic_kernel_broadcast, basic) {
+    const auto& p = GetParam();
     auto& engine = get_test_engine();
 
     ov::Shape in1_shape = {2, 2, 2, 2};
     ov::Shape in2_shape = {1, 2, 1, 1};
-    auto in1_layout = layout{ov::PartialShape::dynamic(in1_shape.size()), data_types::f32, format::bfyx};
-    auto in2_layout = layout{ov::PartialShape::dynamic(in2_shape.size()), data_types::f32, format::bfyx};
-    auto in1_mem_layout = layout{ov::PartialShape(in1_shape), data_types::f32, format::bfyx};
-    auto in2_mem_layout = layout{ov::PartialShape(in2_shape), data_types::f32, format::bfyx};
+    auto in1_layout = layout{ov::PartialShape::dynamic(in1_shape.size()), data_types::f32, p.input_format};
+    auto in2_layout = layout{ov::PartialShape::dynamic(in2_shape.size()), data_types::f32, p.input_format};
+    auto in1_mem_layout = layout{ov::PartialShape(in1_shape), data_types::f32, p.input_format};
+    auto in2_mem_layout = layout{ov::PartialShape(in2_shape), data_types::f32, p.input_format};
     auto input1 = engine.allocate_memory(in1_mem_layout);
     auto input2 = engine.allocate_memory(in2_mem_layout);
 
@@ -1443,18 +1539,33 @@ TEST(eltwise_gpu_f32, dynamic_kernel_broadcast) {
     ASSERT_EQ(outputs.begin()->first, "eltwise");
 
     auto output = outputs.at("eltwise").get_memory();
-
-    float answers[16] = { 1.5f,  0.5f, 5.5f, 2.f,
-                          1.5f, -0.5f, 5.5f, 4.7f,
-                          3.5f,  1.0f, 7.5f, 12.5f,
-                          3.5f, -1.0f, 7.5f, 7.5f };
+    ASSERT_EQ(output->get_layout().format, p.input_format);
 
     cldnn::mem_lock<float, mem_lock_type::read> output_ptr(output, get_test_stream());
 
-    for (int i = 0; i < 16; i++) {
-        ASSERT_TRUE(are_equal(answers[i], output_ptr[i]));
+    ASSERT_EQ(output_ptr.size(), p.expected_output.size());
+    for (size_t i = 0; i < p.expected_output.size(); i++) {
+        ASSERT_TRUE(are_equal(p.expected_output[i], output_ptr[i])) << "i=" << i;
     }
 }
+
+INSTANTIATE_TEST_SUITE_P(eltwise_gpu_f32,
+                         eltwise_gpu_f32_dynamic_kernel_broadcast,
+                         ::testing::Values(eltwise_dynamic_broadcast_params{format::bfyx,
+                                                                            {1.5f,  0.5f, 5.5f, 2.f,
+                                                                             1.5f, -0.5f, 5.5f, 4.7f,
+                                                                             3.5f,  1.0f, 7.5f, 12.5f,
+                                                                             3.5f, -1.0f, 7.5f, 7.5f}},
+                                           // byxf buffer order: features are innermost, so input2 is added alternately
+                                           eltwise_dynamic_broadcast_params{format::byxf,
+                                                                            {1.5f, -0.5f, 5.5f, 1.f,
+                                                                             2.5f, -0.5f, 6.5f, 4.7f,
+                                                                             3.5f,  0.f,  7.5f, 11.5f,
+                                                                             4.5f, -1.0f, 8.5f, 7.5f}}),
+                         [](const ::testing::TestParamInfo<eltwise_dynamic_broadcast_params>& info) {
+                             return format(info.param.input_format).to_string();
+                         });
+
 
 TEST(eltwise_gpu_f32, dynamic_kernel_broadcast_mixed_ranks_3d_2d) {
     auto& engine = get_test_engine();
@@ -1635,6 +1746,42 @@ TEST(eltwise_cpu_impl_f32, dynamic_kernel_broadcast_mixed_ranks_5d_2d) {
     }
 }
 
+TEST(eltwise_cpu_impl, multiply_mixed_f32_f16) {
+    auto& engine = get_test_engine();
+
+    const auto input_layout_f32 = layout{{1, 1, 1, 4}, data_types::f32, format::bfyx};
+    const auto input_layout_f16 = layout{{1, 1, 1, 4}, data_types::f16, format::bfyx};
+    auto input_f32 = engine.allocate_memory(input_layout_f32);
+    auto input_f16 = engine.allocate_memory(input_layout_f16);
+
+    topology topology;
+    topology.add(input_layout("input_f32", input_layout_f32));
+    topology.add(input_layout("input_f16", input_layout_f16));
+    topology.add(eltwise("eltwise",
+                         {input_info("input_f32"), input_info("input_f16")},
+                         eltwise_mode::prod,
+                         data_types::f32));
+
+    set_values(input_f32, {1.f, 2.f, 3.f, 4.f});
+    set_values(input_f16, {ov::float16(0.5f), ov::float16(1.5f), ov::float16(2.f), ov::float16(4.f)});
+
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::force_implementations(
+        ov::intel_gpu::ImplForcingMap{{"eltwise", {format::bfyx, "", impl_types::cpu}}}));
+    network network(engine, topology, config);
+    network.set_input_data("input_f32", input_f32);
+    network.set_input_data("input_f16", input_f16);
+
+    auto outputs = network.execute();
+    auto output = outputs.at("eltwise").get_memory();
+    cldnn::mem_lock<float, mem_lock_type::read> output_ptr(output, get_test_stream());
+
+    const std::vector<float> expected = {0.5f, 3.f, 6.f, 16.f};
+    ASSERT_EQ(output->count(), expected.size());
+    for (size_t i = 0; i < expected.size(); i++) {
+        ASSERT_EQ(output_ptr[i], expected[i]);
+    }
+}
 
 // This pattern occurs wrong output index due to miss the dyn_pad offset calculation.
 //
@@ -2840,6 +2987,82 @@ TEST(eltwise_gpu_int, div_gather_fusing) {
     }
 }
 
+TEST(eltwise_gpu_int, python_division) {
+    auto& engine = get_test_engine();
+
+    auto input1 = engine.allocate_memory({data_types::i32, format::bfyx, tensor{4, 1, 1, 1}});
+    auto input2 = engine.allocate_memory({data_types::i32, format::bfyx, tensor{4, 1, 1, 1}});
+
+    set_values(input1, {-5, 5, -5, 5});
+    set_values(input2, {2, -2, -2, 2});
+
+    topology topology;
+    topology.add(input_layout("input1", input1->get_layout()));
+    topology.add(input_layout("input2", input2->get_layout()));
+    topology.add(eltwise("eltwise",
+                         {input_info("input1"), input_info("input2")},
+                         eltwise_mode::div,
+                         std::vector<float>(0),
+                         data_types::i32,
+                         DEFAULT_BROADCAST_SPEC,
+                         true));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    network network(engine, topology, config);
+
+    network.set_input_data("input1", input1);
+    network.set_input_data("input2", input2);
+
+    auto outputs = network.execute();
+
+    auto output = outputs.at("eltwise").get_memory();
+    cldnn::mem_lock<int32_t, mem_lock_type::read> output_ptr(output, get_test_stream());
+
+    const std::vector<int32_t> expected = {-3, -3, 2, 2};
+
+    for (size_t i = 0; i < expected.size(); ++i) {
+        ASSERT_EQ(expected[i], output_ptr[i]);
+    }
+}
+
+TEST(eltwise_gpu_int, python_division_i16) {
+    auto& engine = get_test_engine();
+
+    auto input1 = engine.allocate_memory({data_types::i16, format::bfyx, tensor{4, 1, 1, 1}});
+    auto input2 = engine.allocate_memory({data_types::i16, format::bfyx, tensor{4, 1, 1, 1}});
+
+    set_values(input1, {int16_t(-5), int16_t(5), int16_t(-5), int16_t(5)});
+    set_values(input2, {int16_t(2), int16_t(-2), int16_t(-2), int16_t(2)});
+
+    topology topology;
+    topology.add(input_layout("input1", input1->get_layout()));
+    topology.add(input_layout("input2", input2->get_layout()));
+    topology.add(eltwise("eltwise",
+                         {input_info("input1"), input_info("input2")},
+                         eltwise_mode::div,
+                         std::vector<float>(0),
+                         data_types::i16,
+                         DEFAULT_BROADCAST_SPEC,
+                         true));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    network network(engine, topology, config);
+
+    network.set_input_data("input1", input1);
+    network.set_input_data("input2", input2);
+
+    auto outputs = network.execute();
+
+    auto output = outputs.at("eltwise").get_memory();
+    cldnn::mem_lock<int16_t, mem_lock_type::read> output_ptr(output, get_test_stream());
+
+    const std::vector<int16_t> expected = {int16_t(-3), int16_t(-3), 2, 2};
+
+    for (size_t i = 0; i < expected.size(); ++i) {
+        ASSERT_EQ(expected[i], output_ptr[i]);
+    }
+}
+
 TEST(eltwise_gpu_f32_int, basic_in4x4x4x4) {
     // Same params as in eltwise_gpu_f32, sub_basic_in4x4x4x4 but using int types for first input.
     //
@@ -3586,44 +3809,46 @@ TEST(eltwise_gpu_f32, broadcast_test_dim3_dim4) {
     }
 }
 
-TEST(eltwise_gpu_f16, fs_b_yx_fsv32_basic)
-{
-    // Inputs are 2x2x2x2
-    // Inputs:
-    //       B1          B2
-    //
-    //    1111 1112  2111 2112
-    //F1
-    //    1121 1122  2121 2122
-    //
-    //
-    //    1211 1212  2211 2212
-    //F2
-    //    1221 1222  2221 2222
+namespace {
+template <typename T>
+data_types get_eltwise_dt();
 
+template <>
+data_types get_eltwise_dt<ov::float16>() {
+    return data_types::f16;
+}
+
+template <>
+data_types get_eltwise_dt<ov::bfloat16>() {
+    return data_types::bf16;
+}
+
+void skip_if_no_fp16() {
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_fp16) {
+        GTEST_SKIP() << "float16 combinations are skipped (cl_khr_fp16 is not supported).";
+    }
+}
+
+template <typename T>
+void run_fs_b_yx_fsv32_basic_test() {
     tensor input_tensor(2, 2, 2, 2);
-    auto fp16_bfyx_2x2x2x2_input =
-    {
-        ov::float16(1111),ov::float16(1112),ov::float16(1121),ov::float16(1122),
-        ov::float16(1211),ov::float16(1212),ov::float16(1221),ov::float16(1222),
-        ov::float16(2111),ov::float16(2112),ov::float16(2121),ov::float16(2122),
-        ov::float16(2211),ov::float16(2212),ov::float16(2221),ov::float16(2222)
+    auto input_data = {
+        T(1111), T(1112), T(1121), T(1122),
+        T(1211), T(1212), T(1221), T(1222),
+        T(2111), T(2112), T(2121), T(2122),
+        T(2211), T(2212), T(2221), T(2222)
     };
 
     auto& engine = get_test_engine();
-    bool f16_supported = engine.get_device_info().supports_fp16;
-    if (!f16_supported) {
-        std::cout << "[ SKIPPED  ] float16 combinations are skipped (cl_khr_fp16 is not supported)." << std::endl;
-        return;
-    }
+    const auto dt = get_eltwise_dt<T>();
 
-    auto input1 = engine.allocate_memory({ data_types::f16,format::bfyx, input_tensor });
-    auto input2 = engine.allocate_memory({ data_types::f16,format::bfyx, input_tensor });
+    auto input1 = engine.allocate_memory({dt, format::bfyx, input_tensor});
+    auto input2 = engine.allocate_memory({dt, format::bfyx, input_tensor});
 
-    set_values(input1, fp16_bfyx_2x2x2x2_input);
-    set_values(input2, fp16_bfyx_2x2x2x2_input);
+    set_values(input1, input_data);
+    set_values(input2, input_data);
 
-    // GOLDEN BFYX ELTWISE
     topology golden_topology;
     golden_topology.add(input_layout("input1", input1->get_layout()));
     golden_topology.add(input_layout("input2", input2->get_layout()));
@@ -3635,160 +3860,227 @@ TEST(eltwise_gpu_f16, fs_b_yx_fsv32_basic)
 
     auto golden_outputs = golden_network.execute();
     auto golden_output = golden_outputs.at("eltwise").get_memory();
-    cldnn::mem_lock<ov::float16, mem_lock_type::read> golden_ptr(golden_output, get_test_stream());
-    // GOLDEN BFYX ELTWISE - END
-    // FS_B_YX_FSV32 ELTWISE
-    topology FSV32_topology;
-    FSV32_topology.add(input_layout("input1", input1->get_layout()));
-    FSV32_topology.add(input_layout("input2", input2->get_layout()));
-    FSV32_topology.add(reorder("reorder1", input_info("input1"), layout(data_types::f16, format::fs_b_yx_fsv32, input_tensor)));
-    FSV32_topology.add(reorder("reorder2", input_info("input2"), layout(data_types::f16, format::fs_b_yx_fsv32, input_tensor)));
-    FSV32_topology.add(eltwise("eltwise", input_info("reorder1"), input_info("reorder2"), eltwise_mode::sum));
-    FSV32_topology.add(reorder("reorderOutput", input_info("eltwise"), layout(data_types::f16, format::bfyx, input_tensor)));
+    cldnn::mem_lock<T, mem_lock_type::read> golden_ptr(golden_output, get_test_stream());
 
-    network FSV32_network(engine, FSV32_topology, get_test_default_config(engine));
-    FSV32_network.set_input_data("input1", input1);
-    FSV32_network.set_input_data("input2", input2);
+    topology fsv32_topology;
+    fsv32_topology.add(input_layout("input1", input1->get_layout()));
+    fsv32_topology.add(input_layout("input2", input2->get_layout()));
+    fsv32_topology.add(reorder("reorder1", input_info("input1"), layout(dt, format::fs_b_yx_fsv32, input_tensor)));
+    fsv32_topology.add(reorder("reorder2", input_info("input2"), layout(dt, format::fs_b_yx_fsv32, input_tensor)));
+    fsv32_topology.add(eltwise("eltwise", input_info("reorder1"), input_info("reorder2"), eltwise_mode::sum));
+    fsv32_topology.add(reorder("reorderOutput", input_info("eltwise"), layout(dt, format::bfyx, input_tensor)));
 
-    auto FSV32_outputs = FSV32_network.execute();
-    auto FSV32_output = FSV32_outputs.at("reorderOutput").get_memory();
-    cldnn::mem_lock<ov::float16, mem_lock_type::read> FSV32_ptr(FSV32_output, get_test_stream());
-    // FS_B_YX_FSV32 ELTWISE - END
+    network fsv32_network(engine, fsv32_topology, get_test_default_config(engine));
+    fsv32_network.set_input_data("input1", input1);
+    fsv32_network.set_input_data("input2", input2);
 
-    ASSERT_EQ(golden_ptr.size(), FSV32_ptr.size());
+    auto fsv32_outputs = fsv32_network.execute();
+    auto fsv32_output = fsv32_outputs.at("reorderOutput").get_memory();
+    cldnn::mem_lock<T, mem_lock_type::read> fsv32_ptr(fsv32_output, get_test_stream());
+
+    ASSERT_EQ(golden_ptr.size(), fsv32_ptr.size());
+    for (size_t i = 0; i < golden_ptr.size(); i++) {
+        ASSERT_EQ(float(golden_ptr[i]), float(fsv32_ptr[i]));
+    }
+}
+
+template <typename T>
+void run_fs_b_yx_fsv32_broadcast_test(bool reorder_second_input) {
+    tests::random_generator rg(GET_SUITE_NAME);
+    auto& engine = get_test_engine();
+    const auto dt = get_eltwise_dt<T>();
+
+    tensor::value_type input_b = 2;
+    tensor::value_type input_f = 72;
+    tensor::value_type input1_y = 10, input1_x = 10;
+
+    tensor input1_tensor(input_b, input_f, input1_x, input1_y);
+    tensor input2_tensor = reorder_second_input ? tensor(input_b, input_f, 1, 1) : tensor(1, input_f, 1, 1);
+
+    VVVVF<T> input1_rnd = rg.generate_random_4d<T>(input_b, input_f, input1_y, input1_x, 1, 3);
+    VVVVF<T> input2_rnd = reorder_second_input ? rg.generate_random_4d<T>(input_b, input_f, 1, 1, 1, 3)
+                                                : rg.generate_random_4d<T>(1, input_f, 1, 1, 1, 3);
+
+    VF<T> input1_flatten = flatten_4d<T>(format::bfyx, input1_rnd);
+    VF<T> input2_flatten = flatten_4d<T>(format::bfyx, input2_rnd);
+
+    auto input1 = engine.allocate_memory({dt, format::bfyx, input1_tensor});
+    auto input2 = engine.allocate_memory({dt, format::bfyx, input2_tensor});
+
+    set_values(input1, input1_flatten);
+    set_values(input2, input2_flatten);
+
+    topology ref_topology;
+    ref_topology.add(input_layout("input1", input1->get_layout()));
+    ref_topology.add(input_layout("input2", input2->get_layout()));
+    ref_topology.add(eltwise("eltwise", input_info("input1"), input_info("input2"), eltwise_mode::prod));
+
+    network ref_network(engine, ref_topology, get_test_default_config(engine));
+    ref_network.set_input_data("input1", input1);
+    ref_network.set_input_data("input2", input2);
+
+    auto ref_outputs = ref_network.execute();
+    auto ref_output = ref_outputs.at("eltwise").get_memory();
+    cldnn::mem_lock<T, mem_lock_type::read> ref_ptr(ref_output, get_test_stream());
+
+    topology fsv32_topology;
+    fsv32_topology.add(input_layout("input1", input1->get_layout()));
+    fsv32_topology.add(input_layout("input2", input2->get_layout()));
+    fsv32_topology.add(reorder("reorder1", input_info("input1"), layout(dt, format::fs_b_yx_fsv32, input1_tensor)));
+    if (reorder_second_input) {
+        fsv32_topology.add(reorder("reorder2", input_info("input2"), layout(dt, format::fs_b_yx_fsv32, input2_tensor)));
+        fsv32_topology.add(eltwise("eltwise", input_info("reorder1"), input_info("reorder2"), eltwise_mode::prod));
+    } else {
+        fsv32_topology.add(eltwise("eltwise", input_info("reorder1"), input_info("input2"), eltwise_mode::prod));
+    }
+    fsv32_topology.add(reorder("reorder_bfyx", input_info("eltwise"), layout(dt, format::bfyx, input1_tensor)));
+
+    network fsv32_network(engine, fsv32_topology, get_test_default_config(engine));
+    fsv32_network.set_input_data("input1", input1);
+    fsv32_network.set_input_data("input2", input2);
+
+    auto fsv32_outputs = fsv32_network.execute();
+    auto fsv32_output = fsv32_outputs.at("reorder_bfyx").get_memory();
+    cldnn::mem_lock<T, mem_lock_type::read> fsv32_ptr(fsv32_output, get_test_stream());
+
+    ASSERT_EQ(ref_ptr.size(), fsv32_ptr.size());
+    for (size_t i = 0; i < ref_ptr.size(); i++) {
+        ASSERT_EQ(float(ref_ptr[i]), float(fsv32_ptr[i]));
+    }
+}
+
+enum class padding_mode {
+    none,
+    output,
+    input
+};
+
+template <typename T>
+void run_bfyx_and_fs_b_yx_fsv32_sum_test(padding_mode mode) {
+    tests::random_generator rg(GET_SUITE_NAME);
+    tensor input_tensor(32, 96, 20, 20);
+    VVVVF<T> input_rnd = rg.generate_random_4d<T>(32, 96, 20, 20, 1, 3);
+    VF<T> input_flatten = flatten_4d<T>(format::bfyx, input_rnd);
+
+    auto& engine = get_test_engine();
+    const auto dt = get_eltwise_dt<T>();
+
+    auto input1 = engine.allocate_memory({dt, format::bfyx, input_tensor});
+    auto input2 = engine.allocate_memory({dt, format::bfyx, input_tensor});
+
+    set_values(input1, input_flatten);
+    set_values(input2, input_flatten);
+
+    topology golden_topology;
+    golden_topology.add(input_layout("input1", input1->get_layout()));
+    golden_topology.add(input_layout("input2", input2->get_layout()));
+
+    if (mode == padding_mode::input) {
+        golden_topology.add(reorder("reorder1", input_info("input1"), layout(dt, format::bfyx, input_tensor, padding{{0, 0, 15, 10}})));
+        golden_topology.add(reorder("reorder2", input_info("input2"), layout(dt, format::bfyx, input_tensor, padding{{0, 0, 7, 5}})));
+    }
+
+    if (mode == padding_mode::output) {
+        auto golden_eltwise_prim = eltwise("eltwise", input_info("input1"), input_info("input2"), eltwise_mode::sum, DEFAULT_BROADCAST_SPEC);
+        golden_eltwise_prim.output_paddings = {padding{{0, 0, 10, 5}, 0}};
+        golden_topology.add(golden_eltwise_prim);
+    } else {
+        golden_topology.add(eltwise("eltwise", input_info("input1"), input_info("input2"), eltwise_mode::sum));
+    }
+
+    network golden_network(engine, golden_topology, get_test_default_config(engine));
+    golden_network.set_input_data("input1", input1);
+    golden_network.set_input_data("input2", input2);
+
+    auto golden_outputs = golden_network.execute();
+    auto golden_output = golden_outputs.at("eltwise").get_memory();
+    cldnn::mem_lock<T, mem_lock_type::read> golden_ptr(golden_output, get_test_stream());
+
+    topology fsv32_out_topology;
+    fsv32_out_topology.add(input_layout("input1", input1->get_layout()));
+    fsv32_out_topology.add(input_layout("input2", input2->get_layout()));
+
+    if (mode == padding_mode::input) {
+        fsv32_out_topology.add(reorder("reorder1", input_info("input1"), layout(dt, format::fs_b_yx_fsv32, input_tensor, padding{{0, 0, 15, 10}})));
+        fsv32_out_topology.add(reorder("reorder2", input_info("input2"), layout(dt, format::byxf, input_tensor, padding{{0, 0, 7, 5}})));
+    } else {
+        fsv32_out_topology.add(reorder("reorder1", input_info("input1"), layout(dt, format::fs_b_yx_fsv32, input_tensor)));
+        fsv32_out_topology.add(reorder("reorder2", input_info("input2"), layout(dt, format::byxf, input_tensor)));
+    }
+
+    if (mode == padding_mode::output) {
+        auto fsv32_eltwise_prim = eltwise("eltwise", input_info("reorder1"), input_info("reorder2"), eltwise_mode::sum, DEFAULT_BROADCAST_SPEC);
+        fsv32_eltwise_prim.output_paddings = {padding{{0, 0, 10, 5}, 0}};
+        fsv32_out_topology.add(fsv32_eltwise_prim);
+        fsv32_out_topology.add(reorder("reorderOutput", input_info("eltwise"), layout(dt, format::bfyx, input_tensor, padding{{0, 0, 10, 5}, 0})));
+    } else {
+        fsv32_out_topology.add(eltwise("eltwise", input_info("reorder1"), input_info("reorder2"), eltwise_mode::sum));
+        fsv32_out_topology.add(reorder("reorderOutput", input_info("eltwise"), layout(dt, format::bfyx, input_tensor)));
+    }
+
+    network fsv32_out_network(engine, fsv32_out_topology, get_test_default_config(engine));
+    fsv32_out_network.set_input_data("input1", input1);
+    fsv32_out_network.set_input_data("input2", input2);
+
+    auto fsv32_outputs = fsv32_out_network.execute();
+    auto fsv32_output = fsv32_outputs.at("reorderOutput").get_memory();
+    cldnn::mem_lock<T, mem_lock_type::read> fsv32_ptr(fsv32_output, get_test_stream());
+
+    topology byxf_out_topology;
+    byxf_out_topology.add(input_layout("input1", input1->get_layout()));
+    byxf_out_topology.add(input_layout("input2", input2->get_layout()));
+
+    if (mode == padding_mode::input) {
+        byxf_out_topology.add(reorder("reorder1", input_info("input1"), layout(dt, format::byxf, input_tensor, padding{{0, 0, 15, 10}})));
+        byxf_out_topology.add(reorder("reorder2", input_info("input2"), layout(dt, format::fs_b_yx_fsv32, input_tensor, padding{{0, 0, 7, 5}})));
+    } else {
+        byxf_out_topology.add(reorder("reorder1", input_info("input1"), layout(dt, format::byxf, input_tensor)));
+        byxf_out_topology.add(reorder("reorder2", input_info("input2"), layout(dt, format::fs_b_yx_fsv32, input_tensor)));
+    }
+
+    if (mode == padding_mode::output) {
+        auto byxf_eltwise_prim = eltwise("eltwise", input_info("reorder1"), input_info("reorder2"), eltwise_mode::sum, DEFAULT_BROADCAST_SPEC);
+        byxf_eltwise_prim.output_paddings = {padding{{0, 0, 10, 5}, 0}};
+        byxf_out_topology.add(byxf_eltwise_prim);
+        byxf_out_topology.add(reorder("reorderOutput", input_info("eltwise"), layout(dt, format::bfyx, input_tensor, padding{{0, 0, 10, 5}, 0})));
+    } else {
+        byxf_out_topology.add(eltwise("eltwise", input_info("reorder1"), input_info("reorder2"), eltwise_mode::sum));
+        byxf_out_topology.add(reorder("reorderOutput", input_info("eltwise"), layout(dt, format::bfyx, input_tensor)));
+    }
+
+    network byxf_out_network(engine, byxf_out_topology, get_test_default_config(engine));
+    byxf_out_network.set_input_data("input1", input1);
+    byxf_out_network.set_input_data("input2", input2);
+
+    auto byxf_outputs = byxf_out_network.execute();
+    auto byxf_output = byxf_outputs.at("reorderOutput").get_memory();
+    cldnn::mem_lock<T, mem_lock_type::read> byxf_ptr(byxf_output, get_test_stream());
+
+    ASSERT_EQ(golden_ptr.size(), fsv32_ptr.size());
+    ASSERT_EQ(golden_ptr.size(), byxf_ptr.size());
 
     for (size_t i = 0; i < golden_ptr.size(); i++) {
-        ASSERT_EQ(float(golden_ptr[i]), float(FSV32_ptr[i]));
+        ASSERT_EQ(float(golden_ptr[i]), float(fsv32_ptr[i]));
+    }
+    for (size_t i = 0; i < golden_ptr.size(); i++) {
+        ASSERT_EQ(float(golden_ptr[i]), float(byxf_ptr[i]));
     }
 }
+}  // namespace
 
-TEST(eltwise_gpu_f16, fs_b_yx_fsv32_broadcast)
-{
-    tests::random_generator rg(GET_SUITE_NAME);
-    auto& engine = get_test_engine();
-    bool f16_supported = engine.get_device_info().supports_fp16;
-    if (!f16_supported) {
-        std::cout << "[ SKIPPED  ] float16 combinations are skipped (cl_khr_fp16 is not supported)." << std::endl;
-        return;
-    }
-
-    tensor::value_type input_b = 2;
-    tensor::value_type input_f = 72;
-    tensor::value_type input1_y = 10, input1_x = 10;
-    tensor::value_type input2_y = 1, input2_x = 1;
-
-    tensor input1_tensor(input_b, input_f, input1_x, input1_y);
-    tensor input2_tensor(input_b, input_f, input2_x, input2_y);
-
-    VVVVF<ov::float16> input1_rnd = rg.generate_random_4d<ov::float16>(input_b, input_f, input1_y, input1_x, 1, 3);
-    VVVVF<ov::float16> input2_rnd = rg.generate_random_4d<ov::float16>(input_b, input_f, input2_y, input2_x, 1, 3);
-
-    VF<ov::float16> input1_flatten = flatten_4d<ov::float16>(format::bfyx, input1_rnd);
-    VF<ov::float16> input2_flatten = flatten_4d<ov::float16>(format::bfyx, input2_rnd);
-
-    auto input1 = engine.allocate_memory({ data_types::f16,format::bfyx, input1_tensor });
-    auto input2 = engine.allocate_memory({ data_types::f16,format::bfyx, input2_tensor });
-
-    set_values(input1, input1_flatten);
-    set_values(input2, input2_flatten);
-
-    topology ref_topology;
-    ref_topology.add(input_layout("input1", input1->get_layout()));
-    ref_topology.add(input_layout("input2", input2->get_layout()));
-    ref_topology.add(eltwise("eltwise", input_info("input1"), input_info("input2"), eltwise_mode::prod));
-
-    network ref_network(engine, ref_topology, get_test_default_config(engine));
-    ref_network.set_input_data("input1", input1);
-    ref_network.set_input_data("input2", input2);
-
-    auto ref_outputs = ref_network.execute();
-    auto ref_output = ref_outputs.at("eltwise").get_memory();
-    cldnn::mem_lock<ov::float16, mem_lock_type::read> ref_ptr(ref_output, get_test_stream());
-
-    topology fsv32_topology;
-    fsv32_topology.add(input_layout("input1", input1->get_layout()));
-    fsv32_topology.add(input_layout("input2", input2->get_layout()));
-    fsv32_topology.add(reorder("reorder1", input_info("input1"), layout(data_types::f16, format::fs_b_yx_fsv32, input1_tensor)));
-    fsv32_topology.add(reorder("reorder2", input_info("input2"), layout(data_types::f16, format::fs_b_yx_fsv32, input2_tensor)));
-    fsv32_topology.add(eltwise("eltwise", input_info("reorder1"), input_info("reorder2"), eltwise_mode::prod));
-    fsv32_topology.add(reorder("reorder_bfyx", input_info("eltwise"), layout(data_types::f16, format::bfyx, input1_tensor)));
-
-    network fsv32_network(engine, fsv32_topology, get_test_default_config(engine));
-    fsv32_network.set_input_data("input1", input1);
-    fsv32_network.set_input_data("input2", input2);
-
-    auto fsv32_outputs = fsv32_network.execute();
-    auto fsv32_output = fsv32_outputs.at("reorder_bfyx").get_memory();
-    cldnn::mem_lock<ov::float16, mem_lock_type::read> fsv32_ptr(fsv32_output, get_test_stream());
-
-    ASSERT_EQ(ref_ptr.size(), fsv32_ptr.size());
-
-    for (size_t i = 0; i < ref_ptr.size(); i++) {
-        ASSERT_EQ(float(ref_ptr[i]), float(fsv32_ptr[i]));
-    }
+TEST(eltwise_gpu_f16, fs_b_yx_fsv32_basic) {
+    skip_if_no_fp16();
+    run_fs_b_yx_fsv32_basic_test<ov::float16>();
 }
 
-TEST(eltwise_gpu_f16, fs_b_yx_fsv32_broadcast_bfyx)
-{
-    tests::random_generator rg(GET_SUITE_NAME);
-    auto& engine = get_test_engine();
-    bool f16_supported = engine.get_device_info().supports_fp16;
-    if (!f16_supported) {
-        GTEST_SKIP() << "float16 combinations are skipped (cl_khr_fp16 is not supported).";
-    }
+TEST(eltwise_gpu_f16, fs_b_yx_fsv32_broadcast) {
+    skip_if_no_fp16();
+    run_fs_b_yx_fsv32_broadcast_test<ov::float16>(true);
+}
 
-    tensor::value_type input_b = 2;
-    tensor::value_type input_f = 72;
-    tensor::value_type input1_y = 10, input1_x = 10;
-
-    tensor input1_tensor(input_b, input_f, input1_x, input1_y);
-    tensor input2_tensor(1, input_f, 1, 1);
-
-    VVVVF<ov::float16> input1_rnd = rg.generate_random_4d<ov::float16>(input_b, input_f, input1_y, input1_x, 1, 3);
-    VVVVF<ov::float16> input2_rnd = rg.generate_random_4d<ov::float16>(1, input_f, 1, 1, 1, 3);
-
-    VF<ov::float16> input1_flatten = flatten_4d<ov::float16>(format::bfyx, input1_rnd);
-    VF<ov::float16> input2_flatten = flatten_4d<ov::float16>(format::bfyx, input2_rnd);
-
-    auto input1 = engine.allocate_memory({ data_types::f16, format::bfyx, input1_tensor });
-    auto input2 = engine.allocate_memory({ data_types::f16, format::bfyx, input2_tensor });
-
-    set_values(input1, input1_flatten);
-    set_values(input2, input2_flatten);
-
-    topology ref_topology;
-    ref_topology.add(input_layout("input1", input1->get_layout()));
-    ref_topology.add(input_layout("input2", input2->get_layout()));
-    ref_topology.add(eltwise("eltwise", input_info("input1"), input_info("input2"), eltwise_mode::prod));
-
-    network ref_network(engine, ref_topology, get_test_default_config(engine));
-    ref_network.set_input_data("input1", input1);
-    ref_network.set_input_data("input2", input2);
-
-    auto ref_outputs = ref_network.execute();
-    auto ref_output = ref_outputs.at("eltwise").get_memory();
-    cldnn::mem_lock<ov::float16, mem_lock_type::read> ref_ptr(ref_output, get_test_stream());
-
-    topology fsv32_topology;
-    fsv32_topology.add(input_layout("input1", input1->get_layout()));
-    fsv32_topology.add(input_layout("input2", input2->get_layout()));
-    fsv32_topology.add(reorder("reorder1", input_info("input1"), layout(data_types::f16, format::fs_b_yx_fsv32, input1_tensor)));
-    fsv32_topology.add(eltwise("eltwise", input_info("reorder1"), input_info("input2"), eltwise_mode::prod));
-    fsv32_topology.add(reorder("reorder_bfyx", input_info("eltwise"), layout(data_types::f16, format::bfyx, input1_tensor)));
-
-    network fsv32_network(engine, fsv32_topology, get_test_default_config(engine));
-    fsv32_network.set_input_data("input1", input1);
-    fsv32_network.set_input_data("input2", input2);
-
-    auto fsv32_outputs = fsv32_network.execute();
-    auto fsv32_output = fsv32_outputs.at("reorder_bfyx").get_memory();
-    cldnn::mem_lock<ov::float16, mem_lock_type::read> fsv32_ptr(fsv32_output, get_test_stream());
-
-    ASSERT_EQ(ref_ptr.size(), fsv32_ptr.size());
-
-    for (size_t i = 0; i < ref_ptr.size(); i++) {
-        ASSERT_EQ(float(ref_ptr[i]), float(fsv32_ptr[i]));
-    }
+TEST(eltwise_gpu_f16, fs_b_yx_fsv32_broadcast_bfyx) {
+    skip_if_no_fp16();
+    run_fs_b_yx_fsv32_broadcast_test<ov::float16>(false);
 }
 
 TEST(eltwise_gpu_f32, broadcast_test_in4x4x2x2x2) {
@@ -3845,258 +4137,43 @@ TEST(eltwise_gpu_f32, broadcast_test_in4x4x2x2x2) {
     }
 }
 
-TEST(eltwise_gpu_f16, bfyx_and_fs_b_yx_fsv32_basic)
-{
-    // Inputs are 32x96x2x2
-    tests::random_generator rg(GET_SUITE_NAME);
-    tensor input_tensor(32, 96, 20, 20);
-    VVVVF<ov::float16> input_rnd = rg.generate_random_4d<ov::float16>(32, 96, 20, 20, 1, 3);
-    VF<ov::float16> fp16_bfyx_32x96x2x2_input = flatten_4d<ov::float16>(format::bfyx, input_rnd);
-
-    auto& engine = get_test_engine();
-    bool f16_supported = engine.get_device_info().supports_fp16;
-    if (!f16_supported) {
-        std::cout << "[ SKIPPED  ] float16 combinations are skipped (cl_khr_fp16 is not supported)." << std::endl;
-        return;
-    }
-
-    auto input1 = engine.allocate_memory({ data_types::f16,format::bfyx, input_tensor });
-    auto input2 = engine.allocate_memory({ data_types::f16,format::bfyx, input_tensor });
-
-    set_values(input1, fp16_bfyx_32x96x2x2_input);
-    set_values(input2, fp16_bfyx_32x96x2x2_input);
-
-    // GOLDEN BFYX ELTWISE
-    topology golden_topology;
-    golden_topology.add(input_layout("input1", input1->get_layout()));
-    golden_topology.add(input_layout("input2", input2->get_layout()));
-    golden_topology.add(eltwise("eltwise", input_info("input1"), input_info("input2"), eltwise_mode::sum));
-
-    network golden_network(engine, golden_topology, get_test_default_config(engine));
-    golden_network.set_input_data("input1", input1);
-    golden_network.set_input_data("input2", input2);
-
-    auto golden_outputs = golden_network.execute();
-    auto golden_output = golden_outputs.at("eltwise").get_memory();
-    cldnn::mem_lock<ov::float16, mem_lock_type::read> golden_ptr(golden_output, get_test_stream());
-    // GOLDEN BFYX ELTWISE - END
-    // MIXED INPUT, FS_B_YX_FSV32 OUTPUT
-    topology FS_B_YX_FSV32_OUTPUT_topology;
-    FS_B_YX_FSV32_OUTPUT_topology.add(input_layout("input1", input1->get_layout()));
-    FS_B_YX_FSV32_OUTPUT_topology.add(input_layout("input2", input2->get_layout()));
-    FS_B_YX_FSV32_OUTPUT_topology.add(reorder("reorder1", input_info("input1"), layout(data_types::f16, format::fs_b_yx_fsv32, input_tensor)));
-    FS_B_YX_FSV32_OUTPUT_topology.add(reorder("reorder2", input_info("input2"), layout(data_types::f16, format::byxf, input_tensor)));
-    FS_B_YX_FSV32_OUTPUT_topology.add(eltwise("eltwise", input_info("reorder1"), input_info("reorder2"), eltwise_mode::sum));
-    FS_B_YX_FSV32_OUTPUT_topology.add(reorder("reorderOutput", input_info("eltwise"), layout(data_types::f16, format::bfyx, input_tensor)));
-
-    network FS_B_YX_FSV32_OUTPUT_network(engine, FS_B_YX_FSV32_OUTPUT_topology, get_test_default_config(engine));
-    FS_B_YX_FSV32_OUTPUT_network.set_input_data("input1", input1);
-    FS_B_YX_FSV32_OUTPUT_network.set_input_data("input2", input2);
-
-    auto FS_B_YX_FSV32_OUTPUT_outputs = FS_B_YX_FSV32_OUTPUT_network.execute();
-    auto FS_B_YX_FSV32_OUTPUT_output = FS_B_YX_FSV32_OUTPUT_outputs.at("reorderOutput").get_memory();
-    cldnn::mem_lock<ov::float16, mem_lock_type::read> FS_B_YX_FSV32_OUTPUT_ptr(FS_B_YX_FSV32_OUTPUT_output, get_test_stream());
-    // MIXED INPUT, FS_B_YX_FSV32 OUTPUT - END
-    // MIXED INPUT, BYXF OUTPUT
-    topology BYXF_OUTPUT_topology;
-    BYXF_OUTPUT_topology.add(input_layout("input1", input1->get_layout()));
-    BYXF_OUTPUT_topology.add(input_layout("input2", input2->get_layout()));
-    BYXF_OUTPUT_topology.add(reorder("reorder1", input_info("input1"), layout(data_types::f16, format::byxf, input_tensor)));
-    BYXF_OUTPUT_topology.add(reorder("reorder2", input_info("input2"), layout(data_types::f16, format::fs_b_yx_fsv32, input_tensor)));
-    BYXF_OUTPUT_topology.add(eltwise("eltwise", input_info("reorder1"), input_info("reorder2"), eltwise_mode::sum));
-    BYXF_OUTPUT_topology.add(reorder("reorderOutput", input_info("eltwise"), layout(data_types::f16, format::bfyx, input_tensor)));
-
-    network BYXF_OUTPUT_network(engine, BYXF_OUTPUT_topology, get_test_default_config(engine));
-    BYXF_OUTPUT_network.set_input_data("input1", input1);
-    BYXF_OUTPUT_network.set_input_data("input2", input2);
-
-    auto BYXF_OUTPUT_outputs = BYXF_OUTPUT_network.execute();
-    auto BYXF_OUTPUT_output = BYXF_OUTPUT_outputs.at("reorderOutput").get_memory();
-    cldnn::mem_lock<ov::float16, mem_lock_type::read> BYXF_OUTPUT_ptr(BYXF_OUTPUT_output, get_test_stream());
-    // MIXED INPUT, BYXF OUTPUT - END
-
-    ASSERT_EQ(golden_ptr.size(), FS_B_YX_FSV32_OUTPUT_ptr.size());
-    ASSERT_EQ(golden_ptr.size(), BYXF_OUTPUT_ptr.size());
-
-    for (size_t i = 0; i < golden_ptr.size(); i++) {
-        ASSERT_EQ(float(golden_ptr[i]), float(FS_B_YX_FSV32_OUTPUT_ptr[i]));
-    }
-    for (size_t i = 0; i < golden_ptr.size(); i++) {
-        ASSERT_EQ(float(golden_ptr[i]), float(BYXF_OUTPUT_ptr[i]));
-    }
+TEST(eltwise_gpu_f16, bfyx_and_fs_b_yx_fsv32_basic) {
+    skip_if_no_fp16();
+    run_bfyx_and_fs_b_yx_fsv32_sum_test<ov::float16>(padding_mode::none);
 }
 
 TEST(eltwise_gpu_f16, bfyx_and_fs_b_yx_fsv32_output_padding) {
-    // Inputs are 32x96x2x2
-    tests::random_generator rg(GET_SUITE_NAME);
-    tensor input_tensor(32, 96, 20, 20);
-    VVVVF<ov::float16> input_rnd = rg.generate_random_4d<ov::float16>(32, 96, 20, 20, 1, 3);
-    VF<ov::float16> fp16_bfyx_32x96x2x2_input = flatten_4d<ov::float16>(format::bfyx, input_rnd);
-
-    auto& engine = get_test_engine();
-    bool f16_supported = engine.get_device_info().supports_fp16;
-    if (!f16_supported) {
-        std::cout << "[ SKIPPED  ] float16 combinations are skipped (cl_khr_fp16 is not supported)." << std::endl;
-        return;
-    }
-
-    auto input1 = engine.allocate_memory({ data_types::f16,format::bfyx, input_tensor });
-    auto input2 = engine.allocate_memory({ data_types::f16,format::bfyx, input_tensor });
-
-    set_values(input1, fp16_bfyx_32x96x2x2_input);
-    set_values(input2, fp16_bfyx_32x96x2x2_input);
-
-    // GOLDEN BFYX ELTWISE
-    topology golden_topology;
-    golden_topology.add(input_layout("input1", input1->get_layout()));
-    golden_topology.add(input_layout("input2", input2->get_layout()));
-    auto golden_eltwise_prim = eltwise("eltwise", input_info("input1"), input_info("input2"), eltwise_mode::sum, DEFAULT_BROADCAST_SPEC);
-    golden_eltwise_prim.output_paddings = {  padding{ {0,0,10,5} , 0 } };
-    golden_topology.add(golden_eltwise_prim);
-
-    network golden_network(engine, golden_topology, get_test_default_config(engine));
-    golden_network.set_input_data("input1", input1);
-    golden_network.set_input_data("input2", input2);
-
-    auto golden_outputs = golden_network.execute();
-    auto golden_output = golden_outputs.at("eltwise").get_memory();
-    cldnn::mem_lock<ov::float16, mem_lock_type::read> golden_ptr(golden_output, get_test_stream());
-    // GOLDEN BFYX ELTWISE - END
-    // MIXED INPUT, FS_B_YX_FSV32 OUTPUT
-    topology FS_B_YX_FSV32_OUTPUT_topology;
-    FS_B_YX_FSV32_OUTPUT_topology.add(input_layout("input1", input1->get_layout()));
-    FS_B_YX_FSV32_OUTPUT_topology.add(input_layout("input2", input2->get_layout()));
-    FS_B_YX_FSV32_OUTPUT_topology.add(reorder("reorder1", input_info("input1"), layout(data_types::f16, format::fs_b_yx_fsv32, input_tensor)));
-    FS_B_YX_FSV32_OUTPUT_topology.add(reorder("reorder2", input_info("input2"), layout(data_types::f16, format::byxf, input_tensor)));
-    auto FS_B_YX_FSV32_OUTPUT_eltwise_prim = eltwise("eltwise", input_info("reorder1"), input_info("reorder2"), eltwise_mode::sum, DEFAULT_BROADCAST_SPEC);
-    FS_B_YX_FSV32_OUTPUT_eltwise_prim.output_paddings = {  padding{ {0,0,10,5} , 0 } };
-    FS_B_YX_FSV32_OUTPUT_topology.add(FS_B_YX_FSV32_OUTPUT_eltwise_prim);
-    FS_B_YX_FSV32_OUTPUT_topology.add(reorder("reorderOutput", input_info("eltwise"), layout(data_types::f16, format::bfyx, input_tensor,
-                                              padding{ {0,0,10,5} , 0 })));
-
-    network FS_B_YX_FSV32_OUTPUT_network(engine, FS_B_YX_FSV32_OUTPUT_topology, get_test_default_config(engine));
-    FS_B_YX_FSV32_OUTPUT_network.set_input_data("input1", input1);
-    FS_B_YX_FSV32_OUTPUT_network.set_input_data("input2", input2);
-
-    auto FS_B_YX_FSV32_OUTPUT_outputs = FS_B_YX_FSV32_OUTPUT_network.execute();
-    auto FS_B_YX_FSV32_OUTPUT_output = FS_B_YX_FSV32_OUTPUT_outputs.at("reorderOutput").get_memory();
-    cldnn::mem_lock<ov::float16, mem_lock_type::read> FS_B_YX_FSV32_OUTPUT_ptr(FS_B_YX_FSV32_OUTPUT_output, get_test_stream());
-    // MIXED INPUT, FS_B_YX_FSV32 OUTPUT - END
-    // MIXED INPUT, BYXF OUTPUT
-    topology BYXF_OUTPUT_topology;
-    BYXF_OUTPUT_topology.add(input_layout("input1", input1->get_layout()));
-    BYXF_OUTPUT_topology.add(input_layout("input2", input2->get_layout()));
-    BYXF_OUTPUT_topology.add(reorder("reorder1", input_info("input1"), layout(data_types::f16, format::byxf, input_tensor)));
-    BYXF_OUTPUT_topology.add(reorder("reorder2", input_info("input2"), layout(data_types::f16, format::fs_b_yx_fsv32, input_tensor)));
-    auto BYXF_OUTPUT_eltwise_prim = eltwise("eltwise", input_info("reorder1"), input_info("reorder2"), eltwise_mode::sum, DEFAULT_BROADCAST_SPEC);
-    BYXF_OUTPUT_eltwise_prim.output_paddings = {  padding{ {0,0,10,5} , 0 } };
-    BYXF_OUTPUT_topology.add(BYXF_OUTPUT_eltwise_prim);
-    BYXF_OUTPUT_topology.add(reorder("reorderOutput", input_info("eltwise"), layout(data_types::f16, format::bfyx, input_tensor,
-                                     padding{ {0,0,10,5} , 0 })));
-
-    network BYXF_OUTPUT_network(engine, BYXF_OUTPUT_topology, get_test_default_config(engine));
-    BYXF_OUTPUT_network.set_input_data("input1", input1);
-    BYXF_OUTPUT_network.set_input_data("input2", input2);
-
-    auto BYXF_OUTPUT_outputs = BYXF_OUTPUT_network.execute();
-    auto BYXF_OUTPUT_output = BYXF_OUTPUT_outputs.at("reorderOutput").get_memory();
-    cldnn::mem_lock<ov::float16, mem_lock_type::read> BYXF_OUTPUT_ptr(BYXF_OUTPUT_output, get_test_stream());
-    // MIXED INPUT, BYXF OUTPUT - END
-
-    ASSERT_EQ(golden_ptr.size(), FS_B_YX_FSV32_OUTPUT_ptr.size());
-    ASSERT_EQ(golden_ptr.size(), BYXF_OUTPUT_ptr.size());
-
-    for (size_t i = 0; i < golden_ptr.size(); i++) {
-        ASSERT_EQ(float(golden_ptr[i]), float(FS_B_YX_FSV32_OUTPUT_ptr[i]));
-    }
-    for (size_t i = 0; i < golden_ptr.size(); i++) {
-        ASSERT_EQ(float(golden_ptr[i]), float(BYXF_OUTPUT_ptr[i]));
-    }
+    skip_if_no_fp16();
+    run_bfyx_and_fs_b_yx_fsv32_sum_test<ov::float16>(padding_mode::output);
 }
 
-TEST(eltwise_gpu_f16, bfyx_and_fs_b_yx_fsv32_input_padding)
-{
-    // Inputs are 32x96x20x20
-    tests::random_generator rg(GET_SUITE_NAME);
-    tensor input_tensor(32, 96, 20, 20);
-    VVVVF<ov::float16> input_rnd = rg.generate_random_4d<ov::float16>(32, 96, 20, 20, 1, 3);
-    VF<ov::float16> fp16_bfyx_32x96x2x2_input = flatten_4d<ov::float16>(format::bfyx, input_rnd);
+TEST(eltwise_gpu_f16, bfyx_and_fs_b_yx_fsv32_input_padding) {
+    skip_if_no_fp16();
+    run_bfyx_and_fs_b_yx_fsv32_sum_test<ov::float16>(padding_mode::input);
+}
 
-    auto& engine = get_test_engine();
-    bool f16_supported = engine.get_device_info().supports_fp16;
-    if (!f16_supported) {
-        std::cout << "[ SKIPPED  ] float16 combinations are skipped (cl_khr_fp16 is not supported)." << std::endl;
-        return;
-    }
+TEST(eltwise_gpu_bf16, fs_b_yx_fsv32_basic) {
+    run_fs_b_yx_fsv32_basic_test<ov::bfloat16>();
+}
 
-    auto input1 = engine.allocate_memory({ data_types::f16,format::bfyx, input_tensor });
-    auto input2 = engine.allocate_memory({ data_types::f16,format::bfyx, input_tensor });
+TEST(eltwise_gpu_bf16, fs_b_yx_fsv32_broadcast) {
+    run_fs_b_yx_fsv32_broadcast_test<ov::bfloat16>(true);
+}
 
-    set_values(input1, fp16_bfyx_32x96x2x2_input);
-    set_values(input2, fp16_bfyx_32x96x2x2_input);
+TEST(eltwise_gpu_bf16, fs_b_yx_fsv32_broadcast_bfyx) {
+    run_fs_b_yx_fsv32_broadcast_test<ov::bfloat16>(false);
+}
 
-    // GOLDEN BFYX ELTWISE
-    topology golden_topology;
-    golden_topology.add(input_layout("input1", input1->get_layout()));
-    golden_topology.add(input_layout("input2", input2->get_layout()));
-    golden_topology.add(reorder("reorder1", input_info("input1"), layout(data_types::f16, format::bfyx, input_tensor, padding{ {0,0,15,10}})));
-    golden_topology.add(reorder("reorder2", input_info("input2"), layout(data_types::f16, format::bfyx, input_tensor, padding{ {0,0,7,5}})));
-    golden_topology.add(eltwise("eltwise", input_info("input1"), input_info("input2"), eltwise_mode::sum));
+TEST(eltwise_gpu_bf16, bfyx_and_fs_b_yx_fsv32_basic) {
+    run_bfyx_and_fs_b_yx_fsv32_sum_test<ov::bfloat16>(padding_mode::none);
+}
 
-    network golden_network(engine, golden_topology, get_test_default_config(engine));
-    golden_network.set_input_data("input1", input1);
-    golden_network.set_input_data("input2", input2);
+TEST(eltwise_gpu_bf16, bfyx_and_fs_b_yx_fsv32_output_padding) {
+    run_bfyx_and_fs_b_yx_fsv32_sum_test<ov::bfloat16>(padding_mode::output);
+}
 
-    auto golden_outputs = golden_network.execute();
-    auto golden_output = golden_outputs.at("eltwise").get_memory();
-    cldnn::mem_lock<ov::float16, mem_lock_type::read> golden_ptr(golden_output, get_test_stream());
-    // GOLDEN BFYX ELTWISE - END
-    // MIXED INPUT, FS_B_YX_FSV32 OUTPUT
-    topology FS_B_YX_FSV32_OUTPUT_topology;
-    FS_B_YX_FSV32_OUTPUT_topology.add(input_layout("input1", input1->get_layout()));
-    FS_B_YX_FSV32_OUTPUT_topology.add(input_layout("input2", input2->get_layout()));
-    FS_B_YX_FSV32_OUTPUT_topology.add(reorder("reorder1", input_info("input1"), layout(data_types::f16, format::fs_b_yx_fsv32, input_tensor, padding{ {0,0,15,10} })));
-    FS_B_YX_FSV32_OUTPUT_topology.add(reorder("reorder2", input_info("input2"), layout(data_types::f16, format::byxf, input_tensor, padding{ {0,0,7,5} })));
-    FS_B_YX_FSV32_OUTPUT_topology.add(eltwise("eltwise", input_info("reorder1"), input_info("reorder2"), eltwise_mode::sum));
-    FS_B_YX_FSV32_OUTPUT_topology.add(reorder("reorderOutput", input_info("eltwise"), layout(data_types::f16, format::bfyx, input_tensor)));
-
-    network FS_B_YX_FSV32_OUTPUT_network(engine, FS_B_YX_FSV32_OUTPUT_topology, get_test_default_config(engine));
-    FS_B_YX_FSV32_OUTPUT_network.set_input_data("input1", input1);
-    FS_B_YX_FSV32_OUTPUT_network.set_input_data("input2", input2);
-
-    auto FS_B_YX_FSV32_OUTPUT_outputs = FS_B_YX_FSV32_OUTPUT_network.execute();
-    auto FS_B_YX_FSV32_OUTPUT_output = FS_B_YX_FSV32_OUTPUT_outputs.at("reorderOutput").get_memory();
-    cldnn::mem_lock<ov::float16, mem_lock_type::read> FS_B_YX_FSV32_OUTPUT_ptr(FS_B_YX_FSV32_OUTPUT_output, get_test_stream());
-    // MIXED INPUT, FS_B_YX_FSV32 OUTPUT - END
-    // MIXED INPUT, BYXF OUTPUT
-    topology BYXF_OUTPUT_topology;
-    BYXF_OUTPUT_topology.add(input_layout("input1", input1->get_layout()));
-    BYXF_OUTPUT_topology.add(input_layout("input2", input2->get_layout()));
-    BYXF_OUTPUT_topology.add(reorder("reorder1", input_info("input1"), layout(data_types::f16, format::byxf, input_tensor, padding{ {0,0,15,10} })));
-    BYXF_OUTPUT_topology.add(reorder("reorder2", input_info("input2"), layout(data_types::f16, format::fs_b_yx_fsv32, input_tensor, padding{ {0,0,7,5} })));
-    BYXF_OUTPUT_topology.add(eltwise("eltwise", input_info("reorder1"), input_info("reorder2"), eltwise_mode::sum));
-    BYXF_OUTPUT_topology.add(reorder("reorderOutput", input_info("eltwise"), layout(data_types::f16, format::bfyx, input_tensor)));
-
-    network BYXF_OUTPUT_network(engine, BYXF_OUTPUT_topology, get_test_default_config(engine));
-    BYXF_OUTPUT_network.set_input_data("input1", input1);
-    BYXF_OUTPUT_network.set_input_data("input2", input2);
-
-    auto BYXF_OUTPUT_outputs = BYXF_OUTPUT_network.execute();
-    auto BYXF_OUTPUT_output = BYXF_OUTPUT_outputs.at("reorderOutput").get_memory();
-    cldnn::mem_lock<ov::float16, mem_lock_type::read> BYXF_OUTPUT_ptr(BYXF_OUTPUT_output, get_test_stream());
-    // MIXED INPUT, BYXF OUTPUT - END
-
-    ASSERT_EQ(golden_ptr.size(), FS_B_YX_FSV32_OUTPUT_ptr.size());
-    ASSERT_EQ(golden_ptr.size(), BYXF_OUTPUT_ptr.size());
-
-    for (size_t i = 0; i < golden_ptr.size(); i++)
-    {
-        ASSERT_EQ(float(golden_ptr[i]), float(FS_B_YX_FSV32_OUTPUT_ptr[i]));
-    }
-    for (size_t i = 0; i < golden_ptr.size(); i++)
-    {
-        ASSERT_EQ(float(golden_ptr[i]), float(BYXF_OUTPUT_ptr[i]));
-    }
+TEST(eltwise_gpu_bf16, bfyx_and_fs_b_yx_fsv32_input_padding) {
+    run_bfyx_and_fs_b_yx_fsv32_sum_test<ov::bfloat16>(padding_mode::input);
 }
 
 TEST(eltwise_gpu_bool, eltwise_eq) {
@@ -4397,6 +4474,9 @@ struct eltwise_same_input_test : testing::TestWithParam<eltwise_same_input_test_
         case data_types::f16:
             fill_random_typed<ov::float16>(mem, -127, 127, 2);
             break;
+        case data_types::bf16:
+            fill_random_typed<ov::bfloat16>(mem, -127, 127, 2);
+            break;
         case data_types::i8:
             fill_random_typed<int8_t>(mem, -127, 127, 1);
             break;
@@ -4467,6 +4547,8 @@ struct eltwise_same_input_test : testing::TestWithParam<eltwise_same_input_test_
                 compare_outputs<float>(output, input);
             } else if (params.input_type == data_types::f16) {
                 compare_outputs<ov::float16>(output, input);
+            } else if (params.input_type == data_types::bf16) {
+                compare_outputs<ov::bfloat16>(output, input);
             } else if (params.input_type == data_types::i8) {
                 compare_outputs<int8_t>(output, input);
             } else if (params.input_type == data_types::u8) {
@@ -4638,7 +4720,7 @@ TEST_P(eltwise_test, fsv16) {
 
 
 static std::vector<eltwise_mode> modes = {eltwise_mode::sum, eltwise_mode::prod};
-static std::vector<data_types> types = {data_types::f32, data_types::f16};
+static std::vector<data_types> types = {data_types::f32, data_types::f16, data_types::bf16};
 static std::vector<std::vector<std::vector<ov::Dimension::value_type>>> inputs = {
         {{1, 2, 3, 4}, {1, 2, 3, 4}},
         {{1, 16, 8, 2}, {1, 16, 8, 2}},
@@ -4838,6 +4920,640 @@ INSTANTIATE_TEST_SUITE_P(eltwise, eltwise_test_mixed_precision,
                                 ::testing::ValuesIn(inputs)
                                 ));
 
+class eltwise_kernel_vload8_for_test : public kernel_selector::EltwiseKernel_vload8 {
+public:
+    using EltwiseKernel_vload8::Validate;
+};
+
+struct vload8_padding_options {
+    int64_t upper_batch = 0;
+    bool pad_weights = true;
+};
+
+static kernel_selector::eltwise_params make_vload8_feature_broadcast_params(size_t x, size_t y) {
+    kernel_selector::eltwise_params params;
+    params.inputs = {
+        kernel_selector::DataTensor(std::vector<size_t>{x, y, 4, 2}, kernel_selector::Datatype::F32, kernel_selector::DataLayout::bfyx),
+        kernel_selector::DataTensor(std::vector<size_t>{x, y, 1, 2}, kernel_selector::Datatype::F32, kernel_selector::DataLayout::bfyx),
+    };
+    params.outputs = {
+        kernel_selector::DataTensor(std::vector<size_t>{x, y, 4, 2}, kernel_selector::Datatype::F32, kernel_selector::DataLayout::bfyx),
+    };
+    params.operations.push_back({
+        {kernel_selector::eltwise_params::InputType::Buffer(0), kernel_selector::eltwise_params::InputType::Buffer(1)},
+        kernel_selector::EltwiseMode::MUL,
+    });
+    return params;
+}
+
+template <typename T>
+void test_vload8_feature_broadcast(data_types data_type,
+                                   bool broadcast_first,
+                                   const tensor& values_size = tensor(2, 4, 16, 3),
+                                   const tensor& weights_size = tensor(2, 1, 16, 3),
+                                   bool expect_vload8 = true,
+                                   bool pad_broadcast = false,
+                                   bool pad_output = false,
+                                   format::type broadcast_format = format::bfyx,
+                                   const vload8_padding_options& padding_options = {}) {
+    auto& engine = get_test_engine();
+    const layout values_layout(data_type, format::bfyx, values_size);
+    const layout weights_layout(data_type, format::bfyx, weights_size);
+    const bool matching_batch_padding = padding_options.upper_batch != 0;
+    const padding matching_padding({0, 0, 0, 0}, {padding_options.upper_batch, 0, 0, 0});
+    const bool reorder_output = pad_output || matching_batch_padding;
+
+    auto values = engine.allocate_memory(values_layout);
+    auto weights = engine.allocate_memory(weights_layout);
+    VF<T> values_data(values_layout.count());
+    VF<T> weights_data(weights_layout.count());
+    for (size_t i = 0; i < values_data.size(); ++i)
+        values_data[i] = T((static_cast<int>(i % 29) - 14) * 0.125f);
+    for (size_t i = 0; i < weights_data.size(); ++i)
+        weights_data[i] = T((static_cast<int>(i % 13) - 6) * 0.0625f);
+    set_values(values, values_data);
+    set_values(weights, weights_data);
+
+    auto make_topology = [&](const primitive_id& eltwise_id) {
+        topology topo;
+        topo.add(input_layout("values", values_layout));
+        topo.add(input_layout("weights", weights_layout));
+        primitive_id values_id = "values";
+        primitive_id weights_id = "weights";
+        if (matching_batch_padding) {
+            values_id = "values_prepared";
+            topo.add(reorder(values_id, input_info("values"), values_layout.with_padding(matching_padding)));
+            if (padding_options.pad_weights) {
+                weights_id = "weights_prepared";
+                topo.add(reorder(weights_id, input_info("weights"), weights_layout.with_padding(matching_padding)));
+            }
+        } else if (pad_broadcast || broadcast_format != format::bfyx) {
+            weights_id = "weights_prepared";
+            const layout prepared_layout(data_type, broadcast_format, weights_size, pad_broadcast ? padding{{0, 0, 0, 1}, 0} : padding{});
+            topo.add(reorder(weights_id, input_info("weights"), prepared_layout));
+        }
+        const std::vector<input_info> inputs = broadcast_first ? std::vector<input_info>{input_info(weights_id), input_info(values_id)}
+                                                               : std::vector<input_info>{input_info(values_id), input_info(weights_id)};
+        auto eltwise_prim = eltwise(eltwise_id, inputs, eltwise_mode::prod, DEFAULT_BROADCAST_SPEC);
+        if (pad_output)
+            eltwise_prim.output_paddings = {padding({0, 0, 0, 1}, {0, 0, 0, 0})};
+        if (matching_batch_padding)
+            eltwise_prim.output_paddings = {matching_padding};
+        topo.add(eltwise_prim);
+        if (reorder_output)
+            topo.add(reorder(eltwise_id + "_out", input_info(eltwise_id), layout(data_type, format::bfyx, values_size)));
+        return topo;
+    };
+
+    const auto opt_output_id = reorder_output ? primitive_id("eltwise_opt_out") : primitive_id("eltwise_opt");
+    ExecutionConfig opt_config = get_test_default_config(engine);
+    opt_config.set_property(ov::intel_gpu::custom_outputs(std::vector<std::string>{opt_output_id}));
+    network opt_network(engine, make_topology("eltwise_opt"), opt_config);
+    opt_network.set_input_data("values", values);
+    opt_network.set_input_data("weights", weights);
+    const auto opt_info = opt_network.get_primitive_info("eltwise_opt");
+    if (expect_vload8) {
+        ASSERT_NE(opt_info.find("eltwise_simple_vload8"), std::string::npos) << opt_info;
+    } else {
+        ASSERT_EQ(opt_info.find("eltwise_simple_vload8"), std::string::npos) << opt_info;
+    }
+    auto opt_output = opt_network.execute().at(opt_output_id).get_memory();
+
+    const auto ref_output_id = reorder_output ? primitive_id("eltwise_ref_out") : primitive_id("eltwise_ref");
+    ExecutionConfig ref_config = get_test_default_config(engine);
+    ref_config.set_property(ov::intel_gpu::custom_outputs(std::vector<std::string>{ref_output_id}));
+    ref_config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{{"eltwise_ref", {format::bfyx, "generic_eltwise_ref"}}}));
+    network ref_network(engine, make_topology("eltwise_ref"), ref_config);
+    ref_network.set_input_data("values", values);
+    ref_network.set_input_data("weights", weights);
+    auto ref_output = ref_network.execute().at(ref_output_id).get_memory();
+
+    mem_lock<T, mem_lock_type::read> opt_ptr(opt_output, get_test_stream());
+    mem_lock<T, mem_lock_type::read> ref_ptr(ref_output, get_test_stream());
+    ASSERT_EQ(opt_output->get_layout().count(), ref_output->get_layout().count());
+    ASSERT_EQ(std::memcmp(opt_ptr.data(), ref_ptr.data(), opt_output->get_layout().bytes_count()), 0);
+}
+
+TEST(eltwise_gpu, vload8_f16_feature_broadcast_bit_exact) {
+    skip_if_no_fp16();
+    test_vload8_feature_broadcast<ov::float16>(data_types::f16, false);
+}
+
+TEST(eltwise_gpu, vload8_f16_feature_broadcast_first_bit_exact) {
+    skip_if_no_fp16();
+    test_vload8_feature_broadcast<ov::float16>(data_types::f16, true);
+}
+
+TEST(eltwise_gpu, vload8_f32_feature_broadcast_bit_exact) {
+    test_vload8_feature_broadcast<float>(data_types::f32, false);
+}
+
+TEST(eltwise_gpu, vload8_f32_feature_broadcast_first_bit_exact) {
+    test_vload8_feature_broadcast<float>(data_types::f32, true);
+}
+
+TEST(eltwise_gpu, vload8_bf16_feature_broadcast_bit_exact) {
+    test_vload8_feature_broadcast<ov::bfloat16>(data_types::bf16, false);
+}
+
+TEST(eltwise_gpu, vload8_bf16_feature_broadcast_first_bit_exact) {
+    test_vload8_feature_broadcast<ov::bfloat16>(data_types::bf16, true);
+}
+
+TEST(eltwise_gpu, vload8_rejects_unaligned_feature_plane) {
+    skip_if_no_fp16();
+    test_vload8_feature_broadcast<ov::float16>(data_types::f16, false, tensor(2, 4, 5, 3), tensor(2, 1, 5, 3), false);
+}
+
+TEST(eltwise_gpu, vload8_rejects_padded_broadcast_input) {
+    skip_if_no_fp16();
+    test_vload8_feature_broadcast<ov::float16>(data_types::f16, false, tensor(2, 4, 16, 3), tensor(2, 1, 16, 3), false, true);
+}
+
+TEST(eltwise_gpu, vload8_same_shape_regression_bit_exact) {
+    skip_if_no_fp16();
+    test_vload8_feature_broadcast<ov::float16>(data_types::f16, false, tensor(2, 4, 16, 3), tensor(2, 4, 16, 3));
+}
+
+TEST(eltwise_gpu, vload8_scalar_first_broadcast_bit_exact) {
+    skip_if_no_fp16();
+    test_vload8_feature_broadcast<ov::float16>(data_types::f16, true, tensor(2, 4, 16, 3), tensor(1, 1, 1, 1));
+}
+
+TEST(eltwise_gpu, vload8_rejects_padded_output) {
+    skip_if_no_fp16();
+    test_vload8_feature_broadcast<ov::float16>(data_types::f16, false, tensor(2, 4, 16, 3), tensor(2, 1, 16, 3), false, false, true);
+}
+
+TEST(eltwise_gpu, vload8_matching_batch_padding_regression_bit_exact) {
+    vload8_padding_options padding_options;
+    padding_options.upper_batch = 1;
+    test_vload8_feature_broadcast<float>(data_types::f32, false, tensor(2, 4, 16, 3), tensor(2, 4, 16, 3), true, false, false, format::bfyx, padding_options);
+}
+
+TEST(eltwise_gpu, vload8_rejects_unaligned_logical_size_with_matching_batch_padding) {
+    vload8_padding_options padding_options;
+    padding_options.upper_batch = 3;
+    padding_options.pad_weights = false;
+    test_vload8_feature_broadcast<float>(data_types::f32, false, tensor(1, 1, 10, 1), tensor(1, 1, 1, 1), false, false, false, format::bfyx, padding_options);
+}
+
+TEST(eltwise_gpu, vload8_accepts_aligned_logical_size_with_unaligned_physical_padding) {
+    const layout padded_output(data_types::f32, format::bfyx, tensor(8, 1, 1, 1), padding({0, 0, 0, 0}, {1, 0, 0, 0}));
+    ASSERT_EQ(padded_output.count(), size_t(8));
+    ASSERT_EQ(padded_output.get_linear_size(), size_t(9));
+
+    vload8_padding_options padding_options;
+    padding_options.upper_batch = 1;
+    padding_options.pad_weights = false;
+    test_vload8_feature_broadcast<float>(data_types::f32, false, tensor(8, 1, 1, 1), tensor(1, 1, 1, 1), true, false, false, format::bfyx, padding_options);
+}
+
+TEST(eltwise_gpu, vload8_rejects_shape_agnostic_feature_broadcast) {
+    auto params = make_vload8_feature_broadcast_params(16, 3);
+    eltwise_kernel_vload8_for_test kernel;
+    params.is_shape_agnostic = true;
+    ASSERT_FALSE(kernel.Validate(params));
+    params.is_shape_agnostic = false;
+    ASSERT_TRUE(kernel.Validate(params));
+}
+
+TEST(eltwise_gpu, vload8_rejects_empty_feature_broadcast) {
+    eltwise_kernel_vload8_for_test kernel;
+    ASSERT_FALSE(kernel.Validate(make_vload8_feature_broadcast_params(0, 3)));
+    ASSERT_FALSE(kernel.Validate(make_vload8_feature_broadcast_params(16, 0)));
+}
+
+TEST(eltwise_gpu, vload8_rejects_batch_broadcast) {
+    skip_if_no_fp16();
+    test_vload8_feature_broadcast<ov::float16>(data_types::f16, false, tensor(2, 4, 16, 3), tensor(1, 1, 16, 3), false);
+}
+
+TEST(eltwise_gpu, vload8_rejects_spatial_broadcast) {
+    skip_if_no_fp16();
+    test_vload8_feature_broadcast<ov::float16>(data_types::f16, false, tensor(2, 4, 16, 3), tensor(2, 1, 1, 3), false);
+}
+
+TEST(eltwise_gpu, vload8_rejects_blocked_feature_broadcast) {
+    skip_if_no_fp16();
+    test_vload8_feature_broadcast<ov::float16>(data_types::f16, false, tensor(2, 4, 16, 3), tensor(2, 1, 16, 3), false, false, false, format::b_fs_yx_fsv16);
+}
+
+namespace {
+template <typename OutputT>
+void test_generic_ref_zeros_feature_padding_of_single_element_output(data_types output_type) {
+    // A single-element b_fs_yx_fsv16 output has one valid feature lane and 15 padding lanes. The padding-reset
+    // work-items of generic_eltwise_ref must store to their own lanes. OUTPUT_GET_INDEX of a single-element tensor is
+    // folded to the first element offset, so storing through it made every padding lane overwrite the result.
+    constexpr size_t feature_block_size = 16;
+    auto& engine = get_test_engine();
+
+    const layout in_layout{ov::PartialShape{1, 1, 1, 1}, data_types::f32, format::b_fs_yx_fsv16};
+    auto input = engine.allocate_memory(in_layout);
+    std::vector<float> input_data(in_layout.get_linear_size(), 0.0f);
+    input_data[0] = 3.0f;
+    set_values(input, input_data);
+    auto scale = engine.allocate_memory({ov::PartialShape{1, 1, 1, 1}, data_types::f32, format::bfyx});
+    set_values(scale, {0.5f});
+
+    topology topology(input_layout("input", in_layout),
+                      data("scale", scale),
+                      eltwise("eltwise", {input_info("input"), input_info("scale")}, eltwise_mode::prod, output_type));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{
+        {"eltwise", {format::b_fs_yx_fsv16, "generic_eltwise_ref", impl_types::ocl}},
+    }));
+    network network(engine, topology, config);
+    network.set_input_data("input", input);
+    ASSERT_NE(network.get_primitive_info("eltwise").find("generic_eltwise_ref"), std::string::npos);
+
+    // Fill the output with a dirty value to check that the padding lanes are reset.
+    auto eltwise_output = network.get_primitive("eltwise")->output_memory_ptr();
+    ASSERT_EQ(eltwise_output->get_layout().get_linear_size(), feature_block_size);
+    set_values(eltwise_output, std::vector<OutputT>(feature_block_size, OutputT(7.0f)));
+
+    auto outputs = network.execute();
+    auto output = outputs.at("eltwise").get_memory();
+    ASSERT_TRUE(engine.is_the_same_buffer(*eltwise_output, *output));
+    cldnn::mem_lock<OutputT, mem_lock_type::read> output_ptr(output, get_test_stream());
+    ASSERT_EQ(static_cast<float>(output_ptr[0]), 1.5f);
+    for (size_t lane = 1; lane < feature_block_size; ++lane) {
+        ASSERT_EQ(static_cast<float>(output_ptr[lane]), 0.0f) << "padding lane " << lane;
+    }
+}
+}  // namespace
+
+TEST(eltwise_gpu, generic_ref_zeros_feature_padding_of_single_element_output_f32) {
+    test_generic_ref_zeros_feature_padding_of_single_element_output<float>(data_types::f32);
+}
+
+TEST(eltwise_gpu, generic_ref_zeros_feature_padding_of_single_element_output_f16) {
+    skip_if_no_fp16();
+    test_generic_ref_zeros_feature_padding_of_single_element_output<ov::float16>(data_types::f16);
+}
+
+namespace {
+template <typename T>
+void verify_fsv16_output_and_padding(const memory::ptr& ref_mem, const memory::ptr& opt_mem) {
+    const auto layout = opt_mem->get_layout();
+    ASSERT_EQ(layout, ref_mem->get_layout());
+    const size_t batch_size = layout.batch();
+    const size_t feature_size = layout.feature();
+    const size_t y_size = layout.spatial(1);
+    const size_t x_size = layout.spatial(0);
+    constexpr size_t fsv = 16U;
+    const size_t f_blocks = (feature_size + fsv - 1U) / fsv;
+
+    cldnn::mem_lock<T, mem_lock_type::read> ref_ptr(ref_mem, get_test_stream());
+    cldnn::mem_lock<T, mem_lock_type::read> opt_ptr(opt_mem, get_test_stream());
+    for (size_t b = 0; b < batch_size; ++b) {
+        for (size_t fb = 0; fb < f_blocks; ++fb) {
+            for (size_t y = 0; y < y_size; ++y) {
+                for (size_t x = 0; x < x_size; ++x) {
+                    const size_t base_offset = (((b * f_blocks + fb) * y_size + y) * x_size + x) * fsv;
+                    for (size_t lane = 0; lane < fsv; ++lane) {
+                        const size_t f = fb * fsv + lane;
+                        if (f < feature_size) {
+                            ASSERT_EQ(opt_ptr[base_offset + lane], ref_ptr[base_offset + lane])
+                                << "Mismatch at b=" << b << " f=" << f << " y=" << y << " x=" << x;
+                        } else {
+                            ASSERT_EQ(static_cast<float>(opt_ptr[base_offset + lane]), 0.0F)
+                                << "Non-zero padding at b=" << b << " f=" << f << " y=" << y << " x=" << x;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+}  // namespace
+
+TEST(eltwise_gpu, blocked_opt_dynamic_fsv16_multi_shape_and_broadcast) {
+    skip_if_no_fp16();
+    auto& engine = get_test_engine();
+    tests::random_generator rg(GET_SUITE_NAME);
+
+    const layout dyn_layout{ov::PartialShape::dynamic(4), data_types::f16, format::b_fs_yx_fsv16};
+    topology topo(input_layout("input0", dyn_layout),
+                  input_layout("input1", dyn_layout),
+                  eltwise("eltwise", {input_info("input0"), input_info("input1")}, eltwise_mode::prod));
+
+    ExecutionConfig ref_config = get_test_default_config(engine);
+    ref_config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    ref_config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{
+        {"eltwise", {format::b_fs_yx_fsv16, "generic_eltwise_ref", impl_types::ocl}},
+    }));
+    network ref_net(engine, topo, ref_config);
+
+    ExecutionConfig opt_config = get_test_default_config(engine);
+    opt_config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    network opt_net(engine, topo, opt_config);
+
+    const auto* opt_impl = opt_net.get_primitive("eltwise")->get_impl();
+    ASSERT_NE(opt_impl, nullptr);
+    ASSERT_TRUE(opt_impl->is_dynamic());
+    ASSERT_EQ(opt_impl->get_kernel_name(), "eltwise_blocked_opt");
+
+    const std::vector<std::pair<ov::PartialShape, ov::PartialShape>> shapes = {
+        {{1, 32, 16, 16}, {1, 32, 1, 1}},
+        {{2, 20, 7, 5}, {2, 20, 1, 1}},
+        {{2, 1, 8, 6}, {1, 10, 8, 6}},
+        {{1, 16, 8, 8}, {1, 1, 8, 8}},
+        {{1, 5, 4, 4}, {1, 5, 4, 4}},
+        {{1, 8, 4, 4}, {1, 8, 4, 4}},
+        {{1, 1, 3, 3}, {1, 1, 3, 3}},
+    };
+
+    for (const auto& [shape0, shape1] : shapes) {
+        const layout mem_layout0{shape0, data_types::f16, format::b_fs_yx_fsv16};
+        const layout mem_layout1{shape1, data_types::f16, format::b_fs_yx_fsv16};
+        auto mem0 = engine.allocate_memory(mem_layout0);
+        auto mem1 = engine.allocate_memory(mem_layout1);
+        set_values(mem0, rg.generate_random_1d<ov::float16>(mem_layout0.get_linear_size(), -4, 4, 4));
+        set_values(mem1, rg.generate_random_1d<ov::float16>(mem_layout1.get_linear_size(), -4, 4, 4));
+
+        ref_net.set_input_data("input0", mem0);
+        ref_net.set_input_data("input1", mem1);
+        auto ref_out = ref_net.execute().at("eltwise").get_memory();
+
+        opt_net.set_input_data("input0", mem0);
+        opt_net.set_input_data("input1", mem1);
+        auto opt_out = opt_net.execute().at("eltwise").get_memory();
+
+        verify_fsv16_output_and_padding<ov::float16>(ref_out, opt_out);
+    }
+}
+
+TEST(eltwise_gpu, blocked_opt_dynamic_fsv16_static_channel_se_mul_and_cache) {
+    skip_if_no_fp16();
+    auto& engine = get_test_engine();
+    tests::random_generator rg(GET_SUITE_NAME);
+
+    const layout dyn_in0{ov::PartialShape{-1, 32, -1, -1}, data_types::f16, format::b_fs_yx_fsv16};
+    const layout dyn_in1{ov::PartialShape{-1, 32, 1, 1}, data_types::f16, format::b_fs_yx_fsv16};
+    topology topo(input_layout("input0", dyn_in0),
+                  input_layout("input1", dyn_in1),
+                  eltwise("eltwise", {input_info("input0"), input_info("input1")}, eltwise_mode::prod));
+
+    ExecutionConfig ref_config = get_test_default_config(engine);
+    ref_config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    ref_config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{
+        {"eltwise", {format::b_fs_yx_fsv16, "generic_eltwise_ref", impl_types::ocl}},
+    }));
+    network ref_net(engine, topo, ref_config);
+
+    ExecutionConfig opt_config = get_test_default_config(engine);
+    opt_config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    auto opt_net = get_network(engine, topo, opt_config, get_test_stream_ptr(), true);
+
+    const auto* opt_impl = opt_net->get_primitive("eltwise")->get_impl();
+    ASSERT_NE(opt_impl, nullptr);
+    ASSERT_TRUE(opt_impl->is_dynamic());
+    ASSERT_EQ(opt_impl->get_kernel_name(), "eltwise_blocked_opt");
+
+    const std::vector<std::pair<ov::PartialShape, ov::PartialShape>> shapes = {
+        {{1, 32, 20, 18}, {1, 32, 1, 1}},
+        {{3, 32, 8, 12}, {3, 32, 1, 1}},
+    };
+
+    for (const auto& [shape0, shape1] : shapes) {
+        const layout mem_layout0{shape0, data_types::f16, format::b_fs_yx_fsv16};
+        const layout mem_layout1{shape1, data_types::f16, format::b_fs_yx_fsv16};
+        auto mem0 = engine.allocate_memory(mem_layout0);
+        auto mem1 = engine.allocate_memory(mem_layout1);
+        set_values(mem0, rg.generate_random_1d<ov::float16>(mem_layout0.get_linear_size(), -4, 4, 4));
+        set_values(mem1, rg.generate_random_1d<ov::float16>(mem_layout1.get_linear_size(), -4, 4, 4));
+
+        ref_net.set_input_data("input0", mem0);
+        ref_net.set_input_data("input1", mem1);
+        auto ref_out = ref_net.execute().at("eltwise").get_memory();
+
+        opt_net->set_input_data("input0", mem0);
+        opt_net->set_input_data("input1", mem1);
+        auto opt_out = opt_net->execute().at("eltwise").get_memory();
+
+        verify_fsv16_output_and_padding<ov::float16>(ref_out, opt_out);
+    }
+}
+
+TEST(eltwise_gpu, blocked_opt_dynamic_fsv16_static_scalar_and_fallbacks) {
+    skip_if_no_fp16();
+    auto& engine = get_test_engine();
+    tests::random_generator rg(GET_SUITE_NAME);
+
+    auto make_opt_config = [&engine]() {
+        ExecutionConfig cfg = get_test_default_config(engine);
+        cfg.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+        return cfg;
+    };
+
+    // Dynamic fsv16 + static bfyx scalar (also with lower-X padding) should select dynamic eltwise_blocked_opt
+    {
+        auto scale = engine.allocate_memory({ov::PartialShape{1, 1, 1, 1}, data_types::f16, format::bfyx});
+        set_values(scale, {ov::float16(2.5F)});
+        auto padded_scale = engine.allocate_memory(layout{ov::PartialShape{1, 1, 1, 1}, data_types::f16, format::bfyx, padding({0, 0, 0, 1}, {0, 0, 0, 0})});
+        set_values(padded_scale, {ov::float16(100.0F), ov::float16(2.5F)});
+
+        for (const auto& scale_mem : {scale, padded_scale}) {
+            auto make_topo = [&scale_mem]() {
+                return topology(input_layout("input0", layout{ov::PartialShape::dynamic(4), data_types::f16, format::b_fs_yx_fsv16}),
+                                data("scale", scale_mem),
+                                eltwise("eltwise", {input_info("input0"), input_info("scale")}, eltwise_mode::prod));
+            };
+
+            ExecutionConfig ref_config = make_opt_config();
+            ref_config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{
+                {"eltwise", {format::b_fs_yx_fsv16, "generic_eltwise_ref", impl_types::ocl}},
+            }));
+            network ref_net(engine, make_topo(), ref_config);
+            network opt_net(engine, make_topo(), make_opt_config());
+
+            const auto* opt_impl = opt_net.get_primitive("eltwise")->get_impl();
+            ASSERT_NE(opt_impl, nullptr);
+            ASSERT_TRUE(opt_impl->is_dynamic());
+            ASSERT_EQ(opt_impl->get_kernel_name(), "eltwise_blocked_opt");
+
+            const layout mem_layout{ov::PartialShape{1, 10, 6, 4}, data_types::f16, format::b_fs_yx_fsv16};
+            auto mem0 = engine.allocate_memory(mem_layout);
+            set_values(mem0, rg.generate_random_1d<ov::float16>(mem_layout.get_linear_size(), -4, 4, 4));
+
+            ref_net.set_input_data("input0", mem0);
+            auto ref_out = ref_net.execute().at("eltwise").get_memory();
+            opt_net.set_input_data("input0", mem0);
+            auto opt_out = opt_net.execute().at("eltwise").get_memory();
+            verify_fsv16_output_and_padding<ov::float16>(ref_out, opt_out);
+        }
+    }
+
+    // Unsupported vector mode (eq) must fall back to generic_eltwise_ref
+    {
+        const layout dyn_layout{ov::PartialShape::dynamic(4), data_types::f16, format::b_fs_yx_fsv16};
+        topology topo(input_layout("input0", dyn_layout),
+                      input_layout("input1", dyn_layout),
+                      eltwise("eltwise", {input_info("input0"), input_info("input1")}, eltwise_mode::eq));
+        network net(engine, topo, make_opt_config());
+        const auto* impl = net.get_primitive("eltwise")->get_impl();
+        ASSERT_NE(impl, nullptr);
+        ASSERT_TRUE(impl->is_dynamic());
+        ASSERT_EQ(impl->get_kernel_name(), "generic_eltwise_ref");
+    }
+
+    // Dynamic bfyx second input mixed with dynamic fsv16 must fall back to generic_eltwise_ref
+    {
+        topology topo(input_layout("input0", layout{ov::PartialShape::dynamic(4), data_types::f16, format::b_fs_yx_fsv16}),
+                      input_layout("input1", layout{ov::PartialShape::dynamic(4), data_types::f16, format::bfyx}),
+                      eltwise("eltwise", {input_info("input0"), input_info("input1")}, eltwise_mode::sum));
+        network net(engine, topo, make_opt_config());
+        const auto* impl = net.get_primitive("eltwise")->get_impl();
+        ASSERT_NE(impl, nullptr);
+        ASSERT_TRUE(impl->is_dynamic());
+        ASSERT_EQ(impl->get_kernel_name(), "generic_eltwise_ref");
+    }
+}
+
+TEST(eltwise_gpu, blocked_opt_dynamic_fsv16_fused_per_channel) {
+    skip_if_no_fp16();
+    auto& engine = get_test_engine();
+    tests::random_generator rg(GET_SUITE_NAME);
+
+    auto make_config = []() {
+        ExecutionConfig cfg = get_test_default_config(get_test_engine());
+        cfg.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+        cfg.set_property(ov::intel_gpu::optimize_data(true));
+        return cfg;
+    };
+
+    // The per-channel fused input is reordered to fsv16, so the partial vector (C=10) still reads within its feature block
+    for (const int64_t channels : {16, 10}) {
+        const layout dyn_layout{ov::PartialShape{-1, channels, -1, -1}, data_types::f16, format::b_fs_yx_fsv16};
+        const layout scale_layout{ov::PartialShape{1, channels, 1, 1}, data_types::f16, format::bfyx};
+        topology topo(input_layout("input0", dyn_layout),
+                      input_layout("input1", dyn_layout),
+                      input_layout("scale", scale_layout),
+                      eltwise("eltwise", {input_info("input0"), input_info("input1")}, eltwise_mode::sum),
+                      eltwise("eltwise_fused", {input_info("eltwise"), input_info("scale")}, eltwise_mode::prod),
+                      reorder("out", input_info("eltwise_fused"), format::bfyx, data_types::f32));
+
+        ExecutionConfig ref_config = make_config();
+        ref_config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{
+            {"eltwise", {format::b_fs_yx_fsv16, "generic_eltwise_ref", impl_types::ocl}},
+        }));
+        network ref_net(engine, topo, ref_config);
+        network opt_net(engine, topo, make_config());
+
+        const auto opt_inst = opt_net.get_primitive("eltwise");
+        const auto& fused_prims = opt_inst->get_node().get_fused_primitives();
+        ASSERT_EQ(fused_prims.size(), 1U) << "channels=" << channels;
+        ASSERT_EQ(opt_inst->get_node().get_dependency(fused_prims[0].outer_dep_start_idx).get_output_layout().format, format::b_fs_yx_fsv16);
+        const auto* opt_impl = opt_inst->get_impl();
+        ASSERT_NE(opt_impl, nullptr);
+        ASSERT_TRUE(opt_impl->is_dynamic());
+        ASSERT_EQ(opt_impl->get_kernel_name(), "eltwise_blocked_opt") << "channels=" << channels;
+
+        const layout mem_layout{ov::PartialShape{2, channels, 5, 3}, data_types::f16, format::b_fs_yx_fsv16};
+        auto mem0 = engine.allocate_memory(mem_layout);
+        auto mem1 = engine.allocate_memory(mem_layout);
+        auto scale = engine.allocate_memory(scale_layout);
+        set_values(mem0, rg.generate_random_1d<ov::float16>(mem_layout.get_linear_size(), -4, 4, 4));
+        set_values(mem1, rg.generate_random_1d<ov::float16>(mem_layout.get_linear_size(), -4, 4, 4));
+        set_values(scale, rg.generate_random_1d<ov::float16>(static_cast<size_t>(channels), -4, 4, 4));
+
+        for (auto* net : {&ref_net, &opt_net}) {
+            net->set_input_data("input0", mem0);
+            net->set_input_data("input1", mem1);
+            net->set_input_data("scale", scale);
+        }
+        auto ref_out = ref_net.execute().at("out").get_memory();
+        auto opt_out = opt_net.execute().at("out").get_memory();
+
+        cldnn::mem_lock<float, mem_lock_type::read> ref_ptr(ref_out, get_test_stream());
+        cldnn::mem_lock<float, mem_lock_type::read> opt_ptr(opt_out, get_test_stream());
+        ASSERT_EQ(ref_ptr.size(), opt_ptr.size());
+        for (size_t i = 0; i < ref_ptr.size(); ++i) {
+            ASSERT_EQ(opt_ptr[i], ref_ptr[i]) << "channels=" << channels << " i=" << i;
+        }
+    }
+}
+
+class eltwise_kernel_blocked_opt_for_test : public kernel_selector::EltwiseKernel_blocked_opt {
+public:
+    using EltwiseKernel_blocked_opt::Validate;
+};
+
+namespace {
+// Like convert_data_tensor(), only explicit padding is stored as pad (the size-based constructor also stores block alignment there)
+kernel_selector::DataTensor make_blocked_opt_fsv16_tensor(size_t channels, size_t pad_before = 0, size_t pad_after = 0) {
+    namespace ks = kernel_selector;
+    constexpr size_t x = 3;
+    constexpr size_t y = 5;
+    constexpr size_t batch = 2;
+    return ks::DataTensor({ks::Tensor::Dim(x, 1),
+                           ks::Tensor::Dim(y, x),
+                           ks::Tensor::Dim(channels, x * y, ks::Tensor::Pad(pad_before, pad_after)),
+                           ks::Tensor::Dim(batch, x * y * (pad_before + channels + pad_after))},
+                          ks::Datatype::F16,
+                          ks::DataLayout::b_fs_yx_fsv16);
+}
+}  // namespace
+
+TEST(eltwise_gpu, blocked_opt_dynamic_rejects_unaligned_fused_vector) {
+    namespace ks = kernel_selector;
+    const auto make_params = [](size_t channels, const ks::DataTensor& fused_tensor) {
+        ks::eltwise_params params;
+        params.is_shape_agnostic = true;
+        const auto tensor = make_blocked_opt_fsv16_tensor(channels);
+        params.inputs = {tensor, tensor};
+        params.outputs = {tensor};
+        params.operations.push_back({{ks::eltwise_params::InputType::Buffer(0), ks::eltwise_params::InputType::Buffer(1)}, ks::EltwiseMode::ADD});
+        ks::fused_operation_desc fused_op;
+        fused_op.op_params = std::make_shared<ks::eltwise_fuse_params>(ks::EltwiseMode::MUL, false);
+        fused_op.dep_idx_start = 2;
+        fused_op.dep_size = 1;
+        fused_op.op_id = 0;
+        fused_op.tensors = {fused_tensor};
+        params.fused_ops.push_back(fused_op);
+        return params;
+    };
+    const auto planar = [](size_t channels) {
+        return ks::DataTensor(std::vector<size_t>{1, 1, channels, 1}, ks::Datatype::F16, ks::DataLayout::bfyx);
+    };
+
+    eltwise_kernel_blocked_opt_for_test kernel;
+    ASSERT_TRUE(kernel.Validate(make_params(16, planar(16))));
+    // vload8 of the second vector would read past a 10-element planar tensor
+    ASSERT_FALSE(kernel.Validate(make_params(10, planar(10))));
+    // A blocked fused tensor is padded to 16 features, so the second vector stays in bounds
+    ASSERT_TRUE(kernel.Validate(make_params(10, ks::DataTensor(std::vector<size_t>{1, 1, 10, 1}, ks::Datatype::F16, ks::DataLayout::b_fs_yx_fsv16))));
+    // Lower-X padding makes the planar features non-contiguous
+    const ks::DataTensor padded_planar({ks::Tensor::Dim(1, 1, ks::Tensor::Pad(1, 0)), ks::Tensor::Dim(1, 2), ks::Tensor::Dim(16, 2), ks::Tensor::Dim(1, 32)},
+                                       ks::Datatype::F16,
+                                       ks::DataLayout::bfyx,
+                                       1);
+    ASSERT_FALSE(kernel.Validate(make_params(16, padded_planar)));
+    // A lower feature pad of 4 makes the second vector of a blocked fused tensor cross into the next feature block
+    ASSERT_FALSE(kernel.Validate(make_params(16, make_blocked_opt_fsv16_tensor(16, 4, 0))));
+    ASSERT_TRUE(kernel.Validate(make_params(16, make_blocked_opt_fsv16_tensor(16, 8, 0))));
+}
+
+TEST(eltwise_gpu, blocked_opt_dynamic_rejects_feature_padded_output) {
+    namespace ks = kernel_selector;
+    const auto make_params = [](const ks::DataTensor& output) {
+        ks::eltwise_params params;
+        params.is_shape_agnostic = true;
+        params.inputs = {make_blocked_opt_fsv16_tensor(10), make_blocked_opt_fsv16_tensor(10)};
+        params.outputs = {output};
+        params.operations.push_back({{ks::eltwise_params::InputType::Buffer(0), ks::eltwise_params::InputType::Buffer(1)}, ks::EltwiseMode::ADD});
+        return params;
+    };
+
+    eltwise_kernel_blocked_opt_for_test kernel;
+    ASSERT_TRUE(kernel.Validate(make_params(make_blocked_opt_fsv16_tensor(10))));
+    // A pad that is not a multiple of 16 leaves the upper lanes of the last block outside the dispatch
+    ASSERT_FALSE(kernel.Validate(make_params(make_blocked_opt_fsv16_tensor(10, 8, 0))));
+    // Tail-lane zeroing would overwrite upper padding that may hold another tensor's data
+    ASSERT_FALSE(kernel.Validate(make_params(make_blocked_opt_fsv16_tensor(10, 0, 6))));
+}
 
 struct eltwise_layout_test_params {
     eltwise_mode mode;
@@ -5022,6 +5738,9 @@ struct eltwise_random_test : testing::TestWithParam<eltwise_random_test_params>
         case data_types::f16:
             fill_random_typed<ov::float16>(mem, -127, 127, 2);
             break;
+        case data_types::bf16:
+            fill_random_typed<ov::bfloat16>(mem, -127, 127, 2);
+            break;
         case data_types::i8:
             fill_random_typed<int8_t>(mem, -127, 127, 1);
             break;
@@ -5055,7 +5774,7 @@ struct eltwise_random_test : testing::TestWithParam<eltwise_random_test_params>
                         auto opt_out_offset = opt_output_lay.get_linear_offset(ref_out_coords);
                         auto opt_out_val = opt_ptr[opt_out_offset];
 
-                        ASSERT_EQ(opt_out_val, ref_out_val);
+                        ASSERT_EQ(opt_out_val, ref_out_val) << (float)ref_out_val << ' ' << (float)opt_out_val;
                         // ASSERT_NEAR(static_cast<float>(opt_out_val), static_cast<float>(ref_out_val), 1.e-1f);
                     }
                 }
@@ -5150,6 +5869,8 @@ struct eltwise_random_test : testing::TestWithParam<eltwise_random_test_params>
                 compare_outputs<int8_t>(output, output_opt);
             } else if (params.input_type == data_types::u8) {
                 compare_outputs<uint8_t>(output, output_opt);
+            } else if (params.input_type == data_types::bf16) {
+                compare_outputs<ov::bfloat16>(output, output_opt);
             } else {
                 FAIL() << "Not supported data type: " << static_cast<size_t>(params.input_type);
             }
@@ -5223,10 +5944,12 @@ INSTANTIATE_TEST_SUITE_P(eltwise_smoke_fsv4,
                             eltwise_random_test_param_generator()
                             .broadcast_params(data_types::f32, format::b_fs_yx_fsv4, format::b_fs_yx_fsv4)
                             .broadcast_params(data_types::f16, format::b_fs_yx_fsv4, format::b_fs_yx_fsv4)
+                            .broadcast_params(data_types::bf16, format::b_fs_yx_fsv4, format::b_fs_yx_fsv4)
                             .broadcast_params(data_types::i8, format::b_fs_yx_fsv4, format::b_fs_yx_fsv4)
                             .broadcast_params(data_types::u8, format::b_fs_yx_fsv4, format::b_fs_yx_fsv4)
                             .simple_params(data_types::f32, format::b_fs_yx_fsv4, format::b_fs_yx_fsv4)
                             .simple_params(data_types::f16, format::b_fs_yx_fsv4, format::b_fs_yx_fsv4)
+                            .simple_params(data_types::bf16, format::b_fs_yx_fsv4, format::b_fs_yx_fsv4)
                             .simple_params(data_types::i8, format::b_fs_yx_fsv4, format::b_fs_yx_fsv4)
                             .simple_params(data_types::u8, format::b_fs_yx_fsv4, format::b_fs_yx_fsv4)
                         ));
@@ -5237,6 +5960,8 @@ INSTANTIATE_TEST_SUITE_P(eltwise_smoke_export_import,
                             eltwise_random_test_param_generator()
                             .add(eltwise_random_test_params{ data_types::f16, {1, 1, 48, 64}, {1, 10, 48, 64}, format::b_fs_yx_fsv4,
                                                              format::b_fs_yx_fsv4, format::b_fs_yx_fsv4, eltwise_mode::sum, impl_types::any, true, false })
+                            .add(eltwise_random_test_params{ data_types::bf16, {1, 1, 48, 64}, {1, 10, 48, 64}, format::b_fs_yx_fsv4,
+                                                             format::b_fs_yx_fsv4, format::b_fs_yx_fsv4, eltwise_mode::sum, impl_types::any, true, false })
                          ));
 
 INSTANTIATE_TEST_SUITE_P(eltwise_smoke_fsv16,
@@ -5245,10 +5970,12 @@ INSTANTIATE_TEST_SUITE_P(eltwise_smoke_fsv16,
                             eltwise_random_test_param_generator()
                             .broadcast_params(data_types::f32, format::b_fs_yx_fsv16, format::b_fs_yx_fsv16)
                             .broadcast_params(data_types::f16, format::b_fs_yx_fsv16, format::b_fs_yx_fsv16)
+                            .broadcast_params(data_types::bf16, format::b_fs_yx_fsv16, format::b_fs_yx_fsv16)
                             .broadcast_params(data_types::i8, format::b_fs_yx_fsv16, format::b_fs_yx_fsv16)
                             .broadcast_params(data_types::u8, format::b_fs_yx_fsv16, format::b_fs_yx_fsv16)
                             .simple_params(data_types::f32, format::b_fs_yx_fsv16, format::b_fs_yx_fsv16)
                             .simple_params(data_types::f16, format::b_fs_yx_fsv16, format::b_fs_yx_fsv16)
+                            .simple_params(data_types::bf16, format::b_fs_yx_fsv16, format::b_fs_yx_fsv16)
                             .simple_params(data_types::i8, format::b_fs_yx_fsv16, format::b_fs_yx_fsv16)
                             .simple_params(data_types::u8, format::b_fs_yx_fsv16, format::b_fs_yx_fsv16)
                         ));
@@ -5259,6 +5986,7 @@ INSTANTIATE_TEST_SUITE_P(eltwise_smoke_dynamic,
                             auto dyn_types = {
                                 data_types::f32,
                                 data_types::f16,
+                                data_types::bf16,
                                 data_types::i8,
                                 data_types::u8,
                             };
@@ -5293,10 +6021,12 @@ INSTANTIATE_TEST_SUITE_P(eltwise_smoke_fsv32,
                             eltwise_random_test_param_generator()
                             .broadcast_params(data_types::f32, format::b_fs_yx_fsv32, format::b_fs_yx_fsv32)
                             .broadcast_params(data_types::f16, format::b_fs_yx_fsv32, format::b_fs_yx_fsv32)
+                            .broadcast_params(data_types::bf16, format::b_fs_yx_fsv32, format::b_fs_yx_fsv32)
                             .broadcast_params(data_types::i8, format::b_fs_yx_fsv32, format::b_fs_yx_fsv32)
                             .broadcast_params(data_types::u8, format::b_fs_yx_fsv32, format::b_fs_yx_fsv32)
                             .simple_params(data_types::f32, format::b_fs_yx_fsv32, format::b_fs_yx_fsv32)
                             .simple_params(data_types::f16, format::b_fs_yx_fsv32, format::b_fs_yx_fsv32)
+                            .simple_params(data_types::bf16, format::b_fs_yx_fsv32, format::b_fs_yx_fsv32)
                             .simple_params(data_types::i8, format::b_fs_yx_fsv32, format::b_fs_yx_fsv32)
                             .simple_params(data_types::u8, format::b_fs_yx_fsv32, format::b_fs_yx_fsv32)
                         ));
@@ -5307,10 +6037,12 @@ INSTANTIATE_TEST_SUITE_P(eltwise_smoke_bsv_fsv,
                             eltwise_random_test_param_generator()
                             .broadcast_params(data_types::f32, format::bs_fs_yx_bsv16_fsv16, format::bs_fs_yx_bsv16_fsv16)
                             .broadcast_params(data_types::f16, format::bs_fs_yx_bsv32_fsv16, format::bs_fs_yx_bsv32_fsv16)
+                            .broadcast_params(data_types::bf16, format::bs_fs_yx_bsv32_fsv16, format::bs_fs_yx_bsv32_fsv16)
                             .broadcast_params(data_types::i8, format::bs_fs_yx_bsv32_fsv32, format::bs_fs_yx_bsv32_fsv32)
                             .broadcast_params(data_types::u8, format::bs_fs_yx_bsv16_fsv32, format::bs_fs_yx_bsv16_fsv32)
                             .simple_params(data_types::f32, format::bs_fs_yx_bsv32_fsv16, format::bs_fs_yx_bsv32_fsv16)
                             .simple_params(data_types::f16, format::bs_fs_yx_bsv32_fsv16, format::bs_fs_yx_bsv32_fsv16)
+                            .simple_params(data_types::bf16, format::bs_fs_yx_bsv32_fsv16, format::bs_fs_yx_bsv32_fsv16)
                             .simple_params(data_types::i8, format::bs_fs_yx_bsv32_fsv32, format::bs_fs_yx_bsv32_fsv32)
                             .simple_params(data_types::u8, format::bs_fs_yx_bsv16_fsv32, format::bs_fs_yx_bsv16_fsv32)
                         ));
@@ -5321,6 +6053,8 @@ INSTANTIATE_TEST_SUITE_P(eltwise_smoke_batch_case_neg,
                             eltwise_random_test_param_generator()
                             .simple_params(data_types::f16, format::b_fs_yx_fsv16, format::b_fs_yx_fsv16)
                             .simple_params_bsv(data_types::f16, format::b_fs_yx_fsv16, format::b_fs_yx_fsv16)
+                            .simple_params(data_types::bf16, format::b_fs_yx_fsv16, format::b_fs_yx_fsv16)
+                            .simple_params_bsv(data_types::bf16, format::b_fs_yx_fsv16, format::b_fs_yx_fsv16)
                             .simple_params(data_types::u8, format::b_fs_yx_fsv32, format::b_fs_yx_fsv32)
                             .simple_params_bsv(data_types::u8, format::b_fs_yx_fsv32, format::b_fs_yx_fsv32)
                         ));
@@ -5331,8 +6065,11 @@ INSTANTIATE_TEST_SUITE_P(eltwise_smoke_batch_case_pos,
                             eltwise_random_test_param_generator()
                             .simple_params(data_types::f16, format::bs_fs_yx_bsv32_fsv32, format::bs_fs_yx_bsv32_fsv32)
                             .simple_params_bsv(data_types::f16, format::bs_fs_yx_bsv32_fsv32, format::bs_fs_yx_bsv32_fsv32)
+                            .simple_params(data_types::bf16, format::bs_fs_yx_bsv32_fsv32, format::bs_fs_yx_bsv32_fsv32)
+                            .simple_params_bsv(data_types::bf16, format::bs_fs_yx_bsv32_fsv32, format::bs_fs_yx_bsv32_fsv32)
                             .simple_params_bsv(data_types::u8, format::bs_fs_yx_bsv32_fsv32, format::bs_fs_yx_bsv32_fsv32)
                             .simple_params_bsv(data_types::f16, format::bs_fs_yx_bsv32_fsv16, format::bs_fs_yx_bsv32_fsv16)
+                            .simple_params_bsv(data_types::bf16, format::bs_fs_yx_bsv32_fsv16, format::bs_fs_yx_bsv32_fsv16)
                         ));
 
 INSTANTIATE_TEST_SUITE_P(eltwise_smoke_zyx,
@@ -5340,15 +6077,21 @@ INSTANTIATE_TEST_SUITE_P(eltwise_smoke_zyx,
                         testing::ValuesIn(
                             eltwise_random_test_param_generator()
                             .simple_params_zyx(data_types::f16, format::b_fs_zyx_fsv16, format::b_fs_zyx_fsv16)
+                            .simple_params_zyx(data_types::bf16, format::b_fs_zyx_fsv16, format::b_fs_zyx_fsv16)
                             .simple_params_zyx(data_types::u8, format::b_fs_zyx_fsv32, format::b_fs_zyx_fsv32)
                             .broadcast_params_zyx(data_types::f16, format::b_fs_zyx_fsv16, format::b_fs_zyx_fsv16)
+                            .broadcast_params_zyx(data_types::bf16, format::b_fs_zyx_fsv16, format::b_fs_zyx_fsv16)
                             .broadcast_params_zyx(data_types::u8, format::b_fs_zyx_fsv32, format::b_fs_zyx_fsv32)
                             .simple_params_bsv_zyx(data_types::f16, format::bs_fs_zyx_bsv32_fsv32, format::bs_fs_zyx_bsv32_fsv32)
+                            .simple_params_bsv_zyx(data_types::bf16, format::bs_fs_zyx_bsv32_fsv32, format::bs_fs_zyx_bsv32_fsv32)
                             .simple_params_bsv_zyx(data_types::u8, format::bs_fs_zyx_bsv32_fsv32, format::bs_fs_zyx_bsv32_fsv32)
                             .simple_params_bsv_zyx(data_types::f16, format::bs_fs_zyx_bsv32_fsv16, format::bs_fs_zyx_bsv32_fsv16)
+                            .simple_params_bsv_zyx(data_types::bf16, format::bs_fs_zyx_bsv32_fsv16, format::bs_fs_zyx_bsv32_fsv16)
                             .broadcast_params_bsv_zyx(data_types::f16, format::bs_fs_zyx_bsv32_fsv32, format::bs_fs_zyx_bsv32_fsv32)
+                            .broadcast_params_bsv_zyx(data_types::bf16, format::bs_fs_zyx_bsv32_fsv32, format::bs_fs_zyx_bsv32_fsv32)
                             .broadcast_params_bsv_zyx(data_types::u8, format::bs_fs_zyx_bsv32_fsv32, format::bs_fs_zyx_bsv32_fsv32)
                             .broadcast_params_bsv_zyx(data_types::f16, format::bs_fs_zyx_bsv32_fsv16, format::bs_fs_zyx_bsv32_fsv16)
+                            .broadcast_params_bsv_zyx(data_types::bf16, format::bs_fs_zyx_bsv32_fsv16, format::bs_fs_zyx_bsv32_fsv16)
                         ));
 
 INSTANTIATE_TEST_SUITE_P(eltwise_cpu_impl,
@@ -5357,6 +6100,8 @@ INSTANTIATE_TEST_SUITE_P(eltwise_cpu_impl,
                              eltwise_random_test_param_generator()
                              .broadcast_params(data_types::f32, format::bfyx, format::bfyx, impl_types::cpu)
                              .broadcast_params(data_types::f16, format::bfyx, format::bfyx, impl_types::cpu)
+                             .broadcast_params(data_types::bf16, format::bfyx, format::bfyx, impl_types::cpu)
                              .simple_params(data_types::f32, format::bfyx, format::bfyx, impl_types::cpu)
                              .simple_params(data_types::f16, format::bfyx, format::bfyx, impl_types::cpu)
+                             .simple_params(data_types::bf16, format::bfyx, format::bfyx, impl_types::cpu)
                          ));

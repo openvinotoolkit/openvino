@@ -102,15 +102,18 @@ function(ov_download_tbb)
     endif()
 
     if(WIN32 AND X86_64)
-        # build oneTBB with Visual Studio 2019 (MSVC 14.21)
+        # build oneTBB with Visual Studio 2022 (MSVC 14.42)
+        # NOTE: if this archive name/version changes, update the TBB direct-download example in docs/dev/static_libraries.md
+        # NOTE: when updating this package, also update vc_mt package in ci.product-configs/conf_dldt.py
         RESOLVE_DEPENDENCY(TBB
-                ARCHIVE_WIN "oneapi-tbb-2021.13.2-win.zip"
+                ARCHIVE_WIN "oneapi-tbb-2021.13.3-vs2022-win.zip"
                 TARGET_PATH "${TEMP}/${PLATFORM_SUBDIR}/tbb"
                 ENVIRONMENT "TBBROOT"
-                SHA256 "e264074d8c78c96ab5ed76e4bffad2ebe22694117eb4ca6e49e15890d00819fc"
+                SHA256 "228b7061b058aa2ec2bcecdd433e39a5c34cfcf8045de6aab9f455b51c64a3f0"
                 USE_NEW_LOCATION TRUE)
     elseif(LINUX AND X86_64 AND OPENVINO_GNU_LIBC AND OV_LIBC_VERSION VERSION_GREATER_EQUAL 2.17)
         # build oneTBB with gcc 4.8 (glibc 2.17)
+        # NOTE: if this archive name/version changes, update the TBB direct-download example in docs/dev/static_libraries.md
         RESOLVE_DEPENDENCY(TBB
                 ARCHIVE_LIN "oneapi-tbb-2021.13.1-lin-release.tgz"
                 TARGET_PATH "${TEMP}/${PLATFORM_SUBDIR}/tbb"
@@ -143,18 +146,18 @@ function(ov_download_tbb)
     elseif(LINUX AND AARCH64 AND OPENVINO_GNU_LIBC AND OV_LIBC_VERSION VERSION_GREATER_EQUAL 2.17)
         # build oneTBB with glibc 2.17
         RESOLVE_DEPENDENCY(TBB
-                ARCHIVE_LIN "oneapi-tbb-2021.13.1-lin-arm64-release.tgz"
+                ARCHIVE_LIN "oneapi-tbb-2021.13.4-lin-arm64-release.tgz"
                 TARGET_PATH "${TEMP}/${PLATFORM_SUBDIR}/tbb"
                 ENVIRONMENT "TBBROOT"
-                SHA256 "494c69164acaec93fb70c99b7e679e955db43b192d3a24ac6c964a5750cb7c8a"
+                SHA256 "f87ae19f8ba184abb4f75d7d8e9252a2a716e477286db4469d885e27f50a43e7"
                 USE_NEW_LOCATION TRUE)
     elseif(APPLE AND AARCH64)
         # build oneTBB with export MACOSX_DEPLOYMENT_TARGET=11.0
         RESOLVE_DEPENDENCY(TBB
-                ARCHIVE_MAC "oneapi-tbb-2021.13.1-mac-arm64-canary.tgz"
+                ARCHIVE_MAC "oneapi-tbb-2021.13.4-mac-arm64-canary-4.tgz"
                 TARGET_PATH "${TEMP}/${PLATFORM_SUBDIR}/tbb"
                 ENVIRONMENT "TBBROOT"
-                SHA256 "031c34cbb25a73246a3076754343997b9e0f61737221a1d7979352d3b3aba898"
+                SHA256 "351d62d5a9efcd46e7c9524b7184670c19537aefe8272cd1d62c1e98203bb3cc"
                 USE_NEW_LOCATION TRUE)
     elseif(RISCV64)
         RESOLVE_DEPENDENCY(TBB

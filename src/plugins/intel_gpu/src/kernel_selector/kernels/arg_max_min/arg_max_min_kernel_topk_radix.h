@@ -11,7 +11,7 @@ namespace kernel_selector {
 class ArgMaxMinKernelTopKRadix : public ArgMaxMinKernelBase {
 public:
     ArgMaxMinKernelTopKRadix() : ArgMaxMinKernelBase("arg_max_min_topk_radix") {}
-    ~ArgMaxMinKernelTopKRadix() override {}
+    ~ArgMaxMinKernelTopKRadix() override = default;
 
     JitConstants GetJitConstants(const arg_max_min_params& params) const override;
     DispatchData SetDefault(const arg_max_min_params& params) const override;
@@ -20,7 +20,7 @@ public:
     ParamsKey GetSupportedKey() const override;
 
 private:
-    bool Validate(const Params&) const override;
+    bool Validate(const Params& /*unused*/) const override;
     void GetUpdateDispatchDataFunc(KernelData& kd) const override;
 };
 

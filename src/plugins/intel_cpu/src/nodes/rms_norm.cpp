@@ -10,7 +10,6 @@
 #include <memory>
 #include <oneapi/dnnl/dnnl_common.hpp>
 
-#include "cpu/x64/cpu_isa_traits.hpp"
 #include "cpu_memory.h"
 #include "graph_context.h"
 #include "memory_desc/cpu_memory_desc.h"
@@ -22,10 +21,12 @@
 #include "openvino/core/shape.hpp"
 #include "openvino/core/type.hpp"
 #include "openvino/core/type/element_type.hpp"
+#include "openvino/runtime/system_conf.hpp"
 #include "ov_ops/rms.hpp"
 #include "shape_inference/custom/rms_norm.hpp"
 #include "utils/general_utils.h"
 #ifdef OPENVINO_ARCH_X86_64
+#    include "cpu/x64/cpu_isa_traits.hpp"
 #    include "cpu_parallel.hpp"
 #    include "kernels/x64/rms_kernel.hpp"
 #    include "nodes/kernels/x64/jit_kernel_base.hpp"
@@ -35,12 +36,12 @@
 #include <vector>
 
 using namespace dnnl::impl;
-using namespace dnnl::impl::cpu::x64;
 
 namespace ov::intel_cpu::node {
 
 struct RMSNormKey {
     ov::element::Type precision;
+    ov::element::Type scale_precision;
     size_t data_size;
     size_t scale_size;
     float eps;
@@ -51,6 +52,7 @@ struct RMSNormKey {
 size_t RMSNormKey::hash() const {
     size_t seed = 0;
     seed = hash_combine(seed, precision.hash());
+    seed = hash_combine(seed, scale_precision.hash());
     seed = hash_combine(seed, data_size);
     seed = hash_combine(seed, scale_size);
     seed = hash_combine(seed, eps);
@@ -59,8 +61,8 @@ size_t RMSNormKey::hash() const {
 }
 
 bool RMSNormKey::operator==(const RMSNormKey& rhs) const {
-    auto retVal =
-        precision == rhs.precision && data_size == rhs.data_size && scale_size == rhs.scale_size && eps == rhs.eps;
+    auto retVal = precision == rhs.precision && scale_precision == rhs.scale_precision && data_size == rhs.data_size &&
+                  scale_size == rhs.scale_size && eps == rhs.eps;
 
     return retVal;
 }
@@ -69,9 +71,9 @@ bool RMSNormKey::operator==(const RMSNormKey& rhs) const {
 static std::shared_ptr<kernel::JitKernelBase> createJitKernel(const kernel::jit_rms_compile_params& param) {
     std::shared_ptr<kernel::JitKernelBase> res;
 
-    if (dnnl::impl::cpu::x64::mayiuse(dnnl::impl::cpu::x64::avx512_core)) {
+    if (ov::with_cpu_x86_avx512_core()) {
         res = std::make_shared<kernel::jit_rms_kernel<dnnl::impl::cpu::x64::avx512_core>>(param);
-    } else if (dnnl::impl::cpu::x64::mayiuse(dnnl::impl::cpu::x64::avx2)) {
+    } else if (ov::with_cpu_x86_avx2()) {
         res = std::make_shared<kernel::jit_rms_kernel<dnnl::impl::cpu::x64::avx2>>(param);
     }
 
@@ -85,28 +87,37 @@ static std::shared_ptr<kernel::JitKernelBase> createJitKernel(const kernel::jit_
 static void execJitKernel(const std::shared_ptr<kernel::JitKernelBase>& ker,
                           const uint8_t* src,
                           uint8_t* dst,
-                          const float* scale) {
+                          const uint8_t* scale) {
     kernel::jit_rms_call_args call_args{src, scale, dst};
     (*ker)(&call_args);
 }
 
 struct RMSNorm::RMSNormExecutor : public RMSNorm::Executor {
-    RMSNormExecutor(ov::element::Type precision, size_t data_size, size_t scale_size, float eps)
+    RMSNormExecutor(ov::element::Type precision,
+                    ov::element::Type scale_precision,
+                    size_t data_size,
+                    size_t scale_size,
+                    float eps)
         : m_precision(precision) {
         kernel::jit_rms_compile_params jcp;
         jcp.src_prc = precision;
         jcp.dst_prc = precision;
         jcp.data_size = data_size;
         jcp.scale_size = scale_size;
+        // The kernel loads the gain at its own precision (f32, or bf16/f16 without a prior conversion).
+        jcp.scale_prc = scale_precision;
         jcp.eps = eps;
         m_kernel = createJitKernel(jcp);
     }
     void execute(const std::vector<MemoryPtr>& inputs,
                  const MemoryPtr output,
                  const CpuParallelPtr& cpu_parallel) override {
+        static constexpr float identity_scale = 1.0F;
         auto* src = inputs[0]->getDataAs<uint8_t>();
         auto* dst = output->getDataAs<uint8_t>();
-        auto* scale = inputs[1]->getDataAs<float>();
+        // With a bf16/f16 gain this points at elements of that type; the kernel reads it at jcp.scale_prc.
+        const auto* scale = inputs.size() > 1 ? inputs[1]->getDataAs<const uint8_t>()
+                                              : reinterpret_cast<const uint8_t*>(&identity_scale);
 
         const auto& src_strides = inputs[0]->getDescWithType<BlockedMemoryDesc>()->getStrides();
         const auto& dst_strides = output->getDescWithType<BlockedMemoryDesc>()->getStrides();
@@ -145,31 +156,43 @@ void RMSNorm::initSupportedPrimitiveDescriptors() {
     }
 
     auto impl_type = [&]() {
-        if (mayiuse(cpu::x64::avx512_core)) {
+        if (ov::with_cpu_x86_avx512_core()) {
             return impl_desc_type::jit_avx512;
         }
-        if (mayiuse(cpu::x64::avx2)) {
+        if (ov::with_cpu_x86_avx2()) {
             return impl_desc_type::jit_avx2;
         }
         return impl_desc_type::ref;
     }();
 
-    addSupportedPrimDesc({{LayoutType::ncsp, precision}, {LayoutType::ncsp, ov::element::f32}},
-                         {{LayoutType::ncsp, precision}},
-                         impl_type);
+    std::vector<PortConfigurator> inPortConfigs{{LayoutType::ncsp, precision}};
+    if (getOriginalInputsNumber() > 1) {
+        // A bf16/f16 gain is consumed natively by the kernel (no f32 conversion on that edge). A single-element
+        // gain is one value, so it keeps the f32 port: a conversion there saves nothing.
+        auto scale_precision = getOriginalInputPrecisionAtPort(1);
+        const auto& scale_shape = getInputShapeAtPort(1);
+        const bool native_scale = any_of(scale_precision, ov::element::bf16, ov::element::f16) &&
+                                  scale_shape.isStatic() && shape_size(scale_shape.getStaticDims()) > 1;
+        inPortConfigs.emplace_back(LayoutType::ncsp, native_scale ? scale_precision : ov::element::f32);
+    }
+    addSupportedPrimDesc(inPortConfigs, {{LayoutType::ncsp, precision}}, impl_type);
 }
 
 void RMSNorm::createPrimitive() {
     auto precision = getOriginalInputPrecisionAtPort(0);
     auto data_dims = getSrcMemoryAtPort(0)->getDescWithType<BlockedMemoryDesc>()->getBlockDims();
     size_t data_size = data_dims[data_dims.size() - 1];
-    size_t scale_size = shape_size(getSrcMemoryAtPort(1)->getDescWithType<BlockedMemoryDesc>()->getBlockDims());
+    size_t scale_size = getOriginalInputsNumber() > 1
+                            ? shape_size(getSrcMemoryAtPort(1)->getDescWithType<BlockedMemoryDesc>()->getBlockDims())
+                            : 1;
 
-    RMSNormKey key = {precision, data_size, scale_size, m_eps};
+    const auto scale_precision =
+        getOriginalInputsNumber() > 1 ? getSrcMemoryAtPort(1)->getDesc().getPrecision() : ov::element::f32;
+    RMSNormKey key = {precision, scale_precision, data_size, scale_size, m_eps};
 
     auto builder = [&]([[maybe_unused]] const RMSNormKey& key) -> std::shared_ptr<Executor> {
 #ifdef OPENVINO_ARCH_X86_64
-        return std::make_shared<RMSNormExecutor>(precision, data_size, scale_size, m_eps);
+        return std::make_shared<RMSNormExecutor>(precision, scale_precision, data_size, scale_size, m_eps);
 #else
         return nullptr;
 #endif
@@ -196,7 +219,7 @@ bool RMSNorm::isSupportedOperation(const std::shared_ptr<const ov::Node>& op, st
     try {
         const auto rms = ov::as_type_ptr<const ov::op::internal::RMS>(op);
         if (rms) {
-            if (!dnnl::impl::cpu::x64::mayiuse(dnnl::impl::cpu::x64::avx2)) {
+            if (!ov::with_cpu_x86_avx2()) {
                 errorMessage = "RMSNorm needs avx2+.";
                 return false;
             }
@@ -217,16 +240,18 @@ bool RMSNorm::isSupportedOperation(const std::shared_ptr<const ov::Node>& op, st
             }
 
             // check scale
-            if (op->get_input_partial_shape(1).is_dynamic()) {
-                errorMessage = "RMSNorm scale shape is not static.";
-                return false;
-            }
-            auto scale_pshape = op->get_input_partial_shape(1);
-            if (scale_pshape.rank().get_length() > 1) {
-                for (int64_t i = 0; i < scale_pshape.rank().get_length() - 1; i++) {
-                    if (scale_pshape[i] != 1) {
-                        errorMessage = "RMSNorm scale shape must be [1,..., N].";
-                        return false;
+            if (op->get_input_size() > 1) {
+                if (op->get_input_partial_shape(1).is_dynamic()) {
+                    errorMessage = "RMSNorm scale shape is not static.";
+                    return false;
+                }
+                auto scale_pshape = op->get_input_partial_shape(1);
+                if (scale_pshape.rank().get_length() > 1) {
+                    for (int64_t i = 0; i < scale_pshape.rank().get_length() - 1; i++) {
+                        if (scale_pshape[i] != 1) {
+                            errorMessage = "RMSNorm scale shape must be [1,..., N].";
+                            return false;
+                        }
                     }
                 }
             }

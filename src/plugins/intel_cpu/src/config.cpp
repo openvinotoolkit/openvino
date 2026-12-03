@@ -12,7 +12,6 @@
 #include <string>
 #include <vector>
 
-#include "cpu/x64/cpu_isa_traits.hpp"
 #include "internal_properties.hpp"
 #include "openvino/core/any.hpp"
 #include "openvino/core/except.hpp"
@@ -21,6 +20,7 @@
 #include "openvino/runtime/intel_cpu/properties.hpp"
 #include "openvino/runtime/internal_properties.hpp"
 #include "openvino/runtime/properties.hpp"
+#include "openvino/runtime/system_conf.hpp"
 #include "openvino/runtime/weightless_properties_utils.hpp"
 #include "utils/debug_capabilities.h"
 #include "utils/general_utils.h"
@@ -33,7 +33,6 @@
 namespace ov::intel_cpu {
 
 using namespace ov::threading;
-using namespace dnnl::impl::cpu::x64;
 
 Config::Config() {
     CPU_DEBUG_CAP_ENABLE(applyDebugCapsProperties());
@@ -212,6 +211,15 @@ void Config::readProperties(const ov::AnyMap& prop, const ModelType modelType) {
                 OPENVINO_THROW("Wrong value for property key ",
                                ov::hint::dynamic_quantization_group_size.name(),
                                ". Expected only unsigned integer numbers");
+            }
+        } else if (key == ov::hint::activations_scale_factor.name()) {
+            try {
+                activationsScaleFactor = val.as<float>();
+                activationsScaleFactorSetExplicitly = true;
+            } catch (const ov::Exception&) {
+                OPENVINO_THROW("Wrong value for property key ",
+                               ov::hint::activations_scale_factor.name(),
+                               ". Expected only float numbers");
             }
         } else if (key == ov::enable_profiling.name()) {
             try {
@@ -496,6 +504,16 @@ void Config::readProperties(const ov::AnyMap& prop, const ModelType modelType) {
             } catch (ov::Exception&) {
                 OPENVINO_THROW("Wrong value for property key ", ov::intel_cpu::enable_sage_attn.name());
             }
+        } else if (key == ov::intel_cpu::export_hsm_format.name()) {
+            try {
+                exportHsmFormat = val.as<bool>();
+            } catch (ov::Exception&) {
+                OPENVINO_THROW("Wrong value ",
+                               val.as<std::string>(),
+                               " for property key ",
+                               ov::intel_cpu::export_hsm_format.name(),
+                               ". Expected only true/false.");
+            }
         } else if (key == ov::enable_weightless.name()) {
             try {
                 enableWeightless = val.as<bool>();
@@ -524,7 +542,7 @@ void Config::readProperties(const ov::AnyMap& prop, const ModelType modelType) {
             }
 #    endif
 #endif
-            if (mayiuse(avx512_core_bf16)) {
+            if (ov::with_cpu_x86_bfloat16()) {
                 inferencePrecision = ov::element::bf16;
             }
         } else {
@@ -615,6 +633,11 @@ void Config::applyRtInfo(const std::shared_ptr<const ov::Model>& model) {
         model->has_rt_info({"runtime_options", ov::hint::dynamic_quantization_group_size.name()})) {
         this->fcDynamicQuantizationGroupSize =
             model->get_rt_info<uint64_t>({"runtime_options", ov::hint::dynamic_quantization_group_size.name()});
+    }
+    if (!activationsScaleFactorSetExplicitly &&
+        model->has_rt_info({"runtime_options", ov::hint::activations_scale_factor.name()})) {
+        this->activationsScaleFactor =
+            model->get_rt_info<float>({"runtime_options", ov::hint::activations_scale_factor.name()});
     }
     if (!keyCachePrecisionSetExplicitly && model->has_rt_info({"runtime_options", ov::key_cache_precision.name()})) {
         this->keyCachePrecision =

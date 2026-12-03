@@ -1,4 +1,4 @@
-﻿// Copyright (C) 2018-2026 Intel Corporation
+// Copyright (C) 2018-2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
 
@@ -12,7 +12,7 @@ class ConvolutionKernel_b_fs_yx_fsv16_depthwise : public ConvolutionKernelBase {
 public:
     using Parent = ConvolutionKernelBase;
     ConvolutionKernel_b_fs_yx_fsv16_depthwise() : ConvolutionKernelBase("convolution_gpu_bfyx_f16_depthwise") {}
-    ~ConvolutionKernel_b_fs_yx_fsv16_depthwise() override {}
+    ~ConvolutionKernel_b_fs_yx_fsv16_depthwise() override = default;
 
     KernelsData GetKernelsData(const Params& params) const override;
     KernelsPriority GetKernelsPriority(const Params& params) const override;
@@ -20,8 +20,8 @@ public:
     DeviceFeaturesKey get_required_device_features_key(const Params& params) const override;
 
 protected:
-    bool Validate(const Params&) const override;
-    WeightsLayout GetPreferredWeightsLayout(const convolution_params &) const override {
+    bool Validate(const Params& /*p*/) const override;
+    WeightsLayout GetPreferredWeightsLayout(const convolution_params& /*unused*/) const override {
         return WeightsLayout::gs_oiyx_gsv16;
     }
     std::vector<FusedOpType> GetSupportedFusedOps() const override {

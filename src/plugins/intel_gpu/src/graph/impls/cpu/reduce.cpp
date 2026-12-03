@@ -35,7 +35,7 @@ struct reduce_impl : public typed_primitive_impl<reduce> {
     using parent::parent;
 
     reduce_mode mode = reduce_mode::sum;
-    std::vector<int64_t> axes = {};
+    std::vector<int64_t> axes;
     bool keep_dims = false;
 
     std::shared_ptr<ov::op::Op> op;
@@ -84,7 +84,7 @@ struct reduce_impl : public typed_primitive_impl<reduce> {
             stream.wait_for_events(events);
         }
 
-        auto params = instance.get_impl_params();
+        const auto* params = instance.get_impl_params();
 
         ov::TensorVector input_host_tensors;
         ov::TensorVector output_host_tensors;
@@ -139,10 +139,10 @@ struct reduce_impl : public typed_primitive_impl<reduce> {
             return stream.group_events(events);
         }
 
-        return make_output_event(stream, instance.is_output());
+        return make_output_event(stream, instance.needs_completion_event());
     }
 
-    void init_kernels(const kernels_cache& , const kernel_impl_params&) override {}
+    void init_kernels(const kernels_cache& /*kernels_cache*/, const kernel_impl_params& /*params*/) override {}
 
     void update(primitive_inst& inst, const kernel_impl_params& impl_param) override {}
 

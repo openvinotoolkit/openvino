@@ -12,7 +12,7 @@ namespace kernel_selector {
 class ConvolutionKernel_bfyx_to_fs_byx_fsv32 : public ConvolutionKernelBase {
 public:
     ConvolutionKernel_bfyx_to_fs_byx_fsv32();
-    ~ConvolutionKernel_bfyx_to_fs_byx_fsv32() override {}
+    ~ConvolutionKernel_bfyx_to_fs_byx_fsv32() override = default;
 
     KernelsData GetKernelsData(const Params& params) const override;
     KernelsData GetKernelsDataForAutoTune(const Params& params) const override;
@@ -23,7 +23,7 @@ public:
                                            int autoTuneIndex = -1) const override;
 
 protected:
-    WeightsLayout GetPreferredWeightsLayout(const convolution_params &) const override {
+    WeightsLayout GetPreferredWeightsLayout(const convolution_params& /*unused*/) const override {
         return WeightsLayout::os_iyx_osv32__ai32;
     }
 

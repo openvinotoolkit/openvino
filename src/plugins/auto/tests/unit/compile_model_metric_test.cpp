@@ -186,7 +186,7 @@ TEST_P(ExecNetworkget_propertyOptimalNumInferReq, OPTIMAL_NUMBER_OF_INFER_REQUES
         metaDevices.push_back({actualDeviceName, metaConfig, actualCustomerNum, ""});
         ON_CALL(*core, get_property(_, StrEq(ov::compilation_num_threads.name()), _)).WillByDefault(Return(8));
     }
-    ON_CALL(*plugin, select_device(_, _, _)).WillByDefault(Return(metaDevices[1]));
+    ON_CALL(*plugin, select_device(_, _, _, _, _)).WillByDefault(Return(metaDevices[1]));
     ON_CALL(*plugin, parse_meta_devices(_, _)).WillByDefault(Return(metaDevices));
     ON_CALL(*plugin, get_valid_device)
         .WillByDefault([](const std::vector<DeviceInformation>& metaDevices, const std::string& netPrecision) {
@@ -194,7 +194,7 @@ TEST_P(ExecNetworkget_propertyOptimalNumInferReq, OPTIMAL_NUMBER_OF_INFER_REQUES
             return devices;
         });
     EXPECT_CALL(*plugin, parse_meta_devices(_, _)).Times(1);
-    EXPECT_CALL(*plugin, select_device(_, _, _)).Times(1);
+    EXPECT_CALL(*plugin, select_device(_, _, _, _, _)).Times(1);
 
     if (cpuSleep) {
         ON_CALL(*core,
@@ -239,6 +239,9 @@ TEST_P(ExecNetworkget_propertyOptimalNumInferReq, OPTIMAL_NUMBER_OF_INFER_REQUES
 
     EXPECT_CALL(*mockIExeNetActual.get(), get_property(StrEq(ov::optimal_number_of_infer_requests.name())))
         .Times(AtLeast(1));
+    // only logged by AUTO after a compile
+    EXPECT_CALL(*mockIExeNet.get(), get_property(StrEq(ov::loaded_from_cache.name()))).Times(AnyNumber());
+    EXPECT_CALL(*mockIExeNetActual.get(), get_property(StrEq(ov::loaded_from_cache.name()))).Times(AnyNumber());
 
     EXPECT_CALL(*core,
                 compile_model(::testing::Matcher<const std::shared_ptr<const ov::Model>&>(_),
@@ -375,7 +378,7 @@ TEST_P(ExecNetworkGetMetricOtherTest, modelPriority_perfHint_exclusiveAsyncReq_t
     metaDevices.push_back(
         {actualDeviceName, {ov::hint::performance_mode(performanceHint.as<ov::hint::PerformanceMode>())}, 2, ""});
 
-    ON_CALL(*plugin, select_device(_, _, _)).WillByDefault(Return(metaDevices[1]));
+    ON_CALL(*plugin, select_device(_, _, _, _, _)).WillByDefault(Return(metaDevices[1]));
     ON_CALL(*plugin, parse_meta_devices(_, _)).WillByDefault(Return(metaDevices));
     ON_CALL(*plugin, get_valid_device)
         .WillByDefault([](const std::vector<DeviceInformation>& metaDevices, const std::string& netPrecision) {
@@ -383,7 +386,7 @@ TEST_P(ExecNetworkGetMetricOtherTest, modelPriority_perfHint_exclusiveAsyncReq_t
             return devices;
         });
     EXPECT_CALL(*plugin, parse_meta_devices(_, _)).Times(1);
-    EXPECT_CALL(*plugin, select_device(_, _, _)).Times(1);
+    EXPECT_CALL(*plugin, select_device(_, _, _, _, _)).Times(1);
 
     ON_CALL(*core, get_property(_, StrEq(ov::compilation_num_threads.name()), _)).WillByDefault(Return(8));
     ON_CALL(*core,

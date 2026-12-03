@@ -5,12 +5,12 @@
 //
 
 #include "sycl_stream.hpp"
-#include "CL/cl.h"
 #include "intel_gpu/runtime/stream.hpp"
 #include "sycl_event.hpp"
+#include "sycl_user_event.hpp"
 #include "sycl_command_queues_builder.hpp"
 #include "intel_gpu/runtime/debug_configuration.hpp"
-#include "sycl_kernel.hpp"
+#include "sycl_base_kernel.hpp"
 #include "sycl_common.hpp"
 
 #include <cassert>
@@ -57,7 +57,11 @@ sycl_stream::sycl_stream(const sycl_engine &engine, const ExecutionConfig& confi
 #ifdef ENABLE_ONEDNN_FOR_GPU
 dnnl::stream& sycl_stream::get_onednn_stream() {
     OPENVINO_ASSERT(m_queue_type == QueueTypes::in_order, "[GPU] Can't create onednn stream handle as onednn doesn't support out-of-order queue");
+#if defined(OV_GPU_VENDOR_INTEL)
     OPENVINO_ASSERT(_engine.get_device_info().vendor_id == INTEL_VENDOR_ID, "[GPU] Can't create onednn stream handle as for non-Intel devices");
+#elif defined(OV_GPU_VENDOR_NVIDIA)
+    OPENVINO_ASSERT(_engine.get_device_info().vendor_id == NVIDIA_VENDOR_ID, "[GPU] Can't create onednn stream handle as for non-NVIDIA devices");
+#endif
     if (!_onednn_stream) {
         _onednn_stream = std::make_shared<dnnl::stream>(dnnl::sycl_interop::make_stream(_engine.get_onednn_engine(), _command_queue));
     }
@@ -72,18 +76,67 @@ QueueTypes sycl_stream::detect_queue_type(void *queue_handle) {
 }
 
 void sycl_stream::set_arguments(kernel& kernel, const kernel_arguments_desc& args_desc, const kernel_arguments_data& args) {
-    OPENVINO_THROW("[GPU] sycl_stream::set_arguments is not implemented");
+    auto& sycl_kern = downcast<sycl_base_kernel>(kernel);
+    GPU_DEBUG_TRACE_DETAIL << "Set arguments for primitive: " << args_desc.layerID << " (" << kernel.get_id() << ")\n";
+    sycl_kern.set_arguments(args_desc, args);
 }
 
 event::ptr sycl_stream::enqueue_kernel(kernel& kernel,
                                       const kernel_arguments_desc& args_desc,
-                                      const kernel_arguments_data& args,
+                                      const kernel_arguments_data& /* args */,
                                       std::vector<event::ptr> const& deps,
                                       bool is_output) {
-    OPENVINO_THROW("[GPU] sycl_stream::enqueue_kernel is not implemented");
+    auto& sycl_kern = downcast<sycl_base_kernel>(kernel);
+
+    // Skip launching the kernel if any of the global work-group dimensions is zero.
+    // Fall back to enqueue_marker() so downstream dependencies still see a valid
+    // completion event.
+    {
+        const auto& gws = args_desc.workGroups.global;
+        bool has_zero_gws = false;
+        for (size_t i = 0; i < gws.size(); ++i) {
+            if (gws[i] == 0) {
+                has_zero_gws = true;
+                break;
+            }
+        }
+        if (has_zero_gws) {
+            GPU_DEBUG_TRACE_DETAIL << "Skip empty kernel launch: " << args_desc.layerID
+                                   << " (" << kernel.get_id() << ") gws=["
+                                   << (gws.size() > 0 ? gws[0] : 0) << ", "
+                                   << (gws.size() > 1 ? gws[1] : 0) << ", "
+                                   << (gws.size() > 2 ? gws[2] : 0) << "]" << std::endl;
+            return enqueue_marker(deps, is_output);
+        }
+    }
+
+    // Collect dependency events
+    std::vector<::sycl::event> dep_events;
+    if (m_sync_method == SyncMethods::events) {
+        for (auto& dep : deps) {
+            if (auto* sycl_base_ev = dynamic_cast<sycl_base_event*>(dep.get()))
+                dep_events.push_back(sycl_base_ev->get());
+        }
+    } else if (m_sync_method == SyncMethods::barriers) {
+        sync_events(deps, is_output);
+    }
+
+    ::sycl::event ret_ev;
+    try {
+        ret_ev = _command_queue.submit([&](::sycl::handler& cgh) {
+            if (!dep_events.empty())
+                cgh.depends_on(dep_events);
+            sycl_kern.launch(cgh, args_desc);
+        });
+    } catch (::sycl::exception const& err) {
+        OPENVINO_THROW(SYCL_ERR_MSG_FMT(err));
+    }
+
+    return std::make_shared<sycl_event>(ret_ev, _command_queue, ++_queue_counter);
 }
 
-void sycl_stream::enqueue_barrier() {
+void sycl_stream::enqueue_barrier(const std::vector<event::ptr>& deps) {
+    OPENVINO_ASSERT(deps.empty(), "sycl_stream::enqueue_barrier implements only global barrier");
     try {
         _command_queue.ext_oneapi_submit_barrier();
     } catch (::sycl::exception const& err) {
@@ -94,11 +147,11 @@ void sycl_stream::enqueue_barrier() {
 event::ptr sycl_stream::enqueue_marker(std::vector<event::ptr> const& deps, bool is_output) {
     // Wait for all previously enqueued tasks if deps list is empty
     if (deps.empty()) {
+        // Unlike an OCL marker, this barrier also blocks subsequently submitted commands.
+        // The queue stamp is left 0, same as the OCL runtime.
         ::sycl::event ret_ev;
         try {
-            ret_ev = _command_queue.submit([&](::sycl::handler &cgh) {
-                cgh.single_task([]() {});
-            });
+            ret_ev = _command_queue.ext_oneapi_submit_barrier();
         } catch (::sycl::exception const& err) {
             OPENVINO_THROW(SYCL_ERR_MSG_FMT(err));
         }
@@ -140,8 +193,9 @@ event::ptr sycl_stream::group_events(std::vector<event::ptr> const& deps) {
 }
 
 event::ptr sycl_stream::create_user_event(bool set) {
-    OPENVINO_ASSERT(set, "[GPU] create user event with set=false is not supported in SYCL runtime");
-    return std::make_shared<sycl_event>(::sycl::event(), _command_queue);
+    // SYCL has no native user event, so the completion state is kept on the host side.
+    // See sycl_user_event for the implications.
+    return std::make_shared<sycl_user_event>(set);
 }
 
 event::ptr sycl_stream::create_base_event() {

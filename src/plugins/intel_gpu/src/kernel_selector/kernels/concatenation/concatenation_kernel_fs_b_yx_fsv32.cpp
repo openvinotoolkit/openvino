@@ -17,6 +17,8 @@ ParamsKey ConcatenationKernel_fs_b_yx_fsv32::GetSupportedKey() const {
     ParamsKey k;
     k.EnableInputDataType(Datatype::F16);
     k.EnableOutputDataType(Datatype::F16);
+    k.EnableInputDataType(Datatype::BF16);
+    k.EnableOutputDataType(Datatype::BF16);
     k.EnableInputLayout(DataLayout::fs_b_yx_fsv32);
     k.EnableOutputLayout(DataLayout::fs_b_yx_fsv32);
     k.EnableTensorOffset();
@@ -38,15 +40,16 @@ bool ConcatenationKernel_fs_b_yx_fsv32::Validate(const Params& p) const {
 
     const concatenation_params& params = static_cast<const concatenation_params&>(p);
 
-    if (params.axis != ConcatAxis::FEATURE)
+    if (params.axis != ConcatAxis::FEATURE) {
         DO_NOT_USE_THIS_KERNEL(p.layerID);
+    }
 
     // all inputs have to have same layout
     auto same_layout = params.inputs[0].GetLayout();
-    for (const auto& lt : params.inputs) {
-        if (lt.GetLayout() != same_layout) {
-            DO_NOT_USE_THIS_KERNEL(p.layerID);
-        }
+    if (std::any_of(params.inputs.begin(), params.inputs.end(), [same_layout](const auto& lt) {
+            return lt.GetLayout() != same_layout;
+        })) {
+        DO_NOT_USE_THIS_KERNEL(p.layerID);
     }
 
     return true;

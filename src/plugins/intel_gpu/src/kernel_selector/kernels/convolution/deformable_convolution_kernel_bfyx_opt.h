@@ -12,7 +12,7 @@ namespace kernel_selector {
 class DeformableConvolutionKernel_bfyx_opt : public ConvolutionKernelBase {
 public:
     DeformableConvolutionKernel_bfyx_opt() : ConvolutionKernelBase("deformable_convolution_gpu_bfyx_opt") {}
-    ~DeformableConvolutionKernel_bfyx_opt() override {}
+    ~DeformableConvolutionKernel_bfyx_opt() override = default;
 
     KernelsData GetKernelsData(const Params& params) const override;
     KernelsPriority GetKernelsPriority(const Params& params) const override;
@@ -21,8 +21,8 @@ public:
 
 protected:
     JitConstants GetJitConstants(const convolution_params& params, const DispatchData& dispatchData) const override;
-    void SetKernelArguments(const convolution_params& params, clKernelData& kernel, size_t idx) const;
-    WeightsLayout GetPreferredWeightsLayout(const convolution_params&) const override {
+    static void SetKernelArguments(const convolution_params& params, clKernelData& kernel, size_t idx);
+    WeightsLayout GetPreferredWeightsLayout(const convolution_params& /*unused*/) const override {
         return WeightsLayout::os_is_yx_isv16_osv16;
     }
 };
