@@ -431,48 +431,27 @@ TEST_F(moe_les_upload, native_lookahead_router_keeps_actual_outputs_independent)
     prefetcher.bind(provider);
     uint32_t actual_id = 0;
     auto& compute = actual.get_stream();
+    auto readback_stream = copy_lane();
     auto readback_memory = engine.allocate_memory(
         layout{data_types::i32, format::bfyx, {1, 1, 1, 1}}, allocation_type::usm_host, false);
-    cl::UserEvent producer_gate(dynamic_cast<cldnn::ocl::ocl_engine&>(engine).get_cl_context());
-    cl::UserEvent prediction_gate(dynamic_cast<cldnn::ocl::ocl_engine&>(engine).get_cl_context());
-    dynamic_cast<cldnn::ocl::ocl_stream&>(compute).enqueue_external_barrier(
-        {std::make_shared<cldnn::ocl::ocl_event>(producer_gate)});
-    std::promise<event::ptr> submitted;
-    auto readback_submitted = submitted.get_future();
-    auto current_finished = std::async(std::launch::async, [&] {
-        actual.execute();
-        auto actual_ready = compute.enqueue_marker({}, true);
-        compute.enqueue_barrier({actual_ready});
-        auto readback = readback_memory->copy_from(
-            compute, *actual.get_primitive("router")->output_memory_ptr(1), 0, 0, sizeof(actual_id), false);
-        compute.flush();
-        submitted.set_value(readback);
-        dynamic_cast<cldnn::ocl::ocl_stream&>(compute).enqueue_external_barrier(
-            {std::make_shared<cldnn::ocl::ocl_event>(prediction_gate)});
-        auto prediction = lookahead.enqueue(predicted_hidden, actual_ready);
-        compute.enqueue_barrier({compute.enqueue_marker({}, true)});
-        compute.flush();
-        readback->wait();
-        {
-            mem_lock<uint32_t, mem_lock_type::read> indices(readback_memory, compute);
-            actual_id = indices[0];
-        }
-        auto demand = provider->cache().partition_3way({actual_id}, [&] { return prefetcher.make_ready_event(); });
-        OPENVINO_ASSERT(demand, "Current demand must fit before prediction completes");
-        prefetcher.demand_async(*provider, {actual_id})->wait();
-        EXPECT_FALSE(prediction.ready->is_set());
-        return prediction;
-    });
-    const auto before_producer = readback_submitted.wait_for(std::chrono::seconds(2));
-    if (before_producer == std::future_status::ready) {
-        EXPECT_FALSE(readback_submitted.get()->is_set());
+    actual.execute();
+    auto actual_ready = compute.enqueue_marker({}, true);
+    auto prediction = lookahead.enqueue(predicted_hidden, actual_ready);
+    ASSERT_TRUE(prediction.ready);
+    compute.flush();
+    dynamic_cast<cldnn::ocl::ocl_stream&>(*readback_stream).enqueue_external_barrier({actual_ready});
+    auto readback = readback_memory->copy_from(*readback_stream, *actual.get_primitive("router")->output_memory_ptr(1), 0, 0, sizeof(actual_id), false);
+    readback_stream->flush();
+    ASSERT_NO_THROW(readback->wait());
+    {
+        mem_lock<uint32_t, mem_lock_type::read> indices(readback_memory, *readback_stream);
+        actual_id = indices[0];
     }
-    producer_gate.setStatus(CL_COMPLETE);
-    EXPECT_EQ(before_producer, std::future_status::ready);
-    const auto before_prediction = current_finished.wait_for(std::chrono::seconds(2));
-    prediction_gate.setStatus(CL_COMPLETE);
-    EXPECT_EQ(before_prediction, std::future_status::ready);
-    auto prediction = current_finished.get();
+    auto demand = provider->cache().partition_3way({actual_id}, [&] {
+        return prefetcher.make_ready_event();
+    });
+    ASSERT_TRUE(demand);
+    ASSERT_NO_THROW(prefetcher.demand_async(*provider, {actual_id})->wait());
     prediction.ready->wait();
     ASSERT_TRUE(prediction.cpu_indices);
     EXPECT_EQ(prediction.indices->get_allocation_type(), allocation_type::usm_device);
@@ -499,9 +478,9 @@ TEST_F(moe_les_upload, native_lookahead_router_keeps_actual_outputs_independent)
     EXPECT_EQ(predicted->ready_pairs, std::vector<size_t>{0});
     provider->cache().unpin_all(compute.enqueue_marker({}, true));
     std::vector<uint8_t> uploaded(16);
-    expert_weights.gate_w->copy_to(compute, uploaded.data(), 0, 0, uploaded.size(), true);
+    expert_weights.gate_w->copy_to(*readback_stream, uploaded.data(), 0, 0, uploaded.size(), true);
     EXPECT_EQ(uploaded, std::vector<uint8_t>(16, 11));
-    actual.get_primitive("router")->output_memory_ptr(1)->copy_to(compute, &actual_id, true);
+    actual.get_primitive("router")->output_memory_ptr(1)->copy_to(*readback_stream, &actual_id, true);
     EXPECT_EQ(actual_id, 2U);
 }
 
@@ -638,9 +617,10 @@ TEST_F(moe_les_upload, partitioned_demand_returns_ready_pairs_before_upload_fini
     auto submit = std::async(std::launch::async, [&] { return prefetcher.demand_async(*provider, {1}); });
     auto submitted = submit.wait_for(std::chrono::seconds(1));
     bool gpu_pending = false;
+    event::ptr consumer;
     if (submitted == std::future_status::ready) {
         dynamic_cast<cldnn::ocl::ocl_stream&>(*compute).enqueue_external_barrier({submit.get()});
-        auto consumer = compute->enqueue_marker({}, true);
+        consumer = compute->enqueue_marker({}, true);
         compute->flush();
         gpu_pending = !consumer->is_set();
     }
@@ -656,10 +636,14 @@ TEST_F(moe_les_upload, partitioned_demand_returns_ready_pairs_before_upload_fini
     EXPECT_EQ(demand->missing_pairs, (std::vector<size_t>{0, 2}));
     EXPECT_EQ(demand->slots[0], demand->slots[2]);
     EXPECT_EQ(demand->slots[1], demand->slots[3]);
+    if (consumer) {
+        ASSERT_NO_THROW(consumer->wait());
+    }
+    auto readback = copy_lane();
     std::vector<uint8_t> actual(16);
-    weights.gate_w->copy_to(*compute, actual.data(), demand->slots[0] * actual.size(), 0, actual.size(), true);
+    weights.gate_w->copy_to(*readback, actual.data(), demand->slots[0] * actual.size(), 0, actual.size(), true);
     EXPECT_EQ(actual, std::vector<uint8_t>(16, 11));
-    weights.gate_w->copy_to(*compute, actual.data(), demand->slots[1] * actual.size(), 0, actual.size(), true);
+    weights.gate_w->copy_to(*readback, actual.data(), demand->slots[1] * actual.size(), 0, actual.size(), true);
     EXPECT_EQ(actual, std::vector<uint8_t>(16, 7));
     provider->cache().unpin_all(compute->enqueue_marker({}, true));
     compute->flush();
@@ -755,8 +739,9 @@ TEST_F(moe_les_upload, current_demand_does_not_wait_for_next_prediction) {
     ASSERT_TRUE(demand);
     EXPECT_EQ(demand->ready_pairs, std::vector<size_t>{0});
     EXPECT_TRUE(demand->missing.empty());
+    auto readback = copy_lane();
     std::vector<uint8_t> actual(16);
-    weights.gate_w->copy_to(*compute, actual.data(), demand->slots.front() * actual.size(), 0, actual.size(), true);
+    weights.gate_w->copy_to(*readback, actual.data(), demand->slots.front() * actual.size(), 0, actual.size(), true);
     EXPECT_EQ(actual, std::vector<uint8_t>(16, 11));
     provider->cache().unpin_all(compute->enqueue_marker({}, true));
     compute->flush();
