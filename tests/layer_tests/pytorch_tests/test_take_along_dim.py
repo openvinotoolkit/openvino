@@ -6,14 +6,14 @@ import pytest
 from pytorch_layer_test_class import PytorchLayerTest
 
 class TestTakeAlongDim(PytorchLayerTest):
-    def _prepare_input(self, m, n, max_val, out=False, flattenize=False):
+    def _prepare_input(self, m, n, max_val, out=False, flattenize=False, index_shape=None, output_shape=None):
         import numpy as np
-        shape = (m, n) if not flattenize else (m * n,)
-        index = self.random.randint(0, max_val, shape, dtype=np.int64)
+        if index_shape is None:
+            index_shape = (m, n) if not flattenize else (m * n,)
+        index = self.random.randint(0, max_val, index_shape, dtype=np.int64)
         inp = self.random.randn(m, n)
         if out:
-            axis = int(max_val == n)
-            out = np.zeros_like(index, dtype=inp.dtype)
+            out = np.zeros(index_shape if output_shape is None else output_shape, dtype=inp.dtype)
             return (inp, index, out)
         return (inp, index)
 
@@ -53,4 +53,17 @@ class TestTakeAlongDim(PytorchLayerTest):
     def test_gather(self, m, n, axis, out, ie_device, precision, ir_version):
         self._test(*self.create_model(axis, out), ie_device, precision, ir_version, kwargs_to_prepare_input={
             "m": m, "n": n, "max_val": m if axis == 0 else n, "out": out, "flattenize": axis is None
+        })
+
+    @pytest.mark.precommit
+    @pytest.mark.precommit_torch_export
+    @pytest.mark.parametrize(("axis", "index_shape", "output_shape"), [
+        (-2, (2, 1), (2, 4)),
+        (-1, (1, 2), (3, 2)),
+    ])
+    @pytest.mark.parametrize("out", [True, False])
+    def test_negative_axis_broadcast(self, axis, index_shape, output_shape, out, ie_device, precision, ir_version):
+        self._test(*self.create_model(axis, out), ie_device, precision, ir_version, kwargs_to_prepare_input={
+            "m": 3, "n": 4, "max_val": (3, 4)[axis], "out": out,
+            "index_shape": index_shape, "output_shape": output_shape,
         })
