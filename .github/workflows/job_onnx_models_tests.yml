@@ -117,7 +117,8 @@ jobs:
       - name: Install Python tests dependencies
         run: |
           # To enable pytest parallel features
-          python3 -m pip install -c ${INSTALL_TEST_DIR}/bindings/python/constraints.txt pytest-xdist[psutil] pytest-forked
+          # pytest-forked cannot serialize pytest 9.2's NodeId in test reports
+          python3 -m pip install -c ${INSTALL_TEST_DIR}/bindings/python/constraints.txt 'pytest<9.2' pytest-xdist[psutil] pytest-forked
 
       - name: Find ONNX models
         run: |
