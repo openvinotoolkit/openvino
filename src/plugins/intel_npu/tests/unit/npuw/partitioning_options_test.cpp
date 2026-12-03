@@ -749,7 +749,9 @@ TEST(PartitioningOptionsTest, DuplicateNameCollisionDoesNotMapConstantToParamete
     auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1});
     std::shared_ptr<ov::Node> prev = input;
     for (std::size_t i = 0; i < N; ++i) {
-        auto constant = std::make_shared<ov::op::v0::Constant>(ov::element::f32, ov::Shape{1}, std::vector<float>{1.f});
+        auto constant = std::make_shared<ov::op::v0::Constant>(ov::element::f32,
+                                                               ov::Shape{1},
+                                                               std::vector<float>{static_cast<float>(i + 1)});
         auto constant_reader = std::make_shared<ov::op::v1::Add>(prev, constant);
         constant_reader->set_friendly_name("x");
         auto parameter_reader = std::make_shared<ov::op::v1::Add>(constant_reader, prev);
@@ -763,7 +765,15 @@ TEST(PartitioningOptionsTest, DuplicateNameCollisionDoesNotMapConstantToParamete
 
     ov::npuw::Partitioning partitioning;
     ASSERT_NO_THROW(partitioning = ov::npuw::getPartitioning(model, cfg));
-    EXPECT_FALSE(partitioning.functions.empty());
+    std::map<std::string, std::size_t> closure_calls;
+    for (const auto& subgraph : partitioning.subgraphs) {
+        if (!subgraph._funcall.empty() && !subgraph._lazy_closure.empty()) {
+            ++closure_calls[subgraph._funcall];
+        }
+    }
+    EXPECT_TRUE(std::any_of(closure_calls.begin(), closure_calls.end(), [](const auto& entry) {
+        return entry.second > 1;
+    }));
 }
 #ifdef NPU_PLUGIN_DEVELOPER_BUILD
 TEST(PartitioningOptionsTest, DumpFullWritesModelXmlIntoCurrentDirectory) {
