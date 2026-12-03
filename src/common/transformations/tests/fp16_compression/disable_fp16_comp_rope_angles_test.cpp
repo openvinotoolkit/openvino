@@ -5,13 +5,10 @@
 
 #include <cmath>
 #include <functional>
-#include <map>
 #include <memory>
-#include <set>
 #include <sstream>
 #include <string>
 #include <tuple>
-#include <utility>
 #include <vector>
 
 #include "common_test_utils/ov_test_utils.hpp"
@@ -54,7 +51,6 @@
 #include "transformations/common_optimizations/fuse_rotary_positional_embeddings.hpp"
 #include "transformations/common_optimizations/nop_elimination.hpp"
 #include "transformations/convert_precision.hpp"
-#include "transformations/fp16_compression/mark_subgraphs_to_keep_in_mixed_precision.hpp"
 #include "transformations/op_conversions/convert_broadcast3.hpp"
 #include "transformations/op_conversions/einsum_decomposition.hpp"
 #include "transformations/rt_info/disable_precision_conversion.hpp"
@@ -114,21 +110,6 @@ ov::DisabledPrecisionMap rope_disabled_conversions(const ov::Node* node) {
                                : it->second.as<ov::DisablePrecisionConversion>().m_disabled_precisions;
 }
 
-bool has_entry(const ov::DisabledPrecisionMap& map, const ov::element::Type& from, const ov::element::Type& to) {
-    const auto it = map.find(from);
-    return it != map.end() && it->second.count(to) != 0;
-}
-
-// The mark the pass writes: disable_conversion(node, f32, f16), node-local
-bool has_kept_mark(const ov::Node* node) {
-    return has_entry(rope_disabled_conversions(node), ov::element::f32, ov::element::f16);
-}
-
-// The mark MarkSugraphsToKeepInMixedPrecision reads and propagates: disable_conversion(node, f16)
-bool has_propagated_mark(const ov::Node* node) {
-    return has_entry(rope_disabled_conversions(node), ov::element::dynamic, ov::element::f16);
-}
-
 // a Constant, or its decompression Convert (e.g. f16 -> f32)
 bool is_constant_input(const ov::Output<ov::Node>& output) {
     const auto node = output.get_node();
@@ -158,6 +139,33 @@ void keep_all(const ov::NodeVector& nodes) {
     }
 }
 
+// The reference marks of the nodes that MarkSugraphsToKeepInMixedPrecision keeps in f32: disable_conversion(node, f16)
+void keep_sensitive(const ov::NodeVector& nodes) {
+    for (const auto& node : nodes) {
+        ov::disable_conversion(node, ov::element::f16);
+    }
+}
+
+// The Convert that AlignMixedFP32FP16Types inserts in front of a node kept in f32, with the mark form of that node:
+// disable_conversion(convert, f16) when it is kept by MarkSugraphsToKeepInMixedPrecision, (f32, f16) otherwise
+std::shared_ptr<v0::Convert> converted_to_f32(const ov::Output<ov::Node>& input, bool sensitive_consumer) {
+    auto convert = std::make_shared<v0::Convert>(input, ov::element::f32);
+    if (sensitive_consumer) {
+        ov::disable_conversion(convert, ov::element::f16);
+    } else {
+        ov::disable_conversion(convert, ov::element::f32, ov::element::f16);
+    }
+    ov::pass::disable_constant_folding(convert);
+    return convert;
+}
+
+// The Convert to f16 that AlignMixedFP32FP16Types inserts after a node kept in f32 (not marked)
+std::shared_ptr<v0::Convert> converted_to_f16(const ov::Output<ov::Node>& output) {
+    auto convert = std::make_shared<v0::Convert>(output, ov::element::f16);
+    ov::pass::disable_constant_folding(convert);
+    return convert;
+}
+
 // position_ids -> Unsqueeze/Convert(f32) (in either order, the Convert absent for float positions) -> angles ->
 // [Concat(x, x)] -> Sin, Cos
 struct RopeAngles {
@@ -168,45 +176,58 @@ struct RopeAngles {
     std::shared_ptr<v0::Cos> cos;
 };
 
-RopeAngles make_angles(AngleForm form, bool with_concat, const ov::PartialShape& positions_shape) {
+// The precision of the angles: as built (f32), or after ConvertPrecision(f32 -> f16) with the angles kept in f32 by
+// DisableFP16CompForRopeAngles or converted to f16 without it (the inputs are then in f16)
+enum class AnglesPrecision { Original, KeptInF32, ConvertedToF16 };
+
+RopeAngles make_angles(AngleForm form,
+                       bool with_concat,
+                       const ov::PartialShape& positions_shape,
+                       AnglesPrecision precision = AnglesPrecision::Original) {
     RopeAngles r;
+    const bool converted = precision != AnglesPrecision::Original;
+    const bool kept_after_conversion = precision == AnglesPrecision::KeptInF32;
+    const auto float_type = precision == AnglesPrecision::ConvertedToF16 ? ov::element::f16 : ov::element::f32;
+    const auto input_type = converted ? ov::element::f16 : ov::element::f32;
     const bool float_positions = form == AngleForm::FloatPositions || form == AngleForm::LtxVideo;
-    r.position_ids =
-        std::make_shared<v0::Parameter>(float_positions ? ov::element::f32 : ov::element::i64, positions_shape);
+    r.position_ids = std::make_shared<v0::Parameter>(float_positions ? input_type : ov::element::i64, positions_shape);
     const auto unsqueeze_axis = form == AngleForm::MatMulTranspose ? 1 : -1;
     std::shared_ptr<ov::Node> convert;
     if (float_positions) {
-        // the Unsqueeze of the float positions is kept as a producer of the angles
-        convert = std::make_shared<v0::Unsqueeze>(r.position_ids, i64_constant({unsqueeze_axis}));
+        // the Unsqueeze of the float positions is kept as a producer of the angles (when kept after the conversion,
+        // it reads the f16 positions through the Convert of AlignMixedFP32FP16Types)
+        const auto positions =
+            kept_after_conversion ? converted_to_f32(r.position_ids, false)->output(0) : r.position_ids->output(0);
+        convert = std::make_shared<v0::Unsqueeze>(positions, i64_constant({unsqueeze_axis}));
     } else if (form == AngleForm::Einsum) {
-        convert = std::make_shared<v0::Convert>(r.position_ids, ov::element::f32);
+        convert = std::make_shared<v0::Convert>(r.position_ids, float_type);
     } else if (form == AngleForm::MatMulPositionsFirst) {
         // torch.outer: the float positions are unsqueezed
-        convert = std::make_shared<v0::Convert>(r.position_ids, ov::element::f32);
+        convert = std::make_shared<v0::Convert>(r.position_ids, float_type);
         r.chain.push_back(convert);
         convert = std::make_shared<v0::Unsqueeze>(convert, i64_constant({unsqueeze_axis}));
     } else {
         auto positions = std::make_shared<v0::Unsqueeze>(r.position_ids, i64_constant({unsqueeze_axis}));
-        convert = std::make_shared<v0::Convert>(positions, ov::element::f32);
+        convert = std::make_shared<v0::Convert>(positions, float_type);
     }
     r.chain.push_back(convert);
     std::shared_ptr<ov::Node> angles;
     switch (form) {
     case AngleForm::MatMulTranspose: {
-        auto freq = v0::Constant::create(ov::element::f32, ov::Shape{1, half_dim, 1}, inv_freq());
+        auto freq = v0::Constant::create(float_type, ov::Shape{1, half_dim, 1}, inv_freq());
         auto matmul = std::make_shared<v0::MatMul>(freq, convert);
         angles = std::make_shared<v1::Transpose>(matmul, i64_constant({0, 2, 1}));
         r.chain.insert(r.chain.end(), {matmul, angles});
         break;
     }
     case AngleForm::MatMulPositionsFirst: {
-        auto freq = v0::Constant::create(ov::element::f32, ov::Shape{1, 1, half_dim}, inv_freq());
+        auto freq = v0::Constant::create(float_type, ov::Shape{1, 1, half_dim}, inv_freq());
         angles = std::make_shared<v0::MatMul>(convert, freq);
         r.chain.push_back(angles);
         break;
     }
     case AngleForm::Multiply: {
-        auto freq = v0::Constant::create(ov::element::f32, ov::Shape{1, 1, half_dim}, inv_freq());
+        auto freq = v0::Constant::create(float_type, ov::Shape{1, 1, half_dim}, inv_freq());
         angles = std::make_shared<v1::Multiply>(convert, freq);
         r.chain.push_back(angles);
         break;
@@ -215,7 +236,7 @@ RopeAngles make_angles(AngleForm form, bool with_concat, const ov::PartialShape&
         auto broadcast =
             std::make_shared<v3::Broadcast>(convert, i64_constant({1, 1, 1}), ov::op::BroadcastType::BIDIRECTIONAL);
         auto reshaped = std::make_shared<v1::Reshape>(broadcast, i64_constant({1, 1, -1}), false);
-        auto freq = v0::Constant::create(ov::element::f32, ov::Shape{1, half_dim, 1}, inv_freq());
+        auto freq = v0::Constant::create(float_type, ov::Shape{1, half_dim, 1}, inv_freq());
         auto matmul = std::make_shared<v0::MatMul>(freq, reshaped);
         auto matmul_reshaped =
             std::make_shared<v1::Reshape>(matmul, i64_constant({1, static_cast<int64_t>(half_dim), -1}), false);
@@ -224,30 +245,33 @@ RopeAngles make_angles(AngleForm form, bool with_concat, const ov::PartialShape&
         break;
     }
     case AngleForm::Einsum: {
-        auto freq = v0::Constant::create(ov::element::f32, ov::Shape{half_dim}, inv_freq());
+        auto freq = v0::Constant::create(float_type, ov::Shape{half_dim}, inv_freq());
         angles = std::make_shared<v7::Einsum>(ov::OutputVector{convert, freq}, "bi,j->bij");
         r.chain.push_back(angles);
         break;
     }
     case AngleForm::ShapeOpChain: {
-        auto broadcast = std::make_shared<v1::Broadcast>(convert, std::make_shared<v3::ShapeOf>(convert));
+        // when kept after the conversion, the ShapeOf (converted) reads the f32 positions through the Convert of
+        // AlignMixedFP32FP16Types
+        const auto shape_of_input = kept_after_conversion ? converted_to_f16(convert)->output(0) : convert->output(0);
+        auto broadcast = std::make_shared<v1::Broadcast>(convert, std::make_shared<v3::ShapeOf>(shape_of_input));
         auto squeezed = std::make_shared<v15::Squeeze>(broadcast, i64_constant({-1}));
         auto unsqueezed = std::make_shared<v0::Unsqueeze>(squeezed, i64_constant({-1}));
-        auto freq = v0::Constant::create(ov::element::f32, ov::Shape{1, 1, half_dim}, inv_freq());
+        auto freq = v0::Constant::create(float_type, ov::Shape{1, 1, half_dim}, inv_freq());
         angles = std::make_shared<v1::Multiply>(unsqueezed, freq);
         r.chain.insert(r.chain.end(), {broadcast, squeezed, unsqueezed, angles});
         break;
     }
     case AngleForm::FloatPositions: {
-        auto freq = v0::Constant::create(ov::element::f32, ov::Shape{1, 1, half_dim}, inv_freq());
+        auto freq = v0::Constant::create(float_type, ov::Shape{1, 1, half_dim}, inv_freq());
         angles = std::make_shared<v1::Multiply>(convert, freq);
         r.chain.push_back(angles);
         break;
     }
     case AngleForm::LtxVideo: {
-        auto freq = v0::Constant::create(ov::element::f32, ov::Shape{1, 1, half_dim}, inv_freq());
+        auto freq = v0::Constant::create(float_type, ov::Shape{1, 1, half_dim}, inv_freq());
         auto multiply = std::make_shared<v1::Multiply>(convert, freq);
-        auto add = std::make_shared<v1::Add>(multiply, v0::Constant::create(ov::element::f32, {}, {-1.0f}));
+        auto add = std::make_shared<v1::Add>(multiply, v0::Constant::create(float_type, {}, {-1.0f}));
         auto transpose = std::make_shared<v1::Transpose>(add, i64_constant({1, 0, 2}));
         angles = std::make_shared<v1::Reshape>(transpose, i64_constant({1, -1, static_cast<int64_t>(half_dim)}), false);
         r.chain.insert(r.chain.end(), {multiply, add, transpose, angles});
@@ -261,7 +285,7 @@ RopeAngles make_angles(AngleForm form, bool with_concat, const ov::PartialShape&
     r.sin = std::make_shared<v0::Sin>(angles);
     r.cos = std::make_shared<v0::Cos>(angles);
     const auto dim = static_cast<int64_t>(with_concat ? 2 * half_dim : half_dim);
-    r.q = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{1, positions_shape[1], dim});
+    r.q = std::make_shared<v0::Parameter>(input_type, ov::PartialShape{1, positions_shape[1], dim});
     return r;
 }
 
@@ -353,25 +377,32 @@ std::shared_ptr<ov::Model> wrap_in_if(const std::shared_ptr<ov::Model>& then_bod
     return std::make_shared<ov::Model>(outputs, parameters);
 }
 
-// The mark forms of each node (in the order of get_ordered_ops), the bodies of If/Loop/TensorIterator included:
-// whether it has the (f32, f16) mark and whether it has the disable_conversion(node, f16) mark
-void collect_mark_forms(const std::shared_ptr<ov::Model>& m,
-                        const std::string& prefix,
-                        std::vector<std::pair<std::string, std::pair<bool, bool>>>& forms) {
+// The rt_info of a node that the comparator does not compare by value: its disabled precision conversions (all the
+// entries) and whether its constant folding is disabled
+struct NodeMarks {
+    std::string name;
+    ov::DisabledPrecisionMap disabled_conversions;
+    bool constant_folding_disabled;
+};
+
+// The marks of each node (in the order of get_ordered_ops), the bodies of If/Loop/TensorIterator included
+void collect_marks(const std::shared_ptr<ov::Model>& m, const std::string& prefix, std::vector<NodeMarks>& marks) {
     for (const auto& node : m->get_ordered_ops()) {
-        forms.emplace_back(prefix + node->get_type_name(),
-                           std::make_pair(has_kept_mark(node.get()), has_propagated_mark(node.get())));
+        marks.push_back({prefix + node->get_type_name(),
+                         rope_disabled_conversions(node.get()),
+                         ov::pass::constant_folding_is_disabled(node)});
         if (const auto multi_subgraph = ov::as_type_ptr<ov::op::util::MultiSubGraphOp>(node)) {
             for (size_t i = 0; i < multi_subgraph->get_internal_subgraphs_size(); ++i) {
-                collect_mark_forms(multi_subgraph->get_function(static_cast<int>(i)),
-                                   prefix + node->get_type_name() + "/" + std::to_string(i) + "/",
-                                   forms);
+                collect_marks(multi_subgraph->get_function(static_cast<int>(i)),
+                              prefix + node->get_type_name() + "/" + std::to_string(i) + "/",
+                              marks);
             }
         }
     }
 }
 
-// Checks the exact mark form of every node and the bodies of If nodes; the tests register the passes
+// Checks the exact disabled conversions and constant folding marks of every node and the bodies of If nodes; the tests
+// register the passes
 class RopeAnglesMarksTest : public TransformationTestsF {
 public:
     void TearDown() override {
@@ -379,18 +410,18 @@ public:
         if (test_skipped || HasFailure()) {
             return;
         }
-        // The comparator checks that the reference rt_info keys are in the model, not their values: compare the mark
-        // forms node by node, both ways ((f32, f16) present where expected, disable_conversion(node, f16) absent)
-        std::vector<std::pair<std::string, std::pair<bool, bool>>> forms, ref_forms;
-        collect_mark_forms(model, "", forms);
-        collect_mark_forms(model_ref, "", ref_forms);
-        ASSERT_EQ(forms.size(), ref_forms.size());
-        for (size_t i = 0; i < forms.size(); ++i) {
-            EXPECT_EQ(forms[i].first, ref_forms[i].first);
-            EXPECT_EQ(forms[i].second.first, ref_forms[i].second.first)
-                << "(f32, f16) mark of " << forms[i].first << " (#" << i << ")";
-            EXPECT_EQ(forms[i].second.second, ref_forms[i].second.second)
-                << "disable_conversion(f16) mark of " << forms[i].first << " (#" << i << ")";
+        // The comparator checks that the reference rt_info keys are in the model, not their values (and not the keys
+        // of the model missing from the reference): compare the marks node by node, both ways
+        std::vector<NodeMarks> marks, ref_marks;
+        collect_marks(model, "", marks);
+        collect_marks(model_ref, "", ref_marks);
+        ASSERT_EQ(marks.size(), ref_marks.size());
+        for (size_t i = 0; i < marks.size(); ++i) {
+            EXPECT_EQ(marks[i].name, ref_marks[i].name);
+            EXPECT_EQ(marks[i].disabled_conversions, ref_marks[i].disabled_conversions)
+                << "disabled conversions of " << marks[i].name << " (#" << i << ")";
+            EXPECT_EQ(marks[i].constant_folding_disabled, ref_marks[i].constant_folding_disabled)
+                << "disabled constant folding of " << marks[i].name << " (#" << i << ")";
         }
         // the comparator does not compare the bodies of If nodes
         const auto if_op = find_if(model);
@@ -468,27 +499,25 @@ TEST_F(DisableFP16CompForRopeAnglesTest, IsIdempotent) {
     model_ref = make_model_ref(AngleForm::MatMulTranspose, true, ov::PartialShape{1, -1});
 }
 
+namespace {
+
+// Runs the pass P and expects it to report no change
+template <class P>
+struct ExpectNoChange : ov::pass::ModelPass {
+    OPENVINO_MODEL_PASS_RTTI("ExpectNoChange");
+    bool run_on_model(const std::shared_ptr<ov::Model>& m) override {
+        EXPECT_FALSE(P().run_on_model(m));
+        return false;
+    }
+};
+
+}  // namespace
+
 // The pass changes rt_info only: it reports no change and adds no node, in a body as well.
-TEST(TransformationTests, DisableFP16CompForRopeAnglesReturnsFalseAndAddsNoNodes) {
-    const auto model = wrap_in_loop(make_model(AngleForm::Multiply, true, ov::PartialShape{1, -1}));
-    std::shared_ptr<ov::Model> loop_body;
-    for (const auto& node : model->get_ordered_ops()) {
-        if (const auto loop = ov::as_type_ptr<ov::op::v5::Loop>(node)) {
-            loop_body = loop->get_function();
-        }
-    }
-    ASSERT_NE(loop_body, nullptr);
-    const auto nodes = model->get_ordered_ops().size();
-    const auto body_nodes = loop_body->get_ordered_ops().size();
-    EXPECT_FALSE(ov::pass::DisableFP16CompForRopeAngles().run_on_model(model));
-    EXPECT_EQ(model->get_ordered_ops().size(), nodes);
-    EXPECT_EQ(loop_body->get_ordered_ops().size(), body_nodes);
-    size_t marked = 0;
-    for (const auto& node : loop_body->get_ordered_ops()) {
-        marked += has_kept_mark(node.get()) ? 1 : 0;
-        EXPECT_FALSE(has_propagated_mark(node.get())) << node;
-    }
-    EXPECT_GT(marked, 0u);
+TEST_F(RopeAnglesMarksTest, ReportsNoChangeAndAddsNoNodes) {
+    model = wrap_in_loop(make_model(AngleForm::Multiply, true, ov::PartialShape{1, -1}));
+    manager.register_pass<ExpectNoChange<ov::pass::DisableFP16CompForRopeAngles>>();
+    model_ref = wrap_in_loop(make_model_ref(AngleForm::Multiply, true, ov::PartialShape{1, -1}));
 }
 
 // One position Convert shared by two tables (e.g. local and global RoPE): both chains are kept in f32.
@@ -704,20 +733,21 @@ std::shared_ptr<ov::Model> getConstantPositionsModel() {
     return std::make_shared<ov::Model>(ov::OutputVector{rotated}, ov::ParameterVector{q});
 }
 
-// After ConvertPrecision: the f32 table converted to f16 in front of the f16 rotation of q
+// After ConvertPrecision: the f32 table converted to f16 (by the Convert of AlignMixedFP32FP16Types) in front of the
+// f16 rotation of q. The folded table has no mark: ConstantFolding copies only the copyable rt_info.
 std::shared_ptr<ov::Model> getConstantPositionsModelRef() {
     auto q = std::make_shared<v0::Parameter>(ov::element::f16, ov::PartialShape{1, constant_positions, half_dim});
     auto table = v0::Constant::create(ov::element::f32, ov::Shape{1, constant_positions, half_dim}, cos_table());
-    auto rotated = std::make_shared<v1::Multiply>(q, std::make_shared<v0::Convert>(table, ov::element::f16));
+    auto rotated = std::make_shared<v1::Multiply>(q, converted_to_f16(table));
     return std::make_shared<ov::Model>(ov::OutputVector{rotated}, ov::ParameterVector{q});
 }
 
 // DisableFP16CompForRopeAngles, ConvertPrecision(f32 -> f16) with the precision sensitive nodes kept in f32, and
 // ConstantFolding
-class DisableFP16CompForRopeAnglesFoldingTest : public TransformationTestsF {
+class DisableFP16CompForRopeAnglesFoldingTest : public RopeAnglesMarksTest {
 public:
     void SetUp() override {
-        TransformationTestsF::SetUp();
+        RopeAnglesMarksTest::SetUp();
         comparator.enable(FunctionsComparator::CONST_VALUES);
         manager.register_pass<ov::pass::DisableFP16CompForRopeAngles>();
         manager.register_pass<ov::pass::ConvertPrecision>(precisions_map{{ov::element::f32, ov::element::f16}},
@@ -775,6 +805,40 @@ std::shared_ptr<ov::Model> make_loop_with_positions_converted_outside(bool refer
                                        ov::ParameterVector{position_ids, loop_model->get_parameters()[1]});
 }
 
+// After ConvertPrecision: the outer Convert is i64 -> f16 and the body Parameters are f16; in the body, the positions
+// reach the angles through the f16 -> f32 Convert of AlignMixedFP32FP16Types, and the rotation of q, in f16, reads
+// Sin/Cos through its f32 -> f16 Converts
+std::shared_ptr<ov::Model> getPositionsConvertedOutsideLoopModelRef() {
+    auto positions = std::make_shared<v0::Parameter>(ov::element::f16, ov::PartialShape{1, -1, 1});
+    auto q = std::make_shared<v0::Parameter>(ov::element::f16, ov::PartialShape{1, -1, half_dim});
+    auto angles = std::make_shared<v1::Multiply>(converted_to_f32(positions, false),
+                                                 filled_constant(ov::element::f32, {1, 1, half_dim}, 0.5f));
+    auto cos = std::make_shared<v0::Cos>(angles);
+    auto sin = std::make_shared<v0::Sin>(angles);
+    keep_all({angles, cos, sin});
+    auto rotated = std::make_shared<v1::Add>(std::make_shared<v1::Multiply>(q, converted_to_f16(cos)),
+                                             std::make_shared<v1::Multiply>(q, converted_to_f16(sin)));
+    auto loop_model =
+        wrap_in_loop(std::make_shared<ov::Model>(ov::OutputVector{rotated}, ov::ParameterVector{positions, q}));
+    auto position_ids = std::make_shared<v0::Parameter>(ov::element::i64, ov::PartialShape{1, -1, 1});
+    auto outer_positions = loop_model->get_parameters()[0];
+    ov::replace_node(outer_positions, std::make_shared<v0::Convert>(position_ids, ov::element::f16));
+    return std::make_shared<ov::Model>(loop_model->get_results(),
+                                       ov::ParameterVector{position_ids, loop_model->get_parameters()[1]});
+}
+
+// DisableFP16CompForRopeAngles and ConvertPrecision(f32 -> f16) with the precision sensitive nodes kept in f32
+class DisableFP16CompForRopeAnglesLoopInputTest : public RopeAnglesMarksTest {
+public:
+    void SetUp() override {
+        RopeAnglesMarksTest::SetUp();
+        manager.register_pass<ov::pass::DisableFP16CompForRopeAngles>();
+        manager.register_pass<ov::pass::ConvertPrecision>(precisions_map{{ov::element::f32, ov::element::f16}},
+                                                          type_to_fuse_map{},
+                                                          true);
+    }
+};
+
 }  // namespace
 
 // Positions converted to f32 outside of a Loop are a float Parameter in its body: the body chain is marked as with
@@ -786,40 +850,9 @@ TEST_F(DisableFP16CompForRopeAnglesTest, MarksBodyWithPositionsConvertedOutside)
 
 // Limitation: ConvertPrecision converts the outer Convert to i64 -> f16 and the body Parameter to f16, so the positions
 // reach the body already rounded to f16; only the angles and Sin/Cos computed from them are kept in f32.
-TEST(TransformationTests, DisableFP16CompForRopeAnglesPositionsConvertedOutsideLoopReachBodyInF16) {
-    const auto model = make_loop_with_positions_converted_outside(false);
-    ov::pass::Manager manager;
-    manager.register_pass<ov::pass::DisableFP16CompForRopeAngles>();
-    manager.register_pass<ov::pass::ConvertPrecision>(precisions_map{{ov::element::f32, ov::element::f16}},
-                                                      type_to_fuse_map{},
-                                                      true);
-    manager.run_passes(model);
-
-    std::shared_ptr<ov::Node> outer_convert;
-    std::shared_ptr<ov::op::v5::Loop> loop;
-    for (const auto& node : model->get_ordered_ops()) {
-        if (ov::is_type<v0::Convert>(node)) {
-            outer_convert = node;
-        } else if (const auto as_loop = ov::as_type_ptr<ov::op::v5::Loop>(node)) {
-            loop = as_loop;
-        }
-    }
-    ASSERT_NE(outer_convert, nullptr);
-    ASSERT_NE(loop, nullptr);
-    EXPECT_EQ(outer_convert->get_input_element_type(0), ov::element::i64);
-    EXPECT_EQ(outer_convert->get_output_element_type(0), ov::element::f16);
-    const auto body = loop->get_function();
-    EXPECT_EQ(body->get_parameters()[0]->get_element_type(), ov::element::f16);
-    size_t sin_cos = 0;
-    for (const auto& node : body->get_ordered_ops()) {
-        if (ov::is_type<v0::Sin>(node) || ov::is_type<v0::Cos>(node)) {
-            // Sin/Cos and the angle Multiply they read
-            EXPECT_EQ(node->get_output_element_type(0), ov::element::f32) << node;
-            EXPECT_EQ(node->get_input_element_type(0), ov::element::f32) << node;
-            ++sin_cos;
-        }
-    }
-    EXPECT_EQ(sin_cos, 2u);
+TEST_F(DisableFP16CompForRopeAnglesLoopInputTest, PositionsConvertedOutsideLoopReachBodyInF16) {
+    model = make_loop_with_positions_converted_outside(false);
+    model_ref = getPositionsConvertedOutsideLoopModelRef();
 }
 
 // The positions Convert also feeds a ShapeOf (e.g. the dynamic shape of the angles): reading only the shape, it does
@@ -1015,48 +1048,93 @@ std::shared_ptr<ov::Node> make_inverse_one_minus(const ov::Output<ov::Node>& cos
     return std::make_shared<v1::Divide>(v0::Constant::create(ov::element::f32, {}, {1.0f}), clamped);
 }
 
-// The rotation of make_rotation after DisableFP16CompForRopeAngles, ConvertPrecision(f32 -> f16) and EliminateConvert:
-// the angles and Sin/Cos stay in f32, the rotation of q reads them through f32 -> f16 Converts and is in f16. With
-// sensitive_consumer, Cos also feeds 1 / Maximum(1 - cos, eps), kept in f32: it reads the f32 cos.
-std::shared_ptr<ov::Model> make_converted_rotation(AngleForm form, bool sensitive_consumer) {
-    const auto r = make_angles(form, true, ov::PartialShape{1, -1});
-    auto q = std::make_shared<v0::Parameter>(ov::element::f16, r.q->get_output_partial_shape(0));
-    auto rotated = std::make_shared<v1::Add>(
-        std::make_shared<v1::Multiply>(q, std::make_shared<v0::Convert>(r.cos, ov::element::f16)),
-        std::make_shared<v1::Multiply>(q, std::make_shared<v0::Convert>(r.sin, ov::element::f16)));
+// The reference marks of the angles of make_angles after ConvertPrecision: the (f32, f16) marks of the pass (with
+// it), and the disable_conversion(node, f16) marks that MarkPrecisionSensitiveShapeOfSubgraphs sets on the target
+// shapes of the Reshapes and Broadcasts (precision sensitive inputs; its shape path stops at a ShapeOf)
+void mark_converted_angles(const RopeAngles& r, bool with_pass = true) {
+    if (with_pass) {
+        mark_chain(r);
+    }
+    for (const auto& node : r.chain) {
+        if (ov::is_type_any_of<v1::Reshape, ov::op::util::BroadcastBase>(node) &&
+            !ov::is_type<v3::ShapeOf>(node->get_input_node_ptr(1))) {
+            ov::disable_conversion(node->get_input_node_shared_ptr(1), ov::element::f16);
+        }
+    }
+}
+
+// The reference marks of MarkSugraphsToKeepInMixedPrecision for 1 / Maximum(1 - cos, eps): MarkDivWithEps marks the
+// Divide, and the upward propagation the Maximum, the Subtract and their Constants, then Cos and the table Concat, and
+// through a Multiply angle operation (an elementwise operation) the angles and their frequency Constant. The
+// propagation stops at a MatMul, a Transpose and the Convert of the positions.
+void mark_sensitive_consumer(const RopeAngles& r, const std::shared_ptr<ov::Node>& inverse) {
+    std::vector<std::shared_ptr<ov::Node>> nodes{inverse};
+    while (!nodes.empty()) {
+        const auto node = nodes.back();
+        nodes.pop_back();
+        if (node == r.cos) {
+            continue;
+        }
+        ov::disable_conversion(node, ov::element::f16);
+        for (const auto& input : node->input_values()) {
+            nodes.push_back(input.get_node_shared_ptr());
+        }
+    }
+    const auto& table = r.chain.back();
+    keep_sensitive({r.cos, table});
+    if (const auto angles = ov::as_type_ptr<v1::Multiply>(table->get_input_node_shared_ptr(0))) {
+        keep_sensitive({angles, angles->get_input_node_shared_ptr(1)});
+    }
+}
+
+// The rotation of make_rotation after [DisableFP16CompForRopeAngles,] ConvertPrecision(f32 -> f16) and
+// EliminateConvert: the rotation of q is in f16; with the pass, the angles and Sin/Cos stay in f32 and the rotation
+// reads them through f32 -> f16 Converts, without it they are in f16. With sensitive_consumer (with the pass), Cos also
+// feeds 1 / Maximum(1 - cos, eps), kept in f32: it reads the f32 cos.
+std::shared_ptr<ov::Model> make_converted_rotation(AngleForm form, bool sensitive_consumer, bool with_pass = true) {
+    const auto r = make_angles(form,
+                               true,
+                               ov::PartialShape{1, -1},
+                               with_pass ? AnglesPrecision::KeptInF32 : AnglesPrecision::ConvertedToF16);
+    mark_converted_angles(r, with_pass);
+    const auto in_f16 = [with_pass](const std::shared_ptr<ov::Node>& node) {
+        return with_pass ? converted_to_f16(node)->output(0) : node->output(0);
+    };
+    auto rotated = std::make_shared<v1::Add>(std::make_shared<v1::Multiply>(r.q, in_f16(r.cos)),
+                                             std::make_shared<v1::Multiply>(r.q, in_f16(r.sin)));
     ov::Output<ov::Node> output = rotated;
     if (sensitive_consumer) {
-        output =
-            std::make_shared<v0::MatMul>(rotated,
-                                         std::make_shared<v0::Convert>(make_inverse_one_minus(r.cos), ov::element::f16),
-                                         false,
-                                         true);
+        const auto inverse = make_inverse_one_minus(r.cos);
+        mark_sensitive_consumer(r, inverse);
+        output = std::make_shared<v0::MatMul>(rotated, converted_to_f16(inverse), false, true);
     }
-    return std::make_shared<ov::Model>(ov::OutputVector{output}, ov::ParameterVector{r.position_ids, q});
+    return std::make_shared<ov::Model>(ov::OutputVector{output}, ov::ParameterVector{r.position_ids, r.q});
 }
 
 // make_converted_rotation with the sensitive consumer, in a Loop body: ConvertPrecision marks a body twice (in the run
 // on the parent model and in the run on the body), and in the second run the downward propagation of the marks that
-// the upward propagation from the sensitive consumer left on Cos and the table keeps the rotation of q in f32, as
-// without DisableFP16CompForRopeAngles. The rotation reads q through f16 -> f32 Converts, and the MatMul reads it
+// the upward propagation from the sensitive consumer left on Cos and the table keeps Sin and the rotation of q in f32,
+// as without DisableFP16CompForRopeAngles. The rotation reads q through f16 -> f32 Converts, and the MatMul reads it
 // through an f32 -> f16 Convert.
 std::shared_ptr<ov::Model> make_converted_rotation_kept_in_f32(AngleForm form) {
-    const auto r = make_angles(form, true, ov::PartialShape{1, -1});
-    auto q = std::make_shared<v0::Parameter>(ov::element::f16, r.q->get_output_partial_shape(0));
-    auto rotated = std::make_shared<v1::Add>(
-        std::make_shared<v1::Multiply>(std::make_shared<v0::Convert>(q, ov::element::f32), r.cos),
-        std::make_shared<v1::Multiply>(std::make_shared<v0::Convert>(q, ov::element::f32), r.sin));
-    auto output =
-        std::make_shared<v0::MatMul>(std::make_shared<v0::Convert>(rotated, ov::element::f16),
-                                     std::make_shared<v0::Convert>(make_inverse_one_minus(r.cos), ov::element::f16),
-                                     false,
-                                     true);
-    return std::make_shared<ov::Model>(ov::OutputVector{output}, ov::ParameterVector{r.position_ids, q});
+    const auto r = make_angles(form, true, ov::PartialShape{1, -1}, AnglesPrecision::KeptInF32);
+    mark_converted_angles(r);
+    auto rotated_cos = std::make_shared<v1::Multiply>(converted_to_f32(r.q, true), r.cos);
+    auto rotated_sin = std::make_shared<v1::Multiply>(converted_to_f32(r.q, true), r.sin);
+    auto rotated = std::make_shared<v1::Add>(rotated_cos, rotated_sin);
+    const auto inverse = make_inverse_one_minus(r.cos);
+    mark_sensitive_consumer(r, inverse);
+    keep_sensitive({r.sin, rotated_cos, rotated_sin, rotated});
+    auto output = std::make_shared<v0::MatMul>(converted_to_f16(rotated), converted_to_f16(inverse), false, true);
+    return std::make_shared<ov::Model>(ov::OutputVector{output}, ov::ParameterVector{r.position_ids, r.q});
 }
 
-// make_rotation, scaled by the precision sensitive consumer of Cos when requested
-std::shared_ptr<ov::Model> make_rotation_model(AngleForm form, bool sensitive_consumer) {
+// make_rotation, scaled by the precision sensitive consumer of Cos when requested; kept: with the marks of the pass
+std::shared_ptr<ov::Model> make_rotation_model(AngleForm form, bool sensitive_consumer, bool kept = false) {
     const auto r = make_angles(form, true, ov::PartialShape{1, -1});
+    if (kept) {
+        mark_chain(r);
+    }
     auto model = make_rotation(r, r.cos, r.sin);
     if (!sensitive_consumer) {
         return model;
@@ -1072,15 +1150,21 @@ std::shared_ptr<ov::Model> make_rotation_model(AngleForm form, bool sensitive_co
 // and EliminateConvert, as in the CPU plugin: the outcome is the same at top level and in a body. The inputs and
 // outputs are converted too (the plugin keeps them, which only adds Converts at the model inputs and outputs;
 // ConvertPrecision always converts them in a body).
-class RopeAnglesConvertPrecisionTest : public TransformationTestsF {
+void register_conversion(ov::pass::Manager& manager, bool with_pass) {
+    if (with_pass) {
+        manager.register_pass<ov::pass::DisableFP16CompForRopeAngles>();
+    }
+    manager.register_pass<ov::pass::ConvertPrecision>(precisions_map{{ov::element::f32, ov::element::f16}},
+                                                      type_to_fuse_map{},
+                                                      true);
+    manager.register_pass<ov::pass::EliminateConvert>();
+}
+
+class RopeAnglesConvertPrecisionTest : public RopeAnglesMarksTest {
 public:
     void SetUp() override {
-        TransformationTestsF::SetUp();
-        manager.register_pass<ov::pass::DisableFP16CompForRopeAngles>();
-        manager.register_pass<ov::pass::ConvertPrecision>(precisions_map{{ov::element::f32, ov::element::f16}},
-                                                          type_to_fuse_map{},
-                                                          true);
-        manager.register_pass<ov::pass::EliminateConvert>();
+        RopeAnglesMarksTest::SetUp();
+        register_conversion(manager, true);
     }
 };
 
@@ -1134,7 +1218,9 @@ namespace {
 
 // Two layers recompute the same Llama cos/sin tables (inv_freq * Broadcast(1) -> MatMul -> Transpose -> Concat ->
 // Cos/Sin -> Unsqueeze). After ConvertPrecision (the reference), the second layer reads the tables of the first one, as
-// RoPEShareCosSin (run by RoPEFusion after ConvertPrecision in the CPU plugin) makes it.
+// RoPEShareCosSin (run by RoPEFusion after ConvertPrecision in the CPU plugin) makes it; the first layer is kept in f32
+// from the positions Convert and the frequencies to Sin/Cos, and MarkPrecisionSensitiveShapeOfSubgraphs marks the
+// target shape of the Broadcasts.
 std::shared_ptr<ov::Model> make_two_layer_rope(bool reference) {
     const bool converted = reference, shared = reference;
     const auto float_type = converted ? ov::element::f16 : ov::element::f32;
@@ -1161,11 +1247,14 @@ std::shared_ptr<ov::Model> make_two_layer_rope(bool reference) {
             auto matmul = std::make_shared<v0::MatMul>(freq, positions);
             auto transpose = std::make_shared<v1::Transpose>(matmul, i64_constant({0, 2, 1}));
             auto table = std::make_shared<v0::Concat>(ov::OutputVector{transpose, transpose}, -1);
-            ov::Output<ov::Node> cos_table = std::make_shared<v0::Cos>(table);
-            ov::Output<ov::Node> sin_table = std::make_shared<v0::Sin>(table);
+            auto cos_angles = std::make_shared<v0::Cos>(table);
+            auto sin_angles = std::make_shared<v0::Sin>(table);
+            ov::Output<ov::Node> cos_table = cos_angles, sin_table = sin_angles;
             if (converted) {
-                cos_table = std::make_shared<v0::Convert>(cos_table, ov::element::f16);
-                sin_table = std::make_shared<v0::Convert>(sin_table, ov::element::f16);
+                keep_all({positions, ones, freq, matmul, transpose, table, cos_angles, sin_angles});
+                ov::disable_conversion(target_shape, ov::element::f16);
+                cos_table = converted_to_f16(cos_angles);
+                sin_table = converted_to_f16(sin_angles);
             }
             cos = std::make_shared<v0::Unsqueeze>(cos_table, i64_constant({1}));
             sin = std::make_shared<v0::Unsqueeze>(sin_table, i64_constant({1}));
@@ -1182,10 +1271,10 @@ std::shared_ptr<ov::Model> make_two_layer_rope(bool reference) {
 
 // DisableFP16CompForRopeAngles, ConvertPrecision as in DisableFP16CompForRopeAnglesConvertPrecisionTest, then
 // RoPEShareCosSin. Shared tables and identical copies differ by the number of consumers only.
-class DisableFP16CompForRopeAnglesCosSinSharingTest : public TransformationTestsF {
+class DisableFP16CompForRopeAnglesCosSinSharingTest : public RopeAnglesMarksTest {
 public:
     void SetUp() override {
-        TransformationTestsF::SetUp();
+        RopeAnglesMarksTest::SetUp();
         comparator.enable(FunctionsComparator::CONSUMERS_COUNT);
         manager.register_pass<ov::pass::DisableFP16CompForRopeAngles>();
         manager.register_pass<ov::pass::ConvertPrecision>(precisions_map{{ov::element::f32, ov::element::f16}},
@@ -1216,7 +1305,8 @@ namespace {
 
 // A Fourier head on the residual stream: x + x @ W -> LayerNorm -> @ B -> Sin, Cos -> Concat -> @ W added to the
 // residual stream
-std::shared_ptr<ov::Model> getFourierHeadModel() {
+// kept: with the marks of the pass
+std::shared_ptr<ov::Model> getFourierHeadModel(bool kept = false) {
     auto x = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{1, -1, 8});
     auto residual =
         std::make_shared<v1::Add>(x, std::make_shared<v0::MatMul>(x, filled_constant(ov::element::f32, {8, 8}, 0.1f)));
@@ -1226,18 +1316,23 @@ std::shared_ptr<ov::Model> getFourierHeadModel() {
         std::make_shared<v1::Add>(std::make_shared<v1::Multiply>(mvn, filled_constant(ov::element::f32, {8}, 1.0f)),
                                   filled_constant(ov::element::f32, {8}, 0.0f));
     auto angles = std::make_shared<v0::MatMul>(norm, filled_constant(ov::element::f32, {8, 4}, 3.0f));
-    auto features = std::make_shared<v0::Concat>(
-        ov::OutputVector{std::make_shared<v0::Sin>(angles), std::make_shared<v0::Cos>(angles)},
-        -1);
+    auto sin = std::make_shared<v0::Sin>(angles);
+    auto cos = std::make_shared<v0::Cos>(angles);
+    if (kept) {
+        keep_all({angles, sin, cos});
+    }
+    auto features = std::make_shared<v0::Concat>(ov::OutputVector{sin, cos}, -1);
     auto next = std::make_shared<v1::Add>(
         residual,
         std::make_shared<v0::MatMul>(features, filled_constant(ov::element::f32, {8, 8}, 0.1f)));
     return std::make_shared<ov::Model>(ov::OutputVector{next}, ov::ParameterVector{x});
 }
 
-// After ConvertPrecision: the residual stream and the LayerNorm in f16, the angle MatMul, its weights and Sin/Cos in
-// f32
-std::shared_ptr<ov::Model> getFourierHeadModelRef() {
+// After ConvertPrecision: the residual stream and the LayerNorm in f16; with the pass, the angle MatMul, its weights
+// and Sin/Cos in f32 (with the (f32, f16) marks, as the Convert of the LayerNorm in front of the MatMul), in f16
+// without it
+std::shared_ptr<ov::Model> getFourierHeadModelRef(bool with_pass = true) {
+    const auto angle_type = with_pass ? ov::element::f32 : ov::element::f16;
     auto x = std::make_shared<v0::Parameter>(ov::element::f16, ov::PartialShape{1, -1, 8});
     auto residual =
         std::make_shared<v1::Add>(x, std::make_shared<v0::MatMul>(x, filled_constant(ov::element::f16, {8, 8}, 0.1f)));
@@ -1246,12 +1341,16 @@ std::shared_ptr<ov::Model> getFourierHeadModelRef() {
     auto norm =
         std::make_shared<v1::Add>(std::make_shared<v1::Multiply>(mvn, filled_constant(ov::element::f16, {8}, 1.0f)),
                                   filled_constant(ov::element::f16, {8}, 0.0f));
-    auto angles = std::make_shared<v0::MatMul>(std::make_shared<v0::Convert>(norm, ov::element::f32),
-                                               filled_constant(ov::element::f32, {8, 4}, 3.0f));
-    auto features = std::make_shared<v0::Concat>(
-        ov::OutputVector{std::make_shared<v0::Convert>(std::make_shared<v0::Sin>(angles), ov::element::f16),
-                         std::make_shared<v0::Convert>(std::make_shared<v0::Cos>(angles), ov::element::f16)},
-        -1);
+    auto angles = std::make_shared<v0::MatMul>(with_pass ? converted_to_f32(norm, false)->output(0) : norm->output(0),
+                                               filled_constant(angle_type, {8, 4}, 3.0f));
+    auto sin = std::make_shared<v0::Sin>(angles);
+    auto cos = std::make_shared<v0::Cos>(angles);
+    ov::OutputVector features_inputs{sin, cos};
+    if (with_pass) {
+        keep_all({angles, sin, cos});
+        features_inputs = {converted_to_f16(sin), converted_to_f16(cos)};
+    }
+    auto features = std::make_shared<v0::Concat>(features_inputs, -1);
     auto next = std::make_shared<v1::Add>(
         residual,
         std::make_shared<v0::MatMul>(features, filled_constant(ov::element::f16, {8, 8}, 0.1f)));
@@ -1286,33 +1385,64 @@ std::shared_ptr<ov::Node> make_first(const ov::Output<ov::Node>& data) {
 // A length feeding both a float Range and the angles: length * inv_freq -> Sin, Cos -> q * cos + q * sin. The Range and
 // the rotation are read by ops that ConvertPrecision converts (a Gather, a MatMul), so that no Convert is inserted in
 // front of a Result.
-std::shared_ptr<ov::Model> getSharedRangeInputModel() {
+std::shared_ptr<ov::Model> getSharedRangeInputModel(bool kept = false) {
     auto length = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{});
     auto q = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{2, half_dim});
     auto first = make_first(make_float_range(length));
     auto angles =
         std::make_shared<v1::Multiply>(length, v0::Constant::create(ov::element::f32, ov::Shape{half_dim}, inv_freq()));
-    auto rotated = std::make_shared<v1::Add>(std::make_shared<v1::Multiply>(q, std::make_shared<v0::Cos>(angles)),
-                                             std::make_shared<v1::Multiply>(q, std::make_shared<v0::Sin>(angles)));
+    auto cos = std::make_shared<v0::Cos>(angles);
+    auto sin = std::make_shared<v0::Sin>(angles);
+    if (kept) {
+        keep_all({angles, cos, sin});
+    }
+    auto rotated =
+        std::make_shared<v1::Add>(std::make_shared<v1::Multiply>(q, cos), std::make_shared<v1::Multiply>(q, sin));
     auto projected =
         std::make_shared<v0::MatMul>(rotated, filled_constant(ov::element::f32, {half_dim, half_dim}, 0.5f));
     return std::make_shared<ov::Model>(ov::OutputVector{first, projected}, ov::ParameterVector{length, q});
 }
 
+// The rotation of q kept in f32 by MarkSugraphsToKeepInMixedPrecision (with the disable_conversion(node, f16) marks),
+// as AlignMixedFP32FP16Types and ConvertPrecision leave it: q * cos + q * sin, reading the f16 q through f16 -> f32
+// Converts. Returns the rotation, in f32.
+std::shared_ptr<ov::Node> make_rotation_kept_in_f32(const std::shared_ptr<v0::Parameter>& q,
+                                                    const std::shared_ptr<ov::Node>& cos,
+                                                    const std::shared_ptr<ov::Node>& sin) {
+    auto rotated_cos = std::make_shared<v1::Multiply>(converted_to_f32(q, true), cos);
+    auto rotated_sin = std::make_shared<v1::Multiply>(converted_to_f32(q, true), sin);
+    auto rotated = std::make_shared<v1::Add>(rotated_cos, rotated_sin);
+    keep_sensitive({rotated_cos, rotated_sin, rotated});
+    return rotated;
+}
+
+// The reference marks of MarkFloatingPointRange for a float Range: the Range and its inputs
+void mark_float_range(const std::shared_ptr<ov::Node>& range) {
+    keep_sensitive({range});
+    for (const auto& input : range->input_values()) {
+        keep_sensitive({input.get_node_shared_ptr()});
+    }
+}
+
 // After ConvertPrecision: MarkFloatingPointRange marks the length as an input of the Range, and its downward
-// propagation keeps the angles and the rotation in f32; q, the Gather and the MatMul are converted to f16.
-std::shared_ptr<ov::Model> getSharedRangeInputModelRef() {
+// propagation keeps the angles and the rotation in f32 (and the upward one the frequencies); q, the Gather and the
+// MatMul are converted to f16. The pass adds its marks to the angles and Sin/Cos.
+std::shared_ptr<ov::Model> getSharedRangeInputModelRef(bool with_pass = true) {
     auto length = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{});
     auto q = std::make_shared<v0::Parameter>(ov::element::f16, ov::PartialShape{2, half_dim});
-    auto first = make_first(std::make_shared<v0::Convert>(make_float_range(length), ov::element::f16));
-    auto angles =
-        std::make_shared<v1::Multiply>(length, v0::Constant::create(ov::element::f32, ov::Shape{half_dim}, inv_freq()));
-    auto rotated =
-        std::make_shared<v1::Add>(std::make_shared<v1::Multiply>(std::make_shared<v0::Convert>(q, ov::element::f32),
-                                                                 std::make_shared<v0::Cos>(angles)),
-                                  std::make_shared<v1::Multiply>(std::make_shared<v0::Convert>(q, ov::element::f32),
-                                                                 std::make_shared<v0::Sin>(angles)));
-    auto projected = std::make_shared<v0::MatMul>(std::make_shared<v0::Convert>(rotated, ov::element::f16),
+    auto range = make_float_range(length);
+    mark_float_range(range);
+    auto first = make_first(converted_to_f16(range));
+    auto frequencies = v0::Constant::create(ov::element::f32, ov::Shape{half_dim}, inv_freq());
+    auto angles = std::make_shared<v1::Multiply>(length, frequencies);
+    auto cos = std::make_shared<v0::Cos>(angles);
+    auto sin = std::make_shared<v0::Sin>(angles);
+    if (with_pass) {
+        keep_all({angles, cos, sin});
+    }
+    keep_sensitive({angles, frequencies, cos, sin});
+    auto rotated = make_rotation_kept_in_f32(q, cos, sin);
+    auto projected = std::make_shared<v0::MatMul>(converted_to_f16(rotated),
                                                   filled_constant(ov::element::f16, {half_dim, half_dim}, 0.5f));
     return std::make_shared<ov::Model>(ov::OutputVector{first, projected}, ov::ParameterVector{length, q});
 }
@@ -1331,80 +1461,98 @@ namespace {
 // Float positions ReduceMean(x) times frequencies from a float Range: ReduceMean(x) * Unsqueeze(Range(0, length, 1)) ->
 // Sin, Cos -> q * cos + q * sin, read by a Transpose (converted by ConvertPrecision, so that no Convert is inserted in
 // front of a Result)
-std::shared_ptr<ov::Model> getRangeFrequenciesModel() {
+std::shared_ptr<ov::Model> getRangeFrequenciesModel(bool kept = false) {
     auto length = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{});
     auto x = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{-1, 4});
     auto q = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{-1, -1});
     auto positions = std::make_shared<ov::op::v1::ReduceMean>(x, i64_constant({1}), true);
-    auto angles =
-        std::make_shared<v1::Multiply>(positions,
-                                       std::make_shared<v0::Unsqueeze>(make_float_range(length), i64_constant({0})));
-    auto rotated = std::make_shared<v1::Add>(std::make_shared<v1::Multiply>(q, std::make_shared<v0::Cos>(angles)),
-                                             std::make_shared<v1::Multiply>(q, std::make_shared<v0::Sin>(angles)));
+    auto range = make_float_range(length);
+    auto frequencies = std::make_shared<v0::Unsqueeze>(range, i64_constant({0}));
+    auto angles = std::make_shared<v1::Multiply>(positions, frequencies);
+    auto cos = std::make_shared<v0::Cos>(angles);
+    auto sin = std::make_shared<v0::Sin>(angles);
+    if (kept) {
+        keep_all({range, frequencies, angles, cos, sin});
+    }
+    auto rotated =
+        std::make_shared<v1::Add>(std::make_shared<v1::Multiply>(q, cos), std::make_shared<v1::Multiply>(q, sin));
     auto transposed = std::make_shared<v1::Transpose>(rotated, i64_constant({1, 0}));
     return std::make_shared<ov::Model>(ov::OutputVector{transposed}, ov::ParameterVector{length, x, q});
 }
 
 // After ConvertPrecision: the Range keeps the angles and the rotation in f32, and the upward propagation of its marks
-// the ReduceMean too; x, q and the Transpose are converted to f16.
-std::shared_ptr<ov::Model> getRangeFrequenciesModelRef() {
+// the ReduceMean too; x, q and the Transpose are converted to f16. The pass keeps the angles and Sin/Cos in f32 with
+// the frequency producers (the Unsqueeze and the Range).
+std::shared_ptr<ov::Model> getRangeFrequenciesModelRef(bool with_pass = true) {
     auto length = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{});
     auto x = std::make_shared<v0::Parameter>(ov::element::f16, ov::PartialShape{-1, 4});
     auto q = std::make_shared<v0::Parameter>(ov::element::f16, ov::PartialShape{-1, -1});
-    auto positions = std::make_shared<ov::op::v1::ReduceMean>(std::make_shared<v0::Convert>(x, ov::element::f32),
-                                                              i64_constant({1}),
-                                                              true);
-    auto angles =
-        std::make_shared<v1::Multiply>(positions,
-                                       std::make_shared<v0::Unsqueeze>(make_float_range(length), i64_constant({0})));
-    auto rotated =
-        std::make_shared<v1::Add>(std::make_shared<v1::Multiply>(std::make_shared<v0::Convert>(q, ov::element::f32),
-                                                                 std::make_shared<v0::Cos>(angles)),
-                                  std::make_shared<v1::Multiply>(std::make_shared<v0::Convert>(q, ov::element::f32),
-                                                                 std::make_shared<v0::Sin>(angles)));
-    auto transposed =
-        std::make_shared<v1::Transpose>(std::make_shared<v0::Convert>(rotated, ov::element::f16), i64_constant({1, 0}));
+    auto positions = std::make_shared<ov::op::v1::ReduceMean>(converted_to_f32(x, true), i64_constant({1}), true);
+    auto range = make_float_range(length);
+    auto frequencies = std::make_shared<v0::Unsqueeze>(range, i64_constant({0}));
+    auto angles = std::make_shared<v1::Multiply>(positions, frequencies);
+    auto cos = std::make_shared<v0::Cos>(angles);
+    auto sin = std::make_shared<v0::Sin>(angles);
+    if (with_pass) {
+        keep_all({range, frequencies, angles, cos, sin});
+    }
+    mark_float_range(range);
+    keep_sensitive({frequencies, angles, cos, sin, positions});
+    auto rotated = make_rotation_kept_in_f32(q, cos, sin);
+    auto transposed = std::make_shared<v1::Transpose>(converted_to_f16(rotated), i64_constant({1, 0}));
     return std::make_shared<ov::Model>(ov::OutputVector{transposed}, ov::ParameterVector{length, x, q});
 }
 
 // A float Range A gives, through a Squeeze, an integer length (Convert to i32) used both as the stop of a float Range B
 // and, converted to f32, as the positions of the angles: length * inv_freq -> Sin, Cos -> q * cos + q * sin. Range B
 // and the rotation are read by ops that ConvertPrecision converts (a Gather, a MatMul).
-std::shared_ptr<ov::Model> getChainedRangesModel() {
+std::shared_ptr<ov::Model> getChainedRangesModel(bool kept = false) {
     auto stop = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{});
     auto q = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{2, half_dim});
     auto length =
         std::make_shared<v0::Convert>(std::make_shared<v0::Squeeze>(make_float_range(stop), i64_constant({0})),
                                       ov::element::i32);
     auto first = make_first(make_float_range(length));
+    auto positions = std::make_shared<v0::Convert>(length, ov::element::f32);
     auto angles =
-        std::make_shared<v1::Multiply>(std::make_shared<v0::Convert>(length, ov::element::f32),
+        std::make_shared<v1::Multiply>(positions,
                                        v0::Constant::create(ov::element::f32, ov::Shape{half_dim}, inv_freq()));
-    auto rotated = std::make_shared<v1::Add>(std::make_shared<v1::Multiply>(q, std::make_shared<v0::Cos>(angles)),
-                                             std::make_shared<v1::Multiply>(q, std::make_shared<v0::Sin>(angles)));
+    auto cos = std::make_shared<v0::Cos>(angles);
+    auto sin = std::make_shared<v0::Sin>(angles);
+    if (kept) {
+        keep_all({positions, angles, cos, sin});
+    }
+    auto rotated =
+        std::make_shared<v1::Add>(std::make_shared<v1::Multiply>(q, cos), std::make_shared<v1::Multiply>(q, sin));
     auto projected =
         std::make_shared<v0::MatMul>(rotated, filled_constant(ov::element::f32, {half_dim, half_dim}, 0.5f));
     return std::make_shared<ov::Model>(ov::OutputVector{first, projected}, ov::ParameterVector{stop, q});
 }
 
 // After ConvertPrecision: the Ranges, the length, the angles and the rotation in f32; q, the Gather and the MatMul in
-// f16
-std::shared_ptr<ov::Model> getChainedRangesModelRef() {
+// f16. MarkFloatingPointRange marks the Ranges with their inputs, and the Squeeze and both Converts on the range path;
+// the pass keeps the positions Convert, the angles and Sin/Cos.
+std::shared_ptr<ov::Model> getChainedRangesModelRef(bool with_pass = true) {
     auto stop = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{});
     auto q = std::make_shared<v0::Parameter>(ov::element::f16, ov::PartialShape{2, half_dim});
-    auto length =
-        std::make_shared<v0::Convert>(std::make_shared<v0::Squeeze>(make_float_range(stop), i64_constant({0})),
-                                      ov::element::i32);
-    auto first = make_first(std::make_shared<v0::Convert>(make_float_range(length), ov::element::f16));
-    auto angles =
-        std::make_shared<v1::Multiply>(std::make_shared<v0::Convert>(length, ov::element::f32),
-                                       v0::Constant::create(ov::element::f32, ov::Shape{half_dim}, inv_freq()));
-    auto rotated =
-        std::make_shared<v1::Add>(std::make_shared<v1::Multiply>(std::make_shared<v0::Convert>(q, ov::element::f32),
-                                                                 std::make_shared<v0::Cos>(angles)),
-                                  std::make_shared<v1::Multiply>(std::make_shared<v0::Convert>(q, ov::element::f32),
-                                                                 std::make_shared<v0::Sin>(angles)));
-    auto projected = std::make_shared<v0::MatMul>(std::make_shared<v0::Convert>(rotated, ov::element::f16),
+    auto first_range = make_float_range(stop);
+    auto squeeze = std::make_shared<v0::Squeeze>(first_range, i64_constant({0}));
+    auto length = std::make_shared<v0::Convert>(squeeze, ov::element::i32);
+    auto second_range = make_float_range(length);
+    auto first = make_first(converted_to_f16(second_range));
+    auto positions = std::make_shared<v0::Convert>(length, ov::element::f32);
+    auto frequencies = v0::Constant::create(ov::element::f32, ov::Shape{half_dim}, inv_freq());
+    auto angles = std::make_shared<v1::Multiply>(positions, frequencies);
+    auto cos = std::make_shared<v0::Cos>(angles);
+    auto sin = std::make_shared<v0::Sin>(angles);
+    if (with_pass) {
+        keep_all({positions, angles, cos, sin});
+    }
+    mark_float_range(first_range);
+    mark_float_range(second_range);
+    keep_sensitive({squeeze, positions, angles, frequencies, cos, sin});
+    auto rotated = make_rotation_kept_in_f32(q, cos, sin);
+    auto projected = std::make_shared<v0::MatMul>(converted_to_f16(rotated),
                                                   filled_constant(ov::element::f16, {half_dim, half_dim}, 0.5f));
     return std::make_shared<ov::Model>(ov::OutputVector{first, projected}, ov::ParameterVector{stop, q});
 }
@@ -1499,6 +1647,129 @@ TEST_F(DisableFP16CompForRopeAnglesTest, MarksMatMulOfFloatRange) {
         auto rotated =
             std::make_shared<v1::Add>(std::make_shared<v1::Multiply>(q, cos), std::make_shared<v1::Multiply>(q, sin));
         return std::make_shared<ov::Model>(ov::OutputVector{rotated}, ov::ParameterVector{length, q});
+    };
+    model = getModel(false);
+    model_ref = getModel(true);
+}
+
+namespace {
+
+// The first value of a 1D tensor, a scalar
+std::shared_ptr<ov::Node> make_first_scalar(const ov::Output<ov::Node>& data) {
+    return std::make_shared<ov::op::v8::Gather>(data,
+                                                v0::Constant::create(ov::element::i64, {}, {0}),
+                                                v0::Constant::create(ov::element::i64, {}, {0}));
+}
+
+// Integer positions times the frequencies -> Sin, Cos -> q * cos + q * sin; the positions Convert, the angles and
+// Sin/Cos are appended to kept
+std::shared_ptr<ov::Model> make_rotation_of_frequencies(const ov::Output<ov::Node>& frequencies,
+                                                        ov::ParameterVector parameters,
+                                                        ov::NodeVector& kept) {
+    auto position_ids = std::make_shared<v0::Parameter>(ov::element::i64, ov::PartialShape{1, -1});
+    auto q = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{1, -1, -1});
+    auto convert = std::make_shared<v0::Convert>(std::make_shared<v0::Unsqueeze>(position_ids, i64_constant({-1})),
+                                                 ov::element::f32);
+    auto angles = std::make_shared<v1::Multiply>(convert, frequencies);
+    auto cos = std::make_shared<v0::Cos>(angles);
+    auto sin = std::make_shared<v0::Sin>(angles);
+    kept.insert(kept.end(), {convert, angles, cos, sin});
+    auto rotated =
+        std::make_shared<v1::Add>(std::make_shared<v1::Multiply>(q, cos), std::make_shared<v1::Multiply>(q, sin));
+    parameters.insert(parameters.end(), {position_ids, q});
+    return std::make_shared<ov::Model>(ov::OutputVector{rotated}, parameters);
+}
+
+}  // namespace
+
+// Frequencies from nested float Ranges, each reading the first value of the previous one as its step and, plus 2, as
+// its stop: R_k = Range(1, R_{k-1}[0] + 2, R_{k-1}[0]). The chain is kept with every Range, Gather and Add. The DAG is
+// linear; a walk per Range input would visit the first Range 2^(levels - 1) times.
+TEST_F(DisableFP16CompForRopeAnglesTest, MarksRangesSharingInputsOnce) {
+    const auto getModel = [](bool reference) {
+        constexpr size_t levels = 40;
+        auto step = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{});
+        ov::NodeVector kept;
+        const auto make_range = [&kept](const ov::Output<ov::Node>& value) {
+            auto stop = std::make_shared<v1::Add>(value, v0::Constant::create(ov::element::f32, {}, {2.0f}));
+            auto range = std::make_shared<v4::Range>(v0::Constant::create(ov::element::f32, {}, {1.0f}),
+                                                     stop,
+                                                     value,
+                                                     ov::element::f32);
+            kept.insert(kept.end(), {stop, range});
+            return range;
+        };
+        std::shared_ptr<ov::Node> frequencies = make_range(step);
+        for (size_t level = 1; level < levels; ++level) {
+            auto first = make_first_scalar(frequencies);
+            kept.push_back(first);
+            frequencies = make_range(first);
+        }
+        const auto model = make_rotation_of_frequencies(frequencies, {step}, kept);
+        if (reference) {
+            keep_all(kept);
+        }
+        return model;
+    };
+    model = getModel(false);
+    model_ref = getModel(true);
+}
+
+// The stop of the frequency Range reads an earlier float Range through a Gather, which the step reads too through an
+// operation that the walk does not follow (ReduceSum(Exp)): the earlier Range is kept through the stop, the step is
+// not.
+TEST_F(DisableFP16CompForRopeAnglesTest, MarksRangeInputSharedWithUnfollowedSibling) {
+    const auto getModel = [](bool reference) {
+        auto length = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{});
+        auto earlier = make_float_range(length);
+        auto first = make_first_scalar(earlier);
+        auto stop = std::make_shared<v1::Add>(first, v0::Constant::create(ov::element::f32, {}, {2.0f}));
+        auto step = std::make_shared<v1::ReduceSum>(std::make_shared<v0::Exp>(earlier), i64_constant({0}));
+        auto frequencies = std::make_shared<v4::Range>(v0::Constant::create(ov::element::f32, {}, {1.0f}),
+                                                       stop,
+                                                       step,
+                                                       ov::element::f32);
+        ov::NodeVector kept{earlier, first, stop, frequencies};
+        const auto model = make_rotation_of_frequencies(frequencies, {length}, kept);
+        if (reference) {
+            keep_all(kept);
+        }
+        return model;
+    };
+    model = getModel(false);
+    model_ref = getModel(true);
+}
+
+// Float positions doubled, tripled and concatenated with a model input at each level:
+// table_k = Concat(table_{k-1} * 2, table_{k-1} * 3, x_k), then angles = table * 0.5 -> Sin, Cos. Every level is kept
+// with its Constants; the model inputs are not marked. Retrying the walk below each constant Multiply would walk the
+// first level 2^levels times.
+TEST_F(DisableFP16CompForRopeAnglesTest, MarksConcatsSharingInputsOnce) {
+    const auto getModel = [](bool reference) {
+        constexpr size_t levels = 30;
+        auto positions = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{-1});
+        auto q = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{-1});
+        ov::ParameterVector parameters{positions, q};
+        ov::NodeVector kept;
+        std::shared_ptr<ov::Node> table = positions;
+        for (size_t level = 0; level < levels; ++level) {
+            auto x = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{-1});
+            parameters.push_back(x);
+            auto doubled = std::make_shared<v1::Multiply>(table, v0::Constant::create(ov::element::f32, {}, {2.0f}));
+            auto tripled = std::make_shared<v1::Multiply>(table, v0::Constant::create(ov::element::f32, {}, {3.0f}));
+            table = std::make_shared<v0::Concat>(ov::OutputVector{doubled, tripled, x}, 0);
+            kept.insert(kept.end(), {doubled, tripled, table});
+        }
+        auto angles = std::make_shared<v1::Multiply>(table, v0::Constant::create(ov::element::f32, {}, {0.5f}));
+        auto sin = std::make_shared<v0::Sin>(angles);
+        auto cos = std::make_shared<v0::Cos>(angles);
+        if (reference) {
+            keep_all(kept);
+            keep_all({angles, cos, sin});
+        }
+        auto rotated =
+            std::make_shared<v1::Add>(std::make_shared<v1::Multiply>(q, cos), std::make_shared<v1::Multiply>(q, sin));
+        return std::make_shared<ov::Model>(ov::OutputVector{rotated}, parameters);
     };
     model = getModel(false);
     model_ref = getModel(true);
@@ -1630,316 +1901,82 @@ INSTANTIATE_TEST_SUITE_P(TransformationTests,
                          DisableFP16CompForRopeAnglesDecomposedOpsTest::getTestCaseName);
 
 // Invariant: the pass writes only the (f32, f16) form, which MarkSugraphsToKeepInMixedPrecision neither reads nor
-// propagates, so on every graph the marks MarkSugraphsToKeepInMixedPrecision sets are those it sets without the pass,
-// and after ConvertPrecision every node has the type it has without the pass, except the nodes the pass keeps in f32.
+// propagates. So, on every graph, the pass alone adds only its marks, and ConvertPrecision gives the same model with
+// and without the pass except on the nodes the pass keeps (in f32, with its marks) and the Converts that
+// AlignMixedFP32FP16Types inserts at their border. Each case builds the model, with or without the marks of the pass,
+// and the model after ConvertPrecision, with or without the pass, from one builder in which the pass only changes
+// those nodes; the instances without the pass pin the outcome of ConvertPrecision alone.
 
 namespace {
 
-// How the rotation of q (a Multiply reading Sin or Cos) ends up after ConvertPrecision without the pass (Unchanged:
-// only compared with the model without the pass)
-enum class RotationType { F16, F32, Unchanged };
+// A builder of a model taking whether the pass is applied (its marks, or the pass before ConvertPrecision)
+using ModelBuilder = std::function<std::shared_ptr<ov::Model>(bool)>;
 
-struct BaselineMarkingCase {
+struct BaselineCase {
     std::string name;
-    std::function<std::shared_ptr<ov::Model>()> build;
-    RotationType rotation;
+    ModelBuilder build;      // the model, with the marks of the pass when true
+    ModelBuilder converted;  // the model after ConvertPrecision, with the pass when true
 };
 
-using ModelTransform = std::function<void(const std::shared_ptr<ov::Model>&)>;
-
-void run_pass(const std::shared_ptr<ov::Model>& model) {
-    ov::pass::DisableFP16CompForRopeAngles().run_on_model(model);
+void PrintTo(const BaselineCase& test_case, std::ostream* os) {
+    *os << test_case.name;
 }
 
-bool is_rotation(const std::shared_ptr<ov::Node>& node) {
-    if (!ov::is_type<v1::Multiply>(node)) {
-        return false;
-    }
-    for (const auto& input : node->input_values()) {
-        if (ov::is_type_any_of<v0::Sin, v0::Cos>(input.get_node())) {
-            return true;
-        }
-    }
-    return false;
+ModelBuilder in_loop(const ModelBuilder& builder) {
+    return [builder](bool with_pass) {
+        return wrap_in_loop(builder(with_pass));
+    };
 }
 
-// Gives each node a deterministic friendly name (its position in get_ordered_ops, in its body), so that the nodes of
-// two builds of a case, and of a model before and after ConvertPrecision, can be matched; Sin, Cos and the rotation of
-// q are tagged
-void name_nodes(const std::shared_ptr<ov::Model>& model, const std::string& prefix = "") {
-    size_t index = 0;
-    for (const auto& node : model->get_ordered_ops()) {
-        std::string tag = node->get_type_name();
-        if (ov::is_type<v0::Sin>(node)) {
-            tag = "rope_sin";
-        } else if (ov::is_type<v0::Cos>(node)) {
-            tag = "rope_cos";
-        } else if (is_rotation(node)) {
-            tag = "rope_rotation";
-        }
-        const auto name = prefix + tag + "_" + std::to_string(index++);
-        node->set_friendly_name(name);
-        if (const auto multi_subgraph = ov::as_type_ptr<ov::op::util::MultiSubGraphOp>(node)) {
-            for (size_t i = 0; i < multi_subgraph->get_internal_subgraphs_size(); ++i) {
-                name_nodes(multi_subgraph->get_function(static_cast<int>(i)), name + "/" + std::to_string(i) + "/");
-            }
-        }
-    }
+ModelBuilder in_if(const ModelBuilder& builder) {
+    return [builder](bool with_pass) {
+        return wrap_in_if(builder(with_pass), builder(with_pass));
+    };
 }
 
-std::shared_ptr<ov::Model> build_named(const BaselineMarkingCase& test_case) {
-    const auto model = test_case.build();
-    name_nodes(model);
-    return model;
+// MatMulTranspose angles -> Concat -> Sin, Cos; Cos -> {rotation of q, 1 / Maximum(1 - cos, eps)}, after
+// ConvertPrecision (make_rotation_model with the sensitive consumer). MarkSugraphsToKeepInMixedPrecision keeps the
+// sensitive consumer, Cos and the table Concat in f32; without the pass, the Concat reads the f16 angles through
+// f16 -> f32 Converts. In a body (ConvertPrecision marks it twice, see make_converted_rotation_kept_in_f32) Sin and the
+// rotation of q are kept in f32 too; at top level Sin is in f16 without the pass and the rotation of q is in f16.
+std::shared_ptr<ov::Model> make_converted_sensitive_consumer(bool in_body, bool with_pass) {
+    const auto angle_type = with_pass ? ov::element::f32 : ov::element::f16;
+    RopeAngles r;
+    r.position_ids = std::make_shared<v0::Parameter>(ov::element::i64, ov::PartialShape{1, -1});
+    r.q = std::make_shared<v0::Parameter>(ov::element::f16, ov::PartialShape{1, -1, 2 * half_dim});
+    auto positions =
+        std::make_shared<v0::Convert>(std::make_shared<v0::Unsqueeze>(r.position_ids, i64_constant({1})), angle_type);
+    auto matmul = std::make_shared<v0::MatMul>(v0::Constant::create(angle_type, ov::Shape{1, half_dim, 1}, inv_freq()),
+                                               positions);
+    auto transpose = std::make_shared<v1::Transpose>(matmul, i64_constant({0, 2, 1}));
+    const auto table_input = [&]() {
+        return with_pass ? transpose->output(0) : converted_to_f32(transpose, true)->output(0);
+    };
+    auto table = std::make_shared<v0::Concat>(ov::OutputVector{table_input(), table_input()}, -1);
+    r.chain = {positions, matmul, transpose, table};
+    r.cos = std::make_shared<v0::Cos>(table);
+    r.sin = std::make_shared<v0::Sin>(with_pass || in_body ? table->output(0) : converted_to_f16(table)->output(0));
+    if (with_pass) {
+        mark_chain(r);
+    }
+    const auto inverse = make_inverse_one_minus(r.cos);
+    mark_sensitive_consumer(r, inverse);
+    ov::Output<ov::Node> rotated;
+    if (in_body) {
+        keep_sensitive({r.sin});
+        rotated = converted_to_f16(make_rotation_kept_in_f32(r.q, r.cos, r.sin));
+    } else {
+        rotated = std::make_shared<v1::Add>(
+            std::make_shared<v1::Multiply>(r.q, converted_to_f16(r.cos)),
+            std::make_shared<v1::Multiply>(r.q, with_pass ? converted_to_f16(r.sin)->output(0) : r.sin->output(0)));
+    }
+    auto output = std::make_shared<v0::MatMul>(rotated, converted_to_f16(inverse), false, true);
+    return std::make_shared<ov::Model>(ov::OutputVector{output}, ov::ParameterVector{r.position_ids, r.q});
 }
 
-// The nodes by friendly name, the bodies included (the names of name_nodes are unique)
-void collect_nodes(const std::shared_ptr<ov::Model>& model, std::map<std::string, std::shared_ptr<ov::Node>>& nodes) {
-    for (const auto& node : model->get_ordered_ops()) {
-        nodes[node->get_friendly_name()] = node;
-        if (const auto multi_subgraph = ov::as_type_ptr<ov::op::util::MultiSubGraphOp>(node)) {
-            for (size_t i = 0; i < multi_subgraph->get_internal_subgraphs_size(); ++i) {
-                collect_nodes(multi_subgraph->get_function(static_cast<int>(i)), nodes);
-            }
-        }
-    }
-}
-
-std::map<std::string, std::shared_ptr<ov::Node>> nodes_of(const std::shared_ptr<ov::Model>& model) {
-    std::map<std::string, std::shared_ptr<ov::Node>> nodes;
-    collect_nodes(model, nodes);
-    return nodes;
-}
-
-// the rt_info keys other than the disabled precision conversions
-std::set<std::string> other_rt_keys(const ov::RTMap& rt_info) {
-    const std::string disabled_conversions_key = ov::DisablePrecisionConversion::get_type_info_static();
-    std::set<std::string> keys;
-    for (const auto& [key, value] : rt_info) {
-        if (key != disabled_conversions_key) {
-            keys.insert(key);
-        }
-    }
-    return keys;
-}
-
-// the conversions disabled from any type (the disable_conversion(node, to) form)
-std::set<ov::element::Type> propagated_marks(const ov::Node* node) {
-    const auto map = rope_disabled_conversions(node);
-    const auto it = map.find(ov::element::dynamic);
-    return it == map.end() ? std::set<ov::element::Type>{} : it->second;
-}
-
-// The rt_info MarkSugraphsToKeepInMixedPrecision reads and writes: the disable_conversion(node, to) marks and the other
-// rt_info keys of the node and of its inputs, compared node by node
-void compare_baseline_marks(const std::map<std::string, std::shared_ptr<ov::Node>>& nodes,
-                            const std::map<std::string, std::shared_ptr<ov::Node>>& ref_nodes,
-                            std::ostream& errors) {
-    if (nodes.size() != ref_nodes.size()) {
-        errors << "different numbers of nodes: " << nodes.size() << " and " << ref_nodes.size() << "\n";
-    }
-    for (const auto& [name, ref_node] : ref_nodes) {
-        const auto it = nodes.find(name);
-        if (it == nodes.end()) {
-            errors << name << " is missing\n";
-            continue;
-        }
-        const auto& node = it->second;
-        if (propagated_marks(node.get()) != propagated_marks(ref_node.get())) {
-            errors << name << ": disable_conversion(node, to) marks differ\n";
-        }
-        if (other_rt_keys(node->get_rt_info()) != other_rt_keys(ref_node->get_rt_info())) {
-            errors << name << ": rt_info keys differ\n";
-        }
-        for (size_t i = 0; i < node->get_input_size() && i < ref_node->get_input_size(); ++i) {
-            if (other_rt_keys(node->input(i).get_rt_info()) != other_rt_keys(ref_node->input(i).get_rt_info())) {
-                errors << name << ": rt_info keys of input " << i << " differ\n";
-            }
-        }
-    }
-}
-
-// The transform changes neither the nodes nor the edges, and adds the (f32, f16) mark only
-testing::AssertionResult adds_only_kept_marks(const BaselineMarkingCase& test_case) {
-    const auto model = build_named(test_case);
-    const auto ref = build_named(test_case);
-    std::ostringstream errors;
-    if (ov::pass::DisableFP16CompForRopeAngles().run_on_model(model)) {
-        errors << "the pass reports a change\n";
-    }
-    const auto nodes = nodes_of(model);
-    const auto ref_nodes = nodes_of(ref);
-    compare_baseline_marks(nodes, ref_nodes, errors);
-    size_t kept = 0;
-    for (const auto& [name, ref_node] : ref_nodes) {
-        const auto it = nodes.find(name);
-        if (it == nodes.end()) {
-            continue;
-        }
-        const auto& node = it->second;
-        if (node->get_type_info() != ref_node->get_type_info() ||
-            node->get_input_size() != ref_node->get_input_size()) {
-            errors << name << ": different node\n";
-            continue;
-        }
-        for (size_t i = 0; i < node->get_input_size(); ++i) {
-            const auto source = node->input_value(i), ref_source = ref_node->input_value(i);
-            if (source.get_node()->get_friendly_name() != ref_source.get_node()->get_friendly_name() ||
-                source.get_index() != ref_source.get_index()) {
-                errors << name << ": input " << i << " has another source\n";
-            }
-        }
-        for (size_t i = 0; i < node->get_output_size(); ++i) {
-            if (node->output(i).get_target_inputs().size() != ref_node->output(i).get_target_inputs().size()) {
-                errors << name << ": output " << i << " has other consumers\n";
-            }
-            if (node->get_output_element_type(i) != ref_node->get_output_element_type(i)) {
-                errors << name << ": output " << i << " has another type\n";
-            }
-        }
-        auto disabled = rope_disabled_conversions(node.get());
-        if (has_entry(disabled, ov::element::f32, ov::element::f16)) {
-            ++kept;
-            disabled[ov::element::f32].erase(ov::element::f16);
-            if (disabled[ov::element::f32].empty()) {
-                disabled.erase(ov::element::f32);
-            }
-        }
-        if (disabled != rope_disabled_conversions(ref_node.get())) {
-            errors << name << ": a conversion other than f32 -> f16 is disabled\n";
-        }
-    }
-    if (kept == 0) {
-        errors << "no node is kept in f32\n";
-    }
-    const auto message = errors.str();
-    return message.empty() ? testing::AssertionSuccess() : testing::AssertionFailure() << message;
-}
-
-// MarkSugraphsToKeepInMixedPrecision as ConvertPrecision runs it: on the model (its matcher passes go into the bodies
-// too), then, for each If/Loop/TensorIterator that ConvertPrecision does not skip, on each body, recursively
-void mark_as_convert_precision(const std::shared_ptr<ov::Model>& model) {
-    ov::pass::Manager manager;
-    manager.register_pass<ov::pass::MarkSugraphsToKeepInMixedPrecision>();
-    manager.run_passes(model);
-    for (const auto& node : model->get_ordered_ops()) {
-        const auto multi_subgraph = ov::as_type_ptr<ov::op::util::MultiSubGraphOp>(node);
-        // ConvertPrecision skips a node whose f32 -> f16 conversion is disabled, its bodies included
-        if (!multi_subgraph || ov::is_conversion_disabled(node, ov::element::f32, ov::element::f16)) {
-            continue;
-        }
-        for (size_t i = 0; i < multi_subgraph->get_internal_subgraphs_size(); ++i) {
-            mark_as_convert_precision(multi_subgraph->get_function(static_cast<int>(i)));
-        }
-    }
-}
-
-// After MarkSugraphsToKeepInMixedPrecision run as in ConvertPrecision, the model transformed by the transform has
-// the marks of the model without it
-testing::AssertionResult keeps_baseline_marks(const BaselineMarkingCase& test_case, const ModelTransform& transform) {
-    const auto model = build_named(test_case);
-    const auto ref = build_named(test_case);
-    transform(model);
-    mark_as_convert_precision(model);
-    mark_as_convert_precision(ref);
-    std::ostringstream errors;
-    compare_baseline_marks(nodes_of(model), nodes_of(ref), errors);
-    const auto message = errors.str();
-    return message.empty() ? testing::AssertionSuccess() : testing::AssertionFailure() << message;
-}
-
-void convert_to_f16(const std::shared_ptr<ov::Model>& model) {
-    ov::pass::Manager manager;
-    manager.register_pass<ov::pass::ConvertPrecision>(precisions_map{{ov::element::f32, ov::element::f16}},
-                                                      type_to_fuse_map{},
-                                                      true,    // keep_precision_sensitive_in_fp32
-                                                      false);  // convert_input_output_precision
-    manager.run_passes(model);
-}
-
-// After ConvertPrecision(f32 -> f16) with the precision sensitive nodes kept in f32, every node of the model
-// transformed by the transform has the type it has without it, except the nodes the transform keeps in f32, which are
-// f32. Sin and Cos are f32, and the rotation of q has the expected type.
-testing::AssertionResult keeps_baseline_types(const BaselineMarkingCase& test_case, const ModelTransform& transform) {
-    const auto model = build_named(test_case);
-    const auto ref = build_named(test_case);
-    transform(model);
-    std::set<std::string> kept;
-    for (const auto& [name, node] : nodes_of(model)) {
-        if (ov::is_conversion_disabled(node, ov::element::f32, ov::element::f16)) {
-            kept.insert(name);
-        }
-    }
-    // the names and output types before ConvertPrecision
-    std::map<std::string, std::vector<ov::element::Type>> original_types;
-    for (const auto& [name, node] : nodes_of(ref)) {
-        for (const auto& output : node->outputs()) {
-            original_types[name].push_back(output.get_element_type());
-        }
-    }
-    std::ostringstream errors;
-    for (const auto& [converted, label] :
-         {std::make_pair(ref, "without the transform"), std::make_pair(model, "with it")}) {
-        try {
-            convert_to_f16(converted);
-            converted->validate_nodes_and_infer_types();
-        } catch (const std::exception& e) {
-            return testing::AssertionFailure() << "ConvertPrecision or validation failed " << label << ": " << e.what();
-        }
-    }
-    const auto nodes = nodes_of(model);
-    const auto ref_nodes = nodes_of(ref);
-    size_t rotations = 0;
-    for (const auto& [name, types] : original_types) {
-        const auto it = nodes.find(name);
-        const auto ref_it = ref_nodes.find(name);
-        if ((it == nodes.end()) != (ref_it == ref_nodes.end())) {
-            errors << name << " is in one model only\n";
-            continue;
-        }
-        if (it == nodes.end()) {
-            continue;
-        }
-        const auto& node = it->second;
-        const auto& ref_node = ref_it->second;
-        for (size_t i = 0; i < node->get_output_size(); ++i) {
-            const auto type = node->get_output_element_type(i), ref_type = ref_node->get_output_element_type(i);
-            if (kept.count(name) && i < types.size() && types[i] == ov::element::f32) {
-                if (type != ov::element::f32) {
-                    errors << name << " is kept but " << type << "\n";
-                }
-            } else if (type != ref_type) {
-                errors << name << ": " << type << " instead of " << ref_type << "\n";
-            }
-        }
-        if (name.find("rope_sin") != std::string::npos || name.find("rope_cos") != std::string::npos) {
-            if (node->get_output_element_type(0) != ov::element::f32) {
-                errors << name << " is " << node->get_output_element_type(0) << "\n";
-            }
-        }
-        if (name.find("rope_rotation") != std::string::npos) {
-            ++rotations;
-            const auto type = ref_node->get_output_element_type(0);
-            if ((test_case.rotation == RotationType::F16 && type != ov::element::f16) ||
-                (test_case.rotation == RotationType::F32 && type != ov::element::f32)) {
-                errors << name << " (without the pass) is " << type << "\n";
-            }
-        }
-    }
-    if (test_case.rotation != RotationType::Unchanged && rotations == 0) {
-        errors << "no rotation\n";
-    }
-    const auto message = errors.str();
-    return message.empty() ? testing::AssertionSuccess() : testing::AssertionFailure() << message;
-}
-
-// Cos -> {rotation, 1 / Maximum(1 - cos, eps)}
-std::shared_ptr<ov::Model> make_sensitive_consumer_model() {
-    return make_rotation_model(AngleForm::MatMulTranspose, true);
-}
-
-// In a Loop body, integer positions -> angles -> Sin S, Cos; S -> {Add(S, Range(0, stop, 1)), q * S}
-std::shared_ptr<ov::Model> make_sin_with_range_consumer_model() {
+// Integer positions -> angles -> Sin S, Cos; S -> {Add(S, Range(0, stop, 1)), q * S}. The Add is read by a Gather
+// (converted by ConvertPrecision), so that no Convert is inserted in front of a Result.
+std::shared_ptr<ov::Model> make_sin_with_range_consumer_model(bool kept) {
     auto position_ids = std::make_shared<v0::Parameter>(ov::element::i64, ov::PartialShape{1, -1});
     auto stop = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{});
     auto q = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{1, -1, half_dim});
@@ -1950,22 +1987,73 @@ std::shared_ptr<ov::Model> make_sin_with_range_consumer_model() {
                                        v0::Constant::create(ov::element::f32, ov::Shape{1, 1, half_dim}, inv_freq()));
     auto sin = std::make_shared<v0::Sin>(angles);
     auto cos = std::make_shared<v0::Cos>(angles);
+    if (kept) {
+        keep_all({convert, angles, sin, cos});
+    }
     auto with_range = std::make_shared<v1::Add>(sin, make_float_range(stop));
     auto rotated =
         std::make_shared<v1::Add>(std::make_shared<v1::Multiply>(q, cos), std::make_shared<v1::Multiply>(q, sin));
-    return std::make_shared<ov::Model>(ov::OutputVector{rotated, with_range},
+    return std::make_shared<ov::Model>(ov::OutputVector{rotated, make_first(with_range)},
                                        ov::ParameterVector{position_ids, stop, q});
 }
 
-// float positions -> * inv_freq -> Sin, Cos -> q * cos + q * sin -> MatMul
+// make_sin_with_range_consumer_model after ConvertPrecision: MarkFloatingPointRange keeps the Range in f32, and the
+// upward propagation of its marks the Add, Sin, the angles and the frequencies; without the pass, the angles read the
+// f16 positions through an f16 -> f32 Convert, and Cos (not marked) is in f16 at top level. In a body (ConvertPrecision
+// marks it twice) the downward propagation keeps Cos and the rotation of q in f32 too; at top level the rotation of q
+// is in f16.
+std::shared_ptr<ov::Model> make_converted_sin_with_range_consumer(bool in_body, bool with_pass) {
+    auto position_ids = std::make_shared<v0::Parameter>(ov::element::i64, ov::PartialShape{1, -1});
+    // ConvertPrecision converts the body Parameters, MarkFloatingPointRange keeps the top-level one in f32
+    auto stop = std::make_shared<v0::Parameter>(in_body ? ov::element::f16 : ov::element::f32, ov::PartialShape{});
+    auto q = std::make_shared<v0::Parameter>(ov::element::f16, ov::PartialShape{1, -1, half_dim});
+    auto convert = std::make_shared<v0::Convert>(std::make_shared<v0::Unsqueeze>(position_ids, i64_constant({-1})),
+                                                 with_pass ? ov::element::f32 : ov::element::f16);
+    auto frequencies = v0::Constant::create(ov::element::f32, ov::Shape{1, 1, half_dim}, inv_freq());
+    auto angles =
+        std::make_shared<v1::Multiply>(with_pass ? convert->output(0) : converted_to_f32(convert, true)->output(0),
+                                       frequencies);
+    auto sin = std::make_shared<v0::Sin>(angles);
+    auto range = make_float_range(stop);
+    mark_float_range(range);
+    auto with_range = std::make_shared<v1::Add>(sin, range);
+    keep_sensitive({frequencies, angles, sin, with_range});
+    auto cos =
+        std::make_shared<v0::Cos>(with_pass || in_body ? angles->output(0) : converted_to_f16(angles)->output(0));
+    if (with_pass) {
+        keep_all({convert, angles, sin, cos});
+    }
+    ov::Output<ov::Node> rotated;
+    if (in_body) {
+        keep_sensitive({cos});
+        rotated = converted_to_f16(make_rotation_kept_in_f32(q, cos, sin));
+    } else {
+        rotated = std::make_shared<v1::Add>(
+            std::make_shared<v1::Multiply>(q, with_pass ? converted_to_f16(cos)->output(0) : cos->output(0)),
+            std::make_shared<v1::Multiply>(q, converted_to_f16(sin)));
+    }
+    return std::make_shared<ov::Model>(ov::OutputVector{rotated, make_first(converted_to_f16(with_range))},
+                                       ov::ParameterVector{position_ids, stop, q});
+}
+
+// float positions -> * inv_freq -> Sin, Cos -> q * cos + q * sin -> MatMul; kept: with the marks of the pass on the
+// angles, Sin/Cos and the given producers of the positions
 std::shared_ptr<ov::Model> make_rotation_of_positions(const ov::Output<ov::Node>& positions,
-                                                      const ov::ParameterVector& parameters) {
+                                                      const ov::ParameterVector& parameters,
+                                                      bool kept,
+                                                      const ov::NodeVector& kept_producers = {}) {
     auto q = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{1, -1, half_dim});
     auto angles =
         std::make_shared<v1::Multiply>(positions,
                                        v0::Constant::create(ov::element::f32, ov::Shape{1, 1, half_dim}, inv_freq()));
-    auto rotated = std::make_shared<v1::Add>(std::make_shared<v1::Multiply>(q, std::make_shared<v0::Cos>(angles)),
-                                             std::make_shared<v1::Multiply>(q, std::make_shared<v0::Sin>(angles)));
+    auto cos = std::make_shared<v0::Cos>(angles);
+    auto sin = std::make_shared<v0::Sin>(angles);
+    if (kept) {
+        keep_all(kept_producers);
+        keep_all({angles, cos, sin});
+    }
+    auto rotated =
+        std::make_shared<v1::Add>(std::make_shared<v1::Multiply>(q, cos), std::make_shared<v1::Multiply>(q, sin));
     auto projected =
         std::make_shared<v0::MatMul>(rotated, filled_constant(ov::element::f32, {half_dim, half_dim}, 0.5f));
     auto all_parameters = parameters;
@@ -1973,35 +2061,79 @@ std::shared_ptr<ov::Model> make_rotation_of_positions(const ov::Output<ov::Node>
     return std::make_shared<ov::Model>(ov::OutputVector{projected}, all_parameters);
 }
 
-// Downward propagation from MarkDivWithEps: positions p / (s + 1e-9)
-std::shared_ptr<ov::Model> make_div_with_eps_positions_model() {
-    auto p = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{1, -1, 1});
-    auto s = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{1, -1, 1});
-    auto positions =
-        std::make_shared<v1::Divide>(p,
-                                     std::make_shared<v1::Add>(s, v0::Constant::create(ov::element::f32, {}, {1e-9f})));
-    return make_rotation_of_positions(positions, {p, s});
+// make_rotation_of_positions after ConvertPrecision, for positions kept in f32 by MarkSugraphsToKeepInMixedPrecision:
+// the downward propagation of the marks keeps the angles, Sin/Cos and the rotation of q in f32 (and the upward one the
+// frequencies); q and the MatMul are converted to f16. The pass adds its marks to the angles, Sin/Cos and the given
+// producers of the positions.
+std::shared_ptr<ov::Model> make_converted_rotation_of_positions(const ov::Output<ov::Node>& positions,
+                                                                const ov::ParameterVector& parameters,
+                                                                bool with_pass,
+                                                                const ov::NodeVector& kept_producers = {}) {
+    auto q = std::make_shared<v0::Parameter>(ov::element::f16, ov::PartialShape{1, -1, half_dim});
+    auto frequencies = v0::Constant::create(ov::element::f32, ov::Shape{1, 1, half_dim}, inv_freq());
+    auto angles = std::make_shared<v1::Multiply>(positions, frequencies);
+    auto cos = std::make_shared<v0::Cos>(angles);
+    auto sin = std::make_shared<v0::Sin>(angles);
+    keep_sensitive({frequencies, angles, cos, sin});
+    if (with_pass) {
+        keep_all(kept_producers);
+        keep_all({angles, cos, sin});
+    }
+    auto projected = std::make_shared<v0::MatMul>(converted_to_f16(make_rotation_kept_in_f32(q, cos, sin)),
+                                                  filled_constant(ov::element::f16, {half_dim, half_dim}, 0.5f));
+    auto all_parameters = parameters;
+    all_parameters.push_back(q);
+    return std::make_shared<ov::Model>(ov::OutputVector{projected}, all_parameters);
 }
 
-// Downward propagation from MarkExpInReduceOpPath: positions ReduceSum(Exp(x))
-std::shared_ptr<ov::Model> make_exp_in_reduce_positions_model() {
-    auto x = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{1, -1, 4});
-    auto positions = std::make_shared<v1::ReduceSum>(std::make_shared<v0::Exp>(x), i64_constant({-1}), true);
-    return make_rotation_of_positions(positions, {x});
+// Downward propagation from MarkDivWithEps: positions p / (s + 1e-9). With converted, after ConvertPrecision.
+std::shared_ptr<ov::Model> make_div_with_eps_positions_model(bool with_pass, bool converted = false) {
+    const auto input_type = converted ? ov::element::f16 : ov::element::f32;
+    auto p = std::make_shared<v0::Parameter>(input_type, ov::PartialShape{1, -1, 1});
+    auto s = std::make_shared<v0::Parameter>(input_type, ov::PartialShape{1, -1, 1});
+    const auto in_f32 = [converted](const std::shared_ptr<ov::Node>& node) {
+        return converted ? converted_to_f32(node, true)->output(0) : node->output(0);
+    };
+    auto eps = v0::Constant::create(ov::element::f32, {}, {1e-9f});
+    auto shifted = std::make_shared<v1::Add>(in_f32(s), eps);
+    auto positions = std::make_shared<v1::Divide>(in_f32(p), shifted);
+    if (!converted) {
+        return make_rotation_of_positions(positions, {p, s}, with_pass, {shifted, positions});
+    }
+    keep_sensitive({eps, shifted, positions});
+    return make_converted_rotation_of_positions(positions, {p, s}, with_pass, {shifted, positions});
 }
 
-// Downward propagation from the RandomUniform marking: random positions
-std::shared_ptr<ov::Model> make_random_uniform_positions_model() {
-    auto positions = std::make_shared<ov::op::v8::RandomUniform>(i64_constant({1, 16, 1}),
-                                                                 v0::Constant::create(ov::element::f32, {}, {0.0f}),
-                                                                 v0::Constant::create(ov::element::f32, {}, {1.0f}),
-                                                                 ov::element::f32);
-    return make_rotation_of_positions(positions, {});
+// Downward propagation from MarkExpInReduceOpPath: positions ReduceSum(Exp(x)). With converted, after
+// ConvertPrecision.
+std::shared_ptr<ov::Model> make_exp_in_reduce_positions_model(bool with_pass, bool converted = false) {
+    auto x =
+        std::make_shared<v0::Parameter>(converted ? ov::element::f16 : ov::element::f32, ov::PartialShape{1, -1, 4});
+    auto exp = std::make_shared<v0::Exp>(converted ? converted_to_f32(x, true)->output(0) : x->output(0));
+    auto positions = std::make_shared<v1::ReduceSum>(exp, i64_constant({-1}), true);
+    if (!converted) {
+        return make_rotation_of_positions(positions, {x}, with_pass);
+    }
+    keep_sensitive({exp, positions});
+    return make_converted_rotation_of_positions(positions, {x}, with_pass);
+}
+
+// Downward propagation from the RandomUniform marking: random positions. With converted, after ConvertPrecision.
+std::shared_ptr<ov::Model> make_random_uniform_positions_model(bool with_pass, bool converted = false) {
+    auto shape = i64_constant({1, 16, 1});
+    auto min = v0::Constant::create(ov::element::f32, {}, {0.0f});
+    auto max = v0::Constant::create(ov::element::f32, {}, {1.0f});
+    auto positions = std::make_shared<ov::op::v8::RandomUniform>(shape, min, max, ov::element::f32);
+    if (!converted) {
+        return make_rotation_of_positions(positions, {}, with_pass);
+    }
+    keep_sensitive({shape, min, max, positions});
+    return make_converted_rotation_of_positions(positions, {}, with_pass);
 }
 
 // Downward propagation from marks set before ConvertPrecision (the dequantization of compressed frequencies marked as
 // by KeepDequantizationPrecision): integer positions * ((Convert(u8) - zero point) * scale)
-std::shared_ptr<ov::Model> make_premarked_dequantization_model() {
+std::shared_ptr<ov::Model> make_premarked_dequantization_model(bool kept) {
     auto position_ids = std::make_shared<v0::Parameter>(ov::element::i64, ov::PartialShape{1, -1});
     auto q = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{1, -1, half_dim});
     auto weights = std::make_shared<v0::Convert>(
@@ -2011,21 +2143,52 @@ std::shared_ptr<ov::Model> make_premarked_dequantization_model() {
         std::make_shared<v0::Convert>(v0::Constant::create(ov::element::u8, ov::Shape{}, {1}), ov::element::f32);
     auto shifted = std::make_shared<v1::Subtract>(weights, zero_point);
     auto frequencies = std::make_shared<v1::Multiply>(shifted, v0::Constant::create(ov::element::f32, {}, {0.01f}));
-    for (const auto& node : ov::NodeVector{weights, zero_point, shifted, frequencies}) {
-        ov::disable_conversion(node, ov::element::f16);
-    }
+    keep_sensitive({weights, zero_point, shifted, frequencies});
     auto convert = std::make_shared<v0::Convert>(std::make_shared<v0::Unsqueeze>(position_ids, i64_constant({-1})),
                                                  ov::element::f32);
     auto angles = std::make_shared<v1::Multiply>(convert, frequencies);
-    auto rotated = std::make_shared<v1::Add>(std::make_shared<v1::Multiply>(q, std::make_shared<v0::Cos>(angles)),
-                                             std::make_shared<v1::Multiply>(q, std::make_shared<v0::Sin>(angles)));
+    auto cos = std::make_shared<v0::Cos>(angles);
+    auto sin = std::make_shared<v0::Sin>(angles);
+    if (kept) {
+        // the u8 weights are not floating-point Constants
+        keep_all({weights, zero_point, shifted, frequencies, convert, angles, cos, sin});
+    }
+    auto rotated =
+        std::make_shared<v1::Add>(std::make_shared<v1::Multiply>(q, cos), std::make_shared<v1::Multiply>(q, sin));
     auto projected =
         std::make_shared<v0::MatMul>(rotated, filled_constant(ov::element::f32, {half_dim, half_dim}, 0.5f));
     return std::make_shared<ov::Model>(ov::OutputVector{projected}, ov::ParameterVector{position_ids, q});
 }
 
+// make_premarked_dequantization_model after ConvertPrecision: the dequantization is folded into an f32 Constant
+// (without marks), the downward propagation of its marks keeps the angles, Sin/Cos and the rotation of q in f32;
+// without the pass, the angles read the f16 positions through an f16 -> f32 Convert
+std::shared_ptr<ov::Model> make_converted_premarked_dequantization(bool with_pass) {
+    auto position_ids = std::make_shared<v0::Parameter>(ov::element::i64, ov::PartialShape{1, -1});
+    auto q = std::make_shared<v0::Parameter>(ov::element::f16, ov::PartialShape{1, -1, half_dim});
+    auto convert = std::make_shared<v0::Convert>(std::make_shared<v0::Unsqueeze>(position_ids, i64_constant({-1})),
+                                                 with_pass ? ov::element::f32 : ov::element::f16);
+    auto frequencies = v0::Constant::create(ov::element::f32,
+                                            ov::Shape{1, 1, half_dim},
+                                            std::vector<float>{0.0f, 0.01f, 0.02f, 0.03f});
+    auto angles =
+        std::make_shared<v1::Multiply>(with_pass ? convert->output(0) : converted_to_f32(convert, true)->output(0),
+                                       frequencies);
+    auto cos = std::make_shared<v0::Cos>(angles);
+    auto sin = std::make_shared<v0::Sin>(angles);
+    keep_sensitive({angles, cos, sin});
+    if (with_pass) {
+        keep_all({convert, cos, sin});
+        // not keep(): the folded Constant has no mark
+        ov::disable_conversion(angles, ov::element::f32, ov::element::f16);
+    }
+    auto projected = std::make_shared<v0::MatMul>(converted_to_f16(make_rotation_kept_in_f32(q, cos, sin)),
+                                                  filled_constant(ov::element::f16, {half_dim, half_dim}, 0.5f));
+    return std::make_shared<ov::Model>(ov::OutputVector{projected}, ov::ParameterVector{position_ids, q});
+}
+
 // A FakeQuantize on float Range positions: FakeQuantize(Unsqueeze(Range(0, stop, 1))) * inv_freq -> Sin, Cos
-std::shared_ptr<ov::Model> make_fake_quantized_range_positions_model() {
+std::shared_ptr<ov::Model> make_fake_quantized_range_positions_model(bool kept) {
     auto stop = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{});
     auto range =
         std::make_shared<v0::Unsqueeze>(std::make_shared<v0::Unsqueeze>(make_float_range(stop), i64_constant({0})),
@@ -2036,11 +2199,58 @@ std::shared_ptr<ov::Model> make_fake_quantized_range_positions_model() {
                                                         v0::Constant::create(ov::element::f32, {}, {0.0f}),
                                                         v0::Constant::create(ov::element::f32, {}, {255.0f}),
                                                         256);
-    return make_rotation_of_positions(positions, {stop});
+    return make_rotation_of_positions(positions, {stop}, kept);
 }
 
-std::vector<BaselineMarkingCase> baseline_marking_cases() {
-    std::vector<BaselineMarkingCase> cases;
+// make_fake_quantized_range_positions_model after ConvertPrecision: MarkFloatingPointRange keeps the Range and the
+// Unsqueezes in f32, the FakeQuantize (where the propagation stops) and the rotation of q are in f16; the angles and
+// Sin/Cos are in f32 with the pass (reading the FakeQuantize through an f16 -> f32 Convert), in f16 without it.
+std::shared_ptr<ov::Model> make_converted_fake_quantized_range_positions(bool with_pass) {
+    const auto angle_type = with_pass ? ov::element::f32 : ov::element::f16;
+    auto stop = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{});
+    auto q = std::make_shared<v0::Parameter>(ov::element::f16, ov::PartialShape{1, -1, half_dim});
+    auto range = make_float_range(stop);
+    auto first_unsqueeze = std::make_shared<v0::Unsqueeze>(range, i64_constant({0}));
+    auto second_unsqueeze = std::make_shared<v0::Unsqueeze>(first_unsqueeze, i64_constant({-1}));
+    mark_float_range(range);
+    keep_sensitive({first_unsqueeze, second_unsqueeze});
+    auto positions = std::make_shared<v0::FakeQuantize>(converted_to_f16(second_unsqueeze),
+                                                        v0::Constant::create(ov::element::f16, {}, {0.0f}),
+                                                        v0::Constant::create(ov::element::f16, {}, {255.0f}),
+                                                        v0::Constant::create(ov::element::f16, {}, {0.0f}),
+                                                        v0::Constant::create(ov::element::f16, {}, {255.0f}),
+                                                        256);
+    auto angles =
+        std::make_shared<v1::Multiply>(with_pass ? converted_to_f32(positions, false)->output(0) : positions->output(0),
+                                       v0::Constant::create(angle_type, ov::Shape{1, 1, half_dim}, inv_freq()));
+    auto cos = std::make_shared<v0::Cos>(angles);
+    auto sin = std::make_shared<v0::Sin>(angles);
+    const auto in_f16 = [with_pass](const std::shared_ptr<ov::Node>& node) {
+        return with_pass ? converted_to_f16(node)->output(0) : node->output(0);
+    };
+    if (with_pass) {
+        keep_all({angles, cos, sin});
+    }
+    auto rotated = std::make_shared<v1::Add>(std::make_shared<v1::Multiply>(q, in_f16(cos)),
+                                             std::make_shared<v1::Multiply>(q, in_f16(sin)));
+    auto projected =
+        std::make_shared<v0::MatMul>(rotated, filled_constant(ov::element::f16, {half_dim, half_dim}, 0.5f));
+    return std::make_shared<ov::Model>(ov::OutputVector{projected}, ov::ParameterVector{stop, q});
+}
+
+// A case whose model and model after ConvertPrecision come from one builder(with_pass, converted)
+BaselineCase make_case(const std::string& name, std::shared_ptr<ov::Model> (*builder)(bool, bool)) {
+    return {name,
+            [builder](bool kept) {
+                return builder(kept, false);
+            },
+            [builder](bool with_pass) {
+                return builder(with_pass, true);
+            }};
+}
+
+std::vector<BaselineCase> baseline_cases() {
+    std::vector<BaselineCase> cases;
     for (const auto form : {AngleForm::MatMulTranspose,
                             AngleForm::MatMulPositionsFirst,
                             AngleForm::Multiply,
@@ -2050,118 +2260,100 @@ std::vector<BaselineMarkingCase> baseline_marking_cases() {
                             AngleForm::FloatPositions,
                             AngleForm::LtxVideo}) {
         const std::string form_name = angle_form_names[static_cast<int>(form)];
-        const auto build = [form] {
-            return make_rotation_model(form, false);
+        const ModelBuilder build = [form](bool kept) {
+            return make_rotation_model(form, false, kept);
         };
-        cases.push_back({form_name + "_TopLevel", build, RotationType::F16});
-        cases.push_back({form_name + "_Loop",
-                         [build] {
-                             return wrap_in_loop(build());
-                         },
-                         RotationType::F16});
-        cases.push_back({form_name + "_If",
-                         [build] {
-                             return wrap_in_if(build(), build());
-                         },
-                         RotationType::F16});
-        cases.push_back({form_name + "_NestedLoop",
-                         [build] {
-                             return wrap_in_loop(wrap_in_loop(build()));
-                         },
-                         RotationType::F16});
+        const ModelBuilder converted = [form](bool with_pass) {
+            return make_converted_rotation(form, false, with_pass);
+        };
+        cases.push_back({form_name + "_TopLevel", build, converted});
+        cases.push_back({form_name + "_Loop", in_loop(build), in_loop(converted)});
+        cases.push_back({form_name + "_If", in_if(build), in_if(converted)});
+        cases.push_back({form_name + "_NestedLoop", in_loop(in_loop(build)), in_loop(in_loop(converted))});
     }
-    cases.push_back({"SensitiveConsumer", make_sensitive_consumer_model, RotationType::F16});
-    cases.push_back({"SensitiveConsumerInLoop",
-                     [] {
-                         return wrap_in_loop(make_sensitive_consumer_model());
-                     },
-                     RotationType::F32});
+    const ModelBuilder sensitive_consumer = [](bool kept) {
+        return make_rotation_model(AngleForm::MatMulTranspose, true, kept);
+    };
+    cases.push_back({"SensitiveConsumer", sensitive_consumer, [](bool with_pass) {
+                         return make_converted_sensitive_consumer(false, with_pass);
+                     }});
+    cases.push_back({"SensitiveConsumerInLoop", in_loop(sensitive_consumer), in_loop([](bool with_pass) {
+                         return make_converted_sensitive_consumer(true, with_pass);
+                     })});
     // SharedRangeInput is not wrapped in a Loop: there, ConvertPrecision fails with or without the pass (the body
     // Parameter kept in f32 by MarkFloatingPointRange gets the f16 type of the Loop input on revalidation, and its
     // f32 consumer throws). See https://github.com/openvinotoolkit/openvino/issues/40593
-    cases.push_back({"SharedRangeInput", getSharedRangeInputModel, RotationType::F32});
-    cases.push_back({"ChainedRanges", getChainedRangesModel, RotationType::F32});
-    cases.push_back({"RangeFrequencies", getRangeFrequenciesModel, RotationType::F32});
-    cases.push_back({"SinWithRangeConsumer", make_sin_with_range_consumer_model, RotationType::Unchanged});
-    cases.push_back({"SinWithRangeConsumerInLoop",
-                     [] {
-                         return wrap_in_loop(make_sin_with_range_consumer_model());
-                     },
-                     RotationType::F32});
-    cases.push_back({"DivWithEpsPositions", make_div_with_eps_positions_model, RotationType::Unchanged});
-    cases.push_back({"ExpInReducePositions", make_exp_in_reduce_positions_model, RotationType::Unchanged});
-    cases.push_back({"RandomUniformPositions", make_random_uniform_positions_model, RotationType::Unchanged});
-    cases.push_back({"PremarkedDequantization", make_premarked_dequantization_model, RotationType::Unchanged});
+    cases.push_back({"SharedRangeInput", getSharedRangeInputModel, getSharedRangeInputModelRef});
+    cases.push_back({"ChainedRanges", getChainedRangesModel, getChainedRangesModelRef});
+    cases.push_back({"RangeFrequencies", getRangeFrequenciesModel, getRangeFrequenciesModelRef});
+    cases.push_back({"SinWithRangeConsumer", make_sin_with_range_consumer_model, [](bool with_pass) {
+                         return make_converted_sin_with_range_consumer(false, with_pass);
+                     }});
     cases.push_back(
-        {"FakeQuantizedRangePositions", make_fake_quantized_range_positions_model, RotationType::Unchanged});
-    cases.push_back({"FourierHead", getFourierHeadModel, RotationType::Unchanged});
+        {"SinWithRangeConsumerInLoop", in_loop(make_sin_with_range_consumer_model), in_loop([](bool with_pass) {
+             return make_converted_sin_with_range_consumer(true, with_pass);
+         })});
+    cases.push_back(make_case("DivWithEpsPositions", make_div_with_eps_positions_model));
+    cases.push_back(make_case("ExpInReducePositions", make_exp_in_reduce_positions_model));
+    cases.push_back(make_case("RandomUniformPositions", make_random_uniform_positions_model));
+    cases.push_back(
+        {"PremarkedDequantization", make_premarked_dequantization_model, make_converted_premarked_dequantization});
+    cases.push_back({"FakeQuantizedRangePositions",
+                     make_fake_quantized_range_positions_model,
+                     make_converted_fake_quantized_range_positions});
+    cases.push_back({"FourierHead", getFourierHeadModel, getFourierHeadModelRef});
     return cases;
 }
 
-class DisableFP16CompForRopeAnglesBaselineTest : public testing::TestWithParam<BaselineMarkingCase> {
+class DisableFP16CompForRopeAnglesBaselineTest : public RopeAnglesMarksTest,
+                                                 public testing::WithParamInterface<BaselineCase> {
 public:
-    static std::string getTestCaseName(const testing::TestParamInfo<BaselineMarkingCase>& info) {
+    static std::string getTestCaseName(const testing::TestParamInfo<BaselineCase>& info) {
         return info.param.name;
     }
 };
 
-// The negative control of the invariant: the pass with its marks turned into the disable_conversion(node, f16) form,
-// which MarkSugraphsToKeepInMixedPrecision propagates
-void run_pass_with_propagated_marks(const std::shared_ptr<ov::Model>& model) {
-    run_pass(model);
-    for (const auto& [name, node] : nodes_of(model)) {
-        if (has_kept_mark(node.get())) {
-            ov::enable_conversion(node, ov::element::f32, ov::element::f16);
-            ov::disable_conversion(node, ov::element::f16);
-        }
+using BaselineConversionParams = std::tuple<BaselineCase, bool>;
+
+class DisableFP16CompForRopeAnglesBaselineConversionTest
+    : public RopeAnglesMarksTest,
+      public testing::WithParamInterface<BaselineConversionParams> {
+public:
+    static std::string getTestCaseName(const testing::TestParamInfo<BaselineConversionParams>& info) {
+        const auto& [test_case, with_pass] = info.param;
+        return test_case.name + (with_pass ? "_WithPass" : "_WithoutPass");
     }
-}
+
+    void SetUp() override {
+        RopeAnglesMarksTest::SetUp();
+        register_conversion(manager, std::get<1>(GetParam()));
+    }
+};
 
 }  // namespace
 
-// The pass alone adds no node and no edge, changes no type, and adds only the (f32, f16) mark.
+// The pass alone reports no change, adds no node, and adds only its (f32, f16) marks.
 TEST_P(DisableFP16CompForRopeAnglesBaselineTest, AddsOnlyKeptMarks) {
-    EXPECT_TRUE(adds_only_kept_marks(GetParam()));
-}
-
-// MarkSugraphsToKeepInMixedPrecision, run as ConvertPrecision runs it (on the model, then on each body), sets the
-// same marks with and without the pass.
-TEST_P(DisableFP16CompForRopeAnglesBaselineTest, KeepsBaselineMarks) {
-    EXPECT_TRUE(keeps_baseline_marks(GetParam(), run_pass));
-}
-
-// After ConvertPrecision, every node has the type it has without the pass, except the nodes the pass keeps in
-// f32.
-TEST_P(DisableFP16CompForRopeAnglesBaselineTest, KeepsBaselineTypes) {
-    EXPECT_TRUE(keeps_baseline_types(GetParam(), run_pass));
+    comparator.enable(FunctionsComparator::CONSUMERS_COUNT);
+    manager.register_pass<ExpectNoChange<ov::pass::DisableFP16CompForRopeAngles>>();
+    model = GetParam().build(false);
+    model_ref = GetParam().build(true);
 }
 
 INSTANTIATE_TEST_SUITE_P(TransformationTests,
                          DisableFP16CompForRopeAnglesBaselineTest,
-                         testing::ValuesIn(baseline_marking_cases()),
+                         testing::ValuesIn(baseline_cases()),
                          DisableFP16CompForRopeAnglesBaselineTest::getTestCaseName);
 
-// The invariant detects seeding: with the marks of the pass in the disable_conversion(node, f16) form, which
-// MarkSugraphsToKeepInMixedPrecision propagates, the checks fail (the rotation of q, or the producers of float
-// positions, end up in f32, or more nodes are marked). Except where every node the pass marks is already marked
-// without the pass with that form (a float Range, MarkDivWithEps, MarkExpInReduceOpPath or RandomUniform seed reaching
-// the whole angle chain): seeding it again changes nothing there.
-TEST(TransformationTests, DisableFP16CompForRopeAnglesBaselineTestDetectsPropagatedMarks) {
-    const std::set<std::string> already_marked_without_pass{"SharedRangeInput",
-                                                            "ChainedRanges",
-                                                            "RangeFrequencies",
-                                                            "DivWithEpsPositions",
-                                                            "ExpInReducePositions",
-                                                            "RandomUniformPositions"};
-    size_t checked = 0;
-    for (const auto& test_case : baseline_marking_cases()) {
-        if (already_marked_without_pass.count(test_case.name)) {
-            continue;
-        }
-        ++checked;
-        const bool marks = keeps_baseline_marks(test_case, run_pass_with_propagated_marks);
-        const bool types = keeps_baseline_types(test_case, run_pass_with_propagated_marks);
-        EXPECT_FALSE(marks && types) << test_case.name;
-    }
-    EXPECT_EQ(checked, baseline_marking_cases().size() - already_marked_without_pass.size());
+// ConvertPrecision gives the same marks and types with and without the pass, except on the nodes the pass keeps in
+// f32 and the Converts at their border.
+TEST_P(DisableFP16CompForRopeAnglesBaselineConversionTest, KeepsBaselineMarksAndTypes) {
+    const auto& [test_case, with_pass] = GetParam();
+    model = test_case.build(false);
+    model_ref = test_case.converted(with_pass);
 }
+
+INSTANTIATE_TEST_SUITE_P(TransformationTests,
+                         DisableFP16CompForRopeAnglesBaselineConversionTest,
+                         testing::Combine(testing::ValuesIn(baseline_cases()), testing::Bool()),
+                         DisableFP16CompForRopeAnglesBaselineConversionTest::getTestCaseName);
