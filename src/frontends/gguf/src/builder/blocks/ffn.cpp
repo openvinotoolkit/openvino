@@ -11,10 +11,14 @@
 
 #include "builder/blocks/common.hpp"
 #include "helper_ops/gguf_constant.hpp"
+#include "openvino/op/abs.hpp"
+#include "openvino/op/clamp.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
+#include "openvino/op/divide.hpp"
 #include "openvino/op/gelu.hpp"
 #include "openvino/op/multiply.hpp"
+#include "openvino/op/reduce_max.hpp"
 #include "openvino/op/reduce_sum.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/swish.hpp"
@@ -78,8 +82,8 @@ std::optional<std::string> optimum_routed_experts(GraphEmitter& e,
                                                   const std::string& ffn_norm,
                                                   const std::string& selected,
                                                   const std::string& weights) {
-    if (cfg.has_moe_expert_bias || cfg.moe_swiglu_oai || cfg.moe_rescale_down_input ||
-        !e.has_weight(p + "ffn_gate_exps.weight") || !e.has_weight(p + "ffn_up_exps.weight"))
+    if (cfg.has_moe_expert_bias || cfg.moe_swiglu_oai || !e.has_weight(p + "ffn_gate_exps.weight") ||
+        !e.has_weight(p + "ffn_up_exps.weight"))
         return std::nullopt;
     using namespace ov::op;
     const auto ints = [](std::vector<int64_t> values) {
@@ -117,18 +121,32 @@ std::optional<std::string> optimum_routed_experts(GraphEmitter& e,
     const auto tokens = std::make_shared<v0::Unsqueeze>(x, ints({0}));
     const auto gate = std::make_shared<ov::op::internal::GatherMatmul>(tokens, experts[0], ids);
     const auto up = std::make_shared<ov::op::internal::GatherMatmul>(tokens, experts[1], ids);
+    ov::Output<ov::Node> up_out = up;
+    ov::Output<ov::Node> slot_weights = std::make_shared<v0::Unsqueeze>(
+        std::make_shared<v1::Transpose>(std::make_shared<v1::Reshape>(e.value(weights), ints({-1, used}), false),
+                                        ints({1, 0})),
+        ints({-1}));  // [K, T, 1]
+    if (cfg.moe_rescale_down_input) {
+        // Same F16 bound as the MUL_MAT_ID form below. The extra ops keep the GPU MoE fusion away, since the fused
+        // kernel stores the gate * up product in F16 without this rescale.
+        const auto amax = [&](const ov::Output<ov::Node>& value) {
+            const auto reduced = std::make_shared<v1::ReduceMax>(std::make_shared<v0::Abs>(value), ints({-1}), true);
+            return std::make_shared<v1::Multiply>(reduced, v0::Constant::create(ov::element::f32, {}, {1.0f / 32.0f}));
+        };
+        const auto factor =
+            std::make_shared<v0::Clamp>(std::make_shared<v1::Multiply>(amax(gate), amax(up)), 1.0, 65504.0);
+        up_out = std::make_shared<v1::Divide>(up, factor);
+        slot_weights = std::make_shared<v1::Multiply>(slot_weights, factor);
+    }
     std::shared_ptr<ov::Node> activation;
     if (cfg.is_geglu)
         activation = std::make_shared<v7::Gelu>(gate, ov::op::GeluApproximationMode::TANH);
     else
         activation = std::make_shared<v4::Swish>(gate);
-    const auto down = std::make_shared<ov::op::internal::GatherMatmul>(std::make_shared<v1::Multiply>(activation, up),
-                                                                       experts[2],
-                                                                       ids);  // [K, T, n_embd]
-    const auto slot_weights = std::make_shared<v0::Unsqueeze>(
-        std::make_shared<v1::Transpose>(std::make_shared<v1::Reshape>(e.value(weights), ints({-1, used}), false),
-                                        ints({1, 0})),
-        ints({-1}));  // [K, T, 1]
+    const auto down =
+        std::make_shared<ov::op::internal::GatherMatmul>(std::make_shared<v1::Multiply>(activation, up_out),
+                                                         experts[2],
+                                                         ids);  // [K, T, n_embd]
     const auto combined =
         std::make_shared<v1::ReduceSum>(std::make_shared<v1::Multiply>(down, slot_weights), ints({0}), false);
     const auto name = p + "moe_out";
