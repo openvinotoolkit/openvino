@@ -4,9 +4,11 @@
 
 #include "moe_lookahead_registry.hpp"
 
+#include <cstdlib>
 #include <iostream>
 #include <limits>
 #include <sstream>
+#include <string_view>
 
 #include "../moe_otd_runtime.hpp"
 #include "impls/ocl_v2/primitive_ocl_base.hpp"
@@ -18,6 +20,11 @@ namespace ov::intel_gpu::ocl::moe {
 namespace {
 std::mutex otd_weight_buffer_mutex;
 std::unordered_map<const void*, const LookaheadContext*> otd_weight_buffer_owners;
+
+bool log_les_stats() {
+    const auto* value = std::getenv("OV_GPU_LES_LOG_STATS");
+    return value != nullptr && std::string_view(value) == "1";
+}
 }  // namespace
 
 LookaheadContext::LookaheadContext(cldnn::network& network) : m_network(network), m_compute_stream(network.get_stream_ptr()) {
@@ -26,10 +33,12 @@ LookaheadContext::LookaheadContext(cldnn::network& network) : m_network(network)
 }
 
 LookaheadContext::~LookaheadContext() {
-    for (const auto& [layer, recall] : m_recall) {
-        std::ostringstream message;
-        message << "LES_PREDICTOR_RECALL layer=" << layer << " matched=" << recall.matched << " selections=" << recall.selections << '\n';
-        std::cerr << message.str();
+    if (log_les_stats()) {
+        for (const auto& [layer, recall] : m_recall) {
+            std::ostringstream message;
+            message << "LES_PREDICTOR_RECALL layer=" << layer << " matched=" << recall.matched << " selections=" << recall.selections << '\n';
+            std::cerr << message.str();
+        }
     }
     shutdown();
     std::lock_guard<std::mutex> lock(otd_weight_buffer_mutex);
@@ -46,7 +55,7 @@ void LookaheadContext::shutdown() noexcept {
         return;
     }
     m_prefetcher.reset();
-    if (m_cpu_executor) {
+    if (m_cpu_executor && log_les_stats()) {
         std::cerr << "LES_CPU_PREDICTOR submitted=" << m_cpu_predictions << " fallback=" << m_cpu_fallbacks << '\n';
     }
     m_cpu_executor.reset();
