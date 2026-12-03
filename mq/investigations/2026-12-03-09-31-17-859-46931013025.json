@@ -1,0 +1,43 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-03-09-31-17-859-46931013025",
+  "timestamp": "2026-12-03T09:31:17Z",
+  "run_id": "46931013025",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/46931013025",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "pr_number": "40515",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40515",
+  "author": "dmatveev",
+  "category": "Code Issue",
+  "title": "SparsePA CPU InvalidInputs tests fail: invalid input accepted",
+  "signature": "the invalid input was accepted|Code Issue",
+  "signature_hash": "775671ee3ec5e7e4",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "CPU functional tests / CPU functional tests",
+      "conclusion": "failure",
+      "symptom": "3 smoke_SparsePA_CPU_InvalidInputs cases (BlockIdOutOfRange, NegativeBlockId, SubsequenceBeginsShort) returned from infer() without throwing: 'the invalid input was accepted' at sparse_pa.cpp:785; the other invalid-input cases did not fail"
+    },
+    {
+      "name": "ci/gha_overall_status",
+      "conclusion": "failure",
+      "symptom": "Aggregate status job fails only because the CPU functional tests job failed"
+    }
+  ],
+  "key_errors": [
+    "ERROR:test_parallel_runner:Printing [3/3] failed tests",
+    "src/plugins/intel_cpu/tests/functional/custom/single_layer_tests/classes/sparse_pa.cpp:785: Failure / Failed / the invalid input was accepted",
+    "ERROR:test_parallel_runner:Run is not successful / ##[error]Process completed with exit code 255."
+  ],
+  "root_cause": "The three SparsePA invalid-input tests expect infer() to throw. The rejection is done by check_paged_page_table() (src/plugins/intel_cpu/src/nodes/kernels/sparse_attn/paged_page_table_check.hpp), called from SparsePA::execute(). The tests still see a normal return, so the exception is probably lost on the way out of the stream executor. CPUStreamsExecutor::Defer() wraps task execution in catch (...) {} and discards any exception. The test comment says the same can happen with a single thread and stream. The other three invalid cases (kValueCachePageSize, kValueCacheHeadSize, kKvHeadCount) are rejected earlier, at tensor set time, and pass. This is a hypothesis: the stream configuration on the 8-core runner was not verified. PR #40515 changes only src/plugins/intel_npu files and cannot reach this CPU code path.",
+  "reproduction_steps": "Build the CPU functional tests target and run: ov_cpu_func_tests --gtest_filter=*smoke_SparsePA_CPU_InvalidInputs* with the inference thread count the test sets (2). Confirm whether infer() throws. Then trace whether the node task runs through CPUStreamsExecutor::Defer and whether the catch(...) at cpu_streams_executor.cpp:494 swallows the exception.",
+  "recommended_actions": [
+    "- [ ] Confirm the exception is swallowed: add a temporary log in the catch (...) of CPUStreamsExecutor::Defer and rerun the three failing cases",
+    "- [ ] If confirmed, make the stream executor rethrow or store the exception so infer() reports it, or run SparsePA::execute on a path that propagates exceptions",
+    "- [ ] Owner of intel_cpu SparsePA (Zhang Yi / Maksim Kutakov per recent commits) should review; PR #40515 author is not the owner of this failure",
+    "- [ ] Do not add a rerun pattern: category is deterministic Code Issue"
+  ],
+  "prevention_strategies": "Tests that expect an exception from infer() should also fail when the exception is swallowed by an executor, for example by asserting on a side effect. Keep invalid-input tests on a thread/stream configuration that propagates exceptions.",
+  "historical_context": "No earlier investigation or pattern in repo memory mentions SparsePA or 'the invalid input was accepted'. This signature is new (count 1). Related CPU-side history: [CPU] SparsePA implementation (#39201) and the SparseAttention refactor (#39778). Local checkout is 83373669 and was used for source reading; the CI-tested commit was 664c093 (master + PR #40515), so CPU sources at the tested commit were not diffed."
+}

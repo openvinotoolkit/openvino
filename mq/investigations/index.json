@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 513,
+  "total": 514,
   "entries": [
     {
       "investigation_id": "2026-06-11-19-02-43-000-27365701077",
@@ -5562,6 +5562,17 @@
       "category": "Flaky Test",
       "signature_hash": "a284d27dfee44614",
       "pr_number": "40358"
+    },
+    {
+      "investigation_id": "2026-12-03-09-31-17-859-46931013025",
+      "run_id": "46931013025",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/46931013025",
+      "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+      "timestamp": "2026-12-03T09:31:17Z",
+      "title": "SparsePA CPU InvalidInputs tests fail: invalid input accepted",
+      "category": "Code Issue",
+      "signature_hash": "775671ee3ec5e7e4",
+      "pr_number": "40515"
     }
   ]
 }
