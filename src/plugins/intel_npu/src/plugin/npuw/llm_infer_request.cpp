@@ -16,6 +16,7 @@
 #include "llm_compiled_model.hpp"
 #include "llm_continuous_kvcache_strategy.hpp"
 #include "logging.hpp"
+#include "openvino/core/memory_util.hpp"
 #include "openvino/core/parallel.hpp"
 #include "openvino/runtime/iasync_infer_request.hpp"
 #include "openvino/runtime/make_tensor.hpp"
@@ -47,7 +48,6 @@ void copy_columns_by_row_chunks_2d(ov::SoPtr<ov::ITensor> src, ov::SoPtr<ov::ITe
 
     const auto& src_strides = src->get_strides();
     const auto& dst_strides = dst->get_strides();
-    const auto elem_size = src->get_byte_size() / src->get_size();
 
     const auto H = src_shape[0];
     const auto W = src_shape[1];
@@ -55,7 +55,7 @@ void copy_columns_by_row_chunks_2d(ov::SoPtr<ov::ITensor> src, ov::SoPtr<ov::ITe
     const auto IS_H = src_strides[0];
     const auto OS_H = dst_strides[0];
 
-    const size_t chunk_byte_size = W * elem_size;
+    const size_t chunk_byte_size = ov::util::get_memory_size(src->get_element_type(), W);
 
     const auto* src_p = static_cast<uint8_t*>(src->data());
     auto* dst_p = static_cast<uint8_t*>(dst->data());
@@ -1204,14 +1204,14 @@ void ov::npuw::LLMInferRequest::copy_lincache(
     ov::parallel_for(m_lincache_past_names.size(), [&](size_t out_idx) {
         const auto& input_name = m_lincache_past_names[out_idx];
         OPENVINO_ASSERT(to_ports.find(input_name) != to_ports.end(),
-                        "Incosistent input/output naming for linear cache: ",
+                        "Inconsistent input/output naming for linear cache: ",
                         input_name,
                         " not found in model inputs.");
         auto to_tensor = to_request->get_tensor(to_ports.at(input_name));
 
         const auto& output_name = std::regex_replace(input_name, std::regex("past"), "present");
         OPENVINO_ASSERT(from_ports.find(output_name) != from_ports.end(),
-                        "Incosistent input/output naming for linear cache: ",
+                        "Inconsistent input/output naming for linear cache: ",
                         output_name,
                         " not found in model outputs.");
         auto from_tensor = from_request->get_tensor(from_ports.at(output_name));
@@ -1297,7 +1297,7 @@ void ov::npuw::LLMInferRequest::trim_kvcache_for_speculative_decoding(ov::SoPtr<
 void ov::npuw::LLMInferRequest::clear_chunk_prefill_kv_cache() {
     for (const auto& input_name : m_kvcache_past_names) {
         OPENVINO_ASSERT(m_prefill_in_ports.find(input_name) != m_prefill_in_ports.end(),
-                        "Incosistent input/output naming for KV cache: ",
+                        "Inconsistent input/output naming for KV cache: ",
                         input_name,
                         " not found in prefill model inputs.");
 
