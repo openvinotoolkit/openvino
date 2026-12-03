@@ -63,6 +63,29 @@ using cldnn::onednn::convert_data_type;
 using cldnn::onednn::onednn_linear;
 using cldnn::onednn::onednn_matmul;
 
+inline void add_gate_activation_consts(const MOECompressed::Config& config, JitConstants& jit) {
+    switch (config.activation_type) {
+    case ov::op::internal::MOE::Activation_type::GEGLU_TANH:
+        jit.make("GATE_ACT_GELU_TANH", 1);
+        break;
+    case ov::op::internal::MOE::Activation_type::GEGLU_ERF:
+        jit.make("GATE_ACT_GELU_ERF", 1);
+        break;
+    case ov::op::internal::MOE::Activation_type::SITU:
+        jit.make("GATE_ACT_SITU", 1);
+        jit.make("MOE_GATE_CAP", config.gate_cap);
+        jit.make("MOE_UP_CAP", config.up_cap);
+        break;
+    default:
+        break;
+    }
+}
+
+// SiTU transforms both the gate and the up output, which an eltwise + binary_mul post-op chain cannot express.
+inline bool has_gate_post_ops(ov::op::internal::MOE::Activation_type act) {
+    return act != ov::op::internal::MOE::Activation_type::SITU;
+}
+
 inline dnnl::algorithm moe_activation_to_dnnl_algo(ov::op::internal::MOE::Activation_type act) {
     switch (act) {
     case ov::op::internal::MOE::Activation_type::GEGLU_TANH:
@@ -273,11 +296,7 @@ protected:
         jit.make("SUBGROUP_SIZE", info.arch >= gpu_arch::xe2 ? 32 : 16);
         jit.make("INTERMEDIA_SIZE", desc->_config.inter_size);
         jit.make("MOE_DTYPE", "half");
-        if (desc->_config.activation_type == ov::op::internal::MOE::Activation_type::GEGLU_TANH) {
-            jit.make("GATE_ACT_GELU_TANH", 1);
-        } else if (desc->_config.activation_type == ov::op::internal::MOE::Activation_type::GEGLU_ERF) {
-            jit.make("GATE_ACT_GELU_ERF", 1);
-        }
+        add_gate_activation_consts(desc->_config, jit);
         jit.make("ONEDNN_GROUPED_GEMM_USED", 1);
         return jit;
     }
@@ -514,11 +533,7 @@ protected:
         auto desc = params.typed_desc<moe_3gemm_fused_compressed>();
         add_common_consts(params, jit);
         jit.make("GATE_UP_ENABLE", 1);
-        if (desc->_config.activation_type == ov::op::internal::MOE::Activation_type::GEGLU_TANH) {
-            jit.make("GATE_ACT_GELU_TANH", 1);
-        } else if (desc->_config.activation_type == ov::op::internal::MOE::Activation_type::GEGLU_ERF) {
-            jit.make("GATE_ACT_GELU_ERF", 1);
-        }
+        add_gate_activation_consts(desc->_config, jit);
         if (!_disable_shared_experts && desc->_config.num_shared_expert > 0 &&
             params.input_layouts.size() > static_cast<size_t>(MOE3GemmInputIndex::SHARED_GATE_WEIGHT)) {
             jit.make("SHARED_EXPERT_ENABLE", 1);
@@ -1127,9 +1142,9 @@ public:
         return is_batched_gemv_supported(weight_dt) ? MoeGemmImpl::batched_gemv : MoeGemmImpl::grouped_gemm;
     }
 
-    static MoeGemmImpl select_prefill_impl(const ExecutionConfig& config, data_types weight_dt) {
+    static MoeGemmImpl select_prefill_impl(const ExecutionConfig& config, data_types weight_dt, ov::op::internal::MOE::Activation_type act) {
         // No GEMV-based prefill for this weight type (u3): prefill goes through OneDNN grouped GEMM
-        if (!is_batched_gemv_supported(weight_dt) || config.get_moe_use_grouped_gemm_prefill()) {
+        if (!is_batched_gemv_supported(weight_dt) || config.get_moe_use_grouped_gemm_prefill() || !has_gate_post_ops(act)) {
             return MoeGemmImpl::grouped_gemm;
         }
         return MoeGemmImpl::per_expert_onednn;
@@ -1149,7 +1164,8 @@ public:
 
         const auto& weight_dt = params.get_input_layout(static_cast<size_t>(MOE3GemmInputIndex::WEIGHT_0)).data_type;
         decode_impl = select_decode_impl(params, weight_dt);
-        prefill_impl = select_prefill_impl(config, weight_dt);
+        const auto activation_type = node.as<moe_3gemm_fused_compressed>().get_primitive()->_config.activation_type;
+        prefill_impl = select_prefill_impl(config, weight_dt, activation_type);
 
         GPU_DEBUG_TRACE_DETAIL << "[DEBUG] moe_3gemm_swiglu_opt_impl(): prefill_impl=" << static_cast<int>(prefill_impl)
                                << ", decode_impl=" << static_cast<int>(decode_impl) << std::endl;
@@ -2247,7 +2263,10 @@ public:
         // Gate GEMM with fused eltwise(swish/gelu) + binary_mul(up_output) post-ops.
         // This eliminates the separate grouped_gemm_prefill_swiglu OCL kernel.
         // Execution order: up GEMM first, then gate GEMM with post-ops consuming up output.
-        {
+        if (!has_gate_post_ops(_activation_type)) {
+            gk->gate_pd = make_pd(K_gu, N_gu, _gate_up_group_size, gw_dt, 0, dnnl::post_ops());
+            gk->gate_prim = dnnl::matmul(gk->gate_pd);
+        } else {
             // Post-ops: eltwise(activation) + binary_mul(up_output as grouped tensor)
             dnnl::post_ops gate_po;
             auto activation_algo = moe_activation_to_dnnl_algo(_activation_type);
@@ -2632,7 +2651,18 @@ public:
 
         // gate GEMM with fused post-ops: gate_output = activation(X * W_gate) * up_output
         // Result written to scratch.gate, ready for down GEMM.
-        exec_gemm(0, gk.gate_prim, gk.gate_pd, scratch.x, scratch.gate, gk.gate_scale_md, gk.gate_zp_md, scratch.up);
+        exec_gemm(0, gk.gate_prim, gk.gate_pd, scratch.x, scratch.gate, gk.gate_scale_md, gk.gate_zp_md, gk.gate_has_post_ops ? scratch.up : nullptr);
+        if (!gk.gate_has_post_ops) {
+            const auto subgroup = instance.get_impl_params()->get_device_info().arch >= gpu_arch::xe2 ? 32 : 16;
+            OPENVINO_ASSERT(_intermediate_size % subgroup == 0, "MoE gate activation kernel needs an intermediate size that is a multiple of ", subgroup);
+            ret_event = execute_stage({ret_event},
+                                      instance,
+                                      *grouped_gemm_prefill_swiglu,
+                                      {scratch.up, scratch.gate},
+                                      {scratch.gate},
+                                      {static_cast<size_t>(_intermediate_size), static_cast<size_t>(total_gathered_tokens), 1},
+                                      {static_cast<size_t>(subgroup), 1, 1});
+        }
 
         // down GEMM: [total, inter] * W_down[E,inter,hidden] -> [total, hidden]
         exec_gemm(2, gk.down_prim, gk.down_pd, scratch.gate, scratch.y, gk.down_scale_md, gk.down_zp_md, nullptr);

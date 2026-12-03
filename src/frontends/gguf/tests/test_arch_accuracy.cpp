@@ -3,6 +3,7 @@
 //
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -67,6 +68,8 @@
 #include "openvino/pass/manager.hpp"
 #include "openvino/pass/sdpa_to_paged_attention.hpp"
 #include "openvino/pass/serialize.hpp"
+#include "openvino/runtime/exec_model_info.hpp"
+#include "openvino/runtime/intel_gpu/properties.hpp"
 #include "openvino/util/common_util.hpp"
 #include "ov_ops/gather_matmul.hpp"
 #include "quant/gguf.hpp"
@@ -439,6 +442,109 @@ TEST(GGUFMoE, RoutedExpertsMatchTheMoeFusionPattern) {
         } else {
             EXPECT_EQ(moes, 0);
         }
+    }
+}
+
+// Set OV_GGUF_INKLING_MOE_MODEL to an Inkling GGUF with quantized experts: its experts run on the fused GPU MoE
+// primitive, through both the prefill and the decode kernels, and match CPU within the f16 drift of the unfused GPU
+// path.
+TEST(GGUFMoE, InklingFusedGpuMoeMatchesCpu) {
+    const char* path = std::getenv("OV_GGUF_INKLING_MOE_MODEL");
+    if (!path)
+        GTEST_SKIP() << "Set OV_GGUF_INKLING_MOE_MODEL to an Inkling GGUF with quantized experts";
+    ov::Core core;
+    std::string device;
+    for (const auto& name : core.get_available_devices()) {
+        if (name.rfind("GPU", 0) != 0)
+            continue;
+        const auto capabilities = core.get_property(name, ov::device::capabilities);
+        if (std::find(capabilities.begin(), capabilities.end(), ov::intel_gpu::capability::HW_MATMUL) !=
+            capabilities.end()) {
+            device = name;
+            break;
+        }
+    }
+    if (device.empty())
+        GTEST_SKIP() << "No GPU with matrix engines, which the fused MoE needs";
+    ov::frontend::gguf::FrontEnd frontend;
+    frontend.add_extension(std::make_shared<ov::frontend::gguf::GenAIExtension>());
+    const auto model = frontend.convert(frontend.load(path));
+    const auto vocab = model->output("logits").get_partial_shape()[2].get_length();
+    auto gpu = core.compile_model(model->clone(), device);
+    size_t fused = 0;
+    for (const auto& node : gpu.get_runtime_model()->get_ops()) {
+        const auto& info = node->get_rt_info();
+        const auto type = info.find(ov::exec_model_info::LAYER_TYPE);
+        fused += type != info.end() && type->second.as<std::string>().find("moe_3gemm") != std::string::npos;
+    }
+    EXPECT_GT(fused, 0u);
+    auto cpu = core.compile_model(model, "CPU", ov::hint::inference_precision(ov::element::f32));
+    std::array<ov::InferRequest, 2> requests{gpu.create_infer_request(), cpu.create_infer_request()};
+    int64_t past = 0;
+    for (const size_t length : {size_t{40}, size_t{1}}) {
+        SCOPED_TRACE(length);
+        std::vector<int64_t> ids(length), positions(length);
+        for (size_t i = 0; i < length; ++i) {
+            ids[i] = (past + static_cast<int64_t>(i)) * 7919 % vocab;
+            positions[i] = past + static_cast<int64_t>(i);
+        }
+        past += static_cast<int64_t>(length);
+        std::array<ov::Tensor, 2> logits;
+        for (size_t r = 0; r < requests.size(); ++r) {
+            set_tensor(requests[r], "input_ids", ov::element::i64, {1, length}, ids);
+            set_tensor(requests[r], "position_ids", ov::element::i64, {1, length}, positions);
+            set_tensor(requests[r],
+                       "attention_mask",
+                       ov::element::i64,
+                       {1, static_cast<size_t>(past)},
+                       std::vector<int64_t>(static_cast<size_t>(past), 1));
+            set_tensor(requests[r], "beam_idx", ov::element::i32, {1}, std::vector<int32_t>{0});
+            requests[r].infer();
+            logits[r] = requests[r].get_tensor("logits");
+        }
+        ASSERT_EQ(logits[0].get_size(), logits[1].get_size());
+        std::vector<float> actual(logits[0].get_size());
+        if (logits[0].get_element_type() == ov::element::f16) {
+            const auto* data = logits[0].data<const ov::float16>();
+            std::transform(data, data + actual.size(), actual.begin(), [](ov::float16 v) {
+                return static_cast<float>(v);
+            });
+        } else {
+            std::copy_n(logits[0].data<const float>(), actual.size(), actual.begin());
+        }
+        ov_gguf_test::expect_nmse_below(ov_gguf_test::nmse(actual.data(), logits[1].data<const float>(), actual.size()),
+                                        3e-2);
+    }
+}
+
+// Loop passes share the gate and up halves of a physical layer.
+TEST(GGUFMoE, InklingExpertsFuseWithSitu) {
+    for (const std::string family : {"inkling2", "inkling2-loop", "inkling2-loop-varying"}) {
+        SCOPED_TRACE(family);
+        const auto arrays = cnpy::npz_load(ov_gguf_test::test_data_dir() + "/arch_accuracy/" + family + ".npz");
+        const ov_gguf_test::TemporaryGguf temporary(ov_gguf_test::npz_array(arrays, "model"));
+        ov::frontend::gguf::FrontEnd frontend;
+        auto model = frontend.convert(frontend.load(temporary.path));
+        ov::pass::MoeOpFusion().run_on_model(model);
+        size_t moes = 0;
+        std::set<ov::Node*> gate_weights;
+        for (const auto& node : model->get_ops()) {
+            EXPECT_FALSE(ov::is_type<ov::op::internal::GatherMatmul>(node));
+            const auto moe = ov::as_type_ptr<ov::op::internal::MOE>(node);
+            if (!moe)
+                continue;
+            ++moes;
+            const auto& config = moe->get_config();
+            EXPECT_EQ(config.activation_type, ov::op::internal::MOE::Activation_type::SITU);
+            EXPECT_FLOAT_EQ(config.gate_cap, 0.4f);
+            EXPECT_FLOAT_EQ(config.up_cap, 0.5f);
+            gate_weights.insert(moe->get_input_node_ptr(3));
+        }
+        ASSERT_GT(moes, 0u);
+        if (family == "inkling2-loop")
+            EXPECT_LT(gate_weights.size(), moes);
+        else
+            EXPECT_EQ(gate_weights.size(), moes);
     }
 }
 

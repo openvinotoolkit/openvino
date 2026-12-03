@@ -3,7 +3,8 @@
 //
 
 // Gate activation of the MoE expert MLPs, MOE_GATE_ACT(x) on a float: SwiGLU (Swish, default), GeGLU-Tanh,
-// or GeGLU-ERF. GATE_ACT_GELU_ERF takes precedence over GATE_ACT_GELU_TANH when both are set.
+// GeGLU-ERF or SiTU. GATE_ACT_GELU_ERF takes precedence over GATE_ACT_GELU_TANH when both are set.
+// MOE_UP_ACT(x) is applied to the up projection: identity except for SiTU.
 #ifdef GATE_ACT_GELU_ERF
 // ERF Gelu: 0.5 * x * (1 + erf(x / sqrt(2))); A&S 7.1.26 fast erf approximation
 inline float FUNC(moe_mlp_fast_erf)(float x) {
@@ -21,6 +22,12 @@ inline float FUNC(moe_mlp_fast_erf)(float x) {
 #    define MOE_GATE_ACT(x) (0.5f * (x) * (1.0f + FUNC_CALL(moe_mlp_fast_erf)((x) * 0.7071067811865475f)))
 #elif defined(GATE_ACT_GELU_TANH)
 #    define MOE_GATE_ACT(x) (0.5f * (x) * (1.0f + (tanh(0.79788458347320556640625f * (x) * (1.0f + 0.044715f * (x) * (x))))))
+#elif defined(GATE_ACT_SITU)
+#    define MOE_GATE_ACT(x) (MOE_GATE_CAP * tanh((x) / MOE_GATE_CAP) / (1.0f + exp(-(x))))
+#    define MOE_UP_ACT(x)   (MOE_UP_CAP * tanh((float)(x) / MOE_UP_CAP))
 #else
 #    define MOE_GATE_ACT(x) ((x) / (1.0f + exp(-(x))))
+#endif
+#ifndef MOE_UP_ACT
+#    define MOE_UP_ACT(x) (x)
 #endif

@@ -28,6 +28,7 @@ public:
         SWIGLU,      // Swish gate activation (default; matches existing behavior)
         GEGLU_TANH,  // Gelu gate with Tanh approximation
         GEGLU_ERF,   // Gelu gate with ERF (exact) activation
+        SITU,        // gate_cap * tanh(gate / gate_cap) * sigmoid(gate) * up_cap * tanh(up / up_cap)
     };
 
     struct Config {
@@ -36,6 +37,8 @@ public:
         float expert_beta{1.0f};   // Expert attribute for swish beta
         size_t gate_idx{0};        // gate (swish) lane in interleaved gate/up; GEMM2 only
         Activation_type activation_type{Activation_type::SWIGLU};  // Gate activation; GEMM3 only
+        float gate_cap{0.0f};                                      // SITU only
+        float up_cap{0.0f};                                        // SITU only
     };
 
     /// \brief Constructs a MOE operation with config only

@@ -157,6 +157,11 @@ JitConstants MoE3GemmInt3Gemv::get_jit_constants(const RuntimeParams& params) co
     case ov::op::internal::MOE::Activation_type::GEGLU_ERF:
         jit.make("GATE_ACT_GELU_ERF", 1);
         break;
+    case ov::op::internal::MOE::Activation_type::SITU:
+        jit.make("GATE_ACT_SITU", 1);
+        jit.make("MOE_GATE_CAP", config.gate_cap);
+        jit.make("MOE_UP_CAP", config.up_cap);
+        break;
     default:
         OPENVINO_THROW("MoE u3 batched GEMV: unsupported gate activation ", static_cast<int>(config.activation_type));
     }

@@ -19,8 +19,10 @@
 #include <openvino/op/parameter.hpp>
 #include <openvino/op/reduce_sum.hpp>
 #include <openvino/op/reshape.hpp>
+#include <openvino/op/sigmoid.hpp>
 #include <openvino/op/slice.hpp>
 #include <openvino/op/swish.hpp>
+#include <openvino/op/tanh.hpp>
 #include <openvino/op/tile.hpp>
 #include <openvino/op/topk.hpp>
 #include <openvino/pass/manager.hpp>
@@ -317,13 +319,25 @@ inline ov::OutputVector make_expert_weights(size_t number_of_experts,
             zp};
 }
 
+constexpr float situ_gate_cap = 4.0f;
+constexpr float situ_up_cap = 25.0f;
+
+// cap * tanh(x * inv_cap); inv_cap is 1 / cap unless a test needs a malformed softcap
+inline std::shared_ptr<ov::Node> make_softcap(const ov::Output<ov::Node>& x, float cap, float inv_cap) {
+    using namespace ov;
+    auto tanh = std::make_shared<op::v0::Tanh>(
+        std::make_shared<op::v1::Multiply>(x, op::v0::Constant::create(element::f32, Shape{}, {inv_cap})));
+    return std::make_shared<op::v1::Multiply>(tanh, op::v0::Constant::create(element::f32, Shape{}, {cap}));
+}
+
 inline std::shared_ptr<ov::Model> build_3gemm_bgm_model(
     ov::op::internal::MOE::Activation_type activation_type = ov::op::internal::MOE::Activation_type::SWIGLU,
     bool has_batch_dim = true,
     bool restore_output_shape = false,
     const std::optional<MoeCompression>& compression = std::nullopt,
     const std::optional<MoeCompression>& down_compression = std::nullopt,
-    const std::optional<MoeCompression>& up_compression = std::nullopt) {
+    const std::optional<MoeCompression>& up_compression = std::nullopt,
+    float situ_gate_inv_cap = 1.0f / situ_gate_cap) {
     using namespace ov;
 
     const size_t batch = 2;
@@ -377,10 +391,15 @@ inline std::shared_ptr<ov::Model> build_3gemm_bgm_model(
         gate_act = std::make_shared<op::v7::Gelu>(bgm_gate, ov::op::GeluApproximationMode::TANH);
     } else if (activation_type == ov::op::internal::MOE::Activation_type::GEGLU_ERF) {
         gate_act = std::make_shared<op::v7::Gelu>(bgm_gate, ov::op::GeluApproximationMode::ERF);
+    } else if (activation_type == ov::op::internal::MOE::Activation_type::SITU) {
+        gate_act = std::make_shared<op::v1::Multiply>(make_softcap(bgm_gate, situ_gate_cap, situ_gate_inv_cap),
+                                                      std::make_shared<op::v0::Sigmoid>(bgm_gate));
     } else {
         gate_act = std::make_shared<op::v4::Swish>(bgm_gate);
     }
-    auto bgm_up = make_bgm(unsqueeze, intermediate_size, hidden_size, up_compression);
+    std::shared_ptr<ov::Node> bgm_up = make_bgm(unsqueeze, intermediate_size, hidden_size, up_compression);
+    if (activation_type == ov::op::internal::MOE::Activation_type::SITU)
+        bgm_up = make_softcap(bgm_up, situ_up_cap, 1.0f / situ_up_cap);
     auto swiglu = std::make_shared<op::v1::Multiply>(gate_act, bgm_up);
     auto bgm_down = make_bgm(swiglu, hidden_size, intermediate_size, down_compression);
 
@@ -417,6 +436,7 @@ inline std::shared_ptr<ov::Model> build_3gemm_bgm_to_moe_reference_model(
     const std::optional<MoeCompression>& compression = std::nullopt,
     const std::optional<MoeCompression>& down_compression = std::nullopt) {
     using namespace ov;
+    const bool situ = activation_type == ov::op::internal::MOE::Activation_type::SITU;
 
     const size_t batch = 2;
     const Dimension in_dim = Dimension::dynamic();
@@ -463,7 +483,13 @@ inline std::shared_ptr<ov::Model> build_3gemm_bgm_to_moe_reference_model(
     if (compression) {
         using ov::op::internal::MOECompressed;
         MOECompressed::Config config{
-            {ov::op::internal::MOE::Expert_type::GEMM3_SWIGLU, 0.0f, 1.0f, 0, activation_type},
+            {ov::op::internal::MOE::Expert_type::GEMM3_SWIGLU,
+             0.0f,
+             1.0f,
+             0,
+             activation_type,
+             situ ? situ_gate_cap : 0.0f,
+             situ ? situ_up_cap : 0.0f},
             hidden_size,
             intermediate_size,
             number_of_experts,
@@ -483,6 +509,10 @@ inline std::shared_ptr<ov::Model> build_3gemm_bgm_to_moe_reference_model(
         ov::op::internal::MOE::Config config;
         config.expert_type = ov::op::internal::MOE::Expert_type::GEMM3_SWIGLU;
         config.activation_type = activation_type;
+        if (situ) {
+            config.gate_cap = situ_gate_cap;
+            config.up_cap = situ_up_cap;
+        }
         output = std::make_shared<ov::op::internal::MOE>(moe_inputs, config);
     }
 
@@ -870,6 +900,30 @@ TEST_F(TransformationTestsF, Convert3GatherMatmulMoeBlockToMoeOp_gelu_erf) {
     model = build_3gemm_bgm_model(AT::GEGLU_ERF);
     manager.register_pass<ov::pass::Convert3GatherMatmulMoeBlockToMoeOp>();
     model_ref = build_3gemm_bgm_to_moe_reference_model(AT::GEGLU_ERF);
+}
+
+TEST_F(TransformationTestsF, Convert3GatherMatmulMoeBlockToMoeOp_situ) {
+    using AT = ov::op::internal::MOE::Activation_type;
+    model = build_3gemm_bgm_model(AT::SITU);
+    manager.register_pass<ov::pass::Convert3GatherMatmulMoeBlockToMoeOp>();
+    model_ref = build_3gemm_bgm_to_moe_reference_model(AT::SITU);
+}
+
+TEST_F(TransformationTestsF, Convert3GatherMatmulMoeBlockToMoeOp_situ_compressed) {
+    using AT = ov::op::internal::MOE::Activation_type;
+    using ov::test::utils::DecompressionType;
+    const MoeCompression i8{ov::element::i8, DecompressionType::empty};
+    model = build_3gemm_bgm_model(AT::SITU, true, false, i8);
+    manager.register_pass<ov::pass::Convert3GatherMatmulMoeBlockToMoeOp>();
+    model_ref = build_3gemm_bgm_to_moe_reference_model(AT::SITU, true, false, i8);
+}
+
+// A softcap whose constants are not 1 / c and c is not SiTU
+TEST_F(TransformationTestsF, Convert3GatherMatmulMoeBlockToMoeOp_situ_mismatched_caps_not_fused) {
+    using AT = ov::op::internal::MOE::Activation_type;
+    model = build_3gemm_bgm_model(AT::SITU, true, false, std::nullopt, std::nullopt, std::nullopt, 0.5f);
+    manager.register_pass<ov::pass::Convert3GatherMatmulMoeBlockToMoeOp>();
+    model_ref = build_3gemm_bgm_model(AT::SITU, true, false, std::nullopt, std::nullopt, std::nullopt, 0.5f);
 }
 
 TEST_F(TransformationTestsF, Convert3GatherMatmulMoeBlockToMoeOp_multiply_input) {
