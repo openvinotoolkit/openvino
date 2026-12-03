@@ -147,10 +147,8 @@ std::tuple<uint64_t, uint64_t, std::optional<uint32_t>> Graph::write_blob(
 }
 
 uint64_t Graph::export_main_blob(const ov::runtime::hsm::SectionSink& sink) const {
-    if (_blobIsReleased) {
-        OPENVINO_THROW("Model was optimized away. Try importing it using `ov::hint::compiled_blob` property to extend "
-                       "its lifetime.");
-    }
+    OPENVINO_ASSERT(!_blobIsReleased,
+                    "Attempted to export a compiled model that was already released as an optimization");
 
     const auto [size, sizeWithPadding, hash] =
         _blob.has_value() ? write_blob(_blob.value(), sink, _logger.level() >= ov::log::Level::INFO)
