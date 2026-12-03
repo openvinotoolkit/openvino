@@ -231,6 +231,9 @@ links may select `/attempts/<N>`; if omitted, the gate resolves the latest attem
 metadata. The gate passes its resolved repository, run ID and attempt to the downstream steps and
 prompt. The log downloader queries the attempt-specific jobs endpoint, so a concurrent rerun cannot
 replace the failure being investigated.
+Manual investigations also use the gate-resolved repository/run/attempt for target metadata and
+remediation; a dispatch event has no `workflow_run` payload. The MQ dispatch guard must require
+`should_investigate` just like the automatic trigger.
 
 When the gate passes, it also emits `failure_summary`, a plain-text snapshot of at most 4000
 characters. Its script is
@@ -449,8 +452,14 @@ summary instead of downloading logs itself.
 
 **`notify-teams.md`** defines the `notify-teams` safe-output job. It reads the agent's `notify_teams`
 item, renders an Adaptive Card (title with an `[MQ]` / `[PC]` badge, a `Source` fact, facts,
-description, and a pattern-database statistics table), POSTs it to the `TEAMS_WEBHOOK_URL`, and uploads
-the full statistics JSON/Markdown as a workflow artifact. The agent-supplied `source` input
+description), POSTs it to the `TEAMS_WEBHOOK_URL`, and uploads
+the full statistics JSON plus a top-20 Markdown table as a workflow artifact. The job downloads this
+run's `ci-doctor-*-investigations` artifact and builds statistics directly from its persisted pattern
+records, preserving every pattern and count. The agent does not generate or send `statistics` /
+`statistics_json` arguments: custom safe-output string fields have a 10 KiB limit, which caused
+otherwise successful investigations to truncate the database. Missing or malformed knowledge-base
+artifacts fail the notification job explicitly rather than publishing partial statistics.
+The agent-supplied `source` input
 (`merge_queue` / `post_commit`) selects the badge and the artifact name (`ci-doctor-mq-statistics` /
 `ci-doctor-post-commit-statistics`).
 
@@ -569,6 +578,10 @@ step runs **before** the agent and produces a compact, pre-digested view under
 For MQ and Post-Commit run investigations, the listed jobs and logs are fetched for the exact
 repository/run/attempt resolved by the gate. Do not replace these with jobs from the latest attempt
 if a rerun starts while the doctor is waiting.
+`logs/failed-jobs.json` preserves each problem job's `conclusion` and every step's name, number,
+conclusion, `started_at` and `completed_at`, alongside the existing `failed_steps` name hints.
+The MQ agent uses this local provenance to verify rerun-pattern evidence belongs to a failed step
+within a failed job, without fetching a potentially newer job list.
 
 The agent is instructed to read the summary and hint files first, then read ~50 lines of context around
 each hint, and only load a full log if the hints are insufficient.
@@ -597,7 +610,12 @@ drops `rerun_search_string` (no re-run integration) and tracks `affected_commits
 `affected_prs`. Its schemas live under
 [`.github/ci-doctor-post-commit/schemas`](../../../../.github/ci-doctor-post-commit/schemas).
 
-Every artifact conforms to a committed JSON Schema and is validated immediately after being written:
+Every artifact conforms to a committed JSON Schema and is validated immediately after being written.
+The pre-agent dependency step installs `jsonschema[format-nongpl]` alongside PyGithub. The agent invokes
+`"$pythonLocation/bin/python3"` explicitly and enables JSON Schema format checking; the runner's
+system `python3` may not have the installed package. The format extra supplies the optional timestamp
+validators; without it `FormatChecker()` can silently skip those checks. A missing validator is a setup error, not
+permission to replace schema validation with incomplete hand-written checks.
 
 | Artifact | MQ schema | Post-Commit schema |
 | --- | --- | --- |
