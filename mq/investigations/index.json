@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 516,
+  "total": 517,
   "entries": [
     {
       "investigation_id": "2026-06-11-19-02-43-000-27365701077",
@@ -5595,6 +5595,17 @@
       "category": "Code Issue",
       "signature_hash": "958ee1d14ae6e959",
       "pr_number": "38201"
+    },
+    {
+      "investigation_id": "2026-12-03-14-03-32-000-47107390897",
+      "run_id": "47107390897",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/47107390897",
+      "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+      "timestamp": "2026-12-03T14:03:32Z",
+      "title": "NPU GQA ImportRejectsORC unit tests fail: new ORC section size check fires before GQA-level checks",
+      "category": "Code Issue",
+      "signature_hash": "958ee1d14ae6e959",
+      "pr_number": "40557"
     }
   ]
 }

@@ -4,16 +4,19 @@
   "signature_hash": "958ee1d14ae6e959",
   "title": "NPU GQA ImportRejectsORC unit tests fail: new ORC section size check fires before GQA-level checks",
   "category": "Code Issue",
-  "count": 1,
+  "count": 2,
   "first_seen": "2026-12-03T13:33:53Z",
-  "last_seen": "2026-12-03T13:33:53Z",
+  "last_seen": "2026-12-03T14:03:32Z",
   "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/47107390897",
     "https://github.com/openvinotoolkit/openvino/actions/runs/47102286801"
   ],
   "affected_prs": [
+    "https://github.com/openvinotoolkit/openvino/pull/40557",
     "https://github.com/openvinotoolkit/openvino/pull/38201"
   ],
   "recent_timestamps": [
+    "2026-12-03T14:03:32Z",
     "2026-12-03T13:33:53Z"
   ],
   "rerun_search_string": null

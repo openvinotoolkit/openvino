@@ -1,0 +1,49 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-03-14-03-32-000-47107390897",
+  "timestamp": "2026-12-03T14:03:32Z",
+  "run_id": "47107390897",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/47107390897",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "pr_number": "40557",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40557",
+  "author": "lslusarczyk",
+  "category": "Code Issue",
+  "title": "NPU GQA ImportRejectsORC unit tests fail: new ORC section size check fires before GQA-level checks",
+  "signature": "Check size <= reader.remaining() failed: ORC section size exceeds available stream data (GQA ImportRejectsORC* tests expected GQA root/META messages)|Code Issue",
+  "signature_hash": "958ee1d14ae6e959",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "C++ unit tests / C++ unit tests",
+      "conclusion": "failure",
+      "symptom": "NPU plugin unit tests: GQACompiledModelTest.ImportRejectsORCGQARootOverrunningStream and ImportRejectsORCGQAMetaOverrunningRoot fail (generic ORC size message instead of GQA-level message)"
+    },
+    {
+      "name": "TensorFlow Layer Tests / TensorFlow Layer Tests",
+      "conclusion": "failure",
+      "symptom": "TensorFlow 2 Layer Tests - TF FE: test_keras_lstm_flags_float32 numeric mismatch vs TensorFlow (known flaky, 1 failed / 2113 passed)"
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Aggregate status job fails because the two jobs above failed"
+    }
+  ],
+  "key_errors": [
+    "gqa_compiled_model_test.cpp(2749): error: Value of: ex.what() Expected: has substring \"GQA root section claims\" Actual: \"Check 'size <= reader.remaining()' failed at ...npuw\\orc.cpp:398:\\nORC section size exceeds available stream data\\n\"",
+    "gqa_compiled_model_test.cpp(2775): error: Value of: ex.what() Expected: has substring \"GQA META section exceeds GQA root section\" Actual: \"Check 'size <= reader.remaining()' failed at ...npuw\\orc.cpp:398:\\nORC section size exceeds available stream data\\n\"",
+    "[  FAILED  ] GQACompiledModelTest.ImportRejectsORCGQARootOverrunningStream / GQACompiledModelTest.ImportRejectsORCGQAMetaOverrunningRoot (2 FAILED TESTS)",
+    "FAILED test_tf2_keras_lstm.py::TestKerasLSTM::test_keras_lstm_flags_float32[... 'dropouts': (0.1, 0.3), 'units': 3, 'activation': 'relu', 'recurrent_activation': 'tanh', 'flags': True] AssertionError: Comparing with Framework failed (ie 2.9388776 vs tf 2.922666; ie -18.680182 vs tf -19.223927)"
+  ],
+  "root_cause": "Two independent failures, neither caused by the PR under test (#40557 only changes tools/ovc logger.py and its unit test). (1) NPU unit tests: the failing message is byte-for-byte the signature already recorded for PR #38201 (run 47102286801): an ORC reader bounds check (orc.cpp:398, size <= reader.remaining()) throws before the GQA-level checks that the two ImportRejectsORC tests expect. That check does not exist in master (src/plugins/intel_npu/src/plugin/npuw/orc.cpp has no such string at 742006cf), and the merge-queue group for #40557 is stacked on a preceding queue entry (branch base aa4dbf2), so the ORC change from #38201 was evidently in the stacked merge commit. The commits could not be read (GitHub MCP integrity filter), so attribution to the stacked #38201 change is inferred from the identical error text plus absence on master. Deterministic, so a plain rerun of the same merge group will fail again. (2) TensorFlow Layer Tests: a single parametrization of test_keras_lstm_flags_float32 (relu LSTM with dropouts 0.1/0.3) drifted by ~0.5 absolute on one element versus TensorFlow; all other 2113 tests passed. Same known flaky signature a284d27dfee44614 (13 prior hits on unrelated PRs, not on the OVC/logger path).",
+  "reproduction_steps": "NPU: build ov_npu_unit_tests from a tree containing PR #38201 and run: ov_npu_unit_tests --gtest_filter='GQACompiledModelTest.ImportRejectsORC*'. TF flake: pytest tests/layer_tests/tensorflow2_keras_tests/test_tf2_keras_lstm.py -k test_keras_lstm_flags_float32 (intermittent; may need repeats).",
+  "recommended_actions": [
+    "Do not change PR #40557; its diff is limited to tools/ovc logger code and is unrelated to both failures.",
+    "Resolve the NPU failure in the PR that introduces the ORC check (#38201): update the expected substrings at gqa_compiled_model_test.cpp:2749 and :2775 or make the GQA root/META checks run before the generic ORC check.",
+    "After the offending queue entry is fixed or removed, re-queue #40557 so its merge group is rebuilt without the ORC change; also expect the known TF LSTM flake to clear on a retry.",
+    "Stabilise test_keras_lstm_flags_float32 (seed RNGs / avoid stochastic dropout, or loosen the relu LSTM tolerance); it has now failed 14 times."
+  ],
+  "prevention_strategies": "Require NPU unit tests (ov_npu_unit_tests --gtest_filter='GQACompiledModelTest.*') to pass on the PR branch before queueing changes in src/plugins/intel_npu/src/plugin/npuw. Track the known-flaky Keras LSTM layer test with a ticket or quarantine it.",
+  "historical_context": "NPU signature 958ee1d14ae6e959 first seen in run 47102286801 (PR #38201, ~30 minutes earlier); this is its second occurrence and the first collateral failure on a different PR. TF signature a284d27dfee44614 (test_keras_lstm_flags_float32 flake) has 13 earlier occurrences since 2026-08-27, always cleared on retry with no PR change."
+}
