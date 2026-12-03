@@ -10,7 +10,6 @@
 #include <deque>
 #include <limits>
 #include <memory>
-#include <numeric>
 #include <string>
 #include <tuple>
 #include <unordered_set>
@@ -715,6 +714,81 @@ void register_grouped_matmul_decomposition(ov::pass::Manager& manager,
     });
     manager.register_pass<ov::pass::ConvertGroupedMatMul2Dx3DToMatMul>();
 }
+
+// True when data depends on a layer that ScaleDownSingleLayer scales, so it carries an activations scaling scale-up.
+// Normalizations consume the scale-up (EliminateScalarMul), and LPT moves no dequantization through (Log)Softmax.
+bool depends_on_scaled_layer(const ov::Output<ov::Node>& data) {
+    bool found = false;
+    std::unordered_set<ov::Node*> visited;
+    ov::op::util::visit_path(
+        data.get_node(),
+        visited,
+        [&found](ov::Node* node) {
+            found = found || ov::is_type_any_of<ov::op::v0::MatMul, ov::op::v1::Convolution, ov::op::internal::MOECompressed>(node);
+        },
+        [&found](ov::Node* node) {
+            return found ||
+                   ov::is_type_any_of<ov::op::util::ShapeOfBase,
+                                      ov::op::internal::RMS,
+                                      ov::op::v6::MVN,
+                                      ov::op::v12::GroupNormalization,
+                                      ov::op::v1::Softmax,
+                                      ov::op::v8::Softmax,
+                                      ov::op::v5::LogSoftmax>(node) ||
+                   (ov::is_type<ov::op::v0::Convert>(node) && !node->get_input_element_type(0).is_real());
+        });
+    return found;
+}
+
+// AddTransformation callback of the activations scaling LPT run; true keeps the Add as it is.
+// Moving S * (y - SH) below the Add folds Z = S * SH / S_x into the other input x, and f16 rounds x at |Z|. Only
+// scale-ups may move: not an integer mask with a zero point (T5: (Convert(mask) - 1) * 65504 erases the position bias),
+// nor unscaled float data with max|Z| > 64 (float masks).
+bool keep_add_out_of_activations_scaling(const std::shared_ptr<const ov::Node>& add, ov::element::Type infer_precision) {
+    using namespace ov::pass::low_precision;
+    const auto dq0 = NetworkHelper::getDequantization(add, {infer_precision}, 0);
+    const auto dq1 = NetworkHelper::getDequantization(add, {infer_precision}, 1);
+    if (dq0.empty() && dq1.empty()) {
+        return false;
+    }
+
+    // The input whose scale moves, picked as EltwiseBaseTransformation::getNotEmpty() does with updatePrecisions = false.
+    const bool in0_const = ov::is_type<ov::op::v0::Constant>(dq0.data.get_node());
+    const bool has_const = in0_const || ov::is_type<ov::op::v0::Constant>(dq1.data.get_node());
+    const bool low0 = !dq0.empty() && dq0.isLowPrecision();
+    const bool low1 = !dq1.empty() && dq1.isLowPrecision();
+    size_t moved_port = 1;
+    if (has_const) {
+        moved_port = in0_const ? 1 : 0;
+    } else if (low0 != low1) {
+        moved_port = low0 ? 0 : 1;
+    } else if (!dq0.empty() && dq1.empty()) {
+        moved_port = 0;
+    }
+    const auto& moved = (moved_port == 0) ? dq0 : dq1;
+    const auto& other = (moved_port == 0) ? dq1 : dq0;
+
+    const auto convert = moved.convert != nullptr ? moved.convert : ov::as_type_ptr<ov::op::v0::Convert>(moved.data.get_node_shared_ptr());
+    if (convert != nullptr && !convert->get_input_element_type(0).is_real()) {
+        return has_const || moved.subtract != nullptr;  // integer data moves only as a pure rescale of another activation
+    }
+    if (moved.subtract == nullptr || depends_on_scaled_layer(moved.data)) {
+        return false;
+    }
+
+    // Z folded element-wise as AddTransformation folds it (per-channel constants broadcast)
+    using ov::op::util::make_try_fold;
+    const auto [zero_point, scale] = NetworkHelper::createEmptyValues(moved, ov::element::f32);
+    const auto other_scale = std::get<1>(NetworkHelper::createEmptyValues(other, ov::element::f32));
+    const auto folded_zero_point =
+        ov::as_type_ptr<ov::op::v0::Constant>(make_try_fold<ov::op::v1::Divide>(make_try_fold<ov::op::v1::Multiply>(zero_point, scale), other_scale));
+    OPENVINO_ASSERT(folded_zero_point != nullptr, "The zero point folded into ", add->get_friendly_name(), " is not a constant");
+    constexpr float kMaxFoldedZeroPoint = 64.0F;  // heuristic: the 0.02 test tolerance first fails at 100
+    const auto values = folded_zero_point->cast_vector<float>();
+    return std::any_of(values.begin(), values.end(), [](float z) {
+        return std::abs(z) > kMaxFoldedZeroPoint;
+    });
+}
 }  // namespace
 
 bool TransformationsPipeline::fuse_type_to_convert(const std::shared_ptr<ov::Node>& node, const precisions_map& precisions) {
@@ -983,134 +1057,9 @@ void TransformationsPipeline::apply_activation_scaling_transformations(const std
     float activations_scale_factor = config.get_activations_scale_factor();
 
     if (activations_scale_factor > 0.F && infer_precision == ov::element::f16) {
-        using namespace ov::pass::low_precision;
-
-        // Only the scale-ups of activations scaling may move through an Add. AddTransformation moves S * (y - SH) of one
-        // input below the Add and turns the other input into S_x / S * (x - SH_x - Z), Z = S * SH / S_x (a constant input
-        // becomes a zero point), which f16 rounds by up to about |Z| / 1000. The Add is kept when the moved branch
-        //   (a) is integer/boolean data with a zero point or a constant other input, e.g. the T5 mask
-        //       (Convert(mask) - 1) * 65504, which would erase the position bias;
-        //   (b) meets a constant, or (c) has max|Z| > 64 (heuristic: the 0.02 test tolerance fails at 100), while no
-        //       scaled layer (MatMul, Convolution, MOECompressed) feeds its data. Kept, it is no dequantization for the
-        //       next Add, which then moves the scale-up of its other input.
-        // With a constant other input b, a scalar scale S >= 1 still moves when only normalizations (or ShapeOf) take the
-        // Add, also through Reshape, Squeeze, Unsqueeze or Transpose: no Add follows, LPT moves S through those ops, and
-        // EliminateScalarMul removes S, so a normalization takes y + b / S instead of S * y + b, which can overflow f16.
-        // Data fed by a scaled layer carries a scale-up whose zero point is an activation bias, so it may move. Data behind
-        // a normalization or (Log)Softmax carries none: the normalization consumes the scale-up (EliminateScalarMul), and
-        // LPT moves no dequantization through (Log)Softmax.
         // ActivationsScaling copies this PassConfig into its LPT run.
-        const auto depends_on_scaled_layer = [](const ov::Output<ov::Node>& data) {
-            bool found = false;
-            std::unordered_set<ov::Node*> visited;
-            ov::op::util::visit_path(
-                data.get_node(),
-                visited,
-                [&found](ov::Node* node) {
-                    found = found || ov::is_type_any_of<ov::op::v0::MatMul, ov::op::v1::Convolution, ov::op::internal::MOECompressed>(node);
-                },
-                // Shapes, integer data and the output of a normalization or (Log)Softmax carry no scale-up.
-                [&found](ov::Node* node) {
-                    return found ||
-                           ov::is_type_any_of<ov::op::util::ShapeOfBase,
-                                              ov::op::internal::RMS,
-                                              ov::op::v6::MVN,
-                                              ov::op::v12::GroupNormalization,
-                                              ov::op::v1::Softmax,
-                                              ov::op::v8::Softmax,
-                                              ov::op::v5::LogSoftmax>(node) ||
-                           (ov::is_type<ov::op::v0::Convert>(node) && !node->get_input_element_type(0).is_real());
-                });
-            return found;
-        };
-        // The moved scale is a scalar >= 1 and every consumer of the Add, followed through the data input of Reshape, Squeeze,
-        // Unsqueeze and Transpose (LPT moves the scale through them), is the data input of a normalization or ShapeOf, also
-        // through a Convert: EliminateScalarMul removes the scale there.
-        const auto scale_eliminated_below = [](const std::shared_ptr<const ov::Node>& add, const FakeQuantizeDequantization& moved) {
-            const auto& scale = moved.multiplyConstant;
-            if (scale == nullptr || ov::shape_size(scale->get_shape()) != 1 || scale->cast_vector<float>()[0] < 1.0F) {
-                return false;
-            }
-            const auto takes_scale = [](const ov::Input<ov::Node>& input) {
-                return input.get_index() == 0 &&
-                       ov::is_type_any_of<ov::op::internal::RMS, ov::op::v6::MVN, ov::op::v12::GroupNormalization, ov::op::util::ShapeOfBase>(input.get_node());
-            };
-            const auto add_consumers = add->get_output_target_inputs(0);
-            std::vector<ov::Input<ov::Node>> consumers(add_consumers.begin(), add_consumers.end());
-            while (!consumers.empty()) {
-                const auto input = consumers.back();
-                consumers.pop_back();
-                const auto* node = input.get_node();
-                if (input.get_index() == 0 &&
-                    ov::is_type_any_of<ov::op::v1::Reshape, ov::op::v0::Squeeze, ov::op::v0::Unsqueeze, ov::op::v1::Transpose>(node)) {
-                    for (const auto& next : node->get_output_target_inputs(0)) {
-                        consumers.push_back(next);
-                    }
-                } else if (ov::is_type<ov::op::v0::Convert>(node)) {
-                    const auto convert_consumers = node->get_output_target_inputs(0);
-                    if (!std::all_of(convert_consumers.begin(), convert_consumers.end(), takes_scale)) {
-                        return false;
-                    }
-                } else if (!takes_scale(input)) {
-                    return false;
-                }
-            }
-            return true;
-        };
-        pass_config->set_callback<AddTransformation>([&infer_precision, depends_on_scaled_layer, scale_eliminated_below](
-                                                         const std::shared_ptr<const ov::Node>& node) -> bool {
-            const auto dq0 = NetworkHelper::getDequantization(node, {infer_precision}, 0);
-            const auto dq1 = NetworkHelper::getDequantization(node, {infer_precision}, 1);
-            if (dq0.empty() && dq1.empty()) {
-                return false;
-            }
-
-            const bool in0_const = ov::is_type<ov::op::v0::Constant>(dq0.data.get_node());
-            const bool in1_const = ov::is_type<ov::op::v0::Constant>(dq1.data.get_node());
-            size_t moved_port = 0;
-            if (in0_const || in1_const) {
-                moved_port = in0_const ? 1 : 0;
-            } else if (!dq0.empty() && dq1.empty()) {
-                moved_port = 0;
-            } else {
-                moved_port = 1;
-            }
-            const auto& moved = (moved_port == 0) ? dq0 : dq1;
-            const auto& other = (moved_port == 0) ? dq1 : dq0;
-
-            if ((in0_const || in1_const) && scale_eliminated_below(node, moved)) {
-                return false;
-            }
-            const auto convert =
-                moved.convert != nullptr ? moved.convert
-                                         : ov::as_type_ptr<ov::op::v0::Convert>(moved.data.get_node_shared_ptr());
-            if (convert != nullptr && !convert->get_input_element_type(0).is_real()) {
-                return in0_const || in1_const || moved.subtract != nullptr;
-            }
-            if (in0_const || in1_const) {
-                return !depends_on_scaled_layer(moved.data);
-            }
-            if (moved.subtract == nullptr || depends_on_scaled_layer(moved.data)) {
-                return false;
-            }
-
-            // max|Z|, Z = S * SH / S_x folded element-wise as AddTransformation folds it (per-channel constants broadcast)
-            using ov::op::util::make_try_fold;
-            const auto [zero_point, scale] = NetworkHelper::createEmptyValues(moved, ov::element::f32);
-            const auto other_scale = std::get<1>(NetworkHelper::createEmptyValues(other, ov::element::f32));
-            const auto abs_folded_zero_point =
-                make_try_fold<ov::op::v0::Abs>(make_try_fold<ov::op::v1::Divide>(make_try_fold<ov::op::v1::Multiply>(zero_point, scale), other_scale));
-            const auto& shape = abs_folded_zero_point->get_output_shape(0);
-            if (ov::shape_size(shape) == 0) {
-                return false;
-            }
-            std::vector<int64_t> axes(shape.size());
-            std::iota(axes.begin(), axes.end(), 0);
-            const auto max_folded_zero_point = ov::as_type_ptr<ov::op::v0::Constant>(
-                make_try_fold<ov::op::v1::ReduceMax>(abs_folded_zero_point, ov::op::v0::Constant::create(ov::element::i64, ov::Shape{axes.size()}, axes), false));
-            OPENVINO_ASSERT(max_folded_zero_point != nullptr, "The zero point folded into ", node->get_friendly_name(), " is not a constant");
-            constexpr float kMaxFoldedZeroPoint = 64.0F;
-            return max_folded_zero_point->cast_vector<float>()[0] > kMaxFoldedZeroPoint;
+        pass_config->set_callback<ov::pass::low_precision::AddTransformation>([infer_precision](const std::shared_ptr<const ov::Node>& add) {
+            return keep_add_out_of_activations_scaling(add, infer_precision);
         });
 
         manager.register_pass<ov::pass::ActivationsScaling>(activations_scale_factor, infer_precision);
