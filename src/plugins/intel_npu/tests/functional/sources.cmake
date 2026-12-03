@@ -95,6 +95,7 @@ set(OV_NPU_FUNCTIONAL_TEST_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/internal/backend/zero_infer_request_tests.cpp
     ${CMAKE_CURRENT_LIST_DIR}/internal/backend/zero_tensor_tests.cpp
     ${CMAKE_CURRENT_LIST_DIR}/internal/backend/zero_variable_state_tests.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/internal/blob_format/compiler_schedules_sections.cpp
     ${CMAKE_CURRENT_LIST_DIR}/internal/compiler_adapter/compile_log_level.cpp
     ${CMAKE_CURRENT_LIST_DIR}/internal/compiler_adapter/parser_factory.cpp
     ${CMAKE_CURRENT_LIST_DIR}/internal/compiler_adapter/vcl_allocator_test.cpp
