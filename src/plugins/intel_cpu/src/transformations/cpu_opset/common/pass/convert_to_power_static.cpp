@@ -6,8 +6,6 @@
 
 #include <cstdint>
 #include <memory>
-#include <sstream>
-#include <string>
 #include <type_traits>
 #include <vector>
 
@@ -42,7 +40,6 @@
 #include "transformations/rt_info/dequantization_node.hpp"
 #include "transformations/rt_info/disable_precision_conversion.hpp"
 #include "utils/general_utils.h"
-#include "utils/rt_info/memory_formats_attribute.hpp"
 
 namespace {
 
