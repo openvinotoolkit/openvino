@@ -53,6 +53,11 @@ protected:
         args.insert({DNNL_ARG_DST, output.get_onednn_grouped_memory(_pd.dst_desc(0), offsets)});
 
         const auto& prim = instance.get_impl_params()->typed_desc<grouped_matmul>();
+        if (prim->rows_per_token > 0) {
+            const auto rows = instance.get_input_layout(grouped_matmul::GroupedMatmulInputIdx::INPUT).get_shape()[0];
+            const auto hint = static_cast<int32_t>(rows / prim->rows_per_token);
+            args.insert({DNNL_ARG_HINT_MAX_GROUP_SIZE, dnnl::memory(dnnl::memory::desc::host_scalar(dnnl::memory::data_type::s32), hint)});
+        }
         if (prim->compressed_weights) {
             // scale/zp are attached as extra dependencies after the 3 regular inputs.
             size_t idx = grouped_matmul::GroupedMatmulInputIdx::OFFSETS + 1;
