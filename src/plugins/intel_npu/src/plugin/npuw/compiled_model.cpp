@@ -2012,7 +2012,7 @@ void ov::npuw::CompiledModel::finalize_weights_bank() {
                     continue;  // host-side closure
                 }
                 ov::AnyMap params;
-                if (!this->is_read_by_host_closure(idx, tidx) && ov::npuw::util::starts_with(preferred_device, "NPU")) {
+                if (!this->is_read_by_host(idx, tidx) && ov::npuw::util::starts_with(preferred_device, "NPU")) {
                     params.insert(ov::intel_npu::tensor_type(ov::intel_npu::TensorType::INPUT));
                 }
                 comp_model_desc.closure.unsafe_get().closure_uid[tidx] =
@@ -3011,7 +3011,7 @@ bool ov::npuw::CompiledModel::unpack_required(const std::size_t idx, const std::
     return (closure.get_element_type() != iport.get_element_type());
 }
 
-bool ov::npuw::CompiledModel::is_read_by_host_closure(const std::size_t idx, const std::size_t cidx) const {
+bool ov::npuw::CompiledModel::is_read_by_host(const std::size_t idx, const std::size_t cidx) const {
     // True if the host reads this closure at inference time (host gather source, quantized gather source, or CPU
     // unpack because the closure type differs from the function's port type); such weights must stay cacheable.
     auto& comp_model_desc = m_compiled_submodels.at(idx);

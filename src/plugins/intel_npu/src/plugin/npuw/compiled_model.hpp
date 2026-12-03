@@ -204,7 +204,7 @@ private:
 
     // API for easily create and manage NPUW infer-requests (promoted to ICompiledModel_v0)
 
-    bool is_read_by_host_closure(const std::size_t idx, const std::size_t cidx) const;
+    bool is_read_by_host(const std::size_t idx, const std::size_t cidx) const;
     bool is_host_write_gather_closure(const std::size_t idx, const std::size_t cidx) const;
     bool unpack_required(const std::size_t idx) const;
     bool unpack_required(const std::size_t idx, const std::size_t cidx) const;

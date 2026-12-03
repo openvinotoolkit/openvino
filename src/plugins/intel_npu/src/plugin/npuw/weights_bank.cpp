@@ -113,6 +113,8 @@ static void merge_tensor_params(std::optional<ov::AnyMap>& stored_params,
     // host.
     const auto tensor_type = ov::intel_npu::tensor_type.name();
     if (new_params.count(tensor_type) == 0) {
+        LOG_WARN("Removing intel_npu::tensor_type from stored_params for device: "
+                 << alloc_device << " will not affect the existing allocations that have already been made");
         stored_params->erase(tensor_type);
     } else {
         // If the stored_params hasn't had the parameter from the very beginning,
@@ -203,9 +205,9 @@ static void appendStat(Bank::Statistics& stat, const TensorToAllocate& st) {
 
 static bool wc_weights_requested() {
     static const bool enabled = [] {
-        // NPUW_WC_WEIGHTS=1 allocates NPU-only weights write-combined, i.e. not snooped by the NPU.
+        // OPENVINO_NPUW_WC_WEIGHTS=1 allocates NPU-only weights write-combined, i.e. not snooped by the NPU.
         // Default value or absent is write-combined enabled (1).
-        const char* v = std::getenv("NPUW_WC_WEIGHTS");
+        const char* v = std::getenv("OPENVINO_NPUW_WC_WEIGHTS");
         if (v == nullptr) {
             // turn on by default
             return true;
