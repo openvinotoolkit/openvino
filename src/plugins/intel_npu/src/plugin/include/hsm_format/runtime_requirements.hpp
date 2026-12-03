@@ -4,11 +4,11 @@
 
 #pragma once
 
-#include "../hsm_format/cre.hpp"
-#include "../hsm_format/isection_instance_evaluator.hpp"
-#include "../hsm_format/isection_type_evaluator.hpp"
-#include "../hsm_format/single_section_instance_evaluator.hpp"
+#include "hsm_format/cre.hpp"
 #include "hsm_format/isection.hpp"
+#include "hsm_format/isection_instance_evaluator.hpp"
+#include "hsm_format/isection_type_evaluator.hpp"
+#include "hsm_format/single_section_instance_evaluator.hpp"
 
 namespace intel_npu {
 

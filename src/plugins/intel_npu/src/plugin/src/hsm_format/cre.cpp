@@ -61,6 +61,7 @@ bool is_close_special_token(const std::shared_ptr<CREToken>& candidate) {
  *   * FALSE AND FALSE = FALSE
  *   * FALSE AND UNKNOWN = FALSE
  *   * UNKNOWN AND UNKNOWN = UNKNOWN
+ * @note This is an application of three-valued logic
  */
 ov::CompatibilityCheck and_function(const ov::CompatibilityCheck a, const ov::CompatibilityCheck b) {
     switch (a) {
@@ -120,6 +121,7 @@ ov::CompatibilityCheck and_function(const ov::CompatibilityCheck a, const ov::Co
  *   * FALSE OR FALSE = FALSE
  *   * FALSE OR UNKNOWN = UNKNOWN
  *   * UNKNOWN OR UNKNOWN = UNKNOWN
+ * @note This is an application of three-valued logic
  */
 ov::CompatibilityCheck or_function(const ov::CompatibilityCheck a, const ov::CompatibilityCheck b) {
     switch (a) {
@@ -176,6 +178,7 @@ ov::CompatibilityCheck or_function(const ov::CompatibilityCheck a, const ov::Com
  *   * NOT TRUE = FALSE
  *   * NOT FALSE = TRUE
  *   * NOT UNKNOWN = UNKNOWN
+ * @note This is an application of three-valued logic
  */
 ov::CompatibilityCheck not_function(const ov::CompatibilityCheck a) {
     switch (a) {

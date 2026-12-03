@@ -4,11 +4,11 @@
 
 #include "hsm_format/compiler_schedule_instance_evaluator.hpp"
 
+#include "intel_npu/compat_string_parser.hpp"
+
 namespace {
 
 constexpr size_t LIST_DELIMITERS_SIZE = 2;
-constexpr char LIST_START_DELIMITER = '[';
-constexpr char LIST_END_DELIMITER = ']';
 
 /**
  * @brief Allows "std::make_shared" to call the protected constructor
@@ -57,8 +57,9 @@ CompilerScheduleInstanceEvaluator::CompilerScheduleInstanceEvaluator(
 }
 
 ov::CompatibilityCheck CompilerScheduleInstanceEvaluator::evaluate(std::string_view runtime_requirements) const {
-    if (runtime_requirements.size() >= LIST_DELIMITERS_SIZE && runtime_requirements.front() == LIST_START_DELIMITER &&
-        runtime_requirements.back() == LIST_END_DELIMITER) {
+    if (runtime_requirements.size() >= LIST_DELIMITERS_SIZE &&
+        runtime_requirements.front() == compat::LIST_START_DELIMITER &&
+        runtime_requirements.back() == compat::LIST_END_DELIMITER) {
         runtime_requirements = runtime_requirements.substr(1, runtime_requirements.size() - 2);
     }
     if (runtime_requirements.empty()) {

@@ -7,6 +7,7 @@
 #include <inttypes.h>
 
 #include "intel_npu/common/itt.hpp"
+#include "intel_npu/compat_string_parser.hpp"
 #include "intel_npu/utils/tensor_decryption.hpp"
 #include "intel_npu/utils/utils.hpp"
 
@@ -20,8 +21,6 @@ constexpr std::string_view NEW_PAGE_ALIGNED_BUFFER_MESSAGE =
 constexpr std::string_view NULL_GRAPH_MESSAGE = "The section's code cannot operate on a null \"graph\" object";
 constexpr std::string_view SECTION_TOO_SHORT_MESSAGE = "The given section is too short";
 constexpr size_t SIZE_OF_INIT_SCHEDULE_SIZE = sizeof(uint64_t);
-constexpr char LIST_START_DELIMITER = '[';
-constexpr char LIST_END_DELIMITER = ']';
 
 constexpr size_t NUMBER_OF_INITS_SIZE = sizeof(uint16_t);
 constexpr size_t MINIMUM_INIT_SCHEDULES_SECTION_SIZE = NUMBER_OF_INITS_SIZE;
@@ -150,9 +149,9 @@ std::optional<std::string> ELFMainScheduleSection::get_individual_runtime_requir
     const auto* graph = std::get_if<std::shared_ptr<IGraph>>(&m_graph_or_schedule);
     OPENVINO_ASSERT(graph, INVALID_STATE_MESSAGE);
     std::optional<std::string_view> requirements = (*graph)->get_compatibility_descriptor();
-    return requirements.has_value()
-               ? std::make_optional(LIST_START_DELIMITER + std::string(requirements.value()) + LIST_END_DELIMITER)
-               : std::nullopt;
+    return requirements.has_value() ? std::make_optional(compat::LIST_START_DELIMITER +
+                                                         std::string(requirements.value()) + compat::LIST_END_DELIMITER)
+                                    : std::nullopt;
 }
 
 ELFInitSchedulesSection::ELFInitSchedulesSection(
