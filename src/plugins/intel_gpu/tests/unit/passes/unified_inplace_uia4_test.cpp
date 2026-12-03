@@ -299,6 +299,105 @@ TEST_F(pool_fixture, P9_pinning_guard_refuses_oversized_blocks_to_long_lived_dyn
     EXPECT_EQ(handle_of(a), handle_of(b));
 }
 
+// Pinning guard refinement (later-tenant exemption). A long-lived dynamic request that sits in a hole between existing tenants of an oversized block does not
+// extend the occupied span of the block: refusing it would add a block while the old one stays alive (sd15unet skip connections).
+TEST_F(pool_fixture, P10a_pinning_guard_accepts_oversized_block_when_a_later_tenant_exists) {
+    auto run = [&](bool guard) {
+        ExecutionConfig cfg = get_test_default_config(eng);
+        cfg.set_property(ov::intel_gpu::enable_dynamic_pinning_guard(guard));
+        memory_pool pool(eng, cfg);
+        const auto early = req(1, 0, 0, 3);
+        auto a = get(pool, flat(48), 1, &early, /*dyn=*/true);
+        const auto late = req(2, 0, 95, 99);
+        auto z = get(pool, flat(48), 2, &late, true);
+        EXPECT_EQ(handle_of(a), handle_of(z)) << "setup: the two tenants share the block";
+        // long lived (80 > 100/8), 32/48 passes the 0.5 threshold, 48 > 32 * 9/8: the plain guard refuses the block
+        const auto longlived = req(3, 0, 10, 90);
+        auto r = get(pool, flat(32), 3, &longlived, true);
+        return std::make_pair(handle_of(a) == handle_of(r), pool.get_non_padded_pool_size());
+    };
+    const auto off = run(false);
+    const auto on = run(true);
+    EXPECT_TRUE(off.first);
+    EXPECT_EQ(off.second, 1u);
+    EXPECT_TRUE(on.first) << "guard on: a request with a later tenant must take the block (a new block would be a pure net increase)";
+    EXPECT_EQ(on.second, off.second) << "guard on must not add a block over guard off here";
+}
+
+TEST_F(pool_fixture, P10b_pinning_guard_still_refuses_request_that_extends_the_block_span) {
+    // Qwen3 SDPA 4K shape: a long tensor placed after the existing users of the block would pin it while later short-lived tenants arrive.
+    auto run = [&](bool guard) {
+        ExecutionConfig cfg = get_test_default_config(eng);
+        cfg.set_property(ov::intel_gpu::enable_dynamic_pinning_guard(guard));
+        memory_pool pool(eng, cfg);
+        const auto early = req(1, 0, 0, 3);
+        auto a = get(pool, flat(48), 1, &early, true);
+        const auto longlived = req(2, 0, 10, 90);
+        auto r = get(pool, flat(32), 2, &longlived, true);
+        const auto t1 = req(3, 0, 20, 22);
+        auto s1 = get(pool, flat(32), 3, &t1, true);
+        const auto t2 = req(4, 0, 30, 32);
+        auto s2 = get(pool, flat(48), 4, &t2, true);
+        return std::make_tuple(handle_of(a) == handle_of(r), handle_of(a) == handle_of(s1), handle_of(a) == handle_of(s2), pool.get_non_padded_pool_size());
+    };
+    const auto off = run(false);
+    EXPECT_TRUE(std::get<0>(off));
+    EXPECT_FALSE(std::get<1>(off));
+    EXPECT_FALSE(std::get<2>(off));
+    EXPECT_EQ(std::get<3>(off), 3u) << "guard off: 48 + 32 + 48";
+    const auto on = run(true);
+    EXPECT_FALSE(std::get<0>(on)) << "the long lived request does not pin the shared block";
+    EXPECT_TRUE(std::get<1>(on));
+    EXPECT_TRUE(std::get<2>(on));
+    EXPECT_EQ(std::get<3>(on), 2u) << "guard on: 48 shared by the later tenants + 32";
+}
+
+TEST_F(pool_fixture, P10c_pinning_guard_exemption_needs_a_later_tenant_with_known_intervals) {
+    ExecutionConfig cfg = get_test_default_config(eng);
+    cfg.set_property(ov::intel_gpu::enable_dynamic_pinning_guard(true));
+    {   // a tenant only after the request is enough: the block is already occupied past the end of the request
+        memory_pool pool(eng, cfg);
+        const auto late = req(1, 0, 95, 99);
+        auto z = get(pool, flat(48), 1, &late, true);
+        const auto longlived = req(2, 0, 10, 90);
+        auto r = get(pool, flat(32), 2, &longlived, true);
+        EXPECT_EQ(handle_of(z), handle_of(r));
+    }
+    {   // a later tenant that lives forever is still a tenant after the request
+        memory_pool pool(eng, cfg);
+        const auto early = req(1, 0, 0, 3);
+        auto a = get(pool, flat(48), 1, &early, true);
+        const auto forever = req(2, 0, 95, 0, true, /*inf=*/true);
+        auto z = get(pool, flat(48), 2, &forever, true);
+        EXPECT_EQ(handle_of(a), handle_of(z));
+        const auto longlived = req(3, 0, 10, 90);
+        auto r = get(pool, flat(32), 3, &longlived, true);
+        EXPECT_EQ(handle_of(a), handle_of(r));
+    }
+    {   // a request with an infinite death never gets the exemption
+        memory_pool pool(eng, cfg);
+        const auto early = req(1, 0, 0, 3);
+        auto a = get(pool, flat(48), 1, &early, true);
+        const auto late = req(2, 0, 95, 99);
+        auto z = get(pool, flat(48), 2, &late, true);
+        const auto forever = req(3, 0, 10, 0, true, /*inf=*/true);
+        auto r = get(pool, flat(32), 3, &forever, true);
+        EXPECT_NE(handle_of(a), handle_of(r));
+        (void)z;
+    }
+    {   // an exempted request must still respect the 0.5 utilisation threshold and overlaps: here it overlaps a tenant, so it cannot take the block
+        memory_pool pool(eng, cfg);
+        const auto early = req(1, 0, 0, 3);
+        auto a = get(pool, flat(48), 1, &early, true);
+        const auto late = req(2, 0, 95, 99);
+        auto z = get(pool, flat(48), 2, &late, true);
+        const auto longlived = req(3, 0, 2, 96);  // overlaps both tenants
+        auto r = get(pool, flat(32), 3, &longlived, true);
+        EXPECT_NE(handle_of(a), handle_of(r));
+        (void)z;
+    }
+}
+
 // ===================================================================================================================================
 // graph level
 // ===================================================================================================================================
