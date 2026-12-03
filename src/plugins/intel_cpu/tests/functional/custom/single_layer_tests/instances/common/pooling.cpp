@@ -353,6 +353,24 @@ INSTANTIATE_TEST_SUITE_P(smoke_AvgPoolV14_CPU_5D_NotOptimized, AvgPoolingV14Laye
 // 333
 
 #endif
+
+// Dynamic dilated MaxPool: kernel 2 with dilation 64 spans 65 values, more than the 64-wide dummy input used to
+// pick the primitive. Shape inference of that dummy input used to reject it, so compile_model() failed.
+const std::vector<maxPoolV8SpecificParams> paramsMaxV84D_DilatedKernelOverDummy = {
+        maxPoolV8SpecificParams{ {2, 2}, {64, 64}, {64, 64}, {0, 0}, {0, 0},
+                                 ov::element::Type_t::i32, 0,
+                                 ov::op::RoundingType::FLOOR, ov::op::PadType::EXPLICIT },
+};
+
+INSTANTIATE_TEST_SUITE_P(smoke_MaxPoolV8_CPU_4D_DilatedKernelOverDummy, MaxPoolingV8LayerCPUTest,
+                         ::testing::Combine(
+                                 ::testing::ValuesIn(paramsMaxV84D_DilatedKernelOverDummy),
+                                 ::testing::Values(InputShape{ {-1, 1, -1, -1}, {{1, 1, 129, 129}, {1, 1, 65, 65}} }),
+                                 ::testing::Values(ElementType::f32),
+                                 ::testing::Values(CPUSpecificParams{{}, {}, {"ref_any"}, "ref_any"}),
+                                 ::testing::Values(CPUTestUtils::empty_plugin_config)),
+                         MaxPoolingV8LayerCPUTest::getTestCaseName);
+
 }  // namespace Pooling
 }  // namespace test
 }  // namespace ov

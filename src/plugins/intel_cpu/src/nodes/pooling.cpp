@@ -327,7 +327,9 @@ void Pooling::getSupportedDescriptors() {
         auto inDims = inShape.getStaticDims();
         for (size_t i = 0; i < inDims.size() - 2; i++) {
             if (origDims[i + 2] == Shape::UNDEFINED_DIM) {
-                inDims[i + 2] = std::min<Dim>(origMaxDims[i + 2], std::max<Dim>(inDims[i + 2], poolingAttrs.kernel[i]));
+                // The dummy input must hold the dilated kernel, or shape inference rejects it.
+                const auto dilatedKernel = (poolingAttrs.kernel[i] - 1) * poolingAttrs.dilation[i] + 1;
+                inDims[i + 2] = std::min<Dim>(origMaxDims[i + 2], std::max<Dim>(inDims[i + 2], dilatedKernel));
             }
         }
         inShape = Shape(inDims);
