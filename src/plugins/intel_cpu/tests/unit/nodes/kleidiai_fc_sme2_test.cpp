@@ -3,8 +3,16 @@
 //
 #include <gtest/gtest.h>
 
+#include "openvino/core/model.hpp"
+#include "openvino/op/constant.hpp"
+#include "openvino/op/matmul.hpp"
+#include "openvino/op/parameter.hpp"
+#include "openvino/op/relu.hpp"
+#include "openvino/runtime/core.hpp"
+
 #include <algorithm>
 #include <cmath>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <string_view>
@@ -74,36 +82,40 @@ TEST(KleidiAIFCRegression, DefaultFP32ImplementationPrioritizesKleidiAIOverACL) 
     }
 
     ov::intel_cpu::FCAttrs attrs;
+    using ov::intel_cpu::ARG_BIAS;
+    using ov::intel_cpu::ARG_DST;
+    using ov::intel_cpu::ARG_SRC;
+    using ov::intel_cpu::ARG_WEI;
     ov::intel_cpu::MemoryDescArgs descs;
-    descs[ov::intel_cpu::ARG_SRC] =
+    descs[ARG_SRC] =
         std::make_shared<ov::intel_cpu::CpuBlockedMemoryDesc>(ov::element::f32, ov::intel_cpu::Shape({2, 64}));
-    descs[ov::intel_cpu::ARG_WEI] =
+    descs[ARG_WEI] =
         std::make_shared<ov::intel_cpu::CpuBlockedMemoryDesc>(ov::element::f32, ov::intel_cpu::Shape({17, 64}));
-    descs[ov::intel_cpu::ARG_BIAS] = std::make_shared<ov::intel_cpu::EmptyMemoryDesc>();
-    descs[ov::intel_cpu::ARG_DST] =
+    descs[ARG_BIAS] = std::make_shared<ov::intel_cpu::EmptyMemoryDesc>();
+    descs[ARG_DST] =
         std::make_shared<ov::intel_cpu::CpuBlockedMemoryDesc>(ov::element::f32, ov::intel_cpu::Shape({2, 17}));
 
     const auto& implementations = ov::intel_cpu::getImplementations<ov::intel_cpu::FCAttrs>();
-    const auto hasImplementation = [&](const char* name) {
-        return std::any_of(implementations.begin(), implementations.end(), [&](const auto& implementation) {
+    const ov::intel_cpu::FCConfig config{descs, attrs};
+    const auto findImplementation = [&](const char* name) {
+        return std::find_if(implementations.begin(), implementations.end(), [&](const auto& implementation) {
             return std::string_view(implementation.name()) == name;
         });
     };
-    if (!hasImplementation("fullyconnected_acl")) {
+    const auto kleidiai = findImplementation("fullyconnected_kleidiai_sme2");
+    const auto acl = findImplementation("fullyconnected_acl");
+    if (acl == implementations.end()) {
         GTEST_SKIP() << "ACL FullyConnected implementation is not enabled";
     }
-
-    const auto suitableImplementations = ov::intel_cpu::ExecutorFactory<ov::intel_cpu::FCAttrs>::filter(attrs, descs);
-    ASSERT_FALSE(suitableImplementations.empty());
-    const auto hasSuitableImplementation = [&](const char* name) {
-        return std::any_of(suitableImplementations.begin(),
-                           suitableImplementations.end(),
-                           [&](const auto& implementation) {
-                               return std::string_view(implementation.get().name()) == name;
-                           });
-    };
-    EXPECT_STREQ(suitableImplementations.front().get().name(), "fullyconnected_kleidiai_sme2");
-    EXPECT_TRUE(hasSuitableImplementation("fullyconnected_acl"));
+    ASSERT_NE(kleidiai, implementations.end());
+    EXPECT_TRUE(kleidiai->supports(config, {}));
+    EXPECT_TRUE(acl->supports(config, {}));
+    const auto firstSuitable = std::find_if(implementations.begin(), implementations.end(), [&](const auto& impl) {
+        return impl.supports(config, {});
+    });
+    ASSERT_NE(firstSuitable, implementations.end());
+    EXPECT_EQ(firstSuitable, kleidiai);
+    EXPECT_LT(std::distance(implementations.begin(), kleidiai), std::distance(implementations.begin(), acl));
 }
 #    endif
 
@@ -163,14 +175,14 @@ protected:
         memory[ARG_BIAS] = bias;
         memory[ARG_DST] = makeKleidiAIFCMemory(engine, makeKleidiAIFCDesc(ov::element::f32, {m, n}));
 
-        auto* src = memory.at(ARG_SRC)->getDataAs<float>();
+        auto* src = memory.at(ARG_SRC)->template getDataAs<float>();
         for (size_t row = 0; row < m; ++row) {
             for (size_t col = 0; col < k; ++col) {
                 src[row * k + col] = kleidiAIFCInputValue(row, col);
             }
         }
         if (hasBias) {
-            auto* biasData = bias->getDataAs<float>();
+            auto* biasData = bias->template getDataAs<float>();
             for (size_t col = 0; col < n; ++col) {
                 biasData[col] = kleidiAIFCBiasValue(col);
             }
@@ -181,7 +193,7 @@ protected:
     void runAndCompare(const KleidiAIFCMatMulCase& testCase, const ShapeSequence& mValues) {
         const auto weightsDesc = makeKleidiAIFCDesc(ov::element::f32, {testCase.n, testCase.k});
         auto weights = makeKleidiAIFCMemory(engine, weightsDesc);
-        auto* weightData = weights->getDataAs<float>();
+        auto* weightData = weights->template getDataAs<float>();
         for (size_t n = 0; n < testCase.n; ++n) {
             for (size_t k = 0; k < testCase.k; ++k) {
                 const size_t offset = testCase.weightsNonTransposed ? k * testCase.n + n : n * testCase.k + k;
@@ -192,7 +204,7 @@ protected:
         auto bias = testCase.hasBias ? makeKleidiAIFCMemory(engine, makeKleidiAIFCDesc(ov::element::f32, {testCase.n}))
                                      : makeKleidiAIFCMemory(engine, std::make_shared<EmptyMemoryDesc>());
         if (testCase.hasBias) {
-            auto* biasData = bias->getDataAs<float>();
+            auto* biasData = bias->template getDataAs<float>();
             for (size_t n = 0; n < testCase.n; ++n) {
                 biasData[n] = kleidiAIFCBiasValue(n);
             }
@@ -231,6 +243,100 @@ protected:
     DnnlScratchPadPtr scratchPad;
 };
 
+class KleidiAIFCSharedWeightsCacheTest : public KleidiAIFCFixture<bool> {};
+
+TEST_F(KleidiAIFCSharedWeightsCacheTest, SharedWeightsRemainCorrectForUnfusedAndFusedReluFC) {
+    if (!ov::with_cpu_arm_sme2()) {
+        GTEST_SKIP() << "SME2 is not available";
+    }
+
+    constexpr size_t m = 2;
+    constexpr size_t n = 17;
+    constexpr size_t k = 64;
+    auto weights = makeKleidiAIFCMemory(engine, makeKleidiAIFCDesc(ov::element::f32, {n, k}));
+    auto* weightData = weights->template getDataAs<float>();
+    for (size_t row = 0; row < n; ++row) {
+        for (size_t reduction = 0; reduction < k; ++reduction) {
+            weightData[row * k + reduction] = kleidiAIFCWeightValue(row, reduction);
+        }
+    }
+    auto bias = makeKleidiAIFCMemory(engine, makeKleidiAIFCDesc(ov::element::f32, {n}));
+    auto unfusedMemory = makeArgs(m, n, k, true, weights, bias);
+    auto fusedMemory = makeArgs(m, n, k, true, weights, bias);
+
+    FCAttrs unfusedAttrs;
+    FCAttrs fusedReluAttrs;
+    fusedReluAttrs.postOps.emplace_back(ActivationPostOp{ActivationPostOp::Type::relu, 0.0F, 0.0F, 0.0F});
+    MatMulKleidiAIExecutor unfusedExecutor(unfusedAttrs, unfusedMemory, executorContext);
+    MatMulKleidiAIExecutor fusedReluExecutor(fusedReluAttrs, fusedMemory, executorContext);
+    ASSERT_TRUE(unfusedExecutor.update(unfusedMemory));
+    ASSERT_TRUE(fusedReluExecutor.update(fusedMemory));
+    unfusedExecutor.execute(unfusedMemory);
+    fusedReluExecutor.execute(fusedMemory);
+
+    const auto* unfusedOutput = unfusedMemory.at(ARG_DST)->template getDataAs<float>();
+    const auto* fusedReluOutput = fusedMemory.at(ARG_DST)->template getDataAs<float>();
+    for (size_t row = 0; row < m; ++row) {
+        for (size_t col = 0; col < n; ++col) {
+            float expected = kleidiAIFCBiasValue(col);
+            for (size_t reduction = 0; reduction < k; ++reduction) {
+                expected += kleidiAIFCInputValue(row, reduction) * kleidiAIFCWeightValue(col, reduction);
+            }
+            EXPECT_EQ(unfusedOutput[row * n + col], expected);
+            // FC applies the fused activation after the KleidiAI matmul kernel.
+            EXPECT_EQ(std::max(fusedReluOutput[row * n + col], 0.0F), std::max(expected, 0.0F));
+        }
+    }
+
+    // Verify end-to-end compilation when one weight constant feeds both
+    // an unfused MatMul (KleidiAI SME2) and a MatMul+Relu branch (ACL).
+    std::vector<float> sharedConstWeights(n * k);
+    for (size_t row = 0; row < n; ++row) {
+        for (size_t reduction = 0; reduction < k; ++reduction) {
+            sharedConstWeights[row * k + reduction] = kleidiAIFCWeightValue(row, reduction);
+        }
+    }
+    auto inputUnfused = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{m, k});
+    auto inputFused = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{m, k});
+    auto constWeights = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{n, k}, sharedConstWeights);
+    auto unfusedMatMul = std::make_shared<ov::op::v0::MatMul>(inputUnfused, constWeights, false, true);
+    auto fusedMatMul = std::make_shared<ov::op::v0::MatMul>(inputFused, constWeights, false, true);
+    auto relu = std::make_shared<ov::op::v0::Relu>(fusedMatMul);
+    auto model =
+        std::make_shared<ov::Model>(ov::OutputVector{unfusedMatMul, relu}, ov::ParameterVector{inputUnfused, inputFused});
+
+    ov::Core core;
+    auto compiled = core.compile_model(model, "CPU");
+    auto inferRequest = compiled.create_infer_request();
+    ov::Tensor inputTensor0(ov::element::f32, ov::Shape{m, k});
+    ov::Tensor inputTensor1(ov::element::f32, ov::Shape{m, k});
+    auto* inputData0 = inputTensor0.data<float>();
+    auto* inputData1 = inputTensor1.data<float>();
+    for (size_t row = 0; row < m; ++row) {
+        for (size_t reduction = 0; reduction < k; ++reduction) {
+            const float val = kleidiAIFCInputValue(row, reduction);
+            inputData0[row * k + reduction] = val;
+            inputData1[row * k + reduction] = val;
+        }
+    }
+    inferRequest.set_input_tensor(0, inputTensor0);
+    inferRequest.set_input_tensor(1, inputTensor1);
+    inferRequest.infer();
+
+    const auto* modelUnfused = inferRequest.get_output_tensor(0).data<const float>();
+    const auto* modelFusedRelu = inferRequest.get_output_tensor(1).data<const float>();
+    for (size_t row = 0; row < m; ++row) {
+        for (size_t col = 0; col < n; ++col) {
+            float expected = 0.0F;
+            for (size_t reduction = 0; reduction < k; ++reduction) {
+                expected += kleidiAIFCInputValue(row, reduction) * kleidiAIFCWeightValue(col, reduction);
+            }
+            EXPECT_NEAR(modelUnfused[row * n + col], expected, 1.0e-4F);
+            EXPECT_NEAR(modelFusedRelu[row * n + col], std::max(expected, 0.0F), 1.0e-4F);
+        }
+    }
+}
+
 #    if defined(OPENVINO_ARCH_ARM) || defined(OPENVINO_ARCH_ARM64)
 class KleidiAIFCLegacyFallbackTest : public KleidiAIFCFixture<bool> {};
 
@@ -246,7 +352,7 @@ TEST_F(KleidiAIFCLegacyFallbackTest, SelectsLegacyNeonForRankFiveActivations) {
     constexpr size_t k = 64;
     constexpr size_t m = 24;
     auto weights = makeKleidiAIFCMemory(engine, makeKleidiAIFCDesc(ov::element::f32, {n, k}));
-    auto* weightData = weights->getDataAs<float>();
+    auto* weightData = weights->template getDataAs<float>();
     for (size_t col = 0; col < n; ++col) {
         for (size_t reduction = 0; reduction < k; ++reduction) {
             weightData[col * k + reduction] = kleidiAIFCWeightValue(col, reduction);
@@ -255,7 +361,7 @@ TEST_F(KleidiAIFCLegacyFallbackTest, SelectsLegacyNeonForRankFiveActivations) {
     auto source = makeKleidiAIFCMemory(engine, makeKleidiAIFCDesc(ov::element::f32, {2, 2, 2, 3, k}));
     auto destination = makeKleidiAIFCMemory(engine, makeKleidiAIFCDesc(ov::element::f32, {2, 2, 2, 3, n}));
     auto bias = makeKleidiAIFCMemory(engine, std::make_shared<EmptyMemoryDesc>());
-    auto* sourceData = source->getDataAs<float>();
+    auto* sourceData = source->template getDataAs<float>();
     for (size_t row = 0; row < m; ++row) {
         for (size_t reduction = 0; reduction < k; ++reduction) {
             sourceData[row * k + reduction] = kleidiAIFCInputValue(row, reduction);
@@ -268,9 +374,13 @@ TEST_F(KleidiAIFCLegacyFallbackTest, SelectsLegacyNeonForRankFiveActivations) {
     descs[ARG_WEI] = weights->getDescPtr();
     descs[ARG_BIAS] = bias->getDescPtr();
     descs[ARG_DST] = destination->getDescPtr();
-    const auto suitableImplementations = ExecutorFactory<FCAttrs>::filter(attrs, descs);
-    ASSERT_FALSE(suitableImplementations.empty());
-    EXPECT_STREQ(suitableImplementations.front().get().name(), "fullyconnected_kleidiai");
+    const FCConfig config{descs, attrs};
+    const auto& implementations = getImplementations<FCAttrs>();
+    const auto firstSuitable = std::find_if(implementations.begin(), implementations.end(), [&](const auto& impl) {
+        return impl.supports(config, {});
+    });
+    ASSERT_NE(firstSuitable, implementations.end());
+    EXPECT_STREQ(firstSuitable->name(), "fullyconnected_kleidiai");
 
     MemoryArgs memory;
     memory[ARG_SRC] = source;
@@ -281,7 +391,7 @@ TEST_F(KleidiAIFCLegacyFallbackTest, SelectsLegacyNeonForRankFiveActivations) {
     ASSERT_TRUE(executor.update(memory));
     executor.execute(memory);
 
-    const auto* actual = destination->getDataAs<float>();
+    const auto* actual = destination->template getDataAs<float>();
     for (size_t row = 0; row < m; ++row) {
         for (size_t col = 0; col < n; ++col) {
             float expected = 0.0F;
@@ -305,13 +415,13 @@ TEST_F(KleidiAIFCInfinityTest, SME2F32PreservesInfiniteOutputsForGemvAndGemm) {
     const float positiveInfinity = std::numeric_limits<float>::infinity();
     const float negativeInfinity = -positiveInfinity;
     auto weights = makeKleidiAIFCMemory(engine, makeKleidiAIFCDesc(ov::element::f32, {n, k}));
-    std::fill_n(weights->getDataAs<float>(), n * k, 0.0F);
+    std::fill_n(weights->template getDataAs<float>(), n * k, 0.0F);
     auto bias = makeKleidiAIFCMemory(engine, makeKleidiAIFCDesc(ov::element::f32, {n}));
-    std::fill_n(bias->getDataAs<float>(), n, 0.0F);
+    std::fill_n(bias->template getDataAs<float>(), n, 0.0F);
 
     const auto makeInfinityArgs = [&](size_t m) {
         auto memory = makeArgs(m, n, k, true, weights, bias);
-        auto* biasData = bias->getDataAs<float>();
+        auto* biasData = bias->template getDataAs<float>();
         biasData[0] = positiveInfinity;
         biasData[1] = negativeInfinity;
         return memory;
@@ -366,19 +476,19 @@ TEST_F(KleidiAIFCNanPropagationTest, PreservesNaNsForGemvAndGemm) {
                                      KleidiAIFCNanSource::FiniteOverflowCancellation}) {
             SCOPED_TRACE(::testing::Message() << "M=" << m << ", nanSource=" << static_cast<int>(nanSource));
             auto weights = makeKleidiAIFCMemory(engine, makeKleidiAIFCDesc(ov::element::f32, {k, n}));
-            auto* weightData = weights->getDataAs<float>();
+            auto* weightData = weights->template getDataAs<float>();
             for (size_t reduction = 0; reduction < k; ++reduction) {
                 for (size_t col = 0; col < n; ++col) {
                     weightData[reduction * n + col] = kleidiAIFCWeightValue(col, reduction);
                 }
             }
             auto bias = makeKleidiAIFCMemory(engine, makeKleidiAIFCDesc(ov::element::f32, {n}));
-            auto* biasData = bias->getDataAs<float>();
+            auto* biasData = bias->template getDataAs<float>();
             for (size_t col = 0; col < n; ++col) {
                 biasData[col] = kleidiAIFCBiasValue(col);
             }
             auto srcMemory = makeKleidiAIFCMemory(engine, makeKleidiAIFCDesc(ov::element::f32, {m, k}));
-            auto* src = srcMemory->getDataAs<float>();
+            auto* src = srcMemory->template getDataAs<float>();
             for (size_t row = 0; row < m; ++row) {
                 for (size_t reduction = 0; reduction < k; ++reduction) {
                     src[row * k + reduction] = kleidiAIFCInputValue(row, reduction);
@@ -419,7 +529,7 @@ TEST_F(KleidiAIFCNanPropagationTest, PreservesNaNsForGemvAndGemm) {
             auto dstMemory = makeKleidiAIFCMemory(engine, makeKleidiAIFCDesc(ov::element::f32, {m, n}));
             kernel.execute(cpuParallel, m, k, dstMemory, srcMemory);
 
-            const auto* actual = dstMemory->getDataAs<float>();
+            const auto* actual = dstMemory->template getDataAs<float>();
             for (size_t row = 0; row < m; ++row) {
                 for (size_t col = 0; col < n; ++col) {
                     const bool shouldBeNan = (nanSource == KleidiAIFCNanSource::Activation && row == 0) ||
@@ -458,7 +568,7 @@ TEST_F(KleidiAIFCSvlConsistencyTest, PreservesResultsAndCallerSvlAfterChangingSv
     constexpr size_t n = 257;
     constexpr size_t k = 64;
     auto weights = makeKleidiAIFCMemory(engine, makeKleidiAIFCDesc(ov::element::f32, {n, k}));
-    auto* weightData = weights->getDataAs<float>();
+    auto* weightData = weights->template getDataAs<float>();
     for (size_t col = 0; col < n; ++col) {
         for (size_t reduction = 0; reduction < k; ++reduction) {
             weightData[col * k + reduction] = kleidiAIFCWeightValue(col, reduction);
@@ -466,7 +576,7 @@ TEST_F(KleidiAIFCSvlConsistencyTest, PreservesResultsAndCallerSvlAfterChangingSv
     }
     auto bias = makeKleidiAIFCMemory(engine, makeKleidiAIFCDesc(ov::element::f32, {n}));
     for (size_t col = 0; col < n; ++col) {
-        bias->getDataAs<float>()[col] = kleidiAIFCBiasValue(col);
+        bias->template getDataAs<float>()[col] = kleidiAIFCBiasValue(col);
     }
 
     const auto makeExactArgs = [&](size_t m) {
@@ -561,7 +671,7 @@ TEST_F(KleidiAIFCScalarFallbackTest, UsesKByNWeightsWhenLhsScratchIsUnavailable)
     constexpr size_t n = 17;
     constexpr size_t k = 64;
     auto weights = makeKleidiAIFCMemory(engine, makeKleidiAIFCDesc(ov::element::f32, {k, n}));
-    auto* weightData = weights->getDataAs<float>();
+    auto* weightData = weights->template getDataAs<float>();
     for (size_t reduction = 0; reduction < k; ++reduction) {
         for (size_t col = 0; col < n; ++col) {
             weightData[reduction * n + col] = kleidiAIFCWeightValue(col, reduction);
@@ -569,7 +679,7 @@ TEST_F(KleidiAIFCScalarFallbackTest, UsesKByNWeightsWhenLhsScratchIsUnavailable)
     }
     auto bias = makeKleidiAIFCMemory(engine, makeKleidiAIFCDesc(ov::element::f32, {n}));
     for (size_t col = 0; col < n; ++col) {
-        bias->getDataAs<float>()[col] = kleidiAIFCBiasValue(col);
+        bias->template getDataAs<float>()[col] = kleidiAIFCBiasValue(col);
     }
 
     MemoryPtr lhsPackedMemory;
@@ -580,7 +690,7 @@ TEST_F(KleidiAIFCScalarFallbackTest, UsesKByNWeightsWhenLhsScratchIsUnavailable)
 
     auto srcMemory = makeKleidiAIFCMemory(engine, makeKleidiAIFCDesc(ov::element::f32, {m, k}));
     auto dstMemory = makeKleidiAIFCMemory(engine, makeKleidiAIFCDesc(ov::element::f32, {m, n}));
-    auto* src = srcMemory->getDataAs<float>();
+    auto* src = srcMemory->template getDataAs<float>();
     for (size_t row = 0; row < m; ++row) {
         for (size_t reduction = 0; reduction < k; ++reduction) {
             src[row * k + reduction] = kleidiAIFCInputValue(row, reduction);
@@ -588,7 +698,7 @@ TEST_F(KleidiAIFCScalarFallbackTest, UsesKByNWeightsWhenLhsScratchIsUnavailable)
     }
 
     kernel.execute(cpuParallel, m, k, dstMemory, srcMemory);
-    const auto* actual = dstMemory->getDataAs<float>();
+    const auto* actual = dstMemory->template getDataAs<float>();
     for (size_t row = 0; row < m; ++row) {
         for (size_t col = 0; col < n; ++col) {
             float expected = kleidiAIFCBiasValue(col);
@@ -620,20 +730,23 @@ TEST_P(KleidiAIFCLayoutSupportTest, SupportsFP32Weights) {
     descs[ARG_WEI] = config.descs[ARG_WEI];
     descs[ARG_BIAS] = std::make_shared<EmptyMemoryDesc>();
     descs[ARG_DST] = std::make_shared<CpuBlockedMemoryDesc>(ov::element::f32, Shape({2, 17}));
-    const auto suitableImplementations = ExecutorFactory<FCAttrs>::filter(attrs, descs);
-    ASSERT_FALSE(suitableImplementations.empty());
+    const FCConfig executorConfig{descs, attrs};
+    const auto& implementations = getImplementations<FCAttrs>();
+    const auto firstSuitable = std::find_if(implementations.begin(), implementations.end(), [&](const auto& impl) {
+        return impl.supports(executorConfig, {});
+    });
+    ASSERT_NE(firstSuitable, implementations.end());
     const auto hasSuitableImplementation = [&](const char* name) {
-        return std::any_of(suitableImplementations.begin(),
-                           suitableImplementations.end(),
-                           [&](const auto& implementation) {
-                               return std::string_view(implementation.get().name()) == name;
-                           });
+        const auto impl = std::find_if(implementations.begin(), implementations.end(), [&](const auto& item) {
+            return std::string_view(item.name()) == name;
+        });
+        return impl != implementations.end() && impl->supports(executorConfig, {});
     };
     if (ov::with_cpu_arm_sme2()) {
-        EXPECT_STREQ(suitableImplementations.front().get().name(), "fullyconnected_kleidiai_sme2");
+        EXPECT_STREQ(firstSuitable->name(), "fullyconnected_kleidiai_sme2");
     } else if (hasArmISASupport(ArmISA::ASIMD)) {
         EXPECT_FALSE(hasSuitableImplementation("fullyconnected_kleidiai_sme2"));
-        EXPECT_STREQ(suitableImplementations.front().get().name(), "fullyconnected_acl");
+        EXPECT_STREQ(firstSuitable->name(), "fullyconnected_acl");
     }
 #    else
     GTEST_SKIP() << "KleidiAI FP32 executor is ARM-only";

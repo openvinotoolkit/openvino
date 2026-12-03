@@ -127,11 +127,11 @@ INSTANTIATE_TEST_SUITE_P(smoke_FC_4D_f16,
 
 const std::vector<ShapeRelatedParams> sme2FCShapes = {
     {static_shapes_to_test_representation({{1, 64}, {64, 17}}), {false, false}},
-    {static_shapes_to_test_representation({{1, 64}, {17, 64}}), {false, true}},
+    {static_shapes_to_test_representation({{1, 64}, {64, 17}}), {false, true}},
     {static_shapes_to_test_representation({{32, 64}, {64, 17}}), {false, false}},
-    {static_shapes_to_test_representation({{32, 64}, {17, 64}}), {false, true}},
+    {static_shapes_to_test_representation({{32, 64}, {64, 17}}), {false, true}},
     {static_shapes_to_test_representation({{37, 64}, {64, 17}}), {false, false}},
-    {static_shapes_to_test_representation({{37, 64}, {17, 64}}), {false, true}},
+    {static_shapes_to_test_representation({{37, 64}, {64, 17}}), {false, true}},
 };
 
 static const std::vector<CPUSpecificParams>& sme2FCSpecificParams() {
@@ -153,7 +153,7 @@ const auto sme2FCParams = ::testing::Combine(::testing::Combine(::testing::Value
                                                                 ::testing::Values(ov::test::utils::DEVICE_CPU),
                                                                 ::testing::Values(emptyAdditionalConfig())),
                                              ::testing::Values(MatMulNodeType::FullyConnected),
-                                             ::testing::Values(emptyFusingSpec, fusingBias),
+                                             ::testing::Values(emptyFusingSpec, fusingBias, fusingRelu),
                                              ::testing::ValuesIn(sme2FCSpecificParams()));
 
 INSTANTIATE_TEST_SUITE_P(smoke_SME2_F32_FullyConnected,

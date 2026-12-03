@@ -300,6 +300,23 @@ private:
         }
     }
 
+    [[nodiscard]] bool tileHasNonFinite(const float* dst,
+                                        size_t mStart,
+                                        size_t nStart,
+                                        size_t mCount,
+                                        size_t nCount) const {
+        for (size_t m = 0; m < mCount; ++m) {
+            if (std::any_of(dst + (mStart + m) * N + nStart,
+                            dst + (mStart + m) * N + nStart + nCount,
+                            [](float value) {
+                                return !std::isfinite(value);
+                            })) {
+                return true;
+            }
+        }
+        return false;
+    }
+
 public:
     uKernel(size_t N, size_t K, MemoryPtr& lhsPackedMem) : lhsPackedMem(lhsPackedMem) {
         this->N = N;
@@ -384,9 +401,7 @@ public:
         const size_t dst_stride_row = N * sizeof(float);
         const size_t dst_stride_col = sizeof(float);
 
-        if (m_rhsHasNonFinite || std::any_of(lhs, lhs + M * K, [](float value) {
-                return !std::isfinite(value);
-            })) {
+        if (m_rhsHasNonFinite) {
             executeScalarTile(lhs, dst, 0, 0, M, N, K);
             return;
         }
@@ -441,6 +456,9 @@ public:
                                                                         dst_stride_col,
                                                                         -std::numeric_limits<float>::infinity(),
                                                                         std::numeric_limits<float>::infinity());
+                if (tileHasNonFinite(dst, 0, n_start, 1, n_iter)) {
+                    executeScalarTile(lhs, dst, 0, n_start, 1, n_iter, K);
+                }
             });
         } else {
             const size_t m_blocks = (M + m_packed_m_step - 1) / m_packed_m_step;
@@ -465,10 +483,14 @@ public:
                                                    lhs_packed);
             }
 
-            const size_t total_tiles = m_blocks * n_blocks;
             const size_t num_threads = std::max<size_t>(1, static_cast<size_t>(cpu_parallel->get_num_threads()));
-            const size_t m_chunks = std::min(m_blocks, num_threads);
-            const size_t n_chunks = std::min(n_blocks, std::max<size_t>(1, num_threads / m_chunks));
+            // Do not split a MOPA rectangle smaller than the workload's fixed row/column granularity.
+            constexpr size_t mopaMinRowsPerSplit = 512;
+            constexpr size_t mopaMinColumnsPerSplit = 3072;
+            const size_t max_m_chunks = std::max<size_t>(1, M / mopaMinRowsPerSplit);
+            const size_t max_n_chunks = std::max<size_t>(1, N / mopaMinColumnsPerSplit);
+            const size_t m_chunks = std::min({m_blocks, max_m_chunks, num_threads});
+            const size_t n_chunks = std::min({n_blocks, max_n_chunks, std::max<size_t>(1, num_threads / m_chunks)});
             const size_t total_chunks = m_chunks * n_chunks;
             cpu_parallel->parallel_for(total_chunks, [&](size_t chunk_idx) {
                 const size_t m_chunk = chunk_idx / n_chunks;
@@ -501,13 +523,10 @@ public:
                                          dst_stride_col,
                                          -std::numeric_limits<float>::infinity(),
                                          std::numeric_limits<float>::infinity());
+                if (tileHasNonFinite(dst, m_start, n_start, m_iter, n_iter)) {
+                    executeScalarTile(lhs, dst, m_start, n_start, m_iter, n_iter, K);
+                }
             });
-        }
-
-        if (std::any_of(dst, dst + M * N, [](float value) {
-                return !std::isfinite(value);
-            })) {
-            executeScalarTile(lhs, dst, 0, 0, M, N, K);
         }
     }
 };

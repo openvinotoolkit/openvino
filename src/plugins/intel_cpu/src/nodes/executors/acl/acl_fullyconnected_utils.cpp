@@ -228,7 +228,8 @@ MemoryPtr acl_fc_executor::reorderWeights(const MemoryArgs& memory,
         const auto& wgtDims = memory.at(ARG_WEI)->getStaticDims();
         const auto N = wgtDims[0];
         const auto K = wgtDims[1];
-        std::string format = "fc_acl_" + std::to_string(N) + "_" + std::to_string(K);
+        std::string format = "fc_acl_" + std::to_string(N) + "_" + std::to_string(K) + "_" +
+                             aclfcAttrs.weightsCacheTag;
         const std::string string_hash = format + "_" + std::to_string(memory.at(ARG_WEI)->getSize()) + "_" +
                                         std::to_string(reinterpret_cast<uint64_t>(memory.at(ARG_WEI)->getData()));
         DEBUG_LOG("ACLFullyConnectedExecutor: findOrCreate, string_hash: ", string_hash);

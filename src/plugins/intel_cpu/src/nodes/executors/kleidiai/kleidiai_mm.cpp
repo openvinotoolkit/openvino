@@ -187,6 +187,10 @@ MatMulKleidiAIExecutor::MatMulKleidiAIExecutor(const FCAttrs& attrs,
             aclfcAttrs.isWeightsRepacked = true;
         }
 
+        aclfcAttrs.weightsCacheTag = attrs.weightsNonTransposed ? "kleidiai_kn" : "kleidiai_nk";
+        aclfcAttrs.weightsCacheTag += attrs.postOps.empty() ? "_unfused_" : "_fused_";
+        aclfcAttrs.weightsCacheTag += dnnlDstDesc ? dnnlDstDesc->serializeFormat() : "";
+
         const MemoryCPtr packedWeights =
             acl_fc_executor::reorderWeights(memory, context, aclfcAttrs, dnnlSrcDesc, dnnlDstDesc);
         createPackedMemory(_kernel->get_rhsPackedSize(), u8);
