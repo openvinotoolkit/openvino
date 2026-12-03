@@ -6,10 +6,23 @@
 
 #include "low_precision_transformations/convolution_backprop_data_transformation.hpp"
 #include "common_test_utils/test_constants.hpp"
+#include "utils/precision_support.h"
 
 using namespace LayerTestsDefinitions;
 
 namespace {
+std::vector<ConvolutionBackpropDataTransformationParam> cpuParams(
+    std::vector<ConvolutionBackpropDataTransformationParam> values) {
+    if (!ov::intel_cpu::hasAvx2Support()) {
+        for (auto& value : values) {
+            if (value.expectedKernelType == "u8") {
+                value.expectedKernelType = "i8";
+            }
+        }
+    }
+    return values;
+}
+
 const std::vector<ov::element::Type> netPrecisions = {
         ov::element::f32
 };
@@ -110,7 +123,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_LPT_4D, ConvolutionBackpropDataTransformation,
         ::testing::ValuesIn(inputShapes_4D),
         ::testing::ValuesIn(outputShapes_4D),
         ::testing::Values(ov::test::utils::DEVICE_CPU),
-        ::testing::ValuesIn(params)),
+        ::testing::ValuesIn(cpuParams(params))),
     ConvolutionBackpropDataTransformation::getTestCaseName);
 
 const std::vector<std::pair<ov::PartialShape, bool>> inputShapes_3D = {
@@ -144,6 +157,6 @@ INSTANTIATE_TEST_SUITE_P(smoke_LPT_3D, ConvolutionBackpropDataTransformation,
         ::testing::ValuesIn(inputShapes_3D),
         ::testing::ValuesIn(outputShapes_3D),
         ::testing::Values(ov::test::utils::DEVICE_CPU),
-        ::testing::ValuesIn(params_3D)),
+        ::testing::ValuesIn(cpuParams(params_3D))),
     ConvolutionBackpropDataTransformation::getTestCaseName);
 }  // namespace

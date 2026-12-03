@@ -115,6 +115,9 @@ void InterpolateLayerCPUTest::SetUp() {
     const auto& [specificParams, shapeParams, origPrc, cpuParams, fusingParams, additionalConfig] = this->GetParam();
     std::tie(inFmts, outFmts, priority, selectedType) = cpuParams;
     std::tie(postOpMgrPtr, fusedOps) = fusingParams;
+#if defined(OPENVINO_ARCH_X86_64)
+    expectPostOpsToBeFused = ov::with_cpu_x86_avx2();
+#endif
     configuration.insert(additionalConfig.begin(), additionalConfig.end());
     const auto& [mode, transfMode, nearMode, antiAlias, padBegin, padEnd, cubeCoef] = specificParams;
     const auto& [_shapeCalcMode, dataShape, shapeInputType, shapeDataForInput, axes] = shapeParams;

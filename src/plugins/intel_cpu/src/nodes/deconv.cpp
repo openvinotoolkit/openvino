@@ -57,6 +57,7 @@
 #include "shape_inference/shape_inference_cpu.hpp"
 #include "shape_inference/shape_inference_status.hpp"
 #include "utils/general_utils.h"
+#include "utils/precision_support.h"
 
 #if defined(OV_CPU_WITH_ACL)
 #    include "nodes/executors/acl/acl_deconv.hpp"
@@ -348,6 +349,11 @@ void Deconvolution::createDnnlCompatibleWeights() {
 }
 
 bool Deconvolution::canBeExecutedInInt8() const {
+#if defined(OPENVINO_ARCH_X86_64)
+    if (!hasAvx2Support()) {
+        return false;
+    }
+#endif
     if (std::dynamic_pointer_cast<Input>(getParentEdgeAt(1)->getParent()) == nullptr) {
         return false;
     }
@@ -899,12 +905,6 @@ const std::vector<impl_desc_type>& Deconvolution::getDefaultImplPriority() {
         impl_desc_type::jit_avx2_dw,
         impl_desc_type::jit_avx2_1x1,
         impl_desc_type::jit_avx2,
-        impl_desc_type::jit_avx_dw,
-        impl_desc_type::jit_avx_1x1,
-        impl_desc_type::jit_avx,
-        impl_desc_type::jit_sse42_dw,
-        impl_desc_type::jit_sse42_1x1,
-        impl_desc_type::jit_sse42,
 #if defined(OPENVINO_ARCH_ARM64)
         impl_desc_type::jit_asimd,
 #endif
@@ -912,8 +912,6 @@ const std::vector<impl_desc_type>& Deconvolution::getDefaultImplPriority() {
         impl_desc_type::gemm_blas,
         impl_desc_type::gemm_avx512,
         impl_desc_type::gemm_avx2,
-        impl_desc_type::gemm_avx,
-        impl_desc_type::gemm_sse42,
         impl_desc_type::gemm_acl,
         impl_desc_type::acl,
         impl_desc_type::jit_gemm,

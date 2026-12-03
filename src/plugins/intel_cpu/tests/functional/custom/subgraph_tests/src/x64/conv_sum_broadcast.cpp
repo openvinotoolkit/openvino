@@ -13,6 +13,7 @@
 #include "shared_test_classes/base/ov_subgraph.hpp"
 #include "utils/convolution_params.hpp"
 #include "utils/fusing_test_utils.hpp"
+#include "utils/precision_support.h"
 #include "openvino/op/convolution.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/shape_of.hpp"
@@ -79,7 +80,10 @@ public:
     virtual std::shared_ptr<ov::Node> addSum(std::shared_ptr<ov::Node> lastNode, const ov::ParameterVector& inputParams) {
         auto sum = std::make_shared<ov::op::v1::Add>(lastNode, inputParams[1]);
 
-        fusedOps.insert(fusedOps.begin(), "Add"); // as we always fuse the sum first
+        if (!ov::intel_cpu::hasAvx2Support()) {
+            sum->set_friendly_name("BroadcastSum");
+        }
+        fusedOps.insert(fusedOps.begin(), ov::intel_cpu::hasAvx2Support() ? "Add" : "BroadcastSum");
         return sum;
     }
 
@@ -103,6 +107,9 @@ public:
         if (bias) {
             auto biasNode = ov::test::utils::make_constant(ov::element::Type_t::f32, ov::Shape({1, _convOutChannels, 1, 1}));
             conv = std::make_shared<ov::op::v1::Add>(conv, biasNode);
+            if (!ov::intel_cpu::hasAvx2Support()) {
+                conv->set_friendly_name("ConvolutionBias");
+            }
         }
 
         auto sum = addSum(conv, inputParams);
@@ -121,6 +128,7 @@ public:
             runtimeType = ov::element::i8;
         }
 
+        expectPostOpsToBeFused = ov::intel_cpu::hasAvx2Support();
         selectedType = "?";
 
         function = create_ov_model(getNetType(), inputParams, sum, "ConvolutionSumBroadcast");
@@ -133,6 +141,10 @@ public:
 
 protected:
     bool primTypeCheck(std::string primType) const override {
+        if (!ov::intel_cpu::hasAvx2Support()) {
+            return primType == "ref_any_f32" || primType == "ref_f32" ||
+                   primType == "ref_any_I8";
+        }
         bool skip_amx = false;
         switch (runtimeType) {
             case ov::element::Type_t::f32:
@@ -159,6 +171,38 @@ protected:
     }
 
 protected:
+    void checkBroadcastSumResults() {
+        if (!ov::intel_cpu::hasAvx2Support()) {
+            std::string convNames;
+            std::ostringstream runtimeNodes;
+            bool sumFound = false;
+            for (const auto& node : compiledModel.get_runtime_model()->get_ops()) {
+                const auto& info = node->get_rt_info();
+                const auto names = info.at("originalLayersNames").as<std::string>();
+                runtimeNodes << info.at("layerType").as<std::string>() << ": " << names << "; ";
+                sumFound |= names.find("BroadcastSum") != std::string::npos;
+                if (info.at("layerType").as<std::string>() == "Convolution") {
+                    convNames = names;
+                }
+            }
+            ASSERT_TRUE(sumFound) << runtimeNodes.str();
+            fusedOps.erase(fusedOps.begin());
+            if (convNames.find("BroadcastSum") != std::string::npos && postOpMgrPtr) {
+                const auto postOps = postOpMgrPtr->getFusedOpsNames();
+                for (const auto& activation : {std::string("Relu"), std::string("Sigmoid")}) {
+                    if (postOps.find(activation) == 0) {
+                        ASSERT_NE(convNames.find(activation), std::string::npos);
+                        const auto it = std::find(fusedOps.begin(), fusedOps.end(), activation);
+                        if (it != fusedOps.end()) {
+                            fusedOps.erase(it);
+                        }
+                    }
+                }
+            }
+        }
+        CheckPluginRelatedResults(compiledModel, "Convolution");
+    }
+
     ov::element::Type runtimeType;
     ov::Shape _kernel = {3, 3};
     ov::Shape _stride = {1, 1};
@@ -169,9 +213,11 @@ protected:
 };
 
 TEST_P(ConvSumInPlaceTest, CompareWithRefs) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED()
+
     run();
 
-    CheckPluginRelatedResults(compiledModel, "Convolution");
+    checkBroadcastSumResults();
 }
 
 class ConvSumInPlaceStrided : public ConvSumInPlaceTest {
@@ -185,6 +231,9 @@ public:
 
 protected:
     bool primTypeCheck(std::string primType) const override {
+        if (!ov::intel_cpu::hasAvx2Support()) {
+            return ConvSumInPlaceTest::primTypeCheck(primType);
+        }
         auto isaType = getISA(runtimeType == ov::element::Type_t::f32);
         if (isaType == "")
             return primType == "ref";
@@ -195,9 +244,11 @@ protected:
 };
 
 TEST_P(ConvSumInPlaceStrided, CompareWithRefs) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED()
+
     run();
 
-    CheckPluginRelatedResults(compiledModel, "Convolution");
+    checkBroadcastSumResults();
 }
 
 class ConvSumInPlaceTestInt8 : public ConvSumInPlaceTest {
@@ -263,6 +314,8 @@ public:
 };
 
 TEST_P(ConvSumInPlaceTestInt8, CompareWithRefs) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED()
+
     run();
 
     CheckPluginRelatedResults(compiledModel, "Convolution");
@@ -271,11 +324,14 @@ TEST_P(ConvSumInPlaceTestInt8, CompareWithRefs) {
 class ConvSumInPlaceTestSeveralConsumers : public ConvSumInPlaceTest {
 public:
     std::shared_ptr<ov::Node> addSum(std::shared_ptr<ov::Node> lastNode, const ov::ParameterVector& inputParams) override {
-        auto sum = std::make_shared<ov::op::v1::Add>(lastNode, inputParams[1]);
-        fusedOps.insert(fusedOps.begin(), "Add");
+        auto sum = ConvSumInPlaceTest::addSum(lastNode, inputParams);
 
         auto shapeOf = std::make_shared<ov::op::v3::ShapeOf>(sum);
-        return std::make_shared<ov::op::v1::Reshape>(sum, shapeOf, true);
+        auto reshape = std::make_shared<ov::op::v1::Reshape>(sum, shapeOf, true);
+        if (!ov::intel_cpu::hasAvx2Support()) {
+            reshape->set_friendly_name("BroadcastSumReshape");
+        }
+        return reshape;
     }
 };
 
@@ -284,7 +340,7 @@ TEST_P(ConvSumInPlaceTestSeveralConsumers, CompareWithRefs) {
 
     run();
 
-    CheckPluginRelatedResults(compiledModel, "Convolution");
+    checkBroadcastSumResults();
 }
 
 class ConvSumBroadcastTest : public ConvSumInPlaceTest {
@@ -298,9 +354,11 @@ protected:
 };
 
 TEST_P(ConvSumBroadcastTest, CompareWithRefs) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED()
+
     run();
 
-    CheckPluginRelatedResults(compiledModel, "Convolution");
+    checkBroadcastSumResults();
 }
 
 class Conv1x1SumUnsupportedBroadcastTest : public ConvSumInPlaceTest {
@@ -316,6 +374,9 @@ public:
 
 protected:
     bool primTypeCheck(std::string primType) const override {
+        if (!ov::intel_cpu::hasAvx2Support()) {
+            return ConvSumInPlaceTest::primTypeCheck(primType);
+        }
         auto isaType = getISA(runtimeType == ov::element::Type_t::f32);
         if (isaType == "")
             return primType == "ref";

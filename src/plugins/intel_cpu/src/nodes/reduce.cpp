@@ -8,6 +8,7 @@
 #include <cassert>
 #include <cmath>
 #include <common/c_types_map.hpp>
+#include <common/memory_desc_wrapper.hpp>
 #include <common/primitive_attr.hpp>
 #include <common/utils.hpp>
 #include <cstddef>
@@ -30,8 +31,8 @@
 #include "eltwise.h"
 #include "fake_quantize.h"
 #include "graph_context.h"
-#include "memory_desc/blocked_memory_desc.h"
 #include "memory_desc/cpu_memory_desc.h"
+#include "memory_desc/cpu_memory_desc_utils.h"
 #include "node.h"
 #include "nodes/common/blocked_desc_creator.h"
 #include "nodes/node_config.h"
@@ -2186,6 +2187,17 @@ void Reduce::initSupportedPrimitiveDescriptors() {
         }
     } else {
         pushDesc(LayoutType::ncsp, LayoutType::ncsp, ov::element::f32, ov::element::f32, impl_desc_type::ref);
+        if (fusedWith.empty() &&
+            (getInputShapeAtPort(REDUCE_DATA).getRank() == 4 || getInputShapeAtPort(REDUCE_DATA).getRank() == 5)) {
+            // Reference reduction maps logical elements to physical offsets on both sides.
+            for (const auto format : {LayoutType::nspc, LayoutType::nCsp8c, LayoutType::nCsp16c}) {
+                pushDesc(format,
+                         keep_dims ? format : LayoutType::ncsp,
+                         ov::element::f32,
+                         ov::element::f32,
+                         impl_desc_type::ref);
+            }
+        }
     }
 }
 
@@ -2259,7 +2271,7 @@ void Reduce::prepareParams() {
         return post_kernel;
     };
 
-    if (compile_post_kernel) {
+    if (jit_mode && ov::with_cpu_x86_avx2() && compile_post_kernel) {
         setPostOps(attr, dst_dims, true);
 
         auto reduce_post_jcp = jcp;
@@ -2318,7 +2330,8 @@ void Reduce::createPrimitive() {
     jcp.round_to_zero = round_to_zero;
 
 #if defined(OPENVINO_ARCH_X86_64)
-    compile_post_kernel = jit_mode;
+    // The reference path performs its own post-processing and must not require an AVX2/AVX-512 kernel.
+    compile_post_kernel = jit_mode && ov::with_cpu_x86_avx2();
 #else
     compile_post_kernel = false;
 #endif  // OPENVINO_ARCH_X86_64
@@ -2364,6 +2377,11 @@ void Reduce::createPrimitive() {
 
 void Reduce::create_reduce_kernel(std::shared_ptr<jit_uni_reduce_kernel>& kernel,
                                   [[maybe_unused]] const jit_reduce_config_params& jcp) {
+    if (!jit_mode || !ov::with_cpu_x86_avx2()) {
+        kernel.reset();
+        jit_mode = false;
+        return;
+    }
 #if defined(OPENVINO_ARCH_X86_64)
     if (ov::with_cpu_x86_avx512_core()) {
         kernel = std::make_shared<jit_uni_reduce_kernel_f32<cpu::x64::avx512_core>>(jcp);
@@ -2402,7 +2420,7 @@ void Reduce::execute([[maybe_unused]] const dnnl::stream& strm) {
         return;
     }
 
-    if (jit_mode) {
+    if (jit_mode && ov::with_cpu_x86_avx2()) {
         if (is_hybrid_layout) {
             dst_data = reinterpret_cast<uint8_t*>(prc_mem.get_data_handle());
         }
@@ -3570,8 +3588,15 @@ void Reduce::reduce_ref_process(const float* in_ptr,
     }
     reduced_dims_work_amount /= work_amount_dst;
 
-    VectorDims src_strides =
-        getParentEdgeAt(REDUCE_DATA)->getMemory().getDescWithType<BlockedMemoryDesc>()->getStrides();
+    VectorDims src_strides(src_dims.size(), 1);
+    const auto src_desc = MemoryDescUtils::convertToDnnlMemoryDesc(getSrcMemoryAtPort(REDUCE_DATA)->getDescPtr());
+    const dnnl::impl::memory_desc_wrapper src_wrapper(src_desc->getDnnlDesc().get());
+    const auto dst_desc = MemoryDescUtils::convertToDnnlMemoryDesc(getDstMemoryAtPort(0)->getDescPtr());
+    const dnnl::impl::memory_desc_wrapper dst_wrapper(dst_desc->getDnnlDesc().get());
+    // Iterate logical dimensions, excluding channel padding for blocked layouts.
+    for (size_t axis = src_dims.size() - 1; axis > 0; --axis) {
+        src_strides[axis - 1] = src_strides[axis] * src_dims[axis];
+    }
     parallel_nt(0, [&](const int ithr, const int nthr) {
         int j = 0;
         size_t i = 0;
@@ -3595,7 +3620,8 @@ void Reduce::reduce_ref_process(const float* in_ptr,
                     }
                     update_idx = false;
                 }
-                reduce_prod = func(reduce_prod, in_ptr[src_idx]);
+                const size_t offset = src_wrapper.off_l(src_idx);
+                reduce_prod = func(reduce_prod, in_ptr[offset]);
                 for (j = axes_for_reduction.size() - 1; j >= 0; j--) {
                     src_counters[axes_for_reduction[j]]++;
                     if (src_counters[axes_for_reduction[j]] < src_dims[axes_for_reduction[j]]) {
@@ -3606,7 +3632,7 @@ void Reduce::reduce_ref_process(const float* in_ptr,
                     update_idx = true;
                 }
             }
-            out_ptr[dst_idx] = reduce_prod;
+            out_ptr[dst_wrapper.off_l(dst_idx)] = reduce_prod;
             for (j = process_dst_dims.size() - 1; j >= 0; j--) {
                 dst_counters[j]++;
                 if (dst_counters[j] < process_dst_dims[j]) {
@@ -3622,6 +3648,8 @@ void Reduce::reduce_ref_process(const float* in_ptr,
 
 inline void Reduce::reduce_ref_map(float* out_ptr, size_t work_amount_dst, size_t reduced_dims_work_amount) {
     const auto& cpu_parallel = context->getCpuParallel();
+    const auto dst_desc = MemoryDescUtils::convertToDnnlMemoryDesc(getDstMemoryAtPort(0)->getDescPtr());
+    const dnnl::impl::memory_desc_wrapper dst_wrapper(dst_desc->getDnnlDesc().get());
     switch (algorithm) {
     case Algorithm::ReduceAnd:
     case Algorithm::ReduceL1:
@@ -3634,18 +3662,20 @@ inline void Reduce::reduce_ref_map(float* out_ptr, size_t work_amount_dst, size_
         break;
     case Algorithm::ReduceL2:
         cpu_parallel->parallel_for(work_amount_dst, [&](size_t i) {
-            out_ptr[i] = std::sqrt(out_ptr[i]);
+            const auto offset = dst_wrapper.off_l(i);
+            out_ptr[offset] = std::sqrt(out_ptr[offset]);
         });
         break;
     case Algorithm::ReduceLogSum:
     case Algorithm::ReduceLogSumExp:
         cpu_parallel->parallel_for(work_amount_dst, [&](size_t i) {
-            out_ptr[i] = logf(out_ptr[i]);
+            const auto offset = dst_wrapper.off_l(i);
+            out_ptr[offset] = logf(out_ptr[offset]);
         });
         break;
     case Algorithm::ReduceMean:
         cpu_parallel->parallel_for(work_amount_dst, [&](size_t i) {
-            out_ptr[i] /= reduced_dims_work_amount;
+            out_ptr[dst_wrapper.off_l(i)] /= reduced_dims_work_amount;
         });
         break;
     default:

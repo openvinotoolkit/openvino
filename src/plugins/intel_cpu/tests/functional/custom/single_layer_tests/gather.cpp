@@ -7,6 +7,7 @@
 #include "common_test_utils/ov_tensor_utils.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/matmul.hpp"
+#include "openvino/runtime/system_conf.hpp"
 #include "shared_test_classes/base/ov_subgraph.hpp"
 #include "utils/cpu_test_utils.hpp"
 #include "utils/general_utils.h"
@@ -69,6 +70,11 @@ protected:
         const auto& [inputShapes, axisAndBatchDims, netPrecision, isAxisConstant, cpuParams, additionalConfig] =
             this->GetParam();
         std::tie(inFmts, outFmts, priority, selectedType) = cpuParams;
+    #if defined(OPENVINO_ARCH_X86_64)
+        if (!ov::with_cpu_x86_avx2() && selectedType == "ref") {
+            selectedType = "ref_any";
+        }
+    #endif
         axis = std::get<0>(axisAndBatchDims);
         const int batchDims = std::get<1>(axisAndBatchDims);
         targetDevice = ov::test::utils::DEVICE_CPU;

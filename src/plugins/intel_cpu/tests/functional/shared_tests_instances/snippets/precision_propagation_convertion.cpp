@@ -4,6 +4,7 @@
 
 #include "snippets/precision_propagation_convertion.hpp"
 #include <gtest/gtest.h>
+#include "openvino/runtime/system_conf.hpp"
 
 namespace ov {
 namespace test {
@@ -11,6 +12,12 @@ namespace snippets {
 
 
 namespace {
+
+#if defined(OPENVINO_ARCH_X86_64)
+const bool snippets_available = ov::with_cpu_x86_avx2();
+#else
+const bool snippets_available = true;
+#endif
 
 const std::vector<std::vector<ov::test::InputShape>> input_shapes = {
         { {{}, {{1, 3, 16, 16}}}, {{}, {{1, 1, 1, 16}}} },
@@ -28,8 +35,8 @@ INSTANTIATE_TEST_SUITE_P(smoke_Snippets_PrecisionPropagation_Convertion, Precisi
                          ::testing::Combine(
                                  ::testing::ValuesIn(input_shapes),
                                  ::testing::ValuesIn(fake_quantize_intervals),
-                                 ::testing::Values(1),
-                                 ::testing::Values(1),
+                                 ::testing::Values(snippets_available ? 1 : 4),
+                                 ::testing::Values(snippets_available ? 1 : 0),
                                  ::testing::Values(ov::test::utils::DEVICE_CPU)),
                          PrecisionPropagationConvertion::getTestCaseName);
 

@@ -4,6 +4,7 @@
 
 #include "conv_maxpool_activ.hpp"
 #include "openvino/op/max_pool.hpp"
+#include "utils/precision_support.h"
 
 namespace ov {
 namespace test {
@@ -77,6 +78,11 @@ bool ConvPoolActivTest::primTypeCheck(std::string primType) const {
 #elif defined(OPENVINO_ARCH_ARM64)
     return primType == makeSelectedTypeStr(std::string("gemm_acl"), element::f32);
 #else
+#if defined(OPENVINO_ARCH_X86_64)
+    if (!ov::intel_cpu::hasAvx2Support()) {
+        return primType == "ref_any_f32" || primType == "ref_f32";
+    }
+#endif
     auto isaType = getISA(true);
     if (isaType == "")
         return primType == "ref";
