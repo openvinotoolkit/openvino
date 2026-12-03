@@ -822,11 +822,16 @@ TEST_F(SharedBufferTest, region_hint_is_shifted_to_source_and_not_clamped) {
     EXPECT_CALL(*source, hint_evict(offset, size)).Times(1);
     buffer->hint_evict(0, size);
 
-    // std::dynamic_extent is the size of the shared buffer, the source decides about the range exceeding it
-    EXPECT_CALL(*source, hint_evict(offset + 8, buffer_size)).Times(1);
+    // std::dynamic_extent is the rest of the shared buffer, not of the source
+    EXPECT_CALL(*source, hint_evict(offset + 8, buffer_size - 8)).Times(1);
     buffer->hint_evict(8, std::dynamic_extent);
-    EXPECT_CALL(*source, hint_evict(offset + size, buffer_size)).Times(1);
+    EXPECT_CALL(*source, hint_evict(offset + size, 0)).Times(1);
     buffer->hint_evict(size, std::dynamic_extent);
+
+    EXPECT_CALL(*source, hint_prefetch(offset + 8, buffer_size - 8)).Times(1);
+    buffer->hint_prefetch(8, std::dynamic_extent);
+    EXPECT_CALL(*source, hint_prefetch(offset, buffer_size)).Times(1);
+    buffer->hint_prefetch();
 }
 
 TEST_F(SharedBufferTest, common_buffer_keeps_source_id_and_offset) {

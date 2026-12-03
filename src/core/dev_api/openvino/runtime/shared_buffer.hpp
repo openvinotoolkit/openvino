@@ -46,8 +46,9 @@ public:
     void hint_evict(size_t offset = 0, size_t size = std::dynamic_extent) noexcept override {
         if constexpr (is_buffer_ptr_v<T>) {
             if (m_shared_object) {
-                // std::dynamic_extent is replaced by the size of this buffer
-                const auto region_size = size == std::dynamic_extent ? m_byte_size : size;
+                // std::dynamic_extent is the rest of this buffer, not of the shared object
+                const auto region_size =
+                    size == std::dynamic_extent ? m_byte_size - std::min(offset, m_byte_size) : size;
                 m_shared_object->hint_evict(m_properties.offset + offset, region_size);
             }
         }
@@ -56,7 +57,8 @@ public:
     util::PrefetchToken hint_prefetch(size_t offset = 0, size_t size = std::dynamic_extent) noexcept override {
         if constexpr (is_buffer_ptr_v<T>) {
             if (m_shared_object) {
-                const auto region_size = size == std::dynamic_extent ? m_byte_size : size;
+                const auto region_size =
+                    size == std::dynamic_extent ? m_byte_size - std::min(offset, m_byte_size) : size;
                 return m_shared_object->hint_prefetch(m_properties.offset + offset, region_size);
             }
         }
