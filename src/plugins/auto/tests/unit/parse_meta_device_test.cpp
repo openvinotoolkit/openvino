@@ -122,6 +122,7 @@ TEST_P(ParseMetaDeviceNoIDTest, ParseMetaDevices) {
         compareDevicePriority(result, metaDevices);
     }
 }
+
 class ParseMetaDeviceUnloadableTest : public tests::AutoTest, public ::testing::Test {};
 
 TEST_F(ParseMetaDeviceUnloadableTest, DeviceFailedToLoadIsSkipped) {

@@ -204,6 +204,7 @@ std::vector<DeviceInformation> Plugin::parse_meta_devices(const std::string& pri
             return true;
         return false;
     };
+    std::string skipped_reasons;
     unsigned int device_priority = 0;
     auto prioritiesIter = properties.find(ov::device::priorities.name());
     // if AUTO:-***,-***...., also do not need to enable device priority
@@ -296,11 +297,13 @@ std::vector<DeviceInformation> Plugin::parse_meta_devices(const std::string& pri
                                         default_device_id,
                                         unique_name,
                                         device_priority});
-            } catch (const std::runtime_error&) {
-                LOG_DEBUG_TAG("Failed to create meta device for deviceNameWithID:%s, defaultDeviceID:%s, uniqueName:%s",
-                              device_name_with_id.c_str(),
-                              default_device_id.c_str(),
-                              unique_name.c_str());
+            } catch (const std::runtime_error& ex) {
+                LOG_INFO_TAG("Skip device %s (defaultDeviceID:%s, uniqueName:%s): %s",
+                             device_name_with_id.c_str(),
+                             default_device_id.c_str(),
+                             unique_name.c_str(),
+                             ex.what());
+                skipped_reasons += "\n" + device_name_with_id + ": " + ex.what();
             }
         }
         if (enable_device_priority) {
@@ -308,6 +311,11 @@ std::vector<DeviceInformation> Plugin::parse_meta_devices(const std::string& pri
         }
     }
 
+    if (meta_devices.empty() && !skipped_reasons.empty()) {
+        LOG_WARNING_TAG("None of the candidate devices '%s' is available:%s",
+                        priorities.c_str(),
+                        skipped_reasons.c_str());
+    }
     return meta_devices;
 }
 

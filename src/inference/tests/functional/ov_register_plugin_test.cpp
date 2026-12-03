@@ -124,6 +124,23 @@ TEST(RegisterPluginTests, getVersionSkipsUnloadableAutoCandidate) {
     OV_ASSERT_NO_THROW(versions = core.get_versions("AUTO:" + broken_plugin_name));
     ASSERT_EQ(versions.count(broken_plugin_name), 0u);
 
+    // a loadable candidate next to the broken one is still reported
+    auto plugin = std::make_shared<NiceMock<ov::MockIPlugin>>();
+    ON_CALL(*plugin, get_property(ov::supported_properties.name(), _))
+        .WillByDefault(Return(std::vector<ov::PropertyName>{}));
+    ON_CALL(*plugin, get_property(ov::internal::supported_properties.name(), _))
+        .WillByDefault(Return(std::vector<ov::PropertyName>{}));
+    ON_CALL(*plugin, set_property(_)).WillByDefault(Return());
+    std::shared_ptr<ov::IPlugin> base_plugin = plugin;
+    InjectedMockPlugin injected(core, base_plugin);
+    const std::string mock_plugin_name{"MOCK_HARDWARE"};
+    OV_ASSERT_NO_THROW(
+        core.register_plugin(ov::util::make_plugin_library_name(ov::test::utils::getExecutableDirectory(),
+                                                                std::string("mock_engine") + OV_BUILD_POSTFIX),
+                             mock_plugin_name));
+    OV_ASSERT_NO_THROW(versions = core.get_versions("AUTO:" + broken_plugin_name + "," + mock_plugin_name));
+    ASSERT_EQ(versions.count(mock_plugin_name), 1u);
+
     // other virtual devices keep reporting the error
     ASSERT_THROW(core.get_versions("HETERO:" + broken_plugin_name), std::runtime_error);
 }
