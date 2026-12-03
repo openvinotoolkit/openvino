@@ -257,7 +257,8 @@ struct SemiStaticModels {
 // its weights in the same bank.
 SemiStaticModels compile_pa_semi_static_variants(const std::shared_ptr<ov::Model>& base_model,
                                                  const std::shared_ptr<const ov::IPlugin>& plugin,
-                                                 const ov::AnyMap& variant_config,
+                                                 const ov::AnyMap& properties,
+                                                 const ov::SoPtr<ov::ICompiledModel>& dynamic_model,
                                                  const std::string& pa_device) {
     ov::npuw::v1::subgraphs::PatternRegistry pa_blocks;
     ov::npuw::v1::subgraphs::ScopedPatternRegistration gpu_workaround;
@@ -280,10 +281,30 @@ SemiStaticModels compile_pa_semi_static_variants(const std::shared_ptr<ov::Model
         derived.emplace(chunk_size, std::move(variant));
     }
 
+    // One bank for all the variants, unless the caller names one.
+    const auto bank_it = properties.find(std::string(::intel_npu::NPUW_WEIGHTS_BANK::key()));
+    const auto caller_bank = bank_it == properties.end() ? std::string{} : bank_it->second.as<std::string>();
+    const auto bank = caller_bank.empty() ? ov::npuw::util::generate_random_string() : caller_bank;
+    auto config = ov::npuw::PACompiledModel::make_variant_config(properties,
+                                                                 pa_device,
+                                                                 bank,
+                                                                 ov::npuw::util::extract_npu_descriptor(plugin, properties));
+    // NPUW builds the PA blocks of the variants as new models, without the
+    // rt_info runtime options the CPU may take its cache settings from and
+    // without the 4-bit weights the GPU picks a u4 cache for. Both read the
+    // same cache pools, so the variants take the dynamic model's effective
+    // settings.
+    const auto cache_keys = is_gpu(pa_device) ? std::vector<std::string>{ov::hint::kv_cache_precision.name()}
+                                              : std::vector<std::string>{ov::key_cache_precision.name(),
+                                                                         ov::value_cache_precision.name(),
+                                                                         ov::key_cache_group_size.name(),
+                                                                         ov::value_cache_group_size.name()};
+    for (const auto& key : cache_keys) {
+        config[key] = dynamic_model->get_property(key);
+    }
     // Every subgraph is a function, its weights in the shared bank, unless a
     // subgraph that is not repeated has a dynamic shape: then those keep their
     // weights in each variant.
-    auto config = variant_config;
     if (!static_outside_pa(derived.begin()->second)) {
         LOG_INFO("PA: the model has dynamic shapes outside its PA ops; its unique subgraphs are no functions");
         config.erase(std::string(::intel_npu::NPUW_FUNCALL_FOR_ALL::key()));
@@ -418,26 +439,7 @@ ov::npuw::PACompiledModel::PACompiledModel(const std::shared_ptr<ov::Model>& mod
     OPENVINO_ASSERT(m_compiled_model != nullptr, "PACompiledModel requires a valid inner compiled model");
 
     if (is_chunkable_pa_model(model)) {
-        // One bank for all the variants, unless the caller names one.
-        const auto bank_it = properties.find(std::string(::intel_npu::NPUW_WEIGHTS_BANK::key()));
-        const auto caller_bank = bank_it == properties.end() ? std::string{} : bank_it->second.as<std::string>();
-        const auto bank = caller_bank.empty() ? ov::npuw::util::generate_random_string() : caller_bank;
-        auto variant_config =
-            make_variant_config(properties, device, bank, util::extract_npu_descriptor(plugin, properties));
-        // NPUW builds the PA blocks of the variants as new models, without the
-        // rt_info runtime options the CPU may take its cache settings from and
-        // without the 4-bit weights the GPU picks a u4 cache for. Both read the
-        // same cache pools, so the variants take the dynamic model's effective
-        // settings.
-        const auto cache_keys = is_gpu(device) ? std::vector<std::string>{ov::hint::kv_cache_precision.name()}
-                                               : std::vector<std::string>{ov::key_cache_precision.name(),
-                                                                          ov::value_cache_precision.name(),
-                                                                          ov::key_cache_group_size.name(),
-                                                                          ov::value_cache_group_size.name()};
-        for (const auto& key : cache_keys) {
-            variant_config[key] = m_compiled_model->get_property(key);
-        }
-        auto compiled = compile_pa_semi_static_variants(model, plugin, variant_config, device);
+        auto compiled = compile_pa_semi_static_variants(model, plugin, properties, m_compiled_model, device);
         m_semi_static_models = std::move(compiled.variants);
         m_lm_head = std::move(compiled.lm_head);
     } else {
