@@ -199,7 +199,9 @@ them — see below):
 - **Schema-validator interpreter** — the pre-agent step installs `jsonschema` into setup-python's
   environment. Invoke `"$pythonLocation/bin/python3"` with format checking; plain `python3` may
   select the system interpreter. Include the `format-nongpl` extra: without its optional dependencies,
-  even `FormatChecker()` can silently accept invalid timestamps. Never use partial ad-hoc checks.
+  even `FormatChecker()` can silently accept invalid timestamps. RFC 3339 permits lowercase `t`/`z`;
+  normalize them before passing schema-validated timestamps to `datetime.fromisoformat`.
+  Never use partial ad-hoc checks.
 - **Safe-output runner dependencies** — safe-output jobs run on separate runners from pre-agent
   steps. Check out the schemas and install their validation dependencies in the safe-output job
   itself; do not assume packages or files installed by an earlier job are available. For

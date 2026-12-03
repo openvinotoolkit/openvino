@@ -462,6 +462,7 @@ artifact. Each pattern is validated against that doctor's schema with JSON Schem
 before it is included. Historical records missing only `schema_version` are treated as version 1.0
 and still undergo full validation; other invalid records fail the notification rather than being
 silently omitted. Equal-count patterns are ordered by parsed timestamp instants, not timestamp text.
+Sorting accepts both uppercase and lowercase RFC 3339 timestamp separators.
 The agent does not generate or send `statistics` /
 `statistics_json` arguments: custom safe-output string fields have a 10 KiB limit, which caused
 otherwise successful investigations to truncate the database. Missing or malformed knowledge-base

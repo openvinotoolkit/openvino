@@ -84,7 +84,7 @@ def build_statistics(store: Path, schema_path: Path) -> dict[str, Any]:
         raise ValueError(f"No CI Doctor pattern records found in {patterns_dir}")
 
     def timestamp(value: str) -> datetime:
-        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return datetime.fromisoformat(value.upper().replace("Z", "+00:00"))
 
     patterns.sort(key=lambda pattern: (pattern["count"], timestamp(pattern["last_seen"])), reverse=True)
     return {

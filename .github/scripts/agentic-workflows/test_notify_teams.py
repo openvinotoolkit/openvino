@@ -149,6 +149,28 @@ class StatisticsTest(unittest.TestCase):
             statistics = build_statistics(store, schema_path("merge_queue"))
             self.assertEqual([record["title"] for record in statistics["patterns"]], ["Newer", "Older"])
 
+    def test_equal_counts_sort_rfc3339_timestamps_with_lowercase_and_offsets(self):
+        timestamps = [
+            "2026-12-02T00:00:00Z",
+            "2026-12-02t00:00:00.020z",
+            "2026-12-02T01:00:00.010+01:00",
+            "2026-12-02T00:00:00.015z",
+            "2026-12-01t23:59:59Z",
+        ]
+        for source in SOURCES:
+            with self.subTest(source=source), tempfile.TemporaryDirectory() as directory:
+                store = Path(directory)
+                records = [
+                    pattern_record(source, title=str(number), last_seen=timestamp)
+                    for number, timestamp in enumerate(timestamps)
+                ]
+                write_store(store, source, records)
+                statistics = build_statistics(store, schema_path(source))
+                self.assertEqual(
+                    [record["last_seen"] for record in statistics["patterns"]],
+                    [timestamps[index] for index in (1, 3, 2, 0, 4)],
+                )
+
     def test_missing_empty_or_corrupt_store_fails_explicitly(self):
         with tempfile.TemporaryDirectory() as directory:
             store = Path(directory)
