@@ -48,6 +48,8 @@ enum class LossyWeightApproximation {
     // Q5_K asymmetric weights faithfully decoded and requantized group-wise to OpenVINO u8.
     Q5_K_REQUANT,
     Q5_K_SYMMETRIC_REQUANT,
+    // Q6_K / Q5_1 MoE expert weights requantized to symmetric int8 with one f16 scale per 32 weights.
+    EXPERT_Q8_0_REQUANT,
 };
 
 // Warn -- ONCE per process and per approximation kind -- that weights are being converted with a
