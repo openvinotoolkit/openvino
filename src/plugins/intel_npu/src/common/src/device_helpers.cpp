@@ -4,7 +4,51 @@
 
 #include "intel_npu/common/device_helpers.hpp"
 
+#include <charconv>
+#include <iterator>
+#include <system_error>
+
 #include "openvino/core/except.hpp"
+#include "openvino/runtime/properties.hpp"
+
+namespace {
+
+constexpr std::string_view DEVICE_DESCRIPTOR_PREFIX = "npu.v1:";
+constexpr std::string_view DEVICE_ID_KEY = "deviceId=0x";
+constexpr std::string_view SUBDEVICE_ID_KEY = ",subdeviceId=";
+constexpr std::string_view NUM_SLICES_KEY = ",numSlices=";
+
+// std::to_chars and std::from_chars do not depend on the locale, unlike streams
+void appendNumber(std::string& text, const uint32_t value, const int base) {
+    char digits[16];
+    const auto result = std::to_chars(std::begin(digits), std::end(digits), value, base);
+    text.append(digits, result.ptr);
+}
+
+bool consumePrefix(std::string_view& text, const std::string_view prefix) {
+    if (text.substr(0, prefix.size()) != prefix) {
+        return false;
+    }
+    text.remove_prefix(prefix.size());
+    return true;
+}
+
+bool consumeNumber(std::string_view& text, const int base, uint32_t& value) {
+    const auto result = std::from_chars(text.data(), text.data() + text.size(), value, base);
+    if (result.ec != std::errc()) {
+        return false;
+    }
+    text.remove_prefix(static_cast<size_t>(result.ptr - text.data()));
+    return true;
+}
+
+// What a device reports: a PCI device ID, which takes 16 bits and is not 0, and at least one slice. A descriptor is
+// accepted back only with such values, so a device is described only with them as well.
+bool isDescribableDevice(const intel_npu::IDevice::DeviceProperties& deviceProperties) {
+    return deviceProperties.deviceId != 0 && deviceProperties.deviceId <= 0xFFFF && deviceProperties.numSlices != 0;
+}
+
+}  // namespace
 
 namespace intel_npu {
 
@@ -62,6 +106,43 @@ std::string utils::getOfflinePlatform(const std::string_view platform, const std
     }
 
     return std::string();
+}
+
+std::string utils::serializeDeviceDescriptor(const IDevice::DeviceProperties& deviceProperties) {
+    std::string descriptor(DEVICE_DESCRIPTOR_PREFIX);
+    descriptor.append(DEVICE_ID_KEY);
+    appendNumber(descriptor, deviceProperties.deviceId, 16);
+    descriptor.append(SUBDEVICE_ID_KEY);
+    appendNumber(descriptor, deviceProperties.subdeviceId, 10);
+    descriptor.append(NUM_SLICES_KEY);
+    appendNumber(descriptor, deviceProperties.numSlices, 10);
+    return descriptor;
+}
+
+IDevice::DeviceProperties utils::parseDeviceDescriptor(const std::string_view descriptor) {
+    IDevice::DeviceProperties deviceProperties{};
+    std::string_view text = descriptor;
+    const bool parsed = consumePrefix(text, DEVICE_DESCRIPTOR_PREFIX) && consumePrefix(text, DEVICE_ID_KEY) &&
+                        consumeNumber(text, 16, deviceProperties.deviceId) && consumePrefix(text, SUBDEVICE_ID_KEY) &&
+                        consumeNumber(text, 10, deviceProperties.subdeviceId) && consumePrefix(text, NUM_SLICES_KEY) &&
+                        consumeNumber(text, 10, deviceProperties.numSlices) && text.empty();
+
+    // Only the exact text the plugin writes is accepted: this also rejects upper-case hex digits and leading zeros
+    if (!parsed || serializeDeviceDescriptor(deviceProperties) != descriptor) {
+        OPENVINO_THROW("Unrecognized device descriptor '",
+                       descriptor,
+                       "' in ",
+                       ov::compilation_device_descriptor.name(),
+                       ". Pass the value read from ",
+                       ov::current_device_descriptor.name(),
+                       " unchanged.");
+    }
+    if (!isDescribableDevice(deviceProperties)) {
+        OPENVINO_THROW("The device descriptor '",
+                       descriptor,
+                       "' does not name a device: it needs a 16-bit device ID other than 0, and at least one slice.");
+    }
+    return deviceProperties;
 }
 
 std::shared_ptr<IEngineDevice> utils::getDeviceById(const ov::SoPtr<IEngineBackend>& engineBackend,
@@ -141,6 +222,30 @@ uint32_t utils::getMaxTiles(const ov::SoPtr<IEngineBackend>& engineBackend, cons
     auto device = getDeviceById(engineBackend, devName);
     if (device) {
         return device->getMaxNumSlices();
+    }
+
+    OPENVINO_THROW("No device with name '", specifiedDeviceName, "' is available");
+}
+
+std::string utils::getDeviceDescriptor(const ov::SoPtr<IEngineBackend>& engineBackend,
+                                       const std::string& specifiedDeviceName) {
+    const auto devName = getDeviceName(engineBackend, specifiedDeviceName);
+    auto device = getDeviceById(engineBackend, devName);
+    if (device) {
+        const auto deviceProperties = device->getDeviceProperties();
+        // A descriptor that parseDeviceDescriptor() would reject could not be passed back
+        if (!isDescribableDevice(deviceProperties)) {
+            OPENVINO_THROW("The device '",
+                           devName,
+                           "' reports properties a device descriptor cannot hold: device ID 0x",
+                           std::hex,
+                           deviceProperties.deviceId,
+                           std::dec,
+                           ", ",
+                           deviceProperties.numSlices,
+                           " slices.");
+        }
+        return serializeDeviceDescriptor(deviceProperties);
     }
 
     OPENVINO_THROW("No device with name '", specifiedDeviceName, "' is available");
