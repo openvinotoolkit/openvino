@@ -58,7 +58,16 @@ size_t gathermatmul_t1_dpas_min_tokens() {
 }
 
 size_t gathermatmul_t1_dpas_max_subtiles(size_t rows, size_t n_experts) {
-    return (rows + 7) / 8 + n_experts;
+    // Preserve the empty-shape capacity; real routes have rows and at least one expert.
+    if (rows == 0 || n_experts == 0) {
+        return rows / 8 + (rows % 8 != 0) + n_experts;
+    }
+    // The builder emits sum ceil(count[e] / 8): at most one subtile per row, or
+    // floor((rows + 7 * n_experts) / 8). Split the latter to avoid size_t overflow.
+    if (n_experts >= rows) {
+        return rows;
+    }
+    return rows / 8 + 7 * (n_experts / 8) + (rows % 8 + 7 * (n_experts % 8)) / 8;
 }
 
 size_t gathermatmul_t1_dpas_xd_elems(const RuntimeParams& params, size_t max_subtiles) {
