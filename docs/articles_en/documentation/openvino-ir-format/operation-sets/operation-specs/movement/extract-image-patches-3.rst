@@ -26,21 +26,21 @@ The "auto_pad" attribute has no effect on the size of each patch, it determines 
 * *sizes*
 
   * **Description**: *sizes* is a size ``[size_rows, size_cols]`` of the extracted patches.
-  * **Range of values**: non-negative integer number
+  * **Range of values**: positive integer number
   * **Type**: ``int[]``
   * **Required**: *yes*
 
 * *strides*
 
   * **Description**: *strides* is a distance ``[stride_rows, stride_cols]`` between centers of two consecutive patches in an input tensor.
-  * **Range of values**: non-negative integer number
+  * **Range of values**: positive integer number
   * **Type**: ``int[]``
   * **Required**: *yes*
 
 * *rates*
 
   * **Description**: *rates* is the input stride ``[rate_rows, rate_cols]``, specifying how far two consecutive patch samples are in the input. Equivalent to extracting patches with ``patch_sizes_eff = patch_sizes + (patch_sizes - 1) * (rates - 1)``, followed by subsampling them spatially by a factor of rates. This is equivalent to rate in dilated (a.k.a. Atrous) convolutions.
-  * **Range of values**: non-negative integer number
+  * **Range of values**: positive integer number
   * **Type**: ``int[]``
   * **Required**: *yes*
 
