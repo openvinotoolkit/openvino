@@ -289,8 +289,8 @@ public:
     const ImplementationsFactory& get_impls_factory() const {
         return *_impls_factory;
     }
-    // A dynamic convolution/deconvolution with a static-only oneDNN impl, constant weights and no zero points: its static impl
-    // for a new shape can be created ahead of execution, see network::create_static_impls_ahead().
+    // A dynamic convolution/deconvolution with a static-only oneDNN impl, constant weights, no zero points and no fused f32
+    // constant: its static impl for a new shape can be created ahead of execution, see network::create_static_impls_ahead().
     bool can_create_static_impl_ahead() const;
     // return pointer to const to prevent arbitrary 'execute' call -> use primitive_inst.execute() instead
     const primitive_impl* get_impl() const { return _impl.get(); }
