@@ -529,16 +529,20 @@ std::shared_ptr<Node> GGUFFileWeight::clone_with_new_inputs(const OutputVector& 
 std::shared_ptr<v0::Constant> GGUFFileWeight::packed_bytes() const {
     if (get_input_size() == 1)
         return as_type_ptr<v0::Constant>(get_input_node_shared_ptr(0));
-    size_t total = 0;
-    for (const auto& fragment : input_values())
-        total += fragment.get_shape()[0];
-    Tensor packed(element::u8, {total});
+    std::vector<size_t> offsets(get_input_size() + 1);
+    for (size_t index = 0; index < get_input_size(); ++index)
+        offsets[index + 1] = offsets[index] + get_input_shape(index)[0];
+    Tensor packed(element::u8, {offsets.back()});
     auto* out = packed.data<uint8_t>();
-    for (const auto& fragment : input_values()) {
-        const auto bytes = as_type_ptr<v0::Constant>(fragment.get_node_shared_ptr());
-        std::memcpy(out, bytes->get_data_ptr(), bytes->get_byte_size());
-        out += bytes->get_byte_size();
-    }
+    const auto copy = [&](size_t index) {
+        const auto bytes = as_type_ptr<v0::Constant>(get_input_node_shared_ptr(index));
+        std::memcpy(out + offsets[index], bytes->get_data_ptr(), bytes->get_byte_size());
+    };
+    if (offsets.back() >= 4 * 1024 * 1024)
+        parallel_for(get_input_size(), copy);
+    else
+        for (size_t index = 0; index < get_input_size(); ++index)
+            copy(index);
     return std::make_shared<v0::Constant>(packed);
 }
 
