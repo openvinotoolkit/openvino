@@ -117,15 +117,18 @@ TEST_P(ConcatSDPGQAF16Test, CompareWithRefs) {
 // Default u8 cache, then mixed key/value caches: one u8, the other in the inference precision (the f32 run keeps an
 // f16 hint as f32). With a u8 key the grouped key path runs; only the f16 key / u8 value direction runs the grouped
 // value loops. B = 1 always takes the loop that splits the value work over threads, B = 129 the per-sequence loop.
+// The mixed cases are checked against direct SDPA on the template plugin.
 INSTANTIATE_TEST_SUITE_P(smoke_ConcatSDPGQAF16Test,
                          ConcatSDPGQAF16Test,
                          ::testing::Combine(::testing::Values(ElementType::f32),
                                             ::testing::ValuesIn(input_shapes),
                                             ::testing::Values(ov::AnyMap{},
                                                               ov::AnyMap{{ov::key_cache_precision.name(), "u8"},
-                                                                         {ov::value_cache_precision.name(), "f16"}},
+                                                                         {ov::value_cache_precision.name(), "f16"},
+                                                                         {TEMPLATE_SDPA_REFERENCE, true}},
                                                               ov::AnyMap{{ov::key_cache_precision.name(), "f16"},
-                                                                         {ov::value_cache_precision.name(), "u8"}}),
+                                                                         {ov::value_cache_precision.name(), "u8"},
+                                                                         {TEMPLATE_SDPA_REFERENCE, true}}),
                                             ::testing::Values(false),
                                             ::testing::Values<int64_t>(8),
                                             ::testing::Values<int64_t>(2)),

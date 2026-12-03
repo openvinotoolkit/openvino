@@ -30,14 +30,16 @@ const ov::AnyMap cfg_u8_sym{
     {"KEY_CACHE_PRECISION", "u8"},
     {"VALUE_CACHE_PRECISION", "u8"},
 };
-// key and value caches with different precisions
+// key and value caches with different precisions, checked against direct SDPA on the template plugin
 const ov::AnyMap cfg_u8_key{
     {"KEY_CACHE_PRECISION", "u8"},
     {"VALUE_CACHE_PRECISION", "f32"},
+    {TEMPLATE_SDPA_REFERENCE, true},
 };
 const ov::AnyMap cfg_u8_value{
     {"KEY_CACHE_PRECISION", "f32"},
     {"VALUE_CACHE_PRECISION", "u8"},
+    {TEMPLATE_SDPA_REFERENCE, true},
 };
 
 INSTANTIATE_TEST_SUITE_P(smoke_ConcatSDPTest,
