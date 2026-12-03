@@ -179,12 +179,25 @@ bool matches_sdot_u8_oc16_convolution(const std::shared_ptr<const ov::Node>& nod
 
     // Keep the floating bias and PReLU outside the SDOT executor.
     const auto bias = ov::as_type_ptr<ov::op::v1::Add>(get_consumer(conv->output(0)));
-    if (!bias ||
-                !((bias->get_input_node_ptr(0) == conv.get() &&
-           NetworkHelper::isConstantPath(bias->get_input_node_shared_ptr(1))) ||
-                    (bias->get_input_node_ptr(1) == conv.get() &&
-           NetworkHelper::isConstantPath(bias->get_input_node_shared_ptr(0))))) {
+    if (!bias || bias->get_autob().m_type != ov::op::AutoBroadcastType::NUMPY) {
         return false;
+    }
+    const size_t conv_input = bias->get_input_node_ptr(0) == conv.get() ? 0 : 1;
+    const size_t bias_input = 1 - conv_input;
+    const auto& bias_shape = bias->get_input_partial_shape(bias_input);
+    if (!bias_shape.is_static() || !NetworkHelper::isConstantPath(bias->get_input_node_shared_ptr(bias_input))) {
+        return false;
+    }
+    const auto shape = bias_shape.to_shape();
+    const auto& output_shape = conv->get_output_shape(0);
+    if (shape.size() > output_shape.size()) {
+        return false;
+    }
+    const auto offset = output_shape.size() - shape.size();
+    for (size_t axis = 0; axis < shape.size(); ++axis) {
+        if (shape[axis] != 1 && (offset + axis != 1 || shape[axis] != output_shape[1])) {
+            return false;
+        }
     }
     const auto prelu = ov::as_type_ptr<ov::op::v0::PRelu>(get_consumer(bias->output(0)));
     return prelu && prelu->input_value(0) == bias->output(0) &&

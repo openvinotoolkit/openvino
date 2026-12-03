@@ -81,6 +81,66 @@ TEST(smoke_SdotConvolutionCPU, SelectsJitOnlyForZeroPointZero) {
     }
 }
 
+TEST(smoke_SdotConvolutionCPU, SpatialAddMatchesReference) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED();
+    if (!ov::with_cpu_arm_dotprod()) {
+        GTEST_SKIP() << "Arm DotProd is required";
+    }
+
+    constexpr size_t batches = 2;
+    constexpr size_t channels = 16;
+    constexpr size_t height = 8;
+    constexpr size_t width = 128;
+    const auto scalar = [](float value) {
+        return ov::op::v0::Constant::create(element::f32, Shape{}, {value});
+    };
+    const auto param = std::make_shared<ov::op::v0::Parameter>(element::f32, Shape{batches, 3, height, width});
+    const auto low = scalar(0.F);
+    const auto high = scalar(2.55F);
+    const auto data = std::make_shared<ov::op::v0::FakeQuantize>(param, low, high, low, high, 256);
+    const auto weights = ov::op::v0::Constant::create(element::i8, Shape{channels, 3, 3, 3}, {1});
+    const auto convert = std::make_shared<ov::op::v0::Convert>(weights, element::f32);
+    std::vector<float> channelScales(channels);
+    for (size_t channel = 0; channel < channels; ++channel) {
+        channelScales[channel] = 0.02F * static_cast<float>(channel + 1);
+    }
+    const auto scales = ov::op::v0::Constant::create(element::f32, Shape{channels, 1, 1, 1}, channelScales);
+    const auto scaled = std::make_shared<ov::op::v1::Multiply>(convert, scales);
+    const auto conv = std::make_shared<ov::op::v1::Convolution>(data,
+                                                               scaled,
+                                                               Strides{1, 1},
+                                                               CoordinateDiff{1, 1},
+                                                               CoordinateDiff{1, 1},
+                                                               Strides{1, 1});
+    std::vector<float> biasValues(batches * height);
+    for (size_t row = 0; row < biasValues.size(); ++row) {
+        biasValues[row] = static_cast<float>(row + 1);
+    }
+    const auto spatialBias = ov::op::v0::Constant::create(element::f32, Shape{batches, 1, height, 1}, biasValues);
+    ov::Core core;
+    for (const bool biasFirst : {false, true}) {
+        SCOPED_TRACE(::testing::Message() << "biasFirst=" << biasFirst);
+        const auto add = biasFirst ? std::make_shared<ov::op::v1::Add>(spatialBias, conv)
+                                   : std::make_shared<ov::op::v1::Add>(conv, spatialBias);
+        const auto prelu = std::make_shared<ov::op::v0::PRelu>(add, scalar(0.1F));
+        const auto model = std::make_shared<Model>(OutputVector{prelu}, ParameterVector{param});
+        auto compiled = core.compile_model(model, utils::DEVICE_CPU, ov::hint::inference_precision(element::f32));
+        auto request = compiled.create_infer_request();
+        auto input = request.get_input_tensor();
+        std::fill_n(input.data<float>(), input.get_size(), 0.F);
+        request.infer();
+
+        const auto output = request.get_output_tensor();
+        ASSERT_EQ(output.get_shape(), (Shape{batches, channels, height, width}));
+        const auto* values = output.data<const float>();
+        for (size_t index = 0; index < output.get_size(); ++index) {
+            const auto batch = index / (channels * height * width);
+            const auto row = (index / width) % height;
+            ASSERT_FLOAT_EQ(values[index], biasValues[batch * height + row]) << "index=" << index;
+        }
+    }
+}
+
 TEST(smoke_SdotConvolutionCPU, Oc1MatchesReference) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED();
     if (!ov::with_cpu_arm_dotprod()) {
