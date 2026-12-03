@@ -27,14 +27,17 @@
 #include "openvino/op/concat.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/matmul.hpp"
+#include "openvino/op/multiply.hpp"
 #include "openvino/op/ops.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/result.hpp"
 #include "openvino/op/softmax.hpp"
+#include "openvino/op/subtract.hpp"
 #include "openvino/op/transpose.hpp"
 #include "openvino/runtime/icompiled_model.hpp"
 #include "openvino/runtime/iplugin.hpp"
+#include "openvino/runtime/make_tensor.hpp"
 #include "variable_state.hpp"
 
 #define private public
@@ -871,6 +874,499 @@ TEST(HostFlashAttentionPositionIdsFindTest, RejectsNonUnitBatchDimIn3D) {
     EXPECT_EQ(ov::npuw::runtime::host_flash_attention::PositionIDs::find(16, *rq), nullptr);
 }
 
+// ============================================================================
+// int8-compressed past KV cache
+// ============================================================================
+// The KV cache compression leaves this in an attention function: the past key / value Parameters are int8
+// and are dequantized in front of the KV Concat,
+//   key  asymmetric: Multiply(Subtract(Convert(data), Convert(zero_point)), scale)
+//   key  symmetric : Multiply(Convert(data), scale)
+//   value          : Multiply(Convert(data), scale)         (pre-transposed layout)
+// where scale / zero_point are Parameters of the function, with the sequence dimension of the data.
+
+namespace {
+
+std::shared_ptr<ov::Model> build_sdpa_model_int8_kv(bool key_asymmetric,
+                                                    bool swap_multiply_operands = false,
+                                                    bool compress_value = true,
+                                                    size_t query_size = QUERY_SIZE,
+                                                    size_t past_len = PAST_LEN,
+                                                    size_t num_heads = NUM_HEADS,
+                                                    size_t head_dim = HEAD_DIM) {
+    using namespace ov;
+    const Shape past_k_shape = {BATCH, num_heads, past_len, head_dim};
+    const Shape new_k_shape = {BATCH, num_heads, query_size, head_dim};
+    const Shape past_v_shape = {BATCH, num_heads, head_dim, past_len};
+    const Shape new_v_shape = {BATCH, num_heads, head_dim, query_size};
+    const Shape q_shape = {BATCH, num_heads, query_size, head_dim};
+    const Shape mask_shape = {BATCH, 1, query_size, past_len + query_size};
+
+    auto make_param = [](element::Type dtype, const Shape& shape, const std::string& name) {
+        auto p = std::make_shared<op::v0::Parameter>(dtype, shape);
+        p->set_friendly_name(name);
+        p->output(0).get_tensor().set_names({name});
+        return p;
+    };
+
+    auto query = make_param(element::f32, q_shape, "query.0");
+    auto past_key = make_param(element::i8, past_k_shape, "past_key_values.0.key");
+    auto key_scale =
+        make_param(element::f32, {BATCH, num_heads, past_len, 1}, "DynamicQuantize/0/past_key_values/key/scale");
+    auto key_zp = make_param(element::i8, {BATCH, num_heads, past_len, 1}, "DynamicQuantize/0/past_key_values/key/zp");
+    auto past_val = make_param(compress_value ? element::i8 : element::f32, past_v_shape, "past_key_values.0.value");
+    auto value_scale =
+        make_param(element::f32, {BATCH, num_heads, 1, past_len}, "DynamicQuantize/0/past_key_values/value/scale");
+    auto new_key = make_param(element::f32, new_k_shape, "new_key.0");
+    auto new_val = make_param(element::f32, new_v_shape, "new_value.0");
+    auto mask = make_param(element::f32, mask_shape, "mask.0");
+
+    ParameterVector params = {query, past_key, key_scale};
+    if (key_asymmetric) {
+        params.push_back(key_zp);
+    }
+    params.push_back(past_val);
+    if (compress_value) {
+        params.push_back(value_scale);
+    }
+    params.insert(params.end(), {new_key, new_val, mask});
+
+    auto dequantize = [&](const std::shared_ptr<Node>& data,
+                          const std::shared_ptr<Node>& scale,
+                          const std::shared_ptr<Node>& zero_point) {
+        std::shared_ptr<Node> x = std::make_shared<op::v0::Convert>(data, element::f32);
+        if (zero_point) {
+            x = std::make_shared<op::v1::Subtract>(x, std::make_shared<op::v0::Convert>(zero_point, element::f32));
+        }
+        std::shared_ptr<Node> result = swap_multiply_operands ? std::make_shared<op::v1::Multiply>(scale, x)
+                                                              : std::make_shared<op::v1::Multiply>(x, scale);
+        return result;
+    };
+
+    auto dequantized_key = dequantize(past_key, key_scale, key_asymmetric ? key_zp : nullptr);
+    std::shared_ptr<Node> past_value_input = past_val;
+    if (compress_value) {
+        past_value_input = dequantize(past_val, value_scale, nullptr);
+    }
+
+    auto key_concat = std::make_shared<op::v0::Concat>(OutputVector{dequantized_key, new_key}, 2);
+    key_concat->set_friendly_name("concat_key.0");
+    auto val_concat = std::make_shared<op::v0::Concat>(OutputVector{past_value_input, new_val}, 3);
+    val_concat->set_friendly_name("concat_value.0");
+
+    auto qk = std::make_shared<op::v0::MatMul>(query, key_concat, false, true);
+    qk->set_friendly_name("matmul1.0");
+    auto add = std::make_shared<op::v1::Add>(qk->output(0), mask->output(0));
+    add->set_friendly_name("add.0");
+    auto softmax = std::make_shared<op::v8::Softmax>(add->output(0), 3);
+    softmax->set_friendly_name("softmax.0");
+    auto matmul2 = std::make_shared<op::v0::MatMul>(softmax->output(0), val_concat->output(0), false, true);
+    matmul2->set_friendly_name("matmul2.0");
+
+    ResultVector results;
+    auto make_result = [&](const Output<Node>& out, const std::string& name) {
+        results.push_back(std::make_shared<op::v0::Result>(out));
+        results.back()->set_friendly_name(name);
+    };
+    make_result(key_concat->output(0), "present.0.key");
+    make_result(val_concat->output(0), "present.0.value");
+    make_result(matmul2->output(0), "attn_out.0");
+
+    auto model = std::make_shared<Model>(results, params, "sdpa_model_int8_kv");
+    model->validate_nodes_and_infer_types();
+    return model;
+}
+
+// Two past blocks per KV Concat (block-based KV cache), of which only one is int8-compressed: this function
+// cannot be handled by HFA.
+std::shared_ptr<ov::Model> build_sdpa_model_mixed_kv_blocks(bool compressed_first) {
+    using namespace ov;
+    const size_t block_len = QUERY_SIZE;
+    const Shape block_k_shape = {BATCH, NUM_HEADS, block_len, HEAD_DIM};
+    const Shape block_v_shape = {BATCH, NUM_HEADS, HEAD_DIM, block_len};
+
+    auto make_param = [](element::Type dtype, const Shape& shape, const std::string& name) {
+        auto p = std::make_shared<op::v0::Parameter>(dtype, shape);
+        p->set_friendly_name(name);
+        p->output(0).get_tensor().set_names({name});
+        return p;
+    };
+
+    auto query = make_param(element::f32, {BATCH, NUM_HEADS, QUERY_SIZE, HEAD_DIM}, "query.0");
+    auto key_i8 = make_param(element::i8, block_k_shape, "past_key_values.0.key.block0");
+    auto key_scale =
+        make_param(element::f32, {BATCH, NUM_HEADS, block_len, 1}, "DynamicQuantize/0/past_key_values/key/scale");
+    auto key_f32 = make_param(element::f32, block_k_shape, "past_key_values.0.key.block1");
+    auto val_i8 = make_param(element::i8, block_v_shape, "past_key_values.0.value.block0");
+    auto val_scale =
+        make_param(element::f32, {BATCH, NUM_HEADS, 1, block_len}, "DynamicQuantize/0/past_key_values/value/scale");
+    auto val_f32 = make_param(element::f32, block_v_shape, "past_key_values.0.value.block1");
+    auto new_key = make_param(element::f32, {BATCH, NUM_HEADS, QUERY_SIZE, HEAD_DIM}, "new_key.0");
+    auto new_val = make_param(element::f32, {BATCH, NUM_HEADS, HEAD_DIM, QUERY_SIZE}, "new_value.0");
+    auto mask = make_param(element::f32, {BATCH, 1, QUERY_SIZE, 2 * block_len + QUERY_SIZE}, "mask.0");
+
+    auto dequantize = [](const std::shared_ptr<Node>& data, const std::shared_ptr<Node>& scale) {
+        return std::make_shared<op::v1::Multiply>(std::make_shared<op::v0::Convert>(data, element::f32), scale);
+    };
+    Output<Node> key_compressed = dequantize(key_i8, key_scale);
+    Output<Node> val_compressed = dequantize(val_i8, val_scale);
+    OutputVector key_inputs = compressed_first ? OutputVector{key_compressed, key_f32, new_key}
+                                               : OutputVector{key_f32, key_compressed, new_key};
+    OutputVector val_inputs = compressed_first ? OutputVector{val_compressed, val_f32, new_val}
+                                               : OutputVector{val_f32, val_compressed, new_val};
+
+    auto key_concat = std::make_shared<op::v0::Concat>(key_inputs, 2);
+    key_concat->set_friendly_name("concat_key.0");
+    auto val_concat = std::make_shared<op::v0::Concat>(val_inputs, 3);
+    val_concat->set_friendly_name("concat_value.0");
+
+    auto qk = std::make_shared<op::v0::MatMul>(query, key_concat, false, true);
+    qk->set_friendly_name("matmul1.0");
+    auto add = std::make_shared<op::v1::Add>(qk->output(0), mask->output(0));
+    add->set_friendly_name("add.0");
+    auto softmax = std::make_shared<op::v8::Softmax>(add->output(0), 3);
+    softmax->set_friendly_name("softmax.0");
+    auto matmul2 = std::make_shared<op::v0::MatMul>(softmax->output(0), val_concat->output(0), false, true);
+    matmul2->set_friendly_name("matmul2.0");
+
+    ResultVector results;
+    auto make_result = [&](const Output<Node>& out, const std::string& name) {
+        results.push_back(std::make_shared<op::v0::Result>(out));
+        results.back()->set_friendly_name(name);
+    };
+    make_result(key_concat->output(0), "present.0.key");
+    make_result(val_concat->output(0), "present.0.value");
+    make_result(matmul2->output(0), "attn_out.0");
+
+    ParameterVector params = {query, key_i8, key_scale, key_f32, val_i8, val_scale, val_f32, new_key, new_val, mask};
+    auto model = std::make_shared<Model>(results, params, "sdpa_model_mixed_kv_blocks");
+    model->validate_nodes_and_infer_types();
+    return model;
+}
+
+// Index of the input with this tensor name, or -1
+int input_index_by_name(const std::shared_ptr<ov::Model>& model, const std::string& name) {
+    for (size_t i = 0; i < model->inputs().size(); ++i) {
+        if (model->inputs()[i].get_names().count(name) > 0) {
+            return static_cast<int>(i);
+        }
+    }
+    return -1;
+}
+
+using ov::npuw::HFATileQuantInputId;
+
+}  // namespace
+
+TEST(HostFlashAttentionInt8KVTest, SymmetricKeyAndValueAreDetected) {
+    auto result = ov::npuw::function::HostFlashAttention::from(build_sdpa_model_int8_kv(false), false);
+    ASSERT_TRUE(result.has_value());
+    EXPECT_EQ(result->_past_key_block_indices.size(), 1u);
+    EXPECT_EQ(result->_past_key_scale_indices.size(), 1u);
+    EXPECT_TRUE(result->_past_key_zp_indices.empty());
+    EXPECT_EQ(result->_past_value_block_indices.size(), 1u);
+    EXPECT_EQ(result->_past_value_scale_indices.size(), 1u);
+    EXPECT_TRUE(result->_past_value_zp_indices.empty());
+    EXPECT_EQ(result->_regular_tile_quant_index_map.count(HFATileQuantInputId::K_SCALE_TILE), 1u);
+    EXPECT_EQ(result->_regular_tile_quant_index_map.count(HFATileQuantInputId::K_ZP_TILE), 0u);
+    EXPECT_EQ(result->_regular_tile_quant_index_map.count(HFATileQuantInputId::V_SCALE_TILE), 1u);
+    EXPECT_EQ(result->_regular_tile_quant_index_map.count(HFATileQuantInputId::V_ZP_TILE), 0u);
+}
+
+TEST(HostFlashAttentionInt8KVTest, AsymmetricKeyIsDetected) {
+    auto result = ov::npuw::function::HostFlashAttention::from(build_sdpa_model_int8_kv(true), false);
+    ASSERT_TRUE(result.has_value());
+    EXPECT_EQ(result->_past_key_scale_indices.size(), 1u);
+    EXPECT_EQ(result->_past_key_zp_indices.size(), 1u);
+    EXPECT_TRUE(result->_past_value_zp_indices.empty());
+    EXPECT_EQ(result->_regular_tile_quant_index_map.count(HFATileQuantInputId::K_ZP_TILE), 1u);
+    EXPECT_EQ(result->_regular_tile_quant_index_map.count(HFATileQuantInputId::V_ZP_TILE), 0u);
+}
+
+TEST(HostFlashAttentionInt8KVTest, MultiplyOperandOrderDoesNotMatter) {
+    for (bool asymmetric : {false, true}) {
+        auto result = ov::npuw::function::HostFlashAttention::from(build_sdpa_model_int8_kv(asymmetric, true), false);
+        ASSERT_TRUE(result.has_value()) << "asymmetric=" << asymmetric;
+        EXPECT_EQ(result->_past_key_scale_indices.size(), 1u);
+        EXPECT_EQ(result->_past_key_zp_indices.size(), asymmetric ? 1u : 0u);
+        EXPECT_EQ(result->_past_value_scale_indices.size(), 1u);
+    }
+}
+
+TEST(HostFlashAttentionInt8KVTest, BlockIndicesPointAtTheQuantizedParameters) {
+    auto model = build_sdpa_model_int8_kv(true);
+    auto result = ov::npuw::function::HostFlashAttention::from(model, false);
+    ASSERT_TRUE(result.has_value());
+    auto index_of = [&](const std::string& name) {
+        for (size_t i = 0; i < model->get_parameters().size(); ++i) {
+            if (model->get_parameters()[i]->get_friendly_name() == name) {
+                return i;
+            }
+        }
+        return std::numeric_limits<size_t>::max();
+    };
+    EXPECT_EQ(result->_past_key_block_indices.at(0), index_of("past_key_values.0.key"));
+    EXPECT_EQ(result->_past_key_scale_indices.at(0), index_of("DynamicQuantize/0/past_key_values/key/scale"));
+    EXPECT_EQ(result->_past_key_zp_indices.at(0), index_of("DynamicQuantize/0/past_key_values/key/zp"));
+    EXPECT_EQ(result->_past_value_block_indices.at(0), index_of("past_key_values.0.value"));
+    EXPECT_EQ(result->_past_value_scale_indices.at(0), index_of("DynamicQuantize/0/past_key_values/value/scale"));
+}
+
+TEST(HostFlashAttentionInt8KVTest, RegularTileHasDequantizationInputsAfterTheLeadingOnes) {
+    auto result = ov::npuw::function::HostFlashAttention::from(build_sdpa_model_int8_kv(true), false);
+    ASSERT_TRUE(result.has_value());
+    const auto& regular = result->_tile_model;
+    const auto& final_tile = result->_final_tile_model;
+
+    // The leading inputs stay identical in both tile models; the dequantization inputs are appended to the
+    // regular one and found by name.
+    ASSERT_EQ(final_tile->inputs().size(), 7u);
+    ASSERT_EQ(regular->inputs().size(), 7u + 3u);
+    for (size_t i = 0; i < 7; ++i) {
+        EXPECT_EQ(regular->inputs()[i].get_names(), final_tile->inputs()[i].get_names()) << "input " << i;
+    }
+    EXPECT_EQ(input_index_by_name(final_tile, "K_SCALE_TILE"), -1);
+
+    const int k_scale = input_index_by_name(regular, "K_SCALE_TILE");
+    const int k_zp = input_index_by_name(regular, "K_ZP_TILE");
+    const int v_scale = input_index_by_name(regular, "V_SCALE_TILE");
+    ASSERT_GE(k_scale, 7);
+    ASSERT_GE(k_zp, 7);
+    ASSERT_GE(v_scale, 7);
+    EXPECT_EQ(input_index_by_name(regular, "V_ZP_TILE"), -1);
+    EXPECT_EQ(result->_regular_tile_quant_index_map.at(HFATileQuantInputId::K_SCALE_TILE),
+              static_cast<size_t>(k_scale));
+
+    // One past tile (QUERY_SIZE positions): scale / zero-point have the sequence dimension of the data
+    EXPECT_EQ(regular->inputs()[k_scale].get_shape(), (ov::Shape{BATCH, NUM_HEADS, QUERY_SIZE, 1}));
+    EXPECT_EQ(regular->inputs()[k_zp].get_shape(), (ov::Shape{BATCH, NUM_HEADS, QUERY_SIZE, 1}));
+    EXPECT_EQ(regular->inputs()[v_scale].get_shape(), (ov::Shape{BATCH, NUM_HEADS, 1, QUERY_SIZE}));
+    EXPECT_EQ(regular->inputs()[k_scale].get_element_type(), ov::element::f32);
+    EXPECT_EQ(regular->inputs()[k_zp].get_element_type(), ov::element::i8);
+}
+
+TEST(HostFlashAttentionInt8KVTest, RegularTileKVTilesAreInt8WhileStateAndFinalTileAreNot) {
+    auto result = ov::npuw::function::HostFlashAttention::from(build_sdpa_model_int8_kv(false), false);
+    ASSERT_TRUE(result.has_value());
+    EXPECT_EQ(get_input_dtype(result->_tile_model, "K_TILE"), ov::element::i8);
+    EXPECT_EQ(get_input_dtype(result->_tile_model, "V_TILE"), ov::element::i8);
+    // The accumulation state cannot be int8
+    EXPECT_NE(get_input_dtype(result->_tile_model, "PAST_ACC"), ov::element::i8);
+    EXPECT_EQ(get_input_dtype(result->_tile_model, "PAST_ACC"), get_input_dtype(result->_final_tile_model, "PAST_ACC"));
+    // The final tile receives the freshly computed (not quantized) present KV
+    EXPECT_EQ(get_input_dtype(result->_final_tile_model, "K_TILE"), ov::element::f32);
+    EXPECT_EQ(get_input_dtype(result->_final_tile_model, "V_TILE"), ov::element::f32);
+}
+
+TEST(HostFlashAttentionInt8KVTest, FusedAttentionStillGetsDequantizedTiles) {
+    // The fused FlashAttentionTile op is not touched: it only ever sees the dequantized f32 tiles.
+    auto result = ov::npuw::function::HostFlashAttention::from(build_sdpa_model_int8_kv(true), true);
+    ASSERT_TRUE(result.has_value());
+    EXPECT_GE(input_index_by_name(result->_tile_model, "K_SCALE_TILE"), 0);
+    EXPECT_EQ(input_index_by_name(result->_final_tile_model, "K_SCALE_TILE"), -1);
+}
+
+TEST(HostFlashAttentionInt8KVTest, KeyCompressedButValuePlainIsRejected) {
+    auto model = build_sdpa_model_int8_kv(false, false, /*compress_value=*/false);
+    EXPECT_FALSE(ov::npuw::function::HostFlashAttention::from(model, false).has_value());
+}
+
+TEST(HostFlashAttentionInt8KVTest, UncompressedModelHasNoDequantizationInputs) {
+    auto result = ov::npuw::function::HostFlashAttention::from(build_sdpa_model_transposed_v(), false);
+    ASSERT_TRUE(result.has_value());
+    EXPECT_TRUE(result->_past_key_scale_indices.empty());
+    EXPECT_TRUE(result->_past_key_zp_indices.empty());
+    EXPECT_TRUE(result->_past_value_scale_indices.empty());
+    EXPECT_TRUE(result->_past_value_zp_indices.empty());
+    EXPECT_TRUE(result->_regular_tile_quant_index_map.empty());
+    EXPECT_EQ(result->_tile_model->inputs().size(), result->_final_tile_model->inputs().size());
+}
+
+TEST(HostFlashAttentionInt8KVTest, CompiledInfoCarriesTheDequantizationIndices) {
+    auto func = ov::npuw::function::HostFlashAttention::from(build_sdpa_model_int8_kv(true), false);
+    ASSERT_TRUE(func.has_value());
+    ov::npuw::compiled::HostFlashAttention compiled(*func);
+    const auto& sdpa = compiled._sdpa_attention_info._sdpa_indices;
+    const auto& tile = compiled._sdpa_attention_info._tile_input_indices;
+    EXPECT_EQ(sdpa.past_key_scale_blocks, func->_past_key_scale_indices);
+    EXPECT_EQ(sdpa.past_key_zp_blocks, func->_past_key_zp_indices);
+    EXPECT_EQ(sdpa.past_value_scale_blocks, func->_past_value_scale_indices);
+    EXPECT_TRUE(sdpa.past_value_zp_blocks.empty());
+    constexpr auto none = ov::npuw::compiled::HostFlashAttentionInfo::kNoInput;
+    EXPECT_NE(tile.k_scale, none);
+    EXPECT_NE(tile.k_zp, none);
+    EXPECT_NE(tile.v_scale, none);
+    EXPECT_EQ(tile.v_zp, none);
+    EXPECT_EQ(compiled._sdpa_attention_info.quant_input_count(), 3u);
+}
+
+TEST(HostFlashAttentionInt8KVTest, CompiledInfoOfAnUncompressedModelHasNoDequantizationInputs) {
+    auto func = ov::npuw::function::HostFlashAttention::from(build_sdpa_model_transposed_v(), false);
+    ASSERT_TRUE(func.has_value());
+    ov::npuw::compiled::HostFlashAttention compiled(*func);
+    EXPECT_EQ(compiled._sdpa_attention_info.quant_input_count(), 0u);
+    EXPECT_TRUE(compiled._sdpa_attention_info._sdpa_indices.past_key_scale_blocks.empty());
+}
+
+// SWA-shrunk past (past_len < query_size): the K/V tile has the past length, and so must the scale /
+// zero-point tiles that are cut at the same positions.
+TEST(HostFlashAttentionInt8KVTest, ShortPastDequantizationTilesHaveThePastLength) {
+    constexpr size_t short_past_len = QUERY_SIZE / 2;
+    auto model = build_sdpa_model_int8_kv(true, false, true, QUERY_SIZE, short_past_len);
+    auto result = ov::npuw::function::HostFlashAttention::from(model, false);
+    ASSERT_TRUE(result.has_value());
+    ASSERT_EQ(result->_past_tile_size, static_cast<int64_t>(short_past_len));
+    const auto& regular = result->_tile_model;
+
+    const int k_tile = input_index_by_name(regular, "K_TILE");
+    const int v_tile = input_index_by_name(regular, "V_TILE");
+    const int k_scale = input_index_by_name(regular, "K_SCALE_TILE");
+    const int k_zp = input_index_by_name(regular, "K_ZP_TILE");
+    const int v_scale = input_index_by_name(regular, "V_SCALE_TILE");
+    ASSERT_GE(k_tile, 0);
+    ASSERT_GE(v_tile, 0);
+    ASSERT_GE(k_scale, 0);
+    ASSERT_GE(k_zp, 0);
+    ASSERT_GE(v_scale, 0);
+
+    EXPECT_EQ(regular->inputs()[k_tile].get_shape()[2], short_past_len);
+    EXPECT_EQ(regular->inputs()[v_tile].get_shape()[3], short_past_len);
+    EXPECT_EQ(regular->inputs()[k_scale].get_shape(), (ov::Shape{BATCH, NUM_HEADS, short_past_len, 1}));
+    EXPECT_EQ(regular->inputs()[k_zp].get_shape(), (ov::Shape{BATCH, NUM_HEADS, short_past_len, 1}));
+    EXPECT_EQ(regular->inputs()[v_scale].get_shape(), (ov::Shape{BATCH, NUM_HEADS, 1, short_past_len}));
+}
+
+// One compressed and one plain past block in the same Concat: HFA would end up with no past blocks, so it
+// must not be created at all and the function keeps the regular attention path.
+TEST(HostFlashAttentionInt8KVTest, MixedCompressedAndPlainPastBlocksAreRejected) {
+    for (bool compressed_first : {true, false}) {
+        EXPECT_FALSE(
+            ov::npuw::function::HostFlashAttention::from(build_sdpa_model_mixed_kv_blocks(compressed_first), false)
+                .has_value())
+            << "compressed_first=" << compressed_first;
+    }
+}
+
+// The runtime cuts scale / zero-point tiles along the sequence dimension of the data, which only works for
+// per-token parameters. A per-channel scale (sequence extent 1) must keep the regular attention path.
+TEST(HostFlashAttentionInt8KVTest, PerChannelScaleIsRejected) {
+    for (const bool key : {true, false}) {
+        auto model = build_sdpa_model_int8_kv(true);
+        const std::string scale_name =
+            key ? "DynamicQuantize/0/past_key_values/key/scale" : "DynamicQuantize/0/past_key_values/value/scale";
+        const ov::PartialShape per_channel =
+            key ? ov::PartialShape{BATCH, NUM_HEADS, 1, HEAD_DIM} : ov::PartialShape{BATCH, NUM_HEADS, HEAD_DIM, 1};
+        bool found = false;
+        for (const auto& param : model->get_parameters()) {
+            if (param->get_friendly_name() == scale_name) {
+                param->set_partial_shape(per_channel);
+                found = true;
+            }
+        }
+        ASSERT_TRUE(found) << scale_name;
+        model->validate_nodes_and_infer_types();
+        EXPECT_FALSE(ov::npuw::function::HostFlashAttention::from(model, false).has_value()) << "key=" << key;
+    }
+}
+
+namespace {
+// initialize_mask_cache only reads the inputs of the tile models, so plain ov::Models stand in for the
+// compiled ones.
+struct FakeCompiledHFA {
+    ov::npuw::compiled::HostFlashAttentionInfo _sdpa_attention_info;
+    std::shared_ptr<ov::Model> _compiled_tile_model;
+    std::shared_ptr<ov::Model> _compiled_final_tile_model;
+    std::shared_ptr<ov::Model> _compiled_masked_tile_model;
+    int64_t _past_tile_size = 0;
+};
+
+FakeCompiledHFA make_fake_compiled_hfa(const ov::npuw::function::HostFlashAttention& func) {
+    ov::npuw::compiled::HostFlashAttention compiled(func);
+    return {compiled._sdpa_attention_info,
+            func._tile_model,
+            func._final_tile_model,
+            func._masked_tile_model,
+            func._past_tile_size};
+}
+
+ov::npuw::runtime::host_flash_attention::HFARuntimeContext make_mask_cache(const FakeCompiledHFA& hfa) {
+    ov::npuw::runtime::host_flash_attention::HFARuntimeContext ctx;
+    ctx.initialize_mask_cache(hfa,
+                              "CPU",
+                              [](const ov::element::Type& type, const ov::Shape& shape, const std::string&) {
+                                  return ov::get_tensor_impl(ov::Tensor(type, shape));
+                              });
+    EXPECT_NO_THROW(ctx.get_final_mask_tile_buffer());
+    return ctx;
+}
+
+// Number of buffers initialize_mask_cache allocates for the regular tiles
+size_t count_regular_mask_buffers(const FakeCompiledHFA& hfa) {
+    return make_mask_cache(hfa).num_mask_tile_buffers();
+}
+}  // namespace
+
+// With mask skipping the regular tile has no mask input, and the first dequantization input (K_SCALE_TILE)
+// takes the index the mask has in the final tile. It must not be mistaken for a mask: only the final tile
+// mask buffer is allocated.
+TEST(HostFlashAttentionInt8KVTest, MaskSkippingAllocatesOnlyTheFinalMaskBuffer) {
+    auto model = build_sdpa_model_int8_kv(true);
+    annotate_mask_rt_info(model, ov::npuw::NPUW_SDPA_MASK_CAUSAL);
+    auto func = ov::npuw::function::HostFlashAttention::from(model,
+                                                             /*fused_flash_attention=*/true,
+                                                             /*enable_mask_skipping=*/true);
+    ASSERT_TRUE(func.has_value());
+    const auto hfa = make_fake_compiled_hfa(*func);
+    ASSERT_EQ(input_index_by_name(func->_tile_model, "MASK_TILE"), -1);
+    ASSERT_EQ(input_index_by_name(func->_tile_model, "K_SCALE_TILE"),
+              static_cast<int>(hfa._sdpa_attention_info._tile_input_indices.mask));
+    EXPECT_EQ(count_regular_mask_buffers(hfa), 0u);
+}
+
+// The masked tile (the past tile holding the end of the history) is the regular tile with the mask input,
+// inserted in front of the dequantization inputs: those are one index further, with the same type and shape.
+TEST(HostFlashAttentionInt8KVTest, MaskedTileHasTheMaskInFrontOfTheDequantizationInputs) {
+    auto model = build_sdpa_model_int8_kv(true);
+    annotate_mask_rt_info(model, ov::npuw::NPUW_SDPA_MASK_CAUSAL);
+    auto func = ov::npuw::function::HostFlashAttention::from(model,
+                                                             /*fused_flash_attention=*/true,
+                                                             /*enable_mask_skipping=*/true);
+    ASSERT_TRUE(func.has_value());
+    const auto& regular = func->_tile_model;
+    const auto& masked = func->_masked_tile_model;
+    ASSERT_TRUE(masked);
+    ASSERT_EQ(masked->inputs().size(), regular->inputs().size() + 1);
+
+    const auto hfa = make_fake_compiled_hfa(*func);
+    const auto& tin = hfa._sdpa_attention_info._tile_input_indices;
+    EXPECT_EQ(input_index_by_name(masked, "MASK_TILE"), static_cast<int>(tin.mask));
+    for (size_t i = 0; i < tin.mask; ++i) {
+        EXPECT_EQ(masked->inputs()[i].get_names(), regular->inputs()[i].get_names()) << "input " << i;
+    }
+    for (const char* name : {"K_SCALE_TILE", "K_ZP_TILE", "V_SCALE_TILE"}) {
+        const int idx = input_index_by_name(regular, name);
+        ASSERT_GE(idx, 0) << name;
+        ASSERT_EQ(input_index_by_name(masked, name), idx + 1) << name;
+        EXPECT_EQ(masked->inputs()[idx + 1].get_element_type(), regular->inputs()[idx].get_element_type()) << name;
+        EXPECT_EQ(masked->inputs()[idx + 1].get_shape(), regular->inputs()[idx].get_shape()) << name;
+    }
+    EXPECT_EQ(get_input_dtype(masked, "K_TILE"), ov::element::i8);
+    EXPECT_EQ(get_input_dtype(masked, "V_TILE"), ov::element::i8);
+
+    // The masked tile gets its own mask buffer, the regular tiles none
+    auto ctx = make_mask_cache(hfa);
+    EXPECT_EQ(ctx.num_mask_tile_buffers(), 0u);
+    EXPECT_NO_THROW(ctx.get_masked_mask_tile_buffer());
+}
+
+// Without mask skipping the regular tile keeps its mask, and one buffer per past tile is allocated.
+TEST(HostFlashAttentionInt8KVTest, RegularMaskBuffersAreAllocatedWithoutMaskSkipping) {
+    auto func = ov::npuw::function::HostFlashAttention::from(build_sdpa_model_int8_kv(true), false);
+    ASSERT_TRUE(func.has_value());
+    const auto hfa = make_fake_compiled_hfa(*func);
+    ASSERT_GE(input_index_by_name(func->_tile_model, "MASK_TILE"), 0);
+    EXPECT_EQ(count_regular_mask_buffers(hfa), (PAST_LEN + QUERY_SIZE + QUERY_SIZE - 1) / QUERY_SIZE);
+}
+
 // ---------------------------------------------------------------------------
 // runtime::host_flash_attention::HistorySize
 // ---------------------------------------------------------------------------
@@ -1073,9 +1569,13 @@ void HFACpuInferRequest::infer() {
     ++model->infer_count;
 }
 
-std::shared_ptr<ov::Model> build_hfa_runtime_model(size_t past_capacity = PAST_LEN, bool transposed_v = false) {
-    auto sdpa = transposed_v ? build_sdpa_model_transposed_v(QUERY_SIZE, past_capacity)
-                             : build_sdpa_model(QUERY_SIZE, past_capacity);
+// int8_kv: int8 past key (asymmetric) and value (pre-transposed), dequantized in front of the KV Concat
+std::shared_ptr<ov::Model> build_hfa_runtime_model(size_t past_capacity = PAST_LEN,
+                                                   bool transposed_v = false,
+                                                   bool int8_kv = false) {
+    auto sdpa = int8_kv        ? build_sdpa_model_int8_kv(true, false, true, QUERY_SIZE, past_capacity)
+                : transposed_v ? build_sdpa_model_transposed_v(QUERY_SIZE, past_capacity)
+                               : build_sdpa_model(QUERY_SIZE, past_capacity);
     auto attention = sdpa->get_results().back()->input_value(0);
     auto transpose =
         std::make_shared<ov::op::v1::Transpose>(attention,
@@ -1164,7 +1664,7 @@ protected:
         ov::ParameterVector parameters;
         ov::OutputVector outputs;
         for (size_t call = 0; call < (alternating_masks ? 3u : 2u); ++call) {
-            auto model = build_hfa_runtime_model(PAST_LEN, !fused);
+            auto model = build_hfa_runtime_model(PAST_LEN, !fused, m_int8_kv);
             if (call != 0) {
                 const auto suffix = "." + std::to_string(call);
                 for (const auto& node : model->get_ops()) {
@@ -1261,10 +1761,10 @@ protected:
             if (auto* hfa = ov::npuw::attn::get_compiled_hfa(desc.pipeline.context)) {
                 m_hfa = hfa;
                 if (short_tiles) {
-                    auto short_hfa =
-                        ov::npuw::function::HostFlashAttention::from(build_hfa_runtime_model(QUERY_SIZE / 2, !fused),
-                                                                     fused,
-                                                                     true);
+                    auto short_hfa = ov::npuw::function::HostFlashAttention::from(
+                        build_hfa_runtime_model(QUERY_SIZE / 2, !fused, m_int8_kv),
+                        fused,
+                        true);
                     OPENVINO_ASSERT(short_hfa.has_value());
                     hfa->_past_tile_size = short_hfa->_past_tile_size;
                     hfa->set_compiled_tile_model(compile_cpu(short_hfa->_tile_model));
@@ -1299,8 +1799,14 @@ protected:
                 .create_infer_request();
         for (const auto& port : compiled->inputs()) {
             ov::Tensor tensor(port.get_element_type(), port.get_shape());
-            auto* data = tensor.data<float>();
             const auto name = port.get_any_name();
+            if (name.find("DynamicQuantize") != std::string::npos || port.get_element_type() == ov::element::i8) {
+                fill_int8_kv_input(tensor, name, history);
+                request->set_tensor(port, ov::get_tensor_impl(tensor));
+                reference.set_tensor(name, tensor);
+                continue;
+            }
+            auto* data = tensor.data<float>();
             const size_t call = alternating_masks ? (name.back() == '2' ? 2 : name.back() == '1' ? 1 : 0) : 0;
             for (size_t i = 0; i < tensor.get_size(); ++i) {
                 data[i] = static_cast<float>(1 + i % 7 + 3 * call) / 32.0f;
@@ -1344,6 +1850,35 @@ protected:
         }
     }
 
+    // int8 KV inputs: the int8 past key / value, their scales [.., seq, 1] / [.., 1, seq] and the key zero
+    // points. The slots past the history get values far off the others, so reading them shows in the result.
+    void fill_int8_kv_input(ov::Tensor& tensor, const std::string& name, int64_t history) {
+        const auto slot_of = [&](size_t i) {
+            const bool seq_last =
+                name.find("DynamicQuantize") != std::string::npos || name.find(".value") != std::string::npos;
+            return (seq_last ? i : i / HEAD_DIM) % PAST_LEN;
+        };
+        if (tensor.get_element_type() == ov::element::f32) {  // scale
+            auto* data = tensor.data<float>();
+            for (size_t i = 0; i < tensor.get_size(); ++i) {
+                data[i] = static_cast<float>(1 + i % 5) / 64.0f;
+            }
+            return;
+        }
+        ASSERT_EQ(tensor.get_element_type(), ov::element::i8) << name;
+        auto* data = tensor.data<int8_t>();
+        const bool zero_point = name.find("/zp") != std::string::npos;
+        for (size_t i = 0; i < tensor.get_size(); ++i) {
+            if (zero_point) {
+                data[i] = static_cast<int8_t>(static_cast<int>(i % 3) - 1);
+            } else if (static_cast<int64_t>(slot_of(i)) >= history) {
+                data[i] = 127;
+            } else {
+                data[i] = static_cast<int8_t>(static_cast<int>(i % 13) - 6);
+            }
+        }
+    }
+
     size_t count(const ov::SoPtr<ov::ICompiledModel>& model) {
         return model ? std::static_pointer_cast<HFACpuCompiledModel>(model._ptr)->infer_count.load() : 0;
     }
@@ -1355,6 +1890,7 @@ protected:
     std::shared_ptr<ov::Model> m_reference_model;
     std::filesystem::path m_plan;
     ov::npuw::compiled::HostFlashAttention* m_hfa = nullptr;
+    bool m_int8_kv = false;
 };
 
 TEST_F(HostFlashAttentionRuntimeTest, FusedPartialHistory) {
@@ -1444,6 +1980,62 @@ TEST_F(HostFlashAttentionRuntimeTest, MaskedTileExportImport) {
     ASSERT_NE(m_hfa, nullptr);
     ASSERT_TRUE(m_hfa->_compiled_masked_tile_model);
     check(imported, QUERY_SIZE + 3);
+}
+
+// int8 KV cache: the masked tile takes the dequantization inputs one index after the regular tile (behind its
+// mask). Both must read the right scale / zero point tiles to match the CPU reference.
+TEST_F(HostFlashAttentionRuntimeTest, FusedInt8KVPartialHistoryUsesMaskedTile) {
+    m_int8_kv = true;
+    auto compiled = compile(true);
+    ASSERT_TRUE(m_hfa->_compiled_masked_tile_model);
+    ASSERT_NE(m_hfa->_sdpa_attention_info._tile_input_indices.k_scale,
+              ov::npuw::compiled::HostFlashAttentionInfo::kNoInput);
+    check(compiled, QUERY_SIZE + 3);
+    EXPECT_GT(count(m_hfa->_compiled_masked_tile_model), 0u);
+    EXPECT_EQ(count(m_hfa->_compiled_tile_model), count(m_hfa->_compiled_final_tile_model));
+    EXPECT_EQ(count(m_hfa->_compiled_masked_tile_model), count(m_hfa->_compiled_final_tile_model));
+}
+
+TEST_F(HostFlashAttentionRuntimeTest, FusedInt8KVShortTilesSkipsUpperTile) {
+    m_int8_kv = true;
+    auto compiled = compile(true, true);
+    check(compiled, 3);
+    EXPECT_EQ(count(m_hfa->_compiled_tile_model), 0u);
+    EXPECT_EQ(count(m_hfa->_compiled_masked_tile_model), count(m_hfa->_compiled_final_tile_model));
+}
+
+TEST_F(HostFlashAttentionRuntimeTest, FusedInt8KVShortTilesPartialHistory) {
+    m_int8_kv = true;
+    auto compiled = compile(true, true);
+    check(compiled, QUERY_SIZE / 2 + 3);
+    EXPECT_EQ(count(m_hfa->_compiled_tile_model), count(m_hfa->_compiled_final_tile_model));
+    EXPECT_EQ(count(m_hfa->_compiled_masked_tile_model), count(m_hfa->_compiled_final_tile_model));
+}
+
+TEST_F(HostFlashAttentionRuntimeTest, FusedInt8KVAlignedHistoryDoesNotUseMaskedTile) {
+    m_int8_kv = true;
+    auto compiled = compile(true);
+    check(compiled, PAST_LEN);
+    EXPECT_EQ(count(m_hfa->_compiled_tile_model), (PAST_LEN / QUERY_SIZE) * count(m_hfa->_compiled_final_tile_model));
+    EXPECT_EQ(count(m_hfa->_compiled_masked_tile_model), 0u);
+}
+
+TEST_F(HostFlashAttentionRuntimeTest, FusedInt8KVMaskedTileExportImport) {
+    m_int8_kv = true;
+    auto compiled = compile(true);
+    std::stringstream stream;
+    ASSERT_NO_THROW(compiled->export_model(stream));
+    auto imported = ov::npuw::CompiledModel::import_model(stream, m_plugin, {});
+    m_hfa = nullptr;
+    for (auto& desc : imported->m_compiled_submodels) {
+        if (auto* hfa = ov::npuw::attn::get_compiled_hfa(desc.pipeline.context)) {
+            m_hfa = hfa;
+        }
+    }
+    ASSERT_NE(m_hfa, nullptr);
+    ASSERT_TRUE(m_hfa->_compiled_masked_tile_model);
+    check(imported, QUERY_SIZE + 3);
+    EXPECT_GT(count(m_hfa->_compiled_masked_tile_model), 0u);
 }
 
 }  // namespace
