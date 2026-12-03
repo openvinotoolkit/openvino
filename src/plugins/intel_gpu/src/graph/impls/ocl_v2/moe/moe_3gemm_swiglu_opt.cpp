@@ -9,6 +9,9 @@
 #include "openvino/runtime/shared_buffer.hpp"
 #include "lru_cache.hpp"
 #include "expert_weight_providers.hpp"
+#ifdef OV_GPU_WITH_OCL_RT
+#include "residency/moe_lookahead_registry.hpp"
+#endif
 // clang-format on
 
 using ov::intel_gpu::ocl::moe::get_slot_layout;
@@ -24,11 +27,13 @@ using ov::intel_gpu::ocl::moe::RoutedWeightViews;
 #    include <array>
 #    include <chrono>
 #    include <cstdint>
+#    include <cstdlib>
 #    include <fstream>
 #    include <initializer_list>
 #    include <iostream>
 #    include <limits>
 #    include <mutex>
+#    include <numeric>
 #    include <oneapi/dnnl/dnnl.hpp>
 #    include <oneapi/dnnl/dnnl_ocl.hpp>
 #    include <sstream>
@@ -49,6 +54,9 @@ using ov::intel_gpu::ocl::moe::RoutedWeightViews;
 #    include "moe_3gemm_fused_inst.h"
 #    include "ocl_v2/utils/jitter.hpp"
 #    include "primitive_inst.h"
+#    ifdef OV_GPU_WITH_OCL_RT
+#        include "runtime/ocl/ocl_stream.hpp"
+#    endif
 
 namespace ov::intel_gpu::ocl {
 
@@ -488,9 +496,10 @@ void add_common_consts(const RuntimeParams& params, JitConstants& jit) {
 
 class MoE3GemmSwigluMLPGateUp : public KernelGenerator {
 public:
-    MoE3GemmSwigluMLPGateUp(bool disable_shared_experts = false)
+    MoE3GemmSwigluMLPGateUp(bool disable_shared_experts = false, bool pair_mask = false)
         : KernelGenerator("moe_3gemm_swiglu_mlp", "gate_up"),
-          _disable_shared_experts(disable_shared_experts) {}
+          _disable_shared_experts(disable_shared_experts),
+          _pair_mask(pair_mask) {}
 
 protected:
     [[nodiscard]] JitConstants get_jit_constants(const RuntimeParams& params) const override {
@@ -498,6 +507,7 @@ protected:
         auto desc = params.typed_desc<moe_3gemm_fused_compressed>();
         add_common_consts(params, jit);
         jit.make("GATE_UP_ENABLE", 1);
+        jit.make("LES_PAIR_MASK", _pair_mask ? 1 : 0);
         if (desc->_config.activation_type == ov::op::internal::MOE::Activation_type::GEGLU_TANH) {
             jit.make("GATE_ACT_GELU_TANH", 1);
         } else if (desc->_config.activation_type == ov::op::internal::MOE::Activation_type::GEGLU_ERF) {
@@ -523,13 +533,15 @@ protected:
 
 private:
     bool _disable_shared_experts;
+    bool _pair_mask;
 };
 
 class MoE3GemmSwigluMLPDown : public KernelGenerator {
 public:
-    MoE3GemmSwigluMLPDown(bool disable_shared_experts = false)
+    MoE3GemmSwigluMLPDown(bool disable_shared_experts = false, bool pair_mask = false)
         : KernelGenerator("moe_3gemm_swiglu_mlp", "down"),
-          _disable_shared_experts(disable_shared_experts) {}
+          _disable_shared_experts(disable_shared_experts),
+          _pair_mask(pair_mask) {}
 
 protected:
     [[nodiscard]] JitConstants get_jit_constants(const RuntimeParams& params) const override {
@@ -537,6 +549,7 @@ protected:
         auto desc = params.typed_desc<moe_3gemm_fused_compressed>();
         add_common_consts(params, jit);
         jit.make("DOWN_ENABLE", 1);
+        jit.make("LES_PAIR_MASK", _pair_mask ? 1 : 0);
         if (!_disable_shared_experts && desc->_config.num_shared_expert > 0 &&
             params.input_layouts.size() > static_cast<size_t>(MOE3GemmInputIndex::SHARED_GATE_WEIGHT)) {
             jit.make("SHARED_EXPERT_ENABLE", 1);
@@ -557,13 +570,15 @@ protected:
 
 private:
     bool _disable_shared_experts;
+    bool _pair_mask;
 };
 
 class MoE3GemmSwigluMLPReduce : public KernelGenerator {
 public:
-    MoE3GemmSwigluMLPReduce(bool disable_shared_experts = false)
+    MoE3GemmSwigluMLPReduce(bool disable_shared_experts = false, bool expert_order = false)
         : KernelGenerator("moe_3gemm_swiglu_mlp", "reduce"),
-          _disable_shared_experts(disable_shared_experts) {}
+          _disable_shared_experts(disable_shared_experts),
+          _expert_order(expert_order) {}
 
 protected:
     [[nodiscard]] JitConstants get_jit_constants(const RuntimeParams& params) const override {
@@ -571,6 +586,7 @@ protected:
         auto desc = params.typed_desc<moe_3gemm_fused_compressed>();
         add_common_consts(params, jit);
         jit.make("REDUCE_ENABLE", 1);
+        jit.make("LES_EXPERT_ORDER", _expert_order ? 1 : 0);
         if (!_disable_shared_experts && desc->_config.num_shared_expert > 0 &&
             params.input_layouts.size() > static_cast<size_t>(MOE3GemmInputIndex::SHARED_GATE_WEIGHT)) {
             jit.make("SHARED_EXPERT_ENABLE", 1);
@@ -591,6 +607,7 @@ protected:
 
 private:
     bool _disable_shared_experts;
+    bool _expert_order;
 };
 
 dnnl::memory convert2dnnl(const memory::ptr& ptr, const std::vector<int64_t>& dim, dnnl::memory::format_tag tag, int64_t offset = 0) {
@@ -634,7 +651,10 @@ public:
     Stage::Ptr scatter = make_stage<MoE3GemmSwigluScatter>();
     Stage::Ptr mlp_gate_up = make_stage<MoE3GemmSwigluMLPGateUp>();
     Stage::Ptr mlp_down = make_stage<MoE3GemmSwigluMLPDown>();
+    Stage::Ptr mlp_gate_up_masked = make_stage<MoE3GemmSwigluMLPGateUp>(false, true);
+    Stage::Ptr mlp_down_masked = make_stage<MoE3GemmSwigluMLPDown>(false, true);
     Stage::Ptr mlp_reduce = make_stage<MoE3GemmSwigluMLPReduce>();
+    Stage::Ptr mlp_reduce_expert_order = make_stage<MoE3GemmSwigluMLPReduce>(false, true);
 
     // Grouped GEMM path
     Stage::Ptr grouped_gemm_prefill_gather = make_stage<MoE3GemmSwigluPrefillGather>();
@@ -713,10 +733,22 @@ public:
     int _shared_intermediate_size;
     int _gate_up_group_size;
     int _down_group_size;
+#    ifdef OV_GPU_WITH_OCL_RT
+    std::shared_ptr<moe::LookaheadContext> _lookahead;
+#    endif
     std::shared_ptr<IExpertWeightProvider> _weight_provider;
     // OTD slot ids read by kernels that are still in flight when execute() returns,
     // so the buffer must outlive the per-call scratch_buffers.
     memory::ptr _expert_index_buffer;
+#    ifdef OV_GPU_WITH_OCL_RT
+    moe::LookaheadContext* _les_owner = nullptr;
+    struct LesDecodeMetadata {
+        std::vector<memory::ptr> buffers;
+        event::ptr last_use;
+    };
+    std::array<LesDecodeMetadata, 2> _les_decode_metadata;
+    size_t _next_les_decode_metadata = 0;
+#    endif
 
     // --- OTD helper methods (used when _weight_provider->is_offloaded()) ---
 
@@ -783,23 +815,25 @@ public:
             return;
         }
         if (!_weight_provider->is_bound()) {
-            instance._weights.gate_w = instance.input_memory_ptr(static_cast<size_t>(MOE3GemmInputIndex::WEIGHT_0));
-            instance._weights.gate_z = instance.input_memory_ptr(static_cast<size_t>(MOE3GemmInputIndex::ZP_0));
-            instance._weights.gate_s = instance.input_memory_ptr(static_cast<size_t>(MOE3GemmInputIndex::SCALE_0));
-
-            instance._weights.up_w = instance.input_memory_ptr(static_cast<size_t>(MOE3GemmInputIndex::WEIGHT_1));
-            instance._weights.up_z = instance.input_memory_ptr(static_cast<size_t>(MOE3GemmInputIndex::ZP_1));
-            instance._weights.up_s = instance.input_memory_ptr(static_cast<size_t>(MOE3GemmInputIndex::SCALE_1));
-
-            instance._weights.down_w = instance.input_memory_ptr(static_cast<size_t>(MOE3GemmInputIndex::WEIGHT_2));
-            instance._weights.down_z = instance.input_memory_ptr(static_cast<size_t>(MOE3GemmInputIndex::ZP_2));
-            instance._weights.down_s = instance.input_memory_ptr(static_cast<size_t>(MOE3GemmInputIndex::SCALE_2));
+            auto bind = [&](MOE3GemmInputIndex index) {
+                return instance.input_memory_ptr(static_cast<size_t>(index));
+            };
+            instance._weights.gate_w = bind(MOE3GemmInputIndex::WEIGHT_0);
+            instance._weights.gate_z = bind(MOE3GemmInputIndex::ZP_0);
+            instance._weights.gate_s = bind(MOE3GemmInputIndex::SCALE_0);
+            instance._weights.up_w = bind(MOE3GemmInputIndex::WEIGHT_1);
+            instance._weights.up_z = bind(MOE3GemmInputIndex::ZP_1);
+            instance._weights.up_s = bind(MOE3GemmInputIndex::SCALE_1);
+            instance._weights.down_w = bind(MOE3GemmInputIndex::WEIGHT_2);
+            instance._weights.down_z = bind(MOE3GemmInputIndex::ZP_2);
+            instance._weights.down_s = bind(MOE3GemmInputIndex::SCALE_2);
             _weight_provider->bind(instance._weights);
         }
     }
 
     void prepare_weight_pointers(typed_primitive_inst<moe_3gemm_fused_compressed>& instance, scratch_buffers& scratch) {
         if (_weight_provider->is_offloaded()) {
+            _weight_provider->configure_routed_views(get_routed_inputs(instance), get_slot_views(instance));
             set_otd_weight_pointers(instance, scratch);
         } else {
             scratch.moe_fusion_wei_addr.weight[0] = instance.input_memory_ptr(static_cast<size_t>(MOE3GemmInputIndex::WEIGHT_0));
@@ -844,6 +878,12 @@ public:
 
         auto lease = _weight_provider->try_acquire_simultaneous(expert_ids, get_routed_inputs(instance), get_slot_views(instance), stream);
         if (!lease) {
+            const auto* trace = std::getenv("MOE_LES_WAVE_TRACE");
+            if (trace && std::string_view(trace) == "1") {
+                std::ostringstream message;
+                message << "LES_BATCHED_FALLBACK layer=" << instance.id() << " pairs=" << topk_count << '\n';
+                std::cerr << message.str();
+            }
             if (auto* perf = moe_otd::get_perf_counters()) {
                 perf->batched_fallbacks.fetch_add(1, std::memory_order_relaxed);
             }
@@ -919,9 +959,17 @@ public:
         dnn_stream.wait();
 
         auto& stream = instance.get_network().get_stream();
-        auto& dnnl_weights = _dnnl_weights[expert_no];
         auto lru_expert_no = static_cast<int64_t>(
             _weight_provider->acquire_one(static_cast<uint32_t>(expert_no), get_routed_inputs(instance), get_slot_views(instance), stream));
+        bind_expert_slot(expert_no, lru_expert_no, instance, addr);
+        return true;
+    }
+
+    void bind_expert_slot(size_t expert_no,
+                          int64_t lru_expert_no,
+                          typed_primitive_inst<moe_3gemm_fused_compressed>& instance,
+                          const moe_fusion_weights_base_addr& addr) {
+        auto& dnnl_weights = _dnnl_weights[expert_no];
         const bool has_zp = instance.get_typed_desc<moe_3gemm_fused_compressed>()->_config.has_zp;
 
 #    define CONVERT_DNNL_OTD(i)                                                                                                                       \
@@ -940,7 +988,6 @@ public:
         CONVERT_DNNL_OTD(1)
         CONVERT_DNNL_OTD(2)
 #    undef CONVERT_DNNL_OTD
-        return true;
     }
 
     int get_num_grouped_experts(int num_total_experts) {
@@ -1204,6 +1251,11 @@ public:
         }
         if (needs_grouped_gpu_mask_gen()) {
             add_stage(grouped_gemm_mask_gen, params);
+        }
+        if (decode_impl == MoeGemmImpl::batched_gemv && params.prog->get_config().get_moe_lookahead_prefetch() && cur_moe->_otd.lru_expert_num > 0) {
+            add_stage(mlp_gate_up_masked, params);
+            add_stage(mlp_down_masked, params);
+            add_stage(mlp_reduce_expert_order, params);
         }
     }
 
@@ -1479,6 +1531,12 @@ public:
         cur_moe->_gate_up_group_size = _gate_up_group_size;
         cur_moe->_down_group_size = _down_group_size;
         cur_moe->_weight_provider = _weight_provider;  // shared across clones within the same network
+#    ifdef OV_GPU_WITH_OCL_RT
+        cur_moe->_les_owner = nullptr;
+        cur_moe->_lookahead.reset();
+        cur_moe->_les_decode_metadata = {};
+        cur_moe->_next_les_decode_metadata = 0;
+#    endif
         cur_moe->force_gpu_mask_gen_prefill = force_gpu_mask_gen_prefill;
         cur_moe->prefill_impl = prefill_impl;
         cur_moe->decode_impl = decode_impl;
@@ -1545,6 +1603,13 @@ public:
             const layout layout_unused(ov::Shape{1}, ov::element::i32, cldnn::format::bfyx);
             OPENVINO_ASSERT(internal_buffers.size() <= MOE_INTERNAL_BUFFER_OTD_SCALE_SLOTS, "MoE buffers overflow into the reserved OTD slot indices");
             while (internal_buffers.size() < MOE_INTERNAL_BUFFER_OTD_SCALE_SLOTS) {
+#    ifdef OV_GPU_WITH_OCL_RT
+                if (internal_buffers.size() == MOE_INTERNAL_BUFFER_ROW_LUT && token_num > 1 && select_impl(token_num) == MoeGemmImpl::batched_gemv &&
+                    params.prog->get_config().get_moe_lookahead_prefetch()) {
+                    internal_buffers.emplace_back(layout(ov::Shape{token_num * max_topk}, ov::element::i32, cldnn::format::bfyx), false);
+                    continue;
+                }
+#    endif
                 internal_buffers.emplace_back(layout_unused, false);
             }
             // Not shareable: the engine must neither pool the slots with other buffers nor free them between the executions
@@ -1738,22 +1803,101 @@ public:
     cldnn::event::ptr exec_batched_gemv(const std::vector<cldnn::event::ptr>& events,
                                         typed_primitive_inst<moe_3gemm_fused_compressed>& instance,
                                         scratch_buffers& scratch,
-                                        size_t token_num) {
+                                        size_t token_num,
+                                        bool predict) {
         auto& cur_net = instance.get_network();
         auto& stream = cur_net.get_stream();
         auto cur_moe = instance.get_typed_desc<moe_3gemm_fused_compressed>();
         int max_topk = static_cast<int>(cur_moe->_config.top_k);
 
-        auto [hidden_states_mem_ptr, hidden_states_layout] = get_input_info(instance, static_cast<size_t>(MOE3GemmInputIndex::HIDDEN_STATES));
+        auto hidden_states_mem_ptr = std::get<0>(get_input_info(instance, static_cast<size_t>(MOE3GemmInputIndex::HIDDEN_STATES)));
         auto routing_mem_ptr = scratch.topk_weights;
         _hidden_size = static_cast<int>(cur_moe->_config.hidden_size);
         _intermediate_size = static_cast<int>(cur_moe->_config.inter_size);
 
         const size_t subgroup_size = instance.get_impl_params()->get_device_info().arch >= gpu_arch::xe2 ? 32 : 16;
 
-        auto batch_mem_ptr = get_batched_gemv_expert_ids(stream, instance, scratch, token_num);
-        if (!batch_mem_ptr) {
-            return exec_batched_gemv_fallback(events, stream, instance, scratch, token_num);
+        auto batch_mem_ptr = scratch.topk_id;
+#    ifdef OV_GPU_WITH_OCL_RT
+        const bool demand_les = _les_owner != nullptr && predict && _weight_provider->is_offloaded() && _weight_provider->resident_capacity() > 0;
+        const auto* multi_token_waves_env = std::getenv("MOE_LES_MULTITOKEN_WAVES");
+        const std::string_view multi_token_waves = multi_token_waves_env ? multi_token_waves_env : "1";
+        const bool split_les = demand_les && (token_num == 1 || multi_token_waves == "1");
+        if (split_les) {
+            OPENVINO_ASSERT(mlp_gate_up_masked->kernel != nullptr,
+                            "Split LES execution is missing the masked gate/up kernel. The cached model may have been compiled with ",
+                            "GPU_MOE_LOOKAHEAD_PREFETCH=false.");
+        }
+        const bool compare = demand_les && moe_otd::les_prediction_compare_enabled();
+        std::vector<uint32_t> experts;
+        static const bool predict_before_readback = [] {
+            const auto* value = std::getenv("OV_GPU_LES_PREDICT_BEFORE_READBACK");
+            return value == nullptr || std::string_view(value) != "0";
+        }();
+        if (predict && predict_before_readback) {
+            enqueue_lookahead_prediction(events, instance, token_num);
+        }
+        if (split_les || compare) {
+            experts.resize(token_num * static_cast<size_t>(max_topk));
+            stream.wait_for_events(events);
+            if (stream.get_queue_type() == cldnn::QueueTypes::in_order) {
+                stream.finish();
+            }
+            scratch.topk_id->copy_to(stream, experts.data(), 0, 0, experts.size() * sizeof(uint32_t), true);
+        }
+        if (predict && !predict_before_readback) {
+            enqueue_lookahead_prediction(events, instance, token_num);
+        }
+        if (split_les || compare) {
+            if (compare) {
+                _lookahead->record_recall(instance.id(), experts);
+            }
+            for (auto expert : experts) {
+                OPENVINO_ASSERT(expert < static_cast<uint32_t>(cur_moe->_config.num_expert),
+                                "Lookahead TopK readback outside expert range: layer=",
+                                instance.id(),
+                                ", expert=",
+                                expert,
+                                ", count=",
+                                cur_moe->_config.num_expert,
+                                ", layout=",
+                                scratch.topk_id->get_layout().to_short_string());
+            }
+        }
+        if (split_les && token_num > 1 && std::unordered_set<uint32_t>(experts.begin(), experts.end()).size() > _weight_provider->resident_capacity()) {
+            return exec_split_onednn_waves(events, stream, instance, scratch, experts, token_num);
+        }
+        if (!split_les) {
+            if (demand_les) {
+                _lookahead->demand_partitioned(instance.id());
+                static const bool time_drain = std::getenv("MOE_LES_TIME_VERIFIER_DRAIN") != nullptr;
+                if (time_drain && token_num > 1) {
+                    const auto start = std::chrono::steady_clock::now();
+                    _lookahead->prefetcher().drain();
+                    const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start);
+                    std::ostringstream message;
+                    message << "LES_VERIFIER_DRAIN layer=" << instance.id() << " rows=" << token_num << " ns=" << elapsed.count() << '\n';
+                    std::cerr << message.str();
+                } else {
+                    _lookahead->prefetcher().drain();
+                }
+            }
+#    else
+        const bool split_les = false;
+        {
+#    endif
+            batch_mem_ptr = get_batched_gemv_expert_ids(stream, instance, scratch, token_num);
+#    ifdef OV_GPU_WITH_OCL_RT
+            if (predict) {
+                if (!demand_les) {
+                    _lookahead->demand_partitioned(instance.id());
+                }
+                _lookahead->prefetch(&instance);
+            }
+#    endif
+            if (!batch_mem_ptr) {
+                return exec_batched_gemv_fallback(events, stream, instance, scratch, token_num);
+            }
         }
 
         // gate
@@ -1800,40 +1944,207 @@ public:
                                << std::endl;
 
         {
-            // scratch.up = up(x) * silu(gate(x)) for all (token, expert) pairs
-            std::vector<memory::ptr> args_gate_up =
-                {batch_mem_ptr, mlp_gate_wei_mem, mlp_gate_scale_mem, mlp_gate_zp_mem, mlp_up_wei_mem, mlp_up_scale_mem, mlp_up_zp_mem};
-            if (_has_shared_expert) {
-                args_gate_up.insert(args_gate_up.end(), extra_args_gate_up.begin(), extra_args_gate_up.end());
-            }
-            args_gate_up.push_back(hidden_states_mem_ptr);
+            std::vector<std::pair<const char*, event::ptr>> trace_events;
+            bool pass_a = false;
+            auto enqueue_pairs = [&](const std::vector<event::ptr>& dependencies, const memory::ptr& indices, const memory::ptr& mask) {
+                std::vector<memory::ptr> args_gate_up =
+                    {indices, mlp_gate_wei_mem, mlp_gate_scale_mem, mlp_gate_zp_mem, mlp_up_wei_mem, mlp_up_scale_mem, mlp_up_zp_mem};
+                if (mask) {
+                    args_gate_up.insert(args_gate_up.begin() + 1, mask);
+                }
+                if (_has_shared_expert) {
+                    args_gate_up.insert(args_gate_up.end(), extra_args_gate_up.begin(), extra_args_gate_up.end());
+                }
+                args_gate_up.push_back(hidden_states_mem_ptr);
 
-            auto ret_event = execute_stage(events,
-                                           instance,
-                                           *stage_gate_up,
-                                           args_gate_up,
-                                           {scratch.up},
-                                           {token_num * compute_experts, subgroup_size, static_cast<size_t>(_intermediate_size / N_BLOCK)},
-                                           {1, subgroup_size, SUBGROUP_NUM});
+                auto ret_event = execute_stage(dependencies,
+                                               instance,
+                                               mask ? *mlp_gate_up_masked : *stage_gate_up,
+                                               args_gate_up,
+                                               {scratch.up},
+                                               {token_num * compute_experts, subgroup_size, static_cast<size_t>(_intermediate_size / N_BLOCK)},
+                                               {1, subgroup_size, SUBGROUP_NUM},
+                                               split_les);
+                if (split_les && moe_otd::les_trace_enabled()) {
+                    trace_events.emplace_back(pass_a ? "pass_a_gate" : "pass_b_gate", ret_event);
+                }
 
-            // scratch.y = down(scratch.up) * routing_weight for all (token, expert) pairs
-            std::vector<memory::ptr> args_down = {batch_mem_ptr, mlp_down_wei_mem, mlp_down_scale_mem, mlp_down_zp_mem};
-            if (_has_shared_expert) {
-                args_down.insert(args_down.end(), extra_args_down.begin(), extra_args_down.end());
-            }
-            args_down.push_back(scratch.up);
-            args_down.push_back(routing_mem_ptr);  // compact topk_weights [token_num * MAX_TOPK]
-            if (_has_shared_expert) {
-                args_down.push_back(scratch.routing_weights);  // shared_gate_in [token_num]
-            }
-            ret_event = execute_stage({ret_event},
-                                      instance,
-                                      *stage_down,
-                                      args_down,
-                                      {scratch.y},
-                                      {token_num * compute_experts, subgroup_size, static_cast<size_t>(_hidden_size / N_BLOCK)},
-                                      {1, subgroup_size, SUBGROUP_NUM});
+                std::vector<memory::ptr> args_down = {indices, mlp_down_wei_mem, mlp_down_scale_mem, mlp_down_zp_mem};
+                if (mask) {
+                    args_down.insert(args_down.begin() + 1, mask);
+                }
+                if (_has_shared_expert) {
+                    args_down.insert(args_down.end(), extra_args_down.begin(), extra_args_down.end());
+                }
+                args_down.push_back(scratch.up);
+                args_down.push_back(routing_mem_ptr);
+                if (_has_shared_expert) {
+                    args_down.push_back(scratch.routing_weights);
+                }
+                ret_event = execute_stage({ret_event},
+                                          instance,
+                                          mask ? *mlp_down_masked : *stage_down,
+                                          args_down,
+                                          {scratch.y},
+                                          {token_num * compute_experts, subgroup_size, static_cast<size_t>(_hidden_size / N_BLOCK)},
+                                          {1, subgroup_size, SUBGROUP_NUM},
+                                          split_les);
+                if (split_les && moe_otd::les_trace_enabled()) {
+                    trace_events.emplace_back(pass_a ? "pass_a_down" : "pass_b_down", ret_event);
+                }
+                return ret_event;
+            };
 
+            event::ptr ret_event;
+#    ifdef OV_GPU_WITH_OCL_RT
+            if (!split_les) {
+                ret_event = enqueue_pairs(events, batch_mem_ptr, nullptr);
+            } else {
+                const size_t pair_count = token_num * static_cast<size_t>(max_topk);
+                auto provider = std::dynamic_pointer_cast<moe::OffloadExpertWeightProvider>(_weight_provider);
+                OPENVINO_ASSERT(provider, "Lookahead requires an offload provider");
+                auto& prefetcher = _lookahead->prefetcher();
+                prefetcher.rethrow_if_failed();
+                std::vector<std::pair<size_t, size_t>> waves;
+                if (token_num == 1) {
+                    const size_t wave_capacity = std::min<size_t>(provider->resident_capacity(), max_topk);
+                    for (size_t first = 0; first < pair_count; first += wave_capacity) {
+                        waves.emplace_back(first, std::min(pair_count, first + wave_capacity));
+                    }
+                } else {
+                    waves = moe::plan_expert_waves(experts, provider->resident_capacity());
+                }
+                const size_t wave_count = waves.size();
+                const auto* trace = std::getenv("MOE_LES_WAVE_TRACE");
+                if (token_num > 1 && trace && std::string_view(trace) == "1") {
+                    std::ostringstream message;
+                    message << "LES_MULTITOKEN_WAVES layer=" << instance.id() << " tokens=" << token_num << " pairs=" << pair_count
+                            << " slots=" << provider->resident_capacity() << " waves=" << wave_count << '\n';
+                    std::cerr << message.str();
+                }
+                const size_t metadata_count = wave_count * 3;
+                auto& metadata_bank = _les_decode_metadata[_next_les_decode_metadata];
+                _next_les_decode_metadata = (_next_les_decode_metadata + 1) % _les_decode_metadata.size();
+                if (auto last_use = std::move(metadata_bank.last_use)) {
+                    last_use->wait();
+                }
+                if (metadata_bank.buffers.size() < metadata_count) {
+                    metadata_bank.buffers.resize(metadata_count);
+                }
+                try {
+                    for (size_t wave = 0; wave < wave_count; ++wave) {
+                        const auto first_pair = waves[wave].first;
+                        const auto last_pair = waves[wave].second;
+                        std::vector<uint32_t> wave_experts(experts.begin() + first_pair, experts.begin() + last_pair);
+                        auto partition = [&] {
+                            return provider->cache().partition_3way(
+                                wave_experts,
+                                [&] {
+                                    return prefetcher.make_ready_event();
+                                },
+                                token_num == 1 && wave > 0);
+                        }();
+                        if (!partition) {
+                            prefetcher.promote(*provider, wave_experts);
+                            _lookahead->demand_partitioned(instance.id());
+                            stream.flush();
+                            if (ret_event) {
+                                ret_event->wait();
+                            }
+                            prefetcher.drain();
+                            partition = provider->cache().partition_3way(wave_experts, [&] {
+                                return prefetcher.make_ready_event();
+                            });
+                        }
+                        OPENVINO_ASSERT(partition, "Lookahead demand cannot reserve its wave slots");
+                        if (wave == 0) {
+                            _lookahead->demand_partitioned(instance.id());
+                        }
+                        std::vector<uint32_t> missing_ids;
+                        for (const auto& load : partition->missing) {
+                            missing_ids.push_back(load.expert_id);
+                        }
+                        auto demand_event = prefetcher.demand_async(*provider, missing_ids);
+                        prefetcher.promote(*provider, wave_experts);
+                        if (wave == 0) {
+                            _lookahead->prefetch(&instance);
+                        }
+                        std::vector<int32_t> slots(pair_count, 0);
+                        std::transform(partition->slots.begin(), partition->slots.end(), slots.begin() + first_pair, [](size_t slot) {
+                            OPENVINO_ASSERT(slot <= static_cast<size_t>(std::numeric_limits<int32_t>::max()), "MoE slot ID exceeds int32_t range");
+                            return static_cast<int32_t>(slot);
+                        });
+                        std::vector<int32_t> ready_mask(token_num * compute_experts, 0);
+                        std::vector<int32_t> pending_mask(token_num * compute_experts, 0);
+                        auto mask_index = [&](size_t pair) {
+                            pair += first_pair;
+                            return pair / max_topk * compute_experts + pair % max_topk;
+                        };
+                        for (auto pair : partition->ready_pairs) {
+                            ready_mask[mask_index(pair)] = 1;
+                        }
+                        for (auto pair : partition->inflight_pairs) {
+                            pending_mask[mask_index(pair)] = 1;
+                        }
+                        for (auto pair : partition->missing_pairs) {
+                            pending_mask[mask_index(pair)] = 1;
+                        }
+                        if (_has_shared_expert && wave == 0) {
+                            for (size_t token = 0; token < token_num; ++token) {
+                                ready_mask[token * compute_experts + max_topk] = 1;
+                            }
+                        }
+                        auto upload = [&](const std::vector<int32_t>& values, size_t index) {
+                            auto& memory = metadata_bank.buffers[wave * 3 + index];
+                            if (!memory || memory->size() != values.size() * sizeof(int32_t)) {
+                                auto layout = cldnn::layout({1, 1, 1, static_cast<int64_t>(values.size())}, ov::element::i32, cldnn::format::bfyx);
+                                memory = cur_net.get_engine().allocate_memory(layout, allocation_type::usm_host, false);
+                            }
+                            mem_lock<int32_t, mem_lock_type::write> metadata(memory, stream);
+                            std::copy(values.begin(), values.end(), metadata.data());
+                            return memory;
+                        };
+                        auto indices = upload(slots, 0);
+                        auto ready_memory = upload(ready_mask, 1);
+                        auto pending_memory = upload(pending_mask, 2);
+                        auto dependencies = wave == 0 ? events : std::vector<event::ptr>{ret_event};
+                        if (!partition->ready_pairs.empty() || (_has_shared_expert && wave == 0)) {
+                            if (!prefetcher.wait_for_uploads_on_shared_queue(partition->ready_events)) {
+                                dynamic_cast<cldnn::ocl::ocl_stream&>(stream).enqueue_external_barrier(partition->ready_events);
+                            }
+                            pass_a = true;
+                            { ret_event = enqueue_pairs(dependencies, indices, ready_memory); }
+                            dependencies = {ret_event};
+                            stream.flush();
+                        }
+                        auto copy_events = partition->wait_events;
+                        if (demand_event) {
+                            copy_events.push_back(demand_event);
+                        }
+                        if (!partition->inflight_pairs.empty() || !partition->missing_pairs.empty()) {
+                            if (!prefetcher.wait_for_uploads_on_shared_queue(copy_events)) {
+                                dynamic_cast<cldnn::ocl::ocl_stream&>(stream).enqueue_external_barrier(copy_events);
+                            }
+                            pass_a = false;
+                            { ret_event = enqueue_pairs(dependencies, indices, pending_memory); }
+                        }
+                        provider->cache().unpin_all(ret_event);
+                        stream.flush();
+                    }
+                    metadata_bank.last_use = ret_event;
+                    ret = exec_batched_gemv_reduce(ret_event, instance, scratch, token_num);
+                    auto complete = stream.enqueue_marker({ret}, true);
+                    stream.flush();
+                    return complete;
+                } catch (...) {
+                    prefetcher.cancel_all();
+                    throw;
+                }
+            }
+
+#    else
+            ret_event = enqueue_pairs(events, batch_mem_ptr, nullptr);
+#    endif
             ret = exec_batched_gemv_reduce(ret_event, instance, scratch, token_num);
         }
         return ret;
@@ -1854,8 +2165,148 @@ public:
         return scratch._expert_index_buffer ? scratch._expert_index_buffer : scratch.topk_id;
     }
 
+#    ifdef OV_GPU_WITH_OCL_RT
+    cldnn::event::ptr exec_split_onednn_waves(const std::vector<cldnn::event::ptr>& events,
+                                              cldnn::stream& stream,
+                                              typed_primitive_inst<moe_3gemm_fused_compressed>& instance,
+                                              scratch_buffers& scratch,
+                                              const std::vector<uint32_t>& routed_experts,
+                                              size_t token_num) {
+        const auto desc = instance.get_typed_desc<moe_3gemm_fused_compressed>();
+        const auto& config = desc->_config;
+        auto& engine = instance.get_network().get_engine();
+        auto& dnn_stream = stream.get_onednn_stream();
+        auto provider = std::dynamic_pointer_cast<moe::OffloadExpertWeightProvider>(_weight_provider);
+        OPENVINO_ASSERT(provider, "LES waves require offloaded weights");
+        auto& prefetcher = _lookahead->prefetcher();
+        prefetcher.rethrow_if_failed();
+        update_rt_params(instance);
+        auto completion = stream.enqueue_marker(events, true);
+        init_dnnl_weights(desc, engine, scratch.moe_fusion_wei_addr);
+        const auto& buffers = instance.get_intermediates_memories();
+        scratch.x = buffers[MOE_INTERNAL_BUFFER_GATE_UP_INPUT];
+        scratch.gate = buffers[MOE_INTERNAL_BUFFER_GATE_OUTPUT];
+        if (scratch.expert_masks.empty()) {
+            prepare_expert_masks(instance, scratch, token_num);
+        }
+        expert_mask_cpu masks;
+        masks.batch.resize(config.num_expert);
+        masks.topk.resize(config.num_expert);
+        for (size_t route = 0; route < routed_experts.size(); ++route) {
+            const auto expert = routed_experts[route];
+            masks.batch[expert].push_back(static_cast<int32_t>(route / config.top_k));
+            masks.topk[expert].push_back(static_cast<int32_t>(route));
+        }
+        std::vector<uint32_t> experts;
+        std::vector<size_t> expert_offsets(config.num_expert);
+        std::vector<size_t> token_rows(token_num);
+        std::vector<int32_t> order(routed_experts.size());
+        size_t next_row = 0;
+        for (size_t expert = 0; expert < config.num_expert; ++expert) {
+            if (!masks.batch[expert].empty()) {
+                experts.push_back(static_cast<uint32_t>(expert));
+                expert_offsets[expert] = next_row;
+                for (const auto token : masks.batch[expert]) {
+                    order[token * config.top_k + token_rows[token]++] = static_cast<int32_t>(next_row++);
+                }
+            }
+        }
+        const auto capacity = provider->resident_capacity();
+        const auto waves = moe::plan_expert_waves(experts, capacity);
+        const auto* trace = std::getenv("MOE_LES_WAVE_TRACE");
+        if (trace && std::string_view(trace) == "1") {
+            std::ostringstream message;
+            message << "LES_MULTITOKEN_WAVES layer=" << instance.id() << " tokens=" << token_num << " pairs=" << routed_experts.size() << " slots=" << capacity
+                    << " waves=" << waves.size() << " backend=onednn\n";
+            std::cerr << message.str();
+        }
+        const auto down_output = scratch.y;
+        const auto down_type = down_output->get_layout().data_type;
+        const size_t hidden_size = config.hidden_size;
+        const size_t row_bytes = hidden_size * data_type_traits::size_of(down_type);
+        try {
+            for (size_t wave = 0; wave < waves.size(); ++wave) {
+                const auto [first, last] = waves[wave];
+                std::vector<uint32_t> wave_experts(experts.begin() + first, experts.begin() + last);
+                auto partition = provider->cache().partition_3way(wave_experts, [&] {
+                    return prefetcher.make_ready_event();
+                });
+                if (!partition) {
+                    prefetcher.promote(*provider, wave_experts);
+                    _lookahead->demand_partitioned(instance.id());
+                    stream.flush();
+                    completion->wait();
+                    prefetcher.drain();
+                    partition = provider->cache().partition_3way(wave_experts, [&] {
+                        return prefetcher.make_ready_event();
+                    });
+                }
+                OPENVINO_ASSERT(partition, "LES cannot reserve OneDNN wave slots");
+                if (wave == 0) {
+                    _lookahead->demand_partitioned(instance.id());
+                }
+                std::vector<uint32_t> missing;
+                for (const auto& load : partition->missing) {
+                    missing.push_back(load.expert_id);
+                }
+                auto demand = prefetcher.demand_async(*provider, missing);
+                prefetcher.promote(*provider, wave_experts);
+                if (wave == 0) {
+                    _lookahead->prefetch(&instance);
+                }
+                auto compute = [&](const std::vector<size_t>& pairs, const std::vector<event::ptr>& uploads) {
+                    if (pairs.empty()) {
+                        return;
+                    }
+                    if (!prefetcher.wait_for_uploads_on_shared_queue(uploads)) {
+                        dynamic_cast<cldnn::ocl::ocl_stream&>(stream).enqueue_external_barrier(uploads);
+                    }
+                    for (auto pair : pairs) {
+                        const auto expert = wave_experts[pair];
+                        bind_expert_slot(expert, partition->slots[pair], instance, scratch.moe_fusion_wei_addr);
+                        copy_expert_mask_to_gpu(stream, masks, expert, scratch.expert_masks[expert]);
+                        const auto rows = masks.batch[expert].size();
+                        const layout down_layout(ov::Shape{rows, hidden_size}, down_type, format::bfyx);
+                        scratch.y = engine.create_subbuffer(*down_output, down_layout, expert_offsets[expert] * row_bytes);
+                        completion = exec_resident_expert(completion, stream, instance, scratch, expert, static_cast<int>(rows));
+                    }
+                    stream.flush();
+                };
+                compute(partition->ready_pairs, partition->ready_events);
+                auto pending = partition->inflight_pairs;
+                pending.insert(pending.end(), partition->missing_pairs.begin(), partition->missing_pairs.end());
+                auto uploads = partition->wait_events;
+                if (demand) {
+                    uploads.push_back(demand);
+                }
+                compute(pending, uploads);
+                provider->cache().unpin_all(completion);
+                stream.flush();
+            }
+            const auto& order_memory = buffers[MOE_INTERNAL_BUFFER_ROW_LUT];
+            order_memory->copy_from(stream, order.data(), 0, 0, order.size() * sizeof(int32_t), true);
+            scratch.y = down_output;
+            completion = exec_batched_gemv_reduce(completion, instance, scratch, token_num, order_memory);
+            if (_has_shared_expert) {
+                completion->wait();
+                init_shared_primitives(engine, scratch.moe_fusion_wei_addr, static_cast<int>(token_num));
+                execute_shared_expert(dnn_stream,
+                                      static_cast<int>(token_num),
+                                      instance.input_memory_ptr(static_cast<size_t>(MOE3GemmInputIndex::HIDDEN_STATES)),
+                                      instance.output_memory_ptr(0),
+                                      scratch);
+            }
+            on_after_exec_sync(stream);
+            return stream.enqueue_marker({}, true);
+        } catch (...) {
+            prefetcher.cancel_all();
+            throw;
+        }
+    }
+
     // Per-expert onednn loop for a batched GEMV step whose experts cannot all be leased at once, then the shared expert,
     // which the batched GEMV would have computed
+#    endif
     cldnn::event::ptr exec_batched_gemv_fallback(const std::vector<cldnn::event::ptr>& events,
                                                  cldnn::stream& stream,
                                                  typed_primitive_inst<moe_3gemm_fused_compressed>& instance,
@@ -1888,7 +2339,8 @@ public:
     cldnn::event::ptr exec_batched_gemv_reduce(cldnn::event::ptr dep,
                                                typed_primitive_inst<moe_3gemm_fused_compressed>& instance,
                                                scratch_buffers& scratch,
-                                               size_t token_num) const {
+                                               size_t token_num,
+                                               const memory::ptr& expert_order = {}) const {
         const auto& info = instance.get_impl_params()->get_device_info();
         const size_t subgroup_size = info.arch >= gpu_arch::xe2 ? 32 : 16;
         // The local size must divide hidden_size: drivers may reject non-uniform work-groups (-54).
@@ -1898,10 +2350,14 @@ public:
             reduce_lws -= subgroup_size;
         }
         OPENVINO_ASSERT(reduce_lws > 0, "MoE mlp_reduce: hidden_size=", hidden_size, " is not a multiple of SUBGROUP_SIZE=", subgroup_size);
+        std::vector<memory::ptr> inputs{scratch.y};
+        if (expert_order) {
+            inputs.push_back(expert_order);
+        }
         return execute_stage({dep},
                              instance,
-                             *mlp_reduce,
-                             {scratch.y},
+                             expert_order ? *mlp_reduce_expert_order : *mlp_reduce,
+                             inputs,
                              {instance.output_memory_ptr(0)},
                              {token_num, hidden_size},
                              {1, reduce_lws},
@@ -2286,6 +2742,61 @@ public:
     //     scratch.y = MLP(scratch.x, .gate/up/down) * scratch.routing_weights
     //     scatter(final_hidden, scratch.y, expert_mask.batch)
     //
+    cldnn::event::ptr exec_resident_expert(cldnn::event::ptr dependency,
+                                           cldnn::stream& stream,
+                                           typed_primitive_inst<moe_3gemm_fused_compressed>& instance,
+                                           scratch_buffers& scratch,
+                                           size_t expert_no,
+                                           int n_token,
+                                           bool scatter_output = false) {
+        auto& dnn_stream = stream.get_onednn_stream();
+        auto& weights = _dnnl_weights[expert_no];
+        auto& mask = scratch.expert_masks[expert_no];
+        size_t local_size = 128;
+        while (local_size >= 8 && _hidden_size % local_size != 0) {
+            local_size /= 2;
+        }
+        OPENVINO_ASSERT(local_size >= 8, "Unsupported MoE hidden size: ", _hidden_size);
+        auto& kernel = get_kernel(n_token, static_cast<int>(expert_no), instance);
+        auto completion =
+            execute_stage({dependency},
+                          instance,
+                          *gather,
+                          {instance.input_memory_ptr(static_cast<size_t>(MOE3GemmInputIndex::HIDDEN_STATES)), scratch.topk_weights, mask.batch, mask.topk},
+                          {scratch.x, scratch.routing_weights},
+                          {static_cast<size_t>(n_token), static_cast<size_t>(_hidden_size)},
+                          {1, local_size},
+                          instance.needs_completion_event());
+        kernel.up.forward(dnn_stream,
+                          n_token,
+                          convert2dnnl(scratch.x, {n_token, weights[1].ic}, dnnl::memory::format_tag::ab),
+                          convert2dnnl(scratch.up, {n_token, _intermediate_size}, dnnl::memory::format_tag::ab),
+                          dnnl::memory());
+        kernel.gate.forward(dnn_stream,
+                            n_token,
+                            convert2dnnl(scratch.x, {n_token, weights[0].ic}, dnnl::memory::format_tag::ab),
+                            convert2dnnl(scratch.gate, {n_token, _intermediate_size}, dnnl::memory::format_tag::ab),
+                            convert2dnnl(scratch.up, {n_token, _intermediate_size}, dnnl::memory::format_tag::ab));
+        const auto top_k = static_cast<int64_t>(instance.get_typed_desc<moe_3gemm_fused_compressed>()->_config.top_k);
+        OPENVINO_ASSERT(n_token > 0 && n_token <= std::numeric_limits<int64_t>::max() / top_k, "MoE routing weights size overflow");
+        kernel.down.forward(dnn_stream,
+                            n_token,
+                            convert2dnnl(scratch.gate, {n_token, _intermediate_size}, dnnl::memory::format_tag::ab),
+                            convert2dnnl(scratch.y, {n_token, _hidden_size}, dnnl::memory::format_tag::ab),
+                            convert2dnnl(scratch.routing_weights, {n_token * top_k}, dnnl::memory::format_tag::a));
+        if (scatter_output) {
+            return execute_stage({completion},
+                                 instance,
+                                 *scatter,
+                                 {scratch.y, mask.batch},
+                                 {instance.output_memory_ptr(0)},
+                                 {static_cast<size_t>(n_token), static_cast<size_t>(_hidden_size)},
+                                 {1, local_size},
+                                 true);
+        }
+        return stream.enqueue_marker({}, true);
+    }
+
     cldnn::event::ptr exec_per_expert_onednn_linear(const std::vector<cldnn::event::ptr>& events,
                                                     cldnn::stream& stream,
                                                     typed_primitive_inst<moe_3gemm_fused_compressed>& instance,
@@ -2308,20 +2819,6 @@ public:
             prepare_expert_masks(instance, scratch, token_num);
         }
 
-        auto routing_mem_ptr = scratch.topk_weights;
-        auto final_hidden_states_mem_ptr = instance.output_memory_ptr(0);
-        auto get_best_lws = [](size_t hidden_size) {
-            const size_t candidate[] = {128, 64, 32, 16, 8};
-            for (size_t i = 0; i < sizeof(candidate) / sizeof(size_t); i++) {
-                if (hidden_size % candidate[i] == 0) {
-                    return candidate[i];
-                }
-            }
-            OPENVINO_THROW("hidden_size=", hidden_size, " is not divisible by any of ", sizeof(candidate) / sizeof(size_t), " candidates");
-        };
-        auto lws_size = get_best_lws(_hidden_size);
-        auto max_topk = static_cast<int64_t>(config.top_k);
-
         // [batch, max_topk]
         auto topk_id_mem = scratch.topk_id;
         expert_mask_cpu expert_mask;
@@ -2337,59 +2834,13 @@ public:
             }
 
             on_load_expert_weights(expert_no, instance, scratch.moe_fusion_wei_addr, dnn_stream);
-            auto& dnnl_weights = _dnnl_weights[expert_no];
 
             // expert_mask
             expert_mask_gpu& expert_mask_mem = scratch.expert_masks[expert_no];
             copy_expert_mask_to_gpu(stream, expert_mask, expert_no, expert_mask_mem);
 
             auto n_token = static_cast<int>(expert_mask.batch[expert_no].size());
-
-            // Be careful about possible overflow
-            if (n_token > std::numeric_limits<int64_t>::max() / max_topk) {
-                OPENVINO_THROW("n_token * max_topk overflow detected, n_token=", n_token, " max_topk=", max_topk);
-            }
-
-            int64_t routing_weights_size = static_cast<int64_t>(n_token * max_topk);
-            onednn_kernel& kernel = get_kernel(n_token, static_cast<int>(expert_no), instance);
-
-            // gather
-            result_event = execute_stage({result_event},
-                                         instance,
-                                         *gather,
-                                         {hidden_states_mem_ptr, routing_mem_ptr, expert_mask_mem.batch, expert_mask_mem.topk},
-                                         {scratch.x, scratch.routing_weights},
-                                         {static_cast<size_t>(n_token), static_cast<size_t>(_hidden_size)},
-                                         {1, lws_size},
-                                         instance.needs_completion_event());
-
-            // up
-            kernel.up.forward(dnn_stream,
-                              n_token,
-                              convert2dnnl(scratch.x, {static_cast<int64_t>(n_token), dnnl_weights[1].ic}, dnnl::memory::format_tag::ab),
-                              convert2dnnl(scratch.up, {static_cast<int64_t>(n_token), _intermediate_size}, dnnl::memory::format_tag::ab),
-                              dnnl::memory());
-            // gate
-            kernel.gate.forward(dnn_stream,
-                                n_token,
-                                convert2dnnl(scratch.x, {static_cast<int64_t>(n_token), dnnl_weights[0].ic}, dnnl::memory::format_tag::ab),
-                                convert2dnnl(scratch.gate, {static_cast<int64_t>(n_token), _intermediate_size}, dnnl::memory::format_tag::ab),
-                                convert2dnnl(scratch.up, {static_cast<int64_t>(n_token), _intermediate_size}, dnnl::memory::format_tag::ab));
-            // down
-            kernel.down.forward(dnn_stream,
-                                n_token,
-                                convert2dnnl(scratch.gate, {static_cast<int64_t>(n_token), _intermediate_size}, dnnl::memory::format_tag::ab),
-                                convert2dnnl(scratch.y, {static_cast<int64_t>(n_token), _hidden_size}, dnnl::memory::format_tag::ab),
-                                convert2dnnl(scratch.routing_weights, {routing_weights_size}, dnnl::memory::format_tag::a));
-            // index_add
-            result_event = execute_stage({result_event},
-                                         instance,
-                                         *scatter,
-                                         {scratch.y, expert_mask_mem.batch},
-                                         {final_hidden_states_mem_ptr},
-                                         {static_cast<size_t>(n_token), static_cast<size_t>(_hidden_size)},
-                                         {1, lws_size},
-                                         true /*instance.needs_completion_event()*/);
+            result_event = exec_resident_expert(result_event, stream, instance, scratch, expert_no, n_token, true);
         }
 
         return result_event;
@@ -2411,7 +2862,8 @@ public:
     cldnn::event::ptr exec_grouped_gemm_cpu_mask_gen(const std::vector<cldnn::event::ptr>& events,
                                                      cldnn::stream& stream,
                                                      typed_primitive_inst<moe_3gemm_fused_compressed>& instance,
-                                                     scratch_buffers& scratch) {
+                                                     scratch_buffers& scratch,
+                                                     bool& used_prefill_waves) {
         OV_ITT_SCOPED_TASK(ov::intel_gpu::itt::domains::intel_gpu_plugin, openvino::itt::handle("moe_3gemm_swiglu_opt_impl::exec_grouped_gemm_cpu_mask_gen"));
 
         auto cur_moe = instance.get_typed_desc<moe_3gemm_fused_compressed>();
@@ -2468,6 +2920,18 @@ public:
                                     num_actually_used_experts,
                                     events)) {
             if (_weight_provider->is_offloaded()) {
+                const auto* waves_env = std::getenv("MOE_LES_PREFILL_WAVES");
+                const bool enable_prefill_waves = waves_env != nullptr && std::string_view(waves_env) == "1";
+                if (enable_prefill_waves && instance.get_network().get_config().get_moe_lookahead_prefetch() && !_has_shared_expert &&
+                    token_num > batched_gemv_threshold) {
+                    const auto is_u4 = [&](MOE3GemmInputIndex index) {
+                        return instance.input_memory_ptr(static_cast<size_t>(index))->get_layout().data_type == data_types::u4;
+                    };
+                    if (is_u4(MOE3GemmInputIndex::WEIGHT_0) && is_u4(MOE3GemmInputIndex::WEIGHT_1) && is_u4(MOE3GemmInputIndex::WEIGHT_2)) {
+                        used_prefill_waves = true;
+                        return exec_grouped_prefill_waves(events, stream, instance, scratch, token_num);
+                    }
+                }
                 // OTD: unique experts > capacity → explicit fallback to per-expert loop
                 return exec_per_expert_onednn_linear(events, stream, instance, scratch);
             }
@@ -2517,13 +2981,88 @@ public:
         return exec_grouped_gemm_core(ret_event, stream, instance, scratch, max_tokens_per_expert);
     }
 
+    cldnn::event::ptr exec_grouped_prefill_waves(const std::vector<cldnn::event::ptr>& events,
+                                                 cldnn::stream& stream,
+                                                 typed_primitive_inst<moe_3gemm_fused_compressed>& instance,
+                                                 scratch_buffers& scratch,
+                                                 size_t token_num) {
+        const auto& config = instance.get_typed_desc<moe_3gemm_fused_compressed>()->_config;
+        const size_t pair_count = token_num * config.top_k;
+        const size_t capacity = resident_slot_count();
+        OPENVINO_ASSERT(capacity > 0, "Grouped MoE waves require resident slots");
+        auto completion = stream.enqueue_marker(events, true);
+        expert_mask_cpu masks;
+        get_expert_mask_from_gpu(config, scratch.topk_id, stream, masks, token_num);
+        std::vector<uint32_t> experts;
+        for (size_t expert = 0; expert < config.num_expert; ++expert) {
+            if (!masks.batch[expert].empty()) {
+                experts.push_back(static_cast<uint32_t>(expert));
+            }
+        }
+        const auto& buffers = instance.get_intermediates_memories();
+        auto& engine = instance.get_network().get_engine();
+        const auto down_output = scratch.y;
+        const auto down_type = down_output->get_layout().data_type;
+        const size_t hidden_size = config.hidden_size;
+        std::vector<int32_t> row_lut(pair_count, -1);
+        const size_t row_bytes = hidden_size * data_type_traits::size_of(down_type);
+        size_t saved_rows = 0;
+        for (size_t first = 0; first < experts.size(); first += capacity) {
+            const size_t last = std::min(first + capacity, experts.size());
+            std::vector<uint32_t> wave(experts.begin() + first, experts.begin() + last);
+            auto lease = _weight_provider->try_acquire_simultaneous(wave, get_routed_inputs(instance), get_slot_views(instance), stream);
+            OPENVINO_ASSERT(lease && lease->size() == wave.size(), "Cannot acquire bounded grouped MoE wave");
+            std::vector<std::vector<int32_t>> slot_tokens(capacity), slot_topk(capacity);
+            for (size_t index = 0; index < wave.size(); ++index) {
+                const size_t slot = static_cast<size_t>((*lease)[index]);
+                OPENVINO_ASSERT(slot < capacity, "Invalid grouped MoE wave slot");
+                slot_tokens[slot] = masks.batch[wave[index]];
+                slot_topk[slot] = masks.topk[wave[index]];
+            }
+            std::vector<int32_t> tokens, offsets(capacity, 0);
+            int maximum_rows = 0;
+            for (size_t slot = 0; slot < capacity; ++slot) {
+                maximum_rows = std::max(maximum_rows, static_cast<int>(slot_tokens[slot].size()));
+                for (size_t row = 0; row < slot_tokens[slot].size(); ++row) {
+                    const size_t pair = static_cast<size_t>(slot_topk[slot][row]);
+                    OPENVINO_ASSERT(pair < row_lut.size() && row_lut[pair] == -1, "Invalid grouped MoE wave row map");
+                    row_lut[pair] = static_cast<int32_t>(saved_rows + tokens.size());
+                    tokens.push_back(slot_tokens[slot][row]);
+                }
+                offsets[slot] = static_cast<int32_t>(tokens.size());
+            }
+            OPENVINO_ASSERT(!tokens.empty() && saved_rows + tokens.size() <= pair_count, "Invalid grouped MoE wave size");
+            buffers[MOE_INTERNAL_BUFFER_TOKEN_IDX_PER_EXPERT]->copy_from(stream, tokens.data(), 0, 0, tokens.size() * sizeof(int32_t), true);
+            buffers[MOE_INTERNAL_BUFFER_GROUPED_OFFSETS]->copy_from(stream, offsets.data(), 0, 0, offsets.size() * sizeof(int32_t), true);
+            set_otd_weight_pointers(instance, scratch);
+            const layout down_layout(ov::Shape{tokens.size(), hidden_size}, down_type, format::bfyx);
+            scratch.y = engine.create_subbuffer(*down_output, down_layout, saved_rows * row_bytes);
+            completion = exec_grouped_gemm_core(completion, stream, instance, scratch, maximum_rows, static_cast<int>(tokens.size()), false);
+            saved_rows += tokens.size();
+        }
+        OPENVINO_ASSERT(saved_rows == pair_count && std::find(row_lut.begin(), row_lut.end(), -1) == row_lut.end(), "Incomplete grouped MoE wave output");
+        buffers[MOE_INTERNAL_BUFFER_ROW_LUT]->copy_from(stream, row_lut.data(), 0, 0, row_lut.size() * sizeof(int32_t), true);
+        auto [local_threads, batches_per_thread, unused] = calc_thread_count(const_cast<RuntimeParams&>(*instance.get_impl_params()), 4, _hidden_size);
+        scratch.y = down_output;
+        return execute_stage({completion},
+                             instance,
+                             *prefill_scatter_reduce_row_lut,
+                             {down_output, scratch.topk_weights, buffers[MOE_INTERNAL_BUFFER_ROW_LUT]},
+                             {instance.output_memory_ptr(0)},
+                             {token_num * local_threads, 1, 1},
+                             {local_threads, 1, 1},
+                             true);
+    }
+
     // Steps 2-6 of the grouped GEMM path. Expects the gather token list, the grouped end-offsets and row_lut
     // in the internal buffers, written by the CPU (exec_grouped_gemm_cpu_mask_gen) or GPU (exec_grouped_gemm_gpu_mask_gen) mask gen.
     cldnn::event::ptr exec_grouped_gemm_core(cldnn::event::ptr ret_event,
                                              cldnn::stream& stream,
                                              typed_primitive_inst<moe_3gemm_fused_compressed>& instance,
                                              scratch_buffers& scratch,
-                                             int max_tokens_per_expert) {
+                                             int max_tokens_per_expert,
+                                             int wave_rows = 0,
+                                             bool reduce_output = true) {
         const auto& config = instance.get_typed_desc<moe_3gemm_fused_compressed>()->_config;
         auto& dnn_stream = stream.get_onednn_stream();
 
@@ -2532,7 +3071,7 @@ public:
         auto final_hidden_states_mem_ptr = instance.output_memory_ptr(0);
         auto routing_mem_ptr = scratch.topk_weights;
         const auto& intermediates_memories = instance.get_intermediates_memories();
-        int total_gathered_tokens = static_cast<int>(token_num) * static_cast<int>(config.top_k);
+        int total_gathered_tokens = wave_rows > 0 ? wave_rows : static_cast<int>(token_num) * static_cast<int>(config.top_k);
 
         // ----------------------------------------------------------------
         // Step 2: GPU gather – reorder input tokens sorted by expert
@@ -2626,6 +3165,9 @@ public:
 
         // Ensure all grouped GEMMs complete before scatter_reduce (OTD sync)
         on_after_grouped_gemm(stream);
+        if (!reduce_output) {
+            return ret_event;
+        }
 
         // ----------------------------------------------------------------
         // Step 6: scatter_reduce – weighted accumulate into output
@@ -2688,6 +3230,71 @@ public:
     }
 
     cldnn::event::ptr execute(const std::vector<cldnn::event::ptr>& events, cldnn::primitive_inst& ins) override {
+#    ifdef OV_GPU_WITH_OCL_RT
+        auto& network = ins.get_network();
+        if (!_lookahead) {
+            _lookahead = moe::LookaheadRegistry::acquire(network);
+        }
+        if (!_lookahead || !_weight_provider->is_offloaded()) {
+            return execute_impl(events, ins);
+        }
+        try {
+            _lookahead->recover();
+            _lookahead->prefetcher().rethrow_if_failed();
+            auto* context = _lookahead.get();
+            auto& instance = reinterpret_cast<typed_primitive_inst<moe_3gemm_fused_compressed>&>(ins);
+            if (_les_owner != context) {
+                _lookahead->claim_otd_weight_buffers(get_routed_inputs(instance));
+                _weight_provider = _weight_provider->clone();
+                _les_owner = context;
+            }
+            bind_weights_on_first_exec(instance);
+            _weight_provider->configure_routed_views(get_routed_inputs(instance), get_slot_views(instance));
+            _weight_provider = _lookahead->bind(ins.id(), _weight_provider);
+            _lookahead->update_previous(ins.id(), instance.input_memory_ptr(0), events);
+            return execute_impl(events, ins);
+        } catch (...) {
+            _lookahead->prefetcher().cancel_all();
+            throw;
+        }
+#    else
+        const auto& config = ins.get_network().get_config();
+        if (config.get_moe_lookahead_prefetch() && config.get_offload_ratio() > 0) {
+            OPENVINO_THROW("LES lookahead prefetch requires the OpenCL runtime");
+        }
+        return execute_impl(events, ins);
+#    endif
+    }
+
+#    ifdef OV_GPU_WITH_OCL_RT
+    void enqueue_lookahead_prediction(const std::vector<cldnn::event::ptr>& events, cldnn::primitive_inst& instance, size_t tokens) {
+        if (_lookahead) {
+            auto& stream = instance.get_network().get_stream();
+            auto hidden = instance.input_memory_ptr(0);
+            const auto& layout = hidden->get_layout();
+            if (layout.data_type == data_types::f16 && layout.format == format::bfyx && layout.count() == tokens * layout.get_shape().back() &&
+                layout.get_linear_size() == layout.count()) {
+                _lookahead->enter(instance.id());
+                if (_lookahead->cpu_predictor_enabled()) {
+                    if (const auto* next_layer = _lookahead->get_next_layer(&instance)) {
+                        const auto& dep = instance.dependencies().at(0).first;
+                        const auto& hidden_ready = dep->get_impl_params()->out_event;
+                        if (hidden_ready && _lookahead->predict(*next_layer, hidden, nullptr, hidden_ready)) {
+                            return;
+                        }
+                    }
+                }
+                auto ready = stream.enqueue_marker(events, true);
+                if (const auto* next_layer = _lookahead->get_next_layer(&instance)) {
+                    _lookahead->predict(*next_layer, hidden, ready);
+                }
+                stream.enqueue_barrier({stream.enqueue_marker({}, true)});
+            }
+        }
+    }
+
+#    endif
+    cldnn::event::ptr execute_impl(const std::vector<cldnn::event::ptr>& events, cldnn::primitive_inst& ins) {
         OV_ITT_SCOPED_TASK(ov::intel_gpu::itt::domains::intel_gpu_plugin, openvino::itt::handle("moe_3gemm_swiglu_opt_impl::execute"));
         auto& instance = reinterpret_cast<typed_primitive_inst<moe_3gemm_fused_compressed>&>(ins);
         auto cur_moe = instance.get_typed_desc<moe_3gemm_fused_compressed>();
@@ -2722,8 +3329,16 @@ public:
         // Batched GEMV: for small token counts (including single token, MTP/speculative decoding),
         // use optimized GEMV kernels with batch dimension. Avoids gather/scatter overhead.
         const MoeGemmImpl impl = select_impl(token_num);
+#    ifdef OV_GPU_WITH_OCL_RT
+        const bool predict = _lookahead && impl == MoeGemmImpl::batched_gemv && _lookahead->prediction_enabled(ins.id(), token_num);
+        if (_lookahead && !predict) {
+            _lookahead->pause_for_prefill();
+        }
+#    else
+        const bool predict = false;
+#    endif
         if (impl == MoeGemmImpl::batched_gemv) {
-            return exec_batched_gemv(events, instance, scratch, token_num);
+            return exec_batched_gemv(events, instance, scratch, token_num, predict);
         }
         if (impl == MoeGemmImpl::int3_batched_gemv) {
             return exec_int3_batched_gemv(events, instance, scratch, token_num);
@@ -2753,8 +3368,12 @@ public:
                                << ", impl=" << static_cast<int>(impl) << std::endl;
         update_rt_params(instance);
         if (impl == MoeGemmImpl::grouped_gemm) {
+            bool used_prefill_waves = false;
             ret_env = use_gpu_mask_gen ? exec_grouped_gemm_gpu_mask_gen(events, stream, instance, scratch)
-                                       : exec_grouped_gemm_cpu_mask_gen(events, stream, instance, scratch);
+                                       : exec_grouped_gemm_cpu_mask_gen(events, stream, instance, scratch, used_prefill_waves);
+            if (used_prefill_waves) {
+                return ret_env;
+            }
             // In OTD mode the grouped_gemm path interleaves OCL kernels with OneDNN
             // grouped matmul on the same in-order queue. The framework's event-based
             // scheduling may proceed to subsequent graph nodes before scatter_reduce

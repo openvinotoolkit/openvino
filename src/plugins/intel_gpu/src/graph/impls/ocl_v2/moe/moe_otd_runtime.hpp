@@ -4,10 +4,13 @@
 
 #pragma once
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -17,6 +20,8 @@
 #include "openvino/util/parallel_io.hpp"
 
 namespace ov::intel_gpu::ocl::moe_otd {
+
+cldnn::stream::ptr create_copy_stream(cldnn::engine& engine, const cldnn::ExecutionConfig& config);
 
 // Lightweight perf counters for OTD profiling.
 // Enabled by setting MOE_OTD_PERF_LOG=1 environment variable.
@@ -30,11 +35,27 @@ struct OtdPerfCounters {
     std::atomic<uint64_t> batched_fallbacks{0};
     std::atomic<uint64_t> grouped_fallbacks{0};
     std::atomic<uint64_t> created_onednn_kernels{0};
-
+    std::atomic<uint64_t> les_upload_chunks{0};
+    std::atomic<uint64_t> les_upload_bytes{0};
+    std::atomic<uint64_t> les_upload_read_ns{0};
+    std::atomic<uint64_t> les_waves{0};
+    std::atomic<uint64_t> les_ready_pairs{0};
+    std::atomic<uint64_t> les_missing_pairs{0};
+    std::atomic<uint64_t> les_shared_pairs{0};
+    std::atomic<uint64_t> les_prediction_matches{0};
+    std::atomic<uint64_t> les_prediction_pairs{0};
+    std::atomic<uint64_t> les_proxy_weight_initializations{0};
+    std::atomic<uint64_t> les_proxy_fc_ns{0};
+    std::atomic<uint64_t> les_proxy_topk_ns{0};
+    std::atomic<uint64_t> les_proxy_submit_ns{0};
     void dump() const;
 };
 
 OtdPerfCounters* get_perf_counters();
+bool les_trace_enabled();
+bool les_prediction_compare_enabled();
+uint64_t les_device_time(cldnn::stream& stream);
+void les_trace_interval(const char* kind, uint64_t start, uint64_t end);
 
 class ParallelWeightReader {
 public:
@@ -67,15 +88,16 @@ public:
 
 private:
     void ensure_open() {
-        if (!_opened) {
+        std::call_once(_open_once, [this] {
             std::streamoff file_size = 0;
             ov::util::get_file_handle_and_size(_weights_path, 0, _shared_handle, file_size);
             _file_size = static_cast<size_t>(file_size);
             _opened = true;
-        }
+        });
     }
 
     std::filesystem::path _weights_path;
+    std::once_flag _open_once;
     ov::FileHandle _shared_handle{};
     size_t _file_size = 0;
     bool _opened = false;
@@ -93,5 +115,24 @@ struct SlicedTensor {
 /// Slices are read from the weights file as stored, or copied on the device from `source`. The file reads are complete on return;
 /// the device copies are not waited for on an in-order queue, where the kernels that read the slots are enqueued after them.
 void fill_weights_memory(cldnn::stream& exec_stream, ParallelWeightReader& weight_reader, const std::vector<SlicedTensor>& tensors, size_t index, size_t slot);
+
+struct LookaheadStagingPool {
+    struct Chunk {
+        cldnn::memory::ptr memory;
+        cldnn::event::ptr upload;
+    };
+    static constexpr size_t chunk_bytes = 8 * 1024 * 1024;
+    std::array<Chunk, 2> chunks;
+    size_t cursor = 0;
+};
+
+std::vector<cldnn::event::ptr> fill_weights_memory_async(cldnn::stream& transfer_stream,
+                                                         ParallelWeightReader& weight_reader,
+                                                         const std::vector<SlicedTensor>& tensors,
+                                                         const std::vector<uint32_t>& experts,
+                                                         const std::vector<size_t>& slots,
+                                                         uint64_t* uploaded_bytes = nullptr,
+                                                         LookaheadStagingPool* staging_pool = nullptr,
+                                                         bool defer_completion = false);
 
 }  // namespace ov::intel_gpu::ocl::moe_otd
