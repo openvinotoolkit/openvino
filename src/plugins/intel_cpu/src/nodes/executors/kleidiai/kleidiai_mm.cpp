@@ -84,7 +84,6 @@ bool MatMulKleidiAIExecutor::isSupportedActivation(Algorithm algorithm) {
 
 bool MatMulKleidiAIExecutor::supports(const FCConfig& config) {
     VERIFY(hasArmISASupport(ArmISA::ASIMD), UNSUPPORTED_ISA);
-    VERIFY(config.attrs.postOps.empty() || getActivationPostOp(config.attrs.postOps) != nullptr, UNSUPPORTED_POST_OPS);
 
     // ASYM INT4 groupwise kernel is N×K only (no K×N variant); it cannot
     // consume non-transposed weights, and scale/zero-point repacking for that
@@ -94,8 +93,14 @@ bool MatMulKleidiAIExecutor::supports(const FCConfig& config) {
         return false;
     }
 
-    return config.descs.at(ARG_WEI)->getPrecision() == element::f32 ||
-           useDynamicQuantizationImpl(config.attrs, config.descs.at(ARG_WEI));
+    const bool dynamicQuantization = useDynamicQuantizationImpl(config.attrs, config.descs.at(ARG_WEI));
+    // A fused activation is supported only with compressed weights, which no other executor can run.
+    // With f32 weights the other executors handle post-ops as before.
+    VERIFY(
+        config.attrs.postOps.empty() || (dynamicQuantization && getActivationPostOp(config.attrs.postOps) != nullptr),
+        UNSUPPORTED_POST_OPS);
+
+    return weiPrec == element::f32 || dynamicQuantization;
 }
 
 bool MatMulKleidiAIExecutor::isGroupQuantizationEnabled(const MemoryArgs& memory) {

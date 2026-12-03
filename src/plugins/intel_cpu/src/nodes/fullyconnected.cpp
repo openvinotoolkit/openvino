@@ -506,11 +506,12 @@ void FullyConnected::executeDynamicImpl(const dnnl::stream& strm) {
 
 bool FullyConnected::canFuse(const NodePtr& node) const {
 #if defined(OV_CPU_WITH_KLEIDIAI)
-    // Compressed weights are executed only by the KleidiAI executor, which supports a single fused activation.
-    // Fusing anything else would leave no executor that can run the node.
+    // Compressed weights are executed only by the KleidiAI executor, which supports a single fused activation
+    // that keeps the output type. Fusing anything else would leave no executor that can run the node.
     if (getAlgorithm() == Algorithm::FullyConnectedCompressed &&
         (!fusedWith.empty() || node->getType() != Type::Eltwise ||
-         !MatMulKleidiAIExecutor::isSupportedActivation(node->getAlgorithm()))) {
+         !MatMulKleidiAIExecutor::isSupportedActivation(node->getAlgorithm()) ||
+         node->getOriginalOutputPrecisionAtPort(0) != getOriginalOutputPrecisionAtPort(0))) {
         return false;
     }
 #endif
