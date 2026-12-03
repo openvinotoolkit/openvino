@@ -77,8 +77,14 @@
 #    define DEQUANT_8BIT(v)    convert_half(v)
 #endif
 
-// Split iteration (see GATE_UP_SPLIT): lane k < FAKE_GROUP_SIZE / GS loads the scales and zero points of rows n and n + 1
-// for the k-th group of the iteration, and each lane takes those of its own elements from that lane.
+// Split iteration (see GATE_UP_SPLIT): the iteration holds FAKE_GROUP_SIZE / GS whole groups. E.g. SUBGROUP_SIZE 32, GS 32:
+//   K-elements:       0..31 | 32..63 | 64..95 | 96..127
+//   group:              g0  |   g1   |   g2   |   g3
+//   MOE_SPLIT_LOAD:   lane k loads the scales/zero points of rows n, n + 1 for g_k (lanes past the last group repeat it)
+//   u4 term OFF = 0:  lane l holds K {2l, 2l + 1}        -> g0 (l < 16), g1 (l >= 16)
+//   u4 term OFF = 64: lane l holds K {64 + 2l, 65 + 2l}  -> g2 (l < 16), g3 (l >= 16)
+//   u8 element j:     lane l holds K 32j + l             -> g_j
+// Each lane then takes the scale/zero point of its own group from the loading lane (MOE_SPLIT_PICK_*).
 #if HAS_ZP
 #    define MOE_SPLIT_LOAD_ZP8(lg)         \
         const float lz0_ = (float)Z[lg];   \

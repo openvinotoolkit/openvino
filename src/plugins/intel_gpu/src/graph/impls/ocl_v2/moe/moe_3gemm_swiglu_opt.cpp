@@ -426,11 +426,6 @@ void check_gemv_shape(const RuntimeParams& params) {
                     ".");
 }
 
-// Symmetric GEMMs keep an empty placeholder zero point while the others of the layer may be asymmetric
-bool gemm_has_zp(bool config_has_zp, const layout& zp) {
-    return config_has_zp && zp.data_type != data_types::dynamic && zp.count() != 0;
-}
-
 void add_common_consts(const RuntimeParams& params, JitConstants& jit, bool down = false) {
     auto desc = params.typed_desc<moe_3gemm_fused_compressed>();
     auto& engine = params.prog->get_engine();

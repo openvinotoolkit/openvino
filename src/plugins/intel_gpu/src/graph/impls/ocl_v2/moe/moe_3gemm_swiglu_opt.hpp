@@ -17,6 +17,11 @@
 using namespace cldnn;  // TODO: Remove once namespaces are aligned
 namespace ov::intel_gpu::ocl {
 
+// Symmetric GEMMs keep an empty placeholder zero point while the others of the layer may be asymmetric
+inline bool gemm_has_zp(bool config_has_zp, const layout& zp) {
+    return config_has_zp && zp.data_type != data_types::dynamic && zp.count() != 0;
+}
+
 struct moe_3gemm_swiglu_opt : public ImplementationManager {
     OV_GPU_PRIMITIVE_IMPL("ocl::moe::moe_3gemm_swiglu_opt")
     explicit moe_3gemm_swiglu_opt(shape_types shape_type, ValidateFunc vf = nullptr) : ImplementationManager(impl_types::ocl, shape_type, std::move(vf)) {}
@@ -81,7 +86,7 @@ struct moe_3gemm_swiglu_opt : public ImplementationManager {
             }
             // Signedness and zero points are per GEMV kernel: gate and up share one, down has its own
             const auto has_zp_of = [&](Idx idx) {
-                return config.has_zp && dt_of(idx) != ov::element::dynamic && node.get_input_layout(static_cast<size_t>(idx)).count() != 0;
+                return gemm_has_zp(config.has_zp, node.get_input_layout(static_cast<size_t>(idx)));
             };
             const bool has_zp = has_zp_of(zps[i]);
             if (i == 1 && (is_signed(wei_dt) != is_signed(dt_of(weights[0])) || has_zp != has_zp_of(zps[0]))) {
