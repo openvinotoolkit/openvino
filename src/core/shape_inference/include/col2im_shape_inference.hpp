@@ -29,24 +29,16 @@ std::vector<TRShape> shape_infer(const Col2Im* op,
                            "input data must be an unbatched 2D or a batched 3D input. Got: ",
                            data_shape);
 
-    const auto is_two_elem_1d = [](const TShape& shape) -> bool {
-        return shape.rank().compatible(1) && (shape.rank().is_dynamic() || shape[0].compatible(2));
-    };
+    NODE_SHAPE_INFER_CHECK(op,
+                           input_shapes,
+                           output_size_shape.compatible(TRShape{2}),
+                           "output_size must be a 1D input of shape [2]. Got: ",
+                           output_size_shape);
 
-    if (output_size_shape.rank().is_static()) {
-        NODE_SHAPE_INFER_CHECK(op,
-                               input_shapes,
-                               is_two_elem_1d(output_size_shape),
-                               "output_size must be a 1D input of shape [2]. Got: ",
-                               output_size_shape);
-    }
-
-    if (kernel_shape.rank().is_static()) {
-        NODE_SHAPE_INFER_CHECK(op,
-                               input_shapes,
-                               is_two_elem_1d(kernel_shape),
-                               "kernel_size must be a 1D input of shape [2].");
-    }
+    NODE_SHAPE_INFER_CHECK(op,
+                           input_shapes,
+                           kernel_shape.compatible(TRShape{2}),
+                           "kernel_size must be a 1D input of shape [2].");
 
     if (data_shape.rank().is_static()) {
         auto output_shapes = std::vector<TRShape>(1);
