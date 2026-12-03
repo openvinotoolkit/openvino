@@ -149,17 +149,11 @@ jobs:
       - name: Set SSL_CERT_FILE for model downloading for unit tests
         run: echo SSL_CERT_FILE=$(python3 -m certifi) >> $env:GITHUB_ENV
 
-      # Link jobs are derived from free RAM; if the build still runs out of memory, raise GB_PER_LINK_JOB
+      # If the build fails due to running out of RAM, lower the number of link jobs
       - name: Set number of link jobs (Prevent OOM errors)
-        env:
-          GB_PER_LINK_JOB: 4
         run: |
-          $os = Get-CimInstance Win32_OperatingSystem
-          $totalGb = [math]::Round($os.TotalVisibleMemorySize / 1MB, 1)
-          $freeGb = [math]::Round($os.FreePhysicalMemory / 1MB, 1)
-          $cpus = [int]$env:NUMBER_OF_PROCESSORS
-          $linkJobs = [math]::Min($cpus, [math]::Max(1, [math]::Floor($freeGb / [int]$env:GB_PER_LINK_JOB)))
-          Write-Output "NUMBER_OF_PROCESSORS: $cpus, RAM total: $totalGb GB, RAM free: $freeGb GB, GB per link job: $env:GB_PER_LINK_JOB, link jobs: $linkJobs"
+          $linkJobs = [math]::Max(1, [math]::Floor([int]$env:NUMBER_OF_PROCESSORS / 2))
+          Write-Output "NUMBER_OF_PROCESSORS: $env:NUMBER_OF_PROCESSORS, link jobs: $linkJobs"
           "LINK_JOBS=$linkJobs" >> $env:GITHUB_ENV
           # Nested cmake --build (e.g. intel_gpu onednn_gpu ExternalProject) does not inherit --parallel from the top-level build
           "CMAKE_BUILD_PARALLEL_LEVEL=$env:NUMBER_OF_PROCESSORS" >> $env:GITHUB_ENV
