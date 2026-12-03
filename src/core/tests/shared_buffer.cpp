@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <fstream>
 #include <future>
+#include <limits>
 #include <optional>
 #include <span>
 #include <sstream>
@@ -808,30 +809,54 @@ TEST_F(SharedBufferTest, common_buffer_sub_range_forwards_region_inside_buffer) 
     buffer->hint_evict(8, 16);
 }
 
-TEST_F(SharedBufferTest, region_hint_is_shifted_to_source_and_not_clamped) {
-    constexpr size_t size = 128;
-    constexpr size_t offset = 16;
-    constexpr size_t buffer_size = size / 2;
+// A view [offset, offset + buffer_size) of the source buffer.
+class SharedBufferRegionHintTest : public ::testing::Test {
+protected:
+    static constexpr size_t source_size = 128;
+    static constexpr size_t offset = 16;
+    static constexpr size_t buffer_size = source_size / 2;
+    static constexpr auto max_size = std::numeric_limits<size_t>::max();
 
-    auto source = std::make_shared<MockBuffer>(size);
-    auto buffer = std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::util::IBuffer>>>(source->data() + offset,
-                                                                                         buffer_size,
-                                                                                         source);
+    std::shared_ptr<MockBuffer> source = std::make_shared<MockBuffer>(source_size);
+    std::shared_ptr<ov::SharedBuffer<std::shared_ptr<ov::util::IBuffer>>> buffer =
+        std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::util::IBuffer>>>(source->data() + offset,
+                                                                               buffer_size,
+                                                                               source);
+};
 
-    // the source decides what to do with a region exceeding the shared buffer
-    EXPECT_CALL(*source, hint_evict(offset, size)).Times(1);
-    buffer->hint_evict(0, size);
+TEST_F(SharedBufferRegionHintTest, size_beyond_buffer_end_is_clipped) {
+    EXPECT_CALL(*source, hint_evict(offset, buffer_size)).Times(1);
+    buffer->hint_evict(0, source_size);
 
-    // std::dynamic_extent is the rest of the shared buffer, not of the source
+    EXPECT_CALL(*source, hint_evict(offset + 8, buffer_size - 8)).Times(1);
+    buffer->hint_evict(8, source_size);
+
+    EXPECT_CALL(*source, hint_prefetch(offset, buffer_size)).Times(1);
+    buffer->hint_prefetch(0, max_size - 1);
+}
+
+TEST_F(SharedBufferRegionHintTest, dynamic_extent_is_rest_of_buffer_not_of_source) {
+    EXPECT_CALL(*source, hint_evict(offset, buffer_size)).Times(1);
+    buffer->hint_evict();
+
     EXPECT_CALL(*source, hint_evict(offset + 8, buffer_size - 8)).Times(1);
     buffer->hint_evict(8, std::dynamic_extent);
-    EXPECT_CALL(*source, hint_evict(offset + size, 0)).Times(1);
-    buffer->hint_evict(size, std::dynamic_extent);
+
+    EXPECT_CALL(*source, hint_prefetch(offset, buffer_size)).Times(1);
+    buffer->hint_prefetch();
 
     EXPECT_CALL(*source, hint_prefetch(offset + 8, buffer_size - 8)).Times(1);
     buffer->hint_prefetch(8, std::dynamic_extent);
-    EXPECT_CALL(*source, hint_prefetch(offset, buffer_size)).Times(1);
-    buffer->hint_prefetch();
+}
+
+TEST_F(SharedBufferRegionHintTest, offset_outside_buffer_is_empty_region_at_buffer_end) {
+    EXPECT_CALL(*source, hint_evict(offset + buffer_size, 0)).Times(3);
+    buffer->hint_evict(buffer_size, 16);
+    buffer->hint_evict(source_size, std::dynamic_extent);
+    buffer->hint_evict(max_size, 16);
+
+    EXPECT_CALL(*source, hint_prefetch(offset + buffer_size, 0)).Times(1);
+    buffer->hint_prefetch(max_size, 16);
 }
 
 TEST_F(SharedBufferTest, common_buffer_keeps_source_id_and_offset) {

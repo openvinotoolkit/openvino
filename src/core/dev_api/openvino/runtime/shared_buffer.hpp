@@ -46,10 +46,7 @@ public:
     void hint_evict(size_t offset = 0, size_t size = std::dynamic_extent) noexcept override {
         if constexpr (is_buffer_ptr_v<T>) {
             if (m_shared_object) {
-                // std::dynamic_extent is the rest of this buffer, not of the shared object
-                const auto region_size =
-                    size == std::dynamic_extent ? m_byte_size - std::min(offset, m_byte_size) : size;
-                const auto region_offset = source_offset(m_shared_object, m_aligned_buffer) + offset;
+                const auto& [region_offset, region_size] = source_region(offset, size);
                 m_shared_object->hint_evict(region_offset, region_size);
             }
         }
@@ -58,9 +55,7 @@ public:
     util::PrefetchToken hint_prefetch(size_t offset = 0, size_t size = std::dynamic_extent) noexcept override {
         if constexpr (is_buffer_ptr_v<T>) {
             if (m_shared_object) {
-                const auto region_size =
-                    size == std::dynamic_extent ? m_byte_size - std::min(offset, m_byte_size) : size;
-                const auto region_offset = source_offset(m_shared_object, m_aligned_buffer) + offset;
+                const auto& [region_offset, region_size] = source_region(offset, size);
                 return m_shared_object->hint_prefetch(region_offset, region_size);
             }
         }
@@ -84,6 +79,12 @@ protected:
             }
         }
         return std::nullopt;
+    }
+
+    // Region of this buffer clamped to its bounds, as {offset, size} in the shared object.
+    std::pair<size_t, size_t> source_region(size_t offset, size_t size) const noexcept {
+        const auto first = std::min(offset, m_byte_size);
+        return {source_offset(m_shared_object, m_aligned_buffer) + first, std::min(size, m_byte_size - first)};
     }
 
     // Offset of data in the shared object.
