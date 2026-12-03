@@ -4,21 +4,16 @@
 
 #include "custom/single_layer_tests/classes/pooling.hpp"
 
-#include <algorithm>
 #include <cstddef>
-#include <memory>
 #include <vector>
 
 #include "common_test_utils/test_enums.hpp"
 #include "gtest/gtest.h"
-#include "openvino/core/model.hpp"
+#include "openvino/core/shape.hpp"
+#include "openvino/core/strides.hpp"
 #include "openvino/core/type/element_type.hpp"
-#include "openvino/op/avg_pool.hpp"
-#include "openvino/op/parameter.hpp"
 #include "openvino/op/util/attr_types.hpp"
-#include "openvino/runtime/core.hpp"
 #include "openvino/runtime/properties.hpp"
-#include "openvino/runtime/tensor.hpp"
 #include "shared_test_classes/single_op/pooling.hpp"
 #include "utils/cpu_test_utils.hpp"
 #include "utils/filter_cpu_info.hpp"
@@ -75,7 +70,7 @@ INSTANTIATE_TEST_SUITE_P(
                            {{1, 3, 4, 4}, {1, 3, 5, 5}, {1, 3, 6, 6}, {1, 3, 7, 7}, {1, 3, 5, 5}, {1, 3, 4, 4}}}),
                        ::testing::Values(ov::element::f32),
                        ::testing::Values(false),
-                       ::testing::Values(CPUSpecificParams{{}, {}, {}, "ref_any"}),
+                       ::testing::Values(CPUSpecificParams{{}, {}, {}, CPUTestsBase::any_type}),
                        ::testing::Values(emptyFusingSpec),
                        ::testing::Values(ov::AnyMap{}, ov::AnyMap{ov::hint::inference_precision(ov::element::f32)})),
     AvgPoolingV14LayerCPUTest::getTestCaseName);
@@ -191,63 +186,92 @@ INSTANTIATE_TEST_SUITE_P(
         ::testing::Values(ov::AnyMap{}, ov::AnyMap{ov::hint::inference_precision(ov::element::f32)})),
     AvgPoolingV14LayerCPUTest::getTestCaseName);
 
-// Use an explicit expected value because the shared reference counts ceil overhang in the divisor.
-TEST(smoke_AvgPoolingV14DynamicCPUTest, IncludePaddingDivisor) {
-    auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, 1, -1, -1});
-    auto pool = std::make_shared<ov::op::v14::AvgPool>(input,
-                                                       ov::Strides{2, 2},
-                                                       ov::Shape{1, 1},
-                                                       ov::Shape{1, 1},
-                                                       ov::Shape{3, 3},
-                                                       false,
-                                                       ov::op::RoundingType::CEIL_TORCH,
-                                                       ov::op::PadType::EXPLICIT);
-    auto model = std::make_shared<ov::Model>(ov::OutputVector{pool}, ov::ParameterVector{input});
-    ov::Core core;
-    auto compiled = core.compile_model(model, "CPU", {ov::hint::inference_precision(ov::element::f32)});
-    auto request = compiled.create_infer_request();
-    for (std::size_t size : {4, 5, 6, 7, 4}) {
-        SCOPED_TRACE(size);
-        ov::Tensor tensor(ov::element::f32, ov::Shape{1, 1, size, size});
-        std::fill_n(tensor.data<float>(), tensor.get_size(), 1.0F);
-        request.set_input_tensor(tensor);
-        request.infer();
-        const auto output = request.get_output_tensor();
-        EXPECT_EQ(output.get_shape(), (ov::Shape{1, 1, size / 2 + 1, size / 2 + 1}));
-        // Even sizes leave one input value and three explicit padding positions in the last window.
-        const float expected = size % 2 == 0 ? 1.0F / 4.0F : 4.0F / 9.0F;
-        EXPECT_FLOAT_EQ(output.data<const float>()[output.get_size() - 1], expected);
-    }
-}
+INSTANTIATE_TEST_SUITE_P(
+    smoke_AvgPoolDivisor_CPU,
+    AvgPoolingV14DivisorCPUTest,
+    ::testing::Values(avgPoolDivisorParams{{2, 2},
+                                           {1, 1},
+                                           {1, 1},
+                                           {{1, 1, 4, 4}, {1, 1, 5, 5}, {1, 1, 6, 6}, {1, 1, 7, 7}, {1, 1, 4, 4}},
+                                           {{1, 1, 3, 3}, {1, 1, 3, 3}, {1, 1, 4, 4}, {1, 1, 4, 4}, {1, 1, 3, 3}},
+                                           {0.25F, 4.0F / 9.0F, 0.25F, 4.0F / 9.0F, 0.25F}},
+                      avgPoolDivisorParams{{3, 3},
+                                           {1, 1},
+                                           {1, 1},
+                                           {{1, 1, 6, 6}, {1, 1, 8, 8}, {1, 1, 6, 6}},
+                                           {{1, 1, 3, 3}, {1, 1, 3, 3}, {1, 1, 3, 3}},
+                                           {0.25F, 1.0F, 0.25F}},
+                      avgPoolDivisorParams{{3},
+                                           {3},
+                                           {1},
+                                           {{1, 1, 4}, {1, 1, 7}, {1, 1, 4}},
+                                           {{1, 1, 3}, {1, 1, 4}, {1, 1, 3}},
+                                           {0.5F, 0.5F, 0.5F}}));
 
-// Dependency regression: fallback needs the divisor correction tracked in #39847 / PR #40141.
-TEST(smoke_AvgPoolingV14DynamicCPUTest, Stride3IncludePaddingDivisor) {
-    auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, 1, -1, -1});
-    auto pool = std::make_shared<ov::op::v14::AvgPool>(input,
-                                                       ov::Strides{3, 3},
-                                                       ov::Shape{1, 1},
-                                                       ov::Shape{1, 1},
-                                                       ov::Shape{3, 3},
-                                                       false,
-                                                       ov::op::RoundingType::CEIL_TORCH,
-                                                       ov::op::PadType::EXPLICIT);
-    auto model = std::make_shared<ov::Model>(ov::OutputVector{pool}, ov::ParameterVector{input});
-    ov::Core core;
-    auto compiled = core.compile_model(model, "CPU", {ov::hint::inference_precision(ov::element::f32)});
-    auto request = compiled.create_infer_request();
-    for (std::size_t size : {6, 8, 6}) {
-        SCOPED_TRACE(size);
-        ov::Tensor tensor(ov::element::f32, ov::Shape{1, 1, size, size});
-        std::fill_n(tensor.data<float>(), tensor.get_size(), 1.0F);
-        request.set_input_tensor(tensor);
-        request.infer();
-        const auto output = request.get_output_tensor();
-        EXPECT_EQ(output.get_shape(), (ov::Shape{1, 1, 3, 3}));
-        // At size 6 the last window contains one input value and three explicit padding positions.
-        const float expected = size == 6 ? 1.0F / 4.0F : 1.0F;
-        EXPECT_FLOAT_EQ(output.data<const float>()[output.get_size() - 1], expected);
-    }
-}
+INSTANTIATE_TEST_SUITE_P(
+    smoke_AvgPoolFixedSpatialAcl_CPU_3D,
+    AvgPoolingV14LayerCPUTest,
+    ::testing::Combine(::testing::Values(poolSpecificParams{utils::PoolingTypes::AVG,
+                                                            {3},
+                                                            {3},
+                                                            {1},
+                                                            {1},
+                                                            ov::op::RoundingType::CEIL_TORCH,
+                                                            ov::op::PadType::EXPLICIT,
+                                                            true}),
+                       ::testing::Values(InputShape{{-1, 3, 7}, {{1, 3, 7}, {2, 3, 7}, {4, 3, 7}, {1, 3, 7}}}),
+                       ::testing::Values(ov::element::f32),
+                       ::testing::Values(false),
+                       ::testing::Values(CPUSpecificParams{{}, {}, {}, "acl"}),
+                       ::testing::Values(emptyFusingSpec),
+                       ::testing::Values(ov::AnyMap{}, ov::AnyMap{ov::hint::inference_precision(ov::element::f32)})),
+    AvgPoolingV14LayerCPUTest::getTestCaseName);
+
+INSTANTIATE_TEST_SUITE_P(
+    smoke_AvgPoolFixedSpatialFallback_CPU_3D,
+    AvgPoolingV14LayerCPUTest,
+    ::testing::Combine(::testing::Values(poolSpecificParams{utils::PoolingTypes::AVG,
+                                                            {3},
+                                                            {3},
+                                                            {1},
+                                                            {1},
+                                                            ov::op::RoundingType::CEIL_TORCH,
+                                                            ov::op::PadType::EXPLICIT,
+                                                            true}),
+                       ::testing::Values(InputShape{{-1, 3, 8}, {{1, 3, 8}, {2, 3, 8}, {1, 3, 8}}}),
+                       ::testing::Values(ov::element::f32),
+                       ::testing::Values(false),
+                       ::testing::Values(CPUSpecificParams{{}, {}, {}, CPUTestsBase::any_type}),
+                       ::testing::Values(emptyFusingSpec),
+                       ::testing::Values(ov::AnyMap{}, ov::AnyMap{ov::hint::inference_precision(ov::element::f32)})),
+    AvgPoolingV14LayerCPUTest::getTestCaseName);
+
+INSTANTIATE_TEST_SUITE_P(
+    smoke_AvgPoolFixedSpatialSameAcl_CPU_3D,
+    AvgPoolingV14LayerCPUTest,
+    ::testing::Combine(::testing::Values(poolSpecificParams{utils::PoolingTypes::AVG,
+                                                            {2},
+                                                            {3},
+                                                            {0},
+                                                            {0},
+                                                            ov::op::RoundingType::CEIL_TORCH,
+                                                            ov::op::PadType::SAME_UPPER,
+                                                            true},
+                                         poolSpecificParams{utils::PoolingTypes::AVG,
+                                                            {2},
+                                                            {3},
+                                                            {0},
+                                                            {0},
+                                                            ov::op::RoundingType::CEIL_TORCH,
+                                                            ov::op::PadType::SAME_LOWER,
+                                                            true}),
+                       ::testing::Values(InputShape{{-1, 3, 4}, {{1, 3, 4}, {2, 3, 4}, {1, 3, 4}}}),
+                       ::testing::Values(ov::element::f32),
+                       ::testing::Values(false),
+                       ::testing::Values(CPUSpecificParams{{}, {}, {}, "acl"}),
+                       ::testing::Values(emptyFusingSpec),
+                       ::testing::Values(ov::AnyMap{}, ov::AnyMap{ov::hint::inference_precision(ov::element::f32)})),
+    AvgPoolingV14LayerCPUTest::getTestCaseName);
 
 const std::vector<maxPoolV8SpecificParams>& paramsMaxV144D_2x2kernel = {
         maxPoolV8SpecificParams{ {2, 2}, {2, 2}, {1, 1}, {0, 0}, {0, 0},

@@ -2,12 +2,25 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include "gtest/gtest.h"
 #include "pooling.hpp"
-#include "utils/cpu_test_utils.hpp"
+
+#include <algorithm>
+#include <cstddef>
+#include <memory>
+
 #include "common_test_utils/node_builders/fake_quantize.hpp"
+#include "gtest/gtest.h"
+#include "openvino/core/model.hpp"
+#include "openvino/core/partial_shape.hpp"
+#include "openvino/core/type/element_type.hpp"
 #include "openvino/op/avg_pool.hpp"
 #include "openvino/op/max_pool.hpp"
+#include "openvino/op/parameter.hpp"
+#include "openvino/op/util/attr_types.hpp"
+#include "openvino/runtime/core.hpp"
+#include "openvino/runtime/properties.hpp"
+#include "openvino/runtime/tensor.hpp"
+#include "utils/cpu_test_utils.hpp"
 
 #if defined(OPENVINO_ARCH_ARM64) || defined(OPENVINO_ARCH_ARM)
 #    include "openvino/op/convert.hpp"
@@ -46,6 +59,38 @@ std::shared_ptr<ov::Model> addInt8FQAndMatMul(const ov::ParameterVector& params,
 
 }  // namespace
 #endif
+
+TEST_P(AvgPoolingV14DivisorCPUTest, CompareExplicitDivisors) {
+    const auto& [strides, padsBegin, padsEnd, shapes, expectedShapes, expectedValues] = GetParam();
+    ASSERT_EQ(shapes.size(), expectedShapes.size());
+    ASSERT_EQ(shapes.size(), expectedValues.size());
+    auto shape = ov::PartialShape::dynamic(shapes.front().size());
+    shape[0] = 1;
+    shape[1] = 1;
+    auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, shape);
+    auto pool = std::make_shared<ov::op::v14::AvgPool>(input,
+                                                       strides,
+                                                       padsBegin,
+                                                       padsEnd,
+                                                       ov::Shape(strides.size(), 3),
+                                                       false,
+                                                       ov::op::RoundingType::CEIL_TORCH,
+                                                       ov::op::PadType::EXPLICIT);
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{pool}, ov::ParameterVector{input});
+    ov::Core core;
+    auto compiled = core.compile_model(model, "CPU", {ov::hint::inference_precision(ov::element::f32)});
+    auto request = compiled.create_infer_request();
+    for (std::size_t i = 0; i < shapes.size(); ++i) {
+        SCOPED_TRACE(i);
+        ov::Tensor tensor(ov::element::f32, shapes[i]);
+        std::fill_n(tensor.data<float>(), tensor.get_size(), 1.0F);
+        request.set_input_tensor(tensor);
+        request.infer();
+        const auto output = request.get_output_tensor();
+        EXPECT_EQ(output.get_shape(), expectedShapes[i]);
+        EXPECT_FLOAT_EQ(output.data<const float>()[output.get_size() - 1], expectedValues[i]);
+    }
+}
 
 std::string PoolingLayerCPUTest::getTestCaseName(const testing::TestParamInfo<poolLayerCpuTestParamsSet>& obj) {
     const auto& [basicParamsSet, inputShapes, inPrc, isInt8, cpuParams, fusingParams, additionalConfig] = obj.param;

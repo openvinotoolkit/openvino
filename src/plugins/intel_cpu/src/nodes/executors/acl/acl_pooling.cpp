@@ -25,6 +25,7 @@
 
 #include "acl_utils.hpp"
 #include "cpu_memory.h"
+#include "cpu_shape.h"
 #include "cpu_types.h"
 #include "memory_desc/cpu_memory_desc.h"
 #include "nodes/executors/common/common_utils.hpp"
@@ -52,7 +53,8 @@ bool AclPoolingExecutor::isSupported(const TensorInfo& srcTensorInfo,
                                      const VectorDims* indDims,
                                      PoolingLayerInfo* pool_info,
                                      Pooling3dLayerInfo* pool3d_info,
-                                     bool ignoreOutShapeErrors) {
+                                     bool ignoreOutShapeErrors,
+                                     const VectorDims* inputDims) {
     // ACL implements CEIL_TORCH as CEIL. For any input size, the last CEIL window
     // starts before the trailing padding if pad_end + stride <= kernel on every axis.
     // Otherwise, select oneDNN before dummy-shape validation can hide a mismatch.
@@ -61,9 +63,22 @@ bool AclPoolingExecutor::isSupported(const TensorInfo& srcTensorInfo,
         bool mayDropLastWindow = false;
         for (size_t i = 0; i < poolingAttrs.kernel.size(); ++i) {
             if (poolingAttrs.auto_pad) {
-                // SAME with unit dilation and kernel >= stride aligns the last window
-                // with the padded extent, so CEIL and CEIL_TORCH agree for every input size.
-                mayDropLastWindow |= poolingAttrs.dilation[i] != 1 || poolingAttrs.kernel[i] < poolingAttrs.stride[i];
+                // For a known extent, use the input tail in the last stride. For an
+                // unknown extent, kernel >= stride guarantees matching SAME shapes.
+                const auto tail =
+                    inputDims && (*inputDims)[i + 2] != Shape::UNDEFINED_DIM
+                        ? (static_cast<std::ptrdiff_t>((*inputDims)[i + 2]) - 1) % poolingAttrs.stride[i] + 1
+                        : poolingAttrs.stride[i];
+                mayDropLastWindow |= poolingAttrs.dilation[i] != 1 || poolingAttrs.kernel[i] < tail;
+            } else if (inputDims && (*inputDims)[i + 2] != Shape::UNDEFINED_DIM) {
+                // Use the original extent rather than assuming this spatial axis is dynamic.
+                const auto extent = static_cast<std::ptrdiff_t>((*inputDims)[i + 2]);
+                const auto paddedExtent = extent + poolingAttrs.data_pad_begin[i];
+                const auto numerator = paddedExtent + poolingAttrs.data_pad_end[i] - poolingAttrs.kernel[i];
+                const auto stride = poolingAttrs.stride[i];
+                const auto lastStart =
+                    (numerator / stride + static_cast<std::ptrdiff_t>(numerator % stride > 0)) * stride;
+                mayDropLastWindow |= poolingAttrs.dilation[i] != 1 || lastStart >= paddedExtent;
             } else {
                 mayDropLastWindow |= poolingAttrs.data_pad_end[i] > poolingAttrs.kernel[i] - poolingAttrs.stride[i];
             }
