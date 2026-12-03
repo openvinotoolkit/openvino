@@ -208,3 +208,48 @@ TEST(WhisperInferRequest, GenerateSkipsNonCacheOutputMissingFromPrefill) {
     ASSERT_EQ(request.query_state().size(), 1u);
     EXPECT_EQ(request.query_state().front()->get_state()->data<int64_t>()[0], 3);
 }
+
+TEST(WhisperInferRequest, PrefillRegistersEachIndexedAttentionAlias) {
+    auto plugin = std::make_shared<NullPlugin>();
+    auto model = build_whisper_decoder_test_model();
+    auto score = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{1}, {0});
+    score->output(0).set_names({"cross_attention_qk_scaled_scores",
+                                "cross_attention_qk_scaled_scores_0",
+                                "cross_attention_qk_scaled_scores_1"});
+    model->add_output(score->output(0));
+    ov::AnyMap properties{{"NPUW_LLM", "YES"},
+                          {"NPUW_WHISPER", "YES"},
+                          {"NPUW_WHISPER_EOS_TOKEN", "42"},
+                          {"NPUW_DEVICES", "CPU"}};
+    auto compiled = std::make_shared<ov::npuw::LLMCompiledModel>(model, plugin, properties, make_fake_factory());
+    ov::npuw::WhisperInferRequest request(compiled);
+
+    ov::Tensor input_ids(ov::element::i64, ov::Shape{1, 2});
+    std::fill_n(input_ids.data<int64_t>(), input_ids.get_size(), 1);
+    const auto config = make_test_model_config<ov::test::npuw::WhisperConfig>();
+    ov::Tensor encoder_hidden_states(
+        ov::element::f32,
+        ov::Shape{1, config.get_encoder_seq_len(), config.hidden_size});
+    std::fill_n(encoder_hidden_states.data<float>(), encoder_hidden_states.get_size(), 0.0f);
+    set_input(request, "input_ids", input_ids);
+    set_input(request, "encoder_hidden_states", encoder_hidden_states);
+    ASSERT_NO_THROW(request.infer());
+
+    for (const auto& name : {"cross_attention_qk_scaled_scores_0", "cross_attention_qk_scaled_scores_1"}) {
+        auto port = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1});
+        port->output(0).set_names({"cross_attention_qk_scaled_scores", name});
+        EXPECT_NO_THROW(request.get_tensor(port->output(0))) << name;
+    }
+
+    auto missing = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1});
+    missing->output(0).set_names({"cross_attention_qk_scaled_scores", "cross_attention_qk_scaled_scores_2"});
+    try {
+        request.get_tensor(missing->output(0));
+        FAIL() << "Expected an error for the missing alignment tensor";
+    } catch (const std::exception& ex) {
+        const std::string message = ex.what();
+        EXPECT_NE(message.find("cross_attention_qk_scaled_scores_2"), std::string::npos);
+        EXPECT_NE(message.find("cross_attention_qk_scaled_scores_0"), std::string::npos);
+        EXPECT_NE(message.find("cross_attention_qk_scaled_scores_1"), std::string::npos);
+    }
+}
