@@ -23,11 +23,14 @@ ov::element::Type optimize_kv_cache_storage(const std::shared_ptr<ov::Model>& mo
 ///   SYM | ASYM         - quantization type (default SYM)
 ///   BY_TOKEN           - granularity (default and the only supported one; BY_CHANNEL is rejected)
 ///   INT4 | INT8        - storage precision (default: the KV-cache precision hint for the key, i8 for the value)
+///   FUSED_OP           - keep ov::op::internal::DynamicQuantize for the NPU compiler instead of decomposing
+///                        it (default: decomposed). Needs ASYM and an 8-bit precision
 struct KVCacheCompressionSetting {
     struct Cache {
         KVCacheCompressionConfig::QuantizationType type = KVCacheCompressionConfig::QuantizationType::Symmetric;
         std::string granularity = "BY_TOKEN";
         std::optional<ov::element::Type> precision;  // empty: derived from the KV-cache precision hint
+        bool fused_op = false;
     };
     Cache key;
     Cache value;

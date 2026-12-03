@@ -220,6 +220,7 @@ KVCacheCompressionSetting parse_kv_cache_compression_config(const std::string& c
         std::optional<QuantizationType> type;
         std::optional<std::string> granularity;
         std::optional<ov::element::Type> precision;
+        std::optional<bool> fused_op;
         auto set_once = [&part](auto& slot, auto value, const char* what) {
             OPENVINO_ASSERT(!slot.has_value(),
                             "More than one ",
@@ -247,12 +248,14 @@ KVCacheCompressionSetting parse_kv_cache_compression_config(const std::string& c
                 set_once(precision, ov::element::i4, "precision");
             } else if (attr == "INT8" || attr == "I8") {
                 set_once(precision, ov::element::i8, "precision");
+            } else if (attr == "FUSED_OP") {
+                set_once(fused_op, true, "FUSED_OP");
             } else {
                 OPENVINO_THROW("Unknown attribute '",
                                raw_attr,
                                "' in KV-cache compression config part '",
                                part,
-                               "' (expected KEY|VALUE, SYM|ASYM, BY_TOKEN, INT4|INT8)");
+                               "' (expected KEY|VALUE, SYM|ASYM, BY_TOKEN, INT4|INT8, FUSED_OP)");
             }
         }
         OPENVINO_ASSERT(is_key.has_value(),
@@ -272,6 +275,7 @@ KVCacheCompressionSetting parse_kv_cache_compression_config(const std::string& c
         cache.type = type.value_or(QuantizationType::Symmetric);
         cache.granularity = granularity.value_or("BY_TOKEN");
         cache.precision = precision;
+        cache.fused_op = fused_op.value_or(false);
     }
 
     auto describe = [](const KVCacheCompressionSetting::Cache& cache) {
@@ -279,6 +283,9 @@ KVCacheCompressionSetting parse_kv_cache_compression_config(const std::string& c
         str += ":" + cache.granularity;
         if (cache.precision) {
             str += ":" + cache.precision->to_string();
+        }
+        if (cache.fused_op) {
+            str += ":FUSED_OP";
         }
         return str;
     };
@@ -306,6 +313,20 @@ KVCacheCompressionParams resolve_kv_cache_compression(const ov::element::Type& k
         params.key.quantization_type != QuantizationType::Asymmetric) {
         LOG_INFO("u8 KV-cache key supports only asymmetric quantization, using KEY:ASYM");
         params.key.quantization_type = QuantizationType::Asymmetric;
+    }
+
+    // The NPU compiler imports ov::op::internal::DynamicQuantize only as asymmetric with an 8-bit output
+    params.key.fused_op = setting.key.fused_op;
+    params.value.fused_op = setting.value.fused_op;
+    for (const auto& [name, cache] : {std::pair{"KEY", params.key}, std::pair{"VALUE", params.value}}) {
+        OPENVINO_ASSERT(!cache.fused_op || (cache.quantization_type == QuantizationType::Asymmetric &&
+                                            cache.quantization_dt.bitwidth() == 8),
+                        "KV-cache compression ",
+                        name,
+                        ":FUSED_OP needs ASYM and an 8-bit precision, got ",
+                        cache.quantization_type == QuantizationType::Asymmetric ? "ASYM" : "SYM",
+                        " ",
+                        cache.quantization_dt);
     }
     return params;
 }
