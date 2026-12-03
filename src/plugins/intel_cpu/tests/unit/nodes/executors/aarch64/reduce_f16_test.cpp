@@ -167,6 +167,9 @@ std::vector<ReduceF16Shape> kernelShapes() {
             }
         }
     }
+    // a second column kernel after the 32-channel one (scalar for 33, 4 channels for 36), on the last of 2 rows
+    shapes.emplace_back(1, 2, 33);
+    shapes.emplace_back(1, 2, 36);
     return shapes;
 }
 
@@ -216,7 +219,121 @@ TEST_P(ReduceF16SpecialValuesTest, OverflowAndNaN) {
     EXPECT_EQ(static_cast<float>(output[2]), 64.0F);
 }
 
+// The same through the f64 merges of the lanes of contiguous runs and of the chunks of rows: 4 runs of 67 values (the
+// last 3 in the scalar tail).
+TEST_P(ReduceF16SpecialValuesTest, ContiguousRunsOverflowAndNaN) {
+    const size_t rowChunks = GetParam();
+    constexpr size_t outer = 4;
+    constexpr size_t reduced = 67;
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+    // run 0: 67 * 16384 overflows f16; run 1: one NaN; run 2: one inf; run 3: inf and -inf (in the scalar tail)
+    std::vector<ov::float16> input(outer * reduced, ov::float16(1.0F));
+    std::fill_n(input.begin(), reduced, ov::float16(16384.0F));
+    input[reduced + 33] = ov::float16(nan);
+    input[(2 * reduced) + 5] = ov::float16(inf);
+    input[3 * reduced] = ov::float16(inf);
+    input[(4 * reduced) - 1] = ov::float16(-inf);
+    std::vector<ov::float16> output(outer);
+    const ReduceF16Dims dims{outer, reduced, 1};
+    std::vector<float> partials(ov::intel_cpu::reduceF16PartialsSize(dims, Algorithm::ReduceSum, rowChunks));
+    ov::intel_cpu::CpuParallel parallel(ov::intel_cpu::TbbPartitioner::STATIC);
+
+    ov::intel_cpu::reduceF16(input.data(),
+                             output.data(),
+                             dims,
+                             Algorithm::ReduceSum,
+                             rowChunks,
+                             partials.data(),
+                             parallel);
+
+    EXPECT_EQ(static_cast<float>(output[0]), inf);
+    EXPECT_TRUE(std::isnan(static_cast<float>(output[1])));
+    EXPECT_EQ(static_cast<float>(output[2]), inf);
+    EXPECT_TRUE(std::isnan(static_cast<float>(output[3])));
+}
+
 INSTANTIATE_TEST_SUITE_P(smoke_ReduceF16Kernel, ReduceF16SpecialValuesTest, testing::Values(1, 4));
+
+// The partial sums of the 16 lanes of a contiguous run and of the chunks of rows are added in f64: large partial sums
+// of opposite signs cancel exactly, whatever lanes and chunks the values fall into. [1, 32768] over the last axis.
+using ReduceF16SumMergeParams = std::tuple<Algorithm, size_t>;
+
+class ReduceF16SumMergeTest : public testing::TestWithParam<ReduceF16SumMergeParams> {
+public:
+    static std::string getTestCaseName(const testing::TestParamInfo<ReduceF16SumMergeParams>& obj) {
+        const auto& [algorithm, rowChunks] = obj.param;
+        return algorithmName(algorithm) + "_chunks" + std::to_string(rowChunks);
+    }
+
+protected:
+    static constexpr size_t kReduced = 32768;
+
+    // The result for the input `input` of kReduced values, whose exact sum is 1.
+    static float reduceToOne(const std::vector<ov::float16>& input, Algorithm algorithm, size_t rowChunks) {
+        const ReduceF16Dims dims{1, kReduced, 1};
+        std::vector<ov::float16> output(1);
+        std::vector<float> partials(ov::intel_cpu::reduceF16PartialsSize(dims, algorithm, rowChunks));
+        ov::intel_cpu::CpuParallel parallel(ov::intel_cpu::TbbPartitioner::STATIC);
+        ov::intel_cpu::reduceF16(input.data(), output.data(), dims, algorithm, rowChunks, partials.data(), parallel);
+        return static_cast<float>(output[0]);
+    }
+
+    // 1 for ReduceSum, 1 / 32768 = 2^-15 (an f16 subnormal) for ReduceMean
+    static float expected(Algorithm algorithm) {
+        return algorithm == Algorithm::ReduceMean ? std::ldexp(1.0F, -15) : 1.0F;
+    }
+};
+
+// The reported case: in each block of 32 values, 32768 at offset 0 and -32768 at offset 8; 1 at offset 16 of the last
+// block.
+TEST_P(ReduceF16SumMergeTest, ReportedPattern) {
+    const auto& [algorithm, rowChunks] = GetParam();
+    std::vector<ov::float16> input(kReduced, ov::float16(0.0F));
+    for (size_t b = 0; b < kReduced / 32; ++b) {
+        input[32 * b] = ov::float16(32768.0F);
+        input[(32 * b) + 8] = ov::float16(-32768.0F);
+    }
+    input[kReduced - 16] = ov::float16(1.0F);
+    EXPECT_EQ(reduceToOne(input, algorithm, rowChunks), expected(algorithm));
+}
+
+// In each block of 32 values, 32768 at offsets 0 and 16 and -32768 at offsets 24 and 28; 1 at offset 8 of the last
+// block. Offsets 0, 8, 16 and 24, 28 go to lane 0 of the 4 accumulators (lanes 0, 4, 8, 12): with one chunk, lane
+// partials of 2^25, 1, 2^25 and -2^26 (2^24, 1, 2^24 and -2^25 in the last of 2 chunks, 0 in the first). An f32 merge
+// adding two pairs of accumulators first absorbs the 1 whatever the pairs: 1 + 2^25 or 1 - 2^26 (with one chunk), and
+// 1 + 2^24 or 1 - 2^25 (with 2), round in f32 to the large term, and the result is 0.
+TEST_P(ReduceF16SumMergeTest, OppositeLanePartials) {
+    const auto& [algorithm, rowChunks] = GetParam();
+    std::vector<ov::float16> input(kReduced, ov::float16(0.0F));
+    for (size_t b = 0; b < kReduced / 32; ++b) {
+        input[32 * b] = ov::float16(32768.0F);
+        input[(32 * b) + 16] = ov::float16(32768.0F);
+        input[(32 * b) + 24] = ov::float16(-32768.0F);
+        input[(32 * b) + 28] = ov::float16(-32768.0F);
+    }
+    input[kReduced - 24] = ov::float16(1.0F);
+    EXPECT_EQ(reduceToOne(input, algorithm, rowChunks), expected(algorithm));
+}
+
+// First half: 512 values 32768 and a 1 (2^24 + 1, not an f32 value), second half: 512 values -32768. With 2 chunks,
+// the partial result of the first chunk keeps the 1 only in f64.
+TEST_P(ReduceF16SumMergeTest, CancellationAcrossChunks) {
+    const auto& [algorithm, rowChunks] = GetParam();
+    std::vector<ov::float16> input(kReduced, ov::float16(0.0F));
+    for (size_t b = 0; b < kReduced / 64; ++b) {
+        input[32 * b] = ov::float16(32768.0F);
+        input[(kReduced / 2) + (32 * b) + 8] = ov::float16(-32768.0F);
+    }
+    input[16] = ov::float16(1.0F);
+    EXPECT_EQ(reduceToOne(input, algorithm, rowChunks), expected(algorithm));
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke_ReduceF16Kernel,
+                         ReduceF16SumMergeTest,
+                         testing::Combine(testing::Values(Algorithm::ReduceSum, Algorithm::ReduceMean),
+                                          testing::Values(1, 2, 3, 16)),
+                         ReduceF16SumMergeTest::getTestCaseName);
 
 std::vector<ov::float16> reduceProd(const std::vector<ov::float16>& input,
                                     const ReduceF16Dims& dims,

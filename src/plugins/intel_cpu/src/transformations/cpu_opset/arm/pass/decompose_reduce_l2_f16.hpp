@@ -9,14 +9,17 @@
 namespace ov::intel_cpu {
 
 /**
- * @brief Decomposes an f16 ReduceL2 into sqrt(ReduceSum(x * x)) with the sum and the square root in f32.
+ * @brief Decomposes an f16 ReduceL2 into sqrt(ReduceSum(x * x)) with the square, the sum and the square root in f32.
  *
- * ACL has no L2 reduction, so ReduceL2 is decomposed (ReduceL2Decomposition, in CommonOptimizations) after
- * ConvertPrecision. In f16 the sum of squares exceeds the f16 range (65504) although its square root does not, e.g. at
- * 8192 values about 5: the result is inf. The square is computed in f16 and converted to f32 before the sum, as the
- * Reduce node reads f32 for ReduceSum under f16 anyway; only the reduced tensor is converted back to f16:
+ * In f16 the squares and their sum leave the f16 range although the square root does not: 256 squared is inf (above
+ * 65504), 2^-13 squared is 0 (below 2^-24), and 8192 values about 5 sum to inf. The input is converted to f32 first and
+ * only the reduced tensor is converted back to f16:
  *
- *   x (f16) -> Power(2) -> Convert(f32) -> ReduceSum -> Sqrt -> Convert(f16)
+ *   x (f16) -> Convert(f32) -> Power(2) -> ReduceSum -> Sqrt -> Convert(f16)
+ *
+ * Runs after ConvertPrecision and ReduceMerge (CommonOptimizations, where the CPU plugin keeps an f16 ReduceL2 from
+ * ReduceL2Decomposition), so the element types are final and consecutive ReduceL2 are merged into one. The ReduceL2
+ * nodes the f16 Reduce executor takes whole (the transformation callback returns true) stay whole.
  *
  * Applied to f16 inputs only: the other types (f32; bf16 has the f32 range) do not overflow before the square root.
  */

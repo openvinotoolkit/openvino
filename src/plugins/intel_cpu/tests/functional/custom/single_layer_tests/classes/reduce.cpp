@@ -63,18 +63,44 @@ std::string ReduceCPULayerTest::getTestCaseName(const testing::TestParamInfo<Red
 #if defined(OV_CPU_WITH_ACL)
 bool ReduceCPULayerTest::runsOnF16Executor(std::vector<int> axes, const ov::PartialShape& shape) const {
 #    if defined(OPENVINO_ARCH_ARM64)
-    // DecomposeReduceL2F16: the ReduceSum of the squares runs on f32 tensors.
-    if (reductionType == utils::ReductionType::L2) {
-        return false;
-    }
     const auto rank = static_cast<int>(shape.size());
     for (auto& axis : axes) {
         if (axis < 0) {
             axis += rank;
         }
     }
+    // The f16 executor needs the reduced axes adjacent in memory (axes of size 1 take no room).
+    const auto adjacentIn = [&](const std::vector<int>& order) {
+        bool inRun = false;
+        bool afterRun = false;
+        for (const int axis : order) {
+            if (shape[axis].get_max_length() == 1) {
+                continue;
+            }
+            if (std::find(axes.begin(), axes.end(), axis) != axes.end()) {
+                if (afterRun) {
+                    return false;
+                }
+                inRun = true;
+            } else if (inRun) {
+                afterRun = true;
+            }
+        }
+        return true;
+    };
+    std::vector<int> planar(rank);
+    std::iota(planar.begin(), planar.end(), 0);
+    std::vector<int> channelsLast = planar;
+    if (rank > 2) {
+        std::rotate(channelsLast.begin() + 1, channelsLast.begin() + 2, channelsLast.end());
+    }
+    // A ReduceL2 the f16 executor takes in both layouts stays whole (isReduceF16SupportedOperation); the others are
+    // decomposed (DecomposeReduceL2F16) and the ReduceSum of the squares runs on f32 tensors.
+    if (reductionType == utils::ReductionType::L2) {
+        return adjacentIn(planar) && adjacentIn(channelsLast);
+    }
     // ConvertReduceMultiAxis splits a Sum or a Prod (and the ReduceSum of a decomposed L1) over static axes into
-    // single-axis reductions.
+    // single-axis reductions, unless the f16 executor takes it whole.
     const bool split = (reductionType == utils::ReductionType::Sum || reductionType == utils::ReductionType::Prod ||
                         reductionType == utils::ReductionType::L1) &&
                        std::all_of(axes.begin(), axes.end(), [&](int axis) {
@@ -83,29 +109,9 @@ bool ReduceCPULayerTest::runsOnF16Executor(std::vector<int> axes, const ov::Part
     if (axes.size() <= 1 || split) {
         return true;
     }
-    // The f16 executor needs the reduced axes adjacent in memory (axes of size 1 take no room). The Reduce reads the
-    // planar f32 Parameter, so the planar layout is selected unless the test forces channels-last.
-    std::vector<int> order(rank);
-    std::iota(order.begin(), order.end(), 0);
-    if (!inFmts.empty() && (inFmts[0] == nwc || inFmts[0] == nhwc || inFmts[0] == ndhwc)) {
-        std::rotate(order.begin() + 1, order.begin() + 2, order.end());
-    }
-    bool inRun = false;
-    bool afterRun = false;
-    for (const int axis : order) {
-        if (shape[axis].get_max_length() == 1) {
-            continue;
-        }
-        if (std::find(axes.begin(), axes.end(), axis) != axes.end()) {
-            if (afterRun) {
-                return false;
-            }
-            inRun = true;
-        } else if (inRun) {
-            afterRun = true;
-        }
-    }
-    return true;
+    // The Reduce reads the planar f32 Parameter, so the planar layout is selected unless the test forces channels-last.
+    const bool forcedChannelsLast = !inFmts.empty() && (inFmts[0] == nwc || inFmts[0] == nhwc || inFmts[0] == ndhwc);
+    return adjacentIn(forcedChannelsLast ? channelsLast : planar);
 #    else
     return false;
 #    endif

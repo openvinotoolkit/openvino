@@ -42,6 +42,14 @@ public:
     [[nodiscard]] bool isSupported(const ReduceAttrs& reduceAttrs,
                                    const std::vector<MemoryDescPtr>& srcDescs,
                                    const std::vector<MemoryDescPtr>& dstDescs) const override {
+        // The algorithms AclReduceExecutor::init accepts: a descriptor accepted here for another one (e.g. ReduceL2)
+        // would make ReduceExecutorFactory::makeExecutor throw instead of falling back to the reference.
+        if (reduceAttrs.operation != Algorithm::ReduceMax && reduceAttrs.operation != Algorithm::ReduceMin &&
+            reduceAttrs.operation != Algorithm::ReduceSum && reduceAttrs.operation != Algorithm::ReduceProd &&
+            reduceAttrs.operation != Algorithm::ReduceMean) {
+            DEBUG_LOG("ACL has no reduction primitive for the algorithm ", static_cast<int>(reduceAttrs.operation));
+            return false;
+        }
         if (reduceAttrs.axes.empty()) {
             DEBUG_LOG("ACL has no reduction primitive for an empty axes list");
             return false;
@@ -54,8 +62,7 @@ public:
         // added values (e.g. at 32768 for values about 11), and a mean overflows to inf although it fits f16.
         if (srcDescs[0]->getPrecision() == ov::element::f16 &&
             (reduceAttrs.operation == Algorithm::ReduceSum || reduceAttrs.operation == Algorithm::ReduceMean ||
-             reduceAttrs.operation == Algorithm::ReduceProd || reduceAttrs.operation == Algorithm::ReduceL1 ||
-             reduceAttrs.operation == Algorithm::ReduceL2)) {
+             reduceAttrs.operation == Algorithm::ReduceProd)) {
             DEBUG_LOG("ACL accumulates the f16 reductions in f16");
             return false;
         }

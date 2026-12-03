@@ -6,6 +6,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <oneapi/dnnl/dnnl.hpp>
 #include <vector>
 
@@ -16,6 +17,7 @@
 #include "nodes/executors/executor.hpp"
 #include "nodes/executors/reduce.hpp"
 #include "onednn/iml_type_mapper.h"
+#include "openvino/core/node.hpp"
 #include "openvino/core/type/float16.hpp"
 
 namespace ov::intel_cpu {
@@ -44,13 +46,16 @@ bool mergeReduceF16Axes(const VectorDims& srcDims,
 // Number of contiguous slices of the reduced axis that are reduced in parallel (1: each output is reduced by one task).
 size_t reduceF16RowChunks(const ReduceF16Dims& dims, size_t threads);
 
-// Number of floats of the `partials` buffer of reduceF16: 0 when rowChunks <= 1, rowChunks * outer * inner (three times
-// as many for ReduceProd, which keeps an f32 mantissa and an int64 exponent per partial product) otherwise.
+// Number of floats of the `partials` buffer of reduceF16: 0 when rowChunks <= 1, otherwise rowChunks * outer * inner
+// times 2 for ReduceSum and ReduceMean (an f64 partial result per chunk and output), 1 for ReduceL1 and ReduceL2 (an
+// f32 one) and 3 for ReduceProd (an f32 mantissa and an int64 exponent per partial product).
 size_t reduceF16PartialsSize(const ReduceF16Dims& dims, Algorithm algorithm, size_t rowChunks);
 
 // Reduces src [outer, reduced, inner] into dst [outer, inner] with the ReduceSum, ReduceMean, ReduceProd, ReduceL1 or
-// ReduceL2 algorithm. The f16 values are converted to f32 (exactly), accumulated in f32 (ReduceProd as scaled products,
-// an f32 mantissa and an exact integer exponent, independent of the grouping of the values) and rounded once to f16.
+// ReduceL2 algorithm. The f16 values are converted to f32 (exactly) and accumulated in f32, the partial results of the
+// lanes of a contiguous run and of the chunks of rows are added in f64 for ReduceSum and ReduceMean and in f32 for
+// ReduceL1 and ReduceL2 (non-negative terms; ReduceProd: scaled products, an f32 mantissa and an exact integer
+// exponent, independent of the grouping of the values), and the result is rounded to f16.
 // `partials` holds reduceF16PartialsSize(dims, algorithm, rowChunks) floats.
 void reduceF16(const ov::float16* src,
                ov::float16* dst,
@@ -118,5 +123,12 @@ public:
 
     [[nodiscard]] ReduceExecutorPtr makeExecutor(ExecutorContext::CPtr context) const override;
 };
+
+// True when the Reduce node built from `op` (an f16 ReduceSum, ReduceMean, ReduceProd, ReduceL1 or ReduceL2 with
+// constant axes and a static rank) gets AArch64ReduceF16Executor in every layout it offers to the executors (ncsp and
+// nspc, see Reduce::initSupportedPrimitiveDescriptors): the reduced axes are one run in memory in both layouts, for
+// the upper bounds of the dims. The transformations keep such a reduction whole (one f32 accumulation, one rounding to
+// f16) instead of splitting or decomposing it.
+bool isReduceF16SupportedOperation(const std::shared_ptr<const ov::Node>& op);
 
 }  // namespace ov::intel_cpu

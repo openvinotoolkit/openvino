@@ -19,9 +19,9 @@ namespace ov::test {
 // Under f16, Sum/Mean/Prod accumulate in f32. When the reduced axes are adjacent in memory, the AArch64 f16 executor
 // reads the f16 producer directly. Otherwise the Reduce runs on f32 ACL descriptors and must keep the layout of its
 // producer, so that the Reorder in front of it only converts the precision and does not transpose the tensor. The
-// Multiply gives the Reduce an f16 producer. Sum and Prod reduce a single axis (ConvertReduceMultiAxis splits a
-// multi-axis Sum/Prod into several nodes) of 4 elements (a longer product of the [0, 5) inputs, scaled to [0, 2.5),
-// overflows f16).
+// Multiply gives the Reduce an f16 producer. Sum and Prod reduce a single axis of 4 elements: a longer product of the
+// [0, 5) inputs, scaled to [0, 2.5), overflows f16, and ConvertReduceMultiAxis splits a multi-axis Sum/Prod into
+// several nodes unless the f16 executor takes its axes in both layouts (see reduce_f16_accuracy.cpp).
 // The last element: whether the reduced axes are adjacent in memory (in both the planar and channels-last layouts)
 using ReduceF16LayoutParams = std::tuple<ov::NodeTypeInfo, std::vector<int64_t>, ov::Shape, bool>;
 

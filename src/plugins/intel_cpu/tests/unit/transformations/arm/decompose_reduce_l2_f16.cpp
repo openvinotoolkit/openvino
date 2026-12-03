@@ -53,17 +53,18 @@ public:
     }
 };
 
-// f16: the sum of squares and its square root are computed in f32
-TEST_P(DecomposeReduceL2F16KeepDimsTest, F16SumAndSqrtInF32) {
+// f16: the input is converted to f32 first, so the squares, their sum and its square root are computed in f32
+TEST_P(DecomposeReduceL2F16KeepDimsTest, F16SquareSumAndSqrtInF32) {
     const bool keep_dims = GetParam();
     model = make_reduce_l2(ov::element::f16, keep_dims);
 
     auto data = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{2, -1, 8});
+    auto data_f32 = std::make_shared<ov::op::v0::Convert>(data, ov::element::f32);
     auto square =
-        std::make_shared<ov::op::v1::Power>(data, ov::op::v0::Constant::create(ov::element::f16, ov::Shape{}, {2.0F}));
-    auto square_f32 = std::make_shared<ov::op::v0::Convert>(square, ov::element::f32);
+        std::make_shared<ov::op::v1::Power>(data_f32,
+                                            ov::op::v0::Constant::create(ov::element::f32, ov::Shape{}, {2.0F}));
     auto sum =
-        std::make_shared<ov::op::v1::ReduceSum>(square_f32,
+        std::make_shared<ov::op::v1::ReduceSum>(square,
                                                 ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {1}),
                                                 keep_dims);
     auto sqrt = std::make_shared<ov::op::v0::Sqrt>(sum);
@@ -71,7 +72,7 @@ TEST_P(DecomposeReduceL2F16KeepDimsTest, F16SumAndSqrtInF32) {
     model_ref = std::make_shared<ov::Model>(ov::OutputVector{result}, ov::ParameterVector{data});
 }
 
-// f32 does not overflow before the square root: left to ReduceL2Decomposition
+// f32 does not overflow before the square root: left to ReduceL2Decomposition (which runs before)
 TEST_P(DecomposeReduceL2F16KeepDimsTest, F32Unchanged) {
     model = make_reduce_l2(ov::element::f32, GetParam());
 }
@@ -125,13 +126,13 @@ TEST_F(DecomposeReduceL2F16RuntimeInfoTest, CopiesRuntimeInfo) {
         auto data = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{2, -1, 8});
         auto axes = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {1});
         axes->get_rt_info()["from_axes"] = std::string("axes");
-        auto exponent = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{}, {2.0F});
-        auto square = std::make_shared<ov::op::v1::Power>(data, exponent);
-        auto square_f32 = std::make_shared<ov::op::v0::Convert>(square, ov::element::f32);
-        auto sum = std::make_shared<ov::op::v1::ReduceSum>(square_f32, axes, true);
+        auto data_f32 = std::make_shared<ov::op::v0::Convert>(data, ov::element::f32);
+        auto exponent = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{}, {2.0F});
+        auto square = std::make_shared<ov::op::v1::Power>(data_f32, exponent);
+        auto sum = std::make_shared<ov::op::v1::ReduceSum>(square, axes, true);
         auto sqrt = std::make_shared<ov::op::v0::Sqrt>(sum);
         auto result = std::make_shared<ov::op::v0::Convert>(sqrt, ov::element::f16);
-        for (const auto& node : ov::NodeVector{exponent, square, square_f32, sum, sqrt, result}) {
+        for (const auto& node : ov::NodeVector{data_f32, exponent, square, sum, sqrt, result}) {
             node->get_rt_info()["from_reduce_l2"] = std::string("reduce_l2");
             node->get_rt_info()["from_axes"] = std::string("axes");
         }

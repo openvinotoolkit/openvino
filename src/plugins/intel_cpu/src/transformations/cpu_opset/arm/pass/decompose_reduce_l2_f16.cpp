@@ -38,12 +38,11 @@ ov::intel_cpu::DecomposeReduceL2F16::DecomposeReduceL2F16() {
         if (transformation_callback(reduce_l2)) {
             return false;
         }
-        const auto data = reduce_l2->input_value(0);
-        const auto exponent = ov::op::v0::Constant::create(data.get_element_type(), ov::Shape{}, {2.0F});
-        const auto square = std::make_shared<ov::op::v1::Power>(data, exponent);
-        const auto square_f32 = std::make_shared<ov::op::v0::Convert>(square, ov::element::f32);
+        const auto data_f32 = std::make_shared<ov::op::v0::Convert>(reduce_l2->input_value(0), ov::element::f32);
+        const auto exponent = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{}, {2.0F});
+        const auto square = std::make_shared<ov::op::v1::Power>(data_f32, exponent);
         const auto sum =
-            std::make_shared<ov::op::v1::ReduceSum>(square_f32, reduce_l2->input_value(1), reduce_l2->get_keep_dims());
+            std::make_shared<ov::op::v1::ReduceSum>(square, reduce_l2->input_value(1), reduce_l2->get_keep_dims());
         const auto sqrt = std::make_shared<ov::op::v0::Sqrt>(sum);
         const auto result = std::make_shared<ov::op::v0::Convert>(sqrt, ov::element::f16);
 
@@ -53,7 +52,7 @@ ov::intel_cpu::DecomposeReduceL2F16::DecomposeReduceL2F16() {
         if (ov::op::util::is_constant(reduce_l2->get_input_node_ptr(1))) {
             sources.push_back(reduce_l2->get_input_node_shared_ptr(1));
         }
-        ov::copy_runtime_info(sources, {exponent, square, square_f32, sum, sqrt, result});
+        ov::copy_runtime_info(sources, {data_f32, exponent, square, sum, sqrt, result});
         ov::replace_node(reduce_l2, result);
         return true;
     };
