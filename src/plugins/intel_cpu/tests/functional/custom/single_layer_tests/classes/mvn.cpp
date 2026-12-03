@@ -7,6 +7,7 @@
 #include "utils/cpu_test_utils.hpp"
 #include "utils/general_utils.h"
 #include "openvino/op/mvn.hpp"
+#include "openvino/runtime/system_conf.hpp"
 
 using namespace CPUTestUtils;
 using namespace ov::intel_cpu;
@@ -87,6 +88,11 @@ void MvnLayerCPUTest::SetUp() {
     }
     configuration.insert(additionalConfig.begin(), additionalConfig.end());
     updateSelectedType(getPrimitiveType(), netPrecision, configuration);
+#if defined(OPENVINO_ARCH_X86_64)
+    if (!ov::with_cpu_x86_avx2()) {
+        selectedType = makeSelectedTypeStr("ref", ov::element::f32);
+    }
+#endif
 
     function = create_ov_model(netPrecision, params, mvn, "mvn");
 }

@@ -6,6 +6,7 @@
 #include "common_test_utils/test_constants.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/multiply.hpp"
+#include "openvino/runtime/system_conf.hpp"
 
 namespace ov {
 namespace test {
@@ -15,7 +16,7 @@ namespace {
 ov::Shape convInputShape {1, 10, 16, 16};
 
 #if defined(OPENVINO_ARCH_X86) || defined(OPENVINO_ARCH_X86_64)
-constexpr size_t convAddNumNodes = 5;  // num nodes = 5: Convert + Convolution + 3 Reorders on Convs in&outs
+const size_t convAddNumNodes = ov::with_cpu_x86_avx2() ? 5 : 7;
 constexpr size_t convAddNumSubgraphs = 0;  // num subgraphs = 0: No subgraph since all ops eltwises fused into Convolution
 #elif defined(OPENVINO_ARCH_ARM64)
 // ARM64 does not support Convolution+Sum fusion, so Add, Abs, and Sqrt form one Subgraph.

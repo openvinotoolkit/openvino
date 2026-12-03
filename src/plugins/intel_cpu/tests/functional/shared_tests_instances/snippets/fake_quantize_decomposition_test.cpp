@@ -9,10 +9,56 @@
 #include "openvino/op/abs.hpp"
 #include "openvino/op/convolution.hpp"
 #include "openvino/op/swish.hpp"
+#include "openvino/runtime/exec_model_info.hpp"
+#include "openvino/runtime/system_conf.hpp"
 
 using namespace ov::test::snippets;
 
+GTEST_ALLOW_UNINSTANTIATED_PARAMETERIZED_TEST(FakeQuantizeDecompositionTest);
+
 namespace {
+
+class FakeQuantizeDecompositionCPU : public FakeQuantizeDecompositionTest {
+protected:
+    void validate() override {
+#if defined(OPENVINO_ARCH_X86_64)
+        if (!ov::with_cpu_x86_avx2()) {
+            ov::test::SubgraphBaseTest::validate();
+            const auto& operation = std::get<1>(GetParam()).first;
+            const bool convolution = ov::is_type<ov::op::v1::Convolution>(operation);
+            const std::string operationName = operation->get_type_info().name;
+            ref_num_nodes = convolution ? 3 : 2;
+            ref_num_subgraphs = 0;
+            validateNumSubgraphs();
+
+            size_t operationCount = 0;
+            size_t fakeQuantizeCount = 0;
+            for (const auto& node : compiledModel.get_runtime_model()->get_ops()) {
+                const auto& info = node->get_rt_info();
+                const auto type = info.at(ov::exec_model_info::LAYER_TYPE).as<std::string>();
+                if (type == "FakeQuantize") {
+                    ++fakeQuantizeCount;
+                    ASSERT_EQ(info.at(ov::exec_model_info::ORIGINAL_NAMES).as<std::string>(), "fakeQuantize");
+                    ASSERT_EQ(info.at(ov::exec_model_info::IMPL_TYPE).as<std::string>(), "ref_f32");
+                } else if (type == (convolution ? "Convolution" : "Eltwise")) {
+                    ++operationCount;
+                    ASSERT_EQ(info.at(ov::exec_model_info::ORIGINAL_NAMES).as<std::string>(), operationName);
+                    ASSERT_EQ(info.at(ov::exec_model_info::IMPL_TYPE).as<std::string>(),
+                              convolution ? "ref_any_f32" : "ref_f32");
+                }
+            }
+            ASSERT_EQ(operationCount, 1);
+            ASSERT_EQ(fakeQuantizeCount, 1);
+            return;
+        }
+#endif
+        FakeQuantizeDecompositionTest::validate();
+    }
+};
+
+TEST_P(FakeQuantizeDecompositionCPU, CompareWithRefImpl) {
+    run();
+}
 
 namespace decompositionInSubgraph {
 const std::vector<TestValues> testValuesDecompositionScalars = {
@@ -72,7 +118,7 @@ std::vector<std::pair<std::shared_ptr<ov::Node>, std::pair<std::string, std::str
 
 INSTANTIATE_TEST_SUITE_P(
     smoke_Snippets_FQDecomposition_Scalars,
-    FakeQuantizeDecompositionTest,
+    FakeQuantizeDecompositionCPU,
     ::testing::Combine(
         ::testing::ValuesIn(testValuesDecompositionScalars),
         ::testing::ValuesIn(operations),
@@ -82,7 +128,7 @@ INSTANTIATE_TEST_SUITE_P(
 
 INSTANTIATE_TEST_SUITE_P(
     smoke_Snippets_FQDecomposition_PerChannel,
-    FakeQuantizeDecompositionTest,
+    FakeQuantizeDecompositionCPU,
     ::testing::Combine(
         ::testing::ValuesIn(testValuesDecompositionPerChannel),
         ::testing::ValuesIn(operations),
@@ -92,7 +138,7 @@ INSTANTIATE_TEST_SUITE_P(
 
 INSTANTIATE_TEST_SUITE_P(
     smoke_Snippets_FQDecomposition_PerChannel_Input,
-    FakeQuantizeDecompositionTest,
+    FakeQuantizeDecompositionCPU,
     ::testing::Combine(
         ::testing::ValuesIn(testValuesDecompositionPerChannelInput),
         ::testing::ValuesIn(operations),
@@ -140,7 +186,7 @@ std::vector<std::pair<std::shared_ptr<ov::Node>, std::pair<std::string, std::str
 
 INSTANTIATE_TEST_SUITE_P(
     smoke_Snippets,
-    FakeQuantizeDecompositionTest,
+    FakeQuantizeDecompositionCPU,
     ::testing::Combine(
         ::testing::ValuesIn(testValuesLegacyFuse),
         ::testing::ValuesIn(operations),

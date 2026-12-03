@@ -7,10 +7,20 @@
 #include "low_precision_transformations/convolution_transformation.hpp"
 #include "low_precision_transformations/convolution_with_incorrect_weights.hpp"
 #include "common_test_utils/test_constants.hpp"
+#include "utils/precision_support.h"
 
 using namespace LayerTestsDefinitions;
 
 namespace {
+std::vector<ConvolutionTransformationParam> convolutionParams(std::vector<ConvolutionTransformationParam> values) {
+    if (!ov::intel_cpu::hasAvx2Support()) {
+        for (auto& value : values) {
+            value.expectedKernelType = "f32";
+        }
+    }
+    return values;
+}
+
 const std::vector<ov::element::Type> netPrecisions = {
         ov::element::f32
 };
@@ -158,7 +168,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_LPT, ConvolutionTransformation,
         ::testing::ValuesIn(netPrecisions),
         ::testing::ValuesIn(shapes),
         ::testing::Values(ov::test::utils::DEVICE_CPU),
-        ::testing::ValuesIn(params)),
+        ::testing::ValuesIn(convolutionParams(params))),
     ConvolutionTransformation::getTestCaseName);
 
 const std::vector<LayerTestsDefinitions::ConvolutionWIthIncorrectWeightsParam> incorrectWeightsParams = {
@@ -206,7 +216,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_LPT, ConvolutionTransformation,
              ::testing::ValuesIn(netPrecisions),
              ::testing::ValuesIn(shapes),
              ::testing::Values(ov::test::utils::DEVICE_CPU),
-             ::testing::ValuesIn(params)),
+             ::testing::ValuesIn(convolutionParams(params))),
              ConvolutionTransformation::getTestCaseName);
 }  // namespace convolution3D
 }  // namespace
