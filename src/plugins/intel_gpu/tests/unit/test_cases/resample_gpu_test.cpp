@@ -3118,7 +3118,7 @@ TEST(resample_gpu, pillow_bf16) {
 }
 
 // Resamples a planar f32 1x1xin_yxin_x saw-tooth image with BILINEAR_PILLOW / BICUBIC_PILLOW on the GPU and returns the
-// largest absolute difference to the reference implementation (Pillow's algorithm in f64).
+// largest absolute difference to the reference implementation (Pillow's algorithm in f64), or the first non-finite one.
 static float pillow_resample_max_error(cldnn::engine& engine,
                                        resample::InterpolateOp::InterpolateMode mode,
                                        int32_t in_y,
@@ -3167,7 +3167,11 @@ static float pillow_resample_max_error(cldnn::engine& engine,
     }
     float max_err = 0.f;
     for (size_t i = 0; i < ref.size(); ++i) {
-        max_err = std::max(max_err, std::fabs(output_ptr[i] - ref[i]));
+        const float err = std::fabs(output_ptr[i] - ref[i]);
+        if (!std::isfinite(err)) {
+            return err;  // std::max() would drop a NaN; a NaN or inf result fails the caller's EXPECT_LE
+        }
+        max_err = std::max(max_err, err);
     }
     return max_err;
 }
