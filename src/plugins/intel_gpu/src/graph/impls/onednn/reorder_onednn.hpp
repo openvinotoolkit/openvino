@@ -19,11 +19,6 @@ struct ReorderImplementationManager : public ImplementationManager {
     bool validate_impl(const program_node& node) const override {
         assert(node.is_type<reorder>());
 
-        static const std::vector<format::type> nvidia_supported_formats = {
-            format::bfyx,
-            format::bfzyx,
-            format::byxf,
-        };
         static const std::vector<format::type> intel_supported_formats = {
             format::bfyx,
             format::bfzyx,
@@ -46,6 +41,11 @@ struct ReorderImplementationManager : public ImplementationManager {
             format::bs_fs_yx_bsv32_fsv16,
             format::bs_fs_zyx_bsv32_fsv32,
             format::bs_fs_yx_bsv32_fsv32,
+        };
+        static const std::vector<format::type> nvidia_supported_formats = {
+            format::bfyx,
+            format::bfzyx,
+            format::byxf,
         };
 
         const auto& input_layout = node.get_input_layout(0);
