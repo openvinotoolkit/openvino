@@ -16,6 +16,14 @@ namespace utils {
 bool isNPUDevice(const uint32_t deviceId);
 uint32_t getSliceIdBySwDeviceId(const uint32_t swDevId);
 std::string getPlatformByDeviceName(const std::string_view deviceName);
+
+/**
+ * @brief Gets the platform of an NPU from its PCI device ID, without the device being present.
+ * @return The platform name, or ov::intel_npu::Platform::AUTO_DETECT for a device ID the plugin does not know.
+ * @throws ov::Exception for the device ID of a legacy NPU, which is not supported.
+ */
+std::string getPlatformByDeviceId(const uint32_t deviceId);
+
 std::string getCompilationPlatform(const ov::SoPtr<IEngineBackend>& engineBackend,
                                    const std::string_view platform,
                                    const std::string_view deviceId);

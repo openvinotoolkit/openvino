@@ -11,8 +11,10 @@
 #include <utility>
 #include <vector>
 
+#include "common_test_utils/test_assertions.hpp"
 #include "intel_npu/npu_private_properties.hpp"
 #include "npu/fake_backend_utils.hpp"
+#include "openvino/core/except.hpp"
 
 namespace {
 
@@ -63,6 +65,26 @@ TEST(DeviceHelpersGetDeviceArchitectureTests, ReturnsEmptyForUnknownDevice) {
 
     EXPECT_NO_THROW(EXPECT_EQ(getDeviceArchitecture(backend, "UNKNOWN"), ""));
     EXPECT_NO_THROW(EXPECT_EQ(getDeviceArchitecture(backend, "7"), ""));
+}
+
+using ::intel_npu::utils::getPlatformByDeviceId;
+
+TEST(DeviceHelpersGetPlatformByDeviceIdTests, MapsKnownDeviceIds) {
+    EXPECT_EQ(getPlatformByDeviceId(0x7D1D), ov::intel_npu::Platform::NPU3720);
+    EXPECT_EQ(getPlatformByDeviceId(0xAD1D), ov::intel_npu::Platform::NPU3720);
+    EXPECT_EQ(getPlatformByDeviceId(0x643E), ov::intel_npu::Platform::NPU4000);
+    EXPECT_EQ(getPlatformByDeviceId(0xB03E), ov::intel_npu::Platform::NPU5010);
+    EXPECT_EQ(getPlatformByDeviceId(0xFD3E), ov::intel_npu::Platform::NPU5020);
+    EXPECT_EQ(getPlatformByDeviceId(0xD71D), ov::intel_npu::Platform::NPU6010);
+}
+
+TEST(DeviceHelpersGetPlatformByDeviceIdTests, UnknownDeviceIdIsAutoDetect) {
+    EXPECT_EQ(getPlatformByDeviceId(0), ov::intel_npu::Platform::AUTO_DETECT);
+    EXPECT_EQ(getPlatformByDeviceId(0x1234), ov::intel_npu::Platform::AUTO_DETECT);
+}
+
+TEST(DeviceHelpersGetPlatformByDeviceIdTests, LegacyDeviceIdThrows) {
+    OV_EXPECT_THROW_HAS_SUBSTRING(getPlatformByDeviceId(0x6240), ov::Exception, "is not supported");
 }
 
 }  // namespace

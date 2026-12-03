@@ -35,6 +35,37 @@ std::string utils::getPlatformByDeviceName(const std::string_view deviceName) {
     return std::string(platformName);
 }
 
+std::string utils::getPlatformByDeviceId(const uint32_t deviceId) {
+    // Blacklisted device IDs
+    constexpr uint32_t LEGACY_NPU_3000_DEVICE_ID = 0x6240;
+
+    // KMD is setting usDeviceID from VpuFamilyID.h
+    constexpr uint32_t NPU_3720_P_DEVICE_ID = 0x7D1D;
+    constexpr uint32_t NPU_3720_S_DEVICE_ID = 0xAD1D;
+    constexpr uint32_t NPU_4000_DEVICE_ID = 0x643E;
+    constexpr uint32_t NPU_5010_DEVICE_ID = 0xB03E;
+    constexpr uint32_t NPU_5020_DEVICE_ID = 0xFD3E;
+    constexpr uint32_t NPU_6010_DEVICE_ID = 0xD71D;
+
+    switch (deviceId) {
+    case NPU_3720_P_DEVICE_ID:
+    case NPU_3720_S_DEVICE_ID:
+        return std::string(ov::intel_npu::Platform::NPU3720);
+    case NPU_4000_DEVICE_ID:
+        return std::string(ov::intel_npu::Platform::NPU4000);
+    case NPU_5010_DEVICE_ID:
+        return std::string(ov::intel_npu::Platform::NPU5010);
+    case NPU_5020_DEVICE_ID:
+        return std::string(ov::intel_npu::Platform::NPU5020);
+    case NPU_6010_DEVICE_ID:
+        return std::string(ov::intel_npu::Platform::NPU6010);
+    case LEGACY_NPU_3000_DEVICE_ID:
+        OPENVINO_THROW("[LEGACY] NPU device ID 0x", std::hex, deviceId, " is not supported!");
+    default:
+        return std::string(ov::intel_npu::Platform::AUTO_DETECT);
+    }
+}
+
 std::string utils::getCompilationPlatform(const ov::SoPtr<IEngineBackend>& engineBackend,
                                           const std::string_view platform,
                                           const std::string_view deviceId) {
