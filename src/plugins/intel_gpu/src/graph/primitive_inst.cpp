@@ -1091,11 +1091,22 @@ void primitive_inst::realloc_intermediates() {
 
     const auto& buffer_descs = _impl->get_internal_buffer_descs(*_impl_params);
     if (buffer_descs.size() < _intermediates_memory.size()) {
-        if (get_node().get_program().get_config().get_enable_memory_pool()) {
-            for (size_t i = buffer_descs.size(); i < _intermediates_memory.size(); ++i) {
-                if (_intermediates_memory[i] != nullptr) {
-                    get_network().get_memory_pool().release_memory(_intermediates_memory[i].get(), get_node().get_unique_id(), id(), get_network_id());
-                }
+        // Descriptor count shrank: impls bind every entry of the vector, so the vector must match the descriptors. Large surplus
+        // buffers are released; small ones (< output_reclaim_min_size, same policy as dynamic outputs) are parked and reused when the
+        // descriptor count grows again, otherwise tiny shared pool blocks lose their last user and are re-created on every switch.
+        const size_t reclaim_min_size = get_config().get_output_reclaim_min_size();
+        const bool pool_on = get_node().get_program().get_config().get_enable_memory_pool();
+        if (_parked_intermediates.size() < _intermediates_memory.size()) {
+            _parked_intermediates.resize(_intermediates_memory.size());
+        }
+        for (size_t i = buffer_descs.size(); i < _intermediates_memory.size(); ++i) {
+            if (_intermediates_memory[i] == nullptr) {
+                continue;
+            }
+            if (_intermediates_memory[i]->size() < reclaim_min_size) {
+                _parked_intermediates[i] = std::move(_intermediates_memory[i]);
+            } else if (pool_on) {
+                get_network().get_memory_pool().release_memory(_intermediates_memory[i].get(), get_node().get_unique_id(), id(), get_network_id());
             }
         }
         _intermediates_memory.resize(buffer_descs.size());
@@ -1107,6 +1118,11 @@ void primitive_inst::realloc_intermediates() {
 
     GPU_DEBUG_CODE(std::string memalloc_info);
     for (size_t i = 0; i < buffer_descs.size(); ++i) {
+        if (i == _intermediates_memory.size() && i < _parked_intermediates.size() && _parked_intermediates[i] != nullptr) {
+            // Unpark: the normal reuse / reallocate logic below then treats it as an existing slot.
+            _max_intermediates_memory_sizes.push_back(_parked_intermediates[i]->size());
+            _intermediates_memory.push_back(std::move(_parked_intermediates[i]));
+        }
         auto need_lockable = buffer_descs[i].m_lockable;
         const bool is_zero_desc = buffer_descs[i].m_layout.bytes_count() == 0;
         auto alloc_type = (i < _intermediates_memory.size() && _intermediates_memory[i] != nullptr)
@@ -3951,6 +3967,14 @@ void primitive_inst::allocate_internal_buffers(bool reset) {
     if (buffer_descs.empty()) {
         return;
     }
+
+    // a full re-allocation supersedes anything parked by realloc_intermediates()
+    for (auto& parked : _parked_intermediates) {
+        if (parked != nullptr && get_node().get_program().get_config().get_enable_memory_pool()) {
+            get_network().get_memory_pool().release_memory(parked.get(), get_node().get_unique_id(), id(), get_network_id());
+        }
+    }
+    _parked_intermediates.clear();
 
     // allocate intermediate memory for the updated layout of buffer (0B slots get a 1B DIRECT placeholder to keep indices aligned)
     std::vector<memory::ptr> intermediates_memory;

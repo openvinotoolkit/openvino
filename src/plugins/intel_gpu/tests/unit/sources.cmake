@@ -100,6 +100,7 @@ set(GPU_UNIT_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/passes/uia_audit_probes_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/uia_review_fixes_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/uia1b_ctor_transient_peak_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/passes/internal_buffer_shrink_policy_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/unified_inplace_uia0a_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/unified_inplace_uia0b_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/unified_inplace_uia2a_test.cpp

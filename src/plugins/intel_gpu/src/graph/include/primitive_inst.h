@@ -585,6 +585,10 @@ protected:
     memory::ptr _remote_permute_output_alias;
 
     std::vector<memory::ptr> _intermediates_memory;
+    // Small internal buffers beyond the current descriptor count: kept held (pool records stay, as before the descriptor-count shrink was
+    // introduced) so alternating shapes (prefill <-> decode) do not free and re-create tiny pool blocks. Not visible to impls
+    // (get_intermediates_memories() returns only the live prefix); indexed by absolute buffer index, nullptr = nothing parked.
+    std::vector<memory::ptr> _parked_intermediates;
 
     mutable LruCache<layout, memory::ptr, layout::Hasher> _reordered_weights_cache;
 
