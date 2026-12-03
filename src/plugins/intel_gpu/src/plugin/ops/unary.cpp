@@ -2,56 +2,59 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include "intel_gpu/plugin/common_utils.hpp"
+#include "intel_gpu/plugin/program_builder.hpp"
+#include "transformations/utils/utils.hpp"
+
 #include <cstdint>
 #include <limits>
 
-#include "intel_gpu/plugin/common_utils.hpp"
-#include "intel_gpu/plugin/program_builder.hpp"
-#include "intel_gpu/primitives/activation.hpp"
-#include "intel_gpu/primitives/reshape.hpp"
-#include "openvino/op/abs.hpp"
-#include "openvino/op/acos.hpp"
-#include "openvino/op/acosh.hpp"
+#include "openvino/op/tanh.hpp"
+#include "openvino/op/elu.hpp"
+#include "openvino/op/sigmoid.hpp"
+#include "openvino/op/relu.hpp"
+#include "openvino/op/prelu.hpp"
+#include "openvino/op/clamp.hpp"
+#include "openvino/op/exp.hpp"
+#include "openvino/op/logical_not.hpp"
 #include "openvino/op/asin.hpp"
 #include "openvino/op/asinh.hpp"
+#include "openvino/op/acos.hpp"
+#include "openvino/op/acosh.hpp"
 #include "openvino/op/atan.hpp"
 #include "openvino/op/atanh.hpp"
+#include "openvino/op/abs.hpp"
+#include "openvino/op/floor.hpp"
 #include "openvino/op/ceiling.hpp"
-#include "openvino/op/clamp.hpp"
-#include "openvino/op/cos.hpp"
-#include "openvino/op/cosh.hpp"
-#include "openvino/op/elu.hpp"
 #include "openvino/op/erf.hpp"
 #include "openvino/op/erfinv.hpp"
-#include "openvino/op/exp.hpp"
-#include "openvino/op/floor.hpp"
-#include "openvino/op/gelu.hpp"
 #include "openvino/op/hard_sigmoid.hpp"
-#include "openvino/op/hsigmoid.hpp"
-#include "openvino/op/hswish.hpp"
 #include "openvino/op/log.hpp"
-#include "openvino/op/logical_not.hpp"
-#include "openvino/op/mish.hpp"
 #include "openvino/op/negative.hpp"
-#include "openvino/op/prelu.hpp"
-#include "openvino/op/relu.hpp"
-#include "openvino/op/round.hpp"
 #include "openvino/op/selu.hpp"
-#include "openvino/op/sigmoid.hpp"
-#include "openvino/op/sign.hpp"
+#include "openvino/op/softplus.hpp"
+#include "openvino/op/tan.hpp"
 #include "openvino/op/sin.hpp"
 #include "openvino/op/sinh.hpp"
-#include "openvino/op/softplus.hpp"
+#include "openvino/op/cos.hpp"
+#include "openvino/op/cosh.hpp"
 #include "openvino/op/softsign.hpp"
-#include "openvino/op/sqrt.hpp"
 #include "openvino/op/swish.hpp"
-#include "openvino/op/tan.hpp"
-#include "openvino/op/tanh.hpp"
-#include "transformations/utils/utils.hpp"
+#include "openvino/op/sqrt.hpp"
+#include "openvino/op/hswish.hpp"
+#include "openvino/op/mish.hpp"
+#include "openvino/op/gelu.hpp"
+#include "openvino/op/sign.hpp"
+#include "openvino/op/hsigmoid.hpp"
+#include "openvino/op/round.hpp"
+
+#include "intel_gpu/primitives/activation.hpp"
+#include "intel_gpu/primitives/reshape.hpp"
 
 namespace ov::intel_gpu {
 
-void CreateUnaryEltwiseOp(ProgramBuilder& p, const std::shared_ptr<ov::Node>& op, cldnn::activation_func func, cldnn::activation_additional_params params) {
+void CreateUnaryEltwiseOp(ProgramBuilder& p, const std::shared_ptr<ov::Node>& op,
+                          cldnn::activation_func func, cldnn::activation_additional_params params) {
     auto inputs = p.GetInputInfo(op);
     std::string layerName = layer_type_name_ID(op);
     auto activationPrimitive = cldnn::activation(layerName, inputs[0], func, params);
@@ -85,15 +88,12 @@ static void CreatePReluOp(ProgramBuilder& p, const std::shared_ptr<ov::op::v0::P
     if (slope_node && ov::shape_size(slope_shape.to_shape()) == 1) {
         float slope;
         OPENVINO_ASSERT(ov::op::util::get_single_value(slope_node, slope),
-                        "[GPU] Unsupported parameter size in ",
-                        op->get_friendly_name(),
-                        " (",
-                        op->get_type_name(),
-                        ")");
+                        "[GPU] Unsupported parameter size in ", op->get_friendly_name(), " (", op->get_type_name(), ")");
         CreateUnaryEltwiseOp(p, op, cldnn::activation_func::relu_negative_slope, {slope});
     } else if (out_shape.size() >= 2) {
         auto inputs = p.GetInputInfo(op);
         std::string layerName = layer_type_name_ID(op);
+        // Align a runtime slope to the output rank as ops/constant.cpp does for constant slopes; a [C] slope stays per channel
         if (!slope_node && slope_shape.is_static() && out_shape.rank().is_static() && slope_shape.size() < out_shape.size()) {
             const auto slope_dims = slope_shape.to_shape();
             ov::Shape aligned_slope_shape(out_shape.size(), 1);
@@ -112,7 +112,10 @@ static void CreatePReluOp(ProgramBuilder& p, const std::shared_ptr<ov::op::v0::P
             p.add_primitive(*op, cldnn::reshape(reshape_name, inputs[1], tensor_from_dims(aligned_slope_shape)));
             inputs[1].pid = reshape_name;
         }
-        auto activationPrimitive = cldnn::activation(layerName, inputs[0], inputs[1].pid, cldnn::activation_func::relu_negative_slope);
+        auto activationPrimitive = cldnn::activation(layerName,
+                                                     inputs[0],
+                                                     inputs[1].pid,
+                                                     cldnn::activation_func::relu_negative_slope);
         p.add_primitive(*op, activationPrimitive);
     }
 }

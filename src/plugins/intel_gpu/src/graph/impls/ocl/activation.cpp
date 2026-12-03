@@ -70,10 +70,12 @@ struct activation_impl : typed_primitive_impl_ocl<activation> {
                     for (size_t i = 0; i < slope_shape.size(); ++i) {
                         const auto& slope_dim = slope_shape[i];
                         const auto& output_dim = output_shape[i + offset];
-                        if (slope_dim == 1)
+                        if (slope_dim == 1) {
                             continue;
-                        if (!slope_dim.is_static() || !output_dim.is_static() || slope_dim.get_length() != output_dim.get_length())
+                        }
+                        if (!slope_dim.is_static() || !output_dim.is_static() || slope_dim.get_length() != output_dim.get_length()) {
                             return false;
+                        }
                     }
                     return true;
                 }();
