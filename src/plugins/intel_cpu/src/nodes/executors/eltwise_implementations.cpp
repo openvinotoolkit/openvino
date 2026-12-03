@@ -23,12 +23,12 @@
 #include "nodes/executors/jit/eltwise.h"
 #include "nodes/executors/memory_arguments.hpp"
 #include "nodes/executors/precision_translation.hpp"
-#include "utils/precision_support.h"
 #include "nodes/executors/type_mask.hpp"
 #include "openvino/core/type/element_type.hpp"
 #include "openvino/runtime/system_conf.hpp"
 #include "utils/arch_macros.h"
 #include "utils/general_utils.h"
+#include "utils/precision_support.h"
 
 #if defined(OV_CPU_WITH_ACL)
 #    include "nodes/executors/acl/acl_eltwise.hpp"
@@ -56,22 +56,21 @@ static bool isBitwiseAlgorithm(const EltwiseConfig& config) {
 
 static bool isI32Comparison(const EltwiseConfig& config) {
     return config.attrs.postOps.empty() && config.descs.size() == 3 &&
-        config.descs.at(ARG_SRC)->getPrecision() == i32 &&
-        config.descs.at(ARG_SRC_1)->getPrecision() == i32 &&
-        any_of(config.attrs.data.algo,
-            Algorithm::EltwiseEqual,
-            Algorithm::EltwiseNotEqual,
-            Algorithm::EltwiseGreater,
-            Algorithm::EltwiseGreaterEqual,
-            Algorithm::EltwiseLess,
-            Algorithm::EltwiseLessEqual);
+           config.descs.at(ARG_SRC)->getPrecision() == i32 && config.descs.at(ARG_SRC_1)->getPrecision() == i32 &&
+           any_of(config.attrs.data.algo,
+                  Algorithm::EltwiseEqual,
+                  Algorithm::EltwiseNotEqual,
+                  Algorithm::EltwiseGreater,
+                  Algorithm::EltwiseGreaterEqual,
+                  Algorithm::EltwiseLess,
+                  Algorithm::EltwiseLessEqual);
 }
 
 static bool isI32Clamp(const EltwiseConfig& config) {
 #if defined(OPENVINO_ARCH_X86_64)
     return !ov::with_cpu_x86_avx2() && config.attrs.postOps.empty() && config.descs.size() == 2 &&
-        config.attrs.data.algo == Algorithm::EltwiseClamp && config.descs.at(ARG_SRC)->getPrecision() == i32 &&
-        config.descs.at(ARG_DST)->getPrecision() == i32;
+           config.attrs.data.algo == Algorithm::EltwiseClamp && config.descs.at(ARG_SRC)->getPrecision() == i32 &&
+           config.descs.at(ARG_DST)->getPrecision() == i32;
 #else
     return false;
 #endif
@@ -82,11 +81,11 @@ static bool isI32Arithmetic(const EltwiseConfig& config) {
     return !hasAvx2Support() && config.attrs.postOps.empty() && config.descs.size() == 3 &&
            config.descs.at(ARG_SRC)->getPrecision() == i32 && config.descs.at(ARG_SRC_1)->getPrecision() == i32 &&
            config.descs.at(ARG_DST)->getPrecision() == i32 &&
-            any_of(config.attrs.data.algo,
-                Algorithm::EltwiseAdd,
-                Algorithm::EltwiseSubtract,
-                Algorithm::EltwiseMultiply,
-                Algorithm::EltwiseSquaredDifference);
+           any_of(config.attrs.data.algo,
+                  Algorithm::EltwiseAdd,
+                  Algorithm::EltwiseSubtract,
+                  Algorithm::EltwiseMultiply,
+                  Algorithm::EltwiseSquaredDifference);
 #else
     return false;
 #endif
@@ -169,16 +168,20 @@ using LayoutConfig = std::vector<LayoutType>;
     // inputs normalized to planar by createOptimalConfigEltwise. Rank-one inputs require
     // a separate blocked broadcast mapping and are intentionally not enabled here.
     if (ov::with_cpu_x86_avx2() || config.descs.size() != 3 ||
-        !any_of(config.attrs.data.algo, Algorithm::EltwiseAdd, Algorithm::EltwiseSubtract,
-                Algorithm::EltwiseMultiply, Algorithm::EltwiseDivide, Algorithm::EltwiseFloorMod,
-                Algorithm::EltwiseMod, Algorithm::EltwiseSquaredDifference)) {
+        !any_of(config.attrs.data.algo,
+                Algorithm::EltwiseAdd,
+                Algorithm::EltwiseSubtract,
+                Algorithm::EltwiseMultiply,
+                Algorithm::EltwiseDivide,
+                Algorithm::EltwiseFloorMod,
+                Algorithm::EltwiseMod,
+                Algorithm::EltwiseSquaredDifference)) {
         return false;
     }
     const auto rank = dstRank(config);
-    return isBlockedApplicable(config) &&
-        std::all_of(config.descs.begin(), config.descs.end(), [&](const auto& entry) {
-            return entry.second->getPrecision() == f32 && entry.second->getShape().getRank() == rank;
-        });
+    return isBlockedApplicable(config) && std::all_of(config.descs.begin(), config.descs.end(), [&](const auto& entry) {
+               return entry.second->getPrecision() == f32 && entry.second->getShape().getRank() == rank;
+           });
 }
 
 using namespace TypeMaskAlias;

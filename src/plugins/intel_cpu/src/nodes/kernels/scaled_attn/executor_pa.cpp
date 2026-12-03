@@ -508,15 +508,15 @@ struct MHAHelper {
 
     // The f32 cache reorder already produces planar B, suitable for SGEMM below the BRGEMM ISA floor.
     static void exec_sgemm(const DATA_TYPE* a,
-                          const DATA_TYPE* b,
-                          float* c,
-                          size_t m,
-                          size_t n,
-                          size_t k,
-                          size_t lda,
-                          size_t ldb,
-                          size_t ldc,
-                          bool accumulate = false) {
+                           const DATA_TYPE* b,
+                           float* c,
+                           size_t m,
+                           size_t n,
+                           size_t k,
+                           size_t lda,
+                           size_t ldb,
+                           size_t ldc,
+                           bool accumulate = false) {
         OPENVINO_ASSERT(precision_of<DATA_TYPE>::value == ov::element::f32);
         const auto status = dnnl::sgemm('N',
                                         'N',
