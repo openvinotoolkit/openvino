@@ -567,13 +567,12 @@ OutputVector TranslateSession::convert_node(const NodeContext& context) {
             } else {
                 const auto tuple_size = context.get_decoder()->output_list_size();
                 if (tuple_size > 0) {
-                    FRONT_END_OP_CONVERSION_CHECK(
-                        context.get_output_size() == 1 && outputs.size() == tuple_size,
-                        "ModuleExtension tuple result expects ",
-                        tuple_size,
-                        " tensor outputs, but converter returned ",
-                        outputs.size(),
-                        ".");
+                    FRONT_END_OP_CONVERSION_CHECK(context.get_output_size() == 1 && outputs.size() == tuple_size,
+                                                  "ModuleExtension tuple result expects ",
+                                                  tuple_size,
+                                                  " tensor outputs, but converter returned ",
+                                                  outputs.size(),
+                                                  ".");
                     return {context.mark_node(make_list_construct(outputs))};
                 }
             }
