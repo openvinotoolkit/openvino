@@ -157,10 +157,6 @@ void GraphOptimizer::ApplyCommonGraphOptimizations(Graph& graph) {
                        "FuseConvolutionAndZeroPoints");
     FuseConvolutionAndZeroPoints(graph);
     graph.RemoveDroppedNodes();
-#if defined(OPENVINO_ARCH_ARM64)
-    FuseUnsignedOc1ConvolutionZeroPoint(graph);
-    graph.RemoveDroppedNodes();
-#endif
 
 // The order of applying scales and shifts is different for ARM to get specific postops order:
 // postops order on ARM: bias, scale, fq
@@ -1012,6 +1008,10 @@ void GraphOptimizer::FuseFCAndTransposeOnWeights(Graph& graph) {
 void GraphOptimizer::FuseConvolutionAndZeroPoints(Graph& graph) {
 #if defined(OPENVINO_ARCH_ARM) || defined(OPENVINO_ARCH_ARM64)
     FuseConvolutionAndZeroPointsARM(graph);
+#    if defined(OPENVINO_ARCH_ARM64)
+    graph.RemoveDroppedNodes();
+    FuseUnsignedOc1ConvolutionZeroPoint(graph);
+#    endif
 #elif defined(OPENVINO_ARCH_X86) || defined(OPENVINO_ARCH_X86_64)
     FuseConvolutionAndZeroPointsX64(graph);
 #endif
