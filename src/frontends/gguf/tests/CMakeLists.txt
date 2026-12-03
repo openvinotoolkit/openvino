@@ -36,7 +36,6 @@ set(FRONTEND_SRCS
     "${FE_SRC_DIR}/pass/materialize_weights.cpp"
     "${FE_SRC_DIR}/tokenizer_metadata.cpp"
     "${FE_SRC_DIR}/quant/gguf.cpp"
-    "${FE_SRC_DIR}/quant/gguf_quants.cpp"
     "${FE_SRC_DIR}/quant/weights.cpp"
     "${FE_SRC_DIR}/builder/gguf_builder.cpp"
     "${FE_SRC_DIR}/builder/gguf_builder_decoder.cpp"

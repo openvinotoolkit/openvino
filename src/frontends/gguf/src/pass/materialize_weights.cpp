@@ -5,8 +5,6 @@
 #include "materialize_weights.hpp"
 
 #include <algorithm>
-#include <array>
-#include <cstring>
 #include <map>
 #include <numeric>
 #include <optional>
@@ -188,10 +186,6 @@ const std::optional<WeightPlan>& plan_weight(const std::shared_ptr<ov::Node>& no
     return plans.emplace(node.get(), std::move(result)).first->second;
 }
 
-std::array<ov::Tensor*, 3> components(WeightTensors& tensors) {
-    return {&tensors.weight, &tensors.scales, &tensors.zero_point};
-}
-
 GgufWeight source_rows(const GgufWeight& source, size_t first, size_t count) {
     auto result = source;
     const size_t row_bytes = source.data.get_byte_size() / source.shape[0];
@@ -210,46 +204,18 @@ std::shared_ptr<ov::Node> materialize_plan(const WeightPlan& plan) {
         plan.runs.front().count == first_source.shape[0] && plan.columns.empty() && plan.shape == first_source.shape)
         return make_weight_node(first_source);
     auto output = allocate_gguf_weight(first_source, plan.shape);
-    const auto outputs = components(output);
     size_t begin = 0;
     for (const auto& run : plan.runs) {
-        const size_t end = begin + run.count;
         auto source = source_rows(run.source(), run.first, run.count);
-        WeightTensors views;
-        const auto destinations = components(views);
-        for (size_t i = 0; i < outputs.size(); ++i) {
-            if (!*outputs[i])
-                continue;
-            auto shape = outputs[i]->get_shape();
-            const auto row_bytes = outputs[i]->get_byte_size() / shape[0];
-            shape[0] = end - begin;
-            *destinations[i] = ov::Tensor(outputs[i]->get_element_type(),
-                                          shape,
-                                          static_cast<uint8_t*>(outputs[i]->data()) + begin * row_bytes);
-        }
+        auto views = gguf_weight_row_view(output, begin, run.count);
         if (plan.columns.empty()) {
             unpack_gguf_weight_into(source, views);
             evict_gguf_weight(source);
         } else {
             auto unpacked = unpack_gguf_weight(source);
-            const auto inputs = components(unpacked);
-            const auto group = gguf_weight_group_size(source);
-            for (size_t i = 0; i < inputs.size(); ++i) {
-                if (!*inputs[i])
-                    continue;
-                const auto input_row_bytes = inputs[i]->get_byte_size() / (end - begin);
-                const auto output_row_bytes = destinations[i]->get_byte_size() / (end - begin);
-                const auto block_bytes = input_row_bytes / (source.shape.back() / group);
-                const auto* in = static_cast<const uint8_t*>(inputs[i]->data());
-                auto* out = static_cast<uint8_t*>(destinations[i]->data());
-                for (size_t r = 0; r < end - begin; ++r)
-                    for (size_t col = 0; col < plan.columns.size(); col += group)
-                        std::memcpy(out + r * output_row_bytes + col / group * block_bytes,
-                                    in + r * input_row_bytes + plan.columns[col] / group * block_bytes,
-                                    block_bytes);
-            }
+            gguf_copy_column_groups(unpacked, views, source.shape.back(), gguf_weight_group_size(source), plan.columns);
         }
-        begin = end;
+        begin += run.count;
     }
     if (first_source.preserve_raw)
         return std::make_shared<ov::op::v0::Constant>(output.weight);
