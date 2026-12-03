@@ -1,0 +1,49 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-03-14-19-22-176-47106150327",
+  "timestamp": "2026-12-03T14:19:22Z",
+  "run_id": "47106150327",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/47106150327",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "commit_sha": "67dc1b361b0e9c905b2a5bb425ccc9ac18b67c1e",
+  "pr_number": null,
+  "pr_url": null,
+  "author": null,
+  "category": "Code Issue",
+  "title": "smoke_SparsePA_CPU_InvalidInputs tests fail: invalid paged-attention input accepted instead of rejected",
+  "signature": "SparsePA CPU invalid-input test: infer() accepted invalid paged input, expected exception not raised (invalid input was accepted)|Code Issue",
+  "signature_hash": "649975162c29f361",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "CPU functional tests / CPU functional tests",
+      "conclusion": "failure",
+      "symptom": "3 smoke_SparsePA_CPU_InvalidInputs cases (BlockIdOutOfRange, NegativeBlockId, SubsequenceBeginsShort) do not throw; sparse_pa.cpp:785 reports 'the invalid input was accepted'"
+    },
+    {
+      "name": "ONNX Models Tests / ONNX Models tests",
+      "conclusion": "failure",
+      "symptom": "507 ONNX model zoo tests fail with 'running the test EXITED with status 3' under pytest-forked on pytest 9.2.0 (known pattern 86746a31132f09d8)"
+    },
+    {
+      "name": "ci/gha_overall_status",
+      "conclusion": "failure",
+      "symptom": "Aggregate gate job; fails because the two jobs above failed"
+    }
+  ],
+  "key_errors": [
+    "src/plugins/intel_cpu/tests/functional/custom/single_layer_tests/classes/sparse_pa.cpp:785: Failure\nFailed\nthe invalid input was accepted\n[  FAILED  ] smoke_SparsePA_CPU_InvalidInputs/SparsePALayerCPUTest.CompareWithRefs/...Invalid=BlockIdOutOfRange (also Invalid=NegativeBlockId, Invalid=SubsequenceBeginsShort)",
+    "ERROR:test_parallel_runner:Run is not successful\n##[error]Process completed with exit code 255.",
+    "install/tests/onnx/tests/tests_python/test_zoo_models.py:144: running the test EXITED with status 3\n=========== 507 failed, 21 xfailed, 21 warnings in 450.55s (0:07:30) ===========",
+    "Successfully installed ... pytest-9.2.0 pytest-forked-1.7.5 pytest-xdist-3.8.0\nplugins: forked-1.7.5, xdist-3.8.0"
+  ],
+  "root_cause": "Two independent failures in one run. (1) CPU: three smoke_SparsePA_CPU_InvalidInputs cases (BlockIdOutOfRange, NegativeBlockId, SubsequenceBeginsShort) call infer() and expect an exception, but infer() returns normally. The validator on the SparsePA path (check_paged_page_table, called from src/plugins/intel_cpu/src/nodes/sparse_pa.cpp:345) therefore does not reject these inputs in the Hint=dynamic configuration. The same three cases failed on the earlier master run 47053455463 (commit 8337366). The failure snapshot lists 29 changed files, all under src/plugins/intel_gpu, so the regression most likely predates this commit. Not reproduced locally. (2) ONNX: 507 model-zoo cases report 'EXITED with status 3' under pytest-forked. The job installed pytest-9.2.0 next to pytest-forked-1.7.5, which src/bindings/python/constraints.txt allows (pytest>=5.0,<9.3). This matches known pattern 86746a31132f09d8, so it is a test-tooling dependency problem rather than a model regression.",
+  "reproduction_steps": "CPU: build ov_cpu_func_tests and run install/tests/ov_cpu_func_tests --gtest_filter='smoke_SparsePA_CPU_InvalidInputs*'. ONNX: in a venv with the OpenVINO Python wheels, pip install pytest==9.2.0 pytest-forked==1.7.5 pytest-xdist, then run pytest --backend=CPU --model_zoo_dir=<models> src/frontends/onnx/tests/tests_python/test_zoo_models.py -n auto --forked -k 'not _cuda'.",
+  "recommended_actions": [
+    "Reproduce the three SparsePA invalid-input cases with the gtest filter above and find why check_paged_page_table (src/plugins/intel_cpu/src/nodes/kernels/sparse_attn/paged_page_table_check.hpp, called at sparse_pa.cpp:345) accepts them on the dynamic-hint path. Restore the rejection or correct the test inputs.",
+    "Bisect intel_cpu SparsePA/SparseAttention changes on master since 2026-11-12 to find where the validator stopped firing, and route to the intel_cpu SparsePA owners.",
+    "ONNX: pin pytest below 9.2 in src/bindings/python/constraints.txt, or pin a pytest-forked release verified with pytest 9.2. The current constraint pytest>=5.0,<9.3 allows the failing combination."
+  ],
+  "prevention_strategies": "Add a unit test that calls check_paged_page_table directly for each invalid case so validator regressions surface without the full model path. Keep test-tool pins (pytest, pytest-forked) in constraints.txt aligned with CI-verified versions.",
+  "historical_context": "SparsePA signature 649975162c29f361: first seen 2026-12-03T08:29:28Z (run 47053455463, commit 8337366); this is its 2nd occurrence. ONNX signature 86746a31132f09d8: 13th occurrence since 2026-12-01. The triggering commit 67dc1b36 could not be read through the GitHub integration (integrity filter). A PR search for the SHA returned #39666, but its commit list was also filtered, so no PR is attributed."
+}
