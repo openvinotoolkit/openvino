@@ -49,7 +49,8 @@ public:
                 // std::dynamic_extent is the rest of this buffer, not of the shared object
                 const auto region_size =
                     size == std::dynamic_extent ? m_byte_size - std::min(offset, m_byte_size) : size;
-                m_shared_object->hint_evict(m_properties.offset + offset, region_size);
+                const auto region_offset = source_offset(m_shared_object, m_aligned_buffer) + offset;
+                m_shared_object->hint_evict(region_offset, region_size);
             }
         }
     }
@@ -59,7 +60,8 @@ public:
             if (m_shared_object) {
                 const auto region_size =
                     size == std::dynamic_extent ? m_byte_size - std::min(offset, m_byte_size) : size;
-                return m_shared_object->hint_prefetch(m_properties.offset + offset, region_size);
+                const auto region_offset = source_offset(m_shared_object, m_aligned_buffer) + offset;
+                return m_shared_object->hint_prefetch(region_offset, region_size);
             }
         }
         return {};
@@ -94,6 +96,16 @@ protected:
         return 0;
     }
 
+    // Offset of data in the allocation identified by the ID of the shared object.
+    static size_t allocation_offset(const T& object, const std::byte* data) noexcept {
+        if constexpr (is_buffer_ptr_v<T>) {
+            if (object && data >= object->data() && data <= object->data() + object->size()) {
+                return object->get_properties().offset + static_cast<size_t>(data - object->data());
+            }
+        }
+        return 0;
+    }
+
     // protected to not create SharedBufferBase directly
     SharedBufferBase(std::byte* data,
                      size_t size,
@@ -119,7 +131,7 @@ protected:
                   return std::shared_ptr<IBufferDescriptor>{};
               }
           }()},
-          m_properties{source_offset(shared_object, data)},
+          m_properties{m_descriptor ? m_descriptor->get_offset() : allocation_offset(shared_object, data)},
           m_id{descriptor ? std::optional<uint64_t>{descriptor->get_id()} : std::nullopt} {
         m_aligned_buffer = data;
         m_byte_size = size;
@@ -129,7 +141,7 @@ protected:
         : m_shared_object{shared_object},
           m_source_buffer{},
           m_descriptor{},
-          m_properties{source_offset(shared_object, data)},
+          m_properties{allocation_offset(shared_object, data)},
           m_id{source_id(shared_object)} {
         m_aligned_buffer = data;
         m_byte_size = size;

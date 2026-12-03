@@ -770,7 +770,7 @@ TEST_F(SharedBufferTest, common_buffer_nested_shared_buffer_propagates_to_mmap) 
                                                                                         parent);
 
     EXPECT_EQ(parent->get_properties().offset, parent_offset);
-    EXPECT_EQ(child->get_properties().offset, child_offset);
+    EXPECT_EQ(child->get_properties().offset, parent_offset + child_offset);
     EXPECT_CALL(*mock, hint_evict_mock(parent_offset + child_offset, child_size)).Times(1);
     EXPECT_CALL(*mock, hint_prefetch(parent_offset + child_offset, child_size)).Times(1);
     child->hint_evict();
@@ -844,8 +844,8 @@ TEST_F(SharedBufferTest, common_buffer_keeps_source_id_and_offset) {
                                                                                          source);
 
     EXPECT_EQ(buffer->get_id(), 7u);
-    // the offset is in the source buffer, its own offset is not added
-    EXPECT_EQ(buffer->get_properties().offset, region_offset);
+    // the offset is within the allocation, so the offset of the source buffer is added
+    EXPECT_EQ(buffer->get_properties().offset, source_offset + region_offset);
 }
 
 TEST_F(SharedBufferTest, writable_mmap_shared_buffer_has_no_id) {
