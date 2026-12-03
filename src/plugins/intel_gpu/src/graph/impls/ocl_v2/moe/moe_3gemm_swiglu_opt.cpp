@@ -1234,10 +1234,13 @@ public:
         if (info.arch < gpu_arch::xe2 || !info.supports_immad || !MoE3GemmDynQuan::is_supported(params)) {
             return false;
         }
-        for (auto weight : {MOE3GemmInputIndex::WEIGHT_0, MOE3GemmInputIndex::WEIGHT_1, MOE3GemmInputIndex::WEIGHT_2}) {
-            const auto weight_dt = params.get_input_layout(static_cast<size_t>(weight)).data_type;
-            const auto supported = config.has_zp ? std::vector<data_types>{data_types::u4, data_types::i4}
-                                                 : std::vector<data_types>{data_types::u4, data_types::i4, data_types::u8, data_types::i8};
+        static constexpr std::array weights = {MOE3GemmInputIndex::WEIGHT_0, MOE3GemmInputIndex::WEIGHT_1, MOE3GemmInputIndex::WEIGHT_2};
+        static constexpr std::array zps = {MOE3GemmInputIndex::ZP_0, MOE3GemmInputIndex::ZP_1, MOE3GemmInputIndex::ZP_2};
+        for (size_t i = 0; i < weights.size(); ++i) {
+            const auto weight_dt = params.get_input_layout(static_cast<size_t>(weights[i])).data_type;
+            const auto supported = gemm_has_zp(config.has_zp, params.get_input_layout(static_cast<size_t>(zps[i])))
+                                       ? std::vector<data_types>{data_types::u4, data_types::i4}
+                                       : std::vector<data_types>{data_types::u4, data_types::i4, data_types::u8, data_types::i8};
             if (!one_of(weight_dt, supported)) {
                 return false;
             }
@@ -2230,11 +2233,11 @@ public:
         dnnl::memory::desc gate_zp_md;
         dnnl::memory::desc up_zp_md;
         dnnl::memory::desc down_zp_md;
+        std::array<bool, 3> has_zp{};
         // With dynamic quantization: the s8 activations come with per-group scales, [rows, groups] of the projection input
         dnnl::memory::desc gate_up_src_scale_md;
         dnnl::memory::desc down_src_scale_md;
         bool dyn_quan = false;
-        std::array<bool, 3> has_zp{};
         // Post-ops fused into gate GEMM: eltwise(swish) + binary_mul(up_output)
         bool gate_has_post_ops = false;
         int gate_bin_po_idx = -1;  // index of binary post-op in gate's post_ops chain
