@@ -106,7 +106,7 @@ protected:
             weightsShape = ov::Shape{4, 3, 2, 2, 2};
             break;
         }
-        const auto weights = utils::make_constant(element::i8, weightsShape);
+        const auto weights = utils::make_constant(weightsPrecision(), weightsShape);
         ov::Shape scaleShape(weightsShape.size(), 1);
         std::vector<float> scaleValues{0.625F};
         if (quantizationParams.perChannelWeightsScale) {
@@ -122,7 +122,19 @@ protected:
             biasShape[1] = numOutChannels;
             bias = std::make_shared<op::v0::Convert>(utils::make_constant(element::f16, biasShape), element::f32);
         }
-        buildModel(weights, scales, bias, true);
+        buildModel(weights, scales, bias, withMatMul());
+    }
+
+    virtual Strides convolutionStrides(size_t spatialRank) const {
+        return Strides(spatialRank, 1);
+    }
+
+    virtual bool withMatMul() const {
+        return true;
+    }
+
+    virtual element::Type weightsPrecision() const {
+        return element::i8;
     }
 
     void buildModel(const std::shared_ptr<Node>& weights,
@@ -151,7 +163,7 @@ protected:
         const auto convert = std::make_shared<op::v0::Convert>(weights, element::f32);
         const auto multiply = std::make_shared<op::v1::Multiply>(convert, scales);
         const size_t spatialRank = static_cast<size_t>(inputDynamicShapes[0].rank().get_length()) - 2;
-        const Strides strides(spatialRank, 1);
+        const Strides strides = convolutionStrides(spatialRank);
         const CoordinateDiff pads(spatialRank, 0);
         const Strides dilations(spatialRank, 1);
         const auto padding = op::PadType::EXPLICIT;
@@ -606,6 +618,72 @@ INSTANTIATE_TEST_SUITE_P(smoke_ConvAndFQ_asymmetricZeroPointWithSwish_CPU,
                                             ::testing::Values(ConvType::Regular),
                                             ::testing::Values(ov::test::utils::DEVICE_CPU)),
                          ConvAndFQInt8Executor::getTestCaseName);
+
+// OpenVINO keeps the strides in H, W order and ACL takes the width stride first,
+// so unequal strides check that the int8 ACL convolution gets them in the right order
+class ConvAndFQUnequalStrides : public ConvAndFQInt8Executor {
+protected:
+    Strides convolutionStrides(size_t /*spatialRank*/) const override {
+        return Strides{1, 2};
+    }
+    bool withMatMul() const override {
+        return false;
+    }
+};
+
+TEST_P(ConvAndFQUnequalStrides, CompareWithRefs) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED();
+    runAndCheckConvolution();
+    checkInt8Executor();
+}
+
+// a wide output range keeps the outputs from saturating, so a wrong stride changes them
+const std::vector<std::vector<float>> wideSignedIntervals{{-12.8f}, {12.7f}, {-12.8f}, {12.7f}};
+std::vector<QuantizationParams> unequalStridesParams{
+    {signedIntervals, wideSignedIntervals, {}, expectedConvPrecBySignedFQRange, false, 0.1},         // i8 -> i8
+    {asymmetricIntervals, wideSignedIntervals, {}, expectedConvPrecZeroPointWithSwish, false, 0.1},  // zp, i8 -> f32
+};
+
+INSTANTIATE_TEST_SUITE_P(smoke_ConvAndFQ_unequalStrides_CPU,
+                         ConvAndFQUnequalStrides,
+                         ::testing::Combine(::testing::Values(InputShape{{}, {{1, 3, 7, 7}}}),
+                                            ::testing::Values(element::f32),
+                                            ::testing::ValuesIn(unequalStridesParams),
+                                            ::testing::Values(true),  // withBias
+                                            ::testing::Values(true),  // withSwish
+                                            ::testing::Values(ConvType::Regular),
+                                            ::testing::Values(ov::test::utils::DEVICE_CPU)),
+                         ConvAndFQUnequalStrides::getTestCaseName);
+
+// The int8 ACL convolution takes only i8 weights with i8 activations, and the other convolution executors do not
+// apply an activation zero point, so with u8 weights the zero point of i8 activations must stay a separate Subtract
+class ConvAndFQU8Weights : public ConvAndFQ {
+protected:
+    element::Type weightsPrecision() const override {
+        return element::u8;
+    }
+};
+
+TEST_P(ConvAndFQU8Weights, CompareWithRefs) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED();
+    runAndCheckConvolution();
+}
+
+std::vector<QuantizationParams> u8WeightsZeroPointParams{
+    {asymmetricIntervals, signedIntervals, {}, element::f32, false},  // per-tensor scale
+    {asymmetricIntervals, signedIntervals, {}, element::f32, true},   // per-channel scale
+};
+
+INSTANTIATE_TEST_SUITE_P(smoke_ConvAndFQ_u8WeightsZeroPoint_CPU,
+                         ConvAndFQU8Weights,
+                         ::testing::Combine(::testing::ValuesIn(inputShapes),
+                                            ::testing::Values(element::f32),
+                                            ::testing::ValuesIn(u8WeightsZeroPointParams),
+                                            ::testing::Values(true),         // withBias
+                                            ::testing::Values(false, true),  // withSwish
+                                            ::testing::Values(ConvType::Regular),
+                                            ::testing::Values(ov::test::utils::DEVICE_CPU)),
+                         ConvAndFQU8Weights::getTestCaseName);
 
 // Without Snippets the dequantization scales are fused into the Convolution. With per-channel scales the int8 ACL
 // convolution with float output applies the scales, the bias and the Swish after ACL.
