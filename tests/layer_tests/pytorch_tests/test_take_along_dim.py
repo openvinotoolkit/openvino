@@ -55,6 +55,7 @@ class TestTakeAlongDim(PytorchLayerTest):
             "m": m, "n": n, "max_val": m if axis == 0 else n, "out": out, "flattenize": axis is None
         })
 
+    @pytest.mark.nightly
     @pytest.mark.precommit
     @pytest.mark.precommit_torch_export
     @pytest.mark.parametrize(("axis", "index_shape", "output_shape"), [
