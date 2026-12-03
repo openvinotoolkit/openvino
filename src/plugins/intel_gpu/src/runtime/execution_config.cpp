@@ -469,7 +469,15 @@ void ExecutionConfig::finalize_impl(const IRemoteContext* context) {
     // Without this, OCL/ZE streams are created without CL_QUEUE_PROFILING_ENABLE and
     // event::get_profiling_info() yields no data, leaving average_counters with zero times.
     // Mirrors CPU plugin's Config::applyDebugCapsProperties().
-    if (!get_dump_profiling_data_path().empty() || !get_average_counters().empty()) {
+    // PluginConfig::finalize() applies environment variables only after finalize_impl(), so check them as well.
+    // Otherwise OV_GPU_DUMP_PROFILING_DATA_PATH / OV_GPU_AVERAGE_COUNTERS leave the queue without profiling,
+    // and oneDNN primitives fail with "could not reset profiling".
+    const auto env_options = read_env();
+    const auto is_requested = [&env_options](const std::string& value, const std::string& name) {
+        return !value.empty() || env_options.count(name) != 0;
+    };
+    if (is_requested(get_dump_profiling_data_path(), ov::intel_gpu::dump_profiling_data_path.name()) ||
+        is_requested(get_average_counters(), ov::intel_gpu::average_counters.name())) {
         m_enable_profiling = true;
     }
 #endif // ENABLE_DEBUG_CAPS
