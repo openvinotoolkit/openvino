@@ -11,6 +11,8 @@
 #include <intel_gpu/primitives/data.hpp>
 #include <intel_gpu/primitives/eltwise.hpp>
 
+#include "openvino/reference/interpolate_pil.hpp"
+
 using namespace cldnn;
 using namespace ::tests;
 
@@ -3113,6 +3115,98 @@ TEST(resample_gpu, pillow_f16) {
 
 TEST(resample_gpu, pillow_bf16) {
     test_pillow_half_precision<ov::bfloat16>(data_types::bf16);
+}
+
+// Resamples a planar f32 1x1xin_yxin_x saw-tooth image with BILINEAR_PILLOW / BICUBIC_PILLOW on the GPU and returns the
+// largest absolute difference to the reference implementation (Pillow's algorithm in f64).
+static float pillow_resample_max_error(cldnn::engine& engine,
+                                       resample::InterpolateOp::InterpolateMode mode,
+                                       int32_t in_y,
+                                       int32_t in_x,
+                                       int32_t out_y,
+                                       int32_t out_x) {
+    namespace pil = ov::reference::interpolate_pil;
+    std::vector<float> input_data(static_cast<size_t>(in_y) * in_x);
+    for (size_t i = 0; i < input_data.size(); ++i) {
+        input_data[i] = static_cast<float>((i * 37) % 256);
+    }
+    auto input_mem = engine.allocate_memory({ data_types::f32, format::bfyx, { 1, 1, in_x, in_y } });
+    set_values(input_mem, input_data);
+
+    topology topology;
+    topology.add(input_layout("input", input_mem->get_layout()));
+    topology.add(resample("resample", input_info("input"),
+                          std::vector<int64_t>{out_y, out_x},  // sizes
+                          std::vector<float>{},                 // scales: unused
+                          std::vector<int64_t>{2, 3},           // axes: Y, X
+                          {},                                   // pads_begin
+                          {},                                   // pads_end
+                          0,                                    // antialias
+                          -0.5f,                                // cube_coeff
+                          mode,
+                          resample::InterpolateOp::ShapeCalcMode::SIZES));
+
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+
+    cldnn::network net(engine, topology, config);
+    net.set_input_data("input", input_mem);
+    auto output_mem = net.execute().at("resample").get_memory();
+    cldnn::mem_lock<float, mem_lock_type::read> output_ptr(output_mem, get_test_stream());
+
+    const auto ref_filter = mode == resample::InterpolateOp::InterpolateMode::BILINEAR_PILLOW
+                                ? pil::filter{pil::bilinear_filter, 1.0, -0.5}
+                                : pil::filter{pil::bicubic_filter, 2.0, -0.5};
+    std::vector<float> ref(static_cast<size_t>(out_y) * out_x);
+    std::vector<float> box = {0.f, 0.f, static_cast<float>(in_x), static_cast<float>(in_y)};
+    pil::imaging_resample_inner(input_data.data(), in_x, in_y, out_x, out_y, ref_filter, box.data(), ref.data());
+
+    EXPECT_EQ(output_ptr.size(), ref.size());
+    if (output_ptr.size() != ref.size()) {
+        return std::numeric_limits<float>::infinity();
+    }
+    float max_err = 0.f;
+    for (size_t i = 0; i < ref.size(); ++i) {
+        max_err = std::max(max_err, std::fabs(output_ptr[i] - ref[i]));
+    }
+    return max_err;
+}
+
+// The pil_ref coefficient stages run one work-item per output column (row) with LWS = min(size, max work-group size).
+// With GWS equal to the output size, an output size above the max work-group size that is not a multiple of it was
+// rejected by the dispatch check, leaving the node without a kernel ("Could not find a suitable kernel"), e.g. the
+// 1x3x1830x3394 -> 1x3x1824x3392 BICUBIC_PILLOW resize of the Qwen3-Omni image preprocessing.
+TEST(resample_gpu, pillow_output_size_not_multiple_of_max_work_group_size) {
+    using mode = resample::InterpolateOp::InterpolateMode;
+    auto& engine = get_test_engine();
+    const auto wgs = static_cast<int32_t>(engine.get_device_info().max_work_group_size);
+    const int32_t big = 2 * wgs + 64;  // above the max work-group size and not a multiple of it
+
+    struct test_case {
+        mode resample_mode;
+        int32_t in_y, in_x, out_y, out_x;
+    };
+    const std::vector<test_case> cases = {
+        // slight downscale like the Qwen3-Omni preprocessing: horizontal pass only, vertical pass only, both passes
+        {mode::BICUBIC_PILLOW, 4, big + 2, 4, big},
+        {mode::BICUBIC_PILLOW, big + 2, 4, big, 4},
+        {mode::BICUBIC_PILLOW, wgs + 6, wgs + 3, wgs + 1, wgs + 1},
+        // upscale
+        {mode::BICUBIC_PILLOW, wgs / 2 + 1, wgs / 2 + 2, wgs + 1, wgs + 1},
+        {mode::BILINEAR_PILLOW, 4, big / 2, 4, big},
+        {mode::BILINEAR_PILLOW, big / 2, 4, big, 4},
+        {mode::BILINEAR_PILLOW, wgs / 2 + 1, wgs / 2 + 2, wgs + 1, wgs + 1},
+    };
+    // The kernel computes source coordinates and filter weights in f32, the reference in f64; for this saw-tooth input
+    // (steps of up to 255) that moves outputs by up to ~0.03 at coordinates around 2000. Missing or misplaced
+    // coefficients change outputs by whole pixel steps.
+    const float tolerance = 0.1f;
+
+    for (const auto& c : cases) {
+        EXPECT_LE(pillow_resample_max_error(engine, c.resample_mode, c.in_y, c.in_x, c.out_y, c.out_x), tolerance)
+            << "mode " << static_cast<int>(c.resample_mode) << ", " << c.in_y << "x" << c.in_x << " -> " << c.out_y
+            << "x" << c.out_x;
+    }
 }
 
 TEST(resample_gpu, basic_in2x3x2x2_nearest_cached) {
