@@ -341,11 +341,16 @@ void EltwiseRefExecutor<T, Enable>::exec(const jit_eltwise_call_args_ptrs& args_
                     const auto left = static_cast<Unsigned>(src_f[0]);
                     const auto right = static_cast<Unsigned>(src_f[1]);
                     const auto difference = static_cast<Unsigned>(left - right);
-                    const Unsigned value = this->m_opData.algo == Algorithm::EltwiseAdd        ? left + right
-                                           : this->m_opData.algo == Algorithm::EltwiseSubtract ? difference
-                                           : this->m_opData.algo == Algorithm::EltwiseMultiply
-                                               ? left * right
-                                               : difference * difference;
+                    Unsigned value = 0;
+                    if (this->m_opData.algo == Algorithm::EltwiseAdd) {
+                        value = left + right;
+                    } else if (this->m_opData.algo == Algorithm::EltwiseSubtract) {
+                        value = difference;
+                    } else if (this->m_opData.algo == Algorithm::EltwiseMultiply) {
+                        value = left * right;
+                    } else {
+                        value = difference * difference;
+                    }
                     std::memcpy(dst_ptr_f, &value, sizeof(value));
                     break;
                 }
@@ -395,7 +400,13 @@ void EltwiseRefExecutor<T, Enable>::execFloatingPoint(const jit_eltwise_call_arg
         const auto lowerBound = static_cast<T>(this->m_opData.alpha);
         const auto upperBound = static_cast<T>(this->m_opData.beta);
         cpu_parallel->parallel_for(this->m_fullWorkAmount, [&](size_t index) {
-            dst[index] = src[index] < lowerBound ? lowerBound : (src[index] > upperBound ? upperBound : src[index]);
+            if (src[index] < lowerBound) {
+                dst[index] = lowerBound;
+            } else if (src[index] > upperBound) {
+                dst[index] = upperBound;
+            } else {
+                dst[index] = src[index];
+            }
         });
         return;
     }

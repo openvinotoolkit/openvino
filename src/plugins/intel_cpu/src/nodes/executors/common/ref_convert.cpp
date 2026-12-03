@@ -5,14 +5,17 @@
 #include "ref_convert.hpp"
 
 #include <cassert>
+#include <cstddef>
 #include <oneapi/dnnl/dnnl.hpp>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 #include "cpu_memory.h"
 #include "memory_desc/cpu_memory_desc.h"
 #include "nodes/common/cpu_convert.h"
 #include "nodes/executors/convert.hpp"
+#include "openvino/core/except.hpp"
 #include "openvino/core/type/element_type.hpp"
 #include "openvino/core/type/element_type_traits.hpp"
 #include "openvino/reference/convert.hpp"
@@ -27,9 +30,9 @@ template <typename Fn>
 void dispatchElementType(ov::element::Type type, Fn&& fn) {
     using namespace ov::element;
     switch (type) {
-#    define CASE(ET)                              \
-    case ET:                                      \
-        fn(std::integral_constant<Type_t, ET>{}); \
+#    define CASE(ET)                                                \
+    case ET:                                                        \
+        std::forward<Fn>(fn)(std::integral_constant<Type_t, ET>{}); \
         return;
         CASE(boolean)
         CASE(bf16)

@@ -31,7 +31,6 @@
 #include "eltwise.h"
 #include "fake_quantize.h"
 #include "graph_context.h"
-#include "memory_desc/blocked_memory_desc.h"
 #include "memory_desc/cpu_memory_desc.h"
 #include "memory_desc/cpu_memory_desc_utils.h"
 #include "node.h"
