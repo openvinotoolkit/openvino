@@ -17,7 +17,7 @@ std::vector<uint64_t> IGraph::export_init_blobs(const ov::runtime::hsm::SectionS
 }
 
 size_t IGraph::get_number_of_inits() const {
-    OPENVINO_NOT_IMPLEMENTED;
+    return 0;
 }
 
 std::vector<ov::ProfilingInfo> IGraph::process_profiling_output(const std::vector<uint8_t>&) const {
