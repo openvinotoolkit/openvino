@@ -9,6 +9,7 @@
 #include <atomic>
 #include <mutex>
 
+#include "intel_npu/common/command_queue_params.hpp"
 #include "intel_npu/common/igraph.hpp"
 #include "intel_npu/common/network_metadata.hpp"
 #include "intel_npu/utils/vm/npu_vm_runtime_api.hpp"

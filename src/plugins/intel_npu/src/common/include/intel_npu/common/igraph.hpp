@@ -131,20 +131,6 @@ public:
     virtual std::optional<std::string_view> get_compatibility_descriptor() const;
 
 protected:
-    /**
-     * @brief The subset of the configuration needed to create the command queue of a graph.
-     */
-    struct CommandQueueParams {
-        ov::hint::Priority modelPriority = ov::hint::Priority::MEDIUM;
-        std::optional<ov::WorkloadType> workloadType = std::nullopt;
-        std::optional<ov::QoS> qos = std::nullopt;
-        bool turbo = false;
-        bool runInferencesSequentially = false;
-        bool sharedCommonQueue = false;
-
-        static CommandQueueParams from_config(const Config& config);
-    };
-
     virtual void initialize_impl(const Config& config);
 
     // Used to protect graph initialization (including zero pipeline creation) in the graph. Initialization should

@@ -10,6 +10,7 @@
 
 #include <mutex>
 
+#include "intel_npu/common/command_queue_params.hpp"
 #include "intel_npu/common/igraph.hpp"
 #include "intel_npu/common/iprofiling_decoder.hpp"
 #include "intel_npu/utils/zero/zero_init.hpp"

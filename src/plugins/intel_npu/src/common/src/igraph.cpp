@@ -4,21 +4,9 @@
 
 #include "intel_npu/common/igraph.hpp"
 
-#include "intel_npu/config/options.hpp"
 #include "openvino/core/except.hpp"
 
 namespace intel_npu {
-
-IGraph::CommandQueueParams IGraph::CommandQueueParams::from_config(const Config& config) {
-    CommandQueueParams params;
-    params.modelPriority = config.get<MODEL_PRIORITY>();
-    params.workloadType = config.has<WORKLOAD_TYPE>() ? std::optional(config.get<WORKLOAD_TYPE>()) : std::nullopt;
-    params.qos = config.has<QOS>() ? std::optional(config.get<QOS>()) : std::nullopt;
-    params.turbo = config.get<TURBO>();
-    params.runInferencesSequentially = config.get<RUN_INFERENCES_SEQUENTIALLY>();
-    params.sharedCommonQueue = config.get<SHARED_COMMON_QUEUE>();
-    return params;
-}
 
 std::pair<uint64_t, std::optional<std::vector<uint64_t>>> IGraph::export_blob(std::ostream&) const {
     OPENVINO_THROW("export_blob not implemented");

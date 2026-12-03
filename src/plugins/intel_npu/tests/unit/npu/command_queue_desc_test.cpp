@@ -9,7 +9,7 @@
 #include <optional>
 #include <vector>
 
-#include "intel_npu/common/igraph.hpp"
+#include "intel_npu/common/command_queue_params.hpp"
 #include "intel_npu/config/config.hpp"
 #include "intel_npu/config/options.hpp"
 #include "intel_npu/npu_private_properties.hpp"
@@ -19,14 +19,9 @@
 #include "openvino/runtime/properties.hpp"
 
 using intel_npu::CommandQueueDesc;
+using intel_npu::CommandQueueParams;
 
 namespace {
-
-// CommandQueueParams is a protected detail of the graphs; re-expose it for testing only.
-struct CommandQueueParamsAccessor : intel_npu::IGraph {
-    using IGraph::CommandQueueParams;
-};
-using CommandQueueParams = CommandQueueParamsAccessor::CommandQueueParams;
 
 constexpr std::array<ze_command_queue_qos_ext_t, 6> allZeQosLevels = {ZE_COMMAND_QUEUE_QOS_EXT_DEFAULT,
                                                                       ZE_COMMAND_QUEUE_QOS_EXT_HIGH,
