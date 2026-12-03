@@ -348,9 +348,7 @@ public:
             ob << make_data(&bias_fmt, sizeof(dnnl::memory::format_tag));
         }
 
-        std::vector<uint8_t> prim_cache;
-        prim_cache = _prim.get_cache_blob();
-        ob << prim_cache;
+        ob << get_cache_blob();
 #endif
     }
 
@@ -407,22 +405,11 @@ public:
         if (gemm_with_bias) {
             dnnl::memory::desc bias_md(bias_dims, bias_dt, bias_fmt);
 
-            auto prim_desc = std::make_shared<dnnl::matmul::primitive_desc>(
-                ib.get_engine().get_onednn_engine(),
-                in0_md,
-                in1_md,
-                bias_md,
-                out_md,
-                *_attrs.get());
+            auto prim_desc = std::make_shared<dnnl::matmul::primitive_desc>(ib.get_engine().get_onednn_engine(), in0_md, in1_md, bias_md, out_md, *_attrs);
 
             _pd = *prim_desc;
         } else {
-            auto prim_desc = std::make_shared<dnnl::matmul::primitive_desc>(
-                ib.get_engine().get_onednn_engine(),
-                in0_md,
-                in1_md,
-                out_md,
-                *_attrs.get());
+            auto prim_desc = std::make_shared<dnnl::matmul::primitive_desc>(ib.get_engine().get_onednn_engine(), in0_md, in1_md, out_md, *_attrs);
 
             _pd = *prim_desc;
         }
@@ -432,7 +419,7 @@ public:
 
         _scratchpad_md = _pd.scratchpad_desc();
 
-        _prim = dnnl::primitive(_pd, prim_cache);
+        _prim = make_primitive_from_blob(prim_cache);
 #endif
     }
 

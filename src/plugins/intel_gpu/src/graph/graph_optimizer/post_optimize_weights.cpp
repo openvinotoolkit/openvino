@@ -45,6 +45,15 @@ void post_optimize_weights::optimize_weights(T& node, program& p) {
     auto offsets = get_weights_bias_offset(node);
     auto impl = node.get_selected_impl();
 
+    if (!impl && node.type() == gru_seq::type_id() && node.is_dynamic()) {
+        for (auto i = offsets.weights_offset; i < offsets.bias_offset; i++) {
+            auto& prev_node = node.get_dependency(i);
+            add_gru_weights_reorder(prev_node.id(), p, prev_node, node, i);
+            node.get_dependency(i).get_output_layout(false);
+        }
+        return;
+    }
+
     // Skip load-time weights reordering if impl is not selected
     if (!impl) {
         return;
@@ -140,7 +149,7 @@ void post_optimize_weights::optimize_weights(T& node, program& p) {
                 } else if (node.type() == gru_seq::type_id()) {
                     program_node& prev_node = node.get_dependency(i);
                     if (i == 2 || i == 3) {
-                        add_gru_weights_reorder(prev_node.id(), weights_reorder_params, p, prev_node, node, i);
+                        add_gru_weights_reorder(prev_node.id(), p, prev_node, node, i);
                     }
                     auto& weights_reorder_node = node.get_dependency(i);
                     weights_reorder_node.get_output_layout(false);
@@ -171,18 +180,21 @@ void post_optimize_weights::select_implementation(program& p, program_node& node
     }
 }
 
-void post_optimize_weights::add_gru_weights_reorder(primitive_id input_id, std::shared_ptr<WeightsReorderParams> reorder_params, program& p, \
-    cldnn::program_node& prev, cldnn::program_node& node, size_t i) {
-    OPENVINO_ASSERT(reorder_params != nullptr, "[GPU] WeightsReorderParams is not initialized.");
-    std::string permute_id = input_id + "_permute" + to_string(i);
+void post_optimize_weights::add_gru_weights_reorder(primitive_id input_id,
+                                                    program& p,
+                                                    cldnn::program_node& prev,
+                                                    cldnn::program_node& node,
+                                                    size_t i) {
+    // Id is consumer specific so two sequences sharing one weight node do not reuse a connected permute.
+    std::string permute_id = input_id + "_" + node.id() + "_permute" + to_string(i);
     std::vector<uint16_t> ord{0, 2, 1};
     auto permute = std::make_shared<cldnn::permute>(permute_id, input_info{input_id}, ord);
     auto& permute_node = p.get_or_create(permute);
     p.add_intermediate(permute_node, node, prev, true);
-    auto set_implementation_and_output = [this, &p](program_node& node) {
+    auto set_implementation_and_output = [&p](program_node& node) {
         node.get_output_layout(false);
         select_implementation(p, node);
-        p.mark_if_constant(node);
+        program::mark_if_constant(node);
         node.recalc_output_layout(false);
     };
     set_implementation_and_output(permute_node);
@@ -233,19 +245,19 @@ void post_optimize_weights::add_lstm_weights_reorder(primitive_id input_id, std:
     auto& con_node = p.get_or_create(con);
     p.add_intermediate(con_node, node, prev, true);
     p.add_intermediate(crop1_node, con_node, prev, true);
-    p.add_connection(prev, crop0_node, 0);
-    p.add_connection(prev, crop2_node, 0);
-    p.add_connection(crop0_node, con_node, 0);
-    p.add_connection(crop2_node, con_node, 0);
+    program::add_connection(prev, crop0_node, 0);
+    program::add_connection(prev, crop2_node, 0);
+    program::add_connection(crop0_node, con_node, 0);
+    program::add_connection(crop2_node, con_node, 0);
     std::string permute_id = input_id + "_perx";
     std::vector<uint16_t> ord{0, 2, 1};
     auto permute = std::make_shared<cldnn::permute>(permute_id, input_info{concat_id}, ord);
     auto& permute_node = p.get_or_create(permute);
     p.add_intermediate(permute_node, node, con_node,  true);
-    auto set_implementation_and_output = [this, &p](program_node& node) {
+    auto set_implementation_and_output = [&p](program_node& node) {
         node.get_output_layout(false);
         select_implementation(p, node);
-        p.mark_if_constant(node);
+        program::mark_if_constant(node);
         node.recalc_output_layout(false);
     };
     set_implementation_and_output(crop1_node);
@@ -292,14 +304,14 @@ void post_optimize_weights::add_lstm_bias_reorder(primitive_id input_id, std::sh
     auto& con_node = p.get_or_create(con);
     p.add_intermediate(con_node, node, prev, true);
     p.add_intermediate(crop1_node, con_node, prev, true);
-    p.add_connection(prev, crop0_node, 0);
-    p.add_connection(prev, crop2_node, 0);
-    p.add_connection(crop0_node, con_node, 0);
-    p.add_connection(crop2_node, con_node, 0);
-    auto set_implementation_and_output = [this, &p](program_node& node) {
+    program::add_connection(prev, crop0_node, 0);
+    program::add_connection(prev, crop2_node, 0);
+    program::add_connection(crop0_node, con_node, 0);
+    program::add_connection(crop2_node, con_node, 0);
+    auto set_implementation_and_output = [&p](program_node& node) {
         node.get_output_layout(false);
         select_implementation(p, node);
-        p.mark_if_constant(node);
+        program::mark_if_constant(node);
         node.recalc_output_layout(false);
     };
     set_implementation_and_output(crop0_node);

@@ -79,6 +79,7 @@ static size_t get_match_vector_size(const dynamic_quantize_params& params) {
 ParamsKey DynamicQuantizeKernelOpt::GetSupportedKey() const {
     ParamsKey k;
     k.EnableInputDataType(Datatype::F16);
+    k.EnableInputDataType(Datatype::BF16);
     k.EnableOutputDataType(Datatype::UINT8);
     k.EnableOutputDataType(Datatype::INT8);
     k.EnableOutputDataType(Datatype::F4E2M1);
@@ -146,10 +147,9 @@ CommonDispatchData DynamicQuantizeKernelOpt::SetDefault(const dynamic_quantize_p
         const size_t total_block_num = bf_size.second / (simd * vec_size);
         size_t batch = bf_size.first;
         size_t block_num = (total_block_num > 32) ? 32 : total_block_num;
-        size_t dispatch_block_num = total_block_num;
-#ifdef OV_GPU_WITH_ZE_RT
-        dispatch_block_num = Align(dispatch_block_num, block_num); //align for ZE RT
-#endif
+        // Pad up to a multiple of block_num so GWS stays divisible by LWS; the kernel
+        // ignores out-of-range work-items via its is_valid_block check.
+        size_t dispatch_block_num = Align(total_block_num, block_num);
 
         dispatchData.gws = {simd, dispatch_block_num, batch};
         dispatchData.lws = {simd, block_num, 1};

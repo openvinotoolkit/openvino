@@ -247,6 +247,7 @@ public:
         union DataTypesKey {
             struct val_t {
                 uint32_t uint2 : 1;
+                uint32_t uint3 : 1;
                 uint32_t int4 : 1;
                 uint32_t uint4 : 1;
                 uint32_t int8 : 1;
@@ -398,7 +399,6 @@ struct EngineInfo {
     bool bOptHintsSupport = false;
     bool supports_microkernels = false;
     bool supports_work_group_collective_functions = false;
-    bool supports_non_uniform_work_group = false;
     bool supports_register_file_size_option = false;
     uint32_t vendor_id = 0x0;
     dev_type deviceType = dev_type::integrated_gpu;
@@ -407,8 +407,8 @@ struct EngineInfo {
     gpu_arch arch = gpu_arch::unknown;
     uint32_t maxThreadsPerExecutionUnit = 0;
     uint32_t maxThreadsPerDevice = 0;
-    uint64_t maxWorkGroupSize = 0;
-    uint64_t maxLocalMemSize = 0;
+    size_t maxWorkGroupSize = 0;
+    size_t maxLocalMemSize = 0;
     uint64_t maxImage2dWidth = 0;
     uint64_t maxImage2dHeight = 0;
     std::string deviceId;
@@ -456,8 +456,8 @@ public:
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 struct base_activation_params {
     ActivationFunction function = ActivationFunction::NONE;
-    float m = 1.f;
-    float n = 0.f;
+    float m = 1.F;
+    float n = 0.F;
 
     base_activation_params() = default;
     base_activation_params(const float m, const float n) : m(m), n(n) {}
@@ -635,7 +635,7 @@ struct fused_operation_desc {
     int32_t dep_idx_start;
     size_t dep_size;
     MultiDataTensor tensors;
-    DataTensor output_tensor;
+    MultiDataTensor output_tensors;
     size_t op_id;
     std::vector<dep_info> dep_data;
 
@@ -650,7 +650,7 @@ struct fused_operation_desc {
 
         return p;
     }
-    bool has_outer_dep() {
+    bool has_outer_dep() const {
         return dep_idx_start != -1;
     }
 };
