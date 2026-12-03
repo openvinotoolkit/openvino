@@ -34,7 +34,7 @@ jobs:
   # check SELECTIVE_BUILD_STAT in CC 'COLLECT' AND 'ON' modes
 
   Build_And_Run_Collect_Mode:
-    timeout-minutes: 600 # 10 hours, no compiler cache (worst-case duration experiment)
+    timeout-minutes: 600 # 10 hours (worst-case duration experiment)
     defaults:
       run:
         shell: pwsh
@@ -43,9 +43,8 @@ jobs:
       CMAKE_BUILD_TYPE: 'Release'
       CMAKE_COMPILE_WARNING_AS_ERROR: 'ON'
       CMAKE_GENERATOR: 'Ninja Multi-Config' # Visual Studio does not seem to work with `ccache`. Ninja is the generator supported by `ccache`
-      # Compiler cache disabled for the worst-case duration experiment
-      # CMAKE_CXX_COMPILER_LAUNCHER: ccache
-      # CMAKE_C_COMPILER_LAUNCHER: ccache
+      CMAKE_CXX_COMPILER_LAUNCHER: ccache
+      CMAKE_C_COMPILER_LAUNCHER: ccache
       CCACHE_SECONDARY_STORAGE: "file:///C:/mount/caches/ccache/shared/windows/vs2022/x86_64/Release_collect|update-mtime=true"
       CCACHE_DIR: ${{ github.workspace }}\\ccache
       CCACHE_MAXSIZE: 3G

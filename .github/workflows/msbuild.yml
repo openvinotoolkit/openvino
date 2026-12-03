@@ -60,6 +60,8 @@ jobs:
       # which nested cmake --build calls (e.g. intel_gpu onednn_gpu ExternalProject) pick up as well
 
       # TODO: specify version of compiler here
+    # skipped on the first attempt of a run (the On Mode jobs depend on this job and are skipped too); runs only on re-runs (run_attempt > 1)
+    if: ${{ github.run_attempt > 1 }}
 
     steps:
       - name: Clone OpenVINO
