@@ -1,0 +1,19 @@
+{
+  "schema_version": "1.0",
+  "signature": "apt-get install: Failed to fetch ubuntu archive .deb (404 Not Found) after index update; Unable to fetch some archives, maybe run apt-get update or try with --fix-missing?|Network",
+  "signature_hash": "4c6d82f313afb61d",
+  "title": "Debian Packages job fails apt-get install with 404 Not Found on ubuntu archive .deb after index update",
+  "category": "Network",
+  "count": 1,
+  "first_seen": "2026-12-03T08:29:28Z",
+  "last_seen": "2026-12-03T08:29:28Z",
+  "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/47053455463"
+  ],
+  "affected_commits": [
+    "8337366952cb9ebc659d1a77775749b96c4e2e0c"
+  ],
+  "recent_timestamps": [
+    "2026-12-03T08:29:28Z"
+  ]
+}

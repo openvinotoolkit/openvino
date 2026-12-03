@@ -1,0 +1,51 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-03-08-29-28-047-47053455463",
+  "timestamp": "2026-12-03T08:29:28Z",
+  "run_id": "47053455463",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/47053455463",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "commit_sha": "8337366952cb9ebc659d1a77775749b96c4e2e0c",
+  "pr_number": "40198",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40198",
+  "author": "praasz",
+  "category": "Code Issue",
+  "title": "smoke_SparsePA_CPU_InvalidInputs tests fail: invalid paged-attention input accepted instead of rejected",
+  "signature": "SparsePA CPU invalid-input test: infer() accepted invalid paged input, expected exception not raised (invalid input was accepted)|Code Issue",
+  "signature_hash": "649975162c29f361",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "CPU functional tests / CPU functional tests",
+      "conclusion": "failure",
+      "symptom": "3 smoke_SparsePA_CPU_InvalidInputs cases (BlockIdOutOfRange, NegativeBlockId, SubsequenceBeginsShort) do not throw; sparse_pa.cpp:785 reports 'the invalid input was accepted'"
+    },
+    {
+      "name": "ONNX Models Tests / ONNX Models tests",
+      "conclusion": "failure",
+      "symptom": "507 ONNX model zoo tests fail with 'running the test EXITED with status 3' under pytest-forked on pytest 9.2.0 (known pattern 86746a31132f09d8)"
+    },
+    {
+      "name": "Debian Packages / Debian Packages",
+      "conclusion": "failure",
+      "symptom": "apt fetch of libtiff5 .deb returns 404 Not Found from security.ubuntu.com after index update; transient mirror inconsistency"
+    }
+  ],
+  "key_errors": [
+    "src/plugins/intel_cpu/tests/functional/custom/single_layer_tests/classes/sparse_pa.cpp:785: Failure\nFailed\nthe invalid input was accepted",
+    "[  FAILED  ] smoke_SparsePA_CPU_InvalidInputs/SparsePALayerCPUTest.CompareWithRefs/...Invalid=BlockIdOutOfRange (also Invalid=NegativeBlockId, Invalid=SubsequenceBeginsShort)\nERROR:test_parallel_runner:Run is not successful\n##[error]Process completed with exit code 255.",
+    "_ OnnxBackendModelImportTest.test_msft_opset7_test_squeezenet1.1_squeezenet1.1_cpu _\ntest_zoo_models.py:144: running the test EXITED with status 3\n=========== 507 failed, 21 xfailed, 21 warnings in 450.67s (0:07:30) ===========",
+    "E: Failed to fetch http://security.ubuntu.com/ubuntu/pool/main/t/tiff/libtiff5_4.3.0-6ubuntu0.15_amd64.deb  404  Not Found\nE: Unable to fetch some archives, maybe run apt-get update or try with --fix-missing?\n##[error]Process completed with exit code 100."
+  ],
+  "root_cause": "The triggering commit (#40198) only changes src/plugins/intel_npu, so it does not directly touch the failing CPU test. The failing test expects SparsePALayerCPUTest::CompareWithRefs (sparse_pa.cpp:785) to get an exception from infer() for three invalid paged inputs. The exception is expected from check_paged_page_table (src/plugins/intel_cpu/src/nodes/sparse_pa.cpp:345, defined in nodes/kernels/sparse_attn/paged_page_table_check.hpp). For these cases infer() returned normally, so the validator did not reject the input. The regression is therefore in code already on master, possibly from the recent SparsePA/SparseAttention changes (#39201 on 2026-11-12, 0e75a6f0 on 2026-11-27) that touched the same node. This is a hypothesis from code reading; the exact bypass was not confirmed locally. ONNX: pytest 9.2.0 was installed alongside pytest-forked 1.7.5 (allowed by constraints pytest>=5.0,<9.3), and every forked ONNX zoo case reports 'EXITED with status 3'. This matches the 11 prior occurrences of pattern 86746a31132f09d8. Debian: apt-get received a 404 for one .deb after fetching the index, a transient Ubuntu mirror inconsistency unrelated to the code.",
+  "reproduction_steps": "Build OpenVINO with the CPU plugin functional tests (see docs/dev/build.md), then run: ./ov_cpu_func_tests --gtest_filter='*SparsePA_CPU_InvalidInputs*'. Expect 3 failures at sparse_pa.cpp:785 ('the invalid input was accepted'). The ONNX and Debian failures are CI-environment specific (pip-installed pytest 9.2.0; archive.ubuntu.com mirror state) and are not reproducible locally in a meaningful way.",
+  "recommended_actions": [
+    "Reproduce locally with the gtest filter above and confirm which invalid inputs bypass check_paged_page_table (src/plugins/intel_cpu/src/nodes/sparse_pa.cpp:345).",
+    "Bisect SparsePA/SparseAttention changes since 2026-11-12 (#39201, 0e75a6f0) to find the change that stops the validator from firing; restore the throw or correct the test inputs.",
+    "Assign the intel_cpu SparsePA owners to triage; the NPUW commit #40198 is not the direct cause.",
+    "ONNX: pin pytest below 9.2 in src/bindings/python/constraints.txt (currently pytest>=5.0,<9.3) or pin pytest-forked; verify against pattern 86746a31132f09d8 (12 occurrences).",
+    "Debian: re-run the job; the 404 is a transient Ubuntu mirror issue and needs no code change."
+  ],
+  "prevention_strategies": "Add a unit test that calls check_paged_page_table directly for each invalid case so validator regressions surface without the full model path. Keep test-tool pins (pytest, pytest-forked) in constraints.txt aligned with CI-verified versions. Run apt-get update and retry on 404 in the Debian job setup.",
+  "historical_context": "ONNX signature 86746a31132f09d8 has been recorded 12 times since 2026-12-01 (this run is the 12th). Debian apt mirror incidents are recorded under 23eeaa0c051f425e, ad3678610dab3215, 574040a2a362751d and 5af712f5b77c1b2d. No previous SparsePA invalid-input failure is recorded in the database (2026-11-12-10-20-01-237-43184181638 only mentions the SparsePA kernel commit)."
+}
