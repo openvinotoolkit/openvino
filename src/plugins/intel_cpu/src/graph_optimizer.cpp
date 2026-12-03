@@ -985,10 +985,9 @@ void GraphOptimizer::FuseConvolutionAndZeroPointsARM(Graph& graph) {
             none_of(zpPrecision, ov::element::u8, ov::element::i8) || activationPrecision != zpPrecision) {
             return false;
         }
-        // the int8 ACL convolution takes i8 weights with i8 activations, and u8 or i8 weights with u8 activations
-        const auto weightsPrecision = conv->getOriginalInputPrecisionAtPort(1);
-        if (weightsPrecision != ov::element::i8 &&
-            (zpPrecision != ov::element::u8 || weightsPrecision != ov::element::u8)) {
+        // only i8 weights: the int8 ACL convolution does not run a convolution with u8 weights and an activation
+        // zero point, and the other convolution executors cannot apply the zero point
+        if (conv->getOriginalInputPrecisionAtPort(1) != ov::element::i8) {
             return false;
         }
 

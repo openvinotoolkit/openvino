@@ -269,6 +269,7 @@
 #    include "transformations/cpu_opset/common/op/sdpa.hpp"
 #    include "transformations/cpu_opset/common/pass/decompose_integer_divide.hpp"
 #    include "transformations/utils.hpp"
+#    include "utils/arm_isa_support.h"
 #else
 #    include "cpu/x64/cpu_isa_traits.hpp"
 #    include "openvino/op/gru_sequence.hpp"
@@ -951,13 +952,19 @@ void Transformations::runLptPasses(const std::vector<ov::element::Type>& default
     ov::pass::Manager lptManager("CPU:LPT");
 
 #if defined(OPENVINO_ARCH_ARM) || defined(OPENVINO_ARCH_ARM64)
+    // A quantized Convolution followed by an activation such as Swish can run on the int8 ACL convolution with float
+    // output, which supports only i8 sources. The dequantization, the activation and the requantization then run in
+    // f32, so without i8mm this is not faster than the FP16 fallback. It is used only on CPUs with i8mm.
+    const bool keepI8ConvWithActivation = hasArmISASupport(ArmISA::I8MM);
+    // LPT takes the first precision when the activations need a zero point
+    const auto convActivationPrecisions = keepI8ConvWithActivation
+                                              ? std::vector<ov::element::Type>{ov::element::i8, ov::element::u8}
+                                              : std::vector<ov::element::Type>{ov::element::u8, ov::element::i8};
     auto quantizationRestrictions = std::vector<QuantizationGranularityRestriction>(
         {QuantizationGranularityRestriction::create<ov::opset1::Convolution>({0})});
     auto supportedPrecisions = std::vector<PrecisionsRestriction>({
-        // LPT takes the first precision when the activations need a zero point. i8 goes first because the int8 ACL
-        // convolution with float output, used when an activation such as Swish follows it, supports only i8 sources.
         PrecisionsRestriction::create<ov::opset1::Convolution>(
-            {{{0}, {ov::element::i8, ov::element::u8}}, {{1}, {ov::element::u8, ov::element::i8}}}),
+            {{{0}, convActivationPrecisions}, {{1}, {ov::element::u8, ov::element::i8}}}),
         PrecisionsRestriction::create<ov::op::v0::MatMul>(
             {{{0}, {ov::element::u8, ov::element::i8}}, {{1}, {ov::element::i8}}}),
     });
@@ -1012,7 +1019,7 @@ void Transformations::runLptPasses(const std::vector<ov::element::Type>& default
         std::vector<ov::element::Type>{ov::element::u8, ov::element::i8});
     CPU_REGISTER_PASS_ARM(lptManager, ConvertConvolutionBias);
     CPU_REGISTER_PASS_ARM(lptManager, ConvertFullyConnectedBias);
-    CPU_REGISTER_PASS_ARM(lptManager, FallbackUnsupportedLPConvToFP16);
+    CPU_REGISTER_PASS_ARM(lptManager, FallbackUnsupportedLPConvToFP16, keepI8ConvWithActivation);
     CPU_SET_CALLBACK_ARM(
         lptManager,
         [](const_node_ptr& node) -> bool {
