@@ -13,7 +13,10 @@
 #include <string>
 #include <vector>
 
+#include "intel_npu/config/config.hpp"
+#include "intel_npu/config/npuw.hpp"
 #include "openvino/op/broadcast.hpp"
+#include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/qsa_prepare.hpp"
@@ -25,6 +28,7 @@
 #include "openvino/op/topk.hpp"
 #include "openvino/op/transpose.hpp"
 #include "openvino/openvino.hpp"
+#include "partitioning/online/compiler.hpp"
 
 namespace {
 
@@ -366,7 +370,10 @@ ov::ResultVector qsa_state_results(const std::shared_ptr<ov::op::v17::QSAPrepare
     return {state(prepare->output(0), present_state_name("block_index_key")),
             state(prepare->output(1), present_state_name("incomplete_index_key"))};
 }
-std::shared_ptr<ov::Model> build_explicit_model(size_t selection_heads, Tail tail, size_t value_dim = kValDim) {
+std::shared_ptr<ov::Model> build_explicit_model(size_t selection_heads,
+                                                Tail tail,
+                                                size_t value_dim = kValDim,
+                                                bool kv_concat = false) {
     ov::ParameterVector params;
     const auto param = [&](ov::element::Type type, const ov::Shape& shape, const std::string& name) {
         auto p = std::make_shared<ov::op::v0::Parameter>(type, shape);
@@ -378,14 +385,27 @@ std::shared_ptr<ov::Model> build_explicit_model(size_t selection_heads, Tail tai
     param(ov::element::f32, {1, kSeq}, "attention_mask");
     const auto prepare = add_qsa_prepare(param);
     auto query = param(ov::element::f32, {1, kQueryHeads, kSeq, kAttnDim}, "query");
-    auto key = param(ov::element::f32, {1, kKVHeads, kSeq, kAttnDim}, "key");
-    auto value = param(ov::element::f32, {1, kKVHeads, kSeq, value_dim}, "value");
+    ov::Output<ov::Node> key, value;
+    if (kv_concat) {
+        // the past KV cache input and the new tokens, concatenated like in the model
+        const size_t past = kSeq / 2;
+        const auto concat = [&](const std::string& kind, size_t dim) {
+            auto past_input = param(ov::element::f32, {1, kKVHeads, past, dim}, "past_key_values.0." + kind);
+            auto new_input = param(ov::element::f32, {1, kKVHeads, kSeq - past, dim}, "new_" + kind);
+            return std::make_shared<ov::op::v0::Concat>(ov::OutputVector{past_input, new_input}, 2)->output(0);
+        };
+        key = concat("key", kAttnDim);
+        value = concat("value", value_dim);
+    } else {
+        key = param(ov::element::f32, {1, kKVHeads, kSeq, kAttnDim}, "key")->output(0);
+        value = param(ov::element::f32, {1, kKVHeads, kSeq, value_dim}, "value")->output(0);
+    }
     auto indices = param(ov::element::i32, {1, selection_heads, kSeq, kTopK}, "block_indices");
     auto count = param(ov::element::i32, {1, selection_heads, kSeq}, "block_count");
 
     auto attention = std::make_shared<ov::op::v17::SparseAttention>(query->output(0),
-                                                                    key->output(0),
-                                                                    value->output(0),
+                                                                    key,
+                                                                    value,
                                                                     indices->output(0),
                                                                     count->output(0),
                                                                     static_cast<int64_t>(kBlock),
@@ -621,6 +641,27 @@ TEST(NPUWConvertSparseAttentionToDense, ZeroedRowsSurviveTheHeadMerge) {
             const auto heads = dense_reference(3, rules, in);
             expect_close(out, tail == Tail::Identity ? heads : merge_heads(heads, value_dim));
         }
+    }
+}
+
+// The attention isolation of HFA and PYRAMID matches past KV Concat -> SDPA -> Transpose -> Reshape, so it finds the
+// dense SDPA only when the zeroing follows the head merge.
+TEST(NPUWConvertSparseAttentionToDense, DenseSdpaIsIsolatedAsAnAttentionBlock) {
+    for (const bool isolate_sdpa : {true, false}) {
+        SCOPED_TRACE("isolate_sdpa " + std::to_string(isolate_sdpa));
+        auto model = build_explicit_model(1, Tail::HeadMerge, kAttnDim, true);
+        ASSERT_TRUE(ov::npuw::ConvertSparseAttentionToDense(kSeq, isolate_sdpa).run_on_model(model));
+
+        auto opt_desc = std::make_shared<::intel_npu::OptionsDesc>();
+        ::intel_npu::registerNPUWOptions(*opt_desc);
+        ::intel_npu::Config cfg(opt_desc);
+        cfg.update({{"NPUW_ONLINE_PIPELINE", "REP"}, {"NPUW_ONLINE_ISOLATE", "P:SDPA/attn"}});
+        const auto ens = ov::npuw::online::buildPartitioning(model, cfg);
+
+        const auto attn_groups = std::count_if(ens.groups.begin(), ens.groups.end(), [](const ov::npuw::Group& group) {
+            return group.gettag() == "attn";
+        });
+        EXPECT_EQ(attn_groups, isolate_sdpa ? 1 : 0);
     }
 }
 
