@@ -4193,6 +4193,5 @@ TEST_F(TransformationTestsF, ConstantFoldingNodeWithDynamicTypeConstantInput) {
         model = std::make_shared<Model>(fc->outputs(), ParameterVector{});
         manager.register_pass<pass::ConstantFolding>();
     }
-    // model_ref is not set: the model must stay unchanged.
 }
 }  // namespace ov::test
