@@ -546,7 +546,7 @@ TEST_P(gemm_2in_add_nd_rand_ref, eltwise_postop_dynamic) {
 const std::vector<gemm_test_params> gemm_2in_add_nd_rand_params = {
     gemm_test_params{ CASE_GEMM_2IN_FP32_5D_1, 3, 4, "", broadcast_kinds::none, eltwise_mode::prod },
     gemm_test_params{ CASE_GEMM_2IN_FP32_5D_1, 3, 4, "", broadcast_kinds::none, eltwise_mode::sum },
-    gemm_test_params{ CASE_GEMM_2IN_FP32_5D_1, 3, 4, "", broadcast_kinds::batch, eltwise_mode::prod },
+    gemm_test_params{ CASE_GEMM_2IN_FP32_5D_1, 3, 4, "", broadcast_kinds::feature, eltwise_mode::prod },
     gemm_test_params{ CASE_GEMM_2IN_FP32_6D_1, 3, 4, "", broadcast_kinds::none, eltwise_mode::prod },
     gemm_test_params{ CASE_GEMM_2IN_FP32_6D_1, 3, 4, "", broadcast_kinds::none, eltwise_mode::sum },
     gemm_test_params{ CASE_GEMM_2IN_FP32_6D_1, 3, 4, "", broadcast_kinds::feature, eltwise_mode::sub },
