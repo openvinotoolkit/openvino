@@ -161,7 +161,9 @@ TEST(GGUFQwenMtpAccuracy, TargetAndDraftPrefillDecodeMatchGgmlCpu) {
                 const size_t compared = logits ? 32 : actual.get_size();
                 const auto* reference = expected.data<float>() + (expected.num_vals - compared);
                 ov_gguf_test::expect_nmse_below(
-                    ov_gguf_test::nmse(actual.data<const float>() + (actual.get_size() - compared), reference, compared),
+                    ov_gguf_test::nmse(actual.data<const float>() + (actual.get_size() - compared),
+                                       reference,
+                                       compared),
                     1e-5);
             }
             offset += length;
