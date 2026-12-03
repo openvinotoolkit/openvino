@@ -9,7 +9,7 @@ import torch
 from torchvision.models import list_models, get_model
 from models_hub_common.utils import get_models_list, retry
 
-from torch_utils import TestTorchConvertModel
+from torch_utils import TorchFP32ConvertModel
 
 
 def get_all_models() -> list:
@@ -21,7 +21,13 @@ def get_all_models() -> list:
 torch.manual_seed(0)
 
 
-class TestTorchHubConvertModel(TestTorchConvertModel):
+class TestTorchHubConvertModel(TorchFP32ConvertModel):
+    @pytest.mark.precommit
+    @pytest.mark.nightly
+    @pytest.mark.parametrize("target,expected", [("CPU", "f32"), ("CPU.0", "f32"), ("GPU", None)])
+    def test_inference_precision_hint(self, target, expected, ie_device):
+        assert self.get_compile_config(target).get("INFERENCE_PRECISION_HINT") == expected
+
     @pytest.mark.precommit
     @pytest.mark.nightly
     @pytest.mark.parametrize("mode,dynamo", [("trace", False), ("export", True), (None, False)])
