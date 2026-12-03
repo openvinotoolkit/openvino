@@ -11,6 +11,7 @@ description: |
   the body of this file only holds the merge-queue-specific additions.
 
 on:
+  needs: [check_overall_status]
   workflow_dispatch:
     inputs:
       run_id:
@@ -27,7 +28,7 @@ on:
       - "Linux ARM64 (Ubuntu 22.04, Python 3.11)"
       - "Linux (Ubuntu 22.04, ARM64 cross-compilation, Python 3.11)"
       - "Linux Static CC (Ubuntu 22.04, Python 3.11, Clang)"
-      - "Linux RISC-V (Ubuntu 22.04, Python 3.10)"
+      - "Linux RISC-V (Ubuntu 24.04, Python 3.12)"
       - "Windows (VS 2022, Python 3.11, Release)"
       - "Windows (VS 2022, Python 3.11, Debug)"
       - "Windows Conditional Compilation (VS 2022, Python 3.11)"
@@ -43,20 +44,39 @@ on:
 concurrency:
   group: gh-aw-${{ github.workflow }}
 
-# Only trigger for merge-queue failures, or manual workflow_dispatch for testing
-if: ${{ github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.event == 'merge_group') }}
+# Only investigate a failed Overall_Status job, preserving the event guard and manual testing.
+if: ${{ github.event_name == 'workflow_dispatch' || (needs.check_overall_status.outputs.should_investigate == 'true' && github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.event == 'merge_group') }}
 
 permissions: read-all
 
-model: claude-sonnet-5
 engine:
   id: copilot
+model: router
+model-routing:
+  learning: observe
+  allowed-models:
+    - claude-sonnet-5.5
+    - gpt-6.2-sol
+    - gpt-6.1-terra
+    - gemini-3.8-flash
+    - gpt-6-luna
+    - claude-haiku-5.5
+    - mai-code-2
+    - mai-code-2-flash
 network: defaults
 
 imports:
+  - shared/agentic-workflows/check-overall-status.md
   # Pre-agent steps (log pre-download, PR resolution)
-  - shared/agentic-workflows/download-failure-logs.md
-  - shared/agentic-workflows/collect-pr-info.md
+  - uses: shared/agentic-workflows/download-failure-logs.md
+    with:
+      repository: ${{ needs.check_overall_status.outputs.repository }}
+      run_id: ${{ needs.check_overall_status.outputs.run_id }}
+      run_attempt: ${{ needs.check_overall_status.outputs.run_attempt }}
+  - uses: shared/agentic-workflows/collect-pr-info.md
+    with:
+      repository: ${{ needs.check_overall_status.outputs.repository }}
+      run_id: ${{ needs.check_overall_status.outputs.run_id }}
   # Safe-output jobs
   - shared/agentic-workflows/notify-teams.md
   - shared/agentic-workflows/notify-teams-recurring.md
@@ -132,17 +152,18 @@ record.rerun_search_string = RERUN_SEARCH_STRING   ← compute per Step C.1 belo
 This field is a **candidate only**. The automated rerunner (`.github/scripts/workflow_rerun`) does **not** read it from `mq/patterns/`; it only reads `.github/scripts/workflow_rerun/errors_to_look_for.json` on `master`, which changes exclusively through reviewed pull requests. Once approved, the rerunner greps every failed monitored run's logs for the string and re-runs the failed jobs on a match — so an over-generic string would restart almost every failing pipeline. A rerun only helps for **transient** failures, and a string that never matches is useless:
 
 - IF `category` is NOT one of `Flaky Test`, `Infrastructure`, `Network`, or `External Service` (i.e. a deterministic `Code Issue`/`Dependencies`/`Configuration` failure a restart cannot fix): set `RERUN_SEARCH_STRING = null`. A search string here would make the rerunner loop on an unfixable failure.
-- ELSE: set `RERUN_SEARCH_STRING` to a **short, stable substring taken verbatim from a single raw log line** that uniquely identifies this failure (e.g., `Could not resolve host`, `Connection reset by peer`, `runner has received a shutdown signal`). Strip everything volatile that changes between runs or across jobs: absolute paths, line/column numbers, hex addresses, PIDs, timestamps, run IDs, commit SHAs, tmp dirs, UUIDs, and embedded job/runner/OS/shard names.
+- ELSE: consider only raw log lines emitted by a **failed step within a failed job**: both the job and that step must have `conclusion == "failure"` in the analysed run's job metadata. Use `logs/failed-jobs.json` to locate failed steps, and `list_workflow_jobs` to confirm both conclusions (the downloaded job list also includes cancelled and timed-out jobs). Map each candidate line to its step using the log's step boundaries or step timestamps from the job metadata. A match elsewhere in a failed job's full log is **not** sufficient: exclude successful, skipped, cancelled, or unknown-status steps and jobs. If the line's job/step provenance or either failure conclusion cannot be verified, set `RERUN_SEARCH_STRING = null`.
+- From those eligible lines only, set `RERUN_SEARCH_STRING` to a **short, stable substring taken verbatim from a single raw log line** that uniquely identifies this failure (e.g., `Could not resolve host`, `Connection reset by peer`, `runner has received a shutdown signal`). Strip everything volatile that changes between runs or across jobs: absolute paths, line/column numbers, hex addresses, PIDs, timestamps, run IDs, commit SHAs, tmp dirs, UUIDs, and embedded job/runner/OS/shard names. If no eligible line provides a suitable substring, set `RERUN_SEARCH_STRING = null`.
 - Always recompute on update so a category change (e.g. `Flaky Test` → `Code Issue`) correctly clears or sets the string.
 
-**Verify a non-null value against the rerunner's exact matcher** ([`log_analyzer.py`](../scripts/workflow_rerun/log_analyzer.py)): it normalizes a string by replacing each run of non-alphanumeric chars (`[^A-Za-z0-9]+`) with one space, lower-casing, and stripping (so `Could not resolve host: github.com` → `could not resolve host github com`), then checks whether the normalized string is a plain substring of a **single** normalized log line (matches never span line breaks). Confirm the normalized `RERUN_SEARCH_STRING` is a substring of a normalized real log line from the pre-downloaded logs, is non-empty after normalization, and is specific enough to avoid matching benign lines (no bare `error`/`failed`/`warning`). If you cannot satisfy this, set `RERUN_SEARCH_STRING = null` rather than store an unverified guess.
+**Verify a non-null value against the rerunner's exact matcher** ([`log_analyzer.py`](../scripts/workflow_rerun/log_analyzer.py)): it normalizes a string by replacing each run of non-alphanumeric chars (`[^A-Za-z0-9]+`) with one space, lower-casing, and stripping (so `Could not resolve host: github.com` → `could not resolve host github com`), then checks whether the normalized string is a plain substring of a **single** normalized log line (matches never span line breaks). Confirm the normalized `RERUN_SEARCH_STRING` is a substring of a normalized real log line from a verified failed step in a verified failed job in the pre-downloaded logs, is non-empty after normalization, and is specific enough to avoid matching benign lines (no bare `error`/`failed`/`warning`). If you cannot satisfy this, set `RERUN_SEARCH_STRING = null` rather than store an unverified guess.
 
 Additionally keep the candidate **specific**: at least 3 words and 15 characters after normalization; never a GitHub Actions step name, a `##[group]` header, a test-suite/job name, a hash/ID, or runner boilerplate shared by unrelated failures (e.g. `Process completed with exit code`, `The operation was canceled`, `No artifacts will be uploaded`). Keep it **general** across instances of the same failure class: never include a URL, a versioned file/package name, or a dependency name that only identifies one occurrence — prefer the stable tool message on a neighbouring line (e.g. for CMake download failures use `Each download failed!` rather than `downloading 'https://…/sentencepiece-0.2.1.tar.gz' failed`). Remember the **verbatim raw log line** you verified it against as `SAMPLE_LOG_LINE` — you need it for `propose_rerun_pattern`.
 
 ### Step E (addendum) — extra read-back checks
 
 - `rerun_search_string` is present and is either a non-empty string (only for the transient categories `Flaky Test`/`Infrastructure`/`Network`/`External Service`) or `null` (for every other category)
-- if `rerun_search_string` is non-null, it still satisfies the Step C.1 verification (normalized substring of a single actual failure-log line, non-empty after normalization); otherwise set it to `null`
+- if `rerun_search_string` is non-null, it still satisfies the Step C.1 verification (normalized substring of a single actual log line from a step and job both verified as `failure`, non-empty after normalization); otherwise set it to `null`
 
 ### No backfill of other pattern records
 
@@ -272,7 +293,7 @@ Call the `remediate_transient_failure` safe-output tool **only** when your Root 
 
 When you call `remediate_transient_failure`, the job resolves the PR behind the analysed run, reads its **live** merge-queue status at action time, and picks the remedy itself:
 - **PR still in the queue** (or no PR is associated) → it re-runs only the failed jobs.
-- **PR dropped from the queue** → it re-adds the PR to the merge queue (idempotent: it skips PRs that are already merged, closed, draft, or previously re-added).
+- **PR dropped from the queue** → it re-adds only if the PR head is unchanged since pre-analysis and the latest queue event confirms a failed-check removal of the analysed run's merge group. Manual removals and missing evidence skip re-add, as do PRs already merged, closed, draft, or previously re-added.
 - **PR already merged, or status indeterminate** → it takes no action (fail safe).
 
 Call it **at most once** per investigation. It re-runs only the **failed** jobs (passing jobs are untouched) and refuses to re-run a run already on its second attempt, to avoid restart loops.
@@ -280,6 +301,7 @@ Call it **at most once** per investigation. It re-runs only the **failed** jobs 
 Provide:
 
 - **`run_id`** (required) — Numeric ID of the analysed run: `${{ github.event.workflow_run.id }}` for merge-queue triggers, or the `run_id` input for `workflow_dispatch`. Pass as a numeric string.
+- **`head_sha`** (required) — Copy `head_sha` verbatim from the pre-collected `/tmp/gh-aw/agent/ci-doctor/pr-info.json`. Never fetch a newer head SHA for this call. If no PR head SHA was collected, do not request remediation.
 - **`repository`** (optional) — `owner/repo` of the analysed run. Omit to default to the current repository.
 - **`reason`** (required) — One-line justification for why the failure is transient, matching the cause identified in the investigation.
 
@@ -293,7 +315,7 @@ The workflow rerunner re-runs **every** failed monitored pipeline whose log cont
 
 Call it **at most once** per investigation, and only when **all** of the following hold:
 - the category is transient (`Flaky Test`, `Infrastructure`, `Network`, `External Service`);
-- the current pattern record's `rerun_search_string` is non-null and passed the Step C.1 verification in **this** run (never propose a string you did not verify against the pre-downloaded logs);
+- the current pattern record's `rerun_search_string` is non-null and passed the Step C.1 verification in **this** run, including that its matching log line came from a failed step within a failed job (never propose a string you did not verify against the pre-downloaded logs and job/step metadata);
 - the normalized candidate is not already covered by `${GITHUB_WORKSPACE}/.github/scripts/workflow_rerun/errors_to_look_for.json` (read-only check using the Step C.1 normalization; a match in either direction means it is already covered).
 
 Provide:
