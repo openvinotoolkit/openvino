@@ -52,7 +52,8 @@ std::pair<ov::Output<ov::Node>, std::shared_ptr<ov::Node>> ensure_precision(
 
 }  // namespace
 
-ov::intel_cpu::FallbackUnsupportedLPConv::FallbackUnsupportedLPConv(ov::element::Type fallback_precision) {
+ov::intel_cpu::FallbackUnsupportedLPConv::FallbackUnsupportedLPConv(ov::element::Type fallback_precision,
+                                                                    bool keep_i8_with_activation) {
     auto conv_mul_add_fq = std::make_shared<ov::intel_cpu::ConvMulAddFQBlock>(false);
 
     ov::matcher_pass_callback callback = [=](pattern::Matcher& m) {
@@ -89,16 +90,17 @@ ov::intel_cpu::FallbackUnsupportedLPConv::FallbackUnsupportedLPConv(ov::element:
                 const bool is_4d = conv->get_input_partial_shape(0).rank() == 4;
                 const auto fq_type = fake_quantize->get_output_element_type(0);
                 // keep int8 (defer to FuseConvolutionAndZeroPoints) only in the cases it fuses: a uniform zero point
-                // of the activation type, the same tail type and a 4D conv (ACL limit). Others fall back to floating point.
+                // of the activation type, the same tail type and a 4D conv (ACL limit). Others use the fallback.
                 // u8: no activation before the tail
                 // TODO: relax the tail check when u8-src f32-output LP conv is supported (see graph_optimizer.cpp)
                 if (u8_subtract_out && zp_constant->get_element_type() == element::u8 && !activation_out && uniform &&
                     fq_type == element::u8 && is_4d) {
                     return false;
                 }
-                // i8: an activation before the tail is allowed, the i8-src f32-output LP conv is supported
-                if (i8_subtract_out && zp_constant->get_element_type() == element::i8 && uniform &&
-                    fq_type == element::i8 && is_4d) {
+                // i8: the same as u8. An activation before the tail is allowed only with keep_i8_with_activation,
+                // because the i8-src f32-output LP conv is supported, but it is not faster than FP16 on every CPU.
+                if (i8_subtract_out && zp_constant->get_element_type() == element::i8 &&
+                    (!activation_out || keep_i8_with_activation) && uniform && fq_type == element::i8 && is_4d) {
                     return false;
                 }
             }

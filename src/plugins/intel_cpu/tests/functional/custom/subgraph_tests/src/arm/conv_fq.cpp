@@ -51,6 +51,7 @@ struct QuantizationParams {
     element::Type expectedPrecision;                  // convolution expected precision
     bool perChannelWeightsScale;                      // use per-channel scale on weights
     double absoluteThreshold = 1e-2f;
+    bool int8Executor = true;  // ConvAndFQInt8Executor expects the int8 ACL convolution
 };
 
 typedef std::tuple<InputShape,          // input shape
@@ -395,14 +396,19 @@ std::vector<InputShape> inputShapes{{{}, {{4, 3, 2, 2}}}, {{-1, 3, -1, 2}, {{1, 
 std::vector<InputShape> inputShapes3D{{{}, {{4, 3, 2, 2, 2}}}};
 
 #if defined(OPENVINO_ARCH_ARM64)
+// Only CPUs with i8mm prefer i8 activations and keep a convolution with an activation zero point and an activation
+// such as Swish after it in int8. Other CPUs keep the FP16 path.
+const bool int8ConvWithActivationZeroPoint = ov::with_cpu_arm_i8mm();
 const element::Type expectedConvPrecBySignedFQRange = element::i8;
 const element::Type expectedConvPrecByUnsignedFQRange = element::u8;
 const element::Type expectedConvPrecZeroPointNoBias = element::i8;
-const element::Type expectedConvPrecPerTensorZeroPointWithBias = element::i8;
+const element::Type expectedConvPrecPerTensorZeroPointWithBias =
+    int8ConvWithActivationZeroPoint ? element::i8 : element::u8;
 const element::Type expectedConvPrecPerChannelZeroPointWithBias = expectedFallbackPrecision;
 const element::Type expected3DConvPrecPerTensorZeroPointWithBias = expectedFallbackPrecision;
 const element::Type expectedConvPrecZeroPointWithSwish = element::i8;
 #else
+const bool int8ConvWithActivationZeroPoint = false;
 const element::Type expectedConvPrecBySignedFQRange = element::f32;
 const element::Type expectedConvPrecByUnsignedFQRange = element::f32;
 const element::Type expectedConvPrecZeroPointNoBias = element::f32;
@@ -588,8 +594,20 @@ INSTANTIATE_TEST_SUITE_P(smoke_ConvAndFQ_withSwish_CPU_Dynamic,
 // The activations need a zero point and a Swish follows the Convolution, so the i8 zero point is fused
 // into the int8 ACL convolution with float output
 std::vector<QuantizationParams> asymmetricZeroPointWithSwishParams{
-    {asymmetricIntervals, signedIntervals, {}, expectedConvPrecZeroPointWithSwish, false},  // per-tensor scale
-    {asymmetricIntervals, signedIntervals, {}, expectedConvPrecZeroPointWithSwish, true},   // per-channel scale
+    {asymmetricIntervals,
+     signedIntervals,
+     {},
+     expectedConvPrecZeroPointWithSwish,
+     false,
+     1e-2,
+     int8ConvWithActivationZeroPoint},  // per-tensor scale
+    {asymmetricIntervals,
+     signedIntervals,
+     {},
+     expectedConvPrecZeroPointWithSwish,
+     true,
+     1e-2,
+     int8ConvWithActivationZeroPoint},  // per-channel scale
 };
 
 // The runtime precision of the Convolution is i8 even when it runs in a float implementation,
@@ -600,7 +618,12 @@ protected:
 #if defined(OPENVINO_ARCH_ARM64)
         const auto convolutions = GetNodesWithTypes(compiledModel.get_runtime_model(), {"Convolution"});
         ASSERT_EQ(convolutions.size(), 1u);
-        EXPECT_EQ(convolutions.front()->get_rt_info().at(exec_model_info::IMPL_TYPE).as<std::string>(), "acl_i8");
+        const auto implType = convolutions.front()->get_rt_info().at(exec_model_info::IMPL_TYPE).as<std::string>();
+        if (std::get<QuantizationParams>(GetParam()).int8Executor) {
+            EXPECT_EQ(implType, "acl_i8");
+        } else {
+            EXPECT_NE(implType, "acl_i8");
+        }
 #endif
     }
 };
@@ -643,8 +666,14 @@ TEST_P(ConvAndFQUnequalStrides, CompareWithRefs) {
 // a wide output range keeps the outputs from saturating, so a wrong stride changes them
 const std::vector<std::vector<float>> wideSignedIntervals{{-12.8f}, {12.7f}, {-12.8f}, {12.7f}};
 std::vector<QuantizationParams> unequalStridesParams{
-    {signedIntervals, wideSignedIntervals, {}, expectedConvPrecBySignedFQRange, false, 0.1},         // i8 -> i8
-    {asymmetricIntervals, wideSignedIntervals, {}, expectedConvPrecZeroPointWithSwish, false, 0.1},  // zp, i8 -> f32
+    {signedIntervals, wideSignedIntervals, {}, expectedConvPrecBySignedFQRange, false, 0.1},  // i8 -> i8
+    {asymmetricIntervals,
+     wideSignedIntervals,
+     {},
+     expectedConvPrecZeroPointWithSwish,
+     false,
+     0.1,
+     int8ConvWithActivationZeroPoint},  // zp, i8 -> f32
 };
 
 INSTANTIATE_TEST_SUITE_P(smoke_ConvAndFQ_unequalStrides_CPU,
@@ -705,10 +734,22 @@ TEST_P(ConvAndFQWithoutSnippets, CompareWithRefs) {
 }
 
 std::vector<QuantizationParams> withSwishWithoutSnippetsParams{
-    {signedIntervals, signedIntervals, {}, expectedConvPrecBySignedFQRange, false},         // per-tensor scale
-    {signedIntervals, signedIntervals, {}, expectedConvPrecBySignedFQRange, true},          // per-channel scale
-    {asymmetricIntervals, signedIntervals, {}, expectedConvPrecZeroPointWithSwish, false},  // zp, per-tensor scale
-    {asymmetricIntervals, signedIntervals, {}, expectedConvPrecZeroPointWithSwish, true},   // zp, per-channel scale
+    {signedIntervals, signedIntervals, {}, expectedConvPrecBySignedFQRange, false},  // per-tensor scale
+    {signedIntervals, signedIntervals, {}, expectedConvPrecBySignedFQRange, true},   // per-channel scale
+    {asymmetricIntervals,
+     signedIntervals,
+     {},
+     expectedConvPrecZeroPointWithSwish,
+     false,
+     1e-2,
+     int8ConvWithActivationZeroPoint},  // zp, per-tensor scale
+    {asymmetricIntervals,
+     signedIntervals,
+     {},
+     expectedConvPrecZeroPointWithSwish,
+     true,
+     1e-2,
+     int8ConvWithActivationZeroPoint},  // zp, per-channel scale
 };
 
 INSTANTIATE_TEST_SUITE_P(smoke_ConvAndFQ_withSwish_WithoutSnippets_CPU,
