@@ -41,6 +41,7 @@
 #include "transformations/op_conversions/convert_gated_residual_to_compressed.hpp"
 #include "transformations/op_conversions/convert_gather_matmul_to_compressed.hpp"
 #include "transformations/op_conversions/convert_grouped_matmul_to_gather_matmul.hpp"
+#include "utils/precision_support.h"
 
 namespace ov::intel_cpu {
 
@@ -101,8 +102,14 @@ inline void ConvertToCPUSpecificOpset(std::shared_ptr<ov::Model>& model, const C
                               return ov::intel_cpu::node::GatedResidual::isSupportedCompressedOperation(gated_residual);
                           });
 
-    CPU_REGISTER_PASS_X64(manager, pass::ConvertFCToFCQuantizedLegacy);
+#if defined(OPENVINO_ARCH_X86_64)
+    if (hasAvx2Support()) {
+        CPU_REGISTER_PASS_X64(manager, pass::ConvertFCToFCQuantizedLegacy);
+        CPU_REGISTER_PASS_COMMON(manager, ov::pass::MoveFCReshapeToWeights<ov::op::internal::FullyConnected>);
+    }
+#else
     CPU_REGISTER_PASS_COMMON(manager, ov::pass::MoveFCReshapeToWeights<ov::op::internal::FullyConnected>);
+#endif
     CPU_REGISTER_PASS_COMMON(manager, AlignMatMulInputRanks);
     CPU_REGISTER_PASS_COMMON(manager, ConvertTileToSeqTiles);
     CPU_REGISTER_PASS_COMMON(manager, ConvertToPowerStatic);

@@ -9,6 +9,7 @@
 #include "gtest/gtest.h"
 #include "internal_properties.hpp"
 #include "openvino/core/type/element_type.hpp"
+#include "openvino/op/result.hpp"
 #include "openvino/runtime/properties.hpp"
 #include "openvino/runtime/exec_model_info.hpp"
 #include "openvino/runtime/system_conf.hpp"
@@ -133,10 +134,17 @@ void EltwiseLayerCPUTest::generate_inputs(const std::vector<ov::Shape>& targetIn
 void EltwiseLayerCPUTest::validate() {
     SubgraphBaseTest::validate();
 #if defined(OPENVINO_ARCH_X86_64)
-    if (!ov::with_cpu_x86_avx2() && !fusedOps.empty()) {
-        // REF leaves post-ops as independent Eltwise nodes. Validate the original operation only:
-        // its two input formats must not be applied to unary post-ops, nor should fusion be expected.
+    if (!ov::with_cpu_x86_avx2()) {
         auto runtimeModel = compiledModel.get_runtime_model()->clone();
+        std::shared_ptr<ov::Node> originalNode;
+        for (const auto& node : function->get_ops()) {
+            if (node->get_friendly_name() == eltwiseNodeName) {
+                originalNode = node;
+                break;
+            }
+        }
+        ASSERT_NE(originalNode, nullptr);
+        auto expectedInputFormats = inFmts;
         bool originalNodeFound = false;
         for (const auto& node : runtimeModel->get_ops()) {
             auto& info = node->get_rt_info();
@@ -146,7 +154,28 @@ void EltwiseLayerCPUTest::validate() {
             }
             const auto names = info.at(ov::exec_model_info::ORIGINAL_NAMES).as<std::string>();
             if (names.find(eltwiseNodeName) != std::string::npos) {
+                ASSERT_FALSE(originalNodeFound);
                 originalNodeFound = true;
+                if (originalNode->get_input_size() == 2 && node->get_input_size() == 1) {
+                    ASSERT_TRUE(ov::intel_cpu::any_of(eltwiseType,
+                                                     utils::EltwiseTypes::ADD,
+                                                     utils::EltwiseTypes::SUBTRACT,
+                                                     utils::EltwiseTypes::MULTIPLY,
+                                                     utils::EltwiseTypes::POWER));
+                    const auto firstConst = ov::as_type_ptr<ov::op::v0::Constant>(originalNode->get_input_node_shared_ptr(0));
+                    const auto secondConst = ov::as_type_ptr<ov::op::v0::Constant>(originalNode->get_input_node_shared_ptr(1));
+                    ASSERT_NE(static_cast<bool>(firstConst), static_cast<bool>(secondConst));
+                    const auto constant = firstConst ? firstConst : secondConst;
+                    ASSERT_EQ(ov::shape_size(constant->get_shape()), 1);
+                    ASSERT_FALSE(eltwiseType == utils::EltwiseTypes::POWER && firstConst);
+                    const size_t dataPort = firstConst ? 1 : 0;
+                    inFmts.clear();
+                    if (dataPort < expectedInputFormats.size()) {
+                        inFmts.push_back(expectedInputFormats[dataPort]);
+                    }
+                } else {
+                    ASSERT_EQ(originalNode->get_input_size(), node->get_input_size());
+                }
             } else {
                 // Change only the validation clone, never the compiled runtime graph.
                 layerType = std::string("EltwisePostOp");
@@ -154,6 +183,7 @@ void EltwiseLayerCPUTest::validate() {
         }
         ASSERT_TRUE(originalNodeFound) << "Original Eltwise operation was not found: " << eltwiseNodeName;
         CheckPluginRelatedResultsImpl(runtimeModel, {"Eltwise"});
+        inFmts = std::move(expectedInputFormats);
         return;
     }
 #endif
@@ -289,8 +319,18 @@ void EltwiseLayerCPUTest::SetUp() {
         }
     }
     auto eltwise = utils::make_eltwise(parameters[0], secondaryInput, eltwiseType);
+#if defined(OPENVINO_ARCH_X86_64)
+    if (!ov::with_cpu_x86_avx2()) {
+        eltwise->set_friendly_name("original_eltwise");
+    }
+#endif
     eltwiseNodeName = eltwise->get_friendly_name();
     function = create_ov_model(netType, parameters, eltwise, "Eltwise");
+#if defined(OPENVINO_ARCH_X86_64)
+    if (!ov::with_cpu_x86_avx2()) {
+        function->add_results({std::make_shared<ov::op::v0::Result>(eltwise)});
+    }
+#endif
 }
 
 std::string EltwiseLayerCPUTest::getPrimitiveType(const ov::element::Type_t& element_type,

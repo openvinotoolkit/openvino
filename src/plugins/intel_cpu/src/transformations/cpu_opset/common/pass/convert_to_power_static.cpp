@@ -6,7 +6,10 @@
 
 #include <cstdint>
 #include <memory>
+#include <sstream>
+#include <string>
 #include <type_traits>
+#include <vector>
 
 #include "openvino/cc/pass/itt.hpp"
 #include "openvino/core/except.hpp"
@@ -33,11 +36,13 @@
 #include "openvino/pass/pattern/op/or.hpp"
 #include "openvino/pass/pattern/op/pattern.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
+#include "openvino/runtime/system_conf.hpp"
 #include "ov_ops/fully_connected.hpp"
 #include "transformations/cpu_opset/common/op/power_static.hpp"
 #include "transformations/rt_info/dequantization_node.hpp"
 #include "transformations/rt_info/disable_precision_conversion.hpp"
 #include "utils/general_utils.h"
+#include "utils/rt_info/memory_formats_attribute.hpp"
 
 namespace {
 
@@ -157,6 +162,11 @@ ov::intel_cpu::ConvertToPowerStatic::ConvertToPowerStatic() {
     const auto candidate = std::make_shared<ov::pass::pattern::op::Or>(ov::OutputVector{power, add, sub, mult});
 
     ov::matcher_pass_callback callback = [](ov::pass::pattern::Matcher& m) {
+#if defined(OPENVINO_ARCH_X86_64)
+        if (!ov::with_cpu_x86_avx2()) {
+            return false;
+        }
+#endif
         auto node = m.get_match_root();
 
         std::shared_ptr<ov::Node> toReplace = node;

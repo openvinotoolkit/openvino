@@ -1519,6 +1519,11 @@ void FakeQuantize::initSupportedPrimitiveDescriptors() {
     // reference implementation supports only planar format
     if (impl_type == impl_desc_type::ref) {
         dataFormats.push_back(LayoutType::ncsp);
+#if defined(OPENVINO_ARCH_X86_64)
+        if (!ov::with_cpu_x86_avx2()) {
+            dataFormats = getDataFormats();
+        }
+#endif
     } else {
         dataFormats = getDataFormats();
     }
@@ -1700,8 +1705,10 @@ void FakeQuantize::executeReference() {
     auto srcDims = srcMemory->getStaticDims();
     auto dstDims = dstMemory->getStaticDims();
 
-    auto s_str = srcMemory->getDescWithType<BlockedMemoryDesc>()->getStrides();
-    auto d_str = dstMemory->getDescWithType<BlockedMemoryDesc>()->getStrides();
+    const auto srcDesc = srcMemory->getDescWithType<BlockedMemoryDesc>();
+    const auto dstDesc = dstMemory->getDescWithType<BlockedMemoryDesc>();
+    auto s_str = srcDesc->getStrides();
+    auto d_str = dstDesc->getStrides();
 
     const int N = srcDims[0];
     const int C = srcDims.size() > 1 ? srcDims[1] : 1;
@@ -1776,8 +1783,34 @@ void FakeQuantize::executeReference() {
         });
     } else {
         auto* dst = dstMemory->getDataAs<float>();
+    #if defined(OPENVINO_ARCH_X86_64)
+        const bool useLogicalOffsets = !ov::with_cpu_x86_avx2();
+    #else
+        const bool useLogicalOffsets = false;
+    #endif
+        const auto logicalOffset = [](const BlockedMemoryDesc& desc, size_t logicalIndex) {
+            const auto& dims = desc.getShape().getStaticDims();
+            VectorDims coordinates(dims.size());
+            for (size_t axis = dims.size(); axis-- > 0;) {
+                coordinates[axis] = logicalIndex % dims[axis];
+                logicalIndex /= dims[axis];
+            }
+            const auto& blockDims = desc.getBlockDims();
+            const auto& order = desc.getOrder();
+            const auto& strides = desc.getStrides();
+            const auto& padding = desc.getOffsetPaddingToData();
+            size_t offset = desc.getOffsetPadding();
+            for (size_t block = blockDims.size(); block-- > 0;) {
+                const auto axis = order[block];
+                const auto coordinate = coordinates[axis] % blockDims[block];
+                coordinates[axis] /= blockDims[block];
+                offset += (coordinate + padding[block]) * strides[block];
+            }
+            return offset;
+        };
 
         cpu_parallel->parallel_for5d(N, C, D, H, W, [&](dim_t n, dim_t c, dim_t d, dim_t h, dim_t w) {
+            const size_t logicalIndex = ((((static_cast<size_t>(n) * C + c) * D + d) * H + h) * W + w);
             size_t src_off = n * s_str[0];
             if (srcDims.size() == 5) {
                 src_off += c * s_str[1] + d * s_str[2] + h * s_str[3] + w * s_str[4];
@@ -1787,6 +1820,9 @@ void FakeQuantize::executeReference() {
                 src_off += c * s_str[1] + h * s_str[2];
             } else if (srcDims.size() == 2) {
                 src_off += c * s_str[1];
+            }
+            if (useLogicalOffsets) {
+                src_off = logicalOffset(*srcDesc, logicalIndex);
             }
 
             float src_val = src[src_off];
@@ -1805,7 +1841,12 @@ void FakeQuantize::executeReference() {
 
             float dst_val = nstl::min(ch, nstl::max(cl, src_val));
             dst_val = dst_val * isc + ish;
+#if defined(OPENVINO_ARCH_X86_64)
+            // Scalar fallback must use ties-to-even like the reference op and JIT roundps.
+            dst_val = !ov::with_cpu_x86_avx2() ? std::nearbyint(dst_val) : roundf(dst_val);
+#else
             dst_val = roundf(dst_val);
+#endif
             dst_val = dst_val * osc + osh;
 
             size_t dst_off = n * d_str[0];
@@ -1817,6 +1858,9 @@ void FakeQuantize::executeReference() {
                 dst_off += c * d_str[1] + h * d_str[2];
             } else if (dstDims.size() == 2) {
                 dst_off += c * d_str[1];
+            }
+            if (useLogicalOffsets) {
+                dst_off = logicalOffset(*dstDesc, logicalIndex);
             }
 
             dst[dst_off] = dst_val;

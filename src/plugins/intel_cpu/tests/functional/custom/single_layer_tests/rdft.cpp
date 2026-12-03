@@ -73,6 +73,11 @@ protected:
         constAxes = _constAxes;
         constSignalSizes = _constSignalSizes;
         std::tie(inFmts, outFmts, priority, selectedType) = cpuParams;
+    #if defined(OPENVINO_ARCH_X86_64)
+        if (!ov::with_cpu_x86_avx2()) {
+            selectedType = "ref_any";
+        }
+    #endif
         selectedType = makeSelectedTypeStr(selectedType, precision);
         targetDevice = ov::test::utils::DEVICE_CPU;
 

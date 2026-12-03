@@ -3,6 +3,7 @@
 //
 
 #include "gathermatmul.h"
+#include "utils/precision_support.h"
 
 #include <cstddef>
 #include <memory>
@@ -102,7 +103,7 @@ bool GatherMatmul::isSupportedCompressedOperation([[maybe_unused]] const std::sh
             return false;
         }
 
-        if (!dnnl::impl::cpu::x64::mayiuse(dnnl::impl::cpu::x64::avx2)) {
+        if (!hasAvx2Support()) {
             return false;
         }
 
