@@ -20,6 +20,27 @@ CompileService::~CompileService() {
     stop_precompile();
 }
 
+namespace {
+// ov::Any::operator== throws for values without an equality operator (e.g. ov::cache_encryption_callbacks), so a
+// value that cannot be compared counts as changed: that drops the memoized blob ID, never an actual cache hit
+bool same_compile_config(const ov::AnyMap& lhs, const ov::AnyMap& rhs) {
+    if (lhs.size() != rhs.size()) {
+        return false;
+    }
+    for (const auto& [name, value] : lhs) {
+        const auto it = rhs.find(name);
+        try {
+            if (it == rhs.end() || !(it->second.type_info() == value.type_info()) || !(it->second == value)) {
+                return false;
+            }
+        } catch (const ov::Exception&) {
+            return false;
+        }
+    }
+    return true;
+}
+}  // namespace
+
 SoCompiledModel CompileService::compile(const std::shared_ptr<const ov::Model>& model,
                                         const DeviceName& device,
                                         const ov::AnyMap& config) {
@@ -44,7 +65,7 @@ SoCompiledModel CompileService::compile(const std::shared_ptr<const ov::Model>& 
     stats.last_compile_ms = compile_ms;
     stats.last_loaded_from_cache = loaded_from_cache;
     // the blob ID only depends on the model and the config, so it stays valid while the config is unchanged
-    if (stats.last_config != config) {
+    if (!same_compile_config(stats.last_config, config)) {
         stats.last_blob_id.reset();
     }
     stats.last_config = config;

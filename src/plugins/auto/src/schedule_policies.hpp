@@ -10,7 +10,6 @@
 #include <vector>
 
 #include "common.hpp"
-#include "compile_service.hpp"
 
 namespace ov {
 namespace auto_plugin {
@@ -18,32 +17,27 @@ namespace auto_plugin {
 // What the eviction policy knows about one inactive instance that is ready.
 struct InstanceUsage {
     ModelInstanceKey instance;
-    // a cache location is set, the device supports caching and the location is a directory
-    bool reloadable = false;
-    std::optional<CompileStats> stats;
     Time last_used{};
 };
 
 struct EvictionDecision {
     std::vector<ModelInstanceKey> release;
-    // never released for the rest of the compiled model's life
-    std::vector<ModelInstanceKey> keep_resident;
 };
 
 /**
- * @brief Decides which inactive instances of the dynamic device selection are released: the ones that can be reloaded
- * from the cache, beyond the most recently used ones.
+ * @brief Decides which inactive instances of the dynamic device selection are released: every idle one, beyond
+ * the most recently used ones.
  *
  * Called on the dispatch thread right after an inference was started on the active instance, with every other
  * instance that is ready and not kept alive yet.
  *
- * An instance that cannot be reloaded, or that was compiled again without a cache hit, stays resident for good:
- * releasing it would turn every switch back to it into a full compilation.
+ * With ov::intel_auto::compile_for_all every candidate device reloads its model from the cache, so no instance is
+ * exempt: the live compiled models stay within the limit the policy is configured with.
  */
-class ReloadablePolicy {
+class InstanceEvictionPolicy {
 public:
-    // max_inactive: how many reloadable inactive instances may stay; min_idle: how long one stays after its last use
-    explicit ReloadablePolicy(size_t max_inactive = 0, std::chrono::milliseconds min_idle = {});
+    // max_inactive: how many inactive instances may stay; min_idle: how long one stays after its last use
+    explicit InstanceEvictionPolicy(size_t max_inactive = 0, std::chrono::milliseconds min_idle = {});
     EvictionDecision decide(const std::vector<InstanceUsage>& inactive, Time now) const;
 
 private:

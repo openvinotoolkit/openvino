@@ -18,7 +18,7 @@
 namespace ov {
 namespace auto_plugin {
 
-// What the compilations of one device cost, used to decide whether its model may be released.
+// What the compilations of one device cost; feeds the memoized blob ID and the logs.
 struct CompileStats {
     double last_compile_ms = 0.0;
     // empty if the device does not report ov::loaded_from_cache

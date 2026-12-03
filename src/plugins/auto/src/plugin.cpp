@@ -470,11 +470,18 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model_impl(const std::filesy
     // compile_for_all compiles every candidate for its cache, so each one must be able to reload its model from it
     if (load_config.get_property(ov::intel_auto::compile_for_all) && !is_cumulative &&
         !has_user_blob_id(support_devices)) {
+        // an exclusion-only list such as "AUTO:-NPU" lets AUTO discover the candidates, so those are dropped
+        // instead of throwing; only devices the user explicitly named must all reload from the cache
+        const auto listed_devices = m_plugin_config.parse_priorities_devices(priorities);
+        const bool devices_named = std::any_of(listed_devices.begin(), listed_devices.end(),
+                                               [](const std::string& token) {
+                                                   return !token.empty() && token.front() != '-';
+                                               });
         std::vector<DeviceInformation> reloadable_devices;
         for (const auto& device : support_devices) {
             if (CacheManager::is_reloadable(*get_core(), device.device_name, device.config)) {
                 reloadable_devices.push_back(device);
-            } else if (!priorities.empty()) {
+            } else if (devices_named) {
                 OPENVINO_THROW(ov::intel_auto::compile_for_all.name(),
                                " requires every candidate device to be reloadable from the cache, but ",
                                device.device_name,

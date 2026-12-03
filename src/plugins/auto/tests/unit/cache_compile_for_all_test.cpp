@@ -232,6 +232,48 @@ TEST_F(AutoCachePrecompileTest, excludesCpuFromBackgroundPreCompilation) {
     }, std::chrono::milliseconds(200)));
 }
 
+// Reproduces the AUTO:-NPU report: with an exclusion-only priorities list AUTO discovers the candidates itself,
+// so a device that cannot reload from the cache must be dropped with an INFO instead of aborting compile_model.
+TEST_F(AutoCachePrecompileTest, exclusionOnlyPrioritiesDropsNonReloadableInsteadOfThrowing) {
+    set_global_cache("test_cache_dir");
+    // CPU is the only candidate without cache support, so it is the one the buggy code aborted on
+    ON_CALL(*core, device_supports_model_caching(StrEq(cpu_device))).WillByDefault(Return(false));
+    // the named tokens are stripped inside get_device_list(), which then falls back to the core discovery
+    ON_CALL(*core, get_available_devices())
+        .WillByDefault(Return(std::vector<std::string>{cpu_device, "GPU.0", actual_device}));
+    set_devices({cpu_device, "GPU.0", actual_device});
+    // replace the named priorities written by set_devices() with an exclusion-only list
+    config[ov::device::priorities.name()] = std::string("-NPU");
+    std::atomic<int> cpu_count{0};
+    std::atomic<int> precompile_count{0};
+    on_compile(cpu_device, [&]() -> ov::SoPtr<ov::ICompiledModel> {
+        cpu_count++;
+        return {mockIExeNet, {}};
+    });
+    on_compile(actual_device, [this]() -> ov::SoPtr<ov::ICompiledModel> {
+        return {mockIExeNetActual, {}};
+    });
+    auto precompile_compiled_model = make_compiled_model();
+    on_compile("GPU.0", [&]() -> ov::SoPtr<ov::ICompiledModel> {
+        precompile_count++;
+        return {precompile_compiled_model, {}};
+    });
+    config.insert(ov::intel_auto::compile_for_all(true));
+
+    // the reported bug threw "COMPILE_FOR_ALL requires every candidate device to be reloadable
+    // from the cache, but CPU is not" for this exact configuration
+    std::shared_ptr<ov::ICompiledModel> compiled_model;
+    OV_ASSERT_NO_THROW(compiled_model = plugin->compile_model(model, config));
+    // GPU.0 survives the reloadable filter and reaches the background pre-compilation lane
+    EXPECT_TRUE(wait_until([&] {
+        return precompile_count.load() == 1;
+    }));
+    // CPU is a dropped candidate on top of the compile_for_all exclusion, so it is never compiled
+    EXPECT_FALSE(wait_until([&] {
+        return cpu_count.load() > 0;
+    }, std::chrono::milliseconds(200)));
+}
+
 TEST_F(AutoCachePrecompileTest, doesNotDisableCpuHelperWhenOnlyCpuWouldBePrecompiled) {
     set_global_cache("test_cache_dir");
     set_devices({cpu_device, actual_device});
@@ -1013,6 +1055,36 @@ TEST_F(AutoCachePrecompileTest, compileServiceKeepsTheBlobIdWhileTheConfigIsUnch
     ASSERT_TRUE(service.stats("GPU.0")->last_blob_id);
     // another config has another ID
     EXPECT_TRUE(service.compile(model, "GPU.0", {ov::cache_dir(cache_dir.string()), ov::cache_blob_id(1)}));
+    EXPECT_FALSE(service.stats("GPU.0")->last_blob_id);
+    EXPECT_EQ(service.blob_id("GPU.0", model), std::optional<std::string>("1"));
+    std::filesystem::remove_all(cache_dir);
+}
+
+TEST_F(AutoCachePrecompileTest, compileServiceAcceptsAConfigThatCannotBeCompared) {
+    auto compiled_model = make_compiled_model();
+    on_compile("GPU.0", [&]() -> ov::SoPtr<ov::ICompiledModel> {
+        return {compiled_model, {}};
+    });
+    const auto cache_dir = std::filesystem::temp_directory_path() /
+                           ("ov_auto_compile_service_incomparable_" +
+                            std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(cache_dir);
+    ov::auto_plugin::CompileService service(core, {}, "test");
+    // ov::Any::operator== throws for the callbacks, so the config is not comparable at all
+    const ov::AnyMap with_callbacks = {
+        ov::cache_dir(cache_dir.string()),
+        ov::cache_blob_id(746352),
+        ov::cache_encryption_callbacks(ov::EncryptionCallbacks{[](const std::string& data) {
+                                                 return data;
+                                             },
+                                             [](const std::string& data) {
+                                                 return data;
+                                             }})};
+    // not comparable counts as changed instead of throwing; it only drops the memoized blob ID
+    OV_ASSERT_NO_THROW(service.compile(model, "GPU.0", with_callbacks));
+    EXPECT_EQ(service.blob_id("GPU.0", model), std::optional<std::string>("746352"));
+    // a config without the callbacks differs from the stored one, which also must not throw
+    OV_ASSERT_NO_THROW(service.compile(model, "GPU.0", {ov::cache_dir(cache_dir.string()), ov::cache_blob_id(1)}));
     EXPECT_FALSE(service.stats("GPU.0")->last_blob_id);
     EXPECT_EQ(service.blob_id("GPU.0", model), std::optional<std::string>("1"));
     std::filesystem::remove_all(cache_dir);

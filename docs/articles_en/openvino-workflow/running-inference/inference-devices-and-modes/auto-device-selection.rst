@@ -204,9 +204,10 @@ the following setup options:
 |                                              |                                                                    |
 |                                              | Compiles the model to the remaining candidate devices in the       |
 |                                              | background, after the actual device is ready, to populate cache    |
-|                                              | blobs for faster device switching later. Devices whose cache blob  |
-|                                              | already exists are skipped. CPU candidates are excluded from       |
-|                                              | background pre-compilation.                                        |
+|                                              | blobs for faster device switching later. An existing blob is never |
+|                                              | skipped by AUTO: the Core validates it before reusing it and loads |
+|                                              | the model on any candidate the same way. CPU candidates are        |
+|                                              | excluded from background pre-compilation.                          |
 |                                              |                                                                    |
 |                                              | Enabling it disables ``ov::intel_auto::enable_startup_fallback``   |
 |                                              | and ``ov::intel_auto::enable_runtime_fallback``.                   |
@@ -231,9 +232,6 @@ the following setup options:
 |                                              |                                                                    |
 |                                              | At most two compiled models are alive at the same time. The memory |
 |                                              | needed by the background compilation itself is not included.       |
-|                                              |                                                                    |
-|                                              | A device whose cache path is a single-file cache (``*.bin``) is    |
-|                                              | skipped with a warning.                                            |
 |                                              |                                                                    |
 |                                              | Only the devices listed in ``ov::device::priorities`` or in the    |
 |                                              | device string, for example ``AUTO:GPU,NPU``, are compiled; other   |
