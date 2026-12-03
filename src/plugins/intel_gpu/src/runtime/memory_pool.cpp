@@ -121,14 +121,20 @@ memory_user make_pool_user(size_t unique_id, uint32_t network_id, const primitiv
     return u;
 }
 
-// UIA-4 pinning guard refinement. The guard refuses an oversized block because a long-lived tensor placed in it would extend the occupied span of
-// the block to the end of its own lifetime and keep the block away from the short-lived tenants that follow. That harm is already paid when the block
-// holds a tenant that is born AFTER the request has died (every tenant of the block is interval-disjoint from the request, the conflict check
-// guarantees it): the request then sits in a hole between tenants, the block stays alive for the later tenant anyway, and refusing the block only
-// adds a block of the request's size on top of it (sd15unet: skip connections refused into 5 blocks, +13.6 MB held, peak +9.8 MiB over unguarded).
-// A request placed after all existing tenants (Qwen3 SDPA 4K: a long tensor born after the users of the layers so far, with the later layers still to
-// come) has no later tenant and stays refused. An invalid / legacy interval of any tenant, or an infinite death of the request, never counts
-// (fail closed: the guard stays in force). Evidence: pool-level tests P10a-c; sd15unet and Qwen3-8B SDPA 1K/4K/8K measurements in the commit message.
+// UIA-4 pinning guard refinement (a HEURISTIC, not monotone). The guard refuses an oversized block because a long-lived tensor placed in it would
+// extend the occupied span of the block to the end of its own lifetime and keep the block away from the short-lived tenants that follow. That harm is
+// partly paid already when the block holds a tenant that is born AFTER the request has died (every tenant of the block is interval-disjoint from the
+// request, the conflict check guarantees it): the request then sits in a hole between tenants and the block stays alive for the later tenant anyway.
+// In the typical case (sd15unet skip connections: 5 refused blocks, +13.6 MB held, peak +9.8 MiB over unguarded) the refusal only adds a block of the
+// request's size on top of the old one, so the exemption accepts the block. This is NOT always better: a refusal also keeps the hole
+// [req.birth, req.death] of the big block free for LATER arriving short-lived big requests. Counter-example (pinned by test P10d, which characterises
+// the current behaviour and is not a desired outcome): a 48 B block holds early[0,3] and late[95,99]; long[10,90] asks for 32 B; then t2[30,32] asks for 48 B.
+// With the exemption long takes the block and t2 must create a new 48 B block: 96 B in total. Without the exemption long creates a 32 B block and
+// t2 fits into the big block: 80 B in total. This is the same kind of greedy non-monotonicity as P2-a on SDPA 4K: whether holding a hole open pays off
+// depends on the requests that arrive afterwards. A request placed after all existing tenants (Qwen3 SDPA 4K: a long tensor born after the users of the
+// layers so far, with later layers still to come) has no later tenant and stays refused. An invalid / legacy interval of any tenant, or an infinite
+// death of the request, never counts (fail closed: the guard stays in force). Evidence: pool-level tests P10a-d; sd15unet and Qwen3-8B SDPA 1K/4K/8K
+// measurements in the commit message of df041ac6d1.
 bool request_has_later_tenant_in_block(const memory_set& users, const pool_request& req) {
     if (!req.interval.valid || req.interval.death_inf) {
         return false;

@@ -375,6 +375,7 @@ TEST_F(pool_fixture, P10c_pinning_guard_exemption_needs_a_later_tenant_with_know
         EXPECT_EQ(handle_of(a), handle_of(r));
     }
     {   // a request with an infinite death never gets the exemption
+        // NOTE: the conflict check alone would also refuse it here (death_inf overlaps every tenant); conflict-check backstop, does NOT test the exemption; no distinguishing construction exists, see P10c2.
         memory_pool pool(eng, cfg);
         const auto early = req(1, 0, 0, 3);
         auto a = get(pool, flat(48), 1, &early, true);
@@ -385,7 +386,8 @@ TEST_F(pool_fixture, P10c_pinning_guard_exemption_needs_a_later_tenant_with_know
         EXPECT_NE(handle_of(a), handle_of(r));
         (void)z;
     }
-    {   // an exempted request must still respect the 0.5 utilisation threshold and overlaps: here it overlaps a tenant, so it cannot take the block
+    {   // NOTE: conflict check backstop, does NOT test the exemption (the overlap is refused with or without it); no distinguishing construction exists, see P10c2.
+        // an exempted request must still respect overlaps: here it overlaps a tenant, so it cannot take the block
         memory_pool pool(eng, cfg);
         const auto early = req(1, 0, 0, 3);
         auto a = get(pool, flat(48), 1, &early, true);
@@ -396,6 +398,122 @@ TEST_F(pool_fixture, P10c_pinning_guard_exemption_needs_a_later_tenant_with_know
         EXPECT_NE(handle_of(a), handle_of(r));
         (void)z;
     }
+}
+
+// P10c (c)/(d) are backstopped by the conflict check: a request with death_inf or one overlapping a tenant is refused with or without the exemption,
+// and no construction separates the two (a later tenant always overlaps death_inf; an unknown-interval tenant overlaps everything). This control only
+// documents that the guard keeps refusing a long-lived request that has no later tenant.
+TEST_F(pool_fixture, P10c2_control_guard_still_refuses_without_later_tenant_for_infinite_death) {
+    ExecutionConfig cfg = get_test_default_config(eng);
+    cfg.set_property(ov::intel_gpu::enable_dynamic_pinning_guard(true));
+    memory_pool pool(eng, cfg);
+    const auto early = req(1, 0, 0, 3);
+    auto a = get(pool, flat(48), 1, &early, true);
+    const auto forever = req(2, 0, 10, 0, true, /*inf=*/true);
+    auto r = get(pool, flat(32), 2, &forever, true);
+    EXPECT_NE(handle_of(a), handle_of(r));
+}
+
+// P10d CHARACTERISES THE CURRENT BEHAVIOUR (not a desired outcome): the later-tenant exemption can be worse than the plain guard.
+// 48 B block {early[0,3], late[95,99]}, long[10,90] asks 32 B, then t2[30,32] asks 48 B.
+//   exemption (current):  long takes the block, t2 needs a new block: 2 x 48 = 96 B
+//   plain guard reference: long creates a 32 B block, t2 fits the big block: 48 + 32 = 80 B
+// The code has no switch for 'plain guard', so the reference arrangement is built by hand: long is placed first and therefore gets its own 32 B
+// block (nothing to pin yet), then early, late and t2 arrive. guard-off gives the same total as the exemption.
+TEST_F(pool_fixture, P10d_CHARACTERISES_CURRENT_exemption_may_cost_more_than_plain_guard) {
+    // block bytes: a block is as large as the layout that created it
+    auto total_bytes = [&](const std::vector<std::pair<const void*, size_t>>& created) {
+        std::set<const void*> seen;
+        size_t sum = 0;
+        for (const auto& [h, b] : created) {
+            if (seen.insert(h).second) sum += b;
+        }
+        return sum;
+    };
+    const size_t b48 = flat(48).bytes_count(), b32 = flat(32).bytes_count();
+    auto run = [&](bool guard, bool long_first_in_own_block) {
+        ExecutionConfig cfg = get_test_default_config(eng);
+        cfg.set_property(ov::intel_gpu::enable_dynamic_pinning_guard(guard));
+        memory_pool pool(eng, cfg);
+        std::vector<std::pair<const void*, size_t>> created;
+        const auto early = req(1, 0, 0, 3);
+        const auto late = req(2, 0, 95, 99);
+        const auto longlived = req(3, 0, 10, 90);
+        const auto t2 = req(4, 0, 30, 32);
+        memory::ptr a, z, r, s2;
+        if (long_first_in_own_block) {
+            // plain guard arrangement: long gets its own 32 B block (born first so that it cannot see the big block), then the rest
+            r = get(pool, flat(32), 3, &longlived, true);
+            created.emplace_back(handle_of(r), b32);
+            a = get(pool, flat(48), 1, &early, true);
+            created.emplace_back(handle_of(a), b48);
+            z = get(pool, flat(48), 2, &late, true);
+            created.emplace_back(handle_of(z), b48);
+        } else {
+            a = get(pool, flat(48), 1, &early, true);
+            created.emplace_back(handle_of(a), b48);
+            z = get(pool, flat(48), 2, &late, true);
+            created.emplace_back(handle_of(z), b48);
+            r = get(pool, flat(32), 3, &longlived, true);
+            created.emplace_back(handle_of(r), b32);
+        }
+        s2 = get(pool, flat(48), 4, &t2, true);
+        created.emplace_back(handle_of(s2), b48);
+        return std::make_tuple(total_bytes(created), pool.get_non_padded_pool_size(), handle_of(a) == handle_of(r), handle_of(a) == handle_of(s2));
+    };
+    const auto guard_off = run(false, false);
+    const auto exempt = run(true, false);
+    const auto plain = run(true, true);
+    std::cout << "[P10d] bytes: guard off " << std::get<0>(guard_off) << ", exemption (current) " << std::get<0>(exempt)
+              << ", plain-guard arrangement " << std::get<0>(plain) << "  (48 B = " << b48 << ", 32 B = " << b32 << ")" << std::endl;
+    EXPECT_TRUE(std::get<2>(exempt)) << "exemption: long takes the oversized block";
+    EXPECT_FALSE(std::get<3>(exempt)) << "exemption: t2 cannot use the block any more";
+    EXPECT_EQ(std::get<0>(exempt), 2 * b48) << "characterises the current behaviour: 96 B-equivalent";
+    EXPECT_EQ(std::get<0>(guard_off), 2 * b48) << "guard off gives the same as the exemption";
+    EXPECT_EQ(std::get<0>(plain), b48 + b32) << "plain guard arrangement: 80 B-equivalent (long in its own block, t2 in the big block)";
+    EXPECT_GT(std::get<0>(exempt), std::get<0>(plain)) << "the heuristic can be worse than the plain guard (CHARACTERISATION, not an expectation)";
+}
+
+// C-3: a later tenant leaves again (grow / shrink / re-fetch). The request accepted because of it keeps the block; only the benefit is lost, never
+// correctness: the pool total equals the guard-off result for the same step.
+TEST_F(pool_fixture, P10e_later_tenant_leaves_request_keeps_block_pool_total_equals_guard_off) {
+    auto run = [&](bool guard) {
+        ExecutionConfig cfg = get_test_default_config(eng);
+        cfg.set_property(ov::intel_gpu::enable_dynamic_pinning_guard(guard));
+        memory_pool pool(eng, cfg);
+        const auto early = req(1, 0, 0, 3);
+        auto a = get(pool, flat(48), 1, &early, true);
+        const auto late = req(2, 0, 95, 99);
+        auto z = get(pool, flat(48), 2, &late, true);
+        const auto longlived = req(3, 0, 10, 90);
+        auto r = get(pool, flat(32), 3, &longlived, true);
+        const bool accepted = handle_of(a) == handle_of(r);
+        const size_t before = pool.get_non_padded_pool_size();
+        pool.release_memory(z.get(), 2, "n2", 0);   // the later tenant leaves (re-allocation after a shape change)
+        const size_t after = pool.get_non_padded_pool_size();
+        const bool still_held = handle_of(a) == handle_of(r);
+        // a new short request overlapping long cannot use the block, a new one disjoint from early and long can
+        const auto t2 = req(4, 0, 30, 32);
+        auto s2 = get(pool, flat(48), 4, &t2, true);
+        const auto t3 = req(5, 0, 95, 99);
+        auto s3 = get(pool, flat(32), 5, &t3, true);
+        std::cout << "[P10e] guard=" << guard << " accepted=" << accepted << " blocks before/after release " << before << "/" << after
+                  << " after t2,t3 " << pool.get_non_padded_pool_size() << " t3 in block " << (handle_of(s3) == handle_of(a)) << std::endl;
+        return std::make_tuple(accepted, before, after, still_held, pool.get_non_padded_pool_size(), handle_of(s2) == handle_of(a));
+    };
+    const auto off = run(false);
+    const auto on = run(true);
+    EXPECT_TRUE(std::get<0>(on)) << "accepted into the block because of the later tenant";
+    EXPECT_TRUE(std::get<3>(on)) << "the request still holds the block after the later tenant left";
+    EXPECT_EQ(std::get<2>(on), 1u) << "block stays alive for early and long";
+    EXPECT_EQ(on, off) << "pool total and placement equal guard off at every step: the exemption only loses its benefit, no correctness effect";
+}
+
+// C-3 graph level multi-round variant: not constructed. A dynamic graph in which the later tenant of an oversized block shrinks / changes block in a
+// later round while the guarded request stays needs the guard-accepted placement to be observable per round through the public API (the pool keeps no
+// per-block user list API) and a deterministic pool order across allocations of several dynamic nodes; P10e covers the same transition at the pool level.
+TEST(pool_pinning_guard_graph_level, later_tenant_leaves_in_a_later_round_UNCOVERED) {
+    GTEST_SKIP() << "uncovered: graph level multi-round later-tenant departure (see comment); pool level P10e covers the transition";
 }
 
 // ===================================================================================================================================
