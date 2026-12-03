@@ -1988,9 +1988,10 @@ void Partitioner::matchRepeatedSubgraphs(const std::string& func_name) {
                 if (ov::op::util::is_constant(input_node) && func_ggg.consts_to_keep.count(input_node) == 0) {
                     auto param_idx = function._param_mapping.at(
                         std::make_pair(proto_layer_name, input_desc.get_index()));  // (t)/1/b
+                    NPUW_ASSERT(param_idx >= function._param_offset && param_idx < function._num_params_total);
                     LOG_DEBUG("Register " << prod_output << " in the function closure[" << param_idx
                                           << "] (via prototype " << proto_layer_name << ")");
-                    funcall._lazy_closure[param_idx - function._param_offset] =
+                    funcall._lazy_closure.at(param_idx - function._param_offset) =
                         LazyTensor(std::static_pointer_cast<ov::op::v0::Constant>(input_node));  // (t)/1/c
                 }
             }  // for (inputs)
@@ -2715,16 +2716,26 @@ ov::npuw::Partitioning ov::npuw::getPartitioning(const std::shared_ptr<ov::Model
         for (auto& node : model->get_ordered_ops()) {
             name_count[node->get_friendly_name()]++;
         }
+        // Every existing name is reserved so a generated name never collides with another node.
+        std::unordered_set<std::string> used_names;
+        for (const auto& kv : name_count) {
+            used_names.insert(kv.first);
+        }
         std::unordered_map<std::string, size_t> name_seen;
         for (auto& node : model->get_ordered_ops()) {
-            const auto& name = node->get_friendly_name();
+            const std::string name = node->get_friendly_name();
             if (name_count[name] > 1) {
                 size_t idx = name_seen[name]++;
                 if (idx > 0) {
                     // Keep the first occurrence as-is to avoid disturbing the
                     // prototype (funcall0) node names that everything else maps to.
-                    node->set_friendly_name(name + "_npuw_dedup_" + std::to_string(idx));
-                    LOG_WARN("NPUW: renamed duplicate node '" << name << "' to '" << node->get_friendly_name() << "'");
+                    std::string new_name;
+                    do {
+                        new_name = name + "_npuw_dedup_" + std::to_string(idx++);
+                    } while (!used_names.insert(new_name).second);
+                    name_seen[name] = idx;
+                    node->set_friendly_name(new_name);
+                    LOG_WARN("NPUW: renamed duplicate node '" << name << "' to '" << new_name << "'");
                 }
             }
         }
