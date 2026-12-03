@@ -10,6 +10,7 @@
 #include "openvino/core/except.hpp"
 #include "openvino/core/type/element_type.hpp"
 #include "openvino/core/type/float16.hpp"
+#include "selective_build.h"
 #include "utils/general_utils.h"
 #include "utils/plain_tensor.hpp"
 
@@ -1874,6 +1875,23 @@ static void mha_single_token_kernel(const ov::intel_cpu::PlainTensor& query,
     });
 }
 
+// Mixed key/value cache dispatch on the query precision, through OV_SWITCH so that selective builds can drop the
+// specializations they don't use.
+template <typename F>
+struct MhaMixedCacheContext {
+    const F& run;
+    bool executed = false;
+};
+
+template <typename T>
+struct MhaMixedCacheExecute {
+    template <typename F>
+    void operator()(MhaMixedCacheContext<F>& ctx) const {
+        ctx.run(T{});
+        ctx.executed = true;
+    }
+};
+
 void mha_single_token(const ov::intel_cpu::PlainTensor& query,
                       const ov::intel_cpu::PlainTensor& present_key,
                       const ov::intel_cpu::PlainTensor& present_value,
@@ -1905,9 +1923,17 @@ void mha_single_token(const ov::intel_cpu::PlainTensor& query,
                         present_key.get_precision(),
                         "/",
                         present_value.get_precision());
-        auto run = [&](auto q_type, auto acc_type) {
+        auto run = [&](auto q_type) {
             using T = decltype(q_type);
-            using T3 = decltype(acc_type);
+#if defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+            using T3 = std::conditional_t<std::is_same_v<T, ov::float16>, ov::float16, float>;
+            if constexpr (std::is_same_v<T, ov::float16>) {
+                OPENVINO_ASSERT(!(u8_key && quant_key_by_channel),
+                                "Unsupported precision: u8 key cache quantized by channel");
+            }
+#else
+            using T3 = float;
+#endif
             if (u8_key) {
                 mha_single_token_kernel<T, uint8_t, T3, T>(query,
                                                            present_key,
@@ -1952,23 +1978,28 @@ void mha_single_token(const ov::intel_cpu::PlainTensor& query,
                                                            cpu_parallel);
             }
         };
-        if (query.get_precision() == ov::element::f32) {
-            run(float{}, float{});
-        } else if (query.get_precision() == ov::element::f16) {
-#if defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
-            OPENVINO_ASSERT(!(u8_key && quant_key_by_channel),
-                            "Unsupported precision: u8 key cache quantized by channel");
-            run(ov::float16{}, ov::float16{});
+        MhaMixedCacheContext<decltype(run)> ctx{run};
+        {
+            // SELECTIVE_BUILD_ANALYZER builds: OV_SWITCH pastes SWITCH_intel_cpu, declared only in ov::intel_cpu.
+            using namespace ov::intel_cpu;
+#if defined(OPENVINO_ARCH_ARM64)
+            OV_SWITCH(intel_cpu,
+                      MhaMixedCacheExecute,
+                      ctx,
+                      query.get_precision(),
+                      OV_CASE(ov::element::f32, float),
+                      OV_CASE(ov::element::f16, ov::float16))
 #else
-            run(ov::float16{}, float{});
+            OV_SWITCH(intel_cpu,
+                      MhaMixedCacheExecute,
+                      ctx,
+                      query.get_precision(),
+                      OV_CASE(ov::element::f32, float),
+                      OV_CASE(ov::element::f16, ov::float16),
+                      OV_CASE(ov::element::bf16, ov::bfloat16))
 #endif
-#if !defined(OPENVINO_ARCH_ARM64)
-        } else if (query.get_precision() == ov::element::bf16) {
-            run(ov::bfloat16{}, float{});
-#endif
-        } else {
-            OPENVINO_THROW("Unsupported precision: ", query.get_precision());
         }
+        OPENVINO_ASSERT(ctx.executed, "Unsupported precision: ", query.get_precision());
         return;
     }
 
