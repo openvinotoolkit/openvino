@@ -37,6 +37,7 @@
 #include "openvino/util/mmap_object.hpp"
 #include "pyramid_attention.hpp"
 #include "spatial.hpp"
+#include "unit_test_utils/mocks/openvino/runtime/mock_icore.hpp"
 #include "weights_bank.hpp"
 
 using ov::test::npuw::ModelBuilder;
@@ -74,7 +75,7 @@ void expect_serialize_valid(const Gather& hg,
     auto& closure = ov::npuw::CompiledModelDescTestAccessor::closure(writer);
     closure.get().closure.resize(closure_size);
     closure.get().closure_uid.resize(closure_size, -1);
-    closure.get().is_remote.resize(closure_size, false);
+    closure.get().is_remote.assign(closure_size, false);
 
     std::stringstream ss;
     auto stream = Stream::writer(ss);
@@ -105,6 +106,25 @@ void expect_serialize_throws(const Gather& hg,
     auto stream = Stream::writer(ss);
     writer.serialize(stream, {});
 }
+
+class MockRemoteContext : public ov::IRemoteContext {
+    std::string m_name;
+
+public:
+    MockRemoteContext(std::string name) : m_name(std::move(name)) {}
+    const std::string& get_device_name() const override {
+        return m_name;
+    }
+    MOCK_METHOD(ov::SoPtr<ov::ITensor>,
+                create_host_tensor,
+                (const ov::element::Type type, const ov::Shape& shape),
+                (override));
+    MOCK_METHOD(const ov::AnyMap&, get_property, (), (const, override));
+    MOCK_METHOD(ov::SoPtr<ov::IRemoteTensor>,
+                create_tensor,
+                (const ov::element::Type&, const ov::Shape&, const ov::AnyMap&),
+                (override));
+};
 
 class SerializationNullPlugin final : public ov::IPlugin {
 public:
@@ -595,6 +615,10 @@ void expect_host_flash_attention_equal(const ov::npuw::compiled::HostFlashAttent
     EXPECT_EQ(lhs._sdpa_indices.present_key, rhs._sdpa_indices.present_key);
     EXPECT_EQ(lhs._sdpa_indices.present_value, rhs._sdpa_indices.present_value);
     EXPECT_EQ(lhs._sdpa_indices.attention_mask, rhs._sdpa_indices.attention_mask);
+    EXPECT_EQ(lhs._sdpa_indices.past_key_scale_blocks, rhs._sdpa_indices.past_key_scale_blocks);
+    EXPECT_EQ(lhs._sdpa_indices.past_key_zp_blocks, rhs._sdpa_indices.past_key_zp_blocks);
+    EXPECT_EQ(lhs._sdpa_indices.past_value_scale_blocks, rhs._sdpa_indices.past_value_scale_blocks);
+    EXPECT_EQ(lhs._sdpa_indices.past_value_zp_blocks, rhs._sdpa_indices.past_value_zp_blocks);
     EXPECT_EQ(lhs._tile_input_indices.q, rhs._tile_input_indices.q);
     EXPECT_EQ(lhs._tile_input_indices.k, rhs._tile_input_indices.k);
     EXPECT_EQ(lhs._tile_input_indices.v, rhs._tile_input_indices.v);
@@ -602,6 +626,10 @@ void expect_host_flash_attention_equal(const ov::npuw::compiled::HostFlashAttent
     EXPECT_EQ(lhs._tile_input_indices.acc, rhs._tile_input_indices.acc);
     EXPECT_EQ(lhs._tile_input_indices.max, rhs._tile_input_indices.max);
     EXPECT_EQ(lhs._tile_input_indices.d, rhs._tile_input_indices.d);
+    EXPECT_EQ(lhs._tile_input_indices.k_scale, rhs._tile_input_indices.k_scale);
+    EXPECT_EQ(lhs._tile_input_indices.k_zp, rhs._tile_input_indices.k_zp);
+    EXPECT_EQ(lhs._tile_input_indices.v_scale, rhs._tile_input_indices.v_scale);
+    EXPECT_EQ(lhs._tile_input_indices.v_zp, rhs._tile_input_indices.v_zp);
     EXPECT_EQ(lhs._tile_output_indices.acc, rhs._tile_output_indices.acc);
     EXPECT_EQ(lhs._tile_output_indices.max, rhs._tile_output_indices.max);
     EXPECT_EQ(lhs._tile_output_indices.d, rhs._tile_output_indices.d);
@@ -638,6 +666,19 @@ void expect_lazy_tensor_transform_types_equal(const ov::npuw::weights::LazyTenso
     for (std::size_t i = 0; i < expected_transforms.size(); ++i) {
         EXPECT_EQ(expected_transforms[i].index(), actual_transforms[i].index());
     }
+}
+
+std::shared_ptr<ov::MockICore> make_host_tensor_core() {
+    auto core = std::make_shared<testing::NiceMock<ov::MockICore>>();
+    ON_CALL(*core, get_default_context(testing::_)).WillByDefault([](const std::string& device) {
+        auto ctx = std::make_shared<testing::NiceMock<MockRemoteContext>>(device);
+        ON_CALL(*ctx, create_host_tensor(testing::_, testing::_))
+            .WillByDefault([](const ov::element::Type type, const ov::Shape& shape) {
+                return ov::make_tensor(type, shape);
+            });
+        return ctx;
+    });
+    return core;
 }
 
 }  // namespace
@@ -1173,6 +1214,42 @@ TEST(SerializationTest, OVTypes_HostFlashAttention) {
     read(ss, res);
 
     expect_host_flash_attention_equal(var, res);
+}
+
+// int8-compressed past KV: the scale / zero-point block indices and the dequantization inputs of the regular
+// tile survive the round trip, including the kNoInput marker of an absent (symmetric) zero-point.
+TEST(SerializationTest, OVTypes_HostFlashAttention_CompressedKV) {
+    using namespace ov::npuw::s11n;
+
+    ov::npuw::compiled::HostFlashAttention var;
+    var._sdpa_attention_info._query_size = 8;
+    var._sdpa_attention_info._context_size = 32;
+    var._sdpa_attention_info._k_seq_dim = 2;
+    var._sdpa_attention_info._v_seq_dim = 3;
+    var._sdpa_attention_info._sdpa_indices = {3, {4, 5}, {6, 7}, 8, 9, 10};
+    var._sdpa_attention_info._sdpa_indices.past_key_scale_blocks = {11, 12};
+    var._sdpa_attention_info._sdpa_indices.past_key_zp_blocks = {13, 14};
+    var._sdpa_attention_info._sdpa_indices.past_value_scale_blocks = {15, 16};
+    var._sdpa_attention_info._tile_input_indices = {0, 1, 2, 3, 4, 5, 6};
+    var._sdpa_attention_info._tile_input_indices.k_scale = 7;
+    var._sdpa_attention_info._tile_input_indices.k_zp = 8;
+    var._sdpa_attention_info._tile_input_indices.v_scale = 9;
+    var._sdpa_attention_info._tile_output_indices = {0, 1, 2};
+    var._past_tile_size = 8;
+    var._final_tile_size = 8;
+    var._can_use_tensor_view = true;
+
+    ov::npuw::compiled::HostFlashAttention res;
+
+    std::stringstream ss;
+
+    write(ss, var);
+    read(ss, res);
+
+    expect_host_flash_attention_equal(var, res);
+    EXPECT_EQ(res._sdpa_attention_info._tile_input_indices.v_zp, ov::npuw::compiled::HostFlashAttentionInfo::kNoInput);
+    EXPECT_TRUE(res._sdpa_attention_info._sdpa_indices.past_value_zp_blocks.empty());
+    EXPECT_EQ(res._sdpa_attention_info.quant_input_count(), 3u);
 }
 
 /**
@@ -1774,8 +1851,7 @@ TEST(SerializationTest, OVTypes_LazyTensor_concat_permute_convert_roundtrip) {
 TEST(SerializationTest, OVTypes_LazyTensor_subtract128_roundtrip) {
     using namespace ov::npuw::s11n;
 
-    auto constant = make_weightless_constant<uint8_t>(ov::element::u8, ov::Shape{2, 3},
-                                                       {0, 1, 127, 128, 254, 255}, 0);
+    auto constant = make_weightless_constant<uint8_t>(ov::element::u8, ov::Shape{2, 3}, {0, 1, 127, 128, 254, 255}, 0);
     auto var = ov::npuw::weights::LazyTensor(constant).subtract_128();
     ov::npuw::weights::LazyTensor res;
     const auto expected = var.eval();
@@ -1877,6 +1953,97 @@ TEST(SerializationTest, OVTypes_WeightsBank_cpu_roundtrip) {
 
     expect_tensors_equal(var.get(uid0, "CPU"), res.get(uid0, "CPU"));
     expect_tensors_equal(var.get(uid1, "CPU"), res.get(uid1, "CPU"));
+}
+
+TEST(SerializationTest, WeightsBank_RejectsOutOfRangeUid) {
+    for (const int64_t bad_uid : {int64_t{-1}, std::numeric_limits<int64_t>::max()}) {
+        std::stringstream ss;
+        auto w = ov::npuw::orc::Stream::writer(ss);
+        std::size_t bank_size = 1, storage_size = 1;
+        std::string device = "CPU";
+        int64_t uid = bad_uid;
+        w & bank_size & device & storage_size & uid;
+        ov::npuw::weights::Bank res(nullptr, "", "bad");
+        OV_EXPECT_THROW(ov::npuw::s11n::read(ss, res), ov::Exception, testing::HasSubstr("weights bank uid"));
+    }
+}
+
+TEST(SerializationTest, WeightsBank_RejectsDuplicatedUid) {
+    using namespace ov::npuw::s11n;
+
+    auto first = make_weightless_constant<float>(ov::element::f32, ov::Shape{2}, {1.0f, 2.0f}, 0);
+    auto second = make_weightless_constant<float>(ov::element::f32, ov::Shape{2}, {3.0f, 4.0f}, first->get_byte_size());
+
+    auto mock_core = make_host_tensor_core();
+
+    ov::npuw::weights::Bank var(nullptr, "CPU", "test-bank");
+    std::ignore = var.registerLT(ov::npuw::weights::LazyTensor(first), "CPU");
+    std::ignore = var.registerLT(ov::npuw::weights::LazyTensor(second), "CPU");
+    var.evaluate_and_allocate();
+
+    std::stringstream tmp;
+    write(tmp, var);
+
+    ov::npuw::weights::Bank res(mock_core, "", "restored-bank");
+    read(tmp, res);
+
+    auto legacy_blob = tmp.str();
+    const auto pos = legacy_blob.find("CPU");
+    ASSERT_NE(pos, std::string::npos);
+    legacy_blob.replace(pos, 3, "NPU");
+
+    std::stringstream ss(legacy_blob);
+    OV_EXPECT_THROW(read(ss, res), ov::Exception, testing::HasSubstr("Malformed blob: duplicate weights bank uid"));
+}
+
+TEST(SerializationTest, WeightsBank_LegacyNpuKey_Restore) {
+    using namespace ov::npuw::s11n;
+
+    auto first = make_weightless_constant<float>(ov::element::f32, ov::Shape{2}, {1.0f, 2.0f}, 0);
+    auto second = make_weightless_constant<float>(ov::element::f32, ov::Shape{2}, {3.0f, 4.0f}, first->get_byte_size());
+    auto third = make_weightless_constant<float>(ov::element::f32,
+                                                 ov::Shape{2},
+                                                 {5.0f, 6.0f},
+                                                 first->get_byte_size() + second->get_byte_size());
+
+    auto mock_core = make_host_tensor_core();
+
+    ov::npuw::weights::Bank old_bank(nullptr, "CPU", "old");
+    const auto uid0 = old_bank.registerLT(ov::npuw::weights::LazyTensor(first), "CPU");
+    const auto uid1 = old_bank.registerLT(ov::npuw::weights::LazyTensor(second), "CPU");
+    old_bank.evaluate_and_allocate();
+
+    std::stringstream tmp;
+    write(tmp, old_bank);
+    auto legacy_blob = tmp.str();
+    const auto pos = legacy_blob.find("CPU");
+    ASSERT_NE(pos, std::string::npos);
+    legacy_blob.replace(pos, 3, "NPU");
+
+    for (const std::string alloc : {"", "NPU"}) {
+        ov::npuw::weights::Bank res(mock_core, alloc, "restored-bank");
+        std::stringstream ss(legacy_blob);
+        read(ss, res);
+
+        for (const std::string dev : {"NPU", "NPU.0", "NPU.1"}) {
+            expect_tensors_equal(old_bank.get(uid0, "CPU"), res.get(uid0, dev));
+            expect_tensors_equal(old_bank.get(uid1, "CPU"), res.get(uid1, dev));
+        }
+        if (alloc.empty()) {
+            EXPECT_THROW(res.get(uid0, "GPU"), ov::Exception);
+            const auto uid_other = res.registerLT(ov::npuw::weights::LazyTensor(third), "NPU.0");
+            res.evaluate_and_allocate();
+            OV_EXPECT_THROW(res.get(uid_other, "NPU.1"), ov::Exception, testing::HasSubstr("has no storage"));
+        }
+
+        const auto uid_new = res.registerLT(ov::npuw::weights::LazyTensor(third), "NPU.1");
+        EXPECT_NE(uid_new, uid0);
+        EXPECT_NE(uid_new, uid1);
+        res.evaluate_and_allocate();
+        expect_tensors_equal(old_bank.get(uid0, "CPU"), res.get(uid0, "NPU.1"));
+        expect_tensors_equal(old_bank.get(uid1, "CPU"), res.get(uid1, "NPU.1"));
+        expect_tensors_equal(ov::npuw::weights::LazyTensor(third).eval(), res.get(uid_new, "NPU.1"));
+    }
 }
 
 TEST(SerializationTest, AllSentinelsPass) {
@@ -2076,6 +2243,39 @@ TEST(SerializationTest, BlockKVHFAAllowsSmallerCompiledModel) {
     EXPECT_NO_THROW(ov::npuw::CompiledModelDescTestAccessor::validate_submodels(submodels));
 }
 
+TEST(SerializationTest, BlockKVHFAFuncallUsesFunctionBodyBehavior) {
+    auto plugin = std::make_shared<NullPlugin>();
+    auto model = make_validation_model(7);
+    auto body = ov::npuw::CompiledModelDescTestAccessor::make();
+    ov::npuw::CompiledModelDescTestAccessor::compiled_model(body) =
+        ov::SoPtr<ov::ICompiledModel>{std::make_shared<MockSubCompiledModel>(model, plugin, ov::AnyMap{}), {}};
+    body.replaced_by = 0;
+    ov::npuw::CompiledModelDescTestAccessor::param_base(body) = 18;
+    ov::npuw::v1::subgraphs::RuntimeBehaviorSpec behavior;
+    behavior.handles_function_prologue = true;
+    body.pipeline.runtime_behavior = std::move(behavior);
+
+    auto hfa = std::make_shared<ov::npuw::compiled::HostFlashAttention>();
+    auto& sdpa_indices = hfa->_sdpa_attention_info._sdpa_indices;
+    sdpa_indices.past_key_blocks = {0, 2};
+    sdpa_indices.past_value_blocks = {1, 3};
+    ov::npuw::attn::put_compiled_hfa(body.pipeline.context, hfa);
+
+    auto funcall = ov::npuw::CompiledModelDescTestAccessor::make();
+    funcall.replaced_by = 0;
+    ov::npuw::CompiledModelDescTestAccessor::param_base(funcall) = 18;
+
+    ov::npuw::CompiledModelDescTestAccessor::SubmodelVec submodels;
+    submodels.push_back(std::move(body));
+    submodels.push_back(std::move(funcall));
+    EXPECT_NO_THROW(ov::npuw::CompiledModelDescTestAccessor::validate_submodels(submodels));
+
+    sdpa_indices.past_key_blocks = {0};
+    sdpa_indices.past_value_blocks = {1};
+    ov::npuw::CompiledModelDescTestAccessor::param_base(submodels[0]) = 0;
+    EXPECT_THROW(ov::npuw::CompiledModelDescTestAccessor::validate_submodels(submodels), ov::Exception);
+}
+
 TEST(SerializationTest, FuncallSubmodelValidHostGatherPasses) {
     auto plugin = std::make_shared<NullPlugin>();
     auto model = make_validation_model(8);
@@ -2222,7 +2422,7 @@ TEST(SerializationTest, FuncallSubmodelNegativeGatherIndexFails) {
     auto& closure = ov::npuw::CompiledModelDescTestAccessor::closure(desc);
     closure.get().closure.resize(4);
     closure.get().closure_uid.resize(4, -1);
-    closure.get().is_remote.resize(4, false);
+    closure.get().is_remote.assign(4, false);
 
     std::stringstream ss;
     auto stream = Stream::writer(ss);
@@ -2239,7 +2439,7 @@ TEST(SerializationTest, FuncallSubmodelHostGatherSrcIdxOutOfClosureFails) {
     auto& closure = ov::npuw::CompiledModelDescTestAccessor::closure(desc);
     closure.get().closure.resize(4);
     closure.get().closure_uid.resize(4, -1);
-    closure.get().is_remote.resize(4, false);
+    closure.get().is_remote.assign(4, false);
 
     std::stringstream ss;
     auto stream = Stream::writer(ss);
