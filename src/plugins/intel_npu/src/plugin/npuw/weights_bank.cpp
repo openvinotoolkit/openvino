@@ -398,8 +398,10 @@ bool Bank::is_remote(int64_t uid) const {
     return false;
 }
 
-void Bank::serialize(ov::npuw::orc::Stream& stream, bool preserve_views) {
+void Bank::serialize(ov::npuw::orc::Stream& stream, ov::npuw::orc::Version version) {
     NPUW_ASSERT(stream.output() && "Bank::serialize must use an output stream");
+    OPENVINO_ASSERT(version == 0u || version == 1u, "Unsupported weights bank serialization version ", version);
+    const bool preserve_views = version >= 1u;
     LOG_INFO("Serializing weights bank...");
     LOG_BLOCK();
 
@@ -413,8 +415,8 @@ void Bank::serialize(ov::npuw::orc::Stream& stream, bool preserve_views) {
     if (preserve_views) {
         // The reserved bank count distinguishes this payload from the frozen v0 layout.
         std::size_t marker = std::numeric_limits<std::size_t>::max();
-        std::uint16_t version = 1;
-        stream & marker & version;
+        std::uint16_t payload_version = 1;
+        stream & marker & payload_version;
     }
     std::size_t bank_size = m_device_banks.size();
     stream & bank_size;
@@ -534,8 +536,24 @@ bool Bank::supports_reshape_views(const std::string& device) const {
     return allocation_device(device) != "CPU";
 }
 
-ov::npuw::orc::Version Bank::serialization_version(bool ensure_compatibility) {
-    return ensure_compatibility ? 0u : kOrcVersion;
+ov::npuw::orc::Version Bank::serialization_version(int32_t requested_version, bool ensure_compatibility) {
+    OPENVINO_ASSERT(requested_version == -1 || requested_version == 0 || requested_version == 1,
+                    "Unsupported NPUW_BANK_COMPATIBILITY_VERSION: ",
+                    requested_version);
+    OPENVINO_ASSERT(!ensure_compatibility || requested_version <= 0,
+                    "NPUW_ENSURE_COMPATIBILITY requires weights bank version 0");
+    return requested_version == -1 ? (ensure_compatibility ? 0u : kOrcVersion)
+                                   : static_cast<ov::npuw::orc::Version>(requested_version);
+}
+
+LazyTensor Bank::prepare_tensor(const LazyTensor& tensor,
+                                const std::string& device,
+                                ov::npuw::orc::Version compatibility_version) const {
+    OPENVINO_ASSERT(compatibility_version == 0u || compatibility_version == 1u,
+                    "Unsupported weights bank compatibility version ",
+                    compatibility_version);
+    return compatibility_version >= 1u && supports_reshape_views(device) ? tensor.canonicalize_constant_shape()
+                                                                         : tensor;
 }
 
 void Bank::deserialize(ov::npuw::orc::Stream& stream, std::optional<ov::npuw::orc::Version> expected_version) {

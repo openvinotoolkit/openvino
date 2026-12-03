@@ -238,6 +238,22 @@ TEST_F(WeightsBankAliasTest, ReshapeViewPolicyUsesTheBanksAllocationDevice) {
     EXPECT_TRUE(m_bank->supports_reshape_views("NPU"));
 }
 
+TEST_F(WeightsBankAliasTest, BankCompatibilityVersionControlsReshapePreparation) {
+    const auto tensor = LazyTensor(make_u8_const(ov::Shape{4, 8}));
+    EXPECT_EQ(Bank::serialization_version(-1, false), 1u);
+    EXPECT_EQ(Bank::serialization_version(-1, true), 0u);
+    EXPECT_EQ(Bank::serialization_version(0, false), 0u);
+    EXPECT_EQ(Bank::serialization_version(0, true), 0u);
+    EXPECT_EQ(Bank::serialization_version(1, false), 1u);
+    EXPECT_THROW(Bank::serialization_version(1, true), ov::Exception);
+    EXPECT_THROW(Bank::serialization_version(-2, false), ov::Exception);
+    EXPECT_THROW(Bank::serialization_version(2, false), ov::Exception);
+    EXPECT_EQ(m_bank->prepare_tensor(tensor, "NPU", 0), tensor);
+    EXPECT_NE(m_bank->prepare_tensor(tensor, "NPU", 1), tensor);
+    EXPECT_EQ(m_bank->prepare_tensor(tensor, "CPU", 1), tensor);
+    EXPECT_THROW(m_bank->prepare_tensor(tensor, "NPU", 2), ov::Exception);
+}
+
 TEST_F(WeightsBankAliasTest, RejectMalformedEmbeddedConstantsBeforeRegistration) {
     struct TestCase {
         const char* name;
@@ -617,6 +633,14 @@ TEST_F(WeightsBankAliasTest, SharedContextRoundTripPreservesReshapedViews) {
     ASSERT_EQ(m_context->host_allocations(), 1u);
     ASSERT_EQ(original.get(first_uid, "NPU").data(), original.get(second_uid, "NPU").data());
     ASSERT_EQ(context->m_runtime_sources.size(), 3u);
+    const auto first_buffer = original.request_shared_weight_source_buffer(first_uid, ov::element::u8, {4, 8}, "NPU");
+    const auto second_buffer =
+        original.request_shared_weight_source_buffer(second_uid, ov::element::u8, {2, 16}, "NPU");
+    ASSERT_TRUE(first_buffer);
+    ASSERT_TRUE(second_buffer);
+    EXPECT_EQ(first_buffer->get_ptr(), original.get(first_uid, "NPU").data());
+    EXPECT_EQ(second_buffer->get_ptr(), first_buffer->get_ptr());
+    EXPECT_EQ(original.get(second_uid, "NPU").get_shape(), (ov::Shape{2, 16}));
 
     std::stringstream serialized;
     ov::npuw::s11n::write(serialized, original);
