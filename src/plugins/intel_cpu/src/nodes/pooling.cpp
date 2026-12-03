@@ -609,7 +609,18 @@ bool Pooling::created() const {
 }
 
 bool Pooling::canFuse(const NodePtr& node) const {
+    // The oneDNN reference pooling applies a fused FakeQuantize twice. A dilated pooling always runs on it, because
+    // neither the x64 jit pooling nor ACL pooling supports dilation, so the FakeQuantize stays a separate node.
+    if (std::any_of(poolingAttrs.dilation.begin(), poolingAttrs.dilation.end(), [](const ptrdiff_t d) {
+            return d != 1;
+        })) {
+        return false;
+    }
 #if defined(OV_CPU_WITH_ACL)
+    // A 5D pooling is never assigned to ACL (see getSupportedDescriptors), so it runs on the oneDNN reference pooling.
+    if (getInputShapeAtPort(0).getRank() == 5) {
+        return false;
+    }
     // ACL int8 pooling takes a single destination scale and zero point, so only a per-tensor FakeQuantize whose
     // output scale/shift folds into them can be fused (see AclPoolingExecutor::init).
     if (const auto* fq = dynamic_cast<const FakeQuantize*>(node.get())) {
