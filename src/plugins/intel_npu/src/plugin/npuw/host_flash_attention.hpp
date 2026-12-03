@@ -18,6 +18,20 @@
 namespace ov {
 namespace npuw {
 
+constexpr const char* NPUW_HFA_HOST_MASK_RT_KEY = "npuw_hfa_host_mask";
+constexpr const char* NPUW_HFA_HOST_MASK_WINDOW_RT_KEY = "npuw_hfa_host_mask_window";
+enum class HFAHostMaskKind : uint8_t { Causal };
+
+// Accept F1 indexed causal, F2 indexed causal with window bounds, F3 padded indexed causal,
+// F4a/F4b triangle plus padding (F4b has a redundant lower bound), and F5 additive triangle plus padding.
+// Shapes must be static. The attention_mask row must be binary.
+// Past [0,h) must be contiguous and fully visible. Zeros in the stored row are not honoured.
+// F2 requires h+Q<=W and max(position_ids)<W at runtime. Unknown forms reject.
+// The replacement row -> Reshape -> Convert is valid only after SDPA conversion to HFA.
+// Host fill writes -65504 for hidden columns.
+bool replace_hfa_host_mask(const std::shared_ptr<ov::Model>& model, bool enabled, bool optimize_v_tensors = true);
+bool has_hfa_host_mask(const std::shared_ptr<ov::Model>& model);
+
 // HFA Tile Model input tensor identifiers
 // Represents the input layout for Host Flash Attention tile models
 // Input names: [past_acc, past_max, past_d, k_tile, v_tile, q, mask_tile]
@@ -88,6 +102,9 @@ struct HostFlashAttention {
     // Tiled model for flash attention execution (regular tiles)
     std::shared_ptr<ov::Model> _tile_model;
     std::shared_ptr<ov::Model> _masked_tile_model;
+    bool _host_mask = false;
+    HFAHostMaskKind _host_mask_kind = HFAHostMaskKind::Causal;
+    int64_t _host_mask_window = 0;
 
     // Final tiled model for flash attention execution (with division and transpose)
     std::shared_ptr<ov::Model> _final_tile_model;
@@ -222,6 +239,9 @@ struct HostFlashAttention {
     // Compiled tile model for NPU execution (regular tiles)
     ov::SoPtr<ov::ICompiledModel> _compiled_tile_model;
     ov::SoPtr<ov::ICompiledModel> _compiled_masked_tile_model;
+    bool _host_mask = false;
+    HFAHostMaskKind _host_mask_kind = HFAHostMaskKind::Causal;
+    int64_t _host_mask_window = 0;
 
     // Compiled FINAL tile model for NPU execution (with division and transpose)
     ov::SoPtr<ov::ICompiledModel> _compiled_final_tile_model;
@@ -273,6 +293,32 @@ struct HostFlashAttention {
 namespace runtime {
 namespace host_flash_attention {
 
+struct HostMaskTileKey {
+    ov::element::Type dtype;
+    size_t query_size = 0;
+    size_t rows = 0;
+    size_t columns = 0;
+    bool final = false;
+    size_t begin = 0;
+    size_t end = 0;
+    bool past_has_visible_column = true;
+
+    bool operator==(const HostMaskTileKey& other) const;
+};
+
+HostMaskTileKey make_host_mask_tile_key(size_t history,
+                                        size_t offset,
+                                        size_t tile_length,
+                                        size_t query_size,
+                                        size_t rows,
+                                        const ov::element::Type& dtype);
+HostMaskTileKey make_host_mask_tile_key(const ov::ITensor& row,
+                                        size_t query_size,
+                                        size_t rows,
+                                        const ov::element::Type& dtype,
+                                        bool past_has_visible_column);
+void fill_host_mask_tile(const HostMaskTileKey& key, const ov::SoPtr<ov::ITensor>& tile);
+
 // Key for HFA tiled attention mask cache
 struct HFATileMaskKey {
     ov::SoPtr<ov::ITensor> mask_tensor;  // Original mask tensor
@@ -320,6 +366,10 @@ struct HFARuntimeContext {
     /// FINAL tile call per run() so a single buffer suffices).
     ov::SoPtr<ov::ITensor> m_final_mask_tile_buffer;
     ov::SoPtr<ov::ITensor> m_masked_mask_tile_buffer;
+    std::optional<HostMaskTileKey> m_final_host_mask_key;
+    std::optional<HostMaskTileKey> m_masked_host_mask_key;
+
+    ov::SoPtr<ov::ITensor> get_host_mask_tile(const HostMaskTileKey& key);
 
     // ============================================================================
     // State Double-Buffering Optimization
@@ -344,6 +394,8 @@ struct HFARuntimeContext {
         m_mask_tile_buffers.clear();
         m_final_mask_tile_buffer = {};
         m_masked_mask_tile_buffer = {};
+        m_final_host_mask_key.reset();
+        m_masked_host_mask_key.reset();
 
         // _tile_input_indices.mask is built from final_tile_model only (see
         // build_tile_param_mapping), but create_hfa_tile_model always places the first 6 params
@@ -543,16 +595,26 @@ public:
 class PositionIDs final : public Selector {
     std::size_t _position_ids_idx = 0u;
     int64_t _current_length = 0;
+    int64_t _max_position = 0;
+    bool _track_max_position = false;
     std::size_t _original_query_length = 0u;  // original query length before PropagateSliceUp
 
     std::reference_wrapper<const ov::ISyncInferRequest> _rq;
 
-    PositionIDs(std::size_t param_idx, std::size_t original_query_length, const ov::ISyncInferRequest& rq);
+    PositionIDs(std::size_t param_idx,
+                std::size_t original_query_length,
+                const ov::ISyncInferRequest& rq,
+                bool track_max_position);
     void prepare(int64_t past_len) override;
     int64_t context_length() const override;
 
 public:
-    static Selector::Ptr find(std::size_t original_query_length, const ov::ISyncInferRequest& rq);
+    static Selector::Ptr find(std::size_t original_query_length,
+                              const ov::ISyncInferRequest& rq,
+                              bool track_max_position = false);
+    int64_t max_position() const {
+        return _max_position;
+    }
 };
 
 // Define execution selection based on the history size alone. For a plain compiled model with no
