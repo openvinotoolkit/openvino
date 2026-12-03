@@ -154,6 +154,12 @@ bool is_valid_longrope_frequency_concat(const std::shared_ptr<ov::Node>& input) 
     return axis == rank.get_length() - 1;
 }
 
+// The cache gathers with the position_ids Parameter directly, so a Reshape on it must keep its shape.
+bool is_identity_reshape(const std::shared_ptr<ov::Node>& node) {
+    const auto& input_shape = node->get_input_partial_shape(0);
+    return input_shape.is_static() && input_shape == node->get_output_partial_shape(0);
+}
+
 void replaceSinCosByCache(int max_prompt_len, const ov::OutputVector& cache, const pre_compute::RopePatternDesc* rpe) {
     auto inv_freq_size = ov::shape_size(rpe->matched_inv_freq->get_shape());
 
@@ -240,7 +246,10 @@ ov::npuw::patterns::pre_compute::RopePatternLLama2::RopePatternLLama2() : matche
     // back to matching inv_freq_convert's output directly, see Optional's "match by 1st input").
     auto broadcast = opp::optional<ov::op::v3::Broadcast>({inv_freq_convert, concat_1});
     auto position_ids = opp::wrap_type<ov::op::v0::Parameter>();
-    auto unsqueeze = opp::wrap_type<ov::op::v0::Unsqueeze>({position_ids, opp::wrap_type<ov::op::v0::Constant>()});
+    auto position_reshape =
+        opp::optional<ov::op::v1::Reshape>({position_ids, opp::wrap_type<ov::op::v0::Constant>()},
+                                           opp::op::Predicate(is_identity_reshape, "is_identity_reshape"));
+    auto unsqueeze = opp::wrap_type<ov::op::v0::Unsqueeze>({position_reshape, opp::wrap_type<ov::op::v0::Constant>()});
     auto convert = opp::wrap_type<ov::op::v0::Convert>({unsqueeze});
     auto matmul = opp::wrap_type<ov::op::v0::MatMul>({broadcast, convert});
     auto transpose = opp::wrap_type<ov::op::v1::Transpose>({matmul, opp::any_input()});
