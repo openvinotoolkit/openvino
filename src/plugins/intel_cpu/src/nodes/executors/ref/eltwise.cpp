@@ -307,10 +307,11 @@ void EltwiseRefExecutor<T, Enable>::exec(const jit_eltwise_call_args_ptrs& args_
                                          const CpuParallelPtr& cpu_parallel) {
     if constexpr (std::is_integral_v<T>) {
         const bool integerClamp = this->m_opData.algo == Algorithm::EltwiseClamp;
-        if (integerClamp ? this->m_inputNum != 1
-                         : ((this->m_opData.algo != Algorithm::EltwiseDivide && !isComparisonAlgorithm(this->m_opData.algo) &&
-                             !(std::is_same_v<T, int32_t> && isIntegerArithmeticAlgorithm(this->m_opData.algo))) ||
-                            this->m_inputNum != 2)) {
+        if (integerClamp
+                ? this->m_inputNum != 1
+                : ((this->m_opData.algo != Algorithm::EltwiseDivide && !isComparisonAlgorithm(this->m_opData.algo) &&
+                    !(std::is_same_v<T, int32_t> && isIntegerArithmeticAlgorithm(this->m_opData.algo))) ||
+                   this->m_inputNum != 2)) {
             OPENVINO_THROW("Unsupported integer Eltwise reference operation or fused inputs");
         }
         const auto clampBound = [](double bound) {
@@ -340,10 +341,11 @@ void EltwiseRefExecutor<T, Enable>::exec(const jit_eltwise_call_args_ptrs& args_
                     const auto left = static_cast<Unsigned>(src_f[0]);
                     const auto right = static_cast<Unsigned>(src_f[1]);
                     const auto difference = static_cast<Unsigned>(left - right);
-                    const Unsigned value = this->m_opData.algo == Algorithm::EltwiseAdd ? left + right
+                    const Unsigned value = this->m_opData.algo == Algorithm::EltwiseAdd        ? left + right
                                            : this->m_opData.algo == Algorithm::EltwiseSubtract ? difference
-                                           : this->m_opData.algo == Algorithm::EltwiseMultiply ? left * right
-                                                                                               : difference * difference;
+                                           : this->m_opData.algo == Algorithm::EltwiseMultiply
+                                               ? left * right
+                                               : difference * difference;
                     std::memcpy(dst_ptr_f, &value, sizeof(value));
                     break;
                 }
