@@ -15,14 +15,13 @@ reports what review misses. Treat the analyzer defect classes below as part of t
 The rules have two levels:
 
 - **Mandatory requirements:** correctness, safety, and error-handling rules. Every violation is fixed before merge.
-- **Recommendations:** performance, style, and maintainability preferences. Report them as low findings; they do not
-  block a merge.
+- **Recommendations:** performance, style, and maintainability preferences. Report one only when its consequence is
+  material, as a low finding; it does not block a merge.
 
 ## How to review the code
 
-Read each changed function in full, then walk it with these questions. Report a finding only when the pattern is in
-changed or newly reachable code and the consequence is real: wrong result, crash, leak, avoidable cost on a hot path, or
-an analyzer defect the team would have to fix.
+Read each changed function in full, then walk it with these questions. The evidence rules of `code-review` apply
+to every finding.
 
 1. **Signature and declarations.** For every parameter: is it read, modified, stored, or consumed? Does the type say so
    (`const T&`, `T&`, `T` + move, `T&&`, smart pointer)? For every local: is `auto` deducing a copy where a reference
