@@ -1783,11 +1783,11 @@ void FakeQuantize::executeReference() {
         });
     } else {
         auto* dst = dstMemory->getDataAs<float>();
-    #if defined(OPENVINO_ARCH_X86_64)
+#if defined(OPENVINO_ARCH_X86_64)
         const bool useLogicalOffsets = !ov::with_cpu_x86_avx2();
-    #else
+#else
         const bool useLogicalOffsets = false;
-    #endif
+#endif
         const auto logicalOffset = [](const BlockedMemoryDesc& desc, size_t logicalIndex) {
             const auto& dims = desc.getShape().getStaticDims();
             VectorDims coordinates(dims.size());

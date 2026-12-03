@@ -516,8 +516,8 @@ void Transformations::PreLpt(const std::vector<ov::element::Type>& defaultPrecis
             }
             const auto axes = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {-1});
             const auto expanded = std::make_shared<ov::op::v0::Unsqueeze>(groupNorm->input_value(0), axes);
-            const auto normalized = groupNorm->clone_with_new_inputs(
-                {expanded, groupNorm->input_value(1), groupNorm->input_value(2)});
+            const auto normalized =
+                groupNorm->clone_with_new_inputs({expanded, groupNorm->input_value(1), groupNorm->input_value(2)});
             const auto result = std::make_shared<ov::op::v0::Squeeze>(normalized, axes);
             result->set_friendly_name(groupNorm->get_friendly_name());
             ov::copy_runtime_info(groupNorm, {expanded, normalized, result});
