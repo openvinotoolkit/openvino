@@ -182,10 +182,9 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
 endif()
 
 if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 15)
-    # GCC 15 emits a false-positive -Wstringop-overflow for the bounds-checked raw buffer
-    # patch helpers in npuw/serialization.cpp (deliberately crafted malformed-blob tests).
-    # See src/core/tests/CMakeLists.txt for the same GCC 15 regression hit elsewhere.
-    target_compile_options(${TARGET_NAME} PRIVATE -Wno-stringop-overflow)
+    # GCC 15 false positive in the crafted malformed-blob helpers (npuw/serialization.cpp)
+    target_compile_options(${TARGET_NAME} PRIVATE -Wno-stringop-overflow -Wno-stringop-overread)
+    target_link_options(${TARGET_NAME} PRIVATE -Wno-stringop-overflow -Wno-stringop-overread)
 endif()
 
 install(TARGETS ${TARGET_NAME}
@@ -270,6 +269,7 @@ target_sources(${TARGET_NAME} PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/npuw/moe_executor_test.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/npuw/moe_infer_utils_test.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/npuw/make_tensor_slice_bounds_test.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/npuw/lp_strided_kv_copy_test.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/npuw/moe_topology_test.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/npuw/untangle_weight_converts_test.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/npuw/weights_bank_test.cpp
