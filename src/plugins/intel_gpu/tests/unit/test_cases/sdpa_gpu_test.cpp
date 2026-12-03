@@ -7806,6 +7806,338 @@ INSTANTIATE_TEST_SUITE_P(smoke_sdpa_opt_f32_output_scale_input,
                                            sdpa_opt_f32_output_scale_input_params{-16, false}),
                          sdpa_opt_f32_output_scale_input_test::PrintToStringParamName);
 
+// Covers FP32 P*V accumulation in the multi-token sdpa_opt kernel across full partitions, partial partitions,
+// non-16-aligned KV tails, V_HEAD_SIZE_LEFTOVER, cross-partition rescaling, and both FlashAttention-2 modes.
+// Head 0 exposes FP16 accumulation stagnation (16384 + 4 stagnates in half). Head 1 exposes FP16 chunk /
+// unnormalized partition overflow with cancellation (-2048 x 16, +4096 x 16, plus cross-partition terms exceeding
+// 65504 before final normalization). Head 2 checks random FP16 inputs across the same shape.
+struct sdpa_opt_pv_fp16_accumulation_params {
+    bool flashattn_v2;
+    size_t head_size;
+    size_t seq_q;
+    size_t seq_kv;
+};
+
+class sdpa_opt_pv_fp16_accumulation_test : public ::testing::TestWithParam<sdpa_opt_pv_fp16_accumulation_params> {
+public:
+    static std::string PrintToStringParamName(const testing::TestParamInfo<sdpa_opt_pv_fp16_accumulation_params>& info) {
+        const auto& p = info.param;
+        return std::string(p.flashattn_v2 ? "flashattn_v2" : "no_flashattn_v2") + "_d" + std::to_string(p.head_size) +
+               "_q" + std::to_string(p.seq_q) + "_kv" + std::to_string(p.seq_kv);
+    }
+};
+
+TEST_P(sdpa_opt_pv_fp16_accumulation_test, matches_reference) {
+    const auto& p = GetParam();
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_fp16) {
+        GTEST_SKIP() << "cl_khr_fp16 is not supported.";
+    }
+
+    tests::random_generator rg;
+    rg.set_seed(GET_SUITE_NAME);
+
+    const size_t heads = 3U;
+    const size_t seq_q = p.seq_q;
+    const size_t seq_kv = p.seq_kv;
+    const size_t head_size = p.head_size;
+    const ov::Shape q_shape{1U, heads, seq_q, head_size};
+    const ov::Shape kv_shape{1U, heads, seq_kv, head_size};
+    const layout q_layout(q_shape, data_types::f16, format::bfyx);
+    const layout kv_layout(kv_shape, data_types::f16, format::bfyx);
+
+    auto q_data = rg.generate_random_1d<ov::float16>(q_layout.count(), -2.0f, 2.0f);
+    auto k_data = rg.generate_random_1d<ov::float16>(kv_layout.count(), -2.0f, 2.0f);
+    auto v_data = rg.generate_random_1d<ov::float16>(kv_layout.count(), -2.0f, 2.0f);
+
+    auto q_idx = [&](size_t h, size_t s, size_t d) {
+        return (h * seq_q + s) * head_size + d;
+    };
+    auto kv_idx = [&](size_t h, size_t s, size_t d) {
+        return (h * seq_kv + s) * head_size + d;
+    };
+
+    // Heads 0 and 1 use Q = K = 0 so every key has identical logit 0, isolating P*V accumulation.
+    for (size_t h = 0U; h < 2U; ++h) {
+        for (size_t s = 0U; s < seq_q; ++s) {
+            for (size_t d = 0U; d < head_size; ++d) {
+                q_data[q_idx(h, s, d)] = ov::float16(0.0f);
+            }
+        }
+        for (size_t s = 0U; s < seq_kv; ++s) {
+            for (size_t d = 0U; d < head_size; ++d) {
+                k_data[kv_idx(h, s, d)] = ov::float16(0.0f);
+            }
+        }
+    }
+
+    // Head 0: P*V stagnation in FP16 (16384 + 4 stagnates in half; 128 + 0.03125 stagnates when normalized).
+    for (size_t s = 0U; s < seq_kv; ++s) {
+        const float val = (s == 0U) ? 16384.0f : 4.0f;
+        for (size_t d = 0U; d < head_size; ++d) {
+            const float sign = (d % 2U == 0U) ? 1.0f : -1.0f;
+            v_data[kv_idx(0U, s, d)] = ov::float16(sign * val);
+        }
+    }
+
+    // Head 1: P*V cancellation where 16 positive values sum to 65536 (overflowing FP16) and, for multi-partition
+    // lengths, partition 0 exceeds 65504 before final FlashAttention-2 normalization while the output remains ~256.
+    const size_t part_size = (head_size % 16U == 0U) ? (head_size * 2U) : align_to(head_size, 16U);
+    for (size_t s = 0U; s < seq_kv; ++s) {
+        float val = 0.0f;
+        if (s < 16U) {
+            val = -2048.0f;
+        } else if (s < 32U) {
+            val = 4096.0f;
+        } else if (seq_kv > part_size) {
+            if (s < part_size) {
+                val = 1024.0f;
+            } else if (s < 2U * part_size) {
+                val = -512.0f;
+            } else {
+                val = 256.0f;
+            }
+        }
+        for (size_t d = 0U; d < head_size; ++d) {
+            v_data[kv_idx(1U, s, d)] = ov::float16(val);
+        }
+    }
+
+    auto q_mem = engine.allocate_memory(q_layout);
+    auto k_mem = engine.allocate_memory(kv_layout);
+    auto v_mem = engine.allocate_memory(kv_layout);
+    set_values(q_mem, q_data);
+    set_values(k_mem, k_data);
+    set_values(v_mem, v_data);
+
+    topology topo;
+    topo.add(input_layout("q", q_layout));
+    topo.add(input_layout("k", kv_layout));
+    topo.add(input_layout("v", kv_layout));
+    topo.add(scaled_dot_product_attention("sdpa",
+                                          {input_info("q"), input_info("k"), input_info("v")},
+                                          false,
+                                          -1,
+                                          {0, 1, 2, 3},
+                                          {0, 1, 2, 3},
+                                          {0, 1, 2, 3},
+                                          {0, 1, 2, 3},
+                                          {},
+                                          false));
+    topo.add(reorder("result", input_info("sdpa"), format::bfyx, data_types::f16));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::enable_sdpa_micro(false));
+    config.set_property(ov::intel_gpu::could_use_flashattn_v2(p.flashattn_v2));
+    config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{
+        {"sdpa", {format::type::bfyx, "sdpa_opt"}}
+    }));
+
+    auto net = get_network(engine, topo, config, get_test_stream_ptr(), false);
+    net->set_input_data("q", q_mem);
+    net->set_input_data("k", k_mem);
+    net->set_input_data("v", v_mem);
+    auto out_mem = net->execute().at("result").get_memory();
+
+    std::string sdpa_id;
+    for (const auto& info : net->get_primitives_info()) {
+        if (info.type_id == "scaled_dot_product_attention") {
+            sdpa_id = info.original_id;
+        }
+    }
+    ASSERT_FALSE(sdpa_id.empty()) << "Expected an SDPA primitive";
+    const auto inst = net->get_primitive(sdpa_id);
+    ASSERT_NE(inst, nullptr);
+    const auto kernels = inst->get_impl()->get_kernels_dump_info(*inst->get_impl_params()).get_entries();
+    ASSERT_NE(kernels.find("sdpa_opt__multi_reg"), std::string::npos) << "Executed kernels: " << kernels;
+
+    ASSERT_EQ(out_mem->get_layout().get_shape(), q_shape);
+    cldnn::mem_lock<ov::float16, mem_lock_type::read> out_ptr(out_mem, get_test_stream());
+
+    const double scale = 1.0 / std::sqrt(static_cast<double>(head_size));
+    std::vector<double> probs(seq_kv);
+    for (size_t h = 0U; h < heads; ++h) {
+        for (size_t qi = 0U; qi < seq_q; ++qi) {
+            double max_logit = -std::numeric_limits<double>::infinity();
+            for (size_t ki = 0U; ki < seq_kv; ++ki) {
+                double dot = 0.0;
+                for (size_t d = 0U; d < head_size; ++d) {
+                    dot += static_cast<double>(q_data[q_idx(h, qi, d)]) * static_cast<double>(k_data[kv_idx(h, ki, d)]);
+                }
+                probs[ki] = dot * scale;
+                max_logit = std::max(max_logit, probs[ki]);
+            }
+            double sum_exp = 0.0;
+            for (size_t ki = 0U; ki < seq_kv; ++ki) {
+                probs[ki] = std::exp(probs[ki] - max_logit);
+                sum_exp += probs[ki];
+            }
+            for (size_t ki = 0U; ki < seq_kv; ++ki) {
+                probs[ki] /= sum_exp;
+            }
+            for (size_t d = 0U; d < head_size; ++d) {
+                double acc = 0.0;
+                for (size_t ki = 0U; ki < seq_kv; ++ki) {
+                    acc += probs[ki] * static_cast<double>(v_data[kv_idx(h, ki, d)]);
+                }
+                const float ref_f16 = static_cast<float>(ov::float16(acc));
+                const size_t out_idx = q_idx(h, qi, d);
+                const float got = static_cast<float>(out_ptr[out_idx]);
+                ASSERT_TRUE(std::isfinite(got)) << "Non-finite output at h=" << h << " q=" << qi << " d=" << d;
+                const float tol = std::max(4e-3f, std::abs(ref_f16) * 2e-3f);
+                ASSERT_NEAR(got, ref_f16, tol) << "Mismatch at h=" << h << " q=" << qi << " d=" << d;
+            }
+        }
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    smoke_sdpa_opt_pv_fp16_accumulation,
+    sdpa_opt_pv_fp16_accumulation_test,
+    ::testing::Values(
+        // Single full partition, aligned head size (SG_SCALE_FACTOR=2)
+        sdpa_opt_pv_fp16_accumulation_params{false, 64U, 32U, 128U},
+        sdpa_opt_pv_fp16_accumulation_params{true, 64U, 32U, 128U},
+        // Multiple partitions + non-16-aligned tail, aligned head size (SG_SCALE_FACTOR=2)
+        sdpa_opt_pv_fp16_accumulation_params{false, 64U, 32U, 333U},
+        sdpa_opt_pv_fp16_accumulation_params{true, 64U, 32U, 333U},
+        // Multiple partitions + non-16-aligned tail, V_HEAD_SIZE_LEFTOVER=8 (SG_SCALE_FACTOR=1)
+        sdpa_opt_pv_fp16_accumulation_params{false, 72U, 32U, 165U},
+        sdpa_opt_pv_fp16_accumulation_params{true, 72U, 32U, 165U}),
+    sdpa_opt_pv_fp16_accumulation_test::PrintToStringParamName);
+
+// Covers FP32 SoftMax/P*V accumulation and cross-subgroup qk_local reduction in the single-token sdpa_opt kernel
+// across multiple partitions with a non-16-aligned KV tail (seq_kv=333 > 256, head_size=64 -> SG_SCALE_FACTOR=2).
+TEST(sdpa_gpu_custom, opt_single_token_fp16_accumulation_accuracy) {
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_fp16) {
+        GTEST_SKIP() << "cl_khr_fp16 is not supported.";
+    }
+
+    tests::random_generator rg;
+    rg.set_seed(GET_SUITE_NAME);
+
+    const size_t heads = 2U;
+    const size_t seq_q = 1U;
+    const size_t seq_kv = 333U;
+    const size_t head_size = 64U;
+    const ov::Shape q_shape{1U, heads, seq_q, head_size};
+    const ov::Shape kv_shape{1U, heads, seq_kv, head_size};
+    const layout q_layout(q_shape, data_types::f16, format::bfyx);
+    const layout kv_layout(kv_shape, data_types::f16, format::bfyx);
+
+    auto q_data = rg.generate_random_1d<ov::float16>(q_layout.count(), -2.0f, 2.0f);
+    auto k_data = rg.generate_random_1d<ov::float16>(kv_layout.count(), -2.0f, 2.0f);
+    auto v_data = rg.generate_random_1d<ov::float16>(kv_layout.count(), -2.0f, 2.0f);
+
+    auto q_idx = [&](size_t h, size_t d) {
+        return h * head_size + d;
+    };
+    auto kv_idx = [&](size_t h, size_t s, size_t d) {
+        return (h * seq_kv + s) * head_size + d;
+    };
+
+    // Head 0: Q = K = 0 so partition 0 (256 keys) has weight 1/256 and partition 1 (77 keys) has weight 1/77.
+    // V[0]=32768 gives 128.0 and V[1..255]=8.0 gives 0.03125 (< 0.5 ULP of 128 in FP16), exposing half stagnation.
+    for (size_t d = 0U; d < head_size; ++d) {
+        q_data[q_idx(0U, d)] = ov::float16(0.0f);
+    }
+    for (size_t s = 0U; s < seq_kv; ++s) {
+        const float val = (s == 0U) ? 32768.0f : (s < 256U ? 8.0f : (s == 256U ? 16384.0f : 4.0f));
+        for (size_t d = 0U; d < head_size; ++d) {
+            k_data[kv_idx(0U, s, d)] = ov::float16(0.0f);
+            const float sign = (d % 2U == 0U) ? 1.0f : -1.0f;
+            v_data[kv_idx(0U, s, d)] = ov::float16(sign * val);
+        }
+    }
+
+    auto q_mem = engine.allocate_memory(q_layout);
+    auto k_mem = engine.allocate_memory(kv_layout);
+    auto v_mem = engine.allocate_memory(kv_layout);
+    set_values(q_mem, q_data);
+    set_values(k_mem, k_data);
+    set_values(v_mem, v_data);
+
+    topology topo;
+    topo.add(input_layout("q", q_layout));
+    topo.add(input_layout("k", kv_layout));
+    topo.add(input_layout("v", kv_layout));
+    topo.add(scaled_dot_product_attention("sdpa",
+                                          {input_info("q"), input_info("k"), input_info("v")},
+                                          false,
+                                          -1,
+                                          {0, 1, 2, 3},
+                                          {0, 1, 2, 3},
+                                          {0, 1, 2, 3},
+                                          {0, 1, 2, 3},
+                                          {},
+                                          false));
+    topo.add(reorder("result", input_info("sdpa"), format::bfyx, data_types::f16));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::enable_sdpa_micro(false));
+    config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{
+        {"sdpa", {format::type::bfyx, "sdpa_opt"}}
+    }));
+
+    auto net = get_network(engine, topo, config, get_test_stream_ptr(), false);
+    net->set_input_data("q", q_mem);
+    net->set_input_data("k", k_mem);
+    net->set_input_data("v", v_mem);
+    auto out_mem = net->execute().at("result").get_memory();
+
+    std::string sdpa_id;
+    for (const auto& info : net->get_primitives_info()) {
+        if (info.type_id == "scaled_dot_product_attention") {
+            sdpa_id = info.original_id;
+        }
+    }
+    ASSERT_FALSE(sdpa_id.empty()) << "Expected an SDPA primitive";
+    const auto inst = net->get_primitive(sdpa_id);
+    ASSERT_NE(inst, nullptr);
+    const auto kernels = inst->get_impl()->get_kernels_dump_info(*inst->get_impl_params()).get_entries();
+    ASSERT_NE(kernels.find("sdpa_opt__single_reg"), std::string::npos) << "Executed kernels: " << kernels;
+    ASSERT_NE(kernels.find("sdpa_opt__finalization"), std::string::npos) << "Executed kernels: " << kernels;
+
+    ASSERT_EQ(out_mem->get_layout().get_shape(), q_shape);
+    cldnn::mem_lock<ov::float16, mem_lock_type::read> out_ptr(out_mem, get_test_stream());
+
+    const double scale = 1.0 / std::sqrt(static_cast<double>(head_size));
+    std::vector<double> probs(seq_kv);
+    for (size_t h = 0U; h < heads; ++h) {
+        double max_logit = -std::numeric_limits<double>::infinity();
+        for (size_t ki = 0U; ki < seq_kv; ++ki) {
+            double dot = 0.0;
+            for (size_t d = 0U; d < head_size; ++d) {
+                dot += static_cast<double>(q_data[q_idx(h, d)]) * static_cast<double>(k_data[kv_idx(h, ki, d)]);
+            }
+            probs[ki] = dot * scale;
+            max_logit = std::max(max_logit, probs[ki]);
+        }
+        double sum_exp = 0.0;
+        for (size_t ki = 0U; ki < seq_kv; ++ki) {
+            probs[ki] = std::exp(probs[ki] - max_logit);
+            sum_exp += probs[ki];
+        }
+        for (size_t ki = 0U; ki < seq_kv; ++ki) {
+            probs[ki] /= sum_exp;
+        }
+        for (size_t d = 0U; d < head_size; ++d) {
+            double acc = 0.0;
+            for (size_t ki = 0U; ki < seq_kv; ++ki) {
+                acc += probs[ki] * static_cast<double>(v_data[kv_idx(h, ki, d)]);
+            }
+            const float ref_f16 = static_cast<float>(ov::float16(acc));
+            const float got = static_cast<float>(out_ptr[q_idx(h, d)]);
+            ASSERT_TRUE(std::isfinite(got)) << "Non-finite output at h=" << h << " d=" << d;
+            const float tol = std::max(4e-3f, std::abs(ref_f16) * 2e-3f);
+            ASSERT_NEAR(got, ref_f16, tol) << "Mismatch at h=" << h << " d=" << d;
+        }
+    }
+}
+
 } // namespace
 
 // The 2D block IO gates of sdpa_ocl, on padded layouts. Host-only: no device is involved.
