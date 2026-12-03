@@ -4,11 +4,20 @@
 
 #include "snippets/two_inputs_and_outputs.hpp"
 #include "common_test_utils/test_constants.hpp"
+#include "openvino/runtime/system_conf.hpp"
 
 namespace ov {
 namespace test {
 namespace snippets {
 namespace {
+
+bool useSnippets() {
+#if defined(OPENVINO_ARCH_X86_64)
+  return ov::with_cpu_x86_avx2();
+#else
+  return true;
+#endif
+}
 
 const std::vector<std::vector<InputShape>> input_shapes = {
         { {{}, {{5, 5, 256, 1}}}, {{}, {{5, 5, 256, 1}}} },
@@ -41,16 +50,16 @@ const std::vector<std::vector<InputShape>> input_shapes = {
 INSTANTIATE_TEST_SUITE_P(smoke_Snippets_Eltwise,
                          TwoInputsAndOutputs,
                          ::testing::Combine(::testing::ValuesIn(input_shapes),
-                                            ::testing::Values(2),
-                                            ::testing::Values(1),
+                                            ::testing::Values(useSnippets() ? 2 : 4),
+                                            ::testing::Values(useSnippets() ? 1 : 0),
                                             ::testing::Values(ov::test::utils::DEVICE_CPU)),
                          TwoInputsAndOutputs::getTestCaseName);
 
 INSTANTIATE_TEST_SUITE_P(smoke_Snippets_Eltwise,
                          TwoInputsAndOutputsWithReversedOutputs,
                          ::testing::Combine(::testing::ValuesIn(input_shapes),
-                                            ::testing::Values(2),
-                                            ::testing::Values(1),
+                                            ::testing::Values(useSnippets() ? 2 : 4),
+                                            ::testing::Values(useSnippets() ? 1 : 0),
                                             ::testing::Values(ov::test::utils::DEVICE_CPU)),
                          TwoInputsAndOutputsWithReversedOutputs::getTestCaseName);
 

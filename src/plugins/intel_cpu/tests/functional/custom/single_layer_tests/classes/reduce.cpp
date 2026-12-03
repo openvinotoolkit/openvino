@@ -69,6 +69,13 @@ void ReduceCPULayerTest::SetUp() {
     netPrecision = _netPrecision;
     configuration.insert(additionalConfig.begin(), additionalConfig.end());
     updateSelectedType(getPrimitiveType(), netPrecision == ElementType::boolean ? ElementType::i8 : netPrecision, configuration);
+#if defined(OPENVINO_ARCH_X86_64)
+    if (!ov::with_cpu_x86_avx2()) {
+        // The scalar Reduce descriptor converts both inputs and outputs to f32 and cannot fuse post-ops.
+        selectedType = makeSelectedTypeStr("ref", ElementType::f32);
+        expectPostOpsToBeFused = false;
+    }
+#endif
 
     init_input_shapes(inputShapes);
 

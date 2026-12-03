@@ -25,6 +25,7 @@
 #include "openvino/core/parallel.hpp"
 #include "openvino/core/type/element_type.hpp"
 #include "utils/general_utils.h"
+#include "utils/precision_support.h"
 
 using namespace dnnl::impl::utils;
 using namespace dnnl::impl::cpu;
@@ -373,7 +374,7 @@ bool EltwiseJitExecutor::supports(const EltwiseAttrs& attrs,
                                   [[maybe_unused]] const std::vector<ov::element::Type>& input_precisions,
                                   [[maybe_unused]] const std::vector<ov::element::Type>& output_precisions) {
 #if defined(OPENVINO_ARCH_X86_64)
-    const auto isISASupportedByJIT = dnnl::impl::cpu::x64::mayiuse(dnnl::impl::cpu::x64::avx2);
+    const auto isISASupportedByJIT = hasAvx2Support();
 #elif defined(OPENVINO_ARCH_ARM64)
     const auto isISASupportedByJIT = dnnl::impl::cpu::aarch64::mayiuse(dnnl::impl::cpu::aarch64::asimd);
 #elif defined(OPENVINO_ARCH_RISCV64)

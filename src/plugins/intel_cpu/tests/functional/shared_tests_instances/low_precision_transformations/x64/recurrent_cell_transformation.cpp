@@ -6,8 +6,11 @@
 
 #include "low_precision_transformations/recurrent_cell_transformation.hpp"
 #include "common_test_utils/test_constants.hpp"
+#include "utils/precision_support.h"
 
 using namespace LayerTestsDefinitions;
+
+const bool supportsQuantizedRnn = ov::intel_cpu::hasAvx2Support();
 
 const std::vector<ov::element::Type> netPrecisions = {
         ov::element::f32
@@ -44,7 +47,7 @@ const std::vector<LayerTestsDefinitions::RecurrentCellTransformationParam> param
         {{}, {}, {}},
         ov::builder::subgraph::RecurrentCellFunction::RNNType::LSTMSequence,
         "RNNSeq",
-        "u8"
+        supportsQuantizedRnn ? "u8" : "f32"
     },
     // asymmetrical FQ on weights
     {
@@ -123,7 +126,7 @@ const std::vector<LayerTestsDefinitions::RecurrentCellTransformationParam> param
         {{}, {}, {}},
         ov::builder::subgraph::RecurrentCellFunction::RNNType::GRUSequence,
         "RNNSeq",
-        "u8"
+        supportsQuantizedRnn ? "u8" : "f32"
     },
     // asymmetrical FQ on weights
     {

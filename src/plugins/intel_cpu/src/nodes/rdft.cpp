@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <numeric>
@@ -32,6 +33,8 @@
 #include "openvino/core/node.hpp"
 #include "openvino/core/type.hpp"
 #include "openvino/core/type/element_type.hpp"
+#include "openvino/reference/irdft.hpp"
+#include "openvino/reference/rdft.hpp"
 #include "shape_inference/shape_inference_cpu.hpp"
 #include "utils/general_utils.h"
 
@@ -170,6 +173,28 @@ void RDFT::execute([[maybe_unused]] const dnnl::stream& strm) {
     auto* inputPtr = inputMem.getDataAs<float>();
     auto* outputPtr = outputMem.getDataAs<float>();
 
+#if defined(OPENVINO_ARCH_X86_64)
+    if (!mayiuse(cpu::x64::avx2)) {
+        const std::vector<float> inputData(inputPtr, inputPtr + ov::shape_size(inputShape));
+        const std::vector<int64_t> referenceAxes(axes.begin(), axes.end());
+        auto fftShape = outputShape;
+        if (inverse) {
+            fftShape.push_back(2);
+            ov::reference::irdft(inputData,
+                                 inputShape,
+                                 referenceAxes,
+                                 outputPtr,
+                                 fftShape,
+                                 outputShape,
+                                 outputShape[axes.back()]);
+        } else {
+            fftShape[axes.back()] = signalSizes.back() == -1 ? inputShape[axes.back()] : signalSizes.back();
+            ov::reference::rdft(inputData, inputShape, referenceAxes, fftShape, outputPtr);
+        }
+        return;
+    }
+#endif
+
     auto rank = inputShape.size() - static_cast<size_t>(inverse);
 
     const auto& inputStrides = inputMem.getDescWithType<BlockedMemoryDesc>()->getStrides();
@@ -236,6 +261,11 @@ void RDFT::prepareParams() {
         }
     }
 
+#if defined(OPENVINO_ARCH_X86_64)
+    if (!mayiuse(cpu::x64::avx2)) {
+        return;
+    }
+#endif
     const auto& outputShape = getChildEdgeAt(0)->getMemory().getStaticDims();
     twiddles = executor->generateTwiddles(signalSizes, outputShape, axes, context->getCpuParallel());
 }

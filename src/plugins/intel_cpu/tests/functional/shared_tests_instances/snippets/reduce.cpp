@@ -3,7 +3,11 @@
 //
 
 #include "snippets/reduce.hpp"
+
+#include <tuple>
+
 #include "common_test_utils/test_constants.hpp"
+#include "openvino/runtime/system_conf.hpp"
 
 namespace ov {
 namespace test {
@@ -27,15 +31,26 @@ const std::vector<ov::test::utils::ReductionType> reduce_types = {ov::test::util
 
 const std::vector<std::vector<int>> axes = {{3}, {-1}};
 
-INSTANTIATE_TEST_SUITE_P(smoke_Snippets_Reduce, Reduce,
+#if defined(OPENVINO_ARCH_X86_64)
+const size_t numSubgraphs = ov::with_cpu_x86_avx2() ? 1 : 0;
+#else
+const size_t numSubgraphs = 1;
+#endif
+
+INSTANTIATE_TEST_SUITE_P(smoke_Snippets_Reduce,
+                         Reduce,
                          ::testing::Combine(::testing::ValuesIn(inputShape),
                                             ::testing::ValuesIn(reduce_types),
                                             ::testing::ValuesIn(axes),
                                             ::testing::Values(true),
                                             ::testing::Values(1),
-                                            ::testing::Values(1),
+                                            ::testing::Values(numSubgraphs),
                                             ::testing::Values(ov::test::utils::DEVICE_CPU)),
-                         Reduce::getTestCaseName);
+                         [](const auto& info) {
+                             auto originalInfo = info;
+                             std::get<5>(originalInfo.param) = 1;
+                             return Reduce::getTestCaseName(originalInfo);
+                         });
 } // namespace
 } // namespace snippets
 } // namespace test

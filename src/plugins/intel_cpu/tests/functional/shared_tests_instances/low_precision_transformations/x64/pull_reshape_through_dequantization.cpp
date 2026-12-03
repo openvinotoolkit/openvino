@@ -4,8 +4,9 @@
 
 #include <vector>
 
-#include "low_precision_transformations/pull_reshape_through_dequantization_transformation.hpp"
 #include "common_test_utils/test_constants.hpp"
+#include "low_precision_transformations/pull_reshape_through_dequantization_transformation.hpp"
+#include "utils/precision_support.h"
 
 using namespace LayerTestsDefinitions;
 
@@ -55,6 +56,17 @@ const std::vector<PullReshapeThroughDequantizationTestValues> params = {
     }
 };
 
+const auto cpuParams = [] {
+    auto values = params;
+    if (!ov::intel_cpu::hasAvx2Support()) {
+        for (auto& value : values) {
+            value.operationName = "output";
+            value.expectedKernelType = "f32";
+        }
+    }
+    return values;
+}();
+
 const std::vector<ov::PartialShape> inputShapes = {
     { 1, 16, 9, 9 },
     { 4, 16, 9, 9 }
@@ -70,7 +82,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_LPT, PullReshapeThroughDequantizationTransformati
         ::testing::ValuesIn(inputShapes),
         ::testing::Values(ov::test::utils::DEVICE_CPU),
         ::testing::ValuesIn(dequantizationOnWeightElementwiseConstantShapes),
-        ::testing::ValuesIn(params)),
+        ::testing::ValuesIn(cpuParams)),
     PullReshapeThroughDequantizationTransformation::getTestCaseName);
 
 }  // namespace

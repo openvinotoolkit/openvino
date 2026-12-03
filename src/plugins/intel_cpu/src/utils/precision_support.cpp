@@ -7,13 +7,29 @@
 #if defined(OPENVINO_ARCH_X86_64)
 #    include "cpu/x64/cpu_isa_traits.hpp"
 #endif
-#if defined(OPENVINO_ARCH_ARM) || defined(OPENVINO_ARCH_ARM64)
+#if defined(OPENVINO_ARCH_X86_64) || defined(OPENVINO_ARCH_ARM) || defined(OPENVINO_ARCH_ARM64)
 #    include "openvino/runtime/system_conf.hpp"
 #endif
 #include "openvino/core/type/element_type.hpp"
 #include "openvino/core/visibility.hpp"
 
 namespace ov::intel_cpu {
+
+bool hasOneDnnAvx2Support() {
+#if defined(OPENVINO_ARCH_X86_64)
+    return dnnl::impl::cpu::x64::mayiuse(dnnl::impl::cpu::x64::avx2);
+#else
+    return false;
+#endif
+}
+
+bool hasAvx2Support() {
+#if defined(OPENVINO_ARCH_X86_64)
+    return ov::with_cpu_x86_avx2() && hasOneDnnAvx2Support();
+#else
+    return false;
+#endif
+}
 
 static bool hasFP16HardwareSupport() {
 #if defined(OPENVINO_ARCH_X86_64)

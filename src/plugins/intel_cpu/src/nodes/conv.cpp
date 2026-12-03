@@ -289,6 +289,12 @@ bool Convolution::canBeExecutedInInt8() const {
 }
 
 const std::vector<impl_desc_type>& Convolution::getDefaultImplPriority() {
+#if defined(OPENVINO_ARCH_X86_64)
+    if (!ov::with_cpu_x86_avx2()) {
+        static const std::vector<impl_desc_type> referencePriorities = {impl_desc_type::ref_any, impl_desc_type::ref};
+        return referencePriorities;
+    }
+#endif
     static const std::vector<impl_desc_type> priorities = {
         impl_desc_type::unknown,
         impl_desc_type::dw_acl,
@@ -591,6 +597,11 @@ static MemoryPtr memoryViewToVector(const std::vector<T>& vec, const dnnl::engin
 }
 
 bool Convolution::canFuse(const NodePtr& node) const {
+#if defined(OPENVINO_ARCH_X86_64)
+    if (!ov::with_cpu_x86_avx2()) {
+        return false;
+    }
+#endif
 #if defined(OPENVINO_ARCH_ARM64)
     if (aarch64::Int8ConvolutionExecutor::hasU8PerTensorZeroPoint(getOriginalInputPrecisionAtPort(0),
                                                                   m_attrs.inputZeroPointsType)) {

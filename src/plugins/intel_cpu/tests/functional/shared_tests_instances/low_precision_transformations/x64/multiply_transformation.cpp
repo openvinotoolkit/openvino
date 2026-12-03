@@ -2,10 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include "low_precision_transformations/multiply_transformation.hpp"
+
+#include <tuple>
 #include <vector>
 
-#include "low_precision_transformations/multiply_transformation.hpp"
 #include "common_test_utils/test_constants.hpp"
+#include "utils/precision_support.h"
 
 using namespace LayerTestsDefinitions;
 
@@ -95,11 +98,27 @@ const std::vector<LayerTestsDefinitions::MultiplyTestValues> params = {
     { true, {}, true, {}, {}, ov::element::f32, false },
 };
 
+const auto cpuParams = [] {
+    auto values = params;
+    if (!ov::intel_cpu::hasAvx2Support()) {
+        for (auto& value : values) {
+            if (value.expectedPrecisions == precision_for_fused_cases && !value.secondInputIsConstant) {
+                value.expectedPrecisions = ov::element::f32;
+            }
+        }
+    }
+    return values;
+}();
+
 INSTANTIATE_TEST_SUITE_P(smoke_LPT, MultiplyTransformation,
     ::testing::Combine(
         ::testing::ValuesIn(netPrecisions),
         ::testing::Values(ov::PartialShape({ 1, 3, 16, 16 })),
         ::testing::Values(ov::test::utils::DEVICE_CPU),
-        ::testing::ValuesIn(params)),
-    MultiplyTransformation::getTestCaseName);
+        ::testing::ValuesIn(cpuParams)),
+    [](const testing::TestParamInfo<MultiplyTransformationParams>& info) {
+        auto original = info;
+        std::get<3>(original.param) = params.at(info.index % params.size());
+        return MultiplyTransformation::getTestCaseName(original);
+    });
 }  // namespace
