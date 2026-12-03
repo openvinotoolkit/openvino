@@ -58,12 +58,17 @@ safe-outputs:
         - name: Checkout agentic-workflow scripts
           uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
           with:
-            sparse-checkout: .github/scripts/agentic-workflows
+            sparse-checkout: |
+              .github/scripts/agentic-workflows
+              .github/ci-doctor-mq/schemas
+              .github/ci-doctor-post-commit/schemas
             persist-credentials: false
         - name: Set up Python
           uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
           with:
             python-version: '3.13'
+        - name: Install schema validator
+          run: python -m pip install --quiet 'jsonschema[format-nongpl]==4.19.1'
         - name: Download CI Doctor knowledge base
           uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
           with:

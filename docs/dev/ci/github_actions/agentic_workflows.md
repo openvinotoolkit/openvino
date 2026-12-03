@@ -455,7 +455,14 @@ item, renders an Adaptive Card (title with an `[MQ]` / `[PC]` badge, a `Source` 
 description), POSTs it to the `TEAMS_WEBHOOK_URL`, and uploads
 the full statistics JSON plus a top-20 Markdown table as a workflow artifact. The job downloads this
 run's `ci-doctor-*-investigations` artifact and builds statistics directly from its persisted pattern
-records, preserving every pattern and count. The agent does not generate or send `statistics` /
+records, preserving every pattern and count. With a single matching artifact, `download-artifact`
+extracts its contents directly into the requested path; with multiple matches, it creates
+artifact-name subdirectories. The job handles both layouts and selects the current doctor's
+artifact. Each pattern is validated against that doctor's schema with JSON Schema format checking
+before it is included. Historical records missing only `schema_version` are treated as version 1.0
+and still undergo full validation; other invalid records fail the notification rather than being
+silently omitted. Equal-count patterns are ordered by parsed timestamp instants, not timestamp text.
+The agent does not generate or send `statistics` /
 `statistics_json` arguments: custom safe-output string fields have a 10 KiB limit, which caused
 otherwise successful investigations to truncate the database. Missing or malformed knowledge-base
 artifacts fail the notification job explicitly rather than publishing partial statistics.
