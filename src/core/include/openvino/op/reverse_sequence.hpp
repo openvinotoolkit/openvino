@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <limits>
+
 #include "openvino/op/op.hpp"
 
 namespace ov {
@@ -51,6 +53,7 @@ public:
 private:
     int64_t m_batch_axis{};
     int64_t m_seq_axis{1};
+    size_t m_normalized_batch_axis{std::numeric_limits<size_t>::max()};
     size_t m_normalized_seq_axis{};
 };
 }  // namespace v0
