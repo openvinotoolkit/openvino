@@ -23,7 +23,6 @@
 #include "openvino/op/sin.hpp"
 #include "openvino/op/softmax.hpp"
 #include "openvino/op/unsqueeze.hpp"
-#include "transformations/fp16_compression/disable_fp16_comp_rope_angles.hpp"
 #include "transformations/rt_info/disable_precision_conversion.hpp"
 
 using namespace ov::intel_cpu;
@@ -98,10 +97,14 @@ namespace {
 
 // position_ids (i32) -> Unsqueeze -> Convert(f32) * inv_freq -> Concat(x, x) -> Sin, Cos -> q * cos + q * sin ->
 // MatMul. The angles are computed with a Multiply, so that Pattern 1 of Graph::EnforceInferencePrecision (a MatMul fed
-// by a Convert of integers is kept in f32 with the subgraphs around it) does not apply. No node name contains another
-// one: the nodes are looked up by substring.
+// by a Convert of integers is kept in f32 with the subgraphs around it) does not apply. The angle chain (with inv_freq)
+// carries the node-local disable_conversion(node, f32, f16) mark, as set by DisableFP16CompForRopeAngles. No node name
+// contains another one: the nodes are looked up by substring.
 std::shared_ptr<ov::Model> create_rope_angles_model() {
     constexpr size_t length = 16, half_dim = 8;
+    const auto keep_in_f32 = [](const std::shared_ptr<ov::Node>& node) {
+        ov::disable_conversion(node, ov::element::f32, ov::element::f16);
+    };
     auto position_ids = std::make_shared<ov::op::v0::Parameter>(ov::element::i32, ov::Shape{1, length});
     auto q = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, length, 2 * half_dim});
     auto positions = std::make_shared<ov::op::v0::Convert>(
@@ -109,16 +112,22 @@ std::shared_ptr<ov::Model> create_rope_angles_model() {
                                                 ov::op::v0::Constant::create(ov::element::i32, ov::Shape{1}, {-1})),
         ov::element::f32);
     positions->set_friendly_name("positions");
-    auto angles = std::make_shared<ov::op::v1::Multiply>(
-        positions,
-        ov::op::v0::Constant::create(ov::element::f32, ov::Shape{1, 1, half_dim}, std::vector<float>(half_dim, 0.5f)));
+    keep_in_f32(positions);
+    auto inv_freq =
+        ov::op::v0::Constant::create(ov::element::f32, ov::Shape{1, 1, half_dim}, std::vector<float>(half_dim, 0.5f));
+    keep_in_f32(inv_freq);
+    auto angles = std::make_shared<ov::op::v1::Multiply>(positions, inv_freq);
     angles->set_friendly_name("angles");
+    keep_in_f32(angles);
     auto table = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{angles, angles}, -1);
     table->set_friendly_name("table");
+    keep_in_f32(table);
     auto cos = std::make_shared<ov::op::v0::Cos>(table);
     cos->set_friendly_name("cos");
+    keep_in_f32(cos);
     auto sin = std::make_shared<ov::op::v0::Sin>(table);
     sin->set_friendly_name("sin");
+    keep_in_f32(sin);
     auto q_cos = std::make_shared<ov::op::v1::Multiply>(q, cos);
     q_cos->set_friendly_name("q_rot_c");
     auto rotated = std::make_shared<ov::op::v1::Add>(q_cos, std::make_shared<ov::op::v1::Multiply>(q, sin));
@@ -134,34 +143,16 @@ std::shared_ptr<ov::Model> create_rope_angles_model() {
 
 }  // namespace
 
-// Under bf16, DisableFP16CompForRopeAngles marks the angle chain with the (f32, f16) form (rt_info only): Node reads it
-// as "keep the original precision", which EnforceInferencePrecision honors node by node. The angles stay f32, while the
-// rotation of q and the projection are enforced to bf16.
-TEST(EnforceInferencePrecisionBF16Test, KeepsRopeAnglesMarkedByDisableFP16CompForRopeAngles) {
-    const auto model = create_rope_angles_model();
-    const auto nodes = model->get_ordered_ops().size();
-    EXPECT_FALSE(ov::pass::DisableFP16CompForRopeAngles().run_on_model(model));
-    EXPECT_EQ(model->get_ordered_ops().size(), nodes);
-    for (const auto& node : model->get_ordered_ops()) {
-        const auto& name = node->get_friendly_name();
-        // the node-local form only: disable_conversion(node, f16) would be propagated by
-        // MarkSugraphsToKeepInMixedPrecision (run inside ConvertPrecision)
-        EXPECT_FALSE(ov::is_conversion_disabled(node, ov::element::f16)) << name;
-        const bool angle = name == "positions" || name == "angles" || name == "table" || name == "cos" || name == "sin";
-        if (angle) {
-            EXPECT_TRUE(ov::is_conversion_disabled(node, ov::element::f32, ov::element::f16)) << name;
-        }
-        if (name == "q_rot_c" || name == "rotated" || name == "projection") {
-            EXPECT_FALSE(ov::is_conversion_disabled(node, ov::element::f32, ov::element::f16)) << name;
-        }
-    }
-
+// Under bf16, the node-local (f32, f16) mark (rt_info only, here set by DisableFP16CompForRopeAngles on the RoPE
+// angles) is read by Node as "keep the original precision", which EnforceInferencePrecision honors node by node. The
+// angles stay f32, while the rotation of q and the projection are enforced to bf16.
+TEST(EnforceInferencePrecisionBF16Test, KeepsNodesWithNodeLocalF16Mark) {
     Config config;
     config.inferencePrecision = ov::element::bf16;
     config.inferencePrecisionSetExplicitly = true;
     auto context = std::make_shared<GraphContext>(config, nullptr, false);
     Graph graph;
-    graph.Init(model, context);
+    graph.Init(create_rope_angles_model(), context);
 
     for (const auto& name : {"table", "cos", "sin"}) {
         const auto node = find_graph_node_by_name(graph, name);

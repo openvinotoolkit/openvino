@@ -17,6 +17,7 @@
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/subtract.hpp"
 #include "openvino/op/transpose.hpp"
+#include "openvino/pass/constant_folding.hpp"
 #include "openvino/pass/manager.hpp"
 #include "ov_ops/fully_connected.hpp"
 #include "ov_ops/fully_connected_compressed.hpp"
@@ -273,12 +274,62 @@ TEST_F(TransformationTestsF, ConvertFCToCompressedRank0ScaleZpWithTranspose) {
     }
 }
 
+namespace {
+
+ov::DisabledPrecisionMap disabled_conversions_of(const std::shared_ptr<ov::Node>& node) {
+    const auto& rt_info = node->get_rt_info();
+    const auto it = rt_info.find(ov::DisablePrecisionConversion::get_type_info_static());
+    return it == rt_info.end() ? ov::DisabledPrecisionMap{}
+                               : it->second.as<ov::DisablePrecisionConversion>().m_disabled_precisions;
+}
+
+// The parameter is the form of the mark: the node-local disable_conversion(node, f32, f16) one, or not. The comparator
+// checks the presence of the rt_info keys of the reference only (DisablePrecisionConversion and DisableConstantFolding
+// have no equality): the disabled conversions and constant folding are compared both ways, node by node.
+class ConvertFCToCompressedDisabledF16ConversionTest : public TransformationTestsF,
+                                                       public testing::WithParamInterface<bool> {
+public:
+    static std::string getTestCaseName(const testing::TestParamInfo<bool>& info) {
+        return info.param ? "NodeLocal" : "Propagated";
+    }
+
+    void TearDown() override {
+        TransformationTestsF::TearDown();
+        if (test_skipped || HasFailure()) {
+            return;
+        }
+        const auto ops = model->get_ordered_ops();
+        const auto ref_ops = model_ref->get_ordered_ops();
+        ASSERT_EQ(ops.size(), ref_ops.size());
+        for (size_t i = 0; i < ops.size(); ++i) {
+            EXPECT_EQ(disabled_conversions_of(ops[i]), disabled_conversions_of(ref_ops[i])) << *ops[i];
+            EXPECT_EQ(ov::pass::constant_folding_is_disabled(ops[i]),
+                      ov::pass::constant_folding_is_disabled(ref_ops[i]))
+                << *ops[i];
+        }
+    }
+};
+
+void mark_f16_conversion_disabled(const std::shared_ptr<ov::Node>& node, bool node_local) {
+    if (node_local) {
+        ov::disable_conversion(node, ov::element::f32, ov::element::f16);
+    } else {
+        ov::disable_conversion(node, ov::element::f16);
+    }
+}
+
+}  // namespace
+
 // The disabled f16 conversion of the FullyConnected, in either form, is set on the FullyConnectedCompressed in the same
 // form (the flags are not copyable): the node-local disable_conversion(node, f32, f16) form is not turned into the
 // disable_conversion(node, f16) one, which MarkSugraphsToKeepInMixedPrecision would propagate.
-TEST(TransformationTests, ConvertFCToCompressedKeepsDisabledF16ConversionForm) {
-    for (const bool node_local : {true, false}) {
-        const auto compressed_type = ov::element::u8;
+TEST_P(ConvertFCToCompressedDisabledF16ConversionTest, KeepsMarkForm) {
+    const bool node_local = GetParam();
+    const auto compressed_type = ov::element::u8;
+    manager.register_pass<ov::pass::ConvertFullyConnectedToFullyConnectedCompressed>(
+        std::vector<ov::element::Type>{ov::element::f32},
+        std::vector<ov::element::Type>{compressed_type});
+    {
         auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{10, 16});
         auto weights_const = ov::op::v0::Constant::create(compressed_type, ov::Shape{16, 5}, {1});
         auto wei_convert = std::make_shared<ov::op::v0::Convert>(weights_const, ov::element::f32);
@@ -293,31 +344,27 @@ TEST(TransformationTests, ConvertFCToCompressedKeepsDisabledF16ConversionForm) {
         auto wei_t = std::make_shared<ov::op::v1::Transpose>(wei_scale, perm);
         auto bias = std::make_shared<ov::op::v0::Constant>(ov::element::f32, ov::Shape{0});
         auto fc = std::make_shared<ov::op::internal::FullyConnected>(input, wei_t, bias);
-        if (node_local) {
-            ov::disable_conversion(fc, ov::element::f32, ov::element::f16);
-        } else {
-            ov::disable_conversion(fc, ov::element::f16);
-        }
-        auto model = std::make_shared<ov::Model>(ov::OutputVector{fc}, ov::ParameterVector{input});
-
-        ov::pass::Manager manager;
-        manager.register_pass<ov::pass::ConvertFullyConnectedToFullyConnectedCompressed>(
-            std::vector<ov::element::Type>{ov::element::f32},
-            std::vector<ov::element::Type>{compressed_type});
-        manager.run_passes(model);
-
-        std::shared_ptr<ov::Node> compressed;
-        for (const auto& node : model->get_ordered_ops()) {
-            if (ov::is_type<ov::op::internal::FullyConnectedCompressed>(node)) {
-                compressed = node;
-            }
-        }
-        ASSERT_NE(compressed, nullptr) << node_local;
-        const auto& rt_info = compressed->get_rt_info();
-        const auto it = rt_info.find(ov::DisablePrecisionConversion::get_type_info_static());
-        ASSERT_NE(it, rt_info.end()) << node_local;
-        ov::DisabledPrecisionMap expected;
-        expected[node_local ? ov::element::f32 : ov::element::dynamic].insert(ov::element::f16);
-        EXPECT_EQ(it->second.as<ov::DisablePrecisionConversion>().m_disabled_precisions, expected) << node_local;
+        mark_f16_conversion_disabled(fc, node_local);
+        model = std::make_shared<ov::Model>(ov::OutputVector{fc}, ov::ParameterVector{input});
+    }
+    {
+        auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{10, 16});
+        auto weights_const = ov::op::v0::Constant::create(compressed_type, ov::Shape{16, 5}, {1});
+        auto perm = ov::op::v0::Constant::create(ov::element::i32, ov::Shape{2}, std::vector<int32_t>{1, 0});
+        auto weights_t = std::make_shared<ov::op::v1::Transpose>(weights_const, perm);
+        ov::pass::disable_constant_folding(weights_t);
+        auto scale_const = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{}, {1});
+        auto zp_const = ov::op::v0::Constant::create(compressed_type, ov::Shape{}, {1});
+        ov::pass::disable_constant_folding(zp_const);
+        auto bias = std::make_shared<ov::op::v0::Constant>(ov::element::f32, ov::Shape{0});
+        auto fc_compressed =
+            std::make_shared<ov::op::internal::FullyConnectedCompressed>(input, weights_t, bias, scale_const, zp_const);
+        mark_f16_conversion_disabled(fc_compressed, node_local);
+        model_ref = std::make_shared<ov::Model>(ov::OutputVector{fc_compressed}, ov::ParameterVector{input});
     }
 }
+
+INSTANTIATE_TEST_SUITE_P(TransformationTests,
+                         ConvertFCToCompressedDisabledF16ConversionTest,
+                         testing::Values(true, false),
+                         ConvertFCToCompressedDisabledF16ConversionTest::getTestCaseName);

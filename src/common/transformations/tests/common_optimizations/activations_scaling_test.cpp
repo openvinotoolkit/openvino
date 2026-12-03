@@ -26,12 +26,14 @@
 #include "openvino/op/result.hpp"
 #include "openvino/op/shape_of.hpp"
 #include "openvino/op/variadic_split.hpp"
+#include "openvino/pass/constant_folding.hpp"
 #include "openvino/pass/manager.hpp"
 #include "ov_ops/moe_compressed.hpp"
 #include "ov_ops/rms.hpp"
 #include "ov_ops/type_relaxed.hpp"
 #include "transformations/common_optimizations/lin_op_sequence_fusion.hpp"
 #include "transformations/common_optimizations/nop_elimination.hpp"
+#include "transformations/rt_info/disable_precision_conversion.hpp"
 #include "transformations/utils/utils.hpp"
 
 using namespace ov;
@@ -120,10 +122,42 @@ TEST_F(TransformationTestsF, ScaleDownSingleLayerTest_f32) {
     }
 }
 
+namespace {
+
+DisabledPrecisionMap disabled_conversions_of(const std::shared_ptr<ov::Node>& node) {
+    const auto& rt_info = node->get_rt_info();
+    const auto it = rt_info.find(DisablePrecisionConversion::get_type_info_static());
+    return it == rt_info.end() ? DisabledPrecisionMap{}
+                               : it->second.as<DisablePrecisionConversion>().m_disabled_precisions;
+}
+
+// The comparator checks the presence of the rt_info keys of the reference only (DisablePrecisionConversion and
+// DisableConstantFolding have no equality): the disabled conversions and constant folding are compared both ways, node
+// by node.
+class ActivationsScalingDisabledConversionsTest : public TransformationTestsF {
+public:
+    void TearDown() override {
+        TransformationTestsF::TearDown();
+        if (test_skipped || HasFailure()) {
+            return;
+        }
+        const auto ops = model->get_ordered_ops();
+        const auto ref_ops = model_ref->get_ordered_ops();
+        ASSERT_EQ(ops.size(), ref_ops.size());
+        for (size_t i = 0; i < ops.size(); ++i) {
+            EXPECT_EQ(disabled_conversions_of(ops[i]), disabled_conversions_of(ref_ops[i])) << *ops[i];
+            EXPECT_EQ(pass::constant_folding_is_disabled(ops[i]), pass::constant_folding_is_disabled(ref_ops[i]))
+                << *ops[i];
+        }
+    }
+};
+
+}  // namespace
+
 // The Convert to f32 of the scaled MatMul inserted by AlignMixedFP32FP16Types in front of a node kept in f32 with the
 // node-local disable_conversion(node, f32, f16) mark (e.g. by DisableFP16CompForRopeAngles): the scale-up is placed
 // after it, in f32, as for the disable_conversion(node, f16) mark.
-TEST_F(TransformationTestsF, ScaleDownSingleLayerTest_f32_NodeLocalKeptConvert) {
+TEST_F(ActivationsScalingDisabledConversionsTest, ScaleDownSingleLayerTest_f32_NodeLocalKeptConvert) {
     float scale_factor = 128.f;
     {
         auto input = std::make_shared<v0::Parameter>(ov::element::f16, ov::PartialShape{1, 16});
@@ -151,6 +185,8 @@ TEST_F(TransformationTestsF, ScaleDownSingleLayerTest_f32_NodeLocalKeptConvert) 
         auto weights_const1 = v0::Constant::create(ov::element::f16, ov::Shape{8, 16}, {1});
         auto matmul1 = std::make_shared<v0::MatMul>(matmul0, weights_const1);
         auto convert = std::make_shared<v0::Convert>(matmul1, ov::element::f32);
+        disable_conversion(convert, ov::element::f32, ov::element::f16);
+        disable_constant_folding(convert);
         auto scale_up_const = v0::Constant::create(ov::element::f32, ov::Shape{}, {scale_factor});
         auto scale_up = std::make_shared<v1::Multiply>(convert, scale_up_const);
         auto convert_f16 = std::make_shared<v0::Convert>(scale_up, ov::element::f16);
