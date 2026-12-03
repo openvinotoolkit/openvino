@@ -21,7 +21,6 @@
 #include "openvino/op/round.hpp"
 #include "openvino/op/select.hpp"
 #include "openvino/op/subtract.hpp"
-#include "openvino/pass/manager.hpp"
 #include "openvino/pass/matcher_pass.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
 #include "ov_ops/dynamic_quantize.hpp"
@@ -46,12 +45,6 @@ bool isKey(const std::string& n) {
 
 std::string cacheName(bool is_key) {
     return is_key ? g_key_cache_name : g_value_cache_name;
-}
-
-constexpr auto g_fused_op_rt_key = "npuw_dynamic_quantize_fused_op";
-
-bool is_fused_dynamic_quantize(const std::shared_ptr<ov::Node>& node) {
-    return node->get_rt_info().count(g_fused_op_rt_key) != 0;
 }
 
 // ── V2 helper functions (ONNX DynamicQuantizeLinear style) ────────────────────
@@ -197,9 +190,6 @@ ov::npuw::DecomposeDynamicQuantize2::DecomposeDynamicQuantize2(bool v_tensors_tr
     auto callback = [=](opp::Matcher& m) {
         auto& node_to_output = m.get_pattern_value_map();
         auto dq_ptr = node_to_output.at(dynamic_quantize).get_node_shared_ptr();
-        if (is_fused_dynamic_quantize(dq_ptr)) {
-            return false;
-        }
 
         // This pass only handles asymmetric u8 (ONNX DynamicQuantizeLinear style).
         // Symmetric or non-u8 nodes are handled by other passes.
@@ -238,9 +228,6 @@ ov::npuw::DecomposeDynamicQuantize3::DecomposeDynamicQuantize3(bool v_tensors_tr
     auto callback = [=](opp::Matcher& m) {
         auto& node_to_output = m.get_pattern_value_map();
         auto dq_ptr = node_to_output.at(dynamic_quantize).get_node_shared_ptr();
-        if (is_fused_dynamic_quantize(dq_ptr)) {
-            return false;
-        }
 
         auto dq_node = ov::as_type_ptr<ov::op::internal::DynamicQuantize>(dq_ptr);
         const auto& attrs = dq_node->get_attrs();
@@ -287,9 +274,6 @@ ov::npuw::DecomposeDynamicQuantize::DecomposeDynamicQuantize(bool v_tensors_tran
     auto callback = [=](opp::Matcher& m) {
         auto& node_to_output = m.get_pattern_value_map();
         auto dq_ptr = node_to_output.at(dynamic_quantize).get_node_shared_ptr();
-        if (is_fused_dynamic_quantize(dq_ptr)) {
-            return false;
-        }
 
         // DecomposeDynamicQuantize2 (asymmetric u8) runs first in the pass manager.
         // This pass handles whatever remains — dispatch on quantization_dt for the output range.
@@ -523,9 +507,6 @@ void ov::npuw::run_kv_cache_dynamic_quantization_passes(const std::shared_ptr<ov
 
         auto kv_dyn_quant = std::make_shared<ov::op::internal::DynamicQuantize>(dq_input, dq_config);
         kv_dyn_quant->set_friendly_name(make_name("DynamicQuantize") + "/" + kv_name);
-        if (cfg.fused_op) {
-            kv_dyn_quant->get_rt_info()[g_fused_op_rt_key] = true;
-        }
 
         create_result_with_name(kv_dyn_quant->output(1),
                                 make_name("DynamicQuantize") + "/" + g_present_name + "/" + kv_name + "/scale");
@@ -629,6 +610,7 @@ void ov::npuw::run_kv_cache_dynamic_quantization_passes(const std::shared_ptr<ov
     model->validate_nodes_and_infer_types();
 
     // For DynamicQuantize we need just to iterate over present.key/values results and insert DynQuante ops
+    std::vector<std::shared_ptr<ov::Node>> dq_to_decompose;
     auto original_results = model->get_results();
     for (const auto& result : original_results) {
         auto result_name = result->get_friendly_name();
@@ -669,16 +651,22 @@ void ov::npuw::run_kv_cache_dynamic_quantization_passes(const std::shared_ptr<ov
         auto kv_dyn_quant = create_dynamic_quantize(dq_input_value, is_key.has_value(), cfg);
 
         kv_result->input(0).replace_source_output(kv_dyn_quant->output(0));
+        if (!cfg.fused_op) {
+            dq_to_decompose.push_back(kv_dyn_quant);
+        }
 
         LOG_DEBUG("Done");
     }
     model->validate_nodes_and_infer_types();
 
-    // DynamicQuantize nodes of a fused_op cache are left as is, the rest is decomposed
-    ov::pass::Manager manager("insert_dq_internal_ops");
-    manager.register_pass<ov::npuw::DecomposeDynamicQuantize2>(v_tensors_transposed);  // asymmetric u8
-    manager.register_pass<ov::npuw::DecomposeDynamicQuantize>(v_tensors_transposed);   // symmetric i8/i4
-    manager.run_passes(model);
+    // A fused_op cache keeps its DynamicQuantize nodes for the compiler, so only the rest is decomposed
+    ov::npuw::DecomposeDynamicQuantize2 decompose_asym_u8(v_tensors_transposed);
+    ov::npuw::DecomposeDynamicQuantize decompose_i8_i4(v_tensors_transposed);
+    for (const auto& dq : dq_to_decompose) {
+        if (!decompose_asym_u8.apply(dq)) {
+            decompose_i8_i4.apply(dq);
+        }
+    }
 
     model->validate_nodes_and_infer_types();
 
