@@ -61,8 +61,9 @@ ACLConvolutionExecutor::ACLConvolutionExecutor(const ConvAttrs& attrs,
     auto paddingRight = (attrs.paddingR.size() >= 2U) ? attrs.paddingR[1] : attrs.paddingR[0];
     auto paddingTop = (attrs.paddingL.size() >= 2U) ? attrs.paddingL[0] : 0;
     auto paddingBottom = (attrs.paddingR.size() >= 2U) ? attrs.paddingR[0] : 0;
-    padStrideInfo = arm_compute::PadStrideInfo(attrs.stride[0],
-                                               attrs.stride[1],
+    // OpenVINO keeps the strides in H, W order, ACL takes the X (width) stride first
+    padStrideInfo = arm_compute::PadStrideInfo(attrs.stride[1],
+                                               attrs.stride[0],
                                                paddingLeft,
                                                paddingRight,
                                                paddingTop,

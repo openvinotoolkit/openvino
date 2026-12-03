@@ -985,6 +985,12 @@ void GraphOptimizer::FuseConvolutionAndZeroPointsARM(Graph& graph) {
             none_of(zpPrecision, ov::element::u8, ov::element::i8) || activationPrecision != zpPrecision) {
             return false;
         }
+        // the int8 ACL convolution takes i8 weights with i8 activations, and u8 or i8 weights with u8 activations
+        const auto weightsPrecision = conv->getOriginalInputPrecisionAtPort(1);
+        if (weightsPrecision != ov::element::i8 &&
+            (zpPrecision != ov::element::u8 || weightsPrecision != ov::element::u8)) {
+            return false;
+        }
 
         auto* zpInput = dynamic_cast<node::Input*>(zpNode.get());
         OPENVINO_ASSERT(zpInput, "Cannot cast zero point to Input node");
