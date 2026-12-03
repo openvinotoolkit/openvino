@@ -25,6 +25,9 @@ inline float FUNC(moe_mlp_fast_erf)(float x) {
 #elif defined(GATE_ACT_SITU)
 #    define MOE_GATE_ACT(x) (MOE_GATE_CAP * tanh((x) / MOE_GATE_CAP) / (1.0f + exp(-(x))))
 #    define MOE_UP_ACT(x)   (MOE_UP_CAP * tanh((float)(x) / MOE_UP_CAP))
+#elif defined(MOE_GATE_ACT_NATIVE)
+// For f16 outputs: native_exp / native_recip stay within one f16 ulp of exp
+#    define MOE_GATE_ACT(x) ((x) * native_recip(1.0f + native_exp(-(x))))
 #else
 #    define MOE_GATE_ACT(x) ((x) / (1.0f + exp(-(x))))
 #endif
