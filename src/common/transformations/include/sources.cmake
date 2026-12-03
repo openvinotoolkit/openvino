@@ -48,6 +48,7 @@ set(COMMON_OPTIMIZATIONS_HEADERS
     ${CMAKE_CURRENT_LIST_DIR}/transformations/common_optimizations/add_fake_quantize_fusion.hpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/common_optimizations/align_eltwise_input_ranks.hpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/common_optimizations/augru_cell_fusion.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/transformations/common_optimizations/avg_pool_to_reduce.hpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/common_optimizations/batch_to_space_fusion.hpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/common_optimizations/binarize_weights.hpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/common_optimizations/broadcast_elementwise_fusion.hpp
