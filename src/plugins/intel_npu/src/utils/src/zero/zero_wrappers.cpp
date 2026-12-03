@@ -4,12 +4,31 @@
 
 #include "intel_npu/utils/zero/zero_wrappers.hpp"
 
+#include <cstdlib>
 #include <functional>
+#include <string>
 
 #include "intel_npu/utils/zero/zero_api.hpp"
 #include "intel_npu/utils/zero/zero_utils.hpp"
 
 namespace intel_npu {
+
+namespace {
+
+// PROTOTYPE: OPENVINO_NPU_FORCE_TURBO=NO (or OFF, 0) creates the queues as configured; on by default
+bool force_turbo() {
+    static const bool enabled = []() {
+        const char* value = std::getenv("OPENVINO_NPU_FORCE_TURBO");
+        if (value == nullptr) {
+            return true;
+        }
+        const std::string text(value);
+        return !(text == "NO" || text == "OFF" || text == "0");
+    }();
+    return enabled;
+}
+
+}  // namespace
 
 CommandQueueDesc::CommandQueueDesc() {
     updateKey();
@@ -152,31 +171,7 @@ CommandList::CommandList(const std::shared_ptr<ZeroInitStructsHolder>& init_stru
         zeCommandListCreate(_init_structs->getContext(), _init_structs->getDevice(), &desc, &_handle));
 
     try {
-        uint32_t mutable_command_list_ext_version = _init_structs->getMutableCommandListExtVersion();
-        if (mutable_command_list_ext_version >= ZE_MAKE_VERSION(1, 0)) {
-            ze_mutable_command_id_exp_desc_t mutable_cmd_id_desc = {};
-
-            mutable_cmd_id_desc.stype = ZE_STRUCTURE_TYPE_MUTABLE_COMMAND_ID_EXP_DESC;
-
-            if (mutable_command_list_ext_version >= ZE_MAKE_VERSION(1, 1)) {
-                mutable_cmd_id_desc.flags = ZE_MUTABLE_COMMAND_EXP_FLAG_GRAPH_ARGUMENTS;
-            } else {
-                mutable_cmd_id_desc.flags = ZE_MUTABLE_COMMAND_EXP_FLAG_GRAPH_ARGUMENT_DEPRECATED;
-            };
-
-            auto result = zeCommandListGetNextCommandIdExp(_handle, &mutable_cmd_id_desc, &_command_id);
-            if (result == ZE_RESULT_ERROR_INVALID_ENUMERATION) {
-                // If ZE_MUTABLE_COMMAND_EXP_FLAG_GRAPH_ARGUMENTS is not supported by the driver, try again with
-                // ZE_MUTABLE_COMMAND_EXP_FLAG_GRAPH_ARGUMENT_DEPRECATED
-                mutable_cmd_id_desc.flags = ZE_MUTABLE_COMMAND_EXP_FLAG_GRAPH_ARGUMENT_DEPRECATED;
-
-                THROW_ON_FAIL_FOR_LEVELZERO(
-                    "zeCommandListGetNextCommandIdExp",
-                    zeCommandListGetNextCommandIdExp(_handle, &mutable_cmd_id_desc, &_command_id));
-            } else {
-                THROW_ON_FAIL_FOR_LEVELZERO("zeCommandListGetNextCommandIdExp", result);
-            }
-        }
+        _command_id = getNextCommandId();
     } catch (...) {
         auto result = zeCommandListDestroy(_handle);
         _handle = nullptr;
@@ -186,6 +181,38 @@ CommandList::CommandList(const std::shared_ptr<ZeroInitStructsHolder>& init_stru
 
         throw;
     }
+}
+uint64_t CommandList::getNextCommandId() const {
+    uint64_t command_id = 0;
+
+    uint32_t mutable_command_list_ext_version = _init_structs->getMutableCommandListExtVersion();
+    if (mutable_command_list_ext_version < ZE_MAKE_VERSION(1, 0)) {
+        return command_id;
+    }
+
+    ze_mutable_command_id_exp_desc_t mutable_cmd_id_desc = {};
+
+    mutable_cmd_id_desc.stype = ZE_STRUCTURE_TYPE_MUTABLE_COMMAND_ID_EXP_DESC;
+
+    if (mutable_command_list_ext_version >= ZE_MAKE_VERSION(1, 1)) {
+        mutable_cmd_id_desc.flags = ZE_MUTABLE_COMMAND_EXP_FLAG_GRAPH_ARGUMENTS;
+    } else {
+        mutable_cmd_id_desc.flags = ZE_MUTABLE_COMMAND_EXP_FLAG_GRAPH_ARGUMENT_DEPRECATED;
+    };
+
+    auto result = zeCommandListGetNextCommandIdExp(_handle, &mutable_cmd_id_desc, &command_id);
+    if (result == ZE_RESULT_ERROR_INVALID_ENUMERATION) {
+        // If ZE_MUTABLE_COMMAND_EXP_FLAG_GRAPH_ARGUMENTS is not supported by the driver, try again with
+        // ZE_MUTABLE_COMMAND_EXP_FLAG_GRAPH_ARGUMENT_DEPRECATED
+        mutable_cmd_id_desc.flags = ZE_MUTABLE_COMMAND_EXP_FLAG_GRAPH_ARGUMENT_DEPRECATED;
+
+        THROW_ON_FAIL_FOR_LEVELZERO("zeCommandListGetNextCommandIdExp",
+                                    zeCommandListGetNextCommandIdExp(_handle, &mutable_cmd_id_desc, &command_id));
+    } else {
+        THROW_ON_FAIL_FOR_LEVELZERO("zeCommandListGetNextCommandIdExp", result);
+    }
+
+    return command_id;
 }
 void CommandList::reset() const {
     THROW_ON_FAIL_FOR_LEVELZERO("zeCommandListReset", zeCommandListReset(_handle));
@@ -231,12 +258,15 @@ CommandList::~CommandList() {
     }
 }
 void CommandList::updateMutableCommandList(uint32_t index, const void* data) const {
+    updateMutableCommandList(index, data, _command_id);
+}
+void CommandList::updateMutableCommandList(uint32_t index, const void* data, uint64_t command_id) const {
     ze_mutable_graph_argument_exp_desc_t desc = {};
 
     desc.stype = (_init_structs->getZeDrvApiVersion() >= ZE_MAKE_VERSION(1, 11))
                      ? ZE_STRUCTURE_TYPE_MUTABLE_GRAPH_ARGUMENT_EXP_DESC
                      : static_cast<ze_structure_type_t>(ZE_STRUCTURE_TYPE_MUTABLE_GRAPH_ARGUMENT_EXP_DESC_DEPRECATED);
-    desc.commandId = _command_id;
+    desc.commandId = command_id;
     desc.argIndex = index;
     desc.pArgValue = data;
 
@@ -250,12 +280,18 @@ void CommandList::updateMutableCommandList(uint32_t index, const void* data) con
 void CommandList::updateMutableCommandListWithStrides(uint32_t index,
                                                       const void* data,
                                                       const std::vector<size_t>& strides) const {
+    updateMutableCommandListWithStrides(index, data, strides, _command_id);
+}
+void CommandList::updateMutableCommandListWithStrides(uint32_t index,
+                                                      const void* data,
+                                                      const std::vector<size_t>& strides,
+                                                      uint64_t command_id) const {
     ze_mutable_graph_argument_exp_desc_t desc = {};
 
     desc.stype = (_init_structs->getZeDrvApiVersion() >= ZE_MAKE_VERSION(1, 11))
                      ? ZE_STRUCTURE_TYPE_MUTABLE_GRAPH_ARGUMENT_EXP_DESC
                      : static_cast<ze_structure_type_t>(ZE_STRUCTURE_TYPE_MUTABLE_GRAPH_ARGUMENT_EXP_DESC_DEPRECATED);
-    desc.commandId = _command_id;
+    desc.commandId = command_id;
     desc.argIndex = index;
     desc.pArgValue = data;
 
@@ -304,14 +340,23 @@ CommandQueue::CommandQueue(const std::shared_ptr<ZeroInitStructsHolder>& init_st
     ze_command_queue_desc_npu_ext_t turbo_cfg = {};
     ze_command_queue_desc_npu_ext_2_t command_queue_desc = {};
 
-    if (_desc.options()) {
+    // PROTOTYPE: every queue runs in turbo mode, whatever NPU_TURBO says, unless OPENVINO_NPU_FORCE_TURBO=NO. Only the
+    // queue the driver creates gets the option: _desc keeps the configured options (the queue pool and the execution
+    // lists compare those), and the TURBO config option, which also goes to the compiler, is left alone.
+    auto options = _desc.options();
+    const bool forced = force_turbo() && _init_structs->getCommandQueueDdiTable().version() >= ZE_MAKE_VERSION(1, 0);
+    if (forced) {
+        options |= ZE_NPU_COMMAND_QUEUE_OPTION_TURBO;
+    }
+
+    if (options) {
         if (_init_structs->getCommandQueueDdiTable().version() == ZE_MAKE_VERSION(1, 0)) {
             turbo_cfg.stype = ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC_NPU_EXT;
-            turbo_cfg.turbo = _desc.options() & ZE_NPU_COMMAND_QUEUE_OPTION_TURBO;
+            turbo_cfg.turbo = options & ZE_NPU_COMMAND_QUEUE_OPTION_TURBO;
             ze_queue_desc.pNext = &turbo_cfg;
         } else if (_init_structs->getCommandQueueDdiTable().version() > ZE_MAKE_VERSION(1, 0)) {
             command_queue_desc.stype = ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC_NPU_EXT_2;
-            command_queue_desc.options = _desc.options();
+            command_queue_desc.options = options;
             ze_queue_desc.pNext = &command_queue_desc;
         }
     }
@@ -319,6 +364,11 @@ CommandQueue::CommandQueue(const std::shared_ptr<ZeroInitStructsHolder>& init_st
     THROW_ON_FAIL_FOR_LEVELZERO(
         "zeCommandQueueCreate",
         zeCommandQueueCreate(_init_structs->getContext(), _init_structs->getDevice(), &ze_queue_desc, &_handle));
+    _log.info("CommandQueue %p created, options %#x (configured %#x%s)",
+              static_cast<void*>(_handle),
+              options,
+              _desc.options(),
+              forced ? ", turbo forced" : "");
 
     if (_desc.workload().has_value()) {
         try {

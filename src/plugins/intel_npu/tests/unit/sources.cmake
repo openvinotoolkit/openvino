@@ -31,6 +31,7 @@ set(OV_NPU_UNIT_TEST_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/npuw/dq_matmul_cwi_shared_weight_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/dq_matmul_gq2i_zero_point_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/duplicate_shared_kv_concat_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/npuw/exec_list_switches_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/dynamic_quantize_accuracy_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/failsafe.cpp
     ${CMAKE_CURRENT_LIST_DIR}/npuw/fake_npu_remote_context.cpp
