@@ -180,7 +180,7 @@ void MapHolder::setup(HANDLE file_handle, size_t offset, size_t size, MmapMode m
     }
     const auto file_size = static_cast<size_t>(file_size_li.QuadPart);
 
-    m_size = (size == auto_size) ? file_size - offset : size;
+    m_size = (size == std::dynamic_extent) ? file_size - offset : size;
     if (offset + m_size > file_size || offset + m_size < offset) {
         throw std::runtime_error{"Requested mapping range exceeds file size"};
     }
@@ -274,7 +274,7 @@ util::AlignedRegion clamp_align_region(const void* data, size_t mapping_size, si
         return {};
     }
     const auto available = mapping_size - offset;
-    const auto raw_len = (size == auto_size) ? available : std::min(size, available);
+    const auto raw_len = (size == std::dynamic_extent) ? available : std::min(size, available);
     return util::align_region(reinterpret_cast<uintptr_t>(data) + offset, raw_len, page_size);
 }
 

@@ -61,7 +61,7 @@ inline util::AlignedRegion make_madvise_region(const void* data, size_t mapping_
         return {};
     } else {
         const auto available = mapping_size - offset;
-        const auto raw_len = (size == auto_size) ? available : std::min(size, available);
+        const auto raw_len = (size == std::dynamic_extent) ? available : std::min(size, available);
         return util::align_region(reinterpret_cast<uintptr_t>(data) + offset, raw_len, page_size);
     }
 }
@@ -170,7 +170,7 @@ public:
             throw std::runtime_error("Can not get file size for fd=" + std::to_string(fd));
         }
         const auto file_size = static_cast<size_t>(sb.st_size);
-        m_size = (size == auto_size) ? file_size - offset : size;
+        m_size = (size == std::dynamic_extent) ? file_size - offset : size;
         if (offset + m_size > file_size || offset + m_size < offset) {
             throw std::runtime_error("Requested mapping range exceeds file size for fd=" + std::to_string(fd));
         }

@@ -13,6 +13,7 @@
 #include <iostream>
 #include <numeric>
 #include <random>
+#include <span>
 #include <sstream>
 #include <thread>
 #include <utility>
@@ -95,7 +96,7 @@ using RangedMappingTestParams = std::tuple<RangedMappingTestRegions, bool>;
 
 namespace {
 size_t calc_sector_actual_size(size_t offset, size_t size, size_t file_actual_size) {
-    return size == auto_size ? file_actual_size - offset : size;
+    return size == std::dynamic_extent ? file_actual_size - offset : size;
 }
 }  // namespace
 
@@ -236,10 +237,10 @@ INSTANTIATE_TEST_SUITE_P(MappedMemory,
                                                 {0, 3 * pg_sz, 7 * pg_sz, 1024, (7 * pg_sz + 1024)},
                                                 {0, pg_sz, pg_sz, pg_sz, (2 * pg_sz)},
                                                 {100, 50, 150, 30, 180},
-                                                {1, auto_size, 0, auto_size, pg_sz},
+                                                {1, std::dynamic_extent, 0, std::dynamic_extent, pg_sz},
                                                 {0, 40, 0, 41, 42},
-                                                {11, auto_size, 17, 80, 101},
-                                                {10, auto_size, 0, 90, 100}}),
+                                                {11, std::dynamic_extent, 17, 80, 101},
+                                                {10, std::dynamic_extent, 0, 90, 100}}),
                                             ::testing::ValuesIn(std::vector<bool>{true, false})),
                          RangedMappingTest::test_name);
 
@@ -284,7 +285,7 @@ TEST_F(ReadWriteMappingTest, writes_at_offset_leave_other_bytes_intact) {
 }
 
 TEST_F(ReadWriteMappingTest, read_write_mappings_report_no_mapping_id) {
-    auto rw_whole = load_mmap_object(m_file_path, 0, auto_size, MmapMode::READ_WRITE);
+    auto rw_whole = load_mmap_object(m_file_path, 0, std::dynamic_extent, MmapMode::READ_WRITE);
     auto rw_part = load_mmap_object(m_file_path, 128, 256, MmapMode::READ_WRITE);
 
     ASSERT_NE(rw_whole, nullptr);
@@ -321,7 +322,7 @@ TEST_F(HintEvictTest, full_evict_then_read_matches_original) {
     ASSERT_THAT(m_expected, ElementsAreArray(reinterpret_cast<const uint8_t*>(mm->data()), mm->size()));
 
     // Evict all mapped pages.
-    mm->hint_evict(0, auto_size);
+    mm->hint_evict();
 
     // All bytes must be transparently restored and unchanged.
     EXPECT_THAT(m_expected, ElementsAreArray(reinterpret_cast<const uint8_t*>(mm->data()), mm->size()));
@@ -341,14 +342,14 @@ TEST_F(HintEvictTest, partial_evict_then_read_matches_original) {
 TEST_F(HintEvictTest, multiple_evict_cycles_are_idempotent) {
     // Use a page-aligned but not granularity-aligned offset to exercise head_pad on each cycle.
     constexpr size_t k_offset = 4096;
-    auto mm = load_mmap_object(m_file_path, k_offset, auto_size);
+    auto mm = load_mmap_object(m_file_path, k_offset, std::dynamic_extent);
     ASSERT_NE(mm, nullptr);
     ASSERT_EQ(mm->size(), k_hint_evict_file_size - k_offset);
 
     const std::vector<uint8_t> expected_slice(m_expected.begin() + k_offset, m_expected.end());
 
     for (int cycle = 0; cycle < 3; ++cycle) {
-        mm->hint_evict(0, auto_size);
+        mm->hint_evict();
         EXPECT_THAT(expected_slice, ElementsAreArray(reinterpret_cast<const uint8_t*>(mm->data()), mm->size()))
             << "Data mismatch after evict cycle " << cycle;
     }
@@ -356,11 +357,11 @@ TEST_F(HintEvictTest, multiple_evict_cycles_are_idempotent) {
 
 TEST_F(HintEvictTest, evict_then_read_via_file_handle_matches_original) {
     const auto handle = utils::open_ro_file(m_file_path);
-    auto mm = load_mmap_object(handle, 0, auto_size);
+    auto mm = load_mmap_object(handle, 0, std::dynamic_extent);
     ASSERT_NE(mm, nullptr);
     ASSERT_EQ(mm->size(), k_hint_evict_file_size);
 
-    mm->hint_evict(0, auto_size);
+    mm->hint_evict();
 
     EXPECT_THAT(m_expected, ElementsAreArray(reinterpret_cast<const uint8_t*>(mm->data()), mm->size()));
 }
@@ -375,7 +376,7 @@ TEST_F(HintEvictTest, evict_with_anonymous_tail_matches_original) {
     ASSERT_NE(mm, nullptr);
     ASSERT_EQ(mm->size(), m_expected.size());
 
-    mm->hint_evict(0, auto_size);
+    mm->hint_evict();
 
     EXPECT_THAT(m_expected, ElementsAreArray(reinterpret_cast<const uint8_t*>(mm->data()), mm->size()));
 }
@@ -385,13 +386,13 @@ TEST_F(HintEvictTest, evict_with_nonzero_offset_matches_original) {
     constexpr size_t k_offset = 4096;
     ASSERT_LT(k_offset, k_hint_evict_file_size);
 
-    auto mm = load_mmap_object(m_file_path, k_offset, auto_size);
+    auto mm = load_mmap_object(m_file_path, k_offset, std::dynamic_extent);
     ASSERT_NE(mm, nullptr);
     ASSERT_EQ(mm->size(), k_hint_evict_file_size - k_offset);
 
     const std::vector<uint8_t> expected_slice(m_expected.begin() + k_offset, m_expected.end());
 
-    mm->hint_evict(0, auto_size);
+    mm->hint_evict();
 
     EXPECT_THAT(expected_slice, ElementsAreArray(reinterpret_cast<const uint8_t*>(mm->data()), mm->size()));
 }

@@ -17,15 +17,6 @@
 #include <system_error>
 #include <type_traits>
 
-namespace ov {
-
-/**
- * @brief Generic constant to indicate automatic size calculation is required.
- */
-inline constexpr auto auto_size = std::numeric_limits<size_t>::max();
-
-}  // namespace ov
-
 namespace ov::util {
 
 /** @brief One mebibyte (1024 * 1024 bytes). */
@@ -190,16 +181,16 @@ public:
     /**
      * @brief Hint to release the underlying memory if possible (e.g. unmaps/decommits).
      * @param offset Offset within the buffer where the region starts. Defaults to the buffer start.
-     * @param size   Size of the region in bytes. Defaults to the rest of the buffer when set to auto_size.
+     * @param size   Size of the region in bytes. Defaults to the rest of the buffer when set to std::dynamic_extent.
      */
-    virtual void hint_evict(size_t offset = 0, size_t size = auto_size) noexcept = 0;
+    virtual void hint_evict(size_t offset = 0, size_t size = std::dynamic_extent) noexcept = 0;
     /**
      * @brief Hint to start fetching the data to memory in the background, returns immediately.
      * @param offset Offset within the buffer where the region starts. Defaults to the buffer start.
-     * @param size   Size of the region in bytes. Defaults to the rest of the buffer when set to auto_size.
+     * @param size   Size of the region in bytes. Defaults to the rest of the buffer when set to std::dynamic_extent.
      * @return A handle to wait for the data to be resident; an invalid handle means there is nothing to wait for.
      */
-    virtual PrefetchToken hint_prefetch(size_t offset = 0, size_t size = auto_size) noexcept = 0;
+    virtual PrefetchToken hint_prefetch(size_t offset = 0, size_t size = std::dynamic_extent) noexcept = 0;
 };
 
 /**

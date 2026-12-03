@@ -31,7 +31,7 @@ std::shared_ptr<ov::MappedMemory> ov::npuw::s11n::mmap_weights(const ov::FileHan
     // Unknown position (a non-seekable handle) is the same as "from the start".
     const auto region_offset = ov::util::get_file_position(handle).value_or(0u);
     LOG_DEBUG("Mapping weights from the provided file handle at offset " << region_offset << " up to EOF.");
-    // auto_size: to EOF. The region is only an upper bound on the weights - individual weights are
+    // std::dynamic_extent: to EOF. The region is only an upper bound on the weights - individual weights are
     // range-checked against it in Const::validate_weight_range().
     return ov::load_mmap_object(handle, static_cast<std::size_t>(region_offset));
 }

@@ -10,6 +10,7 @@
 #include <fstream>
 #include <future>
 #include <optional>
+#include <span>
 #include <sstream>
 #include <vector>
 
@@ -821,11 +822,11 @@ TEST_F(SharedBufferTest, region_hint_is_shifted_to_source_and_not_clamped) {
     EXPECT_CALL(*source, hint_evict(offset, size)).Times(1);
     buffer->hint_evict(0, size);
 
-    // auto_size is the size of the shared buffer, the source decides about the range exceeding it
+    // std::dynamic_extent is the size of the shared buffer, the source decides about the range exceeding it
     EXPECT_CALL(*source, hint_evict(offset + 8, buffer_size)).Times(1);
-    buffer->hint_evict(8, ov::auto_size);
+    buffer->hint_evict(8, std::dynamic_extent);
     EXPECT_CALL(*source, hint_evict(offset + size, buffer_size)).Times(1);
-    buffer->hint_evict(size, ov::auto_size);
+    buffer->hint_evict(size, std::dynamic_extent);
 }
 
 TEST_F(SharedBufferTest, common_buffer_keeps_source_id_and_offset) {
@@ -843,7 +844,7 @@ TEST_F(SharedBufferTest, common_buffer_keeps_source_id_and_offset) {
 }
 
 TEST_F(SharedBufferTest, writable_mmap_shared_buffer_has_no_id) {
-    auto mapped = ov::load_mmap_object(m_file_path, 0, ov::auto_size, ov::MmapMode::READ_WRITE);
+    auto mapped = ov::load_mmap_object(m_file_path, 0, std::dynamic_extent, ov::MmapMode::READ_WRITE);
     ASSERT_FALSE(mapped->get_id().has_value());
 
     auto buffer =

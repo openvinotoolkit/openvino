@@ -12,6 +12,7 @@
 #include <fstream>
 #include <future>
 #include <numeric>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -1761,7 +1762,7 @@ TEST_F(OVTensorTest, mappedMemoryPrefetchForwardsCompletionToken) {
     std::promise<void> completion;
     const auto expected = completion.get_future().share();
 
-    EXPECT_CALL(*mapping, hint_prefetch(0, ov::auto_size)).Times(2).WillRepeatedly(testing::Return(expected));
+    EXPECT_CALL(*mapping, hint_prefetch(0, std::dynamic_extent)).Times(2).WillRepeatedly(testing::Return(expected));
     const auto memory_token = memory->hint_prefetch();
     const auto hints_token = hints->hint_prefetch();
     ASSERT_TRUE(memory_token.valid());
@@ -1780,7 +1781,7 @@ TEST_F(OVTensorTest, bufferTensorViewsBufferAndTakesItsId) {
     EXPECT_EQ(tensor.data(), static_cast<const void*>(mapping->data()));
     EXPECT_EQ(ov::get_tensor_source_id(tensor), std::optional<uint64_t>{7u});
 
-    EXPECT_CALL(*mapping, hint_prefetch(0, ov::auto_size));
+    EXPECT_CALL(*mapping, hint_prefetch(0, std::dynamic_extent));
     auto hints = ov::get_memory_hints(tensor);
     EXPECT_EQ(hints.get(), static_cast<ov::util::IMemoryHints*>(mapping.get()));
     hints->hint_prefetch();

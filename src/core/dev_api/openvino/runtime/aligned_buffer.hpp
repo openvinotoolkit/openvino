@@ -6,6 +6,7 @@
 
 #include <cstddef>
 #include <memory>
+#include <span>
 
 #include "openvino/core/attribute_adapter.hpp"
 #include "openvino/core/core_visibility.hpp"
@@ -76,8 +77,8 @@ public:
     AlignedBuffer(const AlignedBuffer&) = delete;
     AlignedBuffer& operator=(const AlignedBuffer&) = delete;
 
-    void hint_evict(size_t offset = 0, size_t size = auto_size) noexcept override;
-    util::PrefetchToken hint_prefetch(size_t offset = 0, size_t size = auto_size) noexcept override;
+    void hint_evict(size_t offset = 0, size_t size = std::dynamic_extent) noexcept override;
+    util::PrefetchToken hint_prefetch(size_t offset = 0, size_t size = std::dynamic_extent) noexcept override;
 
 protected:
     std::byte* m_aligned_buffer;
