@@ -442,7 +442,7 @@ std::vector<float> infer_on_ones(ov::InferRequest& request, std::size_t size) {
     return {values, values + output.get_size()};
 }
 
-TEST(AvgPoolingV16CeilTorchCPUTest, DilatedEmptyWindowStatic) {
+TEST(AvgPoolingV16CeilTorchCPUTest, smoke_DilatedEmptyWindowStatic) {
     ov::Core core;
     auto compiled =
         core.compile_model(dilated_avg_pool_model({1, 1, 3}), "CPU", {ov::hint::inference_precision(ov::element::f32)});
@@ -450,7 +450,7 @@ TEST(AvgPoolingV16CeilTorchCPUTest, DilatedEmptyWindowStatic) {
     EXPECT_EQ(infer_on_ones(request, 3), (std::vector<float>{0.5F, 0.0F, 1.0F}));
 }
 
-TEST(AvgPoolingV16CeilTorchCPUTest, DilatedEmptyWindowDynamic) {
+TEST(AvgPoolingV16CeilTorchCPUTest, smoke_DilatedEmptyWindowDynamic) {
     ov::Core core;
     auto compiled = core.compile_model(dilated_avg_pool_model({1, 1, -1}),
                                        "CPU",
