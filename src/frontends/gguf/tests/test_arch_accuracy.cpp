@@ -155,11 +155,13 @@ TEST(GGUFQwenMtpAccuracy, TargetAndDraftPrefillDecodeMatchGgmlCpu) {
                 const auto& expected = ov_gguf_test::npz_array(arrays, std::string(key) + std::to_string(step));
                 const auto actual = request.get_tensor(output);
                 const bool logits = std::string(output) == "logits";
-                const ov::Shape shape = logits ? ov::Shape{1, 1, 32} : expected.shape;
+                const ov::Shape shape = logits ? ov::Shape{1, length, 32} : expected.shape;
                 ASSERT_EQ(actual.get_shape(), shape);
-                const auto* reference = expected.data<float>() + (logits ? expected.num_vals - 32 : 0);
+                // The target oracle stores only last-token logits; compare that position.
+                const size_t compared = logits ? 32 : actual.get_size();
+                const auto* reference = expected.data<float>() + (expected.num_vals - compared);
                 ov_gguf_test::expect_nmse_below(
-                    ov_gguf_test::nmse(actual.data<const float>(), reference, actual.get_size()),
+                    ov_gguf_test::nmse(actual.data<const float>() + (actual.get_size() - compared), reference, compared),
                     1e-5);
             }
             offset += length;
