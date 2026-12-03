@@ -14,8 +14,9 @@ namespace ov::npuw {
 // models, so that it can be reshaped into static variants for NPU.
 //
 // The CB pipeline's model takes its tokens in the batch position:
-// SDPAToPagedAttention unsqueezes input_ids and position_ids to [tokens, 1].
-// After the pass the model takes them as [1, tokens], so its layers work on
+// SDPAToPagedAttention unsqueezes input_ids, or the inputs_embeds of a VLM, and
+// position_ids to [tokens, 1, ...]. After the pass the model takes them as
+// [1, tokens, ...], per_layer_inputs too, so its layers work on
 // [1, tokens, hidden], which the NPU compiler and the NPUW patterns are
 // written for. What reads the tokens first, the PA ops and the pick of the
 // sampled rows, keeps its shapes through a Reshape.

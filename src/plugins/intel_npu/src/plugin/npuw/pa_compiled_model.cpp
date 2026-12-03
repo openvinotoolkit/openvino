@@ -76,10 +76,15 @@ ov::SoPtr<ov::ITensor> make_vec_tensor(const std::vector<T>& vals) {
     return tensor;
 }
 
+// The inputs that carry one row per token, the ones a chunk takes its rows of.
+constexpr std::array<const char*, 4> kTokenInputs = {"input_ids", "inputs_embeds", "per_layer_inputs", "position_ids"};
+
 // The inputs run_chunk can rebase per chunk. A model with any other input
-// (embeddings, M-RoPE, per-layer block tables, eviction) runs every dispatch 1:1.
+// (M-RoPE, token types, per-layer block tables, eviction) runs every dispatch 1:1.
 bool is_chunkable_pa_model(const std::shared_ptr<ov::Model>& model) {
     static const std::unordered_set<std::string> supported = {"input_ids",
+                                                              "inputs_embeds",
+                                                              "per_layer_inputs",
                                                               "position_ids",
                                                               "past_lens",
                                                               "subsequence_begins",
@@ -99,8 +104,7 @@ bool is_chunkable_pa_model(const std::shared_ptr<ov::Model>& model) {
         }
         seen.insert(name);
     }
-    for (const char* required : {"input_ids",
-                                 "position_ids",
+    for (const char* required : {"position_ids",
                                  "past_lens",
                                  "subsequence_begins",
                                  "block_indices",
@@ -111,11 +115,16 @@ bool is_chunkable_pa_model(const std::shared_ptr<ov::Model>& model) {
             return false;
         }
     }
+    // The tokens come as ids, or as embeddings in a VLM.
+    const bool embeds = seen.count("inputs_embeds") > 0;
+    if (embeds == (seen.count("input_ids") > 0)) {
+        return false;
+    }
     // A flat token stream, which SDPAToPagedAttention unsqueezes for the layers.
-    for (const char* name : {"input_ids", "position_ids"}) {
+    for (const char* name : {embeds ? "inputs_embeds" : "input_ids", "position_ids"}) {
         const auto input = model->input(name);
         const auto& rank = input.get_partial_shape().rank();
-        if (rank.is_dynamic() || rank.get_length() != 1) {
+        if (rank.is_dynamic() || rank.get_length() != (input.get_any_name() == "inputs_embeds" ? 2 : 1)) {
             return false;
         }
         for (const auto& reader : input.get_target_inputs()) {
@@ -129,7 +138,8 @@ bool is_chunkable_pa_model(const std::shared_ptr<ov::Model>& model) {
         return false;
     }
     const auto& lshape = outputs.front().get_partial_shape();
-    return lshape.rank().is_static() && lshape.rank().get_length() == 3 && lshape[1].is_static() &&
+    // [tokens, 1, vocab], the 1 dynamic when an input of the model has its dimensions all dynamic.
+    return lshape.rank().is_static() && lshape.rank().get_length() == 3 && lshape[1].compatible(1) &&
            lshape[2].is_static();
 }
 
@@ -181,10 +191,22 @@ std::shared_ptr<ov::Model> derive_pa_semi_static_model(const std::shared_ptr<ov:
         derived->remove_result(result);
     }
     derived->remove_parameter(ov::as_type_ptr<ov::op::v0::Parameter>(sampled));
-    derived->reshape({{"input_ids", ov::PartialShape{1, static_cast<int64_t>(chunk_size)}},
-                      {"position_ids", ov::PartialShape{1, static_cast<int64_t>(chunk_size)}}});
+    // The tokens are the second dimension of every input that carries them.
+    std::map<std::string, ov::PartialShape> shapes;
+    for (const char* name : kTokenInputs) {
+        if (ov::npuw::util::has_input(derived, name)) {
+            auto shape = derived->input(name).get_partial_shape();
+            shape[1] = static_cast<int64_t>(chunk_size);
+            shapes.emplace(name, shape);
+        }
+    }
+    derived->reshape(shapes);
     for (const auto& node : derived->get_ops()) {
-        if (ov::is_type<ov::op::PagedAttentionExtension>(node) && node->get_input_shape(0)[0] != chunk_size) {
+        if (!ov::is_type<ov::op::PagedAttentionExtension>(node)) {
+            continue;
+        }
+        const auto& queries = node->get_input_partial_shape(0);
+        if (queries.is_dynamic() || queries[0] != static_cast<int64_t>(chunk_size)) {
             return nullptr;  // The layers do not keep the token count
         }
     }
@@ -551,14 +573,15 @@ void ov::npuw::PAInferRequest::run_chunk(ChunkRequest& chunk,
         return ov::npuw::util::view(inner(name), 0, static_cast<std::size_t>(start), static_cast<std::size_t>(n));
     };
 
-    // A variant takes its tokens as [1, tokens].
-    const auto tokens = [&](const char* name) {
-        const auto view = slice(name, global_start, n_chunk_tokens);
-        const ov::Shape shape = {1, static_cast<std::size_t>(n_chunk_tokens)};
-        return ov::get_tensor_impl(ov::Tensor(view->get_element_type(), shape, view->data()));
-    };
-    set("input_ids", tokens("input_ids"));
-    set("position_ids", tokens("position_ids"));
+    // A variant takes its tokens as [1, tokens, ...], the caller's rows as they are.
+    for (const char* name : kTokenInputs) {
+        const auto port = chunk.inputs.find(name);
+        if (port != chunk.inputs.end()) {
+            const auto view = slice(name, global_start, n_chunk_tokens);
+            set(name,
+                ov::get_tensor_impl(ov::Tensor(view->get_element_type(), port->second.get_shape(), view->data())));
+        }
+    }
 
     // The chunk is a dispatch of its own. Its tokens may be a part of one
     // subsequence (a prefill) or several whole ones (a decode batch): each
@@ -620,7 +643,7 @@ void ov::npuw::PAInferRequest::infer_chunked(const pa::Dispatch& d) {
     };
     const auto& lm_head = m_lm_head_request->get_compiled_model();
     m_sampled_hidden = sized(lm_head->inputs().front());
-    m_chunked_logits = sized(get_outputs().front());
+    m_chunked_logits = sized(lm_head->outputs().front());
 
     const bool verbose = ov::npuw::get_log_level() >= ov::npuw::LogLevel::Verbose;
     std::ostringstream plan;

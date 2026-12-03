@@ -139,8 +139,9 @@ TEST(PAVariantConfig, CallerCompilationModeParamsExtendTheDefaults) {
 
 // The synthetic LLM as the GenAI CB pipeline hands it to a device: PA ops on
 // the caches, and the LM head behind a Gather of the sampled token rows.
-std::shared_ptr<ov::Model> make_pipeline_pa_model() {
-    auto model = ov::test::npuw::build_llm_test_model();
+std::shared_ptr<ov::Model> make_pipeline_pa_model(
+    const ov::test::npuw::LLMConfig& cfg = ov::test::npuw::make_test_model_config()) {
+    auto model = ov::test::npuw::build_llm_test_model(cfg);
     ov::pass::Manager manager;
     manager.register_pass<ov::pass::SDPAToPagedAttention>();
     manager.run_passes(model);
@@ -307,10 +308,11 @@ TEST(PAVariantModel, ConvertsBF16WeightsOnce) {
 
 // Runs a prefill of `prompt` tokens and one decode step for a batch of
 // `sequences`, and returns the logits of each, as the CB pipeline would drive
-// the model.
+// the model. With `embeds_width`, the tokens go in as embeddings of that width.
 std::vector<std::vector<float>> prefill_and_decode(ov::CompiledModel& compiled,
                                                    std::size_t prompt,
-                                                   std::size_t sequences) {
+                                                   std::size_t sequences,
+                                                   std::size_t embeds_width = 0) {
     constexpr std::size_t kBlockSize = 32;
     constexpr std::size_t kBlocks = 8;
     auto request = compiled.create_infer_request();
@@ -352,7 +354,18 @@ std::vector<std::vector<float>> prefill_and_decode(ov::CompiledModel& compiled,
             subsequence_begins.push_back(static_cast<int32_t>(ids.size()));
             table_begins.push_back(static_cast<int32_t>(table.size()));
         }
-        request.set_tensor("input_ids", i64(ids));
+        if (embeds_width > 0) {
+            // Embeddings of about unit scale, as an embedding table gives them.
+            ov::Tensor embeds(ov::element::f32, {ids.size(), embeds_width});
+            for (std::size_t i = 0; i < ids.size(); ++i) {
+                for (std::size_t j = 0; j < embeds_width; ++j) {
+                    embeds.data<float>()[i * embeds_width + j] = 2.f * std::sin(0.37f * ids[i] + 0.11f * j);
+                }
+            }
+            request.set_tensor("inputs_embeds", embeds);
+        } else {
+            request.set_tensor("input_ids", i64(ids));
+        }
         request.set_tensor("position_ids", i64(positions));
         request.set_tensor("past_lens", i32(std::vector<int32_t>(sequences, static_cast<int32_t>(past))));
         request.set_tensor("subsequence_begins", i32(subsequence_begins));
@@ -408,6 +421,44 @@ TEST(PACompiledModelEndToEnd, VariantsCompileAndMatchTheDynamicModel) {
 
     const auto expected = prefill_and_decode(reference, 130, 13);
     const auto actual = prefill_and_decode(front_end, 130, 13);
+    ASSERT_EQ(expected.size(), actual.size());
+    for (std::size_t step = 0; step < expected.size(); ++step) {
+        ASSERT_EQ(expected[step].size(), actual[step].size());
+        float scale = 1.f;
+        for (const auto v : expected[step]) {
+            scale = std::max(scale, std::fabs(v));
+        }
+        for (std::size_t i = 0; i < expected[step].size(); ++i) {
+            EXPECT_NEAR(expected[step][i], actual[step][i], 1e-3f * scale) << "step " << step << " at " << i;
+        }
+    }
+}
+
+// A VLM takes its tokens as embeddings. The variants take their rows as they
+// take ids, as [1, tokens, hidden], and serve the dispatches the same way.
+TEST(PACompiledModelEndToEnd, VariantsTakeEmbeddingsAndMatchTheDynamicModel) {
+    auto cfg = ov::test::npuw::make_test_model_config();
+    cfg.use_inputs_embeds = true;
+    const auto model = make_pipeline_pa_model(cfg);
+    ASSERT_FALSE(ov::npuw::util::has_input(model, "input_ids"));
+    ASSERT_EQ(model->input("inputs_embeds").get_partial_shape().rank().get_length(), 2);
+    const auto variant = PACompiledModel::prepare_variant_model(model);
+    ASSERT_NE(variant, nullptr);
+    EXPECT_EQ(variant->input("inputs_embeds").get_partial_shape(),
+              (ov::PartialShape{1, -1, static_cast<int64_t>(cfg.hidden_size)}));
+
+    model->set_rt_info("f16", "runtime_options", ov::hint::kv_cache_precision.name());
+    const ov::AnyMap common = {{ov::hint::inference_precision.name(), ov::element::f32}};
+    ov::AnyMap npuw = common;
+    npuw.insert({{"NPU_USE_NPUW", "YES"}, {"NPUW_PA", "YES"}, {"NPUW_DEVICES", "CPU"}, {"NPUW_F16IC", "NO"}});
+
+    ov::Core core;
+    auto reference = core.compile_model(model->clone(), "CPU", common);
+    ov::CompiledModel front_end;
+    ASSERT_NO_THROW(front_end = core.compile_model(model->clone(), "NPU", npuw));
+
+    const auto expected = prefill_and_decode(reference, 130, 13, cfg.hidden_size);
+    const auto actual = prefill_and_decode(front_end, 130, 13, cfg.hidden_size);
     ASSERT_EQ(expected.size(), actual.size());
     for (std::size_t step = 0; step < expected.size(); ++step) {
         ASSERT_EQ(expected[step].size(), actual[step].size());
