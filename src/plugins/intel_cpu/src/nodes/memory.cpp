@@ -704,20 +704,18 @@ void MemoryInput::initOptimalPrimitiveDescriptor() {
     selectedPd->setConfig(config);
 
     if (haveSubgraph()) {
-        // Disable in-place for the inner graph Input/Output nodes, i.e. don't reuse the outer edges' Memory objects.
-        // The inner edges still share the memory blocks of the outer edges (see registerToAllocationContext()), but
-        // get own Memory objects. So the outer graph reshapes don't change the descriptors and don't invalidate the
-        // oneDNN memory objects cached by the init subgraph nodes.
+        // own Memory objects keep the descriptors and oneDNN memory of the inner nodes out of reach of outer reshapes
+        constexpr auto inPlace = Input::InPlaceMode::MemoryBlock;
         std::vector<Input::InputConfig> graphInputConfig;
         for (auto&& portConfig : config.inConfs) {
             auto desc = portConfig.getMemDesc();
-            graphInputConfig.emplace_back(node::Input::InputConfig{desc, false});
+            graphInputConfig.emplace_back(node::Input::InputConfig{desc, inPlace});
         }
 
         std::vector<Input::OutputConfig> graphOutputConfig;
         for (auto&& portConfig : config.outConfs) {
             auto desc = portConfig.getMemDesc();
-            graphOutputConfig.emplace_back(desc, false);
+            graphOutputConfig.emplace_back(desc, inPlace);
         }
 
         // configure the inner graph to get the information about output memory descriptors
@@ -791,9 +789,9 @@ void MemoryInput::initOptimalPrimitiveDescriptor() {
 //   outer parent edge[i]  --sharedMemFrom-->  subGraph input node[i] child edges
 //   outer child  edge[i]  <--sharedMemFrom--  subGraph output node[i] parent edge
 //
-//   Resulting zero-copy flow (the inner boundary edges have own Memory objects over the memory blocks of the
-//   outer edges, so the outer graph reshapes don't affect the descriptors and the oneDNN memory objects cached
-//   by the subgraph nodes):
+//   Resulting zero-copy flow (the in-place boundary nodes create own Memory objects over the memory blocks of the
+//   outer edges, one per port, so the outer graph reshapes don't affect the descriptors and the oneDNN memory
+//   objects cached by the subgraph nodes):
 //
 //   [outer parent nodes]
 //          |  outer parent edge (owns memory)
