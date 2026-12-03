@@ -32,12 +32,13 @@ private:
 }  // namespace ov::op::internal
 
 namespace ov::pass {
+inline bool is_gguf_file_model(const Model& model) {
+    return model.has_rt_info("gguf_file", "source") && model.get_rt_info<std::string>("gguf_file", "source") == "GGUF";
+}
+
 class OPENVINO_API ConvertGGUFFileWeights : public ModelPass {
 public:
-    explicit ConvertGGUFFileWeights(bool convert_legacy = false) : m_convert_legacy(convert_legacy) {}
     OPENVINO_MODEL_PASS_RTTI("ConvertGGUFFileWeights");
     bool run_on_model(const std::shared_ptr<Model>& model) override;
-private:
-    bool m_convert_legacy;
 };
 }  // namespace ov::pass

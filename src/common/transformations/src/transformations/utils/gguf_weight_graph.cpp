@@ -7,13 +7,8 @@
 #include <cstring>
 
 #include "openvino/decompositions/low_precision_dequantize.hpp"
-#include "gguf_iq_codebooks.hpp"
 #include "openvino/core/parallel.hpp"
 #include "openvino/op/convert.hpp"
-#include "openvino/op/add.hpp"
-#include "openvino/op/matmul.hpp"
-#include "ov_ops/fully_connected_compressed.hpp"
-#include "ov_ops/gather_compressed.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/subtract.hpp"
@@ -61,76 +56,6 @@ TypeTraits type_traits(uint32_t type) {
 
 bool is_embedding_or_output(const std::string& name) {
     return name.rfind("token_embd.weight", 0) == 0 || name.rfind("output.weight", 0) == 0;
-}
-
-static std::shared_ptr<op::v0::Constant> expand_legacy_block(const op::v0::Constant& raw,
-                                                            GgufTensorType type,
-                                                            bool half_output) {
-    const bool q4 = type == GGUF_TYPE_Q4_0 || type == GGUF_TYPE_Q4_1;
-    if (!q4 && type != GGUF_TYPE_IQ2_XS && type != GGUF_TYPE_IQ2_S && type != GGUF_TYPE_IQ3_S && type != GGUF_TYPE_IQ3_XXS)
-        return {};
-    const auto traits = type_traits(type);
-    Tensor output(half_output ? element::f16 : element::f32, raw.get_shape());
-    const auto* payload = static_cast<const uint8_t*>(raw.get_data_ptr());
-    const size_t width = q4 ? 32 : 256;
-    const size_t blocks = output.get_size() / width;
-    OPENVINO_ASSERT(blocks && raw.get_byte_size() == blocks * traits.bytes_per_block);
-    auto* halves = half_output ? output.data<float16>() : nullptr;
-    auto* floats = half_output ? nullptr : output.data<float>();
-    parallel_for(blocks, [&](size_t index) {
-        const auto* block = payload + index * traits.bytes_per_block;
-        const float scale = float16::from_bits(block[0] | (block[1] << 8));
-        const auto store = [&](size_t lane, float value) {
-            if (halves) halves[index * width + lane] = float16(value);
-            else floats[index * width + lane] = value;
-        };
-        if (q4) {
-            const bool affine = type == GGUF_TYPE_Q4_1;
-            const float minimum = affine ? float(float16::from_bits(block[2] | (block[3] << 8))) : -8.f * scale;
-            for (size_t lane = 0; lane < width; ++lane) {
-                const auto packed = block[(affine ? 4 : 2) + lane % 16];
-                store(lane, scale * ((packed >> (4 * (lane / 16))) & 15) + minimum);
-            }
-            return;
-        }
-        for (size_t group = 0; group < 8; ++group) {
-            for (size_t octet = 0; octet < 4; ++octet) {
-                const size_t pos = 4 * group + octet;
-                uint64_t grid;
-                uint8_t signs;
-                float factor;
-                if (type == GGUF_TYPE_IQ2_XS || type == GGUF_TYPE_IQ2_S) {
-                    const bool xs = type == GGUF_TYPE_IQ2_XS;
-                    const auto sub = block[(xs ? 66 : 74) + group];
-                    factor = scale * (0.5f + ((sub >> (octet < 2 ? 0 : 4)) & 15)) * 0.25f;
-                    if (xs) {
-                        const unsigned packed = block[2 + 2 * pos] | (block[3 + 2 * pos] << 8);
-                        grid = codebooks::iq2xs_grid[packed & 511];
-                        signs = codebooks::ksigns_iq2xs[packed >> 9];
-                    } else {
-                        grid = codebooks::iq2s_grid[block[2 + pos] | (((block[66 + group] >> (2 * octet)) & 3) << 8)];
-                        signs = block[34 + pos];
-                    }
-                } else if (type == GGUF_TYPE_IQ3_XXS) {
-                    const auto* aux = block + 66 + 4 * group;
-                    const uint32_t packed = aux[0] | (aux[1] << 8) | (aux[2] << 16) | (uint32_t(aux[3]) << 24);
-                    signs = codebooks::ksigns_iq2xs[(packed >> (7 * octet)) & 127];
-                    factor = scale * (0.5f + (packed >> 28)) * 0.5f;
-                    grid = codebooks::iq3xxs_grid[block[2 + 2 * pos]] |
-                           (uint64_t(codebooks::iq3xxs_grid[block[3 + 2 * pos]]) << 32);
-                } else {
-                    const auto high = block[66 + group] >> (2 * octet);
-                    grid = codebooks::iq3s_grid[block[2 + 2 * pos] | ((high & 1) << 8)] |
-                           (uint64_t(codebooks::iq3s_grid[block[3 + 2 * pos] | ((high & 2) << 7)]) << 32);
-                    signs = block[74 + pos];
-                    factor = scale * (1 + 2 * ((block[106 + group / 2] >> (4 * (group % 2))) & 15));
-                }
-                for (size_t lane = 0; lane < 8; ++lane)
-                    store(pos * 8 + lane, factor * float((grid >> (8 * lane)) & 255) * ((signs >> lane) & 1 ? -1.f : 1.f));
-            }
-        }
-    });
-    return std::make_shared<op::v0::Constant>(output);
 }
 
 bool native_q5_k_is_symmetric(const std::string& name) {
@@ -637,71 +562,12 @@ std::shared_ptr<Node> GGUFFileWeight::to_compatibility_graph() const {
 bool ov::pass::ConvertGGUFFileWeights::run_on_model(const std::shared_ptr<Model>& model) {
     bool changed = false;
     bool converted_here = false;
-    using namespace frontend::gguf;
-    const std::map<element::Type_t, GgufTensorType> legacy_types{
-        {element::Type_t::gguf_q4_0, GGUF_TYPE_Q4_0}, {element::Type_t::gguf_q4_1, GGUF_TYPE_Q4_1},
-        {element::Type_t::gguf_q4_k, GGUF_TYPE_Q4_K}, {element::Type_t::gguf_q5_k, GGUF_TYPE_Q5_K},
-        {element::Type_t::gguf_q6_k, GGUF_TYPE_Q6_K}, {element::Type_t::gguf_q8_0, GGUF_TYPE_Q8_0},
-        {element::Type_t::gguf_q3_k, GGUF_TYPE_Q3_K}, {element::Type_t::gguf_iq2_xs, GGUF_TYPE_IQ2_XS},
-        {element::Type_t::gguf_iq2_s, GGUF_TYPE_IQ2_S}, {element::Type_t::gguf_iq3_xxs, GGUF_TYPE_IQ3_XXS},
-        {element::Type_t::gguf_iq3_s, GGUF_TYPE_IQ3_S}};
-    std::map<std::pair<const Node*, bool>, std::shared_ptr<Node>> decoded;
     for (const auto& node : model->get_ordered_ops()) {
         changed |= op::util::process_subgraph(*this, node);
         if (const auto weight = as_type_ptr<op::internal::GGUFFileWeight>(node)) {
             auto replacement = weight->to_compatibility_graph();
             copy_runtime_info(weight, replacement);
             replace_node_update_name(weight, replacement);
-            converted_here = true;
-        } else if (m_convert_legacy) {
-            const auto fc = as_type_ptr<op::internal::FullyConnectedCompressed>(node);
-            const auto gather = as_type_ptr<op::internal::GatherCompressed>(node);
-            if (!fc && !gather)
-                continue;
-            const auto raw = as_type_ptr<op::v0::Constant>(node->get_input_node_shared_ptr(fc ? 1 : 0));
-            if (!raw || !raw->get_element_type().is_gguf_block())
-                continue;
-            if (fc) {
-                for (size_t port = 3; port < fc->get_input_size(); ++port) {
-                    const auto empty = as_type_ptr<op::v0::Constant>(fc->get_input_node_shared_ptr(port));
-                    OPENVINO_ASSERT(empty && shape_size(empty->get_shape()) == 0, "Unexpected GGUF FC operand");
-                }
-            } else {
-                const auto scale = as_type_ptr<op::v0::Constant>(gather->get_input_node_shared_ptr(3));
-                OPENVINO_ASSERT(gather->get_input_size() == 4 && scale && scale->cast_vector<float>() == std::vector<float>{1.f},
-                                "Unexpected GGUF Gather scale or zero point");
-            }
-            const bool half_output = gather && gather->get_output_element_type(0) == element::f16;
-            auto& data = decoded[{raw.get(), half_output}];
-            if (!data) {
-                data = expand_legacy_block(*raw, legacy_types.at(raw->get_element_type()), half_output);
-            }
-            if (!data) {
-                auto bytes = std::make_shared<op::v0::Constant>(element::u8, Shape{raw->get_byte_size()}, raw->get_data_ptr(), raw);
-                op::internal::GGUFFileWeight source(bytes, raw->get_shape(), legacy_types.at(raw->get_element_type()), raw->get_friendly_name());
-                data = source.to_compatibility_graph();
-            }
-            std::shared_ptr<Node> replacement;
-            if (fc) {
-                Output<Node> weights = data;
-                if (weights.get_element_type() != fc->get_input_element_type(0))
-                    weights = std::make_shared<op::v0::Convert>(weights, fc->get_input_element_type(0));
-                replacement = std::make_shared<op::v0::MatMul>(fc->input_value(0), weights, false, true);
-                const auto bias = fc->input_value(2);
-                if (!bias.get_partial_shape().is_static() || shape_size(bias.get_shape()) != 0) {
-                    Output<Node> addend = bias;
-                    if (addend.get_element_type() != replacement->get_output_element_type(0))
-                        addend = std::make_shared<op::v0::Convert>(addend, replacement->get_output_element_type(0));
-                    replacement = std::make_shared<op::v1::Add>(replacement, addend);
-                }
-            } else {
-                replacement = std::make_shared<op::v8::Gather>(data, gather->input_value(1), gather->input_value(2), gather->get_batch_dims());
-            }
-            if (replacement->get_output_element_type(0) != node->get_output_element_type(0))
-                replacement = std::make_shared<op::v0::Convert>(replacement, node->get_output_element_type(0));
-            copy_runtime_info(node, replacement);
-            replacement->set_friendly_name(node->get_friendly_name());
-            replace_node(node, replacement);
             converted_here = true;
         }
     }

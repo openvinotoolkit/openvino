@@ -186,6 +186,7 @@ TEST_P(GGUFFileWeightPlugin, CompilesSharedFileWeightWithoutMutatingOriginal) {
     auto index = std::make_shared<ov::op::v0::Parameter>(ov::element::i32, ov::Shape{1});
     auto gather = std::make_shared<ov::op::v8::Gather>(weight, index, ov::op::v0::Constant::create(ov::element::i32, {}, {0}));
     auto model = std::make_shared<ov::Model>(ov::OutputVector{gather, row_slice(weight, 0, 1)}, ov::ParameterVector{index});
+    model->set_rt_info(std::string("GGUF"), "gguf_file", "source");
     auto request = core.compile_model(model, GetParam()).create_infer_request();
     ov::Tensor selected(ov::element::i32, {1});
     selected.data<int32_t>()[0] = 1;
@@ -198,61 +199,6 @@ TEST_P(GGUFFileWeightPlugin, CompilesSharedFileWeightWithoutMutatingOriginal) {
 
 INSTANTIATE_TEST_SUITE_P(Devices, GGUFFileWeightPlugin, ::testing::Values("CPU", "GPU"));
 
-#if defined(GGUF_GPU_RAW_OCL_TESTS) || defined(GGUF_GPU_NATIVE_TESTS) || defined(GGUF_GPU_ZE_FALLBACK_TESTS)
-TEST(GGUFWeightNormalization, LegacySharedFcAndColumnGatherFallBackTogether) {
-    ov::Core core;
-    const auto devices = core.get_available_devices();
-    if (std::none_of(devices.begin(), devices.end(), [](const auto& device) { return device.rfind("GPU", 0) == 0; }))
-        GTEST_SKIP() << "GPU unavailable";
-#ifdef GGUF_GPU_ZE_FALLBACK_TESTS
-    const auto runtime = core.get_property("GPU", "GPU_RUNTIME_TYPE").as<std::string>();
-    RecordProperty("runtime", runtime);
-    RecordProperty("device", core.get_property("GPU", ov::device::full_name));
-    ASSERT_TRUE(runtime == "ZE" || runtime == "L0" || runtime == "ze") << runtime;
-#endif
-    ov::Tensor blocks(ov::element::gguf_q8_0, {32, 32});
-    auto* bytes = static_cast<uint8_t*>(blocks.data());
-    const auto one = ov::float16(1.f).to_bits();
-    for (size_t row = 0; row < 32; ++row) {
-        std::memcpy(bytes + row * 34, &one, sizeof(one));
-        std::fill_n(bytes + row * 34 + 2, 32, static_cast<uint8_t>(row + 1));
-    }
-    auto raw = std::make_shared<ov::op::v0::Constant>(blocks);
-    auto absent = std::make_shared<ov::op::v0::Constant>(ov::element::f32, ov::Shape{0});
-    auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 32});
-    auto fc = std::make_shared<ov::op::internal::FullyConnectedCompressed>(input, raw, absent, absent, absent, ov::element::f32);
-    auto indices = std::make_shared<ov::op::v0::Parameter>(ov::element::i32, ov::Shape{1});
-    auto axis = ov::op::v0::Constant::create(ov::element::i64, {}, {1});
-    auto scale = ov::op::v0::Constant::create(ov::element::f16, {}, {1});
-    auto gather = std::make_shared<ov::op::internal::GatherCompressed>(raw, indices, axis, 0, scale);
-    auto converted = std::make_shared<ov::op::v0::Convert>(gather, ov::element::f32);
-    auto model = ov_gguf_test::reload_ir_model(std::make_shared<ov::Model>(ov::OutputVector{fc, converted}, ov::ParameterVector{input, indices}));
-    auto compiled = core.compile_model(model, "GPU", ov::enable_profiling(true));
-    auto request = compiled.create_infer_request();
-    std::fill_n(request.get_input_tensor(0).data<float>(), 32, 1.f);
-    request.get_input_tensor(1).data<int32_t>()[0] = 4;
-    request.infer();
-    auto reference = model->clone();
-    ASSERT_TRUE(ov::pass::ConvertGGUFFileWeights(true).run_on_model(reference));
-    auto expected = core.compile_model(reference, "GPU", ov::enable_profiling(true)).create_infer_request();
-    expected.set_input_tensor(0, request.get_input_tensor(0));
-    expected.set_input_tensor(1, request.get_input_tensor(1));
-    expected.infer();
-    for (size_t row = 0; row < 32; ++row) {
-        EXPECT_EQ(request.get_output_tensor(0).data<float>()[row], expected.get_output_tensor(0).data<float>()[row]);
-        EXPECT_EQ(request.get_output_tensor(1).data<float>()[row], static_cast<float>(row + 1));
-    }
-    for (const auto& node : compiled.get_runtime_model()->get_ops()) {
-        const auto& info = node->get_rt_info();
-        if (const auto found = info.find("gguf_last_executed_kernels"); found != info.end())
-            EXPECT_TRUE(found->second.as<std::vector<std::string>>().empty());
-    }
-    const auto original = model->get_results()[0]->get_input_node_shared_ptr(0)->get_input_node_shared_ptr(1);
-    EXPECT_EQ(original->get_output_element_type(0), ov::element::gguf_q8_0);
-    EXPECT_EQ(original->output(0).get_target_inputs().size(), 2);
-}
-
-#endif
 
 #if defined(GGUF_GPU_RAW_OCL_TESTS) || defined(GGUF_GPU_NATIVE_TESTS)
 TEST(GGUFWeightNormalization, FileGpuOneUnsupportedUseForcesWholeModelFallback) {
@@ -267,8 +213,8 @@ TEST(GGUFWeightNormalization, FileGpuOneUnsupportedUseForcesWholeModelFallback) 
         std::memcpy(bytes + row * 34, &scale, sizeof(scale));
         std::fill_n(bytes + row * 34 + 2, 32, uint8_t{1});
     }
-    enum class RouteCase { Unmarked, SupportedFile, UnsupportedFile, UnsupportedUse };
-    for (const auto route : {RouteCase::Unmarked, RouteCase::SupportedFile, RouteCase::UnsupportedFile, RouteCase::UnsupportedUse}) {
+    enum class RouteCase { SupportedFile, UnsupportedFile, UnsupportedUse };
+    for (const auto route : {RouteCase::SupportedFile, RouteCase::UnsupportedFile, RouteCase::UnsupportedUse}) {
         SCOPED_TRACE(static_cast<int>(route));
         const bool unsupported_use = route == RouteCase::UnsupportedUse;
         auto raw = std::make_shared<ov::op::internal::GGUFFileWeight>(std::make_shared<ov::op::v0::Constant>(data),
@@ -279,13 +225,11 @@ TEST(GGUFWeightNormalization, FileGpuOneUnsupportedUseForcesWholeModelFallback) 
         if (unsupported_use)
             outputs.emplace_back(row_slice(raw, 0, 1));
         auto model = std::make_shared<ov::Model>(outputs, ov::ParameterVector{activation});
-        if (route != RouteCase::Unmarked) {
-            std::vector<int64_t> types{GGUF_TYPE_Q8_0};
-            if (route == RouteCase::UnsupportedFile)
-                types.push_back(GGUF_TYPE_Q4_1);
-            model->set_rt_info(std::string("GGUF"), "gguf_file", "source");
-            model->set_rt_info(types, "gguf_file", "quantized_types");
-        }
+        std::vector<int64_t> types{GGUF_TYPE_Q8_0};
+        if (route == RouteCase::UnsupportedFile)
+            types.push_back(GGUF_TYPE_Q4_1);
+        model->set_rt_info(std::string("GGUF"), "gguf_file", "source");
+        model->set_rt_info(types, "gguf_file", "quantized_types");
         auto compiled = core.compile_model(model, "GPU", ov::enable_profiling(true));
         auto request = compiled.create_infer_request();
         auto input = request.get_input_tensor();
@@ -293,7 +237,7 @@ TEST(GGUFWeightNormalization, FileGpuOneUnsupportedUseForcesWholeModelFallback) 
         request.infer();
         if (route == RouteCase::UnsupportedFile) {
             auto reference = model->clone();
-            ASSERT_TRUE(ov::pass::ConvertGGUFFileWeights(true).run_on_model(reference));
+            ASSERT_TRUE(ov::pass::ConvertGGUFFileWeights().run_on_model(reference));
             auto expected = core.compile_model(reference, "GPU", ov::enable_profiling(true)).create_infer_request();
             expected.set_input_tensor(input);
             expected.infer();
@@ -408,6 +352,7 @@ TEST_P(GGUFFileWeightPlugin, BlockWidthColumnReorderingPreservesMatMul) {
         auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 96});
         auto product = std::make_shared<ov::op::v0::MatMul>(input, weight, false, true);
         auto model = std::make_shared<ov::Model>(ov::OutputVector{product}, ov::ParameterVector{input});
+        model->set_rt_info(std::string("GGUF"), "gguf_file", "source");
         auto compiled = core.compile_model(model, GetParam(), ov::enable_profiling(true));
         auto request = compiled.create_infer_request();
         auto activation = request.get_input_tensor();

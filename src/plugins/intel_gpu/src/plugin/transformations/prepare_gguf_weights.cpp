@@ -36,8 +36,7 @@ element::Type native_file_type(int64_t type) {
 }
 
 bool file_types_supported(const Model& model) {
-    if (!model.has_rt_info("gguf_file", "source") || !model.has_rt_info("gguf_file", "quantized_types") ||
-        model.get_rt_info<std::string>("gguf_file", "source") != "GGUF")
+    if (!model.has_rt_info("gguf_file", "quantized_types"))
         return true;
     const auto& types = model.get_rt_info<std::vector<int64_t>>("gguf_file", "quantized_types");
     return std::all_of(types.begin(), types.end(), [](auto type) { return native_file_type(type) != element::dynamic; });
@@ -47,14 +46,14 @@ bool is_float_activation(element::Type type) {
     return type == element::f16 || type == element::f32;
 }
 
-bool supports_projection(const Input<Node>& weight, size_t width, bool require_static_width) {
+bool supports_projection(const Input<Node>& weight, size_t width) {
     const auto& node = *weight.get_node();
     const auto& shape = node.get_input_partial_shape(0);
     if (weight.get_index() != 1 || !is_float_activation(node.get_input_element_type(0)) ||
         shape.rank().is_dynamic() || shape.size() < 2 || shape.size() > 4)
         return false;
     const auto& last = shape[shape.size() - 1];
-    return (!require_static_width || last.is_static()) && last.compatible(static_cast<int64_t>(width));
+    return last.is_static() && last.get_length() == static_cast<int64_t>(width);
 }
 
 template <typename T>
@@ -69,32 +68,6 @@ bool supports_row_gather(const Input<Node>& weight, int64_t batch_dims) {
     const auto indices = node.get_input_element_type(1);
     return weight.get_index() == 0 && batch_dims == 0 && (indices == element::i32 || indices == element::i64) &&
            rank.is_static() && rank.get_length() >= 1 && rank.get_length() <= 2 && constant_equals<int64_t>(node, 2, 0);
-}
-
-bool supports_legacy(const Constant& raw) {
-    const auto type = raw.get_element_type();
-    const auto& shape = raw.get_shape();
-    if ((type != element::gguf_q4_k && type != element::gguf_q5_k && type != element::gguf_q6_k && type != element::gguf_q8_0) ||
-        shape.size() != 2 || !shape.front() || !shape.back() || shape.back() % type.block_elem_count() != 0)
-        return false;
-    for (const auto& input : raw.output(0).get_target_inputs()) {
-        if (const auto* fc = as_type<FullyConnectedCompressed>(input.get_node())) {
-            if (!supports_projection(input, shape.back(), false))
-                return false;
-            for (size_t port = 2; port < fc->get_input_size(); ++port) {
-                const auto* constant = as_type<Constant>(fc->get_input_node_ptr(port));
-                if (!constant || shape_size(constant->get_shape()) != 0)
-                    return false;
-            }
-        } else if (const auto* gather = as_type<GatherCompressed>(input.get_node())) {
-            if (gather->get_input_size() != 4 || !supports_row_gather(input, gather->get_batch_dims()) ||
-                !is_float_activation(gather->get_output_element_type(0)) || !constant_equals(*gather, 3, 1.f))
-                return false;
-        } else {
-            return false;
-        }
-    }
-    return true;
 }
 
 struct WeightPlan {
@@ -120,7 +93,7 @@ struct WeightPlan {
         }
         for (const auto& input : weight->output(0).get_target_inputs()) {
             if (const auto* matmul = as_type<MatMul>(input.get_node())) {
-                if (matmul->get_transpose_a() || !matmul->get_transpose_b() || !supports_projection(input, shape.back(), true))
+                if (matmul->get_transpose_a() || !matmul->get_transpose_b() || !supports_projection(input, shape.back()))
                     return false;
             } else if (const auto* gather = as_type<Gather>(input.get_node())) {
                 if (!inverse.empty() || !supports_row_gather(input, gather->get_batch_dims()))
@@ -168,8 +141,6 @@ bool try_native(Model& model) {
             plans.push_back({weight, native_file_type(weight->get_gguf_type()), {}});
             if (!plans.back().prepare())
                 return false;
-        } else if (const auto* raw = as_type<Constant>(node.get()); raw && raw->get_element_type().is_gguf_block() && !supports_legacy(*raw)) {
-            return false;
         }
     }
     for (const auto& plan : plans)
@@ -179,7 +150,9 @@ bool try_native(Model& model) {
 }  // namespace
 
 void prepare_gguf_weights(const std::shared_ptr<Model>& model, bool native_ocl) {
+    if (!pass::is_gguf_file_model(*model))
+        return;
     if (!native_ocl || !file_types_supported(*model) || !try_native(*model))
-        pass::ConvertGGUFFileWeights(true).run_on_model(model);
+        pass::ConvertGGUFFileWeights().run_on_model(model);
 }
 }  // namespace ov::intel_gpu

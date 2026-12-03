@@ -4,7 +4,6 @@
 
 #include "intel_gpu/plugin/transformations_pipeline.hpp"
 
-#include "transformations/utils/gguf_weights.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -1016,16 +1015,6 @@ void TransformationsPipeline::apply_activation_scaling_transformations(const std
 void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
     OV_ITT_SCOPED_TASK(itt::domains::intel_gpu_plugin, "TransformationsPipeline::apply");
     using const_node_ptr = const std::shared_ptr<const ov::Node>;
-
-#if !defined(OV_GPU_WITH_OCL_RT)
-    ov::util::lower_gguf_fc(*func,
-                           {ov::element::gguf_q8_0,
-                            ov::element::gguf_q4_0,
-                            ov::element::gguf_q4_1,
-                            ov::element::gguf_q4_k,
-                            ov::element::gguf_q5_k,
-                            ov::element::gguf_q6_k});
-#endif
 
     const auto& defaultPrecisions = ov::pass::low_precision::precision_set::get_int8_support();
     const ov::element::TypeVector supported_woq_types =
