@@ -279,6 +279,44 @@ TEST(execution_config, kv_cache_user_override_wins) {
     ASSERT_EQ(config.get_kv_cache_precision(), ov::element::i8);
 }
 
+TEST(execution_config, dq_group_size_accuracy_mode_disables_default) {
+    auto& engine = get_test_engine();
+    auto ctx = std::make_shared<RemoteContextImpl>("GPU", std::vector<cldnn::device::ptr>{engine.get_device()});
+    auto model = make_pa_matmul_model(ov::element::u4);
+
+    ExecutionConfig perf_config;
+    perf_config.finalize(ctx.get(), model.get());
+    ASSERT_NE(perf_config.get_dynamic_quantization_group_size(), 0u);  // control: the device default enables DQ
+
+    ExecutionConfig config;
+    config.set_user_property(ov::hint::execution_mode(ov::hint::ExecutionMode::ACCURACY));
+    config.finalize(ctx.get(), model.get());
+    ASSERT_EQ(config.get_dynamic_quantization_group_size(), 0u);
+}
+
+TEST(execution_config, dq_group_size_accuracy_mode_explicit_value_wins) {
+    auto& engine = get_test_engine();
+    auto ctx = std::make_shared<RemoteContextImpl>("GPU", std::vector<cldnn::device::ptr>{engine.get_device()});
+    auto model = make_pa_matmul_model(ov::element::u4);
+
+    ExecutionConfig config;
+    config.set_user_property({ov::hint::execution_mode(ov::hint::ExecutionMode::ACCURACY), ov::hint::dynamic_quantization_group_size(32)});
+    config.finalize(ctx.get(), model.get());
+    ASSERT_EQ(config.get_dynamic_quantization_group_size(), 32u);
+}
+
+TEST(execution_config, dq_group_size_accuracy_mode_ignores_rt_info) {
+    auto& engine = get_test_engine();
+    auto ctx = std::make_shared<RemoteContextImpl>("GPU", std::vector<cldnn::device::ptr>{engine.get_device()});
+    auto model = make_pa_matmul_model(ov::element::u4);
+    model->set_rt_info("32", "runtime_options", ov::hint::dynamic_quantization_group_size.name());
+
+    ExecutionConfig config;
+    config.set_user_property(ov::hint::execution_mode(ov::hint::ExecutionMode::ACCURACY));
+    config.finalize(ctx.get(), model.get());
+    ASSERT_EQ(config.get_dynamic_quantization_group_size(), 0u);
+}
+
 TEST(execution_config, kv_cache_i4_normalized_to_u4) {
     auto& engine = get_test_engine();
     auto ctx = std::make_shared<RemoteContextImpl>("GPU", std::vector<cldnn::device::ptr>{engine.get_device()});
