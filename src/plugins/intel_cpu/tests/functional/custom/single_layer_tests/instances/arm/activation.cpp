@@ -40,11 +40,10 @@ TEST_P(ActivationLayerI32CPUTest, CompareWithRefs) {
     run();
 }
 
-// Scalar and full-vector execution are covered by the existing suites; the exact i32 cases use a tail and dynamic
-// input.
+// Start the dynamic case with a scalar so the vector inference must select a different Snippets kernel.
 const std::vector<std::vector<InputShape>> i32ActivationShapes = {
     {{{}, {{1, 29}}}},
-    {{{-1, -1}, {{1, 29}, {3, 4}, {5, 1}}}},
+    {{{-1, -1}, {{1, 1}, {1, 29}, {3, 4}, {5, 1}}}},
 };
 
 const auto i32ActivationParams =

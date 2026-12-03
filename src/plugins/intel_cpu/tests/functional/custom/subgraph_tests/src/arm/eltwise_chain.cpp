@@ -4,6 +4,7 @@
 
 #include "custom/subgraph_tests/src/classes/eltwise_chain.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <set>
 #include <string>
@@ -18,6 +19,7 @@
 #include "openvino/op/convert.hpp"
 #include "openvino/op/floor.hpp"
 #include "openvino/op/logical_not.hpp"
+#include "openvino/runtime/properties.hpp"
 #include "shared_test_classes/base/ov_subgraph.hpp"
 
 using namespace CPUTestUtils;
@@ -54,6 +56,7 @@ const InputShape tail{{}, {{1, 29}}};
 const InputShape broadcast{{}, {{2, 29}}};
 const InputShape dynamic{{-1, -1}, {{1, 29}, {3, 29}, {5, 1}, {2, 29}}};
 const InputShape dynamicBroadcast{{1, -1}, {{1, 29}, {1, 29}, {1, 1}, {1, 29}}};
+const InputShape dynamicScalar{{1, -1}, {{1, 1}}};
 
 const std::vector<ElementType> twoI32Inputs(2, ElementType::i32);
 const std::vector<ElementType> threeI32Inputs(3, ElementType::i32);
@@ -68,9 +71,10 @@ const std::vector<EltwiseChainOp> floorOp{EltwiseTypes::FLOOR};
 EltwiseChainTuple chain_case(std::vector<InputShape> shapes,
                              std::vector<ElementType> precisions,
                              std::vector<EltwiseChainOp> ops,
-                             ElementType conversion = ElementType::dynamic) {
+                             ElementType conversion = ElementType::dynamic,
+                             InputLayerType inputType = InputLayerType::PARAMETER) {
     return {std::move(shapes),
-            InputLayerType::PARAMETER,
+            inputType,
             std::move(precisions),
             std::move(ops),
             PostNode::EMPTY,
@@ -125,16 +129,31 @@ protected:
 
         // Exact comparison catches rounding errors in integer operations and at Convert boundaries.
         abs_threshold = rel_threshold = 0;
-        configuration.insert(ov::intel_cpu::snippets_mode(snippets ? ov::intel_cpu::SnippetsMode::IGNORE_CALLBACK
-                                                                   : ov::intel_cpu::SnippetsMode::DISABLE));
+        if (conversion != ElementType::u8) {
+            configuration.insert(ov::intel_cpu::snippets_mode(snippets ? ov::intel_cpu::SnippetsMode::IGNORE_CALLBACK
+                                                                       : ov::intel_cpu::SnippetsMode::DISABLE));
+        }
         if (conversion == ElementType::f32) {
             configuration.insert(ov::hint::inference_precision(ov::element::f32));
+        }
+        if (inputType == InputLayerType::CONSTANT) {
+            configuration.insert(ov::enable_profiling(true));
         }
     }
 
     void validate() override {
         EltwiseChainTest::validate();
         const auto& [shapes, inputType, precisions, ops, post, conversion, device] = GetParam();
+        if (conversion == ElementType::u8) {
+            CheckNumberOfNodesWithType(compiledModel, "Convert", 1);
+            return;
+        }
+        if (inputType == InputLayerType::CONSTANT) {
+            const auto profiling = inferRequest.get_profiling_info();
+            EXPECT_TRUE(std::any_of(profiling.begin(), profiling.end(), [](const auto& entry) {
+                return entry.node_type == "MulAdd" && entry.exec_type == "jit_i32";
+            })) << "Expected a fused i32 MulAdd kernel";
+        }
         const bool divide = ops == addDivide;
         const bool logicalNot = ops == equalOp;
         if (conversion == ElementType::f32) {
@@ -197,6 +216,9 @@ private:
         if (conversion == ElementType::i32) {
             return {(1 << 23) + 1, 0, 1, seed};
         }
+        if (conversion == ElementType::u8 || inputType == InputLayerType::CONSTANT) {
+            return {(1 << 24) + 1.0, 0, 1, seed};
+        }
         if (firstInput || ops == equalOp) {
             return comparison::i32_window(comparison::i32WindowAtPositiveF32Boundary, seed);
         }
@@ -233,6 +255,18 @@ INSTANTIATE_TEST_SUITE_P(smoke_EltwiseChain_I32Fallback,
                          EltwiseChainI32EltwiseTest,
                          ::testing::ValuesIn(eltwiseOnlyCases),
                          EltwiseChainTest::getTestCaseName);
+
+INSTANTIATE_TEST_SUITE_P(smoke_EltwiseChain_I32NarrowConvert,
+                         EltwiseChainI32EltwiseTest,
+                         ::testing::Values(chain_case({dynamicScalar}, {ElementType::i32}, floorOp, ElementType::u8)),
+                         EltwiseChainTest::getTestCaseName);
+
+INSTANTIATE_TEST_SUITE_P(
+    smoke_EltwiseChain_I32FusedMulAdd,
+    EltwiseChainI32EltwiseTest,
+    ::testing::Values(
+        chain_case({tail, tail, tail}, threeI32Inputs, mulAdd, ElementType::dynamic, InputLayerType::CONSTANT)),
+    EltwiseChainTest::getTestCaseName);
 #endif
 
 }  // namespace
