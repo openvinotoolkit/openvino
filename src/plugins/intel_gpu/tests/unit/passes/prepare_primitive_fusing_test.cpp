@@ -1329,7 +1329,11 @@ TEST(prepare_primitive_fusing, fuse_prelu_to_onednn_conv_only_with_per_channel_s
         return !has_node(*prog, "prelu");
     };
 
+    ASSERT_TRUE(prelu_is_fused(ov::PartialShape{16}));
     ASSERT_TRUE(prelu_is_fused(ov::PartialShape{1, 16, 1, 1}));
+    ASSERT_TRUE(prelu_is_fused(ov::PartialShape{16, 1, 1}));
+    ASSERT_FALSE(prelu_is_fused(ov::PartialShape{1, 16}));
+    ASSERT_FALSE(prelu_is_fused(ov::PartialShape{1, 16, 1}));
     ASSERT_FALSE(prelu_is_fused(ov::PartialShape{1, 16, 8, 8}));
 }
 #endif  // ENABLE_ONEDNN_FOR_GPU

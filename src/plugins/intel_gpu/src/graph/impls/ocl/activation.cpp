@@ -63,8 +63,24 @@ struct activation_impl : typed_primitive_impl_ocl<activation> {
 
             if (!impl_param.is_dynamic()) {
                 const auto params_num = kernel_selector::GetActivationAdditionalParamsNumber(params.activations[0].function);
-                OPENVINO_ASSERT(slope_layout.count() == 1 || slope_layout.count() >= static_cast<size_t>(output_layout.feature() * params_num),
-                                "[GPU] Invalid slope size in ", primitive->id);
+                const auto slope_shape = slope_layout.get_partial_shape();
+                const auto output_shape = output_layout.get_partial_shape();
+                const auto is_broadcast_compatible = slope_shape.rank().is_static() && slope_shape.size() <= output_shape.size() && [&]() {
+                    const auto offset = output_shape.size() - slope_shape.size();
+                    for (size_t i = 0; i < slope_shape.size(); ++i) {
+                        const auto& slope_dim = slope_shape[i];
+                        const auto& output_dim = output_shape[i + offset];
+                        if (slope_dim == 1)
+                            continue;
+                        if (!slope_dim.is_static() || !output_dim.is_static() || slope_dim.get_length() != output_dim.get_length())
+                            return false;
+                    }
+                    return true;
+                }();
+                OPENVINO_ASSERT(
+                    slope_layout.count() == 1 || slope_layout.count() >= static_cast<size_t>(output_layout.feature() * params_num) || is_broadcast_compatible,
+                    "[GPU] Invalid slope size in ",
+                    primitive->id);
             }
             params.inputActivationParams.push_back(convert_data_tensor(slope_layout));
         }

@@ -118,7 +118,65 @@ private:
     }
 };
 
+class PReluRuntimeSlopeBroadcastTest : public testing::WithParamInterface<PReluNaNPropagationParams>, virtual public ov::test::SubgraphBaseStaticTest {
+public:
+    static std::string getTestCaseName(const testing::TestParamInfo<PReluNaNPropagationParams>& obj) {
+        const auto& [data_shape, slope_shape, precision] = obj.param;
+        std::ostringstream result;
+        result << "data_shape=" << ov::test::utils::vec2str(data_shape) << "_";
+        result << "slope_shape=" << ov::test::utils::vec2str(slope_shape) << "_";
+        result << "precision=" << precision.get_type_name();
+        return result.str();
+    }
+
+protected:
+    void SetUp() override {
+        targetDevice = ov::test::utils::DEVICE_GPU;
+        const auto& [data_shape, slope_shape, precision] = GetParam();
+
+        auto data = std::make_shared<ov::op::v0::Parameter>(precision, data_shape);
+        data->set_friendly_name("data");
+        auto slope = std::make_shared<ov::op::v0::Parameter>(precision, slope_shape);
+        slope->set_friendly_name("slope");
+        auto prelu = std::make_shared<ov::op::v0::PRelu>(data, slope);
+        prelu->set_friendly_name("prelu");
+        function = std::make_shared<ov::Model>(prelu, ov::ParameterVector{data, slope}, "PReluRuntimeSlopeBroadcast");
+        inType = outType = precision;
+    }
+
+    void generate_inputs(const std::vector<ov::Shape>& targetInputStaticShapes) override {
+        inputs.clear();
+        const auto& model_inputs = function->inputs();
+        for (size_t i = 0; i < model_inputs.size(); ++i) {
+            const auto tensor_type = model_inputs[i].get_element_type();
+            auto tensor = ov::Tensor(tensor_type, targetInputStaticShapes[i]);
+            const auto size = tensor.get_size();
+            std::vector<float> values(size);
+            if (i == 0) {
+                std::fill(values.begin(), values.end(), -1.f);
+            } else {
+                for (size_t j = 0; j < values.size(); ++j) {
+                    values[j] = static_cast<float>(j + 1) / 16.f;
+                }
+            }
+
+            if (tensor_type == ov::element::f32) {
+                std::copy(values.begin(), values.end(), tensor.data<float>());
+            } else {
+                for (size_t j = 0; j < values.size(); ++j) {
+                    tensor.data<ov::float16>()[j] = ov::float16(values[j]);
+                }
+            }
+            inputs.emplace(model_inputs[i].get_node_shared_ptr(), tensor);
+        }
+    }
+};
+
 TEST_P(PReluNaNPropagationTest, NansArePropagated) {
+    run();
+}
+
+TEST_P(PReluRuntimeSlopeBroadcastTest, RuntimeSlopesUseNumpyBroadcastAxes) {
     run();
 }
 
@@ -136,4 +194,16 @@ const std::vector<PReluNaNPropagationParams> preluNaNParams = {
 };
 
 INSTANTIATE_TEST_SUITE_P(smoke_PRelu_NaN_Propagation, PReluNaNPropagationTest, ::testing::ValuesIn(preluNaNParams), PReluNaNPropagationTest::getTestCaseName);
+
+const std::vector<PReluNaNPropagationParams> preluRuntimeSlopeParams = {
+    {{1, 16, 2, 16}, {1, 16}, ov::element::f32},
+    {{1, 16, 2, 16}, {1, 16}, ov::element::f16},
+    {{1, 16, 2, 2}, {1, 1, 2, 2}, ov::element::f32},
+    {{1, 16, 2, 2}, {1, 1, 2, 2}, ov::element::f16},
+};
+
+INSTANTIATE_TEST_SUITE_P(smoke_PRelu_Runtime_Slope_Broadcast,
+                         PReluRuntimeSlopeBroadcastTest,
+                         ::testing::ValuesIn(preluRuntimeSlopeParams),
+                         PReluRuntimeSlopeBroadcastTest::getTestCaseName);
 }  // namespace

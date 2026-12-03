@@ -2263,6 +2263,130 @@ TEST(activation_i32_fw_gpu, basic_yxfb_i32_funcs) {
     }
 }
 
+namespace {
+
+static void set_prelu_values(const memory::ptr& mem, data_types precision, const std::vector<float>& values) {
+    if (precision == data_types::f16) {
+        std::vector<ov::float16> converted;
+        converted.reserve(values.size());
+        for (const auto value : values) {
+            converted.emplace_back(value);
+        }
+        set_values(mem, converted);
+    } else {
+        set_values(mem, values);
+    }
+}
+
+static std::vector<float> run_prelu_broadcast(const std::vector<float>& input_values,
+                                              const std::vector<float>& slope_values,
+                                              data_types precision,
+                                              bool runtime_slope) {
+    auto& engine = get_test_engine();
+    const layout data_layout{{1, 16, 2, 2}, precision, format::bfyx};
+    const layout params_layout{{1, 1, 2, 2}, precision, format::bfyx};
+    auto input = engine.allocate_memory(data_layout);
+    auto slope = engine.allocate_memory(params_layout);
+    set_prelu_values(input, precision, input_values);
+    set_prelu_values(slope, precision, slope_values);
+
+    topology topology;
+    topology.add(input_layout("input", data_layout));
+    if (runtime_slope) {
+        topology.add(input_layout("slope", params_layout));
+    } else {
+        topology.add(data("slope", slope));
+    }
+    topology.add(activation("prelu", input_info("input"), "slope", activation_func::relu_negative_slope));
+
+    network network(engine, topology, get_test_default_config(engine));
+    network.set_input_data("input", input);
+    if (runtime_slope) {
+        network.set_input_data("slope", slope);
+    }
+
+    const auto output = network.execute().at("prelu").get_memory();
+    std::vector<float> result(output->count());
+    if (precision == data_types::f16) {
+        mem_lock<ov::float16, mem_lock_type::read> output_ptr(output, get_test_stream());
+        for (size_t i = 0; i < result.size(); ++i) {
+            result[i] = static_cast<float>(output_ptr[i]);
+        }
+    } else {
+        mem_lock<float, mem_lock_type::read> output_ptr(output, get_test_stream());
+        for (size_t i = 0; i < result.size(); ++i) {
+            result[i] = output_ptr[i];
+        }
+    }
+    return result;
+}
+
+static void verify_prelu_broadcast_and_special_values(data_types precision) {
+    constexpr size_t element_count = 1 * 16 * 2 * 2;
+    const std::vector<float> spatial_slope = {1.f / 16.f, 2.f / 16.f, 3.f / 16.f, 4.f / 16.f};
+
+    for (const auto runtime_slope : {false, true}) {
+        SCOPED_TRACE(runtime_slope ? "runtime slope" : "constant slope");
+        const std::vector<float> negative_input(element_count, -1.f);
+        const auto finite_result = run_prelu_broadcast(negative_input, spatial_slope, precision, runtime_slope);
+        ASSERT_EQ(finite_result.size(), element_count);
+        for (size_t i = 0; i < finite_result.size(); ++i) {
+            ASSERT_FLOAT_EQ(finite_result[i], -spatial_slope[i % spatial_slope.size()]) << "at index " << i;
+        }
+
+        const std::vector<float> special_input_pattern = {std::numeric_limits<float>::quiet_NaN(), -1.f, 1.f, -1.f};
+        const std::vector<float> special_slope = {
+            0.5f,
+            -std::numeric_limits<float>::infinity(),
+            std::numeric_limits<float>::quiet_NaN(),
+            std::numeric_limits<float>::infinity(),
+        };
+        std::vector<float> special_input;
+        std::vector<float> expected;
+        special_input.reserve(element_count);
+        expected.reserve(element_count);
+        for (size_t i = 0; i < element_count; ++i) {
+            const auto spatial_index = i % special_input_pattern.size();
+            special_input.push_back(special_input_pattern[spatial_index]);
+            switch (spatial_index) {
+            case 0:
+            case 2:
+                expected.push_back(special_input_pattern[spatial_index]);
+                break;
+            case 1:
+                expected.push_back(std::numeric_limits<float>::infinity());
+                break;
+            default:
+                expected.push_back(-std::numeric_limits<float>::infinity());
+                break;
+            }
+        }
+
+        const auto special_result = run_prelu_broadcast(special_input, special_slope, precision, runtime_slope);
+        ASSERT_EQ(special_result.size(), expected.size());
+        for (size_t i = 0; i < special_result.size(); ++i) {
+            if (std::isnan(expected[i])) {
+                ASSERT_TRUE(std::isnan(special_result[i])) << "at index " << i;
+            } else if (std::isinf(expected[i])) {
+                ASSERT_TRUE(std::isinf(special_result[i])) << "at index " << i;
+                ASSERT_EQ(std::signbit(special_result[i]), std::signbit(expected[i])) << "at index " << i;
+            } else {
+                ASSERT_FLOAT_EQ(special_result[i], expected[i]) << "at index " << i;
+            }
+        }
+    }
+}
+
+}  // namespace
+
+TEST(activation_f32_fw_gpu, prelu_broadcast_and_special_values) {
+    verify_prelu_broadcast_and_special_values(data_types::f32);
+}
+
+TEST(activation_f16_fw_gpu, prelu_broadcast_and_special_values) {
+    verify_prelu_broadcast_and_special_values(data_types::f16);
+}
+
 TEST(activation_f32_fw_gpu, b_fs_yx_fsv16_prelu) {
     constexpr int b = 1;
     constexpr int f = 17;

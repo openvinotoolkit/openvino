@@ -1036,15 +1036,44 @@ bool is_supported_prelu_slope(const program_node& node, const layout& slope_layo
     if (slope_layout.is_dynamic()) {
         return false;
     }
-    const size_t count = slope_layout.count();
-    if (count == 1) {
+    if (slope_layout.count() == 1) {
         return true;
     }
-    // get_prelu_mask_from_layouts() describes a non-scalar slope as per output channel: dim 1, or dim 2 for 3D FC
+
+    const auto output_shape = node.get_output_layout().get_partial_shape();
     const bool is_3d_fc = node.is_type<fully_connected>() && node.as<fully_connected>().get_primitive()->input_size > 2;
     const size_t channel_axis = is_3d_fc ? 2 : 1;
     const auto slope_shape = slope_layout.get_shape();
-    return slope_shape.size() > channel_axis && slope_shape[channel_axis] == count;
+    if (output_shape.rank().is_dynamic() || output_shape.size() <= channel_axis || output_shape[channel_axis].is_dynamic()) {
+        return false;
+    }
+
+    const auto channel_size = static_cast<size_t>(output_shape[channel_axis].get_length());
+    if (slope_shape.size() == 1) {
+        return slope_shape[0] == channel_size;
+    }
+    // FC slope layouts use the logical per-output-channel axis even when the producer layout is rank-expanded.
+    if (node.is_type<fully_connected>()) {
+        return slope_shape.size() > channel_axis && slope_shape[channel_axis] == slope_layout.count();
+    }
+    if (slope_shape.size() > output_shape.size()) {
+        return false;
+    }
+
+    const auto offset = output_shape.size() - slope_shape.size();
+    bool has_channel_axis = false;
+    for (size_t i = 0; i < slope_shape.size(); ++i) {
+        const auto output_axis = i + offset;
+        if (output_axis == channel_axis) {
+            has_channel_axis = true;
+            if (slope_shape[i] != channel_size) {
+                return false;
+            }
+        } else if (slope_shape[i] != 1) {
+            return false;
+        }
+    }
+    return has_channel_axis;
 }
 
 bool is_supported_post_ops(const program_node& node) {
