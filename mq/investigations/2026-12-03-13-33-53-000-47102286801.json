@@ -1,0 +1,40 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-03-13-33-53-000-47102286801",
+  "timestamp": "2026-12-03T13:33:53Z",
+  "run_id": "47102286801",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/47102286801",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "pr_number": "38201",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/38201",
+  "author": "darktears",
+  "category": "Code Issue",
+  "title": "NPU GQA ImportRejectsORC unit tests fail: new ORC section size check fires before GQA-level checks",
+  "signature": "Check size <= reader.remaining() failed: ORC section size exceeds available stream data (GQA ImportRejectsORC* tests expected GQA root/META messages)|Code Issue",
+  "signature_hash": "958ee1d14ae6e959",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "C++ unit tests / C++ unit tests",
+      "conclusion": "failure",
+      "symptom": "NPU plugin unit tests fail: GQACompiledModelTest.ImportRejectsORCGQARootOverrunningStream and ImportRejectsORCGQAMetaOverrunningRoot"
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Aggregate status job fails because the C++ unit tests job failed"
+    }
+  ],
+  "key_errors": [
+    "gqa_compiled_model_test.cpp(2749): error: Value of: ex.what() Expected: has substring \"GQA root section claims\" Actual: \"Check 'size <= reader.remaining()' failed at ...\\npuw\\orc.cpp:398:\\nORC section size exceeds available stream data\\n\"",
+    "gqa_compiled_model_test.cpp(2775): error: Value of: ex.what() Expected: has substring \"GQA META section exceeds GQA root section\" Actual: \"Check 'size <= reader.remaining()' failed at ...\\npuw\\orc.cpp:398:\\nORC section size exceeds available stream data\\n\""
+  ],
+  "root_cause": "PR #38201 adds a bounds check in the ORC reader (size <= reader.remaining(), reported at orc.cpp:398 of the PR head). For the two oversized-section inputs, that ORC-level check throws before import_model reaches the GQA-level assertions in gqa_compiled_model.cpp (\"GQA root section claims ...\" and \"GQA META section exceeds GQA root section\") that the tests expect. The tests therefore receive the generic ORC message and fail. The check is absent from master (grep of src/plugins/intel_npu/src/plugin/npuw/orc.cpp returns 0 matches), so it comes from the PR. The PR diff itself could not be fetched (GitHub MCP integrity filter), so this rests on the log and the local master comparison. The failure is deterministic, so the aggregate status failure is a consequence of it.",
+  "reproduction_steps": "Check out PR #38201 head (386daf8c6967b64b255abdfb1d2dbf87d2628fc9), build the NPU unit tests (ov_npu_unit_tests), then run: ov_npu_unit_tests --gtest_filter='GQACompiledModelTest.ImportRejectsORC*'",
+  "recommended_actions": [
+    "Decide which layer owns the error: either update the expected substrings at gqa_compiled_model_test.cpp:2749 and :2775 to the new ORC message, or make the GQA root/META checks run before the generic ORC reader check.",
+    "Re-run ov_npu_unit_tests --gtest_filter='GQACompiledModelTest.ImportRejectsORC*' on Windows and Linux before re-queueing."
+  ],
+  "prevention_strategies": "When adding a bounds check to a reader, search the tests for expected exception substrings that the new check would now pre-empt, and update them to the new message or assert on the new layer.",
+  "historical_context": "No prior occurrence: signature 958ee1d14ae6e959 is new. Searches of mq/patterns and mq/investigations for ORC, orc.cpp and ImportRejectsORC found no matches."
+}

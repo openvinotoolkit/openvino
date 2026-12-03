@@ -1,0 +1,20 @@
+{
+  "schema_version": "1.0",
+  "signature": "Check size <= reader.remaining() failed: ORC section size exceeds available stream data (GQA ImportRejectsORC* tests expected GQA root/META messages)|Code Issue",
+  "signature_hash": "958ee1d14ae6e959",
+  "title": "NPU GQA ImportRejectsORC unit tests fail: new ORC section size check fires before GQA-level checks",
+  "category": "Code Issue",
+  "count": 1,
+  "first_seen": "2026-12-03T13:33:53Z",
+  "last_seen": "2026-12-03T13:33:53Z",
+  "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/47102286801"
+  ],
+  "affected_prs": [
+    "https://github.com/openvinotoolkit/openvino/pull/38201"
+  ],
+  "recent_timestamps": [
+    "2026-12-03T13:33:53Z"
+  ],
+  "rerun_search_string": null
+}
