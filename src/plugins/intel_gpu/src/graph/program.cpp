@@ -541,8 +541,6 @@ void program::build_program(bool is_internal) {
 #else
     {
 #endif
-        // C5: no graph mutation may sit between refreeze_onednn_inplace_post_ops (end of post_optimize_graph) and this call:
-        // memory_dependency_pass reads the frozen oneDNN sum result via get_reused_eltwmem_idx_post_freeze instead of the live verdict.
         prepare_memory_dependencies();
         apply_opt_pass<build_implementations>();
     }

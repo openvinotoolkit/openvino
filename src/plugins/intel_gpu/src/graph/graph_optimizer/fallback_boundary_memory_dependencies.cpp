@@ -419,7 +419,7 @@ public:
                     add_edge(i, d.first);
                 }
             }
-            const auto reused = onednn_eltwise_fusing_helpers::get_reused_eltwmem_idx_post_freeze(nd);
+            const auto reused = onednn_eltwise_fusing_helpers::get_reused_eltwmem_idx(nd);
             if (reused != -1) {
                 add_edge(i, &nd.get_dependency(static_cast<size_t>(reused)));
             }
@@ -583,7 +583,7 @@ public:
                     g.closure_users[i].push_back(it->second);
                 }
             }
-            const auto r = onednn_eltwise_fusing_helpers::get_reused_eltwmem_idx_post_freeze(nd);
+            const auto r = onednn_eltwise_fusing_helpers::get_reused_eltwmem_idx(nd);
             if (r != -1) {
                 const auto& rd = nd.get_dependency(static_cast<size_t>(r));
                 if (!rd.is_type<data>()) {

@@ -168,7 +168,6 @@ static constexpr Property<bool, PropertyMutability::RW> enable_dynamic_concat_ho
 static constexpr Property<bool, PropertyMutability::RW> enable_sum_root_pool{"GPU_ENABLE_SUM_ROOT_POOL"};
 static constexpr Property<bool, PropertyMutability::RW> enable_alias_shadow_validation{"GPU_ENABLE_ALIAS_SHADOW_VALIDATION"};
 static constexpr Property<bool, PropertyMutability::RW> enable_inplace_conflict_resolution{"GPU_ENABLE_INPLACE_CONFLICT_RESOLUTION"};
-static constexpr Property<bool, PropertyMutability::RW> enable_unbounded_onednn_sum_chain{"GPU_ENABLE_UNBOUNDED_ONEDNN_SUM_CHAIN"};
 static constexpr Property<bool, PropertyMutability::RW> enable_scatter_inplace_nocopy{"GPU_ENABLE_SCATTER_INPLACE_NOCOPY"};
 static constexpr Property<bool, PropertyMutability::RW> enable_inorder_lifetime_restrictions{"GPU_ENABLE_INORDER_LIFETIME_RESTRICTIONS"};
 static constexpr Property<bool, PropertyMutability::RW> optimize_data{"GPU_OPTIMIZE_DATA"};

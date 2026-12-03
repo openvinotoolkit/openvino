@@ -107,7 +107,6 @@ set(GPU_UNIT_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/passes/unified_inplace_uia1a_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/uia_b1_exception_retry_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/unified_inplace_uia1_test.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/passes/unified_inplace_uia2b_sum_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/unified_inplace_uia2b_scatter_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/unified_inplace_uia3a_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/unified_inplace_uia3b_test.cpp
@@ -576,7 +575,6 @@ set(GPU_UNIT_TESTS_ONEDNN_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/passes/inplace_alias_conflict_f17_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/inplace_alias_conflict_f5_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/residual_sum_chain_dit_test.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/passes/sum_chain_compile_complexity_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/onednn/utils_test.cpp
 )
 if(ENABLE_ONEDNN_FOR_GPU)

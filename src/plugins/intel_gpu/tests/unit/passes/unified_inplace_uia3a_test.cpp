@@ -449,7 +449,6 @@ ExecutionConfig cfg_with_old_switches(MemoryOptMode mode) {
     cfg.set_property(ov::intel_gpu::enable_sum_root_pool(true));
     cfg.set_property(ov::intel_gpu::enable_inorder_lifetime_restrictions(true));
     cfg.set_property(ov::intel_gpu::enable_inplace_conflict_resolution(true));
-    cfg.set_property(ov::intel_gpu::enable_unbounded_onednn_sum_chain(true));
     cfg.set_property(ov::intel_gpu::enable_scatter_inplace_nocopy(true));
     return cfg;
 }
@@ -480,7 +479,6 @@ TEST(unified_inplace_uia3a, MODE_unified_pool_forces_the_four_old_switches_off_a
     EXPECT_FALSE(cfg.get_enable_inorder_lifetime_restrictions());
     // not affected (N-14)
     EXPECT_TRUE(cfg.get_enable_inplace_conflict_resolution());
-    EXPECT_TRUE(cfg.get_enable_unbounded_onednn_sum_chain());
     EXPECT_TRUE(cfg.get_enable_scatter_inplace_nocopy());
 }
 

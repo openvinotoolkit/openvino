@@ -344,105 +344,6 @@ bool concat_slots_have_other_readers(const program_node& holder) {
     return false;
 }
 
-// UIA-2b-sum predicate S: "every reader of the storage class of dep_node other than p_node is an ancestor of p_node".
-// Reads only data reachability (no processing order). The storage class is the buffer owner of dep_node plus the forward
-// closure of views of it. Returns unmodeled when the bounded HEAD predicate must decide instead: a concat is involved
-// (F10 and the slot rules own that case), or any reader is a shape_of / CPU / stateful node.
-enum class sum_chain_verdict { unmodeled, no, yes };
-
-bool reader_is_unmodeled(const program_node& u) {
-    if (u.is_type<shape_of>() || u.is_in_shape_of_subgraph() || u.is_type<read_value>() || u.is_type<assign>() || u.is_type<kv_cache>() ||
-        u.is_type<stateless_kv>() || u.is_type<condition>() || u.is_type<loop>() || u.get_preferred_impl_type() == impl_types::cpu) {
-        return true;
-    }
-    return u.get_selected_impl() != nullptr && u.get_selected_impl()->is_cpu();
-}
-
-#ifndef NDEBUG
-std::atomic<uint64_t> g_reachability_sum_verdict_calls{0};
-std::atomic<bool> g_post_freeze_disabled_for_test{false};
-#endif
-
-sum_chain_verdict reachability_sum_verdict(const program_node& p_node, const program_node& dep_node, int32_t dep_port,
-                                           program_helpers::view_resolution mode) {
-#ifndef NDEBUG
-    g_reachability_sum_verdict_calls.fetch_add(1, std::memory_order_relaxed);
-#endif
-    if (p_node.is_in_shape_of_subgraph() || dep_node.is_in_shape_of_subgraph()) {
-        return sum_chain_verdict::unmodeled;
-    }
-    const auto owner = program_helpers::resolve_buffer_owner(dep_node, mode, /*collect_path=*/true, dep_port);
-    if (owner.owner->is_type<concatenation>() || owner.owner_port != 0) {
-        return sum_chain_verdict::unmodeled;
-    }
-    for (const auto* n : owner.path) {
-        if (n->is_type<concatenation>() || n->get_outputs_count() > 1) {
-            return sum_chain_verdict::unmodeled;
-        }
-    }
-    // readers of the storage class: non-view users of every member of the forward view closure of the owner
-    std::vector<const program_node*> members{owner.owner};
-    std::vector<const program_node*> readers;
-    for (size_t i = 0; i < members.size(); i++) {
-        const auto* m = members[i];
-        for (const auto* u : m->get_users()) {
-            bool is_view_of_m = false;
-            for (size_t d = 0; d < u->get_dependencies().size() && !is_view_of_m; d++) {
-                const auto dep = u->get_dependency_with_port(d);
-                if (dep.first != m) {
-                    continue;
-                }
-                const int32_t src = program_helpers::view_source_of_port(*u, 0, mode);
-                is_view_of_m = (src == static_cast<int32_t>(d) && dep.second == 0);
-            }
-            if (is_view_of_m) {
-                if (std::find(members.begin(), members.end(), u) == members.end()) {
-                    members.push_back(u);
-                }
-            } else {
-                readers.push_back(u);
-            }
-        }
-    }
-    std::vector<const program_node*> to_check;
-    for (const auto* r : readers) {
-        if (r == &p_node) {
-            continue;
-        }
-        if (reader_is_unmodeled(*r)) {
-            return sum_chain_verdict::unmodeled;
-        }
-        to_check.push_back(r);
-    }
-    if (to_check.empty()) {
-        return sum_chain_verdict::yes;
-    }
-    // ancestors of p_node (reverse BFS over data dependencies)
-    std::unordered_set<const program_node*> anc;
-    std::vector<const program_node*> stack{&p_node};
-    while (!stack.empty()) {
-        const auto* n = stack.back();
-        stack.pop_back();
-        for (const auto& d : n->get_dependencies()) {
-            if (anc.insert(d.first).second) {
-                stack.push_back(d.first);
-            }
-        }
-    }
-    for (const auto* r : to_check) {
-        if (anc.count(r) == 0) {
-            return sum_chain_verdict::no;
-        }
-    }
-    return sum_chain_verdict::yes;
-}
-
-bool unbounded_sum_chain_enabled(const program_node& p_node) {
-    const auto& prog = p_node.get_program();
-    const auto& cfg = prog.get_config();
-    return cfg.get_enable_unbounded_onednn_sum_chain() && cfg.get_enable_inplace_conflict_resolution() &&
-           cfg.get_queue_type() == QueueTypes::in_order && !prog.is_body_program();
-}
 }  // namespace
 
 add_fusing_type onednn_eltwise_fusing_helpers::get_add_fusing_type(
@@ -547,35 +448,11 @@ add_fusing_type onednn_eltwise_fusing_helpers::get_add_fusing_type(
         return bo.path_has_output;
     };
 
-    // The reader condition of the sum. HEAD: dep has one user, or p sits <= 6 dep(0) hops below dep (bounded walk). UIA-2b-sum (sub-switch
-    // enable_unbounded_onednn_sum_chain, in_order, non-body): predicate S, with the HEAD predicate as the fallback for cases S does not model.
-    // A pre-freeze query that S rejects marks p, and the freeze never upgrades a marked p (exact result stays binary).
-    auto chain_ok = [&]() {
-        const bool head = dep_node.get_users().size() == 1 || is_direct_ancestor(p_node, dep_node);
-        if (!unbounded_sum_chain_enabled(p_node)) {
-            return head;
-        }
-        if (p_node.is_onednn_sum_early_rejected()) {
-            return false;
-        }
-        const auto mode = q == add_fusing_query::exact ? program_helpers::view_resolution::include_post_freeze_candidates
-                                                       : program_helpers::view_resolution::settled_only;
-        const auto verdict = reachability_sum_verdict(
-            p_node, dep_node, p_node.get_dependency_with_port(static_cast<size_t>(desc.outer_dep_start_idx)).second, mode);
-        if (verdict == sum_chain_verdict::unmodeled) {
-            return head;
-        }
-        if (verdict == sum_chain_verdict::no && q == add_fusing_query::guard_superset) {
-            p_node.mark_onednn_sum_early_rejected();
-        }
-        return verdict == sum_chain_verdict::yes;
-    };
-
     if (is_full_tensor(p_layout) && is_full_tensor(d_layout)) {
         if (data_type_traits::size_of(p_layout.data_type) == data_type_traits::size_of(d_layout.data_type)
             && p_layout.format == d_layout.format && p_layout.get_tensor() == d_layout.get_tensor()
             && p_layout.data_padding == d_layout.data_padding
-            && chain_ok()
+            && (dep_node.get_users().size() == 1 || is_direct_ancestor(p_node, dep_node))
             && !dep_node.is_constant()
             && !p_node.is_type<pooling>()
             && !p_node.is_output()
@@ -793,66 +670,6 @@ int32_t onednn_eltwise_fusing_helpers::get_reused_eltwmem_idx(const program_node
         }
     }
     return -1;   // if -1, no reused input memory
-}
-
-#ifndef NDEBUG
-uint64_t onednn_eltwise_fusing_helpers::debug_reachability_sum_verdict_calls() {
-    return g_reachability_sum_verdict_calls.load(std::memory_order_relaxed);
-}
-void onednn_eltwise_fusing_helpers::debug_set_post_freeze_disabled(bool disabled) {
-    g_post_freeze_disabled_for_test.store(disabled, std::memory_order_relaxed);
-}
-#endif
-
-// C5: the same query as get_reused_eltwmem_idx for callers that run after the F5 re-freeze (refreeze_onednn_inplace_post_ops is the last
-// graph mutation before prepare_memory_dependencies). For a static node the live result is "frozen AND live" (M8), and a frozen sum implies a
-// live exact sum (asserted by F5 D1 in Debug, enforced by I-F5-3 in Release), so the sum clause reads the frozen entry instead of re-running
-// the (unbounded) reachability walk for every (node, dependency) pair. Dynamic nodes and every case where the freeze is not authoritative
-// keep the live query.
-int32_t onednn_eltwise_fusing_helpers::get_reused_eltwmem_idx_post_freeze(const program_node& node) {
-#ifdef ENABLE_ONEDNN_FOR_GPU
-    const auto& prog = node.get_program();
-#ifndef NDEBUG
-    const bool disabled_for_test = g_post_freeze_disabled_for_test.load(std::memory_order_relaxed);
-#else
-    const bool disabled_for_test = false;
-#endif
-    if (disabled_for_test || !unbounded_sum_chain_enabled(node) || !prog.has_resolved_inplace_conflicts() || prog.is_loaded_from_cache()) {
-        return get_reused_eltwmem_idx(node);
-    }
-    if (node.get_preferred_impl_type() != impl_types::onednn) {
-        return -1;
-    }
-    const auto& spec0 = node.get_port_binding(0);
-    if (spec0.anchor == provider_anchor::downstream_holder && spec0.relation == alias_relation::slice_write) {
-        return -1;  // G-R1
-    }
-    for (const auto& fused_op : node.get_fused_primitives()) {
-        if (fused_op.is_type<eltwise>() && fused_op.deps.size() == 1) {
-            const auto mode = fused_op.typed_desc<eltwise>()->mode;
-            bool reuse_eligible = false;
-            if (mode == eltwise_mode::sum) {
-                reuse_eligible = node.is_dynamic() ? get_add_fusing_type(node, fused_op) == add_fusing_type::sum
-                                                   : is_frozen_inplace_post_op(node, fused_op.outer_dep_start_idx, eltwise_mode::sum);
-            } else if (mode == eltwise_mode::prod) {
-                reuse_eligible = can_use_mul_inplace(node, fused_op);
-            }
-            if (!reuse_eligible || !fused_op.has_outer_dep())
-                continue;
-            const alias_relation want_rel = (mode == eltwise_mode::sum) ? alias_relation::overwrite_mandatory : alias_relation::overwrite_optional;
-            if (spec0.is_own_storage() || spec0.relation != want_rel || spec0.anchor != provider_anchor::input_dep ||
-                spec0.edge_idx != fused_op.outer_dep_start_idx) {
-                continue;
-            }
-            if (!node.is_dynamic() && !is_frozen_inplace_post_op(node, fused_op.outer_dep_start_idx, mode))
-                continue;
-            return fused_op.outer_dep_start_idx;
-        }
-    }
-    return -1;
-#else
-    return get_reused_eltwmem_idx(node);
-#endif
 }
 
 void program_helpers::default_propose_inplace_bindings(program_node& node) {

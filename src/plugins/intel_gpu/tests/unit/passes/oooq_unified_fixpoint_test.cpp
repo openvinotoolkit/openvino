@@ -87,7 +87,7 @@ struct flag_census {
             rs += n->is_runtime_skippable();
             cbo_rs += n->can_be_optimized() && n->is_runtime_skippable();
             concat_cbo_rs += n->is_type<concatenation>() && n->can_be_optimized() && n->is_runtime_skippable();
-            reused += onednn_eltwise_fusing_helpers::get_reused_eltwmem_idx_post_freeze(*n) != -1;
+            reused += onednn_eltwise_fusing_helpers::get_reused_eltwmem_idx(*n) != -1;
             for (const auto* u : n->get_users())
                 shape_of_users += u->is_type<shape_of>();
             size_t nc = 0;
