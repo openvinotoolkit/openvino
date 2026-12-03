@@ -72,128 +72,6 @@ namespace {
 constexpr uint32_t GGUF_MAGIC = 0x46554747;  // "GGUF" little-endian
 constexpr uint64_t GGUF_DEFAULT_ALIGNMENT = 32;
 
-// (items_per_block, bytes_per_block) per GgufTensorType, indexed by the type id.
-struct TypeTraits {
-    uint32_t items_per_block;
-    uint32_t bytes_per_block;
-};
-
-TypeTraits type_traits(uint32_t type) {
-    switch (type) {
-    case GGUF_TYPE_F32:
-        return {1, 4};
-    case GGUF_TYPE_F16:
-        return {1, 2};
-    case GGUF_TYPE_Q4_0:
-        return {32, 18};
-    case GGUF_TYPE_Q1_0:
-        return {128, 18};
-    case GGUF_TYPE_Q4_1:
-        return {32, 20};
-    case GGUF_TYPE_Q5_0:
-        return {32, 22};
-    case GGUF_TYPE_Q5_1:
-        return {32, 24};
-    case GGUF_TYPE_Q8_0:
-        return {32, 34};
-    case GGUF_TYPE_Q8_1:
-        return {32, 36};
-    case GGUF_TYPE_Q2_K:
-        return {256, 84};
-    case GGUF_TYPE_Q2_0:
-        return {64, 18};  // f16 scale + 64x 2-bit codes (16 bytes)
-    case GGUF_TYPE_PQ2_0:
-        return {128, 34};
-    case GGUF_TYPE_PTQ1_0:
-        return {128, 28};
-    case GGUF_TYPE_Q3_K:
-        return {256, 110};
-    case GGUF_TYPE_Q4_K:
-        return {256, 144};
-    case GGUF_TYPE_Q5_K:
-        return {256, 176};
-    case GGUF_TYPE_Q6_K:
-        return {256, 210};
-    case GGUF_TYPE_Q8_K:
-        return {256, 292};
-    case GGUF_TYPE_IQ2_XS:
-        return {256, 74};
-    case GGUF_TYPE_IQ2_S:
-        return {256, 82};
-    case GGUF_TYPE_IQ3_XXS:
-        return {256, 98};
-    case GGUF_TYPE_IQ3_S:
-        return {256, 110};
-    case GGUF_TYPE_I8:
-        return {1, 1};
-    case GGUF_TYPE_I16:
-        return {1, 2};
-    case GGUF_TYPE_I32:
-        return {1, 4};
-    case GGUF_TYPE_I64:
-        return {1, 8};
-    case GGUF_TYPE_F64:
-        return {1, 8};
-    case GGUF_TYPE_BF16:
-        return {1, 2};
-    case GGUF_TYPE_MXFP4:
-        return {32, 17};  // 1-byte E8M0 scale + 16 bytes (32x 4-bit)
-    default:
-        return {0, 0};
-    }
-}
-
-// Repacked tensor types and shape divisors shared by validation and allocation.
-// Non-quantized tensors use mmap views instead.
-struct QuantLayout {
-    ov::element::Type weight_type;  // element type of the repacked weight blob
-    size_t weight_div;              // innermost-dim divisor of the weight shape (8 = u32-packed u4)
-    ov::element::Type scale_type;
-    size_t group_size;  // weights per scale
-    bool asymmetric;    // carries a per-group zero-point
-};
-
-std::optional<QuantLayout> quant_layout(uint32_t type, const std::string& name) {
-    constexpr bool asymmetric = true;
-    constexpr bool symmetric = false;
-    switch (type) {
-    case GGUF_TYPE_Q4_0:
-        return QuantLayout{ov::element::i4, 1, ov::element::f16, 32, symmetric};
-    case GGUF_TYPE_Q1_0:
-        return QuantLayout{ov::element::u1, 1, ov::element::f16, 128, symmetric};
-    case GGUF_TYPE_Q3_K:
-        return QuantLayout{ov::element::i4, 1, ov::element::f16, 16, symmetric};
-    case GGUF_TYPE_Q5_0:
-    case GGUF_TYPE_Q8_0:
-    case GGUF_TYPE_Q8_1:
-        return QuantLayout{ov::element::i8, 1, ov::element::f16, 32, symmetric};
-    case GGUF_TYPE_Q6_K:
-        return QuantLayout{ov::element::i8, 1, ov::element::f16, 16, symmetric};
-    case GGUF_TYPE_Q8_K:
-        // 256 i8 weights + an f32 (not f16) scale + 16 i16 bsums, which the dequant ignores.
-        return QuantLayout{ov::element::i8, 1, ov::element::f32, 256, symmetric};
-    case GGUF_TYPE_Q2_K:
-        return QuantLayout{ov::element::u2, 1, ov::element::f16, 16, asymmetric};
-    case GGUF_TYPE_Q2_0:
-        return QuantLayout{ov::element::u2, 1, ov::element::f16, 64, asymmetric};
-    case GGUF_TYPE_PQ2_0:
-    case GGUF_TYPE_PTQ1_0:
-        return QuantLayout{ov::element::u2, 1, ov::element::f16, 128, asymmetric};
-    case GGUF_TYPE_Q4_1:
-    case GGUF_TYPE_Q4_K:
-        return QuantLayout{ov::element::u32, 8, ov::element::f16, 32, asymmetric};
-    case GGUF_TYPE_Q5_1:
-        return QuantLayout{ov::element::i8, 1, ov::element::f16, 32, asymmetric};
-    case GGUF_TYPE_Q5_K:
-        return native_q5_k_is_symmetric(name) ? QuantLayout{ov::element::i8, 1, ov::element::f16, 32, symmetric}
-                                              : QuantLayout{ov::element::u8, 1, ov::element::f16, 32, asymmetric};
-    case GGUF_TYPE_MXFP4:
-        return QuantLayout{ov::element::f4e2m1, 1, ov::element::f8e8m0, 32, symmetric};
-    default:
-        return std::nullopt;
-    }
-}
-
 std::optional<ov::element::Type> gguf_type_to_dtype(uint32_t gguf_type) {
     switch (gguf_type) {
     case GGUF_TYPE_F64:
@@ -422,18 +300,7 @@ WeightTensors allocate_gguf_weight(const GgufWeight& source, const ov::Shape& sh
         result.weight = ov::Tensor(source.data.get_element_type(), shape);
         return result;
     }
-    OPENVINO_ASSERT(!shape.empty() && shape.back() % layout->group_size == 0 && shape.back() % layout->weight_div == 0,
-                    "Invalid GGUF weight shape ",
-                    shape);
-    auto weight_shape = shape;
-    weight_shape.back() /= layout->weight_div;
-    auto scale_shape = shape;
-    scale_shape.back() /= layout->group_size;
-    result.weight = ov::Tensor(layout->weight_type, weight_shape);
-    result.scales = ov::Tensor(layout->scale_type, scale_shape);
-    if (layout->asymmetric)
-        result.zero_point = ov::Tensor(gguf_zero_point_type(source.source_name, source.qtype), scale_shape);
-    return result;
+    return allocate_gguf_components(shape, *layout);
 }
 
 void unpack_gguf_weight_into(const GgufWeight& source, WeightTensors& destination) {
@@ -450,27 +317,7 @@ void unpack_gguf_weight_into(const GgufWeight& source, WeightTensors& destinatio
         std::memcpy(destination.weight.data(), source.data.data(), source.data.get_byte_size());
         return;
     }
-    GgufTensor tensor;
-    tensor.type = source.qtype;
-    OPENVINO_ASSERT(source.shape.size() <= 4, "Unsupported GGUF weight rank");
-    tensor.ndim = static_cast<uint32_t>(source.shape.size());
-    tensor.num_weights = ov::shape_size(source.shape);
-    for (size_t i = 0; i < source.shape.size(); ++i)
-        tensor.dim[i] = source.shape[source.shape.size() - 1 - i];
-    tensor.name = source.source_name.data();
-    tensor.namelen = source.source_name.size();
-    tensor.weights_data = source.data.data<const uint8_t>();
-    tensor.bsize = source.data.get_byte_size();
-    if (source.qtype == GGUF_TYPE_Q5_K && !layout->asymmetric)
-        gguf_fill_q5_k_i8(tensor, destination.weight, destination.scales);
-    else if (source.qtype == GGUF_TYPE_MXFP4)
-        gguf_fill_mxfp4(tensor, destination.weight, destination.scales);
-    else if (gguf_is_q2_0_family(source.qtype))
-        gguf_fill_q2_0(tensor, destination.weight, destination.scales, destination.zero_point);
-    else if (layout->asymmetric)
-        gguf_fill_asym(tensor, destination.weight, destination.scales, destination.zero_point);
-    else
-        gguf_fill_sym(tensor, destination.weight, destination.scales);
+    decode_gguf_components(source.data, source.shape, source.qtype, source.source_name, *layout, destination);
 }
 
 WeightTensors unpack_gguf_weight(const GgufWeight& source) {
@@ -486,10 +333,6 @@ WeightTensors unpack_gguf_weight(const GgufWeight& source) {
     return result;
 }
 
-bool gguf_is_q2_0_family(GgufTensorType type) {
-    return type == GGUF_TYPE_Q2_0 || type == GGUF_TYPE_PQ2_0 || type == GGUF_TYPE_PTQ1_0;
-}
-
 bool gguf_same_unpacked_layout(const GgufWeight& a, const GgufWeight& b) {
     if (a.qtype != b.qtype || a.native != b.native || a.preserve_raw != b.preserve_raw)
         return false;
@@ -499,9 +342,7 @@ bool gguf_same_unpacked_layout(const GgufWeight& a, const GgufWeight& b) {
         return !lhs && !rhs && a.data.get_element_type() == b.data.get_element_type();
     return lhs->weight_type == rhs->weight_type && lhs->weight_div == rhs->weight_div &&
            lhs->scale_type == rhs->scale_type && lhs->group_size == rhs->group_size &&
-           lhs->asymmetric == rhs->asymmetric &&
-           (!lhs->asymmetric ||
-            gguf_zero_point_type(a.source_name, a.qtype) == gguf_zero_point_type(b.source_name, b.qtype));
+           lhs->asymmetric == rhs->asymmetric && lhs->zero_point_type == rhs->zero_point_type;
 }
 
 void evict_gguf_weight(const GgufWeight& source) {
@@ -713,7 +554,7 @@ void load_gguf_tensors(GgufFile& file, GgufWeightTable& arrays, const GGUFLoadOp
         ov::Shape scale_shape = shape;
         scale_shape.back() /= ql.group_size;
         const size_t z_bytes =
-            ql.asymmetric ? bytes(gguf_zero_point_type(ti.name, static_cast<GgufTensorType>(ti.type)), scale_shape) : 0;
+            ql.asymmetric ? bytes(ql.zero_point_type, scale_shape) : 0;
         return {bytes(ql.weight_type, weight_shape), bytes(ql.scale_type, scale_shape), z_bytes};
     };
 

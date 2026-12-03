@@ -140,14 +140,6 @@ class FCGGUFQ6kSgGenerator : public FCGGUFShuffleGenerator {
 public:
     FCGGUFQ6kSgGenerator() : FCGGUFShuffleGenerator("fc_gguf_q6k_sg", "GG_FMT_Q6_K") {}
 };
-class FCGGUFQ40SgGenerator : public FCGGUFShuffleGenerator {
-public:
-    FCGGUFQ40SgGenerator() : FCGGUFShuffleGenerator("fc_gguf_q4_0_sg", "GG_FMT_Q4_0") {}
-};
-class FCGGUFQ41SgGenerator : public FCGGUFShuffleGenerator {
-public:
-    FCGGUFQ41SgGenerator() : FCGGUFShuffleGenerator("fc_gguf_q4_1_sg", "GG_FMT_Q4_1") {}
-};
 class FCGGUFQ80SgGenerator : public FCGGUFShuffleGenerator {
 public:
     FCGGUFQ80SgGenerator() : FCGGUFShuffleGenerator("fc_gguf_q8_0_sg", "GG_FMT_Q8_0") {}

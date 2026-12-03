@@ -14,44 +14,7 @@
 #include "include/batch_headers/sub_group_block_write.cl"
 #include "fc_gguf_gemm_common.cl"
 
-#if GG_FMT_Q4_0
-// GGUF Q4_0 prefill GEMM (port of cm/gguf/gemm_q40_full.cm). w = (q - 8) * d.
-// Weights (shuffle layout): pqs_T(128B/block) || pd_T(16B/block).
-
-#define GG_RAW_T uint8
-
-inline uint8 FUNC(gg_fetch)(const __global uchar* W, uint num_blocks, uint blk, uint j) {
-    const uint4 q = BLOCK_READN(uint, 4, (W + (ulong)blk * 2048 + j * 256), 0);
-    const uint d = BLOCK_READN(ushort, 1, (W + (ulong)num_blocks * 128 + (ulong)blk * 256 + j * 32), 0);
-    return (uint8)(q, d, 0, 0, 0);
-}
-
-inline void FUNC(gg_decode)(uint8 r, uint j, uint8* blo, uint8* bhi) {
-    const float d = convert_float(as_half((ushort)r.s4));
-    FUNC_CALL(gg_decode_nib4)(r.s0123, d, d * 8.0f, blo, bhi);
-}
-
-#elif GG_FMT_Q4_1
-// GGUF Q4_1 prefill GEMM (port of cm/gguf/gemm_q41_full.cm). w = q * d + m.
-// Weights (shuffle layout): pqs_T(128B/block) || pd_T(16B/block) || pm_T(16B/block).
-
-#define GG_RAW_T uint8
-
-inline uint8 FUNC(gg_fetch)(const __global uchar* W, uint num_blocks, uint blk, uint j) {
-    const uint4 q = BLOCK_READN(uint, 4, (W + (ulong)blk * 2048 + j * 256), 0);
-    const ulong meta = (ulong)blk * 256 + j * 32;
-    const uint d = BLOCK_READN(ushort, 1, (W + (ulong)num_blocks * 128 + meta), 0);
-    const uint m = BLOCK_READN(ushort, 1, (W + (ulong)num_blocks * 144 + meta), 0);
-    return (uint8)(q, d, m, 0, 0);
-}
-
-inline void FUNC(gg_decode)(uint8 r, uint j, uint8* blo, uint8* bhi) {
-    const float d = convert_float(as_half((ushort)r.s4));
-    const float m = convert_float(as_half((ushort)r.s5));
-    FUNC_CALL(gg_decode_nib4)(r.s0123, d, -m, blo, bhi);
-}
-
-#elif GG_FMT_Q4_K
+#if GG_FMT_Q4_K
 // GGUF Q4_K prefill GEMM (port of cm/gguf/gemm_q4k_full.cm). w = q * (sq * d) - (mq * dmin).
 // Weights (shuffle layout): pqs_T(128B/block) || psl_T(16B/block, SoA fields sl,ml,sh,mh,d,dmin).
 

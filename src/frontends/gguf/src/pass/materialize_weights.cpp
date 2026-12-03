@@ -5,6 +5,8 @@
 #include "materialize_weights.hpp"
 
 #include <algorithm>
+#include <cstring>
+#include <limits>
 #include <map>
 #include <numeric>
 #include <optional>
@@ -26,6 +28,8 @@
 #include "ov_ops/fully_connected_compressed.hpp"
 #include "ov_ops/gather_compressed.hpp"
 #include "quant/weights.hpp"
+#include "transformations/utils/gguf_postprocessing.hpp"
+#include "transformations/common_optimizations/convert_gguf_weights.hpp"
 #include "transformations/utils/utils.hpp"
 
 namespace ov::frontend::gguf::pass {
@@ -200,6 +204,40 @@ GgufWeight source_rows(const GgufWeight& source, size_t first, size_t count) {
 
 std::shared_ptr<ov::Node> materialize_plan(const WeightPlan& plan) {
     const auto& first_source = plan.runs.front().source();
+    if (!first_source.preserve_raw && quant_layout(first_source.qtype, first_source.source_name)) {
+        const auto disk = type_traits(first_source.qtype);
+        const auto width = plan.columns.empty() ? first_source.shape.back() :
+            (static_cast<size_t>(*std::max_element(plan.columns.begin(), plan.columns.end())) / disk.items_per_block + 1) *
+                disk.items_per_block;
+        const auto row_bytes = width / disk.items_per_block * disk.bytes_per_block;
+        const auto rows = plan.shape.front();
+        OPENVINO_ASSERT(row_bytes && rows <= std::numeric_limits<size_t>::max() / row_bytes);
+        ov::OutputVector fragments;
+        if (width == first_source.shape.back()) {
+            for (const auto& run : plan.runs)
+                fragments.push_back(std::make_shared<ov::op::v0::Constant>(source_rows(run.source(), run.first, run.count).data));
+        } else {
+            ov::Tensor bytes(ov::element::u8, {rows * row_bytes});
+            auto* out = bytes.data<uint8_t>();
+            for (const auto& run : plan.runs) {
+                auto source = source_rows(run.source(), run.first, run.count);
+                const auto stride = source.data.get_byte_size() / run.count;
+                OPENVINO_ASSERT(row_bytes <= stride);
+                const auto* in = source.data.data<const uint8_t>();
+                if (row_bytes == stride) {
+                    std::memcpy(out, in, run.count * stride);
+                } else {
+                    for (size_t row = 0; row < run.count; ++row)
+                        std::memcpy(out + row * row_bytes, in + row * stride, row_bytes);
+                }
+                out += run.count * row_bytes;
+            }
+            fragments.push_back(std::make_shared<ov::op::v0::Constant>(bytes));
+        }
+        return std::make_shared<ov::op::internal::GGUFFileWeight>(fragments,
+                                                                  ov::Shape{rows, width}, first_source.qtype,
+                                                                  first_source.source_name, plan.columns);
+    }
     if (first_source.preserve_raw && plan.runs.size() == 1 && plan.runs.front().first == 0 &&
         plan.runs.front().count == first_source.shape[0] && plan.columns.empty() && plan.shape == first_source.shape)
         return make_weight_node(first_source);
@@ -312,17 +350,6 @@ void separate_incompatible_projections(const std::shared_ptr<ov::Model>& model) 
 }
 
 // Weights are deferred while GET_ROWS translates, so its packed-row lookup is applied once they exist.
-void gather_packed_rows(const std::shared_ptr<ov::Model>& model) {
-    for (const auto& node : model->get_ordered_ops()) {
-        const auto gather = ov::as_type_ptr<ov::op::v8::Gather>(node);
-        if (!gather || gather->get_batch_dims() != 0 ||
-            constant_values(gather->get_input_node_shared_ptr(2)) != std::vector<int64_t>{0})
-            continue;
-        if (const auto packed = gather_packed_u2_rows(gather->input_value(0), gather->input_value(1)))
-            ov::replace_node_update_name(gather, packed);
-    }
-}
-
 void lower_native_weights(const std::shared_ptr<ov::Model>& model) {
     for (const auto& node : model->get_ordered_ops()) {
         if (const auto matmul = ov::as_type_ptr<ov::op::v0::MatMul>(node)) {
@@ -366,12 +393,8 @@ void lower_native_weights(const std::shared_ptr<ov::Model>& model) {
     }
 }
 
-}  // namespace
-
-bool MaterializeGGUFWeights::run_on_model(const std::shared_ptr<ov::Model>& model) {
+bool prepare_file_weights(const std::shared_ptr<ov::Model>& model) {
     bool changed = false;
-    for (const auto& node : model->get_ordered_ops())
-        changed |= ov::op::util::process_subgraph(*this, node);
     separate_incompatible_projections(model);
     fuse_projections(model);
     Plans plans;
@@ -400,7 +423,13 @@ bool MaterializeGGUFWeights::run_on_model(const std::shared_ptr<ov::Model>& mode
     }
     for (const auto& node : model->get_ordered_ops())
         if (const auto weight = ov::as_type_ptr<GGUFConstant>(node)) {
-            auto materialized = weight->materialize();
+            const auto& source = weight->source();
+            std::shared_ptr<ov::Node> materialized;
+            if (source.native && !source.preserve_raw && quant_layout(source.qtype, source.source_name))
+                materialized = std::make_shared<ov::op::internal::GGUFFileWeight>(
+                    std::make_shared<ov::op::v0::Constant>(source.data), source.shape, source.qtype, source.source_name);
+            else
+                materialized = weight->materialize();
             OPENVINO_ASSERT(materialized->get_output_partial_shape(0) == weight->get_output_partial_shape(0) &&
                                 (materialized->get_output_element_type(0) == weight->get_output_element_type(0) ||
                                  weight->source().preserve_raw),
@@ -409,7 +438,24 @@ bool MaterializeGGUFWeights::run_on_model(const std::shared_ptr<ov::Model>& mode
             ov::replace_node_update_name(weight, materialized);
             changed = true;
         }
+    return changed;
+}
+}  // namespace
+
+bool PreserveGGUFFileWeights::run_on_model(const std::shared_ptr<ov::Model>& model) {
+    bool changed = false;
+    for (const auto& node : model->get_ordered_ops())
+        changed |= ov::op::util::process_subgraph(*this, node);
+    return prepare_file_weights(model) || changed;
+}
+
+bool MaterializeGGUFWeights::run_on_model(const std::shared_ptr<ov::Model>& model) {
+    bool changed = false;
+    for (const auto& node : model->get_ordered_ops())
+        changed |= ov::op::util::process_subgraph(*this, node);
+    changed |= prepare_file_weights(model);
     if (changed) {
+        ov::pass::ConvertGGUFFileWeights().run_on_model(model);
         lower_native_weights(model);
         gather_packed_rows(model);
     }

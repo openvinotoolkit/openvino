@@ -240,11 +240,8 @@ RepackGGUFWeightsShuffle::RepackGGUFWeightsShuffle(bool defer_to_gpu) {
         const bool is_q4k = (et == ov::element::gguf_q4_k);
         const bool is_q5k = (et == ov::element::gguf_q5_k);
         const bool is_q6k = (et == ov::element::gguf_q6_k);
-        const bool is_q4_0 = (et == ov::element::gguf_q4_0);
-        const bool is_q4_1 = (et == ov::element::gguf_q4_1);
         const bool is_q8_0 = (et == ov::element::gguf_q8_0);
-        const bool is_small = is_q4_0 || is_q4_1 || is_q8_0;
-        if (!is_q4k && !is_q5k && !is_q6k && !is_small) {
+        if (!is_q4k && !is_q5k && !is_q6k && !is_q8_0) {
             return false;
         }
         auto w_const = ov::as_type_ptr<ov::op::v0::Constant>(w_out.get_node_shared_ptr());
@@ -269,7 +266,7 @@ RepackGGUFWeightsShuffle::RepackGGUFWeightsShuffle(bool defer_to_gpu) {
         if (N % kSG != 0) {
             return false;
         }
-        if (is_small) {
+        if (is_q8_0) {
             if (be != 32 || K % 256 != 0) {
                 return false;
             }
@@ -402,24 +399,19 @@ RepackGGUFWeightsShuffle::RepackGGUFWeightsShuffle(bool defer_to_gpu) {
                     }
                 }
             });
-        } else {  // small-block: Q4_0 / Q4_1 / Q8_0 (8 native 32-elem blocks -> 256-elem super-block)
-            // pqs: 128 B (4-bit) or 256 B (8-bit) chunk-interleaved; pd (+ pm for Q4_1): SoA fp16.
-            const size_t pqs_bytes  = is_q8_0 ? 256 : 128;
-            const size_t qs_off     = is_q4_1 ? 4 : 2;  // qs offset within native block (after d[/ m])
+        } else {
+            constexpr size_t pqs_bytes = 256;
             const size_t off_pqs = 0;
             const size_t off_pd  = N * nbpr * pqs_bytes;
-            const size_t off_pm  = off_pd + N * nbpr * 16;  // Q4_1 only
             ov::parallel_for(nrg, [&](size_t h) {
                 for (size_t bid = 0; bid < nbpr; ++bid) {
                     const size_t pqs_entry = off_pqs + (h * nbpr + bid) * kSG * pqs_bytes;
                     const size_t pd_entry  = off_pd + (h * nbpr + bid) * kSG * 16;
-                    const size_t pm_entry  = off_pm + (h * nbpr + bid) * kSG * 16;
                     for (size_t lid = 0; lid < kSG; ++lid) {
                         const size_t row = h * kSG + lid;
 
                         uint8_t pqs[256];
                         uint8_t pd[16];
-                        uint8_t pm[16];
                         // Gather the 8 native blocks of this super-block (bid*8 .. bid*8+7).
                         for (size_t j = 0; j < 8; ++j) {
                             const size_t nb = bid * 8 + j;
@@ -427,30 +419,12 @@ RepackGGUFWeightsShuffle::RepackGGUFWeightsShuffle(bool defer_to_gpu) {
                             // d (2 B) is the first field of every small-block format.
                             pd[j * 2 + 0] = blk_src[0];
                             pd[j * 2 + 1] = blk_src[1];
-                            if (is_q4_1) {
-                                pm[j * 2 + 0] = blk_src[2];
-                                pm[j * 2 + 1] = blk_src[3];
-                            }
-                            const uint8_t* qs = blk_src + qs_off;
-                            if (is_q8_0) {
-                                for (size_t i = 0; i < 32; ++i) {
-                                    pqs[j * 32 + i] = qs[i];  // 32 int8 weights (sub-block j)
-                                }
-                            } else {
-                                for (size_t k = 0; k < 16; ++k) {
-                                    pqs[j * 16 + k] = qs[k];  // qs[k] low@k / high@16+k -> sub-block j
-                                }
-                            }
+                            std::memcpy(pqs + j * 32, blk_src + 2, 32);
                         }
                         sg_scatter_chunks(dst + pqs_entry, pqs, pqs_bytes, lid);
                         // pd / pm SoA: field j (0..7) fp16 at j*kSG*2 + lid*2.
                         for (size_t j = 0; j < 8; ++j) {
                             std::memcpy(dst + pd_entry + j * kSG * 2 + lid * 2, pd + j * 2, 2);
-                        }
-                        if (is_q4_1) {
-                            for (size_t j = 0; j < 8; ++j) {
-                                std::memcpy(dst + pm_entry + j * kSG * 2 + lid * 2, pm + j * 2, 2);
-                            }
                         }
                     }
                 }

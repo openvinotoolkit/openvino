@@ -14,7 +14,6 @@ set(GPU_OCL_V2_IMPL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/gguf/fc_gguf_shuffle_gen.hpp
     ${CMAKE_CURRENT_LIST_DIR}/gguf/gather_gguf.cpp
     ${CMAKE_CURRENT_LIST_DIR}/gguf/gather_gguf.hpp
-    ${CMAKE_CURRENT_LIST_DIR}/gguf/gguf_iq_tables.hpp
     ${CMAKE_CURRENT_LIST_DIR}/gated_residual/gated_residual.cpp
     ${CMAKE_CURRENT_LIST_DIR}/gated_residual/gated_residual.hpp
     ${CMAKE_CURRENT_LIST_DIR}/gather_matmul/gather_matmul.cpp

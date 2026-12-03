@@ -38,26 +38,7 @@ inline void FUNC(gguf_get_scale_min_k4)(int j, const __global uchar* q, uchar* d
 
 // Decode one GGUF block starting at `blk` into `vals[GGUF_BLOCK_ELEM]` in hidden order.
 inline void FUNC(gguf_decode_block)(const __global uchar* blk, half* vals) {
-#if defined(GGUF_IS_Q4_0)
-    const float d = (float)FUNC_CALL(gguf_load_f16)(blk);
-    const __global uchar* qs = blk + 2;
-    for (int j = 0; j < 16; ++j) {
-        const int lo = (int)(qs[j] & 0x0F) - 8;
-        const int hi = (int)(qs[j] >> 4) - 8;
-        vals[j] = convert_half((float)lo * d);
-        vals[j + 16] = convert_half((float)hi * d);
-    }
-#elif defined(GGUF_IS_Q4_1)
-    const float d = (float)FUNC_CALL(gguf_load_f16)(blk);
-    const float m = (float)FUNC_CALL(gguf_load_f16)(blk + 2);
-    const __global uchar* qs = blk + 4;
-    for (int j = 0; j < 16; ++j) {
-        const float lo = (float)(qs[j] & 0x0F);
-        const float hi = (float)(qs[j] >> 4);
-        vals[j] = convert_half(lo * d + m);
-        vals[j + 16] = convert_half(hi * d + m);
-    }
-#elif defined(GGUF_IS_Q8_0)
+#if defined(GGUF_IS_Q8_0)
     const float d = (float)FUNC_CALL(gguf_load_f16)(blk);
     const __global char* qs = (const __global char*)(blk + 2);
     for (int j = 0; j < 32; ++j) {

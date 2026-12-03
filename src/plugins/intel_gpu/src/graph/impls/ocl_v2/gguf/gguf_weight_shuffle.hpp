@@ -19,11 +19,9 @@ inline cldnn::memory::ptr upload_shuffled_gguf_weights(cldnn::engine& engine,
                                                       const ov::Shape& shape,
                                                       const void* data,
                                                       cldnn::kernel::ptr& compiled_kernel) {
-    const std::array<ov::element::Type, 6> formats = {ov::element::gguf_q4_k,
+    const std::array<ov::element::Type, 4> formats = {ov::element::gguf_q4_k,
                                                     ov::element::gguf_q5_k,
                                                     ov::element::gguf_q6_k,
-                                                    ov::element::gguf_q4_0,
-                                                    ov::element::gguf_q4_1,
                                                     ov::element::gguf_q8_0};
     const auto position = std::find(formats.begin(), formats.end(), type);
     OPENVINO_ASSERT(position != formats.end() && shape.size() == 2 && shape[0] != 0 && shape[1] != 0 &&

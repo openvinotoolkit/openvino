@@ -311,6 +311,10 @@ std::shared_ptr<Model> TranslateSession::translate_graph(const frontend::InputMo
     }
 
     write_model_contract(resulting_model, gguf_model_decoder->get_model_contract());
+    if (builder && builder->file_quantized_types()) {
+        resulting_model->set_rt_info(std::string("GGUF"), "gguf_file", "source");
+        resulting_model->set_rt_info(*builder->file_quantized_types(), "gguf_file", "quantized_types");
+    }
     if (const auto architecture = gguf_model_decoder->get_architecture(); !architecture.empty())
         resulting_model->get_rt_info()["gguf_architecture"] = architecture;
     if (!gguf_model_decoder->get_mmproj_config().empty()) {
@@ -387,7 +391,11 @@ std::shared_ptr<Model> TranslateSession::translate_graph(const frontend::InputMo
 
 std::shared_ptr<Model> TranslateSession::apply_transformations(std::shared_ptr<Model> model) {
     ov::pass::Manager weight_normalization;
-    weight_normalization.register_pass<pass::MaterializeGGUFWeights>();
+    const bool file_weights = model->has_rt_info("gguf_file", "source");
+    if (file_weights)
+        weight_normalization.register_pass<pass::PreserveGGUFFileWeights>();
+    else
+        weight_normalization.register_pass<pass::MaterializeGGUFWeights>();
     weight_normalization.run_passes(model);
     ov::pass::Manager manager;
     manager.set_per_pass_validation(true);
@@ -434,7 +442,8 @@ std::shared_ptr<Model> TranslateSession::apply_transformations(std::shared_ptr<M
 
     fold_hadamard_input_signs(model);
     manager.run_passes(model);
-    normalize_u2_zero_points(model);
+    if (!file_weights)
+        normalize_u2_zero_points(model);
     return model;
 }
 

@@ -333,6 +333,7 @@ set(TRANSPOSE_SINKING_SOURCES
 )
 
 set(UTILS_SOURCES
+    ${CMAKE_CURRENT_LIST_DIR}/transformations/utils/gguf_postprocessing.cpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/utils/gguf_weight_graph.cpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/utils/gguf_quants.cpp
     # ENABLE_DEBUG_CAPS is ON

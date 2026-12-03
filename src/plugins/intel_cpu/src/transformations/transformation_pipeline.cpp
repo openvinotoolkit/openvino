@@ -24,6 +24,7 @@
 #include "openvino/core/descriptor/tensor.hpp"
 #include "openvino/core/graph_util.hpp"
 #include "transformations/utils/gguf_weights.hpp"
+#include "transformations/common_optimizations/convert_gguf_weights.hpp"
 #include "openvino/core/node.hpp"
 #include "openvino/core/node_input.hpp"
 #include "openvino/core/node_output.hpp"
@@ -479,6 +480,7 @@ static void lower_gguf_q4_k_gather(ov::Model& model) {
 }
 
 void Transformations::UpToLpt() {
+    ov::pass::ConvertGGUFFileWeights().run_on_model(model);
     lower_gguf_q4_k_gather(*model);
     ov::util::lower_gguf_fc(*model,
                           {ov::element::gguf_q8_0, ov::element::gguf_q4_0, ov::element::gguf_q4_1,

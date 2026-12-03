@@ -16,6 +16,10 @@
 #include <pugixml.hpp>
 
 #include "builder/graph_emitter.hpp"
+#include "builder/arch_registry.hpp"
+#include "builder/gguf_builder.hpp"
+#include "op_table.hpp"
+#include "transformations/common_optimizations/convert_gguf_weights.hpp"
 #include "builder/gguf_builder_decoder.hpp"
 #include "common_test_utils/common_utils.hpp"
 #include "common_test_utils/graph_comparator.hpp"
@@ -942,7 +946,7 @@ TEST_F(GGUFParser, AsymmetricWeightTranscodePreservesSingleSignGroups) {
 #endif
 }
 
-TEST_F(GGUFParser, CmFusedSwishPreservesBeta) {
+TEST_F(GGUFParser, LegacyQ40FallbackSwishPreservesBeta) {
 #ifndef GGUF_GPU_NATIVE_TESTS
     GTEST_SKIP() << "Requires the OCL GPU plugin with oneDNN support";
 #else
@@ -953,7 +957,6 @@ TEST_F(GGUFParser, CmFusedSwishPreservesBeta) {
         })) {
         GTEST_SKIP() << "GPU device unavailable";
     }
-    GgufScopedEnvironment cm("OV_GPU_GGUF_PREFILL_GEMM", "cm");
     GgufScopedEnvironment shuffle("OV_GPU_GGUF_SHUFFLE", "1");
     GgufScopedEnvironment threshold("OV_GPU_GGUF_PREFILL_THRESHOLD", "32");
     constexpr size_t rows = 33;
@@ -985,12 +988,8 @@ TEST_F(GGUFParser, CmFusedSwishPreservesBeta) {
         request.set_input_tensor(input);
         request.infer();
         const auto runtime_operations = compiled.get_runtime_model()->get_ordered_ops();
-        const bool used_cm = std::any_of(runtime_operations.begin(), runtime_operations.end(), [](const auto& operation) {
-            const auto& info = operation->get_rt_info();
-            const auto kernels = info.find("gguf_last_executed_kernels");
-            return kernels != info.end() && kernels->second.template as<std::string>().find("gemm_q40_full") != std::string::npos;
-        });
-        ASSERT_TRUE(used_cm) << "Requires CM GGUF FC execution";
+        for (const auto& operation : runtime_operations)
+            EXPECT_EQ(operation->get_rt_info().count("gguf_last_executed_kernels"), 0);
         const auto output = request.get_output_tensor();
         ASSERT_EQ(output.get_element_type(), ov::element::f16);
         ASSERT_EQ(output.get_size(), rows * channels);
@@ -1142,6 +1141,42 @@ TEST_P(GGUFParserGpu, RawFileToGpuPreservesOwnerAndDynamicResults) {
         RecordProperty("copied_sliced_sources_absent", "1");
     }
     EXPECT_FALSE(owner.expired());
+    if (format.type != GGUF_TYPE_Q4_K && format.type != GGUF_TYPE_Q5_K && format.type != GGUF_TYPE_Q6_K &&
+        format.type != GGUF_TYPE_Q8_0) {
+        serialize_ir(model, m_path + ".xml", m_path + ".bin");
+        const auto restored = core.read_model(m_path + ".xml");
+        auto compiled = core.compile_model(restored, "GPU", ov::enable_profiling(true), ov::hint::inference_precision(ov::element::f32));
+        auto request = compiled.create_infer_request();
+        for (size_t rows : {1, 256}) {
+            ov::Tensor input(ov::element::f32, {1, 1, rows, columns});
+            std::fill_n(input.data<float>(), input.get_size(), 0.f);
+            for (size_t row = 0; row < rows; ++row)
+                input.data<float>()[row * columns + row] = 1.f;
+            request.set_input_tensor(0, input);
+            if (has_gather) {
+                ov::Tensor indices(ov::element::i64, {1, 1, 1, rows});
+                for (size_t row = 0; row < rows; ++row)
+                    indices.data<int64_t>()[row] = row % channels;
+                request.set_input_tensor(1, indices);
+            }
+            request.infer();
+            const auto output = request.get_output_tensor(0);
+            ASSERT_EQ(output.get_size(), rows * channels);
+            for (size_t row = 0; row < rows; ++row)
+                for (size_t channel = 0; channel < channels; ++channel)
+                    ASSERT_NEAR(output.data<const float>()[row * channels + channel], decoded[((channel + source_row_offset) % 4) * 256 + row], 0.001f);
+            if (has_gather) {
+                const auto embedding = request.get_output_tensor(1);
+                for (size_t row = 0; row < rows; ++row)
+                    for (size_t col = 0; col < columns; ++col)
+                        ASSERT_EQ(embedding.data<const float>()[row * columns + col], float(ov::float16(decoded[((row + source_row_offset) % 4) * 256 + col % 256])));
+            }
+            for (const auto& operation : compiled.get_runtime_model()->get_ops())
+                EXPECT_EQ(operation->get_rt_info().count("gguf_last_executed_kernels"), 0);
+        }
+        EXPECT_FALSE(owner.expired());
+        return;
+    }
     std::set<std::string> executed_stages;
     bool cache_roundtrip = false;
     bool external_reference = false;
@@ -2200,7 +2235,17 @@ std::string GGUFQ8Projection::write_projection_model() {
     return GGUFProjection::write_projection_model(32, GGUF_TYPE_Q8_0, payload);
 }
 
-TEST_F(GGUFQ8Projection, NativeWeightsPropertyIsScopedToEachLoad) {
+static std::shared_ptr<ov::Model> legacy_block_model(const std::filesystem::path& path) {
+    using namespace ov::frontend::gguf;
+    const GGUFLoadOptions options{true, true, true, true, true, true};
+    auto graph = load_gguf_builder(path, default_arch_registry(), options)(get_supported_ops());
+    graph->file_quantized_types.reset();
+    std::shared_ptr<GgufDecoder> decoder = std::make_shared<GgufBuilderDecoder>(graph);
+    FrontEnd frontend;
+    return frontend.convert(frontend.load(decoder));
+}
+
+TEST_F(GGUFQ8Projection, FileReadsPreserveOriginalBlocks) {
     const auto model_path = write_projection_model();
     ASSERT_FALSE(model_path.empty());
     std::vector<uint8_t> payload(32 * 34, 1);
@@ -2209,42 +2254,29 @@ TEST_F(GGUFQ8Projection, NativeWeightsPropertyIsScopedToEachLoad) {
         payload[block * 34 + 1] = 0x3c;
         payload[block * 34 + 2] = static_cast<uint8_t>(240 + block);
     }
-    constexpr std::array<bool, 3> native_modes{false, true, false};
-    const auto models = [&] {
-        FrontEnd frontend;
-        std::array<std::shared_ptr<ov::Model>, native_modes.size() + 1> converted;
-        for (size_t index = 0; index < native_modes.size(); ++index) {
-            converted[index] = frontend.convert(frontend.load(
-                model_path, ov::AnyMap{ov::hint::gguf_native_weights(native_modes[index])}));
-        }
-        converted.back() = frontend.convert(frontend.load(model_path));
-        return converted;
-    }();
-    const auto check_model = [&](const std::shared_ptr<ov::Model>& model, bool enabled) {
+    FrontEnd frontend;
+    for (const auto& model : {frontend.convert(frontend.load(model_path)),
+                              frontend.convert(frontend.load(model_path, ov::AnyMap{}))}) {
         size_t raw_constants = 0;
         for (const auto& node : model->get_ordered_ops()) {
-            if (node->get_output_size() && node->get_output_element_type(0).is_gguf_block()) {
-                const auto weight = ov::as_type_ptr<ov::op::v0::Constant>(node);
+            if (const auto file = ov::as_type_ptr<ov::op::internal::GGUFFileWeight>(node)) {
+                const auto weight = ov::as_type_ptr<ov::op::v0::Constant>(file->get_input_node_shared_ptr(0));
                 ASSERT_NE(weight, nullptr);
-                EXPECT_EQ(weight->get_element_type(), ov::element::gguf_q8_0);
-                EXPECT_EQ(weight->get_shape(), (ov::Shape{32, 32}));
+                EXPECT_EQ(file->get_gguf_type(), GGUF_TYPE_Q8_0);
+                EXPECT_EQ(weight->get_element_type(), ov::element::u8);
+                EXPECT_EQ(file->get_output_shape(0), (ov::Shape{32, 32}));
                 ASSERT_EQ(weight->get_byte_size(), payload.size());
                 EXPECT_EQ(std::memcmp(weight->get_data_ptr(), payload.data(), payload.size()), 0);
-                const auto consumers = weight->output(0).get_target_inputs();
+                const auto consumers = file->output(0).get_target_inputs();
                 ASSERT_EQ(consumers.size(), 1);
-                ASSERT_TRUE(ov::is_type<ov::op::internal::FullyConnectedCompressed>(consumers.begin()->get_node()));
+                ASSERT_TRUE(ov::is_type<ov::op::v0::MatMul>(consumers.begin()->get_node()));
                 EXPECT_EQ(consumers.begin()->get_index(), 1);
                 ++raw_constants;
             }
         }
-        EXPECT_EQ(raw_constants, enabled ? 1u : 0u);
-    };
-    for (size_t index = 0; index < native_modes.size(); ++index) {
-        ASSERT_NO_FATAL_FAILURE(check_model(models[index], native_modes[index]));
+        EXPECT_EQ(raw_constants, 1u);
     }
-    ASSERT_NO_FATAL_FAILURE(check_model(models.back(), false));
-    FrontEnd frontend;
-    EXPECT_THROW(frontend.load(model_path, ov::AnyMap{{"GGUF_NATIVE_WEIGHTS", "invalid"}}), ov::Exception);
+    EXPECT_THROW(frontend.load(model_path, ov::AnyMap{{"GGUF_NATIVE_WEIGHTS", true}}), ov::Exception);
     EXPECT_THROW(frontend.load(model_path, ov::AnyMap{{"UNKNOWN_GGUF_PROPERTY", true}}), ov::Exception);
 }
 
@@ -2258,7 +2290,12 @@ TEST_F(GGUFQ8Projection, NativeFCMatchesCompatibleCPU) {
     ASSERT_FALSE(model_path.empty());
     FrontEnd frontend;
     const auto legacy = frontend.convert(frontend.load(model_path));
-    const auto native = frontend.convert(frontend.load(model_path, ov::AnyMap{ov::hint::gguf_native_weights(true)}));
+    const auto native = legacy_block_model(model_path);
+    for (const auto& graph : {legacy, ov_gguf_test::reload_ir_model(legacy->clone())}) {
+        EXPECT_EQ(graph->get_rt_info<std::string>("gguf_file", "source"), "GGUF");
+        EXPECT_EQ(graph->get_rt_info<std::vector<int64_t>>("gguf_file", "quantized_types"),
+                  std::vector<int64_t>{GGUF_TYPE_Q8_0});
+    }
     const auto constants = [](const std::shared_ptr<ov::Model>& model) {
         std::vector<std::shared_ptr<ov::op::v0::Constant>> result;
         for (const auto& node : model->get_ordered_ops()) {
@@ -2283,6 +2320,7 @@ TEST_F(GGUFQ8Projection, NativeFCMatchesCompatibleCPU) {
     const auto compatible = ov::util::make_gguf_q8_0_fc_compatible(*fc);
     ASSERT_NE(compatible, nullptr);
     const auto actual = constants(std::make_shared<ov::Model>(ov::OutputVector{compatible}, native->get_parameters()));
+    ASSERT_TRUE(ov::pass::ConvertGGUFFileWeights().run_on_model(legacy));
     const auto expected = constants(legacy);
     ASSERT_EQ(actual.size(), 2);
     ASSERT_EQ(actual.size(), expected.size());
@@ -2344,7 +2382,7 @@ TEST_F(GGUFQ8Projection, SharedModelCompilesInEitherDeviceOrder) {
     const auto path = write_projection_model();
     ASSERT_FALSE(path.empty());
     FrontEnd frontend;
-    const auto native = frontend.convert(frontend.load(path, ov::AnyMap{ov::hint::gguf_native_weights(true)}));
+    const auto native = legacy_block_model(path);
     std::shared_ptr<ov::op::internal::FullyConnectedCompressed> projection;
     for (const auto& node : native->get_ordered_ops()) {
         const auto candidate = ov::as_type_ptr<ov::op::internal::FullyConnectedCompressed>(node);
@@ -2491,10 +2529,7 @@ TEST_P(GGUFDenseDispatch, FileExecutesAtMultipleRowCounts) {
     }
     const auto path = write_projection_model(width, test_case.type, payload, ffn_channels);
     ASSERT_FALSE(path.empty());
-    const auto native = [&] {
-        FrontEnd frontend;
-        return frontend.convert(frontend.load(path, ov::AnyMap{ov::hint::gguf_native_weights(true)}));
-    }();
+    const auto native = legacy_block_model(path);
     std::shared_ptr<ov::op::internal::FullyConnectedCompressed> projection;
     for (const auto& node : native->get_ordered_ops()) {
         const auto candidate = ov::as_type_ptr<ov::op::internal::FullyConnectedCompressed>(node);
@@ -2734,10 +2769,6 @@ INSTANTIATE_TEST_SUITE_P(
                     DenseDispatchCase{GGUF_TYPE_Q5_K, "q5_k", "q5k", 176, DenseLayout::Shuffled},
                     DenseDispatchCase{GGUF_TYPE_Q6_K, "q6_k", "q6k", 210, DenseLayout::Raw},
                     DenseDispatchCase{GGUF_TYPE_Q6_K, "q6_k", "q6k", 210, DenseLayout::Shuffled},
-                    DenseDispatchCase{GGUF_TYPE_Q4_0, "q4_0", "q4_0", 144, DenseLayout::Raw},
-                    DenseDispatchCase{GGUF_TYPE_Q4_0, "q4_0", "q4_0", 144, DenseLayout::Shuffled},
-                    DenseDispatchCase{GGUF_TYPE_Q4_1, "q4_1", "q4_1", 160, DenseLayout::Raw},
-                    DenseDispatchCase{GGUF_TYPE_Q4_1, "q4_1", "q4_1", 160, DenseLayout::Shuffled},
                     DenseDispatchCase{GGUF_TYPE_Q8_0, "q8_0", "q8_0", 272, DenseLayout::Raw},
                     DenseDispatchCase{GGUF_TYPE_Q8_0, "q8_0", "q8_0", 272, DenseLayout::Shuffled}),
     [](const testing::TestParamInfo<DenseDispatchCase>& info) {
@@ -2768,7 +2799,7 @@ TEST_P(GGUFZeDenseFallback, CompilesNativeFileProjectionWithoutMutatingSource) {
     const auto path = write_projection_model(width, type, payload, channels);
     ASSERT_FALSE(path.empty());
     FrontEnd frontend;
-    const auto graph = frontend.convert(frontend.load(path, ov::AnyMap{ov::hint::gguf_native_weights(true)}));
+    const auto graph = legacy_block_model(path);
     std::shared_ptr<ov::op::internal::FullyConnectedCompressed> projection;
     const std::string weight_type = std::string("gguf_") + fixture;
     for (const auto& node : graph->get_ordered_ops()) {
@@ -2900,10 +2931,10 @@ TEST_F(GGUFShards, FrontendConvertsTheSameConstantsFromSingleFileAndShardInputs)
         {std::vector<std::string>{path(1), path(0)}, true},
         {path(0), path(1)},
         {std::vector<std::filesystem::path>{path(1), path(0)}},
-        {reference_path, ov::AnyMap{ov::hint::gguf_native_weights(false)}},
-        {path(0), ov::AnyMap{ov::hint::gguf_native_weights(true)}, true},
+        {reference_path, ov::AnyMap{}},
+        {path(0), ov::AnyMap{}, true},
         {std::vector<std::filesystem::path>{path(1), path(0)}, true,
-         ov::AnyMap{ov::hint::gguf_native_weights(true)}},
+         ov::AnyMap{}},
     };
     for (const auto& representation : representations) {
         EXPECT_TRUE(frontend.supported(representation));

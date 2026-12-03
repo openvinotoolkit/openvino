@@ -1,5 +1,7 @@
 #pragma once
 
+#include <optional>
+
 #include "openvino/op/constant.hpp"
 #include "transformations/utils/gguf_quants.hpp"
 
@@ -12,6 +14,32 @@ struct WeightTensors {
     ov::Tensor scales;
     ov::Tensor zero_point;
 };
+
+struct QuantLayout {
+    ov::element::Type weight_type;
+    size_t weight_div;
+    ov::element::Type scale_type;
+    size_t group_size;
+    bool asymmetric;
+    ov::element::Type zero_point_type = ov::element::dynamic;
+};
+
+OPENVINO_API std::optional<QuantLayout> quant_layout(uint32_t type, const std::string& source_name);
+OPENVINO_API bool is_embedding_or_output(const std::string& name);
+OPENVINO_API bool native_q5_k_is_symmetric(const std::string& name);
+OPENVINO_API ov::element::Type gguf_zero_point_type(const std::string& name, GgufTensorType qtype);
+inline bool gguf_is_q2_0_family(GgufTensorType type) {
+    return type == GGUF_TYPE_Q2_0 || type == GGUF_TYPE_PQ2_0 || type == GGUF_TYPE_PTQ1_0;
+}
+
+OPENVINO_API WeightTensors allocate_gguf_components(const ov::Shape& shape,
+                                                    const QuantLayout& layout);
+OPENVINO_API void decode_gguf_components(const ov::Tensor& data,
+                                         const ov::Shape& shape,
+                                         GgufTensorType qtype,
+                                         const std::string& name,
+                                         const QuantLayout& layout,
+                                         WeightTensors& destination);
 
 OPENVINO_API WeightTensors gguf_weight_row_view(WeightTensors& output, size_t first, size_t count);
 OPENVINO_API void gguf_copy_column_groups(const WeightTensors& input,

@@ -20,8 +20,6 @@ namespace ov::intel_gpu::ocl {
 // per-format decoders in that kernel; other gguf_* types fall back to the FE dense f16 path.
 inline bool gather_gguf_supported_type(ov::element::Type_t t) {
     switch (t) {
-    case ov::element::Type_t::gguf_q4_0:
-    case ov::element::Type_t::gguf_q4_1:
     case ov::element::Type_t::gguf_q8_0:
     case ov::element::Type_t::gguf_q4_k:
     case ov::element::Type_t::gguf_q5_k:

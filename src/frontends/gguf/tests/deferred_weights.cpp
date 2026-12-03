@@ -28,6 +28,7 @@
 #include "openvino/op/subtract.hpp"
 #include "pass/materialize_weights.hpp"
 #include "quant/weights.hpp"
+#include "transformations/common_optimizations/convert_gguf_weights.hpp"
 
 namespace {
 using namespace ov::frontend::gguf;
@@ -113,6 +114,239 @@ TEST(GGUFWeightNormalization, RawMetadataAndClonesRetainSourceStorage) {
     normalize(model);
     expect_values(evaluate(model)[0], source.values);
     EXPECT_FALSE(pass::MaterializeGGUFWeights().run_on_model(model));
+}
+
+TEST(GGUFWeightNormalization, CommonFilePassConvertsSharedWeightOnClone) {
+    auto fixture = ternary(2, 1);
+    auto bytes = std::make_shared<ov::op::v0::Constant>(fixture.source.data);
+    auto weight = std::make_shared<ov::op::internal::GGUFFileWeight>(bytes, fixture.source.shape,
+                                                                    fixture.source.qtype, fixture.source.source_name);
+    auto rows = row_slice(weight, 0, 1);
+    auto plain = ov::op::v0::Constant::create(ov::element::f16, {1}, {1});
+    auto original = std::make_shared<ov::Model>(ov::OutputVector{weight, rows, plain}, ov::ParameterVector{});
+    auto compiled = ov_gguf_test::reload_ir_model(original->clone());
+    fixture.source = {};
+    ov::pass::ConvertGGUFFileWeights convert;
+    ASSERT_TRUE(convert.run_on_model(compiled));
+    EXPECT_FALSE(convert.run_on_model(compiled));
+    EXPECT_EQ(count_ops_of_type<ov::op::internal::GGUFFileWeight>(original), 1);
+    EXPECT_EQ(count_ops_of_type<ov::op::internal::GGUFFileWeight>(compiled), 0);
+    auto full = compiled->get_results()[0]->input_value(0);
+    EXPECT_EQ(full, compiled->get_results()[1]->input_value(0).get_node()->input_value(0));
+    EXPECT_EQ(compiled->get_output_element_type(2), ov::element::f16);
+    expect_values(evaluate(compiled)[0], fixture.values);
+    EXPECT_THROW(std::make_shared<ov::op::internal::GGUFFileWeight>(bytes, ov::Shape{1, 128}, GGUF_TYPE_Q2_0,
+                                                                    "bad.weight"), ov::Exception);
+}
+
+TEST(GGUFWeightNormalization, FileRowFragmentsAliasTheirSourcesAcrossCloneAndRoundTrip) {
+    auto first = ternary(2, 1);
+    auto second = ternary(1, 3);
+    first.source.native = second.source.native = true;
+    std::shared_ptr<ov::Model> model;
+    {
+        auto tail = row_slice(std::make_shared<GGUFConstant>(first.source), 1, 2);
+        auto concat = std::make_shared<ov::op::v0::Concat>(
+            ov::OutputVector{tail, std::make_shared<GGUFConstant>(second.source)}, 0);
+        model = std::make_shared<ov::Model>(ov::OutputVector{concat}, ov::ParameterVector{});
+        ASSERT_TRUE(pass::PreserveGGUFFileWeights().run_on_model(model));
+        model = model->clone();
+        const auto weight = ov::as_type_ptr<ov::op::internal::GGUFFileWeight>(model->get_results()[0]->get_input_node_shared_ptr(0));
+        ASSERT_TRUE(weight);
+        ASSERT_EQ(weight->get_input_size(), 2);
+        EXPECT_EQ(ov::as_type_ptr<ov::op::v0::Constant>(weight->get_input_node_shared_ptr(0))->get_data_ptr(),
+                  first.source.data.data<uint8_t>() + 36);
+        EXPECT_EQ(ov::as_type_ptr<ov::op::v0::Constant>(weight->get_input_node_shared_ptr(1))->get_data_ptr(),
+                  second.source.data.data());
+    }
+    first.source = second.source = {};
+    model = ov_gguf_test::reload_ir_model(model);
+    ASSERT_TRUE(ov::pass::ConvertGGUFFileWeights().run_on_model(model));
+    std::vector<float> expected(first.values.begin() + 128, first.values.end());
+    expected.insert(expected.end(), second.values.begin(), second.values.end());
+    expect_values(evaluate(model).front(), expected);
+}
+
+class GGUFFileWeightPlugin : public ::testing::TestWithParam<std::string> {};
+
+TEST_P(GGUFFileWeightPlugin, CompilesSharedFileWeightWithoutMutatingOriginal) {
+    ov::Core core;
+    const auto devices = core.get_available_devices();
+    if (std::none_of(devices.begin(), devices.end(), [&](const auto& device) {
+            return device == GetParam() || device.rfind(GetParam() + ".", 0) == 0;
+        }))
+        GTEST_SKIP() << GetParam() << " unavailable";
+    auto fixture = ternary(2, 1);
+    auto bytes = std::make_shared<ov::op::v0::Constant>(fixture.source.data);
+    auto weight = std::make_shared<ov::op::internal::GGUFFileWeight>(bytes, fixture.source.shape,
+                                                                    fixture.source.qtype, fixture.source.source_name);
+    auto index = std::make_shared<ov::op::v0::Parameter>(ov::element::i32, ov::Shape{1});
+    auto gather = std::make_shared<ov::op::v8::Gather>(weight, index, ov::op::v0::Constant::create(ov::element::i32, {}, {0}));
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{gather, row_slice(weight, 0, 1)}, ov::ParameterVector{index});
+    auto request = core.compile_model(model, GetParam()).create_infer_request();
+    ov::Tensor selected(ov::element::i32, {1});
+    selected.data<int32_t>()[0] = 1;
+    request.set_input_tensor(selected);
+    request.infer();
+    expect_values(request.get_output_tensor(0), {fixture.values.begin() + 128, fixture.values.end()});
+    expect_values(request.get_output_tensor(1), {fixture.values.begin(), fixture.values.begin() + 128});
+    EXPECT_EQ(count_ops_of_type<ov::op::internal::GGUFFileWeight>(model), 1);
+}
+
+INSTANTIATE_TEST_SUITE_P(Devices, GGUFFileWeightPlugin, ::testing::Values("CPU", "GPU"));
+
+#if defined(GGUF_GPU_RAW_OCL_TESTS) || defined(GGUF_GPU_NATIVE_TESTS)
+TEST(GGUFWeightNormalization, FileGpuOneUnsupportedUseForcesWholeModelFallback) {
+    ov::Core core;
+    const auto devices = core.get_available_devices();
+    if (std::none_of(devices.begin(), devices.end(), [](const auto& device) { return device.rfind("GPU", 0) == 0; }))
+        GTEST_SKIP() << "GPU unavailable";
+    ov::Tensor data(ov::element::u8, {32 * 34});
+    auto* bytes = data.data<uint8_t>();
+    const auto scale = ov::float16(1.f).to_bits();
+    for (size_t row = 0; row < 32; ++row) {
+        std::memcpy(bytes + row * 34, &scale, sizeof(scale));
+        std::fill_n(bytes + row * 34 + 2, 32, uint8_t{1});
+    }
+    for (const bool unsupported_use : {false, true}) {
+        auto raw = std::make_shared<ov::op::internal::GGUFFileWeight>(std::make_shared<ov::op::v0::Constant>(data),
+                                                                      ov::Shape{32, 32}, GGUF_TYPE_Q8_0, "test.weight");
+        auto activation = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 32});
+        auto product = std::make_shared<ov::op::v0::MatMul>(activation, raw, false, true);
+        ov::OutputVector outputs{product};
+        if (unsupported_use)
+            outputs.emplace_back(row_slice(raw, 0, 1));
+        auto model = std::make_shared<ov::Model>(outputs, ov::ParameterVector{activation});
+        auto compiled = core.compile_model(model, "GPU", ov::enable_profiling(true));
+        auto request = compiled.create_infer_request();
+        auto input = request.get_input_tensor();
+        std::fill_n(input.data<float>(), input.get_size(), 1.f);
+        request.infer();
+        expect_values(request.get_output_tensor(0), std::vector<float>(32, 32.f));
+        if (unsupported_use)
+            expect_values(request.get_output_tensor(1), std::vector<float>(32, 1.f));
+        std::string stages;
+        for (const auto& node : compiled.get_runtime_model()->get_ops()) {
+            const auto& info = node->get_rt_info();
+            if (const auto found = info.find("gguf_last_executed_kernels"); found != info.end())
+                for (const auto& stage : found->second.as<std::vector<std::string>>())
+                    stages += stage + ";";
+        }
+        EXPECT_EQ(stages.find("fc_gguf") != std::string::npos, !unsupported_use) << stages;
+        EXPECT_EQ(product->get_input_node_shared_ptr(1), raw);
+        RecordProperty(unsupported_use ? "fallback_stages" : "native_stages", stages);
+    }
+}
+#endif
+
+TEST(GGUFWeightNormalization, CommonFilePassUsesOriginalQ5KRole) {
+    GgufWeight source;
+    source.data = ov::Tensor(ov::element::u8, {176});
+    auto* data = source.data.data<uint8_t>();
+    std::iota(data, data + 176, uint8_t{0});
+    const uint16_t scale = ov::float16(0.125f).to_bits();
+    std::memcpy(data, &scale, sizeof(scale));
+    std::memcpy(data + 2, &scale, sizeof(scale));
+    source.qtype = GGUF_TYPE_Q5_K;
+    source.shape = {1, 256};
+    auto bytes = std::make_shared<ov::op::v0::Constant>(source.data);
+    for (const auto* name : {"blk.0.ffn_up.weight", "token_embd.weight", "output.weight"}) {
+        source.source_name = name;
+        auto raw = std::make_shared<ov::op::internal::GGUFFileWeight>(bytes, source.shape, source.qtype, name);
+        raw->set_friendly_name("renamed");
+        auto model = ov_gguf_test::reload_ir_model(
+            std::make_shared<ov::Model>(ov::OutputVector{raw}, ov::ParameterVector{})->clone());
+        ASSERT_TRUE(ov::pass::ConvertGGUFFileWeights().run_on_model(model));
+        auto reference = std::make_shared<ov::Model>(
+            ov::OutputVector{make_weight_node(unpack_gguf_weight(source), source.qtype, name)}, ov::ParameterVector{});
+        const auto actual = evaluate(model).front();
+        const auto expected = evaluate(reference).front();
+        ASSERT_EQ(actual.get_byte_size(), expected.get_byte_size());
+        EXPECT_EQ(std::memcmp(actual.data(), expected.data(), expected.get_byte_size()), 0) << name;
+        EXPECT_EQ(count_ops_of_type<ov::op::v1::Subtract>(model), count_ops_of_type<ov::op::v1::Subtract>(reference));
+    }
+}
+
+TEST(GGUFWeightNormalization, FileColumnsSelectCompatibilityGroupsInsideDiskBlock) {
+    GgufWeight source;
+    source.shape = {2, 256};
+    source.qtype = GGUF_TYPE_Q5_K;
+    source.source_name = "output.weight";
+    source.data = ov::Tensor(ov::element::u8, {352});
+    auto* data = source.data.data<uint8_t>();
+    std::iota(data, data + 352, uint8_t{0});
+    const uint16_t scale = ov::float16(0.125f).to_bits();
+    for (size_t offset : {0, 2, 176, 178})
+        std::memcpy(data + offset, &scale, sizeof(scale));
+    auto bytes = std::make_shared<ov::op::v0::Constant>(source.data);
+    std::vector<int64_t> columns;
+    for (int64_t start : {160, 32, 160})
+        for (int64_t col = start; col < start + 32; ++col)
+            columns.push_back(col);
+    using FileWeight = ov::op::internal::GGUFFileWeight;
+    auto leaf = std::make_shared<GGUFConstant>(source);
+    auto axis = ov::op::v0::Constant::create(ov::element::i64, {}, {1});
+    auto selection = ov::op::v0::Constant::create(ov::element::i64, {columns.size()}, columns);
+    auto gather = std::make_shared<ov::op::v8::Gather>(leaf, selection, axis);
+    auto original = std::make_shared<ov::Model>(ov::OutputVector{gather}, ov::ParameterVector{});
+    ASSERT_TRUE(pass::PreserveGGUFFileWeights().run_on_model(original));
+    ASSERT_EQ(count_ops_of_type<FileWeight>(original), 1);
+    EXPECT_EQ(count_ops_of_type<ov::op::v8::Gather>(original), 0);
+    auto compiled = ov_gguf_test::reload_ir_model(original->clone());
+    ASSERT_TRUE(ov::pass::ConvertGGUFFileWeights().run_on_model(compiled));
+    const auto actual = evaluate(compiled).front();
+    ASSERT_EQ(actual.get_shape(), (ov::Shape{2, columns.size()}));
+    auto full = make_weight_node(unpack_gguf_weight(source), source.qtype, source.source_name);
+    auto reference = evaluate(std::make_shared<ov::Model>(ov::OutputVector{full}, ov::ParameterVector{})).front();
+    for (size_t row = 0; row < 2; ++row)
+        for (size_t index = 0; index < columns.size(); ++index)
+            EXPECT_EQ(std::memcmp(actual.data<const float>() + row * columns.size() + index,
+                                  reference.data<const float>() + row * 256 + columns[index], sizeof(float)), 0);
+    std::swap(columns[1], columns[2]);
+    EXPECT_THROW(std::make_shared<FileWeight>(bytes, source.shape, source.qtype, source.source_name, columns), ov::Exception);
+}
+
+TEST_P(GGUFFileWeightPlugin, BlockWidthColumnReorderingPreservesMatMul) {
+    ov::Core core;
+    const auto devices = core.get_available_devices();
+    if (std::none_of(devices.begin(), devices.end(), [&](const auto& device) {
+            return device == GetParam() || device.rfind(GetParam() + ".", 0) == 0;
+        }))
+        GTEST_SKIP() << GetParam() << " unavailable";
+    ov::Tensor storage(ov::element::u8, {34 * 3});
+    auto* bytes = storage.data<uint8_t>();
+    const uint16_t scale = ov::float16(1.f).to_bits();
+    for (size_t block = 0; block < 3; ++block) {
+        std::memcpy(bytes + block * 34, &scale, sizeof(scale));
+        std::fill_n(bytes + block * 34 + 2, 32, static_cast<uint8_t>(block + 1));
+    }
+    for (bool repeated : {false, true}) {
+        std::vector<int64_t> columns(96);
+        std::iota(columns.begin(), columns.begin() + 64, 32);
+        std::iota(columns.begin() + 64, columns.end(), repeated ? 32 : 0);
+        auto weight = std::make_shared<ov::op::internal::GGUFFileWeight>(std::make_shared<ov::op::v0::Constant>(storage),
+                                                                        ov::Shape{1, 96}, GGUF_TYPE_Q8_0, "test.weight", columns);
+        auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 96});
+        auto product = std::make_shared<ov::op::v0::MatMul>(input, weight, false, true);
+        auto model = std::make_shared<ov::Model>(ov::OutputVector{product}, ov::ParameterVector{input});
+        auto compiled = core.compile_model(model, GetParam(), ov::enable_profiling(true));
+        auto request = compiled.create_infer_request();
+        auto activation = request.get_input_tensor();
+        std::fill_n(activation.data<float>(), 96, 0.f);
+        std::fill_n(activation.data<float>() + 64, 32, 1.f);
+        request.infer();
+        expect_values(request.get_output_tensor(), {repeated ? 64.f : 32.f});
+        bool native = false;
+        for (const auto& node : compiled.get_runtime_model()->get_ops())
+            native |= node->get_rt_info().count("gguf_last_executed_kernels") != 0;
+        if (repeated || GetParam() == "CPU")
+            EXPECT_FALSE(native);
+#ifdef GGUF_GPU_RAW_OCL_TESTS
+        else
+            EXPECT_TRUE(native);
+#endif
+        EXPECT_EQ(product->get_input_node_shared_ptr(1), weight);
+    }
 }
 
 TEST(GGUFWeightNormalization, NestedConcatSlicesAndGatherFoldBeforeRepacking) {

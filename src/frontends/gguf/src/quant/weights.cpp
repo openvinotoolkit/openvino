@@ -9,6 +9,7 @@
 // (.weight u32-packed + .scales f16 + .biases f16).
 
 #include "weights.hpp"
+#include "transformations/common_optimizations/convert_gguf_weights.hpp"
 
 #include <algorithm>
 #include <array>
@@ -138,12 +139,6 @@ std::shared_ptr<ov::Node> requantize_extracted_q8_0_channelwise(const WeightTens
     return build_q8_0_c_node(weights, scales, rows, cols);
 }
 
-// token_embd/output weights: requantized to Q8_0_C on the raw-byte path, and kept on a faithful
-// f16 zero-point on the extracted-tensor path.
-bool is_embedding_or_output(const std::string& name) {
-    return name.rfind("token_embd.weight", 0) == 0 || name.rfind("output.weight", 0) == 0;
-}
-
 // Decide whether a weight is requantized to Q8_0_C, mirroring llama.cpp's
 // ggml_openvino_get_requant_type for the CPU/GPU (non-NPU) path.
 bool needs_q8_0_c_requant(const std::string& name, GgufTensorType qtype) {
@@ -151,273 +146,13 @@ bool needs_q8_0_c_requant(const std::string& name, GgufTensorType qtype) {
            (is_embedding_or_output(name) || qtype == GGUF_TYPE_Q5_K);
 }
 
-// Keep an exact-decode escape hatch for strict validation against ggml's original Q4_K / Q4_1 values.
-// Production leaves this unset and uses the compressed-FC-friendly u4 requantization.
-bool q4_k_f16_zero_point_enabled() {
-    // Read once: this sits on a per-tensor path (gguf_zero_point_type is consulted for every
-    // asymmetric weight, twice per tensor during parsing).
-    static const bool enabled = [] {
-        const char* env = std::getenv("OV_GGUF_Q4_K_ZP_F16");
-        return env != nullptr && *env != '\0' && std::strcmp(env, "0") != 0;
-    }();
-    return enabled;
-}
-
-class ActivationGroups {
-public:
-    size_t get(const ov::Output<ov::Node>& output) {
-        if (const auto found = m_ids.find(output); found != m_ids.end())
-            return found->second;
-        const auto node = output.get_node_shared_ptr();
-        if (!node->get_control_dependencies().empty() || !node->get_control_dependents().empty())
-            return m_ids[output] = m_next++;
-        std::vector<int64_t> attributes;
-        bool comparable = true;
-        if (const auto reshape = ov::as_type_ptr<ov::op::v1::Reshape>(node)) {
-            const auto& shape = reshape->get_input_partial_shape(0);
-            const auto pattern = ov::as_type_ptr<ov::op::v0::Constant>(reshape->get_input_node_shared_ptr(1));
-            if (pattern && shape.rank().is_static() && shape == output.get_partial_shape() &&
-                (shape.is_static() ||
-                 (shape.size() > 0 && std::all_of(shape.begin() + 1, shape.end(), [](const ov::Dimension& dim) {
-                      return dim.is_static();
-                  }))))
-                return m_ids[output] = get(reshape->input_value(0));
-            attributes.push_back(reshape->get_special_zero());
-        } else if (const auto convert = ov::as_type_ptr<ov::op::v0::Convert>(node)) {
-            if (convert->get_input_element_type(0) == convert->get_element_type())
-                return m_ids[output] = get(convert->input_value(0));
-            attributes.push_back(static_cast<int64_t>(static_cast<ov::element::Type_t>(convert->get_element_type())));
-        } else if (const auto shape = ov::as_type_ptr<ov::op::v3::ShapeOf>(node))
-            attributes.push_back(static_cast<int64_t>(static_cast<ov::element::Type_t>(shape->get_output_type())));
-        else if (const auto split = ov::as_type_ptr<ov::op::v1::Split>(node))
-            attributes.push_back(split->get_num_splits());
-        else if (const auto gather = ov::as_type_ptr<ov::op::v8::Gather>(node))
-            attributes.push_back(gather->get_batch_dims());
-        else if (const auto concat = ov::as_type_ptr<ov::op::v0::Concat>(node))
-            attributes.push_back(concat->get_axis());
-        else if (ov::is_type<ov::op::v1::Add>(node) || ov::is_type<ov::op::v1::Subtract>(node) ||
-                 ov::is_type<ov::op::v1::Multiply>(node) || ov::is_type<ov::op::v1::Divide>(node)) {
-            const auto binary = ov::as_type_ptr<ov::op::util::BinaryElementwiseArithmetic>(node);
-            attributes = {static_cast<int64_t>(binary->get_autob().m_type), binary->get_autob().m_axis};
-        } else
-            comparable = ov::is_type<ov::op::v1::Transpose>(node);
-        if (const auto constant = ov::as_type_ptr<ov::op::v0::Constant>(node)) {
-            auto& constants = m_constants[{constant->get_element_type(), constant->get_shape()}];
-            for (const auto& [value, id] : constants) {
-                if (std::memcmp(value->get_data_ptr(), constant->get_data_ptr(), constant->get_byte_size()) == 0)
-                    return m_ids[output] = id;
-            }
-            const auto id = m_next++;
-            constants.emplace_back(constant, id);
-            return m_ids[output] = id;
-        }
-        if (!comparable)
-            return m_ids[output] = m_next++;
-        std::vector<size_t> inputs;
-        for (const auto& input : node->input_values())
-            inputs.push_back(get(input));
-        const auto key = std::make_tuple(node->get_type_info(), output.get_index(), inputs, attributes);
-        auto [found, inserted] = m_operations.emplace(key, m_next);
-        if (inserted)
-            ++m_next;
-        return m_ids[output] = found->second;
-    }
-
-private:
-    size_t m_next = 0;
-    std::map<ov::Output<ov::Node>, size_t> m_ids;
-    std::map<std::pair<ov::element::Type, ov::Shape>,
-             std::vector<std::pair<std::shared_ptr<ov::op::v0::Constant>, size_t>>>
-        m_constants;
-    std::map<std::tuple<ov::DiscreteTypeInfo, size_t, std::vector<size_t>, std::vector<int64_t>>, size_t> m_operations;
-};
 
 }  // namespace
-
-std::shared_ptr<ov::Node> gather_packed_u2_rows(const ov::Output<ov::Node>& data, const ov::Output<ov::Node>& indices) {
-    const auto axis = ov::op::v0::Constant::create(ov::element::i32, {}, {0});
-    const auto output_convert = ov::as_type_ptr<ov::op::v0::Convert>(data.get_node_shared_ptr());
-    if (!output_convert || data.get_element_type() != ov::element::f32 || !data.get_partial_shape().is_static() ||
-        data.get_partial_shape().rank() != 2 || indices.get_partial_shape().rank() != 2)
-        return nullptr;
-    const auto reshape = ov::as_type_ptr<ov::op::v1::Reshape>(output_convert->get_input_node_shared_ptr(0));
-    if (!reshape)
-        return nullptr;
-    const auto multiply = ov::as_type_ptr<ov::op::v1::Multiply>(reshape->get_input_node_shared_ptr(0));
-    if (!multiply || multiply->get_element_type() != ov::element::f16)
-        return nullptr;
-    const auto scales = ov::as_type_ptr<ov::op::v0::Constant>(multiply->get_input_node_shared_ptr(1));
-    const auto subtract = ov::as_type_ptr<ov::op::v1::Subtract>(multiply->get_input_node_shared_ptr(0));
-    if (!scales || scales->get_element_type() != ov::element::f16 || !subtract)
-        return nullptr;
-    const auto convert = ov::as_type_ptr<ov::op::v0::Convert>(subtract->get_input_node_shared_ptr(0));
-    const auto zp_convert = ov::as_type_ptr<ov::op::v0::Convert>(subtract->get_input_node_shared_ptr(1));
-    if (!convert || convert->get_element_type() != ov::element::f16)
-        return nullptr;
-    const auto weights = ov::as_type_ptr<ov::op::v0::Constant>(convert->get_input_node_shared_ptr(0));
-    const auto zp = ov::as_type_ptr<ov::op::v0::Constant>(zp_convert ? zp_convert->get_input_node_shared_ptr(0)
-                                                                     : subtract->get_input_node_shared_ptr(1));
-    if (!weights || weights->get_element_type() != ov::element::u2 || weights->get_shape().size() != 3 ||
-        weights->get_shape().back() % 4 != 0 || !zp ||
-        (zp->get_element_type() != ov::element::u8 && zp->get_element_type() != ov::element::f16) ||
-        !zp->get_shape().empty() || zp->cast_vector<float>()[0] != 1.f)
-        return nullptr;
-
-    const auto shape = data.get_shape();
-    const auto rows = shape[0];
-    const auto cols = shape[1];
-    if (weights->get_shape()[0] != rows || weights->get_shape()[1] * weights->get_shape()[2] != cols ||
-        scales->get_shape() != ov::Shape{rows, weights->get_shape()[1], 1})
-        return nullptr;
-    const auto& compressed_shape = weights->get_shape();
-    // Gather packed bytes before unpacking, sharing the original two-bit buffer.
-    auto dictionary =
-        std::make_shared<ov::op::v0::Constant>(ov::element::u8,
-                                               ov::Shape{rows, compressed_shape[1], compressed_shape[2] / 4},
-                                               weights->get_data_ptr(),
-                                               weights);
-    dictionary->set_friendly_name(weights->get_friendly_name() + "_gather_packed_u2");
-    auto selected = std::make_shared<ov::op::v8::Gather>(dictionary, indices, axis);
-    auto packed_values = std::make_shared<ov::op::v0::Convert>(selected, ov::element::i32);
-    auto expanded = std::make_shared<ov::op::v1::Reshape>(
-        packed_values,
-        ov::op::v0::Constant::create(ov::element::i64,
-                                     {5},
-                                     std::vector<int64_t>{0,
-                                                          0,
-                                                          static_cast<int64_t>(compressed_shape[1]),
-                                                          static_cast<int64_t>(compressed_shape[2] / 4),
-                                                          1}),
-        true);
-    auto shifted = std::make_shared<ov::op::v15::BitwiseRightShift>(
-        expanded,
-        ov::op::v0::Constant::create(ov::element::i32, {4}, {0, 2, 4, 6}));
-    auto codes =
-        std::make_shared<ov::op::v13::BitwiseAnd>(shifted, ov::op::v0::Constant::create(ov::element::i32, {}, {3}));
-    auto grouped = std::make_shared<ov::op::v1::Reshape>(
-        codes,
-        ov::op::v0::Constant::create(ov::element::i64,
-                                     {4},
-                                     std::vector<int64_t>{0,
-                                                          0,
-                                                          static_cast<int64_t>(weights->get_shape()[1]),
-                                                          static_cast<int64_t>(weights->get_shape()[2])}),
-        true);
-    auto values = std::make_shared<ov::op::v0::Convert>(grouped, ov::element::f16);
-    auto signs = std::make_shared<ov::op::v1::Subtract>(values, subtract->input_value(1));
-    auto selected_scales = std::make_shared<ov::op::v8::Gather>(scales, indices, axis);
-    auto dequantized = std::make_shared<ov::op::v1::Multiply>(signs, selected_scales);
-    auto restored = std::make_shared<ov::op::v1::Reshape>(
-        dequantized,
-        ov::op::v0::Constant::create(ov::element::i64, {3}, std::vector<int64_t>{0, 0, static_cast<int64_t>(cols)}),
-        true);
-    return std::make_shared<ov::op::v0::Convert>(restored, ov::element::f32);
-}
 
 ov::Output<ov::Node> gather_weight_rows(const ov::Output<ov::Node>& data, const ov::Output<ov::Node>& indices) {
     if (const auto packed = gather_packed_u2_rows(data, indices))
         return packed;
     return std::make_shared<ov::op::v8::Gather>(data, indices, ov::op::v0::Constant::create(ov::element::i32, {}, {0}));
-}
-
-void normalize_u2_zero_points(const std::shared_ptr<ov::Model>& model) {
-    const auto nodes = model->get_ordered_ops();
-    if (std::none_of(nodes.begin(), nodes.end(), [](const std::shared_ptr<ov::Node>& node) {
-            return node->get_rt_info().count("gguf_u2_zero_point_shape") != 0 ||
-                   node->get_rt_info().count("gguf_hadamard_block") != 0;
-        })) {
-        return;
-    }
-    ActivationGroups activations;
-    struct Projection {
-        std::shared_ptr<ov::op::v1::Subtract> subtract;
-        ov::Shape shape;
-        ov::element::Type zp_type;
-        ov::Output<ov::Node> input;
-    };
-    std::map<size_t, std::vector<Projection>> projections;
-    for (const auto& node : nodes) {
-        const auto matmul = ov::as_type_ptr<ov::op::v0::MatMul>(node);
-        if (!matmul)
-            continue;
-        auto weight = matmul->get_input_node_shared_ptr(1);
-        while (ov::is_type<ov::op::v0::Convert>(weight) || ov::is_type<ov::op::v1::Reshape>(weight) ||
-               ov::is_type<ov::op::v1::Transpose>(weight)) {
-            weight = weight->get_input_node_shared_ptr(0);
-        }
-        const auto multiply = ov::as_type_ptr<ov::op::v1::Multiply>(weight);
-        if (!multiply)
-            continue;
-        const auto subtract = ov::as_type_ptr<ov::op::v1::Subtract>(multiply->get_input_node_shared_ptr(0));
-        if (!subtract)
-            continue;
-        const auto convert = ov::as_type_ptr<ov::op::v0::Convert>(subtract->get_input_node_shared_ptr(0));
-        if (!convert || convert->get_input_element_type(0) != ov::element::u2)
-            continue;
-        const auto& rt_info = subtract->get_rt_info();
-        const auto shape = rt_info.find("gguf_u2_zero_point_shape");
-        auto input = matmul->input_value(0);
-        while (ov::is_type<ov::op::v0::Convert>(input.get_node_shared_ptr()))
-            input = input.get_node_shared_ptr()->input_value(0);
-        const auto zp_convert = ov::as_type_ptr<ov::op::v0::Convert>(subtract->get_input_node_shared_ptr(1));
-        const auto zp_type = zp_convert ? zp_convert->get_input_element_type(0) : subtract->get_input_element_type(1);
-        projections[activations.get(input)].push_back(
-            {subtract, shape == rt_info.end() ? ov::Shape{} : shape->second.as<ov::Shape>(), zp_type, input});
-    }
-    std::set<ov::Node*> grouped;
-    for (const auto& [input, group] : projections) {
-        for (const auto& projection : group) {
-            if (projection.shape.empty())
-                grouped.insert(projection.subtract.get());
-        }
-    }
-    bool changed;
-    do {
-        changed = false;
-        for (const auto& [input, group] : projections) {
-            if (std::none_of(group.begin(), group.end(), [&](const Projection& projection) {
-                    return grouped.count(projection.subtract.get()) != 0;
-                })) {
-                continue;
-            }
-            for (const auto& projection : group)
-                changed |= grouped.insert(projection.subtract.get()).second;
-        }
-    } while (changed);
-    // Keep shared-input projections uniformly grouped when one needs the code-3 fallback.
-    for (const auto& [input, group] : projections) {
-        for (const auto& projection : group) {
-            if (!grouped.count(projection.subtract.get()))
-                continue;
-            if (!projection.shape.empty()) {
-                auto zp = ov::op::v0::Constant::create(projection.zp_type, projection.shape, {1});
-                projection.subtract->input(1).replace_source_output(
-                    std::make_shared<ov::op::v0::Convert>(zp, projection.subtract->get_element_type()));
-                projection.subtract->get_rt_info().erase("gguf_u2_zero_point_shape");
-            }
-            decompose_hadamard(projection.input);
-        }
-    }
-}
-
-bool native_q5_k_is_symmetric(const std::string& name) {
-    return !is_embedding_or_output(name) && ov::util::ends_with(name, ".weight");
-}
-
-ov::element::Type gguf_zero_point_type(const std::string& name, GgufTensorType qtype) {
-    // The CPU compressed-FullyConnected fast path only folds the dequant when the zero-point is an
-    // INTEGER constant; a fractional f16 one leaves a ~2x slower kernel, and the GPU oneDNN FC
-    // rejects it. Q4_K and Q4_1 matmul weights are decoded and requantized to an OpenVINO u4 grid
-    // and Q5_K ones to a u8 grid, all with an integer zero-point. Strict oracle validation can
-    // request the faithful f16 zero-point of both u4 formats via OV_GGUF_Q4_K_ZP_F16. Q2_0's zero-point is exactly
-    // 1, so u8 is faithful there. Other asymmetric formats keep f16 because their zero-point can
-    // exceed u8 range. token_embd/output keep a faithful f16 zero-point.
-    if (qtype == GGUF_TYPE_Q2_0) {
-        return ov::element::u8;
-    }
-    const bool requantized = qtype == GGUF_TYPE_Q5_K ||
-                             ((qtype == GGUF_TYPE_Q4_K || qtype == GGUF_TYPE_Q4_1) && !q4_k_f16_zero_point_enabled());
-    return requantized && !is_embedding_or_output(name) ? ov::element::u8 : ov::element::f16;
 }
 
 GgufTensorType gguf_type_from_name(const std::string& quant_type) {
@@ -624,6 +359,14 @@ std::shared_ptr<ov::Node> make_weight_node(const GgufWeight& source) {
             info["gguf_ext_size"] = static_cast<uint64_t>(source.data.get_byte_size());
         }
         return constant;
+    }
+    if (source.native && quant_layout(source.qtype, source.source_name)) {
+        auto bytes = std::make_shared<ov::op::v0::Constant>(source.data);
+        auto weight = std::make_shared<ov::op::internal::GGUFFileWeight>(bytes, source.shape,
+                                                                        source.qtype, source.source_name);
+        auto converted = weight->to_compatibility_graph();
+        evict_gguf_weight(source);
+        return converted;
     }
     if (source.native)
         return make_weight_node(unpack_gguf_weight(source), source.qtype, source.source_name);

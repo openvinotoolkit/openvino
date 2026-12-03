@@ -54,6 +54,11 @@ struct GgufTensor {
 };
 
 enum class LossyWeightApproximation { Q8_0_C_REQUANT, Q4_REQUANT, Q5_K_REQUANT, Q5_K_SYMMETRIC_REQUANT };
+struct TypeTraits {
+    uint32_t items_per_block;
+    uint32_t bytes_per_block;
+};
+OPENVINO_API TypeTraits type_traits(uint32_t type);
 OPENVINO_API void notify_lossy_weight_approximation(LossyWeightApproximation kind);
 
 OPENVINO_API void gguf_fill_sym(const GgufTensor& tensor, Tensor& weights, Tensor& scales);

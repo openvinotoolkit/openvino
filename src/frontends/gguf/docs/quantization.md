@@ -118,16 +118,19 @@ Projections sharing an activation input retain grouped zero points if any projec
 that fallback, including a singleton group. This keeps their layouts compatible with
 horizontal fusion without changing plugins; all-ternary projection groups remain scalar.
 
-## Experimental Raw GPU Loading
+## File loading and device selection
 
-The boolean `ov::hint::gguf_native_weights` property (`GGUF_NATIVE_WEIGHTS`) opts the
-file-based FrontEnd loader into preserving Q4_K, Q5_K, Q6_K, Q8_0, Q4_0 and Q4_1 blocks.
-Pass it per load with `frontend.load(path, ov::AnyMap{ov::hint::gguf_native_weights(true)})`.
-It defaults to false and does not affect other loads. The former
-`OV_GGUF_NATIVE_WEIGHTS` environment variable is no longer read.
-In GenAI, pass `GGUF_READER="FRONTEND", GGUF_NATIVE_WEIGHTS=True` to the pipeline;
-the legacy reader does not accept this property. This is a loading property, not a
-device compilation property. Use a matching runtime/frontend/GPU build, not an older install.
+`frontend.convert(frontend.load(path))` preserves quantized disk blocks in a `GGUFFileWeight`
+with a byte Constant, logical shape and source name. Ordinary floating-point weights remain
+ordinary tensors. No per-load precision or device switch is required. In GenAI,
+`GGUF_READER="FRONTEND"` selects this frontend; `GGUF_READER="LEGACY"` selects the separate reader.
+
+CPU converts the weights on its private compile model. Intel GPU keeps native blocks only
+on a supported OpenCL device when every weight use is eligible. The native weight types are
+Q4_K, Q5_K, Q6_K and Q8_0. A full column permutation on a matrix input can be represented by
+the inverse permutation on the activation. Partial or repeated column selections, unsupported
+consumers or other formats require compatibility conversion for the whole model. Neither route
+changes the model held by the caller.
 
 The internal `GGUFLoadOptions` fields select raw formats independently and default
 to false; the existing `GGUFLoadOptions{true}` still selects only Q4_K. A preserved tensor

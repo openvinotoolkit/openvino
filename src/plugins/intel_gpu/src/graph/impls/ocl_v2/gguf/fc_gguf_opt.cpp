@@ -28,9 +28,6 @@
 #include "openvino/core/type/element_type.hpp"
 #include "openvino/util/log.hpp"
 
-#ifdef ENABLE_CM_FOR_GPU
-#    include "../../cm/utils/kernels_db.hpp"  // cm::SourcesDB::get_kernel_template() for .cm files
-#endif
 
 #ifdef ENABLE_ONEDNN_FOR_GPU
 #    include <map>
@@ -55,10 +52,6 @@ namespace {
 // JIT flag selecting the per-format block decoder (shared by the GEMV and transcode kernels).
 const char* gguf_type_jit_flag(element::Type_t t) {
     switch (t) {
-    case element::Type_t::gguf_q4_0:
-        return "GGUF_IS_Q4_0";
-    case element::Type_t::gguf_q4_1:
-        return "GGUF_IS_Q4_1";
     case element::Type_t::gguf_q8_0:
         return "GGUF_IS_Q8_0";
     case element::Type_t::gguf_q4_k:
@@ -67,16 +60,6 @@ const char* gguf_type_jit_flag(element::Type_t t) {
         return "GGUF_IS_Q5_K";
     case element::Type_t::gguf_q6_k:
         return "GGUF_IS_Q6_K";
-    case element::Type_t::gguf_q3_k:
-        return "GGUF_IS_Q3_K";
-    case element::Type_t::gguf_iq2_xs:
-        return "GGUF_IS_IQ2_XS";
-    case element::Type_t::gguf_iq2_s:
-        return "GGUF_IS_IQ2_S";
-    case element::Type_t::gguf_iq3_xxs:
-        return "GGUF_IS_IQ3_XXS";
-    case element::Type_t::gguf_iq3_s:
-        return "GGUF_IS_IQ3_S";
     default:
         OPENVINO_THROW("[GPU] FCGGUFOpt: no kernel for GGUF element type ", element::Type(t).get_type_name());
     }
@@ -85,7 +68,6 @@ const char* gguf_type_jit_flag(element::Type_t t) {
 // Which kernel runs the prefill (M > threshold) of one FC node; decided once per node in the impl constructor.
 enum class PrefillKernel : uint8_t {
     ocl = 0,     // OCL dpas GEMM (fc_gguf_gemm_opt.cl)
-    cm = 1,      // CM dpas GEMM (gemm_q*_full.cm), comparison aid only
     onednn = 2,  // transcode + oneDNN matmul (fallback)
     none = 3,    // GEMV only
 };
@@ -206,17 +188,10 @@ bool gguf_is_lm_head(size_t N) {
 
 GgufTranscodeTarget transcode_target(element::Type_t t, size_t N) {
     switch (t) {
-    case element::Type_t::gguf_q4_0:
-    case element::Type_t::gguf_q4_1:
     case element::Type_t::gguf_q4_k:  // Q4_K also asymmetric u4, enabling jit:gemm:any W4A8
-    case element::Type_t::gguf_q3_k:
-    case element::Type_t::gguf_iq3_xxs:
-    case element::Type_t::gguf_iq3_s:
         return {true, 15, true};      // u4 asymmetric: [0..15] + u8 ZP
     case element::Type_t::gguf_q5_k:  // Q5_K/Q6_K: s8 symmetric, jit:gemm:any s8×s8 W4A8
     case element::Type_t::gguf_q6_k:
-    case element::Type_t::gguf_iq2_xs:
-    case element::Type_t::gguf_iq2_s:
         return {false, 127, false};  // s8 symmetric: [-127..127], no ZP
     case element::Type_t::gguf_q8_0:
         // Q8_0 is natively signed and was symmetrically transcoded before the NNCF-alignment
@@ -243,7 +218,7 @@ GgufTranscodeTarget transcode_target(element::Type_t t, size_t N) {
 //   * Small-block formats (Q4_0 / Q4_1 / Q8_0): native 32-elem block; EIGHT are grouped into one
 //     256-elem super-block so they reuse the same OPG=16 sub-group-block-read machinery.
 bool gguf_is_small_shuffle_format(element::Type_t t) {
-    return t == element::Type_t::gguf_q4_0 || t == element::Type_t::gguf_q4_1 || t == element::Type_t::gguf_q8_0;
+    return t == element::Type_t::gguf_q8_0;
 }
 #ifdef ENABLE_ONEDNN_FOR_GPU
 // Opt-in f16 prefill (OV_GPU_GGUF_PREFILL_F16=1, default on). When on, the prefill transcode kernel
@@ -673,115 +648,29 @@ protected:
 // Both consume the SG-shuffled weight layout produced by RepackGGUFWeightsShuffle (the same buffer the
 // decode shuffle GEMV reads), keep fp32 accumulators and produce the fp16/fp32 output directly.
 // =================================================================================================
-constexpr int GGUF_CM_TOKENS_PER_TILE = 8;  // dpas RepeatCount (fixed by the ISA)
-
-// f32 -> f16 activation conversion pre-pass for the CM path (convert_act_f32_to_f16.cm). CONV_ACT_BLOCK
-// divides 256 (the K-tiling granularity), so M*K is always an exact multiple of it.
-constexpr int CONV_ACT_BLOCK = 64;  // elements converted per thread
-constexpr int CONV_ACT_LOCAL = 16;  // threads per work-group
-
-#if defined(ENABLE_ONEDNN_FOR_GPU) && defined(ENABLE_CM_FOR_GPU)
-struct CmGemmConfig {
-    int row_groups;    // N-dimension blocking (ROW_GROUPS)
-    int token_groups;  // token dimension register blocking (TOKEN_GROUPS)
-    int token_local;   // threads per work-group (TOKEN_LOCAL) — CORRECTNESS requirement
-    int row_blocks;    // ROW_BLOCKS (additional N-block split within the work-group)
-    int slm_jblk;      // sub-blocks published per COOP_SLM phase (or -1 = kernel default)
-    int pf_a;          // PF_A prefetch flag (or -1 = kernel default)
-    int a_outer;       // A_OUTER loop order flag
-};
-
-CmGemmConfig pick_cm_gemm_config(const RuntimeParams& params, size_t K) {
-    const auto arch = params.get_device_info().arch;
-    const bool is_xe3 = (arch >= gpu_arch::xe3);
-    (void)K;  // no PTL long-K promotion any more, see the comment below
-
-    if (is_xe3) {
-        // PTL (Arc B390 iGPU, Xe3): ADOPTED config from the standalone
-        // cm_gguf_gemm_kernel/ ab_lowbit_config.py PTL round-2 tuning.
-        // ROW_GROUPS=4/ROW_BLOCKS=1/TOKEN_LOCAL=16 measured 1.01-1.63x
-        // faster than this older RG=2/RB=2/TL=32 tile, across ALL SIX
-        // quants and every shape (K 1024..16384, token_len 64..8192,
-        // interleaved min-of-N -- see cm_kernel_dev.md repo memory / the
-        // "PTL round 2" notes). This branch had gone stale: it still
-        // shipped the PRE-round-2 tile, which is why re-measuring
-        // gemm_q41_full on the real PTL box (ab-style interleaved A/B)
-        // showed the old branch 1.07-1.43x SLOWER than the adopted one at
-        // K/N=4096/4096..12288/4096, token_len=1024 -- a config mismatch,
-        // NOT register spill (both variants build to <=121/128 registers,
-        // no spill, with or without post-ops; verified via
-        // -mCM_printregusage on the actual Arc B390).
-        // Do NOT re-add the old RG=2 tile's "K>=10240 -> TOKEN_GROUPS=4"
-        // long-K promotion on top of this: RG*TG would become 8 KB of
-        // accumulators and spill (measured 0.19-0.27x). RG=4 already wins
-        // at long K directly (1.54-1.63x at K=12288/16384).
-        return CmGemmConfig{/*row_groups=*/4,
-                            /*token_groups=*/2,
-                            /*token_local=*/16,
-                            /*row_blocks=*/1,
-                            /*slm_jblk=*/4,
-                            /*pf_a=*/1,
-                            /*a_outer=*/1};
-    }
-    // BMG (Arc B580, Xe2) — default, tuned for 160 XVE @ 2.9 GHz.
-    return CmGemmConfig{/*row_groups=*/2,
-                        /*token_groups=*/4,
-                        /*token_local=*/8,
-                        /*row_blocks=*/1,
-                        /*slm_jblk=*/-1,
-                        /*pf_a=*/-1,
-                        /*a_outer=*/1};
-}
-#    endif
+constexpr int GGUF_TOKENS_PER_TILE = 8;  // dpas RepeatCount (fixed by the ISA)
 
 // Format index shared by the OCL and CM GEMM stage tables; -1 = no GEMM kernel for this format.
 int gguf_gemm_fmt_index(element::Type_t t) {
     switch (t) {
-    case element::Type_t::gguf_q4_0:
-        return 0;
-    case element::Type_t::gguf_q4_1:
-        return 1;
     case element::Type_t::gguf_q4_k:
-        return 2;
+        return 0;
     case element::Type_t::gguf_q5_k:
-        return 3;
+        return 1;
     case element::Type_t::gguf_q6_k:
-        return 4;
+        return 2;
     case element::Type_t::gguf_q8_0:
-        return 5;
+        return 3;
     default:
         return -1;
     }
 }
 
-constexpr size_t GGUF_GEMM_FORMATS = 6;
+constexpr size_t GGUF_GEMM_FORMATS = 4;
 constexpr const char* kOclGemmKernels[GGUF_GEMM_FORMATS] =
-    {"fc_gguf_gemm_q4_0", "fc_gguf_gemm_q4_1", "fc_gguf_gemm_q4k", "fc_gguf_gemm_q5k", "fc_gguf_gemm_q6k", "fc_gguf_gemm_q8_0"};
+    {"fc_gguf_gemm_q4k", "fc_gguf_gemm_q5k", "fc_gguf_gemm_q6k", "fc_gguf_gemm_q8_0"};
 // Format-selection define of each entry in fc_gguf_gemm_opt.cl (same order as kOclGemmKernels).
-constexpr const char* kOclGemmFormatDefines[GGUF_GEMM_FORMATS] = {"GG_FMT_Q4_0", "GG_FMT_Q4_1", "GG_FMT_Q4_K", "GG_FMT_Q5_K", "GG_FMT_Q6_K", "GG_FMT_Q8_0"};
-constexpr const char* kCmGemmKernels[GGUF_GEMM_FORMATS] =
-    {"gemm_q40_full", "gemm_q41_full", "gemm_q4k_full", "gemm_q5k_full", "gemm_q6k_full", "gemm_q80_full"};
-
-// OV_GPU_GGUF_PREFILL_GEMM=ocl|cm selects the PREFERRED prefill GEMM kernel type (default: ocl).
-PrefillKernel gguf_prefill_gemm_requested() {
-    const char* env = std::getenv("OV_GPU_GGUF_PREFILL_GEMM");
-    if (env == nullptr || *env == '\0') {
-        return PrefillKernel::ocl;
-    }
-    std::string v(env);
-    std::transform(v.begin(), v.end(), v.begin(), [](unsigned char c) {
-        return static_cast<char>(std::tolower(c));
-    });
-    if (v == "ocl") {
-        return PrefillKernel::ocl;
-    }
-    if (v == "cm") {
-        return PrefillKernel::cm;
-    }
-    OPENVINO_WARN("[GPU] OV_GPU_GGUF_PREFILL_GEMM='", env, "' is not one of ocl|cm; using ocl.");
-    return PrefillKernel::ocl;
-}
-
+constexpr const char* kOclGemmFormatDefines[GGUF_GEMM_FORMATS] = {"GG_FMT_Q4_K", "GG_FMT_Q5_K", "GG_FMT_Q6_K", "GG_FMT_Q8_0"};
 // OV_GPU_GGUF_PREFILL_GEMM_STRICT=1: no silent fallback for GEMM-family nodes (test / benchmark aid).
 bool gguf_prefill_gemm_strict() {
     if (const char* env = std::getenv("OV_GPU_GGUF_PREFILL_GEMM_STRICT")) {
@@ -826,7 +715,7 @@ OclGemmConfig pick_ocl_gemm_config(const RuntimeParams& params, bool small_m = f
         const size_t N = wl.get_shape()[0];
         const size_t K = wl.get_shape()[1];
         const auto wt_id = wl.data_type;
-        const bool four_bit = wt_id == data_types::gguf_q4_0 || wt_id == data_types::gguf_q4_1 || wt_id == data_types::gguf_q4_k;
+        const bool four_bit = wt_id == data_types::gguf_q4_k;
         OclGemmConfig cfg = four_bit && N % 128 == 0 ? OclGemmConfig{4, 4, 16, 2, 4, true, 0} : OclGemmConfig{4, 4, 8, 1, 4, true, 0};
         // Once the weight matrix overflows the ~8-12 MB GPU L2 the per-token-block re-reads of the weights
         // become the limit; walking the token blocks of a ~12 MB band of outputs first keeps the band cache
@@ -925,7 +814,7 @@ protected:
             const size_t M = derive_bm(params.get_input_layout(0).get_shape());
             const OclGemmConfig cfg = pick_ocl_gemm_config(params, small_m);
 
-            const size_t tokens_per_thread = GGUF_CM_TOKENS_PER_TILE * static_cast<size_t>(cfg.token_groups);
+            const size_t tokens_per_thread = GGUF_TOKENS_PER_TILE * static_cast<size_t>(cfg.token_groups);
             const size_t token_slots = static_cast<size_t>(cfg.token_local) / static_cast<size_t>(cfg.row_blocks);
             const size_t ntiles = (M + tokens_per_thread - 1) / tokens_per_thread;
             const size_t ngroups = N / (GGUF_GEMV_SG_SIZE * static_cast<size_t>(cfg.row_groups) * static_cast<size_t>(cfg.row_blocks));
@@ -999,456 +888,29 @@ std::string gguf_ocl_gemm_blocker(const RuntimeParams& params, bool shuffled_fam
     return {};
 }
 
-#if defined(ENABLE_ONEDNN_FOR_GPU) && defined(ENABLE_CM_FOR_GPU)
-// CM kernels only post-process relu / swish and binary sum / prod fused ops.
-std::string gguf_cm_fused_blocker(const RuntimeParams& params) {
-    if (!params.has_fused_primitives()) {
-        return {};
-    }
-    for (const auto& fd : params.fused_desc) {
-        if (fd.is_type<cldnn::reorder>()) {
-            continue;
-        }
-        if (fd.is_type<cldnn::activation>()) {
-            const auto act = fd.typed_desc<cldnn::activation>();
-            if (fd.has_outer_dep() || (act->activation_function != cldnn::activation_func::relu && act->activation_function != cldnn::activation_func::swish)) {
-                return "fused activation is not supported by the CM kernel";
-            }
-            continue;
-        }
-        if (fd.is_type<cldnn::eltwise>()) {
-            const auto elt = fd.typed_desc<cldnn::eltwise>();
-            if (!fd.has_outer_dep() || (elt->mode != cldnn::eltwise_mode::sum && elt->mode != cldnn::eltwise_mode::prod) || elt->input.size() != 2 ||
-                !elt->coefficients.empty() || !elt->stride.empty()) {
-                return "fused eltwise is not supported by the CM kernel";
-            }
-            const auto& operand = params.get_input_layout(fd.outer_dep_start_idx);
-            const auto& out = params.get_output_layout(0);
-            if (operand.format != format::bfyx || out.format != format::bfyx || operand.data_padding || out.data_padding ||
-                (operand.data_type != data_types::f16 && operand.data_type != data_types::f32)) {
-                return "fused eltwise operand layout is not supported by the CM kernel";
-            }
-            continue;
-        }
-        return "fused op type is not supported by the CM kernel";
-    }
-    return {};
-}
-#    endif
 
-std::string gguf_cm_gemm_blocker([[maybe_unused]] const program_node& node, const RuntimeParams& params, bool shuffled_family) {
-#if defined(ENABLE_ONEDNN_FOR_GPU) && defined(ENABLE_CM_FOR_GPU)
-    const CmGemmConfig cm_cfg = pick_cm_gemm_config(params, params.input_layouts[1].get_shape()[1]);
-    const size_t cm_align = GGUF_GEMV_SG_SIZE * static_cast<size_t>(cm_cfg.row_groups) * static_cast<size_t>(cm_cfg.row_blocks);
-    if (auto r = gguf_gemm_common_blocker(params, shuffled_family, cm_align); !r.empty()) {
-        return r;
-    }
-    const auto& prog = node.get_program();
-    if (!prog.get_config().get_use_cm()) {
-        return "CM is disabled (set OV_GPU_USE_CM=ON / GPU_USE_CM)";
-    }
-    if (!cldnn::check_cm_jit_support(prog.get_engine(), prog.get_config())) {
-        return "the CM JIT is not usable with the installed driver";
-    }
-    return gguf_cm_fused_blocker(params);
-#    else
-    (void)params;
-    (void)shuffled_family;
-    return "this build has no CM support";
-#    endif
-}
-
-// Resolve the prefill kernel of one node. Candidate order: preferred GEMM type, the other GEMM type is only
-// tried when the preferred one is "cm" (the CM kernels are a comparison aid and are never picked
-// automatically), then transcode + oneDNN. With OV_GPU_GGUF_PREFILL_GEMM_STRICT=1, GEMM-family nodes whose
-// preferred kernel is unusable fail loudly instead of falling back.
-PrefillKernel gguf_select_prefill_kernel(const program_node& node, const RuntimeParams& params, bool shuffled_family, bool family, bool strict) {
-    const PrefillKernel preferred = gguf_prefill_gemm_requested();
+PrefillKernel gguf_select_prefill_kernel(const RuntimeParams& params, bool shuffled_family, bool family, bool strict) {
     const std::string node_name = params.desc ? params.desc->id : std::string("<unknown>");
 
-    const std::string ocl_block = gguf_ocl_gemm_blocker(params, shuffled_family);
-    const std::string cm_block = preferred == PrefillKernel::cm ? gguf_cm_gemm_blocker(node, params, shuffled_family) : std::string("not requested");
-
-    const std::string& preferred_block = preferred == PrefillKernel::cm ? cm_block : ocl_block;
-    if (preferred_block.empty()) {
-        return preferred;
-    }
-    const char* preferred_name = preferred == PrefillKernel::cm ? "cm" : "ocl";
-    if (family && strict) {
-        OPENVINO_THROW("[GPU] FCGGUFOpt: node '", node_name, "' cannot use the requested prefill GEMM kernel '", preferred_name, "': ", preferred_block);
-    }
-    if (preferred == PrefillKernel::cm && ocl_block.empty()) {
-        OPENVINO_WARN("[GPU] FCGGUFOpt: node '", node_name, "' cannot use prefill GEMM kernel 'cm' (", cm_block, "); using 'ocl'.");
+    const auto blocker = gguf_ocl_gemm_blocker(params, shuffled_family);
+    if (blocker.empty())
         return PrefillKernel::ocl;
-    }
+    if (family && strict)
+        OPENVINO_THROW("[GPU] FCGGUFOpt: node '", node_name, "' cannot use the requested prefill GEMM kernel 'ocl': ", blocker);
 #ifdef ENABLE_ONEDNN_FOR_GPU
     if (family) {
-        OPENVINO_WARN("[GPU] FCGGUFOpt: node '", node_name, "' prefill falls back to transcode + oneDNN (", preferred_name, " GEMM: ", preferred_block, ").");
+        OPENVINO_WARN("[GPU] FCGGUFOpt: node '", node_name, "' prefill falls back to transcode + oneDNN (", "ocl GEMM: ", blocker, ").");
     }
     return PrefillKernel::onednn;
 #else
     if (shuffled_family) {
         OPENVINO_WARN("[GPU] FCGGUFOpt: node '", node_name, "' prefill uses SG GEMV (",
-                      preferred_name, " GEMM: ", preferred_block, "; oneDNN disabled).");
+                      "ocl GEMM: ", blocker, "; oneDNN disabled).");
     }
     return PrefillKernel::none;
 #endif
 }
 
-#if defined(ENABLE_ONEDNN_FOR_GPU) && defined(ENABLE_CM_FOR_GPU)
-// ==========================================================================
-// Shared CM kernel-data builder.
-//
-// The ocl::KernelGenerator base always builds an OCLC_V2 kernel_string loaded
-// from the OCL source DB.  CM kernels need language=CM and the CM SourcesDB;
-// every CM-native generator in this file (the big GEMM kernels and the small
-// f32->f16 activation-conversion kernel) shares that boilerplate here.
-// ==========================================================================
-class CmKernelGeneratorBase : public KernelGenerator {
-public:
-    explicit CmKernelGeneratorBase(const char* kernel_name) : KernelGenerator(kernel_name) {}
-
-protected:
-    // Override get_kernel_data to produce a CM (not OCLC_V2) kernel descriptor.
-    // The base ocl::KernelGenerator::get_kernel_data() always sets language=OCLC_V2
-    // and loads templates from the OCL source DB.  For CM kernels we must set
-    // language=CM and load from the CM SourcesDB so the kernel compiles correctly.
-    [[nodiscard]] KernelData get_kernel_data(const RuntimeParams& params) const override {
-        const auto jit = get_jit_constants(params);
-
-        KernelData kd;
-        kd.code = std::make_shared<KernelString>();
-        kd.code->language = KernelLanguage::CM;
-        kd.code->entry_point = get_entry_point(params);
-        kd.code->jit = "";
-        kd.code->undefs = "";
-        kd.code->options = get_build_options(params);
-        kd.code->batch_compilation = false;  // Each .cm file has its own #include<cm/cm.h>; do NOT batch
-        kd.code->has_microkernels = false;
-
-        // Prepend JIT #define macros, then the .cm kernel source, then #undef.
-        // Some jit constants are function-like macros (name contains a
-        // parameter list, e.g. "CM_APPLY_POST_OP_0(V, BASE, N)"); #undef only
-        // accepts the bare macro identifier, so strip everything from the
-        // first '(' onward for the #undef line.
-        std::string src;
-        for (const auto& c : jit) {
-            src += "#define " + c.name + " " + c.value + "\n";
-        }
-        src += std::string(ov::intel_gpu::cm::SourcesDB::get_kernel_template(get_kernel_name()));
-        for (const auto& c : jit) {
-            const auto paren = c.name.find('(');
-            src += "#undef " + c.name.substr(0, paren) + "\n";
-        }
-        kd.code->str = std::move(src);
-
-        kd.params.arguments = get_arguments_desc(params);
-        kd.params.layerID = params.desc->id;
-        kd.update_dispatch_data_func = get_dispatch_data_func();
-        kd.need_args_update = true;
-        kd.need_dispatch_data_update = true;
-
-        return kd;
-    }
-};
-
-// ==========================================================================
-// CM GEMM kernel generator base.
-//
-// One subclass per GGUF format so each gets its own kernel binary / cache slot.
-// The generator is shape-agnostic with respect to M (passed as scalar at run
-// time) and static for K / N (baked into scalars at dispatch time).
-//
-// Activation is always fp16 by the time this kernel runs: an fp32 activation
-// is first converted to a scratch fp16 buffer by convert_act_f32_to_f16.cm
-// (see FCGGUFCmImpl::execute_cm_gemm), so this kernel never needs a second
-// input ABI.
-// ==========================================================================
-class FCGGUFCmGemmGenerator : public CmKernelGeneratorBase {
-public:
-    explicit FCGGUFCmGemmGenerator(const char* kernel_name) : CmKernelGeneratorBase(kernel_name) {}
-
-protected:
-    // Build options: -cmc + architecture-specific tile macros.
-    // Do NOT call the ocl::KernelGenerator base class get_build_options() here;
-    // it returns OCL-specific flags that are incompatible with the CM compiler.
-    [[nodiscard]] std::string get_build_options(const RuntimeParams& params) const override {
-        const auto& in1 = params.input_layouts[1];
-        const size_t K = in1.get_shape()[1];
-        const CmGemmConfig cfg = pick_cm_gemm_config(params, K);
-
-        std::string opts = " -cmc";
-        opts += " -DROW_GROUPS=" + std::to_string(cfg.row_groups);
-        opts += " -DTOKEN_GROUPS=" + std::to_string(cfg.token_groups);
-        opts += " -DTOKEN_LOCAL=" + std::to_string(cfg.token_local);
-        opts += " -DROW_BLOCKS=" + std::to_string(cfg.row_blocks);
-        opts += " -DA_OUTER=" + std::to_string(cfg.a_outer);
-        if (params.get_output_layout(0).data_type == data_types::f32)
-            opts += " -DCM_OUTPUT_F32=1";
-        if (cfg.slm_jblk >= 0)
-            opts += " -DSLM_JBLK=" + std::to_string(cfg.slm_jblk);
-        if (cfg.pf_a >= 0)
-            opts += " -DPF_A=" + std::to_string(cfg.pf_a);
-        return opts;
-    }
-
-    // The entry point MUST match the literal function name in the .cm source file.
-    // Unlike OCL kernels (which use a KERNEL_NAME macro), our CM GEMM kernels use
-    // fixed function names.  K and N are passed as runtime scalars, so the same
-    // binary serves all shapes — no per-shape suffix needed.
-    [[nodiscard]] std::string get_entry_point(const RuntimeParams&) const override {
-        return get_kernel_name();  // e.g. "gemm_q41_full" — matches void in the .cm file
-    }
-
-    // Generate CM-native post-ops JIT constants from params.fused_desc.
-    // We do NOT use the OCL FUSED_OPS / FUSED_OPS_RESULT system because OCL
-    // macros contain OCL-specific type conversions (convert_half, __global, etc.)
-    // that don't compile in CM.  Instead we emit:
-    //   CM_POST_OPS_NUM        — number of post-ops
-    //   CM_POST_OPS_DECLS      — extra kernel signature parameters (outer-dep inputs)
-    //   CM_APPLY_POST_OP_N(V, BASE, N) — function-like macro, VECTORIZED: it
-    //       mutates the WHOLE output vector `V` (width N, base output element
-    //       index BASE) in a couple of SIMD instructions.
-    //
-    // IMPORTANT: this must stay vectorized. An earlier version applied post-ops
-    // with a scalar per-lane statement (`v`/`out_idx`) wrapped in a
-    // `#pragma unroll for (int _j = 0; _j < N; _j++)` loop at the epilogue.
-    // Since the epilogue itself is already unrolled over
-    // TOKEN_GROUPS*TOKENS_PER_TILE (=32) token stores, that produced up to
-    // ~1024 unrolled scalar float ops PER THREAD, PLUS N scalar
-    // (non-coalesced) single-element loads of the fused eltwise operand
-    // instead of one contiguous vector load -- this caused a large measured
-    // performance regression (bloated code size / register pressure / scalar
-    // memory traffic), not classic dpas-loop register spill.
-    // Reorder fused ops are layout-only and intentionally skipped.
-    [[nodiscard]] JitConstants get_jit_constants(const RuntimeParams& params) const override {
-        if (!params.has_fused_primitives())
-            return {};
-
-        // Collect actionable (non-reorder) fused ops and their apply statements.
-        struct PostOp {
-            std::string apply_stmt;  // CM code; references vector `V` (float, width N) and uint `BASE`
-            bool has_input;          // true if references cm_post_inN pointer
-            size_t input_idx;        // index of the outer-dep input pointer (0, 1, ...)
-        };
-        std::vector<PostOp> ops;
-        size_t n_inputs = 0;
-        // input_dtypes[input_idx] = actual runtime dtype of that outer-dep memory
-        // (fused eltwise operands are NOT always fp16 -- e.g. a residual Add
-        // feeding an fp32-output FC node has an fp32 outer dep).
-        std::vector<data_types> input_dtypes;
-
-        for (const auto& fd : params.fused_desc) {
-            if (fd.is_type<cldnn::reorder>())
-                continue;
-
-            PostOp op{};
-            op.has_input = fd.has_outer_dep();
-            op.input_idx = op.has_input ? n_inputs++ : 0;
-            if (op.has_input) {
-                input_dtypes.push_back(params.input_layouts[fd.outer_dep_start_idx].data_type);
-            }
-
-            if (fd.is_type<cldnn::activation>()) {
-                const auto act = fd.typed_desc<cldnn::activation>();
-                switch (act->activation_function) {
-                case cldnn::activation_func::swish: {
-                    // swish(x) = x / (1 + exp(-beta*x))
-                    // CM has no expf(); use cm_exp(x*log2e) = e^x  (base-2 hardware
-                    // exp, vector form -- cm_exp deduces width from its argument).
-                    std::ostringstream beta;
-                    beta.imbue(std::locale::classic());
-                    beta << std::scientific << std::setprecision(std::numeric_limits<float>::max_digits10) << act->additional_params.a << 'f';
-                    op.apply_stmt = "V = V / (1.0f + cm_exp(-V * (" + beta.str() + ") * 1.4426950408889634f));";
-                    break;
-                }
-                case cldnn::activation_func::relu:
-                    op.apply_stmt = "V = cm_max<float>(V, 0.0f);";
-                    break;
-                case cldnn::activation_func::gelu:
-                case cldnn::activation_func::gelu_tanh:
-                    // gelu(x) ≈ x * 0.5 * (1 + tanh(sqrt(2/π) * (x + 0.044715*x³)))
-                    // tanh via cm_exp: tanh(a) = (e^2a - 1) / (e^2a + 1)
-                    op.apply_stmt = "{ vector<float, N> _ga = 0.7978845608028654f * "
-                                    "(V + 0.044715f * V * V * V); "
-                                    "vector<float, N> _ge2a = cm_exp(2.0f * _ga * 1.4426950408889634f); "
-                                    "V = V * 0.5f * (1.0f + (_ge2a - 1.0f) * cm_inv(_ge2a + 1.0f)); }";
-                    break;
-                default:
-                    op.apply_stmt = "";  // unknown activation — pass-through
-                    break;
-                }
-            } else if (fd.is_type<cldnn::eltwise>() && op.has_input) {
-                const auto elt = fd.typed_desc<cldnn::eltwise>();
-                const std::string ptr = "cm_post_in" + std::to_string(op.input_idx);
-                // Fused operand is contiguous (same layout/strides as `outputs`),
-                // so load it as ONE vector instead of N scalar element loads.
-                // The load's element type is baked in statically per the
-                // operand's known runtime dtype (see input_dtypes above).
-                const bool is_f32 = op.input_idx < input_dtypes.size() && input_dtypes[op.input_idx] == data_types::f32;
-                std::string load;
-                if (is_f32) {
-                    load = "vector<float, N> _pin = cm_ptr_load<float, N>((float*)" + ptr + ", (BASE) * 4u);";
-                } else {
-                    load =
-                        "vector<half, N> _pinh = cm_ptr_load<uint, N/2>((uint*)" + ptr + ", (BASE) * 2u).format<half>(); vector<float, N> _pin; _pin = _pinh;";
-                }
-                switch (elt->mode) {
-                case cldnn::eltwise_mode::sum:
-                    op.apply_stmt = "{ " + load + " V += _pin; }";
-                    break;
-                case cldnn::eltwise_mode::prod:
-                    op.apply_stmt = "{ " + load + " V *= _pin; }";
-                    break;
-                default:
-                    op.apply_stmt = "";  // unsupported mode — skip
-                    break;
-                }
-            }
-
-            if (!op.apply_stmt.empty())
-                ops.push_back(std::move(op));
-        }
-
-        if (ops.empty())
-            return {};
-
-        JitConstants jit;
-        jit.add(make_jit_constant("CM_POST_OPS_NUM", static_cast<int>(ops.size())));
-
-        for (size_t i = 0; i < ops.size(); i++) {
-            // Function-like macro: CM_APPLY_POST_OP_i(V, BASE, N) mutates the
-            // WHOLE vector V (width N, base output element index BASE).
-            jit.add(make_jit_constant("CM_APPLY_POST_OP_" + std::to_string(i) + "(V, BASE, N)", std::string(ops[i].apply_stmt)));
-        }
-
-        // Build the kernel signature extension for outer-dep pointer arguments.
-        if (n_inputs > 0) {
-            std::string sig;
-            for (size_t i = 0; i < n_inputs; i++) {
-                // Declare each fused-op pointer with its actual runtime element
-                // type; assuming fp16 unconditionally silently misreads any
-                // fp32 fused operand (half the bytes, garbage values).
-                const char* elem_type = (input_dtypes[i] == data_types::f32) ? "float" : "half";
-                sig += ", ";
-                sig += elem_type;
-                sig += "* cm_post_in" + std::to_string(i) + " [[type(\"svmptr_t\")]]";  // SVM pointer for GPU USM
-            }
-            jit.add(make_jit_constant("CM_POST_OPS_DECLS", std::string(sig)));
-        }
-
-        return jit;
-    }
-
-    // Argument binding: INPUT(0)=activation, INPUT(1)=weight, OUTPUT(0)=output,
-    // SCALAR(0)=M(token_len), SCALAR(1)=K(input_len), SCALAR(2)=N(output_len),
-    // then INPUT_OF_FUSED_PRIMITIVE(j) for each non-reorder fused op with an outer dep.
-    //
-    // NOTE: INPUT_OF_FUSED_PRIMITIVE uses an index into the runtime's fused_op_inputs array,
-    // which is indexed 0..get_fused_mem_count()-1 (sequential, includes ALL fused outer deps).
-    // outer_dep_start_idx is the absolute index in the node's full dep list; we must subtract
-    // the fused_mem_offset (= min outer_dep_start_idx across all fused deps) to get the slot.
-    [[nodiscard]] Arguments get_arguments_desc(const RuntimeParams& params) const override {
-        Arguments args;
-        args.push_back({ArgumentDescriptor::Types::INPUT, 0});   // activation
-        args.push_back({ArgumentDescriptor::Types::INPUT, 1});   // weight (shuffled)
-        args.push_back({ArgumentDescriptor::Types::OUTPUT, 0});  // fp16/fp32 output
-        args.push_back({ArgumentDescriptor::Types::SCALAR, 0});  // token_len (M)
-        args.push_back({ArgumentDescriptor::Types::SCALAR, 1});  // input_len (K)
-        args.push_back({ArgumentDescriptor::Types::SCALAR, 2});  // output_len (N)
-
-        if (!params.has_fused_primitives())
-            return args;
-
-        // Compute fused_mem_offset = minimum outer_dep_start_idx across ALL fused ops with outer deps.
-        // This is the index where fused dep memories BEGIN in the node's full deps list.
-        int fused_mem_offset = -1;
-        for (const auto& fd : params.fused_desc) {
-            if (fd.outer_dep_start_idx >= 0) {
-                if (fused_mem_offset < 0 || fd.outer_dep_start_idx < fused_mem_offset)
-                    fused_mem_offset = fd.outer_dep_start_idx;
-            }
-        }
-        if (fused_mem_offset < 0)
-            return args;  // no outer deps at all
-
-        // Add outer-dep inputs for non-reorder fused ops.
-        // The slot index j = outer_dep_start_idx - fused_mem_offset gives the position in
-        // the runtime's fused_op_inputs[] array (which holds all outer dep memories in order).
-        for (const auto& fd : params.fused_desc) {
-            if (fd.is_type<cldnn::reorder>())
-                continue;  // layout-only, skip
-            if (fd.has_outer_dep()) {
-                const auto slot = static_cast<uint32_t>(fd.outer_dep_start_idx - fused_mem_offset);
-                args.push_back({ArgumentDescriptor::Types::INPUT_OF_FUSED_PRIMITIVE, slot});
-            }
-        }
-        return args;
-    }
-
-    // Compute global/local work sizes and scalar values from runtime shapes.
-    [[nodiscard]] DispatchDataFunc get_dispatch_data_func() const override {
-        return DispatchDataFunc{[](const RuntimeParams& params, KernelData& kd, ImplRuntimeParams*) {
-            const auto& in0 = params.get_input_layout(0);
-            const auto& in1 = params.get_input_layout(1);
-            const size_t N = in1.get_shape()[0];
-            const size_t K = in1.get_shape()[1];
-            const size_t M = derive_bm(in0.get_shape());
-
-            const CmGemmConfig cfg = pick_cm_gemm_config(params, K);
-
-            const size_t tokens_per_thread = GGUF_CM_TOKENS_PER_TILE * static_cast<size_t>(cfg.token_groups);
-            const size_t token_slots = static_cast<size_t>(cfg.token_local) / static_cast<size_t>(cfg.row_blocks);
-            const size_t ntiles = (M + tokens_per_thread - 1) / tokens_per_thread;
-            // ngroups = N / (OPG * ROW_GROUPS * ROW_BLOCKS)
-            const size_t ngroups = N / (GGUF_GEMV_SG_SIZE * static_cast<size_t>(cfg.row_groups) * static_cast<size_t>(cfg.row_blocks));
-            const size_t gsize_y = ((ntiles + token_slots - 1) / token_slots) * static_cast<size_t>(cfg.token_local);
-
-            auto& wgs = kd.params.workGroups;
-            wgs.global = {ngroups, gsize_y, 1};
-            wgs.local = {1, static_cast<size_t>(cfg.token_local), 1};
-
-            // Scalar values: M (uint32), K (uint32), N (uint32).
-            kd.params.scalars.clear();
-            auto push_u32 = [&](size_t v) {
-                scalar_desc sd{};
-                sd.t = scalar_desc::Types::UINT32;
-                sd.v.u32 = static_cast<uint32_t>(v);
-                kd.params.scalars.push_back(sd);
-            };
-            push_u32(M);
-            push_u32(K);
-            push_u32(N);
-        }};
-    }
-};
-
-// ==========================================================================
-// f32 -> f16 activation conversion kernel generator (convert_act_f32_to_f16.cm).
-//
-// Explicit-args only: dispatched via FCGGUFCmImpl::execute_stage_explicit(),
-// so get_arguments_desc()/get_dispatch_data_func() are left trivial (mirrors
-// the pattern used by FCGGUFShuffleGenerator in fc_gguf_shuffle_gen.hpp).
-// ==========================================================================
-class FCGGUFCmActConvertGenerator : public CmKernelGeneratorBase {
-public:
-    FCGGUFCmActConvertGenerator() : CmKernelGeneratorBase("convert_act_f32_to_f16") {}
-
-protected:
-    [[nodiscard]] std::string get_build_options(const RuntimeParams&) const override {
-        return " -cmc -DCONV_BLOCK=" + std::to_string(CONV_ACT_BLOCK) + " -DCONV_LOCAL=" + std::to_string(CONV_ACT_LOCAL);
-    }
-    [[nodiscard]] std::string get_entry_point(const RuntimeParams&) const override {
-        return get_kernel_name();
-    }
-    [[nodiscard]] Arguments get_arguments_desc(const RuntimeParams&) const override {
-        return {};
-    }
-    [[nodiscard]] DispatchDataFunc get_dispatch_data_func() const override {
-        return DispatchDataFunc{[](const RuntimeParams&, KernelData&, ImplRuntimeParams*) {}};
-    }
-};
-#endif  // ENABLE_ONEDNN_FOR_GPU && ENABLE_CM_FOR_GPU
 
 class FCGGUFOptImpl : public PrimitiveImplOCL {
 public:
@@ -1469,30 +931,12 @@ public:
     Stage::Ptr q5k_sg_stage = make_stage<FCGGUFQ5kSgGenerator>();
     Stage::Ptr q6k_sg_stage = make_stage<FCGGUFQ6kSgGenerator>();
     // Small-block (Q4_0 / Q4_1 / Q8_0) weight-shuffle decode stages.
-    Stage::Ptr q4_0_sg_stage = make_stage<FCGGUFQ40SgGenerator>();
-    Stage::Ptr q4_1_sg_stage = make_stage<FCGGUFQ41SgGenerator>();
     Stage::Ptr q8_0_sg_stage = make_stage<FCGGUFQ80SgGenerator>();
     // Prefill GEMM stages, indexed by gguf_gemm_fmt_index(): OCL dpas GEMM (default) ...
     std::array<Stage::Ptr, GGUF_GEMM_FORMATS> gemm_stages = {make_stage<FCGGUFGemmGenerator>(kOclGemmKernels[0], kOclGemmFormatDefines[0]),
                                                              make_stage<FCGGUFGemmGenerator>(kOclGemmKernels[1], kOclGemmFormatDefines[1]),
                                                              make_stage<FCGGUFGemmGenerator>(kOclGemmKernels[2], kOclGemmFormatDefines[2]),
-                                                             make_stage<FCGGUFGemmGenerator>(kOclGemmKernels[3], kOclGemmFormatDefines[3]),
-                                                             make_stage<FCGGUFGemmGenerator>(kOclGemmKernels[4], kOclGemmFormatDefines[4]),
-                                                             make_stage<FCGGUFGemmGenerator>(kOclGemmKernels[5], kOclGemmFormatDefines[5])};
-#if defined(ENABLE_ONEDNN_FOR_GPU) && defined(ENABLE_CM_FOR_GPU)
-    // ... and the CM kernels (OV_GPU_GGUF_PREFILL_GEMM=cm, comparison aid) plus their fp32->fp16 activation pre-pass.
-    std::array<Stage::Ptr, GGUF_GEMM_FORMATS> cm_gemm_stages = {make_stage<FCGGUFCmGemmGenerator>(kCmGemmKernels[0]),
-                                                                make_stage<FCGGUFCmGemmGenerator>(kCmGemmKernels[1]),
-                                                                make_stage<FCGGUFCmGemmGenerator>(kCmGemmKernels[2]),
-                                                                make_stage<FCGGUFCmGemmGenerator>(kCmGemmKernels[3]),
-                                                                make_stage<FCGGUFCmGemmGenerator>(kCmGemmKernels[4]),
-                                                                make_stage<FCGGUFCmGemmGenerator>(kCmGemmKernels[5])};
-    Stage::Ptr cm_act_conv_stage = make_stage<FCGGUFCmActConvertGenerator>();
-    // fp16 copy of an fp32 activation for the CM GEMM (grow-only); bound as INPUT0 only while the CM GEMM runs.
-    cldnn::memory::ptr m_act_f16_scratch;
-    size_t m_act_f16_scratch_elems = 0;
-    bool m_cm_scratch_active = false;
-#endif
+                                                             make_stage<FCGGUFGemmGenerator>(kOclGemmKernels[3], kOclGemmFormatDefines[3])};
 
     // Kernel used for prefill (M > threshold) on this node; chosen once in the constructor (see
     // gguf_select_prefill_kernel) and serialized so a cached model behaves the same on load.
@@ -1543,16 +987,12 @@ public:
         make_stage<FCGGUFGemmGenerator>(kOclGemmKernels[0], kOclGemmFormatDefines[0], false, true),
         make_stage<FCGGUFGemmGenerator>(kOclGemmKernels[1], kOclGemmFormatDefines[1], false, true),
         make_stage<FCGGUFGemmGenerator>(kOclGemmKernels[2], kOclGemmFormatDefines[2], false, true),
-        make_stage<FCGGUFGemmGenerator>(kOclGemmKernels[3], kOclGemmFormatDefines[3], false, true),
-        make_stage<FCGGUFGemmGenerator>(kOclGemmKernels[4], kOclGemmFormatDefines[4], false, true),
-        make_stage<FCGGUFGemmGenerator>(kOclGemmKernels[5], kOclGemmFormatDefines[5], false, true)};
+        make_stage<FCGGUFGemmGenerator>(kOclGemmKernels[3], kOclGemmFormatDefines[3], false, true)};
     std::array<Stage::Ptr, GGUF_GEMM_FORMATS> small_m_gemm_stages = {
         make_stage<FCGGUFGemmGenerator>(kOclGemmKernels[0], kOclGemmFormatDefines[0], true),
         make_stage<FCGGUFGemmGenerator>(kOclGemmKernels[1], kOclGemmFormatDefines[1], true),
         make_stage<FCGGUFGemmGenerator>(kOclGemmKernels[2], kOclGemmFormatDefines[2], true),
-        make_stage<FCGGUFGemmGenerator>(kOclGemmKernels[3], kOclGemmFormatDefines[3], true),
-        make_stage<FCGGUFGemmGenerator>(kOclGemmKernels[4], kOclGemmFormatDefines[4], true),
-        make_stage<FCGGUFGemmGenerator>(kOclGemmKernels[5], kOclGemmFormatDefines[5], true)};
+        make_stage<FCGGUFGemmGenerator>(kOclGemmKernels[3], kOclGemmFormatDefines[3], true)};
     FCGGUFOptImpl() : PrimitiveImplOCL(FCGGUFOpt::get_type_info_static()) {
         if (const char* env = std::getenv("OV_GPU_GGUF_PREFILL_THRESHOLD")) {
             const long v = std::atol(env);
@@ -1596,12 +1036,6 @@ public:
         } else if (shuffle_applicable && wet == element::Type_t::gguf_q6_k) {
             m_q6k_shuffle = true;
             add_stage(q6k_sg_stage, params);
-        } else if (shuffle_applicable && wet == element::Type_t::gguf_q4_0) {
-            m_q4_0_shuffle = true;
-            add_stage(q4_0_sg_stage, params);
-        } else if (shuffle_applicable && wet == element::Type_t::gguf_q4_1) {
-            m_q4_1_shuffle = true;
-            add_stage(q4_1_sg_stage, params);
         } else if (shuffle_applicable && wet == element::Type_t::gguf_q8_0) {
             m_q8_0_shuffle = true;
             add_stage(q8_0_sg_stage, params);
@@ -1611,7 +1045,7 @@ public:
         const int fmt_idx = gguf_gemm_fmt_index(wet);
         m_gemm_family = fmt_idx >= 0;
         m_gemm_strict = gguf_prefill_gemm_strict();
-        m_prefill_kernel = gguf_select_prefill_kernel(node, params, shuffle_applicable && m_gemm_family, m_gemm_family, m_gemm_strict);
+        m_prefill_kernel = gguf_select_prefill_kernel(params, shuffle_applicable && m_gemm_family, m_gemm_family, m_gemm_strict);
         switch (m_prefill_kernel) {
         case PrefillKernel::ocl: {
             const auto arch = gguf_ocl_gemm_arch(params.get_device_info());
@@ -1625,12 +1059,6 @@ public:
             }
             break;
         }
-        case PrefillKernel::cm:
-#if defined(ENABLE_ONEDNN_FOR_GPU) && defined(ENABLE_CM_FOR_GPU)
-            add_stage(cm_gemm_stages[static_cast<size_t>(fmt_idx)], params);
-            add_stage(cm_act_conv_stage, params);
-#endif
-            break;
         case PrefillKernel::onednn:
 #ifdef ENABLE_ONEDNN_FOR_GPU
             add_stage(transcode_stage, params);
@@ -1687,16 +1115,7 @@ public:
         cldnn::kernel_arguments_data data;
         const auto* fc_inst = dynamic_cast<const cldnn::fully_connected_inst*>(&instance);
 
-#if defined(ENABLE_ONEDNN_FOR_GPU) && defined(ENABLE_CM_FOR_GPU)
-        // CM GEMM reads an fp16 copy of an fp32 activation (see execute_cm_gemm); only while that stage runs.
-        if (m_cm_scratch_active && m_act_f16_scratch) {
-            data.inputs.push_back(m_act_f16_scratch);
-        } else {
-            data.inputs.push_back(instance.dep_memory_ptr(0));  // activation
-        }
-#else
-        data.inputs.push_back(instance.dep_memory_ptr(0));  // activation
-#endif
+        data.inputs.push_back(instance.dep_memory_ptr(0));
         if (fc_inst) {
             data.inputs.push_back(fc_inst->weights_memory());
         } else {
@@ -1769,12 +1188,6 @@ public:
                 switch (m_prefill_kernel) {
                 case PrefillKernel::ocl:
                     return execute_ocl_gemm(events, instance, fmt);
-                case PrefillKernel::cm:
-#if defined(ENABLE_ONEDNN_FOR_GPU) && defined(ENABLE_CM_FOR_GPU)
-                    return execute_cm_gemm(events, instance, M, fmt);
-#else
-                    break;
-#endif
                 case PrefillKernel::onednn:
 #ifdef ENABLE_ONEDNN_FOR_GPU
                     return execute_transcode_plus_onednn_woq(events, instance, M);
@@ -1874,7 +1287,7 @@ private:
         const auto& params = *instance.get_impl_params();
         const size_t rows = derive_bm(params.get_input_layout(0).get_shape());
         const auto cfg = pick_ocl_gemm_config(params);
-        const size_t token_tile = GGUF_CM_TOKENS_PER_TILE * cfg.token_groups * cfg.token_local / cfg.row_blocks;
+        const size_t token_tile = GGUF_TOKENS_PER_TILE * cfg.token_groups * cfg.token_local / cfg.row_blocks;
         const size_t tail_rows = rows % token_tile;
         const bool use_tail = rows > token_tile && rows <= 1024 && tail_rows > 0 && tail_rows <= 32 && has_stage(tail_gemm_stages[fmt]);
         Stage& gemm = rows <= m_small_m_threshold && has_stage(small_m_gemm_stages[fmt]) ? *small_m_gemm_stages[fmt]
@@ -1885,73 +1298,6 @@ private:
         return execute_stage(events, instance, gemm);
     }
 
-#if defined(ENABLE_ONEDNN_FOR_GPU) && defined(ENABLE_CM_FOR_GPU)
-    // ---- Prefill GEMM (CM): gemm_q*_full.cm, kept for comparison (OV_GPU_GGUF_PREFILL_GEMM=cm). ----
-    cldnn::event::ptr execute_cm_gemm(const std::vector<cldnn::event::ptr>& events, cldnn::primitive_inst& instance, size_t M, size_t fmt) {
-        Stage& gemm = *cm_gemm_stages[fmt];
-        gemm.kd.need_dispatch_data_update = true;
-        gemm.kd.need_args_update = true;
-
-        const auto& params = *instance.get_impl_params();
-        if (params.get_input_layout(0).data_type != data_types::f32) {
-            return execute_stage(events, instance, gemm);
-        }
-
-        // fp32 activation: the CM GEMM only reads fp16, so convert into a scratch buffer first and let
-        // get_arguments() bind that buffer for the duration of the GEMM.
-        const size_t K = params.get_input_layout(1).get_shape()[1];
-        cldnn::event::ptr conv_ev = execute_act_f32_to_f16(events, instance, M * K);
-        struct ScratchGuard {
-            bool& flag;
-            explicit ScratchGuard(bool& f) : flag(f) {
-                flag = true;
-            }
-            ~ScratchGuard() {
-                flag = false;
-            }
-        } guard(m_cm_scratch_active);
-        return execute_stage({conv_ev}, instance, gemm);
-    }
-
-    // Grow-only (re)allocation of the fp16 activation scratch buffer.
-    void ensure_act_f16_scratch(cldnn::primitive_inst& instance, size_t total_elems) {
-        if (m_act_f16_scratch && m_act_f16_scratch_elems >= total_elems) {
-            return;
-        }
-        auto& engine = instance.get_network().get_engine();
-        auto& stream = instance.get_network().get_stream();
-        if (m_act_f16_scratch) {
-            // An in-flight GEMM from a previous call may still read the old buffer.
-            stream.finish();
-        }
-        const cldnn::layout scratch_layout(ov::Shape{total_elems}, data_types::f16, cldnn::format::bfyx);
-        m_act_f16_scratch = engine.allocate_memory(scratch_layout, engine.get_preferred_memory_allocation_type(), /*reset=*/false);
-        m_act_f16_scratch_elems = total_elems;
-    }
-
-    // fp32 -> fp16 activation conversion pre-pass (convert_act_f32_to_f16.cm).
-    cldnn::event::ptr execute_act_f32_to_f16(const std::vector<cldnn::event::ptr>& events, cldnn::primitive_inst& instance, size_t total_elems) {
-        ensure_act_f16_scratch(instance, total_elems);
-
-        const size_t threads = (total_elems + CONV_ACT_BLOCK - 1) / CONV_ACT_BLOCK;
-        const size_t global = ((threads + CONV_ACT_LOCAL - 1) / CONV_ACT_LOCAL) * CONV_ACT_LOCAL;
-
-        scalar_desc total_elems_scalar{};
-        total_elems_scalar.t = scalar_desc::Types::UINT32;
-        total_elems_scalar.v.u32 = static_cast<uint32_t>(total_elems);
-
-        return execute_stage(events,
-                             instance,
-                             *cm_act_conv_stage,
-                             /*inputs=*/{instance.dep_memory_ptr(0)},
-                             /*outputs=*/{m_act_f16_scratch},
-                             /*global=*/{global, 1, 1},
-                             /*local=*/{static_cast<size_t>(CONV_ACT_LOCAL), 1, 1},
-                             /*fused_inputs=*/{},
-                             /*needs_shape_info=*/false,
-                             /*scalars=*/{total_elems_scalar});
-    }
-#endif
 
 #ifdef ENABLE_ONEDNN_FOR_GPU
     // Cached direct dnnl::matmul WOQ primitive keyed by (gguf type, M, K, N). K/N are static per node
@@ -2394,8 +1740,6 @@ private:
         Stage& sg_stage = m_q4k_shuffle    ? *q4k_sg_stage
                           : m_q5k_shuffle  ? *q5k_sg_stage
                           : m_q6k_shuffle  ? *q6k_sg_stage
-                          : m_q4_0_shuffle ? *q4_0_sg_stage
-                          : m_q4_1_shuffle ? *q4_1_sg_stage
                                            : *q8_0_sg_stage;
         const bool needs_shape_info = is_dynamic();
         return execute_stage(events,

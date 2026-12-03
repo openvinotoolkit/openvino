@@ -121,22 +121,10 @@ __kernel void gguf_weight_shuffle(__global const uchar* source,
         destination[total_blocks * 192 + entry * 16 * 16 + index * 16 + lane] = block[192 + index];
     for (size_t index = 0; index < 2; ++index)
         destination[total_blocks * 208 + entry * 16 * 2 + lane * 2 + index] = block[208 + index];
-#else
-#if GGUF_SHUFFLE_FORMAT == 3
-    const size_t block_bytes = 18;
-    const size_t quant_offset = 2;
-    const size_t plane_bytes = 128;
-#elif GGUF_SHUFFLE_FORMAT == 4
-    const size_t block_bytes = 20;
-    const size_t quant_offset = 4;
-    const size_t plane_bytes = 128;
-#elif GGUF_SHUFFLE_FORMAT == 5
+#elif GGUF_SHUFFLE_FORMAT == 3
     const size_t block_bytes = 34;
     const size_t quant_offset = 2;
     const size_t plane_bytes = 256;
-#else
-#error Unsupported GGUF_SHUFFLE_FORMAT
-#endif
     __global const uchar* super_block = source + block_index * 8 * block_bytes;
     for (size_t section = 0; section < 8; ++section) {
         __global const uchar* block = super_block + section * block_bytes;
@@ -144,11 +132,10 @@ __kernel void gguf_weight_shuffle(__global const uchar* source,
             low_plane[section * (plane_bytes / 8) + index] = block[quant_offset + index];
         for (size_t index = 0; index < 2; ++index) {
             destination[total_blocks * plane_bytes + entry * 16 * 16 + section * 32 + lane * 2 + index] = block[index];
-#if GGUF_SHUFFLE_FORMAT == 4
-            destination[total_blocks * (plane_bytes + 16) + entry * 16 * 16 + section * 32 + lane * 2 + index] = block[2 + index];
-#endif
         }
     }
     gguf_scatter_plane(destination + entry * 16 * plane_bytes, low_plane, plane_bytes, lane);
+#else
+#error Unsupported GGUF_SHUFFLE_FORMAT
 #endif
 }

@@ -22,10 +22,6 @@ struct GgufBlockGeometry {
 
 GgufBlockGeometry gguf_block_geometry(ov::element::Type_t t) {
     switch (t) {
-    case ov::element::Type_t::gguf_q4_0:
-        return {"GGUF_IS_Q4_0", 32, 18};
-    case ov::element::Type_t::gguf_q4_1:
-        return {"GGUF_IS_Q4_1", 32, 20};
     case ov::element::Type_t::gguf_q8_0:
         return {"GGUF_IS_Q8_0", 32, 34};
     case ov::element::Type_t::gguf_q4_k:

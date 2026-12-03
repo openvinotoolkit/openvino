@@ -3,6 +3,7 @@
 //
 
 #include "input_model.hpp"
+#include "transformations/common_optimizations/convert_gguf_weights.hpp"
 
 #include <pugixml.hpp>
 
@@ -242,6 +243,7 @@ private:
         for (const auto& it : ov::get_available_opsets()) {
             m_opsets[it.first] = it.second();
         }
+        m_opsets["gguf_file"].insert<ov::op::internal::GGUFFileWeight>();
     }
 };
 

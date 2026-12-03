@@ -28,28 +28,17 @@ namespace ov::intel_gpu::ocl {
 // selected per node from weights.data_type via a JIT constant, so one manager / one registry entry
 // serves every GGUF format.
 //
-// PR-GPU baseline white-list: only the five formats that cover qwen3's common quantisation recipes
-// (Q4_K_M / Q5_K_M / Q6_K / Q8_0) have a kernel. The remaining 18 element types are intentionally
-// rejected by validate_impl with a clear "not yet implemented" signal; the
-// element types themselves are fully defined in OV Core so the ABI surface stays stable.
 struct FCGGUFOpt : public ImplementationManager {
     OV_GPU_PRIMITIVE_IMPL("ocl::fc_gguf_opt")
 
     explicit FCGGUFOpt(shape_types shape_type, ValidateFunc vf = nullptr) : ImplementationManager(impl_types::ocl, shape_type, std::move(vf)) {}
 
     // GGUF formats with a working native kernel in this release.
-    static constexpr std::array<element::Type_t, 11> kSupportedBaseline = {
-        element::Type_t::gguf_q4_0,
-        element::Type_t::gguf_q4_1,
+    static constexpr std::array<element::Type_t, 4> kSupportedBaseline = {
         element::Type_t::gguf_q4_k,
         element::Type_t::gguf_q5_k,
         element::Type_t::gguf_q6_k,
         element::Type_t::gguf_q8_0,
-        element::Type_t::gguf_q3_k,
-        element::Type_t::gguf_iq2_xs,
-        element::Type_t::gguf_iq2_s,
-        element::Type_t::gguf_iq3_xxs,
-        element::Type_t::gguf_iq3_s,
     };
 
     static bool is_supported_baseline(element::Type_t t) {
