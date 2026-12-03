@@ -47,6 +47,7 @@
 #include "openvino/op/broadcast.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
+#include "openvino/op/divide.hpp"
 #include "openvino/op/gated_delta_net.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/multiply.hpp"
@@ -58,6 +59,7 @@
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/scaled_dot_product_attention.hpp"
 #include "openvino/op/subtract.hpp"
+#include "openvino/op/tanh.hpp"
 #include "openvino/op/transpose.hpp"
 #include "openvino/op/unsqueeze.hpp"
 #include "openvino/openvino.hpp"
@@ -172,11 +174,11 @@ TEST(GGUFQwen3TTSAdaptation, NativeHiddenStateContractSurvivesIRReloadAndArchite
     const auto expected = reference.get_tensor("qwen3tts.hidden_states");
     const auto actual = adapted.get_tensor("last_hidden_state");
     ASSERT_EQ(expected.get_shape().size(), 4);
-    EXPECT_EQ(actual.get_shape(),
-              (ov::Shape{expected.get_shape()[0], expected.get_shape()[2], expected.get_shape()[3]}));
-    ASSERT_EQ(actual.get_size(), expected.get_size());
+    ASSERT_EQ(actual.get_shape(), (ov::Shape{expected.get_shape()[0], 3, expected.get_shape()[3]}));
+    const auto last = ov_gguf_test::last_position_logits(actual);
+    ASSERT_EQ(last.size(), expected.get_size());
     ov_gguf_test::expect_near(
-        actual,
+        ov::Tensor(ov::element::f32, expected.get_shape(), const_cast<float*>(last.data())),
         std::vector<float>(expected.data<const float>(), expected.data<const float>() + expected.get_size()));
 }
 
@@ -266,6 +268,13 @@ TEST(GGUFInkling, PaddedVocabularyAndIntegerPositionState) {
         frontend.add_extension(std::make_shared<GenAIExtension>());
         std::shared_ptr<GgufDecoder> decoder = std::make_shared<GgufBuilderDecoder>(graph);
         const auto model = frontend.convert(frontend.load(decoder));
+        // GenAI selects the sampled rows before the LM head, so it must reach the head MatMul from the
+        // logits through the softcap only.
+        auto head_mm = model->output("logits").get_node()->input_value(0).get_node_shared_ptr();
+        while (ov::is_type_any_of<ov::op::v1::Multiply, ov::op::v1::Divide, ov::op::v0::Tanh>(head_mm))
+            head_mm = head_mm->get_input_node_shared_ptr(0);
+        ASSERT_TRUE(ov::is_type<ov::op::v0::MatMul>(head_mm));
+        EXPECT_EQ(head_mm->get_output_partial_shape(0)[2], 29);
         ov::Core core;
         auto request = core.compile_model(model,
                                           "CPU",
@@ -279,10 +288,11 @@ TEST(GGUFInkling, PaddedVocabularyAndIntegerPositionState) {
         set_tensor(request, "beam_idx", ov::element::i32, {1}, std::vector<int32_t>{0});
         request.infer();
         const auto logits = request.get_tensor("logits");
-        ASSERT_EQ(logits.get_shape(), (ov::Shape{1, 1, 29}));
+        ASSERT_EQ(logits.get_shape(), (ov::Shape{1, 3, 29}));
         const auto& expected = ov_gguf_test::npz_array(arrays, "logits");
-        ov_gguf_test::expect_nmse_below(ov_gguf_test::nmse(logits.data<const float>(), expected.data<float>(), 29),
-                                        1e-5);
+        ov_gguf_test::expect_nmse_below(
+            ov_gguf_test::nmse(ov_gguf_test::last_position_logits(logits).data(), expected.data<float>(), 29),
+            1e-5);
         if (leading != 0)
             continue;
         for (auto state : request.query_state())
@@ -1081,8 +1091,7 @@ void check_batched_decode(const std::shared_ptr<ov::Model>& model) {
         set_tensor(request, "position_ids", ov::element::i64, {batch_size, positions.size() / batch_size}, positions);
         set_tensor(request, "beam_idx", ov::element::i32, {batch_size}, beams);
         request.infer();
-        auto output = request.get_tensor("logits");
-        return std::vector<float>(output.data<const float>(), output.data<const float>() + output.get_size());
+        return ov_gguf_test::last_position_logits(request.get_tensor("logits"));
     };
     const auto compare =
         [](const std::vector<float>& actual, const std::vector<float>& first, const std::vector<float>& second) {
@@ -2159,7 +2168,9 @@ TEST_P(GGUFDecoderPagedAttentionParity, MatchesStatefulSDPAFullLogits) {
         request.infer();
         const auto output = request.get_tensor("logits");
         OPENVINO_ASSERT(output.get_element_type() == ov::element::f32);
-        OPENVINO_ASSERT(output.get_shape() == ov::Shape({1, gemma3n ? tokens.size() : 1, vocab}));
+        OPENVINO_ASSERT(output.get_shape() == ov::Shape({1, tokens.size(), vocab}));
+        if (!gemma3n)
+            return ov_gguf_test::last_position_logits(output);
         return std::vector<float>(output.data<const float>(), output.data<const float>() + output.get_size());
     };
     const std::vector<std::vector<int64_t>> schedule{{1, 2, 3}, {4}, {5, 6}};
@@ -2211,8 +2222,8 @@ TEST_P(GGUFDecoderPagedAttentionParity, MatchesStatefulSDPAFullLogits) {
             batched.set_tensor("beam_idx", beam);
             batched.infer();
             const auto logits = batched.get_tensor("logits");
-            ASSERT_EQ(logits.get_shape(), (ov::Shape{2, 1, vocab}));
-            const std::vector<float> actual(logits.data<const float>(), logits.data<const float>() + logits.get_size());
+            ASSERT_EQ(logits.get_shape(), (ov::Shape{2, count, vocab}));
+            const auto actual = ov_gguf_test::last_position_logits(logits);
             for (size_t row = 0; row < batch.size(); ++row)
                 check_logits(actual, row, infer_sdpa(independent[row], batch[row], past));
             past += count;
