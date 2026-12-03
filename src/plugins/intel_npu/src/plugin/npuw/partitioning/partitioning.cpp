@@ -1422,14 +1422,14 @@ void Partitioner::saveTinyConstants(const std::string& func_name) {
 
     for (auto&& op_node : model_group.front()->get_ordered_ops()) {
         for (auto&& iport : op_node->inputs()) {
+            // Only the Constants have their shapes static, a PA block takes dynamic caches.
             auto node = iport.get_source_output().get_node_shared_ptr();
-            const auto& shape = node->output(0).get_shape();
             if (ov::npuw::partitioning::traits::is_tiny_scalar(node)) {
-                LOG_DEBUG("[KEEP] " << node->get_friendly_name() << "/" << shape
+                LOG_DEBUG("[KEEP] " << node->get_friendly_name() << "/" << node->output(0).get_shape()
                                     << ": It is safe to keep this bank in function");
                 func_group.consts_to_keep.insert(std::static_pointer_cast<CT>(node));
             } else if (ov::op::util::is_constant(node)) {
-                LOG_DEBUG("[CUT ] " << node->get_friendly_name() << "/" << shape
+                LOG_DEBUG("[CUT ] " << node->get_friendly_name() << "/" << node->output(0).get_shape()
                                     << ": This const op will be cut-off from the function");
             }
         }
