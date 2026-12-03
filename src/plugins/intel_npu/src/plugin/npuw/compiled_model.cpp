@@ -9,6 +9,7 @@
 #include <set>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "accuracy/comparator.hpp"
 #include "attn/attn_subgraph.hpp"
@@ -18,6 +19,7 @@
 #include "just_sync_infer_request.hpp"
 #include "logging.hpp"
 #include "moe/moe_subgraph.hpp"
+#include "npuw_transformations/strip_noop_gather_ids_reshape.hpp"
 #include "openvino/core/parallel.hpp"
 #include "openvino/op/util/op_types.hpp"
 #include "openvino/pass/constant_folding.hpp"
@@ -219,6 +221,13 @@ void validate_closure_metadata_sizes(std::size_t closure_size,
     NPUW_ASSERT(is_remote_size == closure_size && "Malformed ORC blob: is_remote size does not match closure size");
     NPUW_ASSERT(closure_uid_size == closure_size && "Malformed ORC blob: closure_uid size does not match closure size");
 }
+
+std::shared_ptr<ov::weight_sharing::Context> extract_model_sharing_context(ov::AnyMap& config) {
+    if (auto it = config.find(ov::internal::model_sharing_context.name()); it != config.end()) {
+        return it->second.as<std::shared_ptr<ov::weight_sharing::Context>>();
+    }
+    return nullptr;
+}
 }  // anonymous namespace
 
 namespace ov {
@@ -273,6 +282,10 @@ auto cfg_get(const ov::AnyMap& properties) -> typename T::ValueType {
 void pre_load_transform(const std::shared_ptr<ov::Model>& model, const ov::AnyMap& props) {
     ov::pass::ConvertPrecision(ov::element::bf16, ov::element::f16).run_on_model(model);
 
+    if (cfg_get<::intel_npu::NPUW_HOST_GATHER>(props)) {
+        ov::npuw::StripNoopGatherIdsReshape().run_on_model(model);
+    }
+
     if (cfg_get<::intel_npu::NPUW_FOLD>(props) && cfg_get<::intel_npu::NPUW_FUNCALL_FOR_ALL>(props)) {
         // If there's folding enabled AND non-repeating graphs are forced to be
         // functions, do extra lifting for gather (if any)
@@ -290,6 +303,8 @@ void pre_load_transform(const std::shared_ptr<ov::Model>& model, const ov::AnyMa
         // the excess tiny Const connections
         ov::npuw::patterns::opt::untangleConst(model);
     }
+
+    ov::npuw::patterns::opt::untangleWeightConverts(model);
 
     if (cfg_get<::intel_npu::NPUW_SLICE_OUT>(props)) {
         // Add Slice before last MatMul for the prefill model
@@ -371,11 +386,6 @@ std::shared_ptr<ov::npuw::ICompiledModel> ov::npuw::ICompiledModel::create(
 }
 
 namespace {
-bool is_partitioned_orc(std::istream& stream) {
-    const auto header = ov::npuw::orc::is_orc(stream);
-    return header.has_value() && header->schema_uuid == ov::npuw::orc::schema_npuw::NPUW_ORC_PARTITIONED_SCHEMA;
-}
-
 bool has_npuw_indicator(std::istream& stream) {
     const auto start = stream.tellg();
     ov::npuw::s11n::IndicatorType indicator;
@@ -388,7 +398,7 @@ bool has_npuw_indicator(std::istream& stream) {
 }  // anonymous namespace
 
 bool ov::npuw::ICompiledModel::is_npuw_blob(std::istream& stream) {
-    return is_partitioned_orc(stream) || has_npuw_indicator(stream);
+    return ov::npuw::orc::is_orc(stream).has_value() || has_npuw_indicator(stream);
 }
 
 std::shared_ptr<ov::npuw::ICompiledModel> ov::npuw::ICompiledModel::import_model(
@@ -398,10 +408,15 @@ std::shared_ptr<ov::npuw::ICompiledModel> ov::npuw::ICompiledModel::import_model
     LOG_INFO("Choosing which NPUW CompiledModel to import");
     LOG_BLOCK();
 
-    // The partitioned CompiledModel is a plain ORC container with no indicator
-    // header of its own.
-    if (is_partitioned_orc(stream)) {
-        return ov::npuw::CompiledModel::import_model(stream, plugin, properties);
+    const auto orc_header = orc::is_orc(stream);
+    if (orc_header.has_value()) {
+        if (orc_header->schema_uuid == ov::npuw::orc::schema_npuw::NPUW_ORC_GQA_SCHEMA) {
+            return ov::npuw::GQACompiledModel::import_model(stream, plugin, properties);
+        }
+        if (orc_header->schema_uuid == ov::npuw::orc::schema_npuw::NPUW_ORC_PARTITIONED_SCHEMA) {
+            return ov::npuw::CompiledModel::import_model(stream, plugin, properties);
+        }
+        NPUW_ASSERT(false && "Couldn't determine blob type from ORC root section");
     }
 
     const auto stream_start_pos = stream.tellg();
@@ -417,19 +432,25 @@ std::shared_ptr<ov::npuw::ICompiledModel> ov::npuw::ICompiledModel::import_model
     stream.clear();
     stream.seekg(stream_start_pos);
 
+    std::string legacy_kind_cmod;
     if (compiled_model_indicator == NPUW_FLUX2_COMPILED_MODEL_INDICATOR) {
         return ov::npuw::Flux2CompiledModel::import_model(stream, plugin, properties);
-    } else if (compiled_model_indicator == NPUW_GQA_COMPILED_MODEL_INDICATOR) {
-        return ov::npuw::GQACompiledModel::import_model(stream, plugin, properties);
     } else if (compiled_model_indicator == NPUW_LLM_COMPILED_MODEL_INDICATOR) {
         // Properties are required for ov::weights_path
         return ov::npuw::LLMCompiledModel::import_model(stream, plugin, properties);
     } else if (compiled_model_indicator == NPUW_BATCHED_COMPILED_MODEL_INDICATOR) {
         return ov::npuw::batched::CompiledModel::import_model(stream, plugin, properties);
     } else if (compiled_model_indicator == NPUW_COMPILED_MODEL_INDICATOR) {
-        // The flat CompiledModel moved to the ORC container above; its old
+        // The flat CompiledModel and GQACompiledModel moved to the ORC container above; its old
         // indicator-headed layout has no reader anymore.
-        OPENVINO_THROW("Legacy flat NPUW CompiledModel blobs are no longer supported. Re-export the model with "
+        legacy_kind_cmod = "CompiledModel";
+    } else if (compiled_model_indicator == NPUW_GQA_COMPILED_MODEL_INDICATOR) {
+        legacy_kind_cmod = "GQACompiledModel";
+    }
+    if (!legacy_kind_cmod.empty()) {
+        OPENVINO_THROW("Legacy flat NPUW ",
+                       legacy_kind_cmod,
+                       " blobs are no longer supported. Re-export the model with "
                        "the current ORC serializer.");
     }
     OPENVINO_THROW("Couldn't deserialize NPUW blob - fatal error!");
@@ -502,7 +523,8 @@ ov::npuw::CompiledModel::CompiledModel(const std::shared_ptr<ov::Model>& model,
     // Initialize weights bank
     const std::string weights_bank_opt = m_cfg.get<::intel_npu::NPUW_WEIGHTS_BANK>();
     const std::string wbank_alloc = m_cfg.get<::intel_npu::NPUW_WEIGHTS_BANK_ALLOC>();
-    m_weights_bank = ov::npuw::weights::bank(weights_bank_opt, plugin->get_core(), wbank_alloc);
+    m_shared_ctx_ptr = extract_model_sharing_context(m_non_npuw_props);
+    m_weights_bank = ov::npuw::weights::bank(weights_bank_opt, plugin->get_core(), wbank_alloc, m_shared_ctx_ptr);
 
     LOG_VERB("*** Original model ***");
     const auto& orig_parameters = model->get_parameters();
@@ -1128,7 +1150,7 @@ void ov::npuw::validate_submodel_indices(const Subgraph::Gather& host_gather,
     check_input_idx(quant_unpack_gather.src_s_idx, "quant_unpack_gather.src_s_idx");
     check_input_idx(quant_unpack_gather.idx_idx, "quant_unpack_gather.idx_idx");
 
-    // Block-KV HFA has one function param per KV block, more than its tile model's inputs.
+    // HFA with block or quantized KV has more function params than its tile model's inputs.
     if (!skip_param_base_bound_check) {
         OPENVINO_ASSERT(param_base <= n_model_inputs && closure_size <= n_model_inputs - param_base,
                         "NPUW routing: param_base (",
@@ -1172,7 +1194,7 @@ void ov::npuw::CompiledModel::validate_submodels(const std::vector<CompiledModel
         const std::size_t closure_size = closure_desc.closure.size();
         const bool has_compiled_model = static_cast<bool>(effective_compiled_model);
         const std::size_t n_model_inputs = has_compiled_model ? effective_compiled_model->inputs().size() : 0u;
-        const bool skip_param_base_bound_check = ov::npuw::attn::has_block_kv_hfa(behavior_desc->pipeline);
+        const bool skip_param_base_bound_check = ov::npuw::attn::hfa_owns_function_params(behavior_desc->pipeline);
 
         validate_submodel_indices(subm.host_gather,
                                   subm.quant_unpack_gather,
@@ -1283,7 +1305,7 @@ void ov::npuw::CompiledModel::CompiledModelDesc::serialize(ov::npuw::s11n::Strea
         if (is_fcall) {
             validate_routing_self_consistency(host_gather, quant_unpack_gather, param_base, closure_size);
         } else {
-            const bool skip_param_base_bound_check = ov::npuw::attn::has_block_kv_hfa(pipeline);
+            const bool skip_param_base_bound_check = ov::npuw::attn::hfa_owns_function_params(pipeline);
             ov::npuw::validate_submodel_indices(host_gather,
                                                 quant_unpack_gather,
                                                 param_base,
@@ -1484,6 +1506,7 @@ void ov::npuw::CompiledModel::serialize_orc_container(std::ostream& stream,
     const auto& bf16_cache = bf16_consts != nullptr ? *bf16_consts : m_bf16_consts;
 
     serializable_props.erase(ov::cache_encryption_callbacks.name());
+    serializable_props.erase(ov::internal::model_sharing_context.name());
     s11n::WeightsContext weights_ctx(is_weightless, m_const_to_offset);
 
     auto write_children = [&](std::ostream& body_stream) {
@@ -1762,9 +1785,9 @@ void ov::npuw::CompiledModel::validate_import_routing_tables(const std::shared_p
             if (submodel_desc.compiled_model == nullptr) {
                 return;
             }
-            // Block-KV HFA has one function param per KV block, more than its tile model's inputs.
+            // HFA with block or quantized KV has more function params than its tile model's inputs.
             // Routed ports are function params, all of them are before the closure.
-            const std::size_t n_inputs = ov::npuw::attn::has_block_kv_hfa(submodel_desc.pipeline)
+            const std::size_t n_inputs = ov::npuw::attn::hfa_owns_function_params(submodel_desc.pipeline)
                                              ? submodel_desc.param_base
                                              : submodel_desc.compiled_model->inputs().size();
             if (link.second >= n_inputs) {
@@ -2022,23 +2045,7 @@ void ov::npuw::CompiledModel::finalize_weights_bank() {
 }
 
 void ov::npuw::CompiledModel::store_const_offsets(const std::shared_ptr<ov::Model>& model) {
-    for (auto&& node_ptr : model->get_ordered_ops()) {
-        if (ov::op::util::is_constant(node_ptr)) {
-            const auto& c = std::static_pointer_cast<ov::op::v0::Constant>(node_ptr);
-            auto rt_info = c->get_rt_info();
-            auto weightless_cache_attr = rt_info.find(ov::WeightlessCacheAttribute::get_type_info_static());
-            if (weightless_cache_attr == rt_info.end()) {
-                continue;
-            }
-            std::size_t offset = weightless_cache_attr->second.as<ov::WeightlessCacheAttribute>().bin_offset;
-            auto data_ptr = c->get_data_ptr();
-            auto inserted = m_const_to_offset.insert({data_ptr, offset});
-            if (!inserted.second) {
-                NPUW_ASSERT(inserted.first->second == offset &&
-                            "Model contains two constants with same pointer and different offset!");
-            }
-        }
-    }
+    m_const_to_offset = ov::npuw::s11n::collect_const_offsets(model);
 }
 
 void ov::npuw::CompiledModel::detach_memory() {
@@ -2405,12 +2412,27 @@ bool ov::npuw::CompiledModel::compile_for_success(std::size_t id, const std::vec
                 }
                 strided_inputs += std::string(hfa_tile_input_id_to_string(HFATileInputId::K_TILE)) + "," +
                                   std::string(hfa_tile_input_id_to_string(HFATileInputId::V_TILE));
+                // The scale / zero-point tiles of an int8-compressed KV cache are views of their blocks, too
+                const auto& tile_in = hfa->_sdpa_attention_info._tile_input_indices;
+                constexpr auto no_input = ov::npuw::compiled::HostFlashAttentionInfo::kNoInput;
+                for (const auto& [input_idx, quant_id] : {std::pair{tile_in.k_scale, HFATileQuantInputId::K_SCALE_TILE},
+                                                          std::pair{tile_in.k_zp, HFATileQuantInputId::K_ZP_TILE},
+                                                          std::pair{tile_in.v_scale, HFATileQuantInputId::V_SCALE_TILE},
+                                                          std::pair{tile_in.v_zp, HFATileQuantInputId::V_ZP_TILE}}) {
+                    if (input_idx != no_input) {
+                        strided_inputs += std::string(",") + hfa_tile_quant_input_id_to_string(quant_id);
+                    }
+                }
                 m_meta_devices[device][strides_key] = strided_inputs;
                 supports_strides_for = true;
                 LOG_INFO("Enabled using tensor view for device: " << device << " for inputs: " << strided_inputs);
             }
 
             hfa->set_compiled_tile_model(make_wrapped(hfa->_tile_model_to_compile, "/hfa_tile", devices));
+            if (hfa->_masked_tile_model_to_compile) {
+                hfa->set_compiled_masked_tile_model(
+                    make_wrapped(hfa->_masked_tile_model_to_compile, "/hfa_masked_tile", devices));
+            }
             hfa->set_compiled_final_tile_model(desc.compiled_model);
             LOG_INFO("Host flash attention compilation complete for Subgraph[" << id << "]");
 
@@ -3099,10 +3121,20 @@ void ov::npuw::CompiledModel::implement_properties() {
           [&](const ::intel_npu::Config&) {
               GET_PLUGIN_PROP(ov::hint::inference_precision);
           }}},
+        // The NPU plugin no longer exposes enable_cpu_pinning, so it cannot be queried from there. NPUW still accepts
+        // it (it is forwarded to the submodels on devices which support it, e.g. CPU), so report the value given by
+        // the user and fall back to the property default otherwise.
         {ov::hint::enable_cpu_pinning.name(),
          {ov::PropertyMutability::RO,
-          [&](const ::intel_npu::Config&) {
-              GET_PLUGIN_PROP(ov::hint::enable_cpu_pinning);
+          [&](const ::intel_npu::Config&) -> ov::Any {
+              {
+                  std::lock_guard<std::mutex> lock(m_props_mutex);
+                  if (auto it = m_non_npuw_props.find(ov::hint::enable_cpu_pinning.name());
+                      it != m_non_npuw_props.end()) {
+                      return it->second.as<bool>();
+                  }
+              }
+              return false;
           }}},
         // clang-format off
         {ov::hint::model_priority.name(),

@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "compiler_option_support_helper.hpp"
+#include "intel_npu/common/compiler_adapter_factory.hpp"
 #include "intel_npu/common/icompiler_adapter.hpp"
 #include "intel_npu/common/npu.hpp"
 #include "intel_npu/config/config.hpp"
@@ -29,6 +30,7 @@ public:
     PluginPropertyManager(const std::shared_ptr<OptionsDesc>& options,
                           const ov::SoPtr<IEngineBackend>& backend,
                           const std::shared_ptr<CompilerOptionSupportHelper>& optionSupportHelper,
+                          const std::shared_ptr<const CompilerAdapterFactory>& compilerAdapterFactory,
                           Logger& logger);
 
     PluginPropertyManager& operator=(const PluginPropertyManager& other) = delete;
@@ -54,15 +56,23 @@ private:
     std::optional<ov::intel_npu::CompilerType> getCompilerTypeOrDefault(const ov::AnyMap& arguments) const;
     std::optional<ov::intel_npu::CompilerType> resolveCompilerType(const ov::AnyMap& arguments) const;
 
+    // getDeviceById() plus getCompilationPlatform() can be costly, and the same (deviceId, platform) pair is
+    // frequently re-resolved by multiple property predicates/getters for a single call; cache the last result.
+    std::string resolveCompilationPlatform(const ov::AnyMap& arguments) const;
+
     void warnCompilerOnlyOptionSkipped(const std::string& key) const;
 
     Config _config;
 
     ov::SoPtr<IEngineBackend> _backend;
     std::shared_ptr<CompilerOptionSupportHelper> _compilerOptionSupportHelper;
+    std::shared_ptr<const CompilerAdapterFactory> _compilerAdapterFactory;
     Logger& _logger;
 
     mutable std::mutex _mutex;
+
+    // {deviceIdArg, platformArg, result}
+    mutable std::optional<std::tuple<std::string, std::string, std::string>> _platformCache;
 
     const std::vector<ov::PropertyName> _cachingProperties = [] {
         std::vector<ov::PropertyName> properties = {
