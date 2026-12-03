@@ -46,6 +46,16 @@ public:
     std::string determineDeviceId(const ov::AnyMap& properties) const;
     ov::intel_npu::CompilerType determineCompilerType(const ov::AnyMap& properties) const;
 
+    /**
+     * @brief Gets the device to compile for from ov::compilation_device_descriptor, given in the properties or else set
+     * on the plugin.
+     * @return The properties of the described device, or std::nullopt when no descriptor is given. An empty value
+     * means no descriptor.
+     * @throws ov::Exception if the descriptor is not recognised, or if ov::intel_npu::platform is set as well, in the
+     * properties or on the plugin, to anything other than AUTO_DETECT.
+     */
+    std::optional<IDevice::DeviceProperties> determineCompilationTargetDevice(const ov::AnyMap& properties) const;
+
 private:
     void registerProperties();
 
@@ -54,6 +64,8 @@ private:
     std::string getDeviceIdOrDefault(const ov::AnyMap& arguments) const;
     std::string getPlatformOrDefault(const ov::AnyMap& arguments) const;
     std::optional<ov::intel_npu::CompilerType> getCompilerTypeOrDefault(const ov::AnyMap& arguments) const;
+    // Parses the descriptor, without checking it against the platform
+    std::optional<IDevice::DeviceProperties> getCompilationTargetDeviceOrDefault(const ov::AnyMap& arguments) const;
     std::optional<ov::intel_npu::CompilerType> resolveCompilerType(const ov::AnyMap& arguments) const;
 
     // getDeviceById() plus getCompilationPlatform() can be costly, and the same (deviceId, platform) pair is
@@ -77,6 +89,7 @@ private:
     const std::vector<ov::PropertyName> _cachingProperties = [] {
         std::vector<ov::PropertyName> properties = {
             ov::cache_mode.name(),
+            ov::compilation_device_descriptor.name(),
             ov::enable_profiling.name(),
             ov::intel_npu::profiling_type.name(),
             ov::device::architecture.name(),

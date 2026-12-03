@@ -113,6 +113,7 @@ void register_options(const ov::SoPtr<intel_npu::IEngineBackend>& backend, intel
     REGISTER_OPTION(COMPILER_TYPE);
     REGISTER_OPTION(COMPILER_VERSION);
     REGISTER_OPTION(PLATFORM);
+    REGISTER_OPTION(COMPILATION_DEVICE_DESCRIPTOR);
     REGISTER_OPTION(CREATE_EXECUTOR);
     REGISTER_OPTION(DYNAMIC_SHAPE_TO_STATIC);
     REGISTER_OPTION(PROFILING_TYPE);
@@ -286,20 +287,34 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
         return ov::npuw::ICompiledModel::create(model->clone(), shared_from_this(), npuwProperties);
     }
 
-    // DEVICE_ID can be passed both as an index and as a platform name.
-    // Identify the right device object to be taken into account when the target compilation platform is determined
-    std::string deviceId = _propertiesManager->determineDeviceId(localProperties);
-    std::shared_ptr<IDevice> device = utils::getDeviceById(_backend, deviceId);
+    // A device descriptor selects the device to compile for. The local device is then neither looked up nor bound to
+    // the compiled model, and the platform is the one an online compilation on the described device would use.
+    const auto targetDevice = _propertiesManager->determineCompilationTargetDevice(localProperties);
 
-    // Determine the final compilation target based on NPU_PLATFORM, determined device name (if any) and the list of
-    // available devices (if any)
-    const auto compilationPlatform =
-        utils::getCompilationPlatform(_backend,
-                                      _propertiesManager->determinePlatform(localProperties),
-                                      device == nullptr ? std::move(deviceId) : device->getName());
+    std::shared_ptr<IDevice> device;
+    std::string compilationPlatform;
+    if (targetDevice.has_value()) {
+        compilationPlatform = utils::getCompilationPlatform(targetDevice.value());
+        _logger.info("Compiling for the described device %s, platform %s",
+                     utils::serializeDeviceDescriptor(targetDevice.value()).c_str(),
+                     compilationPlatform.c_str());
+    } else {
+        // DEVICE_ID can be passed both as an index and as a platform name.
+        // Identify the right device object to be taken into account when the target compilation platform is
+        // determined
+        std::string deviceId = _propertiesManager->determineDeviceId(localProperties);
+        device = utils::getDeviceById(_backend, deviceId);
+
+        // Determine the final compilation target based on NPU_PLATFORM, determined device name (if any) and the list
+        // of available devices (if any)
+        compilationPlatform =
+            utils::getCompilationPlatform(_backend,
+                                          _propertiesManager->determinePlatform(localProperties),
+                                          device == nullptr ? std::move(deviceId) : device->getName());
+    }
 
     ov::intel_npu::CompilerType compilerType = _propertiesManager->determineCompilerType(localProperties);
-    auto compiler = _compilerAdapterFactory->getCompiler(compilerType, compilationPlatform);
+    auto compiler = _compilerAdapterFactory->getCompiler(compilerType, compilationPlatform, targetDevice);
 
     localProperties[ov::intel_npu::compiler_type.name()] = compilerType;
     if (!compilationPlatform.empty()) {
@@ -665,16 +680,24 @@ ov::SupportedOpsMap Plugin::query_model(const std::shared_ptr<const ov::Model>& 
 
     auto localProperties = properties;
 
-    std::string deviceId = _propertiesManager->determineDeviceId(localProperties);
-    std::shared_ptr<IDevice> device = utils::getDeviceById(_backend, deviceId);
+    // A device descriptor selects the device to query for, as in compile_model()
+    const auto targetDevice = _propertiesManager->determineCompilationTargetDevice(localProperties);
 
-    const auto compilationPlatform =
-        utils::getCompilationPlatform(_backend,
-                                      _propertiesManager->determinePlatform(localProperties),
-                                      device == nullptr ? std::move(deviceId) : device->getName());
+    std::string compilationPlatform;
+    if (targetDevice.has_value()) {
+        compilationPlatform = utils::getCompilationPlatform(targetDevice.value());
+    } else {
+        std::string deviceId = _propertiesManager->determineDeviceId(localProperties);
+        std::shared_ptr<IDevice> device = utils::getDeviceById(_backend, deviceId);
+
+        compilationPlatform =
+            utils::getCompilationPlatform(_backend,
+                                          _propertiesManager->determinePlatform(localProperties),
+                                          device == nullptr ? std::move(deviceId) : device->getName());
+    }
 
     ov::intel_npu::CompilerType compilerType = _propertiesManager->determineCompilerType(localProperties);
-    auto compiler = _compilerAdapterFactory->getCompiler(compilerType, compilationPlatform);
+    auto compiler = _compilerAdapterFactory->getCompiler(compilerType, compilationPlatform, targetDevice);
 
     localProperties[ov::intel_npu::compiler_type.name()] = compilerType;
     if (!compilationPlatform.empty()) {
