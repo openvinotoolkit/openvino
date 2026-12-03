@@ -231,7 +231,7 @@ TEST_P(ZeroInferRequestTests, BooleanSetTensorSetTensorsWork) {
         std::make_shared<ov::test::utils::MockPlugin>(),  // MockPlugin needed only to avoid throw for nullptr
         device,
         graph,
-        intel_npu::BlobSectionsRegistry(),
+        intel_npu::HSMSectionsRegistry(),
         *npu_config,
         unknownProperties);
     OPENVINO_ASSERT(compiledModel->inputs()[0].get_element_type() == element_type);

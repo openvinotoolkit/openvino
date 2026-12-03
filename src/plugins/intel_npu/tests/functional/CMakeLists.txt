@@ -39,7 +39,7 @@ ov_add_test_target(
   "${CMAKE_CURRENT_SOURCE_DIR}/internal"
   OBJECT_FILES
   "${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/src/hsm_format/read_write.cpp"
-  "${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/src/hsm_format/blob_sections_registry.cpp"
+  "${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/src/hsm_format/hsm_sections_registry.cpp"
   "${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/src/hsm_format/cre.cpp"
   "${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/src/hsm_format/compiler_schedule_instance_evaluator.cpp"
   "${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/src/hsm_format/compiler_schedules_sections.cpp"

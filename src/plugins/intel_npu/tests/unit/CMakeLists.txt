@@ -50,7 +50,7 @@ ov_add_test_target(
             ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/src/hsm_format/read_write.cpp
             ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/src/hsm_format/batch_size_section.cpp
             ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/src/hsm_format/io_layouts_section.cpp
-            ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/src/hsm_format/blob_sections_registry.cpp
+            ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/src/hsm_format/hsm_sections_registry.cpp
             ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/src/hsm_format/compiler_version_section.cpp
             ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/src/hsm_format/compiler_schedules_sections.cpp
             ${OpenVINO_SOURCE_DIR}/src/plugins/intel_npu/src/plugin/src/hsm_format/encrypted_schedules_flag_section.cpp
@@ -235,7 +235,7 @@ target_sources(${TARGET_NAME} PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/npu/hsm_format/elf_init_schedules_section.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/npu/hsm_format/dynamic_schedule_section.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/npu/hsm_format/cre.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/npu/hsm_format/blob_sections_registry.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/npu/hsm_format/hsm_sections_registry.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/npu/hsm_format/isection.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/npu/hsm_format/read_write.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/npu/hsm_format/utils.cpp

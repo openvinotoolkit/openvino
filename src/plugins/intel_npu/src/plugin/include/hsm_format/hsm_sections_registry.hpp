@@ -26,9 +26,9 @@ namespace intel_npu {
  * volatiliy, a runtime requirements section is never registered in any registry instance. Instead, the requirements can
  * be generated prior to blob writing by using the corresponding method provided in this class.
  */
-class BlobSectionsRegistry final {
+class HSMSectionsRegistry final {
 public:
-    BlobSectionsRegistry();
+    HSMSectionsRegistry();
 
     /**
      * @brief Add a new blob section to the writing queue.

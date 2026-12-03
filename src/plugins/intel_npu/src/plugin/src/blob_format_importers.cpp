@@ -206,14 +206,14 @@ public:
      * @note The "raw" format consists of only one main schedule. Therefore, we return a registry containing just one
      * such section.
      */
-    BlobSectionsRegistry get_blob_sections_registry() override {
+    HSMSectionsRegistry get_hsm_sections_registry() override {
         OPENVINO_ASSERT(m_graph, "Invalid state");
         OPENVINO_ASSERT(m_graph->get_kind() == GraphKind::Weightful,
                         "Only standard, weightful compiler schedules are supported as \"raw blobs\"");
 
-        BlobSectionsRegistry blob_sections_registry;
-        blob_sections_registry.register_section(std::make_shared<ELFMainScheduleSection>(m_graph));
-        return blob_sections_registry;
+        HSMSectionsRegistry hsm_sections_registry;
+        hsm_sections_registry.register_section(std::make_shared<ELFMainScheduleSection>(m_graph));
+        return hsm_sections_registry;
     }
 
 private:
@@ -305,10 +305,10 @@ public:
      * @brief Constructs a blob sections registry that encapsulates the content to be re-exported if requested.
      * @details The sections are built using the content found within the V1 (metadata based) format.
      */
-    BlobSectionsRegistry get_blob_sections_registry() override {
+    HSMSectionsRegistry get_hsm_sections_registry() override {
         OPENVINO_ASSERT(m_graph, "Invalid state");
 
-        BlobSectionsRegistry blob_sections_registry;
+        HSMSectionsRegistry hsm_sections_registry;
 
         // Register the compiler schedules
         const bool encryption_enabled = m_config.has(CACHE_ENCRYPTION_CALLBACKS::key().data()) &&
@@ -318,17 +318,17 @@ public:
 
         switch (m_graph->get_kind()) {
         case GraphKind::Dynamic: {
-            blob_sections_registry.register_section(
+            hsm_sections_registry.register_section(
                 std::make_shared<DynamicScheduleSection>(m_graph, encryption_callback));
             break;
         }
         case GraphKind::Weightless: {
-            blob_sections_registry.register_section(
+            hsm_sections_registry.register_section(
                 std::make_shared<ELFInitSchedulesSection>(m_graph, encryption_callback));
             // break omitted on purpose, since in the weightless case we also need to register a main schedule
         }
         case GraphKind::Weightful: {
-            blob_sections_registry.register_section(
+            hsm_sections_registry.register_section(
                 std::make_shared<ELFMainScheduleSection>(m_graph, encryption_callback));
             break;
         }
@@ -339,26 +339,24 @@ public:
 
         // Miscellaneous
         if (m_batch_size.has_value()) {
-            blob_sections_registry.register_section(std::make_shared<BatchSizeSection>(m_batch_size.value()));
+            hsm_sections_registry.register_section(std::make_shared<BatchSizeSection>(m_batch_size.value()));
         }
 
         const auto layouts = extract_layouts();
         if (layouts.has_value()) {
-            blob_sections_registry.register_section(
-                std::make_shared<IOLayoutsSection>(layouts->first, layouts->second));
+            hsm_sections_registry.register_section(std::make_shared<IOLayoutsSection>(layouts->first, layouts->second));
         }
 
         const auto compiler_version = extract_compiler_version();
         if (compiler_version.has_value()) {
-            blob_sections_registry.register_section(std::make_shared<CompilerVersionSection>(compiler_version.value()));
+            hsm_sections_registry.register_section(std::make_shared<CompilerVersionSection>(compiler_version.value()));
         }
 
         if (encryption_enabled) {
-            blob_sections_registry.register_section(
-                std::make_shared<EncryptedSchedulesFlagSection>(encryption_enabled));
+            hsm_sections_registry.register_section(std::make_shared<EncryptedSchedulesFlagSection>(encryption_enabled));
         }
 
-        return blob_sections_registry;
+        return hsm_sections_registry;
     }
 
 private:
@@ -474,7 +472,7 @@ public:
                                const Config& config)
         : IBlobFormatImporter(original_model, backend, config, Logger("HSMFormatImporter", config.get<LOG_LEVEL>())),
           m_blob_so(blob_so) {
-        std::tie(m_blob_sections_registry, m_runtime_requirements) =
+        std::tie(m_hsm_sections_registry, m_runtime_requirements) =
             hsm::read_from(base_reader, get_section_readers(), {}, create_instance_evaluators(option_helper));
 
         if (!m_runtime_requirements.has_value()) {
@@ -491,16 +489,16 @@ public:
     /**
      * @brief Updates the state of the compiler schedules sections, and then returns the registry.
      */
-    BlobSectionsRegistry get_blob_sections_registry() override {
+    HSMSectionsRegistry get_hsm_sections_registry() override {
         OPENVINO_ASSERT(m_graph, "Invalid state");
 
         // Moving forward, the "Graph" object will manage the ownership of the compiler schedules
         auto elf_main_schedule_section = std::dynamic_pointer_cast<ELFMainScheduleSection>(
-            m_blob_sections_registry.retrieve_unique_section_of_type(SectionTypeCode::ELF_MAIN_SCHEDULE));
+            m_hsm_sections_registry.retrieve_unique_section_of_type(SectionTypeCode::ELF_MAIN_SCHEDULE));
 
         if (elf_main_schedule_section) {
             auto init_schedules_section = std::dynamic_pointer_cast<ELFInitSchedulesSection>(
-                m_blob_sections_registry.retrieve_unique_section_of_type(SectionTypeCode::ELF_INIT_SCHEDULES));
+                m_hsm_sections_registry.retrieve_unique_section_of_type(SectionTypeCode::ELF_INIT_SCHEDULES));
 
             elf_main_schedule_section->set_graph(m_graph);
             if (init_schedules_section) {
@@ -508,11 +506,11 @@ public:
             }
         } else {
             auto dynamic_schedule_section = std::dynamic_pointer_cast<DynamicScheduleSection>(
-                m_blob_sections_registry.retrieve_unique_section_of_type(SectionTypeCode::DYNAMIC_SCHEDULE));
+                m_hsm_sections_registry.retrieve_unique_section_of_type(SectionTypeCode::DYNAMIC_SCHEDULE));
             dynamic_schedule_section->set_graph(m_graph);
         }
 
-        return m_blob_sections_registry;
+        return m_hsm_sections_registry;
     }
 
 private:
@@ -555,18 +553,18 @@ private:
      */
     void verify_valid_sections() {
         const bool has_elf_main_schedule =
-            m_blob_sections_registry.has_section_of_type(SectionTypeCode::ELF_MAIN_SCHEDULE);
+            m_hsm_sections_registry.has_section_of_type(SectionTypeCode::ELF_MAIN_SCHEDULE);
         const bool has_init_schedules =
-            m_blob_sections_registry.has_section_of_type(SectionTypeCode::ELF_INIT_SCHEDULES);
+            m_hsm_sections_registry.has_section_of_type(SectionTypeCode::ELF_INIT_SCHEDULES);
         const bool has_dynamic_schedule =
-            m_blob_sections_registry.has_section_of_type(SectionTypeCode::DYNAMIC_SCHEDULE);
+            m_hsm_sections_registry.has_section_of_type(SectionTypeCode::DYNAMIC_SCHEDULE);
 
         OPENVINO_ASSERT(has_elf_main_schedule || has_dynamic_schedule, MISSING_MAIN_SCHEDULE_MESSAGE);
         OPENVINO_ASSERT((has_elf_main_schedule && !has_dynamic_schedule) ||
                             (has_dynamic_schedule && !has_elf_main_schedule && !has_init_schedules),
                         "Found an unsupported combination of compiler schedules within the blob");
 
-        for (const auto& [section_type, count] : m_blob_sections_registry.get_content_summary()) {
+        for (const auto& [section_type, count] : m_hsm_sections_registry.get_content_summary()) {
             OPENVINO_ASSERT(count <= 1,
                             "Multiple instances of the same section type found inside the blob. This feature is not "
                             "supported yet.");
@@ -583,7 +581,7 @@ private:
      */
     void decrypt_schedules() override {
         const auto encrypted_schedules_flag_section = std::dynamic_pointer_cast<EncryptedSchedulesFlagSection>(
-            m_blob_sections_registry.retrieve_unique_section_of_type(SectionTypeCode::ENCRYPTED_SCHEDULES_FLAG));
+            m_hsm_sections_registry.retrieve_unique_section_of_type(SectionTypeCode::ENCRYPTED_SCHEDULES_FLAG));
         const bool is_payload_encrypted =
             encrypted_schedules_flag_section ? encrypted_schedules_flag_section->get_flag() : false;
         if (!is_payload_encrypted) {
@@ -599,7 +597,7 @@ private:
             m_config.get<CACHE_ENCRYPTION_CALLBACKS>().decrypt;
 
         auto dynamic_schedule_section = std::dynamic_pointer_cast<DynamicScheduleSection>(
-            m_blob_sections_registry.retrieve_unique_section_of_type(SectionTypeCode::DYNAMIC_SCHEDULE));
+            m_hsm_sections_registry.retrieve_unique_section_of_type(SectionTypeCode::DYNAMIC_SCHEDULE));
         if (dynamic_schedule_section) {
             m_logger.debug("Decrypting the dynamic compiler schedule");
             dynamic_schedule_section->decrypt(decryption_callback);
@@ -607,14 +605,14 @@ private:
         }
 
         auto main_schedule_section = std::dynamic_pointer_cast<ELFMainScheduleSection>(
-            m_blob_sections_registry.retrieve_unique_section_of_type(SectionTypeCode::ELF_MAIN_SCHEDULE));
+            m_hsm_sections_registry.retrieve_unique_section_of_type(SectionTypeCode::ELF_MAIN_SCHEDULE));
         OPENVINO_ASSERT(main_schedule_section, MISSING_MAIN_SCHEDULE_MESSAGE);
 
         m_logger.debug("Decrypting the compiler main schedule");
         main_schedule_section->decrypt(decryption_callback);
 
         auto init_schedules_section = std::dynamic_pointer_cast<ELFInitSchedulesSection>(
-            m_blob_sections_registry.retrieve_unique_section_of_type(SectionTypeCode::ELF_INIT_SCHEDULES));
+            m_hsm_sections_registry.retrieve_unique_section_of_type(SectionTypeCode::ELF_INIT_SCHEDULES));
         if (init_schedules_section) {
             m_logger.debug("Decrypting the compiler init schedules");
             init_schedules_section->decrypt(decryption_callback);
@@ -623,7 +621,7 @@ private:
 
     ov::Tensor extract_main_schedule() const override {
         const auto main_schedule_section = std::dynamic_pointer_cast<ELFMainScheduleSection>(
-            m_blob_sections_registry.retrieve_unique_section_of_type(SectionTypeCode::ELF_MAIN_SCHEDULE));
+            m_hsm_sections_registry.retrieve_unique_section_of_type(SectionTypeCode::ELF_MAIN_SCHEDULE));
         if (main_schedule_section) {
             // If `import_model(ov::Tensor)` was called, then the shared object corresponds to the tensor that we want
             // to keep alive. Otherwise, it's just a nullptr.
@@ -631,14 +629,14 @@ private:
         }
 
         const auto dynamic_schedule_section = std::dynamic_pointer_cast<DynamicScheduleSection>(
-            m_blob_sections_registry.retrieve_unique_section_of_type(SectionTypeCode::DYNAMIC_SCHEDULE));
+            m_hsm_sections_registry.retrieve_unique_section_of_type(SectionTypeCode::DYNAMIC_SCHEDULE));
         OPENVINO_ASSERT(dynamic_schedule_section, MISSING_MAIN_SCHEDULE_MESSAGE);
         return ov::Tensor(dynamic_schedule_section->get_schedule(), m_blob_so);
     }
 
     std::optional<std::vector<ov::Tensor>> extract_init_schedules() const override {
         const auto init_schedules_section = std::dynamic_pointer_cast<ELFInitSchedulesSection>(
-            m_blob_sections_registry.retrieve_unique_section_of_type(SectionTypeCode::ELF_INIT_SCHEDULES));
+            m_hsm_sections_registry.retrieve_unique_section_of_type(SectionTypeCode::ELF_INIT_SCHEDULES));
         if (!init_schedules_section) {
             return std::nullopt;
         }
@@ -655,14 +653,14 @@ private:
 
     std::optional<int64_t> extract_batch_size() const override {
         const auto batch_size_section = std::dynamic_pointer_cast<BatchSizeSection>(
-            m_blob_sections_registry.retrieve_unique_section_of_type(SectionTypeCode::BATCH_SIZE));
+            m_hsm_sections_registry.retrieve_unique_section_of_type(SectionTypeCode::BATCH_SIZE));
 
         return batch_size_section ? std::make_optional<>(batch_size_section->get_batch_size()) : std::nullopt;
     }
 
     std::optional<std::pair<std::vector<ov::Layout>, std::vector<ov::Layout>>> extract_layouts() const override {
         const auto io_layouts_section = std::dynamic_pointer_cast<IOLayoutsSection>(
-            m_blob_sections_registry.retrieve_unique_section_of_type(SectionTypeCode::IO_LAYOUTS));
+            m_hsm_sections_registry.retrieve_unique_section_of_type(SectionTypeCode::IO_LAYOUTS));
 
         return io_layouts_section ? std::make_optional<>(std::make_pair<>(io_layouts_section->get_input_layouts(),
                                                                           io_layouts_section->get_output_layouts()))
@@ -671,7 +669,7 @@ private:
 
     std::optional<uint32_t> extract_compiler_version() const override {
         const auto compiler_version_section = std::dynamic_pointer_cast<CompilerVersionSection>(
-            m_blob_sections_registry.retrieve_unique_section_of_type(SectionTypeCode::COMPILER_VERSION));
+            m_hsm_sections_registry.retrieve_unique_section_of_type(SectionTypeCode::COMPILER_VERSION));
 
         return compiler_version_section ? std::make_optional<>(compiler_version_section->get_compiler_version())
                                         : std::nullopt;
@@ -706,15 +704,15 @@ private:
     }
 
     std::optional<BlobType> extract_blob_type() const override {
-        if (m_blob_sections_registry.has_section_of_type(SectionTypeCode::ELF_MAIN_SCHEDULE)) {
+        if (m_hsm_sections_registry.has_section_of_type(SectionTypeCode::ELF_MAIN_SCHEDULE)) {
             return BlobType::ELF;
         }
 
-        OPENVINO_ASSERT(m_blob_sections_registry.has_section_of_type(SectionTypeCode::DYNAMIC_SCHEDULE));
+        OPENVINO_ASSERT(m_hsm_sections_registry.has_section_of_type(SectionTypeCode::DYNAMIC_SCHEDULE));
         return BlobType::BYTECODE;
     }
 
-    BlobSectionsRegistry m_blob_sections_registry;
+    HSMSectionsRegistry m_hsm_sections_registry;
     std::optional<RuntimeRequirements> m_runtime_requirements;
     std::shared_ptr<void> m_blob_so;
 };

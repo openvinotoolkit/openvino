@@ -105,10 +105,10 @@ protected:
 
 private:
     // Access required to set the section ID
-    friend class BlobSectionsRegistry;
+    friend class HSMSectionsRegistry;
 
     /**
-     * @note Only BlobSectionsRegistry should be allowed to manipulate the section ID. This is because the instance ID
+     * @note Only HSMSectionsRegistry should be allowed to manipulate the section ID. This is because the instance ID
      * denotes, by convention, the order in which the sections of the given type have been registered within the writing
      * queue.
      */

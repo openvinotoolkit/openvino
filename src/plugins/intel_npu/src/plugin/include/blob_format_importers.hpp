@@ -9,7 +9,7 @@
 
 #include "blob_source.hpp"
 #include "compiler_option_support_helper.hpp"
-#include "hsm_format/blob_sections_registry.hpp"
+#include "hsm_format/hsm_sections_registry.hpp"
 #include "intel_npu/common/igraph.hpp"
 #include "intel_npu/common/npu.hpp"
 #include "intel_npu/config/config.hpp"
@@ -70,10 +70,10 @@ public:
     std::shared_ptr<ov::Model> create_dummy_model() const;
 
     /**
-     * @brief Creates a new @ref BlobSectionsRegistry using the data parsed from the blob. The @ref BlobSectionsRegistry
+     * @brief Creates a new @ref HSMSectionsRegistry using the data parsed from the blob. The @ref HSMSectionsRegistry
      * can later be used to re-export the blob.
      */
-    virtual BlobSectionsRegistry get_blob_sections_registry() = 0;
+    virtual HSMSectionsRegistry get_hsm_sections_registry() = 0;
 
     Config get_config() const;
 

@@ -5,8 +5,8 @@
 #include <gtest/gtest.h>
 
 #include "common_test_utils/test_assertions.hpp"
-#include "hsm_format/blob_sections_registry.hpp"
 #include "hsm_format/compiler_schedules_sections.hpp"
+#include "hsm_format/hsm_sections_registry.hpp"
 #include "hsm_format/section_type.hpp"
 #include "intel_npu/utils/utils.hpp"
 #include "openvino/runtime/hsm_deferred_writer.hpp"
@@ -85,7 +85,7 @@ TEST_F(DynamicScheduleSectionTest, CompatibilityReqsSubexpression) {
     std::shared_ptr<DynamicScheduleSection> section1 = create_section_using_dummy_content();
     OV_EXPECT_THROW(section1->get_cre_tokens({}), ov::Exception, _);
 
-    BlobSectionsRegistry registry;
+    HSMSectionsRegistry registry;
     registry.register_section(section1);
     std::vector<std::shared_ptr<CREToken>> requirements = section1->get_cre_tokens({});
     ASSERT_EQ(requirements.size(), 2);

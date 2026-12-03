@@ -4,7 +4,7 @@
 
 #pragma once
 
-#include "hsm_format/blob_sections_registry.hpp"
+#include "hsm_format/hsm_sections_registry.hpp"
 #include "intel_npu/utils/logger/logger.hpp"
 #include "openvino/runtime/hsm_reader.hpp"
 
@@ -27,7 +27,7 @@ namespace intel_npu::hsm {
  * @return A blob sections registry containing all sections parsed during the call. If a runtime requirements section
  * was found and evaluated, then the call will also return the runtime requirements object.
  */
-std::pair<BlobSectionsRegistry, std::optional<RuntimeRequirements>> read_from(
+std::pair<HSMSectionsRegistry, std::optional<RuntimeRequirements>> read_from(
     ov::runtime::hsm::Reader& base_reader,
     const std::unordered_map<SectionType, ov::runtime::hsm::SectionDecoder<std::shared_ptr<ISection>>>& readers,
     const std::unordered_map<SectionType, std::shared_ptr<ISectionTypeEvaluator>>& type_evaluators,
@@ -37,6 +37,6 @@ std::pair<BlobSectionsRegistry, std::optional<RuntimeRequirements>> read_from(
  * @brief Writes all sections found in the registry and their runtime requirements to the provided stream using the HSM
  * format.
  */
-void write_to(std::ostream& stream, const BlobSectionsRegistry& blob_sections_registry);
+void write_to(std::ostream& stream, const HSMSectionsRegistry& hsm_sections_registry);
 
 }  // namespace intel_npu::hsm

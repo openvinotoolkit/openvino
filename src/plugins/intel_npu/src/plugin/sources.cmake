@@ -9,7 +9,7 @@ set(SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/include/hsm_format/encrypted_schedules_flag_section.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/include/hsm_format/io_layouts_section.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/include/hsm_format/read_write.hpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/include/hsm_format/blob_sections_registry.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/include/hsm_format/hsm_sections_registry.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/include/hsm_format/cre_token.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/include/hsm_format/cre.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/include/hsm_format/isection_instance_evaluator.hpp
@@ -36,7 +36,7 @@ set(SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/include/runtime_requirements_validation.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/include/transformations.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/hsm_format/batch_size_section.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/hsm_format/blob_sections_registry.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/hsm_format/hsm_sections_registry.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/hsm_format/cre.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/hsm_format/compiler_schedules_sections.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/hsm_format/compiler_schedule_instance_evaluator.cpp

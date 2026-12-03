@@ -81,7 +81,7 @@ void parse_section(
     ov::runtime::hsm::Reader& base_reader,
     const std::unordered_map<SectionType, ov::runtime::hsm::SectionDecoder<std::shared_ptr<ISection>>>& section_readers,
     const ov::runtime::hsm::ManifestEntry& manifest_entry,
-    BlobSectionsRegistry& registry,
+    HSMSectionsRegistry& registry,
     const SectionType& section_type,
     const SectionID& section_id,
     const bool is_mandatory,
@@ -124,7 +124,7 @@ void parse_section(
 
 namespace intel_npu::hsm {
 
-std::pair<BlobSectionsRegistry, std::optional<RuntimeRequirements>> read_from(
+std::pair<HSMSectionsRegistry, std::optional<RuntimeRequirements>> read_from(
     ov::runtime::hsm::Reader& base_reader,
     const std::unordered_map<SectionType, ov::runtime::hsm::SectionDecoder<std::shared_ptr<ISection>>>& section_readers,
     const std::unordered_map<SectionType, std::shared_ptr<ISectionTypeEvaluator>>& type_evaluators,
@@ -156,7 +156,7 @@ std::pair<BlobSectionsRegistry, std::optional<RuntimeRequirements>> read_from(
             "compatibility checks");
     }
 
-    BlobSectionsRegistry registry;
+    HSMSectionsRegistry registry;
 
     for (const ov::runtime::hsm::ManifestEntry& manifest_entry : base_reader.entries()) {
         if (manifest_entry.tag.id() == static_cast<uint32_t>(SectionTypeCode::RUNTIME_REQUIREMENTS)) {
@@ -271,7 +271,7 @@ std::pair<BlobSectionsRegistry, std::optional<RuntimeRequirements>> read_from(
     return std::make_pair(registry, runtime_requirements);
 }
 
-void write_to(std::ostream& stream, const BlobSectionsRegistry& blob_sections_registry) {
+void write_to(std::ostream& stream, const HSMSectionsRegistry& hsm_sections_registry) {
     OV_ITT_SCOPED_TASK(itt::domains::NPUPlugin, "hsm::write");
     const Logger logger("HSMWriter", Logger::global().level());
     logger.debug("Writing into stream using the HSM format");
@@ -279,14 +279,14 @@ void write_to(std::ostream& stream, const BlobSectionsRegistry& blob_sections_re
     auto deferred_writer = ov::runtime::hsm::DeferredWriter::open(stream);
     OPENVINO_ASSERT(deferred_writer.has_value(), "Cannot export in HSM format: the output stream must be seekable.");
 
-    const auto runtime_requirements_section = blob_sections_registry.build_runtime_requirements_section();
+    const auto runtime_requirements_section = hsm_sections_registry.build_runtime_requirements_section();
     OPENVINO_ASSERT(deferred_writer->add_section(ov::runtime::hsm::npu_device_id,
                                                  build_section_tag(runtime_requirements_section),
                                                  runtime_requirements_section,
                                                  runtime_requirements_section->get_alignment()),
                     "Failed to add the runtime requirements section");
 
-    const std::vector<std::shared_ptr<ISection>>& write_queue = blob_sections_registry.get_write_queue();
+    const std::vector<std::shared_ptr<ISection>>& write_queue = hsm_sections_registry.get_write_queue();
     for (const auto& section : write_queue) {
         OPENVINO_ASSERT(section->get_id().has_value());
 

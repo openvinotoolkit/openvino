@@ -18,19 +18,19 @@ namespace {
 using namespace intel_npu;
 
 /**
- * @note @p blobSectionsRegistry was made a copy on purpose, to prevent data races. The same registry is being held by
+ * @note @p HSMSectionsRegistry was made a copy on purpose, to prevent data races. The same registry is being held by
  * @ref CompiledModel .
  */
-std::string buildRuntimeRequirements(BlobSectionsRegistry blobSectionsRegistry,
+std::string buildRuntimeRequirements(HSMSectionsRegistry HSMSectionsRegistry,
                                      const Config& config,
                                      const Logger& logger) {
     // First update encryption flag section within the registry according to the content of the config
-    sync_encryption_callbacks(blobSectionsRegistry, config);
+    sync_encryption_callbacks(HSMSectionsRegistry, config);
 
     // All the code needed to serialize the requirements is found inside "RuntimeRequirementsSection::encode".
     // Therefore, we'll build a RuntimeRequirementsSection and use it for convenience.
-    const auto section = std::dynamic_pointer_cast<RuntimeRequirementsSection>(
-        blobSectionsRegistry.build_runtime_requirements_section());
+    const auto section =
+        std::dynamic_pointer_cast<RuntimeRequirementsSection>(HSMSectionsRegistry.build_runtime_requirements_section());
 
     std::ostringstream result_stream;
     section->encode([&result_stream](ov::util::MemoryView data) {
@@ -52,12 +52,12 @@ CompiledModelPropertyManager::CompiledModelPropertyManager(const Config& config,
                                                            const ov::AnyMap& properties,
                                                            const std::shared_ptr<IDevice>& device,
                                                            const std::shared_ptr<IGraph>& graph,
-                                                           const BlobSectionsRegistry& blobSectionsRegistry,
+                                                           const HSMSectionsRegistry& HSMSectionsRegistry,
                                                            Logger& logger)
     : _config(config),
       _device(device),
       _graph(graph),
-      _blobSectionsRegistry(blobSectionsRegistry),
+      _HSMSectionsRegistry(HSMSectionsRegistry),
       _logger(logger) {
     registerProperties();
 
@@ -337,13 +337,13 @@ void CompiledModelPropertyManager::registerProperties() {
             return _graph != nullptr && _graph->get_compatibility_descriptor().has_value();
         },
         [this](const ov::AnyMap&) {
-            return ov::Any(buildRuntimeRequirements(_blobSectionsRegistry, _config, _logger));
+            return ov::Any(buildRuntimeRequirements(_HSMSectionsRegistry, _config, _logger));
         },
         readOnlySetter);
     // clang-format on
 }
 
-void sync_encryption_callbacks(BlobSectionsRegistry& blobSectionsRegistry, const Config& config) {
+void sync_encryption_callbacks(HSMSectionsRegistry& HSMSectionsRegistry, const Config& config) {
     std::function<std::string(const std::string&)> encryptionCallback = nullptr;
     if (config.has(CACHE_ENCRYPTION_CALLBACKS::key().data())) {
         encryptionCallback = config.get<CACHE_ENCRYPTION_CALLBACKS>().encrypt;
@@ -351,7 +351,7 @@ void sync_encryption_callbacks(BlobSectionsRegistry& blobSectionsRegistry, const
 
     // First update the section within the registry
     const std::shared_ptr<ISection> section =
-        blobSectionsRegistry.retrieve_unique_section_of_type(SectionTypeCode::ENCRYPTED_SCHEDULES_FLAG);
+        HSMSectionsRegistry.retrieve_unique_section_of_type(SectionTypeCode::ENCRYPTED_SCHEDULES_FLAG);
     std::shared_ptr<EncryptedSchedulesFlagSection> casted_section;
     if (section) {
         casted_section = std::dynamic_pointer_cast<EncryptedSchedulesFlagSection>(section);
@@ -361,17 +361,17 @@ void sync_encryption_callbacks(BlobSectionsRegistry& blobSectionsRegistry, const
     } else {
         // Although registering the section is not neccessary in the "false" case, we do so for the sake of consistency.
         // This allows blobs to be "diff-equal" in both unencrypted scenarios.
-        blobSectionsRegistry.register_section(
+        HSMSectionsRegistry.register_section(
             std::make_shared<EncryptedSchedulesFlagSection>(encryptionCallback != nullptr));
     }
 
     // Then update the encryption callback within the compiler schedule section(s)
     auto elfMainScheduleSection = std::dynamic_pointer_cast<ELFMainScheduleSection>(
-        blobSectionsRegistry.retrieve_unique_section_of_type(SectionTypeCode::ELF_MAIN_SCHEDULE));
+        HSMSectionsRegistry.retrieve_unique_section_of_type(SectionTypeCode::ELF_MAIN_SCHEDULE));
 
     if (elfMainScheduleSection) {
         auto initSchedulesSection = std::dynamic_pointer_cast<ELFInitSchedulesSection>(
-            blobSectionsRegistry.retrieve_unique_section_of_type(SectionTypeCode::ELF_INIT_SCHEDULES));
+            HSMSectionsRegistry.retrieve_unique_section_of_type(SectionTypeCode::ELF_INIT_SCHEDULES));
 
         elfMainScheduleSection->set_encryption_callback(encryptionCallback);
         if (initSchedulesSection) {
@@ -379,7 +379,7 @@ void sync_encryption_callbacks(BlobSectionsRegistry& blobSectionsRegistry, const
         }
     } else {
         auto dynamicScheduleSection = std::dynamic_pointer_cast<DynamicScheduleSection>(
-            blobSectionsRegistry.retrieve_unique_section_of_type(SectionTypeCode::DYNAMIC_SCHEDULE));
+            HSMSectionsRegistry.retrieve_unique_section_of_type(SectionTypeCode::DYNAMIC_SCHEDULE));
         dynamicScheduleSection->set_encryption_callback(encryptionCallback);
     }
 }

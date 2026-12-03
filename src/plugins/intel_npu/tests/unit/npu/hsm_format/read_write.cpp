@@ -82,7 +82,7 @@ ov::runtime::hsm::SectionTagReserved build_section_tag(const std::shared_ptr<ISe
 using HSMWriteFailure = ::testing::Test;
 
 TEST_F(HSMWriteFailure, WriteInvalidStream) {
-    BlobSectionsRegistry sections_registry;
+    HSMSectionsRegistry sections_registry;
     std::stringstream stream;
     stream.seekg(1);
     OV_EXPECT_THROW(hsm::write_to(stream, sections_registry), ov::Exception, _);
@@ -127,7 +127,7 @@ protected:
 
     bool use_tensor_source;
     std::stringstream stream;
-    BlobSectionsRegistry sections_registry;
+    HSMSectionsRegistry sections_registry;
     std::shared_ptr<BatchSizeSection> batch_size_section_1;
     std::shared_ptr<BatchSizeSection> batch_size_section_2;
     std::shared_ptr<CompilerVersionSection> compiler_version_section;
@@ -228,7 +228,7 @@ TEST_P(HSMReadWriteTest, OptionalSectionsIfMissingRuntimeRequirements) {
     ASSERT_FALSE(deferred_writer->finalize());
 
     ov::runtime::hsm::Reader base_reader = create_base_reader(stream, use_tensor_source);
-    BlobSectionsRegistry resulted_registry;
+    HSMSectionsRegistry resulted_registry;
     std::optional<RuntimeRequirements> runtime_requirements;
     OV_ASSERT_NO_THROW(std::tie(resulted_registry, runtime_requirements) =
                            hsm::read_from(base_reader, section_readers, type_evaluators, instance_evaluators));
@@ -254,7 +254,7 @@ TEST_P(HSMReadWriteTest, OptionalSectionsIfIncompatibleRuntimeRequirements) {
     ASSERT_FALSE(deferred_writer->finalize());
 
     ov::runtime::hsm::Reader base_reader = create_base_reader(stream, use_tensor_source);
-    BlobSectionsRegistry resulted_registry;
+    HSMSectionsRegistry resulted_registry;
     std::optional<RuntimeRequirements> runtime_requirements;
     OV_ASSERT_NO_THROW(std::tie(resulted_registry, runtime_requirements) =
                            hsm::read_from(base_reader, section_readers, type_evaluators, instance_evaluators));
@@ -343,7 +343,7 @@ TEST_P(HSMReadWriteTest, UnsupportedSectionInstanceSkipped) {
     hsm::write_to(stream, sections_registry);
 
     ov::runtime::hsm::Reader base_reader = create_base_reader(stream, use_tensor_source);
-    BlobSectionsRegistry registry;
+    HSMSectionsRegistry registry;
     std::optional<RuntimeRequirements> runtime_requirements;
     OV_ASSERT_NO_THROW(std::tie(registry, runtime_requirements) =
                            hsm::read_from(base_reader, section_readers, type_evaluators, instance_evaluators));
@@ -368,7 +368,7 @@ TEST_P(HSMReadWriteTest, UnsupportedSectionTypeSkipped) {
     hsm::write_to(stream, sections_registry);
 
     ov::runtime::hsm::Reader base_reader = create_base_reader(stream, use_tensor_source);
-    BlobSectionsRegistry registry;
+    HSMSectionsRegistry registry;
     std::optional<RuntimeRequirements> runtime_requirements;
     OV_ASSERT_NO_THROW(std::tie(registry, runtime_requirements) =
                            hsm::read_from(base_reader, section_readers, type_evaluators, instance_evaluators));
@@ -409,7 +409,7 @@ TEST_P(HSMReadWriteTest, OptionalSectionParsingFailure) {
         return std::nullopt;
     };
     ov::runtime::hsm::Reader base_reader = create_base_reader(stream, use_tensor_source);
-    BlobSectionsRegistry registry;
+    HSMSectionsRegistry registry;
     std::optional<RuntimeRequirements> runtime_requirements;
     OV_ASSERT_NO_THROW(std::tie(registry, runtime_requirements) =
                            hsm::read_from(base_reader, section_readers, type_evaluators, instance_evaluators));

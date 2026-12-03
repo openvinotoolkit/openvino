@@ -494,7 +494,7 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
         OPENVINO_THROW("NPU plugin: got an unexpected exception from compiler");
     }
 
-    BlobSectionsRegistry blobSectionsRegistry;
+    HSMSectionsRegistry HSMSectionsRegistry;
     std::optional<int64_t> batch = std::nullopt;
     if (originalBatch.has_value() && successfullyDebatched) {
         batch = originalBatch.value().is_static() ? originalBatch.value().get_length() : utils::DYNAMIC_BATCH_SIZE;
@@ -503,7 +503,7 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
             graph->set_batch_size(batch.value());
         }
 
-        blobSectionsRegistry.register_section(std::make_shared<BatchSizeSection>(batch.value()));
+        HSMSectionsRegistry.register_section(std::make_shared<BatchSizeSection>(batch.value()));
     }
 
     if (localConfig.has(CACHE_ENCRYPTION_CALLBACKS::key().data()) &&
@@ -513,8 +513,7 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
                         "will be disabled.");
     }
 
-    blobSectionsRegistry.register_section(
-        std::make_shared<CompilerVersionSection>(localConfig.get<COMPILER_VERSION>()));
+    HSMSectionsRegistry.register_section(std::make_shared<CompilerVersionSection>(localConfig.get<COMPILER_VERSION>()));
 
     std::shared_ptr<ov::ICompiledModel> compiledModel;
     try {
@@ -522,7 +521,7 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
                                                         shared_from_this(),
                                                         device,
                                                         graph,
-                                                        std::move(blobSectionsRegistry),
+                                                        std::move(HSMSectionsRegistry),
                                                         localConfig,
                                                         unknownProperties);
     } catch (const std::exception& ex) {
@@ -646,7 +645,7 @@ std::shared_ptr<ov::ICompiledModel> Plugin::import_model(BlobSource& blobSource,
                                            shared_from_this(),
                                            device,
                                            graph,
-                                           blobFormatImporter->get_blob_sections_registry(),
+                                           blobFormatImporter->get_hsm_sections_registry(),
                                            blobFormatImporter->get_config(),
                                            unknownProperties);
 }
