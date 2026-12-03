@@ -1303,6 +1303,34 @@ INSTANTIATE_TEST_SUITE_P(smoke_paged_attention_gqa_multi_tokens, paged_attention
     make_gqa_multi_tokens_params({{8, 1500}}, 28, 4, 128),
     make_gqa_multi_tokens_params({{5, 2700}}, 14, 2, 64, ov::element::i8, ov::internal::CacheQuantMode::BY_CHANNEL),
 
+    // Every KV group size that does not divide 8 with every cache format; each group size and each format see head
+    // sizes 64, 128 and 256. Also covers odd token counts, partition crossings and partially filled last blocks.
+    make_gqa_multi_tokens_params({{11, 1000}}, 12, 4, 256),
+    make_gqa_multi_tokens_params({{16, 250}}, 6, 2, 64, ov::element::i8, ov::internal::CacheQuantMode::BY_TOKEN),
+    make_gqa_multi_tokens_params({{5, 2800}}, 24, 8, 128, ov::element::i8, ov::internal::CacheQuantMode::BY_CHANNEL),
+    make_gqa_multi_tokens_params({{16, 1500}, {3, 4000}, {1, 33}}, 12, 4, 256, ov::element::u4, ov::internal::CacheQuantMode::BY_CHANNEL),
+    make_gqa_multi_tokens_params({{9, 900}}, 6, 2, 64, ov::element::u4, ov::internal::CacheQuantMode::BY_TOKEN),
+    make_gqa_multi_tokens_params({{13, 513}}, 10, 2, 64),
+    make_gqa_multi_tokens_params({{16, 1000}, {2, 60}}, 20, 4, 128, ov::element::i8, ov::internal::CacheQuantMode::BY_TOKEN),
+    make_gqa_multi_tokens_params({{4, 4200}}, 10, 2, 256, ov::element::i8, ov::internal::CacheQuantMode::BY_CHANNEL),
+    make_gqa_multi_tokens_params({{8, 1100}}, 20, 4, 128, ov::element::u4, ov::internal::CacheQuantMode::BY_CHANNEL),
+    make_gqa_multi_tokens_params({{16, 255}}, 10, 2, 256, ov::element::u4, ov::internal::CacheQuantMode::BY_TOKEN),
+    make_gqa_multi_tokens_params({{16, 249}}, 12, 2, 128),
+    make_gqa_multi_tokens_params({{7, 1900}}, 24, 4, 256, ov::element::i8, ov::internal::CacheQuantMode::BY_TOKEN),
+    make_gqa_multi_tokens_params({{12, 700}, {16, 20}, {1, 900}}, 12, 2, 64, ov::element::i8, ov::internal::CacheQuantMode::BY_CHANNEL),
+    make_gqa_multi_tokens_params({{8, 2000}}, 24, 4, 256, ov::element::u4, ov::internal::CacheQuantMode::BY_CHANNEL),
+    make_gqa_multi_tokens_params({{16, 3000}}, 24, 4, 256, ov::element::u4, ov::internal::CacheQuantMode::BY_CHANNEL),
+    make_gqa_multi_tokens_params({{3, 7500}}, 12, 2, 128, ov::element::u4, ov::internal::CacheQuantMode::BY_TOKEN),
+    make_gqa_multi_tokens_params({{16, 333}}, 14, 2, 256),
+    make_gqa_multi_tokens_params({{6, 1900}}, 28, 4, 64, ov::element::i8, ov::internal::CacheQuantMode::BY_TOKEN),
+    make_gqa_multi_tokens_params({{2, 17000}}, 14, 2, 128, ov::element::i8, ov::internal::CacheQuantMode::BY_CHANNEL),
+    make_gqa_multi_tokens_params({{10, 700}, {4, 260}}, 28, 4, 64, ov::element::u4, ov::internal::CacheQuantMode::BY_CHANNEL),
+    make_gqa_multi_tokens_params({{15, 600}}, 14, 2, 256, ov::element::u4, ov::internal::CacheQuantMode::BY_TOKEN),
+    with_qq_bias(make_gqa_multi_tokens_params({{8, 1500}}, 24, 4, 256, ov::element::u4, ov::internal::CacheQuantMode::BY_CHANNEL), make_tree_qq_bias({8})),
+    with_sliding_window(make_gqa_multi_tokens_params({{16, 900}}, 28, 4, 128), 300),
+    with_dynamic_paddings(make_gqa_multi_tokens_params({{12, 800}}, 10, 2, 128)),
+    with_token_type_ids(make_gqa_multi_tokens_params({{16, 600}}, 24, 4, 256), dflash_token_types({{8, 8}})),
+
     // Last KV block partially filled (context % 16 != 0) in single and multiple partitions, per cache format
     make_gqa_multi_tokens_params({{8, 35}}, 8, 2, 128),
     make_gqa_multi_tokens_params({{8, 35}}, 8, 2, 128, ov::element::i8, ov::internal::CacheQuantMode::BY_TOKEN),
@@ -1361,7 +1389,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_paged_attention_gqa_multi_tokens_accuracy, paged_
     make_gqa_multi_tokens_params({{8, 256}}, 8, 2, 128),
     make_gqa_multi_tokens_params({{8, 257}}, 8, 2, 128),
 
-    // GQA ratios: group 2/4/8 (DPAS tile) and group 3 (fallback)
+    // GQA ratios: group 2/4/8 and group 3 (fallback for this context)
     make_gqa_multi_tokens_params({{8, 300}}, 16, 8, 128),
     make_gqa_multi_tokens_params({{8, 300}}, 16, 4, 128),
     make_gqa_multi_tokens_params({{8, 300}}, 32, 8, 64),
