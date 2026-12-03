@@ -74,6 +74,36 @@ inline unsigned highest_bit(uint64_t v) {
 
 }  // namespace
 
+namespace {
+// S1' review I-3: ancestor bitmap + G of the solver may not grow without bound (about 43 MB at N=15113, N^2 / 6 bytes); above this the full
+// enumeration (equal by the Debug equality check) is used instead of risking bad_alloc.
+constexpr size_t kSolverMemoryBudgetBytes = size_t{256} << 20;
+size_t g_solver_budget_override = 0;  // test hook (Debug only writers); 0 = default
+}  // namespace
+
+size_t solver_matrix_bytes(size_t n) {
+    const size_t words = n / 64 + 1;
+    size_t g_words = 0;
+    for (size_t m = 0; m < n; ++m) {
+        g_words += (m + 63) / 64;
+    }
+    return (n * words + g_words) * sizeof(uint64_t);
+}
+
+bool solver_exceeds_budget(size_t n, size_t budget_bytes) {
+    return solver_matrix_bytes(n) > budget_bytes;
+}
+
+size_t solver_budget_bytes() {
+    return g_solver_budget_override != 0 ? g_solver_budget_override : kSolverMemoryBudgetBytes;
+}
+
+#ifndef NDEBUG
+void set_solver_budget_for_test(size_t budget_bytes) {
+    g_solver_budget_override = budget_bytes;
+}
+#endif
+
 bool solve(const graph& g, const blocked_fn& blocked, solution& sol, solve_stats& st, std::string& why) {
     using clock = std::chrono::steady_clock;
     const size_t n = g.n;
@@ -498,6 +528,12 @@ public:
 #endif
         using clock = std::chrono::steady_clock;
         const size_t n = order.size();
+        if (oooq_fixpoint::solver_exceeds_budget(n, oooq_fixpoint::solver_budget_bytes())) {
+            // reported through oooq_prune_stats::why_not (census) and the verbose log; Release has no warning macro
+            why = "solver memory budget exceeded: N=" + std::to_string(n) + " needs " + std::to_string(oooq_fixpoint::solver_matrix_bytes(n)) +
+                  " bytes, budget " + std::to_string(oooq_fixpoint::solver_budget_bytes());
+            return false;
+        }
         std::unordered_map<const program_node*, unsigned> idx;
         idx.reserve(n * 2);
         for (size_t i = 0; i < n; ++i) {

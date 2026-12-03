@@ -962,6 +962,54 @@ TEST(oooq_unified_fixpoint, filter_override_falls_back_to_the_full_enumeration) 
     EXPECT_NE(fast.stats.why_not.find("override"), std::string::npos) << fast.stats.why_not;
 }
 
+// S1' review I-3: the memory budget predicate (compiled in Release too).
+TEST(oooq_unified_fixpoint, solver_budget_predicate) {
+    EXPECT_EQ(oooq_fixpoint::solver_matrix_bytes(0), 0u);
+    // n = 64: anc = 64 x 2 words, G = sum_{m<64} 1 word minus the m = 0 row = 63 words
+    EXPECT_EQ(oooq_fixpoint::solver_matrix_bytes(64), (64u * 2u + 63u) * 8u);
+    // monotone and quadratic: doubling n roughly quadruples the bytes
+    const size_t b1 = oooq_fixpoint::solver_matrix_bytes(10000), b2 = oooq_fixpoint::solver_matrix_bytes(20000);
+    EXPECT_GT(b2, b1 * 3);
+    EXPECT_LT(b2, b1 * 5);
+    // N = 15113 (SeedVR2 scale) is well inside the 256 MiB default; about 43 MB
+    const size_t n15k = oooq_fixpoint::solver_matrix_bytes(15113);
+    EXPECT_GT(n15k, size_t{40} << 20);
+    EXPECT_LT(n15k, size_t{46} << 20);
+    EXPECT_FALSE(oooq_fixpoint::solver_exceeds_budget(15113, oooq_fixpoint::solver_budget_bytes()));
+    EXPECT_EQ(oooq_fixpoint::solver_budget_bytes(), size_t{256} << 20);
+    EXPECT_TRUE(oooq_fixpoint::solver_exceeds_budget(40000, oooq_fixpoint::solver_budget_bytes()));
+    // strict comparison
+    EXPECT_FALSE(oooq_fixpoint::solver_exceeds_budget(64, oooq_fixpoint::solver_matrix_bytes(64)));
+    EXPECT_TRUE(oooq_fixpoint::solver_exceeds_budget(64, oooq_fixpoint::solver_matrix_bytes(64) - 1));
+}
+
+#ifndef NDEBUG
+// S1' review I-3: with the budget lowered the pruner declines (reason in why_not) and the full enumeration produces exactly the solver's restrictions.
+TEST(oooq_unified_fixpoint, over_budget_falls_back_to_the_full_enumeration_with_identical_restrictions) {
+    auto& eng = get_test_engine();
+    if (!ocl_only(eng))
+        GTEST_SKIP() << "the interval pool requires the OCL backend (uncovered)";
+    struct budget_guard {
+        explicit budget_guard(size_t b) { oooq_fixpoint::set_solver_budget_for_test(b); }
+        ~budget_guard() { oooq_fixpoint::set_solver_budget_for_test(0); }
+    };
+    for (uint64_t seed : {5ULL, 9ULL, 21ULL}) {
+        auto g = gen_topology(eng, seed, false, 14);
+        build_result solver, fallback;
+        expect_same(eng, g.t, make_cfg(eng, mode::unified), make_p0_hook(seed, 0.1), "budget default", nullptr, &solver);
+        {
+            budget_guard bg(1);
+            expect_same(eng, g.t, make_cfg(eng, mode::unified), make_p0_hook(seed, 0.1), "budget 1 byte", nullptr, &fallback, false);
+        }
+        EXPECT_TRUE(solver.stats.pruned) << "default budget: the solver takes effect: " << solver.stats.why_not;
+        EXPECT_FALSE(fallback.stats.pruned);
+        EXPECT_NE(fallback.stats.why_not.find("budget"), std::string::npos) << fallback.stats.why_not;
+        EXPECT_GT(fallback.stats.add_calls, 0u);
+        EXPECT_EQ(solver.memdeps, fallback.memdeps) << "seed " << seed << ": fallback restrictions equal the solver's";
+    }
+}
+#endif
+
 // OOOQ and LEGACY never take the solver (white box): the pass runs without a pruner object.
 TEST(oooq_unified_fixpoint, ooo_and_legacy_do_not_use_the_solver) {
     auto& eng = get_test_engine();

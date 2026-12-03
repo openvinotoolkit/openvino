@@ -523,6 +523,16 @@ struct solution {
 // Returns false (and sets `why`) when the dependencies or users are not in topological order: then the full enumeration has to run.
 // `blocked(x, y)` is the state of the restrictions before the pass (P0): it must not change while solve() runs.
 bool solve(const graph& g, const blocked_fn& blocked, solution& out, solve_stats& st, std::string& why);
+
+// Memory the solver allocates beyond the oooq user bitmap for n nodes: the ancestor bitmap (n x (n / 64 + 1) words) and the lower triangle G.
+size_t solver_matrix_bytes(size_t n);
+// true iff solver_matrix_bytes(n) is above `budget_bytes`: the oooq pass then keeps the full enumeration (S1' review I-3).
+bool solver_exceeds_budget(size_t n, size_t budget_bytes);
+// Budget used by the pruner: a file-local constant (256 MiB); Debug builds can lower it through the test hook below (0 restores the default).
+size_t solver_budget_bytes();
+#ifndef NDEBUG
+void set_solver_budget_for_test(size_t budget_bytes);
+#endif
 }  // namespace oooq_fixpoint
 
 class oooq_pair_pruner {
