@@ -1823,6 +1823,32 @@ TEST_F(OVTensorTest, memoryHintsCoverTensorRangeOfMapping) {
     roi_hints->hint_evict();
 }
 
+TEST_F(OVTensorTest, memoryHintsOfBufferTensorForwardWholeBuffer) {
+    auto buffer = std::make_shared<MockMappedMemory>(64);
+    const auto tensor = make_buffer_tensor(ov::element::u8, ov::Shape{64}, buffer);
+
+    auto hints = ov::get_memory_hints(tensor);
+    ASSERT_NE(hints, nullptr);
+    EXPECT_EQ(hints.get(), static_cast<ov::util::IMemoryHints*>(buffer.get()));
+}
+
+TEST_F(OVTensorTest, memoryHintsOfBufferTensorForwardPrefetchToken) {
+    auto buffer = std::make_shared<MockMappedMemory>(1024);
+    const auto tensor = make_buffer_tensor(ov::element::u8, ov::Shape{1000}, buffer);
+    std::promise<void> completion;
+    const auto expected = completion.get_future().share();
+
+    auto hints = ov::get_memory_hints(ov::Tensor{tensor, {100}, {300}});
+    ASSERT_NE(hints, nullptr);
+
+    EXPECT_CALL(*buffer, hint_prefetch(100, 200)).WillOnce(testing::Return(expected));
+    const auto token = hints->hint_prefetch();
+    ASSERT_TRUE(token.valid());
+    EXPECT_EQ(token.wait_for(std::chrono::seconds(0)), std::future_status::timeout);
+    completion.set_value();
+    EXPECT_EQ(token.wait_for(std::chrono::seconds(0)), std::future_status::ready);
+}
+
 TEST_F(OVTensorTest, memoryHintsNotAvailableWithoutBufferOrForStridedRoi) {
     float data[16] = {};
     ov::Tensor tensor{ov::element::f32, ov::Shape{4, 4}, data};
@@ -1859,5 +1885,51 @@ TEST_F(OVTensorTest, memoryHintsAvailableForMmapTensor) {
     }
     std::filesystem::remove(tmp_path);
 }
+
+struct HintRangeParams {
+    size_t offset;
+    size_t size;
+    size_t expected_offset;
+    size_t expected_size;
+};
+
+// ROI [100, 300) of the 1024 bytes buffer; the hint range is relative to the ROI
+class OVTensorRoiHintRangeTest : public ::testing::TestWithParam<HintRangeParams> {
+protected:
+    std::shared_ptr<MockMappedMemory> buffer = std::make_shared<MockMappedMemory>(1024);
+    std::shared_ptr<ov::util::IMemoryHints> hints;
+
+    void SetUp() override {
+        const auto tensor = make_buffer_tensor(ov::element::u8, ov::Shape{1000}, buffer);
+        hints = ov::get_memory_hints(ov::Tensor{tensor, {100}, {300}});
+        ASSERT_NE(hints, nullptr);
+    }
+};
+
+TEST_P(OVTensorRoiHintRangeTest, evict_range_is_shifted_and_clipped_to_roi) {
+    const auto& [offset, size, expected_offset, expected_size] = GetParam();
+    EXPECT_CALL(*buffer, hint_evict(expected_offset, expected_size));
+    hints->hint_evict(offset, size);
+}
+
+TEST_P(OVTensorRoiHintRangeTest, prefetch_range_is_shifted_and_clipped_to_roi) {
+    const auto& [offset, size, expected_offset, expected_size] = GetParam();
+    EXPECT_CALL(*buffer, hint_prefetch(expected_offset, expected_size));
+    hints->hint_prefetch(offset, size);
+}
+
+INSTANTIATE_TEST_SUITE_P(memory_hints,
+                         OVTensorRoiHintRangeTest,
+                         ::testing::Values(HintRangeParams{0, std::dynamic_extent, 100, 200},  // whole ROI
+                                           HintRangeParams{50, 100, 150, 100},  // shifted by the ROI offset
+                                           HintRangeParams{150, 100, 250, 50},  // clipped at the ROI end
+                                           HintRangeParams{50, std::dynamic_extent, 150, 150},  // rest of the ROI
+                                           HintRangeParams{200, 10, 300, 0},                    // starts at the ROI end
+                                           HintRangeParams{300, 10, 300, 0}),  // starts after the ROI end
+                         [](const auto& info) {
+                             return "offset_" + std::to_string(info.param.offset) + "_size_" +
+                                    (info.param.size == std::dynamic_extent ? std::string{"dynamic_extent"}
+                                                                            : std::to_string(info.param.size));
+                         });
 
 }  // namespace ov::test
