@@ -1,0 +1,45 @@
+{
+    "schema_version": "1.0",
+    "investigation_id": "2026-12-03-12-59-03-338-47107998292",
+    "timestamp": "2026-12-03T12:59:03Z",
+    "run_id": "47107998292",
+    "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/47107998292",
+    "workflow_name": "Linux RISC-V (Ubuntu 24.04, Python 3.12)",
+    "commit_sha": "1cd5c9c425e4835d2a5475d3cb2163a0a3024148",
+    "pr_number": "40305",
+    "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40305",
+    "author": "allnes",
+    "category": "Network",
+    "title": "Artifact download fails with ListArtifacts ECONNREFUSED on self-hosted runner",
+    "signature": "Failed to ListArtifacts: Unable to make request: ECONNREFUSED|Network",
+    "signature_hash": "1808e665f1f70825",
+    "confidence": "High",
+    "failed_jobs": [
+        {
+            "name": "CPU functional tests",
+            "conclusion": "failure",
+            "symptom": "'Download OpenVINO artifacts (tests)' step fails with ECONNREFUSED while listing artifacts; job ends at 0 min before any test executes"
+        },
+        {
+            "name": "ci/gha_overall_status_linux_riscv",
+            "conclusion": "failure",
+            "symptom": "Overall status aggregator exits 1 because CPU functional tests failed (downstream consequence only)"
+        }
+    ],
+    "key_errors": [
+        "[VERBOSE] Attempting to fetch artifact with name: 'openvino_tests'",
+        "##[error]Action failed with error: Failed to ListArtifacts: Unable to make request: ECONNREFUSED",
+        "##[error]Unable to download artifact(s): Failed to ListArtifacts: Unable to make request: ECONNREFUSED",
+        "##[error]Process completed with exit code 1. (ci/gha_overall_status_linux_riscv)"
+    ],
+    "root_cause": "The 'Download OpenVINO artifacts (tests)' step in the CPU functional tests job (self-hosted runner aks-linux-4-cores-16gb, inside a RISC-V docker container) uses akashchi/download-artifact to fetch the 'openvino_tests' artifact of this same run. The ListArtifacts call to the GitHub Actions ArtifactService was refused at the TCP level (ECONNREFUSED) about 35 ms after it started, so the action failed immediately and no build or test code ran. This is runner-side network connectivity to GitHub's Actions results endpoint, not a code defect. The commit (#40305, FP32 SVE convolutions in src/plugins/intel_cpu) cannot cause this failure because it fails before install and test. The overall-status job failure is a pure aggregator consequence. The same signature has recurred on other self-hosted runners (see Historical Context).",
+    "reproduction_steps": "N/A - transient runner-to-GitHub Actions connectivity failure during artifact download; not reproducible by building or testing the code locally. Re-running the failed job on a healthy runner is the verification path.",
+    "recommended_actions": [
+        "Re-run the failed 'CPU functional tests' job (attempt 1 failed; the API shows attempt 2 in progress at investigation time) and confirm the download step succeeds",
+        "Check egress/DNS/proxy health of the aks-linux-4-cores-16gb runner pool around 2026-12-03T12:54Z for connection refusals to GitHub Actions results endpoints",
+        "Consider a bounded retry around the akashchi/download-artifact steps for ECONNREFUSED/timeout errors in the RISC-V and other self-hosted-runner workflows",
+        "Track recurrence of this signature in pattern 1808e665f1f70825; if it keeps recurring on the same runner pool, escalate to infrastructure"
+    ],
+    "prevention_strategies": "Make artifact download steps resilient to transient ListArtifacts connection errors (retry with backoff), monitor self-hosted runner connectivity to GitHub Actions endpoints, and keep the overall-status aggregator's failure messages pointing at the root failed job so triage is not misled.",
+    "historical_context": "Same normalized signature 'Failed to ListArtifacts: Unable to make request: ECONNREFUSED|Network' previously seen in pattern 1808e665f1f70825 (Android CXX_Unit_Tests, run 44759171049, 2026-11-20). Related Network-category artifact-service patterns: 0c33a04c2cbe783c (FinalizeArtifact ECONNREFUSED on upload, 2026-11-05/06), b6957c2b9e09de1c (CreateArtifact ECONNREFUSED on upload, 2026-10-20), 77303b969eadbc6a (ListArtifacts request timeouts on download, 2026-10-30, 3 runs). No prior RISC-V record with this exact signature."
+}
