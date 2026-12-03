@@ -193,7 +193,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_GroupedMatMul_Compressed_2d3d_static,
                                             ::testing::Values(true),
                                             ::testing::Values(128),
                                             ::testing::Values(ov::test::utils::DEVICE_GPU),
-                                            ::testing::Values(expected_primitive("GroupedMatMulCompressed", "FullyConnected")),
+                                            ::testing::Values(expected_primitive("GroupedMatMulCompressed", "FullyConnectedCompressed")),
                                             ::testing::Values(ov::AnyMap{})),
                          GroupedMatMulCompressedLayerTest_GPU::getTestCaseName);
 
