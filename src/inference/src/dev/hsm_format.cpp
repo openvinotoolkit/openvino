@@ -94,7 +94,10 @@ std::optional<MultiBlobView::NextContainer> MultiBlobView::advance_container(
         return std::nullopt;
     } else {
         const auto container_size = static_cast<size_t>(hdr.container_size);
-        return NextContainer{view.subspan(container_size), container_size, hdr.magic == BlobMagic::single};
+        // Containers start aligned: skip the padding up to the next one.
+        const auto next = ov::util::align_size_up_overflow(container_size, blob_alignment);
+        const auto skip = next && *next < view.size() ? *next : view.size();
+        return NextContainer{view.subspan(skip), container_size, hdr.magic == BlobMagic::single};
     }
 }
 
