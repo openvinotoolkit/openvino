@@ -24,13 +24,16 @@ def softplus(name: str, x, beta, threshold):
 
         if x.dtype == np.float16:
             # Paddle CPU has no float16 Softplus kernel. Serialize the f16 model
-            # without executing it and calculate the reference output with NumPy.
+            # without executing it and calculate the reference output with NumPy,
+            # mirroring Paddle's promotion of f16 inputs and f32 attributes to f32.
             x_f32 = x.astype(np.float32)
-            scaled = beta * x_f32
+            beta_f32 = np.float32(beta)
+            threshold_f32 = np.float32(threshold)
+            scaled = beta_f32 * x_f32
             reference = np.where(
-                scaled > threshold,
+                scaled > threshold_f32,
                 x_f32,
-                np.log1p(np.exp(np.minimum(scaled, threshold))) / beta,
+                np.log1p(np.exp(np.minimum(scaled, threshold_f32))) / beta_f32,
             )
             outs = [reference.astype(x.dtype)]
         else:
@@ -66,6 +69,16 @@ def main():
     # f16 regression: 1 / beta overflows f16, but softplus(0) / beta is finite.
     x_f16 = np.array([0.0], dtype=np.float16)
     softplus("softplus_f16_small_beta", x_f16, beta=2.0**-16, threshold=20)
+    # f16 rounds beta 2.0002 to 2.0. With threshold = 2 the sample x = 1 is saturated
+    # (beta*x = 2.0002 > 2); narrowing beta would evaluate the formula branch and
+    # return ~1.0635 instead of 1.0.
+    x_f16_beta = np.array([1.0, 0.5, 2.0], dtype=np.float16)
+    softplus("softplus_f16_beta_rounding", x_f16_beta, beta=2.0002, threshold=2.0)
+    # f16 rounds threshold 1.9999 to 2.0. With beta = 2 the sample x = 1 is saturated
+    # (beta*x = 2 > 1.9999); narrowing threshold would evaluate the formula branch
+    # and return ~1.0635 instead of 1.0.
+    x_f16_threshold = np.array([1.0, 0.5, 2.0], dtype=np.float16)
+    softplus("softplus_f16_threshold_rounding", x_f16_threshold, beta=2.0, threshold=1.9999)
 
 if __name__ == "__main__":
     main()
