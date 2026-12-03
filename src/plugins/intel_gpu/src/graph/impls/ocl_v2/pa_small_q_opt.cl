@@ -452,6 +452,7 @@ KERNEL(pa_small_q_opt)(
 #undef BLOCK
 #undef CHUNKS
 #undef ROWS
+#undef USED_ROWS
 #undef QUERY_ROW_STRIDE
 #undef K_BLOCK_ELEMS
 #undef V_BLOCK_ELEMS
