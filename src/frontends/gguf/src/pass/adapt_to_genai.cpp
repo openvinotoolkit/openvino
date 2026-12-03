@@ -5,6 +5,7 @@
 #include "openvino/frontend/gguf/adapt_to_genai.hpp"
 
 #include <algorithm>
+#include <limits>
 #include <memory>
 #include <unordered_set>
 #include <vector>
@@ -629,6 +630,14 @@ bool AdaptToGenAI::run_on_model(const std::shared_ptr<ov::Model>& model) {
     if (multimodal_positions || !genai.attention_context_input.empty()) {
         // Spatial coordinates can repeat or decrease; causality follows token order.
         q_pos = make_shared<v8::Slice>(key_positions, past_len, kv_len, one_1, one_1);
+    } else {
+        // Callers may number positions from any origin (HF Gemma3 VLMs start at 1). Align the last
+        // query, which left padding never covers, with its key so masks ignore a constant offset.
+        auto minus_one = v0::Constant::create(ov::element::i64, {1}, {-1});
+        auto end = v0::Constant::create(ov::element::i64, {1}, {std::numeric_limits<int64_t>::max()});
+        auto last_query = make_shared<v8::Slice>(q_pos, minus_one, end, one_1, one_1);
+        auto last_key = make_shared<v8::Slice>(key_positions, minus_one, end, one_1, one_1);
+        q_pos = make_shared<v1::Add>(q_pos, make_shared<v1::Subtract>(last_key, last_query));
     }
     auto q_pos_col = as_query_col(q_pos);
     auto k_row = as_key_row(key_positions);
@@ -816,11 +825,12 @@ bool AdaptToGenAI::run_on_model(const std::shared_ptr<ov::Model>& model) {
     auto logits_src = old_result->input_value(0);
 
     // genai's gather/slice-before-matmul only finds the LM head as Result <- MatMul (optionally
-    // behind Add / Transpose / Divide -> Tanh -> Multiply) with a rank-3 input. Without it, PA
+    // behind Add / Transpose / [Multiply ->] Divide -> Tanh -> Multiply) with a rank-3 input. Without it, PA
     // prefill projects every prompt token to vocab, which exhausts GPU memory at long context.
     std::shared_ptr<v0::MatMul> lm_head;
     std::vector<std::shared_ptr<ov::Node>> head_chain;  // ops between the head and the Result
-    for (auto out = logits_src; head_chain.size() < 4;) {
+    constexpr size_t max_head_chain = 5;
+    for (auto out = logits_src; head_chain.size() < max_head_chain;) {
         const auto node = out.get_node_shared_ptr();
         if ((lm_head = ov::as_type_ptr<v0::MatMul>(node))) {
             break;
@@ -852,15 +862,15 @@ bool AdaptToGenAI::run_on_model(const std::shared_ptr<ov::Model>& model) {
             make_shared<v1::Reshape>(lm_head->input_value(0), hidden_3d_shape, false);  // [batch, seq, hidden]
         lm_head->input(0).replace_source_output(hidden_3d);
         lm_head->revalidate_and_infer_types();
-        // Softcap (x * (1/cap) -> tanh -> * cap): scalar constants keep the chain rank-3, and the
-        // first scale becomes x / cap, the form genai matches (MatMul -> Divide -> Tanh).
+        // Softcap: scalar constants keep the chain rank-3, and the scale feeding Tanh becomes x / cap.
         for (auto it = head_chain.rbegin(); it != head_chain.rend(); ++it) {
             auto node = *it;
             if (ov::is_type<v1::Multiply>(node)) {
                 const auto c = ov::as_type_ptr<v0::Constant>(node->get_input_node_shared_ptr(1));
                 if (c && ov::shape_size(c->get_shape()) == 1) {
                     const float value = c->cast_vector<float>()[0];
-                    const bool first_scale = it == head_chain.rbegin() && head_chain.size() == 3;
+                    const bool first_scale =
+                        std::next(it) != head_chain.rend() && ov::is_type<v0::Tanh>(*std::next(it));
                     const auto scalar =
                         v0::Constant::create(c->get_element_type(), {}, {first_scale ? 1.0f / value : value});
                     if (first_scale) {
@@ -901,6 +911,8 @@ bool AdaptToGenAI::run_on_model(const std::shared_ptr<ov::Model>& model) {
     name_output(logits, "logits");
     auto new_result = make_shared<v0::Result>(logits);
     new_result->set_friendly_name("logits");
+    // Result-owned name, so post-processing inserted before the Result keeps "logits".
+    new_result->output(0).set_names({"logits"});
 
     const auto auxiliary_results = model->get_results();
     if (genai.logits_first) {

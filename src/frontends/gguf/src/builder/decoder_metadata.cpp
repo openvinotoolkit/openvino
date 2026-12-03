@@ -128,6 +128,9 @@ DecoderParameters read_decoder_parameters(const GgufMetadata& m, DecoderParamete
     p.pooling_type =
         pooling && *pooling == std::numeric_limits<uint32_t>::max() ? -1 : integer(m, pooling_key, p.pooling_type);
     p.causal_attention = flag(m, key("attention.causal"), p.causal_attention);
+    p.classifier_outputs = integer(m, key("embedding_length_out"), p.classifier_outputs);
+    if (const auto labels_key = key("classifier.output_labels"); m.has(labels_key))
+        p.classifier_labels = m.get_str_array(labels_key);
     auto& a = p.attention;
     a.rope.freq_base = real(m, key("rope.freq_base"), a.rope.freq_base > 0 ? a.rope.freq_base : 10000.0f);
     const auto factor_key = key("rope.scaling.factor");
@@ -192,6 +195,14 @@ DecoderParameters read_decoder_parameters(const GgufMetadata& m, DecoderParamete
         a.sliding_window = true;
     }
     a.sliding_window = a.sliding_window || a.window_size > 0 || !a.sliding_layers.empty();
+    const auto rope_pattern = key("attention.rope_pattern");
+    if (m.has(rope_pattern)) {
+        const auto* tensor = std::get_if<ov::Tensor>(&detail::MetadataAccess::get(m).map.at(rope_pattern));
+        if (tensor && tensor->get_shape().size() == 1)
+            a.rope_layers = integers(m, rope_pattern);
+        else
+            a.rope_layers.assign(static_cast<size_t>(d.layers), flag(m, rope_pattern, true) ? 1 : 0);
+    }
     d.per_layer_embedding = integer(m, key("embedding_length_per_layer_input"), d.per_layer_embedding);
     d.shared_kv_layers = integer(m, key("attention.shared_kv_layers"), d.shared_kv_layers);
     p.deepstack_layers = integer(m, key("n_deepstack_layers"), p.deepstack_layers);

@@ -45,6 +45,11 @@ public:
         return jit_term;
     }
 
+    JitTerm ne(const JitTerm& rhs) const {
+        JitTerm jit_term {"(" + text + "!=" + rhs.str() + ")"};
+        return jit_term;
+    }
+
     JitTerm lt(const JitTerm& rhs) const {
         JitTerm jit_term {"(" + text + "<" + rhs.str() + ")"};
         return jit_term;
@@ -125,7 +130,7 @@ JitTerm fabs(const JitTerm& arg) {
     return jit_term;
 }
 
-JitTerm operator"" _jit(const char* str, size_t /*unused*/) {
+JitTerm operator""_jit(const char* str, size_t /*unused*/) {
     JitTerm jit_term{str};
     return jit_term;
 }
@@ -710,9 +715,8 @@ JitDefinitions DataTensorJitConstant::GetDefinitions() const {
             definitions.push_back({ safe_index_func_name, safe_index_func_val });
             definitions.push_back({ index_func_name, index_func_val });
         } else {
-            auto f_pad = toCodeString(_tensor.Feature().pad.before);
             auto f_size = toCodeString(_tensor.Feature().v);
-            definitions.push_back({ safe_index_func_name, "((" + offset + " + (f)) % " + f_size + ")" });
+            definitions.push_back({ safe_index_func_name, "(" + offset + " + ((f) % " + f_size + "))" });
             definitions.push_back({ index_func_name, "(" + offset + " + (f))" });
         }
     } else {
@@ -1366,7 +1370,8 @@ JitConstants MakeActivationJitConstants(ActivationFunction activation_function,
         case ActivationFunction::SIGN:
             jitConstants.AddConstant(MakeJitConstant(
                     macro_def,
-                    ternary(input.gt(zero), one, ternary(input.eq(zero), zero, neg(one))).str()));
+                    ternary(input.ne(input), input,
+                            ternary(input.gt(zero), one, ternary(input.eq(zero), zero, neg(one)))).str()));
             break;
         case ActivationFunction::RECIPROCAL:
             jitConstants.AddConstant(MakeJitConstant(macro_def, (one / input).str()));
