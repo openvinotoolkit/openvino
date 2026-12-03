@@ -5,7 +5,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <utility>
+#include <tuple>
 #include <vector>
 
 #include "internal_properties.hpp"
@@ -35,8 +35,11 @@ TEST(smoke_SdotConvolutionCPU, SelectsJitOnlyForZeroPointZero) {
     }
 
     ov::Core core;
-    for (const auto& [low, biasFirst] : {std::pair{0.F, false}, std::pair{0.F, true}, std::pair{-0.32F, false}}) {
-        SCOPED_TRACE(::testing::Message() << "low=" << low << ", biasFirst=" << biasFirst);
+    for (const auto& [low, biasFirst, pdpd] : {std::tuple{0.F, false, false},
+                                              std::tuple{0.F, true, false},
+                                              std::tuple{-0.32F, false, false},
+                                              std::tuple{0.F, false, true}}) {
+        SCOPED_TRACE(::testing::Message() << "low=" << low << ", biasFirst=" << biasFirst << ", pdpd=" << pdpd);
         const auto scalar = [](float value) {
             return ov::op::v0::Constant::create(element::f32, Shape{}, {value});
         };
@@ -53,9 +56,12 @@ TEST(smoke_SdotConvolutionCPU, SelectsJitOnlyForZeroPointZero) {
                                                                     CoordinateDiff{1, 1},
                                                                     CoordinateDiff{1, 1},
                                                                     Strides{1, 1});
-        const auto biasValue = scalar(-0.2F);
-        const auto bias = biasFirst ? std::make_shared<ov::op::v1::Add>(biasValue, conv)
-                        : std::make_shared<ov::op::v1::Add>(conv, biasValue);
+        const auto biasValue = pdpd ? ov::op::v0::Constant::create(element::f32, Shape{1, 16, 1, 1}, {-0.2F})
+                        : scalar(-0.2F);
+        const auto broadcast = pdpd ? ov::op::AutoBroadcastSpec(ov::op::AutoBroadcastType::PDPD, 0)
+                        : ov::op::AutoBroadcastSpec(ov::op::AutoBroadcastType::NUMPY);
+        const auto bias = biasFirst ? std::make_shared<ov::op::v1::Add>(biasValue, conv, broadcast)
+                        : std::make_shared<ov::op::v1::Add>(conv, biasValue, broadcast);
         const auto prelu = std::make_shared<ov::op::v0::PRelu>(bias, scalar(0.1F));
         const auto model = std::make_shared<Model>(OutputVector{prelu}, ParameterVector{param});
         auto compiled = core.compile_model(model,
