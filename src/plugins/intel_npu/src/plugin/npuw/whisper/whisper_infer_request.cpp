@@ -91,7 +91,6 @@ void ov::npuw::WhisperInferRequest::infer_generate(ov::SoPtr<ov::ITensor> input_
         // FIXME: Find only matching by names outputs and copy them, having previously checked that such inputs exist
         for (std::size_t i = 0; i < kvcache_compiled->outputs().size() - 1; ++i) {
             const auto& output_name = kvcache_compiled->outputs()[kStartOutputKVCacheLayers + i].get_any_name();
-            auto prefill_out_tensor = m_prefill_request->get_tensor(m_prefill_out_ports.at(output_name));
 
             // Find self-attention KVcache tensors for Whisper, cross attn copy later
             if (output_name.find("decoder") == std::string::npos) {
@@ -104,6 +103,11 @@ void ov::npuw::WhisperInferRequest::infer_generate(ov::SoPtr<ov::ITensor> input_
                 continue;
             }
 
+            const auto prefill_port = m_prefill_out_ports.find(output_name);
+            OPENVINO_ASSERT(prefill_port != m_prefill_out_ports.end(),
+                            "Missing Whisper prefill KV-cache output: ",
+                            output_name);
+            auto prefill_out_tensor = m_prefill_request->get_tensor(prefill_port->second);
             auto kvcache_in_tensor = m_kvcache_request->get_tensor(m_kvcache_in_ports.at(input_name));
 
             // FIXME: We don't need to fill whole tensor with 0s, but only tensor.size() - num_stored_tokens
