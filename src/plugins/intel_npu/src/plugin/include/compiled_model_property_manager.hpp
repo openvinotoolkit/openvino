@@ -48,4 +48,10 @@ private:
     mutable std::mutex _mutex;
 };
 
+/**
+ * @brief Sets the encryption callbacks used by the compiler schedule sections to the values found in the config. The
+ * @ref EncryptedSchedulesFlagSection within the registry is also updated accordingly.
+ */
+void sync_encryption_callbacks(BlobSectionsRegistry& blobSectionsRegistry, const Config& config);
+
 }  // namespace intel_npu

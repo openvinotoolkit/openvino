@@ -194,7 +194,7 @@ void ELFInitSchedulesSection::encode(const ov::runtime::hsm::SectionSink& sink) 
     if (!m_encryption_callback) {
         init_sizes = (*weightless_graph)->export_init_blobs(sink);
     } else {
-        // Encrypt the compiler payload, then write it
+        // Encrypt and write every compiler schedule
         std::string encrypted_payload;
         {
             std::string tmp_plain_payload;
@@ -204,12 +204,19 @@ void ELFInitSchedulesSection::encode(const ov::runtime::hsm::SectionSink& sink) 
                     tmp_stream.write(reinterpret_cast<const char*>(data.data()), data.size());
                     OPENVINO_ASSERT(tmp_stream, "Stream invalidated during blob writing");
                 });
-                tmp_plain_payload = tmp_stream.str();  // +2x blob size
-            }  // -1x blob size when deallocating temporary stringstream
-            encrypted_payload = m_encryption_callback(tmp_plain_payload);  // +2x blob size
-        }  // -1x blob size when deallocating temporary blob string
+                tmp_plain_payload = tmp_stream.str();  // +2x init schedules size
+            }  // -1x init schedules size when deallocating temporary stringstream
 
-        sink({reinterpret_cast<const std::byte*>(encrypted_payload.c_str()), encrypted_payload.size()});
+            uint64_t cursor = 0;
+            for (auto& init_size : init_sizes) {
+                encrypted_payload = m_encryption_callback(
+                    tmp_plain_payload.substr(cursor, init_size));  // +2x single init schedule size
+                sink({reinterpret_cast<const std::byte*>(encrypted_payload.c_str()), encrypted_payload.size()});
+
+                cursor += init_size;
+                init_size = encrypted_payload.size();  // The final init size should correspond to the encrypted content
+            }
+        }  // -1x blob size when deallocating temporary blob string
     }
 
     // Go back and write the sizes of the init schedules

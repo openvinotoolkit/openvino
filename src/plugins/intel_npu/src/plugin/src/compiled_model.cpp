@@ -12,7 +12,6 @@
 #include "compiled_model_property_manager.hpp"
 #include "executor.hpp"
 #include "hsm_format/compiler_schedules_sections.hpp"
-#include "hsm_format/encrypted_schedules_flag_section.hpp"
 #include "hsm_format/io_layouts_section.hpp"
 #include "hsm_format/read_write.hpp"
 #include "intel_npu/common/device_helpers.hpp"
@@ -32,52 +31,6 @@ bool blob_contains_only_main_schedule(const BlobSectionsRegistry& blobSectionsRe
     return (blobSectionsRegistry.count_sections_of_type(SectionTypeCode::ELF_MAIN_SCHEDULE) == 1) &&
            !blobSectionsRegistry.count_sections_of_type(SectionTypeCode::ELF_INIT_SCHEDULES) &&
            !blobSectionsRegistry.count_sections_of_type(SectionTypeCode::DYNAMIC_SCHEDULE);
-}
-
-/**
- * @brief Sets the encryption callbacks used by the compiler schedule sections to the values found in the config.
- * @note The values found in the config right before exporting the model are the correct values. Doing this
- * synchronization informs the sections whether or not encryption should happen, and what is the right callback for it.
- */
-void sync_encryption_callbacks(BlobSectionsRegistry& blobSectionsRegistry, const Config& config) {
-    std::function<std::string(const std::string&)> encryptionCallback = nullptr;
-    if (config.has(CACHE_ENCRYPTION_CALLBACKS::key().data())) {
-        encryptionCallback = config.get<CACHE_ENCRYPTION_CALLBACKS>().encrypt;
-    }
-
-    // First update the section within the registry
-    const std::shared_ptr<ISection> section =
-        blobSectionsRegistry.retrieve_unique_section_of_type(SectionTypeCode::ENCRYPTED_SCHEDULES_FLAG);
-    std::shared_ptr<EncryptedSchedulesFlagSection> casted_section;
-    if (section) {
-        casted_section = std::dynamic_pointer_cast<EncryptedSchedulesFlagSection>(section);
-        OPENVINO_ASSERT(casted_section);
-
-        casted_section->set_flag(encryptionCallback != nullptr);
-    } else {
-        // Although registering the section is not neccessary in the "false" case, we do so for the sake of consistency.
-        // This allows blobs to be "diff-equal" in both unencrypted scenarios.
-        blobSectionsRegistry.register_section(
-            std::make_shared<EncryptedSchedulesFlagSection>(encryptionCallback != nullptr));
-    }
-
-    // Then update the encryption callback within the compiler schedule section(s)
-    auto elfMainScheduleSection = std::dynamic_pointer_cast<ELFMainScheduleSection>(
-        blobSectionsRegistry.retrieve_unique_section_of_type(SectionTypeCode::ELF_MAIN_SCHEDULE));
-
-    if (elfMainScheduleSection) {
-        auto initSchedulesSection = std::dynamic_pointer_cast<ELFInitSchedulesSection>(
-            blobSectionsRegistry.retrieve_unique_section_of_type(SectionTypeCode::ELF_INIT_SCHEDULES));
-
-        elfMainScheduleSection->set_encryption_callback(encryptionCallback);
-        if (initSchedulesSection) {
-            initSchedulesSection->set_encryption_callback(encryptionCallback);
-        }
-    } else {
-        auto dynamicScheduleSection = std::dynamic_pointer_cast<DynamicScheduleSection>(
-            blobSectionsRegistry.retrieve_unique_section_of_type(SectionTypeCode::DYNAMIC_SCHEDULE));
-        dynamicScheduleSection->set_encryption_callback(encryptionCallback);
-    }
 }
 
 }  // namespace
@@ -194,8 +147,13 @@ void CompiledModel::export_model(std::ostream& stream) const {
 
     const Config config = _propertiesManager->getConfig();
     if (!config.get<EXPORT_RAW_BLOB>()) {
-        sync_encryption_callbacks(_blobSectionsRegistry, config);
-        hsm::write_to(stream, _blobSectionsRegistry);
+        // Work on a copy to not force mutability and ensure thread safety
+        BlobSectionsRegistry blobSectionsRegistry = _blobSectionsRegistry;
+        // The values found in the config right before exporting the model are the correct values. Doing this
+        // synchronization informs the sections whether or not encryption should happen, and what is the right callback
+        // for it.
+        sync_encryption_callbacks(blobSectionsRegistry, config);
+        hsm::write_to(stream, blobSectionsRegistry);
         return;
     }
 

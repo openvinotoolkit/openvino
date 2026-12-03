@@ -75,7 +75,7 @@ private:
     /**
      * @brief Contains the information required to export the compiled model and provides the API to do so
      */
-    mutable BlobSectionsRegistry _blobSectionsRegistry;
+    BlobSectionsRegistry _blobSectionsRegistry;
 
     std::unique_ptr<CompiledModelPropertyManager> _propertiesManager;
 
