@@ -159,8 +159,10 @@ std::pair<HSMSectionsRegistry, std::optional<RuntimeRequirements>> read_from(
     HSMSectionsRegistry registry;
 
     for (const ov::runtime::hsm::ManifestEntry& manifest_entry : base_reader.entries()) {
-        if (manifest_entry.tag.id() == static_cast<uint32_t>(SectionTypeCode::RUNTIME_REQUIREMENTS)) {
-            // Already parsed
+        if (!(manifest_entry.device == ov::runtime::hsm::npu_device_id ||
+              manifest_entry.device == ov::runtime::hsm::any_device_id) ||
+            manifest_entry.tag.id() == static_cast<uint32_t>(SectionTypeCode::RUNTIME_REQUIREMENTS)) {
+            // Only common or NPU specific sections are supported. The runtime requirements were already parsed.
             continue;
         }
 
