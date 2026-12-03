@@ -24,9 +24,7 @@
 #include "openvino/op/slice.hpp"
 #include "openvino/op/softmax.hpp"
 #include "openvino/op/sqrt.hpp"
-#include "openvino/op/squeeze.hpp"
 #include "openvino/op/subtract.hpp"
-#include "openvino/op/transpose.hpp"
 #include "openvino/op/unsqueeze.hpp"
 #include "openvino/pass/visualize_tree.hpp"
 #include "transformations/op_conversions/scaled_dot_product_attention_decomposition.hpp"
@@ -262,8 +260,6 @@ const std::shared_ptr<ov::Node> scaled_dot_product_attention_decomposition(std::
                                                                            std::shared_ptr<ov::Node> sinks) {
     const auto q_shape = std::make_shared<v3::ShapeOf>(query, element::i32);
     const auto k_shape = std::make_shared<v3::ShapeOf>(key, element::i32);
-    const auto minus_one = v0::Constant::create(element::i32, Shape{}, {-1});
-    const auto minus_two = v0::Constant::create(element::i32, Shape{}, {-2});
     const auto zero_i = v0::Constant::create(element::i32, Shape{}, {0});
     const auto one_i = v0::Constant::create(element::i32, Shape{}, {1});
     const auto one_f = std::make_shared<v1::ConvertLike>(one_i, query);
@@ -286,19 +282,9 @@ const std::shared_ptr<ov::Node> scaled_dot_product_attention_decomposition(std::
         auto sqrt_scale = std::make_shared<v0::Sqrt>(scale);
         scale = std::make_shared<v1::Divide>(one_f, sqrt_scale);
     }
-    auto k_rank = std::make_shared<v3::ShapeOf>(k_shape, element::i32)->output(0);
-    const auto k_last_dim = std::make_shared<v1::Add>(k_rank, minus_one);
-    const auto k_next_dim = std::make_shared<v1::Add>(k_rank, minus_two)->output(0);
-    k_rank = std::make_shared<v0::Squeeze>(k_rank, zero_i);
     auto minus_inf = v0::Constant::create(element::f32, Shape{}, {-std::numeric_limits<float>::infinity()})->output(0);
-    const auto keep_dim_last = std::make_shared<v0::Squeeze>(k_next_dim, zero_i);
-    const auto k_dims_before_transpose = std::make_shared<v4::Range>(zero_i, keep_dim_last, one_i, element::i32);
 
-    const auto transpose_dims =
-        std::make_shared<v0::Concat>(OutputVector{k_dims_before_transpose, k_last_dim, k_next_dim}, 0);
-    const auto k_transposed = std::make_shared<v1::Transpose>(key, transpose_dims);
-
-    const auto atten = std::make_shared<v0::MatMul>(query, k_transposed)->output(0);
+    const auto atten = std::make_shared<v0::MatMul>(query, key, false, true)->output(0);
     Output<Node> scaled_atten = std::make_shared<v1::Multiply>(atten, scale);
     minus_inf = std::make_shared<v1::ConvertLike>(minus_inf, scaled_atten);
 
