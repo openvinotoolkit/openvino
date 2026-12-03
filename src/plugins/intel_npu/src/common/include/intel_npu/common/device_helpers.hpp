@@ -29,6 +29,29 @@ std::string getCompilationPlatform(const ov::SoPtr<IEngineBackend>& engineBacken
                                    const std::string_view deviceId);
 
 /**
+ * @brief Gets the compilation platform for a device given by its properties, e.g. parsed from a device descriptor.
+ * @return The platform an online compilation on that device would use: AUTO_DETECT for a device ID the plugin does
+ * not know.
+ * @throws ov::Exception for the device ID of a legacy NPU, which is not supported.
+ */
+std::string getCompilationPlatform(const IDevice::DeviceProperties& deviceProperties);
+
+/**
+ * @brief Writes the device descriptor of a device: the text form of its properties, as exposed by
+ * ov::current_device_descriptor.
+ * @details The form is "npu.v1:deviceId=0x<hex>,subdeviceId=<decimal>,numSlices=<decimal>", with lower-case hex
+ * digits and no leading zeros. It does not depend on the locale.
+ */
+std::string serializeDeviceDescriptor(const IDevice::DeviceProperties& deviceProperties);
+
+/**
+ * @brief Reads a device descriptor written by serializeDeviceDescriptor().
+ * @throws ov::Exception if the text is not exactly in the form serializeDeviceDescriptor() writes, or if it has a
+ * device ID of 0, which does not name a device.
+ */
+IDevice::DeviceProperties parseDeviceDescriptor(const std::string_view descriptor);
+
+/**
  * @brief Gets the device by its ID.
  */
 std::shared_ptr<IDevice> getDeviceById(const ov::SoPtr<IEngineBackend>& engineBackend, const std::string& deviceId);
@@ -39,6 +62,12 @@ IDevice::Uuid getDeviceUuid(const ov::SoPtr<IEngineBackend>& engineBackend, cons
 ov::device::LUID getDeviceLUID(const ov::SoPtr<IEngineBackend>& engineBackend, const std::string& specifiedDeviceName);
 uint32_t getSteppingNumber(const ov::SoPtr<IEngineBackend>& engineBackend, const std::string& specifiedDeviceName);
 uint32_t getMaxTiles(const ov::SoPtr<IEngineBackend>& engineBackend, const std::string& specifiedDeviceName);
+
+/**
+ * @brief Gets the device descriptor of the specified device, see serializeDeviceDescriptor().
+ * @throws ov::Exception if no device with the given name is available.
+ */
+std::string getDeviceDescriptor(const ov::SoPtr<IEngineBackend>& engineBackend, const std::string& specifiedDeviceName);
 uint64_t getDeviceAllocMemSize(const ov::SoPtr<IEngineBackend>& engineBackend, const std::string& specifiedDeviceName);
 uint64_t getDeviceTotalMemSize(const ov::SoPtr<IEngineBackend>& engineBackend, const std::string& specifiedDeviceName);
 std::string getDeviceName(const ov::SoPtr<IEngineBackend>& engineBackend, const std::string& specifiedDeviceName);
