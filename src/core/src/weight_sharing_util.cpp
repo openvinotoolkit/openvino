@@ -115,6 +115,12 @@ void Extension::hint_evict_full_pages(ov::op::v0::Constant& constant) noexcept {
     }
 }
 
+void Extension::hint_evict_full_pages(ov::op::v0::Constant& constant, size_t source_offset, size_t size) noexcept {
+    if (constant.m_data) {
+        constant.m_data->hint_evict_full_pages(source_offset, size);
+    }
+}
+
 ov::util::PrefetchToken Extension::hint_prefetch(const ov::op::v0::Constant& constant) noexcept {
     return (constant.m_data && constant.m_data->get_descriptor()) ? constant.m_data->hint_prefetch_async()
                                                                   : ov::util::PrefetchToken{};

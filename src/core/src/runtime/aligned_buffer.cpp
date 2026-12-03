@@ -54,11 +54,19 @@ void AlignedBuffer::hint_evict(size_t offset, size_t size) noexcept {}
 
 void AlignedBuffer::hint_evict_full_pages() noexcept {
     if (const auto descriptor = get_descriptor()) {
+        hint_evict_full_pages(descriptor->get_offset(), m_byte_size);
+    }
+}
+
+void AlignedBuffer::hint_evict_full_pages(size_t source_offset, size_t size) noexcept {
+    if (const auto descriptor = get_descriptor()) {
         const auto page = static_cast<size_t>(util::get_system_page_size());
-        const auto head = (page - reinterpret_cast<uintptr_t>(m_aligned_buffer) % page) % page;
-        if (head < m_byte_size) {
-            if (const auto size = (m_byte_size - head) / page * page; size != 0) {
-                hint_evict(descriptor->get_offset() + head, size);
+        // The source buffer begins get_offset() bytes before this one.
+        const auto begin = reinterpret_cast<uintptr_t>(m_aligned_buffer) - descriptor->get_offset() + source_offset;
+        const auto head = (page - begin % page) % page;
+        if (head < size) {
+            if (const auto length = (size - head) / page * page; length != 0) {
+                hint_evict(source_offset + head, length);
             }
         }
     }

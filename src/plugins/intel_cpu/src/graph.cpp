@@ -411,10 +411,22 @@ void Graph::Activate() {
             const auto edge = node->getChildEdgeAt(0);
             const auto consumer = edge->getChild();
             const auto type = consumer->getType();
-            const bool weightInput = edge->getOutputNum() == 1 && (type == Type::MatMul || type == Type::FullyConnected);
+            const auto port = edge->getOutputNum();
+            // A Snippets Subgraph may repack a constant input on any port at compile time.
+            const bool weightInput = type == Type::Subgraph ||
+                                     (port == 1 && any_of(type, Type::MatMul, Type::FullyConnected, Type::Convolution));
             const bool constantTransform = consumer->isConstant() && (type == Type::Reorder || type == Type::Convert) &&
                                            consumer->getParentEdges().size() == 1;
-            if (!consumer->isInPlace() && (weightInput || constantTransform)) {
+            if (!weightInput && !constantTransform) {
+                continue;
+            }
+            // Checked per port: a Convolution with a fused Sum is in-place on the sum input, not on its weights.
+            const auto& outConfs = consumer->getSelectedPrimitiveDescriptor()->getConfig().outConfs;
+            const bool aliased = consumer->inPlaceInputPort(port) >= 0 ||
+                                 std::any_of(outConfs.begin(), outConfs.end(), [port](const auto& conf) {
+                                     return conf.inPlace() == port;
+                                 });
+            if (!aliased) {
                 eviction->bind(*input->getConstantOp(),
                                edge->getMemoryPtr(),
                                weightInput ? ConstantEvictionPlan::ReadKind::WeightRepack
