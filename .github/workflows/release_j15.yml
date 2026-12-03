@@ -1,4 +1,4 @@
-name: baseline_release
+name: release_j15
 # The Build job of windows_vs2022_release.yml (master), with the steps of job_build_windows.yml inlined
 # (Smart CI and all test jobs removed; JS API, samples and additional Python wheels are built as for a full Smart CI scope).
 # CMAKE_BUILD_PARALLEL_LEVEL: 15 (as in master), /Zc:inline disabled (as in master).
@@ -19,7 +19,7 @@ on:
       - ready_for_review
 
 concurrency:
-  group: ${{ github.ref }}-windows-release-baseline_release
+  group: ${{ github.ref }}-windows-release-release_j15
   cancel-in-progress: true
 
 permissions: read-all
