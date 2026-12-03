@@ -188,6 +188,32 @@ inline size_t get_max_subsequence_len(const kernel_impl_params& params) {
     return max_len;
 }
 
+// pa_small_q_opt.cl keeps a float accumulator and the f16 query of its 8 rows x head size in registers. From head size 128
+// on they do not fit in 128 GRF and IGC moves both to private memory, so those head sizes compile with 256 GRF.
+inline bool small_q_uses_large_grf(const kernel_impl_params& params) {
+    return params.typed_desc<paged_attention>()->k_head_size >= 128;
+}
+
+// Subgroups per pa_small_q_opt.cl work-group. Subgroups beyond the query rows only share the K/V tile dequantization that
+// a work-group repeats for every tile, at the cost of hardware threads. Pad to 8 subgroups (above 8: to a power of two,
+// other counts run slower) while the padded launch has at most 1.5x the device's hardware threads (0.5x for up to 4 row
+// subgroups, which this at least doubles); otherwise pad 1..3 row subgroups to 4 within the 1.5x limit.
+inline size_t get_small_q_subgroups(const kernel_impl_params& params, size_t row_subgroups, size_t work_groups) {
+    const auto& info = params.get_device_info();
+    const size_t hw_threads = static_cast<size_t>(info.execution_units_count) * info.num_threads_per_eu;
+    size_t target = 8;
+    while (target < row_subgroups) {
+        target *= 2;
+    }
+    if (target > row_subgroups && 2 * work_groups * target <= hw_threads * (row_subgroups > 4 ? 3 : 1)) {
+        return target;
+    }
+    if (row_subgroups < 4 && 2 * work_groups * 4 <= hw_threads * 3) {
+        return 4;
+    }
+    return row_subgroups;
+}
+
 size_t get_max_context_len(const kernel_impl_params& params) {
     const auto& input_mem = params.memory_deps;
     const auto max_context_len = input_mem.at(PagedAttentionInputIdx::MAX_CONTEXT_LEN);
@@ -940,7 +966,11 @@ public:
     }
 
     [[nodiscard]] std::string get_build_options(const kernel_impl_params& params) const override {
-        return PagedAttentionGeneratorMultiTokens::get_build_options(params) + " -Dcl_intel_subgroup_matrix_multiply_accumulate";
+        auto options = PagedAttentionGeneratorMultiTokens::get_build_options(params) + " -Dcl_intel_subgroup_matrix_multiply_accumulate";
+        if (small_q_uses_large_grf(params)) {
+            options += " -cl-intel-256-GRF-per-thread";
+        }
+        return options;
     }
 
     [[nodiscard]] DispatchDataFunc get_dispatch_data_func() const override {
@@ -950,7 +980,9 @@ public:
             const auto desc = params.typed_desc<paged_attention>();
             auto* rtp = static_cast<PagedAttentionRuntimeParams*>(rt_params);
             const size_t subsequences_num = params.input_layouts[PagedAttentionInputIdx::PAST_LENS].get_partial_shape()[0].get_length();
-            const size_t local_size = ceil_div(get_max_subsequence_len(params), get_gqa_multi_tokens_per_sg(params)) * subgroup_size;
+            const size_t row_subgroups = ceil_div(get_max_subsequence_len(params), get_gqa_multi_tokens_per_sg(params));
+            const size_t work_groups = subsequences_num * desc->kv_heads_num * rtp->num_of_partitions;
+            const size_t local_size = get_small_q_subgroups(params, row_subgroups, work_groups) * subgroup_size;
 
             wgs.global = {subsequences_num, desc->kv_heads_num, local_size * rtp->num_of_partitions};
             wgs.local = {1, 1, local_size};

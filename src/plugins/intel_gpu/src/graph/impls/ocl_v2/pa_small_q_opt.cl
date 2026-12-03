@@ -97,7 +97,6 @@ inline void FUNC(dequant_key)(const __global INPUT1_TYPE* key_block, __local hal
     #endif
     }
 #else
-    // A work-item owns 4 adjacent channels for all tokens, so their (scale, zp) pairs are read once.
     #if IS_INT4_COMPRESSED
     const __global uchar* key_bytes = (const __global uchar*)key_block;
     const __global INPUT0_TYPE* comp = (const __global INPUT0_TYPE*)(key_bytes + HEAD_SIZE / 2 * BLOCK);
@@ -105,6 +104,34 @@ inline void FUNC(dequant_key)(const __global INPUT1_TYPE* key_block, __local hal
     const __global char* key_bytes = (const __global char*)key_block;
     const __global INPUT0_TYPE* comp = (const __global INPUT0_TYPE*)(key_bytes + HEAD_SIZE * BLOCK);
     #endif
+    #if HEAD_SIZE <= 128
+    // With at most 4 items per work-item, an item is 8 adjacent channels of one token: one load for the codes and one for
+    // the 8 (scale, zp) pairs, which are 16-byte aligned (8 / 16 x HEAD_SIZE bytes into a page of 12 / 20 x HEAD_SIZE).
+    if (local_size >= HEAD_SIZE / 2) {
+        const __global uint* comp_pairs = (const __global uint*)comp;
+        for (uint i = lid; i < BLOCK * HEAD_SIZE / 8; i += local_size) {
+            const uint t = i / (HEAD_SIZE / 8);
+            const uint d0 = i % (HEAD_SIZE / 8) * 8;
+            const half16 scale_zp = as_half16(vload8(0, comp_pairs + d0));
+        #if IS_INT4_COMPRESSED
+            const uint codes = *(const __global uint*)(key_bytes + t * (HEAD_SIZE / 2) + d0 / 2);
+            float8 k;
+            unroll_for (uint j = 0; j < 8; j++) {
+                k[j] = (float)((codes >> (4 * j)) & 15u);
+            }
+        #else
+            const float8 k = convert_float8(as_char8(vload2(0, (const __global uint*)(key_bytes + t * HEAD_SIZE + d0))));
+        #endif
+            half8 out;
+            unroll_for (uint j = 0; j < 8; j++) {
+                out[j] = convert_half((k[j] - convert_float(scale_zp[2 * j + 1])) * convert_float(scale_zp[2 * j]));
+            }
+            vstore8(out, 0, dst + t * HEAD_SIZE + d0);
+        }
+        return;
+    }
+    #endif
+    // A work-item owns 4 adjacent channels for all tokens, so their (scale, zp) pairs are read once.
     for (uint d0 = lid * 4; d0 < HEAD_SIZE; d0 += local_size * 4) {
         float comp_scale[4];
         float comp_zp[4];
@@ -136,6 +163,30 @@ inline void FUNC(dequant_key)(const __global INPUT1_TYPE* key_block, __local hal
 // Writes the V tile transposed to [head_dim][token] so each lane (head dim) reads a contiguous DPAS B operand.
 // Rows at or beyond valid_tokens are zeroed: they may hold uninitialized data (NaN/Inf) and P.V would compute 0 * NaN.
 inline void FUNC(dequant_value)(const __global INPUT2_TYPE* value_block, __local half* dst, uint lid, uint local_size, uint valid_tokens) {
+#if IS_INT4_COMPRESSED && HEAD_SIZE <= 128
+    // Rows of PACKED_V_HEAD_SIZE bytes, byte b holding head dims b (low nibble) and b + PACKED_V_HEAD_SIZE, then the
+    // per-token scale and zp arrays: one 16-byte load feeds a chunk of each half.
+    const __global uchar* value_bytes = (const __global uchar*)value_block;
+    const __global INPUT0_TYPE* comp = (const __global INPUT0_TYPE*)(value_bytes + PACKED_V_HEAD_SIZE * BLOCK);
+    for (uint slot = lid; slot < BLOCK * (CHUNKS / 2); slot += local_size) {
+        const uint token = slot / (CHUNKS / 2);
+        const uint dim_base = (slot % (CHUNKS / 2)) * SUBGROUP_SIZE;
+        if (token >= valid_tokens) {
+            unroll_for (uint j = 0; j < SUBGROUP_SIZE; j++) {
+                dst[(dim_base + j) * BLOCK + token] = 0;
+                dst[(dim_base + PACKED_V_HEAD_SIZE + j) * BLOCK + token] = 0;
+            }
+            continue;
+        }
+        const float comp_scale = convert_float(comp[token]);
+        const float comp_zp = convert_float(comp[BLOCK + token]);
+        const uchar16 packed = vload16(0, value_bytes + token * PACKED_V_HEAD_SIZE + dim_base);
+        unroll_for (uint j = 0; j < SUBGROUP_SIZE; j++) {
+            dst[(dim_base + j) * BLOCK + token] = convert_half(((float)(packed[j] & 15u) - comp_zp) * comp_scale);
+            dst[(dim_base + PACKED_V_HEAD_SIZE + j) * BLOCK + token] = convert_half(((float)(packed[j] >> 4) - comp_zp) * comp_scale);
+        }
+    }
+#else
     for (uint slot = lid; slot < BLOCK * CHUNKS; slot += local_size) {
         const uint token = slot / CHUNKS;
         const uint dim_base = (slot % CHUNKS) * SUBGROUP_SIZE;
@@ -174,6 +225,7 @@ inline void FUNC(dequant_value)(const __global INPUT2_TYPE* value_block, __local
         }
 #endif
     }
+#endif
 }
 
 REQD_SUB_GROUP_SIZE(SUBGROUP_SIZE)
@@ -315,6 +367,9 @@ KERNEL(pa_small_q_opt)(
     // compute instead of stalling each iteration's dequant (matters most for long context / many tiles).
     uint physical_block = tile_count ? (uint)block_indices[block_table_begin + tile_start / BLOCK] : 0;
 
+    // A subgroup without query rows (padded work-group, or a shorter subsequence) only helps dequantize
+    const bool sg_has_rows = sgid * TOKENS_PER_SG < query_count;
+
     for (uint tile = 0; tile < tile_count; tile++) {
         const uint key_start = tile_start + tile * BLOCK;
         const uint valid_tokens = min((uint)BLOCK, context_len - key_start);
@@ -337,64 +392,67 @@ KERNEL(pa_small_q_opt)(
 #endif
         barrier(CLK_LOCAL_MEM_FENCE);
 
-        // S[8 rows, 16 key tokens] = Q . K^T. Interleave the SLM load with the MAD to overlap load latency.
-        float8 s = (float8)(0.0f);
-        for (uint c = 0; c < CHUNKS; c += 2) {
-            const int8 k0 = vload8(sglid * CHUNKS + c, (const __local int*)k_cur);
-            s = intel_sub_group_f16_f16_matrix_mad_k16(q_cache[c], k0, s);
-            const int8 k1 = vload8(sglid * CHUNKS + c + 1, (const __local int*)k_cur);
-            s = intel_sub_group_f16_f16_matrix_mad_k16(q_cache[c + 1], k1, s);
-        }
-        s *= (float8)(scale_val);
+        float8 p = (float8)(0.0f);
+        if (sg_has_rows) {
+            // S[8 rows, 16 key tokens] = Q . K^T. Interleave the SLM load with the MAD to overlap load latency.
+            float8 s = (float8)(0.0f);
+            for (uint c = 0; c < CHUNKS; c += 2) {
+                const int8 k0 = vload8(sglid * CHUNKS + c, (const __local int*)k_cur);
+                s = intel_sub_group_f16_f16_matrix_mad_k16(q_cache[c], k0, s);
+                const int8 k1 = vload8(sglid * CHUNKS + c + 1, (const __local int*)k_cur);
+                s = intel_sub_group_f16_f16_matrix_mad_k16(q_cache[c + 1], k1, s);
+            }
+            s *= (float8)(scale_val);
 
-        // Lane owns key token key_pos; the key range differs per row
-        const uint key_pos = key_start + sglid;
-        float scores[ROWS];
-        vstore8(s, 0, scores);
-        unroll_for (uint m = 0; m < ROWS; m++) {
-            const uint token_off = sgid * TOKENS_PER_SG + m / KV_HEADS_GROUP_SIZE;
-            bool valid = token_off < query_count && key_pos < key_end[m];
+            // Lane owns key token key_pos; the key range differs per row
+            const uint key_pos = key_start + sglid;
+            float scores[ROWS];
+            vstore8(s, 0, scores);
+            unroll_for (uint m = 0; m < ROWS; m++) {
+                const uint token_off = sgid * TOKENS_PER_SG + m / KV_HEADS_GROUP_SIZE;
+                bool valid = token_off < query_count && key_pos < key_end[m];
 #if SLIDING_WINDOW_SIZE != 0
-            valid = valid && key_pos >= key_begin[m];
+                valid = valid && key_pos >= key_begin[m];
 #endif
 #if HAS_QQ_BIAS
-            // Speculative tree mask between draft tokens of the same subsequence
-            if (valid && qq_bias_num > 0 && key_pos >= past_len) {
-                const uint spec_offset = key_pos - past_len;
-                if (spec_offset < qq_bias_spec_num && qq_bias[cumulated_qq_bias_num + token_off * qq_bias_spec_num + spec_offset] == 0)
-                    valid = false;
-            }
+                // Speculative tree mask between draft tokens of the same subsequence
+                if (valid && qq_bias_num > 0 && key_pos >= past_len) {
+                    const uint spec_offset = key_pos - past_len;
+                    if (spec_offset < qq_bias_spec_num && qq_bias[cumulated_qq_bias_num + token_off * qq_bias_spec_num + spec_offset] == 0)
+                        valid = false;
+                }
 #endif
 #if HAS_ALIBI
-            // ALiBi uses the causal distance, also for type-1 tokens
-            scores[m] += convert_float(alibi_slopes[head_begin + m % KV_HEADS_GROUP_SIZE]) * ((int)key_pos - (int)(past_len + token_off));
+                // ALiBi uses the causal distance, also for type-1 tokens
+                scores[m] += convert_float(alibi_slopes[head_begin + m % KV_HEADS_GROUP_SIZE]) * ((int)key_pos - (int)(past_len + token_off));
 #endif
-            if (!valid)
-                scores[m] = -INFINITY;
-        }
+                if (!valid)
+                    scores[m] = -INFINITY;
+            }
 
-        // Online softmax; reductions are uniform across the subgroup
-        float tile_max[ROWS];
-        unroll_for (uint m = 0; m < ROWS; m++) {
-            tile_max[m] = sub_group_reduce_max(scores[m]);
-        }
-        const float8 new_max = fmax(row_max, vload8(0, tile_max));
-        const bool rescale_needed = any(new_max != row_max);
-        const float8 old_scale = select(native_exp(row_max - new_max), (float8)(0.0f), isinf(row_max));
-        const float8 p = select(native_exp(vload8(0, scores) - new_max), (float8)(0.0f), isinf(new_max));
+            // Online softmax; reductions are uniform across the subgroup
+            float tile_max[ROWS];
+            unroll_for (uint m = 0; m < ROWS; m++) {
+                tile_max[m] = sub_group_reduce_max(scores[m]);
+            }
+            const float8 new_max = fmax(row_max, vload8(0, tile_max));
+            const bool rescale_needed = any(new_max != row_max);
+            const float8 old_scale = select(native_exp(row_max - new_max), (float8)(0.0f), isinf(row_max));
+            p = select(native_exp(vload8(0, scores) - new_max), (float8)(0.0f), isinf(new_max));
 
-        float p_arr[ROWS];
-        vstore8(p, 0, p_arr);
-        float tile_sum[ROWS];
-        unroll_for (uint m = 0; m < ROWS; m++) {
-            tile_sum[m] = sub_group_reduce_add(p_arr[m]);
-        }
-        row_sum = row_sum * old_scale + vload8(0, tile_sum);
-        row_max = new_max;
+            float p_arr[ROWS];
+            vstore8(p, 0, p_arr);
+            float tile_sum[ROWS];
+            unroll_for (uint m = 0; m < ROWS; m++) {
+                tile_sum[m] = sub_group_reduce_add(p_arr[m]);
+            }
+            row_sum = row_sum * old_scale + vload8(0, tile_sum);
+            row_max = new_max;
 
-        if (rescale_needed) {
-            unroll_for (uint c = 0; c < CHUNKS; c++) {
-                acc[c] *= old_scale;
+            if (rescale_needed) {
+                unroll_for (uint c = 0; c < CHUNKS; c++) {
+                    acc[c] *= old_scale;
+                }
             }
         }
 
@@ -405,12 +463,14 @@ KERNEL(pa_small_q_opt)(
 #endif
 
         // O[8 rows, head dims] += P . V; A operand lane == key token
-        const short8 p_half = as_short8(convert_half8(p));
-        for (uint c = 0; c < CHUNKS; c += 2) {
-            const int8 v0 = vload8(c * SUBGROUP_SIZE + sglid, (const __local int*)v_cur);
-            acc[c] = intel_sub_group_f16_f16_matrix_mad_k16(p_half, v0, acc[c]);
-            const int8 v1 = vload8((c + 1) * SUBGROUP_SIZE + sglid, (const __local int*)v_cur);
-            acc[c + 1] = intel_sub_group_f16_f16_matrix_mad_k16(p_half, v1, acc[c + 1]);
+        if (sg_has_rows) {
+            const short8 p_half = as_short8(convert_half8(p));
+            for (uint c = 0; c < CHUNKS; c += 2) {
+                const int8 v0 = vload8(c * SUBGROUP_SIZE + sglid, (const __local int*)v_cur);
+                acc[c] = intel_sub_group_f16_f16_matrix_mad_k16(p_half, v0, acc[c]);
+                const int8 v1 = vload8((c + 1) * SUBGROUP_SIZE + sglid, (const __local int*)v_cur);
+                acc[c + 1] = intel_sub_group_f16_f16_matrix_mad_k16(p_half, v1, acc[c + 1]);
+            }
         }
         // Double buffer needs no trailing barrier: the next write to this buffer happens after the next tile's barrier,
         // which every subgroup reaches only after finishing this tile.
