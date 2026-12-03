@@ -10,6 +10,7 @@
 #include "permute_kernel_bf_swap.h"
 #include "permute_kernel_f_y_axes.h"
 #include "permute_kernel_xy_swap.h"
+#include "permute_kernel_inner_vec.h"
 
 namespace kernel_selector {
 
@@ -21,6 +22,7 @@ permute_kernel_selector::permute_kernel_selector() {
     Attach<PermuteKernel_bf_swap>();
     Attach<PermuteKernel_f_y_axes>();
     Attach<PermuteKernel_xy_swap>();
+    Attach<PermuteKernel_inner_vec>();
 }
 
 KernelsData permute_kernel_selector::GetBestKernels(const Params& params) const {
