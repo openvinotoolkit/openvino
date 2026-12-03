@@ -1,0 +1,43 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-03-12-13-35-826-47089288305",
+  "timestamp": "2026-12-03T12:13:35Z",
+  "run_id": "47089288305",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/47089288305",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "pr_number": "40493",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40493",
+  "author": "praasz",
+  "category": "Flaky Test",
+  "title": "CachingTest LoadMultiWithConfig_race import_model call count mismatch on Windows",
+  "signature": "Actual function call count doesnt match EXPECT_CALL import_model Expected called times Actual called times unsatisfied and active|Flaky Test",
+  "signature_hash": "43e136cf67333978",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "C++ unit tests / C++ unit tests",
+      "conclusion": "failure",
+      "symptom": "OpenVINO Inference Functional Tests fail: CachingTest/CachingTest.LoadMultiWithConfig_race/ByModel_testCache, import_model called 3 times instead of 4"
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Aggregate status step fails (exit 1) because the C++ unit tests job failed"
+    }
+  ],
+  "key_errors": [
+    "caching_test.cpp(2673): error: Actual function call count doesn't match EXPECT_CALL(*mockPlugin, import_model(A<std::istream&>(), _))... Expected: to be called 4 times Actual: called 3 times - unsatisfied and active",
+    "caching_test.cpp(318): error: Value of: Mock::VerifyAndClearExpectations(mockPlugin.get()) Actual: false Expected: true",
+    "[  FAILED  ] CachingTest/CachingTest.LoadMultiWithConfig_race/ByModel_testCache, where GetParam() = ((4-byte object <00-00 00-00>, \"ByModel\", false), \"testCache\") (2043 ms)"
+  ],
+  "root_cause": "Timing-dependent race test. LoadMultiWithConfig_race runs a 2 s loop, building a MULTI device list of 1..9 mock devices per iteration, and asserts that import_model(istream) is called exactly devCount-1 times. In the failing iteration the mock recorded 3 import calls where 4 were expected, so the expectation stayed unsatisfied and VerifyAndClearExpectations returned false. The failure is in the mock call-count check, not in a load error. The same message has 13 prior recorded occurrences (pattern 43e136cf67333978). None of the 5 PR-changed files (env_util, log.hpp, env_util.cpp, pass/manager.cpp, utils_tests.cpp) is named as part of the caching or MULTI test path, so the PR is unlikely to be causal (not verified in depth).",
+  "reproduction_steps": "Build OpenVINO on Windows (VS 2022, Release) and run the inference functional tests filtered to the race test in a loop, for example: ov_inference_functional_tests --gtest_filter=*LoadMultiWithConfig_race* --gtest_repeat=50. The failure is intermittent, so repeated runs are needed.",
+  "recommended_actions": [
+    "Make LoadMultiWithConfig_race deterministic: replace the time-bounded loop with a fixed iteration count, or drain asynchronous MULTI device loads before VerifyAndClearExpectations.",
+    "Owner of src/inference/tests/functional/caching_test.cpp: review the import_model expectation (devCount - 1) against MULTI asynchronous loading.",
+    "Track pattern 43e136cf67333978 (now 14 occurrences). Quarantine the test if it keeps blocking the merge queue.",
+    "Review the proposed rerun pattern PR, if opened, so the transient rerun can clear this failure automatically."
+  ],
+  "prevention_strategies": "Avoid wall-clock-bounded iteration counts in mock call-count assertions. Assert invariants that hold under races, or wait for all async work to finish before verifying expectations.",
+  "historical_context": "Pattern 43e136cf67333978 (Actual function call count doesnt match EXPECT_CALL import_model) was previously recorded 13 times since 2026-07-13 across Windows C++ unit test runs. It is the same LoadMulti race test family as 18324e8563a426a9 and 0528d54ff68248cd. Its stored rerun candidate was multi-line (it includes 'Expected called times', which never appears in a single log line) and could not match, so it is replaced in this run."
+}
