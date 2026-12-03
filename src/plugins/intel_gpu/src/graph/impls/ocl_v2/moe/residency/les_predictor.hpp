@@ -75,8 +75,8 @@ inline void predict_cpu(const std::vector<float>& packed_weights,
         });
         for (size_t expert = 0; expert < bias.size(); ++expert) {
             const auto* weights = packed_weights.data() + expert * input.size();
-            const auto logit = ov::float16(std::inner_product(input.begin(), input.end(), weights, 0.0f));
-            const auto sigmoid = ov::float16(1.0f / (1.0f + std::exp(-float(logit))));
+            const auto logit = ov::float16(std::inner_product(input.begin(), input.end(), weights, 0.0F));
+            const auto sigmoid = ov::float16(1.0F / (1.0F + std::exp(-float(logit))));
             scores[expert] = float(ov::float16(float(sigmoid) + float(bias[expert])));
         }
         std::iota(indices.begin(), indices.end(), uint32_t{0});

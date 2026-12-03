@@ -343,8 +343,12 @@ LookaheadReadback::Result LookaheadContext::predict_cpu(const LesPredictor::Head
                         "Native LES feedback expects [exported layers, one sequence, hidden] FP32");
         previous_ptr = static_cast<const float*>(previous_ptr) + m_previous_rows.at(layer) * head.hidden;
     }
-    const auto previous_ready =
-        native_feedback ? (m_network.has_event(m_previous_input) ? m_network.get_primitive_event(m_previous_input) : nullptr) : head.previous_ready;
+    cldnn::event::ptr previous_ready;
+    if (!native_feedback) {
+        previous_ready = head.previous_ready;
+    } else if (m_network.has_event(m_previous_input)) {
+        previous_ready = m_network.get_primitive_event(m_previous_input);
+    }
     if (previous_ready) {
         auto previous_events = cldnn::ocl::utils::get_cl_events({previous_ready});
         if (previous_events.empty()) {
