@@ -211,7 +211,8 @@ Search the diff for these tokens and inspect each hit: `auto `, `for (`, `std::s
 
 ### Headers, namespaces, and includes
 
-- Non-trivial function bodies live in the source file; header-inline bodies are for trivial or `constexpr` members.
+- Non-trivial non-template function bodies live in the source file; header-inline bodies are for trivial or
+  `constexpr` members and for code that must be visible for template instantiation or inlining.
 - Headers include only what they need, forward declare where possible, and do not expose third-party types.
 - Read-only text and contiguous-data parameters in new signatures are non-owning views, not owning copies.
 - New code uses nested one-line namespaces (`namespace a::b {`) that follow the component's existing names; tests live

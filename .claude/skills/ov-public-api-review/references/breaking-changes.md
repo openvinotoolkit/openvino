@@ -86,7 +86,7 @@ Applies to interfaces that third parties implement or extend (plugins, extension
 
 ## 6. Binding and packaging compatibility (strict)
 
-- A public C++ change has a matching decision for the C, Python (including type stubs), and JavaScript APIs; wrappers
+- A public C++ change has a matching decision for the C, Python, and JavaScript APIs; wrappers
   agree on defaults, exceptions, and lifetimes.
 - Changed installed header set or paths, exported target names, library names or versions, package configuration files,
   or version macros.

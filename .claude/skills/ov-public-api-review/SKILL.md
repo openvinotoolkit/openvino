@@ -45,6 +45,8 @@ Record the base and head SHAs. Read the PR description. Treat author explanation
    - *Contract outside headers:* serialized model, cache, or blob formats; property and attribute names; documentation
      of operations and properties.
    - *Implementer interface:* an interface that plugins, extensions, frontends, or callbacks implement.
+   - *Generated:* generated files (for example Python `.pyi` stubs) are skipped; review the bindings or generator they
+     come from.
    - *Internal:* everything else.
 
    If every change is internal and none affects a public, developer, implementer, or data or format contract, say so
