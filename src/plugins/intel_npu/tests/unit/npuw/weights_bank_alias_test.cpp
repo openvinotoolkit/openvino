@@ -653,6 +653,14 @@ TEST_F(WeightsBankAliasTest, SharedContextRoundTripPreservesReshapedViews) {
     EXPECT_EQ(restored.get(first_uid, "NPU").get_shape(), (ov::Shape{4, 8}));
     EXPECT_EQ(restored.get(second_uid, "NPU").get_shape(), (ov::Shape{2, 16}));
     EXPECT_EQ(restored_context->m_runtime_sources.size(), 3u);
+    const auto restored_first =
+        restored.request_shared_weight_source_buffer(first_uid, ov::element::u8, {4, 8}, "NPU");
+    const auto restored_second =
+        restored.request_shared_weight_source_buffer(second_uid, ov::element::u8, {2, 16}, "NPU");
+    ASSERT_TRUE(restored_first);
+    ASSERT_TRUE(restored_second);
+    EXPECT_EQ(restored_first->get_ptr(), restored.get(first_uid, "NPU").data());
+    EXPECT_EQ(restored_second->get_ptr(), restored_first->get_ptr());
     const auto expected = make_bytes(ov::Shape{4, 8});
     EXPECT_EQ(std::memcmp(restored.get(second_uid, "NPU").data(), expected.data(), expected.size()), 0);
 }
