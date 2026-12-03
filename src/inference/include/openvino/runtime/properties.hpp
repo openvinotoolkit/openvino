@@ -1528,4 +1528,51 @@ inline constexpr Property<std::string, PropertyMutability::RO> runtime_requireme
  * @endcode
  */
 static constexpr Property<CompatibilityCheck, PropertyMutability::RO> compatibility_check{"COMPATIBILITY_CHECK"};
+
+/**
+ * @brief Read-only property with the descriptor of the device present in the system.
+ * @ingroup ov_runtime_cpp_prop_api
+ *
+ * The descriptor carries everything the plugin's compiler needs to know about the device to compile for it. Pass it
+ * back through ov::compilation_device_descriptor to compile for this device later, without the device, and without
+ * its driver, being present.
+ *
+ * Contract:
+ * - The value is opaque and plugin-defined: store it and pass it back unchanged, do not parse or build it.
+ * - It is a text string with no embedded NUL bytes.
+ * - It is self-contained: it stays valid in another ov::Core or another process than the one it was read in.
+ * - It is supported only while the device is present. Plugins that do not implement it do not list it in
+ *   ov::supported_properties.
+ *
+ * @code
+ * ov::Core core;
+ * std::string descriptor = core.get_property("NPU", ov::current_device_descriptor);
+ * @endcode
+ */
+static constexpr Property<std::string, PropertyMutability::RO> current_device_descriptor{"CURRENT_DEVICE_DESCRIPTOR"};
+
+/**
+ * @brief Read-write property that selects the device to compile for, with a descriptor read earlier through
+ * ov::current_device_descriptor.
+ * @ingroup ov_runtime_cpp_prop_api
+ *
+ * Contract:
+ * - compile_model(model, {compilation_device_descriptor(d), P...}) produces the same compiled blob as an online
+ *   compile_model(model, {P...}) on the device d was read from, with neither that device nor its driver needed.
+ * - The descriptor selects the device only. All other properties apply as usual.
+ * - When set, the described device is used even if a device is present in the system. The resulting compiled model
+ *   can be exported but is not bound to the local device.
+ * - A value the plugin does not recognise is an error. An empty string means no descriptor, which is the default.
+ * - The property takes part in the compiled model cache key, so compiling a model for several descriptors with
+ *   ov::cache_dir set gives separate cache entries.
+ * - Plugins that do not implement it do not list it in ov::supported_properties.
+ *
+ * @code
+ * ov::Core core;
+ * auto compiled_model = core.compile_model(model, "NPU", ov::compilation_device_descriptor(descriptor));
+ * compiled_model.export_model(blob_stream);
+ * @endcode
+ */
+static constexpr Property<std::string, PropertyMutability::RW> compilation_device_descriptor{
+    "COMPILATION_DEVICE_DESCRIPTOR"};
 }  // namespace ov
