@@ -7,6 +7,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <numeric>
 #include <sstream>
 #include <string>
@@ -29,6 +30,7 @@
 #include "openvino/op/relu.hpp"
 #include "openvino/op/select.hpp"
 #include "openvino/op/sign.hpp"
+#include "openvino/op/softplus.hpp"
 #include "openvino/op/subtract.hpp"
 #include "openvino/pass/serialize.hpp"
 #include "openvino/runtime/core.hpp"
@@ -314,6 +316,38 @@ __kernel void custom(__global const float* y, __global const float* x, __global 
     ASSERT_NE(offset, std::string::npos);
     xml.replace(offset, public_op.size(), "type=\"Atan2\" version=\"ie_internal_opset\"");
     EXPECT_THROW(core.read_model(xml, weights_tensor), ov::Exception);
+}
+
+TEST_F(CustomCacheBoundary, smoke_RestoresPrivateSwoosh) {
+    ASSERT_NO_FATAL_FAILURE(write_custom_config("Swoosh",
+                                                R"(
+__kernel void custom(__global const float* input, __global float* output) {
+    const size_t i = get_global_id(0);
+    output[i] = input[i] + 1.0f;
+})",
+                                                1,
+                                                1));
+    using namespace ov::op;
+    auto input = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{-1, 4});
+    auto shift = v0::Constant::create(ov::element::f32, {}, {-4.f});
+    auto limit = v0::Constant::create(ov::element::f32, {}, {std::numeric_limits<float>::infinity()});
+    auto slope = v0::Constant::create(ov::element::f32, {}, {0.08f});
+    auto bias = v0::Constant::create(ov::element::f32, {}, {-0.035f});
+    auto shifted = std::make_shared<v1::Add>(input, shift);
+    auto softplus = std::make_shared<v4::SoftPlus>(shifted);
+    auto selected = std::make_shared<v1::Select>(std::make_shared<v1::Equal>(softplus, limit), shifted, softplus);
+    auto scaled = std::make_shared<v1::Multiply>(input, slope);
+    auto result = std::make_shared<v1::Add>(std::make_shared<v1::Subtract>(selected, scaled), bias);
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{result}, ov::ParameterVector{input});
+    ov::Core core;
+    check_round_trip(core, model, [](ov::InferRequest request) {
+        for (const size_t batch : {1, 3}) {
+            const auto input = make_input({batch, 4}, 0.f);
+            request.set_input_tensor(input);
+            request.infer();
+            ASSERT_NO_FATAL_FAILURE(check_output(request.get_output_tensor(), input, 1.f));
+        }
+    });
 }
 
 TEST_F(CustomCacheBoundary, smoke_RestoresLstmPeepholeInput) {

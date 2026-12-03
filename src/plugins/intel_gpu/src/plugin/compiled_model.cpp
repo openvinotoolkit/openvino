@@ -2,36 +2,37 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include "openvino/runtime/iplugin.hpp"
-#include "openvino/runtime/icore.hpp"
-#include "openvino/runtime/intel_gpu/properties.hpp"
-#include "openvino/runtime/internal_properties.hpp"
-#include "openvino/runtime/plugin_config.hpp"
-#include "openvino/core/version.hpp"
-#include "openvino/core/memory_util.hpp"
-#include "openvino/core/op_extension.hpp"
-#include "openvino/frontend/manager.hpp"
-#include "openvino/util/memory.hpp"
-#include "openvino/util/mmap_object.hpp"
-
-#include "intel_gpu/graph/serialization/binary_buffer.hpp"
-#include "intel_gpu/runtime/engine_configuration.hpp"
-#include "intel_gpu/runtime/itt.hpp"
-#include "intel_gpu/plugin/graph.hpp"
 #include "intel_gpu/plugin/compiled_model.hpp"
-#include "intel_gpu/plugin/async_infer_request.hpp"
-#include "intel_gpu/op/atan2.hpp"
-#include "intel_gpu/plugin/hsm_writer_handler.hpp"
-#include "data_inst.h"
 
-#include <pugixml.hpp>
+#include <sys/types.h>
 
 #include <algorithm>
 #include <limits>
+#include <pugixml.hpp>
 #include <sstream>
-#include <sys/types.h>
-#include <vector>
 #include <unordered_map>
+#include <vector>
+
+#include "data_inst.h"
+#include "intel_gpu/graph/serialization/binary_buffer.hpp"
+#include "intel_gpu/op/atan2.hpp"
+#include "intel_gpu/op/swoosh.hpp"
+#include "intel_gpu/plugin/async_infer_request.hpp"
+#include "intel_gpu/plugin/graph.hpp"
+#include "intel_gpu/plugin/hsm_writer_handler.hpp"
+#include "intel_gpu/runtime/engine_configuration.hpp"
+#include "intel_gpu/runtime/itt.hpp"
+#include "openvino/core/memory_util.hpp"
+#include "openvino/core/op_extension.hpp"
+#include "openvino/core/version.hpp"
+#include "openvino/frontend/manager.hpp"
+#include "openvino/runtime/icore.hpp"
+#include "openvino/runtime/intel_gpu/properties.hpp"
+#include "openvino/runtime/internal_properties.hpp"
+#include "openvino/runtime/iplugin.hpp"
+#include "openvino/runtime/plugin_config.hpp"
+#include "openvino/util/memory.hpp"
+#include "openvino/util/mmap_object.hpp"
 
 namespace ov::intel_gpu {
 
@@ -41,16 +42,16 @@ std::shared_ptr<ov::Model> read_custom_shape_model(const std::shared_ptr<ov::ICo
     try {
         return core->read_model(xml, ov::Tensor{}, true);
     } catch (const ov::Exception&) {
-        // The importing Core still owns user extensions. Only retry the reproduced
-        // GPU-fused Atan2 case with a private frontend, without changing Core's registry.
+        // The importing Core still owns user extensions. Retry the GPU-fused
+        // operations with a private frontend, without changing Core's registry.
         pugi::xml_document document;
         OPENVINO_ASSERT(document.load_buffer(xml.data(), xml.size()), "[GPU] Invalid custom shape IR");
-        bool internal_atan2 = false;
+        bool has_internal_op = false;
         for (const auto& layer : document.child("net").child("layers").children("layer")) {
-            internal_atan2 |= std::string(layer.attribute("type").value()) == "Atan2" &&
-                              std::string(layer.attribute("version").value()) == "ie_internal_opset";
+            const std::string type = layer.attribute("type").value();
+            has_internal_op |= (type == "Atan2" || type == "Swoosh") && std::string(layer.attribute("version").value()) == "ie_internal_opset";
         }
-        if (!internal_atan2) {
+        if (!has_internal_op) {
             throw;
         }
     }
@@ -58,6 +59,7 @@ std::shared_ptr<ov::Model> read_custom_shape_model(const std::shared_ptr<ov::ICo
     auto frontend = manager.load_by_framework("ir");
     OPENVINO_ASSERT(frontend, "[GPU] Custom shape inference requires the IR frontend");
     frontend->add_extension(std::make_shared<ov::OpExtension<ov::intel_gpu::op::Atan2>>());
+    frontend->add_extension(std::make_shared<ov::OpExtension<ov::intel_gpu::op::Swoosh>>());
     std::istringstream stream(xml);
     return frontend->convert(frontend->load(static_cast<std::istream*>(&stream)));
 }
