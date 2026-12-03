@@ -60,13 +60,17 @@ struct ReorderImplementationManager : public ImplementationManager {
         const auto& config = node.get_program().get_config();
         const auto& info = node.get_program().get_engine().get_device_info();
         const bool is_nvidia = info.vendor_id == NVIDIA_VENDOR_ID;
-        if (!config.get_use_onednn() || (!is_nvidia && (!info.supports_immad || info.arch == gpu_arch::unknown))) {
+        if (!config.get_use_onednn()) {
             return false;
         }
 
         // custom layout is requested by onednn only, so we ignore other checks
         if (output_fmt == format::custom) {
             return true;
+        }
+
+        if (!is_nvidia && (!info.supports_immad || info.arch == gpu_arch::unknown)) {
+            return false;
         }
 
         const auto& reorder_node = node.as<reorder>();
