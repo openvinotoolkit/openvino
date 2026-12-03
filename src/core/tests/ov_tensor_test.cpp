@@ -31,6 +31,7 @@
 #include "openvino/runtime/allocator.hpp"
 #include "openvino/runtime/make_tensor.hpp"
 #include "openvino/runtime/remote_tensor.hpp"
+#include "openvino/runtime/shared_buffer.hpp"
 #include "openvino/runtime/tensor.hpp"
 #include "openvino/util/mmap_object.hpp"
 namespace ov::test {
@@ -1884,6 +1885,24 @@ TEST_F(OVTensorTest, memoryHintsAvailableForMmapTensor) {
             nullptr);
     }
     std::filesystem::remove(tmp_path);
+}
+
+TEST_F(OVTensorTest, memoryHintsOfNonMappedBufferTensorForwardToSharedObject) {
+    constexpr size_t shared_offset = 64;
+    auto mapping = std::make_shared<MockMappedMemory>(1024);
+    auto buffer = std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::MappedMemory>>>(mapping->data() + shared_offset,
+                                                                                        512,
+                                                                                        mapping);
+    ASSERT_EQ(dynamic_cast<ov::MappedMemory*>(buffer.get()), nullptr);
+    const auto tensor = make_buffer_tensor(ov::element::u8, ov::Shape{512}, buffer);
+
+    auto hints = ov::get_memory_hints(ov::Tensor{tensor, {100}, {300}});
+    ASSERT_NE(hints, nullptr);
+
+    EXPECT_CALL(*mapping, hint_evict(shared_offset + 100, 200));
+    EXPECT_CALL(*mapping, hint_prefetch(shared_offset + 100, 200));
+    hints->hint_evict();
+    hints->hint_prefetch();
 }
 
 struct HintRangeParams {
