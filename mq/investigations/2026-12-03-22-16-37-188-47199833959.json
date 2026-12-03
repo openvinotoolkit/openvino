@@ -1,0 +1,41 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-03-22-16-37-188-47199833959",
+  "timestamp": "2026-12-03T22:16:37.188Z",
+  "run_id": "47199833959",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/47199833959",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "pr_number": "39587",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/39587",
+  "author": "darktears",
+  "category": "Flaky Test",
+  "title": "CachingTest teardown fails on a Windows cache-directory sharing violation",
+  "signature": "remove_all: The process cannot access the file because it is being used by another process|Flaky Test",
+  "signature_hash": "1bf590cbb88911b2",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "C++ unit tests / C++ unit tests",
+      "conclusion": "failure",
+      "symptom": "OpenVINO Inference Functional Tests: LoadHetero_NoCacheMetric/ByModel_testCache threw during cache cleanup."
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Aggregate check propagated the C++ test failure; not a separate cause."
+    }
+  ],
+  "key_errors": [
+    "2026-12-03T21:31:54.5590620Z unknown file: error: C++ exception with description \"remove_all: The process cannot access the file because it is being used by another process.: \"12369971421859758383_1640_9436_349199408testCache\"\" thrown in TearDown().",
+    "2026-12-03T21:31:54.5611217Z [  FAILED  ] CachingTest/CachingTest.LoadHetero_NoCacheMetric/ByModel_testCache, where GetParam() = ((4-byte object <00-00 00-00>, \"ByModel\", false), \"testCache\") (37 ms)"
+  ],
+  "root_cause": "Windows rejected std::filesystem::remove_all of the per-test cache directory at src/inference/tests/functional/caching_test.cpp:324. CachingTest::TearDown clears model and mock references before deleting the directory, but a handle that did not permit deletion was still open at cleanup; the log does not identify its owner. The failing test configures HETERO:mock.1,mock.2 at lines 2217-2243, not an NPUW device. The single teardown exception, absence of an assertion failure, and the same sharing violation on a different caching test and PR support a timing-sensitive cleanup flake rather than a regression attributed to the NPUW index changes.",
+  "reproduction_steps": "On Windows, load the matching Release package with setupvars.ps1, then from its test directory run .\\ov_inference_functional_tests.exe --gtest_filter=CachingTest/CachingTest.LoadHetero_NoCacheMetric/ByModel_testCache --gtest_repeat=100 --gtest_break_on_failure. Repeat the broader CachingTest suite if isolated runs pass. Intermittency expected; not reproduced in this investigation.",
+  "recommended_actions": [
+    "Request one guarded merge-queue retry for the transient sharing violation.",
+    "If it repeats, capture the failing path and native error at caching_test.cpp:324 and identify the owning handle before changing cleanup. Close or join any test-owned cache streams, mappings, or workers before removing the directory.",
+    "If a short-lived external lock is confirmed, use a small bounded retry only for the Windows sharing-violation error and keep a hard failure with diagnostics if cleanup still fails."
+  ],
+  "prevention_strategies": "Stress the caching suite on Windows; use RAII for cache file handles and verify they are released before deletion. Never silently ignore persistent cleanup errors.",
+  "historical_context": "Same signature in Windows merge-queue run 30960246250 on PR 37209, in TestLoadChangeCacheDirOneCore_by_device_name_supports_cache_dir/ByRemoteContext_testCache. That run remains failed at attempt 1; prior record recommends checking handle lifetimes but establishes no durable fix. Exact error string is already approved in the workflow rerunner."
+}
