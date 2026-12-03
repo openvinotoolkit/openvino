@@ -5,6 +5,7 @@
 #include "single_op_tests/grouped_matmul.hpp"
 
 #include "common_test_utils/test_constants.hpp"
+#include "utils/precision_support.h"
 
 namespace {
 using namespace ov::test;
@@ -62,7 +63,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_GroupedMatMul_Compressed,
                                             ::testing::Values(false),
                                             ::testing::Values(-1, 16),
                                             ::testing::Values(ov::test::utils::DEVICE_CPU),
-                                            ::testing::Values("GatherMatmulCompressed"),
+                                            ::testing::Values(ov::intel_cpu::hasAvx2Support() ? "GatherMatmulCompressed" : "GatherMatmul"),
                                             ::testing::Values(ov::AnyMap{})),
                          GroupedMatMulCompressedLayerTest::getTestCaseName);
 
@@ -78,7 +79,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_GroupedMatMul_Compressed_CornerCases,
                                             ::testing::Values(false),
                                             ::testing::Values(-1),
                                             ::testing::Values(ov::test::utils::DEVICE_CPU),
-                                            ::testing::Values("GatherMatmulCompressed"),
+                                            ::testing::Values(ov::intel_cpu::hasAvx2Support() ? "GatherMatmulCompressed" : "GatherMatmul"),
                                             ::testing::Values(ov::AnyMap{})),
                          GroupedMatMulCompressedLayerTest::getTestCaseName);
 

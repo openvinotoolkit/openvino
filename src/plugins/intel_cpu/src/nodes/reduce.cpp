@@ -2188,11 +2188,16 @@ void Reduce::initSupportedPrimitiveDescriptors() {
         }
     } else {
         pushDesc(LayoutType::ncsp, LayoutType::ncsp, ov::element::f32, ov::element::f32, impl_desc_type::ref);
-        if (!keep_dims && fusedWith.empty() &&
+        if (fusedWith.empty() &&
             (getInputShapeAtPort(REDUCE_DATA).getRank() == 4 || getInputShapeAtPort(REDUCE_DATA).getRank() == 5)) {
-            // Reference reduction walks logical elements, excluding blocked channel padding.
-            pushDesc(LayoutType::nCsp8c, LayoutType::ncsp, ov::element::f32, ov::element::f32, impl_desc_type::ref);
-            pushDesc(LayoutType::nCsp16c, LayoutType::ncsp, ov::element::f32, ov::element::f32, impl_desc_type::ref);
+            // Reference reduction maps logical elements to physical offsets on both sides.
+            for (const auto format : {LayoutType::nspc, LayoutType::nCsp8c, LayoutType::nCsp16c}) {
+                pushDesc(format,
+                         keep_dims ? format : LayoutType::ncsp,
+                         ov::element::f32,
+                         ov::element::f32,
+                         impl_desc_type::ref);
+            }
         }
     }
 }
@@ -3584,18 +3589,14 @@ void Reduce::reduce_ref_process(const float* in_ptr,
     }
     reduced_dims_work_amount /= work_amount_dst;
 
-    VectorDims src_strides =
-        getParentEdgeAt(REDUCE_DATA)->getMemory().getDescWithType<BlockedMemoryDesc>()->getStrides();
-    const bool blockedInput = layout == ReduceLayoutType::reduce_blocked;
+    VectorDims src_strides(src_dims.size(), 1);
     const auto src_desc = MemoryDescUtils::convertToDnnlMemoryDesc(getSrcMemoryAtPort(REDUCE_DATA)->getDescPtr());
     const dnnl::impl::memory_desc_wrapper src_wrapper(src_desc->getDnnlDesc().get());
-    if (blockedInput) {
-        // Increment logical indices, then map them to blocked physical offsets at each read.
-        // Iterating src_dims (not padded dimensions) ensures padding never contributes.
-        src_strides.assign(src_dims.size(), 1);
-        for (size_t axis = src_dims.size() - 1; axis > 0; --axis) {
-            src_strides[axis - 1] = src_strides[axis] * src_dims[axis];
-        }
+    const auto dst_desc = MemoryDescUtils::convertToDnnlMemoryDesc(getDstMemoryAtPort(0)->getDescPtr());
+    const dnnl::impl::memory_desc_wrapper dst_wrapper(dst_desc->getDnnlDesc().get());
+    // Iterate logical dimensions, excluding channel padding for blocked layouts.
+    for (size_t axis = src_dims.size() - 1; axis > 0; --axis) {
+        src_strides[axis - 1] = src_strides[axis] * src_dims[axis];
     }
     parallel_nt(0, [&](const int ithr, const int nthr) {
         int j = 0;
@@ -3620,7 +3621,7 @@ void Reduce::reduce_ref_process(const float* in_ptr,
                     }
                     update_idx = false;
                 }
-                const size_t offset = blockedInput ? src_wrapper.off_l(src_idx) : src_idx;
+                const size_t offset = src_wrapper.off_l(src_idx);
                 reduce_prod = func(reduce_prod, in_ptr[offset]);
                 for (j = axes_for_reduction.size() - 1; j >= 0; j--) {
                     src_counters[axes_for_reduction[j]]++;
@@ -3632,7 +3633,7 @@ void Reduce::reduce_ref_process(const float* in_ptr,
                     update_idx = true;
                 }
             }
-            out_ptr[dst_idx] = reduce_prod;
+            out_ptr[dst_wrapper.off_l(dst_idx)] = reduce_prod;
             for (j = process_dst_dims.size() - 1; j >= 0; j--) {
                 dst_counters[j]++;
                 if (dst_counters[j] < process_dst_dims[j]) {
@@ -3648,6 +3649,8 @@ void Reduce::reduce_ref_process(const float* in_ptr,
 
 inline void Reduce::reduce_ref_map(float* out_ptr, size_t work_amount_dst, size_t reduced_dims_work_amount) {
     const auto& cpu_parallel = context->getCpuParallel();
+    const auto dst_desc = MemoryDescUtils::convertToDnnlMemoryDesc(getDstMemoryAtPort(0)->getDescPtr());
+    const dnnl::impl::memory_desc_wrapper dst_wrapper(dst_desc->getDnnlDesc().get());
     switch (algorithm) {
     case Algorithm::ReduceAnd:
     case Algorithm::ReduceL1:
@@ -3660,18 +3663,20 @@ inline void Reduce::reduce_ref_map(float* out_ptr, size_t work_amount_dst, size_
         break;
     case Algorithm::ReduceL2:
         cpu_parallel->parallel_for(work_amount_dst, [&](size_t i) {
-            out_ptr[i] = std::sqrt(out_ptr[i]);
+            const auto offset = dst_wrapper.off_l(i);
+            out_ptr[offset] = std::sqrt(out_ptr[offset]);
         });
         break;
     case Algorithm::ReduceLogSum:
     case Algorithm::ReduceLogSumExp:
         cpu_parallel->parallel_for(work_amount_dst, [&](size_t i) {
-            out_ptr[i] = logf(out_ptr[i]);
+            const auto offset = dst_wrapper.off_l(i);
+            out_ptr[offset] = logf(out_ptr[offset]);
         });
         break;
     case Algorithm::ReduceMean:
         cpu_parallel->parallel_for(work_amount_dst, [&](size_t i) {
-            out_ptr[i] /= reduced_dims_work_amount;
+            out_ptr[dst_wrapper.off_l(i)] /= reduced_dims_work_amount;
         });
         break;
     default:

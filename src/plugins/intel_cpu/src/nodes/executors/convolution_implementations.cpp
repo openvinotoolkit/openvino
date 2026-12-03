@@ -22,6 +22,7 @@
 
 #if defined(OPENVINO_ARCH_X86) || defined(OPENVINO_ARCH_X86_64)
 #    include "cpu/x64/cpu_isa_traits.hpp"
+#    include "openvino/runtime/system_conf.hpp"
 #    include "post_ops.hpp"
 #endif
 
@@ -244,7 +245,7 @@ const std::vector<ExecutorImplementation<ConvAttrs>>& getImplementations() {
                                                  memoryFormatFilter, dnnlConvolutionMappingNotation), MEMORY_FORMAT_MISMATCH);
                 VERIFY(!isQuantized(config), UNSUPPORTED_SRC_PRECISIONS);
                 VERIFY(none_of(srcType(config), ov::element::bf16, ov::element::f16), UNSUPPORTED_SRC_PRECISIONS);
-                VERIFY(DnnlConvolutionPrimitive::isNspcAvailable(config), HEURISTICS_MISMATCH);
+                VERIFY(DnnlConvolutionPrimitive::isNspcAvailable(config) || !ov::with_cpu_x86_avx2(), HEURISTICS_MISMATCH);
 
                 return true;
             },

@@ -2,12 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include <vector>
+#include "low_precision_transformations/reduce_mean_transformation.hpp"
 
 #include <gtest/gtest.h>
 
-#include "low_precision_transformations/reduce_mean_transformation.hpp"
+#include <vector>
 
+#include "utils/precision_support.h"
 
 using namespace LayerTestsDefinitions;
 
@@ -141,11 +142,23 @@ const std::vector<LayerTestsDefinitions::ReduceMeanTransformationParam> params =
     },
 };
 
+const auto cpuParams = [] {
+    auto values = params;
+    if (!ov::intel_cpu::hasAvx2Support()) {
+        for (auto& value : values) {
+            if (value.expectedKernelType == "u8") {
+                value.expectedKernelType = "f32";
+            }
+        }
+    }
+    return values;
+}();
+
 INSTANTIATE_TEST_SUITE_P(smoke_LPT, ReduceMeanTransformation,
     ::testing::Combine(
         ::testing::ValuesIn(netPrecisions),
         ::testing::Values(ov::PartialShape({ 1, 3, 10, 10 })),
         ::testing::Values(ov::test::utils::DEVICE_CPU),
-        ::testing::ValuesIn(params)),
+        ::testing::ValuesIn(cpuParams)),
     ReduceMeanTransformation::getTestCaseName);
 }  // namespace
