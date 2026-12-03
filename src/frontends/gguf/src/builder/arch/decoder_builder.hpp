@@ -50,7 +50,7 @@ private:
     std::string build_eagle3(const std::string& embeddings);
     std::string build_dflash(const std::string& embeddings);
     bool selects_output_rows(int il) const {
-        return il == m_cfg.n_layer - 1 && !m_cfg.embedding_model && !m_export_hidden;
+        return il == m_cfg.n_layer - 1 && !m_cfg.embedding_model && !m_cfg.classifier_head && !m_export_hidden;
     }
     std::string nextn_weight(const std::string& name) const;
     std::string lm_head_weight() const;
