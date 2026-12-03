@@ -1,0 +1,42 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-03-18-43-15-339-47159844192",
+  "timestamp": "2026-12-03T18:43:15Z",
+  "run_id": "47159844192",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/47159844192",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "pr_number": "38093",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/38093",
+  "author": "darktears",
+  "category": "Flaky Test",
+  "title": "CachingTest LoadMultiWithConfig_race import_model call count mismatch on Windows",
+  "signature": "Actual function call count doesnt match EXPECT_CALL import_model Expected called times Actual called times unsatisfied and active|Flaky Test",
+  "signature_hash": "43e136cf67333978",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "C++ unit tests / C++ unit tests",
+      "conclusion": "failure",
+      "symptom": "OpenVINO Inference Functional Tests fail: CachingTest/CachingTest.LoadMultiWithConfig_race/ByModelName_testCache, import_model called 7 times instead of 8"
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Aggregate status step fails (exit 1) because the C++ unit tests job failed"
+    }
+  ],
+  "key_errors": [
+    "caching_test.cpp(2673): error: Actual function call count doesn't match EXPECT_CALL(*mockPlugin, import_model(A<std::istream&>(), _))... Expected: to be called 8 times Actual: called 7 times - unsatisfied and active",
+    "caching_test.cpp(318): error: Value of: Mock::VerifyAndClearExpectations(mockPlugin.get()) Actual: false Expected: true",
+    "[  FAILED  ] CachingTest/CachingTest.LoadMultiWithConfig_race/ByModelName_testCache, where GetParam() = ((4-byte object <02-00 00-00>, \"ByModelName\", false), \"testCache\") (2046 ms)"
+  ],
+  "root_cause": "Timing-dependent race test. CachingTest.LoadMultiWithConfig_race loops for 2 s, building a MULTI device list of 1 to 9 mock devices per iteration, and asserts that import_model(istream) is called exactly devCount-1 times per iteration (caching_test.cpp around L2644-2683). In the failing iteration (ByModelName_testCache) the mock recorded 7 import calls where 8 were expected, so the expectation stayed unsatisfied and the TearDown VerifyAndClearExpectations check (caching_test.cpp L318) failed. The failure is a call-count assertion in the mock harness, not a model load error. The same signature has 15 recorded occurrences across many unrelated PRs. The 3 PR-changed files (NPUW base_sync_infer_request.cpp, compiled_model.cpp, serialization.cpp) are not on the caching or MULTI test path, so the PR is unlikely to be causal (not verified in depth).",
+  "reproduction_steps": "Build the Windows Release inference functional tests and run the inference functional tests binary with --gtest_filter='*LoadMultiWithConfig_race*' in a loop. Each case runs for about 2 s, so the race may need several repetitions to reproduce.",
+  "recommended_actions": [
+    "Rerun the failed jobs through remediate_transient_failure (transient flaky test; the job re-runs failed jobs if the PR is still queued).",
+    "Stabilize CachingTest.LoadMulti*_race in src/inference/tests/functional/caching_test.cpp: synchronize on MULTI device loads before verifying import_model expectations, or relax the exact count.",
+    "Review the pending rerun pattern proposal for the gmock message Actual function call count doesn't match EXPECT_CALL(*mockPlugin, import_model)."
+  ],
+  "prevention_strategies": "Keep race tests deterministic: do not assert exact mock call counts during timing-dependent loops, and verify expectations only after the asynchronous work has completed. Track the flake in one issue and link new occurrences to it.",
+  "historical_context": "Pattern 43e136cf67333978 (first seen 2026-07-13, 15 occurrences including this run). The previous occurrence was investigation 2026-12-03-12-13-35-826-47089288305 on PR 40493 with the same signature. Related LoadMulti_race records with the same mock count symptom on Windows: patterns 0528d54ff68248cd, 5f5789b1a8659a47, 18324e8563a426a9."
+}
