@@ -8,9 +8,6 @@
 
 #include "intel_npu/common/device_helpers.hpp"
 #include "intel_npu/config/options.hpp"
-#include "intel_npu/utils/zero/zero_cmd_queue_pool.hpp"
-#include "intel_npu/utils/zero/zero_init.hpp"
-#include "intel_npu/utils/zero/zero_utils.hpp"
 #include "metadata.hpp"
 
 namespace {
