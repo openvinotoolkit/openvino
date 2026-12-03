@@ -14,9 +14,7 @@
 
 #include "openvino/opsets/opset10.hpp"
 
-#define private public
 #include "compiled_model.hpp"
-#undef private
 #include "intel_npu/config/config.hpp"
 #include "intel_npu/config/npuw.hpp"
 #include "moe/moe_subgraph.hpp"
@@ -81,7 +79,7 @@ std::shared_ptr<const ov::Model> make_meta_model() {
 }
 
 void write_optimized_out_submodel(std::ostream& buffer) {
-    orc::with_leaf_section(buffer, CompiledModel::CompiledModelDesc::kOrcType, 0u, [&] {
+    orc::with_leaf_section(buffer, ov::npuw::CompiledModelDescTestAccessor::SubmodelDesc::kOrcType, 0u, [&] {
         auto stream = ov::npuw::s11n::Stream::writer(buffer);
 
         std::size_t device_index = 0u;
