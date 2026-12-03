@@ -23,6 +23,7 @@
 #include <sstream>
 #include <string>
 #include <tuple>
+#include <deque>
 #include <set>
 #include <vector>
 
@@ -264,22 +265,34 @@ TEST_F(pool_fixture, P8_padded_pool_key_contains_z_and_w_and_checks_padded_axes)
     EXPECT_EQ(handle_of(c), handle_of(e)) << "equal padded layouts share a block";
 }
 
+// The pinning guard is unconditional: it acts when a unified (interval carrying) request of a dynamic tensor is long lived (death_inf or span > total/8).
+// "guard off" below is a unified request whose total_exec_len is made huge so that the guard condition does not hold (intervals and class roots stay
+// identical, so the conflict check behaves as before). A death_inf request cannot be unguarded this way; the arms that use it ignore the result.
+static const pool_request* R(const pool_request& r, bool guard_on) {
+    if (guard_on) {
+        return &r;
+    }
+    static std::deque<pool_request> keep;
+    keep.push_back(r);
+    keep.back().total_exec_len = 1u << 30;
+    return &keep.back();
+}
+
 TEST_F(pool_fixture, P9_pinning_guard_refuses_oversized_blocks_to_long_lived_dynamic_requests) {
-    auto run = [&](bool guard) {
+    auto run = [&](bool guard /* true: guard condition holds, false: unified request with the guard condition disabled */) {
         ExecutionConfig cfg = get_test_default_config(eng);
-        cfg.set_property(ov::intel_gpu::enable_dynamic_pinning_guard(guard));
         memory_pool pool(eng, cfg);
         const auto big = req(1, 0, 0, 3);
-        auto a = get(pool, flat(48), 1, &big, /*dyn=*/true);
+        auto a = get(pool, flat(48), 1, R(big, guard), /*dyn=*/true);
         // long lived (> 1/8 of the axis): 32/48 passes the 0.5 threshold, but 48 > 32 * 9/8
         const auto longlived = req(2, 0, 10, 90, true, false, /*total=*/100);
-        auto b = get(pool, flat(32), 2, &longlived, true);
+        auto b = get(pool, flat(32), 2, R(longlived, guard), true);
         // short lived: unaffected
         const auto shortlived = req(3, 0, 20, 22, true, false, 100);
-        auto c = get(pool, flat(32), 3, &shortlived, true);
+        auto c = get(pool, flat(32), 3, R(shortlived, guard), true);
         // infinite lifetime counts as long lived
         const auto forever = req(4, 0, 50, 0, true, /*inf=*/true, 100);
-        auto d = get(pool, flat(32), 4, &forever, true);
+        auto d = get(pool, flat(32), 4, R(forever, guard), true);
         return std::make_tuple(handle_of(a) == handle_of(b), handle_of(a) == handle_of(c), handle_of(a) == handle_of(d));
     };
     const auto off = run(false);
@@ -290,7 +303,6 @@ TEST_F(pool_fixture, P9_pinning_guard_refuses_oversized_blocks_to_long_lived_dyn
     EXPECT_FALSE(std::get<2>(on)) << "guard on: death_inf counts as long lived";
     // static requests are never guarded
     ExecutionConfig cfg = get_test_default_config(eng);
-    cfg.set_property(ov::intel_gpu::enable_dynamic_pinning_guard(true));
     memory_pool pool(eng, cfg);
     const auto big = req(1, 0, 0, 3);
     auto a = get(pool, flat(48), 1, &big, false);
@@ -302,18 +314,17 @@ TEST_F(pool_fixture, P9_pinning_guard_refuses_oversized_blocks_to_long_lived_dyn
 // Pinning guard refinement (later-tenant exemption). A long-lived dynamic request that sits in a hole between existing tenants of an oversized block does not
 // extend the occupied span of the block: refusing it would add a block while the old one stays alive (sd15unet skip connections).
 TEST_F(pool_fixture, P10a_pinning_guard_accepts_oversized_block_when_a_later_tenant_exists) {
-    auto run = [&](bool guard) {
+    auto run = [&](bool guard /* true: guard condition holds, false: unified request with the guard condition disabled */) {
         ExecutionConfig cfg = get_test_default_config(eng);
-        cfg.set_property(ov::intel_gpu::enable_dynamic_pinning_guard(guard));
         memory_pool pool(eng, cfg);
         const auto early = req(1, 0, 0, 3);
-        auto a = get(pool, flat(48), 1, &early, /*dyn=*/true);
+        auto a = get(pool, flat(48), 1, R(early, guard), /*dyn=*/true);
         const auto late = req(2, 0, 95, 99);
-        auto z = get(pool, flat(48), 2, &late, true);
+        auto z = get(pool, flat(48), 2, R(late, guard), true);
         EXPECT_EQ(handle_of(a), handle_of(z)) << "setup: the two tenants share the block";
         // long lived (80 > 100/8), 32/48 passes the 0.5 threshold, 48 > 32 * 9/8: the plain guard refuses the block
         const auto longlived = req(3, 0, 10, 90);
-        auto r = get(pool, flat(32), 3, &longlived, true);
+        auto r = get(pool, flat(32), 3, R(longlived, guard), true);
         return std::make_pair(handle_of(a) == handle_of(r), pool.get_non_padded_pool_size());
     };
     const auto off = run(false);
@@ -326,18 +337,17 @@ TEST_F(pool_fixture, P10a_pinning_guard_accepts_oversized_block_when_a_later_ten
 
 TEST_F(pool_fixture, P10b_pinning_guard_still_refuses_request_that_extends_the_block_span) {
     // Qwen3 SDPA 4K shape: a long tensor placed after the existing users of the block would pin it while later short-lived tenants arrive.
-    auto run = [&](bool guard) {
+    auto run = [&](bool guard /* true: guard condition holds, false: unified request with the guard condition disabled */) {
         ExecutionConfig cfg = get_test_default_config(eng);
-        cfg.set_property(ov::intel_gpu::enable_dynamic_pinning_guard(guard));
         memory_pool pool(eng, cfg);
         const auto early = req(1, 0, 0, 3);
-        auto a = get(pool, flat(48), 1, &early, true);
+        auto a = get(pool, flat(48), 1, R(early, guard), true);
         const auto longlived = req(2, 0, 10, 90);
-        auto r = get(pool, flat(32), 2, &longlived, true);
+        auto r = get(pool, flat(32), 2, R(longlived, guard), true);
         const auto t1 = req(3, 0, 20, 22);
-        auto s1 = get(pool, flat(32), 3, &t1, true);
+        auto s1 = get(pool, flat(32), 3, R(t1, guard), true);
         const auto t2 = req(4, 0, 30, 32);
-        auto s2 = get(pool, flat(48), 4, &t2, true);
+        auto s2 = get(pool, flat(48), 4, R(t2, guard), true);
         return std::make_tuple(handle_of(a) == handle_of(r), handle_of(a) == handle_of(s1), handle_of(a) == handle_of(s2), pool.get_non_padded_pool_size());
     };
     const auto off = run(false);
@@ -354,7 +364,6 @@ TEST_F(pool_fixture, P10b_pinning_guard_still_refuses_request_that_extends_the_b
 
 TEST_F(pool_fixture, P10c_pinning_guard_exemption_needs_a_later_tenant_with_known_intervals) {
     ExecutionConfig cfg = get_test_default_config(eng);
-    cfg.set_property(ov::intel_gpu::enable_dynamic_pinning_guard(true));
     {   // a tenant only after the request is enough: the block is already occupied past the end of the request
         memory_pool pool(eng, cfg);
         const auto late = req(1, 0, 95, 99);
@@ -405,13 +414,33 @@ TEST_F(pool_fixture, P10c_pinning_guard_exemption_needs_a_later_tenant_with_know
 // documents that the guard keeps refusing a long-lived request that has no later tenant.
 TEST_F(pool_fixture, P10c2_control_guard_still_refuses_without_later_tenant_for_infinite_death) {
     ExecutionConfig cfg = get_test_default_config(eng);
-    cfg.set_property(ov::intel_gpu::enable_dynamic_pinning_guard(true));
     memory_pool pool(eng, cfg);
     const auto early = req(1, 0, 0, 3);
     auto a = get(pool, flat(48), 1, &early, true);
     const auto forever = req(2, 0, 10, 0, true, /*inf=*/true);
     auto r = get(pool, flat(32), 2, &forever, true);
     EXPECT_NE(handle_of(a), handle_of(r));
+}
+
+// Regression for the unconditional guard (SDPA 4K pinning shape): an unified dynamic request that lives long and has no later tenant must be refused an
+// oversized block; the same request without a unified request (legacy) takes it.
+TEST_F(pool_fixture, P10f_unconditional_guard_refuses_oversized_block_for_unified_dynamic_request_without_later_tenant) {
+    ExecutionConfig cfg = get_test_default_config(eng);
+    const auto early = req(1, 0, 0, 3);
+    const auto longlived = req(2, 0, 10, 90);
+    {
+        memory_pool pool(eng, cfg);
+        auto a = get(pool, flat(48), 1, &early, true);
+        auto r = get(pool, flat(32), 2, &longlived, true);
+        EXPECT_NE(handle_of(a), handle_of(r)) << "unified request: no pinning of the 48-block by a long-lived 32";
+        EXPECT_EQ(pool.get_non_padded_pool_size(), 2u);
+    }
+    {
+        memory_pool pool(eng, cfg);
+        auto a = get(pool, flat(48), 1, nullptr, true);
+        auto r = get(pool, flat(32), 2, nullptr, true);
+        EXPECT_EQ(handle_of(a), handle_of(r)) << "legacy (request-less) call is not guarded";
+    }
 }
 
 // P10d CHARACTERISES THE CURRENT BEHAVIOUR (not a desired outcome): the later-tenant exemption can be worse than the plain guard.
@@ -431,9 +460,8 @@ TEST_F(pool_fixture, P10d_CHARACTERISES_CURRENT_exemption_may_cost_more_than_pla
         return sum;
     };
     const size_t b48 = flat(48).bytes_count(), b32 = flat(32).bytes_count();
-    auto run = [&](bool guard, bool long_first_in_own_block) {
+    auto run = [&](bool guard /* true: guard condition holds, false: unified request with the guard condition disabled */, bool long_first_in_own_block) {
         ExecutionConfig cfg = get_test_default_config(eng);
-        cfg.set_property(ov::intel_gpu::enable_dynamic_pinning_guard(guard));
         memory_pool pool(eng, cfg);
         std::vector<std::pair<const void*, size_t>> created;
         const auto early = req(1, 0, 0, 3);
@@ -443,21 +471,21 @@ TEST_F(pool_fixture, P10d_CHARACTERISES_CURRENT_exemption_may_cost_more_than_pla
         memory::ptr a, z, r, s2;
         if (long_first_in_own_block) {
             // plain guard arrangement: long gets its own 32 B block (born first so that it cannot see the big block), then the rest
-            r = get(pool, flat(32), 3, &longlived, true);
+            r = get(pool, flat(32), 3, R(longlived, guard), true);
             created.emplace_back(handle_of(r), b32);
-            a = get(pool, flat(48), 1, &early, true);
+            a = get(pool, flat(48), 1, R(early, guard), true);
             created.emplace_back(handle_of(a), b48);
-            z = get(pool, flat(48), 2, &late, true);
+            z = get(pool, flat(48), 2, R(late, guard), true);
             created.emplace_back(handle_of(z), b48);
         } else {
-            a = get(pool, flat(48), 1, &early, true);
+            a = get(pool, flat(48), 1, R(early, guard), true);
             created.emplace_back(handle_of(a), b48);
-            z = get(pool, flat(48), 2, &late, true);
+            z = get(pool, flat(48), 2, R(late, guard), true);
             created.emplace_back(handle_of(z), b48);
-            r = get(pool, flat(32), 3, &longlived, true);
+            r = get(pool, flat(32), 3, R(longlived, guard), true);
             created.emplace_back(handle_of(r), b32);
         }
-        s2 = get(pool, flat(48), 4, &t2, true);
+        s2 = get(pool, flat(48), 4, R(t2, guard), true);
         created.emplace_back(handle_of(s2), b48);
         return std::make_tuple(total_bytes(created), pool.get_non_padded_pool_size(), handle_of(a) == handle_of(r), handle_of(a) == handle_of(s2));
     };
@@ -477,16 +505,15 @@ TEST_F(pool_fixture, P10d_CHARACTERISES_CURRENT_exemption_may_cost_more_than_pla
 // C-3: a later tenant leaves again (grow / shrink / re-fetch). The request accepted because of it keeps the block; only the benefit is lost, never
 // correctness: the pool total equals the guard-off result for the same step.
 TEST_F(pool_fixture, P10e_later_tenant_leaves_request_keeps_block_pool_total_equals_guard_off) {
-    auto run = [&](bool guard) {
+    auto run = [&](bool guard /* true: guard condition holds, false: unified request with the guard condition disabled */) {
         ExecutionConfig cfg = get_test_default_config(eng);
-        cfg.set_property(ov::intel_gpu::enable_dynamic_pinning_guard(guard));
         memory_pool pool(eng, cfg);
         const auto early = req(1, 0, 0, 3);
-        auto a = get(pool, flat(48), 1, &early, true);
+        auto a = get(pool, flat(48), 1, R(early, guard), true);
         const auto late = req(2, 0, 95, 99);
-        auto z = get(pool, flat(48), 2, &late, true);
+        auto z = get(pool, flat(48), 2, R(late, guard), true);
         const auto longlived = req(3, 0, 10, 90);
-        auto r = get(pool, flat(32), 3, &longlived, true);
+        auto r = get(pool, flat(32), 3, R(longlived, guard), true);
         const bool accepted = handle_of(a) == handle_of(r);
         const size_t before = pool.get_non_padded_pool_size();
         pool.release_memory(z.get(), 2, "n2", 0);   // the later tenant leaves (re-allocation after a shape change)
@@ -494,9 +521,9 @@ TEST_F(pool_fixture, P10e_later_tenant_leaves_request_keeps_block_pool_total_equ
         const bool still_held = handle_of(a) == handle_of(r);
         // a new short request overlapping long cannot use the block, a new one disjoint from early and long can
         const auto t2 = req(4, 0, 30, 32);
-        auto s2 = get(pool, flat(48), 4, &t2, true);
+        auto s2 = get(pool, flat(48), 4, R(t2, guard), true);
         const auto t3 = req(5, 0, 95, 99);
-        auto s3 = get(pool, flat(32), 5, &t3, true);
+        auto s3 = get(pool, flat(32), 5, R(t3, guard), true);
         std::cout << "[P10e] guard=" << guard << " accepted=" << accepted << " blocks before/after release " << before << "/" << after
                   << " after t2,t3 " << pool.get_non_padded_pool_size() << " t3 in block " << (handle_of(s3) == handle_of(a)) << std::endl;
         return std::make_tuple(accepted, before, after, still_held, pool.get_non_padded_pool_size(), handle_of(s2) == handle_of(a));

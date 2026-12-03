@@ -481,9 +481,9 @@ memory::ptr memory_pool::get_from_non_padded_pool(const layout& layout,
                                                   bool is_dynamic,
                                                   const pool_request* request) {
     const auto layout_bytes_count = layout.bytes_count();
-    // UIA-4 long-lived dynamic pinning guard (opt-in): a tensor that lives longer than 1/8 of the execution axis (or forever) must not be placed
+    // UIA-4 long-lived dynamic pinning guard (unconditional; only active when the caller passed a unified request): a tensor that lives longer than 1/8 of the execution axis (or forever) must not be placed
     // into a block that is more than 12.5% larger than itself, otherwise it pins a block that many short-lived users could share.
-    const bool pinning_guard = _config.get_enable_dynamic_pinning_guard() && is_dynamic && request != nullptr && request->interval.valid &&
+    const bool pinning_guard = is_dynamic && request != nullptr && request->interval.valid &&
                                (request->interval.death_inf || (request->interval.death - request->interval.birth) > request->total_exec_len / 8);
 #ifdef ENABLE_ONEDNN_FOR_GPU
     const int f_block_size = get_feature_block_size(layout.format);
