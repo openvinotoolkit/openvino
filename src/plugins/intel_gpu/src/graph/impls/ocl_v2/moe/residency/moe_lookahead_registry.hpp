@@ -104,6 +104,7 @@ private:
     struct Recall {
         uint64_t matched = 0;
         uint64_t selections = 0;
+        uint64_t steps = 0;
     };
     std::unordered_map<size_t, Recall> m_recall;
     std::unique_ptr<ExpertPrefetcher> m_prefetcher;

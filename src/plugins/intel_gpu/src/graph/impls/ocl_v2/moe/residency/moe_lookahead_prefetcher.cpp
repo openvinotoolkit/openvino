@@ -81,6 +81,14 @@ size_t worker_count() {
     return 8;
 }
 
+size_t prefetch_limit() {
+    static const size_t limit = [] {
+        const auto* value = std::getenv("OV_GPU_LES_PREFETCH_K");
+        return value != nullptr ? static_cast<size_t>(std::strtoull(value, nullptr, 10)) : size_t{0};
+    }();
+    return limit;
+}
+
 }  // namespace
 
 struct ExpertPrefetcher::State {
@@ -510,7 +518,9 @@ struct ExpertPrefetcher::State {
                         consume(*prediction);
                         throw;
                     }
-                    for (auto expert : experts) {
+                    const auto limit = prefetch_limit() ? std::min(prefetch_limit(), experts.size()) : experts.size();
+                    for (size_t rank = 0; rank < limit; ++rank) {
+                        const auto expert = experts[rank];
                         OPENVINO_ASSERT(expert < static_cast<uint32_t>(binding->config.num_expert), "Invalid predicted expert ID");
                         std::optional<LRUCache::Load> load;
                         {

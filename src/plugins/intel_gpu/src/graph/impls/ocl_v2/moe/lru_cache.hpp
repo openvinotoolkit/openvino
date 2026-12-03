@@ -154,6 +154,16 @@ private:
     uint64_t need_demand_inflight = 0;
     uint64_t need_missing = 0;
     uint64_t prefetch_cancelled = 0;
+    // Prefetches of wrongly predicted experts, by copy state when the real router runs
+    uint64_t wrong_prefetch_done = 0;
+    uint64_t wrong_prefetch_copying = 0;
+    uint64_t wrong_prefetch_queued = 0;
+    uint64_t wrong_prefetch_evicted = 0;
+    uint64_t m_partition_calls = 0;
+    uint64_t m_traced_prefetch_loads = 0;
+    uint64_t m_traced_prefetch_cancelled = 0;
+    // State of each predicted expert when the prefetcher handled it: resident, loading, issued, over quota, no victim
+    std::unordered_map<uint32_t, uint8_t> m_prediction_states;
     DurationStats prefetch_queue;
     DurationStats prefetch_transfer;
     DurationStats demand_queue;

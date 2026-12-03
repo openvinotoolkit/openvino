@@ -32,6 +32,7 @@ using ov::intel_gpu::ocl::moe::RoutedWeightViews;
 #    include <initializer_list>
 #    include <iostream>
 #    include <limits>
+#    include <map>
 #    include <mutex>
 #    include <numeric>
 #    include <oneapi/dnnl/dnnl.hpp>
@@ -82,6 +83,85 @@ inline dnnl::algorithm moe_activation_to_dnnl_algo(ov::op::internal::MOE::Activa
         return dnnl::algorithm::eltwise_swish;
     }
 }
+
+// Debug: host time of each LES decode MoE layer by phase (OV_GPU_LES_LAYER_TIMING=1). Totals are printed at exit,
+// and the first OV_GPU_LES_STEP_TRACE steps of each layer are printed as they happen.
+class LesLayerTiming {
+public:
+    enum Phase : size_t { GAP, READBACK, PREDICT, TO_PASS_A, TO_RETURN, PHASES };
+    using Stamps = std::array<uint64_t, PHASES>;  // entry, after readback, after prediction, after pass A, at return
+
+    static LesLayerTiming* get() {
+        static LesLayerTiming* timing = [] {
+            const char* value = std::getenv("OV_GPU_LES_LAYER_TIMING");
+            return value != nullptr && std::string_view(value) == "1" ? new LesLayerTiming() : nullptr;
+        }();
+        return timing;
+    }
+
+    static uint64_t now() {
+        return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+    }
+
+    void add(const std::string& layer, const Stamps& stamps, size_t missing) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        auto& sums = m_layers[layer];
+        ++sums.steps;
+        sums.missing_steps += missing ? 1 : 0;
+        Stamps durations{};
+        durations[GAP] = m_last_return ? stamps[0] - m_last_return : 0;
+        for (size_t phase = READBACK; phase < PHASES; ++phase) {
+            durations[phase] = stamps[phase] - stamps[phase - 1];
+        }
+        for (size_t phase = 0; phase < PHASES; ++phase) {
+            sums.ns[phase] += durations[phase];
+        }
+        m_last_return = stamps[TO_RETURN];
+        if (sums.steps <= m_step_limit) {
+            std::ostringstream message;
+            message << "LES_LAYER_STEP_TIMING layer=" << layer << " step=" << sums.steps << " missing=" << missing;
+            print(message, durations);
+            std::cerr << message.str();
+        }
+    }
+
+    static void report() {
+        auto* timing = get();
+        std::lock_guard<std::mutex> lock(timing->m_mutex);
+        for (const auto& [layer, sums] : timing->m_layers) {
+            std::ostringstream message;
+            message << "LES_LAYER_TIMING layer=" << layer << " steps=" << sums.steps << " missing_steps=" << sums.missing_steps;
+            print(message, sums.ns);
+            std::cerr << message.str();
+        }
+        timing->m_layers.clear();
+    }
+
+private:
+    LesLayerTiming() {
+        const char* limit = std::getenv("OV_GPU_LES_STEP_TRACE");
+        m_step_limit = limit != nullptr ? std::strtoull(limit, nullptr, 10) : 0;
+        std::atexit(report);
+    }
+
+    static void print(std::ostringstream& message, const Stamps& ns) {
+        static constexpr std::array<const char*, PHASES> names{"gap", "readback", "predict", "to_pass_a", "to_return"};
+        for (size_t phase = 0; phase < PHASES; ++phase) {
+            message << ' ' << names[phase] << "_us=" << ns[phase] / 1000;
+        }
+        message << '\n';
+    }
+
+    struct Sums {
+        uint64_t steps = 0;
+        uint64_t missing_steps = 0;
+        Stamps ns{};
+    };
+    std::mutex m_mutex;
+    std::map<std::string, Sums> m_layers;
+    uint64_t m_last_return = 0;
+    uint64_t m_step_limit = 0;
+};
 
 // GEMM implementation of a token-count regime. Fixed at impl creation, see moe_3gemm_swiglu_opt_impl().
 enum class MoeGemmImpl : uint8_t {
@@ -1830,6 +1910,19 @@ public:
         }
         const bool compare = demand_les && moe_otd::les_prediction_compare_enabled();
         std::vector<uint32_t> experts;
+        auto* timing = split_les && token_num == 1 ? LesLayerTiming::get() : nullptr;
+        LesLayerTiming::Stamps stamps{};
+        size_t timed_missing = 0;
+        if (timing) {
+            stamps[0] = LesLayerTiming::now();
+        }
+        static const bool predict_before_readback = [] {
+            const auto* value = std::getenv("OV_GPU_LES_PREDICT_BEFORE_READBACK");
+            return value == nullptr || std::string_view(value) != "0";
+        }();
+        if (predict && predict_before_readback) {
+            enqueue_lookahead_prediction(events, instance, token_num);
+        }
         if (split_les || compare) {
             experts.resize(token_num * static_cast<size_t>(max_topk));
             stream.wait_for_events(events);
@@ -1838,8 +1931,14 @@ public:
             }
             scratch.topk_id->copy_to(stream, experts.data(), 0, 0, experts.size() * sizeof(uint32_t), true);
         }
-        if (predict) {
+        if (timing) {
+            stamps[1] = LesLayerTiming::now();
+        }
+        if (predict && !predict_before_readback) {
             enqueue_lookahead_prediction(events, instance, token_num);
+        }
+        if (timing) {
+            stamps[2] = LesLayerTiming::now();
         }
         if (split_les || compare) {
             if (compare) {
@@ -2110,6 +2209,10 @@ public:
                             dependencies = {ret_event};
                             stream.flush();
                         }
+                        if (timing && wave == 0) {
+                            stamps[3] = LesLayerTiming::now();
+                            timed_missing = partition->missing_pairs.size();
+                        }
                         auto copy_events = partition->wait_events;
                         if (demand_event) {
                             copy_events.push_back(demand_event);
@@ -2128,6 +2231,10 @@ public:
                     ret = exec_batched_gemv_reduce(ret_event, instance, scratch, token_num);
                     auto complete = stream.enqueue_marker({ret}, true);
                     stream.flush();
+                    if (timing) {
+                        stamps[4] = LesLayerTiming::now();
+                        timing->add(instance.id(), stamps, timed_missing);
+                    }
                     return complete;
                 } catch (...) {
                     prefetcher.cancel_all();
