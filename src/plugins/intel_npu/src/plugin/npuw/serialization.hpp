@@ -56,7 +56,7 @@ const constexpr ov::npuw::s11n::IndicatorType NPUW_FLUX2_COMPILED_MODEL_INDICATO
 const constexpr ov::npuw::s11n::IndicatorType NPUW_BATCHED_COMPILED_MODEL_INDICATOR =
     {char{0x42}, char{0x41}, char{0x54}, char{0x43}, char{0x4d}, char{0x4f}};
 
-const constexpr char* NPUW_SERIALIZATION_VERSION = "0.36";
+const constexpr char* NPUW_SERIALIZATION_VERSION = "0.37";
 
 // Forward declaration
 namespace intel_npu {
@@ -227,6 +227,9 @@ struct SubmodelDeserializeCtx {
 };
 
 BF16Cache get_bf16_consts(const std::shared_ptr<ov::Model>& model);
+
+// Maps constant data pointers to weightless bin offsets. A pointer that maps to several offsets is dropped.
+std::unordered_map<const void*, std::size_t> collect_const_offsets(const std::shared_ptr<ov::Model>& model);
 
 // The NPUW stream type IS the ORC stream.
 using Stream = ::ov::npuw::orc::Stream;
