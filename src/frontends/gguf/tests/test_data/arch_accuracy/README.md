@@ -24,8 +24,10 @@ per-layer embeddings and shared KV layers that omit unused K/V weights (`gemma4-
 | Fixtures | llama.cpp CPU oracle |
 |---|---|
 | Decoder/embedding fixtures other than the cases below | Upstream `03fa73cb27f5c251b9528489b18d303b1366aca4` (2026-09-08; includes Muse Glimmer) |
-| `lfm2-encoder`, `lfm2-embed-mean`, `lfm2-embed-cls`, `lfm2-embed-last`, `lfm2-colbert`, `lfm3-d1` | Upstream `604cc430239c76ff636c443e3400bf552b750421` |
+| `lfm2-encoder`, `lfm2-embed-mean`, `lfm2-embed-cls`, `lfm2-embed-last`, `lfm2-colbert`, `lfm3-d1`, `spark2_5` | Upstream `604cc430239c76ff636c443e3400bf552b750421` |
+| `flint`, `flint-rescale`, `mellum-yarn`, `mellum-yarn-logmul` | Upstream `e087c6c4e7bf6b773a6d3cf6c5bdd41fa6d9e2c1` (2026-11-26) |
 | `mamba2`, `mamba2-tied`, `nemotron_h` | `476c01efe88aad7880a8132d5d3a415f2ca75139`, recorded when these fixtures were added |
+| `qwen35-cls`, `qwen35-cls-bias` | Upstream `e087c6c4e7bf6b773a6d3cf6c5bdd41fa6d9e2c1` (2026-11-26; qwen35 `cls.output` since `a4cb4c61f`) |
 | `bonsai2-hadamard`, `dspark` | [PrismML-Eng/llama.cpp](https://github.com/PrismML-Eng/llama.cpp/tree/e8fd209c975c80aa7fb36a8423571ff3b1b7e955), `e8fd209c975c80aa7fb36a8423571ff3b1b7e955` |
 | `inkling2`, `inkling2-loop`, `inkling2-loop-varying` | Upstream `a6ac41c757c066941766164439f6876f2deaab04` |
 
@@ -33,11 +35,22 @@ The cases use distinct nonzero weights and nonuniform norm scales, four query he
 grouped-query attention (single KV head for Gemma), and token batches `[1,2,3]`, `[4]`,
 `[5,6]`. Decoder requests preserve state across all three batches. Embedding fixtures evaluate `[1,2,3]`
 without caches; their tests also change input lengths on the same request.
-Gemma2 and Muse Glimmer cross a two-token sliding window; SmolLM3 exercises its fourth,
-NoPE layer. ERNIE omits `expert_shared_count`, as the real 21B checkpoint does. Bailing
+Gemma2, Muse Glimmer and Spark 2.5 cross a two-token sliding window; SmolLM3 exercises its fourth,
+NoPE layer. Spark 2.5 (`spark2_5`) uses a boolean sliding-window pattern, per-head output gates and
+partial NEOX RoPE with a separate frequency base on its global layer. ERNIE omits `expert_shared_count`, as the real 21B checkpoint does. Bailing
 covers sigmoid routing, biased selection, group filtering, and a shared expert. EXAONE MoE
 also covers sigmoid routing with scale 2.5 and trailing NextN tensors; MiniMax and Hunyuan
 omit expert-normalization metadata to exercise their mandatory normalization defaults.
+Flint lists its sliding and RoPE layers as boolean arrays: NoPE full-attention layers
+surround two sliding RoPE layers, with attention sinks, sigmoid routing, biased selection
+and a shared expert. Its `rope.freq_base_swa` differs from the global base; llama.cpp
+Flint ignores it, and the fixture checks that the frontend does too. `flint-rescale` scales the
+routed gate/up expert weights by 300 so that both llama.cpp's F16 range rescaling and the
+frontend's routed-activation rescaling engage; both are exact, so the logits must still match.
+`mellum-yarn` combines YaRN with Mellum's sliding pattern: llama.cpp rotates the sliding layers
+with plain RoPE, while the full-attention layer keeps YaRN.
+`mellum-yarn-logmul` adds `rope.scaling.yarn_log_multiplier = 1`, which llama.cpp Mellum does not
+read, so neither the full-attention nor the sliding layers may apply it.
 
 Inkling fixtures cover full/sliding NoPE attention, relative bias, learned attention sinks,
 norm clipping, depth residual mixing, static/dynamic short convolutions and sigmoid/SITU MoE.
@@ -108,6 +121,11 @@ PYTHONPATH="$LLAMA_SRC/gguf-py" python3 gen_arch_accuracy.py \
     --oracle ./architecture_oracle_prism --architectures bonsai2-hadamard
 PYTHONPATH="$LLAMA_SRC/gguf-py" python3 gen_dspark_accuracy.py --oracle ./dspark_oracle
 ```
+
+`qwen35-cls.npz` replaces the LM head with a two-row `cls.output.weight` and LAST pooling,
+as MiniCPM-OCR-Jev does. It stores `scores`, the per-token class scores that
+`embedding_oracle --count 6` reads with pooling disabled; the last row is the pooled result.
+`qwen35-cls-bias.npz` adds `cls.output.bias`.
 
 `bonsai2-hadamard.npz` uses the architecture oracle with explicit Hadamard signs and
 Gated-DeltaNet feature ordering. `dspark.npz` uses the DSpark API oracle for noncausal
