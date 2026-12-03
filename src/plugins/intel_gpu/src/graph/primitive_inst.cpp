@@ -1670,6 +1670,14 @@ bool primitive_inst::can_create_static_impl_ahead() const {
             return false;
         }
     }
+    // create_onednn_primitive_attributes() can fold a fused eltwise into the f32 buffer of a fused constant
+    // (program_node::try_optimize_post_ops()), so for such nodes it must run only in update_impl()
+    for (size_t i = 0; i < node.get_dependencies().size(); ++i) {
+        const auto& dep = node.get_dependency(i);
+        if (node.is_fused_dep(i) && dep.is_type<data>() && dep.get_output_layout().data_type == data_types::f32) {
+            return false;
+        }
+    }
     return true;
 }
 
@@ -3891,10 +3899,13 @@ std::shared_ptr<primitive_impl> ImplementationsFactory::get_primitive_impl_for_p
     if (!has_updated_params) {
         updated_params = get_updated_params();
     }
-    // The shapes of the following nodes are often known now (e.g. right after a new input shape): create the static impls
-    // they will need in parallel instead of one by one when execution reaches them.
-    inst.get_network().create_static_impls_ahead(inst);
-    auto static_impl = find_impl(node, updated_params, shape_types::static_shape);
+    auto static_impl = inst.get_network().take_static_impl_created_ahead(updated_params);
+    if (!static_impl) {
+        // The shapes of the following nodes are often known now (e.g. right after a new input shape): create the static impls
+        // they will need in parallel instead of one by one when execution reaches them.
+        inst.get_network().create_static_impls_ahead(inst);
+        static_impl = find_impl(node, updated_params, shape_types::static_shape);
+    }
     if (!static_impl) {
         auto stringify_layouts = [](const std::vector<layout>& layouts) {
             if (layouts.empty()) {

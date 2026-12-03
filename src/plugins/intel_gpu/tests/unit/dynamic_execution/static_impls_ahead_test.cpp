@@ -8,6 +8,7 @@
 #include <intel_gpu/primitives/convolution.hpp>
 #include <intel_gpu/primitives/data.hpp>
 #include <intel_gpu/primitives/deconvolution.hpp>
+#include <intel_gpu/primitives/eltwise.hpp>
 #include <intel_gpu/primitives/input_layout.hpp>
 #include <intel_gpu/primitives/reorder.hpp>
 #include <set>
@@ -28,7 +29,7 @@ namespace {
 
 // When a dynamic model gets a new input shape, the first primitive that has to create its static impl synchronously also
 // creates the static oneDNN impls of the following convolutions/deconvolutions on worker threads, from their predicted
-// layouts (network::create_static_impls_ahead()). Execution then takes them from the implementations cache.
+// layouts (network::create_static_impls_ahead()). Execution then takes them instead of creating them.
 class static_impls_ahead : public ::testing::Test {
 public:
     void SetUp() override {
@@ -39,20 +40,26 @@ public:
     }
 
 protected:
-    memory::ptr make_weights(const ov::PartialShape& shape) {
-        const layout weights_layout{shape, data_types::f16, format::bfyx};
-        // Keeps the outputs near unit scale for every fan-in
-        const double range = 3.0 / std::sqrt(static_cast<double>(weights_layout.count() / shape[0].get_length()));
-        auto weights = get_test_engine().allocate_memory(weights_layout);
-        set_values(weights, rg.generate_random_1d<ov::float16>(weights_layout.count(), -range, range, 64));
-        return weights;
+    // Random values in [-range, range] with a resolution of 1/k
+    memory::ptr make_random(const layout& l, double range, int k) {
+        auto mem = get_test_engine().allocate_memory(l);
+        if (l.data_type == data_types::f32) {
+            set_values(mem, rg.generate_random_1d<float>(l.count(), -range, range, k));
+        } else {
+            set_values(mem, rg.generate_random_1d<ov::float16>(l.count(), -range, range, k));
+        }
+        return mem;
     }
 
-    memory::ptr make_input(int64_t height, int64_t width) {
-        const layout in_layout{ov::PartialShape{1, 16, height, width}, data_types::f16, format::bfyx};
-        auto input = get_test_engine().allocate_memory(in_layout);
-        set_values(input, rg.generate_random_1d<ov::float16>(in_layout.count(), -1, 1));
-        return input;
+    memory::ptr make_weights(const ov::PartialShape& shape, data_types type = data_types::f16) {
+        const layout weights_layout{shape, type, format::bfyx};
+        // Keeps the outputs near unit scale for every fan-in
+        const double range = 3.0 / std::sqrt(static_cast<double>(weights_layout.count() / shape[0].get_length()));
+        return make_random(weights_layout, range, 64);
+    }
+
+    memory::ptr make_input(int64_t height, int64_t width, data_types type = data_types::f16) {
+        return make_random({ov::PartialShape{1, 16, height, width}, type, format::bfyx}, 1.0, 8);
     }
 
     topology make_conv_chain() {
@@ -72,8 +79,7 @@ protected:
         return topo;
     }
 
-    static network::ptr build_network(const topology& topo, size_t creation_threads) {
-        auto config = get_test_default_config(get_test_engine());
+    static network::ptr build_network(const topology& topo, size_t creation_threads, ExecutionConfig config = get_test_default_config(get_test_engine())) {
         config.set_property(ov::intel_gpu::optimize_data(true));
         config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
         config.set_property(ov::intel_gpu::runtime_impl_creation_threads(creation_threads));
@@ -115,26 +121,27 @@ TEST_F(static_impls_ahead, conv_chain_uses_impls_created_ahead) {
     std::set<std::pair<int64_t, int64_t>> seen;
     for (const auto& [height, width] : std::vector<std::pair<int64_t, int64_t>>{{24, 40}, {32, 32}, {24, 40}, {17, 9}}) {
         const auto input = make_input(height, width);
-        const auto created_before = net->get_static_impls_created_ahead();
+        const auto used_before = net->get_static_impls_used_ahead();
         const auto expected = run(*ref_net, input);
         const auto actual = run(*net, input);
         // Same impl params give the same oneDNN primitives
         ASSERT_EQ(expected, actual) << height << "x" << width;
 
-        const auto created = net->get_static_impls_created_ahead() - created_before;
+        const auto used = net->get_static_impls_used_ahead() - used_before;
         if (seen.insert({height, width}).second) {
-            // All but the first convolution, which triggers the creation, find their impls in the cache
-            EXPECT_GE(created, candidates.size() - 1) << height << "x" << width;
+            // All but the first convolution, which triggers the creation, use an impl created ahead
+            EXPECT_GE(used, candidates.size() - 1) << height << "x" << width;
         } else {
-            EXPECT_EQ(created, 0u) << height << "x" << width;
+            // A repeated shape finds its impls in the cache
+            EXPECT_EQ(used, 0u) << height << "x" << width;
         }
         for (const auto& id : candidates) {
             EXPECT_TRUE(net->get_primitive(id)->get_impl()->is_onednn()) << id;
         }
     }
-    EXPECT_EQ(ref_net->get_static_impls_created_ahead(), 0u);
+    EXPECT_EQ(ref_net->get_static_impls_used_ahead(), 0u);
 
-    // One impl per shape: an impl created for wrongly predicted params would stay in the cache unused
+    // An impl created ahead enters the cache when it is used, like a newly created one: one impl per node and shape
     for (const auto& id : candidates) {
         EXPECT_EQ(count_cached_impls(*net, id), seen.size()) << id;
         EXPECT_EQ(count_cached_impls(*ref_net, id), seen.size()) << id;
@@ -167,7 +174,70 @@ TEST_F(static_impls_ahead, conv_with_zero_points_is_not_created_ahead) {
     net->set_input_data("input", input);
     net->execute();
     EXPECT_TRUE(net->get_primitive("conv")->get_impl()->is_onednn());
-    EXPECT_EQ(net->get_static_impls_created_ahead(), 0u);
+    EXPECT_EQ(net->get_static_impls_used_ahead(), 0u);
+}
+
+// The impls created ahead stay out of the implementations cache until they are used, so even a cache that holds a single
+// impl does not evict them before execution reaches their primitives
+TEST_F(static_impls_ahead, impls_created_ahead_are_not_evicted_from_cache) {
+    const auto topo = make_conv_chain();
+    auto config = get_test_default_config(get_test_engine());
+    config.set_property(ov::intel_gpu::impls_cache_capacity(1));
+    auto net = build_network(topo, 2, config);
+    auto ref_net = build_network(topo, 0);
+
+    for (const auto& [height, width] : std::vector<std::pair<int64_t, int64_t>>{{24, 40}, {32, 32}, {17, 9}}) {
+        const auto input = make_input(height, width);
+        const auto used_before = net->get_static_impls_used_ahead();
+        const auto expected = run(*ref_net, input);
+        ASSERT_EQ(expected, run(*net, input)) << height << "x" << width;
+        // All but conv1, which triggers the creation
+        EXPECT_GE(net->get_static_impls_used_ahead() - used_before, 3u) << height << "x" << width;
+    }
+}
+
+// With a binary post-op on an f32 constant followed by a linear eltwise, create_onednn_primitive_attributes() folds the
+// eltwise into the constant in place (program_node::try_optimize_post_ops()), so it must not run again for an impl created ahead
+TEST_F(static_impls_ahead, conv_with_fused_f32_constant_is_not_created_ahead) {
+    const auto conv1_weights = make_weights({32, 16, 3, 3}, data_types::f32);
+    const auto conv2_weights = make_weights({32, 32, 3, 3}, data_types::f32);
+    const auto scale_values = rg.generate_random_1d<float>(32, 0.5, 2);
+    auto make_topology = [&]() {
+        // Each network gets its own constant, as the folding changes it
+        auto scale = get_test_engine().allocate_memory({ov::PartialShape{1, 32, 1, 1}, data_types::f32, format::bfyx});
+        set_values(scale, scale_values);
+        return topology(
+            input_layout("input", layout{ov::PartialShape{1, 16, ov::Dimension::dynamic(), ov::Dimension::dynamic()}, data_types::f32, format::bfyx}),
+            data("conv1_weights", conv1_weights),
+            convolution("conv1", input_info("input"), "conv1_weights", "", 1, {1, 1}, {1, 1}, {1, 1}, {1, 1}, false),
+            data("conv2_weights", conv2_weights),
+            convolution("conv2", input_info("conv1"), "conv2_weights", "", 1, {1, 1}, {1, 1}, {1, 1}, {1, 1}, false),
+            data("scale", scale),
+            eltwise("scale_mul", {input_info("conv2"), input_info("scale")}, eltwise_mode::prod),
+            activation("negative", input_info("scale_mul"), activation_func::negative),
+            reorder("output", input_info("negative"), format::bfyx, data_types::f32));
+    };
+    // f32 convolutions do not prefer oneDNN
+    auto config = get_test_default_config(get_test_engine());
+    const ov::intel_gpu::ImplementationDesc onednn_conv = {format::b_fs_yx_fsv16, "", impl_types::onednn};
+    config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{{"conv1", onednn_conv}, {"conv2", onednn_conv}}));
+    auto net = build_network(make_topology(), 2, config);
+    auto ref_net = build_network(make_topology(), 0, config);
+
+    const auto& conv2 = net->get_primitive("conv2")->get_node();
+    ASSERT_EQ(conv2.get_preferred_impl_type(), impl_types::onednn);
+    ASSERT_EQ(conv2.get_fused_primitives().size(), 2u);
+    ASSERT_TRUE(net->get_primitive("conv1")->can_create_static_impl_ahead());
+    ASSERT_FALSE(net->get_primitive("conv2")->can_create_static_impl_ahead());
+
+    for (const auto& [height, width] : std::vector<std::pair<int64_t, int64_t>>{{24, 40}, {32, 32}, {24, 40}, {17, 9}}) {
+        const auto input = make_input(height, width, data_types::f32);
+        // Both networks fold their constant the same number of times
+        const auto expected = run(*ref_net, input);
+        ASSERT_EQ(expected, run(*net, input)) << height << "x" << width;
+        EXPECT_TRUE(net->get_primitive("conv2")->get_impl()->is_onednn());
+    }
+    EXPECT_EQ(net->get_static_impls_used_ahead(), 0u);
 }
 
 }  // namespace

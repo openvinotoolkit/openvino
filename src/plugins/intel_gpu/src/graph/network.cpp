@@ -1272,7 +1272,8 @@ void network::create_static_impls_ahead(const primitive_inst& trigger) {
     std::vector<predicted_static_impl> to_create;
     for (auto& p : predict_static_impls(_exec_order, trigger, _static_impls_ahead_predicted)) {
         // Nodes with equal params share one impl through the cache, as in get_primitive_impl_for_params()
-        if (cache.has(p.params) || std::any_of(to_create.begin(), to_create.end(), [&p](const predicted_static_impl& c) {
+        if (cache.has(p.params) || _static_impls_ahead.count(p.params) > 0 ||
+            std::any_of(to_create.begin(), to_create.end(), [&p](const predicted_static_impl& c) {
                 return c.params == p.params;
             })) {
             continue;
@@ -1291,10 +1292,10 @@ void network::create_static_impls_ahead(const primitive_inst& trigger) {
         return;
     }
 
-    // The inference thread waits until all are done, so nothing runs behind it and nothing outlives this call
+    // The inference thread waits until all are done, so nothing runs behind it and nothing outlives this call. Each task
+    // writes only the slots of the items it took.
+    std::vector<std::unique_ptr<primitive_impl>> impls(to_create.size());
     std::atomic<size_t> next{0};
-    std::atomic<size_t> created{0};
-    auto& prog = *_program;
     auto create = [&]() {
         for (size_t i = next++; i < to_create.size(); i = next++) {
             const auto& item = to_create[i];
@@ -1302,13 +1303,9 @@ void network::create_static_impls_ahead(const primitive_inst& trigger) {
             try {
                 auto impl = item.inst->get_impls_factory().find_impl(&node, item.params, shape_types::static_shape);
                 // A oneDNN impl has no OCL kernels to compile; any other impl is left to the inference thread
-                if (impl == nullptr || !impl->is_onednn()) {
-                    continue;
+                if (impl != nullptr && impl->is_onednn()) {
+                    impls[i] = std::move(impl);
                 }
-                impl->set_node_params(node);
-                cache.add(item.params, std::move(impl));
-                prog.add_static_impl_type(node.type());
-                created++;
             } catch (const std::exception& e) {
                 // The inference thread creates this impl itself and reports a real error there
                 GPU_DEBUG_TRACE_DETAIL << node.id() << ": static impl creation ahead failed: " << e.what() << std::endl;
@@ -1318,9 +1315,30 @@ void network::create_static_impls_ahead(const primitive_inst& trigger) {
         }
     };
     const size_t num_threads = std::min(get_config().get_runtime_impl_creation_threads(), to_create.size());
-    prog.get_task_executor()->run_and_wait(std::vector<ov::threading::Task>(num_threads, create));
-    _static_impls_created_ahead += created;
+    _program->get_task_executor()->run_and_wait(std::vector<ov::threading::Task>(num_threads, create));
+
+    size_t created = 0;
+    for (size_t i = 0; i < to_create.size(); ++i) {
+        if (impls[i] != nullptr) {
+            _static_impls_ahead.emplace(to_create[i].params, std::move(impls[i]));
+            ++created;
+        }
+    }
     GPU_DEBUG_TRACE_DETAIL << trigger.id() << ": created " << created << " of " << to_create.size() << " predicted static impls ahead" << std::endl;
+}
+
+std::unique_ptr<primitive_impl> network::take_static_impl_created_ahead(const kernel_impl_params& params) {
+    if (_static_impls_ahead.empty()) {
+        return nullptr;
+    }
+    auto it = _static_impls_ahead.find(params);
+    if (it == _static_impls_ahead.end()) {
+        return nullptr;
+    }
+    auto impl = std::move(it->second);
+    _static_impls_ahead.erase(it);
+    ++_static_impls_used_ahead;
+    return impl;
 }
 
 void network::execute_impl(const std::vector<event::ptr>& events) {
@@ -1335,6 +1353,7 @@ void network::execute_impl(const std::vector<event::ptr>& events) {
     try {
         set_arguments();
         _static_impls_ahead_predicted.clear();
+        _static_impls_ahead.clear();
 
         // This extra flush command is needed for dynamic models in both cases of out_of_order / in_order operating mode
         // since it reduces `bubbles` number in pipeline and GPU's idle time by timely flushing new kernels to device.
