@@ -109,6 +109,16 @@ public:
     program::ptr get_program() { return _program; }
     engine& get_engine() const { return _engine; }
 
+    /// @brief Called when @p trigger has to create its static impl synchronously. Predicts the layouts of the following nodes from
+    /// the current ones the way update_shape() computes them, creates the static impls of those that
+    /// primitive_inst::can_create_static_impl_ahead() on a few threads, waits for them and adds them to the implementations cache,
+    /// so execution finds them there.
+    void create_static_impls_ahead(const primitive_inst& trigger);
+    /// @brief Number of static impls created by create_static_impls_ahead() so far
+    size_t get_static_impls_created_ahead() const {
+        return _static_impls_created_ahead;
+    }
+
     void reset_execution(bool wait = true) const;
     event::ptr set_input_data(const primitive_id& id, memory::ptr data, bool need_to_check_memory_to_set = true);
     std::vector<event::ptr> set_output_memory(const primitive_id& id, memory::ptr mem, bool is_remote = false);
@@ -278,6 +288,12 @@ private:
     std::list<std::shared_ptr<primitive_inst>> _exec_order;
     // First position of each primitive in _exec_order.
     std::unordered_map<const primitive_inst*, size_t> _exec_positions;
+    // Set when create_static_impls_ahead() is enabled and some primitive can_create_static_impl_ahead()
+    bool _create_static_impls_ahead = false;
+    // Primitives whose layouts create_static_impls_ahead() predicted in the current execution: a cache miss among them does
+    // not predict again
+    std::set<const primitive_inst*> _static_impls_ahead_predicted;
+    size_t _static_impls_created_ahead = 0;
     std::list<std::shared_ptr<primitive_inst>> _data_outputs;
 
     ov::intel_gpu::VariablesMap _variables_states;
