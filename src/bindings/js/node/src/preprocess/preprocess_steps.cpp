@@ -4,6 +4,33 @@
 
 #include "node/include/preprocess/preprocess_steps.hpp"
 
+#include <cmath>
+#include <vector>
+
+namespace {
+// Reads an axis order such as [0, 3, 1, 2]. It must contain each index from 0 to N-1 exactly once.
+// Checked here because the core does not validate the order before using it.
+std::vector<uint64_t> get_axes_order(const Napi::Array& array) {
+    const uint32_t size = array.Length();
+    std::vector<uint64_t> axes(size);
+    std::vector<bool> used(size, false);
+    for (uint32_t i = 0; i < size; ++i) {
+        const Napi::Value item = array[i];
+        OPENVINO_ASSERT(item.IsNumber(), "Error in convertLayout(). Passed array must contain only numbers.");
+        const double value = item.As<Napi::Number>().DoubleValue();
+        OPENVINO_ASSERT(std::isfinite(value) && value >= 0 && value < size && std::floor(value) == value,
+                        "Error in convertLayout(). Axes must be integers from 0 to ",
+                        size - 1,
+                        ".");
+        const auto axis = static_cast<uint64_t>(value);
+        OPENVINO_ASSERT(!used[axis], "Error in convertLayout(). Axis ", axis, " is used more than once.");
+        used[axis] = true;
+        axes[i] = axis;
+    }
+    return axes;
+}
+}  // namespace
+
 PreProcessSteps::PreProcessSteps(const Napi::CallbackInfo& info)
     : Napi::ObjectWrap<PreProcessSteps>(info),
       _preprocess_info(nullptr) {};
@@ -52,9 +79,8 @@ Napi::Value PreProcessSteps::convert_layout(const Napi::CallbackInfo& info) {
         if (info[0].IsString()) {
             const auto layout = js_to_cpp<ov::Layout>(info, 0);
             _preprocess_info->convert_layout(layout);
-        } else if (info[0].IsArray() || info[0].IsTypedArray()) {
-            const auto dims = js_to_cpp<std::vector<size_t>>(info, 0);
-            _preprocess_info->convert_layout(std::vector<uint64_t>(dims.begin(), dims.end()));
+        } else if (info[0].IsArray()) {
+            _preprocess_info->convert_layout(get_axes_order(info[0].As<Napi::Array>()));
         } else {
             OPENVINO_THROW("Error in convertLayout(). Argument must be a layout string or an array of numbers.");
         }

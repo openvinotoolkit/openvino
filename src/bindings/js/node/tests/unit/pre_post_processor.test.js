@@ -278,6 +278,48 @@ describe("ov.preprocess.PrePostProcessor tests", () => {
       );
     });
 
+    it("preprocess().convertLayout() throws on axes that are not whole numbers from 0 to N-1", () => {
+      const invalidOrders = [
+        [1],
+        [0, 3.75, 1, 2],
+        [NaN, 3, 1, 2],
+        [0, Infinity, 1, 2],
+        [-1, 3, 1, 2],
+        [4294967296, 3, 1, 2],
+        [0, 1, 2, 4],
+      ];
+      for (const order of invalidOrders) {
+        assert.throws(
+          () =>
+            new ov.preprocess.PrePostProcessor(model).input(0).preprocess().convertLayout(order),
+          /Axes must be integers from 0 to/,
+          `order ${JSON.stringify(order)} should be rejected`,
+        );
+      }
+    });
+
+    it("preprocess().convertLayout() throws on a repeated axis", () => {
+      assert.throws(
+        () =>
+          new ov.preprocess.PrePostProcessor(model)
+            .input(0)
+            .preprocess()
+            .convertLayout([0, 0, 1, 2]),
+        /Axis 0 is used more than once./,
+      );
+    });
+
+    it("preprocess().convertLayout() throws on a typed array", () => {
+      assert.throws(
+        () =>
+          new ov.preprocess.PrePostProcessor(model)
+            .input(0)
+            .preprocess()
+            .convertLayout(new Uint32Array([0, 1, 2, 3, 0, 3, 1, 2]).subarray(4)),
+        /Argument must be a layout string or an array of numbers./,
+      );
+    });
+
     it("preprocess().convertLayout() throws on invalid layout string", () => {
       assert.throws(() =>
         new ov.preprocess.PrePostProcessor(model)
@@ -337,18 +379,33 @@ describe("ov.preprocess.PrePostProcessor tests", () => {
     // Unique value per element, so any wrong axis order changes the output.
     const f32Nchw = Float32Array.from({ length: size }, (_, i) => i);
     const u8Nchw = Uint8Array.from({ length: size }, (_, i) => (i * 7) % 256);
+    // Fractional values: a conversion to i32 truncates them, so the output shows whether it ran.
+    const fractionalNchw = Float32Array.from({ length: size }, (_, i) => i + 0.75);
+    const truncated = Array.from(fractionalNchw, Math.trunc);
 
-    it("convertElementType(f32) converts u8 input values to f32", () => {
+    it("convertElementType(i32) converts the input values", () => {
+      // The tensor and the model are both f32, so build() adds no conversion of its own.
+      // Only the explicit step converts to i32 (and build() converts back to f32 for the model).
       const ppp = new ov.preprocess.PrePostProcessor(relu);
-      ppp.input(0).tensor().setElementType(ov.element.u8);
-      ppp.input(0).preprocess().convertElementType(ov.element.f32);
+      ppp.input(0).preprocess().convertElementType(ov.element.i32);
       ppp.build();
 
-      const actual = infer(relu, new ov.Tensor(ov.element.u8, [N, C, H, W], u8Nchw));
-      assert.deepStrictEqual(actual, Array.from(u8Nchw));
+      const actual = infer(relu, new ov.Tensor(ov.element.f32, [N, C, H, W], fractionalNchw));
+      assert.deepStrictEqual(actual, truncated);
+    });
+
+    it("convertElementType('i32') accepts a type string", () => {
+      const ppp = new ov.preprocess.PrePostProcessor(relu);
+      ppp.input(0).preprocess().convertElementType("i32");
+      ppp.build();
+
+      const actual = infer(relu, new ov.Tensor(ov.element.f32, [N, C, H, W], fractionalNchw));
+      assert.deepStrictEqual(actual, truncated);
     });
 
     it("convertElementType() without argument converts to the model's element type", () => {
+      // This conversion is the same one build() would add by itself, so the output cannot tell
+      // them apart. The test checks that the call is accepted and the result is correct.
       const ppp = new ov.preprocess.PrePostProcessor(relu);
       ppp.input(0).tensor().setElementType(ov.element.u8);
       ppp.input(0).preprocess().convertElementType();
@@ -373,9 +430,9 @@ describe("ov.preprocess.PrePostProcessor tests", () => {
     });
 
     it("convertLayout('NCHW') transposes NHWC input to NCHW", () => {
+      // No model layout is set, so build() adds no transpose of its own.
       const ppp = new ov.preprocess.PrePostProcessor(relu);
       ppp.input(0).tensor().setLayout("NHWC");
-      ppp.input(0).model().setLayout("NCHW");
       ppp.input(0).preprocess().convertLayout("NCHW");
       ppp.build();
 
@@ -396,13 +453,16 @@ describe("ov.preprocess.PrePostProcessor tests", () => {
 
     it("convertElementType() and convertLayout() chain together", () => {
       const ppp = new ov.preprocess.PrePostProcessor(relu);
-      ppp.input(0).tensor().setElementType(ov.element.u8).setLayout("NHWC");
-      ppp.input(0).model().setLayout("NCHW");
-      ppp.input(0).preprocess().convertElementType(ov.element.f32).convertLayout("NCHW");
+      ppp.input(0).tensor().setLayout("NHWC");
+      ppp.input(0).preprocess().convertElementType(ov.element.i32).convertLayout("NCHW");
       ppp.build();
 
-      const actual = infer(relu, new ov.Tensor(ov.element.u8, [N, H, W, C], toNHWC(u8Nchw)));
-      assert.deepStrictEqual(actual, Array.from(u8Nchw));
+      assert.deepStrictEqual(relu.input(0).getShape(), [N, H, W, C]);
+      const actual = infer(
+        relu,
+        new ov.Tensor(ov.element.f32, [N, H, W, C], toNHWC(fractionalNchw)),
+      );
+      assert.deepStrictEqual(actual, truncated);
     });
   });
 
