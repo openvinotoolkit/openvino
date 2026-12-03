@@ -67,7 +67,10 @@ bool memory_pool::has_conflict(const memory_set& mem_cand,
             }
             continue;
         }
-        // UIA-4: same node (several ports / internal buffers) and same storage class never share a block
+        // UIA-4: same node (several ports / internal buffers) never shares a block, and neither do two tensors of the same storage class whose root is a
+        // pool user (class_root is only set then, see storage_graph::make_output_request). Classes with a non-pool root (constant/data, persistent,
+        // shape_of) are interval-ineligible and stay covered by the retained oooq restriction entries (fallback_boundary leaf filter, S1' extraction,
+        // Debug check verify_fallback_boundary_superset), not by this test. Re-audit if those entries stop being produced.
         if (mem_usr._unique_id == req_uid) {
             return true;
         }

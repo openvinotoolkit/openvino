@@ -96,7 +96,14 @@ class memory_restricter {
 // legacy pool. `interval` is on the execution axis; an invalid interval of a unified request means [0, inf) (fail closed): it conflicts with every user.
 struct pool_request {
     tensor_key tkey{};            // port-level identity of the requested tensor (tensor_space::internal for internal buffers); diagnostics and Debug checks
-    tensor_key class_root{};      // storage class root of the tensor; two tensors of one class never share a block
+    // Storage class root of the tensor, set only when the root is itself a pool user (storage_graph::make_output_request). Two requests with the same
+    // valid class_root never share a block. For classes whose root never lives in the pool (data/constant roots, persistent kv/variable classes,
+    // shape_of subgraph roots) it is left invalid. These classes are interval-ineligible (dm_external_root / dm_persistent / fb_shape_of, see
+    // storage_graph::compute_pool_info), so their same-class pairs and the rows of ineligible nodes keep the oooq restriction entries
+    // (fallback_boundary leaf filter and the S1' extraction; Debug check verify_fallback_boundary_superset); the exclusion by class root is not what
+    // protects them. FORWARD CONSTRAINT: if P2-b / Phase 4s / a linear boundary pass stops producing those same-class oooq entries, this must be
+    // re-audited (the class_root exclusion for non-pool roots would have to come back).
+    tensor_key class_root{};
     pool_interval interval{};
     uint32_t total_exec_len = 0;  // size of the execution axis (for the long-lived dynamic pinning guard)
     // UIA-4 (A1): the node of the request is interval-eligible (storage_graph::interval_eligible), so a valid interval is mandatory. An eligible

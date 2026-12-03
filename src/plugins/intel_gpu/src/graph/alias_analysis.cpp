@@ -1846,8 +1846,11 @@ pool_request storage_graph::make_output_request(const program_node& n, uint16_t 
     r.eligible = m_unified_active && interval_eligible(n);
     if (const auto* k = class_of(n, port)) {
         // The same-class exclusion in the pool only protects a root that is itself a pool user (members may alias the root's block). A root
-        // that never lives in the pool (constant/data, shape_of subgraph) cannot be overwritten through a pool block; members that allocate
-        // on their own are then ordered by their intervals alone.
+        // that never lives in the pool (constant/data, shape_of subgraph, persistent variable) cannot be overwritten through a pool block; members
+        // that allocate on their own are then ordered by their intervals and the oooq restriction alone. Such classes are interval-ineligible
+        // (dm_external_root / dm_persistent / fb_shape_of, compute_pool_info) and their same-class pairs and rows keep the oooq entries
+        // (fallback_boundary leaf filter, S1' extraction, Debug check verify_fallback_boundary_superset). Forward constraint: if P2-b / Phase 4s /
+        // a linear boundary pass stops producing those same-class entries, re-audit this condition.
         if (k->root_node != nullptr && k->root_node->may_use_mempool() && !k->root_node->is_in_shape_of_subgraph()) {
             r.class_root = k->root;
         }

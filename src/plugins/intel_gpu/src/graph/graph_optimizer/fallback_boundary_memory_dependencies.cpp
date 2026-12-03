@@ -299,7 +299,9 @@ public:
         if (!eligible(x) || !eligible(y)) {
             return false;
         }
-        // same-class pairs keep the oooq entry (the pool also refuses them by class root)
+        // same-class pairs keep the oooq entry. The pool refuses same-class pairs by class root only when the class root is itself a pool user
+        // (make_output_request); for classes with a data/constant, persistent or shape_of root (all interval-ineligible) this oooq entry is the only
+        // class-level protection, so it must stay (the S1' extraction and verify_fallback_boundary_superset enforce it).
         for (const auto* kx : classes_of(x)) {
             for (const auto* ky : classes_of(y)) {
                 if (kx == ky) {
