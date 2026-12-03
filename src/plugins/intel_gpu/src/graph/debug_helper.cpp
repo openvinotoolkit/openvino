@@ -17,11 +17,15 @@
 #    include <atomic>
 #    include <fstream>
 #    include <iomanip>
+#    include <new>
+#    include <optional>
 
 #    include "activation_inst.h"
 #    include "condition_inst.h"
+#    include "debug_buffer_inspect.hpp"
 #    include "impls/ocl/kernels_cache.hpp"
 #    include "loop_inst.h"
+#    include "openvino/core/parallel.hpp"
 #    include "program_dump_graph.h"
 #    include "to_string_utils.h"
 
@@ -164,6 +168,129 @@ std::pair<float, float> validate_data_range(memory::ptr mem, stream& stream, con
     return {0.0F, 0.0F};
 }
 
+// Appends a value formatted as one text dump line to 'out'
+void append_fixed6(std::string& out, float v) {
+    char buf[buffer_inspect_fixed6_max_chars];
+    out.append(buf, buffer_inspect_format_fixed6(buf, v));
+}
+
+void append_int(std::string& out, int v) {
+    char buf[buffer_inspect_fixed6_max_chars];
+    out.append(buf, buffer_inspect_format_int(buf, v));
+}
+
+// Writes lines [0, n_lines) of the text dump to the file in order. format_lines(begin, end, out) appends lines [begin, end).
+// align: begin and end are always multiples of align, so a range never starts or ends inside a group of lines that must be
+//        processed together (e.g. a row of the offset table, or the values packed in one byte of i4/u4/u2 data).
+// The lines are serialized block by block: each block is split into chunks processed by multiple threads, then the
+// chunks are written in order. Only one block of text is held in memory at a time.
+// format_lines may be called concurrently from multiple threads.
+template <class F>
+void write_text_lines_parallel(std::ofstream& file_stream, int64_t n_lines, int64_t align, const F& format_lines) {
+    // Sizes in lines
+    constexpr int64_t parallel_threshold = 64 * 1024;  // below this, processed sequentially
+    constexpr int64_t min_chunk_size = 16 * 1024;      // lower bound of the work of one chunk
+    constexpr int64_t block_size = 8 * 1024 * 1024;    // chosen empirically: bounds the processed text in memory to ~100MB
+
+    if (n_lines <= 0) {
+        return;
+    }
+    if (n_lines < parallel_threshold) {
+        std::string out;
+        format_lines(0, n_lines, out);
+        file_stream.write(out.data(), static_cast<std::streamsize>(out.size()));
+        return;
+    }
+
+    auto align_down = [&](int64_t line) {
+        return line / align * align;
+    };
+    // Number of parallel chunks of a block. More chunks than threads balance the load.
+    auto num_chunks_of = [&](int64_t lines) {
+        if (lines < parallel_threshold || lines <= align) {
+            return int64_t{1};
+        }
+        const int64_t max_chunks = static_cast<int64_t>(std::max(parallel_get_max_threads(), 1)) * 4;
+        return std::max<int64_t>(std::min({max_chunks, lines / min_chunk_size, lines / align}), 1);
+    };
+
+    const int64_t lines_per_block = std::max(align_down(block_size), align);
+    std::vector<std::string> chunk_text;
+    for (int64_t block_begin = 0; block_begin < n_lines; block_begin += lines_per_block) {
+        const int64_t block_lines = std::min(lines_per_block, n_lines - block_begin);
+        const int64_t n_chunks = num_chunks_of(block_lines);
+        chunk_text.resize(static_cast<size_t>(n_chunks));
+        ov::parallel_for(static_cast<size_t>(n_chunks), [&](size_t c) {
+            auto& out = chunk_text[c];
+            out.clear();
+            const int64_t begin = block_begin + align_down(block_lines * static_cast<int64_t>(c) / n_chunks);
+            const int64_t end = block_begin + align_down(block_lines * static_cast<int64_t>(c + 1) / n_chunks);
+            format_lines(begin, end, out);
+        });
+        for (int64_t c = 0; c < n_chunks; ++c) {
+            file_stream.write(chunk_text[c].data(), static_cast<std::streamsize>(chunk_text[c].size()));
+        }
+    }
+}
+
+// Logical order dumps write the elements in row-major order of the shape (g, b, f, w, z, y, x; x innermost) regardless of
+// the memory format (e.g. blocked formats), skipping padding.
+//
+// Logical order dump using precomputed per-dimension offset tables (buffer_offset_table). Used for almost all layouts.
+template <class T>
+void dump_logical_order_by_offset_table(const T* data, const buffer_offset_table& table, std::ofstream& file_stream) {
+    const int64_t row_length = table.row_length();
+    const int64_t* inner = table.inner_offsets();
+    write_text_lines_parallel(file_stream, table.rows() * row_length, row_length, [&](int64_t begin, int64_t end, std::string& out) {
+        table.for_rows(begin / row_length, end / row_length, [&](int64_t row_base) {
+            const T* row_ptr = data + row_base;
+            for (int64_t i = 0; i < row_length; ++i) {
+                append_fixed6(out, convert_element(row_ptr[inner[i]]));
+            }
+        });
+    });
+}
+
+// Logical order dump that handles every layout via layout::get_linear_offset(); slow and sequential.
+// Used only when the offset table is not available, which is rare: image/winograd formats, weight formats with special offset
+// rules, dynamic shapes without upper bound, lower padding not aligned to the block size, or offset tables above the
+// memory bound.
+template <class T>
+void dump_logical_order_by_linear_offset(const T* data, const layout& l, ov::Dimension::value_type batch_size, std::ofstream& file_stream) {
+    auto&& size = l.get_tensor();
+    auto x_pitch = get_x_pitch(l);
+    std::string buffer;
+    for (ov::Dimension::value_type g = 0; g < size.group[0]; ++g) {
+        for (ov::Dimension::value_type b = 0; b < batch_size; ++b) {
+            for (ov::Dimension::value_type f = 0; f < size.feature[0]; ++f) {
+                for (ov::Dimension::value_type w = 0; w < size.spatial[3]; ++w) {
+                    for (ov::Dimension::value_type z = 0; z < size.spatial[2]; ++z) {
+                        for (ov::Dimension::value_type y = 0; y < size.spatial[1]; ++y) {
+                            cldnn::tensor t(cldnn::group(g), cldnn::batch(b), cldnn::feature(f), cldnn::spatial(0, y, z, w));
+                            size_t input_it = l.get_linear_offset(t);
+
+                            for (ov::Dimension::value_type x = 0; x < size.spatial[0]; ++x, input_it += x_pitch) {
+                                append_fixed6(buffer, convert_element(data[input_it]));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    file_stream.write(buffer.data(), static_cast<std::streamsize>(buffer.size()));
+}
+
+// Raw text dump in memory order (padding included)
+template <class T>
+void dump_memory_order(const T* data, int64_t count, std::ofstream& file_stream) {
+    write_text_lines_parallel(file_stream, count, 1, [&](int64_t begin, int64_t end, std::string& out) {
+        for (int64_t i = begin; i < end; ++i) {
+            append_fixed6(out, convert_element(data[i]));
+        }
+    });
+}
+
 template <class T>
 void dump(memory::ptr mem, stream& stream, std::ofstream& file_stream, bool dump_raw) {
     auto&& size = mem->get_layout().get_tensor();
@@ -187,35 +314,23 @@ void dump(memory::ptr mem, stream& stream, std::ofstream& file_stream, bool dump
     }
 
     mem_lock<T, mem_lock_type::read> lock(mem, stream);
-    auto mem_ptr = lock.data();
-    auto x_pitch = get_x_pitch(mem->get_layout());
-    std::stringstream buffer;
+    const T* mem_ptr = lock.data();
 
-    if (!dump_raw) {
-        for (ov::Dimension::value_type g = 0; g < size.group[0]; ++g) {
-            for (ov::Dimension::value_type b = 0; b < batch_size; ++b) {
-                for (ov::Dimension::value_type f = 0; f < size.feature[0]; ++f) {
-                    for (ov::Dimension::value_type w = 0; w < size.spatial[3]; ++w) {
-                        for (ov::Dimension::value_type z = 0; z < size.spatial[2]; ++z) {
-                            for (ov::Dimension::value_type y = 0; y < size.spatial[1]; ++y) {
-                                cldnn::tensor t(cldnn::group(g), cldnn::batch(b), cldnn::feature(f), cldnn::spatial(0, y, z, w));
-                                size_t input_it = mem->get_layout().get_linear_offset(t);
-
-                                for (ov::Dimension::value_type x = 0; x < size.spatial[0]; ++x, input_it += x_pitch) {
-                                    buffer << std::fixed << std::setprecision(6) << convert_element(mem_ptr[input_it]) << std::endl;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    } else {
-        for (size_t i = 0; i < lock.size(); ++i) {
-            buffer << std::fixed << std::setprecision(6) << convert_element(mem_ptr[i]) << std::endl;
-        }
+    if (dump_raw) {
+        dump_memory_order(mem_ptr, static_cast<int64_t>(lock.size()), file_stream);
+        return;
     }
-    file_stream << buffer.str();
+
+    std::optional<buffer_offset_table> table;
+    if (const auto offset_formula = buffer_offset_formula::from_layout(mem->get_layout())) {
+        // Logical order (g, b, f, w, z, y, x) with the batch limit applied
+        table.emplace(*offset_formula, batch_size);
+    }
+    if (table && table->valid()) {
+        dump_logical_order_by_offset_table(mem_ptr, *table, file_stream);
+    } else {
+        dump_logical_order_by_linear_offset(mem_ptr, mem->get_layout(), batch_size, file_stream);
+    }
 }
 
 void unpack(cldnn::data_types type, uint8_t input, int8_t& v0, int8_t& v1) {
@@ -259,19 +374,20 @@ void dump_i4u4(cldnn::data_types type, memory::ptr mem, stream& stream, std::ofs
 
     mem_lock<uint8_t, mem_lock_type::read> lock(mem, stream);
     auto* mem_ptr = lock.data();
-    std::stringstream buffer;
 
     if (dump_raw) {
-        for (size_t i = 0; i < lock.size(); ++i) {
-            int8_t v0, v1;
-            unpack(type, mem_ptr[i], v0, v1);
-            buffer << std::fixed << std::setprecision(6) << static_cast<int>(v0) << std::endl;
-            buffer << std::fixed << std::setprecision(6) << static_cast<int>(v1) << std::endl;
-        }
+        // 2 lines per byte
+        write_text_lines_parallel(file_stream, static_cast<int64_t>(lock.size()) * 2, 2, [&](int64_t begin, int64_t end, std::string& out) {
+            for (int64_t i = begin / 2; i < end / 2; ++i) {
+                int8_t v0, v1;
+                unpack(type, mem_ptr[i], v0, v1);
+                append_int(out, static_cast<int>(v0));
+                append_int(out, static_cast<int>(v1));
+            }
+        });
     } else {
         GPU_DEBUG_COUT << " supports raw dump only" << std::endl;
     }
-    file_stream << buffer.str();
 }
 
 std::string get_name_for_dump(const std::string& file_name) {
@@ -283,16 +399,8 @@ std::string get_name_for_dump(const std::string& file_name) {
     return filename;
 }
 
-void log_memory_to_file(memory::ptr mem, layout data_layout, stream& stream, std::string filename, bool dump_raw) {
-    std::ofstream file_stream(filename);
-    if (!mem) {
-        file_stream << "Empty" << std::endl;
-        return;
-    }
-
-    // Reinterpret buffer to represent actual data layout
-    auto actual_mem = mem->get_engine()->reinterpret_buffer(*mem, data_layout);
-
+// Writes the text dump of 'actual_mem' to 'file_stream'. Assumes 'actual_mem' is already reinterpreted to the dump layout.
+void write_memory_as_text(memory::ptr actual_mem, stream& stream, std::ofstream& file_stream, bool dump_raw) {
     auto mem_dt = actual_mem->get_layout().data_type;
     if (mem_dt == cldnn::data_types::f32) {
         dump<float>(actual_mem, stream, file_stream, dump_raw);
@@ -335,18 +443,36 @@ void log_memory_to_file(memory::ptr mem, layout data_layout, stream& stream, std
         } else {
             mem_lock<uint8_t, mem_lock_type::read> lock(actual_mem, stream);
             auto* mem_ptr = lock.data();
-            std::stringstream buffer;
-            for (size_t i = 0; i < lock.size(); ++i) {
-                uint8_t byte = mem_ptr[i];
-                buffer << ((byte >> 0) & 0x3) << std::endl;
-                buffer << ((byte >> 2) & 0x3) << std::endl;
-                buffer << ((byte >> 4) & 0x3) << std::endl;
-                buffer << ((byte >> 6) & 0x3) << std::endl;
-            }
-            file_stream << buffer.str();
+            // 4 lines per byte
+            write_text_lines_parallel(file_stream, static_cast<int64_t>(lock.size()) * 4, 4, [&](int64_t begin, int64_t end, std::string& out) {
+                for (int64_t i = begin / 4; i < end / 4; ++i) {
+                    uint8_t byte = mem_ptr[i];
+                    append_int(out, (byte >> 0) & 0x3);
+                    append_int(out, (byte >> 2) & 0x3);
+                    append_int(out, (byte >> 4) & 0x3);
+                    append_int(out, (byte >> 6) & 0x3);
+                }
+            });
         }
-    } else
+    } else {
         GPU_DEBUG_COUT << "Dump for this data type is not supported: " << dt_to_str(mem_dt) << std::endl;
+    }
+}
+
+void log_memory_to_file(memory::ptr mem, layout data_layout, stream& stream, std::string filename, bool dump_raw) {
+    std::ofstream file_stream(filename);
+    if (!mem) {
+        file_stream << "Empty" << std::endl;
+        return;
+    }
+
+    // Reinterpret buffer to represent actual data layout
+    auto actual_mem = mem->get_engine()->reinterpret_buffer(*mem, data_layout);
+    try {
+        write_memory_as_text(actual_mem, stream, file_stream, dump_raw);
+    } catch (const std::bad_alloc&) {
+        GPU_DEBUG_COUT << "Dump failed (out of host memory), the file is incomplete: " << filename << std::endl;
+    }
 }
 
 std::string get_file_path_for_binary_dump(cldnn::layout layout, const std::string& name, const std::string& dump_layers_path) {
