@@ -1208,14 +1208,18 @@ void ov::npuw::CompiledModel::validate_submodels(const std::vector<CompiledModel
 }
 
 bool ov::npuw::CompiledModel::CompiledModelDesc::is_host_read_gather_closure(int64_t closure_id) const {
-    return host_gather.dst_idx != -1 && host_gather.src_idx == get_closure_param_id(closure_id);
+    return host_gather.dst_idx != -1 && host_gather.src_idx >= 0 &&
+           static_cast<std::size_t>(host_gather.src_idx) == get_closure_param_id(closure_id);
 }
 
 bool ov::npuw::CompiledModel::CompiledModelDesc::is_host_read_quantized_gather_closure(int64_t closure_id) const {
     const auto closure_param_id = get_closure_param_id(closure_id);
+    const auto matches_closure = [closure_param_id](int64_t idx) {
+        return idx >= 0 && static_cast<std::size_t>(idx) == closure_param_id;
+    };
     if (quant_unpack_gather.dst_idx != -1 &&
-        (quant_unpack_gather.src_w_idx == closure_param_id || quant_unpack_gather.src_z_idx == closure_param_id ||
-         quant_unpack_gather.src_s_idx == closure_param_id)) {
+        (matches_closure(quant_unpack_gather.src_w_idx) || matches_closure(quant_unpack_gather.src_z_idx) ||
+         matches_closure(quant_unpack_gather.src_s_idx))) {
         return true;
     }
     return false;

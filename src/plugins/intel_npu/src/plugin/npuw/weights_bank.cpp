@@ -192,7 +192,7 @@ struct TensorToAllocate {
     ov::AnyMap params;
 };
 
-void appendStat(Bank::Statistics& stat, const TensorToAllocate& st) {
+static void appendStat(Bank::Statistics& stat, const TensorToAllocate& st) {
     if (st.params.count(ov::intel_npu::tensor_type.name())) {
         stat.values["non_coherent_mem_weights"]++;
         stat.values["non_coherent_mem_bytes"] += st.allocated_tensor.get_byte_size();
