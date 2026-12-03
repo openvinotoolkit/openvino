@@ -5,7 +5,6 @@
 #include "pa_variant_layout.hpp"
 
 #include <algorithm>
-#include <cstring>
 #include <string>
 #include <utility>
 #include <vector>
@@ -17,7 +16,6 @@
 #include "openvino/op/paged_attention.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/reshape.hpp"
-#include "openvino/op/transpose.hpp"
 
 namespace {
 
@@ -35,11 +33,6 @@ std::shared_ptr<ov::Node> reshape_target(const ov::PartialShape& shape) {
         return nullptr;
     }
     return ov::op::v0::Constant::create(ov::element::i64, ov::Shape{target.size()}, target);
-}
-
-bool same_value(const ov::op::v0::Constant& a, const ov::op::v0::Constant& b) {
-    return a.get_element_type() == b.get_element_type() && a.get_shape() == b.get_shape() &&
-           std::memcmp(a.get_data_ptr(), b.get_data_ptr(), a.get_byte_size()) == 0;
 }
 
 }  // anonymous namespace
@@ -110,15 +103,6 @@ bool ov::npuw::PAVariantLayout::run_on_model(const std::shared_ptr<ov::Model>& m
                 return false;
             }
             reader.get_node()->input(1).replace_source_output(target);
-            // The Transpose that follows shares its order with the ones before
-            // the PA op, which are in another block of a variant. It takes its own.
-            for (const auto& transpose : reader.get_node()->output(0).get_target_inputs()) {
-                if (ov::is_type<ov::op::v1::Transpose>(transpose.get_node())) {
-                    const auto order = transpose.get_node()->input_value(1).get_node_shared_ptr();
-                    transpose.get_node()->input(1).replace_source_output(
-                        order->clone_with_new_inputs(order->input_values()));
-                }
-            }
         }
     }
     // The Gather of the sampled rows: [tokens, 1, hidden].
@@ -131,22 +115,6 @@ bool ov::npuw::PAVariantLayout::run_on_model(const std::shared_ptr<ov::Model>& m
         token_first.emplace_back(reader.get_node()->input(0), shape);
         if (shape.rank() == 3) {
             hidden = shape[2];
-        }
-    }
-
-    // Settings alike in every layer become one Constant, which the folded PA
-    // block keeps in its body.
-    for (std::size_t i = 3; !pa_ops.empty() && i < pa_ops.front()->get_input_size(); ++i) {
-        const auto first = ov::as_type_ptr<ov::op::v0::Constant>(pa_ops.front()->get_input_node_shared_ptr(i));
-        const auto alike = [&](const std::shared_ptr<ov::Node>& op) {
-            const auto setting = ov::as_type_ptr<ov::op::v0::Constant>(op->get_input_node_shared_ptr(i));
-            return setting && same_value(*setting, *first);
-        };
-        if (!first || !std::all_of(pa_ops.begin(), pa_ops.end(), alike)) {
-            continue;
-        }
-        for (const auto& op : pa_ops) {
-            op->input(i).replace_source_output(first);
         }
     }
 

@@ -24,7 +24,6 @@
 #include "openvino/op/paged_attention.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/relu.hpp"
-#include "openvino/op/transpose.hpp"
 #include "openvino/op/util/op_types.hpp"
 #include "openvino/pass/manager.hpp"
 #include "openvino/pass/sdpa_to_paged_attention.hpp"
@@ -210,10 +209,8 @@ TEST(PALMHeadModel, TakesOneSampledRowAndReturnsItsLogits) {
     }
 }
 
-// NPUW folds the PA blocks and the layers between them only when they are
-// alike: a setting some layers compute from Constants, such as a sliding
-// window, becomes a Constant, and the Transposes on the two sides of a PA op
-// do not share their order.
+// NPUW folds the PA blocks only when they are alike: a setting some layers
+// compute from Constants, such as a sliding window, becomes a Constant.
 TEST(PAVariantModel, MakesThePABlocksAlike) {
     const auto pa_model = make_pipeline_pa_model();
     constexpr std::size_t kSlidingWindow = 10;
@@ -233,39 +230,6 @@ TEST(PAVariantModel, MakesThePABlocksAlike) {
             continue;
         }
         EXPECT_TRUE(ov::op::util::is_constant(node->get_input_node_ptr(kSlidingWindow)));
-        // The Transposes before the PA op and the one after its Reshape.
-        std::vector<ov::Node*> transposes = {node->get_input_node_ptr(0)->get_input_node_ptr(0)->get_input_node_ptr(0)};
-        for (const auto& reader : node->output(0).get_target_inputs()) {
-            transposes.push_back(reader.get_node()->output(0).get_target_inputs().begin()->get_node());
-        }
-        for (const auto* transpose : transposes) {
-            ASSERT_TRUE(ov::is_type<ov::op::v1::Transpose>(transpose)) << transpose->get_friendly_name();
-        }
-        EXPECT_NE(transposes.front()->get_input_node_ptr(1), transposes.back()->get_input_node_ptr(1));
-    }
-}
-
-// A GPU builds a PA op with its settings taken from Constants, and the folded
-// PA block keeps a Constant only if it is the same in every layer, so settings
-// alike in every layer become one Constant.
-TEST(PAVariantModel, SharesTheSettingsAlikeInEveryLayer) {
-    const auto model = PACompiledModel::prepare_variant_model(make_pipeline_pa_model());
-    ASSERT_NE(model, nullptr);
-
-    std::vector<std::shared_ptr<ov::Node>> pa_ops;
-    for (const auto& node : model->get_ordered_ops()) {
-        if (ov::is_type<ov::op::PagedAttentionExtension>(node)) {
-            pa_ops.push_back(node);
-        }
-    }
-    ASSERT_GT(pa_ops.size(), 1u);
-    constexpr std::size_t kScale = 9;
-    constexpr std::size_t kSlidingWindow = 10;
-    for (const auto& op : pa_ops) {
-        for (const auto i : {kScale, kSlidingWindow}) {
-            EXPECT_TRUE(ov::op::util::is_constant(op->get_input_node_ptr(i))) << i;
-            EXPECT_EQ(op->get_input_node_ptr(i), pa_ops.front()->get_input_node_ptr(i)) << i;
-        }
     }
 }
 

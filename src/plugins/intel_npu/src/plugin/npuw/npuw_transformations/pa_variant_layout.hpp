@@ -22,9 +22,7 @@ namespace ov::npuw {
 // sampled rows, keeps its shapes through a Reshape.
 //
 // The PA blocks of a variant fold into one body only when they are alike, so
-// the settings a PA op computes from Constants become Constants, one for all
-// layers where they are the same, and the Transposes around a PA op do not
-// share their order.
+// the settings a PA op computes from Constants become Constants.
 //
 // Returns false for a model whose tokens, PA ops or sampled rows are not read
 // this way. Such a model may be left half changed.

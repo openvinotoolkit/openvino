@@ -155,8 +155,8 @@ std::shared_ptr<ov::Node> sampled_rows_gather(const std::shared_ptr<ov::Model>& 
 
 // GPU workaround. A GPU builds a PA op with its settings (scale, sliding
 // window, alibi, sinks) taken from Constants, and the PA blocks of a variant
-// fold into one body, which keeps a Constant only if it is the same in every
-// layer. A model whose settings differ between layers runs 1:1 on a GPU.
+// fold into one body, which keeps a Constant only if its value is the same in
+// every layer. A model whose settings differ between layers runs 1:1 on a GPU.
 bool pa_settings_alike(const std::shared_ptr<ov::Model>& model) {
     std::shared_ptr<ov::Node> first;
     for (const auto& node : model->get_ops()) {
@@ -168,10 +168,12 @@ bool pa_settings_alike(const std::shared_ptr<ov::Model>& model) {
             continue;
         }
         for (std::size_t i = 3; i < node->get_input_size(); ++i) {
-            const auto setting = node->get_input_node_shared_ptr(i);
-            const auto first_setting = first->get_input_node_shared_ptr(i);
-            if ((ov::is_type<ov::op::v0::Constant>(setting) || ov::is_type<ov::op::v0::Constant>(first_setting)) &&
-                setting != first_setting) {
+            const auto setting = ov::as_type_ptr<ov::op::v0::Constant>(node->get_input_node_shared_ptr(i));
+            const auto first_setting = ov::as_type_ptr<ov::op::v0::Constant>(first->get_input_node_shared_ptr(i));
+            if ((setting || first_setting) &&
+                !(setting && first_setting && setting->get_element_type() == first_setting->get_element_type() &&
+                  setting->get_shape() == first_setting->get_shape() &&
+                  std::memcmp(setting->get_data_ptr(), first_setting->get_data_ptr(), setting->get_byte_size()) == 0)) {
                 return false;
             }
         }
