@@ -152,7 +152,7 @@ jobs:
       # If the build fails due to running out of RAM, lower the number of link jobs
       - name: Set number of link jobs (Prevent OOM errors)
         run: |
-          $linkJobs = [math]::Max(1, [math]::Floor([int]$env:NUMBER_OF_PROCESSORS / 2))
+          $linkJobs = [math]::Max(1, [math]::Floor([int]$env:NUMBER_OF_PROCESSORS / 3))
           Write-Output "NUMBER_OF_PROCESSORS: $env:NUMBER_OF_PROCESSORS, link jobs: $linkJobs"
           "LINK_JOBS=$linkJobs" >> $env:GITHUB_ENV
           # Nested cmake --build (e.g. intel_gpu onednn_gpu ExternalProject) does not inherit --parallel from the top-level build
