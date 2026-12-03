@@ -10,21 +10,6 @@ set(OV_ONNX_NAMESPACE openvino_onnx)
 
 include("${CMAKE_CURRENT_LIST_DIR}/../patches.cmake")
 
-# The patches below keep the bundled ONNX source buildable with older toolchains
-# (notably GCC 8 on RHEL 8.10, whose libstdc++ predates several C++17 library
-# features ONNX relies on). Each patch is gated on the toolchain that needs it.
-# TODO: remove them once the affected toolchains are dropped or the fixes are
-# upstreamed into the pinned ONNX version.
-
-# ONNX uses 'std::not_equal_to()', which GCC < 9 rejects (it attempts class
-# template argument deduction instead of using the default <void> argument).
-# Rewrite it to the portable 'std::not_equal_to<>()'.
-if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 9)
-    ov_apply_patch(
-        PATCH "${CMAKE_CURRENT_SOURCE_DIR}/patches/not_equal_to_ctad.patch"
-        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/onnx")
-endif()
-
 # printer.cc formats floats with 'std::to_chars'. When either floating-point
 # overload is missing, add a classic-locale stream round-trip fallback (guarded
 # so the integer path never instantiates the missing overload). Probe both
