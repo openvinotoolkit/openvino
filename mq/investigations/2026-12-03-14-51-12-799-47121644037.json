@@ -1,0 +1,42 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-03-14-51-12-799-47121644037",
+  "timestamp": "2026-12-03T14:51:12Z",
+  "run_id": "47121644037",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/47121644037",
+  "workflow_name": "Linux RISC-V (Ubuntu 24.04, Python 3.12)",
+  "pr_number": "38093",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/38093",
+  "author": "darktears",
+  "category": "Infrastructure",
+  "title": "Smart_CI job fails with a step stuck in_progress and no retrievable job logs",
+  "signature": "job failed with a step still in_progress and no retrievable job logs|Infrastructure",
+  "signature_hash": "52087c9e4e112059",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "Smart_CI",
+      "conclusion": "failure",
+      "symptom": "Job ran about 45 min (13:59:53Z to 14:44:53Z); step 'Get affected components' was still in_progress at job end, later steps never ran, and the job log could not be downloaded"
+    },
+    {
+      "name": "ci/gha_overall_status_linux_riscv",
+      "conclusion": "failure",
+      "symptom": "Aggregate status job exits 1 on 'Check status of all jobs' because its upstream Smart_CI failed; Build (RVV 1.0) and CPU functional tests were skipped"
+    }
+  ],
+  "key_errors": [
+    "job-144337604147.log: ##[error]Process completed with exit code 1. (aggregate status job only; reports the upstream failure)",
+    "Smart_CI job metadata: step 'Get affected components' status=in_progress, started_at=2026-12-03T13:59:55Z, completed_at=null; steps 'Get target branch', 'Post Get affected components', 'Post checkout action' status=pending",
+    "Smart_CI pre-downloaded log job-144306970932.log contains only '(log download failed)'; get_job_logs for job 144306970932 was blocked by the MCP integrity policy"
+  ],
+  "root_cause": "The Smart_CI job (ubuntu-latest) ended with failure about 45 minutes after it started. Its 'Get affected components' composite-action step never recorded a conclusion, and no later step ran, which indicates the job or runner stalled or was lost rather than a step reporting an error. The job log is unavailable (pre-download failed and the MCP log fetch was blocked), so no error message exists to confirm it. PR #38093 changes only src/plugins/intel_npu NPUW files (base_sync_infer_request.cpp, compiled_model.cpp, serialization.cpp) and does not touch .github/actions/smart-ci, so a defect in the Smart CI action is unlikely. The aggregate status failure is a downstream consequence of Smart_CI failing. Confidence is Medium because the conclusion rests on job metadata alone.",
+  "reproduction_steps": "N/A - the failure is a job-level stall or runner loss in GitHub-hosted CI and is not reproducible outside CI.",
+  "recommended_actions": [
+    "Re-run the failed merge-queue jobs for run 47121644037 (remediate_transient_failure), or re-queue PR #38093 if it was dropped from the queue.",
+    "Open the Smart_CI job logs for run 47121644037 attempt 1 in the Actions UI to confirm whether the runner was lost or a step hung, since neither the pre-download nor the MCP fetch returned them.",
+    "If the stall repeats, add an explicit timeout-minutes to the Smart_CI jobs (for example .github/workflows/linux_riscv.yml) so a stuck 'Get affected components' step fails fast instead of running until the 6-hour default."
+  ],
+  "prevention_strategies": "Set an explicit timeout-minutes on Smart_CI jobs that call the smart-ci composite action, so a stalled step fails quickly and can be retried. Keep recording runner-loss incidents under the Infrastructure signatures so recurrences are counted.",
+  "historical_context": "Related runner-loss or no-log Infrastructure signatures exist: 7f46aad6a8e84a5a (Windows run failed with no job logs, 1x), 41808fced1b1a6a4 (no failure logs on attempt 2, 1x), 724272b6bb94e4b5 (ARM64 CPU tests logs unavailable, 3x), b78186403f39634d (self-hosted Windows build failed with no error logged, 1x), 94b5b33ae193e46a (run failed though all jobs succeeded or were skipped, 1x). None matches exactly (no prior Smart_CI step left in_progress), so a new signature was created."
+}

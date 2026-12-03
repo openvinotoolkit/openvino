@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 517,
+  "total": 518,
   "entries": [
     {
       "investigation_id": "2026-06-11-19-02-43-000-27365701077",
@@ -5606,6 +5606,17 @@
       "category": "Code Issue",
       "signature_hash": "958ee1d14ae6e959",
       "pr_number": "40557"
+    },
+    {
+      "investigation_id": "2026-12-03-14-51-12-799-47121644037",
+      "run_id": "47121644037",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/47121644037",
+      "workflow_name": "Linux RISC-V (Ubuntu 24.04, Python 3.12)",
+      "timestamp": "2026-12-03T14:51:12Z",
+      "title": "Smart_CI job fails with a step stuck in_progress and no retrievable job logs",
+      "category": "Infrastructure",
+      "signature_hash": "52087c9e4e112059",
+      "pr_number": "38093"
     }
   ]
 }

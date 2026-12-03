@@ -1,0 +1,20 @@
+{
+  "schema_version": "1.0",
+  "signature": "job failed with a step still in_progress and no retrievable job logs|Infrastructure",
+  "signature_hash": "52087c9e4e112059",
+  "title": "Smart_CI job fails with a step stuck in_progress and no retrievable job logs",
+  "category": "Infrastructure",
+  "count": 1,
+  "first_seen": "2026-12-03T14:51:12Z",
+  "last_seen": "2026-12-03T14:51:12Z",
+  "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/47121644037"
+  ],
+  "affected_prs": [
+    "https://github.com/openvinotoolkit/openvino/pull/38093"
+  ],
+  "recent_timestamps": [
+    "2026-12-03T14:51:12Z"
+  ],
+  "rerun_search_string": null
+}
