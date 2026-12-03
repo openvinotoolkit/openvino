@@ -495,6 +495,9 @@ void check_inkling_paged_attention(const std::string& device,
 }
 
 TEST(GGUFInkling, PagedAttentionMatchesPackedStatefulDecode) {
+#if defined(OPENVINO_ARCH_ARM64)
+    GTEST_SKIP() << "ARM64 PagedAttention does not support the FP16 KV caches required by this parity test";
+#endif
     check_inkling_paged_attention("CPU", 1e-5, {"inkling2", "inkling2-loop", "inkling2-loop-varying"});
 }
 

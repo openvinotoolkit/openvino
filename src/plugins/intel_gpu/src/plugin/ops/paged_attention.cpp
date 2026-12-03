@@ -130,8 +130,9 @@ static void CreatePagedAttentionExtensionOp(ProgramBuilder& p, const std::shared
     if (qq_bias_input && qq_bias_input->get_output_partial_shape(0).is_dynamic()) {
         prim.has_qq_bias = true;
     }
-    OPENVINO_ASSERT(!prim.has_relative_bias || !(prim.has_alibi || prim.has_rotated_blocks || prim.has_xattention || prim.has_adaptive_rkv ||
-                                                 prim.has_token_type_ids || prim.has_qq_bias),
+    const bool conflicts_with_relative_bias =
+        prim.has_alibi || prim.has_rotated_blocks || prim.has_xattention || prim.has_adaptive_rkv || prim.has_token_type_ids || prim.has_qq_bias;
+    OPENVINO_ASSERT(!prim.has_relative_bias || !conflicts_with_relative_bias,
                     "[GPU] PagedAttention ",
                     op->get_friendly_name(),
                     ": relative bias does not support ALiBi, cache rotation, sparse attention, adaptive eviction, "

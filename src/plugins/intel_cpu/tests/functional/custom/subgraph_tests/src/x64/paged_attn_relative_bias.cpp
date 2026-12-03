@@ -20,6 +20,7 @@
 #include "openvino/op/parameter.hpp"
 #include "openvino/runtime/core.hpp"
 #include "openvino/runtime/properties.hpp"
+#include "openvino/runtime/system_conf.hpp"
 #include "transformations/rt_info/keep_const_precision.hpp"
 
 namespace {
@@ -158,7 +159,11 @@ ov::Tensor zero_cache(const ov::CompiledModel& compiled, const std::string& name
 }
 
 TEST_P(PagedAttnRelativeBiasCustomTest, PackedPrefillDecodeAndReuse) {
-    const auto& [window, inference_precision, cache_precision] = GetParam();
+    const auto window = std::get<0>(GetParam());
+    const auto& inference_precision = std::get<1>(GetParam());
+    const auto& cache_precision = std::get<2>(GetParam());
+    if (inference_precision == ov::element::bf16 && !ov::with_cpu_x86_bfloat16())
+        GTEST_SKIP();
     constexpr float sink = 0.7f;
     const float tolerance = inference_precision != ov::element::f32 ? 3e-2f
                             : cache_precision != ov::element::f32   ? 2e-2f

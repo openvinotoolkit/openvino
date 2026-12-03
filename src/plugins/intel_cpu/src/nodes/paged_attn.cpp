@@ -512,7 +512,7 @@ ov::element::Type PagedAttention::getRuntimePrecision() const {
     auto rtPrecision = getOriginalInputPrecisionAtPort(0);
 #if defined(OPENVINO_ARCH_ARM64)
     const auto& relative_bias_shape = getInputShapeAtPort(PagedAttentionExecutor::ID_RELATIVE_BIAS);
-    const bool has_relative_bias = !(relative_bias_shape.isStatic() && relative_bias_shape.hasZeroDims());
+    const bool has_relative_bias = !relative_bias_shape.isStatic() || !relative_bias_shape.hasZeroDims();
     if (rtPrecision == ov::element::f16 && !has_relative_bias) {
         rtPrecision = ov::element::f16;
     } else {
