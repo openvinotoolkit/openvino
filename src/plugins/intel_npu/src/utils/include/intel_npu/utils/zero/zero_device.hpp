@@ -45,6 +45,19 @@ public:
      */
     uint32_t getCompilerVersion();
 
+    /** @brief Ordinal of the compute command queue group of the device */
+    uint32_t getCommandQueueGroupOrdinal() const {
+        return _command_queue_group_ordinal;
+    }
+    /** @brief External memory can be imported with the standard allocation */
+    bool isExternalMemoryStandardAllocationSupported() const {
+        return _external_memory_standard_allocation_supported;
+    }
+    /** @brief External memory can be imported through a file descriptor (Linux) or a win32 handle (Windows) */
+    bool isExternalMemoryFdWin32Supported() const {
+        return _external_memory_fd_win32_supported;
+    }
+
     /** @brief The typed native handle, for the level zero code */
     ze_device_handle_t getZeDevice() const {
         return _device_handle;
@@ -81,6 +94,10 @@ private:
     const ze_device_handle_t _device_handle;
     // The driver owns its devices, so the device only refers back to it
     const std::weak_ptr<ZeroDriver> _driver;
+
+    uint32_t _command_queue_group_ordinal = 0;
+    bool _external_memory_standard_allocation_supported = false;
+    bool _external_memory_fd_win32_supported = false;
 
     ze_device_properties_t _device_properties = {};
     ze_pci_ext_properties_t _pci_properties = {};

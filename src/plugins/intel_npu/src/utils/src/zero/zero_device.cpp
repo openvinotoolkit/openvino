@@ -20,7 +20,7 @@ ZeroDevice::ZeroDevice(ze_device_handle_t deviceHandle,
     _device_properties.stype = ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES;
 
     // Get LUID info, if supported
-    if (driver->getCapabilities().luidExtSupported) {
+    if (driver->isLUIDExtSupported()) {
         _device_luid.stype = ZE_STRUCTURE_TYPE_DEVICE_LUID_EXT_PROPERTIES;
         _device_properties.pNext = &_device_luid;
     }
@@ -46,6 +46,34 @@ ZeroDevice::ZeroDevice(ze_device_handle_t deviceHandle,
         _pci_properties.address.device = _device_properties.deviceId;
     }
 
+    // Discover if external memory can be imported
+    ze_device_external_memory_properties_t external_memory_properties_desc = {};
+    external_memory_properties_desc.stype = ZE_STRUCTURE_TYPE_DEVICE_EXTERNAL_MEMORY_PROPERTIES;
+    auto res = zeDeviceGetExternalMemoryProperties(_device_handle, &external_memory_properties_desc);
+    if (res == ZE_RESULT_SUCCESS) {
+#ifdef _WIN32
+        if (external_memory_properties_desc.memoryAllocationImportTypes & ZE_EXTERNAL_MEMORY_TYPE_FLAG_OPAQUE_WIN32) {
+            _external_memory_fd_win32_supported = true;
+        }
+#else
+        if (external_memory_properties_desc.memoryAllocationImportTypes & ZE_EXTERNAL_MEMORY_TYPE_FLAG_DMA_BUF) {
+            _external_memory_fd_win32_supported = true;
+        }
+#endif
+
+        if (external_memory_properties_desc.memoryAllocationImportTypes &
+            ZE_EXTERNAL_MEMORY_TYPE_FLAG_STANDARD_ALLOCATION) {
+            _external_memory_standard_allocation_supported = true;
+        }
+    }
+    // The external memory mapping extension of the driver also allows the standard allocation
+    if (driver->getExternalMemoryMappingExtVersion() > 0) {
+        _external_memory_standard_allocation_supported = true;
+    }
+
+    _command_queue_group_ordinal =
+        zeroUtils::findCommandQueueGroupOrdinal(_device_handle, ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COMPUTE);
+
     /// Calculate and store device GOPS with formula: frequency * number of tiles * ops per tile
     /// cross-OS backwards compatibilty: only calculate gops if driver supports it (version>x)
     uint32_t gops_support_drv_version = UINT32_MAX;
@@ -54,7 +82,7 @@ ZeroDevice::ZeroDevice(ze_device_handle_t deviceHandle,
 #else                                 // _WIN32 || __CYGWIN__
     gops_support_drv_version = 1715354569;  /// Linux driver version which supports Gops calculations
 #endif                                // _WIN32 || __CYGWIN__
-    if (driver->getCapabilities().driverVersion >= gops_support_drv_version) {
+    if (driver->getDriverVersion() >= gops_support_drv_version) {
         float gops = (_device_properties.coreClockRate / powf(1000, 3)) * _device_properties.numSlices *
                      _device_properties.physicalEUSimdWidth;
         _device_gops[ov::element::f32] = 0;
@@ -190,7 +218,7 @@ void ZeroDevice::updateInfo(const ov::AnyMap& properties) {
 }
 
 bool ZeroDevice::validateCompatibilityDescriptor(const std::string& compatibilityDescriptor) const {
-    if (lockDriver()->getCapabilities().zeApiVersion < ZE_MAKE_VERSION(1, 16)) {
+    if (lockDriver()->getApiVersion() < ZE_MAKE_VERSION(1, 16)) {
         OPENVINO_THROW("Compatibility descriptor validation is not supported by this driver");
     }
 

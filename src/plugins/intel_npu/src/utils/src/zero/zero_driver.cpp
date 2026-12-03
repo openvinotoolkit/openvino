@@ -360,35 +360,11 @@ ZeroDriver::ZeroDriver(const ZeroInitTargets& targets)
     _context_npu_dditable_ext_decorator =
         std::make_shared<ze_context_npu_dditable_ext_decorator>(context_npu_dditable_ext, context_ext_version);
 
-    // The device the capabilities below are read from, it is handed on to the ZeroDevice made by createDevice()
+    // The devices are made from these handles on first use
     uint32_t device_count = 1;
     // Get npu target device
     ze_device_handle_t device_handle = nullptr;
     THROW_ON_FAIL_FOR_LEVELZERO("zeDeviceGet", zeDeviceGet(_driver_handle, &device_count, &device_handle));
-
-    bool external_memory_standard_allocation_supported = false;
-    bool external_memory_fd_win32_supported = false;
-
-    // Discover if standard allocation is supported
-    ze_device_external_memory_properties_t external_memory_properties_desc = {};
-    external_memory_properties_desc.stype = ZE_STRUCTURE_TYPE_DEVICE_EXTERNAL_MEMORY_PROPERTIES;
-    auto res = zeDeviceGetExternalMemoryProperties(device_handle, &external_memory_properties_desc);
-    if (res == ZE_RESULT_SUCCESS) {
-#ifdef _WIN32
-        if (external_memory_properties_desc.memoryAllocationImportTypes & ZE_EXTERNAL_MEMORY_TYPE_FLAG_OPAQUE_WIN32) {
-            external_memory_fd_win32_supported = true;
-        }
-#else
-        if (external_memory_properties_desc.memoryAllocationImportTypes & ZE_EXTERNAL_MEMORY_TYPE_FLAG_DMA_BUF) {
-            external_memory_fd_win32_supported = true;
-        }
-#endif
-
-        if (external_memory_properties_desc.memoryAllocationImportTypes &
-            ZE_EXTERNAL_MEMORY_TYPE_FLAG_STANDARD_ALLOCATION) {
-            external_memory_standard_allocation_supported = true;
-        }
-    }
 
     uint32_t external_memory_mapping_ext_version = 0;
     std::tie(external_memory_mapping_ext_version, std::ignore) =
@@ -404,10 +380,6 @@ ZeroDriver::ZeroDriver(const ZeroInitTargets& targets)
     _log.debug("External memory mapping version %d.%d",
                ZE_MAJOR_VERSION(external_memory_mapping_ext_version),
                ZE_MINOR_VERSION(external_memory_mapping_ext_version));
-
-    if (external_memory_mapping_ext_version > 0) {
-        external_memory_standard_allocation_supported = true;
-    }
 
     uint32_t command_queue_set_priority_ext_version = 0;
     std::tie(command_queue_set_priority_ext_version, std::ignore) =
@@ -436,15 +408,17 @@ ZeroDriver::ZeroDriver(const ZeroInitTargets& targets)
                ZE_MAJOR_VERSION(device_luid_ext_version),
                ZE_MINOR_VERSION(device_luid_ext_version));
 
-    const uint32_t command_queue_group_ordinal =
-        zeroUtils::findCommandQueueGroupOrdinal(device_handle, ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COMPUTE);
-
-    _capabilities = makeZeroCapabilities(supported_extensions,
-                                                         external_memory_standard_allocation_supported,
-                                                         external_memory_fd_win32_supported,
-                                                         command_queue_group_ordinal,
-                                                         ze_drv_api_version);
-    _capabilities.driverVersion = _driver_properties.driverVersion;
+    // What the driver supports, read from the negotiated extensions
+    const auto extensionVersion = [&](const char* name) -> uint32_t {
+        const auto iter = supported_extensions.find(name);
+        return iter == supported_extensions.end() ? 0 : iter->second;
+    };
+    _api_version = ze_drv_api_version;
+    _driver_version = _driver_properties.driverVersion;
+    _mutable_command_list_ext_version = extensionVersion(ZE_MUTABLE_COMMAND_LIST_EXP_NAME);
+    _command_queue_set_priority_supported = extensionVersion(ZE_COMMAND_QUEUE_SET_PRIORITY_EXT_NAME) != 0;
+    _luid_ext_supported = extensionVersion(ZE_DEVICE_LUID_EXT_NAME) != 0;
+    _external_memory_mapping_ext_version = external_memory_mapping_ext_version;
     _device_handles.push_back(device_handle);
 }
 

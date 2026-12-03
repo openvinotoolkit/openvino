@@ -111,7 +111,7 @@ TEST_P(ZeroCmdQueuePoolTests, SetWorkloadTypeOnExistingQueue) {
 }
 
 TEST_P(ZeroCmdQueuePoolTests, SetPriorityOnExistingQueue) {
-    if (!init_struct->getZeroDriver()->getCapabilities().commandQueueSetPrioritySupported) {
+    if (!init_struct->getZeroDriver()->isCommandQueueSetPrioritySupported()) {
         GTEST_SKIP() << "The SetPriority feature is not supported by the current driver.\n";
     }
 

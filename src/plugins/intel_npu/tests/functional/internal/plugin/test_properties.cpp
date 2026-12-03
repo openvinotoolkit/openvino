@@ -275,7 +275,7 @@ TEST_P(CompatibilityCheckTests, CompatibilityCheckUsesPluginCompilerAdapterOnlyW
     // compatibility check without falling back to PluginCompilerAdapter.
     const auto initStructs = backend ? asZeroContext(backend->getContext()) : nullptr;
     const bool driverHandlesCompatibilityCheck =
-        initStructs != nullptr && initStructs->getZeroDriver()->getCapabilities().zeApiVersion >= ZE_MAKE_VERSION(1, 16);
+        initStructs != nullptr && initStructs->getZeroDriver()->getApiVersion() >= ZE_MAKE_VERSION(1, 16);
 
     bool isSupported = false;
     {

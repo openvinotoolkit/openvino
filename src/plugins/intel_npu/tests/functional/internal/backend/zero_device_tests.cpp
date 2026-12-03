@@ -63,7 +63,7 @@ protected:
 // E2E tests fail earlier (at metadata parse), so this narrow unit test provides
 // the only coverage for the L0 driver validation branch with invalid descriptors.
 TEST_P(ZeroDeviceTest, ValidateRejectsInvalidString) {
-    if (zeroInitStruct->getZeroDriver()->getCapabilities().zeApiVersion < ZE_MAKE_VERSION(1, 16)) {
+    if (zeroInitStruct->getZeroDriver()->getApiVersion() < ZE_MAKE_VERSION(1, 16)) {
         ASSERT_ANY_THROW(device->validateCompatibilityDescriptor("not_a_valid_compat_string"));
     } else {
         bool isCompatible = true;

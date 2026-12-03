@@ -4,6 +4,9 @@
 
 #pragma once
 
+#include <level_zero/ze_api.h>
+#include <ze_command_queue_npu_ext.h>
+#include <ze_context_npu_ext.h>
 #include <ze_intel_npu_uuid.h>
 
 #include <memory>
@@ -13,7 +16,6 @@
 #include "intel_npu/common/idriver.hpp"
 #include "intel_npu/utils/logger/logger.hpp"
 #include "intel_npu/utils/zero/zero_api.hpp"
-#include "intel_npu/utils/zero/zero_capabilities.hpp"
 #include "intel_npu/utils/zero/zero_types.hpp"
 
 namespace intel_npu {
@@ -41,10 +43,10 @@ struct ZeroInitTargets {
 
 /**
  * @brief The level zero driver: it finds the NPU driver, negotiates the extensions with it and holds the result.
- * @details What it holds is the driver handle, what the driver supports and the extension tables. It also creates
- * the device that lives on it. The extension tables are shared with whoever needs them, so a device that keeps them
- * does not depend on the context that was created on the driver. The capabilities still carry a few device facts
- * (queue ordinal, external-memory flags) until those move to the device.
+ * @details What it holds is the driver handle, the versions of what the driver supports and the extension tables. It
+ * also owns the devices that live on it. The extension tables are shared with whoever needs them, so a device that
+ * keeps them does not depend on the context that was created on the driver. What belongs to a device (queue ordinal,
+ * external-memory support) is held by the device.
  */
 class ZeroDriver final : public IDriver, public std::enable_shared_from_this<ZeroDriver> {
 public:
@@ -67,10 +69,10 @@ public:
         return _driver_handle;
     }
     uint32_t getDriverVersion() const override {
-        return _capabilities.driverVersion;
+        return _driver_version;
     }
     uint32_t getApiVersion() const override {
-        return static_cast<uint32_t>(_capabilities.zeApiVersion);
+        return static_cast<uint32_t>(_api_version);
     }
     uint32_t getGraphExtVersion() const override {
         return _graph_dditable_ext_decorator->version();
@@ -79,7 +81,7 @@ public:
         return _command_queue_npu_dditable_ext_decorator->version();
     }
     bool isLUIDExtSupported() const override {
-        return _capabilities.luidExtSupported;
+        return _luid_ext_supported;
     }
     bool isContextExtSupported() const override {
         return _context_npu_dditable_ext_decorator->version() != 0;
@@ -89,8 +91,16 @@ public:
     ze_driver_handle_t getZeDriver() const {
         return _driver_handle;
     }
-    const ZeroCapabilities& getCapabilities() const {
-        return _capabilities;
+    /** @brief Negotiated version of the mutable command list extension, 0 if not supported */
+    uint32_t getMutableCommandListExtVersion() const {
+        return _mutable_command_list_ext_version;
+    }
+    bool isCommandQueueSetPrioritySupported() const {
+        return _command_queue_set_priority_supported;
+    }
+    /** @brief Version of the external memory mapping extension, 0 if not supported. Not checked against the target. */
+    uint32_t getExternalMemoryMappingExtVersion() const {
+        return _external_memory_mapping_ext_version;
     }
     ze_graph_dditable_ext_curr_t& getGraphDdiTable() const {
         return *_graph_dditable_ext_decorator;
@@ -123,7 +133,13 @@ private:
     std::unique_ptr<ze_driver_npu_dditable_ext_decorator> _driver_npu_dditable_ext_decorator;
     std::shared_ptr<ze_context_npu_dditable_ext_decorator> _context_npu_dditable_ext_decorator;
 
-    ZeroCapabilities _capabilities;
+    // What the driver supports
+    ze_api_version_t _api_version = {};
+    uint32_t _driver_version = 0;
+    uint32_t _mutable_command_list_ext_version = 0;
+    uint32_t _external_memory_mapping_ext_version = 0;
+    bool _command_queue_set_priority_supported = false;
+    bool _luid_ext_supported = false;
 
     // The devices, made on first use. The handles are only used to make them, nobody else gets them from here
     std::vector<ze_device_handle_t> _device_handles;
