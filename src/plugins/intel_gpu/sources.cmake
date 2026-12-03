@@ -16,6 +16,7 @@ set(GPU_PLUGIN_CORE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/simple_math.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/sync_infer_request.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations_pipeline.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/prepare_gguf_weights.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/usm_host_tensor.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/variable_state.cpp
 )

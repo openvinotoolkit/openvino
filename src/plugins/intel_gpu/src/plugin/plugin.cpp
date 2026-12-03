@@ -3,7 +3,7 @@
 //
 
 #include "intel_gpu/plugin/plugin.hpp"
-#include "transformations/common_optimizations/convert_gguf_weights.hpp"
+#include "transformations/prepare_gguf_weights.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -34,14 +34,6 @@
 #include "openvino/core/any.hpp"
 #include "openvino/core/deprecated.hpp"
 #include "openvino/core/graph_util.hpp"
-#include "openvino/core/rt_info.hpp"
-#include "openvino/op/gather.hpp"
-#include "openvino/op/matmul.hpp"
-#include "openvino/op/convert.hpp"
-#include "openvino/op/util/multi_subgraph_base.hpp"
-#include "ov_ops/fully_connected_compressed.hpp"
-#include "ov_ops/gather_compressed.hpp"
-#include "transformations/utils/gguf_quants.hpp"
 #include "openvino/core/weights_prefetch.hpp"
 #include "openvino/op/util/op_types.hpp"
 #include "openvino/pass/manager.hpp"
@@ -78,114 +70,6 @@ thread_local const size_t* g_current_tensor_base = nullptr;
 namespace ov::intel_gpu {
 
 namespace {
-
-ov::element::Type native_file_type(uint32_t type) {
-    using namespace ov::frontend::gguf;
-    switch (type) {
-    case GGUF_TYPE_Q4_K: return ov::element::gguf_q4_k;
-    case GGUF_TYPE_Q5_K: return ov::element::gguf_q5_k;
-    case GGUF_TYPE_Q6_K: return ov::element::gguf_q6_k;
-    case GGUF_TYPE_Q8_0: return ov::element::gguf_q8_0;
-    default: return ov::element::dynamic;
-    }
-}
-
-bool try_native_file_weights(const std::shared_ptr<ov::Model>& model) {
-    using FileWeight = ov::op::internal::GGUFFileWeight;
-    std::vector<std::shared_ptr<FileWeight>> weights;
-    std::map<const FileWeight*, std::vector<int64_t>> inverses;
-    bool legacy = false;
-    for (const auto& node : model->get_ordered_ops()) {
-        if (ov::is_type<ov::op::util::MultiSubGraphOp>(node))
-            return false;
-        const auto weight = ov::as_type_ptr<FileWeight>(node);
-        if (!weight) {
-            if (const auto raw = ov::as_type_ptr<ov::op::v0::Constant>(node); raw && raw->get_element_type().is_gguf_block()) {
-                const auto type = raw->get_element_type();
-                if (type != ov::element::gguf_q4_k && type != ov::element::gguf_q5_k &&
-                    type != ov::element::gguf_q6_k && type != ov::element::gguf_q8_0)
-                    return false;
-                legacy = true;
-            }
-            continue;
-        }
-        const auto shape = weight->get_output_shape(0);
-        const auto type = native_file_type(weight->get_gguf_type());
-        if (shape.size() != 2 || type == ov::element::dynamic ||
-            shape.back() % type.block_elem_count() != 0)
-            return false;
-        if (weight->has_column_selection()) {
-            const auto& columns = weight->get_columns();
-            if (columns.size() != weight->get_source_shape().back())
-                return false;
-            auto& inverse = inverses[weight.get()];
-            inverse.assign(columns.size(), -1);
-            for (size_t logical = 0; logical < columns.size(); ++logical) {
-                const auto source = static_cast<size_t>(columns[logical]);
-                if (source >= inverse.size() || inverse[source] != -1)
-                    return false;
-                inverse[source] = static_cast<int64_t>(logical);
-            }
-        }
-        for (const auto& input : weight->output(0).get_target_inputs()) {
-            const auto user = input.get_node();
-            if (const auto matmul = ov::as_type<ov::op::v0::MatMul>(user)) {
-                const auto& activation = matmul->get_input_partial_shape(0);
-                const auto precision = matmul->get_input_element_type(0);
-                if (input.get_index() != 1 || matmul->get_transpose_a() || !matmul->get_transpose_b() ||
-                    (precision != ov::element::f16 && precision != ov::element::f32) || activation.rank().is_dynamic() ||
-                    activation.size() < 2 || activation.size() > 4 || activation[activation.size()-1].is_dynamic() ||
-                    activation[activation.size()-1].get_length() != static_cast<int64_t>(shape.back()))
-                    return false;
-            } else if (const auto gather = ov::as_type<ov::op::v8::Gather>(user)) {
-                const auto axis = ov::as_type_ptr<ov::op::v0::Constant>(gather->get_input_node_shared_ptr(2));
-                const auto precision = gather->get_input_element_type(1);
-                const auto rank = gather->get_input_partial_shape(1).rank();
-                if (weight->has_column_selection() || input.get_index() != 0 || gather->get_batch_dims() != 0 || !axis ||
-                    axis->cast_vector<int64_t>() != std::vector<int64_t>{0} || rank.is_dynamic() ||
-                    rank.get_length() < 1 || rank.get_length() > 2 ||
-                    (precision != ov::element::i32 && precision != ov::element::i64))
-                    return false;
-            } else {
-                return false;
-            }
-        }
-        weights.push_back(weight);
-    }
-    for (const auto& weight : weights) {
-        const auto bytes = weight->packed_bytes();
-        auto raw = std::make_shared<ov::op::v0::Constant>(native_file_type(weight->get_gguf_type()),
-                                                         weight->get_output_shape(0), bytes->get_data_ptr(), bytes);
-        raw->set_friendly_name(weight->get_friendly_name());
-        std::shared_ptr<ov::op::v0::Constant> permutation;
-        if (const auto found = inverses.find(weight.get()); found != inverses.end())
-            permutation = ov::op::v0::Constant::create(ov::element::i64, {found->second.size()}, found->second);
-        const auto consumers = weight->output(0).get_target_inputs();
-        for (const auto& input : consumers) {
-            auto user = input.get_node()->shared_from_this();
-            std::shared_ptr<ov::Node> replacement;
-            if (ov::is_type<ov::op::v0::MatMul>(user)) {
-                auto empty = std::make_shared<ov::op::v0::Constant>(ov::element::f32, ov::Shape{0});
-                auto activation = user->input_value(0);
-                if (permutation) {
-                    const auto axis = ov::op::v0::Constant::create(ov::element::i64, {}, {-1});
-                    activation = std::make_shared<ov::op::v8::Gather>(activation, permutation, axis);
-                }
-                replacement = std::make_shared<ov::op::internal::FullyConnectedCompressed>(
-                    activation, raw, empty, empty, empty, ov::element::dynamic);
-            } else {
-                auto scale = ov::op::v0::Constant::create(ov::element::f16, {}, {1.f});
-                auto gathered = std::make_shared<ov::op::internal::GatherCompressed>(
-                    raw, user->input_value(1), user->input_value(2), 0, scale);
-                replacement = std::make_shared<ov::op::v0::Convert>(gathered, user->get_output_element_type(0));
-            }
-            ov::copy_runtime_info(user, replacement);
-            replacement->set_friendly_name(user->get_friendly_name());
-            ov::replace_node(user, replacement);
-        }
-    }
-    return legacy || !weights.empty();
-}
 
 ov::internal::WeightSharingCtxPtr extract_weight_sharing_context(ov::AnyMap& config) {
     const auto* const property_name = ov::internal::model_sharing_context.name();
@@ -283,9 +167,7 @@ void Plugin::transform_model(std::shared_ptr<ov::Model>& model, const ExecutionC
     OV_ITT_SCOPED_TASK(itt::domains::intel_gpu_plugin, "Plugin::transform_model");
     auto& engine = context->get_engine();
     const auto& device = engine.get_device_info();
-    if (engine.runtime_type() != cldnn::runtime_types::ocl || !device.supports_fp16 || !device.supports_immad ||
-        !try_native_file_weights(model))
-        ov::pass::ConvertGGUFFileWeights(true).run_on_model(model);
+    prepare_gguf_weights(model, engine.runtime_type() == cldnn::runtime_types::ocl && device.supports_fp16 && device.supports_immad);
     TransformationsPipeline transformations(config, context);
 
     auto start = Time::now();
