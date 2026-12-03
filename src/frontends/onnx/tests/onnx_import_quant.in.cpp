@@ -708,6 +708,47 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_quant_conv_linear_3d) {
     test_case.run();
 }
 
+OPENVINO_TEST(${BACKEND_NAME}, onnx_model_quant_conv_linear_per_channel) {
+    // QLinearConv with per-channel weight scales/zero-points, defined along the
+    // output channel dimension (axis 0 of the [M, C/group, kH, kW] filter).
+    auto model = convert_model("qlinear_conv_per_channel.onnx");
+
+    auto test_case = ov::test::TestCase(model, s_device);
+
+    // don't change style for better readability
+    // clang-format off
+    test_case.add_input(std::vector<uint8_t>{130,  14, 244,  53, 118,
+                                             244, 119, 236,  79, 200,
+                                               9, 138,  93,  62, 150,
+                                              66, 158,  81, 176,  90,
+                                              12,  45, 210,  33,  77});  // x
+    test_case.add_input(std::vector<float>{0.00369204697199166f});       // x_scale
+    test_case.add_input(std::vector<uint8_t>{132});                      // x_zero_point
+    test_case.add_input(std::vector<uint8_t>{0,   128, 255,
+                                             200,  30,  77,
+                                             180,  92,  44,
+
+                                             255,   5, 140,
+                                              61, 222,  88,
+                                             190,  17, 120});            // w
+    test_case.add_input(std::vector<float>{0.00172794575337321f,
+                                           0.00421008500456810f});       // w_scale (per output channel)
+    test_case.add_input(std::vector<uint8_t>{255, 255});                 // w_zero_point (per output channel)
+    test_case.add_input(std::vector<float>{0.00162681262008846f});       // y_scale
+    test_case.add_input(std::vector<uint8_t>{123});                      // y_zero_point
+
+    test_case.add_expected_output<uint8_t>({1, 2, 3, 3},
+                                           {163, 214,  69,
+                                            111, 155, 125,
+                                            255, 203, 255,
+
+                                             25, 193, 203,
+                                            255,  89, 226,
+                                            255, 195, 255});
+    // clang-format on
+    test_case.run();
+}
+
 OPENVINO_TEST(${BACKEND_NAME}, onnx_model_quant_conv_linear_onnx_example) {
     auto model = convert_model("quantization/quant_conv_linear_onnx_example.onnx");
 
