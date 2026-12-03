@@ -25,65 +25,6 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_L
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/onnx")
 endif()
 
-# printer.cc formats floats with 'std::to_chars'. When either floating-point
-# overload is missing, add a classic-locale stream round-trip fallback (guarded
-# so the integer path never instantiates the missing overload). Probe both
-# overloads with the active compiler and standard library; keep the conservative
-# fallback for Apple Clang, where libc++'s availability also depends on the
-# macOS deployment target.
-set(_onnx_need_to_chars_fallback OFF)
-if(APPLE AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-    set(_onnx_need_to_chars_fallback ON)
-else()
-    include(CheckCXXSourceCompiles)
-    if(DEFINED CMAKE_CXX_STANDARD)
-        set(_onnx_had_cxx_standard ON)
-        set(_onnx_saved_cxx_standard "${CMAKE_CXX_STANDARD}")
-    else()
-        set(_onnx_had_cxx_standard OFF)
-    endif()
-    if(DEFINED CMAKE_CXX_STANDARD_REQUIRED)
-        set(_onnx_had_cxx_standard_required ON)
-        set(_onnx_saved_cxx_standard_required "${CMAKE_CXX_STANDARD_REQUIRED}")
-    else()
-        set(_onnx_had_cxx_standard_required OFF)
-    endif()
-    set(CMAKE_CXX_STANDARD 17)
-    set(CMAKE_CXX_STANDARD_REQUIRED ON)
-    unset(OV_ONNX_HAS_FLOAT_TO_CHARS)
-    unset(OV_ONNX_HAS_FLOAT_TO_CHARS CACHE)
-    check_cxx_source_compiles("#include <charconv>
-int main() {
-    char buffer[64];
-    using FloatToChars = std::to_chars_result (*)(char*, char*, float);
-    using DoubleToChars = std::to_chars_result (*)(char*, char*, double);
-    const FloatToChars float_to_chars = &std::to_chars;
-    const DoubleToChars double_to_chars = &std::to_chars;
-    (void)float_to_chars(buffer, buffer + sizeof(buffer), 1.0f);
-    (void)double_to_chars(buffer, buffer + sizeof(buffer), 1.0);
-    return 0;
-}"
-        OV_ONNX_HAS_FLOAT_TO_CHARS)
-    if(NOT OV_ONNX_HAS_FLOAT_TO_CHARS)
-        set(_onnx_need_to_chars_fallback ON)
-    endif()
-    if(_onnx_had_cxx_standard)
-        set(CMAKE_CXX_STANDARD "${_onnx_saved_cxx_standard}")
-    else()
-        unset(CMAKE_CXX_STANDARD)
-    endif()
-    if(_onnx_had_cxx_standard_required)
-        set(CMAKE_CXX_STANDARD_REQUIRED "${_onnx_saved_cxx_standard_required}")
-    else()
-        unset(CMAKE_CXX_STANDARD_REQUIRED)
-    endif()
-endif()
-if(_onnx_need_to_chars_fallback)
-    ov_apply_patch(
-        PATCH "${CMAKE_CURRENT_SOURCE_DIR}/patches/printer_to_chars_fallback.patch"
-        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/onnx")
-endif()
-
 if(NOT DEFINED ONNX_USE_MSVC_STATIC_RUNTIME)
     set(ONNX_USE_MSVC_STATIC_RUNTIME OFF)
 endif()
