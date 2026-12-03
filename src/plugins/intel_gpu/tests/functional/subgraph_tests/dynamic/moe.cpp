@@ -600,6 +600,29 @@ INSTANTIATE_TEST_SUITE_P(smoke_MoEGatherMatmul,
                                             ::testing::Values(true)),   // use_weight_decompression
                          MoECompressedFusionTest::getTestCaseName);
 
+INSTANTIATE_TEST_SUITE_P(smoke_MoEGatherMatmulSymmetricI8,
+                         MoECompressedFusionTest,
+                         ::testing::Combine(::testing::Values(MoeTestShapeParams{{{-1, -1, 128}, {{1, 1, 128}, {1, 8, 128}, {1, 24, 128}}},
+                                                                                2,
+                                                                                4,
+                                                                                256}),
+                                            ::testing::Values(MoePatternType::GEMM3),
+                                            ::testing::Values(MoERoutingType::SOFTMAX),
+                                            ::testing::Values(ov::element::i8),
+                                            ::testing::Values(ov::element::f16),
+                                            ::testing::Values(ov::element::f16),
+                                            ::testing::Values(ov::test::utils::DecompressionType::full),
+                                            ::testing::Values(ov::test::utils::DecompressionType::empty),
+                                            ::testing::Values(true),
+                                            ::testing::Values(16, 32),
+                                            ::testing::Values(size_t{0}),
+                                            ::testing::Values(true),
+                                            ::testing::Values(MoEActivationType::SWISH),
+                                            ::testing::Values(false),
+                                            ::testing::Values(false),
+                                            ::testing::Values(true)),
+                         MoECompressedFusionTest::getTestCaseName);
+
 // 2-GEMM unfused: covers GatherMatmul OCL clamp/bias/swiglu compile path.
 INSTANTIATE_TEST_SUITE_P(smoke_MoE2GemmGatherMatmul,
                          MoECompressedFusionTest,
