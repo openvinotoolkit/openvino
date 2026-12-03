@@ -38,7 +38,6 @@ struct GroupedMatmulImplementationManager : public ImplementationManager {
         static const std::vector<ov::element::Type_t> supported_activation_types = {
             ov::element::f16,
             ov::element::f32,
-            ov::element::bf16,
         };
 
         static const std::vector<ov::element::Type_t> supported_compressed_weight_types = {
@@ -80,7 +79,7 @@ struct GroupedMatmulImplementationManager : public ImplementationManager {
             return false;
         }
 
-        // Mixed activation types and uncompressed weights types are not verified with oneDNN grouped_gemm.
+        // Mixed f16/f32 activations and uncompressed weights are not verified with oneDNN grouped_gemm.
         return out.data_type == in0.data_type && (compressed || in1.data_type == in0.data_type);
     }
 
