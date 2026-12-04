@@ -244,7 +244,7 @@ public:
             for (const auto& [pattern, output] : pm) {
                 const auto& node = output.get_node_shared_ptr();
                 if (!ov::as_type_ptr<v0::Constant>(node) && output != q && output != k && output != v &&
-                    output != mask_in)
+                    output != mask_in && std::find(matched.begin(), matched.end(), node) == matched.end())
                     matched.push_back(node);
             }
             ov::copy_runtime_info(matched, created);

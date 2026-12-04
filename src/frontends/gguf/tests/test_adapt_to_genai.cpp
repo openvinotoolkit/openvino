@@ -1612,6 +1612,7 @@ TEST_P(GGUFAdaptToGenAISoftCappedAttention, BecomesSDPAForPagedAttention) {
     ASSERT_NE(tanh, nullptr);
     softmax->get_rt_info()["test.attention"] = true;
     const auto qk = tanh->get_input_node_shared_ptr(0)->get_input_node_shared_ptr(0);
+    qk->get_input_node_shared_ptr(0)->get_rt_info()["test.q_convert"] = true;
     const auto q = qk->get_input_node_shared_ptr(0)->input_value(0);
     const auto k = qk->get_input_node_shared_ptr(1)->get_input_node_shared_ptr(0)->input_value(0);
     const auto v =
@@ -1653,8 +1654,10 @@ TEST_P(GGUFAdaptToGenAISoftCappedAttention, BecomesSDPAForPagedAttention) {
         EXPECT_EQ(node->get_output_element_type(0), ov::element::f32);
         replacement.push_back(node);
     }
-    for (const auto& item : replacement)
+    for (const auto& item : replacement) {
         EXPECT_TRUE(item->get_rt_info().count("test.attention")) << item;
+        EXPECT_TRUE(item->get_rt_info().count("test.q_convert")) << item;
+    }
     EXPECT_EQ(model->get_results()[0]->get_output_element_type(0), ov::element::f32);
 
     ov::pass::Manager pass_manager;
