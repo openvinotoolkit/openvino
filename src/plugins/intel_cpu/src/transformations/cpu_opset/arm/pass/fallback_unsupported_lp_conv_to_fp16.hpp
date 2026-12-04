@@ -122,7 +122,9 @@ namespace ov::intel_cpu {
 class FallbackUnsupportedLPConvToFP16 : public ov::pass::MatcherPass {
 public:
     OPENVINO_MATCHER_PASS_RTTI("FallbackUnsupportedLPConvToFP16");
-    FallbackUnsupportedLPConvToFP16();
+    // keep_i8_with_activation: keep an i8 Convolution with a zero point in int8 also when an activation such as
+    // Swish comes before the FakeQuantize. Without it such a Convolution falls back to FP16.
+    explicit FallbackUnsupportedLPConvToFP16(bool keep_i8_with_activation = false);
 };
 
 }  // namespace ov::intel_cpu
