@@ -65,6 +65,8 @@ private:
 
     /**
      * @brief The individual requirements of section instances expressed as strings
+     * @note An ordered map is used instead of an unordered one to ensure the requirements are parsed in a deterministic
+     * order at write time.
      */
     std::map<SectionID, std::string> m_sections_requirements;
     /**
