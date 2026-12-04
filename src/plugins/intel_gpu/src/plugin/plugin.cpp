@@ -3,6 +3,7 @@
 //
 
 #include "intel_gpu/plugin/plugin.hpp"
+#include "transformations/prepare_gguf_weights.hpp"
 
 #include <algorithm>
 #include <array>
@@ -35,6 +36,7 @@
 #include "intel_gpu/runtime/profiling.hpp"
 #include "openvino/core/any.hpp"
 #include "openvino/core/deprecated.hpp"
+#include "openvino/core/graph_util.hpp"
 #include "openvino/core/weights_prefetch.hpp"
 #include "openvino/op/util/op_types.hpp"
 #include "openvino/pass/manager.hpp"
@@ -229,6 +231,9 @@ void create_weightless_cache_attributes(const std::shared_ptr<const ov::Model>& 
 
 void Plugin::transform_model(std::shared_ptr<ov::Model>& model, const ExecutionConfig& config, const std::shared_ptr<RemoteContextImpl>& context) {
     OV_ITT_SCOPED_TASK(itt::domains::intel_gpu_plugin, "Plugin::transform_model");
+    auto& engine = context->get_engine();
+    const auto& device = engine.get_device_info();
+    prepare_gguf_weights(model, engine.runtime_type() == cldnn::runtime_types::ocl && device.supports_fp16 && device.supports_immad);
     TransformationsPipeline transformations(config, context);
 
     auto start = Time::now();

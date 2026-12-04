@@ -3,6 +3,7 @@
 //
 
 #include "input_model.hpp"
+#include "transformations/common_optimizations/convert_gguf_weights.hpp"
 
 #include <pugixml.hpp>
 
@@ -237,6 +238,7 @@ private:
         for (const auto& it : ov::get_available_opsets()) {
             m_opsets[it.first] = it.second();
         }
+        m_opsets["gguf_file"].insert<ov::op::internal::GGUFFileWeight>();
     }
 };
 
@@ -262,6 +264,9 @@ std::shared_ptr<ov::Model> InputModel::InputModelIRImpl::convert() {
     // Load default opsets
     size_t version = static_cast<size_t>(ov::util::pugixml::get_uint64_attr(m_root, "version", 0));
     ov::util::XmlDeserializer visitor(m_root, m_weights_provider, m_opsets, m_extensions, variables, version);
+    if (m_weights_provider && !m_weights_provider->path().empty()) {
+        visitor.set_external_weights_directory(std::filesystem::absolute(m_weights_provider->path()).parent_path());
+    }
     std::shared_ptr<ov::Model> model;
     visitor.on_attribute("net", model);
     model->get_rt_info()["version"] = int64_t(version);

@@ -14,6 +14,7 @@
 
 #include "builder/gguf_builder_decoder.hpp"
 #include "hadamard_sign_folding.hpp"
+#include "helper_ops/gguf_constant.hpp"
 #include "input_model.hpp"
 #include "model_adapter_attribute.hpp"
 #include "model_contract.hpp"
@@ -138,6 +139,21 @@ void translate_node(const std::shared_ptr<GgufDecoder>& decoder,
                                   operation_type,
                                   " is not implemented.");
     NodeContext node_context(decoder, tensor_map, constant_cache);
+    for (size_t index = 0; index < node_context.get_input_size(); ++index) {
+        const auto input = node_context.get_input(static_cast<int>(index));
+        const auto deferred = ov::as_type_ptr<GGUFConstant>(input.get_node_shared_ptr());
+        if (input.get_element_type().is_gguf_block() || (deferred && deferred->source().preserve_raw)) {
+            FRONT_END_OP_CONVERSION_CHECK((operation_type == "GGML_OP_MUL_MAT" ||
+                                          operation_type == "GGML_OP_GET_ROWS") && index == 0 ||
+                                             (deferred && (operation_type == "GGML_OP_VIEW" ||
+                                                           operation_type == "GGML_OP_CONCAT")),
+                                          "Unsupported raw GGUF consumer ",
+                                          operation_type,
+                                          " at ",
+                                          decoder->get_op_name(),
+                                          "; only the MatMul or GetRows weight input is supported");
+        }
+    }
     converted_outputs = it->second(node_context);
 
     const auto& node_output_names = decoder->get_output_names();
@@ -295,6 +311,10 @@ std::shared_ptr<Model> TranslateSession::translate_graph(const frontend::InputMo
     }
 
     write_model_contract(resulting_model, gguf_model_decoder->get_model_contract());
+    if (builder && builder->file_quantized_types()) {
+        resulting_model->set_rt_info(std::string("GGUF"), "gguf_file", "source");
+        resulting_model->set_rt_info(*builder->file_quantized_types(), "gguf_file", "quantized_types");
+    }
     if (const auto architecture = gguf_model_decoder->get_architecture(); !architecture.empty())
         resulting_model->get_rt_info()["gguf_architecture"] = architecture;
     if (builder) {
@@ -376,7 +396,11 @@ std::shared_ptr<Model> TranslateSession::translate_graph(const frontend::InputMo
 
 std::shared_ptr<Model> TranslateSession::apply_transformations(std::shared_ptr<Model> model) {
     ov::pass::Manager weight_normalization;
-    weight_normalization.register_pass<pass::MaterializeGGUFWeights>();
+    const bool file_weights = model->has_rt_info("gguf_file", "source");
+    if (file_weights)
+        weight_normalization.register_pass<pass::PreserveGGUFFileWeights>();
+    else
+        weight_normalization.register_pass<pass::MaterializeGGUFWeights>();
     weight_normalization.run_passes(model);
     ov::pass::Manager manager;
     manager.set_per_pass_validation(true);
@@ -423,7 +447,8 @@ std::shared_ptr<Model> TranslateSession::apply_transformations(std::shared_ptr<M
 
     fold_hadamard_input_signs(model);
     manager.run_passes(model);
-    normalize_u2_zero_points(model);
+    if (!file_weights)
+        normalize_u2_zero_points(model);
     return model;
 }
 

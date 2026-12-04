@@ -6,6 +6,7 @@
 
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -41,6 +42,7 @@ struct GgufOp {
 // a parsed GGUF file; consumed by GgufBuilderDecoder.
 struct GgufGraph {
     std::string architecture;
+    std::optional<std::vector<int64_t>> file_quantized_types;
     ov::AnyMap model_rt_info;
     ModelContract model_contract;
     ModelAdapters model_adapters;

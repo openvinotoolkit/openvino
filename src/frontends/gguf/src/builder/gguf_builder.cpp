@@ -7,6 +7,7 @@
 #include "gguf_builder.hpp"
 
 #include <memory>
+#include <set>
 #include <type_traits>
 
 #include "builder/api/metadata_store.hpp"
@@ -89,18 +90,28 @@ GraphBuilder make_gguf_builder(GGUFLoad loaded, const ArchRegistry& registry) {
         OPENVINO_ASSERT(graph, "[GGUF] architecture handler '", definition.id, "' returned no graph");
         graph->tokenizer_config = extract_tokenizer_config(metadata);
         graph->architecture = meta_view.architecture();
+        std::set<int64_t> types;
+        for (const auto& entry : weights) {
+            if (type_traits(entry.second.qtype).items_per_block > 1)
+                types.insert(entry.second.qtype);
+        }
+        graph->file_quantized_types.emplace(types.begin(), types.end());
         return graph;
     };
 }
 
 }  // namespace
 
-GraphBuilder load_gguf_builder(const std::filesystem::path& file, const ArchRegistry& registry) {
-    return make_gguf_builder(get_gguf_data(file), registry);
+GraphBuilder load_gguf_builder(const std::filesystem::path& file,
+                              const ArchRegistry& registry,
+                              const GGUFLoadOptions& options) {
+    return make_gguf_builder(get_gguf_data(file, options), registry);
 }
 
-GraphBuilder load_gguf_builder(const std::vector<std::filesystem::path>& files, const ArchRegistry& registry) {
-    return make_gguf_builder(get_gguf_data(files), registry);
+GraphBuilder load_gguf_builder(const std::vector<std::filesystem::path>& files,
+                              const ArchRegistry& registry,
+                              const GGUFLoadOptions& options) {
+    return make_gguf_builder(get_gguf_data(files, options), registry);
 }
 
 }  // namespace ov::frontend::gguf

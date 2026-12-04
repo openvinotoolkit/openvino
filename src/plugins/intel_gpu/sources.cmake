@@ -18,6 +18,7 @@ set(GPU_PLUGIN_CORE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/simple_math.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/sync_infer_request.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations_pipeline.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/prepare_gguf_weights.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/usm_host_tensor.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/variable_state.cpp
 )
@@ -160,6 +161,8 @@ set(GPU_PLUGIN_TRANSFORMATIONS_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/clamp_fp16_output.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/convert_convolution.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/convert_fc_to_compressed.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/repack_gguf_weights.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/repack_gguf_weights.hpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/convert_matmul_to_fc.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/convert_paged_qsa_indexer_inputs.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/transformations/convert_paged_sparse_attn_inputs.cpp

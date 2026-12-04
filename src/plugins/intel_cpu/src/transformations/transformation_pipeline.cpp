@@ -24,6 +24,7 @@
 #include "nodes/rms_norm.h"
 #include "openvino/core/descriptor/tensor.hpp"
 #include "openvino/core/graph_util.hpp"
+#include "transformations/common_optimizations/convert_gguf_weights.hpp"
 #include "openvino/core/node.hpp"
 #include "openvino/core/node_input.hpp"
 #include "openvino/core/node_output.hpp"
@@ -448,6 +449,9 @@ bool Transformations::fuse_type_to_convert(const std::shared_ptr<ov::Node>& node
 }
 
 void Transformations::UpToLpt() {
+    if (ov::pass::is_gguf_file_model(*model))
+        ov::pass::ConvertGGUFFileWeights().run_on_model(model);
+
     using namespace ov::pass::low_precision;
     static const std::set<levels>& supported_fq_levels = {levels::int4,
                                                           levels::int4_narrow_range,

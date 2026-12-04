@@ -20,4 +20,10 @@ private:
     bool m_cm_jit_supported;
 };
 
+class ConvertGGUFFullyConnectedCompressed : public ov::pass::MatcherPass {
+public:
+    OPENVINO_MATCHER_PASS_RTTI("ConvertGGUFFullyConnectedCompressed");
+    ConvertGGUFFullyConnectedCompressed();
+};
+
 }   // namespace ov::intel_gpu

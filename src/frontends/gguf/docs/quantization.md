@@ -53,7 +53,7 @@ For a logical weight shape `[..., K]` and group size `G`, the decompression grap
 as `[..., K/G, G]` and scales/zero points as `[..., K/G, 1]`. It computes
 `weight = (code - zero_point) * scale`, or `code * scale` for symmetric formats, then reshapes
 back to `[..., K]`. Codes, scales and zero points are separate Constants. GGUF type identifiers
-select the import algorithm; they do not become new OpenVINO element types.
+select the default import algorithm; they do not become new OpenVINO element types in that path.
 
 Sub-byte Constants remain packed: `u1` holds eight binary codes per byte, with the first element
 in the most significant bit. `u2` holds four codes per byte, and `i4`/`u4` hold two per byte,
@@ -139,6 +139,162 @@ Code 3 retains a grouped Constant and the existing GPU fallback, using 36 bytes 
 Projections sharing an activation input retain grouped zero points if any projection needs
 that fallback, including a singleton group. This keeps their layouts compatible with
 horizontal fusion without changing plugins; all-ternary projection groups remain scalar.
+
+## File loading and device selection
+
+`frontend.convert(frontend.load(path))` preserves quantized disk blocks in a `GGUFFileWeight`
+with a byte Constant, logical shape and source name. Ordinary floating-point weights remain
+ordinary tensors. No per-load precision or device switch is required. In GenAI,
+`GGUF_READER="FRONTEND"` selects this frontend; `GGUF_READER="LEGACY"` selects the separate reader.
+
+CPU converts the weights on its private compile model. Intel GPU keeps native blocks only
+on a supported OpenCL device when every weight use is eligible. The native weight types are
+Q4_K, Q5_K, Q6_K and Q8_0. A full column permutation on a matrix input can be represented by
+the inverse permutation on the activation. Partial or repeated column selections, unsupported
+consumers or other formats require compatibility conversion for the whole model. Neither route
+changes the model held by the caller.
+
+The internal `GGUFLoadOptions` fields select raw formats independently and default
+to false; the existing `GGUFLoadOptions{true}` still selects only Q4_K. A preserved tensor
+uses the corresponding `gguf_*` element type and logical shape, with scales/minima inside
+the original bytes and no separate scale/zero-point tensors. Tensor/Constant ownership
+retains the file mapping. Each row must contain whole blocks; file bounds and checked
+element/byte counts apply before creating a view. Other formats retain their default path.
+
+The appended `preserve_q3_k` field additionally permits explicit internal file-to-FC
+loading of Q3_K (GGUF type 11, 110 bytes per 256 values). The existing OCL FC reads its
+raw blocks; default large-M prefill can transcode to F16. Q3_K has no raw Gather, SG or
+CM implementation and is not added to the property's six-format selection.
+Its file regression checks F32/F16 inference, shuffle on/off without selecting SG,
+dynamic input rebinding and actual raw/transcode stages against existing ggml fixtures.
+Unsupported GetRows and other raw consumers remain rejected. This is not a full Q3_K
+checkpoint or GenAI support claim; the default Q3_K decomposed path is unchanged.
+
+The appended `preserve_iq2_xs` field permits explicit internal file-to-FC loading
+of IQ2_XS (GGUF type 17, 74 bytes per 256 values). It uses the existing raw OCL FC
+and default large-M F16 transcode, without adding Gather, SG or CM support.
+IQ2_XS is not part of the environment variable's six-format selection. There is
+no default decomposed IQ2_XS representation: unset/false, independent opt-out and
+the old `{true}` option continue to reject this format. Its file regression uses
+independent ggml CPU quantize/to_float fixtures with fixed provenance in
+[iq2_xs_fixture.json](../tests/test_data/iq2_xs_fixture.json), checks F32/F16
+inference, dynamic rebinding and actual raw/transcode stages, and verifies OCL
+fallback when CM is requested. This is not a full IQ2_XS checkpoint or GenAI
+support claim; no model-specific graph or default threshold is changed.
+
+The appended `preserve_iq2_s` field provides the same explicit internal file-to-FC
+path for IQ2_S (GGUF type 22, 82 bytes per 256 values), using the existing raw OCL
+and default large-M F16 transcode implementations. Default loading, independent
+opt-out and the old `{true}` option still reject IQ2_S; no compatible decomposed
+representation is added. The format is not included in the global six-format
+selection and does not gain Gather, SG or CM support. Its F32/F16 dynamic file
+regression uses independent ggml CPU fixtures with provenance in
+[iq2_s_fixture.json](../tests/test_data/iq2_s_fixture.json), checks actual
+raw/transcode stages and verifies OCL fallback when CM is requested. This is
+not a full IQ2_S checkpoint or GenAI support claim.
+
+The appended `preserve_iq3_xxs` field permits explicit internal file-to-FC loading
+of IQ3_XXS (GGUF type 18, 98 bytes per 256 values), reusing the existing raw OCL
+and default large-M F16 transcode implementations. Default loading, independent
+opt-out and the old `{true}` option continue to reject this format; no decomposed
+representation is added. It is not included in the global six-format selection
+and has no Gather, SG or CM support. Independent ggml CPU fixtures and fixed
+provenance are recorded in
+[iq3_xxs_fixture.json](../tests/test_data/iq3_xxs_fixture.json). The F32/F16 dynamic
+file regression checks actual raw/transcode stages and safe OCL fallback when CM
+is requested. This is not a full IQ3_XXS checkpoint or GenAI support claim.
+
+The appended `preserve_iq3_s` field provides explicit internal file-to-FC loading
+for IQ3_S (GGUF type 21, 110 bytes per 256 values), using the existing raw OCL
+and default large-M F16 transcode implementations. Default loading, independent
+opt-out and the old `{true}` option still reject IQ3_S; no decomposed representation
+is added. The format is not part of the global six-format selection and does not
+gain Gather, SG or CM support. Its F32/F16 dynamic file regression uses independent
+ggml CPU fixtures with provenance in
+[iq3_s_fixture.json](../tests/test_data/iq3_s_fixture.json), checks actual
+raw/transcode stages and verifies OCL fallback when CM is requested. This is not
+a full IQ3_S checkpoint or GenAI support claim.
+
+For the six formats selected by the environment variable, supported raw consumers are
+ordinary MatMul and embedding GetRows with nonempty static 2D weights. MatMul uses the
+existing internal `FullyConnectedCompressed`; frontend
+activation/output semantics remain F32, while device precision conversion can select F16.
+GPU lowering flattens rank-4 activations and restores their dynamic leading dimensions.
+Embedding GetRows uses `GatherCompressed`; the source GPU kernel decodes selected rows
+to F16, followed by an explicit conversion to the frontend's F32 output. This does not
+recover precision lost in the F16 decode. Special view/transpose MatMul, special GetRows
+cases and other raw consumers are rejected. MoE is not enabled by this dense path.
+
+Whole-row weight splitting preserves block bytes. Column permutations must also move
+whole quantization blocks; otherwise existing non-permuted execution is retained.
+SG shuffle is lossless repacking. With the source defaults, large prefill batches use
+F16 transcode plus GEMM rather than native block computation; preserving raw input does
+not mean every inference stage computes directly from GGUF blocks. The default prefill
+threshold is 1 flattened activation row. Model accuracy requires independent validation.
+
+For eligible shuffled FC nodes with `OV_GPU_GGUF_PREFILL_GEMM=ocl`,
+`OV_GPU_GGUF_PREFILL_THRESHOLD` controls the GEMV-to-GEMM boundary (default 1).
+On Xe3 or newer, `OV_GPU_GGUF_SMALL_M_THRESHOLD` independently controls the upper
+row limit for the 32-by-32 small-M OCL GEMM tile (default 64). Rows at or below
+the prefill threshold use GEMV; larger row counts at or below the small-M limit
+use the small tile; remaining rows use the existing large OCL tile. These controls
+do not bypass format, fusion, shuffle or architecture eligibility checks. For
+example, thresholds 3 and 32 select GEMV for rows 1-3, small GEMM for 4-32, and
+large GEMM from 33. The defaults select GEMV for row 1, small GEMM for rows
+2-64, and large GEMM from 65 on eligible Xe3 nodes.
+Setting the small-M limit to zero disables that tile; a larger limit permits
+crossover experiments above 32 rows. These are diagnostic compilation controls,
+not a per-prompt runtime API. Set them before compilation and keep them stable
+through inference, including asynchronous shape specialization. Use fresh caches
+when changing policies or builds; private compiled artifacts are not guaranteed
+to be compatible across builds. The row count is the product of FC activation
+dimensions except the final input-channel dimension, not necessarily one
+request's token count. Performance-optimal boundaries require device, shape and
+whole-model measurements; the implementation limits alone do not establish them.
+
+Public IR export through `ov::serialize`, `ov::save_model`, or `ov::pass::Serialize`
+preserves raw GGUF block weights and the internal `FullyConnectedCompressed` and
+`GatherCompressed` operations, including control-flow bodies. The IR reader restores
+these operations and block-aware Constant payloads without CPU-side dequantization.
+This is an experimental extended IR representation requiring a matching runtime,
+frontend and GPU build, not a cross-version public opset compatibility guarantee.
+Unchanged raw Constants with external-source metadata reference the original GGUF
+file; keep that file beside the exported XML/BIN. Constants without that metadata
+store their raw payload in BIN. See [serialization](runtime.md#internal-operations-and-serialization)
+for source validation, relocation constraints and explicit BIN materialization.
+Direct GGUF compilation and inference remain supported. Private compiled-model
+export/import and cache serialization retain their separate implementation-specific
+format and do not establish cross-version compatibility either.
+
+For rank-4 raw FC outputs with singleton leading dimensions, GPU lowering can move a
+same-rank, same-channel NumPy Add/Multiply before the output shape restore, preserving
+row broadcasting. Actual fusion remains subject to implementation and runtime shape
+checks; static OCL may execute the binary operation separately. The file-based regression
+checks sum/prod followed by ReLU, not that every post-op is fused or every shape is supported.
+
+A single-input Swish with default beta can also move before the rank-4 output
+shape restore when the FC has no effective bias and no other consumers. Unlike
+binary broadcasting, this elementwise operation does not require singleton
+leading dimensions, so a dynamic batch is allowed. The original output shape
+is retained. This exposes the existing FC post-op implementation without changing
+modeling or guaranteeing a performance gain; actual fusion and numerical acceptance
+must still be checked for the selected runtime path.
+
+The GGUF kernels do not consume the FC primitive's bias input. GPU lowering represents a
+nonempty, nonzero public `FullyConnectedCompressed` bias as an Add after the FC output
+shape is restored. Leading singleton dimensions align the bias for late-introduced
+NumPy broadcasting; parameter bias remains a runtime input. Empty optional inputs and
+exactly zero Constants need no Add. Constant channel-wise Adds must not be folded into
+the GGUF primitive's unread bias slot. They can execute as supported eltwise post-ops
+or remain separate, with the existing shape and implementation guards unchanged.
+This does not add native bias support to private GPU FC primitives or guarantee CM
+bias fusion. Six-format F16/F32 GPU regressions cover nonuniform constant/parameter
+bias, constant Add, static/dynamic shapes and same-shape fresh input buffers. Rank-4
+bias execution is also checked with leading batch dimensions of 1 and 2, both alone
+and before Add/Multiply followed by ReLU. The reference preserves the FC, bias and
+post-op rounding order. Flattened FC row counts determine execution thresholds,
+not an individual rank-4 dimension. These checks do not establish every bias shape;
+a full-model pass alone does not prove that the model exercises nonzero bias.
 
 ## Floating-point formats
 
