@@ -19,6 +19,9 @@
 #include "openvino/op/subtract.hpp"
 #include "ov_ops/moe_compressed.hpp"
 
+#include <variant>
+#include <vector>
+
 using namespace cldnn;
 using namespace ov::intel_gpu;
 using namespace ::tests;
@@ -37,7 +40,50 @@ struct PreMixedSwiGLUConfig : ExecutionConfig {
         }
     }
 };
+
+struct HostConfigValues {
+    std::vector<std::variant<bool, size_t, std::string>> values;
+    size_t read_index = 0;
+
+    template <typename T>
+    HostConfigValues& operator<<(const T& value) {
+        values.emplace_back(value);
+        return *this;
+    }
+
+    template <typename T>
+    HostConfigValues& operator>>(T& value) {
+        value = std::get<T>(values.at(read_index++));
+        return *this;
+    }
+};
 }  // namespace
+
+TEST(execution_config, mixed_swiglu_option_roundtrip_without_device) {
+    PreMixedSwiGLUConfig legacy;
+    HostConfigValues legacy_values;
+    ov::OstreamAttributeVisitor<HostConfigValues> legacy_writer(legacy_values);
+    legacy.save(legacy_writer);
+
+    for (bool enabled : {false, true}) {
+        SCOPED_TRACE(enabled);
+        ExecutionConfig source;
+        source.set_property(ov::intel_gpu::enable_experimental_mixed_swiglu(enabled));
+        HostConfigValues values;
+        ov::OstreamAttributeVisitor<HostConfigValues> writer(values);
+        source.visit_attributes(writer);
+        if (!enabled) {
+            EXPECT_EQ(values.values, legacy_values.values);
+        }
+
+        ExecutionConfig restored;
+        restored.set_property(ov::intel_gpu::enable_experimental_mixed_swiglu(!enabled));
+        ov::IstreamAttributeVisitor<HostConfigValues> reader(values);
+        restored.visit_attributes(reader);
+        EXPECT_EQ(restored.get_enable_experimental_mixed_swiglu(), enabled);
+        EXPECT_EQ(values.read_index, values.values.size());
+    }
+}
 
 TEST(execution_config, mixed_swiglu_preserves_legacy_option_layout) {
     auto& engine = get_test_engine();
