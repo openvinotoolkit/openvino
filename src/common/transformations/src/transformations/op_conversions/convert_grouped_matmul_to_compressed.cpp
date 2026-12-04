@@ -137,11 +137,14 @@ ov::pass::ConvertGroupedMatMulToGroupedMatMulCompressed::ConvertGroupedMatMulToG
         if (supports_config) {
             const size_t IC = *(weights_shape.rbegin());
             const size_t OC = *(weights_shape.rbegin() + 1);
-            size_t G = 1;
+            // Size of the IC group sharing a scale: whole IC for per-channel decompression constants
+            size_t group_size = IC;
             if (grouped) {
-                G = has_transpose ? *(weights_const_shape.rbegin() + 2) : *(weights_const_shape.rbegin() + 1);
+                const size_t groups =
+                    has_transpose ? *(weights_const_shape.rbegin() + 2) : *(weights_const_shape.rbegin() + 1);
+                group_size = IC / groups;
             }
-            if (!supports_config(ov::as_type_ptr<GroupedMatMulCompressed>(new_gmm), IC, OC, G)) {
+            if (!supports_config(ov::as_type_ptr<GroupedMatMulCompressed>(new_gmm), IC, OC, group_size)) {
                 return false;
             }
         }

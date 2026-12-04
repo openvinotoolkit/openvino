@@ -216,7 +216,7 @@ DnnlMemoryDescPtr add_batch_dim(const BlockedMemoryDescPtr& desc, size_t batch_d
 
 bool is_supported_compressed_inner_product(size_t IC,
                                            size_t OC,
-                                           size_t G,
+                                           size_t group_size,
                                            const ov::element::Type& inference_precision) {
     if (!dnnl::impl::cpu::x64::mayiuse(dnnl::impl::cpu::x64::avx2)) {
         return false;
@@ -237,11 +237,11 @@ bool is_supported_compressed_inner_product(size_t IC,
         }
     }
 
-    if (G == 0 || IC % G != 0) {
+    if (group_size == 0 || IC % group_size != 0) {
         return false;  // sanity check IC must be evenly divided by the group size
     }
 
-    if (IC / G < 4) {
+    if (group_size < 4) {
         return false;  // minimal group size should be 4
     }
 

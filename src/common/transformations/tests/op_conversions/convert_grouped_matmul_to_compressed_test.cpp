@@ -158,9 +158,9 @@ TEST_P(ConvertGMMToCompressed, StructureValuesAndGroups) {
     ov::pass::Manager manager;
     manager.register_pass<ConvertGroupedMatMulToGroupedMatMulCompressed>(
         std::vector<ov::element::Type>{p.weights_type},
-        [&](const std::shared_ptr<ov::op::internal::GroupedMatMulCompressed>&, size_t, size_t, size_t g) {
+        [&](const std::shared_ptr<ov::op::internal::GroupedMatMulCompressed>&, size_t, size_t, size_t gs) {
             predicate_called = true;
-            seen_g = g;
+            seen_g = gs;
             return true;
         });
     manager.run_passes(model);
@@ -182,7 +182,8 @@ TEST_P(ConvertGMMToCompressed, StructureValuesAndGroups) {
     ASSERT_NE(result, nullptr);
 
     const size_t groups = p.group_size == -1 ? 1u : K / static_cast<size_t>(p.group_size);
-    EXPECT_EQ(seen_g, groups);
+    // The predicate receives the IC group size (the whole IC for per-channel constants)
+    EXPECT_EQ(seen_g, p.group_size == -1 ? K : static_cast<size_t>(p.group_size));
     EXPECT_EQ(result->get_input_size(), 3u + (p.with_offsets ? 1u : 0u) + (with_zp ? 1u : 0u));
     EXPECT_EQ(result->get_input_shape(1), (ov::Shape{G_EXPERTS, N, K}));
     EXPECT_EQ(result->get_input_element_type(1), p.weights_type);

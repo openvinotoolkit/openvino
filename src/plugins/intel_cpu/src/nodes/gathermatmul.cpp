@@ -93,7 +93,7 @@ bool GatherMatmul::isSupportedOperation(const std::shared_ptr<const ov::Node>& o
 bool GatherMatmul::isSupportedCompressedOperation([[maybe_unused]] const std::shared_ptr<ov::Node>& op,
                                                   [[maybe_unused]] size_t IC,
                                                   [[maybe_unused]] size_t OC,
-                                                  [[maybe_unused]] size_t G,
+                                                  [[maybe_unused]] size_t group_size,
                                                   [[maybe_unused]] const Config& config) noexcept {
 #ifdef OPENVINO_ARCH_X86_64
     try {
@@ -102,7 +102,7 @@ bool GatherMatmul::isSupportedCompressedOperation([[maybe_unused]] const std::sh
             return false;
         }
 
-        if (!utils::is_supported_compressed_inner_product(IC, OC, G, config.inferencePrecision)) {
+        if (!utils::is_supported_compressed_inner_product(IC, OC, group_size, config.inferencePrecision)) {
             return false;
         }
     } catch (...) {

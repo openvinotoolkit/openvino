@@ -113,11 +113,11 @@ DnnlMemoryDescPtr add_batch_dim(const BlockedMemoryDescPtr& desc, size_t batch_d
 bool supports_inner_product(const MemoryDescArgs& descs);
 
 // oneDNN inner_product limits for weights decompression, shared by the nodes which use it (GatherMatmul,
-// GroupedMatMul): AVX2, AMX shape limits (bf16 inference), IC % G == 0, IC / G >= 4, OC != 1.
+// GroupedMatMul): AVX2, AMX shape limits (bf16 inference), IC % group_size == 0, group_size >= 4, OC != 1.
 // Keep all oneDNN related restrictions here. Always false on non-x64.
 bool is_supported_compressed_inner_product(size_t IC,
                                            size_t OC,
-                                           size_t G,
+                                           size_t group_size,
                                            const ov::element::Type& inference_precision);
 
 // Per-group scale / zero point shape: the leading group dimension is stripped, since oneDNN describes a
