@@ -244,8 +244,16 @@ std::vector<layout> gemm_inst::transform_input_layouts(const std::shared_ptr<con
     layouts[1].data_padding = get_transposed_padding(layouts[1].data_padding, weight_rank, weight_format_rank, primitive->transpose_input1 != 0u, false);
 
     if (primitive->input_size() == 3) {
+        // Bias dimensions are right-aligned for broadcasting; do not normalize them as weight dimensions.
         auto bias_pshape = input_layouts[2].get_partial_shape();
-        auto updated_bias_pshape = get_transposed_input_shape(bias_pshape, weight_rank, output_rank, primitive->transpose_input1 != 0u, false);
+        auto updated_bias_pshape = bias_pshape;
+        const auto bias_rank = bias_pshape.rank();
+        const auto normalized_rank = std::max(output_rank, static_cast<size_t>(4));
+        if (bias_rank.is_static() && static_cast<size_t>(bias_rank.get_length()) < normalized_rank) {
+            updated_bias_pshape.insert(updated_bias_pshape.begin(),
+                                       normalized_rank - static_cast<size_t>(bias_rank.get_length()),
+                                       1);
+        }
         layouts[2].set_partial_shape(updated_bias_pshape);
     }
 

@@ -64,9 +64,30 @@ struct GemmImplementationManager : public ImplementationManager {
             return false;
         }
 
-        if (!is_supported_pad(in0_layout) || !is_supported_pad(in1_layout) ||
-            (get_shape_type() == shape_types::dynamic_shape &&
-             (in0_layout.data_padding || in1_layout.data_padding))) {
+        const bool is_dynamic = get_shape_type() == shape_types::dynamic_shape;
+        if (is_dynamic && (in0_layout.data_padding || in1_layout.data_padding)) {
+            return false;
+        }
+
+        const auto is_supported_static_input_padding = [](const layout& input_layout) {
+            if (!input_layout.data_padding) {
+                return true;
+            }
+
+            auto input_layout_without_upper_spatial_padding = input_layout;
+            auto& input_padding = input_layout_without_upper_spatial_padding.data_padding;
+            // Static oneDNN descriptors can represent upper-only spatial padding through their strides.
+            for (size_t i = 0; i < input_layout.get_spatial_rank(); ++i) {
+                if (input_padding._lower_size[2 + i] != 0) {
+                    return false;
+                }
+                input_padding._upper_size[2 + i] = 0;
+            }
+
+            return is_supported_pad(input_layout_without_upper_spatial_padding);
+        };
+        if (!is_dynamic && (!is_supported_static_input_padding(in0_layout) ||
+                            !is_supported_static_input_padding(in1_layout))) {
             return false;
         }
 
