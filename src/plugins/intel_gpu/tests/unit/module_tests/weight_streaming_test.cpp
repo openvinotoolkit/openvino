@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <iostream>
 #include <memory>
 #include <random>
 #include <sstream>
@@ -306,8 +307,8 @@ TEST(weight_streaming_model, budget_without_streamable_modules_is_ignored) {
     EXPECT_EQ(0, std::memcmp(actual.data(), expected.data(), actual.size() * sizeof(float)));
 }
 
-// Optional: compares a real stateful Qwen3.5-style language model (inputs_embeds, attention_mask, position_ids, beam_idx)
-// with and without streaming. Set OV_GPU_WS_TEST_MODEL to the IR xml and OV_GPU_WS_TEST_BUDGET to the budget in bytes.
+// Optional: compares a real stateful language model with and without streaming over a prefill and five decode steps.
+// Set OV_GPU_WS_TEST_MODEL to the IR xml and OV_GPU_WS_TEST_BUDGET to the budget in bytes or a percentage (e.g. 50%).
 TEST(weight_streaming_model, real_language_model_matches_resident) {
     const char* xml = std::getenv("OV_GPU_WS_TEST_MODEL");
     const char* budget = std::getenv("OV_GPU_WS_TEST_BUDGET");
@@ -319,51 +320,75 @@ TEST(weight_streaming_model, real_language_model_matches_resident) {
         GTEST_SKIP() << "Weight streaming needs a GPU";
     }
     const auto model = core.read_model(xml);
-    const size_t hidden = model->input("inputs_embeds").get_partial_shape()[2].get_length();
+    // Qwen3.5-VL language models take inputs_embeds and 3D position_ids; text-only models (e.g. Llama) take input_ids.
+    const auto inputs = model->inputs();
+    const bool embeds_input = std::any_of(inputs.begin(), inputs.end(), [](const ov::Output<ov::Node>& input) {
+        return input.get_names().count("inputs_embeds") != 0;
+    });
+    const size_t hidden = embeds_input ? model->input("inputs_embeds").get_partial_shape()[2].get_length() : 0;
     auto run = [&](ov::CompiledModel& compiled) {
         auto request = compiled.create_infer_request();
-        std::vector<std::vector<float>> outputs;
+        std::vector<std::vector<uint8_t>> outputs;
         for (size_t step = 0; step < 6; ++step) {
             const size_t count = step == 0 ? 3 : 1;
             const size_t position = step == 0 ? 0 : step + 2;
-            ov::Tensor embeds(ov::element::f32, {1, count, hidden});
-            for (size_t i = 0; i < count * hidden; ++i) {
-                embeds.data<float>()[i] = static_cast<float>(static_cast<int>((i + position * 13) % 97) - 48) / 64.0f;
-            }
             ov::Tensor mask(ov::element::i64, {1, position + count});
             std::fill_n(mask.data<int64_t>(), position + count, 1);
-            ov::Tensor positions(ov::element::i64, {4, 1, count});
-            for (size_t axis = 0; axis < 4; ++axis) {
-                for (size_t i = 0; i < count; ++i) {
-                    positions.data<int64_t>()[axis * count + i] = static_cast<int64_t>(position + i);
+            if (embeds_input) {
+                ov::Tensor embeds(ov::element::f32, {1, count, hidden});
+                for (size_t i = 0; i < count * hidden; ++i) {
+                    embeds.data<float>()[i] = static_cast<float>(static_cast<int>((i + position * 13) % 97) - 48) / 64.0f;
                 }
+                ov::Tensor positions(ov::element::i64, {4, 1, count});
+                for (size_t axis = 0; axis < 4; ++axis) {
+                    for (size_t i = 0; i < count; ++i) {
+                        positions.data<int64_t>()[axis * count + i] = static_cast<int64_t>(position + i);
+                    }
+                }
+                request.set_tensor("inputs_embeds", embeds);
+                request.set_tensor("position_ids", positions);
+            } else {
+                ov::Tensor ids(ov::element::i64, {1, count});
+                ov::Tensor positions(ov::element::i64, {1, count});
+                for (size_t i = 0; i < count; ++i) {
+                    ids.data<int64_t>()[i] = static_cast<int64_t>(1000 + (position + i) * 7919 % 20000);
+                    positions.data<int64_t>()[i] = static_cast<int64_t>(position + i);
+                }
+                request.set_tensor("input_ids", ids);
+                request.set_tensor("position_ids", positions);
             }
             ov::Tensor beam(ov::element::i32, {1});
             beam.data<int32_t>()[0] = 0;
-            request.set_tensor("inputs_embeds", embeds);
             request.set_tensor("attention_mask", mask);
-            request.set_tensor("position_ids", positions);
             request.set_tensor("beam_idx", beam);
             request.infer();
             auto output = request.get_output_tensor();
-            outputs.emplace_back(output.data<float>(), output.data<float>() + output.get_size());
+            const auto* bytes = static_cast<const uint8_t*>(output.data());
+            outputs.emplace_back(bytes, bytes + output.get_byte_size());
         }
         return outputs;
     };
-    std::vector<std::vector<float>> expected;
+    std::vector<std::vector<uint8_t>> expected;
     {
         auto compiled = core.compile_model(model, "GPU", ov::hint::performance_mode(ov::hint::PerformanceMode::LATENCY));
         expected = run(compiled);
     }
-    auto compiled = core.compile_model(model,
-                                       "GPU",
-                                       ov::hint::performance_mode(ov::hint::PerformanceMode::LATENCY),
-                                       ov::intel_gpu::weights_streaming_budget(std::stoull(budget)));
+    // The budget is in bytes, or a percentage of the streamable weights with a trailing '%'.
+    std::string value = budget;
+    ov::AnyMap config{ov::hint::performance_mode(ov::hint::PerformanceMode::LATENCY)};
+    if (value.back() == '%') {
+        value.pop_back();
+        config.insert(ov::intel_gpu::weights_streaming_budget_percent(static_cast<uint32_t>(std::stoul(value))));
+    } else {
+        config.insert(ov::intel_gpu::weights_streaming_budget(std::stoull(value)));
+    }
+    auto compiled = core.compile_model(model, "GPU", config);
+    std::cout << "streamable_bytes=" << compiled.get_property(ov::intel_gpu::weights_streaming_streamable_bytes)
+              << " min_budget=" << compiled.get_property(ov::intel_gpu::weights_streaming_min_budget) << std::endl;
     const auto actual = run(compiled);
     ASSERT_EQ(actual.size(), expected.size());
     for (size_t step = 0; step < expected.size(); ++step) {
-        ASSERT_EQ(actual[step].size(), expected[step].size());
-        EXPECT_EQ(0, std::memcmp(actual[step].data(), expected[step].data(), actual[step].size() * sizeof(float))) << "step " << step;
+        EXPECT_TRUE(actual[step] == expected[step]) << "step " << step;
     }
 }
 
