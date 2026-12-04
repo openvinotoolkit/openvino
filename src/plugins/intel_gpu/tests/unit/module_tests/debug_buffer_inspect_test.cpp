@@ -9,10 +9,14 @@
 #    include <cstring>
 #    include <iomanip>
 #    include <limits>
+#    include <random>
 #    include <sstream>
 
 #    include "debug_buffer_inspect.hpp"
+#    include "debug_buffer_inspect_gpu.hpp"
 #    include "intel_gpu/runtime/layout.hpp"
+#    include "openvino/core/type/bfloat16.hpp"
+#    include "openvino/core/type/float16.hpp"
 
 using namespace cldnn;
 using namespace ::tests;
@@ -222,6 +226,298 @@ TEST(debug_buffer_inspect, table_memory_is_bounded) {
     // 15 table entries (3 + 5 + 7) are needed
     ASSERT_FALSE(buffer_offset_table(formula, formula.dim(buffer_offset_formula::dim_b), 14 * 8).valid());
     ASSERT_TRUE(buffer_offset_table(formula, formula.dim(buffer_offset_formula::dim_b), 15 * 8).valid());
+}
+
+// ---- GPU statistics kernel: equality with the CPU reference ----
+
+template <class T>
+constexpr bool is_float_element() {
+    return std::is_same_v<T, float> || std::is_same_v<T, ov::float16> || std::is_same_v<T, ov::bfloat16>;
+}
+
+// denormal: values in the denormal range of the type (f16: of f16; f32 / bf16: of f32), so that a denormal flush of the
+// kernel would change the min/max
+enum class gpu_fill { normal, relu_signed_zero, nonpositive_signed_zero, nan_then_inf, denormal };
+
+template <class T>
+T garbage_value(size_t i) {
+    if constexpr (std::is_same_v<T, int8_t>) {
+        return static_cast<T>(i % 2 == 0 ? 127 : -128);
+    } else if constexpr (std::is_same_v<T, uint8_t>) {
+        return static_cast<T>(255);
+    } else {
+        return static_cast<T>(i % 2 == 0 ? std::numeric_limits<float>::quiet_NaN() : -std::numeric_limits<float>::infinity());
+    }
+}
+
+template <class T>
+T make_value(float v) {
+    if constexpr (std::is_same_v<T, int8_t>) {
+        return static_cast<T>(std::max(-128.0F, std::min(127.0F, std::round(v))));
+    } else if constexpr (std::is_same_v<T, uint8_t>) {
+        return static_cast<T>(std::max(0.0F, std::min(255.0F, std::round(std::abs(v)))));
+    } else {
+        return static_cast<T>(v);
+    }
+}
+
+// Sequential packed reference in memory order
+template <class T>
+buffer_range_result packed_stats(const T* data, size_t count) {
+    buffer_range_accum acc;
+    const int64_t total = static_cast<int64_t>(count);
+    for (int64_t i = 0; i < total; ++i) {
+        const float v = static_cast<float>(data[i]);
+        if (!acc.add(v) && acc.bad_index < 0) {
+            acc.bad_index = i;
+            acc.bad_is_inf = std::isinf(v);
+        }
+    }
+    buffer_range_result r;
+    acc.to_result(r);
+    r.count = total;
+    return r;
+}
+
+// Sequential logical order reference using buffer_offset_table
+template <class T>
+buffer_range_result logical_order_stats(const T* data, const buffer_offset_formula& formula) {
+    buffer_offset_table table(formula, formula.dim(buffer_offset_formula::dim_b));
+    buffer_range_accum acc;
+    const int64_t row_length = table.row_length();
+    const int64_t* inner = table.inner_offsets();
+    int64_t order_index = 0;
+    table.for_rows(0, table.rows(), [&](int64_t row_base) {
+        const T* row_ptr = data + row_base;
+        for (int64_t i = 0; i < row_length; ++i, ++order_index) {
+            const float v = static_cast<float>(row_ptr[inner[i]]);
+            if (!acc.add(v) && acc.bad_index < 0) {
+                acc.bad_index = order_index;
+                acc.bad_is_inf = std::isinf(v);
+            }
+        }
+    });
+    buffer_range_result r;
+    acc.to_result(r);
+    r.count = order_index;
+    return r;
+}
+
+// Naive logical order reference of all statistics (get_linear_offset per element)
+template <class T>
+buffer_range_result naive_logical_order_stats(const T* data, const layout& l) {
+    buffer_range_accum acc;
+    const auto t = l.get_tensor();
+    int64_t order_index = 0;
+    for (int64_t g = 0; g < t.group[0]; ++g)
+        for (int64_t b = 0; b < t.batch[0]; ++b)
+            for (int64_t f = 0; f < t.feature[0]; ++f)
+                for (int64_t w = 0; w < t.spatial[3]; ++w)
+                    for (int64_t z = 0; z < t.spatial[2]; ++z)
+                        for (int64_t y = 0; y < t.spatial[1]; ++y)
+                            for (int64_t x = 0; x < t.spatial[0]; ++x, ++order_index) {
+                                const float v = static_cast<float>(data[l.get_linear_offset(tensor(group(g), batch(b), feature(f), spatial(x, y, z, w)))]);
+                                if (!acc.add(v) && acc.bad_index < 0) {
+                                    acc.bad_index = order_index;
+                                    acc.bad_is_inf = std::isinf(v);
+                                }
+                            }
+    buffer_range_result r;
+    acc.to_result(r);
+    r.count = order_index;
+    return r;
+}
+
+void expect_results_match(const buffer_range_result& ref, const buffer_range_result& other, const std::string& name) {
+    ASSERT_EQ(other.count, ref.count) << name;
+    ASSERT_EQ(other.bad_index, ref.bad_index) << name;
+    ASSERT_EQ(other.inf_count, ref.inf_count) << name;
+    ASSERT_EQ(other.nan_count, ref.nan_count) << name;
+    if (ref.bad_index >= 0) {
+        ASSERT_EQ(other.bad_is_inf, ref.bad_is_inf) << name;
+        return;
+    }
+    ASSERT_EQ(to_bits(other.val_min), to_bits(ref.val_min)) << name << " min " << other.val_min << " vs " << ref.val_min;
+    ASSERT_EQ(to_bits(other.val_max), to_bits(ref.val_max)) << name << " max " << other.val_max << " vs " << ref.val_max;
+}
+
+std::vector<allocation_type> test_allocation_types(engine& eng) {
+    std::vector<allocation_type> types;
+    for (auto t : {allocation_type::usm_device, allocation_type::usm_host, allocation_type::cl_mem}) {
+        if (eng.supports_allocation(t)) {
+            types.push_back(t);
+        }
+    }
+    return types;
+}
+
+template <class T>
+void run_gpu_case(buffer_inspect_gpu_context& ctx, const layout& l_any, gpu_fill mode, uint32_t seed, bool check_naive = true) {
+    auto& eng = get_test_engine();
+    auto& strm = get_test_stream();
+    layout typed = l_any;
+    typed.data_type = ov::element::from<T>();
+    const std::string name = typed.to_short_string() + " mode " + std::to_string(static_cast<int>(mode)) + " seed " + std::to_string(seed);
+
+    const size_t linear = typed.get_linear_size();
+    std::vector<T> data(std::max<size_t>(linear, 1));
+    for (size_t i = 0; i < data.size(); ++i) {
+        data[i] = garbage_value<T>(i);
+    }
+    // valid element offsets in logical order
+    std::vector<int64_t> offsets;
+    const auto formula_opt = buffer_offset_formula::from_layout(typed);
+    ASSERT_TRUE(formula_opt.has_value()) << name;
+    const auto& formula = *formula_opt;
+    {
+        buffer_offset_table table(formula, formula.dim(buffer_offset_formula::dim_b));
+        offsets.reserve(static_cast<size_t>(formula.num_logical_elems()));
+        table.for_rows(0, table.rows(), [&](int64_t base) {
+            for (int64_t i = 0; i < table.row_length(); ++i) {
+                offsets.push_back(base + table.inner_offsets()[i]);
+            }
+        });
+    }
+    std::mt19937 gen(seed);
+    std::normal_distribution<float> normal(0.0F, 10.0F);
+    std::bernoulli_distribution coin(0.5);
+    for (auto off : offsets) {
+        float v = normal(gen);
+        switch (mode) {
+        case gpu_fill::relu_signed_zero:
+            v = v > 0.0F ? v : (coin(gen) ? 0.0F : -0.0F);
+            break;
+        case gpu_fill::nonpositive_signed_zero:
+            v = v < 0.0F ? v : (coin(gen) ? 0.0F : -0.0F);
+            break;
+        case gpu_fill::denormal:
+            v *= std::is_same_v<T, ov::float16> ? 1e-6F : 1e-40F;
+            break;
+        default:
+            break;
+        }
+        data[off] = make_value<T>(v);
+    }
+    constexpr bool is_float = is_float_element<T>();
+    if (is_float && !offsets.empty() && mode == gpu_fill::nan_then_inf) {
+        std::uniform_int_distribution<size_t> pos(0, offsets.size() - 1);
+        for (int k = 0; k < 7; ++k) {
+            data[offsets[pos(gen)]] = static_cast<T>(k % 2 == 0 ? std::numeric_limits<float>::quiet_NaN() : -std::numeric_limits<float>::infinity());
+        }
+    }
+
+    for (auto alloc : test_allocation_types(eng)) {
+        const std::string case_name = name + " alloc " + std::to_string(static_cast<int>(alloc));
+        auto mem = eng.allocate_memory(typed, alloc, false);
+        if (linear > 0) {
+            mem->copy_from(strm, data.data(), 0, 0, linear * sizeof(T), true);
+        }
+        const bool packed = !mem->is_memory_reset_needed(typed);
+        buffer_range_result ref;
+        buffer_range_result gpu;
+        std::string reason;
+        if (packed) {
+            ref = packed_stats(data.data(), typed.count());
+            ASSERT_TRUE(ctx.run(mem, strm, nullptr, static_cast<int64_t>(typed.count()), gpu, reason)) << case_name << " " << reason;
+        } else {
+            ref = logical_order_stats(data.data(), formula);
+            ASSERT_TRUE(ctx.run(mem, strm, &formula, 0, gpu, reason)) << case_name << " " << reason;
+            if (check_naive) {
+                auto naive = naive_logical_order_stats(data.data(), typed);
+                expect_results_match(naive, ref, case_name + " (logical_order_stats vs naive)");
+            }
+        }
+        if (mode == gpu_fill::denormal && !std::is_same_v<T, ov::float16> && ref.count > 0) {
+            ASSERT_TRUE(std::fpclassify(ref.val_min) == FP_SUBNORMAL || std::fpclassify(ref.val_max) == FP_SUBNORMAL) << case_name << " no denormal min/max";
+        }
+        expect_results_match(ref, gpu, case_name);
+    }
+}
+
+std::vector<layout> gpu_test_layouts() {
+    return {
+        layout(PS{1, 1, 1, 1}, data_types::f32, format::bfyx, padding(VP{0, 0, 1, 1}, VP{0, 0, 1, 1})),     // single element, padded
+        layout(PS{2, 35, 40, 50}, data_types::f32, format::bfyx, padding(VP{0, 1, 2, 3}, VP{1, 0, 1, 2})),  // many work-groups
+        layout(PS{2, 35, 40, 50}, data_types::f32, format::bfyx),                                           // many work-groups, packed
+        layout(PS{1, 70, 33, 31}, data_types::f32, format::b_fs_yx_fsv16, padding(VP{0, 16, 1, 1}, VP{0, 0, 1, 1})),
+        layout(PS{1, 3, 5, 6}, data_types::f32, format::b_fs_yx_fsv32),  // odd channels, mostly block fill
+        layout(PS{33, 40, 7, 9}, data_types::f32, format::bs_fs_yx_bsv32_fsv16),
+        layout(PS{1, 2, 3, 4, 5, 6}, data_types::f32, format::bfwzyx, padding(VP{0, 0, 1, 0, 0, 1}, VP{0, 0, 0, 1, 0, 0})),
+        layout(PS{1, 64, 2000}, data_types::f32, format::bfyx, padding(VP{0, 0, 0}, VP{0, 0, 48})),  // 3D, x == 1
+        layout(PS{40, 20, 3, 3}, data_types::f32, format::os_is_yx_osa4_isa8_osv8_isv4),             // blocked weights (packed path)
+    };
+}
+
+template <class T>
+void run_gpu_layout_suite(buffer_inspect_gpu_context& ctx) {
+    for (const auto& l : gpu_test_layouts()) {
+        for (auto mode : {gpu_fill::normal, gpu_fill::relu_signed_zero, gpu_fill::nonpositive_signed_zero, gpu_fill::nan_then_inf, gpu_fill::denormal}) {
+            if (!is_float_element<T>() && (mode == gpu_fill::nan_then_inf || mode == gpu_fill::denormal)) {
+                continue;
+            }
+            run_gpu_case<T>(ctx, l, mode, 1, std::is_same_v<T, float>);  // naive logical order check once (slow)
+            if (::testing::Test::HasFatalFailure()) {
+                return;
+            }
+        }
+    }
+}
+
+TEST(debug_buffer_inspect_gpu, matches_host_f32) {
+    buffer_inspect_gpu_context ctx;
+    run_gpu_layout_suite<float>(ctx);
+}
+
+TEST(debug_buffer_inspect_gpu, matches_host_f16) {
+    buffer_inspect_gpu_context ctx;
+    run_gpu_layout_suite<ov::float16>(ctx);
+}
+
+TEST(debug_buffer_inspect_gpu, matches_host_bf16) {
+    buffer_inspect_gpu_context ctx;
+    run_gpu_layout_suite<ov::bfloat16>(ctx);
+}
+
+TEST(debug_buffer_inspect_gpu, matches_host_i8) {
+    buffer_inspect_gpu_context ctx;
+    run_gpu_layout_suite<int8_t>(ctx);
+}
+
+TEST(debug_buffer_inspect_gpu, matches_host_u8) {
+    buffer_inspect_gpu_context ctx;
+    run_gpu_layout_suite<uint8_t>(ctx);
+}
+
+TEST(debug_buffer_inspect_gpu, large_f16_over_2_pow_24) {
+    buffer_inspect_gpu_context ctx;
+    // > 2^24 elements, not packed (x padding)
+    run_gpu_case<ov::float16>(ctx,
+                              layout(PS{1, 1, 4100, 4100}, data_types::f16, format::bfyx, padding(VP{0, 0, 0, 0}, VP{0, 0, 0, 3})),
+                              gpu_fill::nan_then_inf,
+                              12,
+                              false);
+}
+
+TEST(debug_buffer_inspect_gpu, empty_and_unsupported_type) {
+    auto& eng = get_test_engine();
+    buffer_inspect_gpu_context ctx;
+    buffer_range_result res;
+    std::string reason;
+    auto mem = eng.allocate_memory(layout(PS{1, 4, 4, 4}, data_types::f16, format::bfyx), false);
+    ASSERT_TRUE(ctx.run(mem, get_test_stream(), nullptr, 0, res, reason)) << reason;
+    ASSERT_EQ(res.count, 0);
+    ASSERT_EQ(res.bad_index, -1);
+    auto mem_i32 = eng.allocate_memory(layout(PS{1, 4, 4, 4}, data_types::i32, format::bfyx), false);
+    ASSERT_FALSE(ctx.run(mem_i32, get_test_stream(), nullptr, 64, res, reason));
+    ASSERT_FALSE(reason.empty());
+}
+
+TEST(debug_buffer_inspect, error_suffix_format) {
+    buffer_range_result r;
+    r.inf_count = 3;
+    r.nan_count = 1;
+    r.bad_index = 12;
+    ASSERT_EQ(buffer_inspect_error_suffix(r), " (inf 3, nan 1, first at index 12)");
 }
 
 // ---- text formatting: byte equality with the legacy iostream path ----

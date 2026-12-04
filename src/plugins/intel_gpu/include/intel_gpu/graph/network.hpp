@@ -68,6 +68,9 @@ private:
 
 class primitive_inst;
 class ICompilationContext;
+#ifdef GPU_DEBUG_CONFIG
+class buffer_inspect_gpu_context;
+#endif
 
 struct network {
 public:
@@ -325,6 +328,8 @@ private:
 
 #ifdef GPU_DEBUG_CONFIG
     mutable int64_t iteration = 0;
+    // State of the GPU statistics kernel of OV_GPU_VALIDATE_OUTPUT_BUFFER (kernel objects and stats buffer of this network)
+    mutable std::shared_ptr<buffer_inspect_gpu_context> _buffer_inspect_gpu_ctx;
     friend class NetworkDebugHelper;
     friend class NodeDebugHelper;
 #endif

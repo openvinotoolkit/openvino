@@ -6,9 +6,12 @@
 
 #ifdef GPU_DEBUG_CONFIG
 
+#    include <cmath>
 #    include <cstddef>
 #    include <cstdint>
+#    include <limits>
 #    include <optional>
+#    include <string>
 #    include <vector>
 
 namespace cldnn {
@@ -191,6 +194,59 @@ private:
     const int64_t* m_inner_offsets = nullptr;
     std::vector<int64_t> m_tables[buffer_offset_formula::n_logical_dims];  // indexed by logical dim
 };
+
+// ---- Buffer range statistics (OV_GPU_VALIDATE_OUTPUT_BUFFER) ----
+
+struct buffer_range_result {
+    float val_min = std::numeric_limits<float>::max();     // over finite elements
+    float val_max = std::numeric_limits<float>::lowest();  // over finite elements
+    int64_t count = 0;                                     // number of inspected elements
+    int64_t bad_index = -1;                                // index of the reported inf/nan (-1: none). Packed: memory index, otherwise logical order index
+    bool bad_is_inf = false;
+    int64_t inf_count = 0;
+    int64_t nan_count = 0;
+};
+
+// Accumulator of the host reductions. min/max use strict comparisons, so the first element reaching the
+// extreme value is kept (same as the legacy sequential loop).
+struct buffer_range_accum {
+    float val_min = std::numeric_limits<float>::max();
+    float val_max = std::numeric_limits<float>::lowest();
+    int64_t bad_index = -1;
+    bool bad_is_inf = false;
+    int64_t inf_count = 0;
+    int64_t nan_count = 0;
+
+    // Returns true if val is finite (accumulated), false for inf/nan (counted only)
+    bool add(float val) {
+        if (std::isnan(val)) {
+            ++nan_count;
+            return false;
+        }
+        if (std::isinf(val)) {
+            ++inf_count;
+            return false;
+        }
+        if (val > val_max) {
+            val_max = val;
+        }
+        if (val < val_min) {
+            val_min = val;
+        }
+        return true;
+    }
+    void to_result(buffer_range_result& res) const {
+        res.val_min = val_min;
+        res.val_max = val_max;
+        res.bad_index = bad_index;
+        res.bad_is_inf = bad_is_inf;
+        res.inf_count = inf_count;
+        res.nan_count = nan_count;
+    }
+};
+
+/// @brief Counts appended to the ERROR line: " (inf I, nan N, first at index K)".
+std::string buffer_inspect_error_suffix(const buffer_range_result& r);
 
 /// @brief Max number of chars written by buffer_inspect_format_fixed6() for one value (including '\n').
 constexpr size_t buffer_inspect_fixed6_max_chars = 64;

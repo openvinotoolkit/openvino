@@ -275,6 +275,10 @@ char* buffer_inspect_format_fixed6(char* first, float v) {
     return end + 1;
 }
 
+std::string buffer_inspect_error_suffix(const buffer_range_result& r) {
+    return " (inf " + std::to_string(r.inf_count) + ", nan " + std::to_string(r.nan_count) + ", first at index " + std::to_string(r.bad_index) + ")";
+}
+
 char* buffer_inspect_format_int(char* first, int v) {
     const auto res = std::to_chars(first, first + buffer_inspect_fixed6_max_chars - 1, v);
     *res.ptr = '\n';

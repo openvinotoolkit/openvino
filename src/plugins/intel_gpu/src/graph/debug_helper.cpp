@@ -17,12 +17,15 @@
 #    include <atomic>
 #    include <fstream>
 #    include <iomanip>
+#    include <mutex>
 #    include <new>
 #    include <optional>
+#    include <set>
 
 #    include "activation_inst.h"
 #    include "condition_inst.h"
 #    include "debug_buffer_inspect.hpp"
+#    include "debug_buffer_inspect_gpu.hpp"
 #    include "impls/ocl/kernels_cache.hpp"
 #    include "loop_inst.h"
 #    include "openvino/core/parallel.hpp"
@@ -65,71 +68,45 @@ size_t get_x_pitch(const layout& layout) {
     }
 }
 
+// Host reduction of a packed buffer in memory order (order index = memory index)
 template <class T>
-std::pair<float, float> __validate_data_range(memory::ptr mem, stream& stream, const layout& data_layout, std::string& info, bool throw_for_inf_nan) {
-    if (!mem || mem->size() == 0 || data_layout.bytes_count() == 0) {
-        GPU_DEBUG_INFO << "empty tensor : " << info << " (n=0)" << std::endl;
-        return {0.0F, 0.0F};
-    }
-
-    // Reinterpret buffer to represent actual data layout (same as log_memory_to_file)
-    auto actual_mem = mem->get_engine()->reinterpret_buffer(*mem, data_layout);
-
-    auto&& size = actual_mem->get_layout().get_tensor();
-    mem_lock<T, mem_lock_type::read> lock(actual_mem, stream);
-    auto mem_ptr = lock.data();
-    auto x_pitch = get_x_pitch(actual_mem->get_layout());
-    float val_min = std::numeric_limits<float>::max();
-    float val_max = std::numeric_limits<float>::lowest();
-    size_t count = 0;
-    const bool is_memory_packed = !actual_mem->is_memory_reset_needed(actual_mem->get_layout());
-
-    if (is_memory_packed) {
-        for (size_t i = 0; i < actual_mem->count(); ++i) {
-            auto val = convert_element(mem_ptr[i]);
-            if (std::isinf(val) || std::isnan(val)) {
-                std::string err_str = std::isinf(val) ? "inf" : "nan";
-                GPU_DEBUG_COUT << "[VALIDATE_OUTPUT_BUFFER: ERROR] " << err_str << " WAS FOUND: " << info << "  *********************" << std::endl;
-                if (throw_for_inf_nan) {
-                    OPENVINO_THROW("Invalid value found in output buffer: " + info);
-                }
-                return {0.0F, 0.0F};
-            }
-            if (val > val_max) {
-                val_max = val;
-            }
-            if (val < val_min) {
-                val_min = val;
-            }
+buffer_range_result host_range_packed(const T* mem_ptr, int64_t count) {
+    buffer_range_accum acc;
+    for (int64_t i = 0; i < count; ++i) {
+        const float val = convert_element(mem_ptr[i]);
+        if (!acc.add(val) && acc.bad_index < 0) {
+            acc.bad_index = i;
+            acc.bad_is_inf = std::isinf(val);
         }
-        count = actual_mem->count();
-    } else {
-        for (ov::Dimension::value_type g = 0; g < size.group[0]; ++g) {
-            for (ov::Dimension::value_type b = 0; b < size.batch[0]; ++b) {
-                for (ov::Dimension::value_type f = 0; f < size.feature[0]; ++f) {
-                    for (ov::Dimension::value_type w = 0; w < size.spatial[3]; ++w) {
-                        for (ov::Dimension::value_type z = 0; z < size.spatial[2]; ++z) {
-                            for (ov::Dimension::value_type y = 0; y < size.spatial[1]; ++y) {
-                                cldnn::tensor t(cldnn::group(g), cldnn::batch(b), cldnn::feature(f), cldnn::spatial(0, y, z, w));
-                                size_t input_it = actual_mem->get_layout().get_linear_offset(t);
+    }
+    buffer_range_result res;
+    acc.to_result(res);
+    res.count = count;
+    return res;
+}
 
-                                for (ov::Dimension::value_type x = 0; x < size.spatial[0]; ++x, input_it += x_pitch) {
-                                    auto val = convert_element(mem_ptr[input_it]);
-                                    if (std::isinf(val) || std::isnan(val)) {
-                                        std::string err_str = std::isinf(val) ? "inf" : "nan";
-                                        GPU_DEBUG_COUT << "[VALIDATE_OUTPUT_BUFFER: ERROR] " << err_str << " WAS FOUND: " << info << "  *********************" << std::endl;
-                                        if (throw_for_inf_nan) {
-                                            OPENVINO_THROW("Invalid value found in output buffer: " + info);
-                                        }
-                                        return {0.0F, 0.0F};
-                                    }
-                                    if (val > val_max) {
-                                        val_max = val;
-                                    }
-                                    if (val < val_min) {
-                                        val_min = val;
-                                    }
-                                    count++;
+// Host reduction in logical order using layout::get_linear_offset() per row.
+// Works for any layout, used when the GPU kernel is not available and buffer_offset_formula cannot represent the layout.
+template <class T>
+buffer_range_result host_range_by_linear_offset(const T* mem_ptr, const layout& mem_layout) {
+    buffer_range_accum acc;
+    auto&& size = mem_layout.get_tensor();
+    auto x_pitch = get_x_pitch(mem_layout);
+    int64_t order_index = 0;
+    for (ov::Dimension::value_type g = 0; g < size.group[0]; ++g) {
+        for (ov::Dimension::value_type b = 0; b < size.batch[0]; ++b) {
+            for (ov::Dimension::value_type f = 0; f < size.feature[0]; ++f) {
+                for (ov::Dimension::value_type w = 0; w < size.spatial[3]; ++w) {
+                    for (ov::Dimension::value_type z = 0; z < size.spatial[2]; ++z) {
+                        for (ov::Dimension::value_type y = 0; y < size.spatial[1]; ++y) {
+                            cldnn::tensor t(cldnn::group(g), cldnn::batch(b), cldnn::feature(f), cldnn::spatial(0, y, z, w));
+                            size_t input_it = mem_layout.get_linear_offset(t);
+
+                            for (ov::Dimension::value_type x = 0; x < size.spatial[0]; ++x, input_it += x_pitch, ++order_index) {
+                                auto val = convert_element(mem_ptr[input_it]);
+                                if (!acc.add(val) && acc.bad_index < 0) {
+                                    acc.bad_index = order_index;
+                                    acc.bad_is_inf = std::isinf(val);
                                 }
                             }
                         }
@@ -138,31 +115,130 @@ std::pair<float, float> __validate_data_range(memory::ptr mem, stream& stream, c
             }
         }
     }
-    if (count == 0) {
+    buffer_range_result res;
+    acc.to_result(res);
+    res.count = order_index;
+    return res;
+}
+
+// Logs once per reason why the GPU statistics kernel is not used (the host path is used instead)
+void log_gpu_fallback_once(const std::string& reason, const std::string& info) {
+    static std::mutex mutex;
+    static std::set<std::string> logged;
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (!logged.insert(reason).second) {
+            return;
+        }
+    }
+    GPU_DEBUG_INFO << "[VALIDATE_OUTPUT_BUFFER] GPU statistics kernel is not used (" << reason << "), host path is used. First case: " << info << std::endl;
+}
+
+template <class T>
+std::pair<float, float> __validate_data_range(memory::ptr mem,
+                                              stream& stream,
+                                              const layout& data_layout,
+                                              std::string& info,
+                                              bool throw_for_inf_nan,
+                                              buffer_inspect_gpu_context* gpu_ctx) {
+    if (!mem || mem->size() == 0 || data_layout.bytes_count() == 0) {
         GPU_DEBUG_INFO << "empty tensor : " << info << " (n=0)" << std::endl;
         return {0.0F, 0.0F};
     }
 
-    GPU_DEBUG_INFO << "min, max = " << val_min << ", " << val_max << "  : " << info << "  is_packed " << is_memory_packed << std::endl;
-    return {val_min, val_max};
+    // Reinterpret buffer to represent actual data layout (same as log_memory_to_file)
+    memory::ptr actual_mem;
+    try {
+        actual_mem = mem->get_engine()->reinterpret_buffer(*mem, data_layout);
+    } catch (const std::exception& e) {
+        GPU_DEBUG_COUT << "[VALIDATE_OUTPUT_BUFFER] check skipped: " << info << " (" << e.what() << ")" << std::endl;
+        return {0.0F, 0.0F};
+    }
+    const auto& actual_layout = actual_mem->get_layout();
+    const bool is_memory_packed = !actual_mem->is_memory_reset_needed(actual_layout);
+
+    std::optional<buffer_offset_formula> offset_formula;
+    if (!is_memory_packed) {
+        offset_formula = buffer_offset_formula::from_layout(actual_layout);
+    }
+
+    // GPU statistics kernel
+    buffer_range_result res;
+    bool gpu_done = false;
+    if (gpu_ctx != nullptr) {
+        std::string reason;
+        if (!is_memory_packed && !offset_formula) {
+            reason = "layout not supported";
+        } else {
+            gpu_done = gpu_ctx->run(actual_mem,
+                                    stream,
+                                    offset_formula ? &*offset_formula : nullptr,
+                                    is_memory_packed ? static_cast<int64_t>(actual_mem->count()) : 0,
+                                    res,
+                                    reason);
+        }
+        if (!gpu_done) {
+            log_gpu_fallback_once(reason, info);
+        }
+    }
+
+    // Host fallback when the GPU statistics kernel cannot handle the buffer.
+    // Failures (e.g. out of host memory) never propagate: the check of this output is skipped then.
+    if (!gpu_done) {
+        try {
+            mem_lock<T, mem_lock_type::read> lock(actual_mem, stream);
+            auto mem_ptr = lock.data();
+            if (is_memory_packed) {
+                res = host_range_packed(mem_ptr, static_cast<int64_t>(actual_mem->count()));
+            } else {
+                res = host_range_by_linear_offset(mem_ptr, actual_layout);
+            }
+        } catch (const std::exception& e) {
+            GPU_DEBUG_COUT << "[VALIDATE_OUTPUT_BUFFER] check skipped: " << info << " (host reduction failed: " << e.what() << ")" << std::endl;
+            return {0.0F, 0.0F};
+        }
+    }
+
+    if (res.bad_index >= 0) {
+        std::string err_str = res.bad_is_inf ? "inf" : "nan";
+        GPU_DEBUG_COUT << "[VALIDATE_OUTPUT_BUFFER: ERROR] " << err_str << " WAS FOUND: " << info << "  *********************"
+                       << buffer_inspect_error_suffix(res) << std::endl;
+        if (throw_for_inf_nan) {
+            OPENVINO_THROW("Invalid value found in output buffer: " + info);
+        }
+        return {0.0F, 0.0F};
+    }
+
+    if (res.count == 0) {
+        GPU_DEBUG_INFO << "empty tensor : " << info << " (n=0)" << std::endl;
+        return {0.0F, 0.0F};
+    }
+
+    GPU_DEBUG_INFO << "min, max = " << res.val_min << ", " << res.val_max << "  : " << info << "  is_packed " << is_memory_packed << std::endl;
+    return {res.val_min, res.val_max};
 }
 
-std::pair<float, float> validate_data_range(memory::ptr mem, stream& stream, const layout& data_layout, std::string& info, bool throw_for_inf_nan) {
+std::pair<float, float> validate_data_range(memory::ptr mem,
+                                            stream& stream,
+                                            const layout& data_layout,
+                                            std::string& info,
+                                            bool throw_for_inf_nan,
+                                            buffer_inspect_gpu_context* gpu_ctx) {
     auto data_type = data_layout.data_type;
     if (data_type == cldnn::data_types::f32) {
-        return __validate_data_range<float>(mem, stream, data_layout, info, throw_for_inf_nan);
+        return __validate_data_range<float>(mem, stream, data_layout, info, throw_for_inf_nan, gpu_ctx);
     }
     if (data_type == cldnn::data_types::f16) {
-        return __validate_data_range<ov::float16>(mem, stream, data_layout, info, throw_for_inf_nan);
+        return __validate_data_range<ov::float16>(mem, stream, data_layout, info, throw_for_inf_nan, gpu_ctx);
     }
     if (data_type == cldnn::data_types::bf16) {
-        return __validate_data_range<ov::bfloat16>(mem, stream, data_layout, info, throw_for_inf_nan);
+        return __validate_data_range<ov::bfloat16>(mem, stream, data_layout, info, throw_for_inf_nan, gpu_ctx);
     }
     if (data_type == cldnn::data_types::i8) {
-        return __validate_data_range<int8_t>(mem, stream, data_layout, info, throw_for_inf_nan);
+        return __validate_data_range<int8_t>(mem, stream, data_layout, info, throw_for_inf_nan, gpu_ctx);
     }
     if (data_type == cldnn::data_types::u8) {
-        return __validate_data_range<uint8_t>(mem, stream, data_layout, info, throw_for_inf_nan);
+        return __validate_data_range<uint8_t>(mem, stream, data_layout, info, throw_for_inf_nan, gpu_ctx);
     }
     GPU_DEBUG_INFO << "Unsupport data type for validating data range " << data_type << std::endl;
     return {0.0F, 0.0F};
@@ -755,11 +831,17 @@ NodeDebugHelper::~NodeDebugHelper() {
 
     if (config.get_validate_output_buffer() && !m_network.is_internal()) {
         const bool throw_for_error = config.get_validate_output_buffer() >= 2;
+        // Always synchronize after every layer, also when no output is inspected: a device fault (page fault,
+        // CL_OUT_OF_RESOURCES) is then reported at the layer that caused it
         m_stream.finish();  // Wait for stream completion before checking output buffers
+        if (!m_network._buffer_inspect_gpu_ctx) {
+            m_network._buffer_inspect_gpu_ctx = std::make_shared<buffer_inspect_gpu_context>();
+        }
+        auto* gpu_ctx = m_network._buffer_inspect_gpu_ctx.get();
         for (size_t i = 0; i < m_inst.outputs_memory_count(); i++) {
             auto output_mem = m_inst.output_memory_ptr(i);
             std::string info = m_inst.id() + "(" + std::to_string(i) + ") at iteration " + std::to_string(m_network.get_current_iteration_num());
-            validate_data_range(output_mem, m_stream, m_inst.get_output_layout(i), info, throw_for_error);
+            validate_data_range(output_mem, m_stream, m_inst.get_output_layout(i), info, throw_for_error, gpu_ctx);
         }
 
         // FP16 mantissa loss early warning for Sin/Cos activation inputs
@@ -771,7 +853,7 @@ NodeDebugHelper::~NodeDebugHelper() {
                 auto input_layout = dep.first->get_output_layout(dep.second);
                 if (input_layout.data_type == cldnn::data_types::f16) {
                     std::string input_info = m_inst.id() + " (sincos_input) at iteration " + std::to_string(m_network.get_current_iteration_num());
-                    auto [val_min, val_max] = validate_data_range(input_mem, m_stream, input_layout, input_info, throw_for_error);
+                    auto [val_min, val_max] = validate_data_range(input_mem, m_stream, input_layout, input_info, throw_for_error, gpu_ctx);
                     float abs_max = std::max(std::abs(val_min), std::abs(val_max));
                     constexpr float threshold = 1024.0F;
                     if (abs_max >= threshold) {
