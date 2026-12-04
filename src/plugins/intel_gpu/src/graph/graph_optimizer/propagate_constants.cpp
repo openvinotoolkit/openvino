@@ -372,12 +372,32 @@ std::vector<std::pair<program_node*, memory::ptr>> propagate_constants::execute_
         }
     }
 
-    for (auto& inst : insts) {
+    // The memory pool shares a buffer between nodes without a memory dependency, which the main program sets up only after
+    // this pass. Every instance of the batch is alive until it is done, so the internal buffers of a node may share neither
+    // with each other nor with those of the nodes before it. Outputs do not come from the pool in this internal network.
+    std::vector<program_node*> with_internal_buffers;
+    const bool out_of_order = net.get_stream().get_queue_type() == QueueTypes::out_of_order;
+    for (size_t i = 0; i < insts.size(); ++i) {
+        auto& inst = insts[i];
+        nodes[i]->add_memory_dependency(*nodes[i]);
+        for (auto* node : with_internal_buffers) {
+            nodes[i]->add_memory_dependency(*node);
+        }
         NODE_DEBUG(*inst);
         inst->prepare_primitive();
-        // network::set_arguments binds the kernel arguments of static instances once before the first execution
+        // network::allocate_primitives allocates the internal buffers of static instances and network::set_arguments binds
+        // their kernel arguments once before the first execution
         if (!inst->is_dynamic() && !inst->can_be_optimized() && inst->get_impl() != nullptr) {
+            inst->allocate_internal_buffers();
             inst->set_arguments();
+        }
+        if (!inst->get_intermediates_memories().empty()) {
+            with_internal_buffers.push_back(nodes[i]);
+        }
+        // A CPU implementation does not wait for inputs that are constants, but here they may still be computed on the
+        // out-of-order queue
+        if (out_of_order && inst->get_impl() != nullptr && inst->get_impl()->is_cpu()) {
+            net.get_stream().finish();
         }
         inst->execute();
     }

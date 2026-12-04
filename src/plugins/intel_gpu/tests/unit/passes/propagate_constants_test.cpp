@@ -6,6 +6,10 @@
 #include "program_wrapper.h"
 #include "pass_manager.h"
 
+#include <numeric>
+
+#include "intel_gpu/primitives/activation.hpp"
+#include "intel_gpu/primitives/arg_max_min.hpp"
 #include "intel_gpu/primitives/concatenation.hpp"
 #include "intel_gpu/primitives/reshape.hpp"
 
@@ -610,5 +614,96 @@ TEST(propagate_constants, small_subgraphs_batched_next_to_a_large_one) {
         for (size_t i = 0; i < out.size(); ++i) {
             ASSERT_FLOAT_EQ(out[i], in_values[k][i] + w_values[k][i] * c_values[k][i]) << "k=" << k << " i=" << i;
         }
+    }
+}
+
+// Verifies a folded TopK whose kernel uses internal (scratch) buffers: the indices of the 4 largest of 2048 values.
+//
+// Topology: data("values") --> arg_max_min("topk", max, k = 4) --> eltwise("out", sum with input)
+TEST(propagate_constants, topk_with_internal_buffers) {
+    auto& engine = get_test_engine();
+
+    constexpr size_t n = 2048, k = 4;
+    std::vector<float> values(n);
+    for (size_t i = 0; i < n; ++i) {
+        values[i] = static_cast<float>((i * 37) % n);
+    }
+    auto values_mem = engine.allocate_memory(layout{{1, 1, 1, n}, data_types::f32, format::bfyx});
+    set_values(values_mem, values);
+    const auto out_layout = layout{{1, 1, 1, k}, data_types::f32, format::bfyx};
+    topology topology(input_layout("input", out_layout),
+                      data("values", values_mem),
+                      arg_max_min("topk", {input_info("values")}, ov::op::TopKMode::MAX, k, 3),
+                      eltwise("out", input_info("input"), input_info("topk"), eltwise_mode::sum));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    network network(engine, topology, config);
+    ASSERT_TRUE(network.get_program()->get_node("topk").is_type<data>());
+
+    std::vector<size_t> order(n);
+    std::iota(order.begin(), order.end(), 0);
+    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        return values[a] > values[b];
+    });
+    const std::vector<float> in_values = {100.f, 200.f, 300.f, 400.f};
+    auto input = engine.allocate_memory(out_layout);
+    set_values(input, in_values);
+    network.set_input_data("input", input);
+    auto out = get_output_values_to_float(network, network.execute().at("out"));
+    ASSERT_EQ(out.size(), k);
+    for (size_t i = 0; i < k; ++i) {
+        ASSERT_FLOAT_EQ(out[i], in_values[i] + static_cast<float>(order[i])) << "i=" << i;
+    }
+}
+
+// Verifies that a CPU implementation in a constant subgraph reads its input only after the GPU kernel computing it is done,
+// on an out-of-order queue.
+//
+// Topology: data("a") + data("b") --> 8 x eltwise("sum<i>", + data("b"), GPU) --> activation("relu", CPU)
+//           --> eltwise("out", sum with input). The GPU chain is long enough that a CPU read without a wait sees zeros.
+TEST(propagate_constants, cpu_impl_reads_gpu_constant_on_out_of_order_queue) {
+    auto& engine = get_test_engine();
+
+    constexpr size_t steps = 8;
+    const auto l = layout{{1, 64, 512, 512}, data_types::f32, format::bfyx};
+    const size_t n = l.count();
+    std::vector<float> a_values(n), b_values(n);
+    for (size_t i = 0; i < n; ++i) {
+        a_values[i] = static_cast<float>(i % 101);
+        b_values[i] = 1.f + static_cast<float>(i % 7);
+    }
+    auto a = engine.allocate_memory(l);
+    auto b = engine.allocate_memory(l);
+    set_values(a, a_values);
+    set_values(b, b_values);
+    topology topology(input_layout("input", l),
+                      data("a", a),
+                      data("b", b),
+                      eltwise("sum0", input_info("a"), input_info("b"), eltwise_mode::sum));
+    for (size_t i = 1; i < steps; ++i) {
+        topology.add(eltwise("sum" + std::to_string(i), input_info("sum" + std::to_string(i - 1)), input_info("b"), eltwise_mode::sum));
+    }
+    topology.add(activation("relu", input_info("sum" + std::to_string(steps - 1)), activation_func::relu),
+                 eltwise("out", input_info("input"), input_info("relu"), eltwise_mode::sum));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    config.set_user_property(ov::intel_gpu::use_onednn(false));
+    config.set_property(ov::intel_gpu::queue_type(QueueTypes::out_of_order));
+    config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{{"relu", {format::bfyx, "", impl_types::cpu}}}));
+    network network(engine, topology, config);
+    if (network.get_stream().get_queue_type() != QueueTypes::out_of_order) {
+        GTEST_SKIP() << "The queue is not out of order";
+    }
+    ASSERT_TRUE(network.get_program()->get_node("relu").is_type<data>());
+
+    auto input = engine.allocate_memory(l);
+    set_values(input, std::vector<float>(n, 0.f));
+    network.set_input_data("input", input);
+    auto out = get_output_values_to_float(network, network.execute().at("out"));
+    ASSERT_EQ(out.size(), n);
+    for (size_t i = 0; i < n; ++i) {
+        ASSERT_FLOAT_EQ(out[i], a_values[i] + static_cast<float>(steps) * b_values[i]) << "i=" << i;
     }
 }
