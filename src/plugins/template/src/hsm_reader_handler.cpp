@@ -37,7 +37,7 @@ std::shared_ptr<ov::AlignedBuffer> decode_buffer(const HsmReaderHandler& handler
             handler.m_source_blob);
     } else {
         auto buffer = std::make_shared<ov::AlignedBuffer>(section.size());
-        return section.read(buffer->get_ptr()) ? buffer : nullptr;
+        return section.read(buffer->data()) ? buffer : nullptr;
     }
 }
 
