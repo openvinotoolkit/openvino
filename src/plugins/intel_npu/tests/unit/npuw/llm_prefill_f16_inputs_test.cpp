@@ -4,6 +4,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cmath>
 #include <numeric>
 
@@ -152,6 +153,10 @@ std::vector<std::vector<float>> run_prefill(ov::Core& core, bool f16ic, size_t c
 
 TEST(LLMPrefillF16InputsTest, CpuLogitsMatchWithWholeAndChunkedPrefill) {
     ov::Core core;
+    const auto devices = core.get_available_devices();
+    if (std::find(devices.begin(), devices.end(), "CPU") == devices.end()) {
+        GTEST_SKIP() << "CPU plugin is required to execute the models";
+    }
     for (const size_t chunk_size : {size_t{0}, size_t{64}}) {
         SCOPED_TRACE(chunk_size);
         const auto expected = run_prefill(core, false, chunk_size);

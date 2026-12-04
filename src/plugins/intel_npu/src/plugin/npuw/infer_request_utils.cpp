@@ -324,7 +324,6 @@ void ov::npuw::util::copy_per_layer_inputs_chunk_to_right(const ov::SoPtr<ov::IT
                         src->get_byte_size(),
                         ", dst_bytes=",
                         dst->get_byte_size());
-        copy_tensor_elements(src, dst, 0, 0, 0);
         return;
     }
 
