@@ -80,6 +80,7 @@ DecoderConfig::DecoderConfig(const DecoderParameters& p, const GgufWeightTable& 
     };
     OPENVINO_ASSERT(valid_layer_count(p.layers.size()) && valid_layer_count(kv_heads_per_layer.size()) &&
                         valid_layer_count(p.attention.sliding_layers.size()) &&
+                        valid_layer_count(p.attention.rope_layers.size()) &&
                         valid_layer_count(p.hybrid.recurrent_layers.size()),
                     "[GGUF] per-layer settings must describe every decoder layer");
     rms_eps = p.normalization.epsilon;
@@ -93,6 +94,30 @@ DecoderConfig::DecoderConfig(const DecoderParameters& p, const GgufWeightTable& 
     OPENVINO_ASSERT(!embedding_model || (pooling_type >= 0 && pooling_type <= 3),
                     "[GGUF] unsupported embedding pooling type: ",
                     pooling_type);
+    classifier_head = p.classifier_head && !embedding_model && has("cls.output.weight");
+    if (classifier_head) {
+        // Only the sequence-classification form is supported: labelled class scores read at the last token.
+        OPENVINO_ASSERT(pooling_type == 3 && !p.classifier_labels.empty(),
+                        "[GGUF] cls.output requires LAST pooling and classifier.output_labels; "
+                        "embedding projections are not supported");
+        const auto& shape = weights.at("cls.output.weight").shape;
+        OPENVINO_ASSERT(shape.size() == 2 && shape[1] == static_cast<size_t>(n_embd) && shape[0] > 0,
+                        "[GGUF] cls.output.weight must be [outputs, embedding_length]");
+        classifier_outputs = static_cast<int>(shape[0]);
+        OPENVINO_ASSERT(p.classifier_outputs == 0 || p.classifier_outputs == classifier_outputs,
+                        "[GGUF] embedding_length_out ",
+                        p.classifier_outputs,
+                        " does not match the ",
+                        classifier_outputs,
+                        " cls.output rows");
+        OPENVINO_ASSERT(p.classifier_labels.size() == shape[0],
+                        "[GGUF] classifier.output_labels must name every cls.output row");
+        if (has("cls.output.bias")) {
+            const auto& bias = weights.at("cls.output.bias").shape;
+            OPENVINO_ASSERT(bias.size() == 1 && bias[0] == shape[0], "[GGUF] cls.output.bias must be [outputs]");
+        }
+        classifier_labels = p.classifier_labels;
+    }
     qk_norm_after_rope = p.normalization.qk_after_rope;
     post_norm_only = p.normalization.post_only;
     has_v_norm = p.normalization.value_norm;
@@ -117,6 +142,7 @@ DecoderConfig::DecoderConfig(const DecoderParameters& p, const GgufWeightTable& 
     expert_groups = std::max(1, p.experts.groups);
     expert_groups_used = std::max(1, p.experts.groups_used);
     moe_sigmoid_gating = p.experts.routing == ExpertRouting::Sigmoid;
+    moe_rescale_down_input = p.experts.rescale_down_input;
     expert_weights_scale = p.experts.weights_scale;
     expert_weights_norm = p.experts.normalize_weights;
     embedding_scale = p.scales.embedding;
@@ -158,7 +184,8 @@ DecoderConfig::DecoderConfig(const DecoderParameters& p, const GgufWeightTable& 
     if (rope_config.ext_factor != 0.0f && yarn_log_mul != 0.0f && rope_config.freq_scale < 1.0f) {
         const float magnitude = 1.0f + 0.1f * yarn_log_mul * std::log(1.0f / rope_config.freq_scale);
         rope_config.attn_factor /= magnitude;
-        rope_config_swa.attn_factor /= magnitude;
+        if (rope_config_swa.ext_factor != 0.0f)
+            rope_config_swa.attn_factor /= magnitude;
     }
     rope_op_case = p.attention.rope_mode == RopeMode::Interleaved ? ROPE_OP_CASE_IMROPE
                    : p.attention.rope_mode == RopeMode::Neox      ? ROPE_OP_CASE_NEOX
@@ -211,6 +238,12 @@ DecoderConfig::DecoderConfig(const DecoderParameters& p, const GgufWeightTable& 
                          : attention_scale != 0.0f ? attention_scale
                                                    : 1.0f / std::sqrt(static_cast<float>(layer.head_size));
         layer.rope = o && o->rope ? *o->rope : layer.swa ? rope_config_swa : rope_config;
+        layer.rope_enabled =
+            o && o->rope_enabled ? *o->rope_enabled
+            : rope_on_swa_only || rope_skip_period > 0
+                ? (!rope_on_swa_only || layer.swa) && (rope_skip_period == 0 || (il + 1) % rope_skip_period != 0)
+            : !p.attention.rope_layers.empty() ? p.attention.rope_layers.at(il) != 0
+                                               : true;
         layer.moe = o && o->experts ? *o->experts : is_moe && il >= dense_lead && (il + 1) % moe_layer_step == 0;
         layer.recurrent = o && o->recurrent                    ? *o->recurrent
                           : !gated_delta_net                   ? false
