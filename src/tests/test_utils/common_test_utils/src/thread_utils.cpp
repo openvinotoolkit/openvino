@@ -14,6 +14,9 @@
 #include "openvino/util/stack_util.hpp"
 
 #ifdef _WIN32
+#    ifndef NOMINMAX
+#        define NOMINMAX
+#    endif
 #    include <process.h>
 #    include <windows.h>
 #else
