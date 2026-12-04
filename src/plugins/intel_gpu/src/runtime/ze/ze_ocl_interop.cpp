@@ -296,7 +296,7 @@ cl_mem ze_ocl_interop::create_cl_buffer(void* usm_ptr, const ocl_buffer_args& ar
 }
 
 cl_mem ze_ocl_interop::create_cl_image(ze_image_handle_t image, const ocl_image_args& args) {
-    cl_mem_properties properties[] = {CL_L0_IMAGE_HANDLE, reinterpret_cast<cl_mem_properties>(image), 0, 0};
+    cl_mem_properties properties[] = {CL_L0_IMAGE_HANDLE, reinterpret_cast<cl_mem_properties>(image), CL_L0_IMAGE_LIST_END_HANDLE, 0};
     cl_int error;
     cl_mem converted_mem = clCreateImageWithProperties(args.context, properties, args.flags, &args.format, &args.desc, nullptr, &error);
     expect_success(error, converted_mem, "[GPU] Attempt to create CL image from ZE image failed");
