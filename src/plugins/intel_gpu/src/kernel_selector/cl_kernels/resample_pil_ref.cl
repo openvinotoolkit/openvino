@@ -119,25 +119,25 @@ KERNEL (resample_horizontal_gpu_ref)(  __global INPUT0_TYPE* input
 #if BATCH_IS_HORIZONTAL_AXIS == 1
         int b_no_padding = horizontal_dim + horizontal_min - BEGIN_PADDING_BATCH;
 #else // BATCH_IS_HORIZONTAL_AXIS == 1
-        int b_no_padding = b + BATCH_HORIZONTAL_OFFSET - BEGIN_PADDING_BATCH;
+        int b_no_padding = b - BEGIN_PADDING_BATCH;
 #endif // BATCH_IS_HORIZONTAL_AXIS == 1
 
 #if FEATURE_IS_HORIZONTAL_AXIS == 1
         int f_no_padding = horizontal_dim + horizontal_min - BEGIN_PADDING_FEATURE;
 #else // FEATURE_IS_HORIZONTAL_AXIS == 1
-        int f_no_padding = f + FEATURE_HORIZONTAL_OFFSET - BEGIN_PADDING_FEATURE;
+        int f_no_padding = f - BEGIN_PADDING_FEATURE;
 #endif // FEATURE_IS_HORIZONTAL_AXIS == 1
 
 #if Y_IS_HORIZONTAL_AXIS == 1
         int y_no_padding = horizontal_dim + horizontal_min + INPUT_OFFSET - BEGIN_PADDING_Y;
 #else // Y_IS_HORIZONTAL_AXIS == 1
-        int y_no_padding = y + Y_HORIZONTAL_OFFSET - BEGIN_PADDING_Y;
+        int y_no_padding = y - BEGIN_PADDING_Y;
 #endif // Y_IS_HORIZONTAL_AXIS == 1
 
 #if X_IS_HORIZONTAL_AXIS == 1
         int x_no_padding = horizontal_dim + horizontal_min - BEGIN_PADDING_X;
 #else // X_IS_HORIZONTAL_AXIS == 1
-        int x_no_padding = x + X_HORIZONTAL_OFFSET - BEGIN_PADDING_X;
+        int x_no_padding = x - BEGIN_PADDING_X;
 #endif // X_IS_HORIZONTAL_AXIS == 1
         if (b_no_padding >= 0 && b_no_padding < INPUT0_BATCH_NUM &&
             f_no_padding >= 0 && f_no_padding < INPUT0_FEATURE_NUM &&
