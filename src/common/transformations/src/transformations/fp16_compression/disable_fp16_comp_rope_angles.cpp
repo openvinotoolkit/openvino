@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <unordered_map>
@@ -28,7 +29,11 @@
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/select.hpp"
 #include "openvino/op/sin.hpp"
+#include "openvino/op/slice.hpp"
+#include "openvino/op/split.hpp"
+#include "openvino/op/strided_slice.hpp"
 #include "openvino/op/subtract.hpp"
+#include "openvino/op/tile.hpp"
 #include "openvino/op/transpose.hpp"
 #include "openvino/op/unsqueeze.hpp"
 #include "openvino/op/util/binary_elementwise_arithmetic.hpp"
@@ -38,6 +43,7 @@
 #include "openvino/op/util/read_value_base.hpp"
 #include "openvino/op/util/squeeze_base.hpp"
 #include "openvino/op/util/unary_elementwise_arithmetic.hpp"
+#include "openvino/op/variadic_split.hpp"
 #include "transformations/rt_info/disable_precision_conversion.hpp"
 #include "transformations/utils/utils.hpp"
 
@@ -45,18 +51,9 @@ namespace v0 = ov::op::v0;
 namespace v1 = ov::op::v1;
 namespace v4 = ov::op::v4;
 namespace v7 = ov::op::v7;
+namespace v8 = ov::op::v8;
 
 namespace {
-
-// One angle table to keep in f32: the Sin or Cos, the nodes from the positions to its input, and the frequencies and
-// float positions, whose producers are kept too (see collect_producers)
-struct AngleChain {
-    std::shared_ptr<ov::Node> trig;
-    std::vector<std::shared_ptr<ov::Node>> nodes;
-    std::vector<ov::Output<ov::Node>> producer_roots;
-    // an angle operation of the table has no integer positions
-    bool float_positions = false;
-};
 
 // a Constant, or its decompression Convert (e.g. f16 -> f32)
 bool is_constant(const ov::Output<ov::Node>& output) {
@@ -95,52 +92,46 @@ std::optional<size_t> constant_op_data_input(const std::shared_ptr<ov::Node>& no
     return first ? 1 : 0;
 }
 
-// Follows the shape operations from an input of an angle operation up to the Convert of integer positions to f32, and
-// appends them with the Convert to nodes. Returns false, appending nothing, when there is no such Convert.
-bool collect_integer_positions(const ov::Output<ov::Node>& input, std::vector<std::shared_ptr<ov::Node>>& nodes) {
-    std::vector<std::shared_ptr<ov::Node>> path;
-    auto node = input.get_node_shared_ptr();
-    while (is_shape_op(node)) {
-        path.push_back(node);
-        node = node->get_input_node_shared_ptr(0);
+// Whether a node is integer positions: a Convert of integers to f32, or a shape operation of integer positions, given
+// integer_positions, the integer positions before it in topological order
+bool is_integer_positions(const std::shared_ptr<ov::Node>& node,
+                          const std::unordered_set<ov::Node*>& integer_positions) {
+    if (is_shape_op(node)) {
+        return integer_positions.count(node->get_input_node_ptr(0)) != 0;
     }
-    if (!ov::is_type<v0::Convert>(node) || !node->get_input_element_type(0).is_integral_number() ||
-        node->get_output_element_type(0) != ov::element::f32) {
-        return false;
-    }
-    path.push_back(node);
-    nodes.insert(nodes.end(), path.begin(), path.end());
-    return true;
+    return ov::is_type<v0::Convert>(node) && node->get_input_element_type(0).is_integral_number() &&
+           node->get_output_element_type(0) == ov::element::f32;
 }
 
 bool is_float_range(const std::shared_ptr<ov::Node>& node) {
     return ov::is_type_any_of<v0::Range, v4::Range>(node) && node->get_output_element_type(0).is_real();
 }
 
-// the end of a producer walk: Parameters and ReadValues are not converted, and Constants are kept as inputs of a kept
-// node
+// the end of a producer walk: Parameters and ReadValues (model inputs and states) are not marked, their precision is
+// left to ConvertPrecision, and Constants are kept as inputs of a kept node
 bool is_leaf(const ov::Output<ov::Node>& output) {
     return is_constant(output) || ov::is_type_any_of<v0::Parameter, ov::op::util::ReadValueBase>(output.get_node());
 }
 
 // Whether the producer walk follows a node up to leaves (see collect_producers), given followed, the followed nodes
-// before it in topological order: a leaf, a float Range, or a Convert, Select, Gather, Concat, shape or elementwise
-// operation whose floating-point inputs are all followed
+// before it in topological order: a leaf, a float Range, or a Convert, Select, data movement (Gather, Slice,
+// StridedSlice, Split, VariadicSplit, Tile, Concat, shape operation) or elementwise operation whose floating-point
+// inputs are all followed
 bool is_followed(const std::shared_ptr<ov::Node>& node, const std::unordered_set<ov::Node*>& followed) {
     if ((node->get_output_size() == 1 && is_leaf(node->output(0))) || is_float_range(node)) {
         return true;
     }
-    if (!ov::is_type_any_of<v0::Convert,
-                            v1::Select,
-                            ov::op::util::GatherBase,
-                            v0::Concat,
-                            v1::Reshape,
-                            v0::Unsqueeze,
-                            ov::op::util::SqueezeBase,
-                            v1::Transpose,
-                            ov::op::util::BroadcastBase,
-                            ov::op::util::BinaryElementwiseArithmetic,
-                            ov::op::util::UnaryElementwiseArithmetic>(node)) {
+    if (!is_shape_op(node) && !ov::is_type_any_of<v0::Convert,
+                                                  v1::Select,
+                                                  ov::op::util::GatherBase,
+                                                  v1::StridedSlice,
+                                                  v8::Slice,
+                                                  v1::Split,
+                                                  v1::VariadicSplit,
+                                                  v0::Tile,
+                                                  v0::Concat,
+                                                  ov::op::util::BinaryElementwiseArithmetic,
+                                                  ov::op::util::UnaryElementwiseArithmetic>(node)) {
         return false;
     }
     const auto inputs = node->input_values();
@@ -150,13 +141,13 @@ bool is_followed(const std::shared_ptr<ov::Node>& node, const std::unordered_set
 }
 
 // Collects the producers of the frequencies (and of float positions) when their floating-point inputs all come from
-// leaves through Convert, Select, Gather, Concat, shape or elementwise operations, so that they are kept with the chain
-// (e.g. Phi-3 LongRoPE selects long or short scaling factors with torch.where). The walk follows the floating-point
-// inputs only (not a condition, indices or a target shape), so a Convert of integers ends it. The leaves are not
-// returned. A float Range is returned, and only its followed inputs are walked: its scalar start, stop and step stay
-// exact, and an input that the walk cannot follow leaves out only its own producers. Returns only the producers not in
-// visited, and adds them to it, so that the walks of all chains return each producer once.
-// Returns no producer when the output is not followed (see is_followed).
+// leaves through Convert, Select, data movement or elementwise operations (see is_followed), so that they are kept with
+// the table (e.g. Phi-3 LongRoPE selects long or short scaling factors with torch.where). The walk goes up the followed
+// floating-point inputs only (not a condition, indices or a target shape), so a Convert of integers ends it. The
+// floating-point inputs of a followed node are all followed (see is_followed), except for a float Range: it is
+// returned, its scalar start, stop and step stay exact, and an input that is not followed leaves out only its own
+// producers. The leaves are not returned. Returns only the producers not in visited, and adds them to it, so that the
+// walks of all roots return each producer once. Returns no producer when the output is not followed.
 std::vector<std::shared_ptr<ov::Node>> collect_producers(const ov::Output<ov::Node>& output,
                                                          const std::unordered_set<ov::Node*>& followed,
                                                          std::unordered_set<ov::Node*>& visited) {
@@ -173,9 +164,8 @@ std::vector<std::shared_ptr<ov::Node>> collect_producers(const ov::Output<ov::No
             continue;
         }
         nodes.push_back(node);
-        const bool float_range = is_float_range(node);
         for (const auto& input : node->input_values()) {
-            if (input.get_element_type().is_real() && (!float_range || followed.count(input.get_node()) != 0)) {
+            if (input.get_element_type().is_real() && followed.count(input.get_node()) != 0) {
                 to_visit.push_back(input);
             }
         }
@@ -183,72 +173,112 @@ std::vector<std::shared_ptr<ov::Node>> collect_producers(const ov::Output<ov::No
     return nodes;
 }
 
-// Whether a node leads to angles (see collect_table), given tables, the nodes before it in topological order that do
-bool is_table(const std::shared_ptr<ov::Node>& node, const std::unordered_set<ov::Node*>& tables) {
+// a node that leads to angles (see collect_table)
+struct Table {
+    // an angle operation, else a Concat, shape operation or constant scale or offset of tables
+    bool angle;
+    // whether it reaches an angle operation of float positions (no input is integer positions, see
+    // is_integer_positions)
+    bool float_positions;
+    // the table root: the node reached from it through shape operations
+    ov::Node* root;
+};
+
+// The table of a node, given tables, the tables before it in topological order, or nothing when the node does not
+// lead to angles
+std::optional<Table> table_of(const std::shared_ptr<ov::Node>& node,
+                              const std::unordered_map<ov::Node*, Table>& tables,
+                              const std::unordered_set<ov::Node*>& integer_positions) {
+    const auto table = [&](ov::Node* input) -> const Table* {
+        const auto it = tables.find(input);
+        return it == tables.end() ? nullptr : &it->second;
+    };
     if (ov::is_type<v0::Concat>(node)) {
-        const auto inputs = node->input_values();
-        return std::all_of(inputs.begin(), inputs.end(), [&](const ov::Output<ov::Node>& input) {
-            return tables.count(input.get_node()) != 0;
-        });
+        bool float_positions = false;
+        for (const auto& input : node->input_values()) {
+            const auto input_table = table(input.get_node());
+            if (!input_table) {
+                return std::nullopt;
+            }
+            float_positions |= input_table->float_positions;
+        }
+        return Table{false, float_positions, node.get()};
     }
     if (is_shape_op(node)) {
-        return tables.count(node->get_input_node_ptr(0)) != 0;
+        const auto data_table = table(node->get_input_node_ptr(0));
+        return data_table ? std::optional<Table>(Table{false, data_table->float_positions, data_table->root})
+                          : std::nullopt;
     }
-    const auto data_input = constant_op_data_input(node);
-    return (data_input && tables.count(node->get_input_node_ptr(*data_input)) != 0) || is_angle_op(node);
+    if (const auto data_input = constant_op_data_input(node)) {
+        if (const auto data_table = table(node->get_input_node_ptr(*data_input))) {
+            return Table{false, data_table->float_positions, node.get()};
+        }
+    }
+    if (!is_angle_op(node)) {
+        return std::nullopt;
+    }
+    const auto inputs = node->input_values();
+    const bool float_positions = std::none_of(inputs.begin(), inputs.end(), [&](const ov::Output<ov::Node>& input) {
+        return integer_positions.count(input.get_node()) != 0;
+    });
+    return Table{true, float_positions, node.get()};
 }
 
 // Follows the table from the input of the Sin/Cos up to the angle operations (MatMul, Multiply or Einsum) through
 // shape operations, Concats whose every input leads to angles, and constant scales and offsets (an Add, Subtract,
 // Multiply or Divide with a Constant, e.g. 2 * pi * (coords @ G) in SAM or the LTX-Video offset). A Multiply with a
 // Constant is the angle operation itself when its other input does not lead to angles (positions * inv_freq). The
-// positions are integer when an input of the angle operation is a Convert of integers to f32 behind shape operations;
-// the other input is then the frequencies. Otherwise the positions are float. The inputs other than integer positions
-// are the producer roots of the chain. The node must lead to angles (see is_table).
-void collect_table(const std::shared_ptr<ov::Node>& node,
-                   AngleChain& chain,
+// positions are integer when an input of the angle operation is a Convert of integers to f32 behind shape operations
+// (see is_integer_positions); the other input is then the frequencies. Otherwise the positions are float. The inputs
+// other than integer positions are the producer roots of the table. The input must lead to angles (see table_of).
+// Appends to nodes the table nodes and integer positions not in visited, and adds them to it, so that the walks of all
+// tables collect each node once.
+void collect_table(const std::shared_ptr<ov::Node>& input,
+                   const std::unordered_map<ov::Node*, Table>& tables,
+                   const std::unordered_set<ov::Node*>& integer_positions,
                    std::unordered_set<ov::Node*>& visited,
-                   const std::unordered_set<ov::Node*>& tables) {
-    if (!visited.insert(node.get()).second) {
-        return;
-    }
-    chain.nodes.push_back(node);
-    if (ov::is_type<v0::Concat>(node)) {
-        for (const auto& input : node->input_values()) {
-            collect_table(input.get_node_shared_ptr(), chain, visited, tables);
+                   std::vector<std::shared_ptr<ov::Node>>& nodes,
+                   std::vector<ov::Output<ov::Node>>& producer_roots) {
+    std::vector<std::shared_ptr<ov::Node>> to_visit{input};
+    while (!to_visit.empty()) {
+        const auto node = to_visit.back();
+        to_visit.pop_back();
+        if (!visited.insert(node.get()).second) {
+            continue;
         }
-        return;
-    }
-    if (is_shape_op(node)) {
-        collect_table(node->get_input_node_shared_ptr(0), chain, visited, tables);
-        return;
-    }
-    const auto data_input = constant_op_data_input(node);
-    if (data_input && tables.count(node->get_input_node_ptr(*data_input)) != 0) {
-        collect_table(node->get_input_node_shared_ptr(*data_input), chain, visited, tables);
-        return;
-    }
-    size_t positions_input = node->get_input_size();
-    for (size_t i = 0; i < node->get_input_size() && positions_input == node->get_input_size(); ++i) {
-        if (collect_integer_positions(node->input_value(i), chain.nodes)) {
-            positions_input = i;
+        nodes.push_back(node);
+        if (!tables.at(node.get()).angle) {
+            // the inputs that are tables: all the inputs of a Concat, the data of a shape operation (the other inputs
+            // are integer) or of a constant scale or offset
+            for (const auto& table_input : node->input_values()) {
+                if (tables.count(table_input.get_node()) != 0) {
+                    to_visit.push_back(table_input.get_node_shared_ptr());
+                }
+            }
+            continue;
+        }
+        const auto inputs = node->input_values();
+        const auto positions = std::find_if(inputs.begin(), inputs.end(), [&](const ov::Output<ov::Node>& angle_input) {
+            return integer_positions.count(angle_input.get_node()) != 0;
+        });
+        for (auto it = inputs.begin(); it != inputs.end(); ++it) {
+            if (it != positions) {
+                producer_roots.push_back(*it);
+            }
+        }
+        if (positions == inputs.end()) {
+            continue;
+        }
+        // the integer positions are a path of shape operations up to the Convert: the path above a visited node is
+        // visited too
+        for (auto path = positions->get_node_shared_ptr(); visited.insert(path.get()).second;
+             path = path->get_input_node_shared_ptr(0)) {
+            nodes.push_back(path);
+            if (!is_shape_op(path)) {
+                break;
+            }
         }
     }
-    chain.float_positions |= positions_input == node->get_input_size();
-    for (size_t i = 0; i < node->get_input_size(); ++i) {
-        if (i != positions_input) {
-            chain.producer_roots.push_back(node->input_value(i));
-        }
-    }
-}
-
-// the node reached from the input of the Sin/Cos through shape operations
-ov::Node* table_root(const std::shared_ptr<ov::Node>& trig) {
-    auto node = trig->get_input_node_shared_ptr(0);
-    while (is_shape_op(node)) {
-        node = node->get_input_node_shared_ptr(0);
-    }
-    return node.get();
 }
 
 }  // namespace
@@ -256,12 +286,16 @@ ov::Node* table_root(const std::shared_ptr<ov::Node>& trig) {
 bool ov::pass::DisableFP16CompForRopeAngles::run_on_model(const std::shared_ptr<ov::Model>& model) {
     RUN_ON_MODEL_SCOPE(DisableFP16CompForRopeAngles);
 
-    std::vector<AngleChain> chains;
-    // the Sin and Cos types reading each table root, for the Sin/Cos pair of float positions
-    std::unordered_map<ov::Node*, std::unordered_set<const ov::DiscreteTypeInfo*>> root_trigs;
-    // the nodes that the producer walk follows (see is_followed) and that lead to angles (see is_table), computed once
-    // in topological order
-    std::unordered_set<ov::Node*> followed, tables;
+    // the f32 Sin and Cos reading a table and not rejected by the callback, with the table they read
+    std::vector<std::pair<std::shared_ptr<ov::Node>, Table>> trigs;
+    // for each table root, a mask of the f32 Sin (1) and Cos (2) reading its tables, callback rejections included, for
+    // the Sin/Cos pair of float positions
+    constexpr uint8_t sin_bit = 1, cos_bit = 2;
+    std::unordered_map<ov::Node*, uint8_t> root_trigs;
+    // computed once in topological order: the nodes that the producer walk follows (see is_followed), the integer
+    // positions (see is_integer_positions), and the nodes that lead to angles (see table_of)
+    std::unordered_set<ov::Node*> followed, integer_positions;
+    std::unordered_map<ov::Node*, Table> tables;
     for (const auto& node : model->get_ordered_ops()) {
         // the bodies of If, Loop and TensorIterator are separate models, which ConvertPrecision converts too
         const auto multi_subgraph = ov::as_type_ptr<ov::op::util::MultiSubGraphOp>(node);
@@ -271,34 +305,42 @@ bool ov::pass::DisableFP16CompForRopeAngles::run_on_model(const std::shared_ptr<
         if (is_followed(node, followed)) {
             followed.insert(node.get());
         }
-        if (is_table(node, tables)) {
-            tables.insert(node.get());
+        if (is_integer_positions(node, integer_positions)) {
+            integer_positions.insert(node.get());
+        }
+        if (const auto table = table_of(node, tables, integer_positions)) {
+            tables.emplace(node.get(), *table);
         }
         if (!ov::is_type_any_of<v0::Sin, v0::Cos>(node) || node->get_output_element_type(0) != element::f32) {
             continue;
         }
-        root_trigs[table_root(node)].insert(&node->get_type_info());
+        const auto table = tables.find(node->get_input_node_ptr(0));
+        if (table == tables.end()) {
+            continue;
+        }
+        root_trigs[table->second.root] |= ov::is_type<v0::Sin>(node) ? sin_bit : cos_bit;
         if (transformation_callback(node)) {
             continue;
         }
-        if (tables.count(node->get_input_node_ptr(0)) == 0) {
+        trigs.emplace_back(node, table->second);
+    }
+
+    // one table walk for all the kept Sin/Cos, after the pair check: a table shared by several Sin/Cos (e.g. of the
+    // layers) is walked once, and the visited set holds only nodes of kept Sin/Cos, so a skipped one hides none of them
+    std::unordered_set<ov::Node*> visited;
+    std::vector<std::shared_ptr<ov::Node>> nodes;
+    std::vector<ov::Output<ov::Node>> producer_roots;
+    for (const auto& [trig, table] : trigs) {
+        // A Sin alone (or a Cos alone) of float values is an activation, e.g. Snake: x + sin(a * x)^2 / a
+        if (table.float_positions && root_trigs.at(table.root) != (sin_bit | cos_bit)) {
             continue;
         }
-        AngleChain chain{node, {}, {}};
-        std::unordered_set<ov::Node*> visited;
-        collect_table(node->get_input_node_shared_ptr(0), chain, visited, tables);
-        chains.push_back(std::move(chain));
+        collect_table(trig->get_input_node_shared_ptr(0), tables, integer_positions, visited, nodes, producer_roots);
+        nodes.push_back(trig);
     }
-    // A Sin alone (or a Cos alone) of float values is an activation, e.g. Snake: x + sin(a * x)^2 / a
-    chains.erase(std::remove_if(chains.begin(),
-                                chains.end(),
-                                [&](const AngleChain& chain) {
-                                    return chain.float_positions && root_trigs[table_root(chain.trig)].size() < 2;
-                                }),
-                 chains.end());
 
     // Marks a node with its floating-point Constant inputs (and their decompression Converts): the marks are not
-    // propagated, so an unmarked Constant would be converted to f16 (inv_freq rounded by up to 2^-11 is 4 rad off at
+    // propagated, so an unmarked Constant would be converted to f16 (inv_freq rounded by up to 2^-12 is 2 rad off at
     // position 8192). A Constant shared with other consumers gets a Convert to f16 for them from
     // AlignMixedFP32FP16Types.
     std::unordered_set<ov::Node*> kept;
@@ -319,16 +361,13 @@ bool ov::pass::DisableFP16CompForRopeAngles::run_on_model(const std::shared_ptr<
             }
         }
     };
-    // one producer walk for the whole model: the producers shared by chains (e.g. the frequencies of a Sin and a Cos,
+    std::for_each(nodes.begin(), nodes.end(), keep);
+    // one producer walk for the whole model: the producers shared by tables (e.g. the frequencies of a Sin and a Cos,
     // or of the layers) are walked once
     std::unordered_set<ov::Node*> producers_visited;
-    for (const auto& chain : chains) {
-        std::for_each(chain.nodes.begin(), chain.nodes.end(), keep);
-        for (const auto& root : chain.producer_roots) {
-            const auto producers = collect_producers(root, followed, producers_visited);
-            std::for_each(producers.begin(), producers.end(), keep);
-        }
-        keep(chain.trig);
+    for (const auto& root : producer_roots) {
+        const auto producers = collect_producers(root, followed, producers_visited);
+        std::for_each(producers.begin(), producers.end(), keep);
     }
     // only rt_info is changed
     return false;

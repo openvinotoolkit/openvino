@@ -5,6 +5,7 @@
 
 #include <cmath>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -41,11 +42,16 @@
 #include "openvino/op/select.hpp"
 #include "openvino/op/shape_of.hpp"
 #include "openvino/op/sin.hpp"
+#include "openvino/op/slice.hpp"
+#include "openvino/op/split.hpp"
 #include "openvino/op/squeeze.hpp"
+#include "openvino/op/strided_slice.hpp"
 #include "openvino/op/subtract.hpp"
+#include "openvino/op/tile.hpp"
 #include "openvino/op/transpose.hpp"
 #include "openvino/op/unsqueeze.hpp"
 #include "openvino/op/util/multi_subgraph_base.hpp"
+#include "openvino/op/variadic_split.hpp"
 #include "openvino/pass/constant_folding.hpp"
 #include "openvino/pass/manager.hpp"
 #include "transformations/common_optimizations/fuse_rotary_positional_embeddings.hpp"
@@ -640,6 +646,21 @@ TEST_F(DisableFP16CompForRopeAnglesTest, SkipsSinOnlyWithFloatPositions) {
     auto snake =
         std::make_shared<v1::Add>(x, std::make_shared<v1::Divide>(std::make_shared<v1::Multiply>(sin, sin), alpha));
     model = std::make_shared<ov::Model>(ov::OutputVector{snake}, ov::ParameterVector{x});
+}
+
+// Two Sins of float values (one behind a shape operation, so both have the same table root), and two Cos of other
+// float values: no root feeds both a Sin and a Cos, so these are activations, left untouched.
+TEST_F(DisableFP16CompForRopeAnglesTest, SkipsTwoSinsOrTwoCosWithFloatPositions) {
+    auto x = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{1, -1, 1});
+    auto sin_angles =
+        std::make_shared<v1::Multiply>(x,
+                                       v0::Constant::create(ov::element::f32, ov::Shape{1, 1, half_dim}, inv_freq()));
+    auto sin = std::make_shared<v0::Sin>(sin_angles);
+    auto unsqueezed_sin = std::make_shared<v0::Sin>(std::make_shared<v0::Unsqueeze>(sin_angles, i64_constant({0})));
+    auto cos_angles = std::make_shared<v1::Multiply>(x, filled_constant(ov::element::f32, {1, 1, half_dim}, 0.5f));
+    auto cos = std::make_shared<v0::Cos>(cos_angles);
+    auto other_cos = std::make_shared<v0::Cos>(cos_angles);
+    model = std::make_shared<ov::Model>(ov::OutputVector{sin, unsqueezed_sin, cos, other_cos}, ov::ParameterVector{x});
 }
 
 // Concat of two different tensors is not the duplicated RoPE table: left untouched.
@@ -1740,24 +1761,21 @@ TEST_F(DisableFP16CompForRopeAnglesTest, MarksRangeInputSharedWithUnfollowedSibl
     model_ref = getModel(true);
 }
 
-// Float positions doubled, tripled and concatenated with a model input at each level:
-// table_k = Concat(table_{k-1} * 2, table_{k-1} * 3, x_k), then angles = table * 0.5 -> Sin, Cos. Every level is kept
-// with its Constants; the model inputs are not marked. Retrying the walk below each constant Multiply would walk the
-// first level 2^levels times.
-TEST_F(DisableFP16CompForRopeAnglesTest, MarksConcatsSharingInputsOnce) {
+// Float positions doubled, tripled and concatenated at each level: table_k = Concat(table_{k-1} * 2, table_{k-1} * 3),
+// then angles = table * 0.5 -> Sin, Cos. Every Concat input leads to angles, so the whole DAG is one table, walked from
+// the Sin/Cos: every level is kept with its Constants, and the positions, a model input, are not marked. A table walk
+// that revisits the shared inputs would walk the first level 2^levels times.
+TEST_F(DisableFP16CompForRopeAnglesTest, MarksTableConcatsSharingInputsOnce) {
     const auto getModel = [](bool reference) {
         constexpr size_t levels = 30;
         auto positions = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{-1});
         auto q = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{-1});
-        ov::ParameterVector parameters{positions, q};
         ov::NodeVector kept;
         std::shared_ptr<ov::Node> table = positions;
         for (size_t level = 0; level < levels; ++level) {
-            auto x = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{-1});
-            parameters.push_back(x);
             auto doubled = std::make_shared<v1::Multiply>(table, v0::Constant::create(ov::element::f32, {}, {2.0f}));
             auto tripled = std::make_shared<v1::Multiply>(table, v0::Constant::create(ov::element::f32, {}, {3.0f}));
-            table = std::make_shared<v0::Concat>(ov::OutputVector{doubled, tripled, x}, 0);
+            table = std::make_shared<v0::Concat>(ov::OutputVector{doubled, tripled}, 0);
             kept.insert(kept.end(), {doubled, tripled, table});
         }
         auto angles = std::make_shared<v1::Multiply>(table, v0::Constant::create(ov::element::f32, {}, {0.5f}));
@@ -1769,7 +1787,80 @@ TEST_F(DisableFP16CompForRopeAnglesTest, MarksConcatsSharingInputsOnce) {
         }
         auto rotated =
             std::make_shared<v1::Add>(std::make_shared<v1::Multiply>(q, cos), std::make_shared<v1::Multiply>(q, sin));
-        return std::make_shared<ov::Model>(ov::OutputVector{rotated}, parameters);
+        return std::make_shared<ov::Model>(ov::OutputVector{rotated}, ov::ParameterVector{positions, q});
+    };
+    model = getModel(false);
+    model_ref = getModel(true);
+}
+
+// Angles of integer positions read by a Sin alone and, through a Concat with angles of float positions, by another Sin
+// alone. The first Sin reads integer positions only, so it is a RoPE table: it is kept with its angle MatMul and the
+// positions Convert. The second Sin, without a Cos, reaches float positions through the Concat: an activation, so its
+// Concat and float angles are not marked. The angles of integer positions are kept although the skipped table reaches
+// them too. The graph is built twice, with the outputs in either order, so that either Sin comes first in topological
+// order.
+TEST_F(DisableFP16CompForRopeAnglesTest, MarksAcceptedTableSharingSkippedTable) {
+    const auto getModel = [](bool reference) {
+        ov::ParameterVector parameters;
+        ov::OutputVector outputs;
+        for (bool skipped_first : {true, false}) {
+            auto position_ids = std::make_shared<v0::Parameter>(ov::element::i64, ov::PartialShape{half_dim, -1});
+            auto x = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{half_dim, half_dim});
+            auto convert = std::make_shared<v0::Convert>(position_ids, ov::element::f32);
+            auto integer_angles = std::make_shared<v0::MatMul>(x, convert);
+            auto float_angles = std::make_shared<v0::MatMul>(x, x);
+            auto concat = std::make_shared<v0::Concat>(ov::OutputVector{integer_angles, float_angles}, -1);
+            auto skipped = std::make_shared<v0::Sin>(concat);
+            auto accepted = std::make_shared<v0::Sin>(integer_angles);
+            if (reference) {
+                keep_all({convert, integer_angles, accepted});
+            }
+            // the cone of the later output comes first in topological order
+            if (skipped_first) {
+                outputs.insert(outputs.end(), {accepted, skipped});
+            } else {
+                outputs.insert(outputs.end(), {skipped, accepted});
+            }
+            parameters.insert(parameters.end(), {position_ids, x});
+        }
+        return std::make_shared<ov::Model>(outputs, parameters);
+    };
+    model = getModel(false);
+    model_ref = getModel(true);
+}
+
+// Angles of float positions read by a Sin and a Cos, a RoPE table kept in f32, and, through a Concat with angles of
+// integer positions, by another Sin alone. That Sin, without a Cos, reaches float positions (the shared angles), an
+// activation: its Concat, the angles of integer positions and their Convert are not marked, although the Concat also
+// reads integer positions. The graph is built twice, with the outputs in either order, so that either table comes first
+// in topological order.
+TEST_F(DisableFP16CompForRopeAnglesTest, SkipsSinOnlyWithFloatAngleSharedWithAcceptedChain) {
+    const auto getModel = [](bool reference) {
+        ov::ParameterVector parameters;
+        ov::OutputVector outputs;
+        for (bool accepted_first : {true, false}) {
+            auto position_ids = std::make_shared<v0::Parameter>(ov::element::i64, ov::PartialShape{half_dim, -1});
+            auto x = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{half_dim, half_dim});
+            auto convert = std::make_shared<v0::Convert>(position_ids, ov::element::f32);
+            auto integer_angles = std::make_shared<v0::MatMul>(x, convert);
+            auto float_angles = std::make_shared<v0::MatMul>(x, x);
+            auto sin = std::make_shared<v0::Sin>(float_angles);
+            auto cos = std::make_shared<v0::Cos>(float_angles);
+            auto accepted = std::make_shared<v1::Add>(sin, cos);
+            auto concat = std::make_shared<v0::Concat>(ov::OutputVector{integer_angles, float_angles}, -1);
+            auto skipped = std::make_shared<v0::Sin>(concat);
+            if (reference) {
+                keep_all({float_angles, sin, cos});
+            }
+            // the cone of the later output comes first in topological order
+            if (accepted_first) {
+                outputs.insert(outputs.end(), {skipped, accepted});
+            } else {
+                outputs.insert(outputs.end(), {accepted, skipped});
+            }
+            parameters.insert(parameters.end(), {position_ids, x});
+        }
+        return std::make_shared<ov::Model>(outputs, parameters);
     };
     model = getModel(false);
     model_ref = getModel(true);
@@ -1834,6 +1925,282 @@ TEST_F(DisableFP16CompForRopeAnglesTest, MarksFloatSinCosThroughSeparateShapeOps
         auto rotated =
             std::make_shared<v1::Add>(std::make_shared<v1::Multiply>(q, cos), std::make_shared<v1::Multiply>(q, sin));
         return std::make_shared<ov::Model>(ov::OutputVector{rotated}, ov::ParameterVector{positions, q});
+    };
+    model = getModel(false);
+    model_ref = getModel(true);
+}
+
+// LTX-Video angles in an IR compressed to f16 (the ovc default): the frequencies and the offset are f16 Constants
+// read through decompression Converts to f32. A decompressed Constant is a constant, so the Add is a constant offset of
+// the angles: the angles are kept with the Constants and their decompression Converts (the marks are listed one by one,
+// not through keep).
+TEST_F(DisableFP16CompForRopeAnglesTest, MarksCompressedConstantOffset) {
+    const auto getModel = [](bool reference) {
+        auto positions = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{1, -1, 1});
+        auto q = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{1, -1, half_dim});
+        auto compressed_freq = v0::Constant::create(ov::element::f16, ov::Shape{1, 1, half_dim}, inv_freq());
+        auto freq = std::make_shared<v0::Convert>(compressed_freq, ov::element::f32);
+        auto multiply = std::make_shared<v1::Multiply>(positions, freq);
+        auto compressed_offset = v0::Constant::create(ov::element::f16, {}, {-1.0f});
+        auto offset = std::make_shared<v0::Convert>(compressed_offset, ov::element::f32);
+        auto angles = std::make_shared<v1::Add>(multiply, offset);
+        auto sin = std::make_shared<v0::Sin>(angles);
+        auto cos = std::make_shared<v0::Cos>(angles);
+        if (reference) {
+            for (const auto& node :
+                 ov::NodeVector{compressed_freq, freq, multiply, compressed_offset, offset, angles, sin, cos}) {
+                ov::disable_conversion(node, ov::element::f32, ov::element::f16);
+            }
+        }
+        auto rotated =
+            std::make_shared<v1::Add>(std::make_shared<v1::Multiply>(q, cos), std::make_shared<v1::Multiply>(q, sin));
+        return std::make_shared<ov::Model>(ov::OutputVector{rotated}, ov::ParameterVector{positions, q});
+    };
+    model = getModel(false);
+    model_ref = getModel(true);
+}
+
+namespace {
+
+// The operations that move or replicate the float positions without computing on them (e.g. timesteps[:, None],
+// ids[..., a:b], ids.chunk(2), ids.repeat(...))
+enum class PositionsMove { StridedSlice, Slice, Split, VariadicSplit, Tile };
+
+constexpr const char* positions_move_names[] = {"StridedSlice", "Slice", "Split", "VariadicSplit", "Tile"};
+
+// One row of the positions [2, L] (the second for Split, both rows for Tile)
+ov::Output<ov::Node> move_positions(PositionsMove move, const ov::Output<ov::Node>& positions) {
+    const auto axis = v0::Constant::create(ov::element::i64, {}, {0});
+    switch (move) {
+    case PositionsMove::StridedSlice:
+        return std::make_shared<v1::StridedSlice>(positions,
+                                                  i64_constant({0, 0}),
+                                                  i64_constant({1, 0}),
+                                                  i64_constant({1, 1}),
+                                                  std::vector<int64_t>{0, 1},
+                                                  std::vector<int64_t>{0, 1})
+            ->output(0);
+    case PositionsMove::Slice:
+        return std::make_shared<ov::op::v8::Slice>(positions,
+                                                   i64_constant({0}),
+                                                   i64_constant({1}),
+                                                   i64_constant({1}),
+                                                   i64_constant({0}))
+            ->output(0);
+    case PositionsMove::Split:
+        return std::make_shared<v1::Split>(positions, axis, 2)->output(1);
+    case PositionsMove::VariadicSplit:
+        return std::make_shared<v1::VariadicSplit>(positions, axis, i64_constant({1, 1}))->output(0);
+    case PositionsMove::Tile:
+        return std::make_shared<v0::Tile>(positions, i64_constant({1, 1}))->output(0);
+    }
+    OPENVINO_THROW("Unknown positions move");
+}
+
+// Float positions [2, L] -> moved -> Unsqueeze -> * inv_freq -> Sin, Cos -> q * cos + q * sin. The moved positions are
+// producers of the angles, kept with them; the positions, a model input, are not marked. with_other_consumer: the moved
+// positions also feed a Multiply with a model input, which is not marked.
+std::shared_ptr<ov::Model> make_moved_positions_model(PositionsMove move, bool with_other_consumer, bool reference) {
+    auto positions = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{2, -1});
+    auto q = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{-1, -1, half_dim});
+    const auto moved = move_positions(move, positions);
+    auto unsqueeze = std::make_shared<v0::Unsqueeze>(moved, i64_constant({-1}));
+    auto angles =
+        std::make_shared<v1::Multiply>(unsqueeze,
+                                       v0::Constant::create(ov::element::f32, ov::Shape{1, 1, half_dim}, inv_freq()));
+    auto sin = std::make_shared<v0::Sin>(angles);
+    auto cos = std::make_shared<v0::Cos>(angles);
+    if (reference) {
+        keep_all({moved.get_node_shared_ptr(), unsqueeze, angles, sin, cos});
+    }
+    ov::OutputVector outputs{
+        std::make_shared<v1::Add>(std::make_shared<v1::Multiply>(q, cos), std::make_shared<v1::Multiply>(q, sin))};
+    ov::ParameterVector parameters{positions, q};
+    if (with_other_consumer) {
+        auto activations = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{1, -1});
+        outputs.push_back(std::make_shared<v1::Multiply>(moved, activations));
+        parameters.push_back(activations);
+    }
+    return std::make_shared<ov::Model>(outputs, parameters);
+}
+
+class DisableFP16CompForRopeAnglesMovedPositionsTest : public DisableFP16CompForRopeAnglesTest,
+                                                       public testing::WithParamInterface<PositionsMove> {
+public:
+    static std::string getTestCaseName(const testing::TestParamInfo<PositionsMove>& info) {
+        return positions_move_names[static_cast<int>(info.param)];
+    }
+};
+
+}  // namespace
+
+// Float positions sliced, split or tiled in front of the angles: these operations copy positions, so the moved
+// positions are kept in f32 with the angles (in f16, a timestep of 1000 is up to 0.25 off).
+TEST_P(DisableFP16CompForRopeAnglesMovedPositionsTest, MarksMovedFloatPositions) {
+    model = make_moved_positions_model(GetParam(), false, false);
+    model_ref = make_moved_positions_model(GetParam(), false, true);
+}
+
+INSTANTIATE_TEST_SUITE_P(TransformationTests,
+                         DisableFP16CompForRopeAnglesMovedPositionsTest,
+                         testing::Values(PositionsMove::StridedSlice,
+                                         PositionsMove::Slice,
+                                         PositionsMove::Split,
+                                         PositionsMove::VariadicSplit,
+                                         PositionsMove::Tile),
+                         DisableFP16CompForRopeAnglesMovedPositionsTest::getTestCaseName);
+
+// The moved positions also feed another operation: they are kept in f32, and the other consumer is not marked.
+TEST_F(DisableFP16CompForRopeAnglesTest, MarksMovedPositionsWithOtherConsumer) {
+    model = make_moved_positions_model(PositionsMove::Slice, true, false);
+    model_ref = make_moved_positions_model(PositionsMove::Slice, true, true);
+}
+
+// torch.outer(positions[1:], inv_freq): the outer MatMul is the angle operation, kept with the Unsqueezes of both of
+// its inputs, the frequencies and the sliced float positions.
+TEST_F(DisableFP16CompForRopeAnglesTest, MarksMovedPositionsOfOuterMatMul) {
+    const auto getModel = [](bool reference) {
+        auto positions = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{-1});
+        auto q = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{-1, half_dim});
+        auto sliced = std::make_shared<v1::StridedSlice>(positions,
+                                                         i64_constant({1}),
+                                                         i64_constant({0}),
+                                                         i64_constant({1}),
+                                                         std::vector<int64_t>{0},
+                                                         std::vector<int64_t>{1});
+        auto column = std::make_shared<v0::Unsqueeze>(sliced, i64_constant({-1}));
+        auto row =
+            std::make_shared<v0::Unsqueeze>(v0::Constant::create(ov::element::f32, ov::Shape{half_dim}, inv_freq()),
+                                            i64_constant({0}));
+        auto angles = std::make_shared<v0::MatMul>(column, row);
+        auto cos = std::make_shared<v0::Cos>(angles);
+        auto sin = std::make_shared<v0::Sin>(angles);
+        if (reference) {
+            keep_all({sliced, column, row, angles, cos, sin});
+        }
+        auto rotated =
+            std::make_shared<v1::Add>(std::make_shared<v1::Multiply>(q, cos), std::make_shared<v1::Multiply>(q, sin));
+        return std::make_shared<ov::Model>(ov::OutputVector{rotated}, ov::ParameterVector{positions, q});
+    };
+    model = getModel(false);
+    model_ref = getModel(true);
+}
+
+// Integer positions sliced after their Convert to f32 (position_ids.float()[:, -16:]): the Slice is not a shape
+// operation, so the positions count as float, and the Convert and the Slice are kept as their producers (in f16,
+// positions above 2048 are rounded to a multiple of 2 or more).
+TEST_F(DisableFP16CompForRopeAnglesTest, MarksIntegerPositionsSlicedAfterConvert) {
+    const auto getModel = [](bool reference) {
+        auto position_ids = std::make_shared<v0::Parameter>(ov::element::i64, ov::PartialShape{1, -1});
+        auto q = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{1, -1, 2 * half_dim});
+        auto convert = std::make_shared<v0::Convert>(position_ids, ov::element::f32);
+        auto last = std::make_shared<ov::op::v8::Slice>(convert,
+                                                        i64_constant({-16}),
+                                                        i64_constant({std::numeric_limits<int64_t>::max()}),
+                                                        i64_constant({1}),
+                                                        i64_constant({1}));
+        auto unsqueeze = std::make_shared<v0::Unsqueeze>(last, i64_constant({1}));
+        auto matmul =
+            std::make_shared<v0::MatMul>(v0::Constant::create(ov::element::f32, ov::Shape{1, half_dim, 1}, inv_freq()),
+                                         unsqueeze);
+        auto transpose = std::make_shared<v1::Transpose>(matmul, i64_constant({0, 2, 1}));
+        auto concat = std::make_shared<v0::Concat>(ov::OutputVector{transpose, transpose}, -1);
+        auto cos = std::make_shared<v0::Cos>(concat);
+        auto sin = std::make_shared<v0::Sin>(concat);
+        if (reference) {
+            keep_all({convert, last, unsqueeze, matmul, transpose, concat, cos, sin});
+        }
+        auto rotated =
+            std::make_shared<v1::Add>(std::make_shared<v1::Multiply>(q, cos), std::make_shared<v1::Multiply>(q, sin));
+        return std::make_shared<ov::Model>(ov::OutputVector{rotated}, ov::ParameterVector{position_ids, q});
+    };
+    model = getModel(false);
+    model_ref = getModel(true);
+}
+
+// Float positions sliced from a value computed by the network (a LayerNorm): the angles are kept in f32, but the slice
+// of the network value is not followed, so the StridedSlice, its Unsqueeze and the MVN are not marked.
+TEST_F(DisableFP16CompForRopeAnglesTest, SkipsMovedNetworkValues) {
+    const auto getModel = [](bool reference) {
+        auto x = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{1, -1, 8});
+        auto q = std::make_shared<v0::Parameter>(ov::element::f32, ov::PartialShape{1, -1, half_dim});
+        auto mvn =
+            std::make_shared<ov::op::v6::MVN>(x, i64_constant({-1}), true, 1e-5f, ov::op::MVNEpsMode::INSIDE_SQRT);
+        // mvn[..., 0]
+        auto sliced = std::make_shared<v1::StridedSlice>(mvn,
+                                                         i64_constant({0, 0, 0}),
+                                                         i64_constant({0, 0, 1}),
+                                                         i64_constant({1, 1, 1}),
+                                                         std::vector<int64_t>{1, 1, 0},
+                                                         std::vector<int64_t>{1, 1, 0},
+                                                         std::vector<int64_t>{0, 0, 0},
+                                                         std::vector<int64_t>{0, 0, 1});
+        auto unsqueeze = std::make_shared<v0::Unsqueeze>(sliced, i64_constant({-1}));
+        auto angles = std::make_shared<v1::Multiply>(
+            unsqueeze,
+            v0::Constant::create(ov::element::f32, ov::Shape{1, 1, half_dim}, inv_freq()));
+        auto cos = std::make_shared<v0::Cos>(angles);
+        auto sin = std::make_shared<v0::Sin>(angles);
+        if (reference) {
+            keep_all({angles, cos, sin});
+        }
+        auto rotated =
+            std::make_shared<v1::Add>(std::make_shared<v1::Multiply>(q, cos), std::make_shared<v1::Multiply>(q, sin));
+        return std::make_shared<ov::Model>(ov::OutputVector{rotated}, ov::ParameterVector{x, q});
+    };
+    model = getModel(false);
+    model_ref = getModel(true);
+}
+
+// A slice of an embedding read by a Sin alone (an activation of float values) and by a projection: no Sin and Cos pair
+// reads it, so the table of float values is skipped, and the embedding, its Gather and Slice stay unmarked.
+TEST_F(DisableFP16CompForRopeAnglesTest, SkipsMovedEmbeddingWithoutAngleTable) {
+    auto ids = std::make_shared<v0::Parameter>(ov::element::i64, ov::PartialShape{-1});
+    auto embedding = std::make_shared<ov::op::v8::Gather>(filled_constant(ov::element::f32, {1024, 64}, 0.5f),
+                                                          ids,
+                                                          v0::Constant::create(ov::element::i64, {}, {0}));
+    auto sliced = std::make_shared<ov::op::v8::Slice>(embedding,
+                                                      i64_constant({0}),
+                                                      i64_constant({32}),
+                                                      i64_constant({1}),
+                                                      i64_constant({-1}));
+    auto sin = std::make_shared<v0::Sin>(
+        std::make_shared<v1::Multiply>(sliced, filled_constant(ov::element::f32, {32}, 2.0f)));
+    auto projected = std::make_shared<v0::MatMul>(sliced, filled_constant(ov::element::f32, {32, 8}, 0.1f));
+    model = std::make_shared<ov::Model>(ov::OutputVector{sin, projected}, ov::ParameterVector{ids});
+}
+
+// Angles already computed in f16 (an f16 Convert of the positions, f16 frequencies, f16 Sin and Cos): there are no f32
+// angles to keep out of the f32 -> f16 conversion, so nothing is marked.
+TEST_F(DisableFP16CompForRopeAnglesTest, SkipsF16Angles) {
+    const auto r =
+        make_angles(AngleForm::MatMulTranspose, true, ov::PartialShape{1, -1}, AnglesPrecision::ConvertedToF16);
+    model = make_rotation(r, r.cos, r.sin);
+}
+
+// The transformation callback rejects every Sin and Cos: nothing is marked.
+TEST_F(DisableFP16CompForRopeAnglesTest, SkipsSinCosRejectedByCallback) {
+    manager.get_pass_config()->set_callback<ov::pass::DisableFP16CompForRopeAngles>(
+        [](const std::shared_ptr<const ov::Node>&) {
+            return true;
+        });
+    model = make_model(AngleForm::MatMulTranspose, true, ov::PartialShape{1, -1});
+}
+
+// Float positions read by a Sin and a Cos, the Sin rejected by the transformation callback: the rejected Sin is not
+// marked, but it still makes the pair with the Cos, so the Cos is kept with the table it shares with the Sin.
+TEST_F(DisableFP16CompForRopeAnglesTest, MarksCosWithSinRejectedByCallback) {
+    manager.get_pass_config()->set_callback<ov::pass::DisableFP16CompForRopeAngles>(
+        [](const std::shared_ptr<const ov::Node>& node) {
+            return ov::is_type<v0::Sin>(node);
+        });
+    const auto getModel = [](bool reference) {
+        const auto r = make_angles(AngleForm::FloatPositions, true, ov::PartialShape{1, -1});
+        if (reference) {
+            keep_all(r.chain);
+            keep(r.cos);
+        }
+        return make_rotation(r, r.cos, r.sin);
     };
     model = getModel(false);
     model_ref = getModel(true);
