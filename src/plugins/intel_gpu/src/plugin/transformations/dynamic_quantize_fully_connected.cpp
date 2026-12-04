@@ -67,14 +67,11 @@ DynamicQuantizeFullyConnected::DynamicQuantizeFullyConnected(uint64_t group_size
         // Add precomputed_reduction connection, if possible
         if (precomputed_reduction && !is_wei_sub_byte && adj_group_size != UINT64_MAX && adj_group_size > 0 && has_static_wzp) {
             auto weight_zp_shape = m_fc->get_input_partial_shape(4);
-            auto weight_scale_shape = m_fc->get_input_partial_shape(3);
             const bool is_zp_scalar = has_static_wzp && ov::shape_size(m_fc->get_input_shape(4)) == 1;
             const size_t zp_k_axis = weight_zp_shape.size() - (m_fc->get_transpose_b_zp() ? 1 : 2);
-            const size_t scale_k_axis = weight_scale_shape.size() - (m_fc->get_transpose_b_scale() ? 1 : 2);
             const size_t zp_group_count = is_zp_scalar ? 1 : weight_zp_shape[zp_k_axis].get_length();
-            const size_t scale_group_count = weight_scale_shape[scale_k_axis].get_length();
             const size_t wei_zp_group_size = zp_group_count == 0 ? 0 : innermost_size / zp_group_count;
-            const size_t wei_scale_group_size = scale_group_count == 0 ? 0 : innermost_size / scale_group_count;
+            const size_t wei_scale_group_size = DynamicQuantizeFullyConnected::WeightScaleGroupSize(*m_fc, innermost_size);
             const size_t required_group_size = std::min(wei_zp_group_size, wei_scale_group_size);
             if (adj_group_size > required_group_size) {
                 GPU_DEBUG_TAGGED(LOG, "dynquan") << m_fc->get_friendly_name() << " adjusting group_size " << adj_group_size << " to wei_zp_group_size "
@@ -171,6 +168,18 @@ DynamicQuantizeFullyConnected::DynamicQuantizeFullyConnected(uint64_t group_size
     };
     auto m = std::make_shared<ov::pass::pattern::Matcher>(fully_connected_compressed, "DynamicQuantizeFullyConnected");
     this->register_matcher(m, callback);
+}
+
+size_t DynamicQuantizeFullyConnected::WeightScaleGroupSize(const op::FullyConnectedCompressed& fc, size_t k) {
+    const auto& scale_shape = fc.get_input_partial_shape(3);
+    if (scale_shape.rank().is_dynamic() || scale_shape.size() < 2) {
+        return 0;
+    }
+    const auto& groups = scale_shape[scale_shape.size() - (fc.get_transpose_b_scale() ? 1 : 2)];
+    if (groups.is_dynamic() || groups.get_length() == 0) {
+        return 0;
+    }
+    return k / static_cast<size_t>(groups.get_length());
 }
 
 }  // namespace ov::intel_gpu
