@@ -22,7 +22,19 @@ static const std::vector<CPUSpecificParams>& filterSpecificParamsFC() {
     return specificParams;
 }
 
-std::vector<fusingSpecificParams> fusingParamsSet2D_smoke{emptyFusingSpec, fusingBias, fusingRelu, fusingTanh};
+static const std::vector<CPUSpecificParams>& filterSpecificParamsFC_FP32_NoPostOps() {
+#if defined(OV_CPU_WITH_KLEIDIAI)
+    static const std::vector<CPUSpecificParams> specificParams = {
+        ov::with_cpu_arm_sme2() ? CPUSpecificParams{{}, {}, {"kleidiai"}, "kleidiai"}
+                                : CPUSpecificParams{{}, {}, {"acl"}, "acl"}};
+#else
+    static const std::vector<CPUSpecificParams> specificParams = {CPUSpecificParams{{}, {}, {"acl"}, "acl"}};
+#endif
+    return specificParams;
+}
+
+std::vector<fusingSpecificParams> fusingParamsSet2D_smoke_no_postops{emptyFusingSpec, fusingBias};
+std::vector<fusingSpecificParams> fusingParamsSet2D_smoke_postops{fusingRelu, fusingTanh};
 
 const auto testParams2D_smoke =
     ::testing::Combine(::testing::Combine(::testing::ValuesIn(IS2D_smoke()),
@@ -33,9 +45,24 @@ const auto testParams2D_smoke =
                                           ::testing::Values(ov::test::utils::DEVICE_CPU),
                                           ::testing::Values(emptyAdditionalConfig())),
                        ::testing::Values(MatMulNodeType::FullyConnected),
-                       ::testing::ValuesIn(fusingParamsSet2D_smoke),
+                       ::testing::ValuesIn(fusingParamsSet2D_smoke_no_postops),
+                       ::testing::ValuesIn(filterCPUInfo(filterSpecificParamsFC_FP32_NoPostOps())));
+const auto testParams2D_smoke_postops =
+    ::testing::Combine(::testing::Combine(::testing::ValuesIn(IS2D_smoke()),
+                                          ::testing::Values(ElementType::f32),
+                                          ::testing::Values(ElementType::dynamic),
+                                          ::testing::Values(ElementType::dynamic),
+                                          ::testing::Values(utils::InputLayerType::CONSTANT),
+                                          ::testing::Values(ov::test::utils::DEVICE_CPU),
+                                          ::testing::Values(emptyAdditionalConfig())),
+                       ::testing::Values(MatMulNodeType::FullyConnected),
+                       ::testing::ValuesIn(fusingParamsSet2D_smoke_postops),
                        ::testing::ValuesIn(filterCPUInfo(filterSpecificParamsFC())));
 INSTANTIATE_TEST_SUITE_P(smoke_FC_2D, MatMulLayerCPUTest, testParams2D_smoke, MatMulLayerCPUTest::getTestCaseName);
+INSTANTIATE_TEST_SUITE_P(smoke_FC_2D_PostOps,
+                         MatMulLayerCPUTest,
+                         testParams2D_smoke_postops,
+                         MatMulLayerCPUTest::getTestCaseName);
 
 std::vector<fusingSpecificParams> fusingParamsSet2D_smoke_f16{emptyFusingSpec, fusingBias, fusingRelu};
 const auto testParams2D_smoke_f16 = ::testing::Combine(
@@ -54,7 +81,8 @@ INSTANTIATE_TEST_SUITE_P(smoke_FC_2D_f16,
                          testParams2D_smoke_f16,
                          MatMulLayerCPUTest::getTestCaseName);
 
-std::vector<fusingSpecificParams> fusingParamsSet3D_smoke{emptyFusingSpec, fusingBias, fusingRelu, fusingTanh};
+std::vector<fusingSpecificParams> fusingParamsSet3D_smoke_no_postops{emptyFusingSpec, fusingBias};
+std::vector<fusingSpecificParams> fusingParamsSet3D_smoke_postops{fusingRelu, fusingTanh};
 const auto fullyConnectedParams3D_smoke = ::testing::Combine(::testing::ValuesIn(IS3D_smoke()),
                                                              ::testing::Values(ElementType::f32),
                                                              ::testing::Values(ElementType::dynamic),
@@ -71,15 +99,25 @@ const auto fullyConnectedParams3D_smoke_f16 =
                        ::testing::Values(utils::InputLayerType::CONSTANT),
                        ::testing::Values(ov::test::utils::DEVICE_CPU),
                        ::testing::Values(ov::AnyMap({ov::hint::inference_precision(ov::element::f16)})));
-const auto testParams3D_smoke = ::testing::Combine(fullyConnectedParams3D_smoke,
-                                                   ::testing::Values(MatMulNodeType::FullyConnected),
-                                                   ::testing::ValuesIn(fusingParamsSet3D_smoke),
-                                                   ::testing::ValuesIn(filterCPUInfo(filterSpecificParamsFC())));
+const auto testParams3D_smoke =
+    ::testing::Combine(fullyConnectedParams3D_smoke,
+                       ::testing::Values(MatMulNodeType::FullyConnected),
+                       ::testing::ValuesIn(fusingParamsSet3D_smoke_no_postops),
+                       ::testing::ValuesIn(filterCPUInfo(filterSpecificParamsFC_FP32_NoPostOps())));
+const auto testParams3D_smoke_postops =
+    ::testing::Combine(fullyConnectedParams3D_smoke,
+                       ::testing::Values(MatMulNodeType::FullyConnected),
+                       ::testing::ValuesIn(fusingParamsSet3D_smoke_postops),
+                       ::testing::ValuesIn(filterCPUInfo(filterSpecificParamsFC())));
 const auto testParams3D_smoke_f16 = ::testing::Combine(fullyConnectedParams3D_smoke_f16,
                                                        ::testing::Values(MatMulNodeType::FullyConnected),
                                                        ::testing::ValuesIn(fusingParamsSet3D_smoke_f16),
                                                        ::testing::ValuesIn(filterCPUInfo(filterSpecificParamsFC())));
 INSTANTIATE_TEST_SUITE_P(smoke_FC_3D, MatMulLayerCPUTest, testParams3D_smoke, MatMulLayerCPUTest::getTestCaseName);
+INSTANTIATE_TEST_SUITE_P(smoke_FC_3D_PostOps,
+                         MatMulLayerCPUTest,
+                         testParams3D_smoke_postops,
+                         MatMulLayerCPUTest::getTestCaseName);
 INSTANTIATE_TEST_SUITE_P(smoke_FC_3D_f16,
                          MatMulLayerCPUTest,
                          testParams3D_smoke_f16,
@@ -92,7 +130,7 @@ const std::vector<ShapeRelatedParams> IS = {
     {static_shapes_to_test_representation({{1, 2, 32, 120}, {120, 5}}), {true, true}},
 };
 
-std::vector<fusingSpecificParams> fusingParamsSet4D_smoke{emptyFusingSpec, fusingRelu, fusingTanh};
+std::vector<fusingSpecificParams> fusingParamsSet4D_smoke_postops{fusingRelu, fusingTanh};
 
 const auto testParams4D_smoke =
     ::testing::Combine(::testing::Combine(::testing::ValuesIn(IS),
@@ -103,9 +141,24 @@ const auto testParams4D_smoke =
                                           ::testing::Values(ov::test::utils::DEVICE_CPU),
                                           ::testing::Values(emptyAdditionalConfig())),
                        ::testing::Values(MatMulNodeType::FullyConnected),
-                       ::testing::ValuesIn(fusingParamsSet4D_smoke),
+                       ::testing::Values(emptyFusingSpec),
+                       ::testing::ValuesIn(filterCPUInfo(filterSpecificParamsFC_FP32_NoPostOps())));
+const auto testParams4D_smoke_postops =
+    ::testing::Combine(::testing::Combine(::testing::ValuesIn(IS),
+                                          ::testing::Values(ElementType::f32),
+                                          ::testing::Values(ElementType::dynamic),
+                                          ::testing::Values(ElementType::dynamic),
+                                          ::testing::Values(utils::InputLayerType::CONSTANT),
+                                          ::testing::Values(ov::test::utils::DEVICE_CPU),
+                                          ::testing::Values(emptyAdditionalConfig())),
+                       ::testing::Values(MatMulNodeType::FullyConnected),
+                       ::testing::ValuesIn(fusingParamsSet4D_smoke_postops),
                        ::testing::ValuesIn(filterCPUInfo(filterSpecificParamsFC())));
 INSTANTIATE_TEST_SUITE_P(smoke_FC_4D, MatMulLayerCPUTest, testParams4D_smoke, MatMulLayerCPUTest::getTestCaseName);
+INSTANTIATE_TEST_SUITE_P(smoke_FC_4D_PostOps,
+                         MatMulLayerCPUTest,
+                         testParams4D_smoke_postops,
+                         MatMulLayerCPUTest::getTestCaseName);
 
 std::vector<fusingSpecificParams> fusingParamsSet4D_smoke_f16{emptyFusingSpec, fusingRelu};
 

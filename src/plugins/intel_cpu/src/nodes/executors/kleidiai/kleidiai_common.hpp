@@ -435,7 +435,9 @@ public:
                 }
                 n_blocks = (N + n_step - 1) / n_step;
             }
-            const size_t num_threads = std::max<size_t>(1, static_cast<size_t>(cpu_parallel->get_num_threads()));
+            constexpr size_t kMinGemvParallelWork = 1ULL << 23;  // 8M MACs (~32 MB weights)
+            const size_t raw_threads = std::max<size_t>(1, static_cast<size_t>(cpu_parallel->get_num_threads()));
+            const size_t num_threads = (K * N >= kMinGemvParallelWork && n_blocks >= 2 * raw_threads) ? raw_threads : 1;
             const size_t num_chunks = std::min(n_blocks, num_threads);
             cpu_parallel->parallel_for(num_chunks, [&](size_t chunk_idx) {
                 const size_t start_block = (chunk_idx * n_blocks) / num_chunks;
