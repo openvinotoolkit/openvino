@@ -1748,6 +1748,7 @@ std::shared_ptr<ov::npuw::CompiledModel> ov::npuw::CompiledModel::deserialize_or
         }
         // Validate before consuming the weights bank: closure reconstruction can dereference
         // replaced_by and routing indices.
+        validate_submodels(compiled->m_compiled_submodels);
         validate_import_routing_tables(compiled);
         if (require_weights_bank) {
             if (decrypted_stream.peek() == std::char_traits<char>::eof()) {
@@ -1761,6 +1762,7 @@ std::shared_ptr<ov::npuw::CompiledModel> ov::npuw::CompiledModel::deserialize_or
         }
         // Validate before consuming the weights bank: closure reconstruction can dereference
         // replaced_by and routing indices.
+        validate_submodels(compiled->m_compiled_submodels);
         validate_import_routing_tables(compiled);
         if (require_weights_bank) {
             if (root.done()) {
@@ -1777,8 +1779,9 @@ std::shared_ptr<ov::npuw::CompiledModel> ov::npuw::CompiledModel::deserialize_or
         OPENVINO_THROW("Missing ORC weights bank container");
     }
 
-    validate_submodels(compiled->m_compiled_submodels);
-    validate_import_routing_tables(compiled);
+    if (compiled->m_eval_future.valid()) {
+        compiled->m_eval_future.get();
+    }
 
     compiled->implement_properties();
     return compiled;
