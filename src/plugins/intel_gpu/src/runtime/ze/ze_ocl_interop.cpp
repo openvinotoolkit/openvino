@@ -201,27 +201,38 @@ ze_image_handle_t ze_ocl_interop::get_ze_image(cl_mem ocl_mem, ze_device_handle_
 
     cl_device_id selected_ocl_device = ze_ocl_interop::get_instance().find_ocl_device(device);
 
-    OPENVINO_ASSERT(images.size() == context_devices.size(),
-                    "[GPU] OCL image has ", images.size(), " ZE handles for ", context_devices.size(),
-                    " devices in its context");
-    auto current_device = selected_ocl_device;
-    while (current_device != nullptr) {
-        const auto match = std::find(context_devices.begin(), context_devices.end(), current_device);
-        if (match != context_devices.end()) {
-            const auto index = static_cast<size_t>(std::distance(context_devices.begin(), match));
-            return images[index];
-        }
+    const auto get_root_device = [](cl_device_id context_device) {
         cl_device_id parent_device = nullptr;
-        const cl_int query_error = clGetDeviceInfo(current_device,
+        const cl_int query_error = clGetDeviceInfo(context_device,
                                                    CL_DEVICE_PARENT_DEVICE,
                                                    sizeof(parent_device),
                                                    &parent_device,
                                                    nullptr);
         OPENVINO_ASSERT(query_error == CL_SUCCESS,
                         "[GPU] Failed to get OCL parent device (Error code: ", query_error, ")");
-        current_device = parent_device;
+        return parent_device == nullptr ? context_device : parent_device;
+    };
+
+    const auto selected_root = get_root_device(selected_ocl_device);
+    std::vector<cl_device_id> root_devices;
+    size_t selected_image_index = images.size();
+    for (const auto context_device : context_devices) {
+        const auto root_device = get_root_device(context_device);
+        if (std::find(root_devices.begin(), root_devices.end(), root_device) != root_devices.end()) {
+            continue;
+        }
+        if (root_device == selected_root) {
+            selected_image_index = root_devices.size();
+        }
+        root_devices.push_back(root_device);
     }
-    OPENVINO_THROW("[GPU] Selected ZE device is not the OCL image context device or its subdevice");
+
+    OPENVINO_ASSERT(images.size() == root_devices.size(),
+                    "[GPU] OCL image has ", images.size(), " ZE handles for ", root_devices.size(),
+                    " root devices in its context");
+    OPENVINO_ASSERT(selected_image_index < images.size(),
+                    "[GPU] Selected ZE device is not present in the OCL image context");
+    return images[selected_image_index];
 }
 
 std::vector<ze_image_handle_t> ze_ocl_interop::get_ze_images(cl_mem ocl_mem) {
