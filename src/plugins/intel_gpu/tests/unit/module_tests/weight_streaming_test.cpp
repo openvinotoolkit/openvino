@@ -30,6 +30,8 @@
 
 #ifdef OV_GPU_WITH_OCL_RT
 
+#    include "openvino/runtime/intel_gpu/ocl/ocl.hpp"
+
 namespace {
 
 constexpr size_t layers = 6;
@@ -265,6 +267,52 @@ TEST(weight_streaming_model, throughput_falls_back_to_one_stream) {
     config.insert(ov::num_streams(2));
     auto compiled = core.compile_model(model, "GPU", config);
     EXPECT_EQ(compiled.get_property(ov::num_streams).num, 1);
+    const auto actual = infer(compiled);
+    ASSERT_EQ(actual.size(), expected.size());
+    EXPECT_EQ(0, std::memcmp(actual.data(), expected.data(), actual.size() * sizeof(float)));
+}
+
+TEST(weight_streaming_model, out_of_order_external_queue_disables_streaming) {
+    ov::Core core;
+    if (!streaming_available(core)) {
+        GTEST_SKIP() << "Weight streaming needs a GPU";
+    }
+    const auto model = make_model();
+    auto default_context = core.get_default_context("GPU").as<ov::intel_gpu::ocl::ClContext>();
+    cl::Context cl_context(default_context.get(), true);
+    const auto devices = cl_context.getInfo<CL_CONTEXT_DEVICES>();
+    ASSERT_EQ(devices.size(), 1u);
+    cl::CommandQueue queue(cl_context, devices.front(), CL_QUEUE_OUT_OF_ORDER_EXEC_MODE_ENABLE);
+    auto external_context = ov::intel_gpu::ocl::ClContext(core, queue());
+    // An out-of-order queue also disables oneDNN, so the reference runs on the same queue.
+    std::vector<float> expected;
+    {
+        auto compiled = core.compile_model(model, external_context, ov::hint::inference_precision(ov::element::f32));
+        expected = infer(compiled);
+    }
+    auto compiled = core.compile_model(model, external_context, streaming(4 * layer_bytes));
+    const auto actual = infer(compiled);
+    ASSERT_EQ(actual.size(), expected.size());
+    EXPECT_EQ(0, std::memcmp(actual.data(), expected.data(), actual.size() * sizeof(float)));
+}
+
+// Exporting a streamed model is only supported with OPTIMIZE_SPEED, so OPTIMIZE_SIZE keeps all weights resident.
+TEST(weight_streaming_model, optimize_size_cache_disables_streaming) {
+    ov::Core core;
+    if (!streaming_available(core)) {
+        GTEST_SKIP() << "Weight streaming needs a GPU";
+    }
+    const auto model = make_model();
+    std::vector<float> expected;
+    {
+        auto compiled = core.compile_model(model, "GPU", ov::hint::inference_precision(ov::element::f32));
+        expected = infer(compiled);
+    }
+    auto config = streaming(4 * layer_bytes);
+    config.insert(ov::cache_mode(ov::CacheMode::OPTIMIZE_SIZE));
+    auto compiled = core.compile_model(model, "GPU", config);
+    std::stringstream blob;
+    EXPECT_NO_THROW(compiled.export_model(blob));
     const auto actual = infer(compiled);
     ASSERT_EQ(actual.size(), expected.size());
     EXPECT_EQ(0, std::memcmp(actual.data(), expected.data(), actual.size() * sizeof(float)));

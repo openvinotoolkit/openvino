@@ -438,8 +438,25 @@ void ExecutionConfig::finalize_impl(const IRemoteContext* context) {
 #endif
 
     // Weight streaming orders its copies with the in-order compute queue.
-    const bool weights_streaming = get_weights_streaming_budget() != 0 || get_weights_streaming_budget_percent() < 100;
-    if (weights_streaming && dynamic_cast<const RemoteContextImpl*>(context)->get_external_queue() == nullptr) {
+    bool weights_streaming = get_weights_streaming_budget() != 0 || get_weights_streaming_budget_percent() < 100;
+    auto* const external_queue = dynamic_cast<const RemoteContextImpl*>(context)->get_external_queue();
+    if (weights_streaming) {
+        std::string reason;
+        if (external_queue &&
+            dynamic_cast<const RemoteContextImpl*>(context)->get_engine().create_stream(*this, external_queue)->get_queue_type() != QueueTypes::in_order) {
+            reason = "the external queue is out of order";
+        } else if (get_cache_mode() == ov::CacheMode::OPTIMIZE_SIZE) {
+            // program::save serializes streamed constants only with OPTIMIZE_SPEED.
+            reason = std::string(ov::cache_mode.name()) + " is OPTIMIZE_SIZE";
+        }
+        if (!reason.empty()) {
+            std::cerr << "[GPU] Warning: weight streaming is disabled because " << reason << std::endl;
+            m_weights_streaming_budget = 0;
+            m_weights_streaming_budget_percent = 100;
+            weights_streaming = false;
+        }
+    }
+    if (weights_streaming && external_queue == nullptr) {
         m_queue_type = QueueTypes::in_order;
     }
     // The streaming slots are shared by all executions of the program and are refilled on every pass.
