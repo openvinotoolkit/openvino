@@ -67,10 +67,10 @@ bool is_valid_last_axis_denom(const ov::PartialShape& x_shape,
     const auto& reshape_in_shape = reshape->get_input_partial_shape(0);
     const auto reshape_pattern = ov::as_type_ptr<v0::Constant>(reshape->get_input_node_shared_ptr(1));
     std::vector<int64_t> pattern_vals;
-    const bool has_special_zero_pattern =
-        reshape->get_special_zero() && reshape_pattern != nullptr && reshape_in_shape.rank().is_static() &&
-        reshape_in_shape.size() == (keep_dims ? rank : rank - 1) &&
-        ov::shape_size(reshape_pattern->get_shape()) == rank;
+    const bool has_special_zero_pattern = reshape->get_special_zero() && reshape_pattern != nullptr &&
+                                          reshape_in_shape.rank().is_static() &&
+                                          reshape_in_shape.size() == (keep_dims ? rank : rank - 1) &&
+                                          ov::shape_size(reshape_pattern->get_shape()) == rank;
     if (has_special_zero_pattern) {
         pattern_vals = reshape_pattern->cast_vector<int64_t>();
     }

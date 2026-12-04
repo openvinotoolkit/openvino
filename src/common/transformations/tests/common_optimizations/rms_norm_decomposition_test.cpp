@@ -903,10 +903,10 @@ TEST_F(TransformationTestsF, RMSNormFusionLastAxisKeepDimsFalseWrongReshapeNotFu
     auto mean = std::make_shared<ov::op::v1::ReduceMean>(power, mean_axes, false);
     auto eps = ov::op::v0::Constant::create(ov::element::f32, {}, {1e-5f});
     auto add_eps = std::make_shared<ov::op::v1::Add>(mean, eps);
-    auto reshape = std::make_shared<ov::op::v1::Reshape>(
-        add_eps,
-        ov::op::v0::Constant::create(ov::element::i64, ov::Shape{2}, {1, 2}),
-        false);
+    auto reshape =
+        std::make_shared<ov::op::v1::Reshape>(add_eps,
+                                              ov::op::v0::Constant::create(ov::element::i64, ov::Shape{2}, {1, 2}),
+                                              false);
     auto sqrt = std::make_shared<ov::op::v0::Sqrt>(reshape);
     auto output = std::make_shared<ov::op::v1::Divide>(input, sqrt);
 
@@ -922,10 +922,10 @@ TEST_F(TransformationTestsF, RMSNormFusionLastAxisKeepDimsFalseMismatchedOuterRe
     auto mean = std::make_shared<ov::op::v1::ReduceMean>(power, mean_axes, false);
     auto eps = ov::op::v0::Constant::create(ov::element::f32, {}, {1e-5f});
     auto add_eps = std::make_shared<ov::op::v1::Add>(mean, eps);
-    auto reshape = std::make_shared<ov::op::v1::Reshape>(
-        add_eps,
-        ov::op::v0::Constant::create(ov::element::i64, ov::Shape{3}, {3, 1, 1}),
-        false);
+    auto reshape =
+        std::make_shared<ov::op::v1::Reshape>(add_eps,
+                                              ov::op::v0::Constant::create(ov::element::i64, ov::Shape{3}, {3, 1, 1}),
+                                              false);
     auto sqrt = std::make_shared<ov::op::v0::Sqrt>(reshape);
     auto output = std::make_shared<ov::op::v1::Divide>(input, sqrt);
 
