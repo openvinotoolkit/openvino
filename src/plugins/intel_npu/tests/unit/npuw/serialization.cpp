@@ -777,6 +777,35 @@ public:
 };
 }  // namespace ov::npuw
 
+TEST(SerializationTest, CollectsSharedWeightReadRequirementsWithoutLazyTensors) {
+    auto compiled = ov::npuw::CompiledModelDescSerializationAccess::make_serialized_compiled_model();
+    auto plugin = std::make_shared<NullPlugin>();
+    auto input_model = make_validation_model(3);
+
+    auto& body = ov::npuw::CompiledModelDescSerializationAccess::append_submodel(*compiled);
+    body.compiled_model =
+        ov::SoPtr<ov::ICompiledModel>{std::make_shared<MockSubCompiledModel>(input_model, plugin, ov::AnyMap{}), {}};
+    body.closure.get().closure_uid = {10, 11, 12};
+    body.host_gather.dst_idx = 0;
+    body.host_gather.src_idx = 1;
+
+    auto& call = ov::npuw::CompiledModelDescSerializationAccess::append_submodel(*compiled);
+    call.replaced_by = 0;
+    call.closure.get().closure_uid = {10};
+    call.host_gather.dst_idx = 1;
+    call.host_gather.src_idx = 0;
+
+    ov::npuw::weights::Bank::ReadRequirementsByUid requirements;
+    compiled->collect_weights_read_requirements(requirements);
+
+    ASSERT_EQ(requirements.size(), 3);
+    EXPECT_TRUE(requirements.at(10).host_access);
+    EXPECT_EQ(requirements.at(10).input_types, (std::vector<ov::element::Type>{ov::element::f32, ov::element::f32}));
+    EXPECT_TRUE(requirements.at(11).host_access);
+    EXPECT_FALSE(requirements.at(12).host_access);
+    EXPECT_EQ(requirements.at(12).input_types, (std::vector<ov::element::Type>{ov::element::f32}));
+}
+
 // FIXME: parametrize all the tests below
 
 TEST(SerializationTest, BasicTypes_string) {

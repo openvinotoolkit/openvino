@@ -411,10 +411,31 @@ void Bank::deserialize(ov::npuw::orc::Stream& stream) {
     LOG_INFO("Deserializing weights bank...");
     LOG_BLOCK();
 
+    RemoteCtxCacheMap remote_ctxs;
+    const TensorImportAllocator allocate = [&](int64_t uid,
+                                               const std::string& device,
+                                               const ov::element::Type& type,
+                                               const ov::Shape& shape) {
+        ov::AnyMap params;
+        const auto requirement = m_read_requirements.find(uid);
+        if (wc_weights_requested() && ov::npuw::util::starts_with(device, "NPU") && !type.is_dynamic() &&
+            requirement != m_read_requirements.end() && !requirement->second.host_access &&
+            !requirement->second.input_types.empty() &&
+            std::all_of(requirement->second.input_types.begin(),
+                        requirement->second.input_types.end(),
+                        [&type](const ov::element::Type& input_type) {
+                            return input_type == type;
+                        })) {
+            params.insert(ov::intel_npu::tensor_type(ov::intel_npu::TensorType::INPUT));
+        }
+        auto context = get_cached_remote_context(remote_ctxs, m_core, device, params);
+        return tensor_factory(context._ptr, type, shape, nullptr);
+    };
+
     {
         std::unique_lock guard(m_mutex);
         if (m_context) {
-            auto deserialized_uids_by_weight_ctx = this->consume_from(stream, *m_core);
+            auto deserialized_uids_by_weight_ctx = this->consume_from(stream, allocate);
             for (auto uid : deserialized_uids_by_weight_ctx) {
                 NPUW_ASSERT(uid >= 0 && "Malformed blob: negative weights bank uid");
                 NPUW_ASSERT(static_cast<uint64_t>(uid) < static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) &&
@@ -466,15 +487,19 @@ void Bank::deserialize(ov::npuw::orc::Stream& stream) {
             }
             LOG_INFO("Bank uids: " << deserialized_uids_by_weight_ctx.size()
                                    << " has been deserialized using OV weight sharing.");
+            m_read_requirements.clear();
             return;
         }
     }
 
     // use legacy deserialization if no weight sharing context is available or applicable
-    deserialize_without_weight_context_impl(stream);
+    deserialize_without_weight_context_impl(stream, allocate);
+    std::unique_lock guard(m_mutex);
+    m_read_requirements.clear();
 }
 
-void Bank::deserialize_without_weight_context_impl(ov::npuw::orc::Stream& stream) {
+void Bank::deserialize_without_weight_context_impl(ov::npuw::orc::Stream& stream,
+                                                  const TensorImportAllocator& allocate) {
     std::size_t bank_size;
     stream & bank_size;
 
@@ -486,14 +511,17 @@ void Bank::deserialize_without_weight_context_impl(ov::npuw::orc::Stream& stream
         for (std::size_t j = 0; j < storage_size; ++j) {
             int64_t uid;
             stream & uid;
-            read_and_add_tensor(stream, uid, device);
+            read_and_add_tensor(stream, uid, device, allocate);
         }
     }
 
     LOG_INFO("Deserialized in the legacy way.");
 }
 
-void Bank::read_and_add_tensor(ov::npuw::orc::Stream& stream, int64_t uid, const std::string& device) {
+void Bank::read_and_add_tensor(ov::npuw::orc::Stream& stream,
+                               int64_t uid,
+                               const std::string& device,
+                               const TensorImportAllocator& allocate) {
     // This method is supposed to be used only during deserialization
     std::unique_lock guard(m_mutex);
     NPUW_ASSERT(uid >= 0 && "Malformed blob: negative weights bank uid");
@@ -513,12 +541,10 @@ void Bank::read_and_add_tensor(ov::npuw::orc::Stream& stream, int64_t uid, const
     }
 
     // Need to allocate on device and copy deserialized tensor to that memory
-    auto remote_ctx = m_core->get_default_context(device)._ptr;
     transfer_tensor(stream,
                     device_bank.storage[uid].tensor,
-                    [&remote_ctx](const ov::element::Type& type, const ov::Shape& shape) {
-                        ov::SoPtr<ov::ITensor> remote_tensor = remote_ctx->create_host_tensor(type, shape);
-                        return ov::make_tensor(remote_tensor);
+                    [&allocate, uid, &device](const ov::element::Type& type, const ov::Shape& shape) {
+                        return allocate(uid, device, type, shape);
                     });
     NPUW_ASSERT(device_bank.storage[uid].tensor && "Remote tensor should be initialized during bank deserialize");
     device_bank.storage[uid].lt = LazyTensor();
@@ -526,6 +552,11 @@ void Bank::read_and_add_tensor(ov::npuw::orc::Stream& stream, int64_t uid, const
 
 std::string Bank::get_name() const {
     return m_bank_name;
+}
+
+void Bank::set_read_requirements(ReadRequirementsByUid requirements) {
+    std::unique_lock guard(m_mutex);
+    m_read_requirements = std::move(requirements);
 }
 
 bool Bank::StoredTensor::is_evaluated() const {
