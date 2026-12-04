@@ -24,6 +24,7 @@
 #include "nodes/executors/matmul_config.hpp"
 #include "nodes/executors/memory_arguments.hpp"
 #include "onednn/iml_type_mapper.h"
+#include "openvino/core/partial_shape.hpp"
 #include "openvino/core/type/element_type.hpp"
 #include "openvino/runtime/system_conf.hpp"
 #include "weights_cache.hpp"
@@ -69,6 +70,28 @@ void expectLayout(const memory::desc& actual, const memory::dims& dims, const me
     }
 }
 
+// oneDNN's matmul implementations on ARM. No leading "unknown": createPrimitiveDesc would then take the first
+// implementation oneDNN offers (brg:sve_512 on SVE512 hosts) instead of ranking them by this list.
+std::shared_ptr<ExecutorContext> makeContext(const GraphContext::CPtr& graphContext) {
+    return std::make_shared<ExecutorContext>(
+        graphContext,
+        std::vector<impl_desc_type>{impl_desc_type::gemm_acl, impl_desc_type::jit_gemm, impl_desc_type::ref});
+}
+
+MemoryArgs makeMemoryArgs(const GraphContext::CPtr& graphContext,
+                          const ov::element::Type& precision,
+                          const Shape& src,
+                          const Shape& wei,
+                          const Shape& dst) {
+    const auto engine = graphContext->getEngine();
+    return {
+        {ARG_SRC, std::make_shared<Memory>(engine, CpuBlockedMemoryDesc(precision, src))},
+        {ARG_WEI, std::make_shared<Memory>(engine, CpuBlockedMemoryDesc(precision, wei))},
+        {ARG_DST, std::make_shared<Memory>(engine, CpuBlockedMemoryDesc(precision, dst))},
+        {ARG_BIAS, MemoryDescUtils::makeEmptyMemory(graphContext)},
+    };
+}
+
 class DnnlMatMulPrimitiveDecodeQKTest : public ::testing::TestWithParam<DecodeQKCase> {};
 
 TEST_P(DnnlMatMulPrimitiveDecodeQKTest, SrcLayout) {
@@ -77,22 +100,10 @@ TEST_P(DnnlMatMulPrimitiveDecodeQKTest, SrcLayout) {
         GTEST_SKIP() << "Host has no f16 vector arithmetic.";
     }
     const auto graphContext = std::make_shared<GraphContext>(Config{}, std::make_shared<WeightsSharing>(), false);
-    // oneDNN's matmul implementations on ARM, all accepted by MatMul::getDefaultImplPriority; "unknown" first, as
-    // there, takes the first one oneDNN offers
-    const auto context = std::make_shared<ExecutorContext>(graphContext,
-                                                           std::vector<impl_desc_type>{impl_desc_type::unknown,
-                                                                                       impl_desc_type::gemm_acl,
-                                                                                       impl_desc_type::jit_gemm,
-                                                                                       impl_desc_type::ref});
-    const auto engine = graphContext->getEngine();
+    const auto context = makeContext(graphContext);
     auto dst = c.src;
     dst.back() = c.wei[c.wei.size() - 2];
-    const MemoryArgs memory{
-        {ARG_SRC, std::make_shared<Memory>(engine, CpuBlockedMemoryDesc(c.precision, Shape(c.src)))},
-        {ARG_WEI, std::make_shared<Memory>(engine, CpuBlockedMemoryDesc(c.precision, Shape(c.wei)))},
-        {ARG_DST, std::make_shared<Memory>(engine, CpuBlockedMemoryDesc(c.precision, Shape(dst)))},
-        {ARG_BIAS, MemoryDescUtils::makeEmptyMemory(graphContext)},
-    };
+    const auto memory = makeMemoryArgs(graphContext, c.precision, Shape(c.src), Shape(c.wei), Shape(dst));
     MatMulAttrs attrs;
     attrs.transposeB = true;
 
@@ -128,6 +139,36 @@ INSTANTIATE_TEST_SUITE_P(smoke_DnnlMatMulPrimitive,
                          [](const ::testing::TestParamInfo<DecodeQKCase>& info) {
                              return info.param.name;
                          });
+
+// With dynamic shapes, the implementation type is chosen on dummy shapes: the dummy group of 4 rows is not folded
+// (f32, 2 to 4 rows), so the reference GEMM (jit_gemm) is chosen. The runtime group of 8 rows folds and must run ACL.
+TEST(smoke_DnnlMatMulPrimitive, ImplementationFollowsRuntimeFold) {
+    const auto graphContext = std::make_shared<GraphContext>(Config{}, std::make_shared<WeightsSharing>(), false);
+    const auto context = makeContext(graphContext);
+    const auto precision = ov::element::f32;
+    const Shape wei(VectorDims{1, 2, 1, 4, 16});
+    MatMulAttrs attrs;
+    attrs.transposeB = true;
+
+    const auto dynamicMemory = makeMemoryArgs(graphContext,
+                                              precision,
+                                              Shape(ov::PartialShape{1, 2, {4, 8}, 1, 16}),
+                                              wei,
+                                              Shape(ov::PartialShape{1, 2, {4, 8}, 1, 4}));
+    const auto shapeAgnosticData = DnnlMatMulPrimitive::createShapeAgnosticData(attrs, dynamicMemory, context, false);
+    // the setup: the dummy shape is not folded and runs the reference GEMM (reported as jit_gemm)
+    ASSERT_FALSE(shapeAgnosticData->m_batchFolded);
+    ASSERT_EQ(shapeAgnosticData->m_implType, impl_desc_type::jit_gemm);
+
+    const auto memory = makeMemoryArgs(graphContext,
+                                       precision,
+                                       Shape(VectorDims{1, 2, 8, 1, 16}),
+                                       wei,
+                                       Shape(VectorDims{1, 2, 8, 1, 4}));
+    const auto primitive = DnnlMatMulPrimitive::create(memory, attrs, context, shapeAgnosticData);
+
+    EXPECT_EQ(primitive->implType(), impl_desc_type::gemm_acl);
+}
 
 }  // namespace
 #endif  // OV_CPU_WITH_ACL

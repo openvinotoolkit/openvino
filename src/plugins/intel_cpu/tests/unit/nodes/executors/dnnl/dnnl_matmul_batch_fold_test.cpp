@@ -99,6 +99,13 @@ const std::vector<FoldCase> cases = {
     {"padded_k_rows", plain({1, 2, 4, 24, 32}, {2 * 4 * 24 * 48, 4 * 24 * 48, 24 * 48, 48, 1}),
      plain({1, 2, 1, 32, 40}), plain({1, 2, 4, 24, 40}), false,
      plain({2, 96, 32}, {4 * 24 * 48, 48, 1}), plain({2, 32, 40}), plain({2, 96, 40})},
+    // weights that broadcast over the whole src batch, when the batch cannot fold into M, merge it into one batch dim:
+    // src stored transposed ([..., K, M]), or each matrix padded (stride 800 > 24 * 32, a gap before M; the batch dim
+    // keeps stride 800)
+    {"transposed_a_whole_batch", plain({2, 3, 4, 32, 24}), plain({1, 1, 1, 32, 40}), plain({2, 3, 4, 24, 40}), true,
+     plain({24, 32, 24}), plain({1, 32, 40}), plain({24, 24, 40})},
+    {"gap_whole_batch", plain({2, 3, 4, 24, 32}, {3 * 4 * 800, 4 * 800, 800, 32, 1}), plain({1, 1, 1, 32, 40}),
+     plain({2, 3, 4, 24, 40}), false, plain({24, 24, 32}, {800, 32, 1}), plain({1, 32, 40}), plain({24, 24, 40})},
 
     // a view into a larger buffer keeps its offset
     {"offset_view", withOffset(plain({1, 2, 4, 24, 32}), 2 * 4 * 24 * 32), plain({1, 2, 1, 32, 40}),

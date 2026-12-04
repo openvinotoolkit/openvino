@@ -23,6 +23,9 @@ struct DnnlShapeAgnosticData {
     // multiple packed weights based on different implementations even it
     // may be not optimal from a performance perspective
     impl_desc_type m_implType;
+    // MatMul only: whether m_implType was chosen on descriptors with folded batch dimensions (see foldBatchDims in
+    // dnnl_matmul_primitive.cpp)
+    bool m_batchFolded = false;
 };
 
 using DnnlShapeAgnosticDataPtr = std::shared_ptr<DnnlShapeAgnosticData>;

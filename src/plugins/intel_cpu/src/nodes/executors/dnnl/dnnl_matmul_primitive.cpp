@@ -200,12 +200,13 @@ std::shared_ptr<DnnlMatMulPrimitive> DnnlMatMulPrimitive::create(const MemoryArg
     auto dstDesc = MemoryDescUtils::convertToDnnlMemoryDesc(memory.at(ARG_DST)->getDescPtr());
     const auto& primAttr = shapeAgnosticData->m_primAttrs.attr;
     bool colMajorSrc = false;
-    if (const auto fold = foldBatchDims(attrs,
-                                        primAttr,
-                                        srcDesc->getDnnlDesc(),
-                                        weiDesc->getDnnlDesc(),
-                                        dstDesc->getDnnlDesc(),
-                                        biaDesc->getDnnlDesc())) {
+    const auto fold = foldBatchDims(attrs,
+                                    primAttr,
+                                    srcDesc->getDnnlDesc(),
+                                    weiDesc->getDnnlDesc(),
+                                    dstDesc->getDnnlDesc(),
+                                    biaDesc->getDnnlDesc());
+    if (fold) {
         srcDesc = DnnlExtensionUtils::makeDescriptor(fold->src);
         weiDesc = DnnlExtensionUtils::makeDescriptor(fold->wei);
         dstDesc = DnnlExtensionUtils::makeDescriptor(fold->dst);
@@ -213,19 +214,22 @@ std::shared_ptr<DnnlMatMulPrimitive> DnnlMatMulPrimitive::create(const MemoryArg
         colMajorSrc = useColMajorSrc(attrs, *fold);
 #endif
     }
+    // The implementation type was chosen in createShapeAgnosticData, on dummy shapes when they are dynamic. When the
+    // fold decision here differs, it was chosen for another problem, so it is chosen again for this one. No packed
+    // weights depend on it: the fold never applies to constant weights.
+    const auto defaultImplType =
+        fold.has_value() == shapeAgnosticData->m_batchFolded ? shapeAgnosticData->m_implType : impl_desc_type::undef;
 
     Key dnnlMatMulKey{srcDesc,
                       weiDesc,
                       biaDesc,
                       dstDesc,
                       primAttr,
-                      shapeAgnosticData->m_implType,
+                      defaultImplType,
                       attrs.transposeA,
                       attrs.transposeB,
                       attrs.fcSemantic,
                       colMajorSrc};
-
-    const auto defaultImplType = shapeAgnosticData->m_implType;
 
     auto builder = [&context, defaultImplType](const Key& dnnlKey) {
         return std::make_shared<DnnlMatMulPrimitive>(dnnlKey,
@@ -565,11 +569,30 @@ static std::pair<VectorDims, VectorDims> makeDummyInputDims(const Shape& in0,
                      std::max(minDims1[inDims1.size() - 1], static_cast<Dim>(MemoryDescUtils::DEFAULT_DUMMY_VAL)));
     }
 
-    // fill batches
+    // fill batches with dims within each input's range that keep its broadcast pattern: static dims stay as they are,
+    // and of two dynamic dims with no common size, the one that can be 1 broadcasts over the other
     for (size_t i = 0; i < inDims0.size() - 2; i++) {
-        if (outDims[i] != Shape::UNDEFINED_DIM) {
-            inDims0[i] = outDims[i];
-            inDims1[i] = outDims[i];
+        const bool dynamic0 = inDims0[i] == Shape::UNDEFINED_DIM;
+        const bool dynamic1 = inDims1[i] == Shape::UNDEFINED_DIM;
+        const bool disjoint =
+            dynamic0 && dynamic1 && std::max(minDims0[i], minDims1[i]) > std::min(maxDims0[i], maxDims1[i]);
+        auto broadcast =
+            [&](VectorDims& to1, VectorDims& other, const VectorDims& otherMin, const VectorDims& otherMax) {
+                to1[i] = 1;
+                other[i] =
+                    std::min(otherMax[i], std::max(otherMin[i], static_cast<Dim>(MemoryDescUtils::DEFAULT_DUMMY_VAL)));
+            };
+        if (disjoint && minDims0[i] <= 1) {
+            broadcast(inDims0, inDims1, minDims1, maxDims1);
+        } else if (disjoint && minDims1[i] <= 1) {
+            broadcast(inDims1, inDims0, minDims0, maxDims0);
+        } else if (outDims[i] != Shape::UNDEFINED_DIM) {
+            if (dynamic0) {
+                inDims0[i] = outDims[i];
+            }
+            if (dynamic1) {
+                inDims1[i] = outDims[i];
+            }
         } else {
             fillDummy(i, i);
         }
@@ -676,7 +699,8 @@ DnnlShapeAgnosticDataPtr DnnlMatMulPrimitive::createShapeAgnosticData(const MatM
     const dnnl::memory::desc biaDnnlDesc = MemoryDescUtils::convertToDnnlMemoryDesc(biasDesc)->getDnnlDesc();
     // Folded here as in create(), so that the implementation type chosen on these descriptors is the one create()
     // looks for.
-    if (const auto fold = foldBatchDims(attrs, postOpData.attr, srcDnnlDesc, weiDnnlDesc, dstDnnlDesc, biaDnnlDesc)) {
+    const auto fold = foldBatchDims(attrs, postOpData.attr, srcDnnlDesc, weiDnnlDesc, dstDnnlDesc, biaDnnlDesc);
+    if (fold) {
         srcDnnlDesc = fold->src;
         weiDnnlDesc = fold->wei;
         dstDnnlDesc = fold->dst;
@@ -710,7 +734,9 @@ DnnlShapeAgnosticDataPtr DnnlMatMulPrimitive::createShapeAgnosticData(const MatM
 
     const auto defaultImpType = parse_impl_name(primDesc.impl_info_str());
 
-    return std::make_shared<DnnlShapeAgnosticData>(postOpData, defaultImpType);
+    auto shapeAgnosticData = std::make_shared<DnnlShapeAgnosticData>(postOpData, defaultImpType);
+    shapeAgnosticData->m_batchFolded = fold.has_value();
+    return shapeAgnosticData;
 }
 
 static impl_desc_type implTypeFromPrimDesc(const dnnl::primitive_desc& primDesc) {

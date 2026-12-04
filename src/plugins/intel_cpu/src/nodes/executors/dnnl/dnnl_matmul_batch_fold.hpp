@@ -25,8 +25,9 @@ struct MatMulBatchFold {
  *
  * Each batch dimension is classified by which inputs carry it: both (equal sizes), only src (weights broadcast)
  * or only weights (src broadcast). Size-1 dimensions are dropped. Trailing src-only dimensions are folded into M,
- * which needs a non-transposed src: [..., G, M, K] x [..., 1, K, N] becomes [..., G * M, K] x [..., K, N]. The
- * remaining dimensions must then all have the same class and are merged into one.
+ * which needs a non-transposed src: [..., G, M, K] x [..., 1, K, N] becomes [..., G * M, K] x [..., K, N]; when
+ * they cannot be (transposed src, or a gap before M in src or dst), they must form the whole batch. The remaining
+ * dimensions must then all have the same class and are merged into one.
  *
  * Grouped-query attention produces this pattern: [B, Hk, G, M, K] x [B, Hk, 1, K, N] becomes
  * [B * Hk, G * M, K] x [B * Hk, K, N], which oneDNN's ACL matmul accepts while it rejects the original problem.
@@ -37,7 +38,7 @@ struct MatMulBatchFold {
  * keeps its last two dims as they are).
  * @param dst plain descriptor of the output, same rank: [..., M, N].
  * @param transposeA whether src is stored transposed; trailing src-only axes are then not folded into M, which is no
- * longer adjacent to them.
+ * longer adjacent to them, and are merged as a batch only when they form the whole batch.
  * @return the folded descriptors, or std::nullopt when the problem has at most four dimensions and no partial
  * broadcast (nothing to do), or when it cannot be folded without copying data (layout, strides, dynamic or zero
  * dimensions, or a broadcast pattern no single batch dimension can express). The folded descriptors keep the
