@@ -154,7 +154,7 @@ jobs:
           TYPE: ${{ inputs.model_scope == 'precommit' && 'precommit' || 'nightly' }}
           TEST_DEVICE: CPU
           OP_REPORT_FILE: ${{ env.INSTALL_TEST_DIR }}/TEST-torch_unsupported_ops.log
-          # Scope2 runs serially, so its local Hugging Face cache can be cleared between models.
+          # Scope2 runs serially, so each model test can remove the Hugging Face cache entries it downloaded.
           USE_SYSTEM_CACHE: ${{ inputs.model_scope == 'nightly_scope2' && 'True' || 'False' }}
 
       - name: Install deps for LLM model tests

@@ -127,6 +127,27 @@ def cleanup_dir(dir: str):
             pass
 
 
+def list_hf_cache_entries(cache_dir: str) -> set:
+    if not os.path.isdir(cache_dir):
+        return set()
+    entries = set(os.listdir(cache_dir))
+    locks_dir = os.path.join(cache_dir, '.locks')
+    if os.path.isdir(locks_dir):
+        entries.update(os.path.join('.locks', name) for name in os.listdir(locks_dir))
+    return entries
+
+
+def cleanup_new_hf_cache_entries(cache_dir: str, known_entries: set):
+    for entry in sorted(list_hf_cache_entries(cache_dir) - known_entries):
+        if entry == '.locks':
+            continue
+        path = os.path.join(cache_dir, entry)
+        if os.path.isdir(path) and not os.path.islink(path):
+            shutil.rmtree(path)
+        else:
+            os.unlink(path)
+
+
 def round_num(n: float) -> str:
     if 0.1 < n < 1:
         return str(n)[:4]

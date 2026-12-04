@@ -7,7 +7,7 @@ import warnings
 import pytest
 import torch
 from models_hub_common.constants import hf_cache_dir, clean_hf_cache_dir
-from models_hub_common.utils import cleanup_dir, retry
+from models_hub_common.utils import cleanup_new_hf_cache_entries, list_hf_cache_entries, retry
 from openvino import PartialShape, convert_model
 
 from torch_utils import TestTorchConvertModel, flattenize_tuples
@@ -279,9 +279,12 @@ class TestNpuModels(TestTorchConvertModel):
                              verbose=True,
                              dynamo=self.dynamo)
 
+    def setup_method(self):
+        self.hf_cache_entries = list_hf_cache_entries(hf_cache_dir) if clean_hf_cache_dir else set()
+
     def teardown_method(self):
         if clean_hf_cache_dir:
-            cleanup_dir(hf_cache_dir)
+            cleanup_new_hf_cache_entries(hf_cache_dir, self.hf_cache_entries)
 
         super().teardown_method()
 
