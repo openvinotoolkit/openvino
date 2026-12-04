@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 523,
+  "total": 524,
   "entries": [
     {
       "investigation_id": "2026-06-11-19-02-43-000-27365701077",
@@ -5668,6 +5668,15 @@
       "category": "Infrastructure",
       "signature_hash": "39e65673e42b712c",
       "pr_number": "40583"
+    },
+    {
+      "investigation_id": "2026-12-04-14-40-35-947-47341272459",
+      "run_id": "47341272459",
+      "timestamp": "2026-12-04T14:40:35Z",
+      "title": "CPU out-of-range index and invalid-input tests fail (Scatter, ScatterUpdate, SparsePA)",
+      "category": "Code Issue",
+      "signature_hash": "994265a25f80a7b5",
+      "pr_number": "38933"
     }
   ]
 }

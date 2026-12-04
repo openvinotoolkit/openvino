@@ -1,0 +1,47 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-04-14-40-35-947-47341272459",
+  "timestamp": "2026-12-04T14:40:35Z",
+  "run_id": "47341272459",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/47341272459",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "pr_number": "38933",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/38933",
+  "author": "mvafin",
+  "category": "Code Issue",
+  "title": "CPU out-of-range index and invalid-input tests fail (Scatter, ScatterUpdate, SparsePA)",
+  "signature": "scatterelementsupdatelayercpuerrorconditiontest throwsonoutofrangeindices expected exception ov exception not thrown smoke_scatterelementsupdateoutofrangeindices|Code Issue",
+  "signature_hash": "994265a25f80a7b5",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "CPU functional tests",
+      "conclusion": "failure",
+      "symptom": "Parallel runner reported 11 failed tests; 10 printed: 4x ScatterElementsUpdate OutOfRangeIndices, 3x ScatterUpdate GeneralPathOutOfRangeIndices, 3x SparsePA CPU InvalidInputs."
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Aggregate status job; failed only because CPU functional tests failed (exit code 1)."
+    }
+  ],
+  "key_errors": [
+    "C:\\actions-runner\\_work\\openvino\\openvino\\openvino\\src\\plugins\\intel_cpu\\tests\\functional\\custom\\single_layer_tests\\scatter_elements_update.cpp(183): error: Failed",
+    "Expected exception ov::Exception",
+    "[  FAILED  ] smoke_ScatterElementsUpdateOutOfRangeIndices/ScatterElementsUpdateLayerCPUErrorConditionTest.ThrowsOnOutOfRangeIndices/i32_IS=[?.?]_[?.?]_[?.?]_TS=((2.2)_)_((2.2)_)_((2.2)_)__indices_values=(_1000.1.0.0)axis=0_idx_precision=i32",
+    "C:\\actions-runner\\_work\\openvino\\openvino\\openvino\\src\\plugins\\intel_cpu\\tests\\functional\\custom\\single_layer_tests\\scatter_update.cpp(145): error: Failed",
+    "C:\\actions-runner\\_work\\openvino\\openvino\\openvino\\src\\plugins\\intel_cpu\\tests\\functional\\custom\\single_layer_tests\\classes\\sparse_pa.cpp(785): error: Failed",
+    "the invalid input was accepted",
+    "ERROR:test_parallel_runner:Run is not successful"
+  ],
+  "root_cause": "Three CPU-plugin error-condition tests expect ov::Exception for invalid inputs, but this run saw none. The failing assertions are the get_plugin_outputs() EXPECT_THROW calls at scatter_elements_update.cpp:183 and scatter_update.cpp:145 (the CPU path, not calculate_refs()), and SparsePA's infer() at sparse_pa.cpp:785 accepted an invalid block id (ADD_FAILURE 'the invalid input was accepted'). The same three families have failed since 2026-10-23 across unrelated PRs (38825, 39833, 39956, 40119, 38201, 39587, 40515). None of PR 38933's 7 changed files (all under src/frontends/gguf) touch intel_cpu, and the master commit 46277ee9 touches only intel_gpu files, so this is a pre-existing CPU-plugin/test-contract mismatch rather than a regression from this PR. Why the CPU plugin stopped throwing was not determined; earlier records attributed the Scatter failures to the reference path, which this log does not support.",
+  "reproduction_steps": "On a Windows Release build of OpenVINO with the intel_cpu functional tests, run the CPU functional test binary with --gtest_filter='*OutOfRangeIndices*:*SparsePA_CPU_InvalidInputs*'. Not verified locally; the CI run is the reference.",
+  "recommended_actions": [
+    "Do not block PR 38933 on this failure: its files do not touch src/plugins/intel_cpu, and re-running will not clear a deterministic failure.",
+    "Owner of the intel_cpu Scatter/ScatterUpdate/SparsePA tests: check whether the CPU out-of-range index checks regressed or whether the test expectations are stale.",
+    "Re-check the failing assertion (get_plugin_outputs vs calculate_refs) before changing any expectation, because earlier records pointed at the reference path.",
+    "Track the three families as one known failure; use the skip configuration only after an owner confirms the expectation is wrong."
+  ],
+  "prevention_strategies": "Run the intel_cpu error-condition tests in the Windows Release configuration on any change that touches shared scatter or sparse-attention code, and keep a single tracked issue per failing family so recurring failures are not triaged again from scratch.",
+  "historical_context": "Pattern 775671ee3ec5e7e4 (SparsePA InvalidInputs) recurred on 2026-12-03 in runs 47175390585 and 47178704418 (PRs 38201, 39587). Pattern 994265a25f80a7b5 (ScatterElementsUpdate) was first seen 2026-11-24 in run 45459992712 (PR 40119). Pattern e746e8e11c0fe156 (ScatterUpdate) was first seen 2026-10-23 in run 40003582793 (PR 38825) and recurred on 2026-11-16 and 2026-11-17 (PRs 39833, 39956). No resolution is recorded for any of them."
+}
