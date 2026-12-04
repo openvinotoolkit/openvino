@@ -36,7 +36,7 @@ You can find all workflows for this repository in the [workflows folder](/.githu
 The main workflows providing broad coverage for different operating systems are:
 * [Linux Ubuntu 22.04](/.github/workflows/ubuntu_22.yml)
 * [Linux Ubuntu 24.04](/.github/workflows/ubuntu_24.yml)
-* [Linux Ubuntu 26.04](/.github/workflows/ubuntu_26.yml) (builds NPU and the NVIDIA plugin, compiles OpenVINO tests, and validates GGUF with llama.cpp on relevant pull requests)
+* [Linux Ubuntu 26.04](/.github/workflows/ubuntu_26.yml) (builds NPU and the NVIDIA plugin, compiles OpenVINO tests without running them, and runs llama.cpp GGUF validation on relevant pull requests)
 * [Windows](/.github/workflows/windows_vs2022_release.yml)
 * [macOS ARM64](/.github/workflows/mac_arm64.yml) (post-commit and scheduled validation)
 
