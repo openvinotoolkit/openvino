@@ -956,11 +956,16 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
 
     ov::npuw::LoraStatefulToStatelessPass().run_on_model(kvcache_model);
 
+    // The DYNAMIC attention hint cannot run the boolean mask of the dense SDPA, so the SDPA is not isolated for it.
+    const bool dyn_attn =
+        m_cfg.get<::intel_npu::NPUW_LLM_PREFILL_ATTENTION_HINT>() == ::intel_npu::npuw::llm::AttentionHint::DYNAMIC ||
+        m_cfg.get<::intel_npu::NPUW_LLM_GENERATE_ATTENTION_HINT>() == ::intel_npu::npuw::llm::AttentionHint::DYNAMIC;
+
     // QSA layers reuse the lincache path; however, the prefix cache only stores and restores
     // per-token KV blocks and never restores lincache states, so a prefix hit would leave the
     // QSA states out of sync with the restored KV. Hence QSA models are rejected with prefix caching.
-    const bool converted_qsa =
-        ov::npuw::ConvertSparseAttentionToDense(max_prompt_len + min_response_len).run_on_model(kvcache_model);
+    const bool converted_qsa = ov::npuw::ConvertSparseAttentionToDense(max_prompt_len + min_response_len, !dyn_attn)
+                                   .run_on_model(kvcache_model);
     if (converted_qsa && m_enable_prefix_caching) {
         OPENVINO_THROW_NOT_IMPLEMENTED("QSA models do not support NPUW_LLM_ENABLE_PREFIX_CACHING yet.");
     }
