@@ -1601,6 +1601,21 @@ class GGUFAdaptToGenAISoftCappedAttention : public ::testing::TestWithParam<ov::
 TEST_P(GGUFAdaptToGenAISoftCappedAttention, BecomesSDPAForPagedAttention) {
     const auto type = GetParam();
     auto model = build_attention_gguf_model(8, 4, false, type, 50.0f);
+    std::shared_ptr<ov::Node> softmax, tanh;
+    for (const auto& op : model->get_ordered_ops()) {
+        if (ov::as_type_ptr<v8::Softmax>(op))
+            softmax = op;
+        if (ov::as_type_ptr<v0::Tanh>(op))
+            tanh = op;
+    }
+    ASSERT_NE(softmax, nullptr);
+    ASSERT_NE(tanh, nullptr);
+    softmax->get_rt_info()["test.attention"] = true;
+    const auto qk = tanh->get_input_node_shared_ptr(0)->get_input_node_shared_ptr(0);
+    const auto q = qk->get_input_node_shared_ptr(0)->input_value(0);
+    const auto k = qk->get_input_node_shared_ptr(1)->get_input_node_shared_ptr(0)->input_value(0);
+    const auto v =
+        softmax->output(0).get_target_inputs().begin()->get_node()->get_input_node_shared_ptr(1)->input_value(0);
 
     ASSERT_TRUE(AdaptToGenAI().run_on_model(model));
     ASSERT_NO_THROW(model->validate_nodes_and_infer_types());
@@ -1613,9 +1628,33 @@ TEST_P(GGUFAdaptToGenAISoftCappedAttention, BecomesSDPAForPagedAttention) {
     }
     ASSERT_NE(sdpa, nullptr);
     EXPECT_EQ(sdpa->get_output_element_type(0), type);
+    EXPECT_EQ(sdpa->input_value(0), q);
+    EXPECT_EQ(sdpa->input_value(1), k);
+    EXPECT_EQ(sdpa->input_value(2), v);
+    EXPECT_EQ(sdpa->get_input_element_type(3), type);
+    EXPECT_FALSE(sdpa->get_causal());
     const auto scale = ov::util::get_constant_from_source(sdpa->input_value(4));
     ASSERT_NE(scale, nullptr);
     EXPECT_FLOAT_EQ(scale->cast_vector<float>()[0], 0.125f);
+
+    // SDPA -> Transpose(0,2,1,3) [-> Convert(f32)] replaces the chain and inherits its rt_info.
+    std::vector<std::shared_ptr<ov::Node>> replacement{sdpa};
+    ASSERT_EQ(sdpa->output(0).get_target_inputs().size(), 1);
+    auto node = sdpa->output(0).get_target_inputs().begin()->get_node()->shared_from_this();
+    const auto transpose = ov::as_type_ptr<v1::Transpose>(node);
+    ASSERT_NE(transpose, nullptr);
+    const auto order = ov::util::get_constant_from_source(transpose->input_value(1));
+    ASSERT_NE(order, nullptr);
+    EXPECT_EQ(order->cast_vector<int64_t>(), (std::vector<int64_t>{0, 2, 1, 3}));
+    replacement.push_back(transpose);
+    if (type != ov::element::f32) {
+        node = transpose->output(0).get_target_inputs().begin()->get_node()->shared_from_this();
+        ASSERT_NE(ov::as_type_ptr<v0::Convert>(node), nullptr);
+        EXPECT_EQ(node->get_output_element_type(0), ov::element::f32);
+        replacement.push_back(node);
+    }
+    for (const auto& item : replacement)
+        EXPECT_TRUE(item->get_rt_info().count("test.attention")) << item;
     EXPECT_EQ(model->get_results()[0]->get_output_element_type(0), ov::element::f32);
 
     ov::pass::Manager pass_manager;
@@ -1625,6 +1664,18 @@ TEST_P(GGUFAdaptToGenAISoftCappedAttention, BecomesSDPAForPagedAttention) {
     for (const auto& op : model->get_ordered_ops())
         pa_count += ov::as_type_ptr<PagedAttentionExtension>(op) != nullptr;
     EXPECT_EQ(pa_count, 1);
+}
+
+TEST_P(GGUFAdaptToGenAISoftCappedAttention, KeepsExactSoftCapOnRequest) {
+    auto model = build_attention_gguf_model(8, 4, false, GetParam(), 50.0f);
+    ASSERT_TRUE(AdaptToGenAI(AdaptToGenAI::InputMode::IDS_TO_LOGITS, true).run_on_model(model));
+    size_t tanh_count = 0, sdpa_count = 0;
+    for (const auto& op : model->get_ordered_ops()) {
+        tanh_count += ov::as_type_ptr<v0::Tanh>(op) != nullptr;
+        sdpa_count += ov::as_type_ptr<v13::ScaledDotProductAttention>(op) != nullptr;
+    }
+    EXPECT_EQ(tanh_count, 1);
+    EXPECT_EQ(sdpa_count, 0);
 }
 
 INSTANTIATE_TEST_SUITE_P(GGUFAdaptToGenAI,

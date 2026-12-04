@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cmath>
 #include <functional>
+#include <limits>
 #include <sstream>
 
 #include "common_test_utils/test_assertions.hpp"
@@ -2717,6 +2718,75 @@ TEST(GGUFOps, FlashAttnExtRejectsMasklessSoftCap) {
                      .attr<float>("kq_soft_cap", 10.0f)
                      .build(),
                  ov::Exception);
+}
+
+// ggml soft cap: softmax(cap * tanh(scale * q.k / cap) + mask) @ v. The inputs are exact in f16, so
+// both input precisions compute the capped scores in f32.
+void check_flash_attn_ext_with_soft_cap(bool f32_attention) {
+    const size_t n_head = 2, T = 2, Tk = 3, D = 4;
+    const float scale = 0.5f, cap = 1.5f;
+    auto model = SingleOpBuilder()
+                     .op("GGML_OP_FLASH_ATTN_EXT")
+                     .input("q", ov::element::f32, {1, n_head, T, D})
+                     .input("k", ov::element::f32, {1, n_head, Tk, D})
+                     .input("v", ov::element::f32, {1, n_head, Tk, D})
+                     .input("mask", ov::element::f32, {1, 1, T, Tk})
+                     .output("out", ov::element::f32, {1, T, n_head, D})
+                     .attr<float>("scale", scale)
+                     .attr<float>("kq_soft_cap", cap)
+                     .attr<bool>("f32_attention", f32_attention)
+                     .build();
+
+    std::vector<float> q, k, v;
+    for (size_t i = 0; i < n_head * T * D; ++i)
+        q.push_back(0.25f * static_cast<float>(i % 7) - 0.5f);
+    for (size_t i = 0; i < n_head * Tk * D; ++i) {
+        k.push_back(0.5f * static_cast<float>(i % 5) - 0.75f);
+        v.push_back(0.125f * static_cast<float>(i) - 1.0f);
+    }
+    const float inf = std::numeric_limits<float>::infinity();
+    std::vector<float> mask{0, -1, -inf, 0, 0, 0};
+
+    auto out = run_on_cpu(model,
+                          {{"q", make_f32_tensor({1, n_head, T, D}, q)},
+                           {"k", make_f32_tensor({1, n_head, Tk, D}, k)},
+                           {"v", make_f32_tensor({1, n_head, Tk, D}, v)},
+                           {"mask", make_f32_tensor({1, 1, T, Tk}, mask)}});
+
+    std::vector<float> expected(T * n_head * D);
+    for (size_t h = 0; h < n_head; ++h) {
+        for (size_t t = 0; t < T; ++t) {
+            std::vector<double> z(Tk);
+            double mx = -inf;
+            for (size_t s = 0; s < Tk; ++s) {
+                double dot = 0;
+                for (size_t d = 0; d < D; ++d)
+                    dot += q[(h * T + t) * D + d] * k[(h * Tk + s) * D + d];
+                z[s] = cap * std::tanh(scale * dot / cap) + mask[t * Tk + s];
+                mx = std::max(mx, z[s]);
+            }
+            double sum = 0;
+            for (auto& value : z) {
+                value = std::exp(value - mx);
+                sum += value;
+            }
+            for (size_t d = 0; d < D; ++d) {
+                double acc = 0;
+                for (size_t s = 0; s < Tk; ++s)
+                    acc += z[s] / sum * v[(h * Tk + s) * D + d];
+                expected[(t * n_head + h) * D + d] = static_cast<float>(acc);
+            }
+        }
+    }
+    expect_near(out, expected, 1e-5f);
+}
+
+TEST(GGUFOps, FlashAttnExtWithSoftCap) {
+    check_flash_attn_ext_with_soft_cap(false);
+}
+
+TEST(GGUFOps, FlashAttnExtWithSoftCapF32Attention) {
+    check_flash_attn_ext_with_soft_cap(true);
 }
 
 TEST(GGUFOps, FlashAttnExtFlatKvWithMask) {

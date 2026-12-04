@@ -117,6 +117,8 @@ per-layer token embeddings, `text_embeddings_per_layer`.
 - Attention with a logit soft cap (`gemma2`) becomes `ScaledDotProductAttention` without the cap, as in
   Optimum IRs, because neither SDPA nor PagedAttention applies one. This applies to every adapted graph,
   stateful or PagedAttention; the unadapted graph keeps the llama.cpp soft cap.
+  `GenAIAdaptOptions::keep_attention_soft_cap` keeps the exact cap in the adapted graph, which then
+  runs only with the stateful SDPA backend.
 - Sliding-window masks use the `gguf_swa_window_size` rt_info value when the file records a window length.
   Noncausal sliding-window attention is not supported by GenAI adaptation.
 - Gated-DeltaNet states (`qwen35`, `qwen35moe`) and LFM2 short-convolution states

@@ -158,6 +158,8 @@ public:
 // without the soft cap (the HF SDPA attention ignores it); emit the same SDPA here.
 class SoftCappedAttentionToSDPA : public ov::pass::MatcherPass {
 public:
+    OPENVINO_MATCHER_PASS_RTTI("ov::frontend::gguf::pass::SoftCappedAttentionToSDPA");
+
     SoftCappedAttentionToSDPA() {
         using namespace ov::op;
         using ov::pass::pattern::any_input;
@@ -177,10 +179,19 @@ public:
             const auto mm = ov::as_type_ptr<v0::MatMul>(output.get_node_shared_ptr());
             return mm && !mm->get_transpose_a() && !mm->get_transpose_b();
         };
+        auto last_axis_softmax = [](const ov::Output<ov::Node>& output) {
+            const auto softmax = ov::as_type_ptr<v8::Softmax>(output.get_node_shared_ptr());
+            const auto rank = output.get_partial_shape().rank();
+            return softmax && rank.is_static() &&
+                   (softmax->get_axis() == -1 || softmax->get_axis() == rank.get_length() - 1);
+        };
+        auto is_real = [](const ov::Output<ov::Node>& output) {
+            return output.get_element_type().is_real();
+        };
 
-        auto p_q = any_input();
-        auto p_k = any_input();
-        auto p_v = any_input();
+        auto p_q = any_input(is_real);
+        auto p_k = any_input(is_real);
+        auto p_v = any_input(is_real);
         auto p_k_t =
             wrap_type<v1::Transpose>({optional<v0::Convert>(p_k), wrap_type<v0::Constant>(is_order({0, 1, 3, 2}))});
         auto p_qk = wrap_type<v0::MatMul>({optional<v0::Convert>(p_q), p_k_t}, plain_matmul);
@@ -189,7 +200,7 @@ public:
         auto p_cap = wrap_type<v0::Constant>(is_scalar);
         auto p_mask = any_input();
         auto p_masked = wrap_type<v1::Add>({wrap_type<v1::Multiply>({p_tanh, p_cap}), p_mask});
-        auto p_softmax = wrap_type<v8::Softmax>({p_masked});
+        auto p_softmax = wrap_type<v8::Softmax>({p_masked}, last_axis_softmax);
         auto p_out = wrap_type<v0::MatMul>({p_softmax, optional<v0::Convert>(p_v)}, plain_matmul);
         auto p_order = wrap_type<v0::Constant>(is_order({0, 2, 1, 3}));
         auto p_root = wrap_type<v1::Transpose>({p_out, p_order});
@@ -198,11 +209,7 @@ public:
             const auto& pm = m.get_pattern_value_map();
             const auto q = pm.at(p_q), k = pm.at(p_k), v = pm.at(p_v), mask_in = pm.at(p_mask);
             const auto type = q.get_element_type();
-            if (!type.is_real() || k.get_element_type() != type || v.get_element_type() != type)
-                return false;
-            const auto softmax = ov::as_type_ptr<v8::Softmax>(pm.at(p_softmax).get_node_shared_ptr());
-            const auto rank = softmax->get_input_partial_shape(0).rank();
-            if (rank.is_dynamic() || (softmax->get_axis() != -1 && softmax->get_axis() != rank.get_length() - 1))
+            if (k.get_element_type() != type || v.get_element_type() != type)
                 return false;
 
             const auto value = [&](const std::shared_ptr<ov::Node>& pattern) {
@@ -210,22 +217,28 @@ public:
             };
             const float scale = value(p_pre_scale) * value(p_cap);
 
+            ov::NodeVector created;
+            const auto add = [&](const std::shared_ptr<ov::Node>& node) {
+                created.push_back(node);
+                return node;
+            };
             ov::Output<ov::Node> mask = mask_in;
             if (ov::as_type_ptr<v0::Convert>(mask.get_node_shared_ptr()))
                 mask = mask.get_node_shared_ptr()->input_value(0);
             if (mask.get_element_type() != type)
-                mask = std::make_shared<v0::Convert>(mask, type);
+                mask = add(std::make_shared<v0::Convert>(mask, type));
 
             const auto root = m.get_match_root();
-            const auto sdpa = std::make_shared<v13::ScaledDotProductAttention>(q,
-                                                                               k,
-                                                                               v,
-                                                                               mask,
-                                                                               v0::Constant::create(type, {}, {scale}),
-                                                                               false);
-            ov::Output<ov::Node> out = std::make_shared<v1::Transpose>(sdpa, pm.at(p_order));
+            const auto sdpa =
+                add(std::make_shared<v13::ScaledDotProductAttention>(q,
+                                                                     k,
+                                                                     v,
+                                                                     mask,
+                                                                     add(v0::Constant::create(type, {}, {scale})),
+                                                                     false));
+            auto out = add(std::make_shared<v1::Transpose>(sdpa, pm.at(p_order)));
             if (root->get_output_element_type(0) != type)
-                out = std::make_shared<v0::Convert>(out, root->get_output_element_type(0));
+                out = add(std::make_shared<v0::Convert>(out, root->get_output_element_type(0)));
 
             ov::NodeVector matched;
             for (const auto& [pattern, output] : pm) {
@@ -234,9 +247,9 @@ public:
                     output != mask_in)
                     matched.push_back(node);
             }
-            ov::copy_runtime_info(matched, ov::NodeVector{sdpa, out.get_node_shared_ptr()});
-            out.get_node_shared_ptr()->set_friendly_name(root->get_friendly_name());
-            ov::replace_node(root, out.get_node_shared_ptr());
+            ov::copy_runtime_info(matched, created);
+            out->set_friendly_name(root->get_friendly_name());
+            ov::replace_node(root, out);
             return true;
         };
         register_matcher(std::make_shared<ov::pass::pattern::Matcher>(p_root, "gguf::SoftCappedAttentionToSDPA"),
@@ -408,7 +421,8 @@ bool AdaptToGenAI::run_on_model(const std::shared_ptr<ov::Model>& model) {
     ov::pass::Manager self_correcting_axis_manager;
     self_correcting_axis_manager.register_pass<DropInpOutIdsRowSelect>();
     self_correcting_axis_manager.register_pass<FixEmbdAxis>();
-    self_correcting_axis_manager.register_pass<SoftCappedAttentionToSDPA>();
+    if (!m_keep_attention_soft_cap)
+        self_correcting_axis_manager.register_pass<SoftCappedAttentionToSDPA>();
     self_correcting_axis_manager.run_passes(model);
     if (const auto inp_out_ids = find_parameter(model, "inp_out_ids")) {
         for (const auto& op : model->get_ordered_ops()) {
