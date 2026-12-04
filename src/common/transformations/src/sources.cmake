@@ -338,6 +338,7 @@ set(TRANSPOSE_SINKING_SOURCES
 set(UTILS_SOURCES
     # ENABLE_DEBUG_CAPS is ON
     $<$<BOOL:${ENABLE_DEBUG_CAPS}>:${CMAKE_CURRENT_LIST_DIR}/transformations/utils/extract_subgraph.cpp>
+    ${CMAKE_CURRENT_LIST_DIR}/transformations/utils/moe_compressed_utils.cpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/utils/utils.cpp
 )
 
