@@ -1964,7 +1964,7 @@ public:
         _hidden_size = static_cast<int>(cur_moe->_config.hidden_size);
         _intermediate_size = static_cast<int>(cur_moe->_config.inter_size);
 
-        const size_t subgroup_size = instance.get_impl_params()->get_device_info().arch >= gpu_arch::xe2 ? 32 : 16;
+        const size_t subgroup_size = get_gemv_subgroup_size(*instance.get_impl_params());
 
         auto batch_mem_ptr = get_batched_gemv_expert_ids(stream, instance, scratch, token_num);
         if (!batch_mem_ptr) {
@@ -2105,7 +2105,7 @@ public:
                                                scratch_buffers& scratch,
                                                size_t token_num) const {
         const auto& info = instance.get_impl_params()->get_device_info();
-        const size_t subgroup_size = info.arch >= gpu_arch::xe2 ? 32 : 16;
+        const size_t subgroup_size = get_gemv_subgroup_size(*instance.get_impl_params());
         // The local size must divide hidden_size: drivers may reject non-uniform work-groups (-54).
         const size_t hidden_size = static_cast<size_t>(_hidden_size);
         size_t reduce_lws = std::min(static_cast<size_t>(info.max_work_group_size), size_t{1024}) / subgroup_size * subgroup_size;

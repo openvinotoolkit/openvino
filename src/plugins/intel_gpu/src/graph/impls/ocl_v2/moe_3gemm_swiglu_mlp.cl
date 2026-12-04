@@ -103,11 +103,11 @@
         sum_all1 += ((float)p1_ - x_ * MOE_SPLIT_ZP(MOE_SPLIT_PICK_U4(lz1_, OFF, GS))) * MOE_SPLIT_PICK_U4(ls1_, OFF, GS); \
     }
 // Block-read element J of a lane: K-element J * SUBGROUP_SIZE + lane, all in group J
-#define MOE_SPLIT_PICK_U8(v, J, GS) sub_group_broadcast(v, (uint)(J))
-#define MOE_SPLIT_U8_TERM(J, A, W0, W1, GS)                                                                                     \
+#define MOE_SPLIT_PICK_U8(v, J) sub_group_broadcast(v, (uint)(J))
+#define MOE_SPLIT_U8_TERM(J, A, W0, W1)                                                                                         \
     {                                                                                                                           \
-        sum_all0 += (float)(A) * ((float)DEQUANT_8BIT(W0) - MOE_SPLIT_ZP(MOE_SPLIT_PICK_U8(lz0_, J, GS))) * MOE_SPLIT_PICK_U8(ls0_, J, GS); \
-        sum_all1 += (float)(A) * ((float)DEQUANT_8BIT(W1) - MOE_SPLIT_ZP(MOE_SPLIT_PICK_U8(lz1_, J, GS))) * MOE_SPLIT_PICK_U8(ls1_, J, GS); \
+        sum_all0 += (float)(A) * ((float)DEQUANT_8BIT(W0) - MOE_SPLIT_ZP(MOE_SPLIT_PICK_U8(lz0_, J))) * MOE_SPLIT_PICK_U8(ls0_, J); \
+        sum_all1 += (float)(A) * ((float)DEQUANT_8BIT(W1) - MOE_SPLIT_ZP(MOE_SPLIT_PICK_U8(lz1_, J))) * MOE_SPLIT_PICK_U8(ls1_, J); \
     }
 
 // Per-expert byte strides for compression code DT (0=u4/i4, 1=u8/i8, 2=f16) and group size GS.
@@ -308,10 +308,10 @@ inline void gate_up_gemv_n2x_u8(const __global uchar* weight,
             uchar4 b = intel_sub_group_block_read_uc4((const __global uchar*)B + gk * FAKE_GROUP_SIZE);
             uchar4 b2 = intel_sub_group_block_read_uc4((const __global uchar*)(B + K + gk * FAKE_GROUP_SIZE));
             MOE_SPLIT_LOAD(GATE_UP_GROUP_SIZE, MOE_SPLIT_LOAD_ZP8)
-            MOE_SPLIT_U8_TERM(0, a.s0, b.s0, b2.s0, GATE_UP_GROUP_SIZE)
-            MOE_SPLIT_U8_TERM(1, a.s1, b.s1, b2.s1, GATE_UP_GROUP_SIZE)
-            MOE_SPLIT_U8_TERM(2, a.s2, b.s2, b2.s2, GATE_UP_GROUP_SIZE)
-            MOE_SPLIT_U8_TERM(3, a.s3, b.s3, b2.s3, GATE_UP_GROUP_SIZE)
+            MOE_SPLIT_U8_TERM(0, a.s0, b.s0, b2.s0)
+            MOE_SPLIT_U8_TERM(1, a.s1, b.s1, b2.s1)
+            MOE_SPLIT_U8_TERM(2, a.s2, b.s2, b2.s2)
+            MOE_SPLIT_U8_TERM(3, a.s3, b.s3, b2.s3)
 #    elif ELEMS_PER_LANE == 4
             float2 sum0;
             float2 sum1;
@@ -341,8 +341,8 @@ inline void gate_up_gemv_n2x_u8(const __global uchar* weight,
             uchar2 b = intel_sub_group_block_read_uc2((const __global uchar*)B + gk * FAKE_GROUP_SIZE);
             uchar2 b2 = intel_sub_group_block_read_uc2((const __global uchar*)(B + K + gk * FAKE_GROUP_SIZE));
             MOE_SPLIT_LOAD(GATE_UP_GROUP_SIZE, MOE_SPLIT_LOAD_ZP8)
-            MOE_SPLIT_U8_TERM(0, a.s0, b.s0, b2.s0, GATE_UP_GROUP_SIZE)
-            MOE_SPLIT_U8_TERM(1, a.s1, b.s1, b2.s1, GATE_UP_GROUP_SIZE)
+            MOE_SPLIT_U8_TERM(0, a.s0, b.s0, b2.s0)
+            MOE_SPLIT_U8_TERM(1, a.s1, b.s1, b2.s1)
 #    elif ELEMS_PER_LANE == 2
             // Each lane reads 2 K-elements (8-bit weights, 1 byte each).
             float sum0;
@@ -892,10 +892,10 @@ inline void down_gemv_n2x_u8(const __global uchar* weight,
             uchar4 b = intel_sub_group_block_read_uc4((const __global uchar*)B + gk * FAKE_GROUP_SIZE);
             uchar4 b2 = intel_sub_group_block_read_uc4((const __global uchar*)B + K + gk * FAKE_GROUP_SIZE);
             MOE_SPLIT_LOAD(DOWN_GROUP_SIZE, MOE_SPLIT_LOAD_ZP8)
-            MOE_SPLIT_U8_TERM(0, a.s0, b.s0, b2.s0, DOWN_GROUP_SIZE)
-            MOE_SPLIT_U8_TERM(1, a.s1, b.s1, b2.s1, DOWN_GROUP_SIZE)
-            MOE_SPLIT_U8_TERM(2, a.s2, b.s2, b2.s2, DOWN_GROUP_SIZE)
-            MOE_SPLIT_U8_TERM(3, a.s3, b.s3, b2.s3, DOWN_GROUP_SIZE)
+            MOE_SPLIT_U8_TERM(0, a.s0, b.s0, b2.s0)
+            MOE_SPLIT_U8_TERM(1, a.s1, b.s1, b2.s1)
+            MOE_SPLIT_U8_TERM(2, a.s2, b.s2, b2.s2)
+            MOE_SPLIT_U8_TERM(3, a.s3, b.s3, b2.s3)
 #    elif ELEMS_PER_LANE == 4
             float2 sum0;
             float2 sum1;
@@ -925,8 +925,8 @@ inline void down_gemv_n2x_u8(const __global uchar* weight,
             uchar2 b = intel_sub_group_block_read_uc2((const __global uchar*)B + gk * FAKE_GROUP_SIZE);
             uchar2 b2 = intel_sub_group_block_read_uc2((const __global uchar*)B + K + gk * FAKE_GROUP_SIZE);
             MOE_SPLIT_LOAD(DOWN_GROUP_SIZE, MOE_SPLIT_LOAD_ZP8)
-            MOE_SPLIT_U8_TERM(0, a.s0, b.s0, b2.s0, DOWN_GROUP_SIZE)
-            MOE_SPLIT_U8_TERM(1, a.s1, b.s1, b2.s1, DOWN_GROUP_SIZE)
+            MOE_SPLIT_U8_TERM(0, a.s0, b.s0, b2.s0)
+            MOE_SPLIT_U8_TERM(1, a.s1, b.s1, b2.s1)
 #    elif ELEMS_PER_LANE == 2
             // Each lane reads 2 K-elements (8-bit weights, 1 byte each).
             float sum0;
