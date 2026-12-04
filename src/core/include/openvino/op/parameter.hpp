@@ -33,6 +33,8 @@ public:
 
     std::shared_ptr<Node> clone_with_new_inputs(const OutputVector& new_args) const override;
 
+    bool can_constant_fold(const OutputVector& inputs_values) const override;
+
     bool is_relevant_to_shapes() const;
     void set_is_relevant_to_shapes(bool is_relevant);
 
