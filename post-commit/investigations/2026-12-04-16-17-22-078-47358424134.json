@@ -1,0 +1,46 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-04-16-17-22-078-47358424134",
+  "timestamp": "2026-12-04T16:17:22Z",
+  "run_id": "47358424134",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/47358424134",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "commit_sha": "c053eb988b670c0f67508ae585845fea72c06349",
+  "pr_number": "40475",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40475",
+  "author": "wilson-seok",
+  "category": "Flaky Test",
+  "title": "OpenVINO JS API unit test partial_shape.test.js fails at file level with all subtests passing (Windows)",
+  "signature": "node --test tests/unit/partial_shape.test.js file-level failure: test failed with all subtests passing, exit code 1|Flaky Test",
+  "signature_hash": "252fe981b0731b81",
+  "confidence": "Low",
+  "failed_jobs": [
+    {
+      "name": "JS API (26)",
+      "conclusion": "failure",
+      "symptom": "npm test reports tests\\unit\\partial_shape.test.js as failed ('test failed') although all 7 of its subtests printed passing; suite totals 284 tests, 283 pass, 1 fail; exit code 1"
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "'Check status of all jobs' exits 1 because the JS API job failed; a downstream symptom, not an independent defect"
+    }
+  ],
+  "key_errors": [
+    "2026-12-04T15:29:20.9224813Z ℹ tests 283 / ℹ pass 283 / ℹ fail 0  (first npm test run of the same job, job-145151922817.log line 1291-1294)",
+    "2026-12-04T15:29:26.0472050Z ✖ tests\\unit\\partial_shape.test.js (108.2778ms)  (second npm test run, job-145151922817.log line 1566)",
+    "2026-12-04T15:29:26.0798847Z ℹ tests 284 / ℹ pass 283 / ℹ fail 1  (job-145151922817.log line 1701-1704)",
+    "2026-12-04T15:29:26.0801774Z test at tests\\unit\\partial_shape.test.js:1:1 / 'test failed'  (job-145151922817.log line 1712-1714)",
+    "2026-12-04T15:29:26.0816699Z ##[error]Process completed with exit code 1.  (job-145151922817.log line 1715)"
+  ],
+  "root_cause": "The failure is at file level, not an assertion. node:test marked tests/unit/partial_shape.test.js as failed with the generic message 'test failed', yet all 7 subtests in 'ov.PartialShape tests' printed passing, and no assertion message or stderr was captured. The most likely reading is that the file's child process exited non-zero after its tests completed, for example from a native addon teardown problem at exit. This is unproven: the log has no stderr, signal, or crash dump. The same file passed 283/283 earlier in the same job (first npm test run), and the triggering commit c053eb98 changes only 10 files under src/plugins/intel_gpu, not the JS binding, so the commit is not implicated. The failure is intermittent and environment-dependent.",
+  "reproduction_steps": "On a Windows x64 runner with OpenVINO JS libs built: set OPENVINO_JS_DIR to src/bindings/js/node and OPENVINO_JS_LIBS_DIR to its bin directory, then run 'npm run test_setup' followed by 'node --expose-gc --test ./tests/unit/partial_shape.test.js' in a loop (about 20 iterations), recording the exit code and stderr of each run. Locally this is likely to pass; the failure is intermittent.",
+  "recommended_actions": [
+    "Re-run the 'JS API (26)' Windows job on master to see whether the file-level failure reproduces; if it does not, keep the record as a flaky test.",
+    "Capture the child process exit code and stderr for file-level failures in the JS unit test runner (tests/unit/*.test.js run via node --test) so a future occurrence is diagnosable.",
+    "Loop 'node --test' on tests/unit/partial_shape.test.js on the aks-win runner and check for non-zero exit with no failing subtest.",
+    "Inspect exit-time behaviour of the native addon (src/bindings/js/node/src/partial_shape_wrap.cpp and addon.cpp) only if the loop reproduces the failure. Do not change test tolerances without evidence."
+  ],
+  "prevention_strategies": "Make file-level node:test failures print the child's stderr and exit signal, and treat a file failure with all subtests passing as a flaky-test signal rather than a code regression. Keep the JS API job's per-file pass/fail summary so a single-file failure is quickly attributable.",
+  "historical_context": "No prior investigation or pattern mentions partial_shape.test.js or the file-level 'test failed' message across the 198 existing investigations. Related but different JS API signatures: 09126916fe54469f (electron e2e timeout from npm audit 503) and 49e48b464b80bcb7 (test model download timeout from media.githubusercontent.com). Neither matches this failure."
+}

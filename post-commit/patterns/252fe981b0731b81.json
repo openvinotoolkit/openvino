@@ -1,0 +1,19 @@
+{
+  "schema_version": "1.0",
+  "signature": "node --test tests/unit/partial_shape.test.js file-level failure: test failed with all subtests passing, exit code 1|Flaky Test",
+  "signature_hash": "252fe981b0731b81",
+  "title": "OpenVINO JS API unit test partial_shape.test.js fails at file level with all subtests passing (Windows)",
+  "category": "Flaky Test",
+  "count": 1,
+  "first_seen": "2026-12-04T16:17:22Z",
+  "last_seen": "2026-12-04T16:17:22Z",
+  "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/47358424134"
+  ],
+  "affected_commits": [
+    "c053eb988b670c0f67508ae585845fea72c06349"
+  ],
+  "recent_timestamps": [
+    "2026-12-04T16:17:22Z"
+  ]
+}
