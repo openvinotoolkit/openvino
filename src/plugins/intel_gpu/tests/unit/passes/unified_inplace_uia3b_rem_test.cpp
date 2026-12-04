@@ -534,13 +534,13 @@ std::unique_ptr<network> gap_network(engine& eng, MemoryOptMode mode, bool erase
 }
 }  // namespace
 
-TEST(unified_inplace_uia3b_rem, MA1_unified_interval_term_closes_a_missing_restriction_and_MA1b_legacy_characterization) {
+TEST(unified_inplace_uia3b_rem, MA1_without_the_restriction_unified_and_legacy_answer_alike_K5_gap_is_open) {
     auto& eng = get_test_engine();
     REQUIRE_OCL_RM(eng);
     // as built: the restriction exists (skipped_branch_memory_dependencies), both modes answer false
     EXPECT_FALSE(gap_network(eng, MemoryOptMode::legacy, false)->may_alias("W", "in"));
     EXPECT_FALSE(gap_network(eng, MemoryOptMode::unified_pool, false)->may_alias("W", "in"));
-    // restriction removed (the first node gap of oooq_memory_dependencies, K5): legacy has no other guard, the interval term still answers false
+    // restriction removed (the first node gap of oooq_memory_dependencies, K5): neither mode has another guard
     auto legacy = gap_network(eng, MemoryOptMode::legacy, true);
     auto uni = gap_network(eng, MemoryOptMode::unified_pool, true);
     ASSERT_TRUE(uni->get_program()->get_storage_graph()->unified_active());
@@ -550,8 +550,10 @@ TEST(unified_inplace_uia3b_rem, MA1_unified_interval_term_closes_a_missing_restr
     // MA1b: characterization, not a requirement. U still reads `in` after W wrote the buffer, yet legacy relies on the restriction alone.
     EXPECT_TRUE(legacy->may_alias("W", "in")) << "MA1b: legacy has no second guard once the restriction is missing (defect K5 class); when that is fixed this "
                                                 "expectation must be rewritten, it is not a regression";
-    // MA1: unified (HEAD before this slice answered true here)
-    EXPECT_FALSE(uni->may_alias("W", "in"));
+    // MA1: the S-A2 interval term of may_alias was removed (the input of may_alias is always an input_layout, an external root class that is never
+    // interval-eligible; the term was constructively false for it and disabled the zero-copy stateless_kv binding). Unified now answers like legacy;
+    // the K5 gap stays open here (characterization, see MA1b), it is not covered by the interval pool.
+    EXPECT_TRUE(uni->may_alias("W", "in")) << "characterization: same answer as legacy since the interval term was removed";
 }
 
 TEST(unified_inplace_uia3b_rem, MA2_input_dead_before_the_writer_is_still_aliasable) {

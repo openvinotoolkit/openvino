@@ -885,14 +885,6 @@ bool network::may_alias(const primitive_id& output_id, const primitive_id& input
     // Walk back from the output to the primitives that actually write its buffer; none of them
     // may be restricted from sharing a buffer with the input.
     const auto input_uid = static_cast<uint32_t>(input->get_node().get_unique_id());
-    // UIA-3b-rem (S-A2): in a unified_active program the interval of every writer tensor is compared with the class interval of the input as well.
-    // The interval term only adds reasons to answer false (it is OR-ed with the restriction term), so the true set is a subset of the legacy one. It
-    // also covers the first node gap of oooq_memory_dependencies. Outside unified_active nothing below is evaluated differently from before.
-    const storage_graph* storage = _program != nullptr ? _program->get_storage_graph() : nullptr;
-    if (storage != nullptr && !storage->unified_active()) {
-        storage = nullptr;
-    }
-    const storage_class* input_class = storage != nullptr ? storage->class_of(input->get_node(), 0) : nullptr;
     // (inst, port): the same instance reached through different ports is a different tensor and is checked once per port
     std::set<std::pair<const primitive_inst*, size_t>> visited;
     std::stack<std::pair<const primitive_inst*, size_t>> pending;
@@ -917,11 +909,6 @@ bool network::may_alias(const primitive_id& output_id, const primitive_id& input
         if (pos_it == _exec_positions.end() || pos_it->second <= input_pos_it->second)
             return false;
         const auto& node = inst->get_node();
-        if (storage != nullptr) {
-            const auto iv = storage->tensor_interval(node, static_cast<uint16_t>(inst_port));
-            if (input_class == nullptr || !input_class->class_iv.valid || !iv.valid || input_class->class_iv.overlaps(iv))
-                return false;
-        }
         if (!node.can_be_optimized() && !node.is_runtime_skippable())
             continue;
         // May borrow its buffer from a producer; if it still executes, it was already checked as a writer above.
