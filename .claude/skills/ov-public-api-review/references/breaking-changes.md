@@ -68,9 +68,11 @@ The same call with the same input gives a different result.
 
 ## 4. Data and format compatibility (strict)
 
-- Serialized models, caches, blobs, and config files: fields or versions an older reader cannot read, artifacts an
+- Serialized models, blobs, and config files: fields or versions an older reader cannot read, artifacts an
   older writer produced that the new reader rejects, changed field meaning or order.
-- Changed identity or hashing of cache keys, which silently invalidates caches.
+- Caches: check the documented guarantee first. Cache content may differ between releases and be invalidated, so a
+  rejected or recompiled entry is not a break. Report stale data that is reused or misread, such as a changed layout
+  or meaning under an unchanged key or version, and a cache a feature documents as portable.
 - Renamed keys or attributes in text, XML, or JSON formats; changed magic numbers or version checks.
 
 ## 5. Implementer compatibility (strict)

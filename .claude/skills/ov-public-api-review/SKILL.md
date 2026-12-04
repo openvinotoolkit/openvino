@@ -1,6 +1,6 @@
 ---
 name: ov-public-api-review
-description: Review OpenVINO public API changes (installed or developer-package headers, exported symbols, interfaces implemented by plugins or extensions, public properties, serialized or cache formats, and language-binding APIs) to detect breaking or risky design changes and decide whether the change can affect the production library and needs manual review. Use when a pull request, branch, commit, or local diff touches such surfaces. Do not use for internal-only changes, code style, or general C++ correctness; use code-review for those.
+description: Review OpenVINO public API changes (installed or developer-package headers, exported symbols, interfaces implemented by plugins or extensions, public properties, serialized or cache formats, language-binding APIs, and the installed CMake package contract) to detect breaking or risky design changes and decide whether the change can affect the production library and needs manual review. Use when a pull request, branch, commit, or local diff touches such surfaces. Do not use for internal-only changes, code style, or general C++ correctness; use code-review for those.
 ---
 
 # OpenVINO Public API Review
@@ -41,7 +41,8 @@ Record the base and head SHAs. Read the PR description. Treat author explanation
 1. **Find the public surface in the diff.** Classify each changed file:
    - *Public:* installed headers (check the install rules: an `include/` directory is not necessarily installed),
      exported symbols, public properties, the C API, and the Python and JavaScript bindings.
-   - *Developer API:* `dev_api` directories, used by plugins and out-of-tree extensions.
+   - *Developer API:* `dev_api` directories, used by plugins and out-of-tree extensions, and the installed CMake
+     package contract (exported targets, package configuration files, developer-package functions and macros).
    - *Contract outside headers:* serialized model, cache, or blob formats; property and attribute names; documentation
      of operations and properties.
    - *Implementer interface:* an interface that plugins, extensions, frontends, or callbacks implement.
