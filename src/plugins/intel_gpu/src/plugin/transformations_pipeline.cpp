@@ -475,8 +475,8 @@ static bool should_decompose_sdpa_for_memory_size(size_t max_size,
 }
 
 // A static rank-3 SDPA that stays fused on sdpa_ocl instead of the decomposed Gemm + Softmax + Gemm: the DPAS kernel on, an
-// sdpa_ocl_plain_3d_ok() device, f16, non-causal, no mask or one f16 mask of rank >= 2, at most a constant scalar scale, one
-// equal static head size that sdpa_ocl_plain_3d_head_ok() accepts. Anything else keeps should_decompose_sdpa_for_memory_size()
+// sdpa_ocl_plain_3d_ok() device, f16, non-causal, no mask or one f16 mask of rank >= 2, at most a positive constant scalar scale,
+// one equal static head size that sdpa_ocl_plain_3d_head_ok() accepts. Anything else keeps should_decompose_sdpa_for_memory_size()
 // (docs/sdpa_ocl.md, "Rank-3 plain SDPA").
 static bool is_fused_sdpa_ocl_3d_faster(const cldnn::device_info& info,
                                         bool dpas_kernel_enabled,
@@ -497,10 +497,11 @@ static bool is_fused_sdpa_ocl_3d_faster(const cldnn::device_info& info,
                         sdpa->get_input_partial_shape(3).size() < 2)) {
         return false;
     }
-    // A scale is a constant scalar (a jit constant of the kernel); a runtime scale input is another kernel path.
+    // A scale is a constant scalar (a jit constant of the kernel); a runtime scale input is another kernel path. sdpa_ocl
+    // needs it positive (SDPAOpt::dpas_sdpa_op_supported()), so any other one keeps the decomposition.
     if (inputs == 5) {
         const auto scale = ov::as_type_ptr<ov::op::v0::Constant>(sdpa->get_input_node_shared_ptr(4));
-        if (!scale || ov::shape_size(scale->get_shape()) != 1) {
+        if (!scale || ov::shape_size(scale->get_shape()) != 1 || !(scale->cast_vector<float>()[0] > 0.0F)) {
             return false;
         }
     }

@@ -455,6 +455,12 @@ bool SDPAOpt::dpas_sdpa_op_supported(const RuntimeParams& params, bool allow_sca
         return false;
     }
 
+    // sdpa_ocl takes the softmax maximum over the unscaled logits, which is the maximum of the scaled ones only for a scale
+    // above 0 (with a mask, its exp2 clamp then gives uniform weights). Any other constant scale runs on sdpa_opt.
+    if (desc->scale_val.has_value() && !(desc->scale_val.value() > 0.0F)) {
+        return false;
+    }
+
     auto data_inputs_num = get_data_inputs_num(*desc);
     // A single-element runtime attention mask (rank-0 scalar or 1-element 1D placeholder): the sdpa_ocl kernel reads
     // the one value and adds it to every logit. Rejected unless the caller allows it (validate_impl() does not).
