@@ -1,32 +1,31 @@
 {
   "models": {
     "ids/language": {
-      "graph_sha256": "211fdcf129cde4db89675bbf9394b6845c32e1af12ae385bb098c45ee53e0ed4",
+      "graph_sha256": "398f7866948aeb16fb131ec6553054f7d3e61f3ff4de1e1eca037059737331b4",
       "ops": [
-        ["Add","opset1",163],
+        ["Add","opset1",162],
         ["Assign","opset6",32],
         ["Broadcast","opset3",32],
-        ["Concat","opset1",166],
-        ["Constant","opset1",1307],
-        ["Convert","opset1",72],
+        ["Concat","opset1",164],
+        ["Constant","opset1",1294],
+        ["Convert","opset1",70],
         ["Cos","opset1",1],
         ["CumSum","opset3",1],
         ["GGUFPlannedWeight","gguf",195],
-        ["Gather","opset8",120],
+        ["Gather","opset8",116],
         ["GatherElements","opset6",16],
         ["GatherMatmul","extension",48],
         ["LessEqual","opset1",1],
         ["LogicalAnd","opset1",1],
         ["MatMul","opset1",81],
-        ["Multiply","opset1",343],
+        ["Multiply","opset1",342],
         ["NotEqual","opset1",1],
         ["Parameter","opset1",4],
         ["Power","opset1",130],
-        ["Range","opset4",1],
         ["ReadValue","opset6",32],
         ["ReduceMean","opset1",65],
         ["ReduceSum","opset1",16],
-        ["Reshape","opset1",380],
+        ["Reshape","opset1",374],
         ["Result","opset1",1],
         ["ScaledDotProductAttention","opset13",16],
         ["Select","opset1",1],
@@ -36,7 +35,7 @@
         ["Softmax","opset8",16],
         ["Sqrt","opset1",65],
         ["Squeeze","opset1",50],
-        ["Subtract","opset1",3],
+        ["Subtract","opset1",2],
         ["Swish","opset4",16],
         ["TopK","opset11",16],
         ["Transpose","opset1",273],
@@ -49,12 +48,12 @@
         ["MatMul","4","f32","ggml:2/group:32/weight:i4",64]
       ],
       "totals": {
-        "edges": 4692,
+        "edges": 4652,
         "inputs": 4,
-        "nodes": 3850,
+        "nodes": 3819,
         "outputs": 1,
         "states": 32,
-        "top_level_nodes": 3850
+        "top_level_nodes": 3819
       }
     }
   },

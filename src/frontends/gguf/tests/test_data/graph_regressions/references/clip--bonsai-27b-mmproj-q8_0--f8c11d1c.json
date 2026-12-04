@@ -26,7 +26,7 @@
       }
     },
     "vision_embeddings_merger": {
-      "graph_sha256": "fec2e2ba09696af0c7dc43a65c4cce7a9c20c5a37de070cae6d9c8a703d435af",
+      "graph_sha256": "ac7d68ec65c5f4a03659d3ebab0a51896939ccc75f183e5f44d8781bc04aad6b",
       "ops": [
         ["Add","opset1",327],
         ["Concat","opset1",55],

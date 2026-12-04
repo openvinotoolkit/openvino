@@ -1,7 +1,7 @@
 {
   "models": {
     "audio_embeddings": {
-      "graph_sha256": "619a12dd3caf1206724df5a6e1e7e8a417a2db78954f3c5239a15f5ed11c3b31",
+      "graph_sha256": "0b793b8853e5c146674f13c14aba3271858abdc1c09bb3b4510944eaef773970",
       "ops": [
         ["Add","opset1",61],
         ["Broadcast","opset3",5],
@@ -38,7 +38,7 @@
       }
     },
     "audio_generation_codec": {
-      "graph_sha256": "847a573872957aa5532b5639b7fb71345a75758203e12145073fd856e6098765",
+      "graph_sha256": "f1b66b1bcbf402686d088af630e17e4e75b8cd3e4bcfd87a5fbbd9e69c5bc539",
       "ops": [
         ["Add","opset1",174],
         ["Clamp","opset1",1],
@@ -86,7 +86,7 @@
       }
     },
     "audio_generation_predictor": {
-      "graph_sha256": "1843aa93fd18c9d322e6d4cccd8ff80182538e4240a6a913bcade28ee2ada499",
+      "graph_sha256": "97e9392d55c6321f3e48fe0f3a790d2a7170b9df17958c2cf91da896d00f8ce3",
       "ops": [
         ["Add","opset1",855],
         ["Broadcast","opset3",158],

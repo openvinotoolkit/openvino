@@ -1,7 +1,7 @@
 {
   "models": {
     "vision_embeddings": {
-      "graph_sha256": "001f4f36bd59dec8e411070b5db15dc52a608dffc41ae39227055f9dbaecb406",
+      "graph_sha256": "4a32004ff7aad8931bd3e321fb7a2c99a59477cb55def654ba94236eba896e08",
       "ops": [
         ["Add","opset1",274],
         ["AvgPool","opset1",1],

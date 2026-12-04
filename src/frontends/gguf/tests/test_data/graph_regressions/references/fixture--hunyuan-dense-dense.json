@@ -1,28 +1,28 @@
 {
   "models": {
     "ids/language": {
-      "graph_sha256": "159999cc411e7537272f606fbc37f4e0f0d721c99421ff784255ff8da4e31e1a",
+      "graph_sha256": "3d36fc0bdbfeaa5f871e33f640b1a7feb036af6868e14453aecc39c9006efb02",
       "ops": [
-        ["Add","opset1",31],
+        ["Add","opset1",30],
         ["Assign","opset6",4],
-        ["Concat","opset1",15],
-        ["Constant","opset1",142],
-        ["Convert","opset1",22],
+        ["Concat","opset1",14],
+        ["Constant","opset1",130],
+        ["Convert","opset1",20],
         ["Cos","opset1",1],
         ["CumSum","opset3",1],
+        ["Divide","opset1",1],
         ["GGUFPlannedWeight","gguf",31],
-        ["Gather","opset8",14],
+        ["Gather","opset8",10],
         ["LessEqual","opset1",1],
         ["LogicalAnd","opset1",1],
         ["MatMul","opset1",19],
-        ["Multiply","opset1",52],
+        ["Multiply","opset1",50],
         ["NotEqual","opset1",1],
         ["Parameter","opset1",4],
         ["Power","opset1",18],
-        ["Range","opset4",1],
         ["ReadValue","opset6",4],
         ["ReduceMean","opset1",9],
-        ["Reshape","opset1",35],
+        ["Reshape","opset1",30],
         ["Result","opset1",1],
         ["Select","opset1",1],
         ["ShapeOf","opset3",4],
@@ -30,26 +30,26 @@
         ["Slice","opset8",2],
         ["Softmax","opset8",2],
         ["Sqrt","opset1",9],
-        ["Squeeze","opset1",7],
-        ["Subtract","opset1",3],
+        ["Squeeze","opset1",6],
+        ["Subtract","opset1",2],
         ["Swish","opset4",2],
         ["Tanh","opset1",3],
         ["Transpose","opset1",27],
-        ["Unsqueeze","opset1",10],
+        ["Unsqueeze","opset1",9],
         ["VariadicSplit","opset1",4]
       ],
       "projections": [
-        ["MatMul","3","f32","ggml:0/group:1/weight:f32",4],
+        ["MatMul","3","f32","ggml:0/group:1/weight:f32",5],
         ["MatMul","4","f32","computed",4],
-        ["MatMul","4","f32","ggml:0/group:1/weight:f32",11]
+        ["MatMul","4","f32","ggml:0/group:1/weight:f32",10]
       ],
       "totals": {
-        "edges": 586,
+        "edges": 546,
         "inputs": 4,
-        "nodes": 482,
+        "nodes": 452,
         "outputs": 1,
         "states": 4,
-        "top_level_nodes": 482
+        "top_level_nodes": 452
       }
     }
   },

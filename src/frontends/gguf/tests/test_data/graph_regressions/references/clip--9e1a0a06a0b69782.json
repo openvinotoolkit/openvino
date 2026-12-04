@@ -1,7 +1,7 @@
 {
   "models": {
     "audio_embeddings": {
-      "graph_sha256": "4916b13d8384f1bc33583a698c411b0db13c36fc76a372b84cd14ecd2acc33eb",
+      "graph_sha256": "0808bf55a7652eb36454ff2bd2fb5c30d11ec7cba15b3ec83c7db0f0453312b3",
       "ops": [
         ["Add","opset1",292],
         ["AvgPool","opset1",1],

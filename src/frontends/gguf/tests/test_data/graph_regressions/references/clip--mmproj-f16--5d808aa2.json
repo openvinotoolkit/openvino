@@ -1,7 +1,7 @@
 {
   "models": {
     "audio_embeddings": {
-      "graph_sha256": "c45ce8564c49eb3a1e6e822160e3afabf7d80b5af5c8fc358817ea45fc719677",
+      "graph_sha256": "f737e96049c54f8da09254bff2b01cfe0f7f1d54c97558a0af106fe63a9b7a19",
       "ops": [
         ["Add","opset1",187],
         ["Broadcast","opset3",13],
@@ -56,7 +56,7 @@
       }
     },
     "vision_embeddings": {
-      "graph_sha256": "87308bd0b5c8fd3897ada7de6a66fdb53313aeaaa395678bed6ecff7d5b8fc04",
+      "graph_sha256": "41e940cd5c178950f0a360ffae5d3e351b9e1e46f7dbbcd235e8d0fe779dc783",
       "ops": [
         ["Add","opset1",277],
         ["AvgPool","opset1",1],

@@ -534,6 +534,7 @@ Json runtime_keys(const ov::RTMap& info, bool node = false) {
                                                 "gguf_mmproj",
                                                 "gguf_architecture",
                                                 "gguf_is_imrope",
+                                                "gguf_classifier",
                                                 "gguf_model_contract"};
     Json result = Json::object();
     for (const auto& [name, value] : info) {

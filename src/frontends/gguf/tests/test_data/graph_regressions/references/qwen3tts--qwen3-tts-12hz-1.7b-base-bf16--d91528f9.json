@@ -1,29 +1,28 @@
 {
   "models": {
     "embeds/language": {
-      "graph_sha256": "c0b7ca09b98d0f352b2c524bff003ad765ac98c72ff14dbaf69cfdad7642ac25",
+      "graph_sha256": "59d7c6f4d6921101de72b0a30c4b4fef8aa97a31653336b09c9cdf1beb0d9a63",
       "ops": [
-        ["Add","opset1",226],
+        ["Add","opset1",225],
         ["Assign","opset6",56],
         ["Broadcast","opset3",113],
-        ["Concat","opset1",315],
-        ["Constant","opset1",1951],
-        ["Convert","opset1",173],
+        ["Concat","opset1",313],
+        ["Constant","opset1",1937],
+        ["Convert","opset1",171],
         ["Cos","opset1",56],
         ["CumSum","opset3",1],
         ["GGUFPlannedWeight","gguf",310],
-        ["Gather","opset8",148],
+        ["Gather","opset8",144],
         ["LessEqual","opset1",1],
         ["LogicalAnd","opset1",1],
         ["MatMul","opset1",197],
-        ["Multiply","opset1",480],
+        ["Multiply","opset1",479],
         ["NotEqual","opset1",1],
         ["Parameter","opset1",4],
         ["Power","opset1",226],
-        ["Range","opset4",1],
         ["ReadValue","opset6",56],
         ["ReduceMean","opset1",113],
-        ["Reshape","opset1",572],
+        ["Reshape","opset1",566],
         ["Result","opset1",2],
         ["ScaledDotProductAttention","opset13",28],
         ["Select","opset1",1],
@@ -32,10 +31,10 @@
         ["Slice","opset8",2],
         ["Sqrt","opset1",113],
         ["Squeeze","opset1",58],
-        ["Subtract","opset1",3],
+        ["Subtract","opset1",2],
         ["Swish","opset4",28],
         ["Transpose","opset1",393],
-        ["Unsqueeze","opset1",173],
+        ["Unsqueeze","opset1",172],
         ["VariadicSplit","opset1",56]
       ],
       "projections": [
@@ -43,16 +42,16 @@
         ["MatMul","4","f32","ggml:30/group:1/weight:bf16",140]
       ],
       "totals": {
-        "edges": 7089,
+        "edges": 7047,
         "inputs": 4,
-        "nodes": 5946,
+        "nodes": 5913,
         "outputs": 2,
         "states": 56,
-        "top_level_nodes": 5946
+        "top_level_nodes": 5913
       }
     },
     "embeds/text_embeddings": {
-      "graph_sha256": "d655a17763ef9ca7f0bac5b671b59fa9b4351ada7d669f65562c3479b74b26ee",
+      "graph_sha256": "31f7af56500a433d0b49727c0b88baddbde73382935d96ce5440093bc3809cdd",
       "ops": [
         ["Constant","opset1",5],
         ["Convert","opset1",1],
@@ -74,29 +73,28 @@
       }
     },
     "ids/language": {
-      "graph_sha256": "88fb86f51027c81a99263b1467186e90d170ce55e35b69cabc135a39ecbc8230",
+      "graph_sha256": "6cd32fe536c3f1dbc28757aef39b7abb6a49fff3a78c3fceb180bfdf5fbe4c5b",
       "ops": [
-        ["Add","opset1",227],
+        ["Add","opset1",226],
         ["Assign","opset6",56],
         ["Broadcast","opset3",113],
-        ["Concat","opset1",315],
-        ["Constant","opset1",1947],
-        ["Convert","opset1",175],
+        ["Concat","opset1",313],
+        ["Constant","opset1",1934],
+        ["Convert","opset1",173],
         ["Cos","opset1",56],
         ["CumSum","opset3",1],
         ["GGUFPlannedWeight","gguf",311],
-        ["Gather","opset8",148],
+        ["Gather","opset8",144],
         ["LessEqual","opset1",1],
         ["LogicalAnd","opset1",1],
         ["MatMul","opset1",197],
-        ["Multiply","opset1",480],
+        ["Multiply","opset1",479],
         ["NotEqual","opset1",1],
         ["Parameter","opset1",4],
         ["Power","opset1",226],
-        ["Range","opset4",1],
         ["ReadValue","opset6",56],
         ["ReduceMean","opset1",113],
-        ["Reshape","opset1",572],
+        ["Reshape","opset1",566],
         ["Result","opset1",2],
         ["ScaledDotProductAttention","opset13",28],
         ["Select","opset1",1],
@@ -105,10 +103,10 @@
         ["Slice","opset8",2],
         ["Sqrt","opset1",113],
         ["Squeeze","opset1",59],
-        ["Subtract","opset1",3],
+        ["Subtract","opset1",2],
         ["Swish","opset4",28],
         ["Transpose","opset1",392],
-        ["Unsqueeze","opset1",173],
+        ["Unsqueeze","opset1",172],
         ["VariadicSplit","opset1",56]
       ],
       "projections": [
@@ -116,12 +114,12 @@
         ["MatMul","4","f32","ggml:30/group:1/weight:bf16",140]
       ],
       "totals": {
-        "edges": 7095,
+        "edges": 7053,
         "inputs": 4,
-        "nodes": 5946,
+        "nodes": 5914,
         "outputs": 2,
         "states": 56,
-        "top_level_nodes": 5946
+        "top_level_nodes": 5914
       }
     }
   },

@@ -5042,6 +5042,88 @@
         "filename": "Spark-X2.5-4B-Q4_K_M.gguf",
         "header_sha256": "1be98cf9b914ed4b04c08347cc45144e13f54dd5ee03792a19e63cf242d821b0"
       }
+    },
+    {
+      "id": "flint--flint-q8_0--89818e4d",
+      "architecture": "flint",
+      "input_modes": ["ids"],
+      "models": [
+        "unsloth/flint-GGUF/flint-Q8_0.gguf"
+      ],
+      "recipe": "recipes/flint--flint-q8_0--89818e4d.json",
+      "reference": "references/flint--flint-q8_0--89818e4d.json",
+      "source": {
+        "repository": "unsloth/flint-GGUF",
+        "revision": "20468edfc38ab43d6914cc88b08cbecb05d0fc62",
+        "filename": "flint-Q8_0.gguf",
+        "header_sha256": "89818e4d4baa09c15ea7223ec27b48f32031b8fd2123ff4aeec93d52d7f5cefc"
+      }
+    },
+    {
+      "id": "qwen35--minicpm-ocr-jev-f16--4bc05fed",
+      "architecture": "qwen35",
+      "input_modes": ["ids", "embeds"],
+      "models": [
+        "openbmb/MiniCPM-OCR-Jev-gguf/MiniCPM-OCR-Jev-F16.gguf"
+      ],
+      "recipe": "recipes/qwen35--minicpm-ocr-jev-f16--4bc05fed.json",
+      "reference": "references/qwen35--minicpm-ocr-jev-f16--4bc05fed.json",
+      "source": {
+        "repository": "openbmb/MiniCPM-OCR-Jev-gguf",
+        "revision": "6bd2b4b932bbab92de97cea4cc6a754db96fc848",
+        "filename": "MiniCPM-OCR-Jev-F16.gguf",
+        "header_sha256": "4bc05fed25b2c64095c9e88119b534a432300f07653cad2bca429ecf466b755b"
+      }
+    },
+    {
+      "id": "qwen35--minicpm-ocr-jev-q8_0--49f3f371",
+      "architecture": "qwen35",
+      "input_modes": ["ids", "embeds"],
+      "models": [
+        "openbmb/MiniCPM-OCR-Jev-gguf/MiniCPM-OCR-Jev-Q8_0.gguf"
+      ],
+      "recipe": "recipes/qwen35--minicpm-ocr-jev-q8_0--49f3f371.json",
+      "reference": "references/qwen35--minicpm-ocr-jev-q8_0--49f3f371.json",
+      "source": {
+        "repository": "openbmb/MiniCPM-OCR-Jev-gguf",
+        "revision": "6bd2b4b932bbab92de97cea4cc6a754db96fc848",
+        "filename": "MiniCPM-OCR-Jev-Q8_0.gguf",
+        "header_sha256": "49f3f371238e6f23b6942a367db426589b593b7c9bb8eb0eca597b65fec340f1"
+      }
+    },
+    {
+      "id": "qwen35--minicpm-ocr-jev-q4_k_m--e9afb6a7",
+      "architecture": "qwen35",
+      "input_modes": ["ids", "embeds"],
+      "models": [
+        "openbmb/MiniCPM-OCR-Jev-gguf/MiniCPM-OCR-Jev-Q4_K_M.gguf"
+      ],
+      "recipe": "recipes/qwen35--minicpm-ocr-jev-q4_k_m--e9afb6a7.json",
+      "reference": "references/qwen35--minicpm-ocr-jev-q4_k_m--e9afb6a7.json",
+      "source": {
+        "repository": "openbmb/MiniCPM-OCR-Jev-gguf",
+        "revision": "6bd2b4b932bbab92de97cea4cc6a754db96fc848",
+        "filename": "MiniCPM-OCR-Jev-Q4_K_M.gguf",
+        "header_sha256": "e9afb6a79bf6801fa6a8cf367f8cd2072253d48dfc36b478ea2da586fc812b1a"
+      }
+    },
+    {
+      "id": "clip--mmproj-minicpm-ocr-jev-f16--1ba3dea5",
+      "architecture": "clip",
+      "models": [
+        "openbmb/MiniCPM-OCR-Jev-gguf/mmproj-model-f16.gguf"
+      ],
+      "recipe": "recipes/clip--mmproj-minicpm-ocr-jev-f16--1ba3dea5.json",
+      "reference": "references/clip--mmproj-minicpm-ocr-jev-f16--1ba3dea5.json",
+      "projectors": [
+        "vision.qwen3vl_merger"
+      ],
+      "source": {
+        "repository": "openbmb/MiniCPM-OCR-Jev-gguf",
+        "revision": "6bd2b4b932bbab92de97cea4cc6a754db96fc848",
+        "filename": "mmproj-model-f16.gguf",
+        "header_sha256": "1ba3dea5a7fb3db69ff4d1f973a64da6177483c997d0ddd0c2f7b9a01f14bb95"
+      }
     }
   ]
 }

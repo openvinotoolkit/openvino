@@ -1,34 +1,33 @@
 {
   "models": {
     "ids/language": {
-      "graph_sha256": "3df407547ee3b4746f67496f62ae24557e55e551cd680b1e0e1796181b761cde",
+      "graph_sha256": "9734325cb2bb6da3cabb91e6de27e0eaab8d3e8d01933c1b5b737a197f582472",
       "ops": [
-        ["Add","opset1",241],
+        ["Add","opset1",240],
         ["Assign","opset6",40],
         ["Broadcast","opset3",118],
         ["Clamp","opset1",19],
-        ["Concat","opset1",262],
-        ["Constant","opset1",2078],
-        ["Convert","opset1",88],
+        ["Concat","opset1",260],
+        ["Constant","opset1",2065],
+        ["Convert","opset1",86],
         ["Cos","opset1",1],
         ["CumSum","opset3",1],
         ["Divide","opset1",19],
         ["GGUFPlannedWeight","gguf",318],
-        ["Gather","opset8",182],
+        ["Gather","opset8",178],
         ["GatherElements","opset6",19],
         ["GatherMatmul","extension",57],
         ["LessEqual","opset1",1],
         ["LogicalAnd","opset1",1],
         ["MatMul","opset1",160],
-        ["Multiply","opset1",444],
+        ["Multiply","opset1",443],
         ["NotEqual","opset1",1],
         ["Parameter","opset1",4],
         ["Power","opset1",162],
-        ["Range","opset4",1],
         ["ReadValue","opset6",40],
         ["ReduceMean","opset1",81],
         ["ReduceSum","opset1",57],
-        ["Reshape","opset1",577],
+        ["Reshape","opset1",571],
         ["Result","opset1",1],
         ["ScaledDotProductAttention","opset13",20],
         ["ScatterElementsUpdate","opset3",19],
@@ -39,7 +38,7 @@
         ["Slice","opset8",2],
         ["Sqrt","opset1",81],
         ["Squeeze","opset1",61],
-        ["Subtract","opset1",3],
+        ["Subtract","opset1",2],
         ["Swish","opset4",39],
         ["Tile","opset1",19],
         ["TopK","opset11",57],
@@ -57,12 +56,12 @@
         ["MatMul","4","f32","ggml:8/group:32/weight:i8",9]
       ],
       "totals": {
-        "edges": 7385,
+        "edges": 7345,
         "inputs": 4,
-        "nodes": 6083,
+        "nodes": 6052,
         "outputs": 1,
         "states": 40,
-        "top_level_nodes": 6083
+        "top_level_nodes": 6052
       }
     }
   },

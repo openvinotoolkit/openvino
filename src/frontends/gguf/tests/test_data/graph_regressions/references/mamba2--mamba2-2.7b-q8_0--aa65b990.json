@@ -1,24 +1,23 @@
 {
   "models": {
     "ids/language": {
-      "graph_sha256": "56c1376a1cdaa7738b86ebf6a155b7c5f2e9d0acf1ae790d1d986aed18dd632c",
+      "graph_sha256": "77fc5762d843898c64a554f181d1791b9d63b0f36ad8c2ffeea7e4f320ae5888",
       "ops": [
-        ["Add","opset1",386],
+        ["Add","opset1",385],
         ["Assign","opset6",128],
-        ["Concat","opset1",68],
-        ["Constant","opset1",2268],
-        ["Convert","opset1",3],
+        ["Concat","opset1",66],
+        ["Constant","opset1",2253],
+        ["Convert","opset1",1],
         ["GGUFPlannedWeight","gguf",579],
-        ["Gather","opset8",70],
+        ["Gather","opset8",66],
         ["GroupConvolution","opset1",64],
         ["MatMul","opset1",129],
-        ["Multiply","opset1",387],
+        ["Multiply","opset1",386],
         ["Parameter","opset1",4],
         ["Power","opset1",258],
-        ["Range","opset4",1],
         ["ReadValue","opset6",128],
         ["ReduceMean","opset1",129],
-        ["Reshape","opset1",904],
+        ["Reshape","opset1",898],
         ["Result","opset1",1],
         ["SelectiveSSM","extension",64],
         ["ShapeOf","opset3",65],
@@ -26,7 +25,6 @@
         ["SoftPlus","opset4",64],
         ["Sqrt","opset1",129],
         ["Squeeze","opset1",129],
-        ["Subtract","opset1",1],
         ["Swish","opset4",128],
         ["Transpose","opset1",256],
         ["Unsqueeze","opset1",322],
@@ -37,12 +35,12 @@
         ["MatMul","4","f32","ggml:8/group:32/weight:i8",128]
       ],
       "totals": {
-        "edges": 8334,
+        "edges": 8294,
         "inputs": 4,
-        "nodes": 6921,
+        "nodes": 6888,
         "outputs": 1,
         "states": 128,
-        "top_level_nodes": 6921
+        "top_level_nodes": 6888
       }
     }
   },

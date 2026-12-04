@@ -1,7 +1,7 @@
 {
   "models": {
     "audio_embeddings": {
-      "graph_sha256": "79049bc918897e2b3c9df73b07718d53de57ffdd363295d50c10bcd4939ed440",
+      "graph_sha256": "d70d3583402d2559f765d031582db09007080ef4b72ac593720875692b064aba",
       "ops": [
         ["Add","opset1",294],
         ["Concat","opset1",3],

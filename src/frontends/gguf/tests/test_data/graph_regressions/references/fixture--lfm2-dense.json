@@ -1,31 +1,30 @@
 {
   "models": {
     "ids/language": {
-      "graph_sha256": "c7ccb342a4903b631250f7c8e0f11edaaf9f7105125bdc7584c6149e82bbbe97",
+      "graph_sha256": "769d592dd6b44f42346ca163c5dbb13024713b293c8d8aa958f30371ae0bbef3",
       "ops": [
-        ["Add","opset1",22],
+        ["Add","opset1",21],
         ["Assign","opset6",3],
         ["BitwiseAnd","opset13",4],
         ["Broadcast","opset3",2],
-        ["Concat","opset1",15],
-        ["Constant","opset1",119],
-        ["Convert","opset1",15],
+        ["Concat","opset1",13],
+        ["Constant","opset1",106],
+        ["Convert","opset1",13],
         ["Cos","opset1",1],
         ["CumSum","opset3",1],
         ["GGUFPlannedWeight","gguf",25],
-        ["Gather","opset8",13],
+        ["Gather","opset8",9],
         ["Greater","opset1",1],
         ["GroupConvolution","opset1",1],
         ["LessEqual","opset1",1],
         ["MatMul","opset1",15],
-        ["Multiply","opset1",36],
+        ["Multiply","opset1",35],
         ["NotEqual","opset1",1],
         ["Parameter","opset1",4],
         ["Power","opset1",14],
-        ["Range","opset4",1],
         ["ReadValue","opset6",3],
         ["ReduceMean","opset1",7],
-        ["Reshape","opset1",28],
+        ["Reshape","opset1",22],
         ["Result","opset1",1],
         ["Select","opset1",1],
         ["ShapeOf","opset3",4],
@@ -34,11 +33,11 @@
         ["Softmax","opset8",1],
         ["Sqrt","opset1",7],
         ["Squeeze","opset1",10],
-        ["Subtract","opset1",4],
+        ["Subtract","opset1",3],
         ["Swish","opset4",2],
         ["Tanh","opset1",1],
         ["Transpose","opset1",18],
-        ["Unsqueeze","opset1",19],
+        ["Unsqueeze","opset1",18],
         ["VariadicSplit","opset1",3]
       ],
       "projections": [
@@ -47,12 +46,12 @@
         ["MatMul","4","f32","ggml:0/group:1/weight:f32",8]
       ],
       "totals": {
-        "edges": 521,
+        "edges": 479,
         "inputs": 4,
-        "nodes": 409,
+        "nodes": 377,
         "outputs": 1,
         "states": 3,
-        "top_level_nodes": 409
+        "top_level_nodes": 377
       }
     }
   },
