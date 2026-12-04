@@ -128,23 +128,27 @@ def cleanup_dir(dir: str):
 
 
 def list_hf_cache_entries(cache_dir: str) -> set:
+    entries = set()
     if not os.path.isdir(cache_dir):
-        return set()
-    entries = set(os.listdir(cache_dir))
-    locks_dir = os.path.join(cache_dir, '.locks')
-    if os.path.isdir(locks_dir):
-        entries.update(os.path.join('.locks', name) for name in os.listdir(locks_dir))
+        return entries
+    for root, dir_names, file_names in os.walk(cache_dir):
+        rel_root = os.path.relpath(root, cache_dir)
+        for name in dir_names + file_names:
+            entries.add(os.path.normpath(os.path.join(rel_root, name)))
     return entries
 
 
 def cleanup_new_hf_cache_entries(cache_dir: str, known_entries: set):
+    removed = []
     for entry in sorted(list_hf_cache_entries(cache_dir) - known_entries):
-        if entry == '.locks':
+        # Entries inside an already removed new directory are gone together with it
+        if any(entry.startswith(parent + os.sep) for parent in removed):
             continue
         path = os.path.join(cache_dir, entry)
         if os.path.isdir(path) and not os.path.islink(path):
             shutil.rmtree(path)
-        else:
+            removed.append(entry)
+        elif os.path.lexists(path):
             os.unlink(path)
 
 
