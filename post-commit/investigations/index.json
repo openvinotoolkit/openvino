@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 200,
+  "total": 201,
   "entries": [
     {
       "investigation_id": "2026-09-23-19-32-29-000-35899229472",
@@ -2015,6 +2015,17 @@
       "category": "Code Issue",
       "signature_hash": "649975162c29f361",
       "commit_sha": "f325031aba758ba311e73f67a168cd54f657bf3c"
+    },
+    {
+      "investigation_id": "2026-12-04-22-01-29-416-47417982592",
+      "run_id": "47417982592",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/47417982592",
+      "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+      "timestamp": "2026-12-04T22:01:29Z",
+      "title": "smoke_SparsePA_CPU_InvalidInputs tests fail: invalid paged-attention input accepted instead of rejected",
+      "category": "Code Issue",
+      "signature_hash": "649975162c29f361",
+      "commit_sha": "ac39fd73cb78218e1bc437a51704004174ae993e"
     }
   ]
 }
