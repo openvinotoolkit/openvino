@@ -22,6 +22,8 @@ and JAX decoders, whose changes affect model conversion semantics.
 - The dependency versions should remain consistent across components and requirements files, especially frontend packages like torch and ONNX, but also packages like protobuf.
 - There is a strict backwards compatibility policy. Any changes which may break it require a proper deprecation notice with a deprecation warning test.
 - Extending public Python API also needs careful review, as once merged and released, we commit to maintaining it.
+- Flag new Python bindings that wrap C++ code outside the public OpenVINO API, and suggest
+  `openvino.experimental`, which is documented as subject to change without prior notice.
 - The Python API should be a wrapper around C++ code - as much as possible should be done by underlying C++ API, instead of extending Python or pybind binding logic.
 - Python API, JS API, and C API tests should cover the API as exposed in that language,
   including binding-specific behavior such as argument and type conversion, object ownership
