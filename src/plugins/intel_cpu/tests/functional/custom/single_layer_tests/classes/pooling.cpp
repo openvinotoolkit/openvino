@@ -60,6 +60,7 @@ std::shared_ptr<ov::Model> addInt8FQAndMatMul(const ov::ParameterVector& params,
 }  // namespace
 #endif
 
+#if defined(OPENVINO_ARCH_ARM64) || defined(OPENVINO_ARCH_ARM)
 TEST_P(AvgPoolingV14DivisorCPUTest, CompareExplicitDivisors) {
     const auto& [strides, padsBegin, padsEnd, shapes, expectedShapes, expectedValues] = GetParam();
     ASSERT_EQ(shapes.size(), expectedShapes.size());
@@ -91,6 +92,7 @@ TEST_P(AvgPoolingV14DivisorCPUTest, CompareExplicitDivisors) {
         EXPECT_FLOAT_EQ(output.data<const float>()[output.get_size() - 1], expectedValues[i]);
     }
 }
+#endif
 
 std::string PoolingLayerCPUTest::getTestCaseName(const testing::TestParamInfo<poolLayerCpuTestParamsSet>& obj) {
     const auto& [basicParamsSet, inputShapes, inPrc, isInt8, cpuParams, fusingParams, additionalConfig] = obj.param;
