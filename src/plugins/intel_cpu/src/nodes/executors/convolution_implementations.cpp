@@ -31,6 +31,9 @@
 
 #if defined(OV_CPU_WITH_ACL)
 #    include "nodes/executors/acl/acl_conv.hpp"
+#    if defined(__APPLE__) && defined(OPENVINO_ARCH_ARM64)
+#        include "nodes/executors/jit/mask_i8mm_convolution.hpp"
+#    endif
 #endif
 
 namespace ov::intel_cpu {
@@ -97,6 +100,31 @@ struct CreateOptimalConfigAclLowp {
 
     LayoutConfig layoutConfig;
 };
+
+#if defined(OV_CPU_WITH_ACL) && defined(__APPLE__) && defined(OPENVINO_ARCH_ARM64)
+static std::optional<ConvConfig> createOptimalConfigMaskI8mm(const ConvConfig& config) {
+    auto optimal = createOptimalConfigCommon(
+        config,
+        aclLowpConvTypeMapping,
+        LayoutConfig{LayoutType::nspc, LayoutType::nspc, LayoutType::nspc, LayoutType::nspc},
+        dnnlConvolutionMappingNotation);
+    if (!optimal) {
+        return optimal;
+    }
+    const auto& creators = BlockedDescCreator::getCommonCreators();
+    for (const auto& [argId, desc] : optimal->descs) {
+        if (desc->empty() || !dnnlConvolutionMappingNotation.count(argId)) {
+            continue;
+        }
+        const auto layout = desc->getShape().getRank() < 2 ? LayoutType::ncsp : LayoutType::nspc;
+        const auto dense = creators.at(layout)->createSharedDesc(desc->getPrecision(), desc->getShape());
+        if (!dense->isCompatible(*desc)) {
+            optimal->descs[argId] = dense;
+        }
+    }
+    return optimal;
+}
+#endif
 
 [[maybe_unused]] static inline bool isQuantized(const ConvConfig& config) {
     return any_of(config.descs.at(ARG_SRC)->getPrecision(), ov::element::u8, ov::element::i8) &&
@@ -252,6 +280,22 @@ const std::vector<ExecutorImplementation<ConvAttrs>>& getImplementations() {
             AcceptsAnyShape<ConvAttrs>,
             CreateDnnlDefault<DnnlConvolutionPrimitive, ConvAttrs>{}
             )
+#if defined(OV_CPU_WITH_ACL) && defined(__APPLE__) && defined(OPENVINO_ARCH_ARM64)
+        OV_CPU_INSTANCE_ARM64(
+            "convolution_mask_i8mm_experiment", ExecutorType::Jit, OperationType::Convolution,
+            [](const ConvConfig& config, const MemoryFormatFilter& memoryFormatFilter) -> bool {
+                VERIFY(aarch64::MaskI8mmConvolution::supports(config), UNSUPPORTED_BY_EXECUTOR);
+                return MatchesMemoryFormatFilter(
+                    config.descs,
+                    LayoutConfig{LayoutType::nspc, LayoutType::nspc, LayoutType::nspc, LayoutType::nspc},
+                    memoryFormatFilter,
+                    dnnlConvolutionMappingNotation);
+            },
+            createOptimalConfigMaskI8mm,
+            AcceptsAnyShape<ConvAttrs>,
+            CreateDefault<aarch64::MaskI8mmConvolution, ConvAttrs>{}
+            )
+#endif
         OV_CPU_INSTANCE_ACL(
             "convolution_acl_lowp", ExecutorType::Acl, OperationType::Convolution,
             // supports
