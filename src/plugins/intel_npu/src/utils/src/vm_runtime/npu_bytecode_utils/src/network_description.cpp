@@ -179,8 +179,10 @@ ov::element::Type parsePrecision(const BytecodeReader& reader, size_t typeIndex)
 }
 
 ov::PartialShape parseShape(const BytecodeReader& reader, size_t shapeIndex) {
-    auto shapeEntry = reader.getDataSectionEntry(SectionType::ConstantSection, shapeIndex);
-    NPU_VM_THROW_WHEN(shapeEntry.empty(), "Shape entry at index {} is not found", shapeIndex);
+    // A rank-0 shape is a present, zero-byte entry
+    const auto shapeEntryOpt = reader.findDataSectionEntry(SectionType::ConstantSection, shapeIndex);
+    NPU_VM_THROW_UNLESS(shapeEntryOpt.has_value(), "Shape entry at index {} is not found", shapeIndex);
+    auto shapeEntry = shapeEntryOpt.value();
 
     NPU_VM_THROW_UNLESS(shapeEntry.size() % sizeof(int64_t) == 0,
                         "Shape entry at index {} has invalid size {}, expected multiple of {}", shapeIndex,
@@ -192,8 +194,8 @@ ov::PartialShape parseShape(const BytecodeReader& reader, size_t shapeIndex) {
 
     auto isDynamicDim = [](int64_t value) {
         constexpr std::array<int64_t, 2> dynamicDimMarkers = {
-                std::numeric_limits<int64_t>::min(),  // Legacy marker
-                -1                                    // MLIR sentinel (mlir::ShapedType::kDynamic)
+            std::numeric_limits<int64_t>::min(),  // mlir::ShapedType::kDynamic, which the metadata writer emits
+            -1                                    // Older MLIR value of kDynamic
         };
         return std::find(dynamicDimMarkers.begin(), dynamicDimMarkers.end(), value) != dynamicDimMarkers.end();
     };
