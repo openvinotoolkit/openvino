@@ -653,13 +653,14 @@ void Partitioner::identifySubgraphs() {
                     continue;
                 } else if ((ov::is_type<ov::op::v8::Slice>(input_node) ||
                             ov::is_type<ov::op::v0::Convert>(input_node)) &&
-                           !nodes_known_now.count(input_node) &&
+                           !nodes_known_now.count(input_node) && !group_nodes.count(input_node) &&
                            ov::op::util::is_parameter(input_node->input(0).get_source_output().get_node_shared_ptr())) {
                     // So the situation is:
                     //  - a group has an input layer
                     //  - which reads from a Slice or Convert
                     //  - which reads from a Parameter
-                    //  - not a part of any prior group
+                    //  - not a part of any prior group, nor of this one: a Slice of
+                    //    this group may read the Parameter just made for its link
                     // This happens when an offline plan is used with a kvcache
                     // model extended with slices to maintain zero-copy (LLM case)
                     auto extra_param = input_node->input(0).get_source_output().get_node_shared_ptr();
