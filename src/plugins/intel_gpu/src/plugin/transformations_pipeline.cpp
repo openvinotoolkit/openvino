@@ -1200,6 +1200,9 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         });
         // Last-axis GPU RMS kernels use the same gamma for every normalization row.
         manager.register_pass<ov::pass::RMSFusion>(false, true, true, /*restrict_last_axis_gamma=*/true);
+        // The pass marks the RMS of a residual-fed norm to stay in FP32, so ConvertPrecision keeps the residual stream
+        // in FP32. Other norms run in f16.
+        manager.register_pass<ov::intel_gpu::L2NormToRMSBeforeConvertPrecision>(device_info.max_work_group_size);
         manager.register_pass<ov::intel_gpu::FoldRMSTransposes>();
         manager.register_pass<DisableFP16CompForGemma3RMSPattern>();
         const bool fp16_activation_scaling_enabled =
