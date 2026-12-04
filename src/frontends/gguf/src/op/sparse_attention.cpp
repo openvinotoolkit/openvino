@@ -52,11 +52,6 @@ ov::Output<ov::Node> as_type(const ov::Output<ov::Node>& value, const ov::elemen
     return value.get_element_type() == type ? value : std::make_shared<v0::Convert>(value, type)->output(0);
 }
 
-// [batch, 1, tokens, width] -> [batch, tokens, width]
-ov::Output<ov::Node> token_rows(const ov::Output<ov::Node>& value, int64_t width) {
-    return std::make_shared<v1::Reshape>(value, i64s({0, -1, width}), true);
-}
-
 ov::Output<ov::Node> flat_vector(const ov::Output<ov::Node>& value, const ov::element::Type& type) {
     return as_type(std::make_shared<v1::Reshape>(value, i64s({-1}), false), type);
 }

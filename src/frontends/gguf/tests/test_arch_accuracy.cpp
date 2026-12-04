@@ -114,8 +114,9 @@ void expect_qwen4exp_mtp_steps(const cnpy::npz_t& arrays,
     auto request = compile(model);
     for (const auto& state : request.query_state()) {
         const auto type = state.get_state().get_element_type();
-        if (type.is_real())
+        if (type.is_real()) {
             EXPECT_EQ(type, ov::element::f32);
+        }
     }
     ov::InferRequest lookup;
     if (lookup_model)
@@ -164,9 +165,9 @@ void expect_qwen4exp_mtp_steps(const cnpy::npz_t& arrays,
             const ov::Shape shape = logits ? ov::Shape{1, length, vocab} : expected.shape;
             ASSERT_EQ(actual.get_shape(), shape);
             // The oracle stores only last-token logits; compare that position.
-            const auto values = logits ? ov_gguf_test::last_position_logits(actual)
-                                       : std::vector<float>(actual.data<const float>(),
-                                                            actual.data<const float>() + actual.get_size());
+            const auto values =
+                logits ? ov_gguf_test::last_position_logits(actual)
+                       : std::vector<float>(actual.data<const float>(), actual.data<const float>() + actual.get_size());
             const auto* reference = expected.data<float>() + (logits ? expected.num_vals - vocab : 0);
             ov_gguf_test::expect_nmse_below(ov_gguf_test::nmse(values.data(), reference, values.size()), 1e-5);
         }

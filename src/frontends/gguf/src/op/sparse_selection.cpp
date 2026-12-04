@@ -101,8 +101,9 @@ OutputVector translate_top_k_mask(const NodeContext& context) {
     const bool has_score = context.get_attribute<bool>("has_score", all);
     const bool has_blocks = context.get_attribute<bool>("has_blocks", all);
     const bool has_extra = context.get_attribute<bool>("has_extra", all);
-    FRONT_END_OP_CONVERSION_CHECK(2 + has_score + has_blocks + has_extra == context.get_input_size(),
-                                  "TOP_K_MASK optional-input attributes do not match its inputs");
+    FRONT_END_OP_CONVERSION_CHECK(
+        static_cast<size_t>(2 + has_score + has_blocks + has_extra) == context.get_input_size(),
+        "TOP_K_MASK optional-input attributes do not match its inputs");
     int index = 2;
     const auto mask = context.get_input(0);
     const auto top_k = std::make_shared<v0::Convert>(context.get_input(1), ov::element::i64);

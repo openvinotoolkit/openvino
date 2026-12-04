@@ -82,7 +82,9 @@ public:
             sparse.token_budget = static_cast<int>(required("attention.indexer.top_k"));
             sparse.index_heads = static_cast<int>(required("attention.indexer.head_count"));
             sparse.index_head_size = static_cast<int>(required("attention.indexer.key_length"));
-            sparse.layers.assign(ratios.begin(), ratios.end());
+            sparse.layers.clear();
+            for (const auto ratio : ratios)
+                sparse.layers.push_back(static_cast<int32_t>(ratio));
         }
         if (!mtp)
             read_ngram(m, a, static_cast<int>(stored_layers));
@@ -271,7 +273,8 @@ private:
         const auto gate =
             g.node("GGML_OP_MUL_MAT", {weights->require(prefix + "up.weight"), g.node("GGML_UNARY_OP_SILU", {low})});
         const auto gated = split_streams(g.node("GGML_OP_MUL", {g.node("GGML_UNARY_OP_SIGMOID", {gate}), normalized}));
-        const auto sum = g.node("GGML_OP_SUM_ROWS", {gated}, 0, {{"axes", std::vector<int64_t>{-2}}, {"keep_dims", false}});
+        const auto sum =
+            g.node("GGML_OP_SUM_ROWS", {gated}, 0, {{"axes", std::vector<int64_t>{-2}}, {"keep_dims", false}});
         return {reshape(scale(sum, inv), {0, 1, -1, n_embd}), inject};
     }
 
