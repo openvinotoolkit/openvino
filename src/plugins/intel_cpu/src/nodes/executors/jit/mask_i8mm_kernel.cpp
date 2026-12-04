@@ -10,6 +10,7 @@
 
 #    include <chrono>
 #    include <cstring>
+#    include <utility>
 
 namespace ov::intel_cpu::aarch64 {
 namespace {
@@ -172,10 +173,11 @@ inline size_t packGroup4Branchless(const uint8_t* p0,
                                    const uint8_t* p1,
                                    const uint8_t* p2,
                                    const uint8_t* p3,
+                                   size_t k4PerTap,
                                    uint8_t* __restrict__ dstA,
                                    uint16_t* __restrict__ dstK) {
     size_t cnt = 0;
-    for (size_t k4 = 0; k4 < MaskI8mmKernel::k4PerTap; k4 += 4) {
+    for (size_t k4 = 0; k4 < k4PerTap; k4 += 4) {
         const uint32x4_t v0 = vld1q_u32(reinterpret_cast<const uint32_t*>(p0 + k4 * 4));
         const uint32x4_t v1 = vld1q_u32(reinterpret_cast<const uint32_t*>(p1 + k4 * 4));
         const uint32x4_t v2 = vld1q_u32(reinterpret_cast<const uint32_t*>(p2 + k4 * 4));
@@ -210,10 +212,13 @@ inline size_t packGroup4Branchless(const uint8_t* p0,
     return cnt;
 }
 
-inline size_t packPixel1Branchless(const uint8_t* p0, uint32_t* __restrict__ dstA, uint16_t* __restrict__ dstK) {
+inline size_t packPixel1Branchless(const uint8_t* p0,
+                                   size_t k4PerTap,
+                                   uint32_t* __restrict__ dstA,
+                                   uint16_t* __restrict__ dstK) {
     size_t cnt = 0;
     const auto* p = reinterpret_cast<const uint32_t*>(p0);
-    for (size_t k4 = 0; k4 < MaskI8mmKernel::k4PerTap; k4 += 4) {
+    for (size_t k4 = 0; k4 < k4PerTap; k4 += 4) {
         const uint32x4_t v = vld1q_u32(p + k4);
         const uint32_t x0 = vgetq_lane_u32(v, 0);
         dstA[cnt] = x0;
@@ -277,21 +282,57 @@ inline void requantize16(const int32_t* __restrict__ acc,
 
 }  // namespace
 
-MaskI8mmKernel::MaskI8mmKernel(uint8_t inputZeroPoint, const Requantization& rq)
-    : m_inputZeroPoint(inputZeroPoint),
-      m_rq(rq) {}
+void MaskI8mmKernel::StripScratch::ensureCapacity(size_t ic, size_t oc, size_t w, size_t nRows) {
+    const size_t k4Stride = ic / 4 + 1;
+    const size_t groups = w / 4;
+    const size_t tail = w % 4;
+    if (a4.size() < groups * k4Stride * 16) {
+        a4.resize(groups * k4Stride * 16);
+    }
+    if (k4.size() < groups * k4Stride) {
+        k4.resize(groups * k4Stride);
+    }
+    if (nz4.size() < groups) {
+        nz4.resize(groups);
+    }
+    if (a1.size() < tail * k4Stride) {
+        a1.resize(tail * k4Stride);
+    }
+    if (k1.size() < tail * k4Stride) {
+        k1.resize(tail * k4Stride);
+    }
+    if (padPixel.size() < ic) {
+        padPixel.assign(ic, 0);
+    }
+    const size_t accSize = (oc / ocBlock) * nRows * w * ocBlock;
+    if (acc.size() < accSize) {
+        acc.resize(accSize);
+    }
+}
+
+MaskI8mmKernel::MaskI8mmKernel(size_t ic, size_t oc, size_t h, size_t w, uint8_t inputZeroPoint, Requantization rq)
+    : m_ic(ic),
+      m_oc(oc),
+      m_h(h),
+      m_w(w),
+      m_k4PerTap(ic / 4),
+      m_ocBlocks(oc / ocBlock),
+      m_groupsPerRow(w / 4),
+      m_tailPixels(w % 4),
+      m_inputZeroPoint(inputZeroPoint),
+      m_rq(std::move(rq)) {}
 
 void MaskI8mmKernel::packWeights(const int8_t* weights) {
     // Prepack OHWI weights [OC, 3, 3, IC] into [9 taps][OC/16][K/4][4 groups of 4 OC x 4 K].
-    m_packedWeights.resize(9 * ocBlocks * k4PerTap * 64);
+    m_packedWeights.resize(9 * m_ocBlocks * m_k4PerTap * 64);
     int8_t* dst = m_packedWeights.data();
     for (size_t tap = 0; tap < 9; ++tap) {
-        for (size_t ob = 0; ob < outputChannels; ob += ocBlock) {
-            for (size_t k4 = 0; k4 < k4PerTap; ++k4) {
+        for (size_t ob = 0; ob < m_oc; ob += ocBlock) {
+            for (size_t k4 = 0; k4 < m_k4PerTap; ++k4) {
                 for (size_t g = 0; g < 4; ++g) {
                     const size_t oc0 = ob + g * 4;
                     for (size_t i = 0; i < 4; ++i) {
-                        std::memcpy(dst + i * 4, weights + ((oc0 + i) * 9 + tap) * inputChannels + k4 * 4, 4);
+                        std::memcpy(dst + i * 4, weights + ((oc0 + i) * 9 + tap) * m_ic + k4 * 4, 4);
                     }
                     dst += 16;
                 }
@@ -300,33 +341,36 @@ void MaskI8mmKernel::packWeights(const int8_t* weights) {
     }
 
     if (m_inputZeroPoint != 0) {
-        std::array<Channels, 9> tapSum{};
-        for (size_t oc = 0; oc < outputChannels; ++oc) {
+        std::array<std::vector<int32_t>, 9> tapSum;
+        for (size_t tap = 0; tap < 9; ++tap) {
+            tapSum[tap].resize(m_oc, 0);
+        }
+        for (size_t oc = 0; oc < m_oc; ++oc) {
             for (size_t tap = 0; tap < 9; ++tap) {
-                const auto* w = weights + (oc * 9 + tap) * inputChannels;
+                const auto* w = weights + (oc * 9 + tap) * m_ic;
                 int32_t sum = 0;
-                for (size_t c = 0; c < inputChannels; ++c) {
+                for (size_t c = 0; c < m_ic; ++c) {
                     sum += w[c];
                 }
                 tapSum[tap][oc] = sum;
             }
         }
-        // Precompute exact -zp * sum(valid_tap_weights) for all 9 (yClass, xClass) border/corner classes.
+        // Precompute exact -zp * sum(valid_tap_weights) for all 16 (yMask, xMask) border/corner bitmasks.
         // Padded taps satisfy (zp - zp) * w == 0 and are omitted from both compute and correction.
-        for (size_t yc = 0; yc < 3; ++yc) {
-            for (size_t xc = 0; xc < 3; ++xc) {
-                auto& corr = m_borderCorr[yc * 3 + xc];
-                corr.fill(0);
+        for (size_t yMask = 0; yMask < 4; ++yMask) {
+            for (size_t xMask = 0; xMask < 4; ++xMask) {
+                auto& corr = m_borderCorr[yMask * 4 + xMask];
+                corr.assign(m_oc, 0);
                 for (size_t ky = 0; ky < 3; ++ky) {
-                    if ((yc == 0 && ky == 0) || (yc == 2 && ky == 2)) {
+                    if (((yMask & 1U) != 0 && ky == 0) || ((yMask & 2U) != 0 && ky == 2)) {
                         continue;
                     }
                     for (size_t kx = 0; kx < 3; ++kx) {
-                        if ((xc == 0 && kx == 0) || (xc == 2 && kx == 2)) {
+                        if (((xMask & 1U) != 0 && kx == 0) || ((xMask & 2U) != 0 && kx == 2)) {
                             continue;
                         }
                         const size_t tap = ky * 3 + kx;
-                        for (size_t oc = 0; oc < outputChannels; ++oc) {
+                        for (size_t oc = 0; oc < m_oc; ++oc) {
                             corr[oc] -= static_cast<int32_t>(m_inputZeroPoint) * tapSum[tap][oc];
                         }
                     }
@@ -344,38 +388,52 @@ void MaskI8mmKernel::runStrip(const uint8_t* srcRoi,
                               StripScratch& scratch,
                               PhaseTimings* timings) const {
     const size_t nRows = yEnd - yStart;
-    std::memset(scratch.acc, 0, sizeof(scratch.acc));
+    scratch.ensureCapacity(m_ic, m_oc, m_w, nRows);
+    const size_t accCount = m_ocBlocks * nRows * m_w * ocBlock;
+    std::memset(scratch.acc.data(), 0, accCount * sizeof(int32_t));
+
+    const size_t k4Stride = m_k4PerTap + 1;
+    const size_t obRowStride = nRows * m_w * ocBlock;
+    const size_t rowStride = m_w * ocBlock;
 
     // Process input rows outer so each (iy, kx) alignment is packed once and reused across up to 3 output rows.
     const size_t iyBegin = yStart > 0 ? (yStart - 1) : 0;
-    const size_t iyEnd = yEnd < spatial ? (yEnd + 1) : spatial;
+    const size_t iyEnd = yEnd < m_h ? (yEnd + 1) : m_h;
 
     for (size_t iy = iyBegin; iy < iyEnd; ++iy) {
-        const uint8_t* srcRow = srcRoi + iy * spatial * inputChannels;
+        const uint8_t* srcRow = srcRoi + iy * m_w * m_ic;
         for (size_t kx = 0; kx < 3; ++kx) {
             const auto tp0 = timings ? Clock::now() : Clock::time_point{};
             size_t totalNz = 0;
-            for (size_t g = 0; g < groupsPerRow; ++g) {
+            for (size_t g = 0; g < m_groupsPerRow; ++g) {
                 const size_t x0 = g * 4;
                 const size_t ix0 = x0 + 0 + kx - 1;
                 const size_t ix1 = x0 + 1 + kx - 1;
                 const size_t ix2 = x0 + 2 + kx - 1;
                 const size_t ix3 = x0 + 3 + kx - 1;
-                const uint8_t* p0 = ix0 < spatial ? (srcRow + ix0 * inputChannels) : scratch.padPixel;
-                const uint8_t* p1 = ix1 < spatial ? (srcRow + ix1 * inputChannels) : scratch.padPixel;
-                const uint8_t* p2 = ix2 < spatial ? (srcRow + ix2 * inputChannels) : scratch.padPixel;
-                const uint8_t* p3 = ix3 < spatial ? (srcRow + ix3 * inputChannels) : scratch.padPixel;
-                scratch.nz4[g] =
-                    static_cast<uint16_t>(packGroup4Branchless(p0, p1, p2, p3, scratch.a4[g], scratch.k4[g]));
+                const uint8_t* p0 = ix0 < m_w ? (srcRow + ix0 * m_ic) : scratch.padPixel.data();
+                const uint8_t* p1 = ix1 < m_w ? (srcRow + ix1 * m_ic) : scratch.padPixel.data();
+                const uint8_t* p2 = ix2 < m_w ? (srcRow + ix2 * m_ic) : scratch.padPixel.data();
+                const uint8_t* p3 = ix3 < m_w ? (srcRow + ix3 * m_ic) : scratch.padPixel.data();
+                scratch.nz4[g] = static_cast<uint16_t>(packGroup4Branchless(p0,
+                                                                            p1,
+                                                                            p2,
+                                                                            p3,
+                                                                            m_k4PerTap,
+                                                                            scratch.a4.data() + g * k4Stride * 16,
+                                                                            scratch.k4.data() + g * k4Stride));
                 totalNz += scratch.nz4[g];
             }
-            {
-                const size_t ixTail = (spatial - 1) + kx - 1;
-                scratch.nz1 = ixTail < spatial
-                                  ? static_cast<uint16_t>(
-                                        packPixel1Branchless(srcRow + ixTail * inputChannels, scratch.a1, scratch.k1))
-                                  : 0;
-                totalNz += scratch.nz1;
+            for (size_t t = 0; t < m_tailPixels; ++t) {
+                const size_t xTail = m_groupsPerRow * 4 + t;
+                const size_t ixTail = xTail + kx - 1;
+                scratch.nz1[t] = ixTail < m_w
+                                     ? static_cast<uint16_t>(packPixel1Branchless(srcRow + ixTail * m_ic,
+                                                                                  m_k4PerTap,
+                                                                                  scratch.a1.data() + t * k4Stride,
+                                                                                  scratch.k1.data() + t * k4Stride))
+                                     : 0;
+                totalNz += scratch.nz1[t];
             }
             if (timings) {
                 timings->packMs += elapsedMs(tp0);
@@ -392,28 +450,31 @@ void MaskI8mmKernel::runStrip(const uint8_t* srcRoi,
                 }
                 const size_t ly = static_cast<size_t>(y) - yStart;
                 if (timings) {
-                    timings->totalK4Steps += (groupsPerRow + 1) * k4PerTap;
+                    timings->totalK4Steps += (m_groupsPerRow + m_tailPixels) * m_k4PerTap;
                     timings->nonzeroK4Steps += totalNz;
                 }
                 const size_t tap = ky * 3 + kx;
-                const int8_t* bTap = m_packedWeights.data() + tap * ocBlocks * k4PerTap * 64;
-                for (size_t ob = 0; ob < ocBlocks; ++ob) {
-                    const int8_t* bOc = bTap + ob * k4PerTap * 64;
-                    for (size_t g = 0; g < groupsPerRow; ++g) {
+                const int8_t* bTap = m_packedWeights.data() + tap * m_ocBlocks * m_k4PerTap * 64;
+                for (size_t ob = 0; ob < m_ocBlocks; ++ob) {
+                    const int8_t* bOc = bTap + ob * m_k4PerTap * 64;
+                    int32_t* accRow = scratch.acc.data() + ob * obRowStride + ly * rowStride;
+                    for (size_t g = 0; g < m_groupsPerRow; ++g) {
                         if (scratch.nz4[g] != 0) {
-                            ukernelMr4Nr16Sparse(scratch.a4[g],
-                                                 scratch.k4[g],
+                            ukernelMr4Nr16Sparse(scratch.a4.data() + g * k4Stride * 16,
+                                                 scratch.k4.data() + g * k4Stride,
                                                  scratch.nz4[g],
                                                  bOc,
-                                                 scratch.acc[ob][ly][g * 4]);
+                                                 accRow + g * 4 * ocBlock);
                         }
                     }
-                    if (scratch.nz1 != 0) {
-                        ukernelMr1Nr16Sparse(scratch.a1,
-                                             scratch.k1,
-                                             scratch.nz1,
-                                             bOc,
-                                             scratch.acc[ob][ly][spatial - 1]);
+                    for (size_t t = 0; t < m_tailPixels; ++t) {
+                        if (scratch.nz1[t] != 0) {
+                            ukernelMr1Nr16Sparse(scratch.a1.data() + t * k4Stride,
+                                                 scratch.k1.data() + t * k4Stride,
+                                                 scratch.nz1[t],
+                                                 bOc,
+                                                 accRow + (m_groupsPerRow * 4 + t) * ocBlock);
+                        }
                     }
                 }
             }
@@ -426,17 +487,18 @@ void MaskI8mmKernel::runStrip(const uint8_t* srcRoi,
     const auto te0 = timings ? Clock::now() : Clock::time_point{};
     for (size_t ly = 0; ly < nRows; ++ly) {
         const size_t y = yStart + ly;
-        const size_t yc = (y == 0) ? 0 : (y == spatial - 1 ? 2 : 1);
-        uint8_t* dstRow = dstRoi + y * spatial * outputChannels;
-        for (size_t ob = 0; ob < ocBlocks; ++ob) {
+        const size_t yMask = (y == 0 ? 1U : 0U) | (y + 1 == m_h ? 2U : 0U);
+        uint8_t* dstRow = dstRoi + y * m_w * m_oc;
+        for (size_t ob = 0; ob < m_ocBlocks; ++ob) {
             const size_t oc = ob * ocBlock;
-            for (size_t x = 0; x < spatial; ++x) {
+            const int32_t* accRow = scratch.acc.data() + ob * obRowStride + ly * rowStride;
+            for (size_t x = 0; x < m_w; ++x) {
                 const int32_t* corr = nullptr;
                 if (m_inputZeroPoint != 0) {
-                    const size_t xc = (x == 0) ? 0 : (x == spatial - 1 ? 2 : 1);
-                    corr = m_borderCorr[yc * 3 + xc].data() + oc;
+                    const size_t xMask = (x == 0 ? 1U : 0U) | (x + 1 == m_w ? 2U : 0U);
+                    corr = m_borderCorr[yMask * 4 + xMask].data() + oc;
                 }
-                requantize16(scratch.acc[ob][ly][x],
+                requantize16(accRow + x * ocBlock,
                              bias + oc,
                              corr,
                              m_rq.multiplier.data() + oc,
@@ -444,7 +506,7 @@ void MaskI8mmKernel::runStrip(const uint8_t* srcRoi,
                              m_rq.zeroPoint,
                              m_rq.min,
                              m_rq.max,
-                             dstRow + x * outputChannels + oc);
+                             dstRow + x * m_oc + oc);
             }
         }
     }

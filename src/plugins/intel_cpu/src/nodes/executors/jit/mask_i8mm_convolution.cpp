@@ -8,6 +8,7 @@
 
 #    include <arm_compute/core/utils/quantization/AsymmHelpers.h>
 
+#    include <algorithm>
 #    include <any>
 #    include <atomic>
 #    include <cmath>
@@ -32,9 +33,12 @@ bool useNativeI8mm() {
     return experimentMode() == "i8mm" && hasArmISASupport(ArmISA::I8MM);
 }
 
-std::optional<MaskI8mmKernel::Requantization> requantization(const ConvAttrs& attrs) {
+constexpr size_t maxSafeInputChannels = 4096;
+
+std::optional<MaskI8mmKernel::Requantization> requantization(const ConvAttrs& attrs, size_t oc) {
     using FQ = FakeQuantizePostOp;
-    if (attrs.postOps.empty() || attrs.postOps.size() > 2 || attrs.dqScales.size() != MaskI8mmKernel::outputChannels) {
+    if (attrs.postOps.empty() || attrs.postOps.size() > 2 ||
+        (attrs.dqScales.size() != 1 && attrs.dqScales.size() != oc)) {
         return {};
     }
     if (attrs.postOps.size() == 2) {
@@ -57,18 +61,24 @@ std::optional<MaskI8mmKernel::Requantization> requantization(const ConvAttrs& at
     if (!std::isfinite(scale) || scale <= 0) {
         return {};
     }
+    if (dstQ.uniform().offset < 0 || dstQ.uniform().offset > 255) {
+        return {};
+    }
     MaskI8mmKernel::Requantization result;
+    result.multiplier.resize(oc);
+    result.rightShift.resize(oc);
     result.zeroPoint = dstQ.uniform().offset;
     result.min = attrs.postOps.size() == 2 ? static_cast<uint8_t>(result.zeroPoint) : 0;
-    for (size_t oc = 0; oc < MaskI8mmKernel::outputChannels; ++oc) {
-        const auto ratio = attrs.dqScales[oc] / scale;
+    for (size_t c = 0; c < oc; ++c) {
+        const float dqScale = attrs.dqScales.size() == 1 ? attrs.dqScales.front() : attrs.dqScales[c];
+        const auto ratio = dqScale / scale;
         int32_t rightShift = 0;
         if (!std::isfinite(ratio) || ratio <= 0 || ratio >= 1 ||
-            !arm_compute::quantization::calculate_quantized_multiplier(ratio, &result.multiplier[oc], &rightShift) ||
+            !arm_compute::quantization::calculate_quantized_multiplier(ratio, &result.multiplier[c], &rightShift) ||
             rightShift < 0 || rightShift > 31) {
             return {};
         }
-        result.rightShift[oc] = -rightShift;
+        result.rightShift[c] = -rightShift;
     }
     return result;
 }
@@ -84,34 +94,63 @@ bool MaskI8mmConvolution::supports(const ConvConfig& config) {
         return false;
     }
     const auto& attrs = config.attrs;
-    const auto& src = *config.descs.at(ARG_SRC);
-    const auto& weights = *config.descs.at(ARG_WEI);
-    const auto& dst = *config.descs.at(ARG_DST);
-    if (!attrs.withBias || config.descs.find(ARG_BIAS) == config.descs.end()) {
+    const auto srcIt = config.descs.find(ARG_SRC);
+    const auto weiIt = config.descs.find(ARG_WEI);
+    const auto biasIt = config.descs.find(ARG_BIAS);
+    const auto dstIt = config.descs.find(ARG_DST);
+    if (!attrs.withBias || srcIt == config.descs.end() || weiIt == config.descs.end() || biasIt == config.descs.end() ||
+        dstIt == config.descs.end() || srcIt->second->empty() || weiIt->second->empty() || biasIt->second->empty() ||
+        dstIt->second->empty()) {
         return false;
     }
-    const auto& bias = *config.descs.at(ARG_BIAS);
-    using K = MaskI8mmKernel;
-    return !attrs.isGrouped && attrs.constantWeights && attrs.inputZeroPointsType != ZeroPointsType::PerChannel &&
-           (attrs.inputZeroPointsType != ZeroPointsType::None || attrs.inputZeroPoint == 0) &&
-           attrs.inputZeroPoint >= 0 && attrs.inputZeroPoint <= 255 && attrs.stride == std::vector<size_t>{1, 1} &&
-           attrs.dilation == std::vector<size_t>{0, 0} && attrs.paddingL == std::vector<ptrdiff_t>{1, 1} &&
-           attrs.paddingR == std::vector<ptrdiff_t>{1, 1} && src.getPrecision() == ov::element::u8 &&
-           weights.getPrecision() == ov::element::i8 && bias.getPrecision() == ov::element::i32 &&
-           dst.getPrecision() == ov::element::u8 && src.getShape().isStatic() && weights.getShape().isStatic() &&
-           bias.getShape().isStatic() && dst.getShape().isStatic() &&
-           src.getShape().getStaticDims() == VectorDims{100, K::inputChannels, K::spatial, K::spatial} &&
-           weights.getShape().getStaticDims() == VectorDims{K::outputChannels, K::inputChannels, 3, 3} &&
-           bias.getShape().getStaticDims() == VectorDims{K::outputChannels} &&
-           dst.getShape().getStaticDims() == VectorDims{100, K::outputChannels, K::spatial, K::spatial} &&
-           requantization(attrs).has_value();
+    const auto& src = *srcIt->second;
+    const auto& weights = *weiIt->second;
+    const auto& bias = *biasIt->second;
+    const auto& dst = *dstIt->second;
+    if (attrs.isGrouped || !attrs.constantWeights || attrs.inputZeroPointsType == ZeroPointsType::PerChannel ||
+        (attrs.inputZeroPointsType == ZeroPointsType::None && attrs.inputZeroPoint != 0) || attrs.inputZeroPoint < 0 ||
+        attrs.inputZeroPoint > 255 || attrs.stride != std::vector<size_t>{1, 1} ||
+        attrs.dilation != std::vector<size_t>{0, 0} || attrs.paddingL != std::vector<ptrdiff_t>{1, 1} ||
+        attrs.paddingR != std::vector<ptrdiff_t>{1, 1} || src.getPrecision() != ov::element::u8 ||
+        weights.getPrecision() != ov::element::i8 || bias.getPrecision() != ov::element::i32 ||
+        dst.getPrecision() != ov::element::u8 || !src.getShape().isStatic() || !weights.getShape().isStatic() ||
+        !bias.getShape().isStatic() || !dst.getShape().isStatic()) {
+        return false;
+    }
+    const auto& srcDims = src.getShape().getStaticDims();
+    const auto& weiDims = weights.getShape().getStaticDims();
+    const auto& biasDims = bias.getShape().getStaticDims();
+    const auto& dstDims = dst.getShape().getStaticDims();
+    if (srcDims.size() != 4 || weiDims.size() != 4 || biasDims.size() != 1 || dstDims.size() != 4) {
+        return false;
+    }
+    const size_t batch = srcDims[0];
+    const size_t ic = srcDims[1];
+    const size_t h = srcDims[2];
+    const size_t w = srcDims[3];
+    const size_t oc = dstDims[1];
+    // Kernel requirements:
+    // - IC % 16 == 0: branchless 4x4 uint32 packer processes 16 input channels per step.
+    // - IC <= 4096: bounds worst-case 9 * IC * 255 * 128 < 1.21e9 well inside signed int32_t accumulation.
+    // - OC % 16 == 0: Mr=4/1, Nr=16 SUDOT microkernel and requantize16 epilogue operate on 16-channel blocks.
+    if (batch == 0 || h == 0 || w == 0 || ic < 16 || ic > maxSafeInputChannels || ic % 16 != 0 ||
+        oc < MaskI8mmKernel::ocBlock || oc % MaskI8mmKernel::ocBlock != 0 || weiDims != VectorDims{oc, ic, 3, 3} ||
+        biasDims != VectorDims{oc} || dstDims != VectorDims{batch, oc, h, w}) {
+        return false;
+    }
+    return requantization(attrs, oc).has_value();
 }
 
 MaskI8mmConvolution::MaskI8mmConvolution(const ConvAttrs& attrs,
-                                         const MemoryArgs&,
+                                         const MemoryArgs& memory,
                                          const ExecutorContext::CPtr& context)
     : m_parallel(context->getCpuParallel()),
-      m_kernel(static_cast<uint8_t>(attrs.inputZeroPoint), requantization(attrs).value()) {}
+      m_kernel(memory.at(ARG_SRC)->getStaticDims()[1],
+               memory.at(ARG_DST)->getStaticDims()[1],
+               memory.at(ARG_SRC)->getStaticDims()[2],
+               memory.at(ARG_SRC)->getStaticDims()[3],
+               static_cast<uint8_t>(attrs.inputZeroPoint),
+               requantization(attrs, memory.at(ARG_DST)->getStaticDims()[1]).value()) {}
 
 void MaskI8mmConvolution::execute(const MemoryArgs& memory) {
     using K = MaskI8mmKernel;
@@ -124,7 +163,13 @@ void MaskI8mmConvolution::execute(const MemoryArgs& memory) {
     });
 
     const size_t batch = srcMemory->getStaticDims()[0];
-    const size_t totalStrips = batch * K::stripsPerRoi;
+    const size_t ic = m_kernel.inputChannels();
+    const size_t oc = m_kernel.outputChannels();
+    const size_t h = m_kernel.height();
+    const size_t w = m_kernel.width();
+    const size_t area = h * w;
+    const size_t strips = m_kernel.stripsPerRoi();
+    const size_t totalStrips = batch * strips;
     std::atomic<size_t> nextStrip{0};
 
     ov::parallel_nt_static(m_parallel->get_num_worker_threads(), [&](const int /*ithr*/, const int /*nthr*/) {
@@ -137,16 +182,11 @@ void MaskI8mmConvolution::execute(const MemoryArgs& memory) {
             if (task >= totalStrips) {
                 break;
             }
-            const size_t roi = task / K::stripsPerRoi;
-            const size_t strip = task % K::stripsPerRoi;
-            const size_t yStart = strip * K::rowsPerStrip;
-            const size_t yEnd = (strip + 1 == K::stripsPerRoi) ? K::spatial : (yStart + K::rowsPerStrip);
-            m_kernel.runStrip(src + roi * K::area * K::inputChannels,
-                              bias,
-                              dst + roi * K::area * K::outputChannels,
-                              yStart,
-                              yEnd,
-                              *scratch);
+            const size_t roi = task / strips;
+            const size_t strip = task % strips;
+            const size_t yStart = strip * K::maxRowsPerStrip;
+            const size_t yEnd = std::min(h, yStart + K::maxRowsPerStrip);
+            m_kernel.runStrip(src + roi * area * ic, bias, dst + roi * area * oc, yStart, yEnd, *scratch);
         }
     });
 }
