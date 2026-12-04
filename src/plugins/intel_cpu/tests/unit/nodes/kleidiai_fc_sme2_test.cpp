@@ -3,15 +3,6 @@
 //
 #include <gtest/gtest.h>
 
-#include "openvino/core/model.hpp"
-#include "openvino/op/constant.hpp"
-#include "openvino/op/matmul.hpp"
-#include "openvino/op/parameter.hpp"
-#include "openvino/op/relu.hpp"
-#include "openvino/runtime/core.hpp"
-#include "openvino/runtime/exec_model_info.hpp"
-#include "openvino/runtime/properties.hpp"
-
 #include <algorithm>
 #include <cmath>
 #include <iterator>
@@ -20,6 +11,15 @@
 #include <string_view>
 #include <utility>
 #include <vector>
+
+#include "openvino/core/model.hpp"
+#include "openvino/op/constant.hpp"
+#include "openvino/op/matmul.hpp"
+#include "openvino/op/parameter.hpp"
+#include "openvino/op/relu.hpp"
+#include "openvino/runtime/core.hpp"
+#include "openvino/runtime/exec_model_info.hpp"
+#include "openvino/runtime/properties.hpp"
 
 #if defined(__linux__)
 #    include <sys/prctl.h>
