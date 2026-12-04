@@ -1518,6 +1518,38 @@ TEST(GGUFMultimodalBackboneAdaptation, Qwen4ExpSupportsLeftPaddingAndBeamReorder
     check_batched_decode(text_model, extension->get_embedding_model());
 }
 
+TEST(GGUFMultimodalBackboneAdaptation, Qwen4ExpEmbedsModelConvertsToPagedAttention) {
+    auto arrays = cnpy::npz_load(ov_gguf_test::test_data_dir() + "/arch_accuracy/qwen4exp.npz");
+    const ov_gguf_test::TemporaryGguf temporary(ov_gguf_test::npz_array(arrays, "model"));
+    ov::frontend::gguf::FrontEnd frontend;
+    frontend.add_extension(std::make_shared<ov::frontend::gguf::GenAIExtension>(
+        ov::frontend::gguf::GenAIExtension::InputMode::EMBEDS_TO_LOGITS));
+    auto model = frontend.convert(frontend.load(temporary.path));
+    ov::Core core;
+    const auto supported = core.query_model(model, "CPU");
+    bool cpu_sparse = true;
+    for (const auto& node : model->get_ops())
+        if (ov::is_type<ov::op::v17::SparseAttention>(node) && !supported.count(node->get_friendly_name()))
+            cpu_sparse = false;
+    ASSERT_NO_THROW(ov::pass::SDPAToPagedAttention().run_on_model(model));
+    size_t paged = 0;
+    for (const auto& node : model->get_ops()) {
+        if (std::string(node->get_type_name()) != "PagedSparseAttention")
+            continue;
+        ++paged;
+        // Query, key and value are packed to [tokens, heads * head_size] with a static width.
+        for (size_t input = 0; input < 3; ++input) {
+            const auto& shape = node->get_input_partial_shape(input);
+            ASSERT_EQ(shape.rank().get_length(), 2);
+            EXPECT_TRUE(shape[1].is_static()) << input << " " << shape;
+        }
+    }
+    EXPECT_EQ(paged, 2);
+    if (!cpu_sparse)
+        GTEST_SKIP() << "The CPU plugin does not support SparseAttention";
+    EXPECT_NO_THROW(core.compile_model(model, "CPU"));
+}
+
 TEST(GGUFMultimodalBackboneAdaptation, Qwen4ExpNgramLookupModelMatchesTokenInputs) {
     auto arrays = cnpy::npz_load(ov_gguf_test::test_data_dir() + "/arch_accuracy/qwen4exp.npz");
     const ov_gguf_test::TemporaryGguf temporary(ov_gguf_test::npz_array(arrays, "model"));

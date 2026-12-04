@@ -152,6 +152,27 @@ public:
     }
 };
 
+// SDPAToPagedAttention redeclares embedding inputs as [tokens, ?] and unsqueezes them to
+// [tokens, 1, ?]. Copying the leading dims and pinning the static trailing ones keeps the token
+// axis statically 1 through the layer reshapes, so paged fusions see static head widths.
+void pin_trailing_dims(const std::shared_ptr<ov::op::v0::Parameter>& parameter) {
+    using namespace ov::op;
+    const auto& shape = parameter->get_partial_shape();
+    if (shape.rank().is_dynamic() || shape.size() < 3)
+        return;
+    std::vector<int64_t> target{0, 0};
+    for (size_t i = 2; i < shape.size(); ++i) {
+        if (shape[i].is_dynamic())
+            return;
+        target.push_back(shape[i].get_length());
+    }
+    const auto consumers = parameter->output(0).get_target_inputs();
+    const auto pinned =
+        std::make_shared<v1::Reshape>(parameter, v0::Constant::create(ov::element::i64, {target.size()}, target), true);
+    for (auto consumer : consumers)
+        consumer.replace_source_output(pinned);
+}
+
 // Largest attention head size across the stateful KV caches (the ReadValue last dim). The
 // frontend emits f16 KV caches mirroring llama.cpp, but the CPU plugin defaults
 // KV_CACHE_PRECISION to u8 (dynamic-quantized) -- faster and accurate enough for the common
@@ -1069,6 +1090,9 @@ bool AdaptToGenAI::run_on_model(const std::shared_ptr<ov::Model>& model) {
                         name);
         kept.push_back(parameter);
     }
+    for (const auto& p : {inputs_embeds, per_layer_inputs, ngram_embeddings, hidden_states})
+        if (p)
+            pin_trailing_dims(p);
     for (const auto& p : {inputs_embeds,
                           per_layer_inputs,
                           ngram_embeddings,
