@@ -114,6 +114,9 @@ per-layer token embeddings, `text_embeddings_per_layer`.
   A scalar output scale is moved to the activation input when the head has no other consumers;
   softcap output chains remain recognizable without expanding compressed weights. Padded vocabulary
   rows, such as Inkling's, are trimmed from the head weight rather than from the logits.
+- Attention with a logit soft cap (`gemma2`) becomes `ScaledDotProductAttention` without the cap, as in
+  Optimum IRs, because neither SDPA nor PagedAttention applies one. This applies to every adapted graph,
+  stateful or PagedAttention; the unadapted graph keeps the llama.cpp soft cap.
 - Sliding-window masks use the `gguf_swa_window_size` rt_info value when the file records a window length.
   Noncausal sliding-window attention is not supported by GenAI adaptation.
 - Gated-DeltaNet states (`qwen35`, `qwen35moe`) and LFM2 short-convolution states
