@@ -172,13 +172,21 @@ net counts by operation type/version and projection signature, not aligned
 individual nodes. A changed hash with equal counts reports a structure/attribute change.
 Inspect a full actual graph using the runner's `--gguf-snapshot ... --output ...` diagnostic.
 
-The tools and JSON data are installed beside the C++ test executable. The GGUF Models
-precommit CI job checks them for pull requests that directly change the GGUF frontend
-component, using Python and the same-run OpenVINO package and test artifacts. It uploads
-`changed_cases.json` alongside the model test reports, including on failure. The catalog
-check itself needs no source checkout, Python OpenVINO bindings, network access or model
-files. It does not run in nightly or per-OS C++ unit-test jobs. The same references are
+The tools and JSON data are installed beside the C++ test executable. Every GGUF Models
+CI run checks them, using Python and the same-run OpenVINO package and test artifacts: the
+precommit job whenever Smart CI marks the GGUF frontend as affected (including Core and
+transformations changes, which revalidate all components), its merge-queue and post-commit
+runs, and the nightly job. It uploads `changed_cases.json` alongside the model test reports,
+including on failure. The catalog check itself needs no source checkout, Python OpenVINO
+bindings, network access or model files. It does not run in per-OS C++ unit-test jobs. The same references are
 intended for x86 and ARM; ARM determinism has not yet been validated.
+
+A PR outside the GGUF frontend that changes a reference (for example a new operation
+attribute, a transformation used by `adapt_to_genai`, or a new runtime-info key that capture
+does not classify) must update the affected references, or classify the new key, in the same
+PR and follow the review policy below. If drift nevertheless reaches master, fix it in a
+separate PR that only updates references or the capture scope and names the causing commit;
+do not fold unrelated reference updates into a GGUF feature PR.
 
 ## Review policy for reference changes
 

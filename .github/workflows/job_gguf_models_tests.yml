@@ -16,10 +16,6 @@ on:
         description: 'Scope of models for testing.'
         type: string
         required: true
-      run-structural-regression:
-        description: 'Check the GGUF structural regression catalog'
-        type: boolean
-        required: true
 
 permissions: read-all
 
@@ -76,7 +72,6 @@ jobs:
           path: ${{ env.INSTALL_DIR }}
 
       - name: Download OpenVINO artifacts (package)
-        if: inputs.run-structural-regression
         uses: akashchi/download-artifact@d59a9c15fec3fdb7c9adf09464124d00f9c11415 # main
         with:
           name: openvino_package
@@ -89,7 +84,6 @@ jobs:
           echo "HF_TOKEN_PATH=${{ runner.os == 'Linux' && env.HF_TOKEN_PATH_LIN || env.HF_TOKEN_PATH_WIN }}" >> "$GITHUB_ENV"
 
       - name: Extract OpenVINO package
-        if: inputs.run-structural-regression
         run: pigz -dc openvino_package.tar.gz | tar -xf - -v
         working-directory: ${{ env.INSTALL_DIR }}
 
@@ -106,7 +100,6 @@ jobs:
           use-pip-proxy: ${{ contains(inputs.runner, 'aks') }}
 
       - name: GGUF structural regression references
-        if: inputs.run-structural-regression
         run: |
           source "${INSTALL_DIR}/setupvars.sh"
           python3 "${INSTALL_TEST_DIR}/graph_fingerprint.py" --runner "${INSTALL_TEST_DIR}/ov_gguf_frontend_tests" --report "${INSTALL_TEST_DIR}/changed_cases.json"

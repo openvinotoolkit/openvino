@@ -392,13 +392,15 @@ bool MaterializeGGUFWeights::run_on_model(const std::shared_ptr<ov::Model>& mode
     }
     for (const auto& node : model->get_ordered_ops())
         if (const auto weight = ov::as_type_ptr<GGUFConstant>(node)) {
-            auto materialized =
-                m_materializer
-                    ? m_materializer(
-                          weight,
-                          {{weight->source(), 0, weight->source().shape.empty() ? 1 : weight->source().shape.front()}},
-                          {})
-                    : weight->materialize();
+            std::shared_ptr<ov::Node> materialized;
+            if (m_materializer) {
+                const auto& source = weight->source();
+                const std::vector<SourceRows> rows{{source, 0, source.shape.empty() ? 1 : source.shape.front()}};
+                const std::vector<int64_t> columns;
+                materialized = m_materializer(weight, rows, columns);
+            } else {
+                materialized = weight->materialize();
+            }
             OPENVINO_ASSERT(materialized, "GGUF weight materializer returned no node");
             OPENVINO_ASSERT(materialized->get_output_partial_shape(0) == weight->get_output_partial_shape(0) &&
                                 materialized->get_output_element_type(0) == weight->get_output_element_type(0),
