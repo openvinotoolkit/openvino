@@ -1448,8 +1448,6 @@ TEST_P(InferWithDefaultHostCompileTests, CompileDynamicModelWithNoHostCompileMod
 }  // namespace test
 }  // namespace ov
 
-const std::vector<std::string> devices = {ov::test::utils::DEVICE_NPU};
-
 const std::vector<ov::AnyMap> configs = {
     {
         {"NPU_COMPILER_TYPE", "PLUGIN"},
@@ -1469,7 +1467,7 @@ const std::vector<std::string> modelNames = {
 
 INSTANTIATE_TEST_SUITE_P(smoke_BehaviorTests,
                          InferWithHostCompileTests,
-                         ::testing::Combine(::testing::ValuesIn(devices),
+                         ::testing::Combine(::testing::Values(ov::test::utils::DEVICE_NPU),
                                             ::testing::ValuesIn(configs),
                                             ::testing::ValuesIn(modelNames)),
                          ov::test::utils::appendPlatformTypeTestName<InferWithHostCompileTests>);
@@ -1485,7 +1483,7 @@ const std::vector<std::string> defaultHCModelNames = {"ESPCN_x2_DynN_H504xW672_N
                                                       "ESPCN_x2_DynNHW_H504xW672_NCHW"};
 INSTANTIATE_TEST_SUITE_P(smoke_BehaviorTests,
                          InferWithDefaultHostCompileTests,
-                         ::testing::Combine(::testing::ValuesIn(devices),
+                         ::testing::Combine(::testing::Values(ov::test::utils::DEVICE_NPU),
                                             ::testing::ValuesIn(defaultHostCompileconfigs),
                                             ::testing::ValuesIn(defaultHCModelNames)),
                          ov::test::utils::appendPlatformTypeTestName<InferWithDefaultHostCompileTests>);
@@ -1715,7 +1713,7 @@ const std::vector<std::string> unboundedModelNames = {
 
 INSTANTIATE_TEST_SUITE_P(smoke_BehaviorTests,
                          InferWithHostCompileUnboundedTests,
-                         ::testing::Combine(::testing::ValuesIn(devices),
+                         ::testing::Combine(::testing::Values(ov::test::utils::DEVICE_NPU),
                                             ::testing::ValuesIn(configs),
                                             ::testing::ValuesIn(unboundedModelNames)),
                          ov::test::utils::appendPlatformTypeTestName<InferWithHostCompileUnboundedTests>);

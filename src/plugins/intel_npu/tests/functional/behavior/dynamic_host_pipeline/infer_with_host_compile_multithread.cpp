@@ -845,8 +845,6 @@ TEST_P(InferWithHostCompileMultithreadTests, MT_CompileAndInferOverlap) {
     }
 }
 
-const std::vector<std::string> mtDevices = {ov::test::utils::DEVICE_NPU};
-
 const std::vector<ov::AnyMap> mtConfigs = {
     {
         {"NPU_COMPILER_TYPE", "PLUGIN"},
@@ -863,7 +861,7 @@ const std::vector<std::string> mtModelNames = {"ESPCN_x2_DynHW_H504xW672"};
 
 INSTANTIATE_TEST_SUITE_P(smoke_BehaviorTests,
                          InferWithHostCompileMultithreadTests,
-                         ::testing::Combine(::testing::ValuesIn(mtDevices),
+                         ::testing::Combine(::testing::Values(ov::test::utils::DEVICE_NPU),
                                             ::testing::ValuesIn(mtConfigs),
                                             ::testing::ValuesIn(mtModelNames)),
                          ov::test::utils::appendPlatformTypeTestName<InferWithHostCompileMultithreadTests>);

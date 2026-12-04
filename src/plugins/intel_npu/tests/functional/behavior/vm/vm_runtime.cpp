@@ -1180,8 +1180,6 @@ TEST_P(NPUVMRuntimeCAPITest, ExecuteCompiledModelWithCmdQueueConfig_v2) {
     destroyMemRefs(outputArgs);
 }
 
-const std::vector<std::string> devices = {ov::test::utils::DEVICE_NPU};
-
 const std::vector<std::string> interpreterModels = {
         // E#214461: Temporarily disabled because IR is unavailable in CI environment.
         // "CustomNet_canonical_strides_1x1_no_fork.xml",
@@ -1192,7 +1190,7 @@ const std::vector<std::string> interpreterLibNames = {"openvino_intel_npu_vm_run
 const std::vector<ov::AnyMap> configsHostCompile = {
         {{"NPU_COMPILER_TYPE", "PLUGIN"}, {"NPU_COMPILATION_MODE", "HostCompile_Interpreter"}}};
 INSTANTIATE_TEST_SUITE_P(smoke_BehaviorTest_interpreter_runtime, NPUVMRuntimeCAPITest,
-                         ::testing::Combine(::testing::ValuesIn(devices), ::testing::ValuesIn(interpreterModels),
+                         ::testing::Combine(::testing::Values(ov::test::utils::DEVICE_NPU), ::testing::ValuesIn(interpreterModels),
                                             ::testing::ValuesIn(interpreterLibNames),
                                             ::testing::ValuesIn(configsHostCompile)),
                          NPUVMRuntimeCAPITest::getTestCaseName);
