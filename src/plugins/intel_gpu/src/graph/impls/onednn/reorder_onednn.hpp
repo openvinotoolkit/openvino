@@ -121,11 +121,7 @@ struct ReorderImplementationManager : public ImplementationManager {
                 return false;
             }
 
-            if (data_type_traits::is_floating_point(in_dt) && !data_type_traits::is_floating_point(out_dt)) {
-                return false;
-            }
-
-            return true;
+            return !data_type_traits::is_floating_point(in_dt) || data_type_traits::is_floating_point(out_dt);
         }
 
         // For mixed precision case, oneDNN is slower than clDNN
