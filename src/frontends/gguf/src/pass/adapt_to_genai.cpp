@@ -158,8 +158,6 @@ public:
 // without the soft cap (the HF SDPA attention ignores it); emit the same SDPA here.
 class SoftCappedAttentionToSDPA : public ov::pass::MatcherPass {
 public:
-    OPENVINO_MATCHER_PASS_RTTI("ov::frontend::gguf::pass::SoftCappedAttentionToSDPA");
-
     SoftCappedAttentionToSDPA() {
         using namespace ov::op;
         using ov::pass::pattern::any_input;
