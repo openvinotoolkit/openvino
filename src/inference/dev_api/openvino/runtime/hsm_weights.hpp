@@ -24,7 +24,7 @@
  * - The layout of the bytes is owned by the producing device, e.g. the IR `.bin` layout for Template and CPU,
  *   whose model structure references the weights by offsets into this payload.
  * - A zero-size payload carries no weights, e.g. for a model without constants: the encoder accepts it and the
- *   decoder returns a null buffer for it.
+ *   decoder returns `std::nullopt` for it.
  *
  * @par Encoding and decoding
  * - The encoder streams the producer's bytes unchanged to the section at IWriter::finalize() time; the weights
@@ -75,7 +75,7 @@ private:
  * passed to Reader::open() is alive, otherwise an owned copy.
  * @note The weights are used long after the import that decoded them, so the caller keeps the container alive for
  * a view, e.g. by wrapping it in a buffer that owns the container.
- * @return The weights, a null buffer if the section is empty, or `std::nullopt` if it cannot be read.
+ * @return The weights, or `std::nullopt` if the section is empty or cannot be read.
  */
 OPENVINO_RUNTIME_API std::optional<std::shared_ptr<ov::AlignedBuffer>> decode_weights(const Section& section);
 

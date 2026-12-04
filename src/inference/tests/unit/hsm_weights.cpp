@@ -209,14 +209,12 @@ TEST(HsmWeightsTest, encoder_rejects_empty_producer) {
     EXPECT_THROW(hsm::WeightsEncoder{nullptr}, ov::AssertFailure);
 }
 
-TEST(HsmWeightsTest, empty_section_decodes_to_null_buffer) {
+TEST(HsmWeightsTest, empty_section_does_not_decode) {
     hsm::ManifestEntry entry{};
     entry.tag = hsm::weights_tag;
     const hsm::Section section{entry, ov::util::MemoryView{}};
 
-    const auto decoded = hsm::decode_weights(section);
-    ASSERT_TRUE(decoded);
-    EXPECT_EQ(*decoded, nullptr);
+    EXPECT_FALSE(hsm::decode_weights(section).has_value());
 }
 
 TEST(HsmWeightsTest, decode_is_zero_copy_for_addressable_section) {

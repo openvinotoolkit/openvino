@@ -33,6 +33,7 @@ public:
     explicit ModelSerializer(std::shared_ptr<ov::Model> model) : m_model(std::move(model)) {}
 
     void write_weights(std::ostream& weights) {
+        m_xml.reset();  // the size() pass already kept one; avoid holding two copies
         std::ostringstream xml;
         ov::pass::Serialize(xml, weights).run_on_model(m_model);
         m_xml = std::move(xml).str();

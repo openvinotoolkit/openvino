@@ -9,17 +9,20 @@
 namespace ov::runtime::hsm {
 inline namespace v1 {
 std::optional<std::shared_ptr<ov::AlignedBuffer>> decode_model_struct(const Section& section) {
-    if (section.size() == 0) {
-        return std::shared_ptr<ov::AlignedBuffer>{};
-    }
     if (const auto view = section.view(); !view.empty()) {
         // Non-owning, read-only wrap: the container's owner keeps the bytes alive.
         return std::make_shared<ov::SharedBuffer<std::nullptr_t>>(const_cast<std::byte*>(view.data()),
                                                                   view.size(),
                                                                   nullptr);
     }
-    auto buffer = std::make_shared<ov::AlignedBuffer>(section.size());
-    return section.read(buffer->data()) ? std::optional(std::move(buffer)) : std::nullopt;
+    // AlignedBuffer is never empty, so an empty section must not reach the copy.
+    if (section.size() != 0) {
+        auto buffer = std::make_shared<ov::AlignedBuffer>(section.size());
+        if (section.read(buffer->data())) {
+            return buffer;
+        }
+    }
+    return std::nullopt;
 }
 
 }  // namespace v1

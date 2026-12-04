@@ -33,11 +33,6 @@ std::string read_string(const runtime::hsm::Section& section) {
     return value;
 }
 
-std::shared_ptr<ov::AlignedBuffer> check_buffer(std::optional<std::shared_ptr<ov::AlignedBuffer>> buffer) {
-    OPENVINO_ASSERT(buffer, "[CPU] Cannot import compiled blob: failed to read a section.");
-    return *std::move(buffer);
-}
-
 // Rejected before the payload sections that follow are read.
 std::string read_compatible_requirements(const runtime::hsm::Section& section) {
     // CVS-196454: decode with the common Runtime Requirements codec.
@@ -64,20 +59,21 @@ const std::map<uint32_t, HsmReaderHandler::Decoder> HsmReaderHandler::s_decoders
      }},
     {model_struct_key,
      [](HsmReaderHandler& handler, const runtime::hsm::Section& section) {
-         handler.model_struct = check_buffer(runtime::hsm::decode_model_struct(section));
+         handler.model_struct = runtime::hsm::decode_model_struct(section).value_or(nullptr);
      }},
     {hsm::section_key(hsm::weights),
      [](HsmReaderHandler& handler, const runtime::hsm::Section& section) {
          // TODO: a mapped blob can prefetch these pages here so that reading a cold file overlaps the rest of the
          // import.
-         auto weights = check_buffer(runtime::hsm::decode_weights(section));
-         if (weights && handler.m_source_blob) {
+         if (auto weights = runtime::hsm::decode_weights(section)) {
              // The view must keep the blob alive: the compiled model uses the weights after the import.
-             weights = std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(weights->data(),
-                                                                                               weights->size(),
-                                                                                               handler.m_source_blob);
+             handler.weights =
+                 handler.m_source_blob
+                     ? std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>((*weights)->data(),
+                                                                                              (*weights)->size(),
+                                                                                              handler.m_source_blob)
+                     : *std::move(weights);
          }
-         handler.weights = std::move(weights);
      }},
 };
 

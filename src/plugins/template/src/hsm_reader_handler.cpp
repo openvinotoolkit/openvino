@@ -59,8 +59,8 @@ void set_weights(HsmReaderHandler& handler, const runtime::hsm::Section& section
     if (weights && handler.m_source_blob) {
         // The view must keep the blob alive: the compiled model uses the weights after the import.
         weights = std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(weights->data(),
-                                                                                          weights->size(),
-                                                                                          handler.m_source_blob);
+                                                                                         weights->size(),
+                                                                                         handler.m_source_blob);
     }
     handler.m_weights = std::move(weights);
 }
