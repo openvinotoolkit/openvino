@@ -235,7 +235,7 @@ std::shared_ptr<ov::Model> convert_recipe(const Json& recipe) {
     const auto translators = get_supported_ops();
     const auto builder =
         make_gguf_builder(GGUFLoad{std::move(metadata), std::move(weights), {}}, default_arch_registry());
-    auto graph = builder(translators);
+    auto graph = builder(translators, {});
     FrontEnd frontend;
     frontend.add_extension(structural_weight_extension());
     std::shared_ptr<GgufDecoder> decoder = std::make_shared<GgufBuilderDecoder>(graph);
