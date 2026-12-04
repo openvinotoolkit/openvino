@@ -20,6 +20,7 @@
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/power.hpp"
 #include "openvino/op/reduce_mean.hpp"
+#include "openvino/op/reshape.hpp"
 #include "openvino/runtime/core.hpp"
 #include "rms_inst.h"
 #include "test_utils.h"
@@ -1941,4 +1942,77 @@ TEST(rms_gpu_test, power_half_negative_zero_preserves_positive_infinity) {
     EXPECT_TRUE(std::isinf(actual[1]) && !std::signbit(actual[1])) << "Expected +inf for 1/pow(-0.0, 0.5), got " << actual[1];
     EXPECT_NEAR(actual[2], 0.5F, 1e-5F);
     EXPECT_TRUE(std::isinf(actual[3]) && !std::signbit(actual[3])) << "Expected +inf for 1/pow(+0.0, 0.5), got " << actual[3];
+}
+
+// End-to-end GPU numerical regression: last-axis ReduceMean with keep_dims=false whose reduced dimension is not
+// restored (or reshaped into column broadcasting {1, 2}) broadcasts the denominator by column rather than by row,
+// so it must stay decomposed instead of fusing into GPU RMS.
+TEST(rms_gpu_test, power_half_keep_dims_false_unrestored_stays_decomposed_on_gpu) {
+    ov::Core core;
+    if (!gpu_in_core(core)) {
+        GTEST_SKIP() << "GPU plugin is not available in ov::Core";
+    }
+
+    constexpr float norm_eps = 1e-5F;
+    const std::vector<float> input_vals = {1.0F, 3.0F, 2.0F, 4.0F};
+    // Row 0 mean = (1 + 9) / 2 = 5; Row 1 mean = (4 + 16) / 2 = 10.
+    // Unrestored denominator [sqrt(5 + eps), sqrt(10 + eps)] broadcasts by column across {2, 2}.
+    const float denom_col0 = std::sqrt(5.0F + norm_eps);
+    const float denom_col1 = std::sqrt(10.0F + norm_eps);
+    const std::vector<float> expected = {
+        1.0F / denom_col0,
+        3.0F / denom_col1,
+        2.0F / denom_col0,
+        4.0F / denom_col1,
+    };
+
+    auto run_case = [&](bool with_column_reshape) {
+        auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{2, 2});
+        auto sq = std::make_shared<ov::op::v1::Power>(x, ov::op::v0::Constant::create(ov::element::f32, {1}, {2.0F}));
+        auto axes = ov::op::v0::Constant::create(ov::element::i64, {1}, {1});
+        auto mean = std::make_shared<ov::op::v1::ReduceMean>(sq, axes, false);
+        auto add_eps = std::make_shared<ov::op::v1::Add>(mean, ov::op::v0::Constant::create(ov::element::f32, {1}, {norm_eps}));
+        std::shared_ptr<ov::Node> variance = add_eps;
+        if (with_column_reshape) {
+            variance = std::make_shared<ov::op::v1::Reshape>(
+                add_eps,
+                ov::op::v0::Constant::create(ov::element::i64, {2}, {1, 2}),
+                false);
+        }
+        auto pow_half = std::make_shared<ov::op::v1::Power>(variance, ov::op::v0::Constant::create(ov::element::f32, {1}, {0.5F}));
+        auto rsqrt = std::make_shared<ov::op::v1::Power>(pow_half, ov::op::v0::Constant::create(ov::element::f32, {1}, {-1.0F}));
+        auto mul_x = std::make_shared<ov::op::v1::Multiply>(x, rsqrt);
+        auto gamma = ov::op::v0::Constant::create(ov::element::f32, {2}, {1.0F, 1.0F});
+        auto out = std::make_shared<ov::op::v1::Multiply>(mul_x, gamma);
+        auto ov_model = std::make_shared<ov::Model>(ov::OutputVector{out}, ov::ParameterVector{x});
+
+        auto compiled = core.compile_model(ov_model, tests::get_engine_gpu_device_name(), ov::hint::inference_precision(ov::element::f32));
+        auto runtime_model = compiled.get_runtime_model();
+        bool found_rms = false;
+        for (const auto& op : runtime_model->get_ordered_ops()) {
+            const auto& rt = op->get_rt_info();
+            auto it = rt.find("layerType");
+            if (it != rt.end() && it->second.is<std::string>()) {
+                const auto& layer_type = it->second.as<std::string>();
+                if (layer_type == "rms" || layer_type == "RMS") {
+                    found_rms = true;
+                }
+            }
+        }
+        EXPECT_FALSE(found_rms) << "Expected keep_dims=false unrestored denominator not to fuse into GPU RMS"
+                                << " (with_column_reshape=" << with_column_reshape << ")";
+
+        auto req = compiled.create_infer_request();
+        std::vector<float> in_buf = input_vals;
+        req.set_input_tensor(0, ov::Tensor(ov::element::f32, {2, 2}, in_buf.data()));
+        req.infer();
+        const float* actual = req.get_output_tensor(0).data<const float>();
+        for (size_t i = 0; i < expected.size(); ++i) {
+            EXPECT_NEAR(actual[i], expected[i], 1e-4F)
+                << "Mismatch at index " << i << " (with_column_reshape=" << with_column_reshape << ")";
+        }
+    };
+
+    run_case(/*with_column_reshape=*/false);
+    run_case(/*with_column_reshape=*/true);
 }

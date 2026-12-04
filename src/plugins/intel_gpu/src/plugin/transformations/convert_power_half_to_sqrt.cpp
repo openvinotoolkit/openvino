@@ -47,6 +47,7 @@ bool is_single_standard_float_const(const ov::Output<ov::Node>& output, ValuePre
 
 ConvertPowerHalfToSqrt::ConvertPowerHalfToSqrt() {
     using namespace ov::pass::pattern;
+    using ov::pass::operator|;
 
     const auto standard_float_pred = [](const ov::Output<ov::Node>& output) {
         return is_standard_float(output.get_element_type());
@@ -64,7 +65,7 @@ ConvertPowerHalfToSqrt::ConvertPowerHalfToSqrt() {
     auto opt_convert_two = optional<ov::op::v0::Convert>({const_two}, standard_float_pred);
     auto pow_sq = wrap_type<ov::op::v1::Power>({base, opt_convert_two}, standard_float_pred);
     auto mul_sq = wrap_type<ov::op::v1::Multiply>({base, base}, standard_float_pred);
-    std::shared_ptr<ov::Node> sq = std::make_shared<ov::pass::pattern::op::Or>(ov::OutputVector{pow_sq, mul_sq});
+    auto sq = pow_sq | mul_sq;
 
     auto reduced = wrap_type<ov::op::v1::ReduceMean, ov::op::v1::ReduceSum>({sq, any_input()}, standard_float_pred);
 
@@ -105,12 +106,9 @@ ConvertPowerHalfToSqrt::ConvertPowerHalfToSqrt() {
         }
 
         const auto& pattern_map = m.get_pattern_value_map();
-        ov::NodeVector from_nodes{power_node};
+        ov::NodeVector from_nodes{power_node, pattern_map.at(const_half).get_node_shared_ptr()};
         if (pattern_map.count(opt_convert_half) != 0U) {
             from_nodes.push_back(pattern_map.at(opt_convert_half).get_node_shared_ptr());
-        }
-        if (pattern_map.count(const_half) != 0U) {
-            from_nodes.push_back(pattern_map.at(const_half).get_node_shared_ptr());
         }
 
         auto sqrt_node = std::make_shared<ov::op::v0::Sqrt>(power_node->input_value(0));
