@@ -21,11 +21,22 @@ namespace ov::intel_gpu {
 DisableFP16CompForGaussianTopK::DisableFP16CompForGaussianTopK() {
     using namespace ov::pass::pattern;
 
+    // Both means and the variance ReduceMean must share keep_dims, so that their results broadcast against the same data.
+    const ov::pass::pattern::op::Predicate same_keep_dims([](PatternSymbolMap& symbols, const ov::Output<ov::Node>& output) {
+        const auto reduce_mean = ov::as_type_ptr<ov::op::v1::ReduceMean>(output.get_node_shared_ptr());
+        if (!reduce_mean) {
+            return false;
+        }
+        const PatternSymbolValue keep_dims(static_cast<int64_t>(reduce_mean->get_keep_dims()));
+        return symbols.emplace("keep_dims", keep_dims).first->second == keep_dims;
+    });
+
     auto data = any_input();
-    auto mean = wrap_type<ov::op::v1::ReduceMean>({data, wrap_type<ov::op::v0::Constant>()}, type_matches(element::f32));
+    auto mean = wrap_type<ov::op::v1::ReduceMean>({data, wrap_type<ov::op::v0::Constant>()}, type_matches(element::f32) && same_keep_dims);
     auto deviation = wrap_type<ov::op::v1::Subtract>({data, mean}, type_matches(element::f32));
     auto squared_deviation = wrap_type<ov::op::v1::Multiply>({deviation, deviation}, type_matches(element::f32));
-    auto variance = wrap_type<ov::op::v1::ReduceMean>({squared_deviation, wrap_type<ov::op::v0::Constant>()}, type_matches(element::f32));
+    auto variance = wrap_type<ov::op::v1::ReduceMean>({squared_deviation, wrap_type<ov::op::v0::Constant>()},
+                                                      type_matches(element::f32) && same_keep_dims);
     auto std_dev = wrap_type<ov::op::v0::Sqrt>({variance}, type_matches(element::f32));
     auto scaled_std_dev = wrap_type<ov::op::v1::Multiply>({std_dev, any_input()}, type_matches(element::f32));
     auto threshold = wrap_type<ov::op::v1::Add>({mean, scaled_std_dev}, type_matches(element::f32));

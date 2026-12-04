@@ -6982,12 +6982,13 @@ TEST_F(fully_connected_gpu_tests, compressed_int8_per_token_dyn_quan_strict_no_i
     this->test_compressed_int8_per_token_dyn_quan_strict_no_inf(true, 512);
 }
 
-// Dynamic graph with an internal f32-output FC (not the network output, with a non-fused consumer and an internal producer): on iGPU the 257 rows
-// must be allocated as 320 rows (fake alignment) and the padded rows must not change the 257 real rows.
+// Dynamic graph with an internal f32-output FC (not the network output, with a non-fused consumer and an internal producer): on an iGPU without XMX
+// the 257 rows must be allocated as 320 rows (fake alignment) for the bf_tiled kernel and the padded rows must not change the 257 real rows.
 TEST_F(fully_connected_gpu_tests, compressed_int8_scale_zp_f32_output_fake_alignment) {
     auto& engine = get_test_engine();
-    if (engine.get_device_info().dev_type != cldnn::device_type::integrated_gpu) {
-        GTEST_SKIP() << "fake alignment of f32 output is applied on iGPU only";
+    const auto& device_info = engine.get_device_info();
+    if (device_info.dev_type != cldnn::device_type::integrated_gpu || device_info.supports_immad) {
+        GTEST_SKIP() << "f32 output is aligned for the bf_tiled kernel on an iGPU without XMX only";
     }
     tests::random_generator rg(GET_SUITE_NAME);
 
@@ -7031,11 +7032,12 @@ TEST_F(fully_connected_gpu_tests, compressed_int8_scale_zp_f32_output_fake_align
     ASSERT_FALSE(fc_inst->is_output());
     ASSERT_EQ(fc_inst->get_output_layout().data_type, data_types::f32);
     ASSERT_GE(fc_inst->get_max_output_layout_count(), static_cast<size_t>(aligned_batch * ofm));
+    ASSERT_EQ(fc_inst->get_impl()->get_kernel_name(), "fully_connected_gpu_bf_tiled");
 
     auto output_mem = outputs.begin()->second.get_memory();
     ASSERT_EQ(output_mem->get_layout().get_partial_shape(), ov::PartialShape({batch, 1, ofm}));
 
-    cldnn::mem_lock<float> output_ptr(output_mem, get_test_stream());
+    cldnn::mem_lock<float, cldnn::mem_lock_type::read> output_ptr(output_mem, get_test_stream());
     for (int64_t b = 0; b < batch; ++b) {
         std::vector<double> logits(ofm);
         double max_logit = -1e30;

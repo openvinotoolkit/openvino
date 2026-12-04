@@ -50,6 +50,7 @@ enum class Variant {
     ThresholdFromOtherMean,         // threshold built on mean_1(x) instead of the deviation's mean
     ThresholdMeanKeepDimsMismatch,  // threshold built on a mean with keep_dims=false
     MismatchedReduceAxes,           // variance reduced over axis 1, mean over the last axis
+    VarianceKeepDimsMismatch,       // variance with keep_dims=false, which still broadcasts in the threshold Add
     ThresholdMeanOfOtherInput,      // threshold built on the mean of another tensor
 };
 
@@ -72,7 +73,9 @@ std::shared_ptr<ov::Model> create_model(Variant variant, bool mean_first_in_thre
         squared_deviation = std::make_shared<ov::op::v1::Multiply>(other_deviation, deviation);
     }
     squared_deviation->set_friendly_name(name_squared_deviation);
-    auto variance = std::make_shared<ov::op::v1::ReduceMean>(squared_deviation, variant == Variant::MismatchedReduceAxes ? axis_1 : axes, true);
+    auto variance = std::make_shared<ov::op::v1::ReduceMean>(squared_deviation,
+                                                             variant == Variant::MismatchedReduceAxes ? axis_1 : axes,
+                                                             variant != Variant::VarianceKeepDimsMismatch);
     variance->set_friendly_name(name_variance);
     auto std_dev = std::make_shared<ov::op::v0::Sqrt>(variance);
     std_dev->set_friendly_name(name_std_dev);
@@ -199,6 +202,8 @@ public:
             return "ThresholdMeanKeepDimsMismatch";
         case Variant::MismatchedReduceAxes:
             return "MismatchedReduceAxes";
+        case Variant::VarianceKeepDimsMismatch:
+            return "VarianceKeepDimsMismatch";
         case Variant::ThresholdMeanOfOtherInput:
             return "ThresholdMeanOfOtherInput";
         default:
@@ -280,5 +285,6 @@ INSTANTIATE_TEST_SUITE_P(TransformationTests,
                                          Variant::ThresholdFromOtherMean,
                                          Variant::ThresholdMeanKeepDimsMismatch,
                                          Variant::MismatchedReduceAxes,
+                                         Variant::VarianceKeepDimsMismatch,
                                          Variant::ThresholdMeanOfOtherInput),
                          DisableFP16CompForGaussianTopKNoOpTest::getTestCaseName);
