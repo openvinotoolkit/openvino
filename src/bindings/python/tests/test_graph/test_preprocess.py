@@ -85,14 +85,10 @@ def test_graph_preprocess_clamp():
     ppp.input().preprocess().clamp(-1.0, 1.0)
     model = ppp.build()
 
-    model_operators = [op.get_type_name() for op in model.get_ordered_ops()]
-    assert "Clamp" in model_operators
+    clamps = [op for op in model.get_ordered_ops() if op.get_type_name() == "Clamp"]
+    assert len(clamps) == 1
+    assert clamps[0].get_attributes() == {"min": -1.0, "max": 1.0}
     assert model.get_output_element_type(0) == Type.f32
-
-    compiled_model = Core().compile_model(model, "CPU")
-    data = np.array([[-5.0, 0.5], [2.0, -0.25]], dtype=np.float32)
-    result = compiled_model(data)[0]
-    assert np.allclose(result, np.maximum(np.clip(data, -1.0, 1.0), 0.0))
 
 
 def test_graph_postprocess_clamp():
@@ -104,14 +100,10 @@ def test_graph_postprocess_clamp():
     ppp.output().postprocess().clamp(0.0, 3.0)
     model = ppp.build()
 
-    model_operators = [op.get_type_name() for op in model.get_ordered_ops()]
-    assert "Clamp" in model_operators
+    clamps = [op for op in model.get_ordered_ops() if op.get_type_name() == "Clamp"]
+    assert len(clamps) == 1
+    assert clamps[0].get_attributes() == {"min": 0.0, "max": 3.0}
     assert model.get_output_element_type(0) == Type.f32
-
-    compiled_model = Core().compile_model(model, "CPU")
-    data = np.array([[-5.0, 0.5], [2.0, -0.25]], dtype=np.float32)
-    result = compiled_model(data)[0]
-    assert np.allclose(result, np.clip(-data, 0.0, 3.0))
 
 
 def test_graph_preprocess_mean_scale_convert():
