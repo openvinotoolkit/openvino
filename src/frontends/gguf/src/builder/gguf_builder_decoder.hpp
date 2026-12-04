@@ -26,6 +26,9 @@ public:
     const std::shared_ptr<TensorMap>& values() const {
         return m_graph->values;
     }
+    const std::shared_ptr<GgufGraph>& mtp_draft() const {
+        return m_graph->mtp_draft;
+    }
 
     const std::optional<std::vector<int64_t>>& file_quantized_types() const {
         return m_graph->file_quantized_types;
