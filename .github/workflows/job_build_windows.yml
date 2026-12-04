@@ -49,7 +49,7 @@ env:
 
 jobs:
   Build:
-    timeout-minutes: 180
+    timeout-minutes: 210
     defaults:
       run:
         shell: pwsh
