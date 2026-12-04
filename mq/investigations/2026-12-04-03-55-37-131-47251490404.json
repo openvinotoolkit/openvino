@@ -1,0 +1,41 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-04-03-55-37-131-47251490404",
+  "timestamp": "2026-12-04T03:55:37Z",
+  "run_id": "47251490404",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/47251490404",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "pr_number": "40583",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40583",
+  "author": "andrew-k-park",
+  "category": "Infrastructure",
+  "title": "iGPU tests cancelled by self-hosted runner shutdown signal",
+  "signature": "runner has received a shutdown signal operation was canceled|Infrastructure",
+  "signature_hash": "39e65673e42b712c",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "iGPU Tests (unit) / GPU",
+      "conclusion": "failure",
+      "symptom": "Clone test models step cancelled by runner shutdown signal (runner ov-dmz-66)"
+    },
+    {
+      "name": "iGPU Tests (func) / GPU",
+      "conclusion": "failure",
+      "symptom": "OpenVINO GPU func Tests step cancelled at test 7270/44689 by runner shutdown signal (runner ov-dmz-29)"
+    }
+  ],
+  "key_errors": [
+    "##[error]The runner has received a shutdown signal. This can happen when the runner service is stopped, or a manually started runner is canceled.",
+    "context canceled",
+    "##[error]The operation was canceled."
+  ],
+  "root_cause": "Both iGPU self-hosted runners received a shutdown signal at ~03:15:54Z within 1 second of each other, cancelling in-progress steps (git lfs fetch / gtest run) with no test failure. Runner-side infrastructure event unrelated to the PR changes. rerun_search_string is null because the affected steps concluded cancelled, not failure.",
+  "reproduction_steps": "N/A",
+  "recommended_actions": [
+    "Re-run failed jobs / re-queue the PR",
+    "Check iGPU runner pool stability (ov-dmz-*) for simultaneous restarts"
+  ],
+  "prevention_strategies": "Monitor self-hosted iGPU runner restarts; automatic rerun on runner shutdown.",
+  "historical_context": "Same signature seen previously (e.g. runs 43200774181, 33998569451)."
+}
