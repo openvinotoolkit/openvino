@@ -3,39 +3,56 @@
 //
 
 #include <gtest/gtest.h>
-
-#include <intel_gpu/op/fully_connected.hpp>
-#include <intel_gpu/op/placeholder.hpp>
-#include <memory>
-#include <openvino/core/model.hpp>
-#include <openvino/pass/constant_folding.hpp>
-#include <openvino/pass/manager.hpp>
-#include <ov_ops/type_relaxed.hpp>
-#include <plugin/transformations/convert_fc_to_compressed.hpp>
-#include <plugin/transformations/convert_matmul_to_fc.hpp>
 #include <plugin/transformations/experimental_mixed_swiglu.hpp>
-#include <string>
-#include <transformations/init_node_info.hpp>
-#include <transformations/utils/utils.hpp>
-
-#include "common_test_utils/ov_test_utils.hpp"
-#include "intel_gpu/op/fully_connected_compressed.hpp"
-#include "openvino/op/concat.hpp"
-#include "openvino/op/matmul.hpp"
-#include "openvino/op/multiply.hpp"
-#include "openvino/op/reshape.hpp"
-#include "openvino/op/shape_of.hpp"
-#include "openvino/op/subtract.hpp"
 #include "openvino/op/swish.hpp"
-#include "openvino/op/transpose.hpp"
 #include "openvino/op/variadic_split.hpp"
+
+#include <string>
+#include <memory>
+
+#include <openvino/core/model.hpp>
 #include "openvino/opsets/opset1_decl.hpp"
 #include "openvino/opsets/opset3_decl.hpp"
 #include "openvino/opsets/opset7_decl.hpp"
+#include <intel_gpu/op/fully_connected.hpp>
+#include <intel_gpu/op/placeholder.hpp>
+#include <plugin/transformations/convert_matmul_to_fc.hpp>
+#include <plugin/transformations/convert_fc_to_compressed.hpp>
+#include <transformations/init_node_info.hpp>
+#include <transformations/utils/utils.hpp>
+#include <openvino/pass/manager.hpp>
+#include <openvino/pass/constant_folding.hpp>
+#include <ov_ops/type_relaxed.hpp>
+
+#include "common_test_utils/ov_test_utils.hpp"
 #include "transformations/rt_info/decompression.hpp"
+#include "openvino/op/concat.hpp"
+#include "openvino/op/matmul.hpp"
+#include "openvino/op/multiply.hpp"
+#include "openvino/op/shape_of.hpp"
+#include "openvino/op/subtract.hpp"
+#include "openvino/op/transpose.hpp"
+#include "openvino/op/reshape.hpp"
+#include "intel_gpu/op/fully_connected_compressed.hpp"
 
 using namespace testing;
 using namespace ov::intel_gpu;
+
+TEST(ExperimentalMixedSwiGLUTransformation, rejects_missing_device_features) {
+    cldnn::device_info info{};
+    info.max_work_group_size = 32;
+    info.supports_fp16 = true;
+    info.supports_fp16_denorms = true;
+    info.supports_khr_subgroups = true;
+    info.supports_intel_subgroups = true;
+    info.supports_intel_required_subgroup_size = true;
+    info.supported_simd_sizes = {16};
+    EXPECT_FALSE(experimental_mixed_swiglu_supported(info));
+    info.supported_simd_sizes.push_back(32);
+    EXPECT_TRUE(experimental_mixed_swiglu_supported(info));
+    info.supports_fp16_denorms = false;
+    EXPECT_FALSE(experimental_mixed_swiglu_supported(info));
+}
 
 TEST(ExperimentalMixedSwiGLUTransformation, requires_option_marker_and_supported_consumers) {
     for (bool enabled : {false, true}) {

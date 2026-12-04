@@ -567,7 +567,10 @@ std::shared_ptr<CompiledModel> import_blob(std::istream* model,
     auto weight_sharing_context = extract_weight_sharing_context(config_properties);
     ExecutionConfig config = configs.at(device_id);
     set_gpu_user_properties(config, std::move(config_properties));
-    config.validate_experimental_swiglu_sources(context_impl->get_device_name());
+    ExecutionConfig::validate_experimental_swiglu_environment();
+#ifdef ENABLE_DEBUG_CAPS
+    config.validate_experimental_swiglu_debug_config(context_impl->get_device_name());
+#endif
 
     const auto encryption_callbacks = config.get_cache_encryption_callbacks();
 
@@ -710,13 +713,10 @@ ov::Any Plugin::get_property(const std::string& name, const ov::AnyMap& options)
         return decltype(ov::available_devices)::value_type {available_devices};
     }
     if (name == ov::internal::caching_properties) {
+        // Reject unsupported configuration sources before cache lookup can invalidate a valid entry.
+        ExecutionConfig::validate_experimental_swiglu_environment();
 #ifdef ENABLE_DEBUG_CAPS
-        ExecutionConfig{}.validate_experimental_swiglu_sources("GPU");
-#else
-        const auto env_name = std::string("OV_") + ov::intel_gpu::enable_experimental_mixed_swiglu.name();
-        OPENVINO_ASSERT(ov::util::getenv_string(env_name.c_str()).empty(),
-                        ov::intel_gpu::enable_experimental_mixed_swiglu.name(),
-                        " cannot be set via environment; use the per-model property instead");
+        ExecutionConfig{}.validate_experimental_swiglu_debug_config("GPU");
 #endif
         return decltype(ov::internal::caching_properties)::value_type(get_caching_properties());
     }

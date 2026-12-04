@@ -2,28 +2,28 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include "convert_matmul_to_fc.hpp"
-
 #include <map>
+#include "experimental_mixed_swiglu.hpp"
 #include <memory>
 #include <utility>
 
-#include "compressed_weights_pattern.hpp"
-#include "experimental_mixed_swiglu.hpp"
 #include "intel_gpu/op/fully_connected.hpp"
 #include "intel_gpu/op/placeholder.hpp"
-#include "openvino/core/graph_util.hpp"
-#include "openvino/core/rt_info.hpp"
-#include "openvino/op/convert.hpp"
+#include "convert_matmul_to_fc.hpp"
 #include "openvino/op/matmul.hpp"
-#include "openvino/op/multiply.hpp"
-#include "openvino/op/reshape.hpp"
-#include "openvino/op/subtract.hpp"
+#include "openvino/op/convert.hpp"
 #include "openvino/op/transpose.hpp"
+#include "openvino/op/reshape.hpp"
+#include "openvino/core/rt_info.hpp"
 #include "openvino/pass/constant_folding.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
 #include "transformations/rt_info/decompression.hpp"
 #include "transformations/utils/utils.hpp"
+#include "openvino/core/graph_util.hpp"
+#include "openvino/op/subtract.hpp"
+#include "openvino/op/multiply.hpp"
+
+#include "compressed_weights_pattern.hpp"
 
 namespace ov::intel_gpu {
 

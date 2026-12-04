@@ -139,8 +139,9 @@ Graph::Graph(cldnn::BinaryInputBuffer &ib, const RemoteContextImpl::Ptr& context
     m_config.visit_attributes(visitor);
     const auto& swiglu_option = ov::intel_gpu::enable_experimental_mixed_swiglu;
     if (config.get_user_properties().count(swiglu_option.name()) != 0) {
-        OPENVINO_ASSERT(config.get_enable_experimental_mixed_swiglu() == m_config.get_enable_experimental_mixed_swiglu(),
-                        "cannot override the compiled experimental SwiGLU option when importing a model");
+        if (config.get_enable_experimental_mixed_swiglu() != m_config.get_enable_experimental_mixed_swiglu()) {
+            OPENVINO_THROW("Cannot override the compiled experimental SwiGLU option when importing a model");
+        }
     }
     m_config.set_user_property(config.get_user_properties()); // Copy user properties if those were modified on import call
     m_config.set_user_property({ov::hint::model(std::shared_ptr<const ov::Model>(nullptr))});

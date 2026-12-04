@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 #include <deque>
+#include "intel_gpu/runtime/experimental_mixed_swiglu.hpp"
 #include <list>
 #include <map>
 #include <memory>
@@ -27,7 +28,6 @@
 #include "gemm_inst.h"
 #include "group_normalization_inst.h"
 #include "intel_gpu/runtime/debug_configuration.hpp"
-#include "intel_gpu/runtime/experimental_mixed_swiglu.hpp"
 #include "lora_inst.h"
 #include "lrn_inst.h"
 #include "mvn_inst.h"
@@ -39,7 +39,6 @@
 #include "proposal_inst.h"
 #include "quantize_inst.h"
 #include "reduce_inst.h"
-#include "registry/registry.hpp"
 #include "resample_inst.h"
 #include "reshape_inst.h"
 #include "reverse_sequence_inst.h"
@@ -54,6 +53,7 @@
 #include "space_to_depth_inst.h"
 #include "strided_slice_inst.h"
 #include "swiglu_inst.h"
+#include "registry/registry.hpp"
 #ifdef ENABLE_ONEDNN_FOR_GPU
 #include <impls/onednn/utils.hpp>
 #endif

@@ -218,18 +218,23 @@ void ExecutionConfig::finalize(cldnn::engine& engine) {
     PluginConfig::finalize(ctx.get(), nullptr);
 }
 
-// NOLINTNEXTLINE(readability-convert-member-functions-to-static) -- Debug builds use the non-static config reader.
-void ExecutionConfig::validate_experimental_swiglu_sources([[maybe_unused]] std::string_view device_name) const {
+void ExecutionConfig::validate_experimental_swiglu_environment() {
     const auto& option = ov::intel_gpu::enable_experimental_mixed_swiglu;
     const auto env_name = std::string("OV_") + option.name();
-    OPENVINO_ASSERT(ov::util::getenv_string(env_name.c_str()).empty(), option.name(), " cannot be set via environment; use the per-model property instead");
-#ifdef ENABLE_DEBUG_CAPS
-    const auto debug_options = read_config_file(get_debug_config(), device_name);
-    OPENVINO_ASSERT(debug_options.count(option.name()) == 0,
-                    option.name(),
-                    " cannot be set via a GPU debug configuration file; use the per-model property instead");
-#endif
+    if (!ov::util::getenv_string(env_name.c_str()).empty()) {
+        OPENVINO_THROW(option.name(), " cannot be set via environment; unset ", env_name, " and use the per-model property instead");
+    }
 }
+
+#ifdef ENABLE_DEBUG_CAPS
+void ExecutionConfig::validate_experimental_swiglu_debug_config(std::string_view device_name) const {
+    const auto& option = ov::intel_gpu::enable_experimental_mixed_swiglu;
+    const auto debug_options = read_config_file(get_debug_config(), device_name);
+    if (debug_options.count(option.name()) != 0) {
+        OPENVINO_THROW(option.name(), " cannot be set via a GPU debug configuration file; use the per-model property instead");
+    }
+}
+#endif
 
 void ExecutionConfig::apply_weightless_options() {
     const auto enable_weightless = ov::util::is_weightless_enabled(get_user_properties());
@@ -419,7 +424,10 @@ void ExecutionConfig::apply_model_specific_options(const IRemoteContext* context
 }
 
 void ExecutionConfig::finalize_impl(const IRemoteContext* context) {
-    validate_experimental_swiglu_sources(context->get_device_name());
+    validate_experimental_swiglu_environment();
+#ifdef ENABLE_DEBUG_CAPS
+    validate_experimental_swiglu_debug_config(context->get_device_name());
+#endif
     apply_weightless_options();
 
     GPU_DEBUG_IF(get_help()) {

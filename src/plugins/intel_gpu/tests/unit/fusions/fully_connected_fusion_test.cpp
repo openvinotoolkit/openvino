@@ -2,25 +2,26 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include <cmath>
+#include "test_utils.h"
 #include <intel_gpu/primitives/activation.hpp>
-#include <intel_gpu/primitives/crop.hpp>
-#include <intel_gpu/primitives/data.hpp>
-#include <intel_gpu/primitives/dynamic_quantize.hpp>
-#include <intel_gpu/primitives/eltwise.hpp>
-#include <intel_gpu/primitives/fully_connected.hpp>
-#include <intel_gpu/primitives/input_layout.hpp>
-#include <intel_gpu/primitives/quantize.hpp>
-#include <intel_gpu/primitives/swiglu.hpp>
 #include <intel_gpu/runtime/experimental_mixed_swiglu.hpp>
 #include <limits>
-
 #include "fully_connected_inst.h"
-#include "fusion_test_common.hpp"
 #include "openvino/opsets/opset13.hpp"
 #include "openvino/runtime/core.hpp"
+#include "fusion_test_common.hpp"
 #include "primitive_inst.h"
-#include "test_utils.h"
+
+#include <intel_gpu/primitives/input_layout.hpp>
+#include <intel_gpu/primitives/quantize.hpp>
+#include <intel_gpu/primitives/eltwise.hpp>
+#include <intel_gpu/primitives/fully_connected.hpp>
+#include <intel_gpu/primitives/swiglu.hpp>
+#include <intel_gpu/primitives/data.hpp>
+#include <intel_gpu/primitives/crop.hpp>
+#include <intel_gpu/primitives/dynamic_quantize.hpp>
+
+#include <cmath>
 
 using namespace cldnn;
 using namespace ::tests;

@@ -2,21 +2,22 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include "intel_gpu/runtime/execution_config.hpp"
-
+#include "test_utils.h"
 #include "intel_gpu/graph/serialization/binary_buffer.hpp"
 #include "intel_gpu/graph/serialization/string_serializer.hpp"
+
 #include "intel_gpu/plugin/remote_context.hpp"
 #include "intel_gpu/runtime/debug_configuration.hpp"
+#include "intel_gpu/runtime/execution_config.hpp"
+
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/multiply.hpp"
-#include "openvino/op/paged_attention.hpp"
 #include "openvino/op/parameter.hpp"
+#include "openvino/op/paged_attention.hpp"
 #include "openvino/op/subtract.hpp"
 #include "ov_ops/moe_compressed.hpp"
-#include "test_utils.h"
 
 using namespace cldnn;
 using namespace ov::intel_gpu;
@@ -463,7 +464,6 @@ TEST(execution_config, profiling_not_auto_enabled_without_onednn_verbose) {
 }
 #endif  // ENABLE_ONEDNN_FOR_GPU
 
-#ifdef ENABLE_DEBUG_CAPS
 // Sets an environment variable for the lifetime of the guard and restores the previous state on destruction.
 class ScopedEnvVar {
 public:
@@ -507,6 +507,17 @@ private:
     bool m_had_prev = false;
 };
 
+TEST(execution_config, mixed_swiglu_environment_source_rejected) {
+    ScopedEnvVar env("OV_GPU_ENABLE_EXPERIMENTAL_MIXED_SWIGLU", "1");
+    try {
+        ExecutionConfig::validate_experimental_swiglu_environment();
+        FAIL() << "Expected an unsupported environment source to be rejected";
+    } catch (const ov::Exception& error) {
+        EXPECT_NE(std::string(error.what()).find("unset OV_GPU_ENABLE_EXPERIMENTAL_MIXED_SWIGLU"), std::string::npos);
+    }
+}
+
+#ifdef ENABLE_DEBUG_CAPS
 // The profiling dump options turn on queue profiling. PluginConfig::finalize() applies environment variables after
 // finalize_impl(), so an option that comes from the environment has to be detected as well.
 TEST(execution_config, profiling_auto_enabled_by_profiling_dump_env_options) {
