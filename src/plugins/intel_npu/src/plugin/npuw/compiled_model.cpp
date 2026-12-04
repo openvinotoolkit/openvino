@@ -1891,6 +1891,17 @@ void ov::npuw::CompiledModel::validate_import_routing_tables(const std::shared_p
             }
         };
 
+    // An HFA function that owns its params has no physical port count to bound its logical inputs, so cap them by
+    // the number of tensors that could feed a function parameter: the global inputs and the
+    // outputs of every submodel call. param_base sizes per-call IO vectors at infer-request time.
+    std::size_t max_function_inputs = compiled->inputs().size();
+    for (std::size_t idx = 0u; idx < num_submodels; ++idx) {
+        const auto real_idx = compiled->m_compiled_submodels[idx].replaced_by.value_or(idx);
+        if (real_idx < num_submodels && compiled->m_compiled_submodels[real_idx].compiled_model != nullptr) {
+            max_function_inputs += compiled->m_compiled_submodels[real_idx].compiled_model->outputs().size();
+        }
+    }
+
     for (std::size_t idx = 0u; idx < compiled->m_compiled_submodels.size(); ++idx) {
         const auto& submodel_desc = compiled->m_compiled_submodels[idx];
         if (submodel_desc.replaced_by.has_value() && submodel_desc.replaced_by.value() >= num_submodels) {
@@ -1911,15 +1922,27 @@ void ov::npuw::CompiledModel::validate_import_routing_tables(const std::shared_p
                            " has no compiled model");
         }
 
-        // spatial->params[*].idx comes straight off the wire and indexes the function body's input
-        // ports (and the spatial IO vectors sized by param_base) with unchecked operator[] at
-        // infer-request time. A function call is indexed against its body.
-        if (!submodel_desc.spatial.has_value()) {
-            continue;
-        }
+        // param_base and spatial->params[*].idx come straight off the wire. A function call is
+        // indexed against its body.
         const auto real_idx = submodel_desc.replaced_by.value_or(idx);
         const auto& real_desc = compiled->m_compiled_submodels[real_idx];
         if (real_desc.compiled_model == nullptr) {
+            continue;
+        }
+        if (ov::npuw::attn::hfa_owns_function_params(real_desc.pipeline) &&
+            submodel_desc.param_base > max_function_inputs) {
+            OPENVINO_THROW("Invalid m_compiled_submodels[",
+                           idx,
+                           "].param_base ",
+                           submodel_desc.param_base,
+                           " (max function inputs: ",
+                           max_function_inputs,
+                           ")");
+        }
+
+        // Spatial indices address the body's input ports (and the spatial IO vectors sized by
+        // param_base) with unchecked operator[] at infer-request time.
+        if (!submodel_desc.spatial.has_value()) {
             continue;
         }
         const auto num_inputs = real_desc.compiled_model->inputs().size();

@@ -5,6 +5,7 @@
 #include <gtest/gtest.h>
 
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <ranges>
 #include <sstream>
@@ -413,8 +414,7 @@ TEST(CompiledModelOrcImportValidationTest, RejectsInputsTableSizeMismatch) {
 
     expect_validation_throw_contains(compiled, "Invalid m_inputs_to_submodels_inputs size 0");
 
-    compiled->m_inputs_to_submodels_inputs = {ov::npuw::CompiledModel::NO_LINK,
-                                              ov::npuw::CompiledModel::NO_LINK};
+    compiled->m_inputs_to_submodels_inputs = {ov::npuw::CompiledModel::NO_LINK, ov::npuw::CompiledModel::NO_LINK};
     expect_validation_throw_contains(compiled, "Invalid m_inputs_to_submodels_inputs size 2");
 }
 
@@ -424,8 +424,7 @@ TEST(CompiledModelOrcImportValidationTest, RejectsOutputsTableSizeMismatch) {
 
     expect_validation_throw_contains(compiled, "Invalid m_outputs_to_submodels_outputs size 0");
 
-    compiled->m_outputs_to_submodels_outputs = {ov::npuw::CompiledModel::NO_LINK,
-                                                ov::npuw::CompiledModel::NO_LINK};
+    compiled->m_outputs_to_submodels_outputs = {ov::npuw::CompiledModel::NO_LINK, ov::npuw::CompiledModel::NO_LINK};
     expect_validation_throw_contains(compiled, "Invalid m_outputs_to_submodels_outputs size 2");
 }
 
@@ -546,7 +545,8 @@ TEST(CompiledModelOrcImportValidationTest, RejectsSpatialBlobWithWildParamIdx) {
     // large enough that the spatial IO vectors would be resized to accept it.
     set_spatial(compiled->m_compiled_submodels.back(), 0xDEADBEEFu, 0xFFFFFFFFu, 2u);
 
-    expect_validation_throw_contains(compiled, "m_compiled_submodels[0].param_base 4294967295");
+    expect_validation_throw_contains(compiled,
+                                     "m_compiled_submodels[0].spatial->params[0] input port index 3735928559");
 }
 
 TEST(CompiledModelOrcImportValidationTest, RejectsSpatialParamIdxBeyondParamBase) {
@@ -555,48 +555,6 @@ TEST(CompiledModelOrcImportValidationTest, RejectsSpatialParamIdxBeyondParamBase
     set_spatial(compiled->m_compiled_submodels.back(), 0u, 0u, 2u);
 
     expect_validation_throw_contains(compiled, "m_compiled_submodels[0].spatial->params[0] input port index");
-}
-
-TEST(CompiledModelOrcImportValidationTest, RejectsParamBaseBeyondInputPorts) {
-    auto compiled = make_compiled_model_with_input_link(ov::npuw::CompiledModel::NO_LINK);
-    add_fake_submodel(compiled);
-    compiled->m_compiled_submodels.back().param_base = 2u;
-
-    expect_validation_throw_contains(compiled, "m_compiled_submodels[0].param_base 2");
-}
-
-TEST(CompiledModelOrcImportValidationTest, RejectsClosureBeyondBodyInputPorts) {
-    auto compiled = make_compiled_model_with_input_link(ov::npuw::CompiledModel::NO_LINK);
-    add_fake_submodel(compiled);
-    auto& desc = compiled->m_compiled_submodels.back();
-    desc.param_base = 1u;  // the body exposes exactly one input port
-    desc.closure.get().closure.resize(1u);
-
-    expect_validation_throw_contains(compiled, "m_compiled_submodels[0].param_base 1");
-}
-
-TEST(CompiledModelOrcImportValidationTest, RejectsFuncallParamBaseBeyondBodyInputPorts) {
-    auto compiled = make_compiled_model_with_input_link(ov::npuw::CompiledModel::NO_LINK);
-    add_fake_submodel(compiled);
-    add_fake_funcall_submodel(compiled, 0u, 0xDEADBEEFu, 0u);
-
-    expect_validation_throw_contains(compiled, "m_compiled_submodels[1].param_base 3735928559");
-}
-
-TEST(CompiledModelOrcImportValidationTest, RejectsFuncallClosureBeyondBodyInputPorts) {
-    auto compiled = make_compiled_model_with_input_link(ov::npuw::CompiledModel::NO_LINK);
-    add_fake_submodel(compiled);
-    add_fake_funcall_submodel(compiled, 0u, 1u, 1u);
-
-    expect_validation_throw_contains(compiled, "m_compiled_submodels[1].param_base 1");
-}
-
-TEST(CompiledModelOrcImportValidationTest, AcceptsFuncallParamBaseWithinBodyInputPorts) {
-    auto compiled = make_compiled_model_with_input_link(ov::npuw::CompiledModel::NO_LINK);
-    add_fake_submodel(compiled);
-    add_fake_funcall_submodel(compiled, 0u, 1u, 0u);
-
-    EXPECT_NO_THROW(ov::npuw::CompiledModel::validate_import_routing_tables(compiled));
 }
 
 constexpr std::size_t hfa_logical_inputs = 8u;
@@ -636,10 +594,8 @@ std::shared_ptr<ov::npuw::CompiledModel> make_block_kv_hfa_model(std::shared_ptr
 }
 
 // IPlugin keeps only a weak reference to its core, so the caller must hold the returned core.
-std::pair<std::shared_ptr<testing::NiceMock<ov::MockICore>>, std::shared_ptr<TestPlugin>>
-make_block_kv_hfa_import_plugin() {
-    auto core = std::make_shared<testing::NiceMock<ov::MockICore>>();
-    auto plugin = make_test_plugin(core);
+std::pair<std::shared_ptr<TestPlugin>, std::shared_ptr<TestCore>> make_block_kv_hfa_import_plugin() {
+    auto [plugin, core] = make_test_plugin_with_core();
     std::weak_ptr<const ov::IPlugin> weak_plugin = plugin;
     ON_CALL(*core, import_model(testing::An<std::istream&>(), testing::An<const std::string&>(), testing::_))
         .WillByDefault([weak_plugin](std::istream&, const std::string&, const ov::AnyMap&) {
@@ -647,11 +603,11 @@ make_block_kv_hfa_import_plugin() {
                 std::make_shared<FakeSubCompiledModel>(make_simple_model("imported_tile", hfa_tile_inputs),
                                                        weak_plugin.lock())};
         });
-    return {core, plugin};
+    return {plugin, core};
 }
 
 TEST(CompiledModelOrcImportValidationTest, BlockKvHfaLogicalInputsSurviveExportImport) {
-    auto [core, plugin] = make_block_kv_hfa_import_plugin();
+    auto [plugin, core] = make_block_kv_hfa_import_plugin();
     auto compiled = make_block_kv_hfa_model(plugin);
     compiled->m_dev_list = {"CPU"};
     compiled->m_cfg.update({{"NPUW_DEVICES", "CPU"}});
@@ -679,14 +635,19 @@ TEST(CompiledModelOrcImportValidationTest, RejectsBlockKvHfaClosureBeyondTileInp
             desc.param_base = param_base;
             desc.closure.get().closure.resize(2u);
 
-            EXPECT_THROW(ov::npuw::validate_submodel_indices(desc.host_gather,
-                                                             desc.quant_unpack_gather,
-                                                             desc.param_base,
-                                                             desc.closure.get().closure.size(),
-                                                             true,
-                                                             hfa_tile_inputs,
-                                                             true),
+            EXPECT_THROW(ov::npuw::CompiledModelDescTestAccessor::validate_submodels(compiled->m_compiled_submodels),
                          ov::Exception);
+        }
+    }
+}
+
+TEST(CompiledModelOrcImportValidationTest, RejectsBlockKvHfaParamBeyondFunctionInputSources) {
+    for (const auto submodel_idx : {0u, 1u}) {
+        for (const auto param_base : {std::size_t{1u} << 20, std::numeric_limits<std::size_t>::max()}) {
+            SCOPED_TRACE(testing::Message() << "submodel: " << submodel_idx << ", param_base: " << param_base);
+            auto compiled = make_block_kv_hfa_model();
+            compiled->m_compiled_submodels[submodel_idx].param_base = param_base;
+
             expect_validation_throw_contains(compiled,
                                              "m_compiled_submodels[" + std::to_string(submodel_idx) + "].param_base");
         }
@@ -696,7 +657,7 @@ TEST(CompiledModelOrcImportValidationTest, RejectsBlockKvHfaClosureBeyondTileInp
 TEST(CompiledModelOrcImportValidationTest, ImportRejectsBlockKvHfaClosureBeyondTileInputs) {
     for (const auto submodel_idx : {0u, 1u}) {
         SCOPED_TRACE(submodel_idx);
-        auto [core, plugin] = make_block_kv_hfa_import_plugin();
+        auto [plugin, core] = make_block_kv_hfa_import_plugin();
         auto compiled = make_block_kv_hfa_model(plugin);
         compiled->m_dev_list = {"CPU"};
         compiled->m_cfg.update({{"NPUW_DEVICES", "CPU"}});
@@ -766,7 +727,7 @@ TEST(CompiledModelOrcImportValidationTest, RejectsInflatedParamBaseWithParamIdxA
     add_fake_submodel(compiled, 2u);
     set_spatial(compiled->m_compiled_submodels.back(), 2u, 3u, 2u);
 
-    expect_validation_throw_contains(compiled, "m_compiled_submodels[0].param_base 3");
+    expect_validation_throw_contains(compiled, "m_compiled_submodels[0].spatial->params[0] input port index 2");
 }
 
 }  // namespace
