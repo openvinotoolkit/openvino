@@ -1337,6 +1337,41 @@ TEST(prepare_primitive_fusing, fuse_prelu_to_onednn_conv_only_with_per_channel_s
     ASSERT_FALSE(prelu_is_fused(ov::PartialShape{1, 16, 8, 8}));
 }
 
+TEST(prepare_primitive_fusing, fuse_prelu_to_onednn_dynamic_deconv_only_with_per_channel_slope) {
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_immad) {
+        GTEST_SKIP();
+    }
+
+    auto prelu_is_fused = [&](const ov::PartialShape& slope_shape) {
+        auto weights = engine.allocate_memory({ov::PartialShape{32, 16, 2, 2}, data_types::f16, format::bfyx});
+        auto slope = engine.allocate_memory({slope_shape, data_types::f16, format::bfyx});
+
+        topology topology;
+        topology.add(input_layout("input", layout{ov::PartialShape{-1, 16, 8, 8}, data_types::f16, format::bfyx}));
+        topology.add(data("weights", weights));
+        topology.add(data("slope", slope));
+        topology.add(deconvolution("deconv", input_info("input"), "weights", "", 1, {2, 2}, {0, 0}, {1, 1}, {0, 0}, {0, 0}, {0, 0}, false));
+        topology.add(activation("prelu", input_info("deconv"), "slope", activation_func::relu_negative_slope));
+        topology.add(reorder("reorder", input_info("prelu"), format::bfyx, data_types::f32));
+
+        ExecutionConfig config = get_test_default_config(engine);
+        config.set_property(ov::intel_gpu::optimize_data(true));
+        config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+        auto prog = program::build_program(engine, topology, config, false, true);
+        prog->get_layout_optimizer().add_all_onednn_impls_optimization_attribute();
+
+        program_wrapper::apply_opt_pass<prepare_primitive_fusing>(*prog);
+
+        return !has_node(*prog, "prelu");
+    };
+
+    // The dynamic input leaves the whole deconvolution output dynamic, so the channel count comes from the weights
+    ASSERT_TRUE(prelu_is_fused(ov::PartialShape{32}));
+    ASSERT_TRUE(prelu_is_fused(ov::PartialShape{1, 32, 1, 1}));
+    ASSERT_FALSE(prelu_is_fused(ov::PartialShape{1, 1, 16, 16}));
+}
+
 TEST(prepare_primitive_fusing, fuse_prelu_to_onednn_conv_after_dynamic_deconv_bias) {
     auto& engine = get_test_engine();
     if (!engine.get_device_info().supports_immad) {

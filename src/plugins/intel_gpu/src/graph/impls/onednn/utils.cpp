@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <numeric>
 
+#include "deconvolution_inst.h"
 #include "fully_connected_inst.h"
 
 namespace cldnn {
@@ -1040,10 +1041,19 @@ bool is_supported_prelu_slope(const program_node& node, const layout& output_lay
         return true;
     }
 
-    const auto output_shape = output_layout.get_partial_shape();
+    auto output_shape = output_layout.get_partial_shape();
     const bool is_3d_fc = node.is_type<fully_connected>() && node.as<fully_connected>().get_primitive()->input_size > 2;
     const size_t channel_axis = is_3d_fc ? 2 : 1;
     const auto slope_shape = slope_layout.get_shape();
+    // A deconvolution with a dynamic input reports a fully dynamic output, so take its output features from the weights
+    if (node.is_type<deconvolution>() && output_shape.rank().is_static() && output_shape.size() > channel_axis && output_shape[channel_axis].is_dynamic()) {
+        const auto& deconv = node.as<deconvolution>();
+        const auto& weights_layout = deconv.weights().get_output_layout();
+        if (weights_layout.is_static()) {
+            const auto oiyx_weights = weights_layout.convert_to_weights_layout(deconv.get_primitive()->grouped_weights_shape);
+            output_shape[channel_axis] = ov::Dimension(oiyx_weights.group() * oiyx_weights.ofm());
+        }
+    }
     if (output_shape.rank().is_dynamic() || output_shape.size() <= channel_axis || output_shape[channel_axis].is_dynamic()) {
         return false;
     }
