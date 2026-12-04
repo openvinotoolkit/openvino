@@ -40,11 +40,9 @@ const std::vector<std::shared_ptr<cldnn::ImplementationManager>>& Registry<decon
                 const auto& out = node.get_output_layout(0);
                 if (in.format != format::b_fs_yx_fsv16 || out.format != format::b_fs_yx_fsv16)
                     return false;
-                const auto& in_shape = in.get_partial_shape();
-                const auto& out_shape = out.get_partial_shape();
-                const bool static_x = in_shape.size() == 3 ||
-                                      (in_shape.size() == 4 && in_shape[3].is_static() && out_shape[3].is_static());
-                if (!static_x)
+                // Only 1D ones have a static X here, as their X is 1: the output of a dynamic deconvolution has a fully dynamic
+                // shape until runtime (deconvolution_inst::calc_output_layouts()).
+                if (in.get_partial_shape().size() != 3)
                     return false;
                 for (size_t i = 1; i < node.get_dependencies().size(); i++) {
                     if (node.get_input_layout(i).is_dynamic())
