@@ -15,6 +15,10 @@
 
 namespace ov::npuw {
 
+// Flags, parallel to model->inputs(), the Parameters that reach the attn_mask input of a ScaledDotProductAttention
+// through value-preserving ops only (Convert, Reshape, Unsqueeze, Squeeze, Broadcast).
+std::vector<bool> find_attention_mask_inputs(const std::shared_ptr<const ov::Model>& model);
+
 // Runs a model whose token count is dynamic (the Qwen-VL vision embeddings merger) on a static inner
 // compiled model. Every dynamic input dimension is pinned to NPUW_VISION_MERGER_MAX_LEN, the public
 // ports keep the model's dynamic shapes. A request pads the inputs up to the pinned length, hides
@@ -58,11 +62,19 @@ public:
         return m_out_dyn_dims;
     }
 
+    // A [1, N, N] attention mask input: valid queries must not attend to the padded keys.
+    bool is_attention_mask(std::size_t input_idx) const {
+        return m_in_is_mask[input_idx];
+    }
+
 private:
+    void find_attention_masks(const std::shared_ptr<ov::Model>& model);
+
     std::shared_ptr<ov::npuw::ICompiledModel> m_inner;
     std::size_t m_max_len = 0;
     std::vector<std::vector<std::size_t>> m_in_dyn_dims;
     std::vector<std::vector<std::size_t>> m_out_dyn_dims;
+    std::vector<bool> m_in_is_mask;
 };
 
 class VisionMergerInferRequest final : public ov::ISyncInferRequest {
