@@ -969,6 +969,156 @@ INSTANTIATE_TEST_SUITE_P(smoke_sub128_group_size,
                                                               Moe3GemmTestParams{1, true, 256, 512, 4, 2, 64},
                                                               Moe3GemmTestParams{1, false, 256, 512, 4, 2, 64})));
 
+// Exact (f16) zero points, e.g. GGUF Q4_K experts: prepare_quantization stores zp * scale and flags the primitive, and the
+// OneDNN grouped GEMM applies them after the scales (static_sbzp) in decode and prefill.
+// Params: seq_len (1 = decode, 40 = prefill above the GEMV threshold, 300 = above the dynamic quantization threshold,
+// which static_sbzp must not take), u4 weights, group size, cached network.
+class moe_3gemm_compressed_f16_zp : public ::testing::TestWithParam<std::tuple<size_t, bool, size_t, bool>> {};
+
+TEST_P(moe_3gemm_compressed_f16_zp, compare_with_exact_dequantization) {
+    const auto& [seq_len, is_u4, group_size, is_caching_test] = GetParam();
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_immad) {
+        GTEST_SKIP() << "No immad support";
+    }
+
+    tests::random_generator rg(GET_SUITE_NAME);
+    Moe3GemmConfig config{1, seq_len, 128, 256, 4, 2, group_size, is_u4};
+    Moe3GemmReference ref(config, rg);
+
+    auto hidden_states = rg.generate_random_1d<ov::float16>(seq_len * config.hidden_size, -1.0f, 1.0f, 1000);
+    auto routing_weights = rg.generate_random_1d<ov::float16>(seq_len * config.num_experts, 0.0f, 1.0f, 1000);
+
+    // Integer quantization, then a fractional offset in [-0.5, 0.5) on every zero point: a rounded zero point
+    // gives every weight of a group the same error, which the exact one does not have.
+    struct gemm_data {
+        std::vector<uint8_t> q;
+        std::vector<ov::float16> scale, zp_exact;
+        std::vector<uint8_t> zp_rounded;
+        std::vector<float> wei_exact, wei_rounded;
+    };
+    auto make = [&](size_t rows, size_t cols, float div) {
+        auto data = rg.generate_random_1d<float>(config.num_experts * rows * cols, -1.0f, 0.0f, 1000);
+        for (auto& v : data) {
+            v /= div;
+        }
+        gemm_data g;
+        std::tie(g.q, g.scale, g.zp_rounded) = ref.quantize(data, config.num_experts, rows, cols, group_size);
+        auto offsets = rg.generate_random_1d<float>(g.zp_rounded.size(), -0.5f, 0.5f, 1000);
+        for (size_t i = 0; i < g.zp_rounded.size(); ++i) {
+            g.zp_exact.push_back(ov::float16(static_cast<float>(g.zp_rounded[i]) + offsets[i]));
+        }
+        g.wei_rounded = ref.dequantize(g.q, g.scale, g.zp_rounded, config.num_experts, rows, cols, group_size);
+        // Same indexing as dequantize, with the exact zero point
+        g.wei_exact.resize(g.wei_rounded.size());
+        const size_t num_groups = cols * (rows / group_size);
+        for (size_t e = 0; e < config.num_experts; ++e) {
+            for (size_t c = 0; c < cols; ++c) {
+                for (size_t r = 0; r < rows; ++r) {
+                    const size_t qi = e * num_groups + (r / group_size) * cols + c;
+                    const float q = static_cast<float>(g.q[e * rows * cols + c * rows + r]);
+                    g.wei_exact[e * rows * cols + r * cols + c] = (q - static_cast<float>(g.zp_exact[qi])) * static_cast<float>(g.scale[qi]);
+                }
+            }
+        }
+        return g;
+    };
+    auto gate = make(config.hidden_size, config.inter_size, 7.0f);
+    auto up = make(config.hidden_size, config.inter_size, 11.0f);
+    auto down = make(config.inter_size, config.hidden_size, 7.0f);
+
+    auto f16_mem = [&](const std::vector<ov::float16>& v, const layout& l) {
+        auto mem = engine.allocate_memory(l);
+        set_values(mem, v);
+        return mem;
+    };
+    const auto experts = static_cast<int64_t>(config.num_experts);
+    const auto inter = static_cast<int64_t>(config.inter_size);
+    const auto hidden = static_cast<int64_t>(config.hidden_size);
+    const auto gs = static_cast<int64_t>(group_size);
+    auto weight_mem = [&](const std::vector<uint8_t>& q, int64_t ofm, int64_t groups) {
+        auto mem = engine.allocate_memory({is_u4 ? data_types::u4 : data_types::u8, format::bfyx, {experts, ofm, gs, groups}});
+        set_values(mem, ref.pack(q));
+        return mem;
+    };
+    // [E, ofm, G, 1] in byfx, as the plugin provides it
+    auto param_layout = [&](int64_t ofm, int64_t groups) {
+        return layout{ov::PartialShape{experts, ofm, groups, 1}, data_types::f16, format::byfx};
+    };
+
+    const auto tokens = static_cast<int64_t>(seq_len);
+    auto hidden_mem = f16_mem(hidden_states, layout{ov::PartialShape{1, tokens, hidden}, data_types::f16, format::bfyx});
+    auto routing_mem = f16_mem(routing_weights, layout{ov::PartialShape{1, tokens, experts}, data_types::f16, format::bfyx});
+
+    topology topology;
+    topology.add(input_layout("hidden_states", hidden_mem->get_layout()));
+    topology.add(input_layout("routing_weights", routing_mem->get_layout()));
+    const std::array<std::tuple<std::string, const gemm_data*, int64_t, int64_t>, 3> gemms{{
+        {"w0", &gate, inter, hidden / gs},
+        {"w1", &up, inter, hidden / gs},
+        {"w2", &down, hidden, inter / gs},
+    }};
+    std::vector<input_info> moe_inputs{input_info("hidden_states"), input_info("router", 0), input_info("router", 1)};
+    for (const auto& [name, g, ofm, groups] : gemms) {
+        topology.add(data(name + "_weight", weight_mem(g->q, ofm, groups)));
+        topology.add(data(name + "_scale", f16_mem(g->scale, param_layout(ofm, groups))));
+        topology.add(data(name + "_zp", f16_mem(g->zp_exact, param_layout(ofm, groups))));
+        for (const char* suffix : {"_weight", "_scale", "_zp"}) {
+            moe_inputs.emplace_back(name + suffix);
+        }
+    }
+    MoERouterFused::Config router_config;
+    router_config.num_expert = config.num_experts;
+    router_config.top_k = config.top_k;
+    topology.add(moe_router_fused("router", {input_info("routing_weights")}, router_config));
+
+    cldnn::MOECompressed::Config moe_config;
+    moe_config.hidden_size = config.hidden_size;
+    moe_config.inter_size = config.inter_size;
+    moe_config.num_expert = config.num_experts;
+    moe_config.top_k = config.top_k;
+    moe_config.group_size = group_size;
+    moe_config.out_type = data_types::f16;
+    moe_config.has_zp = true;
+    topology.add(moe_3gemm_fused_compressed("moe", moe_inputs, moe_config));
+
+    auto net_config = get_test_default_config(engine);
+    net_config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    net_config.set_property(ov::intel_gpu::optimize_data(true));
+    network::ptr network = get_network(engine, topology, net_config, get_test_stream_ptr(), is_caching_test);
+    network->set_input_data("hidden_states", hidden_mem);
+    network->set_input_data("routing_weights", routing_mem);
+
+    auto moe_prim = std::static_pointer_cast<const moe_3gemm_fused_compressed>(network->get_primitive("moe")->desc());
+    ASSERT_TRUE(moe_prim->decompression_zero_point_after_scale);
+
+    auto outputs = network->execute();
+    cldnn::mem_lock<ov::float16, mem_lock_type::read> out(outputs.at("moe").get_memory(), get_test_stream());
+    const auto exact = ref.run_reference_softmax(hidden_states, routing_weights, gate.wei_exact, up.wei_exact, down.wei_exact);
+    const auto rounded = ref.run_reference_softmax(hidden_states, routing_weights, gate.wei_rounded, up.wei_rounded, down.wei_rounded);
+    double err_exact = 0, err_rounded = 0, magnitude = 0;
+    for (size_t i = 0; i < exact.size(); ++i) {
+        err_exact += std::abs(static_cast<float>(out[i]) - static_cast<float>(exact[i]));
+        err_rounded += std::abs(static_cast<float>(out[i]) - static_cast<float>(rounded[i]));
+        magnitude += std::abs(static_cast<float>(exact[i]));
+    }
+    // Relative to the output: a wrong zero point can saturate the gate and give an all-zero output
+    ASSERT_LT(err_exact, 0.02 * magnitude) << "mean abs error vs exact " << err_exact / exact.size() << ", mean abs output "
+                                           << magnitude / exact.size();
+    // A u8 zero point moves the weights by less than the f16 output error, so only u4 shows the rounding
+    if (is_u4) {
+        ASSERT_LT(err_exact * 4, err_rounded) << "mean abs error vs exact " << err_exact / exact.size() << ", vs rounded zero points "
+                                              << err_rounded / exact.size();
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke,
+                         moe_3gemm_compressed_f16_zp,
+                         ::testing::Combine(::testing::Values(size_t{1}, size_t{40}, size_t{300}),
+                                            ::testing::Values(true, false),
+                                            ::testing::Values(size_t{32}, size_t{64}),
+                                            ::testing::Bool()));
+
 // Batched GEMV: MTP/speculative decoding scenarios where token_num is 2-16.
 // These small batch sizes exercise the batched GEMV path (exec_batched_gemv)
 // which avoids gather/scatter/CPU-sync overhead of the prefill GEMM path.
