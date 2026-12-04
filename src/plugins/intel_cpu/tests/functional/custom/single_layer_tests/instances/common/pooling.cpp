@@ -3,6 +3,19 @@
 //
 
 #include "custom/single_layer_tests/classes/pooling.hpp"
+
+#include <memory>
+#include <numeric>
+#include <vector>
+
+#include "gtest/gtest.h"
+#include "openvino/core/model.hpp"
+#include "openvino/core/partial_shape.hpp"
+#include "openvino/op/avg_pool.hpp"
+#include "openvino/op/parameter.hpp"
+#include "openvino/runtime/core.hpp"
+#include "openvino/runtime/properties.hpp"
+#include "openvino/runtime/tensor.hpp"
 #include "utils/cpu_test_utils.hpp"
 #include "utils/fusing_test_utils.hpp"
 #include "utils/filter_cpu_info.hpp"
@@ -370,6 +383,35 @@ INSTANTIATE_TEST_SUITE_P(smoke_MaxPoolV8_CPU_4D_DilatedKernelOverDummy, MaxPooli
                                  ::testing::Values(CPUSpecificParams{{}, {}, {"ref_any"}, "ref_any"}),
                                  ::testing::Values(CPUTestUtils::empty_plugin_config)),
                          MaxPoolingV8LayerCPUTest::getTestCaseName);
+
+// AvgPool-16 built with an empty dilation list, which means 1 on every spatial axis. With dynamic spatial axes the
+// node used to index that empty list while sizing the dummy input, and crashed.
+TEST(AvgPoolingV16CPUTest, smoke_EmptyDilationsDynamic) {
+    auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, 1, -1, -1});
+    auto pool = std::make_shared<ov::op::v16::AvgPool>(input,
+                                                       ov::Strides{2, 2},
+                                                       ov::Strides{},
+                                                       ov::Shape{0, 0},
+                                                       ov::Shape{0, 0},
+                                                       ov::Shape{2, 2},
+                                                       true,
+                                                       ov::op::RoundingType::FLOOR,
+                                                       ov::op::PadType::EXPLICIT);
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{pool}, ov::ParameterVector{input});
+
+    ov::Core core;
+    auto compiled = core.compile_model(model, "CPU", {ov::hint::inference_precision(ov::element::f32)});
+    auto request = compiled.create_infer_request();
+    std::vector<float> values(16);
+    std::iota(values.begin(), values.end(), 0.0F);
+    request.set_input_tensor(ov::Tensor(ov::element::f32, ov::Shape{1, 1, 4, 4}, values.data()));
+    request.infer();
+
+    // 2x2 averages of the 4x4 input 0..15
+    const auto output = request.get_output_tensor();
+    const auto* result = output.data<const float>();
+    EXPECT_EQ(std::vector<float>(result, result + output.get_size()), (std::vector<float>{2.5F, 4.5F, 10.5F, 12.5F}));
+}
 
 }  // namespace Pooling
 }  // namespace test
