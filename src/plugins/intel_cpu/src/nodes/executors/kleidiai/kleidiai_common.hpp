@@ -353,19 +353,20 @@ public:
                                 });
         }
 
-        kai_run_rhs_pack_kxn_f32p2vlx1biasf32_f32_f32_sme(1,
-                                                          N,
-                                                          K,
-                                                          m_packed_n_step,
-                                                          1,
-                                                          1,
-                                                          N * sizeof(float),
-                                                          weightsMemory->getData(),
-                                                          biasMem->getData(),
-                                                          nullptr,
-                                                          rhsPackedMem->getData(),
-                                                          0,
-                                                          nullptr);
+        kai_run_rhs_pack_kxn_f32p2vlx1biasf32_f32_f32_sme(
+            1,
+            N,
+            K,
+            m_packed_n_step,
+            1,
+            1,
+            N * sizeof(float),
+            weightsMemory->getData(),
+            ((hasBias && biasMem != nullptr) ? biasMem->getData() : nullptr),
+            nullptr,
+            rhsPackedMem->getData(),
+            0,
+            nullptr);
     }
 
     KernelInterface getuKernelInterface() override {
