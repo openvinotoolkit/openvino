@@ -38,14 +38,15 @@ inline constexpr size_t min_host_model_constant_bytes = 4096;
 
 // Module part of an id, from the path component before the decoder layer list up to the first '/', e.g.
 // "fc:self.model.language_model.layers.3.mlp.up_proj/aten::linear/MatMul" -> "language_model.layers.3.mlp.up_proj".
-// Layer lists: layers.<N> (Llama, Qwen, Mistral, Phi, OPT, ChatGLM), h.<N> (GPT-2, Falcon, Bloom), blocks.<N> (MPT).
+// Layer lists: layers.<N> (Llama, Qwen, Mistral, Phi, OPT, ChatGLM), h.<N> (GPT-2, Falcon, Bloom), blocks.<N> (MPT),
+// blk.<N> (GGUF frontend, e.g. "MatMul_174_blk.0.ffn_gate" -> "blk.0.ffn_gate").
 // Returns an empty string for ids outside decoder layers.
 inline std::string module_key(const std::string& id) {
     const size_t end = std::min(id.find('/'), id.size());
     size_t layer = std::string::npos;
-    for (const std::string tag : {"layers.", "h.", "blocks."}) {
+    for (const std::string tag : {"layers.", "h.", "blocks.", "blk."}) {
         for (size_t pos = id.find(tag); pos < end; pos = id.find(tag, pos + 1)) {
-            const bool starts_component = pos == 0 || id[pos - 1] == '.' || id[pos - 1] == ':';
+            const bool starts_component = pos == 0 || id[pos - 1] == '.' || id[pos - 1] == ':' || id[pos - 1] == '_';
             size_t digits = pos + tag.size();
             while (digits < end && std::isdigit(static_cast<unsigned char>(id[digits]))) {
                 ++digits;

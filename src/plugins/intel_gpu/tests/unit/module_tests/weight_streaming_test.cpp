@@ -8,7 +8,9 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <random>
 #include <sstream>
@@ -95,6 +97,8 @@ TEST(weight_streaming_module_key, parses_decoder_layer_ids) {
     EXPECT_EQ(module_key("transformer.blocks.2.ffn.up_proj"), "transformer.blocks.2.ffn.up_proj");
     EXPECT_EQ(module_key("layers.5.attention.wq"), "layers.5.attention.wq");
     EXPECT_EQ(module_key("model.decoder.layers.7/aten::add/Add"), "decoder.layers.7");
+    EXPECT_EQ(module_key("fullyconnectedcompressed:MatMul_174_blk.0.ffn_gate"), "blk.0.ffn_gate");
+    EXPECT_EQ(module_key("blk.31.attn_q.weight"), "blk.31.attn_q.weight");
     EXPECT_EQ(module_key("model.language_model.embed_tokens/Gather"), "");
     EXPECT_EQ(module_key("lm_head/MatMul"), "");
     EXPECT_EQ(module_key("model.layers_norm.3.weight"), "");
@@ -320,11 +324,16 @@ TEST(weight_streaming_model, real_language_model_matches_resident) {
         GTEST_SKIP() << "Weight streaming needs a GPU";
     }
     const auto model = core.read_model(xml);
-    // Qwen3.5-VL language models take inputs_embeds and 3D position_ids; text-only models (e.g. Llama) take input_ids.
+    // Qwen3.5-VL language models take inputs_embeds and 3D position_ids; text-only models (e.g. Llama) take input_ids;
+    // models built by the GGUF frontend are stateless with explicit KV cache inputs (cache_k_l<N>, cache_v_l<N>).
     const auto inputs = model->inputs();
-    const bool embeds_input = std::any_of(inputs.begin(), inputs.end(), [](const ov::Output<ov::Node>& input) {
-        return input.get_names().count("inputs_embeds") != 0;
-    });
+    auto has_input = [&](const std::string& name) {
+        return std::any_of(inputs.begin(), inputs.end(), [&](const ov::Output<ov::Node>& input) {
+            return input.get_names().count(name) != 0;
+        });
+    };
+    const bool embeds_input = has_input("inputs_embeds");
+    const bool gguf_graph = has_input("inp_tokens");
     const size_t hidden = embeds_input ? model->input("inputs_embeds").get_partial_shape()[2].get_length() : 0;
     auto run = [&](ov::CompiledModel& compiled) {
         auto request = compiled.create_infer_request();
@@ -332,6 +341,56 @@ TEST(weight_streaming_model, real_language_model_matches_resident) {
         for (size_t step = 0; step < 6; ++step) {
             const size_t count = step == 0 ? 3 : 1;
             const size_t position = step == 0 ? 0 : step + 2;
+            if (gguf_graph) {
+                const size_t length = position + count;
+                auto fill_i32 = [&](const std::string& name, const std::function<int32_t(size_t)>& value) {
+                    ov::Tensor tensor(ov::element::i32, {1, 1, 1, count});
+                    for (size_t i = 0; i < count; ++i) {
+                        tensor.data<int32_t>()[i] = value(i);
+                    }
+                    request.set_tensor(name, tensor);
+                };
+                fill_i32("inp_tokens", [&](size_t i) {
+                    return static_cast<int32_t>(1000 + (position + i) * 7919 % 20000);
+                });
+                fill_i32("inp_pos", [&](size_t i) {
+                    return static_cast<int32_t>(position + i);
+                });
+                fill_i32("inp_kv_idx", [&](size_t i) {
+                    return static_cast<int32_t>(position + i);
+                });
+                fill_i32("inp_out_ids", [&](size_t i) {
+                    return static_cast<int32_t>(i);
+                });
+                ov::Tensor mask(ov::element::f32, {1, 1, count, length});
+                for (size_t q = 0; q < count; ++q) {
+                    for (size_t k = 0; k < length; ++k) {
+                        mask.data<float>()[q * length + k] = k <= position + q ? 0.0f : -std::numeric_limits<float>::infinity();
+                    }
+                }
+                request.set_tensor("self_kq_mask", mask);
+                ov::Tensor lengths(ov::element::i64, {1});
+                lengths.data<int64_t>()[0] = static_cast<int64_t>(count);
+                request.set_tensor("token_len_per_seq", lengths);
+                // Each step starts from an empty cache; the comparison only needs identical inputs in both runs.
+                for (const auto& input : compiled.inputs()) {
+                    const auto& name = input.get_any_name();
+                    if (name.rfind("cache_", 0) == 0) {
+                        const auto shape = input.get_partial_shape();
+                        ov::Tensor cache(input.get_element_type(),
+                                         {1, length, static_cast<size_t>(shape[2].get_length()), static_cast<size_t>(shape[3].get_length())});
+                        std::memset(cache.data(), 0, cache.get_byte_size());
+                        request.set_tensor(name, cache);
+                    }
+                }
+                request.infer();
+                for (const auto& output : compiled.outputs()) {
+                    const auto tensor = request.get_tensor(output);
+                    const auto* bytes = static_cast<const uint8_t*>(tensor.data());
+                    outputs.emplace_back(bytes, bytes + tensor.get_byte_size());
+                }
+                continue;
+            }
             ov::Tensor mask(ov::element::i64, {1, position + count});
             std::fill_n(mask.data<int64_t>(), position + count, 1);
             if (embeds_input) {
