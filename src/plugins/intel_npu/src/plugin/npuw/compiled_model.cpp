@@ -1714,6 +1714,9 @@ std::shared_ptr<ov::npuw::CompiledModel> ov::npuw::CompiledModel::deserialize_or
             child.expect_end();
             compiled->finalize_weights_bank();
         } else {
+            weights::Bank::ReadRequirementsByUid requirements;
+            compiled->collect_weights_read_requirements(requirements);
+            compiled->m_weights_bank->set_read_requirements(std::move(requirements));
             child_stream& * compiled->m_weights_bank;
             child.expect_end();
             compiled->reconstruct_closure();
@@ -1985,6 +1988,31 @@ std::shared_ptr<ov::npuw::weights::Bank> ov::npuw::CompiledModel::get_weights_ba
 
 void ov::npuw::CompiledModel::set_weights_bank(std::shared_ptr<ov::npuw::weights::Bank> bank) {
     m_weights_bank = std::move(bank);
+}
+
+void ov::npuw::CompiledModel::collect_weights_read_requirements(weights::Bank::ReadRequirementsByUid& requirements) const {
+    for (std::size_t idx = 0; idx < m_compiled_submodels.size(); ++idx) {
+        const auto& desc = m_compiled_submodels[idx];
+        if (!desc.compiled_model && !desc.replaced_by) {
+            continue;
+        }
+        const auto& body = m_compiled_submodels.at(desc.replaced_by.value_or(idx));
+        const auto& closure = desc.closure.get();
+        for (std::size_t cidx = 0; cidx < closure.closure_uid.size(); ++cidx) {
+            const auto uid = closure.closure_uid[cidx];
+            if (uid == -1) {
+                continue;
+            }
+            auto& requirement = requirements[uid];
+            if (!body.compiled_model || desc.get_closure_param_id(cidx) >= body.compiled_model->inputs().size()) {
+                requirement.host_access = true;
+                continue;
+            }
+            const auto type = body.compiled_model->inputs()[desc.get_closure_param_id(cidx)].get_element_type();
+            requirement.host_access = requirement.host_access || is_read_by_host(idx, cidx, type);
+            requirement.input_types.push_back(type);
+        }
+    }
 }
 
 void ov::npuw::CompiledModel::finalize_weights_bank() {
@@ -3011,11 +3039,13 @@ bool ov::npuw::CompiledModel::unpack_required(const std::size_t idx, const std::
     return (closure.get_element_type() != iport.get_element_type());
 }
 
-bool ov::npuw::CompiledModel::is_read_by_host(const std::size_t idx, const std::size_t cidx) const {
+bool ov::npuw::CompiledModel::is_read_by_host(const std::size_t idx,
+                                              const std::size_t cidx,
+                                              const std::optional<ov::element::Type>& tensor_type) const {
     // True if the host reads this closure at inference time (host gather source, quantized gather source, or CPU
     // unpack because the closure type differs from the function's port type); such weights must stay cacheable.
     auto& comp_model_desc = m_compiled_submodels.at(idx);
-    const auto real_idx = comp_model_desc.replaced_by.value();
+    const auto real_idx = comp_model_desc.replaced_by.value_or(idx);
     auto& func_desc = m_compiled_submodels.at(real_idx);
 
     // Source routing may be attached to either the call descriptor or the reusable function body.
@@ -3029,7 +3059,8 @@ bool ov::npuw::CompiledModel::is_read_by_host(const std::size_t idx, const std::
     // Check if the closure needs to be unpacked on host due to type mismatch with the function's input port.
     if (func_desc.compiled_model) {
         const auto& iport = func_desc.compiled_model->inputs()[comp_model_desc.get_closure_param_id(cidx)];
-        if (comp_model_desc.lazy_closure[cidx].eval_meta().type != iport.get_element_type()) {
+        const auto closure_type = tensor_type ? *tensor_type : comp_model_desc.lazy_closure[cidx].eval_meta().type;
+        if (closure_type != iport.get_element_type()) {
             return true;
         }
     }

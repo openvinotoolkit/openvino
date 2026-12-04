@@ -143,6 +143,7 @@ public:
     void set_weights_bank(std::shared_ptr<weights::Bank> bank) override;
     void finalize_weights_bank() override;
     void reconstruct_closure() override;
+    void collect_weights_read_requirements(weights::Bank::ReadRequirementsByUid& requirements) const;
     void serialize(std::ostream& stream, const s11n::CompiledContext& ctx) const override;
 
 private:
@@ -204,7 +205,9 @@ private:
 
     // API for easily create and manage NPUW infer-requests (promoted to ICompiledModel_v0)
 
-    bool is_read_by_host(const std::size_t idx, const std::size_t cidx) const;
+    bool is_read_by_host(const std::size_t idx,
+                         const std::size_t cidx,
+                         const std::optional<ov::element::Type>& tensor_type = std::nullopt) const;
     bool is_host_write_gather_closure(const std::size_t idx, const std::size_t cidx) const;
     bool unpack_required(const std::size_t idx) const;
     bool unpack_required(const std::size_t idx, const std::size_t cidx) const;
