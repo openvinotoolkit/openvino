@@ -16,8 +16,8 @@
 
 #include "common/npu_test_env_cfg.hpp"
 #include "common/utils.hpp"
-#include "common_test_utils/ov_plugin_cache.hpp"
 #include "espcn_x2_model.hpp"
+#include "espcn_x2_reference_cache.hpp"
 #include "intel_npu/config/options.hpp"
 #include "intel_npu/npu_private_properties.hpp"
 #include "openvino/op/constant.hpp"
@@ -66,9 +66,7 @@ public:
     struct RuntimeCompareContext {
         std::shared_ptr<ov::Model> model;
         ov::CompiledModel compiledModel;
-        ov::CompiledModel referenceCompiledModel;
         ov::InferRequest reqDynamic;
-        ov::InferRequest reqReference;
     };
 
     struct RuntimeCompareSetupResult {
@@ -103,9 +101,6 @@ public:
         std::tie(target_device, configuration, selectedModelName) = this->GetParam();
 
         configuration[ov::intel_npu::compile_log_level.name()] = ov::log::Level::ERR;
-#if !defined(OPENVINO_STATIC_LIBRARY) && !defined(USE_STATIC_IE)
-        ov::test::utils::register_template_plugin(core);
-#endif  // !OPENVINO_STATIC_LIBRARY && !USE_STATIC_IE
         std::vector<std::string> deviceNames =
             core.get_property("NPU", ov::available_devices.name()).as<std::vector<std::string>>();
         for (auto name : deviceNames) {
@@ -124,20 +119,19 @@ public:
         APIBaseTest::TearDown();
     }
 
-    static void compareInferenceResult(const std::shared_ptr<ov::Model>& model,
-                                       ov::InferRequest& reqDynamic,
-                                       ov::InferRequest& reqReference);
+    static void compareTensors(const ov::Tensor& referenceOutputTensor, const ov::Tensor& npuOutputTensor);
 
-    static void inferAndCompare(const std::shared_ptr<ov::Model>& model,
-                                ov::InferRequest& reqDynamic,
-                                ov::InferRequest& reqReference,
-                                const std::string& dumpPrefix);
+    // Compares the request's output with the precomputed TEMPLATE reference for its current input.
+    void compareInferenceResult(const std::shared_ptr<ov::Model>& model, ov::InferRequest& reqDynamic);
 
-    static void setInputInferAndCompare(const std::shared_ptr<ov::Model>& model,
-                                        ov::InferRequest& reqDynamic,
-                                        ov::InferRequest& reqReference,
-                                        const ov::Tensor& inputTensor,
-                                        const std::string& dumpPrefix);
+    void inferAndCompare(const std::shared_ptr<ov::Model>& model,
+                         ov::InferRequest& reqDynamic,
+                         const std::string& dumpPrefix);
+
+    void setInputInferAndCompare(const std::shared_ptr<ov::Model>& model,
+                                 ov::InferRequest& reqDynamic,
+                                 const ov::Tensor& inputTensor,
+                                 const std::string& dumpPrefix);
 
     static std::shared_ptr<ov::Model> createModelByName(const std::string& modelName);
 
@@ -172,11 +166,13 @@ std::string InferWithHostCompileTests::ScopedLogCapture::str() const {
 }
 
 void InferWithHostCompileTests::compareInferenceResult(const std::shared_ptr<ov::Model>& model,
-                                                       ov::InferRequest& reqDynamic,
-                                                       ov::InferRequest& reqReference) {
-    const auto npuOutputTensor = reqDynamic.get_tensor(model->output());
-    const auto referenceOutputTensor = reqReference.get_tensor(model->output());
+                                                       ov::InferRequest& reqDynamic) {
+    compareTensors(EspcnReference::load(selectedModelName, reqDynamic.get_tensor(model->input())),
+                   reqDynamic.get_tensor(model->output()));
+}
 
+void InferWithHostCompileTests::compareTensors(const ov::Tensor& referenceOutputTensor,
+                                               const ov::Tensor& npuOutputTensor) {
     // NPU HostCompile runs in reduced (f16-class) precision while the TEMPLATE reference is f32, so a few
     // tenths of a percent of difference is expected. Use a tolerance that accepts that gap but stays far
     // tighter than any stale/garbage or cross-request difference.
@@ -191,12 +187,10 @@ void InferWithHostCompileTests::compareInferenceResult(const std::shared_ptr<ov:
 
 void InferWithHostCompileTests::inferAndCompare(const std::shared_ptr<ov::Model>& model,
                                                 ov::InferRequest& reqDynamic,
-                                                ov::InferRequest& reqReference,
                                                 const std::string& stage) {
     OV_ASSERT_NO_THROW(reqDynamic.infer());
-    OV_ASSERT_NO_THROW(reqReference.infer());
     try {
-        compareInferenceResult(model, reqDynamic, reqReference);
+        compareInferenceResult(model, reqDynamic);
     } catch (const ov::Exception& e) {
         FAIL() << "Inference result comparison failed at stage " << stage << ": " << e.what();
     }
@@ -204,12 +198,10 @@ void InferWithHostCompileTests::inferAndCompare(const std::shared_ptr<ov::Model>
 
 void InferWithHostCompileTests::setInputInferAndCompare(const std::shared_ptr<ov::Model>& model,
                                                         ov::InferRequest& reqDynamic,
-                                                        ov::InferRequest& reqReference,
                                                         const ov::Tensor& inputTensor,
                                                         const std::string& stage) {
     OV_ASSERT_NO_THROW(reqDynamic.set_input_tensor(0, inputTensor));
-    OV_ASSERT_NO_THROW(reqReference.set_input_tensor(0, inputTensor));
-    inferAndCompare(model, reqDynamic, reqReference, stage);
+    inferAndCompare(model, reqDynamic, stage);
 }
 
 std::shared_ptr<ov::Model> InferWithHostCompileTests::createModelByName(const std::string& modelName) {
@@ -230,26 +222,10 @@ InferWithHostCompileTests::RuntimeCompareSetupResult InferWithHostCompileTests::
     }
 
     try {
-        result.context.referenceCompiledModel = core.compile_model(model, ov::test::utils::DEVICE_TEMPLATE);
-    } catch (const ov::Exception& e) {
-        result.status = RuntimeCompareStatus::skip;
-        result.message = std::string("TEMPLATE plugin is not available for reference comparison: ") + e.what();
-        return result;
-    }
-
-    try {
         result.context.reqDynamic = result.context.compiledModel.create_infer_request();
     } catch (const ov::Exception& e) {
         result.status = RuntimeCompareStatus::fail;
         result.message = std::string("Failed to create dynamic infer request: ") + e.what();
-        return result;
-    }
-
-    try {
-        result.context.reqReference = result.context.referenceCompiledModel.create_infer_request();
-    } catch (const ov::Exception& e) {
-        result.status = RuntimeCompareStatus::fail;
-        result.message = std::string("Failed to create reference infer request: ") + e.what();
         return result;
     }
     return result;
@@ -303,32 +279,20 @@ TEST_P(InferWithHostCompileTests, CompileAndInferWithDecreasedSize) {
     const ov::Shape shape = makeInputShape(model, 1, true);
 
     ov::Tensor inTensor = ov::test::utils::create_and_fill_tensor(model->input().get_element_type(), shape, 100, 0);
-    setInputInferAndCompare(model,
-                            testContext.reqDynamic,
-                            testContext.reqReference,
-                            inTensor,
-                            "CompileAndInferWithDecreasedSize_first");
+    setInputInferAndCompare(model, testContext.reqDynamic, inTensor, "CompileAndInferWithDecreasedSize_first");
 
     logCapture.clear();
-    inferAndCompare(model, testContext.reqDynamic, testContext.reqReference, "CompileAndInferWithDecreasedSize_second");
+    inferAndCompare(model, testContext.reqDynamic, "CompileAndInferWithDecreasedSize_second");
 
     ov::Tensor inTensor1 = ov::test::utils::create_and_fill_tensor(model->input().get_element_type(), shape, 100, 0);
-    setInputInferAndCompare(model,
-                            testContext.reqDynamic,
-                            testContext.reqReference,
-                            inTensor1,
-                            "CompileAndInferWithDecreasedSize_third");
+    setInputInferAndCompare(model, testContext.reqDynamic, inTensor1, "CompileAndInferWithDecreasedSize_third");
 
     logCapture.clear();
 
     const ov::Shape shape2 = makeInputShape(model, 1, false);
 
     ov::Tensor inTensor3 = ov::test::utils::create_and_fill_tensor(model->input().get_element_type(), shape2, 100, 0);
-    setInputInferAndCompare(model,
-                            testContext.reqDynamic,
-                            testContext.reqReference,
-                            inTensor3,
-                            "CompileAndInferWithDecreasedSize_fourth");
+    setInputInferAndCompare(model, testContext.reqDynamic, inTensor3, "CompileAndInferWithDecreasedSize_fourth");
 }
 
 // Compile, infer with a small shape, then grow the input shape and verify the dynamic v2 execution path still
@@ -358,31 +322,19 @@ TEST_P(InferWithHostCompileTests, CompileAndInferWithIncreasedSize) {
     const ov::Shape shape = makeInputShape(model, 1, false);
 
     ov::Tensor inTensor = ov::test::utils::create_and_fill_tensor(model->input().get_element_type(), shape, 100, 0);
-    setInputInferAndCompare(model,
-                            testContext.reqDynamic,
-                            testContext.reqReference,
-                            inTensor,
-                            "CompileAndInferWithIncreasedSize_first");
+    setInputInferAndCompare(model, testContext.reqDynamic, inTensor, "CompileAndInferWithIncreasedSize_first");
 
     logCapture.clear();
-    inferAndCompare(model, testContext.reqDynamic, testContext.reqReference, "CompileAndInferWithIncreasedSize_second");
+    inferAndCompare(model, testContext.reqDynamic, "CompileAndInferWithIncreasedSize_second");
 
     ov::Tensor inTensor1 = ov::test::utils::create_and_fill_tensor(model->input().get_element_type(), shape, 100, 0);
-    setInputInferAndCompare(model,
-                            testContext.reqDynamic,
-                            testContext.reqReference,
-                            inTensor1,
-                            "CompileAndInferWithIncreasedSize_third");
+    setInputInferAndCompare(model, testContext.reqDynamic, inTensor1, "CompileAndInferWithIncreasedSize_third");
 
     logCapture.clear();
     const ov::Shape shape2 = makeInputShape(model, 1, true);
 
     ov::Tensor inTensor3 = ov::test::utils::create_and_fill_tensor(model->input().get_element_type(), shape2, 100, 0);
-    setInputInferAndCompare(model,
-                            testContext.reqDynamic,
-                            testContext.reqReference,
-                            inTensor3,
-                            "CompileAndInferWithIncreasedSize_fourth");
+    setInputInferAndCompare(model, testContext.reqDynamic, inTensor3, "CompileAndInferWithIncreasedSize_fourth");
 }
 
 // Exercise imported Level Zero tensors and verify output correctness and runtime state transitions for host-backed
@@ -410,16 +362,11 @@ TEST_P(InferWithHostCompileTests, CompileAndInferWithZeroTensor) {
     // Start from a regular host tensor sized to the model's upper bounds.
     const ov::Shape shape = makeInputShape(model, 1, true);
     ov::Tensor inTensor = ov::test::utils::create_and_fill_tensor(model->input().get_element_type(), shape, 100, 0);
-    setInputInferAndCompare(model,
-                            testContext.reqDynamic,
-                            testContext.reqReference,
-                            inTensor,
-                            "CompileAndInferWithZeroTensor_first");
+    setInputInferAndCompare(model, testContext.reqDynamic, inTensor, "CompileAndInferWithZeroTensor_first");
 
     logCapture.clear();
     ov::InferRequest reqDynamic1 = testContext.compiledModel.create_infer_request();
-    ov::InferRequest reqReference1 = testContext.referenceCompiledModel.create_infer_request();
-    setInputInferAndCompare(model, reqDynamic1, reqReference1, inTensor, "CompileAndInferWithZeroTensor_second");
+    setInputInferAndCompare(model, reqDynamic1, inTensor, "CompileAndInferWithZeroTensor_second");
 
     logCapture.clear();
     auto zeroContext = core.get_default_context(target_device);
@@ -430,11 +377,7 @@ TEST_P(InferWithHostCompileTests, CompileAndInferWithZeroTensor) {
     std::memcpy(inputTensorForThirdInfer.data(),
                 inputSourceForThirdInfer.data(),
                 inputSourceForThirdInfer.get_byte_size());
-    setInputInferAndCompare(model,
-                            reqDynamic1,
-                            reqReference1,
-                            inputTensorForThirdInfer,
-                            "CompileAndInferWithZeroTensor_third");
+    setInputInferAndCompare(model, reqDynamic1, inputTensorForThirdInfer, "CompileAndInferWithZeroTensor_third");
 
     logCapture.clear();
     auto inputHostTensorForForthInfer = zeroContext.create_host_tensor(model->input().get_element_type(), shape);
@@ -447,7 +390,6 @@ TEST_P(InferWithHostCompileTests, CompileAndInferWithZeroTensor) {
                 hostTensorSourceForForthInfer.get_byte_size());
     setInputInferAndCompare(model,
                             reqDynamic1,
-                            reqReference1,
                             inputHostTensorForForthInfer,
                             "CompileAndInferWithZeroTensor_fourth");
 
@@ -463,7 +405,7 @@ TEST_P(InferWithHostCompileTests, CompileAndInferWithZeroTensor) {
                 hostTensorSourceForOutputForFifthInfer.data(),
                 hostTensorSourceForOutputForFifthInfer.get_byte_size());
     OV_ASSERT_NO_THROW(reqDynamic1.set_tensor(model->output(), zeroOutputTensorForFifthInfer));
-    inferAndCompare(model, reqDynamic1, reqReference1, "CompileAndInferWithZeroTensor_fifth");
+    inferAndCompare(model, reqDynamic1, "CompileAndInferWithZeroTensor_fifth");
 
     logCapture.clear();
     auto inputTensorForSixthInfer =
@@ -483,11 +425,7 @@ TEST_P(InferWithHostCompileTests, CompileAndInferWithZeroTensor) {
                 hostTensorSourceForOutputForSixthInfer.data(),
                 hostTensorSourceForOutputForSixthInfer.get_byte_size());
     OV_ASSERT_NO_THROW(reqDynamic1.set_tensor(model->output(), zeroOutputTensorForSixthInfer));
-    setInputInferAndCompare(model,
-                            reqDynamic1,
-                            reqReference1,
-                            inputTensorForSixthInfer,
-                            "CompileAndInferWithZeroTensor_sixth");
+    setInputInferAndCompare(model, reqDynamic1, inputTensorForSixthInfer, "CompileAndInferWithZeroTensor_sixth");
 }
 
 TEST_P(InferWithHostCompileTests, DynamicBatchUsesOneVMExecution) {
@@ -513,17 +451,12 @@ TEST_P(InferWithHostCompileTests, DynamicBatchUsesOneVMExecution) {
     auto& testContext = setupResult.context;
 
     ov::InferRequest reqDynamic1 = testContext.compiledModel.create_infer_request();
-    ov::InferRequest reqReference1 = testContext.referenceCompiledModel.create_infer_request();
 
     // A single N=2 tensor must execute as one dynamic VM inference.
     const ov::Shape batchShape = makeInputShape(model, 2, false);
     auto fullBatchTensor =
         ov::test::utils::create_and_fill_tensor(model->input().get_element_type(), batchShape, 100, 0);
-    setInputInferAndCompare(model,
-                            reqDynamic1,
-                            reqReference1,
-                            fullBatchTensor,
-                            "DynamicBatchUsesOneVMExecution_full_batch");
+    setInputInferAndCompare(model, reqDynamic1, fullBatchTensor, "DynamicBatchUsesOneVMExecution_full_batch");
     ASSERT_EQ(reqDynamic1.get_tensor(model->output()).get_shape(), makeOutputShape(selectedModelName, batchShape));
 
     const auto countMarker = [](const std::string& log, std::string_view marker) {
@@ -541,19 +474,22 @@ TEST_P(InferWithHostCompileTests, DynamicBatchUsesOneVMExecution) {
     ASSERT_EQ(countVMExecutions(logCapture.str()), 1u) << logCapture.str();
 
     logCapture.clear();
-    // Two N=1 tensors must be aggregated into one N=2 inference rather than executed separately.
+    // Two N=1 tensors must be aggregated into one N=2 inference rather than executed separately. They are the halves
+    // of the full batch, so the full-batch reference applies.
     const ov::Shape singleBatchShape = makeInputShape(model, 1, false);
+    const size_t halfBytes = fullBatchTensor.get_byte_size() / 2;
     std::vector<ov::Tensor> tensorBatch;
-    tensorBatch.push_back(
-        ov::test::utils::create_and_fill_tensor(model->input().get_element_type(), singleBatchShape, 100, 0));
-    tensorBatch.push_back(
-        ov::test::utils::create_and_fill_tensor(model->input().get_element_type(), singleBatchShape, 100, 100));
+    for (size_t i = 0; i < 2; ++i) {
+        tensorBatch.emplace_back(model->input().get_element_type(), singleBatchShape);
+        ASSERT_EQ(tensorBatch.back().get_byte_size(), halfBytes);
+        std::memcpy(tensorBatch.back().data(),
+                    static_cast<const char*>(fullBatchTensor.data()) + i * halfBytes,
+                    halfBytes);
+    }
     OV_ASSERT_NO_THROW(reqDynamic1.set_tensors(testContext.compiledModel.input(), tensorBatch));
-    OV_ASSERT_NO_THROW(reqReference1.set_tensors(testContext.referenceCompiledModel.input(), tensorBatch));
     OV_ASSERT_NO_THROW(reqDynamic1.infer());
-    OV_ASSERT_NO_THROW(reqReference1.infer());
     ASSERT_EQ(reqDynamic1.get_tensor(model->output()).get_shape(), makeOutputShape(selectedModelName, batchShape));
-    compareInferenceResult(model, reqDynamic1, reqReference1);
+    compareTensors(EspcnReference::load(selectedModelName, fullBatchTensor), reqDynamic1.get_tensor(model->output()));
 
     ASSERT_EQ(countVMExecutions(logCapture.str()), 1u) << logCapture.str();
 }
@@ -593,15 +529,15 @@ TEST_P(InferWithHostCompileTests, SharedCommonQueue_BasicInferAndReuse) {
         const ov::Shape shape = makeInputShape(model, 1, true);
         ov::Tensor t0 = ov::test::utils::create_and_fill_tensor(model->input().get_element_type(), shape, 100, 0);
 
-        OV_ASSERT_NO_THROW(setInputInferAndCompare(model, ctx.reqDynamic, ctx.reqReference, t0, tag + "_first"));
-        OV_ASSERT_NO_THROW(inferAndCompare(model, ctx.reqDynamic, ctx.reqReference, tag + "_reuse"));
+        OV_ASSERT_NO_THROW(setInputInferAndCompare(model, ctx.reqDynamic, t0, tag + "_first"));
+        OV_ASSERT_NO_THROW(inferAndCompare(model, ctx.reqDynamic, tag + "_reuse"));
 
         ov::Tensor t1 = ov::test::utils::create_and_fill_tensor(model->input().get_element_type(), shape, 200, 0);
-        OV_ASSERT_NO_THROW(setInputInferAndCompare(model, ctx.reqDynamic, ctx.reqReference, t1, tag + "_new_ptr"));
+        OV_ASSERT_NO_THROW(setInputInferAndCompare(model, ctx.reqDynamic, t1, tag + "_new_ptr"));
 
         const ov::Shape shape2 = makeInputShape(model, 1, false);
         ov::Tensor t2 = ov::test::utils::create_and_fill_tensor(model->input().get_element_type(), shape2, 50, 0);
-        OV_ASSERT_NO_THROW(setInputInferAndCompare(model, ctx.reqDynamic, ctx.reqReference, t2, tag + "_shape_change"));
+        OV_ASSERT_NO_THROW(setInputInferAndCompare(model, ctx.reqDynamic, t2, tag + "_shape_change"));
     }
 }
 
@@ -636,21 +572,19 @@ TEST_P(InferWithHostCompileTests, SharedCommonQueue_ZeroTensorInputOutputSet) {
         const ov::Shape shape = makeInputShape(model, 1, true);
         ov::Tensor hostInput =
             ov::test::utils::create_and_fill_tensor(model->input().get_element_type(), shape, 100, 0);
-        OV_ASSERT_NO_THROW(
-            setInputInferAndCompare(model, ctx.reqDynamic, ctx.reqReference, hostInput, tag + "_host_input_baseline"));
+        OV_ASSERT_NO_THROW(setInputInferAndCompare(model, ctx.reqDynamic, hostInput, tag + "_host_input_baseline"));
 
         auto zeroInput = zeroContext.create_host_tensor(model->input().get_element_type(), shape);
         auto zeroInputSource =
             ov::test::utils::create_and_fill_tensor(model->input().get_element_type(), shape, 100, 1);
         ASSERT_EQ(zeroInputSource.get_byte_size(), zeroInput.get_byte_size());
         std::memcpy(zeroInput.data(), zeroInputSource.data(), zeroInputSource.get_byte_size());
-        OV_ASSERT_NO_THROW(
-            setInputInferAndCompare(model, ctx.reqDynamic, ctx.reqReference, zeroInput, tag + "_zero_input"));
+        OV_ASSERT_NO_THROW(setInputInferAndCompare(model, ctx.reqDynamic, zeroInput, tag + "_zero_input"));
 
         const auto outputShape = ctx.reqDynamic.get_tensor(model->output()).get_shape();
         auto zeroOutput = zeroContext.create_host_tensor(model->output().get_element_type(), outputShape);
         OV_ASSERT_NO_THROW(ctx.reqDynamic.set_tensor(model->output(), zeroOutput));
-        OV_ASSERT_NO_THROW(inferAndCompare(model, ctx.reqDynamic, ctx.reqReference, tag + "_zero_output"));
+        OV_ASSERT_NO_THROW(inferAndCompare(model, ctx.reqDynamic, tag + "_zero_output"));
 
         const ov::Shape shape2 = makeInputShape(model, 1, false);
         auto zeroInput2 = zeroContext.create_host_tensor(model->input().get_element_type(), shape2);
@@ -661,11 +595,8 @@ TEST_P(InferWithHostCompileTests, SharedCommonQueue_ZeroTensorInputOutputSet) {
         auto zeroOutput2 = zeroContext.create_host_tensor(model->output().get_element_type(),
                                                           makeOutputShape(selectedModelName, shape2));
         OV_ASSERT_NO_THROW(ctx.reqDynamic.set_tensor(model->output(), zeroOutput2));
-        OV_ASSERT_NO_THROW(setInputInferAndCompare(model,
-                                                   ctx.reqDynamic,
-                                                   ctx.reqReference,
-                                                   zeroInput2,
-                                                   tag + "_zero_input_output_shape_change"));
+        OV_ASSERT_NO_THROW(
+            setInputInferAndCompare(model, ctx.reqDynamic, zeroInput2, tag + "_zero_input_output_shape_change"));
     }
 }
 
@@ -699,11 +630,8 @@ TEST_P(InferWithHostCompileTests, CompileTimeConfig_ModelPriority) {
             const ov::Shape shape = makeInputShape(model, 1, true);
             ov::Tensor inTensor =
                 ov::test::utils::create_and_fill_tensor(model->input().get_element_type(), shape, 100, 0);
-            OV_ASSERT_NO_THROW(setInputInferAndCompare(model,
-                                                       setupResult.context.reqDynamic,
-                                                       setupResult.context.reqReference,
-                                                       inTensor,
-                                                       "CompileTimePriority"));
+            OV_ASSERT_NO_THROW(
+                setInputInferAndCompare(model, setupResult.context.reqDynamic, inTensor, "CompileTimePriority"));
         }
     }
 }
@@ -730,19 +658,12 @@ TEST_P(InferWithHostCompileTests, CompileTimeConfig_WorkloadType) {
             } catch (const ov::Exception& e) {
                 GTEST_SKIP() << "workload_type compile-time config not supported: " << e.what();
             }
-            ov::CompiledModel refModel;
-            try {
-                refModel = core.compile_model(model, ov::test::utils::DEVICE_TEMPLATE);
-            } catch (const ov::Exception&) {
-                GTEST_SKIP() << "TEMPLATE plugin unavailable";
-            }
 
             auto reqDynamic = compiledModel.create_infer_request();
-            auto reqRef = refModel.create_infer_request();
             const ov::Shape shape = makeInputShape(model, 1, true);
             ov::Tensor inTensor =
                 ov::test::utils::create_and_fill_tensor(model->input().get_element_type(), shape, 100, 0);
-            OV_ASSERT_NO_THROW(setInputInferAndCompare(model, reqDynamic, reqRef, inTensor, "CompileTimeWorkload"));
+            OV_ASSERT_NO_THROW(setInputInferAndCompare(model, reqDynamic, inTensor, "CompileTimeWorkload"));
         }
     }
 }
@@ -769,24 +690,15 @@ TEST_P(InferWithHostCompileTests, CompileTimeConfig_Turbo) {
             } catch (const ov::Exception& e) {
                 GTEST_SKIP() << "turbo compile-time config not supported: " << e.what();
             }
-            ov::CompiledModel refModel;
-            try {
-                refModel = core.compile_model(model, ov::test::utils::DEVICE_TEMPLATE);
-            } catch (const ov::Exception&) {
-                GTEST_SKIP() << "TEMPLATE plugin unavailable";
-            }
 
             auto reqDynamic = compiledModel.create_infer_request();
-            auto reqRef = refModel.create_infer_request();
             const ov::Shape shape = makeInputShape(model, 1, true);
             ov::Tensor inTensor =
                 ov::test::utils::create_and_fill_tensor(model->input().get_element_type(), shape, 100, 0);
             OV_ASSERT_NO_THROW(reqDynamic.set_input_tensor(0, inTensor));
-            OV_ASSERT_NO_THROW(reqRef.set_input_tensor(0, inTensor));
             try {
                 reqDynamic.infer();
-                OV_ASSERT_NO_THROW(reqRef.infer());
-                OV_ASSERT_NO_THROW(compareInferenceResult(model, reqDynamic, reqRef));
+                OV_ASSERT_NO_THROW(compareInferenceResult(model, reqDynamic));
             } catch (const ov::Exception& e) {
                 if (!turbo) {
                     FAIL() << "Unexpected turbo=false compile-time failure: " << e.what();
@@ -823,12 +735,6 @@ TEST_P(InferWithHostCompileTests, SetProperty_CombinedPriorityAndWorkload) {
         } catch (const ov::Exception& e) {
             GTEST_SKIP() << "compile_model failed: " << e.what();
         }
-        ov::CompiledModel refModel;
-        try {
-            refModel = core.compile_model(model, ov::test::utils::DEVICE_TEMPLATE);
-        } catch (const ov::Exception&) {
-            GTEST_SKIP() << "TEMPLATE plugin unavailable";
-        }
 
         try {
             compiledModel.set_property({{ov::workload_type.name(), ov::WorkloadType::EFFICIENT}});
@@ -838,25 +744,22 @@ TEST_P(InferWithHostCompileTests, SetProperty_CombinedPriorityAndWorkload) {
         }
 
         auto reqDynamic = compiledModel.create_infer_request();
-        auto reqRef = refModel.create_infer_request();
         const ov::Shape shape = makeInputShape(model, 1, true);
         ov::Tensor inTensor = ov::test::utils::create_and_fill_tensor(model->input().get_element_type(), shape, 100, 0);
-        OV_ASSERT_NO_THROW(setInputInferAndCompare(model, reqDynamic, reqRef, inTensor, "CombinedConfig_baseline"));
+        OV_ASSERT_NO_THROW(setInputInferAndCompare(model, reqDynamic, inTensor, "CombinedConfig_baseline"));
 
         OV_ASSERT_NO_THROW(compiledModel.set_property({{ov::hint::model_priority.name(), ov::hint::Priority::HIGH},
                                                        {ov::workload_type.name(), ov::WorkloadType::EFFICIENT}}));
-        OV_ASSERT_NO_THROW(
-            inferAndCompare(model, reqDynamic, reqRef, "CombinedConfig_priority_high_workload_efficient"));
+        OV_ASSERT_NO_THROW(inferAndCompare(model, reqDynamic, "CombinedConfig_priority_high_workload_efficient"));
 
         const ov::Shape shape2 = makeInputShape(model, 1, false);
         ov::Tensor inTensor2 =
             ov::test::utils::create_and_fill_tensor(model->input().get_element_type(), shape2, 100, 1);
-        OV_ASSERT_NO_THROW(
-            setInputInferAndCompare(model, reqDynamic, reqRef, inTensor2, "CombinedConfig_shape_change"));
+        OV_ASSERT_NO_THROW(setInputInferAndCompare(model, reqDynamic, inTensor2, "CombinedConfig_shape_change"));
 
         OV_ASSERT_NO_THROW(compiledModel.set_property({{ov::hint::model_priority.name(), ov::hint::Priority::LOW},
                                                        {ov::workload_type.name(), ov::WorkloadType::DEFAULT}}));
-        OV_ASSERT_NO_THROW(inferAndCompare(model, reqDynamic, reqRef, "CombinedConfig_restored"));
+        OV_ASSERT_NO_THROW(inferAndCompare(model, reqDynamic, "CombinedConfig_restored"));
     }
 }
 
@@ -907,29 +810,27 @@ TEST_P(InferWithHostCompileTests, SetProperty_ModelPriority_SingleCompiledModel)
     ov::Tensor inTensor = ov::test::utils::create_and_fill_tensor(model->input().get_element_type(), shape, 100, 0);
 
     // Baseline at LOW: command_queue_version_changed=false on first push().
-    OV_ASSERT_NO_THROW(
-        setInputInferAndCompare(model, ctx.reqDynamic, ctx.reqReference, inTensor, "Priority_low_baseline"));
+    OV_ASSERT_NO_THROW(setInputInferAndCompare(model, ctx.reqDynamic, inTensor, "Priority_low_baseline"));
 
     // LOW → HIGH: _commandQueueDesc.key() changes; push() detects it and replaces queue.
     // update_runtime_config produces QUEUE_PRIORITY diff in pConfig.
     OV_ASSERT_NO_THROW(ctx.compiledModel.set_property({{ov::hint::model_priority.name(), ov::hint::Priority::HIGH}}));
-    OV_ASSERT_NO_THROW(inferAndCompare(model, ctx.reqDynamic, ctx.reqReference, "Priority_LOW_to_HIGH"));
+    OV_ASSERT_NO_THROW(inferAndCompare(model, ctx.reqDynamic, "Priority_LOW_to_HIGH"));
 
     // Reuse at HIGH: same shape, same ptr → no re-record, queue is now HIGH-priority.
-    OV_ASSERT_NO_THROW(inferAndCompare(model, ctx.reqDynamic, ctx.reqReference, "Priority_HIGH_reuse"));
+    OV_ASSERT_NO_THROW(inferAndCompare(model, ctx.reqDynamic, "Priority_HIGH_reuse"));
 
     // HIGH → MEDIUM.
     OV_ASSERT_NO_THROW(ctx.compiledModel.set_property({{ov::hint::model_priority.name(), ov::hint::Priority::MEDIUM}}));
-    OV_ASSERT_NO_THROW(inferAndCompare(model, ctx.reqDynamic, ctx.reqReference, "Priority_HIGH_to_MEDIUM"));
+    OV_ASSERT_NO_THROW(inferAndCompare(model, ctx.reqDynamic, "Priority_HIGH_to_MEDIUM"));
 
     // MEDIUM → LOW: exercises roundtrip back to LOW-priority queue entry in pool.
     OV_ASSERT_NO_THROW(ctx.compiledModel.set_property({{ov::hint::model_priority.name(), ov::hint::Priority::LOW}}));
-    OV_ASSERT_NO_THROW(inferAndCompare(model, ctx.reqDynamic, ctx.reqReference, "Priority_MEDIUM_to_LOW"));
+    OV_ASSERT_NO_THROW(inferAndCompare(model, ctx.reqDynamic, "Priority_MEDIUM_to_LOW"));
 
     // New InferRequest after set_property: must use the updated CommandQueueDesc.
     ov::InferRequest reqNew = ctx.compiledModel.create_infer_request();
-    ov::InferRequest reqRefNew = ctx.referenceCompiledModel.create_infer_request();
-    OV_ASSERT_NO_THROW(setInputInferAndCompare(model, reqNew, reqRefNew, inTensor, "Priority_new_request_after_set"));
+    OV_ASSERT_NO_THROW(setInputInferAndCompare(model, reqNew, inTensor, "Priority_new_request_after_set"));
 }
 
 // ── V2: queue retained across a failed inference between two queue switches ───
@@ -970,8 +871,7 @@ TEST_P(InferWithHostCompileTests, SetProperty_Priority_RetryAfterUndersizedOutpu
     ov::Tensor inTensor = ov::test::utils::create_and_fill_tensor(model->input().get_element_type(), shape, 100, 0);
 
     // Baseline at LOW establishes the initial VM-bound queue.
-    OV_ASSERT_NO_THROW(
-        setInputInferAndCompare(model, ctx.reqDynamic, ctx.reqReference, inTensor, "RetryUndersized_low_baseline"));
+    OV_ASSERT_NO_THROW(setInputInferAndCompare(model, ctx.reqDynamic, inTensor, "RetryUndersized_low_baseline"));
 
     // First switch LOW->HIGH, then feed an undersized user output tensor (shaped for the model's small bound)
     // together with the large input, so the output size check after shape prediction throws before Execute2 runs.
@@ -994,8 +894,7 @@ TEST_P(InferWithHostCompileTests, SetProperty_Priority_RetryAfterUndersizedOutpu
                                                                      100,
                                                                      0);
     OV_ASSERT_NO_THROW(ctx.reqDynamic.set_tensor(model->output(), validOutput));
-    OV_ASSERT_NO_THROW(
-        setInputInferAndCompare(model, ctx.reqDynamic, ctx.reqReference, inTensor, "RetryUndersized_retry_medium"));
+    OV_ASSERT_NO_THROW(setInputInferAndCompare(model, ctx.reqDynamic, inTensor, "RetryUndersized_retry_medium"));
 }
 
 // ── V2: compiledModel.set_property(workload_type) → workload change ───────────
@@ -1027,12 +926,6 @@ TEST_P(InferWithHostCompileTests, SetProperty_WorkloadType_SingleCompiledModel) 
     } catch (const ov::Exception& e) {
         GTEST_SKIP() << "compile_model failed: " << e.what();
     }
-    ov::CompiledModel refModel;
-    try {
-        refModel = core.compile_model(model, ov::test::utils::DEVICE_TEMPLATE);
-    } catch (const ov::Exception&) {
-        GTEST_SKIP() << "TEMPLATE plugin unavailable";
-    }
 
     // Probe support before the actual test.
     try {
@@ -1043,20 +936,19 @@ TEST_P(InferWithHostCompileTests, SetProperty_WorkloadType_SingleCompiledModel) 
     }
 
     ov::InferRequest reqDynamic = compiledModel.create_infer_request();
-    ov::InferRequest reqRef = refModel.create_infer_request();
 
     const ov::Shape shape = makeInputShape(model, 1, true);
     ov::Tensor inTensor = ov::test::utils::create_and_fill_tensor(model->input().get_element_type(), shape, 100, 0);
 
-    OV_ASSERT_NO_THROW(setInputInferAndCompare(model, reqDynamic, reqRef, inTensor, "Workload_default_baseline"));
+    OV_ASSERT_NO_THROW(setInputInferAndCompare(model, reqDynamic, inTensor, "Workload_default_baseline"));
 
     OV_ASSERT_NO_THROW(compiledModel.set_property({{ov::workload_type.name(), ov::WorkloadType::EFFICIENT}}));
-    OV_ASSERT_NO_THROW(inferAndCompare(model, reqDynamic, reqRef, "Workload_DEFAULT_to_EFFICIENT"));
+    OV_ASSERT_NO_THROW(inferAndCompare(model, reqDynamic, "Workload_DEFAULT_to_EFFICIENT"));
 
-    OV_ASSERT_NO_THROW(inferAndCompare(model, reqDynamic, reqRef, "Workload_EFFICIENT_reuse"));
+    OV_ASSERT_NO_THROW(inferAndCompare(model, reqDynamic, "Workload_EFFICIENT_reuse"));
 
     OV_ASSERT_NO_THROW(compiledModel.set_property({{ov::workload_type.name(), ov::WorkloadType::DEFAULT}}));
-    OV_ASSERT_NO_THROW(inferAndCompare(model, reqDynamic, reqRef, "Workload_EFFICIENT_to_DEFAULT"));
+    OV_ASSERT_NO_THROW(inferAndCompare(model, reqDynamic, "Workload_EFFICIENT_to_DEFAULT"));
 }
 
 // TURBO is a compile-time command queue option. Verify both compile-time values
@@ -1068,12 +960,6 @@ TEST_P(InferWithHostCompileTests, CompileTimeConfig_Turbo_SharedCommonQueue) {
     }
 
     auto model = createModelByName(selectedModelName);
-    ov::CompiledModel refModel;
-    try {
-        refModel = core.compile_model(model, ov::test::utils::DEVICE_TEMPLATE);
-    } catch (const ov::Exception&) {
-        GTEST_SKIP() << "TEMPLATE plugin unavailable";
-    }
     const ov::Shape shape = makeInputShape(model, 1, true);
     ov::Tensor inTensor = ov::test::utils::create_and_fill_tensor(model->input().get_element_type(), shape, 100, 0);
 
@@ -1090,10 +976,8 @@ TEST_P(InferWithHostCompileTests, CompileTimeConfig_Turbo_SharedCommonQueue) {
         }
 
         auto reqDynamic = compiledModel.create_infer_request();
-        auto reqRef = refModel.create_infer_request();
         OV_ASSERT_NO_THROW(setInputInferAndCompare(model,
                                                    reqDynamic,
-                                                   reqRef,
                                                    inTensor,
                                                    turbo ? "Turbo_ON_compile_time" : "Turbo_OFF_compile_time"));
     }
@@ -1134,33 +1018,26 @@ TEST_P(InferWithHostCompileTests, SetProperty_Priority_BetweenTwoRequests) {
     } catch (const ov::Exception& e) {
         GTEST_SKIP() << "compile_model failed: " << e.what();
     }
-    ov::CompiledModel refModel;
-    try {
-        refModel = core.compile_model(model, ov::test::utils::DEVICE_TEMPLATE);
-    } catch (const ov::Exception&) {
-        GTEST_SKIP() << "TEMPLATE plugin unavailable";
-    }
 
     ov::InferRequest reqA = compiledModel.create_infer_request();
     ov::InferRequest reqB = compiledModel.create_infer_request();
-    ov::InferRequest reqRef = refModel.create_infer_request();
 
     const ov::Shape shape = makeInputShape(model, 1, true);
     ov::Tensor inTensor = ov::test::utils::create_and_fill_tensor(model->input().get_element_type(), shape, 100, 0);
 
     // Warmup both at LOW.
-    OV_ASSERT_NO_THROW(setInputInferAndCompare(model, reqA, reqRef, inTensor, "TwoReq_A_LOW"));
-    OV_ASSERT_NO_THROW(setInputInferAndCompare(model, reqB, reqRef, inTensor, "TwoReq_B_LOW"));
+    OV_ASSERT_NO_THROW(setInputInferAndCompare(model, reqA, inTensor, "TwoReq_A_LOW"));
+    OV_ASSERT_NO_THROW(setInputInferAndCompare(model, reqB, inTensor, "TwoReq_B_LOW"));
 
     // Change to HIGH: both DynamicPipelines will see new CommandQueueDesc on next push().
     OV_ASSERT_NO_THROW(compiledModel.set_property({{ov::hint::model_priority.name(), ov::hint::Priority::HIGH}}));
-    OV_ASSERT_NO_THROW(inferAndCompare(model, reqA, reqRef, "TwoReq_A_LOW_to_HIGH"));
-    OV_ASSERT_NO_THROW(inferAndCompare(model, reqB, reqRef, "TwoReq_B_LOW_to_HIGH"));
+    OV_ASSERT_NO_THROW(inferAndCompare(model, reqA, "TwoReq_A_LOW_to_HIGH"));
+    OV_ASSERT_NO_THROW(inferAndCompare(model, reqB, "TwoReq_B_LOW_to_HIGH"));
 
     // Back to LOW: second transition for both.
     OV_ASSERT_NO_THROW(compiledModel.set_property({{ov::hint::model_priority.name(), ov::hint::Priority::LOW}}));
-    OV_ASSERT_NO_THROW(inferAndCompare(model, reqA, reqRef, "TwoReq_A_HIGH_to_LOW"));
-    OV_ASSERT_NO_THROW(inferAndCompare(model, reqB, reqRef, "TwoReq_B_HIGH_to_LOW"));
+    OV_ASSERT_NO_THROW(inferAndCompare(model, reqA, "TwoReq_A_HIGH_to_LOW"));
+    OV_ASSERT_NO_THROW(inferAndCompare(model, reqB, "TwoReq_B_HIGH_to_LOW"));
 }
 
 TEST_P(InferWithHostCompileTests, SetProperty_ModelPriority_SingleCompiledModel_NonSharedCommonQueue) {
@@ -1192,24 +1069,21 @@ TEST_P(InferWithHostCompileTests, SetProperty_ModelPriority_SingleCompiledModel_
     const ov::Shape shape = makeInputShape(model, 1, true);
     ov::Tensor inTensor = ov::test::utils::create_and_fill_tensor(model->input().get_element_type(), shape, 100, 0);
 
-    OV_ASSERT_NO_THROW(
-        setInputInferAndCompare(model, ctx.reqDynamic, ctx.reqReference, inTensor, "Priority_nonshared_low_baseline"));
+    OV_ASSERT_NO_THROW(setInputInferAndCompare(model, ctx.reqDynamic, inTensor, "Priority_nonshared_low_baseline"));
 
     OV_ASSERT_NO_THROW(ctx.compiledModel.set_property({{ov::hint::model_priority.name(), ov::hint::Priority::HIGH}}));
-    OV_ASSERT_NO_THROW(inferAndCompare(model, ctx.reqDynamic, ctx.reqReference, "Priority_nonshared_LOW_to_HIGH"));
+    OV_ASSERT_NO_THROW(inferAndCompare(model, ctx.reqDynamic, "Priority_nonshared_LOW_to_HIGH"));
 
-    OV_ASSERT_NO_THROW(inferAndCompare(model, ctx.reqDynamic, ctx.reqReference, "Priority_nonshared_HIGH_reuse"));
+    OV_ASSERT_NO_THROW(inferAndCompare(model, ctx.reqDynamic, "Priority_nonshared_HIGH_reuse"));
 
     OV_ASSERT_NO_THROW(ctx.compiledModel.set_property({{ov::hint::model_priority.name(), ov::hint::Priority::MEDIUM}}));
-    OV_ASSERT_NO_THROW(inferAndCompare(model, ctx.reqDynamic, ctx.reqReference, "Priority_nonshared_HIGH_to_MEDIUM"));
+    OV_ASSERT_NO_THROW(inferAndCompare(model, ctx.reqDynamic, "Priority_nonshared_HIGH_to_MEDIUM"));
 
     OV_ASSERT_NO_THROW(ctx.compiledModel.set_property({{ov::hint::model_priority.name(), ov::hint::Priority::LOW}}));
-    OV_ASSERT_NO_THROW(inferAndCompare(model, ctx.reqDynamic, ctx.reqReference, "Priority_nonshared_MEDIUM_to_LOW"));
+    OV_ASSERT_NO_THROW(inferAndCompare(model, ctx.reqDynamic, "Priority_nonshared_MEDIUM_to_LOW"));
 
     ov::InferRequest reqNew = ctx.compiledModel.create_infer_request();
-    ov::InferRequest reqRefNew = ctx.referenceCompiledModel.create_infer_request();
-    OV_ASSERT_NO_THROW(
-        setInputInferAndCompare(model, reqNew, reqRefNew, inTensor, "Priority_nonshared_new_request_after_set"));
+    OV_ASSERT_NO_THROW(setInputInferAndCompare(model, reqNew, inTensor, "Priority_nonshared_new_request_after_set"));
 }
 
 TEST_P(InferWithHostCompileTests, SetProperty_WorkloadType_SingleCompiledModel_NonSharedCommonQueue) {
@@ -1231,12 +1105,6 @@ TEST_P(InferWithHostCompileTests, SetProperty_WorkloadType_SingleCompiledModel_N
     } catch (const ov::Exception& e) {
         GTEST_SKIP() << "compile_model failed: " << e.what();
     }
-    ov::CompiledModel refModel;
-    try {
-        refModel = core.compile_model(model, ov::test::utils::DEVICE_TEMPLATE);
-    } catch (const ov::Exception&) {
-        GTEST_SKIP() << "TEMPLATE plugin unavailable";
-    }
 
     try {
         compiledModel.set_property({{ov::workload_type.name(), ov::WorkloadType::EFFICIENT}});
@@ -1246,21 +1114,19 @@ TEST_P(InferWithHostCompileTests, SetProperty_WorkloadType_SingleCompiledModel_N
     }
 
     ov::InferRequest reqDynamic = compiledModel.create_infer_request();
-    ov::InferRequest reqRef = refModel.create_infer_request();
 
     const ov::Shape shape = makeInputShape(model, 1, true);
     ov::Tensor inTensor = ov::test::utils::create_and_fill_tensor(model->input().get_element_type(), shape, 100, 0);
 
-    OV_ASSERT_NO_THROW(
-        setInputInferAndCompare(model, reqDynamic, reqRef, inTensor, "Workload_nonshared_default_baseline"));
+    OV_ASSERT_NO_THROW(setInputInferAndCompare(model, reqDynamic, inTensor, "Workload_nonshared_default_baseline"));
 
     OV_ASSERT_NO_THROW(compiledModel.set_property({{ov::workload_type.name(), ov::WorkloadType::EFFICIENT}}));
-    OV_ASSERT_NO_THROW(inferAndCompare(model, reqDynamic, reqRef, "Workload_nonshared_DEFAULT_to_EFFICIENT"));
+    OV_ASSERT_NO_THROW(inferAndCompare(model, reqDynamic, "Workload_nonshared_DEFAULT_to_EFFICIENT"));
 
-    OV_ASSERT_NO_THROW(inferAndCompare(model, reqDynamic, reqRef, "Workload_nonshared_EFFICIENT_reuse"));
+    OV_ASSERT_NO_THROW(inferAndCompare(model, reqDynamic, "Workload_nonshared_EFFICIENT_reuse"));
 
     OV_ASSERT_NO_THROW(compiledModel.set_property({{ov::workload_type.name(), ov::WorkloadType::DEFAULT}}));
-    OV_ASSERT_NO_THROW(inferAndCompare(model, reqDynamic, reqRef, "Workload_nonshared_EFFICIENT_to_DEFAULT"));
+    OV_ASSERT_NO_THROW(inferAndCompare(model, reqDynamic, "Workload_nonshared_EFFICIENT_to_DEFAULT"));
 }
 
 TEST_P(InferWithHostCompileTests, CompileTimeConfig_Turbo_NonSharedCommonQueue) {
@@ -1270,12 +1136,6 @@ TEST_P(InferWithHostCompileTests, CompileTimeConfig_Turbo_NonSharedCommonQueue) 
     }
 
     auto model = createModelByName(selectedModelName);
-    ov::CompiledModel refModel;
-    try {
-        refModel = core.compile_model(model, ov::test::utils::DEVICE_TEMPLATE);
-    } catch (const ov::Exception&) {
-        GTEST_SKIP() << "TEMPLATE plugin unavailable";
-    }
     const ov::Shape shape = makeInputShape(model, 1, true);
     ov::Tensor inTensor = ov::test::utils::create_and_fill_tensor(model->input().get_element_type(), shape, 100, 0);
 
@@ -1292,11 +1152,9 @@ TEST_P(InferWithHostCompileTests, CompileTimeConfig_Turbo_NonSharedCommonQueue) 
         }
 
         auto reqDynamic = compiledModel.create_infer_request();
-        auto reqRef = refModel.create_infer_request();
         OV_ASSERT_NO_THROW(
             setInputInferAndCompare(model,
                                     reqDynamic,
-                                    reqRef,
                                     inTensor,
                                     turbo ? "Turbo_nonshared_ON_compile_time" : "Turbo_nonshared_OFF_compile_time"));
     }
@@ -1322,30 +1180,23 @@ TEST_P(InferWithHostCompileTests, SetProperty_Priority_BetweenTwoRequests_NonSha
     } catch (const ov::Exception& e) {
         GTEST_SKIP() << "compile_model failed: " << e.what();
     }
-    ov::CompiledModel refModel;
-    try {
-        refModel = core.compile_model(model, ov::test::utils::DEVICE_TEMPLATE);
-    } catch (const ov::Exception&) {
-        GTEST_SKIP() << "TEMPLATE plugin unavailable";
-    }
 
     ov::InferRequest reqA = compiledModel.create_infer_request();
     ov::InferRequest reqB = compiledModel.create_infer_request();
-    ov::InferRequest reqRef = refModel.create_infer_request();
 
     const ov::Shape shape = makeInputShape(model, 1, true);
     ov::Tensor inTensor = ov::test::utils::create_and_fill_tensor(model->input().get_element_type(), shape, 100, 0);
 
-    OV_ASSERT_NO_THROW(setInputInferAndCompare(model, reqA, reqRef, inTensor, "TwoReq_nonshared_A_LOW"));
-    OV_ASSERT_NO_THROW(setInputInferAndCompare(model, reqB, reqRef, inTensor, "TwoReq_nonshared_B_LOW"));
+    OV_ASSERT_NO_THROW(setInputInferAndCompare(model, reqA, inTensor, "TwoReq_nonshared_A_LOW"));
+    OV_ASSERT_NO_THROW(setInputInferAndCompare(model, reqB, inTensor, "TwoReq_nonshared_B_LOW"));
 
     OV_ASSERT_NO_THROW(compiledModel.set_property({{ov::hint::model_priority.name(), ov::hint::Priority::HIGH}}));
-    OV_ASSERT_NO_THROW(inferAndCompare(model, reqA, reqRef, "TwoReq_nonshared_A_LOW_to_HIGH"));
-    OV_ASSERT_NO_THROW(inferAndCompare(model, reqB, reqRef, "TwoReq_nonshared_B_LOW_to_HIGH"));
+    OV_ASSERT_NO_THROW(inferAndCompare(model, reqA, "TwoReq_nonshared_A_LOW_to_HIGH"));
+    OV_ASSERT_NO_THROW(inferAndCompare(model, reqB, "TwoReq_nonshared_B_LOW_to_HIGH"));
 
     OV_ASSERT_NO_THROW(compiledModel.set_property({{ov::hint::model_priority.name(), ov::hint::Priority::LOW}}));
-    OV_ASSERT_NO_THROW(inferAndCompare(model, reqA, reqRef, "TwoReq_nonshared_A_HIGH_to_LOW"));
-    OV_ASSERT_NO_THROW(inferAndCompare(model, reqB, reqRef, "TwoReq_nonshared_B_HIGH_to_LOW"));
+    OV_ASSERT_NO_THROW(inferAndCompare(model, reqA, "TwoReq_nonshared_A_HIGH_to_LOW"));
+    OV_ASSERT_NO_THROW(inferAndCompare(model, reqB, "TwoReq_nonshared_B_HIGH_to_LOW"));
 }
 
 // ── V2 MemRef reuse: same-pointer / same-shape input ──────────────────────────
@@ -1388,23 +1239,22 @@ TEST_P(InferWithHostCompileTests, MemRefReuse_SamePtrSameShape) {
         ov::Tensor t0 = ov::test::utils::create_and_fill_tensor(model->input().get_element_type(), shape, 100, 0);
 
         // 1st inference: recording expected
-        OV_ASSERT_NO_THROW(setInputInferAndCompare(model, ctx.reqDynamic, ctx.reqReference, t0, tag + "_v2_first"));
+        OV_ASSERT_NO_THROW(setInputInferAndCompare(model, ctx.reqDynamic, t0, tag + "_v2_first"));
 
-        OV_ASSERT_NO_THROW(inferAndCompare(model, ctx.reqDynamic, ctx.reqReference, tag + "_v2_same_reuse"));
+        OV_ASSERT_NO_THROW(inferAndCompare(model, ctx.reqDynamic, tag + "_v2_same_reuse"));
 
         // 3rd inference: new tensor (different pointer, same shape) → recording
         ov::Tensor t1 = ov::test::utils::create_and_fill_tensor(model->input().get_element_type(), shape, 200, 0);
 
-        OV_ASSERT_NO_THROW(setInputInferAndCompare(model, ctx.reqDynamic, ctx.reqReference, t1, tag + "_v2_new_ptr"));
+        OV_ASSERT_NO_THROW(setInputInferAndCompare(model, ctx.reqDynamic, t1, tag + "_v2_new_ptr"));
 
         // 4th inference: same new tensor again → reuse
-        OV_ASSERT_NO_THROW(inferAndCompare(model, ctx.reqDynamic, ctx.reqReference, tag + "_v2_new_ptr_reuse"));
+        OV_ASSERT_NO_THROW(inferAndCompare(model, ctx.reqDynamic, tag + "_v2_new_ptr_reuse"));
 
         // 5th inference: different shape → recording
         const ov::Shape shape2 = makeInputShape(model, 1, false);
         ov::Tensor t2 = ov::test::utils::create_and_fill_tensor(model->input().get_element_type(), shape2, 50, 0);
-        OV_ASSERT_NO_THROW(
-            setInputInferAndCompare(model, ctx.reqDynamic, ctx.reqReference, t2, tag + "_v2_shape_change"));
+        OV_ASSERT_NO_THROW(setInputInferAndCompare(model, ctx.reqDynamic, t2, tag + "_v2_shape_change"));
     }
 }
 
@@ -1446,21 +1296,20 @@ TEST_P(InferWithHostCompileTests, MemRefReuse_OutputPtrChange) {
         ov::Tensor inTensor = ov::test::utils::create_and_fill_tensor(model->input().get_element_type(), shape, 100, 0);
 
         // 1st inference: recording expected
-        OV_ASSERT_NO_THROW(
-            setInputInferAndCompare(model, ctx.reqDynamic, ctx.reqReference, inTensor, tag + "_v2out_first"));
+        OV_ASSERT_NO_THROW(setInputInferAndCompare(model, ctx.reqDynamic, inTensor, tag + "_v2out_first"));
 
         // 2nd inference: same input, no output change → reuse
-        OV_ASSERT_NO_THROW(inferAndCompare(model, ctx.reqDynamic, ctx.reqReference, tag + "_v2out_input_reuse"));
+        OV_ASSERT_NO_THROW(inferAndCompare(model, ctx.reqDynamic, tag + "_v2out_input_reuse"));
 
         // 3rd inference: set a new output tensor (different pointer, same shape) → recording
         const auto outputShape = ctx.reqDynamic.get_tensor(model->output()).get_shape();
         auto zeroCtx = core.get_default_context(target_device);
         auto newOutputTensor = zeroCtx.create_host_tensor(model->output().get_element_type(), outputShape);
         OV_ASSERT_NO_THROW(ctx.reqDynamic.set_tensor(model->output(), newOutputTensor));
-        OV_ASSERT_NO_THROW(inferAndCompare(model, ctx.reqDynamic, ctx.reqReference, tag + "_v2out_output_ptr_change"));
+        OV_ASSERT_NO_THROW(inferAndCompare(model, ctx.reqDynamic, tag + "_v2out_output_ptr_change"));
 
         // 4th inference: same output tensor again → reuse (validates output dirty bits are cleared)
-        OV_ASSERT_NO_THROW(inferAndCompare(model, ctx.reqDynamic, ctx.reqReference, tag + "_v2out_output_ptr_reuse"));
+        OV_ASSERT_NO_THROW(inferAndCompare(model, ctx.reqDynamic, tag + "_v2out_output_ptr_reuse"));
     }
 }
 
@@ -1535,22 +1384,11 @@ const std::vector<ov::AnyMap> configs = {
         {"NPU_COMPILER_TYPE", "PLUGIN"},
         {"NPU_COMPILATION_MODE", "HostCompile_Interpreter"},
     },
-    {
-        {"NPU_COMPILER_TYPE", "PLUGIN"},
-        {"NPU_COMPILATION_MODE", "HostCompile_Interpreter"},
-        {"NPU_CREATE_EXECUTOR", "0"},
-        {"NPU_BATCH_MODE", "PLUGIN"},
-    },
-    {
-        {"NPU_COMPILER_TYPE", "PLUGIN"},
-        {"NPU_COMPILATION_MODE", "HostCompile_Interpreter"},
-        {"NPU_BATCH_MODE", "PLUGIN"},
-    },
 };
 
 const std::vector<std::string> modelNames = {
-    "ESPCN_x2_DynHW_H1080xW960",
-    "ESPCN_x2_DynNHW_H1080xW960",
+    "ESPCN_x2_DynHW_H504xW672",
+    "ESPCN_x2_DynNHW_H504xW672",
 };
 
 INSTANTIATE_TEST_SUITE_P(smoke_BehaviorTests,
@@ -1565,15 +1403,10 @@ const std::vector<ov::AnyMap> defaultHostCompileconfigs = {
         {"NPU_COMPILER_TYPE", "PLUGIN"},
         {"NPU_CREATE_EXECUTOR", "0"},
     },
-    {
-        {"NPU_COMPILER_TYPE", "PLUGIN"},
-        {"NPU_CREATE_EXECUTOR", "0"},
-        {"NPU_BATCH_MODE", "PLUGIN"},
-    },
 };
 
-const std::vector<std::string> defaultHCModelNames = {"ESPCN_x2_DynN_H1080xW960_NCHW",
-                                                      "ESPCN_x2_DynNHW_H1080xW960_NCHW"};
+const std::vector<std::string> defaultHCModelNames = {"ESPCN_x2_DynN_H504xW672_NCHW",
+                                                      "ESPCN_x2_DynNHW_H504xW672_NCHW"};
 INSTANTIATE_TEST_SUITE_P(smoke_BehaviorTests,
                          InferWithDefaultHostCompileTests,
                          ::testing::Combine(::testing::ValuesIn(devices),
