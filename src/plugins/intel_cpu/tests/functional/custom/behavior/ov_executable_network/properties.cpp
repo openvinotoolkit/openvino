@@ -257,6 +257,35 @@ TEST_F(OVClassConfigTestCPU, smoke_CpuExecNetworkCheckMultiAppThreadSyncExecutio
     OV_ASSERT_NO_THROW(request.infer());
 }
 
+// num_streams(0) bypasses generate_stream_info(); the same pinning contract must still apply.
+TEST_F(OVClassConfigTestCPU, smoke_CpuExecNetworkCheckMultiAppThreadSyncExecutionZeroStreamsRejectsCpuPinning) {
+    ov::Core ie;
+    ov::AnyMap config = {{ov::intel_cpu::multi_app_thread_sync_execution.name(), true},
+                         {ov::hint::enable_cpu_pinning.name(), true},
+                         {ov::num_streams.name(), 0}};
+
+    OV_EXPECT_THROW_HAS_SUBSTRING(ie.compile_model(model, deviceName, config),
+                                  ov::Exception,
+                                  "multi_app_thread_sync_execution");
+}
+
+TEST_F(OVClassConfigTestCPU, smoke_CpuExecNetworkCheckMultiAppThreadSyncExecutionZeroStreamsDisablesDefaultCpuPinning) {
+    ov::Core ie;
+    ov::AnyMap config = {{ov::intel_cpu::multi_app_thread_sync_execution.name(), true}, {ov::num_streams.name(), 0}};
+
+    ov::CompiledModel compiledModel;
+    bool syncValue = false;
+    bool pinningValue = true;
+    OV_ASSERT_NO_THROW(compiledModel = ie.compile_model(model, deviceName, config));
+    OV_ASSERT_NO_THROW(syncValue = compiledModel.get_property(ov::intel_cpu::multi_app_thread_sync_execution));
+    OV_ASSERT_NO_THROW(pinningValue = compiledModel.get_property(ov::hint::enable_cpu_pinning));
+    ASSERT_TRUE(syncValue);
+    ASSERT_FALSE(pinningValue);
+
+    auto request = compiledModel.create_infer_request();
+    OV_ASSERT_NO_THROW(request.infer());
+}
+
 // Explicitly disabling CPU pinning alongside multi_app_thread_sync_execution=true must
 // continue to compile and infer successfully.
 TEST_F(OVClassConfigTestCPU, smoke_CpuExecNetworkCheckMultiAppThreadSyncExecutionAllowedWithoutCpuPinning) {

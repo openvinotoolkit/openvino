@@ -28,6 +28,12 @@
 #    define OV_CPU_HAS_MXCSR_INTRINSICS 0
 #endif
 
+// Only the OpenMP path uses MULTI_APP_THREAD_SYNC_THREADS_PER_STREAM; keep the include conditional so
+// non-OMP builds don't flag it as unused (misc-include-cleaner).
+#if OV_THREAD == OV_THREAD_OMP
+#    include "cpu_streams_calculation.hpp"
+#endif
+
 namespace {
 
 // RAII guard: snapshots this thread's MXCSR (FTZ/DAZ) and OpenMP max-thread count on entry, applies

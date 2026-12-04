@@ -1403,6 +1403,22 @@ static void force_single_thread_per_stream(std::vector<std::vector<int>>& stream
     }
 }
 
+bool resolve_caller_thread_sync_pinning(Config& config, const bool run_sync_in_caller_thread) {
+    OPENVINO_ASSERT(!run_sync_in_caller_thread || !config.changedCpuPinning || !config.enableCpuPinning,
+                    "ov::intel_cpu::multi_app_thread_sync_execution(true) cannot be used together with "
+                    "ov::hint::enable_cpu_pinning(true). Running inference on the calling application thread "
+                    "while CPU pinning is enabled silently changes that thread's CPU affinity. Remove "
+                    "ov::hint::enable_cpu_pinning(true) or set it to false.");
+    if (!run_sync_in_caller_thread || config.changedCpuPinning) {
+        return false;
+    }
+    // Pinning would change the caller thread's affinity, so default it off unless explicitly requested.
+    config.enableCpuPinning = false;
+    OPENVINO_INFO("[CPU] ov::hint::enable_cpu_pinning resolved to false because "
+                  "ov::intel_cpu::multi_app_thread_sync_execution(true) runs inference on application threads.");
+    return true;
+}
+
 std::vector<std::vector<int>> generate_stream_info(const int streams,
                                                    const int input_numa_node_id,
                                                    const std::shared_ptr<ov::Model>& model,
@@ -1455,20 +1471,9 @@ std::vector<std::vector<int>> generate_stream_info(const int streams,
     const bool run_sync_in_caller_thread =
         config.multiAppThreadSyncExecution && !config.exclusiveAsyncRequests && !has_sub_streams;
 
-    // Reject an explicit pinning request here, before check_cpu_pinning() can override it per platform
-    // (e.g. forced off on macOS), so the contract is the same everywhere.
-    OPENVINO_ASSERT(!run_sync_in_caller_thread || !config.changedCpuPinning || !config.enableCpuPinning,
-                    "ov::intel_cpu::multi_app_thread_sync_execution(true) cannot be used together with "
-                    "ov::hint::enable_cpu_pinning(true). Running inference on the calling application thread "
-                    "while CPU pinning is enabled silently changes that thread's CPU affinity. Remove "
-                    "ov::hint::enable_cpu_pinning(true) or set it to false.");
-
-    if (run_sync_in_caller_thread && !config.changedCpuPinning) {
-        // Pinning would change the caller thread's affinity, so default it off unless explicitly requested.
-        config.enableCpuPinning = false;
-        OPENVINO_INFO("[CPU] ov::hint::enable_cpu_pinning resolved to false because "
-                      "ov::intel_cpu::multi_app_thread_sync_execution(true) runs inference on application threads.");
-    } else {
+    // Resolved before check_cpu_pinning() can override pinning per platform (e.g. forced off on macOS), so the
+    // contract is the same everywhere.
+    if (!resolve_caller_thread_sync_pinning(config, run_sync_in_caller_thread)) {
         config.enableCpuPinning = check_cpu_pinning(config.enableCpuPinning,
                                                     config.changedCpuPinning,
                                                     config.enableCpuReservation,

@@ -287,7 +287,16 @@ void Plugin::get_performance_streams(Config& config, const std::shared_ptr<ov::M
     if ((0 != streams_set) || !config.streamsChanged) {
         get_num_streams(streams, model, config);
     } else {
-        config.streamExecutorConfig = IStreamsExecutor::Config{"CPUStreamsExecutor", streams};
+        // num_streams(0) skips generate_stream_info(), so apply the same caller-thread-sync pinning contract here.
+        // No sub-streams exist on this path; the gate otherwise matches CompiledModel::m_run_sync_in_caller_thread.
+        const bool run_sync_in_caller_thread = config.multiAppThreadSyncExecution && !config.exclusiveAsyncRequests;
+        resolve_caller_thread_sync_pinning(config, run_sync_in_caller_thread);
+        // Non-zero thread count so OpenMP Stream setup never calls omp_set_num_threads(0) on the caller thread.
+        config.streamExecutorConfig = run_sync_in_caller_thread
+                                          ? IStreamsExecutor::Config{CALLER_THREAD_STREAMS_EXECUTOR_NAME,
+                                                                     streams,
+                                                                     MULTI_APP_THREAD_SYNC_THREADS_PER_STREAM}
+                                          : IStreamsExecutor::Config{"CPUStreamsExecutor", streams};
     }
 }
 
