@@ -473,14 +473,18 @@ void ov::npuw::run_kv_cache_dynamic_quantization_passes(const std::shared_ptr<ov
     };
 
     // Shared lambda: create DynamicQuantize node on a given input, expose scale/zp as Results.
-    // Returns the DynamicQuantize node so caller can wire its output(0) as needed.
+    // Returns the DynamicQuantize node and the quantized output the caller wires into the present cache.
     auto create_dynamic_quantize =
         [&make_name, &create_result_with_name, v_tensors_transposed](
             const ov::Output<ov::Node>& dq_input,
             bool is_key,
-            const KVCacheCompressionConfig& cfg) -> std::shared_ptr<ov::op::internal::DynamicQuantize> {
+            const KVCacheCompressionConfig& cfg)
+        -> std::pair<std::shared_ptr<ov::op::internal::DynamicQuantize>, ov::Output<ov::Node>> {
         const std::string kv_name = cacheName(is_key);
         const bool is_asym = cfg.quantization_type == KVCacheCompressionConfig::QuantizationType::Asymmetric;
+        // WA: the NPU compiler kernel computes a wrong zero-point for asymmetric i8 (zp = (qMin - min) / scale),
+        // while its u8 path is correct. Quantize to u8 and shift q and zp by -128, which keeps (q - zp) * scale.
+        const bool shift_u8_to_i8 = cfg.fused_op && is_asym && cfg.quantization_dt == ov::element::i8;
         const auto storage_types = ov::npuw::util::resolve_dynamic_quant_storage_types(
             ov::npuw::util::DynamicQuantDecomposeMode::HandcraftedSymmetricI8,
             !is_asym,
@@ -494,7 +498,7 @@ void ov::npuw::run_kv_cache_dynamic_quantization_passes(const std::shared_ptr<ov
         shape_group_size[reductionAxis] = wholeDim;
 
         ov::op::internal::DynamicQuantize::Attributes dq_config;
-        dq_config.quantization_dt = cfg.quantization_dt;
+        dq_config.quantization_dt = shift_u8_to_i8 ? ov::element::u8 : cfg.quantization_dt;
         dq_config.quantization_type = is_asym ? ov::op::internal::DynamicQuantize::QuantizationType::Asymmetric
                                               : ov::op::internal::DynamicQuantize::QuantizationType::Symmetric;
         dq_config.scale_dt = ov::element::f32;
@@ -502,21 +506,42 @@ void ov::npuw::run_kv_cache_dynamic_quantization_passes(const std::shared_ptr<ov
         dq_config.group_sizes = shape_group_size;
 
         if (is_asym) {
-            dq_config.zp_dt = storage_types.zero_point_type;
+            dq_config.zp_dt = shift_u8_to_i8 ? ov::element::u8 : storage_types.zero_point_type;
         }
 
         auto kv_dyn_quant = std::make_shared<ov::op::internal::DynamicQuantize>(dq_input, dq_config);
-        kv_dyn_quant->set_friendly_name(make_name("DynamicQuantize") + "/" + kv_name);
+        const auto dq_name = make_name("DynamicQuantize") + "/" + kv_name;
+        kv_dyn_quant->set_friendly_name(dq_name);
+
+        auto shift_to_i8 = [&dq_name](const ov::Output<ov::Node>& u8_value,
+                                      const std::string& suffix) -> ov::Output<ov::Node> {
+            auto as_f16 = std::make_shared<ov::op::v0::Convert>(u8_value, ov::element::f16);
+            as_f16->set_friendly_name(dq_name + "/" + suffix + "_to_f16");
+            auto offset = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{}, {128.0f});
+            auto shifted = std::make_shared<ov::op::v1::Subtract>(as_f16, offset);
+            shifted->set_friendly_name(dq_name + "/" + suffix + "_shift");
+            auto as_i8 = std::make_shared<ov::op::v0::Convert>(shifted, ov::element::i8);
+            as_i8->set_friendly_name(dq_name + "/" + suffix + "_to_i8");
+            return as_i8;
+        };
+
+        ov::Output<ov::Node> quantized = kv_dyn_quant->output(0);
+        if (shift_u8_to_i8) {
+            quantized = shift_to_i8(quantized, "q");
+        }
 
         create_result_with_name(kv_dyn_quant->output(1),
                                 make_name("DynamicQuantize") + "/" + g_present_name + "/" + kv_name + "/scale");
 
         if (is_asym) {
-            create_result_with_name(kv_dyn_quant->output(2),
-                                    make_name("DynamicQuantize") + "/" + g_present_name + "/" + kv_name + "/zp");
+            ov::Output<ov::Node> zp = kv_dyn_quant->output(2);
+            if (shift_u8_to_i8) {
+                zp = shift_to_i8(zp, "zp");
+            }
+            create_result_with_name(zp, make_name("DynamicQuantize") + "/" + g_present_name + "/" + kv_name + "/zp");
         }
 
-        return kv_dyn_quant;
+        return {kv_dyn_quant, quantized};
     };
 
     // helper to recreate dequantization nodes - TODO: probably better to insert Dequantize Node, than decompose it or
@@ -648,9 +673,9 @@ void ov::npuw::run_kv_cache_dynamic_quantization_passes(const std::shared_ptr<ov
         }
 
         const auto& cfg = is_key.has_value() ? params.key : params.value;
-        auto kv_dyn_quant = create_dynamic_quantize(dq_input_value, is_key.has_value(), cfg);
+        auto [kv_dyn_quant, quantized] = create_dynamic_quantize(dq_input_value, is_key.has_value(), cfg);
 
-        kv_result->input(0).replace_source_output(kv_dyn_quant->output(0));
+        kv_result->input(0).replace_source_output(quantized);
         if (!cfg.fused_op) {
             dq_to_decompose.push_back(kv_dyn_quant);
         }

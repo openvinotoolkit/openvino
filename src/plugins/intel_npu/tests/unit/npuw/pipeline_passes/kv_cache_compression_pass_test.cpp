@@ -274,10 +274,19 @@ TEST(KVCacheCompressionPassFusedOpTest, FusedKeyKeepsDynamicQuantizeAndValueIsDe
         ++kept;
         EXPECT_NE(dq->get_friendly_name().find("/key"), std::string::npos) << dq->get_friendly_name();
         EXPECT_EQ(dq->get_group_sizes(), (std::vector<uint64_t>{1, 1, 1, whole_dim}));
-        EXPECT_EQ(dq->get_output_element_type(0), element::i8);
-        EXPECT_EQ(dq->get_output_element_type(2), element::i8);
+        // i8 asymmetric is quantized as u8 by the op (compiler WA) and shifted to i8 afterwards
+        EXPECT_EQ(dq->get_output_element_type(0), element::u8);
+        EXPECT_EQ(dq->get_output_element_type(2), element::u8);
     }
     EXPECT_EQ(kept, 2u);
+
+    for (const auto& output : model->outputs()) {
+        const auto& name = output.get_any_name();
+        if (name.find("present") != std::string::npos && name.find("key") != std::string::npos &&
+            name.find("scale") == std::string::npos) {
+            EXPECT_EQ(output.get_element_type(), element::i8) << name;
+        }
+    }
 
     for (const auto* name : {"DynamicQuantize/0/present/key/scale",
                              "DynamicQuantize/0/present/key/zp",
