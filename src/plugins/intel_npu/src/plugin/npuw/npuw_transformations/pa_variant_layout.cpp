@@ -38,32 +38,16 @@ std::shared_ptr<ov::Node> reshape_target(const ov::PartialShape& shape) {
 }  // anonymous namespace
 
 bool ov::npuw::PAVariantLayout::run_on_model(const std::shared_ptr<ov::Model>& model) {
-    // Per-layer embeddings, as Gemma models take them, come as [tokens, 1, layers, size]
-    // and meet a projection of the layers of that shape. SDPAToPagedAttention leaves
-    // them all dynamic, which the shapes after them inherit, so they are pinned first.
+    // Per-layer embeddings, as Gemma models take them, come as [tokens, 1, layers, size]. The
+    // model has them all dynamic, which the shapes after them inherit, so they are pinned
+    // first, to the layers and size of what reads them.
     if (ov::npuw::util::has_input(model, "per_layer_inputs")) {
         const auto param =
             ov::as_type_ptr<ov::op::v0::Parameter>(model->input("per_layer_inputs").get_node_shared_ptr());
-        auto shape = param->get_partial_shape();
-        if (shape.rank() != 4) {
-            return false;
-        }
-        for (const auto& reader : param->output(0).get_target_inputs()) {
-            const auto& node = *reader.get_node();
-            if (node.get_input_size() != 2) {
-                return false;
-            }
-            const auto& projection = node.get_input_partial_shape(1 - reader.get_index());
-            if (projection.rank() != 4) {
-                return false;
-            }
-            for (std::size_t i = 2; i < 4; ++i) {
-                if (shape[i].is_dynamic()) {
-                    shape[i] = projection[i];
-                }
-            }
-        }
-        if (shape[2].is_dynamic() || shape[3].is_dynamic()) {
+        const auto readers = param->output(0).get_target_inputs();
+        const auto shape =
+            readers.empty() ? ov::PartialShape::dynamic() : readers.begin()->get_node()->get_output_partial_shape(0);
+        if (shape.rank() != 4 || shape[2].is_dynamic() || shape[3].is_dynamic()) {
             return false;
         }
         param->set_partial_shape(ov::PartialShape{-1, 1, shape[2], shape[3]});
@@ -141,12 +125,13 @@ bool ov::npuw::PAVariantLayout::run_on_model(const std::shared_ptr<ov::Model>& m
             }
         }
     }
-    // Per-layer embeddings, set to [1, tokens, layers, size] as pinned above.
+    // The per-layer embeddings pinned above take their tokens second too.
     if (ov::npuw::util::has_input(model, "per_layer_inputs")) {
-        auto shape = model->input("per_layer_inputs").get_partial_shape();
+        const auto param =
+            ov::as_type_ptr<ov::op::v0::Parameter>(model->input("per_layer_inputs").get_node_shared_ptr());
+        auto shape = param->get_partial_shape();
         std::swap(shape[0], shape[1]);
-        ov::as_type_ptr<ov::op::v0::Parameter>(model->input("per_layer_inputs").get_node_shared_ptr())
-            ->set_partial_shape(shape);
+        param->set_partial_shape(shape);
     }
     for (const auto& [input, shape] : token_first) {
         const auto target = reshape_target(shape);

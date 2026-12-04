@@ -23,6 +23,7 @@
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/paged_attention.hpp"
 #include "openvino/op/parameter.hpp"
+#include "openvino/op/reduce_sum.hpp"
 #include "openvino/op/relu.hpp"
 #include "openvino/op/util/op_types.hpp"
 #include "openvino/pass/manager.hpp"
@@ -189,6 +190,39 @@ TEST(PAVariantModel, TakesTheTokensSecond) {
     EXPECT_GT(pa_ops, 0u);
 }
 
+// A Gemma model adds per-layer embeddings to its layers and has their shape all
+// dynamic. A variant takes them as [1, tokens, layers, size], like its tokens.
+TEST(PAVariantModel, TakesThePerLayerInputsTokensSecond) {
+    constexpr std::size_t layers = 2;
+    auto cfg = ov::test::npuw::make_test_model_config();
+    cfg.use_inputs_embeds = true;
+    const auto pa_model = make_pipeline_pa_model(cfg);
+    const auto hidden = static_cast<int64_t>(cfg.hidden_size);
+
+    // What reads the embeddings reads them with the per-layer ones added.
+    const auto embeds = pa_model->input("inputs_embeds").get_target_inputs().begin()->get_node()->output(0);
+    const auto readers = embeds.get_target_inputs();
+    auto per_layer = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{-1, -1, -1, hidden});
+    per_layer->set_friendly_name("per_layer_inputs");
+    per_layer->output(0).get_tensor().set_names({"per_layer_inputs"});
+    const auto projection = ov::op::v0::Constant::create(ov::element::f32, {1, 1, layers, cfg.hidden_size}, {1.f});
+    const auto projected = std::make_shared<ov::op::v1::Multiply>(per_layer, projection);
+    const auto summed =
+        std::make_shared<ov::op::v1::ReduceSum>(projected, ov::op::v0::Constant::create(ov::element::i64, {}, {2}));
+    const auto mixed = std::make_shared<ov::op::v1::Add>(embeds, summed);
+    for (const auto& reader : readers) {
+        reader.replace_source_output(mixed);
+    }
+    pa_model->add_parameters({per_layer});
+    pa_model->validate_nodes_and_infer_types();
+
+    const auto model = PACompiledModel::prepare_variant_model(pa_model);
+    ASSERT_NE(model, nullptr);
+    EXPECT_EQ(model->input("per_layer_inputs").get_partial_shape(),
+              (ov::PartialShape{1, -1, static_cast<int64_t>(layers), hidden}));
+    EXPECT_EQ(model->input("inputs_embeds").get_partial_shape(), (ov::PartialShape{1, -1, hidden}));
+}
+
 // The LM head model takes the hidden state of one sampled row and returns its
 // logits, as the dynamic model does for each row.
 TEST(PALMHeadModel, TakesOneSampledRowAndReturnsItsLogits) {
@@ -319,11 +353,11 @@ std::vector<std::vector<float>> prefill_and_decode(ov::CompiledModel& compiled,
             table_begins.push_back(static_cast<int32_t>(table.size()));
         }
         if (embeds_width > 0) {
-            // Embeddings of about unit scale, as an embedding table gives them.
+            // Small embeddings, so that the output depends on every layer, not on the embeddings alone.
             ov::Tensor embeds(ov::element::f32, {ids.size(), embeds_width});
             for (std::size_t i = 0; i < ids.size(); ++i) {
                 for (std::size_t j = 0; j < embeds_width; ++j) {
-                    embeds.data<float>()[i * embeds_width + j] = 2.f * std::sin(0.37f * ids[i] + 0.11f * j);
+                    embeds.data<float>()[i * embeds_width + j] = 0.05f * std::sin(0.37f * ids[i] + 0.11f * j);
                 }
             }
             request.set_tensor("inputs_embeds", embeds);

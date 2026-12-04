@@ -287,10 +287,11 @@ SemiStaticModels compile_pa_semi_static_variants(const std::shared_ptr<ov::Model
     const auto bank_it = properties.find(std::string(::intel_npu::NPUW_WEIGHTS_BANK::key()));
     const auto caller_bank = bank_it == properties.end() ? std::string{} : bank_it->second.as<std::string>();
     const auto bank = caller_bank.empty() ? ov::npuw::util::generate_random_string() : caller_bank;
-    auto config = ov::npuw::PACompiledModel::make_variant_config(properties,
-                                                                 pa_device,
-                                                                 bank,
-                                                                 ov::npuw::util::extract_npu_descriptor(plugin, properties));
+    auto config =
+        ov::npuw::PACompiledModel::make_variant_config(properties,
+                                                       pa_device,
+                                                       bank,
+                                                       ov::npuw::util::extract_npu_descriptor(plugin, properties));
     // NPUW builds the PA blocks of the variants as new models, without the
     // rt_info runtime options the CPU may take its cache settings from and
     // without the 4-bit weights the GPU picks a u4 cache for. Both read the
