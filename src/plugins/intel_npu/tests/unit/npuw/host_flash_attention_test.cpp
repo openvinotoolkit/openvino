@@ -14,6 +14,7 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <numeric>
 #include <sstream>
 #include <string>
@@ -1540,9 +1541,26 @@ public:
         return std::make_shared<HFACpuInferRequest>(self, m_cpu.create_infer_request());
     }
     mutable std::atomic<size_t> infer_count{0};
-    mutable std::function<void()> on_infer;  // runs after every infer of the model
+
+    // The callback runs after every infer of the model, in the thread that executes it
+    void set_on_infer(std::function<void()> callback) const {
+        std::lock_guard<std::mutex> lock(m_on_infer_mutex);
+        m_on_infer = std::move(callback);
+    }
+    void run_on_infer() const {
+        std::function<void()> callback;
+        {
+            std::lock_guard<std::mutex> lock(m_on_infer_mutex);
+            callback = m_on_infer;
+        }
+        if (callback) {
+            callback();
+        }
+    }
 
 private:
+    mutable std::mutex m_on_infer_mutex;
+    mutable std::function<void()> m_on_infer;
     std::shared_ptr<const ov::Model> m_model;
     mutable ov::CompiledModel m_cpu;
     size_t m_id;
@@ -1570,9 +1588,7 @@ void HFACpuInferRequest::infer() {
     }
     m_cpu.infer();
     ++model->infer_count;
-    if (model->on_infer) {
-        model->on_infer();
-    }
+    model->run_on_infer();
 }
 
 // int8_kv: int8 past key (asymmetric) and value (pre-transposed), dequantized in front of the KV Concat
@@ -1914,11 +1930,11 @@ protected:
         const size_t layers = compiled->outputs().size();
         size_t finished_layers = 0;
         for (const auto& tier : m_pyramid->_compiled_models) {
-            std::static_pointer_cast<HFACpuCompiledModel>(tier._ptr)->on_infer = [&] {
+            std::static_pointer_cast<HFACpuCompiledModel>(tier._ptr)->set_on_infer([&] {
                 if (++finished_layers < layers) {
                     fill_mask(finished_layers);
                 }
-            };
+            });
         }
         bool inferred = true;
         try {
@@ -1928,7 +1944,7 @@ protected:
             ADD_FAILURE() << e.what();
         }
         for (const auto& tier : m_pyramid->_compiled_models) {
-            std::static_pointer_cast<HFACpuCompiledModel>(tier._ptr)->on_infer = nullptr;
+            std::static_pointer_cast<HFACpuCompiledModel>(tier._ptr)->set_on_infer(nullptr);
         }
         ASSERT_TRUE(inferred);
         ASSERT_EQ(finished_layers, layers);
@@ -2043,11 +2059,11 @@ protected:
             const size_t calls = compiled->outputs().size();
             auto final_tile = std::static_pointer_cast<HFACpuCompiledModel>(m_hfa->_compiled_final_tile_model._ptr);
             size_t finished_calls = 0;
-            final_tile->on_infer = [&] {
+            final_tile->set_on_infer([&] {
                 if (++finished_calls < calls) {
                     fill_hidden_tile_mask(shared_mask_tensor, finished_calls);
                 }
-            };
+            });
             bool inferred = true;
             try {
                 request->infer();
@@ -2055,7 +2071,7 @@ protected:
                 inferred = false;
                 ADD_FAILURE() << e.what();
             }
-            final_tile->on_infer = nullptr;
+            final_tile->set_on_infer(nullptr);
             ASSERT_TRUE(inferred);
             for (size_t call = 0; call < calls; ++call) {
                 fill_hidden_tile_mask(shared_mask_tensor, call);

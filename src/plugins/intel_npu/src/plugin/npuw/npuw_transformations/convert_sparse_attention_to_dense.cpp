@@ -703,10 +703,17 @@ void zero_padding_rows(const std::shared_ptr<ov::Node>& attention,
         reshape->set_friendly_name(zeroing_name + "/npuw_head_merge");
     }
 
-    const auto select = b.select(cond, tail, zero(tail));
-    tail.replace(select);  // the consumers, the tensor names and the runtime info move to the zeroing
-    tail.set_names({});    // replace() only adds the names to the zeroing, the old edge must not keep them
-    // replace() has already given the SDPA the name of the attention: the SDPA keeps its suffix
+    // the consumers of the old edge, before the zeroing becomes one of them
+    const auto consumers = tail.get_target_inputs();
+    auto select = b.select(cond, tail, zero(tail));
+    for (const auto& consumer : consumers) {
+        consumer.replace_source_output(select);
+    }
+    // the tensor names and the runtime info move to the zeroing, the old edge must not keep the names
+    select.add_names(tail.get_names());
+    tail.set_names({});
+    ov::copy_output_runtime_info({tail, select}, {select});
+    // the SDPA has got the name of the attention from replace(): it keeps its suffix
     select.get_node()->set_friendly_name(zeroing_name);
     sdpa.get_node()->set_friendly_name(attention->get_friendly_name() + "/npuw_dense_sdpa");
     ov::copy_runtime_info(attention, b.nodes());

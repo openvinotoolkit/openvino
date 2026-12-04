@@ -474,6 +474,13 @@ std::vector<float> run_dense(const std::shared_ptr<ov::Model>& model,
         const auto& name = p->get_friendly_name();
         const auto copy = [&](const auto& data) {
             ov::Tensor t(p->get_element_type(), p->get_shape());
+            OPENVINO_ASSERT(data.size() == t.get_size(),
+                            "input ",
+                            name,
+                            ": ",
+                            data.size(),
+                            " values for ",
+                            t.get_size());
             std::copy(data.begin(), data.end(), t.data<typename std::decay_t<decltype(data)>::value_type>());
             inputs.push_back(t);
         };
