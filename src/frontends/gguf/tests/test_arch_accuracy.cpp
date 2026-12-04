@@ -161,12 +161,14 @@ void expect_qwen4exp_mtp_steps(const cnpy::npz_t& arrays,
             const auto& expected = ov_gguf_test::npz_array(arrays, key + std::to_string(step));
             const auto actual = request.get_tensor(output);
             const bool logits = output == "logits";
-            const ov::Shape shape = logits ? ov::Shape{1, 1, vocab} : expected.shape;
-            EXPECT_EQ(actual.get_shape(), shape);
+            const ov::Shape shape = logits ? ov::Shape{1, length, vocab} : expected.shape;
+            ASSERT_EQ(actual.get_shape(), shape);
+            // The oracle stores only last-token logits; compare that position.
+            const auto values = logits ? ov_gguf_test::last_position_logits(actual)
+                                       : std::vector<float>(actual.data<const float>(),
+                                                            actual.data<const float>() + actual.get_size());
             const auto* reference = expected.data<float>() + (logits ? expected.num_vals - vocab : 0);
-            ov_gguf_test::expect_nmse_below(
-                ov_gguf_test::nmse(actual.data<const float>(), reference, actual.get_size()),
-                1e-5);
+            ov_gguf_test::expect_nmse_below(ov_gguf_test::nmse(values.data(), reference, values.size()), 1e-5);
         }
         offset += length;
     }

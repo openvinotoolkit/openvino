@@ -334,7 +334,10 @@ private:
         g.add_recurrent_state(history, hashed[1]);
         const auto table = weights->require("per_layer_token_embd.weight");
         OPENVINO_ASSERT(table.ne(0) == ngram.head_dim, "[GGUF] n-gram table rows do not match its head dimension");
-        return reshape(g.node("GGML_OP_GET_ROWS", {table, hashed[0]}), {0, 1, -1, heads * ngram.head_dim});
+        auto rows = g.node("GGML_OP_GET_ROWS", {table, hashed[0]});
+        if (weights->has("per_layer_token_embd.scale"))
+            rows = g.node("GGML_OP_MUL", {rows, weights->require("per_layer_token_embd.scale")});
+        return reshape(rows, {0, 1, -1, heads * ngram.head_dim});
     }
 
     // Gated n-gram embedding added to the streams: a per-stream sigmoid gate from a signed square
@@ -364,7 +367,9 @@ private:
         const int64_t channels = hc * n_embd;
         const int64_t dilation = ngram.ngram_size;
         const int64_t history = (ngram.conv_kernel - 1) * dilation;
-        const auto kernel = weights->require(prefix + "ple_conv1d.weight");
+        auto kernel = weights->require(prefix + "ple_conv1d.weight");
+        if (kernel.ne(1) == 1 && kernel.ne(2) == channels)
+            kernel = reshape(kernel, {1, 1, channels, ngram.conv_kernel});
         OPENVINO_ASSERT(kernel.ne(0) == ngram.conv_kernel && kernel.ne(1) == channels,
                         "[GGUF] unexpected n-gram convolution kernel in layer ",
                         layer);
