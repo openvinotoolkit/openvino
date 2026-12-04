@@ -5266,7 +5266,7 @@ def save_model(model: typing.Any, output_model: typing.Any, compress_to_fp16: bo
     """
                 Save model into IR files (xml and bin). Floating point weights are compressed to FP16 by default.
                 This method saves a model to IR applying all necessary transformations that usually applied
-                in model conversion flow provided by OVC tool. Particularly, floatting point weights are
+                in model conversion flow provided by OVC tool. Particularly, floating point weights are
                 compressed to FP16, debug information in model nodes are cleaned up, etc.
     
                 :param model: model which will be converted to IR representation
