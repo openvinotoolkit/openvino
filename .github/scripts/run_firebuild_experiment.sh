@@ -38,16 +38,40 @@ record_output() {
     [[ $(wc -l < "$trial/$mode.sha256") -gt 1 ]]
 }
 
+run_sycl_fallback() (
+    local mode=$1 start
+    export FIREBUILD_CACHE_DIR=$trial/sycl-fallback-cache
+    firebuild -z
+    start=$(date +%s%3N)
+    env -u SCCACHE_AZURE_CONNECTION_STRING \
+        firebuild "${firebuild_options[@]}" cmake --build "$BUILD_DIR" \
+        --parallel "$CMAKE_BUILD_PARALLEL_LEVEL" --config "$CMAKE_BUILD_TYPE" \
+        --target "${sycl_fallback_targets[@]}" -- --quiet -k 0
+    echo "Firebuild $mode SYCL fallback CMake build: $(( $(date +%s%3N) - start )) ms"
+    firebuild -s
+    sccache --show-stats
+)
+
 run_build() {
-    local mode=$1 start elapsed
+    local mode=$1 start build_start finish elapsed
     shift
+    # Keep the Azure connection string in the already started sccache server.
+    local -a build_env=(env -u SCCACHE_AZURE_CONNECTION_STRING)
     firebuild -z
     sccache --zero-stats
     start=$(date +%s%3N)
-    # Keep the Azure connection string in the already started sccache server.
-    env -u SCCACHE_AZURE_CONNECTION_STRING \
-        firebuild "${firebuild_options[@]}" "$@"
-    elapsed=$(( $(date +%s%3N) - start ))
+    if [[ "${FIREBUILD_SYCL:-false}" == true ]]; then
+        run_sycl_fallback "$mode"
+        sccache --zero-stats
+        build_env+=("PATH=$trial/direct-launcher:$PATH")
+    fi
+    build_start=$(date +%s%3N)
+    "${build_env[@]}" firebuild "${firebuild_options[@]}" "$@"
+    finish=$(date +%s%3N)
+    elapsed=$(( finish - start ))
+    if [[ "${FIREBUILD_SYCL:-false}" == true ]]; then
+        echo "Firebuild $mode SYCL direct CMake build: $(( finish - build_start )) ms"
+    fi
     echo "Firebuild $mode CMake build: $elapsed ms"
     printf '\n### Firebuild %s CMake build\n\n%s ms\n\n```text\n' "$mode" "$elapsed" >> "$GITHUB_STEP_SUMMARY"
     firebuild -s | tee -a "$GITHUB_STEP_SUMMARY"
@@ -72,6 +96,38 @@ if [[ "${FIREBUILD_SYCL:-false}" == true ]]; then
     # Firebuild 0.8.6.2 stalls while launching the Ninja recipe for this object.
     target=src/plugins/intel_gpu/graph/impls/cpu/CMakeFiles/openvino_intel_gpu_cpu_backend.dir/Release/detection_output.cpp.o
     cmake --build "$BUILD_DIR" --parallel "$CMAKE_BUILD_PARALLEL_LEVEL" --config "$CMAKE_BUILD_TYPE" --target "$target"
+
+    # IntelLLVM uses temporary sources for these objects. Their paths can cause
+    # replay misses, and recompiling changes the plugin's static symbol strings.
+    ocl_v2_dir=src/plugins/intel_gpu/graph/impls/ocl_v2/CMakeFiles/openvino_intel_gpu_ocl_v2_backend.dir
+    sycl_fallback_targets=()
+    for source in \
+        gated_residual/gated_residual.cpp \
+        gather_matmul/gather_matmul.cpp \
+        moe/moe_3gemm_swiglu_opt.cpp \
+        moe/moe_gather.cpp \
+        moe/moe_mask_gen.cpp \
+        moe/moe_router_fused_opt.cpp \
+        moe/moe_scatter_reduction_opt.cpp \
+        moe/moe_scatter_reduction_ref.cpp \
+        qsa_indexer/paged_qsa_indexer.cpp \
+        qsa_indexer/qsa_indexer.cpp \
+        sdpa/paged_attention_opt.cpp \
+        sdpa/sdpa_opt.cpp \
+        sdpa/sdpa_ref.cpp \
+        sparse_attention/sparse_pa.cpp \
+        sparse_attention/sparse_sdpa.cpp
+    do
+        sycl_fallback_targets+=("$ocl_v2_dir/$CMAKE_BUILD_TYPE/$source.o")
+    done
+    runtime_dir=src/plugins/intel_gpu/runtime/CMakeFiles/openvino_intel_gpu_runtime.dir
+    sycl_fallback_targets+=("$runtime_dir/$CMAKE_BUILD_TYPE/sycl/intel/sycl_kernel_builder.cpp.o")
+
+    # Bypass the sccache launcher for the rest of the build. It still runs IntelLLVM
+    # preprocessing on hits, outside the Firebuild process tree.
+    mkdir "$trial/direct-launcher"
+    printf '%s\n' '#!/bin/sh' 'exec "$@"' > "$trial/direct-launcher/sccache"
+    chmod +x "$trial/direct-launcher/sccache"
 fi
 
 mkdir "$trial/input" "$trial/cold"
