@@ -3,6 +3,7 @@
 //
 
 #include "utils.hpp"
+#include "intel_gpu/primitives/fully_connected.hpp"
 
 #include <oneapi/dnnl/dnnl_debug.h>
 
@@ -128,23 +129,46 @@ int64_t get_compressed_weights_rank(const layout& weights_layout) {
     return std::max<int64_t>(2, rank);
 }
 
-int64_t get_ngroups(const layout& weights_layout, const layout& compressed_layout, bool weights_transposed) {
-    const auto weights_rank = get_compressed_weights_rank(weights_layout);
-    const auto ifm_dim_idx = weights_transposed ? (weights_rank - 1) : (weights_rank - 2);
-    const auto oc_dim_idx = weights_transposed ? (weights_rank - 2) : (weights_rank - 1);
-    const auto ifm = std::max<int64_t>(1, weights_layout.get_dim(ifm_dim_idx));
-    const auto oc = std::max<int64_t>(1, weights_layout.get_dim(oc_dim_idx));
-    const auto batch = std::max<int64_t>(1, static_cast<int64_t>(weights_layout.count()) / (ifm * oc));
-    return std::max<int64_t>(1, static_cast<int64_t>(compressed_layout.count()) / (oc * batch));
-}
-
-std::pair<int64_t, int64_t> get_scale_groups(const layout& weights_layout,
-                                             const layout& scale_layout,
-                                             bool weights_transposed) {
-    const auto weights_rank = get_compressed_weights_rank(weights_layout);
-    const int64_t ifm = weights_layout.get_dim(weights_transposed ? weights_rank - 1 : weights_rank - 2);
-    const int64_t ngroups = get_ngroups(weights_layout, scale_layout, weights_transposed);
-    return {ngroups, ifm / ngroups};
+fc_decompression_params get_fc_decompression_params(const fully_connected& fc,
+                                                    const layout& weights,
+                                                    const layout& param,
+                                                    bool param_transposed,
+                                                    bool new_shape_infer) {
+    const auto k_size = weights.get_dim(fc.weights_rank - (fc.weights_transposed ? 1 : 2));
+    if (param.count() == 1) {
+        return {1, k_size, 0, false};
+    }
+    const auto& shape = param.get_partial_shape();
+    const size_t rank = std::min(fc.weights_rank, shape.size());
+    const size_t extra = shape.size() - rank;
+    const auto unit = [](const ov::Dimension& dim) { return dim == 1; };
+    const bool leading_ones = std::all_of(shape.begin(), shape.begin() + extra, unit);
+    const bool trailing_ones = std::all_of(shape.begin() + rank, shape.end(), unit);
+    const bool legacy_padded = !new_shape_infer && param.format != format::any && shape.size() == param.format.dimension();
+    const size_t base = ((!legacy_padded && leading_ones) || !trailing_ones) ? extra : 0;
+    const auto channels = weights.get_dim(fc.weights_rank - (fc.weights_transposed ? 2 : 1));
+    const auto batches = fc.weights_rank > 2 ? weights.get_dim(fc.weights_rank - 3) : 1;
+    const bool shared_channels = rank >= 2 && channels > 1 && param.get_dim(base + rank - (param_transposed ? 2 : 1)) == 1;
+    const bool shared_batches = batches > 1 && (rank < 3 || param.get_dim(base + rank - 3) == 1);
+    int64_t group_count = 1;
+    if (!shared_channels && !shared_batches) {
+        group_count = static_cast<int64_t>(param.count()) / std::max<int64_t>(1, channels * batches);
+    } else if (rank >= 2) {
+        group_count = param.get_dim(base + rank - (param_transposed ? 1 : 2));
+    }
+    const auto ngroups = std::max<int64_t>(1, group_count);
+    const int per_oc = 1 << (fc.input_size - 1);
+    if (ngroups == 1 && !shared_channels && (batches == 1 || shared_batches)) {
+        return {1, k_size, per_oc, false};
+    }
+    int mask = (1 << fc.input_size) - 1;
+    if (shared_channels) {
+        mask &= ~per_oc;
+    }
+    if (shared_batches) {
+        mask &= ~(1 << (fc.input_size - fc.weights_rank));
+    }
+    return {ngroups, k_size / ngroups, mask, true};
 }
 
 bool is_supported_scale_group(int64_t ngroups, int64_t group_size) {
@@ -394,7 +418,7 @@ public:
     }
 
     // Preserves the original tensor rank during conversion. cldnn::layout only supports 4D to 6D tensors.
-    // If it's a blocked format or grouped format, a 4D tensor cannot be converted to 3D, so it must be set by the caller.
+    // A blocked format keeps 4D without it; other formats with no 3D entry (e.g. grouped ones) need it set by the caller.
     MemoryDescriptorBuilder& keep_rank() {
         _keep_rank = true;
         return *this;
@@ -489,6 +513,9 @@ private:
                     fmt_tag = it->second;
                 } else if (_layout.format == cldnn::format::custom) {
                     fmt_tag = dnnl::memory::format_tag::any;
+                } else if (cldnn::format::is_blocked(_layout.format)) {
+                    // format_map_cldnn_4d_to_onednn_3d has no blocked format: keep the 4D dims, as keep_rank() does
+                    dims = convert_tensor(_layout.get_tensor(), cldnn::format::dimension(_layout.format), cldnn::format::is_grouped(_layout.format));
                 } else {
                     OPENVINO_THROW("[GPU] Unexpected layout format " + _layout.to_short_string());
                 }

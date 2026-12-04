@@ -2,36 +2,127 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include "intel_gpu/primitives/activation.hpp"
-#include "intel_gpu/primitives/crop.hpp"
-#include "intel_gpu/primitives/eltwise.hpp"
-#include "intel_gpu/primitives/reshape.hpp"
-#include "intel_gpu/primitives/softmax.hpp"
-#include "intel_gpu/primitives/tile.hpp"
-#include "intel_gpu/runtime/internal_properties.hpp"
-#include "intel_gpu/runtime/layout.hpp"
-#include "openvino/core/partial_shape.hpp"
-#include "test_utils.h"
-#include "random_generator.hpp"
-#include "network_test.h"
-#include <intel_gpu/runtime/utils.hpp>
-#include <intel_gpu/primitives/input_layout.hpp>
-#include "intel_gpu/primitives/fully_connected.hpp"
-#include <intel_gpu/primitives/quantize.hpp>
+#include <cmath>
 #include <intel_gpu/primitives/data.hpp>
+#include <intel_gpu/primitives/input_layout.hpp>
+#include <intel_gpu/primitives/quantize.hpp>
+#include <intel_gpu/runtime/utils.hpp>
 
-#include "intel_gpu/runtime/compilation_context.hpp"
 #include "fully_connected_inst.h"
 #include "intel_gpu/plugin/remote_context.hpp"
 #include "intel_gpu/plugin/transformations_pipeline.hpp"
-
+#include "intel_gpu/primitives/activation.hpp"
+#include "intel_gpu/primitives/crop.hpp"
+#include "intel_gpu/primitives/eltwise.hpp"
+#include "intel_gpu/primitives/fully_connected.hpp"
+#include "intel_gpu/primitives/reshape.hpp"
+#include "intel_gpu/primitives/softmax.hpp"
+#include "intel_gpu/primitives/tile.hpp"
+#include "intel_gpu/runtime/compilation_context.hpp"
+#include "intel_gpu/runtime/internal_properties.hpp"
+#include "intel_gpu/runtime/layout.hpp"
+#include "network_test.h"
+#include "openvino/core/partial_shape.hpp"
 #include "openvino/op/ops.hpp"
 #include "openvino/runtime/core.hpp"
-
-#include <cmath>
+#include "primitive_inst_test_helper.h"
+#include "random_generator.hpp"
+#include "test_utils.h"
 
 using namespace cldnn;
 using namespace ::tests;
+
+namespace {
+void test_runtime_weights_lru_buffer(bool large_buffer, bool is_caching_test) {
+    auto& engine = get_test_engine();
+    const layout input_layout_value{ov::PartialShape{1, 32}, data_types::f32, format::bfyx};
+    const layout weights_layout{ov::PartialShape{64, 32}, data_types::f32, format::bfyx};
+    auto input = engine.allocate_memory(input_layout_value);
+    auto weights = engine.allocate_memory(weights_layout);
+    set_values(input, std::vector<float>(32, 1.f));
+    set_values(weights, std::vector<float>(64 * 32, 1.f));
+    topology topology{input_layout("input", {ov::PartialShape{ov::Dimension(1, 10), 32}, data_types::f32, format::bfyx}),
+                      input_layout("weights", weights_layout),
+                      fully_connected("fc", input_info("input"), "weights")};
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(
+        ov::intel_gpu::allow_new_shape_infer(true),
+        ov::intel_gpu::use_onednn(false),
+        ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{{"fc", {format::bfyx, "fully_connected_gpu_bf_tiled", impl_types::ocl}}}));
+    // An internal program keeps weights reordering in FC instead of inserting a preceding Reorder.
+    auto prog = program::build_program(engine, topology, config, true);
+    if (is_caching_test) {
+        membuf buffer;
+        {
+            std::ostream output(&buffer);
+            BinaryOutputBuffer ob(output);
+            ob.set_stream(get_test_stream_ptr().get());
+            prog->save(ob);
+        }
+        {
+            std::istream input(&buffer);
+            BinaryInputBuffer ib(input, engine);
+            prog = std::make_shared<program>(engine, config);
+            prog->load(ib);
+        }
+    }
+    auto network = std::make_shared<cldnn::network>(prog, true, true);
+    network->set_input_data("input", input);
+    network->set_input_data("weights", weights);
+    network->execute().at("fc").get_memory();
+    auto inst = network->get_primitive("fc");
+    ASSERT_TRUE(inst->get_impl()->is_dynamic());
+    ASSERT_NE(inst->get_impl()->get_weights_reorder_kernel_params(), nullptr);
+    const auto expected_layout = inst->get_impl_params()->weights_layout.value();
+    ASSERT_EQ(inst->dep_memory_ptr(1)->buffer_ptr(), weights->buffer_ptr());
+    ASSERT_FALSE(weights->get_layout().compatible(expected_layout));
+    ASSERT_NE(PrimitiveInstTestHelper::get_cached_weights(inst, expected_layout), nullptr);
+
+    const auto storage_layout = expected_layout.clone_with_other_shape(ov::PartialShape{128, 32});
+    auto storage = engine.allocate_memory(storage_layout);
+    ASSERT_GE(storage->size(), expected_layout.bytes_count());
+    const auto cached_layout = large_buffer ? storage_layout : expected_layout.clone_with_other_shape(ov::PartialShape{1, 1});
+    // Keep backing storage large enough to run the old condition safely; the cached view exposes the tested capacity.
+    auto lru_memory = engine.reinterpret_buffer(*storage, cached_layout);
+    if (large_buffer) {
+        ASSERT_GE(lru_memory->size(), expected_layout.bytes_count());
+    } else {
+        ASSERT_LT(lru_memory->size(), expected_layout.bytes_count());
+    }
+    // Runtime-only weights give this network a one-entry cache. Evict the reordered layout.
+    PrimitiveInstTestHelper::cache_weights(inst, lru_memory);
+    ASSERT_EQ(PrimitiveInstTestHelper::get_cached_weights(inst, expected_layout), nullptr);
+    set_values(weights, std::vector<float>(64 * 32, 2.f));
+    // Check the allocation before execution can switch to an asynchronously compiled implementation.
+    PrimitiveInstTestHelper::update_weights(inst);
+    auto reordered = PrimitiveInstTestHelper::get_cached_weights(inst, expected_layout);
+    ASSERT_NE(reordered, nullptr);
+    EXPECT_GE(reordered->size(), expected_layout.bytes_count());
+    EXPECT_EQ(reordered->buffer_ptr() == lru_memory->buffer_ptr(), large_buffer);
+    auto output = network->execute().at("fc").get_memory();
+    mem_lock<float, mem_lock_type::read> result(output, get_test_stream());
+    ASSERT_EQ(result.size(), 64u);
+    for (size_t i = 0; i < result.size(); ++i) {
+        EXPECT_FLOAT_EQ(result[i], 64.f);
+    }
+}
+}  // namespace
+
+TEST(fully_connected_gpu, runtime_weights_lru_undersized_view) {
+    test_runtime_weights_lru_buffer(false, false);
+}
+
+TEST(fully_connected_gpu, runtime_weights_lru_large_buffer) {
+    test_runtime_weights_lru_buffer(true, false);
+}
+
+TEST(fully_connected_gpu, runtime_weights_lru_undersized_view_cached) {
+    test_runtime_weights_lru_buffer(false, true);
+}
+
+TEST(fully_connected_gpu, runtime_weights_lru_large_buffer_cached) {
+    test_runtime_weights_lru_buffer(true, true);
+}
 
 TEST(fully_connected_gpu, dynamic_byxf) {
     auto& engine = get_test_engine();
@@ -3282,6 +3373,127 @@ void test_compressed_int4_scale_dynamic_batch_gemv(bool is_caching_test,
         }
     }
 
+    void test_compressed_int8_broadcast_scale_zp(bool transpose_parameters,
+                                                 int64_t ofm,
+                                                 bool rank_2_input = false,
+                                                 bool expect_non_reference_kernel = false) {
+        auto& engine = get_test_engine();
+        if (!engine.get_device_info().supports_immad) {
+            GTEST_SKIP() << "The test requires the oneDNN IMMAD FC implementation.";
+        }
+
+        constexpr int64_t ifm = 32;
+        constexpr int64_t groups = 2;
+        const ov::PartialShape param_shape = transpose_parameters ? ov::PartialShape{1, groups} : ov::PartialShape{groups, 1};
+
+        const ov::PartialShape input_shape = rank_2_input ? ov::PartialShape{2, ifm} : ov::PartialShape{1, 2, ifm};
+        auto input_mem = engine.allocate_memory({ input_shape, data_types::f16, format::bfyx });
+        auto weights_mem = engine.allocate_memory({ {ofm, ifm}, data_types::u8, format::bfyx });
+        auto scale_mem = engine.allocate_memory({ param_shape, data_types::f16, format::bfyx });
+        auto zp_mem = engine.allocate_memory({ param_shape, data_types::u8, format::bfyx });
+        set_values<ov::float16>(input_mem, std::vector<ov::float16>(2 * ifm, ov::float16(1.0f)));
+        set_values<uint8_t>(weights_mem, std::vector<uint8_t>(ofm * ifm, 3));
+        set_values<ov::float16>(scale_mem, {2.0f, 3.0f});
+        set_values<uint8_t>(zp_mem, {1, 2});
+
+        topology topology(
+            input_layout("input", input_mem->get_layout()),
+            data("weights", weights_mem),
+            input_layout("scale", scale_mem->get_layout()),
+            input_layout("zp", zp_mem->get_layout()),
+            fully_connected("fc_prim",
+                            input_info("input"),
+                            "weights",
+                            "",
+                            "scale",
+                            "zp",
+                            data_types::f16,
+                            rank_2_input ? 2 : 3,
+                            2,
+                            true,
+                            transpose_parameters,
+                            transpose_parameters));
+
+        auto config = get_test_default_config(engine);
+        config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+        config.set_property(ov::intel_gpu::optimize_data(true));
+        network network(engine, topology, config);
+        network.set_input_data("input", input_mem);
+        network.set_input_data("scale", scale_mem);
+        network.set_input_data("zp", zp_mem);
+        const auto fc_impl = network.get_primitive("fc_prim")->get_impl();
+        ASSERT_TRUE(fc_impl->is_onednn());
+        if (expect_non_reference_kernel) {
+            EXPECT_EQ(fc_impl->get_kernel_name().find("ref"), std::string::npos) << "oneDNN kernel: " << fc_impl->get_kernel_name();
+        }
+
+        auto outputs = network.execute();
+        auto output_mem = outputs.at("fc_prim").get_memory();
+        cldnn::mem_lock<ov::float16, mem_lock_type::read> output_ptr(output_mem, get_test_stream());
+        const auto expected_output_shape = rank_2_input ? ov::PartialShape{2, ofm} : ov::PartialShape{1, 2, ofm};
+        ASSERT_EQ(expected_output_shape, output_mem->get_layout().get_partial_shape());
+
+        for (size_t i = 0; i < output_ptr.size(); ++i) {
+            EXPECT_NEAR(static_cast<float>(output_ptr[i]), 112.0f, 1e-2f) << "i = " << i;
+        }
+    }
+
+    void test_compressed_int8_batched_broadcast_scale_zp(int64_t batch, int64_t ofm) {
+        auto& engine = get_test_engine();
+        if (!engine.get_device_info().supports_immad) {
+            GTEST_SKIP() << "The test requires the oneDNN IMMAD FC implementation.";
+        }
+
+        constexpr int64_t ifm = 64;
+        constexpr int64_t scale_groups = 4;
+        constexpr int64_t zp_groups = 2;
+
+        auto input_mem = engine.allocate_memory({ {batch, 2, ifm}, data_types::f16, format::bfyx });
+        auto weights_mem = engine.allocate_memory({ {batch, ofm, ifm}, data_types::u8, format::bfyx });
+        auto scale_mem = engine.allocate_memory({ {1, 1, scale_groups}, data_types::f16, format::bfyx });
+        auto zp_mem = engine.allocate_memory({ {1, 1, zp_groups}, data_types::u8, format::bfyx });
+        set_values<ov::float16>(input_mem, std::vector<ov::float16>(batch * 2 * ifm, ov::float16(1.0f)));
+        set_values<uint8_t>(weights_mem, std::vector<uint8_t>(batch * ofm * ifm, 3));
+        set_values<ov::float16>(scale_mem, {2.0f, 3.0f, 4.0f, 5.0f});
+        set_values<uint8_t>(zp_mem, {1, 2});
+
+        topology topology(
+            input_layout("input", input_mem->get_layout()),
+            data("weights", weights_mem),
+            input_layout("scale", scale_mem->get_layout()),
+            input_layout("zp", zp_mem->get_layout()),
+            fully_connected("fc_prim",
+                            input_info("input"),
+                            "weights",
+                            "",
+                            "scale",
+                            "zp",
+                            data_types::f16,
+                            3,
+                            3,
+                            true,
+                            true,
+                            true));
+
+        auto config = get_test_default_config(engine);
+        config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+        config.set_property(ov::intel_gpu::optimize_data(true));
+        network network(engine, topology, config);
+        network.set_input_data("input", input_mem);
+        network.set_input_data("scale", scale_mem);
+        network.set_input_data("zp", zp_mem);
+        ASSERT_TRUE(network.get_primitive("fc_prim")->get_impl()->is_onednn());
+
+        auto outputs = network.execute();
+        auto output_mem = outputs.at("fc_prim").get_memory();
+        cldnn::mem_lock<ov::float16, mem_lock_type::read> output_ptr(output_mem, get_test_stream());
+        ASSERT_EQ((ov::PartialShape{batch, 2, ofm}), output_mem->get_layout().get_partial_shape());
+
+        for (size_t i = 0; i < output_ptr.size(); ++i) {
+            EXPECT_NEAR(static_cast<float>(output_ptr[i]), 304.0f, 1e-2f) << "i = " << i;
+        }
+    }
+
     void test_compressed_int8_parameter_scale_zp(bool is_per_group, bool transpose_scale_zp) {
         auto& engine = get_test_engine();
 
@@ -5355,28 +5567,26 @@ TEST(fully_connected_3d_onednn_gpu, no_biases_int8) {
     }
 }
 
-class fully_connected_onednn_expert_zero_points_test
-    : public testing::TestWithParam<std::tuple<int64_t, bool, bool, int64_t>> {};
+class fully_connected_onednn_expert_zero_points_test : public testing::TestWithParam<std::tuple<int64_t, bool, bool, std::pair<int64_t, int64_t>>> {};
 
 TEST_P(fully_connected_onednn_expert_zero_points_test, per_expert_per_channel) {
     auto& engine = get_test_engine();
     if (!engine.get_device_info().supports_immad)
         GTEST_SKIP() << "oneDNN compressed FC requires IMMAD support.";
 
-    const auto [experts, transpose_b_param, is_caching_test, group_per_channel] = GetParam();
+    const auto [experts, transpose_b_param, is_caching_test, decompression_groups] = GetParam();
+    const auto scale_groups = decompression_groups.first;
+    const auto zero_point_groups = decompression_groups.second;
     constexpr int64_t tokens = 2;
     constexpr int64_t ofm = 16;
     constexpr int64_t ifm = 64;
-    const auto scale_groups = group_per_channel;
-    const auto scale_group_size = ifm / scale_groups;
+    const auto zero_point_group_size = ifm / zero_point_groups;
     const size_t weights_rank = experts == 1 ? 2 : 3;
     const auto weights_shape = experts == 1 ? ov::PartialShape{ofm, ifm}
                                            : ov::PartialShape{experts, ofm, ifm};
     const auto zp_shape = experts == 1
-                                  ? (transpose_b_param ? ov::PartialShape{ofm, scale_groups}
-                                                      : ov::PartialShape{scale_groups, ofm})
-                                  : (transpose_b_param ? ov::PartialShape{experts, ofm, scale_groups}
-                                                       : ov::PartialShape{experts, scale_groups, ofm});
+                              ? (transpose_b_param ? ov::PartialShape{ofm, zero_point_groups} : ov::PartialShape{zero_point_groups, ofm})
+                              : (transpose_b_param ? ov::PartialShape{experts, ofm, zero_point_groups} : ov::PartialShape{experts, zero_point_groups, ofm});
     const auto scale_shape = experts == 1
                                  ? (transpose_b_param ? ov::PartialShape{ofm, scale_groups}
                                                       : ov::PartialShape{scale_groups, ofm})
@@ -5390,14 +5600,14 @@ TEST_P(fully_connected_onednn_expert_zero_points_test, per_expert_per_channel) {
     set_values<ov::float16>(input, std::vector<ov::float16>(experts * tokens * ifm, ov::float16(1.0f)));
     set_values<uint8_t>(weights, std::vector<uint8_t>(experts * ofm * ifm, 9));
     set_values<ov::float16>(scale, std::vector<ov::float16>(experts * ofm * scale_groups, ov::float16(1.0f)));
-    std::vector<uint8_t> zp_values(experts * ofm * scale_groups);
+    std::vector<uint8_t> zp_values(experts * ofm * zero_point_groups);
     const bool transpose_zp_layout = transpose_b_param;
     const auto zp_idx = [=](int64_t expert, int64_t group, int64_t oc) {
-        return transpose_zp_layout ? static_cast<size_t>(expert * ofm * scale_groups + oc * scale_groups + group)
-                                   : static_cast<size_t>(expert * scale_groups * ofm + group * ofm + oc);
+        return transpose_zp_layout ? static_cast<size_t>(expert * ofm * zero_point_groups + oc * zero_point_groups + group)
+                                   : static_cast<size_t>(expert * zero_point_groups * ofm + group * ofm + oc);
     };
     for (int64_t expert = 0; expert < experts; ++expert) {
-        for (int64_t group = 0; group < scale_groups; ++group) {
+        for (int64_t group = 0; group < zero_point_groups; ++group) {
             for (int64_t oc = 0; oc < ofm; ++oc) {
                 zp_values[zp_idx(expert, group, oc)] = static_cast<uint8_t>((expert + group + oc) % 8);
             }
@@ -5429,8 +5639,8 @@ TEST_P(fully_connected_onednn_expert_zero_points_test, per_expert_per_channel) {
             for (int64_t oc = 0; oc < ofm; ++oc) {
                 const auto idx = (expert * tokens + token) * ofm + oc;
                 float expected = 0.0f;
-                for (int64_t group = 0; group < scale_groups; ++group) {
-                    expected += static_cast<float>(scale_group_size * (9 - zp_values[zp_idx(expert, group, oc)]));
+                for (int64_t group = 0; group < zero_point_groups; ++group) {
+                    expected += static_cast<float>(zero_point_group_size * (9 - zp_values[zp_idx(expert, group, oc)]));
                 }
                 EXPECT_FLOAT_EQ(static_cast<float>(result[idx]), expected)
                     << "expert=" << expert << ", token=" << token << ", oc=" << oc;
@@ -5444,7 +5654,7 @@ INSTANTIATE_TEST_SUITE_P(smoke,
                          testing::Combine(testing::Values(int64_t{1}, int64_t{64}),
                                           testing::Bool(),
                                           testing::Bool(),
-                                          testing::Values(int64_t{1}, int64_t{2})));
+                                          testing::ValuesIn(std::vector<std::pair<int64_t, int64_t>>{{1, 1}, {2, 2}, {1, 4}, {4, 1}})));
 
 // Rounds the values to what the given data type can hold, so that the reference uses the same inputs as the GPU.
 static std::vector<float> round_to_data_type(std::vector<float> values, data_types dt) {
@@ -6527,6 +6737,91 @@ TEST_F(fully_connected_gpu_tests, compressed_int8_transpose_scale_zp) {
     this->test_compressed_int8_transpose_scale_zp(true);
 }
 
+#ifdef ENABLE_ONEDNN_FOR_GPU
+TEST_F(fully_connected_gpu_tests, compressed_int8_broadcast_scale_zp) {
+    this->test_compressed_int8_broadcast_scale_zp(false, 3);
+}
+
+TEST_F(fully_connected_gpu_tests, compressed_int8_per_channel_leading_batch) {
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_immad) {
+        GTEST_SKIP() << "The test requires the oneDNN IMMAD FC implementation.";
+    }
+
+    for (const bool singleton_k : {false, true}) {
+        const int64_t channels = singleton_k ? 3 : 4;
+        const int64_t features = singleton_k ? 1 : 64;
+        const int64_t batches = singleton_k ? 3 : 1;
+        const ov::PartialShape weight_shape = singleton_k ? ov::PartialShape{batches, channels, features}
+                                                          : ov::PartialShape{channels, features};
+        for (const bool transposed : {false, true}) {
+            SCOPED_TRACE(::testing::Message() << "singleton_k=" << singleton_k << ", transposed=" << transposed);
+            const ov::PartialShape param_shape = transposed ? ov::PartialShape{1, channels, 1} : ov::PartialShape{1, 1, channels};
+            auto input = engine.allocate_memory({{batches, 2, features}, data_types::f16, format::bfyx});
+            auto weights = engine.allocate_memory({weight_shape, data_types::u8, format::bfyx});
+            auto scale = engine.allocate_memory({param_shape, data_types::f16, format::bfyx});
+            auto zp = engine.allocate_memory({param_shape, data_types::u8, format::bfyx});
+            std::vector<ov::float16> scales;
+            std::vector<uint8_t> zero_points;
+            for (int64_t channel = 0; channel < channels; ++channel) {
+                scales.emplace_back(static_cast<float>(channel + 1));
+                zero_points.push_back(static_cast<uint8_t>(channel));
+            }
+            set_values(input, std::vector<ov::float16>(batches * 2 * features, ov::float16(1.0f)));
+            set_values(weights, std::vector<uint8_t>(weights->get_layout().count(), 8));
+            set_values(scale, scales);
+            set_values(zp, zero_points);
+            topology topo(input_layout("input", input->get_layout()), data("weights", weights), data("scale", scale), data("zp", zp),
+                          fully_connected("fc", input_info("input"), "weights", "", "scale", "zp", data_types::f16,
+                                          3, weight_shape.size(), true, transposed, transposed));
+            auto config = get_test_default_config(engine);
+            config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+            config.set_property(ov::intel_gpu::force_implementations(
+                ov::intel_gpu::ImplForcingMap{{"fc", {format::bfyx, "", impl_types::onednn}}}));
+            network net(engine, topo, config);
+            net.set_input_data("input", input);
+            ASSERT_TRUE(net.get_primitive("fc")->get_impl()->is_onednn());
+            auto output = net.execute().at("fc").get_memory();
+            cldnn::mem_lock<ov::float16, mem_lock_type::read> values(output, get_test_stream());
+            ASSERT_EQ(values.size(), static_cast<size_t>(batches * 2 * channels));
+            for (size_t index = 0; index < values.size(); ++index) {
+                const auto channel = index % channels;
+                const auto expected = static_cast<float>(features * (8 - zero_points[channel])) * static_cast<float>(scales[channel]);
+                EXPECT_FLOAT_EQ(expected, static_cast<float>(values[index])) << "index=" << index;
+            }
+        }
+    }
+}
+
+TEST_F(fully_connected_gpu_tests, compressed_int8_broadcast_scale_zp_transposed) {
+    this->test_compressed_int8_broadcast_scale_zp(true, 3);
+}
+
+TEST_F(fully_connected_gpu_tests, compressed_int8_single_output_scale_zp) {
+    this->test_compressed_int8_broadcast_scale_zp(false, 1);
+}
+
+TEST_F(fully_connected_gpu_tests, compressed_int8_single_output_scale_zp_transposed) {
+    this->test_compressed_int8_broadcast_scale_zp(true, 1);
+}
+
+TEST_F(fully_connected_gpu_tests, compressed_int8_single_output_scale_zp_rank2) {
+    this->test_compressed_int8_broadcast_scale_zp(false, 1, true, true);
+}
+
+TEST_F(fully_connected_gpu_tests, compressed_int8_batched_broadcast_scale_zp_different_groups) {
+    this->test_compressed_int8_batched_broadcast_scale_zp(2, 3);
+}
+
+TEST_F(fully_connected_gpu_tests, compressed_int8_batched_single_output_scale_zp) {
+    this->test_compressed_int8_batched_broadcast_scale_zp(2, 1);
+}
+
+TEST_F(fully_connected_gpu_tests, compressed_int8_singleton_batch_scale_zp) {
+    this->test_compressed_int8_batched_broadcast_scale_zp(1, 3);
+}
+#endif  // ENABLE_ONEDNN_FOR_GPU
+
 TEST_F(fully_connected_gpu_tests, compressed_int8_parameter_scale_zp_per_channel) {
     this->test_compressed_int8_parameter_scale_zp(false, false);
 }
@@ -7506,7 +7801,8 @@ std::ostream& operator<<(std::ostream& os, const ternary_fc_params& p) {
 
 bool ternocl_int2_supported(engine& engine) {
     const auto& info = engine.get_device_info();
-    return engine.runtime_type() == runtime_types::ocl && info.arch >= gpu_arch::xe2 && info.supports_immad;
+    const auto runtime = engine.runtime_type();
+    return (runtime == runtime_types::ocl || runtime == runtime_types::ze) && info.arch >= gpu_arch::xe2 && info.supports_immad;
 }
 
 // Normalised Sylvester H_1024 applied to s * x, per 1024-wide block of every row.
@@ -7759,6 +8055,27 @@ TEST(fully_connected_gpu_ternocl_int2_cached, static_int8_prefill_bias) {
     if (!ternocl_int2_supported(get_test_engine()))
         GTEST_SKIP();
     fully_connected_gpu_ternocl_int2::run(ternary_fc_params{20, 256, 1024, ternary_epilogue::bias, false, true, false}, false, {20}, true);
+}
+
+// fwht, quant and int8_gemm: the active stages are not in declaration order.
+TEST(fully_connected_gpu_ternocl_int2_cached, static_hadamard_int8_prefill) {
+    if (!ternocl_int2_supported(get_test_engine()))
+        GTEST_SKIP();
+    fully_connected_gpu_ternocl_int2::run(ternary_fc_params{40, 256, 1024, ternary_epilogue::none, false, true, true}, false, {40}, true);
+}
+
+// A dynamic impl with int8 prefill switches between the GEMV stage (M <= 8) and quant + int8 GEMM
+// (M > 8, one GEMM per M band), which also changes its scratch buffers.
+TEST(fully_connected_gpu_ternocl_int2_cached, dynamic_int8_prefill) {
+    if (!ternocl_int2_supported(get_test_engine()))
+        GTEST_SKIP();
+    fully_connected_gpu_ternocl_int2::run(ternary_fc_params{1, 256, 1024, ternary_epilogue::none, false, true, false}, true, {1, 8, 9, 20, 40, 70, 4, 1}, true);
+}
+
+TEST(fully_connected_gpu_ternocl_int2_cached, dynamic_hadamard_int8_prefill) {
+    if (!ternocl_int2_supported(get_test_engine()))
+        GTEST_SKIP();
+    fully_connected_gpu_ternocl_int2::run(ternary_fc_params{1, 256, 1024, ternary_epilogue::none, false, true, true}, true, {1, 8, 9, 20, 40, 70, 4, 1}, true);
 }
 
 // Two FCs on one weight constant: both run the TernOCL impl on the same packed weights.
