@@ -1180,7 +1180,7 @@ TEST_P(NPUVMRuntimeCAPITest, ExecuteCompiledModelWithCmdQueueConfig_v2) {
     destroyMemRefs(outputArgs);
 }
 
-const std::vector<std::string> devices = {ov::test::utils::getTestsDeviceFromPlatformEnvironment()};
+const std::vector<std::string> devices = {ov::test::utils::DEVICE_NPU};
 
 const std::vector<std::string> interpreterModels = {
         // E#214461: Temporarily disabled because IR is unavailable in CI environment.

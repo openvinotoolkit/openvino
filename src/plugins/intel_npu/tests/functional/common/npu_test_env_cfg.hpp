@@ -61,8 +61,6 @@ private:
 
 std::string getTestsDeviceNameFromEnvironmentOr(const std::string& instead);
 std::string getTestsPlatformFromEnvironmentOr(const std::string& instead);
-// Returns "NPU.<platform>" from IE_NPU_TESTS_PLATFORM, or "NPU" (plugin auto-detection) when it is not set.
-std::string getTestsDeviceFromPlatformEnvironment();
 
 std::string getDeviceNameTestCase(const std::string& str);
 std::string getDeviceName();

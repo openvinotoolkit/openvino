@@ -1448,7 +1448,7 @@ TEST_P(InferWithDefaultHostCompileTests, CompileDynamicModelWithNoHostCompileMod
 }  // namespace test
 }  // namespace ov
 
-const std::vector<std::string> devices = {ov::test::utils::getTestsDeviceFromPlatformEnvironment()};
+const std::vector<std::string> devices = {ov::test::utils::DEVICE_NPU};
 
 const std::vector<ov::AnyMap> configs = {
     {

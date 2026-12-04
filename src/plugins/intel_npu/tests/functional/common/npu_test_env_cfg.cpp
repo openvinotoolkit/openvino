@@ -216,12 +216,6 @@ std::string getTestsPlatformFromEnvironmentOr(const std::string& instead) {
                : instead;
 }
 
-std::string getTestsDeviceFromPlatformEnvironment() {
-    const std::string device = ov::test::utils::DEVICE_NPU;
-    const auto platform = ov::intel_npu::Platform::standardize(getTestsPlatformFromEnvironmentOr(device));
-    return platform.empty() ? device : device + "." + platform;
-}
-
 std::string getDeviceNameTestCase(const std::string& str) {
     ov::DeviceIDParser parser = ov::DeviceIDParser(str);
     return parser.get_device_name() + parser.get_device_id();

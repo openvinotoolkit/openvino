@@ -845,7 +845,7 @@ TEST_P(InferWithHostCompileMultithreadTests, MT_CompileAndInferOverlap) {
     }
 }
 
-const std::vector<std::string> mtDevices = {ov::test::utils::getTestsDeviceFromPlatformEnvironment()};
+const std::vector<std::string> mtDevices = {ov::test::utils::DEVICE_NPU};
 
 const std::vector<ov::AnyMap> mtConfigs = {
     {
