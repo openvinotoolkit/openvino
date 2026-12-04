@@ -1009,31 +1009,46 @@ TEST(NPUWConvertSparseAttentionToDense, ComposedIndexerAndAttentionFollowTheSpar
 // The pyramid attention rewrites a folded context length in a Broadcast target to 1, which is valid for the
 // BIDIRECTIONAL mode only (a NUMPY Broadcast of an input dimension S to 1 fails). The head repeats that feed the SDPA
 // (the key, the value and, for several selection heads, the mask) carry the context length and must not use the NUMPY
-// mode.
-TEST(NPUWConvertSparseAttentionToDense, ContextLengthBroadcastsAreBidirectional) {
-    for (const size_t selection_heads : {size_t{1}, size_t{2}}) {
-        SCOPED_TRACE("selection heads " + std::to_string(selection_heads));
-        auto model = build_explicit_model(selection_heads, Tail::None);
-        ASSERT_TRUE(ov::npuw::ConvertSparseAttentionToDense(kSeq).run_on_model(model));
-        std::shared_ptr<ov::Node> sdpa;
-        for (const auto& node : model->get_ordered_ops()) {
-            if (node->get_friendly_name() == "qsa/attention/npuw_dense_sdpa") {
-                sdpa = node;
-            }
-        }
-        ASSERT_NE(sdpa, nullptr);
-        for (const size_t input : {size_t{1}, size_t{2}, size_t{3}}) {
-            // a single selection head broadcasts the mask inside the SDPA
-            if (input == 3 && selection_heads == 1) {
-                continue;
-            }
-            SCOPED_TRACE("SDPA input " + std::to_string(input));
-            const auto reshape = sdpa->input_value(input).get_node_shared_ptr();
-            ASSERT_EQ(std::string(reshape->get_type_name()), "Reshape");
-            const auto broadcast =
-                ov::as_type_ptr<ov::op::v3::Broadcast>(reshape->input_value(0).get_node_shared_ptr());
-            ASSERT_NE(broadcast, nullptr);
-            EXPECT_EQ(broadcast->get_broadcast_spec().m_type, ov::op::BroadcastType::BIDIRECTIONAL);
+// mode. The reference is the converted graph with those Broadcasts set to BIDIRECTIONAL explicitly.
+class NPUWConvertSparseAttentionToDenseBroadcast : public TransformationTestsF,
+                                                   public ::testing::WithParamInterface<size_t> {
+protected:
+    void SetUp() override {
+        TransformationTestsF::SetUp();
+        comparator.enable(FunctionsComparator::ATTRIBUTES);
+        manager.register_pass<ov::npuw::ConvertSparseAttentionToDense>(static_cast<uint32_t>(kSeq));
+    }
+};
+
+TEST_P(NPUWConvertSparseAttentionToDenseBroadcast, ContextLengthBroadcastsAreBidirectional) {
+    const size_t selection_heads = GetParam();
+    model = build_explicit_model(selection_heads, Tail::None);
+
+    model_ref = build_explicit_model(selection_heads, Tail::None);
+    ASSERT_TRUE(ov::npuw::ConvertSparseAttentionToDense(kSeq).run_on_model(model_ref));
+    std::shared_ptr<ov::Node> sdpa;
+    for (const auto& node : model_ref->get_ordered_ops()) {
+        if (node->get_friendly_name() == "qsa/attention/npuw_dense_sdpa") {
+            sdpa = node;
         }
     }
+    ASSERT_NE(sdpa, nullptr);
+    for (const size_t input : {size_t{1}, size_t{2}, size_t{3}}) {
+        // a single selection head broadcasts the mask inside the SDPA
+        if (input == 3 && selection_heads == 1) {
+            continue;
+        }
+        const auto reshape = sdpa->input_value(input).get_node_shared_ptr();
+        ASSERT_TRUE(ov::is_type<ov::op::v1::Reshape>(reshape)) << "SDPA input " << input;
+        const auto broadcast = ov::as_type_ptr<ov::op::v3::Broadcast>(reshape->input_value(0).get_node_shared_ptr());
+        ASSERT_NE(broadcast, nullptr) << "SDPA input " << input;
+        broadcast->set_broadcast_spec(ov::op::BroadcastModeSpec(ov::op::BroadcastType::BIDIRECTIONAL));
+    }
 }
+
+INSTANTIATE_TEST_SUITE_P(SelectionHeads,
+                         NPUWConvertSparseAttentionToDenseBroadcast,
+                         ::testing::Values(size_t{1}, size_t{2}),
+                         [](const ::testing::TestParamInfo<size_t>& info) {
+                             return std::to_string(info.param) + "SelectionHeads";
+                         });
