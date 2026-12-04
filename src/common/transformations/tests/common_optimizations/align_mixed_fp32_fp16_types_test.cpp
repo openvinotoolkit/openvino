@@ -15,6 +15,7 @@
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/random_uniform.hpp"
 #include "openvino/op/reduce_sum.hpp"
+#include "openvino/op/relu.hpp"
 #include "openvino/op/sqrt.hpp"
 #include "openvino/op/unsqueeze.hpp"
 #include "openvino/op/util/precision_sensitive_attribute.hpp"
@@ -241,11 +242,14 @@ DisabledPrecisionMap disabled_conversions_of(const shared_ptr<Node>& node) {
 // DisableConstantFolding have no equality), and the names of the nodes feeding the Results only: the disabled
 // conversions and constant folding are compared both ways, node by node, and so are the friendly names set on the
 // reference.
+// The pass runs runs() times against the same reference: a second run must not change the model.
 class AlignMixedFP32FP16TypesMarksTest : public TransformationTestsF {
 public:
     void SetUp() override {
         TransformationTestsF::SetUp();
-        manager.register_pass<pass::AlignMixedFP32FP16Types>();
+        for (size_t i = 0; i < runs(); ++i) {
+            manager.register_pass<pass::AlignMixedFP32FP16Types>();
+        }
     }
 
     void TearDown() override {
@@ -266,13 +270,36 @@ public:
             }
         }
     }
+
+protected:
+    virtual size_t runs() const = 0;
 };
 
-class AlignMixedFP32FP16TypesKeptMarkTest : public AlignMixedFP32FP16TypesMarksTest,
-                                            public WithParamInterface<KeptMark> {
+class AlignMixedFP32FP16TypesRunsTest : public AlignMixedFP32FP16TypesMarksTest, public WithParamInterface<size_t> {
 public:
-    static string getTestCaseName(const testing::TestParamInfo<KeptMark>& info) {
-        return info.param == KeptMark::NodeLocal ? "NodeLocal" : "Propagated";
+    static string getTestCaseName(const testing::TestParamInfo<size_t>& info) {
+        return "runs=" + to_string(info.param);
+    }
+
+protected:
+    size_t runs() const override {
+        return GetParam();
+    }
+};
+
+using KeptMarkParams = tuple<KeptMark, size_t>;
+
+class AlignMixedFP32FP16TypesKeptMarkTest : public AlignMixedFP32FP16TypesMarksTest,
+                                            public WithParamInterface<KeptMarkParams> {
+public:
+    static string getTestCaseName(const testing::TestParamInfo<KeptMarkParams>& info) {
+        const auto& [mark, runs] = info.param;
+        return string(mark == KeptMark::NodeLocal ? "NodeLocal" : "Propagated") + "_runs=" + to_string(runs);
+    }
+
+protected:
+    size_t runs() const override {
+        return get<1>(GetParam());
     }
 };
 
@@ -282,7 +309,7 @@ public:
 // node with the node-local form is not propagated by a later MarkSugraphsToKeepInMixedPrecision either), and an
 // unmarked Convert after it, which ConvertPrecision turns into an f32 -> f16 one.
 TEST_P(AlignMixedFP32FP16TypesKeptMarkTest, InsertsConvertsAroundKeptNode) {
-    const auto mark = GetParam();
+    const auto mark = get<0>(GetParam());
     {
         auto input_1 = make_shared<Parameter>(element::f32, Shape{1, 8});
         input_1->set_friendly_name("input_1");
@@ -319,7 +346,7 @@ TEST_P(AlignMixedFP32FP16TypesKeptMarkTest, InsertsConvertsAroundKeptNode) {
 // Adjacent nodes kept with the two mark forms, in either order (the parameter is the form of the first one): no
 // Convert between them.
 TEST_P(AlignMixedFP32FP16TypesKeptMarkTest, NoConvertBetweenKeptForms) {
-    const auto first_mark = GetParam();
+    const auto first_mark = get<0>(GetParam());
     const auto second_mark = other_mark(first_mark);
     {
         auto input_1 = make_shared<Parameter>(element::f32, Shape{1, 8});
@@ -360,13 +387,141 @@ TEST_P(AlignMixedFP32FP16TypesKeptMarkTest, NoConvertBetweenKeptForms) {
     }
 }
 
+// A kept node shares its producer with an unkept node and has two unkept consumers: the unkept node reads the producer
+// directly, and each unkept consumer input reads the kept node through its own Convert.
+TEST_P(AlignMixedFP32FP16TypesKeptMarkTest, InsertsConvertsAroundKeptNodeWithSharedProducerAndConsumers) {
+    const auto mark = get<0>(GetParam());
+    {
+        auto input_1 = make_shared<Parameter>(element::f32, Shape{1, 8});
+        input_1->set_friendly_name("input_1");
+        auto input_2 = make_shared<Parameter>(element::f32, Shape{1, 8});
+        input_2->set_friendly_name("input_2");
+        auto exp = make_shared<Exp>(input_1);
+        exp->set_friendly_name("exp");
+        mark_kept(exp, mark);
+        auto relu = make_shared<Relu>(input_1);
+        relu->set_friendly_name("relu");
+        auto add = make_shared<Add>(exp, relu);
+        add->set_friendly_name("add");
+        auto multiply = make_shared<Multiply>(exp, input_2);
+        multiply->set_friendly_name("multiply");
+        model = make_shared<Model>(OutputVector{add, multiply}, ParameterVector{input_1, input_2});
+    }
+    {
+        auto input_1 = make_shared<Parameter>(element::f32, Shape{1, 8});
+        input_1->set_friendly_name("input_1");
+        auto input_2 = make_shared<Parameter>(element::f32, Shape{1, 8});
+        input_2->set_friendly_name("input_2");
+        auto before = make_shared<Convert>(input_1, element::f32);
+        before->set_friendly_name("input_1_decompressed_to_f32");
+        mark_kept(before, mark);
+        pass::disable_constant_folding(before);
+        auto exp = make_shared<Exp>(before);
+        exp->set_friendly_name("exp");
+        mark_kept(exp, mark);
+        auto relu = make_shared<Relu>(input_1);
+        relu->set_friendly_name("relu");
+        // the order of the consumers, hence of the name suffixes of the two Converts, is not fixed: names not checked
+        auto after_add = make_shared<Convert>(exp, element::f32);
+        pass::disable_constant_folding(after_add);
+        auto add = make_shared<Add>(after_add, relu);
+        add->set_friendly_name("add");
+        auto after_multiply = make_shared<Convert>(exp, element::f32);
+        pass::disable_constant_folding(after_multiply);
+        auto multiply = make_shared<Multiply>(after_multiply, input_2);
+        multiply->set_friendly_name("multiply");
+        model_ref = make_shared<Model>(OutputVector{add, multiply}, ParameterVector{input_1, input_2});
+    }
+}
+
+// A Convert of the model (constant folding enabled, so not one this pass inserts) after a kept node is an ordinary
+// consumer: it reads the kept node through an inserted Convert.
+TEST_P(AlignMixedFP32FP16TypesKeptMarkTest, ReadsModelConvertAfterKeptNodeThroughConvert) {
+    const auto mark = get<0>(GetParam());
+    {
+        auto input_1 = make_shared<Parameter>(element::f32, Shape{1, 8});
+        input_1->set_friendly_name("input_1");
+        auto input_2 = make_shared<Parameter>(element::f32, Shape{8, 8});
+        input_2->set_friendly_name("input_2");
+        auto exp = make_shared<Exp>(input_1);
+        exp->set_friendly_name("exp");
+        mark_kept(exp, mark);
+        auto user = make_shared<Convert>(exp, element::f32);
+        user->set_friendly_name("user");
+        auto matmul = make_shared<MatMul>(user, input_2);
+        matmul->set_friendly_name("matmul");
+        model = make_shared<Model>(OutputVector{matmul}, ParameterVector{input_1, input_2});
+    }
+    {
+        auto input_1 = make_shared<Parameter>(element::f32, Shape{1, 8});
+        input_1->set_friendly_name("input_1");
+        auto input_2 = make_shared<Parameter>(element::f32, Shape{8, 8});
+        input_2->set_friendly_name("input_2");
+        auto before = make_shared<Convert>(input_1, element::f32);
+        before->set_friendly_name("input_1_decompressed_to_f32");
+        mark_kept(before, mark);
+        pass::disable_constant_folding(before);
+        auto exp = make_shared<Exp>(before);
+        exp->set_friendly_name("exp");
+        mark_kept(exp, mark);
+        auto after = make_shared<Convert>(exp, element::f32);
+        after->set_friendly_name("exp_compressed_to_f16");
+        pass::disable_constant_folding(after);
+        auto user = make_shared<Convert>(after, element::f32);
+        user->set_friendly_name("user");
+        auto matmul = make_shared<MatMul>(user, input_2);
+        matmul->set_friendly_name("matmul");
+        model_ref = make_shared<Model>(OutputVector{matmul}, ParameterVector{input_1, input_2});
+    }
+}
+
+// A kept f16 -> f32 Convert with constant folding disabled (e.g. a decompression Convert) changes the type, so it is
+// not one this pass inserts: it gets a Convert in front of it like any kept node.
+TEST_P(AlignMixedFP32FP16TypesKeptMarkTest, InsertsConvertBeforeKeptTypeChangingConvert) {
+    const auto mark = get<0>(GetParam());
+    {
+        auto input_1 = make_shared<Parameter>(element::f16, Shape{1, 8});
+        input_1->set_friendly_name("input_1");
+        auto input_2 = make_shared<Parameter>(element::f32, Shape{8, 8});
+        input_2->set_friendly_name("input_2");
+        auto decompress = make_shared<Convert>(input_1, element::f32);
+        decompress->set_friendly_name("decompress");
+        mark_kept(decompress, mark);
+        pass::disable_constant_folding(decompress);
+        auto matmul = make_shared<MatMul>(decompress, input_2);
+        matmul->set_friendly_name("matmul");
+        model = make_shared<Model>(OutputVector{matmul}, ParameterVector{input_1, input_2});
+    }
+    {
+        auto input_1 = make_shared<Parameter>(element::f16, Shape{1, 8});
+        input_1->set_friendly_name("input_1");
+        auto input_2 = make_shared<Parameter>(element::f32, Shape{8, 8});
+        input_2->set_friendly_name("input_2");
+        auto before = make_shared<Convert>(input_1, element::f16);
+        before->set_friendly_name("input_1_decompressed_to_f32");
+        mark_kept(before, mark);
+        pass::disable_constant_folding(before);
+        auto decompress = make_shared<Convert>(before, element::f32);
+        decompress->set_friendly_name("decompress");
+        mark_kept(decompress, mark);
+        pass::disable_constant_folding(decompress);
+        auto after = make_shared<Convert>(decompress, element::f32);
+        after->set_friendly_name("decompress_compressed_to_f16");
+        pass::disable_constant_folding(after);
+        auto matmul = make_shared<MatMul>(after, input_2);
+        matmul->set_friendly_name("matmul");
+        model_ref = make_shared<Model>(OutputVector{matmul}, ParameterVector{input_1, input_2});
+    }
+}
+
 INSTANTIATE_TEST_SUITE_P(TransformationTests,
                          AlignMixedFP32FP16TypesKeptMarkTest,
-                         testing::Values(KeptMark::NodeLocal, KeptMark::Propagated),
+                         testing::Combine(testing::Values(KeptMark::NodeLocal, KeptMark::Propagated),
+                                          testing::Values(size_t{1}, size_t{2})),
                          AlignMixedFP32FP16TypesKeptMarkTest::getTestCaseName);
 
 // A consumer input that is precision sensitive reads the kept node directly, for the node-local form too.
-TEST_F(AlignMixedFP32FP16TypesMarksTest, NoConvertBeforePrecisionSensitiveInput) {
+TEST_P(AlignMixedFP32FP16TypesRunsTest, NoConvertBeforePrecisionSensitiveInput) {
     {
         auto input_1 = make_shared<Parameter>(element::f32, Shape{1, 8});
         input_1->set_friendly_name("input_1");
@@ -398,3 +553,8 @@ TEST_F(AlignMixedFP32FP16TypesMarksTest, NoConvertBeforePrecisionSensitiveInput)
         model_ref = make_shared<Model>(OutputVector{multiply}, ParameterVector{input_1, input_2});
     }
 }
+
+INSTANTIATE_TEST_SUITE_P(TransformationTests,
+                         AlignMixedFP32FP16TypesRunsTest,
+                         testing::Values(size_t{1}, size_t{2}),
+                         AlignMixedFP32FP16TypesRunsTest::getTestCaseName);
