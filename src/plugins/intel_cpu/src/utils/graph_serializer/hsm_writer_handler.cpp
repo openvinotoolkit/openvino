@@ -16,6 +16,7 @@
 
 #include "openvino/core/except.hpp"
 #include "openvino/core/model.hpp"
+#include "openvino/runtime/hsm_model_struct.hpp"
 #include "openvino/runtime/hsm_writer.hpp"
 #include "openvino/util/memory.hpp"
 #include "utils/graph_serializer/hsm_common.hpp"
@@ -57,7 +58,7 @@ private:
 };
 
 // One serialization pass feeds both sections: write_weights() streams the constants out as they are produced and
-// keeps the (small) XML for write_model(), so the encoders must run in that order.
+// keeps the (small) XML for model_xml(), so the encoders must run in that order.
 class HsmModelSerialization {
 public:
     HsmModelSerialization(std::shared_ptr<ov::Model> model,
@@ -80,10 +81,9 @@ public:
         m_xml = std::move(xml_text);
     }
 
-    void write_model(const runtime::hsm::SectionSink& sink) {
+    [[nodiscard]] ov::util::MemoryView model_xml() const {
         OPENVINO_ASSERT(m_xml, "[CPU] The weights section must be encoded before the model section.");
-        sink({reinterpret_cast<const std::byte*>(m_xml->data()), m_xml->size()});
-        m_xml.reset();
+        return ov::util::as_memory_view(*m_xml);
     }
 
 private:
@@ -117,8 +117,8 @@ HsmWriterHandler::HsmWriterHandler(std::shared_ptr<ov::Model> model,
     m_weights_encoder = std::make_shared<FunctionEncoder>([serialization](const runtime::hsm::SectionSink& sink) {
         serialization->write_weights(sink);
     });
-    m_model_encoder = std::make_shared<FunctionEncoder>([serialization](const runtime::hsm::SectionSink& sink) {
-        serialization->write_model(sink);
+    m_model_encoder = std::make_shared<runtime::hsm::ModelStructEncoder>([serialization] {
+        return serialization->model_xml();
     });
 }
 
