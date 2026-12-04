@@ -165,7 +165,7 @@ FuseGroupedMatMulMoE::FuseGroupedMatMulMoE(const std::vector<ov::element::Type>&
         if (split->get_output_size() != 2 || gate_shape[1] != ov::Dimension(inter_size) || up_shape[1] != ov::Dimension(inter_size)) {
             return false;
         }
-        // One type of the weights and a zero point for all of them or for none: MOECompressed takes a single config for the three GEMMs
+        // One type of the weights: MOECompressed takes a single config for the three GEMMs
         const auto type = gate_up.weights->get_element_type();
         if (down.weights->get_element_type() != type) {
             return false;
@@ -184,10 +184,9 @@ FuseGroupedMatMulMoE::FuseGroupedMatMulMoE(const std::vector<ov::element::Type>&
             return false;
         }
 
+        // The pattern matches a Swish with a scalar constant beta or a Gelu: the activation is always supported
         const auto activation = ov::op::util::get_moe_gate_activation(pattern_map.at(activation_m).get_node_shared_ptr());
-        if (!activation) {
-            return false;
-        }
+        OPENVINO_ASSERT(activation, "FuseGroupedMatMulMoE: unexpected gate activation");
 
         // gate_up -> gate and up
         const auto gate_w = slice_half(*gate_up.weights, false);
