@@ -15,6 +15,7 @@
 #include "openvino/op/add.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
+#include "openvino/op/divide.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/power.hpp"
@@ -1801,4 +1802,143 @@ TEST(rms_gpu_test, power_half_decomposed_rms_fuses_to_rms) {
         ASSERT_TRUE(std::isfinite(actual[idx])) << "Non-finite output at index " << idx;
         EXPECT_NEAR(actual[idx], expected[idx], 2e-2F) << "Mismatch at index " << idx;
     }
+}
+
+// End-to-end GPU numerical check: last-axis Power(0.5) RMSNorm with row-varying gamma ({2, 1} and {2, 2})
+// leaves the broadcast Multiply outside GPU RMS so per-row scaling is preserved accurately.
+TEST(rms_gpu_test, power_half_nonuniform_row_gamma_preserves_numerical_accuracy) {
+    ov::Core core;
+    if (!gpu_in_core(core)) {
+        GTEST_SKIP() << "GPU plugin is not available in ov::Core";
+    }
+
+    constexpr float norm_eps = 1e-5F;
+    const std::vector<float> input_vals = {1.0F, 3.0F, 2.0F, 4.0F};
+
+    auto run_case = [&](const ov::Shape& gamma_shape, const std::vector<float>& gamma_vals) {
+        auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{2, 2});
+        auto sq = std::make_shared<ov::op::v1::Power>(x, ov::op::v0::Constant::create(ov::element::f32, {1}, {2.0F}));
+        auto axes = ov::op::v0::Constant::create(ov::element::i64, {1}, {1});
+        auto mean = std::make_shared<ov::op::v1::ReduceMean>(sq, axes, true);
+        auto add_eps = std::make_shared<ov::op::v1::Add>(mean, ov::op::v0::Constant::create(ov::element::f32, {1}, {norm_eps}));
+        auto pow_half = std::make_shared<ov::op::v1::Power>(add_eps, ov::op::v0::Constant::create(ov::element::f32, {1}, {0.5F}));
+        auto rsqrt = std::make_shared<ov::op::v1::Power>(pow_half, ov::op::v0::Constant::create(ov::element::f32, {1}, {-1.0F}));
+        auto mul_x = std::make_shared<ov::op::v1::Multiply>(x, rsqrt);
+        auto gamma = ov::op::v0::Constant::create(ov::element::f32, gamma_shape, gamma_vals);
+        auto out = std::make_shared<ov::op::v1::Multiply>(mul_x, gamma);
+        auto ov_model = std::make_shared<ov::Model>(ov::OutputVector{out}, ov::ParameterVector{x});
+
+        auto compiled = core.compile_model(ov_model, tests::get_engine_gpu_device_name(), ov::hint::inference_precision(ov::element::f32));
+        auto req = compiled.create_infer_request();
+        std::vector<float> in_buf = input_vals;
+        req.set_input_tensor(0, ov::Tensor(ov::element::f32, {2, 2}, in_buf.data()));
+        req.infer();
+        const float* actual = req.get_output_tensor(0).data<const float>();
+
+        for (size_t r = 0; r < 2; ++r) {
+            const float x0 = input_vals[r * 2];
+            const float x1 = input_vals[r * 2 + 1];
+            const float inv_rms = 1.0F / std::sqrt(0.5F * (x0 * x0 + x1 * x1) + norm_eps);
+            for (size_t c = 0; c < 2; ++c) {
+                const float g = gamma_shape[1] == 1 ? gamma_vals[r] : gamma_vals[r * 2 + c];
+                const float expected = input_vals[r * 2 + c] * inv_rms * g;
+                EXPECT_NEAR(actual[r * 2 + c], expected, 1e-4F)
+                    << "Mismatch at (" << r << ", " << c << ") for gamma shape " << gamma_shape;
+            }
+        }
+    };
+
+    run_case({2, 1}, {2.0F, 3.0F});
+    run_case({2, 2}, {2.0F, 4.0F, 3.0F, 5.0F});
+}
+
+// End-to-end GPU pipeline regression: Multiply(scalar_gamma, normalized_x) with scalar gamma as input 0
+// must compile and execute cleanly without accessing an empty shape vector in the RMSFusionMatcher callback.
+TEST(rms_gpu_test, power_half_scalar_gamma_as_first_multiply_input) {
+    ov::Core core;
+    if (!gpu_in_core(core)) {
+        GTEST_SKIP() << "GPU plugin is not available in ov::Core";
+    }
+
+    constexpr size_t norm_hidden = 16;
+    constexpr float norm_eps = 1e-5F;
+    constexpr float scalar_scale = 2.5F;
+
+    auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{2, norm_hidden});
+    auto sq = std::make_shared<ov::op::v1::Power>(x, ov::op::v0::Constant::create(ov::element::f32, {1}, {2.0F}));
+    auto axes = ov::op::v0::Constant::create(ov::element::i64, {1}, {1});
+    auto mean = std::make_shared<ov::op::v1::ReduceMean>(sq, axes, true);
+    auto add_eps = std::make_shared<ov::op::v1::Add>(mean, ov::op::v0::Constant::create(ov::element::f32, {1}, {norm_eps}));
+    auto pow_half = std::make_shared<ov::op::v1::Power>(add_eps, ov::op::v0::Constant::create(ov::element::f32, {1}, {0.5F}));
+    auto rsqrt = std::make_shared<ov::op::v1::Power>(pow_half, ov::op::v0::Constant::create(ov::element::f32, {1}, {-1.0F}));
+    auto mul_x = std::make_shared<ov::op::v1::Multiply>(x, rsqrt);
+    auto scalar_gamma = ov::op::v0::Constant::create(ov::element::f32, {}, {scalar_scale});
+    auto out = std::make_shared<ov::op::v1::Multiply>(scalar_gamma, mul_x);
+    auto ov_model = std::make_shared<ov::Model>(ov::OutputVector{out}, ov::ParameterVector{x});
+
+    ov::CompiledModel compiled;
+    ASSERT_NO_THROW(compiled = core.compile_model(ov_model, tests::get_engine_gpu_device_name(), ov::hint::inference_precision(ov::element::f32)));
+
+    auto runtime_model = compiled.get_runtime_model();
+    bool found_rms = false;
+    for (const auto& op : runtime_model->get_ordered_ops()) {
+        const auto& rt = op->get_rt_info();
+        auto it = rt.find("layerType");
+        if (it != rt.end() && it->second.is<std::string>()) {
+            const auto& layer_type = it->second.as<std::string>();
+            if (layer_type == "rms" || layer_type == "RMS") {
+                found_rms = true;
+            }
+        }
+    }
+    EXPECT_TRUE(found_rms) << "Expected scalar-gamma Power(0.5) RMSNorm to fuse into a GPU RMS primitive";
+
+    std::vector<float> input_vals(2 * norm_hidden);
+    for (size_t i = 0; i < input_vals.size(); ++i) {
+        input_vals[i] = static_cast<float>(i % 5) - 2.0F;
+    }
+
+    auto req = compiled.create_infer_request();
+    req.set_input_tensor(0, ov::Tensor(ov::element::f32, {2, norm_hidden}, input_vals.data()));
+    ASSERT_NO_THROW(req.infer());
+    const float* actual = req.get_output_tensor(0).data<const float>();
+
+    for (size_t r = 0; r < 2; ++r) {
+        float sum_sq = 0.0F;
+        for (size_t c = 0; c < norm_hidden; ++c) {
+            const float v = input_vals[r * norm_hidden + c];
+            sum_sq += v * v;
+        }
+        const float inv_rms = 1.0F / std::sqrt(sum_sq / static_cast<float>(norm_hidden) + norm_eps);
+        for (size_t c = 0; c < norm_hidden; ++c) {
+            const float expected = input_vals[r * norm_hidden + c] * inv_rms * scalar_scale;
+            EXPECT_NEAR(actual[r * norm_hidden + c], expected, 1e-4F);
+        }
+    }
+}
+
+// End-to-end GPU semantic regression: standalone Power(-0.0, 0.5) must return +0.0 (not -0.0 from Sqrt),
+// so Divide(1.0, Power(-0.0, 0.5)) produces +inf rather than -inf.
+TEST(rms_gpu_test, power_half_negative_zero_preserves_positive_infinity) {
+    ov::Core core;
+    if (!gpu_in_core(core)) {
+        GTEST_SKIP() << "GPU plugin is not available in ov::Core";
+    }
+
+    auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 4});
+    auto pow_half = std::make_shared<ov::op::v1::Power>(x, ov::op::v0::Constant::create(ov::element::f32, {1}, {0.5F}));
+    auto inv = std::make_shared<ov::op::v1::Divide>(ov::op::v0::Constant::create(ov::element::f32, {1}, {1.0F}), pow_half);
+    auto ov_model = std::make_shared<ov::Model>(ov::OutputVector{inv}, ov::ParameterVector{x});
+
+    auto compiled = core.compile_model(ov_model, tests::get_engine_gpu_device_name(), ov::hint::inference_precision(ov::element::f32));
+    auto req = compiled.create_infer_request();
+    std::vector<float> input_vals = {-0.0F, -0.0F, 4.0F, +0.0F};
+    req.set_input_tensor(0, ov::Tensor(ov::element::f32, {1, 4}, input_vals.data()));
+    req.infer();
+
+    const float* actual = req.get_output_tensor(0).data<const float>();
+    EXPECT_TRUE(std::isinf(actual[0]) && !std::signbit(actual[0])) << "Expected +inf for 1/pow(-0.0, 0.5), got " << actual[0];
+    EXPECT_TRUE(std::isinf(actual[1]) && !std::signbit(actual[1])) << "Expected +inf for 1/pow(-0.0, 0.5), got " << actual[1];
+    EXPECT_NEAR(actual[2], 0.5F, 1e-5F);
+    EXPECT_TRUE(std::isinf(actual[3]) && !std::signbit(actual[3])) << "Expected +inf for 1/pow(+0.0, 0.5), got " << actual[3];
 }

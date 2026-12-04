@@ -1197,17 +1197,25 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         });
 
         pass_config->set_callback<ov::pass::RMSFusionMatcher>([OV_CAPTURE_CPY_AND_THIS](const_node_ptr& root) -> bool {
-            // GPU RMS supports only up to 5D (bfyx / bfzyx) layouts; reject dynamic-rank or >5D output shapes.
+            // GPU RMS supports only up to 5D (bfyx / bfzyx) layouts; reject dynamic-rank, scalar, or >5D output shapes.
             const auto& out_shape = root->get_output_partial_shape(0);
-            if (out_shape.rank().is_dynamic() || out_shape.size() > 5) {
+            if (out_shape.rank().is_dynamic() || out_shape.size() == 0 || out_shape.size() > 5) {
                 return true;
             }
-            if (!root->get_input_partial_shape(0).is_static()) {
+            const auto& in0_shape = root->get_input_partial_shape(0);
+            if (!in0_shape.is_static()) {
                 return false;
             }
-            const auto& gamma_shape = root->get_input_partial_shape(0).to_shape();
-            const int32_t vec_size = 8;
-            return static_cast<int32_t>((gamma_shape.back() / vec_size)) > static_cast<int32_t>(device_info.max_work_group_size);
+            const auto& gamma_shape = in0_shape.to_shape();
+            constexpr uint64_t vec_size = 8;
+            if (gamma_shape.empty()) {
+                const auto& last_dim = out_shape[out_shape.size() - 1];
+                if (!last_dim.is_static()) {
+                    return false;
+                }
+                return static_cast<uint64_t>(last_dim.get_length()) / vec_size > device_info.max_work_group_size;
+            }
+            return static_cast<uint64_t>(gamma_shape.back()) / vec_size > device_info.max_work_group_size;
         });
         // Last-axis GPU RMS kernels use the same gamma for every normalization row.
         manager.register_pass<ov::pass::RMSFusion>(false, true, true, /*restrict_last_axis_gamma=*/true);
