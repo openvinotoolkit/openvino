@@ -14,6 +14,7 @@
 #include "openvino/runtime/exec_model_info.hpp"
 #include "openvino/runtime/system_conf.hpp"
 #include "shared_test_classes/base/ov_subgraph.hpp"
+#include "utils/cpu_test_utils.hpp"
 
 namespace ov {
 namespace test {
@@ -21,7 +22,9 @@ namespace test {
 #if defined(OPENVINO_ARCH_ARM64)
 // Grouped-query attention P x V, [1, Hk, G, M, K] x [1, Hk, 1, K, N], which the CPU plugin folds to
 // [Hk, G * M, K] x [Hk, K, N] so that oneDNN's ACL matmul takes it, with its src read from an in-place Split
-// output, a view into a larger buffer.
+// output, a view into a larger buffer. The MatMul is pinned to ACL, as in the MatMul layer tests: ACL rejects the
+// unfolded problem, so running on it shows that the batch dimensions were folded (on SVE512, oneDNN would otherwise
+// offer its BRGEMM first).
 class MatMulBatchFoldSplitSrcCPUTest : public testing::WithParamInterface<element::Type>,
                                        virtual public SubgraphBaseTest {
 public:
@@ -48,6 +51,7 @@ protected:
         const auto wei = std::make_shared<op::v0::Parameter>(element::f32, inputDynamicShapes[1]);
         const auto split = std::make_shared<op::v1::Split>(src, op::v0::Constant::create(element::i64, {}, {0}), 2);
         const auto matmul = std::make_shared<op::v0::MatMul>(split->output(1), wei);
+        matmul->get_rt_info() = CPUTestUtils::CPUTestsBase::makeCPUInfo({}, {}, {"gemm_acl"});
         function = std::make_shared<Model>(ResultVector{std::make_shared<op::v0::Result>(matmul)},
                                            ParameterVector{src, wei},
                                            "MatMulBatchFoldSplitSrc");
@@ -61,7 +65,7 @@ TEST_P(MatMulBatchFoldSplitSrcCPUTest, CompareWithRefs) {
         const auto& info = node->get_rt_info();
         if (info.at(ov::exec_model_info::LAYER_TYPE).as<std::string>() == "MatMul") {
             ++matmuls;
-            // ACL runs it, so the batch dimensions were folded (the reference GEMM has no f16 implementation)
+            // ACL runs it, so the batch dimensions were folded
             EXPECT_EQ(info.at(ov::exec_model_info::IMPL_TYPE).as<std::string>(),
                       "gemm_acl_" + GetParam().get_type_name());
         }

@@ -192,6 +192,8 @@ const std::vector<ShapeRelatedParams> IS_BatchFold = {
     // rank 5 without broadcast, and src [1, G] x weights [B, 1]
     {static_shapes_to_test_representation({{2, 3, 4, 24, 32}, {2, 3, 4, 32, 40}}), {false, false}},
     {static_shapes_to_test_representation({{1, 4, 24, 32}, {3, 1, 32, 40}}), {false, false}},
+    // weights that broadcast over the whole batch of a transposed src: the batch dims merge into one
+    {static_shapes_to_test_representation({{2, 3, 4, 24, 32}, {1, 1, 1, 32, 40}}), {true, false}},
 };
 
 // f16 also folds a query-key product too small for the column-major copy, as it has no other implementation.
@@ -303,6 +305,11 @@ const std::vector<ShapeRelatedParams> IS_BatchFold_Dynamic = {
      {false, false}},
     {{{{2, 4, -1, 32}, {{2, 4, 24, 32}, {2, 4, 1, 32}}}, {{2, 1, 32, -1}, {{2, 1, 32, 40}, {2, 1, 32, 64}}}},
      {false, true}},
+    // src's first batch dim ({1, 2} vs {4, 8}) can only broadcast, as no size is common to both ranges: the dummy
+    // shapes keep it 1, so the weights-only dims merge into the batch and src's group of 4 folds into M, as at runtime
+    {{{{{1, 2}, 1, 4, 24, 32}, {{1, 1, 4, 24, 32}, {1, 1, 4, 24, 32}}},
+      {{{4, 8}, {3, 5}, 1, 32, 40}, {{4, 3, 1, 32, 40}, {8, 5, 1, 32, 40}}}},
+     {false, false}},
 };
 
 INSTANTIATE_TEST_SUITE_P(
