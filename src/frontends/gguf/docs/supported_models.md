@@ -148,8 +148,10 @@ Design decisions:
   i-quants such as `IQ4_NL` do not convert.
 
 Limitations:
-- PagedAttention conversion is not supported: `SDPAToPagedAttention` has no paged form of the
-  n-gram token-history state.
+- Only `EMBEDS_TO_LOGITS` converts with `SDPAToPagedAttention`, to `PagedQSAIndexer` and
+  `PagedSparseAttention`: the other modes keep the n-gram token history as a state, which has no
+  paged form. The adapter pins the static widths of the embedding inputs, so the token axis stays
+  statically 1 in the paged layout and the paged sparse attention keeps static head widths.
 - The GPU plugin has no `NGramHashFunction` kernel, so on GPU only `EMBEDS_TO_LOGITS` compiles,
   with the n-gram lookup model on the CPU. The GPU `QSAIndexer` accepts only f16 inputs, and the
   GPU does not fuse the hyper-connection mixer.
