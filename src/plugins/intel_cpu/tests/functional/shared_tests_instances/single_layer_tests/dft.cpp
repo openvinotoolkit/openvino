@@ -121,7 +121,25 @@ const auto testCaseRank2 = ::testing::Combine(::testing::ValuesIn(input_shapes_r
                                               ::testing::ValuesIn(axes_in_type),
                                               ::testing::ValuesIn(signal_size_in_type));
 
+// DFT::fft() splits a stage into separate blockIteration(block, 1, ...) calls only when
+// half the signal, in complex samples, is at least dnnl::utils::get_cache_size(3, false)
+// in bytes (per core L3 on ARM). 2^22 samples split wherever that is 4 MiB or less.
+// Inverse only: at this length forward outputs are large enough for f32 rounding to
+// exceed abs_threshold.
+const std::vector<std::vector<ov::Shape>> input_shapes_rank2_large = {{{4194304, 2}}};
+
+const auto testCaseRank2Large =
+    ::testing::Combine(::testing::ValuesIn(ov::test::static_shapes_to_test_representation(input_shapes_rank2_large)),
+                       ::testing::Values(ov::element::f32),
+                       ::testing::Values(std::vector<int64_t>{0}),
+                       ::testing::Values(std::vector<int64_t>{}),
+                       ::testing::Values(ov::test::utils::DFTOpType::INVERSE),
+                       ::testing::Values(ov::test::utils::DEVICE_CPU),
+                       ::testing::Values(ov::test::utils::InputLayerType::CONSTANT),
+                       ::testing::Values(ov::test::utils::InputLayerType::CONSTANT));
+
 INSTANTIATE_TEST_SUITE_P(smoke_TestsDFT_rank2, DFTLayerTest, testCaseRank2, DFTLayerTest::getTestCaseName);
+INSTANTIATE_TEST_SUITE_P(smoke_TestsDFT_rank2_large, DFTLayerTest, testCaseRank2Large, DFTLayerTest::getTestCaseName);
 INSTANTIATE_TEST_SUITE_P(smoke_TestsDFT_1d, DFTLayerTest, testCase1D, DFTLayerTest::getTestCaseName);
 INSTANTIATE_TEST_SUITE_P(smoke_TestsDFT_2d, DFTLayerTest, testCase2D, DFTLayerTest::getTestCaseName);
 INSTANTIATE_TEST_SUITE_P(smoke_TestsDFT_3d, DFTLayerTest, testCase3D, DFTLayerTest::getTestCaseName);
