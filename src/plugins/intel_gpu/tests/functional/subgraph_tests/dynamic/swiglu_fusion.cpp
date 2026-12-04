@@ -3,6 +3,10 @@
 //
 
 #include "common_test_utils/ov_tensor_utils.hpp"
+#include <sstream>
+#include "intel_gpu/runtime/internal_properties.hpp"
+#include "openvino/op/convert.hpp"
+#include "openvino/op/matmul.hpp"
 #include "common_test_utils/file_utils.hpp"
 #include "shared_test_classes/base/ov_subgraph.hpp"
 
@@ -110,4 +114,61 @@ INSTANTIATE_TEST_SUITE_P(smoke_SwiGLUFusion_basic,
                          ::testing::Combine(::testing::ValuesIn(input_shapes_dyn),
                                             ::testing::ValuesIn(input_precisions)),
                          SwiGLUFusion::getTestCaseName);
+
+TEST(MixedSwiGLUFusion, per_model_option_preserves_results) {
+    auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 1, 64});
+    auto weights = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{128, 64}, {0.01F});
+    auto convert = std::make_shared<ov::op::v0::Convert>(weights, ov::element::f32);
+    auto matmul = std::make_shared<ov::op::v0::MatMul>(input, convert, false, true);
+    auto axis = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{}, {-1});
+    auto lengths = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{2}, {64, -1});
+    auto split = std::make_shared<ov::op::v1::VariadicSplit>(matmul, axis, lengths);
+    auto beta = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{}, {1.0F});
+    auto swish = std::make_shared<ov::op::v4::Swish>(split->output(0), beta);
+    auto product = std::make_shared<ov::op::v1::Multiply>(swish, split->output(1));
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{product}, ov::ParameterVector{input});
+    ov::Core core;
+    std::vector<std::vector<float>> outputs;
+    for (bool enabled : {false, true}) {
+        for (bool hsm : {false, true}) {
+            SCOPED_TRACE(::testing::Message() << "enabled=" << enabled << " hsm=" << hsm);
+            auto compiled = core.compile_model(model,
+                                               ov::test::utils::DEVICE_GPU,
+                                               ov::hint::inference_precision(ov::element::f32),
+                                               ov::intel_gpu::enable_experimental_mixed_swiglu(enabled),
+                                               ov::intel_gpu::export_hsm_format(hsm));
+            auto request = compiled.create_infer_request();
+            auto tensor = request.get_input_tensor();
+            std::fill_n(tensor.data<float>(), tensor.get_size(), 0.5F);
+            request.infer();
+            auto result = request.get_output_tensor();
+            ASSERT_EQ(result.get_size(), size_t{64});
+            outputs.emplace_back(result.data<float>(), result.data<float>() + result.get_size());
+            EXPECT_EQ(compiled.get_property(ov::intel_gpu::enable_experimental_mixed_swiglu), enabled);
+
+            std::stringstream blob(std::ios::in | std::ios::out | std::ios::binary);
+            compiled.export_model(blob);
+            blob.seekg(0);
+            auto imported = core.import_model(blob, ov::test::utils::DEVICE_GPU);
+            EXPECT_EQ(imported.get_property(ov::intel_gpu::enable_experimental_mixed_swiglu), enabled);
+            auto imported_request = imported.create_infer_request();
+            auto imported_input = imported_request.get_input_tensor();
+            std::fill_n(imported_input.data<float>(), imported_input.get_size(), 0.5F);
+            imported_request.infer();
+            const auto imported_result = imported_request.get_output_tensor();
+            ASSERT_EQ(imported_result.get_size(), outputs.back().size());
+            for (size_t i = 0; i < outputs.back().size(); ++i) {
+                EXPECT_FLOAT_EQ(imported_result.data<const float>()[i], outputs.back()[i]);
+            }
+            blob.clear();
+            blob.seekg(0);
+            EXPECT_THROW(core.import_model(blob, ov::test::utils::DEVICE_GPU, ov::intel_gpu::enable_experimental_mixed_swiglu(!enabled)), ov::Exception);
+        }
+    }
+    for (const auto& output : outputs) {
+        for (size_t i = 0; i < outputs[0].size(); ++i) {
+            EXPECT_NEAR(outputs[0][i], output[i], 2e-4F);
+        }
+    }
+}
 } // namespace

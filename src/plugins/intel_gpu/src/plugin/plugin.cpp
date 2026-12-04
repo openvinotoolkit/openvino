@@ -567,6 +567,10 @@ std::shared_ptr<CompiledModel> import_blob(std::istream* model,
     auto weight_sharing_context = extract_weight_sharing_context(config_properties);
     ExecutionConfig config = configs.at(device_id);
     set_gpu_user_properties(config, std::move(config_properties));
+    ExecutionConfig::validate_experimental_swiglu_environment();
+#ifdef ENABLE_DEBUG_CAPS
+    config.validate_experimental_swiglu_debug_config(context_impl->get_device_name());
+#endif
 
     const auto encryption_callbacks = config.get_cache_encryption_callbacks();
 
@@ -709,6 +713,11 @@ ov::Any Plugin::get_property(const std::string& name, const ov::AnyMap& options)
         return decltype(ov::available_devices)::value_type {available_devices};
     }
     if (name == ov::internal::caching_properties) {
+        // Reject unsupported configuration sources before cache lookup can invalidate a valid entry.
+        ExecutionConfig::validate_experimental_swiglu_environment();
+#ifdef ENABLE_DEBUG_CAPS
+        ExecutionConfig{}.validate_experimental_swiglu_debug_config("GPU");
+#endif
         return decltype(ov::internal::caching_properties)::value_type(get_caching_properties());
     }
 
@@ -968,6 +977,7 @@ std::vector<ov::PropertyName> Plugin::get_caching_properties() {
         ov::PropertyName{ov::intel_gpu::runtime_type.name(), PropertyMutability::RO},
         // Separate legacy and HSM cache entries.
         ov::PropertyName{ov::intel_gpu::export_hsm_format.name(), PropertyMutability::RW},
+        ov::PropertyName{ov::intel_gpu::enable_experimental_mixed_swiglu.name(), PropertyMutability::RW},
     };
 
     return caching_properties;
@@ -1046,6 +1056,7 @@ std::vector<ov::PropertyName> Plugin::get_supported_internal_properties() {
         ov::PropertyName{ov::internal::query_model_ratio.name(), PropertyMutability::RW},
         ov::PropertyName{ov::internal::caching_with_mmap.name(), PropertyMutability::RO},
         ov::PropertyName{ov::internal::cache_header_alignment.name(), PropertyMutability::RO},
+        ov::PropertyName{ov::intel_gpu::enable_experimental_mixed_swiglu.name(), PropertyMutability::RW},
         ov::PropertyName{ov::internal::device_id_map.name(), ov::PropertyMutability::WO}};
     return supported_internal_properties;
 }
