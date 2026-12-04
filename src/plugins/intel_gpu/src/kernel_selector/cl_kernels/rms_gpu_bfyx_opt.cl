@@ -19,6 +19,14 @@
 #define TO_NORMALIZED_TYPE(x) TO_OUTPUT_TYPE(x)
 #endif
 
+// DQ_I8_GROUP_SIZE requires a fused dynamic quantize and compiles out the mxfp8 paths below.
+#if defined(DQ_I8_GROUP_SIZE) && !HAS_DYNAMIC_QUANTIZE
+#error "DQ_I8_GROUP_SIZE requires a fused dynamic quantize"
+#endif
+#if defined(DQ_I8_GROUP_SIZE) && RMS_FEATURE_AXIS
+#error "DQ_I8_GROUP_SIZE is only supported for the flattened row layout"
+#endif
+
 // gamma may have a different data type than the input
 #define TO_GAMMA_ACC_TYPE(v) CAT(convert_, ACCUMULATOR_TYPE)(DECODE_INPUT1_COMPUTE_TYPE(v))
 #if SUBGROUP_BLOCK_SIZE == 1
@@ -49,6 +57,9 @@ KERNEL(rms_gpu_bfyx_opt)(
     __global OUTPUT_TYPE* output
     #if HAS_DYNAMIC_QUANTIZE
         , __global OUTPUT1_TYPE* scale
+    #endif
+    #if defined(GENERATE_PRECOMPUTED_REDUCTION)
+        , __global OUTPUT2_TYPE* precomputed_reduction
     #endif
     #if HAS_FUSED_OPS_DECLS
         , FUSED_OPS_DECLS
@@ -157,10 +168,16 @@ KERNEL(rms_gpu_bfyx_opt)(
     if (get_sub_group_local_id() == 0)
         slm_buf[get_sub_group_id()] = rms;
 
+    // Not always pow2 sub groups: halve from the largest pow2 <= count, skip out-of-range pairs.
+    const uint num_sub_groups = get_num_sub_groups();
+    uint slm_offset = 1;
+    while (slm_offset < num_sub_groups)
+        slm_offset *= 2;
+
     barrier(CLK_LOCAL_MEM_FENCE);
-    for (uint offset = get_num_sub_groups() / 2; offset > 0; offset /= 2) {
-        if (in_data_idx < offset) {
-            slm_buf[in_data_idx] += slm_buf[in_data_idx + offset];
+    for (slm_offset /= 2; slm_offset > 0; slm_offset /= 2) {
+        if (in_data_idx < slm_offset && in_data_idx + slm_offset < num_sub_groups) {
+            slm_buf[in_data_idx] += slm_buf[in_data_idx + slm_offset];
         }
         barrier(CLK_LOCAL_MEM_FENCE);
     }
@@ -198,7 +215,7 @@ KERNEL(rms_gpu_bfyx_opt)(
     #endif
 
     i = 0;
-#if !RMS_FEATURE_AXIS
+#if !RMS_FEATURE_AXIS && !defined(DQ_I8_GROUP_SIZE)
     if ((workers_per_data > SUB_GROUP_SIZE) && USE_BLOCK_WRITE)
     {
         for (; i < items_num - (items_num % SUBGROUP_BLOCK_SIZE); i += SUBGROUP_BLOCK_SIZE)
@@ -282,6 +299,8 @@ KERNEL(rms_gpu_bfyx_opt)(
     }
 #endif
 
+#if !defined(DQ_I8_GROUP_SIZE)
+    // Leftovers are finished element-wise below; the i8 pass has its own loops.
 #if HAS_DYNAMIC_QUANTIZE
     int iters_per_scale = 2;
     if (LWS == 8) { // LWS at least 8 with current assumptions
@@ -354,6 +373,59 @@ KERNEL(rms_gpu_bfyx_opt)(
             #endif
         #endif
     }
+#endif
+
+#if defined(DQ_I8_GROUP_SIZE) && !RMS_FEATURE_AXIS
+    // One sub group covers exactly one block; the block max is a sub group reduction.
+    {
+        NORMALIZED_TYPE block_max = (NORMALIZED_TYPE)QUANT_INPUT_MIN_ABS;
+        for (uint i = 0; i < items_num; i++) {
+            const uint dq_idx = subgroup_offset + get_sub_group_local_id() + i * get_sub_group_size();
+        #if ELEMENTWISE_AFFINE
+        #if RMS_GAMMA_IS_SCALAR
+            NORMALIZED_TYPE normalized = TO_NORMALIZED_TYPE(rms * data[i] * gamma_scalar);
+        #else
+            NORMALIZED_TYPE normalized = TO_NORMALIZED_TYPE(rms * data[i] * TO_GAMMA_ACC_TYPE(gamma[dq_idx]));
+        #endif
+        #else
+            NORMALIZED_TYPE normalized = TO_NORMALIZED_TYPE(rms * data[i]);
+        #endif
+        #if HAS_FUSED_OPS
+            LAST_DIM = dq_idx;
+            FUSED_OPS;
+            normalized = FUSED_OPS_RESULT;
+        #endif
+        #if defined(DQ_ROUND_TO_BF16)
+            normalized = _convert_as_bfloat16_float(_convert_bfloat16_as_ushort(normalized));
+        #endif
+            data[i] = normalized;
+            block_max = fmax(block_max, fabs(normalized));
+        }
+        const NORMALIZED_TYPE block_scale = (NORMALIZED_TYPE)QUANT_OUTPUT_MAX / sub_group_reduce_max(block_max);
+#if defined(GENERATE_PRECOMPUTED_REDUCTION)
+        // The asymmetric weight path needs the sum of the quantized values of the block.
+        int block_reduction = 0;
+#endif
+        for (uint i = 0; i < items_num; i++) {
+            const uint dq_idx = subgroup_offset + get_sub_group_local_id() + i * get_sub_group_size();
+            const OUTPUT_TYPE quantized = CAT(CAT(convert_, OUTPUT_TYPE), _rte)(data[i] * block_scale);
+            output[output_data_offset + dq_idx] = quantized;
+        #if defined(GENERATE_PRECOMPUTED_REDUCTION)
+            block_reduction += (int)quantized;
+        #endif
+        }
+#if defined(GENERATE_PRECOMPUTED_REDUCTION)
+        block_reduction = sub_group_reduce_add(block_reduction);
+#endif
+        if (get_sub_group_local_id() == 0) {
+            // Blocks are numbered in sub group order; each sub group owns one.
+            scale[data_idx * NUM_QUANT_GROUPS + get_sub_group_id()] = DQ_COMPUTE_OUTPUT_SCALE(block_scale);
+        #if defined(GENERATE_PRECOMPUTED_REDUCTION)
+            precomputed_reduction[data_idx * NUM_QUANT_GROUPS + get_sub_group_id()] = TO_OUTPUT2_TYPE(block_reduction);
+        #endif
+        }
+    }
+#endif
 
     if (in_data_idx < leftovers)
     {

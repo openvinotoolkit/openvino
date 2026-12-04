@@ -85,6 +85,30 @@ struct mvn : public primitive_base<mvn> {
         return std::find(reduction_axes.begin(), reduction_axes.end(), channel_axis) != reduction_axes.end();
     }
 
+    // Returns 0 unless the primitive reduces exactly the innermost axis.
+    size_t reduction_row_size(const ov::PartialShape& shape) const {
+        if (!shape.is_static() || shape.size() == 0 || shape.size() > 4) {
+            return 0;
+        }
+
+        const auto rank = static_cast<int64_t>(shape.size());
+        auto axes = reduction_axes;
+        std::for_each(axes.begin(), axes.end(), [rank](int64_t& v) { v = (v < 0) ? v + rank : v; });
+        if (axes.size() != 1 || axes[0] != rank - 1) {
+            return 0;
+        }
+
+        if (requires_alignment(shape)) {
+            return static_cast<size_t>(shape[rank - 1].get_length());
+        }
+
+        // No alignment: the trailing pshape dims map onto (y, x) of the bfyx layout.
+        const int64_t x = rank >= 4 ? shape[3].get_length() : 1;
+        const int64_t y = rank >= 3 ? shape[2].get_length() : 1;
+        const int64_t f = rank >= 2 ? shape[1].get_length() : 1;
+        return across_channels() ? static_cast<size_t>(x * y * f) : static_cast<size_t>(x * y);
+    }
+
     bool requires_alignment(const ov::PartialShape& shape) const {
         auto rank = static_cast<int64_t>(shape.size());
         auto axes = reduction_axes;

@@ -1554,7 +1554,8 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
                     return;
             }
             auto& input_data = dynamic_quantize_node.get_dependency(0);
-            if (!input_data.is_type<rms>() || input_data.get_users().size() != 1 || input_data.get_dependencies().empty()) {
+            const bool base_is_rms = input_data.is_type<rms>();
+            if ((!base_is_rms && !input_data.is_type<mvn>()) || input_data.get_users().size() != 1 || input_data.get_dependencies().empty()) {
                 return;
             }
 
@@ -1562,10 +1563,27 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
                 return;
             }
 
-            // Incompatible with feature axis.
-            const auto rms_prim = input_data.as<rms>().get_primitive();
-            if (rms_prim->axis != static_cast<int64_t>(input_data.get_output_layout().get_rank()) - 1 && rms_prim->axis != -1) {
-                return;
+            // Both fused kernels read unpadded rows, so a padded base node has no fused impl.
+            const auto unpadded = [](const layout& l) {
+                const auto& pad = l.get_padding();
+                return !static_cast<bool>(pad) && !pad.is_dynamic();
+            };
+
+            if (base_is_rms) {
+                // Incompatible with feature axis.
+                const auto rms_prim = input_data.as<rms>().get_primitive();
+                if (rms_prim->axis != static_cast<int64_t>(input_data.get_output_layout().get_rank()) - 1 && rms_prim->axis != -1) {
+                    return;
+                }
+            } else {
+                // The fused kernel normalizes one row per work group; the DQ row must be that row.
+                const auto mvn_prim = input_data.as<mvn>().get_primitive();
+                const auto out_layout = input_data.get_output_layout();
+                const auto row_size = mvn_prim->reduction_row_size(out_layout.get_partial_shape());
+                if (!mvn_prim->normalize_variance || out_layout.is_dynamic() || out_layout.format != format::bfyx || row_size == 0 ||
+                    row_size != dynamic_quantize_node.get_primitive()->innermost_size || !unpadded(out_layout) || !unpadded(input_data.get_input_layout(0))) {
+                    return;
+                }
             }
 
             auto dyn_quan_prim = dynamic_quantize_node.get_primitive();
@@ -1573,9 +1591,92 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
 
             bool is_mxfp8 = attrs.scale_dt == ov::element::f8e8m0 &&
                             (attrs.quantization_dt == ov::element::f8e4m3 || attrs.quantization_dt == ov::element::f8e5m2) && attrs.group_sizes.back() == 32;
+            // The MXFP8 payload is emitted by the fused RMS kernel only.
+            const bool is_mxfp8_over_rms = is_mxfp8 && base_is_rms;
 
-            if (!is_mxfp8) {
+            // The fused path must reproduce the standalone dynamic_quantize math.
+            const bool is_sym_i8 = attrs.quantization_type == ov::op::internal::DynamicQuantize::QuantizationType::Symmetric &&
+                                   attrs.quantization_dt == ov::element::i8 && attrs.scale_dt == ov::element::f16;
+            bool is_sym_i8_over_mvn = is_sym_i8 && !base_is_rms;
+            bool is_sym_i8_over_rms = is_sym_i8 && base_is_rms;
+
+            if (!is_mxfp8_over_rms && !is_sym_i8_over_mvn && !is_sym_i8_over_rms) {
                 return;
+            }
+
+            if (is_sym_i8_over_mvn || is_sym_i8_over_rms) {
+                // Every quantization block has to be a part of exactly one normalized row.
+                const auto rank = dyn_quan_prim->input_size;
+                const auto row_size = dyn_quan_prim->innermost_size;
+                const uint64_t group_size = attrs.group_sizes.back();
+                // The RMS kernel addresses the row as dim 1, so only ranks 2 and 3 work.
+                const bool rank_is_served = base_is_rms ? (rank == 2 || rank == 3) : true;
+                // Other axes need one scale per batch element; the fused kernel has one row index.
+                const bool other_axes_are_alone = std::all_of(attrs.group_sizes.begin(),
+                                                              attrs.group_sizes.end() - 1,
+                                                              [](uint64_t g) { return g == 1; });
+                if (!rank_is_served || !other_axes_are_alone || row_size == 0 ||
+                    group_size < 32 || group_size == std::numeric_limits<uint64_t>::max() ||
+                    group_size > row_size || row_size % group_size != 0) {
+                    return;
+                }
+                // Fused kernels write scales flat, so only identity scales_zp_output_order may fuse.
+                bool scales_order_is_identity = true;
+                for (size_t i = 0; i < attrs.scales_zp_output_order.size(); ++i) {
+                    if (attrs.scales_zp_output_order[i] != i) {
+                        scales_order_is_identity = false;
+                        break;
+                    }
+                }
+                if (!scales_order_is_identity) {
+                    return;
+                }
+                if (!base_is_rms) {
+                    // No fallback without a block layout; keep 16/64 in sync with
+                    // get_dq_split/get_max_lws in mvn_kernel_bfyx_opt.cpp.
+                    const size_t subgroup_size = 16;
+                    const size_t max_items_num = 64;
+                    const auto& device_info = p.get_engine().get_device_info();
+                    // The reduction needs 2 local-memory elements per work item, in the input type.
+                    const auto local_mem_per_wi = 2 * ov::element::Type(input_data.get_input_layout(0).data_type).size();
+                    const auto max_lws = std::min<uint64_t>(device_info.max_work_group_size,
+                                                            device_info.max_local_mem_size / local_mem_per_wi);
+                    const size_t blocks = row_size / group_size;
+                    bool has_block_layout = false;
+                    if (group_size % subgroup_size == 0) {
+                        for (size_t blocks_per_subgroup = 1; blocks_per_subgroup <= blocks; ++blocks_per_subgroup) {
+                            if (blocks % blocks_per_subgroup != 0) {
+                                continue;
+                            }
+                            if ((blocks / blocks_per_subgroup) * subgroup_size > max_lws) {
+                                continue;
+                            }
+                            if (blocks_per_subgroup * (group_size / subgroup_size) <= max_items_num) {
+                                has_block_layout = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!has_block_layout) {
+                        return;
+                    }
+                }
+                if (base_is_rms) {
+                    // Mirrors RMSKernelBfyxOpt::Validate so the fused node always gets an impl.
+                    const auto rms_output = input_data.get_output_layout();
+                    const auto rms_input = input_data.get_input_layout(0);
+                    // lws = row/group_size * 16 must fit get_max_lws in rms_kernel_bfyx_opt.cpp.
+                    const auto lws = (row_size / group_size) * 16;
+                    const auto& device_info = p.get_engine().get_device_info();
+                    const auto local_mem_per_wi = 2 * ov::element::Type(rms_input.data_type).size();
+                    const auto max_lws = std::min<uint64_t>(device_info.max_work_group_size,
+                                                            device_info.max_local_mem_size / local_mem_per_wi);
+                    if (rms_output.is_dynamic() || rms_output.format != format::bfyx ||
+                        rms_input.format != format::bfyx || !unpadded(rms_output) || !unpadded(rms_input) ||
+                        group_size % 16 != 0 || lws > max_lws) {
+                        return;
+                    }
+                }
             }
 
             p.fuse_nodes(input_data, dynamic_quantize_node, &fusing_history);

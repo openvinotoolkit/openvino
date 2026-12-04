@@ -1258,9 +1258,11 @@ void program::fuse_nodes(program_node &fused_node,
                          program_node &peer_node,
                          std::map<primitive_id, std::vector<std::pair<primitive_id, size_t>>>* fusing_history) {
     auto peer_layouts = peer_node.get_output_layouts();
-    OPENVINO_ASSERT(peer_layouts.size() == 1 || (peer_layouts.size() == 2 && peer_node.is_type<dynamic_quantize>()));
-    if (peer_layouts.size() == 2) {
-        fused_node.set_num_outputs(2);
+    // A fused dynamic_quantize can publish several outputs; the host node must match.
+    const bool multi_output_dq = peer_node.is_type<dynamic_quantize>() && peer_layouts.size() > 1;
+    OPENVINO_ASSERT(peer_layouts.size() == 1 || multi_output_dq);
+    if (multi_output_dq) {
+        fused_node.set_num_outputs(peer_layouts.size());
     }
 
     fused_primitive_desc local_desc(peer_node.get_primitive());

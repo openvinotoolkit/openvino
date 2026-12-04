@@ -3,14 +3,25 @@
 //
 
 #include "include/batch_headers/fetch_data.cl"
+#include "include/batch_headers/bf16_utils.cl"
 
 #if !IS_DYNAMIC
 __attribute__((reqd_work_group_size(LWS, 1, 1)))
+#endif
+#if defined(HAS_DYNAMIC_QUANTIZE)
+// A quantize block may not straddle sub groups: the block max is a sub group reduction.
+REQD_SUB_GROUP_SIZE(SUB_GROUP_SIZE)
 #endif
 KERNEL (mvn_gpu_bfyx_opt)(
     OPTIONAL_SHAPE_INFO_ARG
     const __global INPUT0_TYPE* input,
     __global OUTPUT_TYPE* restrict output
+#if defined(HAS_DYNAMIC_QUANTIZE)
+    , __global OUTPUT1_TYPE* output_scale
+#  if defined(GENERATE_PRECOMPUTED_REDUCTION)
+    , __global OUTPUT2_TYPE* output_precomputed_reduction
+#  endif
+#endif
 #if HAS_FUSED_OPS_DECLS
     , FUSED_OPS_DECLS
 #endif
@@ -32,15 +43,33 @@ KERNEL (mvn_gpu_bfyx_opt)(
     float my_sum = 0;
     float tmp;
 
+#if defined(HAS_DYNAMIC_QUANTIZE)
+    // SetDefault gives each sub group whole blocks, so the register cache covers whole blocks.
+    const uint sg_offset = get_sub_group_id() * BLOCKS_PER_SUB_GROUP * QUANTIZE_GROUP_SIZE;
+    const uint lane = get_sub_group_local_id();
+    ACTIVATION_TYPE dq_values[ITEMS_NUM];
+#endif
+
     //each WI reads items_num consecutive items from batch*feature
+#if defined(HAS_DYNAMIC_QUANTIZE)
+    for (uint i = 0; i < ITEMS_NUM; ++i)
+    {
+        dq_values[i] = TO_ACTIVATION_TYPE(DECODE_INPUT0_COMPUTE_TYPE(input[data_set_offset + sg_offset + lane + i * SUB_GROUP_SIZE]));
+        my_sum += DECODE_ACTIVATION_COMPUTE_TYPE(dq_values[i]);
+    }
+#else
     for (uint i=0; i<iters_num; ++i)
     {
         my_sum += DECODE_INPUT0_COMPUTE_TYPE(input[my_data_offset + i * workers_per_data_set]);
     }
+#endif
 
     my_sum = work_group_reduce_add(my_sum) / data_set_size;
 
 #if NORMALIZE_VARIANCE == 0
+#   if defined(HAS_DYNAMIC_QUANTIZE)
+#       error "A fused dynamic quantize requires a normalization with variance"
+#   endif
     for (uint i=0; i<iters_num; ++i) {
         uint iteration_in_data_set_offset = i * workers_per_data_set;
         ACTIVATION_TYPE result = TO_ACTIVATION_TYPE(DECODE_INPUT0_COMPUTE_TYPE(input[my_data_offset + iteration_in_data_set_offset])) - TO_ACTIVATION_TYPE(my_sum);
@@ -54,6 +83,14 @@ KERNEL (mvn_gpu_bfyx_opt)(
 #else
 
     float my_variance = 0.f;
+#if defined(HAS_DYNAMIC_QUANTIZE)
+    for (uint i = 0; i < ITEMS_NUM; ++i)
+    {
+        tmp = DECODE_ACTIVATION_COMPUTE_TYPE(dq_values[i]);
+        tmp -= my_sum;
+        my_variance = fma(tmp, tmp, my_variance);
+    }
+#else
     //each WI reads items_num consecutive items from batch*feature
     for (uint i=0; i<iters_num; ++i)
     {
@@ -61,6 +98,7 @@ KERNEL (mvn_gpu_bfyx_opt)(
         tmp -= my_sum;
         my_variance = fma(tmp, tmp, my_variance);
     }
+#endif
 
     my_variance = work_group_reduce_add(my_variance);
 
@@ -77,6 +115,62 @@ KERNEL (mvn_gpu_bfyx_opt)(
 
     my_variance = work_group_broadcast(my_variance, 0);
 
+#if defined(HAS_DYNAMIC_QUANTIZE)
+    for (uint i = 0; i < ITEMS_NUM; ++i)
+    {
+        ACTIVATION_TYPE result = (dq_values[i] - TO_ACTIVATION_TYPE(my_sum)) * TO_ACTIVATION_TYPE(my_variance);
+#   if HAS_FUSED_OPS
+        // The fused ops index the row through the position of the staged copy.
+        const uint dq_idx = sg_offset + lane + i * SUB_GROUP_SIZE;
+        FUSED_OPS;
+        dq_values[i] = TO_ACTIVATION_TYPE(FUSED_OPS_RESULT);
+#   else
+        dq_values[i] = TO_ACTIVATION_TYPE(ACTIVATION(result, ACTIVATION_PARAMS));
+#   endif
+#if defined(DQ_ROUND_TO_BF16)
+        // The standalone quantize would have read the row back as bf16.
+        dq_values[i] = _convert_as_bfloat16_float(_convert_bfloat16_as_ushort(dq_values[i]));
+#endif
+    }
+
+    for (uint b = 0; b < BLOCKS_PER_SUB_GROUP; ++b) {
+        float my_max = 0.0f;
+        for (uint j = 0; j < ITEMS_PER_BLOCK; ++j)
+            my_max = fmax(my_max, fabs(convert_float(DECODE_ACTIVATION_COMPUTE_TYPE(dq_values[b * ITEMS_PER_BLOCK + j]))));
+
+        // Same limit and comparison type as the standalone dynamic_quantize kernel.
+        ACTIVATION_COMPUTE_TYPE max_value = fmax((ACTIVATION_COMPUTE_TYPE)QUANT_INPUT_MIN_ABS, (ACTIVATION_COMPUTE_TYPE)sub_group_reduce_max(my_max));
+        ACTIVATION_COMPUTE_TYPE dq_scale = (ACTIVATION_COMPUTE_TYPE)QUANT_OUTPUT_MAX / max_value;
+
+        // Third output of a dynamic_quantize node: the sum of the quantized values of the block.
+#if defined(GENERATE_PRECOMPUTED_REDUCTION)
+        int precomputed_reduction = 0;
+#endif
+
+        for (uint j = 0; j < ITEMS_PER_BLOCK; ++j) {
+            const uint dq_idx = sg_offset + b * QUANTIZE_GROUP_SIZE + lane + j * SUB_GROUP_SIZE;
+            ACTIVATION_COMPUTE_TYPE scaled = convert_float(DECODE_ACTIVATION_COMPUTE_TYPE(dq_values[b * ITEMS_PER_BLOCK + j])) * dq_scale;
+            const OUTPUT_TYPE quantized = CAT(CAT(convert_, OUTPUT_TYPE), _rte)(scaled);
+            output[data_set_offset + dq_idx] = quantized;
+#if defined(GENERATE_PRECOMPUTED_REDUCTION)
+            precomputed_reduction += (int)quantized;
+#endif
+        }
+
+#if defined(GENERATE_PRECOMPUTED_REDUCTION)
+        precomputed_reduction = sub_group_reduce_add(precomputed_reduction);
+#endif
+
+        if (lane == 0) {
+            // Blocks are numbered in sub group order; each sub group owns consecutive ones.
+            const uint scale_idx = data_set_idx * NUM_QUANT_GROUPS + get_sub_group_id() * BLOCKS_PER_SUB_GROUP + b;
+            output_scale[scale_idx] = TO_OUTPUT1_TYPE((ACTIVATION_COMPUTE_TYPE)1.0f / dq_scale);
+#if defined(GENERATE_PRECOMPUTED_REDUCTION)
+            output_precomputed_reduction[scale_idx] = TO_OUTPUT2_TYPE(precomputed_reduction);
+#endif
+        }
+    }
+#else
     for (uint i=0; i<iters_num; ++i) {
         uint iteration_in_data_set_offset = i * workers_per_data_set;
         ACTIVATION_TYPE result = (TO_ACTIVATION_TYPE(DECODE_INPUT0_COMPUTE_TYPE(input[my_data_offset + iteration_in_data_set_offset])) - TO_ACTIVATION_TYPE(my_sum)) * TO_ACTIVATION_TYPE(my_variance);
@@ -87,5 +181,6 @@ KERNEL (mvn_gpu_bfyx_opt)(
         output[my_data_offset + iteration_in_data_set_offset] = TO_OUTPUT_TYPE(ACTIVATION(result, ACTIVATION_PARAMS));
 #   endif
     }
+#endif
 #endif
 }
