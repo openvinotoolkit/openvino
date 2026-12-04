@@ -173,7 +173,7 @@ bool RandomUniform::needPrepareParams() const {
 
 void RandomUniform::prepareParams() {
     m_out_shape = getDstMemoryAtPort(0)->getShape().getStaticDims();
-    m_output_elements_count = std::accumulate(m_out_shape.begin(), m_out_shape.end(), 1LU, std::multiplies<>());
+    m_output_elements_count = std::accumulate(m_out_shape.begin(), m_out_shape.end(), uint64_t{1}, std::multiplies<>());
 
     if (m_algo == PHILOX) {
         m_skip_count = m_output_elements_count * SKIP_CONST;
