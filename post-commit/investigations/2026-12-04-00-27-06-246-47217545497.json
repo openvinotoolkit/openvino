@@ -1,0 +1,44 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-04-00-27-06-246-47217545497",
+  "timestamp": "2026-12-04T00:27:06Z",
+  "run_id": "47217545497",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/47217545497",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "commit_sha": "de5ba93133885aa01b3fd16d27ba7c63642d2655",
+  "pr_number": "39968",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/39968",
+  "author": null,
+  "category": "Code Issue",
+  "title": "smoke_SparsePA_CPU_InvalidInputs tests fail: invalid paged-attention input accepted instead of rejected",
+  "signature": "SparsePA CPU invalid-input test: infer() accepted invalid paged input, expected exception not raised (invalid input was accepted)|Code Issue",
+  "signature_hash": "649975162c29f361",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "CPU functional tests / CPU functional tests",
+      "conclusion": "failure",
+      "symptom": "3 smoke_SparsePA_CPU_InvalidInputs cases (BlockIdOutOfRange, NegativeBlockId, SubsequenceBeginsShort) do not throw; sparse_pa.cpp:785 reports 'the invalid input was accepted'"
+    },
+    {
+      "name": "ci/gha_overall_status",
+      "conclusion": "failure",
+      "symptom": "Aggregate gate job; fails because CPU functional tests failed"
+    }
+  ],
+  "key_errors": [
+    "src/plugins/intel_cpu/tests/functional/custom/single_layer_tests/classes/sparse_pa.cpp:785: Failure\nFailed\nthe invalid input was accepted\n[  FAILED  ] smoke_SparsePA_CPU_InvalidInputs/SparsePALayerCPUTest.CompareWithRefs/...Invalid=BlockIdOutOfRange (also Invalid=NegativeBlockId, Invalid=SubsequenceBeginsShort)",
+    "ERROR:test_parallel_runner:Printing [3/3] failed tests\nINFO:test_parallel_runner:failed test counter is: 3 (passed 164158, skipped 16190, disabled 16)",
+    "ERROR:test_parallel_runner:Run is not successful\n##[error]Process completed with exit code 255."
+  ],
+  "root_cause": "Three smoke_SparsePA_CPU_InvalidInputs cases (BlockIdOutOfRange, NegativeBlockId, SubsequenceBeginsShort, all Hint=dynamic) call infer() with invalid paged-attention inputs and expect an exception, but infer() returns normally. The validator that should reject them, check_paged_page_table (src/plugins/intel_cpu/src/nodes/kernels/sparse_attn/paged_page_table_check.hpp, called from SparsePA::execute at src/plugins/intel_cpu/src/nodes/sparse_pa.cpp:345), therefore did not throw on this path. The mechanism is not verified: no local build was run, the local clone is shallow (one commit), and the commit diff was not readable through the GitHub integrity filter. The triggering commit de5ba931 (PR #39968, docs and telemetry) changes only docs/articles_en and tests/layer_tests according to the pre-analysis snapshot, so it cannot have introduced this CPU regression directly. The same signature has now failed on three master commits recorded in repo memory (8337366, 67dc1b36, de5ba931), so the break predates this commit.",
+  "reproduction_steps": "CPU: build ov_cpu_func_tests (not attempted in this run), then run install/tests/ov_cpu_func_tests --gtest_filter='smoke_SparsePA_CPU_InvalidInputs*'. Expect the three Invalid=BlockIdOutOfRange, NegativeBlockId and SubsequenceBeginsShort cases to fail with 'the invalid input was accepted'.",
+  "recommended_actions": [
+    "Reproduce with the gtest filter above and confirm whether SparsePA::execute (sparse_pa.cpp:345 check_paged_page_table call) runs for the Hint=dynamic invalid cases. If it does not, find the path that skips it; if it does, find why the block-id check passes.",
+    "Bisect master commits since 2026-12-02 that touch src/plugins/intel_cpu/src/nodes/sparse_pa.cpp, src/plugins/intel_cpu/src/nodes/kernels/sparse_attn/, or src/plugins/intel_cpu/tests/functional/custom/single_layer_tests/classes/sparse_pa.cpp. The failure is present at 8337366, 67dc1b36 and de5ba931, so the regression starts earlier than this commit.",
+    "Route to the intel_cpu SparsePA owners. Do not relax the test expectations until the intended rejection contract is confirmed.",
+    "Add a unit test that calls check_paged_page_table directly for each invalid case, so validator regressions surface without the full model path."
+  ],
+  "prevention_strategies": "Add direct unit coverage for check_paged_page_table (block id out of range, negative block id, subsequence_begins short) so the validator is tested independently of the plugin execution path. Gate CPU functional test changes on the smoke_SparsePA_CPU_InvalidInputs filter.",
+  "historical_context": "Signature 649975162c29f361: first seen 2026-12-03T08:29:28Z (run 47053455463, commit 8337366), second occurrence run 47106150327 (commit 67dc1b36), third occurrence this run (47217545497, commit de5ba931). Count is 3 after this run. The ONNX pytest-forked signature 86746a31132f09d8 from run 47106150327 did not recur in this run. Recommended actions from the earlier investigations remain open; no fix commit is recorded in repo memory."
+}
