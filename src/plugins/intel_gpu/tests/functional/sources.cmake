@@ -358,6 +358,8 @@ set(GPU_FUNCTIONAL_TEST_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/dynamic/matmul_weights_decompression.cpp
     ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/dynamic/moe.cpp
     ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/dynamic/moe_expert_sort.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/dynamic/moe_grouped_matmul_fusion.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/dynamic/moe_grouped_matmul_hint.cpp
     ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/dynamic/moe_scatter_reduce.cpp
     ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/dynamic/moe_grouped_matmul_hint.cpp
     ${CMAKE_CURRENT_LIST_DIR}/subgraph_tests/dynamic/qdq_stripping.cpp

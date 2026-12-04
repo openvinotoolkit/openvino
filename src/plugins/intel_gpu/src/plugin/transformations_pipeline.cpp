@@ -113,6 +113,7 @@
 #include "plugin/transformations/fuse_avg_down.hpp"
 #include "plugin/transformations/fuse_atan2_decomposed.hpp"
 #include "plugin/transformations/fuse_grouped_depth_to_space.hpp"
+#include "plugin/transformations/fuse_grouped_matmul_moe.hpp"
 #include "plugin/transformations/fuse_hadamard_fc.hpp"
 #include "plugin/transformations/fuse_moe_router.hpp"
 #include "plugin/transformations/fuse_moe_router_scale.hpp"
@@ -1119,6 +1120,14 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
                                                                                          supported_compressed_weights_types);
             manager.register_pass<ov::intel_gpu::FuseMoERouter>(supported_activation_types);
 
+            // GroupedMatMul MoE block: expert sort and combine tail fusions normalize the exporter variations (they keep the block
+            // on the grouped GEMMs if the MOECompressed fusion declines it). FuseMoEExpertSort compares the dynamic numbers of tokens
+            // of the token source and of the router ids by symbol
+            manager.register_pass<ov::pass::SymbolicPropagation>();
+            manager.register_pass<ov::intel_gpu::FuseMoEExpertSort>(device_info.max_work_group_size);
+            manager.register_pass<ov::intel_gpu::FuseMoEScatterReduce>();
+            manager.register_pass<ov::intel_gpu::MarkGroupedMatMulRowsPerToken>();
+
             if (!config.get_moe_disable_fusion()) {
                 // MOE3GemmCompressed kernel dispatches expert GEMMs through
                 // oneDNN, which requires an in-order OCL queue.  If oneDNN is
@@ -1126,14 +1135,11 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
                 // queue stays out-of-order and the oneDNN stream creation may assert.
                 manager.register_pass<ov::intel_gpu::NormalizeMoEOutputReshape>();
                 manager.register_pass<ov::pass::MoeOpFusion>();
+                const size_t subgroup_size = device_info.arch >= cldnn::gpu_arch::xe2 ? 32 : 16;
+                manager.register_pass<ov::intel_gpu::FuseGroupedMatMulMoE>(supported_activation_types, subgroup_size);
                 manager.register_pass<ov::intel_gpu::FuseMoERouterScale>();
                 manager.register_pass<ov::intel_gpu::FuseMOESharedExpert>();
             }
-            // FuseMoEExpertSort compares the dynamic numbers of tokens of the token source and of the router ids by symbol
-            manager.register_pass<ov::pass::SymbolicPropagation>();
-            manager.register_pass<ov::intel_gpu::FuseMoEExpertSort>(device_info.max_work_group_size);
-            manager.register_pass<ov::intel_gpu::FuseMoEScatterReduce>();
-            manager.register_pass<ov::intel_gpu::MarkGroupedMatMulRowsPerToken>();
         }
 
         register_grouped_matmul_decomposition(manager, device_info, config, infer_precision);

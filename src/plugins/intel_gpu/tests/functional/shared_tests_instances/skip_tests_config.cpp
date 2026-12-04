@@ -234,6 +234,8 @@ const std::vector<std::regex>& disabled_test_patterns() {
             patterns.push_back(std::regex(R"(.*smoke_MoE3GemmCompressedFusion.*)"));
             patterns.push_back(std::regex(R"(.*smoke_MoEOffload.*)"));
             patterns.push_back(std::regex(R"(.*smoke_MoEExpertSort.*)"));
+            patterns.push_back(std::regex(R"(.*smoke_MoEGroupedMatMulFusion.*)"));
+            patterns.push_back(std::regex(R"(.*smoke_MoEGroupedMatMulHint.*)"));
             patterns.push_back(std::regex(R"(.*smoke_MoEScatterReduce.*)"));
             patterns.push_back(std::regex(R"(.*smoke_MoEGroupedMatMulHint.*)"));
             // Dynamic quantization of fp8 and mxfp8 models supported only through oneDNN (disabled for non-systolic platforms)
