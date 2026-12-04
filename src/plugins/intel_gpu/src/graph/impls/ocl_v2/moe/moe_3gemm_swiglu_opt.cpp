@@ -1213,6 +1213,10 @@ public:
         if (info.arch < gpu_arch::xe2 || !info.supports_immad || !MoE3GemmDynQuan::is_supported(params)) {
             return false;
         }
+        // static_sbzp (zero points after the scales) needs f16 / bf16 activations
+        if (params.typed_desc<moe_3gemm_fused_compressed>()->decompression_zero_point_after_scale) {
+            return false;
+        }
         for (auto weight : {MOE3GemmInputIndex::WEIGHT_0, MOE3GemmInputIndex::WEIGHT_1, MOE3GemmInputIndex::WEIGHT_2}) {
             const auto weight_dt = params.get_input_layout(static_cast<size_t>(weight)).data_type;
             const auto supported = config.has_zp ? std::vector<data_types>{data_types::u4, data_types::i4}
@@ -1232,6 +1236,10 @@ public:
 
     // Weights without a batched GEMV OCL kernel decode through the grouped GEMM path instead
     static MoeGemmImpl select_decode_impl(const RuntimeParams& params, data_types weight_dt) {
+        // Only the grouped GEMM applies zero points after the scales
+        if (params.typed_desc<moe_3gemm_fused_compressed>()->decompression_zero_point_after_scale) {
+            return MoeGemmImpl::grouped_gemm;
+        }
         if (MoE3GemmInt3Gemv::is_supported(params)) {
             return MoeGemmImpl::int3_batched_gemv;
         }
@@ -1240,8 +1248,10 @@ public:
 
     static MoeGemmImpl select_prefill_impl(const RuntimeParams& params, data_types weight_dt) {
         const auto& config = params.get_program().get_config();
-        // No GEMV-based prefill for this weight type (u3): prefill goes through the grouped GEMM path
-        if (!is_batched_gemv_supported(weight_dt) || config.get_moe_use_grouped_gemm_prefill()) {
+        // No GEMV-based prefill for this weight type (u3), or zero points applied after the scales: prefill goes through
+        // the grouped GEMM path
+        if (!is_batched_gemv_supported(weight_dt) || params.typed_desc<moe_3gemm_fused_compressed>()->decompression_zero_point_after_scale ||
+            config.get_moe_use_grouped_gemm_prefill()) {
             return select_grouped_gemm_impl(params);
         }
         return MoeGemmImpl::per_expert_onednn;
@@ -2395,11 +2405,15 @@ public:
 
             bool has_k_groups = (group_size < K);
             const bool zp_host_scalar = static_cast<bool>(_grouped_zp_host_scalars[gemm_idx]);
+            // prepare_quantization stored zp * scale in the floating-point zero points
+            const auto qmode = has_zp && cur_moe->decompression_zero_point_after_scale && zp_dts[gemm_idx] == dnnl::memory::data_type::f16
+                                   ? dnnl::quantization_mode::static_sbzp
+                                   : dnnl::quantization_mode::static_sazp;
             if (has_k_groups) {
                 // per-expert(0) x per-K-group(1) x per-N-channel(2)
-                attr.set_scales(DNNL_ARG_WEIGHTS, (1 << 0) | (1 << 1) | (1 << 2), {group_size, 1}, dnnl::memory::data_type::f16);
+                attr.set_scales(DNNL_ARG_WEIGHTS, (1 << 0) | (1 << 1) | (1 << 2), {group_size, 1}, dnnl::memory::data_type::f16, false, qmode);
                 if (has_zp && !zp_host_scalar) {
-                    attr.set_zero_points(DNNL_ARG_WEIGHTS, (1 << 0) | (1 << 1) | (1 << 2), {group_size, 1}, zp_dts[gemm_idx]);
+                    attr.set_zero_points(DNNL_ARG_WEIGHTS, (1 << 0) | (1 << 1) | (1 << 2), {group_size, 1}, zp_dts[gemm_idx], false, qmode);
                 }
             } else {
                 // per-expert(0) x per-N-channel(2), no K-grouping

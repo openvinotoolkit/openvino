@@ -85,6 +85,15 @@ struct moe_3gemm_swiglu_opt : public ImplementationManager {
             }
             if (config.has_zp) {
                 const auto zp_dt = dt_of(zps[i]);
+                // A floating-point zero point holds zp * scale (prepare_quantization): the OneDNN grouped GEMM applies it
+                // after the scales (static_sbzp)
+                if (zp_dt == ov::element::f16) {
+                    const auto prim = std::static_pointer_cast<const moe_3gemm_fused_compressed>(node.get_primitive());
+                    if (!prim->decompression_zero_point_after_scale || wei_dt == ov::element::u3) {
+                        return false;
+                    }
+                    continue;
+                }
                 // The batched GEMV reads 4-bit zero points packed and 8-bit ones unpacked, but only the 4-bit GEMV
                 // takes both: 4-bit weights accept 4-bit or u8 zero points (GGUF Q4_1/Q4_K), 8-bit weights 8-bit ones.
                 // u3 never runs it (OneDNN grouped GEMM) and its zp is u8, so it is exempt.
