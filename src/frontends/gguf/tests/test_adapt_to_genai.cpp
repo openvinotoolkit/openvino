@@ -523,16 +523,17 @@ TEST(GGUFAdaptToGenAI, BatchedMaskKeepsSequencesSeparateAndExcludesPadding) {
     name_probe_outputs(m.model);
     ov::Core core;
     auto request = core.compile_model(m.model, "CPU").create_infer_request();
-    // The second sequence has two left-padding columns and one current token.
-    for (size_t past : {0, 2}) {
+    // The second sequence has two left-padding columns and one current token. One-based
+    // positions, as HF Gemma3 VLMs use, must produce the same masks.
+    for (const auto& [origin, past] : std::vector<std::pair<int64_t, size_t>>{{0, 0}, {0, 2}, {1, 0}, {1, 2}}) {
         ov::Tensor ids(ov::element::i64, {2, 3}), positions(ov::element::i64, {2, 3});
         ov::Tensor attention(ov::element::i64, {2, past + 3}), beams(ov::element::i32, {2});
         std::fill_n(ids.data<int64_t>(), ids.get_size(), 1);
         std::fill_n(attention.data<int64_t>(), attention.get_size(), 1);
         attention.data<int64_t>()[past + 3] = attention.data<int64_t>()[past + 4] = 0;
         for (size_t i = 0; i < 3; ++i) {
-            positions.data<int64_t>()[i] = past + i;
-            positions.data<int64_t>()[3 + i] = std::max<int64_t>(0, int64_t(past + i) - 2);
+            positions.data<int64_t>()[i] = origin + past + i;
+            positions.data<int64_t>()[3 + i] = origin + std::max<int64_t>(0, int64_t(past + i) - 2);
         }
         beams.data<int32_t>()[0] = 0;
         beams.data<int32_t>()[1] = 1;
@@ -1112,66 +1113,41 @@ TEST(GGUFAdaptToGenAI, EmbdLeadingAxisSelfCorrectsUnderBothLayouts) {
     }
 }
 
-// Functional regression test: under the pre-PA layout ([1, tokens]), FixInpOutIdsRowSelect must
-// still select just the last token's row (the row-selection's whole point -- skip projecting
-// every other prompt position to vocab). Under the post-PA layout ([tokens, 1]) each row already
-// holds exactly one token, so "last row within a row" is the identity: all tokens pass through
-// unchanged, and genai's own PagedAttention machinery -- not this graph -- picks which ones matter.
-TEST(GGUFAdaptToGenAI, InpOutIdsRowSelectionCorrectUnderBothLayouts) {
+// llama.cpp's in-layer output-row selection (inp_out_ids) is dropped: every position reaches the
+// logits in both the pre-PA ([1, tokens]) and post-PA ([tokens, 1]) layouts, and GenAI selects the
+// last token before the LM head, as for Optimum IRs.
+TEST(GGUFAdaptToGenAI, InpOutIdsRowSelectionIsLeftToGenAI) {
     const int64_t hidden = 3;
     auto m = build_minimal_gguf_model(/*vocab=*/8, hidden, /*with_inp_out_ids=*/true);
-    // Add the probe Result before running the pass, same reasoning as the embd functional test.
+    m.row_select->get_rt_info()["gguf.test_row_select"] = true;
     auto row_result = std::make_shared<v0::Result>(m.row_select);
     m.model->add_results({row_result});
     ASSERT_TRUE(AdaptToGenAI().run_on_model(m.model));
     m.model->validate_nodes_and_infer_types();
+    for (const auto& parameter : m.model->get_parameters())
+        EXPECT_EQ(parameter->output(0).get_names().count("inp_out_ids"), 0);
+    const auto& row_rt_info = row_result->get_input_node_ptr(0)->get_rt_info();
+    EXPECT_EQ(row_rt_info.count("gguf.test_row_select"), 1);
+    EXPECT_EQ(row_rt_info.count("gguf.token_embedding"), 1);
 
     ov::Core core;
-    auto compiled = core.compile_model(m.model, "CPU");
-    auto req = compiled.create_infer_request();
-
+    auto req = core.compile_model(m.model, "CPU").create_infer_request();
     const std::vector<int64_t> tokens{2, 5, 7};
     const size_t T = tokens.size();
-
-    // Pre-PA layout: input_ids [1, tokens] -- only the last token's row survives.
-    {
-        ov::Tensor t(ov::element::i64, {1, T});
+    for (const auto& ids_shape : {ov::Shape{1, T}, ov::Shape{T, 1}}) {
+        ov::Tensor t(ov::element::i64, ids_shape);
         std::copy(tokens.begin(), tokens.end(), t.data<int64_t>());
         req.set_tensor("input_ids", t);
         req.infer();
         auto row_out = req.get_tensor(row_result->output(0));
         auto logits = req.get_tensor("logits");
-
-        ASSERT_EQ(row_out.get_size(), (size_t)hidden);
-        ASSERT_EQ(logits.get_shape(), (ov::Shape{1, 1, 1}));
-        const float* data = row_out.data<float>();
-        float expected = 0.f;
-        for (int64_t h = 0; h < hidden; ++h) {
-            const auto value = static_cast<float>(tokens.back() * hidden + h);
-            EXPECT_FLOAT_EQ(data[h], value);
-            expected += value;
-        }
-        EXPECT_FLOAT_EQ(logits.data<float>()[0], expected);
-    }
-
-    // Post-PA layout: input_ids [tokens, 1] -- every row already holds one token, so all T rows
-    // pass through unchanged, in order.
-    {
-        ov::Tensor t(ov::element::i64, {T, 1});
-        std::copy(tokens.begin(), tokens.end(), t.data<int64_t>());
-        req.set_tensor("input_ids", t);
-        req.infer();
-        auto row_out = req.get_tensor(row_result->output(0));
-        auto logits = req.get_tensor("logits");
-
-        ASSERT_EQ(row_out.get_size(), T * (size_t)hidden);
-        ASSERT_EQ(logits.get_shape(), (ov::Shape{T, 1, 1}));
-        const float* data = row_out.data<float>();
+        ASSERT_EQ(row_out.get_size(), T * static_cast<size_t>(hidden));
+        ASSERT_EQ(logits.get_shape(), (ov::Shape{ids_shape[0], ids_shape[1], 1}));
         for (size_t i = 0; i < T; ++i) {
             float expected = 0.f;
             for (int64_t h = 0; h < hidden; ++h) {
                 const auto value = static_cast<float>(tokens[i] * hidden + h);
-                EXPECT_FLOAT_EQ(data[i * hidden + h], value);
+                EXPECT_FLOAT_EQ(row_out.data<float>()[i * hidden + h], value);
                 expected += value;
             }
             EXPECT_FLOAT_EQ(logits.data<float>()[i], expected);
@@ -1179,9 +1155,8 @@ TEST(GGUFAdaptToGenAI, InpOutIdsRowSelectionCorrectUnderBothLayouts) {
     }
 }
 
-// Functional/structural regression test for the whole bug class FixEmbdAxis and
-// FixInpOutIdsRowSelect fix: a genai-adapted model whose residual stream (embd) feeds a REAL
-// attention block (Q/K/V projections, a stateful KV cache, and an actual
+// Functional/structural regression test for the whole bug class FixEmbdAxis fixes: a genai-adapted model whose residual
+// stream (embd) feeds a REAL attention block (Q/K/V projections, a stateful KV cache, and an actual
 // v13::ScaledDotProductAttention) must survive ov::pass::SDPAToPagedAttention -- the exact
 // transformation that rewrites input_ids to rank-1 [tokens] and is what actually exposed this bug
 // (see the class comment on FixEmbdAxis in adapt_to_genai.cpp). Unlike the tests above, which probe
@@ -1448,6 +1423,13 @@ INSTANTIATE_TEST_SUITE_P(GGUFAdaptToGenAI,
                                           testing::Bool()));
 
 constexpr float lm_head_soft_cap = 5.0f;
+constexpr float lm_head_logit_scale = 0.5f;
+
+enum class LmHeadTail { Plain, Softcap, ScaledSoftcap };
+
+bool has_softcap(LmHeadTail tail) {
+    return tail != LmHeadTail::Plain;
+}
 
 float lm_head_weight(int64_t row, int64_t col) {
     return 0.25f * static_cast<float>(row - col);
@@ -1455,12 +1437,12 @@ float lm_head_weight(int64_t row, int64_t col) {
 
 // Replaces the logits Result's input with the LM head as the frontend emits it: a rank-4
 // [1, 1, tokens, hidden] MatMul against [vocab, hidden], optionally followed by Gemma's final-logit
-// softcap (x * (1/cap) -> tanh -> * cap) with [1, 1, 1, 1] scale constants.
+// softcap with [1, 1, 1, 1] scale constants, optionally after a logit scale (Muse-Glimmer).
 void attach_lm_head(const std::shared_ptr<ov::Model>& model,
                     const ov::Output<ov::Node>& hidden_states,
                     int64_t vocab,
                     int64_t hidden,
-                    bool softcap) {
+                    LmHeadTail tail) {
     ov::Output<ov::Node> hidden_4d = hidden_states;
     if (hidden_states.get_partial_shape().size() == 3) {
         hidden_4d = std::make_shared<v0::Unsqueeze>(hidden_states, v0::Constant::create(ov::element::i64, {1}, {0}));
@@ -1476,7 +1458,12 @@ void attach_lm_head(const std::shared_ptr<ov::Model>& model,
                                      v0::Constant::create(ov::element::f32, {(size_t)vocab, (size_t)hidden}, weight),
                                      false,
                                      true);
-    if (softcap) {
+    if (tail == LmHeadTail::ScaledSoftcap) {
+        logits =
+            std::make_shared<v1::Multiply>(logits,
+                                           v0::Constant::create(ov::element::f32, {1, 1, 1, 1}, {lm_head_logit_scale}));
+    }
+    if (has_softcap(tail)) {
         auto scale_down = v0::Constant::create(ov::element::f32, {1, 1, 1, 1}, {1.0f / lm_head_soft_cap});
         auto scale_up = v0::Constant::create(ov::element::f32, {1, 1, 1, 1}, {lm_head_soft_cap});
         logits = std::make_shared<v1::Multiply>(logits, scale_down);
@@ -1487,11 +1474,10 @@ void attach_lm_head(const std::shared_ptr<ov::Model>& model,
     model->validate_nodes_and_infer_types();
 }
 
-// GenAI's gather/slice-before-matmul only finds the LM head as Result <- MatMul, optionally behind
-// Divide -> Tanh -> Multiply, with a rank-3 MatMul input; returns the MatMul when that holds.
-std::shared_ptr<v0::MatMul> find_genai_lm_head(const std::shared_ptr<ov::Model>& model, bool softcap) {
+// Returns the MatMul when GenAI's gather/slice-before-matmul can find it (see AdaptToGenAI).
+std::shared_ptr<v0::MatMul> find_genai_lm_head(const std::shared_ptr<ov::Model>& model, LmHeadTail tail) {
     auto node = model->get_results()[0]->get_input_node_shared_ptr(0);
-    if (softcap) {
+    if (has_softcap(tail)) {
         const auto scale_up = ov::as_type_ptr<v1::Multiply>(node);
         if (!scale_up) {
             return nullptr;
@@ -1505,6 +1491,13 @@ std::shared_ptr<v0::MatMul> find_genai_lm_head(const std::shared_ptr<ov::Model>&
             return nullptr;
         }
         node = scale_down->get_input_node_shared_ptr(0);
+        if (tail == LmHeadTail::ScaledSoftcap) {
+            const auto logit_scale = ov::as_type_ptr<v1::Multiply>(node);
+            if (!logit_scale) {
+                return nullptr;
+            }
+            node = logit_scale->get_input_node_shared_ptr(0);
+        }
     }
     auto matmul = ov::as_type_ptr<v0::MatMul>(node);
     if (!matmul || matmul->get_input_partial_shape(0).size() != 3) {
@@ -1587,21 +1580,21 @@ TEST(GGUFAdaptToGenAI, SurvivesSDPAToPagedAttentionWithRealAttentionBlock) {
     }
 }
 
-class GGUFAdaptToGenAILmHead : public ::testing::TestWithParam<bool> {};
+class GGUFAdaptToGenAILmHead : public ::testing::TestWithParam<LmHeadTail> {};
 
 // Without the rank-3 Result <- MatMul form, GenAI can't select the sampled tokens before the LM
 // head, and PagedAttention prefill projects every prompt token to vocab.
 TEST_P(GGUFAdaptToGenAILmHead, ExposesHeadForGenAITokenSelection) {
-    const bool softcap = GetParam();
+    const auto tail = GetParam();
     const int64_t vocab = 6, hidden = 3;
     auto m = build_minimal_gguf_model(vocab, hidden);
-    attach_lm_head(m.model, m.embd, vocab, hidden, softcap);
+    attach_lm_head(m.model, m.embd, vocab, hidden, tail);
 
     ASSERT_TRUE(AdaptToGenAI().run_on_model(m.model));
     ASSERT_NO_THROW(m.model->validate_nodes_and_infer_types());
     ASSERT_EQ(m.model->get_results().size(), 1);
-    ASSERT_NE(find_genai_lm_head(m.model, softcap), nullptr);
-    if (softcap) {
+    ASSERT_NE(find_genai_lm_head(m.model, tail), nullptr);
+    if (has_softcap(tail)) {
         const auto tanh = m.model->get_results()[0]->get_input_node_shared_ptr(0)->get_input_node_shared_ptr(0);
         const auto divisor = ov::as_type_ptr<v0::Constant>(tanh->get_input_node_ptr(0)->get_input_node_shared_ptr(1));
         ASSERT_NE(divisor, nullptr);
@@ -1624,7 +1617,10 @@ TEST_P(GGUFAdaptToGenAILmHead, ExposesHeadForGenAITokenSelection) {
             for (int64_t h = 0; h < hidden; ++h) {
                 expected += lm_head_weight(v, h) * static_cast<float>(token * hidden + h);
             }
-            if (softcap) {
+            if (tail == LmHeadTail::ScaledSoftcap) {
+                expected *= lm_head_logit_scale;
+            }
+            if (has_softcap(tail)) {
                 expected = lm_head_soft_cap * std::tanh(expected / lm_head_soft_cap);
             }
             EXPECT_NEAR(logits.data<float>()[token * vocab + v], expected, 1e-4f);
@@ -1634,32 +1630,46 @@ TEST_P(GGUFAdaptToGenAILmHead, ExposesHeadForGenAITokenSelection) {
 
 // GenAI applies its token selection after SDPAToPagedAttention, so the head must keep its form there.
 TEST_P(GGUFAdaptToGenAILmHead, KeepsHeadFormThroughSDPAToPagedAttention) {
-    const bool softcap = GetParam();
+    const auto tail = GetParam();
     const int64_t vocab = 8, hidden = 4;
     auto model = build_attention_gguf_model(vocab, hidden);
-    attach_lm_head(model, model->get_results()[0]->input_value(0), vocab, hidden, softcap);
+    attach_lm_head(model, model->get_results()[0]->input_value(0), vocab, hidden, tail);
 
     ASSERT_TRUE(AdaptToGenAI().run_on_model(model));
     ASSERT_TRUE(ov::pass::SDPAToPagedAttention().run_on_model(model));
     ASSERT_NO_THROW(model->validate_nodes_and_infer_types());
-    EXPECT_NE(find_genai_lm_head(model, softcap), nullptr);
+    EXPECT_NE(find_genai_lm_head(model, tail), nullptr);
 }
 
-INSTANTIATE_TEST_SUITE_P(Softcap, GGUFAdaptToGenAILmHead, ::testing::Bool());
+static std::string lm_head_tail_name(const ::testing::TestParamInfo<LmHeadTail>& info) {
+    switch (info.param) {
+    case LmHeadTail::Plain:
+        return "Plain";
+    case LmHeadTail::Softcap:
+        return "Softcap";
+    default:
+        return "ScaledSoftcap";
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(Tail,
+                         GGUFAdaptToGenAILmHead,
+                         ::testing::Values(LmHeadTail::Plain, LmHeadTail::Softcap, LmHeadTail::ScaledSoftcap),
+                         lm_head_tail_name);
 
 class GGUFAdaptToGenAIScaledLmHead : public ::testing::TestWithParam<float> {};
 
 TEST_P(GGUFAdaptToGenAIScaledLmHead, ExposesHeadForTokenSelectionAndPreservesLogits) {
     const int64_t vocab = 6, hidden = 3;
     auto m = build_minimal_gguf_model(vocab, hidden);
-    attach_lm_head(m.model, m.embd, vocab, hidden, false);
+    attach_lm_head(m.model, m.embd, vocab, hidden, LmHeadTail::Plain);
     const auto head = m.model->get_results()[0]->input_value(0);
     auto scaled =
         std::make_shared<v1::Multiply>(head, v0::Constant::create(ov::element::f32, {1, 1, 1, 1}, {GetParam()}));
     m.model->get_results()[0]->input(0).replace_source_output(scaled);
 
     ASSERT_TRUE(AdaptToGenAI().run_on_model(m.model));
-    ASSERT_NE(find_genai_lm_head(m.model, false), nullptr);
+    ASSERT_NE(find_genai_lm_head(m.model, LmHeadTail::Plain), nullptr);
     auto request = ov::Core{}
                        .compile_model(m.model, "CPU", ov::hint::inference_precision(ov::element::f32))
                        .create_infer_request();
@@ -1684,7 +1694,7 @@ TEST_P(GGUFAdaptToGenAIScaledLmHead, ExposesHeadForTokenSelectionAndPreservesLog
 TEST_P(GGUFAdaptToGenAIScaledLmHead, KeepsHeadVisibleAfterPagedAttentionConversion) {
     const int64_t vocab = 8, hidden = 4;
     auto model = build_attention_gguf_model(vocab, hidden);
-    attach_lm_head(model, model->get_results()[0]->input_value(0), vocab, hidden, false);
+    attach_lm_head(model, model->get_results()[0]->input_value(0), vocab, hidden, LmHeadTail::Plain);
     const auto head = model->get_results()[0]->input_value(0);
     auto scaled =
         std::make_shared<v1::Multiply>(head, v0::Constant::create(ov::element::f32, {1, 1, 1, 1}, {GetParam()}));
@@ -1692,14 +1702,14 @@ TEST_P(GGUFAdaptToGenAIScaledLmHead, KeepsHeadVisibleAfterPagedAttentionConversi
 
     ASSERT_TRUE(AdaptToGenAI().run_on_model(model));
     ASSERT_TRUE(ov::pass::SDPAToPagedAttention().run_on_model(model));
-    ASSERT_NE(find_genai_lm_head(model, false), nullptr);
+    ASSERT_NE(find_genai_lm_head(model, LmHeadTail::Plain), nullptr);
 }
 
 INSTANTIATE_TEST_SUITE_P(OutputScale, GGUFAdaptToGenAIScaledLmHead, ::testing::Values(0.25f, 1.5f));
 
 TEST(GGUFAdaptToGenAI, SharedHeadRetainsSeparateOutputScale) {
     auto m = build_minimal_gguf_model(6, 3);
-    attach_lm_head(m.model, m.embd, 6, 3, false);
+    attach_lm_head(m.model, m.embd, 6, 3, LmHeadTail::Plain);
     const auto head = m.model->get_results()[0]->input_value(0);
     ov::frontend::gguf::name_output(head.get_node_shared_ptr(), "unscaled_logits");
     auto scaled = std::make_shared<v1::Multiply>(head, v0::Constant::create(ov::element::f32, {1, 1, 1, 1}, {0.25f}));
