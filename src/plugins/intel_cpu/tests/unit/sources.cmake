@@ -236,7 +236,7 @@ set(CPU_UNIT_TESTS_MLAS_SRCS
 )
 
 set(CPU_UNIT_TESTS_KLEIDIAI_SRCS
-    ${CMAKE_CURRENT_LIST_DIR}/kai_kernel_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/nodes/executors/kleidiai/kai_kernel_test.cpp
 )
 
 set(CPU_UNIT_TESTS_CHECK_SOURCES_EXCLUDE_FILES)

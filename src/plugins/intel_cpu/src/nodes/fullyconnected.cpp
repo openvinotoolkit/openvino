@@ -253,6 +253,11 @@ bool FullyConnected::isSupportedCompressedOperation([[maybe_unused]] const std::
         }
 
         const auto weightsType = op->input(WEIGHTS).get_element_type();
+        // KleidiAI reads every row of 4-bit weights from a byte boundary, while OpenVINO stores them back to back, so
+        // odd rows (IC for [OC, IC] weights, OC for [IC, OC] ones) keep the weights on the decompression path.
+        if (weightsType.bitwidth() == 4 && (IC % 2 != 0 || OC % 2 != 0)) {
+            return false;
+        }
         const bool hasWeightZeroPoints = op->get_input_size() > WEIGHT_ZERO_POINTS &&
                                          op->input(WEIGHT_ZERO_POINTS).get_element_type() != ov::element::dynamic;
 
@@ -507,7 +512,8 @@ bool FullyConnected::canFuse(const NodePtr& node) const {
 #if defined(OV_CPU_WITH_KLEIDIAI)
     // Only Kleidiai kernels supports dynamic quantization for ARM and
     // it doesn't support postOps fusion currently.
-    if (context->getConfig().fcDynamicQuantizationGroupSize == UINT64_MAX) {
+    if (getAlgorithm() == Algorithm::FullyConnectedCompressed &&
+        context->getConfig().fcDynamicQuantizationGroupSize == UINT64_MAX) {
         return false;
     }
 #endif
