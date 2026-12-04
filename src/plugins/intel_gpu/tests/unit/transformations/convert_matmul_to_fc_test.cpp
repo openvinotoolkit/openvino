@@ -9,6 +9,8 @@
 
 #include <string>
 #include <memory>
+#include <tuple>
+#include <vector>
 
 #include <openvino/core/model.hpp>
 #include "openvino/opsets/opset1_decl.hpp"
@@ -52,6 +54,24 @@ TEST(ExperimentalMixedSwiGLUTransformation, rejects_missing_device_features) {
     EXPECT_TRUE(experimental_mixed_swiglu_supported(info));
     info.supports_fp16_denorms = false;
     EXPECT_FALSE(experimental_mixed_swiglu_supported(info));
+}
+
+TEST(ExperimentalMixedSwiGLUTransformation, respects_shape_dispatch_boundaries) {
+    for (const auto& test : std::vector<std::tuple<size_t, size_t, bool>>{
+             {512, 127, true}, {544, 127, false}, {544, 128, true}, {2048, 1, false}}) {
+        const auto [width, outputs, expected] = test;
+        SCOPED_TRACE(::testing::Message() << "width=" << width << " outputs=" << outputs);
+        auto input = std::make_shared<ov::opset1::Parameter>(ov::element::f32, ov::Shape{1, 1, width});
+        auto weights = ov::opset1::Constant::create(ov::element::f16, ov::Shape{2 * outputs, width}, {0.1F});
+        auto convert = std::make_shared<ov::opset1::Convert>(weights, ov::element::f32);
+        auto matmul = std::make_shared<ov::opset1::MatMul>(input, convert, false, true);
+        auto axis = ov::opset1::Constant::create(ov::element::i64, ov::Shape{}, {-1});
+        auto lengths = ov::opset1::Constant::create(ov::element::i64, ov::Shape{2}, {outputs, outputs});
+        auto split = std::make_shared<ov::op::v1::VariadicSplit>(matmul, axis, lengths);
+        auto swish = std::make_shared<ov::op::v4::Swish>(split->output(0));
+        auto product = std::make_shared<ov::op::v1::Multiply>(swish, split->output(1));
+        EXPECT_EQ(is_experimental_mixed_swiglu(matmul), expected);
+    }
 }
 
 TEST(ExperimentalMixedSwiGLUTransformation, requires_option_marker_and_supported_consumers) {
