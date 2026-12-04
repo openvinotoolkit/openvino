@@ -215,11 +215,19 @@ std::set<std::string> device_list_to_set(const std::string& device_list) {
 void validate_closure_metadata_sizes(std::size_t closure_size,
                                      std::size_t lazy_closure_size,
                                      std::size_t is_remote_size,
-                                     std::size_t closure_uid_size) {
+                                     std::size_t closure_uid_size,
+                                     std::size_t scales_size,
+                                     std::size_t zerops_size) {
     NPUW_ASSERT(lazy_closure_size == closure_size &&
                 "Malformed ORC blob: lazy_closure size does not match closure size");
     NPUW_ASSERT(is_remote_size == closure_size && "Malformed ORC blob: is_remote size does not match closure size");
     NPUW_ASSERT(closure_uid_size == closure_size && "Malformed ORC blob: closure_uid size does not match closure size");
+    // Quantization metadata is optional, but when present it is indexed by closure index
+    const bool has_quant_metadata = scales_size != 0 || zerops_size != 0;
+    NPUW_ASSERT((!has_quant_metadata || scales_size == closure_size) &&
+                "Malformed ORC blob: scales size does not match closure size");
+    NPUW_ASSERT((!has_quant_metadata || zerops_size == closure_size) &&
+                "Malformed ORC blob: zerops size does not match closure size");
 }
 
 std::shared_ptr<ov::weight_sharing::Context> extract_model_sharing_context(ov::AnyMap& config) {
@@ -1327,7 +1335,9 @@ void ov::npuw::CompiledModel::CompiledModelDesc::serialize(ov::npuw::s11n::Strea
             validate_closure_metadata_sizes(closure_size,
                                             closure_size,
                                             closure_desc.is_remote.size(),
-                                            closure_desc.closure_uid.size());
+                                            closure_desc.closure_uid.size(),
+                                            scales.size(),
+                                            zerops.size());
         }
         std::vector<ov::Tensor> cpu_closures;
         std::vector<std::size_t> cpu_closure_ids;
@@ -1353,17 +1363,40 @@ void ov::npuw::CompiledModel::CompiledModelDesc::serialize(ov::npuw::s11n::Strea
             serialize_weightless(stream, cpu_closures, ctx);
             NPUW_ASSERT(cpu_closure_ids.size() == cpu_closures.size() &&
                         "Malformed ORC blob: CPU closure ids count does not match CPU closure tensor count");
-            std::size_t tidx = 0;
-            for (const auto& idx : cpu_closure_ids) {
-                NPUW_ASSERT(idx < closure_size && "Malformed ORC blob: CPU closure index is out of range");
-                closure_desc.closure[idx] = std::move(cpu_closures[tidx++]);
-            }
             stream & non_cpu_tensors_ids & non_cpu_tensors;
             NPUW_ASSERT(non_cpu_tensors_ids.size() == non_cpu_tensors.size() &&
                         "Malformed ORC blob: non-CPU closure ids count does not match non-CPU tensor count");
+            std::vector<bool> seen(closure_size, false);
+            for (std::size_t tidx = 0; tidx < cpu_closure_ids.size(); ++tidx) {
+                const auto idx = cpu_closure_ids[tidx];
+                NPUW_ASSERT(idx < closure_size && "Malformed ORC blob: CPU closure index is out of range");
+                NPUW_ASSERT(!seen[idx] && "Malformed ORC blob: duplicate closure index");
+                NPUW_ASSERT(closure_desc.closure_uid[idx] == -1 &&
+                            "Malformed ORC blob: CPU closure id does not match closure_uid classification");
+                NPUW_ASSERT(cpu_closures[tidx] && "Malformed ORC blob: CPU closure tensor is uninitialized");
+                seen[idx] = true;
+            }
+            for (std::size_t ltidx = 0; ltidx < non_cpu_tensors_ids.size(); ++ltidx) {
+                const auto idx = non_cpu_tensors_ids[ltidx];
+                NPUW_ASSERT(idx < closure_size && "Malformed ORC blob: non-CPU closure index is out of range");
+                NPUW_ASSERT(!seen[idx] && "Malformed ORC blob: duplicate closure index");
+                NPUW_ASSERT(closure_desc.closure_uid[idx] != -1 &&
+                            "Malformed ORC blob: non-CPU closure id does not match closure_uid classification");
+                NPUW_ASSERT(non_cpu_tensors[ltidx] && "Malformed ORC blob: non-CPU closure tensor is uninitialized");
+                seen[idx] = true;
+            }
+            NPUW_ASSERT(std::all_of(seen.begin(),
+                                    seen.end(),
+                                    [](bool is_seen) {
+                                        return is_seen;
+                                    }) &&
+                        "Malformed ORC blob: closure ids do not cover the closure");
+            std::size_t tidx = 0;
+            for (const auto& idx : cpu_closure_ids) {
+                closure_desc.closure[idx] = std::move(cpu_closures[tidx++]);
+            }
             std::size_t ltidx = 0;
             for (const auto& idx : non_cpu_tensors_ids) {
-                NPUW_ASSERT(idx < closure_size && "Malformed ORC blob: non-CPU closure index is out of range");
                 lazy_closure[idx] = std::move(non_cpu_tensors[ltidx++]);
             }
             for (std::size_t cidx = 0; cidx < closure_desc.closure.size(); ++cidx) {
@@ -1382,7 +1415,9 @@ void ov::npuw::CompiledModel::CompiledModelDesc::serialize(ov::npuw::s11n::Strea
             validate_closure_metadata_sizes(closure_size,
                                             closure_size,
                                             closure_desc.is_remote.size(),
-                                            closure_desc.closure_uid.size());
+                                            closure_desc.closure_uid.size(),
+                                            scales.size(),
+                                            zerops.size());
         }
         std::vector<std::size_t> cpu_closure_ids;
         if (stream.output()) {
@@ -1934,7 +1969,9 @@ void ov::npuw::CompiledModel::reconstruct_closure() {
         validate_closure_metadata_sizes(desc_closure.closure.size(),
                                         desc_closure.closure.size(),
                                         desc_closure.is_remote.size(),
-                                        desc_closure.closure_uid.size());
+                                        desc_closure.closure_uid.size(),
+                                        comp_model_desc.scales.size(),
+                                        comp_model_desc.zerops.size());
 
         for (std::size_t cidx = 0; cidx < desc_closure.closure.size(); ++cidx) {
             if (desc_closure.closure[cidx]) {
@@ -1985,7 +2022,9 @@ void ov::npuw::CompiledModel::finalize_weights_bank() {
             validate_closure_metadata_sizes(comp_model_desc.closure.unsafe_get().closure.size(),
                                             comp_model_desc.lazy_closure.size(),
                                             comp_model_desc.closure.unsafe_get().is_remote.size(),
-                                            comp_model_desc.closure.unsafe_get().closure_uid.size());
+                                            comp_model_desc.closure.unsafe_get().closure_uid.size(),
+                                            comp_model_desc.scales.size(),
+                                            comp_model_desc.zerops.size());
 
             for (std::size_t tidx = 0; tidx < comp_model_desc.lazy_closure.size(); ++tidx) {
                 if (comp_model_desc.closure.unsafe_get().closure[tidx]) {
@@ -2960,7 +2999,9 @@ ov::Any ov::npuw::CompiledModel::get_property(const std::string& name) const {
 }
 
 std::string ov::npuw::CompiledModel::submodel_device(const std::size_t idx) const {
-    std::size_t real_idx = m_compiled_submodels[idx].replaced_by.value_or(idx);
+    OPENVINO_ASSERT(idx < m_compiled_submodels.size(), "Invalid NPUW submodel index ", idx);
+    const std::size_t real_idx = m_compiled_submodels[idx].replaced_by.value_or(idx);
+    OPENVINO_ASSERT(real_idx < m_compiled_submodels.size(), "Invalid NPUW replacement submodel index ", real_idx);
     const auto& comp_subm_desc = m_compiled_submodels[real_idx];
 
     if (!comp_subm_desc.compiled_model) {
