@@ -53,11 +53,6 @@ namespace ThreadPreferenceConstants {
 [[maybe_unused]] constexpr int INT8_EFFICIENCY_THRESHOLD = 4;
 [[maybe_unused]] constexpr int FP32_EFFICIENCY_THRESHOLD = 2;
 
-[[maybe_unused]] constexpr float ISA_THRESHOLD_SSE41 = 0.5F;
-[[maybe_unused]] constexpr float ISA_THRESHOLD_AVX2 = 1.0F;
-[[maybe_unused]] constexpr float ISA_THRESHOLD_VNNI = 2.0F;
-[[maybe_unused]] constexpr float ISA_THRESHOLD_AMX = 4.0F;
-
 [[maybe_unused]] constexpr float MEM_TOLERANCE_VERY_HIGH = 50.0F;
 [[maybe_unused]] constexpr float MEM_TOLERANCE_HIGH = 4.5F;
 [[maybe_unused]] constexpr float MEM_TOLERANCE_MEDIUM_HIGH = 2.5F;
@@ -105,8 +100,6 @@ namespace ThreadPreferenceConstants {
 
 }  // namespace ThreadPreferenceConstants
 
-namespace {
-
 #if defined(OPENVINO_ARCH_X86) || defined(OPENVINO_ARCH_X86_64)
 float get_isa_threshold_multiplier(dnnl::cpu_isa isa) {
     using namespace ThreadPreferenceConstants;
@@ -121,12 +114,16 @@ float get_isa_threshold_multiplier(dnnl::cpu_isa isa) {
     case dnnl::cpu_isa::avx2_vnni_2:
         return ISA_THRESHOLD_VNNI;
     case dnnl::cpu_isa::avx512_core_amx:
+    case dnnl::cpu_isa::avx512_core_amx_fp16:
+    case dnnl::cpu_isa::avx10_2_amx_2:
         return ISA_THRESHOLD_AMX;
     default:
         return ISA_THRESHOLD_AVX2;
     }
 }
 #endif
+
+namespace {
 
 bool should_use_all_cores_for_latency(int main_cores, int efficient_cores, bool int8_intensive) {
     using namespace ThreadPreferenceConstants;
