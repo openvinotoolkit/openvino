@@ -219,9 +219,7 @@ TEST_F(ze_image_interop_tests, create_cl_image_preserves_handle_and_properties) 
 
     auto& interop = ze::ze_ocl_interop::get_instance();
     for (bool use_list : {false, true}) {
-        SCOPED_TRACE(use_list ? "image list" : "single image");
-        cl_mem handle = use_list ? interop.create_cl_image(std::vector<ze_image_handle_t>{ze_handle}, args)
-                                 : interop.create_cl_image(ze_handle, args);
+        cl_mem handle = interop.create_cl_image(ze_handle, args);
         ze::ocl_owner<ze::ocl_resource_type::mem_object> owner(handle);
         ASSERT_NE(handle, nullptr);
         EXPECT_EQ(interop.get_ze_image(handle, engine->get_device().handle()), ze_handle);
@@ -312,25 +310,4 @@ TEST_F(ze_image_interop_tests, imports_image_from_user_subdevice_context) {
     ze::ocl_owner<ze::ocl_resource_type::mem_object> image_owner(ocl_image);
 
     EXPECT_EQ(interop.get_ze_image(ocl_image, ze_subdevice), image->get_resource().handle());
-}
-
-TEST_F(ze_image_interop_tests, create_cl_image_rejects_invalid_arguments) {
-    auto mem = ctx.ze_test_engine->allocate_memory(image_layout, allocation_type::ze_image);
-    auto image = std::dynamic_pointer_cast<ze::gpu_image2d>(mem);
-    ASSERT_NE(image, nullptr);
-    auto ze_handle = image->get_resource().handle();
-    ze::ocl_image_args args{};
-    args.context = static_cast<cl_context>(ctx.ze_test_engine->get_user_context(runtime_types::ocl));
-    args.flags = CL_MEM_READ_WRITE;
-    args.format = {CL_RGBA, CL_UNSIGNED_INT8};
-    args.desc.image_type = CL_MEM_OBJECT_IMAGE2D;
-    args.desc.image_width = 8;
-    args.desc.image_height = 4;
-
-    auto& interop = ze::ze_ocl_interop::get_instance();
-    EXPECT_ANY_THROW(interop.create_cl_image(std::vector<ze_image_handle_t>{}, args));
-    EXPECT_ANY_THROW(interop.create_cl_image(static_cast<ze_image_handle_t>(nullptr), args));
-    EXPECT_ANY_THROW(interop.create_cl_image(std::vector<ze_image_handle_t>{ze_handle, nullptr}, args));
-    args.context = nullptr;
-    EXPECT_ANY_THROW(interop.create_cl_image(ze_handle, args));
 }

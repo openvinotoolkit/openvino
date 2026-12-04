@@ -217,7 +217,6 @@ ze_image_handle_t ze_ocl_interop::get_ze_image(cl_mem ocl_mem, ze_device_handle_
         const auto match = std::find(context_devices.begin(), context_devices.end(), current_device);
         if (match != context_devices.end()) {
             const auto index = static_cast<size_t>(std::distance(context_devices.begin(), match));
-            std::cout << "index: " << index << std::endl;
             return images[index];
         }
         cl_device_id parent_device = nullptr;
