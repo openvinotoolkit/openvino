@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 524,
+  "total": 525,
   "entries": [
     {
       "investigation_id": "2026-06-11-19-02-43-000-27365701077",
@@ -5677,6 +5677,15 @@
       "category": "Code Issue",
       "signature_hash": "994265a25f80a7b5",
       "pr_number": "38933"
+    },
+    {
+      "investigation_id": "2026-12-04-17-10-00-000-47360131197",
+      "run_id": "47360131197",
+      "timestamp": "2026-12-04T17:10:00Z",
+      "title": "SparsePA CPU InvalidInputs tests fail: invalid input accepted",
+      "category": "Code Issue",
+      "signature_hash": "775671ee3ec5e7e4",
+      "pr_number": "40561"
     }
   ]
 }

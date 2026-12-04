@@ -1,0 +1,48 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-04-17-10-00-000-47360131197",
+  "timestamp": "2026-12-04T17:10:00Z",
+  "run_id": "47360131197",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/47360131197",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "pr_number": "40561",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40561",
+  "author": "praasz",
+  "category": "Code Issue",
+  "title": "SparsePA CPU InvalidInputs tests fail: invalid input accepted",
+  "signature": "the invalid input was accepted|Code Issue",
+  "signature_hash": "775671ee3ec5e7e4",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "CPU functional tests / CPU functional tests",
+      "conclusion": "failure",
+      "symptom": "3 smoke_SparsePA_CPU_InvalidInputs cases (BlockIdOutOfRange, NegativeBlockId, SubsequenceBeginsShort) returned from infer() without throwing: 'the invalid input was accepted' at sparse_pa.cpp:785; 3 of 180351 tests failed, step 'Intel CPU plugin func tests (parallel)' exited 255"
+    },
+    {
+      "name": "ci/gha_overall_status",
+      "conclusion": "failure",
+      "symptom": "Aggregate status job; failed only because the CPU functional tests job failed (exit code 1)"
+    }
+  ],
+  "key_errors": [
+    "ERROR:test_parallel_runner:Printing [3/3] failed tests",
+    "src/plugins/intel_cpu/tests/functional/custom/single_layer_tests/classes/sparse_pa.cpp:785: Failure\nFailed\nthe invalid input was accepted",
+    "[  FAILED  ] smoke_SparsePA_CPU_InvalidInputs/SparsePALayerCPUTest.CompareWithRefs/...Invalid=BlockIdOutOfRange",
+    "[  FAILED  ] smoke_SparsePA_CPU_InvalidInputs/SparsePALayerCPUTest.CompareWithRefs/...Invalid=NegativeBlockId",
+    "[  FAILED  ] smoke_SparsePA_CPU_InvalidInputs/SparsePALayerCPUTest.CompareWithRefs/...Invalid=SubsequenceBeginsShort",
+    "INFO:test_parallel_runner:passed test counter is: 164158 / failed test counter is: 3",
+    "ERROR:test_parallel_runner:Run is not successful"
+  ],
+  "root_cause": "The three SparsePA invalid-input tests expect infer() to throw, but infer() returned normally (sparse_pa.cpp:785, ADD_FAILURE 'the invalid input was accepted'). At the CI-tested base commit 995edc05 the rejection is implemented: SparsePA::execute() calls check_paged_page_table() (src/plugins/intel_cpu/src/nodes/sparse_pa.cpp:345), which has OPENVINO_ASSERTs for block ids, past_lens and subsequence_begins (src/plugins/intel_cpu/src/nodes/kernels/sparse_attn/paged_page_table_check.hpp). So the exception is either not thrown or is lost before it reaches infer(). Strong but unconfirmed hypothesis from the previous investigation of this signature: CPUStreamsExecutor::Defer() (src/inference/src/dev/threading/cpu_streams_executor.cpp:494) wraps task execution in catch (...) {} and discards exceptions; that file was last changed on 2026-10-28, so the swallow path is old, and what changed around 2026-12-03 is undetermined. The PR under test (#40561) changes only .claude/skills/** and .github/CODEOWNERS (verified in pr-info.json), so it cannot affect intel_cpu: the failure comes from the base branch, not from this PR. Same 3 cases have now failed on 5 merge-queue runs across unrelated PRs (40515, 38201, 39587, 38933, 40561) on both Linux and Windows.",
+  "reproduction_steps": "Build ov_cpu_func_tests at master 995edc05 and run: ov_cpu_func_tests --gtest_filter=*smoke_SparsePA_CPU_InvalidInputs*. The BlockIdOutOfRange, NegativeBlockId and SubsequenceBeginsShort cases should fail with 'the invalid input was accepted'. Then check whether SparsePA::execute() runs through CPUStreamsExecutor::Defer() and whether an exception is swallowed. Not verified locally; the CI run is the reference.",
+  "recommended_actions": [
+    "Do not block PR #40561 on this failure: it only touches skill docs and CODEOWNERS, and a plain re-run will not clear a deterministic failure",
+    "intel_cpu SparsePA owners (recent history: #39201, #39778): confirm whether SparsePA::execute() throws and where the exception is lost; add a temporary log in the catch (...) of CPUStreamsExecutor::Defer (cpu_streams_executor.cpp:494) and re-run the three cases",
+    "If the exception is swallowed, make the executor store and rethrow it (shared code, review with the threading owners); if it is not thrown, fix the node or the test input generation",
+    "Track the failure as one known issue with an owner; temporarily skip the three cases only after an owner confirms",
+    "Do not add a rerun pattern: the category is a deterministic Code Issue"
+  ],
+  "prevention_strategies": "Keep a single tracked issue per recurring merge-queue failure so it is not re-triaged from scratch on every PR; run the intel_cpu error-condition tests on changes that touch the stream executor or SparsePA; consider gating or quarantining known-broken tests so unrelated PRs are not blocked.",
+  "historical_context": "Fifth occurrence of signature 775671ee3ec5e7e4 (first seen 2026-12-03T09:31:17Z): runs 46931013025 (PR #40515), 47175390585 (PR #38201), 47178704418 (PR #39587), 47341272459 (PR #38933, Windows), now 47360131197 (PR #40561). 2 occurrences fall in the last 12 hours (below the escalation threshold of 3). No resolution recorded."
+}
