@@ -1549,6 +1549,11 @@ const std::vector<ov::AnyMap> configs = {
         {"NPU_COMPILATION_MODE", "HostCompile_Interpreter"},
         {"NPU_BATCH_MODE", "PLUGIN"},
     },
+    {
+        {"NPU_COMPILER_TYPE", "PLUGIN"},
+        {"NPU_COMPILATION_MODE", "HostCompile_Interpreter"},
+        {"NPU_TILES", "1"},
+    },
 };
 
 const std::vector<std::string> modelNames = {

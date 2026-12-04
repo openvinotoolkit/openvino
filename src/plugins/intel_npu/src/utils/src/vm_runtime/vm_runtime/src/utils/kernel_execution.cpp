@@ -309,11 +309,11 @@ result_t ExecutionContext::EventPool::initialize(ze_device_handle_t deviceHandle
     _hostSyncWithEventRequired = hostSyncWithEventRequired;
     _executionMode = executionMode;
 
-    // counter based event will be used only for TILE_AGNOSTIC execution mode
-    _eventType = (isCounterBasedEventSupported &&
-                  (executionMode != ExecutionMode::TILE_BOUND || batchMode != npu_vm_batch_mode_dynamic))
-                         ? EventPool::EventType::COUNTER_BASED
-                         : EventPool::EventType::DEFAULT;
+    // counter based event will be used only for TILE_AGNOSTIC execution mode with non-dynamic batch mode
+    _eventType = (isCounterBasedEventSupported && executionMode != ExecutionMode::TILE_BOUND &&
+                  batchMode != npu_vm_batch_mode_dynamic)
+                     ? EventPool::EventType::COUNTER_BASED
+                     : EventPool::EventType::DEFAULT;
 
     _eventResetRequired = (_eventType == EventType::COUNTER_BASED) ? false : true;
 
@@ -349,6 +349,38 @@ result_t ExecutionContext::EventPool::initialize(ze_device_handle_t deviceHandle
         }
         return eventCount;
     }();
+
+    auto executionModeToString = [](ExecutionMode mode) -> const char* {
+        switch (mode) {
+        case ExecutionMode::TILE_BOUND:
+            return "TILE_BOUND";
+        case ExecutionMode::TILE_AGNOSTIC_ROUND_ROBIN_CMDLIST:
+            return "TILE_AGNOSTIC_ROUND_ROBIN_CMDLIST";
+        case ExecutionMode::TILE_AGNOSTIC_CMDLIST_POOL:
+            return "TILE_AGNOSTIC_CMDLIST_POOL";
+        case ExecutionMode::TILE_AGNOSTIC_IMMEDIATE_CMD_LIST:
+            return "TILE_AGNOSTIC_IMMEDIATE_CMD_LIST";
+        default:
+            return "UNKNOWN";
+        }
+    };
+    auto batchModeToString = [](npu_vm_batch_mode mode) -> const char* {
+        switch (mode) {
+        case npu_vm_batch_mode_none:
+            return "NONE";
+        case npu_vm_batch_mode_static:
+            return "STATIC";
+        case npu_vm_batch_mode_dynamic:
+            return "DYNAMIC";
+        default:
+            return "UNKNOWN";
+        }
+    };
+    NPU_VM_LOG_INFO("EventPool::initialize: eventType={}, isCounterBasedEventSupported={}, executionMode={}, "
+                    "batchMode={}, cmdListCount={}, concurrentJobCount={}, hostSyncWithEvent={}, eventCount={}",
+                    _eventType == EventType::COUNTER_BASED ? "COUNTER_BASED" : "DEFAULT", isCounterBasedEventSupported,
+                    executionModeToString(executionMode), batchModeToString(batchMode), cmdListCount,
+                    concurrentJobCount, hostSyncWithEventRequired, eventCount);
 
     auto pfnEventCounterBasedCreate = _ddiTable->zeEventCounterBasedCreate;
 

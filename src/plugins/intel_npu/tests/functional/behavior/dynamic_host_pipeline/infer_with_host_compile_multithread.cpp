@@ -891,6 +891,11 @@ const std::vector<ov::AnyMap> mtConfigs = {
         {"NPU_COMPILER_TYPE", "PLUGIN"},
         {"NPU_COMPILATION_MODE", "HostCompile_Interpreter"},
     },
+    {
+        {"NPU_COMPILER_TYPE", "PLUGIN"},
+        {"NPU_COMPILATION_MODE", "HostCompile_Interpreter"},
+        {"NPU_TILES", "1"},
+    },
 };
 
 const std::vector<std::string> mtModelNames = {"ESPCN_x2_DynHW_H1080xW960"};
