@@ -4,16 +4,18 @@
   "signature_hash": "2927ab6a0a2f360e",
   "title": "HF hub proxy unreachable: PyTorch Models RoPE transformation tests fail with LocalEntryNotFoundError",
   "category": "Network",
-  "count": 1,
+  "count": 2,
   "first_seen": "2026-12-02T19:39:53Z",
-  "last_seen": "2026-12-02T19:39:53Z",
+  "last_seen": "2026-12-04T06:03:45Z",
   "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/47267156652",
     "https://github.com/openvinotoolkit/openvino/actions/runs/46943977542"
   ],
   "affected_commits": [
+    "8a56a2336508720f17e0c80d2c996f3de41a13d4",
     "00aa47bb1171544f1f0c8d5c554697888976f18d"
   ],
   "recent_timestamps": [
-    "2026-12-02T19:39:53Z"
+    "2026-12-04T06:03:45Z"
   ]
 }

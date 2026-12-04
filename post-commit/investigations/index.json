@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 196,
+  "total": 197,
   "entries": [
     {
       "investigation_id": "2026-09-23-19-32-29-000-35899229472",
@@ -1971,6 +1971,17 @@
       "category": "Code Issue",
       "signature_hash": "649975162c29f361",
       "commit_sha": "de5ba93133885aa01b3fd16d27ba7c63642d2655"
+    },
+    {
+      "investigation_id": "2026-12-04-06-03-45-891-47267156652",
+      "run_id": "47267156652",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/47267156652",
+      "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+      "timestamp": "2026-12-04T06:03:45Z",
+      "title": "TF model hub convert tests fail downloading Kaggle models with getaddrinfo DNS failure on Windows NPU runners",
+      "category": "Network",
+      "signature_hash": "8cb9f3fca1ccce19",
+      "commit_sha": "8a56a2336508720f17e0c80d2c996f3de41a13d4"
     }
   ]
 }

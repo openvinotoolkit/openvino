@@ -1,0 +1,56 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-04-06-03-45-891-47267156652",
+  "timestamp": "2026-12-04T06:03:45Z",
+  "run_id": "47267156652",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/47267156652",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "commit_sha": "8a56a2336508720f17e0c80d2c996f3de41a13d4",
+  "pr_number": "40467",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40467",
+  "author": "sunxiaoxia2022",
+  "category": "Network",
+  "title": "TF model hub convert tests fail downloading Kaggle models with getaddrinfo DNS failure on Windows NPU runners",
+  "signature": "urllib URLError getaddrinfo failed (WinError 11001) downloading Kaggle model archives in TF model hub convert tests (dns resolution failure)|Network",
+  "signature_hash": "8cb9f3fca1ccce19",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "NPU Models Tests / 4000",
+      "conclusion": "failure",
+      "symptom": "TensorFlow Models Tests - NPU compile-only (convert_model) failed: test_convert_model_precommit[NPU-facebook/convnext-tiny-224-hf_transformers] raised LocalEntryNotFoundError from huggingface_hub snapshot_download (1 failed, 7 passed)."
+    },
+    {
+      "name": "NPU Models Tests / 5010",
+      "conclusion": "failure",
+      "symptom": "TensorFlow Models Tests - NPU compile-only (convert_model) failed: 3 Kaggle-hosted tests (esrgan-tf2, mobilenet_v1_100_224, efficientnet_v2_imagenet1k_b0) raised URLError [Errno 11001] getaddrinfo failed (3 failed, 5 passed)."
+    },
+    {
+      "name": "NPU Models Tests / 3720",
+      "conclusion": "failure",
+      "symptom": "TensorFlow Models Tests - NPU compile-only (convert_model) failed: test_convert_model_precommit[NPU-imagenet/efficientnet_v2_imagenet1k_b0] raised URLError [Errno 11001] getaddrinfo failed (1 failed, 7 passed)."
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Check status of all jobs exited 1 because the NPU Models Tests jobs failed; aggregate gate only, not a root cause."
+    }
+  ],
+  "key_errors": [
+    "job-144835874903.log:4273-4277: LocalEntryNotFoundError: An error happened while trying to locate the files on the Hub and we cannot find the appropriate snapshot folder for the specified revision on the local disk. Please check your internet connection and try again. (test_tf_convert_model.py line 48 in load_model: model_cached = snapshot_download(model_name))",
+    "job-144835874910.log:4301 / 4439 / 4579: URLError: <urlopen error [Errno 11001] getaddrinfo failed>",
+    "job-144835874961.log:4355: URLError: <urlopen error [Errno 11001] getaddrinfo failed>",
+    "job-144835874903.log:4847 / 4971 / 5003 and job-144835874910.log:4990 / 4993 / 5025 (non-fatal, later steps of the same jobs): Error while downloading from http://hf-proxy.hf-proxy.svc.cluster.local/<model>/resolve/<revision>/...: HTTPConnectionPool(host='hf-proxy.hf-proxy.svc.cluster.local', port=80): Read timed out.",
+    "job-144835874903.log:4309: ##[error]Process completed with exit code 1."
+  ],
+  "root_cause": "The NPU Models Tests TensorFlow model-hub convert step downloads pretrained model artifacts at test time from external hosts: Kaggle URLs via urllib (urlopen) and Hugging Face models via huggingface_hub snapshot_download through the in-cluster hf-proxy. On these Windows runners, DNS resolution of www.kaggle.com failed (getaddrinfo, WinError 11001) for three tests in job 3720 and job 5010. In job 4000, snapshot_download found no cached snapshot and raised LocalEntryNotFoundError. The hf-proxy read timeouts seen in these jobs occurred in later, non-failing steps (warnings only), which suggests intermittent proxy or egress slowness, but the logs do not show the failing call's underlying network error. All failures are in the external download path and the runner network or hf-proxy availability, not in OpenVINO code. The triggering commit (PR #40467, src/plugins/intel_cpu stream/ISA threshold change and unit tests) does not touch the model-hub harness, the NPU plugin, or any download path, so it is not a plausible cause. The exact resolver or egress fault on the runner cannot be determined from the logs. Confidence is High that the failure is network-caused: each traceback ends at a socket or DNS error from an external host, and the other tests in the same jobs, including many other Hugging Face downloads that succeeded (7 passed in job 4000), passed; only some Hub downloads, such as Qwen and bert-base-uncased, hit read timeouts.",
+  "reproduction_steps": "Not reproducible outside CI because it depends on transient runner DNS and the in-cluster hf-proxy. To approximate locally on Windows with the OpenVINO install tests and NPU device: python -m pytest install\\tests\\model_hub_tests\\tensorflow\\test_tf_convert_model.py -m precommit -k \"esrgan or efficientnet_v2 or convnext\" --ie_device NPU, with DNS for www.kaggle.com blocked (hosts-file entry) and HF_ENDPOINT pointing to an unreachable host, to reproduce the URLError and LocalEntryNotFoundError paths.",
+  "recommended_actions": [
+    "No code fix in the CPU plugin is indicated; PR #40467 is unrelated to these failures.",
+    "Re-run the NPU Models Tests jobs (a run attempt 2 was already queued when this investigation ran) and check whether the Kaggle DNS and hf-proxy failures clear.",
+    "Ask CI infrastructure to check DNS resolution of www.kaggle.com and the health and latency of hf-proxy.hf-proxy.svc.cluster.local from the aks-win-4-cores-8gb-test runner pool.",
+    "Add retry with backoff to the urlopen download path and to the snapshot_download call in test_tf_convert_model.py load_model, or pre-cache these Kaggle and Hugging Face artifacts, so one transient DNS or proxy failure does not fail the job."
+  ],
+  "prevention_strategies": "Reduce dependence on live external hosts during precommit NPU model-hub tests: cache or mirror the Kaggle and Hugging Face artifacts used by test_tf_convert_model, retry transient network errors, and track DNS or proxy failures on the Windows runner pool as infrastructure issues rather than test regressions.",
+  "historical_context": "Related Network patterns: 30a2eda292a88eb7 (getaddrinfo DNS failure downloading Keras ResNet50 weights from storage.googleapis.com on NPU Models Tests / 6010, run 39512513588); 2927ab6a0a2f360e (huggingface_hub LocalEntryNotFoundError after hf-proxy connection errors in PyTorch RoPE tests, run 46943977542); 4dd69b5f0be10a15 (HF Hub 429 rate limiting). The Kaggle getaddrinfo failure differs from 30a2eda292a88eb7 (Keras weights from storage.googleapis.com), so it is recorded as a new pattern, 8cb9f3fca1ccce19 (this investigation's primary signature). The job 4000 huggingface_hub LocalEntryNotFoundError is the same error class as 2927ab6a0a2f360e and was folded into that existing pattern (count 2 after this run)."
+}

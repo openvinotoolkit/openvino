@@ -1,0 +1,19 @@
+{
+  "schema_version": "1.0",
+  "signature": "urllib URLError getaddrinfo failed (WinError 11001) downloading Kaggle model archives in TF model hub convert tests (dns resolution failure)|Network",
+  "signature_hash": "8cb9f3fca1ccce19",
+  "title": "TF model hub convert tests fail downloading Kaggle models with getaddrinfo DNS failure on Windows NPU runners",
+  "category": "Network",
+  "count": 1,
+  "first_seen": "2026-12-04T06:03:45Z",
+  "last_seen": "2026-12-04T06:03:45Z",
+  "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/47267156652"
+  ],
+  "affected_commits": [
+    "8a56a2336508720f17e0c80d2c996f3de41a13d4"
+  ],
+  "recent_timestamps": [
+    "2026-12-04T06:03:45Z"
+  ]
+}
