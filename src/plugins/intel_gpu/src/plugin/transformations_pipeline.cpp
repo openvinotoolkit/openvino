@@ -1053,13 +1053,11 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
                         return true;
                     }
 
-#ifdef GPU_DEBUG_CONFIG
                     if (!config.get_use_cm()) {
-                        OPENVINO_WARN("XAttention optimization is disabled because CM is not enabled. "
+                        OPENVINO_WARN("SDPAToVLSDPA optimization is disabled because CM is not enabled. "
                                     "To enable, set environment variable OV_GPU_USE_CM=ON.");
                         return true;
                     }
-#endif
 
                     if (!check_cm_jit_support(engine, config)) {
                         OPENVINO_WARN("SDPAToVLSDPA optimization for QWenVL model unavailable: IGC version incompatible with CM kernel. "
@@ -1927,7 +1925,13 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         // Not bound by the 128-EU floor: on the 64-EU integrated Xe2 the merged int2 projection is still faster.
         fuse_mlp_swiglu |= int2_merge_mlp;
         if (!disable_horizontal_fc_fusion) {
-            manager.register_pass<ov::intel_gpu::FullyConnectedHorizontalFusion>(fuse_mlp_swiglu);
+#ifdef _WIN32
+            // CVS-200876
+            const bool evict_folded_weights = false;
+#else
+            const bool evict_folded_weights = config.get_offload_ratio() == 0;
+#endif
+            manager.register_pass<ov::intel_gpu::FullyConnectedHorizontalFusion>(fuse_mlp_swiglu, evict_folded_weights);
 
             if (config.get_enable_lora_operation()) {
                 manager.register_pass<ov::intel_gpu::LoRASubgraphHorizontalFusion>();
