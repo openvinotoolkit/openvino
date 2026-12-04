@@ -10,6 +10,7 @@
 #include <limits>
 #include <map>
 #include <optional>
+#include <set>
 #include <utility>
 
 #include "../../logging.hpp"
@@ -18,6 +19,12 @@
 #include "intel_npu/npuw_private_properties.hpp"
 #include "openvino/core/except.hpp"
 #include "openvino/core/type/float16.hpp"
+#include "openvino/op/broadcast.hpp"
+#include "openvino/op/convert.hpp"
+#include "openvino/op/reshape.hpp"
+#include "openvino/op/scaled_dot_product_attention.hpp"
+#include "openvino/op/squeeze.hpp"
+#include "openvino/op/unsqueeze.hpp"
 #include "openvino/runtime/make_tensor.hpp"
 
 namespace {
@@ -86,18 +93,13 @@ void copy_rows(const ov::SoPtr<ov::ITensor>& src, const ov::SoPtr<ov::ITensor>& 
     }
 }
 
-// A [1, N, N] attention mask: valid queries must not attend to the padded keys.
-bool is_attention_mask(const ov::Output<const ov::Node>& port, const std::vector<std::size_t>& dims) {
-    if (port.get_partial_shape().size() != 3 || dims != std::vector<std::size_t>{1, 2}) {
-        return false;
+// Ops that keep the values of the attention mask, so a -inf written into its Parameter reaches the SDPA unchanged.
+bool keeps_mask_values(const ov::Node* node) {
+    if (const auto convert = ov::as_type<const ov::op::v0::Convert>(node)) {
+        return convert->get_destination_type().is_real();
     }
-    const auto& names = port.get_names();
-    if (names.empty()) {
-        return port.get_node()->get_friendly_name().find("attention_mask") != std::string::npos;
-    }
-    return std::any_of(names.begin(), names.end(), [](const std::string& name) {
-        return name.find("attention_mask") != std::string::npos;
-    });
+    return ov::is_type<ov::op::v1::Reshape>(node) || ov::is_type<ov::op::v0::Unsqueeze>(node) ||
+           ov::is_type<ov::op::v0::Squeeze>(node) || ov::is_type<ov::op::util::BroadcastBase>(node);
 }
 
 bool is_supported_mask_type(const ov::element::Type& type) {
@@ -111,8 +113,13 @@ void fill_neg_inf(const ov::SoPtr<ov::ITensor>& view, const T& neg_inf) {
     auto* base = static_cast<uint8_t*>(view->data());
     for (std::size_t b = 0; b < view_shape[0]; ++b) {
         for (std::size_t r = 0; r < view_shape[1]; ++r) {
+            auto* row = base + b * strides[0] + r * strides[1];
+            if (strides[2] == sizeof(T)) {
+                std::fill_n(reinterpret_cast<T*>(row), view_shape[2], neg_inf);
+                continue;
+            }
             for (std::size_t c = 0; c < view_shape[2]; ++c) {
-                *reinterpret_cast<T*>(base + b * strides[0] + r * strides[1] + c * strides[2]) = neg_inf;
+                *reinterpret_cast<T*>(row + c * strides[2]) = neg_inf;
             }
         }
     }
@@ -132,6 +139,40 @@ void block_padded_keys(const ov::SoPtr<ov::ITensor>& mask, std::size_t valid_len
     }
 }
 }  // anonymous namespace
+
+std::vector<bool> ov::npuw::find_attention_mask_inputs(const std::shared_ptr<const ov::Model>& model) {
+    std::vector<bool> is_mask;
+    for (const auto& param : model->get_parameters()) {
+        std::set<const ov::Node*> visited;
+        std::vector<const ov::Node*> pending{param.get()};
+        bool found = false;
+        while (!pending.empty() && !found) {
+            const auto* node = pending.back();
+            pending.pop_back();
+            for (const auto& output : node->outputs()) {
+                for (const auto& target : output.get_target_inputs()) {
+                    const auto* consumer = target.get_node();
+                    if (ov::is_type<ov::op::v13::ScaledDotProductAttention>(consumer)) {
+                        constexpr std::size_t attn_mask_idx = 3;
+                        found = found || target.get_index() == attn_mask_idx;
+                    } else if (keeps_mask_values(consumer) && visited.insert(consumer).second) {
+                        pending.push_back(consumer);
+                    }
+                }
+            }
+        }
+        is_mask.push_back(found);
+    }
+    return is_mask;
+}
+
+void ov::npuw::VisionMergerCompiledModel::find_attention_masks(const std::shared_ptr<ov::Model>& model) {
+    const auto structural = find_attention_mask_inputs(model);
+    for (std::size_t i = 0; i < structural.size(); ++i) {
+        m_in_is_mask.push_back(structural[i] && model->input(i).get_partial_shape().size() == 3 &&
+                               m_in_dyn_dims[i] == std::vector<std::size_t>{1, 2});
+    }
+}
 
 ov::npuw::VisionMergerCompiledModel::VisionMergerCompiledModel(const std::shared_ptr<ov::Model>& model,
                                                                const std::shared_ptr<const ov::IPlugin>& plugin,
@@ -160,6 +201,7 @@ ov::npuw::VisionMergerCompiledModel::VisionMergerCompiledModel(const std::shared
     for (std::size_t i = 0; i < model->outputs().size(); ++i) {
         m_out_dyn_dims.push_back(dynamic_dims(model->output(i).get_partial_shape()));
     }
+    find_attention_masks(model);
 
     auto static_model = model->clone();
     static_model->reshape(static_shapes);
@@ -187,6 +229,7 @@ ov::npuw::VisionMergerCompiledModel::VisionMergerCompiledModel(const std::shared
     for (const auto& output : model->outputs()) {
         m_out_dyn_dims.push_back(dynamic_dims(output.get_partial_shape()));
     }
+    find_attention_masks(model);
 }
 
 void ov::npuw::VisionMergerCompiledModel::export_model(std::ostream&) const {
@@ -230,8 +273,7 @@ ov::npuw::VisionMergerInferRequest::VisionMergerInferRequest(
 
     for (std::size_t i = 0; i < get_inputs().size(); ++i) {
         const auto& port = get_inputs()[i];
-        OPENVINO_ASSERT(!is_attention_mask(port, m_model->dynamic_input_dims()[i]) ||
-                            is_supported_mask_type(port.get_element_type()),
+        OPENVINO_ASSERT(!m_model->is_attention_mask(i) || is_supported_mask_type(port.get_element_type()),
                         "NPUW_VISION_MERGER: the attention mask '",
                         port_name(port),
                         "' has an unsupported type ",
@@ -317,7 +359,7 @@ void ov::npuw::VisionMergerInferRequest::infer() {
             auto dst = m_inner->get_tensor(inner_in_ports[i]);
             ov::npuw::util::fill_tensor_bytes(dst, 0);
             copy_rows(src, prefix_view(dst, dims, src->get_shape()));
-            if (is_attention_mask(in_ports[i], dims)) {
+            if (m_model->is_attention_mask(i)) {
                 block_padded_keys(dst, len);
             }
         }

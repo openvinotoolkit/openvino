@@ -8,6 +8,7 @@
 
 #include <cmath>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <numeric>
@@ -20,10 +21,16 @@
 #include "llm_test_helpers.hpp"
 #include "openvino/core/type/float16.hpp"
 #include "openvino/op/constant.hpp"
+#include "openvino/op/convert.hpp"
+#include "openvino/op/greater.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/relu.hpp"
 #include "openvino/op/result.hpp"
+#include "openvino/op/scaled_dot_product_attention.hpp"
+#include "openvino/op/select.hpp"
 #include "openvino/op/slice.hpp"
+#include "openvino/op/squeeze.hpp"
+#include "openvino/op/unsqueeze.hpp"
 
 namespace {
 
@@ -35,7 +42,8 @@ constexpr std::size_t kHidden = 4;
 // "merged" keeps one row out of every kMergeRatio input rows, like the Qwen-VL patch merger.
 constexpr std::size_t kMergeRatio = 4;
 
-// hidden_states [N, 4] and attention_mask [1, N, N] in; "copy" [N, 4] and "merged" [N / 4, 4] out.
+// hidden_states [N, 4] and a mask [1, N, N] in; "copy" [N, 4], "merged" [N / 4, 4] and "attn" [N, 4] out.
+// The mask reaches the attn_mask input of a ScaledDotProductAttention through Convert and Unsqueeze.
 // N is dynamic for the public model and kMaxLen for the model wrapped by the merger.
 std::shared_ptr<ov::Model> make_model(bool dynamic,
                                       const std::unordered_set<std::string>& mask_names = {"attention_mask"},
@@ -55,10 +63,24 @@ std::shared_ptr<ov::Model> make_model(bool dynamic,
     auto merged = std::make_shared<ov::op::v8::Slice>(hidden, start, stop, step, axis);
     merged->output(0).set_names({"merged"});
 
-    return std::make_shared<ov::Model>(
-        ov::ResultVector{std::make_shared<ov::op::v0::Result>(copy), std::make_shared<ov::op::v0::Result>(merged)},
-        ov::ParameterVector{hidden, mask},
-        "vision_merger_test_model");
+    auto qkv =
+        std::make_shared<ov::op::v0::Unsqueeze>(hidden, ov::op::v0::Constant::create(ov::element::i64, {2}, {0, 1}));
+    ov::Output<ov::Node> mask_f32 = mask;
+    if (mask_type != ov::element::f32) {
+        mask_f32 = std::make_shared<ov::op::v0::Convert>(mask, ov::element::f32);
+    }
+    auto mask_4d =
+        std::make_shared<ov::op::v0::Unsqueeze>(mask_f32, ov::op::v0::Constant::create(ov::element::i64, {1}, {1}));
+    auto sdpa = std::make_shared<ov::op::v13::ScaledDotProductAttention>(qkv, qkv, qkv, mask_4d, false);
+    auto attn =
+        std::make_shared<ov::op::v0::Squeeze>(sdpa, ov::op::v0::Constant::create(ov::element::i64, {2}, {0, 1}));
+    attn->output(0).set_names({"attn"});
+
+    return std::make_shared<ov::Model>(ov::ResultVector{std::make_shared<ov::op::v0::Result>(copy),
+                                                        std::make_shared<ov::op::v0::Result>(merged),
+                                                        std::make_shared<ov::op::v0::Result>(attn)},
+                                       ov::ParameterVector{hidden, mask},
+                                       "vision_merger_test_model");
 }
 
 // What the inner (static) model received on its last inference.
@@ -350,4 +372,71 @@ TEST_F(VisionMergerTest, KeepsEveryElementOfAPartialMaskInPlace) {
                 << "row " << row << ", col " << col;
         }
     }
+}
+
+TEST_F(VisionMergerTest, DetectsTheMaskByItsStructureNotByItsName) {
+    build({"x"});
+    EXPECT_FALSE(m_compiled->is_attention_mask(0));
+    EXPECT_TRUE(m_compiled->is_attention_mask(1));
+
+    set_inputs(4, 4, 0.5f);
+    m_request->infer();
+    expect_padded_keys_hidden(4, 0.5f);
+}
+
+TEST_F(VisionMergerTest, DoesNotTreatANamedInputWithoutAnSdpaAsTheMask) {
+    auto make_without_sdpa = [](bool dynamic) {
+        const ov::Dimension len = dynamic ? ov::Dimension::dynamic() : ov::Dimension(kMaxLen);
+        auto hidden = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{len, kHidden});
+        auto mask = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, len, len});
+        mask->output(0).set_names({"attention_mask"});
+        auto copy = std::make_shared<ov::op::v0::Relu>(hidden);
+        return std::make_shared<ov::Model>(ov::ResultVector{std::make_shared<ov::op::v0::Result>(copy)},
+                                           ov::ParameterVector{hidden, mask});
+    };
+    EXPECT_EQ(ov::npuw::find_attention_mask_inputs(make_without_sdpa(true)), (std::vector<bool>{false, false}));
+}
+
+namespace {
+// q [1, 1, N, 4] and a mask [1, N, N]; `mask_path` builds what feeds the attn_mask input of the SDPA.
+std::shared_ptr<ov::Model> make_sdpa_model(
+    const std::function<ov::Output<ov::Node>(const ov::Output<ov::Node>&)>& mask_path) {
+    auto q = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, 1, -1, kHidden});
+    auto mask = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, -1, -1});
+    auto sdpa = std::make_shared<ov::op::v13::ScaledDotProductAttention>(q, q, q, mask_path(mask), false);
+    return std::make_shared<ov::Model>(ov::ResultVector{std::make_shared<ov::op::v0::Result>(sdpa)},
+                                       ov::ParameterVector{q, mask});
+}
+
+ov::Output<ov::Node> unsqueeze_axis1(const ov::Output<ov::Node>& value) {
+    return std::make_shared<ov::op::v0::Unsqueeze>(value, ov::op::v0::Constant::create(ov::element::i64, {1}, {1}));
+}
+}  // namespace
+
+TEST(VisionMergerAttentionMaskTest, FollowsConvertAndUnsqueezeToTheSdpaMask) {
+    const auto model = make_sdpa_model([](const ov::Output<ov::Node>& mask) {
+        auto f16 = std::make_shared<ov::op::v0::Convert>(mask, ov::element::f16);
+        auto f32 = std::make_shared<ov::op::v0::Convert>(f16, ov::element::f32);
+        return unsqueeze_axis1(f32->output(0));
+    });
+    EXPECT_EQ(ov::npuw::find_attention_mask_inputs(model), (std::vector<bool>{false, true}));
+}
+
+TEST(VisionMergerAttentionMaskTest, RejectsAValueChangingOpOnThePath) {
+    const auto model = make_sdpa_model([](const ov::Output<ov::Node>& mask) {
+        auto zero = ov::op::v0::Constant::create(ov::element::f32, {}, {0.0f});
+        auto keep = std::make_shared<ov::op::v1::Greater>(mask, zero);
+        auto minus_inf = ov::op::v0::Constant::create(ov::element::f32, {}, {-std::numeric_limits<float>::infinity()});
+        return unsqueeze_axis1(std::make_shared<ov::op::v1::Select>(keep, zero, minus_inf)->output(0));
+    });
+    EXPECT_EQ(ov::npuw::find_attention_mask_inputs(model), (std::vector<bool>{false, false}));
+}
+
+TEST(VisionMergerAttentionMaskTest, IgnoresAnInputThatOnlyFeedsTheQuery) {
+    auto q = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, 1, -1, kHidden});
+    auto mask = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, 1, -1, -1});
+    auto sdpa = std::make_shared<ov::op::v13::ScaledDotProductAttention>(q, q, q, mask, false);
+    const auto model = std::make_shared<ov::Model>(ov::ResultVector{std::make_shared<ov::op::v0::Result>(sdpa)},
+                                                   ov::ParameterVector{q, mask});
+    EXPECT_EQ(ov::npuw::find_attention_mask_inputs(model), (std::vector<bool>{false, true}));
 }
