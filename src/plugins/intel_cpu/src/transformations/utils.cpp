@@ -49,10 +49,18 @@ std::shared_ptr<ov::Node> get_consumer(const ov::Output<const ov::Node>& output)
     return consumers.begin()->get_node()->shared_from_this();
 }
 
+bool is_per_tensor_input(const ov::Output<ov::Node>& input) {
+    const auto constant = ov::as_type_ptr<const ov::op::v0::Constant>(input.get_node_shared_ptr());
+    return constant != nullptr && shape_size(constant->get_shape()) == 1;
+}
+
 }  // namespace
 
 bool match_fq_mul_conv_bias_same_types(const std::shared_ptr<const ov::Node>& node, FQMulAddPattern pattern) {
-    return match_gemm_bias_fq_same_types<ov::op::v1::Convolution>(node, pattern, /* optional_swish_allowed = */ true);
+    return match_gemm_bias_fq_same_types<ov::op::v1::Convolution>(node,
+                                                                  pattern,
+                                                                  /* optional_swish_allowed = */ true,
+                                                                  /* optional_subtract_allowed = */ true);
 }
 
 bool match_conv_fq_same_types(const std::shared_ptr<const ov::Node>& node) {
@@ -72,6 +80,14 @@ bool match_acl_int8_pooling_fq_chain(const std::shared_ptr<const ov::Node>& node
     const auto avg_pool = ov::as_type_ptr<const ov::op::util::AvgPoolBase>(pool);
     if (avg_pool && avg_pool->get_rounding_type() == ov::op::RoundingType::CEIL) {
         return false;
+    }
+
+    // ACL int8 pooling takes a single destination scale and zero point, so a FakeQuantize with per-channel ranges
+    // is not fused (see Pooling::canFuse) and has to be decomposed.
+    for (size_t i = 1; i < node->get_input_size(); i++) {
+        if (!is_per_tensor_input(node->input_value(i))) {
+            return false;
+        }
     }
 
     // returns true if Pooling-FQ chain will be fused into int8 pooling and handled by ACL executor
@@ -97,15 +113,12 @@ bool match_acl_int8_matmul_fq_chain(const std::shared_ptr<const ov::Node>& node)
     }
 
     const auto is_per_tensor_scale = [](const std::shared_ptr<const ov::Node>& fq) {
-        const auto is_per_tensor_input = [](const ov::Output<ov::Node>& input) {
-            const auto constant = ov::as_type_ptr<const ov::op::v0::Constant>(input.get_node_shared_ptr());
-            return constant != nullptr && shape_size(constant->get_shape()) == 1;
-        };
         return is_per_tensor_input(fq->input_value(1)) && is_per_tensor_input(fq->input_value(2));
     };
     return match_gemm_bias_fq_same_types<ov::op::v0::MatMul>(node,
                                                              FQMulAddPattern::ConvAddMul,
                                                              /* optional_swish_allowed = */ false,
+                                                             /* optional_subtract_allowed = */ false,
                                                              type_matches_any({ov::element::i8, ov::element::u8}),
                                                              is_per_tensor_scale);
 }

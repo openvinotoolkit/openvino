@@ -71,7 +71,8 @@ DecoderLayerParameters GgufGraphContext::decoder_layer_parameters(int layer) con
             cfg.layer_kq_scale(layer),
             cfg.layer_rope_config(layer),
             cfg.layer_is_swa(layer),
-            cfg.is_recurrent_layer(layer)};
+            cfg.is_recurrent_layer(layer),
+            cfg.layer_has_rope(layer)};
 }
 
 GgufValue GgufGraphContext::decoder_attention(int layer, const GgufValue& input) {
@@ -129,11 +130,7 @@ GgufValue GgufGraphContext::add_input(const std::string& name, ov::element::Type
 GgufValue GgufGraphContext::add_constant(const std::string& name, const ov::Tensor& value) {
     m_impl->check_open();
     auto& emitter = m_impl->emitter;
-    OPENVINO_ASSERT(
-        !emitter.graph()->values->count(name) && !emitter.has_weight(name) && !emitter.has_model_input(name),
-        "[GGUF] constant name is already used: ",
-        name);
-    emitter.add_extra_input_node(name, std::make_shared<ov::op::v0::Constant>(value));
+    emitter.add_constant(name, value);
     return GgufValue(name, emitter.value(name));
 }
 

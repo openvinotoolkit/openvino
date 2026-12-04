@@ -19,7 +19,24 @@
 #include "openvino/runtime/performance_heuristics.hpp"
 #include "openvino/runtime/properties.hpp"
 
+#if defined(OPENVINO_ARCH_X86) || defined(OPENVINO_ARCH_X86_64)
+namespace dnnl {
+enum class cpu_isa;
+}  // namespace dnnl
+#endif
+
 namespace ov::intel_cpu {
+#if defined(OPENVINO_ARCH_X86) || defined(OPENVINO_ARCH_X86_64)
+namespace ThreadPreferenceConstants {
+inline constexpr float ISA_THRESHOLD_SSE41 = 0.5F;
+inline constexpr float ISA_THRESHOLD_AVX2 = 1.0F;
+inline constexpr float ISA_THRESHOLD_VNNI = 2.0F;
+inline constexpr float ISA_THRESHOLD_AMX = 4.0F;
+}  // namespace ThreadPreferenceConstants
+
+float get_isa_threshold_multiplier(dnnl::cpu_isa isa);
+#endif
+
 /**
  * @brief      Generate streams information table according to processors type table.
  * @param[in]  input_streams is the targeted number of streams set by user via ov::num_streams or the default value.

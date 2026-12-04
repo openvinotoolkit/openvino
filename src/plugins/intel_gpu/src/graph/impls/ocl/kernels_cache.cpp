@@ -48,7 +48,7 @@
 #ifndef NOMINMAX
 # define NOMINMAX
 #endif
-#include "gpu/intel/gemm/jit/include/gemmstone/microkernel/fuser.hpp"
+#include "gemmstone/microkernel/fuser.hpp"
 #endif
 
 namespace {
@@ -127,6 +127,10 @@ void kernels_cache::get_program_source(const kernels_code& kernels_source_code, 
             std::string options = kernel_string->options;
             bool batch_compilation = kernel_string->batch_compilation;
             bool is_cm = kernel_string->language == kernel_language::CM;
+
+            if (!is_cm && options.find("-cl-uniform-work-group-size") == std::string::npos) {
+                options += " -cl-uniform-work-group-size";
+            }
 
             // Order matters for cm options
             if (batch_compilation && !is_cm) {
@@ -549,13 +553,9 @@ void kernels_cache::add_to_cached_kernels(const std::vector<kernel::ptr>& kernel
         std::lock_guard<std::mutex> lock(_mutex);
         auto iter = _cached_binaries.find(program_binaries);
         if (iter == _cached_binaries.end()) {
-            _cached_binaries[program_binaries] = id_gen++;
+            iter = _cached_binaries.emplace(std::move(program_binaries), id_gen++).first;
         }
-        auto key = get_cached_kernel_id(kernel);
-
-        if (_cached_kernels.find(key) == _cached_kernels.end()) {
-            _cached_kernels[key] = kernel;
-        }
+        _cached_kernels.try_emplace(kernel->get_id() + "@" + std::to_string(iter->second), kernel);
     }
 }
 

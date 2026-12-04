@@ -44,7 +44,8 @@ struct HFARequestSet {
     enum TileIdx : std::size_t {
         REGULAR_TILE = 0,
         FINAL_TILE = 1,
-        COUNT = 2,
+        MASKED_TILE = 2,
+        COUNT = 3,
     };
 
     std::array<ov::SoPtr<ov::IAsyncInferRequest>, COUNT> infer_requests{};
@@ -345,39 +346,54 @@ void ensure_hfa_requests(ov::npuw::v1::subgraphs::InferContext& ctx, RuntimeStat
     auto& request = get_request(ctx);
     const bool is_piped = request.is_subrequest_pipelined(ctx.real_subgraph_idx);
 
-    state.hfa_requests.infer_requests[HFARequestSet::REGULAR_TILE] = hfa->_compiled_tile_model->create_infer_request();
     state.hfa_requests.infer_requests[HFARequestSet::FINAL_TILE] = state.base_request;
     if (is_piped) {
-        state.hfa_requests.pipeline_requests[HFARequestSet::REGULAR_TILE] =
-            hfa->_compiled_tile_model->create_infer_request();
         state.hfa_requests.pipeline_requests[HFARequestSet::FINAL_TILE] = state.base_pipeline_request;
     }
 
-    // The regular and the final tile models share the same leading input layout by construction
-    // (see build_tile_param_mapping) - the final tile model may only have extra trailing inputs.
-    OPENVINO_ASSERT(hfa->_compiled_final_tile_model->inputs().size() >= hfa->_compiled_tile_model->inputs().size(),
-                    "HFA: final tile model must expose at least the regular tile model's inputs");
-    const size_t num_inputs = hfa->_compiled_tile_model->inputs().size();
-    for (size_t input_idx = 0; input_idx < num_inputs; ++input_idx) {
-        const auto tile_input = hfa->_compiled_tile_model->inputs()[input_idx];
-        const auto final_tile_input = hfa->_compiled_final_tile_model->inputs()[input_idx];
-
-        // Regular tile KV inputs (f16) differ from final tile KV inputs (f32), and may also
-        // differ in shape whenever past_tile_size < final_tile_size (SWA short-past case).
-        // Skip sharing on mismatch; those ports are set per-tile in process_tile instead.
-        if (tile_input.get_element_type() != final_tile_input.get_element_type() ||
-            tile_input.get_partial_shape() != final_tile_input.get_partial_shape()) {
-            continue;
+    auto create_tile_requests = [&](const auto& model, HFARequestSet::TileIdx idx) {
+        if (!model) {
+            return;
         }
-
-        auto main_tensor = state.base_request->get_tensor(final_tile_input);
-        state.hfa_requests.infer_requests[HFARequestSet::REGULAR_TILE]->set_tensor(tile_input, main_tensor);
-
+        auto& tile_request = state.hfa_requests.infer_requests[idx];
+        auto& pipeline_request = state.hfa_requests.pipeline_requests[idx];
+        tile_request = model->create_infer_request();
         if (is_piped) {
-            auto pipeline_tensor = state.base_pipeline_request->get_tensor(final_tile_input);
-            state.hfa_requests.pipeline_requests[HFARequestSet::REGULAR_TILE]->set_tensor(tile_input, pipeline_tensor);
+            pipeline_request = model->create_infer_request();
         }
-    }
+        // The regular and the final tile models share the same leading input layout by construction
+        // (see build_tile_param_mapping) - the final tile model may only have extra trailing inputs.
+        // The dequantization inputs of an int8-compressed KV cache are appended to the regular and the masked
+        // tile models only. They are fed per tile in process_tile and have no counterpart in the final tile model.
+        const size_t quant_input_count = hfa->_sdpa_attention_info.quant_input_count();
+        OPENVINO_ASSERT(model->inputs().size() >= quant_input_count,
+                        "HFA: tile model has fewer inputs than dequantization inputs");
+        const size_t num_inputs = model->inputs().size() - quant_input_count;
+        OPENVINO_ASSERT(hfa->_compiled_final_tile_model->inputs().size() >= num_inputs,
+                        "HFA: final tile model must expose at least the regular tile model's inputs");
+        for (size_t input_idx = 0; input_idx < num_inputs; ++input_idx) {
+            const auto tile_input = model->inputs()[input_idx];
+            const auto final_tile_input = hfa->_compiled_final_tile_model->inputs()[input_idx];
+
+            // Regular tile KV inputs (f16) differ from final tile KV inputs (f32), and may also
+            // differ in shape whenever past_tile_size < final_tile_size (SWA short-past case).
+            // Skip sharing on mismatch; those ports are set per-tile in process_tile instead.
+            if (tile_input.get_element_type() != final_tile_input.get_element_type() ||
+                tile_input.get_partial_shape() != final_tile_input.get_partial_shape()) {
+                continue;
+            }
+
+            auto main_tensor = state.base_request->get_tensor(final_tile_input);
+            tile_request->set_tensor(tile_input, main_tensor);
+
+            if (is_piped) {
+                auto pipeline_tensor = state.base_pipeline_request->get_tensor(final_tile_input);
+                pipeline_request->set_tensor(tile_input, pipeline_tensor);
+            }
+        }
+    };
+    create_tile_requests(hfa->_compiled_tile_model, HFARequestSet::REGULAR_TILE);
+    create_tile_requests(hfa->_compiled_masked_tile_model, HFARequestSet::MASKED_TILE);
 
     if (!state.hfa_runtime_ctx.has_value()) {
         state.hfa_runtime_ctx.emplace();
@@ -974,6 +990,19 @@ ov::npuw::v1::subgraphs::RuntimeBehaviorFactory make_runtime_factory() {
                                         "HFA: final tile size must equal the query size (PREFILL-only)");
 
                         const auto& hfa_inputs = io.inputs;
+                        // The SDPA parameter indices refer to the parameters of the attention function, which is
+                        // what io.inputs holds. Name the parameter when an index is out of range.
+                        auto hfa_input = [&](std::size_t idx, const char* what) -> const ov::SoPtr<ov::ITensor>& {
+                            OPENVINO_ASSERT(idx < hfa_inputs.size(),
+                                            "HFA: the ",
+                                            what,
+                                            " parameter has index ",
+                                            idx,
+                                            ", but the attention function has only ",
+                                            hfa_inputs.size(),
+                                            " inputs");
+                            return hfa_inputs[idx];
+                        };
                         const auto& sdpa_info = hfa_desc->_sdpa_attention_info;
                         const auto& sdpa_in = sdpa_info._sdpa_indices;
 
@@ -985,13 +1014,30 @@ ov::npuw::v1::subgraphs::RuntimeBehaviorFactory make_runtime_factory() {
                         std::vector<ov::SoPtr<ov::ITensor>> past_key_blocks;
                         std::vector<ov::SoPtr<ov::ITensor>> past_value_blocks;
                         for (size_t i = 0; i < sdpa_in.past_key_blocks.size(); ++i) {
-                            past_key_blocks.push_back(hfa_inputs.at(sdpa_in.past_key_blocks[i]));
-                            past_value_blocks.push_back(hfa_inputs.at(sdpa_in.past_value_blocks[i]));
+                            past_key_blocks.push_back(hfa_input(sdpa_in.past_key_blocks[i], "past key"));
+                            past_value_blocks.push_back(hfa_input(sdpa_in.past_value_blocks[i], "past value"));
                         }
-                        auto query_tensor = hfa_inputs.at(sdpa_in.query);
-                        auto present_key_tensor = hfa_inputs.at(sdpa_in.present_key);
-                        auto attention_mask_tensor = hfa_inputs.at(sdpa_in.attention_mask);
-                        auto present_value_tensor = hfa_inputs.at(sdpa_in.present_value);
+                        // Dequantization parameters of an int8-compressed past KV cache, one tensor per past block
+                        // (all empty for an uncompressed cache). They are tiled like the data they belong to.
+                        auto collect_blocks = [&](const std::vector<std::size_t>& indices, const char* what) {
+                            std::vector<ov::SoPtr<ov::ITensor>> blocks;
+                            for (const auto idx : indices) {
+                                blocks.push_back(hfa_input(idx, what));
+                            }
+                            return blocks;
+                        };
+                        const auto past_key_scale_blocks =
+                            collect_blocks(sdpa_in.past_key_scale_blocks, "past key scale");
+                        const auto past_key_zp_blocks =
+                            collect_blocks(sdpa_in.past_key_zp_blocks, "past key zero-point");
+                        const auto past_value_scale_blocks =
+                            collect_blocks(sdpa_in.past_value_scale_blocks, "past value scale");
+                        const auto past_value_zp_blocks =
+                            collect_blocks(sdpa_in.past_value_zp_blocks, "past value zero-point");
+                        auto query_tensor = hfa_input(sdpa_in.query, "query");
+                        auto present_key_tensor = hfa_input(sdpa_in.present_key, "present key");
+                        auto attention_mask_tensor = hfa_input(sdpa_in.attention_mask, "attention mask");
+                        auto present_value_tensor = hfa_input(sdpa_in.present_value, "present value");
                         const uint32_t K_SEQ_DIM = static_cast<uint32_t>(sdpa_info._k_seq_dim);
                         OPENVINO_ASSERT(K_SEQ_DIM < present_key_tensor->get_shape().size(),
                                         "HFA: K sequence dimension is out of range for the present key tensor");
@@ -1039,12 +1085,6 @@ ov::npuw::v1::subgraphs::RuntimeBehaviorFactory make_runtime_factory() {
                             state_acc = current_buffer.acc;
                             state_max = current_buffer.max;
                             state_sum = current_buffer.sum;
-                            regular_tile_request->set_tensor(hfa_desc->_compiled_tile_model->inputs()[tile_in.acc],
-                                                             state_acc);
-                            regular_tile_request->set_tensor(hfa_desc->_compiled_tile_model->inputs()[tile_in.max],
-                                                             state_max);
-                            regular_tile_request->set_tensor(hfa_desc->_compiled_tile_model->inputs()[tile_in.d],
-                                                             state_sum);
                         } else {
                             state_acc =
                                 regular_tile_request->get_tensor(hfa_desc->_compiled_tile_model->inputs()[tile_in.acc]);
@@ -1057,16 +1097,23 @@ ov::npuw::v1::subgraphs::RuntimeBehaviorFactory make_runtime_factory() {
                                                                                                        state_sum);
                         }
 
-                        regular_tile_request->set_tensor(hfa_desc->_compiled_tile_model->inputs()[tile_in.q],
-                                                         query_tensor);
+                        auto bind_tile_state = [&](auto& request, const auto& model) {
+                            if (!model) {
+                                return;
+                            }
+                            request->set_tensor(model->inputs()[tile_in.q], query_tensor);
+                            request->set_tensor(model->inputs()[tile_in.acc], state_acc);
+                            request->set_tensor(model->inputs()[tile_in.max], state_max);
+                            request->set_tensor(model->inputs()[tile_in.d], state_sum);
+                            request->set_tensor(model->outputs()[tile_out.acc], state_acc);
+                            request->set_tensor(model->outputs()[tile_out.max], state_max);
+                            request->set_tensor(model->outputs()[tile_out.d], state_sum);
+                        };
+                        bind_tile_state(regular_tile_request, hfa_desc->_compiled_tile_model);
+                        bind_tile_state(state.hfa_requests.infer_requests[HFARequestSet::MASKED_TILE],
+                                        hfa_desc->_compiled_masked_tile_model);
                         final_tile_request->set_tensor(hfa_desc->_compiled_final_tile_model->inputs()[tile_in.q],
                                                        query_tensor);
-                        regular_tile_request->set_tensor(hfa_desc->_compiled_tile_model->outputs()[tile_out.acc],
-                                                         state_acc);
-                        regular_tile_request->set_tensor(hfa_desc->_compiled_tile_model->outputs()[tile_out.max],
-                                                         state_max);
-                        regular_tile_request->set_tensor(hfa_desc->_compiled_tile_model->outputs()[tile_out.d],
-                                                         state_sum);
                         final_tile_request->set_tensor(hfa_desc->_compiled_final_tile_model->inputs()[tile_in.acc],
                                                        state_acc);
                         final_tile_request->set_tensor(hfa_desc->_compiled_final_tile_model->inputs()[tile_in.max],
@@ -1079,6 +1126,71 @@ ov::npuw::v1::subgraphs::RuntimeBehaviorFactory make_runtime_factory() {
                         const uint32_t V_SEQ_DIM = static_cast<uint32_t>(sdpa_info._v_seq_dim);
                         constexpr uint32_t MASK_KV_SEQ_DIM = 3;
                         size_t next_available_mask_buffer_idx = 0;
+                        // For the fused hfa, the regular tile model has no mask input (6 inputs)
+                        // (the dequantization inputs of an int8 KV cache come after the mask and are not counted)
+                        const bool uses_mask =
+                            hfa_desc->_compiled_tile_model->inputs().size() - sdpa_info.quant_input_count() >
+                            tile_in.mask;
+
+                        // Scale / zero-point tensors of one past block (empty tensors where there are none)
+                        struct QuantSources {
+                            ov::SoPtr<ov::ITensor> k_scale, k_zp, v_scale, v_zp;
+                        };
+                        constexpr auto NO_INPUT = ov::npuw::compiled::HostFlashAttentionInfo::kNoInput;
+
+                        // Feeds one scale / zero-point tile to a tile request (zero-copy, view or copy, like K and V)
+                        auto feed_quant_tile = [&](auto& request,
+                                                   auto& model,
+                                                   const ov::SoPtr<ov::ITensor>& source,
+                                                   std::size_t input_idx,
+                                                   uint32_t seq_dim,
+                                                   int64_t kv_offset,
+                                                   int64_t tile_length,
+                                                   const char* name) {
+                            if (input_idx == NO_INPUT) {
+                                return;
+                            }
+                            OPENVINO_ASSERT(source, "HFA: missing ", name, " tensor for an int8 past block");
+                            auto buffer = request->get_tensor(model->inputs()[input_idx]);
+                            OPENVINO_ASSERT(buffer->get_element_type() == source->get_element_type(),
+                                            "HFA ",
+                                            name,
+                                            " tile dtype mismatch: source=",
+                                            source->get_element_type(),
+                                            " tile_buffer=",
+                                            buffer->get_element_type());
+                            // Only per-token quantization parameters can be cut like the data:
+                            // HostFlashAttention::from() rejects any other layout, so a mismatch here
+                            // means a broken tile model or a wrong tensor.
+                            const auto& source_shape = source->get_shape();
+                            const auto& buffer_shape = buffer->get_shape();
+                            bool per_token_tile =
+                                source_shape.size() == buffer_shape.size() && seq_dim < source_shape.size() &&
+                                kv_offset >= 0 && static_cast<int64_t>(buffer_shape[seq_dim]) == tile_length &&
+                                kv_offset + tile_length <= static_cast<int64_t>(source_shape[seq_dim]);
+                            for (std::size_t d = 0; per_token_tile && d < source_shape.size(); ++d) {
+                                per_token_tile = d == seq_dim || source_shape[d] == buffer_shape[d];
+                            }
+                            OPENVINO_ASSERT(per_token_tile,
+                                            "HFA ",
+                                            name,
+                                            " tensor ",
+                                            source_shape,
+                                            " is not per-token along dim ",
+                                            seq_dim,
+                                            ": cannot cut a tile ",
+                                            buffer_shape,
+                                            " at offset ",
+                                            kv_offset);
+                            if (can_reuse_tensor_zero_copy(source, buffer, seq_dim, kv_offset, tile_length)) {
+                                request->set_tensor(model->inputs()[input_idx], source);
+                            } else if (hfa_desc->_can_use_tensor_view) {
+                                request->set_tensor(model->inputs()[input_idx],
+                                                    ov::npuw::util::view(source, seq_dim, kv_offset, tile_length));
+                            } else {
+                                extract_and_copy_tile(source, buffer, seq_dim, kv_offset, tile_length, name);
+                            }
+                        };
 
                         auto process_tile = [&](auto& request,
                                                 auto& model,
@@ -1089,7 +1201,8 @@ ov::npuw::v1::subgraphs::RuntimeBehaviorFactory make_runtime_factory() {
                                                 int64_t tile_length,
                                                 bool async = false,
                                                 bool process_with_mask = true,
-                                                bool is_final_tile = false) {
+                                                bool is_final_tile = false,
+                                                const QuantSources* quant = nullptr) {
                             auto k_tile_buffer = request->get_tensor(model->inputs()[tile_in.k]);
                             auto v_tile_buffer = request->get_tensor(model->inputs()[tile_in.v]);
                             ov::SoPtr<ov::ITensor> mask_tile_buffer;
@@ -1135,6 +1248,51 @@ ov::npuw::v1::subgraphs::RuntimeBehaviorFactory make_runtime_factory() {
                                 extract_and_copy_tile(v_source, v_tile_buffer, V_SEQ_DIM, kv_offset, tile_length, "V");
                             }
 
+                            // Scale / zero-point tiles of an int8 past block, cut at the same positions as the data
+                            // (their sequence dimension is the one of the data).
+                            if (quant) {
+                                // The masked tile model is the regular tile model with the mask input inserted in
+                                // front of the dequantization inputs, so they are one index further there
+                                // (checked in HostFlashAttention::is_valid()).
+                                const bool is_masked_model = hfa_desc->_compiled_masked_tile_model &&
+                                                             model._ptr == hfa_desc->_compiled_masked_tile_model._ptr;
+                                auto quant_input = [&](std::size_t idx) {
+                                    return idx == NO_INPUT || !is_masked_model ? idx : idx + 1;
+                                };
+                                feed_quant_tile(request,
+                                                model,
+                                                quant->k_scale,
+                                                quant_input(tile_in.k_scale),
+                                                K_SEQ_DIM,
+                                                kv_offset,
+                                                tile_length,
+                                                "K scale");
+                                feed_quant_tile(request,
+                                                model,
+                                                quant->k_zp,
+                                                quant_input(tile_in.k_zp),
+                                                K_SEQ_DIM,
+                                                kv_offset,
+                                                tile_length,
+                                                "K zero-point");
+                                feed_quant_tile(request,
+                                                model,
+                                                quant->v_scale,
+                                                quant_input(tile_in.v_scale),
+                                                V_SEQ_DIM,
+                                                kv_offset,
+                                                tile_length,
+                                                "V scale");
+                                feed_quant_tile(request,
+                                                model,
+                                                quant->v_zp,
+                                                quant_input(tile_in.v_zp),
+                                                V_SEQ_DIM,
+                                                kv_offset,
+                                                tile_length,
+                                                "V zero-point");
+                            }
+
                             if (process_with_mask && attention_mask_tensor) {
                                 if (can_reuse_tensor_zero_copy(attention_mask_tensor,
                                                                mask_tile_buffer,
@@ -1143,29 +1301,34 @@ ov::npuw::v1::subgraphs::RuntimeBehaviorFactory make_runtime_factory() {
                                                                tile_length)) {
                                     request->set_tensor(model->inputs()[tile_in.mask], attention_mask_tensor);
                                 } else if (state.hfa_runtime_ctx.has_value()) {
-                                    auto cached_tile =
-                                        state.hfa_runtime_ctx->find_cached_mask_tile(attention_mask_tensor,
-                                                                                     mask_offset,
-                                                                                     tile_length);
+                                    const bool use_mask_cache = is_final_tile || uses_mask;
+                                    auto cached_tile = use_mask_cache ? state.hfa_runtime_ctx->find_cached_mask_tile(
+                                                                            attention_mask_tensor,
+                                                                            mask_offset,
+                                                                            tile_length)
+                                                                      : ov::SoPtr<ov::ITensor>{};
                                     if (cached_tile) {
                                         request->set_tensor(model->inputs()[tile_in.mask], cached_tile);
                                     } else {
                                         ov::SoPtr<ov::ITensor> cached_mask_tile =
                                             is_final_tile ? state.hfa_runtime_ctx->get_final_mask_tile_buffer()
+                                            : !uses_mask  ? state.hfa_runtime_ctx->get_masked_mask_tile_buffer()
                                                           : state.hfa_runtime_ctx->get_mask_tile_buffer(
-                                                                next_available_mask_buffer_idx);
+                                                               next_available_mask_buffer_idx);
                                         extract_and_copy_tile(attention_mask_tensor,
                                                               cached_mask_tile,
                                                               MASK_KV_SEQ_DIM,
                                                               mask_offset,
                                                               tile_length,
                                                               "Mask");
-                                        state.hfa_runtime_ctx->cache_mask_tile(attention_mask_tensor,
-                                                                               mask_offset,
-                                                                               tile_length,
-                                                                               cached_mask_tile);
+                                        if (use_mask_cache) {
+                                            state.hfa_runtime_ctx->cache_mask_tile(attention_mask_tensor,
+                                                                                   mask_offset,
+                                                                                   tile_length,
+                                                                                   cached_mask_tile);
+                                        }
                                         request->set_tensor(model->inputs()[tile_in.mask], cached_mask_tile);
-                                        if (!is_final_tile) {
+                                        if (!is_final_tile && uses_mask) {
                                             next_available_mask_buffer_idx++;
                                         }
                                     }
@@ -1193,9 +1356,6 @@ ov::npuw::v1::subgraphs::RuntimeBehaviorFactory make_runtime_factory() {
                         int64_t mask_tile_offset = 0;
                         int64_t remaining_full_tiles = past_full_tiles;  // tiles driven from past blocks
 
-                        // For the fused hfa, the regular tile model has no mask input (6 inputs)
-                        const bool uses_mask = hfa_desc->_compiled_tile_model->inputs().size() > tile_in.mask;
-
                         // Regular tiles read the leading mask region, while the final tile reads
                         // the trailing region. Validate both ranges before creating tensor views.
                         int64_t mask_total_length = 0;
@@ -1212,6 +1372,9 @@ ov::npuw::v1::subgraphs::RuntimeBehaviorFactory make_runtime_factory() {
                                             " positions are required");
                         }
 
+                        const int64_t history = state.hfa_selector->history_length();
+                        const bool classify_history = total_kv_length == global_context_length;
+
                         // Iterate through KV blocks; each block contributes block_size/past_tile_size
                         // tiles (one-to-one per block in block-split mode, or several chunks out of a
                         // single continuous past tensor). PREFILL always fills the KV cache in exact
@@ -1225,16 +1388,36 @@ ov::npuw::v1::subgraphs::RuntimeBehaviorFactory make_runtime_factory() {
                                         "HFA: KV block length must be a multiple of the past tile size");
                             const int64_t tiles_in_block = block_len / past_tile_size;
 
+                            auto block_tensor = [&](const std::vector<ov::SoPtr<ov::ITensor>>& blocks) {
+                                return blocks.empty() ? ov::SoPtr<ov::ITensor>{} : blocks.at(block_idx);
+                            };
+                            const QuantSources quant_sources{block_tensor(past_key_scale_blocks),
+                                                             block_tensor(past_key_zp_blocks),
+                                                             block_tensor(past_value_scale_blocks),
+                                                             block_tensor(past_value_zp_blocks)};
+
                             for (int64_t t = 0; t < tiles_in_block && remaining_full_tiles > 0; ++t) {
-                                process_tile(regular_tile_request,
-                                             hfa_desc->_compiled_tile_model,
-                                             k_block,
-                                             v_block,
-                                             t * past_tile_size,
-                                             mask_tile_offset,
-                                             past_tile_size,
-                                             false,       // async
-                                             uses_mask);  // process_with_mask
+                                if (!classify_history || mask_tile_offset < history) {
+                                    const bool masked = classify_history &&
+                                                        mask_tile_offset + past_tile_size > history &&
+                                                        hfa_desc->_compiled_masked_tile_model;
+                                    auto& tile_request =
+                                        masked ? state.hfa_requests.infer_requests[HFARequestSet::MASKED_TILE]
+                                               : regular_tile_request;
+                                    const auto& tile_model =
+                                        masked ? hfa_desc->_compiled_masked_tile_model : hfa_desc->_compiled_tile_model;
+                                    process_tile(tile_request,
+                                                 tile_model,
+                                                 k_block,
+                                                 v_block,
+                                                 t * past_tile_size,
+                                                 mask_tile_offset,
+                                                 past_tile_size,
+                                                 false,                // async
+                                                 uses_mask || masked,  // process_with_mask
+                                                 false,                // is_final_tile
+                                                 &quant_sources);
+                                }
                                 mask_tile_offset += past_tile_size;
                                 remaining_full_tiles--;
                             }
@@ -1322,12 +1505,12 @@ bool has_compiled_state(const v1::subgraphs::CompiledPipeline& pipeline) {
            get_compiled_hfa(pipeline.context) != nullptr;
 }
 
-bool has_block_kv_hfa(const v1::subgraphs::CompiledPipeline& pipeline) {
+bool hfa_owns_function_params(const v1::subgraphs::CompiledPipeline& pipeline) {
     if (!pipeline.runtime_behavior.has_value() || !pipeline.runtime_behavior->handles_function_prologue) {
         return false;
     }
     const auto* hfa = get_compiled_hfa(pipeline.context);
-    return hfa != nullptr && hfa->is_block_mode();
+    return hfa != nullptr && (hfa->is_block_mode() || hfa->_sdpa_attention_info.quant_input_count() > 0u);
 }
 
 void serialize_compiled_state(v1::subgraphs::Context& context,
@@ -1428,6 +1611,25 @@ void serialize_compiled_state(v1::subgraphs::Context& context,
                 LOG_DEBUG("Imported compiled tile model for host flash attention");
             }
         }
+        bool has_masked_tile = mutable_hfa->_compiled_masked_tile_model != nullptr;
+        stream & has_masked_tile;
+        if (has_masked_tile) {
+            if (stream.output()) {
+                std::stringstream ss;
+                mutable_hfa->_compiled_masked_tile_model->export_model(ss);
+                std::string model_str = ss.str();
+                stream & model_str;
+            } else {
+                NPUW_ASSERT(submodel_ctx != nullptr);
+                std::string model_str;
+                stream & model_str;
+                std::stringstream ss(model_str);
+                mutable_hfa->_compiled_masked_tile_model =
+                    submodel_ctx->plugin->get_core()->import_model(ss,
+                                                                   submodel_ctx->device,
+                                                                   submodel_ctx->import_config);
+            }
+        }
         if (stream.input()) {
             NPUW_ASSERT(submodel_ctx != nullptr);
             mutable_hfa->_compiled_final_tile_model = submodel_ctx->compiled_model;
@@ -1464,6 +1666,9 @@ void attach_runtime_behavior(ov::npuw::v1::subgraphs::CompiledPipeline& compiled
         case BehaviorKind::HFA:
             if (const auto* hfa = get_compiled_hfa(context)) {
                 visit(hfa->_compiled_tile_model);
+                if (hfa->_compiled_masked_tile_model) {
+                    visit(hfa->_compiled_masked_tile_model);
+                }
                 visit(hfa->_compiled_final_tile_model);
             }
             break;
