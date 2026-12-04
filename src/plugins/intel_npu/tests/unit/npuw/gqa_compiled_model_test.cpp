@@ -7,8 +7,10 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <cstring>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -37,25 +39,16 @@
 #include "openvino/op/unsqueeze.hpp"
 #include "openvino/runtime/make_tensor.hpp"
 #include "openvino/runtime/properties.hpp"
+#include "openvino/util/codec_xor.hpp"
 #include "serialization.hpp"
+#include "unit_test_utils/mocks/openvino/runtime/mock_icompiled_model.hpp"
+#include "unit_test_utils/mocks/openvino/runtime/mock_icore.hpp"
 
 namespace {
 
 using ov::test::npuw::build_llm_test_model;
 using ov::test::npuw::MockSubCompiledModel;
 using ov::test::npuw::NullPlugin;
-
-std::string make_gqa_header(const std::size_t claimed_version_size, const std::string& version) {
-    std::ostringstream stream;
-    ov::npuw::s11n::write(stream, NPUW_SERIALIZATION_INDICATOR);
-    ov::npuw::s11n::write(stream, NPUW_GQA_COMPILED_MODEL_INDICATOR);
-    ov::npuw::s11n::write(stream, OPENVINO_VERSION_MAJOR);
-    ov::npuw::s11n::write(stream, OPENVINO_VERSION_MINOR);
-    ov::npuw::s11n::write(stream, OPENVINO_VERSION_PATCH);
-    ov::npuw::s11n::write(stream, claimed_version_size);
-    stream.write(version.data(), static_cast<std::streamsize>(version.size()));
-    return stream.str();
-}
 
 template <class Op>
 std::size_t count_ops(const std::shared_ptr<ov::Model>& model) {
@@ -611,11 +604,16 @@ std::shared_ptr<ov::Model> build_gqa_model_with_rt_info_sliding_window_layers(si
 // local_window_size attributes nor rt_info -- only each layer's SEQLENS_K/
 // TOTAL_SEQUENCE_LENGTH Parameter name optionally hints "sliding". When `name_hint` is
 // false, no hint exists and the fallback must leave every layer at max_seq_len.
-std::shared_ptr<ov::Model> build_gqa_model_with_seqlens_name_hint(bool name_hint) {
+// `sliding_local_window_size` additionally puts an attention window on the sliding layer
+// while leaving sliding_window_cache off, as in exports whose cache is evicted by the
+// application; `query_len` is the number of tokens per call (1 = generate).
+std::shared_ptr<ov::Model> build_gqa_model_with_seqlens_name_hint(bool name_hint,
+                                                                  int64_t sliding_local_window_size = -1,
+                                                                  size_t query_len = 1) {
     auto make_layer = [&](const std::string& suffix, bool sliding) {
-        auto query = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::Shape{1, 4, 1, 16});
-        auto key = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::Shape{1, 2, 1, 16});
-        auto value = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::Shape{1, 2, 1, 16});
+        auto query = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::Shape{1, 4, query_len, 16});
+        auto key = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::Shape{1, 2, query_len, 16});
+        auto value = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::Shape{1, 2, query_len, 16});
 
         auto past_key = std::make_shared<ov::op::v0::Parameter>(ov::element::f16,
                                                                 ov::PartialShape{1, 2, ov::Dimension::dynamic(), 16});
@@ -650,7 +648,9 @@ std::shared_ptr<ov::Model> build_gqa_model_with_seqlens_name_hint(bool name_hint
             /*rotary_interleaved=*/false,
             /*kv_cache_bit_width=*/0,
             ov::op::internal::GroupQueryAttentionQuantType::NONE,
-            ov::op::internal::GroupQueryAttentionQuantType::NONE);
+            ov::op::internal::GroupQueryAttentionQuantType::NONE,
+            /*local_window_size=*/sliding ? sliding_local_window_size : -1,
+            /*sliding_window_cache=*/false);
 
         auto present_key = std::make_shared<ov::op::v0::Result>(gqa->output(1));
         present_key->set_friendly_name("present_keys_" + suffix);
@@ -855,6 +855,80 @@ protected:
         for (const auto& [key, value] : src) {
             dst[key] = value;
         }
+    }
+
+    void setup_mocks(const std::vector<ov::Output<const ov::Node>>& model_inputs,
+                     const std::vector<ov::Output<const ov::Node>>& model_outputs,
+                     const std::shared_ptr<testing::NiceMock<ov::MockICore>>& mock_core,
+                     const std::shared_ptr<testing::NiceMock<ov::MockICompiledModel>>& mock_compiled_model) {
+        ON_CALL(*mock_core, get_property(testing::_, testing::_, testing::_))
+            .WillByDefault(testing::Return(ov::Any("")));
+        ON_CALL(*mock_core, get_property(testing::_, testing::StrEq(ov::available_devices.name()), testing::_))
+            .WillByDefault(testing::Return(ov::Any(std::vector<std::string>{})));
+        ON_CALL(*mock_core,
+                compile_model(testing::An<const std::shared_ptr<const ov::Model>&>(),
+                              testing::An<const std::string&>(),
+                              testing::An<const ov::AnyMap&>()))
+            .WillByDefault(testing::Return(mock_compiled_model));
+
+        ON_CALL(*mock_compiled_model, inputs())
+            .WillByDefault([&model_inputs]() -> const std::vector<ov::Output<const ov::Node>>& {
+                return model_inputs;
+            });
+        ON_CALL(*mock_compiled_model, outputs())
+            .WillByDefault([&model_outputs]() -> const std::vector<ov::Output<const ov::Node>>& {
+                return model_outputs;
+            });
+        ON_CALL(*mock_compiled_model, get_property(testing::_)).WillByDefault(testing::Return(ov::Any("")));
+        ON_CALL(*mock_compiled_model, get_property(testing::StrEq(ov::execution_devices.name())))
+            .WillByDefault(testing::Return(ov::Any(std::vector<std::string>{"NPU.0"})));
+    }
+
+    void make_port_asserts(const std::vector<ov::Output<const ov::Node>>& model_inputs,
+                           const std::vector<ov::Output<const ov::Node>>& model_outputs,
+                           const std::vector<ov::Output<const ov::Node>>& inputs,
+                           const std::vector<ov::Output<const ov::Node>>& outputs) {
+        ASSERT_EQ(inputs.size(), model_inputs.size());
+        ASSERT_EQ(outputs.size(), model_outputs.size());
+        for (size_t i = 0; i < model_inputs.size(); ++i) {
+            ASSERT_EQ(model_inputs.at(i).get_partial_shape(), inputs.at(i).get_partial_shape());
+            ASSERT_EQ(model_inputs.at(i).get_element_type(), inputs.at(i).get_element_type());
+            ASSERT_EQ(model_inputs.at(i).get_node()->get_friendly_name(), inputs.at(i).get_node()->get_friendly_name());
+            ASSERT_EQ(model_inputs.at(i).get_names(), inputs.at(i).get_names());
+        }
+        for (size_t j = 0; j < model_outputs.size(); ++j) {
+            ASSERT_EQ(model_outputs.at(j).get_partial_shape(), outputs.at(j).get_partial_shape());
+            ASSERT_EQ(model_outputs.at(j).get_element_type(), outputs.at(j).get_element_type());
+            ASSERT_EQ(model_outputs.at(j).get_node()->get_friendly_name(),
+                      outputs.at(j).get_node()->get_friendly_name());
+            ASSERT_EQ(model_outputs.at(j).get_names(), outputs.at(j).get_names());
+        }
+    }
+
+    void validate_gqa_roundtrip(const size_t axis,
+                                const std::vector<ov::Output<const ov::Node>>& model_inputs,
+                                const std::vector<ov::Output<const ov::Node>>& model_outputs,
+                                const uint32_t max_context_len,
+                                const uint32_t sliding_window_length,
+                                const uint32_t sliding_window_headroom,
+                                const std::shared_ptr<const ov::npuw::GQACompiledModel>& gqa_compiled_model) {
+        make_port_asserts(model_inputs, model_outputs, gqa_compiled_model->inputs(), gqa_compiled_model->outputs());
+
+        size_t matched_ports = 0;
+        for (const auto& input : gqa_compiled_model->inputs()) {
+            if (input.get_node()->get_friendly_name() != "past_keys_0" &&
+                input.get_node()->get_friendly_name() != "past_values_0") {
+                continue;
+            }
+            ASSERT_TRUE(input.get_partial_shape()[axis].is_dynamic());
+            ++matched_ports;
+        }
+        ASSERT_EQ(matched_ports, 2u);
+
+        ASSERT_EQ(gqa_compiled_model->get_property(ov::intel_npu::npuw::llm::max_context_len.name()), max_context_len);
+        ASSERT_EQ(gqa_compiled_model->get_property(ov::intel_npu::npuw::llm::swa_len.name()), sliding_window_length);
+        ASSERT_EQ(gqa_compiled_model->get_property(ov::intel_npu::npuw::llm::swa_headroom.name()),
+                  sliding_window_headroom);
     }
 
     std::unique_ptr<ov::npuw::GQACompiledModel> create_compiled_model(const std::shared_ptr<ov::Model>& model,
@@ -1576,11 +1650,11 @@ private:
 
 class FakeInnerCompiledModel final : public ov::npuw::ICompiledModel {
 public:
-        FakeInnerCompiledModel(const std::shared_ptr<ov::Model>& model,
-                                                     const std::shared_ptr<const ov::IPlugin>& plugin,
-                                                     std::shared_ptr<FakeInnerRequestState> state)
-                : ov::npuw::ICompiledModel(model, plugin),
-                    m_state(std::move(state)) {}
+    FakeInnerCompiledModel(const std::shared_ptr<ov::Model>& model,
+                           const std::shared_ptr<const ov::IPlugin>& plugin,
+                           std::shared_ptr<FakeInnerRequestState> state)
+        : ov::npuw::ICompiledModel(model, plugin),
+          m_state(std::move(state)) {}
     void export_model(std::ostream&) const override {}
     std::shared_ptr<const ov::Model> get_runtime_model() const override {
         return {};
@@ -1659,9 +1733,10 @@ TEST_F(GQACompiledModelTest, SharedCallerKvBuffersDoNotAllocateInnerKvTensors) {
             auto tensor = make_f16_kv_cache_tensor(shape, 1.f);
             request->set_tensor(input, tensor);
             const auto output_name = name == "past_keys_0" ? "present_keys_0" : "present_values_0";
-            const auto output = std::find_if(compiled->outputs().begin(), compiled->outputs().end(), [&](const auto& port) {
-                return port.get_node()->get_friendly_name() == output_name;
-            });
+            const auto output =
+                std::find_if(compiled->outputs().begin(), compiled->outputs().end(), [&](const auto& port) {
+                    return port.get_node()->get_friendly_name() == output_name;
+                });
             ASSERT_NE(output, compiled->outputs().end());
             request->set_tensor(*output, tensor);
             EXPECT_EQ(state->tensors.at(name)._ptr, tensor._ptr);
@@ -1705,7 +1780,7 @@ TEST_F(GQACompiledModelTest, PaddingBufferIsLazyZeroedAndReleasedWhenReplaced) {
                 EXPECT_FLOAT_EQ(static_cast<float>(data[index]), 0.f);
             } else {
                 const auto source_index = axis == 2 ? (index / (16 * row_size)) * 4 * row_size + index % (16 * row_size)
-                                                     : (index / 16) * 4 + index % 16;
+                                                    : (index / 16) * 4 + index % 16;
                 EXPECT_FLOAT_EQ(static_cast<float>(data[index]), static_cast<float>(source_data[source_index]));
             }
         }
@@ -1825,6 +1900,128 @@ TEST_F(GQACompiledModelTest, SetTensorOnDynamicPresentOutputIsHonoredByGetTensor
     // not a separate, internally-copied prefix.
     auto returned = request->get_tensor(present_key_port);
     EXPECT_EQ(returned._ptr.get(), caller_present._ptr.get());
+}
+
+namespace {
+// True if rank-4 `prefix` equals the leading part of `full` along `axis`.
+bool is_kv_cache_prefix_of(const ov::SoPtr<ov::ITensor>& prefix, const ov::SoPtr<ov::ITensor>& full, size_t axis) {
+    const auto& ps = prefix->get_shape();
+    const auto& fs = full->get_shape();
+    for (size_t i = 0; i < 4; ++i) {
+        if (i != axis && ps[i] != fs[i]) {
+            return false;
+        }
+    }
+    const auto* p = static_cast<const ov::float16*>(prefix->data());
+    const auto* f = static_cast<const ov::float16*>(full->data());
+    for (size_t a = 0; a < ps[0]; ++a) {
+        for (size_t b = 0; b < ps[1]; ++b) {
+            for (size_t c = 0; c < ps[2]; ++c) {
+                for (size_t d = 0; d < ps[3]; ++d) {
+                    const auto pi = ((a * ps[1] + b) * ps[2] + c) * ps[3] + d;
+                    const auto fi = ((a * fs[1] + b) * fs[2] + c) * fs[3] + d;
+                    if (static_cast<float>(p[pi]) != static_cast<float>(f[fi])) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    return true;
+}
+}  // namespace
+
+TEST_F(GQACompiledModelTest, ShortCallerBoundPresentOutputIsFilledFromTheStaticBuffer) {
+    // Regression test: a caller that IO-binds a present output shorter than the compiled
+    // capacity (its KV buffers are smaller than what NPUW reshaped the layer to) used to
+    // be rejected in set_tensor() with "does not match the compiled static shape".
+    for (const size_t axis : {2u, 3u}) {
+        auto state = std::make_shared<FakeInnerRequestState>();
+        auto compiled = std::make_shared<ov::npuw::GQACompiledModel>(
+            build_gqa_model_with_dynamic_kv_cache(axis),
+            m_plugin,
+            ov::AnyMap{{"NPUW_GQA", "YES"}, {"NPUW_LLM_MAX_CONTEXT_LEN", "16"}},
+            fake_inner_factory(state));
+        auto request = compiled->create_infer_request();
+
+        ov::Output<const ov::Node> past_key_port, present_key_port, present_value_port;
+        for (const auto& input : compiled->inputs()) {
+            if (input.get_node()->get_friendly_name() == "past_keys_0") {
+                past_key_port = input;
+            }
+        }
+        for (const auto& output : compiled->outputs()) {
+            if (output.get_node()->get_friendly_name() == "present_keys_0") {
+                present_key_port = output;
+            } else if (output.get_node()->get_friendly_name() == "present_values_0") {
+                present_value_port = output;
+            }
+        }
+        ASSERT_TRUE(past_key_port.get_node());
+        ASSERT_TRUE(present_key_port.get_node());
+        ASSERT_TRUE(present_value_port.get_node());
+
+        auto short_shape = request->get_tensor(past_key_port)->get_shape();
+        short_shape.at(axis) = 4;
+        auto full_shape = short_shape;
+        full_shape.at(axis) = 16;
+
+        // What the static inner model "produced": the fake request never writes, so plant
+        // recognizable content in its present buffers.
+        auto inner_present_key = make_f16_kv_cache_tensor(full_shape, 1000.f);
+        auto inner_present_value = make_f16_kv_cache_tensor(full_shape, 3000.f);
+        state->tensors["present_keys_0"] = inner_present_key;
+        state->tensors["present_values_0"] = inner_present_value;
+
+        request->set_tensor(past_key_port, make_f16_kv_cache_tensor(short_shape, 1.f));
+
+        // 1) Bound at the past's length: accepted, filled, same object and shape handed back.
+        auto short_present = make_f16_kv_cache_tensor(short_shape, 500.f);
+        ASSERT_NO_THROW(request->set_tensor(present_key_port, short_present));
+        ASSERT_NO_THROW(request->infer());
+        EXPECT_EQ(state->tensors.at("present_keys_0")._ptr, inner_present_key._ptr);
+        EXPECT_EQ(request->get_tensor(present_key_port)._ptr, short_present._ptr);
+        EXPECT_EQ(short_present->get_shape(), short_shape);
+        EXPECT_TRUE(is_kv_cache_prefix_of(short_present, inner_present_key, axis));
+
+        // 2) Bound longer than the result: takes the result's shape, like any dynamic output.
+        auto long_shape = short_shape;
+        long_shape.at(axis) = 8;
+        auto long_present = make_f16_kv_cache_tensor(long_shape, 500.f);
+        request->set_tensor(present_key_port, long_present);
+        ASSERT_NO_THROW(request->infer());
+        EXPECT_EQ(request->get_tensor(present_key_port)._ptr, long_present._ptr);
+        EXPECT_EQ(long_present->get_shape(), short_shape);
+        EXPECT_TRUE(is_kv_cache_prefix_of(long_present, inner_present_key, axis));
+
+        // 3) The paired past input was never touched: the bound length is kept as is.
+        auto value_present = make_f16_kv_cache_tensor(long_shape, 500.f);
+        request->set_tensor(present_value_port, value_present);
+        ASSERT_NO_THROW(request->infer());
+        EXPECT_EQ(value_present->get_shape(), long_shape);
+        EXPECT_TRUE(is_kv_cache_prefix_of(value_present, inner_present_value, axis));
+
+        // 4) Caller memory too small for the result can't be grown: a clear error.
+        auto tiny_shape = short_shape;
+        tiny_shape.at(axis) = 2;
+        std::vector<ov::float16> tiny_storage(ov::shape_size(tiny_shape));
+        request->set_tensor(present_key_port,
+                            ov::get_tensor_impl(ov::Tensor(ov::element::f16, tiny_shape, tiny_storage.data())));
+        EXPECT_THROW(request->infer(), ov::Exception);
+        request->set_tensor(present_key_port, short_present);
+
+        // 5) Longer than the capacity is still rejected up front.
+        auto too_long_shape = short_shape;
+        too_long_shape.at(axis) = 17;
+        EXPECT_THROW(request->set_tensor(present_key_port, make_f16_kv_cache_tensor(too_long_shape)), ov::Exception);
+
+        // 6) Going back to a full-capacity tensor still binds it directly to the inner request.
+        auto full_present = make_f16_kv_cache_tensor(full_shape, 7.f);
+        request->set_tensor(present_key_port, full_present);
+        ASSERT_NO_THROW(request->infer());
+        EXPECT_EQ(state->tensors.at("present_keys_0")._ptr, full_present._ptr);
+        EXPECT_EQ(request->get_tensor(present_key_port)._ptr, full_present._ptr);
+    }
 }
 
 TEST_F(GQACompiledModelTest, GetTensorBeforeSetTensorReturnsZeroSizedDynamicAxisNotFullCapacity) {
@@ -1950,20 +2147,16 @@ TEST(GQACompiledModelSerializationTest, RoundTripsOuterModelPortsAndDynamicAxisM
     const std::unordered_map<std::string, size_t> axis_map{{"past_keys_0", 2u}, {"past_values_0", 2u}};
 
     std::stringstream buffer(std::ios::in | std::ios::out | std::ios::binary);
-    ov::npuw::GQACompiledModel::write_port_list(buffer, outer_inputs);
-    ov::npuw::GQACompiledModel::write_port_list(buffer, outer_outputs);
-    {
-        auto writer = ov::npuw::orc::Stream::writer(buffer);
-        writer & axis_map;
-    }
+    auto writer = ov::npuw::orc::Stream::writer(buffer);
+    ov::npuw::GQACompiledModel::write_port_list(writer, outer_inputs);
+    ov::npuw::GQACompiledModel::write_port_list(writer, outer_outputs);
+    writer & axis_map;
 
-    ov::ParameterVector read_parameters = ov::npuw::GQACompiledModel::read_input_port_list(buffer);
-    ov::NodeVector read_results = ov::npuw::GQACompiledModel::read_output_port_list(buffer);
+    auto reader = ov::npuw::orc::Stream::reader(buffer);
+    ov::ParameterVector read_parameters = ov::npuw::GQACompiledModel::read_input_port_list(reader);
+    ov::NodeVector read_results = ov::npuw::GQACompiledModel::read_output_port_list(reader);
     std::unordered_map<std::string, size_t> read_axis_map;
-    {
-        auto reader = ov::npuw::orc::Stream::reader(buffer);
-        reader & read_axis_map;
-    }
+    reader & read_axis_map;
 
     ASSERT_EQ(read_parameters.size(), outer_inputs.size());
     ASSERT_EQ(read_results.size(), outer_outputs.size());
@@ -2013,8 +2206,10 @@ TEST(GQACompiledModelSerializationTest, RoundTripsTensorNamesSeparatelyFromFrien
     std::vector<ov::Output<const ov::Node>> ports{param->output(0)};
 
     std::stringstream buffer(std::ios::in | std::ios::out | std::ios::binary);
-    ov::npuw::GQACompiledModel::write_port_list(buffer, ports);
-    auto read_back = ov::npuw::GQACompiledModel::read_input_port_list(buffer);
+    auto writer = ov::npuw::orc::Stream::writer(buffer);
+    ov::npuw::GQACompiledModel::write_port_list(writer, ports);
+    auto reader = ov::npuw::orc::Stream::reader(buffer);
+    auto read_back = ov::npuw::GQACompiledModel::read_input_port_list(reader);
 
     ASSERT_EQ(read_back.size(), 1u);
     EXPECT_EQ(read_back[0]->get_friendly_name(), "past_keys_0");
@@ -2067,8 +2262,10 @@ TEST(GQACompiledModelSerializationTest, RoundTripsBoundedDynamicDimensionAndNonF
     std::vector<ov::Output<const ov::Node>> ports{param->output(0)};
 
     std::stringstream buffer(std::ios::in | std::ios::out | std::ios::binary);
-    ov::npuw::GQACompiledModel::write_port_list(buffer, ports);
-    auto read_back = ov::npuw::GQACompiledModel::read_input_port_list(buffer);
+    auto writer = ov::npuw::orc::Stream::writer(buffer);
+    ov::npuw::GQACompiledModel::write_port_list(writer, ports);
+    auto reader = ov::npuw::orc::Stream::reader(buffer);
+    auto read_back = ov::npuw::GQACompiledModel::read_input_port_list(reader);
 
     ASSERT_EQ(read_back.size(), 1u);
     EXPECT_EQ(read_back[0]->get_friendly_name(), "attention_bias");
@@ -2290,6 +2487,53 @@ TEST(ReshapeToStaticGQATest, SeqlensNameHintFallbackDoesNothingWithoutNameHint) 
     EXPECT_EQ(shape_of("past_keys_sliding"), ov::PartialShape({1, 2, 8192, 16}));
 }
 
+namespace {
+ov::PartialShape reshaped_parameter_shape(const std::shared_ptr<ov::Model>& model,
+                                          const std::string& name,
+                                          size_t max_seq_len,
+                                          std::optional<size_t> sliding_window_size = std::nullopt,
+                                          std::optional<size_t> sliding_window_headroom = std::nullopt) {
+    ov::npuw::ReshapeToStaticGQA(max_seq_len, sliding_window_size, sliding_window_headroom).run_on_model(model);
+    return parameter_shape(model, name);
+}
+}  // namespace
+
+TEST(ReshapeToStaticGQATest, AppManagedSlidingLayerGetsWindowPlusHeadroom) {
+    // Regression test: exports whose sliding cache is evicted by the application keep
+    // sliding_window_cache off, so the op-attribute rule skipped them and every sliding
+    // layer was pinned to the model-wide max_seq_len -- far larger than the buffers the
+    // application binds. They carry the same window, so they get the same rule.
+
+    // Generate (one token per call): the window plus the default 512-token headroom.
+    auto generate = build_gqa_model_with_seqlens_name_hint(/*name_hint=*/true, /*sliding_local_window_size=*/512);
+    EXPECT_EQ(reshaped_parameter_shape(generate, "past_keys_sliding", 32768), ov::PartialShape({1, 2, 1024, 16}));
+    EXPECT_EQ(parameter_shape(generate, "past_values_sliding"), ov::PartialShape({1, 2, 1024, 16}));
+    EXPECT_EQ(parameter_shape(generate, "past_keys_global"), ov::PartialShape({1, 2, 32768, 16}));
+
+    // Generate sharing buffers with a 1024-token prefill: the headroom has to be given.
+    generate = build_gqa_model_with_seqlens_name_hint(true, 512);
+    EXPECT_EQ(reshaped_parameter_shape(generate, "past_keys_sliding", 32768, std::nullopt, 1024),
+              ov::PartialShape({1, 2, 1536, 16}));
+
+    // Prefill: the headroom is the chunk the model takes per call.
+    auto prefill = build_gqa_model_with_seqlens_name_hint(true, 512, /*query_len=*/1024);
+    EXPECT_EQ(reshaped_parameter_shape(prefill, "past_keys_sliding", 32768), ov::PartialShape({1, 2, 1536, 16}));
+    EXPECT_EQ(parameter_shape(prefill, "past_keys_global"), ov::PartialShape({1, 2, 32768, 16}));
+}
+
+TEST(ReshapeToStaticGQATest, ConfiguredSlidingCapacityStillWinsForAppManagedSlidingLayer) {
+    auto model = build_gqa_model_with_seqlens_name_hint(/*name_hint=*/true, /*sliding_local_window_size=*/512);
+    EXPECT_EQ(reshaped_parameter_shape(model, "past_keys_sliding", 32768, /*sliding_window_size=*/1536),
+              ov::PartialShape({1, 2, 1536, 16}));
+}
+
+TEST(ReshapeToStaticGQATest, WindowedAttentionWithoutSlidingSeqlensKeepsFullCapacity) {
+    // local_window_size alone only limits attention; without the "sliding" sequence-length
+    // inputs nothing says the cache itself is window-sized.
+    auto model = build_gqa_model_with_seqlens_name_hint(/*name_hint=*/false, /*sliding_local_window_size=*/512);
+    EXPECT_EQ(reshaped_parameter_shape(model, "past_keys_sliding", 32768), ov::PartialShape({1, 2, 32768, 16}));
+}
+
 TEST(ReshapeToStaticGQATest, AllowsOrdinaryDynamicKvCacheWithoutSlidingWindowCache) {
     // Sanity check: ordinary (sliding_window_cache=false) dynamic KV-cache models must
     // keep reshaping successfully -- the new check must not become overly broad.
@@ -2408,42 +2652,221 @@ TEST(GQACompiledModelPresentToPastParamNamesTest, MapsDotStyleNamesNotMatchingSu
     EXPECT_EQ(map.at("present.0.value"), "past_key_values.0.value");
 }
 
-TEST_F(GQACompiledModelTest, ImportRejectsExcessiveSerializationVersionLengthBeforeAllocation) {
-    const auto header = make_gqa_header(std::numeric_limits<std::size_t>::max(), NPUW_SERIALIZATION_VERSION);
-    std::istringstream stream(header);
+TEST_F(GQACompiledModelTest, ImportRejectsNonORCGQACompiledModelWithPrettyMessage) {
+    std::stringstream stream;
+    ov::npuw::s11n::write(stream, NPUW_SERIALIZATION_INDICATOR);
+    ov::npuw::s11n::write(stream, NPUW_GQA_COMPILED_MODEL_INDICATOR);
+    ov::npuw::s11n::write(stream, OPENVINO_VERSION_MAJOR);
+    ov::npuw::s11n::write(stream, OPENVINO_VERSION_MINOR);
+    ov::npuw::s11n::write(stream, OPENVINO_VERSION_PATCH);
+    ov::npuw::s11n::write(stream, std::string(NPUW_SERIALIZATION_VERSION));
 
-    OV_EXPECT_THROW_HAS_SUBSTRING(ov::npuw::GQACompiledModel::import_model(stream, m_plugin, {}),
-                                  ov::Exception,
-                                  "the maximum is 64");
+    OV_EXPECT_THROW_HAS_SUBSTRING(
+        ov::npuw::ICompiledModel::import_model(stream, m_plugin, {}),
+        ov::Exception,
+        "Legacy flat NPUW GQACompiledModel blobs are no longer supported. Re-export the model with "
+        "the current ORC serializer.");
 }
 
-TEST_F(GQACompiledModelTest, ImportRejectsSerializationVersionLongerThanCap) {
-    const std::string version(65u, 'x');
-    const auto header = make_gqa_header(version.size(), version);
-    std::istringstream stream(header);
+TEST_F(GQACompiledModelTest, ImportRejectsNonGQAORCSchema) {
+    std::stringstream stream;
+    ov::npuw::orc::write_file_header(stream, ov::npuw::orc::schema_npuw::NPUW_ORC_PARTITIONED_SCHEMA);
+    ov::npuw::orc::with_section(stream,
+                                ov::npuw::GQACompiledModel::kOrcType,
+                                ov::npuw::GQACompiledModel::kOrcVersion,
+                                0u,
+                                [&] {});
 
     OV_EXPECT_THROW_HAS_SUBSTRING(ov::npuw::GQACompiledModel::import_model(stream, m_plugin, {}),
                                   ov::Exception,
-                                  "serialization version string is 65 bytes, the maximum is 64");
+                                  "Unsupported ORC schema for NPUW GQACompiledModel");
 }
 
-TEST_F(GQACompiledModelTest, ImportReportsVersionMismatchForVersionAtCap) {
-    const std::string version(64u, 'x');
-    const auto header = make_gqa_header(version.size(), version);
-    std::istringstream stream(header);
+TEST_F(GQACompiledModelTest, ImportRejectsNewerORCGQAVersion) {
+    constexpr ov::npuw::orc::Version newer_gqa_version = ov::npuw::GQACompiledModel::kOrcVersion + 1;
+
+    std::stringstream stream;
+    ov::npuw::orc::write_file_header(stream, ov::npuw::orc::schema_npuw::NPUW_ORC_GQA_SCHEMA);
+    ov::npuw::orc::with_section(stream, ov::npuw::GQACompiledModel::kOrcType, newer_gqa_version, 0u, [&] {});
 
     OV_EXPECT_THROW_HAS_SUBSTRING(ov::npuw::GQACompiledModel::import_model(stream, m_plugin, {}),
                                   ov::Exception,
-                                  "NPUW serialized by version " + version);
+                                  "GQA blob was produced by a newer NPUW");
 }
 
-TEST_F(GQACompiledModelTest, ImportReportsVersionMismatchForDifferentVersionLength) {
-    const auto header = make_gqa_header(3u, "0.3");
-    std::istringstream stream(header);
+TEST_F(GQACompiledModelTest, ImportRejectsORCGQAMetaMissingOrNonLeafSection) {
+    const std::vector<std::function<void(std::ostream&)>> test_section_lambdas = {
+        [](std::ostream& stream) {
+            // It is expected for GQACompiledModel to have an inner ov::npuw::CompiledModel
+            // section, but not before META section
+            ov::npuw::orc::with_section(stream,
+                                        ov::npuw::CompiledModel::kOrcType,
+                                        ov::npuw::CompiledModel::kOrcVersion,
+                                        0u,
+                                        [] {});
+        },
+        [](std::ostream& stream) {
+            // Even if it is a nested section of META type, import still rejects it because it is not a LEAF section
+            ov::npuw::orc::with_section(stream, ov::npuw::orc::META_SECTION_TYPE, 0u, 0u, [] {});
+        }};
+    for (const auto& test_lambda_case : test_section_lambdas) {
+        std::stringstream stream;
+        ov::npuw::orc::write_file_header(stream, ov::npuw::orc::schema_npuw::NPUW_ORC_GQA_SCHEMA);
+        ov::npuw::orc::with_section(stream,
+                                    ov::npuw::GQACompiledModel::kOrcType,
+                                    ov::npuw::GQACompiledModel::kOrcVersion,
+                                    0u,
+                                    [&] {
+                                        test_lambda_case(stream);
+                                    });
+
+        OV_EXPECT_THROW_HAS_SUBSTRING(ov::npuw::GQACompiledModel::import_model(stream, m_plugin, {}),
+                                      ov::Exception,
+                                      "Expected ORC NPUW metadata section, got type");
+    }
+}
+
+TEST_F(GQACompiledModelTest, ImportRejectsORCGQARootOverrunningStream) {
+    std::stringstream stream;
+    std::streampos pos;
+    ov::npuw::orc::write_file_header(stream, ov::npuw::orc::schema_npuw::NPUW_ORC_GQA_SCHEMA);
+    pos = stream.tellp();
+    ov::npuw::orc::with_section(stream,
+                                ov::npuw::GQACompiledModel::kOrcType,
+                                ov::npuw::GQACompiledModel::kOrcVersion,
+                                0u,
+                                [] {});
+    uint64_t total_wrote_bytes = stream.tellp();
+    stream.seekp(pos + static_cast<std::stringstream::pos_type>(sizeof(ov::npuw::orc::TypeId)) +
+                     static_cast<std::stringstream::pos_type>(sizeof(ov::npuw::orc::Version)) +
+                     static_cast<std::stringstream::pos_type>(sizeof(ov::npuw::orc::SectionFlags)),
+                 std::ios::beg);
+    uint64_t altered_meta_size = total_wrote_bytes + static_cast<std::stringstream::pos_type>(1);
+    stream.write(reinterpret_cast<const char*>(&altered_meta_size), sizeof(altered_meta_size));
 
     OV_EXPECT_THROW_HAS_SUBSTRING(ov::npuw::GQACompiledModel::import_model(stream, m_plugin, {}),
                                   ov::Exception,
-                                  "NPUW serialized by version 0.3");
+                                  "ORC section size exceeds available stream data");
+}
+
+TEST_F(GQACompiledModelTest, ImportRejectsORCGQAMetaOverrunningRoot) {
+    std::stringstream stream;
+    std::streampos pos;
+    ov::npuw::orc::write_file_header(stream, ov::npuw::orc::schema_npuw::NPUW_ORC_GQA_SCHEMA);
+    ov::npuw::orc::with_section(stream,
+                                ov::npuw::GQACompiledModel::kOrcType,
+                                ov::npuw::GQACompiledModel::kOrcVersion,
+                                0u,
+                                [&] {
+                                    pos = stream.tellp();
+                                    ov::npuw::orc::with_leaf_section(stream, ov::npuw::orc::META_SECTION_TYPE, 0u, [&] {
+                                        std::fill_n(std::ostreambuf_iterator<char>(stream), 10, 0);
+                                    });
+                                });
+    stream.put('\0');
+    stream.seekp(pos + static_cast<std::stringstream::pos_type>(sizeof(ov::npuw::orc::TypeId)) +
+                     static_cast<std::stringstream::pos_type>(sizeof(ov::npuw::orc::Version)) +
+                     static_cast<std::stringstream::pos_type>(sizeof(ov::npuw::orc::SectionFlags)),
+                 std::ios::beg);
+    uint64_t altered_meta_size = 11u;
+    stream.write(reinterpret_cast<const char*>(&altered_meta_size), sizeof(altered_meta_size));
+
+    OV_EXPECT_THROW_HAS_SUBSTRING(ov::npuw::GQACompiledModel::import_model(stream, m_plugin, {}),
+                                  ov::Exception,
+                                  "GQA META section exceeds GQA root section");
+}
+
+TEST_F(GQACompiledModelTest, GQAExportImportRoundTrip) {
+    const size_t axis = 2;
+    auto model = build_gqa_model_with_dynamic_kv_cache(axis);
+    const auto& model_inputs = std::const_pointer_cast<const ov::Model>(model)->inputs();
+    const auto& model_outputs = std::const_pointer_cast<const ov::Model>(model)->outputs();
+
+    const uint32_t max_context_len = 4096u;
+    const uint32_t sliding_window_length = 8u;
+    const uint32_t sliding_window_headroom = 512u;
+    auto test_props = base_props();
+    merge_props(test_props,
+                ov::AnyMap{ov::intel_npu::npuw::llm::max_context_len(max_context_len),
+                           ov::intel_npu::npuw::llm::swa_len(sliding_window_length),
+                           ov::intel_npu::npuw::llm::swa_headroom(sliding_window_headroom)});
+
+    auto mock_core = std::make_shared<testing::NiceMock<ov::MockICore>>();
+    auto mock_compiled_model = std::make_shared<testing::NiceMock<ov::MockICompiledModel>>(model, m_plugin);
+    m_plugin->set_core(mock_core);
+    setup_mocks(model_inputs, model_outputs, mock_core, mock_compiled_model);
+
+    auto compiled = std::make_unique<ov::npuw::GQACompiledModel>(model, m_plugin, test_props);
+    std::stringstream stream;
+    ASSERT_NO_THROW(compiled->export_model(stream));
+
+    std::shared_ptr<ov::npuw::GQACompiledModel> imported;
+    EXPECT_CALL(
+        *mock_core,
+        import_model(testing::An<std::istream&>(), testing::An<const std::string&>(), testing::An<const ov::AnyMap&>()))
+        .Times(testing::AtLeast(1))
+        .WillRepeatedly(testing::Return(mock_compiled_model));
+    ASSERT_NO_THROW(imported = std::dynamic_pointer_cast<ov::npuw::GQACompiledModel>(
+                        ov::npuw::ICompiledModel::import_model(stream, m_plugin, {})));
+    ASSERT_NE(imported, nullptr);
+    ASSERT_EQ(stream.peek(), EOF);
+    ASSERT_NO_FATAL_FAILURE(validate_gqa_roundtrip(axis,
+                                                   model_inputs,
+                                                   model_outputs,
+                                                   max_context_len,
+                                                   sliding_window_length,
+                                                   sliding_window_headroom,
+                                                   imported));
+}
+
+TEST_F(GQACompiledModelTest, GQAExportImportRoundTripWithEncryption) {
+    const size_t axis = 2;
+    auto model = build_gqa_model_with_dynamic_kv_cache(axis);
+    const auto& model_inputs = std::const_pointer_cast<const ov::Model>(model)->inputs();
+    const auto& model_outputs = std::const_pointer_cast<const ov::Model>(model)->outputs();
+
+    const uint32_t max_context_len = 4096u;
+    const uint32_t sliding_window_length = 8u;
+    const uint32_t sliding_window_headroom = 512u;
+    auto test_props = base_props();
+    merge_props(
+        test_props,
+        ov::AnyMap{ov::intel_npu::npuw::llm::max_context_len(max_context_len),
+                   ov::intel_npu::npuw::llm::swa_len(sliding_window_length),
+                   ov::intel_npu::npuw::llm::swa_headroom(sliding_window_headroom),
+                   ov::cache_encryption_callbacks(ov::EncryptionCallbacks{ov::util::codec_xor, ov::util::codec_xor})});
+
+    auto mock_core = std::make_shared<testing::NiceMock<ov::MockICore>>();
+    auto mock_compiled_model = std::make_shared<testing::NiceMock<ov::MockICompiledModel>>(model, m_plugin);
+    m_plugin->set_core(mock_core);
+    setup_mocks(model_inputs, model_outputs, mock_core, mock_compiled_model);
+
+    auto compiled = std::make_unique<ov::npuw::GQACompiledModel>(model, m_plugin, test_props);
+    std::stringstream stream;
+    ASSERT_NO_THROW(compiled->export_model(stream));
+
+    std::shared_ptr<ov::npuw::GQACompiledModel> imported;
+    OV_EXPECT_THROW_HAS_SUBSTRING(ov::npuw::GQACompiledModel::import_model(stream, m_plugin, {}),
+                                  ov::Exception,
+                                  "Blob is encrypted, but no decryption callback was provided");
+    stream.clear();
+    stream.seekg(0);
+    EXPECT_CALL(
+        *mock_core,
+        import_model(testing::An<std::istream&>(), testing::An<const std::string&>(), testing::An<const ov::AnyMap&>()))
+        .Times(testing::AtLeast(1))
+        .WillRepeatedly(testing::Return(mock_compiled_model));
+    ASSERT_NO_THROW(imported = std::dynamic_pointer_cast<ov::npuw::GQACompiledModel>(
+                        ov::npuw::ICompiledModel::import_model(stream, m_plugin, test_props)));
+    ASSERT_NE(imported, nullptr);
+    ASSERT_EQ(stream.peek(), EOF);
+    ASSERT_NO_FATAL_FAILURE(validate_gqa_roundtrip(axis,
+                                                   model_inputs,
+                                                   model_outputs,
+                                                   max_context_len,
+                                                   sliding_window_length,
+                                                   sliding_window_headroom,
+                                                   imported));
 }
 
 }  // namespace

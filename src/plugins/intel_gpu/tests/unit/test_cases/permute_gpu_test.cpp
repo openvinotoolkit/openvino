@@ -14,6 +14,7 @@
 #include <intel_gpu/primitives/fully_connected.hpp>
 #include <intel_gpu/primitives/reshape.hpp>
 #include <intel_gpu/primitives/crop.hpp>
+#include "intel_gpu/runtime/compilation_context.hpp"
 
 #include <pass_manager.h>
 #include <program_wrapper.h>
@@ -2863,4 +2864,77 @@ TEST(permute_gpu_u2, bf_swap_packed_output_matches_permutation) {
     for (size_t i = 0; i < expected_data.size(); ++i) {
         EXPECT_EQ(expected_data[i], output_ptr[i]) << "mismatch at packed byte " << i;
     }
+}
+
+namespace {
+// Transposes a plain input into a blocked output with one dynamic network over several shapes.
+// A new shape runs the shape-agnostic impl and queues a static impl in the background, which the same shape
+// runs once it is compiled.
+void test_permute_dynamic_to_fsv16(const std::vector<uint16_t>& order, const ov::PartialShape& dyn_shape, const std::vector<ov::Shape>& shapes) {
+    auto& engine = get_test_engine();
+    tests::random_generator rg(GET_SUITE_NAME);
+
+    topology topology(input_layout("input", layout{dyn_shape, data_types::f16, format::get_default_format(dyn_shape.size())}),
+                      permute("permute", input_info("input"), order),
+                      reorder("out", input_info("permute"), format::get_default_format(dyn_shape.size()), data_types::f16));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{{"permute", {format::b_fs_yx_fsv16, "", impl_types::any}}}));
+    network network(engine, topology, config);
+
+    std::vector<ov::Shape> seen_shapes;
+    for (const auto& shape : shapes) {
+        auto input = engine.allocate_memory(layout{ov::PartialShape(shape), data_types::f16, format::get_default_format(shape.size())});
+        auto input_data = rg.generate_random_1d<ov::float16>(input->count(), -8, 8);
+        set_values(input, input_data);
+        network.set_input_data("input", input);
+
+        auto run = [&](bool expect_shape_agnostic) {
+            auto outputs = network.execute();
+            auto output = outputs.at("out").get_memory();
+            auto impl = network.get_primitive("permute")->get_impl();
+            ASSERT_NE(impl, nullptr);
+            ASSERT_EQ(impl->is_dynamic(), expect_shape_agnostic) << "shape " << shape;
+            if (expect_shape_agnostic) {
+                ASSERT_EQ(impl->get_kernel_name(), "permute_ref");
+            }
+
+            ov::Shape out_shape(shape.size());
+            for (size_t i = 0; i < order.size(); ++i) {
+                out_shape[i] = shape[order[i]];
+            }
+            ASSERT_EQ(outputs.at("out").get_layout().get_partial_shape(), ov::PartialShape(out_shape));
+
+            const auto in_strides = ov::row_major_strides(shape);
+            const auto out_strides = ov::row_major_strides(out_shape);
+            cldnn::mem_lock<ov::float16, mem_lock_type::read> output_ptr(output, get_test_stream());
+            for (size_t out_idx = 0; out_idx < ov::shape_size(out_shape); ++out_idx) {
+                size_t in_idx = 0;
+                for (size_t d = 0; d < out_shape.size(); ++d) {
+                    in_idx += (out_idx / out_strides[d] % out_shape[d]) * in_strides[order[d]];
+                }
+                ASSERT_EQ(output_ptr[out_idx], input_data[in_idx]) << "shape " << shape << ", out_idx " << out_idx;
+            }
+        };
+
+        const bool new_shape = std::find(seen_shapes.begin(), seen_shapes.end(), shape) == seen_shapes.end();
+        seen_shapes.push_back(shape);
+        ASSERT_NO_FATAL_FAILURE(run(new_shape));
+        if (new_shape) {
+            network.get_program()->get_compilation_context().wait_all();
+            ASSERT_NO_FATAL_FAILURE(run(false));
+        }
+    }
+}
+}  // namespace
+
+// Kokoro transposes [1, T, C] text features to [1, C, T] in front of blocked convolutions.
+TEST(permute_gpu_dynamic, shape_agnostic_021_to_fsv16_f16) {
+    test_permute_dynamic_to_fsv16({0, 2, 1}, {1, -1, 48}, {{1, 5, 48}, {1, 9, 48}, {1, 3, 48}, {1, 5, 48}});
+}
+
+TEST(permute_gpu_dynamic, shape_agnostic_nhwc_to_nchw_fsv16_f16) {
+    test_permute_dynamic_to_fsv16({0, 3, 1, 2}, {1, -1, -1, 24}, {{1, 4, 6, 24}, {1, 7, 3, 24}, {1, 4, 6, 24}});
 }
