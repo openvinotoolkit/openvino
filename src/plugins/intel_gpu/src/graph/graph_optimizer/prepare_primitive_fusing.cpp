@@ -954,7 +954,7 @@ void prepare_primitive_fusing::fuse_simple_primitives(program &p) {
                     }
                     // oneDNN can't take this slope, so fusing it would move the producer to OCL; keep the PReLU separate
                     if (activation_func == cldnn::activation_func::relu_negative_slope && activation_node.get_primitive()->additional_params_input.is_valid() &&
-                        !onednn::is_supported_prelu_slope(input, activation_node.get_dependency(1).get_output_layout()) &&
+                        !onednn::is_supported_prelu_slope(input, input.get_output_layout(), activation_node.get_dependency(1).get_output_layout()) &&
                         lo.get_preferred_impl_type(input, format::any) == impl_types::onednn) {
                         return;
                     }

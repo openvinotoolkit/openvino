@@ -1336,4 +1336,42 @@ TEST(prepare_primitive_fusing, fuse_prelu_to_onednn_conv_only_with_per_channel_s
     ASSERT_FALSE(prelu_is_fused(ov::PartialShape{1, 16, 1}));
     ASSERT_FALSE(prelu_is_fused(ov::PartialShape{1, 16, 8, 8}));
 }
+
+TEST(prepare_primitive_fusing, fuse_prelu_to_onednn_conv_after_dynamic_deconv_bias) {
+    auto& engine = get_test_engine();
+    if (!engine.get_device_info().supports_immad) {
+        GTEST_SKIP();
+    }
+
+    auto deconv_weights = engine.allocate_memory({ov::PartialShape{16, 16, 2, 2}, data_types::f32, format::bfyx});
+    auto bias = engine.allocate_memory({ov::PartialShape{1, 16, 1, 1}, data_types::f32, format::bfyx});
+    auto spatial_slope = engine.allocate_memory({ov::PartialShape{1, 16, 16, 16}, data_types::f32, format::bfyx});
+    auto conv_weights = engine.allocate_memory({ov::PartialShape{16, 16, 3, 3}, data_types::f32, format::bfyx});
+    auto channel_slope = engine.allocate_memory({ov::PartialShape{1, 16, 1, 1}, data_types::f32, format::bfyx});
+
+    topology topology;
+    topology.add(input_layout("input", layout{ov::PartialShape{-1, 16, 8, 8}, data_types::f32, format::bfyx}));
+    topology.add(data("deconv_weights", deconv_weights));
+    topology.add(data("bias", bias));
+    topology.add(data("spatial_slope", spatial_slope));
+    topology.add(data("conv_weights", conv_weights));
+    topology.add(data("channel_slope", channel_slope));
+    topology.add(deconvolution("deconv", input_info("input"), "deconv_weights", "", 1, {2, 2}, {0, 0}, {1, 1}, {0, 0}, {0, 0}, {0, 0}, false));
+    topology.add(eltwise("bias_add", {input_info("deconv"), input_info("bias")}, eltwise_mode::sum));
+    topology.add(activation("spatial_prelu", input_info("bias_add"), "spatial_slope", activation_func::relu_negative_slope));
+    topology.add(convolution("conv", input_info("spatial_prelu"), "conv_weights", "", 1, {1, 1}, {1, 1}, {1, 1}, {1, 1}, false));
+    topology.add(activation("channel_prelu", input_info("conv"), "channel_slope", activation_func::relu_negative_slope));
+    topology.add(reorder("reorder", input_info("channel_prelu"), format::bfyx, data_types::f32));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    auto prog = program::build_program(engine, topology, config, false, true);
+    prog->get_layout_optimizer().add_all_onednn_impls_optimization_attribute();
+
+    // Folding the bias into the dynamic deconvolution leaves the conv layout invalid when its PReLU is checked
+    OV_ASSERT_NO_THROW(program_wrapper::apply_opt_pass<prepare_primitive_fusing>(*prog));
+    ASSERT_TRUE(prog->get_node("deconv").as<deconvolution>().bias_term());
+    ASSERT_FALSE(has_node(*prog, "channel_prelu"));
+}
 #endif  // ENABLE_ONEDNN_FOR_GPU

@@ -1032,7 +1032,7 @@ size_t get_post_ops_count(const program_node& node) {
     return onednn_post_ops_count;
 }
 
-bool is_supported_prelu_slope(const program_node& node, const layout& slope_layout) {
+bool is_supported_prelu_slope(const program_node& node, const layout& output_layout, const layout& slope_layout) {
     if (slope_layout.is_dynamic()) {
         return false;
     }
@@ -1040,7 +1040,7 @@ bool is_supported_prelu_slope(const program_node& node, const layout& slope_layo
         return true;
     }
 
-    const auto output_shape = node.get_output_layout().get_partial_shape();
+    const auto output_shape = output_layout.get_partial_shape();
     const bool is_3d_fc = node.is_type<fully_connected>() && node.as<fully_connected>().get_primitive()->input_size > 2;
     const size_t channel_axis = is_3d_fc ? 2 : 1;
     const auto slope_shape = slope_layout.get_shape();
@@ -1091,7 +1091,8 @@ bool is_supported_post_ops(const program_node& node) {
                 return false;
             }
             if (activation_prim->activation_function == activation_func::relu_negative_slope && activation_prim->additional_params_input.is_valid() &&
-                fo.has_outer_dep() && !is_supported_prelu_slope(node, node.get_dependency(fo.outer_dep_start_idx).get_output_layout())) {
+                fo.has_outer_dep() &&
+                !is_supported_prelu_slope(node, node.get_output_layout(), node.get_dependency(fo.outer_dep_start_idx).get_output_layout())) {
                 return false;
             }
         }
