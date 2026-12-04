@@ -1155,12 +1155,6 @@ KernelData SDPAMicroGenerator::get_kernel_data(const kernel_impl_params& params)
     shim_options.decorator = "vs";
     kd.code->jit += micro::generate_shim(gemms[vs_id], micro::HostLanguage::OpenCL_C, shim_options);
 
-    bool need_256_grf = false;
-    if (gemms[kq_id].grfMin > 128 || gemms[vs_id].grfMin > 128) {
-        need_256_grf = true;
-        kd.code->options += " -cl-intel-256-GRF-per-thread";
-    }
-
     kd.micro_kernels.push_back(std::make_shared<micro::MicroKernelPackage>(gemms[kq_id]));
     kd.micro_kernels.push_back(std::make_shared<micro::MicroKernelPackage>(gemms[vs_id]));
 
@@ -1173,13 +1167,15 @@ KernelData SDPAMicroGenerator::get_kernel_data(const kernel_impl_params& params)
         shim_options.decorator = "vcs";
         kd.code->jit += micro::generate_shim(gemms[vcs_id], micro::HostLanguage::OpenCL_C, shim_options);
 
-        if (!need_256_grf && (gemms[kcq_id].grfMin > 128 || gemms[vcs_id].grfMin > 128)) {
-            kd.code->options += " -cl-intel-256-GRF-per-thread";
-        }
-
         kd.micro_kernels.push_back(std::make_shared<micro::MicroKernelPackage>(gemms[kcq_id]));
         kd.micro_kernels.push_back(std::make_shared<micro::MicroKernelPackage>(gemms[vcs_id]));
     }
+
+    int64_t grf_min = std::max<int64_t>(gemms[kq_id].grfMin, gemms[vs_id].grfMin);
+    if (!m_is_prefill && !m_is_gqa_single_token) {
+        grf_min = std::max<int64_t>({grf_min, gemms[kcq_id].grfMin, gemms[vcs_id].grfMin});
+    }
+    kd.code->options += micro::get_grf_mode_option(device_info.arch, grf_min);
 
     return kd;
 }
