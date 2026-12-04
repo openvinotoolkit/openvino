@@ -4,10 +4,18 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <sstream>
+#include <string>
+#include <tuple>
+#include <vector>
 
 #include "common_test_utils/node_builders/activation.hpp"
 #include "common_test_utils/node_builders/group_convolution.hpp"
+#include "internal_properties.hpp"
+#include "openvino/core/any.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
@@ -19,8 +27,10 @@
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/swish.hpp"
 #include "openvino/runtime/exec_model_info.hpp"
+#include "openvino/runtime/properties.hpp"
 #include "openvino/util/common_util.hpp"
 #include "shared_test_classes/base/ov_subgraph.hpp"
+#include "transformations/rt_info/disable_constant_folding.hpp"
 #include "utils/cpu_test_utils.hpp"
 #include "utils/fusing_test_utils.hpp"
 
@@ -49,6 +59,16 @@ struct QuantizationParams {
     element::Type expectedPrecision;                  // convolution expected precision
     bool perChannelWeightsScale;                      // use per-channel scale on weights
     double absoluteThreshold = 1e-2f;
+    std::vector<float> perChannelScales{0.02F, 0.025F, 0.03F, 0.035F};
+};
+
+struct ConvAndFQConfig {
+    ov::AnyMap properties;
+    Shape weightsShape;
+    Strides strides;
+    CoordinateDiff pads;
+    CPUSpecificParams cpuParams{{}, {}, {}, CPUTestsBase::any_type};
+    bool withMatMul = true;
 };
 
 typedef std::tuple<InputShape,          // input shape
@@ -57,7 +77,7 @@ typedef std::tuple<InputShape,          // input shape
                    bool,                // bias presence
                    bool,                // swish presence
                    ConvType,            // convolution type
-                   std::string          // device name
+                   ConvAndFQConfig      // plugin and convolution configuration
                    >
     ConvAndFQTestParams;
 
@@ -66,7 +86,7 @@ class ConvAndFQ : public testing::WithParamInterface<ConvAndFQTestParams>,
                   public CPUTestsBase {
 public:
     static std::string getTestCaseName(const testing::TestParamInfo<ConvAndFQTestParams>& obj) {
-        const auto& [inputShape, inputPrecision, quantizationParams, withBias, withSwish, convType, targetName] =
+        const auto& [inputShape, inputPrecision, quantizationParams, withBias, withSwish, convType, testConfig] =
             obj.param;
         std::ostringstream results;
 
@@ -82,36 +102,55 @@ public:
         results << "_fqShapes=" << ov::util::vector_to_string(quantizationParams.fqConstShapes)
                 << "_withBias=" << withBias << "_withSwish=" << withSwish << "_convolutionType=" << convType
                 << "_perChannelWeightsScale=" << quantizationParams.perChannelWeightsScale
-                << "_targetDevice=" << targetName;
+                << "_targetDevice=" << utils::DEVICE_CPU;
+        if (!testConfig.weightsShape.empty()) {
+            const auto hint = testConfig.properties.find(ov::hint::inference_precision.name());
+            results << "_Config=" << (hint == testConfig.properties.end() ? "Default" : hint->second.as<std::string>())
+                    << CPUTestsBase::getTestCaseName(testConfig.cpuParams);
+        }
 
         return results.str();
     }
 
 protected:
     void SetUp() override {
-        const auto& [inputShape, inputPrecision, quantizationParams, withBias, withSwish, convType, targetName] =
+        const auto& [inputShape, inputPrecision, quantizationParams, withBias, withSwish, convType, testConfig] =
             this->GetParam();
-        const bool isDepthwise = convType == ConvType::Depthwise;
-        const size_t numOutChannels = isDepthwise ? 3 : 4;
-        ov::Shape weightsShape;
-        switch (convType) {
-        case ConvType::Regular:
-            weightsShape = ov::Shape{4, 3, 2, 2};
-            break;
-        case ConvType::Depthwise:
-            weightsShape = ov::Shape{3, 1, 1, 2, 2};
-            break;
-        case ConvType::Conv3D:
-            weightsShape = ov::Shape{4, 3, 2, 2, 2};
-            break;
+        targetDevice = utils::DEVICE_CPU;
+        configuration = testConfig.properties;
+        const auto hint = configuration.find(ov::hint::inference_precision.name());
+        if (hint != configuration.end() && hint->second.as<element::Type>() == element::f16) {
+            const auto capabilities = core->get_property(targetDevice, ov::device::capabilities);
+            if (std::find(capabilities.begin(), capabilities.end(), "FP16") == capabilities.end()) {
+                GTEST_SKIP() << "CPU does not support FP16 inference";
+            }
         }
+        const bool isDepthwise = convType == ConvType::Depthwise;
+        auto weightsShape = testConfig.weightsShape;
+        if (weightsShape.empty()) {
+            switch (convType) {
+            case ConvType::Regular:
+                weightsShape = Shape{4, 3, 2, 2};
+                break;
+            case ConvType::Depthwise:
+                weightsShape = Shape{3, 1, 1, 2, 2};
+                break;
+            case ConvType::Conv3D:
+                weightsShape = Shape{4, 3, 2, 2, 2};
+                break;
+            }
+        }
+        const size_t numOutChannels = isDepthwise ? weightsShape[0] * weightsShape[1] : weightsShape[0];
         const auto weights = utils::make_constant(element::i8, weightsShape);
         ov::Shape scaleShape(weightsShape.size(), 1);
         std::vector<float> scaleValues{0.625F};
         if (quantizationParams.perChannelWeightsScale) {
             scaleShape[0] = numOutChannels;
-            scaleValues = {0.02F, 0.025F, 0.03F, 0.035F};
             scaleValues.resize(numOutChannels);
+            const auto& perChannelScales = quantizationParams.perChannelScales;
+            for (size_t channel = 0; channel < numOutChannels; ++channel) {
+                scaleValues[channel] = perChannelScales[channel % perChannelScales.size()];
+            }
         }
         const auto scales = op::v0::Constant::create(element::f32, scaleShape, scaleValues);
 
@@ -121,37 +160,43 @@ protected:
             biasShape[1] = numOutChannels;
             bias = std::make_shared<op::v0::Convert>(utils::make_constant(element::f16, biasShape), element::f32);
         }
-        buildModel(weights, scales, bias, true);
+        buildModel(weights, scales, bias, testConfig.withMatMul);
     }
 
     void buildModel(const std::shared_ptr<Node>& weights,
                     const std::shared_ptr<Node>& scales,
                     const std::shared_ptr<Node>& bias,
                     bool withMatMul) {
-        const auto& [inputShape, inputPrecision, quantizationParams, withBias, withSwish, convType, targetName] =
+        const auto& [inputShape, inputPrecision, quantizationParams, withBias, withSwish, convType, testConfig] =
             GetParam();
         abs_threshold = quantizationParams.absoluteThreshold;
-        targetDevice = targetName;
-        std::tie(inFmts, outFmts, priority, selectedType) = CPUSpecificParams{{}, {}, {}, CPUTestsBase::any_type};
+        targetDevice = utils::DEVICE_CPU;
+        std::tie(inFmts, outFmts, priority, selectedType) = testConfig.cpuParams;
+        if (selectedType != CPUTestsBase::any_type) {
+            selectedType = makeSelectedTypeStr(selectedType, quantizationParams.expectedPrecision);
+        }
         init_input_shapes({inputShape});
         ov::ParameterVector input_params{std::make_shared<op::v0::Parameter>(inputPrecision, inputDynamicShapes[0])};
 
         const auto& inputIntervals = quantizationParams.inputIntervals;
         const auto& outputIntervals = quantizationParams.outputIntervals;
         const auto fq_before = utils::make_fake_quantize(input_params[0],
-                                                        inputPrecision,
-                                                        256,
-                                                        quantizationParams.fqConstShapes,
-                                                        inputIntervals[0],
-                                                        inputIntervals[1],
-                                                        inputIntervals[2],
-                                                        inputIntervals[3]);
+                                                         inputPrecision,
+                                                         256,
+                                                         quantizationParams.fqConstShapes,
+                                                         inputIntervals[0],
+                                                         inputIntervals[1],
+                                                         inputIntervals[2],
+                                                         inputIntervals[3]);
 
         const auto convert = std::make_shared<op::v0::Convert>(weights, element::f32);
+        if (!testConfig.weightsShape.empty()) {
+            ov::disable_constant_folding(convert);
+        }
         const auto multiply = std::make_shared<op::v1::Multiply>(convert, scales);
         const size_t spatialRank = static_cast<size_t>(inputDynamicShapes[0].rank().get_length()) - 2;
-        const Strides strides(spatialRank, 1);
-        const CoordinateDiff pads(spatialRank, 0);
+        const auto strides = testConfig.strides.empty() ? Strides(spatialRank, 1) : testConfig.strides;
+        const auto pads = testConfig.pads.empty() ? CoordinateDiff(spatialRank, 0) : testConfig.pads;
         const Strides dilations(spatialRank, 1);
         const auto padding = op::PadType::EXPLICIT;
 
@@ -219,24 +264,98 @@ protected:
             ov::test::utils::create_and_fill_tensor(funcInput.get_element_type(), targetInputStaticShapes[0], in_data);
         inputs.insert({funcInput.get_node_shared_ptr(), tensor});
     }
-    void runAndCheckConvolution() {
-        run();
+    void validate() override {
+        SubgraphBaseTest::validate();
         const auto convolutions = GetNodesWithTypes(compiledModel.get_runtime_model(), {"Convolution"});
         ASSERT_EQ(convolutions.size(), 1u);
-        EXPECT_EQ(convolutions.front()->get_rt_info().at(exec_model_info::RUNTIME_PRECISION).as<element::Type>(),
-                  std::get<QuantizationParams>(GetParam()).expectedPrecision);
+        const auto& conv = convolutions.front();
+        const auto expectedPrecision = std::get<QuantizationParams>(GetParam()).expectedPrecision;
+        EXPECT_EQ(conv->get_rt_info().at(exec_model_info::RUNTIME_PRECISION).as<element::Type>(), expectedPrecision);
         CheckPluginRelatedResults(compiledModel, "Convolution");
+        if (selectedType != CPUTestsBase::any_type) {
+            EXPECT_EQ(conv->get_output_element_type(0), expectedPrecision);
+            for (const auto& input : conv->inputs()) {
+                EXPECT_EQ(input.get_element_type(), expectedPrecision);
+            }
+        }
     }
 };
 
 TEST_P(ConvAndFQ, CompareWithRefs) {
-    SKIP_IF_CURRENT_TEST_IS_DISABLED();
-    runAndCheckConvolution();
+    run();
 }
 
 namespace {
 
 #if defined(OPENVINO_ARCH_ARM64)
+// The floating fallback requires the low-precision passes enabled by default on ARM64.
+ConvAndFQTestParams makeFallbackParams(ov::AnyMap properties, element::Type precision) {
+    properties.insert(ov::num_streams(1));
+    properties.insert(ov::inference_num_threads(1));
+    const std::vector<std::vector<float>> intervals{{-0.5f}, {127.0f}, {-0.5f}, {127.0f}};
+    // The channel product must exceed 2048 for oneDNN to select ACL GEMM on SVE.
+    const ConvAndFQConfig config{properties, {160, 16, 3, 3}, {2, 2}, {1, 1}, {{nhwc}, {nhwc}, {}, ".*acl"}, false};
+    // Allow two output FQ quanta for f16 rounding after moving scales.
+    const QuantizationParams quantization{intervals,
+                                          intervals,
+                                          {},
+                                          precision,
+                                          true,
+                                          1.0f + 1e-5f,
+                                          {0.0009765625f, 0.001953125f, 0.0029296875f, 0.00390625f}};
+    return {InputShape{{}, {{1, 16, 32, 32}}}, element::f32, quantization, true, false, ConvType::Regular, config};
+}
+
+// The shared CPU test configuration supplies f32 when no hint is specified.
+INSTANTIATE_TEST_SUITE_P(smoke_LPConvFallback_CPU,
+                         ConvAndFQ,
+                         ::testing::Values(makeFallbackParams(cpu_f16_plugin_config, element::f16),
+                                           makeFallbackParams(cpu_f32_plugin_config, element::f32),
+                                           makeFallbackParams(empty_plugin_config, element::f32)),
+                         ConvAndFQ::getTestCaseName);
+
+class LPConvFallbackZeroPoint : public SubgraphBaseStaticTest {
+protected:
+    void SetUp() override {
+        targetDevice = utils::DEVICE_CPU;
+        configuration.insert(ov::hint::inference_precision(element::f32));
+        configuration.insert(ov::intel_cpu::snippets_mode(ov::intel_cpu::SnippetsMode::DISABLE));
+        abs_threshold = 0;
+        rel_threshold = 0;
+
+        const auto input = std::make_shared<op::v0::Parameter>(element::f32, Shape{1, 1, 2, 2});
+        const auto inputFQ =
+            utils::make_fake_quantize(input, element::f32, 256, {}, {-32.0f}, {223.0f}, {-32.0f}, {223.0f});
+        const auto weights = op::v0::Constant::create(element::i8, Shape{2, 1, 2, 2}, {1, 0, 1, 1, -1, 0, -1, -1});
+        const auto convert = std::make_shared<op::v0::Convert>(weights, element::f32);
+        const auto scales = op::v0::Constant::create(element::f32, Shape{2, 1, 1, 1}, {0.03125f, 0.0625f});
+        const auto multiply = std::make_shared<op::v1::Multiply>(convert, scales);
+        const auto convolution = std::make_shared<op::v1::Convolution>(inputFQ,
+                                                                       multiply,
+                                                                       Strides{1, 1},
+                                                                       CoordinateDiff{0, 0},
+                                                                       CoordinateDiff{0, 0},
+                                                                       Strides{1, 1});
+        const auto bias = op::v0::Constant::create(element::f32, Shape{1, 2, 1, 1}, {0.25f, 0.5f});
+        const auto add = std::make_shared<op::v1::Add>(convolution, bias);
+        const auto swish = std::make_shared<op::v4::Swish>(add);
+        const auto outputFQ =
+            utils::make_fake_quantize(swish, element::f32, 256, {}, {-1.28f}, {1.27f}, {0.0f}, {255.0f});
+        const auto output = std::make_shared<op::v0::Convert>(outputFQ, element::u8);
+        function = std::make_shared<Model>(OutputVector{output}, ParameterVector{input}, "LPConvFallbackZeroPoint");
+    }
+
+    void generate_inputs(const std::vector<ov::Shape>& targetInputStaticShapes) override {
+        auto tensor = ov::Tensor(element::f32, targetInputStaticShapes.front());
+        std::fill_n(tensor.data<float>(), tensor.get_size(), 0.0f);
+        inputs = {{function->get_parameters().front(), tensor}};
+    }
+};
+
+TEST_F(LPConvFallbackZeroPoint, smoke_CompareWithRefs) {
+    run();
+}
+
 class ConvAndFQZeroPointRounding : public ConvAndFQ {
 protected:
     void SetUp() override {
@@ -257,8 +376,7 @@ protected:
 };
 
 TEST_P(ConvAndFQZeroPointRounding, CompareWithRefs) {
-    SKIP_IF_CURRENT_TEST_IS_DISABLED();
-    runAndCheckConvolution();
+    run();
 }
 
 // The destination range puts -255 * low / (high - low) just below 128 in float.
@@ -278,18 +396,18 @@ INSTANTIATE_TEST_SUITE_P(smoke_ConvAndFQZeroPointRounding_CPU,
                                             ::testing::Values(true),
                                             ::testing::Values(false),
                                             ::testing::Values(ConvType::Regular),
-                                            ::testing::Values(utils::DEVICE_CPU)),
+                                            ::testing::Values(ConvAndFQConfig{})),
                          ConvAndFQZeroPointRounding::getTestCaseName);
 
-// conv1 has a signed (i8) input -> its unsigned output FQ is forced to i8, so conv2 gets an i8 zero point
-// i8 zero point is not fusable on ARM, so conv2 must fall back to fp16 instead of i8 with an unfused Subtract
+// Conv1 has an i8 input. Its output FQ uses i8, so conv2 receives an i8 zero point.
+// ACL cannot fuse the i8 zero point. Conv2 uses the f32 precision set by the test framework.
 class ConvAndFQChainedI8ZeroPoint : public ConvAndFQ {
 protected:
     void SetUp() override {
-        const auto& [inputShape, inputPrecision, quantizationParams, withBias, withSwish, convType, targetName] =
+        const auto& [inputShape, inputPrecision, quantizationParams, withBias, withSwish, convType, testConfig] =
             GetParam();
         abs_threshold = quantizationParams.absoluteThreshold;
-        targetDevice = targetName;
+        targetDevice = utils::DEVICE_CPU;
         std::tie(inFmts, outFmts, priority, selectedType) = CPUSpecificParams{{}, {}, {}, CPUTestsBase::any_type};
         init_input_shapes({inputShape});
         ov::ParameterVector input_params{std::make_shared<op::v0::Parameter>(inputPrecision, inputDynamicShapes[0])};
@@ -337,30 +455,33 @@ protected:
             std::make_shared<op::v1::MaxPool>(conv2_fq, Strides{1, 1}, Shape{0, 0}, Shape{0, 0}, Shape{2, 2});
         function = create_ov_model(inputPrecision, input_params, pool, "ConvChainFQ");
     }
+
+    void validate() override {
+        SubgraphBaseTest::validate();
+        const auto convolutions = GetNodesWithTypes(compiledModel.get_runtime_model(), {"Convolution"});
+        ASSERT_EQ(convolutions.size(), 2u);
+        for (const auto& conv : convolutions) {
+            const auto precision = conv->get_rt_info().at(exec_model_info::RUNTIME_PRECISION).as<element::Type>();
+            if (conv->get_friendly_name() == "conv1") {
+                EXPECT_EQ(precision, element::i8);
+            }
+
+            if (conv->get_friendly_name() == "conv2") {
+                EXPECT_EQ(precision, std::get<QuantizationParams>(GetParam()).expectedPrecision);
+            }
+        }
+        CheckPluginRelatedResults(compiledModel, "Convolution");
+    }
 };
 
 TEST_P(ConvAndFQChainedI8ZeroPoint, CompareWithRefs) {
-    SKIP_IF_CURRENT_TEST_IS_DISABLED();
     run();
-    const auto convolutions = GetNodesWithTypes(compiledModel.get_runtime_model(), {"Convolution"});
-    ASSERT_EQ(convolutions.size(), 2u);
-    for (const auto& conv : convolutions) {
-        const auto precision = conv->get_rt_info().at(exec_model_info::RUNTIME_PRECISION).as<element::Type>();
-        if (conv->get_friendly_name() == "conv1") {
-            EXPECT_EQ(precision, element::i8);
-        }
-
-        if (conv->get_friendly_name() == "conv2") {
-            EXPECT_EQ(precision, std::get<QuantizationParams>(GetParam()).expectedPrecision);
-        }
-    }
-    CheckPluginRelatedResults(compiledModel, "Convolution");
 }
 
 const QuantizationParams chainedI8ZeroPointParams{{{-1.45F}, {1.44F}, {-1.45F}, {1.44F}},
                                                   {{0.F}, {2.55F}, {0.F}, {2.55F}},
                                                   {},
-                                                  element::f16,
+                                                  element::f32,
                                                   true};
 
 INSTANTIATE_TEST_SUITE_P(smoke_ConvAndFQChainedI8ZeroPoint_CPU,
@@ -371,7 +492,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_ConvAndFQChainedI8ZeroPoint_CPU,
                                             ::testing::Values(true),
                                             ::testing::Values(false),
                                             ::testing::Values(ConvType::Regular),
-                                            ::testing::Values(utils::DEVICE_CPU)),
+                                            ::testing::Values(ConvAndFQConfig{})),
                          ConvAndFQChainedI8ZeroPoint::getTestCaseName);
 #endif
 
@@ -383,15 +504,11 @@ const element::Type expectedConvPrecBySignedFQRange = element::i8;
 const element::Type expectedConvPrecByUnsignedFQRange = element::u8;
 const element::Type expectedConvPrecZeroPointNoBias = element::i8;
 const element::Type expectedConvPrecPerTensorZeroPointWithBias = element::u8;
-const element::Type expectedConvPrecPerChannelZeroPointWithBias = element::f16;
-const element::Type expected3DConvPrecPerTensorZeroPointWithBias = element::f16;
 #else
 const element::Type expectedConvPrecBySignedFQRange = element::f32;
 const element::Type expectedConvPrecByUnsignedFQRange = element::f32;
 const element::Type expectedConvPrecZeroPointNoBias = element::f32;
 const element::Type expectedConvPrecPerTensorZeroPointWithBias = element::f32;
-const element::Type expectedConvPrecPerChannelZeroPointWithBias = element::f32;
-const element::Type expected3DConvPrecPerTensorZeroPointWithBias = element::f32;
 #endif
 
 const std::vector<std::vector<float>> signedIntervals{{-1.28f}, {1.27f}, {-1.28f}, {1.27f}};
@@ -416,7 +533,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_ConvAndFQ_CPU,
                                             ::testing::Values(false, true),
                                             ::testing::Values(false),
                                             ::testing::Values(ConvType::Regular),
-                                            ::testing::Values(ov::test::utils::DEVICE_CPU)),
+                                            ::testing::Values(ConvAndFQConfig{})),
                          ConvAndFQ::getTestCaseName);
 
 INSTANTIATE_TEST_SUITE_P(smoke_ConvAndFQMixedOutput_CPU,
@@ -427,7 +544,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_ConvAndFQMixedOutput_CPU,
                                             ::testing::Values(true),
                                             ::testing::Values(false),
                                             ::testing::Values(ConvType::Regular),
-                                            ::testing::Values(ov::test::utils::DEVICE_CPU)),
+                                            ::testing::Values(ConvAndFQConfig{})),
                          ConvAndFQ::getTestCaseName);
 
 // upstream ACL's dequantize-to-F32 convolution path (int8_dequantize_f32_path) only accepts
@@ -447,7 +564,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_ConvAndFQ_withSwish_CPU,
                                             ::testing::Values(true),  // withBias
                                             ::testing::Values(true),  // withSwish
                                             ::testing::Values(ConvType::Regular),
-                                            ::testing::Values(ov::test::utils::DEVICE_CPU)),
+                                            ::testing::Values(ConvAndFQConfig{})),
                          ConvAndFQ::getTestCaseName);
 
 const std::vector<std::vector<float>> asymmetricIntervals{{-0.32f}, {2.23f}, {-0.32f}, {2.23f}};  // zp = 32
@@ -467,11 +584,7 @@ std::vector<QuantizationParams> asymmetricZeroPointParams{
 
 std::vector<QuantizationParams> asymmetricZeroPointWithBiasParams{
     {asymmetricIntervals, signedIntervals, {}, expectedConvPrecPerTensorZeroPointWithBias, false},  // per-tensor zp
-    {perChannelAsymmetricIntervals,
-     signedIntervals,
-     {1, 3, 1, 1},
-     expectedConvPrecPerChannelZeroPointWithBias,
-     false},  // per-channel zp
+    {perChannelAsymmetricIntervals, signedIntervals, {1, 3, 1, 1}, element::f32, false},            // per-channel zp
 };
 
 // LPT GroupConvolutionTransformation is disabled on ARM -> expected precision f32
@@ -480,9 +593,9 @@ std::vector<QuantizationParams> asymmetricZeroPointDepthwiseParams{
     {perChannelAsymmetricIntervals, signedIntervals, {1, 3, 1, 1}, element::f32, false},  // per-channel zp
 };
 
-// 3D conv with bias is rejected by ACL (rank 5), so the zero point must not be fused and the conv falls back to fp16
+// ACL cannot fuse the zero point into a 3D convolution. The convolution falls back to f32.
 std::vector<QuantizationParams> asymmetricZeroPoint3DParams{
-    {asymmetricIntervals, signedIntervals, {}, expected3DConvPrecPerTensorZeroPointWithBias, false},  // per-tensor zp
+    {asymmetricIntervals, signedIntervals, {}, element::f32, false},  // per-tensor zp
 };
 
 // no bias -> FQ tail stays i8, so the zero point is not fused (same as 4D no-bias) and the Subtract stays
@@ -505,7 +618,7 @@ INSTANTIATE_TEST_SUITE_P(
                        ::testing::Values(false),  // withBias adds Add(bias) between the Convolution and the output FQ
                        ::testing::Values(false),  // withSwish
                        ::testing::Values(ConvType::Regular),
-                       ::testing::Values(ov::test::utils::DEVICE_CPU)),
+                       ::testing::Values(ConvAndFQConfig{})),
     ConvAndFQ::getTestCaseName);
 
 INSTANTIATE_TEST_SUITE_P(
@@ -517,7 +630,7 @@ INSTANTIATE_TEST_SUITE_P(
                        ::testing::Values(true),   // withBias adds Add(bias) between the Convolution and the output FQ.
                        ::testing::Values(false),  // withSwish
                        ::testing::Values(ConvType::Regular),
-                       ::testing::Values(ov::test::utils::DEVICE_CPU)),
+                       ::testing::Values(ConvAndFQConfig{})),
     ConvAndFQ::getTestCaseName);
 
 INSTANTIATE_TEST_SUITE_P(
@@ -529,7 +642,7 @@ INSTANTIATE_TEST_SUITE_P(
                        ::testing::Values(true),   // withBias adds Add(bias) between the Convolution and the output FQ.
                        ::testing::Values(false),  // withSwish
                        ::testing::Values(ConvType::Depthwise),
-                       ::testing::Values(ov::test::utils::DEVICE_CPU)),
+                       ::testing::Values(ConvAndFQConfig{})),
     ConvAndFQ::getTestCaseName);
 
 INSTANTIATE_TEST_SUITE_P(
@@ -541,7 +654,7 @@ INSTANTIATE_TEST_SUITE_P(
                        ::testing::Values(true),   // withBias adds Add(bias) between the Convolution and the output FQ.
                        ::testing::Values(false),  // withSwish
                        ::testing::Values(ConvType::Conv3D),
-                       ::testing::Values(ov::test::utils::DEVICE_CPU)),
+                       ::testing::Values(ConvAndFQConfig{})),
     ConvAndFQ::getTestCaseName);
 
 INSTANTIATE_TEST_SUITE_P(
@@ -553,7 +666,7 @@ INSTANTIATE_TEST_SUITE_P(
                        ::testing::Values(false),  // withBias adds Add(bias) between the Convolution and the output FQ.
                        ::testing::Values(false),  // withSwish
                        ::testing::Values(ConvType::Conv3D),
-                       ::testing::Values(ov::test::utils::DEVICE_CPU)),
+                       ::testing::Values(ConvAndFQConfig{})),
     ConvAndFQ::getTestCaseName);
 
 INSTANTIATE_TEST_SUITE_P(smoke_ConvAndFQ_withSwish_CPU_Dynamic,
@@ -564,7 +677,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_ConvAndFQ_withSwish_CPU_Dynamic,
                                             ::testing::Values(true),  // withBias
                                             ::testing::Values(true),  // withSwish
                                             ::testing::Values(ConvType::Regular),
-                                            ::testing::Values(ov::test::utils::DEVICE_CPU)),
+                                            ::testing::Values(ConvAndFQConfig{})),
                          ConvAndFQ::getTestCaseName);
 }  // namespace
 }  // namespace test
