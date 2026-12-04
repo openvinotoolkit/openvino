@@ -38,7 +38,8 @@ def make_mla_onnx(path):
             helper.make_tensor_value_info("present_kv", TensorProto.FLOAT, None),
         ],
     )
-    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17), helper.make_opsetid("com.microsoft", 1)])
+    opsets = [helper.make_opsetid("", 17), helper.make_opsetid("com.microsoft", 1)]
+    model = helper.make_model(graph, opset_imports=opsets)
     onnx.save(model, path)
 
 
