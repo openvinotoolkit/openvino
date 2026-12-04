@@ -191,12 +191,6 @@ ze_event_handle_t ze_ocl_interop::get_ze_event(cl_event event) {
     return ze_event;
 }
 
-ze_image_handle_t ze_ocl_interop::get_ze_image(cl_mem ocl_mem) {
-    auto images = get_ze_images(ocl_mem);
-    OPENVINO_ASSERT(images.size() == 1, "[GPU] Expected exactly one ZE image for OCL image, got ", images.size());
-    return images.front();
-}
-
 ze_image_handle_t ze_ocl_interop::get_ze_image(cl_mem ocl_mem, ze_device_handle_t device) {
     // TODO: Update this function after implementing zeImageGetAllocPropertiesExt in Level Zero API
     const auto images = get_ze_images(ocl_mem);

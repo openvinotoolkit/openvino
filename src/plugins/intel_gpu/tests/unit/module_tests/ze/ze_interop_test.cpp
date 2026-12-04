@@ -144,7 +144,6 @@ TEST_F(ze_image_interop_tests, can_round_trip_ocl_image_handle) {
     auto ze_handle = image->get_resource().handle();
     auto ocl_handle = static_cast<cl_mem>(image->get_internal_params(runtime_types::ocl).mem);
     ASSERT_NE(ocl_handle, nullptr);
-    EXPECT_EQ(interop.get_ze_image(ocl_handle), ze_handle);
     EXPECT_EQ(interop.get_ze_image(ocl_handle, engine->get_device().handle()), ze_handle);
     EXPECT_EQ(interop.get_ze_images(ocl_handle), std::vector<ze_image_handle_t>{ze_handle});
     EXPECT_EQ(interop.find_ze_driver(device), engine->get_driver().handle());
@@ -206,6 +205,7 @@ TEST_F(ze_image_interop_tests, rejects_device_not_in_image_context) {
 
 TEST_F(ze_image_interop_tests, create_cl_image_preserves_handle_and_properties) {
     auto mem = ctx.ze_test_engine->allocate_memory(image_layout, allocation_type::ze_image);
+    auto engine = std::dynamic_pointer_cast<ze::ze_engine>(ctx.ze_test_engine);
     auto image = std::dynamic_pointer_cast<ze::gpu_image2d>(mem);
     ASSERT_NE(image, nullptr);
     auto ze_handle = image->get_resource().handle();
@@ -224,7 +224,7 @@ TEST_F(ze_image_interop_tests, create_cl_image_preserves_handle_and_properties) 
                                  : interop.create_cl_image(ze_handle, args);
         ze::ocl_owner<ze::ocl_resource_type::mem_object> owner(handle);
         ASSERT_NE(handle, nullptr);
-        EXPECT_EQ(interop.get_ze_image(handle), ze_handle);
+        EXPECT_EQ(interop.get_ze_image(handle, engine->get_device().handle()), ze_handle);
 
         size_t properties_size = 0;
         ASSERT_EQ(clGetMemObjectInfo(handle, CL_MEM_PROPERTIES, 0, nullptr, &properties_size), CL_SUCCESS);
