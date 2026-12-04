@@ -65,7 +65,8 @@ struct activation_impl : typed_primitive_impl_ocl<activation> {
                 const auto params_num = kernel_selector::GetActivationAdditionalParamsNumber(params.activations[0].function);
                 const auto slope_shape = slope_layout.get_partial_shape();
                 const auto output_shape = output_layout.get_partial_shape();
-                const auto is_broadcast_compatible = slope_shape.rank().is_static() && slope_shape.size() <= output_shape.size() && [&]() {
+                // Only one-parameter activations index the slope with broadcasting; two-parameter ones read params[2 * f + i]
+                const auto is_broadcast_compatible = params_num == 1 && slope_shape.rank().is_static() && slope_shape.size() <= output_shape.size() && [&]() {
                     const auto offset = output_shape.size() - slope_shape.size();
                     for (size_t i = 0; i < slope_shape.size(); ++i) {
                         const auto& slope_dim = slope_shape[i];

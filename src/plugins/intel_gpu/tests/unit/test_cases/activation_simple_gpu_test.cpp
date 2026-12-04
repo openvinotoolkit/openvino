@@ -2387,6 +2387,20 @@ TEST(activation_f16_fw_gpu, prelu_broadcast_and_special_values) {
     verify_prelu_broadcast_and_special_values(data_types::f16);
 }
 
+TEST(activation_f32_fw_gpu, linear_rejects_broadcast_params) {
+    // linear needs two values per feature, so 16 values for 16 features must not pass as a broadcast slope
+    auto& engine = get_test_engine();
+    const layout data_layout{{1, 16, 2, 2}, data_types::f32, format::bfyx};
+    auto params = engine.allocate_memory({{1, 16, 1, 1}, data_types::f32, format::bfyx});
+
+    topology topology;
+    topology.add(input_layout("input", data_layout));
+    topology.add(data("params", params));
+    topology.add(activation("linear", input_info("input"), "params", activation_func::linear));
+
+    OV_EXPECT_THROW(network net(engine, topology, get_test_default_config(engine)), ov::Exception, ::testing::HasSubstr("Invalid slope size"));
+}
+
 TEST(activation_f32_fw_gpu, b_fs_yx_fsv16_prelu) {
     constexpr int b = 1;
     constexpr int f = 17;
