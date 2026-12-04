@@ -10,7 +10,7 @@ permissions: read-all
 jobs:
   Cleanup_PIP:
     name: Cleanup PIP cache
-    runs-on: aks-linux-medium
+    runs-on: aks-linux-medium-ab
     if: ${{ github.repository_owner == 'openvinotoolkit' }}
     container:
       image: openvinogithubactions.azurecr.io/dockerhub/ubuntu:24.04
@@ -37,7 +37,7 @@ jobs:
 
   Cleanup_HF_Cache_Linux:
     name: Cleanup HuggingFace cache
-    runs-on: aks-linux-medium
+    runs-on: aks-linux-medium-ab
     if: ${{ github.repository_owner == 'openvinotoolkit' }}
     container:
       image: openvinogithubactions.azurecr.io/dockerhub/ubuntu:24.04
@@ -93,7 +93,7 @@ jobs:
     name: Cleanup Windows HuggingFace cache
     timeout-minutes: 540
     if: ${{ github.repository_owner == 'openvinotoolkit' }}
-    runs-on: 'aks-win-4-cores-8gb-test'
+    runs-on: 'aks-win-4-cores-8gb-test-ab'
     defaults:
       run:
         shell: pwsh
@@ -121,7 +121,7 @@ jobs:
 
   Cleanup_ccache_lin:
     name: Cleanup Linux ccache
-    runs-on: aks-linux-medium
+    runs-on: aks-linux-medium-ab
     if: ${{ github.repository_owner == 'openvinotoolkit' }}
     container:
       image: openvinogithubactions.azurecr.io/dockerhub/ubuntu:24.04
@@ -149,7 +149,7 @@ jobs:
 
   Cleanup_ccache_win:
     name: Cleanup Windows ccache
-    runs-on: 'aks-win-4-cores-8gb-test'
+    runs-on: 'aks-win-4-cores-8gb-test-ab'
     env:
       CCACHE_PATH: C:\\mount\\caches\\ccache
 
@@ -171,7 +171,7 @@ jobs:
 
   Docker:
     name: Docker
-    runs-on: aks-linux-4-cores-16gb-docker-build
+    runs-on: aks-linux-4-cores-16gb-docker-build-ab
     if: ${{ github.repository_owner == 'openvinotoolkit' }}
     container:
       image: openvinogithubactions.azurecr.io/docker_build:0.2
@@ -199,7 +199,7 @@ jobs:
   Cleanup_remote_ccache_lin:
     name: Cleanup Linux remote ccache
     needs: Docker
-    runs-on: aks-linux-medium
+    runs-on: aks-linux-medium-ab
     timeout-minutes: 60
     if: ${{ github.repository_owner == 'openvinotoolkit' }}
     container:
@@ -217,7 +217,7 @@ jobs:
 
   Cleanup_remote_ccache_win:
     name: Cleanup Windows remote ccache
-    runs-on: 'aks-win-4-cores-8gb-build'
+    runs-on: 'aks-win-4-cores-8gb-build-ab'
     timeout-minutes: 60
     if: ${{ github.repository_owner == 'openvinotoolkit' }}
     env:
