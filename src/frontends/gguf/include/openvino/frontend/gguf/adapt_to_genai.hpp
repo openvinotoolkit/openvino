@@ -58,9 +58,9 @@ public:
     /// EMBEDS_TO_LOGITS_TEXT uses scalar text position_ids [B,T], including for M-RoPE models.
     enum class InputMode { IDS_TO_LOGITS, EMBEDS_TO_LOGITS, EMBEDS_TO_LOGITS_TEXT };
 
-    /// \param keep_attention_soft_cap Keep the exact llama.cpp attention logit soft cap (Gemma2).
-    ///        By default soft-capped attention becomes SDPA without the cap, as in Optimum IRs;
-    ///        with the cap kept, the attention stays decomposed and cannot use PagedAttention.
+    /// \param keep_attention_soft_cap Keep the exact llama.cpp attention logit soft cap.
+    ///        By default, decoder-marked attention (Gemma2/3) becomes SDPA without the cap, as in
+    ///        Optimum IRs. Other attention keeps its cap. With the cap kept, PagedAttention is unavailable.
     explicit AdaptToGenAI(InputMode mode = InputMode::IDS_TO_LOGITS, bool keep_attention_soft_cap = false)
         : m_mode(mode),
           m_keep_attention_soft_cap(keep_attention_soft_cap) {}

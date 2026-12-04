@@ -2720,6 +2720,26 @@ TEST(GGUFOps, FlashAttnExtRejectsMasklessSoftCap) {
                  ov::Exception);
 }
 
+TEST(GGUFOps, FlashAttnExtSoftCapRemovalRequiresOptIn) {
+    for (const auto cap : {0.0f, 2.0f}) {
+        for (const auto allowed : {false, true}) {
+            auto model = SingleOpBuilder()
+                             .op("GGML_OP_FLASH_ATTN_EXT")
+                             .input("q", ov::element::f32, {1, 1, 1, 2})
+                             .input("k", ov::element::f32, {1, 1, 1, 2})
+                             .input("v", ov::element::f32, {1, 1, 1, 2})
+                             .input("mask", ov::element::f32, {1, 1, 1, 1})
+                             .output("out", ov::element::f32, {1, 1, 1, 2})
+                             .attr<float>("scale", 1.0f)
+                             .attr<float>("kq_soft_cap", cap)
+                             .attr<bool>(ov::frontend::gguf::genai_soft_cap_removal_key, allowed)
+                             .build();
+            const auto& info = model->get_results()[0]->input_value(0).get_node()->get_rt_info();
+            EXPECT_EQ(info.count(ov::frontend::gguf::genai_soft_cap_removal_rt_key), allowed && cap != 0.0f ? 1 : 0);
+        }
+    }
+}
+
 // ggml soft cap: softmax(cap * tanh(scale * q.k / cap) + mask) @ v. The inputs are exact in f16, so
 // both input precisions compute the capped scores in f32.
 void check_flash_attn_ext_with_soft_cap(bool f32_attention) {
