@@ -36,6 +36,8 @@ U8Oc16DotConvolution::U8Oc16DotConvolution(const ConvAttrs& /*attrs*/,
 bool U8Oc16DotConvolution::supportsGeometry(const VectorDims& input,
                                             const VectorDims& weights,
                                             const VectorDims& output) {
+    // The kernel is specialized for 3 input and 16 output channels. The minimum width and area
+    // are performance gates for the patch packing and layout changes, not kernel requirements.
     return hasArmISASupport(ArmISA::DOTPROD) && input.size() == 4 && output.size() == 4 &&
            weights == VectorDims{oc16Channels, 3, 3, 3} && input[0] != 0 && input[1] == 3 &&
            output[1] == oc16Channels && input[0] == output[0] && input[2] == output[2] && input[3] == output[3] &&

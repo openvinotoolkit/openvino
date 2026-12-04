@@ -43,6 +43,8 @@ bool Oc1DotConvolution::supportsGeometry(const VectorDims& src,
     const auto nonnegative = [](ptrdiff_t pad) {
         return pad >= 0;
     };
+    // The JIT loads channels in groups of four. Cap the unrolled code size at 128 channels and
+    // require enough spatial work to amortize layout changes and tap setup.
     return hasArmISASupport(ArmISA::DOTPROD) && src.size() == 4 && weights.size() == 4 && dst.size() == 4 &&
            std::all_of(src.begin(),
                        src.end(),
@@ -65,8 +67,8 @@ bool Oc1DotConvolution::supports(const ConvConfig& config) {
     const bool signedInput = src.getPrecision() == ov::element::i8 &&
                              attrs.inputZeroPointsType == ZeroPointsType::None && attrs.inputZeroPoint == 0;
     const bool unsignedInput = src.getPrecision() == ov::element::u8 &&
-                               attrs.inputZeroPointsType == ZeroPointsType::PerTensorUnsignedOc1Jit &&
-                               attrs.inputZeroPoint >= 0 && attrs.inputZeroPoint <= 255;
+                               attrs.inputZeroPointsType == ZeroPointsType::PerTensor && attrs.inputZeroPoint >= 0 &&
+                               attrs.inputZeroPoint <= 255;
     return (signedInput || unsignedInput) && !attrs.isGrouped && attrs.constantWeights && attrs.postOps.empty() &&
            attrs.dqScales.size() <= 1 && weights.getPrecision() == ov::element::i8 &&
            dst.getPrecision() == ov::element::f32 &&

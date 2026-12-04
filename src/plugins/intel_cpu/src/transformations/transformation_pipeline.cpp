@@ -1015,6 +1015,8 @@ void Transformations::runLptPasses(const std::vector<ov::element::Type>& default
         lptManager,
         [](const_node_ptr& node) -> bool {
 #if defined(OPENVINO_ARCH_ARM64)
+            // Only bypass the small-convolution veto for supported SDOT chains. Other shapes can lose FP16 Winograd
+            // without gaining a fast INT8 executor.
             if (matches_sdot_u8_oc16_convolution(node)) {
                 return false;
             }

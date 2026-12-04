@@ -91,61 +91,6 @@ namespace ov::intel_cpu {
 
 GraphOptimizer::GraphOptimizer() = default;
 
-#if defined(OPENVINO_ARCH_ARM64)
-void GraphOptimizer::FuseUnsignedOc1ConvolutionZeroPoint(Graph& graph) {
-    for (const auto& node : graph.GetNodes()) {
-        const auto conv = std::dynamic_pointer_cast<Convolution>(node);
-        if (!conv || conv->getAlgorithm() != Algorithm::ConvolutionCommon || conv->isDynamicNode() ||
-            conv->getParentEdges().size() != 2 || conv->getChildEdges().size() != 1 ||
-            conv->getChildEdgeAt(0)->getChild()->getType() != Type::Subgraph ||
-            conv->getOriginalInputPrecisionAtPort(1) != ov::element::i8 ||
-            !conv->getParentEdgeAt(1)->getParent()->isConstant() ||
-            conv->getOriginalOutputPrecisionAtPort(0) != ov::element::f32 || !conv->memoryFormatFilter.input.empty() ||
-            !aarch64::Oc1DotConvolution::supportsGeometry(conv->getInputShapeAtPort(0).getStaticDims(),
-                                                          conv->getInputShapeAtPort(1).getStaticDims(),
-                                                          conv->getOutputShapeAtPort(0).getStaticDims(),
-                                                          conv->getStride(),
-                                                          conv->getDilation(),
-                                                          conv->getPaddingL(),
-                                                          conv->getPaddingR())) {
-            continue;
-        }
-
-        CPU_GRAPH_OPTIMIZER_SCOPE(FuseConvolutionAndZeroPoints_ConvNode);
-        const auto subtract = conv->getParentEdgeAt(0)->getParent();
-        if (subtract->getType() != Type::Eltwise || subtract->getAlgorithm() != Algorithm::EltwiseSubtract ||
-            !subtract->getFusedWith().empty() || subtract->getParentEdges().size() != 2 ||
-            subtract->getChildEdges().size() != 1 || subtract->getOriginalInputPrecisionAtPort(0) != ov::element::u8 ||
-            subtract->getOriginalOutputPrecisionAtPort(0) != ov::element::f32 ||
-            subtract->getInputShapeAtPort(0) != subtract->getOutputShapeAtPort(0)) {
-            continue;
-        }
-
-        const auto zpEdge = subtract->getParentEdgeAt(1);
-        const auto zpNode = std::dynamic_pointer_cast<node::Input>(zpEdge->getParent());
-        if (!zpNode || !zpNode->isConstant() || zpNode->getOriginalOutputPrecisionAtPort(0) != ov::element::u8) {
-            continue;
-        }
-        const auto memory = zpNode->getMemoryPtr();
-        OPENVINO_ASSERT(memory && memory->getData(), "zero point blob not allocated");
-        const auto count = subtract->getInputShapeAtPort(1).getElementsCount();
-        const auto* zeroPoints = static_cast<const uint8_t*>(memory->getData());
-        if (count == 0 || !std::all_of(zeroPoints, zeroPoints + count, [zeroPoints](uint8_t zp) {
-                return zp == zeroPoints[0];
-            })) {
-            continue;
-        }
-
-        // The compiled epilogue remains separate; the JIT returns the unscaled accumulator in FP32.
-        conv->initializeUnsignedOc1JitZeroPoint(zeroPoints[0]);
-        conv->setOriginalInputPrecisionAtPort(0, ov::element::u8);
-        conv->addOriginalLayer(subtract->getOriginalLayers());
-        graph.RemoveEdge(zpEdge);
-        graph.DropNode(subtract);
-    }
-}
-#endif
-
 void GraphOptimizer::ApplyCommonGraphOptimizations(Graph& graph) {
     // For conv with input zp, canBeExecutedInInt8() check has dependency on input zero point check.
     // Also zero point node is the input of computing-intensive nodes. Most others fusing are the output of
@@ -1008,10 +953,6 @@ void GraphOptimizer::FuseFCAndTransposeOnWeights(Graph& graph) {
 void GraphOptimizer::FuseConvolutionAndZeroPoints(Graph& graph) {
 #if defined(OPENVINO_ARCH_ARM) || defined(OPENVINO_ARCH_ARM64)
     FuseConvolutionAndZeroPointsARM(graph);
-#    if defined(OPENVINO_ARCH_ARM64)
-    graph.RemoveDroppedNodes();
-    FuseUnsignedOc1ConvolutionZeroPoint(graph);
-#    endif
 #elif defined(OPENVINO_ARCH_X86) || defined(OPENVINO_ARCH_X86_64)
     FuseConvolutionAndZeroPointsX64(graph);
 #endif
@@ -1020,94 +961,87 @@ void GraphOptimizer::FuseConvolutionAndZeroPoints(Graph& graph) {
 #if defined(OPENVINO_ARCH_ARM) || defined(OPENVINO_ARCH_ARM64)
 void GraphOptimizer::FuseConvolutionAndZeroPointsARM(Graph& graph) {
     const auto& graphNodes = graph.GetNodes();
-    // zero point is applied inside ACL via QuantizationInfo so just read per-tensor value and use typed setter
-    // only ACL conv executor applies zero point and it supports only 4D non-grouped conv,
-    // fusing into other convs would silently drop the zero point
-    auto isSuitableConvNode = [](const NodePtr& node) {
-        const auto conv = std::dynamic_pointer_cast<Convolution>(node);
-        return conv && conv->getGroupNum() == 1 && conv->getInputShapeAtPort(0).getRank() == 4;
-    };
-
-    auto tryFuseZeroPoint = [](const NodePtr& conv, const NodePtr& dataParent) {
-        auto* convNode = dynamic_cast<Convolution*>(conv.get());
-        OPENVINO_ASSERT(convNode, "Cannot cast to convolution ", conv->getName());
-
-        if (dataParent->getType() != Type::Eltwise || dataParent->getAlgorithm() != Algorithm::EltwiseSubtract ||
-            !dataParent->getFusedWith().empty() ||
-            // check if parent has only activation + zero point constant
-            dataParent->getParentEdges().size() != 2) {
-            return false;
-        }
-
-        const auto zpNode = dataParent->getParentEdgeAt(1)->getParent();
-        if (zpNode->getType() != Type::Input || !zpNode->isConstant() ||
-            zpNode->getOriginalOutputPrecisionAtPort(0) != ov::element::u8) {
-            return false;
-        }
-
-        auto* zpInput = dynamic_cast<node::Input*>(zpNode.get());
-        OPENVINO_ASSERT(zpInput, "Cannot cast zero point to Input node");
-        const auto zpBlob = zpInput->getMemoryPtr();
-        OPENVINO_ASSERT(zpBlob && zpBlob->getData(), "zero point blob not allocated");
-        const auto* zpData = static_cast<const uint8_t*>(zpBlob->getData());
-
-        // per-tensor only
-        const auto zpShape = dataParent->getInputShapeAtPort(1);
-        const auto zpCount = zpShape.getElementsCount();
-        for (size_t i = 1; i < zpCount; i++) {
-            if (zpData[i] != zpData[0]) {
-                return false;
-            }
-        }
-
+    const auto supportsAcl = [](const NodePtr& conv, const NodePtr& dataParent) {
         // compare precision of Fakequantize output and real activation output to prevent u8->i8 case
         // current ACL has no low-precision with f32 output (ACLConvolutionExecutor::supports has isQuantizedI8DstF32
         // but no u8 equivalent)
-        // TODO: remove this guard when u8-src f32-output LP conv is supported (u8->f32)
         NodePtr current = conv;
-        NodePtr fakeQuantizeNode = nullptr;
         for (int hop = 0; hop < 3; hop++) {
             if (current->getChildEdges().size() != 1) {
                 break;
             }
             current = current->getChildEdgeAt(0)->getChild();
             if (current->getType() == Type::FakeQuantize) {
-                fakeQuantizeNode = current;
-                break;
+                return current->getOriginalOutputPrecisionAtPort(0) == dataParent->getOriginalInputPrecisionAtPort(0);
             }
         }
-        if (!fakeQuantizeNode) {
-            return false;
-        }
-
-        const auto activationPrecision = dataParent->getOriginalInputPrecisionAtPort(0);
-        if (fakeQuantizeNode->getOriginalOutputPrecisionAtPort(0) != activationPrecision) {
-            return false;
-        }
-
-        const auto offset = static_cast<int32_t>(zpData[0]);
-
-        convNode->initializeInputZeroPointsACL(offset);
-        return true;
+        return false;
     };
 
-    for (const auto& conv : graphNodes) {
-        if (!isSuitableConvNode(conv)) {
+    for (const auto& node : graphNodes) {
+        const auto conv = std::dynamic_pointer_cast<Convolution>(node);
+        if (!conv || conv->getGroupNum() != 1 || conv->getInputShapeAtPort(0).getRank() != 4) {
             continue;
         }
 
         CPU_GRAPH_OPTIMIZER_SCOPE(FuseConvolutionAndZeroPoints_ConvNode);
         const auto dataParent = conv->getParentEdgeAt(0)->getParent();
-        if (tryFuseZeroPoint(conv, dataParent)) {
-            const auto zpEdge = dataParent->getParentEdgeAt(1);
-            DEBUG_LOG("[GraphOptimizer(ARM)]:Eltwise Subtract Node ##",
-                      dataParent->getName(),
-                      " is optimized as zeropoint of Conv ##",
-                      conv->getName());
-            conv->setOriginalInputPrecisionAtPort(0, dataParent->getOriginalInputPrecisionAtPort(0));
-            graph.RemoveEdge(zpEdge);
-            graph.DropNode(dataParent);
+        if (dataParent->getType() != Type::Eltwise || dataParent->getAlgorithm() != Algorithm::EltwiseSubtract ||
+            !dataParent->getFusedWith().empty() || dataParent->getParentEdges().size() != 2 ||
+            dataParent->getChildEdges().size() != 1 ||
+            dataParent->getInputShapeAtPort(0) != dataParent->getOutputShapeAtPort(0)) {
+            continue;
         }
+
+        const auto activationPrecision = dataParent->getOriginalInputPrecisionAtPort(0);
+        bool supportsSdot = false;
+#    if defined(OPENVINO_ARCH_ARM64)
+        // The Snippets epilogue stays separate, so SDOT only needs to return the FP32 accumulator.
+        supportsSdot = activationPrecision == ov::element::u8 &&
+                       dataParent->getOriginalOutputPrecisionAtPort(0) == ov::element::f32 &&
+                       conv->getAlgorithm() == Algorithm::ConvolutionCommon && !conv->isDynamicNode() &&
+                       conv->getParentEdges().size() == 2 && conv->getChildEdges().size() == 1 &&
+                       conv->getChildEdgeAt(0)->getChild()->getType() == Type::Subgraph &&
+                       conv->getOriginalInputPrecisionAtPort(1) == ov::element::i8 &&
+                       conv->getParentEdgeAt(1)->getParent()->isConstant() &&
+                       conv->getOriginalOutputPrecisionAtPort(0) == ov::element::f32 &&
+                       conv->memoryFormatFilter.empty() &&
+                       aarch64::Oc1DotConvolution::supportsGeometry(conv->getInputShapeAtPort(0).getStaticDims(),
+                                                                    conv->getInputShapeAtPort(1).getStaticDims(),
+                                                                    conv->getOutputShapeAtPort(0).getStaticDims(),
+                                                                    conv->getStride(),
+                                                                    conv->getDilation(),
+                                                                    conv->getPaddingL(),
+                                                                    conv->getPaddingR());
+#    endif
+        if (!supportsSdot && !supportsAcl(conv, dataParent)) {
+            continue;
+        }
+
+        const auto zpEdge = dataParent->getParentEdgeAt(1);
+        const auto zpNode = std::dynamic_pointer_cast<node::Input>(zpEdge->getParent());
+        if (!zpNode || !zpNode->isConstant() || zpNode->getOriginalOutputPrecisionAtPort(0) != ov::element::u8) {
+            continue;
+        }
+        const auto memory = zpNode->getMemoryPtr();
+        OPENVINO_ASSERT(memory && memory->getData(), "zero point blob not allocated");
+        const auto count = dataParent->getInputShapeAtPort(1).getElementsCount();
+        const auto* zeroPoints = static_cast<const uint8_t*>(memory->getData());
+        if (count == 0 || !std::all_of(zeroPoints, zeroPoints + count, [zeroPoints](uint8_t zp) {
+                return zp == zeroPoints[0];
+            })) {
+            continue;
+        }
+
+        DEBUG_LOG("[GraphOptimizer(ARM)]:Eltwise Subtract Node ##",
+                  dataParent->getName(),
+                  " is optimized as zeropoint of Conv ##",
+                  conv->getName());
+        conv->initializeArmInputZeroPoint(zeroPoints[0]);
+        conv->setOriginalInputPrecisionAtPort(0, activationPrecision);
+        conv->addOriginalLayer(dataParent->getOriginalLayers());
+        graph.RemoveEdge(zpEdge);
+        graph.DropNode(dataParent);
     }
 }
 #elif defined(OPENVINO_ARCH_X86) || defined(OPENVINO_ARCH_X86_64)
