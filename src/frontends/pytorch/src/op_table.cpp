@@ -101,6 +101,7 @@ OP_CONVERTER(translate_eye);
 OP_CONVERTER(translate_fake_quantize_per_channel_affine);
 OP_CONVERTER(translate_fake_quantize_learnable_per_channel_affine);
 OP_CONVERTER(translate_fake_quantize_per_tensor_affine);
+OP_CONVERTER(translate_fft_c2r);
 OP_CONVERTER(translate_fft_fft);
 OP_CONVERTER(translate_fft_fft2);
 OP_CONVERTER(translate_fft_fftn);
@@ -407,6 +408,7 @@ const std::unordered_map<std::string, CreatorFunction> get_supported_ops_ts() {
         {"aten::_convolution", op::translate_convolution},
         {"aten::_convolution_mode", op::translate_convolution_mode},
         {"aten::_fake_quantize_learnable_per_channel_affine", op::translate_fake_quantize_learnable_per_channel_affine},
+        {"aten::_fft_c2r", op::translate_fft_c2r},
         {"aten::_native_multi_head_attention", op::translate_native_multi_head_attention},
         {"aten::_pack_padded_sequence", op::translate_pack_padded_sequence},
         {"aten::_pad_packed_sequence", op::translate_pad_packed_sequence},
