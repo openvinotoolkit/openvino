@@ -1,3 +1,4 @@
+// Copyright (C) 2018-2026 Intel Corporation
 // Copyright (C) 2026 FUJITSU LIMITED
 // SPDX-License-Identifier: Apache-2.0
 //
@@ -105,10 +106,10 @@ public:
             m_valid = false;
             return;
         }
-        m_originalSvl = static_cast<unsigned long>(currentSvl);
+        m_originalSvl = static_cast<uint64_t>(currentSvl);
         if ((m_originalSvl & PR_SME_VL_LEN_MASK) != expectedSvl) {
-            const auto requestedSvl = static_cast<unsigned long>(expectedSvl) |
-                                      (m_originalSvl & ~static_cast<unsigned long>(PR_SME_VL_LEN_MASK));
+            const auto requestedSvl =
+                static_cast<uint64_t>(expectedSvl) | (m_originalSvl & ~static_cast<uint64_t>(PR_SME_VL_LEN_MASK));
             if (::prctl(PR_SME_SET_VL, requestedSvl, 0, 0, 0) < 0) {
                 m_valid = false;
                 return;
@@ -128,7 +129,7 @@ public:
     ~ScopedSmeSvL() {
 #if defined(__linux__)
         if (m_restoreSvl) {
-            static_cast<void>(::prctl(PR_SME_SET_VL, static_cast<unsigned long>(m_originalSvl), 0, 0, 0));
+            static_cast<void>(::prctl(PR_SME_SET_VL, m_originalSvl, 0, 0, 0));
         }
 #endif
     }
@@ -140,7 +141,7 @@ public:
 private:
     bool m_valid = true;
 #if defined(__linux__)
-    unsigned long m_originalSvl = 0;
+    uint64_t m_originalSvl = 0;
     bool m_restoreSvl = false;
 #endif
 };
@@ -306,11 +307,9 @@ private:
                                         size_t mCount,
                                         size_t nCount) const {
         for (size_t m = 0; m < mCount; ++m) {
-            if (std::any_of(dst + (mStart + m) * N + nStart,
-                            dst + (mStart + m) * N + nStart + nCount,
-                            [](float value) {
-                                return !std::isfinite(value);
-                            })) {
+            if (std::any_of(dst + (mStart + m) * N + nStart, dst + (mStart + m) * N + nStart + nCount, [](float value) {
+                    return !std::isfinite(value);
+                })) {
                 return true;
             }
         }
