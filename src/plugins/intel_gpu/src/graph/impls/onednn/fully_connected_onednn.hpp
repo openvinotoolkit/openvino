@@ -8,6 +8,8 @@
 #include "intel_gpu/runtime/utils.hpp"
 #include "registry/implementation_manager.hpp"
 #include "intel_gpu/runtime/debug_configuration.hpp"
+#include "intel_gpu/runtime/device.hpp"
+#include <algorithm>
 #include <memory>
 #include <cmath>
 #include <numeric>
@@ -24,6 +26,59 @@ struct FullyConnectedImplementationManager : public ImplementationManager {
     OV_GPU_PRIMITIVE_IMPL("onednn::fc")
     FullyConnectedImplementationManager(shape_types shape_type, ValidateFunc vf = nullptr) : ImplementationManager(impl_types::onednn, shape_type, vf) {}
     std::unique_ptr<primitive_impl> create_impl(const program_node& node, const kernel_impl_params& params) const override;
+
+    // On Intel GPUs oneDNN runs f32 activations with 8-bit integer weights through its f32 gemm kernel, which takes about the
+    // same time for any small M and is several times slower than OCL bf_tiled for GEMV-like shapes. bf_tiled time grows with
+    // M, so oneDNN wins from about 24 rows (4096x4096 FC on Xe3, per call: 0.97 vs 0.19 ms at M=1, 1.02 vs 0.72 ms at M=16,
+    // 1.02 vs 1.35 ms at M=32). Rows up to this count go to OCL.
+    static constexpr size_t max_ocl_rows_f32_int8 = 16;
+
+    // Whether an FC with f32 activations and compressed weights should run on OCL instead of oneDNN on Intel GPUs: always for
+    // 4-bit weights, for which oneDNN has only its reference implementation, and for up to max_ocl_rows_f32_int8 rows with
+    // 8-bit weights. Only weights OCL can handle qualify: in the transposed layout and without batch dims, which OCL flattens.
+    static bool prefer_ocl_for_f32_compressed(const fully_connected& prim, const layout& in_layout, const layout& wei_layout) {
+        if (!prim.compressed_weights || !prim.weights_transposed || in_layout.data_type != data_types::f32) {
+            return false;
+        }
+        const auto& wei_shape = wei_layout.get_partial_shape();
+        for (size_t i = 0; i + 2 < prim.weights_rank && i < wei_shape.size(); i++) {
+            if (wei_shape[i] != 1) {
+                return false;
+            }
+        }
+        const auto wei_dt = wei_layout.data_type;
+        if (one_of(wei_dt, {data_types::u4, data_types::i4})) {
+            return true;
+        }
+        if (!one_of(wei_dt, {data_types::u8, data_types::i8})) {
+            return false;
+        }
+        const auto& shape = in_layout.get_partial_shape();
+        const size_t rank = std::min(shape.size(), prim.input_size);
+        if (shape.is_dynamic() || rank < 2) {
+            return false;
+        }
+        size_t rows = 1;
+        for (size_t i = 0; i + 1 < rank; i++) {
+            rows *= static_cast<size_t>(shape[i].get_length());
+        }
+        return rows <= max_ocl_rows_f32_int8;
+    }
+
+    // Dynamic shapes have only per-shape static oneDNN impls on Intel GPUs, so the rows check is applied per runtime shape here.
+    bool support_shapes(const kernel_impl_params& params) const override {
+        if (params.get_device_info().vendor_id != INTEL_VENDOR_ID) {
+            return true;
+        }
+        const auto& prim = params.typed_desc<fully_connected>();
+        // A node forced to oneDNN has no other impl to fall back to
+        const auto& forcing = params.get_program().get_config().get_force_implementations();
+        const auto forced = forcing.find(prim->id);
+        if (forced != forcing.end() && forced->second.impl_type == impl_types::onednn) {
+            return true;
+        }
+        return !prefer_ocl_for_f32_compressed(*prim, params.get_input_layout(0), params.get_input_layout(1));
+    }
 
     bool validate_impl(const program_node& node) const override {
         assert(node.is_type<fully_connected>());
@@ -68,6 +123,10 @@ struct FullyConnectedImplementationManager : public ImplementationManager {
         bool u8s8_case = one_of(in0_dt, {data_types::i8, data_types::u8}) &&
                          one_of(wei_dt, {data_types::i8, data_types::u8}) &&
                          one_of(out_dt, {data_types::f16, data_types::bf16, data_types::f32, data_types::i32, data_types::i8, data_types::u8});
+        if (info.vendor_id == INTEL_VENDOR_ID && prefer_ocl_for_f32_compressed(*fc_prim, in_layout, fc_node.weights().get_output_layout(false))) {
+            LOG_AND_RETURN_FALSE(node);
+        }
+
         bool compressed_case = fc_prim->compressed_weights &&
                                one_of(in0_dt, {data_types::f16, data_types::bf16, data_types::f32, data_types::i8, data_types::u8}) &&
                                one_of(wei_dt, {data_types::u8, data_types::i8, data_types::u4, data_types::i4, data_types::u3, data_types::u2}) &&
