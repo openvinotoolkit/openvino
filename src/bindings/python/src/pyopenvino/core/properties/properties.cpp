@@ -10,6 +10,7 @@
 #include "openvino/runtime/intel_cpu/properties.hpp"
 #include "openvino/runtime/intel_gpu/properties.hpp"
 #include "openvino/runtime/intel_npu/properties.hpp"
+#include "openvino/runtime/mp/properties.hpp"
 #include "pyopenvino/core/common.hpp"
 #include "pyopenvino/graph/any.hpp"
 #include "pyopenvino/utils/utils.hpp"
@@ -393,4 +394,17 @@ void regmodule_properties(py::module m) {
         .value("PREFER_PLUGIN", ov::intel_npu::CompilerType::PREFER_PLUGIN);
 
     wrap_property_RW(m_intel_npu, ov::intel_npu::compiler_type, "compiler_type");
+
+    // Submodule mp
+    py::module m_mp = m_properties.def_submodule("mp", "openvino.properties.mp submodule that simulates ov::mp");
+
+    py::enum_<ov::mp::Parallelism>(m_mp, "Parallelism", py::arithmetic())
+        .value("TENSOR", ov::mp::Parallelism::TENSOR)
+        .value("PIPELINE", ov::mp::Parallelism::PIPELINE)
+        .value("DATA", ov::mp::Parallelism::DATA);
+
+    wrap_property_RW(m_mp, ov::mp::parallelism, "parallelism");
+    wrap_property_RW(m_mp, ov::mp::communication_backend, "communication_backend");
+    wrap_property_RW(m_mp, ov::mp::communication_timeout_ms, "communication_timeout_ms");
+    wrap_property_RW(m_mp, ov::mp::communication_buffer_size, "communication_buffer_size");
 }

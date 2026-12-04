@@ -32,6 +32,8 @@
 #include "sparse_pa_inst.h"
 #include "sparse_sdpa_inst.h"
 #include "scaled_dot_product_attention_inst.h"
+#include "tp_allreduce_inst.h"
+#include "tp_gather_inst.h"
 
 #include "pass_manager.h"
 #include "program_helpers.h"
@@ -617,6 +619,11 @@ bool crop_in_place_optimization::match(const program_node& node,
         if (user->is_type<qsa_indexer>() || user->is_type<paged_qsa_indexer>() || user->is_type<sparse_pa>() || user->is_type<sparse_sdpa>()) {
             return false;
         }
+#ifdef ENABLE_MP
+        if (user->is_type<tp_allreduce>() || user->is_type<tp_gather>()) {
+            return false;
+        }
+#endif
         // MVN canonicalizes the input shape and reads with contiguous pitches; a strided
         // sub-view from in-place crop would be read incorrectly.
         if (user->is_type<mvn>()) {
