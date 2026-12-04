@@ -59,7 +59,7 @@ public:
     enum class InputMode { IDS_TO_LOGITS, EMBEDS_TO_LOGITS, EMBEDS_TO_LOGITS_TEXT };
 
     /// \param keep_attention_soft_cap Keep the exact llama.cpp attention logit soft cap.
-    ///        By default, decoder-marked attention (Gemma2/3) becomes SDPA without the cap, as in
+    ///        By default, decoder-marked attention (Gemma2) becomes SDPA without the cap, as in
     ///        Optimum IRs. Other attention keeps its cap. With the cap kept, PagedAttention is unavailable.
     explicit AdaptToGenAI(InputMode mode = InputMode::IDS_TO_LOGITS, bool keep_attention_soft_cap = false)
         : m_mode(mode),

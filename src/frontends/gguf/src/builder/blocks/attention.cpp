@@ -235,7 +235,7 @@ std::string attention(GraphEmitter& e,
         attn_attrs["f32_attention"] = true;
     if (cfg.attn_soft_cap != 0.0f) {
         attn_attrs["kq_soft_cap"] = cfg.attn_soft_cap;
-        if (cfg.arch == "gemma2" || cfg.arch == "gemma3")
+        if (cfg.arch == "gemma2")
             attn_attrs[genai_soft_cap_removal_key] = true;
     }
     auto attn = e.add_op("GGML_OP_FLASH_ATTN_EXT",

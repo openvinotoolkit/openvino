@@ -338,7 +338,7 @@ TEST(GGUFArchitectureExtension, DecoderDefinitionMatchesBuiltInGraph) {
         << "an architecture enabled by extension must build the same graph as the built-in path";
 }
 
-TEST(GGUFArchitectureExtension, SoftCapRemovalIsLimitedToGemma2And3) {
+TEST(GGUFArchitectureExtension, SoftCapRemovalIsLimitedToGemma2) {
     using namespace ov::frontend::gguf;
     for (const std::string architecture : {"gemma2", "gemma3", "qwen3"}) {
         SCOPED_TRACE(architecture);
@@ -372,7 +372,7 @@ TEST(GGUFArchitectureExtension, SoftCapRemovalIsLimitedToGemma2And3) {
             ASSERT_NO_THROW(models = adapt_to_genai(source));
             const auto adapted = models.at("language");
             const auto after = op_histogram(adapted)["Tanh"];
-            EXPECT_EQ(after + (architecture == "qwen3" ? 0 : attention_count), before);
+            EXPECT_EQ(after + (architecture == "gemma2" ? attention_count : 0), before);
         }
     }
 }

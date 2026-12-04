@@ -114,7 +114,7 @@ per-layer token embeddings, `text_embeddings_per_layer`.
   A scalar output scale is moved to the activation input when the head has no other consumers;
   softcap output chains remain recognizable without expanding compressed weights. Padded vocabulary
   rows, such as Inkling's, are trimmed from the head weight rather than from the logits.
-- Decoder-marked attention with a logit soft cap (`gemma2` and `gemma3`) becomes
+- Decoder-marked attention with a logit soft cap (`gemma2`) becomes
   `ScaledDotProductAttention` without the cap, as in Optimum IRs, because neither SDPA nor
   PagedAttention applies one. Unmarked attention keeps its exact cap. This applies to stateful and
   PagedAttention adapted graphs; the unadapted graph keeps the llama.cpp soft cap.
