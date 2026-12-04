@@ -1254,9 +1254,9 @@ void Transformations::PostLpt() {
         CPU_REGISTER_PASS_COMMON(postLPTPassManager, ov::pass::MarkRopeInputsToKeepInMixedPrecision);
         CPU_REGISTER_PASS_COMMON(postLPTPassManager, ov::pass::MarkFloatingPointRange);
     }
-    // The LTX-Video and CumSum-Sin markups are for bf16 only: under f16, marking these patterns here regresses
-    // accuracy. Under f16, the runtime RoPE angle chains, LTX-Video included, are kept in f32 by
-    // DisableFP16CompForRopeAngles before ConvertPrecision.
+    // The passes below are for bf16 only. Under f16, marking the LTX-Video and CumSum-Sin patterns here regresses
+    // accuracy, and the runtime RoPE angle chains, LTX-Video included, are kept in f32 by DisableFP16CompForRopeAngles
+    // before ConvertPrecision.
     if (config.inferencePrecision == ov::element::bf16) {
         // Under bf16 the angles are off by up to 1 rad from position 256. Marks only, (f32, f16) form: a marked node
         // keeps its original precision (keepOriginalPrecision), which EnforceInferencePrecision honors for that node

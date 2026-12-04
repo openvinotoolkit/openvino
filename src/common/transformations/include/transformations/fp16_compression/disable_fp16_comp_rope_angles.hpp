@@ -54,16 +54,17 @@ class TRANSFORMATIONS_API DisableFP16CompForRopeAngles;
  * The shape operations are Reshape, Unsqueeze, Squeeze, Transpose, Broadcast and Converts that keep the type. The
  * constant scales and offsets are Add, Subtract, Multiply and Divide with a Constant (e.g. 2 * pi * (coords @ G) in
  * SAM, the LTX-Video offset). A Concat is followed through each of its inputs, which must all lead to angles. The angle
- * operation is the first f32 MatMul, Multiply or Einsum met going up from the Sin/Cos that is not a constant scale: a
- * Multiply with a Constant is a constant scale when its other input leads to angles, and the angle operation otherwise
- * (positions * inv_freq). The positions are integer when an input of the angle operation is a Convert of integers to
- * f32 behind shape operations, the other input being the frequencies; otherwise they are float.
+ * operation is the first two-input f32 MatMul, Multiply or Einsum met going up from the Sin/Cos that is not a constant
+ * scale: a Multiply with a Constant is a constant scale when its other input leads to angles, and the angle operation
+ * otherwise (positions * inv_freq). The positions are integer when an input of the angle operation is a Convert of
+ * integers to f32 behind shape operations, the other input being the frequencies; otherwise they are float.
  *
  * Kept in f32: the nodes from the position Convert (or from the angle operation for float positions) to the Sin/Cos,
  * and the producers of the frequencies and of float positions when their floating-point inputs come from leaves
- * (Constants, Parameters, ReadValues) through Converts, Selects, Gathers, Concats, float Ranges, shape and elementwise
- * operations (e.g. the long or short scaling factors selected at run time by Phi-3 LongRoPE). The floating-point
- * Constant inputs of these nodes, with their decompression Converts, are kept too.
+ * (Constants, Parameters, ReadValues) through Converts, Selects, data movement (Gathers, Slices, StridedSlices, Splits,
+ * VariadicSplits, Tiles, Concats, shape operations), float Ranges and elementwise operations (e.g. the long or short
+ * scaling factors selected at run time by Phi-3 LongRoPE). The floating-point Constant inputs of these nodes, with
+ * their decompression Converts, are kept too.
  *
  * The nodes are marked with disable_conversion(node, f32, f16). ConvertPrecision does not convert them, and
  * AlignMixedFP32FP16Types inserts the Converts at the border with the converted nodes.
@@ -73,10 +74,11 @@ class TRANSFORMATIONS_API DisableFP16CompForRopeAngles;
  *
  * Applied only when:
  *  - the Sin/Cos is f32, and its input leads to angle operations with an f32 output as above;
- *  - with float positions only (no Convert of integers to f32 on an input of an angle operation), the table root
- *    (the node reached from the input of the Sin/Cos through shape operations) feeds both a Sin and a Cos: a Sin alone
- *    of float values is an activation (e.g. Snake: x + sin(a * x)^2 / a);
- *  - the transformation callback does not reject the Sin/Cos.
+ *  - when an angle operation it reaches has float positions (no Convert of integers to f32 on its inputs), the table
+ *    root (the node reached from the input of the Sin/Cos through shape operations) feeds both a Sin and a Cos: a Sin
+ *    alone of float values is an activation (e.g. Snake: x + sin(a * x)^2 / a);
+ *  - the transformation callback does not reject the Sin/Cos (a rejected Sin/Cos still counts for the pair above, and
+ *    the table nodes it shares with a kept Sin/Cos are kept).
  * The bodies of If, Loop and TensorIterator that allow transformations are processed as separate models, up to the
  * body Parameters, which ConvertPrecision converts with the body inputs. A MultiSubGraphOp is never marked.
  * Limitation: under f16, positions converted to float outside a body reach it already rounded to f16.
