@@ -704,6 +704,11 @@ void jit_uni_eltwise_generic<isa>::load_scalar(Xmm xmm_src,
 }
 
 template <dnnl::impl::cpu::x64::cpu_isa_t isa>
+bool jit_uni_eltwise_generic<isa>::wraps_i8_output() const {
+    return jep_.src_prc[0] == ov::element::i8 && ops_list_.size() == 1 && wrapsSignedByte(eltwise_data_.front().algo);
+}
+
+template <dnnl::impl::cpu::x64::cpu_isa_t isa>
 void jit_uni_eltwise_generic<isa>::store_vector(const Xbyak::Address& op,
                                                 Vmm vmm_dst,
                                                 ov::element::Type src_prc,
@@ -778,20 +783,27 @@ void jit_uni_eltwise_generic<isa>::store_vector(const Xbyak::Address& op,
         }
         break;
     case ov::element::i8:
-        // Use modular truncation (not signed saturation) to preserve two's-complement
-        // wrapping semantics for operations like Abs and Negative on signed minimum values.
         if (isa == x64::avx512_core) {
-            vpmovdb(op, vmm_dst);
+            if (wraps_i8_output()) {
+                vpmovdb(op, vmm_dst);
+            } else {
+                vpmovsdb(op, vmm_dst);
+            }
         } else {
-            // Bitmask the low 8 bits via shift-left/shift-right, then pack with unsigned
-            // saturation (values are already in [0, 255] range after masking).
-            uni_vpslld(vmm_dst, vmm_dst, 24);
-            uni_vpsrld(vmm_dst, vmm_dst, 24);
+            if (wraps_i8_output()) {
+                // Keep the low byte in [0, 255] for the unsigned pack.
+                uni_vpslld(vmm_dst, vmm_dst, 24);
+                uni_vpsrld(vmm_dst, vmm_dst, 24);
+            }
             uni_vpackssdw(vmm_dst, vmm_dst, vmm_dst);
             if (isa != x64::sse41) {
                 vpermq(ymm_dst, ymm_dst, 0x08);
             }
-            uni_vpackuswb(vmm_dst, vmm_dst, vmm_dst);
+            if (wraps_i8_output()) {
+                uni_vpackuswb(vmm_dst, vmm_dst, vmm_dst);
+            } else {
+                uni_vpacksswb(vmm_dst, vmm_dst, vmm_dst);
+            }
             if (isa != x64::sse41) {
                 vmovq(op, xmm_dst);
             } else {
@@ -881,6 +893,10 @@ void jit_uni_eltwise_generic<isa>::store_scalar(const Xbyak::Address& op,
         mov(op, reg_tmp_16);
         break;
     case ov::element::i8:
+        if (!wraps_i8_output()) {
+            uni_vpackssdw(xmm_dst, xmm_dst, xmm_dst);
+            uni_vpacksswb(xmm_dst, xmm_dst, xmm_dst);
+        }
         movq(reg_tmp_64, xmm_dst);
         mov(op, reg_tmp_8);
         break;

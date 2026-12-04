@@ -115,6 +115,7 @@ private:
                      ov::element::Type src_prc,
                      ov::element::Type dst_prc);
 
+    bool wraps_i8_output() const;
     void store_vector(const Xbyak::Address& op, Vmm vmm_dst, ov::element::Type src_prc, ov::element::Type dst_prc);
     void store_scalar(const Xbyak::Address& op,
                       Xbyak::Xmm xmm_dst,

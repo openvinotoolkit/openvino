@@ -718,9 +718,13 @@ bool Eltwise::created() const {
 }
 
 #if defined(OPENVINO_ARCH_ARM64) || defined(OPENVINO_ARCH_RISCV64)
+static bool isWrappingUnary(Algorithm algorithm, const ov::element::Type& precision) {
+    return any_of(algorithm, Algorithm::EltwiseAbs, Algorithm::EltwiseNegative) &&
+           any_of(precision, ov::element::i8, ov::element::i32);
+}
+
 static bool isWrappingUnary(const Node& node) {
-    return any_of(node.getAlgorithm(), Algorithm::EltwiseAbs, Algorithm::EltwiseNegative) &&
-           any_of(node.getOriginalInputPrecisionAtPort(0), ov::element::i8, ov::element::i32);
+    return isWrappingUnary(node.getAlgorithm(), node.getOriginalInputPrecisionAtPort(0));
 }
 #endif
 
@@ -753,6 +757,15 @@ bool Eltwise::canFuse(const NodePtr& node) const {
     }
     // A fused kernel can skip i8 narrowing or select f32 for an i32 unary operation.
     if (isWrappingUnary(*this) || isWrappingUnary(*eltwise)) {
+        return false;
+    }
+#elif defined(OPENVINO_ARCH_X86_64) || defined(OPENVINO_ARCH_X86)
+    // The fused kernel narrows only at the final store. Maximum(Abs(i8_min), 0)
+    // needs the intermediate 128 to wrap to -128 before Maximum runs.
+    const auto needs_byte_boundary = [](const Node& op) {
+        return wrapsSignedByte(op.getAlgorithm()) && op.getOriginalInputPrecisionAtPort(0) == ov::element::i8;
+    };
+    if (needs_byte_boundary(*this) || needs_byte_boundary(*node)) {
         return false;
     }
 #endif
@@ -1148,8 +1161,9 @@ bool Eltwise::canFuseParent(const NodePtr& parentNode) const {
     if (parentNode->getType() != Type::Convert) {
         return false;
     }
-    // Preserve an explicit input conversion before selecting the signed unary execution precision.
-    if (isWrappingUnary(*this)) {
+    // Fusion selects execution precision from the input before Convert. For example,
+    // Abs(Convert(i32 -> f16)) must take the absolute value after rounding to f16.
+    if (isWrappingUnary(*this) || isWrappingUnary(getAlgorithm(), parentNode->getOriginalInputPrecisionAtPort(0))) {
         return false;
     }
     const auto& input_precisions = parentNode->getOriginalInputPrecisions();
@@ -1173,7 +1187,8 @@ bool Eltwise::canFuseParent(const NodePtr& parentNode) const {
 
 bool Eltwise::canFuseConvert(const NodePtr& convertNode) {
 #if defined(OPENVINO_ARCH_ARM64)
-    if (isWrappingUnary(*this) && getOriginalOutputPrecisionAtPort(0) == ov::element::i8) {
+    // Preserve i8 wrapping and keep i32 conversions out of the integer JIT store.
+    if (isWrappingUnary(*this)) {
         return false;
     }
 #endif

@@ -29,6 +29,18 @@
 #include "snippets/utils/utils.hpp"
 #include "transformations/utils/utils.hpp"
 
+namespace {
+std::shared_ptr<ov::Node> restore_precision(const ov::Output<ov::Node>& output, const ov::element::Type& type) {
+    const auto src = output.get_element_type();
+    // Negative can be lowered to Multiply by -1. Clamp and other producers retain saturation.
+    if (src.is_integral_number() && type.is_integral_number() && type.is_signed() && src.bitwidth() > type.bitwidth() &&
+        ov::is_type_any_of<ov::opset1::Abs, ov::opset1::Negative, ov::opset1::Multiply>(output.get_node())) {
+        return std::make_shared<ov::snippets::op::ConvertTruncation>(output, type);
+    }
+    return std::make_shared<ov::snippets::op::ConvertSaturation>(output, type);
+}
+}  // namespace
+
 ov::snippets::pass::PropagatePrecision::PropagatePrecision(const std::shared_ptr<const TargetMachine>& target_machine)
     : target_machine(target_machine) {}
 
@@ -179,13 +191,7 @@ bool ov::snippets::pass::PropagatePrecision::run_on_model(const std::shared_ptr<
         const auto expected_type = result_type.second;
         if (actual_type != result_type.second) {
             was_updated = true;
-            std::shared_ptr<ov::Node> convert;
-            if (actual_type.is_integral_number() && expected_type.is_integral_number() &&
-                actual_type.bitwidth() > expected_type.bitwidth()) {
-                convert = std::make_shared<ov::snippets::op::ConvertTruncation>(result->input_value(0), expected_type);
-            } else {
-                convert = std::make_shared<ov::snippets::op::ConvertSaturation>(result->input_value(0), expected_type);
-            }
+            auto convert = restore_precision(result->input_value(0), expected_type);
             copy_runtime_info(result->get_input_node_shared_ptr(0), convert);
             result->set_argument(0, convert);
         }
@@ -227,15 +233,7 @@ bool ov::snippets::pass::PropagatePrecision::validate_and_infer_types_and_restor
 
         if (output.get_element_type() != op_output_types[i]) {
             was_updated = true;
-            std::shared_ptr<ov::Node> convert;
-            const auto src_type = output.get_element_type();
-            const auto dst_type = op_output_types[i];
-            if (src_type.is_integral_number() && dst_type.is_integral_number() &&
-                src_type.bitwidth() > dst_type.bitwidth()) {
-                convert = std::make_shared<ov::snippets::op::ConvertTruncation>(output, dst_type);
-            } else {
-                convert = std::make_shared<ov::snippets::op::ConvertSaturation>(output, dst_type);
-            }
+            auto convert = restore_precision(output, op_output_types[i]);
             copy_runtime_info(output.get_node_shared_ptr(), convert);
 
             for (const auto& input : output.get_target_inputs()) {

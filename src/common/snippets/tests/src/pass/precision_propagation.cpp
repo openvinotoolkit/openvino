@@ -6,13 +6,14 @@
 
 #include <gtest/gtest.h>
 
+#include "common_test_utils/common_utils.hpp"
 #include "openvino/opsets/opset1.hpp"
+#include "precision_propagation.hpp"
 #include "snippets/lowered/expression.hpp"
-#include "snippets/pass/propagate_precision.hpp"
 #include "snippets/op/convert_saturation.hpp"
 #include "snippets/op/convert_truncation.hpp"
-#include "common_test_utils/common_utils.hpp"
-#include "precision_propagation.hpp"
+#include "snippets/op/result.hpp"
+#include "snippets/pass/propagate_precision.hpp"
 
 namespace ov {
 namespace test {
@@ -38,8 +39,54 @@ public:
             [](const std::shared_ptr<ov::Node>& n) { return std::set<std::vector<element::Type>>{};} };
         jitters[ov::snippets::op::ConvertSaturation::get_type_info_static()] = default_jitter;
         jitters[ov::snippets::op::ConvertTruncation::get_type_info_static()] = default_jitter;
+        for (const auto& type : {op::v0::Abs::get_type_info_static(),
+                                 op::v0::Negative::get_type_info_static(),
+                                 op::v0::Clamp::get_type_info_static(),
+                                 op::v1::Multiply::get_type_info_static()}) {
+            jitters[type] = {default_jitter.first, [](const std::shared_ptr<ov::Node>& node) {
+                                 return std::set<std::vector<element::Type>>{
+                                     std::vector<element::Type>(node->get_input_size(), element::i32)};
+                             }};
+        }
     }
 };
+
+TEST(PropagatePrecision, RestoreSignedByteAfterWidening) {
+    using Precisions = std::set<std::vector<element::Type>>;
+    const auto target = std::make_shared<DummyPrecisionPropagationTargetMachine>(Precisions{}, Precisions{});
+    const auto input = std::make_shared<op::v0::Parameter>(element::i8, Shape{1});
+    const auto minus_one = op::v0::Constant::create(element::i8, Shape{}, {-1});
+    const auto abs = std::make_shared<op::v0::Abs>(input);
+    const auto neg = std::make_shared<op::v0::Negative>(input);
+    const auto mul = std::make_shared<op::v1::Multiply>(input, minus_one);
+    const auto clamp = std::make_shared<op::v0::Clamp>(input, 200, 300);
+    ResultVector results;
+    for (const auto& output : OutputVector{abs, neg, mul, clamp}) {
+        results.push_back(std::make_shared<ov::snippets::op::Result>(output));
+    }
+    const auto model = std::make_shared<Model>(results, ParameterVector{input});
+
+    ov::snippets::pass::PropagatePrecision pass(target);
+    for (int iteration = 0; iteration < 2; ++iteration) {
+        SCOPED_TRACE(iteration);
+        pass.run_on_model(model);
+        model->validate_nodes_and_infer_types();
+        for (const auto& result : results) {
+            const auto convert = result->get_input_node_shared_ptr(0);
+            ASSERT_EQ(convert->get_input_size(), 1u);
+            const auto producer = convert->get_input_node_shared_ptr(0);
+            SCOPED_TRACE(producer->get_type_name());
+            EXPECT_EQ(convert->get_input_element_type(0), element::i32);
+            EXPECT_EQ(convert->get_output_element_type(0), element::i8);
+            if (producer == clamp) {
+                // Clamp(0, 200, 300) must narrow to 127. Truncation would produce -56.
+                EXPECT_TRUE(ov::is_type<ov::snippets::op::ConvertSaturation>(convert));
+            } else {
+                EXPECT_TRUE(ov::is_type<ov::snippets::op::ConvertTruncation>(convert));
+            }
+        }
+    }
+}
 
 } // namespace
 
