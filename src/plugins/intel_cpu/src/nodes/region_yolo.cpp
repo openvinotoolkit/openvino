@@ -2,9 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include "region_yolo.h"
+#include "openvino/op/region_yolo.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cassert>
 #include <cmath>
 #include <cstddef>
@@ -24,11 +25,10 @@
 #include "openvino/core/node.hpp"
 #include "openvino/core/type.hpp"
 #include "openvino/core/type/element_type.hpp"
-#include "openvino/op/region_yolo.hpp"
 #include "openvino/runtime/system_conf.hpp"
+#include "region_yolo.h"
 #include "shape_inference/shape_inference_cpu.hpp"
 #include "utils/bfloat16.hpp"
-#include "utils/cpp/bit_cast.hpp"
 #include "utils/general_utils.h"
 
 #if defined(OPENVINO_ARCH_X86) || defined(OPENVINO_ARCH_X86_64)
@@ -377,7 +377,7 @@ void RegionYolo::createPrimitive() {
 }
 
 inline float RegionYolo::logistic_scalar(float src) {
-    int sign = ov::intel_cpu::bit_cast<int>(src) >> 31;
+    int sign = std::bit_cast<int>(src) >> 31;
     if (sign == 0) {
         src *= -1;
     }
