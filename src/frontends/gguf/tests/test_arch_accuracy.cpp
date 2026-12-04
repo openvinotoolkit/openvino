@@ -1528,9 +1528,14 @@ TEST(GGUFMultimodalBackboneAdaptation, Qwen4ExpEmbedsModelConvertsToPagedAttenti
     ov::Core core;
     const auto supported = core.query_model(model, "CPU");
     bool cpu_sparse = true;
-    for (const auto& node : model->get_ops())
-        if (ov::is_type<ov::op::v17::SparseAttention>(node) && !supported.count(node->get_friendly_name()))
-            cpu_sparse = false;
+    size_t sparse = 0;
+    for (const auto& node : model->get_ops()) {
+        if (!ov::is_type<ov::op::v17::SparseAttention>(node))
+            continue;
+        ++sparse;
+        cpu_sparse &= supported.count(node->get_friendly_name()) > 0;
+    }
+    ASSERT_GT(sparse, 0);
     ASSERT_NO_THROW(ov::pass::SDPAToPagedAttention().run_on_model(model));
     size_t paged = 0;
     for (const auto& node : model->get_ops()) {
@@ -1544,7 +1549,7 @@ TEST(GGUFMultimodalBackboneAdaptation, Qwen4ExpEmbedsModelConvertsToPagedAttenti
             EXPECT_TRUE(shape[1].is_static()) << input << " " << shape;
         }
     }
-    EXPECT_EQ(paged, 2);
+    EXPECT_EQ(paged, sparse);
     if (!cpu_sparse)
         GTEST_SKIP() << "The CPU plugin does not support SparseAttention";
     EXPECT_NO_THROW(core.compile_model(model, "CPU"));
