@@ -339,3 +339,152 @@ TEST_F(TypePropReverseSequenceV0Test, data_shape_and_sequence_interval_dim_with_
     EXPECT_THAT(get_shape_symbols(op->get_output_partial_shape(0)),
                 ElementsAre(data_symbols[0], data_symbols[1], data_symbols[2]));
 }
+
+TEST_F(TypePropReverseSequenceV0Test, dynamic_data_input_dynamic_rank_valid_axes) {
+    auto data = std::make_shared<Parameter>(element::f32, PartialShape::dynamic());
+    auto seq_lengths = std::make_shared<Parameter>(element::i32, PartialShape{4});
+    auto op = make_op(data, seq_lengths, 2, 3);
+
+    EXPECT_EQ(op->get_batch_axis(), 2);
+    EXPECT_EQ(op->get_sequence_axis(), 3);
+    EXPECT_EQ(op->get_origin_batch_axis(), 2);
+    EXPECT_EQ(op->get_origin_sequence_axis(), 3);
+}
+
+TEST_F(TypePropReverseSequenceV0Test, dynamic_data_input_dynamic_rank_negative_batch_axis) {
+    auto data = std::make_shared<Parameter>(element::f32, PartialShape::dynamic());
+    auto seq_lengths = std::make_shared<Parameter>(element::i32, PartialShape{4});
+    auto op = make_op(data, seq_lengths, -1, 0);
+
+    EXPECT_EQ(op->get_origin_batch_axis(), -1);
+    EXPECT_EQ(op->get_origin_sequence_axis(), 0);
+    EXPECT_EQ(op->get_sequence_axis(), 0);
+
+    // Querying normalized batch axis without static rank throws
+    OV_EXPECT_THROW(op->get_batch_axis(), NodeValidationFailure, HasSubstr("Normalized batch axis is unknown"));
+
+    // Revalidating with static rank normalizes the negative batch axis (-1 on rank 3 -> axis 2)
+    // Dimension 2 must match seq_lengths size (4)
+    data->set_partial_shape(PartialShape{3, 5, 4});
+    data->validate_and_infer_types();
+    op->validate_and_infer_types();
+
+    EXPECT_EQ(op->get_batch_axis(), 2);
+    EXPECT_EQ(op->get_origin_batch_axis(), -1);
+    EXPECT_EQ(op->get_sequence_axis(), 0);
+    EXPECT_EQ(op->get_output_partial_shape(0), (PartialShape{3, 5, 4}));
+}
+
+TEST_F(TypePropReverseSequenceV0Test, dynamic_data_input_dynamic_to_static_rank_invalid_negative_batch_axis) {
+    auto data = std::make_shared<Parameter>(element::f32, PartialShape::dynamic());
+    auto seq_lengths = std::make_shared<Parameter>(element::i32, PartialShape{4});
+    auto op = make_op(data, seq_lengths, -10, 0);
+
+    EXPECT_EQ(op->get_origin_batch_axis(), -10);
+
+    // Transition to static rank 3 where -10 is out of bounds [-3, 2]
+    data->set_partial_shape(PartialShape{3, 4, 5});
+    data->validate_and_infer_types();
+    OV_EXPECT_THROW(op->validate_and_infer_types(),
+                    AssertFailure,
+                    HasSubstr("Axis -10 out of the tensor rank range [-3, 2]"));
+}
+
+TEST_F(TypePropReverseSequenceV0Test, dynamic_data_input_dynamic_rank_set_axes_and_validate) {
+    auto data = std::make_shared<Parameter>(element::f32, PartialShape::dynamic());
+    auto seq_lengths = std::make_shared<Parameter>(element::i32, PartialShape{4});
+    auto op = make_op(data, seq_lengths, 0, 1);
+
+    op->set_batch_axis(2);
+    op->set_sequence_axis(3);
+    op->validate_and_infer_types();
+    EXPECT_EQ(op->get_batch_axis(), 2);
+    EXPECT_EQ(op->get_sequence_axis(), 3);
+    EXPECT_EQ(op->get_origin_batch_axis(), 2);
+    EXPECT_EQ(op->get_origin_sequence_axis(), 3);
+
+    op->set_batch_axis(-1);
+    op->validate_and_infer_types();
+    EXPECT_EQ(op->get_origin_batch_axis(), -1);
+    OV_EXPECT_THROW(op->get_batch_axis(), NodeValidationFailure, HasSubstr("Normalized batch axis is unknown"));
+
+    op->set_sequence_axis(-1);
+    EXPECT_EQ(op->get_origin_sequence_axis(), -1);
+    OV_EXPECT_THROW(op->validate_and_infer_types(),
+                    NodeValidationFailure,
+                    HasSubstr("Rank must be static in order to normalize negative axis: -1"));
+}
+
+TEST(type_prop, reverse_sequence_static_data_dynamic_seq_lengths_invalid_batch_axis) {
+    auto data = std::make_shared<Parameter>(element::f32, PartialShape{4, 3, 2});
+    auto seq_lengths = std::make_shared<Parameter>(element::i32, PartialShape::dynamic());
+
+    OV_EXPECT_THROW(auto op = std::make_shared<op::v0::ReverseSequence>(data, seq_lengths, 10, 1),
+                    AssertFailure,
+                    HasSubstr("Axis 10 out of the tensor rank range [-3, 2]"));
+}
+
+TEST_F(TypePropReverseSequenceV0Test, revalidation_after_rank_change_updates_normalized_axes) {
+    auto data = std::make_shared<Parameter>(element::f32, PartialShape{4, 3, 2});
+    auto seq_lengths = std::make_shared<Parameter>(element::i32, PartialShape{2});
+    auto op = make_op(data, seq_lengths, -1, -2);
+
+    EXPECT_EQ(op->get_batch_axis(), 2);
+    EXPECT_EQ(op->get_sequence_axis(), 1);
+    EXPECT_EQ(op->get_origin_batch_axis(), -1);
+    EXPECT_EQ(op->get_origin_sequence_axis(), -2);
+
+    // Increase rank from 3 to 4 and revalidate
+    data->set_partial_shape(PartialShape{5, 4, 3, 2});
+    data->validate_and_infer_types();
+    op->validate_and_infer_types();
+    EXPECT_EQ(op->get_batch_axis(), 3);
+    EXPECT_EQ(op->get_sequence_axis(), 2);
+    EXPECT_EQ(op->get_origin_batch_axis(), -1);
+    EXPECT_EQ(op->get_origin_sequence_axis(), -2);
+
+    // Out-of-bounds sequence axis is rejected during node validation
+    op->set_sequence_axis(10);
+    EXPECT_EQ(op->get_origin_sequence_axis(), 10);
+    OV_EXPECT_THROW(op->validate_and_infer_types(),
+                    AssertFailure,
+                    HasSubstr("Axis 10 out of the tensor rank range [-4, 3]"));
+}
+
+TEST_F(TypePropReverseSequenceV0Test, default_ctor_set_axes_before_inputs) {
+    auto op = make_op();
+    op->set_batch_axis(-1);
+    op->set_sequence_axis(2);
+    EXPECT_EQ(op->get_origin_batch_axis(), -1);
+    EXPECT_EQ(op->get_origin_sequence_axis(), 2);
+    OV_EXPECT_THROW(op->get_batch_axis(), NodeValidationFailure, HasSubstr("Normalized batch axis is unknown"));
+
+    // Attaching inputs with static rank 3 and validating normalizes both axes
+    auto data = std::make_shared<Parameter>(element::f32, PartialShape{4, 3, 2});
+    auto seq_lengths = std::make_shared<Parameter>(element::i32, PartialShape{2});
+    op->set_arguments(OutputVector{data, seq_lengths});
+    op->validate_and_infer_types();
+
+    EXPECT_EQ(op->get_batch_axis(), 2);
+    EXPECT_EQ(op->get_sequence_axis(), 2);
+    EXPECT_EQ(op->get_origin_batch_axis(), -1);
+    EXPECT_EQ(op->get_origin_sequence_axis(), 2);
+}
+
+TEST_F(TypePropReverseSequenceV0Test, revalidation_dynamic_to_static_rank) {
+    auto data = std::make_shared<Parameter>(element::f32, PartialShape::dynamic());
+    auto seq_lengths = std::make_shared<Parameter>(element::i32, PartialShape{3});
+    auto op = make_op(data, seq_lengths, 0, 1);
+
+    EXPECT_EQ(op->get_batch_axis(), 0);
+    EXPECT_EQ(op->get_sequence_axis(), 1);
+
+    // Revalidate with static shape
+    data->set_partial_shape(PartialShape{3, 4, 5});
+    data->validate_and_infer_types();
+    op->validate_and_infer_types();
+
+    EXPECT_EQ(op->get_output_partial_shape(0), (PartialShape{3, 4, 5}));
+    EXPECT_EQ(op->get_batch_axis(), 0);
+    EXPECT_EQ(op->get_sequence_axis(), 1);
+}
