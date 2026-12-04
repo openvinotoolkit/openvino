@@ -4,6 +4,7 @@
 
 #include <gtest/gtest.h>
 
+#include <cstring>
 #include <memory>
 #include <ranges>
 #include <sstream>
@@ -634,13 +635,11 @@ std::shared_ptr<ov::npuw::CompiledModel> make_block_kv_hfa_model(std::shared_ptr
     return compiled;
 }
 
-TEST(CompiledModelOrcImportValidationTest, BlockKvHfaLogicalInputsSurviveExportImport) {
+// IPlugin keeps only a weak reference to its core, so the caller must hold the returned core.
+std::pair<std::shared_ptr<testing::NiceMock<ov::MockICore>>, std::shared_ptr<TestPlugin>>
+make_block_kv_hfa_import_plugin() {
     auto core = std::make_shared<testing::NiceMock<ov::MockICore>>();
     auto plugin = make_test_plugin(core);
-    auto compiled = make_block_kv_hfa_model(plugin);
-    compiled->m_dev_list = {"CPU"};
-    compiled->m_cfg.update({{"NPUW_DEVICES", "CPU"}});
-
     std::weak_ptr<const ov::IPlugin> weak_plugin = plugin;
     ON_CALL(*core, import_model(testing::An<std::istream&>(), testing::An<const std::string&>(), testing::_))
         .WillByDefault([weak_plugin](std::istream&, const std::string&, const ov::AnyMap&) {
@@ -648,6 +647,14 @@ TEST(CompiledModelOrcImportValidationTest, BlockKvHfaLogicalInputsSurviveExportI
                 std::make_shared<FakeSubCompiledModel>(make_simple_model("imported_tile", hfa_tile_inputs),
                                                        weak_plugin.lock())};
         });
+    return {core, plugin};
+}
+
+TEST(CompiledModelOrcImportValidationTest, BlockKvHfaLogicalInputsSurviveExportImport) {
+    auto [core, plugin] = make_block_kv_hfa_import_plugin();
+    auto compiled = make_block_kv_hfa_model(plugin);
+    compiled->m_dev_list = {"CPU"};
+    compiled->m_cfg.update({{"NPUW_DEVICES", "CPU"}});
 
     std::stringstream blob;
     compiled->export_model(blob);
@@ -661,6 +668,76 @@ TEST(CompiledModelOrcImportValidationTest, BlockKvHfaLogicalInputsSurviveExportI
     EXPECT_EQ(imported_hfa->_sdpa_attention_info._sdpa_indices.past_key_blocks, (std::vector<std::size_t>{0u, 2u}));
     EXPECT_EQ(imported_hfa->_sdpa_attention_info._sdpa_indices.past_value_blocks, (std::vector<std::size_t>{1u, 3u}));
     EXPECT_TRUE(imported_hfa->is_valid());
+}
+
+TEST(CompiledModelOrcImportValidationTest, RejectsBlockKvHfaClosureBeyondTileInputs) {
+    for (const auto submodel_idx : {0u, 1u}) {
+        for (const auto param_base : {hfa_tile_inputs - 1u, hfa_logical_inputs}) {
+            SCOPED_TRACE(testing::Message() << "submodel: " << submodel_idx << ", param_base: " << param_base);
+            auto compiled = make_block_kv_hfa_model();
+            auto& desc = compiled->m_compiled_submodels[submodel_idx];
+            desc.param_base = param_base;
+            desc.closure.get().closure.resize(2u);
+
+            EXPECT_THROW(ov::npuw::validate_submodel_indices(desc.host_gather,
+                                                             desc.quant_unpack_gather,
+                                                             desc.param_base,
+                                                             desc.closure.get().closure.size(),
+                                                             true,
+                                                             hfa_tile_inputs,
+                                                             true),
+                         ov::Exception);
+            expect_validation_throw_contains(compiled,
+                                             "m_compiled_submodels[" + std::to_string(submodel_idx) + "].param_base");
+        }
+    }
+}
+
+TEST(CompiledModelOrcImportValidationTest, ImportRejectsBlockKvHfaClosureBeyondTileInputs) {
+    for (const auto submodel_idx : {0u, 1u}) {
+        SCOPED_TRACE(submodel_idx);
+        auto [core, plugin] = make_block_kv_hfa_import_plugin();
+        auto compiled = make_block_kv_hfa_model(plugin);
+        compiled->m_dev_list = {"CPU"};
+        compiled->m_cfg.update({{"NPUW_DEVICES", "CPU"}});
+        compiled->m_compiled_submodels.front().forced_to_fcall = true;
+        auto& desc = compiled->m_compiled_submodels[submodel_idx];
+        desc.param_base = hfa_tile_inputs - 1u;
+        auto& closure = desc.closure.get();
+        closure.closure = {ov::Tensor(ov::element::f32, ov::Shape{1u})};
+        closure.closure_uid = {-1};
+        closure.is_remote = {false};
+
+        std::stringstream blob;
+        ASSERT_NO_THROW(compiled->export_model(blob));
+        auto root = ov::npuw::orc::read_file(blob);
+        auto& payload = root.children.at(submodel_idx + 1u).payload;
+        auto reader = ov::npuw::s11n::Stream::memory_reader(payload.data(), payload.size());
+        std::size_t device_index = 0u;
+        bool has_compiled_model = false;
+        reader & device_index & has_compiled_model;
+        if (has_compiled_model) {
+            std::string model_blob;
+            reader & model_blob;
+        }
+        std::optional<std::size_t> replaced_by;
+        reader & replaced_by;
+        const auto param_base_offset = payload.size() - reader.remaining();
+        std::size_t param_base = 0u;
+        reader & param_base;
+        ASSERT_EQ(param_base, hfa_tile_inputs - 1u);
+        // Corrupt an otherwise in-bounds CPU closure without invoking export-time validation.
+        std::memcpy(payload.data() + param_base_offset, &hfa_logical_inputs, sizeof(hfa_logical_inputs));
+
+        std::stringstream malformed_blob;
+        ov::npuw::orc::write_file(malformed_blob, root, ov::npuw::orc::schema_npuw::NPUW_ORC_PARTITIONED_SCHEMA);
+        try {
+            ov::npuw::CompiledModel::import_model(malformed_blob, plugin, {});
+            FAIL() << "Expected import to reject an out-of-bounds HFA closure";
+        } catch (const ov::Exception& ex) {
+            EXPECT_NE(std::string(ex.what()).find("param_base"), std::string::npos) << ex.what();
+        }
+    }
 }
 
 TEST(CompiledModelOrcImportValidationTest, RejectsBlockKvHfaSpatialParamIdxAtTileInputCount) {

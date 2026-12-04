@@ -1160,7 +1160,8 @@ void ov::npuw::validate_submodel_indices(const Subgraph::Gather& host_gather,
     check_input_idx(quant_unpack_gather.idx_idx, "quant_unpack_gather.idx_idx");
 
     // HFA with block or quantized KV has more function params than its tile model's inputs.
-    if (!skip_param_base_bound_check) {
+    // Closure entries are still bound to physical tile ports at param_base + cidx.
+    if (!skip_param_base_bound_check || closure_size != 0u) {
         OPENVINO_ASSERT(param_base <= n_model_inputs && closure_size <= n_model_inputs - param_base,
                         "NPUW routing: param_base (",
                         param_base,
