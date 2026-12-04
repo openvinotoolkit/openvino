@@ -102,7 +102,7 @@ static std::optional<QuantLayout> gguf_component_layout(uint32_t type, bool symm
     case GGUF_TYPE_Q1_0:
         return QuantLayout{ov::element::u1, 1, ov::element::f16, 128, symmetric};
     case GGUF_TYPE_Q3_K:
-        return QuantLayout{ov::element::i4, 1, ov::element::f16, 16, symmetric};
+        return QuantLayout{ov::element::u3, 1, ov::element::f16, 16, symmetric};
     case GGUF_TYPE_Q5_0:
     case GGUF_TYPE_Q8_0:
     case GGUF_TYPE_Q8_1:
@@ -136,6 +136,8 @@ static std::optional<QuantLayout> gguf_component_layout(uint32_t type, bool symm
 
 std::optional<QuantLayout> quant_layout(uint32_t type, const std::string& source_name) {
     auto layout = gguf_component_layout(type, type == GGUF_TYPE_Q5_K && native_q5_k_is_symmetric(source_name));
+    if (type == GGUF_TYPE_Q3_K && q3_k_keeps_i4(source_name))
+        layout->weight_type = ov::element::i4;
     if (layout && layout->asymmetric)
         layout->zero_point_type = gguf_zero_point_type(source_name, static_cast<GgufTensorType>(type));
     return layout;
@@ -245,7 +247,7 @@ WeightFormat get_weight_format(GgufTensorType qtype) {
     case GGUF_TYPE_Q4_0:
         return {FillKind::SYMMETRIC, 32, ov::element::i4};
     case GGUF_TYPE_Q3_K:
-        return {FillKind::SYMMETRIC, 16, ov::element::i4};
+        return {FillKind::SYMMETRIC, 16, ov::element::u3};
     case GGUF_TYPE_Q5_0:
     case GGUF_TYPE_Q8_0:
     case GGUF_TYPE_Q8_1:
@@ -283,6 +285,9 @@ WeightFormat get_weight_format(GgufTensorType qtype,
                                const ov::Tensor& zero_point,
                                const std::string& name) {
     const auto format = get_weight_format(qtype);
+    if (qtype == GGUF_TYPE_Q3_K && weight.get_element_type() == ov::element::i4) {
+        return {FillKind::SYMMETRIC, 16, ov::element::i4};
+    }
     if (qtype != GGUF_TYPE_Q5_K) {
         return format;
     }
@@ -330,7 +335,8 @@ std::shared_ptr<ov::Node> make_compressed(const WeightTensors& tensors, ov::elem
     // Tensor copies share their shape metadata. View each buffer through a Constant
     // without reshaping the caller's tensors: tied K/V projections reuse them.
     auto scales_node = make_shared_constant(tensors.scales.get_element_type(), scale_shape, tensors.scales);
-    auto zp_node = tensors.zero_point
+    auto zp_node = et == ov::element::u3 ? ov::op::v0::Constant::create(ov::element::u8, {}, {4})
+                   : tensors.zero_point
                        ? make_shared_constant(tensors.zero_point.get_element_type(), scale_shape, tensors.zero_point)
                        : nullptr;
     if (et == ov::element::u2 && tensors.zero_point) {
@@ -565,8 +571,8 @@ std::shared_ptr<ov::Node> make_weight_node(const WeightTensors& tensors,
         //    compressed FullyConnected anyway, so the exact f32 form costs nothing.
         // The 2-bit formats (Q2_K/Q2_0) always stay on the decomposition.
         const bool fractional_zp = tensors.zero_point && tensors.zero_point.get_element_type() == ov::element::f16;
-        const bool explicit_f32 =
-            qtype == GGUF_TYPE_Q6_K || qtype == GGUF_TYPE_Q8_1 || (fractional_zp && node_et.bitwidth() >= 4);
+        const bool explicit_f32 = node_et == ov::element::u3 || qtype == GGUF_TYPE_Q6_K || qtype == GGUF_TYPE_Q8_1 ||
+                                  (fractional_zp && node_et.bitwidth() >= 4);
         node = make_compressed(tensors, node_et, explicit_f32);
     }
     node->set_friendly_name(name);

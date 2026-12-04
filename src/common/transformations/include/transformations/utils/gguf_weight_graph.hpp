@@ -78,6 +78,10 @@ struct WeightFormat {
     }
 };
 
+inline bool q3_k_keeps_i4(const std::string& name) {
+    return name.find("token_embd") != std::string::npos;
+}
+
 OPENVINO_API WeightFormat get_weight_format(GgufTensorType qtype);
 
 // Build a Constant with an explicit shape wrapping `weight`'s bytes (no copy: the Tensor is held

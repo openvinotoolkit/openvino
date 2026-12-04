@@ -2,11 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-// Weight node construction for the native GGUF path. Quantized weights become a
-// low-bitness compressed decompression subgraph (u4 for 4-bit, u8 for 8-bit; OpenVINO
-// supports every GGUF bitness used here except 3-bit). Adapted from the genai gguf_utils
-// make_int4/int8_weights helpers, working from the parser's compressed tensors
-// (.weight u32-packed + .scales f16 + .biases f16).
+// Weight node construction and decompression for native and supplied-cgraph GGUF weights.
 
 #include "weights.hpp"
 #include "transformations/common_optimizations/convert_gguf_weights.hpp"
@@ -107,7 +103,7 @@ void dequant_extracted_row_to_f32(const WeightTensors& tensors, size_t r, size_t
             }
         } else {
             // u32-packed 4-bit, 8 nibbles per u32. With a zero-point (Q4_1/Q4_K) the nibbles are
-            // unsigned u4; without one (Q4_0 XOR-encoded, Q3_K centered) they are signed i4.
+            // unsigned u4; without one (Q4_0 XOR-encoded) they are signed i4.
             const auto* packed = static_cast<const uint32_t*>(weight.data()) + r * (cols / 8) + (g * group) / 8;
             for (size_t k = 0; k < group; ++k) {
                 const int nib = static_cast<int>((packed[k / 8] >> ((k % 8) * 4)) & 0xF);
@@ -143,7 +139,7 @@ std::shared_ptr<ov::Node> requantize_extracted_q8_0_channelwise(const WeightTens
 // Decide whether a weight is requantized to Q8_0_C, mirroring llama.cpp's
 // ggml_openvino_get_requant_type for the CPU/GPU (non-NPU) path.
 bool needs_q8_0_c_requant(const std::string& name, GgufTensorType qtype) {
-    return qtype != GGUF_TYPE_Q1_0 && qtype != GGUF_TYPE_Q8_1 &&
+    return qtype != GGUF_TYPE_Q1_0 && qtype != GGUF_TYPE_Q3_K && qtype != GGUF_TYPE_Q8_1 &&
            (is_embedding_or_output(name) || qtype == GGUF_TYPE_Q5_K);
 }
 
@@ -282,7 +278,9 @@ std::shared_ptr<ov::Node> make_weight_node(const ov::Tensor& data,
         return build_q8_0_c_node(rq_weights, rq_scales, rows, cols);
     }
 
-    const auto format = get_weight_format(qtype);
+    const auto format = qtype == GGUF_TYPE_Q3_K && q3_k_keeps_i4(name)
+                            ? WeightFormat{FillKind::SYMMETRIC, 16, ov::element::i4}
+                            : get_weight_format(qtype);
     switch (format.fill) {
     case FillKind::MXFP4: {
         // 2D here means a bare MXFP4 tensor from the llama.cpp cgraph path (e.g. test-backend-ops

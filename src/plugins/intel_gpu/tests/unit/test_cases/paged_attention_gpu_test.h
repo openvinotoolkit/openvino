@@ -2374,14 +2374,21 @@ public:
             mismatch_count = stats.mismatch_count;
 
             // Print detailed statistics on failure
-            if (mismatch_count > int(data_output_mem->count() * 0.04)) {
+            if (stats.actual_nan_count > 0 || stats.actual_inf_count > 0 || stats.expected_nan_count > 0 || stats.expected_inf_count > 0 ||
+                mismatch_count > int(data_output_mem->count() * 0.04)) {
                 print_xattention_error_details(stats, mem_ptr.data(), std::get<0>(ref_data), num_heads, head_size, tolerance);
             }
+            ASSERT_EQ(stats.actual_nan_count + stats.actual_inf_count, 0)
+                << "Non-finite output detected (NaN=" << stats.actual_nan_count << ", Inf=" << stats.actual_inf_count << ")";
+            ASSERT_EQ(stats.expected_nan_count + stats.expected_inf_count, 0)
+                << "Non-finite reference detected (NaN=" << stats.expected_nan_count << ", Inf=" << stats.expected_inf_count << ")";
 #else
             // Simple counting when verbose debug is disabled
             for (size_t i = 0; i < data_output_mem->count(); i++) {
                 float actual = static_cast<float>(mem_ptr[i]);
                 float expected = static_cast<float>(std::get<0>(ref_data)[i]);
+                ASSERT_TRUE(std::isfinite(actual)) << "Non-finite output at index=" << i << " (actual=" << actual << ", expected=" << expected << ")";
+                ASSERT_TRUE(std::isfinite(expected)) << "Non-finite reference at index=" << i << " (actual=" << actual << ", expected=" << expected << ")";
                 float error = std::fabs(actual - expected);
                 if (error > tolerance) {
                     mismatch_count++;
@@ -2397,7 +2404,12 @@ public:
             cldnn::mem_lock<ov::float16, cldnn::mem_lock_type::read> mem_ptr(scores_output_mem, tests::get_test_stream());
             int mismatch_count = 0;
             for (size_t i = 0; i < scores_output_mem->count(); i++) {
-                if (std::fabs(static_cast<float>(mem_ptr[i]) - static_cast<float>(std::get<1>(ref_data)[i])) > tolerance) {
+                float actual = static_cast<float>(mem_ptr[i]);
+                float expected = static_cast<float>(std::get<1>(ref_data)[i]);
+                ASSERT_TRUE(std::isfinite(actual)) << "Non-finite score output at index=" << i << " (actual=" << actual << ", expected=" << expected << ")";
+                ASSERT_TRUE(std::isfinite(expected)) << "Non-finite score reference at index=" << i << " (actual=" << actual << ", expected=" << expected
+                                                     << ")";
+                if (std::fabs(actual - expected) > tolerance) {
                     mismatch_count++;
                 }
             }
@@ -2816,14 +2828,16 @@ private:
                 stats.large_error_count++;
             }
 
-            if (error > tolerance) {
+            if (!std::isfinite(actual) || !std::isfinite(expected) || error > tolerance) {
                 if (!stats.found_first) {
                     stats.first_mismatch_idx = i;
                     stats.first_mismatch_actual = actual;
                     stats.first_mismatch_expected = expected;
                     stats.found_first = true;
                 }
-                stats.avg_mismatch_error += error;
+                if (std::isfinite(error)) {
+                    stats.avg_mismatch_error += error;
+                }
                 stats.mismatch_count++;
             }
         }
