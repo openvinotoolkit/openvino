@@ -182,6 +182,24 @@ void expect_validation_throw_contains(const std::shared_ptr<ov::npuw::CompiledMo
     }
 }
 
+TEST(CompiledModelOrcImportValidationTest, PhaseZeroExportOmitsNewBankVersionProperty) {
+    auto compiled = make_compiled_model_with_input_link({0u, 0u});
+    compiled->m_cfg.update({{"NPUW_ENSURE_COMPATIBILITY", "YES"}, {"NPUW_BANK_COMPATIBILITY_VERSION", "0"}});
+    std::stringstream blob;
+    compiled->export_model(blob);
+    EXPECT_NE(blob.str().find("NPUW_ENSURE_COMPATIBILITY"), std::string::npos);
+    EXPECT_EQ(blob.str().find("NPUW_BANK_COMPATIBILITY_VERSION"), std::string::npos);
+    EXPECT_TRUE(compiled->m_cfg.has<::intel_npu::NPUW_BANK_COMPATIBILITY_VERSION>());
+}
+
+TEST(CompiledModelOrcImportValidationTest, NonPhaseZeroExportRetainsBankVersionProperty) {
+    auto compiled = make_compiled_model_with_input_link({0u, 0u});
+    compiled->m_cfg.update({{"NPUW_BANK_COMPATIBILITY_VERSION", "0"}});
+    std::stringstream blob;
+    compiled->export_model(blob);
+    EXPECT_NE(blob.str().find("NPUW_BANK_COMPATIBILITY_VERSION"), std::string::npos);
+}
+
 TEST(CompiledModelOrcImportValidationTest, AcceptsNoLinkInputRouting) {
     auto compiled = make_compiled_model_with_input_link(ov::npuw::CompiledModel::NO_LINK);
     add_fake_submodel(compiled);

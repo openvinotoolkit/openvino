@@ -514,6 +514,8 @@ ov::npuw::CompiledModel::CompiledModel(const std::shared_ptr<ov::Model>& model,
 
     m_cfg.parseEnvVars();
     m_cfg.update(any_copy(npuw_props));
+    weights::Bank::serialization_version(m_cfg.get<::intel_npu::NPUW_BANK_COMPATIBILITY_VERSION>(),
+                                         m_cfg.get<::intel_npu::NPUW_ENSURE_COMPATIBILITY>());
 
     const std::string dev_list_str = m_cfg.get<::intel_npu::NPUW_DEVICES>();
     m_dev_list = ov::DeviceIDParser::get_hetero_devices(dev_list_str);
@@ -1507,6 +1509,14 @@ void ov::npuw::CompiledModel::ensure_phase0_compatibility() const {
         if (subm.pipeline.runtime_behavior.has_value()) {
             fail("runtime behavior");
         }
+        for (const auto& tensor : subm.lazy_closure) {
+            for (const auto& transform : tensor.get_transformations()) {
+                // Reshape uses a new op ID that phase-0 readers do not recognize.
+                if (std::holds_alternative<ov::npuw::weights::op::Reshape>(transform)) {
+                    fail("LazyTensor Reshape");
+                }
+            }
+        }
     }
 }
 
@@ -1559,12 +1569,15 @@ void ov::npuw::CompiledModel::serialize_orc_container(std::ostream& stream,
         }
 
         if (include_weights_bank) {
-            ov::npuw::orc::with_leaf_section(body_stream, weights::Bank::kOrcType, weights::Bank::kOrcVersion, [&] {
+            const auto bank_version =
+                weights::Bank::serialization_version(m_cfg.get<::intel_npu::NPUW_BANK_COMPATIBILITY_VERSION>(),
+                                                     m_cfg.get<::intel_npu::NPUW_ENSURE_COMPATIBILITY>());
+            ov::npuw::orc::with_leaf_section(body_stream, weights::Bank::kOrcType, bank_version, [&] {
                 auto weights_stream = ov::npuw::s11n::Stream::writer(body_stream);
                 auto bank_name = m_weights_bank->get_name();
                 weights_stream & bank_name;
                 if (!is_weightless) {
-                    weights_stream&* m_weights_bank;
+                    m_weights_bank->serialize(weights_stream, bank_version);
                 }
             });
         }
@@ -1580,7 +1593,11 @@ void ov::npuw::CompiledModel::serialize_orc_container(std::ostream& stream,
             meta_stream & m_inputs_to_submodels_inputs & m_outputs_to_submodels_outputs & m_param_subscribers &
                 m_submodels_input_to_prev_output;
             meta_stream & m_dev_list;
-            meta_stream& const_cast<::intel_npu::Config&>(m_cfg);
+            auto serialized_cfg = m_cfg;
+            if (m_cfg.get<::intel_npu::NPUW_ENSURE_COMPATIBILITY>()) {
+                serialized_cfg.remove(::intel_npu::NPUW_BANK_COMPATIBILITY_VERSION::key());
+            }
+            meta_stream & serialized_cfg;
             meta_stream & serializable_props;
             meta_stream & is_weightless;
             // Persist the BF16 interpretation map that weightless import later feeds
@@ -1651,6 +1668,8 @@ std::shared_ptr<ov::npuw::CompiledModel> ov::npuw::CompiledModel::deserialize_or
         meta_stream & compiled->m_dev_list;
         meta_stream & compiled->m_cfg;
         compiled->m_cfg.parseEnvVars();
+        weights::Bank::serialization_version(compiled->m_cfg.get<::intel_npu::NPUW_BANK_COMPATIBILITY_VERSION>(),
+                                             compiled->m_cfg.get<::intel_npu::NPUW_ENSURE_COMPATIBILITY>());
         meta_stream & compiled->m_non_npuw_props;
         // Model priority is a runtime-only property: the submodels are imported with the default one,
         // so drop the value saved at export time to report what they actually use
@@ -1718,7 +1737,7 @@ std::shared_ptr<ov::npuw::CompiledModel> ov::npuw::CompiledModel::deserialize_or
         if (child.header().type != weights::Bank::kOrcType) {
             OPENVINO_THROW("Unexpected ORC child type ID ", child.header().type, " in NPUW CompiledModel container");
         }
-        if (child.header().version != weights::Bank::kOrcVersion) {
+        if (child.header().version > weights::Bank::kOrcVersion) {
             OPENVINO_THROW("Unsupported ORC NPUW weights version ", child.header().version);
         }
 
@@ -1730,7 +1749,7 @@ std::shared_ptr<ov::npuw::CompiledModel> ov::npuw::CompiledModel::deserialize_or
             child.expect_end();
             compiled->finalize_weights_bank();
         } else {
-            child_stream& * compiled->m_weights_bank;
+            compiled->m_weights_bank->deserialize(child_stream, child.header().version);
             child.expect_end();
             compiled->reconstruct_closure();
         }
@@ -2008,6 +2027,9 @@ void ov::npuw::CompiledModel::set_weights_bank(std::shared_ptr<ov::npuw::weights
 void ov::npuw::CompiledModel::finalize_weights_bank() {
     LOG_INFO("Finalizing weights bank...");
     auto finalize_weights = [&]() {
+        const auto bank_version =
+            weights::Bank::serialization_version(m_cfg.get<::intel_npu::NPUW_BANK_COMPATIBILITY_VERSION>(),
+                                                 m_cfg.get<::intel_npu::NPUW_ENSURE_COMPATIBILITY>());
         // Register lazy tensors
         for (std::size_t idx = 0; idx < m_compiled_submodels.size(); ++idx) {
             auto& comp_model_desc = m_compiled_submodels[idx];
@@ -2018,6 +2040,7 @@ void ov::npuw::CompiledModel::finalize_weights_bank() {
             }
 
             const auto real_idx = comp_model_desc.replaced_by.value_or(idx);
+            const auto device = submodel_device(real_idx);
 
             validate_closure_metadata_sizes(comp_model_desc.closure.unsafe_get().closure.size(),
                                             comp_model_desc.lazy_closure.size(),
@@ -2030,8 +2053,10 @@ void ov::npuw::CompiledModel::finalize_weights_bank() {
                 if (comp_model_desc.closure.unsafe_get().closure[tidx]) {
                     continue;  // host-side closure
                 }
+                comp_model_desc.lazy_closure[tidx] =
+                    m_weights_bank->prepare_tensor(comp_model_desc.lazy_closure[tidx], device, bank_version);
                 comp_model_desc.closure.unsafe_get().closure_uid[tidx] =
-                    m_weights_bank->registerLT(comp_model_desc.lazy_closure[tidx], submodel_device(real_idx));
+                    m_weights_bank->registerLT(comp_model_desc.lazy_closure[tidx], device);
             }
         }
 
@@ -3242,6 +3267,7 @@ void ov::npuw::CompiledModel::implement_properties() {
                           BIND(npuw::partitioning::attn_hfa_fused, NPUW_ATTN_HFA_FUSED),
                           BIND(npuw::parallel_compilation, NPUW_PARALLEL_COMPILE),
                           BIND(npuw::ensure_compatibility, NPUW_ENSURE_COMPATIBILITY),
+                          BIND(npuw::bank_compatibility_version, NPUW_BANK_COMPATIBILITY_VERSION),
                           BIND(npuw::funcall_async, NPUW_FUNCALL_ASYNC),
                           BIND(npuw::unfold_ireqs, NPUW_UNFOLD_IREQS),
                           BIND(npuw::weights_bank, NPUW_WEIGHTS_BANK),

@@ -1865,7 +1865,26 @@ void ov::npuw::LLMCompiledModel::serialize(std::ostream& raw_stream, const ov::n
     stream & bank_name;
 
     if (!is_weightless) {
-        stream&* bank;
+        const auto bank_version = [](const std::shared_ptr<ov::npuw::ICompiledModel_v0>& model) {
+            const auto requested =
+                model->get_property(std::string(::intel_npu::NPUW_BANK_COMPATIBILITY_VERSION::key())).as<int32_t>();
+            const auto phase0 =
+                model->get_property(std::string(::intel_npu::NPUW_ENSURE_COMPATIBILITY::key())).as<bool>();
+            return ov::npuw::weights::Bank::serialization_version(requested, phase0);
+        };
+        const auto version = bank_version(m_prefill_compiled);
+        auto validate_bank_version = [&](const std::shared_ptr<ov::npuw::ICompiledModel_v0>& model) {
+            if (model && model->get_weights_bank() == bank) {
+                OPENVINO_ASSERT(bank_version(model) == version,
+                                "Compiled models sharing an LLM weights bank must use the same "
+                                "NPUW_BANK_COMPATIBILITY_VERSION");
+            }
+        };
+        for (const auto& model : m_generate_compiled_variants) {
+            validate_bank_version(model);
+        }
+        validate_bank_version(m_lm_head_compiled);
+        bank->serialize(stream, version);
     }
 
     LOG_INFO("Done.");
