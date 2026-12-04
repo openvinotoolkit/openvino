@@ -361,51 +361,27 @@ size_t get_group_size(const MOECompressed::Config& config, size_t k) {
     return config.group_size == std::numeric_limits<size_t>::max() ? k : config.group_size;
 }
 
-// Validate the shape for the batched GEMV kernels (moe_3gemm_swiglu_mlp.cl). The constraints come from the kernels,
-// and they also keep the dispatch uniform (no non-uniform work-group).
+static_assert(N_BLOCK * SUBGROUP_NUM == moe_3gemm_fused_compressed::gemv_n_align, "the GEMV dispatch alignment is shared with the MOECompressed fusion");
+
+// Validate the shape for the batched GEMV kernels (moe_3gemm_swiglu_mlp.cl), see is_gemv_shape_supported
 void check_gemv_shape(const RuntimeParams& params) {
     const auto& config = params.typed_desc<moe_3gemm_fused_compressed>()->_config;
-    const size_t hidden_size = config.hidden_size;
-    const size_t inter_size = config.inter_size;
-    const size_t gate_up_group_size = get_group_size(config, hidden_size);
-    const size_t down_group_size = get_group_size(config, inter_size);
+    const size_t gate_up_group_size = get_group_size(config, config.hidden_size);
+    const size_t down_group_size = get_group_size(config, config.inter_size);
     const size_t sg = (params.get_device_info().arch >= gpu_arch::xe2) ? 32U : 16U;
-    const size_t fake_gs = std::min({gate_up_group_size, down_group_size, size_t{128}});
-
-    // The kernels have block-read branches for ELEMS_PER_LANE 2, 4 and 8 only.
-    OPENVINO_ASSERT(fake_gs % sg == 0 && one_of(fake_gs / sg, {size_t{2}, size_t{4}, size_t{8}}),
-                    "MoE GEMV kernel does not support gate_up_group_size=",
+    OPENVINO_ASSERT(moe_3gemm_fused_compressed::is_gemv_shape_supported(config.hidden_size, config.inter_size, gate_up_group_size, down_group_size, sg),
+                    "MoE GEMV kernel does not support hidden_size=",
+                    config.hidden_size,
+                    ", inter_size=",
+                    config.inter_size,
+                    ", gate_up_group_size=",
                     gate_up_group_size,
                     ", down_group_size=",
                     down_group_size,
                     " on this hardware (SUBGROUP_SIZE=",
                     sg,
-                    "): min(group sizes, 128)=",
-                    fake_gs,
-                    " must be 2, 4 or 8 times SUBGROUP_SIZE.");
-    // A chunk must not cross a quantization group, and K must be a whole number of chunks.
-    OPENVINO_ASSERT(gate_up_group_size % fake_gs == 0 && down_group_size % fake_gs == 0 && hidden_size % fake_gs == 0 && inter_size % fake_gs == 0,
-                    "MoE GEMV kernel does not support hidden_size=",
-                    hidden_size,
-                    ", inter_size=",
-                    inter_size,
-                    ", gate_up_group_size=",
-                    gate_up_group_size,
-                    ", down_group_size=",
-                    down_group_size,
-                    ": all of them must be multiples of ",
-                    fake_gs,
-                    ".");
-    // Implied by the checks above (fake_gs >= 2 * SUBGROUP_SIZE >= 32). The batched GEMV dispatch
-    // {.., SG, N / N_BLOCK} / {1, SG, SUBGROUP_NUM} is uniform only for N a multiple of N_BLOCK * SUBGROUP_NUM.
-    constexpr size_t n_align = N_BLOCK * SUBGROUP_NUM;
-    OPENVINO_ASSERT(hidden_size % n_align == 0 && inter_size % n_align == 0,
-                    "MoE GEMV kernel requires hidden_size=",
-                    hidden_size,
-                    " and inter_size=",
-                    inter_size,
-                    " to be multiples of ",
-                    n_align,
+                    "): min(group sizes, 128) must be 2, 4 or 8 times SUBGROUP_SIZE, and the sizes must be multiples of it and of ",
+                    moe_3gemm_fused_compressed::gemv_n_align,
                     ".");
 }
 

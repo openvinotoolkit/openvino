@@ -1120,9 +1120,8 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
                                                                                          supported_compressed_weights_types);
             manager.register_pass<ov::intel_gpu::FuseMoERouter>(supported_activation_types);
 
-            // GroupedMatMul MoE block: expert sort and combine tail fusions normalize the exporter variations (they keep the block
-            // on the grouped GEMMs if the MOECompressed fusion declines it). FuseMoEExpertSort compares the dynamic numbers of tokens
-            // of the token source and of the router ids by symbol
+            // The sort and combine fusions normalize the GroupedMatMul MoE block for FuseGroupedMatMulMoE. FuseMoEExpertSort compares
+            // the dynamic numbers of tokens of the token source and of the router ids by symbol
             manager.register_pass<ov::pass::SymbolicPropagation>();
             manager.register_pass<ov::intel_gpu::FuseMoEExpertSort>(device_info.max_work_group_size);
             manager.register_pass<ov::intel_gpu::FuseMoEScatterReduce>();
