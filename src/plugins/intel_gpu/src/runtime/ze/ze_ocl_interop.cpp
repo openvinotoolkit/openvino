@@ -217,6 +217,7 @@ ze_image_handle_t ze_ocl_interop::get_ze_image(cl_mem ocl_mem, ze_device_handle_
         const auto match = std::find(context_devices.begin(), context_devices.end(), current_device);
         if (match != context_devices.end()) {
             const auto index = static_cast<size_t>(std::distance(context_devices.begin(), match));
+            std::cout << "index: " << index << std::endl;
             return images[index];
         }
         cl_device_id parent_device = nullptr;
@@ -285,23 +286,6 @@ cl_mem ze_ocl_interop::create_cl_image(ze_image_handle_t image, const ocl_image_
     expect_success(error, converted_mem, "[GPU] Attempt to create CL image from ZE image failed");
     return converted_mem;
 }
-
-cl_mem ze_ocl_interop::create_cl_image(const std::vector<ze_image_handle_t>& images, const ocl_image_args& args) {
-    // creating CL image from multiple ZE images
-    OPENVINO_ASSERT(!images.empty(), "[GPU] At least one ZE image is required to create an OCL image");
-    std::vector<cl_mem_properties> properties{CL_L0_IMAGE_HANDLE};
-    for (auto image : images) {
-        OPENVINO_ASSERT(image != nullptr, "[GPU] Cannot create an OCL image from a null ZE image");
-        properties.push_back(reinterpret_cast<cl_mem_properties>(image));
-    }
-    properties.push_back(CL_L0_IMAGE_LIST_END_HANDLE);
-    properties.push_back(0);
-    cl_int error;
-    cl_mem converted_mem = clCreateImageWithProperties(args.context, properties.data(), args.flags, &args.format, &args.desc, nullptr, &error);
-    expect_success(error, converted_mem, "[GPU] Attempt to create CL image from ZE image failed");
-    return converted_mem;
-}
-
 
 }  // namespace ze
 }  // namespace cldnn
