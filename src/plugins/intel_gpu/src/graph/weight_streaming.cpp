@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <iostream>
+#include <limits>
 #include <optional>
 
 #include "data_inst.h"
@@ -35,8 +36,30 @@ data_node* exclusive_constant(program_node* dep) {
 
 // Integrated GPUs keep constants in host-visible memory by default; with a budget they take the discrete GPU placement.
 bool streams_on_integrated(engine& engine, const ExecutionConfig& config) {
-    return config.get_weights_streaming_budget() != 0 && engine.get_device_info().dev_type == device_type::integrated_gpu &&
-           engine.supports_allocation(allocation_type::usm_device);
+    return requested(config) && engine.get_device_info().dev_type == device_type::integrated_gpu && engine.supports_allocation(allocation_type::usm_device);
+}
+
+// A model matched by weights_streaming_host_model_match has all larger constants in host memory and reads them in place,
+// so its decoder layers must not be taken for streamed modules.
+bool reads_constants_from_host(program& p) {
+    if (p.get_config().get_weights_streaming_host_model_match().empty()) {
+        return false;
+    }
+    bool host = false;
+    for (auto* node : p.get_processing_order()) {
+        if (!node->is_type<data>()) {
+            continue;
+        }
+        const auto mem = node->as<data>().get_attached_memory_ptr();
+        if (!mem || mem->size() < min_host_model_constant_bytes) {
+            continue;
+        }
+        if (mem->get_allocation_type() == allocation_type::usm_device) {
+            return false;
+        }
+        host = host || mem->get_allocation_type() == allocation_type::usm_host;
+    }
+    return host;
 }
 
 }  // namespace
@@ -107,9 +130,33 @@ selection select_modules(const std::vector<candidate>& eligible, size_t total, u
     return best;
 }
 
+size_t min_budget(const std::vector<candidate>& eligible, size_t total) {
+    return eligible.empty() ? total : select_modules(eligible, total, std::numeric_limits<uint64_t>::max()).min_budget;
+}
+
+uint64_t resolve_budget(const ExecutionConfig& config, const std::vector<candidate>& eligible, size_t total) {
+    const uint64_t bytes = config.get_weights_streaming_budget();
+    const uint32_t percent = config.get_weights_streaming_budget_percent();
+    OPENVINO_ASSERT(bytes == 0 || percent == 100,
+                    "[GPU] ",
+                    ov::intel_gpu::weights_streaming_budget.name(),
+                    " and ",
+                    ov::intel_gpu::weights_streaming_budget_percent.name(),
+                    " cannot be set together");
+    if (percent == 100) {
+        return bytes;
+    }
+    size_t streamable = 0;
+    for (const auto& unit : eligible) {
+        streamable += unit.bytes;
+    }
+    const uint64_t budget = total - streamable + streamable * percent / 100;
+    return std::max<uint64_t>(budget, min_budget(eligible, total));
+}
+
 std::set<std::string> streamed_modules(program& p) {
     std::set<std::string> modules;
-    if (!is_supported(p.get_engine(), p.get_config())) {
+    if (!is_supported(p.get_engine(), p.get_config()) || reads_constants_from_host(p)) {
         return modules;
     }
     for (auto* node : p.get_processing_order()) {
@@ -128,7 +175,7 @@ std::set<std::string> streamed_modules(program& p) {
 
 void pack(program& p) {
     auto& engine = p.get_engine();
-    if (p.get_weight_streaming() || !is_supported(engine, p.get_config())) {
+    if (p.get_weight_streaming() || !is_supported(engine, p.get_config()) || reads_constants_from_host(p)) {
         return;
     }
 
@@ -167,36 +214,40 @@ void pack(program& p) {
     }
 
     const auto& config = p.get_config();
-    const uint64_t budget = config.get_weights_streaming_budget();
     const bool verbose = config.get_weights_streaming_verbose();
 
-    // A blob is reused with any budget, so the modules it was compiled to stream are chosen again from the actual sizes.
+    std::map<std::string, size_t> module_bytes;
+    std::vector<candidate> eligible;
+    size_t total = 0;
+    size_t streamable = 0;
+    for (const auto& key : module_order) {
+        size_t bytes = 0;
+        for (const auto& e : by_module[key]) {
+            bytes = (bytes + slot_alignment - 1) / slot_alignment * slot_alignment;
+            bytes += e.mem->size();
+        }
+        module_bytes[key] = bytes;
+        total += bytes;
+        if (bytes >= min_unit_bytes) {
+            eligible.push_back({key, bytes});
+            streamable += bytes;
+        }
+    }
+    for (auto* node : p.get_processing_order()) {
+        if (!node->is_type<data>() || visited.count(&node->as<data>()) != 0) {
+            continue;
+        }
+        const auto mem = node->as<data>().get_attached_memory_ptr();
+        if (mem && mem->get_allocation_type() == allocation_type::usm_device) {
+            total += mem->size();
+        }
+    }
+    p.set_weight_streaming_sizes(streamable, min_budget(eligible, total));
+    const uint64_t budget = resolve_budget(config, eligible, total);
+
+    // A blob is reused with any budget and a percentage applies to the actual sizes, so the modules are chosen again.
     std::set<std::string> streamed_keys = host_modules;
-    if (p.is_loaded_from_cache() && budget != 0) {
-        std::map<std::string, size_t> module_bytes;
-        std::vector<candidate> eligible;
-        size_t total = 0;
-        for (const auto& key : module_order) {
-            size_t bytes = 0;
-            for (const auto& e : by_module[key]) {
-                bytes = (bytes + slot_alignment - 1) / slot_alignment * slot_alignment;
-                bytes += e.mem->size();
-            }
-            module_bytes[key] = bytes;
-            total += bytes;
-            if (bytes >= min_unit_bytes) {
-                eligible.push_back({key, bytes});
-            }
-        }
-        for (auto* node : p.get_processing_order()) {
-            if (!node->is_type<data>() || visited.count(&node->as<data>()) != 0) {
-                continue;
-            }
-            const auto mem = node->as<data>().get_attached_memory_ptr();
-            if (mem && mem->get_allocation_type() == allocation_type::usm_device) {
-                total += mem->size();
-            }
-        }
+    if (budget != 0 && (p.is_loaded_from_cache() || config.get_weights_streaming_budget() == 0)) {
         size_t current_streamed = 0;
         size_t current_largest = 0;
         for (const auto& key : host_modules) {
@@ -225,7 +276,7 @@ void pack(program& p) {
             }
         }
         if (verbose) {
-            std::cerr << "[GPU] weight streaming replan on import: constants=" << total << " budget=" << budget << " blob_units=" << host_modules.size()
+            std::cerr << "[GPU] weight streaming replan: constants=" << total << " budget=" << budget << " blob_units=" << host_modules.size()
                       << " streamed_units=" << streamed_keys.size() << std::endl;
         }
     }

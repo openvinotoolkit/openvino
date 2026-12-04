@@ -4,7 +4,9 @@
 
 #pragma once
 
+#include <algorithm>
 #include <array>
+#include <cctype>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -31,17 +33,43 @@ namespace weight_streaming {
 // Modules smaller than this stay resident; below ~1 MiB the host to device copy no longer reaches the full bandwidth.
 inline constexpr size_t min_unit_bytes = 1024 * 1024;
 
-// Module part of an id such as "...language_model.layers.3.mlp.up_proj/aten::linear/MatMul" -> "3.mlp.up_proj".
+// Constants of a model matched by weights_streaming_host_model_match from this size on are read in place from host memory.
+inline constexpr size_t min_host_model_constant_bytes = 4096;
+
+// Module part of an id, from the path component before the decoder layer list up to the first '/', e.g.
+// "fc:self.model.language_model.layers.3.mlp.up_proj/aten::linear/MatMul" -> "language_model.layers.3.mlp.up_proj".
+// Layer lists: layers.<N> (Llama, Qwen, Mistral, Phi, OPT, ChatGLM), h.<N> (GPT-2, Falcon, Bloom), blocks.<N> (MPT).
 // Returns an empty string for ids outside decoder layers.
 inline std::string module_key(const std::string& id) {
-    constexpr char tag[] = "language_model.layers.";
-    const auto pos = id.find(tag);
-    if (pos == std::string::npos) {
+    const size_t end = std::min(id.find('/'), id.size());
+    size_t layer = std::string::npos;
+    for (const std::string tag : {"layers.", "h.", "blocks."}) {
+        for (size_t pos = id.find(tag); pos < end; pos = id.find(tag, pos + 1)) {
+            const bool starts_component = pos == 0 || id[pos - 1] == '.' || id[pos - 1] == ':';
+            size_t digits = pos + tag.size();
+            while (digits < end && std::isdigit(static_cast<unsigned char>(id[digits]))) {
+                ++digits;
+            }
+            if (starts_component && digits > pos + tag.size() && (digits == end || id[digits] == '.')) {
+                layer = std::min(layer, pos);
+                break;
+            }
+        }
+    }
+    if (layer == std::string::npos) {
         return {};
     }
-    const auto begin = pos + sizeof(tag) - 1;
-    const auto end = id.find('/', begin);
-    return id.substr(begin, end == std::string::npos ? std::string::npos : end - begin);
+    size_t begin = layer;
+    if (layer > 1 && id[layer - 1] == '.') {
+        const auto separator = id.find_last_of(".:", layer - 2);
+        begin = separator == std::string::npos ? 0 : separator + 1;
+    }
+    return id.substr(begin, end - begin);
+}
+
+// A budget is set in bytes or as a percentage below 100.
+inline bool requested(const ExecutionConfig& config) {
+    return config.get_weights_streaming_budget() != 0 || config.get_weights_streaming_budget_percent() < 100;
 }
 
 // Streaming needs constants in device memory and the cross-queue events of the OpenCL runtime. Integrated GPUs take the
@@ -72,6 +100,13 @@ inline size_t device_bytes_with(size_t total, size_t streamed_bytes, size_t larg
 // Chooses the modules to stream so that `total` bytes of constants fit into the budget (1% headroom): the plan that copies
 // the fewest bytes per pass, with the streamed modules spread evenly over the execution order of `eligible`.
 selection select_modules(const std::vector<candidate>& eligible, size_t total, uint64_t budget);
+
+// Smallest budget that fits `total` bytes of constants; `total` itself without candidates.
+size_t min_budget(const std::vector<candidate>& eligible, size_t total);
+
+// Budget in bytes for `total` bytes of constants, 0 when streaming is not requested. A percentage keeps that share of the
+// streamable modules in device memory, but never less than the minimal working set.
+uint64_t resolve_budget(const ExecutionConfig& config, const std::vector<candidate>& eligible, size_t total);
 
 struct state {
     struct segment {

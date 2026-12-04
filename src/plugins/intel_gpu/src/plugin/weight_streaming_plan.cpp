@@ -22,7 +22,6 @@ namespace ov::intel_gpu {
 namespace {
 
 constexpr size_t min_gather_table_bytes = 64 * 1024 * 1024;
-constexpr size_t min_host_model_constant_bytes = 4096;
 
 // Module that owns the constant: all consumers within a few hops that belong to a decoder layer agree on it.
 // Empty if the constant is shared between modules or is not used by a decoder layer.
@@ -57,9 +56,9 @@ std::string owner_module(const ov::Node& constant) {
 }  // namespace
 
 std::shared_ptr<WeightStreamingPlan> WeightStreamingPlan::create(const ov::Model& model, const ExecutionConfig& config, cldnn::engine& engine) {
-    const uint64_t budget = config.get_weights_streaming_budget();
+    const bool streaming = cldnn::weight_streaming::requested(config);
     const auto& match = config.get_weights_streaming_host_model_match();
-    if (budget == 0 && !config.get_weights_streaming_host_gather() && match.empty()) {
+    if (!streaming && !config.get_weights_streaming_host_gather() && match.empty()) {
         return nullptr;
     }
 
@@ -73,7 +72,7 @@ std::shared_ptr<WeightStreamingPlan> WeightStreamingPlan::create(const ov::Model
             }
         }
     }
-    if (budget == 0) {
+    if (!streaming) {
         return plan;
     }
 
@@ -109,6 +108,7 @@ std::shared_ptr<WeightStreamingPlan> WeightStreamingPlan::create(const ov::Model
         }
     }
     const bool verbose = config.get_weights_streaming_verbose();
+    const uint64_t budget = cldnn::weight_streaming::resolve_budget(config, eligible, total);
     if (total <= budget || eligible.empty()) {
         if (verbose) {
             std::cerr << "[GPU] weight streaming plan: model=" << model.get_friendly_name() << " constants=" << total << " budget=" << budget
@@ -119,7 +119,7 @@ std::shared_ptr<WeightStreamingPlan> WeightStreamingPlan::create(const ov::Model
             // OPENVINO_WARN is compiled out in release builds, and this must not go unnoticed.
             std::cerr << "[GPU] Warning: " << ov::intel_gpu::weights_streaming_budget.name() << " of " << budget << " bytes is not applied to model "
                       << model.get_friendly_name() << ": its " << total
-                      << " bytes of constants have no streamable module (decoder layer constants named \"language_model.layers.<N>.<module>\""
+                      << " bytes of constants have no streamable module (decoder layer constants named \"<...>.layers|h|blocks.<N>.<module>\""
                       << " of at least " << cldnn::weight_streaming::min_unit_bytes << " bytes)" << std::endl;
         }
         return plan;
@@ -150,7 +150,7 @@ std::shared_ptr<WeightStreamingPlan> WeightStreamingPlan::create(const ov::Model
 
 bool WeightStreamingPlan::keep_on_host(const ov::op::v0::Constant& constant) const {
     const size_t bytes = constant.get_byte_size();
-    if (m_host_model && bytes >= min_host_model_constant_bytes) {
+    if (m_host_model && bytes >= cldnn::weight_streaming::min_host_model_constant_bytes) {
         return true;
     }
     if (m_host_gather && bytes >= min_gather_table_bytes) {

@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <iostream>
 
 #include "intel_gpu/op/gated_residual.hpp"
 #include "intel_gpu/op/indirect_sdpa.hpp"
@@ -437,8 +438,20 @@ void ExecutionConfig::finalize_impl(const IRemoteContext* context) {
 #endif
 
     // Weight streaming orders its copies with the in-order compute queue.
-    if (get_weights_streaming_budget() != 0 && dynamic_cast<const RemoteContextImpl*>(context)->get_external_queue() == nullptr) {
+    const bool weights_streaming = get_weights_streaming_budget() != 0 || get_weights_streaming_budget_percent() < 100;
+    if (weights_streaming && dynamic_cast<const RemoteContextImpl*>(context)->get_external_queue() == nullptr) {
         m_queue_type = QueueTypes::in_order;
+    }
+    // The streaming slots are shared by all executions of the program and are refilled on every pass.
+    if (weights_streaming && get_num_streams() != 1) {
+        std::cerr << "[GPU] Warning: weight streaming supports a single stream, " << ov::num_streams.name() << " is reduced from " << get_num_streams()
+                  << " to 1" << std::endl;
+        m_num_streams = 1;
+    }
+    if (weights_streaming && get_record_replay()) {
+        std::cerr << "[GPU] Warning: weight streaming changes the commands of every pass, " << ov::intel_gpu::record_replay.name() << " is disabled"
+                  << std::endl;
+        m_record_replay = false;
     }
 
     // Enable dynamic quantization by default, unless accuracy is prioritized.

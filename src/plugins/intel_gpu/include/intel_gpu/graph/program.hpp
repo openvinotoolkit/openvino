@@ -334,6 +334,16 @@ public:
         _streamed_modules = std::move(modules);
     }
     bool is_streamed_module(const std::string& id) const;
+    void set_weight_streaming_sizes(size_t streamable_bytes, size_t min_budget) {
+        _streamable_weights_bytes = streamable_bytes;
+        _weights_streaming_min_budget = min_budget;
+    }
+    size_t get_streamable_weights_bytes() const {
+        return _streamable_weights_bytes;
+    }
+    size_t get_weights_streaming_min_budget() const {
+        return _weights_streaming_min_budget;
+    }
 
 private:
     uint32_t prog_id = 0;
@@ -353,6 +363,8 @@ private:
     std::unique_ptr<layout_optimizer> _layout_optimizer;
     std::shared_ptr<weight_streaming::state> _weight_streaming;
     std::set<std::string> _streamed_modules;
+    size_t _streamable_weights_bytes = 0;
+    size_t _weights_streaming_min_budget = 0;
     bool is_internal = false;
     // Forced oneDNN impls optimization attribute
     std::optional<std::map<primitive_type_id, bool>> _onednn_impls;
