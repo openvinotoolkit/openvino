@@ -1198,12 +1198,15 @@ TEST(scatter_update_kv_runtime, output_bound_on_first_inference) {
     const ov::Shape cache_shape{1, 1, 8 * rows, heads * head_size};
     auto cache_k = context.create_usm_device_tensor(ov::element::f16, cache_shape);
     auto cache_v = context.create_usm_device_tensor(ov::element::f16, cache_shape);
+    // The caches are reused, so every iteration writes its own value: a dropped write leaves the previous one.
+    float value = 3.0f;
     for (const auto present : {present_binding::live_rows, present_binding::none, present_binding::live_rows}) {
         auto request = compiled_model.create_infer_request();
-        bind_scatter_update_attention(request, context, cache_k, cache_v, heads, head_size, 0, rows, 3.0f, present);
+        bind_scatter_update_attention(request, context, cache_k, cache_v, heads, head_size, 0, rows, value, present);
         OV_ASSERT_NO_THROW(request.infer());
-        ASSERT_FLOAT_EQ(first_f16_value(request.get_output_tensor(0)), 3.0f) << "present " << static_cast<int>(present);
-        ASSERT_FLOAT_EQ(first_f16_value(request.get_output_tensor(1)), 3.0f) << "present " << static_cast<int>(present);
+        ASSERT_FLOAT_EQ(first_f16_value(request.get_output_tensor(0)), value) << "present " << static_cast<int>(present);
+        ASSERT_FLOAT_EQ(first_f16_value(request.get_output_tensor(1)), value) << "present " << static_cast<int>(present);
+        value += 1.0f;
     }
 }
 
