@@ -3,6 +3,7 @@
 //
 
 #include <map>
+#include "experimental_mixed_swiglu.hpp"
 #include <memory>
 #include <utility>
 
@@ -26,7 +27,7 @@
 
 namespace ov::intel_gpu {
 
-ConvertMatMulToFullyConnected::ConvertMatMulToFullyConnected(bool supports_immad) {
+ConvertMatMulToFullyConnected::ConvertMatMulToFullyConnected(bool supports_immad, bool enable_experimental_mixed_swiglu) {
     using namespace ov::pass::pattern;
     auto static_rank_gt_1 = [](const ov::Output<ov::Node>& output) {
         const auto& r = output.get_partial_shape().rank();
@@ -120,7 +121,8 @@ ConvertMatMulToFullyConnected::ConvertMatMulToFullyConnected(bool supports_immad
         // So in case of adding new operations that takes matmul inputs we need keep update fc_input_a and fc_input_b.
         bool is_convert = false;
         if (auto convert_node = ov::as_type_ptr<ov::op::v0::Convert>(fc_input_b.get_node_shared_ptr())) {
-            is_convert = true;
+            is_convert = !enable_experimental_mixed_swiglu || matmul->get_rt_info().count(experimental_mixed_swiglu_marker) == 0 ||
+                         !is_experimental_mixed_swiglu(matmul);
             fc_input_b = convert_node->input_value(0);
         }
 

@@ -11,7 +11,7 @@ namespace ov::intel_gpu {
 class ConvertMatMulToFullyConnected: public ov::pass::MatcherPass {
 public:
     OPENVINO_MATCHER_PASS_RTTI("ConvertMatMulToFullyConnected");
-    ConvertMatMulToFullyConnected(bool supports_immad = false);
+    ConvertMatMulToFullyConnected(bool supports_immad = false, bool enable_experimental_mixed_swiglu = false);
 };
 
 }   // namespace ov::intel_gpu

@@ -3,6 +3,7 @@
 //
 
 #include "intel_gpu/plugin/transformations_pipeline.hpp"
+#include "plugin/transformations/experimental_mixed_swiglu.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -1075,6 +1076,30 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
             ov::disable_keep_const_precision(node);
         }
 
+        if (config.get_enable_experimental_mixed_swiglu() && infer_precision == ov::element::f32 && experimental_mixed_swiglu_supported(device_info)) {
+            for (const auto& node : func->get_ops()) {
+                auto matmul = ov::as_type_ptr<ov::op::v0::MatMul>(node);
+                if (!is_experimental_mixed_swiglu(matmul)) {
+                    continue;
+                }
+                auto convert = matmul->get_input_node_shared_ptr(1);
+                ov::enable_keep_const_precision(convert->get_input_node_shared_ptr(0));
+                ov::disable_constant_folding(convert);
+                matmul->get_rt_info()[experimental_mixed_swiglu_marker] = true;
+                auto* split = matmul->output(0).get_target_inputs().begin()->get_node();
+                for (size_t i = 0; i < 2; ++i) {
+                    auto user = split->output(i).get_target_inputs().begin()->get_node()->shared_from_this();
+                    auto swish = ov::as_type_ptr<ov::op::v4::Swish>(user);
+                    if (swish && swish->get_input_size() == 2) {
+                        auto normalized = std::make_shared<ov::op::v4::Swish>(swish->input_value(0));
+                        normalized->set_friendly_name(swish->get_friendly_name());
+                        ov::copy_runtime_info(swish, normalized);
+                        ov::replace_node(swish, normalized);
+                    }
+                }
+            }
+        }
+
         manager.register_pass<ov::pass::TransposeMatMul>();
 
         manager.register_pass<ov::pass::MarkDequantization>(
@@ -1893,7 +1918,7 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         manager.register_pass<ov::intel_gpu::L2NormToRMS>(device_info.max_work_group_size);
         manager.register_pass<ov::intel_gpu::IncreaseRMSInputPrecision>();
         manager.register_pass<ov::intel_gpu::ClampFP16Output>();
-        manager.register_pass<ov::intel_gpu::ConvertMatMulToFullyConnected>(device_info.supports_immad);
+        manager.register_pass<ov::intel_gpu::ConvertMatMulToFullyConnected>(device_info.supports_immad, config.get_enable_experimental_mixed_swiglu());
         manager.register_pass<ov::pass::MoveFCReshapeToWeights<ov::intel_gpu::op::FullyConnected>>();
         if (!device_info.supports_immad) {
             manager.register_pass<ov::intel_gpu::ReduceFCDimensions>();
