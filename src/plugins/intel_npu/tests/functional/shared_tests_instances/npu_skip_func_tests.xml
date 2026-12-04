@@ -376,6 +376,20 @@ Example:
         </filters>
     </skip_config>
 
+    <skip_config>
+        <message>HostCompile_Interpreter compilation mode is not supported on NPU3720</message>
+        <enable_rules>
+            <device>3720</device>
+        </enable_rules>
+        <filters>
+            <filter>.*InferWithHostCompileTests.*</filter>
+            <filter>.*InferWithDefaultHostCompileTests.*</filter>
+            <filter>.*InferWithHostCompileUnboundedTests.*</filter>
+            <filter>.*InferWithHostCompileMultithreadTests.*</filter>
+            <filter>.*NPUVMRuntimeCAPITest.*</filter>
+        </filters>
+    </skip_config>
+
     <!-- E#218923 -->
     <skip_config>
         <message>The tests crash when compiling MaxPool model on NPU4000 and NPU5010</message>
