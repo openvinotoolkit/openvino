@@ -4,6 +4,8 @@
 
 #include "transformations/common_optimizations/moe_op_fusion.hpp"
 
+#include <algorithm>
+#include <array>
 #include <limits>
 
 #include "itt.hpp"
@@ -20,8 +22,10 @@
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/reduce_sum.hpp"
 #include "openvino/op/reshape.hpp"
+#include "openvino/op/sigmoid.hpp"
 #include "openvino/op/slice.hpp"
 #include "openvino/op/swish.hpp"
+#include "openvino/op/tanh.hpp"
 #include "openvino/op/transpose.hpp"
 #include "openvino/op/unsqueeze.hpp"
 #include "openvino/pass/pattern/matcher.hpp"
@@ -52,7 +56,13 @@ static size_t weight_logical_K(const ov::Shape& shape) {
     return shape.size() == 4 ? shape[2] * shape[3] : shape[2];
 }
 
-Convert3GatherMatmulMoeBlockToMoeOp::Convert3GatherMatmulMoeBlockToMoeOp() {
+static size_t weight_group_size(const ov::Output<ov::Node>& weights, const ov::Output<ov::Node>& scale) {
+    const auto& scale_shape = scale.get_shape();
+    const size_t groups = scale_shape.size() >= 3 ? scale_shape[2] : 1;
+    return groups <= 1 ? std::numeric_limits<size_t>::max() : weight_logical_K(weights.get_shape()) / groups;
+}
+
+Convert3GatherMatmulMoeBlockToMoeOp::Convert3GatherMatmulMoeBlockToMoeOp(size_t group_size_alignment) {
     MATCHER_SCOPE(Convert3GatherMatmulMoeBlockToMoeOp);
 
     auto hidden_states_m = pattern::any_input(pattern::rank_equals(2) || pattern::rank_equals(3));
@@ -85,12 +95,31 @@ Convert3GatherMatmulMoeBlockToMoeOp::Convert3GatherMatmulMoeBlockToMoeOp() {
 
     auto swiglu_m = pattern::wrap_type<v1::Multiply>({swish_m, bgm_up_m});
 
+    // SiTU: softcap(gate, gate_cap) * sigmoid(gate) * softcap(up, up_cap), softcap(x, c) = c * tanh(x * (1 / c)).
+    struct SoftcapPattern {
+        std::shared_ptr<ov::Node> inv_cap, cap, out;
+    };
+    const auto softcap = [](const std::shared_ptr<ov::Node>& x) {
+        SoftcapPattern p;
+        p.inv_cap = pattern::wrap_type<v0::Constant>();
+        p.cap = pattern::wrap_type<v0::Constant>();
+        p.out = pattern::wrap_type<v1::Multiply>(
+            {pattern::wrap_type<v0::Tanh>({pattern::wrap_type<v1::Multiply>({x, p.inv_cap})}), p.cap});
+        return p;
+    };
+    const auto gate_softcap = softcap(bgm_gate_m);
+    const auto up_softcap = softcap(bgm_up_m);
+    auto situ_gate_m =
+        pattern::wrap_type<v1::Multiply>({gate_softcap.out, pattern::wrap_type<v0::Sigmoid>({bgm_gate_m})});
+    auto situ_m = pattern::wrap_type<v1::Multiply>({situ_gate_m, up_softcap.out});
+    auto gated_m = swiglu_m | situ_m;
+
     auto down_w_m = pattern::any_input();
-    auto bgm_down_4_m = pattern::wrap_type<GatherMatmul>({swiglu_m, down_w_m, topk_indices_m, pattern::any_input()});
+    auto bgm_down_4_m = pattern::wrap_type<GatherMatmul>({gated_m, down_w_m, topk_indices_m, pattern::any_input()});
     auto down_scale_m = pattern::any_input();
     auto down_zp_m = pattern::any_input();
     auto bgm_down_6_m = pattern::wrap_type<GatherMatmulCompressed>(
-        {swiglu_m, down_w_m, topk_indices_m, pattern::any_input(), down_scale_m, down_zp_m});
+        {gated_m, down_w_m, topk_indices_m, pattern::any_input(), down_scale_m, down_zp_m});
     auto bgm_down_m = bgm_down_4_m | bgm_down_6_m;
 
     auto routing_m = pattern::any_input();
@@ -124,10 +153,25 @@ Convert3GatherMatmulMoeBlockToMoeOp::Convert3GatherMatmulMoeBlockToMoeOp() {
 
         // Extract expert_beta and detect activation type from the matched gate activation node.
         float expert_beta = 1.0f;
+        float gate_cap = 0.0f, up_cap = 0.0f;
         ov::op::internal::MOE::Activation_type activation_type = ov::op::internal::MOE::Activation_type::SWIGLU;
-        auto activation_node = pm.at(swish_m).get_node_shared_ptr();
-
-        if (auto swish_op = ov::as_type_ptr<v4::Swish>(activation_node)) {
+        // Returns 0 unless the softcap constants are c and 1 / c.
+        const auto softcap_cap = [&](const SoftcapPattern& p) {
+            float c = 0.0f, inv = 0.0f;
+            if (!ov::op::util::get_single_value(ov::as_type_ptr<v0::Constant>(pm.at(p.cap).get_node_shared_ptr()), c) ||
+                !ov::op::util::get_single_value(ov::as_type_ptr<v0::Constant>(pm.at(p.inv_cap).get_node_shared_ptr()),
+                                                inv))
+                return 0.0f;
+            return c > 0.0f && std::abs(c * inv - 1.0f) < 1e-3f ? c : 0.0f;
+        };
+        const auto activation_node = pm.count(swish_m) ? pm.at(swish_m).get_node_shared_ptr() : nullptr;
+        if (pm.count(situ_m)) {
+            gate_cap = softcap_cap(gate_softcap);
+            up_cap = softcap_cap(up_softcap);
+            if (gate_cap == 0.0f || up_cap == 0.0f)
+                return false;
+            activation_type = ov::op::internal::MOE::Activation_type::SITU;
+        } else if (auto swish_op = ov::as_type_ptr<v4::Swish>(activation_node)) {
             if (swish_op->get_input_size() > 1) {
                 if (auto beta_const = ov::as_type_ptr<v0::Constant>(swish_op->get_input_node_shared_ptr(1))) {
                     expert_beta = beta_const->cast_vector<float>()[0];
@@ -169,6 +213,33 @@ Convert3GatherMatmulMoeBlockToMoeOp::Convert3GatherMatmulMoeBlockToMoeOp() {
                 return false;
             }
 
+            const std::array<ov::Output<ov::Node>, 3> weights{gate_w, up_w, down_w};
+            const std::array<ov::Output<ov::Node>, 3> scales{pm.at(gate_scale_m),
+                                                             pm.at(up_scale_m),
+                                                             pm.at(down_scale_m)};
+            const std::array<ov::Output<ov::Node>, 3> zero_points{pm.at(gate_zp_m), pm.at(up_zp_m), pm.at(down_zp_m)};
+            const auto symmetric = [](const ov::Output<ov::Node>& zp) {
+                return zp.get_element_type() == ov::element::dynamic;
+            };
+            const auto is_signed = [](const ov::Output<ov::Node>& w) {
+                return w.get_element_type() == ov::element::i8 || w.get_element_type() == ov::element::i4;
+            };
+            const bool any_u3 = std::any_of(weights.begin(), weights.end(), [](const ov::Output<ov::Node>& w) {
+                return w.get_element_type() == ov::element::u3;
+            });
+            const size_t group_size = weight_group_size(weights[0], scales[0]);
+            if (group_size != std::numeric_limits<size_t>::max() && group_size % group_size_alignment != 0)
+                return false;
+            for (size_t i = 1; i < weights.size(); ++i) {
+                if (weight_group_size(weights[i], scales[i]) != group_size)
+                    return false;
+                // Gate and up share a kernel; down may differ in signedness and zero point, except for u3
+                const bool must_match = i == 1 || any_u3;
+                if (must_match && (is_signed(weights[i]) != is_signed(weights[0]) ||
+                                   symmetric(zero_points[i]) != symmetric(zero_points[0])))
+                    return false;
+            }
+
             const auto prepare_zero_point = [](const ov::Output<ov::Node>& zp, const ov::Output<ov::Node>& weights) {
                 // Note: OneDNN groupedMM has no u3 zero points: convert them to u8 (as for FullyConnectedCompressed)
                 if (weights.get_element_type() != ov::element::u3 || zp.get_element_type() != ov::element::u3) {
@@ -185,15 +256,15 @@ Convert3GatherMatmulMoeBlockToMoeOp::Convert3GatherMatmulMoeBlockToMoeOp() {
                 hidden_states,
                 routing,
                 topk_indices,
-                gate_w,
-                pm.at(gate_scale_m),
-                prepare_zero_point(pm.at(gate_zp_m), gate_w),
-                up_w,
-                pm.at(up_scale_m),
-                prepare_zero_point(pm.at(up_zp_m), up_w),
-                down_w,
-                pm.at(down_scale_m),
-                prepare_zero_point(pm.at(down_zp_m), down_w),
+                weights[0],
+                scales[0],
+                prepare_zero_point(zero_points[0], weights[0]),
+                weights[1],
+                scales[1],
+                prepare_zero_point(zero_points[1], weights[1]),
+                weights[2],
+                scales[2],
+                prepare_zero_point(zero_points[2], weights[2]),
             };
 
             // Populate compressed config from weight shapes
@@ -204,18 +275,18 @@ Convert3GatherMatmulMoeBlockToMoeOp::Convert3GatherMatmulMoeBlockToMoeOp() {
             auto topk_shape = topk_indices.get_partial_shape();
             OPENVINO_ASSERT(topk_shape[1].is_static(), "K dimension in moe topk input should be static.");
 
-            // group_size derived from down-scale; weight_logical_K handles rank-3/4.
             const auto gate_K = weight_logical_K(weight_shape);
-            const auto down_K = weight_logical_K(pm.at(down_w_m).get_partial_shape().to_shape());
-            const auto down_scale_shape = pm.at(down_scale_m).get_partial_shape().to_shape();
-            const size_t down_num_groups = (down_scale_shape.size() >= 3) ? down_scale_shape[2] : 1;
-            const size_t group_size =
-                (down_num_groups <= 1) ? std::numeric_limits<size_t>::max() : (down_K / down_num_groups);
             // dynamic-typed zp = symmetric placeholder.
-            const bool has_zp = pm.at(gate_zp_m).get_element_type() != ov::element::dynamic;
+            const bool has_zp = !std::all_of(zero_points.begin(), zero_points.end(), symmetric);
 
             MOECompressed::Config compressed_config{
-                {ov::op::internal::MOE::Expert_type::GEMM3_SWIGLU, 0.0f, expert_beta, 0, activation_type},
+                {ov::op::internal::MOE::Expert_type::GEMM3_SWIGLU,
+                 0.0f,
+                 expert_beta,
+                 0,
+                 activation_type,
+                 gate_cap,
+                 up_cap},
                 gate_K,
                 weight_shape[1],
                 weight_shape[0],
@@ -244,7 +315,9 @@ Convert3GatherMatmulMoeBlockToMoeOp::Convert3GatherMatmulMoeBlockToMoeOp() {
                                                  0.0f,
                                                  expert_beta,
                                                  0,
-                                                 activation_type};
+                                                 activation_type,
+                                                 gate_cap,
+                                                 up_cap};
             // Plain MOE with 6 inputs
             ov::OutputVector moe_inputs = {hidden_states, routing, topk_indices, gate_w, up_w, down_w};
 
@@ -429,12 +502,7 @@ Convert2GatherMatmulMoeBlockToMoeOp::Convert2GatherMatmulMoeBlockToMoeOp() {
             OPENVINO_ASSERT(topk_indices_shape[topk_rank - 1].is_static(),
                             "K dimension in moe topk_indices input should be static.");
 
-            // group_size derived from down-scale; weight_logical_K handles rank-3/4.
-            const auto down_K = weight_logical_K(pm.at(down_w_m).get_partial_shape().to_shape());
-            const auto down_scale_shape = pm.at(down_scale_m).get_partial_shape().to_shape();
-            const size_t down_num_groups = (down_scale_shape.size() >= 3) ? down_scale_shape[2] : 1;
-            const size_t group_size =
-                (down_num_groups <= 1) ? std::numeric_limits<size_t>::max() : (down_K / down_num_groups);
+            const size_t group_size = weight_group_size(pm.at(down_w_m), pm.at(down_scale_m));
 
             MOECompressed::Config compressed_config{
                 {ov::op::internal::MOE::Expert_type::GEMM2_BIAS_SWIGLU_CLAMP, expert_alpha, expert_beta, gate_idx},

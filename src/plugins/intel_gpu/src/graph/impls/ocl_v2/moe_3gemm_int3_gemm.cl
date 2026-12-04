@@ -222,7 +222,7 @@ KERNEL(moe_int3_gemm)(
             unroll_for (uint j = 0; j < NB; ++j) {
                 const size_t idx = (size_t)(row_begin + m0 + t) * N_SIZE + n0 + j * SIMD + lane;
 #if GATE_ACT_MUL
-                output[idx] = (half)(MOE_GATE_ACT(acc_f[j][t]) * (float)up[idx]);
+                output[idx] = (half)(MOE_GATE_ACT(acc_f[j][t]) * MOE_UP_ACT((float)up[idx]));
 #else
                 output[idx] = (half)acc_f[j][t];
 #endif
