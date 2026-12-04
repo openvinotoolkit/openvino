@@ -473,6 +473,7 @@ static void run_row11(format conv_fmt, bool use_resample_view = false, bool late
     ov::intel_gpu::ImplementationDesc od = {conv_fmt, "", impl_types::onednn};
     auto make_config = [&](bool resolution_on) {
         ExecutionConfig config = get_test_default_config(engine);
+        config.set_property(ov::intel_gpu::memory_optimization_mode(ov::intel_gpu::MemoryOptMode::legacy));  // pins the legacy restriction behaviour
         config.set_property(ov::intel_gpu::optimize_data(true));
         ov::intel_gpu::ImplForcingMap forced{{"conv1", od}, {"conv2", od}, {"conv2b", od}, {"conv3", od}};
         if (use_resample_view)

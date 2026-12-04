@@ -36,6 +36,7 @@ namespace {
 
 ExecutionConfig make_cfg(engine& eng, bool oracle = true, bool optimize = true) {
     ExecutionConfig config = get_test_default_config(eng);
+    config.set_property(ov::intel_gpu::memory_optimization_mode(ov::intel_gpu::MemoryOptMode::legacy));  // these tests pin the legacy (P1/P2-a) behaviour; the default is unified_pool
     config.set_property(ov::intel_gpu::optimize_data(optimize));
     config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
     config.set_property(ov::intel_gpu::queue_type(QueueTypes::in_order));

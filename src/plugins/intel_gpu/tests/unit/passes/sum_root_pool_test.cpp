@@ -75,6 +75,7 @@ const ov::PartialShape kA{1, 4, 8, 8};
 
 ExecutionConfig hand_cfg(engine& eng, const std::vector<std::string>& outputs) {
     ExecutionConfig config = get_test_default_config(eng);
+    config.set_property(ov::intel_gpu::memory_optimization_mode(ov::intel_gpu::MemoryOptMode::legacy));  // these tests pin the legacy (P1/P2-a) behaviour; the default is unified_pool
     config.set_property(ov::intel_gpu::optimize_data(false));
     config.set_property(ov::intel_gpu::queue_type(QueueTypes::in_order));
     config.set_property(ov::intel_gpu::enable_sum_root_pool(true));
@@ -349,6 +350,7 @@ TEST(sum_root_pool_census, C0_2_helper_is_nullopt_without_a_onednn_writer) {
 TEST(sum_root_pool_census, C0_3_dynamic_sum_is_not_supported_guard) {
     auto& eng = get_test_engine();
     ExecutionConfig config = get_test_default_config(eng);
+    config.set_property(ov::intel_gpu::memory_optimization_mode(ov::intel_gpu::MemoryOptMode::legacy));  // these tests pin the legacy (P1/P2-a) behaviour; the default is unified_pool
     config.set_property(ov::intel_gpu::optimize_data(true));
     config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
     config.set_property(ov::intel_gpu::queue_type(QueueTypes::in_order));
@@ -386,6 +388,7 @@ namespace {
 
 program::ptr build_pipeline(engine& eng, bool sum_switch, QueueTypes q, const std::function<void(ExecutionConfig&)>& tweak = {}) {
     ExecutionConfig config = get_test_default_config(eng);
+    config.set_property(ov::intel_gpu::memory_optimization_mode(ov::intel_gpu::MemoryOptMode::legacy));  // these tests pin the legacy (P1/P2-a) behaviour; the default is unified_pool
     config.set_property(ov::intel_gpu::optimize_data(true));
     config.set_property(ov::intel_gpu::queue_type(q));
     config.set_property(ov::intel_gpu::enable_sum_root_pool(sum_switch));
@@ -892,6 +895,7 @@ fc_graph chain_mid_graph(engine& eng) {
 
 ExecutionConfig real_cfg(engine& eng, const fc_graph& g, bool sum_switch) {
     ExecutionConfig config = get_test_default_config(eng);
+    config.set_property(ov::intel_gpu::memory_optimization_mode(ov::intel_gpu::MemoryOptMode::legacy));  // these tests pin the legacy (P1/P2-a) behaviour; the default is unified_pool
     config.set_property(ov::intel_gpu::optimize_data(true));
     config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
     config.set_property(ov::intel_gpu::force_implementations(g.forced));
@@ -1571,6 +1575,7 @@ topology topo_sum_into_concat(engine& eng) {
 
 ExecutionConfig concat_sum_cfg(engine& eng, bool sum_switch, bool concat_switch, bool res_1a = true) {
     ExecutionConfig config = get_test_default_config(eng);
+    config.set_property(ov::intel_gpu::memory_optimization_mode(ov::intel_gpu::MemoryOptMode::legacy));  // these tests pin the legacy (P1/P2-a) behaviour; the default is unified_pool
     config.set_property(ov::intel_gpu::optimize_data(true));
     config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
     config.set_property(ov::intel_gpu::queue_type(QueueTypes::in_order));
@@ -1820,6 +1825,7 @@ topology topo_padded_root(engine& eng) {
 
 ExecutionConfig padded_cfg(engine& eng, bool sum_switch) {
     ExecutionConfig config = get_test_default_config(eng);
+    config.set_property(ov::intel_gpu::memory_optimization_mode(ov::intel_gpu::MemoryOptMode::legacy));  // these tests pin the legacy (P1/P2-a) behaviour; the default is unified_pool
     config.set_property(ov::intel_gpu::optimize_data(true));
     config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
     config.set_property(ov::intel_gpu::queue_type(QueueTypes::in_order));
@@ -1891,6 +1897,7 @@ TEST(sum_root_pool_p1c1_onednn, C_21_sum_class_and_concat_class_intersect) {
     };
     auto cfg = [&](bool on) {
         ExecutionConfig config = get_test_default_config(eng);
+        config.set_property(ov::intel_gpu::memory_optimization_mode(ov::intel_gpu::MemoryOptMode::legacy));  // these tests pin the legacy (P1/P2-a) behaviour; the default is unified_pool
         config.set_property(ov::intel_gpu::optimize_data(true));
         config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
         config.set_property(ov::intel_gpu::queue_type(QueueTypes::in_order));

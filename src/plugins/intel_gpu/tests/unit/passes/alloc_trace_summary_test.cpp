@@ -46,6 +46,7 @@ namespace {
 
 ExecutionConfig trace_cfg(engine& eng, int trace_level = 2, const std::vector<std::string>& outputs = {}) {
     ExecutionConfig config = get_test_default_config(eng);
+    config.set_property(ov::intel_gpu::memory_optimization_mode(ov::intel_gpu::MemoryOptMode::legacy));  // these tests pin the legacy (P1/P2-a) behaviour; the default is unified_pool
     config.set_property(ov::intel_gpu::optimize_data(true));
     config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
     if (trace_level > 0) {

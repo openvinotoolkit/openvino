@@ -91,6 +91,7 @@ ov::intel_gpu::ImplementationDesc impl_desc(impl_types t) {
 ExecutionConfig opt_config(engine& eng, const ov::intel_gpu::ImplForcingMap& forced, const std::vector<std::string>& custom_outputs,
                            QueueTypes q = QueueTypes::in_order) {
     ExecutionConfig config = get_test_default_config(eng);
+    config.set_property(ov::intel_gpu::memory_optimization_mode(ov::intel_gpu::MemoryOptMode::legacy));  // these tests pin the legacy (P1/P2-a) behaviour; the default is unified_pool
     config.set_property(ov::intel_gpu::optimize_data(true));
     config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
     config.set_property(ov::intel_gpu::force_implementations(forced));
@@ -103,6 +104,7 @@ ExecutionConfig opt_config(engine& eng, const ov::intel_gpu::ImplForcingMap& for
 
 ExecutionConfig ref_config(engine& eng, const std::vector<std::string>& custom_outputs) {
     ExecutionConfig config = get_test_default_config(eng);
+    config.set_property(ov::intel_gpu::memory_optimization_mode(ov::intel_gpu::MemoryOptMode::legacy));  // these tests pin the legacy (P1/P2-a) behaviour; the default is unified_pool
     config.set_property(ov::intel_gpu::optimize_data(false));
     config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
     if (!custom_outputs.empty()) {

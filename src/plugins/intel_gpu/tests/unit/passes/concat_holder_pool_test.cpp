@@ -53,6 +53,7 @@ layout in_l(size_t f = 16) {
 
 ExecutionConfig make_cfg(engine& eng, bool holder_pool, QueueTypes q = QueueTypes::in_order, size_t trace_level = 1) {
     ExecutionConfig config = get_test_default_config(eng);
+    config.set_property(ov::intel_gpu::memory_optimization_mode(ov::intel_gpu::MemoryOptMode::legacy));  // these tests pin the legacy (P1/P2-a) behaviour; the default is unified_pool
     config.set_property(ov::intel_gpu::optimize_data(true));
     config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
     config.set_property(ov::intel_gpu::queue_type(q));

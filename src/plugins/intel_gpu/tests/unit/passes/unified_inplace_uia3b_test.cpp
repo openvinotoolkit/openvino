@@ -230,7 +230,10 @@ TEST(unified_inplace_uia3b, U1_unified_mode_alone_promotes_a_static_concat_holde
 TEST(unified_inplace_uia3b, U3_sum_pool_predicate_follows_mode_or_old_switch) {
     auto& eng = get_test_engine();
     {
+        ExecutionConfig def = get_test_default_config(eng);   // the default mode is unified_pool
+        EXPECT_TRUE(class_level::unified_pool_mode(def));
         ExecutionConfig plain = get_test_default_config(eng);
+        plain.set_property(ov::intel_gpu::memory_optimization_mode(MemoryOptMode::legacy));
         EXPECT_FALSE(class_level::sum_pool_enabled(plain));
         EXPECT_FALSE(class_level::concat_pool_enabled(plain));
         EXPECT_FALSE(class_level::dynamic_concat_pool_enabled(plain));
@@ -238,6 +241,7 @@ TEST(unified_inplace_uia3b, U3_sum_pool_predicate_follows_mode_or_old_switch) {
     }
     {
         ExecutionConfig old_sw = get_test_default_config(eng);
+        old_sw.set_property(ov::intel_gpu::memory_optimization_mode(MemoryOptMode::legacy));
         old_sw.set_property(ov::intel_gpu::enable_sum_root_pool(true));
         old_sw.set_property(ov::intel_gpu::enable_concat_holder_pool(true));
         EXPECT_TRUE(class_level::sum_pool_enabled(old_sw));

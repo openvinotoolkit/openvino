@@ -63,9 +63,8 @@ ExecutionConfig make_cfg(engine& eng, mode m, const std::vector<std::string>& ou
     } else {
         cfg.set_property(ov::intel_gpu::queue_type(QueueTypes::in_order));
     }
-    if (m == mode::unified) {
-        cfg.set_property(ov::intel_gpu::memory_optimization_mode(MemoryOptMode::unified_pool));
-    }
+    // the default is unified_pool: legacy and OOOQ variants must pin legacy explicitly
+    cfg.set_property(ov::intel_gpu::memory_optimization_mode(m == mode::unified ? MemoryOptMode::unified_pool : MemoryOptMode::legacy));
     if (!outputs.empty()) {
         cfg.set_property(ov::intel_gpu::custom_outputs(outputs));
     }

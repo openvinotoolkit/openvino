@@ -454,11 +454,11 @@ ExecutionConfig cfg_with_old_switches(MemoryOptMode mode) {
 }
 }  // namespace
 
-TEST(unified_inplace_uia3a, MODE_default_is_legacy_and_old_switches_keep_their_meaning) {
+TEST(unified_inplace_uia3a, MODE_default_is_unified_and_legacy_keeps_old_switch_meaning) {
     auto& eng = get_test_engine();
     ExecutionConfig plain = get_test_default_config(eng);
     plain.finalize(eng);
-    EXPECT_EQ(plain.get_memory_optimization_mode(), MemoryOptMode::legacy);
+    EXPECT_EQ(plain.get_memory_optimization_mode(), MemoryOptMode::unified_pool);
 
     auto cfg = cfg_with_old_switches(MemoryOptMode::legacy);
     cfg.finalize(eng);
@@ -494,6 +494,7 @@ TEST(unified_inplace_uia3a, MODE_unified_pool_ignores_environment_set_old_switch
 
     ASSERT_EQ(setenv("OV_GPU_ENABLE_SUM_ROOT_POOL", "1", 1), 0);
     ExecutionConfig legacy = get_test_default_config(eng);
+    legacy.set_property(ov::intel_gpu::memory_optimization_mode(MemoryOptMode::legacy));
     legacy.finalize(eng);
     unsetenv("OV_GPU_ENABLE_SUM_ROOT_POOL");
     EXPECT_TRUE(legacy.get_enable_sum_root_pool()) << "control: legacy honours the environment";
