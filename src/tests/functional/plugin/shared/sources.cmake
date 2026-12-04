@@ -225,6 +225,7 @@ set(FUNC_SHARED_TESTS_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/include/shared_test_classes/subgraph/matmul_multiply_fusion.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/shared_test_classes/subgraph/matmul_squeeze_add.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/shared_test_classes/subgraph/matmul_transpose_to_reshape.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/include/shared_test_classes/subgraph/mean_pooling_f16.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/shared_test_classes/subgraph/memory_LSTMCell.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/shared_test_classes/subgraph/msda_pattern.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/shared_test_classes/subgraph/mul_conv_fusion.hpp
@@ -420,6 +421,7 @@ set(FUNC_SHARED_TESTS_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/include/subgraph_tests/matmul_multiply_fusion.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/subgraph_tests/matmul_squeeze_add.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/subgraph_tests/matmul_transpose_to_reshape.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/include/subgraph_tests/mean_pooling_f16.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/subgraph_tests/memory_LSTMCell.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/subgraph_tests/msda_pattern.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/subgraph_tests/mul_conv_fusion.hpp
@@ -664,6 +666,7 @@ set(FUNC_SHARED_TESTS_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/src/subgraph/matmul_multiply_fusion.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/subgraph/matmul_squeeze_add.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/subgraph/matmul_transpose_to_reshape.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/subgraph/mean_pooling_f16.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/subgraph/memory_LSTMCell.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/subgraph/msda_pattern.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/subgraph/mul_conv_fusion.cpp

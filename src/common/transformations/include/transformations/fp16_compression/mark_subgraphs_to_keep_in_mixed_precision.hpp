@@ -21,7 +21,10 @@ constexpr auto float16_min_normalized = float16::from_bits(0x0400);
  * @ingroup ov_transformation_common_api
  * @brief: MarkSugraphsToKeepInMixedPrecision container for marking passes which marks subgraphs
  * to be kept in f32 for mixed precision inference. Includes passes for the following patterns:
- * L2Normalize, MVN, ShapeOf subgraphs, Exp in ReduceOp paths and Division with small eps values.
+ * L2Normalize, MVN, ShapeOf subgraphs, Exp in ReduceOp paths, Division with small eps values and means computed as
+ * a sum divided by a count or a length. These means are marked in the nodes of the given model only, not in the bodies
+ * of its If/Loop/TensorIterator nodes: ConvertPrecision runs this pass on each body. A floating-point Constant read by
+ * such a mean and by other nodes is copied for the mean (the copy shares its data).
  */
 class ov::pass::MarkSugraphsToKeepInMixedPrecision : public ov::pass::ModelPass {
 public:
