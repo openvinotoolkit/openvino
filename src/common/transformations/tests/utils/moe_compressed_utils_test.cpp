@@ -50,25 +50,6 @@ TEST(MoECompressedUtilsTest, WeightKAndScaleGroups) {
     EXPECT_EQ(get_moe_scale_groups(ov::Shape{4, 8}), 1u);
 }
 
-TEST(MoECompressedUtilsTest, ScalarZeroPointOnlyForU3) {
-    auto u3_weights = ov::op::v0::Constant::create(ov::element::u3, {2, 4, 8}, std::vector<int>(64, 1));
-    auto u4_weights = ov::op::v0::Constant::create(ov::element::u4, {2, 4, 8}, std::vector<int>(64, 1));
-    auto scalar = ov::op::v0::Constant::create(ov::element::u8, {1, 1, 1}, {1});
-    auto per_group = ov::op::v0::Constant::create(ov::element::u8, {2, 4, 1}, std::vector<int>(8, 1));
-    EXPECT_TRUE(is_moe_zero_point_supported(scalar, u3_weights));
-    EXPECT_FALSE(is_moe_zero_point_supported(scalar, u4_weights));
-    EXPECT_TRUE(is_moe_zero_point_supported(per_group, u4_weights));
-}
-
-TEST(MoECompressedUtilsTest, U3ZeroPointIsConvertedToU8) {
-    auto u3_weights = ov::op::v0::Constant::create(ov::element::u3, {2, 4, 8}, std::vector<int>(64, 1));
-    auto u4_weights = ov::op::v0::Constant::create(ov::element::u4, {2, 4, 8}, std::vector<int>(64, 1));
-    auto u3_zp = ov::op::v0::Constant::create(ov::element::u3, {2, 4, 1}, std::vector<int>(8, 5));
-    auto u4_zp = ov::op::v0::Constant::create(ov::element::u4, {2, 4, 1}, std::vector<int>(8, 5));
-    EXPECT_EQ(prepare_moe_zero_point(u3_zp, u3_weights).get_element_type(), ov::element::u8);
-    EXPECT_EQ(prepare_moe_zero_point(u4_zp, u4_weights).get_element_type(), ov::element::u4);
-}
-
 TEST(MoECompressedUtilsTest, GateActivation) {
     auto data = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::Shape{2, 4});
     const auto swish = get_moe_gate_activation(std::make_shared<ov::op::v4::Swish>(data));
@@ -156,6 +137,19 @@ TEST_F(MakeGemm3MoECompressedTest, DeclinesScalarZeroPointOfNonU3Weights) {
     auto down = projection(64, 32, 2, true);
     down.zero_point = constant(ov::element::u4, {1, 1, 1});
     EXPECT_FALSE(make(projection(32, 64, 2, true), projection(32, 64, 2, true), down));
+}
+
+TEST_F(MakeGemm3MoECompressedTest, U3ZeroPointsAreConvertedToU8) {
+    auto u3_projection = [&](size_t out, size_t in, size_t groups) {
+        auto result = projection(out, in, groups, true, ov::element::u3);
+        result.zero_point = constant(ov::element::u3, {1, 1, 1});
+        return result;
+    };
+    const auto moe = make(u3_projection(32, 64, 2), u3_projection(32, 64, 2), u3_projection(64, 32, 2));
+    ASSERT_TRUE(moe);
+    for (size_t zero_point_input : {5, 8, 11}) {
+        EXPECT_EQ(moe->get_input_element_type(zero_point_input), ov::element::u8);
+    }
 }
 
 TEST_F(MakeGemm3MoECompressedTest, DeclinesInconsistentWeightShapes) {

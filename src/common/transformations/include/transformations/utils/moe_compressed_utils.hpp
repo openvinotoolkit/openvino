@@ -44,15 +44,6 @@ TRANSFORMATIONS_API size_t get_moe_scale_groups(const ov::Shape& scale_shape);
 TRANSFORMATIONS_API std::optional<size_t> get_moe_group_size(
     const std::vector<std::pair<size_t, size_t>>& k_and_groups);
 
-/// Whether MOECompressed takes the zero point: a scalar one only for u3 weights (oneDNN grouped GEMM common zero
-/// point).
-TRANSFORMATIONS_API bool is_moe_zero_point_supported(const ov::Output<ov::Node>& zero_point,
-                                                     const ov::Output<ov::Node>& weights);
-
-/// The zero point as MOECompressed takes it: u3 zero points are converted to u8, as oneDNN grouped GEMM has no u3 ones.
-TRANSFORMATIONS_API ov::Output<ov::Node> prepare_moe_zero_point(const ov::Output<ov::Node>& zero_point,
-                                                                const ov::Output<ov::Node>& weights);
-
 /// Gate activation of the matched Swish / Gelu node, std::nullopt if MOECompressed cannot compute it (e.g. a Swish beta
 /// that is not a constant).
 TRANSFORMATIONS_API std::optional<MoEGateActivation> get_moe_gate_activation(
@@ -61,7 +52,8 @@ TRANSFORMATIONS_API std::optional<MoEGateActivation> get_moe_gate_activation(
 /// Builds the 3-GEMM MOECompressed (GEMM3_SWIGLU) of the gate, up and down projections of all the experts. The config
 /// is derived from the shapes of the weights and of `topk_indices` [tokens, top_k]. Returns nullptr if MOECompressed
 /// cannot take the projections: dynamic shapes, inconsistent weight shapes, a zero point on some of the projections
-/// only or an unsupported one, projections quantized in groups of different size.
+/// only or an unsupported one (a scalar one is taken for u3 weights only), projections quantized in groups of different
+/// size. u3 zero points are converted to u8, as oneDNN grouped GEMM has no u3 ones.
 TRANSFORMATIONS_API std::shared_ptr<ov::op::internal::MOECompressed> make_gemm3_moe_compressed(
     const ov::Output<ov::Node>& hidden_states,
     const ov::Output<ov::Node>& routing_weights,

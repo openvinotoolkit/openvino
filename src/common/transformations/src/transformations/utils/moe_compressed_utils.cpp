@@ -26,8 +26,19 @@ bool has_zero_point(const ov::Output<ov::Node>& zero_point) {
     return zero_point.get_node() != nullptr && zero_point.get_element_type() != ov::element::dynamic;
 }
 
-bool is_static_expert_input(const ov::Output<ov::Node>& output) {
-    return output.get_partial_shape().is_static();
+// A scalar zero point is supported only for u3 weights (oneDNN grouped GEMM common zero point)
+bool is_zero_point_supported(const ov::Output<ov::Node>& zero_point, const ov::Output<ov::Node>& weights) {
+    return weights.get_element_type() == ov::element::u3 || ov::shape_size(zero_point.get_shape()) != 1;
+}
+
+// oneDNN grouped GEMM has no u3 zero points: they are converted to u8, as for FullyConnectedCompressed
+ov::Output<ov::Node> prepare_zero_point(const ov::Output<ov::Node>& zero_point, const ov::Output<ov::Node>& weights) {
+    if (weights.get_element_type() != ov::element::u3 || zero_point.get_element_type() != ov::element::u3) {
+        return zero_point;
+    }
+    auto result = make_try_fold<ov::op::v0::Convert>(zero_point, ov::element::u8);
+    ov::copy_runtime_info(zero_point.get_node_shared_ptr(), result);
+    return result->output(0);
 }
 
 }  // namespace
@@ -60,20 +71,6 @@ std::optional<size_t> get_moe_group_size(const std::vector<std::pair<size_t, siz
         group_size = k / projection_groups;
     }
     return group_size;
-}
-
-bool is_moe_zero_point_supported(const ov::Output<ov::Node>& zero_point, const ov::Output<ov::Node>& weights) {
-    return weights.get_element_type() == ov::element::u3 || ov::shape_size(zero_point.get_shape()) != 1;
-}
-
-ov::Output<ov::Node> prepare_moe_zero_point(const ov::Output<ov::Node>& zero_point,
-                                            const ov::Output<ov::Node>& weights) {
-    if (weights.get_element_type() != ov::element::u3 || zero_point.get_element_type() != ov::element::u3) {
-        return zero_point;
-    }
-    auto result = make_try_fold<ov::op::v0::Convert>(zero_point, ov::element::u8);
-    ov::copy_runtime_info(zero_point.get_node_shared_ptr(), result);
-    return result->output(0);
 }
 
 std::optional<MoEGateActivation> get_moe_gate_activation(const std::shared_ptr<ov::Node>& activation) {
@@ -109,7 +106,7 @@ std::shared_ptr<ov::op::internal::MOECompressed> make_gemm3_moe_compressed(const
         return nullptr;
     }
     for (const auto* projection : projections) {
-        if (!is_static_expert_input(projection->weights) || !is_static_expert_input(projection->scale)) {
+        if (projection->weights.get_partial_shape().is_dynamic() || projection->scale.get_partial_shape().is_dynamic()) {
             return nullptr;
         }
         const auto rank = projection->weights.get_shape().size();
@@ -148,11 +145,11 @@ std::shared_ptr<ov::op::internal::MOECompressed> make_gemm3_moe_compressed(const
                 std::make_shared<ov::op::v0::Constant>(ov::element::dynamic, ov::Shape{0})->output(0));
             continue;
         }
-        if (!is_static_expert_input(projection->zero_point) ||
-            !is_moe_zero_point_supported(projection->zero_point, projection->weights)) {
+        if (projection->zero_point.get_partial_shape().is_dynamic() ||
+            !is_zero_point_supported(projection->zero_point, projection->weights)) {
             return nullptr;
         }
-        zero_points.push_back(prepare_moe_zero_point(projection->zero_point, projection->weights));
+        zero_points.push_back(prepare_zero_point(projection->zero_point, projection->weights));
     }
 
     const ov::op::internal::MOECompressed::Config config{
