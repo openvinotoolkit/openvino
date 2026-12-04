@@ -87,7 +87,7 @@ std::vector<std::vector<float>> run_prefill(ov::Core& core, bool f16ic, size_t c
                      {"NPUW_LLM_PREFILL_CHUNK_SIZE", std::to_string(chunk_size)},
                      {"NPUW_LLM_PREFILL_ATTENTION_HINT", "STATIC"},
                      {"NPUW_LLM_GENERATE_ATTENTION_HINT", "STATIC"},
-                     {"++NPUW_LLM_PREFILL_CONFIG", ov::AnyMap{{"NPUW_F16IC", f16ic}}}};
+                     {"NPUW_F16IC", f16ic}};
     auto compiled = std::make_shared<ov::npuw::LLMCompiledModel>(
         ov::test::npuw::build_per_layer_inputs_probe_model(cfg),
         std::make_shared<ov::test::npuw::NullPlugin>(),
@@ -136,8 +136,7 @@ std::vector<std::vector<float>> run_prefill(ov::Core& core, bool f16ic, size_t c
             ov::npuw::util::find_port_by_name(compiled->outputs(), "per_layer_inputs_probe_output").value());
         const auto* ple_data = ple_output->data<float>() + ple_output->get_size() - input_len;
         for (size_t i = 0; i < input_len; ++i) {
-            const float expected =
-                prefill && f16ic ? static_cast<float>(ov::float16(ple.data<float>()[i])) : ple.data<float>()[i];
+            const float expected = f16ic ? static_cast<float>(ov::float16(ple.data<float>()[i])) : ple.data<float>()[i];
             EXPECT_FLOAT_EQ(ple_data[i], expected) << i;
         }
         const auto logits =

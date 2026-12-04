@@ -265,7 +265,9 @@ void merge_config_with(ov::AnyMap& lhs, const ov::AnyMap& rhs) {
     }
 }
 
-void convert_prefill_inputs_to_f16(std::shared_ptr<ov::Model>& model, const ov::AnyMap& config) {
+void convert_embedding_inputs_to_f16(std::shared_ptr<ov::Model>& model,
+                                     const ov::AnyMap& config,
+                                     const std::string& stage) {
     const auto f16ic = config.find("NPUW_F16IC");
     const bool use_f16ic = f16ic == config.end()
                                ? ::intel_npu::NPUW_F16IC::defaultValue()
@@ -289,7 +291,7 @@ void convert_prefill_inputs_to_f16(std::shared_ptr<ov::Model>& model, const ov::
         }
         ppp.input(name).tensor().set_element_type(ov::element::f16);
         changed = true;
-        LOG_INFO("Using f16 for prefill input " << name);
+        LOG_INFO("Using f16 for " << stage << " input " << name);
     }
     if (changed) {
         model = ppp.build();
@@ -1694,7 +1696,10 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
     }
 
     if (!m_is_whisper && !m_is_embedding && !m_is_encoder_embedding) {
-        convert_prefill_inputs_to_f16(prefill_model, prefill_config);
+        convert_embedding_inputs_to_f16(prefill_model, prefill_config, "prefill");
+        for (auto& model_variant : generate_model_variants) {
+            convert_embedding_inputs_to_f16(model_variant, generate_config, "generate");
+        }
     }
 
     // Compile multiple generate model variants with different sizes
