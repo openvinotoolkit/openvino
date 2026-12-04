@@ -78,6 +78,14 @@ public:
 
     void hint_evict() noexcept override;
 
+    /// \brief Same as hint_evict(), but only for the pages lying completely inside this buffer.
+    void hint_evict_full_pages() noexcept;
+
+    /// \brief Evicts the pages lying completely inside a range of the source buffer this buffer is a view of.
+    /// \param source_offset Offset of the range from the beginning of the source buffer.
+    /// \param size Size of the range in bytes.
+    void hint_evict_full_pages(size_t source_offset, size_t size) noexcept;
+
     util::PrefetchToken hint_prefetch() noexcept override;
 
 protected:

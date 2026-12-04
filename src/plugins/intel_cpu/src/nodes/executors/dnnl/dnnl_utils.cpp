@@ -15,6 +15,7 @@
 #include <unordered_map>
 
 #include "cache/multi_cache.h"
+#include "constant_eviction.hpp"
 #include "cpu_memory.h"
 #include "dnnl_extension_utils.h"
 #include "memory_desc/cpu_memory_desc_utils.h"
@@ -36,15 +37,22 @@ MemoryPtr prepareWeightsMemory(const DnnlMemoryDescPtr& srcWeightDesc,
     const auto privateWeightCache = context->getPrivateWeightCache();
     OPENVINO_ASSERT(privateWeightCache, "privateWeightCache is nullptr");
 
-    return prepareWeightsMemory(srcWeightDesc,
-                                dstWeightDesc,
-                                weightsMem,
-                                context->getEngine(),
-                                context->getRuntimeCache(),
-                                context->getWeightsCache(),
-                                privateWeightCache,
-                                context->getThreadPool(),
-                                needShiftSignedToUnsigned);
+    const auto& eviction = context->getConstantEvictionPlan();
+    bool repacked = false;
+    auto result = prepareWeightsMemory(srcWeightDesc,
+                                       dstWeightDesc,
+                                       weightsMem,
+                                       context->getEngine(),
+                                       context->getRuntimeCache(),
+                                       context->getWeightsCache(),
+                                       privateWeightCache,
+                                       context->getThreadPool(),
+                                       needShiftSignedToUnsigned,
+                                       eviction ? &repacked : nullptr);
+    if (repacked) {
+        eviction->onSourceReadComplete(weightsMem, ConstantEvictionPlan::ReadKind::WeightRepack);
+    }
+    return result;
 }
 
 MemoryPtr prepareWeightsMemory(const DnnlMemoryDescPtr& srcWeightDesc,
@@ -55,7 +63,8 @@ MemoryPtr prepareWeightsMemory(const DnnlMemoryDescPtr& srcWeightDesc,
                                const WeightsSharing::Ptr& globalWeightCache,
                                const std::shared_ptr<std::unordered_map<std::string, MemoryPtr>>& privateWeightCache,
                                const std::shared_ptr<ThreadPool>& threadPool,
-                               bool needShiftSignedToUnsigned) {
+                               bool needShiftSignedToUnsigned,
+                               bool* repacked) {
     const auto format = dstWeightDesc->serializeFormat();
     if (privateWeightCache) {
         auto itr = privateWeightCache->find(format);
@@ -71,6 +80,9 @@ MemoryPtr prepareWeightsMemory(const DnnlMemoryDescPtr& srcWeightDesc,
                                        src_wdt.is_signed() && dst_wdt.is_integral_number() && !dst_wdt.is_signed();
 
     auto create = [&]() {
+        if (repacked) {
+            *repacked = true;
+        }
         if (shiftSignedToUnsigned) {
             assert(src_wdt.bitwidth() == dst_wdt.bitwidth());
 

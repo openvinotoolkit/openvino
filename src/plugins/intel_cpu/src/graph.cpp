@@ -34,6 +34,7 @@
 #include <vector>
 
 #include "allocation_context.hpp"
+#include "constant_eviction.hpp"
 #include "cpu_memory.h"
 #include "cpu_types.h"
 #include "edge.h"
@@ -401,6 +402,39 @@ void Graph::Activate() {
     // OPENVINO_ASSERT(status == Status::Initialized, "Invalid graph status: ", static_cast<int>(status));
     Allocate();
 
+    if (const auto& eviction = m_context->getConstantEvictionPlan()) {
+        for (const auto& node : graphNodes) {
+            const auto* input = dynamic_cast<const node::Input*>(node.get());
+            if (!input || !input->getConstantOp() || node->getChildEdges().size() != 1) {
+                continue;
+            }
+            const auto edge = node->getChildEdgeAt(0);
+            const auto consumer = edge->getChild();
+            const auto type = consumer->getType();
+            const auto port = edge->getOutputNum();
+            // A Snippets Subgraph may repack a constant input on any port at compile time.
+            const bool weightInput = type == Type::Subgraph ||
+                                     (port == 1 && any_of(type, Type::MatMul, Type::FullyConnected, Type::Convolution));
+            const bool constantTransform = consumer->isConstant() && (type == Type::Reorder || type == Type::Convert) &&
+                                           consumer->getParentEdges().size() == 1;
+            if (!weightInput && !constantTransform) {
+                continue;
+            }
+            // Checked per port: a Convolution with a fused Sum is in-place on the sum input, not on its weights.
+            const auto& outConfs = consumer->getSelectedPrimitiveDescriptor()->getConfig().outConfs;
+            const bool aliased = consumer->inPlaceInputPort(port) >= 0 ||
+                                 std::any_of(outConfs.begin(), outConfs.end(), [port](const auto& conf) {
+                                     return conf.inPlace() == port;
+                                 });
+            if (!aliased) {
+                eviction->bind(*input->getConstantOp(),
+                               edge->getMemoryPtr(),
+                               weightInput ? ConstantEvictionPlan::ReadKind::WeightRepack
+                                           : ConstantEvictionPlan::ReadKind::ConstantTransform);
+            }
+        }
+        eviction->finishBinding();
+    }
     CreatePrimitivesAndExecConstants();
 
 #ifndef CPU_DEBUG_CAPS
@@ -540,6 +574,32 @@ void Graph::CreatePrimitivesAndExecConstants() const {
     OV_ITT_SCOPE(FIRST_INFERENCE, itt::domains::ov_intel_cpu_LT, "Graph::CreatePrimitivesAndExecConstants");
     using shared_memory_ptr = WeightsSharing::SharedMemory::Ptr;
 
+    const auto executeConstant = [this](const NodePtr& node) {
+        ExecuteNodeWithCatch(node);
+        const auto& eviction = m_context->getConstantEvictionPlan();
+        if (!eviction || node->getParentEdges().size() != 1 ||
+            (node->getType() != Type::Reorder && node->getType() != Type::Convert)) {
+            return;
+        }
+        const auto source = node->getParentEdgeAt(0)->getMemoryPtr();
+        const auto begin = reinterpret_cast<uintptr_t>(source->getData());
+        for (const auto& weakEdge : node->getChildEdges()) {
+            const auto edge = weakEdge.lock();
+            if (!edge) {
+                return;
+            }
+            const auto output = edge->getMemoryPtr();
+            const auto out = reinterpret_cast<uintptr_t>(output->getData());
+            const bool overlaps = out >= begin ? out - begin < source->getSize() : begin - out < output->getSize();
+            if (overlaps) {
+                return;
+            }
+        }
+        if (!node->getChildEdges().empty()) {
+            eviction->onSourceReadComplete(source, ConstantEvictionPlan::ReadKind::ConstantTransform);
+        }
+    };
+
     auto acquireSharedOutputs = [this](const NodePtr& node) {
         std::vector<shared_memory_ptr> outputs;
         bool hasLocalAllocatedEdges = false;
@@ -578,14 +638,14 @@ void Graph::CreatePrimitivesAndExecConstants() const {
             auto sharedOutputs = acquireSharedOutputs(node);
 
             if (std::get<0>(sharedOutputs) || std::get<1>(sharedOutputs)) {
-                ExecuteNodeWithCatch(node);
+                executeConstant(node);
 
                 for (auto& output : std::get<2>(sharedOutputs)) {
                     output->valid(true);
                 }
             }
         } else {
-            ExecuteNodeWithCatch(node);
+            executeConstant(node);
         }
     }
 }
