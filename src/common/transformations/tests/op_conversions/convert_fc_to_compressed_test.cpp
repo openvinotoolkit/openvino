@@ -271,3 +271,20 @@ TEST_F(TransformationTestsF, ConvertFCToCompressedRank0ScaleZpWithTranspose) {
         model_ref = std::make_shared<ov::Model>(ov::OutputVector{fc_compressed}, ov::ParameterVector{input});
     }
 }
+
+TEST_F(TransformationTestsF, ConvertFCToCompressedSkipsOutputChannelGroups) {
+    auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{2, 32});
+    auto weights = ov::op::v0::Constant::create(ov::element::i8, ov::Shape{2, 16, 32}, {1});
+    auto convert = std::make_shared<ov::op::v0::Convert>(weights, ov::element::f32);
+    auto scale = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{2, 1, 32}, {0.25f});
+    auto multiply = std::make_shared<ov::op::v1::Multiply>(convert, scale);
+    auto shape = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{2}, {32, 32});
+    auto reshape = std::make_shared<ov::op::v1::Reshape>(multiply, shape, false);
+    auto fc = std::make_shared<ov::op::internal::FullyConnected>(input, reshape);
+    model = std::make_shared<ov::Model>(ov::OutputVector{fc}, ov::ParameterVector{input});
+    model_ref = model->clone();
+
+    manager.register_pass<ov::pass::ConvertFullyConnectedToFullyConnectedCompressed>(
+        std::vector<ov::element::Type>{ov::element::f32},
+        std::vector<ov::element::Type>{ov::element::i8});
+}

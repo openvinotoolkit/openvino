@@ -204,6 +204,12 @@ ConvertFullyConnectedToFullyConnectedCompressed::ConvertFullyConnectedToFullyCon
                                                                                           batched_weights,
                                                                                           result_nodes);
 
+        // Combining input-channel groups must reproduce the original FC weight matrix.
+        // A reshape that combines output-channel groups instead needs its explicit dequantization.
+        if (grouped && fc_input_b->get_output_shape(0) != weights_shape) {
+            return false;
+        }
+
         auto new_fc = std::make_shared<ov::op::internal::FullyConnectedCompressed>(pattern_map.at(activation),
                                                                                    fc_input_b,
                                                                                    pattern_map.at(bias),
