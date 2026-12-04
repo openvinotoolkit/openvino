@@ -56,7 +56,6 @@
 #    include "utils/precision_support.h"
 #endif
 #if defined(OV_CPU_WITH_KLEIDIAI)
-#    include "nodes/executors/kleidiai/kleidiai_mm.hpp"
 #    include "openvino/core/shape.hpp"
 #    include "utils/arm_isa_support.h"
 #endif
@@ -254,6 +253,11 @@ bool FullyConnected::isSupportedCompressedOperation([[maybe_unused]] const std::
         }
 
         const auto weightsType = op->input(WEIGHTS).get_element_type();
+        // KleidiAI reads every row of 4-bit weights from a byte boundary, while OpenVINO stores them back to back, so
+        // odd rows (IC for [OC, IC] weights, OC for [IC, OC] ones) keep the weights on the decompression path.
+        if (weightsType.bitwidth() == 4 && (IC % 2 != 0 || OC % 2 != 0)) {
+            return false;
+        }
         const bool hasWeightZeroPoints = op->get_input_size() > WEIGHT_ZERO_POINTS &&
                                          op->input(WEIGHT_ZERO_POINTS).get_element_type() != ov::element::dynamic;
 
@@ -506,12 +510,10 @@ void FullyConnected::executeDynamicImpl(const dnnl::stream& strm) {
 
 bool FullyConnected::canFuse(const NodePtr& node) const {
 #if defined(OV_CPU_WITH_KLEIDIAI)
-    // Compressed weights are executed only by the KleidiAI executor, which supports a single fused activation
-    // that keeps the output type. Fusing anything else would leave no executor that can run the node.
+    // Only Kleidiai kernels supports dynamic quantization for ARM and
+    // it doesn't support postOps fusion currently.
     if (getAlgorithm() == Algorithm::FullyConnectedCompressed &&
-        (!fusedWith.empty() || node->getType() != Type::Eltwise ||
-         !MatMulKleidiAIExecutor::isSupportedActivation(node->getAlgorithm()) ||
-         node->getOriginalOutputPrecisionAtPort(0) != getOriginalOutputPrecisionAtPort(0))) {
+        context->getConfig().fcDynamicQuantizationGroupSize == UINT64_MAX) {
         return false;
     }
 #endif
