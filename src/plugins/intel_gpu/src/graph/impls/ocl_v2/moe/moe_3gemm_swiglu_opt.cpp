@@ -31,6 +31,7 @@ using ov::intel_gpu::ocl::moe::RoutedWeightViews;
 #    include <fstream>
 #    include <initializer_list>
 #    include <iostream>
+#    include <iterator>
 #    include <limits>
 #    include <mutex>
 #    include <numeric>
@@ -2920,10 +2921,7 @@ public:
                                     num_actually_used_experts,
                                     events)) {
             if (_weight_provider->is_offloaded()) {
-                const auto* waves_env = std::getenv("MOE_LES_PREFILL_WAVES");
-                const bool enable_prefill_waves = waves_env != nullptr && std::string_view(waves_env) == "1";
-                if (enable_prefill_waves && instance.get_network().get_config().get_moe_lookahead_prefetch() && !_has_shared_expert &&
-                    token_num > batched_gemv_threshold) {
+                if (!_has_shared_expert && token_num > batched_gemv_threshold) {
                     const auto is_u4 = [&](MOE3GemmInputIndex index) {
                         return instance.input_memory_ptr(static_cast<size_t>(index))->get_layout().data_type == data_types::u4;
                     };
@@ -3006,8 +3004,18 @@ public:
         const size_t hidden_size = config.hidden_size;
         std::vector<int32_t> row_lut(pair_count, -1);
         const size_t row_bytes = hidden_size * data_type_traits::size_of(down_type);
+        const size_t tail_start = experts.size() / capacity * capacity;
+        size_t tail_rows = 0;
+        for (size_t index = tail_start; index < experts.size(); ++index) {
+            tail_rows += masks.batch[experts[index]].size();
+        }
+        const bool pad_tail = tail_rows > 0 && tail_rows < capacity && pair_count >= config.num_expert;
         size_t saved_rows = 0;
-        for (size_t first = 0; first < experts.size(); first += capacity) {
+        for (size_t offset = 0; offset < experts.size(); offset += capacity) {
+            size_t first = offset;
+            if (pad_tail) {
+                first = offset == 0 ? tail_start : offset - capacity;
+            }
             const size_t last = std::min(first + capacity, experts.size());
             std::vector<uint32_t> wave(experts.begin() + first, experts.begin() + last);
             auto lease = _weight_provider->try_acquire_simultaneous(wave, get_routed_inputs(instance), get_slot_views(instance), stream);
@@ -3031,14 +3039,23 @@ public:
                 }
                 offsets[slot] = static_cast<int32_t>(tokens.size());
             }
-            OPENVINO_ASSERT(!tokens.empty() && saved_rows + tokens.size() <= pair_count, "Invalid grouped MoE wave size");
+            const size_t wave_rows = tokens.size();
+            OPENVINO_ASSERT(wave_rows > 0 && saved_rows + wave_rows <= pair_count, "Invalid grouped MoE wave size");
+            if (pad_tail && first == tail_start) {
+                const auto last_slot = std::lower_bound(offsets.begin(), offsets.end(), static_cast<int32_t>(wave_rows));
+                const int32_t slot_begin = last_slot == offsets.begin() ? 0 : *std::prev(last_slot);
+                maximum_rows = std::max(maximum_rows, static_cast<int>(capacity) - slot_begin);
+                const auto padding_token = tokens.back();
+                tokens.resize(capacity, padding_token);
+                std::fill(last_slot, offsets.end(), static_cast<int32_t>(capacity));
+            }
             buffers[MOE_INTERNAL_BUFFER_TOKEN_IDX_PER_EXPERT]->copy_from(stream, tokens.data(), 0, 0, tokens.size() * sizeof(int32_t), true);
             buffers[MOE_INTERNAL_BUFFER_GROUPED_OFFSETS]->copy_from(stream, offsets.data(), 0, 0, offsets.size() * sizeof(int32_t), true);
             set_otd_weight_pointers(instance, scratch);
             const layout down_layout(ov::Shape{tokens.size(), hidden_size}, down_type, format::bfyx);
             scratch.y = engine.create_subbuffer(*down_output, down_layout, saved_rows * row_bytes);
             completion = exec_grouped_gemm_core(completion, stream, instance, scratch, maximum_rows, static_cast<int>(tokens.size()), false);
-            saved_rows += tokens.size();
+            saved_rows += wave_rows;
         }
         OPENVINO_ASSERT(saved_rows == pair_count && std::find(row_lut.begin(), row_lut.end(), -1) == row_lut.end(), "Incomplete grouped MoE wave output");
         buffers[MOE_INTERNAL_BUFFER_ROW_LUT]->copy_from(stream, row_lut.data(), 0, 0, row_lut.size() * sizeof(int32_t), true);
