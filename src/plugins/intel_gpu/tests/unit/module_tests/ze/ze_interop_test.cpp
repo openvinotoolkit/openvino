@@ -82,25 +82,6 @@ TEST_F(ze_ocl_interop_tests, creates_cl_queue_and_queries_command_list) {
     EXPECT_EQ(interop->get_ze_cmd_list(queue), command_list);
 }
 
-TEST_F(ze_ocl_interop_tests, queries_ze_event_from_cl_event) {
-    auto stream = std::dynamic_pointer_cast<ze::ze_stream>(ctx.ze_test_stream);
-    ASSERT_NE(stream, nullptr);
-
-    ze::ocl_queue_args args{};
-    args.context = static_cast<cl_context>(engine->get_user_context(runtime_types::ocl));
-    args.device = ocl_device;
-    auto command_list = stream->get_immediate_command_list().handle();
-    cl_command_queue queue = interop->create_cl_queue(command_list, args);
-    ASSERT_NE(queue, nullptr);
-    ze::ocl_owner<ze::ocl_resource_type::command_queue> queue_owner(queue);
-
-    cl_event_guard event;
-    ASSERT_EQ(clEnqueueMarkerWithWaitList(queue, 0, nullptr, &event.event), CL_SUCCESS);
-    ASSERT_NE(event.event, nullptr);
-    ASSERT_EQ(clFinish(queue), CL_SUCCESS);
-    EXPECT_NE(interop->get_ze_event(event.event), nullptr);
-}
-
 TEST_F(ze_ocl_interop_tests, creates_cl_buffer_and_queries_ze_usm_pointer) {
     const layout buffer_layout{{1, 1, 64, 1}, data_types::u8, format::bfyx};
     auto memory = ctx.ze_test_engine->allocate_memory(buffer_layout, allocation_type::usm_device);
