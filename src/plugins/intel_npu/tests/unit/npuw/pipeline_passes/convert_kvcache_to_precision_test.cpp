@@ -1286,7 +1286,7 @@ TEST(KVCacheCompressionConfigParserTest, StoragePrecisionIsResolvedFromTheHintAn
     EXPECT_EQ(params.key.quantization_dt, ov::element::i8);
 }
 
-TEST(KVCacheCompressionConfigParserTest, FusedOpIsPerCacheAndNeedsAsym8Bit) {
+TEST(KVCacheCompressionConfigParserTest, FusedOpIsPerCacheAndNeedsAsym8BitOrSymI8) {
     auto resolve = [](ov::element::Type hint, const std::string& config) {
         return ov::npuw::resolve_kv_cache_compression(hint, ov::npuw::parse_kv_cache_compression_config(config));
     };
@@ -1299,12 +1299,18 @@ TEST(KVCacheCompressionConfigParserTest, FusedOpIsPerCacheAndNeedsAsym8Bit) {
     EXPECT_TRUE(params.key.fused_op);
     EXPECT_TRUE(params.value.fused_op);
 
+    // Symmetric i8, also the default for an i8 key and for the value
+    params = resolve(ov::element::i8, "KEY:SYM:FUSED_OP,VALUE:FUSED_OP");
+    EXPECT_TRUE(params.key.fused_op);
+    EXPECT_EQ(params.key.quantization_type, QuantizationType::Symmetric);
+    EXPECT_TRUE(params.value.fused_op);
+    EXPECT_EQ(params.value.quantization_type, QuantizationType::Symmetric);
+
     EXPECT_FALSE(resolve(ov::element::i8, "KEY:ASYM,VALUE:ASYM").key.fused_op);
 
-    for (const auto* config : {"KEY:SYM:FUSED_OP",            // symmetric
-                               "KEY:FUSED_OP",                // symmetric by default for an i8 key
-                               "KEY:ASYM:INT4:FUSED_OP",      // not 8-bit
-                               "KEY:ASYM,VALUE:FUSED_OP"}) {  // symmetric value
+    for (const auto* config : {"KEY:ASYM:INT4:FUSED_OP",            // not 8-bit
+                               "KEY:SYM:INT4:FUSED_OP",             // symmetric i4
+                               "KEY:ASYM,VALUE:SYM:INT4:FUSED_OP"}) {
         EXPECT_THROW(resolve(ov::element::i8, config), ov::Exception) << config;
     }
     EXPECT_THROW(ov::npuw::parse_kv_cache_compression_config("KEY:ASYM:FUSED_OP:FUSED_OP"), ov::Exception);

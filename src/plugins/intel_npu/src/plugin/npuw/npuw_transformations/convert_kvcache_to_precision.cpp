@@ -315,16 +315,17 @@ KVCacheCompressionParams resolve_kv_cache_compression(const ov::element::Type& k
         params.key.quantization_type = QuantizationType::Asymmetric;
     }
 
-    // The NPU compiler imports ov::op::internal::DynamicQuantize only as asymmetric with an 8-bit output
+    // The NPU compiler imports ov::op::internal::DynamicQuantize as asymmetric 8-bit or as symmetric i8
     params.key.fused_op = setting.key.fused_op;
     params.value.fused_op = setting.value.fused_op;
     for (const auto& [name, cache] : {std::pair{"KEY", params.key}, std::pair{"VALUE", params.value}}) {
-        OPENVINO_ASSERT(!cache.fused_op || (cache.quantization_type == QuantizationType::Asymmetric &&
-                                            cache.quantization_dt.bitwidth() == 8),
+        const bool is_asym = cache.quantization_type == QuantizationType::Asymmetric;
+        const bool supported = is_asym ? cache.quantization_dt.bitwidth() == 8 : cache.quantization_dt == ov::element::i8;
+        OPENVINO_ASSERT(!cache.fused_op || supported,
                         "KV-cache compression ",
                         name,
-                        ":FUSED_OP needs ASYM and an 8-bit precision, got ",
-                        cache.quantization_type == QuantizationType::Asymmetric ? "ASYM" : "SYM",
+                        ":FUSED_OP needs ASYM with an 8-bit precision or SYM with INT8, got ",
+                        is_asym ? "ASYM" : "SYM",
                         " ",
                         cache.quantization_dt);
     }
