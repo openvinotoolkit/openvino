@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 197,
+  "total": 198,
   "entries": [
     {
       "investigation_id": "2026-09-23-19-32-29-000-35899229472",
@@ -1981,6 +1981,17 @@
       "title": "TF model hub convert tests fail downloading Kaggle models with getaddrinfo DNS failure on Windows NPU runners",
       "category": "Network",
       "signature_hash": "8cb9f3fca1ccce19",
+      "commit_sha": "8a56a2336508720f17e0c80d2c996f3de41a13d4"
+    },
+    {
+      "investigation_id": "2026-12-04-06-32-07-513-47267156797",
+      "run_id": "47267156797",
+      "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/47267156797",
+      "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+      "timestamp": "2026-12-04T06:32:07Z",
+      "title": "PyTorch Models tests fail: git clone of external ALIKED repo aborts mid-transfer",
+      "category": "Network",
+      "signature_hash": "f532434ad646f824",
       "commit_sha": "8a56a2336508720f17e0c80d2c996f3de41a13d4"
     }
   ]

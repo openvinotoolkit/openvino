@@ -1,0 +1,51 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-04-06-32-07-513-47267156797",
+  "timestamp": "2026-12-04T06:32:07Z",
+  "run_id": "47267156797",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/47267156797",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "commit_sha": "8a56a2336508720f17e0c80d2c996f3de41a13d4",
+  "pr_number": "40467",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40467",
+  "author": "sunxiaoxia2022",
+  "category": "Network",
+  "title": "PyTorch Models tests fail: git clone of external ALIKED repo aborts mid-transfer",
+  "signature": "git clone of external GitHub repo Shiaoming/ALIKED.git fails mid-transfer (curl 56 GnuTLS recv error, early EOF, fetch-pack invalid index-pack output) in keypoint detector model-hub test setup|Network",
+  "signature_hash": "f532434ad646f824",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "PyTorch Models tests / PyTorch Models tests",
+      "conclusion": "failure",
+      "symptom": "1 failed, 11 passed, 23 skipped: test_convert_model[CPU-aliked-n16rot-3ch-256x320-trace] raised CalledProcessError because git clone of ALIKED.git exited 128."
+    },
+    {
+      "name": "iGPU Tests (func) / GPU",
+      "conclusion": "cancelled",
+      "symptom": "Cancelled at the 80-minute job timeout at gtest 44309/44689 with no failing test; matches recurring timeout pattern a9c74b1ea2c2e7f5."
+    },
+    {
+      "name": "ci/gha_overall_status",
+      "conclusion": "failure",
+      "symptom": "Aggregate gate exited 1 because the PyTorch Models tests job failed; not a root cause."
+    }
+  ],
+  "key_errors": [
+    "job-144837481122.log:16596: E subprocess.CalledProcessError: Command '['git', 'clone', '-q', 'https://github.com/Shiaoming/ALIKED.git', ...]' returned non-zero exit status 128.",
+    "job-144837481122.log:16600-16604: error: RPC failed; curl 56 GnuTLS recv error (-54) / error: 1670 bytes of body are still expected / fetch-pack: unexpected disconnect while reading sideband packet / fatal: early EOF / fatal: fetch-pack: invalid index-pack output",
+    "job-144837481122.log:16607-16608: FAILED install/tests/model_hub_tests/pytorch/test_keypoint_detectors.py::TestKeypointDetectorsConvertModel::test_convert_model[CPU-aliked-n16rot-3ch-256x320-trace] / ==== 1 failed, 11 passed, 23 skipped, 1786 deselected in 215.36s ====",
+    "job-144834617008.log:57127-57129: [44309/44689] smoke_MatMulCompressedWeights_non_transposed_param_weights_grouped/... / context canceled / ##[error]The operation was canceled.",
+    "job-144867649236.log:55: ##[error]Process completed with exit code 1."
+  ],
+  "root_cause": "The test fixture get_aliked_repo() (tests/model_hub_tests/pytorch/test_keypoint_detectors.py:137) fetches the external ALIKED repo from GitHub at test time with one unretried git clone via subprocess.check_call. During that clone the HTTPS transfer was cut mid-stream (curl 56 GnuTLS recv error, 1670 bytes still expected, early EOF), git exited 128, and the single precommit ALIKED case failed. The other 11 tests that ran passed, so the failure is in the external fetch, not in the converted model or OpenVINO code. The triggering commit (PR #40467, src/plugins/intel_cpu ISA threshold and unit tests) does not touch the model-hub harness or the clone path. The iGPU cancellation is a separate, unrelated timeout: the GPU func job ran past its 80-minute limit while still making progress.",
+  "reproduction_steps": "Not reproducible offline. With network access to github.com from an installed OpenVINO test package: python -m pytest install/tests/model_hub_tests/pytorch/test_keypoint_detectors.py -k 'aliked and trace'. The failure depends on a transient connection drop, so it may not reproduce.",
+  "recommended_actions": [
+    "Re-run the failed PyTorch Models tests job; a single transient clone failure should pass on retry (maintainer action, this doctor does not re-run).",
+    "Harden get_aliked_repo() in tests/model_hub_tests/pytorch/test_keypoint_detectors.py: retry the clone with backoff, or fetch only the pinned commit 683d7c65197395c0b3f01ebe76e1084a27e73a65 with a shallow fetch.",
+    "Longer term, move the pinned ALIKED source into the openvinotoolkit/testdata cache so the test does not depend on github.com at runtime.",
+    "iGPU func tests: pattern a9c74b1ea2c2e7f5 now has 4 occurrences; consider raising timeout-minutes (.github/workflows/job_gpu_tests.yml line 42) or sharding the gtest suite. Maintainer decision."
+  ],
+  "prevention_strategies": "Avoid unpinned or unretried network access at test time for third-party sources. Route git and HTTP fetches in model-hub tests through a shared retrying helper, or cache them in CI. Track GPU job duration against its timeout so near-limit runs are caught before they are cancelled.",
+  "historical_context": "Same network class as 8788a3eff93ab889 (GitHub 504 during git clone in pip install), 85b215ebb71d16fe (codeload.github.com download), and eeae3ce3f5218e80 (github.com DNS failure). The iGPU timeout matches a9c74b1ea2c2e7f5, previously seen in runs 41072340950, 43030477056, and 46897241083."
+}

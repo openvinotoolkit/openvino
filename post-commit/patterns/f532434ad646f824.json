@@ -1,0 +1,19 @@
+{
+  "schema_version": "1.0",
+  "signature": "git clone of external GitHub repo Shiaoming/ALIKED.git fails mid-transfer (curl 56 GnuTLS recv error, early EOF, fetch-pack invalid index-pack output) in keypoint detector model-hub test setup|Network",
+  "signature_hash": "f532434ad646f824",
+  "title": "PyTorch keypoint model-hub test fails: git clone of external ALIKED repo aborts mid-transfer",
+  "category": "Network",
+  "count": 1,
+  "first_seen": "2026-12-04T06:32:07Z",
+  "last_seen": "2026-12-04T06:32:07Z",
+  "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/47267156797"
+  ],
+  "affected_commits": [
+    "8a56a2336508720f17e0c80d2c996f3de41a13d4"
+  ],
+  "recent_timestamps": [
+    "2026-12-04T06:32:07Z"
+  ]
+}
