@@ -67,13 +67,17 @@ on:
         description: 'Artifact containing the initial preparation'
         type: string
         default: ''
+      firebuild-experiment:
+        description: 'Compare cold and warm Firebuild builds from the same configured workspace'
+        type: boolean
+        default: false
 
 permissions: read-all
 
 jobs:
   Build:
     name: Build
-    timeout-minutes: 60
+    timeout-minutes: ${{ inputs.firebuild-experiment && 90 || 60 }}
     runs-on: ${{ inputs.runner }}
     container:
       image: ${{ inputs.image }}
@@ -185,14 +189,21 @@ jobs:
         env:
           BUILD_TARGET: ${{ inputs.initial-prepared-build-artifact != '' && inputs.initial-build-target || inputs.build-target }}
           BUILD_EXTRA_ARGS: ${{ inputs.build-extra-args }}
+          FIREBUILD_EXPERIMENT: ${{ inputs.firebuild-experiment && !inputs.prepare-only }}
+          FIREBUILD_SYCL: ${{ contains(inputs.cmake-extra-args, '/.github/scripts/clang_tidy_sycl.py') }}
         run: |
           read -r -a build_targets <<< "${BUILD_TARGET}"
-          cmake \
+          build=(cmake \
             --build "${BUILD_DIR}" \
             --parallel "${CMAKE_BUILD_PARALLEL_LEVEL}" \
             --config "${CMAKE_BUILD_TYPE}" \
             --target "${build_targets[@]}" \
-            -- ${BUILD_EXTRA_ARGS}
+            -- ${BUILD_EXTRA_ARGS})
+          if [[ "$FIREBUILD_EXPERIMENT" == true ]]; then
+            bash "${OPENVINO_REPO}/.github/scripts/run_firebuild_experiment.sh" "${build[@]}"
+          else
+            "${build[@]}"
+          fi
 
       - name: Package initial prepared build
         if: inputs.initial-prepared-build-artifact != ''
