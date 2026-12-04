@@ -111,10 +111,9 @@ TEST_P(PrepareWhisperModelTest, PrefillPreparationHandlesFusedAndDecomposedCross
     }
 
     WhisperConfig cfg;
-    ASSERT_TRUE(ov::npuw::util::PrepareWhisperPrefillModel(128,
-                                                           static_cast<uint32_t>(cfg.max_source_positions),
-                                                           false /*decompose_sdpa*/)
-                    .run_on_model(model));
+    ov::npuw::util::PrepareWhisperPrefillModel prepare_prefill(
+        128, static_cast<uint32_t>(cfg.max_source_positions), false /*decompose_sdpa*/);
+    ASSERT_TRUE(prepare_prefill.run_on_model(model));
 
     EXPECT_TRUE(has_input_name(model, "attention_mask"));
     EXPECT_TRUE(has_output_name(model, "present.0.encoder.key"));
@@ -123,6 +122,7 @@ TEST_P(PrepareWhisperModelTest, PrefillPreparationHandlesFusedAndDecomposedCross
     EXPECT_TRUE(has_output_name(model, "present.1.encoder.value"));
     if (decompose) {
         EXPECT_TRUE(has_output_name(model, "cross_attention_qk_scaled_scores_0"));
+        EXPECT_GT(prepare_prefill.get_decomposed_sdpa_size(), 0);
     }
 }
 
