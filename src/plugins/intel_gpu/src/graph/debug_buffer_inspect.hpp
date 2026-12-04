@@ -6,9 +6,12 @@
 
 #ifdef GPU_DEBUG_CONFIG
 
+#    include <cmath>
 #    include <cstddef>
 #    include <cstdint>
+#    include <limits>
 #    include <optional>
+#    include <string>
 #    include <vector>
 
 namespace cldnn {
@@ -91,6 +94,7 @@ public:
     }
 
     /// @brief Evaluates the formula: returns offset(coord) of @p coord = {g, b, f, w, z, y, x}.
+    /// Reference only (used by the tests); the production paths use buffer_offset_table or the GPU kernel.
     int64_t offset_of(const int64_t* coord) const {
         int64_t offset = m_base;
         for (int32_t t = 0; t < m_n_terms; ++t) {
@@ -191,6 +195,69 @@ private:
     const int64_t* m_inner_offsets = nullptr;
     std::vector<int64_t> m_tables[buffer_offset_formula::n_logical_dims];  // indexed by logical dim
 };
+
+// ---- Buffer range statistics (OV_GPU_VALIDATE_OUTPUT_BUFFER) ----
+
+struct buffer_range_result {
+    float val_min = std::numeric_limits<float>::max();     // over finite elements
+    float val_max = std::numeric_limits<float>::lowest();  // over finite elements
+    int64_t count = 0;                                     // number of inspected elements
+    int64_t bad_index = -1;                                // index of the reported inf/nan (-1: none). Packed: memory index, otherwise logical order index
+    bool bad_is_inf = false;
+    int64_t inf_count = 0;
+    int64_t nan_count = 0;
+};
+
+// +0 and -0 compare equal, and fmin/fmax of the GPU path may return either, so every path reports a zero min/max as +0.
+inline void report_zero_min_max_as_positive(buffer_range_result& res) {
+    if (res.val_min == 0.0F) {
+        res.val_min = 0.0F;
+    }
+    if (res.val_max == 0.0F) {
+        res.val_max = 0.0F;
+    }
+}
+
+// Accumulator of the host reductions. min/max use strict comparisons (same as the legacy sequential loop).
+struct buffer_range_accum {
+    float val_min = std::numeric_limits<float>::max();
+    float val_max = std::numeric_limits<float>::lowest();
+    int64_t bad_index = -1;
+    bool bad_is_inf = false;
+    int64_t inf_count = 0;
+    int64_t nan_count = 0;
+
+    // Returns true if val is finite (accumulated), false for inf/nan (counted only)
+    bool add(float val) {
+        if (std::isnan(val)) {
+            ++nan_count;
+            return false;
+        }
+        if (std::isinf(val)) {
+            ++inf_count;
+            return false;
+        }
+        if (val > val_max) {
+            val_max = val;
+        }
+        if (val < val_min) {
+            val_min = val;
+        }
+        return true;
+    }
+    void to_result(buffer_range_result& res) const {
+        res.val_min = val_min;
+        res.val_max = val_max;
+        res.bad_index = bad_index;
+        res.bad_is_inf = bad_is_inf;
+        res.inf_count = inf_count;
+        res.nan_count = nan_count;
+        report_zero_min_max_as_positive(res);
+    }
+};
+
+/// @brief Counts appended to the ERROR line: " (inf I, nan N, first at index K)".
+std::string buffer_inspect_error_suffix(const buffer_range_result& r);
 
 /// @brief Max number of chars written by buffer_inspect_format_fixed6() for one value (including '\n').
 constexpr size_t buffer_inspect_fixed6_max_chars = 64;
