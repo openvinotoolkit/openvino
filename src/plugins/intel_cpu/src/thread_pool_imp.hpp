@@ -82,8 +82,10 @@ public:
     ScopedOneDnnMaxConcurrency(ScopedOneDnnMaxConcurrency&&) = delete;
     ScopedOneDnnMaxConcurrency& operator=(ScopedOneDnnMaxConcurrency&&) = delete;
 
+#if OV_THREAD == OV_THREAD_TBB_ADAPTIVE
 private:
     int m_prev_concurrency = 0;
+#endif
 };
 
 dnnl::stream make_stream(const dnnl::engine& engine, const std::shared_ptr<ThreadPool>& thread_pool = nullptr);
