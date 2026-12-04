@@ -15,12 +15,14 @@
 #include <mutex>
 #include <numeric>
 #include <set>
+#include <sstream>
 #include <vector>
 
 // Parse OpenVINO's exported classes before the private-access test shim;
 // changing Constant's access specifiers changes imported symbol names on MSVC.
 #include "openvino/op/ops.hpp"
 #include "openvino/openvino.hpp"
+#include "weights_bank.hpp"
 
 #define private public
 #include "compiled_model.hpp"
@@ -485,9 +487,12 @@ protected:
     }
 };
 
-std::shared_ptr<ov::Model> build_moe_dispatch_test_model(size_t tokens, bool weight_offsets = false) {
+std::shared_ptr<ov::Model> build_moe_dispatch_test_model(size_t tokens,
+                                                         bool weight_offsets = false,
+                                                         size_t hidden = 8,
+                                                         size_t intermediate = 16) {
     size_t experts = 4;  // non-const: the weight lambda below must actually capture it
-    constexpr size_t hidden = 8, intermediate = 16, k = 2;
+    constexpr size_t k = 2;
     auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{tokens, hidden});
     auto router = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{tokens, experts});
     auto scores = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{tokens, k});
@@ -705,6 +710,107 @@ TEST_P(MoEWeightChainDispatchTest, MoESparseDispatchPreservesScoresUpstreamInput
 }
 
 INSTANTIATE_TEST_SUITE_P(PlainAndOffsetWeights, MoEWeightChainDispatchTest, ::testing::Bool());
+
+TEST_F(SubgraphBehaviorInferTest, SplitPackedExpertWeightsRunThroughTheRealMoEPipeline) {
+    for (const size_t tokens : {size_t{1}, size_t{7}}) {
+        SCOPED_TRACE(tokens);
+        auto model = build_moe_dispatch_test_model(tokens, true, 96, 256);
+        auto evaluation = std::make_shared<EvaluationLog>();
+        auto plugin = std::make_shared<TestPlugin>();
+        auto core = make_core(plugin, false, evaluation);
+        plugin->set_core(core);
+        ov::AnyMap props{{"NPUW_DEVICES", "CPU"},
+                         {"NPUW_FALLBACK_EXEC", "NO"},
+                         {"NPUW_FOLD", "YES"},
+                         {"NPUW_FUNCALL_FOR_ALL", "YES"},
+                         {"NPUW_UNFOLD_IREQS", "NO"},
+                         {"NPUW_ONLINE_PIPELINE", "REP"},
+                         {"NPUW_ONLINE_ISOLATE", "MOE"},
+                         {"NPUW_ONLINE_KEEP_BLOCKS_TAGGED", "expert"},
+                         {"NPUW_ONLINE_KEEP_BLOCK_SIZE", "4"},
+                         {"NPUW_F16IC", "NO"},
+                         {"NPUW_DQ", "NO"},
+                         {"NPUW_MOE_POOL_SIZE", "2"},
+                         {"NPUW_MOE_COPY_EXPERT_WEIGHTS", "YES"},
+                         {"NPUW_MOE_SPLIT_EXPERT_WEIGHTS", "YES"},
+                         {"NPUW_MOE_TOKEN_CHUNK_SIZE", "3"}};
+        auto compiled = std::make_shared<ov::npuw::CompiledModel>(model->clone(), plugin, props);
+        size_t split_groups = 0;
+        for (const auto& desc : compiled->m_compiled_submodels) {
+            const auto& closure = desc.closure.get();
+            for (size_t cidx = 0; cidx < closure.expert_weights.size(); ++cidx) {
+                if (!closure.expert_weights[cidx].empty()) {
+                    ++split_groups;
+                    EXPECT_EQ(closure.expert_weights[cidx].size(), 4u);
+                    EXPECT_FALSE(closure.closure[cidx]);
+                }
+            }
+        }
+        ASSERT_GT(split_groups, 0u) << "The test must exercise actual split weights";
+        auto request = compiled->create_infer_request();
+        ov::TensorVector inputs;
+        for (const auto& port : model->inputs())
+            inputs.emplace_back(port.get_element_type(), port.get_shape());
+        for (size_t i = 0; i < inputs[0].get_size(); ++i)
+            inputs[0].data<float>()[i] = (static_cast<float>(i % 9) - 4.0f) / 8.0f;
+        for (size_t iteration = 0; iteration < 3; ++iteration) {
+            std::fill_n(inputs[1].data<float>(), inputs[1].get_size(), -2.0f);
+            for (size_t token = 0; token < tokens; ++token) {
+                inputs[1].data<float>()[4 * token + (iteration + token) % 4] = 2.0f;
+                inputs[1].data<float>()[4 * token + (iteration + token + 1) % 4] = 1.0f;
+                inputs[2].data<float>()[2 * token] = 0.7f;
+                inputs[2].data<float>()[2 * token + 1] = 0.3f;
+            }
+            ov::TensorVector expected;
+            for (const auto& port : model->outputs())
+                expected.emplace_back(port.get_element_type(), port.get_shape());
+            ASSERT_TRUE(model->evaluate(expected, inputs));
+            for (size_t i = 0; i < inputs.size(); ++i)
+                request->set_tensor(compiled->inputs()[i], ov::get_tensor_impl(inputs[i]));
+            request->infer();
+            EXPECT_EQ(evaluation->pending.load(), 0u);
+            for (size_t i = 0; i < expected.size(); ++i) {
+                const auto actual = request->get_tensor(compiled->outputs()[i]);
+                ASSERT_EQ(actual->get_shape(), expected[i].get_shape());
+                for (size_t element = 0; element < expected[i].get_size(); ++element)
+                    EXPECT_NEAR(actual->data<float>()[element], expected[i].data<float>()[element], 1e-4f);
+            }
+        }
+
+        request.reset();
+        std::stringstream serialized;
+        ov::npuw::s11n::write(serialized, *compiled->get_weights_bank());
+        auto restored_bank = std::make_shared<ov::npuw::weights::Bank>(core, "", "restored-split-test");
+        ov::npuw::s11n::read(serialized, *restored_bank);
+        compiled->set_weights_bank(restored_bank);
+        for (auto& desc : compiled->m_compiled_submodels) {
+            auto& closure = desc.closure.get();
+            for (auto& experts : closure.expert_weights)
+                experts.clear();
+        }
+        compiled->reconstruct_closure();
+        size_t restored_groups = 0;
+        for (const auto& desc : compiled->m_compiled_submodels) {
+            for (const auto& experts : desc.closure.get().expert_weights)
+                restored_groups += !experts.empty();
+        }
+        ASSERT_EQ(restored_groups, split_groups);
+        request = compiled->create_infer_request();
+        ov::TensorVector expected;
+        for (const auto& port : model->outputs())
+            expected.emplace_back(port.get_element_type(), port.get_shape());
+        ASSERT_TRUE(model->evaluate(expected, inputs));
+        for (size_t i = 0; i < inputs.size(); ++i)
+            request->set_tensor(compiled->inputs()[i], ov::get_tensor_impl(inputs[i]));
+        request->infer();
+        for (size_t i = 0; i < expected.size(); ++i) {
+            const auto actual = request->get_tensor(compiled->outputs()[i]);
+            ASSERT_EQ(actual->get_shape(), expected[i].get_shape());
+            for (size_t element = 0; element < expected[i].get_size(); ++element)
+                EXPECT_NEAR(actual->data<float>()[element], expected[i].data<float>()[element], 1e-4f);
+        }
+    }
+}
 
 TEST_F(SubgraphBehaviorInferTest, SdpaBehaviorCanOverrideStaticLlmSubgraphExecution) {
     auto baseline_model = build_static_llm_model();

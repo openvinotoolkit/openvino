@@ -17,6 +17,7 @@
 #include "intel_npu/npu_private_properties.hpp"
 #include "just_sync_infer_request.hpp"
 #include "logging.hpp"
+#include "moe/moe_infer_utils.hpp"
 #include "moe/moe_subgraph.hpp"
 #include "openvino/core/parallel.hpp"
 #include "openvino/op/util/op_types.hpp"
@@ -1904,6 +1905,48 @@ std::shared_ptr<ov::npuw::CompiledModel> ov::npuw::CompiledModel::deserialize(
         enc_ctx.encrypted ? enc_ctx.decrypt : std::function<std::string(const std::string&)>{});
 }
 
+std::size_t ov::npuw::CompiledModel::split_expert_count(std::size_t idx,
+                                                        std::size_t cidx,
+                                                        const weights::LazyTensor::Meta& meta) const {
+    if (!m_cfg.get<::intel_npu::NPUW_MOE_SPLIT_EXPERT_WEIGHTS>()) {
+        return 0;
+    }
+    const auto& desc = m_compiled_submodels.at(idx);
+    if (!desc.replaced_by || is_gather_closure(idx, cidx)) {
+        return 0;
+    }
+    const auto& func = m_compiled_submodels.at(*desc.replaced_by);
+    const auto* experts = ov::npuw::moe::get_compiled_experts(func.pipeline.context);
+    if (!experts || !func.compiled_model || experts->num_experts < 2 || meta.shape.empty() ||
+        meta.shape[0] != experts->num_experts ||
+        (meta.type != ov::element::i4 && meta.type != ov::element::u4 && meta.type != ov::element::nf4)) {
+        return 0;
+    }
+
+    auto expert_shape = meta.shape;
+    expert_shape[0] = 1;
+    const auto expert_elements = ov::shape_size(expert_shape);
+    if (expert_elements % 2 != 0 || ov::npuw::moe::should_copy_expert_tensor(expert_elements / 2)) {
+        return 0;
+    }
+
+    const auto original_index = desc.param_base + cidx;
+    std::size_t input_index = original_index;
+    if (experts->input_token_count == 1) {
+        auto mapping = experts->_param_mapping.find(original_index);
+        if (mapping == experts->_param_mapping.end() || mapping->second.empty()) {
+            return 0;
+        }
+        input_index = mapping->second.front();
+    }
+    const auto& inputs = func.compiled_model->inputs();
+    if (input_index >= inputs.size() || inputs[input_index].get_partial_shape().is_dynamic() ||
+        inputs[input_index].get_element_type() != meta.type || inputs[input_index].get_shape() != expert_shape) {
+        return 0;
+    }
+    return experts->num_experts;
+}
+
 void ov::npuw::CompiledModel::reconstruct_closure() {
     for (size_t idx = 0; idx < m_compiled_submodels.size(); ++idx) {
         auto& comp_model_desc = m_compiled_submodels[idx];
@@ -1915,6 +1958,10 @@ void ov::npuw::CompiledModel::reconstruct_closure() {
 
         const auto real_idx = comp_model_desc.replaced_by.value_or(idx);
         auto& desc_closure = comp_model_desc.closure.get();
+        const bool split_weights = m_cfg.get<::intel_npu::NPUW_MOE_SPLIT_EXPERT_WEIGHTS>();
+        if (split_weights) {
+            desc_closure.expert_weights.resize(desc_closure.closure.size());
+        }
 
         validate_closure_metadata_sizes(desc_closure.closure.size(),
                                         desc_closure.closure.size(),
@@ -1928,7 +1975,14 @@ void ov::npuw::CompiledModel::reconstruct_closure() {
                 continue;
             }
             NPUW_ASSERT(desc_closure.closure_uid[cidx] != -1);
-            desc_closure.closure[cidx] = m_weights_bank->get(desc_closure.closure_uid[cidx], submodel_device(real_idx));
+            const auto uid = desc_closure.closure_uid[cidx];
+            const auto device = submodel_device(real_idx);
+            const auto count = split_weights ? split_expert_count(idx, cidx, m_weights_bank->get_meta(uid, device)) : 0;
+            if (count != 0) {
+                desc_closure.expert_weights[cidx] = m_weights_bank->get_experts(uid, device, count);
+            } else {
+                desc_closure.closure[cidx] = m_weights_bank->get(uid, device);
+            }
         }
     }
 }
@@ -1973,11 +2027,17 @@ void ov::npuw::CompiledModel::finalize_weights_bank() {
                                             comp_model_desc.closure.unsafe_get().closure_uid.size());
 
             for (std::size_t tidx = 0; tidx < comp_model_desc.lazy_closure.size(); ++tidx) {
-                if (comp_model_desc.closure.unsafe_get().closure[tidx]) {
-                    continue;  // host-side closure
+                const auto& closure = comp_model_desc.closure.unsafe_get();
+                if (closure.closure[tidx] ||
+                    (tidx < closure.expert_weights.size() && !closure.expert_weights[tidx].empty())) {
+                    continue;
                 }
+                const auto& lazy = comp_model_desc.lazy_closure[tidx];
+                const bool can_split = m_cfg.get<::intel_npu::NPUW_MOE_SPLIT_EXPERT_WEIGHTS>() && lazy &&
+                                       comp_model_desc.replaced_by && !is_gather_closure(idx, tidx);
+                const auto count = can_split ? split_expert_count(idx, tidx, lazy.eval_meta()) : 0;
                 comp_model_desc.closure.unsafe_get().closure_uid[tidx] =
-                    m_weights_bank->registerLT(comp_model_desc.lazy_closure[tidx], submodel_device(real_idx));
+                    m_weights_bank->registerLT(lazy, submodel_device(real_idx), count);
             }
         }
 
@@ -1995,8 +2055,15 @@ void ov::npuw::CompiledModel::finalize_weights_bank() {
 
             const auto real_idx = comp_model_desc.replaced_by.value_or(idx);
             auto& desc_closure = comp_model_desc.closure.unsafe_get();
+            const bool split_weights = m_cfg.get<::intel_npu::NPUW_MOE_SPLIT_EXPERT_WEIGHTS>();
+            if (split_weights) {
+                desc_closure.expert_weights.resize(desc_closure.closure.size());
+            }
 
             for (std::size_t tidx = 0; tidx < desc_closure.closure.size(); ++tidx) {
+                if (tidx < desc_closure.expert_weights.size() && !desc_closure.expert_weights[tidx].empty()) {
+                    continue;
+                }
                 if (desc_closure.closure[tidx]) {
                     // host-side closure - already set, do nothing
                     desc_closure.is_remote[tidx] = false;
@@ -2004,7 +2071,14 @@ void ov::npuw::CompiledModel::finalize_weights_bank() {
                 }
                 const auto& uid = desc_closure.closure_uid[tidx];
                 NPUW_ASSERT(uid != -1);  // All tensors should be registered at this point
-                desc_closure.closure[tidx] = m_weights_bank->get(uid, submodel_device(real_idx));
+                const auto device = submodel_device(real_idx);
+                const auto count =
+                    split_weights ? split_expert_count(idx, tidx, m_weights_bank->get_meta(uid, device)) : 0;
+                if (count != 0) {
+                    desc_closure.expert_weights[tidx] = m_weights_bank->get_experts(uid, device, count);
+                } else {
+                    desc_closure.closure[tidx] = m_weights_bank->get(uid, device);
+                }
                 // FIXME: find a more reliable way to do so
                 desc_closure.is_remote[tidx] = m_weights_bank->is_remote(uid);
             }
@@ -2977,10 +3051,14 @@ bool ov::npuw::CompiledModel::unpack_required(const std::size_t idx, const std::
     const auto real_idx = comp_model_desc.replaced_by.value();
     auto& func_desc = m_compiled_submodels.at(real_idx);
 
-    auto& closure = comp_model_desc.closure.get().closure.at(cidx);
+    auto& desc_closure = comp_model_desc.closure.get();
+    auto& closure = desc_closure.closure.at(cidx);
     const auto closure_param_id = comp_model_desc.param_base + cidx;
 
     auto& iport = func_desc.compiled_model->inputs()[closure_param_id];
+    if (cidx < desc_closure.expert_weights.size() && !desc_closure.expert_weights[cidx].empty()) {
+        return desc_closure.expert_weights[cidx].front().get_element_type() != iport.get_element_type();
+    }
     return (closure.get_element_type() != iport.get_element_type());
 }
 

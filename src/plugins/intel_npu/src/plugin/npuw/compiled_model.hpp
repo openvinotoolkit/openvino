@@ -303,6 +303,7 @@ private:
             std::vector<ov::Tensor> closure;
             std::vector<int64_t> closure_uid;  // Note: value -1 is considered uninitialized
             std::vector<bool> is_remote;
+            std::vector<std::vector<ov::Tensor>> expert_weights;
         };
 
         // Need to wrap closure, since finalize_weights_bank() will
@@ -344,6 +345,7 @@ private:
 
     std::shared_future<void> m_eval_future;
 
+    std::size_t split_expert_count(std::size_t idx, std::size_t cidx, const weights::LazyTensor::Meta& meta) const;
     static void validate_submodels(const std::vector<CompiledModelDesc>& submodels);
 };
 

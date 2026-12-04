@@ -6,6 +6,7 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -1909,6 +1910,124 @@ TEST(SerializationTest, OVTypes_WeightsBank_cpu_roundtrip) {
 
     expect_tensors_equal(var.get(uid0, "CPU"), res.get(uid0, "CPU"));
     expect_tensors_equal(var.get(uid1, "CPU"), res.get(uid1, "CPU"));
+}
+
+TEST(SerializationTest, SplitExpertWeightsAreSharedAndPreserveBankRoundtrip) {
+    using namespace ov::npuw::s11n;
+    constexpr std::size_t expert_count = 4;
+    const ov::Shape shape{expert_count, 2, 4};
+    std::vector<int8_t> values(ov::shape_size(shape));
+    for (std::size_t i = 0; i < values.size(); ++i) {
+        values[i] = static_cast<int8_t>(i % 8);
+    }
+    auto constant = ov::op::v0::Constant::create(ov::element::i4, shape, values);
+    const auto* original_data = static_cast<const uint8_t*>(constant->get_data_ptr());
+    std::vector<uint8_t> original(original_data, original_data + constant->get_byte_size());
+
+    auto core = std::make_shared<testing::NiceMock<ov::MockICore>>();
+    auto context = std::make_shared<testing::NiceMock<MockRemoteContext>>("NPU");
+    ON_CALL(*core, get_default_context(testing::_)).WillByDefault([context](const std::string&) {
+        return context;
+    });
+    std::vector<ov::Shape> allocations;
+    ON_CALL(*context, create_host_tensor(testing::_, testing::_))
+        .WillByDefault([&](const ov::element::Type type, const ov::Shape& tensor_shape) {
+            allocations.push_back(tensor_shape);
+            return ov::make_tensor(type, tensor_shape);
+        });
+
+    ov::npuw::weights::Bank bank(core, "", "split-bank");
+    const auto uid = bank.registerLT(ov::npuw::weights::LazyTensor(constant), "NPU", expert_count);
+    bank.evaluate_and_allocate();
+    ASSERT_EQ(allocations.size(), expert_count);
+    for (const auto& allocation : allocations) {
+        EXPECT_EQ(allocation, (ov::Shape{1, 2, 4}));
+    }
+    const auto first = bank.get_experts(uid, "NPU", expert_count);
+    const auto second = bank.get_experts(uid, "NPU", expert_count);
+    ASSERT_EQ(first.size(), expert_count);
+    ASSERT_EQ(second.size(), expert_count);
+    const auto bytes_per_expert = original.size() / expert_count;
+    for (std::size_t i = 0; i < expert_count; ++i) {
+        EXPECT_EQ(first[i].data(), second[i].data());
+        EXPECT_EQ(std::memcmp(first[i].data(), original.data() + i * bytes_per_expert, bytes_per_expert), 0);
+    }
+
+    std::stringstream serialized;
+    write(serialized, bank);
+    EXPECT_EQ(allocations.size(), expert_count);
+    ov::npuw::weights::Bank unsplit(core, "", "unsplit-bank");
+    const auto unsplit_uid = unsplit.registerLT(ov::npuw::weights::LazyTensor(constant), "NPU");
+    ASSERT_EQ(unsplit_uid, uid);
+    unsplit.evaluate_and_allocate();
+    std::stringstream unsplit_serialized;
+    write(unsplit_serialized, unsplit);
+    EXPECT_EQ(serialized.str(), unsplit_serialized.str());
+
+    ov::npuw::weights::Bank restored(core, "", "restored-bank");
+    read(serialized, restored);
+    auto restored_experts = restored.get_experts(uid, "NPU", expert_count);
+    ASSERT_EQ(restored_experts.size(), expert_count);
+    for (std::size_t i = 0; i < expert_count; ++i) {
+        expect_tensors_equal(first[i], restored_experts[i]);
+    }
+    const auto grouped = restored.get(uid, "NPU");
+    EXPECT_EQ(grouped.get_shape(), shape);
+    EXPECT_EQ(std::memcmp(grouped.data(), original.data(), original.size()), 0);
+}
+
+TEST(SerializationTest, SplitExpertWeightsShareAUidWithGroupedConsumers) {
+    const ov::Shape shape{4, 2, 4};
+    auto constant = ov::op::v0::Constant::create(ov::element::i4, shape, std::vector<int8_t>(32, 3));
+    for (const bool split_first : {false, true}) {
+        SCOPED_TRACE(split_first);
+        ov::npuw::weights::Bank bank(nullptr, "CPU", "shared-bank");
+        const auto first = bank.registerLT(ov::npuw::weights::LazyTensor(constant), "CPU", split_first ? 4 : 0);
+        const auto second = bank.registerLT(ov::npuw::weights::LazyTensor(constant), "CPU", split_first ? 0 : 4);
+        ASSERT_EQ(first, second);
+        bank.evaluate_and_allocate();
+        const auto experts = bank.get_experts(first, "CPU", 4);
+        ASSERT_EQ(experts.size(), 4u);
+        const auto grouped = bank.get(second, "CPU");
+        EXPECT_EQ(grouped.get_shape(), shape);
+        EXPECT_EQ(std::memcmp(grouped.data(), constant->get_data_ptr(), grouped.get_byte_size()), 0);
+        const auto reused = bank.get_experts(first, "CPU", 4);
+        for (size_t i = 0; i < experts.size(); ++i) {
+            EXPECT_EQ(experts[i].data(), reused[i].data());
+        }
+    }
+}
+
+TEST(SerializationTest, SplitExpertWeightsPreserveAllPackedFourBitTypes) {
+    const ov::Shape shape{4, 2, 4};
+    std::array<uint8_t, 16> payload{};
+    for (size_t i = 0; i < payload.size(); ++i)
+        payload[i] = static_cast<uint8_t>(i * 13);
+    for (const auto& type : {ov::element::i4, ov::element::u4, ov::element::nf4}) {
+        SCOPED_TRACE(type);
+        auto constant = ov::op::v0::Constant::create(type, shape, payload.data());
+        ov::npuw::weights::Bank bank(nullptr, "CPU", "packed-bank");
+        const auto uid = bank.registerLT(ov::npuw::weights::LazyTensor(constant), "CPU", 4);
+        bank.evaluate_and_allocate();
+        const auto experts = bank.get_experts(uid, "CPU", 4);
+        ASSERT_EQ(experts.size(), 4u);
+        for (size_t i = 0; i < experts.size(); ++i) {
+            EXPECT_EQ(experts[i].get_element_type(), type);
+            EXPECT_EQ(std::memcmp(experts[i].data(), payload.data() + i * 4, 4), 0);
+        }
+    }
+}
+
+TEST(SerializationTest, SplitExpertWeightsRejectUnalignedAndMismatchedLayouts) {
+    auto odd = ov::op::v0::Constant::create(ov::element::i4, ov::Shape{4, 3}, std::vector<int8_t>(12, 1));
+    ov::npuw::weights::Bank unaligned(nullptr, "CPU", "unaligned");
+    unaligned.registerLT(ov::npuw::weights::LazyTensor(odd), "CPU", 4);
+    EXPECT_THROW(unaligned.evaluate_and_allocate(), ov::Exception);
+
+    auto valid = ov::op::v0::Constant::create(ov::element::i4, ov::Shape{4, 4}, std::vector<int8_t>(16, 1));
+    ov::npuw::weights::Bank mismatch(nullptr, "CPU", "mismatch");
+    mismatch.registerLT(ov::npuw::weights::LazyTensor(valid), "CPU", 4);
+    EXPECT_THROW(mismatch.registerLT(ov::npuw::weights::LazyTensor(valid), "CPU", 2), ov::Exception);
 }
 
 TEST(SerializationTest, WeightsBank_RejectsOutOfRangeUid) {

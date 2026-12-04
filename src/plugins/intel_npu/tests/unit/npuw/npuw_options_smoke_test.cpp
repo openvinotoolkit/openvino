@@ -118,6 +118,7 @@ std::vector<Case> make_cases() {
         numeric_case<::intel_npu::NPUW_MOE_TOKEN_CHUNK_SIZE>("NPUW_MOE_TOKEN_CHUNK_SIZE", "32", uint64_t{32}),
         numeric_case<::intel_npu::NPUW_MOE_POOL_SIZE>("NPUW_MOE_POOL_SIZE", "4", std::size_t{4}),
         bool_case<::intel_npu::NPUW_MOE_COPY_EXPERT_WEIGHTS>("NPUW_MOE_COPY_EXPERT_WEIGHTS", "YES", true),
+        bool_case<::intel_npu::NPUW_MOE_SPLIT_EXPERT_WEIGHTS>("NPUW_MOE_SPLIT_EXPERT_WEIGHTS", "YES", true),
         string_case<::intel_npu::NPUW_ATTN>("NPUW_ATTN", "HFA", "HFA"),
         bool_case<::intel_npu::NPUW_ATTN_DYN>("NPUW_ATTN_DYN", "NO", false),
         bool_case<::intel_npu::NPUW_ATTN_NO_COPY>("NPUW_ATTN_NO_COPY", "YES", true),
@@ -219,6 +220,7 @@ TEST(NPUWConfigOptionsSmokeTest, AttentionHintDefaultsCanDifferPerOption) {
 
 TEST(NPUWConfigOptionsSmokeTest, ExpertWeightCopyIsDisabledByDefault) {
     EXPECT_FALSE(make_config().get<::intel_npu::NPUW_MOE_COPY_EXPERT_WEIGHTS>());
+    EXPECT_FALSE(make_config().get<::intel_npu::NPUW_MOE_SPLIT_EXPERT_WEIGHTS>());
 }
 
 // The scoring tags are ordinary exposed options and must parse and survive a

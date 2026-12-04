@@ -154,7 +154,8 @@ public:
                     size_t active_experts = selected,
                     size_t features = hidden,
                     bool copy_expert_weights = false,
-                    const ov::element::Type& weight_type = ov::element::f32)
+                    const ov::element::Type& weight_type = ov::element::f32,
+                    bool split_expert_weights = false)
         : token_count(tokens),
           active_expert_count(active_experts),
           feature_count(features),
@@ -224,6 +225,17 @@ public:
                             1024.0f * static_cast<float>(expert + 1));
             }
         }
+        if (split_expert_weights) {
+            auto& closure_data = desc.closure.get();
+            closure_data.expert_weights.resize(closure_data.closure.size());
+            for (size_t expert = 0; expert < experts; ++expert) {
+                auto slice = ov::npuw::moe::slice_expert_weight(weights, expert, experts);
+                ov::Tensor independent(slice.get_element_type(), slice.get_shape());
+                slice.copy_to(independent);
+                closure_data.expert_weights[0].push_back(std::move(independent));
+            }
+            closure_data.closure[0] = ov::Tensor();
+        }
         request = {desc.compiled_model->create_infer_request(), {}};
         executor = std::make_unique<ov::npuw::moe::MoEExecutor>(
             *this,
@@ -253,6 +265,9 @@ public:
     }
     void* weight_data(size_t expert) {
         return static_cast<uint8_t*>(weights.data()) + expert * (weights.get_byte_size() / experts);
+    }
+    const void* split_weight_data(size_t expert) {
+        return static_cast<const ov::Tensor&>(desc.closure.get().expert_weights[0].at(expert)).data();
     }
     void bind(float input_value) {
         // New input AND output tensors each time detect stale bindings on cache hits.
@@ -448,6 +463,62 @@ TEST(MoEExecutorRuntimeTest, LargeExpertCopyDoesNotChangeUncachedDecode) {
     EXPECT_EQ(harness.allocator_calls, 0u);
     const auto* request = harness.log->calls[0];
     EXPECT_EQ(request->get_tensor(request->get_inputs()[2])->data(), harness.weights.data<float>());
+}
+
+TEST(MoEExecutorRuntimeTest, SplitExpertWeightsAreSharedBetweenCachedRequests) {
+    constexpr size_t features = 23042;
+    ExecutorHarness
+        harness(1, ov::element::f32, 2, false, ExecutorHarness::selected, features, true, ov::element::i4, true);
+    for (const auto& experts : {std::array<size_t, 2>{0, 1},
+                                std::array<size_t, 2>{0, 2},
+                                std::array<size_t, 2>{0, 1},
+                                std::array<size_t, 2>{1, 3}}) {
+        std::memset(harness.scores.data(), 0, harness.scores.get_byte_size());
+        harness.set_score(experts[0], 0, 0.5f);
+        harness.set_score(experts[1], 0, 0.25f);
+        harness.bind(0.5f);
+        harness.check();
+        if (harness.log->calls.size() == 2) {
+            const auto* first = harness.log->calls[0];
+            const auto* second = harness.log->calls[1];
+            const auto& port = first->get_inputs()[2];
+            EXPECT_EQ(first->get_tensor(port)->data(), harness.split_weight_data(0));
+            EXPECT_EQ(second->get_tensor(port)->data(), harness.split_weight_data(0));
+        }
+    }
+
+    ASSERT_EQ(harness.log->calls.size(), 4u);
+    const auto* first = harness.log->calls[0];
+    const auto* second = harness.log->calls[1];
+    EXPECT_NE(first, second);
+    EXPECT_EQ(first, harness.log->calls[2]);
+    EXPECT_EQ(harness.allocator_calls, 0u);
+    const auto& port = first->get_inputs()[2];
+    EXPECT_EQ(first->get_tensor(port)->data(), harness.split_weight_data(0));
+    EXPECT_EQ(second->get_tensor(port)->data(), harness.split_weight_data(1));
+}
+
+TEST(MoEExecutorRuntimeTest, SplitExpertWeightsSupportUncachedAndPrefillExecution) {
+    constexpr size_t features = 23042;
+    for (const size_t tokens : {size_t{1}, size_t{7}}) {
+        SCOPED_TRACE(tokens);
+        ExecutorHarness harness(tokens,
+                                ov::element::f32,
+                                0,
+                                false,
+                                ExecutorHarness::selected,
+                                features,
+                                false,
+                                ov::element::i4,
+                                true);
+        std::memset(harness.scores.data(), 0, harness.scores.get_byte_size());
+        for (size_t token = 0; token < tokens; ++token) {
+            harness.set_score(token % ExecutorHarness::experts, token, 0.5f);
+            harness.set_score((token + 1) % ExecutorHarness::experts, token, 0.25f);
+        }
+        harness.bind(0.5f);
+        harness.check();
+    }
 }
 
 TEST_P(MoEExecutorRuntimeTest, RejectsNonfiniteScoresInsteadOfReturningZeroAndRemainsReusable) {

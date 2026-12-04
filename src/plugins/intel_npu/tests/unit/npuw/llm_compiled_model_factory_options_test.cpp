@@ -158,7 +158,8 @@ TEST(LLMMoEAutoRoutingTest, ForwardsExpertWeightCopyOptionToGenerateModel) {
                      {"NPUW_LLM_MAX_PROMPT_LEN", "128"},
                      {"NPUW_LLM_MIN_RESPONSE_LEN", "64"},
                      {"NPUW_LLM_GENERATE_MOE_HINT", "HOST_ROUTED"},
-                     {"NPUW_MOE_COPY_EXPERT_WEIGHTS", "YES"}};
+                     {"NPUW_MOE_COPY_EXPERT_WEIGHTS", "YES"},
+                     {"NPUW_MOE_SPLIT_EXPERT_WEIGHTS", "YES"}};
     RecordingFactory recorder;
     ov::npuw::LLMCompiledModel compiled(ov::test::npuw::build_qwen3_moe_llm_test_model(),
                                         plugin,
@@ -167,6 +168,7 @@ TEST(LLMMoEAutoRoutingTest, ForwardsExpertWeightCopyOptionToGenerateModel) {
     const auto* generate = recorder.find_contains("_kv");
     ASSERT_NE(generate, nullptr);
     EXPECT_EQ(generate->props.at("NPUW_MOE_COPY_EXPERT_WEIGHTS").as<std::string>(), "YES");
+    EXPECT_EQ(generate->props.at("NPUW_MOE_SPLIT_EXPERT_WEIGHTS").as<std::string>(), "YES");
 }
 
 TEST(LLMMoEAutoRoutingTest, NameHintAloneDoesNotSelectDeviceRouting) {

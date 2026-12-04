@@ -8,6 +8,8 @@
 #include <mutex>
 #include <tuple>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 
 #include "lazy_tensor.hpp"
 #include "openvino/op/constant.hpp"
@@ -36,10 +38,13 @@ public:
     Bank(const std::shared_ptr<const ov::ICore>& core, const std::string& alloc_device, const std::string& bank_name);
 
     // Register LazyTensor in a bank if it's not there. Returns LazyTensor's unique id
-    int64_t registerLT(const LazyTensor& tensor, const std::string& device);
+    int64_t registerLT(const LazyTensor& tensor, const std::string& device, std::size_t expert_count = 0);
 
     // Get registered, allocated and evaluated tensor on a specified device
     ov::Tensor get(int64_t uid, const std::string& device);
+
+    LazyTensor::Meta get_meta(int64_t uid, const std::string& device);
+    std::vector<ov::Tensor> get_experts(int64_t uid, const std::string& device, std::size_t expert_count);
 
     // Evaluate and allocate all LazyTensors in the bank
     void evaluate_and_allocate();
@@ -56,6 +61,9 @@ private:
     struct StoredTensor {
         LazyTensor lt;
         ov::Tensor tensor;
+        std::vector<ov::Tensor> experts;
+        LazyTensor::Meta meta;
+        std::size_t expert_count = 0;
     };
     // Bank for specified device and their allocated memory
     struct DeviceBank {
@@ -63,6 +71,14 @@ private:
         std::unordered_map<LazyTensor, int64_t, LazyTensor::Hash> registered_tensors;
     };
     std::unordered_map<std::string, DeviceBank> m_device_banks;
+
+    std::pair<std::string, DeviceBank*> find_device_bank(int64_t uid, const std::string& device);
+    ov::Tensor allocate_tensor(const ov::element::Type& type, const ov::Shape& shape, const std::string& device) const;
+    std::vector<ov::Tensor> allocate_experts(const LazyTensor::Meta& meta,
+                                             std::size_t expert_count,
+                                             const std::string& device) const;
+    static void copy_to_experts(const ov::Tensor& source, std::vector<ov::Tensor>& experts);
+    void split_stored_tensor(StoredTensor& stored, std::size_t expert_count, const std::string& device);
 
     void evaluate_cpu(DeviceBank& device_bank, const std::vector<LazyTensor>& to_process);
     void evaluate_and_allocate_on_device(DeviceBank& device_bank,

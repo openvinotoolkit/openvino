@@ -39,6 +39,14 @@ device, at the cost of copying weights and additional memory for each populated
 request cache entry. The default is `NO`; the option affects cached single-token
 decode only.
 
+The experimental `NPUW_MOE_SPLIT_EXPERT_WEIGHTS` property can instead be set
+to `YES` to allocate eligible packed 4-bit MoE weight tensors as independent
+expert tensors in the shared weights bank. Host-routed prefill and decode bind
+the selected expert directly; request cache entries share the same expert
+buffers. The default is `NO`. Non-expert consumers may require a grouped
+materialization, and importing an existing non-weightless cache can require a
+temporary grouped tensor while the weights are split.
+
 ### Multi-token prefill
 
 The host uses `EXPERT_ITERATIVE`: tokens are grouped by expert and split into

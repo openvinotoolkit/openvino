@@ -736,7 +736,8 @@ void MoEExecutor::unpack_single_expert_closure(std::size_t idx, RqPtr request, s
     NPUW_ASSERT(moe_experts != nullptr);
     const auto num_experts = moe_experts->num_experts;
 
-    auto& desc_closure = comp_model_desc.closure.get().closure;
+    auto& closure_data = comp_model_desc.closure.get();
+    auto& desc_closure = closure_data.closure;
 
     for (std::size_t cidx = 0u; cidx < desc_closure.size(); cidx++) {
         auto& closure = desc_closure[cidx];
@@ -748,6 +749,17 @@ void MoEExecutor::unpack_single_expert_closure(std::size_t idx, RqPtr request, s
         }
 
         auto& iport = func_desc.compiled_model->inputs()[closure_param_id];
+
+        if (cidx < closure_data.expert_weights.size() && !closure_data.expert_weights[cidx].empty()) {
+            const auto& weights = closure_data.expert_weights[cidx];
+            OPENVINO_ASSERT(weights.size() == num_experts && expert_id < weights.size(),
+                            "MoE: invalid split expert weight count or index");
+            OPENVINO_ASSERT(weights[expert_id].get_shape() == iport.get_shape() &&
+                                weights[expert_id].get_element_type() == iport.get_element_type(),
+                            "MoE: split expert weight does not match the compiled input");
+            request->set_tensor(iport, ov::get_tensor_impl(weights[expert_id]));
+            continue;
+        }
 
         const bool needs_slicing = ov::npuw::moe::requires_expert_slice(closure, iport.get_shape(), num_experts);
 
@@ -813,7 +825,8 @@ void MoEExecutor::unpack_multiple_experts_closure(std::size_t idx,
     const size_t K = expert_ids.size();                       // Active experts (e.g., 4)
     const auto& param_mapping = moe_experts->_param_mapping;  // original_idx -> [unrolled_indices]
 
-    auto& desc_closure = comp_model_desc.closure.get().closure;
+    auto& closure_data = comp_model_desc.closure.get();
+    auto& desc_closure = closure_data.closure;
     const auto& compiled_inputs = func_desc.compiled_model->inputs();
 
     // ========== Step 2: Process each original closure parameter ==========
@@ -837,6 +850,21 @@ void MoEExecutor::unpack_multiple_experts_closure(std::size_t idx,
 
         const auto& unrolled_indices = mapping_it->second;
         NPUW_ASSERT(unrolled_indices.size() == K);
+
+        if (closure_idx < closure_data.expert_weights.size() && !closure_data.expert_weights[closure_idx].empty()) {
+            const auto& weights = closure_data.expert_weights[closure_idx];
+            OPENVINO_ASSERT(weights.size() == num_experts, "MoE: invalid split expert weight count");
+            for (size_t position = 0; position < K; ++position) {
+                const auto expert_id = expert_ids[position];
+                OPENVINO_ASSERT(expert_id < weights.size(), "MoE: split expert weight index is out of range");
+                const auto& iport = compiled_inputs.at(unrolled_indices[position]);
+                OPENVINO_ASSERT(weights[expert_id].get_shape() == iport.get_shape() &&
+                                    weights[expert_id].get_element_type() == iport.get_element_type(),
+                                "MoE: split expert weight does not match the compiled input");
+                request->set_tensor(iport, ov::get_tensor_impl(weights[expert_id]));
+            }
+            continue;
+        }
 
         const bool needs_slicing =
             ov::npuw::moe::requires_expert_slice(batched_closure,
