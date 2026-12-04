@@ -121,6 +121,9 @@ TEST_P(PrepareWhisperModelTest, PrefillPreparationHandlesFusedAndDecomposedCross
     EXPECT_TRUE(has_output_name(model, "present.0.encoder.value"));
     EXPECT_TRUE(has_output_name(model, "present.1.encoder.key"));
     EXPECT_TRUE(has_output_name(model, "present.1.encoder.value"));
+    if (decompose) {
+        EXPECT_TRUE(has_output_name(model, "cross_attention_qk_scaled_scores_0"));
+    }
 }
 
 TEST_P(PrepareWhisperModelTest, KVCachePreparationHandlesFusedAndDecomposedCrossAttention) {

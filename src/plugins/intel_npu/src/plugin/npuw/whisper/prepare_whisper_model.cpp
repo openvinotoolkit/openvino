@@ -855,6 +855,8 @@ bool ov::npuw::util::PrepareWhisperPrefillModel::run_on_model(const std::shared_
     // FIXME: Whisper Decompose SDPA
     if (m_decompose_sdpa) {
         decompose_scaled_dot_product_attention_for_whisper(model);
+    }
+    if (has_decomposed_cross_attention_sdpa(model)) {
         m_decomposed_layers_size = add_cross_attention_qk_scaled_scores_outputs_for_whisper(model);
     }
 
