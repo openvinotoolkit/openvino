@@ -13,6 +13,7 @@
 #include <string>
 #include <vector>
 
+#include "common_test_utils/ov_test_utils.hpp"
 #include "intel_npu/config/config.hpp"
 #include "intel_npu/config/npuw.hpp"
 #include "openvino/op/broadcast.hpp"
@@ -23,8 +24,10 @@
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/result.hpp"
 #include "openvino/op/scaled_dot_product_attention.hpp"
+#include "openvino/op/select.hpp"
 #include "openvino/op/sparse_attention.hpp"
 #include "openvino/op/sparse_attention_indexer.hpp"
+#include "openvino/op/squeeze.hpp"
 #include "openvino/op/topk.hpp"
 #include "openvino/op/transpose.hpp"
 #include "openvino/openvino.hpp"
@@ -571,58 +574,84 @@ TEST(NPUWConvertSparseAttentionToDense, EmptyExplicitSelectionGivesZeroRows) {
     }
 }
 
-// The zeroing of the padding queries follows the head merge (SDPA -> Transpose {0, 2, 1, 3} -> Reshape -> Select), so
-// that the SDPA output goes straight to the merge. Any other Transpose/Reshape pair, a value head size other than the
-// query one, or isolate_sdpa off keeps it on the SDPA output. The placement is checked on the graph only.
-TEST(NPUWConvertSparseAttentionToDense, ZeroingIsMovedOnlyAfterTheHeadMerge) {
-    for (const auto tail : {Tail::HeadMerge, Tail::HeadMergeSpecialZero, Tail::Identity}) {
-        for (const size_t value_dim : {kAttnDim, kValDim}) {
-            for (const bool isolate_sdpa : {true, false}) {
-                const bool merged = tail != Tail::Identity && value_dim == kAttnDim && isolate_sdpa;
-                SCOPED_TRACE(std::string(merged ? "head merge" : "zeroing on the SDPA") + ", value size " +
-                             std::to_string(value_dim) + ", isolate_sdpa " + std::to_string(isolate_sdpa));
-                auto model = build_explicit_model(1, tail, value_dim);
-                ASSERT_TRUE(ov::npuw::ConvertSparseAttentionToDense(kSeq, isolate_sdpa).run_on_model(model));
+namespace {
 
-                std::shared_ptr<ov::Node> zeroing, sdpa;
-                for (const auto& node : model->get_ordered_ops()) {
-                    if (node->get_friendly_name() == "qsa/attention") {
-                        EXPECT_EQ(zeroing, nullptr);
-                        zeroing = node;
-                    } else if (node->get_friendly_name() == "qsa/attention/npuw_dense_sdpa") {
-                        EXPECT_EQ(sdpa, nullptr);
-                        sdpa = node;
-                    }
-                }
-                ASSERT_NE(zeroing, nullptr);
-                ASSERT_NE(sdpa, nullptr);
-                EXPECT_EQ(std::string(sdpa->get_type_name()), "ScaledDotProductAttention");
-                EXPECT_EQ(sdpa->get_rt_info().count("NPUW_QSA_DENSE_SDPA"), 1u);
-
-                // the zeroing takes the name of the attention; its data input is the head merge or the SDPA itself
-                EXPECT_EQ(std::string(zeroing->get_type_name()), "Select");
-                const auto data = zeroing->input_value(1).get_node_shared_ptr();
-                if (merged) {
-                    // SDPA -> Transpose -> Reshape -> Select -> Result, the row condition is brought to [N, L, 1]
-                    ASSERT_EQ(std::string(data->get_type_name()), "Reshape");
-                    const auto transpose = data->input_value(0).get_node_shared_ptr();
-                    EXPECT_EQ(std::string(transpose->get_type_name()), "Transpose");
-                    EXPECT_EQ(transpose->input_value(0).get_node_shared_ptr(), sdpa);
-                    EXPECT_EQ(std::string(zeroing->input_value(0).get_node()->get_type_name()), "Squeeze");
-                    EXPECT_EQ(model->get_results()[0]->input_value(0).get_node_shared_ptr(), zeroing);
-                } else {
-                    // SDPA -> Select -> Transpose -> Reshape -> Result, the row condition stays [N, 1, L, 1]
-                    EXPECT_EQ(data, sdpa);
-                    EXPECT_EQ(std::string(zeroing->input_value(0).get_node()->get_type_name()), "ReduceLogicalOr");
-                    const auto reshape = model->get_results()[0]->input_value(0).get_node_shared_ptr();
-                    ASSERT_EQ(std::string(reshape->get_type_name()), "Reshape");
-                    const auto transpose = reshape->input_value(0).get_node_shared_ptr();
-                    ASSERT_EQ(std::string(transpose->get_type_name()), "Transpose");
-                    EXPECT_EQ(transpose->input_value(0).get_node_shared_ptr(), zeroing);
-                }
-            }
+// The isolated form of the dense attention: SDPA -> Transpose -> Reshape -> Select. It is built from the ordinary form
+// (SDPA -> Select -> Transpose -> Reshape) by moving the zeroing after the head merge.
+void move_zeroing_after_head_merge(const std::shared_ptr<ov::Model>& model) {
+    const auto single_user = [](const ov::Output<ov::Node>& output) {
+        const auto users = output.get_target_inputs();
+        OPENVINO_ASSERT(users.size() == 1);
+        return users.begin()->get_node()->shared_from_this();
+    };
+    std::shared_ptr<ov::op::v1::Select> zeroing;
+    for (const auto& node : model->get_ordered_ops()) {
+        if (node->get_friendly_name() == "qsa/attention") {
+            zeroing = ov::as_type_ptr<ov::op::v1::Select>(node);
         }
     }
+    OPENVINO_ASSERT(zeroing);
+    const auto transpose = ov::as_type_ptr<ov::op::v1::Transpose>(single_user(zeroing->output(0)));
+    OPENVINO_ASSERT(transpose);
+    const auto reshape = ov::as_type_ptr<ov::op::v1::Reshape>(single_user(transpose->output(0)));
+    OPENVINO_ASSERT(reshape);
+
+    const auto has_keys = zeroing->input_value(0);  // [N, 1, L, 1]
+    const auto zero = zeroing->input_value(2);
+    transpose->input(0).replace_source_output(zeroing->input_value(1));
+    const auto merged_consumers = reshape->output(0).get_target_inputs();
+    const auto row_has_keys = std::make_shared<ov::op::v0::Squeeze>(
+        std::make_shared<ov::op::v1::Transpose>(has_keys,
+                                                ov::op::v0::Constant::create(ov::element::i64, {4}, {0, 2, 1, 3})),
+        ov::op::v0::Constant::create(ov::element::i64, {1}, {3}));
+    const auto moved = std::make_shared<ov::op::v1::Select>(row_has_keys, reshape->output(0), zero);
+    for (const auto& consumer : merged_consumers) {
+        consumer.replace_source_output(moved->output(0));
+    }
+    // the zeroing takes the name and the tensor names of the head merge that fed the consumers
+    moved->set_friendly_name(reshape->get_friendly_name());
+    reshape->set_friendly_name(reshape->get_friendly_name() + "/npuw_head_merge");
+    moved->output(0).set_names(reshape->output(0).get_names());
+    reshape->output(0).set_names({});
+}
+
+// The zeroing of the padding queries follows the head merge (SDPA -> Transpose {0, 2, 1, 3} -> Reshape -> Select), so
+// that the SDPA output goes straight to the merge. Any other Transpose/Reshape pair, a value head size other than the
+// query one, or isolate_sdpa off keeps it on the SDPA output, as before.
+class NPUWConvertSparseAttentionToDenseZeroing : public TransformationTestsF {
+protected:
+    void run(Tail tail, size_t value_dim, bool isolate_sdpa, bool moved) {
+        model = build_explicit_model(1, tail, value_dim);
+        manager.register_pass<ov::npuw::ConvertSparseAttentionToDense>(static_cast<uint32_t>(kSeq), isolate_sdpa);
+
+        model_ref = build_explicit_model(1, tail, value_dim);
+        ASSERT_TRUE(ov::npuw::ConvertSparseAttentionToDense(kSeq, false).run_on_model(model_ref));
+        if (moved) {
+            move_zeroing_after_head_merge(model_ref);
+        }
+    }
+};
+
+}  // namespace
+
+TEST_F(NPUWConvertSparseAttentionToDenseZeroing, MovesAfterTheHeadMerge) {
+    run(Tail::HeadMerge, kAttnDim, true, true);
+}
+
+TEST_F(NPUWConvertSparseAttentionToDenseZeroing, MovesAfterTheHeadMergeWithSpecialZero) {
+    run(Tail::HeadMergeSpecialZero, kAttnDim, true, true);
+}
+
+TEST_F(NPUWConvertSparseAttentionToDenseZeroing, StaysOnTheSdpaWithoutIsolation) {
+    run(Tail::HeadMerge, kAttnDim, false, false);
+}
+
+TEST_F(NPUWConvertSparseAttentionToDenseZeroing, StaysOnTheSdpaForAnotherTranspose) {
+    run(Tail::Identity, kAttnDim, true, false);
+}
+
+TEST_F(NPUWConvertSparseAttentionToDenseZeroing, StaysOnTheSdpaForAnotherValueHeadSize) {
+    run(Tail::HeadMerge, kValDim, true, false);
 }
 
 // The rows of the padding queries stay zero after the head merge, the others keep the attention values.

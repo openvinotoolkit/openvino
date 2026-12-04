@@ -694,15 +694,20 @@ void zero_padding_rows(const std::shared_ptr<ov::Node>& attention,
     Out cond = has_keys;  // [N, 1, L, 1]
     const auto transpose = ov::as_type_ptr<op::v1::Transpose>(single_user(sdpa));
     const auto reshape = transpose ? ov::as_type_ptr<op::v1::Reshape>(single_user(transpose->output(0))) : nullptr;
-    if (isolate_sdpa && same_head_size && reshape && is_head_merge(transpose, reshape)) {
+    const bool after_merge = isolate_sdpa && same_head_size && reshape && is_head_merge(transpose, reshape);
+    // the zeroing takes the name of the node whose consumers it takes over
+    const auto zeroing_name = after_merge ? reshape->get_friendly_name() : attention->get_friendly_name();
+    if (after_merge) {
         tail = reshape->output(0);
         cond = b.make<op::v0::Squeeze>(b.make<op::v1::Transpose>(has_keys, b.i64v({0, 2, 1, 3})), b.i64v({3}));
+        reshape->set_friendly_name(zeroing_name + "/npuw_head_merge");
     }
 
     const auto select = b.select(cond, tail, zero(tail));
     tail.replace(select);  // the consumers, the tensor names and the runtime info move to the zeroing
-    // replace() has already given the SDPA the name of the attention: the zeroing takes it, the SDPA keeps its suffix
-    select.get_node()->set_friendly_name(attention->get_friendly_name());
+    tail.set_names({});    // replace() only adds the names to the zeroing, the old edge must not keep them
+    // replace() has already given the SDPA the name of the attention: the SDPA keeps its suffix
+    select.get_node()->set_friendly_name(zeroing_name);
     sdpa.get_node()->set_friendly_name(attention->get_friendly_name() + "/npuw_dense_sdpa");
     ov::copy_runtime_info(attention, b.nodes());
 }
