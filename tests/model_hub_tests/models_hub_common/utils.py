@@ -127,6 +127,31 @@ def cleanup_dir(dir: str):
             pass
 
 
+def list_hf_cache_entries(cache_dir: str) -> set:
+    entries = set()
+    if not os.path.isdir(cache_dir):
+        return entries
+    for root, dir_names, file_names in os.walk(cache_dir):
+        rel_root = os.path.relpath(root, cache_dir)
+        for name in dir_names + file_names:
+            entries.add(os.path.normpath(os.path.join(rel_root, name)))
+    return entries
+
+
+def cleanup_new_hf_cache_entries(cache_dir: str, known_entries: set):
+    removed = []
+    for entry in sorted(list_hf_cache_entries(cache_dir) - known_entries):
+        # Entries inside an already removed new directory are gone together with it
+        if any(entry.startswith(parent + os.sep) for parent in removed):
+            continue
+        path = os.path.join(cache_dir, entry)
+        if os.path.isdir(path) and not os.path.islink(path):
+            shutil.rmtree(path)
+            removed.append(entry)
+        elif os.path.lexists(path):
+            os.unlink(path)
+
+
 def round_num(n: float) -> str:
     if 0.1 < n < 1:
         return str(n)[:4]

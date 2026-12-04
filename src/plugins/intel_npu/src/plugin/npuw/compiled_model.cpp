@@ -1699,7 +1699,7 @@ std::shared_ptr<ov::npuw::CompiledModel> ov::npuw::CompiledModel::deserialize_or
 
         compiled->m_compiled_submodels.emplace_back();
         auto& submodel = compiled->m_compiled_submodels.back();
-        auto child_stream = ov::npuw::s11n::Stream::reader(child_source);
+        auto child_stream = ov::npuw::s11n::Stream::bounded_reader(child_source, child.remaining());
         ov::npuw::s11n::SubmodelDeserializeCtx submodel_ctx(
             plugin,
             submodel.compiled_model,
@@ -1746,9 +1746,8 @@ std::shared_ptr<ov::npuw::CompiledModel> ov::npuw::CompiledModel::deserialize_or
                peek_child_header(decrypted_stream).type == CompiledModelDesc::kOrcType) {
             consume_submodel(decrypted_stream);
         }
-        // Validate cross-submodel indices (replaced_by, param_base, routing tables) now that every
-        // submodel is known, and before consume_weights_bank() dereferences them (unvalidated) via
-        // reconstruct_closure()/finalize_weights_bank() -> submodel_device().
+        // Validate before consuming the weights bank: closure reconstruction can dereference
+        // replaced_by and routing indices.
         validate_submodels(compiled->m_compiled_submodels);
         validate_import_routing_tables(compiled);
         if (require_weights_bank) {
@@ -1761,8 +1760,8 @@ std::shared_ptr<ov::npuw::CompiledModel> ov::npuw::CompiledModel::deserialize_or
         while (!root.done() && peek_child_header(stream).type == CompiledModelDesc::kOrcType) {
             consume_submodel(stream);
         }
-        // See the comment in the encrypted branch above: validate before any weights-bank
-        // consumption can dereference an unvalidated replaced_by index.
+        // Validate before consuming the weights bank: closure reconstruction can dereference
+        // replaced_by and routing indices.
         validate_submodels(compiled->m_compiled_submodels);
         validate_import_routing_tables(compiled);
         if (require_weights_bank) {
@@ -1826,7 +1825,8 @@ void ov::npuw::CompiledModel::validate_import_routing_tables(const std::shared_p
             if (link == CompiledModel::NO_LINK) {
                 return;
             }
-            const auto& submodel_desc = compiled->m_compiled_submodels.at(link.first);
+            const auto real_idx = compiled->m_compiled_submodels.at(link.first).replaced_by.value_or(link.first);
+            const auto& submodel_desc = compiled->m_compiled_submodels.at(real_idx);
             if (submodel_desc.compiled_model == nullptr) {
                 return;
             }
@@ -1856,7 +1856,8 @@ void ov::npuw::CompiledModel::validate_import_routing_tables(const std::shared_p
             if (link == CompiledModel::NO_LINK) {
                 return;
             }
-            const auto& submodel_desc = compiled->m_compiled_submodels.at(link.first);
+            const auto real_idx = compiled->m_compiled_submodels.at(link.first).replaced_by.value_or(link.first);
+            const auto& submodel_desc = compiled->m_compiled_submodels.at(real_idx);
             if (submodel_desc.compiled_model != nullptr &&
                 link.second >= submodel_desc.compiled_model->outputs().size()) {
                 OPENVINO_THROW("Invalid ",
@@ -1883,6 +1884,14 @@ void ov::npuw::CompiledModel::validate_import_routing_tables(const std::shared_p
                            " (submodel count: ",
                            num_submodels,
                            ")");
+        }
+        if (submodel_desc.replaced_by.has_value() &&
+            compiled->m_compiled_submodels[submodel_desc.replaced_by.value()].compiled_model == nullptr) {
+            OPENVINO_THROW("Invalid m_compiled_submodels[",
+                           idx,
+                           "].replaced_by target ",
+                           submodel_desc.replaced_by.value(),
+                           " has no compiled model");
         }
     }
 
