@@ -190,9 +190,8 @@ TEST_F(CompatibilityStringGPU, ImportRejectsCorruptedDescriptorHeader) {
     }
 
     // Keep the magic but set an unrecognized descriptor version: import must fail.
-    {
+    for (const uint32_t bad_version : {uint32_t{3}, uint32_t{0xFFFFFFFFU}}) {
         std::string corrupted = original;
-        const uint32_t bad_version = 0xFFFFFFFFu;
         std::memcpy(&corrupted[version_offset], &bad_version, sizeof(bad_version));
         std::stringstream blob(corrupted);
         EXPECT_THROW((void)core.import_model(blob, ov::test::utils::DEVICE_GPU), ov::Exception);

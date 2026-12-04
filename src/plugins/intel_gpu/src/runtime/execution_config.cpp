@@ -37,6 +37,7 @@
 #include "openvino/runtime/plugin_config.hpp"
 #include "openvino/runtime/properties.hpp"
 #include "openvino/runtime/weightless_properties_utils.hpp"
+#include "openvino/util/env_util.hpp"
 #include "ov_ops/dynamic_quantize.hpp"
 #include "ov_ops/rms.hpp"
 #include "transformations/utils/utils.hpp"
@@ -190,13 +191,22 @@ bool ExecutionConfig::visit_attributes(ov::AttributeVisitor& visitor) {
     // The envelope selector is not part of the existing positional graph codec.
     auto properties = m_user_properties;
     properties.erase(ov::intel_gpu::export_hsm_format.name());
+    // Persist the opt-in by name without changing the existing positional option layout.
+    const auto& swiglu_option = ov::intel_gpu::enable_experimental_mixed_swiglu;
+    if (get_enable_experimental_mixed_swiglu()) {
+        properties[swiglu_option.name()] = true;
+    } else {
+        properties.erase(swiglu_option.name());
+    }
     visitor.on_attribute("m_user_properties", properties);
+    const auto swiglu = properties.find(swiglu_option.name());
+    m_enable_experimental_mixed_swiglu.set_any(swiglu != properties.end() && swiglu->second.as<bool>());
     if (const auto it = m_user_properties.find(ov::intel_gpu::export_hsm_format.name()); it != m_user_properties.end()) {
         properties.insert(*it);
     }
     m_user_properties = std::move(properties);
     for (auto& [name, option] : m_options_map) {
-        if (name != ov::intel_gpu::export_hsm_format.name()) {
+        if (name != ov::intel_gpu::export_hsm_format.name() && name != swiglu_option.name()) {
             visitor.on_attribute(name + "__internal", option);
         }
     }
@@ -206,6 +216,19 @@ bool ExecutionConfig::visit_attributes(ov::AttributeVisitor& visitor) {
 void ExecutionConfig::finalize(cldnn::engine& engine) {
     auto ctx = std::make_shared<RemoteContextImpl>("GPU", std::vector<cldnn::device::ptr>{engine.get_device()});
     PluginConfig::finalize(ctx.get(), nullptr);
+}
+
+// NOLINTNEXTLINE(readability-convert-member-functions-to-static) -- Debug builds use the non-static config reader.
+void ExecutionConfig::validate_experimental_swiglu_sources([[maybe_unused]] std::string_view device_name) const {
+    const auto& option = ov::intel_gpu::enable_experimental_mixed_swiglu;
+    const auto env_name = std::string("OV_") + option.name();
+    OPENVINO_ASSERT(ov::util::getenv_string(env_name.c_str()).empty(), option.name(), " cannot be set via environment; use the per-model property instead");
+#ifdef ENABLE_DEBUG_CAPS
+    const auto debug_options = read_config_file(get_debug_config(), device_name);
+    OPENVINO_ASSERT(debug_options.count(option.name()) == 0,
+                    option.name(),
+                    " cannot be set via a GPU debug configuration file; use the per-model property instead");
+#endif
 }
 
 void ExecutionConfig::apply_weightless_options() {
@@ -396,6 +419,7 @@ void ExecutionConfig::apply_model_specific_options(const IRemoteContext* context
 }
 
 void ExecutionConfig::finalize_impl(const IRemoteContext* context) {
+    validate_experimental_swiglu_sources(context->get_device_name());
     apply_weightless_options();
 
     GPU_DEBUG_IF(get_help()) {

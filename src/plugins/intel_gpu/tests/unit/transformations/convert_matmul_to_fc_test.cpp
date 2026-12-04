@@ -4,36 +4,77 @@
 
 #include <gtest/gtest.h>
 
-#include <string>
-#include <memory>
-
-#include <openvino/core/model.hpp>
-#include "openvino/opsets/opset1_decl.hpp"
-#include "openvino/opsets/opset3_decl.hpp"
-#include "openvino/opsets/opset7_decl.hpp"
 #include <intel_gpu/op/fully_connected.hpp>
 #include <intel_gpu/op/placeholder.hpp>
-#include <plugin/transformations/convert_matmul_to_fc.hpp>
+#include <memory>
+#include <openvino/core/model.hpp>
+#include <openvino/pass/constant_folding.hpp>
+#include <openvino/pass/manager.hpp>
+#include <ov_ops/type_relaxed.hpp>
 #include <plugin/transformations/convert_fc_to_compressed.hpp>
+#include <plugin/transformations/convert_matmul_to_fc.hpp>
+#include <plugin/transformations/experimental_mixed_swiglu.hpp>
+#include <string>
 #include <transformations/init_node_info.hpp>
 #include <transformations/utils/utils.hpp>
-#include <openvino/pass/manager.hpp>
-#include <openvino/pass/constant_folding.hpp>
-#include <ov_ops/type_relaxed.hpp>
 
 #include "common_test_utils/ov_test_utils.hpp"
-#include "transformations/rt_info/decompression.hpp"
+#include "intel_gpu/op/fully_connected_compressed.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/multiply.hpp"
+#include "openvino/op/reshape.hpp"
 #include "openvino/op/shape_of.hpp"
 #include "openvino/op/subtract.hpp"
+#include "openvino/op/swish.hpp"
 #include "openvino/op/transpose.hpp"
-#include "openvino/op/reshape.hpp"
-#include "intel_gpu/op/fully_connected_compressed.hpp"
+#include "openvino/op/variadic_split.hpp"
+#include "openvino/opsets/opset1_decl.hpp"
+#include "openvino/opsets/opset3_decl.hpp"
+#include "openvino/opsets/opset7_decl.hpp"
+#include "transformations/rt_info/decompression.hpp"
 
 using namespace testing;
 using namespace ov::intel_gpu;
+
+TEST(ExperimentalMixedSwiGLUTransformation, requires_option_marker_and_supported_consumers) {
+    for (bool enabled : {false, true}) {
+        for (bool marked : {false, true}) {
+            for (bool extra_consumer : {false, true}) {
+                SCOPED_TRACE(::testing::Message() << "enabled=" << enabled << " marked=" << marked << " extra=" << extra_consumer);
+                auto input = std::make_shared<ov::opset1::Parameter>(ov::element::f32, ov::Shape{1, 1, 64});
+                auto weights = ov::opset1::Constant::create(ov::element::f16, ov::Shape{128, 64}, {0.1F});
+                auto convert = std::make_shared<ov::opset1::Convert>(weights, ov::element::f32);
+                auto matmul = std::make_shared<ov::opset1::MatMul>(input, convert, false, true);
+                if (marked) {
+                    matmul->get_rt_info()[experimental_mixed_swiglu_marker] = true;
+                }
+                auto axis = ov::opset1::Constant::create(ov::element::i64, ov::Shape{}, {-1});
+                auto lengths = ov::opset1::Constant::create(ov::element::i64, ov::Shape{2}, {64, -1});
+                auto split = std::make_shared<ov::op::v1::VariadicSplit>(matmul, axis, lengths);
+                auto swish = std::make_shared<ov::op::v4::Swish>(split->output(0));
+                auto product = std::make_shared<ov::op::v1::Multiply>(swish, split->output(1));
+                ov::OutputVector outputs{product};
+                if (extra_consumer) {
+                    outputs.push_back(matmul);
+                }
+                auto model = std::make_shared<ov::Model>(outputs, ov::ParameterVector{input});
+                ov::pass::Manager manager;
+                manager.register_pass<ConvertMatMulToFullyConnected>(false, enabled);
+                manager.run_passes(model);
+                std::shared_ptr<op::FullyConnected> fc;
+                for (const auto& node : model->get_ops()) {
+                    if (auto candidate = ov::as_type_ptr<op::FullyConnected>(node)) {
+                        fc = candidate;
+                    }
+                }
+                ASSERT_NE(fc, nullptr);
+                EXPECT_EQ(fc->get_input_element_type(1), enabled && marked && !extra_consumer ? ov::element::f16 : ov::element::f32);
+                EXPECT_EQ(fc->get_output_element_type(0), ov::element::f32);
+            }
+        }
+    }
+}
 
 TEST_F(TransformationTestsF, ConvertMatMulToFullyConnectedTest1) {
     {

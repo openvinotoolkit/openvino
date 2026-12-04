@@ -35,6 +35,7 @@ struct ExecutionConfig : public ov::PluginConfig {
 
     const ov::AnyMap& get_user_properties() const { return m_user_properties; }
     void apply_weightless_options();
+    void validate_experimental_swiglu_sources(std::string_view device_name) const;
 
     // The GPU graph codec visits ExecutionConfig directly; PluginConfig's visitor is non-virtual.
     bool visit_attributes(ov::AttributeVisitor& visitor);
