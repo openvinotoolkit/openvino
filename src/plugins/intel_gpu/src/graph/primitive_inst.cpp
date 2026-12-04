@@ -13,6 +13,7 @@
 
 #include "arg_max_min_inst.h"
 #include "assign_inst.h"
+#include "border_inst.h"
 #include "broadcast_inst.h"
 #include "condition_inst.h"
 #include "convolution_inst.h"
@@ -331,6 +332,15 @@ void primitive_inst::update_shape() {
             input_shape_changed = true;
         }
     }
+    // Shape inference and impl selection of convolution / deconvolution use weights_layout. It is taken from the node,
+    // so for runtime weights with a dynamic shape it must follow the actual weights input
+    if (_impl_params->weights_layout.has_value() && (get_node().is_type<convolution>() || get_node().is_type<deconvolution>())) {
+        const auto weights_idx = get_node().get_primitive()->input.size();
+        const auto& weights_pshape = _impl_params->get_input_layout(weights_idx).get_partial_shape();
+        if (_impl_params->weights_layout->get_partial_shape() != weights_pshape) {
+            _impl_params->weights_layout = _impl_params->weights_layout->clone_with_other_shape(weights_pshape);
+        }
+    }
     if (get_node().is_type<read_value>()) {
         auto prim = get_node().as<read_value>().get_primitive();
         const auto& variable_id = prim->variable_id;
@@ -456,6 +466,10 @@ void primitive_inst::update_shape() {
 
     if (!get_node().is_type<kv_cache>() && !get_node().is_type<stateless_kv>() && !get_node().is_type<strided_slice>() &&
         !input_shape_changed && _impl_params->get_output_layout().is_static()) {
+        if (get_node().is_type<assign>()) {
+            // A reset restores the initial layout of the variable even when the assigned shape does not change.
+            get_network().get_variable(get_node().as<assign>().get_primitive()->variable_id).set_layout(_impl_params->get_output_layout());
+        }
         return;
     }
 
@@ -1645,6 +1659,11 @@ bool primitive_inst::use_async_compilation() {
             if (one_of(weights_dt, {data_types::i4, data_types::u4}) && batch_size != 1) {
                 compile_fc_impls = false;
             }
+            // The TernOCL shape-agnostic impl already runs the right kernel for every M. Other u2 impls keep async compilation.
+            if (weights_dt == data_types::u2 && get_node().get_selected_impl() != nullptr &&
+                get_node().get_selected_impl()->get_kernel_name() == "ternocl_int2") {
+                compile_fc_impls = false;
+            }
         } else {
             auto input_dt = fc_node.input().get_output_layout().data_type;
             auto weights_dt = fc_node.weights().get_output_layout().data_type;
@@ -1697,7 +1716,20 @@ bool primitive_inst::use_async_compilation() {
         }
     }
 
-    return (compile_conv_impls || compile_fc_impls || compile_gemm_impls || compile_concat_impls ||
+    // Some shape-agnostic kernels are much slower than the static kernels of the same primitive (e.g. resample_ref and
+    // resample_opt for blocked layouts, or the reference and the blocked depthwise deconvolution), so repeated shapes
+    // get a static impl compiled in the background. Border, concatenation and permute have had shape-agnostic kernels
+    // for planar layouts before, so only their b_fs_yx_fsv16 ones do this.
+    const auto* selected_impl = node.get_selected_impl();
+    const auto is_fsv16 = [](const layout& l) {
+        return l.format == format::b_fs_yx_fsv16;
+    };
+    const bool compile_static_impls = selected_impl != nullptr && selected_impl->is_dynamic() &&
+                                      (node.is_type<resample>() || node.is_type<deconvolution>() ||
+                                       ((node.is_type<border>() || node.is_type<concatenation>() || node.is_type<permute>()) &&
+                                        (is_fsv16(node.get_input_layout(0)) || is_fsv16(node.get_output_layout()))));
+
+    return (compile_conv_impls || compile_fc_impls || compile_gemm_impls || compile_concat_impls || compile_static_impls ||
             (get_node().is_type<softmax>() && (get_node().get_selected_impl() != nullptr) &&
              get_node().get_selected_impl()->get_kernel_name().find("softmax_gpu_ref") != std::string::npos));
 }
