@@ -466,8 +466,7 @@ TEST(impls_test, reorder_ocl_dynamic_available_in_shape_flow_with_nonsimple_inpu
 
 #ifdef OV_GPU_VENDOR_NVIDIA
 namespace {
-bool has_onednn_reorder_impl(const layout& input_lay, const layout& output_lay) {
-    auto& engine = get_test_engine();
+bool has_onednn_reorder_impl(engine& engine, const layout& input_lay, const layout& output_lay) {
     auto config = get_test_default_config(engine);
     config.set_property(ov::intel_gpu::use_onednn(true));
     program p(engine, config);
@@ -484,6 +483,10 @@ bool has_onednn_reorder_impl(const layout& input_lay, const layout& output_lay) 
         return impl->get_impl_type() == impl_types::onednn;
     });
 }
+
+bool has_onednn_reorder_impl(const layout& input_lay, const layout& output_lay) {
+    return has_onednn_reorder_impl(get_test_engine(), input_lay, output_lay);
+}
 }  // namespace
 
 TEST(impls_test, reorder_onednn_rejects_unsupported_nvidia_cases) {
@@ -492,8 +495,11 @@ TEST(impls_test, reorder_onednn_rejects_unsupported_nvidia_cases) {
         data_types::i32,
         data_types::i4,
         data_types::u1,
+        data_types::u2,
+        data_types::u3,
         data_types::u4,
         data_types::u6,
+        data_types::f4e2m1,
         data_types::f8e4m3,
         data_types::f8e5m2,
         data_types::f8e8m0,
@@ -514,5 +520,23 @@ TEST(impls_test, reorder_onednn_rejects_unsupported_nvidia_cases) {
     const layout blocked_f32{{1, 16, 2, 2}, data_types::f32, format::b_fs_yx_fsv16};
     EXPECT_FALSE(has_onednn_reorder_impl(blocked_f32, f32_bfyx));
     EXPECT_FALSE(has_onednn_reorder_impl(f32_bfyx, blocked_f32));
+}
+
+TEST(impls_test, reorder_onednn_rejects_lower_batch_padding_without_usm) {
+    auto engine = create_test_engine(get_default_engine_type(), get_default_runtime_type(), false);
+    engine->create_onednn_engine({});
+
+    const layout f32_bfyx{{1, 2, 2, 2}, data_types::f32, format::bfyx};
+    const layout padded_f32_bfyx{{1, 2, 2, 2},
+                                 data_types::f32,
+                                 format::bfyx,
+                                 padding{{1, 0, 0, 0}, {0, 0, 0, 0}}};
+    EXPECT_FALSE(has_onednn_reorder_impl(*engine, padded_f32_bfyx, f32_bfyx));
+    EXPECT_FALSE(has_onednn_reorder_impl(*engine, f32_bfyx, padded_f32_bfyx));
+
+    if (get_test_engine().use_unified_shared_memory()) {
+        EXPECT_TRUE(has_onednn_reorder_impl(padded_f32_bfyx, f32_bfyx));
+        EXPECT_TRUE(has_onednn_reorder_impl(f32_bfyx, padded_f32_bfyx));
+    }
 }
 #endif
