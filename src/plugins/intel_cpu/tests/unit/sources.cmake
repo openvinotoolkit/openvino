@@ -231,7 +231,7 @@ endif()
 
 if(AARCH64)
     list(APPEND CPU_UNIT_TESTS_SRCS ${CPU_UNIT_TESTS_AARCH64_SRCS})
-    if(NOT ENABLE_NEON_FP16)
+    if(NOT ENABLE_NEON_FP16 AND NOT ENABLE_SVE)
         list(REMOVE_ITEM CPU_UNIT_TESTS_SRCS ${CMAKE_CURRENT_LIST_DIR}/scaled_attn_mha_single_token_test.cpp)
         list(APPEND CPU_UNIT_TESTS_CHECK_SOURCES_EXCLUDE_FILES
              ${CMAKE_CURRENT_LIST_DIR}/scaled_attn_mha_single_token_test.cpp)

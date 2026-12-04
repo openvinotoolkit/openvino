@@ -25,7 +25,13 @@ using ov::intel_cpu::TbbPartitioner;
 
 constexpr size_t kHeadSize = 64;
 
-void run_zero_point_case(float min_key, float max_key, bool expect_fp16_zero_point_overflow) {
+void run_zero_point_case(float min_key,
+                        float max_key,
+                        bool expect_fp16_zero_point_overflow,
+                        bool expect_fp16_subtraction_overflow,
+                        bool override_key_metadata = false,
+                        float forced_zero_point = 0.0F,
+                        uint8_t forced_key_value = 255) {
     if (!ov::intel_cpu::hasHardwareSupport(ov::element::f16)) {
         GTEST_SKIP() << "The host has no native FP16 support.";
     }
@@ -41,7 +47,7 @@ void run_zero_point_case(float min_key, float max_key, bool expect_fp16_zero_poi
     for (size_t i = 0; i < kHeadSize; ++i) {
         query_data[i] = ov::float16(i % 2 == 0 ? 0.001F : -0.001F);
         key_data[i] = ov::float16(i % 2 == 0 ? max_key : min_key);
-        value_data[i] = ov::float16(1.0F);
+        value_data[i] = ov::float16(static_cast<float>(i % 8) * 0.25F);
     }
 
     PlainTensor key_input;
@@ -61,18 +67,27 @@ void run_zero_point_case(float min_key, float max_key, bool expect_fp16_zero_poi
     attn_quant_by_token(key_input, present_key, key_params, 0, kHeadSize, cpu_parallel);
     attn_quant_by_token(value_input, present_value, value_params, 0, kHeadSize, cpu_parallel);
 
-    ASSERT_NEAR(key_scale_zp[0], (max_key - min_key) / 255.0F, 1.0e-6F);
-    ASSERT_NEAR(key_scale_zp[1], -min_key / key_scale_zp[0], 1.0F);
-    for (size_t i = 0; i < kHeadSize; ++i) {
-        ASSERT_EQ(key_cache[i], i % 2 == 0 ? 255 : 0);
+    if (override_key_metadata) {
+        key_scale_zp[0] = 1.0F;
+        key_scale_zp[1] = forced_zero_point;
+        for (auto& key_value : key_cache) {
+            key_value = forced_key_value;
+        }
+    } else {
+        ASSERT_NEAR(key_scale_zp[0], (max_key - min_key) / 255.0F, 1.0e-6F);
+        ASSERT_NEAR(key_scale_zp[1], -min_key / key_scale_zp[0], 1.0F);
+        for (size_t i = 0; i < kHeadSize; ++i) {
+            ASSERT_EQ(key_cache[i], i % 2 == 0 ? 255 : 0);
+        }
     }
-    ASSERT_EQ(std::isfinite(static_cast<float>(ov::float16(key_scale_zp[1]))),
-              !expect_fp16_zero_point_overflow);
-    ASSERT_FLOAT_EQ(value_scale_zp[0], 0.05F);
-    ASSERT_FLOAT_EQ(value_scale_zp[1], -20.0F);
-    for (const auto value : value_cache) {
-        ASSERT_EQ(value, 0);
-    }
+    const float fp16_zero_point = static_cast<float>(ov::float16(key_scale_zp[1]));
+    ASSERT_EQ(std::isfinite(fp16_zero_point), !expect_fp16_zero_point_overflow);
+    const bool fp16_subtraction_overflows =
+        !std::isfinite(fp16_zero_point) || 255.0F - fp16_zero_point > 65504.0F || -fp16_zero_point < -65504.0F;
+    ASSERT_EQ(fp16_subtraction_overflows, expect_fp16_subtraction_overflow);
+    ASSERT_GT(value_scale_zp[0], 0.0F);
+    ASSERT_GT(value_scale_zp[0], 0.0001F);
+    ASSERT_NE(value_cache.front(), value_cache.back());
 
     PlainTensor query;
     query.resize<ov::float16>({1, 1, 1, kHeadSize}, query_data.data());
@@ -119,9 +134,17 @@ void run_zero_point_case(float min_key, float max_key, bool expect_fp16_zero_poi
 }
 
 TEST(ScaledAttnMhaSingleTokenTest, Fp16QueryWithU8CacheKeepsOutputFiniteForLargeZeroPoint) {
-    run_zero_point_case(-60000.0F, -59968.0F, true);
-    run_zero_point_case(59968.0F, 60000.0F, true);
-    run_zero_point_case(-1000.0F, -968.0F, false);
+    run_zero_point_case(-60000.0F, -59968.0F, true, true);
+    run_zero_point_case(59968.0F, 60000.0F, true, true);
+    run_zero_point_case(8216.0F, 8248.0F, false, true);
+    run_zero_point_case(-1000.0F, -968.0F, false, false);
+    run_zero_point_case(0.0F, 1.0F, false, false, true, -65248.0F, 255);
+    run_zero_point_case(0.0F, 1.0F, false, false, true, -65263.0F, 255);
+    run_zero_point_case(0.0F, 1.0F, false, true, true, -65264.0F, 255);
+    run_zero_point_case(0.0F, 1.0F, false, true, true, -65280.0F, 255);
+    run_zero_point_case(0.0F, 1.0F, false, false, true, 65504.0F, 0);
+    run_zero_point_case(0.0F, 1.0F, false, false, true, 65519.0F, 0);
+    run_zero_point_case(0.0F, 1.0F, true, true, true, 65520.0F, 0);
 }
 
 }  // namespace

@@ -249,14 +249,25 @@ void ConcatSDPTest::generate_inputs(const std::vector<ov::Shape>& targetInputSta
             }
             return tensor;
         };
-        inputs.insert({params[0], fill_fp16(params[0], q_shape, [](size_t i) {
-                           return ov::float16(i % 2 == 0 ? 1e-3F : -1e-3F);
+        inputs.insert({params[0], fill_fp16(params[0], q_shape, [](size_t) {
+                           return ov::float16(0.05F);
                        })});
-        inputs.insert({params[1], fill_fp16(params[1], kv_shape, [](size_t i) {
-                           // These alternating values quantize to the u8 endpoints 255 and 0.
+        inputs.insert({params[1], fill_fp16(params[1], kv_shape, [idx](size_t i) {
+                           if (idx == 0) {
+                               // The first key has a broad range and a representable zero point.
+                           return ov::float16(i % 64 == 63 ? -58976.0F : -60000.0F);
+                           }
+                           // The second key has a large positive zero point after u8 quantization.
+                           // Its score is close to the first key's score, so it materially affects
+                           // the two-key softmax weights.
                            return ov::float16(i % 2 == 0 ? -59968.0F : -60000.0F);
                        })});
-        inputs.insert({params[2], fill_fp16(params[2], kv_shape, [](size_t) { return ov::float16(1.0F); })});
+        inputs.insert({params[2], fill_fp16(params[2], kv_shape, [idx](size_t i) {
+                           if (idx == 0) {
+                               return ov::float16(i % 2 == 0 ? -1.0F : 0.0F);
+                           }
+                           return ov::float16(i % 2 == 0 ? 2.0F : 4.0F);
+                       })});
     } else {
         inputs.insert({params[0], fill_gaussian(params[0], q_shape, idx + 1)});
         inputs.insert({params[1], fill_gaussian(params[1], kv_shape, idx + 2)});
@@ -342,16 +353,10 @@ TEST_P(ConcatSDPTest, CompareWithRefs) {
     }
 }
 
+#if defined(OPENVINO_ARCH_ARM64) || defined(OPENVINO_ARCH_ARM)
 TEST_P(ConcatSDPU8ZeroPointTest, KeepsFp16AttentionOutputFinite) {
-#if !defined(OPENVINO_ARCH_ARM64) && !defined(OPENVINO_ARCH_ARM)
-    GTEST_SKIP() << "This regression targets the ARM FP16/u8 attention kernel.";
-#else
     m_force_u8_zero_point_overflow_inputs = true;
 
-    auto fp16_cache_config = configuration;
-    fp16_cache_config["KEY_CACHE_PRECISION"] = "f16";
-    fp16_cache_config["VALUE_CACHE_PRECISION"] = "f16";
-    const auto control = run_test(function, fp16_cache_config);
     const auto actual = run_test(function, configuration);
     CheckNumberOfNodesWithType(compiledModel, "ScaledDotProductAttention", 1);
     CheckNumberOfNodesWithType(compiledModel, "Concatenation", 0);
@@ -368,13 +373,27 @@ TEST_P(ConcatSDPU8ZeroPointTest, KeepsFp16AttentionOutputFinite) {
             }
         }
     };
-    expect_finite(control);
     expect_finite(actual);
-    ASSERT_EQ(control.size(), actual.size());
-    ASSERT_EQ(control.size(), 1u);
-    compare(control.front(), actual.front());
-#endif
+    ASSERT_EQ(actual.size(), 2u);
+    // The first key dequantizes to 63 * -60000 + -58976 = -3838976.
+    // The second key has 32 values each of -60000 and -59968, also summing to -3838976.
+    // The constant query therefore gives equal logits, so decode output must average both V rows.
+    // Returning zero for the second score instead would make its logit 0 while the first is
+    // approximately -23994 after scaling, selecting only the second V row.
+    for (size_t iter = 0; iter < actual.size(); ++iter) {
+        ASSERT_EQ(actual[iter].size(), 1u);
+        const auto& output = actual[iter].front();
+        const auto* values = static_cast<const ov::float16*>(output.data());
+        for (size_t i = 0; i < output.get_size(); ++i) {
+            const bool even_feature = i % 64 % 2 == 0;
+            const float expected = iter == 0 ? (even_feature ? 0.0F : 1.0F)
+                                             : (even_feature ? 1.5F : 3.0F);
+            EXPECT_NEAR(static_cast<float>(values[i]), expected, 0.02F)
+                << "iteration " << iter << ", feature " << i;
+        }
+    }
 }
+#endif
 
 std::string ConcatSDPResetStateTest::getTestCaseName(const testing::TestParamInfo<ConcatSDPTestParams>& obj) {
     return "Reset_" + ConcatSDPTest::getTestCaseName(obj);

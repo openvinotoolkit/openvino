@@ -42,8 +42,8 @@ INSTANTIATE_TEST_SUITE_P(smoke_ConcatSDPTest,
                          ConcatSDPTest::getTestCaseName);
 
 const std::vector<InputShape> zeroPointOverflowInputShapes = {
-    {{1, 8, -1, 64}, {{1, 8, 1, 64}}},
-    {{1, 8, -1, 64}, {{1, 8, 0, 64}}},
+    {{1, 8, -1, 64}, {{1, 8, 1, 64}, {1, 8, 1, 64}}},
+    {{1, 8, -1, 64}, {{1, 8, 0, 64}, {1, 8, 1, 64}}},
 };
 
 INSTANTIATE_TEST_SUITE_P(smoke_ConcatSDPU8ZeroPointTest,

@@ -663,22 +663,6 @@ dot_product_fp16(ov::float16* a, void* b, size_t n, float* scale, float* zp, flo
     ov::float16 sum = 0.0f;
     auto _a = reinterpret_cast<float16_t*>(a);
 
-    if constexpr (KEY_PREC == ov::element::u8) {
-        for (size_t group_id = 0; group_id < n / group_size; ++group_id) {
-            const float group_zp = zp[group_id * 2];
-            if (std::isfinite(group_zp) &&
-                !std::isfinite(static_cast<float>(static_cast<ov::float16>(group_zp)))) {
-                return static_cast<ov::float16>(dot_product(a,
-                                                           reinterpret_cast<const uint8_t*>(b),
-                                                           n,
-                                                           scale,
-                                                           zp,
-                                                           head_sum,
-                                                           group_size));
-            }
-        }
-    }
-
 #    if defined(HAVE_SVE)
     if constexpr (KEY_PREC == ov::element::u8) {
         size_t group_id = 0;
@@ -1228,6 +1212,53 @@ static void attn_reduce(ov::float16* dst, ov::float16* temp, size_t M, size_t S,
 }
 #endif
 
+#if defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC)
+static bool fp16_u8_zero_point_requires_fp32(const ov::intel_cpu::PlainTensor& key_scale_zp,
+                                            size_t kv_len,
+                                            size_t batch_size,
+                                            size_t head_count,
+                                            const ov::intel_cpu::PlainTensor& beams) {
+    if (!key_scale_zp) {
+        return false;
+    }
+
+    // The metadata layout stores (scale, zero point) pairs in the last dimension.
+    // An FP16 subtraction must handle every possible u8 key in [0, 255].
+    // The cache metadata allocation can reserve extra sequence capacity; only inspect
+    // the entries corresponding to keys consumed by this attention call.
+    OPENVINO_ASSERT(key_scale_zp.m_rank == 4 && key_scale_zp.size(0) >= kv_len &&
+                        key_scale_zp.size(2) >= head_count && key_scale_zp.size(3) % 2 == 0,
+                    "Unexpected per-token KV-cache quantization metadata layout.");
+    for (size_t key = 0; key < kv_len; ++key) {
+        for (size_t batch = 0; batch < batch_size; ++batch) {
+            // Match mha_single_token_kernel: its B == 1 path always reads cache batch 0.
+            const auto kv_batch = batch_size == 1 || !beams
+                                      ? batch
+                                      : static_cast<size_t>(beams.ptr<int32_t>(batch)[key]);
+            OPENVINO_ASSERT(kv_batch < key_scale_zp.size(1), "KV-cache beam index is out of range.");
+            for (size_t head = 0; head < head_count; ++head) {
+                const auto* params = key_scale_zp.ptr<float>(key, kv_batch, head);
+                for (size_t group = 0; group < key_scale_zp.size(3) / 2; ++group) {
+                    const float zero_point = params[group * 2 + 1];
+                    // Avoid converting the ordinary, safely representable range. Near
+                    // the FP16 limits, inspect the rounded FP16 zero point because that
+                    // is the operand used by the vector subtraction.
+                    if (zero_point >= -65000.0F && zero_point <= 65000.0F) {
+                        continue;
+                    }
+                    const float fp16_zero_point = static_cast<float>(ov::float16(zero_point));
+                    if (!std::isfinite(fp16_zero_point) || 255.0F - fp16_zero_point > 65504.0F ||
+                        -fp16_zero_point < -65504.0F) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    return false;
+}
+#endif
+
 template <typename T, typename T2, typename T3>
 static void mha_single_token_kernel(const ov::intel_cpu::PlainTensor& query,
                                     const ov::intel_cpu::PlainTensor& present_key,
@@ -1678,26 +1709,55 @@ void mha_single_token(const ov::intel_cpu::PlainTensor& query,
                                                                            sink_input,
                                                                            cpu_parallel);
         } else if (present_key.get_precision() == ov::element::u8 && !quant_key_by_channel) {
-            mha_single_token_kernel<ov::float16, uint8_t, ov::float16>(query,
-                                                                       present_key,
-                                                                       present_value,
-                                                                       alibi_mask,
-                                                                       attention_mask,
-                                                                       beams,
-                                                                       output_emb,
-                                                                       buf_attn_w,
-                                                                       buf_attn_score,
-                                                                       has_out_transpose,
-                                                                       auto_causal,
-                                                                       d_scale,
-                                                                       past_k_scale_zp,
-                                                                       past_v_scale_zp,
-                                                                       head_sum,
-                                                                       key_group_size,
-                                                                       value_group_size,
-                                                                       quant_key_by_channel,
-                                                                       sink_input,
-                                                                       cpu_parallel);
+            if (fp16_u8_zero_point_requires_fp32(past_k_scale_zp,
+                                                 present_key.size(2),
+                                                 query.size(0),
+                                                 present_key.size(1),
+                                                 beams)) {
+                // Keep all logits in FP32 so the fallback dot product is not rounded
+                // to FP16 before the attention scale is applied in softmax.
+                mha_single_token_kernel<ov::float16, uint8_t, float>(query,
+                                                                     present_key,
+                                                                     present_value,
+                                                                     alibi_mask,
+                                                                     attention_mask,
+                                                                     beams,
+                                                                     output_emb,
+                                                                     buf_attn_w,
+                                                                     buf_attn_score,
+                                                                     has_out_transpose,
+                                                                     auto_causal,
+                                                                     d_scale,
+                                                                     past_k_scale_zp,
+                                                                     past_v_scale_zp,
+                                                                     head_sum,
+                                                                     key_group_size,
+                                                                     value_group_size,
+                                                                     quant_key_by_channel,
+                                                                     sink_input,
+                                                                     cpu_parallel);
+            } else {
+                mha_single_token_kernel<ov::float16, uint8_t, ov::float16>(query,
+                                                                           present_key,
+                                                                           present_value,
+                                                                           alibi_mask,
+                                                                           attention_mask,
+                                                                           beams,
+                                                                           output_emb,
+                                                                           buf_attn_w,
+                                                                           buf_attn_score,
+                                                                           has_out_transpose,
+                                                                           auto_causal,
+                                                                           d_scale,
+                                                                           past_k_scale_zp,
+                                                                           past_v_scale_zp,
+                                                                           head_sum,
+                                                                           key_group_size,
+                                                                           value_group_size,
+                                                                           quant_key_by_channel,
+                                                                           sink_input,
+                                                                           cpu_parallel);
+            }
 
         } else {
             OPENVINO_THROW("Unsupported precision: ", present_key.get_precision());
