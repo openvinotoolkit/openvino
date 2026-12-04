@@ -4,22 +4,23 @@
   "signature_hash": "649975162c29f361",
   "title": "smoke_SparsePA_CPU_InvalidInputs tests fail: invalid paged-attention input accepted instead of rejected",
   "category": "Code Issue",
-  "count": 3,
+  "count": 4,
   "first_seen": "2026-12-03T08:29:28Z",
-  "last_seen": "2026-12-04T00:27:06Z",
+  "last_seen": "2026-12-04T21:26:55Z",
   "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/47413671164",
     "https://github.com/openvinotoolkit/openvino/actions/runs/47217545497",
     "https://github.com/openvinotoolkit/openvino/actions/runs/47106150327",
     "https://github.com/openvinotoolkit/openvino/actions/runs/47053455463"
   ],
   "affected_commits": [
+    "f325031aba758ba311e73f67a168cd54f657bf3c",
     "de5ba93133885aa01b3fd16d27ba7c63642d2655",
     "67dc1b361b0e9c905b2a5bb425ccc9ac18b67c1e",
     "8337366952cb9ebc659d1a77775749b96c4e2e0c"
   ],
   "recent_timestamps": [
-    "2026-12-04T00:27:06Z",
-    "2026-12-03T14:19:22Z",
-    "2026-12-03T08:29:28Z"
+    "2026-12-04T21:26:55Z",
+    "2026-12-04T00:27:06Z"
   ]
 }
