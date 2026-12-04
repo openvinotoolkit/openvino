@@ -1,0 +1,30 @@
+node {
+  name: "const"
+  op: "Const"
+  attr {
+    key: "dtype"
+    value {
+      type: DT_FLOAT
+    }
+  }
+  attr {
+    key: "value"
+    value {
+      tensor {
+        dtype: DT_FLOAT
+        tensor_shape {
+          dim {
+            size: 2147483647
+          }
+          dim {
+            size: 2147483647
+          }
+        }
+        tensor_content: "\000\000\200?"
+      }
+    }
+  }
+}
+versions {
+  producer: 808
+}
