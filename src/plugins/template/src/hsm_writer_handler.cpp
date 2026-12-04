@@ -15,8 +15,10 @@
 #include "openvino/core/except.hpp"
 #include "openvino/pass/serialize.hpp"
 #include "openvino/runtime/compilation_context.hpp"
+#include "openvino/runtime/hsm_model_struct.hpp"
 #include "openvino/runtime/properties.hpp"
 #include "openvino/util/hash_util.hpp"
+#include "openvino/util/memory.hpp"
 
 namespace ov::template_plugin {
 
@@ -70,48 +72,41 @@ struct ModelStats {
     uint64_t hash = 0;  // of the serialized structure and the weights size, not the weight values
 };
 
-// Serializes into counting/hashing buffers only, so nothing of the model is kept in memory.
-ModelStats measure_model(const std::shared_ptr<ov::Model>& model) {
-    uint64_t hash = 0;
-    ForwardingStreamBuf xml_buf{[&hash](ov::util::MemoryView chunk) {
-        const std::string_view text{reinterpret_cast<const char*>(chunk.data()), chunk.size()};
-        hash = util::u64_hash_combine(hash, std::hash<std::string_view>{}(text));
-    }};
-    ForwardingStreamBuf bin_buf;
-    std::ostream xml(&xml_buf), bin(&bin_buf);
-    ov::pass::Serialize(xml, bin).run_on_model(model);
-    return {bin_buf.size(), util::u64_hash_combine(hash, bin_buf.size())};
+// Streams the IR XML and weights to the given callbacks (either may be empty); nothing is kept in memory.
+void serialize(const std::shared_ptr<ov::Model>& model, ForwardingStreamBuf& xml_buf, ForwardingStreamBuf& bin_buf) {
+    std::ostream xml_out(&xml_buf), bin_out(&bin_buf);
+    ov::pass::Serialize(xml_out, bin_out).run_on_model(model);
 }
 
 // Serializes the model in one pass: write_weights() streams the weights as produced and keeps the small XML for
-// write_structure(), so calling them in that order avoids a second pass.
+// model_xml(), so calling them in that order avoids a second pass.
 class ModelSerializer {
 public:
     explicit ModelSerializer(std::shared_ptr<ov::Model> model) : m_model(std::move(model)) {}
 
     void write_weights(const runtime::hsm::SectionSink& sink) {
+        ForwardingStreamBuf bin_buf{sink};
+        serialize(bin_buf);
+    }
+
+    // Runs its own pass when write_weights() was not called before.
+    ov::util::MemoryView model_xml() {
+        if (!m_xml) {
+            ForwardingStreamBuf discard_buf;
+            serialize(discard_buf);
+        }
+        return ov::util::as_memory_view(*m_xml);
+    }
+
+private:
+    void serialize(ForwardingStreamBuf& bin_buf) {
         auto& xml = m_xml.emplace();
         ForwardingStreamBuf xml_buf{[&xml](ov::util::MemoryView chunk) {
             xml.append(reinterpret_cast<const char*>(chunk.data()), chunk.size());
         }};
-        ForwardingStreamBuf bin_buf{sink};
-        std::ostream xml_out(&xml_buf), bin_out(&bin_buf);
-        ov::pass::Serialize(xml_out, bin_out).run_on_model(m_model);
+        template_plugin::serialize(m_model, xml_buf, bin_buf);
     }
 
-    // Runs its own pass when write_weights() was not called before.
-    void write_structure(const runtime::hsm::SectionSink& sink) {
-        if (m_xml) {
-            sink({reinterpret_cast<const std::byte*>(m_xml->data()), m_xml->size()});
-            m_xml.reset();
-        } else {
-            ForwardingStreamBuf xml_buf{sink}, discard_buf;
-            std::ostream xml_out(&xml_buf), bin_out(&discard_buf);
-            ov::pass::Serialize(xml_out, bin_out).run_on_model(m_model);
-        }
-    }
-
-private:
     std::shared_ptr<ov::Model> m_model;
     std::optional<std::string> m_xml;
 };
@@ -133,17 +128,29 @@ private:
     Write m_write;
 };
 
+// Serializes into counting/hashing buffers only, so nothing of the model is kept in memory.
+ModelStats measure_model(const std::shared_ptr<ov::Model>& model) {
+    uint64_t hash = 0;
+    ForwardingStreamBuf xml_buf{[&hash](ov::util::MemoryView chunk) {
+        const std::string_view text{reinterpret_cast<const char*>(chunk.data()), chunk.size()};
+        hash = util::u64_hash_combine(hash, std::hash<std::string_view>{}(text));
+    }};
+    ForwardingStreamBuf bin_buf;
+    serialize(model, xml_buf, bin_buf);
+    return {bin_buf.size(), util::u64_hash_combine(hash, bin_buf.size())};
+}
+
 // Cache-relevant options plus the weights path, which a weightless blob needs on import; restored through
 // Configuration.
-ov::AnyMap get_compiled_options(const Configuration& cfg, ov::AnyMap cache_options) {
+ov::AnyMap get_compile_options(const Configuration& cfg, ov::AnyMap cache_options) {
     if (!cfg.weights_path.empty()) {
         cache_options.emplace(ov::weights_path.name(), cfg.weights_path.string());
     }
     return cache_options;
 }
 
-// One `key=value` per line; inverse of decode_compiled_options() in hsm_reader_handler.cpp.
-std::string encode_compiled_options(const ov::AnyMap& options) {
+// One `key=value` per line; inverse of decode_compile_options() in hsm_reader_handler.cpp.
+std::string encode_compile_options(const ov::AnyMap& options) {
     std::string encoded;
     for (const auto& [key, value] : options) {
         encoded.append(key).append(1, '=').append(value.as<std::string>()).append(1, '\n');
@@ -199,14 +206,16 @@ HsmWriterHandler::HsmWriterHandler(const std::shared_ptr<ov::Model>& model,
         hsm::section_key(hsm::runtime_requirements),
         Slot{hsm::runtime_requirements, std::make_shared<BytesEncoder>(std::string(runtime_requirements))});
     m_encoders.emplace(
-        hsm::section_key(hsm::compiled_options),
-        Slot{hsm::compiled_options,
-             std::make_shared<BytesEncoder>(encode_compiled_options(get_compiled_options(cfg, cache_options)))});
+        hsm::section_key(hsm::compile_options),
+        Slot{hsm::compile_options,
+             std::make_shared<BytesEncoder>(encode_compile_options(get_compile_options(cfg, cache_options)))});
 
     const auto serializer = std::make_shared<ModelSerializer>(model);
     m_encoders.emplace(hsm::section_key(hsm::model_struct),
                        Slot{hsm::model_struct,
-                            std::make_shared<SerializeEncoder>(serializer, &ModelSerializer::write_structure),
+                            std::make_shared<runtime::hsm::ModelStructEncoder>([serializer] {
+                                return serializer->model_xml();
+                            }),
                             std::nullopt,
                             page_alignment});
 
