@@ -57,6 +57,7 @@ program::ptr make_hand(engine& eng, bool lifetime_switch, QueueTypes q, bool int
     config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
     config.set_property(ov::intel_gpu::queue_type(q));
     config.set_property(ov::intel_gpu::custom_outputs(std::vector<std::string>{"O"}));
+    config.set_property(ov::intel_gpu::memory_optimization_mode(ov::intel_gpu::MemoryOptMode::legacy));  // pins the legacy P2-a gate; the default is unified_pool, which forces the switch off
     config.set_property(ov::intel_gpu::enable_inorder_lifetime_restrictions(lifetime_switch));
     if (q == QueueTypes::out_of_order) {
         // T-OOOQ: oneDNN forces the in-order queue unless a *user* property decides

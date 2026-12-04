@@ -90,6 +90,7 @@ ExecutionConfig make_cfg(engine& eng, const run_opts& o) {
     config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
     config.set_property(ov::intel_gpu::queue_type(QueueTypes::in_order));
     config.set_property(ov::intel_gpu::enable_memory_pool(o.pool));
+    config.set_property(ov::intel_gpu::memory_optimization_mode(ov::intel_gpu::MemoryOptMode::legacy));  // pins the legacy P1/P2-a behaviour; the default is unified_pool, which forces these switches off
     config.set_property(ov::intel_gpu::enable_inorder_lifetime_restrictions(o.lifetime));
     config.set_property(ov::intel_gpu::enable_concat_holder_pool(o.concat_pool));
     config.set_property(ov::intel_gpu::enable_dynamic_concat_holder_pool(o.dyn_concat_pool));
@@ -248,6 +249,7 @@ program::ptr hand(engine& eng, const topology& t, const std::vector<std::string>
     config.set_property(ov::intel_gpu::optimize_data(false));
     config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
     config.set_property(ov::intel_gpu::queue_type(QueueTypes::in_order));
+    config.set_property(ov::intel_gpu::memory_optimization_mode(ov::intel_gpu::MemoryOptMode::legacy));  // pins the legacy P1/P2-a behaviour; the default is unified_pool, which forces these switches off
     config.set_property(ov::intel_gpu::enable_inorder_lifetime_restrictions(lifetime));
     if (!outs.empty()) {
         config.set_property(ov::intel_gpu::custom_outputs(outs));

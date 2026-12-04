@@ -654,6 +654,7 @@ ExecutionConfig opt_cfg(engine& eng, const fc_graph& g, bool resolution_on, Queu
     config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
     config.set_property(ov::intel_gpu::force_implementations(g.forced));
     config.set_property(ov::intel_gpu::queue_type(q));
+    config.set_property(ov::intel_gpu::memory_optimization_mode(ov::intel_gpu::MemoryOptMode::legacy));  // pins the legacy P1/P2-a behaviour; the default is unified_pool, which forces these switches off
     config.set_property(ov::intel_gpu::enable_inplace_conflict_resolution(resolution_on));
     // both sides of the E7 comparison (and every other test here) run with the sum root pool explicitly off; OV_GPU_ENABLE_SUM_ROOT_POOL
     // overrides this (env is applied after user properties), see sum_root_pool_env_forced()
