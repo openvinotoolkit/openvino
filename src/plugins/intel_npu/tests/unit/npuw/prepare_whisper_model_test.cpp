@@ -7,6 +7,7 @@
 #include <memory>
 #include <string>
 #include <unordered_set>
+#include <vector>
 
 #include "llm_test_helpers.hpp"
 #include "openvino/op/ops.hpp"
@@ -46,7 +47,9 @@ bool has_output_name(const std::shared_ptr<ov::Model>& model, const std::string&
 // build_whisper_decoder_test_model() produces (encoder_attn SDPA has 3 inputs, no explicit mask).
 // This is what a model handed to NPUW already looks like once GenAI decomposes cross-attention
 // SDPA for NPU too, matching what it already does for CPU/GPU.
-std::shared_ptr<ov::Node> decompose_one_cross_attn_sdpa(const std::shared_ptr<ov::op::v13::ScaledDotProductAttention>& sdpa) {
+std::shared_ptr<ov::Node> decompose_one_cross_attn_sdpa(
+    const std::shared_ptr<ov::op::v13::ScaledDotProductAttention>& sdpa,
+    bool expose_scores = false) {
     using namespace ov::op;
     auto query = sdpa->input_value(0);
     auto key = sdpa->input_value(1);
@@ -67,8 +70,12 @@ std::shared_ptr<ov::Node> decompose_one_cross_attn_sdpa(const std::shared_ptr<ov
     auto kT = std::make_shared<v1::Transpose>(key, perm);
 
     auto q_scaled = std::make_shared<v1::Multiply>(query, scale);
-    auto scaled_atten = std::make_shared<v0::MatMul>(q_scaled, kT);
-    scaled_atten->output(0).add_names({"cross_attention_qk_scaled_scores"});
+    ov::Output<ov::Node> scaled_atten = std::make_shared<v0::MatMul>(q_scaled, kT)->output(0);
+    if (expose_scores) {
+        auto mask = v0::Constant::create(ov::element::f32, ov::Shape{}, {0});
+        scaled_atten = std::make_shared<v1::Add>(scaled_atten, mask)->output(0);
+    }
+    scaled_atten.add_names({"cross_attention_qk_scaled_scores"});
 
     auto softmax = std::make_shared<v8::Softmax>(scaled_atten, -1);
     auto result = std::make_shared<v0::MatMul>(softmax, value);
@@ -78,14 +85,24 @@ std::shared_ptr<ov::Node> decompose_one_cross_attn_sdpa(const std::shared_ptr<ov
 
 // Decomposes every cross-attention (encoder_attn) SDPA node in-place, simulating a model that
 // arrives at NPUW already decomposed by GenAI.
-void decompose_cross_attention_sdpa_for_test(const std::shared_ptr<ov::Model>& model) {
+void decompose_cross_attention_sdpa_for_test(const std::shared_ptr<ov::Model>& model, bool expose_scores = false) {
     for (const auto& op : model->get_ordered_ops()) {
         auto sdpa = ov::as_type_ptr<ov::op::v13::ScaledDotProductAttention>(op);
         if (!sdpa || sdpa->get_friendly_name().find("encoder_attn") == std::string::npos) {
             continue;
         }
-        auto new_node = decompose_one_cross_attn_sdpa(sdpa);
+        auto new_node = decompose_one_cross_attn_sdpa(sdpa, expose_scores);
         ov::replace_node(sdpa, new_node);
+    }
+    if (expose_scores) {
+        size_t index = 0;
+        for (const auto& op : model->get_ordered_ops()) {
+            if (ov::is_type<ov::op::v1::Add>(op) &&
+                op->output(0).get_names().count("cross_attention_qk_scaled_scores")) {
+                model->add_output(op->output(0))
+                    .add_names({"cross_attention_qk_scaled_scores_" + std::to_string(index++)});
+            }
+        }
     }
     model->validate_nodes_and_infer_types();
 }
@@ -111,18 +128,51 @@ TEST_P(PrepareWhisperModelTest, PrefillPreparationHandlesFusedAndDecomposedCross
     }
 
     WhisperConfig cfg;
-    ov::npuw::util::PrepareWhisperPrefillModel prepare_prefill(
-        128, static_cast<uint32_t>(cfg.max_source_positions), false /*decompose_sdpa*/);
-    ASSERT_TRUE(prepare_prefill.run_on_model(model));
+    ASSERT_TRUE(ov::npuw::util::PrepareWhisperPrefillModel(128,
+                                                           static_cast<uint32_t>(cfg.max_source_positions),
+                                                           false /*decompose_sdpa*/)
+                    .run_on_model(model));
 
     EXPECT_TRUE(has_input_name(model, "attention_mask"));
     EXPECT_TRUE(has_output_name(model, "present.0.encoder.key"));
     EXPECT_TRUE(has_output_name(model, "present.0.encoder.value"));
     EXPECT_TRUE(has_output_name(model, "present.1.encoder.key"));
     EXPECT_TRUE(has_output_name(model, "present.1.encoder.value"));
-    if (decompose) {
-        EXPECT_TRUE(has_output_name(model, "cross_attention_qk_scaled_scores_0"));
-        EXPECT_GT(prepare_prefill.get_decomposed_sdpa_size(), 0);
+}
+
+TEST(PrepareWhisperModelTest, PrefillPreservesGenAIExposedScoreOutputs) {
+    auto model = build_whisper_decoder_test_model();
+    decompose_cross_attention_sdpa_for_test(model, true);
+    ov::pass::StatefulToStateless().run_on_model(model);
+    model = model->clone();
+
+    std::vector<std::shared_ptr<ov::Node>> score_sources(2);
+    for (const auto& result : model->get_results()) {
+        for (size_t index = 0; index < score_sources.size(); ++index) {
+            if (result->output(0).get_names().count("cross_attention_qk_scaled_scores_" + std::to_string(index))) {
+                score_sources[index] = result->input_value(0).get_node_shared_ptr();
+            }
+        }
+    }
+
+    WhisperConfig cfg;
+    ASSERT_TRUE(ov::npuw::util::PrepareWhisperPrefillModel(128,
+                                                           static_cast<uint32_t>(cfg.max_source_positions),
+                                                           false /*decompose_sdpa*/)
+                    .run_on_model(model));
+    ov::npuw::util::normalize_whisper_attention_output_names(model);
+
+    for (size_t index = 0; index < score_sources.size(); ++index) {
+        ASSERT_TRUE(score_sources[index]);
+        const auto name = "cross_attention_qk_scaled_scores_" + std::to_string(index);
+        size_t matches = 0;
+        for (const auto& result : model->get_results()) {
+            if (result->output(0).get_names().count(name)) {
+                ++matches;
+                EXPECT_EQ(result->input_value(0).get_node_shared_ptr(), score_sources[index]);
+            }
+        }
+        EXPECT_EQ(matches, 1) << name;
     }
 }
 

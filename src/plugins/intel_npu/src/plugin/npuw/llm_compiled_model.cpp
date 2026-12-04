@@ -1047,8 +1047,8 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
 
         // FIXME: Whisper Decompose SDPA
         // WA: to mock new "cross_attention_qk_scaled_scores" outputs in original model
-        m_decomposed_sdpa_size = prepare_prefill_model.get_decomposed_sdpa_size();
-        if (m_decomposed_sdpa_size != 0) {
+        if (whisper_decompose_sdpa) {
+            m_decomposed_sdpa_size = prepare_prefill_model.get_decomposed_sdpa_size();
             auto& mutable_outputs = const_cast<std::vector<ov::Output<const ov::Node>>&>(this->outputs());
             for (size_t idx = 0; idx < m_decomposed_sdpa_size; idx++) {
                 auto fake_param = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{});

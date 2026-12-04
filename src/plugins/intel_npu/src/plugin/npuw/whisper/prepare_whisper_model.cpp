@@ -109,6 +109,9 @@ public:
 std::vector<std::shared_ptr<ov::Node>> find_decomposed_cross_attn_score_nodes(const std::shared_ptr<ov::Model>& model) {
     std::vector<std::shared_ptr<ov::Node>> found;
     for (const auto& op : model->get_ordered_ops()) {
+        if (ov::is_type<ov::op::v0::Result>(op)) {
+            continue;
+        }
         bool matched = false;
         for (const auto& output : op->outputs()) {
             for (const auto& name : output.get_names()) {
@@ -855,8 +858,6 @@ bool ov::npuw::util::PrepareWhisperPrefillModel::run_on_model(const std::shared_
     // FIXME: Whisper Decompose SDPA
     if (m_decompose_sdpa) {
         decompose_scaled_dot_product_attention_for_whisper(model);
-    }
-    if (has_decomposed_cross_attention_sdpa(model)) {
         m_decomposed_layers_size = add_cross_attention_qk_scaled_scores_outputs_for_whisper(model);
     }
 

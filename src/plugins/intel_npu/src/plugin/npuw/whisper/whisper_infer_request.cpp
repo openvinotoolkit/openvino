@@ -4,10 +4,7 @@
 
 #include "whisper_infer_request.hpp"
 
-#include <algorithm>
 #include <regex>
-#include <sstream>
-#include <string>
 
 #include "../../../utils/include/intel_npu/utils/zero/zero_remote_tensor.hpp"
 #include "../infer_request_utils.hpp"
@@ -17,14 +14,6 @@
 namespace {
 
 constexpr uint32_t INPUT_IDS_SEQ_LEN_DIM = 1;
-
-bool is_indexed_attention_score_name(const std::string& name) {
-    static const std::string prefix = ov::npuw::WhisperInferRequest::whisper_layer_names::qk_scores_;
-    return name.size() > prefix.size() && name.compare(0, prefix.size(), prefix) == 0 &&
-           std::all_of(name.begin() + prefix.size(), name.end(), [](char c) {
-               return c >= '0' && c <= '9';
-           });
-}
 
 }  // namespace
 
@@ -69,9 +58,13 @@ void ov::npuw::WhisperInferRequest::infer_prefill(ov::SoPtr<ov::ITensor> input_i
                                                  0u,
                                                  m_npuw_llm_compiled_model->m_kvcache_desc.num_stored_tokens);
 
-    for (const auto& [name, port] : m_prefill_out_ports) {
-        if (is_indexed_attention_score_name(name)) {
-            m_alignment_tensors.emplace(name, m_prefill_request->get_tensor(port));
+    // Prefill output aliases use the indexed score name for word-level timestamps.
+    for (const auto& [_, port] : m_prefill_out_ports) {
+        for (const auto& port_name : port.get_names()) {
+            if (port_name.find(WhisperInferRequest::whisper_layer_names::qk_scores_) != std::string::npos) {
+                m_alignment_tensors.insert({port_name, m_prefill_request->get_tensor(port)});
+                break;
+            }
         }
     }
 
@@ -107,11 +100,7 @@ void ov::npuw::WhisperInferRequest::infer_generate(ov::SoPtr<ov::ITensor> input_
                 continue;
             }
 
-            const auto prefill_port = m_prefill_out_ports.find(output_name);
-            OPENVINO_ASSERT(prefill_port != m_prefill_out_ports.end(),
-                            "Missing Whisper prefill KV-cache output: ",
-                            output_name);
-            auto prefill_out_tensor = m_prefill_request->get_tensor(prefill_port->second);
+            auto prefill_out_tensor = m_prefill_request->get_tensor(m_prefill_out_ports.at(output_name));
             auto kvcache_in_tensor = m_kvcache_request->get_tensor(m_kvcache_in_ports.at(input_name));
 
             // FIXME: We don't need to fill whole tensor with 0s, but only tensor.size() - num_stored_tokens
@@ -245,28 +234,15 @@ ov::SoPtr<ov::ITensor> ov::npuw::WhisperInferRequest::get_tensor(const ov::Outpu
     const auto& port_names = port.get_names();
 
     if (port_names.count(whisper_layer_names::qk_scores) > 0) {
-        std::ostringstream requested;
-        bool has_indexed_name = false;
-        for (const auto& name : port_names) {
-            if (is_indexed_attention_score_name(name)) {
-                has_indexed_name = true;
-                requested << " " << name;
-                const auto it = m_alignment_tensors.find(name);
-                if (it != m_alignment_tensors.end()) {
-                    OPENVINO_ASSERT(it->second, "Cross-attention scores tensor is not available for ", name);
-                    return it->second;
+        for (auto name : port_names) {
+            if (name.find(whisper_layer_names::qk_scores_) != std::string::npos) {
+                auto alignment_tensor = m_alignment_tensors.at(name);
+                if (!alignment_tensor) {
+                    OPENVINO_THROW(
+                        "Cross-attention qk scaled scores tensor is not available. Please run inference first.");
                 }
+                return alignment_tensor;
             }
-        }
-        if (has_indexed_name) {
-            std::ostringstream available;
-            for (const auto& [name, _] : m_alignment_tensors) {
-                available << " " << name;
-            }
-            OPENVINO_THROW("Cross-attention scores tensor not found. Requested:",
-                           requested.str(),
-                           "; available:",
-                           available.str());
         }
     }
 
