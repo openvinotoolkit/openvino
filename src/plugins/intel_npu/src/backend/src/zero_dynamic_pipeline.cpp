@@ -25,6 +25,14 @@
 
 namespace intel_npu {
 
+namespace {
+
+ov::Shape getInitialMemRefShape(const IODescriptor& descriptor) {
+    return descriptor.shapeFromCompiler.get_max_shape();
+}
+
+}  // namespace
+
 struct MemRefTypeImpl {
     npu_vm_runtime_mem_ref_handle_t _memRef;
 
@@ -369,7 +377,7 @@ std::vector<ov::Shape> DynamicPipeline::predict_output_shapes(
                 memRefs[i].setArg(nullptr);
                 memRefs[i].setOffset(0);
                 // TODO : BatchSize not checked here
-                memRefs[i].setSize(descriptors.at(i).shapeFromCompiler.get_max_shape());
+                memRefs[i].setSize(getInitialMemRefShape(descriptors.at(i)));
                 memRefs[i].updateStride();
             }
         }
