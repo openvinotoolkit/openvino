@@ -67,19 +67,19 @@ format::type get_preferred_format(fully_connected_node const& node, const kernel
         no_spatial_padding &= (input_layout.data_padding._upper_size[2 + i] == 0);
     }
 
-    if (input_layout.data_type == data_types::f32 &&
-        one_of<cldnn::format>(input_layout.format, {format::bfyx, format::bfzyx, format::bfwzyx}) &&
-        no_spatial_padding &&
-        input_layout.batch() != 8) {
+    // A batch of 8 (f32) or 16 (f16) falls through to yxfb, for which fully_connected_gpu_bfyx_ref is the only FC kernel
+    // with weight decompression, so compressed weights keep the plain format.
+    const bool compressed = impl_param.typed_desc<fully_connected>()->compressed_weights;
+
+    if (input_layout.data_type == data_types::f32 && one_of<cldnn::format>(input_layout.format, {format::bfyx, format::bfzyx, format::bfwzyx}) &&
+        no_spatial_padding && (input_layout.batch() != 8 || compressed)) {
         return input_layout.format;
     }
 
     auto input_pitches = input_layout.get_pitches();
     if (input_layout.data_type == data_types::f16 &&
-        (input_layout.format == format::bfyx || input_layout.format == format::bfzyx || input_layout.format == format::bfwzyx) &&
-        no_spatial_padding &&
-        input_pitches[0] % 2 == 0 &&
-        input_layout.batch() != 16) {
+        (input_layout.format == format::bfyx || input_layout.format == format::bfzyx || input_layout.format == format::bfwzyx) && no_spatial_padding &&
+        input_pitches[0] % 2 == 0 && (input_layout.batch() != 16 || compressed)) {
         return input_layout.format;
     }
 

@@ -6684,6 +6684,65 @@ TEST(smoke_fully_connected_onednn_gpu, dynamic_shape_agnostic_fused_op_rejected)
     }
 }
 
+// Without the new shape inference a static FC picks its output format itself. With compressed weights it must stay plain
+// for the row counts that otherwise get yxfb (8 for f32, 16 for f16), as only the reference kernel decompresses into yxfb.
+static void test_compressed_fc_legacy_shape_infer_format(data_types act_dt, int64_t rows) {
+    auto& engine = get_test_engine();
+    const int64_t ifm = 128, ofm = 64;
+    tests::random_generator rg(GET_SUITE_NAME);
+    const auto input = round_to_data_type(rg.generate_random_1d<float>(rows * ifm, -1, 1), act_dt);
+    const auto weights = rg.generate_random_1d<int>(ofm * ifm, -8, 7, 1);
+    const auto scales = round_to_data_type(rg.generate_random_1d<float>(ofm, 0.01, 0.05, 1000), data_types::f16);
+
+    auto input_mem = engine.allocate_memory({ov::PartialShape{rows, ifm}, act_dt, format::bfyx});
+    set_values_as(input_mem, input);
+    auto weights_mem = engine.allocate_memory({ov::PartialShape{ofm, ifm}, data_types::i8, format::bfyx});
+    set_values(weights_mem, std::vector<int8_t>(weights.begin(), weights.end()));
+    auto scale_mem = engine.allocate_memory({ov::PartialShape{ofm, 1}, data_types::f16, format::bfyx});
+    set_values_as(scale_mem, scales);
+
+    topology topology(input_layout("input", input_mem->get_layout()),
+                      data("weights", weights_mem),
+                      data("scale", scale_mem),
+                      fully_connected("fc", input_info("input"), "weights", "", "scale", "", act_dt, 2, 2));
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(false));
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    config.set_property(ov::hint::dynamic_quantization_group_size(0));
+    config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{{"fc", {format::any, "", impl_types::ocl}}}));
+    network network(engine, topology, config);
+    network.set_input_data("input", input_mem);
+    auto outputs = network.execute();
+
+    ASSERT_EQ(network.get_primitive("fc")->get_output_layout().format, format::bfyx);
+    ASSERT_NE(network.get_primitive("fc")->get_impl()->get_kernel_name(), "fully_connected_gpu_bfyx_ref");
+    auto output_mem = outputs.at("fc").get_memory();
+    std::vector<float> output;
+    if (act_dt == data_types::f16) {
+        cldnn::mem_lock<ov::float16, mem_lock_type::read> lock(output_mem, get_test_stream());
+        output.assign(lock.begin(), lock.end());
+    } else {
+        cldnn::mem_lock<float, mem_lock_type::read> lock(output_mem, get_test_stream());
+        output.assign(lock.begin(), lock.end());
+    }
+    for (int64_t r = 0; r < rows; ++r) {
+        for (int64_t o = 0; o < ofm; ++o) {
+            float ref = 0.f;
+            for (int64_t i = 0; i < ifm; ++i)
+                ref += input[r * ifm + i] * weights[o * ifm + i] * scales[o];
+            ASSERT_NEAR(ref, output[r * ofm + o], act_dt == data_types::f16 ? 5e-2f : 2e-2f) << "row " << r << " ofm " << o;
+        }
+    }
+}
+
+TEST(fully_connected_gpu, compressed_i8_f32_8_rows_legacy_shape_infer_plain_format) {
+    test_compressed_fc_legacy_shape_infer_format(data_types::f32, 8);
+}
+
+TEST(fully_connected_gpu, compressed_i8_f16_16_rows_legacy_shape_infer_plain_format) {
+    test_compressed_fc_legacy_shape_infer_format(data_types::f16, 16);
+}
+
 TEST(smoke_fully_connected_onednn_gpu, dynamic_shape_agnostic_not_selected_on_intel) {
     auto& engine = get_test_engine();
     if (!engine.get_device_info().supports_immad || engine.get_device_info().vendor_id != INTEL_VENDOR_ID)
