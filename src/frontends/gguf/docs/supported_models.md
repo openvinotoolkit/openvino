@@ -67,7 +67,7 @@ Tested models list real checkpoints and their quantization. `—` means no check
 | `qwen3moe` | Qwen3-0.9B-A0.6B Q4_K_M | NEOX RoPE, per-head QK-norm, normalized experts |
 | `qwen3vl` | Qwen3-VL-2B Q4_0 | Interleaved multimodal RoPE and DeepStack inputs |
 | `qwen3vlmoe` | Qwen3-Omni-30B-A3B Q4_K_M | Multimodal RoPE and routed experts |
-| `qwen4exp` | HF tiny-random Qwen3.8-Flash-Next (F32); no real checkpoint replayed (smallest GGUF is 83 GB plus a 51B-parameter n-gram table) | Qwen3.8-Flash-Next text model: GatedDeltaNet + block-sparse attention (QSA), hyper-connection streams, hashed n-gram embeddings, shared-expert MoE; see [coverage](#qwen38-flash-next-coverage) |
+| `qwen4exp` | Qwen4-35B-A3B Q3_K_M / Q4_0; HF tiny-random Qwen3.8-Flash-Next (F32) | Qwen4 text model: GatedDeltaNet + block-sparse attention (QSA), hyper-connection streams, hashed n-gram embeddings, shared-expert MoE; see [coverage](#qwen4-coverage) |
 | `smollm3` | SmolLM3-3B Q4_K_M | NORMAL RoPE, skipped on every fourth layer |
 | `spark2_5` | Spark-X2.5-1.7B Q4_K_M / Q8_0, Spark-X2.5-4B Q4_K_M | Fused QKV, per-head sigmoid output gate, GeGLU, three sliding layers then one global layer with partial RoPE |
 
@@ -115,10 +115,10 @@ pins the backend revision and runs its operator tests plus state scenarios on ge
 
 Checkpoints used `Q2_K`, `Q4_0`, `Q4_K_M`, `Q6_K` and `Q8_0`; other formats are covered by unit tests only.
 
-## Qwen3.8-Flash-Next coverage
+## Qwen4 coverage
 
-`qwen4exp` is the llama.cpp architecture of Qwen3.8-Flash-Next (`qwen4_exp` in Transformers), the
-preview of the Qwen4 architecture. The builder converts the text model:
+`qwen4exp` is the llama.cpp architecture of Qwen4 (`qwen4_exp` in Transformers), for example
+Qwen4-35B-A3B, and of its preview Qwen3.8-Flash-Next. The builder converts the text model:
 
 - Gated DeltaNet layers with a sigmoid output gate and q/k normalization `x / sqrt(sum(x^2) + eps)`;
   packed (`attn_qkv_gate`, `ssm_beta_alpha`) and separate projections.
@@ -134,14 +134,18 @@ preview of the Qwen4 architecture. The builder converts the text model:
   hash is the internal `NGramHashFunction`, which keeps the 64-bit multiply, XOR and modulo inside
   one operation instead of thousands of exact i32 operations that plugins without 64-bit integer
   arithmetic would need. Its signed modulo equals llama.cpp's unsigned one because conversion
-  checks that every token product stays below 2^63.
+  checks that every token product stays below 2^63. An FP8 table's per-tensor
+  `per_layer_token_embd.scale` multiplies the gathered rows, and the convolution kernel may be
+  stored as `[K, C]` or `[K, 1, C]`.
 - Shared-expert MoE.
 - NextN (MTP) blocks. Unsloth publishes them as separate `mtp-*.gguf` heads; see
-  [Qwen3.8-Flash-Next MTP](runtime.md#qwen38-flash-next-mtp).
+  [Qwen4 MTP](runtime.md#qwen4-mtp).
 
-Unsloth's release uses i-quants in every file below `UD-Q4_K_XL`, and the frontend does not convert
-i-quants. `UD-Q5_K_XL`, `UD-Q6_K_XL`, `Q8_0` and `BF16` convert. `UD-Q4_K_XL` stores its n-gram
-table as `IQ4_NL`; pair it with the `Q8_0` or `Q5_1` n-gram file.
+The n-gram table is the largest tensor (about 10.7 GiB as Q4_0 for Qwen4-35B-A3B), so its type
+decides whether a file converts compactly. Files that store it as `Q4_0` keep it 4-bit; `Q5_0`
+expands it to `i8`; `IQ4_NL` and the other i-quants do not convert. For Qwen3.8-Flash-Next,
+Unsloth's `UD-Q5_K_XL`, `UD-Q6_K_XL`, `Q8_0` and `BF16` convert, and `UD-Q4_K_XL` converts with
+the `Q8_0` or `Q5_1` n-gram file.
 
 The frontend emits `QSAIndexer` rather than the public `QSAPrepare` and `SparseAttentionIndexer`
 because the plugins only run the fused form: emitting it directly keeps the converted model
@@ -185,10 +189,27 @@ CPU:
 - The fixtures do not run on GPU: the GPU indexer kernel has no layout for their 12-wide index
   head.
 
-Limitations: PagedAttention conversion is not supported yet; no real checkpoint has been run
-(memory); the vision projector is not covered; the GPU plugin has no `NGramHashFunction` kernel
-yet, so the model does not compile on GPU (the GPU results above used an exact i32 decomposition
-of the same hash); the GPU does not fuse the hyper-connection mixer;
+Qwen4-35B-A3B, bartowski Q3_K_M and Q4_0, prompt "The capital of France is", greedy, against
+llama.cpp `1579b0254`:
+
+- CPU, default settings: Q3_K_M matches llama.cpp's first five generated tokens. The sixth is a
+  near-tie between country names (top-two margin below 0.3): OpenVINO picks another country and
+  continues with the same list of capitals. With the Q3_K experts stored as packed `u3` instead
+  of `i4` codes, all 24 tokens match.
+- Intel Arc Pro B65 (Xe2, 32 GB) with a GPU plugin that follows the `QSAIndexer` cache contract,
+  f16 inference, `EMBEDS_TO_LOGITS`: the language model on the GPU and the token and n-gram lookup
+  models on the CPU, against llama.cpp Vulkan. Q4_0 matches
+  the first 12 tokens; at the 13th the top two logits differ by 0.14 and the runs pick different
+  countries in the same list. Q3_K_M differs at the same 6th-token near-tie as on the CPU (top-two
+  margin 0.02 on the GPU). Peak VRAM is 21.1 GiB (Q4_0)
+  and 24.6 GiB (Q3_K_M). The GPU `QSAIndexer` accepts only f16 inputs, so an f32 GPU comparison
+  is not possible.
+
+Limitations: PagedAttention conversion is not supported yet; the vision projector is not covered;
+the GPU plugin has no `NGramHashFunction` kernel yet, so on GPU the n-gram lookup model of
+`EMBEDS_TO_LOGITS` has to run on the CPU and the `IDS_TO_LOGITS` model does not compile (the B580
+results above used an exact i32 decomposition of the same hash); the GPU does not fuse the
+hyper-connection mixer;
 the llama.cpp cgraph path has converters for the new operations but no end-to-end backend run.
 
 ## Inkling 2

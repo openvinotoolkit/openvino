@@ -1,7 +1,7 @@
 // Copyright (C) 2018-2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
-// ggml hyper-connection operations (Qwen3.8-Flash-Next and DeepSeek-V4 residual streams).
+// ggml hyper-connection operations (Qwen4 and DeepSeek-V4 residual streams).
 // Shapes are OpenVINO order, the reverse of ggml's ne.
 
 #include <limits>

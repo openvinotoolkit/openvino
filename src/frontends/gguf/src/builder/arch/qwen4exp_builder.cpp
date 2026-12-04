@@ -1,7 +1,7 @@
 // Copyright (C) 2018-2026 Intel Corporation
 // SPDX-License-Identifier: Apache-2.0
 //
-// Qwen3.8-Flash-Next (llama.cpp "qwen4exp"): Gated DeltaNet and block-sparse attention (QSA) layers
+// Qwen4 (llama.cpp "qwen4exp"): Gated DeltaNet and block-sparse attention (QSA) layers
 // with MoE, four hyper-connection residual streams in place of every norm, and hashed n-gram
 // embeddings (PLE) added to the streams before one layer. The "mtp" component exports the target's
 // hyper-connection residual as last_hidden_state and converts the single NextN block as a draft

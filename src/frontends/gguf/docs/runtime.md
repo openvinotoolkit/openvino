@@ -184,7 +184,7 @@ a family, check that its NextN block builds as a regular layer of that family an
 draft with the ggml MTP graph. A separate `nextn.embed_tokens.weight` table (GLM-4.5) and
 chained multi-block drafts (`step35`) are not supported yet.
 
-### Qwen3.8-Flash-Next MTP
+### Qwen4 MTP
 
 `qwen4exp` builds its draft in its own builder through the `GgufGraphContext` MTP API
 (`share_weights_from`, `set_mtp_draft`, `mark_mtp_draft_only`), because its residual is four

@@ -326,7 +326,7 @@ bool AdaptToGenAI::run_on_model(const std::shared_ptr<ov::Model>& model) {
         }
     }
 
-    // Hashed n-gram embeddings (Qwen3.8-Flash-Next) read the token history from a state. In
+    // Hashed n-gram embeddings (Qwen4) read the token history from a state. In
     // EMBEDS_TO_LOGITS mode they move to a lookup model with explicit history IO, as exported by
     // optimum-intel: input_ids [B,T] and ngram_history [B,n-1] (absolute ids, EOS for a new
     // sequence) -> ngram_embeddings [B,T,1,W] and new_ngram_history. The language model takes
