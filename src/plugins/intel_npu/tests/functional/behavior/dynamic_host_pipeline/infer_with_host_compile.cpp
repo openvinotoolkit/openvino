@@ -18,6 +18,9 @@
 #include "common/utils.hpp"
 #include "common_test_utils/ov_plugin_cache.hpp"
 #include "espcn_x2_model.hpp"
+#include "hsm_format/batch_size_section.hpp"
+#include "hsm_format/compiler_schedules_sections.hpp"
+#include "hsm_format/read_write.hpp"
 #include "intel_npu/config/options.hpp"
 #include "intel_npu/npu_private_properties.hpp"
 #include "openvino/op/constant.hpp"
@@ -1466,17 +1469,55 @@ TEST_P(InferWithHostCompileTests, MemRefReuse_OutputPtrChange) {
 
 using InferWithDefaultHostCompileTests = InferWithHostCompileTests;
 
-inline bool isByteCodeBlob(const std::string& blob) {
-    const size_t headerSize = std::min(blob.size(), size_t{20});
-    const std::string_view header(blob.data(), headerSize);
+namespace {
+
+std::shared_ptr<::intel_npu::ISection> getScheduleSectionFromHSMContainer(const std::string& hsmContainer) {
+    using namespace ::intel_npu;
+
+    auto reader =
+        ov::runtime::hsm::Reader::open(reinterpret_cast<const std::byte*>(hsmContainer.data()), hsmContainer.size());
+    OPENVINO_ASSERT(reader.has_value());
+
+    std::unordered_map<SectionType, ov::runtime::hsm::SectionDecoder<std::shared_ptr<ISection>>> sectionReaders{
+        {SectionTypeCode::RUNTIME_REQUIREMENTS, RuntimeRequirementsSection::decode},
+        {SectionTypeCode::BATCH_SIZE, BatchSizeSection::decode},
+        {SectionTypeCode::ELF_MAIN_SCHEDULE, ELFMainScheduleSection::decode},
+        {SectionTypeCode::DYNAMIC_SCHEDULE, DynamicScheduleSection::decode}};
+    const auto [registry, runtimeRequirements] = hsm::read_from(reader.value(), sectionReaders, {}, {});
+    OPENVINO_ASSERT(registry.has_section_of_type(SectionTypeCode::ELF_MAIN_SCHEDULE) ||
+                    registry.has_section_of_type(SectionTypeCode::DYNAMIC_SCHEDULE));
+
+    if (registry.has_section_of_type(SectionTypeCode::ELF_MAIN_SCHEDULE)) {
+        return registry.retrieve_unique_section_of_type(SectionTypeCode::ELF_MAIN_SCHEDULE);
+    }
+    return registry.retrieve_unique_section_of_type(SectionTypeCode::DYNAMIC_SCHEDULE);
+}
+
+bool hasByteCodeBlob(const std::string& hsmContainer) {
+    const auto section = getScheduleSectionFromHSMContainer(hsmContainer);
+    if (std::dynamic_pointer_cast<::intel_npu::DynamicScheduleSection>(section) == nullptr) {
+        return false;
+    }
+
+    const ov::Tensor schedule = std::dynamic_pointer_cast<::intel_npu::DynamicScheduleSection>(section)->get_schedule();
+    const size_t headerSize = std::min(schedule.get_byte_size(), size_t{20});
+    const std::string_view header(schedule.data<const char>(), headerSize);
     return header.find("NPUByte\x00") != std::string_view::npos;
 };
 
-inline bool isElfBlob(const std::string& blob) {
-    const size_t headerSize = std::min(blob.size(), size_t{20});
-    const std::string_view header(blob.data(), headerSize);
+bool hasElfBlob(const std::string& hsmContainer) {
+    const auto section = getScheduleSectionFromHSMContainer(hsmContainer);
+    if (std::dynamic_pointer_cast<::intel_npu::ELFMainScheduleSection>(section) == nullptr) {
+        return false;
+    }
+
+    const ov::Tensor schedule = std::dynamic_pointer_cast<::intel_npu::ELFMainScheduleSection>(section)->get_schedule();
+    const size_t headerSize = std::min(schedule.get_byte_size(), size_t{20});
+    const std::string_view header(schedule.data<const char>(), headerSize);
     return header.find("ELF\x00") != std::string_view::npos;
 };
+
+}  // namespace
 
 TEST_P(InferWithDefaultHostCompileTests, CompileDynamicModelWithNoHostCompileMode) {
     // Skip test according to plugin specific disabledTestPatterns() (if any)
@@ -1499,9 +1540,9 @@ TEST_P(InferWithDefaultHostCompileTests, CompileDynamicModelWithNoHostCompileMod
     }
 
     if (hasOnlyDynamicBatch(selectedModelName)) {
-        ASSERT_TRUE(isElfBlob(modelStream.str())) << "Expected exported model to be an ELF blob";
+        ASSERT_TRUE(hasElfBlob(modelStream.str())) << "Expected exported model to be an ELF blob";
     } else {
-        ASSERT_TRUE(isByteCodeBlob(modelStream.str())) << "Expected exported model to be a bytecode";
+        ASSERT_TRUE(hasByteCodeBlob(modelStream.str())) << "Expected exported model to be a bytecode";
     }
 
     ov::InferRequest reqDynamic;
