@@ -200,6 +200,8 @@ const std::vector<PReluNaNPropagationParams> preluRuntimeSlopeParams = {
     {{1, 16, 2, 16}, {1, 16}, ov::element::f16},
     {{1, 16, 2, 2}, {1, 1, 2, 2}, ov::element::f32},
     {{1, 16, 2, 2}, {1, 1, 2, 2}, ov::element::f16},
+    {{1, 4, 3, 2, 5}, {3, 2, 5}, ov::element::f32},
+    {{1, 4, 3, 2, 5}, {3, 2, 5}, ov::element::f16},
 };
 
 INSTANTIATE_TEST_SUITE_P(smoke_PRelu_Runtime_Slope_Broadcast,

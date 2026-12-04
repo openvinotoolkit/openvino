@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include "intel_gpu/plugin/common_utils.hpp"
 #include "intel_gpu/plugin/program_builder.hpp"
 #include "transformations/utils/utils.hpp"
 
@@ -109,7 +108,8 @@ static void CreatePReluOp(ProgramBuilder& p, const std::shared_ptr<ov::op::v0::P
             }
 
             const auto reshape_name = layerName + "_slope_reshape";
-            p.add_primitive(*op, cldnn::reshape(reshape_name, inputs[1], tensor_from_dims(aligned_slope_shape)));
+            const std::vector<int64_t> pattern(aligned_slope_shape.begin(), aligned_slope_shape.end());
+            p.add_primitive(*op, cldnn::reshape(reshape_name, inputs[1], false, pattern, ov::PartialShape(aligned_slope_shape)));
             inputs[1].pid = reshape_name;
         }
         auto activationPrimitive = cldnn::activation(layerName,
