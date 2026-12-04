@@ -2,16 +2,17 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include <gtest/gtest.h>
+
+#include <array>
+#include <cstdint>
+#include <vector>
+
 #include "bytecode_builder.hpp"
 #include "npu_bytecode_utils/instructions.hpp"
 #include "utils/common.hpp"
 #include "vm_runtime/virtual_machine.h"
 #include "vm_value_helpers.hpp"
-
-#include <gtest/gtest.h>
-
-#include <cstdint>
-#include <vector>
 
 using namespace intel_npu::vm;
 using namespace utils;
@@ -456,58 +457,157 @@ TEST_F(VirtualMachineInstructionTest, BufferStoreLoadGetDimAndSubviewCompose) {
     EXPECT_EQ(results.at(2).i64, 42);
 }
 
+namespace {
+
+constexpr int16_t kElemI64TypeIndex = 0;
+
+// An i64 buffer type with unit strides, which are packed for rank 0 and rank 1
+BufferType makeI64BufferType(BufferType::RankType rank, const std::vector<int64_t>& shape) {
+    BufferType bufferType{};
+    bufferType.dataTypeIndex = kElemI64TypeIndex;
+    bufferType.rank = rank;
+    bufferType.shape = shape;
+    bufferType.strides = std::vector<int64_t>(shape.size(), 1);
+    return bufferType;
+}
+
+// Builds bytecode from function, preceded by a helper that pins i64 to type index kElemI64TypeIndex
+std::vector<uint8_t> buildWithI64AtTypeIndexZero(const BytecodeBuilder::FunctionBuilder& function) {
+    auto elemTypeHolder = BytecodeBuilder::FunctionBuilder("elem_type_holder",
+                                                           /*numGeneralRegisters=*/1,
+                                                           /*paramTypes=*/{getInt64Type()},
+                                                           /*resultTypes=*/{},
+                                                           /*isEntrypoint=*/false)
+                              .ret();
+    return BytecodeBuilder{}.addFunction(elemTypeHolder).addFunction(function).build();
+}
+
+// Builds bytecode whose function funcName takes one i64 buffer parameter of shape [numElements]. The function fills
+// a new buffer of that shape with storedValue at index 0 and copies it into the parameter.
+//
 // buffer.copy accepts a copy only when the two buffer descriptors agree, element type included. A memref
 // parameter's descriptor is built by extractMemRef rather than by an opcode, so it has to name its element type
 // the same way buffer.create / buffer.view / buffer.from_const do. addFunction interns a function's parameter
 // types, then its result types, then its function type, in the order functions are added, so the leading helper
-// pins i64 to index 0 and leaves the entrypoint's BufferType at index 2. Naming the wrong one therefore fails
-// this test instead of passing by coincidence.
-TEST_F(VirtualMachineInstructionTest, BufferCopyIntoMemRefParameterMatchesBytecodeBuiltDescriptor) {
-    const auto i64 = getInt64Type();
+// pins i64 to index 0 and leaves the function's BufferType at index 2. Naming the wrong one therefore fails
+// the tests below instead of passing by coincidence.
+std::vector<uint8_t> makeCopyIntoMemRefParameterBytecode(const char* funcName,
+                                                         int64_t numElements,
+                                                         int64_t storedValue) {
+    constexpr int16_t kParamReg = 7;
 
-    constexpr int16_t kElemI64TypeIndex = 0;
-    constexpr int64_t kNumElements = 4;
-    constexpr int64_t kStoredValue = 0x123456789ABCDEF;
-    constexpr int16_t kOutputParamReg = 7;
+    const auto bufferType = makeI64BufferType(/*rank=*/1, {numElements});
 
-    intel_npu::vm::BufferType bufferType{};
-    bufferType.dataTypeIndex = kElemI64TypeIndex;
-    bufferType.rank = 1;
-    bufferType.shape = {kNumElements};
-    bufferType.strides = {1};
-
-    auto elemTypeHolder = BytecodeBuilder::FunctionBuilder("elem_type_holder", /*numGeneralRegisters=*/1,
-                                                           /*paramTypes=*/{i64},
-                                                           /*resultTypes=*/{},
-                                                           /*isEntrypoint=*/false)
-                                  .ret();
-
-    auto function = BytecodeBuilder::FunctionBuilder(NPU_VM_MAIN_INFERENCE_FUNCTION_NAME,
+    auto function = BytecodeBuilder::FunctionBuilder(funcName,
                                                      /*numGeneralRegisters=*/8,
-                                                     /*paramTypes=*/{intel_npu::vm::Type{bufferType}},
+                                                     /*paramTypes=*/{Type{bufferType}},
                                                      /*resultTypes=*/{},
                                                      /*isEntrypoint=*/true)
-                            .setImm(/*dst=*/1, /*imm=*/kNumElements)
-                            .setImm(/*dst=*/2, /*imm=*/1)
-                            .instruction(OpCode::BUFFER_CREATE, {/*dst=*/0, kElemI64TypeIndex, /*rank=*/1,
-                                                                 /*shape=*/1,
-                                                                 /*strides=*/2})
-                            .setImm(/*dst=*/3, /*imm=*/kStoredValue)
-                            .setImm(/*dst=*/4, /*imm=*/0)
-                            .instruction(OpCode::BUFFER_STORE, {/*buffer=*/0, /*value=*/3, /*rank=*/1, /*indices=*/4})
-                            .instruction(OpCode::BUFFER_COPY, {/*dst=*/kOutputParamReg, /*src=*/0})
-                            .ret();
+                        .setImm(/*dst=*/1, /*imm=*/numElements)
+                        .setImm(/*dst=*/2, /*imm=*/1)
+                        .instruction(OpCode::BUFFER_CREATE,
+                                     {/*dst=*/0,
+                                      kElemI64TypeIndex,
+                                      /*rank=*/1,
+                                      /*shape=*/1,
+                                      /*strides=*/2})
+                        .setImm(/*dst=*/3, /*imm=*/storedValue)
+                        .setImm(/*dst=*/4, /*imm=*/0)
+                        .instruction(OpCode::BUFFER_STORE, {/*buffer=*/0, /*value=*/3, /*rank=*/1, /*indices=*/4})
+                        .instruction(OpCode::BUFFER_COPY, {/*dst=*/kParamReg, /*src=*/0})
+                        .ret();
 
-    const auto bytecode = BytecodeBuilder{}.addFunction(elemTypeHolder).addFunction(function).build();
+    return buildWithI64AtTypeIndexZero(function);
+}
+
+// Builds bytecode whose entrypoint takes one i64 buffer parameter of the given rank and shape and only returns
+std::vector<uint8_t> makeBufferParameterBytecode(BufferType::RankType rank, const std::vector<int64_t>& shape) {
+    auto function = BytecodeBuilder::FunctionBuilder(NPU_VM_MAIN_INFERENCE_FUNCTION_NAME,
+                                                     /*numGeneralRegisters=*/1,
+                                                     /*paramTypes=*/{Type{makeI64BufferType(rank, shape)}},
+                                                     /*resultTypes=*/{},
+                                                     /*isEntrypoint=*/true)
+                        .ret();
+
+    return buildWithI64AtTypeIndexZero(function);
+}
+
+// Runs the loaded main entrypoint with one rank-0 output memref over output and returns the inference status
+npu_vm_result inferWithRankZeroOutput(npu_vm_engine* engine, int64_t& output) {
+    npu_vm_runtime_mem_ref_handle_t outputMemRef = nullptr;
+    if (npuVMRuntimeCreateMemRef(/*dimsCount=*/0, &outputMemRef) != NPU_VM_RUNTIME_RESULT_SUCCESS) {
+        ADD_FAILURE() << "npuVMRuntimeCreateMemRef failed for a rank-0 memref";
+        return NPU_VM_ERROR_UNKNOWN;
+    }
+    const MemRefGuard memRefGuard(outputMemRef);
+    if (npuVMRuntimeSetMemRef(outputMemRef,
+                              &output,
+                              &output,
+                              /*offset=*/0,
+                              /*pSizes=*/nullptr,
+                              /*pStrides=*/nullptr,
+                              /*dimsCount=*/0) != NPU_VM_RUNTIME_RESULT_SUCCESS) {
+        ADD_FAILURE() << "npuVMRuntimeSetMemRef failed for a rank-0 memref";
+        return NPU_VM_ERROR_UNKNOWN;
+    }
+
+    npu_vm_runtime_execute_params_t params{};
+    params.pOutputs = &outputMemRef;
+    params.numOfOutputs = 1;
+    return npu_vm_infer(engine, &params);
+}
+
+// Predicts the shape of one rank-0 output with the loaded output_shape function and returns the prediction status.
+// On success, dimsCount receives the rank the output memref reads back with, through null sizes and strides as the
+// plugin passes them for a rank-0 memref.
+npu_vm_result predictRankZeroOutput(npu_vm_engine* engine, int64_t& dimsCount) {
+    npu_vm_runtime_mem_ref_handle_t outputMemRef = nullptr;
+    if (npuVMRuntimeCreateMemRef(/*dimsCount=*/0, &outputMemRef) != NPU_VM_RUNTIME_RESULT_SUCCESS) {
+        ADD_FAILURE() << "npuVMRuntimeCreateMemRef failed for a rank-0 memref";
+        return NPU_VM_ERROR_UNKNOWN;
+    }
+    const MemRefGuard memRefGuard(outputMemRef);
+
+    npu_vm_runtime_predict_output_shape_params_t2 params{};
+    params.pOutputs = &outputMemRef;
+    params.numOfOutputs = 1;
+    const auto status = npu_vm_predict_output_shape(engine, &params);
+    if (status != NPU_VM_SUCCESS) {
+        return status;
+    }
+
+    const void* basePtr = nullptr;
+    const void* data = nullptr;
+    int64_t offset = 0;
+    EXPECT_EQ(npuVMRuntimeParseMemRef(outputMemRef,
+                                      &basePtr,
+                                      &data,
+                                      &offset,
+                                      /*pSizes=*/nullptr,
+                                      /*pStrides=*/nullptr,
+                                      &dimsCount),
+              NPU_VM_RUNTIME_RESULT_SUCCESS);
+    return status;
+}
+
+}  // namespace
+
+TEST_F(VirtualMachineInstructionTest, BufferCopyIntoMemRefParameterMatchesBytecodeBuiltDescriptor) {
+    constexpr int64_t kNumElements = 4;
+    constexpr int64_t kStoredValue = 0x123456789ABCDEF;
+
+    const auto bytecode =
+        makeCopyIntoMemRefParameterBytecode(NPU_VM_MAIN_INFERENCE_FUNCTION_NAME, kNumElements, kStoredValue);
     ASSERT_EQ(loadEntrypoint(bytecode, NPU_VM_MAIN_INFERENCE_FUNCTION_NAME), NPU_VM_SUCCESS);
 
     std::vector<int64_t> output(kNumElements, 0);
     std::vector<int64_t> sizes = {kNumElements};
     std::vector<int64_t> strides = {1};
 
-    // Destroy on scope exit so a failing assertion below does not leak the memref
     npu_vm_runtime_mem_ref_handle_t outputMemRef = nullptr;
     ASSERT_EQ(npuVMRuntimeCreateMemRef(/*dimsCount=*/1, &outputMemRef), NPU_VM_RUNTIME_RESULT_SUCCESS);
+    // Destroy on scope exit so a failing assertion below does not leak the memref
+    const MemRefGuard outputMemRefGuard(outputMemRef);
     ASSERT_EQ(npuVMRuntimeSetMemRef(outputMemRef, output.data(), output.data(), /*offset=*/0, sizes.data(),
                                     strides.data(), /*dimsCount=*/1),
               NPU_VM_RUNTIME_RESULT_SUCCESS);
@@ -518,8 +618,200 @@ TEST_F(VirtualMachineInstructionTest, BufferCopyIntoMemRefParameterMatchesByteco
 
     EXPECT_EQ(npu_vm_infer(engine, &params), NPU_VM_SUCCESS);
     EXPECT_EQ(output.at(0), kStoredValue);
+}
 
-    EXPECT_EQ(npuVMRuntimeDestroyMemRef(outputMemRef), NPU_VM_RUNTIME_RESULT_SUCCESS);
+// The compiler imports a rank-0 network IO as a [1] buffer, while the plugin describes the user tensor with rank 0.
+// extractMemRef binds that memref to the [1] parameter and reads it as one element.
+TEST_F(VirtualMachineInstructionTest, RankZeroMemRefBindsToOneElementBufferParameter) {
+    constexpr int64_t kStoredValue = 0x123456789ABCDEF;
+
+    const auto bytecode = makeCopyIntoMemRefParameterBytecode(NPU_VM_MAIN_INFERENCE_FUNCTION_NAME,
+                                                              /*numElements=*/1,
+                                                              kStoredValue);
+    ASSERT_EQ(loadEntrypoint(bytecode, NPU_VM_MAIN_INFERENCE_FUNCTION_NAME), NPU_VM_SUCCESS);
+
+    int64_t output = 0;
+    EXPECT_EQ(inferWithRankZeroOutput(engine, output), NPU_VM_SUCCESS);
+    EXPECT_EQ(output, kStoredValue);
+}
+
+// A rank-0 memref holds one element, so it does not bind to a parameter with more elements.
+TEST_F(VirtualMachineInstructionTest, RankZeroMemRefDoesNotBindToMultiElementBufferParameter) {
+    const auto bytecode = makeCopyIntoMemRefParameterBytecode(NPU_VM_MAIN_INFERENCE_FUNCTION_NAME,
+                                                              /*numElements=*/4,
+                                                              /*storedValue=*/1);
+    ASSERT_EQ(loadEntrypoint(bytecode, NPU_VM_MAIN_INFERENCE_FUNCTION_NAME), NPU_VM_SUCCESS);
+
+    int64_t output = 0;
+    EXPECT_EQ(inferWithRankZeroOutput(engine, output), NPU_VM_ERROR_INFERENCE_FAILED);
+    EXPECT_EQ(output, 0);
+}
+
+// A rank-0 memref also binds to a rank-0 buffer parameter: the ranks match and the buffer holds one element.
+TEST_F(VirtualMachineInstructionTest, RankZeroMemRefBindsToRankZeroBufferParameter) {
+    const auto bytecode = makeBufferParameterBytecode(/*rank=*/0, /*shape=*/{});
+    ASSERT_EQ(loadEntrypoint(bytecode, NPU_VM_MAIN_INFERENCE_FUNCTION_NAME), NPU_VM_SUCCESS);
+
+    int64_t output = 0;
+    EXPECT_EQ(inferWithRankZeroOutput(engine, output), NPU_VM_SUCCESS);
+}
+
+// Only a static [1] parameter holds exactly one element, so a rank-0 memref does not bind to a dynamic [?] one.
+TEST_F(VirtualMachineInstructionTest, RankZeroMemRefDoesNotBindToDynamicOneDimBufferParameter) {
+    const auto bytecode = makeBufferParameterBytecode(/*rank=*/1, /*shape=*/{-1});
+    ASSERT_EQ(loadEntrypoint(bytecode, NPU_VM_MAIN_INFERENCE_FUNCTION_NAME), NPU_VM_SUCCESS);
+
+    int64_t output = 0;
+    EXPECT_EQ(inferWithRankZeroOutput(engine, output), NPU_VM_ERROR_INFERENCE_FAILED);
+}
+
+// The compiler imports a rank-0 network output as a [1] buffer, so output_shape writes a one-entry shape [1] for it.
+// Prediction accepts that and leaves the caller's rank-0 memref unchanged.
+TEST_F(VirtualMachineInstructionTest, PredictOutputShapeOfRankZeroOutputReadsOneEntryShape) {
+    const auto bytecode = makeCopyIntoMemRefParameterBytecode(NPU_VM_OUTPUT_SHAPE_PREDICTION_FUNCTION_NAME,
+                                                              /*numElements=*/1,
+                                                              /*storedValue=*/1);
+    ASSERT_EQ(loadEntrypoint(bytecode, NPU_VM_OUTPUT_SHAPE_PREDICTION_FUNCTION_NAME), NPU_VM_SUCCESS);
+
+    int64_t dimsCount = -1;
+    ASSERT_EQ(predictRankZeroOutput(engine, dimsCount), NPU_VM_SUCCESS);
+    EXPECT_EQ(dimsCount, 0);
+}
+
+// A rank-0 output holds one element, so any other predicted shape of its [1] buffer is an error.
+TEST_F(VirtualMachineInstructionTest, PredictOutputShapeOfRankZeroOutputRejectsShapeOtherThanOne) {
+    const auto bytecode = makeCopyIntoMemRefParameterBytecode(NPU_VM_OUTPUT_SHAPE_PREDICTION_FUNCTION_NAME,
+                                                              /*numElements=*/1,
+                                                              /*storedValue=*/2);
+    ASSERT_EQ(loadEntrypoint(bytecode, NPU_VM_OUTPUT_SHAPE_PREDICTION_FUNCTION_NAME), NPU_VM_SUCCESS);
+
+    int64_t dimsCount = -1;
+    EXPECT_EQ(predictRankZeroOutput(engine, dimsCount), NPU_VM_ERROR_OUTPUT_SHAPE_PREDICTION_FAILED);
+}
+
+// The plugin predicts every output in one call. A rank-0 output keeps rank 0, and the ranked output next to it gets
+// its predicted size and packed stride.
+TEST_F(VirtualMachineInstructionTest, PredictOutputShapeOfRankZeroAndRankedOutputsInOneCall) {
+    constexpr int64_t kRankedOutputDim = 5;
+    constexpr int16_t kRankZeroShapeReg = 8;
+    constexpr int16_t kRankedShapeReg = 9;
+
+    // Both outputs have rank-1 shape buffers: the rank-0 output is imported as [1], the ranked output has one dim
+    const auto shapeBufferType = makeI64BufferType(/*rank=*/1, {1});
+    auto function = BytecodeBuilder::FunctionBuilder(NPU_VM_OUTPUT_SHAPE_PREDICTION_FUNCTION_NAME,
+                                                     /*numGeneralRegisters=*/10,
+                                                     /*paramTypes=*/{Type{shapeBufferType}, Type{shapeBufferType}},
+                                                     /*resultTypes=*/{},
+                                                     /*isEntrypoint=*/true)
+                        .setImm(/*dst=*/1, /*imm=*/1)
+                        .setImm(/*dst=*/2, /*imm=*/1)
+                        .instruction(OpCode::BUFFER_CREATE,
+                                     {/*dst=*/0,
+                                      kElemI64TypeIndex,
+                                      /*rank=*/1,
+                                      /*shape=*/1,
+                                      /*strides=*/2})
+                        .setImm(/*dst=*/3, /*imm=*/1)
+                        .setImm(/*dst=*/4, /*imm=*/0)
+                        .instruction(OpCode::BUFFER_STORE, {/*buffer=*/0, /*value=*/3, /*rank=*/1, /*indices=*/4})
+                        .instruction(OpCode::BUFFER_COPY, {/*dst=*/kRankZeroShapeReg, /*src=*/0})
+                        .setImm(/*dst=*/3, /*imm=*/kRankedOutputDim)
+                        .instruction(OpCode::BUFFER_STORE, {/*buffer=*/0, /*value=*/3, /*rank=*/1, /*indices=*/4})
+                        .instruction(OpCode::BUFFER_COPY, {/*dst=*/kRankedShapeReg, /*src=*/0})
+                        .ret();
+    const auto bytecode = buildWithI64AtTypeIndexZero(function);
+    ASSERT_EQ(loadEntrypoint(bytecode, NPU_VM_OUTPUT_SHAPE_PREDICTION_FUNCTION_NAME), NPU_VM_SUCCESS);
+
+    npu_vm_runtime_mem_ref_handle_t rankZeroMemRef = nullptr;
+    npu_vm_runtime_mem_ref_handle_t rankedMemRef = nullptr;
+    ASSERT_EQ(npuVMRuntimeCreateMemRef(/*dimsCount=*/0, &rankZeroMemRef), NPU_VM_RUNTIME_RESULT_SUCCESS);
+    const MemRefGuard rankZeroGuard(rankZeroMemRef);
+    ASSERT_EQ(npuVMRuntimeCreateMemRef(/*dimsCount=*/1, &rankedMemRef), NPU_VM_RUNTIME_RESULT_SUCCESS);
+    const MemRefGuard rankedGuard(rankedMemRef);
+
+    std::array<npu_vm_runtime_mem_ref_handle_t, 2> outputs = {rankZeroMemRef, rankedMemRef};
+    npu_vm_runtime_predict_output_shape_params_t2 params{};
+    params.pOutputs = outputs.data();
+    params.numOfOutputs = static_cast<uint32_t>(outputs.size());
+    ASSERT_EQ(npu_vm_predict_output_shape(engine, &params), NPU_VM_SUCCESS);
+
+    const void* basePtr = nullptr;
+    const void* data = nullptr;
+    int64_t offset = 0;
+    int64_t dimsCount = -1;
+    ASSERT_EQ(npuVMRuntimeParseMemRef(rankZeroMemRef,
+                                      &basePtr,
+                                      &data,
+                                      &offset,
+                                      /*pSizes=*/nullptr,
+                                      /*pStrides=*/nullptr,
+                                      &dimsCount),
+              NPU_VM_RUNTIME_RESULT_SUCCESS);
+    EXPECT_EQ(dimsCount, 0);
+
+    int64_t size = 0;
+    int64_t stride = 0;
+    ASSERT_EQ(npuVMRuntimeParseMemRef(rankedMemRef, &basePtr, &data, &offset, &size, &stride, &dimsCount),
+              NPU_VM_RUNTIME_RESULT_SUCCESS);
+    EXPECT_EQ(dimsCount, 1);
+    EXPECT_EQ(size, kRankedOutputDim);
+    EXPECT_EQ(stride, 1);
+}
+
+// The compiler imports a rank-0 network input as a [1] buffer too, so a rank-0 input memref is read as one element.
+TEST_F(VirtualMachineInstructionTest, RankZeroInputMemRefBindsToOneElementBufferParameter) {
+    constexpr int64_t kInputValue = 0x123456789ABCDEF;
+    constexpr int16_t kInputReg = 0;
+    constexpr int16_t kOutputReg = 1;
+
+    const auto oneElementBufferType = makeI64BufferType(/*rank=*/1, {1});
+    auto function =
+        BytecodeBuilder::FunctionBuilder(NPU_VM_MAIN_INFERENCE_FUNCTION_NAME,
+                                         /*numGeneralRegisters=*/2,
+                                         /*paramTypes=*/{Type{oneElementBufferType}, Type{oneElementBufferType}},
+                                         /*resultTypes=*/{},
+                                         /*isEntrypoint=*/true)
+            .instruction(OpCode::BUFFER_COPY, {/*dst=*/kOutputReg, /*src=*/kInputReg})
+            .ret();
+    const auto bytecode = buildWithI64AtTypeIndexZero(function);
+    ASSERT_EQ(loadEntrypoint(bytecode, NPU_VM_MAIN_INFERENCE_FUNCTION_NAME), NPU_VM_SUCCESS);
+
+    int64_t input = kInputValue;
+    int64_t output = 0;
+    std::array<int64_t, 1> outputSizes = {1};
+    std::array<int64_t, 1> outputStrides = {1};
+
+    npu_vm_runtime_mem_ref_handle_t inputMemRef = nullptr;
+    npu_vm_runtime_mem_ref_handle_t outputMemRef = nullptr;
+    ASSERT_EQ(npuVMRuntimeCreateMemRef(/*dimsCount=*/0, &inputMemRef), NPU_VM_RUNTIME_RESULT_SUCCESS);
+    const MemRefGuard inputGuard(inputMemRef);
+    ASSERT_EQ(npuVMRuntimeCreateMemRef(/*dimsCount=*/1, &outputMemRef), NPU_VM_RUNTIME_RESULT_SUCCESS);
+    const MemRefGuard outputGuard(outputMemRef);
+    ASSERT_EQ(npuVMRuntimeSetMemRef(inputMemRef,
+                                    &input,
+                                    &input,
+                                    /*offset=*/0,
+                                    /*pSizes=*/nullptr,
+                                    /*pStrides=*/nullptr,
+                                    /*dimsCount=*/0),
+              NPU_VM_RUNTIME_RESULT_SUCCESS);
+    ASSERT_EQ(npuVMRuntimeSetMemRef(outputMemRef,
+                                    &output,
+                                    &output,
+                                    /*offset=*/0,
+                                    outputSizes.data(),
+                                    outputStrides.data(),
+                                    /*dimsCount=*/1),
+              NPU_VM_RUNTIME_RESULT_SUCCESS);
+
+    npu_vm_runtime_execute_params_t params{};
+    params.pInputs = &inputMemRef;
+    params.numOfInputs = 1;
+    params.pOutputs = &outputMemRef;
+    params.numOfOutputs = 1;
+
+    EXPECT_EQ(npu_vm_infer(engine, &params), NPU_VM_SUCCESS);
+    EXPECT_EQ(output, kInputValue);
 }
 
 // NOLINTEND(cppcoreguidelines-avoid-magic-numbers)
