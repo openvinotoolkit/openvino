@@ -190,16 +190,8 @@ void ov::npuw::orc::serialize(Stream& stream, ov::npuw::compiled::HostFlashAtten
         info._sdpa_indices.past_key_scale_blocks & info._sdpa_indices.past_key_zp_blocks &
         info._sdpa_indices.past_value_scale_blocks & info._sdpa_indices.past_value_zp_blocks &
         info._tile_input_indices.k_scale & info._tile_input_indices.k_zp & info._tile_input_indices.v_scale &
-        info._tile_input_indices.v_zp;
-    uint8_t kind = static_cast<uint8_t>(var._host_mask_kind);
-    stream & var._host_mask & kind & var._host_mask_window;
+        info._tile_input_indices.v_zp & var._host_mask;
     if (stream.input()) {
-        OPENVINO_ASSERT(kind == static_cast<uint8_t>(HFAHostMaskKind::Causal), "Invalid HFA host-mask kind in blob");
-        var._host_mask_kind = static_cast<HFAHostMaskKind>(kind);
-        OPENVINO_ASSERT(
-            var._host_mask_window >= 0 &&
-                (var._host_mask_window == 0 || static_cast<uint64_t>(var._host_mask_window) > info._context_size),
-            "Invalid HFA host-mask F2 window in blob");
         // Port indices are model-specific but must fit in a sane range; SIZE_MAX indicates a corrupted blob.
         constexpr std::size_t kMaxPortIndex = static_cast<std::size_t>(std::numeric_limits<uint16_t>::max());
         OPENVINO_ASSERT(

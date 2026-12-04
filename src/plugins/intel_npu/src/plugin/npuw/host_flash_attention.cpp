@@ -58,8 +58,6 @@ bool replace_hfa_host_mask(const std::shared_ptr<ov::Model>& model, bool enabled
     const bool valid_row = shape.size() == 2 && shape[0] == 1;
     std::shared_ptr<ov::Node> reshaped;
     std::map<ov::element::Type, std::shared_ptr<ov::Node>> converted;
-    std::vector<std::shared_ptr<ov::op::v13::ScaledDotProductAttention>> host_sdpas;
-    int64_t host_mask_window = 0;
     size_t seen = 0, replaced = 0, no_annotation = 0, narrow_window = 0, extra_semantics = 0, non_float = 0,
            invalid_row = 0, causal_attribute = 0, window_margin = 0, ineligible = 0;
     for (const auto& node : model->get_ordered_ops()) {
@@ -99,12 +97,7 @@ bool replace_hfa_host_mask(const std::shared_ptr<ov::Model>& model, bool enabled
             ++window_margin;
             continue;
         }
-        int64_t f2_window = 0;
-        if (!detail::match_host_mask_template(sdpa->input_value(3),
-                                              row,
-                                              kind,
-                                              sdpa->get_input_partial_shape(0),
-                                              f2_window)) {
+        if (!detail::match_host_mask_template(sdpa->input_value(3), row, kind, sdpa->get_input_partial_shape(0))) {
             ++extra_semantics;
             continue;
         }
@@ -122,15 +115,7 @@ bool replace_hfa_host_mask(const std::shared_ptr<ov::Model>& model, bool enabled
         sdpa->input(3).replace_source_output(mask);
         sdpa->set_causal(false);
         sdpa->get_rt_info()[NPUW_HFA_HOST_MASK_RT_KEY] = true;
-        host_sdpas.push_back(sdpa);
-        if (f2_window > 0) {
-            host_mask_window = host_mask_window ? std::min(host_mask_window, f2_window) : f2_window;
-        }
         ++replaced;
-    }
-    // Repeated functions can merge global and windowed instances. Use the model's strictest F2 bound.
-    for (const auto& sdpa : host_sdpas) {
-        sdpa->get_rt_info()[NPUW_HFA_HOST_MASK_WINDOW_RT_KEY] = host_mask_window;
     }
     if (replaced != 0) {
         model->validate_nodes_and_infer_types();
@@ -1453,19 +1438,6 @@ static std::optional<HostFlashAttention> create_host_flash_attention(const std::
 
     const auto flag = pattern_nodes.add_node->get_rt_info().find(NPUW_HFA_HOST_MASK_RT_KEY);
     const bool host_mask = flag != pattern_nodes.add_node->get_rt_info().end() && flag->second.as<bool>();
-    int64_t host_mask_window = 0;
-    if (host_mask) {
-        for (const auto& node : model->get_ops()) {
-            const auto window = node->get_rt_info().find(NPUW_HFA_HOST_MASK_WINDOW_RT_KEY);
-            if (window != node->get_rt_info().end()) {
-                const auto size = window->second.as<int64_t>();
-                OPENVINO_ASSERT(size >= 0, "NPUW_ATTN_HFA_HOST_MASK: invalid F2 window");
-                if (size > 0) {
-                    host_mask_window = host_mask_window ? std::min(host_mask_window, size) : size;
-                }
-            }
-        }
-    }
     auto mask_param = host_mask ? find_host_mask_parameter(pattern_nodes.add_node)
                                 : ov::npuw::util::find_mask_parameter(pattern_nodes.add_node);
     if (!mask_param) {
@@ -1481,9 +1453,6 @@ static std::optional<HostFlashAttention> create_host_flash_attention(const std::
             kind != rt.end() && (kind->second.as<int64_t>() < 0 ||
                                  static_cast<uint64_t>(kind->second.as<int64_t>()) >= mask_param->get_shape().back()),
             "NPUW_ATTN_HFA_HOST_MASK supports only Causal masks");
-        OPENVINO_ASSERT(
-            host_mask_window == 0 || static_cast<uint64_t>(host_mask_window) > mask_param->get_shape().back(),
-            "NPUW_ATTN_HFA_HOST_MASK: F2 window must exceed the context");
     }
 
     auto output_dtype = ov::element::f16;  // Default fallback
@@ -1708,7 +1677,6 @@ static std::optional<HostFlashAttention> create_host_flash_attention(const std::
     hfa._tile_model = tile_model;
     hfa._masked_tile_model = masked_tile_model;
     hfa._host_mask = host_mask;
-    hfa._host_mask_window = host_mask_window;
     hfa._final_tile_model = final_tile_model;
     hfa._query_size = query_size;  // Query length for PREFILL/GENERATE logic and context_length
     hfa._context_size = context_size;
@@ -1780,8 +1748,6 @@ HostFlashAttention::HostFlashAttention(const function::HostFlashAttention& func_
     _tile_model_to_compile = func_hfa._tile_model;
     _masked_tile_model_to_compile = func_hfa._masked_tile_model;
     _host_mask = func_hfa._host_mask;
-    _host_mask_kind = func_hfa._host_mask_kind;
-    _host_mask_window = func_hfa._host_mask_window;
     _final_tile_model_to_compile = func_hfa._final_tile_model;
 
     // Copy query size, context size, and K/V sequence dimensions from function HFA
@@ -1875,9 +1841,7 @@ HostFlashAttention::HostFlashAttention(const function::HostFlashAttention& func_
 }
 
 bool HostFlashAttention::is_valid() const {
-    if (_host_mask &&
-        (!_compiled_masked_tile_model || _host_mask_kind != HFAHostMaskKind::Causal || _host_mask_window < 0 ||
-         (_host_mask_window > 0 && static_cast<uint64_t>(_host_mask_window) <= _sdpa_attention_info._context_size))) {
+    if (_host_mask && !_compiled_masked_tile_model) {
         return false;
     }
     if (_compiled_tile_model == nullptr || _compiled_final_tile_model == nullptr || _past_tile_size <= 0 ||
@@ -2139,12 +2103,8 @@ ov::SoPtr<ov::ITensor> HFARuntimeContext::get_host_mask_tile(const HostMaskTileK
 }
 
 // PositionIDs constructor
-PositionIDs::PositionIDs(std::size_t param_idx,
-                         std::size_t original_query_length,
-                         const ov::ISyncInferRequest& rq,
-                         bool track_max_position)
+PositionIDs::PositionIDs(std::size_t param_idx, std::size_t original_query_length, const ov::ISyncInferRequest& rq)
     : _position_ids_idx(param_idx),
-      _track_max_position(track_max_position),
       _original_query_length(original_query_length),
       _rq(rq) {
     // Use original_query_length to determine PREFILL vs GENERATE
@@ -2152,14 +2112,12 @@ PositionIDs::PositionIDs(std::size_t param_idx,
     _case = _original_query_length == 1 ? Case::GENERATE : Case::PREFILL;
 }
 
-Selector::Ptr PositionIDs::find(std::size_t original_query_length,
-                                const ov::ISyncInferRequest& rq,
-                                bool track_max_position) {
+Selector::Ptr PositionIDs::find(std::size_t original_query_length, const ov::ISyncInferRequest& rq) {
     const auto& inputs = rq.get_inputs();
     auto pos_ids_iter = std::find_if(inputs.begin(), inputs.end(), ov::npuw::util::is_supported_position_ids_input);
     if (pos_ids_iter != inputs.end()) {
         const auto param_idx = std::distance(inputs.begin(), pos_ids_iter);
-        return Selector::Ptr{new PositionIDs(param_idx, original_query_length, rq, track_max_position)};
+        return Selector::Ptr{new PositionIDs(param_idx, original_query_length, rq)};
     }
     return Selector::Ptr{};
 }
@@ -2172,9 +2130,6 @@ void PositionIDs::prepare(int64_t past_len) {
 
     // Same logic as regular attention PositionIDs
     auto* pos_data_ptr = in_tensor->data<int64_t>();
-    if (_track_max_position) {
-        _max_position = *std::max_element(pos_data_ptr, pos_data_ptr + in_tensor->get_size());
-    }
     for (int64_t idx = static_cast<int64_t>(in_dims.back()) - 1; idx >= 0; idx--) {
         if (pos_data_ptr[idx] > 0) {
             // Initialize fields

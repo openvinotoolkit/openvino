@@ -574,8 +574,7 @@ public:
           m_context(static_cast<int64_t>(row->get_shape()[1])),
           m_kind(kind) {}
 
-    bool matches(Value value, const ov::PartialShape& query_shape, int64_t& f2_window) {
-        f2_window = 0;
+    bool matches(Value value, const ov::PartialShape& query_shape) {
         if ((value.get_element_type() != ov::element::f16 && value.get_element_type() != ov::element::f32) ||
             !value.get_partial_shape().is_static() || value.get_shape().size() != 4 || !query_shape.is_static() ||
             query_shape.size() != 4 || value.get_shape()[0] != 1 || value.get_shape()[1] != 1 ||
@@ -613,14 +612,8 @@ public:
             }
             value = slice->input_value(0);
         }
-        if (match_f1(value)) {
-            return true;
-        }
-        if (match_f2(value)) {
-            f2_window = m_kind;
-            return true;
-        }
-        return match_f3(value) || match_f4a(value) || match_f4b(value) || match_f5(value);
+        return match_f1(value) || match_f2(value) || match_f3(value) || match_f4a(value) || match_f4b(value) ||
+               match_f5(value);
     }
 };
 
@@ -629,9 +622,8 @@ public:
 bool match_host_mask_template(const ov::Output<ov::Node>& mask,
                               const std::shared_ptr<ov::op::v0::Parameter>& row,
                               int64_t kind,
-                              const ov::PartialShape& query_shape,
-                              int64_t& f2_window) {
-    return HostMaskTemplates(row, kind).matches(mask, query_shape, f2_window);
+                              const ov::PartialShape& query_shape) {
+    return HostMaskTemplates(row, kind).matches(mask, query_shape);
 }
 
 }  // namespace ov::npuw::detail

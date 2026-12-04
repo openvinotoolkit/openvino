@@ -1501,28 +1501,6 @@ TEST(HostFlashAttentionPositionIdsFindTest, GenerateZeroIdsWithoutHistoryStartsA
     EXPECT_EQ(selector->context_length(), 1);
 }
 
-TEST(HostFlashAttentionPositionIdsFindTest, HostMaskMaximumCoversAllAxesAndResets) {
-    for (const ov::Shape& shape : {ov::Shape{1, QUERY_SIZE}, ov::Shape{3, 1, QUERY_SIZE}}) {
-        auto rq = make_position_ids_request(shape);
-        ov::Tensor ids(ov::element::i64, shape);
-        std::fill_n(ids.data<int64_t>(), ids.get_size(), int64_t{0});
-        ids.data<int64_t>()[QUERY_SIZE - 1] = 7;
-        ids.data<int64_t>()[ids.get_size() - 2] = 91;
-        rq->set_tensor(rq->get_inputs()[0], ov::get_tensor_impl(ids));
-        auto selector = ov::npuw::runtime::host_flash_attention::PositionIDs::find(QUERY_SIZE, *rq, true);
-        auto positions = std::dynamic_pointer_cast<ov::npuw::runtime::host_flash_attention::PositionIDs>(selector);
-        ASSERT_NE(positions, nullptr);
-        selector->prepare(19);
-        EXPECT_EQ(positions->max_position(), 91);
-        EXPECT_EQ(selector->history_length(), 19);
-        EXPECT_EQ(selector->context_length(), 48);
-        std::fill_n(ids.data<int64_t>(), ids.get_size(), int64_t{0});
-        selector->prepare(0);
-        EXPECT_EQ(positions->max_position(), 0);
-        EXPECT_EQ(selector->context_length(), QUERY_SIZE);
-    }
-}
-
 namespace {
 
 class HFACpuCompiledModel;
@@ -1691,9 +1669,7 @@ protected:
     std::shared_ptr<ov::npuw::CompiledModel> compile(bool fused,
                                                      bool short_tiles = false,
                                                      bool alternating_masks = false,
-                                                     bool host_mask = false,
-                                                     int64_t host_window = 0,
-                                                     bool f2_position_ids = true) {
+                                                     bool host_mask = false) {
         std::vector<std::shared_ptr<ov::Model>> models;
         ov::ParameterVector parameters;
         ov::OutputVector outputs;
@@ -1711,7 +1687,6 @@ protected:
                     if (node->get_friendly_name() == "add.0") {
                         node->input(1).replace_source_output(convert);
                         node->get_rt_info()[ov::npuw::NPUW_HFA_HOST_MASK_RT_KEY] = true;
-                        node->get_rt_info()[ov::npuw::NPUW_HFA_HOST_MASK_WINDOW_RT_KEY] = host_window;
                     }
                 }
                 model->remove_parameter(old_mask);
@@ -1737,10 +1712,6 @@ protected:
             }
             outputs.push_back(model->get_results()[0]->input_value(0));
             models.push_back(model);
-        }
-        if (host_window > 0 && f2_position_ids) {
-            parameters.push_back(
-                ov::test::utils::make_param(ov::element::i64, ov::Shape{1, QUERY_SIZE}, "position_ids"));
         }
         m_reference_model = std::make_shared<ov::Model>(outputs, parameters);
         if (!m_plan.empty()) {
@@ -1993,8 +1964,6 @@ protected:
             const auto name = port.get_any_name();
             if (name.find("DynamicQuantize") != std::string::npos || port.get_element_type() == ov::element::i8) {
                 fill_int8_kv_input(tensor, name, history);
-            } else if (name == "position_ids") {
-                std::iota(tensor.data<int64_t>(), tensor.data<int64_t>() + tensor.get_size(), history);
             } else if (name.find("mask.0") != std::string::npos) {
                 if (port.get_element_type() == ov::element::i64) {
                     std::fill_n(tensor.data<int64_t>(), tensor.get_size(), int64_t{0});
@@ -2198,108 +2167,12 @@ TEST_F(HostFlashAttentionRuntimeTest, HostMaskSequentialHistoryAndPaddingMatchOf
     }
 }
 
-TEST_F(HostFlashAttentionRuntimeTest, HostMaskF2RuntimeWindowChecksExactHistoryPlusQuery) {
-    constexpr int64_t window = PAST_LEN + QUERY_SIZE + 1;
-    for (bool fused : {false, true}) {
-        SCOPED_TRACE(fused);
-        auto off = compile(fused);
-        auto on = compile(fused, false, false, true, window);
-        auto* host = select_hfa(on);
-        ASSERT_NE(host, nullptr);
-        ASSERT_EQ(host->_host_mask_window, window);
-        auto on_request = on->create_infer_request();
-        auto off_request = off->create_infer_request();
-        for (int64_t history : {int64_t{0}, int64_t{PAST_LEN}, window - static_cast<int64_t>(QUERY_SIZE)}) {
-            compare_host_requests(on, on_request, off, off_request, history, 0, window);
-        }
-        const auto regular_runs = count(host->_compiled_tile_model);
-        const auto masked_runs = count(host->_compiled_masked_tile_model);
-        const auto final_runs = count(host->_compiled_final_tile_model);
-        const int64_t invalid_history = window - QUERY_SIZE + 1;
-        const auto mask = catalogue_mask(invalid_history, 0, window);
-        bind_host_comparison_inputs(on, on_request, invalid_history, 0, mask);
-        try {
-            on_request->infer();
-            FAIL() << "h + Q > W must reject host-mask execution";
-        } catch (const ov::Exception& error) {
-            const std::string message = error.what();
-            EXPECT_NE(message.find("NPUW_ATTN_HFA_HOST_MASK"), std::string::npos);
-            EXPECT_NE(message.find("NPUW_ATTN_HFA_HOST_MASK=NO"), std::string::npos);
-        }
-        EXPECT_EQ(count(host->_compiled_tile_model), regular_runs);
-        EXPECT_EQ(count(host->_compiled_masked_tile_model), masked_runs);
-        EXPECT_EQ(count(host->_compiled_final_tile_model), final_runs);
-    }
-}
-
-TEST_F(HostFlashAttentionRuntimeTest, HostMaskF2RuntimeRejectsPositionBound) {
-    constexpr int64_t window = PAST_LEN + QUERY_SIZE + 1;
-    for (bool fused : {false, true}) {
-        auto on = compile(fused, false, false, true, window);
-        std::stringstream stream;
-        on->export_model(stream);
-        auto imported = ov::npuw::CompiledModel::import_model(stream, m_plugin, {});
-        for (const auto& model : {on, imported}) {
-            auto request = model->create_infer_request();
-            const auto position_port =
-                std::find_if(model->inputs().begin(), model->inputs().end(), [](const auto& port) {
-                    return port.get_names().count("position_ids");
-                });
-            ASSERT_NE(position_port, model->inputs().end());
-            bind_host_comparison_inputs(model, request, PAST_LEN, 0, catalogue_mask(PAST_LEN, 0, window));
-            ASSERT_NO_THROW(request->infer());
-            for (int64_t history : {int64_t{0}, int64_t{QUERY_SIZE}, int64_t{PAST_LEN}}) {
-                SCOPED_TRACE(history);
-                const auto mask = catalogue_mask(history, 0, window);
-                bind_host_comparison_inputs(model, request, history, 0, mask);
-                ov::Tensor ids(ov::element::i64, {1, QUERY_SIZE});
-                std::iota(ids.data<int64_t>(), ids.data<int64_t>() + QUERY_SIZE, history + 2);
-                request->set_tensor(*position_port, ov::get_tensor_impl(ids));
-                if (history != PAST_LEN) {
-                    ASSERT_NO_THROW(request->infer());
-                } else {
-                    try {
-                        request->infer();
-                        FAIL() << "max(position_ids) >= W must reject even when h + Q <= W";
-                    } catch (const ov::Exception& error) {
-                        const std::string message = error.what();
-                        EXPECT_NE(message.find("F2 window W="), std::string::npos);
-                        EXPECT_NE(message.find("max(position_ids)"), std::string::npos);
-                        EXPECT_NE(message.find("NPUW_ATTN_HFA_HOST_MASK=NO"), std::string::npos);
-                    }
-                }
-            }
-            const auto mask = catalogue_mask(QUERY_SIZE, 0, window);
-            bind_host_comparison_inputs(model, request, QUERY_SIZE, 0, mask);
-            ov::Tensor ids(ov::element::i64, {1, QUERY_SIZE});
-            std::iota(ids.data<int64_t>(), ids.data<int64_t>() + QUERY_SIZE, int64_t{QUERY_SIZE});
-            ids.data<int64_t>()[3] = window;
-            request->set_tensor(*position_port, ov::get_tensor_impl(ids));
-            EXPECT_THROW(request->infer(), ov::Exception);
-        }
-    }
-}
-
-TEST_F(HostFlashAttentionRuntimeTest, HostMaskF2RejectsHistoryOnlySelector) {
-    auto on = compile(false, false, false, true, PAST_LEN + QUERY_SIZE + 1, false);
-    auto request = on->create_infer_request();
-    bind_host_comparison_inputs(on, request, 0, 0, catalogue_mask(0, 0));
-    try {
-        request->infer();
-        FAIL() << "F2 requires actual position values";
-    } catch (const ov::Exception& error) {
-        const std::string message = error.what();
-        EXPECT_NE(message.find("F2 requires a PositionIDs selector"), std::string::npos);
-        EXPECT_NE(message.find("NPUW_ATTN_HFA_HOST_MASK=NO"), std::string::npos);
-    }
-}
-
 TEST_F(HostFlashAttentionRuntimeTest, HostMaskOnOffCompiledStateExportImport) {
     constexpr int64_t window = PAST_LEN + QUERY_SIZE + 1;
     for (bool fused : {false, true}) {
         SCOPED_TRACE(fused);
         auto off = compile(fused);
-        auto on = compile(fused, false, false, true, window);
+        auto on = compile(fused, false, false, true);
         std::vector<std::shared_ptr<ov::npuw::CompiledModel>> restored;
         for (const auto& model : {off, on}) {
             const auto* original = select_hfa(model);
@@ -2310,14 +2183,8 @@ TEST_F(HostFlashAttentionRuntimeTest, HostMaskOnOffCompiledStateExportImport) {
             const auto* hfa = select_hfa(imported);
             ASSERT_NE(hfa, nullptr);
             EXPECT_EQ(hfa->_host_mask, original->_host_mask);
-            EXPECT_EQ(hfa->_host_mask_kind, original->_host_mask_kind);
-            EXPECT_EQ(hfa->_host_mask_window, original->_host_mask_window);
-            EXPECT_EQ(hfa->_host_mask_kind, ov::npuw::HFAHostMaskKind::Causal);
             if (hfa->_host_mask) {
-                EXPECT_EQ(hfa->_host_mask_window, window);
                 EXPECT_TRUE(hfa->_compiled_masked_tile_model);
-            } else {
-                EXPECT_EQ(hfa->_host_mask_window, 0);
             }
             restored.push_back(imported);
         }
@@ -2574,7 +2441,6 @@ void expect_host_mask_rejected(const std::shared_ptr<ov::Model>& model,
     EXPECT_EQ(sdpa->get_causal(), causal);
     EXPECT_FALSE(ov::npuw::has_hfa_host_mask(model));
     EXPECT_EQ(sdpa->get_rt_info().count(ov::npuw::NPUW_HFA_HOST_MASK_RT_KEY), 0u);
-    EXPECT_EQ(sdpa->get_rt_info().count(ov::npuw::NPUW_HFA_HOST_MASK_WINDOW_RT_KEY), 0u);
     EXPECT_EQ(sdpa->get_rt_info().count(ov::npuw::NPUW_SDPA_MASK_RT_KEY), annotated ? 1u : 0u);
     if (annotated) {
         EXPECT_EQ(sdpa->get_rt_info().at(ov::npuw::NPUW_SDPA_MASK_RT_KEY).as<int64_t>(), encoded);
@@ -2716,8 +2582,6 @@ TEST(HFAHostMaskTest, CatalogueReplacementMatchesCompleteReferenceGraph) {
         auto sdpa = std::make_shared<op::v13::ScaledDotProductAttention>(q, k, v, mask, false);
         sdpa->get_rt_info()[npuw::NPUW_SDPA_MASK_RT_KEY] = annotation;
         sdpa->get_rt_info()[npuw::NPUW_HFA_HOST_MASK_RT_KEY] = true;
-        sdpa->get_rt_info()[npuw::NPUW_HFA_HOST_MASK_WINDOW_RT_KEY] =
-            family == catalogue::Family::F2 ? int64_t{25} : int64_t{0};
         ParameterVector params{q, past, v, row};
         if (family == catalogue::Family::F2)
             params.push_back(ov::test::utils::make_param(element::i64, Shape{1, 8}, "position_ids"));
@@ -3282,7 +3146,6 @@ TEST(HFAHostMaskTest, PassReplacesWindowsCoveringContext) {
             expect_host_mask_rejected(model, sdpa);
         } else {
             EXPECT_TRUE(ov::npuw::replace_hfa_host_mask(model, true));
-            EXPECT_EQ(sdpa->get_rt_info().at(ov::npuw::NPUW_HFA_HOST_MASK_WINDOW_RT_KEY).as<int64_t>(), window);
         }
     }
 }
@@ -3294,8 +3157,6 @@ TEST(HFAHostMaskTest, DescriptorSerializationRoundTrip) {
         desc._final_tile_size = 8;
         desc._sdpa_attention_info._query_size = 8;
         desc._host_mask = host;
-        desc._host_mask_kind = ov::npuw::HFAHostMaskKind::Causal;
-        desc._host_mask_window = host ? 25 : 0;
         std::stringstream blob;
         auto writer = ov::npuw::orc::Stream::writer(blob);
         writer & desc;
@@ -3303,9 +3164,7 @@ TEST(HFAHostMaskTest, DescriptorSerializationRoundTrip) {
         auto reader = ov::npuw::orc::Stream::reader(blob);
         reader & restored;
         EXPECT_EQ(restored._host_mask, host);
-        EXPECT_EQ(restored._host_mask_window, host ? 25 : 0);
         EXPECT_EQ(restored._past_tile_size, 8);
-        EXPECT_EQ(restored._host_mask_kind, ov::npuw::HFAHostMaskKind::Causal);
     }
 }
 
@@ -3388,7 +3247,6 @@ TEST(HFAHostMaskTest, FactoryReusesMaskedTileForHostMask) {
         auto off = ov::npuw::function::HostFlashAttention::from(model, fused, true);
         ASSERT_TRUE(off);
         EXPECT_FALSE(off->_host_mask);
-        EXPECT_EQ(off->_host_mask_window, 0);
         EXPECT_EQ(off->_masked_tile_model != nullptr, fused);
         for (const auto& node : model->get_ops())
             if (node->get_friendly_name() == "add.0")
@@ -3396,8 +3254,6 @@ TEST(HFAHostMaskTest, FactoryReusesMaskedTileForHostMask) {
         auto on = ov::npuw::function::HostFlashAttention::from(model, fused, false);
         ASSERT_TRUE(on);
         EXPECT_TRUE(on->_host_mask);
-        EXPECT_EQ(on->_host_mask_kind, ov::npuw::HFAHostMaskKind::Causal);
-        EXPECT_EQ(on->_host_mask_window, 0);
         EXPECT_EQ(on->_tile_model->inputs().size(), 6u);
         ASSERT_NE(on->_masked_tile_model, nullptr);
         EXPECT_EQ(on->_masked_tile_model->inputs().size(), 7u);
@@ -3454,26 +3310,6 @@ TEST(HFAHostMaskTest, FactoryFindsRowThroughReshapeConvert) {
     EXPECT_EQ(result->_final_tile_model->input(6).get_element_type(), element::f32);
 }
 
-TEST(HFAHostMaskTest, FactoryPropagatesWindowToCompiledDescriptor) {
-    auto model = build_sdpa_model(8, 16, 2, 4);
-    annotate_mask_rt_info(model, ov::npuw::NPUW_SDPA_MASK_CAUSAL);
-    for (const auto& node : model->get_ops()) {
-        if (node->get_friendly_name() == "add.0") {
-            node->get_rt_info()[ov::npuw::NPUW_HFA_HOST_MASK_RT_KEY] = true;
-            node->get_rt_info()[ov::npuw::NPUW_HFA_HOST_MASK_WINDOW_RT_KEY] = int64_t{25};
-        }
-    }
-    const auto function = ov::npuw::function::HostFlashAttention::from(model, false);
-    ASSERT_TRUE(function);
-    EXPECT_TRUE(function->_host_mask);
-    EXPECT_EQ(function->_host_mask_kind, ov::npuw::HFAHostMaskKind::Causal);
-    EXPECT_EQ(function->_host_mask_window, 25);
-    const ov::npuw::compiled::HostFlashAttention desc(*function);
-    EXPECT_TRUE(desc._host_mask);
-    EXPECT_EQ(desc._host_mask_kind, function->_host_mask_kind);
-    EXPECT_EQ(desc._host_mask_window, 25);
-}
-
 TEST(HFAHostMaskTest, FailedConversionThrowsInsteadOfFallingBack) {
     auto p = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 1, 1, 8});
     auto add = std::make_shared<ov::op::v1::Add>(p, p);
@@ -3502,7 +3338,7 @@ TEST(HFAHostMaskTest, PassSharesRowAcrossCausalLayersAndRejectsBooleanMask) {
     EXPECT_EQ(first->get_rt_info().count(ov::npuw::NPUW_HFA_HOST_MASK_RT_KEY), 0u);
 }
 
-TEST(HFAHostMaskTest, PassStampsMinimumReplacedWindowAcrossMixedF1F2Layers) {
+TEST(HFAHostMaskTest, PassSharesRowAcrossMixedF1F2Layers) {
     using namespace ov;
     std::shared_ptr<Model> model;
     auto first = make_host_pass_model(model, npuw::NPUW_SDPA_MASK_CAUSAL);
@@ -3528,14 +3364,12 @@ TEST(HFAHostMaskTest, PassStampsMinimumReplacedWindowAcrossMixedF1F2Layers) {
     ASSERT_TRUE(npuw::replace_hfa_host_mask(model, true));
     for (size_t idx = 0; idx < 3; ++idx) {
         EXPECT_TRUE(layers[idx]->get_rt_info().at(npuw::NPUW_HFA_HOST_MASK_RT_KEY).as<bool>());
-        EXPECT_EQ(layers[idx]->get_rt_info().at(npuw::NPUW_HFA_HOST_MASK_WINDOW_RT_KEY).as<int64_t>(), 25);
         EXPECT_EQ(layers[idx]->input_value(3), first->input_value(3));
     }
     EXPECT_EQ(layers.back()->input_value(3), rejected_mask);
     EXPECT_FALSE(layers.back()->get_causal());
     EXPECT_EQ(layers.back()->get_rt_info().at(npuw::NPUW_SDPA_MASK_RT_KEY).as<int64_t>(), 24);
     EXPECT_EQ(layers.back()->get_rt_info().count(npuw::NPUW_HFA_HOST_MASK_RT_KEY), 0u);
-    EXPECT_EQ(layers.back()->get_rt_info().count(npuw::NPUW_HFA_HOST_MASK_WINDOW_RT_KEY), 0u);
 }
 
 TEST(HFAHostMaskTest, FactoryAcceptsWindowsCoveringContextOnly) {
