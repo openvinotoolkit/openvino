@@ -1090,9 +1090,6 @@ bool AdaptToGenAI::run_on_model(const std::shared_ptr<ov::Model>& model) {
                         name);
         kept.push_back(parameter);
     }
-    for (const auto& p : {inputs_embeds, per_layer_inputs, ngram_embeddings, hidden_states})
-        if (p)
-            pin_trailing_dims(p);
     for (const auto& p : {inputs_embeds,
                           per_layer_inputs,
                           ngram_embeddings,
@@ -1138,6 +1135,10 @@ bool AdaptToGenAI::run_on_model(const std::shared_ptr<ov::Model>& model) {
     ov::pass::Manager activation_shapes_manager;
     activation_shapes_manager.register_pass<SimplifyActivationShapes>();
     activation_shapes_manager.run_passes(model);
+    // After SimplifyActivationShapes, which drops shape-preserving rank-3 reshapes.
+    for (const auto& p : {inputs_embeds, per_layer_inputs, ngram_embeddings, hidden_states})
+        if (p)
+            pin_trailing_dims(p);
     return true;
 }
 
