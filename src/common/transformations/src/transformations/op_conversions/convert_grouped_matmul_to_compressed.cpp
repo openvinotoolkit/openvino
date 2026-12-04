@@ -32,10 +32,8 @@ ov::pass::ConvertGroupedMatMulToGroupedMatMulCompressed::ConvertGroupedMatMulToG
     auto data_2d_m = any_input(rank_equals(2));
     auto data_3d_m = any_input(rank_equals(3));
     auto offsets_m = any_input();
-    auto weights_block = std::make_shared<ov::pass::pattern::op::CompressedWeightsBlock>(
-        supported_weights_types,
-        std::set<size_t>{3},
-        /*allow_reshaped_decompression_constants=*/true);
+    auto weights_block =
+        std::make_shared<ov::pass::pattern::op::CompressedWeightsBlock>(supported_weights_types, std::set<size_t>{3});
 
     // v17::GroupedMatMul has two legal input arities. Match both with a single Or root so
     // one MatcherPass covers 2D x 3D (with offsets) and 3D x 3D (no offsets). Rank is
@@ -49,27 +47,6 @@ ov::pass::ConvertGroupedMatMulToGroupedMatMulCompressed::ConvertGroupedMatMulToG
         auto gmm = ov::as_type_ptr<ov::op::v17::GroupedMatMul>(m.get_match_root());
         if (!gmm || transformation_callback(gmm)) {
             return false;
-        }
-
-        // Scale / zero point constants may have their 1-dims squeezed and restored by a Reshape.
-        // Replace the matched constants with ones carrying the restored shape so that the shared
-        // helper sees the full-rank decompression constants.
-        for (const auto& [const_name, reshape_name] :
-             {std::pair<const char*, const char*>{"mul_const", "mul_reshape"},
-              std::pair<const char*, const char*>{"sub_const", "sub_reshape"}}) {
-            const auto reshape = weights_block->get_anchor(reshape_name, pattern_map);
-            if (!reshape.has_value()) {
-                continue;
-            }
-            const auto& pattern_const = weights_block->get_registered_anchors().at(const_name);
-            const auto matched_const = ov::as_type_ptr<ov::op::v0::Constant>(
-                pattern_map.at(pattern_const.get_node_shared_ptr()).get_node_shared_ptr());
-            if (!matched_const || !reshape->get_partial_shape().is_static() ||
-                ov::shape_size(reshape->get_shape()) != ov::shape_size(matched_const->get_shape())) {
-                return false;
-            }
-            pattern_map[pattern_const.get_node_shared_ptr()] =
-                std::make_shared<ov::op::v0::Constant>(*matched_const, reshape->get_shape());
         }
 
         // If the CompressedWeightsBlock matched a Transpose on the weights branch, the

@@ -4,12 +4,14 @@
 
 #include "dnnl_grouped_matmul_executor.hpp"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <memory>
 #include <oneapi/dnnl/dnnl.hpp>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 #include "cpu_memory.h"
@@ -127,6 +129,29 @@ void GroupedMatMulDnnlExecutor::execute(const MemoryArgs& memory) {
         offsets = offsets_mem->getDataAs<int32_t>();
     }
 
+    // impl_for() builds a key and takes the runtime cache lock on every call. Within one execute() most groups
+    // repeat a few row counts (on decode nearly all have 1-2 rows), so the primitives are memoized per call, like
+    // GatherMatmul does with gemmBySize. Chunks below the smallest granularity use a flat array, larger ones a
+    // short linear list. Holding the pointers also keeps the primitives alive if the runtime cache evicts them.
+    constexpr size_t small_chunks = 16;
+    std::array<InnerProductPtr, small_chunks> small_impls{};
+    std::vector<std::pair<size_t, InnerProductPtr>> large_impls;
+    auto get_impl = [&](size_t chunk) -> const InnerProductPtr& {
+        if (chunk < small_chunks) {
+            auto& impl = small_impls[chunk];
+            if (!impl) {
+                impl = impl_for(chunk);
+            }
+            return impl;
+        }
+        for (const auto& entry : large_impls) {
+            if (entry.first == chunk) {
+                return entry.second;
+            }
+        }
+        return large_impls.emplace_back(chunk, impl_for(chunk)).second;
+    };
+
     // Row range owned by group g. The 2D x 3D offsets are cumulative exclusive end boundaries; the
     // 3D x 3D form gives every group its own M rows, indexed within the group.
     size_t prev_end = 0;
@@ -162,7 +187,7 @@ void GroupedMatMulDnnlExecutor::execute(const MemoryArgs& memory) {
         while (remaining > 0) {
             const size_t granularity = utils::normalize_rows_bucket_granularity(remaining);
             const size_t chunk = remaining < granularity ? remaining : remaining - remaining % granularity;
-            impl_for(chunk)->exec(src_at(g, chunk_start), dst_at(g, chunk_start), wei, nullptr, scale, zp);
+            get_impl(chunk)->exec(src_at(g, chunk_start), dst_at(g, chunk_start), wei, nullptr, scale, zp);
             chunk_start += chunk;
             remaining -= chunk;
         }

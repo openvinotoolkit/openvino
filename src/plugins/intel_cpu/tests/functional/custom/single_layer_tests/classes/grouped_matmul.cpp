@@ -26,19 +26,6 @@ namespace {
 
 constexpr auto groupedMatMulLayerType = "GroupedMatMul";
 
-// The executed GroupedMatMul, found by layer type. Only used to inspect its input precisions -
-// presence is asserted via CheckNumberOfNodesWithType.
-std::shared_ptr<ov::Node> executed_grouped_matmul(const ov::CompiledModel& compiled_model) {
-    for (const auto& node : compiled_model.get_runtime_model()->get_ops()) {
-        const auto& rt_info = node->get_rt_info();
-        const auto it = rt_info.find(ov::exec_model_info::LAYER_TYPE);
-        if (it != rt_info.end() && it->second.as<std::string>() == groupedMatMulLayerType) {
-            return node;
-        }
-    }
-    return nullptr;
-}
-
 std::string shapes_to_string(const GroupedMatMulShapeParams& shape_params) {
     std::ostringstream result;
     result << "A_shape=" << shape_params.a_input_shape << "_";
@@ -199,8 +186,10 @@ void GroupedMatMulCompressedLayerCPUTest::validate() {
     CheckNumberOfNodesWithType(compiledModel, groupedMatMulLayerType, 1);
     CheckPluginRelatedResults(compiledModel, groupedMatMulLayerType);
 
-    const auto node = executed_grouped_matmul(compiledModel);
-    ASSERT_NE(nullptr, node);
+    // Presence of exactly one node is asserted above; only its input precisions are inspected here.
+    const auto nodes = GetNodesWithTypes(compiledModel.get_runtime_model(), {groupedMatMulLayerType});
+    ASSERT_EQ(1u, nodes.size());
+    const auto& node = nodes.front();
     // When the compressed primitive is used the weights stay in their low-precision form all the way
     // into the executor; otherwise the dequantization subgraph is folded and f32 weights arrive.
     const auto expected_weights_precision = m_expect_compressed ? m_weights_prec : node->get_input_element_type(0);
