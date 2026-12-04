@@ -46,6 +46,9 @@ protected:
     void SetUp() override {
         SKIP_IF_CURRENT_TEST_IS_DISABLED();
         core = ov::test::utils::PluginCache::get().core();
+        // The shared core keeps the GPU inference_precision set by earlier tests (SubgraphBaseTest's core_configuration() sets f32
+        // for f32 models). MoE fusion requires f16 activations, so select f16 the same way core_configuration() does for f16 inputs.
+        core->set_property(ov::test::utils::DEVICE_GPU, ov::hint::inference_precision(ov::element::f16));
 
         const auto prefix = ov::test::utils::generateTestFilePrefix();
         xml_path = prefix + ".xml";
