@@ -1810,6 +1810,12 @@ void ov::npuw::CompiledModel::validate_import_routing_tables(const std::shared_p
         }
     };
 
+    const auto resolve_effective_desc = [&](const CompiledModelDesc& submodel_desc) -> const CompiledModelDesc& {
+        return submodel_desc.replaced_by.has_value()
+                   ? compiled->m_compiled_submodels.at(submodel_desc.replaced_by.value())
+                   : submodel_desc;
+    };
+
     const auto ensure_input_port_index =
         [&](const char* table_name, std::size_t owner_idx, const auto& link, bool allow_no_link) {
             ensure_submodel_index(table_name, owner_idx, "input", link, allow_no_link);
@@ -1817,14 +1823,16 @@ void ov::npuw::CompiledModel::validate_import_routing_tables(const std::shared_p
                 return;
             }
             const auto& submodel_desc = compiled->m_compiled_submodels.at(link.first);
-            if (submodel_desc.compiled_model == nullptr) {
+            const auto& effective_desc = resolve_effective_desc(submodel_desc);
+            if (effective_desc.compiled_model == nullptr) {
                 return;
             }
             // HFA with block or quantized KV has more function params than its tile model's inputs.
             // Routed ports are function params, all of them are before the closure.
-            const std::size_t n_inputs = ov::npuw::attn::hfa_owns_function_params(submodel_desc.pipeline)
-                                             ? submodel_desc.param_base
-                                             : submodel_desc.compiled_model->inputs().size();
+            const std::size_t n_inputs = (submodel_desc.replaced_by.has_value() ||
+                                          ov::npuw::attn::hfa_owns_function_params(submodel_desc.pipeline))
+                                             ? effective_desc.param_base
+                                             : effective_desc.compiled_model->inputs().size();
             if (link.second >= n_inputs) {
                 OPENVINO_THROW("Invalid ",
                                table_name,
@@ -1846,9 +1854,9 @@ void ov::npuw::CompiledModel::validate_import_routing_tables(const std::shared_p
             if (link == CompiledModel::NO_LINK) {
                 return;
             }
-            const auto& submodel_desc = compiled->m_compiled_submodels.at(link.first);
-            if (submodel_desc.compiled_model != nullptr &&
-                link.second >= submodel_desc.compiled_model->outputs().size()) {
+            const auto& effective_desc = resolve_effective_desc(compiled->m_compiled_submodels.at(link.first));
+            if (effective_desc.compiled_model != nullptr &&
+                link.second >= effective_desc.compiled_model->outputs().size()) {
                 OPENVINO_THROW("Invalid ",
                                table_name,
                                "[",
@@ -1858,7 +1866,7 @@ void ov::npuw::CompiledModel::validate_import_routing_tables(const std::shared_p
                                " for submodel ",
                                link.first,
                                " (outputs: ",
-                               submodel_desc.compiled_model->outputs().size(),
+                               effective_desc.compiled_model->outputs().size(),
                                ")");
             }
         };
