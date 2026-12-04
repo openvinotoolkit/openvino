@@ -71,7 +71,9 @@ namespace {
 std::mutex live_engines_mutex;
 std::vector<std::weak_ptr<engine>> live_engines;
 
-void register_engine(const std::shared_ptr<engine>& created) {
+}  // namespace
+
+void engine::register_engine(const std::shared_ptr<engine>& created) {
     std::lock_guard<std::mutex> lock(live_engines_mutex);
     live_engines.erase(std::remove_if(live_engines.begin(),
                                       live_engines.end(),
@@ -79,10 +81,17 @@ void register_engine(const std::shared_ptr<engine>& created) {
                                           return e.expired();
                                       }),
                        live_engines.end());
+#ifdef ENABLE_ONEDNN_FOR_GPU
+    for (const auto& weak : live_engines) {
+        const auto e = weak.lock();
+        if (e && e->get_device()->is_same(created->get_device())) {
+            created->_onednn_execution_mutex = e->_onednn_execution_mutex;
+            break;
+        }
+    }
+#endif
     live_engines.push_back(created);
 }
-
-}  // namespace
 
 engine::engine(const device::ptr device)
     : _device(device) {}

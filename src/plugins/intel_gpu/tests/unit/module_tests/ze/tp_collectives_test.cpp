@@ -46,9 +46,16 @@
 
 #include "impls/ocl_v2/utils/jitter.hpp"
 #include "impls/ocl_v2/utils/kernels_db.hpp"
+#include "intel_gpu/graph/network.hpp"
+#include "intel_gpu/primitives/activation.hpp"
+#include "intel_gpu/primitives/input_layout.hpp"
+#include "intel_gpu/primitives/tp_allreduce.hpp"
+#include "intel_gpu/primitives/tp_gather.hpp"
 #include "openvino/core/type/bfloat16.hpp"
 #include "openvino/core/type/element_type.hpp"
 #include "openvino/core/type/float16.hpp"
+#include "test_utils.h"
+#include "ze/ze_device.hpp"
 
 using cldnn::ze::mp::Channel;
 using cldnn::ze::mp::CollectiveOptions;
@@ -1853,6 +1860,169 @@ TEST_F(TPCollectivesTest, WatchdogReleasesAPeerThatNeverSignals) {
     coord.reset();
     ov::zeEventDestroy(blocker);
     ov::zeEventPoolDestroy(pool);
+}
+
+// A finished collective stays handed over until its recording runs again, so a
+// group idling between inferences has splices out that are all done. That is
+// an idle group, not a stuck one.
+TEST_F(TPCollectivesTest, WatchdogLeavesAnIdleGroupAlone) {
+    Watchdog watchdog(30);
+    auto shared = make_shared_ctx(2);
+    auto coord = std::make_shared<Collectives>(shared, 2, 1, std::chrono::milliseconds{200});
+    if (!coord->run_spliced())
+        GTEST_SKIP() << no_splicing;
+
+    constexpr size_t n = 4096;
+    CollectiveBuffers buffers(shared, 2, n * sizeof(ov::float16));
+    expect_spliced_allreduce_sum<ov::float16>(*coord, buffers, 0, n, ov::element::f16, f16_tolerance);
+
+    std::this_thread::sleep_for(std::chrono::milliseconds{1000});
+    EXPECT_FALSE(coord->is_aborted());
+    expect_spliced_allreduce_sum<ov::float16>(*coord, buffers, 0, n, ov::element::f16, f16_tolerance);
+}
+
+// A rank that fails on its way to the call rendezvous -- here it was never
+// given its fixed staging -- must not leave its peer waiting there until the
+// timeout.
+TEST_F(TPCollectivesTest, RankFailingBeforeTheRendezvousReleasesItsPeer) {
+    Watchdog watchdog(60);
+    auto shared = make_shared_ctx(2);
+    constexpr size_t staging = 64 * 1024;
+    constexpr auto timeout = std::chrono::milliseconds{30000};
+    auto group = std::make_shared<GroupState>(shared, 2, 1, timeout, CollectiveOptions{}, staging);
+    group->adopt_staging(0, GroupState::allocate_staging(shared, 0, staging));
+
+    constexpr size_t n = 1024;
+    CollectiveBuffers buffers(shared, 2, n * sizeof(ov::float16));
+    std::vector<std::string> errors(2);
+    {
+        const Channel channels[2] = {Channel(group, 0), Channel(group, 1)};
+        TPAllReduceRecorder recorders[2];
+        const auto start = std::chrono::steady_clock::now();
+        std::vector<std::thread> threads;
+        for (uint32_t r = 0; r < 2; ++r) {
+            threads.emplace_back([&, r] {
+                try {
+                    recorders[r].run(channels[r],
+                                     7,
+                                     "collective",
+                                     buffers.ins[r],
+                                     buffers.outs[r],
+                                     n,
+                                     ov::element::f16,
+                                     ReduceKernels::get(shared, r, ov::element::f16),
+                                     nullptr);
+                } catch (const ov::Exception& e) {
+                    errors[r] = e.what();
+                }
+            });
+        }
+        for (auto& t : threads)
+            t.join();
+        EXPECT_LT(std::chrono::steady_clock::now() - start, timeout / 3);
+    }
+    EXPECT_NE(errors[1].find("has not been given its fixed staging"), std::string::npos) << errors[1];
+    EXPECT_NE(errors[0].find("no longer usable"), std::string::npos) << errors[0];
+    EXPECT_TRUE(group->is_aborted());
+}
+
+/// A rank's engine as the GPU plugin makes it for an MP context: on the group's Level Zero context.
+std::shared_ptr<cldnn::engine> rank_engine(const MPL0SharedContextPtr& shared, uint32_t rank) {
+    auto device = std::make_shared<cldnn::ze::ze_device>(cldnn::ze::ze_driver_resource(shared->driver, true),
+                                                         cldnn::ze::ze_device_resource(shared->devices[rank], true),
+                                                         cldnn::ze::ze_context_resource(shared->context, true),
+                                                         false);
+    device->initialize();
+    return cldnn::engine::create(cldnn::engine_types::ze, cldnn::runtime_types::ze, device);
+}
+
+// A CPU consumer waits on the host for the collective, which runs spliced into the model's queue.
+TEST_F(TPCollectivesTest, CPUConsumerReadsTheReducedOutput) {
+    Watchdog watchdog(60);
+    auto shared = make_shared_ctx(2);
+    auto group = std::make_shared<GroupState>(shared, 2, 1);
+    if (!group->run_spliced())
+        GTEST_SKIP() << no_splicing;
+
+    constexpr size_t n = 64 * 1024;
+    const cldnn::layout layout{ov::PartialShape{1, static_cast<int64_t>(n)}, cldnn::data_types::f32, cldnn::format::bfyx};
+    std::vector<std::shared_ptr<cldnn::engine>> engines;
+    std::vector<cldnn::network::ptr> networks;
+    std::vector<cldnn::memory::ptr> inputs;
+    for (uint32_t r = 0; r < 2; ++r) {
+        engines.push_back(rank_engine(shared, r));
+        auto config = tests::get_test_default_config(*engines[r]);
+        config.set_property(ov::intel_gpu::queue_type(cldnn::QueueTypes::in_order));
+        config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{{"relu", {cldnn::format::bfyx, "", cldnn::impl_types::cpu}}}));
+        cldnn::topology topology(cldnn::input_layout("input", layout),
+                                 cldnn::tp_allreduce("allreduce", cldnn::input_info("input"), 7, r, 2),
+                                 cldnn::activation("relu", cldnn::input_info("allreduce"), cldnn::activation_func::relu));
+        networks.push_back(cldnn::network::build_network(*engines[r], topology, config));
+        networks[r]->set_mp_channel(std::make_shared<Channel>(group, r));
+        inputs.push_back(engines[r]->allocate_memory(layout));
+        networks[r]->set_input_data("input", inputs[r]);
+    }
+
+    // New values every iteration: a read that comes too early sees the previous sum.
+    for (int iteration = 1; iteration <= 3; ++iteration) {
+        SCOPED_TRACE("iteration " + std::to_string(iteration));
+        for (uint32_t r = 0; r < 2; ++r)
+            tests::set_values(inputs[r], std::vector<float>(n, static_cast<float>(iteration * (r + 1))));
+
+        std::vector<std::vector<float>> outputs(2);
+        std::vector<std::string> errors(2);
+        std::vector<std::thread> threads;
+        for (uint32_t r = 0; r < 2; ++r) {
+            threads.emplace_back([&, r] {
+                try {
+                    auto& network = *networks[r];
+                    auto memory = network.execute().at("relu").get_memory();
+                    cldnn::mem_lock<float, cldnn::mem_lock_type::read> lock(memory, network.get_stream());
+                    outputs[r].assign(lock.begin(), lock.end());
+                } catch (const std::exception& e) {
+                    errors[r] = e.what();
+                }
+            });
+        }
+        for (auto& t : threads)
+            t.join();
+
+        for (uint32_t r = 0; r < 2; ++r) {
+            ASSERT_EQ(errors[r], "") << "rank " << r;
+            ASSERT_EQ(outputs[r].size(), n) << "rank " << r;
+            const auto expected = static_cast<float>(3 * iteration);
+            const auto wrong = std::count_if(outputs[r].begin(), outputs[r].end(), [&](float v) {
+                return v != expected;
+            });
+            EXPECT_EQ(wrong, 0) << "rank " << r << " read " << outputs[r].front() << " for " << expected;
+        }
+    }
+}
+
+// The host side of every call is what makes a collective work, and a replay would skip it.
+TEST(TPPrimitivesTest, RuleOutRecordAndReplay) {
+    auto& engine = tests::get_test_engine();
+    if (engine.type() != cldnn::engine_types::ze)
+        GTEST_SKIP() << "record and replay requires a Level Zero engine";
+
+    auto config = tests::get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::queue_type(cldnn::QueueTypes::in_order));
+    config.set_property(ov::intel_gpu::record_replay(true));
+    const cldnn::layout layout{ov::PartialShape{1, 64}, cldnn::data_types::f16, cldnn::format::bfyx};
+    const cldnn::topology without(cldnn::input_layout("input", layout), cldnn::activation("relu", cldnn::input_info("input"), cldnn::activation_func::relu));
+    OV_ASSERT_NO_THROW(cldnn::network::build_network(engine, without, config));
+
+    const std::vector<std::shared_ptr<cldnn::primitive>> collectives = {
+        std::make_shared<cldnn::tp_allreduce>("collective", cldnn::input_info("relu"), 7, 0, 2),
+        std::make_shared<cldnn::tp_gather>("collective", cldnn::input_info("relu"), 7, 0, 2, 1)};
+    for (const auto& collective : collectives) {
+        SCOPED_TRACE(collective->type_string());
+        auto with = without;
+        with.add_primitive(collective);
+        OV_EXPECT_THROW(cldnn::network::build_network(engine, with, config),
+                        ov::Exception,
+                        ::testing::HasSubstr("Record and replay is not supported on the provided model"));
+    }
 }
 
 }  // namespace
