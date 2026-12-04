@@ -1146,7 +1146,7 @@ ov::Plugin ov::CoreImpl::get_plugin_impl(const std::string& plugin_name, const s
         std::move(ext.begin(), ext.end(), std::back_inserter(m_plugin_registry.at(device_name).m_extensions));
 
         return m_plugins.emplace(instance_key, plugin).first->second;
-    } catch (const ov::Exception& ex) {
+    } catch (const std::runtime_error& ex) {
         OPENVINO_THROW("Failed to create plugin ",
                        desc.primary().m_lib_location,
                        " for device ",
@@ -2305,11 +2305,8 @@ std::map<std::string, ov::Version> ov::CoreImpl::get_versions(const std::string&
             versions[deviceNameLocal] = plugin.get_version();
         } catch (const ov::Exception& ex) {
             std::string exception(ex.what());
-            if (exception.find("not registered in the OpenVINO Runtime") == std::string::npos) {
-                throw;
-            }
-        } catch (const std::runtime_error&) {
-            if (!util::contains(optional_devices, deviceName_)) {
+            const bool not_registered = exception.find("not registered in the OpenVINO Runtime") != std::string::npos;
+            if (!not_registered && !util::contains(optional_devices, deviceName_)) {
                 throw;
             }
         }

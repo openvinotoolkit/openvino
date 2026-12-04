@@ -184,7 +184,7 @@ std::vector<DeviceInformation> Plugin::parse_meta_devices(const std::string& pri
         try {
             auto device_id = get_core()->get_property(device_name, ov::device::id);
             return device_id;
-        } catch (const std::runtime_error&) {
+        } catch (ov::Exception&) {
             LOG_DEBUG_TAG("get default device id failed for %s", device_name.c_str());
             return "";
         }
@@ -204,7 +204,6 @@ std::vector<DeviceInformation> Plugin::parse_meta_devices(const std::string& pri
             return true;
         return false;
     };
-    std::string skipped_reasons;
     unsigned int device_priority = 0;
     auto prioritiesIter = properties.find(ov::device::priorities.name());
     // if AUTO:-***,-***...., also do not need to enable device priority
@@ -244,7 +243,7 @@ std::vector<DeviceInformation> Plugin::parse_meta_devices(const std::string& pri
                 if (device_id_list.empty()) {
                     device_id_list.push_back(parsed.get_device_name());
                 }
-            } catch (const std::runtime_error&) {
+            } catch (const ov::Exception&) {
                 device_list_with_id.push_back(parsed.get_device_name());
                 LOG_DEBUG_TAG("Failed to get available devices for ", parsed.get_device_name().c_str());
             }
@@ -276,7 +275,7 @@ std::vector<DeviceInformation> Plugin::parse_meta_devices(const std::string& pri
             if (new_parsed.get_device_name() == "GPU") {
                 try {
                     full_device_name = get_core()->get_property(device_name_with_id, ov::device::full_name);
-                } catch (const std::runtime_error&) {
+                } catch (ov::Exception&) {
                     LOG_DEBUG_TAG("get full device name failed for ", device_name_with_id.c_str());
                 }
             }
@@ -297,13 +296,11 @@ std::vector<DeviceInformation> Plugin::parse_meta_devices(const std::string& pri
                                         default_device_id,
                                         unique_name,
                                         device_priority});
-            } catch (const std::runtime_error& ex) {
-                LOG_INFO_TAG("Skip device %s (defaultDeviceID:%s, uniqueName:%s): %s",
-                             device_name_with_id.c_str(),
-                             default_device_id.c_str(),
-                             unique_name.c_str(),
-                             ex.what());
-                skipped_reasons += "\n" + device_name_with_id + ": " + ex.what();
+            } catch (const ov::Exception&) {
+                LOG_DEBUG_TAG("Failed to create meta device for deviceNameWithID:%s, defaultDeviceID:%s, uniqueName:%s",
+                              device_name_with_id.c_str(),
+                              default_device_id.c_str(),
+                              unique_name.c_str());
             }
         }
         if (enable_device_priority) {
@@ -311,11 +308,6 @@ std::vector<DeviceInformation> Plugin::parse_meta_devices(const std::string& pri
         }
     }
 
-    if (meta_devices.empty() && !skipped_reasons.empty()) {
-        LOG_WARNING_TAG("None of the candidate devices '%s' is available:%s",
-                        priorities.c_str(),
-                        skipped_reasons.c_str());
-    }
     return meta_devices;
 }
 
@@ -342,7 +334,7 @@ ov::Any Plugin::get_property(const std::string& name, const ov::AnyMap& argument
             try {
                 auto dev_capabilities = get_core()->get_property(device, ov::device::capabilities);
                 capabilities.insert(capabilities.end(), dev_capabilities.begin(), dev_capabilities.end());
-            } catch (const std::runtime_error&) {
+            } catch (const ov::Exception&) {
                 LOG_DEBUG_TAG("Failed to get capabilities for device: ", device.c_str());
             }
         }
@@ -1338,7 +1330,7 @@ std::string Plugin::get_device_list(ov::AnyMap& properties,
                     if (device_id_list.empty()) {
                         device_id_list.push_back(parsed.get_device_name());
                     }
-                } catch (const std::runtime_error&) {
+                } catch (const ov::Exception&) {
                     device_list.push_back(parsed.get_device_name());
                     LOG_DEBUG_TAG("no available devices found for %s", device.c_str());
                 }

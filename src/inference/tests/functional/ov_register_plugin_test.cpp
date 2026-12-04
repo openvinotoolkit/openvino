@@ -4,11 +4,14 @@
 
 #include <gtest/gtest.h>
 
+#include <filesystem>
 #include <string>
 
 #include "common_test_utils/file_utils.hpp"
 #include "common_test_utils/test_assertions.hpp"
 #include "common_test_utils/unicode_utils.hpp"
+#include "openvino/op/parameter.hpp"
+#include "openvino/op/relu.hpp"
 #include "openvino/openvino.hpp"
 #include "openvino/runtime/iplugin.hpp"
 #include "openvino/runtime/properties.hpp"
@@ -143,6 +146,64 @@ TEST(RegisterPluginTests, getVersionSkipsUnloadableAutoCandidate) {
 
     // other virtual devices keep reporting the error
     ASSERT_THROW(core.get_versions("HETERO:" + broken_plugin_name), std::runtime_error);
+}
+
+namespace {
+// Depending on how OpenVINO was built, no plugin may be registered by default, so load the real
+// plugin libraries lying next to the test binary when the device is not instantiated yet
+bool ensure_plugin_ready(ov::Core& core, const std::string& device, const std::string& library) {
+    try {
+        if (!core.get_versions(device).empty()) {
+            return true;
+        }
+    } catch (const ov::Exception&) {
+        return false;  // registered, but its library cannot be loaded
+    }
+    const std::string lib_name = library + OV_BUILD_POSTFIX;
+    const auto library_path = ov::util::make_plugin_library_name(ov::test::utils::getExecutableDirectory(), lib_name);
+    if (!std::filesystem::exists(library_path)) {
+        return false;
+    }
+    try {
+        core.register_plugin(library_path, device);
+    } catch (const ov::Exception&) {
+        return false;  // already known to the registry, but cannot be instantiated
+    }
+    try {
+        return !core.get_versions(device).empty();
+    } catch (const ov::Exception&) {
+        return false;
+    }
+}
+}  // namespace
+
+TEST(RegisterPluginTests, compileSkipsUnloadableAutoCandidate) {
+    ov::Core core;
+    const std::string broken_plugin_name{"BROKEN_HARDWARE"};
+    OV_ASSERT_NO_THROW(core.register_plugin("not_existing_plugin_library", broken_plugin_name));
+
+    if (!ensure_plugin_ready(core, "AUTO", "openvino_auto_plugin")) {
+        GTEST_SKIP() << "The AUTO plugin is not available";
+    }
+    if (!ensure_plugin_ready(core, "CPU", "openvino_intel_cpu_plugin")) {
+        GTEST_SKIP() << "The CPU plugin is not available";
+    }
+
+    const auto param = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, 3, 18, 18});
+    const auto relu = std::make_shared<ov::op::v0::Relu>(param);
+    const auto model = std::make_shared<ov::Model>(ov::OutputVector{relu}, ov::ParameterVector{param});
+
+    // a candidate which cannot be loaded is skipped and compilation continues on the next one;
+    // without the conversion of load failures, the exception would escape from the AUTO probing
+    OV_ASSERT_NO_THROW(core.compile_model(model, "AUTO:" + broken_plugin_name + ",CPU"));
+
+    // when no candidate can be loaded, AUTO surfaces its own error instead of the library loader one
+    try {
+        core.compile_model(model, "AUTO:" + broken_plugin_name);
+        FAIL() << "compile_model must fail when none of the AUTO candidates can be loaded";
+    } catch (const ov::Exception& ex) {
+        EXPECT_THAT(std::string(ex.what()), Not(HasSubstr("not_existing_plugin_library")));
+    }
 }
 
 namespace {
