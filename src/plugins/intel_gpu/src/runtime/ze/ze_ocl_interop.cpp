@@ -14,7 +14,6 @@ namespace {
 
 constexpr cl_uint CL_L0_CONTEXT_HANDLE = 0x42B0;
 constexpr cl_uint CL_L0_IMMEDIATE_CMD_LIST_HANDLE = 0x42B1;
-constexpr cl_uint CL_L0_EVENT_HANDLE = 0x42B2;
 constexpr cl_uint CL_L0_MEM_OBJ_HANDLE = 0x42B3;
 constexpr cl_uint CL_L0_DEVICE_HANDLE = 0x42B4;
 constexpr cl_uint CL_L0_PLATFORM_DRIVER_HANDLE = 0x42B5;
