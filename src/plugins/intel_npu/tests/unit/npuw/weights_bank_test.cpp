@@ -180,6 +180,27 @@ TEST(WeightSharingContextAccessorTest, HasNoTransformationBufferWithoutMapping) 
     EXPECT_TRUE(context->m_runtime_sources.empty());
 }
 
+TEST(WeightSharingContextAccessorTest, ValidatesDeviceBeforeGettingRemoteContext) {
+    auto context = std::make_shared<ov::weight_sharing::Context>();
+    ov::npuw::weights::WeightSharingContextAccessor accessor(context);
+    testing::NiceMock<ov::MockICore> core;
+    EXPECT_CALL(core, get_default_context(testing::_)).Times(0);
+
+    std::stringstream bytes(std::ios::in | std::ios::out | std::ios::binary);
+    auto writer = ov::npuw::orc::Stream::writer(bytes);
+    std::size_t bank_size = 1;
+    std::string device = "GPU";
+    std::size_t storage_size = 0;
+    writer & bank_size & device & storage_size;
+    bytes.seekg(0);
+    auto reader = ov::npuw::orc::Stream::reader(bytes);
+
+    const auto validate_device = [](const std::string& value) {
+        OPENVINO_ASSERT(value != "GPU", "Device rejected");
+    };
+    EXPECT_THROW(accessor.consume_from(reader, core, validate_device), ov::Exception);
+}
+
 TEST_P(WeightsBankTest, EvaluationUpdatesRuntimeWeightSources) {
     using ov::npuw::weights::LazyTensor;
 

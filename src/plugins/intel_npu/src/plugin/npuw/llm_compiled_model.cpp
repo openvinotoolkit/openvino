@@ -1901,6 +1901,9 @@ std::shared_ptr<ov::npuw::LLMCompiledModel> ov::npuw::LLMCompiledModel::import_m
                                                 compiled->get_plugin()->get_core(),
                                                 "",
                                                 shared_weight_ctx_per_bank[bank_name]);
+            bank->validate_devices([&](const std::string& device) {
+                CompiledModel::validate_import_device_against_allowlist(device, properties);
+            });
 
             for (const auto& compiled_variant : compiled->m_generate_compiled_variants) {
                 compiled_variant->set_weights_bank(bank);
@@ -1919,7 +1922,9 @@ std::shared_ptr<ov::npuw::LLMCompiledModel> ov::npuw::LLMCompiledModel::import_m
                                                 compiled->get_plugin()->get_core(),
                                                 "",
                                                 shared_weight_ctx_per_bank[bank_name]);
-            stream&* bank;
+            bank->deserialize(stream, [&](const std::string& device) {
+                CompiledModel::validate_import_device_against_allowlist(device, properties);
+            });
 
             // Encoder embedding models are prefill-only: no kvcache/generate compiled models.
             if (compiled->m_kvcache_compiled) {
