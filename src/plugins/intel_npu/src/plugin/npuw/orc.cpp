@@ -38,9 +38,13 @@ std::streamsize checked_stream_size(const std::size_t size) {
     return static_cast<std::streamsize>(size);
 }
 
-std::size_t checked_size(const std::uint64_t size) {
+std::size_t checked_size(const std::uint64_t size,
+                         const std::size_t max_size = std::numeric_limits<std::size_t>::max()) {
     if (size > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())) {
         OPENVINO_THROW("ORC section size exceeds std::size_t range");
+    }
+    if (size > max_size) {
+        OPENVINO_THROW("ORC size ", size, " exceeds remaining payload ", max_size);
     }
     return static_cast<std::size_t>(size);
 }
@@ -122,6 +126,7 @@ ov::npuw::orc::Section read_section(ov::npuw::orc::Stream& stream) {
     section.flags = header.flags;
 
     const auto size = checked_size(header.size);
+    OPENVINO_ASSERT(size <= stream.remaining(), "ORC section size exceeds available stream data");
     if (!section.is_container()) {
         section.payload.resize(size);
         if (size != 0u) {
@@ -199,10 +204,22 @@ bool ov::npuw::orc::Stream::memory() const {
 }
 
 std::size_t ov::npuw::orc::Stream::remaining() const {
-    if (!memory()) {
-        OPENVINO_THROW("ORC remaining() is only available for memory-backed input streams");
+    if (memory()) {
+        return m_memory_size - m_memory_offset;
     }
-    return m_memory_size - m_memory_offset;
+    if (m_input == nullptr) {
+        OPENVINO_THROW("ORC remaining() is only available for input streams");
+    }
+
+    const auto pos = checked_tellg(*m_input, "remaining payload");
+    m_input->seekg(0, std::ios::end);
+    const auto end = m_input->tellg();
+    m_input->clear();
+    m_input->seekg(pos);
+    if (end == std::streampos(-1) || end < pos || !m_input->good()) {
+        OPENVINO_THROW("Failed to determine the remaining ORC input stream size");
+    }
+    return ::checked_size(static_cast<std::uint64_t>(end - pos));
 }
 
 void ov::npuw::orc::Stream::bytes(void* data, const std::size_t size) {
@@ -243,7 +260,7 @@ void ov::npuw::orc::serialize(Stream& stream, std::string& value) {
 
     std::size_t size = 0u;
     stream & size;
-    value.resize(size);
+    value.resize(::checked_size(size, stream.remaining()));
     if (size != 0u) {
         stream.bytes(value.data(), value.size());
     }
@@ -377,7 +394,9 @@ void ov::npuw::orc::ScopedWriteSection::close() {
 ov::npuw::orc::ScopedReadSection::ScopedReadSection(std::istream& stream) : m_stream(stream) {
     auto reader = Stream::reader(stream);
     reader & m_header;
-    m_end = checked_tellg(stream, "section bounds") + checked_streamoff(m_header.size);
+    const auto size = checked_size(m_header.size);
+    OPENVINO_ASSERT(size <= reader.remaining(), "ORC section size exceeds available stream data");
+    m_end = checked_tellg(stream, "section bounds") + checked_streamoff(size);
 }
 
 const ov::npuw::orc::SectionHeader& ov::npuw::orc::ScopedReadSection::header() const {

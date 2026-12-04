@@ -39,32 +39,40 @@ const GgufMetadata& GgufGraphContext::metadata() const {
 }
 
 DecoderDimensions GgufGraphContext::configure_decoder(RopeMode rope, const DecoderOptions& options) {
+    return configure_decoder(resolve_decoder_parameters(metadata(), rope, options));
+}
+
+DecoderDimensions GgufGraphContext::configure_decoder(const DecoderParameters& parameters) {
     m_impl->check_open();
     OPENVINO_ASSERT(!m_impl->decoder, "[GGUF] decoder is already configured");
-    auto normalized = decoder_config_from_meta(detail::MetadataAccess::get(metadata()).map);
-    m_impl->emitter.configure_hadamard(normalized);
-    auto config = std::make_unique<DecoderConfig>(normalized, m_impl->build_ctx.weights->weights, rope, options);
-    auto& graph = *m_impl->emitter.graph();
-    graph.has_rope = true;
-    graph.rope_config = config->rope_config;
-    graph.use_per_op_rope = config->use_per_op_rope;
-    graph.swa_window_size = config->swa_window_size;
+    auto config = std::make_unique<DecoderConfig>(parameters, m_impl->build_ctx.weights->weights);
+    config->configure_graph(m_impl->emitter, metadata());
     const DecoderDimensions dimensions{config->n_layer, config->n_embd, config->rms_eps};
     m_impl->kv = blocks::KvCachePlan::build(*config);
     m_impl->decoder = std::move(config);
     return dimensions;
 }
 
+void GgufGraphContext::configure_model_contract(const ModelContract& contract) {
+    m_impl->check_open();
+    m_impl->emitter.graph()->model_contract = contract;
+}
+
+ModelContract GgufGraphContext::model_contract() const {
+    return m_impl->emitter.graph()->model_contract;
+}
+
 DecoderLayerParameters GgufGraphContext::decoder_layer_parameters(int layer) const {
     m_impl->check_layer(layer);
     const auto& cfg = *m_impl->decoder;
-    return {cfg.n_head,
+    return {cfg.layer_n_head(layer),
             cfg.layer_n_head_kv(layer),
             cfg.layer_head_size(layer),
             cfg.layer_kq_scale(layer),
             cfg.layer_rope_config(layer),
             cfg.layer_is_swa(layer),
-            cfg.is_recurrent_layer(layer)};
+            cfg.is_recurrent_layer(layer),
+            cfg.layer_has_rope(layer)};
 }
 
 GgufValue GgufGraphContext::decoder_attention(int layer, const GgufValue& input) {
@@ -122,11 +130,7 @@ GgufValue GgufGraphContext::add_input(const std::string& name, ov::element::Type
 GgufValue GgufGraphContext::add_constant(const std::string& name, const ov::Tensor& value) {
     m_impl->check_open();
     auto& emitter = m_impl->emitter;
-    OPENVINO_ASSERT(
-        !emitter.graph()->values->count(name) && !emitter.has_weight(name) && !emitter.has_model_input(name),
-        "[GGUF] constant name is already used: ",
-        name);
-    emitter.add_extra_input_node(name, std::make_shared<ov::op::v0::Constant>(value));
+    emitter.add_constant(name, value);
     return GgufValue(name, emitter.value(name));
 }
 

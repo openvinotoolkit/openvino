@@ -203,6 +203,7 @@ std::vector<ov::SoPtr<ov::IVariableState>> ov::npuw::IBaseInferRequest::query_st
             variable_states.emplace_back(state);
         }
     }
+    variable_states.emplace_back(m_history_state, nullptr);
     return variable_states;
 }
 
@@ -351,6 +352,10 @@ void ov::npuw::IBaseInferRequest::unpack_closure(std::size_t idx, RqPtr request)
     std::vector<std::size_t> closure_copy_required;
 
     auto& desc_closure = comp_model_desc.closure.get().closure;
+
+    // Quantization metadata is optional, but when present it is indexed by closure index
+    NPUW_ASSERT(comp_model_desc.scales.empty() || comp_model_desc.scales.size() == desc_closure.size());
+    NPUW_ASSERT(comp_model_desc.zerops.size() == comp_model_desc.scales.size());
 
     for (std::size_t cidx = 0u; cidx < desc_closure.size(); cidx++) {
         auto& closure = desc_closure[cidx];

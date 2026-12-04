@@ -36,7 +36,7 @@ You can find all workflows for this repository in the [workflows folder](/.githu
 The main workflows providing broad coverage for different operating systems are:
 * [Linux Ubuntu 22.04](/.github/workflows/ubuntu_22.yml)
 * [Linux Ubuntu 24.04](/.github/workflows/ubuntu_24.yml)
-* [Linux Ubuntu 26.04](/.github/workflows/ubuntu_26.yml)
+* [Linux Ubuntu 26.04](/.github/workflows/ubuntu_26.yml) (builds NPU and compiles tests, but does not run them)
 * [Windows](/.github/workflows/windows_vs2022_release.yml)
 * [macOS ARM64](/.github/workflows/mac_arm64.yml) (post-commit and scheduled validation)
 
@@ -248,8 +248,11 @@ architectures, and build variants can each have their own baseline. The platform
 inside the artifact is only an artifact layout detail; it is not repeated in the GOLD path.
 
 Run it from **Actions → Initialize GOLD BOM Baseline → Run workflow**, selecting the target
-branch first. Enter a JSON array of successful build run IDs from that same branch, covering
-the configurations to initialize, for example:
+branch first. Enter a JSON array of successful build run IDs from the same repository,
+covering the configurations to initialize. Both PR runs and branch runs are accepted, 
+regardless of their source or target branch.
+The branch selected for initialization only determines where the GOLD BOM PR is created.
+For example:
 
 ```json
 ["123456789", "123456790", "123456791"]

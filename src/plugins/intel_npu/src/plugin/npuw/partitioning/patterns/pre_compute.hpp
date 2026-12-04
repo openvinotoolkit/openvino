@@ -33,6 +33,10 @@ public:
     std::shared_ptr<ov::Node> matched_cos;
     std::shared_ptr<ov::Node> matched_concat;
     bool duplicate_freqs = false;
+    // bind_match can set this to false to veto a structurally-matched but semantically
+    // invalid subgraph (e.g. a non-duplicating Concat) - MultiMatcher::Callback
+    // returns void, so this is the only way to stop transform_cb from running.
+    bool accept_match = true;
 
     std::function<void()> transform_cb;
 
@@ -55,8 +59,11 @@ public:
                 if (it == cos_by_shared_input.end()) {
                     continue;  // no matching Cos for this Sin - leave it untouched
                 }
+                accept_match = true;
                 bind_match(sin_match, *it->second);
-                transform_cb();
+                if (accept_match) {
+                    transform_cb();
+                }
             }
         };
     }
@@ -87,6 +94,11 @@ public:
 
 class RopePatternLLama2 : public RopePatternDesc {
     ov::pass::MultiMatcher matcher;
+
+    // Rejects matches that structurally fit the pattern but whose optional nodes (`broadcast`,
+    // `concat_2`) carry a shape/semantics the rest of the pass can't handle correctly - see
+    // RopePatternLLama2() for the specific cases. `sin_input` is matched_sin's direct input.
+    bool is_valid_match(const std::shared_ptr<ov::Node>& sin_input) const;
 
 public:
     using RopePatternDesc::transform_cb;
@@ -171,6 +183,13 @@ struct LongRopeCosSin {
     // (Re)builds the two tensors from max_len/rotary_ndims/has_long and the inverse-
     // frequency arrays. Used both at compile time and on blob import.
     void rebuild_tables();
+
+    // True iff rotary_ndims == 2 * factor_size, without letting an oversized factor_size
+    // wrap size_t during the multiplication - a forged blob could otherwise spoof a match
+    // for a factor vector no real allocation could ever hold. Exposed (rather than kept
+    // file-local in the .cpp) so this arithmetic can be unit-tested with plain integers,
+    // since a std::vector this large cannot actually be constructed.
+    static bool rotary_ndims_matches_factor_size(size_t rotary_ndims, size_t factor_size);
 
     // Dense, non-owning views over the first lut_len rows of the requested mode.
     // The backing tensors must outlive them. Non-const because NPUW's input binding
