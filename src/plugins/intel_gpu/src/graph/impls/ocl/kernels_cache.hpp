@@ -97,8 +97,10 @@ public:
 
 private:
     static std::mutex _mutex;
+    engine& _engine;
     const device::ptr _device;
     std::shared_ptr<kernel_builder> _builder;
+    std::once_flag _builder_init_flag;
     std::shared_ptr<ov::threading::ITaskExecutor> _task_executor;
     ExecutionConfig _config;
     uint32_t _prog_id = 0;
@@ -114,6 +116,7 @@ private:
 
     std::string get_cache_path() const;
     bool is_cache_enabled() const;
+    kernel_builder& get_builder();
 
     bool _reuse_kernels = false;
 
