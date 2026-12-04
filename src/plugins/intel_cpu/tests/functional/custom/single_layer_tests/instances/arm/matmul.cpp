@@ -81,6 +81,20 @@ INSTANTIATE_TEST_SUITE_P(smoke_FC_2D_f16,
                          testParams2D_smoke_f16,
                          MatMulLayerCPUTest::getTestCaseName);
 
+static std::pair<std::vector<ShapeRelatedParams>, std::vector<ShapeRelatedParams>> splitIS3DSmokeByWeightRank() {
+    std::vector<ShapeRelatedParams> rank2Weights;
+    std::vector<ShapeRelatedParams> rank3Weights;
+    for (const auto& shapeParam : IS3D_smoke()) {
+        const auto& weightShape = shapeParam.first.second;
+        if (weightShape.first.rank().is_static() && weightShape.first.size() == 2) {
+            rank2Weights.push_back(shapeParam);
+        } else {
+            rank3Weights.push_back(shapeParam);
+        }
+    }
+    return {rank2Weights, rank3Weights};
+}
+
 std::vector<fusingSpecificParams> fusingParamsSet3D_smoke_no_postops{emptyFusingSpec, fusingBias};
 std::vector<fusingSpecificParams> fusingParamsSet3D_smoke_postops{fusingRelu, fusingTanh};
 const auto fullyConnectedParams3D_smoke = ::testing::Combine(::testing::ValuesIn(IS3D_smoke()),
@@ -90,6 +104,22 @@ const auto fullyConnectedParams3D_smoke = ::testing::Combine(::testing::ValuesIn
                                                              ::testing::Values(utils::InputLayerType::CONSTANT),
                                                              ::testing::Values(ov::test::utils::DEVICE_CPU),
                                                              ::testing::Values(emptyAdditionalConfig()));
+const auto fullyConnectedParams3D_smoke_rank2_wei =
+    ::testing::Combine(::testing::ValuesIn(splitIS3DSmokeByWeightRank().first),
+                       ::testing::Values(ElementType::f32),
+                       ::testing::Values(ElementType::dynamic),
+                       ::testing::Values(ElementType::dynamic),
+                       ::testing::Values(utils::InputLayerType::CONSTANT),
+                       ::testing::Values(ov::test::utils::DEVICE_CPU),
+                       ::testing::Values(emptyAdditionalConfig()));
+const auto fullyConnectedParams3D_smoke_rank3_wei =
+    ::testing::Combine(::testing::ValuesIn(splitIS3DSmokeByWeightRank().second),
+                       ::testing::Values(ElementType::f32),
+                       ::testing::Values(ElementType::dynamic),
+                       ::testing::Values(ElementType::dynamic),
+                       ::testing::Values(utils::InputLayerType::CONSTANT),
+                       ::testing::Values(ov::test::utils::DEVICE_CPU),
+                       ::testing::Values(emptyAdditionalConfig()));
 std::vector<fusingSpecificParams> fusingParamsSet3D_smoke_f16{emptyFusingSpec, fusingBias, fusingRelu};
 const auto fullyConnectedParams3D_smoke_f16 =
     ::testing::Combine(::testing::ValuesIn(IS3D_smoke()),
@@ -100,10 +130,15 @@ const auto fullyConnectedParams3D_smoke_f16 =
                        ::testing::Values(ov::test::utils::DEVICE_CPU),
                        ::testing::Values(ov::AnyMap({ov::hint::inference_precision(ov::element::f16)})));
 const auto testParams3D_smoke =
-    ::testing::Combine(fullyConnectedParams3D_smoke,
+    ::testing::Combine(fullyConnectedParams3D_smoke_rank2_wei,
                        ::testing::Values(MatMulNodeType::FullyConnected),
                        ::testing::ValuesIn(fusingParamsSet3D_smoke_no_postops),
                        ::testing::ValuesIn(filterCPUInfo(filterSpecificParamsFC_FP32_NoPostOps())));
+const auto testParams3D_smoke_rank3_wei =
+    ::testing::Combine(fullyConnectedParams3D_smoke_rank3_wei,
+                       ::testing::Values(MatMulNodeType::FullyConnected),
+                       ::testing::ValuesIn(fusingParamsSet3D_smoke_no_postops),
+                       ::testing::ValuesIn(filterCPUInfo(filterSpecificParamsFC())));
 const auto testParams3D_smoke_postops =
     ::testing::Combine(fullyConnectedParams3D_smoke,
                        ::testing::Values(MatMulNodeType::FullyConnected),
@@ -114,6 +149,10 @@ const auto testParams3D_smoke_f16 = ::testing::Combine(fullyConnectedParams3D_sm
                                                        ::testing::ValuesIn(fusingParamsSet3D_smoke_f16),
                                                        ::testing::ValuesIn(filterCPUInfo(filterSpecificParamsFC())));
 INSTANTIATE_TEST_SUITE_P(smoke_FC_3D, MatMulLayerCPUTest, testParams3D_smoke, MatMulLayerCPUTest::getTestCaseName);
+INSTANTIATE_TEST_SUITE_P(smoke_FC_3D_Rank3Wei,
+                         MatMulLayerCPUTest,
+                         testParams3D_smoke_rank3_wei,
+                         MatMulLayerCPUTest::getTestCaseName);
 INSTANTIATE_TEST_SUITE_P(smoke_FC_3D_PostOps,
                          MatMulLayerCPUTest,
                          testParams3D_smoke_postops,

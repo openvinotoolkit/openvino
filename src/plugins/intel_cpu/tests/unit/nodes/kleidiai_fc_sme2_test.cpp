@@ -684,9 +684,9 @@ TEST_F(KleidiAIFCNonuniformSme2Test, SupportsBothSourceLayoutsForGemvAndGemm) {
     }
 }
 
-class KleidiAIFCScalarFallbackTest : public KleidiAIFCFixture<bool> {};
+class KleidiAIFCTemporaryLhsScratchTest : public KleidiAIFCFixture<bool> {};
 
-TEST_F(KleidiAIFCScalarFallbackTest, UsesKByNWeightsWhenLhsScratchIsUnavailable) {
+TEST_F(KleidiAIFCTemporaryLhsScratchTest, UsesTemporaryLhsScratchWhenBufferIsUnavailable) {
     if (!ov::with_cpu_arm_sme2()) {
         GTEST_SKIP() << "SME2 is not available";
     }

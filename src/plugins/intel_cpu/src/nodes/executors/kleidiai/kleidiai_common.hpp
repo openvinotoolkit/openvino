@@ -4,8 +4,6 @@
 //
 #pragma once
 
-#include <algorithm>
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -268,52 +266,10 @@ private:
     size_t m_packed_n_step = 0;
     size_t m_packed_m_step = 0;
     size_t m_packed_svl = 0;
-    MemoryCPtr m_fallbackWeightsMem;
-    MemoryCPtr m_fallbackBiasMem;
-    bool m_rhsHasNonFinite = false;
 
     [[nodiscard]] bool hasCompatiblePackedLayout(size_t activeNStep) const {
         return m_packed_n_step != 0 && m_packed_m_step != 0 && activeNStep == m_packed_n_step &&
                mopaInterface.get_n_step() == m_packed_n_step && mopaInterface.get_m_step() == m_packed_m_step;
-    }
-
-    void executeScalarTile(const float* lhs,
-                           float* dst,
-                           size_t mStart,
-                           size_t nStart,
-                           size_t mCount,
-                           size_t nCount,
-                           size_t reductionSize) const {
-        OPENVINO_ASSERT(m_fallbackWeightsMem != nullptr && m_fallbackWeightsMem->getSize() >= N * K * sizeof(float),
-                        "KleidiAI scalar fallback requires retained FP32 weights");
-        const auto* weights = static_cast<const float*>(m_fallbackWeightsMem->getData());
-        const float* bias = m_fallbackBiasMem != nullptr && m_fallbackBiasMem->getSize() >= N * sizeof(float)
-                                ? static_cast<const float*>(m_fallbackBiasMem->getData())
-                                : nullptr;
-        for (size_t m = 0; m < mCount; ++m) {
-            for (size_t n = 0; n < nCount; ++n) {
-                float value = bias == nullptr ? 0.0F : bias[nStart + n];
-                for (size_t k = 0; k < reductionSize; ++k) {
-                    value += lhs[(mStart + m) * reductionSize + k] * weights[k * N + nStart + n];
-                }
-                dst[(mStart + m) * N + nStart + n] = value;
-            }
-        }
-    }
-
-    [[nodiscard]] bool tileHasNonFinite(const float* dst,
-                                        size_t mStart,
-                                        size_t nStart,
-                                        size_t mCount,
-                                        size_t nCount) const {
-        for (size_t m = 0; m < mCount; ++m) {
-            if (std::any_of(dst + (mStart + m) * N + nStart, dst + (mStart + m) * N + nStart + nCount, [](float value) {
-                    return !std::isfinite(value);
-                })) {
-                return true;
-            }
-        }
-        return false;
     }
 
 public:
@@ -340,18 +296,6 @@ public:
         m_packed_svl = getCurrentSmeSvL();
         m_packed_n_step = kai_get_n_step_rhs_pack_kxn_f32p2vlx1biasf32_f32_f32_sme();
         m_packed_m_step = mopaInterface.get_m_step();
-        const auto* rawWeights = static_cast<const float*>(weightsMemory->getData());
-        m_fallbackWeightsMem = weightsMemory;
-        m_fallbackBiasMem = hasBias ? biasMem : nullptr;
-        m_rhsHasNonFinite = std::any_of(rawWeights, rawWeights + N * K, [](float value) {
-            return !std::isfinite(value);
-        });
-        if (hasBias && biasMem != nullptr) {
-            const auto* rawBias = biasMem->getDataAs<float>();
-            m_rhsHasNonFinite = m_rhsHasNonFinite || std::any_of(rawBias, rawBias + N, [](float value) {
-                                    return !std::isfinite(value);
-                                });
-        }
 
         std::vector<float> zeroBias;
         const void* biasData = nullptr;
@@ -409,33 +353,21 @@ public:
         const size_t dst_stride_row = N * sizeof(float);
         const size_t dst_stride_col = sizeof(float);
 
-        if (m_rhsHasNonFinite) {
-            executeScalarTile(lhs, dst, 0, 0, M, N, K);
-            return;
-        }
-
-        if (m_packed_n_step == 0 || m_packed_m_step == 0) {
-            executeScalarTile(lhs, dst, 0, 0, M, N, K);
-            return;
-        }
+        OPENVINO_ASSERT(m_packed_n_step != 0 && m_packed_m_step != 0,
+                        "KleidiAI SME2 packed step sizes are uninitialized");
 
         if (M == 1) {
             size_t n_step = 0;
             size_t n_blocks = 0;
             {
                 ScopedSmeSvL svlGuard(m_packed_svl);
-                if (!svlGuard.isValid()) {
-                    executeScalarTile(lhs, dst, 0, 0, 1, N, K);
-                    return;
-                }
+                OPENVINO_ASSERT(svlGuard.isValid(), "Failed to restore SME streaming vector length");
                 n_step = mlaInterface.get_n_step();
-                if (n_step == 0 || !hasCompatiblePackedLayout(mlaInterface.get_nr())) {
-                    executeScalarTile(lhs, dst, 0, 0, 1, N, K);
-                    return;
-                }
+                OPENVINO_ASSERT(n_step != 0 && hasCompatiblePackedLayout(mlaInterface.get_nr()),
+                                "Incompatible KleidiAI SME2 GEMV layout");
                 n_blocks = (N + n_step - 1) / n_step;
             }
-            constexpr size_t kMinGemvParallelWork = 1ULL << 23;  // 8M MACs (~32 MB weights)
+            constexpr size_t kMinGemvParallelWork = 1ULL << 20;  // 1M MACs (~4 MB weights)
             const size_t raw_threads = std::max<size_t>(1, static_cast<size_t>(cpu_parallel->get_num_threads()));
             const size_t num_threads = (K * N >= kMinGemvParallelWork && n_blocks >= 2 * raw_threads) ? raw_threads : 1;
             const size_t num_chunks = std::min(n_blocks, num_threads);
@@ -443,13 +375,9 @@ public:
                 const size_t start_block = (chunk_idx * n_blocks) / num_chunks;
                 const size_t end_block = ((chunk_idx + 1) * n_blocks) / num_chunks;
                 ScopedSmeSvL svlGuard(m_packed_svl);
-                if (!svlGuard.isValid() || !hasCompatiblePackedLayout(mlaInterface.get_nr()) ||
-                    mlaInterface.get_n_step() != n_step) {
-                    const size_t n_start = start_block * n_step;
-                    const size_t n_iter = std::min(N, end_block * n_step) - n_start;
-                    executeScalarTile(lhs, dst, 0, n_start, 1, n_iter, K);
-                    return;
-                }
+                OPENVINO_ASSERT(svlGuard.isValid() && hasCompatiblePackedLayout(mlaInterface.get_nr()) &&
+                                    mlaInterface.get_n_step() == n_step,
+                                "Incompatible KleidiAI SME2 GEMV worker state");
 
                 const size_t n_start = start_block * n_step;
                 const size_t n_iter = std::min(N, end_block * n_step) - n_start;
@@ -466,22 +394,24 @@ public:
                                                                         dst_stride_col,
                                                                         -std::numeric_limits<float>::infinity(),
                                                                         std::numeric_limits<float>::infinity());
-                if (tileHasNonFinite(dst, 0, n_start, 1, n_iter)) {
-                    executeScalarTile(lhs, dst, 0, n_start, 1, n_iter, K);
-                }
             });
         } else {
             const size_t m_blocks = (M + m_packed_m_step - 1) / m_packed_m_step;
             const size_t n_blocks = (N + m_packed_n_step - 1) / m_packed_n_step;
+            const size_t req_lhs_bytes =
+                kai_get_lhs_packed_size_lhs_pack_f32p2vlx1_f32_sme(M, K, m_packed_m_step, kr, sr);
+            std::vector<uint8_t> fallback_lhs_buf;
+            uint8_t* lhs_packed = nullptr;
+            if (lhsPackedMem && lhsPackedMem->getSize() >= req_lhs_bytes) {
+                lhs_packed = lhsPackedMem->getDataAs<uint8_t>();
+            } else {
+                fallback_lhs_buf.resize(req_lhs_bytes);
+                lhs_packed = fallback_lhs_buf.data();
+            }
             {
                 ScopedSmeSvL svlGuard(m_packed_svl);
-                if (!svlGuard.isValid() || !hasCompatiblePackedLayout(mopaInterface.get_n_step()) || !lhsPackedMem ||
-                    lhsPackedMem->getSize() <
-                        kai_get_lhs_packed_size_lhs_pack_f32p2vlx1_f32_sme(M, K, m_packed_m_step, kr, sr)) {
-                    executeScalarTile(lhs, dst, 0, 0, M, N, K);
-                    return;
-                }
-                auto* lhs_packed = lhsPackedMem->getDataAs<uint8_t>();
+                OPENVINO_ASSERT(svlGuard.isValid() && hasCompatiblePackedLayout(mopaInterface.get_n_step()),
+                                "Incompatible KleidiAI SME2 MOPA layout");
                 kai_run_lhs_pack_f32p2vlx1_f32_sme(M,
                                                    K,
                                                    kai_get_m_step_lhs_pack_f32p2vlx1_f32_sme(mr),
@@ -514,12 +444,9 @@ public:
                 const size_t n_start = start_n_block * m_packed_n_step;
                 const size_t n_iter = std::min(N, end_n_block * m_packed_n_step) - n_start;
                 ScopedSmeSvL svlGuard(m_packed_svl);
-                if (!svlGuard.isValid() || !hasCompatiblePackedLayout(mopaInterface.get_n_step())) {
-                    executeScalarTile(lhs, dst, m_start, n_start, m_iter, n_iter, K);
-                    return;
-                }
+                OPENVINO_ASSERT(svlGuard.isValid() && hasCompatiblePackedLayout(mopaInterface.get_n_step()),
+                                "Incompatible KleidiAI SME2 MOPA worker state");
 
-                auto* lhs_packed = lhsPackedMem->getDataAs<uint8_t>();
                 const size_t lhs_offset = mopaInterface.get_lhs_packed_offset(m_start, K);
                 const size_t rhs_offset = mopaInterface.get_rhs_packed_offset(n_start, K);
                 const size_t dst_offset = mopaInterface.get_dst_offset(m_start, n_start, dst_stride_row);
@@ -533,9 +460,6 @@ public:
                                          dst_stride_col,
                                          -std::numeric_limits<float>::infinity(),
                                          std::numeric_limits<float>::infinity());
-                if (tileHasNonFinite(dst, m_start, n_start, m_iter, n_iter)) {
-                    executeScalarTile(lhs, dst, m_start, n_start, m_iter, n_iter, K);
-                }
             });
         }
     }
