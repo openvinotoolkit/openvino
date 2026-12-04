@@ -674,7 +674,14 @@ void GroupState::begin_allreduce(uint32_t rank,
     seq += chunks;
     const std::size_t payload_bytes = checked_multiply(n, dtype.size(), "collective payload");
     auto& staging = m_staging[rank];
-    ensure_staging(staging, rank, payload_bytes, half_bytes, collective_id);
+    try {
+        ensure_staging(staging, rank, payload_bytes, half_bytes, collective_id);
+    } catch (const std::exception& e) {
+        // The peers may already wait at the rendezvous this rank will not reach.
+        abort_all("[GPU][MP][L0] rank " + std::to_string(rank) + " failed before the call rendezvous of collective " +
+                  std::to_string(collective_id) + ": " + e.what());
+        throw;
+    }
     if (m_options.profiling_host) {
         m_stats.p2_gate_ns[rank].add(staging_time.elapsed().ns());
     }
@@ -907,7 +914,7 @@ void GroupState::watchdog_loop() {
         }
 
         uint64_t signature = 0;
-        uint64_t outstanding = 0;
+        uint64_t pending = 0;
         for (uint32_t r = 0; r < m_world_size; ++r) {
             signature += m_started[r].load(std::memory_order_acquire);
         }
@@ -917,9 +924,11 @@ void GroupState::watchdog_loop() {
                 if (!splice->in_flight.load(std::memory_order_acquire)) {
                     continue;
                 }
-                ++outstanding;
+                // A finished splice stays in flight until its recording runs again: an idle group is not stuck.
                 if (ze_api()->zeEventQueryStatus(splice->done) == ZE_RESULT_SUCCESS) {
                     ++signature;
+                } else {
+                    ++pending;
                 }
             }
         }
@@ -927,7 +936,7 @@ void GroupState::watchdog_loop() {
         const auto now = std::chrono::steady_clock::now();
         // Idle, or something moved since the last tick. A signature that goes
         // down counts too: a rank consumed an event and spliced again.
-        if (outstanding == 0 || signature != seen) {
+        if (pending == 0 || signature != seen) {
             seen = signature;
             since = now;
             continue;
@@ -938,7 +947,7 @@ void GroupState::watchdog_loop() {
 
         std::ostringstream oss;
         oss << "[GPU][MP][L0] no collective has completed on any device for " << m_collective_timeout.count()
-            << " ms while " << outstanding
+            << " ms while " << pending
             << " are outstanding. A rank's queue is waiting on a peer that never signalled.";
         abort_all(oss.str());
         release_all_waits();
