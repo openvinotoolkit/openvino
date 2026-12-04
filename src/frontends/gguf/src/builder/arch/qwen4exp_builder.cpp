@@ -271,7 +271,7 @@ private:
         const auto gate =
             g.node("GGML_OP_MUL_MAT", {weights->require(prefix + "up.weight"), g.node("GGML_UNARY_OP_SILU", {low})});
         const auto gated = split_streams(g.node("GGML_OP_MUL", {g.node("GGML_UNARY_OP_SIGMOID", {gate}), normalized}));
-        const auto sum = g.node("GGML_OP_SUM_ROWS", {gated}, 0, {{"axis", int64_t{-2}}, {"keep_dims", false}});
+        const auto sum = g.node("GGML_OP_SUM_ROWS", {gated}, 0, {{"axes", std::vector<int64_t>{-2}}, {"keep_dims", false}});
         return {reshape(scale(sum, inv), {0, 1, -1, n_embd}), inject};
     }
 
