@@ -30,6 +30,42 @@
 namespace {
 using ov::test::InputShape;
 
+// Restores the default activations_scale_factor on the shared core when a test ends,
+// so the property doesn't leak into subsequent tests.
+class ScaleFactorGuard {
+public:
+    ScaleFactorGuard(const std::shared_ptr<ov::Core>& core, const std::string& device, float value) : m_core(core), m_device(device) {
+        m_core->set_property(m_device, ov::hint::activations_scale_factor(value));
+    }
+    ~ScaleFactorGuard() {
+        try {
+            m_core->set_property(m_device, ov::hint::activations_scale_factor(-1.f));
+        } catch (...) {
+        }
+    }
+
+private:
+    std::shared_ptr<ov::Core> m_core;
+    std::string m_device;
+};
+
+// Resets cache_dir on the shared core when a test ends, so later tests don't use a removed directory.
+class CacheDirGuard {
+public:
+    CacheDirGuard(const std::shared_ptr<ov::Core>& core, const std::string& dir) : m_core(core) {
+        m_core->set_property(ov::cache_dir(dir));
+    }
+    ~CacheDirGuard() {
+        try {
+            m_core->set_property(ov::cache_dir(""));
+        } catch (...) {
+        }
+    }
+
+private:
+    std::shared_ptr<ov::Core> m_core;
+};
+
 struct ShapeParams {
     ShapeParams() = default;
     ShapeParams(std::vector<InputShape> input_shape, std::vector<ov::Shape> weights_shapes)
@@ -192,17 +228,18 @@ protected:
 };
 
 TEST_P(ActivationsScaling, Inference) {
-    core->set_property(targetDevice, ov::hint::activations_scale_factor(4.3));
+    ScaleFactorGuard scale_guard(core, targetDevice, 4.3f);
     run();
 }
 
 TEST_P(ActivationsScaling, Inference_cached) {
     std::string cacheDirName = ov::test::utils::generateTestFilePrefix() + "_gpu_model_cache";
+    std::unique_ptr<CacheDirGuard> cache_guard;
     {
         ov::test::utils::removeFilesWithExt(cacheDirName, "blob");
         ov::test::utils::removeFilesWithExt(cacheDirName, "cl_cache");
         ov::test::utils::removeDir(cacheDirName);
-        core->set_property(ov::cache_dir(cacheDirName));
+        cache_guard = std::make_unique<CacheDirGuard>(core, cacheDirName);
         compile_model();
     }
     {
@@ -273,7 +310,7 @@ protected:
 };
 
 TEST_F(ActivationsScalingFeatureAxisRMS, Inference) {
-    core->set_property(targetDevice, ov::hint::activations_scale_factor(8.f));
+    ScaleFactorGuard scale_guard(core, targetDevice, 8.f);
     run();
 }
 
@@ -443,7 +480,7 @@ protected:
 };
 
 TEST_F(ActivationsScalingFakeQuantizeSDPA, smoke_Inference) {
-    core->set_property(targetDevice, ov::hint::activations_scale_factor(8.f));
+    ScaleFactorGuard scale_guard(core, targetDevice, 8.f);
     run();
 }
 } // namespace

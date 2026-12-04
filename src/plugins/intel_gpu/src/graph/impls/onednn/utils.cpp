@@ -148,8 +148,19 @@ fc_decompression_params get_fc_decompression_params(const fully_connected& fc,
     const bool leading_ones = std::all_of(shape.begin(), shape.begin() + extra, unit);
     const bool trailing_ones = std::all_of(shape.begin() + rank, shape.end(), unit);
     const bool legacy_padded = !new_shape_infer && param.format != format::any && shape.size() == param.format.dimension();
-    const size_t base = ((!legacy_padded && leading_ones) || !trailing_ones) ? extra : 0;
+    size_t base = ((!legacy_padded && leading_ones) || !trailing_ones) ? extra : 0;
     const auto channels = weights.get_dim(fc.weights_rank - (fc.weights_transposed ? 2 : 1));
+    // A parameter such as [1, 1, N, 1] can be a rank-3 shape with a trailing dummy dimension. If the selected window
+    // doesn't hold the output channels, but a window shifted towards the front does, use the latter.
+    const size_t channel_offset = rank >= 2 ? rank - (param_transposed ? 2 : 1) : 0;
+    if (rank >= 2 && channels > 1 && static_cast<int64_t>(param.get_dim(base + channel_offset)) != channels) {
+        for (size_t candidate = base; candidate-- > 0;) {
+            if (static_cast<int64_t>(param.get_dim(candidate + channel_offset)) == channels) {
+                base = candidate;
+                break;
+            }
+        }
+    }
     const auto batches = fc.weights_rank > 2 ? weights.get_dim(fc.weights_rank - 3) : 1;
     const bool shared_channels = rank >= 2 && channels > 1 && param.get_dim(base + rank - (param_transposed ? 2 : 1)) == 1;
     const bool shared_batches = batches > 1 && (rank < 3 || param.get_dim(base + rank - 3) == 1);
