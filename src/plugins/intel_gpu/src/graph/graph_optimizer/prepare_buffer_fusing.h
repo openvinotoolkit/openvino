@@ -67,6 +67,9 @@ struct crop_in_place_optimization : pattern_match_optimization_typed<crop_in_pla
                                                     const layout& input_layout);
     static bool can_crop_be_optimized_simple_data_format(const layout& crop_layout,
                                                          const layout& input_layout);
+    // Returns false when turning `node` into an in-place crop would pad a fused op peer of an FC user in a way the FC kernel
+    // cannot read. @p candidate_crop_layout is the layout the crop would get from the padding update above.
+    static bool keeps_fc_fused_peers_readable(const crop_node& node, const layout& candidate_crop_layout);
     static bool match(crop_node& node);
     static bool match(const program_node& node,
                       kernel_impl_params& crop_params,
