@@ -2807,6 +2807,10 @@ TEST(HFAHostMaskTest, CatalogueF4bPhiVisionLowerBandIsReplaced) {
     expect_catalogue_mask_replaced(catalogue::Family::F4b, catalogue::Layout::Direct, true);
 }
 
+TEST(HFAHostMaskTest, CatalogueF4bPhiVisionWithoutUnityMultiplyIsReplaced) {
+    expect_catalogue_mask_replaced(catalogue::Family::F4b, catalogue::Layout::NoUnityPadding, true);
+}
+
 TEST(HFAHostMaskTest, CatalogueF5AdditiveTriuIsReplaced) {
     expect_catalogue_mask_replaced(catalogue::Family::F5);
 }
@@ -3157,6 +3161,21 @@ TEST(HFAHostMaskTest, CataloguePhiVisionNonredundantBandKeepsGraphMask) {
                                      true,
                                      &cone);
     cone.lower_start->input(1).replace_source_output(catalogue::scalar(-1));
+    expect_host_mask_rejected(model, sdpa);
+}
+
+TEST(HFAHostMaskTest, CataloguePhiVisionNonUnityPaddingMultiplierKeepsGraphMask) {
+    std::shared_ptr<ov::Model> model;
+    catalogue::Mask cone;
+    auto sdpa = make_host_pass_model(model,
+                                     ov::npuw::NPUW_SDPA_MASK_CAUSAL,
+                                     catalogue::Family::F4b,
+                                     catalogue::Layout::Direct,
+                                     true,
+                                     &cone);
+    ASSERT_NE(cone.padding_unity, nullptr);
+    cone.padding_unity->input(1).replace_source_output(
+        ov::op::v0::Constant::create(ov::element::f32, ov::Shape{1, 1, 1, 1}, {2}));
     expect_host_mask_rejected(model, sdpa);
 }
 

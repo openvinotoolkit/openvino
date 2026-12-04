@@ -492,7 +492,7 @@ class HostMaskTemplates {
                number(select->input_value(1), mask) && legacy_concat(select->input_value(2), mask);
     }
 
-    bool legacy_padding(const Value& value, double mask, bool unity) {
+    bool legacy_padding(const Value& value, double mask) {
         auto select = binary<ov::op::v1::Select>(value);
         auto condition = select ? convert(select->input_value(0), ov::element::boolean) : std::nullopt;
         auto inverted = condition ? binary<ov::op::v1::Subtract>(*condition) : nullptr;
@@ -501,9 +501,9 @@ class HostMaskTemplates {
             return false;
         }
         auto converted = inverted->input_value(1);
-        if (unity) {
-            auto multiply = binary<ov::op::v1::Multiply>(converted);
-            if (!multiply || !number(multiply->input_value(1), 1)) {
+        // Some exports multiply the converted row by 1, others do not.
+        if (auto multiply = binary<ov::op::v1::Multiply>(converted)) {
+            if (!number(multiply->input_value(1), 1)) {
                 return false;
             }
             converted = multiply->input_value(0);
@@ -523,7 +523,7 @@ class HostMaskTemplates {
                    : std::nullopt;
         auto a = expanded ? unsqueeze(*expanded, 1) : std::nullopt;
         auto causal = a ? unsqueeze(*a, 0) : std::nullopt;
-        return mask && padding && causal && legacy_padding(*padding, *mask, lower_band) &&
+        return mask && padding && causal && legacy_padding(*padding, *mask) &&
                (lower_band ? legacy_lower_band(*causal, *mask) : legacy_concat(*causal, *mask));
     }
 

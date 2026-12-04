@@ -40,7 +40,7 @@ namespace ov::test::npuw::host_mask_catalogue {
 using Value = ov::Output<ov::Node>;
 
 enum class Family { F1, F2, F3, F4a, F4b, F5 };
-enum class Layout { Direct, ContextSlice, QuerySuffix, Phi4, Phi4RC2, Gemma3n };
+enum class Layout { Direct, ContextSlice, QuerySuffix, Phi4, Phi4RC2, Gemma3n, NoUnityPadding };
 
 inline auto scalar(int64_t value, const ov::element::Type& type = ov::element::i64) {
     return ov::op::v0::Constant::create(type, ov::Shape{}, {value});
@@ -98,6 +98,7 @@ struct Mask {
     std::shared_ptr<ov::op::v13::BitwiseOr> window_or;
     std::shared_ptr<ov::op::v1::Split> index_split;
     std::shared_ptr<ov::op::v1::Add> lower_start;
+    std::shared_ptr<ov::op::v1::Multiply> padding_unity;
 };
 
 // These builders retain the exported shape expressions and expanded batch Gather.
@@ -221,8 +222,9 @@ inline Mask make_mask(Family family,
         Value converted =
             std::make_shared<op::v0::Convert>(broadcast(unsqueeze(unsqueeze(row, 1), 2), padding_target, true),
                                               element::f32);
-        if (family == Family::F4b) {
-            converted = std::make_shared<op::v1::Multiply>(converted, one4);
+        if (family == Family::F4b && layout != Layout::NoUnityPadding) {
+            result.padding_unity = std::make_shared<op::v1::Multiply>(converted, one4);
+            converted = result.padding_unity;
         }
         auto inverted = std::make_shared<op::v1::Subtract>(one4, converted);
         auto encoded = std::make_shared<op::v1::Select>(std::make_shared<op::v0::Convert>(inverted, element::boolean),
