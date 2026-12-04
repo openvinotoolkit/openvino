@@ -1119,9 +1119,7 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
                 // disabled (e.g. via OV_GPU_USE_ONEDNN=0 on an IMMAD GPU), the
                 // queue stays out-of-order and the oneDNN stream creation may assert.
                 manager.register_pass<ov::intel_gpu::NormalizeMoEOutputReshape>();
-                // The fused MoE prefill runs on oneDNN, which needs scale groups that are multiples of 32
-                // (e.g. not GGUF Q3_K's 16): such blocks keep GatherMatmul.
-                manager.register_pass<ov::pass::MoeOpFusion>(32);
+                manager.register_pass<ov::pass::MoeOpFusion>();
                 manager.register_pass<ov::intel_gpu::FuseMoERouterScale>();
                 manager.register_pass<ov::intel_gpu::FuseMOESharedExpert>();
             }
