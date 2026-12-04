@@ -107,3 +107,11 @@ class TestTorchConvertModel(TestConvertModel):
         else:
             fw_outputs = model_obj(*[torch.from_numpy(i) for i in inputs])
         return flattenize_structure(fw_outputs)
+
+
+class TorchFP32ConvertModel(TestTorchConvertModel):
+    def get_compile_config(self, ie_device):
+        config = super().get_compile_config(ie_device)
+        if ie_device == "CPU" or (ie_device and ie_device.startswith("CPU.")):
+            config["INFERENCE_PRECISION_HINT"] = "f32"
+        return config

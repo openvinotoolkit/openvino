@@ -429,8 +429,6 @@ def is_verbose(argv, args=None):
 
 def _convert(cli_parser: argparse.ArgumentParser, args, python_api_used):
     start_time = datetime.datetime.now()
-    if is_verbose(None, args):
-        tracemalloc.start()
 
     simplified_ie_version = VersionChecker().get_ie_simplified_version()
     telemetry = init_ovc_telemetry()
@@ -451,6 +449,9 @@ def _convert(cli_parser: argparse.ArgumentParser, args, python_api_used):
         if isinstance(args['input_model'], (tuple, list)) and len(args['input_model']) == 1:
             args['input_model'] = args['input_model'][0]
     suggest_dynamo = False
+    trace_memory = is_verbose(None, args) and not tracemalloc.is_tracing()
+    if trace_memory:
+        tracemalloc.start()
     try:
         model_framework = None
         inp_model_is_object = input_model_is_object(args['input_model']) if python_api_used else False
@@ -547,7 +548,6 @@ def _convert(cli_parser: argparse.ArgumentParser, args, python_api_used):
             _, peak_size = tracemalloc.get_traced_memory()
             print("[ SUCCESS ] Peak memory consumption (includes only memory allocated in Python): {:.2f} MB. ".format(
                 peak_size / (1024 * 1024)))
-            tracemalloc.stop()
 
         return ov_model, argv
 
@@ -582,3 +582,6 @@ def _convert(cli_parser: argparse.ArgumentParser, args, python_api_used):
             raise e
         else:
             return None, argv
+    finally:
+        if trace_memory:
+            tracemalloc.stop()

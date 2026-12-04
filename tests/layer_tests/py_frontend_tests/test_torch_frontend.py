@@ -3081,6 +3081,18 @@ class TestConvertModelDynamo:
         with pytest.raises(Error, match="not contained in the exported shape"):
             convert_model(source_model(), input={"0": PartialShape([-1, 2])}, dynamo=True)
 
+    def test_exported_program_warns_when_captured_shapes_are_static(self):
+        from openvino import convert_model
+
+        class Model(torch.nn.Module):
+            def forward(self, x):
+                return x * 2
+
+        program = torch.export.export(Model(), (torch.ones(3, 2),))
+        with pytest.warns(UserWarning, match="preserves its captured shape constraints"):
+            converted = convert_model(program)
+        assert converted.input(0).get_partial_shape() == PartialShape([3, 2])
+
     def test_exported_program_retains_symbolic_dimensions(self):
         from openvino import convert_model, compile_model
 
@@ -3609,9 +3621,14 @@ class TestConvertModelDynamo:
         from openvino import compile_model, convert_model
         from openvino.frontend.pytorch.fx_decoder import TorchFXPythonDecoder
 
-        class Model(torch.nn.Module):
-            def forward(self, values):
-                return values["a-b"].sum() + values["a_b"].sum() + values["a_b_1"].sum()
+        if as_keyword:
+            class Model(torch.nn.Module):
+                def forward(self, *, values):
+                    return values["a-b"].sum() + values["a_b"].sum() + values["a_b_1"].sum()
+        else:
+            class Model(torch.nn.Module):
+                def forward(self, values):
+                    return values["a-b"].sum() + values["a_b"].sum() + values["a_b_1"].sum()
 
         model = Model()
         values = {key: torch.ones(size, 3) for key, size in zip(("a-b", "a_b", "a_b_1"), (3, 4, 5))}
@@ -3629,7 +3646,8 @@ class TestConvertModelDynamo:
         values[key] = torch.ones(7, 3)
         actual = compile_model(converted, "CPU", default_cfg)(
             {port_name: values[key].numpy() for port_name, key in zip(names, values)})[0]
-        np.testing.assert_array_equal(actual, model(values).numpy())
+        expected = model(values=values) if as_keyword else model(values)
+        np.testing.assert_array_equal(actual, expected.numpy())
 
     def test_nested_input_alias_rejects_changed_export_names(self, monkeypatch):
         from openvino import convert_model

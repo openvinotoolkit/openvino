@@ -237,6 +237,17 @@ def get_pytorch_decoder(model, example_inputs, args):
     if not isinstance(model, decoder_types):
         if is_exported:
             decoder = TorchFXPythonDecoder.from_exported_program(model, shared_memory=args.get("share_weights", True))
+            if args.get("input") is None and any(
+                isinstance(shape, PartialShape) and any(dim.is_static for dim in shape)
+                for shape in decoder.input_shapes
+            ):
+                warnings.warn(
+                    "Converting a supplied torch.export.ExportedProgram preserves its captured shape constraints. "
+                    "Dimensions exported without dynamic_shapes remain static; export with dynamic_shapes to allow "
+                    "varying input sizes.",
+                    UserWarning,
+                    stacklevel=3,
+                )
             if args.get("input") is not None and example_inputs is None:
                 _validate_exported_input_shapes(decoder, _input_specs_for_validation(args["input"]))
         elif use_dynamo:
@@ -264,7 +275,8 @@ def get_pytorch_decoder(model, example_inputs, args):
             if input_specs and any(spec.name for spec in input_specs):
                 input_names = [param.name for param in signature.parameters.values()
                                if param.kind in (inspect.Parameter.POSITIONAL_ONLY,
-                                                 inspect.Parameter.POSITIONAL_OR_KEYWORD)]
+                                                 inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                                                 inspect.Parameter.KEYWORD_ONLY)]
             if input_specs and not isinstance(inputs, dict):
                 if any(param.kind == inspect.Parameter.VAR_POSITIONAL for param in signature.parameters.values()):
                     positional_inputs = inputs if isinstance(inputs, (list, tuple)) else (inputs,)

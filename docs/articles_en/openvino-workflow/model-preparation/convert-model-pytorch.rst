@@ -201,6 +201,22 @@ Here is an example of how to convert a model obtained with ``torch.export``:
    exported_model = export(model, (torch.randn(1, 3, 224, 224),))
    ov_model = convert_model(exported_model)
 
+When converting a supplied ``ExportedProgram``, OpenVINO preserves the shape
+constraints captured by ``torch.export``. If the program was exported without
+``dynamic_shapes``, its input dimensions remain static at the captured sizes.
+To keep the batch dimension dynamic, declare it during export:
+
+.. code-block:: py
+   :force:
+
+   batch = torch.export.Dim("batch")
+   exported_model = export(
+       model,
+       (torch.randn(2, 3, 224, 224),),
+       dynamic_shapes=({0: batch},),
+   )
+   ov_model = convert_model(exported_model)
+
 Using the ``dynamo`` parameter
 ++++++++++++++++++++++++++++++
 
