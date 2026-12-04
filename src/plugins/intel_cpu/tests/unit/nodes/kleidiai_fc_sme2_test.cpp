@@ -324,10 +324,10 @@ TEST_F(KleidiAIFCSharedWeightsCacheTest, SharedWeightsRemainCorrectForUnfusedAnd
         const auto impl = info.at(ov::exec_model_info::IMPL_TYPE).as<std::string>();
         const auto names = info.at(ov::exec_model_info::ORIGINAL_NAMES).as<std::string>();
         if (names.find("unfused_mm") != std::string::npos) {
-            EXPECT_EQ(impl, "fullyconnected_kleidiai_sme2");
+            EXPECT_EQ(impl, "kleidiai_f32");
             verifiedSme2 = true;
         } else if (names.find("fused_mm") != std::string::npos || names.find("fused_relu") != std::string::npos) {
-            EXPECT_EQ(impl, "fullyconnected_acl");
+            EXPECT_EQ(impl, "acl_f32");
             verifiedAcl = true;
         }
     }
