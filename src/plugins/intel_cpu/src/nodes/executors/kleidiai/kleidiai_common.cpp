@@ -34,7 +34,9 @@
 #include "kai/ukernels/matmul/pack/kai_rhs_pack_kxn_f32p8x1biasf32_f32_f32_neon.h"
 
 // Headers for F32_I8_NEON_CHANNEL_SYM
+#include "kai/ukernels/matmul/matmul_clamp_f32_qai8dxp_qsi8cxp/kai_matmul_clamp_f32_qai8dxp1x4_qsi8cxp4x4_1x4_neon_dotprod.h"
 #include "kai/ukernels/matmul/matmul_clamp_f32_qai8dxp_qsi8cxp/kai_matmul_clamp_f32_qai8dxp1x8_qsi8cxp4x8_1x4_neon_dotprod.h"
+#include "kai/ukernels/matmul/matmul_clamp_f32_qai8dxp_qsi8cxp/kai_matmul_clamp_f32_qai8dxp4x4_qsi8cxp4x4_16x4_neon_dotprod.h"
 #include "kai/ukernels/matmul/matmul_clamp_f32_qai8dxp_qsi8cxp/kai_matmul_clamp_f32_qai8dxp4x8_qsi8cxp4x8_16x4_neon_i8mm.h"
 #include "kai/ukernels/matmul/matmul_clamp_f32_qai8dxp_qsi8cxp/kai_matmul_clamp_f32_qai8dxp_qsi8cxp_interface.h"
 #include "kai/ukernels/matmul/pack/kai_lhs_quant_pack_qai8dxp_f32.h"
@@ -42,20 +44,26 @@
 #include "kai/ukernels/matmul/pack/kai_rhs_pack_nxk_qsi8cxp_qsi8cx_neon.h"
 
 // Headers for F32_I4_NEON_CHANNEL_SYM
+#include "kai/ukernels/matmul/matmul_clamp_f32_qai8dxp_qsi4cxp/kai_matmul_clamp_f32_qai8dxp1x4_qsi4cxp4x4_1x4_neon_dotprod.h"
 #include "kai/ukernels/matmul/matmul_clamp_f32_qai8dxp_qsi4cxp/kai_matmul_clamp_f32_qai8dxp1x8_qsi4cxp8x8_1x8x32_neon_dotprod.h"
+#include "kai/ukernels/matmul/matmul_clamp_f32_qai8dxp_qsi4cxp/kai_matmul_clamp_f32_qai8dxp4x8_qsi4cxp4x4_16x4x32_neon_dotprod.h"
 #include "kai/ukernels/matmul/matmul_clamp_f32_qai8dxp_qsi4cxp/kai_matmul_clamp_f32_qai8dxp4x8_qsi4cxp8x8_8x8x32_neon_i8mm.h"
 #include "kai/ukernels/matmul/matmul_clamp_f32_qai8dxp_qsi4cxp/kai_matmul_clamp_f32_qai8dxp_qsi4cxp_interface.h"
 #include "kai/ukernels/matmul/pack/kai_rhs_pack_nxk_qsi4cxp_qs4cxs1s0.h"
 
 // Headers for F32_I4_NEON_GROUP_SYM
+#include "kai/ukernels/matmul/matmul_clamp_f32_qai8dxp_qsi4c32p/kai_matmul_clamp_f32_qai8dxp1x4_qsi4c32p8x4_1x8_neon_dotprod.h"
 #include "kai/ukernels/matmul/matmul_clamp_f32_qai8dxp_qsi4c32p/kai_matmul_clamp_f32_qai8dxp1x8_qsi4c32p8x8_1x8x32_neon_dotprod.h"
+#include "kai/ukernels/matmul/matmul_clamp_f32_qai8dxp_qsi4c32p/kai_matmul_clamp_f32_qai8dxp4x4_qsi4c32p8x4_4x8_neon_dotprod.h"
 #include "kai/ukernels/matmul/matmul_clamp_f32_qai8dxp_qsi4c32p/kai_matmul_clamp_f32_qai8dxp4x8_qsi4c32p8x8_4x8x32_neon_i8mm.h"
 #include "kai/ukernels/matmul/matmul_clamp_f32_qai8dxp_qsi4c32p/kai_matmul_clamp_f32_qai8dxp_qsi4c32p_interface.h"
 #include "kai/ukernels/matmul/pack/kai_rhs_pack_kxn_qsi4c32p_qsu4c32s1s0.h"
 #include "kai/ukernels/matmul/pack/kai_rhs_pack_nxk_qsi4c32p_qsu4c32s1s0.h"
 
 // Headers for F32_I4_NEON_GROUP_ASYM
+#include "kai/ukernels/matmul/matmul_clamp_f32_qsi8d32p_qai4c32p/kai_matmul_clamp_f32_qsi8d32p1x4_qai4c32p4x4_1x4_neon_dotprod.h"
 #include "kai/ukernels/matmul/matmul_clamp_f32_qsi8d32p_qai4c32p/kai_matmul_clamp_f32_qsi8d32p1x8_qai4c32p4x8_1x4_neon_dotprod.h"
+#include "kai/ukernels/matmul/matmul_clamp_f32_qsi8d32p_qai4c32p/kai_matmul_clamp_f32_qsi8d32p4x4_qai4c32p4x4_8x4_neon_dotprod.h"
 #include "kai/ukernels/matmul/matmul_clamp_f32_qsi8d32p_qai4c32p/kai_matmul_clamp_f32_qsi8d32p4x8_qai4c32p4x8_8x4_neon_i8mm.h"
 #include "kai/ukernels/matmul/matmul_clamp_f32_qsi8d32p_qai4c32p/kai_matmul_clamp_f32_qsi8d32p_qai4c32p_interface.h"
 #include "kai/ukernels/matmul/pack/kai_lhs_quant_pack_qsi8d32pscalef32_f32_neon.h"
@@ -196,7 +204,7 @@ private:
     using uKernelInterfaceType = kai_matmul_clamp_f16_qsi8d32p_qai4c32p_ukernel;
 
     // GEMV kernel (mr = 1): used when M = 1 or I8MM is unavailable
-    static constexpr uKernelInterfaceType dotprodInterface{
+    static constexpr uKernelInterfaceType dotprod_gemv_4x8{
         kai_get_m_step_matmul_clamp_f16_qsi8d32p1x8_qai4c32p4x8_1x4_neon_dotprod,
         kai_get_n_step_matmul_clamp_f16_qsi8d32p1x8_qai4c32p4x8_1x4_neon_dotprod,
         kai_get_mr_matmul_clamp_f16_qsi8d32p1x8_qai4c32p4x8_1x4_neon_dotprod,
@@ -210,7 +218,7 @@ private:
         kai_run_matmul_clamp_f16_qsi8d32p1x8_qai4c32p4x8_1x4_neon_dotprod};
 
     // use i8mm GEMM kernel when M > 1 and i8mm is available
-    static constexpr uKernelInterfaceType i8mmInterface{
+    static constexpr uKernelInterfaceType i8mm_gemm_4x8{
         kai_get_m_step_matmul_clamp_f16_qsi8d32p4x8_qai4c32p4x8_8x4_neon_i8mm,
         kai_get_n_step_matmul_clamp_f16_qsi8d32p4x8_qai4c32p4x8_8x4_neon_i8mm,
         kai_get_mr_matmul_clamp_f16_qsi8d32p4x8_qai4c32p4x8_8x4_neon_i8mm,
@@ -226,19 +234,19 @@ private:
     size_t group_size = 0;
 
     static const uKernelInterfaceType& getuKernelInterface(size_t M) {
-        return (M > 1 && hasArmISASupport(ArmISA::I8MM)) ? i8mmInterface : dotprodInterface;
+        return (M > 1 && hasArmISASupport(ArmISA::I8MM)) ? i8mm_gemm_4x8 : dotprod_gemv_4x8;
     }
 
 public:
     uKernel(size_t N, size_t K, const MemoryArgs& memory, MemoryPtr& rhsPackedMem, MemoryPtr& lhsPackedMem)
         : uKernelBase(N, K, memory, rhsPackedMem, lhsPackedMem) {
         // packing params should be same across both kernels
-        OPENVINO_ASSERT(dotprodInterface.get_nr() == i8mmInterface.get_nr());
-        nr = dotprodInterface.get_nr();
-        OPENVINO_ASSERT(dotprodInterface.get_kr() == i8mmInterface.get_kr());
-        kr = dotprodInterface.get_kr();
-        OPENVINO_ASSERT(dotprodInterface.get_sr() == i8mmInterface.get_sr());
-        sr = dotprodInterface.get_sr();
+        OPENVINO_ASSERT(dotprod_gemv_4x8.get_nr() == i8mm_gemm_4x8.get_nr());
+        nr = dotprod_gemv_4x8.get_nr();
+        OPENVINO_ASSERT(dotprod_gemv_4x8.get_kr() == i8mm_gemm_4x8.get_kr());
+        kr = dotprod_gemv_4x8.get_kr();
+        OPENVINO_ASSERT(dotprod_gemv_4x8.get_sr() == i8mm_gemm_4x8.get_sr());
+        sr = dotprod_gemv_4x8.get_sr();
 
         const auto scalesDims = memory.at(ARG_WEI | ARG_ATTR_SCALES)->getDesc().getShape().getDims();
         this->group_size = K / scalesDims[1];
@@ -420,7 +428,7 @@ private:
     using uKernelInterfaceType = kai_matmul_clamp_f16_qsi8d32p_qai4c32p_ukernel;
 
     // GEMV kernel (mr = 1): used when M = 1 or I8MM is unavailable
-    static constexpr uKernelInterfaceType dotprodInterface{
+    static constexpr uKernelInterfaceType dotprod_gemv_4x8{
         kai_get_m_step_matmul_clamp_f16_qsi8d32p1x8_qai4c32p4x8_1x4_neon_dotprod,
         kai_get_n_step_matmul_clamp_f16_qsi8d32p1x8_qai4c32p4x8_1x4_neon_dotprod,
         kai_get_mr_matmul_clamp_f16_qsi8d32p1x8_qai4c32p4x8_1x4_neon_dotprod,
@@ -434,7 +442,7 @@ private:
         kai_run_matmul_clamp_f16_qsi8d32p1x8_qai4c32p4x8_1x4_neon_dotprod};
 
     // use i8mm GEMM kernel when M > 1 and i8mm is available
-    static constexpr uKernelInterfaceType i8mmInterface{
+    static constexpr uKernelInterfaceType i8mm_gemm_4x8{
         kai_get_m_step_matmul_clamp_f16_qsi8d32p4x8_qai4c32p4x8_8x4_neon_i8mm,
         kai_get_n_step_matmul_clamp_f16_qsi8d32p4x8_qai4c32p4x8_8x4_neon_i8mm,
         kai_get_mr_matmul_clamp_f16_qsi8d32p4x8_qai4c32p4x8_8x4_neon_i8mm,
@@ -450,19 +458,19 @@ private:
     size_t group_size = 0;
 
     static const uKernelInterfaceType& getuKernelInterface(size_t M) {
-        return (M > 1 && hasArmISASupport(ArmISA::I8MM)) ? i8mmInterface : dotprodInterface;
+        return (M > 1 && hasArmISASupport(ArmISA::I8MM)) ? i8mm_gemm_4x8 : dotprod_gemv_4x8;
     }
 
 public:
     uKernel(size_t N, size_t K, const MemoryArgs& memory, MemoryPtr& rhsPackedMem, MemoryPtr& lhsPackedMem)
         : uKernelBase(N, K, memory, rhsPackedMem, lhsPackedMem) {
         // packing params should be same across both kernels
-        OPENVINO_ASSERT(dotprodInterface.get_nr() == i8mmInterface.get_nr());
-        nr = dotprodInterface.get_nr();
-        OPENVINO_ASSERT(dotprodInterface.get_kr() == i8mmInterface.get_kr());
-        kr = dotprodInterface.get_kr();
-        OPENVINO_ASSERT(dotprodInterface.get_sr() == i8mmInterface.get_sr());
-        sr = dotprodInterface.get_sr();
+        OPENVINO_ASSERT(dotprod_gemv_4x8.get_nr() == i8mm_gemm_4x8.get_nr());
+        nr = dotprod_gemv_4x8.get_nr();
+        OPENVINO_ASSERT(dotprod_gemv_4x8.get_kr() == i8mm_gemm_4x8.get_kr());
+        kr = dotprod_gemv_4x8.get_kr();
+        OPENVINO_ASSERT(dotprod_gemv_4x8.get_sr() == i8mm_gemm_4x8.get_sr());
+        sr = dotprod_gemv_4x8.get_sr();
 
         const auto scalesDims = memory.at(ARG_WEI | ARG_ATTR_SCALES)->getDesc().getShape().getDims();
         this->group_size = K / scalesDims[1];
@@ -621,7 +629,7 @@ public:
 template <>
 class uKernel<KAIKernelTag::F32_NEON_MLA> : public uKernelBase {
 private:
-    static constexpr kai_matmul_clamp_f32_f32_f32p_ukernel uKernelInterface{
+    static constexpr kai_matmul_clamp_f32_f32_f32p_ukernel mla_gemm_8x1{
         kai_get_m_step_matmul_clamp_f32_f32_f32p8x1biasf32_6x8x4_neon_mla,
         kai_get_n_step_matmul_clamp_f32_f32_f32p8x1biasf32_6x8x4_neon_mla,
         kai_get_nr_matmul_clamp_f32_f32_f32p8x1biasf32_6x8x4_neon_mla,
@@ -657,9 +665,9 @@ public:
         std::vector<float> biasTemporaryMem, scaleTemporaryMem;
         float* biasPtr = getBiasAsFloat(biasTemporaryMem);
 
-        size_t nr = uKernelInterface.get_nr();
-        size_t kr = uKernelInterface.get_kr();
-        size_t sr = uKernelInterface.get_sr();
+        size_t nr = mla_gemm_8x1.get_nr();
+        size_t kr = mla_gemm_8x1.get_kr();
+        size_t sr = mla_gemm_8x1.get_sr();
 
         auto* rhs = static_cast<float*>(weightsMemory->getData());
         // KleidiAI provides only a KxN packer for this kernel; NxK weights are transposed to KxN first.
@@ -695,15 +703,15 @@ public:
     }
 
     [[nodiscard]] size_t get_MStep([[maybe_unused]] size_t m) const override {
-        return uKernelInterface.get_m_step();
+        return mla_gemm_8x1.get_m_step();
     }
 
     void execute(const ov::intel_cpu::CpuParallelPtr& cpu_parallel, ov::intel_cpu::Dim M) override {
         const auto& srcMem = memory.at(ARG_SRC);
         const auto& dstMem = memory.at(ARG_DST);
-        size_t BLOCK_SIZE = uKernelInterface.get_n_step();
+        size_t BLOCK_SIZE = mla_gemm_8x1.get_n_step();
 
-        const auto& _ukernel = uKernelInterface;
+        const auto& _ukernel = mla_gemm_8x1;
         size_t n_blocks = (N + BLOCK_SIZE - 1) / BLOCK_SIZE;
         auto* rhs_packed = static_cast<float*>(rhsPackedMem->getData());
         const size_t dst_stride_row = N * sizeof(float);
@@ -740,7 +748,7 @@ public:
 template <>
 class uKernel<KAIKernelTag::F16_NEON_MLA> : public uKernelBase {
 private:
-    static constexpr kai_matmul_clamp_f16_f16_f16p_ukernel uKernelInterface{
+    static constexpr kai_matmul_clamp_f16_f16_f16p_ukernel mla_gemm_16x1{
         kai_get_m_step_matmul_clamp_f16_f16_f16p16x1biasf16_6x16x8_neon_mla,
         kai_get_n_step_matmul_clamp_f16_f16_f16p16x1biasf16_6x16x8_neon_mla,
         kai_get_nr_matmul_clamp_f16_f16_f16p16x1biasf16_6x16x8_neon_mla,
@@ -792,9 +800,9 @@ public:
         kai_run_rhs_pack_kxn_f16p16x1biasf16_f16_f16_neon(1,
                                                           N,
                                                           K,
-                                                          uKernelInterface.get_nr(),
-                                                          uKernelInterface.get_kr(),
-                                                          uKernelInterface.get_sr(),
+                                                          mla_gemm_16x1.get_nr(),
+                                                          mla_gemm_16x1.get_kr(),
+                                                          mla_gemm_16x1.get_sr(),
                                                           N * sizeof(float16_t),
                                                           rhs,
                                                           bias.data(),
@@ -809,13 +817,13 @@ public:
     }
 
     [[nodiscard]] size_t get_MStep([[maybe_unused]] size_t m) const override {
-        return uKernelInterface.get_m_step();
+        return mla_gemm_16x1.get_m_step();
     }
 
     void execute(const ov::intel_cpu::CpuParallelPtr& cpu_parallel, ov::intel_cpu::Dim M) override {
         const auto& srcMem = memory.at(ARG_SRC);
         const auto& dstMem = memory.at(ARG_DST);
-        const size_t n_step = uKernelInterface.get_n_step();
+        const size_t n_step = mla_gemm_16x1.get_n_step();
         const size_t n_blocks = (N + n_step - 1) / n_step;
         const auto* rhs_packed = rhsPackedMem->getDataAs<const uint8_t>();
         const auto* lhs = srcMem->getDataAs<const float16_t>();
@@ -827,20 +835,20 @@ public:
         cpu_parallel->parallel_for(n_blocks, [&](size_t n_block) {
             const size_t n_start = n_block * n_step;
             const size_t n_block_size = std::min(n_step, N - n_start);
-            const size_t rhs_packed_offset = uKernelInterface.get_rhs_packed_offset(n_start, K);
-            const size_t dst_offset = uKernelInterface.get_dst_offset(0, n_start, dst_stride_row);
+            const size_t rhs_packed_offset = mla_gemm_16x1.get_rhs_packed_offset(n_start, K);
+            const size_t dst_offset = mla_gemm_16x1.get_dst_offset(0, n_start, dst_stride_row);
 
-            uKernelInterface.run_matmul(M,
-                                        n_block_size,
-                                        K,
-                                        lhs,
-                                        lhs_stride,
-                                        rhs_packed + rhs_packed_offset,
-                                        dst + dst_offset / sizeof(float16_t),
-                                        dst_stride_row,
-                                        dst_stride_col,
-                                        -65504.0F,
-                                        65504.0F);
+            mla_gemm_16x1.run_matmul(M,
+                                     n_block_size,
+                                     K,
+                                     lhs,
+                                     lhs_stride,
+                                     rhs_packed + rhs_packed_offset,
+                                     dst + dst_offset / sizeof(float16_t),
+                                     dst_stride_row,
+                                     dst_stride_col,
+                                     -65504.0F,
+                                     65504.0F);
         });
     }
 };
@@ -849,9 +857,10 @@ template <>
 class uKernel<KAIKernelTag::F32_I8_NEON_CHANNEL_SYM> : public uKernelBase {
 private:
     size_t nr, kr, sr;
+    const bool hasI8mm = hasArmISASupport(ArmISA::I8MM);
     using uKernelInterfaceType = kai_matmul_clamp_f32_qai8dxp_qsi8cxp_ukernel;
 
-    static constexpr uKernelInterfaceType dotprodInterface{
+    static constexpr uKernelInterfaceType dotprod_gemv_4x8{
         kai_get_m_step_matmul_clamp_f32_qai8dxp1x8_qsi8cxp4x8_1x4_neon_dotprod,
         kai_get_n_step_matmul_clamp_f32_qai8dxp1x8_qsi8cxp4x8_1x4_neon_dotprod,
         kai_get_mr_matmul_clamp_f32_qai8dxp1x8_qsi8cxp4x8_1x4_neon_dotprod,
@@ -864,7 +873,7 @@ private:
         kai_get_dst_size_matmul_clamp_f32_qai8dxp1x8_qsi8cxp4x8_1x4_neon_dotprod,
         kai_run_matmul_clamp_f32_qai8dxp1x8_qsi8cxp4x8_1x4_neon_dotprod};
 
-    static constexpr uKernelInterfaceType i8mmInterface{
+    static constexpr uKernelInterfaceType i8mm_gemm_4x8{
         kai_get_m_step_matmul_clamp_f32_qai8dxp4x8_qsi8cxp4x8_16x4_neon_i8mm,
         kai_get_n_step_matmul_clamp_f32_qai8dxp4x8_qsi8cxp4x8_16x4_neon_i8mm,
         kai_get_mr_matmul_clamp_f32_qai8dxp4x8_qsi8cxp4x8_16x4_neon_i8mm,
@@ -877,20 +886,51 @@ private:
         kai_get_dst_size_matmul_clamp_f32_qai8dxp4x8_qsi8cxp4x8_16x4_neon_i8mm,
         kai_run_matmul_clamp_f32_qai8dxp4x8_qsi8cxp4x8_16x4_neon_i8mm};
 
-    static const uKernelInterfaceType& getuKernelInterface(size_t M) {
-        return (M > 1 && hasArmISASupport(ArmISA::I8MM)) ? i8mmInterface : dotprodInterface;
+    static constexpr uKernelInterfaceType dotprod_gemv_4x4{
+        kai_get_m_step_matmul_clamp_f32_qai8dxp1x4_qsi8cxp4x4_1x4_neon_dotprod,
+        kai_get_n_step_matmul_clamp_f32_qai8dxp1x4_qsi8cxp4x4_1x4_neon_dotprod,
+        kai_get_mr_matmul_clamp_f32_qai8dxp1x4_qsi8cxp4x4_1x4_neon_dotprod,
+        kai_get_nr_matmul_clamp_f32_qai8dxp1x4_qsi8cxp4x4_1x4_neon_dotprod,
+        kai_get_kr_matmul_clamp_f32_qai8dxp1x4_qsi8cxp4x4_1x4_neon_dotprod,
+        kai_get_sr_matmul_clamp_f32_qai8dxp1x4_qsi8cxp4x4_1x4_neon_dotprod,
+        kai_get_lhs_packed_offset_matmul_clamp_f32_qai8dxp1x4_qsi8cxp4x4_1x4_neon_dotprod,
+        kai_get_rhs_packed_offset_matmul_clamp_f32_qai8dxp1x4_qsi8cxp4x4_1x4_neon_dotprod,
+        kai_get_dst_offset_matmul_clamp_f32_qai8dxp1x4_qsi8cxp4x4_1x4_neon_dotprod,
+        kai_get_dst_size_matmul_clamp_f32_qai8dxp1x4_qsi8cxp4x4_1x4_neon_dotprod,
+        kai_run_matmul_clamp_f32_qai8dxp1x4_qsi8cxp4x4_1x4_neon_dotprod};
+
+    static constexpr uKernelInterfaceType dotprod_gemm_4x4{
+        kai_get_m_step_matmul_clamp_f32_qai8dxp4x4_qsi8cxp4x4_16x4_neon_dotprod,
+        kai_get_n_step_matmul_clamp_f32_qai8dxp4x4_qsi8cxp4x4_16x4_neon_dotprod,
+        kai_get_mr_matmul_clamp_f32_qai8dxp4x4_qsi8cxp4x4_16x4_neon_dotprod,
+        kai_get_nr_matmul_clamp_f32_qai8dxp4x4_qsi8cxp4x4_16x4_neon_dotprod,
+        kai_get_kr_matmul_clamp_f32_qai8dxp4x4_qsi8cxp4x4_16x4_neon_dotprod,
+        kai_get_sr_matmul_clamp_f32_qai8dxp4x4_qsi8cxp4x4_16x4_neon_dotprod,
+        kai_get_lhs_packed_offset_matmul_clamp_f32_qai8dxp4x4_qsi8cxp4x4_16x4_neon_dotprod,
+        kai_get_rhs_packed_offset_matmul_clamp_f32_qai8dxp4x4_qsi8cxp4x4_16x4_neon_dotprod,
+        kai_get_dst_offset_matmul_clamp_f32_qai8dxp4x4_qsi8cxp4x4_16x4_neon_dotprod,
+        kai_get_dst_size_matmul_clamp_f32_qai8dxp4x4_qsi8cxp4x4_16x4_neon_dotprod,
+        kai_run_matmul_clamp_f32_qai8dxp4x4_qsi8cxp4x4_16x4_neon_dotprod};
+
+    [[nodiscard]] const uKernelInterfaceType& getuKernelInterface(size_t M) const {
+        if (hasI8mm) {
+            return M > 1 ? i8mm_gemm_4x8 : dotprod_gemv_4x8;
+        }
+        return M > 1 ? dotprod_gemm_4x4 : dotprod_gemv_4x4;
     }
 
 public:
     uKernel(size_t N, size_t K, const MemoryArgs& memory, MemoryPtr& rhsPackedMem, MemoryPtr& lhsPackedMem)
         : uKernelBase(N, K, memory, rhsPackedMem, lhsPackedMem) {
         // packing params should be same across both kernels
-        OPENVINO_ASSERT(dotprodInterface.get_nr() == i8mmInterface.get_nr());
-        nr = dotprodInterface.get_nr();
-        OPENVINO_ASSERT(dotprodInterface.get_kr() == i8mmInterface.get_kr());
-        kr = dotprodInterface.get_kr();
-        OPENVINO_ASSERT(dotprodInterface.get_sr() == i8mmInterface.get_sr());
-        sr = dotprodInterface.get_sr();
+        const auto& gemv = getuKernelInterface(1);
+        const auto& gemm = getuKernelInterface(2);
+        OPENVINO_ASSERT(gemv.get_nr() == gemm.get_nr());
+        nr = gemv.get_nr();
+        OPENVINO_ASSERT(gemv.get_kr() == gemm.get_kr());
+        kr = gemv.get_kr();
+        OPENVINO_ASSERT(gemv.get_sr() == gemm.get_sr());
+        sr = gemv.get_sr();
     }
 
     size_t get_RHSPackedSize() override {
@@ -1012,7 +1052,7 @@ private:
     size_t nr, kr, sr;
     using uKernelInterfaceType = kai_matmul_clamp_f16_qai8dxp_qsi8cxp_ukernel;
 
-    static constexpr uKernelInterfaceType dotprodInterface{
+    static constexpr uKernelInterfaceType dotprod_gemv_4x8{
         kai_get_m_step_matmul_clamp_f16_qai8dxp1x8_qsi8cxp4x8_1x4_neon_dotprod,
         kai_get_n_step_matmul_clamp_f16_qai8dxp1x8_qsi8cxp4x8_1x4_neon_dotprod,
         kai_get_mr_matmul_clamp_f16_qai8dxp1x8_qsi8cxp4x8_1x4_neon_dotprod,
@@ -1025,7 +1065,7 @@ private:
         kai_get_dst_size_matmul_clamp_f16_qai8dxp1x8_qsi8cxp4x8_1x4_neon_dotprod,
         kai_run_matmul_clamp_f16_qai8dxp1x8_qsi8cxp4x8_1x4_neon_dotprod};
 
-    static constexpr uKernelInterfaceType i8mmInterface{
+    static constexpr uKernelInterfaceType i8mm_gemm_4x8{
         kai_get_m_step_matmul_clamp_f16_qai8dxp4x8_qsi8cxp4x8_16x4_neon_i8mm,
         kai_get_n_step_matmul_clamp_f16_qai8dxp4x8_qsi8cxp4x8_16x4_neon_i8mm,
         kai_get_mr_matmul_clamp_f16_qai8dxp4x8_qsi8cxp4x8_16x4_neon_i8mm,
@@ -1039,19 +1079,19 @@ private:
         kai_run_matmul_clamp_f16_qai8dxp4x8_qsi8cxp4x8_16x4_neon_i8mm};
 
     static const uKernelInterfaceType& getuKernelInterface(size_t M) {
-        return (M > 1 && hasArmISASupport(ArmISA::I8MM)) ? i8mmInterface : dotprodInterface;
+        return (M > 1 && hasArmISASupport(ArmISA::I8MM)) ? i8mm_gemm_4x8 : dotprod_gemv_4x8;
     }
 
 public:
     uKernel(size_t N, size_t K, const MemoryArgs& memory, MemoryPtr& rhsPackedMem, MemoryPtr& lhsPackedMem)
         : uKernelBase(N, K, memory, rhsPackedMem, lhsPackedMem) {
         // packing params should be same across both kernels
-        OPENVINO_ASSERT(dotprodInterface.get_nr() == i8mmInterface.get_nr());
-        nr = dotprodInterface.get_nr();
-        OPENVINO_ASSERT(dotprodInterface.get_kr() == i8mmInterface.get_kr());
-        kr = dotprodInterface.get_kr();
-        OPENVINO_ASSERT(dotprodInterface.get_sr() == i8mmInterface.get_sr());
-        sr = dotprodInterface.get_sr();
+        OPENVINO_ASSERT(dotprod_gemv_4x8.get_nr() == i8mm_gemm_4x8.get_nr());
+        nr = dotprod_gemv_4x8.get_nr();
+        OPENVINO_ASSERT(dotprod_gemv_4x8.get_kr() == i8mm_gemm_4x8.get_kr());
+        kr = dotprod_gemv_4x8.get_kr();
+        OPENVINO_ASSERT(dotprod_gemv_4x8.get_sr() == i8mm_gemm_4x8.get_sr());
+        sr = dotprod_gemv_4x8.get_sr();
     }
 
     size_t get_RHSPackedSize() override {
@@ -1176,9 +1216,10 @@ template <>
 class uKernel<KAIKernelTag::F32_I4_NEON_CHANNEL_SYM> : public uKernelBase {
 private:
     size_t nr, kr, sr;
+    const bool hasI8mm = hasArmISASupport(ArmISA::I8MM);
     using uKernelInterfaceType = kai_matmul_clamp_f32_qai8dxp_qsi4cxp_ukernel;
 
-    static constexpr uKernelInterfaceType dotprodInterface{
+    static constexpr uKernelInterfaceType dotprod_gemv_8x8{
         kai_get_m_step_matmul_clamp_f32_qai8dxp1x8_qsi4cxp8x8_1x8x32_neon_dotprod,
         kai_get_n_step_matmul_clamp_f32_qai8dxp1x8_qsi4cxp8x8_1x8x32_neon_dotprod,
         kai_get_mr_matmul_clamp_f32_qai8dxp1x8_qsi4cxp8x8_1x8x32_neon_dotprod,
@@ -1191,7 +1232,7 @@ private:
         kai_get_dst_size_matmul_clamp_f32_qai8dxp1x8_qsi4cxp8x8_1x8x32_neon_dotprod,
         kai_run_matmul_clamp_f32_qai8dxp1x8_qsi4cxp8x8_1x8x32_neon_dotprod};
 
-    static constexpr uKernelInterfaceType i8mmInterface{
+    static constexpr uKernelInterfaceType i8mm_gemm_8x8{
         kai_get_m_step_matmul_clamp_f32_qai8dxp4x8_qsi4cxp8x8_8x8x32_neon_i8mm,
         kai_get_n_step_matmul_clamp_f32_qai8dxp4x8_qsi4cxp8x8_8x8x32_neon_i8mm,
         kai_get_mr_matmul_clamp_f32_qai8dxp4x8_qsi4cxp8x8_8x8x32_neon_i8mm,
@@ -1204,20 +1245,51 @@ private:
         kai_get_dst_size_matmul_clamp_f32_qai8dxp4x8_qsi4cxp8x8_8x8x32_neon_i8mm,
         kai_run_matmul_clamp_f32_qai8dxp4x8_qsi4cxp8x8_8x8x32_neon_i8mm};
 
-    static const uKernelInterfaceType& getuKernelInterface(size_t M) {
-        return (M > 1 && hasArmISASupport(ArmISA::I8MM)) ? i8mmInterface : dotprodInterface;
+    static constexpr uKernelInterfaceType dotprod_gemv_4x4{
+        kai_get_m_step_matmul_clamp_f32_qai8dxp1x4_qsi4cxp4x4_1x4_neon_dotprod,
+        kai_get_n_step_matmul_clamp_f32_qai8dxp1x4_qsi4cxp4x4_1x4_neon_dotprod,
+        kai_get_mr_matmul_clamp_f32_qai8dxp1x4_qsi4cxp4x4_1x4_neon_dotprod,
+        kai_get_nr_matmul_clamp_f32_qai8dxp1x4_qsi4cxp4x4_1x4_neon_dotprod,
+        kai_get_kr_matmul_clamp_f32_qai8dxp1x4_qsi4cxp4x4_1x4_neon_dotprod,
+        kai_get_sr_matmul_clamp_f32_qai8dxp1x4_qsi4cxp4x4_1x4_neon_dotprod,
+        kai_get_lhs_packed_offset_matmul_clamp_f32_qai8dxp1x4_qsi4cxp4x4_1x4_neon_dotprod,
+        kai_get_rhs_packed_offset_matmul_clamp_f32_qai8dxp1x4_qsi4cxp4x4_1x4_neon_dotprod,
+        kai_get_dst_offset_matmul_clamp_f32_qai8dxp1x4_qsi4cxp4x4_1x4_neon_dotprod,
+        kai_get_dst_size_matmul_clamp_f32_qai8dxp1x4_qsi4cxp4x4_1x4_neon_dotprod,
+        kai_run_matmul_clamp_f32_qai8dxp1x4_qsi4cxp4x4_1x4_neon_dotprod};
+
+    static constexpr uKernelInterfaceType dotprod_gemm_4x4{
+        kai_get_m_step_matmul_clamp_f32_qai8dxp4x8_qsi4cxp4x4_16x4x32_neon_dotprod,
+        kai_get_n_step_matmul_clamp_f32_qai8dxp4x8_qsi4cxp4x4_16x4x32_neon_dotprod,
+        kai_get_mr_matmul_clamp_f32_qai8dxp4x8_qsi4cxp4x4_16x4x32_neon_dotprod,
+        kai_get_nr_matmul_clamp_f32_qai8dxp4x8_qsi4cxp4x4_16x4x32_neon_dotprod,
+        kai_get_kr_matmul_clamp_f32_qai8dxp4x8_qsi4cxp4x4_16x4x32_neon_dotprod,
+        kai_get_sr_matmul_clamp_f32_qai8dxp4x8_qsi4cxp4x4_16x4x32_neon_dotprod,
+        kai_get_lhs_packed_offset_matmul_clamp_f32_qai8dxp4x8_qsi4cxp4x4_16x4x32_neon_dotprod,
+        kai_get_rhs_packed_offset_matmul_clamp_f32_qai8dxp4x8_qsi4cxp4x4_16x4x32_neon_dotprod,
+        kai_get_dst_offset_matmul_clamp_f32_qai8dxp4x8_qsi4cxp4x4_16x4x32_neon_dotprod,
+        kai_get_dst_size_matmul_clamp_f32_qai8dxp4x8_qsi4cxp4x4_16x4x32_neon_dotprod,
+        kai_run_matmul_clamp_f32_qai8dxp4x8_qsi4cxp4x4_16x4x32_neon_dotprod};
+
+    [[nodiscard]] const uKernelInterfaceType& getuKernelInterface(size_t M) const {
+        if (hasI8mm) {
+            return M > 1 ? i8mm_gemm_8x8 : dotprod_gemv_8x8;
+        }
+        return M > 1 ? dotprod_gemm_4x4 : dotprod_gemv_4x4;
     }
 
 public:
     uKernel(size_t N, size_t K, const MemoryArgs& memory, MemoryPtr& rhsPackedMem, MemoryPtr& lhsPackedMem)
         : uKernelBase(N, K, memory, rhsPackedMem, lhsPackedMem) {
         // packing params should be same across both kernels
-        OPENVINO_ASSERT(dotprodInterface.get_nr() == i8mmInterface.get_nr());
-        nr = dotprodInterface.get_nr();
-        OPENVINO_ASSERT(dotprodInterface.get_kr() == i8mmInterface.get_kr());
-        kr = dotprodInterface.get_kr();
-        OPENVINO_ASSERT(dotprodInterface.get_sr() == i8mmInterface.get_sr());
-        sr = dotprodInterface.get_sr();
+        const auto& gemv = getuKernelInterface(1);
+        const auto& gemm = getuKernelInterface(2);
+        OPENVINO_ASSERT(gemv.get_nr() == gemm.get_nr());
+        nr = gemv.get_nr();
+        OPENVINO_ASSERT(gemv.get_kr() == gemm.get_kr());
+        kr = gemv.get_kr();
+        OPENVINO_ASSERT(gemv.get_sr() == gemm.get_sr());
+        sr = gemv.get_sr();
     }
 
     size_t get_RHSPackedSize() override {
@@ -1366,7 +1438,7 @@ private:
     size_t nr, kr, sr;
     using uKernelInterfaceType = kai_matmul_clamp_f16_qai8dxp_qsi4cxp_ukernel;
 
-    static constexpr uKernelInterfaceType dotprodInterface{
+    static constexpr uKernelInterfaceType dotprod_gemv_4x8{
         kai_get_m_step_matmul_clamp_f16_qai8dxp1x8_qsi4cxp4x8_1x4_neon_dotprod,
         kai_get_n_step_matmul_clamp_f16_qai8dxp1x8_qsi4cxp4x8_1x4_neon_dotprod,
         kai_get_mr_matmul_clamp_f16_qai8dxp1x8_qsi4cxp4x8_1x4_neon_dotprod,
@@ -1379,7 +1451,7 @@ private:
         kai_get_dst_size_matmul_clamp_f16_qai8dxp1x8_qsi4cxp4x8_1x4_neon_dotprod,
         kai_run_matmul_clamp_f16_qai8dxp1x8_qsi4cxp4x8_1x4_neon_dotprod};
 
-    static constexpr uKernelInterfaceType i8mmInterface{
+    static constexpr uKernelInterfaceType i8mm_gemm_4x8{
         kai_get_m_step_matmul_clamp_f16_qai8dxp4x8_qsi4cxp4x8_16x4_neon_i8mm,
         kai_get_n_step_matmul_clamp_f16_qai8dxp4x8_qsi4cxp4x8_16x4_neon_i8mm,
         kai_get_mr_matmul_clamp_f16_qai8dxp4x8_qsi4cxp4x8_16x4_neon_i8mm,
@@ -1393,19 +1465,19 @@ private:
         kai_run_matmul_clamp_f16_qai8dxp4x8_qsi4cxp4x8_16x4_neon_i8mm};
 
     static const uKernelInterfaceType& getuKernelInterface(size_t M) {
-        return (M > 1 && hasArmISASupport(ArmISA::I8MM)) ? i8mmInterface : dotprodInterface;
+        return (M > 1 && hasArmISASupport(ArmISA::I8MM)) ? i8mm_gemm_4x8 : dotprod_gemv_4x8;
     }
 
 public:
     uKernel(size_t N, size_t K, const MemoryArgs& memory, MemoryPtr& rhsPackedMem, MemoryPtr& lhsPackedMem)
         : uKernelBase(N, K, memory, rhsPackedMem, lhsPackedMem) {
         // packing params should be same across both kernels
-        OPENVINO_ASSERT(dotprodInterface.get_nr() == i8mmInterface.get_nr());
-        nr = dotprodInterface.get_nr();
-        OPENVINO_ASSERT(dotprodInterface.get_kr() == i8mmInterface.get_kr());
-        kr = dotprodInterface.get_kr();
-        OPENVINO_ASSERT(dotprodInterface.get_sr() == i8mmInterface.get_sr());
-        sr = dotprodInterface.get_sr();
+        OPENVINO_ASSERT(dotprod_gemv_4x8.get_nr() == i8mm_gemm_4x8.get_nr());
+        nr = dotprod_gemv_4x8.get_nr();
+        OPENVINO_ASSERT(dotprod_gemv_4x8.get_kr() == i8mm_gemm_4x8.get_kr());
+        kr = dotprod_gemv_4x8.get_kr();
+        OPENVINO_ASSERT(dotprod_gemv_4x8.get_sr() == i8mm_gemm_4x8.get_sr());
+        sr = dotprod_gemv_4x8.get_sr();
     }
 
     size_t get_RHSPackedSize() override {
@@ -1557,9 +1629,10 @@ template <>
 class uKernel<KAIKernelTag::F32_I4_NEON_GROUP_SYM> : public uKernelBase {
 private:
     size_t nr, kr, sr;
+    const bool hasI8mm = hasArmISASupport(ArmISA::I8MM);
     using uKernelInterfaceType = kai_matmul_clamp_f32_qai8dxp_qsi4c32p_ukernel;
 
-    static constexpr uKernelInterfaceType dotprodInterface{
+    static constexpr uKernelInterfaceType dotprod_gemv_8x8{
         kai_get_m_step_matmul_clamp_f32_qai8dxp1x8_qsi4c32p8x8_1x8x32_neon_dotprod,
         kai_get_n_step_matmul_clamp_f32_qai8dxp1x8_qsi4c32p8x8_1x8x32_neon_dotprod,
         kai_get_mr_matmul_clamp_f32_qai8dxp1x8_qsi4c32p8x8_1x8x32_neon_dotprod,
@@ -1572,7 +1645,7 @@ private:
         kai_get_dst_size_matmul_clamp_f32_qai8dxp1x8_qsi4c32p8x8_1x8x32_neon_dotprod,
         kai_run_matmul_clamp_f32_qai8dxp1x8_qsi4c32p8x8_1x8x32_neon_dotprod};
 
-    static constexpr uKernelInterfaceType i8mmInterface{
+    static constexpr uKernelInterfaceType i8mm_gemm_8x8{
         kai_get_m_step_matmul_clamp_f32_qai8dxp4x8_qsi4c32p8x8_4x8x32_neon_i8mm,
         kai_get_n_step_matmul_clamp_f32_qai8dxp4x8_qsi4c32p8x8_4x8x32_neon_i8mm,
         kai_get_mr_matmul_clamp_f32_qai8dxp4x8_qsi4c32p8x8_4x8x32_neon_i8mm,
@@ -1585,22 +1658,53 @@ private:
         kai_get_dst_size_matmul_clamp_f32_qai8dxp4x8_qsi4c32p8x8_4x8x32_neon_i8mm,
         kai_run_matmul_clamp_f32_qai8dxp4x8_qsi4c32p8x8_4x8x32_neon_i8mm};
 
+    static constexpr uKernelInterfaceType dotprod_gemv_8x4{
+        kai_get_m_step_matmul_clamp_f32_qai8dxp1x4_qsi4c32p8x4_1x8_neon_dotprod,
+        kai_get_n_step_matmul_clamp_f32_qai8dxp1x4_qsi4c32p8x4_1x8_neon_dotprod,
+        kai_get_mr_matmul_clamp_f32_qai8dxp1x4_qsi4c32p8x4_1x8_neon_dotprod,
+        kai_get_nr_matmul_clamp_f32_qai8dxp1x4_qsi4c32p8x4_1x8_neon_dotprod,
+        kai_get_kr_matmul_clamp_f32_qai8dxp1x4_qsi4c32p8x4_1x8_neon_dotprod,
+        kai_get_sr_matmul_clamp_f32_qai8dxp1x4_qsi4c32p8x4_1x8_neon_dotprod,
+        kai_get_lhs_packed_offset_matmul_clamp_f32_qai8dxp1x4_qsi4c32p8x4_1x8_neon_dotprod,
+        kai_get_rhs_packed_offset_matmul_clamp_f32_qai8dxp1x4_qsi4c32p8x4_1x8_neon_dotprod,
+        kai_get_dst_offset_matmul_clamp_f32_qai8dxp1x4_qsi4c32p8x4_1x8_neon_dotprod,
+        kai_get_dst_size_matmul_clamp_f32_qai8dxp1x4_qsi4c32p8x4_1x8_neon_dotprod,
+        kai_run_matmul_clamp_f32_qai8dxp1x4_qsi4c32p8x4_1x8_neon_dotprod};
+
+    static constexpr uKernelInterfaceType dotprod_gemm_8x4{
+        kai_get_m_step_matmul_clamp_f32_qai8dxp4x4_qsi4c32p8x4_4x8_neon_dotprod,
+        kai_get_n_step_matmul_clamp_f32_qai8dxp4x4_qsi4c32p8x4_4x8_neon_dotprod,
+        kai_get_mr_matmul_clamp_f32_qai8dxp4x4_qsi4c32p8x4_4x8_neon_dotprod,
+        kai_get_nr_matmul_clamp_f32_qai8dxp4x4_qsi4c32p8x4_4x8_neon_dotprod,
+        kai_get_kr_matmul_clamp_f32_qai8dxp4x4_qsi4c32p8x4_4x8_neon_dotprod,
+        kai_get_sr_matmul_clamp_f32_qai8dxp4x4_qsi4c32p8x4_4x8_neon_dotprod,
+        kai_get_lhs_packed_offset_matmul_clamp_f32_qai8dxp4x4_qsi4c32p8x4_4x8_neon_dotprod,
+        kai_get_rhs_packed_offset_matmul_clamp_f32_qai8dxp4x4_qsi4c32p8x4_4x8_neon_dotprod,
+        kai_get_dst_offset_matmul_clamp_f32_qai8dxp4x4_qsi4c32p8x4_4x8_neon_dotprod,
+        kai_get_dst_size_matmul_clamp_f32_qai8dxp4x4_qsi4c32p8x4_4x8_neon_dotprod,
+        kai_run_matmul_clamp_f32_qai8dxp4x4_qsi4c32p8x4_4x8_neon_dotprod};
+
     size_t group_size;
 
-    static const uKernelInterfaceType& getuKernelInterface(size_t M) {
-        return (M > 1 && hasArmISASupport(ArmISA::I8MM)) ? i8mmInterface : dotprodInterface;
+    [[nodiscard]] const uKernelInterfaceType& getuKernelInterface(size_t M) const {
+        if (hasI8mm) {
+            return M > 1 ? i8mm_gemm_8x8 : dotprod_gemv_8x8;
+        }
+        return M > 1 ? dotprod_gemm_8x4 : dotprod_gemv_8x4;
     }
 
 public:
     uKernel(size_t N, size_t K, const MemoryArgs& memory, MemoryPtr& rhsPackedMem, MemoryPtr& lhsPackedMem)
         : uKernelBase(N, K, memory, rhsPackedMem, lhsPackedMem) {
         // packing params should be same across both kernels
-        OPENVINO_ASSERT(dotprodInterface.get_nr() == i8mmInterface.get_nr());
-        nr = dotprodInterface.get_nr();
-        OPENVINO_ASSERT(dotprodInterface.get_kr() == i8mmInterface.get_kr());
-        kr = dotprodInterface.get_kr();
-        OPENVINO_ASSERT(dotprodInterface.get_sr() == i8mmInterface.get_sr());
-        sr = dotprodInterface.get_sr();
+        const auto& gemv = getuKernelInterface(1);
+        const auto& gemm = getuKernelInterface(2);
+        OPENVINO_ASSERT(gemv.get_nr() == gemm.get_nr());
+        nr = gemv.get_nr();
+        OPENVINO_ASSERT(gemv.get_kr() == gemm.get_kr());
+        kr = gemv.get_kr();
+        OPENVINO_ASSERT(gemv.get_sr() == gemm.get_sr());
+        sr = gemv.get_sr();
 
         const auto scalesDims = memory.at(ARG_WEI | ARG_ATTR_SCALES)->getDesc().getShape().getDims();
         this->group_size = K / scalesDims[1];
@@ -1778,9 +1882,10 @@ template <>
 class uKernel<KAIKernelTag::F32_I4_NEON_GROUP_ASYM> : public uKernelBase {
 private:
     size_t nr, kr, sr;
+    const bool hasI8mm = hasArmISASupport(ArmISA::I8MM);
     using uKernelInterfaceType = kai_matmul_clamp_f32_qsi8d32p_qai4c32p_ukernel;
 
-    static constexpr uKernelInterfaceType dotprodInterface{
+    static constexpr uKernelInterfaceType dotprod_gemv_4x8{
         kai_get_m_step_matmul_clamp_f32_qsi8d32p1x8_qai4c32p4x8_1x4_neon_dotprod,
         kai_get_n_step_matmul_clamp_f32_qsi8d32p1x8_qai4c32p4x8_1x4_neon_dotprod,
         kai_get_mr_matmul_clamp_f32_qsi8d32p1x8_qai4c32p4x8_1x4_neon_dotprod,
@@ -1793,7 +1898,7 @@ private:
         kai_get_dst_size_matmul_clamp_f32_qsi8d32p1x8_qai4c32p4x8_1x4_neon_dotprod,
         kai_run_matmul_clamp_f32_qsi8d32p1x8_qai4c32p4x8_1x4_neon_dotprod};
 
-    static constexpr uKernelInterfaceType i8mmInterface{
+    static constexpr uKernelInterfaceType i8mm_gemm_4x8{
         kai_get_m_step_matmul_clamp_f32_qsi8d32p4x8_qai4c32p4x8_8x4_neon_i8mm,
         kai_get_n_step_matmul_clamp_f32_qsi8d32p4x8_qai4c32p4x8_8x4_neon_i8mm,
         kai_get_mr_matmul_clamp_f32_qsi8d32p4x8_qai4c32p4x8_8x4_neon_i8mm,
@@ -1806,22 +1911,53 @@ private:
         kai_get_dst_size_matmul_clamp_f32_qsi8d32p4x8_qai4c32p4x8_8x4_neon_i8mm,
         kai_run_matmul_clamp_f32_qsi8d32p4x8_qai4c32p4x8_8x4_neon_i8mm};
 
+    static constexpr uKernelInterfaceType dotprod_gemv_4x4{
+        kai_get_m_step_matmul_clamp_f32_qsi8d32p1x4_qai4c32p4x4_1x4_neon_dotprod,
+        kai_get_n_step_matmul_clamp_f32_qsi8d32p1x4_qai4c32p4x4_1x4_neon_dotprod,
+        kai_get_mr_matmul_clamp_f32_qsi8d32p1x4_qai4c32p4x4_1x4_neon_dotprod,
+        kai_get_nr_matmul_clamp_f32_qsi8d32p1x4_qai4c32p4x4_1x4_neon_dotprod,
+        kai_get_kr_matmul_clamp_f32_qsi8d32p1x4_qai4c32p4x4_1x4_neon_dotprod,
+        kai_get_sr_matmul_clamp_f32_qsi8d32p1x4_qai4c32p4x4_1x4_neon_dotprod,
+        kai_get_lhs_packed_offset_matmul_clamp_f32_qsi8d32p1x4_qai4c32p4x4_1x4_neon_dotprod,
+        kai_get_rhs_packed_offset_matmul_clamp_f32_qsi8d32p1x4_qai4c32p4x4_1x4_neon_dotprod,
+        kai_get_dst_offset_matmul_clamp_f32_qsi8d32p1x4_qai4c32p4x4_1x4_neon_dotprod,
+        kai_get_dst_size_matmul_clamp_f32_qsi8d32p1x4_qai4c32p4x4_1x4_neon_dotprod,
+        kai_run_matmul_clamp_f32_qsi8d32p1x4_qai4c32p4x4_1x4_neon_dotprod};
+
+    static constexpr uKernelInterfaceType dotprod_gemm_4x4{
+        kai_get_m_step_matmul_clamp_f32_qsi8d32p4x4_qai4c32p4x4_8x4_neon_dotprod,
+        kai_get_n_step_matmul_clamp_f32_qsi8d32p4x4_qai4c32p4x4_8x4_neon_dotprod,
+        kai_get_mr_matmul_clamp_f32_qsi8d32p4x4_qai4c32p4x4_8x4_neon_dotprod,
+        kai_get_nr_matmul_clamp_f32_qsi8d32p4x4_qai4c32p4x4_8x4_neon_dotprod,
+        kai_get_kr_matmul_clamp_f32_qsi8d32p4x4_qai4c32p4x4_8x4_neon_dotprod,
+        kai_get_sr_matmul_clamp_f32_qsi8d32p4x4_qai4c32p4x4_8x4_neon_dotprod,
+        kai_get_lhs_packed_offset_matmul_clamp_f32_qsi8d32p4x4_qai4c32p4x4_8x4_neon_dotprod,
+        kai_get_rhs_packed_offset_matmul_clamp_f32_qsi8d32p4x4_qai4c32p4x4_8x4_neon_dotprod,
+        kai_get_dst_offset_matmul_clamp_f32_qsi8d32p4x4_qai4c32p4x4_8x4_neon_dotprod,
+        kai_get_dst_size_matmul_clamp_f32_qsi8d32p4x4_qai4c32p4x4_8x4_neon_dotprod,
+        kai_run_matmul_clamp_f32_qsi8d32p4x4_qai4c32p4x4_8x4_neon_dotprod};
+
     size_t group_size = 0;
 
-    static const uKernelInterfaceType& getuKernelInterface(size_t M) {
-        return (M > 1 && hasArmISASupport(ArmISA::I8MM)) ? i8mmInterface : dotprodInterface;
+    [[nodiscard]] const uKernelInterfaceType& getuKernelInterface(size_t M) const {
+        if (hasI8mm) {
+            return M > 1 ? i8mm_gemm_4x8 : dotprod_gemv_4x8;
+        }
+        return M > 1 ? dotprod_gemm_4x4 : dotprod_gemv_4x4;
     }
 
 public:
     uKernel(size_t N, size_t K, const MemoryArgs& memory, MemoryPtr& rhsPackedMem, MemoryPtr& lhsPackedMem)
         : uKernelBase(N, K, memory, rhsPackedMem, lhsPackedMem) {
         // packing params should be same across both kernels
-        OPENVINO_ASSERT(dotprodInterface.get_nr() == i8mmInterface.get_nr());
-        nr = dotprodInterface.get_nr();
-        OPENVINO_ASSERT(dotprodInterface.get_kr() == i8mmInterface.get_kr());
-        kr = dotprodInterface.get_kr();
-        OPENVINO_ASSERT(dotprodInterface.get_sr() == i8mmInterface.get_sr());
-        sr = dotprodInterface.get_sr();
+        const auto& gemv = getuKernelInterface(1);
+        const auto& gemm = getuKernelInterface(2);
+        OPENVINO_ASSERT(gemv.get_nr() == gemm.get_nr());
+        nr = gemv.get_nr();
+        OPENVINO_ASSERT(gemv.get_kr() == gemm.get_kr());
+        kr = gemv.get_kr();
+        OPENVINO_ASSERT(gemv.get_sr() == gemm.get_sr());
+        sr = gemv.get_sr();
 
         const auto scalesDims = memory.at(ARG_WEI | ARG_ATTR_SCALES)->getDesc().getShape().getDims();
         this->group_size = K / scalesDims[1];

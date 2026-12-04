@@ -15,9 +15,8 @@ namespace test {
 namespace {
 using namespace ov::test::utils;
 
-const ov::AnyMap enable_dyn_quant_config_kleidiai = {ov::hint::dynamic_quantization_group_size(UINT64_MAX)};
 const std::vector<ov::AnyMap> dyn_quant_configs_kleidiai = {
-    enable_dyn_quant_config_kleidiai,
+    {ov::hint::dynamic_quantization_group_size(UINT64_MAX), ov::hint::inference_precision(ov::element::f32)},
     {ov::hint::dynamic_quantization_group_size(UINT64_MAX), ov::hint::inference_precision(ov::element::f16)}};
 const std::vector<ov::test::ElementType> decompression_precisions = {ov::element::f32};
 // KleidiAI executor do not support postOps fusion
