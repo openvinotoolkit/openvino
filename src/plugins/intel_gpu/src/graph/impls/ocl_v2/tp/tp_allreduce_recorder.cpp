@@ -8,6 +8,7 @@
 
 #    include <algorithm>
 #    include <chrono>
+#    include <cstdint>
 #    include <limits>
 #    include <mutex>
 #    include <sstream>
@@ -107,6 +108,12 @@ void barrier(ze_command_list_handle_t list) {
 
 void* byte_offset(void* base, std::size_t bytes) {
     return static_cast<uint8_t*>(base) + bytes;
+}
+
+bool overlap(const void* a, const void* b, std::size_t bytes) {
+    const auto lo = reinterpret_cast<std::uintptr_t>(a);
+    const auto hi = reinterpret_cast<std::uintptr_t>(b);
+    return lo < hi + bytes && hi < lo + bytes;
 }
 
 // A primitive id may hold a comma or a quote.
@@ -360,6 +367,10 @@ void TPAllReduceRecorder::record_pair(ze_command_list_handle_t list, const Signa
     // This rank is the only waiter; the wait already orders what follows, so
     // the reset needs no barrier.
     OV_ZE_EXPECT(ze_api()->zeCommandListAppendEventReset(list, ev_recv[peer]));
+    if (overlap(piece.in, piece.out, bytes)) {
+        // In place: the reduce must not overwrite what the copy above may still be reading.
+        barrier(list);
+    }
     append_reduce(list, sig.kernel, piece.out, piece.in, staging[r], piece.n);
 }
 

@@ -93,7 +93,12 @@ public:
             }
             channel.group()->check_output(channel.rank(), collective_id, checksum, instance.id());
         }
-        return collective_event(stream, events, instance.is_output());
+        return collective_event(stream, events, instance.needs_completion_event());
+    }
+
+    // A replay would skip the host side of the call: the rendezvous and the splice bookkeeping.
+    bool supports_replay() const override {
+        return false;
     }
 
 private:

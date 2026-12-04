@@ -68,7 +68,12 @@ public:
                        slice_elems,
                        ov::element::Type{input_layout.data_type},
                        async ? model_queue_of(stream, "tp_gather") : nullptr);
-        return collective_event(stream, events, instance.is_output());
+        return collective_event(stream, events, instance.needs_completion_event());
+    }
+
+    // A replay would skip the host side of the call: the rendezvous and the splice bookkeeping.
+    bool supports_replay() const override {
+        return false;
     }
 
 private:

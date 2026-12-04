@@ -44,7 +44,7 @@ endif()
 
 ov_dependent_option (ENABLE_ONEDNN_FOR_GPU "Enable oneDNN with GPU support" ${ENABLE_ONEDNN_FOR_GPU_DEFAULT} "ENABLE_INTEL_GPU" OFF)
 
-ov_option (ENABLE_MP "Enables Model Parallel Plugin" OFF)
+ov_option (ENABLE_MP "Enables Model Parallel Plugin" ON)
 
 # Set default GPU runtime to OCL. COMBINED (build ZE and OCL plugins side by side) is
 # opt-in only; the default is never flipped.

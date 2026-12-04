@@ -194,4 +194,24 @@ TEST(ze_engine, large_allocation) {
 	}
 }
 
+#ifdef ENABLE_ONEDNN_FOR_GPU
+// oneDNN shares primitives between the engines of a device, so they share its execution lock; other devices do not.
+TEST(ze_engine, onednn_execution_mutex_is_per_device) {
+    auto query = [] {
+        return device_query(engine_types::ze, runtime_types::ze, nullptr, nullptr, 0, -1, true).get_available_devices();
+    };
+    const auto devices = query();
+    ASSERT_FALSE(devices.empty());
+    const auto first = engine::create(engine_types::ze, runtime_types::ze, devices.begin()->second);
+    // Another query makes other device objects for the same devices, like another context does.
+    const auto second = engine::create(engine_types::ze, runtime_types::ze, query().begin()->second);
+    EXPECT_EQ(&first->get_onednn_execution_mutex(), &second->get_onednn_execution_mutex());
+
+    for (auto it = std::next(devices.begin()); it != devices.end(); ++it) {
+        const auto other = engine::create(engine_types::ze, runtime_types::ze, it->second);
+        EXPECT_NE(&first->get_onednn_execution_mutex(), &other->get_onednn_execution_mutex()) << "device " << it->first;
+    }
+}
+#endif
+
 #endif  // OV_GPU_WITH_ZE_RT

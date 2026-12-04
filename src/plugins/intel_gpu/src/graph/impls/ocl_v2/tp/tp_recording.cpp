@@ -12,6 +12,20 @@ namespace ov::intel_gpu::ocl {
 
 using cldnn::ze::mp::ze_api;
 
+namespace {
+
+// Bound on the way to the call rendezvous: the peers may already wait there for this rank.
+cldnn::ze::mp::GroupState::RecordingResources take_resources(const cldnn::ze::mp::Channel& channel) {
+    try {
+        return channel.group()->take_recording_resources(channel.rank());
+    } catch (const std::exception& e) {
+        channel.group()->abort_all("[GPU][TP][L0] rank " + std::to_string(channel.rank()) + " could not create its collective command lists: " + e.what());
+        throw;
+    }
+}
+
+}  // namespace
+
 TPRecording::~TPRecording() {
     if (!m_group) {
         return;
@@ -36,7 +50,7 @@ void TPRecording::bind(const cldnn::ze::mp::Channel& channel, bool allreduce) {
         OPENVINO_ASSERT(m_group == channel.group() && m_rank == channel.rank(), "[GPU][TP][L0] a collective recording cannot move to another channel");
         return;
     }
-    m_res = channel.group()->take_recording_resources(channel.rank());
+    m_res = take_resources(channel);
     m_splices = std::make_unique<cldnn::ze::mp::Splice[]>(2);
     m_group = channel.group();
     m_rank = channel.rank();
