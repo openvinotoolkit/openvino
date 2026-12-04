@@ -32,6 +32,7 @@
 #include "ov_ops/gather_matmul.hpp"
 #include "ov_ops/gather_matmul_compressed.hpp"
 #include "ov_ops/moe_compressed.hpp"
+#include "transformations/utils/moe_compressed_utils.hpp"
 #include "transformations/utils/utils.hpp"
 
 namespace ov::pass {
@@ -45,12 +46,6 @@ namespace v1 = ov::op::v1;
 namespace v4 = ov::op::v4;
 namespace v7 = ov::op::v7;
 namespace v8 = ov::op::v8;
-
-// Logical K from a weight shape: rank-3 [E, ofm, K] or rank-4 [E, ofm, G, GS].
-static size_t weight_logical_K(const ov::Shape& shape) {
-    OPENVINO_ASSERT(shape.size() == 3 || shape.size() == 4, "MOE weight must be rank 3 or 4, got rank ", shape.size());
-    return shape.size() == 4 ? shape[2] * shape[3] : shape[2];
-}
 
 Convert3GatherMatmulMoeBlockToMoeOp::Convert3GatherMatmulMoeBlockToMoeOp() {
     MATCHER_SCOPE(Convert3GatherMatmulMoeBlockToMoeOp);
@@ -123,27 +118,12 @@ Convert3GatherMatmulMoeBlockToMoeOp::Convert3GatherMatmulMoeBlockToMoeOp() {
         auto down_w = pm.at(down_w_m);
 
         // Extract expert_beta and detect activation type from the matched gate activation node.
-        float expert_beta = 1.0f;
-        ov::op::internal::MOE::Activation_type activation_type = ov::op::internal::MOE::Activation_type::SWIGLU;
-        auto activation_node = pm.at(swish_m).get_node_shared_ptr();
-
-        if (auto swish_op = ov::as_type_ptr<v4::Swish>(activation_node)) {
-            if (swish_op->get_input_size() > 1) {
-                if (auto beta_const = ov::as_type_ptr<v0::Constant>(swish_op->get_input_node_shared_ptr(1))) {
-                    expert_beta = beta_const->cast_vector<float>()[0];
-                }
-            }
-        } else if (auto gelu_op = ov::as_type_ptr<v7::Gelu>(activation_node)) {
-            if (gelu_op->get_approximation_mode() == ov::op::GeluApproximationMode::TANH) {
-                activation_type = ov::op::internal::MOE::Activation_type::GEGLU_TANH;
-            } else if (gelu_op->get_approximation_mode() == ov::op::GeluApproximationMode::ERF) {
-                activation_type = ov::op::internal::MOE::Activation_type::GEGLU_ERF;
-            } else {
-                return false;
-            }
-        } else {
-            OPENVINO_THROW("Unexpected node type matched for gate activation: ", activation_node);
+        const auto activation = ov::op::util::get_moe_gate_activation(pm.at(swish_m).get_node_shared_ptr());
+        if (!activation) {
+            return false;
         }
+        const float expert_beta = activation->beta;
+        const auto activation_type = activation->type;
 
         std::shared_ptr<ov::Node> moe_node;
         const bool is_gate_compressed = pm.count(bgm_gate_6_m);
@@ -159,75 +139,19 @@ Convert3GatherMatmulMoeBlockToMoeOp::Convert3GatherMatmulMoeBlockToMoeOp() {
         const bool is_compressed = is_gate_compressed;
 
         if (is_compressed) {
-            const auto is_zp_supported = [](const ov::Output<ov::Node>& zp, const ov::Output<ov::Node>& weights) {
-                // Scalar zero point is supported only for u3 weights in MoE (OneDNN grouped GEMM common zero point).
-                // Note: other compressed types usually don't have scalar zero points
-                return weights.get_element_type() == ov::element::u3 || ov::shape_size(zp.get_shape()) != 1;
-            };
-            if (!is_zp_supported(pm.at(gate_zp_m), gate_w) || !is_zp_supported(pm.at(up_zp_m), up_w) ||
-                !is_zp_supported(pm.at(down_zp_m), down_w)) {
+            // MOECompressed takes the weights, scales and zero points of the three projections (12 inputs)
+            const auto moe_compressed =
+                ov::op::util::make_gemm3_moe_compressed(hidden_states,
+                                                        routing,
+                                                        topk_indices,
+                                                        {gate_w, pm.at(gate_scale_m), pm.at(gate_zp_m)},
+                                                        {up_w, pm.at(up_scale_m), pm.at(up_zp_m)},
+                                                        {down_w, pm.at(down_scale_m), pm.at(down_zp_m)},
+                                                        *activation,
+                                                        has_batch_dim);
+            if (!moe_compressed) {
                 return false;
             }
-
-            const auto prepare_zero_point = [](const ov::Output<ov::Node>& zp, const ov::Output<ov::Node>& weights) {
-                // Note: OneDNN groupedMM has no u3 zero points: convert them to u8 (as for FullyConnectedCompressed)
-                if (weights.get_element_type() != ov::element::u3 || zp.get_element_type() != ov::element::u3) {
-                    return zp;
-                }
-                auto result = ov::op::util::make_try_fold<v0::Convert>(zp, ov::element::u8);
-                ov::copy_runtime_info(zp.get_node_shared_ptr(), result);
-                return result->output(0);
-            };
-
-            // Build MOECompressed with 12 inputs: hidden, routing, topk,
-            // gate_w, gate_scale, gate_zp, up_w, up_scale, up_zp, down_w, down_scale, down_zp
-            ov::OutputVector moe_inputs = {
-                hidden_states,
-                routing,
-                topk_indices,
-                gate_w,
-                pm.at(gate_scale_m),
-                prepare_zero_point(pm.at(gate_zp_m), gate_w),
-                up_w,
-                pm.at(up_scale_m),
-                prepare_zero_point(pm.at(up_zp_m), up_w),
-                down_w,
-                pm.at(down_scale_m),
-                prepare_zero_point(pm.at(down_zp_m), down_w),
-            };
-
-            // Populate compressed config from weight shapes
-            auto wei_partial_shape = gate_w.get_partial_shape();
-            OPENVINO_ASSERT(wei_partial_shape.is_static(), "MOE weight shape should be static.");
-            auto weight_shape = wei_partial_shape.to_shape();
-
-            auto topk_shape = topk_indices.get_partial_shape();
-            OPENVINO_ASSERT(topk_shape[1].is_static(), "K dimension in moe topk input should be static.");
-
-            // group_size derived from down-scale; weight_logical_K handles rank-3/4.
-            const auto gate_K = weight_logical_K(weight_shape);
-            const auto down_K = weight_logical_K(pm.at(down_w_m).get_partial_shape().to_shape());
-            const auto down_scale_shape = pm.at(down_scale_m).get_partial_shape().to_shape();
-            const size_t down_num_groups = (down_scale_shape.size() >= 3) ? down_scale_shape[2] : 1;
-            const size_t group_size =
-                (down_num_groups <= 1) ? std::numeric_limits<size_t>::max() : (down_K / down_num_groups);
-            // dynamic-typed zp = symmetric placeholder.
-            const bool has_zp = pm.at(gate_zp_m).get_element_type() != ov::element::dynamic;
-
-            MOECompressed::Config compressed_config{
-                {ov::op::internal::MOE::Expert_type::GEMM3_SWIGLU, 0.0f, expert_beta, 0, activation_type},
-                gate_K,
-                weight_shape[1],
-                weight_shape[0],
-                0,  // num_shared_expert
-                static_cast<size_t>(topk_shape[1].get_length()),
-                group_size,
-                has_batch_dim,
-                has_zp,
-                ov::element::f16,
-            };
-
-            auto moe_compressed = std::make_shared<MOECompressed>(moe_inputs, compressed_config);
 
             // Insert Convert if output type was forced and differs from original
             if (moe_compressed->get_output_element_type(0) != hidden_states.get_element_type()) {
@@ -422,19 +346,21 @@ Convert2GatherMatmulMoeBlockToMoeOp::Convert2GatherMatmulMoeBlockToMoeOp() {
             // Populate compressed config from weight shapes
             auto weight_shape = gate_up_w.get_shape();
             auto scale_shape = pm.at(gate_up_scale_m).get_shape();
-            const size_t hidden = weight_logical_K(weight_shape);
+            const size_t hidden = ov::op::util::get_moe_weight_k(weight_shape);
 
             auto topk_indices_shape = topk_indices.get_partial_shape();
             auto topk_rank = topk_indices_shape.rank().get_length();
             OPENVINO_ASSERT(topk_indices_shape[topk_rank - 1].is_static(),
                             "K dimension in moe topk_indices input should be static.");
 
-            // group_size derived from down-scale; weight_logical_K handles rank-3/4.
-            const auto down_K = weight_logical_K(pm.at(down_w_m).get_partial_shape().to_shape());
-            const auto down_scale_shape = pm.at(down_scale_m).get_partial_shape().to_shape();
-            const size_t down_num_groups = (down_scale_shape.size() >= 3) ? down_scale_shape[2] : 1;
-            const size_t group_size =
-                (down_num_groups <= 1) ? std::numeric_limits<size_t>::max() : (down_K / down_num_groups);
+            // MOECompressed has a single group_size for gate_up and down
+            const auto down_K = ov::op::util::get_moe_weight_k(pm.at(down_w_m).get_partial_shape().to_shape());
+            const auto group_size = ov::op::util::get_moe_group_size(
+                {{hidden, ov::op::util::get_moe_scale_groups(scale_shape)},
+                 {down_K, ov::op::util::get_moe_scale_groups(pm.at(down_scale_m).get_partial_shape().to_shape())}});
+            if (!group_size) {
+                return false;
+            }
 
             MOECompressed::Config compressed_config{
                 {ov::op::internal::MOE::Expert_type::GEMM2_BIAS_SWIGLU_CLAMP, expert_alpha, expert_beta, gate_idx},
@@ -443,7 +369,7 @@ Convert2GatherMatmulMoeBlockToMoeOp::Convert2GatherMatmulMoeBlockToMoeOp() {
                 weight_shape[0],
                 0,  // num_shared_expert
                 static_cast<size_t>(topk_indices_shape[topk_rank - 1].get_length()),
-                group_size,
+                *group_size,
                 has_batch_dim,
                 has_zp,
                 ov::element::dynamic,

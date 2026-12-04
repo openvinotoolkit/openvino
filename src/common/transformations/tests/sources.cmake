@@ -294,6 +294,7 @@ set(UTILS_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/utils/compare_functions_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/utils/compress_quantize_weights.cpp
     ${CMAKE_CURRENT_LIST_DIR}/utils/convert_precision.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/utils/moe_compressed_utils_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/utils/primitives_priority_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/utils/utils_test.cpp
 )
