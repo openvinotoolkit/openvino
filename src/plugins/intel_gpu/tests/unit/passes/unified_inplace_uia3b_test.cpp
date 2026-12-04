@@ -147,7 +147,7 @@ std::shared_ptr<ov::Model> make_relu_model() {
 // V1
 // ---------------------------------------------------------------------------------------------------------------------------------------------------
 TEST(unified_inplace_uia3b, BLOB_v6_version_gate_old_blob_rejected_and_roundtrip_works) {
-    EXPECT_EQ(ov::intel_gpu::CompiledModel::runtime_requirements_version, 6u);
+    EXPECT_GE(ov::intel_gpu::CompiledModel::runtime_requirements_version, 6u);   // introduced at v6; later bumps keep the gate
 
     ov::Core core;
     auto compiled = core.compile_model(make_relu_model(), "GPU");
@@ -178,8 +178,8 @@ TEST(unified_inplace_uia3b, BLOB_v6_version_gate_old_blob_rejected_and_roundtrip
             continue;
         }
         std::string patched = blob;
-        const uint32_t v5 = 5;
-        std::memcpy(patched.data() + off, &v5, sizeof(uint32_t));
+        const uint32_t previous = ov::intel_gpu::CompiledModel::runtime_requirements_version - 1;
+        std::memcpy(patched.data() + off, &previous, sizeof(uint32_t));
         std::stringstream in(patched);
         try {
             auto imp = core.import_model(in, "GPU");
@@ -189,7 +189,7 @@ TEST(unified_inplace_uia3b, BLOB_v6_version_gate_old_blob_rejected_and_roundtrip
             rejected = what.find("incompatible") != std::string::npos || what.find("version") != std::string::npos;
         }
     }
-    EXPECT_TRUE(rejected) << "a v5 descriptor must be rejected by the v6 runtime";
+    EXPECT_TRUE(rejected) << "the previous descriptor version must be rejected by the current runtime";
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------------
@@ -201,7 +201,6 @@ TEST(unified_inplace_uia3b, U1_unified_mode_alone_promotes_a_static_concat_holde
     auto t_uni = topo_chain(eng);
     auto leg = get_network(eng, t_leg, cfg_of(eng, MemoryOptMode::legacy), get_test_stream_ptr(), false);
     auto uni = get_network(eng, t_uni, cfg_of(eng, MemoryOptMode::unified_pool), get_test_stream_ptr(), false);
-    ASSERT_FALSE(uni->get_program()->get_config().get_enable_concat_holder_pool()) << "finalize forces the old switch off in unified_pool";
 
     // U2: legacy keeps the holder outside the pool
     EXPECT_EQ(count_roots(*leg->get_program()), 0u);
@@ -227,7 +226,7 @@ TEST(unified_inplace_uia3b, U1_unified_mode_alone_promotes_a_static_concat_holde
 // ---------------------------------------------------------------------------------------------------------------------------------------------------
 // U3 / G1
 // ---------------------------------------------------------------------------------------------------------------------------------------------------
-TEST(unified_inplace_uia3b, U3_sum_pool_predicate_follows_mode_or_old_switch) {
+TEST(unified_inplace_uia3b, U3_sum_pool_predicate_follows_mode) {
     auto& eng = get_test_engine();
     {
         ExecutionConfig def = get_test_default_config(eng);   // the default mode is unified_pool
@@ -238,16 +237,6 @@ TEST(unified_inplace_uia3b, U3_sum_pool_predicate_follows_mode_or_old_switch) {
         EXPECT_FALSE(class_level::concat_pool_enabled(plain));
         EXPECT_FALSE(class_level::dynamic_concat_pool_enabled(plain));
         EXPECT_FALSE(class_level::unified_pool_mode(plain));
-    }
-    {
-        ExecutionConfig old_sw = get_test_default_config(eng);
-        old_sw.set_property(ov::intel_gpu::memory_optimization_mode(MemoryOptMode::legacy));
-        old_sw.set_property(ov::intel_gpu::enable_sum_root_pool(true));
-        old_sw.set_property(ov::intel_gpu::enable_concat_holder_pool(true));
-        EXPECT_TRUE(class_level::sum_pool_enabled(old_sw));
-        EXPECT_TRUE(class_level::concat_pool_enabled(old_sw));
-        EXPECT_FALSE(class_level::dynamic_concat_pool_enabled(old_sw));
-        EXPECT_FALSE(class_level::unified_pool_mode(old_sw));
     }
     {
         ExecutionConfig uni = get_test_default_config(eng);
@@ -406,7 +395,6 @@ TEST(unified_inplace_uia3b, P21_output_view_class_stays_bidirectionally_restrict
     force_order(*prog, {"in", "P", "R", "in2", "Z", "Y"});
     program_wrapper::prepare_memory_dependencies(*prog);
     ASSERT_NE(prog->get_alias_analysis(), nullptr);
-    EXPECT_FALSE(prog->get_config().get_enable_inorder_lifetime_restrictions()) << "unified_pool leaves the oooq closure in charge until UIA-4";
     auto contains = [](const program_node& n, const program_node& other) {
         const auto& r = n.get_memory_dependencies();
         return std::find(r.begin(), r.end(), static_cast<uint32_t>(other.get_unique_id())) != r.end();

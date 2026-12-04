@@ -206,8 +206,8 @@ struct T1Param {
     int k;
 };
 
-// P1-C (OV_GPU_ENABLE_SUM_ROOT_POOL=1 / enable_sum_root_pool): a promoted sum chain root is the pool class root (shareable, route POOL_AS_ROOT);
-// otherwise the LEGACY marking (non-shareable) holds. The assertions below are switch aware; with the switch off nothing changes.
+// P1-C (unified_pool): a promoted sum chain root is the pool class root (shareable, route POOL_AS_ROOT);
+// otherwise the LEGACY marking (non-shareable) holds. The assertions below are mode aware.
 static bool promoted_sum_root(program& prog, program_node& n) {
     return class_level::sum_root_pool_active(prog) && n.is_pool_class_root();
 }

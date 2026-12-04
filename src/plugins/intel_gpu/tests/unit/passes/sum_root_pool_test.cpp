@@ -55,18 +55,6 @@ namespace {
 
 using fusing = onednn_eltwise_fusing_helpers;
 
-// PluginConfig::apply_env_options runs after the user properties, so OV_GPU_ENABLE_SUM_ROOT_POOL=1 overrides an explicit
-// enable_sum_root_pool(false) and a test that needs the switch off cannot hold. Such a test is skipped (counted as "not covered").
-inline bool sum_root_pool_env_forced() {
-    const char* v = std::getenv("OV_GPU_ENABLE_SUM_ROOT_POOL");
-    return v != nullptr && *v != '\0' && std::string(v) != "0" && std::string(v) != "false";
-}
-#define SKIP_IF_SUM_ROOT_POOL_ENV_FORCED()                                                                                  \
-    do {                                                                                                                    \
-        if (sum_root_pool_env_forced())                                                                                     \
-            GTEST_SKIP() << "OV_GPU_ENABLE_SUM_ROOT_POOL overrides the explicit switch-off this test needs (not covered)"; \
-    } while (0)
-
 layout lay(const ov::PartialShape& s) {
     return layout{s, data_types::f32, format::bfyx};
 }
@@ -75,10 +63,10 @@ const ov::PartialShape kA{1, 4, 8, 8};
 
 ExecutionConfig hand_cfg(engine& eng, const std::vector<std::string>& outputs) {
     ExecutionConfig config = get_test_default_config(eng);
-    config.set_property(ov::intel_gpu::memory_optimization_mode(ov::intel_gpu::MemoryOptMode::legacy));  // these tests pin the legacy (P1/P2-a) behaviour; the default is unified_pool
+    // the removed P1 switches map to the default unified_pool architecture; all of them off maps to the explicit legacy mode
+    config.set_property(ov::intel_gpu::memory_optimization_mode((true) ? ov::intel_gpu::MemoryOptMode::unified_pool : ov::intel_gpu::MemoryOptMode::legacy));
     config.set_property(ov::intel_gpu::optimize_data(false));
     config.set_property(ov::intel_gpu::queue_type(QueueTypes::in_order));
-    config.set_property(ov::intel_gpu::enable_sum_root_pool(true));
     if (!outputs.empty()) {
         config.set_property(ov::intel_gpu::custom_outputs(outputs));
     }
@@ -164,12 +152,14 @@ std::unique_ptr<hand_chain> make_hand_chain(engine& eng, const std::function<voi
 
 const auto kNeverAmbiguous = [](uint32_t) { return false; };
 
-// the mask without the program level bit (hand programs have no 1a report, so L1S-0 always fires there)
+// the mask without the program level and storage class bits (hand programs have no 1a report, so L1S-0 always fires there; under unified_pool
+// they also have no storage graph, so the storage class bit fires as well)
 uint32_t mask_of(const hand_chain& h, const alias_class& k, const class_level::sum_root_marks_index& marks,
                  const std::function<bool(uint32_t)>& amb = kNeverAmbiguous, bool admit_padded = true) {
     const uint32_t m = class_level::sum_class_reject_mask(k, *h.aa, *h.prog, marks, amb, /*include_hypothetical=*/true, admit_padded);
     EXPECT_NE(m & class_level::rj_program_level, 0u) << "a hand program has no 1a report: L1S-0 must fire";
-    return m & ~static_cast<uint32_t>(class_level::rj_program_level);
+    EXPECT_NE(m & class_level::rj_storage_class, 0u) << "a hand program has no storage graph: the storage class bit must fire";
+    return m & ~static_cast<uint32_t>(class_level::rj_program_level | class_level::rj_storage_class);
 }
 
 }  // namespace
@@ -350,11 +340,11 @@ TEST(sum_root_pool_census, C0_2_helper_is_nullopt_without_a_onednn_writer) {
 TEST(sum_root_pool_census, C0_3_dynamic_sum_is_not_supported_guard) {
     auto& eng = get_test_engine();
     ExecutionConfig config = get_test_default_config(eng);
-    config.set_property(ov::intel_gpu::memory_optimization_mode(ov::intel_gpu::MemoryOptMode::legacy));  // these tests pin the legacy (P1/P2-a) behaviour; the default is unified_pool
+    // the removed P1 switches map to the default unified_pool architecture; all of them off maps to the explicit legacy mode
+    config.set_property(ov::intel_gpu::memory_optimization_mode((true) ? ov::intel_gpu::MemoryOptMode::unified_pool : ov::intel_gpu::MemoryOptMode::legacy));
     config.set_property(ov::intel_gpu::optimize_data(true));
     config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
     config.set_property(ov::intel_gpu::queue_type(QueueTypes::in_order));
-    config.set_property(ov::intel_gpu::enable_sum_root_pool(true));
     topology t;
     t.add(input_layout("a", layout{ov::PartialShape{-1, 16}, data_types::f16, format::bfyx}));
     t.add(input_layout("b", layout{ov::PartialShape{-1, 16}, data_types::f16, format::bfyx}));
@@ -388,10 +378,10 @@ namespace {
 
 program::ptr build_pipeline(engine& eng, bool sum_switch, QueueTypes q, const std::function<void(ExecutionConfig&)>& tweak = {}) {
     ExecutionConfig config = get_test_default_config(eng);
-    config.set_property(ov::intel_gpu::memory_optimization_mode(ov::intel_gpu::MemoryOptMode::legacy));  // these tests pin the legacy (P1/P2-a) behaviour; the default is unified_pool
+    // the removed P1 switches map to the default unified_pool architecture; all of them off maps to the explicit legacy mode
+    config.set_property(ov::intel_gpu::memory_optimization_mode((sum_switch) ? ov::intel_gpu::MemoryOptMode::unified_pool : ov::intel_gpu::MemoryOptMode::legacy));
     config.set_property(ov::intel_gpu::optimize_data(true));
     config.set_property(ov::intel_gpu::queue_type(q));
-    config.set_property(ov::intel_gpu::enable_sum_root_pool(sum_switch));
     // a genuine out-of-order queue needs use_onednn(false) as a user property (finalize_impl forces in_order otherwise, T-OOOQ)
     if (q == QueueTypes::out_of_order) {
         config.set_user_property({ov::intel_gpu::use_onednn(false)}, ov::OptionVisibility::RELEASE_INTERNAL);
@@ -441,7 +431,6 @@ TEST(sum_root_pool_census, C0_4_oooq_bit_identical_with_the_switch_on) {
 }
 
 TEST(sum_root_pool_census, C0_5_program_level_predicate) {
-    SKIP_IF_SUM_ROOT_POOL_ENV_FORCED();
     auto& eng = get_test_engine();
     std::string why;
     {  // active: in_order, switch on, 1a on, report present
@@ -453,11 +442,6 @@ TEST(sum_root_pool_census, C0_5_program_level_predicate) {
         auto p = build_pipeline(eng, false, QueueTypes::in_order);
         EXPECT_FALSE(class_level::sum_root_pool_active(*p, &why));
         EXPECT_EQ(why, "switch_off");
-    }
-    {  // 1a off
-        auto p = build_pipeline(eng, true, QueueTypes::in_order, [](ExecutionConfig& c) { c.set_property(ov::intel_gpu::enable_inplace_conflict_resolution(false)); });
-        EXPECT_FALSE(class_level::sum_root_pool_active(*p, &why));
-        EXPECT_EQ(why, "1a_off");
     }
     {  // memory pool off
         auto p = build_pipeline(eng, true, QueueTypes::in_order, [](ExecutionConfig& c) { c.set_property(ov::intel_gpu::enable_memory_pool(false)); });
@@ -609,7 +593,6 @@ TEST(sum_root_pool_p1c1, C1_6_backfill_program_level_exits_equal_switch_off) {
     };
     const std::vector<exit_case> cases = {
         {"normal return", [&] { return build_pipeline(eng, true, QueueTypes::in_order); }},
-        {"1a off", [&] { return build_pipeline(eng, true, QueueTypes::in_order, [](ExecutionConfig& c) { c.set_property(ov::intel_gpu::enable_inplace_conflict_resolution(false)); }); }},
     };
     for (const auto& c : cases) {
         auto on = c.make();
@@ -895,12 +878,12 @@ fc_graph chain_mid_graph(engine& eng) {
 
 ExecutionConfig real_cfg(engine& eng, const fc_graph& g, bool sum_switch) {
     ExecutionConfig config = get_test_default_config(eng);
-    config.set_property(ov::intel_gpu::memory_optimization_mode(ov::intel_gpu::MemoryOptMode::legacy));  // these tests pin the legacy (P1/P2-a) behaviour; the default is unified_pool
+    // the removed P1 switches map to the default unified_pool architecture; all of them off maps to the explicit legacy mode
+    config.set_property(ov::intel_gpu::memory_optimization_mode((sum_switch) ? ov::intel_gpu::MemoryOptMode::unified_pool : ov::intel_gpu::MemoryOptMode::legacy));
     config.set_property(ov::intel_gpu::optimize_data(true));
     config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
     config.set_property(ov::intel_gpu::force_implementations(g.forced));
     config.set_property(ov::intel_gpu::queue_type(QueueTypes::in_order));
-    config.set_property(ov::intel_gpu::enable_sum_root_pool(sum_switch));
 #ifdef GPU_DEBUG_CONFIG
     config.set_user_property({ov::intel_gpu::dump_alloc_trace(1)});
 #endif
@@ -1278,7 +1261,6 @@ TEST(sum_root_pool_p1c1_onednn, C_1_chain_root_enters_pool) {
 
 // C-2: after the class died a later node takes R's block; nothing alive in the class interval does.
 TEST(sum_root_pool_p1c1_onednn, C_2_root_block_reused_after_class_death) {
-    SKIP_IF_SUM_ROOT_POOL_ENV_FORCED();
     P1C0_SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
     auto g = chain2_graph(eng, view_kind::none, true);
@@ -1413,7 +1395,6 @@ TEST(sum_root_pool_p1c1_onednn, C_5c_internal_buffers_inside_the_class_interval_
 // C-22 (N3): a reader of a class member forced to the cpu impl (activation has a cpu impl): the class must not be promoted (fb_maybe_cpu / cpu rule), the
 // flags stay those of the switch off, and the outputs equal the switch-off run (a cpu reader reads at its own time on the host).
 TEST(sum_root_pool_p1c1_onednn, C_22_cpu_reader_of_a_class_member_keeps_the_class_legacy) {
-    SKIP_IF_SUM_ROOT_POOL_ENV_FORCED();
     P1C0_SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
     auto make = [&] {
@@ -1443,7 +1424,6 @@ TEST(sum_root_pool_p1c1_onednn, C_22_cpu_reader_of_a_class_member_keeps_the_clas
 // C-23 (N4): a static sum class inside a network that also has a dynamic branch. The program is dynamic as a whole; the static class is still a valid
 // candidate (MAY envelope of the dynamic part does not touch it): outputs of both branches equal the switch-off run and the lifetime oracle is clean.
 TEST(sum_root_pool_p1c1_onednn, C_23_static_sum_class_in_a_network_with_a_dynamic_branch) {
-    SKIP_IF_SUM_ROOT_POOL_ENV_FORCED();
     P1C0_SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
     auto make = [&] {
@@ -1474,7 +1454,6 @@ TEST(sum_root_pool_p1c1_onednn, C_23_static_sum_class_in_a_network_with_a_dynami
 // C-24 (N5): a binary_mul_inplace reader/writer of a class member. The mul writer writes into S1 (a member of the sum class): the class has a MAY_INPLACE
 // member and must not be promoted (L1-8 / provenance), flags equal the switch off, outputs equal the switch-off run. Not formed -> SKIP.
 TEST(sum_root_pool_p1c1_onednn, C_24_mul_inplace_writer_into_a_class_member_blocks_the_class) {
-    SKIP_IF_SUM_ROOT_POOL_ENV_FORCED();
     P1C0_SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
     auto make = [&] {
@@ -1557,74 +1536,11 @@ memory::ptr conv_input(engine& eng, size_t f, int variant) {
     return mem;
 }
 
-// P, Q -> C (in-place concat holder) ; W = onednn conv(in3) + sum(C) -> S -> out (the F10 control graph: the sum into the in-place concat is legal)
-topology topo_sum_into_concat(engine& eng) {
-    topology t;
-    t.add(input_layout("in1", f16_lay_c(16)));
-    t.add(input_layout("in3", f16_lay_c(32)));
-    t.add(cldnn::data("w_pq", make_conv_weights(eng, 16, 16, 1)));
-    add_conv_p(t, "P", "in1", "w_pq", 0);
-    add_conv_p(t, "Q", "in1", "w_pq", 0);
-    t.add(concatenation("C", {input_info("P"), input_info("Q")}, 1));
-    t.add(cldnn::data("w_w", make_conv_weights(eng, 32, 32, 3)));
-    add_conv_p(t, "W", "in3", "w_w", 1);
-    t.add(eltwise("S", {input_info("W"), input_info("C")}, eltwise_mode::sum));
-    t.add(reorder("out_S", input_info("S"), format::bfyx, data_types::f32));
-    return t;
-}
-
-ExecutionConfig concat_sum_cfg(engine& eng, bool sum_switch, bool concat_switch, bool res_1a = true) {
-    ExecutionConfig config = get_test_default_config(eng);
-    config.set_property(ov::intel_gpu::memory_optimization_mode(ov::intel_gpu::MemoryOptMode::legacy));  // these tests pin the legacy (P1/P2-a) behaviour; the default is unified_pool
-    config.set_property(ov::intel_gpu::optimize_data(true));
-    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
-    config.set_property(ov::intel_gpu::queue_type(QueueTypes::in_order));
-    ov::intel_gpu::ImplForcingMap forced = {{"P", fsv16_impl(impl_types::ocl)}, {"Q", fsv16_impl(impl_types::ocl)},
-                                            {"C", fsv16_impl(impl_types::ocl)}, {"W", fsv16_impl(impl_types::onednn)}};
-    config.set_property(ov::intel_gpu::force_implementations(forced));
-    config.set_property(ov::intel_gpu::enable_sum_root_pool(sum_switch));
-    config.set_property(ov::intel_gpu::enable_concat_holder_pool(concat_switch));
-    config.set_property(ov::intel_gpu::enable_inplace_conflict_resolution(res_1a));
-    return config;
-}
-
 }  // namespace
 
-TEST(sum_root_pool_p1c1_onednn, C_6_rejected_class_flags_equal_switch_off) {
-    P1C0_SKIP_IF_NO_IMMAD();
-    auto& eng = get_test_engine();
-    for (bool concat_switch : {false, true}) {
-        auto t_on = topo_sum_into_concat(eng);
-        auto t_off = topo_sum_into_concat(eng);
-        auto on = program::build_program(eng, t_on, concat_sum_cfg(eng, true, concat_switch), false, false);
-        auto off = program::build_program(eng, t_off, concat_sum_cfg(eng, false, concat_switch), false, false);
-        P1C1_REQUIRE(on->get_node("C").can_be_optimized(), "C is not an in-place concat");
-        P1C1_REQUIRE(fusing::sum_writer_root_marks(on->get_node("W")).has_value(), "the sum of W (into the in-place concat) did not form");
-        std::vector<program_node*> marked;
-        const auto marks = class_level::collect_sum_root_marks(*on, &marked);
-        ASSERT_FALSE(marked.empty()) << "the deferral must have something to write back (non-vacuous)";
-        std::string why;
-        ASSERT_TRUE(class_level::sum_root_pool_active(*on, &why)) << why;
-        const auto census = class_level::run_sum_census(*on);
-        std::cout << "[C-6] concat_switch=" << concat_switch << " " << census.summary() << "\n";
-        EXPECT_EQ(pool_roots(*on).count("C"), 0u) << "the concat holder of a sum chain is never promoted";
-        for (auto* n : marked) {
-            EXPECT_FALSE(n->can_share_buffer()) << "marked node " << n->id() << " must be non-shareable after the backfill (I-C3)";
-        }
-        expect_same_state(*on, *off, std::string("rejected sum class, concat switch=") + (concat_switch ? "on" : "off"));
-        network n_on(on, 0), n_off(off, 0);
-        auto run = [&](network& n) {
-            n.set_input_data("in1", conv_input(eng, 16, 1));
-            n.set_input_data("in3", conv_input(eng, 32, 2));
-            auto outs = n.execute();
-            auto mem = outs.at("out_S").get_memory();
-            mem_lock<float, mem_lock_type::read> lock(mem, get_test_stream());
-            return std::vector<float>(lock.begin(), lock.end());
-        };
-        EXPECT_EQ(run(n_on), run(n_off));
-    }
-}
-
+// (C_6_rejected_class_flags_equal_switch_off was removed: it asserted that the P1 sum/concat switches refuse the mixed class "concat slots + sum
+// writer into the holder" and leave the flags of the switch-off build. unified_pool promotes that class by design (UIA-3b S-B4); the unified
+// expectation is concat_holder_pool_onednn.tb12u_unified_sum_into_the_holder_is_promoted. C_6b / C_7 below keep the still-rejected cases.)
 // C-6b: the second real rejected class: the view of the root is a no-op strided_slice (runtime skippable). L1S-5 rejects the class; the deferred marks of
 // root O (and the owner) are written by the backfill, so every flag and restriction equals the switch off.
 TEST(sum_root_pool_p1c1_onednn, C_6b_rejected_class_with_a_skippable_view_equals_switch_off) {
@@ -1651,33 +1567,19 @@ TEST(sum_root_pool_p1c1_onednn, C_6b_rejected_class_with_a_skippable_view_equals
     EXPECT_EQ(run_real(n_on, eng, g_on), run_real(n_off, eng, g_off));
 }
 
-// C-7: with the switch off, and with the switch on but a program-level predicate that is false (1a off), the legacy marking path runs and the result is
-// bit-identical to the plain switch off; outputs equal.
-TEST(sum_root_pool_p1c1_onednn, C_7_switch_off_is_bit_identical) {
-    SKIP_IF_SUM_ROOT_POOL_ENV_FORCED();
+// C-7: in the explicit legacy mode the legacy marking path runs: no class root, the chain root is out of the pool, outputs equal.
+TEST(sum_root_pool_p1c1_onednn, C_7_legacy_mode_keeps_the_legacy_marking) {
     P1C0_SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
     auto g = chain2_graph(eng, view_kind::none, false);
     auto off = build_real(eng, g, false);
     P1C1_REQUIRE(count_formed_writers(*off, g) == 2, "both oneDNN sums must form");
-    auto cfg_1a_off = real_cfg(eng, g, true);
-    cfg_1a_off.set_property(ov::intel_gpu::enable_inplace_conflict_resolution(false));
-    auto on_1a_off = program::build_program(eng, g.t, cfg_1a_off, false, false);   // consumes g.t: rebuild the topology for the next one
-    expect_same_state(*on_1a_off, *off, "switch on with 1a off (defer = false) vs switch off");
     EXPECT_TRUE(pool_roots(*off).empty());
     EXPECT_FALSE(off->get_node("O").can_share_buffer()) << "legacy: the chain root is out of the pool";
-    auto g2 = chain2_graph(eng, view_kind::none, false);
-    auto concat_only_cfg = real_cfg(eng, g2, false);
-    concat_only_cfg.set_property(ov::intel_gpu::enable_concat_holder_pool(true));
-    auto concat_only = program::build_program(eng, g2.t, concat_only_cfg, false, false);
-    auto g3 = chain2_graph(eng, view_kind::none, false);
-    auto off2 = build_real(eng, g3, false);
-    expect_same_state(*concat_only, *off2, "concat switch on only: sum chains untouched");
 }
 
 // C-8: outputs of the two configurations are elementwise equal (and the A/B row is printed).
 TEST(sum_root_pool_p1c1_onednn, C_8_ab_outputs_elementwise_equal) {
-    SKIP_IF_SUM_ROOT_POOL_ENV_FORCED();
     P1C0_SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
     for (bool with_view : {false, true}) {
@@ -1710,7 +1612,6 @@ TEST(sum_root_pool_p1c1_onednn, C_8_ab_outputs_elementwise_equal) {
 // C-9: W1 is downgraded by 1a (its sum would be overwritten while O still has a reader): W1 stops being a writer, becomes the root of the {W1 -> W2}
 // class as legacy_root(W2) (in `marked`), and is promoted.
 TEST(sum_root_pool_p1c1_onednn, C_9_downgraded_writer_becomes_root) {
-    SKIP_IF_SUM_ROOT_POOL_ENV_FORCED();
     P1C0_SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
     auto g = chain_mid_graph(eng);
@@ -1744,7 +1645,6 @@ TEST(sum_root_pool_p1c1_onednn, C_9_downgraded_writer_becomes_root) {
 // binary_add, so the attn FC output becomes the NEW chain root (the 15.1 GB ETC of Pattern C); two MLP-style sums (3 hops each) chain on it:
 // {P_far -> P_mlp1 -> P_mlp2}. At least two writers (design: C-10 variant with >= 2 writers, the real DiT block has one MLP writer per block).
 TEST(sum_root_pool_p1c1_onednn, C_10_dit_block_ab) {
-    SKIP_IF_SUM_ROOT_POOL_ENV_FORCED();
     P1C0_SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
     auto make = [&] {
@@ -1825,13 +1725,13 @@ topology topo_padded_root(engine& eng) {
 
 ExecutionConfig padded_cfg(engine& eng, bool sum_switch) {
     ExecutionConfig config = get_test_default_config(eng);
-    config.set_property(ov::intel_gpu::memory_optimization_mode(ov::intel_gpu::MemoryOptMode::legacy));  // these tests pin the legacy (P1/P2-a) behaviour; the default is unified_pool
+    // the removed P1 switches map to the default unified_pool architecture; all of them off maps to the explicit legacy mode
+    config.set_property(ov::intel_gpu::memory_optimization_mode((sum_switch) ? ov::intel_gpu::MemoryOptMode::unified_pool : ov::intel_gpu::MemoryOptMode::legacy));
     config.set_property(ov::intel_gpu::optimize_data(true));
     config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
     config.set_property(ov::intel_gpu::queue_type(QueueTypes::in_order));
     ov::intel_gpu::ImplForcingMap forced = {{"R", fsv16_impl(impl_types::ocl)}, {"Cp", fsv16_impl(impl_types::ocl)}, {"W", fsv16_impl(impl_types::onednn)}};
     config.set_property(ov::intel_gpu::force_implementations(forced));
-    config.set_property(ov::intel_gpu::enable_sum_root_pool(sum_switch));
     return config;
 }
 
@@ -1897,15 +1797,14 @@ TEST(sum_root_pool_p1c1_onednn, C_21_sum_class_and_concat_class_intersect) {
     };
     auto cfg = [&](bool on) {
         ExecutionConfig config = get_test_default_config(eng);
-        config.set_property(ov::intel_gpu::memory_optimization_mode(ov::intel_gpu::MemoryOptMode::legacy));  // these tests pin the legacy (P1/P2-a) behaviour; the default is unified_pool
+        // the removed P1 switches map to the default unified_pool architecture; all of them off maps to the explicit legacy mode
+        config.set_property(ov::intel_gpu::memory_optimization_mode((on || on) ? ov::intel_gpu::MemoryOptMode::unified_pool : ov::intel_gpu::MemoryOptMode::legacy));
         config.set_property(ov::intel_gpu::optimize_data(true));
         config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
         config.set_property(ov::intel_gpu::queue_type(QueueTypes::in_order));
         ov::intel_gpu::ImplForcingMap forced = {{"P", fsv16_impl(impl_types::ocl)}, {"Q", fsv16_impl(impl_types::ocl)}, {"C", fsv16_impl(impl_types::ocl)},
                                                 {"X", fsv16_impl(impl_types::ocl)}, {"W", fsv16_impl(impl_types::onednn)}};
         config.set_property(ov::intel_gpu::force_implementations(forced));
-        config.set_property(ov::intel_gpu::enable_sum_root_pool(on));
-        config.set_property(ov::intel_gpu::enable_concat_holder_pool(on));
 #ifdef GPU_DEBUG_CONFIG
         config.set_user_property({ov::intel_gpu::dump_alloc_trace(1)});
 #endif
@@ -2101,7 +2000,6 @@ TEST(sum_root_pool_p1c1_onednn, C_13_sum_into_crop_view_of_root) {
 
 // C-14: the estimate (program::get_estimated_device_mem_usage) differs between the two configurations; the exact relation is measured and reported.
 TEST(sum_root_pool_p1c1_onednn, C_14_estimate_differs_by_promoted_roots) {
-    SKIP_IF_SUM_ROOT_POOL_ENV_FORCED();
 #ifndef GPU_DEBUG_CONFIG
     GTEST_SKIP() << "the held-bytes snapshot used as the reference needs GPU_DEBUG_CONFIG";
 #else
@@ -2124,7 +2022,6 @@ TEST(sum_root_pool_p1c1_onednn, C_14_estimate_differs_by_promoted_roots) {
 
 // C-15: the root is the first poolable node of the graph (the first compute node after the inputs): lock the behaviour.
 TEST(sum_root_pool_p1c1_onednn, C_15_root_is_first_poolable_node) {
-    SKIP_IF_SUM_ROOT_POOL_ENV_FORCED();
     P1C0_SKIP_IF_NO_IMMAD();
     auto& eng = get_test_engine();
     auto g_on = chain_graph(eng);

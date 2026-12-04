@@ -8,9 +8,9 @@
 // writes <dir>/<tag>.memdeps.txt (restriction lists), <tag>.flags.txt ((is_pool_class_root, alias_pool_root_uid, can_share_buffer, cbo) per node),
 // <tag>.out.txt (output values) and <tag>.trace.txt (allocation trace, debug caps). Compare with `diff -r`.
 //
-// The graphs are the oneDNN sum graphs of concat_holder_pool_test.cpp (TB12 topology, with and without the sum into the holder) and of
-// sum_root_pool_test.cpp (FC chain, downgraded chain, sum class intersecting a concat class), copied here because their builders are file-static.
-// Configurations: legacy (all P1 switches off), P1-B-S only (enable_concat_holder_pool), P1-B-S + P1-B-D + P1-C (all three switches).
+// The graphs are oneDNN sum graphs (TB12 topology with and without the sum into the holder, FC chain, downgraded chain, sum class intersecting a
+// concat class), copied here from the removed P1 test files.
+// Configurations: legacy (memory_optimization_mode=legacy) and uni (unified_pool).
 // Without a oneDNN device (supports_immad) the file writes a marker and nothing else (not covered).
 
 #include "test_utils.h"
@@ -210,18 +210,13 @@ memory::ptr fill_f16(engine& eng, const layout& l, int variant) {
     return mem;
 }
 
-void dump_one(engine& eng, const std::string& dir, const std::string& tag, graph_item& g, bool concat, bool dynamic_concat, bool sum, bool unified = false) {
+void dump_one(engine& eng, const std::string& dir, const std::string& tag, graph_item& g, bool unified) {
     ExecutionConfig cfg = get_test_default_config(eng);
     cfg.set_property(ov::intel_gpu::optimize_data(true));
     cfg.set_property(ov::intel_gpu::allow_new_shape_infer(true));
     cfg.set_property(ov::intel_gpu::queue_type(QueueTypes::in_order));
     cfg.set_property(ov::intel_gpu::force_implementations(g.forced));
-    cfg.set_property(ov::intel_gpu::enable_concat_holder_pool(concat));
-    cfg.set_property(ov::intel_gpu::enable_dynamic_concat_holder_pool(dynamic_concat));
-    cfg.set_property(ov::intel_gpu::enable_sum_root_pool(sum));
-    if (unified) {   // dev3 corpus dimension (finalize forces the P1 switches off in this mode)
-        cfg.set_property(ov::intel_gpu::memory_optimization_mode(ov::intel_gpu::MemoryOptMode::unified_pool));
-    }
+    cfg.set_property(ov::intel_gpu::memory_optimization_mode(unified ? ov::intel_gpu::MemoryOptMode::unified_pool : ov::intel_gpu::MemoryOptMode::legacy));
 #ifdef GPU_DEBUG_CONFIG
     cfg.set_user_property({ov::intel_gpu::dump_alloc_trace(2)});
 #endif
@@ -280,15 +275,15 @@ TEST(mx6_dump, DISABLED_corpus) {
     }
     struct config_item {
         const char* tag;
-        bool concat, dyn, sum, unified;
+        bool unified;
     };
-    const std::vector<config_item> configs = {{"legacy", false, false, false, false}, {"p1bs", true, false, false, false}, {"p1all", true, true, true, false}, {"uni", false, false, false, true}};
+    const std::vector<config_item> configs = {{"legacy", false}, {"uni", true}};
     const std::vector<std::function<graph_item(engine&)>> makers = {
         [](engine& e) { return tb12_graph(e, true); }, [](engine& e) { return tb12_graph(e, false); }, intersect_graph, fc_chain_graph, fc_chain_mid_graph};
     for (const auto& mk : makers) {
         for (const auto& c : configs) {
             auto g = mk(eng);   // the optimizer rewrites the topology in place: a fresh one per run
-            dump_one(eng, dir, g.name + "." + c.tag, g, c.concat, c.dyn, c.sum, c.unified);
+            dump_one(eng, dir, g.name + "." + c.tag, g, c.unified);
         }
     }
 }

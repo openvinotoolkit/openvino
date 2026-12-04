@@ -15,6 +15,8 @@
 #include "class_level_memory_dependencies.h"
 #include "concatenation_inst.h"
 #include "intel_gpu/graph/network.hpp"
+#include "exec_axis.h"
+#include "inplace_proposal_guard.h"
 #include "intel_gpu/graph/program.hpp"
 #include "intel_gpu/graph/serialization/binary_buffer.hpp"
 #include "intel_gpu/plugin/compiled_model.hpp"
@@ -53,13 +55,11 @@ layout in_l(size_t f = 16) {
 
 ExecutionConfig make_cfg(engine& eng, bool holder_pool, QueueTypes q = QueueTypes::in_order, size_t trace_level = 1) {
     ExecutionConfig config = get_test_default_config(eng);
-    config.set_property(ov::intel_gpu::memory_optimization_mode(ov::intel_gpu::MemoryOptMode::legacy));  // these tests pin the legacy (P1/P2-a) behaviour; the default is unified_pool
+    // holder_pool=false: explicit legacy mode (the pre-pool baseline); holder_pool=true: the default unified_pool architecture
+    config.set_property(ov::intel_gpu::memory_optimization_mode(holder_pool ? ov::intel_gpu::MemoryOptMode::unified_pool : ov::intel_gpu::MemoryOptMode::legacy));
     config.set_property(ov::intel_gpu::optimize_data(true));
     config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
     config.set_property(ov::intel_gpu::queue_type(q));
-    if (holder_pool) {
-        config.set_property(ov::intel_gpu::enable_concat_holder_pool(true));
-    }
     if (q == QueueTypes::out_of_order) {
         // see T-OOOQ: oneDNN forces in_order, so it has to be switched off by a user property
         config.set_user_property({ov::intel_gpu::use_onednn(false)}, ov::OptionVisibility::RELEASE_INTERNAL);
@@ -566,7 +566,10 @@ TEST(concat_holder_pool, tb8_crop_graph_is_untouched) {
     for (auto* n : on.get_processing_order()) {
         const auto& m = off.get_node(n->id());
         EXPECT_FALSE(n->has_alias_pool_root()) << n->id();
-        EXPECT_EQ(n->get_memory_dependencies(), m.get_memory_dependencies()) << n->id() << " restrictions differ";
+        // unified_pool replaces the oooq entries between eligible nodes by the interval pool: it may only remove entries relative to the legacy mode
+        const std::set<uint32_t> on_r(n->get_memory_dependencies().begin(), n->get_memory_dependencies().end());
+        const std::set<uint32_t> off_r(m.get_memory_dependencies().begin(), m.get_memory_dependencies().end());
+        EXPECT_TRUE(std::includes(off_r.begin(), off_r.end(), on_r.begin(), on_r.end())) << n->id() << " unified restrictions are not a subset of the legacy ones";
         EXPECT_EQ(n->can_share_buffer(), m.can_share_buffer()) << n->id();
         EXPECT_EQ(n->can_be_optimized(), m.can_be_optimized()) << n->id();
     }
@@ -723,14 +726,26 @@ uint32_t mask_for(program& p, const std::string& id, const std::function<bool(ui
     return c ? class_level::pool_admission_reject_mask(*c, p, amb) : ~0u;
 }
 
-// A hand concat program: C flagged in place, switch on, memory dependencies built (the pass runs inside).
+// what the post-optimize pipeline does at the end: frozen exec axis and storage graph (a hand graph has none). Under unified_pool the storage
+// graph, not the hand-set flags, is the authority of class admission, so it must be rebuilt after the hand graph is flagged (see the same helper
+// in unified_inplace_uia3b_rem_test.cpp).
+void install_storage(program& prog) {
+    prog.set_exec_axis(std::make_unique<exec_axis>(exec_axis::build(prog)));
+    const auto mag = mutable_alias_graph::build(prog);
+    prog.set_storage_graph(std::make_unique<storage_graph>(storage_graph::build(prog, mag, *prog.get_exec_axis())));
+}
+
+// A hand concat program: C flagged in place with its slot proposal, unified_pool, storage graph installed, memory dependencies built by the
+// caller (the pass runs inside).
 program::ptr hand_promoted(engine& eng, topology& t, const std::vector<std::string>& outs = {"O"}) {
     auto prog = make_hand(eng, t, true, QueueTypes::in_order, false, false, outs);
     prog->get_node("C").can_be_optimized(true);
+    EXPECT_TRUE(inplace_proposal_guard::propose_concat_slots(prog->get_node("C"), binding_certainty::must_alias));
     // what prepare_buffer_fusing does for every predecessor of an in-place concat
     for (const auto& dep : prog->get_node("C").get_dependencies()) {
         dep.first->can_share_buffer(false);
     }
+    install_storage(*prog);
     return prog;
 }
 
@@ -951,6 +966,9 @@ TEST(concat_holder_pool_hand, r51_zero_alloc_requires_plain_second_users) {
             prog->get_node("E").can_be_optimized(true);
         } else if (variant == 2) {
             prog->get_node("E").set_runtime_skippable(true);
+        }
+        if (variant != 0) {
+            install_storage(*prog);   // the storage graph must see the flags set after hand_promoted
         }
         program_wrapper::prepare_memory_dependencies(*prog);
         ASSERT_TRUE(prog->get_node("C").is_pool_class_root()) << "variant " << variant << ": the class itself is promoted";
@@ -1185,17 +1203,15 @@ TEST(concat_holder_pool, tb25_second_user_is_a_view) {
     EXPECT_TRUE(prog.get_node("P1").has_alias_pool_root());
 }
 
-// TB26. The switch off (explicit false == default): no class flags anywhere, the route of every node/port equals the pre-P1-B-S inline predicate.
+// TB26. Explicit legacy mode: no class flags anywhere, the route of every node/port equals the pre-P1-B-S inline predicate (two builds are identical).
 TEST(concat_holder_pool, tb26_switch_off_is_bit_identical_to_the_legacy_predicate) {
     auto& eng = get_test_engine();
     for (auto mk : {std::function<topology()>([&]() { return topo_chain(eng); }), std::function<topology()>([]() { return topo_cascade(true); })}) {
         auto t_default = mk();
-        auto net_default = get_network(eng, t_default, make_cfg(eng, false), get_test_stream_ptr(), false);  // the switch is never set: default
+        auto net_default = get_network(eng, t_default, make_cfg(eng, false), get_test_stream_ptr(), false);
         auto t_off = mk();
         auto cfg_off = make_cfg(eng, false);
-        cfg_off.set_property(ov::intel_gpu::enable_concat_holder_pool(false));                            // explicit false
         auto net_off = get_network(eng, t_off, cfg_off, get_test_stream_ptr(), false);
-        ASSERT_FALSE(net_default->get_program()->get_config().get_enable_concat_holder_pool()) << "default is off";
         for (auto* n : net_off->get_program()->get_processing_order()) {
             const auto& d = net_default->get_program()->get_node(n->id());
             EXPECT_FALSE(n->is_pool_class_root()) << n->id();
@@ -1820,38 +1836,8 @@ TEST(concat_holder_pool_onednn, tb11_promoted_holder_next_to_an_unrelated_sum) {
     EXPECT_EQ(o_off, o_on);
     EXPECT_TRUE(lifetime_violations(*net_on).empty());
 }
-
-// TB12. The oneDNN sum writes into the in-place concat itself (F10 control graph: sum kept): the holder is the owner of a sum chain (defect B
-// marking, can_share_buffer(false)), its class has an in-place member and is never promoted. Outputs are identical.
-TEST(concat_holder_pool_onednn, tb12_sum_into_the_holder_blocks_the_promotion) {
-    P1B_SKIP_IF_NO_IMMAD();
-    auto& eng = get_test_engine();
-    auto t_off = topo_onednn_sum(eng, true);
-    auto t_on = topo_onednn_sum(eng, true);
-    auto net_off = get_network(eng, t_off, onednn_cfg(eng, false, onednn_forced(true)), get_test_stream_ptr(), false);
-    auto net_on = get_network(eng, t_on, onednn_cfg(eng, true, onednn_forced(true)), get_test_stream_ptr(), false);
-    auto& prog = *net_on->get_program();
-    ASSERT_TRUE(prog.get_node("C").can_be_optimized()) << dump_nodes(prog);
-    const bool sum_kept = onednn_eltwise_fusing_helpers::get_reused_eltwmem_idx(prog.get_node("W")) != -1;
-    std::cout << "[TB12] sum kept=" << sum_kept << " C cbs=" << prog.get_node("C").can_share_buffer() << "\n";
-    ASSERT_TRUE(sum_kept) << "precondition: the sum into the concat is legal in the control graph\n" << dump_nodes(prog);
-    EXPECT_FALSE(prog.get_node("C").is_pool_class_root()) << "the holder of a sum chain stays outside the pool\n" << dump_nodes(prog);
-    EXPECT_FALSE(prog.get_node("P").has_alias_pool_root());
-    EXPECT_EQ(class_level::check_b4_prime(prog), "");
-    const auto* aa = prog.get_alias_analysis();
-    const auto* c = aa->class_of(prog.get_node("C"));
-    ASSERT_NE(c, nullptr);
-    const auto mask = class_level::pool_admission_reject_mask(*c, prog, [&](uint32_t u) { return aa->uid_is_ambiguous(u); });
-    EXPECT_NE(mask & (class_level::rj_member_kind | class_level::rj_root_not_shareable | class_level::rj_reused_eltw), 0u) << class_level::to_string(mask);
-    const auto o_off = run_f16(*net_off, onednn_inputs(eng, true));
-    const auto o_on = run_f16(*net_on, onednn_inputs(eng, true));
-    EXPECT_EQ(o_off, o_on);
-
-    // TB23 (oneDNN variant a): force a root flag on a class with an in-place member: B4' must report it
-    prog.get_node("C").set_pool_class_root(true);
-    prog.get_node("C").can_share_buffer(true);
-    EXPECT_NE(class_level::check_b4_prime(prog), "") << "a promoted class with an in-place member (or a writer with a class route) must be reported";
-}
+// (tb12_sum_into_the_holder_blocks_the_promotion was removed: it asserted that the P1-B-S switch refuses the mixed class; unified_pool promotes it,
+// see tb12u below. In the explicit legacy mode no class is pooled at all.)
 
 // TB23 (oneDNN variant b): the dependency of a sum writer carries a class route -> B4' reports it.
 TEST(concat_holder_pool_onednn, tb23_b4_prime_reports_a_class_route_on_the_sum_dependency) {

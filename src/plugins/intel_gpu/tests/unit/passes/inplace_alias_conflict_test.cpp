@@ -393,10 +393,11 @@ TEST(inplace_alias_conflict, row8_noop_strided_slice_concat_dynamic) {
 //   conv3(conv2b(conv2(in2))) with eltwise sum fused, sum-input V.
 // ---------------------------------------------------------------------------------------------
 // Phase 1a (E1..E6): the oneDNN sum into a view whose owner has another reader.
-// The construction is probed first with the resolution switch OFF: the sum must really have formed at the end of the pipeline (frozen entry is
-// a sum, live predicate says sum, the view is cbo), otherwise GTEST_SKIP. Reader order is not forced by data in the non-late variants, so the
-// expectation is computed from exec_axis: the sum must be downgraded iff some reader of the owner class runs after the writer.
-// switch_off = E6: the same graph with the switch off must give wrong data for a late reader (otherwise the test proves nothing).
+// The construction is probed first on the built program: the sum must really have formed at the end of the pipeline (the frozen entry is a sum or
+// the executor downgraded exactly this writer, the live predicate says sum, the view is cbo), otherwise GTEST_SKIP. Reader order is not forced by
+// data in the non-late variants, so the expectation is computed from exec_axis: the sum must be downgraded iff some reader of the owner class runs
+// after the writer. (The former E6 witnesses, which built the same graphs with the resolution switch off to show wrong data, were removed
+// together with the switch.)
 static void expect_close_f32(const std::map<std::string, network_output>& outs, const std::map<std::string, network_output>& outs_ref,
                              const std::string& id, stream& stream, size_t* bad_out = nullptr) {
     const auto got = read_f32(outs.at(id), stream);
@@ -415,7 +416,7 @@ static void expect_close_f32(const std::map<std::string, network_output>& outs, 
     }
 }
 
-static void run_row11(format conv_fmt, bool use_resample_view = false, bool late_reader = false, bool switch_off = false) {
+static void run_row11(format conv_fmt, bool use_resample_view = false, bool late_reader = false) {
     auto& engine = get_test_engine();
     auto& stream = get_test_stream();
     if (!engine.get_device_info().supports_immad) {
@@ -471,7 +472,7 @@ static void run_row11(format conv_fmt, bool use_resample_view = false, bool late
     add_topo(test_t); add_topo(ref_t);
 
     ov::intel_gpu::ImplementationDesc od = {conv_fmt, "", impl_types::onednn};
-    auto make_config = [&](bool resolution_on) {
+    auto make_config = [&]() {
         ExecutionConfig config = get_test_default_config(engine);
         config.set_property(ov::intel_gpu::memory_optimization_mode(ov::intel_gpu::MemoryOptMode::legacy));  // pins the legacy restriction behaviour
         config.set_property(ov::intel_gpu::optimize_data(true));
@@ -479,7 +480,6 @@ static void run_row11(format conv_fmt, bool use_resample_view = false, bool late
         if (use_resample_view)
             forced.emplace("view", ov::intel_gpu::ImplementationDesc{conv_fmt, "", impl_types::ocl});
         config.set_property(ov::intel_gpu::force_implementations(forced));
-        config.set_property(ov::intel_gpu::enable_inplace_conflict_resolution(resolution_on));
         return config;
     };
     ExecutionConfig config_ref = get_test_default_config(engine);
@@ -489,8 +489,17 @@ static void run_row11(format conv_fmt, bool use_resample_view = false, bool late
     net_ref.set_input_data("in1", in1); net_ref.set_input_data("in2", in2);
     auto outs_ref = net_ref.execute();
 
-    // probe with the switch off: formation + order
-    auto probe = program::build_program(engine, test_t, make_config(false));
+    // formation + order, probed on the built program
+    auto prog = program::build_program(engine, test_t, make_config());
+    const auto* rep = prog->get_inplace_conflict_report();
+    ASSERT_NE(rep, nullptr);
+    auto& probe = prog;
+    const auto downgraded_writer = [&](const std::string& id) {
+        for (const auto& e : rep->entries) {
+            if (e.writer_id == id) return true;
+        }
+        return false;
+    };
     bool sum_formed = false;
     int32_t sum_dep = -1;
     if (probe->has_node("conv3") && probe->has_node("conv1") && probe->has_node("view")) {
@@ -505,7 +514,7 @@ static void run_row11(format conv_fmt, bool use_resample_view = false, bool late
             const auto owner = program_helpers::resolve_buffer_owner(*c3.get_dependencies()[fd.outer_dep_start_idx].first,
                                                                      program_helpers::view_resolution::settled_only).owner;
             if (ft == onednn_eltwise_fusing_helpers::add_fusing_type::sum &&
-                onednn_eltwise_fusing_helpers::is_frozen_inplace_post_op(c3, fd.outer_dep_start_idx, eltwise_mode::sum) &&
+                (onednn_eltwise_fusing_helpers::is_frozen_inplace_post_op(c3, fd.outer_dep_start_idx, eltwise_mode::sum) || downgraded_writer("conv3")) &&
                 owner != nullptr && owner->id() == "conv1") {
                 sum_formed = true;
                 sum_dep = fd.outer_dep_start_idx;
@@ -531,28 +540,14 @@ static void run_row11(format conv_fmt, bool use_resample_view = false, bool late
     }
     std::cout << "[FLAGS] late_after=" << late_after << " sum_dep=" << sum_dep << std::endl;
 
-    auto prog = program::build_program(engine, test_t, make_config(!switch_off));
     network net(prog, 0);
     net.set_input_data("in1", in1); net.set_input_data("in2", in2);
     auto outs = net.execute();
     dump_flags(*prog, {"conv1", "view", "reader", "conv2", "conv2b", "conv3", "sum", "late"});
 
-    const auto* rep = prog->get_inplace_conflict_report();
-    ASSERT_NE(rep, nullptr);
     auto& c3 = prog->get_node("conv3");
-    size_t bad = 0;
-    for (const char* id : {"out_reader", "out_sum"}) expect_close_f32(outs, outs_ref, id, stream, switch_off ? &bad : nullptr);
-    if (late_reader) expect_close_f32(outs, outs_ref, "out_late", stream, switch_off ? &bad : nullptr);
-    if (switch_off) {
-        // E6 distinguishing: the switch is off, so the sum is kept; if a reader runs after it the data must be wrong
-        EXPECT_EQ(rep->skipped_reason, "disabled");
-        EXPECT_TRUE(onednn_eltwise_fusing_helpers::is_frozen_inplace_post_op(c3, sum_dep, eltwise_mode::sum));
-        if (!late_after) {
-            GTEST_SKIP() << "construction not formed: no reader of the owner runs after the sum in this processing order";
-        }
-        EXPECT_GT(bad, 0u) << "switch off + a reader after the writer must observe the overwritten owner (F4 row 11)";
-        return;
-    }
+    for (const char* id : {"out_reader", "out_sum"}) expect_close_f32(outs, outs_ref, id, stream);
+    if (late_reader) expect_close_f32(outs, outs_ref, "out_late", stream);
     EXPECT_EQ(!rep->entries.empty(), late_after) << "downgrade iff some reader of the owner runs after the sum; " << rep->summary();
     EXPECT_EQ(onednn_eltwise_fusing_helpers::is_frozen_inplace_post_op(c3, sum_dep, eltwise_mode::sum), !late_after);
     if (late_after) {
@@ -582,15 +577,6 @@ TEST(inplace_alias_conflict, row11_onednn_sum_into_resample_view_with_other_read
 // As above, plus a second reader of the owner conv1 that is forced (data dependency on the sum result) to run AFTER conv3.
 TEST(inplace_alias_conflict, row11_onednn_sum_into_resample_view_with_late_reader) {
     run_row11(format::b_fs_yx_fsv16, true, true);
-}
-
-// E6: the same constructions with the resolution switch OFF must give wrong data for the late reader (otherwise the downgrade is not needed).
-TEST(inplace_alias_conflict, row11_switch_off_late_reader_is_wrong_resample_view) {
-    run_row11(format::b_fs_yx_fsv16, true, true, /*switch_off=*/true);
-}
-
-TEST(inplace_alias_conflict, row11_switch_off_late_reader_is_wrong_reshape_view) {
-    run_row11(format::b_fs_yx_fsv16, false, true, /*switch_off=*/true);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -639,12 +625,11 @@ TEST(inplace_alias_conflict, row11b_onednn_sum_into_owner_with_late_reader_of_an
     add_topo(test_t);
     add_topo(ref_t);
     ov::intel_gpu::ImplementationDesc od = {format::b_fs_yx_fsv16, "", impl_types::onednn};
-    auto make_config = [&](bool resolution_on) {
+    auto make_config = [&]() {
         ExecutionConfig config = get_test_default_config(engine);
         config.set_property(ov::intel_gpu::optimize_data(true));
         config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{
             {"A", od}, {"X", od}, {"Cc", od}, {"R", ov::intel_gpu::ImplementationDesc{format::b_fs_yx_fsv16, "", impl_types::ocl}}}));
-        config.set_property(ov::intel_gpu::enable_inplace_conflict_resolution(resolution_on));
         return config;
     };
     ExecutionConfig config_ref = get_test_default_config(engine);
@@ -654,9 +639,13 @@ TEST(inplace_alias_conflict, row11b_onednn_sum_into_owner_with_late_reader_of_an
     net_ref.set_input_data("in1", in1);
     auto outs_ref = net_ref.execute();
 
-    // N10 / C1: probe with the switch OFF: the construction must really contain the formed sum into A (frozen sum AND live sum, outer
-    // dependency A) and the cbo view R
-    auto probe = program::build_program(engine, test_t, make_config(false));
+    // N10 / C1: probe on the built program: the construction must really contain the formed sum into A (frozen sum or downgraded by the executor,
+    // AND live sum, outer dependency A) and the cbo view R
+    auto prog = program::build_program(engine, test_t, make_config());
+    auto& probe = prog;
+    const auto* probe_rep = prog->get_inplace_conflict_report();
+    ASSERT_NE(probe_rep, nullptr);
+    const bool cc_downgraded = !probe_rep->entries.empty() && probe_rep->entries[0].writer_id == "Cc";
     bool sum_formed = false;
     int32_t sum_dep = -1;
     if (probe->has_node("Cc") && probe->has_node("A") && probe->has_node("R")) {
@@ -664,7 +653,7 @@ TEST(inplace_alias_conflict, row11b_onednn_sum_into_owner_with_late_reader_of_an
         for (const auto& fd : c3.get_fused_primitives()) {
             if (fd.is_type<eltwise>() && fd.has_outer_dep()) {
                 sum_formed = onednn_eltwise_fusing_helpers::get_add_fusing_type(c3, fd) == onednn_eltwise_fusing_helpers::add_fusing_type::sum &&
-                             onednn_eltwise_fusing_helpers::is_frozen_inplace_post_op(c3, fd.outer_dep_start_idx, eltwise_mode::sum) &&
+                             (onednn_eltwise_fusing_helpers::is_frozen_inplace_post_op(c3, fd.outer_dep_start_idx, eltwise_mode::sum) || cc_downgraded) &&
                              c3.get_dependencies()[fd.outer_dep_start_idx].first->id() == "A";
                 sum_dep = fd.outer_dep_start_idx;
             }
@@ -683,7 +672,6 @@ TEST(inplace_alias_conflict, row11b_onednn_sum_into_owner_with_late_reader_of_an
             GTEST_SKIP() << "construction not formed: Y does not run after the writer on a valid exec_axis";
         }
     }
-    auto prog = program::build_program(engine, test_t, make_config(true));
     {
         const auto* rep = prog->get_inplace_conflict_report();
         ASSERT_NE(rep, nullptr);

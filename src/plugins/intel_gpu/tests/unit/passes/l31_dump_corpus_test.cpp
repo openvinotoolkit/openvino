@@ -5,7 +5,8 @@
 // P2-a L31 (audit C11): cross-binary neutrality corpus. DISABLED by default (it is a data producer, not a check). Run it with
 //     OV_GPU_L31_DUMP_DIR=<dir> ov_gpu_unit_tests --gtest_also_run_disabled_tests --gtest_filter='l31_dump.DISABLED_corpus'
 // in BOTH the binary of the commit under test and a binary built at the baseline (the same file is dropped into the baseline tree; it only
-// uses APIs that exist at the baseline and never touches enable_inorder_lifetime_restrictions, i.e. it exercises "switch off" on both sides).
+// uses APIs that exist at the baseline). The `.pools` tags of older versions (switches on) were removed together with the switches; the
+// non-`.uni` tags run with the default memory_optimization_mode.
 // For each (topology, queue) it writes <dir>/<tag>.memdeps.txt (same text as program::get_memory_dependencies_string()), <tag>.trace.txt
 // (allocation trace records, debug caps builds) and <tag>.out.txt (output values). tests/unit/passes/l31_compare.sh diffs two directories.
 
@@ -121,7 +122,7 @@ std::vector<float> read_f32(const network_output& o) {
     return std::vector<float>(p.begin(), p.begin() + std::min<size_t>(p.size(), o.get_layout().count()));
 }
 
-// dev3 corpus dimension: memory_optimization_mode=unified_pool for the whole run of the corpus (the P1 switches are forced off by finalize in that mode)
+// dev3 corpus dimension: memory_optimization_mode=unified_pool for the whole run of the corpus 
 bool g_unified = false;
 void apply_unified(ExecutionConfig& cfg) {
     if (g_unified) {
@@ -135,14 +136,8 @@ void write(const std::string& path, const std::string& text) {
 }
 
 void dump_one(engine& eng, const std::string& dir, const std::string& tag, const topology& topo, QueueTypes q, const std::vector<std::string>& outputs,
-              bool dynamic, bool pools = false) {
+              bool dynamic) {
     ExecutionConfig cfg = get_test_default_config(eng);
-    if (pools) {
-        // P1-B-S, P1-B-D and P1-C switches on (all exist at the baseline commit); the P2-a switch is never touched
-        cfg.set_property(ov::intel_gpu::enable_concat_holder_pool(true));
-        cfg.set_property(ov::intel_gpu::enable_dynamic_concat_holder_pool(true));
-        cfg.set_property(ov::intel_gpu::enable_sum_root_pool(true));
-    }
     cfg.set_property(ov::intel_gpu::optimize_data(true));
     cfg.set_property(ov::intel_gpu::allow_new_shape_infer(true));
     cfg.set_property(ov::intel_gpu::queue_type(q));
@@ -211,7 +206,7 @@ std::string memdeps_text(program& prog) {
     return md.str();
 }
 
-void dump_build_only(engine& eng, const std::string& dir, const std::string& tag, const std::function<topology()>& make, QueueTypes q, bool pools, bool hand = false) {
+void dump_build_only(engine& eng, const std::string& dir, const std::string& tag, const std::function<topology()>& make, QueueTypes q, bool hand = false) {
     ExecutionConfig cfg = get_test_default_config(eng);
     cfg.set_property(ov::intel_gpu::optimize_data(true));
     cfg.set_property(ov::intel_gpu::allow_new_shape_infer(true));
@@ -219,11 +214,6 @@ void dump_build_only(engine& eng, const std::string& dir, const std::string& tag
     apply_unified(cfg);
     if (q == QueueTypes::out_of_order) {
         cfg.set_user_property({ov::intel_gpu::use_onednn(false)}, ov::OptionVisibility::RELEASE_INTERNAL);
-    }
-    if (pools) {
-        cfg.set_property(ov::intel_gpu::enable_concat_holder_pool(true));
-        cfg.set_property(ov::intel_gpu::enable_dynamic_concat_holder_pool(true));
-        cfg.set_property(ov::intel_gpu::enable_sum_root_pool(true));
     }
     try {
         if (hand) {
@@ -267,7 +257,7 @@ topology lora_topology() {
     return t;
 }
 
-void dump_condition(engine& eng, const std::string& dir, const std::string& tag, QueueTypes q, bool pools) {
+void dump_condition(engine& eng, const std::string& dir, const std::string& tag, QueueTypes q) {
     const layout dl{data_types::f32, format::bfyx, tensor{1, 1, 4, 1}};
     const layout pl{data_types::u8, format::bfyx, tensor{1, 1, 1, 1}};
     ExecutionConfig cfg = get_test_default_config(eng);
@@ -276,11 +266,6 @@ void dump_condition(engine& eng, const std::string& dir, const std::string& tag,
     apply_unified(cfg);
     if (q == QueueTypes::out_of_order) {
         cfg.set_user_property({ov::intel_gpu::use_onednn(false)}, ov::OptionVisibility::RELEASE_INTERNAL);
-    }
-    if (pools) {
-        cfg.set_property(ov::intel_gpu::enable_concat_holder_pool(true));
-        cfg.set_property(ov::intel_gpu::enable_dynamic_concat_holder_pool(true));
-        cfg.set_property(ov::intel_gpu::enable_sum_root_pool(true));
     }
 #ifdef GPU_DEBUG_CONFIG
     cfg.set_user_property({ov::intel_gpu::dump_alloc_trace(2)});
@@ -361,18 +346,14 @@ TEST(l31_dump, DISABLED_corpus) {
     for (const auto& it : corpus) {
         dump_one(eng, dir, std::string(it.name) + ".in_order" + usfx, it.make(), QueueTypes::in_order, it.outs, it.dyn);
         dump_one(eng, dir, std::string(it.name) + ".ooo" + usfx, it.make(), QueueTypes::out_of_order, it.outs, it.dyn);
-        // the P1 switches (concat holder pool, dynamic holder pool, sum root pool) on, the P2-a switch untouched
-        dump_one(eng, dir, std::string(it.name) + ".in_order.pools" + usfx, it.make(), QueueTypes::in_order, it.outs, it.dyn, true);
-        dump_one(eng, dir, std::string(it.name) + ".ooo.pools" + usfx, it.make(), QueueTypes::out_of_order, it.outs, it.dyn, true);
     }
-    for (const bool pools : {false, true}) {
-        const std::string sfx = pools ? ".pools" : "";
-        dump_build_only(eng, dir, "state.in_order" + sfx + usfx, state_topology, QueueTypes::in_order, pools);
-        dump_build_only(eng, dir, "state.ooo" + sfx + usfx, state_topology, QueueTypes::out_of_order, pools);
-        dump_build_only(eng, dir, "lora.in_order" + sfx + usfx, lora_topology, QueueTypes::in_order, pools, true);
-        dump_build_only(eng, dir, "lora.ooo" + sfx + usfx, lora_topology, QueueTypes::out_of_order, pools, true);
-        dump_condition(eng, dir, "condition.in_order" + sfx + usfx, QueueTypes::in_order, pools);
-        dump_condition(eng, dir, "condition.ooo" + sfx + usfx, QueueTypes::out_of_order, pools);
+    {
+        dump_build_only(eng, dir, "state.in_order" + usfx, state_topology, QueueTypes::in_order);
+        dump_build_only(eng, dir, "state.ooo" + usfx, state_topology, QueueTypes::out_of_order);
+        dump_build_only(eng, dir, "lora.in_order" + usfx, lora_topology, QueueTypes::in_order, true);
+        dump_build_only(eng, dir, "lora.ooo" + usfx, lora_topology, QueueTypes::out_of_order, true);
+        dump_condition(eng, dir, "condition.in_order" + usfx, QueueTypes::in_order);
+        dump_condition(eng, dir, "condition.ooo" + usfx, QueueTypes::out_of_order);
     }
     }
     g_unified = false;

@@ -98,18 +98,13 @@ void import_and_check(ov::Core& core, const std::string& blob, const char* mode)
 
 }  // namespace
 
-TEST(unified_inplace_uia5, T1a_pool_switches_are_not_caching_properties) {
+TEST(unified_inplace_uia5, T1a_memory_optimization_switches_are_not_caching_properties) {
     auto& eng = get_test_engine();
     UIA5_REQUIRE_OCL(eng);
     ov::Core core;
     std::vector<ov::PropertyName> caching;
     ASSERT_NO_THROW(caching = core.get_property("GPU", ov::internal::caching_properties));
     const std::vector<std::string> names = {ov::intel_gpu::memory_optimization_mode.name(),
-                                            ov::intel_gpu::enable_concat_holder_pool.name(),
-                                            ov::intel_gpu::enable_dynamic_concat_holder_pool.name(),
-                                            ov::intel_gpu::enable_sum_root_pool.name(),
-                                            ov::intel_gpu::enable_inorder_lifetime_restrictions.name(),
-                                            ov::intel_gpu::enable_inplace_conflict_resolution.name(),
                                             ov::intel_gpu::enable_alias_shadow_validation.name()};
     for (const auto& n : names) {
         EXPECT_EQ(std::find(caching.begin(), caching.end(), n), caching.end()) << n << " must not be part of the cache key";

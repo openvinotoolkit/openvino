@@ -3,7 +3,7 @@
 //
 
 // UIA audit (design 20) Step 3.5 candidates: characterisation tests and runtime probes. Tests only, no product code is touched.
-//  * N1       dynamic condition / loop pass-through vs the P2-a lifetime switch (enable_inorder_lifetime_restrictions)
+//  * N1       dynamic condition / loop pass-through (the `lifetime` argument of the helpers is a legacy of the removed P2-a switch and is ignored)
 //  * NEW-1    padded pool ignores the z dimension
 //  * NEW-4/F25 zero byte internal buffer descriptors (static, dynamic, cl_mem)
 //  * maybe-CPU consistency probe, NEW-2 (external OOO queue), NEW-3 (loop trip count), P2-1 (sum fused conv before concat)
@@ -60,7 +60,7 @@ ExecutionConfig probe_cfg(engine& eng, bool pool, bool lifetime) {
     config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
     config.set_property(ov::intel_gpu::queue_type(QueueTypes::in_order));
     config.set_property(ov::intel_gpu::enable_memory_pool(pool));
-    config.set_property(ov::intel_gpu::enable_inorder_lifetime_restrictions(lifetime));
+    (void)lifetime;  // the P2-a switch was removed
     return config;
 }
 

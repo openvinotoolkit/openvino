@@ -20,6 +20,8 @@
 #include "class_level_memory_dependencies.h"
 #include "concatenation_inst.h"
 #include "intel_gpu/graph/network.hpp"
+#include "exec_axis.h"
+#include "inplace_proposal_guard.h"
 #include "intel_gpu/graph/program.hpp"
 #include "intel_gpu/graph/serialization/binary_buffer.hpp"
 #include "intel_gpu/plugin/compiled_model.hpp"
@@ -60,22 +62,15 @@ struct sw {
 };
 
 const sw OFF{false, false};
-const sw MAIN_ONLY{true, false};
 const sw BOTH{true, true};
-const sw DYN_ONLY{false, true};
 
 ExecutionConfig make_cfg(engine& eng, const sw& s) {
     ExecutionConfig config = get_test_default_config(eng);
-    config.set_property(ov::intel_gpu::memory_optimization_mode(ov::intel_gpu::MemoryOptMode::legacy));  // these tests pin the legacy (P1/P2-a) behaviour; the default is unified_pool
+    // OFF: explicit legacy mode; every other switch combination of the removed P1-B switches maps to the default unified_pool architecture
+    config.set_property(ov::intel_gpu::memory_optimization_mode((s.main || s.dyn) ? ov::intel_gpu::MemoryOptMode::unified_pool : ov::intel_gpu::MemoryOptMode::legacy));
     config.set_property(ov::intel_gpu::optimize_data(true));
     config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
     config.set_property(ov::intel_gpu::queue_type(s.q));
-    if (s.main) {
-        config.set_property(ov::intel_gpu::enable_concat_holder_pool(true));
-    }
-    if (s.dyn) {
-        config.set_property(ov::intel_gpu::enable_dynamic_concat_holder_pool(true));
-    }
     if (!s.forced.empty()) {
         config.set_property(ov::intel_gpu::force_implementations(s.forced));
     }
@@ -716,13 +711,23 @@ topology hand_dyn_topology() {
     return t;
 }
 
+// what the post-optimize pipeline does at the end: frozen exec axis and storage graph (a hand graph has none). Under unified_pool the storage graph
+// is the authority of class admission, so it is rebuilt after the hand graph is flagged (same helper as in unified_inplace_uia3b_rem_test.cpp).
+void install_storage(program& prog) {
+    prog.set_exec_axis(std::make_unique<exec_axis>(exec_axis::build(prog)));
+    const auto mag = mutable_alias_graph::build(prog);
+    prog.set_storage_graph(std::make_unique<storage_graph>(storage_graph::build(prog, mag, *prog.get_exec_axis())));
+}
+
 program::ptr hand_dyn(engine& eng, topology& t, const sw& s, const std::vector<std::string>& outs = {"O"}) {
     auto prog = make_hand(eng, t, s, outs);
     prog->get_node("C").can_be_optimized(true);
     prog->get_node("C").set_runtime_skippable(true);  // what prepare_buffer_fusing does for a dynamic in-place concat
+    inplace_proposal_guard::propose_concat_slots(prog->get_node("C"), binding_certainty::may_alias);
     for (const auto& dep : prog->get_node("C").get_dependencies()) {
         dep.first->can_share_buffer(false);
     }
+    install_storage(*prog);
     return prog;
 }
 
@@ -750,22 +755,8 @@ TEST(dynamic_concat_holder_pool_hand, td10_l1_masks_of_a_dynamic_class) {
         EXPECT_EQ(route_of(prog->get_node("P1")), primitive_inst::alloc_route::DIRECT);
         EXPECT_EQ(class_level::check_b4_prime(*prog), "");
     }
-    {  // sub switch off: exactly the P1-B-S decision
-        auto t = hand_dyn_topology();
-        auto prog = hand_dyn(eng, t, MAIN_ONLY);
-        const uint32_t m = mask_of(*prog, "C");
-        // unchanged from P1-B-S: the MAY_SUBREGION slots fail the static member kind rule and the dynamic nodes set rj_dynamic
-        EXPECT_EQ(m, class_level::rj_dynamic | class_level::rj_member_kind) << class_level::to_string(m);
-        program_wrapper::prepare_memory_dependencies(*prog);
-        expect_no_class_flags(*prog, "sub switch off");
-    }
-    {  // only the sub switch: no-op
-        auto t = hand_dyn_topology();
-        auto prog = hand_dyn(eng, t, DYN_ONLY);
-        EXPECT_NE(mask_of(*prog, "C") & class_level::rj_program_level, 0u);
-        program_wrapper::prepare_memory_dependencies(*prog);
-        expect_no_class_flags(*prog, "sub switch only");
-    }
+    // (the "sub switch off" and "only the sub switch" blocks were removed together with the P1-B switches: they described combinations that no
+    // longer exist; legacy mode pools no class at all)
     {  // MAY_VIEW member of a dynamic class is accepted; a static member or a static reader is rejected with rj_mixed_dynamic
         auto t = hand_dyn_topology();
         t.add(input_layout("sin", layout{ov::PartialShape{1, 4, 4, 4}, data_types::f32, format::bfyx}));
@@ -895,7 +886,7 @@ TEST(dynamic_concat_holder_pool_hand, td11_invariants_on_a_dynamic_class_with_a_
     t.add(input_layout("in3", dyn4()));
     t.add(activation("Z", input_info("in3"), activation_func::relu));
     t.add(eltwise("EE", {input_info("Z"), input_info("A")}, eltwise_mode::sum));
-    auto prog = hand_dyn(eng, t, MAIN_ONLY, {"O", "EE"});  // the generator does not promote here (sub switch off): this is plain R0
+    auto prog = hand_dyn(eng, t, OFF, {"O", "EE"});  // legacy mode: the generator does not promote, this is plain R0
     program_wrapper::prepare_memory_dependencies(*prog);
     auto aa = alias_analysis::build(*prog);
     const alias_class* c = aa.class_of(prog->get_node("C"));
@@ -965,7 +956,7 @@ TEST(dynamic_concat_holder_pool, td17_member_uid_and_holder_block) {
 TEST(dynamic_concat_holder_pool, td2b_root_restrictions_cover_all_predecessors) {
     auto& eng = get_test_engine();
     auto t_off = topo_third_party();
-    auto off = make_net(eng, t_off, MAIN_ONLY);  // LEGACY restrictions (class rejected: dynamic)
+    auto off = make_net(eng, t_off, OFF);  // LEGACY mode restrictions (no class pool)
     auto t_on = topo_third_party();
     auto on = make_net(eng, t_on, BOTH);
     auto& po = *on->get_program();
@@ -1017,71 +1008,8 @@ TEST(dynamic_concat_holder_pool, td8_real_oooq_is_untouched) {
     EXPECT_EQ(run_round(*net_on, eng, s, 1), run_round(*net_off, eng, s, 1));
 }
 
-// ==============================================================================================================================
-// TD9 (neutrality). With the sub switch off (main on), and with only the sub switch on, flags, restrictions and the allocation trace over several
-// rounds are those of the all-off build.
-// ==============================================================================================================================
-namespace {
-struct trace_row {
-    std::string node;
-    size_t port;
-    uint64_t bytes;
-    bool pooled;
-    std::string reason;
-    bool operator==(const trace_row& o) const {
-        return node == o.node && port == o.port && bytes == o.bytes && pooled == o.pooled && reason == o.reason;
-    }
-};
-std::vector<trace_row> trace_of(network& net) {
-    std::vector<trace_row> v;
-#ifdef GPU_DEBUG_CONFIG
-    for (const auto& r : net.get_alloc_trace_records()) {
-        v.push_back({r.node_id, r.port, r.bytes, r.pooled, r.reason});
-    }
-#else
-    (void)net;
-#endif
-    return v;
-}
-}  // namespace
-
-TEST(dynamic_concat_holder_pool, td9_switches_off_is_neutral) {
-    auto& eng = get_test_engine();
-    const std::vector<round_t> rounds = {{s3(4, 4), 1}, {s3(16, 16), 2}, {s3(2, 2), 3}, {s3(8, 0), 4}, {s3(4, 4), 5}};
-    sw off_t = OFF;
-    off_t.trace = 2;
-    sw main_t = MAIN_ONLY;
-    main_t.trace = 2;
-    sw dyn_t = DYN_ONLY;
-    dyn_t.trace = 2;
-    for (const auto& variant : {main_t, dyn_t}) {
-        auto t0 = topo_third_party();
-        auto base = make_net(eng, t0, off_t);
-        auto t1 = topo_third_party();
-        auto net = make_net(eng, t1, variant);
-        for (auto* n : net->get_program()->get_processing_order()) {
-            const auto& m = base->get_program()->get_node(n->id());
-            EXPECT_FALSE(n->is_pool_class_root()) << n->id();
-            EXPECT_FALSE(n->has_alias_pool_root()) << n->id();
-            EXPECT_EQ(n->get_memory_dependencies(), m.get_memory_dependencies()) << n->id();
-            EXPECT_EQ(n->can_share_buffer(), m.can_share_buffer()) << n->id();
-            EXPECT_EQ(n->can_be_optimized(), m.can_be_optimized()) << n->id();
-            EXPECT_EQ(route_of(*n), route_of(m)) << n->id();
-        }
-        for (const auto& r : rounds) {
-            EXPECT_EQ(run_round(*net, eng, r.s, r.seed), run_round(*base, eng, r.s, r.seed));
-        }
-        const auto a = trace_of(*net);
-        const auto b = trace_of(*base);
-        ASSERT_EQ(a.size(), b.size());
-        for (size_t i = 0; i < a.size(); ++i) {
-            EXPECT_TRUE(a[i] == b[i]) << "allocation " << i << " differs: " << a[i].node << "/" << b[i].node << " " << a[i].reason << "/" << b[i].reason;
-        }
-#ifndef GPU_DEBUG_CONFIG
-        std::cout << "[TD9] GPU_DEBUG_CONFIG off: allocation trace comparison not available\n";
-#endif
-    }
-}
+// (td9_switches_off_is_neutral was removed: it compared the P1-B switch combinations "main only" / "sub only" with the all-off program; those
+// combinations no longer exist, and unified_pool is not neutral by design.)
 
 // ==============================================================================================================================
 // TD13 (TB13). Cache round trip of a promoted dynamic class: the flags survive an import in a session whose switches are off (the route follows the
@@ -1233,13 +1161,16 @@ TEST(dynamic_concat_holder_pool_hand, td7a_output_views_keep_the_class_out_of_th
             return prog;
         };
         auto on = build(BOTH);
-        auto sub_off = build(MAIN_ONLY);
+        auto sub_off = build(OFF);   // legacy mode
         EXPECT_NE(mask_of(*on, "C") & class_level::rj_placement, 0u) << "variant " << variant << ": " << class_level::to_string(mask_of(*on, "C"));
         program_wrapper::prepare_memory_dependencies(*on);
         program_wrapper::prepare_memory_dependencies(*sub_off);
         expect_no_class_flags(*on, "output view");
         for (auto* n : on->get_processing_order()) {
-            EXPECT_EQ(n->get_memory_dependencies(), sub_off->get_node(n->id()).get_memory_dependencies()) << n->id();
+            // unified_pool replaces oooq entries between eligible nodes by the interval pool: it may only remove entries relative to the legacy mode
+            const std::set<uint32_t> on_r(n->get_memory_dependencies().begin(), n->get_memory_dependencies().end());
+            const std::set<uint32_t> off_r(sub_off->get_node(n->id()).get_memory_dependencies().begin(), sub_off->get_node(n->id()).get_memory_dependencies().end());
+            EXPECT_TRUE(std::includes(off_r.begin(), off_r.end(), on_r.begin(), on_r.end())) << n->id() << " unified restrictions are not a subset of the legacy ones";
             EXPECT_EQ(n->can_share_buffer(), sub_off->get_node(n->id()).can_share_buffer()) << n->id();
         }
     }

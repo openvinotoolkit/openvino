@@ -413,7 +413,7 @@ TEST(unified_inplace_uia3a, BLOB_v5_version_gate_old_blob_rejected_and_roundtrip
         }
     }
 
-    // a blob that carries the previous descriptor version (4) is rejected
+    // a blob that carries the previous descriptor version is rejected
     bool rejected = false;
     for (size_t off = 0; off + sizeof(uint32_t) <= std::min<size_t>(blob.size(), 512) && !rejected; ++off) {
         uint32_t val = 0;
@@ -422,7 +422,7 @@ TEST(unified_inplace_uia3a, BLOB_v5_version_gate_old_blob_rejected_and_roundtrip
             continue;
         }
         std::string patched = blob;
-        const uint32_t old_version = 4;   // the previous descriptor of UIA-3a-i's predecessor (any older version must be rejected)
+        const uint32_t old_version = ov::intel_gpu::CompiledModel::runtime_requirements_version - 1;   // the previous descriptor (any older version must be rejected)
         std::memcpy(patched.data() + off, &old_version, sizeof(uint32_t));
         std::stringstream in(patched);
         try {
@@ -433,71 +433,30 @@ TEST(unified_inplace_uia3a, BLOB_v5_version_gate_old_blob_rejected_and_roundtrip
             rejected = what.find("incompatible") != std::string::npos || what.find("version") != std::string::npos;
         }
     }
-    EXPECT_TRUE(rejected) << "a v4 descriptor must be rejected by the v5 runtime";
+    EXPECT_TRUE(rejected) << "the previous descriptor version must be rejected by the current runtime";
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------------
 // memory_optimization_mode.
 // ---------------------------------------------------------------------------------------------------------------------------------------------------
 namespace {
-ExecutionConfig cfg_with_old_switches(MemoryOptMode mode) {
+ExecutionConfig cfg_with_mode(MemoryOptMode mode) {
     auto& eng = get_test_engine();
     ExecutionConfig cfg = get_test_default_config(eng);
     cfg.set_property(ov::intel_gpu::memory_optimization_mode(mode));
-    cfg.set_property(ov::intel_gpu::enable_concat_holder_pool(true));
-    cfg.set_property(ov::intel_gpu::enable_dynamic_concat_holder_pool(true));
-    cfg.set_property(ov::intel_gpu::enable_sum_root_pool(true));
-    cfg.set_property(ov::intel_gpu::enable_inorder_lifetime_restrictions(true));
-    cfg.set_property(ov::intel_gpu::enable_inplace_conflict_resolution(true));
-    cfg.set_property(ov::intel_gpu::enable_scatter_inplace_nocopy(true));
     return cfg;
 }
 }  // namespace
 
-TEST(unified_inplace_uia3a, MODE_default_is_unified_and_legacy_keeps_old_switch_meaning) {
+TEST(unified_inplace_uia3a, MODE_default_is_unified_and_legacy_is_selectable) {
     auto& eng = get_test_engine();
     ExecutionConfig plain = get_test_default_config(eng);
     plain.finalize(eng);
     EXPECT_EQ(plain.get_memory_optimization_mode(), MemoryOptMode::unified_pool);
 
-    auto cfg = cfg_with_old_switches(MemoryOptMode::legacy);
+    auto cfg = cfg_with_mode(MemoryOptMode::legacy);
     cfg.finalize(eng);
-    EXPECT_TRUE(cfg.get_enable_concat_holder_pool());
-    EXPECT_TRUE(cfg.get_enable_dynamic_concat_holder_pool());
-    EXPECT_TRUE(cfg.get_enable_sum_root_pool());
-    EXPECT_TRUE(cfg.get_enable_inorder_lifetime_restrictions());
-}
-
-TEST(unified_inplace_uia3a, MODE_unified_pool_forces_the_four_old_switches_off_and_leaves_the_others) {
-    auto& eng = get_test_engine();
-    auto cfg = cfg_with_old_switches(MemoryOptMode::unified_pool);
-    cfg.finalize(eng);
-    EXPECT_EQ(cfg.get_memory_optimization_mode(), MemoryOptMode::unified_pool);
-    EXPECT_FALSE(cfg.get_enable_concat_holder_pool());
-    EXPECT_FALSE(cfg.get_enable_dynamic_concat_holder_pool());
-    EXPECT_FALSE(cfg.get_enable_sum_root_pool());
-    EXPECT_FALSE(cfg.get_enable_inorder_lifetime_restrictions());
-    // not affected (N-14)
-    EXPECT_TRUE(cfg.get_enable_inplace_conflict_resolution());
-    EXPECT_TRUE(cfg.get_enable_scatter_inplace_nocopy());
-}
-
-// An environment variable that turns an old switch on is ignored too: the exclusion runs after the environment overrides.
-TEST(unified_inplace_uia3a, MODE_unified_pool_ignores_environment_set_old_switch) {
-    auto& eng = get_test_engine();
-    ASSERT_EQ(setenv("OV_GPU_ENABLE_SUM_ROOT_POOL", "1", 1), 0);
-    ExecutionConfig cfg = get_test_default_config(eng);
-    cfg.set_property(ov::intel_gpu::memory_optimization_mode(MemoryOptMode::unified_pool));
-    cfg.finalize(eng);
-    unsetenv("OV_GPU_ENABLE_SUM_ROOT_POOL");
-    EXPECT_FALSE(cfg.get_enable_sum_root_pool());
-
-    ASSERT_EQ(setenv("OV_GPU_ENABLE_SUM_ROOT_POOL", "1", 1), 0);
-    ExecutionConfig legacy = get_test_default_config(eng);
-    legacy.set_property(ov::intel_gpu::memory_optimization_mode(MemoryOptMode::legacy));
-    legacy.finalize(eng);
-    unsetenv("OV_GPU_ENABLE_SUM_ROOT_POOL");
-    EXPECT_TRUE(legacy.get_enable_sum_root_pool()) << "control: legacy honours the environment";
+    EXPECT_EQ(cfg.get_memory_optimization_mode(), MemoryOptMode::legacy);
 }
 
 // The mode is not a caching property (release-internal switches stay out of the cache key).

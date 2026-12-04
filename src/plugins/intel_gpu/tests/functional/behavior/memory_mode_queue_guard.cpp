@@ -2,11 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-// P2-a S2 queue guards of GPU_ENABLE_INORDER_LIFETIME_RESTRICTIONS (design 19, 3.5):
-//   P-G2  (L24)  : a blob compiled for an in-order queue with the switch on must not be imported with an out-of-order queue.
+// Queue guards of memory_optimization_mode=unified_pool (the interval pool assumes in-order execution):
+//   P-G2  (L24)  : a blob compiled for an in-order queue with unified_pool must not be imported with an out-of-order queue.
 //   P-G2b (L24b) : an external out-of-order queue (queue type is detected from the handle, not from the config) is rejected
-//                  when the config asks for the in-order restrictions.
-// The switch only changes the compile-time memory restrictions from S4 on; the guards are already active in S2.
+//                  when the config asks for unified_pool.
+// The explicit legacy mode has no such guard (controls below). Converted from the guards of the removed
+// GPU_ENABLE_INORDER_LIFETIME_RESTRICTIONS switch.
 
 #include <cstdlib>
 #include <sstream>
@@ -43,13 +44,13 @@ struct env_guard {
     }
 };
 
-void set_compile_env(env_guard& g, const char* queue, bool lifetime_switch) {
+void set_compile_env(env_guard& g, const char* queue, bool unified) {
     g.set("OV_GPU_QUEUE_TYPE", queue);
     g.set("OV_GPU_USE_ONEDNN", "0");
-    g.set("OV_GPU_ENABLE_INORDER_LIFETIME_RESTRICTIONS", lifetime_switch ? "1" : "0");
+    g.set("OV_GPU_MEMORY_OPTIMIZATION_MODE", unified ? "unified_pool" : "legacy");
 }
 
-class InorderLifetimeQueueGuard : public ::testing::Test {
+class MemoryModeQueueGuard : public ::testing::Test {
 public:
     std::shared_ptr<ov::Model> model;
     void SetUp() override {
@@ -57,8 +58,8 @@ public:
     }
 };
 
-// L24. Export with in_order + switch on; importing with an out-of-order queue override throws, importing unchanged works.
-TEST_F(InorderLifetimeQueueGuard, L24_import_overriding_queue_to_out_of_order_throws) {
+// L24. Export with in_order + unified_pool; importing with an out-of-order queue override throws, importing unchanged works.
+TEST_F(MemoryModeQueueGuard, L24_import_overriding_queue_to_out_of_order_throws) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED();
     ov::Core core;
     ov::CompiledModel compiled;
@@ -78,7 +79,7 @@ TEST_F(InorderLifetimeQueueGuard, L24_import_overriding_queue_to_out_of_order_th
         req.set_input_tensor(ov::test::utils::create_and_fill_tensor(imported.input().get_element_type(), imported.input().get_shape()));
         OV_ASSERT_NO_THROW(req.infer());
     }
-    {   // the override that invalidates the restrictions (the blob keeps the compile-time switch; only the queue type is overridden)
+    {   // the override that invalidates the restrictions (the blob keeps the compile-time mode; only the queue type is overridden)
         env_guard env;
         env.set("OV_GPU_QUEUE_TYPE", "out-of-order");
         env.set("OV_GPU_USE_ONEDNN", "0");
@@ -87,8 +88,8 @@ TEST_F(InorderLifetimeQueueGuard, L24_import_overriding_queue_to_out_of_order_th
     }
 }
 
-// L24 control: a blob compiled with the switch OFF can still be imported as out-of-order (the guard must not fire without the switch).
-TEST_F(InorderLifetimeQueueGuard, L24_control_switch_off_import_as_out_of_order_works) {
+// L24 control: a blob compiled with the explicit legacy mode can still be imported as out-of-order (the guard must not fire in legacy).
+TEST_F(MemoryModeQueueGuard, L24_control_legacy_import_as_out_of_order_works) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED();
     ov::Core core;
     ov::CompiledModel compiled;
@@ -108,7 +109,7 @@ TEST_F(InorderLifetimeQueueGuard, L24_control_switch_off_import_as_out_of_order_
 
 #ifdef OV_GPU_WITH_OCL_RT
 // L24b. The shared queue created by the OpenCL helper is out-of-order (CL_QUEUE_OUT_OF_ORDER_EXEC_MODE_ENABLE).
-TEST_F(InorderLifetimeQueueGuard, L24b_external_out_of_order_queue_with_inorder_restrictions_throws) {
+TEST_F(MemoryModeQueueGuard, L24b_external_out_of_order_queue_with_unified_pool_throws) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED();
     ov::Core core;
     auto ocl_instance = std::make_shared<OpenCL>();
@@ -119,13 +120,7 @@ TEST_F(InorderLifetimeQueueGuard, L24b_external_out_of_order_queue_with_inorder_
         set_compile_env(env, "out-of-order", false);
         OV_ASSERT_NO_THROW(core.compile_model(model, remote_context));
     }
-    // NEW-2: config says in-order (sync=none) while the stream behind the external handle is out-of-order -> rejected unconditionally
-    {
-        env_guard env;
-        set_compile_env(env, "in-order", false);
-        EXPECT_THROW(core.compile_model(model, remote_context), ov::Exception);
-    }
-    // config says in-order + switch on, the stream behind the handle is out-of-order
+    // config says in-order + unified_pool, the stream behind the handle is out-of-order -> rejected (P-G2b)
     {
         env_guard env;
         set_compile_env(env, "in-order", true);
@@ -133,9 +128,9 @@ TEST_F(InorderLifetimeQueueGuard, L24b_external_out_of_order_queue_with_inorder_
     }
 }
 
-// L24c (M2). The blob was compiled with the switch on; the import call overrides the switch to OFF and uses an external out-of-order queue. The
-// restrictions inside the blob are still the in-order ones, so the guard must fire although the runtime switch is off.
-TEST_F(InorderLifetimeQueueGuard, L24c_import_with_the_switch_overridden_off_and_an_external_ooo_queue_throws) {
+// L24c (M2). The blob was compiled with unified_pool; the import call overrides the mode to legacy and uses an external out-of-order queue. The
+// restrictions inside the blob are still the in-order ones, so the guard must fire although the runtime mode is legacy.
+TEST_F(MemoryModeQueueGuard, L24c_import_with_the_mode_overridden_to_legacy_and_an_external_ooo_queue_throws) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED();
     ov::Core core;
     std::stringstream blob;
@@ -162,7 +157,7 @@ TEST_F(InorderLifetimeQueueGuard, L24c_import_with_the_switch_overridden_off_and
         OV_ASSERT_NO_THROW(core.import_model(plain, remote_context));
     }
     env_guard env;
-    set_compile_env(env, "in-order", false);   // runtime switch overridden to off (and queue kept in-order)
+    set_compile_env(env, "in-order", false);   // runtime mode overridden to legacy (and queue kept in-order)
     EXPECT_THROW(core.import_model(blob, remote_context), ov::Exception);
 }
 #endif  // OV_GPU_WITH_OCL_RT

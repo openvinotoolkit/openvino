@@ -309,21 +309,19 @@ TEST(alias_oracle, O2b_V2_reports_the_selective_ssm_state_alias_F27) {
 }
 
 // ==============================================================================================================================
-// O3 / O5. P1-B-S / P1-B-D switches, dynamic MAY members that allocate themselves in some rounds: no false positive.
+// O3 / O5. Static and dynamic concat holders, dynamic MAY members that allocate themselves in some rounds: no false positive.
 // ==============================================================================================================================
-TEST(alias_oracle, O3_concat_holder_pool_static_and_dynamic_no_false_positive) {
+TEST(alias_oracle, O3_concat_holders_static_and_dynamic_no_false_positive) {
     auto& eng = get_test_engine();
-    for (const bool pool : {false, true}) {
+    {
         auto cfg = make_cfg(eng);
-        cfg.set_property(ov::intel_gpu::enable_concat_holder_pool(pool));
-        cfg.set_property(ov::intel_gpu::enable_dynamic_concat_holder_pool(pool));
         {   // static
             auto prog = program::build_program(eng, concat_crop_topology(), cfg, false, false);
             network net(prog, 0);
             set_concat_crop_inputs(eng, net);
             net.execute();
             ASSERT_NE(net.get_alias_oracle_report(), nullptr);
-            EXPECT_EQ(net.get_alias_oracle_report()->defect_count(), 0u) << "pool=" << pool << "\n" << dump(*net.get_alias_oracle_report());
+            EXPECT_EQ(net.get_alias_oracle_report()->defect_count(), 0u) << dump(*net.get_alias_oracle_report());
         }
         {   // dynamic runtime concat, rounds that fuse and that do not (a zero-length predecessor): sampled after every round
             topology t;
@@ -342,7 +340,7 @@ TEST(alias_oracle, O3_concat_holder_pool_static_and_dynamic_no_false_positive) {
                 net.set_input_data("in2", filled(eng, layout{ov::PartialShape(r.second), data_types::f32, format::bfyx}, 2.f));
                 net.execute();
                 net.run_alias_oracle_for_test();
-                EXPECT_EQ(net.get_alias_oracle_report()->defect_count(), 0u) << "pool=" << pool << "\n" << dump(*net.get_alias_oracle_report());
+                EXPECT_EQ(net.get_alias_oracle_report()->defect_count(), 0u) << dump(*net.get_alias_oracle_report());
             }
         }
     }
@@ -606,11 +604,9 @@ struct ab_result {
     std::vector<std::vector<float>> outputs;
 };
 
-ab_result ab_run(engine& eng, const topology& topo, bool shadow, bool pool, bool dyn_pool, const std::function<void(network&, int)>& feed, int rounds,
+ab_result ab_run(engine& eng, const topology& topo, bool shadow, const std::function<void(network&, int)>& feed, int rounds,
                  const std::vector<std::string>& output_ids) {
     ExecutionConfig cfg = make_cfg(eng, QueueTypes::in_order, shadow);
-    cfg.set_property(ov::intel_gpu::enable_concat_holder_pool(pool));
-    cfg.set_property(ov::intel_gpu::enable_dynamic_concat_holder_pool(dyn_pool));
 #ifdef GPU_DEBUG_CONFIG
     cfg.set_user_property({ov::intel_gpu::dump_alloc_trace(2)});
 #endif
@@ -660,11 +656,11 @@ ab_result ab_run(engine& eng, const topology& topo, bool shadow, bool pool, bool
 
 void expect_neutral(engine& eng, const topology& topo, const std::function<void(network&, int)>& feed, int rounds, const std::vector<std::string>& outs,
                     const std::string& tag) {
-    for (const auto& sw : std::vector<std::pair<bool, bool>>{{false, false}, {true, false}, {true, true}}) {
-        const auto off = ab_run(eng, topo, false, sw.first, sw.second, feed, rounds, outs);
-        const auto off2 = ab_run(eng, topo, false, sw.first, sw.second, feed, rounds, outs);
-        const auto on = ab_run(eng, topo, true, sw.first, sw.second, feed, rounds, outs);
-        const std::string t = tag + " pool=" + std::to_string(sw.first) + " dyn_pool=" + std::to_string(sw.second);
+    {
+        const auto off = ab_run(eng, topo, false, feed, rounds, outs);
+        const auto off2 = ab_run(eng, topo, false, feed, rounds, outs);
+        const auto on = ab_run(eng, topo, true, feed, rounds, outs);
+        const std::string t = tag;
         // the baseline itself must be reproducible, otherwise a difference says nothing about the switch
         EXPECT_EQ(off2.outputs, off.outputs) << t << ": the baseline (switch off) is not reproducible";
         EXPECT_EQ(on.memdeps, off.memdeps) << t;

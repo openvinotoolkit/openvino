@@ -89,8 +89,6 @@ set(GPU_UNIT_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/passes/alias_validation_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/oooq_gate_shadow_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/class_lifetime_test.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/passes/inorder_lifetime_restrictions_test.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/passes/inorder_lifetime_gplus_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/l31_dump_corpus_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/mx6_dump_corpus_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/basic_memory_dependencies_test.cpp
@@ -107,7 +105,6 @@ set(GPU_UNIT_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/passes/unified_inplace_uia1a_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/uia_b1_exception_retry_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/unified_inplace_uia1_test.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/passes/unified_inplace_uia2b_scatter_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/unified_inplace_uia3a_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/unified_inplace_uia3b_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/passes/unified_inplace_uia3b_rem_test.cpp

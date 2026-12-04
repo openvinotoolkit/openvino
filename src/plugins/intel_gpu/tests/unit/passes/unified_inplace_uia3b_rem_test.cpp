@@ -700,8 +700,7 @@ struct mixed_graph {
 
 // P1, P2 -> C (in-place concat, 2 x 16 = 32 ch) ; W = sum(C, in4) (hypothetical in-place edge into C) ; Z = abs(W) (Result)
 // cascaded: Q1, Q2 -> H2 (in-place) ; H2, P3 -> H (in-place, 48 ch) ; W = sum(H, in4) ; Z = abs(W)
-// legacy_flags: legacy mode with the two P1 switches (no storage graph: not unified_active)
-std::unique_ptr<mixed_graph> make_mixed(engine& eng, MemoryOptMode mode, bool cascaded, bool legacy_flags = false, QueueTypes q = QueueTypes::in_order) {
+std::unique_ptr<mixed_graph> make_mixed(engine& eng, MemoryOptMode mode, bool cascaded, QueueTypes q = QueueTypes::in_order) {
     auto g = std::make_unique<mixed_graph>();
     const int64_t total = cascaded ? 48 : 32;
     topology t;
@@ -723,10 +722,6 @@ std::unique_ptr<mixed_graph> make_mixed(engine& eng, MemoryOptMode mode, bool ca
     t.add(eltwise("W", {input_info("C"), input_info("in4")}, eltwise_mode::sum));
     t.add(activation("Z", input_info("W"), activation_func::abs));
     auto cfg = cfg_of(eng, mode, {"Z"}, q);
-    if (legacy_flags) {
-        cfg.set_property(ov::intel_gpu::enable_concat_holder_pool(true));
-        cfg.set_property(ov::intel_gpu::enable_sum_root_pool(true));
-    }
     g->prog = program::build_program(eng, t, cfg, false, /*no_optimizations=*/true, false);
     for (auto* n : g->prog->get_processing_order()) {
         n->get_output_layouts(false);
@@ -890,8 +885,8 @@ TEST(unified_inplace_uia3b_rem, MX2_mixed_class_stays_rejected_outside_unified_a
         EXPECT_EQ(m & (class_level::rj_root_kind | class_level::rj_member_kind), class_level::rj_root_kind | class_level::rj_member_kind)
             << what << ": " << class_level::to_string(m);
     };
-    expect_rejected(*make_mixed(eng, MemoryOptMode::legacy, false, /*legacy_flags=*/true), "legacy switches");
-    expect_rejected(*make_mixed(eng, MemoryOptMode::unified_pool, false, false, QueueTypes::out_of_order), "unified_pool + out_of_order");
+    expect_rejected(*make_mixed(eng, MemoryOptMode::legacy, false), "legacy mode");
+    expect_rejected(*make_mixed(eng, MemoryOptMode::unified_pool, false, QueueTypes::out_of_order), "unified_pool + out_of_order");
 }
 
 TEST(unified_inplace_uia3b_rem, MX5_a_member_with_a_mul_kind_keeps_the_mixed_class_rejected) {
@@ -912,7 +907,6 @@ TEST(unified_inplace_uia3b_rem, MX5_a_member_with_a_mul_kind_keeps_the_mixed_cla
 TEST(unified_inplace_uia3b_rem, MX0_pure_holder_class_masks_are_equal_and_a_static_rs_reader_is_allowed) {
     auto& eng = get_test_engine();
     auto cfg = cfg_of(eng, MemoryOptMode::legacy, {"R", "Y"});
-    cfg.set_property(ov::intel_gpu::enable_concat_holder_pool(true));
     auto prog = program::build_program(eng, holder_with_output_view(), cfg, false, /*no_optimizations=*/true, false);
     for (auto* n : prog->get_processing_order()) {
         n->get_output_layouts(false);
@@ -954,7 +948,6 @@ TEST(unified_inplace_uia3b_rem, MX0b_pure_sum_class_masks_are_equal_and_a_static
     t.add(eltwise("W2", {input_info("W1"), input_info("f2")}, eltwise_mode::sum));
     t.add(activation("Z", input_info("W2"), activation_func::abs));
     auto cfg = cfg_of(eng, MemoryOptMode::legacy, {"Z"});
-    cfg.set_property(ov::intel_gpu::enable_sum_root_pool(true));
     auto prog = program::build_program(eng, t, cfg, false, /*no_optimizations=*/true, false);
     for (auto* n : prog->get_processing_order()) {
         n->get_output_layouts(false);

@@ -1534,7 +1534,7 @@ TEST(alias_analysis, A6a_sum_writer_joins_addend_class) {
     EXPECT_EQ(c->root_node, &prog->get_node("X")) << dump_aa(aa);
     EXPECT_KIND(c, prog, "X", alias_kind::NONE, offset_tag::ZERO, alias_role::allocator);
     EXPECT_KIND(c, prog, "W", alias_kind::MUST_INPLACE, offset_tag::ZERO, alias_role::zero_alloc_member);
-    // legacy marking of the chain root; with the P1-C sum root pool active (OV_GPU_ENABLE_SUM_ROOT_POOL) and the class promoted, the root
+    // legacy marking of the chain root; with the sum root pool active (unified_pool) and the class promoted, the root
     // is the pool class root and shareable (route POOL_AS_ROOT). The writer W stays off the pool either way.
     if (class_level::sum_root_pool_active(*prog) && prog->get_node("X").is_pool_class_root()) {
         EXPECT_TRUE(prog->get_node("X").can_share_buffer()) << "promoted chain root";

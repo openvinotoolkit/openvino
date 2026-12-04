@@ -1116,10 +1116,10 @@ TEST(unified_inplace_uia2a, T_UIA2a_1_condition_dual_branch_borrow_sources_iu1_o
         EXPECT_TRUE(c_x2->class_iv.death_inf);
     }
 
-    // Dynamic Condition passthrough N1: outputs identical with enable_inorder_lifetime_restrictions on and off
+    // Dynamic Condition passthrough N1: outputs are correct
     {
         const layout dyn_val_l{ov::PartialShape{-1, 4, 2, 2}, data_types::f32, format::bfyx};
-        for (bool lt_on : {false, true}) {
+        {
             auto br_t = make_identity_branch(engine, dyn_val_l, "X1");
             auto br_f = make_identity_branch(engine, dyn_val_l, "X2");
 
@@ -1136,7 +1136,6 @@ TEST(unified_inplace_uia2a, T_UIA2a_1_condition_dual_branch_borrow_sources_iu1_o
             cfg.set_property(ov::intel_gpu::optimize_data(true));
             cfg.set_property(ov::intel_gpu::allow_new_shape_infer(true));
             cfg.set_property(ov::intel_gpu::queue_type(QueueTypes::in_order));
-            cfg.set_property(ov::intel_gpu::enable_inorder_lifetime_restrictions(lt_on));
 
             network net(engine, dtopo, cfg);
             const layout c_l{ov::PartialShape{2, 4, 2, 2}, data_types::f32, format::bfyx};

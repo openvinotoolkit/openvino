@@ -59,11 +59,6 @@ using namespace ::tests;
 
 namespace {
 
-inline bool sum_root_pool_env_forced() {
-    const char* v = std::getenv("OV_GPU_ENABLE_SUM_ROOT_POOL");
-    return v != nullptr && *v != '\0' && std::string(v) != "0" && std::string(v) != "false";
-}
-
 ExecutionConfig make_cfg(engine& eng, const std::vector<std::string>& outputs) {
     ExecutionConfig config = get_test_default_config(eng);
     config.set_property(ov::intel_gpu::optimize_data(false));
@@ -648,25 +643,21 @@ struct fc_graph {
     std::vector<std::string> writers;   // nodes expected to hold a formed sum at the freeze
 };
 
-ExecutionConfig opt_cfg(engine& eng, const fc_graph& g, bool resolution_on, QueueTypes q = QueueTypes::in_order) {
+ExecutionConfig opt_cfg(engine& eng, const fc_graph& g, QueueTypes q = QueueTypes::in_order) {
     ExecutionConfig config = get_test_default_config(eng);
     config.set_property(ov::intel_gpu::optimize_data(true));
     config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
     config.set_property(ov::intel_gpu::force_implementations(g.forced));
     config.set_property(ov::intel_gpu::queue_type(q));
-    config.set_property(ov::intel_gpu::memory_optimization_mode(ov::intel_gpu::MemoryOptMode::legacy));  // pins the legacy P1/P2-a behaviour; the default is unified_pool, which forces these switches off
-    config.set_property(ov::intel_gpu::enable_inplace_conflict_resolution(resolution_on));
-    // both sides of the E7 comparison (and every other test here) run with the sum root pool explicitly off; OV_GPU_ENABLE_SUM_ROOT_POOL
-    // overrides this (env is applied after user properties), see sum_root_pool_env_forced()
-    config.set_property(ov::intel_gpu::enable_sum_root_pool(false));
+    config.set_property(ov::intel_gpu::memory_optimization_mode(ov::intel_gpu::MemoryOptMode::legacy));  // pins the legacy behaviour; the default is unified_pool
     return config;
 }
 
 using hook_t = std::function<void(program&)>;
 
 // Same stages as program::build_program(), with a hook between the oneDNN attribute freeze + impl selection and post_optimize_graph.
-program::ptr build_staged(engine& eng, const fc_graph& g, bool resolution_on, const hook_t& hook = {}) {
-    auto prog = program::build_program(eng, g.t, opt_cfg(eng, g, resolution_on), /*is_internal=*/false, /*no_optimizations=*/true);
+program::ptr build_staged(engine& eng, const fc_graph& g, const hook_t& hook = {}) {
+    auto prog = program::build_program(eng, g.t, opt_cfg(eng, g), /*is_internal=*/false, /*no_optimizations=*/true);
     program_wrapper::pre_optimize_graph(*prog, false);
     program_wrapper::run_graph_compilation(*prog);
     if (hook) {
@@ -962,9 +953,9 @@ void expect_same_frozen_lists(program& a, program& b) {
 }
 
 // builds with the switch on, asserts formation (SKIP otherwise) and returns the program
-program::ptr build_formed(engine& eng, const fc_graph& g, bool resolution_on, bool& skipped, std::string& why_not) {
+program::ptr build_formed(engine& eng, const fc_graph& g, bool& skipped, std::string& why_not) {
     bool formed = true;
-    auto prog = build_staged(eng, g, resolution_on, formation_hook(g, formed, why_not));
+    auto prog = build_staged(eng, g, formation_hook(g, formed, why_not));
     skipped = !formed;
     return prog;
 }
@@ -978,7 +969,7 @@ TEST(inplace_conflict_resolution, E_row11_fc_late_reader_downgrades_and_outputs_
     auto g = row11_fc_graph(eng, /*late=*/true);
     bool skipped = false;
     std::string why_not;
-    auto prog = build_formed(eng, g, true, skipped, why_not);
+    auto prog = build_formed(eng, g, skipped, why_not);
     if (skipped) {
         GTEST_SKIP() << "construction not formed: no formed sum at the freeze for" << why_not;
     }
@@ -1001,32 +992,6 @@ TEST(inplace_conflict_resolution, E_row11_fc_late_reader_downgrades_and_outputs_
     EXPECT_EQ(mismatches(got, run_reference(eng, g)), 0u);
 }
 
-// E6 (distinguishing): the same graph with the switch off keeps the sum and the late reader sees the overwritten data.
-TEST(inplace_conflict_resolution, E6_row11_fc_late_reader_with_switch_off_is_wrong) {
-    P1A_SKIP_IF_NO_IMMAD();
-    auto& eng = get_test_engine();
-    auto g = row11_fc_graph(eng, /*late=*/true);
-    bool skipped = false;
-    std::string why_not;
-    auto prog = build_formed(eng, g, false, skipped, why_not);
-    if (skipped) {
-        GTEST_SKIP() << "construction not formed: no formed sum at the freeze for" << why_not;
-    }
-    if (!prog->get_node("V").can_be_optimized()) {
-        GTEST_SKIP() << "construction not formed: V is not a view of O";
-    }
-    const auto ax = exec_axis::build(*prog);
-    REQUIRE_FORMED(ax.valid() && before(ax, *prog, "W", "Zp"), "Zp must run after the writer W");
-    const auto* rep = prog->get_inplace_conflict_report();
-    ASSERT_NE(rep, nullptr);
-    EXPECT_EQ(rep->skipped_reason, "disabled");
-    EXPECT_TRUE(rep->entries.empty());
-    expect_kept(*prog, "W", outer_dep(*prog, "W"));
-    network net(prog, 0);
-    const auto got = run_net(net, eng, g);
-    EXPECT_GT(mismatches(got, run_reference(eng, g)), 0u) << "with the switch off the late reader must observe the overwritten owner (F4 row 11)";
-}
-
 // ---- E-early: the other reader runs BEFORE the writer: the sum is kept (distinguishing: not "owner has another reader => reject") -------
 TEST(inplace_conflict_resolution, E_row11_fc_early_reader_keeps_the_sum) {
     P1A_SKIP_IF_NO_IMMAD();
@@ -1034,7 +999,7 @@ TEST(inplace_conflict_resolution, E_row11_fc_early_reader_keeps_the_sum) {
     auto g = row11_fc_graph(eng, /*late=*/false);
     bool skipped = false;
     std::string why_not;
-    auto prog = build_formed(eng, g, true, skipped, why_not);
+    auto prog = build_formed(eng, g, skipped, why_not);
     if (skipped) {
         GTEST_SKIP() << "construction not formed: no formed sum at the freeze for" << why_not;
     }
@@ -1059,7 +1024,7 @@ TEST(inplace_conflict_resolution, E5_row11b_fc_ancestor_view_late_reader_downgra
     auto g = row11b_fc_graph(eng);
     bool skipped = false;
     std::string why_not;
-    auto prog = build_formed(eng, g, true, skipped, why_not);
+    auto prog = build_formed(eng, g, skipped, why_not);
     if (skipped) {
         GTEST_SKIP() << "construction not formed: the oneDNN sum into A was not created for" << why_not;
     }
@@ -1088,7 +1053,7 @@ TEST(inplace_conflict_resolution, C2b_middle_link_downgraded_new_root_is_not_poo
     std::string build_error;
     program::ptr prog;
     try {
-        prog = build_formed(eng, g, true, skipped, why_not);   // Debug: D1 / I-1a-4 / D2 / D6 assertions run inside
+        prog = build_formed(eng, g, skipped, why_not);   // Debug: D1 / I-1a-4 / D2 / D6 assertions run inside
     } catch (const std::exception& e) {
         build_error = e.what();
     }
@@ -1123,36 +1088,23 @@ TEST(inplace_conflict_resolution, C2b_middle_link_downgraded_new_root_is_not_poo
     EXPECT_EQ(mismatches(run_net(net, eng, g), run_reference(eng, g)), 0u);
 }
 
-// ---- E7: Safe neutrality: switch on and off give identical frozen lists, restrictions, can_share_buffer and bit-identical outputs -------
+// ---- E7: Safe neutrality: on a Safe graph the executor changes nothing (no entry, every candidate kept) and the output equals the reference -----
 namespace {
 void run_e7(const fc_graph& g) {
-    if (sum_root_pool_env_forced()) {
-        GTEST_SKIP() << "OV_GPU_ENABLE_SUM_ROOT_POOL overrides the explicit enable_sum_root_pool(false) of both sides (not covered)";
-    }
     auto& eng = get_test_engine();
     bool skipped = false;
     std::string why_not;
-    auto on = build_formed(eng, g, true, skipped, why_not);
+    auto on = build_formed(eng, g, skipped, why_not);
     if (skipped) {
         GTEST_SKIP() << "construction not formed: no formed sum at the freeze for" << why_not;
     }
-    bool skipped2 = false;
-    auto off = build_formed(eng, g, false, skipped2, why_not);
-    ASSERT_FALSE(skipped2);
     const auto* rep = on->get_inplace_conflict_report();
     ASSERT_NE(rep, nullptr);
     EXPECT_TRUE(rep->entries.empty()) << rep->summary();
     EXPECT_EQ(rep->kept, rep->candidates);
     EXPECT_GT(rep->candidates, 0u);
-    expect_same_frozen_lists(*on, *off);
-    for (auto* n : on->get_processing_order()) {
-        ASSERT_TRUE(off->has_node(n->id())) << n->id();
-        auto& m = off->get_node(n->id());
-        EXPECT_EQ(n->get_memory_dependencies(), m.get_memory_dependencies()) << n->id();
-        EXPECT_EQ(n->can_share_buffer(), m.can_share_buffer()) << n->id();
-    }
-    network net_on(on, 0), net_off(off, 0);
-    EXPECT_EQ(run_net(net_on, eng, g), run_net(net_off, eng, g)) << "switch on/off outputs must be bit-identical on a Safe graph";
+    network net_on(on, 0);
+    EXPECT_EQ(mismatches(run_net(net_on, eng, g), run_reference(eng, g)), 0u) << "the Safe graph must match the reference";
 }
 }  // namespace
 
@@ -1172,14 +1124,14 @@ void run_e8(const fc_graph& g, const std::string& writer, bool expect_downgrade)
     auto& eng = get_test_engine();
     bool skipped = false;
     std::string why_not;
-    auto prog = build_formed(eng, g, true, skipped, why_not);
+    auto prog = build_formed(eng, g, skipped, why_not);
     if (skipped) {
         GTEST_SKIP() << "construction not formed: no formed sum at the freeze for" << why_not;
     }
     const auto* rep = prog->get_inplace_conflict_report();
     ASSERT_NE(rep, nullptr);
     REQUIRE_FORMED(rep->entries.empty() == !expect_downgrade, "the scenario did not produce the expected downgrade state: " + rep->summary());
-    auto cfg = opt_cfg(eng, g, true);
+    auto cfg = opt_cfg(eng, g);
     program::ptr imported;
     ASSERT_NO_THROW(imported = roundtrip(eng, *prog, cfg));
     ASSERT_NE(imported, nullptr);
@@ -1218,7 +1170,7 @@ TEST(inplace_conflict_resolution, E9_analysis_failure_fallback) {
         p.set_inplace_conflict_fault_for_test(true, /*force_release_fallback=*/false);
     };
 #    ifdef NDEBUG
-    auto prog = build_staged(eng, g, true, hook);
+    auto prog = build_staged(eng, g, hook);
     if (!formed) {
         GTEST_SKIP() << "construction not formed: no formed sum at the freeze for" << why_not;
     }
@@ -1234,7 +1186,7 @@ TEST(inplace_conflict_resolution, E9_analysis_failure_fallback) {
     std::string msg;
     bool threw = false;
     try {
-        build_staged(eng, g, true, hook);
+        build_staged(eng, g, hook);
     } catch (const std::exception& e) {
         threw = true;
         msg = e.what();
@@ -1272,7 +1224,7 @@ TEST(inplace_conflict_resolution, P1B_storage_class_root_equals_legacy_sum_owner
         auto g = late ? row11_fc_graph(eng, true) : base_graph(eng);
         bool skipped = false;
         std::string why_not;
-        auto prog = build_formed(eng, g, true, skipped, why_not);
+        auto prog = build_formed(eng, g, skipped, why_not);
         if (skipped) {
             continue;
         }
@@ -1324,7 +1276,7 @@ TEST(inplace_conflict_resolution, P1B_concat_in_chain_class_root_equals_legacy_o
     g.writers = {"W"};
     bool skipped = false;
     std::string why_not;
-    auto prog = build_formed(eng, g, true, skipped, why_not);
+    auto prog = build_formed(eng, g, skipped, why_not);
     if (skipped) {
         GTEST_SKIP() << "construction not formed: no formed sum at the freeze for" << why_not;
     }
@@ -1398,15 +1350,14 @@ TEST(inplace_conflict_resolution, P1B_stateless_kv_marks_are_legacy_only) {
     EXPECT_FALSE(legacy_root->can_share_buffer());
 }
 
-// ---- E10: a true OOOQ program (use_onednn off): no candidates, restrictions bit-identical with the switch on and off --------------------
+// ---- E10: a true OOOQ program (use_onednn off): no candidates ---------------------------------------------------------------------------
 TEST(inplace_conflict_resolution, E10_oooq_and_in_order_without_onednn_are_neutral) {
     auto& eng = get_test_engine();
     for (auto q : {QueueTypes::out_of_order, QueueTypes::in_order}) {
-        auto make = [&](bool on) {
+        auto make = [&]() {
             ExecutionConfig config = get_test_default_config(eng);
             config.set_property(ov::intel_gpu::optimize_data(true));
             config.set_property(ov::intel_gpu::queue_type(q));
-            config.set_property(ov::intel_gpu::enable_inplace_conflict_resolution(on));
             // a genuine out-of-order queue needs use_onednn(false) as a *user* property (finalize_impl forces in_order otherwise)
             config.set_user_property({ov::intel_gpu::use_onednn(false)}, ov::OptionVisibility::RELEASE_INTERNAL);
             topology t;
@@ -1419,18 +1370,12 @@ TEST(inplace_conflict_resolution, E10_oooq_and_in_order_without_onednn_are_neutr
             t.add(eltwise("o", {input_info("r"), input_info("p")}, eltwise_mode::prod));
             return program::build_program(eng, t, config, false, false);
         };
-        auto on = make(true);
-        auto off = make(false);
+        auto on = make();
         EXPECT_EQ(on->get_config().get_queue_type(), q) << "use_onednn(false) must keep the requested queue type";
         const auto* rep = on->get_inplace_conflict_report();
         ASSERT_NE(rep, nullptr);
         EXPECT_EQ(rep->skipped_reason, "no_candidates") << rep->summary();
         EXPECT_EQ(rep->candidates, 0u);
-        for (auto* n : on->get_processing_order()) {
-            ASSERT_TRUE(off->has_node(n->id())) << n->id();
-            EXPECT_EQ(n->get_memory_dependencies(), off->get_node(n->id()).get_memory_dependencies()) << n->id();
-            EXPECT_EQ(n->can_share_buffer(), off->get_node(n->id()).can_share_buffer()) << n->id();
-        }
     }
 }
 
@@ -1471,7 +1416,7 @@ TEST(inplace_conflict_resolution, E12_divergence_after_freeze_three_sides_agree)
             p.get_node("X").set_output(true);   // post-freeze divergence: the sum would overwrite a user-visible buffer
         }
     };
-    auto prog = build_staged(eng, g, true, hook);
+    auto prog = build_staged(eng, g, hook);
     if (!formed) {
         GTEST_SKIP() << "construction not formed: no formed sum at the freeze for" << why_not;
     }
@@ -1569,7 +1514,7 @@ TEST(inplace_conflict_resolution, M1_real_mul_inplace_is_planned_safe_and_kept) 
     auto hook = [&](program& p) {
         dep = mul_dep_if_formed(p.get_node("W"));
     };
-    auto prog = build_staged(eng, g, true, hook);
+    auto prog = build_staged(eng, g, hook);
     if (dep < 0) {
         GTEST_SKIP() << "construction not formed: no frozen+live binary_mul_inplace on W at the freeze";
     }
@@ -1614,7 +1559,7 @@ TEST(inplace_conflict_resolution, M2_mul_veto_relabels_entry_swaps_alg_and_round
         impl_before = W.get_selected_impl();
         refreeze_onednn_inplace_post_ops::apply_inplace_conflict_plan(p, mul_veto_plan(p, dep), rep);
     };
-    auto prog = build_staged(eng, g, /*resolution_on=*/false, hook);   // switch off: only the hand-written plan acts
+    auto prog = build_staged(eng, g, hook);   // the hand-written plan acts at the freeze; the automatic planner then finds nothing left to do
     if (dep < 0) {
         GTEST_SKIP() << "construction not formed: no frozen+live binary_mul_inplace on W at the freeze";
     }
@@ -1642,7 +1587,7 @@ TEST(inplace_conflict_resolution, M2_mul_veto_relabels_entry_swaps_alg_and_round
     EXPECT_EQ(mismatches(run_net(net, eng, g), run_reference(eng, g)), 0u);
 
     // export / import: the vetoed state is consistent after the round trip (the import check does not throw, the compiled alg is binary_mul)
-    auto cfg = opt_cfg(eng, g, false);
+    auto cfg = opt_cfg(eng, g);
     program::ptr imported;
     ASSERT_NO_THROW(imported = roundtrip(eng, *prog, cfg));
     ASSERT_NE(imported, nullptr);
@@ -1690,7 +1635,7 @@ TEST(inplace_conflict_resolution, M3_mul_veto_on_non_onednn_impl_only_relabels) 
         attrs_before = W.get_onednn_primitive_attributes().get();
         refreeze_onednn_inplace_post_ops::apply_inplace_conflict_plan(p, mul_veto_plan(p, dep), rep);
     };
-    auto prog = build_staged(eng, g, /*resolution_on=*/false, hook);
+    auto prog = build_staged(eng, g, hook);
     if (dep < 0) {
         GTEST_SKIP() << "construction not formed: no frozen+live binary_mul_inplace on W at the freeze";
     }
@@ -1732,7 +1677,7 @@ TEST(inplace_conflict_resolution, F1_downgrade_without_frozen_entry_throws_in_ev
     auto g = base_graph(eng);
     bool skipped = false;
     std::string why_not;
-    auto prog = build_formed(eng, g, false, skipped, why_not);
+    auto prog = build_formed(eng, g, skipped, why_not);
     if (skipped) {
         GTEST_SKIP() << "construction not formed: no formed sum at the freeze for" << why_not;
     }
@@ -1783,7 +1728,7 @@ TEST(inplace_conflict_resolution, F3a_candidate_without_live_edge_is_counted_as_
             p.get_node("A").set_output(true);   // post-freeze divergence: the live predicate now rejects the mul_inplace (M3)
         }
     };
-    auto prog = build_staged(eng, g, true, hook);
+    auto prog = build_staged(eng, g, hook);
     if (dep < 0) {
         GTEST_SKIP() << "construction not formed: no frozen+live binary_mul_inplace on W at the freeze";
     }
@@ -1819,7 +1764,7 @@ TEST(inplace_conflict_resolution, F3b_unsafe_all_witnesses_cbo_counter) {
             w.reader = cbo_witness ? &p.get_node("V") : &p.get_node("O");
             refreeze_onednn_inplace_post_ops::apply_inplace_conflict_plan(p, one_action_plan(p, "W", dep, edge_origin::onednn_sum, {w}), rep);
         };
-        build_staged(eng, g, /*resolution_on=*/false, hook);
+        build_staged(eng, g, hook);
         if (dep < 0) {
             GTEST_SKIP() << "construction not formed: no formed sum on W at the freeze";
         }

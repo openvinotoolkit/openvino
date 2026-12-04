@@ -18,7 +18,11 @@
 #include "intel_gpu/graph/program.hpp"
 #include "intel_gpu/primitives/activation.hpp"
 #include "intel_gpu/primitives/concatenation.hpp"
+#include "intel_gpu/primitives/assign.hpp"
 #include "intel_gpu/primitives/crop.hpp"
+#include "intel_gpu/primitives/lora.hpp"
+#include "intel_gpu/primitives/read_value.hpp"
+#include "intel_gpu/primitives/shape_of.hpp"
 #include "intel_gpu/primitives/eltwise.hpp"
 #include "intel_gpu/primitives/input_layout.hpp"
 #include "intel_gpu/primitives/reorder.hpp"
@@ -411,5 +415,105 @@ TEST(class_lifetime, P2a1_allocator_interval_rules) {
         EXPECT_EQ(k.src, sweep_interval_source::fb_user_output);
         EXPECT_TRUE(k.death_inf);
         EXPECT_EQ(k.birth, lt.interval_of(*c).birth);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// Eligibility of nodes for the interval pool (class_lifetimes::node_ineligible_mask). Salvaged from the removed inorder_lifetime_gplus tests
+// L8 / L9 / L10 / L11 / L23: these only query the live class_lifetimes engine and do not depend on the removed P2-a switch.
+// ---------------------------------------------------------------------------------------------------------------------------------
+TEST(class_lifetime, L8_maybe_cpu_dynamic_node_is_ineligible) {
+    auto& eng = get_test_engine();
+    topology t;
+    t.add(input_layout("in", layout{ov::PartialShape::dynamic(4), data_types::f32, format::bfyx}));
+    t.add(shape_of("E", input_info("in"), data_types::i32));
+    t.add(reorder("O", input_info("E"), format::bfyx, data_types::f16));
+    auto prog = make_hand(eng, t, {"O"});
+    auto aa = alias_analysis::build(*prog);
+    const auto lt = class_lifetimes::build(*prog, aa, exec_axis::build(*prog));
+    EXPECT_NE(lt.node_ineligible_mask(prog->get_node("E")) & li_fallback, 0u);
+}
+
+TEST(class_lifetime, L9_shape_of_reader_makes_the_class_ineligible) {
+    auto& eng = get_test_engine();
+    topology t;
+    t.add(input_layout("in", layout{ov::PartialShape{1, 4, 8, 8}, data_types::f32, format::bfyx}));
+    t.add(activation("P", input_info("in"), activation_func::relu));
+    t.add(shape_of("S", input_info("P"), data_types::i32));
+    t.add(activation("R", input_info("P"), activation_func::abs));
+    t.add(activation("O", input_info("R"), activation_func::abs));
+    auto prog = make_hand(eng, t, {"O"});
+    force_order(*prog, {"in", "P", "S", "R", "O"});
+    prog->get_node("R").can_be_optimized(true);
+    auto aa = alias_analysis::build(*prog);
+    const auto lt = class_lifetimes::build(*prog, aa, exec_axis::build(*prog));
+    const auto mask = lt.node_ineligible_mask(prog->get_node("P"));
+    EXPECT_NE(mask & li_shape_of_reader, 0u);
+    EXPECT_NE(mask & li_fallback, 0u);
+}
+
+TEST(class_lifetime, L10_state_classes_are_ineligible) {
+    auto& eng = get_test_engine();
+    topology t;
+    t.add(input_layout("in", layout{ov::PartialShape{1, 4, 8, 8}, data_types::f32, format::bfyx}));
+    t.add(read_value{"rv", {input_info("in")}, "v0", {layout{ov::PartialShape{1, 4, 8, 8}, data_types::f32, format::bfyx}}});
+    t.add(activation("X", input_info("rv"), activation_func::abs));
+    t.add(assign("as", {input_info("X")}, "v0", layout{ov::PartialShape{1, 4, 8, 8}, data_types::f32, format::bfyx}));
+    auto prog = make_hand(eng, t, {"as"});
+    auto aa = alias_analysis::build(*prog);
+    const auto lt = class_lifetimes::build(*prog, aa, exec_axis::build(*prog));
+    EXPECT_NE(lt.node_ineligible_mask(prog->get_node("rv")) & li_persistent, 0u);
+    EXPECT_NE(lt.node_ineligible_mask(prog->get_node("as")) & li_persistent, 0u);
+}
+
+TEST(class_lifetime, L11_lora_is_ineligible) {
+    auto& eng = get_test_engine();
+    topology t;
+    t.add(input_layout("main", layout{ov::PartialShape{1, 1, 256}, data_types::f32, format::bfyx}));
+    t.add(input_layout("input", layout{ov::PartialShape{1, 1, 128}, data_types::f32, format::bfyx}));
+    t.add(input_layout("a", layout{ov::PartialShape{16, 128}, data_types::f32, format::bfyx}));
+    t.add(input_layout("alpha", layout{ov::PartialShape{1, 16}, data_types::f32, format::bfyx}));
+    t.add(input_layout("b", layout{ov::PartialShape{256, 16}, data_types::f32, format::bfyx}));
+    t.add(activation("fc_like", input_info("main"), activation_func::relu));
+    t.add(lora("lora", {input_info("fc_like"), input_info("input"), input_info("a"), input_info("alpha"), input_info("b")}, true));
+    t.add(activation("O", input_info("lora"), activation_func::abs));
+    program::ptr prog;
+    try {
+        prog = make_hand(eng, t, {"O"});
+    } catch (const std::exception& e) {
+        GTEST_SKIP() << "lora hand graph cannot be built here: " << e.what();
+    }
+    auto aa = alias_analysis::build(*prog);
+    const auto lt = class_lifetimes::build(*prog, aa, exec_axis::build(*prog));
+    EXPECT_NE(lt.node_ineligible_mask(prog->get_node("lora")) & li_fallback, 0u);
+    EXPECT_NE(lt.node_ineligible_mask(prog->get_node("fc_like")) & li_fallback, 0u);
+}
+
+TEST(class_lifetime, L23_ambiguous_uid_is_ineligible) {
+    auto& eng = get_test_engine();
+    topology t;
+    t.add(input_layout("in", layout{ov::PartialShape{1, 4, 8, 8}, data_types::f32, format::bfyx}));
+    t.add(activation("P", input_info("in"), activation_func::relu));
+    for (int k = 0; k < 3; ++k) {
+        t.add(activation("X" + std::to_string(k), input_info("P"), activation_func::relu));
+        t.add(activation("Y" + std::to_string(k), input_info("X" + std::to_string(k)), activation_func::abs));
+    }
+    t.add(eltwise("J1", {input_info("Y0"), input_info("Y1")}, eltwise_mode::sum));
+    t.add(eltwise("J", {input_info("J1"), input_info("Y2")}, eltwise_mode::sum));
+    t.add(activation("O", input_info("J"), activation_func::abs));
+    ExecutionConfig config = get_test_default_config(eng);
+    config.set_property(ov::intel_gpu::optimize_data(false));
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::queue_type(QueueTypes::in_order));
+    config.set_property(ov::intel_gpu::custom_outputs(std::vector<std::string>{"O"}));
+    auto prog = program::build_program(eng, t, config, false, /*no_optimizations=*/true);
+    for (auto* n : prog->get_processing_order()) {
+        n->get_output_layouts(false);   // no unique ids assigned at all: every node has uid 0
+    }
+    force_order(*prog, {"in", "P", "X0", "Y0", "X1", "Y1", "J1", "X2", "Y2", "J", "O"});
+    auto aa = alias_analysis::build(*prog);
+    const auto lt = class_lifetimes::build(*prog, aa, exec_axis::build(*prog));
+    for (auto* n : prog->get_processing_order()) {
+        EXPECT_NE(lt.node_ineligible_mask(*n) & li_ambiguous_uid, 0u) << n->id();
     }
 }
