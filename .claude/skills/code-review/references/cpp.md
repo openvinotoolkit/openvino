@@ -198,7 +198,9 @@ Search the diff for these tokens and inspect each hit: `auto `, `for (`, `std::s
   returns. Long boolean conditions get a named variable.
 - Identical branches, duplicated or always-true conditions, and code after `return` or `throw` (Coverity DEADCODE,
   IDENTICAL_BRANCHES). In copy-pasted blocks, check that every occurrence was edited consistently (COPY_PASTE_ERROR).
-- Redundant code: `.size() > 0` before a range-for, a null check before `delete`, an `else` after `return`.
+- Redundant code: `.size() > 0` before a range-for, a null check before `delete`, an `else` after `return`, a namespace
+  qualification the enclosing namespace already provides (`a::b::T` inside `namespace a::b`) unless it resolves hiding
+  or an ambiguity, or deliberately blocks ADL for a function call.
 - Parameter lists longer than about six, boolean flag parameters, and output parameters: consider a struct, an enum, or
   a return value.
 - Magic numbers in logic get a named `constexpr`; hard-coded paths, device names, and sizes need a named constant and a
