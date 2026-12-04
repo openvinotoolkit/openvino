@@ -56,6 +56,7 @@ struct GroupedMoEParams {
     bool scalar_zero_point;  // one zero point for all the weights, only for u3
     Activation activation;
     Defect defect;
+    size_t subgroup_size;  // SIMD size of the device: 16, 32 on Xe2 and newer
     bool fused;
 };
 
@@ -262,7 +263,8 @@ public:
         const auto& p = info.param;
         std::ostringstream name;
         name << "hidden_" << p.hidden_shape << "_ids_" << p.ids_shape << "_" << p.activation_type << "_E" << p.num_experts << "_I" << p.inter_size << "_"
-             << p.weights_type << "_group" << p.group_size << (p.zero_point ? (p.scalar_zero_point ? "_ScalarZp" : "_Zp") : "_NoZp");
+             << p.weights_type << "_group" << p.group_size << "_sg" << p.subgroup_size
+             << (p.zero_point ? (p.scalar_zero_point ? "_ScalarZp" : "_Zp") : "_NoZp");
         switch (p.activation) {
         case Activation::Swish:
             name << "_Swish";
@@ -301,7 +303,7 @@ protected:
         if (p.fused) {
             model_ref = getModelRef(p);
         }
-        manager.register_pass<FuseGroupedMatMulMoE>(std::vector<ov::element::Type>{ov::element::f16, ov::element::f32}, 16);
+        manager.register_pass<FuseGroupedMatMulMoE>(std::vector<ov::element::Type>{ov::element::f16, ov::element::f32}, p.subgroup_size);
         // The absent zero point is a constant of the dynamic type, whose values cannot be read
         if (p.zero_point) {
             comparator.enable(FunctionsComparator::CONST_VALUES);
@@ -317,20 +319,22 @@ INSTANTIATE_TEST_SUITE_P(
     FuseGroupedMatMulMoETest,
     Values(
         // 4-bit weights quantized in groups, with zero points
-        GroupedMoEParams{{-1, 64}, {-1, 2}, ov::element::f16, 4, 64, ov::element::u4, 32, true, false, Activation::Swish, Defect::None, true},
+        GroupedMoEParams{{-1, 64}, {-1, 2}, ov::element::f16, 4, 64, ov::element::u4, 32, true, false, Activation::Swish, Defect::None, 16, true},
         // the GeGLU activations
-        GroupedMoEParams{{-1, 64}, {-1, 2}, ov::element::f16, 4, 64, ov::element::u4, 32, true, false, Activation::GeluTanh, Defect::None, true},
-        GroupedMoEParams{{-1, 64}, {-1, 2}, ov::element::f16, 4, 64, ov::element::u4, 32, true, false, Activation::GeluErf, Defect::None, true},
+        GroupedMoEParams{{-1, 64}, {-1, 2}, ov::element::f16, 4, 64, ov::element::u4, 32, true, false, Activation::GeluTanh, Defect::None, 16, true},
+        GroupedMoEParams{{-1, 64}, {-1, 2}, ov::element::f16, 4, 64, ov::element::u4, 32, true, false, Activation::GeluErf, Defect::None, 16, true},
         // 8-bit weights, per-channel scales, with zero points
-        GroupedMoEParams{{-1, 64}, {-1, 2}, ov::element::f16, 4, 64, ov::element::i8, 0, true, false, Activation::Swish, Defect::None, true},
+        GroupedMoEParams{{-1, 64}, {-1, 2}, ov::element::f16, 4, 64, ov::element::i8, 0, true, false, Activation::Swish, Defect::None, 16, true},
         // symmetric 8-bit weights
-        GroupedMoEParams{{-1, 64}, {-1, 2}, ov::element::f16, 4, 64, ov::element::i8, 0, false, false, Activation::Swish, Defect::None, true},
+        GroupedMoEParams{{-1, 64}, {-1, 2}, ov::element::f16, 4, 64, ov::element::i8, 0, false, false, Activation::Swish, Defect::None, 16, true},
         // f32 hidden states: the output is converted back
-        GroupedMoEParams{{-1, 64}, {-1, 2}, ov::element::f32, 4, 64, ov::element::u4, 32, true, false, Activation::Swish, Defect::None, true},
+        GroupedMoEParams{{-1, 64}, {-1, 2}, ov::element::f32, 4, 64, ov::element::u4, 32, true, false, Activation::Swish, Defect::None, 16, true},
         // 3-bit weights with one zero point
-        GroupedMoEParams{{-1, 64}, {-1, 2}, ov::element::f16, 4, 64, ov::element::u3, 32, true, true, Activation::Swish, Defect::None, true},
+        GroupedMoEParams{{-1, 64}, {-1, 2}, ov::element::f16, 4, 64, ov::element::u3, 32, true, true, Activation::Swish, Defect::None, 16, true},
         // static number of tokens
-        GroupedMoEParams{{5, 64}, {5, 2}, ov::element::f16, 4, 64, ov::element::u4, 32, true, false, Activation::Swish, Defect::None, true}),
+        GroupedMoEParams{{5, 64}, {5, 2}, ov::element::f16, 4, 64, ov::element::u4, 32, true, false, Activation::Swish, Defect::None, 16, true},
+        // 64 elements of a group are 2 per lane of a 32 wide subgroup
+        GroupedMoEParams{{-1, 128}, {-1, 2}, ov::element::f16, 4, 64, ov::element::u4, 64, true, false, Activation::Swish, Defect::None, 32, true}),
     FuseGroupedMatMulMoETest::get_test_case_name);
 
 INSTANTIATE_TEST_SUITE_P(
@@ -349,17 +353,32 @@ INSTANTIATE_TEST_SUITE_P(
                          false,
                          Activation::Swish,
                          Defect::ActivationOnSecondHalf,
+                         16,
                          false},
         // the GEMMs have the offsets of different sorts
-        GroupedMoEParams{{-1, 64}, {-1, 2}, ov::element::f16, 4, 64, ov::element::u4, 32, true, false, Activation::Swish, Defect::DownUsesOtherSort, false},
+        GroupedMoEParams{{-1, 64}, {-1, 2}, ov::element::f16, 4, 64, ov::element::u4, 32, true, false, Activation::Swish, Defect::DownUsesOtherSort, 16, false},
         // the hidden states are not the tokens of the router ids
-        GroupedMoEParams{{-1, 64}, {-1, 2}, ov::element::f16, 4, 64, ov::element::u4, 32, true, false, Activation::Swish, Defect::HiddenOtherTokens, false},
+        GroupedMoEParams{{-1, 64}, {-1, 2}, ov::element::f16, 4, 64, ov::element::u4, 32, true, false, Activation::Swish, Defect::HiddenOtherTokens, 16, false},
         // MOECompressed has a single group size
-        GroupedMoEParams{{-1, 64}, {-1, 2}, ov::element::f16, 4, 64, ov::element::u4, 64, true, false, Activation::Swish, Defect::DownGroupSizeDiffers, false},
+        GroupedMoEParams{{-1, 64},
+                         {-1, 2},
+                         ov::element::f16,
+                         4,
+                         64,
+                         ov::element::u4,
+                         64,
+                         true,
+                         false,
+                         Activation::Swish,
+                         Defect::DownGroupSizeDiffers,
+                         16,
+                         false},
         // bf16 activations are not supported
-        GroupedMoEParams{{-1, 64}, {-1, 2}, ov::element::bf16, 4, 64, ov::element::u4, 32, true, false, Activation::Swish, Defect::None, false},
+        GroupedMoEParams{{-1, 64}, {-1, 2}, ov::element::bf16, 4, 64, ov::element::u4, 32, true, false, Activation::Swish, Defect::None, 16, false},
+        // 32 elements of a group are 1 per lane of a 32 wide subgroup, the batched GEMV kernels need 2, 4 or 8
+        GroupedMoEParams{{-1, 64}, {-1, 2}, ov::element::f16, 4, 64, ov::element::u4, 32, true, false, Activation::Swish, Defect::None, 32, false},
         // the batched GEMV kernels need the hidden size to be a multiple of 32
-        GroupedMoEParams{{-1, 48}, {-1, 2}, ov::element::f16, 4, 64, ov::element::i8, 0, false, false, Activation::Swish, Defect::None, false}),
+        GroupedMoEParams{{-1, 48}, {-1, 2}, ov::element::f16, 4, 64, ov::element::i8, 0, false, false, Activation::Swish, Defect::None, 16, false}),
     FuseGroupedMatMulMoETest::get_test_case_name);
 
 }  // namespace ov::test::intel_gpu

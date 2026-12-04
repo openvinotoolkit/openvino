@@ -166,7 +166,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_MoEGroupedMatMulFusion,
                                             ::testing::Values(8),
                                             ::testing::Values(512),
                                             ::testing::Values(ov::element::u4, ov::element::i8),
-                                            ::testing::Values(128),
+                                            ::testing::Values(128, -1),
                                             ::testing::Values(MoEActivationType::SWISH, MoEActivationType::GELU)),
                          MoEGroupedMatMulFusionTest::getTestCaseName);
 

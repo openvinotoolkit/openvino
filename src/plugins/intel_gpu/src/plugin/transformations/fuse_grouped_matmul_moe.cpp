@@ -4,12 +4,13 @@
 
 #include "fuse_grouped_matmul_moe.hpp"
 
-#include <algorithm>
 #include <cstring>
+#include <limits>
 #include <memory>
 
 #include "intel_gpu/op/moe_expert_sort.hpp"
 #include "intel_gpu/op/moe_scatter_reduce.hpp"
+#include "intel_gpu/primitives/moe_3gemm_fused_compressed.hpp"
 #include "openvino/core/graph_util.hpp"
 #include "openvino/core/rt_info.hpp"
 #include "openvino/op/constant.hpp"
@@ -70,15 +71,6 @@ std::shared_ptr<v0::Constant> slice_half(const v0::Constant& constant, bool seco
         std::memcpy(dst + expert * half_bytes, src + (2 * expert + (second ? 1 : 0)) * half_bytes, half_bytes);
     }
     return std::make_shared<v0::Constant>(tensor);
-}
-
-// moe_3gemm batched GEMV (decode) kernel limits, see check_gemv_shape in moe_3gemm_swiglu_opt.cpp. The 3 bit weights decode on other kernels.
-bool is_supported_gemv_shape(size_t hidden_size, size_t inter_size, size_t gate_up_group_size, size_t down_group_size, size_t subgroup_size) {
-    constexpr size_t n_align = 4 * 8;  // N_BLOCK * SUBGROUP_NUM
-    const size_t chunk = std::min({gate_up_group_size, down_group_size, size_t{128}});
-    const size_t lanes = chunk / subgroup_size;
-    return chunk % subgroup_size == 0 && (lanes == 2 || lanes == 4 || lanes == 8) && gate_up_group_size % chunk == 0 && down_group_size % chunk == 0 &&
-           hidden_size % chunk == 0 && inter_size % chunk == 0 && hidden_size % n_align == 0 && inter_size % n_align == 0;
 }
 
 }  // namespace
@@ -186,7 +178,9 @@ FuseGroupedMatMulMoE::FuseGroupedMatMulMoE(const std::vector<ov::element::Type>&
         const bool per_channel = *group_size == std::numeric_limits<size_t>::max();
         const size_t gate_up_group_size = per_channel ? hidden_size : *group_size;
         const size_t down_group_size = per_channel ? inter_size : *group_size;
-        if (type != ov::element::u3 && !is_supported_gemv_shape(hidden_size, inter_size, gate_up_group_size, down_group_size, subgroup_size)) {
+        // The 3 bit weights decode on other kernels than the batched GEMV ones
+        if (type != ov::element::u3 &&
+            !cldnn::moe_3gemm_fused_compressed::is_gemv_shape_supported(hidden_size, inter_size, gate_up_group_size, down_group_size, subgroup_size)) {
             return false;
         }
 
@@ -231,7 +225,7 @@ FuseGroupedMatMulMoE::FuseGroupedMatMulMoE(const std::vector<ov::element::Type>&
                                                            {up_w->output(0), up_scale->output(0), up_zp},
                                                            {down.weights->output(0), down.scale->output(0), down_zp},
                                                            *activation,
-                                                           false);
+                                                           /*has_batch_dim=*/false);
         if (!moe) {
             return false;
         }
