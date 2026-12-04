@@ -53,7 +53,7 @@ struct GgufTensor {
     const uint8_t* weights_data = nullptr;
 };
 
-enum class LossyWeightApproximation { Q8_0_C_REQUANT, Q4_REQUANT, Q5_K_REQUANT, Q5_K_SYMMETRIC_REQUANT };
+enum class LossyWeightApproximation { Q8_0_C_REQUANT, Q4_REQUANT, Q5_K_REQUANT, Q5_K_SYMMETRIC_REQUANT, EXPERT_Q8_0_REQUANT };
 struct TypeTraits {
     uint32_t items_per_block;
     uint32_t bytes_per_block;

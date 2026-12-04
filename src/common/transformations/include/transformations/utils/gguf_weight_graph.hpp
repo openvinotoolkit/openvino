@@ -28,6 +28,7 @@ OPENVINO_API std::optional<QuantLayout> quant_layout(uint32_t type, const std::s
 OPENVINO_API bool is_embedding_or_output(const std::string& name);
 OPENVINO_API bool native_q5_k_is_symmetric(const std::string& name);
 OPENVINO_API ov::element::Type gguf_zero_point_type(const std::string& name, GgufTensorType qtype);
+OPENVINO_API ov::element::Type gguf_zero_point_type(const std::string& name, GgufTensorType qtype, bool fractional_zero_point);
 inline bool gguf_is_q2_0_family(GgufTensorType type) {
     return type == GGUF_TYPE_Q2_0 || type == GGUF_TYPE_PQ2_0 || type == GGUF_TYPE_PTQ1_0;
 }

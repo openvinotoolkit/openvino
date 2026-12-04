@@ -43,6 +43,7 @@ struct GgufOp {
 struct GgufGraph {
     std::string architecture;
     std::optional<std::vector<int64_t>> file_quantized_types;
+    ov::AnyMap model_rt_info;
     ModelContract model_contract;
     ModelAdapters model_adapters;
     std::vector<GgufOp> nodes;

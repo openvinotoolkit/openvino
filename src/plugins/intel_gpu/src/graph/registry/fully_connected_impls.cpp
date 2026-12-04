@@ -5,6 +5,7 @@
 #include "primitive_inst.h"
 #include "registry.hpp"
 #include "intel_gpu/primitives/fully_connected.hpp"
+#include "intel_gpu/runtime/device.hpp"
 
 #if OV_GPU_WITH_OCL && defined(OV_GPU_WITH_OCL_RT)
 #    include "impls/ocl_v2/gguf/fc_gguf_opt.hpp"
@@ -13,12 +14,8 @@
 #if OV_GPU_WITH_ONEDNN
     #include "impls/onednn/fully_connected_onednn.hpp"
 #endif
-// The TernOCL int2 impl builds its programs on the OpenCL engine's context.
-#if OV_GPU_WITH_OCL && defined(OV_GPU_WITH_OCL_RT)
-#    include "impls/ocl_v2/ternocl_int2/fully_connected_ternocl_int2.hpp"
-#    define OV_GPU_CREATE_INSTANCE_TERNOCL(...) OV_GPU_CREATE_INSTANCE_OCL(__VA_ARGS__)
-#else
-#    define OV_GPU_CREATE_INSTANCE_TERNOCL(...)
+#if OV_GPU_WITH_OCL
+    #include "impls/ocl_v2/ternocl_int2/fully_connected_ternocl_int2.hpp"
 #endif
 
 #if OV_GPU_WITH_CM
@@ -52,10 +49,16 @@ const std::vector<std::shared_ptr<cldnn::ImplementationManager>>& Registry<fully
         OV_GPU_CREATE_INSTANCE_OCL(ocl::FCGGUFOpt, shape_types::static_shape, gguf_supports_weights)
         OV_GPU_CREATE_INSTANCE_OCL(ocl::FCGGUFOpt, shape_types::dynamic_shape, gguf_supports_weights)
 #endif
-        OV_GPU_CREATE_INSTANCE_TERNOCL(cldnn::ocl::TernoclInt2FCImplementationManager, shape_types::dynamic_shape)
-        OV_GPU_CREATE_INSTANCE_TERNOCL(cldnn::ocl::TernoclInt2FCImplementationManager, shape_types::static_shape)
+        OV_GPU_CREATE_INSTANCE_OCL(cldnn::ocl::TernoclInt2FCImplementationManager, shape_types::dynamic_shape)
+        OV_GPU_CREATE_INSTANCE_OCL(cldnn::ocl::TernoclInt2FCImplementationManager, shape_types::static_shape)
         OV_GPU_CREATE_INSTANCE_CM(cm::FullyConnectedWoqU2ImplementationManager, shape_types::any)
         OV_GPU_CREATE_INSTANCE_ONEDNN(onednn::FullyConnectedImplementationManager, shape_types::static_shape)
+        // On Intel GPUs oneDNN implements a matmul with runtime dims only with a reference kernel, so the
+        // shape-agnostic impl gives no benefit over the per-shape static impls there.
+        OV_GPU_CREATE_INSTANCE_ONEDNN(onednn::FullyConnectedImplementationManager, shape_types::dynamic_shape,
+            [](const program_node& node) {
+                return node.get_program().get_engine().get_device_info().vendor_id != INTEL_VENDOR_ID;
+        })
         OV_GPU_GET_INSTANCE_OCL(fully_connected, shape_types::static_shape,
             [](const program_node& node) {
                 return !element::is_gguf_block(node.get_input_layout(1).data_type) &&

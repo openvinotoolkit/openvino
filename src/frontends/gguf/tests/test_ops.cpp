@@ -11,16 +11,22 @@
 #include <algorithm>
 #include <cmath>
 #include <functional>
+#include <sstream>
 
 #include "common_test_utils/test_assertions.hpp"
 #include "op_table.hpp"
 #include "op_test_utils.hpp"
+#include "openvino/core/graph_util.hpp"
 #include "openvino/core/type/bfloat16.hpp"
+#include "openvino/op/add.hpp"
 #include "openvino/op/constant.hpp"
+#include "openvino/op/convert.hpp"
+#include "openvino/op/convolution.hpp"
 #include "openvino/op/divide.hpp"
 #include "openvino/op/extractimagepatches.hpp"
 #include "openvino/op/eye.hpp"
 #include "openvino/op/greater_eq.hpp"
+#include "openvino/op/group_conv.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/result.hpp"
@@ -32,6 +38,8 @@
 #include "openvino/op/transpose.hpp"
 #include "openvino/op/unsqueeze.hpp"
 #include "openvino/pass/manager.hpp"
+#include "openvino/pass/serialize.hpp"
+#include "ov_ops/gather_matmul.hpp"
 #include "transformations/common_optimizations/fuse_rotary_positional_embeddings.hpp"
 #include "transformations/convert_precision.hpp"
 #include "transformations/rt_info/disable_precision_conversion.hpp"
@@ -291,6 +299,79 @@ INSTANTIATE_TEST_SUITE_P(GGUFOps,
                          [](const ::testing::TestParamInfo<GgmlRefCase>& i) {
                              return std::string(i.param.name);
                          });
+
+TEST(GGUFOps, StepIncludesNeitherZeroNorNegativeValues) {
+    auto model = SingleOpBuilder()
+                     .op("GGML_UNARY_OP_STEP")
+                     .input("x", ov::element::f32, {1, 5})
+                     .output("out", ov::element::f32, {1, 5})
+                     .build();
+    auto output = run_on_cpu(model, {{"x", make_f32_tensor({1, 5}, {-2.f, -0.f, 0.f, 1e-6f, 3.f})}});
+    expect_near(output, {0.f, 0.f, 0.f, 1.f, 1.f}, 0.f);
+}
+
+TEST(GGUFOps, ConvTranspose1DAccumulatesOverlappingTaps) {
+    auto model = SingleOpBuilder()
+                     .op("GGML_OP_CONV_TRANSPOSE_1D")
+                     .input("w", ov::element::f32, {2, 1, 3})
+                     .input("x", ov::element::f32, {1, 2, 2})
+                     .output("out", ov::element::f32, {1, 1, 5})
+                     .attr<int64_t>("stride", 2)
+                     .build();
+    auto output = run_on_cpu(model,
+                             {{"w", make_f32_tensor({2, 1, 3}, {1.f, 2.f, 3.f, 4.f, 5.f, 6.f})},
+                              {"x", make_f32_tensor({1, 2, 2}, {1.f, 2.f, 3.f, 4.f})}});
+    expect_near(output, {13.f, 17.f, 39.f, 24.f, 30.f}, 0.f);
+}
+
+TEST(GGUFOps, ConvTranspose1DUsesTwoDimensionalConvolution) {
+    auto model = SingleOpBuilder()
+                     .op("GGML_OP_CONV_TRANSPOSE_1D")
+                     .input("w", ov::element::f32, {2, 1, 3})
+                     .input("x", ov::element::f32, {1, 2, -1})
+                     .output("out", ov::element::f32, {1, 1, -1})
+                     .attr<int64_t>("stride", 1)
+                     .build();
+    const auto ops = model->get_ordered_ops();
+    const auto it = std::find_if(ops.begin(), ops.end(), [](const auto& node) {
+        return ov::is_type<ov::op::v1::ConvolutionBackpropData>(node);
+    });
+    ASSERT_NE(it, ops.end());
+    EXPECT_EQ((*it)->get_input_partial_shape(0), (ov::PartialShape{1, 2, 1, -1}));
+    EXPECT_EQ((*it)->get_input_partial_shape(1), (ov::PartialShape{2, 1, 1, 3}));
+    expect_near(run_on_cpu(model,
+                           {{"w", make_f32_tensor({2, 1, 3}, {1.f, 2.f, 3.f, 4.f, 5.f, 6.f})},
+                            {"x", make_f32_tensor({1, 2, 2}, {1.f, 2.f, 3.f, 4.f})}}),
+                {13.f, 35.f, 45.f, 30.f},
+                0.f);
+}
+
+TEST(GGUFOps, ConvTranspose1DPreservesChannelsAndDynamicLength) {
+    auto model = SingleOpBuilder()
+                     .op("GGML_OP_CONV_TRANSPOSE_1D")
+                     .input("w", ov::element::f16, {1, 2, 3})
+                     .input("x", ov::element::f32, {1, 1, -1})
+                     .output("out", ov::element::f32, {1, 2, -1})
+                     .attr<int64_t>("stride", 2)
+                     .build();
+    ov::Core core;
+    auto request =
+        core.compile_model(model, "CPU", ov::hint::inference_precision(ov::element::f32)).create_infer_request();
+    ov::Tensor weights(ov::element::f16, {1, 2, 3});
+    const std::vector<float> taps{1.f, 2.f, 3.f, 4.f, 5.f, 6.f};
+    std::transform(taps.begin(), taps.end(), weights.data<ov::float16>(), [](float value) {
+        return ov::float16(value);
+    });
+    request.set_tensor("w", weights);
+    request.set_tensor("x", make_f32_tensor({1, 1, 2}, {1.f, 2.f}));
+    request.infer();
+    ASSERT_EQ(request.get_output_tensor().get_shape(), (ov::Shape{1, 2, 5}));
+    expect_near(request.get_output_tensor(), {1.f, 2.f, 5.f, 4.f, 6.f, 4.f, 5.f, 14.f, 10.f, 12.f}, 0.f);
+    request.set_tensor("x", make_f32_tensor({1, 1, 1}, {3.f}));
+    request.infer();
+    ASSERT_EQ(request.get_output_tensor().get_shape(), (ov::Shape{1, 2, 3}));
+    expect_near(request.get_output_tensor(), {3.f, 6.f, 9.f, 12.f, 15.f, 18.f}, 0.f);
+}
 
 // Scale: out = in * scale + bias (scale/bias in op-params slots 0,1).
 TEST(GGUFOps, Scale) {
@@ -722,6 +803,17 @@ TEST(GGUFOps, SumRows) {
 
     std::vector<float> expected{1 + 2 + 3 + 4, 5 + 6 + 7 + 8};
     expect_near(out, expected);
+}
+
+// Mean: reduce-mean over the last axis, keeping rank.
+TEST(GGUFOps, Mean) {
+    auto model = SingleOpBuilder()
+                     .op("GGML_OP_MEAN")
+                     .input("x", ov::element::f32, {2, 4})
+                     .output("out", ov::element::f32, {2, 1})
+                     .build();
+    auto out = run_on_cpu(model, {{"x", make_f32_tensor({2, 4}, {1, 2, 3, 4, 5, 6, 7, 9})}});
+    expect_near(out, {2.5f, 6.75f});
 }
 
 // Concat: join two inputs along a ggml axis (here ggml dim 0 == innermost == OV last axis).
@@ -3290,6 +3382,110 @@ TEST(GGUFOps, MultimodalPoolingAndConvolution) {
     expect_near(run_on_cpu(conv, {{"x", x}, {"w", make_f32_tensor({1, 1, 2, 2}, {1, 2, 3, 4})}}), {44, 64}, 1e-6f);
 }
 
+TEST(GGUFOps, DepthwiseConv2DAllowsPartiallyDynamicWeights) {
+    auto model = SingleOpBuilder()
+                     .op("GGML_OP_CONV_2D")
+                     .input("w", ov::element::f32, ov::PartialShape{2, 1, -1, -1})
+                     .input("x", ov::element::f32, {1, 2, 3, 3})
+                     .output("out", ov::element::f32, ov::PartialShape{1, 2, -1, -1})
+                     .attr<std::vector<int64_t>>("conv_params", {1, 1, 0, 0, 1, 1})
+                     .attr<bool>("depthwise", true)
+                     .build();
+
+    const auto ordered_ops = model->get_ordered_ops();
+    const auto group_conv = std::find_if(ordered_ops.begin(), ordered_ops.end(), [](const auto& node) {
+        return ov::is_type<ov::op::v1::GroupConvolution>(node);
+    });
+    ASSERT_NE(group_conv, ordered_ops.end());
+    EXPECT_EQ((*group_conv)->get_input_partial_shape(1), (ov::PartialShape{2, 1, 1, -1, -1}));
+}
+
+TEST(GGUFOps, Conv2DF16Im2colRoundingSurvivesSerialization) {
+    // Reference: pointwise_conv_oracle.cpp, ggml CPU F32/F16 convolution.
+    const std::vector<float> x{1.0003f, -2.0006f, 0.3334f, 2.0006f, 0.7002f, -1.0003f};
+    const std::vector<float> w{1.0003f, 0.3334f, -0.7002f, 1.0003f};
+    std::vector<float> expected(6);
+    for (size_t oc = 0; oc < 2; ++oc) {
+        for (size_t t = 0; t < 3; ++t) {
+            expected[oc * 3 + t] = float(ov::float16(w[oc * 2])) * float(ov::float16(x[t])) +
+                                   float(ov::float16(w[oc * 2 + 1])) * float(ov::float16(x[3 + t]));
+        }
+    }
+    for (const auto& weight_type : {ov::element::f32, ov::element::f16}) {
+        SCOPED_TRACE(weight_type.get_type_name());
+        auto model = SingleOpBuilder()
+                         .op("GGML_OP_CONV_2D")
+                         .input("w", weight_type, {2, 2, 1, 1})
+                         .input("x", ov::element::f32, {1, 2, 1, 3})
+                         .output("out", ov::element::f32, {1, 2, 1, 3})
+                         .attr<std::vector<int64_t>>("conv_params", {1, 1, 0, 0, 1, 1})
+                         .attr<bool>("im2col_precision_f16", true)
+                         .build();
+        const std::map<std::string, ov::Tensor> inputs{
+            {"x", make_f32_tensor({1, 2, 1, 3}, x)},
+            {"w",
+             weight_type == ov::element::f32 ? make_f32_tensor({2, 2, 1, 1}, w) : make_f16_tensor({2, 2, 1, 1}, w)}};
+        const auto check_rounding = [&](const std::shared_ptr<ov::Model>& candidate) {
+            size_t protected_casts = 0;
+            for (const auto& node : candidate->get_ordered_ops()) {
+                if (ov::is_conversion_disabled(node, ov::element::f16, ov::element::f32)) {
+                    ++protected_casts;
+                    EXPECT_TRUE(ov::is_type<ov::op::v0::Convert>(node));
+                    EXPECT_EQ(node->get_input_element_type(0), ov::element::f32);
+                    EXPECT_EQ(node->get_output_element_type(0), ov::element::f16);
+                }
+            }
+            EXPECT_EQ(protected_casts, 2);
+            expect_near(run_on_cpu(candidate, inputs), expected, 1e-6f);
+        };
+        check_rounding(model);
+        check_rounding(reload_ir_model(model));
+    }
+}
+
+TEST(GGUFOps, Conv2DF16Im2colRoundingRequiresOptInAndSupportedWeightType) {
+    const std::vector<float> x{1.0003f, -2.0006f, 0.3334f, 2.0006f, 0.7002f, -1.0003f};
+    const std::vector<float> w{1.0003f, 0.3334f, -0.7002f, 1.0003f};
+    for (int scenario = 0; scenario < 4; ++scenario) {
+        SCOPED_TRACE(scenario);
+        const bool depthwise = scenario == 2;
+        const auto weight_type = scenario == 3 ? ov::element::bf16 : ov::element::f32;
+        const ov::Shape weight_shape = depthwise ? ov::Shape{2, 1, 1, 1} : ov::Shape{2, 2, 1, 1};
+        auto builder = SingleOpBuilder()
+                           .op("GGML_OP_CONV_2D")
+                           .input("w", weight_type, weight_shape)
+                           .input("x", ov::element::f32, {1, 2, 1, 3})
+                           .output("out", ov::element::f32, {1, 2, 1, 3})
+                           .attr<std::vector<int64_t>>("conv_params", {1, 1, 0, 0, 1, 1});
+        if (scenario != 0)
+            builder.attr<bool>("im2col_precision_f16", scenario != 1);
+        builder.attr<bool>("depthwise", depthwise);
+        auto model = builder.build();
+        for (const auto& node : model->get_ordered_ops()) {
+            EXPECT_FALSE(ov::is_conversion_disabled(node, ov::element::f16, ov::element::f32));
+            EXPECT_NE(node->get_output_element_type(0), ov::element::f16);
+        }
+        std::vector<float> represented_w = depthwise ? std::vector<float>{w[0], w[3]} : w;
+        ov::Tensor weights(weight_type, weight_shape);
+        if (weight_type == ov::element::bf16) {
+            for (size_t i = 0; i < represented_w.size(); ++i) {
+                weights.data<ov::bfloat16>()[i] = ov::bfloat16(represented_w[i]);
+                represented_w[i] = float(weights.data<ov::bfloat16>()[i]);
+            }
+        } else {
+            std::copy(represented_w.begin(), represented_w.end(), weights.data<float>());
+        }
+        std::vector<float> expected(6);
+        for (size_t oc = 0; oc < 2; ++oc) {
+            for (size_t t = 0; t < 3; ++t) {
+                expected[oc * 3 + t] = depthwise ? represented_w[oc] * x[oc * 3 + t]
+                                                 : represented_w[oc * 2] * x[t] + represented_w[oc * 2 + 1] * x[3 + t];
+            }
+        }
+        expect_near(run_on_cpu(model, {{"x", make_f32_tensor({1, 2, 1, 3}, x)}, {"w", weights}}), expected, 1e-6f);
+    }
+}
+
 TEST(GGUFOps, GeluErf) {
     auto model = SingleOpBuilder()
                      .op("GGML_UNARY_OP_GELU_ERF")
@@ -4349,4 +4545,211 @@ TEST(GGUFOps, ReferenceReshapeTracksSpatialDimensions) {
         {{"x", make_f32_tensor({1, 1, 3, 15}, values)}, {"reference", make_f32_tensor({1, 3, 3, 5}, values)}});
     EXPECT_EQ(result.get_shape(), (ov::Shape{1, 3, 3, 5}));
     expect_near(result, values);
+}
+
+TEST(GGUFOps, ConcatMoreThanTwoInputs) {
+    auto model = SingleOpBuilder()
+                     .op("GGML_OP_CONCAT")
+                     .input("a", ov::element::f32, {2, 1})
+                     .input("b", ov::element::f32, {2, 2})
+                     .input("c", ov::element::f32, {2, 1})
+                     .output("out", ov::element::f32, {2, 4})
+                     .attr<int>("concat_axis", 0)
+                     .build();
+    auto out = run_on_cpu(model,
+                          {{"a", make_f32_tensor({2, 1}, {1, 2})},
+                           {"b", make_f32_tensor({2, 2}, {3, 4, 5, 6})},
+                           {"c", make_f32_tensor({2, 1}, {7, 8})}});
+    expect_near(out, {1, 3, 4, 7, 2, 5, 6, 8});
+}
+
+TEST(GGUFOps, ClampWithTensorLowerBound) {
+    auto model = SingleOpBuilder()
+                     .op("GGML_OP_CLAMP")
+                     .input("x", ov::element::f32, {4})
+                     .input("min", ov::element::f32, {})
+                     .output("out", ov::element::f32, {4})
+                     .build();
+    auto out =
+        run_on_cpu(model, {{"x", make_f32_tensor({4}, {-2.f, 0.5f, 1.f, 3.f})}, {"min", make_f32_tensor({}, {1.f})}});
+    expect_near(out, {1.f, 1.f, 1.f, 3.f});
+}
+
+TEST(GGUFOps, SumRowsOverSelectedAxes) {
+    const std::vector<float> x{1, 2, 3, 4, 5, 6};
+    auto kept = SingleOpBuilder()
+                    .op("GGML_OP_SUM_ROWS")
+                    .input("x", ov::element::f32, {1, 3, 2, 1})
+                    .output("out", ov::element::f32, {1, 3, 1, 1})
+                    .attr("axes", std::vector<int64_t>{2})
+                    .build();
+    auto out = run_on_cpu(kept, {{"x", make_f32_tensor({1, 3, 2, 1}, x)}});
+    EXPECT_EQ(out.get_shape(), (ov::Shape{1, 3, 1, 1}));
+    expect_near(out, {3, 7, 11});
+
+    auto dropped = SingleOpBuilder()
+                       .op("GGML_OP_SUM_ROWS")
+                       .input("x", ov::element::f32, {2, 3})
+                       .output("out", ov::element::f32, {3})
+                       .attr("axes", std::vector<int64_t>{0})
+                       .attr("keep_dims", false)
+                       .build();
+    out = run_on_cpu(dropped, {{"x", make_f32_tensor({2, 3}, x)}});
+    EXPECT_EQ(out.get_shape(), (ov::Shape{3}));
+    expect_near(out, {5, 7, 9});
+}
+
+TEST(GGUFOps, L2NormClipCase) {
+    // Rows with norms 5 and 1 clipped to threshold 2: x * min(2 / ||x||, 1).
+    const std::vector<float> x{3, 4, 0.6f, 0.8f};
+    for (const float eps : {0.f, 1e-6f}) {
+        auto model = SingleOpBuilder()
+                         .op("GGML_OP_L2_NORM")
+                         .input("x", ov::element::f32, {1, 1, 2, 2})
+                         .output("out", ov::element::f32, {1, 1, 2, 2})
+                         .op_case(100)
+                         .attr<float>("threshold", 2.f)
+                         .attr<float>("eps", eps)
+                         .build();
+        size_t adds = 0;
+        for (const auto& node : model->get_ops())
+            adds += ov::is_type<ov::op::v1::Add>(node);
+        EXPECT_EQ(adds, eps != 0.f ? 1u : 0u);
+        auto out = run_on_cpu(model, {{"x", make_f32_tensor({1, 1, 2, 2}, x)}});
+        expect_near(out, {1.2f, 1.6f, 0.6f, 0.8f});
+        for (const auto type : {ov::element::f16, ov::element::bf16}) {
+            SCOPED_TRACE(type);
+            auto half = SingleOpBuilder()
+                            .op("GGML_OP_L2_NORM")
+                            .input("x", type, {1, 1, 2, 2})
+                            .output("out", type, {1, 1, 2, 2})
+                            .op_case(100)
+                            .attr<float>("threshold", 2.f)
+                            .attr<float>("eps", eps)
+                            .build();
+            ov::Tensor input(type, {1, 1, 2, 2});
+            for (size_t i = 0; i < x.size(); ++i) {
+                if (type == ov::element::f16)
+                    input.data<ov::float16>()[i] = x[i];
+                else
+                    input.data<ov::bfloat16>()[i] = x[i];
+            }
+            out = run_on_cpu(half, {{"x", input}});
+            ASSERT_EQ(out.get_element_type(), type);
+            const std::vector<float> expected{1.2f, 1.6f, 0.6f, 0.8f};
+            for (size_t i = 0; i < expected.size(); ++i) {
+                const float value = type == ov::element::f16 ? static_cast<float>(out.data<ov::float16>()[i])
+                                                             : static_cast<float>(out.data<ov::bfloat16>()[i]);
+                EXPECT_NEAR(value, expected[i], 2e-2f) << i;
+            }
+        }
+    }
+}
+
+TEST(GGUFOps, DivAllowF16LeavesPrecisionUnpinned) {
+    auto model = SingleOpBuilder()
+                     .op("GGML_OP_DIV")
+                     .input("a", ov::element::f32, {2, 3})
+                     .input("b", ov::element::f32, {2, 3})
+                     .output("out", ov::element::f32, {2, 3})
+                     .attr("allow_f16", true)
+                     .build();
+    auto div = model->get_results()[0]->get_input_node_shared_ptr(0);
+    ASSERT_TRUE(ov::is_type<ov::op::v1::Divide>(div));
+    EXPECT_FALSE(ov::is_conversion_disabled(div, ov::element::f16));
+}
+
+TEST(GGUFOps, PadWithOpenVinoExtents) {
+    auto model = SingleOpBuilder()
+                     .op("GGML_OP_PAD")
+                     .input("x", ov::element::f32, {2, 2})
+                     .output("out", ov::element::f32, {3, 2})
+                     .attr("pads_begin", std::vector<int64_t>{0, 0})
+                     .attr("pads_end", std::vector<int64_t>{1, 0})
+                     .build();
+    auto out = run_on_cpu(model, {{"x", make_f32_tensor({2, 2}, {1, 2, 3, 4})}});
+    EXPECT_EQ(out.get_shape(), (ov::Shape{3, 2}));
+    expect_near(out, {1, 2, 3, 4, 0, 0});
+}
+
+TEST(GGUFOps, GetRelPosGathersByClampedDistance) {
+    // Table [1, H=2, T=2, extent 3 + fallback]; distances outside [0, 3) select column 3.
+    const int64_t heads = 2, tokens = 2, keys = 3, extent = 3;
+    std::vector<float> table(heads * tokens * (extent + 1));
+    for (size_t i = 0; i < table.size(); ++i)
+        table[i] = static_cast<float>(i);
+    const std::vector<int64_t> distance{0, 2, 3, -1, 1, 0};
+    for (const auto type : {ov::element::i64, ov::element::i32}) {
+        SCOPED_TRACE(type);
+        auto model = SingleOpBuilder()
+                         .op("GGML_OP_GET_REL_POS")
+                         .input("table", ov::element::f32, {1, heads, tokens, extent + 1})
+                         .input("distance", type, {1, 1, tokens, keys})
+                         .output("out", ov::element::f32, {1, heads, tokens, keys})
+                         .op_case(2)
+                         .attr<int64_t>("relative_extent", extent)
+                         .build();
+        ov::Tensor distances(type, {1, 1, static_cast<size_t>(tokens), static_cast<size_t>(keys)});
+        for (size_t i = 0; i < distance.size(); ++i) {
+            if (type == ov::element::i64)
+                distances.data<int64_t>()[i] = distance[i];
+            else
+                distances.data<int32_t>()[i] = static_cast<int32_t>(distance[i]);
+        }
+        auto out =
+            run_on_cpu(model,
+                       {{"table", make_f32_tensor({1, heads, tokens, extent + 1}, table)}, {"distance", distances}});
+        std::vector<float> expected;
+        for (int64_t h = 0; h < heads; ++h)
+            for (int64_t t = 0; t < tokens; ++t)
+                for (int64_t k = 0; k < keys; ++k) {
+                    const auto d = distance[t * keys + k];
+                    const auto column = d >= 0 && d < extent ? d : extent;
+                    expected.push_back(table[(h * tokens + t) * (extent + 1) + column]);
+                }
+        expect_near(out, expected);
+    }
+}
+
+TEST(GGUFOps, MulMatIdExpertMajorCase) {
+    // Experts [E=2, rows=2, cols=3], shared activations [1, T=2, cols], ids [T, K=2] -> [K, T, rows].
+    auto model = SingleOpBuilder()
+                     .op("GGML_OP_MUL_MAT_ID")
+                     .input("w", ov::element::f32, {2, 2, 3})
+                     .input("a", ov::element::f32, {1, 2, 3})
+                     .input("ids", ov::element::i32, {2, 2})
+                     .output("out", ov::element::f32, {2, 2, 2})
+                     .op_case(100)
+                     .build();
+    const std::vector<float> w{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+    std::shared_ptr<ov::op::v0::Parameter> weight;
+    for (const auto& parameter : model->get_parameters())
+        if (parameter->get_friendly_name() == "w")
+            weight = parameter;
+    ASSERT_NE(weight, nullptr);
+    ov::replace_node(weight, ov::op::v0::Constant::create(ov::element::f32, {2, 2, 3}, w));
+    model->remove_parameter(weight);
+    model->validate_nodes_and_infer_types();
+    ASSERT_TRUE(ov::is_type<ov::op::internal::GatherMatmul>(model->get_results()[0]->get_input_node_shared_ptr(0)));
+    ov::Tensor ids(ov::element::i32, {2, 2});
+    const std::vector<int32_t> id_values{1, 0, 0, 1};
+    std::copy(id_values.begin(), id_values.end(), ids.data<int32_t>());
+    auto out = run_on_cpu(model, {{"a", make_f32_tensor({1, 2, 3}, {1, 0, 1, 0, 1, 0})}, {"ids", ids}});
+    // Slot 0: token 0 -> expert 1 [16, 22], token 1 -> expert 0 [2, 5];
+    // slot 1: token 0 -> expert 0 [4, 10], token 1 -> expert 1 [8, 11].
+    expect_near(out, {16, 22, 2, 5, 4, 10, 8, 11});
+}
+
+TEST(GGUFOps, ReshapeToReferenceShape) {
+    auto model = SingleOpBuilder()
+                     .op("GGML_OP_RESHAPE")
+                     .input("x", ov::element::f32, {6})
+                     .input("reference", ov::element::f32, {1, 2, 3})
+                     .output("out", ov::element::f32, {1, 2, 3})
+                     .build();
+    const std::vector<float> values{1, 2, 3, 4, 5, 6};
+    auto out =
+        run_on_cpu(model, {{"x", make_f32_tensor({6}, values)}, {"reference", make_f32_tensor({1, 2, 3}, values)}});
+    EXPECT_EQ(out.get_shape(), (ov::Shape{1, 2, 3}));
+    expect_near(out, values);
 }

@@ -9,6 +9,24 @@ representation.
 The implementation is in [`gguf.cpp`](../src/quant/gguf.cpp),
 [`gguf_quants.cpp`](../src/quant/gguf_quants.cpp) and [`weights.cpp`](../src/quant/weights.cpp).
 
+## Preparing an F32 reference
+
+Use F32 to isolate graph correctness from quantized arithmetic differences for
+[supported families](supported_models.md#native-gguf-path).
+Quantized formats remain supported when their F32/F16 reference path works; known
+accuracy differences are documented separately. Convert from the original Hugging Face checkpoint with llama.cpp's
+`convert_hf_to_gguf.py --outtype f32`. This creates a separate checkpoint format.
+For an existing GGUF, exact F32 materialization must preserve metadata, tensor names
+and shapes; decode every tensor using its GGML type, write F32 payloads, and set
+`general.file_type=0`. Verify the output tensor inventory and finite values before
+using it. A filename ending in `f32` or a file-type metadata edit does not convert weights.
+
+Materializing a quantized GGUF preserves its represented values; it cannot recover
+information lost during the original quantization. Record both file hashes and test
+the new file against its own llama.cpp reference. Original quantized-checkpoint
+failures remain separate. F32 increases disk and compilation memory, especially
+for models with many experts.
+
 ## Storage and graph conventions
 
 The loader retains one raw descriptor per original tensor, including its logical shape,
@@ -53,7 +71,9 @@ Matrix multiplication consumers keep their `u2` representation, including tied w
 The usual graph is `Convert -> [Subtract] -> Multiply -> Reshape -> Convert(F32)`. Decompression
 uses the scale's element type, normally F16. Q6_K, Q8_1 and formats with fractional F16 zero points
 and code widths of at least four bits instead perform subtraction/multiplication in F32.
-Q8_K uses F32 scales and thus F32 arithmetic. MXFP4 uses an F16 multiply. A final F32 output
+Q8_K uses F32 scales and thus F32 arithmetic. Q6_K and Q5_1 MoE expert weights requantized to
+i8 (see [MoE expert weights](#moe-expert-weights)) keep the F32 arithmetic of their source format.
+MXFP4 uses an F16 multiply. A final F32 output
 does not undo rounding in earlier F16 operations, and does not imply that a full F32 weight
 buffer is stored by the frontend.
 
@@ -88,16 +108,18 @@ The type columns describe extracted tensors; their decompression or Convert outp
 | Q4_K, fractional zero point | 256 | 144 | `u4` | `f16` | `f16` | `128 + 16 + 16` = 160 | +11.1% |
 | Q5_0 | 32 | 22 | `i8` | `f16` | — | `32 + 2` = 34 | +54.5% |
 | Q5_1 | 32 | 24 | `i8` | `f16` | `f16` | `32 + 2 + 2` = 36 | +50.0% |
+| Q5_1, MoE expert (`*_exps`) | 32 | 24 | `i8` | `f16` | — | `32 + 2` = 34 | +41.7% |
 | Q5_K, ordinary matrix | 256 | 176 | `i8` | `f16` | — | `256 + 16` = 272 | +54.5% |
 | Q5_K, fractional zero point | 256 | 176 | `u8` | `f16` | `f16` | `256 + 16 + 16` = 288 | +63.6% |
 | Q6_K | 256 | 210 | `i8` | `f16` | — | `256 + 32` = 288 | +37.1% |
+| Q6_K, MoE expert (`*_exps`) | 256 | 210 | `i8` | `f16` | — | `256 + 16` = 272 | +29.5% |
 | Q8_0 | 32 | 34 | `i8` | `f16` | — | `32 + 2` = 34 | 0% |
 | Q8_1 | 32 | 36 | `i8` | `f16` | — | `32 + 2` = 34 | -5.6% |
 | Q8_K | 256 | 292 | `i8` | `f32` | — | `256 + 4` = 260 | -11.0% |
 | MXFP4 | 32 | 17 | `f4e2m1` | `f8e8m0` | — | `16 + 1` = 17 | 0% |
 
 Ordinary native Q4_1/Q4_K matrix weights use integer zero points by default.
-Ordinary native Q5_K matrix weights use symmetric i8 with one F16 scale per 32 weights
+Ordinary native Q5_K matrix weights use symmetric i8 by default, with one F16 scale per 32 weights
 and no zero point. Source values are decoded and requantized using the group maximum
 absolute value; this adds rounding error and changes the grid from the former asymmetric u8
 representation. Conversion uses a 256-value scratch buffer per source block. The converted
@@ -105,7 +127,7 @@ weight/scale payload is 2.86% smaller than the former u8/integer-zero-point payl
 Group size remains 32 for all devices.
 `token_embd.weight` and `output.weight` use fractional zero points for these affine formats;
 Q5_1 and Q2_K also use fractional zero points. See [accuracy controls](#accuracy-controls)
-to select fractional zero points for all Q4_1/Q4_K tensors.
+to select fractional zero points for all Q4_1/Q4_K/Q5_K tensors.
 Q2_0 uses a `u8` zero point of 1. PQ2_0/PTQ1_0 use F16 zero points of 1,
 including embeddings.
 The frontend prints an accuracy notice once per process for each requantization approximation.
@@ -365,6 +387,7 @@ in F32; import uses zero point 0 when `d` is zero.
 
 Both widen five-bit codes to one byte per weight without code requantization. Q5_1 has the
 affine scale/zero-point limitations described in [graph conventions](#storage-and-graph-conventions).
+Q5_1 MoE expert weights are requantized instead; see [MoE expert weights](#moe-expert-weights).
 
 ### Q3_K
 
@@ -386,7 +409,8 @@ explicitly converts codes and scales to F32 before multiplying.
 
 Code values are preserved, but widening to eight bits and expanding sub-scales increases storage.
 F32 graph arithmetic avoids an F16 multiply, but the combined scales have already been rounded
-to F16 at import.
+to F16 at import. Q6_K MoE expert weights are requantized to 32-weight groups; see
+[MoE expert weights](#moe-expert-weights).
 
 ### Q8_0, Q8_1 and Q8_K
 
@@ -467,6 +491,21 @@ The fractional path reorders its `u4` codes, copies `d` and stores F16 zero poin
 then decompresses in F32 with the common affine limitations. The integer path uses the Q4_K
 group requantizer described above with offset `-m`, reducing metadata by one byte per group.
 
+## MoE expert weights
+
+Q6_K and Q5_1 MoE expert weights (tensor names containing `_exps`) are decoded and requantized
+to symmetric `i8` with one F16 scale per 32 weights and no zero point. Each group uses
+`F16(max(abs(value))/127)` and codes rounded against that stored scale. GPU expert matmuls run
+8-bit expert weights through oneDNN grouped matmul, which needs scale groups that are a multiple
+of 32 and an integer zero point; native Q6_K has 16-weight groups and Q5_1 a fractional zero point.
+Conversion does not know the target device, so CPU and exported models use the same representation.
+
+The requantization adds one Q8_0-sized rounding step. On Inkling-2-Mini experts the relative RMS
+error against BF16 rises from 1.8% to 1.9-2.0% for Q6_K, and from 3.82% to 3.86% for Q5_1
+quantized from the same BF16 weights. The graph keeps F32 decompression arithmetic, so finite
+weights outside the F16 range stay finite. The new scales are at most 32/127 of the largest
+source scale in the group. Dense Q6_K and Q5_1 weights keep their native representation.
+
 ## MXFP4
 
 A block holds one E8M0 scale byte and 16 bytes of four-bit codes for 32 weights. Import
@@ -513,8 +552,8 @@ compiled = core.compile_model(model, "CPU", {
 })
 ```
 
-Set `OV_GGUF_Q4_K_ZP_F16=1` **before starting the process** to preserve fractional Q4_K/Q4_1
-zero points instead of their default u4 requantization. It is cached on first use; changing the
+Set `OV_GGUF_Q4_K_ZP_F16=1` **before starting the process** to preserve fractional Q4_K/Q4_1/Q5_K
+zero points instead of their default u4/u8 or symmetric i8 requantization. It is cached on first use; changing the
 environment later in a notebook does not switch an already initialized process. The option
 does not make every quantized format lossless or guarantee device support for fractional zero points.
 
@@ -540,6 +579,14 @@ During compilation a device may fuse decompression into its matrix kernel, reord
 weights, or expand them to floating point. Full F16 and F32 expansions require `2*N` and
 `4*N` bytes respectively, potentially alongside packed storage. In particular, CPU compressed
 expert matmul does not support `u2` in this implementation, so Q2 MoE weights can expand.
+Plain F16/BF16 expert constants use `GatherMatmul`, avoiding a per-token copy of
+the selected expert weights. CPU compilation may expand the entire expert tensor
+to F32, doubling its payload relative to the original half-precision storage.
+On GPUs without systolic support, these layers cannot compile. On supported GPUs,
+an explicit F32 inference precision hint may also fail; lower-precision execution
+can round differently from F32.
+See [internal-op serialization limits](runtime.md#internal-operations-and-serialization).
+
 Weight reorders and temporary buffers add to these costs; reducing context length does not
 remove them. KV caches, activation buffers and Hadamard transforms are separate from weight
 payload estimates. See [checkpoint-specific limits](supported_models.md#runtime-limitations).
