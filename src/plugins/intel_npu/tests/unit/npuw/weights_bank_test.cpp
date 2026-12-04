@@ -6,6 +6,9 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <cctype>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -19,6 +22,7 @@
 #include "openvino/core/weight_sharing_util.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/runtime/aligned_buffer.hpp"
+#include "openvino/runtime/intel_npu/remote_properties.hpp"
 #include "serialization.hpp"
 #include "unit_test_utils/mocks/openvino/runtime/mock_icore.hpp"
 #include "weight_sharing_context_adapter.hpp"
@@ -309,6 +313,59 @@ TEST_P(WeightsBankTest, WeightSharingAndLegacyFormatsMatchAndRoundtrip) {
     expect_banks_equal(restored_original_from_ov_ws, restored_weight_sharing_from_orig);
     expect_banks_equal(original, restored_weight_sharing_from_orig);
     expect_banks_equal(weight_sharing, restored_original_from_ov_ws);
+}
+
+TEST(WeightsBankImportTest, ReconstructsAllocationRequirementsForBothReaders) {
+    using ov::npuw::weights::Bank;
+    using ov::npuw::weights::LazyTensor;
+
+    const char* wc_env = std::getenv("OPENVINO_NPUW_WC_WEIGHTS");
+    std::string wc_value = wc_env ? wc_env : "";
+    std::transform(wc_value.begin(), wc_value.end(), wc_value.begin(), [](unsigned char ch) {
+        return std::tolower(ch);
+    });
+    const bool wc_enabled = wc_value.empty() || wc_value == "1" || wc_value == "true" || wc_value == "yes";
+
+    auto core = std::make_shared<testing::NiceMock<ov::MockICore>>();
+    auto context = std::make_shared<FakeNpuRemoteContext>();
+    const ov::SoPtr<ov::IRemoteContext> remote_context{context, nullptr};
+    ON_CALL(*core, get_default_context(testing::_)).WillByDefault(testing::Return(remote_context));
+    ON_CALL(*core, create_context(testing::_, testing::_)).WillByDefault(testing::Return(remote_context));
+
+    Bank original(core, "NPU", "original");
+    std::vector<int64_t> uids;
+    for (float value : {1.0f, 2.0f, 3.0f, 4.0f}) {
+        auto constant = std::make_shared<ov::op::v0::Constant>(ov::element::f32, ov::Shape{1}, std::vector<float>{value});
+        uids.push_back(original.registerLT(LazyTensor(constant), "NPU"));
+    }
+    original.evaluate_and_allocate();
+    std::stringstream serialized;
+    ov::npuw::s11n::write(serialized, original);
+
+    EXPECT_CALL(*core,
+                create_context("NPU", testing::Truly([](const ov::AnyMap& params) {
+                    const auto it = params.find(ov::intel_npu::tensor_type.name());
+                    return it != params.end() && it->second.as<ov::intel_npu::TensorType>() ==
+                                                     ov::intel_npu::TensorType::INPUT;
+                })))
+        .Times(wc_enabled ? 2 : 0);
+    EXPECT_CALL(*core, get_default_context("NPU")).Times(2);
+
+    for (bool use_weight_context : {false, true}) {
+        auto sharing_context = use_weight_context ? std::make_shared<ov::weight_sharing::Context>() : nullptr;
+        Bank restored(core, "NPU", "restored", sharing_context);
+        Bank::ReadRequirementsByUid requirements;
+        requirements[uids[0]].input_types = {ov::element::f32};
+        requirements[uids[1]].input_types = {ov::element::f32};
+        requirements[uids[1]].host_access = true;
+        requirements[uids[2]].input_types = {ov::element::f32, ov::element::f16};
+        restored.set_read_requirements(std::move(requirements));
+        std::stringstream input(serialized.str());
+        ov::npuw::s11n::read(input, restored);
+        for (std::size_t idx = 0; idx < uids.size(); ++idx) {
+            EXPECT_EQ(read_f32(restored.get(uids[idx], "NPU")), std::vector<float>{static_cast<float>(idx + 1)});
+        }
+    }
 }
 
 INSTANTIATE_TEST_SUITE_P(Devices,
