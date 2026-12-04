@@ -5,6 +5,7 @@
 
 #include "openvino/core/type/float16.hpp"
 
+// Helpers for SVE predicate and lane handling.
 namespace ov::intel_cpu::sve_utils {
 
 template <typename T, typename... Args>
