@@ -14,6 +14,7 @@
 #include "common_test_utils/ov_plugin_cache.hpp"
 #include "common_test_utils/test_constants.hpp"
 #include "openvino/core/type/float16.hpp"
+#include "openvino/op/constant.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/result.hpp"
 #include "openvino/op/scaled_dot_product_attention.hpp"
@@ -29,6 +30,7 @@
 // [1, B, Lq, Lk], which makes the kernel read B as the head count and use mask[0] for every batch. The other 3D tests use a
 // batch-1 mask or the base generator's mask data (period 2), so neither can see it: this test draws every mask element
 // independently. Batch-1 and rank-2 masks (numpy-broadcast over the batch) and no mask are the controls.
+// A negative constant scale must not reach sdpa_ocl, whose softmax maximum is taken before the scale.
 namespace {
 
 enum class MaskKind { PER_BATCH, BATCH1, RANK2, NONE };
@@ -37,6 +39,7 @@ struct SDPA3DMaskParams {
     size_t head_size;
     MaskKind mask;
     bool dynamic;
+    float scale = 0.0f;  // a constant scale input; 0: none (1 / sqrt(head_size))
 };
 
 struct Step {
@@ -62,7 +65,12 @@ std::shared_ptr<ov::Model> make_sdpa_model(const SDPA3DMaskParams& p, const Step
             f16,
             p.mask == MaskKind::RANK2 ? ov::PartialShape{dim(s.seq_q), dim(s.seq_kv)} : ov::PartialShape{mask_batch, dim(s.seq_q), dim(s.seq_kv)});
         params.push_back(mask);
-        sdpa = std::make_shared<ov::op::v13::ScaledDotProductAttention>(query, key, value, mask, false);
+        if (p.scale != 0.0f) {
+            auto scale = ov::op::v0::Constant::create(f16, ov::Shape{1}, {p.scale});
+            sdpa = std::make_shared<ov::op::v13::ScaledDotProductAttention>(query, key, value, mask, scale, false);
+        } else {
+            sdpa = std::make_shared<ov::op::v13::ScaledDotProductAttention>(query, key, value, mask, false);
+        }
     }
     return std::make_shared<ov::Model>(ov::ResultVector{std::make_shared<ov::op::v0::Result>(sdpa)}, params);
 }
@@ -78,12 +86,12 @@ ov::Tensor random_tensor(const ov::Shape& shape, std::mt19937& gen, float lo, fl
 }
 
 // fp32 attention, opset13 semantics: the mask is [B, Lq, Lk] (PER_BATCH), [1, Lq, Lk] (BATCH1), [Lq, Lk] (RANK2) or absent (NONE).
-std::vector<float> reference(const std::vector<ov::Tensor>& in, const Step& s, size_t D, MaskKind mask_kind) {
+std::vector<float> reference(const std::vector<ov::Tensor>& in, const Step& s, size_t D, MaskKind mask_kind, float scale_input) {
     const auto* q = in[0].data<const ov::float16>();
     const auto* k = in[1].data<const ov::float16>();
     const auto* v = in[2].data<const ov::float16>();
     const auto* m = mask_kind == MaskKind::NONE ? nullptr : in[3].data<const ov::float16>();
-    const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+    const float scale = scale_input != 0.0f ? scale_input : 1.0f / std::sqrt(static_cast<float>(D));
     std::vector<float> out(s.batch * s.seq_q * D, 0.0f);
     std::vector<float> p(s.seq_kv);
     for (size_t b = 0; b < s.batch; ++b) {
@@ -131,7 +139,8 @@ public:
     static std::string get_test_case_name(const ::testing::TestParamInfo<SDPA3DMaskParams>& info) {
         const auto& p = info.param;
         const char* names[] = {"per_batch_mask", "batch1_mask", "rank2_mask", "no_mask"};
-        return "D" + std::to_string(p.head_size) + "_" + names[static_cast<int>(p.mask)] + (p.dynamic ? "_dynamic" : "_static");
+        return "D" + std::to_string(p.head_size) + "_" + names[static_cast<int>(p.mask)] + (p.scale < 0.0f ? "_neg_scale" : "") +
+               (p.dynamic ? "_dynamic" : "_static");
     }
 };
 
@@ -192,7 +201,7 @@ TEST_P(SDPA3DBatchMaskTest, MatchesReference) {
         const auto actual = gpu.get_output_tensor(0);
         ASSERT_EQ(actual.get_shape(), (ov::Shape{s.batch, s.seq_q, D}));
         ASSERT_EQ(actual.get_element_type(), ov::element::f16);
-        const auto e = reference(inputs, s, D, p.mask);
+        const auto e = reference(inputs, s, D, p.mask, p.scale);
         ASSERT_EQ(e.size(), actual.get_size());
         // f16 inputs are exact in the reference, so this is the kernel's f16 compute error (about 1e-3).
         const float tolerance = 0.01f;
@@ -225,6 +234,7 @@ std::vector<SDPA3DMaskParams> make_params() {
                 params.push_back({head_size, mask, dynamic});
             }
         }
+        params.push_back({64, MaskKind::PER_BATCH, dynamic, -0.125f});
     }
     return params;
 }
