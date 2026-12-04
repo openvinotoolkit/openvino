@@ -75,10 +75,10 @@ inline void drain_unless_spliced(cldnn::stream& stream, const std::vector<cldnn:
     stream.finish();
 }
 
-/// The stream is in-order, so consumers are ordered behind the collective; only a network output needs an event
-/// that completes with it.
-inline cldnn::event::ptr collective_event(cldnn::stream& stream, const std::vector<cldnn::event::ptr>& events, bool is_output) {
-    if (is_output) {
+/// The stream is in-order, so device consumers are ordered behind the collective; whoever waits on the host (an output,
+/// a CPU consumer, a shape-infer dependency) needs an event that completes with it.
+inline cldnn::event::ptr collective_event(cldnn::stream& stream, const std::vector<cldnn::event::ptr>& events, bool needs_completion_event) {
+    if (needs_completion_event) {
         return stream.enqueue_marker({}, true);
     }
     return stream.aggregate_events(events, false, false);
