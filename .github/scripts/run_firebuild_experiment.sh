@@ -8,8 +8,8 @@ set -euo pipefail
 [[ "$BUILD_DIR" == "$GITHUB_WORKSPACE/openvino_build" ]]
 trial=$(mktemp -d "$RUNNER_TEMP/firebuild.XXXXXX")
 
-install_firebuild() (
-    export PATH="/usr/bin:$PATH"
+install_firebuild() {
+    local -x PATH="/usr/bin:$PATH"
     local source_archive=$trial/firebuild.tar.gz
     curl --fail --silent --show-error --location --retry 2 \
         https://api.github.com/repos/firebuild/firebuild/tarball/v0.8.6.2 -o "$source_archive"
@@ -28,7 +28,7 @@ install_firebuild() (
     cmake --build "$trial/build" --parallel "$CMAKE_BUILD_PARALLEL_LEVEL"
     cmake --install "$trial/build"
     ldconfig
-)
+}
 
 record_output() {
     local mode=$1
@@ -38,9 +38,9 @@ record_output() {
     [[ $(wc -l < "$trial/$mode.sha256") -gt 1 ]]
 }
 
-run_sycl_fallback() (
+run_sycl_fallback() {
     local mode=$1 start
-    export FIREBUILD_CACHE_DIR=$trial/sycl-fallback-cache
+    local -x FIREBUILD_CACHE_DIR="$trial/sycl-fallback-cache"
     firebuild -z
     start=$(date +%s%3N)
     env -u SCCACHE_AZURE_CONNECTION_STRING \
@@ -50,7 +50,7 @@ run_sycl_fallback() (
     echo "Firebuild $mode SYCL fallback CMake build: $(( $(date +%s%3N) - start )) ms"
     firebuild -s
     sccache --show-stats
-)
+}
 
 run_build() {
     local mode=$1 start build_start finish elapsed
