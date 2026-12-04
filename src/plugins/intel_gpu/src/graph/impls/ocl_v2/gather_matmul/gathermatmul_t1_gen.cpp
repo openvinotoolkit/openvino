@@ -45,6 +45,12 @@ bool use_dp4a(const RuntimeParams& params) {
     }
     // fewer than 16 units per row are spread over a power-of-two number of lanes (shuffle-xor reduction)
     const size_t units = bit_units ? k / group : k / 256;
+    // Match xq plus xs/xinv/xsum in the OpenCL quantization kernel.
+    const size_t activation_bytes_per_unit = bit_units ? group : 260;
+    const size_t local_budget = params.get_device_info().max_local_mem_size;
+    if (units > local_budget / activation_bytes_per_unit || groups > (local_budget - units * activation_bytes_per_unit) / 12) {
+        return false;
+    }
     return units >= 16 || (units & (units - 1)) == 0;
 }
 
