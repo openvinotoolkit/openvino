@@ -23,8 +23,8 @@
 namespace ov::intel_cpu {
 
 const std::vector<ReduceExecutorDesc>& getReduceExecutorsList() {
-    // The f16 executor takes the f16 reductions that accumulate, in f32; ACL rejects them because it accumulates them
-    // in f16 (see AclReduceExecutorBuilder::isSupported).
+    // The f16 executor takes the f16 reductions that accumulate, in f32; ACL rejects the f16 Sum, Mean and Prod (it
+    // accumulates them in f16) and has no L1 or L2 (see AclReduceExecutorBuilder::isSupported).
     static std::vector<ReduceExecutorDesc> descs = {
         OV_CPU_INSTANCE_ARM64(ExecutorType::Common, std::make_shared<AArch64ReduceF16ExecutorBuilder>())
             OV_CPU_INSTANCE_ACL(ExecutorType::Acl, std::make_shared<AclReduceExecutorBuilder>())};

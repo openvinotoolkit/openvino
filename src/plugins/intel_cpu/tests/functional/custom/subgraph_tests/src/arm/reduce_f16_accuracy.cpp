@@ -13,10 +13,12 @@
 
 #include "common_test_utils/test_constants.hpp"
 #include "internal_properties.hpp"
+#include "openvino/core/type.hpp"
 #include "openvino/core/type/float16.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convolution.hpp"
 #include "openvino/op/parameter.hpp"
+#include "openvino/op/reduce_l1.hpp"
 #include "openvino/op/reduce_l2.hpp"
 #include "openvino/op/reduce_prod.hpp"
 #include "openvino/op/reduce_sum.hpp"
@@ -34,9 +36,11 @@ namespace ov::test {
 //   one Reduce node (no decomposition of ReduceL2, no split of ReduceSum/ReduceProd), accumulated in f32 and rounded
 //   once.
 // - Decomposed: a ReduceL2 the f16 executor does not take whole is decomposed with the square and the sum in f32.
+// - ReduceL1: kept whole (one Reduce node, no Abs) when the f16 executor takes it, decomposed into Abs and a ReduceSum
+//   otherwise.
 namespace {
 
-enum class ReduceKind : uint8_t { L2, Sum, Prod };
+enum class ReduceKind : uint8_t { L2, Sum, Prod, L1 };
 
 enum class GraphKind : uint8_t {
     Reduce,             // Parameter -> Reduce(axes)
@@ -47,8 +51,10 @@ enum class GraphKind : uint8_t {
 
 enum class GraphCheck : uint8_t {
     None,
-    F16Reduces,  // `reduces` Reduce nodes, all on the f16 executor
-    F32Reduce,   // a Reduce on f32 tensors (the ReduceSum of a decomposed ReduceL2)
+    F16Reduces,      // `reduces` Reduce nodes, all on the f16 executor
+    F32Reduce,       // every Reduce on f32 tensors (the ReduceSum of a decomposed ReduceL2), none on the f16 executor
+    F16ReducesOnly,  // as F16Reduces, and every Reduce reads the Parameter directly (no Abs of a decomposed ReduceL1)
+    L1Decomposed,    // a Reduce reads the Parameter through another node (the Abs of a decomposed ReduceL1)
 };
 
 struct ReduceF16AccuracyCase {
@@ -80,6 +86,8 @@ std::shared_ptr<ov::Node> makeReduce(ReduceKind kind,
         return std::make_shared<ov::op::v1::ReduceSum>(data, axesConst, keepDims);
     case ReduceKind::Prod:
         return std::make_shared<ov::op::v1::ReduceProd>(data, axesConst, keepDims);
+    case ReduceKind::L1:
+        return std::make_shared<ov::op::v4::ReduceL1>(data, axesConst, keepDims);
     case ReduceKind::L2:
     default:
         return std::make_shared<ov::op::v4::ReduceL2>(data, axesConst, keepDims);
@@ -120,6 +128,7 @@ protected:
     void SetUp() override {
         const auto& [c, dynamicBatch, snippets] = GetParam();
         testCase = c;
+        snippetsMode = snippets;
         targetDevice = utils::DEVICE_CPU;
         configuration.insert({ov::hint::inference_precision.name(), c.inferencePrecision});
         configuration.insert(ov::intel_cpu::snippets_mode(snippets));
@@ -217,14 +226,28 @@ protected:
         const auto info = [](const std::shared_ptr<ov::Node>& node, const std::string& key) {
             return node->get_rt_info().at(key).as<std::string>();
         };
+        // whether the input of `node` comes from the Parameter through Reorder and Convert nodes only
+        const auto readsParameter = [&](const std::shared_ptr<ov::Node>& node) {
+            auto producer = node->input_value(0).get_node_shared_ptr();
+            while (!ov::is_type<ov::op::v0::Parameter>(producer)) {
+                const auto type = info(producer, ov::exec_model_info::LAYER_TYPE);
+                if ((type != "Reorder" && type != "Convert") || producer->get_input_size() == 0) {
+                    return false;
+                }
+                producer = producer->input_value(0).get_node_shared_ptr();
+            }
+            return true;
+        };
         size_t reduces = 0;
         size_t f16Reduces = 0;
         size_t f32Reduces = 0;
+        size_t directReduces = 0;  // reading the Parameter directly
         for (const auto& node : compiledModel.get_runtime_model()->get_ordered_ops()) {
-            if (info(node, ov::exec_model_info::LAYER_TYPE) != "Reduce") {
+            if (ov::is_type<ov::op::v0::Parameter>(node) || info(node, ov::exec_model_info::LAYER_TYPE) != "Reduce") {
                 continue;
             }
             ++reduces;
+            directReduces += readsParameter(node) ? 1 : 0;
             const auto precision = info(node, ov::exec_model_info::OUTPUT_PRECISIONS);
             if (info(node, ov::exec_model_info::IMPL_TYPE) == "asimd_f16" && precision == "f16") {
                 ++f16Reduces;
@@ -233,17 +256,31 @@ protected:
                 ++f32Reduces;
             }
         }
-        if (testCase.check == GraphCheck::F16Reduces) {
+        if (testCase.check == GraphCheck::F16Reduces || testCase.check == GraphCheck::F16ReducesOnly) {
             // a decomposed ReduceL2 or a split reduction would add Reduce nodes, the decomposition on f32 tensors
             EXPECT_EQ(reduces, testCase.reduces);
             EXPECT_EQ(f16Reduces, testCase.reduces);
-        } else {
-            EXPECT_GT(f32Reduces, 0U);
+            // a decomposed ReduceL1 adds an Abs (an Eltwise or Math node) before one f16 ReduceSum; Snippets fuse the
+            // precision Convert of the input into a Subgraph, which hides that path: the decomposition does not depend
+            // on the Snippets mode, so the runs without Snippets check it
+            if (testCase.check == GraphCheck::F16ReducesOnly && snippetsMode == ov::intel_cpu::SnippetsMode::DISABLE) {
+                EXPECT_EQ(directReduces, reduces);
+            }
+        } else if (testCase.check == GraphCheck::L1Decomposed) {
+            EXPECT_GT(reduces, 0U);
+            if (snippetsMode == ov::intel_cpu::SnippetsMode::DISABLE) {
+                EXPECT_LT(directReduces, reduces);
+            }
+        } else {  // F32Reduce
+            EXPECT_GT(reduces, 0U);
+            EXPECT_EQ(f32Reduces, reduces);
+            EXPECT_EQ(f16Reduces, 0U);
         }
     }
 
 private:
     ReduceF16AccuracyCase testCase;
+    ov::intel_cpu::SnippetsMode snippetsMode = ov::intel_cpu::SnippetsMode::ENABLE;
 };
 
 TEST_P(ReduceF16AccuracyCPUTest, CompareWithRefs) {
@@ -256,9 +293,9 @@ TEST_P(ReduceF16AccuracyCPUTest, CompareWithRefs) {
 
 const float tiny = std::ldexp(1.0F, -13);  // its square, 2^-26, is below the smallest f16 subnormal (2^-24)
 
-// The reported input: sqrt(3 * 128^2 + 127.875^2 + 3^2) = 255.955; its sum of squares (65513) rounds to the largest
-// f16 (65504), so it stays finite even when the squares are summed in f16
-const auto reviewerRows = concat({{128.0F, 128.0F, 128.0F, 127.875F, 3.0F}, repeat(0.0F, 5)});
+// An L2 near the f16 limit: sqrt(3 * 128^2 + 127.875^2 + 3^2) = 255.955; its sum of squares (65513) rounds to the
+// largest f16 (65504), so it stays finite even when the squares are summed in f16
+const auto nearF16LimitRows = concat({{128.0F, 128.0F, 128.0F, 127.875F, 3.0F}, repeat(0.0F, 5)});
 
 // sqrt(4 * 128^2) = 256: the sum of squares (65536) is inf in f16 (65520 and above round to inf)
 const auto sumOfSquaresOutOfF16Rows = concat({{128.0F, 128.0F, 128.0F, 128.0F, 0.0F}, repeat(0.0F, 5)});
@@ -282,14 +319,14 @@ const auto sumRow1 = concat({{40000.0F, -40000.0F}, repeat(-30000.0F, 5), {-2998
 
 const std::vector<ReduceF16AccuracyCase> cases = {
     // L2(L2(x, [1]), [0]) is merged into L2(x, [0, 1]) (ReduceMerge), which the f16 executor takes whole
-    {"L2OfL2_ReviewerInput",
+    {"L2OfL2_NearF16Limit",
      GraphKind::ReduceOfReduce,
      ReduceKind::L2,
      {2, 5},
      {1},
      {0},
      true,
-     reviewerRows,
+     nearF16LimitRows,
      GraphCheck::F16Reduces},
     {"L2OfL2_KeepDims",
      GraphKind::ReduceOfReduce,
@@ -326,7 +363,7 @@ const std::vector<ReduceF16AccuracyCase> cases = {
      {1},
      {0},
      true,
-     reviewerRows,
+     nearF16LimitRows,
      GraphCheck::F16Reduces,
      2},
     // not merged: the inner L2s store 300 and 400 in f16, the outer one squares them in f32
@@ -340,19 +377,6 @@ const std::vector<ReduceF16AccuracyCase> cases = {
      rowNormSquaresOutOfF16Rows,
      GraphCheck::F16Reduces,
      2},
-    // merged into L2(x, [0, 3]): N and W are not adjacent in the planar layout (C between), the L2 is decomposed.
-    // An f16 store of the squares only exists when Snippets keep the Power apart from the Convert to f32 (static
-    // shapes, Snippets enabled): with Snippets disabled or a dynamic batch, the Power and the Convert fuse into one
-    // node computing in f32, so these variants also pass without the fix.
-    {"L2OfL2_NotAdjacent",
-     GraphKind::ReduceOfReduce,
-     ReduceKind::L2,
-     {2, 2, 1, 5},
-     {3},
-     {0},
-     true,
-     concat({reviewerRows, repeat(0.0F, 10)}),
-     GraphCheck::F32Reduce},
     // 256^2 is above the largest f16, (2^-13)^2 below the smallest one: 256 and 2^-12
     {"L2_SquaresOutOfF16",
      GraphKind::Reduce,
@@ -362,18 +386,11 @@ const std::vector<ReduceF16AccuracyCase> cases = {
      {},
      true,
      concat({{256.0F, 0.0F, 0.0F, 0.0F}, repeat(tiny, 4)}),
-     GraphCheck::F16Reduces},
-    // the same values over N and W of [2, 2, 1, 2] (channel 0: 256, 0, 0, 0; channel 1: four 2^-13), decomposed (as
-    // above, only the static Snippets-enabled variant fails without the fix)
-    {"L2_SquaresOutOfF16_NotAdjacent",
-     GraphKind::Reduce,
-     ReduceKind::L2,
-     {2, 2, 1, 2},
-     {0, 3},
-     {},
-     true,
-     {256.0F, 0.0F, tiny, tiny, 0.0F, 0.0F, tiny, tiny},
-     GraphCheck::F32Reduce},
+     GraphCheck::F16Reduces,
+     1,
+     ov::element::f32,
+     ov::element::f16,
+     true},
     // the row and the column products leave the f16 range, the product (1) does not; in any order of the axes
     {"Prod_Rank2_01",
      GraphKind::Reduce,
@@ -383,7 +400,11 @@ const std::vector<ReduceF16AccuracyCase> cases = {
      {},
      true,
      concat({prodRow0, prodRow1}),
-     GraphCheck::F16Reduces},
+     GraphCheck::F16Reduces,
+     1,
+     ov::element::f32,
+     ov::element::f16,
+     true},
     {"Prod_Rank2_10",
      GraphKind::Reduce,
      ReduceKind::Prod,
@@ -392,7 +413,11 @@ const std::vector<ReduceF16AccuracyCase> cases = {
      {},
      true,
      concat({prodRow0, prodRow1}),
-     GraphCheck::F16Reduces},
+     GraphCheck::F16Reduces,
+     1,
+     ov::element::f32,
+     ov::element::f16,
+     true},
     {"Prod_Rank4_23",
      GraphKind::Reduce,
      ReduceKind::Prod,
@@ -401,10 +426,14 @@ const std::vector<ReduceF16AccuracyCase> cases = {
      {},
      true,
      concat({prodRow0, prodRow1, prodRow1, prodRow0}),
-     GraphCheck::F16Reduces},
-    // the reported case: base and the PR head split it and return NaN (column products 2^32, inf, and 2^-32, 0); the
-    // product is exactly 1
-    {"Prod_Reported",
+     GraphCheck::F16Reduces,
+     1,
+     ov::element::f32,
+     ov::element::f16,
+     true},
+    // split into single-axis reductions, it gives NaN (column products 2^32, inf, and 2^-32, 0); the product is
+    // exactly 1
+    {"Prod_Rank2_Columns",
      GraphKind::Reduce,
      ReduceKind::Prod,
      {4, 2},
@@ -426,7 +455,11 @@ const std::vector<ReduceF16AccuracyCase> cases = {
      {},
      true,
      concat({sumRow0, sumRow1}),
-     GraphCheck::F16Reduces},
+     GraphCheck::F16Reduces,
+     1,
+     ov::element::f32,
+     ov::element::f16,
+     true},
     {"Sum_Rank2_10",
      GraphKind::Reduce,
      ReduceKind::Sum,
@@ -435,7 +468,11 @@ const std::vector<ReduceF16AccuracyCase> cases = {
      {},
      true,
      concat({sumRow0, sumRow1}),
-     GraphCheck::F16Reduces},
+     GraphCheck::F16Reduces,
+     1,
+     ov::element::f32,
+     ov::element::f16,
+     true},
     {"Sum_Rank4_23",
      GraphKind::Reduce,
      ReduceKind::Sum,
@@ -444,7 +481,11 @@ const std::vector<ReduceF16AccuracyCase> cases = {
      {},
      true,
      concat({sumRow0, sumRow1, sumRow1, sumRow0}),
-     GraphCheck::F16Reduces},
+     GraphCheck::F16Reduces,
+     1,
+     ov::element::f32,
+     ov::element::f16,
+     true},
     // a channels-last producer: H, W adjacent in both layouts (whole); C, H adjacent in the planar layout only (L2
     // decomposed, Sum split into single-axis reductions)
     {"Convolution_L2_23",
@@ -484,6 +525,66 @@ const std::vector<ReduceF16AccuracyCase> cases = {
      smallValues(128),
      GraphCheck::F16Reduces,
      2},
+    // ReduceL1 over axes the f16 executor takes in both layouts: one Reduce node, no Abs
+    {"L1_Whole",
+     GraphKind::Reduce,
+     ReduceKind::L1,
+     {2, 8},
+     {1},
+     {},
+     true,
+     smallValues(16),
+     GraphCheck::F16ReducesOnly,
+     1,
+     ov::element::f32,
+     ov::element::f16,
+     true},
+    {"L1_Rank4_23",
+     GraphKind::Reduce,
+     ReduceKind::L1,
+     {2, 2, 1, 5},
+     {2, 3},
+     {},
+     true,
+     smallValues(20),
+     GraphCheck::F16ReducesOnly,
+     1,
+     ov::element::f32,
+     ov::element::f16,
+     true},
+    // L1(L1(x, [1]), [0]) is merged into L1(x, [0, 1]) (ReduceMerge), kept whole
+    {"L1OfL1_KeepDims",
+     GraphKind::ReduceOfReduce,
+     ReduceKind::L1,
+     {2, 5},
+     {1},
+     {0},
+     true,
+     smallValues(10),
+     GraphCheck::F16ReducesOnly},
+    {"L1OfL1_DropDims",
+     GraphKind::ReduceOfReduce,
+     ReduceKind::L1,
+     {2, 5},
+     {1},
+     {0},
+     false,
+     smallValues(10),
+     GraphCheck::F16ReducesOnly},
+    // N and W are not adjacent in the planar layout (C between): decomposed into Abs and a ReduceSum
+    {"L1_NotAdjacent",
+     GraphKind::Reduce,
+     ReduceKind::L1,
+     {2, 2, 1, 5},
+     {0, 3},
+     {},
+     true,
+     smallValues(20),
+     GraphCheck::L1Decomposed,
+     1,
+     ov::element::f32,
+     ov::element::f16,
+     true},
     // an f16 model under an f32 inference precision: its f16 ReduceL2 becomes f32 and is decomposed as usual
     {"F16Model_F32Precision_L2_03",
      GraphKind::Reduce,
@@ -493,7 +594,7 @@ const std::vector<ReduceF16AccuracyCase> cases = {
      {},
      true,
      smallValues(20),
-     GraphCheck::None,
+     GraphCheck::F32Reduce,
      1,
      ov::element::f16,
      ov::element::f32},
@@ -505,7 +606,20 @@ const std::vector<ReduceF16AccuracyCase> cases = {
      {},
      true,
      smallValues(20),
-     GraphCheck::None,
+     GraphCheck::F32Reduce,
+     1,
+     ov::element::f16,
+     ov::element::f32},
+    // the same for ReduceL1: decomposed into Abs and a ReduceSum (the f16 executor does not take f32)
+    {"F16Model_F32Precision_L1_23",
+     GraphKind::Reduce,
+     ReduceKind::L1,
+     {2, 2, 1, 5},
+     {2, 3},
+     {},
+     true,
+     smallValues(20),
+     GraphCheck::L1Decomposed,
      1,
      ov::element::f16,
      ov::element::f32},
@@ -517,6 +631,40 @@ INSTANTIATE_TEST_SUITE_P(smoke_ReduceF16Accuracy,
                                           testing::Bool(),
                                           testing::Values(ov::intel_cpu::SnippetsMode::ENABLE,
                                                           ov::intel_cpu::SnippetsMode::DISABLE)),
+                         ReduceF16AccuracyCPUTest::getTestCaseName);
+
+// ReduceL2 over N and W, not adjacent in the planar layout (C between): decomposed. An f16 store of the squares only
+// exists when Snippets keep the Power apart from the Convert to f32 (static shapes, Snippets enabled): with Snippets
+// disabled or a dynamic batch, the Power and the Convert fuse into one node computing in f32, so only the static
+// Snippets-enabled variant can fail with the square in f16.
+const std::vector<ReduceF16AccuracyCase> notAdjacentCases = {
+    // merged into L2(x, [0, 3])
+    {"L2OfL2_NotAdjacent",
+     GraphKind::ReduceOfReduce,
+     ReduceKind::L2,
+     {2, 2, 1, 5},
+     {3},
+     {0},
+     true,
+     concat({nearF16LimitRows, repeat(0.0F, 10)}),
+     GraphCheck::F32Reduce},
+    // the values of L2_SquaresOutOfF16 over N and W of [2, 2, 1, 2] (channel 0: 256, 0, 0, 0; channel 1: four 2^-13)
+    {"L2_SquaresOutOfF16_NotAdjacent",
+     GraphKind::Reduce,
+     ReduceKind::L2,
+     {2, 2, 1, 2},
+     {0, 3},
+     {},
+     true,
+     {256.0F, 0.0F, tiny, tiny, 0.0F, 0.0F, tiny, tiny},
+     GraphCheck::F32Reduce},
+};
+
+INSTANTIATE_TEST_SUITE_P(smoke_ReduceF16Accuracy_NotAdjacent,
+                         ReduceF16AccuracyCPUTest,
+                         testing::Combine(testing::ValuesIn(notAdjacentCases),
+                                          testing::Values(false),
+                                          testing::Values(ov::intel_cpu::SnippetsMode::ENABLE)),
                          ReduceF16AccuracyCPUTest::getTestCaseName);
 
 }  // namespace

@@ -41,11 +41,20 @@
 #include "openvino/op/reduce_prod.hpp"
 #include "openvino/op/reduce_sum.hpp"
 #include "openvino/op/util/arithmetic_reductions_keep_dims.hpp"
+#include "openvino/runtime/system_conf.hpp"
 #include "utils/cpp/bit_cast.hpp"
 #include "utils/debug_capabilities.h"
 
-// Only baseline ARMv8.0 Advanced SIMD intrinsics are used: the f16 <-> f32 conversions (FCVTL, FCVTL2, FCVTN) and f32
-// arithmetic. The f16 arithmetic intrinsics (ARMv8.2-A FP16) are not used, so this file needs no specific -march.
+#if defined(_MSC_VER) && !defined(__clang__)
+#    include <intrin.h>
+#    ifndef ARM64_FPCR
+#        define ARM64_FPCR ARM64_SYSREG(3, 3, 4, 4, 0)
+#    endif
+#endif
+
+// Baseline ARMv8.0 Advanced SIMD intrinsics (f16 <-> f32 <-> f64 conversions, f32 and f64 arithmetic), and FEAT_FHM
+// (FMLAL, FMLAL2) only in the target region of namespace fhm, run when ov::with_cpu_arm_fhm() holds. The f16
+// arithmetic intrinsics (ARMv8.2-A FP16) are not used, so this file needs no specific -march.
 
 namespace ov::intel_cpu {
 
@@ -61,13 +70,8 @@ constexpr size_t kBlock = 32;
 // Smallest number of input elements worth a parallel task when the reduced axis is split (a few KB of f16).
 constexpr size_t kMinChunkElements = 2048;
 
-// floats of the `partials` buffer per f64 partial result of a chunk of rows (ReduceSum, ReduceMean)
+// floats of the `partials` buffer per f64 partial result of a chunk of rows (ReduceSum, ReduceMean, ReduceL1)
 constexpr size_t kF64Floats = sizeof(double) / sizeof(float);
-
-template <Accumulation A>
-constexpr float identity() {
-    return 0.0F;
-}
 
 template <Accumulation A>
 inline float32x4_t step(float32x4_t acc, float32x4_t x) {
@@ -80,9 +84,8 @@ inline float32x4_t step(float32x4_t acc, float32x4_t x) {
     }
 }
 
-// f32, or f64 for the tail of a contiguous run of ReduceSum and ReduceMean (see reduceRun)
-template <Accumulation A, typename T>
-inline T step(T acc, T x) {
+template <Accumulation A>
+inline float step(float acc, float x) {
     if constexpr (A == Accumulation::Sum) {
         return acc + x;
     } else if constexpr (A == Accumulation::AbsSum) {
@@ -92,24 +95,10 @@ inline T step(T acc, T x) {
     }
 }
 
-// Combines two partial results (of disjoint sets of values).
-template <Accumulation A>
-inline float32x4_t combine(float32x4_t a, float32x4_t b) {
-    return vaddq_f32(a, b);
-}
-
-template <Accumulation A>
-inline float combine(float a, float b) {
-    return a + b;
-}
-
-template <Accumulation A>
-inline float horizontal(float32x4_t v) {
-    return vaddvq_f32(v);
-}
-
 // The kernels address the values as ov::float16 and load and store their bits as uint16_t (vld1q_u16, bit_cast):
-// ov::float16 holds only its IEEE binary16 bits, converted to float16_t by value for the conversions to f32.
+// ov::float16 holds only its IEEE binary16 bits. The scalar conversions use lane 0 of the vector ones (FCVTL, FCVTN,
+// FCVTXN), not scalar float16_t casts: float16_t is a binary16 floating-point type with GCC and clang, not necessarily
+// with MSVC (an integer type would make the casts value conversions of the bits).
 static_assert(std::is_standard_layout_v<ov::float16> && sizeof(ov::float16) == sizeof(uint16_t));
 
 inline float16x8_t load8(const ov::float16* p) {
@@ -121,36 +110,31 @@ inline float32x4_t load4(const ov::float16* p) {
 }
 
 inline float f16ToF32(uint16_t bits) {
-    return static_cast<float>(bit_cast<float16_t>(bits));
+    return vgetq_lane_f32(vcvt_f32_f16(vreinterpret_f16_u16(vdup_n_u16(bits))), 0);
 }
 
-// ReduceProd accumulates scaled products m * 2^e: a mantissa m (f32) and an integer exponent e (int32 in the kernels,
-// int64 across slices and row chunks). The renormalization moves the exponent of m beyond kProdMantissaExponent into e
-// (|m| in [2^20, 2^21)); it runs every kProdRenormInterval multiplications (see below), so the partial products do not
-// overflow or underflow, whatever way the values are grouped (into lanes, accumulators or chunks of rows): as with an
-// exact product, the grouping only changes the f32 roundings, never the range of the result. The scaling by a power of
-// two is exact: each multiplication rounds once, as a plain f32 product. Zero, inf and NaN mantissas are kept as they
-// are and propagate with the IEEE semantics (0 * inf gives NaN). The exponents add exactly; the product is m * 2^e,
-// rounded to f32 (inf above the f32 range, 0 below), then to f16.
+// f32 -> f16, round to nearest even (FCVTN)
+inline ov::float16 f32ToF16(float f) {
+    return ov::float16::from_bits(vget_lane_u16(vreinterpret_u16_f16(vcvt_f16_f32(vdupq_n_f32(f))), 0));
+}
+
+// ReduceProd keeps scaled products m * 2^e: an f32 mantissa m and an exact integer exponent (int32 in the kernels, kept
+// negated, ne = -e; int64 across slices and chunks of rows). The kernels (reduce_f16_kernels.inl) multiply the f32
+// values into the mantissas and renormalize them (prodRenormalize: m scaled into [1, 2) by a power of two, exact) every
+// few multiplications, so that every product stays f32-normal whatever the values and their grouping: the grouping
+// (lanes, accumulators, chunks of rows) only changes the f32 roundings, never the range of the result, and the bits
+// are those of a renormalization after every multiplication (runs of at most 8 values skip the renormalizations that
+// cannot change their result, see shortRowsProduct). Zero, inf and NaN mantissas keep their value and sign
+// and propagate with the IEEE semantics (0 * inf gives NaN). The result is m * 2^e rounded to f32 (inf above the f32
+// range, 0 or a subnormal below it), then to f16, as ldexp and an f32 -> f16 conversion; no libm call.
 //
-// The kernels keep int32 exponents. A renormalization after k factors moves e by at most 24k (see below), the identity
-// starts at -20 and a merge of two partial products adds at most 21, so a partial product of n values of one kernel
-// call (with the identities and merges of its 32 lanes) has |e| < 24n + 2^11. A kernel call reduces at most
-// kProdSliceRows rows (6 * 2^18; 32 times as many values, as rows of 32 values, for a contiguous run): |e| < 2^31, no
-// int32 overflow. Longer reductions are split into slices of kProdSliceRows rows; the accumulators carry over from
-// slice to slice, only their exponents are moved into int64 (WideScaledProd) between the slices, and the partial
-// products of the chunks of rows are merged in int64: the mantissas and the exponents are exactly the ones of one
-// unsplit call. Only the conversion of an int64 exponent clamps it (to the int range of ldexp).
-struct ScaledProd4 {
-    float32x4_t m;
-    int32x4_t e;
-};
-
-struct ScaledProd {
-    float m;
-    int32_t e;
-};
-
+// Exponent bound: a nonzero finite f16 value has an exponent in [-24, 15], so the exponent of a product of n values
+// of one kernel call is below 24n + 2^11 in magnitude (the merges of the 32 lanes included). A kernel call reduces at
+// most kProdSliceRows rows (32 times as many values, as rows of 32 values, for a contiguous run): |e| < 2^31, no int32
+// overflow. Longer reductions are split into slices of kProdSliceRows rows; the accumulators carry over from slice to
+// slice, only their exponents are moved into int64 (WideScaledProd) between the slices, and the partial products of
+// the chunks of rows are merged in int64: the mantissas and the exponents are exactly the ones of one unsplit call. The
+// exponent of a zero, inf or NaN mantissa is meaningless (each renormalization moves it by at most 128) and never read.
 using WideScaledProd = reduce_f16_detail::ScaledProduct;
 
 constexpr uint32_t kF32ExpMask = 0xFFU;
@@ -158,412 +142,415 @@ constexpr int32_t kF32ExpBias = 127;
 constexpr int kF32MantissaBits = 23;
 constexpr uint32_t kF32SignMantissaMask = 0x807FFFFFU;
 
-// Renormalizing after every multiplication is not needed. A nonzero f16 value x satisfies 2^-24 <= |x| < 2^16, so from
-// |m| in [2^20, 2^21), k <= kProdRenormInterval = 6 multiplications give |m| in [2^(20 - 24k), 2^(21 + 16k)) =
-// [2^-124, 2^117), inside the f32 normal range [2^-126, 2^128). No product overflows or underflows and all of them are
-// normal, so the products are bitwise the ones of a renormalization after every multiplication (the scaling by a power
-// of two is exact); zero, inf and NaN propagate as before. 7 multiplications are not safe with any range [2^b,
-// 2^(b+1)): no overflow needs b + 1 + 7 * 16 <= 128 (b <= 15), no underflow needs b - 7 * 24 >= -126 (b >= 42). The
-// identity is 2^20 * 2^-20, so the accumulators start in the range; two renormalized partial products multiply to
-// [2^40, 2^42), normal too. The partial products are renormalized before they are combined and before the final ldexp.
-constexpr int32_t kProdMantissaExponent = 20;
-constexpr size_t kProdRenormInterval = 6;
-// rows reduced by one kernel call, a multiple of kProdRenormInterval: the slices end on a renormalization. Slicing
-// costs time (up to 1.3x on reductions of a few thousand rows with 16 threads on Graviton4), so the slices are as long
-// as the int32 bound allows: slicing only starts beyond 1.5 million rows.
-constexpr size_t kProdSliceRows = kProdRenormInterval * (size_t{1} << 18U);
-static_assert(kProdSliceRows % kProdRenormInterval == 0);
+// rows reduced by one kernel call (6 * 2^18), even: the pairs of values of the FMLAL kernels never straddle two
+// slices, so the slices give the products of one unsplit call. Slicing costs time (up to 1.3x on reductions of a few
+// thousand rows with 16 threads on Graviton4), so the slices are as long as the int32 bound allows: slicing only
+// starts beyond 1.5 million rows (50 million values for a contiguous run).
+constexpr size_t kProdSliceRows = size_t{6} << 18U;
+static_assert(kProdSliceRows % 2 == 0);
 // the exponent bound of one kernel call (|e| < 24n + 2^11, n = kBlock * kProdSliceRows values at most) fits in int32
 static_assert((24 * kBlock * kProdSliceRows) + (1U << 11U) <= static_cast<size_t>(std::numeric_limits<int32_t>::max()));
 // floats of the `partials` buffer per int64 exponent
 constexpr size_t kProdExponentFloats = sizeof(int64_t) / sizeof(float);
+
+// The merges of the slices and of the chunks of rows (scalar, once per output) keep the mantissa in [2^20, 2^21).
+constexpr int32_t kProdMantissaExponent = 20;
 constexpr int32_t kProdMantissaField = kF32ExpBias + kProdMantissaExponent;
 constexpr uint32_t kProdMantissaBits = static_cast<uint32_t>(kProdMantissaField) << kF32MantissaBits;
-constexpr float kProdIdentityMantissa = 1048576.0F;  // 2^20
-static_assert(kProdIdentityMantissa == static_cast<float>(1 << kProdMantissaExponent));
 
 // m * 2^e with the exponent of m beyond kProdMantissaExponent (when m is finite and nonzero) moved into e.
-inline ScaledProd4 renormalize(float32x4_t m, int32x4_t e) {
-    const uint32x4_t bits = vreinterpretq_u32_f32(m);
-    const uint32x4_t field = vandq_u32(vshrq_n_u32(bits, kF32MantissaBits), vdupq_n_u32(kF32ExpMask));
-    const uint32x4_t finiteNonzero = vbicq_u32(vtstq_u32(field, field), vceqq_u32(field, vdupq_n_u32(kF32ExpMask)));
-    const int32x4_t shift = vsubq_s32(vreinterpretq_s32_u32(field), vdupq_n_s32(kProdMantissaField));
-    const uint32x4_t scaled =
-        vorrq_u32(vandq_u32(bits, vdupq_n_u32(kF32SignMantissaMask)), vdupq_n_u32(kProdMantissaBits));
-    return {vreinterpretq_f32_u32(vbslq_u32(finiteNonzero, scaled, bits)),
-            vaddq_s32(e, vandq_s32(shift, vreinterpretq_s32_u32(finiteNonzero)))};
-}
-
-template <typename Prod>
-inline Prod renormalizeScalar(float m, decltype(Prod::e) e) {
+inline WideScaledProd renormalize(float m, int64_t e) {
     const auto bits = bit_cast<uint32_t>(m);
     const uint32_t field = (bits >> kF32MantissaBits) & kF32ExpMask;
     if (field == 0 || field == kF32ExpMask) {
-        return {m, e};
+        return {.m = m, .e = e};
     }
-    return {bit_cast<float>((bits & kF32SignMantissaMask) | kProdMantissaBits),
-            e + (static_cast<int32_t>(field) - kProdMantissaField)};
+    return {.m = bit_cast<float>((bits & kF32SignMantissaMask) | kProdMantissaBits),
+            .e = e + (static_cast<int32_t>(field) - kProdMantissaField)};
 }
 
-inline ScaledProd renormalize(float m, int32_t e) {
-    return renormalizeScalar<ScaledProd>(m, e);
-}
-
-inline WideScaledProd renormalize(float m, int64_t e) {
-    return renormalizeScalar<WideScaledProd>(m, e);
-}
-
-inline ScaledProd4 renormalize(const ScaledProd4& a) {
-    return renormalize(a.m, a.e);
-}
-
-inline ScaledProd renormalize(const ScaledProd& a) {
-    return renormalize(a.m, a.e);
-}
-
-// m * x without renormalization (at most kProdRenormInterval times in a row).
-inline ScaledProd4 multiplyRaw(const ScaledProd4& a, float32x4_t x) {
-    return {vmulq_f32(a.m, x), a.e};
-}
-
-inline ScaledProd multiplyRaw(const ScaledProd& a, float x) {
-    return {a.m * x, a.e};
-}
-
-inline ScaledProd4 scaledProdIdentity4() {
-    return {vdupq_n_f32(kProdIdentityMantissa), vdupq_n_s32(-kProdMantissaExponent)};
-}
-
-// The sum of the exponents does not overflow (see kProdSliceRows): vqaddq_s32 is the exact sum, and keeps clang from
-// reassociating the exponent sums of the merges of reduceRunProd (with vaddq_s32, 4 more callee-saved registers).
-inline ScaledProd4 multiply(const ScaledProd4& a, const ScaledProd4& b) {
-    return renormalize(vmulq_f32(a.m, b.m), vqaddq_s32(a.e, b.e));
-}
-
-inline ScaledProd multiply(const ScaledProd& a, const ScaledProd& b) {
-    return renormalize(a.m * b.m, a.e + b.e);
-}
-
+// a * b, renormalized (the mantissas are normal, zero, inf or NaN: their product is normal, zero, inf or NaN).
 inline WideScaledProd multiply(const WideScaledProd& a, const WideScaledProd& b) {
     return renormalize(a.m * b.m, a.e + b.e);
 }
 
-inline ScaledProd lane(const ScaledProd4& v, int i) {
-    alignas(16) float m[4];
-    alignas(16) int32_t e[4];
-    vst1q_f32(m, v.m);
-    vst1q_s32(e, v.e);
-    return {m[i], e[i]};
+// 2^k for k in [-126, 127] (an f32 normal)
+inline float powerOfTwo(int32_t k) {
+    return bit_cast<float>(static_cast<uint32_t>(kF32ExpBias + k) << kF32MantissaBits);
 }
 
-inline ScaledProd horizontal(const ScaledProd4& v) {
-    return multiply(multiply(lane(v, 0), lane(v, 1)), multiply(lane(v, 2), lane(v, 3)));
-}
-
-// m * 2^e rounded to f32: inf above the f32 range, 0 (or a subnormal, below the f16 range) below it.
-inline float toFloat(const ScaledProd& s) {
-    return std::ldexp(s.m, s.e);
-}
-
-// The mantissa is renormalized (|m| < 2^21) or zero, inf or NaN, so clamping e to the int range keeps the result.
+// m * 2^e rounded to f32: inf above the f32 range, 0 (or a subnormal) below it, as ldexp. m is normal, zero, inf or
+// NaN. With m scaled into [1, 2) and e' the exponent of the result, clamped to [-252, 252] (the result is inf or 0
+// beyond it either way), m * 2^h1 is exact (h1 = floor(e' / 2) in [-126, 126]: an f32 normal) and (m * 2^h1) * 2^h2
+// (h2 = e' - h1) is the single rounding of m * 2^e'.
 inline float toFloat(const WideScaledProd& s) {
-    return std::ldexp(
-        s.m,
-        static_cast<int>(std::clamp<int64_t>(s.e, std::numeric_limits<int>::min(), std::numeric_limits<int>::max())));
-}
-
-// The accumulators start at 1, or with Resume at the scaled products (m[c], e[c]) left by the previous slice.
-template <bool Resume, size_t N>
-inline void initProd(ScaledProd4 (&acc)[N], [[maybe_unused]] const float* m, [[maybe_unused]] const int32_t* e) {
-    if constexpr (Resume) {
-        for (size_t k = 0; k < N; ++k) {
-            acc[k] = {vld1q_f32(m + (4 * k)), vld1q_s32(e + (4 * k))};
-        }
-    } else {
-        for (auto& a : acc) {
-            a = scaledProdIdentity4();
-        }
+    const auto bits = bit_cast<uint32_t>(s.m);
+    const uint32_t field = (bits >> kF32MantissaBits) & kF32ExpMask;
+    if (field == 0 || field == kF32ExpMask) {
+        return s.m;
     }
-}
-
-// Reduces `len` contiguous values (inner == 1) into a scaled product. With Resume, the 8 accumulators start at the 32
-// lanes (m[c], e[c]) of the previous slices (reduced as rows of 32 values by reduceColumnsProd<8>).
-template <bool Resume>
-ScaledProd reduceRunProd(const ov::float16* p, size_t len, const float* m, const int32_t* e) {
-    ScaledProd4 acc[8];
-    initProd<Resume>(acc, m, e);
-    auto multiplyBlock = [&](size_t r) {
-        for (size_t k = 0; k < 4; ++k) {
-            const float16x8_t v = load8(p + r + (8 * k));
-            acc[2 * k] = multiplyRaw(acc[2 * k], vcvt_f32_f16(vget_low_f16(v)));
-            acc[(2 * k) + 1] = multiplyRaw(acc[(2 * k) + 1], vcvt_high_f32_f16(v));
-        }
-    };
-    auto renormalizeAll = [&]() {
-        for (auto& a : acc) {
-            a = renormalize(a);
-        }
-    };
-    size_t r = 0;
-    for (; r + (32 * kProdRenormInterval) <= len;) {
-        for (size_t s = 0; s < kProdRenormInterval; ++s, r += 32) {
-            multiplyBlock(r);
-        }
-        renormalizeAll();
-    }
-    for (; r + 32 <= len; r += 32) {
-        multiplyBlock(r);
-    }
-    renormalizeAll();
-    for (size_t s = 1; r + 4 <= len; r += 4, ++s) {
-        acc[0] = multiplyRaw(acc[0], load4(p + r));
-        if (s % kProdRenormInterval == 0) {
-            acc[0] = renormalize(acc[0]);
-        }
-    }
-    acc[0] = renormalize(acc[0]);
-    for (size_t k = 0; k < 4; ++k) {
-        acc[k] = multiply(acc[k], acc[k + 4]);
-    }
-    ScaledProd res = horizontal(multiply(multiply(acc[0], acc[1]), multiply(acc[2], acc[3])));
-    for (; r < len; ++r) {
-        res = multiplyRaw(res, f16ToF32(bit_cast<uint16_t>(p[r])));  // fewer than 4 values
-    }
-    return renormalize(res);
-}
-
-// Reduces 4 * N adjacent channels over `rows` rows of `stride` elements into the scaled products (m[c], e[c]).
-template <size_t N, bool Resume>
-void reduceColumnsProd(const ov::float16* p, size_t rows, size_t stride, float* m, int32_t* e) {
-    ScaledProd4 acc[N];
-    initProd<Resume>(acc, m, e);
-    auto multiplyRow = [&](const ov::float16* row) {
-        if constexpr (N % 2 == 0) {
-            for (size_t k = 0; k < N / 2; ++k) {
-                const float16x8_t v = load8(row + (8 * k));
-                acc[2 * k] = multiplyRaw(acc[2 * k], vcvt_f32_f16(vget_low_f16(v)));
-                acc[(2 * k) + 1] = multiplyRaw(acc[(2 * k) + 1], vcvt_high_f32_f16(v));
-            }
-        } else {
-            for (size_t k = 0; k < N; ++k) {
-                acc[k] = multiplyRaw(acc[k], load4(row + (4 * k)));
-            }
-        }
-    };
-    auto renormalizeAll = [&]() {
-        for (auto& a : acc) {
-            a = renormalize(a);
-        }
-    };
-    // The rows are addressed from p (p + r * stride, r < rows): no pointer beyond the last row is formed. The base of
-    // each group of rows keeps the 6 multiplications between two renormalizations unrolled (clang).
-    size_t r = 0;
-    for (; r + kProdRenormInterval <= rows; r += kProdRenormInterval) {
-        const ov::float16* group = p + (r * stride);
-        for (size_t s = 0; s < kProdRenormInterval; ++s) {
-            multiplyRow(group + (s * stride));
-        }
-        renormalizeAll();
-    }
-    for (; r < rows; ++r) {
-        multiplyRow(p + (r * stride));
-    }
-    renormalizeAll();
-    for (size_t k = 0; k < N; ++k) {
-        vst1q_f32(m + (4 * k), acc[k].m);
-        vst1q_s32(e + (4 * k), acc[k].e);
-    }
-}
-
-// Reduces fewer than 4 adjacent channels into scaled products.
-template <bool Resume>
-void reduceColumnsScalarProd(const ov::float16* p, size_t rows, size_t stride, size_t width, float* m, int32_t* e) {
-    constexpr ScaledProd identity{kProdIdentityMantissa, -kProdMantissaExponent};
-    ScaledProd acc[3] = {identity, identity, identity};
-    if constexpr (Resume) {
-        for (size_t c = 0; c < width; ++c) {
-            acc[c] = {m[c], e[c]};
-        }
-    }
-    for (size_t r = 1; r <= rows; ++r) {
-        const ov::float16* row = p + ((r - 1) * stride);
-        for (size_t c = 0; c < width; ++c) {
-            acc[c] = multiplyRaw(acc[c], f16ToF32(bit_cast<uint16_t>(row[c])));
-            if (r % kProdRenormInterval == 0 || r == rows) {
-                acc[c] = renormalize(acc[c]);
-            }
-        }
-    }
-    for (size_t c = 0; c < width; ++c) {
-        m[c] = acc[c].m;
-        e[c] = acc[c].e;
-    }
-}
-
-// Reduces the channels [0, width) (width <= kBlock) of `rows` rows (rows <= kProdSliceRows, or rows <= kBlock *
-// kProdSliceRows values when inner == 1) of `inner` elements into the scaled products (m[c], e[c]), c in [0, width).
-template <bool Resume>
-void reduceBlockProd(const ov::float16* src, size_t rows, size_t inner, size_t width, float* m, int32_t* e) {
-    if (inner == 1) {
-        const ScaledProd res = reduceRunProd<Resume>(src, rows, m, e);
-        m[0] = res.m;
-        e[0] = res.e;
-        return;
-    }
-    size_t c = 0;
-    if (c + 32 <= width) {
-        reduceColumnsProd<8, Resume>(src + c, rows, inner, m + c, e + c);
-        c += 32;
-    }
-    if (c + 16 <= width) {
-        reduceColumnsProd<4, Resume>(src + c, rows, inner, m + c, e + c);
-        c += 16;
-    }
-    if (c + 8 <= width) {
-        reduceColumnsProd<2, Resume>(src + c, rows, inner, m + c, e + c);
-        c += 8;
-    }
-    if (c + 4 <= width) {
-        reduceColumnsProd<1, Resume>(src + c, rows, inner, m + c, e + c);
-        c += 4;
-    }
-    if (c < width) {
-        reduceColumnsScalarProd<Resume>(src + c, rows, inner, width - c, m + c, e + c);
-    }
+    constexpr int64_t kMaxExponent = 252;
+    const int64_t e =
+        std::clamp<int64_t>(s.e, -(int64_t{1} << 40), int64_t{1} << 40) + (static_cast<int32_t>(field) - kF32ExpBias);
+    const auto c = static_cast<int32_t>(std::clamp(e, -kMaxExponent, kMaxExponent));
+    const int32_t h1 = c >= 0 ? c / 2 : -((1 - c) / 2);  // floor(c / 2)
+    const auto m =
+        bit_cast<float>((bits & kF32SignMantissaMask) | (static_cast<uint32_t>(kF32ExpBias) << kF32MantissaBits));
+    return (m * powerOfTwo(h1)) * powerOfTwo(c - h1);
 }
 
 // Rows of `src` reduced by one kernel call (values when inner == 1).
-template <size_t SliceRows>
-constexpr size_t prodSliceRows(size_t inner) {
-    return inner == 1 ? kBlock * SliceRows : SliceRows;
+constexpr size_t prodSliceRows(size_t inner, size_t sliceRows) {
+    return inner == 1 ? kBlock * sliceRows : sliceRows;
 }
 
-// As reduceBlockProd, for rows > prodSliceRows<SliceRows>(inner), with int64 exponents: the rows are reduced in slices
-// of prodSliceRows<SliceRows>(inner) rows, the accumulators carry over from slice to slice (sliceM, sliceE) and the
-// int32 exponents of each slice are moved into e. A contiguous run is reduced as rows of kBlock values (one lane each)
-// except its last slice, which multiplies its lanes into one product.
-template <size_t SliceRows>
-void reduceBlockProdSliced(const ov::float16* src, size_t rows, size_t inner, size_t width, float* m, int64_t* e) {
-    OPENVINO_DEBUG_ASSERT(rows > prodSliceRows<SliceRows>(inner),
-                          "reduceBlockProdSliced expects more than one slice of rows");
-    const bool run = inner == 1;
-    // in values for a contiguous run (SliceRows rows of kBlock values), in rows of `inner` elements otherwise
-    const size_t slice = prodSliceRows<SliceRows>(inner);
-    const size_t outputs = run ? 1 : width;
-    const size_t lanes = run ? kBlock : width;
-    const size_t stride = run ? kBlock : inner;
-    float sliceM[kBlock];
-    int32_t sliceE[kBlock];
-    std::fill_n(e, outputs, 0);
-    auto fold = [&](size_t n) {
-        for (size_t c = 0; c < n; ++c) {
-            e[run ? 0 : c] += sliceE[c];
-            sliceE[c] = 0;
-        }
-    };
-    reduceBlockProd<false>(src, SliceRows, stride, lanes, sliceM, sliceE);
-    fold(lanes);
-    size_t r = slice;
-    for (; rows - r > slice; r += slice) {
-        reduceBlockProd<true>(src + (r * inner), SliceRows, stride, lanes, sliceM, sliceE);
-        fold(lanes);
-    }
-    reduceBlockProd<true>(src + (r * inner), rows - r, inner, width, sliceM, sliceE);
-    fold(outputs);
-    std::copy_n(sliceM, outputs, m);
-}
-
-// The result of reduceRun: f64 for ReduceSum and ReduceMean, f32 for ReduceL1 and ReduceL2.
+// The result of a contiguous run: f64 for ReduceSum, ReduceMean and ReduceL1, f32 for ReduceL2.
 template <Accumulation A>
-using Partial = std::conditional_t<A == Accumulation::Sum, double, float>;
+using Partial = std::conditional_t<A == Accumulation::SquareSum, float, double>;
 
-// Reduces `len` contiguous values (inner == 1).
-//
-// ReduceSum and ReduceMean accumulate into 4 vectors (16 f32 lanes): in each block of 32 values, the 8 values at
-// offsets [8k, 8k + 8) go to acc[k], the 4 low ones then the 4 high ones (lane (j / 8) * 4 + j % 4 for offset j). Each
-// lane adds its values (about len / 16) in f32. The 16 lane partials and the last values (fewer than 4) are then
-// added in f64: the f16 values are multiples of 2^-24, and so are the lane partials, so their f64 sum is exact while
-// the sum of their absolute values stays below 2^29, always for 8192 values or fewer (|x| < 2^16). Lane partials of
-// opposite signs then cancel exactly, whatever lanes the values fall into.
-//
-// ReduceL1 and ReduceL2 accumulate into 8 vectors (32 lanes) and add them in f32: their terms are non-negative, so
-// nothing cancels and the f32 additions only add a relative error of about 2^-24, far below the f16 step.
-//
-// Always inlined: it runs once per output row, and GCC 13 outlines it (a call per row, measurable on short rows).
+using Conversion = reduce_f16_detail::Conversion;
+
+// Values of the contiguous rows (inner == 1) reduced by one parallel task (8 KB of f16).
+constexpr size_t kRowTileElements = 4096;
+
+// Runs of ReduceSum, ReduceMean and ReduceL1 from this length on use 8 accumulators instead of 4 (sumRunPairWide);
+// crossover measured between 384 and 512 values on Neoverse V2.
+constexpr size_t kWideRunMin = 512;
+
+constexpr uint16_t kF16OneBits = 0x3C00;  // 1.0
+constexpr uint16_t kF16SignBit = 0x8000;
+
+// The row kernels run once per row inside the row loops: always inlined (GCC 13 outlines them otherwise, a call per
+// row, measurable on short rows).
 #if defined(__GNUC__)
 #    define REDUCE_F16_ALWAYS_INLINE inline __attribute__((always_inline))
+#    define REDUCE_F16_NOINLINE      __attribute__((noinline))
 #else
 #    define REDUCE_F16_ALWAYS_INLINE inline
+#    define REDUCE_F16_NOINLINE
 #endif
+
+// Keeps 8 accumulators in their registers at the end of a loop iteration (an empty asm that reads and writes them):
+// GCC 13 otherwise moves one of them between two registers in each iteration of the 8-chain FMLAL loop, a move in a
+// dependency chain (measured on Neoverse V2: the 1M-value row 1.4x slower).
+#if defined(__GNUC__)
+#    define REDUCE_F16_KEEP_IN_REGISTERS(a0, a1, a2, a3, a4, a5, a6, a7) \
+        __asm__("" : "+w"(a0), "+w"(a1), "+w"(a2), "+w"(a3), "+w"(a4), "+w"(a5), "+w"(a6), "+w"(a7))
+#else
+#    define REDUCE_F16_KEEP_IN_REGISTERS(a0, a1, a2, a3, a4, a5, a6, a7)
+#endif
+
+// Hides the value of a vector from the compiler (an empty asm that reads and writes it): GCC folds the f32 -> f16
+// conversion of an f16 -> f32 conversion to the input, which keeps a signaling NaN signaling (FCVTL quiets it).
+#ifdef __GNUC__
+#    define REDUCE_F16_OPAQUE(v) __asm__("" : "+w"(v))
+#else
+#    define REDUCE_F16_OPAQUE(v)
+#endif
+
+// x in f64 (exact), or |x| for ReduceL1 (the sign bit cleared)
 template <Accumulation A>
-REDUCE_F16_ALWAYS_INLINE Partial<A> reduceRun(const ov::float16* p, size_t len) {
-    if constexpr (A == Accumulation::Sum) {
-        // Named accumulators, not an array: GCC would keep an array on the stack (stores, stack protector).
-        float32x4_t acc0 = vdupq_n_f32(identity<A>());
-        float32x4_t acc1 = acc0;
-        float32x4_t acc2 = acc0;
-        float32x4_t acc3 = acc0;
-        size_t r = 0;
-        for (; r + 32 <= len; r += 32) {
-            const float16x8_t v0 = load8(p + r);
-            const float16x8_t v1 = load8(p + r + 8);
-            const float16x8_t v2 = load8(p + r + 16);
-            const float16x8_t v3 = load8(p + r + 24);
-            acc0 = step<A>(acc0, vcvt_f32_f16(vget_low_f16(v0)));
-            acc1 = step<A>(acc1, vcvt_f32_f16(vget_low_f16(v1)));
-            acc2 = step<A>(acc2, vcvt_f32_f16(vget_low_f16(v2)));
-            acc3 = step<A>(acc3, vcvt_f32_f16(vget_low_f16(v3)));
-            acc0 = step<A>(acc0, vcvt_high_f32_f16(v0));
-            acc1 = step<A>(acc1, vcvt_high_f32_f16(v1));
-            acc2 = step<A>(acc2, vcvt_high_f32_f16(v2));
-            acc3 = step<A>(acc3, vcvt_high_f32_f16(v3));
-        }
-        for (; r + 4 <= len; r += 4) {
-            acc0 = step<A>(acc0, load4(p + r));
-        }
-        const float64x2_t w0 = vaddq_f64(vcvt_f64_f32(vget_low_f32(acc0)), vcvt_f64_f32(vget_low_f32(acc2)));
-        const float64x2_t w1 = vaddq_f64(vcvt_high_f64_f32(acc0), vcvt_high_f64_f32(acc2));
-        const float64x2_t w2 = vaddq_f64(vcvt_f64_f32(vget_low_f32(acc1)), vcvt_f64_f32(vget_low_f32(acc3)));
-        const float64x2_t w3 = vaddq_f64(vcvt_high_f64_f32(acc1), vcvt_high_f64_f32(acc3));
-        double res = vaddvq_f64(vaddq_f64(vaddq_f64(w0, w2), vaddq_f64(w1, w3)));
-        for (; r < len; ++r) {
-            res = step<A>(res, static_cast<double>(f16ToF32(bit_cast<uint16_t>(p[r]))));
-        }
-        return res;
+inline double termF64(ov::float16 x) {
+    auto bits = bit_cast<uint16_t>(x);
+    if constexpr (A == Accumulation::AbsSum) {
+        bits = static_cast<uint16_t>(bits & ~uint32_t{kF16SignBit});
+    }
+    return static_cast<double>(f16ToF32(bits));
+}
+
+// (termF64(a), termF64(b))
+template <Accumulation A>
+inline float64x2_t f64Pair(ov::float16 a, ov::float16 b) {
+    return vsetq_lane_f64(termF64<A>(b), vdupq_n_f64(termF64<A>(a)), 1);
+}
+
+// 4 f64 -> 4 f16 with one rounding each: FCVTXN rounds to odd to f32, FCVTN to nearest even. Rounding to odd to
+// p >= q + 2 bits, then to nearest to q bits, is the single rounding to q bits (Boldo and Melquiond, IEEE TC 2008):
+// 24 >= 11 + 2. The same holds at the overflow threshold 65520 (an f16 tie): below it 65504, from it on inf.
+inline uint16x4_t toF16(float64x2_t lo, float64x2_t hi) {
+    return vreinterpret_u16_f16(vcvt_f16_f32(vcvtx_high_f32_f64(vcvtx_f32_f64(lo), hi)));
+}
+
+// f64 -> f16 with one rounding (lane 0 of toF16, the result of FCVT Hd, Dd), not through f32 with round to nearest
+// (two roundings: 1 + 2^-11 + 2^-24 gave 1).
+inline ov::float16 f64ToF16(double d) {
+    const float64x2_t v = vdupq_n_f64(d);
+    return ov::float16::from_bits(vget_lane_u16(toF16(v, v), 0));
+}
+
+// s / n rounded to odd: the quotient q = RN(s / n), and when it is inexact (s - q * n, exact by FMA, is neither 0 nor
+// NaN) the one of the two f64 values around s / n whose last bit is 1. An odd f64 value is neither an f16 value nor
+// an f16 tie, so its rounding to f16 (toF16, f64ToF16) is the one of s / n. inf and NaN give a NaN remainder: q kept.
+inline float64x2_t divideToOdd(float64x2_t s, float64x2_t n) {
+    const float64x2_t q = vdivq_f64(s, n);
+    const float64x2_t rem = vfmsq_f64(s, q, n);
+    const uint64x2_t inexact = vbicq_u64(vceqq_f64(rem, rem), vceqzq_f64(rem));
+    const int64x2_t bits = vreinterpretq_s64_f64(q);
+    // |q| < |s / n| when rem and q have the same sign; otherwise the value below |q| is the truncated quotient
+    const uint64x2_t truncated = vcgeq_s64(veorq_s64(vreinterpretq_s64_f64(rem), bits), vdupq_n_s64(0));
+    const int64x2_t below = vbslq_s64(truncated, bits, vsubq_s64(bits, vdupq_n_s64(1)));
+    return vreinterpretq_f64_s64(vbslq_s64(inexact, vorrq_s64(below, vdupq_n_s64(1)), bits));
+}
+
+// Lanes of q within 2 ulps of an f16 tie. In the f16 normal range (2^-14 <= |x| < 65520, and the overflow threshold
+// 65520) a tie has 11 significant bits: bit 41 of its f64 mantissa set, bits 40..0 zero (an f16 value has bits 41..0
+// zero: exact means are not flagged). Below 2^-14 the subnormal ties sit at other bits: every nonzero lane is flagged.
+inline uint64x2_t nearF16Tie(float64x2_t q) {
+    constexpr uint64_t kTieBit = uint64_t{1} << 41U;
+    const uint64x2_t offset =
+        vandq_u64(vsubq_u64(vaddq_u64(vreinterpretq_u64_f64(q), vdupq_n_u64(2)), vdupq_n_u64(kTieBit)),
+                  vdupq_n_u64((kTieBit << 1U) - 1));
+    const uint64x2_t tiny = vbicq_u64(vcaltq_f64(q, vdupq_n_f64(0x1p-14)), vceqzq_f64(q));
+    return vorrq_u64(vcleq_u64(offset, vdupq_n_u64(4)), tiny);
+}
+
+// s / n for the rounding to f16 (inv = RN(1 / n)): q = RN(s * inv) is within 2 ulps of s / n (relative error below
+// 2^-52), and f16 rounds alike all the values between two consecutive ties: when no tie lies within 2 ulps of q, q
+// rounds to f16 as s / n. Otherwise (rare) divideToOdd. FDIV for every row would cost about 1.5 ns per row on short
+// rows (its throughput, Neoverse V2).
+inline float64x2_t divideForF16(float64x2_t s, float64x2_t n, float64x2_t inv) {
+    const float64x2_t q = vmulq_f64(s, inv);
+    if (vmaxvq_u32(vreinterpretq_u32_u64(nearF16Tie(q))) != 0) {
+        return divideToOdd(s, n);
+    }
+    return q;
+}
+
+// The final operation of ReduceSum (None) and ReduceMean: s * 2^-k when n = 2^k (exact: the f64 sums of f16 values are
+// far above the f64 subnormal range), divideForF16 otherwise.
+enum class Finish : uint8_t { None, Scale, Divide };
+
+inline Finish meanFinish(size_t n) {
+    return (n & (n - 1)) == 0 ? Finish::Scale : Finish::Divide;
+}
+
+template <Finish F>
+inline float64x2_t finish(float64x2_t s, [[maybe_unused]] float64x2_t n, [[maybe_unused]] float64x2_t inv) {
+    if constexpr (F == Finish::Scale) {
+        return vmulq_f64(s, inv);
+    } else if constexpr (F == Finish::Divide) {
+        return divideForF16(s, n, inv);
     } else {
-        float32x4_t acc[8];
-        for (auto& a : acc) {
-            a = vdupq_n_f32(identity<A>());
-        }
-        size_t r = 0;
-        for (; r + 32 <= len; r += 32) {
-            for (size_t k = 0; k < 4; ++k) {
-                const float16x8_t v = load8(p + r + (8 * k));
-                acc[2 * k] = step<A>(acc[2 * k], vcvt_f32_f16(vget_low_f16(v)));
-                acc[(2 * k) + 1] = step<A>(acc[(2 * k) + 1], vcvt_high_f32_f16(v));
-            }
-        }
-        for (; r + 4 <= len; r += 4) {
-            acc[0] = step<A>(acc[0], load4(p + r));
-        }
-        for (size_t k = 0; k < 4; ++k) {
-            acc[k] = combine<A>(acc[k], acc[k + 4]);
-        }
-        float res = horizontal<A>(combine<A>(combine<A>(acc[0], acc[1]), combine<A>(acc[2], acc[3])));
-        for (; r < len; ++r) {
-            res = step<A>(res, f16ToF32(bit_cast<uint16_t>(p[r])));
-        }
-        return res;
+        return s;
     }
 }
+
+// ReduceL2: the square root of the f32 sum of squares in f64, rounded once to f16 (the f64 square root of an f32
+// value is never within half an f64 ulp of an f16 tie unless it is exact).
+inline ov::float16 finalizeL2(float res) {
+    return f64ToF16(std::sqrt(static_cast<double>(res)));
+}
+
+// The FMLAL kernels need a compiler with the FEAT_FHM intrinsics in a target region: not clang < 16 without
+// __ARM_FEATURE_FP16_FML (vfmlalq_low_f16 undeclared), not MSVC (no #pragma GCC target; ov::with_cpu_arm_fhm() is
+// false on Windows).
+#if (defined(_MSC_VER) && !defined(__clang__)) || \
+    (defined(__clang__) && __clang_major__ < 16 && !defined(__ARM_FEATURE_FP16_FML))
+#    define REDUCE_F16_WITH_FHM 0
+#else
+#    define REDUCE_F16_WITH_FHM 1
+#endif
+
+// FPCR.FZ (bit 24) flushes f32 subnormal results to zero, FPCR.FIZ (bit 0, FEAT_AFP; RES0 without it) f32 subnormal
+// inputs: the ReduceProd kernel of the runs of 7 values needs neither (prodShortRowsAny). FPCR is per thread: read by
+// each task that would run that kernel, once per kernel call.
+constexpr uint64_t kFpcrFlushF32Subnormals = (uint64_t{1} << 24U) | uint64_t{1};
+
+inline uint64_t readFpcr() {
+    uint64_t fpcr = 0;
+#if defined(_MSC_VER) && !defined(__clang__)
+    fpcr = static_cast<uint64_t>(_ReadStatusReg(ARM64_FPCR));
+#else
+    __asm__ volatile("mrs %0, fpcr" : "=r"(fpcr));
+#endif
+    return fpcr;
+}
+
+inline bool keepsF32Subnormals() {
+    return (readFpcr() & kFpcrFlushF32Subnormals) == 0;
+}
+
+#if REDUCE_F16_WITH_FHM
+// FPCR.FZ16 (bit 19, FEAT_FP16, implied by FEAT_FHM) flushes the f16 subnormal inputs of FMLAL, not those of FCVTL
+// (the conversions ignore FZ16).
+constexpr uint64_t kFpcrFlushF16Subnormals = uint64_t{1} << 19U;
+
+inline bool keepsF16Subnormals() {
+    return (readFpcr() & kFpcrFlushF16Subnormals) == 0;
+}
+#endif
+
+// The vector helpers of the ReduceProd kernels (reduce_f16_kernels.inl). A nonzero finite f16 value x has 2^-24 <= |x|
+// < 2^16 (one "raw factor"); the exact product of two of them lies in [2^-48, 2^32) and counts as 2 raw factors. From
+// |m| in [1, 2), k raw factors give a mantissa exponent E in [-24k, 16k], and prodRenormalize needs 2^-E to be an f32
+// normal: k <= kProdMaxRaw = 5 gives 2^-E in [2^-80, 2^120] (6 would need 2^144). The merges multiply products of q
+// renormalized mantissas (below 2^q) and at most 5 raw factors: within [2^-120, 2^(q + 80)), normal for q <= 48 (q is
+// at most 32: the 8 accumulators times the 4 lanes of a run, in the horizontal product).
+constexpr uint32_t kProdExpField = 0x7F800000U;
+// the bits of 2^127 (2^(127 - f) has the bits kProdScaleBase - (f << 23)) and of 1.0
+constexpr uint32_t kProdScaleBase = 254U << 23U;
+constexpr uint32_t kProdOneBits = 127U << 23U;
+constexpr int kProdMaxRaw = 5;
+
+// The scaled products of 4 lanes: m * 2^-ne.
+struct ProdLanes {
+    float32x4_t m;
+    int32x4_t ne;
+};
+
+// m scaled into [1, 2) when finite and nonzero, by an FMUL with s = 2^(127 - f) (f the biased exponent field of m):
+// exact. Zero (s = 2^127), inf and NaN (f = 255: s clamped to 2^127 by UMIN) keep their value and sign. ne grows by
+// 127 - f (SSRA), exactly.
+REDUCE_F16_ALWAYS_INLINE void prodRenormalize(float32x4_t& m, int32x4_t& ne) {
+    const uint32x4_t u = vandq_u32(vreinterpretq_u32_f32(m), vdupq_n_u32(kProdExpField));
+    const uint32x4_t s = vminq_u32(vsubq_u32(vdupq_n_u32(kProdScaleBase), u), vdupq_n_u32(kProdScaleBase));
+    const int32x4_t d = vreinterpretq_s32_u32(vsubq_u32(vdupq_n_u32(kProdOneBits), u));  // (127 - f) << 23
+    m = vmulq_f32(m, vreinterpretq_f32_u32(s));
+    ne = vsraq_n_s32(ne, d, 23);
+}
+
+// prodRenormalize of a mantissa whose exponent starts at 0, in 5 ops: returns the exponent change plus 127 (254 - f,
+// the bits of s shifted); the caller subtracts 127 once per renormalization.
+REDUCE_F16_ALWAYS_INLINE int32x4_t prodRenormalizeBiased(float32x4_t& m) {
+    const uint32x4_t u = vandq_u32(vreinterpretq_u32_f32(m), vdupq_n_u32(kProdExpField));
+    const uint32x4_t s = vminq_u32(vsubq_u32(vdupq_n_u32(kProdScaleBase), u), vdupq_n_u32(kProdScaleBase));
+    m = vmulq_f32(m, vreinterpretq_f32_u32(s));
+    return vreinterpretq_s32_u32(vshrq_n_u32(s, kF32MantissaBits));
+}
+
+// m * 2^-ne rounded to f32 as toFloat (inf above the f32 range, 0 or a subnormal below it), then to f16 (FCVTN, round
+// to nearest even). m is zero, inf, NaN or finite with |m| in [1, 2^32) (renormalized, or the horizontal product of
+// renormalized lanes): with c = ne clamped to [-252, 252] (the result is inf or 0 beyond it either way), m * 2^-h1
+// (h1 = c >> 1) is exact (normal; above the f32 range only when the result is) and (m * 2^-h1) * 2^-h2 (h2 = c - h1)
+// rounds once.
+REDUCE_F16_ALWAYS_INLINE float16x4_t prodToF16(float32x4_t m, int32x4_t ne) {
+    const int32x4_t c = vmaxq_s32(vminq_s32(ne, vdupq_n_s32(252)), vdupq_n_s32(-252));
+    const int32x4_t h1 = vshrq_n_s32(c, 1);
+    const int32x4_t h2 = vsubq_s32(c, h1);
+    const float32x4_t s1 =
+        vreinterpretq_f32_s32(vshlq_n_s32(vsubq_s32(vdupq_n_s32(kF32ExpBias), h1), kF32MantissaBits));
+    const float32x4_t s2 =
+        vreinterpretq_f32_s32(vshlq_n_s32(vsubq_s32(vdupq_n_s32(kF32ExpBias), h2), kF32MantissaBits));
+    return vcvt_f16_f32(vmulq_f32(vmulq_f32(m, s1), s2));
+}
+
+// Fully unrolls the loops over the accumulator arrays of the ReduceProd kernels (constant indices): GCC 13 otherwise
+// keeps some arrays on the stack (measured on Neoverse V2: 10 to 25% slower).
+#if defined(__GNUC__) && !defined(__clang__)
+#    define REDUCE_F16_UNROLL(n)    _Pragma(REDUCE_F16_STRINGIFY(GCC unroll n))
+#    define REDUCE_F16_STRINGIFY(x) #x
+#else
+#    define REDUCE_F16_UNROLL(n)
+#endif
+
+// The lambdas of the ReduceProd kernels run once per row or block: always inlined (GCC 13 stops inlining some of them
+// as the file grows, a call per row: the columns 1.35x slower on Neoverse V2).
+#if defined(__GNUC__)
+#    define REDUCE_F16_LAMBDA_INLINE __attribute__((always_inline))
+#else
+#    define REDUCE_F16_LAMBDA_INLINE
+#endif
+
+namespace base {
+#define REDUCE_F16_FHM 0
+#include "reduce_f16_kernels.inl"
+#undef REDUCE_F16_FHM
+}  // namespace base
+
+#if REDUCE_F16_WITH_FHM
+// "arch=armv8.2-a+fp16fml": the spelling GCC 9 to 13 accept ("+fp16fml" alone needs GCC 13.2)
+#    if defined(__clang__)
+#        pragma clang attribute push(__attribute__((target("arch=armv8.2-a+fp16fml"))), apply_to = function)
+#    else
+#        pragma GCC push_options
+#        pragma GCC target("arch=armv8.2-a+fp16fml")
+#    endif
+namespace fhm {
+#    define REDUCE_F16_FHM 1
+#    include "reduce_f16_kernels.inl"
+#    undef REDUCE_F16_FHM
+}  // namespace fhm
+#    if defined(__clang__)
+#        pragma clang attribute pop
+#    else
+#        pragma GCC pop_options
+#    endif
+#endif
+
 #undef REDUCE_F16_ALWAYS_INLINE
+#undef REDUCE_F16_NOINLINE
+#undef REDUCE_F16_KEEP_IN_REGISTERS
+#undef REDUCE_F16_OPAQUE
+#undef REDUCE_F16_UNROLL
+#undef REDUCE_F16_STRINGIFY
+#undef REDUCE_F16_LAMBDA_INLINE
+
+// The kernels of the contiguous runs with one conversion (reduce_f16_kernels.inl).
+template <Accumulation A>
+struct RunKernels {
+    void (*rows)(const ov::float16* src, size_t len, size_t rows, ov::float16* dst, bool mean);
+    Partial<A> (*run)(const ov::float16* p, size_t len);
+};
+
+template <Accumulation A>
+RunKernels<A> runKernels([[maybe_unused]] Conversion conversion) {
+#if REDUCE_F16_WITH_FHM
+    if (conversion == Conversion::Fmlal) {
+        return {&fhm::reduceRows<A>, &fhm::reduceRun<A>};
+    }
+#endif
+    return {&base::reduceRows<A>, &base::reduceRun<A>};
+}
+
+// The ReduceProd kernels of one conversion (reduce_f16_kernels.inl).
+struct ProdKernels {
+    void (*rows)(const ov::float16* src, size_t len, size_t rows, ov::float16* dst);
+    void (*block)(const ov::float16* src, size_t rows, size_t inner, size_t width, ov::float16* dst);
+    void (*scaled)(const ov::float16* src, size_t rows, size_t inner, size_t width, float* m, int32_t* e);
+    void (*scaledResume)(const ov::float16* src, size_t rows, size_t inner, size_t width, float* m, int32_t* e);
+    void (*runEnd)(const ov::float16* p, size_t len, float* m, int32_t* e);
+};
+
+// FMLAL: the pair chains; otherwise FCVTL, one value at a time.
+ProdKernels prodKernels([[maybe_unused]] Conversion conversion) {
+#if REDUCE_F16_WITH_FHM
+    if (conversion == Conversion::Fmlal) {
+        return {.rows = &fhm::prodRows,
+                .block = &fhm::prodBlockF16,
+                .scaled = &fhm::prodBlockScaled<false>,
+                .scaledResume = &fhm::prodBlockScaled<true>,
+                .runEnd = &fhm::prodRunEndScaled};
+    }
+#endif
+    return {.rows = &base::prodRows,
+            .block = &base::prodBlockF16,
+            .scaled = &base::prodBlockScaled<false>,
+            .scaledResume = &base::prodBlockScaled<true>,
+            .runEnd = &base::prodRunEndScaled};
+}
+
+bool hasFhm() {
+#if REDUCE_F16_WITH_FHM
+    static const bool fhm = ov::with_cpu_arm_fhm();
+    return fhm;
+#else
+    return false;
+#endif
+}
+
+// FMLAL with FEAT_FHM (FCVTL in the tasks whose thread flushes f16 subnormals), otherwise FCVTL: the same results, the
+// faster conversion with FEAT_FHM (ReduceProd: the pair chains with FEAT_FHM, more accurate on average, not always the
+// same bits).
+Conversion selectConversion() {
+    return hasFhm() ? Conversion::Fmlal : Conversion::Fcvtl;
+}
 
 // Reduces 4 * N adjacent channels over `rows` rows of `stride` elements into out[0, 4 * N).
 template <Accumulation A, size_t N>
 void reduceColumns(const ov::float16* p, size_t rows, size_t stride, float* out) {
     float32x4_t acc[N];
     for (auto& a : acc) {
-        a = vdupq_n_f32(identity<A>());
+        a = vdupq_n_f32(0.0F);
     }
     for (size_t r = 0; r < rows; ++r) {
         const ov::float16* row = p + (r * stride);
@@ -587,7 +574,7 @@ void reduceColumns(const ov::float16* p, size_t rows, size_t stride, float* out)
 // Reduces fewer than 4 adjacent channels.
 template <Accumulation A>
 void reduceColumnsScalar(const ov::float16* p, size_t rows, size_t stride, size_t width, float* out) {
-    float acc[3] = {identity<A>(), identity<A>(), identity<A>()};
+    float acc[3] = {0.0F, 0.0F, 0.0F};
     for (size_t r = 0; r < rows; ++r) {
         const ov::float16* row = p + (r * stride);
         for (size_t c = 0; c < width; ++c) {
@@ -597,13 +584,9 @@ void reduceColumnsScalar(const ov::float16* p, size_t rows, size_t stride, size_
     std::copy_n(acc, width, out);
 }
 
-// Reduces the channels [0, width) (width <= kBlock) of `rows` rows of `inner` elements into out[0, width).
+// Reduces the channels [0, width) (width <= kBlock) of `rows` rows of `inner` (> 1) elements into out[0, width).
 template <Accumulation A>
 void reduceBlock(const ov::float16* src, size_t rows, size_t inner, size_t width, float* out) {
-    if (inner == 1) {
-        out[0] = static_cast<float>(reduceRun<A>(src, rows));
-        return;
-    }
     size_t c = 0;
     if (c + 32 <= width) {
         reduceColumns<A, 8>(src + c, rows, inner, out + c);
@@ -626,25 +609,48 @@ void reduceBlock(const ov::float16* src, size_t rows, size_t inner, size_t width
     }
 }
 
-// Applies the final operation of the reduction in f32 and rounds the results to f16 (round to nearest even, as the
-// f32 -> f16 Reorder).
-void finalizeStore(float* acc, size_t width, Algorithm algorithm, size_t reduced, ov::float16* dst) {
-    if (algorithm == Algorithm::ReduceMean) {
-        const auto divisor = static_cast<float>(reduced);
-        for (size_t c = 0; c < width; ++c) {
-            acc[c] /= divisor;
+// Applies the final operation of ReduceSum (Mean: ReduceMean) to the f64 results acc[0, width) and rounds them to f16,
+// once each (round to nearest even).
+void finalizeStoreF64(const double* acc, size_t width, bool mean, size_t reduced, ov::float16* dst) {
+    const float64x2_t n = vdupq_n_f64(static_cast<double>(reduced));
+    const float64x2_t inv = vdupq_n_f64(1.0 / static_cast<double>(reduced));
+    const Finish f = mean ? meanFinish(reduced) : Finish::None;
+    auto apply = [&](float64x2_t s) {
+        if (f == Finish::Scale) {
+            return finish<Finish::Scale>(s, n, inv);
         }
-    } else if (algorithm == Algorithm::ReduceL2) {
-        for (size_t c = 0; c < width; ++c) {
-            acc[c] = std::sqrt(acc[c]);
+        if (f == Finish::Divide) {
+            return finish<Finish::Divide>(s, n, inv);
         }
+        return s;
+    };
+    size_t c = 0;
+    for (; c + 4 <= width; c += 4) {
+        vst1_u16(reinterpret_cast<uint16_t*>(dst + c), toF16(apply(vld1q_f64(acc + c)), apply(vld1q_f64(acc + c + 2))));
+    }
+    for (; c < width; ++c) {
+        dst[c] = f64ToF16(vgetq_lane_f64(apply(vdupq_n_f64(acc[c])), 0));
+    }
+}
+
+// Applies the final operation of the reduction to the f32 results acc[0, width) and rounds them to f16, once each
+// (round to nearest even, as the f32 -> f16 Reorder): the ReduceMean quotient and the ReduceL2 square root in f64.
+void finalizeStore(const float* acc, size_t width, Algorithm algorithm, size_t reduced, ov::float16* dst) {
+    if (algorithm == Algorithm::ReduceMean || algorithm == Algorithm::ReduceL2) {
+        double wide[kBlock];
+        for (size_t c = 0; c < width; ++c) {
+            wide[c] =
+                algorithm == Algorithm::ReduceL2 ? std::sqrt(static_cast<double>(acc[c])) : static_cast<double>(acc[c]);
+        }
+        finalizeStoreF64(wide, width, algorithm == Algorithm::ReduceMean, reduced, dst);
+        return;
     }
     size_t c = 0;
     for (; c + 4 <= width; c += 4) {
         vst1_u16(reinterpret_cast<uint16_t*>(dst + c), vreinterpret_u16_f16(vcvt_f16_f32(vld1q_f32(acc + c))));
     }
     for (; c < width; ++c) {
-        dst[c] = bit_cast<ov::float16>(static_cast<float16_t>(acc[c]));
+        dst[c] = f32ToF16(acc[c]);
     }
 }
 
@@ -657,34 +663,88 @@ void storeExponents(const E* e, size_t n, float* dst) {
     }
 }
 
+// As kernels.scaled, for rows > prodSliceRows(inner, sliceRows), with int64 exponents: the rows are reduced in slices
+// of sliceRows rows, the accumulators carry over from slice to slice (sliceM, sliceE) and the int32 exponents of each
+// slice are moved into e. A contiguous run is reduced as rows of kBlock values (one lane chain each, as its
+// accumulators), then its last rows % kBlock values and the products of its lanes (kernels.runEnd).
+void reduceBlockProdSliced(const ProdKernels& kernels,
+                           const ov::float16* src,
+                           size_t rows,
+                           size_t inner,
+                           size_t width,
+                           size_t sliceRows,
+                           float* m,
+                           int64_t* e) {
+    OPENVINO_DEBUG_ASSERT(rows > prodSliceRows(inner, sliceRows),
+                          "reduceBlockProdSliced expects more than one slice of rows");
+    const bool run = inner == 1;
+    const size_t outputs = run ? 1 : width;
+    const size_t lanes = run ? kBlock : width;
+    const size_t stride = run ? kBlock : inner;
+    // rows of `stride` elements
+    const size_t strideRows = run ? rows / kBlock : rows;
+    float sliceM[kBlock];
+    int32_t sliceE[kBlock];
+    std::fill_n(e, outputs, 0);
+    auto fold = [&](size_t n) {
+        for (size_t c = 0; c < n; ++c) {
+            e[run ? 0 : c] += sliceE[c];
+            sliceE[c] = 0;
+        }
+    };
+    kernels.scaled(src, sliceRows, stride, lanes, sliceM, sliceE);
+    fold(lanes);
+    for (size_t r = sliceRows; r < strideRows; r += sliceRows) {
+        kernels.scaledResume(src + (r * stride), std::min(sliceRows, strideRows - r), stride, lanes, sliceM, sliceE);
+        fold(lanes);
+    }
+    if (run) {
+        kernels.runEnd(src + (strideRows * kBlock), rows % kBlock, sliceM, sliceE);
+        fold(outputs);
+    }
+    std::copy_n(sliceM, outputs, m);
+}
+
 // ReduceProd: as reduceF16Impl, with scaled products. With rowChunks > 1, `partials` holds the mantissas of the partial
 // products of the chunks (rowChunks * outer * inner floats), followed by their exponents (as many int64 values).
-template <size_t SliceRows = kProdSliceRows>
+// sliceRows: kProdSliceRows, or fewer for the unit tests (reduceProdWithShortSlices).
 void reduceF16Prod(const ov::float16* src,
                    ov::float16* dst,
                    const ReduceF16Dims& dims,
-                   Algorithm algorithm,
                    size_t rowChunks,
                    float* partials,
-                   const CpuParallel& parallel) {
-    static_assert(SliceRows > 0 && SliceRows <= kProdSliceRows && SliceRows % kProdRenormInterval == 0);
+                   const CpuParallel& parallel,
+                   const ProdKernels& kernels,
+                   size_t sliceRows = kProdSliceRows) {
+    // the pairs of values of the FMLAL kernels never straddle two slices
+    OPENVINO_ASSERT(sliceRows > 0 && sliceRows <= kProdSliceRows && sliceRows % 2 == 0,
+                    "Invalid ReduceProd slice: ",
+                    sliceRows,
+                    " rows");
     const size_t outer = dims.outer;
     const size_t reduced = dims.reduced;
     const size_t inner = dims.inner;
     const size_t blocks = (inner + kBlock - 1) / kBlock;
 
-    if (rowChunks <= 1 && reduced <= prodSliceRows<SliceRows>(inner)) {
-        // kept separate from the sliced path below, so its code stays as before the slicing
+    if (rowChunks <= 1 && reduced <= prodSliceRows(inner, sliceRows)) {
+        if (inner == 1) {
+            // One task per tile of runs, one kernel call per tile, as reduceF16Impl.
+            const auto threads = static_cast<size_t>(std::max(1, parallel.get_num_threads()));
+            const size_t tile =
+                std::max<size_t>(1, std::min(kRowTileElements / std::max<size_t>(reduced, 1), outer / threads));
+            parallel.parallel_for((outer + tile - 1) / tile, [&](size_t t) {
+                const size_t o0 = t * tile;
+                kernels.rows(src + (o0 * reduced), reduced, std::min(tile, outer - o0), dst + o0);
+            });
+            return;
+        }
         parallel.parallel_for2d(outer, blocks, [&](size_t o, size_t b) {
             const size_t c0 = b * kBlock;
-            const size_t width = std::min(kBlock, inner - c0);
-            float m[kBlock];
-            int32_t e[kBlock];
-            reduceBlockProd<false>(src + (o * reduced * inner) + c0, reduced, inner, width, m, e);
-            for (size_t c = 0; c < width; ++c) {
-                m[c] = toFloat(ScaledProd{m[c], e[c]});
-            }
-            finalizeStore(m, width, algorithm, reduced, dst + (o * inner) + c0);
+            kernels.block(src + (o * reduced * inner) + c0,
+                          reduced,
+                          inner,
+                          std::min(kBlock, inner - c0),
+                          dst + (o * inner) + c0);
         });
         return;
     }
@@ -694,11 +754,11 @@ void reduceF16Prod(const ov::float16* src,
             const size_t width = std::min(kBlock, inner - c0);
             float m[kBlock];
             int64_t e[kBlock];
-            reduceBlockProdSliced<SliceRows>(src + (o * reduced * inner) + c0, reduced, inner, width, m, e);
+            reduceBlockProdSliced(kernels, src + (o * reduced * inner) + c0, reduced, inner, width, sliceRows, m, e);
             for (size_t c = 0; c < width; ++c) {
-                m[c] = toFloat(WideScaledProd{m[c], e[c]});
+                m[c] = toFloat(WideScaledProd{.m = m[c], .e = e[c]});
             }
-            finalizeStore(m, width, algorithm, reduced, dst + (o * inner) + c0);
+            finalizeStore(m, width, Algorithm::ReduceProd, reduced, dst + (o * inner) + c0);
         });
         return;
     }
@@ -713,13 +773,13 @@ void reduceF16Prod(const ov::float16* src,
         const size_t offset = (((t * outer) + o) * inner) + c0;
         const ov::float16* chunk = src + (((o * reduced) + r0) * inner) + c0;
         float* chunkExponents = exponents + (offset * kProdExponentFloats);
-        if (r1 - r0 <= prodSliceRows<SliceRows>(inner)) {
+        if (r1 - r0 <= prodSliceRows(inner, sliceRows)) {
             int32_t e[kBlock];
-            reduceBlockProd<false>(chunk, r1 - r0, inner, width, partials + offset, e);
+            kernels.scaled(chunk, r1 - r0, inner, width, partials + offset, e);
             storeExponents(e, width, chunkExponents);
         } else {
             int64_t e[kBlock];
-            reduceBlockProdSliced<SliceRows>(chunk, r1 - r0, inner, width, partials + offset, e);
+            reduceBlockProdSliced(kernels, chunk, r1 - r0, inner, width, sliceRows, partials + offset, e);
             storeExponents(e, width, chunkExponents);
         }
     });
@@ -732,7 +792,7 @@ void reduceF16Prod(const ov::float16* src,
             int64_t e[kBlock];
             std::memcpy(e, exponents + (offset * kProdExponentFloats), width * sizeof(int64_t));
             for (size_t c = 0; c < width; ++c) {
-                const WideScaledProd partial{partials[offset + c], e[c]};
+                const WideScaledProd partial{.m = partials[offset + c], .e = e[c]};
                 acc[c] = t == 0 ? partial : multiply(acc[c], partial);
             }
         }
@@ -740,7 +800,7 @@ void reduceF16Prod(const ov::float16* src,
         for (size_t c = 0; c < width; ++c) {
             res[c] = toFloat(acc[c]);
         }
-        finalizeStore(res, width, algorithm, reduced, dst + (o * inner) + c0);
+        finalizeStore(res, width, Algorithm::ReduceProd, reduced, dst + (o * inner) + c0);
     });
 }
 
@@ -751,12 +811,26 @@ void reduceF16Impl(const ov::float16* src,
                    Algorithm algorithm,
                    size_t rowChunks,
                    float* partials,
-                   const CpuParallel& parallel) {
+                   const CpuParallel& parallel,
+                   const RunKernels<A>& kernels) {
     const size_t outer = dims.outer;
     const size_t reduced = dims.reduced;
     const size_t inner = dims.inner;
     const size_t blocks = (inner + kBlock - 1) / kBlock;
 
+    if (rowChunks <= 1 && inner == 1) {
+        // One task per tile of rows, one kernel call per tile (the rows are reduced inline): the task overhead is paid
+        // per tile instead of per row. A tile never leaves fewer tasks than threads.
+        const auto threads = static_cast<size_t>(std::max(1, parallel.get_num_threads()));
+        const size_t tile =
+            std::max<size_t>(1, std::min(kRowTileElements / std::max<size_t>(reduced, 1), outer / threads));
+        const bool mean = algorithm == Algorithm::ReduceMean;
+        parallel.parallel_for((outer + tile - 1) / tile, [&](size_t t) {
+            const size_t o0 = t * tile;
+            kernels.rows(src + (o0 * reduced), reduced, std::min(tile, outer - o0), dst + o0, mean);
+        });
+        return;
+    }
     if (rowChunks <= 1) {
         parallel.parallel_for2d(outer, blocks, [&](size_t o, size_t b) {
             const size_t c0 = b * kBlock;
@@ -768,11 +842,14 @@ void reduceF16Impl(const ov::float16* src,
         return;
     }
 
-    if constexpr (A == Accumulation::Sum) {
-        // Each chunk of rows is reduced into its own partial results, kept in f64 (kF64Floats floats of `partials`
-        // each, copied with std::memcpy): an f32 copy of the f64 sum of a contiguous run would round it (2^24 + 1 to
-        // 2^24). The partial results are added in f64 in the order of the chunks: the result only depends on
-        // rowChunks, and the sum is exact under the bound of reduceRun.
+    if constexpr (A != Accumulation::SquareSum) {
+        // ReduceSum, ReduceMean and ReduceL1: each chunk of rows is reduced into its own partial results, kept in f64
+        // (kF64Floats floats of `partials` each, copied with std::memcpy): an f32 copy of the f64 sum of a contiguous
+        // run would round it (2^24 + 1 to 2^24). The partial results are added in f64 in the order of the chunks: the
+        // result only depends on rowChunks. What is exact: the f64 additions of f32 partials (the lane partials of a
+        // run, the channel accumulators of a chunk) while the sum of their absolute values stays below 2^29 (multiples
+        // of 2^-24, see sumRunPair), so the result is rounded once to f16; the f32 partials themselves are rounded f32
+        // sums of the values of their lane or channel.
         parallel.parallel_for3d(rowChunks, outer, blocks, [&](size_t t, size_t o, size_t b) {
             const size_t r0 = reduced * t / rowChunks;
             const size_t r1 = reduced * (t + 1) / rowChunks;
@@ -781,7 +858,7 @@ void reduceF16Impl(const ov::float16* src,
             const ov::float16* chunk = src + (((o * reduced) + r0) * inner) + c0;
             double wide[kBlock];
             if (inner == 1) {
-                wide[0] = reduceRun<A>(chunk, r1 - r0);
+                wide[0] = kernels.run(chunk, r1 - r0);
             } else {
                 float acc[kBlock];
                 reduceBlock<A>(chunk, r1 - r0, inner, width, acc);
@@ -803,25 +880,24 @@ void reduceF16Impl(const ov::float16* src,
                     acc[c] += partial[c];
                 }
             }
-            float res[kBlock];
-            for (size_t c = 0; c < width; ++c) {
-                res[c] = static_cast<float>(acc[c]);
-            }
-            finalizeStore(res, width, algorithm, reduced, dst + (o * inner) + c0);
+            finalizeStoreF64(acc, width, algorithm == Algorithm::ReduceMean, reduced, dst + (o * inner) + c0);
         });
     } else {
-        // Each chunk of rows is reduced into its own f32 partial results, then the partial results are combined in the
-        // order of the chunks: the result only depends on rowChunks (non-negative terms, see reduceRun).
+        // ReduceL2: each chunk of rows is reduced into its own f32 partial results, then the partial results are
+        // combined in the order of the chunks: the result only depends on rowChunks (non-negative terms, see
+        // squareSumLanes).
         parallel.parallel_for3d(rowChunks, outer, blocks, [&](size_t t, size_t o, size_t b) {
             const size_t r0 = reduced * t / rowChunks;
             const size_t r1 = reduced * (t + 1) / rowChunks;
             const size_t c0 = b * kBlock;
             const size_t width = std::min(kBlock, inner - c0);
-            reduceBlock<A>(src + (((o * reduced) + r0) * inner) + c0,
-                           r1 - r0,
-                           inner,
-                           width,
-                           partials + (((t * outer) + o) * inner) + c0);
+            const ov::float16* chunk = src + (((o * reduced) + r0) * inner) + c0;
+            float* out = partials + (((t * outer) + o) * inner) + c0;
+            if (inner == 1) {
+                out[0] = kernels.run(chunk, r1 - r0);
+            } else {
+                reduceBlock<A>(chunk, r1 - r0, inner, width, out);
+            }
         });
         parallel.parallel_for2d(outer, blocks, [&](size_t o, size_t b) {
             const size_t c0 = b * kBlock;
@@ -831,7 +907,7 @@ void reduceF16Impl(const ov::float16* src,
             for (size_t t = 1; t < rowChunks; ++t) {
                 const float* partial = partials + (((t * outer) + o) * inner) + c0;
                 for (size_t c = 0; c < width; ++c) {
-                    acc[c] = combine<A>(acc[c], partial[c]);
+                    acc[c] += partial[c];
                 }
             }
             finalizeStore(acc, width, algorithm, reduced, dst + (o * inner) + c0);
@@ -839,9 +915,8 @@ void reduceF16Impl(const ov::float16* src,
     }
 }
 
-// An f16 ReduceL2 reaches the node on AArch64 when isReduceF16SupportedOperation holds; the others are decomposed
-// (DecomposeReduceL2F16). ReduceL1 is decomposed before the node (ReduceL1Decomposition); it is supported so that an
-// f16 one reaching the node still accumulates in f32.
+// An f16 ReduceL1 or ReduceL2 reaches the node on AArch64 when isReduceF16SupportedOperation holds; the others are
+// decomposed (ReduceL1Decomposition, DecomposeReduceL2F16).
 bool isSupportedAlgorithm(Algorithm algorithm) {
     return algorithm == Algorithm::ReduceSum || algorithm == Algorithm::ReduceMean ||
            algorithm == Algorithm::ReduceProd || algorithm == Algorithm::ReduceL1 || algorithm == Algorithm::ReduceL2;
@@ -868,6 +943,55 @@ bool hasDenseStrides(const BlockedMemoryDesc& desc) {
         expected *= blockDims[i];
     }
     return true;
+}
+
+// The single dispatch point of the conversions (one per reduceF16 call).
+void reduceF16WithKernels(const ov::float16* src,
+                          ov::float16* dst,
+                          const ReduceF16Dims& dims,
+                          Algorithm algorithm,
+                          size_t rowChunks,
+                          float* partials,
+                          const CpuParallel& parallel,
+                          Conversion conversion) {
+    switch (algorithm) {
+    case Algorithm::ReduceSum:
+    case Algorithm::ReduceMean:
+        reduceF16Impl<Accumulation::Sum>(src,
+                                         dst,
+                                         dims,
+                                         algorithm,
+                                         rowChunks,
+                                         partials,
+                                         parallel,
+                                         runKernels<Accumulation::Sum>(conversion));
+        break;
+    case Algorithm::ReduceProd:
+        reduceF16Prod(src, dst, dims, rowChunks, partials, parallel, prodKernels(conversion));
+        break;
+    case Algorithm::ReduceL1:
+        reduceF16Impl<Accumulation::AbsSum>(src,
+                                            dst,
+                                            dims,
+                                            algorithm,
+                                            rowChunks,
+                                            partials,
+                                            parallel,
+                                            runKernels<Accumulation::AbsSum>(conversion));
+        break;
+    case Algorithm::ReduceL2:
+        reduceF16Impl<Accumulation::SquareSum>(src,
+                                               dst,
+                                               dims,
+                                               algorithm,
+                                               rowChunks,
+                                               partials,
+                                               parallel,
+                                               runKernels<Accumulation::SquareSum>(conversion));
+        break;
+    default:
+        OPENVINO_THROW("Unsupported f16 reduction: ", static_cast<int>(algorithm));
+    }
 }
 
 }  // namespace
@@ -949,13 +1073,13 @@ size_t reduceF16PartialsSize(const ReduceF16Dims& dims, Algorithm algorithm, siz
     if (rowChunks <= 1) {
         return 0;
     }
-    // ReduceProd keeps an f32 mantissa and an int64 exponent per partial product, ReduceSum and ReduceMean an f64
-    // partial result, ReduceL1 and ReduceL2 an f32 one
-    size_t perPartial = 1;
+    // ReduceProd keeps an f32 mantissa and an int64 exponent per partial product, ReduceSum, ReduceMean and ReduceL1
+    // an f64 partial result, ReduceL2 an f32 one
+    size_t perPartial = kF64Floats;
     if (algorithm == Algorithm::ReduceProd) {
         perPartial = 1 + kProdExponentFloats;
-    } else if (algorithm == Algorithm::ReduceSum || algorithm == Algorithm::ReduceMean) {
-        perPartial = kF64Floats;
+    } else if (algorithm == Algorithm::ReduceL2) {
+        perPartial = 1;
     }
     return perPartial * rowChunks * dims.outer * dims.inner;
 }
@@ -970,13 +1094,73 @@ float scaledProductToFloat(const ScaledProduct& s) {
     return toFloat(s);
 }
 
+bool isConversionSupported(Conversion conversion) {
+    switch (conversion) {
+    case Conversion::Fcvtl:
+        return true;
+    case Conversion::Fmlal:
+        return hasFhm();
+    }
+    return false;
+}
+
+void reduceF16WithConversion(const ov::float16* src,
+                             ov::float16* dst,
+                             const ReduceF16Dims& dims,
+                             Algorithm algorithm,
+                             size_t rowChunks,
+                             float* partials,
+                             const CpuParallel& parallel,
+                             Conversion conversion) {
+    OPENVINO_ASSERT(isConversionSupported(conversion),
+                    "The f16 reduction conversion ",
+                    static_cast<int>(conversion),
+                    " is not supported here");
+    reduceF16WithKernels(src, dst, dims, algorithm, rowChunks, partials, parallel, conversion);
+}
+
+void reduceContiguousRows(Conversion conversion,
+                          const ov::float16* src,
+                          size_t len,
+                          size_t rows,
+                          Algorithm algorithm,
+                          ov::float16* dst) {
+    OPENVINO_ASSERT(isConversionSupported(conversion),
+                    "The f16 reduction conversion ",
+                    static_cast<int>(conversion),
+                    " is not supported here");
+    const bool mean = algorithm == Algorithm::ReduceMean;
+    switch (algorithm) {
+    case Algorithm::ReduceSum:
+    case Algorithm::ReduceMean:
+        runKernels<Accumulation::Sum>(conversion).rows(src, len, rows, dst, mean);
+        break;
+    case Algorithm::ReduceL1:
+        runKernels<Accumulation::AbsSum>(conversion).rows(src, len, rows, dst, mean);
+        break;
+    case Algorithm::ReduceL2:
+        runKernels<Accumulation::SquareSum>(conversion).rows(src, len, rows, dst, mean);
+        break;
+    case Algorithm::ReduceProd:
+        prodKernels(conversion).rows(src, len, rows, dst);
+        break;
+    default:
+        OPENVINO_THROW("Unsupported f16 reduction of contiguous rows: ", static_cast<int>(algorithm));
+    }
+}
+
 void reduceProdWithShortSlices(const ov::float16* src,
                                ov::float16* dst,
                                const ReduceF16Dims& dims,
                                size_t rowChunks,
                                float* partials,
-                               const CpuParallel& parallel) {
-    reduceF16Prod<kShortProdSliceRows>(src, dst, dims, Algorithm::ReduceProd, rowChunks, partials, parallel);
+                               const CpuParallel& parallel,
+                               Conversion conversion) {
+    OPENVINO_ASSERT(isConversionSupported(conversion),
+                    "The f16 reduction conversion ",
+                    static_cast<int>(conversion),
+                    " is not supported here");
+    reduceF16Prod(src, dst, dims, rowChunks, partials, parallel, prodKernels(conversion), kShortProdSliceRows);
 }
 
 }  // namespace reduce_f16_detail
@@ -997,23 +1181,7 @@ void reduceF16(const ov::float16* src,
                size_t rowChunks,
                float* partials,
                const CpuParallel& parallel) {
-    switch (algorithm) {
-    case Algorithm::ReduceSum:
-    case Algorithm::ReduceMean:
-        reduceF16Impl<Accumulation::Sum>(src, dst, dims, algorithm, rowChunks, partials, parallel);
-        break;
-    case Algorithm::ReduceProd:
-        reduceF16Prod(src, dst, dims, algorithm, rowChunks, partials, parallel);
-        break;
-    case Algorithm::ReduceL1:
-        reduceF16Impl<Accumulation::AbsSum>(src, dst, dims, algorithm, rowChunks, partials, parallel);
-        break;
-    case Algorithm::ReduceL2:
-        reduceF16Impl<Accumulation::SquareSum>(src, dst, dims, algorithm, rowChunks, partials, parallel);
-        break;
-    default:
-        OPENVINO_THROW("Unsupported f16 reduction: ", static_cast<int>(algorithm));
-    }
+    reduceF16WithKernels(src, dst, dims, algorithm, rowChunks, partials, parallel, selectConversion());
 }
 
 AArch64ReduceF16Executor::AArch64ReduceF16Executor(ExecutorContext::CPtr context)
@@ -1142,7 +1310,7 @@ bool isReduceF16SupportedOperation(const std::shared_ptr<const ov::Node>& op) {
     const auto& creators = BlockedDescCreator::getCommonCreators();
     const AArch64ReduceF16ExecutorBuilder builder;
     const std::array<LayoutType, 2> layouts{LayoutType::nspc, LayoutType::ncsp};
-    return std::all_of(layouts.begin(), layouts.end(), [&](LayoutType layout) {
+    return std::ranges::all_of(layouts, [&](LayoutType layout) {
         const std::vector<MemoryDescPtr> srcDescs{creators.at(layout)->createSharedDesc(ov::element::f16, srcShape)};
         const std::vector<MemoryDescPtr> dstDescs{creators.at(layout)->createSharedDesc(ov::element::f16, dstShape)};
         return builder.isSupported(attrs, srcDescs, dstDescs);

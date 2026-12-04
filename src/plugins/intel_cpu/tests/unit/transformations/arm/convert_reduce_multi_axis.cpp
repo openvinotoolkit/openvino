@@ -113,8 +113,9 @@ TEST_P(ConvertReduceMultiAxisCallbackTest, F16) {
     const ov::PartialShape shape{2, 19, 2, 9};
     auto param = std::make_shared<ov::opset1::Parameter>(ov::element::f16, shape);
     auto axes = ov::opset1::Constant::create(ov::element::i64, ov::Shape{2}, {2, 3});
-    model =
-        std::make_shared<ov::Model>(ov::OutputVector{params.makeReduce(param, axes, true)}, ov::ParameterVector{param});
+    auto reduce = params.makeReduce(param, axes, true);
+    reduce->set_friendly_name("reduce");
+    model = std::make_shared<ov::Model>(ov::OutputVector{reduce}, ov::ParameterVector{param});
 
     if (!skip) {
         auto ref_param = std::make_shared<ov::opset1::Parameter>(ov::element::f16, shape);
@@ -123,9 +124,14 @@ TEST_P(ConvertReduceMultiAxisCallbackTest, F16) {
             auto reduction_axis = ov::opset1::Constant::create(ov::element::i64, ov::Shape{}, {axis});
             node = params.makeReduce(node, reduction_axis, true);
         }
+        node->set_friendly_name("reduce");
         model_ref = std::make_shared<ov::Model>(ov::OutputVector{node}, ov::ParameterVector{ref_param});
     }
 
+    // the split inserts the axis constants, creates reductions with keep_dims and keeps the friendly name on the last
+    comparator.enable(FunctionsComparator::CmpValues::CONST_VALUES);
+    comparator.enable(FunctionsComparator::CmpValues::ATTRIBUTES);
+    comparator.enable(FunctionsComparator::CmpValues::NAMES);
     params.registerPass(manager);
     manager.get_pass_config()->set_callback<ConvertReduceProd, ConvertReduceMin, ConvertReduceMax, ConvertReduceSum>(
         [skip](const std::shared_ptr<const ov::Node>&) {

@@ -59,7 +59,8 @@ public:
             return false;
         }
         // The ACL f16 reduction kernels accumulate in f16: a sum stops growing once half the f16 step exceeds the
-        // added values (e.g. at 32768 for values about 11), and a mean overflows to inf although it fits f16.
+        // added values (e.g. at 32768 for values about 11), a mean overflows to inf although it fits f16, and a product
+        // rounds to f16 at every multiplication.
         if (srcDescs[0]->getPrecision() == ov::element::f16 &&
             (reduceAttrs.operation == Algorithm::ReduceSum || reduceAttrs.operation == Algorithm::ReduceMean ||
              reduceAttrs.operation == Algorithm::ReduceProd)) {
@@ -68,7 +69,7 @@ public:
         }
         if (reduceAttrs.operation == Algorithm::ReduceMean) {
             if (srcDescs[0]->getPrecision() != dstDescs[0]->getPrecision() ||
-                (srcDescs[0]->getPrecision() != ov::element::f32 && srcDescs[0]->getPrecision() != ov::element::f16)) {
+                srcDescs[0]->getPrecision() != ov::element::f32) {
                 DEBUG_LOG("NEReduceMean does not support precisions:",
                           " src[0]=",
                           srcDescs[0]->getPrecision(),

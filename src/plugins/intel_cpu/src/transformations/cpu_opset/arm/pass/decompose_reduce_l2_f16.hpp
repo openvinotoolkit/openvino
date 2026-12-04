@@ -12,8 +12,8 @@ namespace ov::intel_cpu {
  * @brief Decomposes an f16 ReduceL2 into sqrt(ReduceSum(x * x)) with the square, the sum and the square root in f32.
  *
  * In f16 the squares and their sum leave the f16 range although the square root does not: 256 squared is inf (above
- * 65504), 2^-13 squared is 0 (below 2^-24), and 8192 values about 5 sum to inf. The input is converted to f32 first and
- * only the reduced tensor is converted back to f16:
+ * 65504), 2^-13 squared is 0 (below 2^-25, half the smallest f16 subnormal), and 8192 values about 5 sum to inf. The
+ * input is converted to f32 first and only the reduced tensor is converted back to f16:
  *
  *   x (f16) -> Convert(f32) -> Power(2) -> ReduceSum -> Sqrt -> Convert(f16)
  *

@@ -47,15 +47,19 @@ bool mergeReduceF16Axes(const VectorDims& srcDims,
 size_t reduceF16RowChunks(const ReduceF16Dims& dims, size_t threads);
 
 // Number of floats of the `partials` buffer of reduceF16: 0 when rowChunks <= 1, otherwise rowChunks * outer * inner
-// times 2 for ReduceSum and ReduceMean (an f64 partial result per chunk and output), 1 for ReduceL1 and ReduceL2 (an
-// f32 one) and 3 for ReduceProd (an f32 mantissa and an int64 exponent per partial product).
+// times 2 for ReduceSum, ReduceMean and ReduceL1 (an f64 partial result per chunk and output), 1 for ReduceL2 (an f32
+// one) and 3 for ReduceProd (an f32 mantissa and an int64 exponent per partial product).
 size_t reduceF16PartialsSize(const ReduceF16Dims& dims, Algorithm algorithm, size_t rowChunks);
 
 // Reduces src [outer, reduced, inner] into dst [outer, inner] with the ReduceSum, ReduceMean, ReduceProd, ReduceL1 or
-// ReduceL2 algorithm. The f16 values are converted to f32 (exactly) and accumulated in f32, the partial results of the
-// lanes of a contiguous run and of the chunks of rows are added in f64 for ReduceSum and ReduceMean and in f32 for
-// ReduceL1 and ReduceL2 (non-negative terms; ReduceProd: scaled products, an f32 mantissa and an exact integer
-// exponent, independent of the grouping of the values), and the result is rounded to f16.
+// ReduceL2 algorithm. The f16 values are converted to f32 (exactly) and accumulated in f32 (ReduceL1: their absolute
+// values, ReduceL2: their squares), the partial results of the lanes of a contiguous run and of the chunks of rows are
+// added in f64 for ReduceSum, ReduceMean and ReduceL1 and in f32 for ReduceL2 (non-negative terms; ReduceProd: scaled
+// products, an f32 mantissa and an exact integer exponent, whose range does not depend on the grouping of the values),
+// and the result is rounded once to f16 (ReduceMean: the quotient in f64, ReduceL2: the square root in f64). ReduceL1
+// gives bitwise the ReduceSum of the absolute values. The results do not depend on the CPU features, except for
+// ReduceProd: with FEAT_FHM (and FPCR.FZ16 clear) it multiplies the exact products of two values at a time (half as
+// many f32 roundings), otherwise one value at a time (see Conversion).
 // `partials` holds reduceF16PartialsSize(dims, algorithm, rowChunks) floats.
 void reduceF16(const ov::float16* src,
                ov::float16* dst,
@@ -66,6 +70,38 @@ void reduceF16(const ov::float16* src,
                const CpuParallel& parallel);
 
 namespace reduce_f16_detail {
+
+// The conversions of the f16 values of the contiguous runs (inner == 1) of ReduceSum, ReduceMean, ReduceL1 and
+// ReduceL2. They give bitwise the same results; reduceF16 runs Fmlal when isConversionSupported accepts it, otherwise
+// Fcvtl. ReduceProd (every layout): Fmlal multiplies the exact products of two consecutive values of each chain of
+// multiplications (one f32 rounding per two values), Fcvtl one value at a time (one rounding per value): the same
+// chains, not always the same bits, the Fmlal results more accurate on average.
+enum class Conversion : uint8_t {
+    Fcvtl,  // FCVTL, FCVTL2 (Armv8.0)
+    Fmlal,  // FMLAL, FMLAL2 (FEAT_FHM; Fcvtl in a thread with FPCR.FZ16 set)
+};
+
+// True when this CPU and this build can run the conversion.
+bool isConversionSupported(Conversion conversion);
+
+// reduceF16 with the given conversion, which isConversionSupported must accept.
+void reduceF16WithConversion(const ov::float16* src,
+                             ov::float16* dst,
+                             const ReduceF16Dims& dims,
+                             Algorithm algorithm,
+                             size_t rowChunks,
+                             float* partials,
+                             const CpuParallel& parallel,
+                             Conversion conversion);
+
+// ReduceSum, ReduceMean, ReduceProd, ReduceL1 or ReduceL2 of `rows` contiguous rows of `len` values into dst[0, rows),
+// on the calling thread, with the given conversion (isConversionSupported must accept it).
+void reduceContiguousRows(Conversion conversion,
+                          const ov::float16* src,
+                          size_t len,
+                          size_t rows,
+                          Algorithm algorithm,
+                          ov::float16* dst);
 
 // A ReduceProd partial product m * 2^e as merged across slices of rows and chunks of rows, exposed for the unit tests.
 struct ScaledProduct {
@@ -80,7 +116,8 @@ ScaledProduct multiplyScaledProducts(const ScaledProduct& a, const ScaledProduct
 float scaledProductToFloat(const ScaledProduct& s);
 
 // ReduceProd with slices of kShortProdSliceRows rows (as many rows of 32 values for a contiguous run) instead of
-// 6 * 2^18: exercises the slicing of long reductions on small tensors.
+// 6 * 2^18, with the given conversion (isConversionSupported must accept it): exercises the slicing of long reductions
+// on small tensors (the same kernels and slicing code as reduceF16, only the slice length differs).
 constexpr size_t kShortProdSliceRows = 6144;
 
 void reduceProdWithShortSlices(const ov::float16* src,
@@ -88,7 +125,8 @@ void reduceProdWithShortSlices(const ov::float16* src,
                                const ReduceF16Dims& dims,
                                size_t rowChunks,
                                float* partials,
-                               const CpuParallel& parallel);
+                               const CpuParallel& parallel,
+                               Conversion conversion);
 
 }  // namespace reduce_f16_detail
 

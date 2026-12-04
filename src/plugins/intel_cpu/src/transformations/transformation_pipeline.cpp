@@ -281,6 +281,7 @@
 #    include "nodes/executors/aarch64/reduce_f16.hpp"
 #    include "transformations/op_conversions/hard_sigmoid_decomposition.hpp"
 #    include "transformations/op_conversions/hsigmoid_decomposition.hpp"
+#    include "transformations/op_conversions/reduce_l1_decomposition.hpp"
 #    include "transformations/op_conversions/reduce_l2_decomposition.hpp"
 #endif
 
@@ -922,6 +923,14 @@ void Transformations::PreLpt(const std::vector<ov::element::Type>& defaultPrecis
             return f16Kept && node->get_input_element_type(0) == ov::element::f16;
         },
         ov::pass::ReduceL2Decomposition);
+    // The f16 Reduce executor adds |x| in f32: an f16 ReduceL1 it takes in every layout stays whole instead of an Abs
+    // node and a ReduceSum. f16Kept: this runs before the second ConvertPrecision, which turns f16 into f32 otherwise.
+    CPU_SET_CALLBACK_COMMON(
+        manager,
+        [f16Kept](const_node_ptr& node) -> bool {
+            return f16Kept && isReduceF16SupportedOperation(node);
+        },
+        ov::pass::ReduceL1Decomposition);
     // The f16 Reduce executor accumulates in f32 and rounds once to f16: a reduction it takes in every layout stays
     // whole instead of being decomposed (ReduceL2) or split into single-axis reductions that each round to f16 (Sum,
     // Prod).
