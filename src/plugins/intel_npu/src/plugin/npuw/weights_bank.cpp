@@ -38,9 +38,8 @@ ov::SoPtr<ov::IRemoteContext> get_cached_remote_context(RemoteCtxCacheMap& remot
         param.print(key_stream);
         key_stream << '\n';
     }
+    key_stream << device;
     auto key = key_stream.str();
-    key.push_back('\0');
-    key += device;
 
     // create a context if it doesn't exist in the cache yet
     if (const auto it = remote_ctxs.find(key); it != remote_ctxs.end()) {
