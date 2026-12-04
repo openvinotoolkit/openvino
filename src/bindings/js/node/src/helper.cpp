@@ -5,6 +5,7 @@
 #include "node/include/helper.hpp"
 
 #include <cassert>
+#include <cmath>
 #include <cstdint>
 #include <sstream>
 
@@ -73,13 +74,31 @@ std::vector<size_t> js_to_cpp<std::vector<size_t>>(const Napi::CallbackInfo& inf
         size_t arrayLength = array.Length();
 
         std::vector<size_t> nativeArray;
+        bool truncated = false;
 
         for (uint32_t i = 0; i < arrayLength; ++i) {
             Napi::Value arrayItem = array[i];
             if (!arrayItem.IsNumber()) {
                 OPENVINO_THROW(std::string("Passed array must contain only numbers."));
             }
+            if (const auto dimension = arrayItem.As<Napi::Number>().DoubleValue();
+                std::isfinite(dimension) && std::trunc(dimension) != dimension) {
+                arrayItem = Napi::Number::New(info.Env(), std::trunc(dimension));
+                truncated = true;
+            }
             nativeArray.push_back(js_to_cpp<size_t>(info.Env(), arrayItem));
+        }
+        if (truncated) {
+            const auto env = info.Env();
+            const auto process = env.Global().Get("process").As<Napi::Object>();
+            process.Get("emitWarning").As<Napi::Function>().Call(
+                process,
+                {Napi::String::New(env,
+                                   "Passing fractional shape dimensions is deprecated. "
+                                   "Pass integers instead; fractional dimensions will be rejected starting with "
+                                   "OpenVINO 2028.0."),
+                 Napi::String::New(env, "DeprecationWarning"),
+                 Napi::String::New(env, "OPENVINO_FRACTIONAL_SHAPE")});
         }
         return nativeArray;
 

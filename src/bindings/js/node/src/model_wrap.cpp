@@ -228,12 +228,12 @@ std::map<ov::Output<ov::Node>, ov::PartialShape> ModelWrap::get_new_shapes(const
     const auto map_prototype = env.Global().Get("Map").As<Napi::Function>();
     if (value.IsObject() && value.ToObject().InstanceOf(map_prototype)) {
         const auto map = value.As<Napi::Object>();
-        const uint32_t size = map.Get("size").As<Napi::Number>().Int32Value();
+        const auto size = js_to_cpp<size_t>(env, map.Get("size"));
 
         const auto entries = map.Get("entries").As<Napi::Function>();
         const auto iterator = entries.Call(map, {}).As<Napi::Object>();
         const auto next = iterator.Get("next").As<Napi::Function>();
-        for (uint32_t i = 0; i < size; ++i) {
+        for (size_t i = 0; i < size; ++i) {
             auto item = next.Call(iterator, {}).As<Napi::Object>();
             const auto v = item.Get("value").As<Napi::Array>();
             const Napi::Value& key = v[static_cast<uint32_t>(0)];

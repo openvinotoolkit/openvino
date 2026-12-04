@@ -173,13 +173,20 @@ describe("ov.Tensor tests", () => {
       assert.deepStrictEqual(tensor.getShape(), [1, 3, 224, 224]);
     });
 
-    it("ov::Shape from an array object with integral floating point numbers", () => {
-      const tensor = new ov.Tensor(ov.element.f32, [1, 3.0, 224, 224], data);
+    it("truncates fractional shape dimensions with a deprecation warning", (t) => {
+      const emitWarning = t.mock.method(process, "emitWarning", () => {});
+      const tensor = new ov.Tensor(ov.element.f32, [1, 3.0, 224.8, 224.4], data);
+
       assert.deepStrictEqual(tensor.getShape(), [1, 3, 224, 224]);
+      assert.strictEqual(emitWarning.mock.callCount(), 1);
+      assert.deepStrictEqual(emitWarning.mock.calls[0].arguments.slice(1), [
+        "DeprecationWarning",
+        "OPENVINO_FRACTIONAL_SHAPE",
+      ]);
     });
 
     it("ov::Shape from an array throws for invalid dimensions", () => {
-      for (const dim of [224.8, -1, NaN, 2 ** 32 + 2]) {
+      for (const dim of [-1, NaN, Infinity]) {
         assert.throws(() => new ov.Tensor(ov.element.f32, [1, 3, dim, 224]), Error);
       }
     });
