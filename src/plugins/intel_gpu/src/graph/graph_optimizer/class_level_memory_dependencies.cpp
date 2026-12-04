@@ -92,13 +92,13 @@ bool unified_pool_mode(const ExecutionConfig& cfg) {
     return cfg.get_memory_optimization_mode() == ov::intel_gpu::MemoryOptMode::unified_pool;
 }
 bool concat_pool_enabled(const ExecutionConfig& cfg) {
-    return cfg.get_enable_concat_holder_pool() || unified_pool_mode(cfg);
+    return unified_pool_mode(cfg);
 }
 bool dynamic_concat_pool_enabled(const ExecutionConfig& cfg) {
-    return cfg.get_enable_dynamic_concat_holder_pool() || unified_pool_mode(cfg);
+    return unified_pool_mode(cfg);
 }
 bool sum_pool_enabled(const ExecutionConfig& cfg) {
-    return cfg.get_enable_sum_root_pool() || unified_pool_mode(cfg);
+    return unified_pool_mode(cfg);
 }
 
 bool output_domain_promotable(const program& p, placement pl, uint32_t fallback, const program_node* root, uint16_t root_port) {
@@ -595,9 +595,6 @@ bool sum_root_pool_active(const program& p, std::string* why) {
     if (!sum_pool_enabled(cfg)) {
         return fail("switch_off");
     }
-    if (!cfg.get_enable_inplace_conflict_resolution()) {
-        return fail("1a_off");
-    }
     if (!cfg.get_enable_memory_pool()) {
         return fail("memory_pool_off");
     }
@@ -1078,7 +1075,7 @@ void class_level_memory_dependencies::run(program& p) {
         std::string why;
         sum_on = class_level::sum_root_pool_active(p, &why);
         if (!sum_on) {
-            GPU_DEBUG_LOG << "[class_level_memory_dependencies] enable_sum_root_pool ignored: " << why << std::endl;
+            GPU_DEBUG_LOG << "[class_level_memory_dependencies] sum root pool ignored: " << why << std::endl;
         }
     }
     std::optional<class_level::sum_root_backfill> bf;
@@ -1089,11 +1086,9 @@ void class_level_memory_dependencies::run(program& p) {
     }
     bool concat_on = class_level::concat_pool_enabled(cfg);
     if (!concat_on) {
-        GPU_DEBUG_IF(class_level::dynamic_concat_pool_enabled(cfg)) {
-            GPU_DEBUG_LOG << "[class_level_memory_dependencies] enable_dynamic_concat_holder_pool ignored: enable_concat_holder_pool is off" << std::endl;
-        }
+        // legacy mode: nothing to do for concat holders
     } else if (cfg.get_queue_type() != QueueTypes::in_order) {
-        GPU_DEBUG_LOG << "[class_level_memory_dependencies] enable_concat_holder_pool ignored: out_of_order queue keeps the LEGACY path" << std::endl;
+        GPU_DEBUG_LOG << "[class_level_memory_dependencies] concat holder pool ignored: out_of_order queue keeps the LEGACY path" << std::endl;
         concat_on = false;
     } else if (p.is_internal_program() || p.is_body_program() || !cfg.get_enable_memory_pool()) {
         concat_on = false;

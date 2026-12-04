@@ -43,9 +43,6 @@ protected:
     void apply_model_specific_options(const IRemoteContext* context, const ov::Model& model) override;
     void apply_rt_info(const IRemoteContext* context, const ov::RTMap& rt_info, bool is_llm, bool is_paged_attention_model, bool has_lora);
 
-    // memory_optimization_mode == unified_pool: the superseded P1/P2-a switches are ignored (forced to false)
-    void apply_memory_optimization_mode_exclusions();
-
     void apply_user_properties(const cldnn::device_info& info);
     void apply_hints(const cldnn::device_info& info);
     void apply_execution_hints(const cldnn::device_info& info);

@@ -1792,12 +1792,6 @@ void resolve_all_inplace_conflicts(program& p,
     }
     report->candidates = vetoable_candidates;
 
-    if (!p.get_config().get_enable_inplace_conflict_resolution()) {
-        report->skipped_reason = "disabled";
-        GPU_DEBUG_LOG << report->summary() << std::endl;
-        p.set_inplace_conflict_report(std::move(report));
-        return;
-    }
     if (all_candidates.empty() && pre_counted_no_edge == 0) {
         report->skipped_reason = "no_candidates";
         GPU_DEBUG_LOG << report->summary() << std::endl;

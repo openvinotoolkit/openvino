@@ -326,9 +326,8 @@ public:
     void run(program& p) override;
 };
 
-// P2-a (G+): decides, for one actual restriction insertion `x.add_memory_dependency(y)` done by an in-order oooq pass, whether the insertion is
-// replaced by the lifetime based restrictions of inorder_lifetime_memory_dependencies. S2 only provides the plumbing: no implementation exists
-// yet and every pass is constructed with nullptr (behaviour identical to before).
+// Decides, for one actual restriction insertion `x.add_memory_dependency(y)` done by an in-order oooq pass, whether the insertion is skipped
+// (the interval pool of unified_pool judges the pair instead). Passes are constructed with nullptr outside unified_active programs.
 struct inorder_leaf_filter {
     virtual ~inorder_leaf_filter() = default;
     virtual bool skip_insert(const program_node& x, const program_node& y) const = 0;
@@ -578,25 +577,6 @@ private:
     oooq_pair_pruner* m_pruner = nullptr;
 };
 
-class class_lifetimes;
-
-// P2-a (G+) S4: materializes the interval overlap of eligible alias classes as restrictions (class x class and class x node point, both
-// directions, directly on the nodes). Only meaningful together with the leaf filter of the oooq pass built from the same class_lifetimes.
-class inorder_lifetime_memory_dependencies : public base_pass {
-public:
-    explicit inorder_lifetime_memory_dependencies(const class_lifetimes& lt, size_t* added_beyond_g = nullptr)
-        : base_pass("inorder_lifetime_memory_dependencies"), m_lt(lt), m_added(added_beyond_g) {}
-    void run(program& p) override;
-
-private:
-    const class_lifetimes& m_lt;
-    size_t* m_added;
-};
-
-// The leaf filter: skip the oooq insertion (x, y) iff both nodes are eligible and no output class of x equals one of y (C1: same-class pairs
-// keep oooq). Lifetime of the returned object: until the oooq pass has run.
-std::unique_ptr<inorder_leaf_filter> make_inorder_leaf_filter(const class_lifetimes& lt);
-
 class storage_graph;
 // UIA-4: the leaf filter of the interval pool (unified_active(p)): same skip rule as above, with eligibility and classes taken from the
 // storage_graph. See fallback_boundary_memory_dependencies.cpp. Lifetime of the returned object: until the oooq pass has run.
@@ -649,7 +629,7 @@ public:
 // upgrades. Runs at the very end of post_optimize_graph, outside the dry_run gate, for every program (internal and body included).
 //
 // Phase 1a (resolve_inplace_conflicts, design 17): after the F5 structural downgrade the same pass plans (alias_validation.h, pure over
-// war_safe + exec_axis) and applies the WAR downgrade of the surviving oneDNN sum writers. Switch: enable_inplace_conflict_resolution.
+// war_safe + exec_axis) and applies the WAR downgrade of the surviving oneDNN sum writers.
 struct inplace_conflict_plan;
 struct inplace_conflict_report;
 class refreeze_onednn_inplace_post_ops : public base_pass {

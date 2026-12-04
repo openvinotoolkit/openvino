@@ -875,32 +875,18 @@ void program::prepare_memory_dependencies() {
     // P2-a S2: moved in front of oooq (the analysis neither reads nor writes restrictions); still built exactly once per call and NOT guarded:
     // an exception keeps its HEAD semantics (compilation fails).
     _alias_analysis = std::make_unique<alias_analysis>(alias_analysis::build(*this));
-    // P2-a (G+): gate. With the switch off this is one boolean test and oooq runs with a null filter (HEAD behaviour). With the gate open the
-    // eligible nodes' oooq entries are replaced by the interval based restrictions of inorder_lifetime_memory_dependencies (design 19 3.3).
-    std::optional<class_lifetimes> lifetimes;
     std::unique_ptr<inorder_leaf_filter> leaf_filter;
     std::unique_ptr<oooq_pair_pruner> oooq_pruner;  // dev3: unified_pool only
     // UIA-4: with unified_active the memory pool judges the lifetimes of eligible tensors by interval; the oooq closure only keeps the entries that
-    // involve an ineligible node (fallback boundary). The two P2-a mechanisms are mutually exclusive with it (finalize forces the P2-a switch off).
+    // involve an ineligible node (fallback boundary).
     const bool unified_pool_active = _storage_graph != nullptr && _storage_graph->unified_active();
     if (unified_pool_active) {
-        OPENVINO_ASSERT(!_config.get_enable_inorder_lifetime_restrictions(), "[GPU] UIA-4: unified_pool and enable_inorder_lifetime_restrictions are mutually exclusive");
         leaf_filter = make_unified_leaf_filter(*this, *_storage_graph);
         oooq_pruner = make_unified_oooq_pair_pruner(*_storage_graph);
         GPU_DEBUG_LOG << "[UIA-4] unified_active: interval pool authoritative, oooq restricted to the fallback boundary" << std::endl;
     } else if (_config.get_memory_optimization_mode() == ov::intel_gpu::MemoryOptMode::unified_pool) {
         GPU_DEBUG_LOG << "[UIA-4] memory_optimization_mode=unified_pool requested but not active for this program (needs an in-order OCL queue, a plain "
                          "program and a valid execution axis): legacy restriction rules" << std::endl;
-    }
-    if (!unified_pool_active && _config.get_enable_inorder_lifetime_restrictions()) {
-        const auto axis = _exec_axis ? *_exec_axis : exec_axis::build(*this);
-        const auto gate = evaluate_inorder_lifetime_gate(*this, axis);
-        if (!gate.open) {
-            GPU_DEBUG_LOG << "inorder_lifetime_restrictions ignored: " << gate.reason << std::endl;
-        } else {
-            lifetimes.emplace(class_lifetimes::build(*this, *_alias_analysis, axis));
-            leaf_filter = make_inorder_leaf_filter(*lifetimes);
-        }
     }
 #ifndef NDEBUG
     // UIA-4 A2 (Debug): trial run of oooq with a filter that skips and records every insertion. It writes no restriction (insert_edge is the only
@@ -922,27 +908,20 @@ void program::prepare_memory_dependencies() {
         verify_fallback_boundary_superset(*_storage_graph, *oooq_recorder);
     }
 #endif
-    if (lifetimes) {
-        size_t added_beyond_g = 0;
-        apply_opt_pass<inorder_lifetime_memory_dependencies>(*lifetimes, &added_beyond_g);
-        GPU_DEBUG_LOG << "inorder_lifetime_restrictions gate open: added_beyond_g " << added_beyond_g << std::endl;
-        GPU_DEBUG_LOG << "inorder_lifetime_restrictions census: " << lifetimes_census(*this, *_alias_analysis, *lifetimes) << std::endl;
-    }
     GPU_DEBUG_LOG << "[prepare_memory_dependencies] restriction_entries " << [this]() {
         size_t n = 0;
         for (const auto* node : get_processing_order()) {
             n += node->get_memory_dependencies().size();
         }
         return n;
-    }() << " inorder_lifetime=" << (lifetimes ? "on" : "off") << " unified_pool=" << (unified_pool_active ? "on" : "off") << std::endl;
+    }() << " unified_pool=" << (unified_pool_active ? "on" : "off") << std::endl;
     if (oooq_gate_s0) {
         oooq_gate_shadow::finish(*this, std::move(oooq_gate_s0), _alias_analysis.get());
     }
 #ifdef INPLACE_CONFLICT_DEBUG_CHECKS
     // Phase 1a D6 (Debug): after refreeze_onednn_inplace_post_ops every surviving oneDNN sum writer is war-Safe on the final graph (design 17
     // §3.2 I-1a-1; lemma 1: the graph does not change between the pass and this point). Covers onednn_sum and onednn_mul.
-    if (_config.get_enable_inplace_conflict_resolution() && _config.get_queue_type() == QueueTypes::in_order && !is_internal_program() &&
-        !is_body_program() && _alias_analysis) {
+    if (_config.get_queue_type() == QueueTypes::in_order && !is_internal_program() && !is_body_program() && _alias_analysis) {
         const auto axis = _exec_axis ? *_exec_axis : exec_axis::build(*this);
         if (axis.valid()) {
             const auto unsafe = find_unsafe_surviving_inplace_writers(*_alias_analysis, axis);
@@ -956,7 +935,7 @@ void program::prepare_memory_dependencies() {
         }
     }
 #endif
-    // P1-B-S: class-level pool identity of static in-place concat holders. No-op unless enable_concat_holder_pool is set (default off).
+    // Class-level pool identity of in-place concat holders and sum roots. No-op unless memory_optimization_mode=unified_pool.
     apply_opt_pass<class_level_memory_dependencies>();
     // Phase 0.5b: shadow validation of the alias analysis. Report only: it reads the graph and the engine, writes nothing but its own
     // report, and an exception never leaves this block (B1).

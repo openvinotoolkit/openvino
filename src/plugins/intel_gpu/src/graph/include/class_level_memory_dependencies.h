@@ -56,12 +56,12 @@ enum pool_reject : uint32_t {
     rj_storage_class = 1u << 19,               // storage_graph missing / root without a storage class / storage placement is not POOL
 };
 
-// UIA-3b: memory_optimization_mode=unified_pool re-enables the class-level pool identity of the superseded P1 switches (finalize forces those
-// switches off in this mode; the mode itself is the only selector). The three predicates below are the single place that reads them.
+// UIA-3b: memory_optimization_mode=unified_pool enables the class-level pool identity (the mode itself is the only selector).
+// The three predicates below are the single place that reads it.
 bool unified_pool_mode(const ExecutionConfig& cfg);
-bool concat_pool_enabled(const ExecutionConfig& cfg);          // enable_concat_holder_pool || unified_pool
-bool dynamic_concat_pool_enabled(const ExecutionConfig& cfg);  // enable_dynamic_concat_holder_pool || unified_pool
-bool sum_pool_enabled(const ExecutionConfig& cfg);             // enable_sum_root_pool || unified_pool
+bool concat_pool_enabled(const ExecutionConfig& cfg);          // unified_pool
+bool dynamic_concat_pool_enabled(const ExecutionConfig& cfg);  // unified_pool
+bool sum_pool_enabled(const ExecutionConfig& cfg);             // unified_pool
 
 // UIA-3b unified admission gate (0 == passes; always 0 outside unified_pool). The storage_graph class of the root must exist, must not carry
 // fb_needs_interval_protection (C11, unconditional: it does not read unified_active) and must be POOL.
@@ -148,11 +148,11 @@ std::string check_b4_prime(const program& p);
 
 // =================================================================================================================================
 // P1-C-0 (design 18 sections 3.3, 3.5, 3.8): census of the oneDNN in-place sum classes. Read-only: nothing here writes a node flag, a
-// restriction set or a pool field, and the pass runs it only for diagnostics (enable_sum_root_pool).
+// restriction set or a pool field, and the pass runs it only for diagnostics (unified_pool).
 // =================================================================================================================================
 
 // Program-level predicate (single implementation for the census now and the promotion in P1-C-1). Optional `why` receives the first reason
-// that makes it false: switch_off / 1a_off / memory_pool_off / oooq / internal / body / no_report / 1a_skipped:<reason>.
+// that makes it false: switch_off / memory_pool_off / oooq / internal / body / no_report / 1a_skipped:<reason>.
 bool sum_root_pool_active(const program& p, std::string* why = nullptr);
 
 // Design 18 section 3.5 NB-4: padded sum roots are admitted only if C-16b (a pool block whose padding was dirtied) passes. P1-C-1: C-16b could not be

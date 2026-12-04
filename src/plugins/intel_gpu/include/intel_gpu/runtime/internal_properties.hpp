@@ -58,9 +58,8 @@ inline std::istream& operator>>(std::istream& is, QueueTypes& val) {
     return is;
 }
 
-// UIA-3a-i: selector of the memory optimization architecture. `legacy` keeps the P1/P2-a switches and the memory_pool restriction rules; `unified_pool` is the
-// unified in-place architecture (the old switches enable_concat_holder_pool, enable_dynamic_concat_holder_pool, enable_sum_root_pool and
-// enable_inorder_lifetime_restrictions are forced off by ExecutionConfig::finalize). Not part of the model cache key.
+// UIA-3a-i: selector of the memory optimization architecture. `legacy` keeps the memory_pool restriction rules of the base; `unified_pool` is the
+// unified in-place architecture. Not part of the model cache key.
 enum class MemoryOptMode : uint8_t {
     legacy = 0,
     unified_pool = 1,
@@ -163,13 +162,7 @@ static constexpr Property<QueueTypes, PropertyMutability::RW> queue_type{"GPU_QU
 
 static constexpr Property<bool, PropertyMutability::RW> enable_memory_pool{"GPU_ENABLE_MEMORY_POOL"};
 static constexpr Property<MemoryOptMode, PropertyMutability::RW> memory_optimization_mode{"GPU_MEMORY_OPTIMIZATION_MODE"};
-static constexpr Property<bool, PropertyMutability::RW> enable_concat_holder_pool{"GPU_ENABLE_CONCAT_HOLDER_POOL"};
-static constexpr Property<bool, PropertyMutability::RW> enable_dynamic_concat_holder_pool{"GPU_ENABLE_DYNAMIC_CONCAT_HOLDER_POOL"};
-static constexpr Property<bool, PropertyMutability::RW> enable_sum_root_pool{"GPU_ENABLE_SUM_ROOT_POOL"};
 static constexpr Property<bool, PropertyMutability::RW> enable_alias_shadow_validation{"GPU_ENABLE_ALIAS_SHADOW_VALIDATION"};
-static constexpr Property<bool, PropertyMutability::RW> enable_inplace_conflict_resolution{"GPU_ENABLE_INPLACE_CONFLICT_RESOLUTION"};
-static constexpr Property<bool, PropertyMutability::RW> enable_scatter_inplace_nocopy{"GPU_ENABLE_SCATTER_INPLACE_NOCOPY"};
-static constexpr Property<bool, PropertyMutability::RW> enable_inorder_lifetime_restrictions{"GPU_ENABLE_INORDER_LIFETIME_RESTRICTIONS"};
 static constexpr Property<bool, PropertyMutability::RW> optimize_data{"GPU_OPTIMIZE_DATA"};
 static constexpr Property<bool, PropertyMutability::RW> allow_static_input_reorder{"GPU_ALLOW_STATIC_INPUT_REORDER"};
 static constexpr Property<bool, PropertyMutability::RW> partial_build_program{"GPU_PARTIAL_BUILD"};

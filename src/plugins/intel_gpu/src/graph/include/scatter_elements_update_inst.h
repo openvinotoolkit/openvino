@@ -41,9 +41,6 @@ public:
     typed_primitive_inst(network& network, scatter_elements_update_node const& desc);
     void update_output_memory() override;
 
-    template <class Inst>
-    friend void scatter_nocopy_update_output_memory(Inst& self);
-
 private:
     void on_execute() override;
 };

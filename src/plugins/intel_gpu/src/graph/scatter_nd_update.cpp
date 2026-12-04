@@ -10,14 +10,13 @@
 
 #include "scatter_nd_base_shape_inference.hpp"
 #include "openvino/op/scatter_nd_update.hpp"
-#include "inplace_proposal_guard.h"
 #include "program_node.h"
 
 namespace cldnn {
 
 template <>
 void primitive_type_base<scatter_nd_update>::propose_inplace_bindings(program_node& node) const {
-    scatter_nocopy::propose(node, true);
+    // no in-place proposal: neither the default view proposal nor an overwrite
 }
 GPU_DEFINE_PRIMITIVE_TYPE_ID(scatter_nd_update)
 
@@ -82,7 +81,6 @@ void scatter_nd_update_inst::on_execute() {
 
 void scatter_nd_update_inst::update_output_memory() {
     if (!can_be_optimized()) {
-        scatter_nocopy_update_output_memory(*this);
         return;
     }
     if (is_output() || _impl_params->is_dynamic()) {

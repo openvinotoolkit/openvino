@@ -136,11 +136,8 @@ Graph::Graph(cldnn::BinaryInputBuffer &ib, const RemoteContextImpl::Ptr& context
 
     IstreamAttributeVisitor<cldnn::BinaryInputBuffer> visitor(ib);
     m_config.visit_attributes(visitor);
-    // P2-a P-G2: the blob was compiled with restrictions derived from the in-order execution axis. visit_attributes has just restored the
-    // compile-time values (the exported user properties are empty after finalize), so the getters return them here, before the import call's
-    // user properties are applied.
-    const bool compiled_with_inorder_lifetime = m_config.get_enable_inorder_lifetime_restrictions() &&
-                                                m_config.get_queue_type() == ov::intel_gpu::QueueTypes::in_order;
+    // visit_attributes has just restored the compile-time values (the exported user properties are empty after finalize), so the getters
+    // return them here, before the import call's user properties are applied.
     // UIA-4 N-13/N-20: same snapshot for the interval pool. The compile-time mode is authoritative on import: the restrictions in the blob are only
     // complete together with the pool intervals, which unified_active(p) derives from the mode of the program, so the import call must not change it.
     const auto compiled_mode = m_config.get_memory_optimization_mode();
@@ -150,7 +147,6 @@ Graph::Graph(cldnn::BinaryInputBuffer &ib, const RemoteContextImpl::Ptr& context
     m_config.set_user_property({ov::hint::model(std::shared_ptr<const ov::Model>(nullptr))});
     m_config.set_user_property({ov::intel_gpu::memory_optimization_mode(compiled_mode)});
     m_config.finalize(context.get(), nullptr);
-    m_compiled_with_inorder_lifetime = compiled_with_inorder_lifetime;
     m_compiled_unified_active = compiled_unified_active;
     OPENVINO_ASSERT(m_config.get_memory_optimization_mode() == compiled_mode,
                     "[GPU] The model cache was compiled with memory_optimization_mode=", compiled_mode, " but the mode was overridden on import (e.g. by an environment "
@@ -158,9 +154,6 @@ Graph::Graph(cldnn::BinaryInputBuffer &ib, const RemoteContextImpl::Ptr& context
     OPENVINO_ASSERT(!compiled_unified_active || m_config.get_queue_type() == ov::intel_gpu::QueueTypes::in_order,
                     "[GPU] The model cache was compiled with memory_optimization_mode=unified_pool for an in-order queue, but the queue type was overridden to "
                     "out-of-order on import: its memory restrictions are not valid for out-of-order execution.");
-    OPENVINO_ASSERT(!compiled_with_inorder_lifetime || m_config.get_queue_type() == ov::intel_gpu::QueueTypes::in_order,
-                    "[GPU] The model cache was compiled for an in-order queue with GPU_ENABLE_INORDER_LIFETIME_RESTRICTIONS, but the queue type was "
-                    "overridden to out-of-order on import: its memory restrictions are not valid for out-of-order execution.");
 
     auto imported_prog = std::make_shared<cldnn::program>(get_engine(), m_config);
     // Not passing MODEL_PTR through m_config because values in m_config are immutable after config finalization.
@@ -180,7 +173,6 @@ Graph::Graph(std::shared_ptr<Graph> graph, uint16_t stream_id)
         : m_context(graph->m_context)
         , m_config(graph->m_config)
         , m_stream_id(stream_id)
-        , m_compiled_with_inorder_lifetime(graph->m_compiled_with_inorder_lifetime)
         , m_compiled_unified_active(graph->m_compiled_unified_active)
         , primitiveIDs(graph->primitiveIDs)
         , inputPrimitiveIDs(graph->inputPrimitiveIDs)
@@ -261,17 +253,15 @@ void Graph::build(std::shared_ptr<cldnn::program> program) {
         m_network = std::make_shared<cldnn::network>(program, m_stream_id);
     }
 
-    // P2-a P-G2b: the restrictions of a program compiled with GPU_ENABLE_INORDER_LIFETIME_RESTRICTIONS assume that the device executes in enqueue
-    // order. The queue type of an external queue is detected from the handle and ignores the config, so check the stream that was actually
+    // P-G2b: the restrictions of a program compiled with the interval pool (unified_pool) assume that the device executes in enqueue order. The queue type of an external queue is detected from the handle and ignores the config, so check the stream that was actually
     // created (compile and import paths both end here).
     // UIA-4 N-20: (compile path: unified_pool on an in-order queue) or (import path: the snapshot).
     const bool unified_in_order = (m_config.get_memory_optimization_mode() == ov::intel_gpu::MemoryOptMode::unified_pool &&
                                    m_config.get_queue_type() == ov::intel_gpu::QueueTypes::in_order) ||
                                   m_compiled_unified_active;
-    if ((m_config.get_enable_inorder_lifetime_restrictions() && m_config.get_queue_type() == ov::intel_gpu::QueueTypes::in_order) ||
-        m_compiled_with_inorder_lifetime || unified_in_order) {
+    if (unified_in_order) {
         OPENVINO_ASSERT(m_network->get_stream().get_queue_type() == ov::intel_gpu::QueueTypes::in_order,
-                        "[GPU] GPU_ENABLE_INORDER_LIFETIME_RESTRICTIONS requires an in-order queue, but the stream uses an out-of-order queue "
+                        "[GPU] memory_optimization_mode=unified_pool requires an in-order queue, but the stream uses an out-of-order queue "
                         "(e.g. an external out-of-order queue passed through the remote context).");
     }
 

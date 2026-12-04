@@ -1155,23 +1155,21 @@ void network::build_exec_order() {
         OPENVINO_ASSERT(res.ok(), "[GPU] F9: ", res.message);
     }
 #endif
-    // P2-a G1 (all builds): the G+ lifetimes were computed at compile time on exec_axis; they are only valid if the network executes exactly
-    // in that order. Cost with the switch off: one boolean test.
+    // P2-a G1 (all builds): the lifetimes were computed at compile time on exec_axis; they are only valid if the network executes exactly
+    // in that order.
     // UIA-4: the interval pool reads the same axis (unified_active), so the same consistency check applies to it.
     const auto* storage = _program->get_storage_graph();
     const bool unified_pool_active = storage != nullptr && storage->unified_active();
-    if (_program->get_config().get_enable_inorder_lifetime_restrictions() || unified_pool_active) {
+    if (unified_pool_active) {
         const auto axis = exec_axis::build(*_program);
-        if (unified_pool_active || evaluate_inorder_lifetime_gate(*_program, axis).open) {
-            std::vector<const program_node*> order;
-            order.reserve(_exec_order.size());
-            for (const auto& inst : _exec_order) {
-                order.push_back(&inst->get_node());
-            }
-            const auto diff = axis.verify_order(order);
-            OPENVINO_ASSERT(diff.empty(), "[GPU] P2-a G1: network exec order differs from the execution axis used for in-order lifetime restrictions (", diff,
-                            "); disable enable_inorder_lifetime_restrictions / memory_optimization_mode=unified_pool or recompile the model");
+        std::vector<const program_node*> order;
+        order.reserve(_exec_order.size());
+        for (const auto& inst : _exec_order) {
+            order.push_back(&inst->get_node());
         }
+        const auto diff = axis.verify_order(order);
+        OPENVINO_ASSERT(diff.empty(), "[GPU] P2-a G1: network exec order differs from the execution axis used for in-order lifetime restrictions (", diff,
+                        "); disable memory_optimization_mode=unified_pool or recompile the model");
     }
 }
 
