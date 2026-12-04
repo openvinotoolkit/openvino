@@ -193,10 +193,11 @@ TEST_P(OVCompiledGraphImportExportTestNPU, CheckSizeOfRawBlobIfMultipleOfPageSiz
 }
 
 // NPU_EXPORT_RAW_BLOB passed at compilation time does not go through the compiled model property setter, so it is
-// checked when the compiled model is created. A weightless model needs metadata (e.g. the init blob sizes) to be
-// imported, so it cannot be exported as a raw blob and the compilation is rejected.
+// checked by the export. A weightless model needs metadata (e.g. the init blob sizes) to be imported, so it cannot be
+// exported as a raw blob.
 TEST_P(OVCompiledGraphImportExportTestNPU, ExportRawBlobSetAtCompilationOnWeightlessModelThrows) {
     ov::Core core;
+    std::stringstream sstream;
 
     auto config = configuration;
     config.emplace(ov::intel_npu::compiler_type(ov::intel_npu::CompilerType::PLUGIN));
@@ -213,9 +214,55 @@ TEST_P(OVCompiledGraphImportExportTestNPU, ExportRawBlobSetAtCompilationOnWeight
     ov::Tensor weightsTensor(ov::element::u8, ov::Shape{weightsStr.size()}, weightsStr.c_str());
     model = core.read_model(modelIR.str(), weightsTensor);
 
-    OV_EXPECT_THROW(core.compile_model(model, target_device, config),
+    ov::CompiledModel compiledModel;
+    OV_ASSERT_NO_THROW(compiledModel = core.compile_model(model, target_device, config));
+    ASSERT_TRUE(compiledModel.get_property(ov::intel_npu::export_raw_blob));
+    OV_EXPECT_THROW(compiledModel.export_model(sstream),
                     ov::Exception,
                     testing::HasSubstr("requires metadata to be exported"));
+}
+
+// A HostCompile graph is not an ELF one, so it cannot be exported as a raw blob
+TEST_P(OVCompiledGraphImportExportTestNPU, ExportRawBlobSetAtCompilationOnHostCompileModelThrows) {
+    if (ov::intel_npu::Platform::standardize(ov::test::utils::getTestPlatform()) == ov::intel_npu::Platform::NPU3720) {
+        GTEST_SKIP() << "HostCompile is not supported on NPU3720";
+    }
+
+    ov::Core core;
+    std::stringstream sstream;
+
+    auto config = configuration;
+    config.emplace(ov::intel_npu::compiler_type(ov::intel_npu::CompilerType::PLUGIN));
+    config.emplace(ov::intel_npu::compilation_mode(HostCompile_Interpreter));
+    config.emplace(ov::intel_npu::export_raw_blob(true));
+
+    auto model = createCustomNetModel();
+
+    ov::CompiledModel compiledModel;
+    OV_ASSERT_NO_THROW(compiledModel = core.compile_model(model, target_device, config));
+    ASSERT_TRUE(compiledModel.get_property(ov::intel_npu::export_raw_blob));
+    OV_EXPECT_THROW(compiledModel.export_model(sstream),
+                    ov::Exception,
+                    testing::HasSubstr("does not contain an ELF blob"));
+}
+
+// The batch size of a plugin batched model is stored in the metadata, so it cannot be exported as a raw blob
+TEST_P(OVCompiledGraphImportExportTestNPU, ExportRawBlobSetAtCompilationOnPluginBatchedModelThrows) {
+    ov::Core core;
+    std::stringstream sstream;
+
+    auto config = configuration;
+    config.emplace(ov::intel_npu::batch_mode(ov::intel_npu::BatchMode::PLUGIN));
+    config.emplace(ov::intel_npu::export_raw_blob(true));
+
+    auto model = createPluginBatchedModel(ov::Dimension(4));
+
+    ov::CompiledModel compiledModel;
+    OV_ASSERT_NO_THROW(compiledModel = core.compile_model(model, target_device, config));
+    ASSERT_TRUE(compiledModel.get_property(ov::intel_npu::export_raw_blob));
+    OV_EXPECT_THROW(compiledModel.export_model(sstream),
+                    ov::Exception,
+                    testing::HasSubstr("holds batch information that requires metadata to be exported"));
 }
 
 TEST_P(OVCompiledGraphImportExportTestNPU, SetExportRawBlobOnCompiledModel) {
@@ -316,7 +363,7 @@ TEST_P(OVCompiledGraphImportExportTestNPU, SetExportRawBlobOnHostCompileCompiled
     auto compiledModel = core.compile_model(model, target_device, config);
     OV_EXPECT_THROW(compiledModel.set_property({ov::intel_npu::export_raw_blob(true)}),
                     ov::Exception,
-                    testing::HasSubstr("Cannot enable NPU_EXPORT_RAW_BLOB"));
+                    testing::HasSubstr("does not contain an ELF blob"));
     ASSERT_FALSE(compiledModel.get_property(ov::intel_npu::export_raw_blob));
 }
 
