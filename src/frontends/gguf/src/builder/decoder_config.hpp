@@ -23,7 +23,9 @@ struct DecoderConfig {
     DecoderConfig(const DecoderParameters& parameters, const GgufWeightTable& weights);
 
     // Sets the graph's RoPE, SWA and model-contract state and configures the weight transforms.
-    void configure_graph(GraphEmitter& emitter, const GgufMetadata& metadata) const;
+    void configure_graph(GraphEmitter& emitter,
+                         const GgufMetadata& metadata,
+                         bool allow_inverse_only_hadamard = false) const;
 
     std::string arch;
     ModelContract model_contract{};
@@ -40,6 +42,10 @@ struct DecoderConfig {
     bool embedding_model = false;
     int pooling_type = 0;
     bool causal_attention = true;
+    // cls.output head scoring every token; the consumer reads the last one (pooling LAST).
+    bool classifier_head = false;
+    int classifier_outputs = 0;
+    std::vector<std::string> classifier_labels;
     bool layer_norm = false;
     bool parallel_ffn = false;
     int deepstack_layers = 0;

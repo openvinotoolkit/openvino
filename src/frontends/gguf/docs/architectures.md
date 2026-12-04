@@ -97,7 +97,9 @@ also lets the llama.cpp adapter supply resolved facts. Architecture names are di
 An explicit `batchable_recurrent` value overrides structural inference; leave it unset to infer
 batching from generic operation capabilities. All three states survive IR serialization.
 `sequence_outputs` names auxiliary decoder outputs that `AdaptToGenAI` reshapes to
-`[B,T,D]`. `component_groups` declares named groups of independently selectable models,
+`[B,T,D]`. `sequence_inputs` names auxiliary rank-3 `[B,T,D]` parameters that it
+preserves, such as a NextN draft's target hidden states.
+`component_groups` declares named groups of independently selectable models,
 the primary model of each group, its output names and its recurrent-state prefix.
 The contracts survive IR serialization; adaptation consumes them without family-name checks.
 `supports_genai_adaptation` lets a builder reject the standard decoder interface
@@ -127,6 +129,7 @@ helpers remain internal migration adapters under builder. The topology never rer
 | Sliding-window attention | `attention.sliding_window(_pattern)`, or sinks |
 | NoPE layers | `attention.rope_pattern` (per-layer boolean array or scalar) |
 | Per-layer KV heads | `attention.head_count_kv` as an array |
+| Classifier head (qwen35, MiniCPM-OCR-Jev) | `cls.output.weight` with `pooling_type` 3 (LAST) and `classifier.output_labels` |
 
 Attention output gates may provide one sigmoid value per channel or per head.
 The shared attention block reshapes per-head gates to `[B,T,H,1]` and broadcasts
@@ -141,6 +144,14 @@ This deliberately corrects the inverted fallback in unpatched llama.cpp, which d
 divisor to `256 / embedding_length`. The llama.cpp branch used by frontend validation carries
 the same correction; `minicpm-default.npz` captures its CPU logits without the metadata key.
 Files with an explicit `logit_scale` retain its value.
+
+In `qwen35`, as in llama.cpp, a `cls.output.weight` (optional `cls.output.bias`) replaces the LM head
+with class scores for every token (the `classifier_head` family policy). The decoder stays causal and
+stateful, and the last layer keeps all rows, so a sequence-classification consumer can pool the last
+attended token. The file must use LAST pooling and name every head row in `classifier.output_labels`;
+`embedding_length_out`, when present, must match. Other `cls.output` uses, such as embedding
+projections, are rejected. The builder records `num_labels` and `id2label` in the model rt_info
+`gguf_classifier`, mirroring `config.json`. Other architectures keep their LM head.
 
 Per-layer variation goes through `DecoderConfig` accessors, not inline ternaries in `build_layer()`:
 `layer_is_swa`, `layer_is_moe`, `layer_head_size`, `layer_n_head_kv`, `layer_kq_scale`,
@@ -166,6 +177,9 @@ Do not add `DecoderConfig` flags for non-decoder families such as encoders; writ
 Implement `ModelBuilder::build()` with a `GgufGraphContext`. `BuildContext` borrows metadata and
 weights for the synchronous factory/build call; a builder may copy it but must not use it afterward.
 The returned graph retains weight storage.
+`BuildContext::component` contains the component selected when conversion runs. A custom builder
+that handles the requested component must call `GgufGraphContext::acknowledge_component()`; otherwise
+the frontend rejects the graph rather than silently treating it as the target model.
 
 - Scalar getters `get_int`, `get_float`, `get_bool`, `get_str` return `std::optional`; use
   `value_or` only for defaults present in the reference. Array getters return typed vectors.
