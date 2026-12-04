@@ -133,8 +133,59 @@ const auto params = std::vector<ConvertBGMToCompressedParams>{
     {ov::element::u4, true, ov::PartialShape{-1, 10, 512}, ov::Shape{32, 5, 4, 128}, ov::Shape{32, 5, 4, 1}, {10, 8}},
     // grouped with output channel 1
     {ov::element::u4, true, ov::PartialShape{-1, 10, 512}, ov::Shape{32, 1, 4, 128}, ov::Shape{32, 1, 4, 1}, {10, 8}},
+    // single expert keeps the expert axis
+    {ov::element::u4, false, ov::PartialShape{1, 10, 64}, ov::Shape{1, 8, 64}, ov::Shape{1, 8, 1}, {10, 1}},
+    {ov::element::u4, true, ov::PartialShape{1, 10, 64}, ov::Shape{1, 8, 2, 32}, ov::Shape{1, 8, 2, 1}, {10, 1}},
+};
+
+// Graphs whose decompression constants cannot be folded without changing the result must stay untouched.
+struct NotConvertedBGMParams {
+    ov::PartialShape in_shape;
+    ov::Shape wei_shape;
+    ov::Shape scale_shape;
+    ov::Shape zp_shape;
+    std::vector<int64_t> reshape_dims;
+    ov::Shape index_shape;
+};
+
+class ConvertBGMToCompressedNegative : public testing::WithParamInterface<NotConvertedBGMParams>,
+                                       public TransformationTestsF {};
+
+TEST_P(ConvertBGMToCompressedNegative, NotConverted) {
+    const auto& p = GetParam();
+    manager.register_pass<ConvertGatherMatmulToGatherMatmulCompressed>(std::vector<ov::element::Type>{ov::element::f32},
+                                                                       std::vector<ov::element::Type>{ov::element::u4});
+
+    auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, p.in_shape);
+    auto weights_const = ov::op::v0::Constant::create(ov::element::u4, p.wei_shape, {1});
+    auto wei_convert = std::make_shared<ov::op::v0::Convert>(weights_const, ov::element::f32);
+    auto zp_const = ov::op::v0::Constant::create(ov::element::u4, p.zp_shape, {1});
+    auto zp_convert = std::make_shared<ov::op::v0::Convert>(zp_const, ov::element::f32);
+    auto wei_zp = std::make_shared<ov::op::v1::Subtract>(wei_convert, zp_convert);
+    auto scale_const = ov::op::v0::Constant::create(ov::element::f32, p.scale_shape, {1});
+    auto wei_scale = std::make_shared<ov::op::v1::Multiply>(wei_zp, scale_const);
+    auto reshape_pattern =
+        ov::op::v0::Constant::create(ov::element::i64, ov::Shape{p.reshape_dims.size()}, p.reshape_dims);
+    auto wei_reshape = std::make_shared<ov::op::v1::Reshape>(wei_scale, reshape_pattern, false);
+    auto index = ov::op::v0::Constant::create(ov::element::i32, p.index_shape, {0});
+    auto bgm = std::make_shared<ov::op::internal::GatherMatmul>(input, wei_reshape, index);
+    model = std::make_shared<ov::Model>(ov::OutputVector{bgm}, ov::ParameterVector{input});
+}
+
+const auto not_converted_params = std::vector<NotConvertedBGMParams>{
+    // reshape regroups experts and channels: [2, 8, 2, 32] -> [4, 4, 64]
+    {ov::PartialShape{2, 10, 64}, {2, 8, 2, 32}, {2, 8, 2, 1}, {2, 8, 2, 1}, {4, 4, 64}, {10, 2}},
+    // zero-points broadcast over groups while scales broadcast within a group
+    {ov::PartialShape{2, 10, 1024}, {2, 8, 32, 32}, {2, 8, 32, 1}, {2, 8, 1, 32}, {2, 8, 1024}, {10, 2}},
+    // weights shared by all experts and broadcast by per-expert scales
+    {ov::PartialShape{2, 10, 64}, {1, 8, 2, 32}, {2, 8, 2, 1}, {1, 8, 2, 1}, {2, 8, 64}, {10, 2}},
+    // lower-rank zero-points broadcast right-aligned against the grouped weights
+    {ov::PartialShape{2, 10, 64}, {2, 8, 2, 32}, {2, 8, 2, 1}, {8, 2, 1}, {2, 8, 64}, {10, 2}},
 };
 
 }  // namespace
 
 INSTANTIATE_TEST_SUITE_P(TransformationTests, ConvertBGMToCompressed, ::testing::ValuesIn(params));
+INSTANTIATE_TEST_SUITE_P(TransformationTests,
+                         ConvertBGMToCompressedNegative,
+                         ::testing::ValuesIn(not_converted_params));

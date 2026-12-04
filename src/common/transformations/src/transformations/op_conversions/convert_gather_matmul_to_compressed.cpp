@@ -12,6 +12,7 @@
 #include "openvino/core/graph_util.hpp"
 #include "openvino/core/node_vector.hpp"
 #include "openvino/core/rt_info.hpp"
+#include "openvino/core/shape.hpp"
 #include "openvino/core/type.hpp"
 #include "openvino/core/type/element_type.hpp"
 #include "openvino/pass/matcher_pass.hpp"
@@ -49,9 +50,39 @@ ov::pass::ConvertGatherMatmulToGatherMatmulCompressed::ConvertGatherMatmulToGath
 
         bool has_transpose = weights_block->get_anchor("transpose", pattern_map).has_value();
         const auto& weights_shape = bgm->get_input_shape(1);
-        bool batched_weights = weights_shape.size() == 3 && weights_shape[0] > 1;
+        // GatherMatmulCompressed needs [n_experts, N, K] weights, so keep the expert axis even for a single expert.
+        bool batched_weights = weights_shape.size() == 3;
         auto scale_shape = weights_block->get_anchor("mul_const", pattern_map).value().get_shape();
         bool grouped = scale_shape.size() == weights_shape.size() + 1;
+
+        // process_compressed_weights() folds the trailing [n_groups, group_size] axes of every decompression
+        // constant into one axis. Skip graphs where that fold is impossible or changes the broadcast semantics.
+        const size_t final_rank = batched_weights ? 3 : 2;
+        const auto& wei_const_shape = weights_block->get_anchor("weights", pattern_map).value().get_shape();
+        auto can_fold = [&](const ov::Shape& shape) {
+            if (ov::shape_size(shape) == 1) {
+                return true;
+            }
+            // A lower-rank constant broadcasts right-aligned against the grouped weights; folding would lose that.
+            if (grouped && shape.size() != wei_const_shape.size()) {
+                return false;
+            }
+            if (shape.size() <= final_rank) {
+                return true;
+            }
+            if (shape.size() != final_rank + 1) {
+                return false;
+            }
+            if (!grouped) {
+                return true;
+            }
+            const size_t groups_axis = shape.size() - (has_transpose ? 3 : 2);
+            return shape[groups_axis + 1] == 1 || shape[groups_axis] == wei_const_shape[groups_axis];
+        };
+        const auto zp_const = weights_block->get_anchor("sub_const", pattern_map);
+        if (!can_fold(wei_const_shape) || !can_fold(scale_shape) || (zp_const && !can_fold(zp_const->get_shape()))) {
+            return false;
+        }
 
         ov::NodeVector result_nodes;
         const auto [bgm_input_b, bgm_input_scale, bgm_input_zp] =
@@ -62,6 +93,12 @@ ov::pass::ConvertGatherMatmulToGatherMatmulCompressed::ConvertGatherMatmulToGath
                                                                                                   grouped,
                                                                                                   batched_weights,
                                                                                                   result_nodes);
+
+        // A Reshape that regroups experts or channels, or weights broadcast across experts, match the pattern too;
+        // the folded weights must have exactly the original [n_experts, N, K] shape.
+        if (bgm_input_b->get_output_shape(0) != weights_shape) {
+            return false;
+        }
 
         auto new_bgm = std::make_shared<GatherMatmulCompressed>(pattern_map.at(activation),
                                                                 bgm_input_b,

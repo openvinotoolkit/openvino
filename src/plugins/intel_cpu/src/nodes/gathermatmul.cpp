@@ -149,9 +149,8 @@ bool GatherMatmul::isSupportedCompressedOperation([[maybe_unused]] const std::sh
         if (config.fcDynamicQuantizationGroupSize != std::numeric_limits<uint64_t>::max()) {
             return false;
         }
-        // scales are mandatory.
-        if (op->get_input_size() <= WEIGHT_SCALES ||
-            op->input(WEIGHT_SCALES).get_element_type() == ov::element::dynamic) {
+        // scales are mandatory, and the KleidiAI executor reads them as f32.
+        if (op->get_input_size() <= WEIGHT_SCALES || op->input(WEIGHT_SCALES).get_element_type() != ov::element::f32) {
             return false;
         }
         const auto& weightsShape = op->input(WEIGHTS).get_shape();
@@ -164,13 +163,17 @@ bool GatherMatmul::isSupportedCompressedOperation([[maybe_unused]] const std::sh
         const size_t numGroups = shape_size(ov::Shape(scalesShape.begin() + 2, scalesShape.end()));
         const bool isChannelWise = numGroups == 1;
         // Same geometry the KleidiAI group kernels assert on (group size multiple of 32).
-        const bool hasValidGroupGeometry = IC % G == 0 && IC / G >= 4 && OC != 1 && (IC / G) % 32 == 0;
+        const bool hasValidGroupGeometry = IC % G == 0 && OC != 1 && (IC / G) % 32 == 0;
         // The executor treats scales as [N, numGroups] contiguous groups along K, so the group count must match G.
         const bool isGroupWise = !isChannelWise && numGroups == G && hasValidGroupGeometry;
         if (!isChannelWise && !isGroupWise) {
             return false;
         }
         const auto weightsType = op->input(WEIGHTS).get_element_type();
+        // KleidiAI packs 4-bit rows as whole bytes and experts are split at byte granularity, so K must be even.
+        if (weightsType.bitwidth() == 4 && weightsShape[2] % 2 != 0) {
+            return false;
+        }
         // KleidiAI implements INT8 only with channel-wise scales.
         if (weightsType == ov::element::i8 && !isChannelWise) {
             return false;
