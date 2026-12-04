@@ -4,8 +4,6 @@
 
 #include "nodes/executors/dnnl/dnnl_matmul_batch_fold.hpp"
 
-#include <oneapi/dnnl/dnnl_types.h>
-
 #include <algorithm>
 #include <common/memory_desc.hpp>
 #include <cstddef>
@@ -35,7 +33,7 @@ bool isPlainStrided(const memory::desc& md) {
     }
     const auto dims = md.get_dims();
     return std::all_of(dims.begin(), dims.end(), [](const memory::dim dim) {
-        return dim > 0 && dim != DNNL_RUNTIME_DIM_VAL;
+        return dim > 0;
     });
 }
 
@@ -138,31 +136,25 @@ std::optional<MatMulBatchFold> foldMatMulBatchDims(const memory::desc& src,
     }
 
     // Fold trailing src-only axes into M. src is [..., M, K], so they must step over M without a gap (and over
-    // nothing else); same for dst [..., M, N].
+    // nothing else); same for dst [..., M, N]. A transposed src is [..., K, M], so its M is not the outer dimension.
+    // When the axes cannot fold into M but form the whole batch, they merge into one batch axis that the weights
+    // broadcast over, which oneDNN takes.
     std::vector<size_t> foldIntoM;
     if (!groups.empty() && groups.back().cls == BatchClass::SrcOnly) {
-        if (transposeA) {
-            return std::nullopt;
-        }
-        foldIntoM = groups.back().axes;
+        const auto& axes = groups.back().axes;
         const auto mAxis = rank - 2;
-        if (!isContiguousRun(srcDims, srcStrides, foldIntoM, mAxis) ||
-            !isContiguousRun(dstDims, dstStrides, foldIntoM, mAxis)) {
-            return std::nullopt;
+        if (!transposeA && isContiguousRun(srcDims, srcStrides, axes, mAxis) &&
+            isContiguousRun(dstDims, dstStrides, axes, mAxis)) {
+            foldIntoM = axes;
+            groups.pop_back();
         }
-        groups.pop_back();
     }
 
-    // What remains must merge into a single batch axis.
-    for (const auto& group : groups) {
-        if (group.cls != groups.front().cls) {
-            return std::nullopt;
-        }
+    // What remains must merge into a single batch axis: one group, as consecutive groups differ in class.
+    if (groups.size() > 1) {
+        return std::nullopt;
     }
-    std::vector<size_t> batchAxes;
-    for (const auto& group : groups) {
-        batchAxes.insert(batchAxes.end(), group.axes.begin(), group.axes.end());
-    }
+    const auto batchAxes = groups.empty() ? std::vector<size_t>{} : groups.front().axes;
     if (!isContiguousRun(srcDims, srcStrides, batchAxes) || !isContiguousRun(weiDims, weiStrides, batchAxes) ||
         !isContiguousRun(dstDims, dstStrides, batchAxes)) {
         return std::nullopt;

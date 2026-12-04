@@ -28,6 +28,9 @@ struct DnnlShapeAgnosticData {
     impl_desc_type m_implType;
     // A descriptor selected for an executor with static shapes.
     dnnl::primitive_desc m_preselectedPrimitive;
+    // MatMul only: whether m_implType was chosen on descriptors with folded batch dimensions (see foldBatchDims in
+    // dnnl_matmul_primitive.cpp)
+    bool m_batchFolded = false;
 };
 
 using DnnlShapeAgnosticDataPtr = std::shared_ptr<DnnlShapeAgnosticData>;
