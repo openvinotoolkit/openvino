@@ -13,12 +13,12 @@
 #include "common/utils.hpp"
 #include "common_test_utils/subgraph_builders/conv_pool_relu.hpp"
 #include "common_test_utils/test_assertions.hpp"
-#include "intel_npu/common/npu.hpp"
+#include "intel_npu/common/icompiled_model.hpp"
 #include "openvino/runtime/core.hpp"
 #include "openvino/runtime/intel_npu/properties.hpp"
 #include "openvino/runtime/properties.hpp"
 #include "shared_test_classes/base/ov_behavior_test_utils.hpp"
-#include "zero_backend.hpp"
+#include "backend.hpp"
 
 namespace ov {
 namespace test {
@@ -43,7 +43,7 @@ public:
 
         model = ov::test::utils::make_conv_pool_relu();
 
-        auto backend = std::make_shared<::intel_npu::ZeroEngineBackend>();
+        auto backend = std::make_shared<::intel_npu::NpuBackend>();
         _supported = backend->getDriver()->isContextExtSupported();
 
         // ov::Core::set_property only reaches the plugin once the plugin has been instantiated, otherwise the value is

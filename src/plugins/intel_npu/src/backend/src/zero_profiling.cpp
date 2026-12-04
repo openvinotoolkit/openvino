@@ -10,7 +10,6 @@
 #include "intel_npu/profiling.hpp"
 #include "intel_npu/utils/zero/zero_api.hpp"
 #include "intel_npu/utils/zero/zero_utils.hpp"
-#include "zero_profiling.hpp"
 
 namespace intel_npu {
 namespace zeroProfiling {

@@ -9,11 +9,11 @@
 #include "common/npu_test_env_cfg.hpp"
 #include "common/utils.hpp"
 #include "common_test_utils/subgraph_builders/multi_single_conv.hpp"
-#include "intel_npu/common/npu.hpp"
+#include "intel_npu/common/icompiled_model.hpp"
 #include "intel_npu/npu_private_properties.hpp"
 #include "openvino/runtime/intel_npu/properties.hpp"
 #include "shared_test_classes/base/ov_behavior_test_utils.hpp"
-#include "zero_backend.hpp"
+#include "backend.hpp"
 
 namespace ov {
 namespace test {
@@ -59,7 +59,7 @@ protected:
 };
 
 TEST_P(CrossCompilationNPU, CrossCompilationTest) {
-    auto backend = std::make_shared<::intel_npu::ZeroEngineBackend>();
+    auto backend = std::make_shared<::intel_npu::NpuBackend>();
     auto device_platform = backend->getDevice()->getName();
     auto target_platform = config[ov::intel_npu::platform.name()].as<std::string>();
 
@@ -85,7 +85,7 @@ TEST_P(CrossCompilationNPU, CrossCompilationTest) {
 }
 
 TEST_P(CrossCompilationNPU, OnlineCompilationTest) {
-    auto backend = std::make_shared<::intel_npu::ZeroEngineBackend>();
+    auto backend = std::make_shared<::intel_npu::NpuBackend>();
     auto device_platform = backend->getDevice()->getName();
     auto target_platform = config[ov::intel_npu::platform.name()].as<std::string>();
 

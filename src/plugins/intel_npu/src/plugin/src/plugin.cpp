@@ -10,7 +10,7 @@
 #include "blob_format_importers.hpp"
 #include "compiled_model.hpp"
 #include "intel_npu/common/compiler_adapter_factory.hpp"
-#include "intel_npu/common/device_helpers.hpp"
+#include "device_helpers.hpp"
 #include "intel_npu/common/icompiler_adapter.hpp"
 #include "intel_npu/common/igraph.hpp"
 #include "intel_npu/common/itt.hpp"
@@ -182,10 +182,12 @@ Plugin::Plugin() : _logger("NPUPlugin", Logger::global().level()) {
     // backend registry shall be created after configs are updated
     _backendsRegistry = std::make_unique<BackendsRegistry>();
     _backend = _backendsRegistry->getEngineBackend();
-    _inferRequestFactory = _backendsRegistry->getInferRequestFactory();
     const auto optionSupportCache = std::make_shared<OptionSupportCache>();
     _compilerAdapterFactory =
-        std::make_shared<const CompilerAdapterFactory>(_backend, vcl_functions_provider(), optionSupportCache);
+        std::make_shared<const CompilerAdapterFactory>(_backend ? _backend->getDevice() : nullptr,
+                                                           _backend ? _backend->getContext() : nullptr,
+                                                           vcl_functions_provider(),
+                                                           optionSupportCache);
 
     register_options(_backend, *options);
     if (_backend) {
@@ -514,8 +516,7 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
         compiledModel = std::make_shared<CompiledModel>(model,
                                                         shared_from_this(),
                                                         device,
-                                                        utils::driverOf(_backend),
-                                                        _inferRequestFactory,
+                                                        _backend ? asZeroContext(_backend->getContext()) : nullptr,
                                                         graph,
                                                         localConfig,
                                                         unknownProperties,
@@ -639,8 +640,7 @@ std::shared_ptr<ov::ICompiledModel> Plugin::import_model(BlobSource& blobSource,
     return std::make_shared<CompiledModel>(blobFormatImporter->create_dummy_model(),
                                            shared_from_this(),
                                            device,
-                                           utils::driverOf(_backend),
-                                           _inferRequestFactory,
+                                           _backend ? asZeroContext(_backend->getContext()) : nullptr,
                                            graph,
                                            blobFormatImporter->get_config(),
                                            unknownProperties,

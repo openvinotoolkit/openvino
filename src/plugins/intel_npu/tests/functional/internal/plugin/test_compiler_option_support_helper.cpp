@@ -18,12 +18,12 @@
 #include "functional_test_utils/ov_plugin_cache.hpp"
 #include "intel_npu/common/compiler_adapter_factory.hpp"
 #include "intel_npu/common/icompiler_adapter.hpp"
-#include "intel_npu/common/npu.hpp"
+#include "intel_npu/common/icompiled_model.hpp"
 #include "intel_npu/utils/vcl/vcl_api.hpp"
 #include "openvino/core/any.hpp"
 #include "openvino/runtime/intel_npu/properties.hpp"
 #include "shared_test_classes/base/ov_behavior_test_utils.hpp"
-#include "zero_backend.hpp"
+#include "backend.hpp"
 
 namespace ov {
 namespace test {
@@ -75,14 +75,14 @@ protected:
         OVPluginTestBase::SetUp();
 
         compilerType = GetParam();
-        backend = ov::SoPtr<IEngineBackend>(std::make_shared<ZeroEngineBackend>());
+        backend = ov::SoPtr<IEngineBackend>(std::make_shared<NpuBackend>());
         optionSupportCache = std::make_shared<OptionSupportCache>();
         const auto loader = std::make_shared<VCLLoader>();
         vclFunctionsProvider = [loader] {
             return loader->sharedFunctions();
         };
         helper = std::make_unique<CompilerOptionSupportHelper>(
-            std::make_shared<const CompilerAdapterFactory>(backend, vclFunctionsProvider, optionSupportCache));
+            std::make_shared<const CompilerAdapterFactory>(backend ? backend->getDevice() : nullptr, backend ? backend->getContext() : nullptr, vclFunctionsProvider, optionSupportCache));
     }
 
     void TearDown() override {
@@ -238,7 +238,7 @@ TEST_P(CompilerOptionSupportHelperFunctionalTests, ProbesCompilerDirectlyForOpti
 TEST_P(CompilerOptionSupportHelperFunctionalTests, BatchModeSupportMatchesDirectCompilerProbe) {
     const std::string batchModeOption = ov::intel_npu::batch_mode.name();
 
-    const CompilerAdapterFactory factory{backend, vclFunctionsProvider};
+    const CompilerAdapterFactory factory{backend ? backend->getDevice() : nullptr, backend ? backend->getContext() : nullptr, vclFunctionsProvider};
     auto adapterCompilerType = compilerType;
     std::unique_ptr<ICompilerAdapter> compilerAdapter;
     OV_ASSERT_NO_THROW(compilerAdapter = factory.getCompiler(adapterCompilerType, ""));
@@ -335,10 +335,11 @@ protected:
 
         // The compiler-in-plugin key of this test needs the real VCL entry points.
         const auto loader = std::make_shared<VCLLoader>();
-        backend = ov::SoPtr<IEngineBackend>(std::make_shared<ZeroEngineBackend>());
+        backend = ov::SoPtr<IEngineBackend>(std::make_shared<NpuBackend>());
         optionSupportCache = std::make_shared<OptionSupportCache>();
         helper = std::make_unique<CompilerOptionSupportHelper>(std::make_shared<const CompilerAdapterFactory>(
-            backend,
+            backend ? backend->getDevice() : nullptr,
+            backend ? backend->getContext() : nullptr,
             [loader] {
                 return loader->sharedFunctions();
             },

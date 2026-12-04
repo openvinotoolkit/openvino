@@ -9,6 +9,7 @@
 #include <memory>
 #include <utility>
 
+#include "iengine_backend.hpp"
 #include "openvino/core/except.hpp"
 
 namespace {
@@ -24,7 +25,8 @@ struct CompilerOptionSupportTestContext {
 CompilerOptionSupportTestContext makeContext(
     const ov::SoPtr<::intel_npu::IEngineBackend>& backend = ov::SoPtr<::intel_npu::IEngineBackend>{nullptr}) {
     auto cache = std::make_shared<::intel_npu::OptionSupportCache>();
-    auto factory = std::make_shared<const ::intel_npu::CompilerAdapterFactory>(backend,
+    auto factory = std::make_shared<const ::intel_npu::CompilerAdapterFactory>(backend ? backend->getDevice() : nullptr,
+                                                                               backend ? backend->getContext() : nullptr,
                                                                                ::intel_npu::VCLFunctionTableProvider{},
                                                                                cache);
     auto helper = std::make_unique<::intel_npu::CompilerOptionSupportHelper>(factory);
@@ -103,7 +105,8 @@ TEST(CompilerOptionSupportHelperTests, DriverLookupWithoutDeviceThrowsWhenFactor
     auto backend = std::make_shared<MockEngineBackendNoDevice>();
     ov::SoPtr<::intel_npu::IEngineBackend> backendPtr(backend);
     const auto factory =
-        std::make_shared<const ::intel_npu::CompilerAdapterFactory>(backendPtr,
+        std::make_shared<const ::intel_npu::CompilerAdapterFactory>(backendPtr->getDevice(),
+                                                                    backendPtr->getContext(),
                                                                     ::intel_npu::VCLFunctionTableProvider{},
                                                                     nullptr);
     ::intel_npu::CompilerOptionSupportHelper helper(factory);

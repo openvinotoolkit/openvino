@@ -84,6 +84,21 @@ void MemRefType::set(const void* arg, int64_t offset, std::shared_ptr<ov::ITenso
     setStrides(zeroUtils::byte_strides_to_element_strides(tensor->get_strides(), tensor->get_element_type()), 1);
 }
 
+void MemRefType::set(const void* arg,
+                    int64_t offset,
+                    const std::vector<size_t>& shape,
+                    const std::vector<size_t>& elementStrides) {
+    setArg(arg);
+    setOffset(offset);
+    setSize(ov::Shape(shape));
+    if (elementStrides.empty()) {
+        // The strides cannot be known for this tensor, use the contiguous ones derived from the shape
+        updateStride();
+        return;
+    }
+    setStrides(ov::Strides(elementStrides), 1);
+}
+
 void MemRefType::updateStride() {
     // Note: NCHW layout style
     uint64_t stride = 1;

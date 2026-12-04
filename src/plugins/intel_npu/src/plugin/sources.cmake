@@ -8,29 +8,47 @@ set(SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/include/blob_format_importers.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/include/blob_source.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/include/compiler_option_support_helper.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/include/device_helpers.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/include/compiled_model.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/include/compiled_model_property_manager.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/include/executor.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/include/iengine_backend.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/include/metadata.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/include/plugin.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/include/plugin_property_manager.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/include/property_registration.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/include/remote_context.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/include/zero_host_tensor.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/include/zero_remote_tensor.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/include/transformations.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/include/backend.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/include/dynamic_infer_request.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/include/infer_request.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/include/npu_tensor.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/include/variable_state.hpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/async_infer_request.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/backends_registry.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/blob_format_importers.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/blob_source.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/compiler_option_support_helper.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/device_helpers.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/compiled_model.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/compiled_model_property_manager.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/executor.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/extension.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/iengine_backend.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/metadata.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/plugin.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/plugin_property_manager.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/remote_context.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/zero_host_tensor.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/zero_remote_tensor.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/transformations.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/backend.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/dynamic_infer_request.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/infer_request.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/npu_tensor.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/variable_state.cpp
 )
 
 set(NPUW_SOURCES

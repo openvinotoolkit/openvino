@@ -11,8 +11,8 @@
 #include "compiled_model.hpp"
 #include "infer_request_utils.hpp"  // to utilize copy_tensor_by_dim
 #include "intel_npu/config/npuw.hpp"
-#include "intel_npu/utils/zero/zero_host_tensor.hpp"
-#include "intel_npu/utils/zero/zero_remote_tensor.hpp"
+#include "zero_host_tensor.hpp"
+#include "zero_remote_tensor.hpp"
 #include "intel_npu/utils/zero/zero_utils.hpp"
 #include "logging.hpp"
 #include "moe/moe_subgraph.hpp"

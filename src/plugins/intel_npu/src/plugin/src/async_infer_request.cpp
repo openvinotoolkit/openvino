@@ -4,11 +4,11 @@
 
 #include "async_infer_request.hpp"
 
-#include "intel_npu/common/npu.hpp"
+#include "infer_request.hpp"
 
 namespace intel_npu {
 
-AsyncInferRequest::AsyncInferRequest(const std::shared_ptr<InferRequest>& inferRequest,
+AsyncInferRequest::AsyncInferRequest(const std::shared_ptr<NpuInferRequest>& inferRequest,
                                      const std::shared_ptr<ov::threading::ITaskExecutor>& requestExecutor,
                                      const std::shared_ptr<ov::threading::ITaskExecutor>& resultExecutor,
                                      const std::shared_ptr<ov::threading::ITaskExecutor>& callbackExecutor)

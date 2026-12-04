@@ -11,7 +11,7 @@
 #include "openvino/runtime/core.hpp"
 #include "openvino/runtime/intel_npu/properties.hpp"
 #include "openvino/runtime/properties.hpp"
-#include "zero_backend.hpp"
+#include "backend.hpp"
 
 using namespace ov::intel_npu;
 using namespace ov::test::utils;
@@ -117,6 +117,6 @@ TEST_F(UnavailableDeviceTests, GetDeviceNotAvailable) {
     OV_ASSERT_NO_THROW(
         core.set_property("NPU", {{ov::intel_npu::compiler_type.name(), ov::intel_npu::CompilerType::DRIVER}}));
 
-    std::shared_ptr<intel_npu::ZeroEngineBackend> backend;
-    ASSERT_ANY_THROW(backend = std::make_shared<intel_npu::ZeroEngineBackend>());
+    std::shared_ptr<intel_npu::NpuBackend> backend;
+    ASSERT_ANY_THROW(backend = std::make_shared<intel_npu::NpuBackend>());
 }

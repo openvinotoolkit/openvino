@@ -9,7 +9,8 @@
 
 #include "blob_source.hpp"
 #include "intel_npu/common/igraph.hpp"
-#include "intel_npu/common/npu.hpp"
+#include "intel_npu/common/icompiled_model.hpp"
+#include "iengine_backend.hpp"
 #include "intel_npu/config/config.hpp"
 #include "intel_npu/utils/vcl/vcl_function_table_provider.hpp"
 #include "metadata.hpp"

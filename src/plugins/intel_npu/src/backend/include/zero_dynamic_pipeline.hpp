@@ -4,7 +4,7 @@
 
 #pragma once
 
-#include "intel_npu/common/network_metadata.hpp"
+#include "intel_npu/utils/network_metadata.hpp"
 #include "intel_npu/utils/vm/mem_ref_type.hpp"
 #include "intel_npu/utils/vm/npu_vm_runtime_utils.hpp"
 #include "zero_pipeline.hpp"
@@ -110,8 +110,8 @@ public:
     DynamicPipeline(const std::shared_ptr<ZeroContext>& init_structs,
                     const std::shared_ptr<IGraph>& graph,
                     const Config& config,
-                    const std::vector<std::vector<std::shared_ptr<ZeroTensor>>>& input_tensors,
-                    const std::vector<std::shared_ptr<ZeroTensor>>& output_tensors);
+                    const std::vector<std::vector<PipelineTensor>>& input_tensors,
+                    const std::vector<PipelineTensor>& output_tensors);
 
     DynamicPipeline(const DynamicPipeline&) = delete;
     DynamicPipeline& operator=(const DynamicPipeline&) = delete;
@@ -121,20 +121,20 @@ public:
     void pull() override;
     void reset() const override;
     void update_graph_arguments(uint32_t index,
-                                const std::shared_ptr<ZeroTensor>& tensor,
-                                const std::shared_ptr<ov::ITensor>& userTensor = nullptr) override;
+                                const PipelineTensor& tensor,
+                                const std::optional<PipelineTensor>& userTensor = std::nullopt) override;
     void update_graph_arguments(uint32_t index,
-                                const std::shared_ptr<ZeroTensor>& tensor,
+                                const PipelineTensor& tensor,
                                 size_t batch_index,
-                                const std::shared_ptr<ov::ITensor>& userTensor = nullptr) override;
+                                const std::optional<PipelineTensor>& userTensor = std::nullopt) override;
 
     std::vector<ov::ProfilingInfo> get_profiling_info() const override;
 
     // Predicts VM runtime output shapes for the given input/output tensors. A nullptr tensor entry falls
     // back to the graph metadata max shape. Uses the pipeline's own graph handle and VM execution context,
     // which is the same context reused by execute_vm_runtime.
-    std::vector<ov::Shape> predict_output_shapes(const std::vector<std::shared_ptr<ov::ITensor>>& inputTensors,
-                                                 const std::vector<std::shared_ptr<ov::ITensor>>& outputTensors);
+    std::vector<ov::Shape> predict_output_shapes(const std::vector<std::optional<PipelineTensor>>& inputTensors,
+                                                 const std::vector<std::optional<PipelineTensor>>& outputTensors) override;
 
 private:
     void execute_vm_runtime(npu_vm_runtime_handle_t vmRuntime,

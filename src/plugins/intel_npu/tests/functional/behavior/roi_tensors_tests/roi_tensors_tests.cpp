@@ -10,8 +10,8 @@
 #include "common/utils.hpp"
 #include "intel_npu/config/options.hpp"
 #include "intel_npu/utils/zero/zero_init.hpp"
-#include "intel_npu/utils/zero/zero_remote_tensor.hpp"
-#include "intel_npu/utils/zero/zero_tensor.hpp"
+#include "zero_remote_tensor.hpp"
+#include "npu_tensor.hpp"
 #include "openvino/core/any.hpp"
 #include "openvino/core/node_vector.hpp"
 #include "openvino/opsets/opset8.hpp"
@@ -21,7 +21,7 @@
 #include "openvino/runtime/iremote_tensor.hpp"
 #include "openvino/runtime/make_tensor.hpp"
 #include "remote_context.hpp"
-#include "zero_backend.hpp"
+#include "backend.hpp"
 
 using CompilationParams = std::tuple<std::string,  // Device name
                                      ov::AnyMap    // Config
@@ -569,7 +569,7 @@ TEST_P(RoiTensorsTestsRun, FallbackOnMemcpyRemoteTensorFromAnotherContext) {
     std::shared_ptr<::intel_npu::ZeroContext> init_struct;
     std::shared_ptr<::intel_npu::OptionsDesc> options = std::make_shared<::intel_npu::OptionsDesc>();
     ::intel_npu::Config npu_config = ::intel_npu::Config(options);
-    std::shared_ptr<::intel_npu::IEngineBackend> engine_backend = std::make_shared<::intel_npu::ZeroEngineBackend>();
+    std::shared_ptr<::intel_npu::IEngineBackend> engine_backend = std::make_shared<::intel_npu::NpuBackend>();
     auto zero_context = std::make_shared<::intel_npu::RemoteContextImpl>(engine_backend);
     init_struct = ::intel_npu::ZeroContext::getInstance();
 
@@ -626,7 +626,7 @@ TEST_P(RoiTensorsTestsRun, FallbackOnMemcpyRemoteTensorFromAnotherContextCopyToA
     std::shared_ptr<::intel_npu::ZeroContext> init_struct;
     std::shared_ptr<::intel_npu::OptionsDesc> options = std::make_shared<::intel_npu::OptionsDesc>();
     ::intel_npu::Config npu_config = ::intel_npu::Config(options);
-    std::shared_ptr<::intel_npu::IEngineBackend> engine_backend = std::make_shared<::intel_npu::ZeroEngineBackend>();
+    std::shared_ptr<::intel_npu::IEngineBackend> engine_backend = std::make_shared<::intel_npu::NpuBackend>();
     auto zero_context = std::make_shared<::intel_npu::RemoteContextImpl>(engine_backend);
     init_struct = ::intel_npu::ZeroContext::getInstance();
 
@@ -691,7 +691,7 @@ TEST_P(RoiTensorsTestsRun, FallbackOnMemcpyRemoteTensorFromAnotherContextCopyFro
     std::shared_ptr<::intel_npu::ZeroContext> init_struct;
     std::shared_ptr<::intel_npu::OptionsDesc> options = std::make_shared<::intel_npu::OptionsDesc>();
     ::intel_npu::Config npu_config = ::intel_npu::Config(options);
-    std::shared_ptr<::intel_npu::IEngineBackend> engine_backend = std::make_shared<::intel_npu::ZeroEngineBackend>();
+    std::shared_ptr<::intel_npu::IEngineBackend> engine_backend = std::make_shared<::intel_npu::NpuBackend>();
     auto zero_context = std::make_shared<::intel_npu::RemoteContextImpl>(engine_backend);
     init_struct = ::intel_npu::ZeroContext::getInstance();
 

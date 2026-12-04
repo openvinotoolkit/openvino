@@ -14,7 +14,7 @@
 #include "driver_compiler_adapter.hpp"
 #include "graph.hpp"
 #include "intel_npu/common/compiler_adapter_factory.hpp"
-#include "intel_npu/common/device_helpers.hpp"
+#include "device_helpers.hpp"
 #include "intel_npu/config/config.hpp"
 #include "intel_npu/utils/utils.hpp"
 #include "intel_npu/utils/vcl/vcl_api.hpp"
@@ -26,8 +26,8 @@
 #include "openvino/runtime/make_tensor.hpp"
 #include "plugin_compiler_adapter.hpp"
 #include "shared_test_classes/base/ov_behavior_test_utils.hpp"
-#include "zero_backend.hpp"
-#include "zero_infer_request.hpp"
+#include "backend.hpp"
+#include "infer_request.hpp"
 
 namespace {
 [[maybe_unused]] std::shared_ptr<ov::Model> make_2_input_less_eq(const ov::Shape& input_shape = {2, 16, 16, 16}) {
@@ -193,7 +193,7 @@ TEST_P(ZeroInferRequestTests, BooleanSetTensorSetTensorsWork) {
     core->set_property(target_device, ov::intel_npu::compiler_type(npu_config->get<::intel_npu::COMPILER_TYPE>()));
     (void)core->get_property(target_device, ov::supported_properties);
 
-    auto zero_backend = std::make_shared<::intel_npu::ZeroEngineBackend>();
+    auto zero_backend = std::make_shared<::intel_npu::NpuBackend>();
     auto device = intel_npu::utils::getDeviceById(zero_backend,
                                                   ov::test::utils::getDeviceNameID(ov::test::utils::getDeviceName()));
 
@@ -226,7 +226,6 @@ TEST_P(ZeroInferRequestTests, BooleanSetTensorSetTensorsWork) {
         std::make_shared<ov::test::utils::MockPlugin>(),  // MockPlugin needed only to avoid throw for nullptr
         device,
         nullptr,
-        nullptr,
         graph,
         *npu_config,
         unknownProperties,
@@ -235,7 +234,7 @@ TEST_P(ZeroInferRequestTests, BooleanSetTensorSetTensorsWork) {
     OPENVINO_ASSERT(compiledModel->inputs()[1].get_element_type() == element_type);
 
     auto zero_infer_request =
-        std::make_shared<::intel_npu::ZeroInferRequest>(zeroInitStruct, compiledModel, *npu_config);
+        std::make_shared<::intel_npu::NpuInferRequest>(zeroInitStruct, compiledModel, *npu_config);
     auto [importMemoryBatchedTensor,
           importMemoryTensor_1,
           importMemoryTensor_2,
@@ -250,7 +249,7 @@ TEST_P(ZeroInferRequestTests, BooleanSetTensorSetTensorsWork) {
 
     auto reset_infer_cb = [this, &zero_infer_request, &compiledModel]() -> void {
         zero_infer_request =
-            std::make_shared<::intel_npu::ZeroInferRequest>(zeroInitStruct, compiledModel, *npu_config);
+            std::make_shared<::intel_npu::NpuInferRequest>(zeroInitStruct, compiledModel, *npu_config);
     };
 
     if (withWarmUpInfer) {

@@ -9,7 +9,7 @@
 #include "common/npu_test_env_cfg.hpp"
 #include "common/utils.hpp"
 #include "intel_npu/utils/zero/zero_init.hpp"
-#include "intel_npu/utils/zero/zero_remote_tensor.hpp"
+#include "zero_remote_tensor.hpp"
 #include "openvino/core/any.hpp"
 #include "openvino/opsets/opset8.hpp"
 #include "openvino/runtime/compiled_model.hpp"
@@ -18,7 +18,7 @@
 #include "openvino/runtime/make_tensor.hpp"
 #include "remote_context.hpp"
 #include "shared_test_classes/base/ov_behavior_test_utils.hpp"
-#include "zero_backend.hpp"
+#include "backend.hpp"
 
 using CompilationParams = std::tuple<std::string,  // Device name
                                      ov::AnyMap    // Config
@@ -1037,7 +1037,7 @@ TEST_P(RemoteRunTests, CheckOutputDataFromRemoteTensorFromDifferentContext) {
 
         auto init_struct = ::intel_npu::ZeroContext::getInstance();
         std::shared_ptr<::intel_npu::IEngineBackend> engine_backend =
-            std::make_shared<::intel_npu::ZeroEngineBackend>();
+            std::make_shared<::intel_npu::NpuBackend>();
         auto zero_context = std::make_shared<::intel_npu::RemoteContextImpl>(engine_backend);
         auto remote_tensor_impl = std::make_shared<::intel_npu::ZeroRemoteTensor>(zero_context,
                                                                                   init_struct,

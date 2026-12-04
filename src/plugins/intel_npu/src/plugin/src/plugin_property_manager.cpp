@@ -14,7 +14,7 @@
 
 #include "compiler_option_support_helper.hpp"
 #include "intel_npu/common/compiler_adapter_factory.hpp"
-#include "intel_npu/common/device_helpers.hpp"
+#include "device_helpers.hpp"
 #include "intel_npu/config/options.hpp"
 #include "intel_npu/utils/utils.hpp"
 #include "metadata.hpp"

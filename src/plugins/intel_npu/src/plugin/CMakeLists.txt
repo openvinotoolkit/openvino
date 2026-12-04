@@ -30,10 +30,8 @@ endif()
 
 target_link_libraries(${TARGET_NAME}
     PRIVATE
-        openvino_npu_common
         openvino::npu_zero_utils
-        openvino_npu_compiler_adapter
-        openvino_npu_level_zero_backend
+        openvino_npu_backend
 )
 
 if(NOT BUILD_SHARED_LIBS)
@@ -52,6 +50,8 @@ target_include_directories(${TARGET_NAME}
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     PRIVATE
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/>
+    PRIVATE
+        $<TARGET_PROPERTY:openvino_npu_vm_utils,INTERFACE_INCLUDE_DIRECTORIES>
 )
 
 cross_compiled_file(${TARGET_NAME}

@@ -8,10 +8,11 @@
 #include <memory>
 #include <string>
 
-#include "intel_npu/common/npu.hpp"
-#include "intel_npu/utils/zero/zero_host_tensor.hpp"
+#include "intel_npu/common/icompiled_model.hpp"
+#include "iengine_backend.hpp"
+#include "zero_host_tensor.hpp"
 #include "intel_npu/utils/zero/zero_init.hpp"
-#include "intel_npu/utils/zero/zero_remote_tensor.hpp"
+#include "zero_remote_tensor.hpp"
 #include "openvino/runtime/intel_npu/remote_properties.hpp"
 #include "openvino/runtime/iremote_context.hpp"
 

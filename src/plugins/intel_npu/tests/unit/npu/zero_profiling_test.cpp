@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "intel_npu/common/igraph.hpp"
+#include "intel_npu/utils/zero/zero_wrappers.hpp"
 #include "openvino/core/except.hpp"
 
 namespace {
@@ -23,6 +24,10 @@ ov::ProfilingInfo makeProfilingInfo(const std::string& name) {
 
 class TestGraph final : public intel_npu::IGraph {
 public:
+    intel_npu::CommandQueueDesc get_command_queue_desc() const override {
+        return {};
+    }
+
     std::optional<bool> is_profiling_blob() const override {
         return true;
     }

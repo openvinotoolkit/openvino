@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include "ze_graph_ext_wrappers.hpp"
+#include "intel_npu/utils/zero/ze_graph_metadata.hpp"
 
 #include <gtest/gtest.h>
 

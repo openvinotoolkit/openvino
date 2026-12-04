@@ -28,15 +28,15 @@ uint32_t get_graph_unique_id_or_throw(const std::shared_ptr<intel_npu::IGraph>& 
 
 namespace intel_npu {
 
-std::vector<size_t> IPipeline::get_strides(const ov::ITensor& tensor, bool reverse_order) {
-    auto element_strides = zeroUtils::byte_strides_to_element_strides(tensor.get_strides(), tensor.get_element_type());
+namespace {
 
-    if (reverse_order) {
-        std::reverse(element_strides.begin(), element_strides.end());
-    }
-
-    return element_strides;
+// The driver wants the strides of the last dimension first
+std::vector<size_t> reversed(std::vector<size_t> strides) {
+    std::reverse(strides.begin(), strides.end());
+    return strides;
 }
+
+}  // namespace
 
 IPipeline::IPipeline(const std::shared_ptr<ZeroContext>& init_structs,
                      const std::shared_ptr<IGraph>& graph,
@@ -44,7 +44,7 @@ IPipeline::IPipeline(const std::shared_ptr<ZeroContext>& init_structs,
                      const Config& config,
                      const char* logName)
     : _init_structs(init_structs),
-      _graph(asZeroGraph(graph)),
+      _graph(graph),
       _config(config),
       _batch_size(batch_size),
       _extension_version(init_structs->getZeroDriver()->getCommandQueueDdiTable().version()),
@@ -130,8 +130,8 @@ std::vector<ov::ProfilingInfo> Pipeline::get_profiling_info() const {
 Pipeline::Pipeline(const std::shared_ptr<ZeroContext>& init_structs,
                    const std::shared_ptr<IGraph>& graph,
                    const Config& config,
-                   const std::vector<std::vector<std::shared_ptr<ZeroTensor>>>& input_tensors,
-                   const std::vector<std::shared_ptr<ZeroTensor>>& output_tensors,
+                   const std::vector<std::vector<PipelineTensor>>& input_tensors,
+                   const std::vector<PipelineTensor>& output_tensors,
                    size_t batch_size)
     : IPipeline(init_structs, graph, batch_size, config, "Pipeline") {
     OV_ITT_SCOPED_TASK(itt::domains::LevelZeroBackend, "Zero_infer_request::Pipeline::Pipeline");
@@ -182,29 +182,27 @@ Pipeline::Pipeline(const std::shared_ptr<ZeroContext>& init_structs,
                 _logger.debug("Pipeline - set args for input index: %zu", io_index);
                 const auto& tensor = input_tensors.at(io_index).at(i);
 
-                if (!ov::util::can_compute_byte_strides(tensor->get_element_type(), tensor->get_shape()) ||
-                    tensor->is_continuous() || tensor->get_strides().empty()) {
-                    _graph->set_argument_value(desc.indexUsedByDriver, tensor->data());
+                if (!tensor.needsStrides()) {
+                    _graph->set_argument_value(desc.indexUsedByDriver, tensor.data);
                 } else {
                     _graph->set_argument_value_with_strides(desc.indexUsedByDriver,
-                                                            tensor->data(),
-                                                            get_strides(*tensor, true));
+                                                            tensor.data,
+                                                            reversed(tensor.elementStrides));
                 }
                 ++io_index;
                 continue;
             }
 
             const auto& tensor = input_tensors.at(io_index).at(0);
-            if (!ov::util::can_compute_byte_strides(tensor->get_element_type(), tensor->get_shape()) ||
-                tensor->is_continuous() || tensor->get_strides().empty()) {
-                _graph->set_argument_value(
-                    desc.indexUsedByDriver,
-                    static_cast<unsigned char*>(tensor->data()) + (i * tensor->get_byte_size()) / _batch_size);
+            if (!tensor.needsStrides()) {
+                _graph->set_argument_value(desc.indexUsedByDriver,
+                                           static_cast<unsigned char*>(tensor.data) +
+                                               (i * tensor.byteSize) / _batch_size);
             } else {
                 _graph->set_argument_value_with_strides(
                     desc.indexUsedByDriver,
-                    static_cast<unsigned char*>(tensor->data()) + (i * tensor->get_strides()[0]),
-                    get_strides(*tensor, true));
+                    static_cast<unsigned char*>(tensor.data) + (i * tensor.firstDimByteStride),
+                    reversed(tensor.elementStrides));
             }
 
             ++io_index;
@@ -213,16 +211,15 @@ Pipeline::Pipeline(const std::shared_ptr<ZeroContext>& init_structs,
         io_index = 0;
         for (const auto& desc : _graph->get_metadata().outputs) {
             const auto& tensor = output_tensors.at(io_index);
-            if (!ov::util::can_compute_byte_strides(tensor->get_element_type(), tensor->get_shape()) ||
-                tensor->is_continuous() || tensor->get_strides().empty()) {
-                _graph->set_argument_value(
-                    desc.indexUsedByDriver,
-                    static_cast<unsigned char*>(tensor->data()) + (i * tensor->get_byte_size()) / _batch_size);
+            if (!tensor.needsStrides()) {
+                _graph->set_argument_value(desc.indexUsedByDriver,
+                                           static_cast<unsigned char*>(tensor.data) +
+                                               (i * tensor.byteSize) / _batch_size);
             } else {
                 _graph->set_argument_value_with_strides(
                     desc.indexUsedByDriver,
-                    static_cast<unsigned char*>(tensor->data()) + (i * tensor->get_strides()[0]),
-                    get_strides(*tensor, true));
+                    static_cast<unsigned char*>(tensor.data) + (i * tensor.firstDimByteStride),
+                    reversed(tensor.elementStrides));
             }
             ++io_index;
         }
@@ -352,32 +349,31 @@ void Pipeline::reset() const {
 };
 
 void Pipeline::update_graph_arguments(uint32_t index,
-                                      const std::shared_ptr<ZeroTensor>& tensor,
-                                      const std::shared_ptr<ov::ITensor>&) {
+                                      const PipelineTensor& tensor,
+                                      const std::optional<PipelineTensor>&) {
     OV_ITT_TASK_CHAIN(ZERO_EXECUTOR_IP_UMCL, itt::domains::LevelZeroBackend, "Pipeline", "updateCommandList");
     _logger.debug("update_graph_arguments - update command list");
 
     const size_t number_of_command_lists = _command_lists.size();
 
     for (size_t i = 0; i < number_of_command_lists; i++) {
-        if (!ov::util::can_compute_byte_strides(tensor->get_element_type(), tensor->get_shape()) ||
-            tensor->is_continuous() || tensor->get_strides().empty()) {
+        if (!tensor.needsStrides()) {
             _command_lists.at(i)->updateMutableCommandList(index,
-                                                           static_cast<const unsigned char*>(tensor->data()) +
-                                                               (i * tensor->get_byte_size()) / number_of_command_lists);
+                                                           static_cast<const unsigned char*>(tensor.data) +
+                                                               (i * tensor.byteSize) / number_of_command_lists);
         } else {
             _command_lists.at(i)->updateMutableCommandListWithStrides(
                 index,
-                static_cast<const unsigned char*>(tensor->data()) + (i * tensor->get_strides()[0]),
-                get_strides(*tensor, true));
+                static_cast<const unsigned char*>(tensor.data) + (i * tensor.firstDimByteStride),
+                reversed(tensor.elementStrides));
         }
     }
 };
 
 void Pipeline::update_graph_arguments(uint32_t index,
-                                      const std::shared_ptr<ZeroTensor>& tensor,
+                                      const PipelineTensor& tensor,
                                       size_t batch_index,
-                                      const std::shared_ptr<ov::ITensor>&) {
+                                      const std::optional<PipelineTensor>&) {
     OV_ITT_TASK_CHAIN(ZERO_EXECUTOR_IP_UMCL, itt::domains::LevelZeroBackend, "Pipeline", "updateCommandListIndex");
     _logger.debug("update_graph_arguments - update command list by index");
 
@@ -387,12 +383,11 @@ void Pipeline::update_graph_arguments(uint32_t index,
                     "Command list index is higher than the number of Command lists ",
                     batch_index);
 
-    if (!ov::util::can_compute_byte_strides(tensor->get_element_type(), tensor->get_shape()) ||
-        tensor->is_continuous() || tensor->get_strides().empty()) {
-        _command_lists.at(batch_index)->updateMutableCommandList(index, tensor->data());
+    if (!tensor.needsStrides()) {
+        _command_lists.at(batch_index)->updateMutableCommandList(index, tensor.data);
     } else {
         _command_lists.at(batch_index)
-            ->updateMutableCommandListWithStrides(index, tensor->data(), get_strides(*tensor, true));
+            ->updateMutableCommandListWithStrides(index, tensor.data, reversed(tensor.elementStrides));
     }
 };
 

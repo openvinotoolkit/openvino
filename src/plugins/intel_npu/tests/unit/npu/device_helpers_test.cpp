@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-#include "intel_npu/common/device_helpers.hpp"
+#include "device_helpers.hpp"
 
 #include <gtest/gtest.h>
 

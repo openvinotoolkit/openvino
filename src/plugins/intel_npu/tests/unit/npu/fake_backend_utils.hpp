@@ -13,7 +13,10 @@
 #include <utility>
 #include <vector>
 
-#include "intel_npu/common/npu.hpp"
+#include "intel_npu/common/icompiled_model.hpp"
+#include "intel_npu/utils/zero/idevice.hpp"
+#include "intel_npu/utils/zero/idriver.hpp"
+#include "iengine_backend.hpp"
 #include "openvino/core/any.hpp"
 #include "openvino/core/except.hpp"
 
@@ -92,7 +95,7 @@ private:
     const FakeBackendOptions _options;
 };
 
-// Mirrors the device lookup of ZeroEngineBackend: an empty id selects the first device, a number is an index when it is
+// Mirrors the device lookup of NpuBackend: an empty id selects the first device, a number is an index when it is
 // in range and a name otherwise, and an unknown name throws. No names means no devices, like offline compilation.
 class FakeEngineBackend final : public ::intel_npu::IEngineBackend {
 public:

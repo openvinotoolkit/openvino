@@ -8,7 +8,7 @@
 #include <memory>
 #include <mutex>
 
-#include "intel_npu/common/icontext.hpp"
+#include "intel_npu/utils/zero/icontext.hpp"
 #include "intel_npu/utils/logger/logger.hpp"
 #include "intel_npu/utils/zero/zero_device.hpp"
 #include "intel_npu/utils/zero/zero_driver.hpp"

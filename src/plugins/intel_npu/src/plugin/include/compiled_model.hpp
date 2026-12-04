@@ -9,8 +9,9 @@
 
 #include "compiled_model_property_manager.hpp"
 #include "intel_npu/common/icompiled_model.hpp"
-#include "intel_npu/common/npu.hpp"
+#include "intel_npu/utils/zero/idevice.hpp"
 #include "intel_npu/utils/logger/logger.hpp"
+#include "intel_npu/utils/zero/zero_context.hpp"
 #include "openvino/runtime/properties.hpp"
 #include "openvino/runtime/so_ptr.hpp"
 
@@ -26,8 +27,7 @@ public:
      * @param model The IR of the model to be compiled
      * @param plugin Pointer towards the NPU plugin instance
      * @param device The device the model runs on
-     * @param driver The driver the model runs on, with what it supports
-     * @param inferRequestFactory Creates the inference requests of the model
+     * @param context The level zero context the model runs on
      * @param graph Object holding the graph handle along with distinct fields for metadata
      * @param config Custom configuration object
      * @param batchSize Optional batch size value.
@@ -35,8 +35,7 @@ public:
     CompiledModel(const std::shared_ptr<const ov::Model>& model,
                   const std::shared_ptr<const ov::IPlugin>& plugin,
                   const std::shared_ptr<IDevice>& device,
-                  const std::shared_ptr<const IDriver>& driver,
-                  const std::shared_ptr<IInferRequestFactory>& inferRequestFactory,
+                  const std::shared_ptr<ZeroContext>& context,
                   const std::shared_ptr<IGraph>& graph,
                   const Config& config,
                   const ov::AnyMap& properties,
@@ -74,8 +73,7 @@ private:
     Logger _logger;
 
     const std::shared_ptr<IDevice> _device;
-    const std::shared_ptr<const IDriver> _driver;
-    const std::shared_ptr<IInferRequestFactory> _inferRequestFactory;
+    const std::shared_ptr<ZeroContext> _context;
     std::shared_ptr<IGraph> _graph;
     std::optional<int64_t> _batchSize;
 

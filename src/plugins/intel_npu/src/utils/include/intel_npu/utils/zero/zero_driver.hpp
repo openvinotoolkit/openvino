@@ -13,7 +13,7 @@
 #include <mutex>
 #include <vector>
 
-#include "intel_npu/common/idriver.hpp"
+#include "intel_npu/utils/zero/idriver.hpp"
 #include "intel_npu/utils/logger/logger.hpp"
 #include "intel_npu/utils/zero/zero_api.hpp"
 #include "intel_npu/utils/zero/zero_types.hpp"

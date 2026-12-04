@@ -4,8 +4,9 @@
 
 #include <gtest/gtest.h>
 
-#include "intel_npu/common/device_helpers.hpp"
-#include "intel_npu/common/npu.hpp"
+#include "device_helpers.hpp"
+#include "intel_npu/common/icompiled_model.hpp"
+#include "intel_npu/utils/zero/idriver.hpp"
 #include "openvino/runtime/so_ptr.hpp"
 
 namespace {

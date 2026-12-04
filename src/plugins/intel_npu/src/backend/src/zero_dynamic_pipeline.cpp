@@ -19,9 +19,7 @@
 #include "intel_npu/utils/vm/npu_vm_runtime_api.hpp"
 #include "intel_npu/utils/zero/zero_api.hpp"
 #include "intel_npu/utils/zero/zero_cmd_queue_pool.hpp"
-#include "intel_npu/utils/zero/zero_remote_tensor.hpp"
 #include "intel_npu/utils/zero/zero_types.hpp"
-#include "zero_infer_request.hpp"
 
 namespace intel_npu {
 
@@ -150,8 +148,8 @@ void DynamicArguments::setArgumentProperties(uint32_t argi,
 DynamicPipeline::DynamicPipeline(const std::shared_ptr<ZeroContext>& init_structs,
                                  const std::shared_ptr<IGraph>& graph,
                                  const Config& config,
-                                 const std::vector<std::vector<std::shared_ptr<ZeroTensor>>>& input_tensors,
-                                 const std::vector<std::shared_ptr<ZeroTensor>>& output_tensors)
+                                 const std::vector<std::vector<PipelineTensor>>& input_tensors,
+                                 const std::vector<PipelineTensor>& output_tensors)
     : IPipeline(init_structs, graph, utils::DEFAULT_BATCH_SIZE, config, "DynamicPipeline") {
     OV_ITT_SCOPED_TASK(itt::domains::LevelZeroBackend, "Zero_infer_request::DynamicPipeline::DynamicPipeline");
 
@@ -202,9 +200,9 @@ DynamicPipeline::DynamicPipeline(const std::shared_ptr<ZeroContext>& init_struct
         _logger.debug("Update tensor property for input desc index: %u", desc.indexUsedByDriver);
         const auto& tensor = input_tensors.at(io_index).at(SINGLE_TENSOR);
         dynamicArguments.setArgumentProperties(desc.indexUsedByDriver,
-                                               tensor->data(),
-                                               tensor->get_shape(),
-                                               get_strides(*tensor));
+                                               tensor.data,
+                                               tensor.shape,
+                                               tensor.elementStrides);
         ++io_index;
     }
 
@@ -213,9 +211,9 @@ DynamicPipeline::DynamicPipeline(const std::shared_ptr<ZeroContext>& init_struct
         _logger.debug("Update tensor property for output desc index: %u", desc.indexUsedByDriver);
         const auto& tensor = output_tensors.at(io_index);
         dynamicArguments.setArgumentProperties(desc.indexUsedByDriver,
-                                               tensor->data(),
-                                               tensor->get_shape(),
-                                               get_strides(*tensor));
+                                               tensor.data,
+                                               tensor.shape,
+                                               tensor.elementStrides);
         ++io_index;
     }
     _logger.debug("Initialization completed");
@@ -341,17 +339,17 @@ void DynamicPipeline::execute_vm_runtime(npu_vm_runtime_handle_t vmRuntime,
 }
 
 std::vector<ov::Shape> DynamicPipeline::predict_output_shapes(
-    const std::vector<std::shared_ptr<ov::ITensor>>& inputTensors,
-    const std::vector<std::shared_ptr<ov::ITensor>>& outputTensors) {
+    const std::vector<std::optional<PipelineTensor>>& inputTensors,
+    const std::vector<std::optional<PipelineTensor>>& outputTensors) {
     _logger.debug("predict_output_shapes - started");
 
     const npu_vm_runtime_handle_t vmRuntime = static_cast<npu_vm_runtime_handle_t>(_graph->get_handle());
     OPENVINO_ASSERT(vmRuntime != nullptr, "predict_output_shapes requires a valid VM runtime engine");
 
-    // Convert OV tensors/metadata into MemRef descriptors. A nullptr tensor falls back to the graph metadata
+    // Convert the tensors/metadata into MemRef descriptors. A tensor that is not set falls back to the graph metadata
     // max shape. This keeps MemRef/DynamicArguments knowledge confined to the pipeline layer.
     const auto& metadata = _graph->get_metadata();
-    auto buildMemRefs = [](const std::vector<std::shared_ptr<ov::ITensor>>& tensors,
+    auto buildMemRefs = [](const std::vector<std::optional<PipelineTensor>>& tensors,
                            const std::vector<IODescriptor>& descriptors) {
         OPENVINO_ASSERT(tensors.size() == descriptors.size(),
                         "Tensor count does not match descriptor count: ",
@@ -361,9 +359,9 @@ std::vector<ov::Shape> DynamicPipeline::predict_output_shapes(
         std::vector<MemRefType> memRefs(descriptors.size());
         for (size_t i = 0; i < memRefs.size(); ++i) {
             const auto& tensor = tensors.at(i);
-            if (tensor != nullptr) {
+            if (tensor.has_value()) {
                 // Use userTensor or levelzero Tensor to update memref handle
-                memRefs[i].set(get_tensor_data_ptr(tensor), 0, tensor);
+                memRefs[i].set(tensor->data, 0, tensor->shape, tensor->elementStrides);
             } else {
                 // If all tensors are not set, use metadata
                 memRefs[i].setArg(nullptr);
@@ -485,21 +483,21 @@ void DynamicPipeline::reset() const {
 }
 
 void DynamicPipeline::update_graph_arguments(uint32_t index,
-                                             const std::shared_ptr<ZeroTensor>& zeroTensor,
-                                             const std::shared_ptr<ov::ITensor>& userTensor) {
+                                             const PipelineTensor& tensor,
+                                             const std::optional<PipelineTensor>& userTensor) {
     OV_ITT_TASK_CHAIN(ZERO_EXECUTOR_IP_UMCL, itt::domains::LevelZeroBackend, "DynamicPipeline", "updateCommandList");
     _logger.debug("update_graph_arguments - started");
     // This is the tensor with right shape and strides
     // The required check is already done in inferRequest
-    const std::shared_ptr<ov::ITensor>& tensor = userTensor ? userTensor : zeroTensor;
-    _command_list_group->updateMutableCommandList(index, zeroTensor->data(), get_strides(*tensor), tensor->get_shape());
+    const PipelineTensor& layout = userTensor ? *userTensor : tensor;
+    _command_list_group->updateMutableCommandList(index, tensor.data, layout.elementStrides, layout.shape);
     _logger.debug("update_graph_arguments - completed");
 }
 
 void DynamicPipeline::update_graph_arguments(uint32_t index,
-                                             const std::shared_ptr<ZeroTensor>& zeroTensor,
+                                             const PipelineTensor& tensor,
                                              size_t batch_index,
-                                             const std::shared_ptr<ov::ITensor>& userTensor) {
+                                             const std::optional<PipelineTensor>& userTensor) {
     OV_ITT_TASK_CHAIN(ZERO_EXECUTOR_IP_UMCL,
                       itt::domains::LevelZeroBackend,
                       "DynamicPipeline",
@@ -507,10 +505,10 @@ void DynamicPipeline::update_graph_arguments(uint32_t index,
     _logger.debug("update_graph_arguments - update command list by index");
     // This is the tensor with right shape and strides
     // The required check is already done in inferRequest
-    const std::shared_ptr<ov::ITensor>& tensor = userTensor ? userTensor : zeroTensor;
+    const PipelineTensor& layout = userTensor ? *userTensor : tensor;
     OPENVINO_ASSERT(batch_index == 0, "DynamicPipeline owns only one command-list group");
 
-    _command_list_group->updateMutableCommandList(index, zeroTensor->data(), get_strides(*tensor), tensor->get_shape());
+    _command_list_group->updateMutableCommandList(index, tensor.data, layout.elementStrides, layout.shape);
 }
 
 }  // namespace intel_npu

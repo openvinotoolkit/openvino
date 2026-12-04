@@ -12,7 +12,8 @@
 #include "openvino/runtime/so_ptr.hpp"
 
 // Plugin
-#include "intel_npu/common/npu.hpp"
+#include "intel_npu/common/icompiled_model.hpp"
+#include "iengine_backend.hpp"
 #include "intel_npu/utils/logger/logger.hpp"
 
 namespace intel_npu {
@@ -31,16 +32,12 @@ public:
     ~BackendsRegistry() = default;
 
     ov::SoPtr<IEngineBackend> getEngineBackend();
-    /** @brief The factory that creates inference requests for the backend that getEngineBackend() returns, nullptr if
-     * there is none */
-    std::shared_ptr<IInferRequestFactory> getInferRequestFactory() const;
 
 private:
     ov::SoPtr<IEngineBackend> initializeBackend(const AvailableBackends& backendName);
     void registerBackend(const AvailableBackends& backendName);
 
     std::unordered_map<AvailableBackends, ov::SoPtr<IEngineBackend>> _registeredBackends;
-    std::unordered_map<AvailableBackends, std::shared_ptr<IInferRequestFactory>> _inferRequestFactories;
 
     Logger _logger;
 };

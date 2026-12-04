@@ -6,7 +6,7 @@
 
 #include <memory>
 
-#include "intel_npu/common/icontext.hpp"
+#include "intel_npu/utils/zero/icontext.hpp"
 
 using intel_npu::IContext;
 

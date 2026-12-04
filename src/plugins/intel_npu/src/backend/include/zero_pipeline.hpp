@@ -4,16 +4,50 @@
 
 #pragma once
 
+#include <cstddef>
+#include <optional>
 #include <vector>
 
 #include "intel_npu/common/igraph.hpp"
-#include "intel_npu/utils/zero/zero_graph.hpp"
-#include "intel_npu/utils/zero/zero_tensor.hpp"
 #include "intel_npu/utils/zero/zero_wrappers.hpp"
+#include "openvino/core/except.hpp"
+#include "openvino/core/shape.hpp"
+#include "openvino/runtime/profiling_info.hpp"
 #include "zero_profiling.hpp"
 
 namespace intel_npu {
 
+// Index of the only tensor of an input that was not set with set_tensors
+constexpr std::size_t SINGLE_TENSOR = 0;
+
+/**
+ * @brief What a pipeline needs to know about a tensor: where its memory is and how it is laid out.
+ * @details The inference request makes it from its tensors, so the pipeline does not depend on the tensor classes.
+ */
+struct PipelineTensor {
+    // Address of the data, in the memory the driver sees
+    void* data = nullptr;
+    // Size of the data in bytes
+    std::size_t byteSize = 0;
+    std::vector<std::size_t> shape;
+    // Strides in elements, as the tensor reports them. Empty when they cannot be computed for the element type.
+    std::vector<std::size_t> elementStrides;
+    // Stride in bytes of the first dimension, 0 when the tensor has no strides
+    std::size_t firstDimByteStride = 0;
+    bool isContinuous = true;
+
+    /**
+     * @brief The strides have to be given to the driver: the tensor has them and it is not contiguous.
+     */
+    bool needsStrides() const {
+        return !elementStrides.empty() && !isContinuous;
+    }
+};
+
+/**
+ * @brief What an inference request needs to run a model: set the arguments, push the work, wait for the result.
+ * @details The level zero pipelines also share the context, the graph, the command queue and its sync objects.
+ */
 class IPipeline {
 public:
     IPipeline(const std::shared_ptr<ZeroContext>& init_structs,
@@ -31,25 +65,34 @@ public:
     virtual void pull() = 0;
     virtual void reset() const = 0;
 
+    /**
+     * @param tensor The tensor that holds the memory of the argument
+     * @param userTensor The tensor of the user, when its shape and strides are the ones to use
+     */
     virtual void update_graph_arguments(uint32_t index,
-                                        const std::shared_ptr<ZeroTensor>& tensor,
-                                        const std::shared_ptr<ov::ITensor>& userTensor = nullptr) = 0;
+                                        const PipelineTensor& tensor,
+                                        const std::optional<PipelineTensor>& userTensor = std::nullopt) = 0;
     virtual void update_graph_arguments(uint32_t index,
-                                        const std::shared_ptr<ZeroTensor>& tensor,
+                                        const PipelineTensor& tensor,
                                         size_t batch_index,
-                                        const std::shared_ptr<ov::ITensor>& userTensor = nullptr) = 0;
+                                        const std::optional<PipelineTensor>& userTensor = std::nullopt) = 0;
 
     virtual std::vector<ov::ProfilingInfo> get_profiling_info() const = 0;
+
+    /**
+     * @brief Predicts the shapes of the outputs for the given inputs. A tensor that is not set falls back to the
+     * maximum shape known by the graph. Only pipelines that run models with dynamic shapes can do it.
+     */
+    virtual std::vector<ov::Shape> predict_output_shapes(const std::vector<std::optional<PipelineTensor>>&,
+                                                         const std::vector<std::optional<PipelineTensor>>&) {
+        OPENVINO_THROW("predict_output_shapes is not supported by this pipeline");
+    }
 
     virtual ~IPipeline() = default;
 
 protected:
-    // Helper function handling strides for Zero Pipeline and ZeroDynamicPipeline. Stateless regarding pipeline
-    // instances, hence static
-    static std::vector<size_t> get_strides(const ov::ITensor& tensor, bool reverse_order = false);
-
     std::shared_ptr<ZeroContext> _init_structs;
-    std::shared_ptr<IZeroGraph> _graph;
+    std::shared_ptr<IGraph> _graph;
     const Config _config;
 
     /**
@@ -79,8 +122,8 @@ public:
     Pipeline(const std::shared_ptr<ZeroContext>& init_structs,
              const std::shared_ptr<IGraph>& graph,
              const Config& config,
-             const std::vector<std::vector<std::shared_ptr<ZeroTensor>>>& input_tensors,
-             const std::vector<std::shared_ptr<ZeroTensor>>& output_tensors,
+             const std::vector<std::vector<PipelineTensor>>& input_tensors,
+             const std::vector<PipelineTensor>& output_tensors,
              size_t batch_size = 1);
 
     Pipeline(const Pipeline&) = delete;
@@ -92,12 +135,12 @@ public:
     void reset() const override;
 
     void update_graph_arguments(uint32_t index,
-                                const std::shared_ptr<ZeroTensor>& tensor,
-                                const std::shared_ptr<ov::ITensor>& userTensor = nullptr) override;
+                                const PipelineTensor& tensor,
+                                const std::optional<PipelineTensor>& userTensor = std::nullopt) override;
     void update_graph_arguments(uint32_t index,
-                                const std::shared_ptr<ZeroTensor>& tensor,
+                                const PipelineTensor& tensor,
                                 size_t batch_index,
-                                const std::shared_ptr<ov::ITensor>& userTensor = nullptr) override;
+                                const std::optional<PipelineTensor>& userTensor = std::nullopt) override;
 
     std::vector<ov::ProfilingInfo> get_profiling_info() const override;
 

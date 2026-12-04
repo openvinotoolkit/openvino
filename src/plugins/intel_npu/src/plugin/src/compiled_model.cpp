@@ -11,22 +11,24 @@
 #include "async_infer_request.hpp"
 #include "compiled_model_property_manager.hpp"
 #include "executor.hpp"
-#include "intel_npu/common/device_helpers.hpp"
+#include "device_helpers.hpp"
 #include "intel_npu/common/itt.hpp"
 #include "intel_npu/config/config.hpp"
 #include "intel_npu/config/options.hpp"
 #include "intel_npu/utils/utils.hpp"
+#include "intel_npu/utils/zero/zero_wrappers.hpp"
 #include "metadata.hpp"
 #include "openvino/pass/constant_folding.hpp"
 #include "transformations/utils/utils.hpp"
+#include "dynamic_infer_request.hpp"
+#include "infer_request.hpp"
 
 namespace intel_npu {
 
 CompiledModel::CompiledModel(const std::shared_ptr<const ov::Model>& model,
                              const std::shared_ptr<const ov::IPlugin>& plugin,
                              const std::shared_ptr<IDevice>& device,
-                             const std::shared_ptr<const IDriver>& driver,
-                             const std::shared_ptr<IInferRequestFactory>& inferRequestFactory,
+                             const std::shared_ptr<ZeroContext>& context,
                              const std::shared_ptr<IGraph>& graph,
                              const Config& config,
                              const ov::AnyMap& properties,
@@ -34,8 +36,7 @@ CompiledModel::CompiledModel(const std::shared_ptr<const ov::Model>& model,
     : ICompiledModel(model, plugin, nullptr, nullptr),
       _logger("CompiledModel", config.get<LOG_LEVEL>()),
       _device(device),
-      _driver(driver),
-      _inferRequestFactory(inferRequestFactory),
+      _context(context),
       _graph(graph),
       _batchSize(batchSize),
       _propertiesManager(
@@ -58,7 +59,7 @@ std::shared_ptr<ov::IAsyncInferRequest> CompiledModel::create_infer_request() co
     OV_ITT_SCOPED_TASK(itt::domains::NPUPlugin, "CompiledModel::create_infer_request");
 
     // sanity check
-    OPENVINO_ASSERT(_device != nullptr && _inferRequestFactory != nullptr, "No available devices. Failed to create infer request!");
+    OPENVINO_ASSERT(_device != nullptr && _context != nullptr, "No available devices. Failed to create infer request!");
 
     const auto localConfig = _propertiesManager->getConfig();
     if (!localConfig.get<CREATE_EXECUTOR>() || localConfig.get<DEFER_WEIGHTS_LOAD>()) {
@@ -70,14 +71,20 @@ std::shared_ptr<ov::IAsyncInferRequest> CompiledModel::create_infer_request() co
                     "Graph is unavailable or failed to initialize. The driver may be missing or too old to run "
                     "inference for this blob.");
 
-    const std::shared_ptr<InferRequest>& inferRequest = _inferRequestFactory->createInferRequest(shared_from_this(), localConfig);
+    // The request that runs the model depends on the kind of graph
+    const std::shared_ptr<NpuInferRequest> inferRequest =
+        _graph->get_kind() == GraphKind::Dynamic
+            ? std::static_pointer_cast<NpuInferRequest>(
+                  std::make_shared<DynamicInferRequest>(_context, shared_from_this(), localConfig))
+            : std::static_pointer_cast<NpuInferRequest>(
+                  std::make_shared<NpuInferRequest>(_context, shared_from_this(), localConfig));
 
     std::call_once(_streamExecutorsInitFlag, [this, &localConfig] {
         const_cast<CompiledModel*>(this)->configure_stream_executors(
             localConfig.get<NUM_STREAMS>(),
             localConfig.get<RUN_INFERENCES_SEQUENTIALLY>(),
             localConfig.get<SHARED_COMMON_QUEUE>(),
-            localConfig.get<SHARED_COMMON_QUEUE>() ? _graph->get_command_queue_key() : 0);
+            localConfig.get<SHARED_COMMON_QUEUE>() ? _graph->get_command_queue_desc().key() : 0);
     });
 
     return std::make_shared<AsyncInferRequest>(inferRequest,

@@ -15,21 +15,21 @@
 #include "common/npu_test_env_cfg.hpp"
 #include "common/utils.hpp"
 #include "functional_test_utils/ov_plugin_cache.hpp"
-#include "intel_npu/common/npu.hpp"
+#include "intel_npu/common/icompiled_model.hpp"
 #include "intel_npu/config/config.hpp"
 #include "intel_npu/config/options.hpp"
 #include "intel_npu/npu_private_properties.hpp"
-#include "intel_npu/utils/zero/zero_host_tensor.hpp"
+#include "zero_host_tensor.hpp"
 #include "intel_npu/utils/zero/zero_init.hpp"
-#include "intel_npu/utils/zero/zero_remote_tensor.hpp"
-#include "intel_npu/utils/zero/zero_tensor.hpp"
+#include "zero_remote_tensor.hpp"
+#include "npu_tensor.hpp"
 #include "intel_npu/utils/zero/zero_utils.hpp"
 #include "openvino/core/any.hpp"
 #include "openvino/runtime/core.hpp"
 #include "openvino/runtime/make_tensor.hpp"
 #include "remote_context.hpp"
 #include "shared_test_classes/base/ov_behavior_test_utils.hpp"
-#include "zero_backend.hpp"
+#include "backend.hpp"
 
 using ::testing::AllOf;
 using ::testing::HasSubstr;
@@ -100,12 +100,12 @@ TEST_P(ZeroTensorTests, AllocateDeleteAllocateZeroTensor) {
 
     auto shape = Shape{1, 2, 2, 2};
 
-    auto zero_tensor = std::make_shared<::intel_npu::ZeroTensor>(init_struct, element_type, shape, true);
+    auto zero_tensor = std::make_shared<::intel_npu::NpuTensor>(init_struct, element_type, shape, true);
     ASSERT_TRUE(
         ::intel_npu::zeroUtils::get_l0_context_memory_allocation_id(init_struct->getContext(), zero_tensor->data()));
 
     zero_tensor = {};
-    zero_tensor = std::make_shared<::intel_npu::ZeroTensor>(init_struct, element_type, shape, false);
+    zero_tensor = std::make_shared<::intel_npu::NpuTensor>(init_struct, element_type, shape, false);
     ASSERT_TRUE(
         ::intel_npu::zeroUtils::get_l0_context_memory_allocation_id(init_struct->getContext(), zero_tensor->data()));
 
@@ -119,7 +119,7 @@ TEST_P(ZeroTensorTests, CheckSetSmallerShape) {
 
     auto shape = Shape{1, 20, 20, 20};
     auto shape_size = ov::shape_size(shape);
-    auto zero_tensor = std::make_shared<::intel_npu::ZeroTensor>(init_struct, element_type, shape, true);
+    auto zero_tensor = std::make_shared<::intel_npu::NpuTensor>(init_struct, element_type, shape, true);
     EXPECT_EQ(shape, zero_tensor->get_shape());
     EXPECT_EQ(shape_size, zero_tensor->get_size());
     EXPECT_EQ(shape_size * element_type.size(), zero_tensor->get_byte_size());
@@ -143,7 +143,7 @@ TEST_P(ZeroTensorTests, CheckSetBiggerShape) {
 
     auto shape = Shape{1, 20, 20, 20};
     auto shape_size = ov::shape_size(shape);
-    auto zero_tensor = std::make_shared<::intel_npu::ZeroTensor>(init_struct, element_type, shape, false);
+    auto zero_tensor = std::make_shared<::intel_npu::NpuTensor>(init_struct, element_type, shape, false);
     EXPECT_EQ(shape, zero_tensor->get_shape());
     EXPECT_EQ(shape_size, zero_tensor->get_size());
     EXPECT_EQ(shape_size * element_type.size(), zero_tensor->get_byte_size());
@@ -168,7 +168,7 @@ TEST_P(ZeroTensorTests, CheckSetBiggerShape) {
 TEST_P(ZeroTensorTests, CheckIsContinuousZeroTensorScalar) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
 
-    auto zero_tensor = std::make_shared<::intel_npu::ZeroTensor>(init_struct, element_type, Shape{}, true);
+    auto zero_tensor = std::make_shared<::intel_npu::NpuTensor>(init_struct, element_type, Shape{}, true);
     auto data = zero_tensor->data();
     auto strides = zero_tensor->get_strides();
 
@@ -181,7 +181,7 @@ TEST_P(ZeroTensorTests, CheckIsContinuousZeroTensorScalar) {
 TEST_P(ZeroTensorTests, CheckIsContinuousHostTensor1Dimension) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
 
-    auto zero_tensor = std::make_shared<::intel_npu::ZeroTensor>(init_struct, element_type, Shape{128}, true);
+    auto zero_tensor = std::make_shared<::intel_npu::NpuTensor>(init_struct, element_type, Shape{128}, true);
 
     auto data = zero_tensor->data();
     auto strides = zero_tensor->get_strides();
@@ -198,7 +198,7 @@ TEST_P(ZeroTensorTests, CheckIsContinuousHostTensor1Dimension) {
 TEST_P(ZeroTensorTests, CheckIsContinuousZeroTensor2Dimensions) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
 
-    auto zero_tensor = std::make_shared<::intel_npu::ZeroTensor>(init_struct, element_type, Shape{32, 128}, true);
+    auto zero_tensor = std::make_shared<::intel_npu::NpuTensor>(init_struct, element_type, Shape{32, 128}, true);
     auto data = zero_tensor->data();
     auto strides = zero_tensor->get_strides();
 
@@ -220,7 +220,7 @@ TEST_P(ZeroTensorTests, CheckIsContinuousZeroTensor2Dimensions) {
 TEST_P(ZeroTensorTests, CheckIsContinuousZeroTensor3Dimensions) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
 
-    auto zero_tensor = std::make_shared<::intel_npu::ZeroTensor>(init_struct, element_type, Shape{5, 32, 128}, true);
+    auto zero_tensor = std::make_shared<::intel_npu::NpuTensor>(init_struct, element_type, Shape{5, 32, 128}, true);
     auto data = zero_tensor->data();
     auto strides = zero_tensor->get_strides();
 
@@ -245,7 +245,7 @@ TEST_P(ZeroTensorTests, CheckIsContinuousZeroTensor3Dimensions) {
 TEST_P(ZeroTensorTests, CheckIsContinuousZeroTensor4Dimensions) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
 
-    auto zero_tensor = std::make_shared<::intel_npu::ZeroTensor>(init_struct, element_type, Shape{3, 5, 32, 128}, true);
+    auto zero_tensor = std::make_shared<::intel_npu::NpuTensor>(init_struct, element_type, Shape{3, 5, 32, 128}, true);
     auto data = zero_tensor->data();
     auto strides = zero_tensor->get_strides();
 
@@ -287,7 +287,7 @@ TEST_P(ZeroTensorTests, CopyDefaultTensorExpectedThrow) {
     // shape size is unaligned to standard page size, expect to fail
     auto data = static_cast<float*>(::operator new(ov::shape_size(shape) * element_type.size()));
     auto default_tensor = make_tensor(element_type, shape, data);
-    ASSERT_THROW(auto zero_tensor = std::make_shared<::intel_npu::ZeroTensor>(init_struct, default_tensor),
+    ASSERT_THROW(auto zero_tensor = std::make_shared<::intel_npu::NpuTensor>(init_struct, default_tensor),
                  ::intel_npu::ZeroMemException);
 
     ::operator delete(data);
@@ -298,9 +298,9 @@ TEST_P(ZeroTensorTests, CopyZeroTensorAndKeepAlive) {
 
     auto shape = Shape{1, 2, 2, 2};
 
-    auto zero_tensor = std::make_shared<::intel_npu::ZeroTensor>(init_struct, element_type, shape, true);
+    auto zero_tensor = std::make_shared<::intel_npu::NpuTensor>(init_struct, element_type, shape, true);
 
-    auto copy_zero_tensor = std::make_shared<::intel_npu::ZeroTensor>(init_struct, zero_tensor);
+    auto copy_zero_tensor = std::make_shared<::intel_npu::NpuTensor>(init_struct, zero_tensor);
 
     EXPECT_EQ(zero_tensor->get_shape(), copy_zero_tensor->get_shape());
     EXPECT_EQ(zero_tensor->data(), copy_zero_tensor->data());
@@ -316,13 +316,13 @@ TEST_P(ZeroTensorTests, CopyZeroTensorAndKeepAlive) {
 TEST_P(ZeroTensorTests, CopyHostTensorAndKeepAlive) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
 
-    std::shared_ptr<::intel_npu::IEngineBackend> engine_backend = std::make_shared<::intel_npu::ZeroEngineBackend>();
+    std::shared_ptr<::intel_npu::IEngineBackend> engine_backend = std::make_shared<::intel_npu::NpuBackend>();
     auto zero_context = std::make_shared<::intel_npu::RemoteContextImpl>(engine_backend);
     auto shape = Shape{1, 2, 2, 2};
 
     auto host_tensor = std::make_shared<::intel_npu::ZeroHostTensor>(zero_context, init_struct, element_type, shape);
 
-    auto copy_zero_tensor = std::make_shared<::intel_npu::ZeroTensor>(init_struct, host_tensor);
+    auto copy_zero_tensor = std::make_shared<::intel_npu::NpuTensor>(init_struct, host_tensor);
 
     EXPECT_EQ(host_tensor->get_shape(), copy_zero_tensor->get_shape());
     EXPECT_EQ(host_tensor->data(), copy_zero_tensor->data());
@@ -338,14 +338,14 @@ TEST_P(ZeroTensorTests, CopyHostTensorAndKeepAlive) {
 TEST_P(ZeroTensorTests, CopyRemoteTensorAndKeepAlive) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
 
-    std::shared_ptr<::intel_npu::IEngineBackend> engine_backend = std::make_shared<::intel_npu::ZeroEngineBackend>();
+    std::shared_ptr<::intel_npu::IEngineBackend> engine_backend = std::make_shared<::intel_npu::NpuBackend>();
     auto zero_context = std::make_shared<::intel_npu::RemoteContextImpl>(engine_backend);
     auto shape = Shape{1, 2, 2, 2};
 
     auto remote_tensor =
         std::make_shared<::intel_npu::ZeroRemoteTensor>(zero_context, init_struct, element_type, shape);
 
-    auto copy_zero_tensor = std::make_shared<::intel_npu::ZeroTensor>(init_struct, remote_tensor);
+    auto copy_zero_tensor = std::make_shared<::intel_npu::NpuTensor>(init_struct, remote_tensor);
 
     EXPECT_EQ(remote_tensor->get_shape(), copy_zero_tensor->get_shape());
     EXPECT_EQ(remote_tensor->get_original_memory(), copy_zero_tensor->data());
@@ -361,7 +361,7 @@ TEST_P(ZeroTensorTests, CopyRemoteTensorAndKeepAlive) {
 TEST_P(ZeroTensorTests, CopyRemoteTensorFromAnotherContextThrow) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
 
-    std::shared_ptr<::intel_npu::IEngineBackend> engine_backend = std::make_shared<::intel_npu::ZeroEngineBackend>();
+    std::shared_ptr<::intel_npu::IEngineBackend> engine_backend = std::make_shared<::intel_npu::NpuBackend>();
     auto zero_context = std::make_shared<::intel_npu::RemoteContextImpl>(engine_backend);
     auto shape = Shape{1, 2, 2, 2};
 
@@ -372,7 +372,7 @@ TEST_P(ZeroTensorTests, CopyRemoteTensorFromAnotherContextThrow) {
     auto remote_tensor = context.create_tensor(element_type, shape);
     auto remote_tensor_impl = get_tensor_impl(remote_tensor);
 
-    ASSERT_THROW(auto zero_tensor = std::make_shared<::intel_npu::ZeroTensor>(init_struct, remote_tensor_impl),
+    ASSERT_THROW(auto zero_tensor = std::make_shared<::intel_npu::NpuTensor>(init_struct, remote_tensor_impl),
                  ::intel_npu::ZeroMemException);
 }
 
@@ -389,12 +389,12 @@ TEST_P(ZeroTensorTests, CheckStandardAllocation) {
 
     {
         auto default_tensor = make_tensor(element_type, shape, data);
-        std::shared_ptr<::intel_npu::ZeroTensor> zero_tensor;
+        std::shared_ptr<::intel_npu::NpuTensor> zero_tensor;
         if (init_struct->getZeroDriver()->getDefaultDevice()->isExternalMemoryStandardAllocationSupported()) {
-            OV_ASSERT_NO_THROW(zero_tensor = std::make_shared<::intel_npu::ZeroTensor>(init_struct, default_tensor));
+            OV_ASSERT_NO_THROW(zero_tensor = std::make_shared<::intel_npu::NpuTensor>(init_struct, default_tensor));
             logger.info("Import memory");
         } else {
-            ASSERT_THROW(zero_tensor = std::make_shared<::intel_npu::ZeroTensor>(init_struct, default_tensor),
+            ASSERT_THROW(zero_tensor = std::make_shared<::intel_npu::NpuTensor>(init_struct, default_tensor),
                          ::intel_npu::ZeroMemException);
             logger.error("Import memory is not supported, throw is expected.");
         }
@@ -415,13 +415,13 @@ TEST_P(ZeroTensorTests, UseSameStandardAllocationMultipleTimesCompatible) {
 
         {
             auto default_tensor = make_tensor(element_type, shape, data);
-            std::shared_ptr<::intel_npu::ZeroTensor> zero_tensor0;
-            OV_ASSERT_NO_THROW(zero_tensor0 = std::make_shared<::intel_npu::ZeroTensor>(init_struct, default_tensor));
+            std::shared_ptr<::intel_npu::NpuTensor> zero_tensor0;
+            OV_ASSERT_NO_THROW(zero_tensor0 = std::make_shared<::intel_npu::NpuTensor>(init_struct, default_tensor));
             ASSERT_TRUE(::intel_npu::zeroUtils::get_l0_context_memory_allocation_id(init_struct->getContext(),
                                                                                     default_tensor->data()));
 
-            std::shared_ptr<::intel_npu::ZeroTensor> zero_tensor1;
-            OV_ASSERT_NO_THROW(zero_tensor1 = std::make_shared<::intel_npu::ZeroTensor>(init_struct, default_tensor));
+            std::shared_ptr<::intel_npu::NpuTensor> zero_tensor1;
+            OV_ASSERT_NO_THROW(zero_tensor1 = std::make_shared<::intel_npu::NpuTensor>(init_struct, default_tensor));
             ASSERT_TRUE(::intel_npu::zeroUtils::get_l0_context_memory_allocation_id(init_struct->getContext(),
                                                                                     default_tensor->data()));
 
@@ -429,8 +429,8 @@ TEST_P(ZeroTensorTests, UseSameStandardAllocationMultipleTimesCompatible) {
             ASSERT_TRUE(::intel_npu::zeroUtils::get_l0_context_memory_allocation_id(init_struct->getContext(),
                                                                                     default_tensor->data()));
 
-            std::shared_ptr<::intel_npu::ZeroTensor> zero_tensor2;
-            OV_ASSERT_NO_THROW(zero_tensor2 = std::make_shared<::intel_npu::ZeroTensor>(init_struct, zero_tensor1));
+            std::shared_ptr<::intel_npu::NpuTensor> zero_tensor2;
+            OV_ASSERT_NO_THROW(zero_tensor2 = std::make_shared<::intel_npu::NpuTensor>(init_struct, zero_tensor1));
             ASSERT_TRUE(::intel_npu::zeroUtils::get_l0_context_memory_allocation_id(init_struct->getContext(),
                                                                                     default_tensor->data()));
 
@@ -459,13 +459,13 @@ TEST_P(ZeroTensorTests, UseRangePointerFromAlreadyImportedStandardAllocation) {
 
         {
             auto default_tensor = make_tensor(element_type, shape, data);
-            std::shared_ptr<::intel_npu::ZeroTensor> zero_tensor0;
-            OV_ASSERT_NO_THROW(zero_tensor0 = std::make_shared<::intel_npu::ZeroTensor>(init_struct, default_tensor));
+            std::shared_ptr<::intel_npu::NpuTensor> zero_tensor0;
+            OV_ASSERT_NO_THROW(zero_tensor0 = std::make_shared<::intel_npu::NpuTensor>(init_struct, default_tensor));
 
             auto smaller_shape = Shape{1, 128};
             auto smaller_tensor = make_tensor(element_type, smaller_shape, data + 16);
-            std::shared_ptr<::intel_npu::ZeroTensor> zero_tensor1;
-            OV_ASSERT_NO_THROW(zero_tensor1 = std::make_shared<::intel_npu::ZeroTensor>(init_struct, smaller_tensor));
+            std::shared_ptr<::intel_npu::NpuTensor> zero_tensor1;
+            OV_ASSERT_NO_THROW(zero_tensor1 = std::make_shared<::intel_npu::NpuTensor>(init_struct, smaller_tensor));
 
             EXPECT_EQ(::intel_npu::zeroUtils::get_l0_context_memory_allocation_id(init_struct->getContext(),
                                                                                   zero_tensor0->data()),
@@ -497,13 +497,13 @@ TEST_P(ZeroTensorTests, UseRangeOutOfBoundsPointerFromAlreadyImportedStandardAll
 
         {
             auto default_tensor = make_tensor(element_type, shape, data);
-            std::shared_ptr<::intel_npu::ZeroTensor> zero_tensor0;
-            OV_ASSERT_NO_THROW(zero_tensor0 = std::make_shared<::intel_npu::ZeroTensor>(init_struct, default_tensor));
+            std::shared_ptr<::intel_npu::NpuTensor> zero_tensor0;
+            OV_ASSERT_NO_THROW(zero_tensor0 = std::make_shared<::intel_npu::NpuTensor>(init_struct, default_tensor));
 
             auto different_shape = Shape{1, 1024};
             auto different_tensor = make_tensor(element_type, different_shape, data + 16);
-            std::shared_ptr<::intel_npu::ZeroTensor> zero_tensor1;
-            ASSERT_THROW(zero_tensor1 = std::make_shared<::intel_npu::ZeroTensor>(init_struct, different_tensor),
+            std::shared_ptr<::intel_npu::NpuTensor> zero_tensor1;
+            ASSERT_THROW(zero_tensor1 = std::make_shared<::intel_npu::NpuTensor>(init_struct, different_tensor),
                          ::intel_npu::ZeroMemException);
         }
 
@@ -524,12 +524,12 @@ TEST_P(ZeroTensorTests, UseBiggerMemoryFromAlreadyImportedStandardAllocation) {
         {
             auto smaller_shape = Shape{1, 1024};
             auto smaller_tensor = make_tensor(element_type, smaller_shape, data);
-            std::shared_ptr<::intel_npu::ZeroTensor> zero_tensor0;
-            OV_ASSERT_NO_THROW(zero_tensor0 = std::make_shared<::intel_npu::ZeroTensor>(init_struct, smaller_tensor));
+            std::shared_ptr<::intel_npu::NpuTensor> zero_tensor0;
+            OV_ASSERT_NO_THROW(zero_tensor0 = std::make_shared<::intel_npu::NpuTensor>(init_struct, smaller_tensor));
 
             auto bigger_tensor = make_tensor(element_type, shape, data);
-            std::shared_ptr<::intel_npu::ZeroTensor> zero_tensor1;
-            ASSERT_THROW(zero_tensor1 = std::make_shared<::intel_npu::ZeroTensor>(init_struct, bigger_tensor),
+            std::shared_ptr<::intel_npu::NpuTensor> zero_tensor1;
+            ASSERT_THROW(zero_tensor1 = std::make_shared<::intel_npu::NpuTensor>(init_struct, bigger_tensor),
                          ::intel_npu::ZeroMemException);
         }
 
@@ -540,7 +540,7 @@ TEST_P(ZeroTensorTests, UseBiggerMemoryFromAlreadyImportedStandardAllocation) {
 TEST_P(ZeroTensorTests, CreateSmallerZeroTensorsFromLargerRemoteTensor) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
 
-    std::shared_ptr<::intel_npu::IEngineBackend> engine_backend = std::make_shared<::intel_npu::ZeroEngineBackend>();
+    std::shared_ptr<::intel_npu::IEngineBackend> engine_backend = std::make_shared<::intel_npu::NpuBackend>();
     auto zero_context = std::make_shared<::intel_npu::RemoteContextImpl>(engine_backend);
     auto shape = Shape{1, 1024};
 
@@ -549,13 +549,13 @@ TEST_P(ZeroTensorTests, CreateSmallerZeroTensorsFromLargerRemoteTensor) {
 
     auto smaller_shape0 = Shape{1, 128};
     auto smaller_tensor0 = make_tensor(element_type, smaller_shape0, host_tensor->data());
-    auto zero_tensor0 = std::make_shared<::intel_npu::ZeroTensor>(init_struct, smaller_tensor0);
+    auto zero_tensor0 = std::make_shared<::intel_npu::NpuTensor>(init_struct, smaller_tensor0);
     EXPECT_EQ(smaller_shape0, zero_tensor0->get_shape());
     EXPECT_EQ(host_tensor->data(), smaller_tensor0->data());
 
     auto smaller_shape1 = Shape{1, 64};
     auto smaller_tensor1 = make_tensor(element_type, smaller_shape1, smaller_tensor0->data());
-    auto zero_tensor1 = std::make_shared<::intel_npu::ZeroTensor>(init_struct, smaller_tensor1);
+    auto zero_tensor1 = std::make_shared<::intel_npu::NpuTensor>(init_struct, smaller_tensor1);
     EXPECT_EQ(smaller_shape1, zero_tensor1->get_shape());
     EXPECT_EQ(host_tensor->data(), smaller_tensor1->data());
 
@@ -580,10 +580,10 @@ TEST_P(ZeroTensorTestsCheckDataType, CopyZeroTensorAndCheckTensorDataType) {
 
     auto shape = Shape{1, 2, 2, 2};
 
-    auto zero_tensor = std::make_shared<::intel_npu::ZeroTensor>(init_struct, element_type, shape, true);
+    auto zero_tensor = std::make_shared<::intel_npu::NpuTensor>(init_struct, element_type, shape, true);
     EXPECT_EQ(element_type, zero_tensor->get_element_type());
 
-    auto copy_zero_tensor = std::make_shared<::intel_npu::ZeroTensor>(init_struct, zero_tensor);
+    auto copy_zero_tensor = std::make_shared<::intel_npu::NpuTensor>(init_struct, zero_tensor);
     EXPECT_EQ(zero_tensor->get_element_type(), copy_zero_tensor->get_element_type());
 }
 
@@ -596,7 +596,7 @@ TEST_P(ZeroTensorTestsCheckDataType, WrapNonContiguousUserTensorPreservesByteStr
     const size_t dense_row_bytes = row_elements * element_type.bitwidth() / 8;
     const size_t padded_row_bytes = 2 * dense_row_bytes;
 
-    std::shared_ptr<::intel_npu::IEngineBackend> engine_backend = std::make_shared<::intel_npu::ZeroEngineBackend>();
+    std::shared_ptr<::intel_npu::IEngineBackend> engine_backend = std::make_shared<::intel_npu::NpuBackend>();
     auto zero_context = std::make_shared<::intel_npu::RemoteContextImpl>(engine_backend);
 
     // Backing memory holds 'rows' padded rows, i.e. twice the dense size.
@@ -610,8 +610,8 @@ TEST_P(ZeroTensorTestsCheckDataType, WrapNonContiguousUserTensorPreservesByteStr
     const Strides strides{padded_row_bytes, inner_stride};
     auto strided_tensor = make_tensor(element_type, shape, host_tensor->data(), strides);
 
-    std::shared_ptr<::intel_npu::ZeroTensor> zero_tensor;
-    ASSERT_NO_THROW(zero_tensor = std::make_shared<::intel_npu::ZeroTensor>(init_struct, strided_tensor));
+    std::shared_ptr<::intel_npu::NpuTensor> zero_tensor;
+    ASSERT_NO_THROW(zero_tensor = std::make_shared<::intel_npu::NpuTensor>(init_struct, strided_tensor));
     EXPECT_EQ(shape, zero_tensor->get_shape());
     EXPECT_EQ(strides, zero_tensor->get_strides());
     EXPECT_EQ(host_tensor->data(), zero_tensor->data());
@@ -620,14 +620,14 @@ TEST_P(ZeroTensorTestsCheckDataType, WrapNonContiguousUserTensorPreservesByteStr
 TEST_P(ZeroTensorTestsCheckDataType, IsContinuousDoesNotCrashForDenseTensors) {
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
 
-    std::shared_ptr<::intel_npu::IEngineBackend> engine_backend = std::make_shared<::intel_npu::ZeroEngineBackend>();
+    std::shared_ptr<::intel_npu::IEngineBackend> engine_backend = std::make_shared<::intel_npu::NpuBackend>();
     auto zero_context = std::make_shared<::intel_npu::RemoteContextImpl>(engine_backend);
 
     for (const auto& shape : {Shape{2, 16}, Shape{1, 2, 2, 2}, Shape{3, 5}}) {
         auto host_tensor = std::make_shared<::intel_npu::ZeroHostTensor>(zero_context, init_struct, element_type, shape);
         EXPECT_TRUE(host_tensor->is_continuous()) << shape;
 
-        auto zero_tensor = std::make_shared<::intel_npu::ZeroTensor>(init_struct, element_type, shape, true);
+        auto zero_tensor = std::make_shared<::intel_npu::NpuTensor>(init_struct, element_type, shape, true);
         EXPECT_TRUE(zero_tensor->is_continuous()) << shape;
     }
 }

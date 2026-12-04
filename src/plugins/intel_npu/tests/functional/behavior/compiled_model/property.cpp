@@ -13,7 +13,7 @@
 #include "common_test_utils/subgraph_builders/conv_pool_relu.hpp"
 #include "intel_npu/npu_private_properties.hpp"
 #include "openvino/core/log.hpp"
-#include "zero_backend.hpp"
+#include "backend.hpp"
 
 using namespace ov::test::behavior;
 
@@ -277,7 +277,7 @@ TEST_P(ClassExecutableNetworkInvalidDeviceIDTestSuite, InvalidNPUdeviceIDTest) {
     deviceName = configValue.as<std::string>();
     const bool is_non_negative_numeric_device_id = has_non_negative_numeric_suffix(deviceName);
 
-    auto backend = std::make_shared<::intel_npu::ZeroEngineBackend>();
+    auto backend = std::make_shared<::intel_npu::NpuBackend>();
     auto device = backend->getDevice();
     if (device != nullptr && device->getName() == ov::intel_npu::Platform::AUTO_DETECT &&
         is_non_negative_numeric_device_id) {
@@ -294,7 +294,7 @@ TEST_P(CheckCompilerTypeProperty, CheckCompilerTypePropertyFromCompiledModel) {
     ov::Core core;
     ov::CompiledModel compiled_model;
 
-    auto backend = std::make_shared<::intel_npu::ZeroEngineBackend>();
+    auto backend = std::make_shared<::intel_npu::NpuBackend>();
     auto device = backend->getDevice();
     auto platform = device->getName();
 
@@ -323,7 +323,7 @@ TEST_P(CheckCompilerTypeProperty, CheckCompilerTypePropertyFromCompiledModel) {
 TEST_P(CheckCompilerTypeProperty, CheckCompilerTypePropertyAfterSettingExtraConfigToGetProperty) {
     ov::Core core;
 
-    auto backend = std::make_shared<::intel_npu::ZeroEngineBackend>();
+    auto backend = std::make_shared<::intel_npu::NpuBackend>();
     auto device = backend->getDevice();
     auto platform = device->getName();
 
@@ -623,7 +623,7 @@ TEST_P(compatibility_CheckCompilerTypeProperty, CheckTurboWhenLoadingFromCacheWi
                                    core.compile_model(model, deviceName, {{ov::intel_npu::turbo(true)}}));
         }
 
-        auto backend = std::make_shared<::intel_npu::ZeroEngineBackend>();
+        auto backend = std::make_shared<::intel_npu::NpuBackend>();
         if (!backend->getDriver()->isCommandQueueExtSupported()) {
             // Loading from cache must only warn that the compile-time property is not used, not fail.
             ASSERT_NE(logs.find("Property 'NPU_TURBO' is recognized as a compiler option, will not be used for current "

@@ -12,7 +12,7 @@
 #include <mutex>
 #include <optional>
 
-#include "intel_npu/common/idevice.hpp"
+#include "intel_npu/utils/zero/idevice.hpp"
 #include "intel_npu/utils/logger/logger.hpp"
 #include "intel_npu/utils/zero/zero_api.hpp"
 #include "intel_npu/utils/zero/zero_driver.hpp"

@@ -21,8 +21,8 @@
 #include "compiler_option_support_helper.hpp"
 #include "functional_test_utils/ov_plugin_cache.hpp"
 #include "intel_npu/common/compiler_adapter_factory.hpp"
-#include "intel_npu/common/device_helpers.hpp"
-#include "intel_npu/common/npu.hpp"
+#include "device_helpers.hpp"
+#include "intel_npu/common/icompiled_model.hpp"
 #include "intel_npu/utils/zero/zero_init.hpp"
 #include "intel_npu/config/config.hpp"
 #include "intel_npu/config/npuw.hpp"
@@ -37,7 +37,7 @@
 #include "openvino/util/codec_xor.hpp"
 #include "plugin_property_manager.hpp"
 #include "shared_test_classes/base/ov_behavior_test_utils.hpp"
-#include "zero_backend.hpp"
+#include "backend.hpp"
 
 using ::testing::AllOf;
 using ::testing::HasSubstr;
@@ -84,7 +84,7 @@ public:
         SKIP_IF_CURRENT_TEST_IS_DISABLED()
         OVPluginTestBase::SetUp();
 
-        backend = ov::SoPtr<IEngineBackend>(std::make_shared<ZeroEngineBackend>());
+        backend = ov::SoPtr<IEngineBackend>(std::make_shared<NpuBackend>());
         const auto vclLoader = std::make_shared<VCLLoader>();
         vclFunctionsProvider = [vclLoader] {
             return vclLoader->sharedFunctions();
@@ -162,7 +162,8 @@ public:
         });
 
         const auto optionSupportCache = std::make_shared<::intel_npu::OptionSupportCache>();
-        const auto adapterFactory = std::make_shared<const ::intel_npu::CompilerAdapterFactory>(backend,
+        const auto adapterFactory = std::make_shared<const ::intel_npu::CompilerAdapterFactory>(backend ? backend->getDevice() : nullptr,
+                                                                                                backend ? backend->getContext() : nullptr,
                                                                                                 vclFunctionsProvider,
                                                                                                 optionSupportCache);
         propertiesManager = std::make_unique<PluginPropertyManager>(
@@ -694,7 +695,7 @@ TEST_P(CompatibilityCheckTests, CheckUnsupportedConfigWithGetMergedConfigAndUnkn
     localOptions->add<::intel_npu::COMPILER_TYPE>();
     const auto optionSupportCache = std::make_shared<::intel_npu::OptionSupportCache>();
     const auto adapterFactory =
-        std::make_shared<const ::intel_npu::CompilerAdapterFactory>(backend, vclFunctionsProvider, optionSupportCache);
+        std::make_shared<const ::intel_npu::CompilerAdapterFactory>(backend ? backend->getDevice() : nullptr, backend ? backend->getContext() : nullptr, vclFunctionsProvider, optionSupportCache);
     auto localPropertiesManager = std::make_unique<::intel_npu::PluginPropertyManager>(
         localOptions,
         backend,

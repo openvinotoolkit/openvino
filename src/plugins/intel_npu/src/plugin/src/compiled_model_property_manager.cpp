@@ -6,7 +6,7 @@
 
 #include <sstream>
 
-#include "intel_npu/common/device_helpers.hpp"
+#include "device_helpers.hpp"
 #include "intel_npu/config/options.hpp"
 #include "metadata.hpp"
 

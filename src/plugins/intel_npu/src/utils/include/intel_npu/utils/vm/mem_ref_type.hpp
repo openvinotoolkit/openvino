@@ -80,6 +80,11 @@ struct MemRefType {
     void setSize(const ov::Shape& shape);
     void setStrides(const ov::Strides& strides, int32_t elementSize = 1);
     void set(const void* basePtr, int64_t offset, std::shared_ptr<ov::ITensor> tensor);
+    // The same from what the tensor would have said: its shape and its strides in elements, empty strides mean contiguous
+    void set(const void* basePtr,
+             int64_t offset,
+             const std::vector<size_t>& shape,
+             const std::vector<size_t>& elementStrides);
     void updateStride();
     bool isDirty() const;
     uint32_t getDirtyFlag() const;
