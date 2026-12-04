@@ -10,7 +10,7 @@ those guides are mandatory findings.
 
 ## Pass placement
 
-- **Mandatory.** Register a fusion at the pipeline stage where its pattern
+- **Check.** Register a fusion at the pipeline stage where its pattern
   still exists. Earlier passes rewrite patterns:
   - `CommonOptimizations` (PreLpt) folds constant multiplies after a MatMul,
     scalar or per-output-channel, into the weights (`MatMulMultiplyFusion`);

@@ -69,7 +69,9 @@ Applies to `src/plugins/intel_cpu/src/nodes/kernels/` (JIT, intrinsics,
 
 ## Threading
 
-- **Mandatory.** Use `CpuParallel` for parallel sections in new kernels.
+- **Check.** Use `CpuParallel` for parallel sections in new kernels, unless
+  the kernel runs inside an existing parallel region or a documented
+  exception applies.
 - **Check.** Per-thread buffers must be indexed the same way the
   partitioner counts threads. With the AUTO partitioner, which is chosen on
   some hybrid CPU configs or set by the user, the `ithr` passed to

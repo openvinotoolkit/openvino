@@ -79,12 +79,10 @@ one.
 
 ### Know the defaults that make paths reachable
 
-- By default (`PERFORMANCE` mode), bf16 is selected only on hosts with
-  native AVX512_BF16. An explicit `hint::inference_precision=bf16` is also
-  honored on plain `avx512_core` (bf16 is converted in software, e.g. by the
-  emitters) and on AVX2_VNNI_2. Elsewhere the node runs in f32, with reorders
-  around it. See the precision rules in [node.md](references/node.md) and
-  check `config.cpp` / `utils/precision_support.cpp` at the reviewed revision.
+- Which precisions the plugin selects, and on which hosts, is described once
+  in "Which precisions the plugin selects" in [node.md](references/node.md).
+  Verify it against `config.cpp` and `utils/precision_support.cpp` at the
+  reviewed revision.
 - Functional test configs force f32 inference precision unless the test sets
   `inference_precision` or uses `ACCURACY` mode
   (`shared_tests_instances/core_config.cpp`). They also convert bf16/f16 to
@@ -95,32 +93,30 @@ one.
 
 ### Check reuse before accepting new code
 
-For every new piece of code in the PR, whether it's a helper, kernel,
-executor, pass, pattern, or test class, search the repository for something
-that already does the job. Do this for every component, not only kernels.
-This is a **Check**, not a mandatory rule. Report duplication only when it
-creates a concrete correctness, compatibility, performance, or substantial
-maintenance risk, as `code-review` requires. Name the existing component and
-the risk. The fix is to reuse or extend the existing code or, when a real gap
-exists, to share one implementation between the new and old users. Concrete,
-verifiable reuse rules (load/store emitters, `CPU_NODE_ASSERT`,
-`TypeMapping`, etc.) are mandatory rules in the reference files.
+For every new helper, kernel, executor, pass, pattern, or test class,
+search the CPU plugin and the shared test code for an existing component that
+already does the job. This is a **Check**. Name the existing component and the
+concrete risk of the duplicate. The fix is to reuse or extend the existing
+code or, when a real gap exists, to share one implementation. The reference files
+([nodes](references/node.md), [kernels](references/kernels.md),
+[pipeline](references/pipeline.md), [tests](references/tests.md)) hold the
+detailed reuse rules for each component.
 
 The in-repo architecture docs are the source of truth for the existing
 abstractions: [nodes/README.md](../../../src/plugins/intel_cpu/src/nodes/README.md),
 [nodes/executors/README.md](../../../src/plugins/intel_cpu/src/nodes/executors/README.md),
 and [nodes/kernels/simd/README.md](../../../src/plugins/intel_cpu/src/nodes/kernels/simd/README.md).
 
-Search at least these places:
+Search the places below. The named abstractions and the rules for using them
+are listed once, in the reference for each component.
 
-| Component | Reuse before creating |
-| --- | --- |
-| Nodes | Similar nodes (FullyConnected, MatMul, GatherMatmul, ScaledDotProductAttention, PagedAttention, GatedDeltaNet) for lifecycle, memory binding, and state handling; `CPU_NODE_ASSERT` / `CPU_NODE_THROW`; `ShapeInferFactory` / `shape_inference.cpp` |
-| Executors | `ExecutorFactory`, FC executors (`DnnlFCPrimitive`), `TypeMapping`, implementation lists, `VERIFY`, existing shared helpers (decompression params, row bucketing) |
-| Kernels | `jit_load_emitter` / `jit_store_emitter`, existing emitters, `nodes/kernels/simd`, `scaled_attn/common.hpp` (`cvt_copy`, `dot_product`, horizontal sums), brgemm and attention helpers, `PlainTensor`, `CpuParallel`, the shared scratchpad, `utils/general_utils.h`, `ov::float16` / `ov::bfloat16` conversions |
-| Transformations | Common passes (`convert_pagedattn_inputs`, `ConvertFullyConnectedToFullyConnectedCompressed`, `SymbolicOptimizations`), `CompressedWeightsBlock`, pattern predicates, `optional<>` / `operator\|`, existing CPU pipeline stages and graph-optimizer helpers |
-| Tests | Shared single-layer and subgraph test classes (shared between CPU and GPU where possible), `cpu_test_utils`, `filter_cpu_info`, reference implementations, `TransformationTestsF`, existing suites that a new instance can extend |
-| Build | Existing `sources.cmake` lists and `cross_compiled_file` entries |
+| Component | Where to look | Rules |
+| --- | --- | --- |
+| Nodes and executors | Similar nodes, `ExecutorFactory`, implementation lists, `ShapeInferFactory` | [node.md](references/node.md) |
+| Kernels | Existing emitters, `nodes/kernels/simd`, shared attention helpers, scratchpad, `CpuParallel` | [kernels.md](references/kernels.md) |
+| Transformations | Common passes, pattern predicates, existing CPU pipeline stages | [pipeline.md](references/pipeline.md) |
+| Tests | Shared single-layer and subgraph test classes (shared between CPU and GPU where possible), `cpu_test_utils`, `filter_cpu_info`, existing suites a new instance can extend | [tests.md](references/tests.md) |
+| Build | Existing `sources.cmake` lists and `cross_compiled_file` entries | [cmake.md](../code-review/references/cmake.md) |
 
 When the PR adds a new abstraction anyway, the PR description should say
 which existing component was considered and why it doesn't fit. If it
@@ -128,22 +124,17 @@ doesn't, ask.
 
 ### Check code comments
 
-Apply these rules to every comment that the PR adds or changes, in all
-components (nodes, kernels, passes, tests, CMake). Both are **Mandatory**.
+Apply this rule to every comment that the PR adds or changes, in all
+components (nodes, kernels, passes, tests, CMake).
 
-- **Keep each comment under 2 lines.** A comment states the constraint or the
-  reason ("why"), not a walkthrough of the code. Move longer design notes,
-  derivations, and benchmark numbers to the PR description or to a README.
-  License and copyright headers are exempt.
-- **Check that the comment and the code agree.** Read each comment next to
-  the code it describes. It must match the current names, conditions,
-  constants, types, ports, and execution order, and it must give the real
-  reason for a constraint. Flag comments that went stale after an edit,
-  comments copied from another node or op, and comments that describe
-  behavior the code doesn't have.
+- **Check.** The comment and the code agree. Read each comment next to the
+  code it describes. It must match the current names, conditions, constants,
+  types, ports, and execution order, and it must give the real reason for a
+  constraint. Flag comments that went stale after an edit, comments copied
+  from another node or op, and comments that describe behavior the code
+  doesn't have.
 
-The fix is to shorten the comment, or to update or delete it so that it
-matches the code.
+The fix is to update or delete the comment so that it matches the code.
 
 ### Evaluate performance and accuracy impact
 
@@ -210,69 +201,16 @@ that CPU-specific coverage was not applied.
 
 The reference files contain two kinds of rules:
 
-- **Mandatory** rules are CPU plugin conventions that reviewers enforce. A
-  verified violation is at least a medium finding: cite the rule, state the
-  consequence, and give the prescribed fix.
-- **Check** items are investigative prompts. If you find no evidence for
-  them, that doesn't make the code defective.
-
-## Review comment style
-
-Write the review report and each inline comment in this style. It applies on
-top of the `code-review` [delivery contract](../code-review/references/delivery.md),
-which still defines the report order.
-
-### Review summary (the top-level review comment)
-
-- Open with one line on what the PR does well or intends, without
-  flattery.
-- Name the main blocking issue and its location (`file:line`) in one
-  sentence.
-- Group the remaining inline comments by kind in one sentence, e.g.
-  "Additional inline comments cover factual inaccuracies, routing and scope
-  gaps, and minor cleanup."
-- Mention non-code items (PR description placeholders, missing ticket) at the
-  end.
-
-### Inline comments
-
-- **Start with a bold label** that names the kind of problem, followed by a
-  colon. Put the severity in the label when it matters:
-  `**Blocking — <short title>:**`, `**Factual inaccuracy:**`,
-  `**Missing <requirement>:**`, `Minor inaccuracy:`. Skip the label for short
-  nits.
-- **State the problem in one or two sentences**, as a fact about the code,
-  not as an opinion.
-- **Cite evidence inline** as backticked repo paths with line numbers, such
-  as `src/plugins/intel_cpu/sources.cmake:1181` or `cpu_parallel.hpp:115, 249`.
-  Cite the guide or rule that is violated, if any.
-- **List instances as a numbered list** when there is more than one. Give each
-  item its own evidence.
-- **End with `**Suggested fix:**`** and a concrete action: exact replacement
-  wording, the API to use, or the file and list to update. When there are
-  options, say which one is acceptable here and which can be a follow-up
-  ("either here or in a tracked follow-up").
-- **Keep one root cause per comment.** Mention related duplicates inside the
-  same comment ("Apply the same qualifier in `tests.md:5-6`") instead of
-  posting repeats.
-- **Be concise.** No preamble, no restating the diff, and no hedging beyond
-  what the evidence supports.
-
-Example:
-
-```markdown
-**Blocking — Mandatory conflict with `add-cpu-op`:** Reporting deviations from
-`add-cpu-op` as mandatory findings conflicts with this skill in at least two
-places:
-
-1. `add-cpu-op/step2-implementation.md:53` says sources are globbed, but
-   `src/plugins/intel_cpu/sources.cmake` lists them explicitly.
-2. `add-cpu-op/step4-testing.md:183` tests bf16 without
-   `hint::inference_precision`, which `core_config.cpp:15-19` overrides to f32.
-
-**Suggested fix:** Treat `add-cpu-op` as informational and state that this
-skill takes precedence on conflicts.
-```
+- **Mandatory** rules are CPU plugin conventions that can be verified from
+  the diff and the surrounding code alone (by reading or grepping), with one
+  prescribed fix. A verified violation is at least a medium finding: cite the
+  rule, state the consequence, and give the prescribed fix. A rule that
+  states an exception doesn't apply when the exception holds. If the PR
+  documents a justified deviation, treat it as a question, not a defect.
+- **Check** items need judgement or measurement. They are investigative
+  prompts. If you find no evidence for them, that doesn't make the code
+  defective. Rate a finding from a Check by the `code-review` severity rules,
+  from its demonstrated impact.
 
 ## CPU priority checklist (summary)
 
@@ -282,8 +220,8 @@ Use the references for detail. Check at least:
    `isSupportedOperation` accepts has an implementation on every host it
    claims. Rejections happen at query time, not by throwing in
    `initSupportedPrimitiveDescriptors` or `compile_model`.
-2. **Precision vs ISA.** bf16/f16 ports are selected only when the host can
-   run them, using a `TypeMapping` with an f32 fallback. Compressed weights
+2. **Precision vs ISA.** bf16/f16 ports are selected only when an executor
+   can run them on the host, with an f32 fallback otherwise. Compressed weights
    with f16 or non-native bf16 sources are handled.
 3. **Build vs runtime ISA.** Kernel availability checks the compiled variant
    (`HAVE_AVX512F` etc.), not only `mayiuse()`. Stubs return a "not
@@ -314,13 +252,12 @@ Use the references for detail. Check at least:
    precision change, `scaled_attn` edits, or changes to a generic node made
    "for" a new kernel). So are changes to shared infrastructure that affect
    all nodes, unless they are justified and tested.
-10. **Reuse rather than create.** New helpers, kernels, executors, passes,
-    and test classes don't duplicate existing ones in a way that creates a
-    concrete risk. See "Check reuse before accepting new code" above.
+10. **Reuse rather than create.** See "Check reuse before accepting new code"
+    above.
 11. **Performance and accuracy impact.** You estimated the impact as described
     in "Evaluate performance and accuracy impact" above.
     If it is big, the PR includes before/after performance and accuracy
     results on the affected ISA and precisions, or the review asks for them.
-12. **Hygiene.** No debug prints, `ov::serialize` calls, commented-out code,
-    or benchmark anecdotes left in comments. New or changed comments are
-    under 2 lines and match the code (see "Check code comments" above).
+12. **Hygiene.** No `ov::serialize` calls or benchmark anecdotes left in code
+    or comments. New or changed comments match the code (see "Check code
+    comments" above).

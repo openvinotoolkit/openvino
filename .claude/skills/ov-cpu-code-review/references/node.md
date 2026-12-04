@@ -23,16 +23,38 @@ Applies to `src/plugins/intel_cpu/src/nodes/`, `nodes/executors/`,
   is appended to `CPU_PLUGIN_SRCS` only under `if(X86_64)`. They must not be
   in the initial platform-common `set(CPU_PLUGIN_SRCS ...)` list. Headers that are
   x64-only don't need `OPENVINO_ARCH_X86_64` guards (dead macros).
-- **Check.** `isSupportedOperation()` checks `op` for null before
-  `ov::is_type`, or relies on a documented caller guarantee.
+- **Check.** `isSupportedOperation()` doesn't dereference `op` (e.g.
+  `op->get_...`) before it is known to be non-null. `ov::is_type` itself is
+  null-safe, so don't report a missing guard before it.
 
 ## Precision negotiation
+
+### Which precisions the plugin selects
+
+This is the single description of the defaults. Other files link here.
+
+- `PERFORMANCE` mode, no explicit hint: bf16 only with native AVX512_BF16
+  (`ov::with_cpu_x86_bfloat16()`); on ARM, f16 on fp16-capable hosts;
+  otherwise f32.
+- `ACCURACY` mode: `inferencePrecision` is `dynamic`, which is why
+  `core_config.cpp` doesn't apply its f32 override (see
+  [tests.md](tests.md)).
+- An explicit `hint::inference_precision=bf16` is also honored on plain
+  `avx512_core` (bf16 is converted in software, e.g. by the emitters) and on
+  AVX2_VNNI_2.
+- f16 needs `avx512_core_fp16`, AVX2_VNNI_2, or ARM fp16. Plain AVX2 never
+  runs bf16/f16.
+
+Source of truth: `config.cpp` and `utils/precision_support.cpp`.
+
+### Rules
 
 - **Mandatory.** Choose port precisions with the executor `TypeMapping`
   mechanism (`TypeMaskAlias`, `bypass()`, `use<N>()`, `just<T>()`), as in
   `fullyconnected_implementations.cpp`. Don't hard-code a uniform precision
-  from one port. Map hosts that can't run bf16/f16 natively to f32 instead
-  of failing with "no supported implementation".
+  from one port. When no available executor supports the requested bf16/f16
+  (natively or through software conversion), fall back to f32 instead of
+  failing with "no supported implementation".
 - **Check.** Compressed integer weights with an f16 source, or with bf16 on
   a host without native bf16: oneDNN FC enables weight decompression only on
   AVX2+ hosts with f32/bf16 sources. Route these cases to an f32 source while
@@ -40,13 +62,8 @@ Applies to `src/plugins/intel_cpu/src/nodes/`, `nodes/executors/`,
   Check that the case doesn't fall into a catch-all mapping that converts
   the weights to f32 too.
 - **Check.** Match the kernel's bf16/f16 paths to the precisions the plugin
-  actually selects (`utils/precision_support.cpp`):
-  - bf16 is the default only with native AVX512_BF16, but an explicit bf16
-    hint is also honored on plain AVX-512 (`avx512_core`) and AVX2_VNNI_2;
-  - f16 needs `avx512_core_fp16`, AVX2_VNNI_2, or ARM fp16;
-  - plain AVX2 never runs bf16/f16.
-
-  A bf16/f16 kernel must either handle `avx512_core` without native bf16 by
+  actually selects (see "Which precisions the plugin selects" above). A
+  bf16/f16 kernel must either handle `avx512_core` without native bf16 by
   converting to f32 through the emitters, or reject it through the
   `TypeMapping`. Code for combinations the plugin never selects is dead
   complexity. Inside the kernel, compute in f32 and use the load/store
@@ -57,10 +74,12 @@ Applies to `src/plugins/intel_cpu/src/nodes/`, `nodes/executors/`,
   disagree with the op's "all float inputs share one type" rule when the data
   is f32 and the hint is bf16. Take the type from the data input when it is
   static.
-- **Mandatory.** Use `ov::with_cpu_x86_*()` (`system_conf.hpp`) for feature
-  checks in nodes and tests where a matching helper exists, instead of the
-  oneDNN `mayiuse` API. Don't change `cpuUtils` from PRIVATE to PUBLIC just
-  to reach ISA helpers from tests.
+- **Check.** Prefer `ov::with_cpu_x86_*()` (`system_conf.hpp`) for node-level
+  support queries and in tests where a matching helper exists. Keep
+  `mayiuse()` in emitters, JIT-internal ISA checks, and checks of oneDNN
+  implementation availability, because the two obey independent ISA caps.
+  Don't change `cpuUtils` from PRIVATE to PUBLIC just to reach ISA helpers
+  from tests.
 
 ## Shape inference
 
@@ -76,7 +95,7 @@ Applies to `src/plugins/intel_cpu/src/nodes/`, `nodes/executors/`,
 
 ## Input validation at execution
 
-- **Mandatory.** Kernels index raw memory with `PlainTensor` or pointers,
+- **Check.** Kernels index raw memory with `PlainTensor` or pointers,
   without bounds checks. The node must validate, once per inference and
   before the kernel runs, every cross-input shape relation that the kernel
   relies on. This covers: batch and head dims across inputs and states, cache
@@ -84,7 +103,7 @@ Applies to `src/plugins/intel_cpu/src/nodes/`, `nodes/executors/`,
   `dims[i]` is read, and page-table and `subsequence_begins` coverage
   (`token_begins[0] == 0`, last entry equals `num_tokens`). If the core op
   checks only `compatible()` at compile time, dynamic batch changes can still
-  cause heap overflows.
+  cause heap overflows, which you rate by their demonstrated impact.
 - **Check.** Put the checks in one validation point. Don't add them per
   token or per page inside kernels. If the core op spec or `shape_infer`
   guarantees an invariant, don't duplicate it in the kernel. Reference
@@ -100,12 +119,13 @@ Applies to `src/plugins/intel_cpu/src/nodes/`, `nodes/executors/`,
   FullyConnected, MatMul, and GatherMatmul do. Edge memory objects don't
   change after `Graph::Allocate()`: reshapes update the descriptor in place,
   and user tensors swap the memory block. Don't re-bind in `execute()` or
-  `prepareParams()`.
+  `prepareParams()`, unless the PR shows that the memory object really
+  changes there and explains why.
 - **Check.** Put shape-dependent setup in `prepareParams()`, not
   `execute()`. Don't override `needPrepareParams()` when the base class
   check for changed input shapes is enough.
-- **Check.** Remove unused members, for example a buffer that is declared
-  but actually allocated on the scratchpad, and unused headers.
+- **Check.** Remove a buffer member that is declared but actually allocated
+  on the scratchpad.
 - **Check.** Use the naming style of the surrounding Node code: camelCase
   methods such as `bindMemoryArguments`.
 

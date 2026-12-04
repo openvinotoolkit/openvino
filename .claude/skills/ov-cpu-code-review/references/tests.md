@@ -12,7 +12,7 @@ For transformation unit tests, apply the `ov-transformation-tests` skill and
 
 ## Test structure
 
-- **Mandatory.** When a CPU fusion produces an internal op from standard
+- **Check.** When a CPU fusion produces an internal op from standard
   ops, test it through that subgraph, not by building the internal op
   directly. This exercises the real fusion, and the TEMPLATE plugin can
   compute the reference from standard ops. Assert that the fused node was
@@ -69,7 +69,11 @@ For transformation unit tests, apply the `ov-transformation-tests` skill and
   tests included. It forces `inference_precision=f32` unless the test sets
   the hint or uses `execution_mode=ACCURACY`. So a test that only builds a
   bf16 model doesn't cover the production bf16 path. Filter bf16/f16 configs
-  by host ISA support (`ov::with_cpu_x86_bfloat16()`, `filterCPUInfo*`).
+  by the requirements of the implementation under test and by the applicable
+  ISA caps (`filterCPUInfo*`). Use `ov::with_cpu_x86_bfloat16()` only for
+  kernels that need native AVX512_BF16. It would skip the software-conversion
+  paths on plain AVX-512 and AVX2_VNNI_2 (see "Which precisions the plugin
+  selects" in [node.md](node.md)).
 - **Check.** By default, `core_configuration` also converts bf16/f16 to f32
   in the reference model (`convert_precisions`). If a test disables that,
   uses `ACCURACY` mode, or provides its own reference, check that the
@@ -129,7 +133,7 @@ For transformation unit tests, apply the `ov-transformation-tests` skill and
 ## Hygiene
 
 - **Mandatory.** Remove debug artifacts from tests: `ov::serialize(...)` to
-  the CWD, `std::cout`, and commented-out code. Remove unused locals, such as
-  parameters created but never connected to the model, and unused includes.
+  the CWD. Remove parameters that are created but never connected to the
+  model.
 - **Check.** Helpers use the parameters passed to them instead of re-reading
   globals or fixture fields.
