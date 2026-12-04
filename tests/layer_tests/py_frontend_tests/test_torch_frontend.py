@@ -897,9 +897,10 @@ def test_module_extension_dynamo_custom_callbacks():
 
 
 @pytest.mark.precommit
+@pytest.mark.parametrize("dynamo", [False, True], ids=["torchscript", "export"])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16])
 @pytest.mark.parametrize("kind", ["linear", "conv1d"])
-def test_patched_projection_output_view_mutation(dtype, kind):
+def test_patched_projection_output_view_mutation(dtype, kind, dynamo):
     from openvino import convert_model, compile_model
     from openvino.frontend.pytorch import patch_model
 
@@ -925,17 +926,20 @@ def test_patched_projection_output_view_mutation(dtype, kind):
     with torch.no_grad():
         expected = tuple(value.numpy() for value in model(example))
         try:
-            patch_model.__make_16bit_traceable(model)
-            converted = convert_model(model, example_input=example)
+            if not dynamo:
+                patch_model.__make_16bit_traceable(model)
+            converted = convert_model(model, example_input=example, dynamo=dynamo)
             actual = compile_model(converted, "CPU", default_cfg)(example.numpy())
             for index, value in enumerate(expected):
                 np.testing.assert_allclose(actual[index], value, atol=2e-3, rtol=2e-3)
         finally:
-            patch_model.unpatch_model(model, "_openvino_module_extension_patch_orig_forward")
+            if not dynamo:
+                patch_model.unpatch_model(model, "_openvino_module_extension_patch_orig_forward")
 
 
 @pytest.mark.precommit
-def test_patched_bmm_output_view_mutation():
+@pytest.mark.parametrize("dynamo", [False, True], ids=["torchscript", "export"])
+def test_patched_bmm_output_view_mutation(dynamo):
     from openvino import convert_model, compile_model
     from openvino.frontend.pytorch import patch_model
 
@@ -952,19 +956,22 @@ def test_patched_bmm_output_view_mutation():
     with torch.no_grad():
         expected = tuple(value.numpy().copy() for value in model(*example))
         try:
-            patch_model.__make_16bit_traceable(model)
-            converted = convert_model(model, example_input=example)
+            if not dynamo:
+                patch_model.__make_16bit_traceable(model)
+            converted = convert_model(model, example_input=example, dynamo=dynamo)
             actual = compile_model(converted, "CPU", default_cfg)([value.numpy() for value in example])
             for index, value in enumerate(expected):
                 np.testing.assert_allclose(actual[index], value, atol=1e-5, rtol=1e-5)
         finally:
-            patch_model.unpatch_model(model, "_openvino_module_extension_patch_orig_forward")
+            if not dynamo:
+                patch_model.unpatch_model(model, "_openvino_module_extension_patch_orig_forward")
 
 
 @pytest.mark.precommit
+@pytest.mark.parametrize("dynamo", [False, True], ids=["torchscript", "export"])
 @pytest.mark.parametrize("target_op", ["aten::sin", "CustomSin"])
 @pytest.mark.parametrize("mutation", ["view", "direct"])
-def test_custom_module_extension_output_mutation(target_op, mutation):
+def test_custom_module_extension_output_mutation(target_op, mutation, dynamo):
     from openvino import convert_model, compile_model
     from openvino.frontend.pytorch import ModuleExtension, ConversionExtension
 
@@ -995,7 +1002,7 @@ def test_custom_module_extension_output_mutation(target_op, mutation):
 
     with torch.no_grad():
         expected = tuple(value.numpy().copy() for value in model(example))
-        converted = convert_model(model, example_input=example, extension=extensions)
+        converted = convert_model(model, example_input=example, extension=extensions, dynamo=dynamo)
         actual = compile_model(converted, "CPU", default_cfg)(example.numpy())
     for index, value in enumerate(expected):
         np.testing.assert_allclose(actual[index], value, atol=1e-5, rtol=1e-5)
@@ -3133,7 +3140,8 @@ class TestConvertModelDynamo:
         actual = compile_model(ov_model, "CPU", default_cfg)([values[0].numpy()])[0]
         np.testing.assert_array_equal(actual, model(values).numpy())
 
-    def test_repeated_example_tensor_is_rejected(self):
+    @pytest.mark.parametrize("dynamo_kwargs", [{}, {"dynamo": True}])
+    def test_repeated_example_tensor_is_rejected(self, dynamo_kwargs):
         from openvino import convert_model
         from openvino.tools.ovc.error import Error
 
@@ -3143,7 +3151,7 @@ class TestConvertModelDynamo:
 
         example = torch.ones(2, 3)
         with pytest.raises(Error, match="same tensor in multiple positions"):
-            convert_model(Subtract(), example_input=(example, example), dynamo=True)
+            convert_model(Subtract(), example_input=(example, example), **dynamo_kwargs)
 
     @pytest.mark.precommit
     @pytest.mark.parametrize("model_format", ["dynamo", "exported_program", "decomposed"])
@@ -3214,7 +3222,7 @@ class TestConvertModelDynamo:
                 if node.get_type_name() in ("Relu", "Sigmoid")] == names
 
         if model_format == "dynamo":
-            traced = convert_model(model, example_input=example)
+            traced = convert_model(model, example_input=example, dynamo=False)
             assert {node.get_friendly_name() for node in traced.get_ordered_ops()
                     if node.get_type_name() == "Relu"} == {
                 "__module.encoder.0.activation/aten::relu/Relu",
@@ -3302,7 +3310,44 @@ class TestConvertModelDynamo:
             np.testing.assert_allclose(res[0], inp * 2.0, atol=1e-5, rtol=1e-5)
 
 
-    def test_no_example_input_is_an_error(self):
+    def test_default_uses_export_and_torchscript_can_be_selected(self):
+        from openvino import convert_model, compile_model
+
+        class Dummy(torch.nn.Module):
+            def forward(self, x):
+                return x * 2
+
+        example = torch.ones(2, 4)
+        with pytest.warns(DeprecationWarning, match="defaults to torch.export") as recorded:
+            exported = convert_model(Dummy(), example_input=example)
+        traced = convert_model(Dummy(), example_input=example, dynamo=False)
+
+        assert recorded[0].filename == __file__
+        assert exported.input(0).get_partial_shape() == PartialShape([2, 4])
+        assert traced.input(0).get_partial_shape() == PartialShape([-1, -1])
+        result = compile_model(traced, "CPU", default_cfg)([np.ones((3, 4), dtype=np.float32)])
+        np.testing.assert_array_equal(result[0], np.full((3, 4), 2, dtype=np.float32))
+
+    @pytest.mark.parametrize("source", ["decoder", "file"])
+    def test_existing_torchscript_keeps_dynamic_shape(self, source, tmp_path):
+        from openvino import convert_model, compile_model
+        from openvino.frontend.pytorch.ts_decoder import TorchScriptPythonDecoder
+
+        example = torch.ones(2, 4)
+        scripted = torch.jit.trace(torch.nn.ReLU(), example)
+        if source == "file":
+            model = tmp_path / "model.pt"
+            torch.jit.save(scripted, model)
+        else:
+            model = TorchScriptPythonDecoder(scripted, example_input=(example,))
+
+        converted = convert_model(model, example_input=example)
+        assert converted.input(0).get_partial_shape() == PartialShape([-1, -1])
+        result = compile_model(converted, "CPU", default_cfg)([np.ones((3, 4), dtype=np.float32)])
+        np.testing.assert_array_equal(result[0], np.ones((3, 4), dtype=np.float32))
+
+    @pytest.mark.parametrize("dynamo_kwargs", [{}, {"dynamo": True}])
+    def test_no_example_input_is_an_error(self, dynamo_kwargs):
         from openvino import convert_model
         from openvino.tools.ovc.error import Error
 
@@ -3311,7 +3356,7 @@ class TestConvertModelDynamo:
                 return x * 2
 
         with pytest.raises(Error, match="example_input is required when dynamo=True"):
-            convert_model(Dummy(), input=(PartialShape([-1, -1]), Type.f32), dynamo=True)
+            convert_model(Dummy(), input=(PartialShape([-1, -1]), Type.f32), **dynamo_kwargs)
 
     def test_no_example_input_uses_scripting_when_selected(self):
         from openvino import convert_model, compile_model
@@ -3325,20 +3370,22 @@ class TestConvertModelDynamo:
         np.testing.assert_array_equal(result[0], np.full((3, 4), 2, dtype=np.float32))
 
     @pytest.mark.parametrize("capture", ["script", "trace"])
-    def test_scriptmodule_does_not_fall_back_to_torchscript(self, capture):
+    @pytest.mark.parametrize("dynamo_kwargs", [{}, {"dynamo": True}])
+    def test_scriptmodule_does_not_fall_back_to_torchscript(self, capture, dynamo_kwargs):
         from openvino import convert_model, compile_model
 
         example = torch.ones(2, 4)
         model = torch.nn.ReLU().eval()
         scripted = torch.jit.script(model) if capture == "script" else torch.jit.trace(model, example)
         with pytest.raises(ValueError, match="Exporting a ScriptModule is not supported"):
-            convert_model(scripted, example_input=example, dynamo=True)
+            convert_model(scripted, example_input=example, **dynamo_kwargs)
 
         converted = convert_model(scripted, example_input=example, dynamo=False)
         result = compile_model(converted, "CPU", default_cfg)([example.numpy()])
         np.testing.assert_array_equal(result[0], example.numpy())
 
-    def test_scriptfunction_requires_explicit_torchscript(self):
+    @pytest.mark.parametrize("dynamo_kwargs", [{}, {"dynamo": True}])
+    def test_scriptfunction_requires_explicit_torchscript(self, dynamo_kwargs):
         from openvino import convert_model, compile_model
         from openvino.tools.ovc.error import Error
 
@@ -3348,31 +3395,14 @@ class TestConvertModelDynamo:
         example = torch.ones(2, 4)
         scripted = torch.jit.script(relu)
         with pytest.raises(Error, match="torch.export does not support torch.jit.ScriptFunction"):
-            convert_model(scripted, example_input=example, dynamo=True)
+            convert_model(scripted, example_input=example, **dynamo_kwargs)
 
         converted = convert_model(scripted, example_input=example, dynamo=False)
         result = compile_model(converted, "CPU", default_cfg)([example.numpy()])
         np.testing.assert_array_equal(result[0], example.numpy())
 
-    @pytest.mark.parametrize("version,expected", [
-        ("2.15.1+cpu", False), ("2.16.0.dev20261201+cpu", True), ("2.16.0a0+git1234", True), ("2.16.0", True),
-        ("3.0.0", True)])
-    def test_default_dynamo_depends_on_torch_version(self, monkeypatch, version, expected):
-        from openvino import convert_model
-        from openvino.tools.ovc.error import Error
-        from openvino.tools.ovc.moc_frontend.pytorch_frontend_utils import default_dynamo
-
-        model = aten_relu()
-        monkeypatch.setattr(torch, "__version__", version)
-        assert default_dynamo(model) is expected
-        assert default_dynamo(torch.jit.script(model)) is False
-        if expected:
-            with pytest.raises(Error, match="example_input is required when dynamo=True"):
-                convert_model(model)
-        else:
-            convert_model(model, example_input=torch.ones(2, 4))
-
-    def test_export_failure_is_not_retried_with_torchscript(self, monkeypatch):
+    @pytest.mark.parametrize("dynamo_kwargs", [{}, {"dynamo": True}])
+    def test_export_failure_is_not_retried_with_torchscript(self, monkeypatch, dynamo_kwargs):
         from openvino import convert_model
         from openvino.frontend.pytorch.fx_decoder import TorchFXPythonDecoder
 
@@ -3381,7 +3411,7 @@ class TestConvertModelDynamo:
 
         monkeypatch.setattr(TorchFXPythonDecoder, "_export", fail_export)
         with pytest.raises(RuntimeError, match="export failed"):
-            convert_model(torch.nn.ReLU(), example_input=torch.ones(2, 4), dynamo=True)
+            convert_model(torch.nn.ReLU(), example_input=torch.ones(2, 4), **dynamo_kwargs)
 
     @pytest.mark.parametrize("batch", [1, 6])
     def test_dynamic_shape_cannot_bypass_export_guards(self, batch):
@@ -3423,13 +3453,14 @@ class TestConvertModelDynamo:
         assert len(converted.inputs) == 0
         np.testing.assert_array_equal(compile_model(converted, "CPU", default_cfg)()[0], [3.0])
 
-    def test_old_torch_requires_export_support(self, monkeypatch):
+    @pytest.mark.parametrize("dynamo_kwargs", [{}, {"dynamo": True}])
+    def test_old_torch_requires_export_support(self, monkeypatch, dynamo_kwargs):
         from openvino import convert_model
         from openvino.tools.ovc.error import Error
 
         monkeypatch.setattr(torch.export, "Dim", object())
         with pytest.raises(Error, match="requires PyTorch >= 2.6"):
-            convert_model(torch.nn.ReLU(), example_input=torch.ones(2, 4), dynamo=True)
+            convert_model(torch.nn.ReLU(), example_input=torch.ones(2, 4), **dynamo_kwargs)
         converted = convert_model(torch.nn.ReLU(), example_input=torch.ones(2, 4), dynamo=False)
         assert converted.input(0).get_partial_shape() == PartialShape([-1, -1])
 

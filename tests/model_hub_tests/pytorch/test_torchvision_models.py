@@ -30,7 +30,7 @@ class TestTorchHubConvertModel(TorchFP32ConvertModel):
 
     @pytest.mark.precommit
     @pytest.mark.nightly
-    @pytest.mark.parametrize("mode,dynamo", [("trace", False), ("export", True), (None, False)])
+    @pytest.mark.parametrize("mode,dynamo", [("trace", False), ("export", True), (None, True)])
     def test_convert_model_mode_selection(self, monkeypatch, mode, dynamo, ie_device):
         calls = []
         monkeypatch.setattr("torch_utils.convert_model", lambda model, **kwargs: calls.append(kwargs))
