@@ -23,7 +23,8 @@ class TRANSFORMATIONS_API AlignMixedFP32FP16Types;
  * - disable_conversion(node, f16): set and propagated by MarkSugraphsToKeepInMixedPrecision;
  * - disable_conversion(node, f32, f16): honored here and by ConvertPrecision, never propagated by
  *   MarkSugraphsToKeepInMixedPrecision.
- * A Convert inserted before a kept node gets the same mark form as that node.
+ * A Convert inserted before a kept node gets the same mark form as that node; one inserted after it is unmarked.
+ * A Convert of these forms is recognized as a boundary on a later run, so running the pass again changes nothing.
  */
 class ov::pass::AlignMixedFP32FP16Types : public ov::pass::ModelPass {
 public:

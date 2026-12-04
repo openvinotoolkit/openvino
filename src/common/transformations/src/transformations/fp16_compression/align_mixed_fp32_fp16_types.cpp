@@ -23,6 +23,16 @@ bool is_kept_in_f32(const std::shared_ptr<const Node>& node) {
     return is_conversion_disabled(node, element::f32, element::f16);
 }
 
+// A Convert of the form this pass inserts: Convert(x, x.type) with constant folding disabled, as created below.
+// Kept in f32, it is the Convert before a kept node; not kept, the Convert after one. Either is already the f32/f16
+// boundary, so a later run must not insert another Convert next to it (keeps the pass idempotent). The same type and
+// the disabled folding restrict this to such Converts, so the first run is unchanged: a real conversion after a kept
+// node (e.g. f32 -> i32) still reads it through a boundary Convert.
+bool is_inserted_convert(const std::shared_ptr<Node>& node) {
+    return ov::is_type<v0::Convert>(node) && node->get_input_element_type(0) == node->get_output_element_type(0) &&
+           pass::constant_folding_is_disabled(node);
+}
+
 }  // namespace
 
 bool ov::pass::AlignMixedFP32FP16Types::run_on_model(const std::shared_ptr<ov::Model>& model) {
@@ -41,6 +51,8 @@ bool ov::pass::AlignMixedFP32FP16Types::run_on_model(const std::shared_ptr<ov::M
 
     std::function<bool(const std::shared_ptr<Node>&)> insert_converts_before_if_needed =
         [&](const std::shared_ptr<Node>& node) {
+            if (is_inserted_convert(node))
+                return false;
             bool is_changed = false;
             for (const auto& input : node->inputs()) {
                 const auto& incoming_output = input.get_source_output();
@@ -78,7 +90,7 @@ bool ov::pass::AlignMixedFP32FP16Types::run_on_model(const std::shared_ptr<ov::M
                     auto out_node = out_inputs.get_node()->shared_from_this();
                     if (is_kept_in_f32(out_node) || is_precision_sensitive(out_inputs))
                         continue;
-                    if (!out_inputs.get_element_type().is_real())
+                    if (!out_inputs.get_element_type().is_real() || is_inserted_convert(out_node))
                         continue;
 
                     // element_type of this convert will be changed automatically to f16 after

@@ -1086,6 +1086,12 @@ RoPEShareCosSin::RoPEShareCosSin() {
         const auto& pattern_map = m.get_pattern_value_map();
         auto root = m.get_match_root();
 
+        // The pattern reuses one Transpose for both Concat inputs, but the matcher does not enforce it: with two
+        // different halves, only the second half's inv_freq and inputs would be checked.
+        const auto concat_node = pattern_map.at(concat).get_node_shared_ptr();
+        if (concat_node->input_value(0) != concat_node->input_value(1))
+            return false;
+
         // Find the current inverse frequency constant
         auto it = pattern_map.find(const_inv_freq);
         if (it == pattern_map.end()) {
@@ -1102,7 +1108,7 @@ RoPEShareCosSin::RoPEShareCosSin() {
                 auto it = pattern_map.find(inputs[i]);
                 if (it == pattern_map.end())
                     return false;
-                m_shared_inputs[i] = it->second.get_node_shared_ptr();
+                m_shared_inputs[i] = it->second;
             }
             m_inv_freq = cur_inv_freq;
         }
@@ -1118,12 +1124,13 @@ RoPEShareCosSin::RoPEShareCosSin() {
             memcmp(cur_inv_freq->get_data_ptr(), global_inv_freq->get_data_ptr(), global_inv_freq->get_byte_size());
         if (cmp_error != 0)
             return false;
-        // check all inputs are the same as the one to be shared.
+        // check all inputs are the same as the one to be shared: compared as outputs (node and port), since two
+        // outputs of one node (e.g. a Split of the positions) hold different values.
         for (size_t i = 0; i < inputs.size(); i++) {
             auto it = pattern_map.find(inputs[i]);
             if (it == pattern_map.end())
                 return false;
-            if (m_shared_inputs[i] != it->second.get_node_shared_ptr())
+            if (m_shared_inputs[i] != it->second)
                 return false;
         }
 
