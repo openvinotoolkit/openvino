@@ -1,4 +1,11 @@
-name: Windows Conditional Compilation (VS 2022, Python 3.11)
+name: link_jobs_half_available
+# Collect Mode runs on the 16-core / 32 GB runner (baseline.yml: 32 cores / 128 GB) with the Ninja Multi-Config generator
+# and --parallel (ninja -j) = NUMBER_OF_PROCESSORS (16).
+# Links get their own Ninja job pool of NUMBER_OF_PROCESSORS / 2 (8) slots: without a pool almost all test executables
+# link at the very end of the build at the same time (up to 16 links, 36.6 GB with a warm compiler cache), while MSBuild
+# spreads them over the build (at most 7 at once).
+# Comparison run: /Zc:inline is not in os_flags.cmake (as in master), so cl.exe compiles without it.
+# Run Mode is the same as in baseline.yml (master's Build_And_Run_On_Mode: Visual Studio generator with MultiToolTask).
 on:
   workflow_dispatch:
     inputs:
@@ -6,24 +13,15 @@ on:
         description: 'Target branch for the build; taken from event context by default'
         type: string
         required: false
-  schedule:
-    # run daily at 00:00
-    - cron: '0 0 * * *'
   pull_request:
     types:
       - opened
       - synchronize
       - reopened
       - ready_for_review
-  merge_group:
-  push:
-    branches:
-      - master
-      - 'releases/**'
 
 concurrency:
-  # github.ref is not unique in post-commit
-  group: ${{ github.event_name == 'push' && github.run_id || github.ref }}-windows-cc
+  group: ${{ github.ref }}-windows-cc-link_jobs_half_available
   cancel-in-progress: true
 
 permissions: read-all
@@ -33,41 +31,14 @@ env:
   TARGET_BRANCH: ${{ inputs.target-branch || github.base_ref || github.event.merge_group.base_ref || github.ref }}
 
 jobs:
-  Smart_CI:
-    runs-on: ubuntu-latest
-    if: github.event.pull_request.draft == false || github.run_attempt > 1
-    outputs:
-      affected_components: "${{ steps.smart_ci.outputs.affected_components }}"
-      skip_workflow: "${{ steps.smart_ci.outputs.skip_workflow }}"
-    steps:
-      - name: checkout action
-        uses: ababushk/checkout@dd591a6a2ac25618db4eda86e7e0d938f88cf01b # cherry_pick_retries
-        timeout-minutes: 15
-        with:
-          sparse-checkout: .github/actions/smart-ci
-
-      - name: Get affected components
-        id: smart_ci
-        uses: ./.github/actions/smart-ci
-        with:
-          repository: ${{ github.repository }}
-          pr: ${{ github.event.number }}
-          commit_sha: ${{ github.sha }}
-          ref_name: ${{ github.ref_name }}
-          component_pattern: "category: (.*)"
-          repo_token: ${{ secrets.GITHUB_TOKEN }}
-          skip_when_only_listed_labels_set: 'docs'
-          skip_when_only_listed_files_changed: '*.md,*.rst,*.png,*.jpg,*.svg,*/layer_tests_summary/*,*/conformance/*'
-
   # check SELECTIVE_BUILD_STAT in CC 'COLLECT' AND 'ON' modes
 
   Build_And_Run_Collect_Mode:
-    needs: Smart_CI
-    timeout-minutes: 300 # 5 hours without cache
+    timeout-minutes: 600 # 10 hours (worst-case duration experiment)
     defaults:
       run:
         shell: pwsh
-    runs-on: aks-win-32-cores-128gb-build
+    runs-on: aks-win-16-cores-32gb-build-ab
     env:
       CMAKE_BUILD_TYPE: 'Release'
       CMAKE_COMPILE_WARNING_AS_ERROR: 'ON'
@@ -85,8 +56,10 @@ jobs:
       BUILD_DIR: "${{ github.workspace }}\\openvino_build"
       MODELS_PATH: "${{ github.workspace }}\\testdata"
       SELECTIVE_BUILD_STAT_DIR: "${{ github.workspace }}\\selective_build_stat"
+      # CMAKE_BUILD_PARALLEL_LEVEL is not hard-coded: the 'Set build parallelism' step exports NUMBER_OF_PROCESSORS,
+      # which nested cmake --build calls (e.g. intel_gpu onednn_gpu ExternalProject) pick up as well
+
       # TODO: specify version of compiler here
-    if: ${{ !needs.smart_ci.outputs.skip_workflow && github.event_name != 'merge_group' }}
 
     steps:
       - name: Clone OpenVINO
@@ -151,15 +124,27 @@ jobs:
       - name: Set SSL_CERT_FILE for model downloading for unit tests
         run: echo SSL_CERT_FILE=$(python3 -m certifi) >> $env:GITHUB_ENV
 
-      # If the build fails due to running out of RAM, lower the number of link jobs
-      - name: Set number of link jobs (Prevent OOM errors)
+      # NUMBER_OF_PROCESSORS is only visible to PowerShell at run time: `env:` values and GitHub expressions can't evaluate it,
+      # so the limit is computed here and exported to the following steps through GITHUB_ENV.
+      # (The original workflow noted that nproc/NUMBER_OF_PROCESSORS don't respect Kubernetes pod CPU limits; the value is logged.)
+      - name: Set build parallelism (NUMBER_OF_PROCESSORS, links NUMBER_OF_PROCESSORS / 2)
         run: |
-          $linkJobs = [math]::Max(1, [math]::Floor([int]$env:NUMBER_OF_PROCESSORS / 2))
-          Write-Output "NUMBER_OF_PROCESSORS: $env:NUMBER_OF_PROCESSORS, link jobs: $linkJobs"
+          $parallel = [Math]::Max(1, [int]$env:NUMBER_OF_PROCESSORS)
+          $linkJobs = [Math]::Max(1, [Math]::Floor([int]$env:NUMBER_OF_PROCESSORS / 2))
+          Write-Output "NUMBER_OF_PROCESSORS=$env:NUMBER_OF_PROCESSORS, build parallelism=$parallel, link jobs=$linkJobs"
+          "CMAKE_BUILD_PARALLEL_LEVEL=$parallel" >> $env:GITHUB_ENV
           "LINK_JOBS=$linkJobs" >> $env:GITHUB_ENV
-          # Nested cmake --build (e.g. intel_gpu onednn_gpu ExternalProject) does not inherit --parallel from the top-level build
-          "CMAKE_BUILD_PARALLEL_LEVEL=$env:NUMBER_OF_PROCESSORS" >> $env:GITHUB_ENV
 
+      # Samples system commit and per-process memory of the build tools once per second (see .github/scripts/win_mem_sampler.ps1)
+      - name: Start memory sampler
+        run: |
+          $dir = "$env:RUNNER_TEMP\mem_sampler"
+          $p = Start-Process (Get-Process -Id $PID).Path -PassThru -WindowStyle Hidden -ArgumentList '-NoProfile', '-File', "${{ env.OPENVINO_REPO }}\.github\scripts\win_mem_sampler.ps1", '-OutDir', $dir
+          "SAMPLER_PID=$($p.Id)" >> $env:GITHUB_ENV
+          "SAMPLER_DIR=$dir" >> $env:GITHUB_ENV
+          Write-Output "Memory sampler started, PID $($p.Id), output in $dir"
+
+      # If the build fails due to running out of RAM, lower the number of link jobs
       - name: CMake configure - CC COLLECT
         run: |
           cmake -G "${{ env.CMAKE_GENERATOR }}" `
@@ -182,8 +167,20 @@ jobs:
 
       - name: Cmake build - CC COLLECT
         run: |
-          cmake --build ${{ env.BUILD_DIR }} --parallel $env:NUMBER_OF_PROCESSORS --config ${{ env.CMAKE_BUILD_TYPE }} -- --quiet && `
-          cmake --build ${{ env.BUILD_DIR }} --parallel $env:NUMBER_OF_PROCESSORS --config ${{ env.CMAKE_BUILD_TYPE }} --target sea_itt_lib -- --quiet
+          cmake --build ${{ env.BUILD_DIR }} --parallel ${{ env.CMAKE_BUILD_PARALLEL_LEVEL }} --config ${{ env.CMAKE_BUILD_TYPE }} -- -v && `
+          cmake --build ${{ env.BUILD_DIR }} --parallel ${{ env.CMAKE_BUILD_PARALLEL_LEVEL }} --config ${{ env.CMAKE_BUILD_TYPE }} --target sea_itt_lib -- -v
+
+      # Records what the logs miss to explain why link.exe needs ~7 GB with Ninja and ~3 GB with MSBuild on the same inputs
+      # (see .github/scripts/win_link_probe.ps1); output goes into the memory sampler artifact
+      - name: Link probe
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: |
+          & "${{ env.OPENVINO_REPO }}\.github\scripts\win_link_probe.ps1" `
+            -BuildDir "${{ env.BUILD_DIR }}" `
+            -BinDir "${{ env.OPENVINO_REPO }}\bin\intel64\${{ env.CMAKE_BUILD_TYPE }}" `
+            -OutDir "$env:RUNNER_TEMP\mem_sampler\probe" `
+            -Config "${{ env.CMAKE_BUILD_TYPE }}"
 
       - name: Show ccache stats
         if: ${{ !cancelled() }}
@@ -197,7 +194,7 @@ jobs:
       - name: Build C++ samples - OpenVINO build tree
         run: |
           cmake -G "${{ env.CMAKE_GENERATOR }}" -DOpenVINO_DIR=${{ env.BUILD_DIR }} -S ${{ env.INSTALL_DIR }}/samples/cpp -B ${{ env.BUILD_DIR }}/cpp_samples
-          cmake --build ${{ env.BUILD_DIR }}/cpp_samples --parallel $env:NUMBER_OF_PROCESSORS --config ${{ env.CMAKE_BUILD_TYPE }} --target hello_query_device -- --quiet
+          cmake --build ${{ env.BUILD_DIR }}/cpp_samples --parallel ${{ env.CMAKE_BUILD_PARALLEL_LEVEL }} --config ${{ env.CMAKE_BUILD_TYPE }} --target hello_query_device -- -v
 
       - name: Perform code tracing via ITT collector
         shell: cmd
@@ -252,7 +249,7 @@ jobs:
           # install PDB files to OpenVINO main installation folder to ensure that they are used instead of PDB files from build folder
           cmake --install ${{ env.BUILD_DIR }} --config ${{ env.CMAKE_BUILD_TYPE }} --prefix ${{ env.INSTALL_DIR }} --component pdb
           # then, we need to clean build tree to remove PDB files
-          cmake --build ${{ env.BUILD_DIR }} --parallel $env:NUMBER_OF_PROCESSORS --config ${{ env.CMAKE_BUILD_TYPE }} --target clean -- /verbosity:minimal
+          cmake --build ${{ env.BUILD_DIR }} --parallel ${{ env.CMAKE_BUILD_PARALLEL_LEVEL }} --config ${{ env.CMAKE_BUILD_TYPE }} --target clean -- /verbosity:minimal
           & ${{ env.INSTALL_DIR }}/samples/c/build_samples.ps1 -i ${{ env.INSTALL_DIR }} -b ${{ env.BUILD_DIR }}/c_samples
         env:
           CXXFLAGS: "/Zi"
@@ -268,7 +265,7 @@ jobs:
         if: ${{ always() }}
         uses: ababushk/upload-artifact@ebc7d74ace101c08868aed05dba2aaf274b9a2c7 # main
         with:
-          name: openvino_package
+          name: openvino_package_link_jobs_half_available
           path: ${{ env.BUILD_DIR }}/openvino_package.zip
           if-no-files-found: 'error'
 
@@ -276,7 +273,7 @@ jobs:
         if: ${{ always() }}
         uses: ababushk/upload-artifact@ebc7d74ace101c08868aed05dba2aaf274b9a2c7 # main
         with:
-          name: openvino_pdb
+          name: openvino_pdb_link_jobs_half_available
           path: ${{ env.BUILD_DIR }}/openvino_pdb.zip
           if-no-files-found: 'error'
 
@@ -284,7 +281,7 @@ jobs:
         if: ${{ always() }}
         uses: ababushk/upload-artifact@ebc7d74ace101c08868aed05dba2aaf274b9a2c7 # main
         with:
-          name: openvino_selective_build_stat
+          name: openvino_selective_build_stat_link_jobs_half_available
           path: ${{ env.BUILD_DIR }}/openvino_selective_build_stat.zip
           if-no-files-found: 'error'
 
@@ -292,18 +289,71 @@ jobs:
         uses: ababushk/upload-artifact@ebc7d74ace101c08868aed05dba2aaf274b9a2c7 # main
         if: always()
         with:
-          name: compile_commands_windows_cc_collect
+          name: compile_commands_windows_cc_collect_link_jobs_half_available
           path: ${{ env.BUILD_DIR }}/compile_commands.json
           if-no-files-found: 'ignore'
 
+      - name: Stop memory sampler and summarize
+        if: ${{ always() }}
+        run: |
+          if (-not $env:SAMPLER_PID) { Write-Output 'Memory sampler was not started'; exit 0 }
+          $dir = $env:SAMPLER_DIR
+          New-Item -ItemType File -Force "$dir\stop" | Out-Null
+          Wait-Process -Id $env:SAMPLER_PID -Timeout 30 -ErrorAction SilentlyContinue
+          if (Get-Process -Id $env:SAMPLER_PID -ErrorAction SilentlyContinue) { Stop-Process -Id $env:SAMPLER_PID -Force }
+          if (Test-Path "$dir\limits.txt") {
+            $limits = Get-Content "$dir\limits.txt"
+            $limits | Write-Output
+            @('### Memory limits (job object, pagefile)', '```') + $limits + @('```', '') | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+          }
+          $samples = @(Import-Csv "$dir\samples.csv")
+          if ($samples.Count -gt 0) {
+            $peak = $samples | Sort-Object { [double]$_.commit_gb } -Descending | Select-Object -First 1
+            $last = $samples[-1]
+            $minAvail = ($samples | ForEach-Object { [double]$_.phys_avail_gb } | Measure-Object -Minimum).Minimum
+            $lines = @(
+              '### Memory sampler',
+              "- samples: $($samples.Count), commit limit: $($last.commit_limit_gb) GB, physical total: $($last.phys_total_gb) GB",
+              "- peak sampled commit: $($peak.commit_gb) GB at $($peak.time_utc) (cl: $($peak.cl_n) / $($peak.cl_private_gb) GB, link: $($peak.link_n) / $($peak.link_private_gb) GB, mspdbsrv: $($peak.mspdbsrv_private_gb) GB)",
+              "- system commit peak counter: $($last.commit_peak_gb) GB, min available physical: $minAvail GB",
+              "- last sample $($last.time_utc): commit $($last.commit_gb) GB, top: $($last.top_processes)",
+              '',
+              '| peak private MB | process | seen for s | source |',
+              '|---|---|---|---|'
+            )
+            Import-Csv "$dir\processes.csv" | Sort-Object { [double]$_.peak_private_mb } -Descending | Select-Object -First 15 | ForEach-Object {
+              $lines += "| $($_.peak_private_mb) | $($_.name) $($_.pid) | $($_.seen_for_sec) | ``$($_.source)`` |"
+            }
+            # link.exe threads: how many it creates and how many cores it really keeps busy (cpu_sec / seen_for_sec)
+            $links = @(Import-Csv "$dir\processes.csv" | Where-Object { $_.name -eq 'link' -and [double]$_.seen_for_sec -ge 5 })
+            if ($links.Count -gt 0 -and ($links[0].PSObject.Properties.Name -contains 'peak_threads')) {
+              $thr = $links | ForEach-Object { [double]$_.peak_threads } | Measure-Object -Maximum -Average
+              $par = $links | ForEach-Object { [double]$_.cpu_sec / [double]$_.seen_for_sec } | Measure-Object -Maximum -Average
+              $sumThr = ($samples | ForEach-Object { [int]$_.link_threads } | Measure-Object -Maximum).Maximum
+              $lines += ''
+              $lines += ('- link.exe running >= 5 s (n={0}): threads per process max {1:F0} / avg {2:F1}; cores kept busy (cpu_sec / seen_for_sec) max {3:F1} / avg {4:F1}; most link threads at one moment: {5}' -f
+                $links.Count, $thr.Maximum, $thr.Average, $par.Maximum, $par.Average, $sumThr)
+            }
+            $lines | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+            $lines | Write-Output
+          }
+
+      - name: Upload memory sampler data
+        if: ${{ always() }}
+        uses: ababushk/upload-artifact@ebc7d74ace101c08868aed05dba2aaf274b9a2c7 # main
+        with:
+          name: mem_sampler_collect_link_jobs_half_available
+          path: ${{ runner.temp }}\mem_sampler
+          if-no-files-found: 'warn'
+
   Build_And_Run_On_Mode:
     name: Conditional Compilation
-    timeout-minutes: 40
-    needs: [Build_And_Run_Collect_Mode, Smart_CI]
+    timeout-minutes: 600 # 10 hours (worst-case duration experiment)
+    needs: Build_And_Run_Collect_Mode
     defaults:
       run:
         shell: pwsh
-    runs-on: aks-win-16-cores-32gb-build
+    runs-on: aks-win-16-cores-32gb-build-ab
     env:
       CMAKE_BUILD_TYPE: 'Release'
       CMAKE_TOOLCHAIN_FILE: "${{ github.workspace }}\\openvino\\cmake\\toolchains\\onecoreuap.toolchain.cmake"
@@ -311,7 +361,9 @@ jobs:
       BUILD_DIR: "${{ github.workspace }}\\openvino_build"
       MODELS_PATH: "${{ github.workspace }}\\testdata"
       SELECTIVE_BUILD_STAT_DIR: "${{ github.workspace }}\\selective_build_stat"
-    if: "!needs.smart_ci.outputs.skip_workflow"
+      # Hard-coded manually; nproc and NUMBER_OF_PROCESSORS do not respect Kubernetes pod CPU limits.
+      # Nested cmake --build (e.g. intel_gpu onednn_gpu ExternalProject) does not inherit --parallel from the top-level build.
+      CMAKE_BUILD_PARALLEL_LEVEL: '15'
 
     steps:
       - name: Clone OpenVINO
@@ -333,7 +385,7 @@ jobs:
       - name: Download selective build statistics package
         uses: akashchi/download-artifact@d59a9c15fec3fdb7c9adf09464124d00f9c11415 # main
         with:
-          name: openvino_selective_build_stat
+          name: openvino_selective_build_stat_link_jobs_half_available
           path: ${{ env.SELECTIVE_BUILD_STAT_DIR }}
 
       - name: Extract selective build statistics package
@@ -367,12 +419,11 @@ jobs:
             -B ${{ env.BUILD_DIR }}
 
       - name: Cmake build - CC ON
+        run: cmake --build ${{ env.BUILD_DIR }} --parallel ${{ env.CMAKE_BUILD_PARALLEL_LEVEL }} --config ${{ env.CMAKE_BUILD_TYPE }} --target benchmark_app -- /verbosity:detailed
         env:
           UseMultiToolTask: 'true'
           EnforceProcessCountAcrossBuilds: 'true'
-        run: |
-          $env:MultiProcMaxCount = $env:NUMBER_OF_PROCESSORS
-          cmake --build ${{ env.BUILD_DIR }} --parallel $env:NUMBER_OF_PROCESSORS --config ${{ env.CMAKE_BUILD_TYPE }} --target benchmark_app -- /verbosity:minimal
+          MultiProcMaxCount: ${{ env.CMAKE_BUILD_PARALLEL_LEVEL }}
 
       - name: List bin files
         shell: cmd
@@ -383,17 +434,3 @@ jobs:
         run: |
           set path=%path%;${{ env.OPENVINO_REPO }}\temp\Windows_AMD64\tbb\bin;${{ env.BUILD_DIR }}\bin\${{ env.CMAKE_BUILD_TYPE }}
           ${{ env.OPENVINO_REPO }}\bin\intel64\${{ env.CMAKE_BUILD_TYPE }}\benchmark_app.exe -niter 1 -nireq 1 -m ${{ env.MODELS_PATH }}\models\test_model\test_model_fp32.xml -d CPU
-
-  Overall_Status:
-    name: ci/gha_overall_status_windows_cc
-    needs: [Smart_CI, Build_And_Run_Collect_Mode, Build_And_Run_On_Mode]
-    if: ${{ always() }}
-    runs-on: ubuntu-latest
-    steps:
-      - name: Check status of all jobs
-        if: >-
-          ${{
-            contains(needs.*.result, 'failure') ||
-            contains(needs.*.result, 'cancelled')
-          }}
-        run: exit 1
