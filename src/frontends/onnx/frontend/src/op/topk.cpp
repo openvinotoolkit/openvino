@@ -85,7 +85,9 @@ ov::OutputVector topk(const ov::frontend::onnx::Node& node) {
     const auto compute_max = static_cast<bool>(largest);
     const auto mode = compute_max ? v11::TopK::Mode::MAX : v11::TopK::Mode::MIN;
 
-    std::shared_ptr<ov::Node> top_k = std::make_shared<v11::TopK>(data, k, axis, mode, sort_type, ov::element::i64);
+    const bool stable = sort_type != v11::TopK::SortType::NONE;
+    std::shared_ptr<ov::Node> top_k =
+        std::make_shared<v11::TopK>(data, k, axis, mode, sort_type, ov::element::i64, stable);
 
     return {top_k->output(0), top_k->output(1)};
 }
