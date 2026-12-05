@@ -170,7 +170,7 @@ void non_max_suppression5(const float* boxes_data,
                     float iou = intersectionOverUnion(next_candidate.box, selected[j].box);
                     next_candidate.score *= func(iou);
 
-                    if (iou >= iou_threshold) {
+                    if (iou > iou_threshold) {
                         should_hard_suppress = true;
                         break;
                     }

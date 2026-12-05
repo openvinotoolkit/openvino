@@ -596,7 +596,7 @@ void NonMaxSuppression::nmsWithoutSoftSigma(const float* boxes,
                             float iou = intersectionOverUnion(
                                 &boxesPtr[sorted_boxes[candidate_idx].second * m_coord_num],
                                 &boxesPtr[filtBoxes[offset + selected_idx].box_index * m_coord_num]);
-                            if (iou >= m_iou_threshold) {
+                            if (iou > m_iou_threshold) {
                                 candidateStatus = NMSCandidateStatus::SUPPRESSED;
                                 break;
                             }

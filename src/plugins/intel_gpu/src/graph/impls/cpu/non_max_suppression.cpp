@@ -78,7 +78,7 @@ std::vector<result_indices> run_nms(
                     float iou_boxes = iou(boxes[bi][currBox.idx], boxes[bi][fb[idx].box_index]);
 
                     currBox.score *= coeff(iou_boxes);
-                    if (iou_boxes >= iou_threshold && !soft_nms) {
+                    if (iou_boxes > iou_threshold if (iou_boxes >= iou_threshold && !soft_nms) {if (iou_boxes >= iou_threshold && !soft_nms) { !soft_nms) {
                         box_is_selected = false;
                         break;
                     }

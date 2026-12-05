@@ -9,6 +9,7 @@
 #include "base_reference_test.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/parameter.hpp"
+#include "openvino/reference/non_max_suppression.hpp"
 
 using namespace reference_tests;
 using namespace ov;
@@ -148,6 +149,19 @@ private:
         return f;
     }
 };
+
+TEST(ReferenceNonMaxSuppressionBoundary, keeps_boxes_when_iou_equals_threshold) {
+    const float boxes[] = {0.f, 0.f, 2.f, 2.f, 0.f, 0.f, 2.f, 1.f};
+    const float scores[] = {0.9f, 0.8f};
+    for (const auto& [th, cnt] : std::vector<std::pair<float, int64_t>>{{0.5f - 1e-5f, 1}, {0.5f, 2}, {0.5f + 1e-5f, 2}}) {
+        int64_t idx[6] = {}, valid = 0;
+        float sc[6] = {};
+        ov::reference::non_max_suppression5(boxes, {1, 2, 4}, scores, {1, 1, 2}, 2, th, 0.f, 0.f, idx, {2, 3}, sc, {2, 3}, &valid, true);
+        EXPECT_EQ(valid, cnt);
+        EXPECT_EQ(idx[0], 0); EXPECT_EQ(idx[1], 0); EXPECT_EQ(idx[2], 0);
+        if (cnt == 2) { EXPECT_EQ(idx[3], 0); EXPECT_EQ(idx[4], 0); EXPECT_EQ(idx[5], 1); }
+    }
+}
 
 TEST_P(ReferenceNonMaxSuppressionTest, CompareWithRefs) {
     Exec();

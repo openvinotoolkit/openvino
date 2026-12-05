@@ -74,6 +74,13 @@ public:
 
     void generate_inputs(const std::vector<ov::Shape>& targetInputStaticShapes) override {
         SubgraphBaseTest::generate_inputs(targetInputStaticShapes);
+        if (targetInputStaticShapes.size() >= 2 && targetInputStaticShapes[0] == ov::Shape{1, 2, 4} &&
+            targetInputStaticShapes[1] == ov::Shape{1, 1, 2}) {
+            const auto& iv = function->inputs();
+            const std::vector<float> boxes{0.f, 0.f, 2.f, 2.f, 0.f, 0.f, 2.f, 1.f}, scores{0.9f, 0.8f};
+            inputs[iv[0].get_node_shared_ptr()] = ov::Tensor(ov::element::f32, {1, 2, 4}, boxes.data());
+            inputs[iv[1].get_node_shared_ptr()] = ov::Tensor(ov::element::f32, {1, 1, 2}, scores.data());
+        }
         // w/a to fill valid data for port 2
         const auto& funcInputs = function->inputs();
         if (funcInputs.size() < 3) return;
@@ -193,5 +200,10 @@ const auto nmsParams = ::testing::Combine(::testing::ValuesIn(inShapeParams),
 );
 
 INSTANTIATE_TEST_SUITE_P(smoke_NmsLayerCPUTest, NmsLayerCPUTest, nmsParams, NmsLayerCPUTest::getTestCaseName);
+INSTANTIATE_TEST_SUITE_P(smoke_NmsLayerCPUIoUBoundary, NmsLayerCPUTest,
+    ::testing::Values(NmsParams{InputShapeParams{{1, 2, 1}, {TargetShapeParams{1, 2, 1}}},
+        InputPrecisions{ov::element::f32, ov::element::i32, ov::element::f32}, 2, ThresholdValues{0.5f, 0.f, 0.f},
+        ov::test::utils::InputLayerType::CONSTANT, ov::op::v9::NonMaxSuppression::BoxEncodingType::CORNER,
+        true, ov::element::i32, ov::test::utils::DEVICE_CPU}), NmsLayerCPUTest::getTestCaseName);
 
 }  // namespace
