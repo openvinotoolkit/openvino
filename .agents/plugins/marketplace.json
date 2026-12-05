@@ -1,0 +1,20 @@
+{
+  "name": "openvino",
+  "interface": {
+    "displayName": "OpenVINO agent skills"
+  },
+  "plugins": [
+    {
+      "name": "openvino",
+      "source": {
+        "source": "local",
+        "path": "./plugins/openvino"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Coding"
+    }
+  ]
+}

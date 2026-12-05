@@ -1,0 +1,38 @@
+{
+  "name": "openvino",
+  "version": "0.1.0",
+  "description": "Skills for converting models to OpenVINO IR, choosing CPU/GPU/NPU runtime plugins, GenAI/LLM serving, and contributing to the OpenVINO toolkit.",
+  "author": {
+    "name": "openvinotoolkit",
+    "url": "https://github.com/openvinotoolkit"
+  },
+  "homepage": "https://docs.openvino.ai/",
+  "repository": "https://github.com/openvinotoolkit/openvino",
+  "license": "Apache-2.0",
+  "keywords": [
+    "openvino",
+    "inference",
+    "genai",
+    "llm",
+    "cpu",
+    "gpu",
+    "npu",
+    "model-conversion",
+    "agent-skills"
+  ],
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "OpenVINO",
+    "shortDescription": "OpenVINO conversion, devices, and GenAI",
+    "longDescription": "Agent skills for the OpenVINO toolkit: convert PyTorch, TensorFlow, ONNX, and other frameworks to OpenVINO IR with convert_model/ovc and save_model; run and configure CPU, GPU, and NPU plugins plus AUTO/HETERO modes; prepare and serve generative models with OpenVINO GenAI (LLMPipeline and related pipelines), Optimum Intel, and Model Server. Also includes contributor skills for transformations, GGUF, CI, and code review grounded in this repository.",
+    "category": "Coding",
+    "developerName": "openvinotoolkit",
+    "websiteUrl": "https://docs.openvino.ai/",
+    "logo": "./assets/logo.svg",
+    "defaultPrompt": [
+      "Convert a PyTorch model to OpenVINO IR and save it for deployment.",
+      "List available devices and compile a model for GPU with a performance hint.",
+      "Install openvino-genai and run an LLMPipeline chat example on CPU."
+    ]
+  }
+}
