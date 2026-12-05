@@ -88,7 +88,7 @@ ModelMap adapt_decoder(const std::shared_ptr<ov::Model>& model, const GenAIAdapt
         // The stateful caches no longer read the lowered write indices.
         pass::PruneParametersOrphanedSince(live).run_on_model(model);
     }
-    pass::AdaptToGenAI adapter(options.input);
+    pass::AdaptToGenAI adapter(options.input, options.keep_attention_soft_cap);
     OPENVINO_ASSERT(adapter.run_on_model(model),
                     "[GGUF] adapt_to_genai requires a model converted by the GGUF frontend; the model is already "
                     "adapted or has no GGUF decoder inputs");

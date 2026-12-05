@@ -58,7 +58,12 @@ public:
     /// EMBEDS_TO_LOGITS_TEXT uses scalar text position_ids [B,T], including for M-RoPE models.
     enum class InputMode { IDS_TO_LOGITS, EMBEDS_TO_LOGITS, EMBEDS_TO_LOGITS_TEXT };
 
-    explicit AdaptToGenAI(InputMode mode = InputMode::IDS_TO_LOGITS) : m_mode(mode) {}
+    /// \param keep_attention_soft_cap Keep the exact llama.cpp attention logit soft cap.
+    ///        By default, decoder-marked attention (Gemma2) becomes SDPA without the cap, as in
+    ///        Optimum IRs. Other attention keeps its cap. With the cap kept, PagedAttention is unavailable.
+    explicit AdaptToGenAI(InputMode mode = InputMode::IDS_TO_LOGITS, bool keep_attention_soft_cap = false)
+        : m_mode(mode),
+          m_keep_attention_soft_cap(keep_attention_soft_cap) {}
 
     bool run_on_model(const std::shared_ptr<ov::Model>& model) override;
 
@@ -83,6 +88,7 @@ public:
 
 private:
     InputMode m_mode;
+    bool m_keep_attention_soft_cap;
     std::shared_ptr<ov::Model> m_embedding_model;
     std::shared_ptr<ov::Model> m_per_layer_embedding_model;
     std::shared_ptr<ov::Model> m_ngram_embedding_model;
@@ -95,6 +101,8 @@ namespace ov::frontend::gguf {
 struct GenAIAdaptOptions {
     /// Input contract of a decoder's language model; ignored for an mmproj.
     pass::AdaptToGenAI::InputMode input = pass::AdaptToGenAI::InputMode::IDS_TO_LOGITS;
+    /// Keep the exact attention soft cap of a decoder; see AdaptToGenAI.
+    bool keep_attention_soft_cap = false;
 };
 
 /// \brief Adapt a model returned by FrontEnd::convert to the models used by OpenVINO GenAI.

@@ -46,6 +46,7 @@
 #include "openvino/op/select.hpp"
 #include "openvino/op/shape_of.hpp"
 #include "openvino/op/slice.hpp"
+#include "openvino/op/softmax.hpp"
 #include "openvino/op/squeeze.hpp"
 #include "openvino/op/subtract.hpp"
 #include "openvino/op/tanh.hpp"
@@ -55,6 +56,7 @@
 #include "openvino/op/util/assign_base.hpp"
 #include "openvino/pass/manager.hpp"
 #include "openvino/pass/matcher_pass.hpp"
+#include "openvino/pass/pattern/op/optional.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
 #include "openvino/runtime/properties.hpp"
 #include "pass/simplify_activation_shapes.hpp"
@@ -172,6 +174,118 @@ void pin_trailing_dims(const std::shared_ptr<ov::op::v0::Parameter>& parameter) 
     for (auto consumer : consumers)
         consumer.replace_source_output(pinned);
 }
+
+// llama.cpp applies the Gemma2 attention soft cap, which neither SDPA nor PagedAttention support, so
+// FLASH_ATTN_EXT decomposes the attention and SDPAToPagedAttention finds no SDPA. Optimum IRs use SDPA
+// without the soft cap (the HF SDPA attention ignores it); emit the same SDPA here.
+class SoftCappedAttentionToSDPA : public ov::pass::MatcherPass {
+public:
+    SoftCappedAttentionToSDPA() {
+        using namespace ov::op;
+        using ov::pass::pattern::any_input;
+        using ov::pass::pattern::optional;
+        using ov::pass::pattern::wrap_type;
+
+        auto is_order = [](const std::vector<int64_t>& order) {
+            return [order](const ov::Output<ov::Node>& output) {
+                const auto c = ov::as_type_ptr<v0::Constant>(output.get_node_shared_ptr());
+                return c && c->cast_vector<int64_t>() == order;
+            };
+        };
+        auto is_scalar = [](const ov::Output<ov::Node>& output) {
+            return output.get_partial_shape().is_static() && ov::shape_size(output.get_shape()) == 1;
+        };
+        auto plain_matmul = [](const ov::Output<ov::Node>& output) {
+            const auto mm = ov::as_type_ptr<v0::MatMul>(output.get_node_shared_ptr());
+            return mm && !mm->get_transpose_a() && !mm->get_transpose_b();
+        };
+        auto last_axis_softmax = [](const ov::Output<ov::Node>& output) {
+            const auto softmax = ov::as_type_ptr<v8::Softmax>(output.get_node_shared_ptr());
+            const auto rank = output.get_partial_shape().rank();
+            return softmax && rank.is_static() &&
+                   (softmax->get_axis() == -1 || softmax->get_axis() == rank.get_length() - 1);
+        };
+        auto is_real = [](const ov::Output<ov::Node>& output) {
+            return output.get_element_type().is_real();
+        };
+        auto is_f16_to_f32 = [](const ov::Output<ov::Node>& output) {
+            const auto convert = ov::as_type_ptr<v0::Convert>(output.get_node_shared_ptr());
+            return convert && convert->get_input_element_type(0) == ov::element::f16 &&
+                   convert->get_output_element_type(0) == ov::element::f32;
+        };
+
+        auto p_q = any_input(is_real);
+        auto p_k = any_input(is_real);
+        auto p_v = any_input(is_real);
+        auto p_k_t =
+            wrap_type<v1::Transpose>({optional<v0::Convert>(p_k), wrap_type<v0::Constant>(is_order({0, 1, 3, 2}))});
+        auto p_qk = wrap_type<v0::MatMul>({optional<v0::Convert>(p_q), p_k_t}, plain_matmul);
+        auto p_pre_scale = wrap_type<v0::Constant>(is_scalar);
+        auto p_pre_scale_value = optional<v0::Convert>({p_pre_scale}, is_f16_to_f32);
+        auto p_tanh = wrap_type<v0::Tanh>({wrap_type<v1::Multiply>({p_qk, p_pre_scale_value})});
+        auto p_cap = wrap_type<v0::Constant>(is_scalar);
+        auto p_cap_value = optional<v0::Convert>({p_cap}, is_f16_to_f32);
+        auto p_mask = any_input();
+        auto p_masked = wrap_type<v1::Add>({wrap_type<v1::Multiply>({p_tanh, p_cap_value}), p_mask});
+        auto p_softmax = wrap_type<v8::Softmax>({p_masked}, last_axis_softmax);
+        auto p_out = wrap_type<v0::MatMul>({p_softmax, optional<v0::Convert>(p_v)}, plain_matmul);
+        auto p_order = wrap_type<v0::Constant>(is_order({0, 2, 1, 3}));
+        auto p_root = wrap_type<v1::Transpose>({p_out, p_order});
+
+        ov::matcher_pass_callback callback = [=](ov::pass::pattern::Matcher& m) {
+            const auto root = m.get_match_root();
+            const auto marker = root->get_rt_info().find(genai_soft_cap_removal_rt_key);
+            if (marker == root->get_rt_info().end() || marker->second.as<std::string>() != "true")
+                return false;
+            const auto& pm = m.get_pattern_value_map();
+            const auto q = pm.at(p_q), k = pm.at(p_k), v = pm.at(p_v), mask_in = pm.at(p_mask);
+            const auto type = q.get_element_type();
+            if (k.get_element_type() != type || v.get_element_type() != type)
+                return false;
+
+            const auto value = [&](const std::shared_ptr<ov::Node>& pattern) {
+                return ov::as_type_ptr<v0::Constant>(pm.at(pattern).get_node_shared_ptr())->cast_vector<float>()[0];
+            };
+            const float scale = value(p_pre_scale) * value(p_cap);
+
+            ov::NodeVector created;
+            const auto add = [&](const std::shared_ptr<ov::Node>& node) {
+                created.push_back(node);
+                return node;
+            };
+            ov::Output<ov::Node> mask = mask_in;
+            if (ov::as_type_ptr<v0::Convert>(mask.get_node_shared_ptr()))
+                mask = mask.get_node_shared_ptr()->input_value(0);
+            if (mask.get_element_type() != type)
+                mask = add(std::make_shared<v0::Convert>(mask, type));
+
+            const auto sdpa =
+                add(std::make_shared<v13::ScaledDotProductAttention>(q,
+                                                                     k,
+                                                                     v,
+                                                                     mask,
+                                                                     add(v0::Constant::create(type, {}, {scale})),
+                                                                     false));
+            auto out = add(std::make_shared<v1::Transpose>(sdpa, pm.at(p_order)));
+            if (root->get_output_element_type(0) != type)
+                out = add(std::make_shared<v0::Convert>(out, root->get_output_element_type(0)));
+
+            ov::NodeVector matched;
+            for (const auto& [pattern, output] : pm) {
+                const auto& node = output.get_node_shared_ptr();
+                if (!ov::as_type_ptr<v0::Constant>(node) && output != q && output != k && output != v &&
+                    output != mask_in && std::find(matched.begin(), matched.end(), node) == matched.end())
+                    matched.push_back(node);
+            }
+            ov::copy_runtime_info(matched, created);
+            out->set_friendly_name(root->get_friendly_name());
+            ov::replace_node(root, out);
+            return true;
+        };
+        register_matcher(std::make_shared<ov::pass::pattern::Matcher>(p_root, "gguf::SoftCappedAttentionToSDPA"),
+                         callback);
+    }
+};
 
 // Largest attention head size across the stateful KV caches (the ReadValue last dim). The
 // frontend emits f16 KV caches mirroring llama.cpp, but the CPU plugin defaults
@@ -337,7 +451,12 @@ bool AdaptToGenAI::run_on_model(const std::shared_ptr<ov::Model>& model) {
     ov::pass::Manager self_correcting_axis_manager;
     self_correcting_axis_manager.register_pass<DropInpOutIdsRowSelect>();
     self_correcting_axis_manager.register_pass<FixEmbdAxis>();
+    if (!m_keep_attention_soft_cap)
+        self_correcting_axis_manager.register_pass<SoftCappedAttentionToSDPA>();
     self_correcting_axis_manager.run_passes(model);
+    // Conversion can propagate the consumed marker to helper nodes.
+    for (const auto& node : model->get_ops())
+        node->get_rt_info().erase(genai_soft_cap_removal_rt_key);
     if (const auto inp_out_ids = find_parameter(model, "inp_out_ids")) {
         for (const auto& op : model->get_ordered_ops()) {
             for (const auto& input : op->input_values())
