@@ -50,7 +50,8 @@ enum class OperationType : uint8_t {
     GatedDeltaNet,
     GatedResidual,
     SelectiveSSM,
-    PagedSelectiveSSM
+    PagedSelectiveSSM,
+    PhiloxUniform
 };
 
 std::string ExecutorTypeToString(ExecutorType type);
