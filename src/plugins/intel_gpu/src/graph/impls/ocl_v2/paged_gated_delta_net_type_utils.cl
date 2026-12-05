@@ -35,3 +35,31 @@
 #define PGDN_SENC_BF16(f) _convert_bfloat16_as_ushort(f)
 #define PGDN_SDEC(KT, x)  CAT(PGDN_SDEC_, KT)(x)
 #define PGDN_SENC(KT, f)  CAT(PGDN_SENC_, KT)(f)
+
+#if ROUND_STATE
+inline float FUNC(pgdn_round_state)(float x) {
+    // Integer operations prevent the compiler from folding away the storage conversion round trip.
+#if INPUT3_IS_FP
+    uint u = as_uint(x);
+    uint magnitude = u & 0x7fffffffu;
+    uint sign = u & 0x80000000u;
+    if (magnitude >= 0x7f800000u)
+        return x;
+    if (magnitude >= 0x477ff000u)
+        return as_float(sign | 0x7f800000u);
+    if (magnitude >= 0x38800000u)
+        return as_float((u + 0x0fffu + ((u >> 13) & 1u)) & 0xffffe000u);
+    if (magnitude < 0x33000000u)
+        return as_float(sign);
+    uint shift = 126u - (magnitude >> 23);
+    uint mantissa = (magnitude & 0x7fffffu) | 0x800000u;
+    uint rounded = (mantissa + ((1u << (shift - 1u)) - 1u) + ((mantissa >> shift) & 1u)) >> shift;
+    return as_float(as_uint(convert_float(rounded) * 0x1.0p-24f) | sign);
+#else
+    uint u = as_uint(x);
+    if ((u & 0x7f800000u) == 0x7f800000u)
+        return x;
+    return as_float((u + 0x7fffu + ((u >> 16) & 1u)) & 0xffff0000u);
+#endif
+}
+#endif

@@ -129,6 +129,8 @@ protected:
         jit.make("Q_L2_NORM_EPS", desc->q_l2_norm_eps);
         jit.make("K_L2_NORM_EPS", desc->k_l2_norm_eps);
         jit.make("SCALE_FACTOR", scale_factor);
+        const auto state_type = params.get_input_layout(paged_gated_delta_net::RECURRENT_STATE_TABLE).data_type;
+        jit.make("ROUND_STATE", state_type == ov::element::f16 || state_type == ov::element::bf16);
 
         return jit;
     }
