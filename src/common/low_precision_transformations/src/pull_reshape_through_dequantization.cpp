@@ -38,7 +38,8 @@ std::shared_ptr<Node> moveThroughElementwise(const std::shared_ptr<Node>& reshap
         }
 
         const auto& targetShape = reshape->get_output_shape(0);
-        if (targetShape.size() == elementwiseValuesShape.size()) {
+        const auto& inputShape = elementwise->get_output_shape(0);
+        if (targetShape.size() == elementwiseValuesShape.size() && targetShape.size() == inputShape.size()) {
             bool eltwiseConstAffected = false;
             for (size_t i = 0; i < targetShape.size(); ++i) {
                 if (elementwiseValuesShape[i] != 1 && elementwiseValuesShape[i] != targetShape[i]) {
@@ -47,6 +48,16 @@ std::shared_ptr<Node> moveThroughElementwise(const std::shared_ptr<Node>& reshap
                 }
             }
             if (!eltwiseConstAffected) {
+                // A non-broadcast axis selects the same values only if its flat stride is preserved.
+                size_t inputStride = 1;
+                size_t targetStride = 1;
+                for (size_t i = targetShape.size(); i-- > 0;) {
+                    if (elementwiseValuesShape[i] != 1 && inputStride != targetStride) {
+                        return nullptr;
+                    }
+                    inputStride *= inputShape[i];
+                    targetStride *= targetShape[i];
+                }
                 return elementwiseValues;
             }
         }
@@ -54,7 +65,7 @@ std::shared_ptr<Node> moveThroughElementwise(const std::shared_ptr<Node>& reshap
         // If shape calculation is needed, fold_reshape is used for result constant shape computation
         const auto newReshapeValuesVector = ov::pass::low_precision::NetworkHelper::updateReshapeValues(
             elementwiseValuesShape,
-            elementwise->get_output_shape(0),
+            inputShape,
             targetShape);
 
         // in some cases it's impossible to definitely reshape eltwise constant using Reshape

@@ -13,6 +13,7 @@
 #include "transformations/init_node_info.hpp"
 #include "transformations/utils/utils.hpp"
 
+#include "openvino/opsets/opset1.hpp"
 #include "common_test_utils/ov_test_utils.hpp"
 #include "layer_transformation.hpp"
 #include "ov_lpt_models/fake_quantize_and_convolution.hpp"
@@ -133,6 +134,35 @@ TEST_P(PullReshapeThroughDequantizationTransformation, CompareFunctions) {
     actualFunction->validate_nodes_and_infer_types();
     auto res = compare_functions(actualFunction, referenceFunction, true, true, true);
     ASSERT_TRUE(res.first) << res.second;
+}
+
+TEST(PullReshapeThroughDequantization, PreservesPerChannelScaleMapping) {
+    const Shape inputShape{2, 4, 1, 2};
+    const Shape safeShape{2, 4, 2, 1};
+    for (const Shape& targetShape : {Shape{4, 4, 1, 1}, safeShape}) {
+        SCOPED_TRACE(testing::Message() << targetShape);
+        auto weights = opset1::Constant::create(element::i8, inputShape, {1});
+        auto convert = std::make_shared<opset1::Convert>(weights, element::f32);
+        auto scales = opset1::Constant::create(element::f32, Shape{1, 4, 1, 1}, {0.25f, 0.5f, 1.f, 2.f});
+        auto multiply = std::make_shared<opset1::Multiply>(convert, scales);
+        auto pattern = opset1::Constant::create(element::i64, Shape{targetShape.size()}, targetShape);
+        auto reshape = std::make_shared<opset1::Reshape>(multiply, pattern, false);
+        auto model = std::make_shared<Model>(OutputVector{reshape}, ParameterVector{});
+
+        TensorVector expected{Tensor(element::f32, targetShape)};
+        ASSERT_TRUE(model->evaluate(expected, {}));
+        Manager manager;
+        manager.register_pass<low_precision::PullReshapeThroughDequantization>(std::vector<element::Type>{element::i8});
+        manager.run_passes(model);
+
+        TensorVector actual{Tensor(element::f32, targetShape)};
+        ASSERT_TRUE(model->evaluate(actual, {}));
+        for (size_t i = 0; i < expected[0].get_size(); ++i) {
+            EXPECT_EQ(expected[0].data<float>()[i], actual[0].data<float>()[i]);
+        }
+        const auto output = model->get_result()->input_value(0).get_node_shared_ptr();
+        EXPECT_EQ(is_type<opset1::Multiply>(output), targetShape == safeShape);
+    }
 }
 
 // clang-format off
