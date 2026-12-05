@@ -1,20 +1,20 @@
 {
   "models": {
     "ids/language": {
-      "graph_sha256": "540bd3c6d6f46fc4991e654dfd13f920ed9b06c904ca73c5fc15dc425f0899e7",
+      "graph_sha256": "c4ac4ceaa4773a55a4191ad25b0e6629fdc69250133b3b6e2e1490e5eac03f1f",
       "ops": [
         ["Add","opset1",282],
         ["Assign","opset6",56],
         ["Broadcast","opset3",112],
         ["Clamp","opset1",28],
-        ["Concat","opset1",284],
-        ["Constant","opset1",2494],
+        ["Concat","opset1",200],
+        ["Constant","opset1",2102],
         ["Convert","opset1",118],
         ["Cos","opset1",1],
         ["CumSum","opset3",1],
         ["Divide","opset1",28],
         ["GGUFPlannedWeight","gguf",338],
-        ["Gather","opset8",200],
+        ["Gather","opset8",116],
         ["GatherElements","opset6",28],
         ["GatherMatmul","extension",84],
         ["LessEqual","opset1",1],
@@ -27,11 +27,11 @@
         ["ReadValue","opset6",56],
         ["ReduceMean","opset1",113],
         ["ReduceSum","opset1",56],
-        ["Reshape","opset1",706],
+        ["Reshape","opset1",538],
         ["Result","opset1",1],
         ["ScaledDotProductAttention","opset13",28],
         ["Select","opset1",1],
-        ["ShapeOf","opset3",115],
+        ["ShapeOf","opset3",31],
         ["Sin","opset1",1],
         ["Slice","opset8",2],
         ["Softmax","opset8",28],
@@ -41,8 +41,8 @@
         ["Swish","opset4",28],
         ["Tile","opset1",28],
         ["TopK","opset11",28],
-        ["Transpose","opset1",505],
-        ["Unsqueeze","opset1",143],
+        ["Transpose","opset1",393],
+        ["Unsqueeze","opset1",199],
         ["VariadicSplit","opset1",56]
       ],
       "projections": [
@@ -52,12 +52,12 @@
         ["MatMul","4","f32","ggml:14/group:16/weight:i8",14]
       ],
       "totals": {
-        "edges": 8424,
+        "edges": 7472,
         "inputs": 4,
-        "nodes": 7062,
+        "nodes": 6194,
         "outputs": 1,
         "states": 56,
-        "top_level_nodes": 7062
+        "top_level_nodes": 6194
       }
     }
   },

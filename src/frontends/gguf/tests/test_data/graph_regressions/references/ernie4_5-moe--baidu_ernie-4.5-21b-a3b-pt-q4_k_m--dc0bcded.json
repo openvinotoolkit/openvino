@@ -1,20 +1,20 @@
 {
   "models": {
     "ids/language": {
-      "graph_sha256": "3491251cb1954feb8eb35e77032fdc2e5e9c581481b84db2d57ef54398e5b206",
+      "graph_sha256": "85f6ebd9b1df0bdb6662b23a0c562e35d330713260774970bb8a200e0f577935",
       "ops": [
         ["Add","opset1",224],
         ["Assign","opset6",56],
         ["Broadcast","opset3",224],
         ["Clamp","opset1",27],
-        ["Concat","opset1",308],
-        ["Constant","opset1",2542],
+        ["Concat","opset1",227],
+        ["Constant","opset1",2164],
         ["Convert","opset1",118],
         ["Cos","opset1",1],
         ["CumSum","opset3",1],
         ["Divide","opset1",27],
         ["GGUFPlannedWeight","gguf",389],
-        ["Gather","opset8",223],
+        ["Gather","opset8",142],
         ["GatherElements","opset6",27],
         ["GatherMatmul","extension",81],
         ["LessEqual","opset1",1],
@@ -27,11 +27,11 @@
         ["ReadValue","opset6",56],
         ["ReduceMean","opset1",57],
         ["ReduceSum","opset1",54],
-        ["Reshape","opset1",917],
+        ["Reshape","opset1",755],
         ["Result","opset1",1],
         ["ScaledDotProductAttention","opset13",28],
         ["Select","opset1",1],
-        ["ShapeOf","opset3",139],
+        ["ShapeOf","opset3",58],
         ["Sin","opset1",1],
         ["Slice","opset8",2],
         ["Softmax","opset8",27],
@@ -42,8 +42,8 @@
         ["Swish","opset4",55],
         ["Tile","opset1",27],
         ["TopK","opset11",27],
-        ["Transpose","opset1",275],
-        ["Unsqueeze","opset1",308]
+        ["Transpose","opset1",167],
+        ["Unsqueeze","opset1",362]
       ],
       "projections": [
         ["MatMul","3","f32","ggml:12/group:32/weight:u32",2],
@@ -56,12 +56,12 @@
         ["MatMul","4","f32","ggml:8/group:32/weight:i8",41]
       ],
       "totals": {
-        "edges": 8396,
+        "edges": 7478,
         "inputs": 4,
-        "nodes": 7163,
+        "nodes": 6326,
         "outputs": 1,
         "states": 56,
-        "top_level_nodes": 7163
+        "top_level_nodes": 6326
       }
     }
   },

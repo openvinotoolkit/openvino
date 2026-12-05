@@ -1,20 +1,20 @@
 {
   "models": {
     "embeds/language": {
-      "graph_sha256": "c024462031d1143c526bdc1d322fab1d6f249a4a407dc0ce576ad970574dc447",
+      "graph_sha256": "9c1195660fa5d821429446b70856bd95cb5bb498aefe93a25ce751996f55d71d",
       "ops": [
         ["Add","opset1",385],
         ["Assign","opset6",96],
         ["Broadcast","opset3",193],
         ["Clamp","opset1",48],
-        ["Concat","opset1",677],
-        ["Constant","opset1",4926],
+        ["Concat","opset1",533],
+        ["Constant","opset1",4254],
         ["Convert","opset1",291],
         ["Cos","opset1",96],
         ["CumSum","opset3",1],
         ["Divide","opset1",48],
         ["GGUFPlannedWeight","gguf",578],
-        ["Gather","opset8",436],
+        ["Gather","opset8",292],
         ["GatherElements","opset6",48],
         ["GatherMatmul","extension",144],
         ["LessEqual","opset1",1],
@@ -27,11 +27,11 @@
         ["ReadValue","opset6",96],
         ["ReduceMean","opset1",193],
         ["ReduceSum","opset1",96],
-        ["Reshape","opset1",1494],
+        ["Reshape","opset1",1206],
         ["Result","opset1",1],
         ["ScaledDotProductAttention","opset13",48],
         ["Select","opset1",1],
-        ["ShapeOf","opset3",196],
+        ["ShapeOf","opset3",52],
         ["Sin","opset1",96],
         ["Slice","opset8",2],
         ["Softmax","opset8",48],
@@ -41,8 +41,8 @@
         ["Swish","opset4",48],
         ["Tile","opset1",48],
         ["TopK","opset11",48],
-        ["Transpose","opset1",961],
-        ["Unsqueeze","opset1",338],
+        ["Transpose","opset1",769],
+        ["Unsqueeze","opset1",434],
         ["VariadicSplit","opset1",96]
       ],
       "projections": [
@@ -52,12 +52,12 @@
         ["MatMul","4","f32","ggml:14/group:16/weight:i8",24]
       ],
       "totals": {
-        "edges": 15886,
+        "edges": 14254,
         "inputs": 4,
-        "nodes": 13569,
+        "nodes": 12081,
         "outputs": 1,
         "states": 96,
-        "top_level_nodes": 13569
+        "top_level_nodes": 12081
       }
     },
     "embeds/text_embeddings": {
@@ -83,20 +83,20 @@
       }
     },
     "ids/language": {
-      "graph_sha256": "1fb69cee6b532ca6ada731a78047104b737d75ced156c038220d25d920221293",
+      "graph_sha256": "aa196c3941290dcde4d10e2d41a0666c6f6b1c136a9ed040e9ec919940025cd2",
       "ops": [
         ["Add","opset1",386],
         ["Assign","opset6",96],
         ["Broadcast","opset3",193],
         ["Clamp","opset1",48],
-        ["Concat","opset1",677],
-        ["Constant","opset1",4923],
+        ["Concat","opset1",533],
+        ["Constant","opset1",4251],
         ["Convert","opset1",293],
         ["Cos","opset1",96],
         ["CumSum","opset3",1],
         ["Divide","opset1",48],
         ["GGUFPlannedWeight","gguf",579],
-        ["Gather","opset8",436],
+        ["Gather","opset8",292],
         ["GatherElements","opset6",48],
         ["GatherMatmul","extension",144],
         ["LessEqual","opset1",1],
@@ -109,11 +109,11 @@
         ["ReadValue","opset6",96],
         ["ReduceMean","opset1",193],
         ["ReduceSum","opset1",96],
-        ["Reshape","opset1",1494],
+        ["Reshape","opset1",1206],
         ["Result","opset1",1],
         ["ScaledDotProductAttention","opset13",48],
         ["Select","opset1",1],
-        ["ShapeOf","opset3",196],
+        ["ShapeOf","opset3",52],
         ["Sin","opset1",96],
         ["Slice","opset8",2],
         ["Softmax","opset8",48],
@@ -123,8 +123,8 @@
         ["Swish","opset4",48],
         ["Tile","opset1",48],
         ["TopK","opset11",48],
-        ["Transpose","opset1",960],
-        ["Unsqueeze","opset1",338],
+        ["Transpose","opset1",768],
+        ["Unsqueeze","opset1",434],
         ["VariadicSplit","opset1",96]
       ],
       "projections": [
@@ -134,12 +134,12 @@
         ["MatMul","4","f32","ggml:14/group:16/weight:i8",24]
       ],
       "totals": {
-        "edges": 15892,
+        "edges": 14260,
         "inputs": 4,
-        "nodes": 13570,
+        "nodes": 12082,
         "outputs": 1,
         "states": 96,
-        "top_level_nodes": 13570
+        "top_level_nodes": 12082
       }
     }
   },

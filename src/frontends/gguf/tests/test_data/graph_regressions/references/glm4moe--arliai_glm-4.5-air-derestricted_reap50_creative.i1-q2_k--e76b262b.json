@@ -1,20 +1,20 @@
 {
   "models": {
     "ids/language": {
-      "graph_sha256": "3a8cd5699bfa1d17526b47b9eb925339af6aee8e1192175380848a3c4c51f372",
+      "graph_sha256": "dbafa160385238c805161c54bab6c49921503faf8610161237a931ff5691b900",
       "ops": [
         ["Add","opset1",598],
         ["Assign","opset6",92],
         ["Broadcast","opset3",184],
         ["Clamp","opset1",45],
-        ["Concat","opset1",598],
-        ["Constant","opset1",3951],
+        ["Concat","opset1",463],
+        ["Constant","opset1",3321],
         ["Convert","opset1",190],
         ["Cos","opset1",1],
         ["CumSum","opset3",1],
         ["Divide","opset1",45],
         ["GGUFPlannedWeight","gguf",780],
-        ["Gather","opset8",367],
+        ["Gather","opset8",232],
         ["GatherElements","opset6",45],
         ["GatherMatmul","extension",135],
         ["LessEqual","opset1",1],
@@ -27,11 +27,11 @@
         ["ReadValue","opset6",92],
         ["ReduceMean","opset1",93],
         ["ReduceSum","opset1",90],
-        ["Reshape","opset1",1281],
+        ["Reshape","opset1",1011],
         ["Result","opset1",1],
         ["ScaledDotProductAttention","opset13",46],
         ["Select","opset1",1],
-        ["ShapeOf","opset3",229],
+        ["ShapeOf","opset3",94],
         ["Sigmoid","opset1",45],
         ["Sin","opset1",1],
         ["Slice","opset8",2],
@@ -41,8 +41,8 @@
         ["Swish","opset4",91],
         ["Tile","opset1",45],
         ["TopK","opset11",45],
-        ["Transpose","opset1",823],
-        ["Unsqueeze","opset1",414],
+        ["Transpose","opset1",643],
+        ["Unsqueeze","opset1",504],
         ["VariadicSplit","opset1",184]
       ],
       "projections": [
@@ -54,12 +54,12 @@
         ["MatMul","4","f32","ggml:2/group:32/weight:i4",46]
       ],
       "totals": {
-        "edges": 14810,
+        "edges": 13280,
         "inputs": 4,
-        "nodes": 12096,
+        "nodes": 10701,
         "outputs": 1,
         "states": 92,
-        "top_level_nodes": 12096
+        "top_level_nodes": 10701
       }
     }
   },

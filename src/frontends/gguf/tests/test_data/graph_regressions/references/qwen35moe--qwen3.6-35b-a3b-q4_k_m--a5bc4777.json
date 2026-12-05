@@ -1,21 +1,21 @@
 {
   "models": {
     "embeds/language": {
-      "graph_sha256": "40e58e6e6530a65a40fe698a6dc7559600bbddef64f231b325cdc27c307ab647",
+      "graph_sha256": "8b6994b1a744a9be0e4b59616b4ca52a581fdc016467974ddbb7c076b8e7d135",
       "ops": [
         ["Add","opset1",301],
         ["Assign","opset6",80],
         ["Broadcast","opset3",100],
         ["Clamp","opset1",40],
-        ["Concat","opset1",444],
-        ["Constant","opset1",3728],
+        ["Concat","opset1",324],
+        ["Constant","opset1",3168],
         ["Convert","opset1",64],
         ["Cos","opset1",20],
         ["CumSum","opset3",1],
         ["Divide","opset1",40],
         ["GGUFPlannedWeight","gguf",672],
         ["GatedDeltaNet","extension",30],
-        ["Gather","opset8",375],
+        ["Gather","opset8",255],
         ["GatherElements","opset6",40],
         ["GatherMatmul","extension",120],
         ["GroupConvolution","opset1",30],
@@ -29,11 +29,11 @@
         ["ReadValue","opset6",80],
         ["ReduceMean","opset1",131],
         ["ReduceSum","opset1",80],
-        ["Reshape","opset1",1156],
+        ["Reshape","opset1",916],
         ["Result","opset1",1],
         ["ScaledDotProductAttention","opset13",10],
         ["Select","opset1",1],
-        ["ShapeOf","opset3",233],
+        ["ShapeOf","opset3",113],
         ["Sigmoid","opset1",80],
         ["Sin","opset1",20],
         ["Slice","opset8",62],
@@ -45,8 +45,8 @@
         ["Swish","opset4",140],
         ["Tile","opset1",40],
         ["TopK","opset11",40],
-        ["Transpose","opset1",501],
-        ["Unsqueeze","opset1",283],
+        ["Transpose","opset1",341],
+        ["Unsqueeze","opset1",363],
         ["VariadicSplit","opset1",110]
       ],
       "projections": [
@@ -55,12 +55,12 @@
         ["MatMul","4","f32","ggml:8/group:32/weight:i8",170]
       ],
       "totals": {
-        "edges": 12695,
+        "edges": 11335,
         "inputs": 4,
-        "nodes": 10699,
+        "nodes": 9459,
         "outputs": 1,
         "states": 80,
-        "top_level_nodes": 10699
+        "top_level_nodes": 9459
       }
     },
     "embeds/text_embeddings": {
@@ -86,21 +86,21 @@
       }
     },
     "ids/language": {
-      "graph_sha256": "ce9fa07bbe4b37a0b3c82c7f5cc496a65d6044f909fc8aeade09beec5b66cb6b",
+      "graph_sha256": "e3c9b6d2b68d94b6d014889633366b8b7ce53dd42603e964b45ba57a588fe905",
       "ops": [
         ["Add","opset1",302],
         ["Assign","opset6",80],
         ["Broadcast","opset3",100],
         ["Clamp","opset1",40],
-        ["Concat","opset1",445],
-        ["Constant","opset1",3727],
+        ["Concat","opset1",325],
+        ["Constant","opset1",3167],
         ["Convert","opset1",66],
         ["Cos","opset1",20],
         ["CumSum","opset3",1],
         ["Divide","opset1",40],
         ["GGUFPlannedWeight","gguf",673],
         ["GatedDeltaNet","extension",30],
-        ["Gather","opset8",374],
+        ["Gather","opset8",254],
         ["GatherElements","opset6",40],
         ["GatherMatmul","extension",120],
         ["GroupConvolution","opset1",30],
@@ -114,11 +114,11 @@
         ["ReadValue","opset6",80],
         ["ReduceMean","opset1",131],
         ["ReduceSum","opset1",80],
-        ["Reshape","opset1",1156],
+        ["Reshape","opset1",916],
         ["Result","opset1",1],
         ["ScaledDotProductAttention","opset13",10],
         ["Select","opset1",1],
-        ["ShapeOf","opset3",233],
+        ["ShapeOf","opset3",113],
         ["Sigmoid","opset1",80],
         ["Sin","opset1",20],
         ["Slice","opset8",63],
@@ -130,8 +130,8 @@
         ["Swish","opset4",140],
         ["Tile","opset1",40],
         ["TopK","opset11",40],
-        ["Transpose","opset1",500],
-        ["Unsqueeze","opset1",283],
+        ["Transpose","opset1",340],
+        ["Unsqueeze","opset1",363],
         ["VariadicSplit","opset1",110]
       ],
       "projections": [
@@ -140,12 +140,12 @@
         ["MatMul","4","f32","ggml:8/group:32/weight:i8",170]
       ],
       "totals": {
-        "edges": 12707,
+        "edges": 11347,
         "inputs": 4,
-        "nodes": 10704,
+        "nodes": 9464,
         "outputs": 1,
         "states": 80,
-        "top_level_nodes": 10704
+        "top_level_nodes": 9464
       }
     }
   },

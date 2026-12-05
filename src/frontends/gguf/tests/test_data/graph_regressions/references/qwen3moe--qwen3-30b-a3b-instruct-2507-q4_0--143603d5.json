@@ -1,20 +1,20 @@
 {
   "models": {
     "ids/language": {
-      "graph_sha256": "d8b4d66cd8600aede6236bdbacc6173587d274667f9509173e1d40ac575e8189",
+      "graph_sha256": "39df336e93ce42b9a89b8d87593caabaee110d3fc451c2f63aed341eafd5263d",
       "ops": [
         ["Add","opset1",482],
         ["Assign","opset6",96],
         ["Broadcast","opset3",192],
         ["Clamp","opset1",48],
-        ["Concat","opset1",484],
-        ["Constant","opset1",4254],
+        ["Concat","opset1",340],
+        ["Constant","opset1",3582],
         ["Convert","opset1",198],
         ["Cos","opset1",1],
         ["CumSum","opset3",1],
         ["Divide","opset1",48],
         ["GGUFPlannedWeight","gguf",579],
-        ["Gather","opset8",340],
+        ["Gather","opset8",196],
         ["GatherElements","opset6",48],
         ["GatherMatmul","extension",144],
         ["LessEqual","opset1",1],
@@ -27,11 +27,11 @@
         ["ReadValue","opset6",96],
         ["ReduceMean","opset1",193],
         ["ReduceSum","opset1",96],
-        ["Reshape","opset1",1206],
+        ["Reshape","opset1",918],
         ["Result","opset1",1],
         ["ScaledDotProductAttention","opset13",48],
         ["Select","opset1",1],
-        ["ShapeOf","opset3",195],
+        ["ShapeOf","opset3",51],
         ["Sin","opset1",1],
         ["Slice","opset8",2],
         ["Softmax","opset8",48],
@@ -41,8 +41,8 @@
         ["Swish","opset4",48],
         ["Tile","opset1",48],
         ["TopK","opset11",48],
-        ["Transpose","opset1",865],
-        ["Unsqueeze","opset1",243],
+        ["Transpose","opset1",673],
+        ["Unsqueeze","opset1",339],
         ["VariadicSplit","opset1",96]
       ],
       "projections": [
@@ -51,12 +51,12 @@
         ["MatMul","4","f32","ggml:2/group:32/weight:i4",192]
       ],
       "totals": {
-        "edges": 14364,
+        "edges": 12732,
         "inputs": 4,
-        "nodes": 12043,
+        "nodes": 10555,
         "outputs": 1,
         "states": 96,
-        "top_level_nodes": 12043
+        "top_level_nodes": 10555
       }
     }
   },

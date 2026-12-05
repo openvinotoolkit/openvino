@@ -1,20 +1,20 @@
 {
   "models": {
     "ids/language": {
-      "graph_sha256": "6c9d82479521ab88c6c1db5f87c9e3b22f6616744ce6abf9a03b7fd41d9a0c6d",
+      "graph_sha256": "56c26809651f1cbb6cc49d50be50a4f36c562c58b6d9c7e1d8dab4784069a00a",
       "ops": [
         ["Add","opset1",684],
         ["Assign","opset6",124],
         ["Broadcast","opset3",248],
         ["Clamp","opset1",62],
-        ["Concat","opset1",748],
-        ["Constant","opset1",5673],
+        ["Concat","opset1",562],
+        ["Constant","opset1",4805],
         ["Convert","opset1",254],
         ["Cos","opset1",1],
         ["CumSum","opset3",1],
         ["Divide","opset1",62],
         ["GGUFPlannedWeight","gguf",809],
-        ["Gather","opset8",438],
+        ["Gather","opset8",252],
         ["GatherElements","opset6",62],
         ["GatherMatmul","extension",186],
         ["LessEqual","opset1",1],
@@ -27,11 +27,11 @@
         ["ReadValue","opset6",124],
         ["ReduceMean","opset1",249],
         ["ReduceSum","opset1",124],
-        ["Reshape","opset1",1618],
+        ["Reshape","opset1",1246],
         ["Result","opset1",1],
         ["ScaledDotProductAttention","opset13",62],
         ["Select","opset1",1],
-        ["ShapeOf","opset3",251],
+        ["ShapeOf","opset3",65],
         ["Sigmoid","opset1",62],
         ["Sin","opset1",1],
         ["Slice","opset8",2],
@@ -41,8 +41,8 @@
         ["Swish","opset4",62],
         ["Tile","opset1",62],
         ["TopK","opset11",62],
-        ["Transpose","opset1",1117],
-        ["Unsqueeze","opset1",499],
+        ["Transpose","opset1",869],
+        ["Unsqueeze","opset1",623],
         ["VariadicSplit","opset1",248]
       ],
       "projections": [
@@ -53,12 +53,12 @@
         ["MatMul","4","f32","ggml:12/group:32/weight:u32",62]
       ],
       "totals": {
-        "edges": 19762,
+        "edges": 17654,
         "inputs": 4,
-        "nodes": 16336,
+        "nodes": 14414,
         "outputs": 1,
         "states": 124,
-        "top_level_nodes": 16336
+        "top_level_nodes": 14414
       }
     }
   },
