@@ -437,6 +437,45 @@ def test_infer_bf16_input_rounds_like_constant(device, share_inputs):
     assert np.array_equal(request.get_input_tensor(0).data.view(np.uint16), expected)
 
 
+@pytest.mark.parametrize("shape", [[], [1], PartialShape.dynamic(1)])
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (np.array(1.5, dtype=np.float32), 1.5),
+        (np.array(-2, dtype=np.int32), -2.0),
+        (np.float32(1.5), 1.5),
+        (1.5, 1.5),
+        (2, 2.0),
+    ],
+)
+@pytest.mark.parametrize("share_inputs", [True, False])
+@pytest.mark.parametrize("as_dict", [True, False])
+def test_infer_bf16_scalar_input(device, shape, value, expected, share_inputs, as_dict):
+    param = ops.parameter(shape, Type.bf16)
+    model = Model([ops.convert(param, Type.f32)], [param])
+    request = Core().compile_model(model, device).create_infer_request()
+
+    result = request.infer({0: value} if as_dict else value, share_inputs=share_inputs)
+
+    assert np.array_equal(result[0], np.full(result[0].shape, expected, dtype=np.float32))
+
+
+@pytest.mark.parametrize("shape", [[], [1]])
+@pytest.mark.parametrize("numpy_dtype", [np.float16, np.int16, np.uint16])
+@pytest.mark.parametrize("share_inputs", [True, False])
+def test_infer_bf16_scalar_16bit_keeps_raw_bits(device, shape, numpy_dtype, share_inputs):
+    bits = np.array(0x3FC0, dtype=np.uint16)  # 1.5 in bf16
+    data = bits.view(numpy_dtype)
+    param = ops.parameter(shape, Type.bf16)
+    model = Model([ops.convert(param, Type.f32)], [param])
+    request = Core().compile_model(model, device).create_infer_request()
+
+    result = request.infer(data, share_inputs=share_inputs)
+
+    assert np.array_equal(request.get_input_tensor(0).data.view(np.uint16), np.full(shape, 0x3FC0, dtype=np.uint16))
+    assert np.array_equal(result[0], np.full(shape, 1.5, dtype=np.float32))
+
+
 @pytest.mark.parametrize(("ov_type", "numpy_dtype"), [
     (Type.f32, np.float32),
     (Type.f64, np.float64),
