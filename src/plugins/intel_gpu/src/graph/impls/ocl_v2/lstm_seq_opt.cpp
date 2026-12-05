@@ -207,7 +207,13 @@ public:
         std::vector<event::ptr> all_events;
         all_events.reserve(steps + 1);
         all_events.push_back(execute_stage(events, instance, input_projection));
+        // execute_stage records every launch in kernel_dump_info. Restoring it before each time step after the first
+        // lists the recurrence kernel once instead of once per time step.
+        const auto projection_dump_info = kernel_dump_info;
         for (uint32_t step = 0; step < steps; step++) {
+            if (step > 0) {
+                kernel_dump_info = projection_dump_info;
+            }
             scalars[0].v.u32 = step;
             recurrence->kd.need_args_update = true;
             all_events.push_back(execute_stage({all_events.back()}, instance, recurrence));
