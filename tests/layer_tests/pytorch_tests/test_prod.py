@@ -119,4 +119,5 @@ class TestProdIntegerOverflow(PytorchLayerTest):
     @pytest.mark.precommit
     def test_prod_integer_overflow(self, values, dtype, dim, ie_device, precision, ir_version):
         self._test(aten_prod_overflow(dim), 'aten::prod', ie_device, precision, ir_version,
-                   kwargs_to_prepare_input={'values': values, 'dtype': dtype}, use_convert_model=True)
+                   kwargs_to_prepare_input={'values': values, 'dtype': dtype}, use_convert_model=True,
+                   exact_integer_compare=True)
