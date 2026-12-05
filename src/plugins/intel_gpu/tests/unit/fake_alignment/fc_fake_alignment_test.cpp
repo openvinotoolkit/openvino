@@ -216,7 +216,123 @@ INSTANTIATE_TEST_SUITE_P(smoke, fully_connected_fake_align_test,
             layout{ov::PartialShape{264, 1, 511}, data_types::f16, format::bfyx},                      // fake_aligned input layout_dgpu
             layout{ov::PartialShape{264, 1, 800}, data_types::f16, format::bfyx}                       // fake_aligned output layout_dgpu
         },
+
+        /* f32 output of FC without compressed weights is never aligned (compressed weights: fully_connected_fake_align_f32_output_test) */
+        {
+            layout{ov::PartialShape{257, 1, 511}, data_types::f16, format::bfyx},                      // input_layout
+            layout{ov::PartialShape{800, 511}, data_types::u8, format::bfyx},                          // weight layout
+            data_types::f32,
+            layout{ov::PartialShape{257, 1, 511}, data_types::f16, format::bfyx},                      // fake_aligned input layout_igpu
+            layout{ov::PartialShape{257, 1, 800}, data_types::f32, format::bfyx},                      // fake_aligned output layout_igpu
+            layout{ov::PartialShape{257, 1, 511}, data_types::f16, format::bfyx},                      // fake_aligned input layout_dgpu
+            layout{ov::PartialShape{257, 1, 800}, data_types::f32, format::bfyx}                       // fake_aligned output layout_dgpu
+        },
+        {
+            layout{ov::PartialShape{241, 1, 511}, data_types::f16, format::bfyx},                      // input_layout
+            layout{ov::PartialShape{800, 511}, data_types::u8, format::bfyx},                          // weight layout
+            data_types::f32,
+            layout{ov::PartialShape{241, 1, 511}, data_types::f16, format::bfyx},                      // fake_aligned input layout_igpu
+            layout{ov::PartialShape{241, 1, 800}, data_types::f32, format::bfyx},                      // fake_aligned output layout_igpu
+            layout{ov::PartialShape{241, 1, 511}, data_types::f16, format::bfyx},                      // fake_aligned input layout_dgpu
+            layout{ov::PartialShape{241, 1, 800}, data_types::f32, format::bfyx}                       // fake_aligned output layout_dgpu
+        },
+        {
+            layout{ov::PartialShape{257, 1, 511}, data_types::f32, format::bfyx},                      // input_layout
+            layout{ov::PartialShape{800, 511}, data_types::u8, format::bfyx},                          // weight layout
+            data_types::f32,
+            layout{ov::PartialShape{257, 1, 511}, data_types::f32, format::bfyx},                      // fake_aligned input layout_igpu
+            layout{ov::PartialShape{257, 1, 800}, data_types::f32, format::bfyx},                      // fake_aligned output layout_igpu
+            layout{ov::PartialShape{257, 1, 511}, data_types::f32, format::bfyx},                      // fake_aligned input layout_dgpu
+            layout{ov::PartialShape{257, 1, 800}, data_types::f32, format::bfyx}                       // fake_aligned output layout_dgpu
+        },
+        {
+            layout{ov::PartialShape{257, 1, 511}, data_types::f16, format::bfyx},                      // input_layout
+            layout{ov::PartialShape{65536, 511}, data_types::u8, format::bfyx},                        // weight layout
+            data_types::f32,
+            layout{ov::PartialShape{257, 1, 511}, data_types::f16, format::bfyx},                      // fake_aligned input layout_igpu
+            layout{ov::PartialShape{257, 1, 65536}, data_types::f32, format::bfyx},                    // fake_aligned output layout_igpu
+            layout{ov::PartialShape{257, 1, 511}, data_types::f16, format::bfyx},                      // fake_aligned input layout_dgpu
+            layout{ov::PartialShape{257, 1, 65536}, data_types::f32, format::bfyx}                     // fake_aligned output layout_dgpu
+        },
+        {
+            layout{ov::PartialShape{257, 1, 511}, data_types::f16, format::bfyx},                      // input_layout
+            layout{ov::PartialShape{800, 511}, data_types::f16, format::bfyx},                         // weight layout
+            data_types::f32,
+            layout{ov::PartialShape{257, 1, 511}, data_types::f16, format::bfyx},                      // fake_aligned input layout_igpu
+            layout{ov::PartialShape{257, 1, 800}, data_types::f32, format::bfyx},                      // fake_aligned output layout_igpu
+            layout{ov::PartialShape{257, 1, 511}, data_types::f16, format::bfyx},                      // fake_aligned input layout_dgpu
+            layout{ov::PartialShape{257, 1, 800}, data_types::f32, format::bfyx}                       // fake_aligned output layout_dgpu
+        },
     }));
+
+struct fc_f32_output_params {
+    size_t rows;
+    data_types input_dt;
+    data_types weights_dt;
+    size_t ofm;
+    bool compressed;
+    bool aligned_on_non_xmx_igpu;
+};
+
+class fully_connected_fake_align_f32_output_test : public testing::TestWithParam<fc_f32_output_params> {
+public:
+    static std::string getTestCaseName(const testing::TestParamInfo<fc_f32_output_params>& obj) {
+        const auto& p = obj.param;
+        return std::to_string(p.rows) + "rows_" + ov::element::Type(p.input_dt).get_type_name() + "_in_" + ov::element::Type(p.weights_dt).get_type_name() +
+               "_wei_" + std::to_string(p.ofm) + "_ofm_" + (p.compressed ? "compressed" : "plain");
+    }
+};
+
+// An f32 output is aligned (to 64 rows) only where it enables the SLM bf_tiled kernel: compressed 4/8-bit weights and f16 input on an iGPU
+// without XMX; XMX iGPUs, dGPUs and all other configurations keep the unaligned shape.
+TEST_P(fully_connected_fake_align_f32_output_test, fake_alignment) {
+    const auto p = GetParam();
+    auto& engine = get_test_engine();
+    const size_t ifm = 511;
+    const auto& device_info = engine.get_device_info();
+    const bool is_aligned = p.aligned_on_non_xmx_igpu && device_info.dev_type == cldnn::device_type::integrated_gpu && !device_info.supports_immad;
+    const size_t expected_rows = is_aligned ? (p.rows + 63) / 64 * 64 : p.rows;
+
+    cldnn::program prog(engine);
+    const auto rows = static_cast<int64_t>(p.rows);
+    const auto ofm = static_cast<int64_t>(p.ofm);
+    auto input_prim = std::make_shared<input_layout>("input", layout{ov::PartialShape{rows, 1, static_cast<int64_t>(ifm)}, p.input_dt, format::bfyx});
+    auto weight_prim = std::make_shared<input_layout>("weight", layout{ov::PartialShape{ofm, static_cast<int64_t>(ifm)}, p.weights_dt, format::bfyx});
+    auto scale_prim = std::make_shared<input_layout>("scale", layout{ov::PartialShape{static_cast<int64_t>(p.ofm), 1}, data_types::f16, format::bfyx});
+    auto fc_prim = p.compressed ? std::make_shared<fully_connected>("output", input_info("input"), "weight", "", "scale", "", data_types::f32, 3, 2)
+                                : std::make_shared<fully_connected>("output", input_info("input"), "weight", "", data_types::f32, 3, 2);
+
+    auto& input_node = prog.get_or_create(input_prim);
+    auto& weight_node = prog.get_or_create(weight_prim);
+    auto& fc_node = prog.get_or_create(fc_prim);
+    program_wrapper::add_connection(prog, input_node, fc_node);
+    program_wrapper::add_connection(prog, weight_node, fc_node);
+    if (p.compressed) {
+        auto& scale_node = prog.get_or_create(scale_prim);
+        program_wrapper::add_connection(prog, scale_node, fc_node);
+    }
+
+    auto impl_param = fc_node.get_kernel_impl_params();
+    impl_param->output_layouts[0] = fully_connected_inst::calc_output_layouts<ov::PartialShape>(fc_node, *impl_param)[0];
+    ASSERT_EQ(impl_param->get_output_layout().data_type, data_types::f32);
+
+    const auto updated_param = fully_connected_inst::get_fake_aligned_params(*impl_param);
+    ASSERT_EQ(updated_param.get_input_layout().get_partial_shape(),
+              (ov::PartialShape{static_cast<int64_t>(expected_rows), 1, static_cast<int64_t>(ifm)}));
+    ASSERT_EQ(updated_param.get_output_layout().get_partial_shape(), (ov::PartialShape{static_cast<int64_t>(expected_rows), 1, static_cast<int64_t>(p.ofm)}));
+}
+
+INSTANTIATE_TEST_SUITE_P(smoke, fully_connected_fake_align_f32_output_test,
+    testing::ValuesIn(std::vector<fc_f32_output_params>{
+        // rows, input type, weights type, ofm, compressed, aligned on an iGPU without XMX
+        {257, data_types::f16, data_types::u8, 800, true, true},
+        {257, data_types::f16, data_types::u4, 800, true, true},
+        {257, data_types::f16, data_types::u8, 800, false, false},   // weights are not compressed
+        {241, data_types::f16, data_types::u8, 800, true, false},    // fewer than 256 rows: no SLM kernel
+        {257, data_types::f32, data_types::u8, 800, true, false},    // f32 input
+        {257, data_types::f16, data_types::u8, 65536, true, false},  // output wider than the padding cap
+    }),
+    fully_connected_fake_align_f32_output_test::getTestCaseName);
 
 struct fc_fake_align_int4_small_batch_params {
     int64_t rows;

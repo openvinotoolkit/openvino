@@ -6241,6 +6241,85 @@ TEST_F(fully_connected_gpu_tests, compressed_int8_per_token_dyn_quan_strict_no_i
     this->test_compressed_int8_per_token_dyn_quan_strict_no_inf(true, 512);
 }
 
+// Dynamic graph with an internal f32-output FC (not the network output, with a non-fused consumer and an internal producer): on an iGPU without XMX
+// the 257 rows must be allocated as 320 rows (fake alignment) for the bf_tiled kernel and the padded rows must not change the 257 real rows.
+TEST_F(fully_connected_gpu_tests, compressed_int8_scale_zp_f32_output_fake_alignment) {
+    auto& engine = get_test_engine();
+    const auto& device_info = engine.get_device_info();
+    if (device_info.dev_type != cldnn::device_type::integrated_gpu || device_info.supports_immad) {
+        GTEST_SKIP() << "f32 output is aligned for the bf_tiled kernel on an iGPU without XMX only";
+    }
+    tests::random_generator rg(GET_SUITE_NAME);
+
+    const int64_t batch = 257;
+    const int64_t aligned_batch = 320;
+    const int64_t ifm = 32;
+    const int64_t ofm = 128;
+
+    auto input_mem = engine.allocate_memory({{batch, 1, ifm}, data_types::f16, format::bfyx});
+    auto weights_mem = engine.allocate_memory({{ofm, ifm}, data_types::u8, format::bfyx});
+    auto scale_mem = engine.allocate_memory({{ofm, 1}, data_types::f16, format::bfyx});
+    auto zp_mem = engine.allocate_memory({{ofm, 1}, data_types::u8, format::bfyx});
+
+    auto input_data = rg.generate_random_1d<ov::float16>(batch * ifm, -1.0f, 1.0f);
+    auto weights_data = rg.generate_random_1d<uint8_t>(ofm * ifm, 0, 2);
+    auto scale_data = rg.generate_random_1d<ov::float16>(ofm, -0.5f, 0.5f);
+    auto zp_data = rg.generate_random_1d<uint8_t>(ofm, 0, 1);
+    set_values(input_mem, input_data);
+    set_values(weights_mem, weights_data);
+    set_values(scale_mem, scale_data);
+    set_values(zp_mem, zp_data);
+
+    topology topology(input_layout("input", layout{ov::PartialShape{-1, 1, ifm}, data_types::f16, format::bfyx}),
+                      activation("abs", input_info("input"), activation_func::abs),
+                      data("weights", weights_mem),
+                      data("scale", scale_mem),
+                      data("zp", zp_mem),
+                      fully_connected("fc", input_info("abs"), "weights", "", "scale", "zp", data_types::f32, 3, 2),
+                      softmax("softmax", input_info("fc"), 2));
+
+    auto config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::optimize_data(true));
+
+    network network(engine, topology, config);
+    network.set_input_data("input", input_mem);
+    auto outputs = network.execute();
+    ASSERT_EQ(outputs.size(), size_t(1));
+
+    auto fc_inst = network.get_primitive("fc");
+    ASSERT_FALSE(fc_inst->is_output());
+    ASSERT_EQ(fc_inst->get_output_layout().data_type, data_types::f32);
+    ASSERT_GE(fc_inst->get_max_output_layout_count(), static_cast<size_t>(aligned_batch * ofm));
+    ASSERT_EQ(fc_inst->get_impl()->get_kernel_name(), "fully_connected_gpu_bf_tiled");
+
+    auto output_mem = outputs.begin()->second.get_memory();
+    ASSERT_EQ(output_mem->get_layout().get_partial_shape(), ov::PartialShape({batch, 1, ofm}));
+
+    cldnn::mem_lock<float, cldnn::mem_lock_type::read> output_ptr(output_mem, get_test_stream());
+    for (int64_t b = 0; b < batch; ++b) {
+        std::vector<double> logits(ofm);
+        double max_logit = -1e30;
+        for (int64_t o = 0; o < ofm; ++o) {
+            double acc = 0.0;
+            for (int64_t k = 0; k < ifm; ++k) {
+                acc += std::abs(static_cast<double>(static_cast<float>(input_data[b * ifm + k]))) *
+                       (static_cast<double>(weights_data[o * ifm + k]) - static_cast<double>(zp_data[o]));
+            }
+            logits[o] = acc * static_cast<double>(static_cast<float>(scale_data[o]));
+            max_logit = std::max(max_logit, logits[o]);
+        }
+        double sum = 0.0;
+        for (auto& l : logits) {
+            l = std::exp(l - max_logit);
+            sum += l;
+        }
+        for (int64_t o = 0; o < ofm; ++o) {
+            ASSERT_NEAR(output_ptr[b * ofm + o], logits[o] / sum, 0.02) << "b = " << b << ", o = " << o;
+        }
+    }
+}
+
 TEST_F(fully_connected_gpu_tests, compressed_int4_scale_dynamic_quantize_batch_1) {
     this->test_comp_weight_scale_zp(true, 1, 2048, 3072, 32, 128, 1, WzpMode::Symmetric, WeightMode::Bit4, TargetDevice::SkipDgpu);
 }
