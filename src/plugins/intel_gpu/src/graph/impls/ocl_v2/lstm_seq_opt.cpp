@@ -109,7 +109,7 @@ protected:
 
     [[nodiscard]] DispatchDataFunc get_dispatch_data_func() const override {
         return DispatchDataFunc{[](const RuntimeParams& params, KernelData& kd, ImplRuntimeParams* rt_params) {
-            assert(!params.is_dynamic());
+            OPENVINO_ASSERT(!params.is_dynamic(), "[GPU] lstm_seq opt: requires static shapes");
             const auto dims = get_dims(params);
             const size_t row_tiles = ceil_div(dims.batch * dims.seq_length, projection_rows_per_subgroup);
             const size_t column_tiles = 4 * dims.hidden_size / LSTMSeqOpt::subgroup_size;
@@ -151,7 +151,7 @@ protected:
 
     [[nodiscard]] DispatchDataFunc get_dispatch_data_func() const override {
         return DispatchDataFunc{[](const RuntimeParams& params, KernelData& kd, ImplRuntimeParams* rt_params) {
-            assert(!params.is_dynamic());
+            OPENVINO_ASSERT(!params.is_dynamic(), "[GPU] lstm_seq opt: requires static shapes");
             const auto dims = get_dims(params);
             const size_t hidden_tiles = dims.hidden_size / recurrence_hidden_per_subgroup;
             const size_t batch_tiles = ceil_div(dims.batch, get_recurrence_batch_tile(dims));
@@ -220,7 +220,7 @@ public:
 }  // namespace
 
 std::unique_ptr<primitive_impl> LSTMSeqOpt::create_impl(const program_node& node, const RuntimeParams& params) const {
-    assert(node.is_type<lstm_seq>());
+    OPENVINO_ASSERT(node.is_type<lstm_seq>(), "[GPU] lstm_seq opt: expects an lstm_seq node");
     return std::make_unique<LSTMSeqOptImpl>(node, params);
 }
 

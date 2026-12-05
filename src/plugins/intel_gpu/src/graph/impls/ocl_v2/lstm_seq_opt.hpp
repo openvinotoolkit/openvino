@@ -37,7 +37,7 @@ struct LSTMSeqOpt : public ImplementationManager {
     }
 
     [[nodiscard]] bool validate_impl(const program_node& node) const override {
-        assert(node.is_type<lstm_seq>());
+        OPENVINO_ASSERT(node.is_type<lstm_seq>(), "[GPU] lstm_seq opt: expects an lstm_seq node");
         const auto& desc = node.as<lstm_seq>().get_primitive();
         const auto& info = node.get_program().get_engine().get_device_info();
 
