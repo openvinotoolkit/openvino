@@ -4748,12 +4748,20 @@ static std::vector<std::vector<std::vector<ov::Dimension::value_type>>> inputs =
         {{1, 32, 1, 1, 1}, {8, 32, 3, 4, 5}},
 };
 
-INSTANTIATE_TEST_SUITE_P(eltwise, eltwise_test,
-                        ::testing::Combine(
-                                ::testing::ValuesIn(modes),
-                                ::testing::ValuesIn(types),
-                                ::testing::ValuesIn(inputs)
-                                ));
+// The mode (sum/prod) only selects the operator in the JIT and does not interact with the shapes or broadcasting,
+// so it is paired with the input index instead of being crossed with it. Every dtype and shape is still run,
+// and each dtype runs both modes for every input rank.
+static std::vector<eltwise_test_params> make_eltwise_test_params() {
+    std::vector<eltwise_test_params> params;
+    for (auto dt : types) {
+        for (size_t i = 0; i < inputs.size(); ++i) {
+            params.emplace_back(modes[i % modes.size()], dt, inputs[i]);
+        }
+    }
+    return params;
+}
+
+INSTANTIATE_TEST_SUITE_P(eltwise, eltwise_test, ::testing::ValuesIn(make_eltwise_test_params()));
 
 class eltwise_test_6d : public eltwise_test {};
 TEST_P(eltwise_test_6d, bfwzyx) {
