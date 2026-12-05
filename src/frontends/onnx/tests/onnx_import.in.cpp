@@ -3369,9 +3369,10 @@ OPENVINO_TEST(${BACKEND_NAME}, onnx_model_tanh) {
 OPENVINO_TEST(${BACKEND_NAME}, onnx_model_thresholded_relu) {
     auto model = convert_model("thresholded_relu.onnx");
 
+    const auto neg_inf = -std::numeric_limits<float>::infinity();
     Inputs inputs;
     inputs.emplace_back(
-        ov::test::NDArray<float, 3>({{{-9, -8, -7, -6, -5}, {-4, -3, -2, -1, 0}, {1, 2, 3, 4, 5}, {6, 7, 8, 9, 10}},
+        ov::test::NDArray<float, 3>({{{neg_inf, -8, -7, -6, -5}, {-4, -3, -2, -1, 0}, {1, 2, 3, 4, 5}, {6, 7, 8, 9, 10}},
                                      {{-4, -3, -2, -1, 0}, {1, 2, 3, 4, 5}, {6, 7, 8, 9, 10}, {11, 12, 13, 14, 15}},
                                      {{1, 1, 1, 1, 1}, {-1, -1, -1, -1, -1}, {0, 0, 0, 0, 0}, {2, 2, 2, 2, 2}}})
             .get_vector());
