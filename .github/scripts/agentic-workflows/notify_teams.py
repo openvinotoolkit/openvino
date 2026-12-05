@@ -13,8 +13,11 @@ from __future__ import annotations
 
 import json
 import os
-import sys
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
+
+from jsonschema import Draft202012Validator, FormatChecker
 
 from common import post_adaptive_card, read_agent_item, require_env
 
@@ -22,8 +25,20 @@ from common import post_adaptive_card, read_agent_item, require_env
 # for the uploaded statistics artifact. Defaults to merge queue for backward
 # compatibility when the agent omits the `source` field.
 SOURCE_META: dict[str, dict[str, str]] = {
-    "merge_queue": {"badge": "MQ", "label": "Merge Queue", "artifact": "ci-doctor-mq-statistics"},
-    "post_commit": {"badge": "PC", "label": "Post-Commit", "artifact": "ci-doctor-post-commit-statistics"},
+    "merge_queue": {
+        "badge": "MQ",
+        "label": "Merge Queue",
+        "artifact": "ci-doctor-mq-statistics",
+        "store": "ci-doctor-mq-investigations",
+        "schema": ".github/ci-doctor-mq/schemas/pattern.schema.json",
+    },
+    "post_commit": {
+        "badge": "PC",
+        "label": "Post-Commit",
+        "artifact": "ci-doctor-post-commit-statistics",
+        "store": "ci-doctor-post-commit-investigations",
+        "schema": ".github/ci-doctor-post-commit/schemas/pattern.schema.json",
+    },
 }
 
 
@@ -33,29 +48,77 @@ def resolve_source(item: dict[str, Any]) -> dict[str, str]:
     return SOURCE_META.get(raw, SOURCE_META["merge_queue"])
 
 
-def persist_statistics(item: dict[str, Any], artifact_base: str) -> str:
+def resolve_store(artifact_root: Path, store_name: str) -> Path:
+    """Resolve either a named artifact directory or download-artifact's single-match root layout."""
+    named_store = artifact_root / store_name
+    if named_store.is_dir():
+        return named_store
+    if (artifact_root / "patterns").is_dir() and (artifact_root / "investigations").is_dir():
+        return artifact_root
+    raise ValueError(
+        f"Missing CI Doctor knowledge-base artifact {store_name} under {artifact_root}"
+    )
+
+
+def build_statistics(store: Path, schema_path: Path) -> dict[str, Any]:
+    """Build the complete statistics database from the uploaded pattern records."""
+    patterns_dir = store / "patterns"
+    investigations_dir = store / "investigations"
+    if not patterns_dir.is_dir() or not investigations_dir.is_dir():
+        raise ValueError(f"Missing CI Doctor knowledge-base directories in {store}")
+    with schema_path.open(encoding="utf-8") as handle:
+        schema = json.load(handle)
+    validator = Draft202012Validator(schema, format_checker=FormatChecker())
+    fields = ("signature", "title", "category", "count", "first_seen", "last_seen", "recent_run_urls")
+    patterns = []
+    for path in sorted(patterns_dir.glob("*.json")):
+        with path.open(encoding="utf-8") as handle:
+            record = json.load(handle)
+        if "schema_version" not in record:
+            record["schema_version"] = "1.0"
+        errors = sorted(validator.iter_errors(record), key=lambda error: list(error.absolute_path))
+        if errors:
+            raise ValueError(f"Invalid pattern record {path}: {errors[0].message}")
+        patterns.append({field: record[field] for field in fields})
+    if not patterns:
+        raise ValueError(f"No CI Doctor pattern records found in {patterns_dir}")
+
+    def timestamp(value: str) -> datetime:
+        return datetime.fromisoformat(value.upper().replace("Z", "+00:00"))
+
+    patterns.sort(key=lambda pattern: (pattern["count"], timestamp(pattern["last_seen"])), reverse=True)
+    return {
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "total_patterns": len(patterns),
+        "total_investigations": sum(path.name != "index.json" for path in investigations_dir.glob("*.json")),
+        "patterns": patterns,
+    }
+
+
+def persist_statistics(store: Path, artifact_base: str, schema_path: Path) -> str:
     """Persist the statistics database as workflow-artifact files; return its dir."""
+    statistics = build_statistics(store, schema_path)
     stats_dir = os.path.join(os.environ.get("RUNNER_TEMP", "/tmp"), f"{artifact_base}")
     os.makedirs(stats_dir, exist_ok=True)
 
-    statistics_json = item.get("statistics_json") or ""
-    if statistics_json:
-        stats_json_path = os.path.join(stats_dir, f"{artifact_base}.json")
-        try:
-            # Validate and pretty-print; fall back to raw on parse error.
-            parsed = json.loads(statistics_json)
-            with open(stats_json_path, "w", encoding="utf-8") as handle:
-                json.dump(parsed, handle, indent=2)
-            print(f"Wrote validated statistics JSON ({os.path.getsize(stats_json_path)} bytes)")
-        except json.JSONDecodeError:
-            print("Warning: statistics_json failed JSON parse; storing raw payload", file=sys.stderr)
-            with open(stats_json_path, "w", encoding="utf-8") as handle:
-                handle.write(statistics_json)
+    stats_json_path = os.path.join(stats_dir, f"{artifact_base}.json")
+    with open(stats_json_path, "w", encoding="utf-8") as handle:
+        json.dump(statistics, handle, indent=2)
+    print(f"Wrote complete statistics JSON ({os.path.getsize(stats_json_path)} bytes)")
 
-    statistics = item.get("statistics") or ""
-    if statistics:
-        with open(os.path.join(stats_dir, f"{artifact_base}.md"), "w", encoding="utf-8") as handle:
-            handle.write(statistics + "\n")
+    def cell(value: str) -> str:
+        return value.replace("|", "\\|").replace("\r", " ").replace("\n", " ")
+
+    with open(os.path.join(stats_dir, f"{artifact_base}.md"), "w", encoding="utf-8") as handle:
+        handle.write(f"# CI Doctor statistics\n\nPatterns: {statistics['total_patterns']}\n\n")
+        handle.write(f"Retained investigations: {statistics['total_investigations']}\n\n")
+        handle.write("| Pattern | Category | Count | First seen | Last seen |\n")
+        handle.write("| --- | --- | --- | --- | --- |\n")
+        for pattern in statistics["patterns"][:20]:
+            handle.write(
+                f"| {cell(pattern['title'])} | {cell(pattern['category'])} | {pattern['count']} "
+                f"| {cell(pattern['first_seen'])} | {cell(pattern['last_seen'])} |\n"
+            )
     return stats_dir
 
 
@@ -115,7 +178,10 @@ def main() -> None:
     source = resolve_source(item)
 
     # Persist the full statistics database as a workflow artifact for offline review.
-    stats_dir = persist_statistics(item, source["artifact"])
+    artifact_root = Path(require_env("CI_DOCTOR_ARTIFACTS"))
+    store = resolve_store(artifact_root, source["store"])
+    schema_path = Path(require_env("GITHUB_WORKSPACE")) / source["schema"]
+    stats_dir = persist_statistics(store, source["artifact"], schema_path)
     record_step_output("stats_dir", stats_dir)
     record_step_output("artifact_name", source["artifact"])
 

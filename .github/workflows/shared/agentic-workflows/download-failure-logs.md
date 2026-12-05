@@ -32,8 +32,8 @@ steps:
     uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
     with:
       python-version: '3.13'
-  - name: Install PyGithub
-    run: python -m pip install --quiet PyGithub==2.9.1
+  - name: Install CI Doctor dependencies
+    run: python -m pip install --quiet PyGithub==2.9.1 'jsonschema[format-nongpl]==4.19.1'
   - name: Download CI failure logs
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

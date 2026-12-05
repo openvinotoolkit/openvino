@@ -72,7 +72,7 @@ ${{ needs.check_overall_status.outputs.failure_summary }}
 Logs have been pre-downloaded before this session started:
 
 - **Summary**: `/tmp/gh-aw/agent/ci-doctor/summary.txt` — failed jobs, failed steps, all file locations, and pre-located error hints
-- **Job metadata**: `/tmp/gh-aw/agent/ci-doctor/logs/failed-jobs.json` — structured list of failed jobs and their failed steps
+- **Job metadata**: `/tmp/gh-aw/agent/ci-doctor/logs/failed-jobs.json` — problem jobs with their conclusions and all steps' names, numbers, conclusions and start/end timestamps from the analysed attempt, plus `failed_steps` name hints
 - **Log files**: `/tmp/gh-aw/agent/ci-doctor/logs/job-<job-id>.log` — full job logs downloaded from GitHub Actions
 - **Hint files**: `/tmp/gh-aw/agent/ci-doctor/filtered/*-hints.txt` — pre-located error lines (from logs) via generic grep heuristics
 
@@ -88,15 +88,15 @@ The workflow-specific instructions may list additional pre-collected files (for 
   1. `${{ github.event.workflow_run.conclusion }}` is `failure` or `cancelled`.
   2. `${{ github.event.workflow_run.event }}` is `${{ github.aw.import-inputs.event }}`.
   If either condition fails, call the `noop` tool and exit immediately. This workflow is exclusively for ${{ github.aw.import-inputs.kind }} (`${{ github.aw.import-inputs.event }}`) failures — do **not** investigate runs triggered by any other event (e.g. `pull_request`).
-- If triggered by `workflow_dispatch` event: check if `${{ github.event.inputs.run_id }}` is provided, use that run ID to fetch the workflow run details. If no `run_id` is provided, check if `${{ github.event.inputs.link }}` is provided, use that workflow link to fetch the workflow run details. If neither is provided, exit immediately.
+- If triggered by `workflow_dispatch` event: use the **gate-resolved repository, run ID and attempt** in Current Context to fetch the target run's details. The dispatch event has no `workflow_run` payload: empty event-derived fields above do not mean the target was successful or had the wrong event. Use the fetched target's event, SHA, name and URL throughout the investigation and report, not this doctor's run or the raw input link. Never resolve a newer attempt in place of the gate's attempt.
 
 ### Phase 1: Initial Triage
 
-1. **Verify Failure**: Check that `${{ github.event.workflow_run.conclusion }}` is `failure` or `cancelled`
-   - **If the workflow was successful**: Call the `noop` tool with message "${{ github.aw.import-inputs.name }} workflow completed successfully - no investigation needed" and **stop immediately**. Do not proceed with any further analysis.
-   - **If the workflow failed or was cancelled**: Proceed with the investigation steps below.
-2. **Verify Trigger Event**: Confirm that `${{ github.event.workflow_run.event }}` is `${{ github.aw.import-inputs.event }}`. If it is not, call the `noop` tool with message "Not a ${{ github.aw.import-inputs.kind }} run - skipping" and **stop immediately**.
-3. **Get Workflow Details**: Use the repository, run ID and attempt listed above to get details of the failed run. If a GitHub tool only returns the latest attempt, treat the pre-downloaded attempt-specific metadata and logs as authoritative.
+1. **Get Workflow Details**: Use the repository, run ID and attempt listed above to get details of the failed run. For manual dispatches, use those target details for the checks below instead of the absent event payload. If a GitHub tool only returns the latest attempt, treat the pre-downloaded attempt-specific metadata and logs as authoritative.
+2. **Verify Failure**: Check that the target attempt failed (the gate already verified a failed `Overall_Status` job).
+   - Do not discard the investigation because a **newer** attempt succeeded or is still running; the selected attempt's failed `Overall_Status` and downloaded job metadata are authoritative.
+   - If the selected attempt's evidence cannot be retrieved or verified, call `missing_data` with the missing repository/run/attempt details rather than guessing.
+3. **Verify Trigger Event**: Confirm that the target run's event is `${{ github.aw.import-inputs.event }}`. If it is not, call the `noop` tool with message "Not a ${{ github.aw.import-inputs.kind }} run - skipping" and **stop immediately**.
 4. **List Jobs**: Use the pre-downloaded attempt-specific job metadata to identify failed jobs; do not substitute jobs from a newer rerun.
 5. **Quick Assessment**: Determine if this is a new type of failure or a recurring pattern
 
@@ -128,7 +128,7 @@ The workflow-specific instructions may list additional pre-collected files (for 
    - Parse previous failure patterns and solutions
    - Look for recurring error signatures
 2. **Issue History**: Search existing issues for related problems
-3. **Commit Analysis**: Examine the commit (`${{ github.event.workflow_run.head_sha }}`) that triggered the failure
+3. **Commit Analysis**: Examine the target run's head SHA (from the triggering run for automatic investigations, or fetched target details for manual dispatches).
 4. **PR Context**: If the failure can be associated with a pull request (the workflow-specific instructions describe how PR context is resolved for this doctor), note its number/author for the report and use its changed files to scope the source inspection in Phase 4; otherwise treat the failure as commit-scoped.
 
 ### Phase 4: Root Cause Investigation
