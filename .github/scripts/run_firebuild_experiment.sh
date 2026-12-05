@@ -43,7 +43,7 @@ run_sycl_fallback() {
     local -x FIREBUILD_CACHE_DIR="$trial/sycl-fallback-cache"
     firebuild -z
     start=$(date +%s%3N)
-    env -u SCCACHE_AZURE_CONNECTION_STRING \
+    env -u SCCACHE_AZURE_CONNECTION_STRING -u SCCACHE_AZURE_BLOB_CONTAINER \
         firebuild "${firebuild_options[@]}" cmake --build "$BUILD_DIR" \
         --parallel "$CMAKE_BUILD_PARALLEL_LEVEL" --config "$CMAKE_BUILD_TYPE" \
         --target "${sycl_fallback_targets[@]}" -- --quiet -k 0
@@ -55,8 +55,8 @@ run_sycl_fallback() {
 run_build() {
     local mode=$1 start build_start finish elapsed
     shift
-    # Keep the Azure connection string in the already started sccache server.
-    local -a build_env=(env -u SCCACHE_AZURE_CONNECTION_STRING)
+    # The already started sccache server has the Azure settings.
+    local -a build_env=(env -u SCCACHE_AZURE_CONNECTION_STRING -u SCCACHE_AZURE_BLOB_CONTAINER)
     firebuild -z
     sccache --zero-stats
     start=$(date +%s%3N)

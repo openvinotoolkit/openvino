@@ -131,7 +131,6 @@ jobs:
       build-target: openvino_intel_cpu_plugin
       compile-commands-artifact: compile_commands_clang_tidy_x86_64
       build-extra-args: '--quiet -k 0'
-      firebuild-experiment: ${{ github.event_name == 'pull_request' && github.event.number == 40087 }}
 
   Build-aarch64:
     needs: [Docker_Arm, Smart_CI]
@@ -148,7 +147,6 @@ jobs:
       # Unix Makefiles generator; keep going on errors (no --quiet until Ubuntu 24.04+).
       cmake-extra-args: '-DCMAKE_RULE_MESSAGES=OFF'
       build-extra-args: '-k'
-      firebuild-experiment: ${{ github.event_name == 'pull_request' && github.event.number == 40087 }}
 
   Build-riscv64:
     needs: [Docker, Smart_CI]
@@ -166,7 +164,6 @@ jobs:
       cmake-extra-args: '-DCMAKE_TOOLCHAIN_FILE=cmake/toolchains/riscv64.linux.toolchain.cmake -DCMAKE_RULE_MESSAGES=OFF -DTHREADING=SEQ'
       build-extra-args: '-k'
       show-sccache-stats: false
-      firebuild-experiment: ${{ github.event_name == 'pull_request' && github.event.number == 40087 }}
 
   Prepare-gpu-COMBINED:
     name: Prepare-gpu-COMBINED
@@ -215,7 +212,6 @@ jobs:
         -DGPU_RT_TYPE=${{ matrix.mode == 'ZE-no-oneDNN' && 'ZE' || matrix.mode }}
         -DENABLE_ONEDNN_FOR_GPU=${{ matrix.mode == 'ZE-no-oneDNN' && 'OFF' || 'ON' }}
       build-extra-args: '--quiet -k 0'
-      firebuild-experiment: ${{ github.event_name == 'pull_request' && github.event.number == 40087 }}
 
   Prepare-gpu-SYCL:
     name: Prepare-gpu-SYCL
