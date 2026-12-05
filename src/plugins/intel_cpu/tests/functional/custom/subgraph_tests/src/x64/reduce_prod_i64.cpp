@@ -3,7 +3,7 @@
 //
 
 // Integer ReduceProd must be computed in i64 (PyTorch promotes integer prod to int64), so products that do not fit
-// into i32 stay exact on CPU (openvinotoolkit/openvino#38719):
+// into i32 stay exact on CPU (openvinotoolkit/openvino#38719). x64 only, like the KeepReduceProdI64 pass:
 //
 //   Parameter(i32) -> Convert(i64) -> ReduceProd -> Result
 
@@ -45,7 +45,7 @@ protected:
 
     void generate_inputs(const std::vector<ov::Shape>& targetInputStaticShapes) override {
         inputs.clear();
-        const auto& funcInput = function->inputs()[0];
+        const auto funcInput = function->input(0);
         // |x| in [-2000, 2000): a product of 3+ elements usually overflows i32 but fits i64
         auto tensor = ov::test::utils::create_and_fill_tensor(funcInput.get_element_type(),
                                                               targetInputStaticShapes[0],
