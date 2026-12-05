@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 
+#include "npuw_transformations/convert_sparse_attention_to_dense.hpp"
 #include "openvino/op/assign.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/gather.hpp"
@@ -125,6 +126,43 @@ CacheStateBlock make_cache_params_lin_state(const ov::Output<ov::Node>& beam_idx
     const std::string var_name = "cache_params.past." + cache_type + "." + std::to_string(layer_idx) +
                                  "cache_params.present." + cache_type + "." + std::to_string(layer_idx);
     return make_cache_state(beam_idx, var_name, precision, var_shape, init_shape);
+}
+
+TEST(StatefulToStatelessQSA, NormalizesIndexerStateNamesForGather) {
+    auto beam = std::make_shared<ov::op::v0::Parameter>(ov::element::i32, ov::PartialShape{-1});
+    beam->output(0).set_names({"beam_idx"});
+    ov::SinkVector sinks;
+    ov::ResultVector results;
+    for (const auto& type : {"block_index_key", "incomplete_index_key", "incomplete_index_rope"}) {
+        const auto shape =
+            std::string(type) == "incomplete_index_rope" ? ov::PartialShape{-1, 128} : ov::PartialShape{-1, -1, 128};
+        const auto initial = std::string(type) == "incomplete_index_rope" ? ov::Shape{1, 128} : ov::Shape{1, 3, 128};
+        auto state = make_cache_params_lin_state(beam, 2, type, ov::element::f32, shape, initial);
+        sinks.push_back(state.assign);
+        results.push_back(std::make_shared<ov::op::v0::Result>(state.output));
+    }
+    auto model = std::make_shared<ov::Model>(results, sinks, ov::ParameterVector{beam});
+    ASSERT_TRUE(ov::pass::StatefulToStateless().run_on_model(model));
+    ASSERT_TRUE(ov::npuw::normalize_qsa_state_names(model));
+    EXPECT_TRUE(model->get_sinks().empty());
+    for (const auto& type : {"block_index_key", "incomplete_index_key", "incomplete_index_rope"}) {
+        EXPECT_NO_THROW(model->input("cache_params.past." + std::string(type) + ".2"));
+        EXPECT_NO_THROW(model->output("cache_params.present." + std::string(type) + ".2"));
+    }
+}
+
+TEST(StatefulToStatelessQSA, RejectsMismatchedStatePairsWithoutRenaming) {
+    auto parameter = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 1, 4});
+    const std::string past = "input_restored.cache_params.past.block_index_key.0cache_params.present.block_index_key.0";
+    parameter->output(0).set_names({past});
+    auto result = std::make_shared<ov::op::v0::Result>(parameter);
+    const std::string present =
+        "output_restored.cache_params.past.block_index_key.1cache_params.present.block_index_key.1";
+    result->output(0).set_names({present});
+    auto model = std::make_shared<ov::Model>(ov::ResultVector{result}, ov::ParameterVector{parameter});
+    EXPECT_THROW(ov::npuw::normalize_qsa_state_names(model), ov::Exception);
+    EXPECT_EQ(parameter->output(0).get_names().count(past), 1u);
+    EXPECT_EQ(result->output(0).get_names().count(present), 1u);
 }
 
 // Builds a model matching TinyLlama-1.1B caches (scaled down to 2 layers):
