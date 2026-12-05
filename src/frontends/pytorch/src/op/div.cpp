@@ -7,7 +7,6 @@
 #include "openvino/op/convert_like.hpp"
 #include "openvino/op/divide.hpp"
 #include "openvino/op/floor.hpp"
-#include "transformations/rt_info/nonconvertible_divide.hpp"
 #include "utils.hpp"
 
 using namespace ov::op;
@@ -43,8 +42,6 @@ OutputVector translate_div_common(const NodeContext& context,
     }
     // Without python division, integer division already rounds toward zero, as "trunc" requires.
     auto res = context.mark_node(std::make_shared<v1::Divide>(x, y, rounding_mode != "trunc"));
-    // TODO: ticket 103296; Temporarily disable ConvertDivide transformation
-    disable_divide_conversion(res);
     if (rounding_mode == "floor") {
         res = context.mark_node(std::make_shared<v0::Floor>(res));
     } else if (rounding_mode == "trunc") {
