@@ -47,6 +47,7 @@ const std::shared_ptr<ov::Node> scaled_dot_product_attention_decomposition(std::
                                                                            std::shared_ptr<ov::Node> sinks = nullptr);
 
 TEST_F(TransformationTestsF, ScaledDotProductAttentionDecompositionStaticBasic) {
+    comparator.enable(FunctionsComparator::ATTRIBUTES);
     const PartialShape query_shape{1, 32, 32};
     const PartialShape key_shape{1, 32, 32};
     const PartialShape value_shape{1, 32, 32};
