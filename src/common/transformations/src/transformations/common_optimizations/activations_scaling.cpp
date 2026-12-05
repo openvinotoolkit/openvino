@@ -27,11 +27,13 @@
 #include "openvino/op/convolution.hpp"
 #include "openvino/op/divide.hpp"
 #include "openvino/op/fake_quantize.hpp"
+#include "openvino/op/group_conv.hpp"
 #include "openvino/op/group_normalization.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/mvn.hpp"
 #include "openvino/op/reshape.hpp"
+#include "openvino/op/result.hpp"
 #include "openvino/op/shape_of.hpp"
 #include "openvino/op/transpose.hpp"
 #include "openvino/op/unsqueeze.hpp"
@@ -78,7 +80,11 @@ activations_scaling::ScaleDownSingleLayer::ScaleDownSingleLayer(float scale_fact
 
     auto activation_m = pattern::any_input();
     auto weights_m = pattern::any_input();
-    auto convolution_m = pattern::wrap_type<v1::Convolution>({activation_m, weights_m});
+    // All of these are linear in the data input (input 0): op(x / s) = op(x) / s
+    auto convolution_m =
+        pattern::wrap_type<v1::Convolution, v1::GroupConvolution>({activation_m, weights_m}) |
+        pattern::wrap_type<v1::ConvolutionBackpropData>({activation_m, weights_m}) |
+        pattern::wrap_type<v1::ConvolutionBackpropData>({activation_m, weights_m, pattern::any_input()});
     auto matmul_m = pattern::wrap_type<v0::MatMul>({activation_m, weights_m});
     auto moe_m = ov::pass::pattern::wrap_type<ov::op::internal::MOECompressed>();
     auto scaled_op_m = convolution_m | matmul_m | moe_m;
@@ -87,7 +93,8 @@ activations_scaling::ScaleDownSingleLayer::ScaleDownSingleLayer(float scale_fact
         const auto& pattern_map = m.get_pattern_value_map();
 
         OPENVINO_ASSERT(pattern_map.count(convolution_m) || pattern_map.count(matmul_m) || pattern_map.count(moe_m),
-                        "Not found any Convolution, MatMul or MOECompressed layer");
+                        "Not found any Convolution, GroupConvolution, ConvolutionBackpropData, MatMul or "
+                        "MOECompressed layer");
 
         auto insert_scale_down_layer = [&](std::shared_ptr<ov::Node>& node, const size_t input_idx) {
             const std::vector<float> scale_down_value = {1.f / scale_factor};
@@ -185,6 +192,7 @@ activations_scaling::ScaleDownSingleLayer::ScaleDownSingleLayer(float scale_fact
             }
         }
 
+        auto original_output = has_bias ? child_node->output(0) : output_of_scaled_op->output(0);
         if (has_bias) {
             auto add = child_node->shared_from_this();
             output_prec = add->get_output_element_type(0);
@@ -210,6 +218,21 @@ activations_scaling::ScaleDownSingleLayer::ScaleDownSingleLayer(float scale_fact
                                            scale_up_value));
         scale_up->set_friendly_name(scaled_op->get_friendly_name() + "_scale_up");
         ov::copy_runtime_info(scaled_op, scale_up);
+        scale_up->output(0).set_names(original_output.get_names());
+        original_output.set_names({});
+        for (const auto& in : target_inputs) {
+            if (ov::is_type<v0::Result>(in.get_node())) {
+                auto original_node = original_output.get_node_shared_ptr();
+                if (original_node->get_output_size() == 1) {
+                    const auto original_name = original_node->get_friendly_name();
+                    original_node->set_friendly_name(scale_up->get_friendly_name());
+                    scale_up->set_friendly_name(original_name);
+                } else {
+                    scale_up->set_friendly_name(original_node->get_friendly_name() + ".0");
+                }
+                break;
+            }
+        }
         for (auto& in : target_inputs) {
             in.replace_source_output(scale_up);
         }
