@@ -33,6 +33,9 @@
 #include "intel_gpu/primitives/mutable_data.hpp"
 #include "intel_gpu/primitives/permute.hpp"
 #include "intel_gpu/primitives/read_value.hpp"
+#include "intel_gpu/primitives/scatter_elements_update.hpp"
+#include "intel_gpu/primitives/scatter_nd_update.hpp"
+#include "intel_gpu/primitives/scatter_update.hpp"
 #include "intel_gpu/runtime/compilation_context.hpp"
 #include "intel_gpu/runtime/debug_configuration.hpp"
 #include "intel_gpu/runtime/engine.hpp"
@@ -65,6 +68,14 @@
 
 namespace cldnn {
 namespace {
+
+// A runtime-skippable permute or scatter update may still execute once its concrete shape is known (a scatter update does
+// whenever it has updates). It then reads its input while writing its output, so a remote output is bound to the node,
+// not through it to its input producer.
+bool stops_remote_output_chain(const program_node& node) {
+    return node.is_runtime_skippable() && (node.is_type<permute>() || node.is_type<scatter_update>() ||
+                                           node.is_type<scatter_elements_update>() || node.is_type<scatter_nd_update>());
+}
 
 // Check if layouts are the same after expanding the lower-rank shape with ones
 bool compare_expanded_layout(layout left, layout right) {
@@ -593,9 +604,7 @@ std::vector<primitive_inst*> network::build_output_chain(std::shared_ptr<primiti
             add_mdata_chain(nc_cand);
         }
 
-        // A runtime-skippable permute may need to execute after its concrete shape is known.
-        // Keep a remote output bound to the permute without aliasing its input producer.
-        if (is_remote && cand->get_node().is_type<permute>() && cand->get_node().is_runtime_skippable()) {
+        if (is_remote && stops_remote_output_chain(cand->get_node())) {
             continue;
         }
 
@@ -641,7 +650,7 @@ std::vector<event::ptr> network::set_output_memory(const primitive_id& id, memor
 
     auto& eng = get_engine();
     // Remote outputs need a conservative chain because a runtime-skippable
-    // permute may become executable after shape inference.
+    // permute or scatter update may become executable after shape inference.
     // Build before invalidation: the chain is filtered by the output's current buffer.
     auto& output_chains = is_remote ? _remote_output_chains : _output_chains;
     auto o_iter = output_chains.find(id);
