@@ -9,6 +9,8 @@
 
 #include "host_flash_attention.hpp"
 
+#include <set>
+
 #include "host_mask_templates.hpp"
 #include "intel_npu/ops/flash_attention_tile.hpp"
 #include "logging.hpp"
@@ -41,6 +43,44 @@ bool has_hfa_host_mask(const std::shared_ptr<ov::Model>& model) {
         }
     }
     return false;
+}
+
+bool unshare_hfa_host_mask(const std::shared_ptr<ov::Model>& model) {
+    bool changed = false;
+    std::set<ov::Node*> claimed;
+    for (const auto& node : model->get_ordered_ops()) {
+        const auto it = node->get_rt_info().find(NPUW_HFA_HOST_MASK_RT_KEY);
+        if (it == node->get_rt_info().end() || !it->second.as<bool>()) {
+            continue;
+        }
+        for (auto& input : node->inputs()) {
+            auto convert = ov::as_type_ptr<ov::op::v0::Convert>(input.get_source_output().get_node_shared_ptr());
+            auto reshape =
+                convert ? ov::as_type_ptr<ov::op::v1::Reshape>(convert->get_input_node_shared_ptr(0)) : nullptr;
+            auto row =
+                reshape ? ov::as_type_ptr<ov::op::v0::Parameter>(reshape->get_input_node_shared_ptr(0)) : nullptr;
+            auto pattern =
+                reshape ? ov::as_type_ptr<ov::op::v0::Constant>(reshape->get_input_node_shared_ptr(1)) : nullptr;
+            if (!row || !pattern ||
+                !(row->output(0).get_names().count("attention_mask") || row->get_friendly_name() == "attention_mask")) {
+                continue;
+            }
+            const bool shared =
+                convert->output(0).get_target_inputs().size() > 1 || reshape->output(0).get_target_inputs().size() > 1;
+            if (!shared || claimed.insert(convert.get()).second) {
+                continue;
+            }
+            auto own = std::make_shared<ov::op::v1::Reshape>(row,
+                                                             std::make_shared<ov::op::v0::Constant>(*pattern),
+                                                             reshape->get_special_zero());
+            input.replace_source_output(std::make_shared<ov::op::v0::Convert>(own, convert->get_destination_type()));
+            changed = true;
+        }
+    }
+    if (changed) {
+        model->validate_nodes_and_infer_types();
+    }
+    return changed;
 }
 
 bool replace_hfa_host_mask(const std::shared_ptr<ov::Model>& model, bool enabled, bool optimize_v_tensors) {

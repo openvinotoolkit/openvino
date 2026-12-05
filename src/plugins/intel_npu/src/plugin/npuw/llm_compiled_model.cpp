@@ -1385,6 +1385,21 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
             }
             LOG_INFO("Gemma-4 cross-group KV model: setting NPUW_ONLINE_KEEP_BLOCKS=3 for prefill");
         }
+        // Host-mask layers differ from the graph-mask layers. Few of them (e.g. 3 global layers of
+        // Gemma-3-270M) fall below keep_blocks: keep them as a repeated attention block anyway,
+        // otherwise they can be fused with non-attention groups and lose HFA.
+        if (prefill_attn_hfa && ov::npuw::has_hfa_host_mask(prefill_model)) {
+            auto keep = prefill_config.find("NPUW_ONLINE_KEEP_BLOCKS_TAGGED");
+            if (keep == prefill_config.end() || keep->second.as<std::string>().empty()) {
+                prefill_config["NPUW_ONLINE_KEEP_BLOCKS_TAGGED"] = "attn";
+            } else {
+                const auto value = keep->second.as<std::string>();
+                const auto tags = ov::util::split(value);
+                if (std::find(tags.begin(), tags.end(), "attn") == tags.end()) {
+                    keep->second = value + ",attn";
+                }
+            }
+        }
     }
 
     if (generate_attn_pyramid || generate_attn_hfa || generate_attn_dyn) {

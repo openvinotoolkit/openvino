@@ -73,6 +73,12 @@ class HostMaskTemplates {
 
     static std::optional<double> number(const Value& value) {
         auto node = op<ov::op::v0::Constant>(value);
+        // fp16 exports keep float constants compressed: Convert(f16 Constant) to f32.
+        if (auto decompress = op<ov::op::v0::Convert>(value); !node && decompress &&
+                                                              value.get_element_type().is_real() &&
+                                                              decompress->get_input_element_type(0).is_real()) {
+            node = op<ov::op::v0::Constant>(decompress->input_value(0));
+        }
         if (!node || !ov::shape_size(node->get_shape()) || !node->get_all_data_elements_bitwise_identical()) {
             return std::nullopt;
         }

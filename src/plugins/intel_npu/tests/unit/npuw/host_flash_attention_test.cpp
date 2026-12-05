@@ -2671,6 +2671,26 @@ TEST(HFAHostMaskTest, CatalogueF4bPhiVisionLowerBandIsReplaced) {
     expect_catalogue_mask_replaced(catalogue::Family::F4b, catalogue::Layout::Direct, true);
 }
 
+TEST(HFAHostMaskTest, CatalogueF1CompressedFp16ConstantsAreReplaced) {
+    using namespace ov;
+    std::shared_ptr<Model> model;
+    catalogue::Mask cone;
+    auto sdpa = make_host_pass_model(model,
+                                     npuw::NPUW_SDPA_MASK_CAUSAL,
+                                     catalogue::Family::F1,
+                                     catalogue::Layout::Direct,
+                                     false,
+                                     &cone);
+    ASSERT_NE(cone.select, nullptr);
+    for (auto [port, value] : {std::pair{1, 0.f}, std::pair{2, -65504.f}}) {
+        cone.select->input(port).replace_source_output(
+            std::make_shared<op::v0::Convert>(op::v0::Constant::create(element::f16, Shape{}, {value}), element::f32));
+    }
+    ASSERT_NO_THROW(model->validate_nodes_and_infer_types());
+    EXPECT_TRUE(npuw::replace_hfa_host_mask(model, true));
+    EXPECT_TRUE(npuw::has_hfa_host_mask(model));
+}
+
 TEST(HFAHostMaskTest, CatalogueF4bPhiVisionWithoutUnityMultiplyIsReplaced) {
     expect_catalogue_mask_replaced(catalogue::Family::F4b, catalogue::Layout::NoUnityPadding, true);
 }
@@ -3370,6 +3390,42 @@ TEST(HFAHostMaskTest, PassSharesRowAcrossMixedF1F2Layers) {
     EXPECT_FALSE(layers.back()->get_causal());
     EXPECT_EQ(layers.back()->get_rt_info().at(npuw::NPUW_SDPA_MASK_RT_KEY).as<int64_t>(), 24);
     EXPECT_EQ(layers.back()->get_rt_info().count(npuw::NPUW_HFA_HOST_MASK_RT_KEY), 0u);
+}
+
+namespace {
+// Each replaced SDPA must read the row through its own Reshape + Convert chain.
+void expect_own_row_chain(const std::shared_ptr<ov::Node>& sdpa,
+                          const std::shared_ptr<ov::Node>& other,
+                          const std::shared_ptr<ov::op::v0::Parameter>& row) {
+    auto convert = ov::as_type_ptr<ov::op::v0::Convert>(sdpa->get_input_node_shared_ptr(3));
+    ASSERT_NE(convert, nullptr);
+    auto reshape = ov::as_type_ptr<ov::op::v1::Reshape>(convert->get_input_node_shared_ptr(0));
+    ASSERT_NE(reshape, nullptr);
+    EXPECT_EQ(reshape->get_input_node_shared_ptr(0), row);
+    EXPECT_EQ(convert->output(0).get_target_inputs().size(), 1u);
+    EXPECT_EQ(reshape->output(0).get_target_inputs().size(), 1u);
+    EXPECT_NE(sdpa->input_value(3), other->input_value(3));
+}
+}  // namespace
+
+TEST(HFAHostMaskTest, UnshareGivesEachLayerOwnRowChain) {
+    std::shared_ptr<ov::Model> model;
+    auto first = make_host_pass_model(model, ov::npuw::NPUW_SDPA_MASK_CAUSAL);
+    std::vector<std::shared_ptr<ov::Node>> layers{first};
+    for (int i = 0; i < 2; ++i) {
+        auto layer = first->clone_with_new_inputs(first->input_values());
+        layer->get_rt_info() = first->get_rt_info();
+        model->add_results({std::make_shared<ov::op::v0::Result>(layer)});
+        layers.push_back(layer);
+    }
+    ASSERT_TRUE(ov::npuw::replace_hfa_host_mask(model, true));
+    ASSERT_EQ(first->input_value(3), layers[2]->input_value(3));
+    EXPECT_TRUE(ov::npuw::unshare_hfa_host_mask(model));
+    auto row = model->get_parameters()[3];
+    for (size_t idx = 0; idx < layers.size(); ++idx) {
+        expect_own_row_chain(layers[idx], layers[(idx + 1) % layers.size()], row);
+    }
+    EXPECT_FALSE(ov::npuw::unshare_hfa_host_mask(model));
 }
 
 TEST(HFAHostMaskTest, FactoryAcceptsWindowsCoveringContextOnly) {

@@ -31,6 +31,9 @@ constexpr const char* NPUW_HFA_HOST_MASK_RT_KEY = "npuw_hfa_host_mask";
 // Host fill writes -65504 for hidden columns.
 bool replace_hfa_host_mask(const std::shared_ptr<ov::Model>& model, bool enabled, bool optimize_v_tensors = true);
 bool has_hfa_host_mask(const std::shared_ptr<ov::Model>& model);
+// Gives each host-mask consumer its own Reshape + Convert of the attention_mask row. Passes like
+// SharedOpOptimization merge these chains; partitioning cannot place a chain shared by several attention blocks.
+bool unshare_hfa_host_mask(const std::shared_ptr<ov::Model>& model);
 
 // HFA Tile Model input tensor identifiers
 // Represents the input layout for Host Flash Attention tile models

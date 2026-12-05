@@ -567,6 +567,8 @@ ov::npuw::CompiledModel::CompiledModel(const std::shared_ptr<ov::Model>& model,
     ctx.use_host_gather_quant = should_use_quantized_host_gather(model, npuw_props);
     ctx.subgraph_patterns = &combined_subgraph_patterns.value();
 
+    ov::npuw::unshare_hfa_host_mask(model);
+
     ov::npuw::Partitioning partitioning;
     m_profile["partitioning"].record([&]() {
         partitioning = getPartitioning(model, m_cfg, ctx);
