@@ -2068,7 +2068,7 @@ public:
                         }
                         auto demand_event = prefetcher.demand_async(*provider, missing_ids);
                         prefetcher.promote(*provider, wave_experts);
-                        if (wave == 0) {
+                        if (wave + 1 == wave_count) {
                             _lookahead->prefetch(&instance);
                         }
                         std::vector<int32_t> slots(pair_count, 0);
@@ -2253,7 +2253,7 @@ public:
                 }
                 auto demand = prefetcher.demand_async(*provider, missing);
                 prefetcher.promote(*provider, wave_experts);
-                if (wave == 0) {
+                if (wave + 1 == waves.size()) {
                     _lookahead->prefetch(&instance);
                 }
                 auto compute = [&](const std::vector<size_t>& pairs, const std::vector<event::ptr>& uploads) {
