@@ -153,6 +153,31 @@ TEST_F(TransformationTestsF, AvgPoolCeilTorchDivisor_StaticOverhang) {
     comparator.enable(FunctionsComparator::ATTRIBUTES);
 }
 
+// Same pool in f64: the pass runs before f64 is lowered to f32, so f64 pools are rewritten too, with f64 ratios.
+TEST_F(TransformationTestsF, AvgPoolCeilTorchDivisor_StaticOverhangF64) {
+    manager.register_pass<ov::intel_cpu::AvgPoolCeilTorchDivisor>();
+    {
+        auto data = std::make_shared<ov::op::v0::Parameter>(ov::element::f64, ov::Shape{1, 1, 2, 4});
+        auto pool = std::make_shared<ov::op::v14::AvgPool>(data,
+                                                           ov::Strides{2, 2},
+                                                           ov::Shape{0, 1},
+                                                           ov::Shape{0, 0},
+                                                           ov::Shape{2, 2},
+                                                           false,
+                                                           RoundingType::CEIL_TORCH);
+        model = std::make_shared<ov::Model>(ov::OutputVector{pool}, ov::ParameterVector{data});
+    }
+    {
+        auto data = std::make_shared<ov::op::v0::Parameter>(ov::element::f64, ov::Shape{1, 1, 2, 4});
+        auto pool = make_exclude_pad_pool(data, {2, 2}, {2, 2}, {0, 1}, {0, 0}, {1, 1});
+        auto w_ratio = Constant::create(ov::element::f64, ov::Shape{1, 1, 1, 3}, {0.5, 1.0, 1.0});
+        auto multiply = std::make_shared<ov::op::v1::Multiply>(pool, w_ratio);
+        model_ref = std::make_shared<ov::Model>(ov::OutputVector{multiply}, ov::ParameterVector{data});
+    }
+    comparator.enable(FunctionsComparator::CONST_VALUES);
+    comparator.enable(FunctionsComparator::ATTRIBUTES);
+}
+
 // 6x6 input, kernel 3, stride 3, pads 1: on both axes windows start at -1, 2, 5. The first holds one padding
 // position (2/3 real), the last holds input 5, padding 6 and overhang 7 (1/2 real). Each axis gets its own
 // small factor instead of one dense 3x3 constant.
@@ -207,15 +232,15 @@ TEST_F(TransformationTestsF, AvgPoolCeilTorchDivisor_StaticDilatedEmptyWindow) {
 }
 
 // Dynamic spatial dims: the ratio is computed in the graph. Without dilation no window can be empty, so there
-// is no guard.
+// is no guard. Kernel 3, stride 2, pads 1: pads_end is below span - 1, so some input sizes overhang (e.g. 6).
 TEST_F(TransformationTestsF, AvgPoolCeilTorchDivisor_DynamicSpatial) {
     manager.register_pass<ov::intel_cpu::AvgPoolCeilTorchDivisor>();
     {
         auto data = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, 3, -1, -1});
-        auto pool = make_pool(data, {2, 2}, {2, 2}, {1, 1}, false, RoundingType::CEIL_TORCH);
+        auto pool = make_pool(data, {3, 3}, {2, 2}, {1, 1}, false, RoundingType::CEIL_TORCH);
         model = std::make_shared<ov::Model>(ov::OutputVector{pool}, ov::ParameterVector{data});
     }
-    model_ref = dynamic_reference({1, 3, -1, -1}, {2, 2}, {2, 2}, {1, 1}, {1, 1});
+    model_ref = dynamic_reference({1, 3, -1, -1}, {3, 3}, {2, 2}, {1, 1}, {1, 1});
     comparator.enable(FunctionsComparator::CONST_VALUES);
     comparator.enable(FunctionsComparator::ATTRIBUTES);
 }
@@ -294,6 +319,16 @@ const std::vector<UntouchedCase> untouched_cases = {
      false,
      RoundingType::CEIL_TORCH,
      explicit_pad},
+    // pads_end == span - 1 covers the last window for every input size, so dynamic dims need no ratio graph
+    {"DynamicPadEndCoversLastWindow",
+     {1, 3, -1, -1},
+     ov::element::f32,
+     {2, 2},
+     {2, 2},
+     {1, 1},
+     false,
+     RoundingType::CEIL_TORCH,
+     explicit_pad},
     // stride 1 never overhangs, whatever the input size
     {"DynamicStrideOne",
      {1, 3, -1, -1},
@@ -344,6 +379,15 @@ INSTANTIATE_TEST_SUITE_P(TransformationTests,
                          [](const TestParamInfo<UntouchedCase>& info) {
                              return info.param.name;
                          });
+
+// The same bound with dilation: kernel 2, dilation 2 (span 3), stride 2, pads 2 = span - 1. Left untouched for
+// every input size.
+TEST_F(TransformationTestsF, AvgPoolCeilTorchDivisor_DynamicDilatedPadEndCoversLastWindow) {
+    manager.register_pass<ov::intel_cpu::AvgPoolCeilTorchDivisor>();
+    auto data = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, 1, -1});
+    auto pool = make_pool(data, {2}, {2}, {2}, false, RoundingType::CEIL_TORCH, ov::op::PadType::EXPLICIT, {2});
+    model = std::make_shared<ov::Model>(ov::OutputVector{pool}, ov::ParameterVector{data});
+}
 
 // Static pool whose last window overhangs, but pads_begin is not smaller than the kernel: the exclude_pad
 // rewrite would fail validation, so the pool is kept. 1x1x3 input, k2 s2, pads {2}/{0}: windows start at -2, 0, 2.

@@ -79,6 +79,11 @@ bool last_window_overhangs(int64_t size, const Axis& axis) {
 // An axis of unknown size can overhang for some input size whenever its stride is above 1. With stride 1 the
 // last window always ends exactly at the end of the explicit padding.
 bool axis_can_overhang(const ov::Dimension& size, const Axis& axis) {
+    // The last kept window starts at or before the last input position, so it ends at or before
+    // size - 1 + span. Explicit padding of span - 1 or more then covers it for every input size.
+    if (axis.pad_end >= dilated_span(axis) - 1) {
+        return false;
+    }
     if (size.is_dynamic()) {
         return axis.stride > 1;
     }
@@ -300,9 +305,11 @@ ov::intel_cpu::AvgPoolCeilTorchDivisor::AvgPoolCeilTorchDivisor() {
     MATCHER_SCOPE(AvgPoolCeilTorchDivisor);
     namespace pattern = ov::pass::pattern;
     auto data_m = pattern::any_input(pattern::has_static_rank());
+    // f64 too: this pass runs before ConvertPrecision lowers f64 to f32, and the nodes it adds take the pool's
+    // type, so they are lowered with it
     auto pool_m = pattern::wrap_type<ov::op::v14::AvgPool, ov::op::v16::AvgPool>(
         {data_m},
-        pattern::type_matches_any({ov::element::f32, ov::element::f16, ov::element::bf16}) &&
+        pattern::type_matches_any({ov::element::f64, ov::element::f32, ov::element::f16, ov::element::bf16}) &&
             pattern::attrs_match({{"exclude-pad", false}, {"rounding_type", "ceil_torch"}, {"auto_pad", "explicit"}}) &&
             pattern::op::Predicate(&divisor_needs_correction, "divisor_needs_correction"));
 

@@ -11,6 +11,7 @@
 
 #include "gtest/gtest.h"
 #include "openvino/core/model.hpp"
+#include "openvino/core/type/element_type.hpp"
 #include "openvino/op/avg_pool.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/runtime/core.hpp"
@@ -418,8 +419,9 @@ INSTANTIATE_TEST_SUITE_P(smoke_MaxPoolV14CeilTorch_CPU_5D, MaxPoolingV14LayerCPU
 // N = 3: the middle window holds only explicit padding, so its average is 0 (not 0/0 = NaN), and tap 5 of the
 // last window is ceil overhang, so that window is divided by 1. N = 4: every window holds one input value and
 // one padding position. Expected values are explicit so the check does not depend on a reference implementation.
-std::shared_ptr<ov::Model> dilated_avg_pool_model(const ov::PartialShape& shape) {
-    auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, shape);
+std::shared_ptr<ov::Model> dilated_avg_pool_model(const ov::PartialShape& shape,
+                                                  ov::element::Type type = ov::element::f32) {
+    auto input = std::make_shared<ov::op::v0::Parameter>(type, shape);
     auto pool = std::make_shared<ov::op::v16::AvgPool>(input,
                                                        ov::Strides{2},
                                                        ov::Strides{4},
@@ -432,13 +434,14 @@ std::shared_ptr<ov::Model> dilated_avg_pool_model(const ov::PartialShape& shape)
     return std::make_shared<ov::Model>(ov::OutputVector{pool}, ov::ParameterVector{input});
 }
 
-std::vector<float> infer_on_ones(ov::InferRequest& request, std::size_t size) {
-    ov::Tensor input(ov::element::f32, ov::Shape{1, 1, size});
-    std::fill_n(input.data<float>(), input.get_size(), 1.0F);
+template <typename T = float>
+std::vector<T> infer_on_ones(ov::InferRequest& request, std::size_t size) {
+    ov::Tensor input(ov::element::from<T>(), ov::Shape{1, 1, size});
+    std::fill_n(input.data<T>(), input.get_size(), T{1});
     request.set_input_tensor(input);
     request.infer();
     const auto output = request.get_output_tensor();
-    const auto* values = output.data<const float>();
+    const auto* values = output.data<const T>();
     return {values, values + output.get_size()};
 }
 
@@ -459,6 +462,27 @@ TEST(AvgPoolingV16CeilTorchCPUTest, smoke_DilatedEmptyWindowDynamic) {
     EXPECT_EQ(infer_on_ones(request, 3), (std::vector<float>{0.5F, 0.0F, 1.0F}));
     EXPECT_EQ(infer_on_ones(request, 4), (std::vector<float>{0.5F, 0.5F, 0.5F}));
     EXPECT_EQ(infer_on_ones(request, 3), (std::vector<float>{0.5F, 0.0F, 1.0F}));
+}
+
+// f64 pools are corrected too: the pass runs before CPU lowers f64 to f32. Without it the last window is divided
+// by 2 (0.5 instead of 1).
+TEST(AvgPoolingV16CeilTorchCPUTest, smoke_DilatedEmptyWindowStaticF64) {
+    ov::Core core;
+    auto compiled = core.compile_model(dilated_avg_pool_model({1, 1, 3}, ov::element::f64),
+                                       "CPU",
+                                       {ov::hint::inference_precision(ov::element::f32)});
+    auto request = compiled.create_infer_request();
+    EXPECT_EQ(infer_on_ones<double>(request, 3), (std::vector<double>{0.5, 0.0, 1.0}));
+}
+
+TEST(AvgPoolingV16CeilTorchCPUTest, smoke_DilatedEmptyWindowDynamicF64) {
+    ov::Core core;
+    auto compiled = core.compile_model(dilated_avg_pool_model({1, 1, -1}, ov::element::f64),
+                                       "CPU",
+                                       {ov::hint::inference_precision(ov::element::f32)});
+    auto request = compiled.create_infer_request();
+    EXPECT_EQ(infer_on_ones<double>(request, 3), (std::vector<double>{0.5, 0.0, 1.0}));
+    EXPECT_EQ(infer_on_ones<double>(request, 4), (std::vector<double>{0.5, 0.5, 0.5}));
 }
 }  // namespace
 }  // namespace Pooling
