@@ -34,12 +34,20 @@ namespace {
 struct env_guard {
     std::vector<std::string> names;
     void set(const std::string& name, const std::string& value) {
+#ifdef _WIN32
+        _putenv_s(name.c_str(), value.c_str());
+#else
         ::setenv(name.c_str(), value.c_str(), 1);
+#endif
         names.push_back(name);
     }
     ~env_guard() {
         for (const auto& n : names) {
+#ifdef _WIN32
+            _putenv_s(n.c_str(), "");
+#else
             ::unsetenv(n.c_str());
+#endif
         }
     }
 };

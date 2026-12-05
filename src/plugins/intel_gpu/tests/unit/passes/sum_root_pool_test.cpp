@@ -1216,7 +1216,7 @@ class_span span_of_class(program& p, const std::string& root_id) {
 }
 
 bool has_restriction(const program_node& n, const program_node& against) {
-    return n.has_memory_dependency(against.get_unique_id());
+    return n.has_memory_dependency(static_cast<uint32_t>(against.get_unique_id()));
 }
 
 }  // namespace
@@ -1891,7 +1891,8 @@ TEST(sum_root_pool_p1c1_onednn, C_19_output_view_owner_before_sum_root_never_sha
     P1C1_REQUIRE(on->get_node("R").is_pool_class_root(), "the sum class of R was not promoted");
     auto& R = on->get_node("R");
     P1C1_REQUIRE(R.get_output_layout(0).bytes_count() == Y.get_output_layout(0).bytes_count(), "R and Y differ in size");
-    P1C1_REQUIRE(!off->get_node("R").has_memory_dependency(off->get_node("Y").get_unique_id()), "the LEGACY restriction of R already contains Y (the gap is not present)");
+    P1C1_REQUIRE(!off->get_node("R").has_memory_dependency(static_cast<uint32_t>(off->get_node("Y").get_unique_id())),
+                 "the LEGACY restriction of R already contains Y (the gap is not present)");
     EXPECT_TRUE(has_restriction(R, Y)) << "L3 step (5): the owner Y of the output view r1 must enter R(R)";
     EXPECT_TRUE(has_restriction(Y, R)) << "... and R must enter R(Y)";
     network n_on(on, 0), n_off(off, 0);

@@ -2160,7 +2160,7 @@ TEST(concat_holder_pool, C_19c_output_view_owner_before_holder_never_shares) {
     if (!on.get_node("H").is_pool_class_root()) {
         GTEST_SKIP() << "construction not formed: the holder H was not promoted\n" << dump_nodes(on);
     }
-    const bool gap_in_legacy = !off.get_node("H").has_memory_dependency(off.get_node("Y").get_unique_id());
+    const bool gap_in_legacy = !off.get_node("H").has_memory_dependency(static_cast<uint32_t>(off.get_node("Y").get_unique_id()));
     if (!gap_in_legacy) {
         GTEST_SKIP() << "construction not formed: the LEGACY restriction of H already contains Y (the gap is not present)\n" << dump_nodes(off);
     }
@@ -2195,8 +2195,10 @@ TEST(concat_holder_pool, C_19c_output_view_owner_before_holder_never_shares) {
         EXPECT_TRUE(with.contains(pc.root, y_uid)) << "the production callback (step 5) adds Y to R(H)";
         EXPECT_GT(closures, 0u);
     }
-    EXPECT_TRUE(on.get_node("H").has_memory_dependency(on.get_node("Y").get_unique_id())) << "L3 step (5) must add the owner Y of the view r1 to R(H)\n" << dump_nodes(on);
-    EXPECT_TRUE(on.get_node("Y").has_memory_dependency(on.get_node("H").get_unique_id())) << "... and H to R(Y)";
+    EXPECT_TRUE(on.get_node("H").has_memory_dependency(static_cast<uint32_t>(on.get_node("Y").get_unique_id())))
+        << "L3 step (5) must add the owner Y of the view r1 to R(H)\n"
+        << dump_nodes(on);
+    EXPECT_TRUE(on.get_node("Y").has_memory_dependency(static_cast<uint32_t>(on.get_node("H").get_unique_id()))) << "... and H to R(Y)";
     const auto o_off = run_out_view(*net_off, eng);
     const auto o_on = run_out_view(*net_on, eng);
     const auto xin = vals(32 * 32 * 32, 1);
@@ -2229,8 +2231,8 @@ TEST(concat_holder_pool, DISABLED_output_view_owner_skipped_fold_shares_block) {
         expect.push_back(std::fabs(x));
     }
     for (const char* id : {"A", "H", "Z", "U", "P", "out_A"}) {
-        std::cout << "[C-19L] " << id << " shares the buffer of Y: " << (buf_of(*net, id) == buf_of(*net, "Y")) << " restriction has Y: "
-                  << prog.get_node(id).has_memory_dependency(prog.get_node("Y").get_unique_id()) << "\n";
+        std::cout << "[C-19L] " << id << " shares the buffer of Y: " << (buf_of(*net, id) == buf_of(*net, "Y"))
+                  << " restriction has Y: " << prog.get_node(id).has_memory_dependency(static_cast<uint32_t>(prog.get_node("Y").get_unique_id())) << "\n";
     }
     EXPECT_EQ(out.at("r1"), expect) << "LEGACY: the output view r1 of Y is corrupted when a later pool user takes the block of Y";
 }

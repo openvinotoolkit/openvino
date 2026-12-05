@@ -42,6 +42,15 @@ std::shared_ptr<ov::Model> uia5_relu_model() {
     return std::make_shared<ov::Model>(ov::ResultVector{std::make_shared<ov::op::v0::Result>(r)}, ov::ParameterVector{p});
 }
 
+#ifdef _WIN32
+inline int setenv(const char* name, const char* value, int) {
+    return _putenv_s(name, value);
+}
+inline int unsetenv(const char* name) {
+    return _putenv_s(name, "");
+}
+#endif
+
 // release-internal options are reachable through the environment only (OV_GPU_<NAME>); restored on scope exit
 struct uia5_env_guard {
     std::vector<std::pair<std::string, std::string>> saved;
