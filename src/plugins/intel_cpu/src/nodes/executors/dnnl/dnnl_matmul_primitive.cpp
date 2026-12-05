@@ -569,29 +569,30 @@ static std::pair<VectorDims, VectorDims> makeDummyInputDims(const Shape& in0,
                      std::max(minDims1[inDims1.size() - 1], static_cast<Dim>(MemoryDescUtils::DEFAULT_DUMMY_VAL)));
     }
 
-    // fill batches with dims within each input's range that keep its broadcast pattern: static dims stay as they are,
-    // and of two dynamic dims with no common size, the one that can be 1 broadcasts over the other
+    // fill batches with dims within each input's range that keep its broadcast pattern: a static dim stays as it is,
+    // and a dynamic dim takes the output dim (or, when two dynamic dims have no common size, a dummy size within their
+    // ranges), or 1 when that size is beyond its range but 1 is within it (it broadcasts); fillDummy picks the rest
     for (size_t i = 0; i < inDims0.size() - 2; i++) {
         const bool dynamic0 = inDims0[i] == Shape::UNDEFINED_DIM;
         const bool dynamic1 = inDims1[i] == Shape::UNDEFINED_DIM;
-        const bool disjoint =
-            dynamic0 && dynamic1 && std::max(minDims0[i], minDims1[i]) > std::min(maxDims0[i], maxDims1[i]);
-        auto broadcast =
-            [&](VectorDims& to1, VectorDims& other, const VectorDims& otherMin, const VectorDims& otherMax) {
-                to1[i] = 1;
-                other[i] =
-                    std::min(otherMax[i], std::max(otherMin[i], static_cast<Dim>(MemoryDescUtils::DEFAULT_DUMMY_VAL)));
+        const bool disjoint = dynamic0 && dynamic1 &&
+                              std::max(minDims0[i], minDims1[i]) > std::min(maxDims0[i], maxDims1[i]) &&
+                              std::min(minDims0[i], minDims1[i]) <= 1;
+        if (disjoint || outDims[i] != Shape::UNDEFINED_DIM) {
+            const Dim target =
+                disjoint
+                    ? std::min(
+                          std::max(maxDims0[i], maxDims1[i]),
+                          std::max({minDims0[i], minDims1[i], static_cast<Dim>(MemoryDescUtils::DEFAULT_DUMMY_VAL)}))
+                    : outDims[i];
+            auto fit = [&](Dim mn, Dim mx) {
+                return target > mx && mn <= 1 ? Dim{1} : target;
             };
-        if (disjoint && minDims0[i] <= 1) {
-            broadcast(inDims0, inDims1, minDims1, maxDims1);
-        } else if (disjoint && minDims1[i] <= 1) {
-            broadcast(inDims1, inDims0, minDims0, maxDims0);
-        } else if (outDims[i] != Shape::UNDEFINED_DIM) {
             if (dynamic0) {
-                inDims0[i] = outDims[i];
+                inDims0[i] = fit(minDims0[i], maxDims0[i]);
             }
             if (dynamic1) {
-                inDims1[i] = outDims[i];
+                inDims1[i] = fit(minDims1[i], maxDims1[i]);
             }
         } else {
             fillDummy(i, i);
