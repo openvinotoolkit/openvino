@@ -250,9 +250,12 @@ std::list<std::tuple<primitive_id, memory::ptr, cache_tuple>> propagate_constant
     for (const auto& node : nodes) {
         if (node->is_type<convolution>() && node->get_selected_impl() != nullptr) {
             auto* selected_impl = node->get_selected_impl();
-            const auto pinned_type = selected_impl->m_manager != nullptr
-                                          ? selected_impl->m_manager->get_impl_type()
-                                          : (selected_impl->is_onednn() ? impl_types::onednn : impl_types::ocl);
+            impl_types pinned_type = impl_types::ocl;
+            if (selected_impl->m_manager != nullptr) {
+                pinned_type = selected_impl->m_manager->get_impl_type();
+            } else if (selected_impl->is_onednn()) {
+                pinned_type = impl_types::onednn;
+            }
             node->set_forced_impl_type(pinned_type);
         }
     }
