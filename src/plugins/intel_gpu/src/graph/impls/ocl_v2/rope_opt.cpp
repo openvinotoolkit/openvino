@@ -3,6 +3,8 @@
 //
 #include "rope_opt.hpp"
 
+#include <algorithm>
+
 #include "common_utils/dispatch_utils.hpp"
 #include "common_utils/jitter.hpp"
 #include "intel_gpu/primitives/rope.hpp"
@@ -12,6 +14,8 @@
 
 namespace ov::intel_gpu::ocl {
 namespace {
+
+constexpr size_t max_rms_heads_per_wg = 32;
 
 size_t get_vec_size(const RuntimeParams& params) {
     const auto& input = params.get_input_layout(0);
@@ -122,10 +126,14 @@ protected:
         }
         jit.make("VEC_SIZE", get_vec_size(params));
         if (fused_rms_enabled(params)) {
-            // One workgroup owns a whole head along gws[2], so the RMS reduction is workgroup-local.
+            const size_t rms_workers = desc->config.rotary_ndims / (2 * get_vec_size(params));
+            const size_t max_wgs = static_cast<size_t>(params.get_device_info().max_work_group_size);
+            const size_t max_heads_in_wg = std::max<size_t>(1, std::min<size_t>(max_rms_heads_per_wg, max_wgs / rms_workers));
+            // Coalesce up to MAX_RMS_HEADS_PER_WG heads along gws[1] while keeping each head's RMS_WORKERS lanes in one workgroup.
             jit.make("FUSE_RMS_NORM", true);
             jit.make("RMS_EPSILON", desc->rms_epsilon);
-            jit.make("RMS_WORKERS", desc->config.rotary_ndims / (2 * get_vec_size(params)));
+            jit.make("RMS_WORKERS", rms_workers);
+            jit.make("MAX_RMS_HEADS_PER_WG", max_heads_in_wg);
         }
         if (in_l.data_type == ov::element::bf16) {
             jit.add(make_type_jit_constants("ACCUMULATOR", ov::element::f32));
@@ -214,8 +222,19 @@ protected:
 
                 // We need to set the 1st local workgroup size as large as possible for better performance.
                 if (fused_rms_enabled(params)) {
-                    // Keep every work item of one head in a single workgroup for the RMS reduction.
-                    wgs.local = {1, 1, cfg.rotary_ndims / (2 * vec_size)};
+                    // Coalesce multiple heads along dim 1 into one workgroup while keeping every work item
+                    // of each head along dim 2 in the same workgroup for RMS reduction.
+                    const size_t rms_workers = cfg.rotary_ndims / (2 * vec_size);
+                    const size_t max_wgs = static_cast<size_t>(params.get_device_info().max_work_group_size);
+                    const size_t max_heads_in_wg = std::max<size_t>(1, std::min<size_t>(max_rms_heads_per_wg, max_wgs / rms_workers));
+                    size_t heads_per_wg = 1;
+                    for (size_t h = std::min(wgs.global[1], max_heads_in_wg); h > 1; --h) {
+                        if (wgs.global[1] % h == 0 && h * rms_workers <= max_wgs) {
+                            heads_per_wg = h;
+                            break;
+                        }
+                    }
+                    wgs.local = {1, heads_per_wg, rms_workers};
                 } else if (vec_size == 1) {
                     auto get_max_lws = [](size_t gws, size_t max_workgroup_size) -> size_t {
                         size_t val = 1;
