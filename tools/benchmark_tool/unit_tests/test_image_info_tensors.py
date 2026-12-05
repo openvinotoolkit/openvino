@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import unittest
+from importlib.util import find_spec
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -43,3 +44,29 @@ class TestImageInfoTensors(unittest.TestCase):
             np.save(path, np.zeros((1, 3, 4, 9), dtype=np.float32))
             queue = get_input_data([f'image:{path}'], [metadata, image])
         np.testing.assert_array_equal(queue.get_next_input()[0].data, [[9, 4, 1]])
+
+    @unittest.skipUnless(find_spec('cv2'), 'PNG inputs require OpenCV')
+    def test_metadata_tracks_png_dimensions(self):
+        import cv2
+
+        image = self.make_input('image', 'NCHW', [1, 3, -1, -1])
+        metadata = self.make_input('info', 'NC', [1, 3])
+        with TemporaryDirectory() as directory:
+            for index, (height, width) in enumerate([(10, 16), (20, 30)]):
+                path = Path(directory) / f'{index}.png'
+                self.assertTrue(cv2.imwrite(str(path), np.zeros((height, width, 3), dtype=np.uint8)))
+            queue = get_input_data([f'image:{directory}'], [image, metadata])
+            for width, height in [(16, 10), (30, 20), (16, 10)]:
+                inputs = queue.get_next_input()
+                self.assertEqual(list(inputs[0].shape), [1, 3, height, width])
+                np.testing.assert_array_equal(inputs[1].data, [[width, height, 1]])
+
+    def test_batched_metadata_tracks_dynamic_image_sizes(self):
+        image = self.make_input('image', 'NCHW', [2, 3, -1, -1],
+                                [[2, 3, 5, 7], [2, 3, 4, 9]])
+        metadata = self.make_input('info', 'NC', [2, 3])
+        queue = get_input_data([], [image, metadata])
+        for width, height in [(7, 5), (9, 4), (7, 5)]:
+            inputs = queue.get_next_input()
+            self.assertEqual(list(inputs[0].shape), [2, 3, height, width])
+            np.testing.assert_array_equal(inputs[1].data, [[width, height, 1], [width, height, 1]])
