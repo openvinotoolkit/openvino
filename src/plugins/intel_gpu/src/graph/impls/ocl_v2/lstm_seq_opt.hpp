@@ -6,6 +6,8 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdint>
+#include <limits>
 #include <memory>
 #include <utility>
 
@@ -77,10 +79,14 @@ struct LSTMSeqOpt : public ImplementationManager {
         auto is_plain = [](const layout& l) {
             return l.format == format::bfyx && !l.data_padding;
         };
+        // The kernels compute element offsets in 32 bits. With enable_large_allocations, buffers can exceed that range.
+        auto fits_offsets = [](const layout& l) {
+            return l.count() <= std::numeric_limits<uint32_t>::max();
+        };
 
         for (size_t i = 0; i < inputs_count - 1; i++) {
             const auto& in_layout = node.get_input_layout(i);
-            if (!is_plain(in_layout) || in_layout.data_type != data_type) {
+            if (!is_plain(in_layout) || !fits_offsets(in_layout) || in_layout.data_type != data_type) {
                 return false;
             }
         }
@@ -92,7 +98,7 @@ struct LSTMSeqOpt : public ImplementationManager {
 
         const auto& output_layouts = node.get_output_layouts();
         if (!std::all_of(output_layouts.begin(), output_layouts.end(), [&](const layout& l) {
-                return is_plain(l) && l.data_type == data_type;
+                return is_plain(l) && fits_offsets(l) && l.data_type == data_type;
             })) {
             return false;
         }
@@ -112,8 +118,9 @@ struct LSTMSeqOpt : public ImplementationManager {
             return false;
         }
 
-        // The gates of all time steps must fit in a single allocation, see engine::check_allocatable.
-        return get_gates_buffer_desc(x_shape[0], x_shape[1], hidden_size).m_layout.bytes_count() <= info.max_alloc_mem_size;
+        // The gates of all time steps must also fit in a single allocation, see engine::check_allocatable.
+        const auto gates = get_gates_buffer_desc(x_shape[0], x_shape[1], hidden_size).m_layout;
+        return fits_offsets(gates) && gates.bytes_count() <= info.max_alloc_mem_size;
     }
 };
 
