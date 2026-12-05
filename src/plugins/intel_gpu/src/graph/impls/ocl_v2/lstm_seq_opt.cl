@@ -107,6 +107,11 @@ inline ACCUMULATOR_TYPE FUNC(sigmoid)(ACCUMULATOR_TYPE v) {
     return ACCUMULATOR_VAL_ONE / (ACCUMULATOR_VAL_ONE + exp(-v));
 }
 
+// Clamped in the type of the input, so that an i64 length does not wrap before the clamp.
+inline uint FUNC(get_seq_length)(const __global INPUT6_TYPE* sequence_lengths, uint b) {
+    return (uint)clamp(sequence_lengths[b], (INPUT6_TYPE)0, (INPUT6_TYPE)SEQ_LEN);
+}
+
 // `step` is the index of the launch; the time step it processes depends on the direction and the sequence length.
 REQD_SUB_GROUP_SIZE(SUBGROUP_SIZE)
 KERNEL(lstm_seq_opt)(const __global INPUT1_TYPE* initial_hidden_state,
@@ -137,7 +142,7 @@ KERNEL(lstm_seq_opt)(const __global INPUT1_TYPE* initial_hidden_state,
     const __global OUTPUT_TYPE* h_rows[TILE_B];
     unroll_for (uint i = 0; i < TILE_B; ++i) {
         const uint b = min(b0 + i, (uint)(BATCH - 1));
-        const uint seq_length = (uint)clamp((int)sequence_lengths[b], 0, SEQ_LEN);
+        const uint seq_length = FUNC_CALL(get_seq_length)(sequence_lengths, b);
 #if DIRECTION_REVERSE
         const uint t_prev = seq_length - step;
 #else
@@ -204,7 +209,7 @@ KERNEL(lstm_seq_opt)(const __global INPUT1_TYPE* initial_hidden_state,
         return;
     }
 
-    const uint seq_length = (uint)clamp((int)sequence_lengths[b], 0, SEQ_LEN);
+    const uint seq_length = FUNC_CALL(get_seq_length)(sequence_lengths, b);
     const uint state_idx = b * HIDDEN_SIZE + h;
     if (step >= seq_length) {
         // Time steps past the sequence length produce zeros, and so do the final states of an empty sequence.

@@ -143,9 +143,9 @@ protected:
                 {ArgumentDescriptor::Types::INPUT, 6},  // sequence lengths
                 {ArgumentDescriptor::Types::INTERNAL_BUFFER, GATES},
                 {ArgumentDescriptor::Types::INTERNAL_BUFFER, CELL_STATE},
-                {ArgumentDescriptor::Types::OUTPUT, 0},  // hidden states of all time steps
-                {ArgumentDescriptor::Types::OUTPUT, 1},  // last hidden state
-                {ArgumentDescriptor::Types::OUTPUT, 2},  // last cell state
+                {ArgumentDescriptor::Types::OUTPUT, 0},   // hidden states of all time steps
+                {ArgumentDescriptor::Types::OUTPUT, 1},   // last hidden state
+                {ArgumentDescriptor::Types::OUTPUT, 2},   // last cell state
                 {ArgumentDescriptor::Types::SCALAR, 0}};  // index of the launch, see LSTMSeqOptImpl::execute
     }
 
@@ -177,6 +177,8 @@ public:
     LSTMSeqOptImpl(const program_node& node, const RuntimeParams& params) : LSTMSeqOptImpl() {
         add_stage(input_projection, params);
         add_stage(recurrence, params);
+        // execute() runs both stages unconditionally.
+        OPENVINO_ASSERT(has_stage(input_projection) && has_stage(recurrence), "[GPU] lstm_seq opt: failed to generate the kernels for ", node.id());
     }
 
     [[nodiscard]] std::unique_ptr<primitive_impl> clone() const override {
