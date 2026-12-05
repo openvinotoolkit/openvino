@@ -66,6 +66,30 @@ def _bf16_bits_view(value: np.ndarray) -> np.ndarray:
     return value.astype(value.dtype.newbyteorder("="), copy=False).view(np.float16)
 
 
+def _scalar_target_shape(tensor: Tensor, value: np.ndarray) -> tuple:
+    """Determine the target Tensor shape when dispatching a 0-D scalar value."""
+    tensor_shape = tuple(tensor.shape)
+    if tensor_shape == value.shape:
+        return value.shape
+    if tensor.size == 0:
+        # the first infer request for dynamic input cannot reshape to 0 shape
+        return (1,)
+    return tensor_shape
+
+
+def _make_bf16_tensor(value: np.ndarray, tensor_type: Type, shape: tuple) -> Tensor:
+    """Create a bf16 Tensor with the given shape from a numeric or raw-16bit numpy array."""
+    bf16_tensor = Tensor(tensor_type, shape)
+    if _is_bf16_convertible(value):
+        bf16_data = _to_bf16_view(value)
+    elif _is_bf16_bits(value):
+        bf16_data = _bf16_bits_view(value)
+    else:
+        bf16_data = value.view(tensor_type.to_dtype())
+    bf16_tensor.data[()] = bf16_data.reshape(shape)
+    return bf16_tensor
+
+
 @singledispatch
 def value_to_tensor(
     value: Union[Tensor, np.ndarray, ScalarTypes, str],
@@ -112,25 +136,16 @@ def _(
         return Tensor(value, shared_memory=False)
     # Scalars edge-case:
     if value.ndim == 0:
-        tensor_shape = tuple(tensor.shape)
-        if tensor_dtype == value.dtype and tensor_shape == value.shape:
+        target_shape = _scalar_target_shape(tensor, value)
+        if tensor_type == Type.bf16:
+            return _make_bf16_tensor(value, tensor_type, target_shape)
+        if tensor_dtype == value.dtype and target_shape == value.shape:
             return Tensor(value, shared_memory=is_shared)
-        elif tensor.size == 0:
-            # the first infer request for dynamic input cannot reshape to 0 shape
-            return Tensor(value.astype(tensor_dtype).reshape((1)), shared_memory=False)
-        else:
-            return Tensor(value.astype(tensor_dtype).reshape(tensor_shape), shared_memory=False)
+        return Tensor(value.astype(tensor_dtype).reshape(target_shape), shared_memory=False)
     # WA for FP16-->BF16 edge-case, always copy.
     # 2-byte data (float16, int16, uint16) is taken as raw bf16 bits, other numeric values are converted.
     if tensor_type == Type.bf16:
-        tensor = Tensor(tensor_type, value.shape)
-        if _is_bf16_convertible(value):
-            tensor.data[:] = _to_bf16_view(value)
-        elif _is_bf16_bits(value):
-            tensor.data[:] = _bf16_bits_view(value)
-        else:
-            tensor.data[:] = value.view(tensor_dtype)
-        return tensor
+        return _make_bf16_tensor(value, tensor_type, value.shape)
     # WA for "not writeable" edge-case, always copy.
     if value.flags["WRITEABLE"] is False:
         tensor = Tensor(tensor_type, value.shape)
@@ -165,9 +180,12 @@ def _(
     key: Optional[ValidKeys] = None,
 ) -> Tensor:
     # np.number/int/float/str/bytes edge-case, copy will occur in both scenarios.
-    tensor_type = get_request_tensor(request, key).get_element_type()
+    tensor = get_request_tensor(request, key)
+    tensor_type = tensor.get_element_type()
     tensor_dtype = tensor_type.to_dtype()
     tmp = np.array(value)
+    if tensor_type == Type.bf16:
+        return _make_bf16_tensor(tmp, tensor_type, _scalar_target_shape(tensor, tmp))
     # String edge-case -- it converts the data inside of Tensor class.
     # If types are mismatched, convert.
     if tensor_type != Type.string and tensor_dtype != tmp.dtype:
