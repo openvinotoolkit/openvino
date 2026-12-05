@@ -263,5 +263,108 @@ INSTANTIATE_TEST_SUITE_P(smoke_FCAndNonFoldableFQ_CPU,
                          FCAndNonFoldableFQ::getTestCaseName);
 
 }  // namespace
+
+/*
+ * INT8 FullyConnected followed by a FakeQuantize whose input ranges vary along the last axis:
+ *   FakeQuantize(i8) -> MatMul(i8, const i8 weights) -> FakeQuantize(per-channel input ranges on the last axis)
+ * ACLLowpFullyConnectedExecutor accepts only a FakeQuantize with per-tensor input scale/shift, so this one is applied
+ * by oneDNN as a post-op and must be fused regardless of its output ranges.
+ * With snippets disabled FakeQuantizeDecomposition does not run, so the FakeQuantize reaches graph fusion as is;
+ * a standalone FakeQuantize on axis 2 is not supported by the node.
+ */
+using FCAndPerChannelFQParams = std::tuple<InputShape,  // input shape
+                                           bool         // per-channel output ranges
+                                           >;
+
+class FCAndPerChannelFQ : public testing::WithParamInterface<FCAndPerChannelFQParams>,
+                          virtual public SubgraphBaseTest,
+                          public CPUTestsBase {
+public:
+    static std::string getTestCaseName(const testing::TestParamInfo<FCAndPerChannelFQParams>& obj) {
+        const auto& [inputShape, perChannelOutput] = obj.param;
+        std::ostringstream results;
+        results << "IS=" << inputShape << "_perChannelOutput=" << perChannelOutput;
+        return results.str();
+    }
+
+protected:
+    static constexpr size_t channels = 4;
+
+    void SetUp() override {
+        const auto& [inputShape, perChannelOutput] = GetParam();
+        targetDevice = ov::test::utils::DEVICE_CPU;
+        configuration.insert(ov::hint::inference_precision(element::f32));
+        configuration.insert(ov::intel_cpu::snippets_mode(ov::intel_cpu::SnippetsMode::DISABLE));
+        abs_threshold = 1e-3f;
+        init_input_shapes({inputShape});
+
+        ov::ParameterVector params{std::make_shared<ov::op::v0::Parameter>(element::f32, inputDynamicShapes[0])};
+        // Signed activation range -> i8 activations.
+        auto fqBefore =
+            ov::test::utils::make_fake_quantize(params[0], element::f32, 256, {}, {-1.28f}, {1.27f}, {-1.28f}, {1.27f});
+
+        // Identity i8 weights with a unit dequantization scale, so every output is exactly one quantized input.
+        std::vector<int8_t> weightsData(channels * channels, 0);
+        for (size_t i = 0; i < channels; i++) {
+            weightsData[i * channels + i] = 1;
+        }
+        auto weights = op::v0::Constant::create(element::i8, ov::Shape{channels, channels}, weightsData);
+        auto convertWeights = std::make_shared<op::v0::Convert>(weights, element::f32);
+        auto dequantizedWeights =
+            std::make_shared<op::v1::Multiply>(convertWeights, op::v0::Constant::create(element::f32, {1, 1}, {1.0f}));
+        auto fc = std::make_shared<ov::op::v0::MatMul>(fqBefore, dequantizedWeights, false, true);
+
+        auto perChannel = [](const std::vector<float>& values) {
+            return op::v0::Constant::create(element::f32, ov::Shape{1, 1, channels}, values);
+        };
+        auto perTensor = [](float value) {
+            return op::v0::Constant::create(element::f32, ov::Shape{}, {value});
+        };
+        // Level steps of 0.01 and 0.005: inputs on the 0.01 grid never fall halfway between two levels.
+        auto inputLow = perChannel({-1.28f, -0.64f, 0.0f, -1.275f});
+        auto inputHigh = perChannel({1.27f, 0.635f, 2.55f, 0.0f});
+        std::shared_ptr<ov::Node> outputLow = perTensor(-1.28f);
+        std::shared_ptr<ov::Node> outputHigh = perTensor(1.27f);
+        if (perChannelOutput) {
+            outputLow = perChannel({0.0f, -1.0f, 0.0f, -3.0f});
+            outputHigh = perChannel({1.0f, 2.0f, 3.0f, 4.0f});
+        }
+        auto fq = std::make_shared<ov::op::v0::FakeQuantize>(fc, inputLow, inputHigh, outputLow, outputHigh, 256);
+
+        function = create_ov_model(element::f32, params, fq, "FCAndPerChannelFQ");
+    }
+
+    void generate_inputs(const std::vector<ov::Shape>& targetInputStaticShapes) override {
+        inputs.clear();
+        const auto funcInputs = function->inputs();
+        const auto& funcInput = funcInputs[0];
+        ov::Tensor tensor(funcInput.get_element_type(), targetInputStaticShapes[0]);
+        auto* data = tensor.data<float>();
+        // Steps of 0.01 over the i8 activation range, so the input FakeQuantize is exact.
+        for (size_t i = 0; i < tensor.get_size(); i++) {
+            data[i] = -1.28f + 0.01f * static_cast<float>((32 + i * 37) % 256);
+        }
+        inputs.insert({funcInput.get_node_shared_ptr(), tensor});
+    }
+};
+
+TEST_P(FCAndPerChannelFQ, CompareWithRefs) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED();
+    run();
+
+    CheckNumberOfNodesWithType(compiledModel, "FullyConnected", 1);
+    // Only the input FakeQuantize stays: the output one is fused into the FullyConnected.
+    CheckNumberOfNodesWithType(compiledModel, "FakeQuantize", 1);
+}
+
+namespace {
+
+INSTANTIATE_TEST_SUITE_P(smoke_FCAndPerChannelFQ_CPU,
+                         FCAndPerChannelFQ,
+                         ::testing::Combine(::testing::ValuesIn(nonFoldableFQInputShapes),
+                                            ::testing::Values(false, true)),
+                         FCAndPerChannelFQ::getTestCaseName);
+
+}  // namespace
 }  // namespace test
 }  // namespace ov

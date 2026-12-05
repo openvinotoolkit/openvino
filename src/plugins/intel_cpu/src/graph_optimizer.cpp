@@ -67,6 +67,10 @@
 #include "utils/debug_capabilities.h"
 #include "utils/general_utils.h"
 
+#if defined(OPENVINO_ARCH_ARM) || defined(OPENVINO_ARCH_ARM64)
+#    include "nodes/executors/common/common_utils.hpp"
+#endif
+
 // WA for xbyak.h
 #ifdef _WIN32
 #    ifndef _WINSOCKAPI_
@@ -1020,6 +1024,14 @@ void GraphOptimizer::FuseConvolutionAndZeroPointsARM(Graph& graph) {
 
         const auto activationPrecision = dataParent->getOriginalInputPrecisionAtPort(0);
         if (fakeQuantizeNode->getOriginalOutputPrecisionAtPort(0) != activationPrecision) {
+            return false;
+        }
+
+        // Convolution::canFuse does not fuse a FakeQuantize whose output scale/shift cannot be folded into an ACL
+        // int8 destination, so the u8 convolution would not run on ACL and the zero point, applied only by ACL,
+        // would be dropped. Keep the Subtract in that case.
+        const auto* fq = dynamic_cast<const FakeQuantize*>(fakeQuantizeNode.get());
+        if (!fq || !canFoldFakeQuantizeOutputShift(fq->getOutputScale(), fq->getOutputShift())) {
             return false;
         }
 
