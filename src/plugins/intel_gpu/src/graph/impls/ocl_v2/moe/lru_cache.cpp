@@ -220,6 +220,10 @@ std::optional<LRUCache::Partition> LRUCache::partition_3way(const std::vector<ui
     return result;
 }
 
+size_t LRUCache::speculative_quota(size_t capacity, size_t top_k) {
+    return top_k < capacity ? std::min(top_k, capacity - top_k) : 0;
+}
+
 std::optional<LRUCache::Load> LRUCache::reserve_speculative(uint32_t expert_id,
                                                             size_t top_k,
                                                             const EventFactory& make_event,
@@ -229,10 +233,10 @@ std::optional<LRUCache::Load> LRUCache::reserve_speculative(uint32_t expert_id,
     if (metrics_enabled() && existing != m_map.end() && m_filled_list[existing->second->lru_expert_no]) {
         ++prefetch_resident;
     }
-    if (top_k >= m_max_total_experts || existing != m_map.end()) {
+    const auto quota = speculative_quota(m_max_total_experts, top_k);
+    if (quota == 0 || existing != m_map.end()) {
         return std::nullopt;
     }
-    const auto quota = std::min({top_k, m_max_total_experts / 4, m_max_total_experts - top_k});
     const auto pending = static_cast<size_t>(std::count_if(m_list.begin(), m_list.end(), [](const Node& node) {
         return node.state.loading;
     }));

@@ -62,6 +62,7 @@ public:
     void enter(const cldnn::primitive_id& id);
     void recover();
     bool prediction_enabled(const cldnn::primitive_id& id, size_t tokens);
+    bool has_no_speculative_slots(const cldnn::primitive_id& id) const;
     void record_recall(const cldnn::primitive_id& id, const std::vector<uint32_t>& actual);
     void demand_partitioned(const cldnn::primitive_id& id);
     void pause_for_prefill();

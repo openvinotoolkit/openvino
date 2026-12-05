@@ -67,6 +67,7 @@ public:
     };
 
     std::optional<Partition> partition_3way(const std::vector<uint32_t>& topk_ids, const EventFactory& make_event, bool allow_pending_reuse = false);
+    static size_t speculative_quota(size_t capacity, size_t top_k);
     std::optional<Load> reserve_speculative(uint32_t expert_id,
                                             size_t top_k,
                                             const EventFactory& make_event,

@@ -25,7 +25,7 @@ class LookaheadTestEvent : public cldnn::event {
 cldnn::event::ptr make_lookahead_test_event() {
     return std::make_shared<LookaheadTestEvent>();
 }
-}
+}  // namespace
 
 TEST(moe_lookahead_lru, partitions_and_pins_ready_inflight_missing_atomically) {
     LRUCache cache(8);
@@ -96,8 +96,18 @@ TEST(moe_lookahead_lru, pending_waves_reuse_slots_only_after_upload_is_claimed_a
 }
 
 TEST(moe_lookahead_lru, speculative_quota_reserves_demand_headroom) {
-    LRUCache full(4);
-    EXPECT_FALSE(full.reserve_speculative(0, 4, make_lookahead_test_event));
+    EXPECT_EQ(LRUCache::speculative_quota(16, 16), 0U);
+    EXPECT_EQ(LRUCache::speculative_quota(17, 16), 1U);
+    EXPECT_EQ(LRUCache::speculative_quota(14, 16), 0U);
+    EXPECT_EQ(LRUCache::speculative_quota(3, 2), 1U);
+    EXPECT_EQ(LRUCache::speculative_quota(16, 3), 3U);
+    LRUCache full(16);
+    EXPECT_FALSE(full.reserve_speculative(0, 16, make_lookahead_test_event));
+    LRUCache half(8);
+    for (uint32_t expert = 0; expert < 4; ++expert) {
+        ASSERT_TRUE(half.reserve_speculative(expert, 4, make_lookahead_test_event));
+    }
+    EXPECT_FALSE(half.reserve_speculative(4, 4, make_lookahead_test_event));
     LRUCache cache(8);
     ASSERT_TRUE(cache.reserve_speculative(0, 7, make_lookahead_test_event));
     EXPECT_FALSE(cache.reserve_speculative(1, 7, make_lookahead_test_event));

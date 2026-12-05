@@ -410,6 +410,9 @@ bool LookaheadContext::predict(const LookaheadLayerDesc& next_layer,
         return false;
     }
     const auto& target = next_layer.moe_inst->id();
+    if (has_no_speculative_slots(target)) {
+        return false;
+    }
     auto& state = m_predictions[target];
     if (state.consumed && !state.consumed->load(std::memory_order_acquire)) {
         return true;
@@ -500,7 +503,7 @@ LesPredictor::Head* LookaheadContext::predictor_head(const cldnn::primitive_id& 
 
 void LookaheadContext::update_previous(const cldnn::primitive_id& id, const cldnn::memory::ptr& hidden, const std::vector<cldnn::event::ptr>& ready) {
     auto* head = predictor_head(id);
-    if (m_previous_converter || !head || !hidden) {
+    if (m_previous_converter || !head || !hidden || has_no_speculative_slots(id)) {
         return;
     }
     const auto& layout = hidden->get_layout();
@@ -522,19 +525,30 @@ void LookaheadContext::update_previous(const cldnn::primitive_id& id, const cldn
     head->store_previous(*hidden, layout.count() * sizeof(ov::float16) - row_bytes, queue, waits);
 }
 
+bool LookaheadContext::has_no_speculative_slots(const cldnn::primitive_id& id) const {
+    const auto provider = m_providers.find(id);
+    if (provider == m_providers.end()) {
+        return false;
+    }
+    const auto& weights = *provider->second;
+    return LRUCache::speculative_quota(weights.resident_capacity(), weights.demand_top_k()) == 0;
+}
+
 void LookaheadContext::prefetch(const cldnn::primitive_inst* current_moe) {
     const auto* next_layer = get_next_layer(current_moe);
     if (!next_layer) {
         return;
     }
     const auto& target = next_layer->moe_inst->id();
-    auto& state = m_predictions[target];
-    auto provider = m_providers.find(target);
-    if (state.submitted || !state.prediction_ready || !state.cpu_indices || state.cpu_indices->empty() || provider == m_providers.end()) {
+    const auto provider = m_providers.find(target);
+    const auto prediction = m_predictions.find(target);
+    if (provider == m_providers.end() || prediction == m_predictions.end()) {
         return;
     }
-    auto weights = provider->second;
-    if (!weights || weights->resident_capacity() <= weights->demand_top_k()) {
+    auto& state = prediction->second;
+    const auto& weights = provider->second;
+    if (state.submitted || !state.prediction_ready || !state.cpu_indices || state.cpu_indices->empty() ||
+        LRUCache::speculative_quota(weights->resident_capacity(), weights->demand_top_k()) == 0) {
         return;
     }
     const auto predicted_count = state.cpu_indices->size();

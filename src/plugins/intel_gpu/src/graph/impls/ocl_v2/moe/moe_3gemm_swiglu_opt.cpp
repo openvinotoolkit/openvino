@@ -1829,7 +1829,7 @@ public:
                             "Split LES execution is missing the masked gate/up kernel. The cached model may have been compiled with ",
                             "GPU_MOE_LOOKAHEAD_PREFETCH=false.");
         }
-        const bool compare = demand_les && moe_otd::les_prediction_compare_enabled();
+        const bool compare = demand_les && moe_otd::les_prediction_compare_enabled() && !_lookahead->has_no_speculative_slots(instance.id());
         std::vector<uint32_t> experts;
         static const bool predict_before_readback = [] {
             const auto* value = std::getenv("OV_GPU_LES_PREDICT_BEFORE_READBACK");
@@ -3293,19 +3293,19 @@ public:
             if (layout.data_type == data_types::f16 && layout.format == format::bfyx && layout.count() == tokens * layout.get_shape().back() &&
                 layout.get_linear_size() == layout.count()) {
                 _lookahead->enter(instance.id());
+                const auto* next_layer = _lookahead->get_next_layer(&instance);
+                if (!next_layer || _lookahead->has_no_speculative_slots(next_layer->moe_inst->id())) {
+                    return;
+                }
                 if (_lookahead->cpu_predictor_enabled()) {
-                    if (const auto* next_layer = _lookahead->get_next_layer(&instance)) {
-                        const auto& dep = instance.dependencies().at(0).first;
-                        const auto& hidden_ready = dep->get_impl_params()->out_event;
-                        if (hidden_ready && _lookahead->predict(*next_layer, hidden, nullptr, hidden_ready)) {
-                            return;
-                        }
+                    const auto& dep = instance.dependencies().at(0).first;
+                    const auto& hidden_ready = dep->get_impl_params()->out_event;
+                    if (hidden_ready && _lookahead->predict(*next_layer, hidden, nullptr, hidden_ready)) {
+                        return;
                     }
                 }
                 auto ready = stream.enqueue_marker(events, true);
-                if (const auto* next_layer = _lookahead->get_next_layer(&instance)) {
-                    _lookahead->predict(*next_layer, hidden, ready);
-                }
+                _lookahead->predict(*next_layer, hidden, ready);
                 stream.enqueue_barrier({stream.enqueue_marker({}, true)});
             }
         }
