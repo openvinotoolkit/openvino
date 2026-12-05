@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <unordered_set>
@@ -17,19 +18,49 @@
 #include <vector>
 
 #include "intel_npu/config/npuw.hpp"
+#include "llm_compiled_model_utils.hpp"
 #include "logging.hpp"
+#include "npuw_transformations/gpu_dynamic_pa_tokens.hpp"
+#include "npuw_transformations/pa_variant_layout.hpp"
+#include "openvino/op/constant.hpp"
+#include "openvino/op/gather.hpp"
+#include "openvino/op/paged_attention.hpp"
+#include "openvino/op/parameter.hpp"
+#include "openvino/op/result.hpp"
+#include "openvino/op/unsqueeze.hpp"
 #include "openvino/runtime/iplugin.hpp"
 #include "openvino/runtime/make_tensor.hpp"
 #include "openvino/runtime/properties.hpp"
+#include "transformations/convert_precision.hpp"
 #include "util.hpp"
+#include "v1/subgraph_pipeline.hpp"
 
 namespace {
 
-// The block size the CPU PA executor and the CB pipeline both use. Not read
-// off the cache ports: a u8 key cache keeps its scales in the block (dim 40).
-constexpr std::size_t kBlockSize = 32u;
+// GPU, or one of several GPUs such as GPU.1.
+bool is_gpu(const std::string& device) {
+    return ov::npuw::util::starts_with(device, "GPU");
+}
 
-constexpr std::array<std::size_t, 3> kChunkSizes = {1024u, 128u, 1u};
+// The device the PA ops run on. An env var, not an option, so it stays out of
+// user configs.
+std::string pa_device() {
+    const char* device_env = std::getenv("OPENVINO_NPUW_PA_DEVICE");
+    const std::string device = (device_env != nullptr && device_env[0] != '\0') ? device_env : "CPU";
+    OPENVINO_ASSERT(device == "CPU" || is_gpu(device),
+                    "The PagedAttention device is CPU or a GPU, got OPENVINO_NPUW_PA_DEVICE=",
+                    device);
+    return device;
+}
+
+// The CB pipeline allocates the cache pools from this model's context when the
+// execution device is a GPU, so with PA on a GPU the context is that GPU's.
+ov::SoPtr<ov::IRemoteContext> pa_device_context(const std::shared_ptr<const ov::IPlugin>& plugin) {
+    const auto device = pa_device();
+    return is_gpu(device) ? plugin->get_core()->get_default_context(device) : ov::SoPtr<ov::IRemoteContext>{};
+}
+
+constexpr std::array<std::size_t, 5> kChunkSizes = {1024u, 128u, 8u, 4u, 1u};
 
 // The PA op takes its controls as i32; the lm_head gather index is i64.
 template <typename T>
@@ -45,10 +76,15 @@ ov::SoPtr<ov::ITensor> make_vec_tensor(const std::vector<T>& vals) {
     return tensor;
 }
 
+// The inputs that carry one row per token, the ones a chunk takes its rows of.
+constexpr std::array<const char*, 4> kTokenInputs = {"input_ids", "inputs_embeds", "per_layer_inputs", "position_ids"};
+
 // The inputs run_chunk can rebase per chunk. A model with any other input
-// (embeddings, M-RoPE, per-layer block tables, eviction) runs every dispatch 1:1.
+// (M-RoPE, token types, per-layer block tables, eviction) runs every dispatch 1:1.
 bool is_chunkable_pa_model(const std::shared_ptr<ov::Model>& model) {
     static const std::unordered_set<std::string> supported = {"input_ids",
+                                                              "inputs_embeds",
+                                                              "per_layer_inputs",
                                                               "position_ids",
                                                               "past_lens",
                                                               "subsequence_begins",
@@ -68,8 +104,7 @@ bool is_chunkable_pa_model(const std::shared_ptr<ov::Model>& model) {
         }
         seen.insert(name);
     }
-    for (const char* required : {"input_ids",
-                                 "position_ids",
+    for (const char* required : {"position_ids",
                                  "past_lens",
                                  "subsequence_begins",
                                  "block_indices",
@@ -80,10 +115,22 @@ bool is_chunkable_pa_model(const std::shared_ptr<ov::Model>& model) {
             return false;
         }
     }
-    for (const char* name : {"input_ids", "position_ids"}) {
-        const auto& rank = model->input(name).get_partial_shape().rank();
-        if (rank.is_dynamic() || rank.get_length() != 1) {
+    // The tokens come as ids, or as embeddings in a VLM.
+    const bool embeds = seen.count("inputs_embeds") > 0;
+    if (embeds == (seen.count("input_ids") > 0)) {
+        return false;
+    }
+    // A flat token stream, which SDPAToPagedAttention unsqueezes for the layers.
+    for (const char* name : {embeds ? "inputs_embeds" : "input_ids", "position_ids"}) {
+        const auto input = model->input(name);
+        const auto& rank = input.get_partial_shape().rank();
+        if (rank.is_dynamic() || rank.get_length() != (input.get_any_name() == "inputs_embeds" ? 2 : 1)) {
             return false;
+        }
+        for (const auto& reader : input.get_target_inputs()) {
+            if (!ov::is_type<ov::op::v0::Unsqueeze>(reader.get_node())) {
+                return false;
+            }
         }
     }
     const auto& outputs = model->outputs();
@@ -91,57 +138,276 @@ bool is_chunkable_pa_model(const std::shared_ptr<ov::Model>& model) {
         return false;
     }
     const auto& lshape = outputs.front().get_partial_shape();
-    return lshape.rank().is_static() && lshape.rank().get_length() == 3 && lshape[1].is_static() &&
+    // [tokens, 1, vocab], the 1 dynamic when an input of the model has its dimensions all dynamic.
+    return lshape.rank().is_static() && lshape.rank().get_length() == 3 && lshape[1].compatible(1) &&
            lshape[2].is_static();
+}
+
+// The Gather of the sampled rows before the LM head, the one reader of
+// sampled_tokens_indices, or none.
+std::shared_ptr<ov::Node> sampled_rows_gather(const std::shared_ptr<ov::Model>& model) {
+    const auto readers = model->input("sampled_tokens_indices").get_target_inputs();
+    if (readers.size() != 1 || !ov::is_type<ov::op::v8::Gather>(readers.begin()->get_node())) {
+        return nullptr;
+    }
+    return readers.begin()->get_node()->shared_from_this();
+}
+
+// GPU workaround. A GPU builds a PA op with its settings (scale, sliding
+// window, alibi, sinks) taken from Constants, and the PA blocks of a variant
+// fold into one body, which keeps a Constant only if its value is the same in
+// every layer. A model whose settings differ between layers runs 1:1 on a GPU.
+bool pa_settings_alike(const std::shared_ptr<ov::Model>& model) {
+    std::shared_ptr<ov::Node> first;
+    for (const auto& node : model->get_ops()) {
+        if (!ov::is_type<ov::op::PagedAttentionExtension>(node)) {
+            continue;
+        }
+        if (!first) {
+            first = node;
+            continue;
+        }
+        for (std::size_t i = 3; i < node->get_input_size(); ++i) {
+            const auto setting = ov::as_type_ptr<ov::op::v0::Constant>(node->get_input_node_shared_ptr(i));
+            const auto first_setting = ov::as_type_ptr<ov::op::v0::Constant>(first->get_input_node_shared_ptr(i));
+            if ((setting || first_setting) &&
+                !(setting && first_setting && setting->get_element_type() == first_setting->get_element_type() &&
+                  setting->get_shape() == first_setting->get_shape() &&
+                  std::memcmp(setting->get_data_ptr(), first_setting->get_data_ptr(), setting->get_byte_size()) == 0)) {
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
 std::shared_ptr<ov::Model> derive_pa_semi_static_model(const std::shared_ptr<ov::Model>& base_model,
                                                        std::size_t chunk_size) {
-    for (const char* name : {"input_ids", "position_ids"}) {
-        const auto& rank = base_model->input(name).get_partial_shape().rank();
-        OPENVINO_ASSERT(rank.is_static() && rank.get_length() == 1, "PA: '", name, "' is not a 1-D token stream");
-    }
     auto derived = base_model->clone();
-    derived->reshape({{"input_ids", ov::PartialShape{static_cast<int64_t>(chunk_size)}},
-                      {"position_ids", ov::PartialShape{static_cast<int64_t>(chunk_size)}}});
+    // A variant returns the hidden states of its tokens: the pick of the
+    // sampled rows and the LM head run in the LM head model.
+    const auto sampled = derived->input("sampled_tokens_indices").get_node_shared_ptr();
+    const auto logits = derived->get_results();
+    derived->add_results({std::make_shared<ov::op::v0::Result>(sampled_rows_gather(derived)->input_value(0))});
+    for (const auto& result : logits) {
+        derived->remove_result(result);
+    }
+    derived->remove_parameter(ov::as_type_ptr<ov::op::v0::Parameter>(sampled));
+    // The tokens are the second dimension of every input that carries them.
+    std::map<std::string, ov::PartialShape> shapes;
+    for (const char* name : kTokenInputs) {
+        if (ov::npuw::util::has_input(derived, name)) {
+            auto shape = derived->input(name).get_partial_shape();
+            shape[1] = static_cast<int64_t>(chunk_size);
+            shapes.emplace(name, shape);
+        }
+    }
+    derived->reshape(shapes);
+    for (const auto& node : derived->get_ops()) {
+        if (!ov::is_type<ov::op::PagedAttentionExtension>(node)) {
+            continue;
+        }
+        const auto& queries = node->get_input_partial_shape(0);
+        if (queries.is_dynamic() || queries[0] != static_cast<int64_t>(chunk_size)) {
+            return nullptr;  // The layers do not keep the token count
+        }
+    }
     derived->set_friendly_name(base_model->get_friendly_name() + "_pa_token_" + std::to_string(chunk_size));
     return derived;
 }
 
-std::map<std::size_t, ov::SoPtr<ov::ICompiledModel>> compile_pa_semi_static_variants(
-    const std::shared_ptr<ov::Model>& base_model,
-    const std::shared_ptr<const ov::IPlugin>& plugin,
-    const std::string& device,
-    const ov::AnyMap& inner_config) {
+// Whether the model has its shapes static outside its PA ops and their inputs.
+// A RoPE table cut to max_context_len, for one, is not.
+bool static_outside_pa(const std::shared_ptr<ov::Model>& model) {
+    for (const auto& node : model->get_ordered_ops()) {
+        if (ov::is_type<ov::op::v0::Parameter>(node) || ov::is_type<ov::op::PagedAttentionExtension>(node)) {
+            continue;
+        }
+        for (const auto& output : node->outputs()) {
+            if (output.get_partial_shape().is_dynamic()) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// GPU workaround. A GPU cannot build a PA op with a fixed token count, see
+// GPUDynamicPATokens, so the PA blocks NPUW cuts out of a variant compile with a
+// dynamic one. The blocks carry the "pa" tag, and this is their compile stage.
+ov::npuw::v1::subgraphs::PatternRegistration compile_pa_blocks_with_dynamic_tokens() {
+    ov::npuw::v1::subgraphs::PatternRegistration pa_blocks;
+    pa_blocks.tag = "pa";
+    pa_blocks.compile_stage = [](ov::npuw::v1::subgraphs::CompiledPipeline& pipeline,
+                                 ov::npuw::v1::subgraphs::Context&) {
+        pipeline.compile_executor = [](ov::npuw::v1::subgraphs::CompileContext& block) {
+            const auto relaxed = block.model->clone();
+            NPUW_ASSERT(ov::npuw::GPUDynamicPATokens().run_on_model(relaxed));
+            block.compiled_model = block.compile_model(relaxed, "", block.devices);
+        };
+    };
+    return pa_blocks;
+}
+
+struct SemiStaticModels {
     std::map<std::size_t, ov::SoPtr<ov::ICompiledModel>> variants;
-    for (const auto chunk_size : kChunkSizes) {
-        auto derived = derive_pa_semi_static_model(base_model, chunk_size);
-        auto compiled = plugin->get_core()->compile_model(derived, device, inner_config);
-        OPENVINO_ASSERT(compiled != nullptr,
-                        "PA semi-static derivation failed to compile chunk_size=",
-                        chunk_size,
-                        " on ",
-                        device);
-        LOG_INFO("PA: compiled semi-static variant chunk_size=" << chunk_size << " on " << device);
-        variants.emplace(chunk_size, std::move(compiled));
+    ov::SoPtr<ov::ICompiledModel> lm_head;
+};
+
+// The variants are NPUW models, partitioned by make_variant_config(). The LM
+// head is one more, compiled for one row like the NPUW LLM shared head, with
+// its weights in the same bank.
+SemiStaticModels compile_pa_semi_static_variants(const std::shared_ptr<ov::Model>& base_model,
+                                                 const std::shared_ptr<const ov::IPlugin>& plugin,
+                                                 const ov::AnyMap& properties,
+                                                 const ov::SoPtr<ov::ICompiledModel>& dynamic_model,
+                                                 const std::string& pa_device) {
+    ov::npuw::v1::subgraphs::PatternRegistry pa_blocks;
+    ov::npuw::v1::subgraphs::ScopedPatternRegistration gpu_workaround;
+    if (is_gpu(pa_device)) {
+        gpu_workaround = pa_blocks.add(compile_pa_blocks_with_dynamic_tokens());
     }
 
-    return variants;
+    const auto prepared = ov::npuw::PACompiledModel::prepare_variant_model(base_model);
+    if (prepared && is_gpu(pa_device) && !pa_settings_alike(prepared)) {
+        LOG_WARN("PA: the PA settings differ between layers, which a GPU cannot fold; every dispatch runs 1:1");
+        return {};
+    }
+    std::map<std::size_t, std::shared_ptr<ov::Model>> derived;
+    for (const auto chunk_size : kChunkSizes) {
+        auto variant = prepared ? derive_pa_semi_static_model(prepared, chunk_size) : nullptr;
+        if (!variant) {
+            LOG_WARN("PA: the model does not take its tokens as [1, tokens]; every dispatch runs 1:1");
+            return {};
+        }
+        derived.emplace(chunk_size, std::move(variant));
+    }
+
+    // One bank for all the variants, unless the caller names one.
+    const auto bank_it = properties.find(std::string(::intel_npu::NPUW_WEIGHTS_BANK::key()));
+    const auto caller_bank = bank_it == properties.end() ? std::string{} : bank_it->second.as<std::string>();
+    const auto bank = caller_bank.empty() ? ov::npuw::util::generate_random_string() : caller_bank;
+    auto config = ov::npuw::PACompiledModel::make_variant_config(properties,
+                                                                 pa_device,
+                                                                 bank,
+                                                                 ov::npuw::util::extract_npu_descriptor(plugin, properties));
+    // NPUW builds the PA blocks of the variants as new models, without the
+    // rt_info runtime options the CPU may take its cache settings from and
+    // without the 4-bit weights the GPU picks a u4 cache for. Both read the
+    // same cache pools, so the variants take the dynamic model's effective
+    // settings.
+    const auto cache_keys = is_gpu(pa_device) ? std::vector<std::string>{ov::hint::kv_cache_precision.name()}
+                                              : std::vector<std::string>{ov::key_cache_precision.name(),
+                                                                         ov::value_cache_precision.name(),
+                                                                         ov::key_cache_group_size.name(),
+                                                                         ov::value_cache_group_size.name()};
+    for (const auto& key : cache_keys) {
+        config[key] = dynamic_model->get_property(key);
+    }
+    // Every subgraph is a function, its weights in the shared bank, unless a
+    // subgraph that is not repeated has a dynamic shape: then those keep their
+    // weights in each variant.
+    if (!static_outside_pa(derived.begin()->second)) {
+        LOG_INFO("PA: the model has dynamic shapes outside its PA ops; its unique subgraphs are no functions");
+        config.erase(std::string(::intel_npu::NPUW_FUNCALL_FOR_ALL::key()));
+    }
+    SemiStaticModels compiled;
+    for (const auto& [chunk_size, model] : derived) {
+        compiled.variants.emplace(chunk_size,
+                                  std::make_shared<ov::npuw::CompiledModel>(model, plugin, config, &pa_blocks));
+        LOG_INFO("PA: compiled semi-static variant chunk_size=" << chunk_size << " through NPUW");
+    }
+    auto lm_head_config = config;
+    lm_head_config.erase(std::string(::intel_npu::NPUW_FUNCALL_ASYNC::key()));
+    lm_head_config[std::string(::intel_npu::NPUW_ONLINE_PIPELINE::key())] = std::string("NONE");
+    compiled.lm_head =
+        std::make_shared<ov::npuw::CompiledModel>(ov::npuw::PACompiledModel::make_lm_head_model(prepared),
+                                                  plugin,
+                                                  lm_head_config);
+    LOG_INFO("PA: compiled the LM head through NPUW");
+    return compiled;
 }
 
 }  // anonymous namespace
 
+std::shared_ptr<ov::Model> ov::npuw::PACompiledModel::prepare_variant_model(
+    const std::shared_ptr<ov::Model>& base_model) {
+    auto model = base_model->clone();
+
+    // The variants share one weights bank, which tells weights apart by the
+    // memory of their Constants. Clones share that memory, but a Constant NPUW
+    // makes anew in each variant does not: it is freed with its variant and
+    // the next one puts another weight there. NPUW converts bf16 weights that
+    // way, so they are converted here, once, as the NPUW LLM path does.
+    ov::pass::ConvertPrecision(ov::element::bf16, ov::element::f16).run_on_model(model);
+
+    if (!ov::npuw::PAVariantLayout().run_on_model(model)) {
+        return nullptr;
+    }
+    return model;
+}
+
+std::shared_ptr<ov::Model> ov::npuw::PACompiledModel::make_lm_head_model(const std::shared_ptr<ov::Model>& base_model) {
+    auto model = base_model->clone();
+    const auto gather = sampled_rows_gather(model);
+    OPENVINO_ASSERT(gather, "PA: no Gather of the sampled rows before the LM head");
+    auto shape = gather->get_output_partial_shape(0);
+    shape[0] = 1;
+    auto rows = std::make_shared<ov::op::v0::Parameter>(gather->get_output_element_type(0), shape);
+    gather->output(0).replace(rows->output(0));
+    auto lm_head = std::make_shared<ov::Model>(model->get_results(),
+                                               ov::ParameterVector{rows},
+                                               base_model->get_friendly_name() + "_lm_head");
+    lm_head->validate_nodes_and_infer_types();
+    return lm_head;
+}
+
+ov::AnyMap ov::npuw::PACompiledModel::make_variant_config(const ov::AnyMap& properties,
+                                                          const std::string& pa_device,
+                                                          const std::string& weights_bank,
+                                                          const std::optional<util::NPUDesc>& npudesc) {
+    // The variants start from the NPU defaults of the NPUW LLM path. On top of
+    // them every PA op is a block of its own, kept off NPU, and the static
+    // subgraphs around them fold onto NPU and share one weights bank across
+    // the variants, which are clones of one model. A variant returns the
+    // hidden states of all its tokens, so there is no last token to slice out.
+    // The caller's properties override these defaults, and extend the
+    // compilation mode parameters.
+    auto config = util::get_default_common_config(npudesc);
+    config.erase(std::string(::intel_npu::NPUW_SLICE_OUT::key()));
+    config[std::string(::intel_npu::NPUW_DEVICES::key())] = "NPU," + pa_device;
+    if (is_gpu(pa_device)) {
+        // GPU workaround. At f16 the GPU drops the convert F16IC puts on an
+        // f16 input and adds a residual in place into the input buffer, which
+        // crashes. With f32 links there is no such input.
+        config[std::string(::intel_npu::NPUW_F16IC::key())] = std::string("NO");
+    }
+    config[std::string(::intel_npu::NPUW_ONLINE_PIPELINE::key())] = std::string("REP");
+    config[std::string(::intel_npu::NPUW_ONLINE_ISOLATE::key())] = std::string("Op:PagedAttentionExtension/pa");
+    config[std::string(::intel_npu::NPUW_ONLINE_AVOID::key())] = std::string("Op:PagedAttentionExtension/NPU");
+    config[std::string(::intel_npu::NPUW_ONLINE_KEEP_BLOCKS_TAGGED::key())] = std::string("pa");
+    const auto compilation_mode_params = std::string(::intel_npu::COMPILATION_MODE_PARAMS::key());
+    for (const auto& [key, value] : properties) {
+        if (key == compilation_mode_params) {
+            config[key] =
+                ov::npuw::util::merge_compilation_mode_params(config[key].as<std::string>(), value.as<std::string>());
+        } else {
+            config[key] = value;
+        }
+    }
+
+    // A device id names an NPU, and NPUW would hand it to the PA device as well.
+    config.erase(ov::device::id.name());
+    config[std::string(::intel_npu::NPUW_WEIGHTS_BANK::key())] = weights_bank;
+    return config;
+}
+
 ov::npuw::PACompiledModel::PACompiledModel(const std::shared_ptr<ov::Model>& model,
                                            const std::shared_ptr<const ov::IPlugin>& plugin,
                                            const ov::AnyMap& properties)
-    : ov::npuw::ICompiledModel(nullptr, plugin) {  // ports are the inner model's, see inputs()
-    // An env var, not an option, so it stays out of user configs. GPU would also
-    // need the remote context forwarded for the pipeline's cache allocation.
-    const char* device_env = std::getenv("OPENVINO_NPUW_PA_DEVICE");
-    const std::string device = (device_env != nullptr && device_env[0] != '\0') ? device_env : "CPU";
-    OPENVINO_ASSERT(device == "CPU",
-                    "The PagedAttention fallback device is CPU for now, got OPENVINO_NPUW_PA_DEVICE=",
-                    device);
+    : ov::npuw::ICompiledModel(nullptr, plugin, pa_device_context(plugin)) {
+    // The ports are the inner model's, see inputs().
+    const auto device = pa_device();
 
     bool has_past_lens = false, has_cache = false;
     for (const auto& input : model->inputs()) {
@@ -162,17 +428,26 @@ ov::npuw::PACompiledModel::PACompiledModel(const std::shared_ptr<ov::Model>& mod
         }
         inner_config.emplace(key, value);
     }
+    if (is_gpu(device)) {
+        // GPU workaround. With its compressed cache, the default for a model
+        // with 4-bit weights, a GPU gives NaN from a PA op of a fixed token
+        // count, as the variants have them. An f16 cache does not, so the GPU
+        // gets one unless the caller asks for a precision.
+        inner_config.emplace(ov::hint::kv_cache_precision.name(), ov::element::f16);
+    }
 
     LOG_INFO("PA: compiling the dynamic PA model 1:1 on " << device);
     m_compiled_model = plugin->get_core()->compile_model(model, device, inner_config);
     OPENVINO_ASSERT(m_compiled_model != nullptr, "PACompiledModel requires a valid inner compiled model");
 
     if (is_chunkable_pa_model(model)) {
-        m_semi_static_models = compile_pa_semi_static_variants(model, plugin, device, inner_config);
+        auto compiled = compile_pa_semi_static_variants(model, plugin, properties, m_compiled_model, device);
+        m_semi_static_models = std::move(compiled.variants);
+        m_lm_head = std::move(compiled.lm_head);
     } else {
         LOG_INFO("PA: model is outside the chunkable flat-token contract; every dispatch runs 1:1");
     }
-    LOG_INFO("PA: " << m_semi_static_models.size() << " semi-static variant(s) on " << device);
+    LOG_INFO("PA: " << m_semi_static_models.size() << " semi-static variant(s), PA ops on " << device);
 }
 
 const std::vector<ov::Output<const ov::Node>>& ov::npuw::PACompiledModel::inputs() const {
@@ -219,35 +494,31 @@ std::shared_ptr<ov::ISyncInferRequest> ov::npuw::PACompiledModel::create_sync_in
     auto self = std::static_pointer_cast<const ov::ICompiledModel>(shared_from_this());
     auto inner_request = m_compiled_model->create_infer_request();
     OPENVINO_ASSERT(inner_request != nullptr, "PACompiledModel requires a valid inner infer request");
-    return std::make_shared<PAInferRequest>(self, std::move(inner_request), m_semi_static_models);
+    return std::make_shared<PAInferRequest>(self, std::move(inner_request), m_semi_static_models, m_lm_head);
 }
 
 ov::npuw::PAInferRequest::PAInferRequest(const std::shared_ptr<const ov::ICompiledModel>& compiled_model,
                                          ov::SoPtr<ov::IAsyncInferRequest> inner_request,
-                                         const std::map<std::size_t, ov::SoPtr<ov::ICompiledModel>>& variants)
+                                         const std::map<std::size_t, ov::SoPtr<ov::ICompiledModel>>& variants,
+                                         const ov::SoPtr<ov::ICompiledModel>& lm_head)
     : ov::ISyncInferRequest(compiled_model),
       m_inner_request(std::move(inner_request)) {
     for (const auto& input : get_inputs()) {
         m_inputs_by_name.emplace(input.get_any_name(), input);
     }
 
-    // One request per variant plus a dynamic one for residual chunks.
-    const auto make_chunk_request = [](const auto& compiled) {
+    for (const auto& [chunk_size, compiled] : variants) {
         ChunkRequest chunk;
         chunk.request = compiled->create_infer_request();
         OPENVINO_ASSERT(chunk.request != nullptr, "PA chunk model requires a valid infer request");
         for (const auto& input : compiled->inputs()) {
             chunk.inputs.emplace(input.get_any_name(), input);
         }
-        chunk.logits = compiled->outputs().front();
-        return chunk;
-    };
-    for (const auto& [chunk_size, compiled] : variants) {
-        m_chunk_requests.emplace(chunk_size, make_chunk_request(compiled));
-        m_chunk_sizes.push_back(chunk_size);
+        chunk.hidden = compiled->outputs().front();
+        m_chunk_requests.emplace(chunk_size, std::move(chunk));
     }
     if (!m_chunk_requests.empty()) {
-        m_tail_request = make_chunk_request(m_inner_request->get_compiled_model());
+        m_lm_head_request = lm_head->create_infer_request();
         m_logits_node = get_outputs().front().get_node();
     }
 }
@@ -290,10 +561,8 @@ ov::npuw::pa::Dispatch ov::npuw::PAInferRequest::parse_dispatch() const {
 
 void ov::npuw::PAInferRequest::run_chunk(ChunkRequest& chunk,
                                          const pa::Dispatch& d,
-                                         int64_t seq,
-                                         int64_t seq_offset,
+                                         int64_t global_start,
                                          int64_t n_chunk_tokens) {
-    const auto global_start = d.subsequence_begins[seq] + seq_offset;
     const auto set = [&](const char* name, const ov::SoPtr<ov::ITensor>& tensor) {
         auto it = chunk.inputs.find(name);
         OPENVINO_ASSERT(it != chunk.inputs.end(), "PA chunk model has no '", name, "' input");
@@ -308,18 +577,39 @@ void ov::npuw::PAInferRequest::run_chunk(ChunkRequest& chunk,
         return ov::npuw::util::view(inner(name), 0, static_cast<std::size_t>(start), static_cast<std::size_t>(n));
     };
 
-    set("input_ids", slice("input_ids", global_start, n_chunk_tokens));
-    set("position_ids", slice("position_ids", global_start, n_chunk_tokens));
+    // A variant takes its tokens as [1, tokens, ...], the caller's rows as they are.
+    for (const char* name : kTokenInputs) {
+        const auto port = chunk.inputs.find(name);
+        if (port != chunk.inputs.end()) {
+            const auto view = slice(name, global_start, n_chunk_tokens);
+            set(name,
+                ov::get_tensor_impl(ov::Tensor(view->get_element_type(), port->second.get_shape(), view->data())));
+        }
+    }
 
-    // One subsequence, past its first seq_offset tokens, with its full block table.
-    set("past_lens", make_vec_tensor<int32_t>({static_cast<int32_t>(d.past_lens[seq] + seq_offset)}));
-    set("subsequence_begins", make_vec_tensor<int32_t>({0, static_cast<int32_t>(n_chunk_tokens)}));
+    // The chunk is a dispatch of its own. Its tokens may be a part of one
+    // subsequence (a prefill) or several whole ones (a decode batch): each
+    // comes past its tokens before the chunk, with its block table.
+    const auto& sub = d.subsequence_begins;
+    const auto first = static_cast<int32_t>(global_start);
+    const auto last = static_cast<int32_t>(global_start + n_chunk_tokens);
+    const auto seq = std::upper_bound(sub.begin(), sub.end(), first) - sub.begin() - 1;
     const auto blocks_begin = d.block_indices_begins[seq];
-    const auto n_seq_blocks = d.block_indices_begins[seq + 1] - blocks_begin;
-    set("block_indices", slice("block_indices", blocks_begin, n_seq_blocks));
-    set("block_indices_begins", make_vec_tensor<int32_t>({0, n_seq_blocks}));
+    std::vector<int32_t> past_lens;
+    std::vector<int32_t> subsequence_begins = {0};
+    std::vector<int32_t> block_indices_begins = {0};
+    auto seq_end = seq;
+    for (; sub[seq_end] < last; ++seq_end) {
+        past_lens.push_back(d.past_lens[seq_end] + std::max(first - sub[seq_end], 0));
+        subsequence_begins.push_back(std::min(sub[seq_end + 1], last) - first);
+        block_indices_begins.push_back(d.block_indices_begins[seq_end + 1] - blocks_begin);
+    }
+    set("past_lens", make_vec_tensor(past_lens));
+    set("subsequence_begins", make_vec_tensor(subsequence_begins));
+    set("block_indices", slice("block_indices", blocks_begin, block_indices_begins.back()));
+    set("block_indices_begins", make_vec_tensor(block_indices_begins));
     if (m_inputs_by_name.count("score_aggregation_window") > 0) {
-        set("score_aggregation_window", slice("score_aggregation_window", seq, 1));
+        set("score_aggregation_window", slice("score_aggregation_window", seq, seq_end - seq));
     }
 
     set("max_context_len", inner("max_context_len"));
@@ -329,77 +619,75 @@ void ov::npuw::PAInferRequest::run_chunk(ChunkRequest& chunk,
         }
     }
 
-    // Sampled rows in this chunk, with their row in the caller's output.
-    std::vector<int64_t> local_sti;
-    std::vector<std::size_t> out_rows;
+    chunk.request->infer();
+
+    // The hidden states of the sampled tokens in this chunk, in their rows of
+    // the caller's output.
+    const auto out = chunk.request->get_tensor(chunk.hidden);
+    NPUW_ASSERT(out->get_element_type() == m_sampled_hidden->get_element_type());
+    const auto row_bytes = m_sampled_hidden->get_element_type().size() * m_sampled_hidden->get_shape().back();
+    const auto* src = static_cast<const uint8_t*>(out->data());
+    auto* dst = static_cast<uint8_t*>(m_sampled_hidden->data());
     for (std::size_t i = 0; i < d.sampled_tokens_indices.size(); ++i) {
         const auto g = d.sampled_tokens_indices[i];
         if (g >= global_start && g < global_start + n_chunk_tokens) {
-            local_sti.push_back(g - global_start);
-            out_rows.push_back(i);
+            std::memcpy(dst + i * row_bytes, src + (g - global_start) * row_bytes, row_bytes);
         }
-    }
-    set("sampled_tokens_indices", make_vec_tensor<int64_t>(local_sti));
-
-    // The logits port is dynamic (one row per sampled token) and NPUW sizes
-    // unset outputs from the port, so set an exact-sized tensor.
-    const auto& oshape = m_chunked_logits->get_shape();
-    const auto out = ov::get_tensor_impl(
-        ov::Tensor(m_chunked_logits->get_element_type(), ov::Shape{local_sti.size(), oshape.at(1), oshape.at(2)}));
-    chunk.request->set_tensor(chunk.logits, out);
-
-    chunk.request->infer();
-
-    if (out_rows.empty()) {
-        return;
-    }
-    const auto row_bytes = oshape.at(1) * oshape.at(2) * m_chunked_logits->get_element_type().size();
-    const auto* src = static_cast<const uint8_t*>(out->data());
-    auto* dst = static_cast<uint8_t*>(m_chunked_logits->data());
-    for (std::size_t j = 0; j < out_rows.size(); ++j) {
-        std::memcpy(dst + out_rows[j] * row_bytes, src + j * row_bytes, row_bytes);
     }
 }
 
 void ov::npuw::PAInferRequest::infer_chunked(const pa::Dispatch& d) {
-    const auto& logits_port = get_outputs().front();
-    const auto& lshape = logits_port.get_partial_shape();
-    m_chunked_logits = ov::get_tensor_impl(ov::Tensor(logits_port.get_element_type(),
-                                                      ov::Shape{d.sampled_tokens_indices.size(),
-                                                                static_cast<std::size_t>(lshape[1].get_length()),
-                                                                static_cast<std::size_t>(lshape[2].get_length())}));
+    const auto rows = d.sampled_tokens_indices.size();
+    const auto sized = [&](const ov::Output<const ov::Node>& port) {
+        const auto& shape = port.get_partial_shape();
+        return ov::get_tensor_impl(ov::Tensor(port.get_element_type(),
+                                              ov::Shape{rows,
+                                                        static_cast<std::size_t>(shape[1].get_length()),
+                                                        static_cast<std::size_t>(shape[2].get_length())}));
+    };
+    const auto& lm_head = m_lm_head_request->get_compiled_model();
+    m_sampled_hidden = sized(lm_head->inputs().front());
+    m_chunked_logits = sized(lm_head->outputs().front());
 
     const bool verbose = ov::npuw::get_log_level() >= ov::npuw::LogLevel::Verbose;
     std::ostringstream plan;
 
-    for (int64_t s = 0; s < d.sequences(); ++s) {
-        const auto seq_len = d.subsequence_begins[s + 1] - d.subsequence_begins[s];
+    const auto& sub = d.subsequence_begins;
+    const auto is_decode = [&](int64_t seq) {
+        return sub[seq + 1] - sub[seq] == 1;
+    };
+    for (int64_t s = 0, end = 0; s < d.sequences(); s = end) {
+        // A sequence, or a decode batch: one-token sequences in a row.
+        end = s + 1;
+        while (is_decode(s) && end < d.sequences() && is_decode(end)) {
+            ++end;
+        }
+        const auto seq_len = sub[end] - sub[s];
         int64_t off = 0;
         if (verbose) {
             plan << (s ? "; " : "") << "seq" << s << "=";
         }
         while (off < seq_len) {
             const auto remaining = seq_len - off;
-            // Largest variant that fits; the 1-token one only for a single
-            // remaining token. Anything else goes to the dynamic model.
-            std::size_t pick = 0u;
-            for (const auto& [chunk_size, _] : m_chunk_requests) {
-                if (static_cast<int64_t>(chunk_size) <= remaining && (chunk_size > 1u || remaining == 1)) {
-                    pick = chunk_size;
-                    break;
-                }
-            }
-            auto& chunk = pick ? m_chunk_requests.at(pick) : m_tail_request;
-            const auto n = pick ? static_cast<int64_t>(pick) : remaining;
+            // The largest variant that fits, down to the 1-token one.
+            const auto it = m_chunk_requests.lower_bound(static_cast<std::size_t>(remaining));
+            NPUW_ASSERT(it != m_chunk_requests.end());
+            const auto n = static_cast<int64_t>(it->first);
             if (verbose) {
-                plan << (off ? "+" : "") << (pick ? "" : "dyn:") << n;
+                plan << (off ? "+" : "") << n;
             }
-            run_chunk(chunk, d, s, off, n);
+            run_chunk(it->second, d, sub[s] + off, n);
             off += n;
         }
     }
     if (verbose) {
         LOG_VERB("PA dispatch #" << m_dispatch_idx << ": chunked " << plan.str());
+    }
+    // One row at a time, as the LM head takes one.
+    for (std::size_t row = 0; row < rows; ++row) {
+        m_lm_head_request->set_tensor(lm_head->inputs().front(), ov::npuw::util::view(m_sampled_hidden, 0, row, 1));
+        m_lm_head_request->set_tensor(lm_head->outputs().front(), ov::npuw::util::view(m_chunked_logits, 0, row, 1));
+        m_lm_head_request->infer();
     }
 }
 
@@ -411,6 +699,9 @@ void ov::npuw::PAInferRequest::log_dispatch_io(bool outputs) const {
     LOG_BLOCK();
     for (const auto& port : outputs ? get_outputs() : get_inputs()) {
         const auto& name = port.get_any_name();
+        if (ov::npuw::util::is_pa_kv_cache_name(name)) {
+            continue;  // The cache pools, on a GPU device tensors
+        }
         const auto tensor = outputs && m_serve_chunked_logits ? m_chunked_logits : m_inner_request->get_tensor(port);
         LOG_VERB(name << ": " << ov::npuw::util::TensorBrief{tensor});
     }
@@ -419,11 +710,13 @@ void ov::npuw::PAInferRequest::log_dispatch_io(bool outputs) const {
 void ov::npuw::PAInferRequest::infer() {
     log_dispatch_io(/*outputs=*/false);
     const auto dispatch = parse_dispatch();
-    pa::validate_dispatch(dispatch, kBlockSize, m_dispatch_idx);
+    // No block size: it is the PA device's, so the block tables are not checked
+    // to cover the context.
+    pa::validate_dispatch(dispatch, 0u, m_dispatch_idx);
     LOG_VERB("PA dispatch #" << m_dispatch_idx << ": " << dispatch.sequences() << " subsequence(s), "
                              << dispatch.tokens() << " token(s), " << dispatch.sampled_tokens_indices.size()
                              << " sampled");
-    if (pa::variants_serve(dispatch, m_chunk_sizes)) {
+    if (!m_chunk_requests.empty()) {
         infer_chunked(dispatch);
         m_serve_chunked_logits = true;
     } else {
