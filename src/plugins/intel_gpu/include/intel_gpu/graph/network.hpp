@@ -118,6 +118,18 @@ public:
     program::ptr get_program() { return _program; }
     engine& get_engine() const { return _engine; }
 
+    /// @brief Called when @p trigger has to create its static impl synchronously. Predicts the layouts of the following nodes from
+    /// the current ones the way update_shape() computes them, creates the static impls of those that
+    /// primitive_inst::can_create_static_impl_ahead() on a few threads and waits for them. The impls are kept for
+    /// take_static_impl_created_ahead() until the next execution starts.
+    void create_static_impls_ahead(const primitive_inst& trigger);
+    /// @brief Returns the impl that create_static_impls_ahead() created in the current execution for @p params, or nullptr
+    std::unique_ptr<primitive_impl> take_static_impl_created_ahead(const kernel_impl_params& params);
+    /// @brief Number of impls created ahead that execution has taken so far
+    size_t get_static_impls_used_ahead() const {
+        return _static_impls_used_ahead;
+    }
+
     void reset_execution(bool wait = true) const;
     event::ptr set_input_data(const primitive_id& id, memory::ptr data, bool need_to_check_memory_to_set = true);
     std::vector<event::ptr> set_output_memory(const primitive_id& id, memory::ptr mem, bool is_remote = false);
@@ -287,6 +299,15 @@ private:
     std::list<std::shared_ptr<primitive_inst>> _exec_order;
     // First position of each primitive in _exec_order.
     std::unordered_map<const primitive_inst*, size_t> _exec_positions;
+    // Set when create_static_impls_ahead() is enabled and some primitive can_create_static_impl_ahead()
+    bool _create_static_impls_ahead = false;
+    // Primitives whose layouts create_static_impls_ahead() predicted in the current execution: a cache miss among them does
+    // not predict again
+    std::set<const primitive_inst*> _static_impls_ahead_predicted;
+    // Impls created ahead in the current execution and not taken yet. They are kept out of the implementations cache, so it
+    // can neither evict them before use nor keep the ones of wrongly predicted params.
+    std::unordered_map<kernel_impl_params, std::unique_ptr<primitive_impl>, kernel_impl_params::Hasher> _static_impls_ahead;
+    size_t _static_impls_used_ahead = 0;
     std::list<std::shared_ptr<primitive_inst>> _data_outputs;
 
     ov::intel_gpu::VariablesMap _variables_states;
