@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 526,
+  "total": 527,
   "entries": [
     {
       "investigation_id": "2026-06-11-19-02-43-000-27365701077",
@@ -5695,6 +5695,15 @@
       "category": "Code Issue",
       "signature_hash": "775671ee3ec5e7e4",
       "pr_number": "40638"
+    },
+    {
+      "investigation_id": "2026-12-05-04-14-29-930-47468714570",
+      "run_id": "47468714570",
+      "timestamp": "2026-12-05T04:14:29Z",
+      "title": "CPU smoke error-condition tests fail: SparsePA invalid input accepted, ScatterUpdate does not throw",
+      "category": "Code Issue",
+      "signature_hash": "775671ee3ec5e7e4",
+      "pr_number": "40180"
     }
   ]
 }

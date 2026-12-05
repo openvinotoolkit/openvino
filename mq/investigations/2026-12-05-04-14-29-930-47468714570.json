@@ -1,0 +1,49 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-05-04-14-29-930-47468714570",
+  "timestamp": "2026-12-05T04:14:29Z",
+  "run_id": "47468714570",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/47468714570",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "pr_number": "40180",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40180",
+  "author": "davidsnam-intel",
+  "category": "Code Issue",
+  "title": "CPU smoke error-condition tests fail: SparsePA invalid input accepted, ScatterUpdate does not throw",
+  "signature": "the invalid input was accepted|Code Issue",
+  "signature_hash": "775671ee3ec5e7e4",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "CPU functional tests / CPU functional tests",
+      "conclusion": "failure",
+      "symptom": "7 of 180375 smoke tests failed: 3x smoke_SparsePA_CPU_InvalidInputs (BlockIdOutOfRange, NegativeBlockId, SubsequenceBeginsShort) 'the invalid input was accepted' at sparse_pa.cpp:785; 4x smoke_ScatterUpdateGeneralPathOutOfRangeIndices 'Expected exception ov::Exception' at scatter_update.cpp:145; step 'Intel CPU plugin func tests (parallel)' exited 255"
+    },
+    {
+      "name": "ci/gha_overall_status",
+      "conclusion": "failure",
+      "symptom": "Aggregate status job (exit 1) because the CPU functional tests job failed"
+    }
+  ],
+  "key_errors": [
+    "ERROR:test_parallel_runner:Printing [7/7] failed tests",
+    "src/plugins/intel_cpu/tests/functional/custom/single_layer_tests/classes/sparse_pa.cpp:785: Failure\nFailed\nthe invalid input was accepted",
+    "[  FAILED  ] smoke_SparsePA_CPU_InvalidInputs/SparsePALayerCPUTest.CompareWithRefs/...Invalid=BlockIdOutOfRange",
+    "[  FAILED  ] smoke_SparsePA_CPU_InvalidInputs/SparsePALayerCPUTest.CompareWithRefs/...Invalid=NegativeBlockId",
+    "[  FAILED  ] smoke_SparsePA_CPU_InvalidInputs/SparsePALayerCPUTest.CompareWithRefs/...Invalid=SubsequenceBeginsShort",
+    "src/plugins/intel_cpu/tests/functional/custom/single_layer_tests/scatter_update.cpp:145: Failure\nFailed\nExpected exception ov::Exception",
+    "[  FAILED  ] smoke_ScatterUpdateGeneralPathOutOfRangeIndices/ScatterUpdateLayerCPUErrorConditionTest.ThrowsOnOutOfRangeIndices/{f32,i32}_..._idx_precision={i32,i64}",
+    "ERROR:test_parallel_runner:Run is not successful",
+    "##[error]Process completed with exit code 255."
+  ],
+  "root_cause": "Two known intel_cpu error-condition test families expect an ov::Exception for invalid input and see none. SparsePA: infer() returns normally for three invalid page-table/subsequence inputs, so ADD_FAILURE at sparse_pa.cpp:785 fires. ScatterUpdate: the OV_EXPECT_THROW around get_plugin_outputs() at scatter_update.cpp:145 (the CPU plugin run, not calculate_refs() at line 146) sees no exception for out-of-range indices in the GeneralPath suite (all four f32/i32 x i32/i64 cases). Both fail the same way on unrelated PRs (SparsePA since 2026-12-03, ScatterUpdate since 2026-10-23), so they are pre-existing CPU-plugin or test-environment problems. PR 40180 changes only src/plugins/intel_gpu files (13 files), which the CPU functional test binary does not exercise. The reason the exception does not reach the caller is NOT verified; one unconfirmed candidate is the empty catch (...) in the CPU streams executor Defer() (src/inference/src/dev/threading/cpu_streams_executor.cpp:~494), whose presence on the failing execution path has not been confirmed.",
+  "reproduction_steps": "Build ov_cpu_func_tests at merge-queue head b83c0f38a83b495a785b559d8c8d58559eee6879 (or master) and run: ov_cpu_func_tests --gtest_filter='*smoke_SparsePA_CPU_InvalidInputs*:*smoke_ScatterUpdateGeneralPathOutOfRangeIndices*'. Not verified locally; the CI run is the reference.",
+  "recommended_actions": [
+    "Do not block PR 40180 on this failure: it changes only src/plugins/intel_gpu and a plain re-run will not clear a deterministic failure.",
+    "intel_cpu owners (SparsePA / Scatter): determine why infer()/get_plugin_outputs() no longer throw on invalid input (check exception propagation through the stream executor and the node-side validation in sparse_pa.cpp and the scatter update node).",
+    "Track one open issue for signatures 775671ee3ec5e7e4 (SparsePA) and e746e8e11c0fe156 (ScatterUpdate) and consider quarantining the failing cases until fixed so unrelated merge-queue PRs stop being blocked.",
+    "Do not propose a rerun pattern: the category is Code Issue, so a restart cannot fix it."
+  ],
+  "prevention_strategies": "Tests that expect an exception from infer() should also verify the exception reaches the caller; run intel_cpu error-condition tests on changes to the stream executor, SparsePA or scatter nodes. Keep a single tracked issue per recurring merge-queue failure family and quarantine tests that block unrelated PRs for days.",
+  "historical_context": "Seventh recorded occurrence of SparsePA signature 775671ee3ec5e7e4 (first seen 2026-12-03T09:31:17Z) and fifth of ScatterUpdate signature e746e8e11c0fe156 (first seen 2026-10-23T20:18:53Z). The same three families (plus ScatterElementsUpdate, 994265a25f80a7b5) failed together in Windows run 47341272459 (PR 38933). SparsePA occurred in 3 merge-queue runs within the last 12 hours (17:10 and 17:34 UTC on 2026-12-04, plus this run), which meets the recurring-escalation threshold. No resolution is recorded."
+}
