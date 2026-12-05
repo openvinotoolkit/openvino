@@ -16,6 +16,7 @@
 #include <vector>
 #include <type_traits>
 
+#include "common_utils/device_queries.hpp"
 #include "intel_gpu/runtime/debug_configuration.hpp"
 #include "intel_gpu/runtime/itt.hpp"
 #include "intel_gpu/primitives/paged_attention.hpp"
@@ -472,11 +473,6 @@ static bool should_decompose_sdpa_for_memory_size(size_t max_size,
 
     return false;
 }
-
-namespace cldnn {
-extern bool query_microkernels_supported(cldnn::engine& e, const cldnn::ExecutionConfig& config);
-extern bool check_cm_jit_support(cldnn::engine& e, const cldnn::ExecutionConfig& config);
-}  // namespace cldnn
 
 namespace ov::intel_gpu {
 
