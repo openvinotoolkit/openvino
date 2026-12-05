@@ -561,8 +561,20 @@ OutputVector TranslateSession::convert_node(const NodeContext& context) {
         if (it != m_translator_map.end()) {
             auto outputs = it->second(context);
             // FX represents multiple operator results as a single tuple value.
-            if (outputs.size() > 1 && m_is_fx) {
-                return {context.mark_node(make_list_construct(outputs))};
+            if (m_is_fx) {
+                if (outputs.size() > 1)
+                    return {context.mark_node(make_list_construct(outputs))};
+            } else {
+                const auto tuple_size = context.get_decoder()->output_list_size();
+                if (tuple_size > 0) {
+                    FRONT_END_OP_CONVERSION_CHECK(context.get_output_size() == 1 && outputs.size() == tuple_size,
+                                                  "ModuleExtension tuple result expects ",
+                                                  tuple_size,
+                                                  " tensor outputs, but converter returned ",
+                                                  outputs.size(),
+                                                  ".");
+                    return {context.mark_node(make_list_construct(outputs))};
+                }
             }
             return outputs;
         } else if (op_type.back() == '_') {
