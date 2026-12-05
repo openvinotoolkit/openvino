@@ -357,8 +357,10 @@ struct Moe3GemmReference {
                 for (size_t r = 0; r < rows; ++r) {
                     size_t g = r / group_size;
                     float s = static_cast<float>(scales[e * num_groups + g * cols + c]);
-                    float z = static_cast<float>(zps[e * num_groups + g * cols + c]);
-                    out[offset + r * cols + c] = (static_cast<float>(q_data[offset + c * rows + r]) - z) * s;
+                    const auto raw = q_data[offset + c * rows + r];
+                    const float q = config.is_signed ? static_cast<float>(static_cast<int8_t>(raw)) : static_cast<float>(raw);
+                    const float z = zps.empty() ? 0.0f : static_cast<float>(zps[e * num_groups + g * cols + c]);
+                    out[offset + r * cols + c] = (q - z) * s;
                 }
             }
         }
@@ -967,7 +969,14 @@ INSTANTIATE_TEST_SUITE_P(smoke_sub128_group_size,
                                                               Moe3GemmTestParams{16, true, 128, 256, 4, 2, 64},
                                                               Moe3GemmTestParams{1, false, 128, 256, 4, 2, 64},
                                                               Moe3GemmTestParams{1, true, 256, 512, 4, 2, 64},
-                                                              Moe3GemmTestParams{1, false, 256, 512, 4, 2, 64})));
+                                                              Moe3GemmTestParams{1, false, 256, 512, 4, 2, 64},
+                                                              // GGUF 32-weight groups: inside one GEMV iteration on 32-wide subgroups.
+                                                              // An inter_size of 192 is no multiple of 4 * 32: 2 elements per lane there.
+                                                              Moe3GemmTestParams{1, true, 128, 192, 4, 2, 32},
+                                                              Moe3GemmTestParams{1, false, 128, 192, 4, 2, 32},
+                                                              Moe3GemmTestParams{1, true, 128, 256, 4, 2, 32},
+                                                              Moe3GemmTestParams{1, false, 128, 256, 4, 2, 32},
+                                                              Moe3GemmTestParams{48, true, 128, 256, 4, 2, 32})));
 
 // Batched GEMV: MTP/speculative decoding scenarios where token_num is 2-16.
 // These small batch sizes exercise the batched GEMV path (exec_batched_gemv)
@@ -1661,8 +1670,7 @@ TEST_P(moe_3gemm_compressed_gpu_symmetric_random, moe_accuracy_test_symmetric) {
 
 INSTANTIATE_TEST_SUITE_P(smoke,
                          moe_3gemm_compressed_gpu_symmetric_random,
-                         ::testing::Combine(::testing::Values(cldnn::MoERouterFused::RoutingType::SOFTMAX,
-                                                              cldnn::MoERouterFused::RoutingType::SIGMOID_BIAS),
+                         ::testing::Combine(::testing::Values(cldnn::MoERouterFused::RoutingType::SOFTMAX, cldnn::MoERouterFused::RoutingType::SIGMOID_BIAS),
                                             ::testing::Values(Moe3GemmTestParams{1, true, 128, 256, 4, 2, 128, true},
                                                               Moe3GemmTestParams{16, true, 128, 256, 4, 2, 128, true},
                                                               Moe3GemmTestParams{1, false, 128, 256, 4, 2, 128, true},
@@ -2008,14 +2016,17 @@ struct MoeMixedDtypeParams {
     size_t seq_len;
     bool gate_up_u4;
     bool down_u4;
+    // Down symmetric (signed weights, no zero point) next to asymmetric gate/up, as GGUF Q8_0 / Q6_K down with Q4_K gate/up
+    bool down_symmetric = false;
+    size_t group_size = 128;
 };
 
 class moe_3gemm_compressed_gpu_mixed_dtype : public ::testing::TestWithParam<MoeMixedDtypeParams> {
 public:
     static std::string GetTestCaseName(const testing::TestParamInfo<MoeMixedDtypeParams>& obj) {
         const auto& p = obj.param;
-        return std::string(p.gate_up_u4 ? "gate_up_u4" : "gate_up_u8") + (p.down_u4 ? "_down_u4" : "_down_u8") + "_seq" +
-               std::to_string(p.seq_len);
+        return std::string(p.gate_up_u4 ? "gate_up_u4" : "gate_up_u8") + (p.down_u4 ? "_down_u4" : "_down_u8") + (p.down_symmetric ? "_sym" : "") + "_g" +
+               std::to_string(p.group_size) + "_seq" + std::to_string(p.seq_len);
     }
 };
 
@@ -2034,7 +2045,7 @@ TEST_P(moe_3gemm_compressed_gpu_mixed_dtype, per_gemm_decode_accuracy) {
     config.inter_size = 256;
     config.num_experts = 4;
     config.top_k = 2;
-    config.group_size = 128;
+    config.group_size = param.group_size;
     // quantize(), pack() and dequantize() all key on config.is_u4, so each dtype gets its own reference.
     config.is_u4 = param.gate_up_u4;
     Moe3GemmReference gate_up_ref(config, rg);
@@ -2054,17 +2065,25 @@ TEST_P(moe_3gemm_compressed_gpu_mixed_dtype, per_gemm_decode_accuracy) {
     }
     auto [w0_q, w0_scale, w0_zp] = gate_up_ref.quantize(w0_data, config.num_experts, config.hidden_size, config.inter_size, config.group_size);
     auto [w1_q, w1_scale, w1_zp] = gate_up_ref.quantize(w1_data, config.num_experts, config.hidden_size, config.inter_size, config.group_size);
-    auto [w2_q, w2_scale, w2_zp] = down_ref.quantize(w2_data, config.num_experts, config.inter_size, config.hidden_size, config.group_size);
+    std::vector<uint8_t> w2_q, w2_zp;
+    std::vector<ov::float16> w2_scale;
+    down_ref.config.is_signed = param.down_symmetric;
+    if (param.down_symmetric) {
+        std::tie(w2_q, w2_scale) = down_ref.quantize_symmetric(w2_data, config.num_experts, config.inter_size, config.hidden_size, config.group_size);
+    } else {
+        std::tie(w2_q, w2_scale, w2_zp) = down_ref.quantize(w2_data, config.num_experts, config.inter_size, config.hidden_size, config.group_size);
+    }
+    auto w2_qdq = down_ref.dequantize(w2_q, w2_scale, w2_zp, config.num_experts, config.inter_size, config.hidden_size, config.group_size);
     auto w0_qdq = gate_up_ref.dequantize(w0_q, w0_scale, w0_zp, config.num_experts, config.hidden_size, config.inter_size, config.group_size);
     auto w1_qdq = gate_up_ref.dequantize(w1_q, w1_scale, w1_zp, config.num_experts, config.hidden_size, config.inter_size, config.group_size);
-    auto w2_qdq = down_ref.dequantize(w2_q, w2_scale, w2_zp, config.num_experts, config.inter_size, config.hidden_size, config.group_size);
 
     const int64_t E = static_cast<int64_t>(config.num_experts);
     const int64_t group_num = static_cast<int64_t>(config.hidden_size / config.group_size);
     const int64_t group_num2 = static_cast<int64_t>(config.inter_size / config.group_size);
 
     auto make_weight = [&](Moe3GemmReference& r, const std::vector<uint8_t>& q, int64_t ofm, int64_t G) {
-        auto dt = r.config.is_u4 ? data_types::u4 : data_types::u8;
+        const bool is_signed = r.config.is_signed;
+        auto dt = r.config.is_u4 ? (is_signed ? data_types::i4 : data_types::u4) : (is_signed ? data_types::i8 : data_types::u8);
         auto mem = engine.allocate_memory({dt, format::bfyx, {E, ofm, static_cast<int64_t>(config.group_size), G}});
         set_values(mem, r.pack(q));
         get_test_stream().finish();
@@ -2112,7 +2131,12 @@ TEST_P(moe_3gemm_compressed_gpu_mixed_dtype, per_gemm_decode_accuracy) {
     topology.add(data("w1_zp", make_zp(gate_up_ref, w1_zp, inter, group_num)));
     topology.add(data("w2_weight", make_weight(down_ref, w2_q, hidden, group_num2)));
     topology.add(data("w2_scale", make_scale(w2_scale, hidden, group_num2)));
-    topology.add(data("w2_zp", make_zp(down_ref, w2_zp, hidden, group_num2)));
+    if (param.down_symmetric) {
+        auto one_byte_mem = engine.allocate_memory(layout(ov::PartialShape{1}, data_types::u8, format::bfyx), false);
+        topology.add(data("w2_zp", engine.reinterpret_buffer(*one_byte_mem, layout(ov::PartialShape{0}, data_types::dynamic, format::bfyx))));
+    } else {
+        topology.add(data("w2_zp", make_zp(down_ref, w2_zp, hidden, group_num2)));
+    }
 
     MoERouterFused::Config router_config;
     router_config.num_expert = config.num_experts;
@@ -2176,7 +2200,10 @@ INSTANTIATE_TEST_SUITE_P(smoke,
                              MoeMixedDtypeParams{16, true, false},
                              // Just above the 32-token batched-GEMV threshold: the prefill GEMM path.
                              MoeMixedDtypeParams{33, false, true},
-                             MoeMixedDtypeParams{33, true, false}),
+                             MoeMixedDtypeParams{33, true, false},
+                             // GGUF Q4_K gate/up next to a Q8_0 (symmetric i8) down, 32-weight groups: decode and prefill.
+                             MoeMixedDtypeParams{1, true, false, true, 32},
+                             MoeMixedDtypeParams{33, true, false, true, 32}),
                          moe_3gemm_compressed_gpu_mixed_dtype::GetTestCaseName);
 
 // u3 experts: decode on the moe_3gemm_int3 batched GEMV, prefill on the moe_3gemm_int3_gemm int8 GEMMs where dynamic
