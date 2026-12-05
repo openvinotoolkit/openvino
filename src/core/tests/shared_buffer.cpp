@@ -8,12 +8,15 @@
 
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <optional>
 #include <sstream>
 #include <vector>
 
 #include "common_test_utils/common_utils.hpp"
+#include "openvino/core/weights_prefetch.hpp"
 #include "openvino/op/constant.hpp"
+#include "openvino/runtime/make_tensor.hpp"
 #include "openvino/util/mmap_object.hpp"
 
 namespace ov::test {
@@ -545,7 +548,7 @@ public:
 
     MOCK_METHOD(void, hint_prefetch, (size_t offset, size_t size), (noexcept, override));
 
-    MOCK_METHOD(void, hint_prefetch_async, (size_t offset, size_t size), (override));
+    MOCK_METHOD(ov::util::PrefetchToken, hint_prefetch_async, (size_t offset, size_t size), (noexcept, override));
 
 private:
     std::vector<char> m_data;
@@ -607,5 +610,384 @@ TEST_F(SharedBufferTest, no_call_when_mmap_object_is_null) {
         buf_size,
         std::shared_ptr<ov::MappedMemory>{} /*null*/);
     EXPECT_NO_THROW(buffer->hint_evict());
+}
+
+TEST_F(SharedBufferTest, aligned_shared_buffer_propagates_prefetch_async_to_mmap) {
+    constexpr size_t mmap_size = 2048;
+    constexpr size_t parent_offset = 64;
+    constexpr size_t child_offset = 32;
+    constexpr size_t child_size = 128;
+
+    auto mock = std::make_shared<MockMappedMemory>(mmap_size);
+    auto parent = std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::MappedMemory>>>(mock->data() + parent_offset,
+                                                                                        mmap_size - parent_offset,
+                                                                                        mock);
+    auto child = std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(
+        parent->get_ptr<char>() + child_offset,
+        child_size,
+        std::static_pointer_cast<ov::AlignedBuffer>(parent));
+
+    EXPECT_CALL(*mock, hint_prefetch_async(parent_offset + child_offset, child_size)).Times(1);
+    child->hint_prefetch();
+}
+
+TEST_F(SharedBufferTest, memory_hints_interface_evict_propagates_to_mmap) {
+    constexpr size_t mmap_size = 2048;
+    constexpr size_t parent_offset = 64;
+    constexpr size_t child_offset = 32;
+    constexpr size_t child_size = 128;
+
+    auto mock = std::make_shared<MockMappedMemory>(mmap_size);
+    auto parent = std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::MappedMemory>>>(mock->data() + parent_offset,
+                                                                                        mmap_size - parent_offset,
+                                                                                        mock);
+    auto child = std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(
+        parent->data() + child_offset,
+        child_size,
+        std::static_pointer_cast<ov::AlignedBuffer>(parent));
+
+    EXPECT_CALL(*mock, hint_evict_mock(parent_offset + child_offset, child_size)).Times(1);
+    child->hint_evict();
+}
+
+TEST_F(SharedBufferTest, memory_hints_interface_prefetch_propagates_to_mmap) {
+    constexpr size_t mmap_size = 2048;
+    constexpr size_t parent_offset = 64;
+    constexpr size_t child_offset = 32;
+    constexpr size_t child_size = 128;
+
+    auto mock = std::make_shared<MockMappedMemory>(mmap_size);
+    auto parent = std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::MappedMemory>>>(mock->data() + parent_offset,
+                                                                                        mmap_size - parent_offset,
+                                                                                        mock);
+    auto child = std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(
+        parent->data() + child_offset,
+        child_size,
+        std::static_pointer_cast<ov::AlignedBuffer>(parent));
+
+    EXPECT_CALL(*mock, hint_prefetch_async(parent_offset + child_offset, child_size)).Times(1);
+    child->hint_prefetch();
+}
+
+TEST_F(SharedBufferTest, data_does_not_start_async_prefetch) {
+    constexpr size_t mmap_size = 256;
+
+    auto mock = std::make_shared<MockMappedMemory>(mmap_size);
+    auto buffer = std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::MappedMemory>>>(mock->data(), mmap_size, mock);
+
+    EXPECT_CALL(*mock, hint_prefetch_async(::testing::_, ::testing::_)).Times(0);
+    EXPECT_NE(buffer->data(), nullptr);
+    EXPECT_NE(buffer->data_as<char>(), nullptr);
+}
+
+TEST_F(SharedBufferTest, mutable_buffer_data_matches_shared_region) {
+    constexpr size_t mmap_size = 512;
+    constexpr size_t buf_offset = 100;
+    constexpr size_t buf_size = 200;
+
+    auto mock = std::make_shared<MockMappedMemory>(mmap_size);
+    auto buffer = std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::MappedMemory>>>(mock->data() + buf_offset,
+                                                                                        buf_size,
+                                                                                        mock);
+    EXPECT_EQ(buffer->data(), mock->data() + buf_offset);
+    EXPECT_EQ(buffer->size(), buf_size);
+    EXPECT_EQ(buffer->get_properties().offset, buf_offset);
+    EXPECT_EQ(buffer->get_id(), mock->get_id());
+}
+
+class MockBuffer final : public ov::util::IMutableBuffer {
+public:
+    explicit MockBuffer(size_t size, std::optional<uint64_t> id = std::nullopt, size_t offset = 0)
+        : m_data(size),
+          m_id(id) {
+        m_properties.offset = offset;
+    }
+
+    const std::byte* data() const noexcept override {
+        return m_data.data();
+    }
+    std::byte* data() noexcept override {
+        return m_data.data();
+    }
+    size_t size() const noexcept override {
+        return m_data.size();
+    }
+    const ov::util::MemoryProperties& get_properties() const noexcept override {
+        return m_properties;
+    }
+    std::optional<uint64_t> get_id() const noexcept override {
+        return m_id;
+    }
+
+    MOCK_METHOD(void, hint_evict, (), (noexcept, override));
+    MOCK_METHOD(ov::util::PrefetchToken, hint_prefetch, (), (noexcept, override));
+
+private:
+    std::vector<std::byte> m_data;
+    ov::util::MemoryProperties m_properties;
+    std::optional<uint64_t> m_id;
+};
+
+TEST_F(SharedBufferTest, common_buffer_with_mmap_evict_uses_own_region) {
+    constexpr size_t mmap_size = 1024;
+    constexpr size_t buf_offset = 128;
+    constexpr size_t buf_size = 256;
+
+    auto mock = std::make_shared<MockMappedMemory>(mmap_size);
+    auto buffer = std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::util::IBuffer>>>(mock->data() + buf_offset,
+                                                                                         buf_size,
+                                                                                         mock);
+
+    EXPECT_CALL(*mock, hint_evict_mock(buf_offset, buf_size)).Times(1);
+    buffer->hint_evict();
+}
+
+TEST_F(SharedBufferTest, common_buffer_with_mmap_prefetch_uses_own_region) {
+    constexpr size_t mmap_size = 1024;
+    constexpr size_t buf_offset = 128;
+    constexpr size_t buf_size = 256;
+
+    auto mock = std::make_shared<MockMappedMemory>(mmap_size);
+    auto buffer = std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::util::IBuffer>>>(mock->data() + buf_offset,
+                                                                                         buf_size,
+                                                                                         mock);
+
+    EXPECT_CALL(*mock, hint_prefetch_async(buf_offset, buf_size)).Times(1);
+    buffer->hint_prefetch();
+}
+
+TEST_F(SharedBufferTest, common_buffer_nested_shared_buffer_propagates_to_mmap) {
+    constexpr size_t mmap_size = 2048;
+    constexpr size_t parent_offset = 64;
+    constexpr size_t child_offset = 32;
+    constexpr size_t child_size = 128;
+
+    auto mock = std::make_shared<MockMappedMemory>(mmap_size);
+    auto parent = std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::MappedMemory>>>(mock->data() + parent_offset,
+                                                                                        mmap_size - parent_offset,
+                                                                                        mock);
+    auto child = std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::util::IBuffer>>>(parent->data() + child_offset,
+                                                                                        child_size,
+                                                                                        parent);
+
+    EXPECT_CALL(*mock, hint_evict_mock(parent_offset + child_offset, child_size)).Times(1);
+    EXPECT_CALL(*mock, hint_prefetch_async(parent_offset + child_offset, child_size)).Times(1);
+    child->hint_evict();
+    child->hint_prefetch();
+}
+
+TEST_F(SharedBufferTest, common_buffer_whole_range_uses_buffer_hints) {
+    constexpr size_t size = 128;
+
+    auto source = std::make_shared<MockBuffer>(size);
+    auto buffer = std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::util::IBuffer>>>(source->data(), size, source);
+
+    EXPECT_CALL(*source, hint_evict()).Times(1);
+    EXPECT_CALL(*source, hint_prefetch()).Times(1);
+    buffer->hint_evict();
+    buffer->hint_prefetch();
+}
+
+TEST_F(SharedBufferTest, common_buffer_sub_range_does_not_use_whole_buffer_hints) {
+    constexpr size_t size = 128;
+
+    auto source = std::make_shared<MockBuffer>(size);
+    auto buffer =
+        std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::util::IBuffer>>>(source->data() + 16, size / 2, source);
+
+    EXPECT_CALL(*source, hint_evict()).Times(0);
+    EXPECT_CALL(*source, hint_prefetch()).Times(0);
+    buffer->hint_evict();
+    buffer->hint_prefetch();
+}
+
+TEST_F(SharedBufferTest, common_buffer_keeps_source_id_and_offset) {
+    constexpr size_t source_offset = 64;
+    constexpr size_t region_offset = 16;
+
+    auto source = std::make_shared<MockBuffer>(128, 7, source_offset);
+    auto buffer = std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::util::IBuffer>>>(source->data() + region_offset,
+                                                                                         32,
+                                                                                         source);
+
+    EXPECT_EQ(buffer->get_id(), 7u);
+    EXPECT_EQ(buffer->get_properties().offset, source_offset + region_offset);
+}
+
+TEST_F(SharedBufferTest, common_buffer_whole_range_with_source_offset_uses_buffer_hints) {
+    constexpr size_t size = 128;
+
+    auto source = std::make_shared<MockBuffer>(size, 7, 64);
+    auto buffer = std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::util::IBuffer>>>(source->data(), size, source);
+
+    EXPECT_CALL(*source, hint_evict()).Times(1);
+    EXPECT_CALL(*source, hint_prefetch()).Times(1);
+    buffer->hint_evict();
+    buffer->hint_prefetch();
+}
+
+TEST_F(SharedBufferTest, writable_mmap_shared_buffer_has_no_id) {
+    auto mapped = ov::load_mmap_object(m_file_path, 0, ov::auto_size, ov::MmapMode::READ_WRITE);
+    ASSERT_FALSE(mapped->get_id().has_value());
+
+    auto buffer =
+        std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::MappedMemory>>>(mapped->data(), mapped->size(), mapped);
+    auto nested = std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::util::IBuffer>>>(buffer->data(), 8, buffer);
+
+    EXPECT_FALSE(buffer->get_id().has_value());
+    EXPECT_FALSE(nested->get_id().has_value());
+}
+
+TEST_F(SharedBufferTest, explicit_descriptor_id_is_kept) {
+    auto source = std::make_shared<ov::AlignedBuffer>(64);
+    auto buffer = std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::util::IBuffer>>>(
+        source->data(),
+        source->size(),
+        source,
+        ov::create_base_descriptor(42, 0, nullptr));
+
+    EXPECT_EQ(buffer->get_id(), 42u);
+}
+
+static std::vector<std::shared_ptr<ov::Node>> make_mapped_constants(const std::shared_ptr<MockMappedMemory>& mock,
+                                                                    size_t count,
+                                                                    size_t size) {
+    // hint_prefetch_async must return a handle PrefetchScheduler::acquire() can wait on without blocking.
+    ON_CALL(*mock, hint_prefetch_async(::testing::_, ::testing::_)).WillByDefault(::testing::Invoke([](auto, auto) {
+        std::promise<void> ready;
+        ready.set_value();
+        return ready.get_future().share();
+    }));
+    auto mapped =
+        std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::MappedMemory>>>(mock->data(), count * size, mock);
+    std::vector<std::shared_ptr<ov::Node>> ops;
+    for (size_t i = 0; i < count; ++i) {
+        auto buffer = std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(
+            mapped->get_ptr<char>() + i * size,
+            size,
+            std::static_pointer_cast<ov::AlignedBuffer>(mapped));
+        ops.push_back(std::make_shared<ov::op::v0::Constant>(ov::element::u8, ov::Shape{size}, buffer));
+    }
+    return ops;
+}
+
+TEST_F(SharedBufferTest, prefetch_scheduler_keeps_lookahead_window) {
+    constexpr size_t count = 4;
+    constexpr size_t size = 256;
+
+    auto mock = std::make_shared<MockMappedMemory>(count * size);
+    const auto ops = make_mapped_constants(mock, count, size);
+
+    {
+        // lookahead = 2: prefetch A, B; consume A, evict A, prefetch C; consume B, evict B, prefetch D; ...
+        ::testing::InSequence in_sequence;
+        EXPECT_CALL(*mock, hint_prefetch_async(0 * size, size));
+        EXPECT_CALL(*mock, hint_prefetch_async(1 * size, size));
+        EXPECT_CALL(*mock, hint_evict_mock(0 * size, size));
+        EXPECT_CALL(*mock, hint_prefetch_async(2 * size, size));
+        EXPECT_CALL(*mock, hint_evict_mock(1 * size, size));
+        EXPECT_CALL(*mock, hint_prefetch_async(3 * size, size));
+        EXPECT_CALL(*mock, hint_evict_mock(2 * size, size));
+        EXPECT_CALL(*mock, hint_evict_mock(3 * size, size));
+    }
+
+    ov::util::OrderedPrefetchScheduler scheduler(ops, 2, 0);
+    for (const auto& op : ops) {
+        scheduler.acquire(*op);
+        scheduler.release(*op);
+    }
+}
+
+TEST_F(SharedBufferTest, prefetch_scheduler_extends_lookahead_below_min_bytes) {
+    constexpr size_t count = 4;
+    constexpr size_t size = 256;
+
+    auto mock = std::make_shared<MockMappedMemory>(count * size);
+    const auto ops = make_mapped_constants(mock, count, size);
+
+    {
+        // lookahead = 2, min_bytes = 600: prefetch A, B, C (768 bytes); consume A, evict A, prefetch D; ...
+        ::testing::InSequence in_sequence;
+        EXPECT_CALL(*mock, hint_prefetch_async(0 * size, size));
+        EXPECT_CALL(*mock, hint_prefetch_async(1 * size, size));
+        EXPECT_CALL(*mock, hint_prefetch_async(2 * size, size));
+        EXPECT_CALL(*mock, hint_evict_mock(0 * size, size));
+        EXPECT_CALL(*mock, hint_prefetch_async(3 * size, size));
+        EXPECT_CALL(*mock, hint_evict_mock(1 * size, size));
+        EXPECT_CALL(*mock, hint_evict_mock(2 * size, size));
+        EXPECT_CALL(*mock, hint_evict_mock(3 * size, size));
+    }
+
+    ov::util::OrderedPrefetchScheduler scheduler(ops, 2, 600);
+    for (const auto& op : ops) {
+        scheduler.acquire(*op);
+        scheduler.release(*op);
+    }
+}
+
+TEST_F(SharedBufferTest, prefetch_scheduler_ignores_non_file_backed_constants_in_window) {
+    constexpr size_t count = 2;
+    constexpr size_t size = 256;
+
+    auto mock = std::make_shared<MockMappedMemory>(count * size);
+    const auto mapped_ops = make_mapped_constants(mock, count, size);
+    std::vector<std::shared_ptr<ov::Node>> ops{
+        std::make_shared<ov::op::v0::Constant>(ov::element::u8, ov::Shape{size}, std::vector<uint8_t>(size)),
+        std::make_shared<ov::op::v0::Constant>(ov::element::u8, ov::Shape{size}, std::vector<uint8_t>(size))};
+    ops.insert(ops.end(), mapped_ops.begin(), mapped_ops.end());
+
+    EXPECT_CALL(*mock, hint_prefetch_async(0 * size, size)).Times(1);
+    EXPECT_CALL(*mock, hint_prefetch_async(1 * size, size)).Times(1);
+
+    ov::util::OrderedPrefetchScheduler scheduler(ops, 2, 0);
+    ::testing::Mock::VerifyAndClearExpectations(mock.get());
+}
+
+TEST_F(SharedBufferTest, sequential_prefetch_scheduler_slides_window) {
+    constexpr size_t region_offset = 64;
+    auto mock = std::make_shared<MockMappedMemory>(1024);
+    const auto mapped = ov::make_tensor(ov::make_tensor(ov::element::u8, ov::Shape{1024}, mock));
+    {
+        // Region [64, 964) of the mapping, window = 200, step = 100; offsets below are relative to the mapping.
+        ::testing::InSequence in_sequence;
+        EXPECT_CALL(*mock, hint_prefetch_async(region_offset + 0, 100));
+        EXPECT_CALL(*mock, hint_prefetch_async(region_offset + 100, 100));
+        EXPECT_CALL(*mock, hint_prefetch_async(region_offset + 200, 100));
+        EXPECT_CALL(*mock, hint_prefetch_async(region_offset + 300, 100));
+        EXPECT_CALL(*mock, hint_prefetch_async(region_offset + 400, 100));
+        EXPECT_CALL(*mock, hint_prefetch_async(region_offset + 500, 100));
+        EXPECT_CALL(*mock, hint_evict_mock(region_offset + 0, 300));
+        EXPECT_CALL(*mock, hint_evict_mock(region_offset + 300, 600));
+    }
+
+    ov::util::SequentialPrefetchScheduler scheduler(ov::Tensor{mapped, {region_offset}, {region_offset + 900}},
+                                                    200,
+                                                    100);
+    scheduler.advance(0, 50);     // window reaches 250
+    scheduler.advance(50, 350);   // a large read extends the window past its end
+    scheduler.advance(350, 360);  // whole steps before 350 are evicted
+    scheduler.advance(900, 900);  // the end evicts the tail
+}
+
+TEST_F(SharedBufferTest, sequential_prefetch_scheduler_accepts_i8_tensor) {
+    auto mock = std::make_shared<MockMappedMemory>(1024);
+    const auto mapped = ov::make_tensor(ov::make_tensor(ov::element::i8, ov::Shape{1024}, mock));
+    EXPECT_CALL(*mock, hint_prefetch_async(0, 100));
+    EXPECT_CALL(*mock, hint_prefetch_async(100, 100));
+
+    ov::util::SequentialPrefetchScheduler scheduler(mapped, 200, 100);
+}
+
+TEST_F(SharedBufferTest, sequential_prefetch_scheduler_skips_non_byte_tensor) {
+    auto mock = std::make_shared<MockMappedMemory>(1024);
+    EXPECT_CALL(*mock, hint_prefetch_async(::testing::_, ::testing::_)).Times(0);
+    EXPECT_CALL(*mock, hint_evict_mock(::testing::_, ::testing::_)).Times(0);
+
+    for (const auto& [type, shape] :
+         {std::pair{ov::element::f32, ov::Shape{256}}, std::pair{ov::element::u8, ov::Shape{2, 512}}}) {
+        const auto mapped = ov::make_tensor(ov::make_tensor(type, shape, mock));
+        ov::util::SequentialPrefetchScheduler scheduler(mapped, 200, 100);
+        scheduler.advance(0, 1024);
+    }
 }
 }  // namespace ov::test

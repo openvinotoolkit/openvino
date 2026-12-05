@@ -13,7 +13,8 @@ namespace ov::frontend::gguf {
 void prepare_graph_inputs(TensorMap& values, GgufDecoder& decoder);
 void translate_node(const std::shared_ptr<GgufDecoder>& decoder,
                     std::shared_ptr<TensorMap>& values,
-                    const std::unordered_map<std::string, CreatorFunction>& translators);
+                    const std::unordered_map<std::string, CreatorFunction>& translators,
+                    const std::shared_ptr<ConstantCache>& constant_cache = {});
 
 class TranslateSession {
 public:
@@ -25,6 +26,8 @@ public:
     std::shared_ptr<Model> translate_graph(const frontend::InputModel::Ptr& input_model);
 
 private:
+    std::shared_ptr<Model> assemble_model(const std::shared_ptr<GgufDecoder>& decoder);
+    std::shared_ptr<Model> finalize_model(std::shared_ptr<Model> model, const GgufDecoder& decoder);
     std::shared_ptr<Model> apply_transformations(std::shared_ptr<Model> model);
     const frontend::InputModel::Ptr m_input_model;
     const std::unordered_map<std::string, CreatorFunction>& m_translator_map;
