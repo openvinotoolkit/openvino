@@ -29,6 +29,7 @@ using namespace CPUTestUtils;
 namespace ov {
 namespace test {
 
+namespace {
 enum class ConvType { Regular, Depthwise, Conv3D };
 inline std::ostream& operator<<(std::ostream& os, ConvType conv) {
     switch (conv) {
@@ -41,6 +42,7 @@ inline std::ostream& operator<<(std::ostream& os, ConvType conv) {
     }
     return os;
 }
+}  // namespace
 
 struct QuantizationParams {
     std::vector<std::vector<float>> inputIntervals;   // quantize intervals before convolution
