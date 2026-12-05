@@ -299,8 +299,8 @@ struct tensor_key {
     }
     constexpr bool valid() const noexcept { return (raw >> 32) != 0; }
     constexpr uint32_t uid() const noexcept { return static_cast<uint32_t>(raw >> 32); }
-    constexpr tensor_space space() const noexcept { return static_cast<tensor_space>((raw >> 16) & 0xFFFFu); }
-    constexpr uint16_t port() const noexcept { return static_cast<uint16_t>(raw & 0xFFFFu); }
+    constexpr tensor_space space() const noexcept { return static_cast<tensor_space>((raw >> 16) & 0xFFFFU); }
+    constexpr uint16_t port() const noexcept { return static_cast<uint16_t>(raw & 0xFFFFU); }
 
     friend constexpr bool operator==(tensor_key a, tensor_key b) noexcept { return a.raw == b.raw; }
     friend constexpr bool operator!=(tensor_key a, tensor_key b) noexcept { return a.raw != b.raw; }

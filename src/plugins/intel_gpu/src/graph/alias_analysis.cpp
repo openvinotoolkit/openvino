@@ -347,7 +347,7 @@ alias_analysis alias_analysis::build(const program& p, const decision_source& sr
 
         // slot of an in-place concat: the consumer is the holder (allocator), this node is a region of it.
         for (const auto* u : n.get_users()) {
-            if (!(u->is_type<concatenation>() && u->can_be_optimized())) {
+            if (!u->is_type<concatenation>() || !u->can_be_optimized()) {
                 continue;
             }
             auto h = idx_of.find(u);
@@ -492,7 +492,7 @@ alias_analysis alias_analysis::build(const program& p, const decision_source& sr
             }
             // N13: the writer output must have exactly the layout (padding included) of the overwritten tensor
             const bool layouts_ok = h.writer->is_all_valid_output_layouts() && dep.first->is_all_valid_output_layouts() &&
-                                    h.writer->get_output_layouts().size() > 0 && dep.first->get_output_layouts().size() > static_cast<size_t>(std::max(0, dep.second)) &&
+                                    !h.writer->get_output_layouts().empty() && dep.first->get_output_layouts().size() > static_cast<size_t>(std::max(0, dep.second)) &&
                                     h.writer->get_output_layouts()[0] == dep.first->get_output_layouts()[static_cast<size_t>(std::max(0, dep.second))];
             if (!layouts_ok) {
                 res.m_rejected_hypotheticals.push_back(h.writer);
@@ -534,7 +534,7 @@ alias_analysis alias_analysis::build(const program& p, const decision_source& sr
         return cpu_cache[node_idx];
     };
     auto cpu_bits = [](int8_t s) -> uint32_t {
-        return s == cpu_sure ? fb_cpu_impl : s == cpu_maybe ? fb_maybe_cpu : 0u;
+        return s == cpu_sure ? fb_cpu_impl : s == cpu_maybe ? fb_maybe_cpu : 0U;
     };
     auto tensor_bytes = [&](size_t t, bool& known) -> size_t {
         const program_node& n = *nodes[tensor_node[t]];
@@ -660,7 +660,7 @@ alias_analysis alias_analysis::build(const program& p, const decision_source& sr
             const int32_t port = static_cast<int32_t>(t - base[ni]);
             for (const auto* u : n.get_users()) {
                 auto ui = idx_of.find(u);
-                if (ui == idx_of.end() || member_nodes.count(ui->second)) {
+                if (ui == idx_of.end() || (member_nodes.count(ui->second) != 0u)) {
                     continue;
                 }
                 bool reads = false;
@@ -1306,7 +1306,7 @@ storage_graph storage_graph::build(const program& p, const mutable_alias_graph& 
         return cpu_cache[ni];
     };
     auto cpu_bits = [](int8_t s) -> uint32_t {
-        return s == cpu_sure ? fb_cpu_impl : s == cpu_maybe ? fb_maybe_cpu : 0u;
+        return s == cpu_sure ? fb_cpu_impl : s == cpu_maybe ? fb_maybe_cpu : 0U;
     };
     auto tensor_bytes = [&](size_t t, bool& known) -> size_t {
         const program_node& n = *nodes[tensor_node[t]];
@@ -1749,7 +1749,7 @@ void storage_graph::build_pool_tables() {
         if (const auto pos = m_axis.position(n)) {
             a.lo = std::min<int64_t>(a.lo, *pos);
             a.hi = std::max<int64_t>(a.hi, *pos);
-        } else if (!(n.is_type<data>() || n.is_constant())) {
+        } else if (!n.is_type<data>() && !n.is_constant()) {
             a.known = false;
         }
         if (is_user_visible_tensor(n, port)) {

@@ -91,7 +91,7 @@ std::string non_max_suppression_inst::to_string(non_max_suppression_node const& 
 // -----------------------------------------------
 template <>
 void primitive_type_base<non_max_suppression_gather>::propose_inplace_bindings(program_node& node) const {
-    const size_t n_ports = std::min<size_t>(std::min<size_t>(3u, node.get_outputs_count()), node.get_dependencies().size());
+    const size_t n_ports = std::min<size_t>(std::min<size_t>(3U, node.get_outputs_count()), node.get_dependencies().size());
     for (size_t k = 0; k < n_ports; ++k) {
         if (!node.is_output()) {
             inplace_proposal_guard::propose_view(node,

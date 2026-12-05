@@ -19,8 +19,8 @@ BASE=${1:?baseline binary}; NEW=${2:?new binary}; W=${3:-/tmp/l31}
 rm -rf "$W"; mkdir -p "$W/base" "$W/new"
 OV_GPU_L31_DUMP_DIR="$W/base" "$BASE" --gtest_also_run_disabled_tests --gtest_filter='l31_dump.DISABLED_corpus' > "$W/base.log" 2>&1 || { echo "baseline run failed, see $W/base.log"; exit 2; }
 OV_GPU_L31_DUMP_DIR="$W/new"  "$NEW"  --gtest_also_run_disabled_tests --gtest_filter='l31_dump.DISABLED_corpus' > "$W/new.log" 2>&1  || { echo "new run failed, see $W/new.log"; exit 2; }
-n=$(ls "$W/base" | wc -l)
-echo "files per side: $n (base) $(ls "$W/new" | wc -l) (new)"
+n=$(find "$W/base" -mindepth 1 -maxdepth 1 | wc -l)
+echo "files per side: $n (base) $(find "$W/new" -mindepth 1 -maxdepth 1 | wc -l) (new)"
 if diff -r "$W/base" "$W/new" > "$W/diff.txt"; then
   echo "L31 PASS: all $n dump files are byte identical"
 else

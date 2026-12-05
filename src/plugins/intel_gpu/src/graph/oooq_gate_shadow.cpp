@@ -351,7 +351,7 @@ oooq_gate_shadow_report oooq_gate_shadow::compute(const program& p, const snapsh
         const auto pos = axis.position(n);
         if (!pos) {
             l.unknown = true;
-        } else if (!(n.can_be_optimized() && !n.is_dynamic()) && !n.is_type<input_layout>()) {
+        } else if ((!n.can_be_optimized() || n.is_dynamic()) && !n.is_type<input_layout>()) {
             l.iv.emplace_back(*pos, *pos);   // internal buffers: [n, n]
         }
         if (l.conservative) {

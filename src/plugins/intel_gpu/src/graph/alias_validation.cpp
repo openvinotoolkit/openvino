@@ -915,7 +915,7 @@ std::string inplace_conflict_report::summary() const {
        << " unsafe_all_witnesses_cbo=" << unsafe_all_witnesses_cbo;
     for (const auto& kv : downgrade_bits) {
         int bit = 0;
-        while (bit < 31 && !((kv.first >> bit) & 1u)) {
+        while (bit < 31 && !((kv.first >> bit) & 1U)) {
             ++bit;
         }
         os << " bit" << bit << "=" << kv.second;

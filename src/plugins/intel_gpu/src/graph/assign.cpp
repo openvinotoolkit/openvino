@@ -19,7 +19,7 @@ void primitive_type_base<assign>::propose_inplace_bindings(program_node& node) c
 template <>
 std::vector<input_write_effect> primitive_type_base<assign>::get_input_write_effects(const program_node& node) const {
     if (!node.get_dependencies().empty()) {
-        return {{0u, write_effect_kind::persistent_var_write, false}};
+        return {{0U, write_effect_kind::persistent_var_write, false}};
     }
     return {};
 }

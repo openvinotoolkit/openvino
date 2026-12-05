@@ -137,10 +137,10 @@ TEST_F(assert_fixture, A4_subbuffer_release_does_not_touch_parent) {
     const layout big = flat(64);
     auto parent = get(pool, big, 1, &ra);
     ASSERT_EQ(pool.user_count(0), 1u);
-    const layout small = flat(16);
+    const layout small_l = flat(16);
     const size_t offset = 256;  // > 0 and aligned
-    ASSERT_LE(offset + small.bytes_count(), parent->size());
-    auto sub = eng.create_subbuffer(*parent, small, offset);
+    ASSERT_LE(offset + small_l.bytes_count(), parent->size());
+    auto sub = eng.create_subbuffer(*parent, small_l, offset);
     ASSERT_NE(sub, nullptr);
     // precondition of A4(ii): the sub-buffer shares the tracker of its parent (the pool index finds the parent record) but is not the same buffer
     ASSERT_NE(parent->get_mem_tracker(), nullptr);
@@ -184,8 +184,8 @@ TEST_F(assert_fixture, SF_A4_legacy_record_subbuffer_release_is_not_an_error) {
     const layout big = flat(64);
     auto parent = get(pool, big, 1, nullptr);
     ASSERT_EQ(pool.user_count(0), 1u);
-    const layout small = flat(16);
-    auto sub = eng.create_subbuffer(*parent, small, 256);
+    const layout small_l = flat(16);
+    auto sub = eng.create_subbuffer(*parent, small_l, 256);
     ASSERT_NE(sub, nullptr);
     ASSERT_EQ(sub->get_mem_tracker(), parent->get_mem_tracker());
     ASSERT_FALSE(eng.is_the_same_buffer(*sub, *parent));

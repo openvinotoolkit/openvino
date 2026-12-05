@@ -156,8 +156,9 @@ void permute_inst::update_output_memory() {
 
     GPU_DEBUG_TRACE_DETAIL << id() << " : update_output_memory with mem of input " << get_node().get_dependency(0).id()
                            << " : " << input_memory_ptr()->buffer_ptr() << std::endl;
-    if (_outputs.empty())
+    if (_outputs.empty()) {
         _outputs.resize(1);
+}
     bind_output_alias_of_input(0, 0, _impl_params->get_output_layout());
     _mem_allocated = false;
 }

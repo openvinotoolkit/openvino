@@ -196,7 +196,7 @@ std::string crop_inst::to_string(crop_node const& node) {
 // (primitive_inst.cpp fills the unbound output), so allocate_output() must not create a block that would linger until then. Same condition as the
 // construction-time update_output_memory() call below.
 crop_inst::typed_primitive_inst(network& network, crop_node const& node)
-    : parent(network, node, !(!node.is_dynamic() && node.can_be_optimized()) && do_allocate_memory(node)) {
+    : parent(network, node, (node.is_dynamic() || !node.can_be_optimized()) && do_allocate_memory(node)) {
     const auto& ref_in_sizes = argument->reference_input;
     const auto in_layout = node.get_input_layout();
     const auto& offsets = argument->offsets;

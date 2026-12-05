@@ -17,7 +17,7 @@ namespace cldnn {
 template <>
 std::vector<input_write_effect> primitive_type_base<paged_causal_conv1d>::get_input_write_effects(const program_node& node) const {
     if (node.get_dependencies().size() > 1) {
-        return {{1u, write_effect_kind::paged_cache_update, false}};
+        return {{1U, write_effect_kind::paged_cache_update, false}};
     }
     return {};
 }

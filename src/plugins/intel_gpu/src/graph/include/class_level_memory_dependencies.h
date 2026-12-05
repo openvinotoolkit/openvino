@@ -32,28 +32,28 @@ namespace cldnn {
 namespace class_level {
 
 enum pool_reject : uint32_t {
-    rj_program_level = 1u << 0,      // L1-0: switch off / out_of_order / internal / body / memory pool disabled
-    rj_placement = 1u << 1,          // L1-1: class placement is not POOL (fallback or domain reasons)
-    rj_root_kind = 1u << 2,          // L1-2: root is not an in-place concat holder on port 0
-    rj_root_not_shareable = 1u << 3, // L1-3: root can_share_buffer()==false (defect B marking) or is an output
-    rj_member_kind = 1u << 4,        // L1-4: a member is not a plain slot / view of the class
-    rj_dynamic = 1u << 5,            // L1-5: dynamic or runtime skippable member, dynamic reader
-    rj_no_mempool = 1u << 6,         // L1-6: member does not use the memory pool
-    rj_multi_output = 1u << 7,       // L1-7: multi output member or member on a port != 0
-    rj_reused_eltw = 1u << 8,        // L1-8: oneDNN in-place writer in the class or writing into a class tensor
-    rj_ambiguous_uid = 1u << 9,      // L1-9: uid shared by several nodes
-    rj_external_root = 1u << 10,     // L1-10: member is an external buffer root
-    rj_shape_of_reader = 1u << 11,   // L1-11: reader in a shape_of subgraph
-    rj_duplicate_root_dep = 1u << 12, // L1-12: the same producer node feeds the root on several edges (any port); one slot cannot hold both
-    rj_holder_padding = 1u << 13,    // L1-13 (P1-B-D): dynamic holder or slot predecessor carries padding or a blocked format
-    rj_mixed_dynamic = 1u << 14,     // L1-5d (P1-B-D): static member or reader in a dynamic holder class
+    rj_program_level = 1U << 0,      // L1-0: switch off / out_of_order / internal / body / memory pool disabled
+    rj_placement = 1U << 1,          // L1-1: class placement is not POOL (fallback or domain reasons)
+    rj_root_kind = 1U << 2,          // L1-2: root is not an in-place concat holder on port 0
+    rj_root_not_shareable = 1U << 3, // L1-3: root can_share_buffer()==false (defect B marking) or is an output
+    rj_member_kind = 1U << 4,        // L1-4: a member is not a plain slot / view of the class
+    rj_dynamic = 1U << 5,            // L1-5: dynamic or runtime skippable member, dynamic reader
+    rj_no_mempool = 1U << 6,         // L1-6: member does not use the memory pool
+    rj_multi_output = 1U << 7,       // L1-7: multi output member or member on a port != 0
+    rj_reused_eltw = 1U << 8,        // L1-8: oneDNN in-place writer in the class or writing into a class tensor
+    rj_ambiguous_uid = 1U << 9,      // L1-9: uid shared by several nodes
+    rj_external_root = 1U << 10,     // L1-10: member is an external buffer root
+    rj_shape_of_reader = 1U << 11,   // L1-11: reader in a shape_of subgraph
+    rj_duplicate_root_dep = 1U << 12, // L1-12: the same producer node feeds the root on several edges (any port); one slot cannot hold both
+    rj_holder_padding = 1U << 13,    // L1-13 (P1-B-D): dynamic holder or slot predecessor carries padding or a blocked format
+    rj_mixed_dynamic = 1U << 14,     // L1-5d (P1-B-D): static member or reader in a dynamic holder class
     // P1-C (sum classes, design 18 section 3.5)
-    rj_sum_provenance = 1u << 15,    // L1S-3p: the basic_memory_dependencies marks of the writers do not form a single owner chain rooted at the class root
-    rj_sum_writer = 1u << 16,        // L1S-8: a writer is not a plain static frozen in-place sum writer (flags / layout / frozen entry)
-    rj_sum_root_padded = 1u << 17,   // L1S-12: the root layout carries padding and kAdmitPaddedSumRoot is false
+    rj_sum_provenance = 1U << 15,    // L1S-3p: the basic_memory_dependencies marks of the writers do not form a single owner chain rooted at the class root
+    rj_sum_writer = 1U << 16,        // L1S-8: a writer is not a plain static frozen in-place sum writer (flags / layout / frozen entry)
+    rj_sum_root_padded = 1U << 17,   // L1S-12: the root layout carries padding and kAdmitPaddedSumRoot is false
     // UIA-3b (memory_optimization_mode=unified_pool)
-    rj_needs_interval_protection = 1u << 18,   // C11: static holder + dynamic reader, or a class with a mul: unconditionally LEGACY until UIA-4
-    rj_storage_class = 1u << 19,               // storage_graph missing / root without a storage class / storage placement is not POOL
+    rj_needs_interval_protection = 1U << 18,   // C11: static holder + dynamic reader, or a class with a mul: unconditionally LEGACY until UIA-4
+    rj_storage_class = 1U << 19,               // storage_graph missing / root without a storage class / storage placement is not POOL
 };
 
 // UIA-3b: memory_optimization_mode=unified_pool enables the class-level pool identity (the mode itself is the only selector).
@@ -72,7 +72,7 @@ bool output_domain_promotable(const program& p, placement pl, uint32_t fallback,
 
 uint32_t unified_storage_gate(const program& p, const program_node* root, uint16_t root_port);
 
-std::string to_string(uint32_t reject_mask);
+std::string to_string(uint32_t m);
 
 // L1: 0 if the class is admitted. uid_is_ambiguous is injectable (alias_analysis::uid_is_ambiguous in production).
 // S-B4-2: a thin wrapper of class_admission_reject_mask(..., admission_view::holder) (declared below); the mask is bit identical to the pre-merge function.

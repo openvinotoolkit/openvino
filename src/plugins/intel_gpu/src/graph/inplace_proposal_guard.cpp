@@ -238,7 +238,7 @@ bool inplace_proposal_guard::propose_view(program_node& node,
             return false;
         }
         const auto& cur = node.get_port_binding(port);
-        if (!cur.is_own_storage() && !(cur.relation == alias_relation::view && cur.anchor == provider_anchor::none)) {
+        if (!cur.is_own_storage() && (cur.relation != alias_relation::view || cur.anchor != provider_anchor::none)) {
             return false;
         }
         port_binding_spec spec;

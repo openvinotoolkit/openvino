@@ -303,8 +303,8 @@ void Graph::build(std::shared_ptr<cldnn::program> program) {
     }
     program->prepare_tensor_conversions(conversion_keys);
 
-    std::string dry_run_path = GPU_DEBUG_VALUE_OR(m_config.get_dry_run_path(), "");
-    std::string dump_graphs_path = GPU_DEBUG_VALUE_OR(m_config.get_dump_graphs_path(), "");
+    std::string dry_run_path;
+    std::string dump_graphs_path;
     GPU_DEBUG_IF(!dry_run_path.empty()) {
         ov::pass::Serialize(dry_run_path, "").run_on_model(get_runtime_model());
         exit(0);

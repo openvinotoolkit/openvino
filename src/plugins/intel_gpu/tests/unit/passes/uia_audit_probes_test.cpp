@@ -526,20 +526,20 @@ void padded_pool_z_case(engine& eng, format fmt, int64_t feature) {
     ExecutionConfig cfg = probe_cfg(eng, true, false);
     memory_pool pool(eng, cfg);
     const padding pad(std::vector<ov::Dimension::value_type>{0, 0, 1, 1, 1}, std::vector<ov::Dimension::value_type>{0, 0, 1, 1, 1});
-    const layout small{ov::PartialShape{1, feature, 2, 8, 8}, data_types::f32, fmt, pad};
-    const layout big{ov::PartialShape{1, feature, 4, 8, 8}, data_types::f32, fmt, pad};
-    ASSERT_GT(big.bytes_count(), small.bytes_count());
+    const layout small_l{ov::PartialShape{1, feature, 2, 8, 8}, data_types::f32, fmt, pad};
+    const layout big_l{ov::PartialShape{1, feature, 4, 8, 8}, data_types::f32, fmt, pad};
+    ASSERT_GT(big_l.bytes_count(), small_l.bytes_count());
     memory_restricter<uint32_t> none;
-    auto m1 = pool.get_memory(small, "small", /*uid*/ 1, /*net*/ 0, none, allocation_type::usm_device, true, false);
-    auto m2 = pool.get_memory(big, "big", /*uid*/ 2, 0, none, allocation_type::usm_device, true, false);
+    auto m1 = pool.get_memory(small_l, "small_l", /*uid*/ 1, /*net*/ 0, none, allocation_type::usm_device, true, false);
+    auto m2 = pool.get_memory(big_l, "big_l", /*uid*/ 2, 0, none, allocation_type::usm_device, true, false);
     ASSERT_NE(m1, nullptr);
     ASSERT_NE(m2, nullptr);
-    std::cout << "[NEW-1] fmt=" << fmt.to_string() << " small.bytes=" << small.bytes_count() << " big.bytes=" << big.bytes_count()
+    std::cout << "[NEW-1] fmt=" << fmt.to_string() << " small_l.bytes=" << small_l.bytes_count() << " big_l.bytes=" << big_l.bytes_count()
               << " m1.size=" << m1->size() << " m2.size=" << m2->size() << " same_buffer=" << eng.is_the_same_buffer(*m1, *m2) << std::endl;
     // m2 may be a reinterpret view whose size() simply reports the requested layout: the capacity is that of the buffer it was cut from (m1, allocated first)
     const bool same = eng.is_the_same_buffer(*m1, *m2);
     const size_t capacity = same ? m1->size() : m2->size();
-    EXPECT_GE(capacity, big.bytes_count()) << "the z=4 request was served by the z=" << (same ? "2" : "4") << " block: capacity " << capacity << " < requested " << big.bytes_count();
+    EXPECT_GE(capacity, big_l.bytes_count()) << "the z=4 request was served by the z=" << (same ? "2" : "4") << " block: capacity " << capacity << " < requested " << big_l.bytes_count();
 }
 }  // namespace
 

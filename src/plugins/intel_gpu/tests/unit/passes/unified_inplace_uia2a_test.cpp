@@ -126,7 +126,7 @@ memory::ptr make_f32_mem(engine& eng, const layout& l, float start = 1.0f, float
     return m;
 }
 
-memory::ptr make_f16_mem(engine& eng, const layout& l, float start = 0.5f, float step = 0.0625f) {
+[[maybe_unused]] memory::ptr make_f16_mem(engine& eng, const layout& l, float start = 0.5f, float step = 0.0625f) {
     auto m = eng.allocate_memory(l);
     {
         cldnn::mem_lock<ov::float16, mem_lock_type::write> lk(m, get_test_stream());

@@ -594,8 +594,8 @@ probe_spec nms_gather_spec() {
         const data_types dts[3] = {data_types::i32, data_types::f32, data_types::i32};
         for (size_t k = 0; k < 3; ++k) {
             const std::string s = "g" + std::to_string(k);
-            t.add(reorder(s + "_a", input_info("nms_gather", k), format::bfyx, data_types::f32));
-            t.add(reorder(s + "_b", input_info("nms_gather", k), format::bfyx, dts[k]));
+            t.add(reorder(s + "_a", input_info("nms_gather", static_cast<int>(k)), format::bfyx, data_types::f32));
+            t.add(reorder(s + "_b", input_info("nms_gather", static_cast<int>(k)), format::bfyx, dts[k]));
         }
         t.add(input_layout("zin", layout{ov::PartialShape::dynamic(3), data_types::f32, format::bfyx}));
         t.add(activation("Z", input_info("zin"), activation_func::abs));
@@ -644,8 +644,8 @@ probe_spec moe_reshape_spec() {
                                    input_info("moe_mask_gen", 3), input_info("moe_mask_gen", 4)));
         for (size_t k = 0; k < 4; ++k) {
             const std::string s = "m" + std::to_string(k);
-            t.add(reorder(s + "_a", input_info("moe_mask_gen_reshape", k), format::bfyx, data_types::f32));
-            t.add(reorder(s + "_b", input_info("moe_mask_gen_reshape", k), format::bfyx, data_types::f16));
+            t.add(reorder(s + "_a", input_info("moe_mask_gen_reshape", static_cast<int>(k)), format::bfyx, data_types::f32));
+            t.add(reorder(s + "_b", input_info("moe_mask_gen_reshape", static_cast<int>(k)), format::bfyx, data_types::f16));
         }
         t.add(reorder("n_used", input_info("moe_mask_gen", 4), format::bfyx, data_types::f32));
         t.add(input_layout("zin", layout{ov::PartialShape::dynamic(3), data_types::f32, format::bfyx}));
@@ -673,7 +673,7 @@ probe_spec moe_reshape_spec() {
 }
 
 // ---- dynamic_quantize (only output 0 re-points to the input; skipped when batch <= dynamic_quantization_threshold, FC-only users) ----
-probe_spec dyn_quan_spec() {
+[[maybe_unused]] probe_spec dyn_quan_spec() {
     probe_spec ps;
     ps.name = "dynamic_quantize";
     ps.make = [] {

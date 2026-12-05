@@ -64,7 +64,7 @@ class_lifetimes class_lifetimes::build(const program& p, const alias_analysis& a
     lt.m_axis = axis;
     const auto& classes = aa.classes();
     lt.m_intervals.assign(classes.size(), class_interval{});
-    lt.m_masks.assign(classes.size(), 0u);
+    lt.m_masks.assign(classes.size(), 0U);
     lt.m_cpu_only.assign(classes.size(), 0);
     lt.m_allocators.assign(classes.size(), {});
 
@@ -130,7 +130,7 @@ class_lifetimes class_lifetimes::build(const program& p, const alias_analysis& a
         // ---- eligibility ----
         if (c.has_fallback()) {
             mask |= li_fallback;
-            lt.m_cpu_only[ci] = (c.fallback & ~static_cast<uint32_t>(fb_cpu_impl | fb_maybe_cpu)) == 0;
+            lt.m_cpu_only[ci] = static_cast<value_type>((c.fallback & ~static_cast<uint32_t>(fb_cpu_impl | fb_maybe_cpu)) == 0);
         }
         if (c.domain & dm_external_root) {
             mask |= li_external;
@@ -191,7 +191,7 @@ class_lifetimes class_lifetimes::build(const program& p, const alias_analysis& a
     return lt;
 }
 
-class_lifetimes class_lifetimes::from_storage_graph(const program&, const storage_graph& sg) {
+class_lifetimes class_lifetimes::from_storage_graph(const program& /*unused*/, const storage_graph& sg) {
     class_lifetimes lt;
     lt.m_sg = &sg;
     lt.m_axis = sg.axis();

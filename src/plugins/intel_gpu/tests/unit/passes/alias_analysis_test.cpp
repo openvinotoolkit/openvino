@@ -342,7 +342,7 @@ std::set<std::string> non_shareable_set(program& prog) {
 
 // Defect B transition against HEAD: H = flags before bmd (pbf, defaults) + the HEAD sum walk; F = flags after the full PMD.
 // Asserts H subset of F and F \ H == expected, every node of F \ H being a static cbo non-rs node (bypasses the pool anyway).
-void expect_defect_b_flag_diff(engine& eng, const topology& t, const ExecutionConfig& cfg, const std::set<std::string>& expected, const std::string& tag) {
+[[maybe_unused]] void expect_defect_b_flag_diff(engine& eng, const topology& t, const ExecutionConfig& cfg, const std::set<std::string>& expected, const std::string& tag) {
     auto base = build_to_pmd(eng, t, cfg, pmd_mode::none);
     std::set<std::string> head = non_shareable_set(*base);
     for (const auto& id : head_sum_marks(*base)) {

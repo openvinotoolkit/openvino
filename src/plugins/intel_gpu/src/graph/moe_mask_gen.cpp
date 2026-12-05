@@ -72,7 +72,7 @@ moe_mask_gen_inst::typed_primitive_inst(network& network, moe_mask_gen_node cons
 
 template <>
 void primitive_type_base<moe_mask_gen_reshape>::propose_inplace_bindings(program_node& node) const {
-    const size_t n_ports = std::min<size_t>(std::min<size_t>(4u, node.get_outputs_count()), node.get_dependencies().size());
+    const size_t n_ports = std::min<size_t>(std::min<size_t>(4U, node.get_outputs_count()), node.get_dependencies().size());
     for (size_t k = 0; k < n_ports; ++k) {
         if (!node.is_output()) {
             inplace_proposal_guard::propose_view(node,
@@ -161,8 +161,9 @@ void moe_mask_gen_reshape_inst::update_output_memory() {
         }
     }
     // port k borrows dependency k; every port returns its owned pool block (flag still set) before the flag is cleared
-    if (_outputs.size() < 4)
+    if (_outputs.size() < 4) {
         _outputs.resize(4);
+}
     for (size_t i = 0; i < 4; ++i) {
         bind_output_alias_of_input(i, i, _impl_params->get_output_layout(i));
     }

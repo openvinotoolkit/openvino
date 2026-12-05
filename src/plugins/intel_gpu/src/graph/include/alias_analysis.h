@@ -54,25 +54,25 @@ enum class alias_role : uint8_t { allocator, zero_alloc_member, may_allocate_mem
 
 // Bit mask. A class with any fallback reason must keep the LEGACY (per-node) allocation behaviour.
 enum fallback_reason : uint32_t {
-    fb_oooq = 1u << 0,
-    fb_cpu_impl = 1u << 1,
-    fb_maybe_cpu = 1u << 2,
-    fb_shape_of = 1u << 3,
-    fb_body_ctrl_flow = 1u << 4,
-    fb_internal_net = 1u << 5,
-    fb_role_conflict = 1u << 6,       // multi allocator / opaque (lora) / member bytes above root bytes / pred that is itself a view
-    fb_nonzero_port_root = 1u << 7,   // temporary until P1-M2
-    fb_war_unsafe = 1u << 8,          // reserved for Phase 1a
-    fb_war_unknown = 1u << 9,         // reserved for Phase 1a
-    fb_unknown_size = 1u << 10,       // reserved for the dynamic route
-    fb_needs_interval_protection = 1u << 11,  // UIA-3b/4 C11: mixed static-holder+dynamic-reader or mul class before interval pool
+    fb_oooq = 1U << 0,
+    fb_cpu_impl = 1U << 1,
+    fb_maybe_cpu = 1U << 2,
+    fb_shape_of = 1U << 3,
+    fb_body_ctrl_flow = 1U << 4,
+    fb_internal_net = 1U << 5,
+    fb_role_conflict = 1U << 6,       // multi allocator / opaque (lora) / member bytes above root bytes / pred that is itself a view
+    fb_nonzero_port_root = 1U << 7,   // temporary until P1-M2
+    fb_war_unsafe = 1U << 8,          // reserved for Phase 1a
+    fb_war_unknown = 1U << 9,         // reserved for Phase 1a
+    fb_unknown_size = 1U << 10,       // reserved for the dynamic route
+    fb_needs_interval_protection = 1U << 11,  // UIA-3b/4 C11: mixed static-holder+dynamic-reader or mul class before interval pool
 };
 
 // Bit mask. Domain reasons do not make the class unusable, they only say where its allocation lives.
 enum domain_reason : uint32_t {
-    dm_external_root = 1u << 0,
-    dm_persistent = 1u << 1,   // kv / variable / read_value / assign
-    dm_user_output = 1u << 2,
+    dm_external_root = 1U << 0,
+    dm_persistent = 1U << 1,   // kv / variable / read_value / assign
+    dm_user_output = 1U << 2,
 };
 
 enum class placement : uint8_t { LEGACY, EXTERNAL, STATE, OUTPUT_DOMAIN, POOL /* Phase 4s: ARENA */ };

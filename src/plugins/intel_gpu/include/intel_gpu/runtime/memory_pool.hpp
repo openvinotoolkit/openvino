@@ -382,13 +382,13 @@ class memory_pool {
     // Conflict of a request with the users of a block: same uid, restriction hit, and (UIA-4, request != nullptr) same storage class or overlapping
     // intervals (an invalid interval of either side is [0, inf)).
     // `mixed` (optional out) is set when a legacy (null) request meets a user that was inserted by a unified request (A1b); that case is a conflict.
-    static bool has_conflict(const memory_set&,
-                             const memory_restricter<uint32_t>&,
+    static bool has_conflict(const memory_set& /*mem_cand*/,
+                             const memory_restricter<uint32_t>& /*restrictions*/,
                              size_t req_uid = 0,
                              const pool_request* req = nullptr,
                              bool* mixed = nullptr);
     // has_conflict plus the A1b diagnostics (Debug throws, Release counts once per scan through `mixed_seen`).
-    bool check_conflict(const memory_set&, const memory_restricter<uint32_t>&, size_t req_uid, const pool_request* req, bool& mixed_seen);
+    bool check_conflict(const memory_set& /*users*/, const memory_restricter<uint32_t>& /*restrictions*/, size_t req_uid, const pool_request* req, bool& mixed_seen);
 
     using non_padded_pool_t = std::multimap<uint64_t, memory_record>;
     using padded_pool_t = std::map<layout, std::list<memory_record>, padded_pool_comparer>;
@@ -494,7 +494,7 @@ public:
 #endif  // GPU_DEBUG_CONFIG
 
     void dump(uint32_t id, int64_t iter, std::string dump_dir_path = "");
-    size_t get_total_mem_pool_size(allocation_type type) const;
+    static size_t get_total_mem_pool_size(allocation_type type) ;
 
 private:
     void dump_to_screen(uint32_t id, int64_t iter);

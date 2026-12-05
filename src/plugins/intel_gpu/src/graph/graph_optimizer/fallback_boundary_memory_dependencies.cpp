@@ -238,7 +238,7 @@ bool solve(const graph& g, const blocked_fn& blocked, solution& sol, solve_stats
     std::vector<uint64_t> qmask(W, 0);  // y has an expansion for some x: can_be_optimized or a reused eltwise dependency
     std::vector<uint8_t> qy(n, 0);
     for (size_t y = 0; y < n; ++y) {
-        qy[y] = g.cbo[y] || g.reused[y] >= 0;
+        qy[y] = (static_cast<value_type>(g.cbo[y] != 0u) || g.reused[y] >= 0);
         if (qy[y]) {
             qmask[y >> 6] |= bit_of(static_cast<unsigned>(y));
         }
@@ -251,10 +251,10 @@ bool solve(const graph& g, const blocked_fn& blocked, solution& sol, solve_stats
         }
     }
     auto cond1 = [&](unsigned x, unsigned y) {
-        return (!g.cbo[y] || !g.rs[y]) && ((g.cbo[x] && !g.rs[x]) || !g.cbo[y]);
+        return ((g.cbo[y] == 0u) || (g.rs[y] == 0u)) && (((g.cbo[x] != 0u) && (g.rs[x] == 0u)) || (g.cbo[y] == 0u));
     };
     auto apply = [&](unsigned x, unsigned y) {
-        const bool all = (g.concat_cbo_rs[x] && std::binary_search(kdeps[x].begin(), kdeps[x].end(), y)) || !cond1(x, y);
+        const bool all = ((g.concat_cbo_rs[x] != 0u) && std::binary_search(kdeps[x].begin(), kdeps[x].end(), y)) || !cond1(x, y);
         const int32_t ru = g.reused[y];
         if (!all && ru < 0) {
             return;
@@ -389,8 +389,8 @@ public:
                 why = "program contains lora (lossy memoization, design 29 lemma E)";
                 return false;
             }
-            mempool[i] = nd.may_use_mempool();
-            elig[i] = m_sg.interval_eligible(nd);
+            mempool[i] = static_cast<value_type>(nd.may_use_mempool());
+            elig[i] = static_cast<value_type>(m_sg.interval_eligible(nd));
             if (mempool[i] && !elig[i]) {
                 ++m_inelig_cnt;
             }
@@ -463,7 +463,7 @@ public:
         m_c.assign(n, {});
         m_sum_m = 0;
         m_sum_m2 = 0;
-        std::vector<unsigned> stamp(n, 0xFFFFFFFFu);
+        std::vector<unsigned> stamp(n, 0xFFFFFFFFU);
         // deterministic class numbering: by the first member position
         std::vector<std::pair<unsigned, const storage_class*>> ks;
         ks.reserve(members.size());
@@ -503,7 +503,7 @@ public:
             }
             m_m.push_back(std::move(mk));
         }
-        m_mark.assign(n, 0xFFFFFFFFu);
+        m_mark.assign(n, 0xFFFFFFFFU);
         return true;
     }
 
@@ -558,9 +558,9 @@ public:
                 why = "program contains lora (lossy memoization, design 29 lemma E)";
                 return false;
             }
-            g.cbo[i] = nd.can_be_optimized();
-            g.rs[i] = nd.is_runtime_skippable();
-            g.concat_cbo_rs[i] = nd.is_type<concatenation>() && g.cbo[i] && g.rs[i];
+            g.cbo[i] = static_cast<value_type>(nd.can_be_optimized());
+            g.rs[i] = static_cast<value_type>(nd.is_runtime_skippable());
+            g.concat_cbo_rs[i] = static_cast<value_type>(nd.is_type<concatenation>() && (g.cbo[i] != 0u) && (g.rs[i] != 0u));
             for (const auto& d : nd.get_dependencies()) {
                 if (d.first->is_type<data>()) {
                     continue;  // data nodes cannot use the pool: no pair with them is ever written
@@ -595,8 +595,8 @@ public:
                     g.reused[i] = static_cast<int32_t>(it->second);
                 }
             }
-            mp[i] = nd.may_use_mempool();
-            el[i] = m_sg.interval_eligible(nd);
+            mp[i] = static_cast<value_type>(nd.may_use_mempool());
+            el[i] = static_cast<value_type>(m_sg.interval_eligible(nd));
         }
         // P0: the restrictions before this pass. Nothing is written until solve() has finished.
         auto blocked = [&](unsigned x, unsigned y) {
@@ -878,7 +878,7 @@ void verify_fallback_boundary_superset(const storage_graph& sg, const recording_
         }
         // dev3 (A2 fix): add_memory_dependency never writes an entry unless both nodes may use the pool (program_node::add_memory_dependency), so a
         // recorded pair with a non-pool end (e.g. a not-folded constant) is not an entry an unfiltered oooq pass would have produced
-        if (!(x.may_use_mempool() && y.may_use_mempool())) {
+        if (!x.may_use_mempool() || !y.may_use_mempool()) {
             continue;
         }
         bool droppable = sg.interval_eligible(x) && sg.interval_eligible(y);

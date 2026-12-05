@@ -525,7 +525,7 @@ struct solution {
     const uint64_t* row(size_t m) const {
         return bits.data() + off[m];
     }
-    size_t row_words(size_t m) const {
+    static size_t row_words(size_t m) {
         return (m + 63) / 64;
     }
     bool has(unsigned a, unsigned b) const {
@@ -534,13 +534,13 @@ struct solution {
         }
         const unsigned hi = a > b ? a : b;
         const unsigned lo = a > b ? b : a;
-        return (bits[off[hi] + (lo >> 6)] >> (lo & 63U)) & 1ULL;
+        return ((bits[off[hi] + (lo >> 6)] >> (lo & 63U)) & 1ULL) != 0u;
     }
 };
 
 // Returns false (and sets `why`) when the dependencies or users are not in topological order: then the full enumeration has to run.
 // `blocked(x, y)` is the state of the restrictions before the pass (P0): it must not change while solve() runs.
-bool solve(const graph& g, const blocked_fn& blocked, solution& out, solve_stats& st, std::string& why);
+bool solve(const graph& g, const blocked_fn& blocked, solution& sol, solve_stats& st, std::string& why);
 
 // Memory the solver allocates beyond the oooq user bitmap for n nodes: the ancestor bitmap (n x (n / 64 + 1) words) and the lower triangle G.
 size_t solver_matrix_bytes(size_t n);

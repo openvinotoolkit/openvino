@@ -207,7 +207,7 @@ size_t memory_pool::user_count(uint32_t net_id) const {
 
 std::vector<size_t> memory_pool::get_user_uids(const memory& mem, uint32_t net_id) const {
     std::vector<size_t> uids;
-    const auto mem_handle = mem.get_internal_params().mem;
+    auto *const mem_handle = mem.get_internal_params().mem;
     auto collect = [&](const memory_record& rec) {
         if (rec._network_id != net_id || rec._memory->get_internal_params().mem != mem_handle) {
             return;
@@ -800,7 +800,7 @@ inline float get_utilization(size_t size, size_t total_size) {
 }
 #endif
 
-size_t memory_pool::get_total_mem_pool_size(allocation_type type) const {
+size_t memory_pool::get_total_mem_pool_size(allocation_type type) {
 #ifdef GPU_DEBUG_CONFIG
     const auto host_mem_size = mem_size_no_reusable_host + mem_size_non_padded_pool_host + mem_size_padded_pool_host;
     const auto total_mem_size = total_mem_size_no_reusable + total_mem_size_non_padded_pool + total_mem_size_padded_pool;

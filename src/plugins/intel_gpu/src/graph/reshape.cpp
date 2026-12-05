@@ -345,8 +345,9 @@ void reshape_inst::update_output_memory() {
     }
 
     // _outputs has exactly one port here (reshape is single output); bind_output_tensor() releases the old pool block first
-    if (_outputs.empty())
+    if (_outputs.empty()) {
         _outputs.resize(1);
+}
     bind_output_alias_of_input(0, 0, _impl_params->get_output_layout());
     _mem_allocated = false;
 }

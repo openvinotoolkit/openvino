@@ -17,7 +17,7 @@ namespace cldnn {
 template <>
 std::vector<input_write_effect> primitive_type_base<paged_selective_ssm>::get_input_write_effects(const program_node& node) const {
     if (node.get_dependencies().size() > 5) {
-        return {{5u, write_effect_kind::paged_cache_update, false}};
+        return {{5U, write_effect_kind::paged_cache_update, false}};
     }
     return {};
 }

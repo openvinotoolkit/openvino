@@ -28,36 +28,36 @@ enum class war_verdict : uint8_t { Safe, Unsafe, Unknown };
 
 enum war_reason : uint32_t {
     // Unsafe evidence
-    wr_late_reader = 1u << 0,
-    wr_self_read_other_port = 1u << 1,
-    wr_visible_version = 1u << 2,
-    wr_external_root = 1u << 3,
-    wr_persistent_unregistered = 1u << 4,
-    wr_via_upstream_inplace = 1u << 5,   // modifier: the external / persistent root is reached through an upstream in-place edge
-    wr_state_writer_war = 1u << 6,       // UIA-2a: read_value zero-copy has reader after state writer
+    wr_late_reader = 1U << 0,
+    wr_self_read_other_port = 1U << 1,
+    wr_visible_version = 1U << 2,
+    wr_external_root = 1U << 3,
+    wr_persistent_unregistered = 1U << 4,
+    wr_via_upstream_inplace = 1U << 5,   // modifier: the external / persistent root is reached through an upstream in-place edge
+    wr_state_writer_war = 1U << 6,       // UIA-2a: read_value zero-copy has reader after state writer
     // Unknown evidence
-    wr_oooq = 1u << 8,
-    wr_no_axis = 1u << 9,
-    wr_body_or_internal = 1u << 10,
-    wr_cpu_writer = 1u << 11,
-    wr_cpu_member = 1u << 12,
-    wr_cpu_reader = 1u << 13,
-    wr_shape_of_member = 1u << 14,
-    wr_shape_of_subgraph_reader = 1u << 15,
-    wr_opaque = 1u << 16,
-    wr_reader_off_axis = 1u << 17,
-    wr_ctrl_flow_reader = 1u << 18,
-    wr_runtime_guarded = 1u << 19,
-    wr_bad_query = 1u << 20,             // dependency index / tensor not part of the analysed graph
-    wr_writer_off_axis = 1u << 21,       // the writer has no position on a valid axis: no order check is possible
-    wr_kv_scatter_late_reader = 1u << 22,// UIA-2a E-KV1: un-downgradable late reader of kv_cache::scatter_update dep(0)
+    wr_oooq = 1U << 8,
+    wr_no_axis = 1U << 9,
+    wr_body_or_internal = 1U << 10,
+    wr_cpu_writer = 1U << 11,
+    wr_cpu_member = 1U << 12,
+    wr_cpu_reader = 1U << 13,
+    wr_shape_of_member = 1U << 14,
+    wr_shape_of_subgraph_reader = 1U << 15,
+    wr_opaque = 1U << 16,
+    wr_reader_off_axis = 1U << 17,
+    wr_ctrl_flow_reader = 1U << 18,
+    wr_runtime_guarded = 1U << 19,
+    wr_bad_query = 1U << 20,             // dependency index / tensor not part of the analysed graph
+    wr_writer_off_axis = 1U << 21,       // the writer has no position on a valid axis: no order check is possible
+    wr_kv_scatter_late_reader = 1U << 22,// UIA-2a E-KV1: un-downgradable late reader of kv_cache::scatter_update dep(0)
     // Safe annotation
-    wr_no_other_reader = 1u << 24,
+    wr_no_other_reader = 1U << 24,
 };
 
 constexpr uint32_t war_unsafe_mask =
     wr_late_reader | wr_self_read_other_port | wr_visible_version | wr_external_root | wr_persistent_unregistered | wr_state_writer_war;
-constexpr uint32_t war_unknown_mask = 0x007fff00u;   // bits 8..22
+constexpr uint32_t war_unknown_mask = 0x007fff00U;   // bits 8..22
 
 struct war_query {
     const program_node* writer = nullptr;

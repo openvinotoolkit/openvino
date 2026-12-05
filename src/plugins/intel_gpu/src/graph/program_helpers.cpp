@@ -47,14 +47,8 @@
 #include <utility>
 #include <vector>
 
-#include "data_inst.h"
-#include "fully_connected_inst.h"
 #include "gemm_inst.h"
-#include "intel_gpu/graph/program.hpp"
-#include "pooling_inst.h"
-#include "read_value_inst.h"
 #include "reshape_inst.h"
-#include "transformations/symbolic_transformations/utils.hpp"
 
 namespace cldnn {
 void program_helpers::reshape_deconvolution_weights(const std::vector<float> &deconv_weights,
@@ -427,8 +421,9 @@ add_fusing_type onednn_eltwise_fusing_helpers::get_add_fusing_type(
         const auto outer_dep_start_idx = static_cast<size_t>(desc.outer_dep_start_idx);
         for (size_t i = 0; i < outer_dep_start_idx; i++) {
             const auto& in = p_node.get_dependency(i);
-            if (&in == &dep_node)
+            if (&in == &dep_node) {
                 return true;
+}
             // F11: p_node must not read dep_node's buffer through a view on its own inputs either. Views that only
             // appear after the freeze (static no-op resample/strided_slice, reorders) are included, so the freeze
             // and the post-freeze callers resolve identically.
@@ -437,8 +432,9 @@ add_fusing_type onednn_eltwise_fusing_helpers::get_add_fusing_type(
                                                           program_helpers::view_resolution::include_post_freeze_candidates,
                                                           /*collect_path=*/false,
                                                           /*start_port=*/p_node.get_dependency_with_port(i).second)
-                        .owner == dep_owner().owner)
+                        .owner == dep_owner().owner) {
                     return true;
+}
             }
         }
         return false;
@@ -539,8 +535,9 @@ bool onednn_eltwise_fusing_helpers::is_frozen_inplace_post_op(const program_node
             continue;
         }
         if (mode == eltwise_mode::sum) {
-            if (e.op_type == onednn_post_op_type::sum || e.op_type == onednn_post_op_type::optimized_sum)
+            if (e.op_type == onednn_post_op_type::sum || e.op_type == onednn_post_op_type::optimized_sum) {
                 return true;
+}
         } else if (e.op_type == onednn_post_op_type::binary_mul_inplace) {
             return true;
         }
@@ -649,7 +646,7 @@ bool onednn_eltwise_fusing_helpers::can_use_mul_inplace(const program_node& p_no
     // M2: input_layout (replaced by set_data), data, mutable_data, variables, condition, loop
     // Upstream (#39820) lets a dynamic mul write into a condition output: the condition forwards its inputs and the memory
     // dependencies of the forwarded buffers are extended in basic_memory_dependencies. Keep that for dynamic writers only.
-    if (program_helpers::is_external_buffer_root(dep_node) && !(dep_node.is_type<condition>() && p_node.is_dynamic())) {
+    if (program_helpers::is_external_buffer_root(dep_node) && (!dep_node.is_type<condition>() || !p_node.is_dynamic())) {
         return false;
     }
     // M3: neither dep nor p_node may be or become user-visible (past_outputs bypasses the restriction carry-over for the latter)
@@ -665,11 +662,8 @@ bool onednn_eltwise_fusing_helpers::can_use_mul_inplace(const program_node& p_no
         return false;
     }
     // M7: shape_of subgraphs and CPU impls (dynamic nodes that may land on CPU are a Phase 0.5 gap)
-    if (dep_node.is_in_shape_of_subgraph() ||
-        (dep_node.get_selected_impl() ? dep_node.get_selected_impl()->is_cpu() : dep_node.get_preferred_impl_type() == impl_types::cpu)) {
-        return false;
-    }
-    return true;
+    return !(dep_node.is_in_shape_of_subgraph() ||
+        (dep_node.get_selected_impl() ? dep_node.get_selected_impl()->is_cpu() : dep_node.get_preferred_impl_type() == impl_types::cpu));
 }
 
 int32_t onednn_eltwise_fusing_helpers::get_reused_eltwmem_idx(const program_node& node) {
@@ -703,8 +697,9 @@ int32_t onednn_eltwise_fusing_helpers::get_reused_eltwmem_idx(const program_node
                 // frozen post-op type of THIS fused op (e.g. frozen binary_mul / binary_add) must not alias dst, because oneDNN was not
                 // told that src1 and dst coincide. Dynamic nodes rebuild their attrs from the same live predicate in update_impl; the
                 // impl actually used is checked at the binding points (primitive_inst::reused_eltw_alias_allowed).
-                if (!node.is_dynamic() && !is_frozen_inplace_post_op(node, fused_op.outer_dep_start_idx, mode))
+                if (!node.is_dynamic() && !is_frozen_inplace_post_op(node, fused_op.outer_dep_start_idx, mode)) {
                     continue;
+}
 #endif
                 return fused_op.outer_dep_start_idx;
             }
@@ -772,7 +767,7 @@ void program_helpers::default_on_inplace_veto(program& p, program_node& node, ui
     OPENVINO_ASSERT(changed, "[GPU] on_inplace_veto: no frozen in-place entry to downgrade for ", node.id(), " dep ", dep_idx);
     if (changed && onednn) {
         const auto* old_impl = node.get_selected_impl();
-        const auto old_manager = old_impl->m_manager;
+        const auto *const old_manager = old_impl->m_manager;
         auto expected_w_md = [](const primitive_impl& impl) -> std::shared_ptr<dnnl::memory::desc> {
             auto params = impl.get_weights_reorder_params();
             if (!params) {

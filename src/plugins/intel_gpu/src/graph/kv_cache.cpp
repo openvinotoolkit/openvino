@@ -49,7 +49,7 @@ template <>
 std::vector<input_write_effect> primitive_type_base<kv_cache>::get_input_write_effects(const program_node& node) const {
     const auto desc = node.as<kv_cache>().get_primitive();
     if (desc->update_kv && !node.get_dependencies().empty()) {
-        return {{0u, write_effect_kind::kv_scatter_in0, true}};
+        return {{0U, write_effect_kind::kv_scatter_in0, true}};
     }
     return {};
 }

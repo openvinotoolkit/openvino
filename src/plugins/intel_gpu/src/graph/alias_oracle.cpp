@@ -52,7 +52,7 @@ bool usm_range(const memory& m, uintptr_t& lo, uintptr_t& hi) {
 
 enum class share_result { yes, no, unknown };
 
-share_result shares_allocation(const engine&, const memory& a, const memory& b) {
+share_result shares_allocation(const engine& /*unused*/, const memory& a, const memory& b) {
     if (a.size() == 0 || b.size() == 0) {
         return share_result::unknown;
     }
@@ -165,7 +165,7 @@ void network::run_alias_oracle(const exec_axis* axis_override) {
             // exclusions (Appendix B3)
             const bool bound_output = inst.is_output() && (_bound_user_output_memory.count(n.id()) != 0 || _output_memory_blocks.count(n.id()) != 0 ||
                                                            _output_remote_mem_ptrs.count(n.id()) != 0);
-            const bool skipped_other = inst.get_flag(ExecutionFlags::SKIP) && !(n.can_be_optimized() || n.is_runtime_skippable());
+            const bool skipped_other = inst.get_flag(ExecutionFlags::SKIP) && !n.can_be_optimized() && !n.is_runtime_skippable();
             if ((cls->domain & dm_persistent) || bound_output || skipped_other) {
                 ++rep.v2_excluded;
                 continue;

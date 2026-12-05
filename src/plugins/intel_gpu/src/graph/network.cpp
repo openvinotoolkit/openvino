@@ -257,8 +257,8 @@ void dump_average_counters(std::string dump_path, uint32_t net_id, const std::li
 }
 
 #else
-void dump_perf_data_raw(std::string, bool per_iter_mode, const std::list<std::shared_ptr<primitive_inst>>&) {}
-void dump_average_counters(std::string, uint32_t, const std::list<std::shared_ptr<primitive_inst>>&) {}
+void dump_perf_data_raw(std::string /*unused*/, bool per_iter_mode, const std::list<std::shared_ptr<primitive_inst>>& /*unused*/) {}
+void dump_average_counters(std::string /*unused*/, uint32_t /*unused*/, const std::list<std::shared_ptr<primitive_inst>>& /*unused*/) {}
 #endif
 }  // namespace
 
@@ -348,12 +348,12 @@ network::~network() {
     }
 
     _memory_pool->clear_pool_for_network(net_id);
-    std::string dump_path = GPU_DEBUG_VALUE_OR(get_config().get_dump_profiling_data_path(), "");
+    std::string dump_path;
 
     GPU_DEBUG_IF(!dump_path.empty()) {
         dump_perf_data_raw(dump_path + "/perf_raw" + std::to_string(net_id) + ".csv", false, _exec_order);
     }
-    std::string avg_counters_path = GPU_DEBUG_VALUE_OR(get_config().get_average_counters(), "");
+    std::string avg_counters_path;
     GPU_DEBUG_IF(!avg_counters_path.empty()) {
         dump_average_counters(avg_counters_path, net_id, _exec_order);
     }
@@ -831,8 +831,9 @@ std::vector<event::ptr> network::set_output_memory(const primitive_id& id, memor
 
     // UIA-1b: the host API pins the memory of the output instance (state external_locked; informational, internal code paths still follow the
     // legacy is_output() rules)
-    if (p_inst->output_memory_ptr(out_port))
+    if (p_inst->output_memory_ptr(out_port)) {
         p_inst->note_output_state(out_port, port_mem_state::external_locked);
+}
     return ret_ev;
 }
 
@@ -1534,8 +1535,9 @@ std::map<primitive_id, network_output> network::execute(const std::vector<event:
         network& net;
         bool armed = true;
         ~round_exception_guard() noexcept {
-            if (!armed)
+            if (!armed) {
                 return;
+}
             for (auto& inst : net._exec_order) {
                 inst->reset_after_exception();
             }

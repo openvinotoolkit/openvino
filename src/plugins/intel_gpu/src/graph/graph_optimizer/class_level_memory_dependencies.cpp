@@ -145,7 +145,7 @@ bool output_domain_promotable(const program& p, placement pl, uint32_t fallback,
         const program_node* cur = m.node;
         uint16_t cur_port = m.id.index;
         size_t steps = 0;
-        while (!(cur == root && cur_port == 0)) {
+        while (cur != root || cur_port != 0) {
             const auto& edges = sg->edges_from(*cur, cur_port);
             if (edges.size() != 1 || ++steps > limit) {
                 return false;
@@ -179,7 +179,7 @@ uint32_t unified_storage_gate(const program& p, const program_node* root, uint16
     if (c->fallback & fb_needs_interval_protection) {
         return rj_needs_interval_protection;
     }
-    return (c->get_placement() == placement::POOL || output_domain_promotable(p, c->get_placement(), c->fallback, root, root_port)) ? 0u : rj_storage_class;
+    return (c->get_placement() == placement::POOL || output_domain_promotable(p, c->get_placement(), c->fallback, root, root_port)) ? 0U : rj_storage_class;
 }
 
 uint32_t pool_admission_reject_mask(const alias_class& k, const program& p, const std::function<bool(uint32_t)>& uid_is_ambiguous,
@@ -758,7 +758,7 @@ uint32_t class_admission_reject_mask(const alias_class& k, const admission_conte
             }
             for (const auto& d : concat.get_dependencies()) {
                 const program_node* cur = d.first;
-                while (!(cur->is_type<concatenation>() && cur->can_be_optimized()) &&
+                while ((!cur->is_type<concatenation>() || !cur->can_be_optimized()) &&
                        program_helpers::is_buffer_view_of_input0(*cur, program_helpers::view_resolution::settled_only)) {
                     cur = cur->get_dependency_with_port(0).first;
                 }
@@ -822,7 +822,7 @@ uint32_t class_admission_reject_mask(const alias_class& k, const admission_conte
             if (l != o) {
                 m |= rj_sum_provenance;   // (a) defect B / port difference
             }
-            if (member_nodes.count(l) == 0 || !(l == root || writer_nodes.count(l) != 0)) {
+            if (member_nodes.count(l) == 0 || (l != root && writer_nodes.count(l) == 0)) {
                 m |= rj_sum_provenance;   // (b)
             }
         }

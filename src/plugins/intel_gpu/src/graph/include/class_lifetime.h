@@ -42,16 +42,16 @@ struct class_interval {
 
 // Reasons a class (or a node) cannot be judged by interval alone. 0 == eligible.
 enum lifetime_ineligible : uint32_t {
-    li_no_position = 1u << 0,      // a member / reader / the node has no execution position (or the axis is invalid)
-    li_no_class = 1u << 1,         // an output port of the node is not part of any class
-    li_fallback = 1u << 2,         // alias_analysis reports a fallback reason (CPU / maybe-CPU / shape_of / role conflict / opaque / ...)
-    li_external = 1u << 3,         // dm_external_root
-    li_persistent = 1u << 4,       // dm_persistent
-    li_cpu_reader = 1u << 5,       // a reader is (maybe) CPU; redundant with li_fallback, kept as defence in depth
-    li_shape_of_reader = 1u << 6,  // a shape_of (or shape_of subgraph) reader; redundant with li_fallback, kept as defence in depth
-    li_ambiguous_uid = 1u << 7,    // a member node shares its unique id with another tensor
-    li_unknown_interval = 1u << 8,
-    li_unmodeled_alias = 1u << 9,  // C5: selective_ssm output classes and the whole class of its input 5 (alias without an edge, F27)
+    li_no_position = 1U << 0,      // a member / reader / the node has no execution position (or the axis is invalid)
+    li_no_class = 1U << 1,         // an output port of the node is not part of any class
+    li_fallback = 1U << 2,         // alias_analysis reports a fallback reason (CPU / maybe-CPU / shape_of / role conflict / opaque / ...)
+    li_external = 1U << 3,         // dm_external_root
+    li_persistent = 1U << 4,       // dm_persistent
+    li_cpu_reader = 1U << 5,       // a reader is (maybe) CPU; redundant with li_fallback, kept as defence in depth
+    li_shape_of_reader = 1U << 6,  // a shape_of (or shape_of subgraph) reader; redundant with li_fallback, kept as defence in depth
+    li_ambiguous_uid = 1U << 7,    // a member node shares its unique id with another tensor
+    li_unknown_interval = 1U << 8,
+    li_unmodeled_alias = 1U << 9,  // C5: selective_ssm output classes and the whole class of its input 5 (alias without an edge, F27)
 };
 
 // Test-only mutation hooks (L32): each switch disables ONE mechanism of G+ so that a test can prove the mechanism is load bearing. The hooks are

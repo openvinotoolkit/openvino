@@ -422,8 +422,8 @@ TEST(oooq_gate_shadow, T8_first_node_gap_actual_behavior) {
         ASSERT_NE(r, nullptr);
         std::cout << "[T8 first node = in1] " << dump(*r) << std::endl;
         // in1 is the first node: it is in no oooq pair
-        EXPECT_FALSE(prog->get_node("in1").has_memory_dependency(prog->get_node("X").get_unique_id()));
-        EXPECT_FALSE(prog->get_node("X").has_memory_dependency(prog->get_node("in1").get_unique_id()));
+        EXPECT_FALSE(prog->get_node("in1").has_memory_dependency(static_cast<uint32_t>(prog->get_node("X").get_unique_id())));
+        EXPECT_FALSE(prog->get_node("X").has_memory_dependency(static_cast<uint32_t>(prog->get_node("in1").get_unique_id())));
         EXPECT_EQ(r->d_first_node, 0u) << dump(*r);
         EXPECT_FALSE(r->in_d("in1", "X"));
     }
@@ -432,7 +432,7 @@ TEST(oooq_gate_shadow, T8_first_node_gap_actual_behavior) {
         auto r = run(*prog);
         ASSERT_NE(r, nullptr);
         std::cout << "[T8 control: dummy first] " << dump(*r) << std::endl;
-        EXPECT_TRUE(prog->get_node("in1").has_memory_dependency(prog->get_node("X").get_unique_id()));
+        EXPECT_TRUE(prog->get_node("in1").has_memory_dependency(static_cast<uint32_t>(prog->get_node("X").get_unique_id())));
         EXPECT_TRUE(r->in_d("in1", "X")) << dump(*r);
         EXPECT_EQ(r->danger, 0u) << dump(*r);
     }

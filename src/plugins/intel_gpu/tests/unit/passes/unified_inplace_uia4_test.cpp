@@ -879,9 +879,11 @@ TEST(unified_inplace_uia4, G5_pattern_c_onednn_sum_chain_outputs_equal_reference
     }
     auto probe = program::build_program(eng, pattern_c(eng), cfg_for(eng, MemoryOptMode::unified_pool));
     bool has_sum = false;
+#ifdef ENABLE_ONEDNN_FOR_GPU
     for (const auto& d : probe->get_node("p").get_fused_primitives_onednn()) {
         has_sum = has_sum || d.op_type == onednn_post_op_type::sum;
     }
+#endif
     if (!has_sum) {
         GTEST_SKIP() << "the oneDNN sum did not form on this device (uncovered)";
     }
@@ -992,6 +994,15 @@ std::shared_ptr<ov::Model> relu_model() {
 }  // namespace
 
 namespace {
+#ifdef _WIN32
+inline int setenv(const char* name, const char* value, int) {
+    return _putenv_s(name, value);
+}
+inline int unsetenv(const char* name) {
+    return _putenv_s(name, "");
+}
+#endif
+
 // release-internal options are reachable through the environment only (OV_GPU_<NAME>); restored on scope exit
 struct env_guard {
     std::vector<std::pair<std::string, std::string>> saved;

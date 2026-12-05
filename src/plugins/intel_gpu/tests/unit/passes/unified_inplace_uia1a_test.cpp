@@ -478,8 +478,8 @@ TEST(unified_inplace_uia1a, T_UIA1_K15_trace_nms_gather) {
     const data_types dts[3] = {data_types::i32, data_types::f32, data_types::i32};
     for (size_t k = 0; k < 3; ++k) {
         const std::string s = "g" + std::to_string(k);
-        tc.topo.add(reorder(s + "_a", input_info("nms_gather", k), format::bfyx, data_types::f32));
-        tc.topo.add(reorder(s + "_b", input_info("nms_gather", k), format::bfyx, dts[k]));
+        tc.topo.add(reorder(s + "_a", input_info("nms_gather", static_cast<int>(k)), format::bfyx, data_types::f32));
+        tc.topo.add(reorder(s + "_b", input_info("nms_gather", static_cast<int>(k)), format::bfyx, dts[k]));
     }
     tc.cfg = base_cfg(eng);
     static const std::vector<std::pair<int, bool>> rounds = {{6, false}, {6, true}, {10, false}, {10, true}, {10, false}, {4, true}, {8, false}, {8, false}};
