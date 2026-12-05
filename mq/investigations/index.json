@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 527,
+  "total": 528,
   "entries": [
     {
       "investigation_id": "2026-06-11-19-02-43-000-27365701077",
@@ -5704,6 +5704,15 @@
       "category": "Code Issue",
       "signature_hash": "775671ee3ec5e7e4",
       "pr_number": "40180"
+    },
+    {
+      "investigation_id": "2026-12-05-05-05-05-384-47478164605",
+      "run_id": "47478164605",
+      "timestamp": "2026-12-05T05:05:05Z",
+      "title": "Windows build fails finalizing OpenVINO wheels artifact upload with ENOTFOUND",
+      "category": "Network",
+      "signature_hash": "ea6d2a0367089b27",
+      "pr_number": "40551"
     }
   ]
 }

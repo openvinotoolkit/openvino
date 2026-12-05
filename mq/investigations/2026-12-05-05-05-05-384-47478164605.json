@@ -1,0 +1,45 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-05-05-05-05-384-47478164605",
+  "timestamp": "2026-12-05T05:05:05Z",
+  "run_id": "47478164605",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/47478164605",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "pr_number": "40551",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40551",
+  "author": "mvafin",
+  "category": "Network",
+  "title": "Windows build fails finalizing OpenVINO wheels artifact upload with ENOTFOUND",
+  "signature": "Failed to FinalizeArtifact: Unable to make request: ENOTFOUND|Network",
+  "signature_hash": "ea6d2a0367089b27",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "Build / Build",
+      "conclusion": "failure",
+      "symptom": "Step 'Upload OpenVINO wheels' uploaded all bytes to blob storage, then FinalizeArtifact failed with ENOTFOUND"
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Aggregate status job failed only because Build / Build failed"
+    }
+  ],
+  "key_errors": [
+    "2026-12-05T04:57:00.9484456Z Uploaded bytes 625774610",
+    "2026-12-05T04:57:01.0335623Z Finished uploading artifact content to blob storage!",
+    "2026-12-05T04:57:01.0339055Z Finalizing artifact upload",
+    "2026-12-05T04:57:01.0887644Z ##[error]Failed to FinalizeArtifact: Unable to make request: ENOTFOUND",
+    "If you are using self-hosted runners, please make sure your runner has access to all GitHub endpoints"
+  ],
+  "root_cause": "The openvino_wheels upload (ababushk/upload-artifact, job_build_windows.yml 'Upload OpenVINO wheels') streamed all content to blob storage and finished at 04:57:01, but the final FinalizeArtifact call to the GitHub Actions artifact service failed with ENOTFOUND. This is a DNS/endpoint resolution failure from the self-hosted Windows AKS runner, so it is transient infrastructure/network behavior. The change set (GGUF/GPU MoE fusion and transformations) is not implicated: the failing step runs after a successful build and install. The same signature was recorded before (pattern ea6d2a0367089b27, 1 prior occurrence on 2026-10-12).",
+  "reproduction_steps": "N/A",
+  "recommended_actions": [
+    "Request automated remediation (remediate_transient_failure) and re-run the failed Build / Build jobs.",
+    "If it recurs on the same runner pool, check DNS and egress from the Windows AKS build runners to GitHub artifact service endpoints.",
+    "Consider an upstream retry for FinalizeArtifact in ababushk/upload-artifact (SHA ebc7d74, used at job_build_windows.yml line 452) so transient finalize failures do not fail the build."
+  ],
+  "prevention_strategies": "Keep artifact upload steps on upload actions with retry on FinalizeArtifact, and monitor DNS failures on the Windows runner pool so they are caught before they block merge-queue runs.",
+  "historical_context": "Same signature 'Failed to FinalizeArtifact: Unable to make request: ENOTFOUND' recorded before as pattern ea6d2a0367089b27 (first seen 2026-10-12, PR 38464); this run is its second occurrence. Related artifact-service network patterns: CreateArtifact ENOTFOUND (4e9cf236bf92d555, 272cc033ad86cee8) and ECONNREFUSED (1808e665f1f70825). 'Unable to make request' is already in errors_to_look_for.json (Network, ticket 135715), so the rerun string for this signature is already covered and no new proposal is needed."
+
+}
