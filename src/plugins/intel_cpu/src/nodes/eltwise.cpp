@@ -719,6 +719,15 @@ bool Eltwise::created() const {
 
 bool Eltwise::canFuse(const NodePtr& node) const {
     auto isIntegerComputeSupported = [](const Node* node) {
+#if defined(OPENVINO_ARCH_ARM64)
+        if (any_of(node->getAlgorithm(),
+                   Algorithm::EltwiseMinimum,
+                   Algorithm::EltwiseMaximum,
+                   Algorithm::EltwiseNegative,
+                   Algorithm::EltwiseFloor)) {
+            return all_of_values(node->getOriginalInputPrecisions(), ov::element::i32);
+        }
+#endif
         if (none_of(node->getAlgorithm(),
                     Algorithm::EltwiseAdd,
                     Algorithm::EltwiseMultiply,
@@ -750,6 +759,15 @@ bool Eltwise::canFuse(const NodePtr& node) const {
         !EltwiseJitExecutor::supports(eltwise->attrs(), eltwise->getInputShapeAtPort(0).getRank())) {
         return false;
     }
+#    if defined(OPENVINO_ARCH_ARM64)
+    if (all_of_values(eltwise->getOriginalInputPrecisions(), ov::element::i32) &&
+        !EltwiseJitExecutor::supports(eltwise->attrs(),
+                                      eltwise->getInputShapeAtPort(0).getRank(),
+                                      eltwise->getOriginalInputPrecisions())) {
+        // Integer Divide needs the reference executor, including when it follows an integer arithmetic node.
+        return false;
+    }
+#    endif
 #endif
 
     if (any_of(getAlgorithm(),
@@ -1144,6 +1162,15 @@ bool Eltwise::canFuseParent(const NodePtr& parentNode) const {
         return false;
     }
     const auto& input_precisions = parentNode->getOriginalInputPrecisions();
+
+    const auto src = input_precisions.front();
+    const auto dst = parentNode->getOriginalOutputPrecisionAtPort(0);
+    const bool converts_to_u8_before_floor = dst == ov::element::u8 && getAlgorithm() == Algorithm::EltwiseFloor;
+    if ((src == ov::element::i32 && (dst.is_real() || converts_to_u8_before_floor)) ||
+        (src.is_real() && dst == ov::element::i32)) {
+        // Keep rounding and narrowing at the Convert boundary before eltwise execution.
+        return false;
+    }
 
     return EltwiseJitExecutor::supports(m_attrs, inputShapes.front().getRank(), input_precisions);
 #else
