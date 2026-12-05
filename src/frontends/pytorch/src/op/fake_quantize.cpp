@@ -96,15 +96,19 @@ OutputVector translate_fake_quantize_per_channel_affine(const NodeContext& conte
     auto out_high_const = context.const_input<int64_t>(5);
     // Calculate levels value - distance between bounds.
     auto levels = static_cast<size_t>(std::abs(out_high_const - out_low_const) + 1);
-    return make_fake_quantize_per_channel(
-        context,
-        context.get_input(0),
-        context.mark_node(std::make_shared<v0::Convert>(context.get_input(1), element::f32)),
-        context.mark_node(std::make_shared<v0::Convert>(context.get_input(2), element::f32)),
-        get_input_as_i32(context, 3),
-        context.mark_node(std::make_shared<v0::Convert>(context.get_input(4), element::f32)),
-        context.mark_node(std::make_shared<v0::Convert>(context.get_input(5), element::f32)),
-        levels);
+    auto scale = context.mark_node(std::make_shared<v0::Convert>(context.get_input(1), element::f32));
+    auto zero_point = context.mark_node(std::make_shared<v0::Convert>(context.get_input(2), element::f32));
+    auto axis = get_input_as_i32(context, 3);
+    auto out_low = context.mark_node(std::make_shared<v0::Convert>(context.get_input(4), element::f32));
+    auto out_high = context.mark_node(std::make_shared<v0::Convert>(context.get_input(5), element::f32));
+    return make_fake_quantize_per_channel(context,
+                                          context.get_input(0),
+                                          scale,
+                                          zero_point,
+                                          axis,
+                                          out_low,
+                                          out_high,
+                                          levels);
 }
 
 OutputVector translate_fake_quantize_learnable_per_channel_affine(const NodeContext& context) {
@@ -125,15 +129,18 @@ OutputVector translate_fake_quantize_learnable_per_channel_affine(const NodeCont
     auto zero_point_clamped = context.mark_node(std::make_shared<v0::Clamp>(zero_point_rounded,
                                                                             static_cast<double>(out_low_const),
                                                                             static_cast<double>(out_high_const)));
-    return make_fake_quantize_per_channel(
-        context,
-        context.get_input(0),
-        context.mark_node(std::make_shared<v0::Convert>(context.get_input(1), element::f32)),
-        zero_point_clamped,
-        get_input_as_i32(context, 3),
-        context.mark_node(std::make_shared<v0::Convert>(context.get_input(4), element::f32)),
-        context.mark_node(std::make_shared<v0::Convert>(context.get_input(5), element::f32)),
-        levels);
+    auto scale = context.mark_node(std::make_shared<v0::Convert>(context.get_input(1), element::f32));
+    auto axis = get_input_as_i32(context, 3);
+    auto out_low = context.mark_node(std::make_shared<v0::Convert>(context.get_input(4), element::f32));
+    auto out_high = context.mark_node(std::make_shared<v0::Convert>(context.get_input(5), element::f32));
+    return make_fake_quantize_per_channel(context,
+                                          context.get_input(0),
+                                          scale,
+                                          zero_point_clamped,
+                                          axis,
+                                          out_low,
+                                          out_high,
+                                          levels);
 }
 
 }  // namespace op
