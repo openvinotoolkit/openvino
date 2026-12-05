@@ -48,9 +48,9 @@ class TestTakeAlongDim(PytorchLayerTest):
     @pytest.mark.precommit_torch_export
     @pytest.mark.parametrize("m", [2, 10, 100])
     @pytest.mark.parametrize("n", [2, 10, 100])
-    @pytest.mark.parametrize("axis", [0, 1, None])
+    @pytest.mark.parametrize("axis", [0, 1, -1, -2, None])
     @pytest.mark.parametrize("out", [True, False])
     def test_gather(self, m, n, axis, out, ie_device, precision, ir_version):
         self._test(*self.create_model(axis, out), ie_device, precision, ir_version, kwargs_to_prepare_input={
-            "m": m, "n": n, "max_val": m if axis == 0 else n, "out": out, "flattenize": axis is None
+            "m": m, "n": n, "max_val": m if axis in (0, -2) else n, "out": out, "flattenize": axis is None
         })
