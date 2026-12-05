@@ -310,6 +310,15 @@ const std::vector<ShapeRelatedParams> IS_BatchFold_Dynamic = {
     {{{{{1, 2}, 1, 4, 24, 32}, {{1, 1, 4, 24, 32}, {1, 1, 4, 24, 32}}},
       {{{4, 8}, {3, 5}, 1, 32, 40}, {{4, 3, 1, 32, 40}, {8, 5, 1, 32, 40}}}},
      {false, false}},
+    // src's dynamic first batch dim ({1, 2}) cannot reach the static 4 of the weights: the dummy shapes keep it 1
+    {{{{{1, 2}, 1, 4, 24, 32}, {{1, 1, 4, 24, 32}, {1, 1, 4, 24, 32}}}, {{4, 3, 1, 32, 40}, {{4, 3, 1, 32, 40}}}},
+     {false, false}},
+    // the weights' dynamic first batch dim ({1, 2}) cannot reach the static 3 of a transposed src: the dummy shapes
+    // keep it 1, so the whole batch merges, as at runtime
+    {{{{3, 1, 4, 24, 32}, {{3, 1, 4, 24, 32}}}, {{{1, 2}, 1, 1, 32, 40}, {{1, 1, 1, 32, 40}}}}, {true, false}},
+    // the mirror of the {1, 2} vs {4, 8} case, with a transposed src: the weights' first batch dim ({1, 2}) can only
+    // broadcast over src's ({3, 5}), so the whole batch merges
+    {{{{{3, 5}, 1, 4, 24, 32}, {{3, 1, 4, 24, 32}}}, {{{1, 2}, 1, 1, 32, 40}, {{1, 1, 1, 32, 40}}}}, {true, false}},
 };
 
 INSTANTIATE_TEST_SUITE_P(
