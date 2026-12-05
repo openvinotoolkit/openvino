@@ -142,6 +142,9 @@ bool is_acl_int8_avg_pool_lpt_skipped(const std::shared_ptr<const ov::Node>& nod
                                       const std::vector<ov::element::Type>& defaultPrecisions);
 
 bool match_acl_int8_conv_add_multiply_chain(const std::shared_ptr<const ov::Node>& node);
+#if defined(OPENVINO_ARCH_ARM64)
+bool matches_sdot_u8_oc16_convolution(const std::shared_ptr<const ov::Node>& node);
+#endif
 
 bool match_conv_stride_oc_ic_limit(const std::shared_ptr<const ov::Node>& node,
                                    const std::vector<int64_t>& strides,

@@ -34,6 +34,11 @@
 #include "openvino/pass/pattern/op/wrap_type.hpp"
 #include "utils/general_utils.h"
 
+#if defined(OPENVINO_ARCH_ARM64)
+#    include "nodes/executors/jit/u8_oc16_dot_convolution.hpp"
+#    include "openvino/op/prelu.hpp"
+#endif
+
 using namespace ov::pass::pattern;
 
 namespace ov::intel_cpu {
@@ -162,6 +167,68 @@ bool is_acl_int8_avg_pool_lpt_skipped(const std::shared_ptr<const ov::Node>& nod
            !any_of(resolved_precision.precision, ov::element::Type_t::u8, ov::element::Type_t::i8) ||
            dequantization.data.get_element_type() != resolved_precision.precision;
 }
+
+#if defined(OPENVINO_ARCH_ARM64)
+bool matches_sdot_u8_oc16_convolution(const std::shared_ptr<const ov::Node>& node) {
+    const auto conv = ov::as_type_ptr<const ov::op::v1::Convolution>(node);
+    if (!conv || conv->is_dynamic() || conv->get_strides() != ov::Strides{1, 1} ||
+        conv->get_dilations() != ov::Strides{1, 1} || conv->get_pads_begin() != ov::CoordinateDiff{1, 1} ||
+        conv->get_pads_end() != ov::CoordinateDiff{1, 1} ||
+        !aarch64::U8Oc16DotConvolution::supportsGeometry(conv->get_input_shape(0),
+                                                         conv->get_input_shape(1),
+                                                         conv->get_output_shape(0))) {
+        return false;
+    }
+
+    using ov::pass::low_precision::NetworkHelper;
+    const auto activation = NetworkHelper::getDequantization(conv);
+    const auto weights = NetworkHelper::getDequantization(conv, {ov::element::i8}, 1);
+    if (!activation.multiply || activation.subtract || !activation.isPerTensor() ||
+        activation.data.get_element_type() != ov::element::u8 || !weights.multiply || weights.subtract ||
+        weights.data.get_element_type() != ov::element::i8 ||
+        !ov::is_type<ov::op::v0::Constant>(weights.data.get_node_shared_ptr())) {
+        return false;
+    }
+
+    // Keep the floating bias and PReLU outside the SDOT executor.
+    const auto bias = ov::as_type_ptr<ov::op::v1::Add>(get_consumer(conv->output(0)));
+    if (!bias) {
+        return false;
+    }
+    const size_t conv_input = bias->get_input_node_ptr(0) == conv.get() ? 0 : 1;
+    const size_t bias_input = 1 - conv_input;
+    const auto& bias_shape = bias->get_input_partial_shape(bias_input);
+    if (!bias_shape.is_static() || !NetworkHelper::isConstantPath(bias->get_input_node_shared_ptr(bias_input))) {
+        return false;
+    }
+    const auto shape = bias_shape.to_shape();
+    const auto& output_shape = conv->get_output_shape(0);
+    if (shape.size() > output_shape.size()) {
+        return false;
+    }
+    const auto max_offset = output_shape.size() - shape.size();
+    size_t offset = max_offset;
+    const auto& broadcast = bias->get_autob();
+    if (broadcast.m_type == ov::op::AutoBroadcastType::PDPD) {
+        if (conv_input != 0 || broadcast.m_axis < -1 || broadcast.m_axis > static_cast<int64_t>(max_offset)) {
+            return false;
+        }
+        if (broadcast.m_axis != -1) {
+            offset = static_cast<size_t>(broadcast.m_axis);
+        }
+    } else if (broadcast.m_type != ov::op::AutoBroadcastType::NUMPY) {
+        return false;
+    }
+    for (size_t axis = 0; axis < shape.size(); ++axis) {
+        if (shape[axis] != 1 && (offset + axis != 1 || shape[axis] != output_shape[1])) {
+            return false;
+        }
+    }
+    const auto prelu = ov::as_type_ptr<ov::op::v0::PRelu>(get_consumer(bias->output(0)));
+    return prelu && prelu->input_value(0) == bias->output(0) &&
+           NetworkHelper::isConstantPath(prelu->get_input_node_shared_ptr(1));
+}
+#endif
 
 bool match_acl_int8_conv_add_multiply_chain(const std::shared_ptr<const ov::Node>& node) {
     const auto conv = ov::as_type_ptr<const ov::op::v1::Convolution>(node);
