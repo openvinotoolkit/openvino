@@ -297,6 +297,14 @@ std::vector<CPUSpecificParams> filter_specific_params(bool trySetMlas) {
     return specificParams;
 }
 
+std::vector<CPUSpecificParams> filter_specific_params_rank3() {
+#if defined(OPENVINO_ARCH_ARM) || defined(OPENVINO_ARCH_ARM64)
+    return {CPUSpecificParams{{}, {}, {"acl"}, "acl"}};
+#else
+    return filter_specific_params(true);
+#endif
+}
+
 std::vector<CPUSpecificParams> filter_specific_params_bf16() {
     std::vector<CPUSpecificParams> specificParams;
     specificParams.push_back(CPUSpecificParams{{}, {}, {"jit_gemm"}, "jit_gemm"});
@@ -336,15 +344,46 @@ INSTANTIATE_TEST_SUITE_P(smoke_FC_2D_BF16,
                          testParams2D_BF16_smoke,
                          MatMulDecompressConvertTest::getTestCaseName);
 
-const auto testParams3D_FP32_smoke = ::testing::Combine(::testing::ValuesIn(inputShapes3D),
-                                                        ::testing::ValuesIn(transposeParams),
-                                                        ::testing::Values(ElementType::f32),
-                                                        ::testing::Values(emptyConfig),
-                                                        ::testing::ValuesIn(filter_specific_params(true)));
+const auto inputShapes3D_rank2 = [] {
+    std::vector<std::vector<InputShape>> shapes;
+    for (const auto& inputShape : inputShapes3D) {
+        if (inputShape[1].second.front().size() == 2) {
+            shapes.push_back(inputShape);
+        }
+    }
+    return shapes;
+}();
+
+const auto inputShapes3D_rank3 = [] {
+    std::vector<std::vector<InputShape>> shapes;
+    for (const auto& inputShape : inputShapes3D) {
+        if (inputShape[1].second.front().size() == 3) {
+            shapes.push_back(inputShape);
+        }
+    }
+    return shapes;
+}();
+
+const auto testParams3D_FP32_smoke_rank2 = ::testing::Combine(::testing::ValuesIn(inputShapes3D_rank2),
+                                                              ::testing::ValuesIn(transposeParams),
+                                                              ::testing::Values(ElementType::f32),
+                                                              ::testing::Values(emptyConfig),
+                                                              ::testing::ValuesIn(filter_specific_params(true)));
 
 INSTANTIATE_TEST_SUITE_P(smoke_FC_3D_FP32,
                          MatMulDecompressConvertTest,
-                         testParams3D_FP32_smoke,
+                         testParams3D_FP32_smoke_rank2,
+                         MatMulDecompressConvertTest::getTestCaseName);
+
+const auto testParams3D_FP32_smoke_rank3 = ::testing::Combine(::testing::ValuesIn(inputShapes3D_rank3),
+                                                              ::testing::ValuesIn(transposeParams),
+                                                              ::testing::Values(ElementType::f32),
+                                                              ::testing::Values(emptyConfig),
+                                                              ::testing::ValuesIn(filter_specific_params_rank3()));
+
+INSTANTIATE_TEST_SUITE_P(smoke_FC_3D_FP32_Rank3Wei,
+                         MatMulDecompressConvertTest,
+                         testParams3D_FP32_smoke_rank3,
                          MatMulDecompressConvertTest::getTestCaseName);
 
 const auto testParams3D_smoke = ::testing::Combine(::testing::ValuesIn(inputShapes3D),

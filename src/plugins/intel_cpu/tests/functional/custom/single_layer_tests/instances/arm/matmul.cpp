@@ -85,8 +85,8 @@ static std::pair<std::vector<ShapeRelatedParams>, std::vector<ShapeRelatedParams
     std::vector<ShapeRelatedParams> rank2Weights;
     std::vector<ShapeRelatedParams> rank3Weights;
     for (const auto& shapeParam : IS3D_smoke()) {
-        const auto& weightShape = shapeParam.first.second;
-        if (weightShape.first.rank().is_static() && weightShape.first.size() == 2) {
+        const auto& weightShapes = shapeParam.inputShapes.at(1).second;
+        if (!weightShapes.empty() && weightShapes.front().size() == 2) {
             rank2Weights.push_back(shapeParam);
         } else {
             rank3Weights.push_back(shapeParam);
