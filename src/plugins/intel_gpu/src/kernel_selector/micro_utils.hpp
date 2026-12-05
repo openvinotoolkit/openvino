@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include "intel_gpu/runtime/device_info.hpp"
+
 #ifdef OV_GPU_WITH_ONEDNN_MICROKERNELS
 
 #include "intel_gpu/graph/serialization/binary_buffer.hpp"
@@ -117,6 +119,18 @@ typedef uchar f4_e2m1;
 #endif
 )";
     return shim_types + gemmstone::microkernel::generateShim(package, language, options);
+}
+
+// Returns the OpenCL build option (with a leading space) selecting a GRF mode that satisfies a microkernel requiring
+// `grf_min` GRFs, or an empty string if the default (128 GRF) mode is sufficient. 512 GRFs per thread need Xe3p or newer.
+inline std::string get_grf_mode_option(cldnn::gpu_arch arch, int64_t grf_min) {
+    if (arch >= cldnn::gpu_arch::xe3p && grf_min > 256) {
+        return " -cl-intel-512-GRF-per-thread";
+    }
+    if (grf_min > 128) {
+        return " -cl-intel-256-GRF-per-thread";
+    }
+    return {};
 }
 
 }  // namespace micro
