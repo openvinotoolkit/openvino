@@ -19,6 +19,7 @@ Napi::Function Output<ov::Node>::get_class(Napi::Env env) {
          Output<ov::Node>::InstanceAccessor("shape", &Output<ov::Node>::get_shape, nullptr),
          Output<ov::Node>::InstanceMethod("getPartialShape", &Output<ov::Node>::get_partial_shape),
          Output<ov::Node>::InstanceMethod("getAnyName", &Output<ov::Node>::get_any_name),
+         Output<ov::Node>::InstanceMethod("setNames", &Output<ov::Node>::set_names),
          Output<ov::Node>::InstanceAccessor("anyName", &Output<ov::Node>::get_any_name, nullptr),
          Output<ov::Node>::InstanceMethod("toString", &Output<ov::Node>::get_any_name)});
 }
@@ -63,6 +64,16 @@ Napi::Value Output<ov::Node>::get_any_name(const Napi::CallbackInfo& info) {
         reportError(info.Env(), e.what());
         return info.Env().Undefined();
     }
+}
+
+Napi::Value Output<ov::Node>::set_names(const Napi::CallbackInfo& info) {
+    try {
+        OPENVINO_ASSERT(info.Length() == 1, "setNames() expects exactly one array argument.");
+        _output.set_names(js_to_cpp<std::unordered_set<std::string>>(info, 0));
+    } catch (const std::exception& e) {
+        reportError(info.Env(), e.what());
+    }
+    return info.Env().Undefined();
 }
 
 Output<const ov::Node>::Output(const Napi::CallbackInfo& info)
