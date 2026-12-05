@@ -1657,9 +1657,6 @@ TEST_P(InferWithHostCompileUnboundedTests, ImportAndInferWithUnboundedDimensions
 TEST_P(InferWithHostCompileUnboundedTests, CompileAndInferWithRankZeroScaleInputAndOutput) {
     // Skip test according to plugin specific disabledTestPatterns() (if any)
     SKIP_IF_CURRENT_TEST_IS_DISABLED()
-    if (!isTargetDevice) {
-        GTEST_SKIP() << "Skip test for current device";
-    }
 
     const auto& dims = getAttentionDims(selectedModelName);
     const auto model = makeUnboundedAttentionModel(dims, ov::Shape{}, true);
