@@ -56,6 +56,7 @@ OV_CONFIG_RELEASE_OPTION(ov::internal, value_cache_quant_mode, ov::internal::Cac
 OV_CONFIG_RELEASE_OPTION(ov::intel_gpu, mem_pool_util_threshold, 0.5, "Minimum utilization threshold (0.0~1.0) for reusable memory in the pool")
 OV_CONFIG_RELEASE_OPTION(ov::intel_gpu, offload_ratio, 0, "Percentage (0-100) of model weights to offload to disk. Currently supported for MoE experts only.", [](size_t v) { return v <= 100; })
 OV_CONFIG_RELEASE_OPTION(ov, enable_weightless, false, "Enable/Disable weightless blob")
+OV_CONFIG_RELEASE_INTERNAL_OPTION(ov::intel_gpu, export_hsm_format, false, "Select HSM instead of legacy compiled-model payload export")
 
 OV_CONFIG_RELEASE_INTERNAL_OPTION(ov::intel_gpu, enable_zero_copy_cache_load, false, "Enable/Disable zero-copy mode for model cache blob load")
 OV_CONFIG_RELEASE_INTERNAL_OPTION(ov::intel_gpu, shape_predictor_settings, {10, 16 * 1024, 2, 1.1f}, "Preallocation settings")
@@ -83,6 +84,7 @@ OV_CONFIG_RELEASE_INTERNAL_OPTION(ov::intel_gpu, pa_mixed_route_mode, std::strin
 OV_CONFIG_RELEASE_INTERNAL_OPTION(ov::intel_gpu, moe_use_gpu_mask_gen_prefill, false, "MoE 3GEMM: generate routing masks on GPU instead of CPU for the grouped GEMM prefill path")
 OV_CONFIG_RELEASE_INTERNAL_OPTION(ov::intel_gpu, moe_use_grouped_gemm_prefill, true, "MoE 3GEMM: use a single OneDNN grouped matmul per GEMM layer for the prefill path instead of the per-expert OneDNN matmul loop")
 OV_CONFIG_RELEASE_INTERNAL_OPTION(ov::intel_gpu, moe_batched_gemv_threshold, 0, "MoE 3-GEMM: token count (<=) that selects the batched GEMV decode path instead of the prefill path. 0 picks the GEMV's own default (32, or a per-device value for u3 weights)")
+OV_CONFIG_RELEASE_INTERNAL_OPTION(ov::intel_gpu, moe_dynamic_quantization_threshold, 0, "MoE 3-GEMM: the grouped GEMM path runs on dynamically quantized activations only when the token count is larger than this value (below it, u3 weights run the OneDNN grouped GEMM on f16 activations). 0 picks the implementation's own default (every token count for the u3 int8 GEMMs, 256 for the OneDNN grouped GEMM)")
 OV_CONFIG_RELEASE_INTERNAL_OPTION(ov::intel_gpu, moe_disable_fusion, false, "Disable fusion of MoE subgraph to composite MoE operation")
 OV_CONFIG_RELEASE_INTERNAL_OPTION(ov::intel_gpu, enable_ternocl_int2, true, "Enable/Disable the TernOCL implementation of FullyConnected with ternary (u2) weights; when disabled the stock kernels are used")
 OV_CONFIG_RELEASE_INTERNAL_OPTION(ov::intel_gpu, enable_rms_rope_fusion, true, "Enable/Disable the pass which folds per-head Q/K RMSNorm into RoPE")
