@@ -8,6 +8,7 @@
 #include "moe_3gemm_int3_gemv.hpp"
 #include "moe_otd_runtime.hpp"
 #include "moe_3gemm_swiglu_opt.hpp"
+#include "moe_scatter_reduction_row_lut.hpp"
 #include "openvino/runtime/shared_buffer.hpp"
 #include "lru_cache.hpp"
 #include "expert_weight_providers.hpp"
@@ -369,13 +370,14 @@ protected:
         auto desc = params.typed_desc<moe_3gemm_fused_compressed>();
 
         auto hidden_size = desc->_config.hidden_size;
-        auto [local_threads_count, batches_per_thread, unaligned_elements] = calc_thread_count(const_cast<RuntimeParams&>(params), 4, hidden_size);
+        const auto dispatch = MoeScatterReductionRowLut::get_dispatch(params.get_device_info().max_work_group_size, hidden_size);
 
         jit.make("OPTIONAL_SHAPE_INFO_ARG", "");
         jit.make("ACTIVE_EXPERTS", desc->_config.top_k);
         jit.make("HIDDEN_SIZE", hidden_size);
-        jit.make("VEC_BLK_SIZE", 4);
-        jit.make("BATCHES_PER_THREAD", batches_per_thread);
+        jit.make("VEC_BLK_SIZE", dispatch.vec_size);
+        jit.make("BATCHES_PER_THREAD", dispatch.batches_per_thread);
+        jit.make("HIDDEN_SIZE_TAIL", dispatch.has_tail);
 
         jit.make("INPUT0_TYPE", "half");  // mlp_down output
         jit.make("INPUT1_TYPE", "half");  // experts router weights
@@ -2908,8 +2910,9 @@ public:
         // Step 6: scatter_reduce – weighted accumulate into output
         // ----------------------------------------------------------------
         {
-            auto [local_threads_count, batches_per_thread, _unused] =
-                calc_thread_count(const_cast<RuntimeParams&>(*instance.get_impl_params()), 4, _hidden_size);
+            const auto local_threads_count =
+                MoeScatterReductionRowLut::get_dispatch(instance.get_impl_params()->get_device_info().max_work_group_size, static_cast<size_t>(_hidden_size))
+                    .local_threads;
 
             ret_event = execute_stage(
                 {ret_event},
