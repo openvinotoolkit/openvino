@@ -68,8 +68,11 @@ bool MatMulKleidiAIExecutor::supports(const FCConfig& config) {
         return false;
     }
 
-    return config.descs.at(ARG_WEI)->getPrecision() == element::f32 ||
-           useDynamicQuantizationImpl(config.attrs, config.descs.at(ARG_WEI));
+    if (weiPrec == element::f32) {
+        return true;
+    }
+
+    return useDynamicQuantizationImpl(config.attrs, config.descs.at(ARG_WEI));
 }
 
 bool MatMulKleidiAIExecutor::isGroupQuantizationEnabled(const MemoryArgs& memory) {
@@ -119,6 +122,9 @@ MatMulKleidiAIExecutor::MatMulKleidiAIExecutor(const FCAttrs& attrs,
     const bool useDynamicQuant = useDynamicQuantizationImpl(attrs, originalWeightsDesc);
     if (!useDynamicQuant) {
         kernelLookupKey = kernelLookup::WEIGHT_FP32;
+        if (hasArmISASupport(ArmISA::SME2)) {
+            kernelLookupKey |= kernelLookup::ISA_SME2;
+        }
     } else {
         const auto weightPrecision = memory.at(ARG_WEI)->getDescPtr()->getPrecision();
         if (weightPrecision == element::i4 || weightPrecision == element::u4) {
@@ -165,8 +171,14 @@ MatMulKleidiAIExecutor::MatMulKleidiAIExecutor(const FCAttrs& attrs,
     };
 
     switch (kernelLookupKey) {
-    case WEIGHT_FP32: {
-        _kernel = std::make_shared<kai_common::uKernel<kai_common::KAIKernelTag::F32_NEON_MLA>>(N, K);
+    case WEIGHT_FP32:
+    case WEIGHT_FP32 | ISA_SME2: {
+        if ((kernelLookupKey & ISA_SME2) != 0) {
+            _kernel =
+                std::make_shared<kai_common::uKernel<kai_common::KAIKernelTag::F32_SME2_MOPA>>(N, K, lhsPackedMem);
+        } else {
+            _kernel = std::make_shared<kai_common::uKernel<kai_common::KAIKernelTag::F32_NEON_MLA>>(N, K);
+        }
 
         auto dstDesc = originalWeightsDesc->cloneWithNewPrecision(memory.at(ARG_SRC)->getDescPtr()->getPrecision());
         auto dnnlDstDesc = MemoryDescUtils::convertToDnnlMemoryDesc(dstDesc);
@@ -174,6 +186,10 @@ MatMulKleidiAIExecutor::MatMulKleidiAIExecutor(const FCAttrs& attrs,
             dnnlDstDesc = acl_fc_executor::makeTransposedWeightDescriptor(dnnlDstDesc, dnnlSrcDesc);
             aclfcAttrs.isWeightsRepacked = true;
         }
+
+        aclfcAttrs.weightsCacheTag = attrs.weightsNonTransposed ? "kleidiai_kn" : "kleidiai_nk";
+        aclfcAttrs.weightsCacheTag += attrs.postOps.empty() ? "_unfused_" : "_fused_";
+        aclfcAttrs.weightsCacheTag += dnnlDstDesc ? dnnlDstDesc->serializeFormat() : "";
 
         const MemoryCPtr packedWeights =
             acl_fc_executor::reorderWeights(memory, context, aclfcAttrs, dnnlSrcDesc, dnnlDstDesc);
