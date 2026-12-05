@@ -75,6 +75,24 @@ inline bool can_use_dual_nibble_v(bool is_kv_compressed, ov::element::Type kv_ca
     return is_kv_compressed && data_type_traits::is_i4_u4(kv_cache_dt) && is_v_head_aligned_for_dual_nibble(v_head_size);
 }
 
+// The INT4 paths of pa_sdpa_opt that factor scale and zero point out of the sums read both as one
+// 32-bit word holding two fp16 values, and the key path reads a 16-token column as 8 packed bytes.
+inline bool has_int4_factored_kv_layout(const kernel_impl_params& params) {
+    const auto kv_cache_dt = params.get_program().get_config().get_kv_cache_precision();
+    return get_kv_compressed(params) && data_type_traits::is_i4_u4(kv_cache_dt) &&
+           params.input_layouts[PagedAttentionInputIdx::KEY].data_type == data_types::f16 && subgroup_size == 16 && paged_attention_block_size == subgroup_size;
+}
+
+inline bool can_use_int4_factored_k(const kernel_impl_params& params) {
+    const auto desc = params.typed_desc<paged_attention>();
+    return has_int4_factored_kv_layout(params) && desc->is_key_by_channel && desc->k_head_size % subgroup_size == 0;
+}
+
+inline bool can_use_int4_factored_v(const kernel_impl_params& params) {
+    const auto desc = params.typed_desc<paged_attention>();
+    return has_int4_factored_kv_layout(params) && is_v_head_aligned_for_dual_nibble(desc->v_head_size);
+}
+
 inline size_t get_element_size(ov::element::Type_t type) {
     return ov::element::Type(type).size();
 }
@@ -564,6 +582,12 @@ public:
         auto jit = PagedAttentionGeneratorBase::get_jit_constants(params);
         jit.make("SDPA_STAGE_0", 1);
         jit.make("HEADS_PER_WI", 1);
+        if (can_use_int4_factored_k(params)) {
+            jit.make("USE_INT4_FACTORED_K_OPT", 1);
+        }
+        if (can_use_int4_factored_v(params)) {
+            jit.make("USE_INT4_FACTORED_V_OPT", 1);
+        }
 
         const auto desc = params.typed_desc<paged_attention>();
         const auto has_alibi = params.get_input_layout(PagedAttentionInputIdx::ALIBI).count() > 0;

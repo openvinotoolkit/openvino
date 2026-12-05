@@ -362,7 +362,103 @@ KERNEL(pa_sdpa_opt)(
 #endif
 
             // Loop for qk_index
-#if IS_KV_COMPRESSED && IS_INT4_COMPRESSED && defined(IS_KEY_BY_CHANNEL)
+#if defined(USE_INT4_FACTORED_K_OPT) && QUERIES_PER_WI == 1 && (K_HEAD_SIZE == 64 || K_HEAD_SIZE == 128)
+            // INT4 BY_CHANNEL, lane per head dim: lane sglid takes dims sglid + 16 * j. Each column is
+            // 8 packed bytes (token t at byte t / 2, nibble t % 2) then scale and zp as half, read as
+            // three aligned words. Each lane accumulates all 16 tokens over its dims; a reduce-scatter
+            // across the subgroup leaves token sglid's score on lane sglid.
+            // Limited to head sizes 64 and 128: at 96 its 16 partial sums take Xe3 from 96 to 128 GRF
+            // per thread and the lost occupancy costs more than the path saves; the lane-per-token
+            // path below stays within 64.
+            {
+                float part[KEY_VEC_SIZE];
+                float zp_dot = 0.0f;
+                unroll_for (uint t = 0; t < KEY_VEC_SIZE; t++) part[t] = 0.0f;
+                unroll_for (uint j = 0; j < K_HEAD_SIZE / SUBGROUP_SIZE; j++) {
+                    const uint dim = j * SUBGROUP_SIZE + sglid;
+                    const __global uint* col = (const __global uint*)(key_cache + key_block_offset + dim * hidden_stride);
+                    const uint w0 = col[0];
+                    const uint w1 = col[1];
+                    const half2 sz = as_half2(col[2]);
+#if STORE_QUERY_TO_SLM
+                    const float qd = slm_query[dim];
+#else
+                    const float qd = q_val[j];
+#endif
+                    const float qs = qd * (float)sz.s0;
+                    zp_dot = mad(qs, (float)sz.s1, zp_dot);
+                    unroll_for (uint t = 0; t < KEY_VEC_SIZE; t++) {
+                        const uint w = t < 8 ? w0 : w1;
+                        part[t] = mad(qs, (float)((w >> (4 * (t % 8))) & 0xF), part[t]);
+                    }
+                }
+                zp_dot = sub_group_reduce_add(zp_dot);
+                unroll_for (uint i = 0; i < 8; i++) {
+                    const bool hi = sglid & 8;
+                    const float send = hi ? part[i] : part[i + 8];
+                    part[i] = (hi ? part[i + 8] : part[i]) + intel_sub_group_shuffle_xor(send, 8);
+                }
+                unroll_for (uint i = 0; i < 4; i++) {
+                    const bool hi = sglid & 4;
+                    const float send = hi ? part[i] : part[i + 4];
+                    part[i] = (hi ? part[i + 4] : part[i]) + intel_sub_group_shuffle_xor(send, 4);
+                }
+                unroll_for (uint i = 0; i < 2; i++) {
+                    const bool hi = sglid & 2;
+                    const float send = hi ? part[i] : part[i + 2];
+                    part[i] = (hi ? part[i + 2] : part[i]) + intel_sub_group_shuffle_xor(send, 2);
+                }
+                {
+                    const bool hi = sglid & 1;
+                    const float send = hi ? part[0] : part[1];
+                    part[0] = (hi ? part[1] : part[0]) + intel_sub_group_shuffle_xor(send, 1);
+                }
+                qk_acc += part[0] - zp_dot;
+            }
+#elif defined(USE_INT4_FACTORED_K_OPT) && (QUERIES_PER_WI == 1 || HEADS_LEFTOVERS_NUM == 0)
+            // INT4 BY_CHANNEL, one or several heads per work-item: lane per token, as the generic path below,
+            // but the block's columns (ADJUSTED_PAGED_ATTENTION_BLOCK_SIZE bytes each: 8 packed bytes,
+            // then scale and zp as half) are read with coalesced subgroup block reads, and each
+            // column's packed word is taken by a uniform broadcast. Per head, q * scale is formed once
+            // per head dim, so an element is one float FMA on the raw nibble for every head of the KV
+            // group, and the zero-point term is subtracted once at the end.
+            {
+                #define KEY_WORDS_PER_COLUMN (ADJUSTED_PAGED_ATTENTION_BLOCK_SIZE / 4)
+                const __global uint* kb = (const __global uint*)(key_cache + key_block_offset);
+                uint kw[K_HEAD_SIZE * KEY_WORDS_PER_COLUMN / SUBGROUP_SIZE];
+                unroll_for (uint r = 0; r < K_HEAD_SIZE * KEY_WORDS_PER_COLUMN / SUBGROUP_SIZE; r++)
+                    kw[r] = intel_sub_group_block_read(kb + r * SUBGROUP_SIZE);
+                const uint shift = 4 * (sglid % 8);
+                const bool upper = sglid >= 8;
+                float acc[QUERIES_PER_WI];
+                float zp_dot[QUERIES_PER_WI];
+                unroll_for (uint q = 0; q < QUERIES_PER_WI; q++) { acc[q] = 0.0f; zp_dot[q] = 0.0f; }
+                unroll_for (uint j = 0; j < K_HEAD_SIZE / SUBGROUP_SIZE; j++) {
+                    const uint dim = j * SUBGROUP_SIZE + sglid;
+                    const half2 sz = as_half2(kb[dim * KEY_WORDS_PER_COLUMN + PACKED_K_BLOCK_SIZE / 4]);
+                    float qs[QUERIES_PER_WI];
+                    unroll_for (uint q = 0; q < QUERIES_PER_WI; q++) {
+#if STORE_QUERY_TO_SLM
+                        qs[q] = (float)slm_query[q * K_HEAD_SIZE + dim] * (float)sz.s0;
+#else
+                        qs[q] = (float)q_val[j] * (float)sz.s0;
+#endif
+                        zp_dot[q] = mad(qs[q], (float)sz.s1, zp_dot[q]);
+                    }
+                    unroll_for (uint i = 0; i < SUBGROUP_SIZE; i++) {
+                        const uint w_lo = (j * SUBGROUP_SIZE + i) * KEY_WORDS_PER_COLUMN;
+                        const uint lo = sub_group_broadcast(kw[w_lo / SUBGROUP_SIZE], w_lo % SUBGROUP_SIZE);
+                        const uint hi = sub_group_broadcast(kw[(w_lo + 1) / SUBGROUP_SIZE], (w_lo + 1) % SUBGROUP_SIZE);
+                        const float k = (float)(((upper ? hi : lo) >> shift) & 0xF);
+                        unroll_for (uint q = 0; q < QUERIES_PER_WI; q++)
+                            acc[q] = mad(sub_group_broadcast(qs[q], i), k, acc[q]);
+                    }
+                }
+                unroll_for (uint q = 0; q < QUERIES_PER_WI; q++)
+                    GET_VECTOR_ELEMENT(qk_acc, q) += acc[q] - sub_group_reduce_add(zp_dot[q]);
+                #undef KEY_WORDS_PER_COLUMN
+            }
+#elif IS_KV_COMPRESSED && IS_INT4_COMPRESSED && defined(IS_KEY_BY_CHANNEL)
             // INT4 BY_CHANNEL: dim order {0,1,3,2}: [blocks, heads, head_size, packed_block+scales]
             // Each column (head dim) = COMP_K_OFFSET packed bytes + 4 bytes scale/zp.
             // Token sglid's u4 value is at packed byte sglid/2, nibble sglid%2.
@@ -768,6 +864,44 @@ KERNEL(pa_sdpa_opt)(
 
         const uint start_block_idx = block_indices_begins[subsequence_idx] + swa_start_block + partition_idx * PAGED_ATTENTION_BLOCKS_PER_PARTITION;
 
+#if defined(USE_INT4_FACTORED_V_OPT) && (QUERIES_PER_WI == 1 || HEADS_LEFTOVERS_NUM == 0)
+        // sum_t p_t * scale_t * (v_t - zp_t): each token's p * scale and p * scale * zp are formed
+        // once on the lane holding the token, each packed byte is read and split once for all
+        // QUERIES_PER_WI heads, so an element is one float FMA on the raw nibble per head, and the
+        // zero-point term is subtracted once at the end.
+        {
+            float v_lo[QUERIES_PER_WI], v_hi[QUERIES_PER_WI], zp_sum[QUERIES_PER_WI];
+            unroll_for (uint q = 0; q < QUERIES_PER_WI; q++) {
+                v_lo[q] = 0.0f;
+                v_hi[q] = 0.0f;
+                zp_sum[q] = 0.0f;
+            }
+            for (uint block_num = block_start_idx; block_num < block_end_idx; block_num++) {
+                const uint head_idx = head_num_idx / KV_HEADS_GROUP_SIZE;
+                const uint packed_block_offset = block_indices[start_block_idx + block_num] * KV_HEADS_NUM * phys_adjusted_v_head_size * PAGED_ATTENTION_BLOCK_SIZE
+                                               + head_idx * phys_adjusted_v_head_size * PAGED_ATTENTION_BLOCK_SIZE;
+                const half2 sz = as_half2(*(const __global uint*)(value_cache + packed_block_offset + sglid * phys_adjusted_v_head_size + phys_v_head_size));
+                float a[QUERIES_PER_WI];
+                unroll_for (uint q = 0; q < QUERIES_PER_WI; q++) {
+                    a[q] = (float)slm_qk_vals[q * SEQ_LEN_PARTITION_SIZE + block_num * PAGED_ATTENTION_BLOCK_SIZE + sglid] * (float)sz.s0;
+                    zp_sum[q] = mad(a[q], (float)sz.s1, zp_sum[q]);
+                }
+                unroll_for (uint i = 0; i < PAGED_ATTENTION_BLOCK_SIZE; i++) {
+                    const uchar pb = BLOCK_READN(INPUT2_TYPE, 1, value_cache, packed_block_offset + i * phys_adjusted_v_head_size + packed_byte_idx);
+                    unroll_for (uint q = 0; q < QUERIES_PER_WI; q++) {
+                        const float ai = sub_group_broadcast(a[q], i);
+                        v_lo[q] = mad(ai, (float)(pb & 0xF), v_lo[q]);
+                        v_hi[q] = mad(ai, (float)(pb >> 4), v_hi[q]);
+                    }
+                }
+            }
+            unroll_for (uint q = 0; q < QUERIES_PER_WI; q++) {
+                const float zs = sub_group_reduce_add(zp_sum[q]);
+                GET_VECTOR_ELEMENT(acc_lo, q) = (OUTPUT_TYPE)(v_lo[q] - zs);
+                GET_VECTOR_ELEMENT(acc_hi, q) = (OUTPUT_TYPE)(v_hi[q] - zs);
+            }
+        }
+#else
         for (uint block_num = block_start_idx; block_num < block_end_idx; block_num++) {
             const uint head_idx = head_num_idx / KV_HEADS_GROUP_SIZE;
             const uint block_offset = block_indices[start_block_idx + block_num] * KV_HEADS_NUM * ADJUSTED_V_HEAD_SIZE * PAGED_ATTENTION_BLOCK_SIZE + head_idx * ADJUSTED_V_HEAD_SIZE * PAGED_ATTENTION_BLOCK_SIZE;
@@ -873,6 +1007,7 @@ KERNEL(pa_sdpa_opt)(
             }
 #endif
         }
+#endif
 
 #if SG_SCALE_FACTOR > 1
         if (sgid >= SUBGROUPS_PER_WG / SG_SCALE_FACTOR) {

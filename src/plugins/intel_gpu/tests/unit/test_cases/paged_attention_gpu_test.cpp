@@ -176,6 +176,85 @@ INSTANTIATE_TEST_SUITE_P(
     paged_attention_u4_swa_tail_test,
     ::testing::Values(paged_attention_test_params{{{1, 35}}, 8, 2, 128, 128, 16, 16, ENABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_CHANNEL, DYNAMIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, false, {}, {}, ov::element::u4}));
 
+// The fixture's data has a standard deviation of about 0.1, so softmax over many tokens is nearly
+// flat and the output stays below the int4 tolerance whatever the kernel does with the keys. Here
+// queries are scaled so that a few tokens dominate each softmax, and keys and values lie on a
+// 16-level u4 grid with both ends present in every quantization group (a key channel within a
+// block, a value row), so the cache holds them exactly: the reference attends
+// over the unquantized inputs, and the output, of order 0.1 to 1, exposes any decoding error.
+class paged_attention_u4_peaked_scores_test : public PagedAttentionTest<paged_attention_test_params> {};
+
+TEST_P(paged_attention_u4_peaked_scores_test, matches_cpu_reference) {
+    auto p = GetParam();
+    ASSERT_TRUE(this->pam.has_value());
+    auto& pam = *this->pam;
+
+    std::mt19937 gen(4321);
+    std::uniform_real_distribution<float> uniform(-1.0f, 1.0f);
+    std::uniform_int_distribution<int> level(0, 15);
+    const auto grid = [&]() {
+        return ov::float16{-1.0f + 2.0f * static_cast<float>(level(gen)) / 15.0f};
+    };
+    constexpr float query_scale = 8.0f;
+    for (auto& query : pam.query_data)
+        for (auto& q : query)
+            q = ov::float16{uniform(gen) * query_scale};
+    for (auto& key : pam.key_data) {
+        for (auto& k : key)
+            k = grid();
+        const int row = p.num_kv_heads * p.k_head_size;
+        const int tokens = static_cast<int>(key.size()) / row;
+        for (int block_start = 0; block_start < tokens; block_start += p.block_size) {
+            const int n = std::min(p.block_size, tokens - block_start);
+            ASSERT_GE(n, 2) << "each block needs two tokens to carry both ends of the grid";
+            for (int c = 0; c < row; c++) {
+                // A range per channel and block, so the zero-point term differs between blocks
+                // instead of shifting every score by the same amount.
+                const float range = 0.5f * static_cast<float>(1 << (gen() % 3));
+                for (int t = 0; t < n; t++) {
+                    auto& k = key[static_cast<size_t>(block_start + t) * row + c];
+                    k = ov::float16{static_cast<float>(k) * range};
+                }
+                const int lo = static_cast<int>(gen() % n);
+                const int hi = (lo + 1 + static_cast<int>(gen() % (n - 1))) % n;
+                key[static_cast<size_t>(block_start + lo) * row + c] = ov::float16{-range};
+                key[static_cast<size_t>(block_start + hi) * row + c] = ov::float16{range};
+            }
+        }
+    }
+    for (auto& value : pam.value_data) {
+        for (size_t row = 0; row < value.size(); row += p.v_head_size) {
+            for (int d = 0; d < p.v_head_size; d++)
+                value[row + d] = grid();
+            value[row + level(gen) % p.v_head_size] = ov::float16{-1.0f};
+            value[row + (level(gen) + 16) % p.v_head_size] = ov::float16{1.0f};
+        }
+    }
+
+    auto result = run_gpu_inference(pam, p);
+    // The cache holds the inputs exactly, so the int4 quantization allowance does not apply.
+    this->tolerance = 1e-2f;
+    const auto reference = PagedAttentionReference(pam).get_reference(result.key_cache_mem);
+    compare(result.outputs.at("output_data").get_memory(), nullptr, nullptr, reference);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    regression_paged_attention_u4_peaked_scores,
+    paged_attention_u4_peaked_scores_test,
+    ::testing::Values(
+        // single-token kernel, one head per work-item
+        paged_attention_test_params{{{1, 15}}, 2, 2, 128, 128, 16, 0, ENABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_CHANNEL, DYNAMIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, false, {}, {}, ov::element::u4},
+        paged_attention_test_params{{{1, 34}}, 2, 2, 128, 128, 16, 0, ENABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_CHANNEL, DYNAMIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, false, {}, {}, ov::element::u4},
+        paged_attention_test_params{{{1, 300}}, 2, 2, 128, 128, 16, 0, ENABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_CHANNEL, DYNAMIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, false, {}, {}, ov::element::u4},
+        paged_attention_test_params{{{1, 515}}, 8, 2, 64, 64, 16, 0, ENABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_CHANNEL, DYNAMIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, false, {}, {}, ov::element::u4},
+        // single-token kernel, one head per work-item, a head size that takes the lane-per-token key path
+        paged_attention_test_params{{{1, 300}}, 4, 4, 96, 96, 16, 0, ENABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_CHANNEL, DYNAMIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, false, {}, {}, ov::element::u4},
+        // GQA kernel (context >= 4096), several heads of a KV group per work-item
+        paged_attention_test_params{{{1, 4200}}, 8, 2, 128, 128, 16, 0, ENABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_CHANNEL, DYNAMIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, false, {}, {}, ov::element::u4},
+        paged_attention_test_params{{{1, 4113}}, 8, 2, 64, 64, 16, 0, ENABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_CHANNEL, DYNAMIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, false, {}, {}, ov::element::u4},
+        paged_attention_test_params{{{1, 4200}}, 12, 2, 128, 128, 16, 0, ENABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_CHANNEL, DYNAMIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, false, {}, {}, ov::element::u4},
+        paged_attention_test_params{{{1, 4200}}, 32, 4, 128, 128, 16, 0, ENABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_CHANNEL, DYNAMIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, false, {}, {}, ov::element::u4}));
+
 class paged_attention_swa_partition_finalization_test : public PagedAttentionTest<paged_attention_test_params> {};
 
 TEST_P(paged_attention_swa_partition_finalization_test, ignores_inactive_partition) {
@@ -718,6 +797,15 @@ INSTANTIATE_TEST_SUITE_P(smoke_paged_attention, paged_attention_test, ::testing:
     paged_attention_test_params{ {{1, 34}}, 8, 2, 64, 64, 16, 0, ENABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_CHANNEL, DYNAMIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, false, {}, {}, ov::element::u4 }, // 2nd token, GQA 8/2 u4+BY_CHANNEL
     // Test optimization logic (exercises USE_DUAL_NIBBLE_V_OPT when v_head_size/2 % SUBGROUP_SIZE == 0)
     paged_attention_test_params{ {{1, 34}}, 24, 8, 128, 128, 16, 0, ENABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_CHANNEL, DYNAMIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, false, {}, {}, ov::element::u4 }, // 2nd token, GQA 24/8 head_size=128 u4 (LLaMA-3.2-3B config, dual-nibble)
+    /* u4 GQA kernel path (single sequence, context >= 4096): K and V decoded once per KV group */
+    paged_attention_test_params{ {{1, 4200}}, 8, 2, 128, 128, 16, 0, ENABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_CHANNEL, DYNAMIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, false, {}, {}, ov::element::u4 }, // GQA kernel, kv_group_size=4, head_size=128 u4
+    paged_attention_test_params{ {{1, 4113}}, 8, 2, 64, 64, 16, 0, ENABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_CHANNEL, DYNAMIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, false, {}, {}, ov::element::u4 }, // GQA kernel, kv_group_size=4, head_size=64 u4, partial last block
+    paged_attention_test_params{ {{1, 4351}}, 4, 2, 128, 128, 16, 0, ENABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_CHANNEL, DYNAMIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, false, {}, {}, ov::element::u4 }, // GQA kernel, kv_group_size=2 (3 heads per work-item, heads leftover: generic u4 path), head_size=128, block-aligned, partial last partition
+    paged_attention_test_params{ {{1, 4200}}, 32, 4, 128, 128, 16, 0, ENABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_CHANNEL, DYNAMIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, false, {}, {}, ov::element::u4 }, // GQA kernel, kv_group_size=8 (two work-items per group), head_size=128 u4
+    paged_attention_test_params{ {{1, 4200}}, 12, 2, 128, 128, 16, 0, ENABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_CHANNEL, DYNAMIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, false, {}, {}, ov::element::u4 }, // GQA kernel, kv_group_size=6 (3 heads per work-item), head_size=128 u4
+    paged_attention_test_params{ {{1, 4200}}, 14, 2, 128, 128, 16, 0, ENABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_CHANNEL, DYNAMIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, false, {}, {}, ov::element::u4 }, // GQA kernel, kv_group_size=7 (heads leftover: generic u4 path), head_size=128
+    paged_attention_test_params{ {{1, 4200}}, 8, 2, 128, 128, 16, 512, ENABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_CHANNEL, DYNAMIC_INPUT_PAD, DISABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, false, {}, {}, ov::element::u4 }, // GQA kernel + SWA, head_size=128 u4
+    paged_attention_test_params{ {{1, 4200}}, 8, 2, 64, 64, 16, 0, ENABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_CHANNEL, STATIC_INPUT_PAD, ENABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, false, {}, {}, ov::element::u4 }, // GQA kernel + scores, head_size=64 u4
 
     paged_attention_test_params{ {{1, 4200}}, 8, 2, 64, 64, 16, 8, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, ENABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, false }, // GQA 8/2 + scores + sw=8, kv_group_size=4 -> QUERIES_PER_WI=4
     paged_attention_test_params{ {{1, 4200}}, 4, 2, 64, 64, 16, 8, DISABLE_CACHE_COMPRESSION, ov::internal::CacheQuantMode::BY_TOKEN, STATIC_INPUT_PAD, ENABLE_SCORES, DISABLE_ROTATION, DISABLE_FA_V2, false, 0, {}, false }, // GQA 4/2 + scores + sw=8, kv_group_size=2 -> QUERIES_PER_WI=2
