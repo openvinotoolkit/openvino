@@ -2250,17 +2250,9 @@ void jit_exp_emitter::emit_isa(const std::vector<size_t>& in_vec_idxs, const std
         }
     };
 
-    auto blend_with_mask = [&](const Vmm& vmm_dst, const Xbyak::Operand& src) {
-        if (host_isa_ == x64::avx512_core) {
-            h->vblendmps(vmm_dst | k_mask, vmm_dst, src);
-        } else {
-            h->uni_vblendvps(vmm_dst, vmm_dst, src, vmm_mask);
-        }
-    };
-
     h->uni_vmovups(vmm_aux1, table_val("ln_flt_min_f"));
-    // get mask of values lower than log(FLT_MIN) to zero them in the output
-    compute_cmp_mask(vmm_src, vmm_aux1, _cmp_lt_os);
+    // get mask of values to keep in the output: x >= log(FLT_MIN) or NaN. The other values are zeroed.
+    compute_cmp_mask(vmm_src, vmm_aux1, x64::jit_generator_t::_cmp_nlt_us);
 
     h->uni_vminps(vmm_dst, vmm_src, table_val("ln_flt_max_f"));
     h->uni_vmaxps(vmm_dst, vmm_dst, vmm_aux1);
@@ -2281,16 +2273,10 @@ void jit_exp_emitter::emit_isa(const std::vector<size_t>& in_vec_idxs, const std
     // x = x - fx * ln2
     h->uni_vfnmadd231ps(vmm_aux0, vmm_aux1, table_val("ln2f"));
 
-    // compute 2^n
+    // n << 23, i.e. n moved to the exponent field of an fp32 value
     h->uni_vcvtps2dq(vmm_aux1, vmm_dst);
-    h->uni_vpaddd(vmm_aux1, vmm_aux1, table_val("exponent_bias"));
     const int n_mantissa_bits = 23;
     h->uni_vpslld(vmm_aux1, vmm_aux1, n_mantissa_bits);
-
-    // use vmm_dst as tmp vmm_zero when applying mask
-    h->uni_vpxor(vmm_dst, vmm_dst, vmm_dst);
-    // set zeroes at those points which were < log(FLT_MIN)
-    blend_with_mask(vmm_aux1, vmm_dst);
 
     // compute polynomial
     h->uni_vmovups(vmm_dst, table_val("pol5"));
@@ -2299,8 +2285,16 @@ void jit_exp_emitter::emit_isa(const std::vector<size_t>& in_vec_idxs, const std
     h->uni_vfmadd213ps(vmm_dst, vmm_aux0, table_val("pol2"));
     h->uni_vfmadd213ps(vmm_dst, vmm_aux0, table_val("pol1"));
     h->uni_vfmadd213ps(vmm_dst, vmm_aux0, table_val("one"));
-    // y = y * 2^n
-    h->uni_vmulps(vmm_dst, vmm_dst, vmm_aux1);
+
+    // y = y * 2^n, computed by adding n to the exponent of y. Unlike building 2^n first, this does not
+    // overflow for n = 128, which x close to log(FLT_MAX) reaches while y * 2^n is still finite.
+    // Then zero the points which were < log(FLT_MIN) with the mask.
+    if (host_isa_ == x64::avx512_core) {
+        h->vpaddd(vmm_dst | k_mask | h->T_z, vmm_dst, vmm_aux1);
+    } else {
+        h->uni_vpaddd(vmm_dst, vmm_dst, vmm_aux1);
+        h->uni_vpand(vmm_dst, vmm_dst, vmm_mask);
+    }
 }
 
 void jit_exp_emitter::register_table_entries() {
@@ -2316,7 +2310,6 @@ void jit_exp_emitter::register_table_entries() {
     push_arg_entry_of("log2ef", 0x3fb8aa3b, true);
     push_arg_entry_of("ln_flt_max_f", 0x42b17218, true);
     push_arg_entry_of("ln_flt_min_f", 0xc2aeac50, true);
-    push_arg_entry_of("exponent_bias", 0x0000007f, true);
 }
 
 size_t jit_exp_emitter::aux_vecs_count() const {
