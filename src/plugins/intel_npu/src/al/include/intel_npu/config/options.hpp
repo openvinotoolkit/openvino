@@ -171,6 +171,22 @@ struct PLATFORM final : OptionBase<PLATFORM, std::string> {
     }
 };
 
+// Empty means no descriptor. The plugin parses the value and hands the described device to the compiler the way it
+// hands the backend device for online compilation, so the option itself is never passed to the compiler.
+struct COMPILATION_DEVICE_DESCRIPTOR final : OptionBase<COMPILATION_DEVICE_DESCRIPTOR, std::string> {
+    static std::string_view key() {
+        return ov::compilation_device_descriptor.name();
+    }
+
+    static std::string defaultValue() {
+        return {};
+    }
+
+    static OptionMode mode() {
+        return OptionMode::RunTime;
+    }
+};
+
 struct DEVICE_ID final : OptionBase<DEVICE_ID, std::string> {
     static std::string_view key() {
         return ov::device::id.name();
