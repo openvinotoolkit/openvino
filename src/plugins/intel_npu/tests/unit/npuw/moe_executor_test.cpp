@@ -217,36 +217,43 @@ public:
                     const ov::element::Type& score_type,
                     size_t pool,
                     bool with_shared_scale = false,
-                    size_t active_experts = selected)
+                    size_t active_experts = selected,
+                    size_t features = hidden,
+                    bool copy_expert_weights = false,
+                    const ov::element::Type& weight_type = ov::element::f32)
         : token_count(tokens),
           active_expert_count(active_experts),
+          feature_count(features),
           scores(score_type, ov::Shape{experts, tokens, 1}),
-          weights(ov::element::f32, ov::Shape{experts, 1, hidden}),
-          shared_scale(ov::element::f32, ov::Shape{hidden}),
+          weights(weight_type, ov::Shape{experts, 1, features}),
+          shared_scale(ov::element::f32, ov::Shape{features}),
           log(std::make_shared<ExecutionLog>()) {
         const bool decode = tokens == 1;
-        auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{decode ? 1 : chunk, hidden});
+        auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{decode ? 1 : chunk, features});
         ov::ParameterVector params{x};
         ov::OutputVector contributions;
         auto state = std::make_shared<ov::npuw::compiled::MoEExperts>();
         state->num_experts = experts;
         state->num_active_experts = active_experts;
-        state->expert_hidden_dim = hidden;
+        state->expert_hidden_dim = features;
         state->input_token_count = tokens;
         state->_expert_input = {0, 0};
         state->_router_scores = {1, 1};
         for (size_t slot = 0; slot < (decode ? active_experts : 1); ++slot) {
             auto score = std::make_shared<ov::op::v0::Parameter>(score_type, ov::Shape{1, decode ? 1 : chunk, 1});
-            auto weight = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 1, hidden});
+            auto weight = std::make_shared<ov::op::v0::Parameter>(weight_type, ov::Shape{1, 1, features});
             state->_param_mapping[1].push_back(params.size());
             params.push_back(score);
             state->_param_mapping[2].push_back(params.size());
             params.push_back(weight);
+            ov::Output<ov::Node> arithmetic_weight = weight;
+            if (weight_type != ov::element::f32)
+                arithmetic_weight = std::make_shared<ov::op::v0::Convert>(weight, ov::element::f32);
             ov::Output<ov::Node> contribution =
-                std::make_shared<ov::op::v1::Multiply>(std::make_shared<ov::op::v1::Multiply>(x, weight),
+                std::make_shared<ov::op::v1::Multiply>(std::make_shared<ov::op::v1::Multiply>(x, arithmetic_weight),
                                                        std::make_shared<ov::op::v0::Convert>(score, ov::element::f32));
             if (with_shared_scale) {
-                auto scale = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{hidden});
+                auto scale = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{features});
                 state->_param_mapping[3].push_back(params.size());
                 params.push_back(scale);
                 contribution = std::make_shared<ov::op::v1::Multiply>(contribution, scale);
@@ -268,20 +275,32 @@ public:
         desc.replaced_by = 0;
         desc.param_base = 2;
         desc.closure.get().closure = {weights};
-        for (size_t feature = 0; feature < hidden; ++feature)
+        for (size_t feature = 0; feature < features; ++feature)
             shared_scale.data<float>()[feature] = with_shared_scale ? static_cast<float>(feature + 1) : 1.0f;
         if (with_shared_scale)
             desc.closure.get().closure.push_back(shared_scale);
-        for (size_t expert = 0; expert < experts; ++expert)
-            std::fill_n(weights.data<float>() + expert * hidden, hidden, 1024.0f * static_cast<float>(expert + 1));
+        for (size_t expert = 0; expert < experts; ++expert) {
+            if (weight_type == ov::element::i4) {
+                OPENVINO_ASSERT(features % 2 == 0);
+                const auto value = static_cast<uint8_t>(expert + 1);
+                std::memset(weight_data(expert), value | (value << 4), weights.get_byte_size() / experts);
+            } else {
+                std::fill_n(weights.data<float>() + expert * features,
+                            features,
+                            1024.0f * static_cast<float>(expert + 1));
+            }
+        }
         request = {desc.compiled_model->create_infer_request(), {}};
         executor = std::make_unique<ov::npuw::moe::MoEExecutor>(
             *this,
             [this](const ov::element::Type& type, const ov::Shape& shape, const std::string& device) {
+                ++allocator_calls;
                 auto result = allocate_mem(type, shape, device);
-                accumulator = ov::make_tensor(result);
+                if (token_count > 1)
+                    accumulator = ov::make_tensor(result);
                 return result;
-            });
+            },
+            copy_expert_weights);
         executor->prepare(0, 0, 1, decode ? pool : 0);
         log->calls.clear();  // Exclude pool warmups.
     }
@@ -298,10 +317,13 @@ public:
         return scores.get_element_type() == ov::element::f32 ? scores.data<float>()[offset]
                                                              : static_cast<float>(scores.data<ov::float16>()[offset]);
     }
+    void* weight_data(size_t expert) {
+        return static_cast<uint8_t*>(weights.data()) + expert * (weights.get_byte_size() / experts);
+    }
     void bind(float input_value) {
         // New input AND output tensors each time detect stale bindings on cache hits.
-        input = ov::Tensor(ov::element::f32, ov::Shape{token_count, hidden});
-        output = ov::Tensor(ov::element::f32, ov::Shape{1, hidden});
+        input = ov::Tensor(ov::element::f32, ov::Shape{token_count, feature_count});
+        output = ov::Tensor(ov::element::f32, ov::Shape{1, feature_count});
         std::fill_n(input.data<float>(), input.get_size(), input_value);
         std::fill_n(output.data<float>(), output.get_size(), -100.0f);
         executor->function_prologue_moe_input(0, 0, 0, ov::get_tensor_impl(input));
@@ -312,16 +334,20 @@ public:
         executor->run(0, 0);
         EXPECT_EQ(log->pending.load(), 0u);
         for (size_t token = 0; token < token_count; ++token) {
-            for (size_t h = 0; h < hidden; ++h) {
+            for (size_t h = 0; h < feature_count; ++h) {
                 float expected = 0;
-                for (size_t expert = 0; expert < experts; ++expert)
-                    expected += input.data<float>()[token * hidden + h] * weights.data<float>()[expert * hidden + h] *
-                                score(expert, token) * shared_scale.data<float>()[h];
+                for (size_t expert = 0; expert < experts; ++expert) {
+                    const float weight = weights.get_element_type() == ov::element::i4
+                                             ? static_cast<float>(expert + 1)
+                                             : weights.data<float>()[expert * feature_count + h];
+                    expected += input.data<float>()[token * feature_count + h] * weight * score(expert, token) *
+                                shared_scale.data<float>()[h];
+                }
                 float actual = output.data<float>()[h];
                 if (token_count != 1) {
                     actual = 0;
                     for (size_t slot = 0; slot < active_expert_count; ++slot)
-                        actual += accumulator.data<float>()[(slot * token_count + token) * hidden + h];
+                        actual += accumulator.data<float>()[(slot * token_count + token) * feature_count + h];
                 }
                 EXPECT_NEAR(actual, expected, 1e-5f);
             }
@@ -354,6 +380,8 @@ public:
 
     size_t token_count;
     size_t active_expert_count;
+    size_t feature_count;
+    size_t allocator_calls = 0;
     ov::Tensor scores, weights, shared_scale, input, output, accumulator;
     std::shared_ptr<ExecutionLog> log;
     std::unique_ptr<ov::npuw::moe::MoEExecutor> executor;
@@ -399,6 +427,93 @@ TEST_P(MoEExecutorRuntimeTest, PreservesScoresAndBindingsAcrossSelections) {
         EXPECT_EQ(harness.log->calls[0], harness.log->calls[2]);
         EXPECT_NE(harness.log->calls[0], harness.log->calls[1]);
     }
+}
+
+TEST(MoEExecutorRuntimeTest, CachedSmallExpertWeightsArePrivateToEachRequest) {
+    ExecutorHarness harness(1, ov::element::f32, 2);
+    for (const auto& experts :
+         {std::array<size_t, 2>{0, 1}, std::array<size_t, 2>{1, 3}, std::array<size_t, 2>{0, 1}}) {
+        std::memset(harness.scores.data(), 0, harness.scores.get_byte_size());
+        harness.set_score(experts[0], 0, 0.5f);
+        harness.set_score(experts[1], 0, 0.25f);
+        harness.bind(0.5f);
+        harness.check();
+    }
+
+    ASSERT_EQ(harness.log->calls.size(), 3u);
+    const auto* first = harness.log->calls[0];
+    const auto* second = harness.log->calls[1];
+    EXPECT_NE(first, second);
+    EXPECT_EQ(first, harness.log->calls[2]);
+    for (const auto [index, first_expert, second_expert] : {std::tuple<size_t, size_t, size_t>{2, 0, 1}, {4, 1, 3}}) {
+        const auto& port = first->get_inputs()[index];
+        const auto first_tensor = first->get_tensor(port);
+        const auto second_tensor = second->get_tensor(port);
+        EXPECT_NE(first_tensor->data(), second_tensor->data());
+        EXPECT_NE(first_tensor->data(), harness.weights.data<float>() + first_expert * ExecutorHarness::hidden);
+        EXPECT_NE(second_tensor->data(), harness.weights.data<float>() + second_expert * ExecutorHarness::hidden);
+    }
+}
+
+TEST(MoEExecutorRuntimeTest, CachedLargeExpertWeightsUsePrivateReusableBuffersWhenEnabled) {
+    for (const auto& test : {std::pair<ov::element::Type, size_t>{ov::element::f32, 2881}, {ov::element::i4, 23042}}) {
+        for (const bool copy_weights : {false, true}) {
+            const auto& weight_type = test.first;
+            const size_t features = test.second;
+            SCOPED_TRACE(copy_weights);
+            SCOPED_TRACE(weight_type);
+            ExecutorHarness
+                harness(1, ov::element::f32, 2, false, ExecutorHarness::selected, features, copy_weights, weight_type);
+            ASSERT_EQ(harness.allocator_calls, 0u);
+
+            for (const auto& experts : {std::array<size_t, 2>{0, 1},
+                                        std::array<size_t, 2>{1, 3},
+                                        std::array<size_t, 2>{0, 1},
+                                        std::array<size_t, 2>{2, 3},
+                                        std::array<size_t, 2>{0, 1}}) {
+                std::memset(harness.scores.data(), 0, harness.scores.get_byte_size());
+                harness.set_score(experts[0], 0, 0.5f);
+                harness.set_score(experts[1], 0, 0.25f);
+                harness.bind(0.5f);
+                harness.check();
+            }
+
+            ASSERT_EQ(harness.log->calls.size(), 5u);
+            const auto* first = harness.log->calls[0];
+            const auto* second = harness.log->calls[1];
+            EXPECT_NE(first, second);
+            EXPECT_EQ(first, harness.log->calls[2]);
+            EXPECT_EQ(second, harness.log->calls[3]);
+            EXPECT_EQ(first, harness.log->calls[4]);
+            EXPECT_EQ(harness.allocator_calls, copy_weights ? 4u : 0u);
+
+            for (const auto [index, expert] : {std::pair<size_t, size_t>{2, 0}, {4, 1}}) {
+                const auto& port = first->get_inputs()[index];
+                const auto first_tensor = first->get_tensor(port);
+                const auto second_tensor = second->get_tensor(port);
+                if (copy_weights) {
+                    EXPECT_NE(first_tensor->data(), harness.weight_data(expert));
+                    EXPECT_NE(first_tensor->data(), second_tensor->data());
+                } else {
+                    EXPECT_EQ(first_tensor->data(), harness.weight_data(expert));
+                }
+            }
+        }
+    }
+}
+
+TEST(MoEExecutorRuntimeTest, LargeExpertCopyDoesNotChangeUncachedDecode) {
+    constexpr size_t features = 2881;
+    ExecutorHarness harness(1, ov::element::f32, 0, false, ExecutorHarness::selected, features, true);
+    std::memset(harness.scores.data(), 0, harness.scores.get_byte_size());
+    harness.set_score(0, 0, 0.5f);
+    harness.set_score(1, 0, 0.25f);
+    harness.bind(0.5f);
+    harness.check();
+    ASSERT_EQ(harness.log->calls.size(), 1u);
+    EXPECT_EQ(harness.allocator_calls, 0u);
+    const auto* request = harness.log->calls[0];
+    EXPECT_EQ(request->get_tensor(request->get_inputs()[2])->data(), harness.weights.data<float>());
 }
 
 TEST_P(MoEExecutorRuntimeTest, RejectsNonfiniteScoresInsteadOfReturningZeroAndRemainsReusable) {
@@ -579,6 +694,28 @@ TEST(MoEExecutorUtilitiesTest, OnlyExactZeroIsInactiveAndNonfiniteScoresFail) {
     }
 }
 
+TEST(MoEExecutorUtilitiesTest, CopiesSmallExpertTensorsAndBindsLargeTensors) {
+    for (const size_t elements : {size_t{2880}, size_t{2881}}) {
+        SCOPED_TRACE(elements);
+        auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{elements});
+        auto model = std::make_shared<ov::Model>(ov::OutputVector{input}, ov::ParameterVector{input});
+        auto compiled = std::make_shared<EvaluatedModel>(model, std::make_shared<ExecutionLog>());
+        auto request = ov::SoPtr<ov::IAsyncInferRequest>{compiled->create_infer_request(), {}};
+        ov::Tensor source(ov::element::f32, ov::Shape{elements});
+        std::fill_n(source.data<float>(), elements, 2.0f);
+
+        const auto& port = compiled->inputs()[0];
+        ov::npuw::moe::set_tensor_optimized(request, port, ov::get_tensor_impl(source));
+        auto result = request->get_tensor(port);
+        if (elements == 2880) {
+            EXPECT_NE(result->data(), source.data());
+            EXPECT_EQ(std::memcmp(result->data(), source.data(), source.get_byte_size()), 0);
+        } else {
+            EXPECT_EQ(result->data(), source.data());
+        }
+    }
+}
+
 TEST(MoEExecutorUtilitiesTest, ValidatesExpertSlicesAndPackedBoundaries) {
     ov::Tensor aligned(ov::element::i4, ov::Shape{4, 2, 4});
     EXPECT_EQ(ov::npuw::moe::slice_expert_weight(aligned, 3, 4).get_shape(), (ov::Shape{1, 2, 4}));
@@ -586,6 +723,20 @@ TEST(MoEExecutorUtilitiesTest, ValidatesExpertSlicesAndPackedBoundaries) {
     EXPECT_THROW(ov::npuw::moe::slice_expert_weight(aligned, 0, 0), ov::Exception);
     ov::Tensor unaligned(ov::element::i4, ov::Shape{4, 3, 1});
     EXPECT_THROW(ov::npuw::moe::slice_expert_weight(unaligned, 1, 4), ov::Exception);
+}
+
+TEST(MoEExecutorUtilitiesTest, CopiesPackedExpertSliceWithoutRetainingTheFullWeightBank) {
+    ov::Tensor weights(ov::element::i4, ov::Shape{4, 4096});
+    auto* data = static_cast<uint8_t*>(weights.data());
+    for (size_t i = 0; i < weights.get_byte_size(); ++i)
+        data[i] = static_cast<uint8_t>(i % 251);
+    auto slice = ov::npuw::moe::slice_expert_weight(weights, 2, 4);
+    ov::Tensor destination(slice.get_element_type(), slice.get_shape());
+    slice.copy_to(destination);
+    ASSERT_NE(destination.data(), slice.data());
+    ASSERT_EQ(std::memcmp(destination.data(), slice.data(), slice.get_byte_size()), 0);
+    std::memset(slice.data(), 0, slice.get_byte_size());
+    EXPECT_NE(std::memcmp(destination.data(), slice.data(), slice.get_byte_size()), 0);
 }
 
 TEST(MoEExecutorUtilitiesTest, UsesTransformedShapeForClosureSlicing) {

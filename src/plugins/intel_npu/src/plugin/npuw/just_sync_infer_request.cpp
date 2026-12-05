@@ -931,7 +931,8 @@ void ov::npuw::JustInferRequest::initialize_moe_executor() {
         [this](const ov::element::Type& type, const ov::Shape& shape, const std::string& device) {
             // Allocator callback
             return allocMem(type, shape, device);
-        });
+        },
+        m_npuw_model->m_cfg.get<::intel_npu::NPUW_MOE_COPY_EXPERT_WEIGHTS>());
 
     LOG_INFO("MoE executor created");
 

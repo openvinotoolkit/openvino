@@ -186,15 +186,9 @@ std::vector<size_t> parse_selected_experts_from_router(const ov::SoPtr<ov::ITens
 void set_tensor_optimized(ov::SoPtr<ov::IAsyncInferRequest> request,
                           const ov::Output<const ov::Node>& iport,
                           const ov::SoPtr<ov::ITensor>& tensor_impl) {
-    // Optimization: For small tensors, use copy instead of set_tensor to avoid overhead
-    // Threshold: 11520 bytes (~11.25KB, typically 5760 f16 elements or 2880 f32 elements)
-    // Empirically verified to have performance benefit for small tensors
-    // Typical shapes: 1x2880x1 (f16: 5760 bytes), 1x5760x1 (f16: 11520 bytes)
-    constexpr size_t SMALL_TENSOR_THRESHOLD_BYTES = 11520;
-
     size_t tensor_bytes = tensor_impl->get_byte_size();
 
-    if (tensor_bytes <= SMALL_TENSOR_THRESHOLD_BYTES) {
+    if (should_copy_expert_tensor(tensor_bytes)) {
         // Small tensor: direct copy to avoid set_tensor overhead (~0.65ms per call)
         // Copy is faster for small tensors due to avoiding NPU plugin overhead
         auto clparam = request->get_tensor(iport);

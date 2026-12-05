@@ -593,8 +593,10 @@ TEST_P(MoEWeightChainDispatchTest, MoESparseDispatchPreservesScoresUpstreamInput
                          {"NPUW_F16IC", "NO"},
                          {"NPUW_DQ", "NO"},
                          {"NPUW_MOE_POOL_SIZE", "2"},
+                         {"NPUW_MOE_COPY_EXPERT_WEIGHTS", "YES"},
                          {"NPUW_MOE_TOKEN_CHUNK_SIZE", "3"}};
         auto compiled = std::make_shared<ov::npuw::CompiledModel>(model->clone(), plugin, props);
+        EXPECT_TRUE(compiled->m_cfg.has("NPUW_MOE_COPY_EXPERT_WEIGHTS"));
         std::set<const ov::ICompiledModel*> expert_models;
         size_t expert_calls = 0;
         for (const auto& desc : compiled->m_compiled_submodels) {

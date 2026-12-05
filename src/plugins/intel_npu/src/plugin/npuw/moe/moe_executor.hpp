@@ -9,6 +9,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "../util.hpp"  // For TensorPtr
@@ -127,7 +128,7 @@ public:
      * @param accessor Interface to access JustInferRequest internals
      * @param allocator Memory allocation function
      */
-    MoEExecutor(ISubrequestAccessor& accessor, AllocatorFn allocator);
+    MoEExecutor(ISubrequestAccessor& accessor, AllocatorFn allocator, bool copy_expert_weights = false);
 
     /**
      * @brief Prepare MoE resources for a sublayer
@@ -200,6 +201,8 @@ private:
     // === Dependency injection ===
     ISubrequestAccessor& m_accessor;  // Access to JustInferRequest internals
     AllocatorFn m_allocator;          // Memory allocation function
+    bool m_copy_expert_weights;
+    std::unordered_map<const ov::IAsyncInferRequest*, std::map<size_t, TensorPtr>> m_expert_weight_buffers;
 
     // === Profiling ===
     std::optional<MoEProfile>
