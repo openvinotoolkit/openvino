@@ -193,6 +193,11 @@ void GatherTree::GatherTreeExecutor::exec(const MemoryPtr& stepIdxMemPtr,
                     finished = true;
                 }
             }
+        } else {
+            auto* final = &finalIdx[batch * beamWidth + beam];
+            for (int32_t time = 0; time < maxTime; time++, final += bbSize) {
+                (*final) = endToken;
+            }
         }
     });
 
