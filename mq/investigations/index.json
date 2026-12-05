@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "total": 528,
+  "total": 529,
   "entries": [
     {
       "investigation_id": "2026-06-11-19-02-43-000-27365701077",
@@ -5713,6 +5713,15 @@
       "category": "Network",
       "signature_hash": "ea6d2a0367089b27",
       "pr_number": "40551"
+    },
+    {
+      "investigation_id": "2026-12-05-07-21-00-000-47485980540",
+      "run_id": "47485980540",
+      "timestamp": "2026-12-05T07:21:00Z",
+      "title": "NPU Models Tests fail downloading Keras ResNet50 weights - DNS resolution failure (getaddrinfo failed)",
+      "category": "Network",
+      "signature_hash": "cdd9e42c945f8586",
+      "pr_number": "40180"
     }
   ]
 }

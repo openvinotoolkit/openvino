@@ -1,0 +1,20 @@
+{
+  "schema_version": "1.0",
+  "signature": "keras url fetch failure getaddrinfo failed errno 11001|Network",
+  "signature_hash": "cdd9e42c945f8586",
+  "title": "NPU Models Tests fail downloading Keras ResNet50 weights - DNS resolution failure (getaddrinfo failed)",
+  "category": "Network",
+  "count": 1,
+  "first_seen": "2026-12-05T07:21:00Z",
+  "last_seen": "2026-12-05T07:21:00Z",
+  "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/47485980540"
+  ],
+  "affected_prs": [
+    "https://github.com/openvinotoolkit/openvino/pull/40180"
+  ],
+  "recent_timestamps": [
+    "2026-12-05T07:21:00Z"
+  ],
+  "rerun_search_string": "Errno 11001 getaddrinfo failed"
+}

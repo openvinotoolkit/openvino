@@ -1,0 +1,41 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-05-07-21-00-000-47485980540",
+  "timestamp": "2026-12-05T07:21:00Z",
+  "run_id": "47485980540",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/47485980540",
+  "workflow_name": "Windows (VS 2022, Python 3.11, Release)",
+  "pr_number": "40180",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/40180",
+  "author": "davidsnam-intel",
+  "category": "Network",
+  "title": "NPU Models Tests fail downloading Keras ResNet50 weights - DNS resolution failure (getaddrinfo failed)",
+  "signature": "keras url fetch failure getaddrinfo failed errno 11001|Network",
+  "signature_hash": "cdd9e42c945f8586",
+  "confidence": "High",
+  "failed_jobs": [
+    {
+      "name": "NPU Models Tests / 5020",
+      "conclusion": "failure",
+      "symptom": "TF Models compile-only test_convert_model_precommit[NPU-ResNet50] failed: URL fetch failure, getaddrinfo failed"
+    },
+    {
+      "name": "ci/gha_overall_status_windows",
+      "conclusion": "failure",
+      "symptom": "Aggregate status job failed because of upstream NPU Models Tests failure"
+    }
+  ],
+  "key_errors": [
+    "Exception: URL fetch failure on https://storage.googleapis.com/tensorflow/keras-applications/resnet/resnet50_weights_tf_dim_ordering_tf_kernels.h5: None -- [Errno 11001] getaddrinfo failed",
+    "FAILED install\\tests\\model_hub_tests\\tensorflow\\test_tf_convert_model.py::TestTFHubConvertModel::test_convert_model_precommit[NPU-ResNet50-tf_keras_applications-None-None]",
+    "= 1 failed, 7 passed, 7 skipped, 937 deselected, 1 xfailed, 2 warnings in 155.09s ="
+  ],
+  "root_cause": "The test builds keras.applications.ResNet50 which downloads pretrained weights from storage.googleapis.com. DNS resolution on the Windows NPU runner failed (Errno 11001), a transient runner/network problem unrelated to the PR (GPU plugin changes only).",
+  "reproduction_steps": "N/A (transient DNS failure on CI runner)",
+  "recommended_actions": [
+    "Re-run the failed job / re-queue the PR",
+    "Consider caching Keras application weights on the runner to avoid external downloads"
+  ],
+  "prevention_strategies": "Pre-cache model weights or add retry/backoff for model downloads in model_hub_tests.",
+  "historical_context": "Similar DNS failures (errno 11001 getaddrinfo failed) in NPU Models Tests recorded under pattern 688d70acdbdfc8ce (urlopen error variant) and dfd265b1c0ea3af5."
+}
