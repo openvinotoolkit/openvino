@@ -1,0 +1,83 @@
+name: Linux (Ubuntu 24.04, oneAPI 2026.2, SYCL) — EXPERIMENTAL
+
+# Experimental oneAPI 2026.2 build lane. Companion to the default SYCL lane
+# (ubuntu_24_sycl.yml, pinned to oneAPI 2024.2.1) and to the toolchain-drift
+# inventory in #39534. Runs weekly + on demand only; not part of the merge
+# queue and not a required check. Once this lane is green with warnings-as-
+# errors restored, a follow-up PR flips the default lane to 2026.x.
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 3 * * 1' # Mondays 03:00 UTC
+
+concurrency:
+  group: ubuntu-24-sycl-2026
+  cancel-in-progress: true
+
+permissions: read-all
+
+jobs:
+  Docker:
+    # repository guard: scheduled runs on forks must be skipped, not failed (#40452)
+    if: github.repository_owner == 'openvinotoolkit'
+    runs-on: aks-linux-4-cores-16gb-docker-build
+    container:
+      image: openvinogithubactions.azurecr.io/docker_build:0.2
+      volumes:
+        - /mount:/mount
+    outputs:
+      images: "${{ steps.handle_docker.outputs.images }}"
+    steps:
+      - name: Checkout
+        uses: ababushk/checkout@dd591a6a2ac25618db4eda86e7e0d938f88cf01b # cherry_pick_retries
+        timeout-minutes: 15
+
+      - uses: ./.github/actions/handle_docker
+        id: handle_docker
+        with:
+          images: |
+            ov_build/ubuntu_24_04_x64_sycl_2026
+          registry: 'openvinogithubactions.azurecr.io'
+          dockerfiles_root_dir: '.github/dockerfiles'
+          changed_components: '{"GPU": true}'
+
+  Build:
+    needs: Docker
+    if: github.repository_owner == 'openvinotoolkit'
+    # experimental lane: track progress without pinging failures
+    continue-on-error: true
+    uses: ./.github/workflows/job_build_linux.yml
+    with:
+      runner: 'aks-linux-16-cores-32gb'
+      image: ${{ fromJSON(needs.docker.outputs.images).ov_build.ubuntu_24_04_x64_sycl_2026 }}
+      affected-components: '{"GPU": true}'
+      event-name: ${{ github.event_name }}
+      os: 'ubuntu_24_04_sycl'
+      build-js: false
+      build-debian-packages: false
+      build-contrib: false
+      build-rpm-packages: false
+      build-additional-python-packages: false
+      store_artifacts: false
+      cmake-options: >-
+            -DENABLE_NCC_STYLE=OFF
+            -DENABLE_TESTS=ON
+            -DENABLE_STRICT_DEPENDENCIES=OFF
+            # Vendored OpenCL headers, not the distro's: the system
+            # /usr/include/CL/opencl.hpp version varies per base and per image
+            # build date and breaks independently of the compiler (see
+            # #40461 validation notes). Also matches the official release builds.
+            -DENABLE_SYSTEM_OPENCL=OFF
+            -DENABLE_OV_GGUF_FRONTEND=ON
+            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+            -DCPACK_GENERATOR=TGZ
+            # WAE is intentionally OFF in this lane: the 2026.2 build currently
+            # emits ~260 deprecation warnings (inventoried in #40461) — the lane
+            # builds fully to track their elimination instead of failing fast.
+            -DCMAKE_COMPILE_WARNING_AS_ERROR=OFF
+            -DENABLE_ONEDNN_FOR_GPU=ON
+            -DGPU_RT_TYPE=SYCL
+            -DENABLE_SYSTEM_FLATBUFFERS=OFF
+            -DENABLE_INTEL_CPU=OFF
+            -DENABLE_INTEL_NPU=OFF
