@@ -139,6 +139,7 @@ std::shared_ptr<Model> FrontEnd::convert(const InputModel::Ptr& model) const {
         converted_model = model("language");
         genai->m_embedding_model = model("text_embeddings");
         genai->m_per_layer_embedding_model = model("text_embeddings_per_layer");
+        genai->m_ngram_embedding_model = model("text_embeddings_ngram");
     }
     return converted_model;
 }
