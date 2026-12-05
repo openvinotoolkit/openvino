@@ -15,6 +15,7 @@
 #include "pass_manager.h"
 #include "program_node.h"
 #include "registry/implementation_manager.hpp"
+#include "weight_streaming.hpp"
 #ifdef ENABLE_ONEDNN_FOR_GPU
 #    include "graph/impls/onednn/utils.hpp"
 #    include "reorder_inst.h"
@@ -103,7 +104,10 @@ void propagate_constants::run(program& p) {
     }
     // Get OneDNN impls from the main program and propagate them to the internal program
     auto onednn_impls = p.get_layout_optimizer().get_all_onednn_impls_optimization_attribute();
-    auto&& to_replace = calculate(p.get_engine(), p.get_config(), p.get_task_executor(), onednn_impls);
+    // Weights of streamed modules are in host memory; what is folded from them has to stay there.
+    auto streamed_modules = weight_streaming::streamed_modules(p);
+    p.set_streamed_modules(streamed_modules);
+    auto&& to_replace = calculate(p.get_engine(), p.get_config(), p.get_task_executor(), onednn_impls, streamed_modules);
 
     // remove all nodes which are no longer relevant, i.e. nodes which:
     // 1. are constants, and
@@ -162,6 +166,11 @@ void propagate_constants::run(program& p) {
         auto const_data = std::make_shared<data>("_cldnn_const_prop_" + id_to_replace,
                                                  mem_impl, /* <<< REMOVE ME WHEN POSSIBLE */
                                                  cache_manager);
+        if (mem_impl->get_allocation_type() == allocation_type::usm_host && p.is_streamed_module(id_to_replace)) {
+            // Host memory has to be kept as is: transfer_memory_to_device must not move it to the device.
+            const_data = std::make_shared<data>("_cldnn_const_prop_" + id_to_replace, mem_impl, true);
+            const_data->cache_info = cache_manager ? cache_manager : std::make_shared<weightless_cache_manager>();
+        }
         auto& new_node = p.get_or_create(const_data);
         auto& curr_node = p.get_node(id_to_replace);
 
@@ -239,7 +248,8 @@ using cache_tuple = std::tuple<std::shared_ptr<weightless_cache_manager>, std::s
 std::list<std::tuple<primitive_id, memory::ptr, cache_tuple>> propagate_constants::calculate(engine& engine,
                                                                                              const ExecutionConfig& config,
                                                                                              std::shared_ptr<ov::threading::IStreamsExecutor> task_executor,
-                                                                                             const std::map<primitive_type_id, bool>& onednn_impls) {
+                                                                                             const std::map<primitive_type_id, bool>& onednn_impls,
+                                                                                             const std::set<std::string>& streamed_modules) {
     if (!has_non_trivial_constants) {
         return {};
     }
@@ -249,6 +259,7 @@ std::list<std::tuple<primitive_id, memory::ptr, cache_tuple>> propagate_constant
     cf_config.set_property(ov::intel_gpu::custom_outputs(const_outputs));
     cf_config.finalize(engine);
     auto prog = program::build_program(engine, nodes, cf_config, task_executor, true, onednn_impls);
+    prog->set_streamed_modules(streamed_modules);
     network::ptr net = network::allocate_network(engine, prog, true, true);
     std::map<primitive_id, cache_tuple> weightless_cache_map;
     for (auto& cin : const_inputs) {

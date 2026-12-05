@@ -416,6 +416,8 @@ ov::Any CompiledModel::get_property(const std::string& name) const {
             ov::PropertyName{ov::device::id.name(), PropertyMutability::RO},
             ov::PropertyName{ov::execution_devices.name(), PropertyMutability::RO},
             ov::PropertyName{ov::runtime_requirements.name(), PropertyMutability::RO},
+            ov::PropertyName{ov::intel_gpu::weights_streaming_streamable_bytes.name(), PropertyMutability::RO},
+            ov::PropertyName{ov::intel_gpu::weights_streaming_min_budget.name(), PropertyMutability::RO},
         };
     }
     if (name == ov::model_name) {
@@ -436,6 +438,14 @@ ov::Any CompiledModel::get_property(const std::string& name) const {
     }
     if (name == ov::runtime_requirements) {
         return decltype(ov::runtime_requirements)::value_type{m_runtime_requirements};
+    }
+    if (name == ov::intel_gpu::weights_streaming_streamable_bytes) {
+        const auto& program = *get_graph(0)->get_network()->get_program();
+        return decltype(ov::intel_gpu::weights_streaming_streamable_bytes)::value_type{program.get_streamable_weights_bytes()};
+    }
+    if (name == ov::intel_gpu::weights_streaming_min_budget) {
+        const auto& program = *get_graph(0)->get_network()->get_program();
+        return decltype(ov::intel_gpu::weights_streaming_min_budget)::value_type{program.get_weights_streaming_min_budget()};
     }
 
     return m_config.get_property(name, OptionVisibility::RELEASE);

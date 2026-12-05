@@ -242,8 +242,7 @@ set(GPU_GRAPH_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/include/tile_inst.h
     ${CMAKE_CURRENT_LIST_DIR}/include/to_string_utils.h
     ${CMAKE_CURRENT_LIST_DIR}/include/unique_inst.hpp
-    ${CMAKE_CURRENT_LIST_DIR}/include/variable.hpp
-    ${CMAKE_CURRENT_LIST_DIR}/include/vl_sdpa_inst.h
+    ${CMAKE_CURRENT_LIST_DIR}/include/variable.hpp     ${CMAKE_CURRENT_LIST_DIR}/include/weight_streaming.hpp    ${CMAKE_CURRENT_LIST_DIR}/include/vl_sdpa_inst.h
     ${CMAKE_CURRENT_LIST_DIR}/input_layout.cpp
     ${CMAKE_CURRENT_LIST_DIR}/istft.cpp
     ${CMAKE_CURRENT_LIST_DIR}/kernel_dump_info.hpp
@@ -285,8 +284,7 @@ set(GPU_GRAPH_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/pooling.cpp
     ${CMAKE_CURRENT_LIST_DIR}/primitive_inst.cpp
     ${CMAKE_CURRENT_LIST_DIR}/prior_box.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/program.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/program_dump_graph.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/program.cpp     ${CMAKE_CURRENT_LIST_DIR}/weight_streaming.cpp    ${CMAKE_CURRENT_LIST_DIR}/program_dump_graph.cpp
     ${CMAKE_CURRENT_LIST_DIR}/program_helpers.cpp
     ${CMAKE_CURRENT_LIST_DIR}/program_node.cpp
     ${CMAKE_CURRENT_LIST_DIR}/proposal.cpp

@@ -12,8 +12,7 @@ set(GPU_PLUGIN_CORE_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/hsm_writer_handler.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/multi_tensor_variable_state.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/plugin.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/src/plugin/program_builder.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/src/plugin/remote_context.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/src/plugin/program_builder.cpp     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/weight_streaming_plan.cpp    ${CMAKE_CURRENT_LIST_DIR}/src/plugin/remote_context.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/remote_tensor.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/simple_math.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/plugin/sync_infer_request.cpp
@@ -272,8 +271,7 @@ set(GPU_PLUGIN_HEADERS
     ${CMAKE_CURRENT_LIST_DIR}/include/intel_gpu/plugin/output_memory_block.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/intel_gpu/plugin/plugin.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/intel_gpu/plugin/primitives_list.hpp
-    ${CMAKE_CURRENT_LIST_DIR}/include/intel_gpu/plugin/program_builder.hpp
-    ${CMAKE_CURRENT_LIST_DIR}/include/intel_gpu/plugin/remote_context.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/include/intel_gpu/plugin/program_builder.hpp     ${CMAKE_CURRENT_LIST_DIR}/include/intel_gpu/plugin/weight_streaming_plan.hpp    ${CMAKE_CURRENT_LIST_DIR}/include/intel_gpu/plugin/remote_context.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/intel_gpu/plugin/remote_tensor.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/intel_gpu/plugin/simple_math.hpp
     ${CMAKE_CURRENT_LIST_DIR}/include/intel_gpu/plugin/sync_infer_request.hpp

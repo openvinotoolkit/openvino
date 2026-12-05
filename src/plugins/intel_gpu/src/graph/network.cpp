@@ -46,6 +46,7 @@
 #include "openvino/util/env_util.hpp"
 #include "paged_attention_inst.h"
 #include "primitive_inst.h"
+#include "weight_streaming.hpp"
 #include "program_dump_graph.h"
 #include "program_helpers.h"
 #include "read_value_inst.h"
@@ -1153,6 +1154,22 @@ void network::execute_impl(const std::vector<event::ptr>& events) {
         is_recording = true;
     }
     try {
+        const auto weight_streaming = _program->get_weight_streaming();
+        if (weight_streaming) {
+            if (!weight_streaming->is_prepared()) {
+                std::vector<weight_streaming::state::exec_node> order;
+                order.reserve(_exec_order.size());
+                for (const auto& inst : _exec_order) {
+                    auto& node = order.emplace_back();
+                    node.id = inst->id();
+                    for (const auto& dep : inst->get_node().get_dependencies()) {
+                        node.dependencies.push_back(dep.first->id());
+                    }
+                }
+                weight_streaming->prepare(order);
+            }
+            weight_streaming->begin_pass(get_stream());
+        }
         set_arguments();
 
         // This extra flush command is needed for dynamic models in both cases of out_of_order / in_order operating mode
@@ -1175,8 +1192,14 @@ void network::execute_impl(const std::vector<event::ptr>& events) {
                 inst->add_dep_events(events);
             }
 
+            if (weight_streaming) {
+                weight_streaming->before_exec(inst->id(), get_stream());
+            }
             inst->prepare_primitive();
             inst->execute();
+            if (weight_streaming) {
+                weight_streaming->after_exec(inst->id(), get_stream());
+            }
 
             executed_prims++;
             if (needs_flushing && executed_prims % flush_frequency == 0) {
@@ -1478,7 +1501,7 @@ void network::transfer_memory_to_device(std::shared_ptr<primitive_inst> instance
         return;
     }
 
-    if (!get_engine().keeps_constants_in_device_memory()) {
+    if (!weight_streaming::device_constants(get_engine(), get_config())) {
         return;
     }
 

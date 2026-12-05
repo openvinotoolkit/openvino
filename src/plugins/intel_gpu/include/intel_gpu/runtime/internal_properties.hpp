@@ -150,6 +150,33 @@ static constexpr Property<bool, PropertyMutability::RW> enable_zero_copy_cache_l
 static constexpr Property<bool, PropertyMutability::RW> record_replay{"GPU_RECORD_REPLAY"};
 
 /**
+ * @brief [EXPERIMENTAL] Weight streaming for GPUs with the OpenCL runtime. The budget and host placement properties can be
+ * passed to compile_model; weights_streaming_verbose is a debug aid that can only be set through the environment (OV_<name>).
+ * - weights_streaming_budget: device memory in bytes available for model constants, including the streaming slots.
+ *   When the constants do not fit, weights of decoder layer modules are kept in pinned host memory and copied to a
+ *   shared device slot right before use. 0 disables streaming. Integrated GPUs follow the same flow, but there device
+ *   and host memory are the same, so streaming saves no memory.
+ * - weights_streaming_budget_percent: alternative to weights_streaming_budget, the percentage (0-100) of the streamable
+ *   weights kept in device memory. 100 (default) disables streaming, 0 keeps only the minimal working set. Cannot be
+ *   combined with weights_streaming_budget.
+ * - weights_streaming_host_gather: keep large tables read only by Gather (embeddings) in pinned host memory and let the GPU
+ *   read the gathered rows in place.
+ * - weights_streaming_host_model_match: keep all constants of a model that has a constant whose name contains this text
+ *   in pinned host memory, read in place by the GPU. Meant for rarely executed sub-models, e.g. a vision encoder.
+ * - weights_streaming_verbose: print the streaming plan and the packed layout to stderr.
+ * Read-only properties of a compiled model, 0 when the device cannot stream weights:
+ * - weights_streaming_streamable_bytes: total size of the decoder layer modules that can be streamed.
+ * - weights_streaming_min_budget: smallest weights_streaming_budget that the compiled model accepts.
+ */
+static constexpr Property<uint64_t, PropertyMutability::RW> weights_streaming_budget{"GPU_WEIGHTS_STREAMING_BUDGET"};
+static constexpr Property<uint32_t, PropertyMutability::RW> weights_streaming_budget_percent{"GPU_WEIGHTS_STREAMING_BUDGET_PERCENT"};
+static constexpr Property<uint64_t, PropertyMutability::RO> weights_streaming_streamable_bytes{"GPU_WEIGHTS_STREAMING_STREAMABLE_BYTES"};
+static constexpr Property<uint64_t, PropertyMutability::RO> weights_streaming_min_budget{"GPU_WEIGHTS_STREAMING_MIN_BUDGET"};
+static constexpr Property<bool, PropertyMutability::RW> weights_streaming_host_gather{"GPU_WEIGHTS_STREAMING_HOST_GATHER"};
+static constexpr Property<std::string, PropertyMutability::RW> weights_streaming_host_model_match{"GPU_WEIGHTS_STREAMING_HOST_MODEL_MATCH"};
+static constexpr Property<bool, PropertyMutability::RW> weights_streaming_verbose{"GPU_WEIGHTS_STREAMING_VERBOSE"};
+
+/**
  * @brief [EXPERIMENTAL] Enables MLIR-based Graph Compiler execution for supported subgraphs.
  * When on, matching subgraphs (matmul, elementwise, SDPA, reduction, etc.) are compiled through the
  * MLIR/Graph-Compiler pipeline and executed as a single fused GPU kernel via cldnn::mlir_primitive.

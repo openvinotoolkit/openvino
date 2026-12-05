@@ -965,6 +965,8 @@ std::vector<ov::PropertyName> Plugin::get_caching_properties() {
         ov::PropertyName{ov::hint::dynamic_quantization_group_size.name(), PropertyMutability::RW},
         ov::PropertyName{ov::hint::activations_scale_factor.name(), PropertyMutability::RW},
         ov::PropertyName{ov::hint::kv_cache_precision.name(), PropertyMutability::RW},
+        ov::PropertyName{ov::intel_gpu::weights_streaming_host_gather.name(), PropertyMutability::RW},
+        ov::PropertyName{ov::intel_gpu::weights_streaming_host_model_match.name(), PropertyMutability::RW},
         ov::PropertyName{ov::intel_gpu::runtime_type.name(), PropertyMutability::RO},
         // Separate legacy and HSM cache entries.
         ov::PropertyName{ov::intel_gpu::export_hsm_format.name(), PropertyMutability::RW},
@@ -1029,6 +1031,10 @@ std::vector<ov::PropertyName> Plugin::get_supported_properties() {
         ov::PropertyName{ov::hint::model.name(), PropertyMutability::WO},
         ov::PropertyName{ov::intel_gpu::offload_ratio.name(), PropertyMutability::RW},
         ov::PropertyName{ov::intel_gpu::config_file.name(), PropertyMutability::RW},
+        ov::PropertyName{ov::intel_gpu::weights_streaming_budget.name(), PropertyMutability::RW},
+        ov::PropertyName{ov::intel_gpu::weights_streaming_budget_percent.name(), PropertyMutability::RW},
+        ov::PropertyName{ov::intel_gpu::weights_streaming_host_gather.name(), PropertyMutability::RW},
+        ov::PropertyName{ov::intel_gpu::weights_streaming_host_model_match.name(), PropertyMutability::RW},
     };
 
     return supported_properties;

@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <iostream>
 
 #include "intel_gpu/op/gated_residual.hpp"
 #include "intel_gpu/op/indirect_sdpa.hpp"
@@ -435,6 +436,40 @@ void ExecutionConfig::finalize_impl(const IRemoteContext* context) {
         m_enable_profiling = true;
     }
 #endif
+
+    // Weight streaming orders its copies with the in-order compute queue.
+    bool weights_streaming = get_weights_streaming_budget() != 0 || get_weights_streaming_budget_percent() < 100;
+    auto* const external_queue = dynamic_cast<const RemoteContextImpl*>(context)->get_external_queue();
+    if (weights_streaming) {
+        std::string reason;
+        if (external_queue &&
+            dynamic_cast<const RemoteContextImpl*>(context)->get_engine().create_stream(*this, external_queue)->get_queue_type() != QueueTypes::in_order) {
+            reason = "the external queue is out of order";
+        } else if (get_cache_mode() == ov::CacheMode::OPTIMIZE_SIZE) {
+            // program::save serializes streamed constants only with OPTIMIZE_SPEED.
+            reason = std::string(ov::cache_mode.name()) + " is OPTIMIZE_SIZE";
+        }
+        if (!reason.empty()) {
+            std::cerr << "[GPU] Warning: weight streaming is disabled because " << reason << std::endl;
+            m_weights_streaming_budget = 0;
+            m_weights_streaming_budget_percent = 100;
+            weights_streaming = false;
+        }
+    }
+    if (weights_streaming && external_queue == nullptr) {
+        m_queue_type = QueueTypes::in_order;
+    }
+    // The streaming slots are shared by all executions of the program and are refilled on every pass.
+    if (weights_streaming && get_num_streams() != 1) {
+        std::cerr << "[GPU] Warning: weight streaming supports a single stream, " << ov::num_streams.name() << " is reduced from " << get_num_streams()
+                  << " to 1" << std::endl;
+        m_num_streams = 1;
+    }
+    if (weights_streaming && get_record_replay()) {
+        std::cerr << "[GPU] Warning: weight streaming changes the commands of every pass, " << ov::intel_gpu::record_replay.name() << " is disabled"
+                  << std::endl;
+        m_record_replay = false;
+    }
 
     // Enable dynamic quantization by default, unless accuracy is prioritized.
     // The group size is the single switch for all DQ consumers (FC graph pass, bf_tiled FC kernel, MoE GEMMs).
