@@ -2,13 +2,15 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+#include "intel_gpu/plugin/remote_tensor.hpp"
+
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 
 #include "intel_gpu/plugin/common_utils.hpp"
 #include "intel_gpu/plugin/plugin.hpp"
 #include "intel_gpu/plugin/remote_context.hpp"
-#include "intel_gpu/plugin/remote_tensor.hpp"
 #include "intel_gpu/runtime/itt.hpp"
 #include "intel_gpu/runtime/memory_caps.hpp"
 #include "openvino/core/memory_util.hpp"
@@ -81,30 +83,30 @@ void copy_roi_recursively(const MemWrapper& src_mem,
                           const ov::Strides& src_strides,
                           const ov::Strides& dst_strides,
                           const ov::Strides& roi_strides) {
-    if (axis == roi_shape.size() - 1) {
-        // Copy the innermost dimension
-        const auto size = roi_strides[axis] * roi_shape[axis];
-        src_mem.copy_to(dst_mem, src_offset, dst_offset, size);
-    } else {
-        // Check if the current dimension and all inner dimensions can be copied as a single chunk
-        bool can_copy_as_chunk = true;
-        for (size_t i = axis; i < roi_shape.size(); i++) {
-            if (src_strides[i] != roi_strides[i] || dst_strides[i] != roi_strides[i]) {
-                can_copy_as_chunk = false;
-                break;
-            }
-        }
+    if (axis == roi_shape.size()) {
+        src_mem.copy_to(dst_mem, src_offset, dst_offset, roi_strides.back());
+        return;
+    }
 
-        if (can_copy_as_chunk) {
-            const auto chunk_size = roi_strides[axis] * roi_shape[axis];
-            src_mem.copy_to(dst_mem, src_offset, dst_offset, chunk_size);
-        } else {
-            for (size_t i = 0; i < roi_shape[axis]; i++) {
-                const auto src_offset_new = src_offset + i * src_strides[axis];
-                const auto dst_offset_new = dst_offset + i * dst_strides[axis];
-                copy_roi_recursively(src_mem, dst_mem, axis + 1, src_offset_new, dst_offset_new, roi_shape, src_strides, dst_strides, roi_strides);
-            }
+    // Check if the current dimension and all inner dimensions can be copied as a single chunk.
+    bool can_copy_as_chunk = true;
+    for (size_t i = axis; i < roi_shape.size(); i++) {
+        if (src_strides[i] != roi_strides[i] || dst_strides[i] != roi_strides[i]) {
+            can_copy_as_chunk = false;
+            break;
         }
+    }
+
+    if (can_copy_as_chunk) {
+        const auto chunk_size = roi_strides[axis] * roi_shape[axis];
+        src_mem.copy_to(dst_mem, src_offset, dst_offset, chunk_size);
+        return;
+    }
+
+    for (size_t i = 0; i < roi_shape[axis]; i++) {
+        const auto src_offset_new = src_offset + i * src_strides[axis];
+        const auto dst_offset_new = dst_offset + i * dst_strides[axis];
+        copy_roi_recursively(src_mem, dst_mem, axis + 1, src_offset_new, dst_offset_new, roi_shape, src_strides, dst_strides, roi_strides);
     }
 }
 
@@ -119,7 +121,21 @@ void copy_roi(const MemWrapper& src_mem,
               const ov::Shape& dst_shape,
               const ov::Shape& roi_shape) {
     const size_t start_axis = 0;
-    copy_roi_recursively(src_mem, dst_mem, start_axis, src_offset, dst_offset, roi_shape, src_strides, dst_strides, roi_strides);
+    const auto copy = [&](const ov::Strides& src, const ov::Strides& dst) {
+        copy_roi_recursively(src_mem, dst_mem, start_axis, src_offset, dst_offset, roi_shape, src, dst, roi_strides);
+    };
+    if (src_shape.size() == roi_shape.size() && dst_shape.size() == roi_shape.size()) {
+        copy(src_strides, dst_strides);
+        return;
+    }
+
+    // A leading singleton ROI axis always uses index zero.
+    const auto align_strides = [&roi_shape](const ov::Strides& strides) {
+        ov::Strides aligned(roi_shape.size() - strides.size(), 0);
+        aligned.insert(aligned.end(), strides.begin(), strides.end());
+        return aligned;
+    };
+    copy(align_strides(src_strides), align_strides(dst_strides));
 }
 
 void validate_and_check_shapes(const std::shared_ptr<const ov::ITensor>& src, const std::shared_ptr<ov::ITensor>& dst, const ov::Shape& roi_shape) {
@@ -129,7 +145,7 @@ void validate_and_check_shapes(const std::shared_ptr<const ov::ITensor>& src, co
                     " != dst: ",
                     dst->get_element_type(),
                     ")");
-    // Sub-byte types require contiguous (non-ROI) copies
+    // Sub-byte copies require the whole tensor shape.
     OPENVINO_ASSERT(src->get_element_type().bitwidth() >= 8 || roi_shape.empty(),
                     "[GPU] ROI copy is not supported for sub-byte element type: ", src->get_element_type());
 
@@ -139,7 +155,25 @@ void validate_and_check_shapes(const std::shared_ptr<const ov::ITensor>& src, co
         if (shape != dst->get_shape()) {
             dst->set_shape(shape);
         }
+        return;
     }
+
+    const auto contains_roi = [&roi_shape](const ov::Shape& shape) {
+        if (shape.size() > roi_shape.size()) {
+            return false;
+        }
+        const auto aligned_begin = roi_shape.end() - shape.size();
+        return std::all_of(roi_shape.begin(),
+                           aligned_begin,
+                           [](size_t dim) {
+                               return dim == 1;
+                           }) &&
+               std::equal(aligned_begin, roi_shape.end(), shape.begin(), [](size_t roi_dim, size_t dim) {
+                   return roi_dim <= dim;
+               });
+    };
+    OPENVINO_ASSERT(contains_roi(src->get_shape()), "[GPU] ROI shape ", roi_shape, " does not fit source tensor shape ", src->get_shape());
+    OPENVINO_ASSERT(contains_roi(dst->get_shape()), "[GPU] ROI shape ", roi_shape, " does not fit destination tensor shape ", dst->get_shape());
 }
 }  // namespace
 
@@ -223,19 +257,24 @@ void RemoteTensorImpl::copy_to(const std::shared_ptr<ov::ITensor>& dst,
                                const ov::Shape& roi_shape) const {
     validate_and_check_shapes(shared_from_this(), dst, roi_shape);
 
-    auto& stream = m_context->get_engine().get_service_stream();
-    auto dst_remote_tensor = std::dynamic_pointer_cast<RemoteTensorImpl>(dst);
-    auto shape = roi_shape.empty() ? get_shape() : roi_shape;
+    const auto dst_remote_tensor = std::dynamic_pointer_cast<RemoteTensorImpl>(dst);
+    OPENVINO_ASSERT(dst_remote_tensor || !std::dynamic_pointer_cast<ov::IRemoteTensor>(dst), "[GPU] Unsupported Remote Tensor type");
 
-    // Sub-byte types and scalars use a flat contiguous copy.
-    if (m_element_type.bitwidth() < 8 || shape.empty()) {
+    const auto& shape = roi_shape.empty() ? get_shape() : roi_shape;
+    if (std::find(shape.begin(), shape.end(), size_t{0}) != shape.end()) {
+        return;
+    }
+
+    auto& stream = m_context->get_engine().get_service_stream();
+    const auto roi_strides = calculate_strides(shape, m_element_type);
+    // Scalars and packed shapes without byte strides use a flat copy.
+    if (roi_strides.empty()) {
         const auto byte_size = get_byte_size();
         if (dst_remote_tensor != nullptr) {
             auto src_mem = MemWrapper(stream, get_memory(), nullptr);
             auto dst_mem = MemWrapper(stream, dst_remote_tensor->get_memory(), nullptr);
             src_mem.copy_to(dst_mem, src_offset, dst_offset, byte_size);
         } else {
-            OPENVINO_ASSERT(!std::dynamic_pointer_cast<ov::IRemoteTensor>(dst), "[GPU] Unsupported Remote Tensor type");
             auto src_mem = MemWrapper(stream, get_memory(), nullptr);
             auto dst_mem = MemWrapper(stream, nullptr, dst->data());
             src_mem.copy_to(dst_mem, src_offset, dst_offset, byte_size);
@@ -243,7 +282,7 @@ void RemoteTensorImpl::copy_to(const std::shared_ptr<ov::ITensor>& dst,
         return;
     }
 
-    ov::Strides roi_strides = calculate_strides(shape, m_element_type);
+    const auto byte_shape = ov::util::get_byte_memory_shape(m_element_type, shape);
     if (dst_remote_tensor != nullptr) {
         GPU_DEBUG_TRACE_DETAIL << "Copying from RemoteTensor (" << get_memory()->get_allocation_type() << ") to RemoteTensor ("
                                << dst_remote_tensor->get_memory()->get_allocation_type() << "), src_offset=" << src_offset << ", dst_offset="
@@ -252,18 +291,16 @@ void RemoteTensorImpl::copy_to(const std::shared_ptr<ov::ITensor>& dst,
         auto src_mem = MemWrapper(stream, get_memory(), nullptr);
         auto dst_mem = MemWrapper(stream, dst_remote_tensor->get_memory(), nullptr);
 
-        copy_roi(src_mem, dst_mem, src_offset, dst_offset, get_strides(), dst->get_strides(), roi_strides, get_shape(), dst->get_shape(), shape);
+        copy_roi(src_mem, dst_mem, src_offset, dst_offset, get_strides(), dst->get_strides(), roi_strides, get_shape(), dst->get_shape(), byte_shape);
     } else {
         GPU_DEBUG_TRACE_DETAIL << "Copying from RemoteTensor (" << get_memory()->get_allocation_type() << ") to host tensor, src_offset="
                                << src_offset << ", dst_offset=" << dst_offset << ", roi_shape=" << shape << ", src_shape=" << get_shape()
                                << ", dst_shape=" << dst->get_shape() << "\n";
 
-        OPENVINO_ASSERT(!std::dynamic_pointer_cast<ov::IRemoteTensor>(dst), "[GPU] Unsupported Remote Tensor type");
-
         auto src_mem = MemWrapper(stream, get_memory(), nullptr);
         auto dst_mem = MemWrapper(stream, nullptr, dst->data());
 
-        copy_roi(src_mem, dst_mem, src_offset, dst_offset, get_strides(), dst->get_strides(), roi_strides, get_shape(), dst->get_shape(), shape);
+        copy_roi(src_mem, dst_mem, src_offset, dst_offset, get_strides(), dst->get_strides(), roi_strides, get_shape(), dst->get_shape(), byte_shape);
     }
 }
 
@@ -272,20 +309,25 @@ void RemoteTensorImpl::copy_from(const std::shared_ptr<const ov::ITensor>& src,
                                  size_t dst_offset,
                                  const ov::Shape& roi_shape) {
     validate_and_check_shapes(src, shared_from_this(), roi_shape);
-    auto shape = roi_shape.empty() ? get_shape() : roi_shape;
+
+    const auto src_remote_tensor = std::dynamic_pointer_cast<const RemoteTensorImpl>(src);
+    OPENVINO_ASSERT(src_remote_tensor || !std::dynamic_pointer_cast<const ov::IRemoteTensor>(src), "[GPU] Unsupported Remote Tensor type");
+
+    const auto& shape = roi_shape.empty() ? get_shape() : roi_shape;
+    if (std::find(shape.begin(), shape.end(), size_t{0}) != shape.end()) {
+        return;
+    }
 
     auto& stream = m_context->get_engine().get_service_stream();
-    auto src_remote_tensor = std::dynamic_pointer_cast<const RemoteTensorImpl>(src);
-
-    // Sub-byte types and scalars use a flat contiguous copy.
-    if (m_element_type.bitwidth() < 8 || shape.empty()) {
+    const auto roi_strides = calculate_strides(shape, m_element_type);
+    // Scalars and packed shapes without byte strides use a flat copy.
+    if (roi_strides.empty()) {
         const auto byte_size = get_byte_size();
         if (src_remote_tensor != nullptr) {
             auto src_mem = MemWrapper(stream, src_remote_tensor->get_memory(), nullptr);
             auto dst_mem = MemWrapper(stream, get_memory(), nullptr);
             src_mem.copy_to(dst_mem, src_offset, dst_offset, byte_size);
         } else {
-            OPENVINO_ASSERT(!std::dynamic_pointer_cast<const ov::IRemoteTensor>(src), "[GPU] Unsupported Remote Tensor type");
             auto src_mem = MemWrapper(stream, nullptr, const_cast<void*>(src->data()));
             auto dst_mem = MemWrapper(stream, get_memory(), nullptr);
             src_mem.copy_to(dst_mem, src_offset, dst_offset, byte_size);
@@ -293,7 +335,7 @@ void RemoteTensorImpl::copy_from(const std::shared_ptr<const ov::ITensor>& src,
         return;
     }
 
-    ov::Strides roi_strides = calculate_strides(shape, m_element_type);
+    const auto byte_shape = ov::util::get_byte_memory_shape(m_element_type, shape);
     if (src_remote_tensor != nullptr) {
         GPU_DEBUG_TRACE_DETAIL << "Copying from RemoteTensor (" << src_remote_tensor->get_memory()->get_allocation_type() << ") to RemoteTensor ("
                                << get_memory()->get_allocation_type() << "), src_offset=" << src_offset << ", dst_offset="
@@ -302,19 +344,17 @@ void RemoteTensorImpl::copy_from(const std::shared_ptr<const ov::ITensor>& src,
         auto src_mem = MemWrapper(stream, src_remote_tensor->get_memory(), nullptr);
         auto dst_mem = MemWrapper(stream, get_memory(), nullptr);
 
-        copy_roi(src_mem, dst_mem, src_offset, dst_offset, src->get_strides(), get_strides(), roi_strides, src->get_shape(), get_shape(), shape);
+        copy_roi(src_mem, dst_mem, src_offset, dst_offset, src->get_strides(), get_strides(), roi_strides, src->get_shape(), get_shape(), byte_shape);
     } else {
         GPU_DEBUG_TRACE_DETAIL << "Copying from host tensor to RemoteTensor (" << get_memory()->get_allocation_type() << "), src_offset="
                                << src_offset << ", dst_offset=" << dst_offset << ", roi_shape=" << shape << ", src_shape" << src->get_shape()
                                << ", dst_shape=" << get_shape() << "\n";
 
-        OPENVINO_ASSERT(!std::dynamic_pointer_cast<const ov::IRemoteTensor>(src), "[GPU] Unsupported Remote Tensor type");
-
         // MemWrapper use tensor pointer as read-only, so const_cast is safe here
         auto src_mem = MemWrapper(stream, nullptr, const_cast<void*>(src->data()));
         auto dst_mem = MemWrapper(stream, get_memory(), nullptr);
 
-        copy_roi(src_mem, dst_mem, src_offset, dst_offset, src->get_strides(), get_strides(), roi_strides, src->get_shape(), get_shape(), shape);
+        copy_roi(src_mem, dst_mem, src_offset, dst_offset, src->get_strides(), get_strides(), roi_strides, src->get_shape(), get_shape(), byte_shape);
     }
 }
 
