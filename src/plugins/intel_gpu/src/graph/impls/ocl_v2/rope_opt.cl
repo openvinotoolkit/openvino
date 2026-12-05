@@ -4,9 +4,14 @@
 
 #include "include/fetch_utils.cl"
 #include "include/batch_headers/bf16_utils.cl"
+#ifdef FUSE_RMS_SUBGROUP_REDUCE
+#include "include/batch_headers/sub_group_shuffle.cl"
+#endif
 
 #define INPUT_VEC_TYPE  MAKE_VECTOR_TYPE(INPUT0_TYPE, VEC_SIZE)
 #define OUTPUT_VEC_TYPE MAKE_VECTOR_TYPE(OUTPUT_TYPE, VEC_SIZE)
+#define FLOAT_VEC_TYPE  MAKE_VECTOR_TYPE(float, VEC_SIZE)
+#define CONVERT_VEC(type, size, val) CAT(CAT(convert_, type), size)(val)
 
 #define UNPACK_FLOAT_VEC_1(outputv, input1, input2) \
     outputv.s0 = convert_float(input1.s0);          \
@@ -355,38 +360,79 @@ KERNEL(rope_opt)(
     output[output_idx + HALF_ROTARY_NDIMS + r] =
         TO_OUTPUT_TYPE(DECODE_INPUT1_COMPUTE_TYPE(cos[cos_idx + HALF_ROTARY_NDIMS + r]) * in2 + DECODE_INPUT2_COMPUTE_TYPE(sin[sin_idx + HALF_ROTARY_NDIMS + r]) * in1);
 #else
-    INPUT_VEC_TYPE in1 = *(INPUT_VEC_TYPE*)(input + input_idx + r);
-    INPUT_VEC_TYPE in2 = *(INPUT_VEC_TYPE*)(input + input_idx + HALF_ROTARY_NDIMS + r);
-    INPUT_VEC_TYPE cos1 = *(INPUT_VEC_TYPE*)(cos + cos_idx + r);
-    INPUT_VEC_TYPE cos2 = *(INPUT_VEC_TYPE*)(cos + cos_idx + HALF_ROTARY_NDIMS + r);
-    INPUT_VEC_TYPE sin1 = *(INPUT_VEC_TYPE*)(sin + sin_idx + r);
-    INPUT_VEC_TYPE sin2 = *(INPUT_VEC_TYPE*)(sin + sin_idx + HALF_ROTARY_NDIMS + r);
+    #define COS_VEC_TYPE MAKE_VECTOR_TYPE(INPUT1_TYPE, VEC_SIZE)
+    #define SIN_VEC_TYPE MAKE_VECTOR_TYPE(INPUT2_TYPE, VEC_SIZE)
+    INPUT_VEC_TYPE in1 = *(const __global INPUT_VEC_TYPE*)(input + input_idx + r);
+    INPUT_VEC_TYPE in2 = *(const __global INPUT_VEC_TYPE*)(input + input_idx + HALF_ROTARY_NDIMS + r);
 
     #if INPUT0_IS_BF16
-    MAKE_VECTOR_TYPE(float, VEC_SIZE) din1 = CONVERT_AS_BFLOAT16_FLOAT(in1, VEC_SIZE);
-    MAKE_VECTOR_TYPE(float, VEC_SIZE) din2 = CONVERT_AS_BFLOAT16_FLOAT(in2, VEC_SIZE);
-    MAKE_VECTOR_TYPE(float, VEC_SIZE) dcos1 = CONVERT_AS_BFLOAT16_FLOAT(cos1, VEC_SIZE);
-    MAKE_VECTOR_TYPE(float, VEC_SIZE) dcos2 = CONVERT_AS_BFLOAT16_FLOAT(cos2, VEC_SIZE);
-    MAKE_VECTOR_TYPE(float, VEC_SIZE) dsin1 = CONVERT_AS_BFLOAT16_FLOAT(sin1, VEC_SIZE);
-    MAKE_VECTOR_TYPE(float, VEC_SIZE) dsin2 = CONVERT_AS_BFLOAT16_FLOAT(sin2, VEC_SIZE);
-
-    MAKE_VECTOR_TYPE(float, VEC_SIZE) out1 = dcos1 * din1 - dsin1 * din2;
-    MAKE_VECTOR_TYPE(float, VEC_SIZE) out2 = dcos2 * din2 + dsin2 * din1;
-
-    *(INPUT_VEC_TYPE*)(output + output_idx + r) = CONVERT_BFLOAT16_AS_USHORT(out1, VEC_SIZE);
-    *(INPUT_VEC_TYPE*)(output + output_idx + HALF_ROTARY_NDIMS + r) = CONVERT_BFLOAT16_AS_USHORT(out2, VEC_SIZE);
+    FLOAT_VEC_TYPE din1 = CONVERT_AS_BFLOAT16_FLOAT(in1, VEC_SIZE);
+    FLOAT_VEC_TYPE din2 = CONVERT_AS_BFLOAT16_FLOAT(in2, VEC_SIZE);
+    {
+        #ifdef COS_SIN_IS_FP32
+        FLOAT_VEC_TYPE dcos1 = CAT(vload, VEC_SIZE)(0, cos + cos_idx + r);
+        FLOAT_VEC_TYPE dsin1 = CAT(vload, VEC_SIZE)(0, sin + sin_idx + r);
+        #else
+        COS_VEC_TYPE cos1 = *(const __global COS_VEC_TYPE*)(cos + cos_idx + r);
+        SIN_VEC_TYPE sin1 = *(const __global SIN_VEC_TYPE*)(sin + sin_idx + r);
+        FLOAT_VEC_TYPE dcos1 = CONVERT_AS_BFLOAT16_FLOAT(cos1, VEC_SIZE);
+        FLOAT_VEC_TYPE dsin1 = CONVERT_AS_BFLOAT16_FLOAT(sin1, VEC_SIZE);
+        #endif
+        FLOAT_VEC_TYPE out1 = dcos1 * din1 - dsin1 * din2;
+        *(__global OUTPUT_VEC_TYPE*)(output + output_idx + r) = CONVERT_BFLOAT16_AS_USHORT(out1, VEC_SIZE);
+    }
+    {
+        #ifdef COS_SIN_IS_FP32
+        FLOAT_VEC_TYPE dcos2 = CAT(vload, VEC_SIZE)(0, cos + cos_idx + HALF_ROTARY_NDIMS + r);
+        FLOAT_VEC_TYPE dsin2 = CAT(vload, VEC_SIZE)(0, sin + sin_idx + HALF_ROTARY_NDIMS + r);
+        #else
+        COS_VEC_TYPE cos2 = *(const __global COS_VEC_TYPE*)(cos + cos_idx + HALF_ROTARY_NDIMS + r);
+        SIN_VEC_TYPE sin2 = *(const __global SIN_VEC_TYPE*)(sin + sin_idx + HALF_ROTARY_NDIMS + r);
+        FLOAT_VEC_TYPE dcos2 = CONVERT_AS_BFLOAT16_FLOAT(cos2, VEC_SIZE);
+        FLOAT_VEC_TYPE dsin2 = CONVERT_AS_BFLOAT16_FLOAT(sin2, VEC_SIZE);
+        #endif
+        FLOAT_VEC_TYPE out2 = dcos2 * din2 + dsin2 * din1;
+        *(__global OUTPUT_VEC_TYPE*)(output + output_idx + HALF_ROTARY_NDIMS + r) = CONVERT_BFLOAT16_AS_USHORT(out2, VEC_SIZE);
+    }
+    #elif defined(COS_SIN_IS_FP32)
+    FLOAT_VEC_TYPE din1 = CONVERT_VEC(float, VEC_SIZE, in1);
+    FLOAT_VEC_TYPE din2 = CONVERT_VEC(float, VEC_SIZE, in2);
+    {
+        FLOAT_VEC_TYPE dcos1 = CAT(vload, VEC_SIZE)(0, cos + cos_idx + r);
+        FLOAT_VEC_TYPE dsin1 = CAT(vload, VEC_SIZE)(0, sin + sin_idx + r);
+        FLOAT_VEC_TYPE out1 = dcos1 * din1 - dsin1 * din2;
+        *(__global OUTPUT_VEC_TYPE*)(output + output_idx + r) = CONVERT_VEC(OUTPUT_TYPE, VEC_SIZE, out1);
+    }
+    {
+        FLOAT_VEC_TYPE dcos2 = CAT(vload, VEC_SIZE)(0, cos + cos_idx + HALF_ROTARY_NDIMS + r);
+        FLOAT_VEC_TYPE dsin2 = CAT(vload, VEC_SIZE)(0, sin + sin_idx + HALF_ROTARY_NDIMS + r);
+        FLOAT_VEC_TYPE out2 = dcos2 * din2 + dsin2 * din1;
+        *(__global OUTPUT_VEC_TYPE*)(output + output_idx + HALF_ROTARY_NDIMS + r) = CONVERT_VEC(OUTPUT_TYPE, VEC_SIZE, out2);
+    }
     #else
-    OUTPUT_VEC_TYPE out1 = cos1 * in1 - sin1 * in2;
-    OUTPUT_VEC_TYPE out2 = cos2 * in2 + sin2 * in1;
-
-    *(OUTPUT_VEC_TYPE*)(output + output_idx + r) = out1;
-    *(OUTPUT_VEC_TYPE*)(output + output_idx + HALF_ROTARY_NDIMS + r) = out2;
+    {
+        COS_VEC_TYPE cos1 = *(const __global COS_VEC_TYPE*)(cos + cos_idx + r);
+        SIN_VEC_TYPE sin1 = *(const __global SIN_VEC_TYPE*)(sin + sin_idx + r);
+        OUTPUT_VEC_TYPE out1 = cos1 * in1 - sin1 * in2;
+        *(__global OUTPUT_VEC_TYPE*)(output + output_idx + r) = out1;
+    }
+    {
+        COS_VEC_TYPE cos2 = *(const __global COS_VEC_TYPE*)(cos + cos_idx + HALF_ROTARY_NDIMS + r);
+        SIN_VEC_TYPE sin2 = *(const __global SIN_VEC_TYPE*)(sin + sin_idx + HALF_ROTARY_NDIMS + r);
+        OUTPUT_VEC_TYPE out2 = cos2 * in2 + sin2 * in1;
+        *(__global OUTPUT_VEC_TYPE*)(output + output_idx + HALF_ROTARY_NDIMS + r) = out2;
+    }
     #endif
+    #undef COS_VEC_TYPE
+    #undef SIN_VEC_TYPE
 #endif
 }
 #endif
 
 #ifdef RotateHalf
+#ifdef REQD_SUBGROUP_SIZE_16
+REQD_SUB_GROUP_SIZE(16)
+#endif
 KERNEL(rope_opt)
 (OPTIONAL_SHAPE_INFO_ARG const __global INPUT0_TYPE* input,
  const __global INPUT1_TYPE* cos,
@@ -482,7 +528,12 @@ uint cos_sin_p = p;
 #ifdef INPUT_INTERLEAVED
 #   error "rope_opt.cl - FUSE_RMS_NORM does not support INPUT_INTERLEAVED"
 #endif
-    __local float rms_partial[RMS_WORKERS];
+#if INPUT0_IS_BF16
+#   error "rope_opt.cl - FUSE_RMS_NORM does not support BF16 input"
+#endif
+#ifndef FUSE_RMS_SUBGROUP_REDUCE
+    __local float rms_partial[RMS_SLM_SIZE];
+#endif
 #endif
 
 #if VEC_SIZE == 1
@@ -504,20 +555,22 @@ uint cos_sin_p = p;
     res = cosv * in2 + sinv * in1;
     output[output_idx + HALF_ROTARY_NDIMS + r] = TO_OUTPUT_TYPE(res);
 #else
+    #define COS_VEC_TYPE MAKE_VECTOR_TYPE(INPUT1_TYPE, VEC_SIZE)
+    #define SIN_VEC_TYPE MAKE_VECTOR_TYPE(INPUT2_TYPE, VEC_SIZE)
 #ifdef INPUT_INTERLEAVED
     const uint packed_offset = input_idx + 2 * r;
     INPUT_VEC_TYPE packed1;
     INPUT_VEC_TYPE packed2;
     if (packed_offset % VEC_SIZE == 0) {
-        packed1 = *(INPUT_VEC_TYPE*)(input + packed_offset);
-        packed2 = *(INPUT_VEC_TYPE*)(input + packed_offset + VEC_SIZE);
+        packed1 = *(const __global INPUT_VEC_TYPE*)(input + packed_offset);
+        packed2 = *(const __global INPUT_VEC_TYPE*)(input + packed_offset + VEC_SIZE);
     } else {
         packed1 = CAT(vload, VEC_SIZE)(0, input + packed_offset);
         packed2 = CAT(vload, VEC_SIZE)(0, input + packed_offset + VEC_SIZE);
     }
     #if INPUT0_IS_BF16
-    MAKE_VECTOR_TYPE(float, VEC_SIZE) din1;
-    MAKE_VECTOR_TYPE(float, VEC_SIZE) din2;
+    FLOAT_VEC_TYPE din1;
+    FLOAT_VEC_TYPE din2;
     UNPACK_BF1616_VEC_1(din1, packed1, packed2);
     UNPACK_BF1616_VEC_2(din2, packed1, packed2);
     #elif VEC_SIZE == 16
@@ -532,60 +585,124 @@ uint cos_sin_p = p;
     UNPACK_FLOAT_VEC_2(in2, packed1, packed2);
     #endif
 #else
-    INPUT_VEC_TYPE in1 = *(INPUT_VEC_TYPE*)(input + input_idx + r);
-    INPUT_VEC_TYPE in2 = *(INPUT_VEC_TYPE*)(input + input_idx + HALF_ROTARY_NDIMS + r);
+    INPUT_VEC_TYPE in1 = *(const __global INPUT_VEC_TYPE*)(input + input_idx + r);
+    INPUT_VEC_TYPE in2 = *(const __global INPUT_VEC_TYPE*)(input + input_idx + HALF_ROTARY_NDIMS + r);
 #ifdef FUSE_RMS_NORM
+    FLOAT_VEC_TYPE din1 = CONVERT_VEC(float, VEC_SIZE, in1);
+    FLOAT_VEC_TYPE din2 = CONVERT_VEC(float, VEC_SIZE, in2);
     {
-        // Mirror rms_gpu_bfyx_opt.cl arithmetic so the fused path matches the standalone RMSNorm.
         float partial = 0.0f;
         unroll_for (uint i = 0; i < VEC_SIZE; ++i) {
-            partial += native_powr(convert_float(in1[i]), 2);
-            partial += native_powr(convert_float(in2[i]), 2);
+            partial = fma(din1[i], din1[i], partial);
+            partial = fma(din2[i], din2[i], partial);
         }
-        rms_partial[get_local_id(2)] = partial;
+#ifdef FUSE_RMS_SUBGROUP_REDUCE
+        // With REVERSED_GWS and lws[0] % RMS_WORKERS == 0, the RMS_WORKERS lanes of each head
+        // are contiguous and power-of-two aligned within a single SIMD16 subgroup.
+        float total = partial;
+        #if RMS_WORKERS > 1
+        const uint sglid = get_sub_group_local_id();
+        total += _sub_group_shuffle(total, sglid ^ 1u);
+        #endif
+        #if RMS_WORKERS > 2
+        total += _sub_group_shuffle(total, sglid ^ 2u);
+        #endif
+        #if RMS_WORKERS > 4
+        total += _sub_group_shuffle(total, sglid ^ 4u);
+        #endif
+        #if RMS_WORKERS > 8
+        total += _sub_group_shuffle(total, sglid ^ 8u);
+        #endif
+#else
+        const uint local_linear_id = (uint)get_local_id(0) +
+                                     (uint)get_local_id(1) * (uint)get_local_size(0) +
+                                     (uint)get_local_id(2) * (uint)get_local_size(0) * (uint)get_local_size(1);
+        const uint head_base = (local_linear_id / RMS_WORKERS) * RMS_WORKERS;
+        rms_partial[local_linear_id] = partial;
         barrier(CLK_LOCAL_MEM_FENCE);
 
         float total = 0.0f;
         unroll_for (uint i = 0; i < RMS_WORKERS; ++i) {
-            total += rms_partial[i];
+            total += rms_partial[head_base + i];
         }
-        const float scale = native_powr(sqrt(total / (float)ROTARY_NDIMS + RMS_EPSILON), -1);
-
-        unroll_for (uint i = 0; i < VEC_SIZE; ++i) {
-            in1[i] = (INPUT0_TYPE)(scale * convert_float(in1[i]) * convert_float(gamma[r + i]));
-            in2[i] = (INPUT0_TYPE)(scale * convert_float(in2[i]) *
-                                   convert_float(gamma[HALF_ROTARY_NDIMS + r + i]));
-        }
+#endif
+        const float scale = rsqrt(total / (float)ROTARY_NDIMS + (float)RMS_EPSILON);
+        const MAKE_VECTOR_TYPE(INPUT3_TYPE, VEC_SIZE) g1 = CAT(vload, VEC_SIZE)(0, gamma + r);
+        const MAKE_VECTOR_TYPE(INPUT3_TYPE, VEC_SIZE) g2 = CAT(vload, VEC_SIZE)(0, gamma + HALF_ROTARY_NDIMS + r);
+        din1 *= scale * CONVERT_VEC(float, VEC_SIZE, g1);
+        din2 *= scale * CONVERT_VEC(float, VEC_SIZE, g2);
+#ifndef COS_SIN_IS_FP32
+        in1 = CONVERT_VEC(INPUT0_TYPE, VEC_SIZE, din1);
+        in2 = CONVERT_VEC(INPUT0_TYPE, VEC_SIZE, din2);
+#endif
     }
 #endif
 #endif
-    INPUT_VEC_TYPE cos1 = *(INPUT_VEC_TYPE*)(cos + cos_idx + r);
-    INPUT_VEC_TYPE cos2 = *(INPUT_VEC_TYPE*)(cos + cos_idx + COS_SIN_TABLE_OFFSET + r);
-    INPUT_VEC_TYPE sin1 = *(INPUT_VEC_TYPE*)(sin + sin_idx + r);
-    INPUT_VEC_TYPE sin2 = *(INPUT_VEC_TYPE*)(sin + sin_idx + COS_SIN_TABLE_OFFSET + r);
 
     #if INPUT0_IS_BF16
     #ifndef INPUT_INTERLEAVED
-    MAKE_VECTOR_TYPE(float, VEC_SIZE) din1 = CONVERT_AS_BFLOAT16_FLOAT(in1, VEC_SIZE);
-    MAKE_VECTOR_TYPE(float, VEC_SIZE) din2 = CONVERT_AS_BFLOAT16_FLOAT(in2, VEC_SIZE);
+    FLOAT_VEC_TYPE din1 = CONVERT_AS_BFLOAT16_FLOAT(in1, VEC_SIZE);
+    FLOAT_VEC_TYPE din2 = CONVERT_AS_BFLOAT16_FLOAT(in2, VEC_SIZE);
     #endif
-    MAKE_VECTOR_TYPE(float, VEC_SIZE) dcos1 = CONVERT_AS_BFLOAT16_FLOAT(cos1, VEC_SIZE);
-    MAKE_VECTOR_TYPE(float, VEC_SIZE) dcos2 = CONVERT_AS_BFLOAT16_FLOAT(cos2, VEC_SIZE);
-    MAKE_VECTOR_TYPE(float, VEC_SIZE) dsin1 = CONVERT_AS_BFLOAT16_FLOAT(sin1, VEC_SIZE);
-    MAKE_VECTOR_TYPE(float, VEC_SIZE) dsin2 = CONVERT_AS_BFLOAT16_FLOAT(sin2, VEC_SIZE);
-
-    MAKE_VECTOR_TYPE(float, VEC_SIZE) out1 = dcos1 * din1 - dsin1 * din2;
-    MAKE_VECTOR_TYPE(float, VEC_SIZE) out2 = dcos2 * din2 + dsin2 * din1;
-
-    *(INPUT_VEC_TYPE*)(output + output_idx + r) = CONVERT_BFLOAT16_AS_USHORT(out1, VEC_SIZE);
-    *(INPUT_VEC_TYPE*)(output + output_idx + HALF_ROTARY_NDIMS + r) = CONVERT_BFLOAT16_AS_USHORT(out2, VEC_SIZE);
+    {
+        #ifdef COS_SIN_IS_FP32
+        FLOAT_VEC_TYPE dcos1 = CAT(vload, VEC_SIZE)(0, cos + cos_idx + r);
+        FLOAT_VEC_TYPE dsin1 = CAT(vload, VEC_SIZE)(0, sin + sin_idx + r);
+        #else
+        COS_VEC_TYPE cos1 = *(const __global COS_VEC_TYPE*)(cos + cos_idx + r);
+        SIN_VEC_TYPE sin1 = *(const __global SIN_VEC_TYPE*)(sin + sin_idx + r);
+        FLOAT_VEC_TYPE dcos1 = CONVERT_AS_BFLOAT16_FLOAT(cos1, VEC_SIZE);
+        FLOAT_VEC_TYPE dsin1 = CONVERT_AS_BFLOAT16_FLOAT(sin1, VEC_SIZE);
+        #endif
+        FLOAT_VEC_TYPE out1 = dcos1 * din1 - dsin1 * din2;
+        *(__global OUTPUT_VEC_TYPE*)(output + output_idx + r) = CONVERT_BFLOAT16_AS_USHORT(out1, VEC_SIZE);
+    }
+    {
+        #ifdef COS_SIN_IS_FP32
+        FLOAT_VEC_TYPE dcos2 = CAT(vload, VEC_SIZE)(0, cos + cos_idx + COS_SIN_TABLE_OFFSET + r);
+        FLOAT_VEC_TYPE dsin2 = CAT(vload, VEC_SIZE)(0, sin + sin_idx + COS_SIN_TABLE_OFFSET + r);
+        #else
+        COS_VEC_TYPE cos2 = *(const __global COS_VEC_TYPE*)(cos + cos_idx + COS_SIN_TABLE_OFFSET + r);
+        SIN_VEC_TYPE sin2 = *(const __global SIN_VEC_TYPE*)(sin + sin_idx + COS_SIN_TABLE_OFFSET + r);
+        FLOAT_VEC_TYPE dcos2 = CONVERT_AS_BFLOAT16_FLOAT(cos2, VEC_SIZE);
+        FLOAT_VEC_TYPE dsin2 = CONVERT_AS_BFLOAT16_FLOAT(sin2, VEC_SIZE);
+        #endif
+        FLOAT_VEC_TYPE out2 = dcos2 * din2 + dsin2 * din1;
+        *(__global OUTPUT_VEC_TYPE*)(output + output_idx + HALF_ROTARY_NDIMS + r) = CONVERT_BFLOAT16_AS_USHORT(out2, VEC_SIZE);
+    }
+    #elif defined(COS_SIN_IS_FP32)
+    #ifndef FUSE_RMS_NORM
+    FLOAT_VEC_TYPE din1 = CONVERT_VEC(float, VEC_SIZE, in1);
+    FLOAT_VEC_TYPE din2 = CONVERT_VEC(float, VEC_SIZE, in2);
+    #endif
+    {
+        FLOAT_VEC_TYPE dcos1 = CAT(vload, VEC_SIZE)(0, cos + cos_idx + r);
+        FLOAT_VEC_TYPE dsin1 = CAT(vload, VEC_SIZE)(0, sin + sin_idx + r);
+        FLOAT_VEC_TYPE out1 = dcos1 * din1 - dsin1 * din2;
+        *(__global OUTPUT_VEC_TYPE*)(output + output_idx + r) = CONVERT_VEC(OUTPUT_TYPE, VEC_SIZE, out1);
+    }
+    {
+        FLOAT_VEC_TYPE dcos2 = CAT(vload, VEC_SIZE)(0, cos + cos_idx + COS_SIN_TABLE_OFFSET + r);
+        FLOAT_VEC_TYPE dsin2 = CAT(vload, VEC_SIZE)(0, sin + sin_idx + COS_SIN_TABLE_OFFSET + r);
+        FLOAT_VEC_TYPE out2 = dcos2 * din2 + dsin2 * din1;
+        *(__global OUTPUT_VEC_TYPE*)(output + output_idx + HALF_ROTARY_NDIMS + r) = CONVERT_VEC(OUTPUT_TYPE, VEC_SIZE, out2);
+    }
     #else
-    OUTPUT_VEC_TYPE out1 = cos1 * in1 - sin1 * in2;
-    OUTPUT_VEC_TYPE out2 = cos2 * in2 + sin2 * in1;
-
-    *(OUTPUT_VEC_TYPE*)(output + output_idx + r) = out1;
-    *(OUTPUT_VEC_TYPE*)(output + output_idx + HALF_ROTARY_NDIMS + r) = out2;
+    {
+        COS_VEC_TYPE cos1 = *(const __global COS_VEC_TYPE*)(cos + cos_idx + r);
+        SIN_VEC_TYPE sin1 = *(const __global SIN_VEC_TYPE*)(sin + sin_idx + r);
+        OUTPUT_VEC_TYPE out1 = cos1 * in1 - sin1 * in2;
+        *(__global OUTPUT_VEC_TYPE*)(output + output_idx + r) = out1;
+    }
+    {
+        COS_VEC_TYPE cos2 = *(const __global COS_VEC_TYPE*)(cos + cos_idx + COS_SIN_TABLE_OFFSET + r);
+        SIN_VEC_TYPE sin2 = *(const __global SIN_VEC_TYPE*)(sin + sin_idx + COS_SIN_TABLE_OFFSET + r);
+        OUTPUT_VEC_TYPE out2 = cos2 * in2 + sin2 * in1;
+        *(__global OUTPUT_VEC_TYPE*)(output + output_idx + HALF_ROTARY_NDIMS + r) = out2;
+    }
     #endif
+    #undef COS_VEC_TYPE
+    #undef SIN_VEC_TYPE
 #endif
 
 }
