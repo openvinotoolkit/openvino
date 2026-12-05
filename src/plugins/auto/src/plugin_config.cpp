@@ -31,6 +31,8 @@ void PluginConfig::set_default() {
         std::make_tuple(ov::intel_auto::devices_utilization_threshold, std::map<std::string, unsigned>{}, DeviceUtilizationThresholdValidator()),
         std::make_tuple(ov::intel_auto::perf_curve_table, ov::intel_auto::PerfCurveTable{}, PerfCurveTableValidator()),
         std::make_tuple(ov::intel_auto::low_power_device, std::string{}),
+        std::make_tuple(ov::intel_auto::device_selection_mode, ov::intel_auto::DeviceSelectionMode::DEFAULT),
+        std::make_tuple(ov::intel_auto::background_inference_timeout, 0u),
 
         // RO for register only
         std::make_tuple(ov::device::full_name),

@@ -145,5 +145,68 @@ static constexpr Property<PerfCurveTable> perf_curve_table{"PERF_CURVE_TABLE"};
  * @ingroup ov_runtime_cpp_prop_api
  */
 static constexpr Property<std::string> low_power_device{"LOW_POWER_DEVICE"};
+
+/**
+ * @brief How AUTO selects the device an inference runs on.
+ * @ingroup ov_runtime_cpp_prop_api
+ */
+enum class DeviceSelectionMode {
+    /**
+     * @brief The utilization thresholds of ov::intel_auto::devices_utilization_threshold exclude the devices which
+     * exceed them; when every candidate exceeds its threshold the least loaded one runs the inference right away.
+     */
+    DEFAULT = 0,
+    /**
+     * @brief Background inference: the platform runs it only while it is not in low power mode (EPO gear >= 4) and
+     * at least one candidate device has an utilization below its threshold. An inference which arrives while the
+     * platform is busy waits for such an idle window instead of running on the busiest device; when no window opens
+     * within ov::intel_auto::background_inference_timeout the request fails with an ov::Exception. A window which
+     * closes again before the device is picked sends the request back to waiting, within the same timeout, instead
+     * of running on a device which exceeded its threshold by then. Requires a
+     * nonempty ov::intel_auto::devices_utilization_threshold and cannot be combined with
+     * ov::intel_auto::low_power_device. Without the telemetry backend (IPF) the platform is never known to be
+     * idle, so the inference runs ungated and the timeout has no effect, keeping this mode equivalent to DEFAULT.
+     * Inherits every restriction of the per inference device selection (see
+     * ov::intel_auto::devices_utilization_threshold). A background inference which has already started is never
+     * paused, interrupted or cancelled, and may impact a subsequent foreground inference.
+     */
+    BACKGROUND = 1,
+};
+/** @cond INTERNAL */
+inline std::ostream& operator<<(std::ostream& os, const DeviceSelectionMode& mode) {
+    switch (mode) {
+    case DeviceSelectionMode::DEFAULT:
+        return os << "DEFAULT";
+    case DeviceSelectionMode::BACKGROUND:
+        return os << "BACKGROUND";
+    default:
+        OPENVINO_THROW("Unsupported device selection mode value");
+    }
+}
+
+inline std::istream& operator>>(std::istream& is, DeviceSelectionMode& mode) {
+    std::string str;
+    is >> str;
+    if (str == "DEFAULT") {
+        mode = DeviceSelectionMode::DEFAULT;
+    } else if (str == "BACKGROUND") {
+        mode = DeviceSelectionMode::BACKGROUND;
+    } else {
+        OPENVINO_THROW("Unsupported device selection mode: ", str);
+    }
+    return is;
+}
+/** @endcond */
+
+static constexpr Property<DeviceSelectionMode> device_selection_mode{"DEVICE_SELECTION_MODE"};
+
+/**
+ * @brief How long a background inference waits for an idle window before failing with an ov::Exception, in
+ * milliseconds. 0 (the default) waits until the idle window opens. Applies only to
+ * ov::intel_auto::DeviceSelectionMode::BACKGROUND; the timeout bounds the wait for the window, an inference which
+ * already started on a device is never cancelled on timeout.
+ * @ingroup ov_runtime_cpp_prop_api
+ */
+static constexpr Property<unsigned> background_inference_timeout{"BACKGROUND_INFERENCE_TIMEOUT"};
 }  // namespace intel_auto
 }  // namespace ov
