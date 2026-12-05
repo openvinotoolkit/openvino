@@ -59,6 +59,9 @@
 #    include "openvino/core/shape.hpp"
 #    include "utils/arm_isa_support.h"
 #endif
+#if defined(OV_CPU_WITH_ACL)
+#    include "nodes/executors/common/common_utils.hpp"
+#endif
 
 using namespace dnnl;
 using namespace ov::element;
@@ -510,6 +513,17 @@ bool FullyConnected::canFuse(const NodePtr& node) const {
             DEBUG_LOG("Invalid dynamic_cast FakeQuantize pointer");
             return false;
         }
+#if defined(OV_CPU_WITH_ACL)
+        // ACL int8 FullyConnected (u8/i8 activations) takes a FakeQuantize with per-tensor input scale/shift and
+        // applies it only through the destination scale and zero point, so such a FakeQuantize is fused only if its
+        // output scale/shift folds into them (see ACLLowpFullyConnectedExecutor). Other FakeQuantize post-ops
+        // (floating-point FullyConnected, per-channel input ranges) are applied by oneDNN.
+        if (any_of(getOriginalInputPrecisionAtPort(DATA), ov::element::u8, ov::element::i8) &&
+            fq->getInputScale().size() == 1 && fq->getInputShift().size() <= 1 &&
+            !canFoldFakeQuantizeOutputShift(fq->getOutputScale(), fq->getOutputShift())) {
+            return false;
+        }
+#endif
         if (fq->getBroadcastingPolicy() != FakeQuantize::BroadcastingPolicy::PerTensor) {
             const auto& dstShape = getOutputShapeAtPort(0);
             auto dataRanks = dstShape.getRank();
