@@ -59,9 +59,17 @@ size_t GetTileWidth(const permute_params& params) {
     const Datatype input_type = params.inputs[0].GetDType();
     const Datatype output_type = params.outputs[0].GetDType();
 
-    size_t min_divisor = GetTileHeight(params);
-    if (IsSimpleMemCopyOperation(params)) {
-        min_divisor = std::min(min_divisor, cSimpleMemCopyOpDivider);
+    size_t min_divisor = 1;
+    if (params.is_shape_agnostic) {
+        // Shape-agnostic path only uses PERMUTE_SIMPLE_MEM_COPY on bfyx with static X > 1,
+        // so tile width must depend solely on static X and dtype to stay invariant between
+        // JIT compilation and runtime dispatch.
+        min_divisor = std::min(GetDivisor(params.inputs[0].X().v), cSimpleMemCopyOpDivider);
+    } else {
+        min_divisor = GetTileHeight(params);
+        if (IsSimpleMemCopyOperation(params)) {
+            min_divisor = std::min(min_divisor, cSimpleMemCopyOpDivider);
+        }
     }
 
     // i64 uses a smaller tile to reduce register/SLM pressure, but only if
@@ -80,7 +88,7 @@ size_t GetTileWidth(const permute_params& params) {
         min_divisor = min_divisor * 4;
     }
 
-    if (params.inputs[0].X().v == 1) {
+    if (!params.is_shape_agnostic && params.inputs[0].X().v == 1) {
         return std::min(params.inputs[0].Y().v, min_divisor);
     }
     return std::min(GetDivisor(params.inputs[0].X().v), min_divisor);
@@ -120,6 +128,7 @@ ParamsKey PermuteKernel_f_y_axes::GetSupportedKey() const {
     k.EnableTensorOffset();
     k.EnableTensorPitches();
     k.EnableBatching();
+    k.EnableDynamicShapesSupport();
     return k;
 }
 
@@ -137,10 +146,10 @@ JitConstants PermuteKernel_f_y_axes::GetJitConstants(const permute_params& param
     }
 
     const size_t tile_width = GetTileWidth(params);
-    const size_t tile_size = GetTileSize(params);
-    const size_t vector_size = IsSimpleMemCopyOperation(params) ? std::min(tile_width, static_cast<size_t>(4)): std::min(tile_size, static_cast<size_t>(4));
+    const size_t tile_size = params.is_shape_agnostic ? tile_width : GetTileSize(params);
+    const size_t vector_size = IsSimpleMemCopyOperation(params) ? std::min(tile_width, static_cast<size_t>(4)) : std::min(tile_size, static_cast<size_t>(4));
     const size_t j_times = IsSimpleMemCopyOperation(params) ? tile_width / vector_size : tile_size / vector_size;
-    const size_t feature_block_size = GetFeatureBlockSize(params);
+    const size_t feature_block_size = params.is_shape_agnostic ? 1UL : GetFeatureBlockSize(params);
     jit.AddConstant(MakeJitConstant("BLOCK_SIZE", tile_width));
     jit.AddConstant(MakeJitConstant("VEC_SIZE", vector_size));
     jit.AddConstant(MakeJitConstant("J_TIMES", j_times));
@@ -185,7 +194,16 @@ static inline std::vector<size_t> GetGWS(const permute_params& params) {
 
 CommonDispatchData PermuteKernel_f_y_axes::SetDefault(const permute_params& params) const {
     CommonDispatchData dispatchData;
+    if (params.has_dynamic_inputs()) {
+        return dispatchData;
+    }
+
     dispatchData.gws = GetGWS(params);
+    if (params.inputs[0].LogicalSize() == 0) {
+        dispatchData.lws = {1, 1, 1};
+        return dispatchData;
+    }
+
     if (IsSimpleMemCopyOperation(params)) {
         auto in_layout = params.inputs[0].GetLayout();
         auto out_layout = params.outputs[0].GetLayout();
@@ -224,19 +242,27 @@ bool PermuteKernel_f_y_axes::Validate(const Params& p) const {
     const auto& out = params.outputs[0];
     const auto& out_layout = out.GetLayout();
 
+    if (!is_swapping_f_with_y(params.order)) {
+        DO_NOT_USE_THIS_KERNEL(p.layerID);
+    }
+
+    if (in_layout != out_layout) {
+        DO_NOT_USE_THIS_KERNEL(p.layerID);
+    }
+
+    if (params.is_shape_agnostic || params.has_dynamic_tensors()) {
+        if (in_layout != DataLayout::bfyx || in.X().is_dynamic || in.X().v <= 1 || GetDivisor(in.X().v) == 1) {
+            DO_NOT_USE_THIS_KERNEL(p.layerID);
+        }
+        return true;
+    }
+
     const auto feature_div = GetDivisor(in.Feature().v);
     const auto y_div = GetDivisor(in.Y().v);
     if (feature_div == 1 || y_div == 1) {
         DO_NOT_USE_THIS_KERNEL(p.layerID);
     }
     if (in.X().v > 1 && GetDivisor(in.X().v) == 1) {
-        DO_NOT_USE_THIS_KERNEL(p.layerID);
-    }
-    if (!is_swapping_f_with_y(params.order)) {
-        DO_NOT_USE_THIS_KERNEL(p.layerID);
-    }
-
-    if (in_layout != out_layout) {
         DO_NOT_USE_THIS_KERNEL(p.layerID);
     }
 

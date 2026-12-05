@@ -18,6 +18,7 @@
 
 #if defined (PERMUTE_SIMPLE_MEM_COPY)
 KERNEL (permute_f_y_axes)(
+    OPTIONAL_SHAPE_INFO_ARG
     const __global INPUT0_TYPE* input,
     __global OUTPUT_TYPE* output
 #if HAS_FUSED_OPS_DECLS
