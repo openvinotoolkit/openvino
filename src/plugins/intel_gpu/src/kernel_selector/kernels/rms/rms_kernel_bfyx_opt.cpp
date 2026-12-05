@@ -26,22 +26,57 @@ static bool is_feature_axis_normalization(const rms_params& params) {
     return axis == 1 && (params.ov_input_rank == 4 || params.ov_input_rank == 5);
 }
 
-// Compute maximum possible LWS that does not exceed device capabilities and optimizes number of global memory reads
-static std::pair<size_t, size_t> get_item_num_and_lws(const rms_params params, size_t data_size) {
-    size_t lws = 1;
-    size_t itemsNum = data_size;
+// Compute optimal LWS that fits device capabilities, preserves wide SIMD16 subgroup block I/O,
+// and avoids cross-subgroup SLM barrier bloat on high-CU architectures (e.g. 256-CU RZL-AX).
+static std::pair<size_t, size_t> get_item_num_and_lws(const rms_params& params, size_t data_size) {
     const auto& input = params.inputs[0];
     auto local_mem_per_wi = 2 * BytesPerElement(input.GetDType());
     auto max_lws = std::min(params.engineInfo.maxWorkGroupSize, params.engineInfo.maxLocalMemSize / local_mem_per_wi);
 
-    while ((itemsNum > 8 || lws < itemsNum) && (2 * lws <= max_lws)) {
-        if (has_dynamic_quantize_post_op(params) && (itemsNum / 2) % 2 == 1) {
-            break;
+    if (has_dynamic_quantize_post_op(params)) {
+        size_t lws = 1;
+        size_t itemsNum = data_size;
+        while ((itemsNum > 8 || lws < itemsNum) && (2 * lws <= max_lws)) {
+            if ((itemsNum / 2) % 2 == 1) {
+                break;
+            }
+            lws *= 2;
+            itemsNum /= 2;
         }
-        lws *= 2;
-        itemsNum /= 2;
+        return {itemsNum, lws};
     }
-    return {itemsNum, lws};
+
+    if (data_size == 0) {
+        return {0, 1};
+    }
+
+    size_t lws = 1;
+    // Reach subgroup_size (16) whenever data_size >= 16 so SIMD16 subgroup block read/write is active.
+    while (2 * lws <= max_lws && 2 * lws <= subgroup_size && 2 * lws <= data_size) {
+        lws *= 2;
+    }
+
+    // Cap preferred LWS at 256 (16 subgroups) so cross-subgroup SLM reduction finishes in a single
+    // SIMD16 subgroup pass (2 barriers instead of 7-8) and >= 4 workgroups co-reside per Xe-core.
+    // Keep >= 8 items/WI so non-power-of-two hidden sizes (1536, 2560, 3072, 3584, 5120) retain full
+    // 128-element BLOCK_READ8/BLOCK_WRITE8 cacheline bursts; only scale above 256 when items/WI > 32.
+    const size_t preferred_max_lws = std::min<size_t>(256, max_lws);
+    while (2 * lws <= max_lws) {
+        const size_t next_lws = 2 * lws;
+        const size_t cur_items = data_size / lws;
+        const size_t next_items = data_size / next_lws;
+        if (cur_items > 32) {
+            lws = next_lws;
+            continue;
+        }
+        if (next_lws <= preferred_max_lws && next_items >= 8) {
+            lws = next_lws;
+            continue;
+        }
+        break;
+    }
+
+    return {data_size / lws, lws};
 }
 
 ParamsKey RMSKernelBfyxOpt::GetSupportedKey() const {
@@ -123,6 +158,18 @@ JitConstants RMSKernelBfyxOpt::GetJitConstants(const rms_params& params, Dispatc
         jit.AddConstant(MakeJitConstant("HAS_PADDING", 1));
     }
 
+    bool has_output_padding = false;
+    for (const auto& dim : params.outputs[0].GetDims()) {
+        if (dim.pad.is_dynamic || dim.pad.before != 0 || dim.pad.after != 0) {
+            has_output_padding = true;
+            break;
+        }
+    }
+
+    if (has_output_padding) {
+        jit.AddConstant(MakeJitConstant("HAS_OUTPUT_PADDING", 1));
+    }
+
     if (params.has_dynamic_tensors()) {
         const auto& input = params.inputs[0];
         DimensionAccessHelperJit dims(input);
@@ -146,26 +193,49 @@ JitConstants RMSKernelBfyxOpt::GetJitConstants(const rms_params& params, Dispatc
             }
         }
 
-        const std::string lws_0 = "get_local_size(0)";
-        // data_size string starts digit when it has static dim.
-        bool is_static_data_size = std::isdigit(data_size[0]) != 0;
-        size_t stack_size = 33;
-        if (is_static_data_size) {
-            auto item_num_and_lws = get_item_num_and_lws(params, stoi(data_size));
-            stack_size = cldnn::ceil_div(std::stoi(data_size), item_num_and_lws.second);
+        // data_size string starts with a digit when the normalized dimension is static.
+        // When the input keeps that dimension dynamic (e.g. ?x1x? embedding norm), a static non-scalar
+        // gamma tensor still fixes the exact normalization width at compile time.
+        bool is_static_data_size = !data_size.empty() && std::isdigit(static_cast<unsigned char>(data_size[0])) != 0;
+        if (!is_static_data_size && params.elementwise_affine && !params.inputs[1].is_dynamic() && params.inputs[1].LogicalSize() > 1) {
+            data_size = std::to_string(params.inputs[1].LogicalSize());
+            is_static_data_size = true;
         }
-        jit.AddConstants({
-            MakeJitConstant("DATA_SIZE", data_size),
-            MakeJitConstant("LWS", lws_0),
-            MakeJitConstant("SLM_SIZE", dispatchData.maxSlmSize),
-            MakeJitConstant("STACK_SIZE", stack_size)
-        });
+
+        if (is_static_data_size) {
+            const size_t static_data_len = std::stoull(data_size);
+            auto item_num_and_lws = get_item_num_and_lws(params, static_data_len);
+            const size_t lws_val = item_num_and_lws.second;
+            const size_t slm_size = std::max<size_t>(1, lws_val / subgroup_size);
+            const size_t stack_size = std::max<size_t>(1, cldnn::ceil_div(static_data_len, lws_val));
+            jit.AddConstants({
+                MakeJitConstant("DATA_SIZE", static_data_len),
+                MakeJitConstant("LWS", lws_val),
+                MakeJitConstant("SLM_SIZE", slm_size),
+                MakeJitConstant("STACK_SIZE", stack_size),
+                MakeJitConstant("IS_STATIC_DATA_SIZE", 1)
+            });
+        } else {
+            const std::string lws_0 = "get_local_size(0)";
+            const size_t slm_size = std::max<size_t>(1, dispatchData.maxSlmSize / subgroup_size);
+            const size_t stack_size = 33;
+            jit.AddConstants({
+                MakeJitConstant("DATA_SIZE", data_size),
+                MakeJitConstant("LWS", lws_0),
+                MakeJitConstant("SLM_SIZE", slm_size),
+                MakeJitConstant("STACK_SIZE", stack_size),
+                MakeJitConstant("IS_STATIC_DATA_SIZE", 0)
+            });
+        }
     } else {
+        const size_t slm_size = std::max<size_t>(1, dispatchData.lws[0] / subgroup_size);
+        const size_t stack_size = std::max<size_t>(1, dispatchData.itemsNum + (dispatchData.leftovers > 0 ? 1 : 0));
         jit.AddConstants({
             MakeJitConstant("DATA_SIZE", dispatchData.dataSize),
             MakeJitConstant("LWS", dispatchData.lws[0]),
-            MakeJitConstant("SLM_SIZE", dispatchData.lws[0]),
-            MakeJitConstant("STACK_SIZE", dispatchData.itemsNum + 1)
+            MakeJitConstant("SLM_SIZE", slm_size),
+            MakeJitConstant("STACK_SIZE", stack_size),
+            MakeJitConstant("IS_STATIC_DATA_SIZE", 1)
         });
     }
     jit.AddConstant(MakeJitConstant("SUB_GROUP_SIZE", subgroup_size));
