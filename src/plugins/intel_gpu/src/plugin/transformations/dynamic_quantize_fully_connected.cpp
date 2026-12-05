@@ -51,7 +51,8 @@ DynamicQuantizeFullyConnected::DynamicQuantizeFullyConnected(uint64_t group_size
         };
 
         auto weight_shape = m_fc->get_input_partial_shape(1);
-        const size_t innermost_size = op::fc_weight_dims(weight_shape, m_fc->get_weights_layout()).K.get_length();
+        const auto weight_dims = op::fc_weight_dims(weight_shape, m_fc->get_weights_layout());
+        const size_t innermost_size = weight_dims.K.get_length();
 
         const bool has_wzp = m_fc->get_input_size() > 4;
         auto optional_w_zp = has_wzp ? m_fc->get_input_node_shared_ptr(4) : make_placeholder();
@@ -61,7 +62,9 @@ DynamicQuantizeFullyConnected::DynamicQuantizeFullyConnected(uint64_t group_size
         const bool is_wei_sub_byte = m_fc->get_input_element_type(1).bitwidth() < 8;
 
         if (DynamicQuantizeFullyConnected::ShouldUseGs128(is_wei_i8_u8, use_gs128_for_int8_per_token, adj_group_size, use_gs128_for_linear_attention)) {
-            adj_group_size = 128;
+            adj_group_size = DynamicQuantizeFullyConnected::DefaultGroupSize(innermost_size,
+                                                                             weight_dims.N.is_static() ? weight_dims.N.get_length() : 0,
+                                                                             m_fc->get_input_partial_shape(0));
         }
 
         // Add precomputed_reduction connection, if possible
