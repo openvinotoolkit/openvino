@@ -21,7 +21,7 @@ on:
         type: string
         required: true
       build-target:
-        description: 'CMake target to build under clang-tidy (e.g. openvino_intel_gpu_plugin)'
+        description: 'CMake targets to build under clang-tidy, separated by spaces'
         type: string
         required: true
       compile-commands-artifact:
@@ -47,13 +47,37 @@ on:
         description: 'Number of threads for parallel build (hard-coded; nproc and NUMBER_OF_PROCESSORS do not respect container CPU limits)'
         type: string
         required: true
+      prepare-only:
+        description: 'Compile the shared build before running separate clang-tidy analyses'
+        type: boolean
+        default: false
+      prepared-build-artifact:
+        description: 'Artifact to upload during preparation or restore before analysis'
+        type: string
+        default: ''
+      initial-cmake-extra-args:
+        description: 'CMake overrides for an initial preparation saved before the final configuration'
+        type: string
+        default: ''
+      initial-build-target:
+        description: 'Targets to build in the initial preparation'
+        type: string
+        default: ''
+      initial-prepared-build-artifact:
+        description: 'Artifact containing the initial preparation'
+        type: string
+        default: ''
+      firebuild-experiment:
+        description: 'Compare cold and warm Firebuild builds from the same configured workspace'
+        type: boolean
+        default: false
 
 permissions: read-all
 
 jobs:
   Build:
     name: Build
-    timeout-minutes: 60
+    timeout-minutes: ${{ inputs.firebuild-experiment && 90 || 60 }}
     runs-on: ${{ inputs.runner }}
     container:
       image: ${{ inputs.image }}
@@ -95,19 +119,58 @@ jobs:
           echo "✓ Connection string loaded and masked"
 
       - name: Clone OpenVINO
+        if: inputs.prepare-only || inputs.prepared-build-artifact == ''
         uses: ababushk/checkout@dd591a6a2ac25618db4eda86e7e0d938f88cf01b # cherry_pick_retries
         timeout-minutes: 15
         with:
           path: ${{ env.OPENVINO_REPO }}
           submodules: 'recursive'
+          persist-credentials: ${{ inputs.prepared-build-artifact == '' }}
+
+      - name: Download prepared build
+        if: ${{ !inputs.prepare-only && inputs.prepared-build-artifact != '' }}
+        uses: akashchi/download-artifact@d59a9c15fec3fdb7c9adf09464124d00f9c11415 # main
+        with:
+          name: ${{ inputs.prepared-build-artifact }}
+          path: ${{ runner.temp }}
+
+      - name: Restore prepared build
+        if: ${{ !inputs.prepare-only && inputs.prepared-build-artifact != '' }}
+        run: tar -xpf "${RUNNER_TEMP}/prepared-build.tar.gz" -C "${GITHUB_WORKSPACE}"
+
+      - name: Use the preprocessor compiler cache for shared builds
+        if: inputs.prepared-build-artifact != ''
+        run: echo 'SCCACHE_DIRECT=false' >> "$GITHUB_ENV"
+
+      - name: Prepare SYCL clang-tidy adapter
+        if: contains(inputs.cmake-extra-args, '/.github/scripts/clang_tidy_sycl.py')
+        run: chmod +x "${OPENVINO_REPO}/.github/scripts/clang_tidy_sycl.py"
 
       - name: CMake configure
         env:
           CMAKE_EXTRA_ARGS: ${{ inputs.cmake-extra-args }}
+          ENABLE_CLANG_TIDY: ${{ inputs.prepare-only && 'OFF' || 'ON' }}
+          PREPARE_ONLY: ${{ inputs.prepare-only }}
+          INITIAL_CMAKE_EXTRA_ARGS: ${{ inputs.initial-cmake-extra-args }}
+          INITIAL_BUILD_TARGET: ${{ inputs.initial-build-target }}
+          INITIAL_ARTIFACT: ${{ inputs.initial-prepared-build-artifact }}
+          FINAL_ARTIFACT: ${{ inputs.prepared-build-artifact }}
         run: |
+          if [[ -n "${INITIAL_CMAKE_EXTRA_ARGS}${INITIAL_BUILD_TARGET}${INITIAL_ARTIFACT}" ]]; then
+            if [[ "${PREPARE_ONLY}" != true ||
+                  -z "${INITIAL_CMAKE_EXTRA_ARGS}" || -z "${INITIAL_BUILD_TARGET}" ||
+                  -z "${INITIAL_ARTIFACT}" || -z "${FINAL_ARTIFACT}" || "${INITIAL_ARTIFACT}" == "${FINAL_ARTIFACT}" ]]; then
+              echo 'Initial preparation requires complete build inputs and two distinct artifacts'
+              exit 1
+            fi
+            if [[ -e "${BUILD_DIR}" ]]; then
+              echo 'Initial preparation requires a clean build directory'
+              exit 1
+            fi
+          fi
           cmake \
             -G "${CMAKE_GENERATOR}" \
-            -DENABLE_CLANG_TIDY=ON \
+            -DENABLE_CLANG_TIDY="${ENABLE_CLANG_TIDY}" \
             -DENABLE_PROFILING_ITT=FULL \
             -DENABLE_DEBUG_CAPS=ON \
             -DSELECTIVE_BUILD=COLLECT \
@@ -119,19 +182,76 @@ jobs:
             -DCMAKE_C_COMPILER_LAUNCHER="${CMAKE_C_COMPILER_LAUNCHER}" \
             -DCMAKE_CXX_COMPILER_LAUNCHER="${CMAKE_CXX_COMPILER_LAUNCHER}" \
             -S "${OPENVINO_REPO}" \
-            -B "${BUILD_DIR}"
+            -B "${BUILD_DIR}" \
+            ${INITIAL_CMAKE_EXTRA_ARGS}
 
-      - name: Cmake build with clang-tidy enabled
+      - name: CMake build
+        env:
+          BUILD_TARGET: ${{ inputs.initial-prepared-build-artifact != '' && inputs.initial-build-target || inputs.build-target }}
+          BUILD_EXTRA_ARGS: ${{ inputs.build-extra-args }}
+          FIREBUILD_EXPERIMENT: ${{ inputs.firebuild-experiment && !inputs.prepare-only }}
+          FIREBUILD_SYCL: ${{ contains(inputs.cmake-extra-args, '/.github/scripts/clang_tidy_sycl.py') }}
+        run: |
+          read -r -a build_targets <<< "${BUILD_TARGET}"
+          build=(cmake \
+            --build "${BUILD_DIR}" \
+            --parallel "${CMAKE_BUILD_PARALLEL_LEVEL}" \
+            --config "${CMAKE_BUILD_TYPE}" \
+            --target "${build_targets[@]}" \
+            -- ${BUILD_EXTRA_ARGS})
+          if [[ "$FIREBUILD_EXPERIMENT" == true ]]; then
+            bash "${OPENVINO_REPO}/.github/scripts/run_firebuild_experiment.sh" "${build[@]}"
+          else
+            "${build[@]}"
+          fi
+
+      - name: Package initial prepared build
+        if: inputs.initial-prepared-build-artifact != ''
+        run: |
+          tar -I 'pigz -p 4' -cf "${RUNNER_TEMP}/prepared-build.tar.gz" \
+            -C "${GITHUB_WORKSPACE}" openvino openvino_build
+
+      - name: Upload initial prepared build
+        if: inputs.initial-prepared-build-artifact != ''
+        uses: ababushk/upload-artifact@ebc7d74ace101c08868aed05dba2aaf274b9a2c7 # main
+        with:
+          name: ${{ inputs.initial-prepared-build-artifact }}
+          path: ${{ runner.temp }}/prepared-build.tar.gz
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Configure final preparation
+        if: inputs.initial-prepared-build-artifact != ''
+        env:
+          CMAKE_EXTRA_ARGS: ${{ inputs.cmake-extra-args }}
+        run: |
+          cmake -DENABLE_CLANG_TIDY=OFF ${CMAKE_EXTRA_ARGS} \
+            -S "${OPENVINO_REPO}" -B "${BUILD_DIR}"
+
+      - name: Build final preparation
+        if: inputs.initial-prepared-build-artifact != ''
         env:
           BUILD_TARGET: ${{ inputs.build-target }}
           BUILD_EXTRA_ARGS: ${{ inputs.build-extra-args }}
         run: |
-          cmake \
-            --build "${BUILD_DIR}" \
-            --parallel "${CMAKE_BUILD_PARALLEL_LEVEL}" \
-            --config "${CMAKE_BUILD_TYPE}" \
-            --target "${BUILD_TARGET}" \
-            -- ${BUILD_EXTRA_ARGS}
+          read -r -a build_targets <<< "${BUILD_TARGET}"
+          cmake --build "${BUILD_DIR}" --parallel "${CMAKE_BUILD_PARALLEL_LEVEL}" \
+            --config "${CMAKE_BUILD_TYPE}" --target "${build_targets[@]}" -- ${BUILD_EXTRA_ARGS}
+
+      - name: Package prepared build
+        if: inputs.prepare-only
+        run: |
+          tar -I 'pigz -p 4' -cf "${RUNNER_TEMP}/prepared-build.tar.gz" \
+            -C "${GITHUB_WORKSPACE}" openvino openvino_build
+
+      - name: Upload prepared build
+        if: inputs.prepare-only
+        uses: ababushk/upload-artifact@ebc7d74ace101c08868aed05dba2aaf274b9a2c7 # main
+        with:
+          name: ${{ inputs.prepared-build-artifact }}
+          path: ${{ runner.temp }}/prepared-build.tar.gz
+          retention-days: 1
+          if-no-files-found: error
 
       - name: Upload compile_commands
         uses: ababushk/upload-artifact@ebc7d74ace101c08868aed05dba2aaf274b9a2c7 # main

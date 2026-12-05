@@ -31,17 +31,15 @@ inline cldnn::event::ptr create_event(stream& stream, size_t bytes_count) {
     return stream.create_base_event();
 }
 
+#ifdef _WIN32
 ze_usm_resource import_dx_buffer(ze_engine* engine, shared_mem_params params) {
-    #ifndef _WIN32
-        OPENVINO_THROW("[GPU] Importing D3D11 buffers is only supported on Windows");
-    #else
-        auto ctx = engine->get_context();
-        auto cl_ctx_handle = ctx.ocl_handle<ocl_resource_type::context>();
-        cl::BufferDX buffer(cl_ctx_handle, CL_MEM_READ_WRITE, params.mem);
-        OPENVINO_ASSERT(clRetainMemObject(buffer()) == CL_SUCCESS, "[GPU] clRetainMemObject failed");
-        return ze_import_usm(buffer.get(), ctx, false);
-    #endif
+    auto ctx = engine->get_context();
+    auto* cl_ctx_handle = ctx.ocl_handle<ocl_resource_type::context>();
+    cl::BufferDX buffer(cl_ctx_handle, CL_MEM_READ_WRITE, params.mem);
+    OPENVINO_ASSERT(clRetainMemObject(buffer()) == CL_SUCCESS, "[GPU] clRetainMemObject failed");
+    return ze_import_usm(buffer.get(), ctx, false);
 }
+#endif
 
 ze_image_resource import_media_buffer(ze_engine* engine, shared_mem_params params) {
     auto ctx = engine->get_context();
@@ -248,7 +246,8 @@ cl_image_format get_cl_image_format(const layout &layout) {
 }
 
 cl_image_desc get_cl_image_desc(const layout &layout) {
-    cl_image_desc image_desc{CL_MEM_OBJECT_IMAGE2D, 0, 0, 0, 0, 0, 0, 0, 0, nullptr};
+    cl_image_desc image_desc{};
+    image_desc.image_type = CL_MEM_OBJECT_IMAGE2D;
     auto &width = image_desc.image_width;
     auto &height = image_desc.image_height;
     switch (layout.format) {
@@ -917,22 +916,20 @@ event::ptr gpu_image2d::copy_to(stream& stream, void* data_ptr, size_t src_offse
     return result_event;
 }
 
+#ifdef _WIN32
 gpu_dx_buffer::gpu_dx_buffer(ze_engine* engine, const layout& new_layout, shared_mem_params params)
     : gpu_usm(engine, new_layout, import_dx_buffer(engine, params), allocation_type::cl_mem, nullptr),
-    _device(params.user_device),
-    _resource(params.mem) {}
+      _device(params.user_device),
+      _resource(params.mem) {}
 
 shared_mem_params gpu_dx_buffer::get_internal_params(runtime_types rt_type) const {
     auto params = gpu_usm::get_internal_params(rt_type);
     params.mem_type = shared_mem_type::shared_mem_dxbuffer;
     params.user_device = _device;
-#ifdef _WIN32
     params.surface = _resource;
-#else
-    OPENVINO_THROW("[GPU] DX buffer is only supported on Windows");
-#endif
     return params;
 }
+#endif
 
 gpu_media_buffer::gpu_media_buffer(ze_engine* engine, const layout& new_layout, shared_mem_params params)
     : gpu_image2d(engine, new_layout, import_media_buffer(engine, params), nullptr),
