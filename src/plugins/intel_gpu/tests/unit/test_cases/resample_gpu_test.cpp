@@ -13,7 +13,12 @@
 #include "resample_inst.h"
 #include "intel_gpu/runtime/compilation_context.hpp"
 
+#include "openvino/reference/interpolate.hpp"
 #include "openvino/reference/interpolate_pil.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
 
 using namespace cldnn;
 using namespace ::tests;
@@ -2991,6 +2996,163 @@ INSTANTIATE_TEST_SUITE_P(resample_cubic_bfyx_smoke,
                                 { data_types::bf16, {1, 3, 13, 13},  {1, 3, 26, 26} },
                             }
                         ));
+
+namespace {
+// Interpolate mixes the input only along its axes: an output keeps its own coordinate on every other dim and reads 4
+// cubic taps only along the axes. resample_ref used to read 4 taps on all 5 dims, also on the dims that are not
+// interpolated (with the cubic weight 0 for the neighbors), so a NaN or Inf next to an output along such a dim reached
+// it through 0 * NaN or 0 * Inf.
+// The input is finite except where the sum of its coordinates along the dims that are not in axes is odd: there it is
+// NaN for an even batch index and +Inf for an odd one. The taps of an output share its coordinates along those dims,
+// so they are either all finite or all NaN / Inf: the reference keeps the outputs of the finite elements (and of the
+// zero pads) finite, while a kernel that also reads a neighbor along a dim that is not interpolated makes them
+// non-finite. Every output must be finite where the reference is, and then match it, and non-finite where it is not.
+// pads_begin and pads_end are the zero pads of Interpolate, applied before the resize (none by default).
+void test_cubic_ref_reads_only_reference_taps(const ov::Shape& in_shape,
+                                              const std::vector<int64_t>& axes,
+                                              const std::vector<int64_t>& sizes,
+                                              format fmt,
+                                              std::vector<size_t> pads_begin = {},
+                                              std::vector<size_t> pads_end = {}) {
+    auto& engine = get_test_engine();
+    const size_t rank = in_shape.size();
+    pads_begin.resize(rank, 0);
+    pads_end.resize(rank, 0);
+    const auto ctm = resample::InterpolateOp::CoordinateTransformMode::PYTORCH_HALF_PIXEL;
+    const float cube_coeff = -0.75f;
+
+    std::vector<bool> is_axis(rank, false);
+    for (const auto axis : axes) {
+        is_axis[axis] = true;
+    }
+    std::vector<float> in_vals(ov::shape_size(in_shape));
+    const size_t batch_pitch = in_vals.size() / in_shape[0];
+    for (size_t i = 0; i < in_vals.size(); ++i) {
+        size_t other_dims_coord_sum = 0;
+        size_t rest = i;
+        for (size_t d = rank; d-- > 0;) {
+            if (!is_axis[d]) {
+                other_dims_coord_sum += rest % in_shape[d];
+            }
+            rest /= in_shape[d];
+        }
+        if (other_dims_coord_sum % 2 == 0) {
+            in_vals[i] = 0.25f * static_cast<float>((i * 7) % 29) - 3.f;
+        } else if ((i / batch_pitch) % 2 == 0) {
+            in_vals[i] = std::numeric_limits<float>::quiet_NaN();
+        } else {
+            in_vals[i] = std::numeric_limits<float>::infinity();
+        }
+    }
+
+    const layout in_layout{ov::PartialShape(in_shape), data_types::f32, fmt};
+    auto input = engine.allocate_memory(in_layout);
+    set_values(input, in_vals);
+
+    topology topology;
+    topology.add(input_layout("input", in_layout));
+    topology.add(resample("interpolate", input_info("input"), sizes, std::vector<float>{}, axes,
+                          pads_begin, pads_end, 0, cube_coeff,
+                          resample::InterpolateOp::InterpolateMode::CUBIC,
+                          resample::InterpolateOp::ShapeCalcMode::SIZES, ctm));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    // f32 bfyx would otherwise select resample_bfyx_cubic_opt, which reads only the (b, f) of its output
+    config.set_property(ov::intel_gpu::force_implementations(
+        ov::intel_gpu::ImplForcingMap{{"interpolate", {fmt, "resample_ref"}}}));
+    network net(engine, topology, config);
+    net.set_input_data("input", input);
+    auto output = net.execute().at("interpolate").get_memory();
+
+    const auto primitives_info = net.get_primitives_info();
+    const auto info = std::find_if(primitives_info.begin(), primitives_info.end(), [](const primitive_info& pi) {
+        return pi.original_id == "interpolate";
+    });
+    ASSERT_NE(info, primitives_info.end());
+    ASSERT_EQ(info->kernel_id.rfind("resample_ref", 0), 0u) << info->kernel_id;
+
+    // The reference resizes the zero-padded input, as Interpolate's evaluate does
+    ov::Shape padded_shape = in_shape;
+    for (size_t d = 0; d < rank; ++d) {
+        padded_shape[d] += pads_begin[d] + pads_end[d];
+    }
+    std::vector<float> padded_vals(ov::shape_size(padded_shape), 0.f);
+    ov::reference::pad_input_data(reinterpret_cast<const uint8_t*>(in_vals.data()),
+                                  reinterpret_cast<uint8_t*>(padded_vals.data()),
+                                  sizeof(float),
+                                  in_shape,
+                                  padded_shape,
+                                  pads_begin);
+    ov::Shape out_shape = padded_shape;
+    std::vector<float> scales;
+    for (size_t i = 0; i < axes.size(); ++i) {
+        out_shape[axes[i]] = static_cast<size_t>(sizes[i]);
+        scales.push_back(static_cast<float>(sizes[i]) / static_cast<float>(padded_shape[axes[i]]));
+    }
+    const ov::op::v4::Interpolate::InterpolateAttrs attrs(ov::op::v4::Interpolate::InterpolateMode::CUBIC,
+                                                          ov::op::v4::Interpolate::ShapeCalcMode::SIZES,
+                                                          pads_begin,
+                                                          pads_end,
+                                                          ctm,
+                                                          ov::op::v4::Interpolate::NearestMode::ROUND_PREFER_FLOOR,
+                                                          false,
+                                                          cube_coeff);
+    std::vector<float> ref(ov::shape_size(out_shape));
+    ov::reference::interpolate<float>(padded_vals.data(), padded_shape, scales, axes, ref.data(), out_shape, attrs);
+
+    ASSERT_EQ(output->get_layout().get_shape(), out_shape);
+    cldnn::mem_lock<float, mem_lock_type::read> output_ptr(output, get_test_stream());
+    ASSERT_EQ(output_ptr.size(), ref.size());
+    const auto out_coord = [&out_shape](size_t i) {
+        std::vector<size_t> coord(out_shape.size());
+        for (size_t d = out_shape.size(); d-- > 0;) {
+            coord[d] = i % out_shape[d];
+            i /= out_shape[d];
+        }
+        return ov::Shape(coord).to_string();
+    };
+    size_t finite_outputs = 0;
+    for (size_t i = 0; i < ref.size(); ++i) {
+        if (std::isfinite(ref[i])) {
+            ++finite_outputs;
+            ASSERT_TRUE(std::isfinite(output_ptr[i])) << "output " << out_coord(i) << ": " << output_ptr[i];
+            ASSERT_NEAR(ref[i], output_ptr[i], 1e-4f * std::max(1.f, std::abs(ref[i]))) << "output " << out_coord(i);
+        } else {
+            // The outputs of the NaN and Inf elements stay non-finite, as in the reference
+            ASSERT_FALSE(std::isfinite(output_ptr[i])) << "output " << out_coord(i) << ": " << output_ptr[i];
+        }
+    }
+    // Both kinds of outputs exist, so the case tells a kernel that reads only the reference taps from one that does not
+    ASSERT_GT(finite_outputs, 0u);
+    ASSERT_LT(finite_outputs, ref.size());
+}
+}  // namespace
+
+// Batch and feature are not interpolated: (b0, f1) is NaN and (b1, f0) is +Inf
+TEST(resample_gpu, interpolate_cubic_ref_4d_other_batch_feature_not_read) {
+    test_cubic_ref_reads_only_reference_taps({2, 2, 4, 5}, {2, 3}, {3, 8}, format::bfyx);
+}
+
+TEST(resample_gpu, interpolate_cubic_ref_5d_other_batch_feature_not_read) {
+    test_cubic_ref_reads_only_reference_taps({2, 2, 3, 4, 3}, {2, 3, 4}, {5, 3, 4}, format::bfzyx);
+}
+
+// Only X is interpolated, Y keeps its coordinate like batch and feature
+TEST(resample_gpu, interpolate_cubic_ref_4d_x_axis_only) {
+    test_cubic_ref_reads_only_reference_taps({2, 2, 4, 5}, {3}, {8}, format::bfyx);
+}
+
+// As above, with zero pads on Y and X: Y is padded to 1 + 4 + 2 but not interpolated, and its pad rows read no input,
+// while X is padded to 1 + 5 + 2 and resized to 10
+TEST(resample_gpu, interpolate_cubic_ref_4d_x_axis_only_padded) {
+    test_cubic_ref_reads_only_reference_taps({2, 2, 4, 5}, {3}, {10}, format::bfyx, {0, 0, 1, 1}, {0, 0, 2, 2});
+}
+
+// The feature axis is interpolated with its 4 taps, batch and Y are not
+TEST(resample_gpu, interpolate_cubic_ref_4d_feature_and_x_axes) {
+    test_cubic_ref_reads_only_reference_taps({2, 2, 4, 5}, {1, 3}, {3, 8}, format::bfyx);
+}
 
 // Test bugfix for identity resample with BILINEAR_PILLOW / BICUBIC_PILLOW. When input spatial size
 // equals output spatial size on both axes, the pil_ref kernel previously emitted zero passes and crashed.
