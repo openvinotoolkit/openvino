@@ -191,8 +191,9 @@ bool is_xe_lp(ov::Core& core) {
 }
 
 // LSTMSequence that ocl::lstm_seq::opt supports: one direction after the plugin splits a bidirectional sequence,
-// default activations, no clip, input and hidden sizes that are multiples of 8. On Xe-LP it must be selected over
-// oneDNN, whose LSTM runs on its reference GEMM there.
+// default activations, no clip, input and hidden sizes that are multiples of 8, and at least 128K multiply-adds per
+// time step, batch * 4 * hidden_size * (input_size + hidden_size). On Xe-LP it must be selected over oneDNN, whose
+// LSTM runs on its reference GEMM there.
 class LSTMSequenceOptImplGPUTest : public LSTMSequenceTest {
 protected:
     void SetUp() override {
@@ -230,13 +231,14 @@ TEST_P(LSTMSequenceOptImplGPUTest, InferenceSelectsOptImplOnXeLP) {
 #endif
 }
 
-// Shapes for the tails of the kernels: batch * seq_lengths % 4 != 0 for the rows of the input projection,
-// batch > 4 for the batches of the recurrence, and input_size 72 for the main and the tail loop over k.
+// Shapes for the tails of the kernels (140800 multiply-adds per time step): batch * seq_lengths % 4 != 0 for the
+// rows of the input projection, batch % 4 != 0 for the batches of the recurrence, input_size 72 for the main and the
+// tail loop of the input projection over k, and hidden_size 16 for the tail loop of the recurrence alone.
 INSTANTIATE_TEST_SUITE_P(smoke_LSTMSequenceOptImpl, LSTMSequenceOptImplGPUTest,
                         ::testing::Combine(
                                 ::testing::Values(ov::test::utils::SequenceTestsMode::PURE_SEQ),
                                 ::testing::Values(3),
-                                ::testing::Values(5),
+                                ::testing::Values(25),
                                 ::testing::Values(16),
                                 ::testing::Values(72),
                                 ::testing::Values(std::vector<std::string>{"sigmoid", "tanh", "tanh"}),
@@ -248,13 +250,15 @@ INSTANTIATE_TEST_SUITE_P(smoke_LSTMSequenceOptImpl, LSTMSequenceOptImplGPUTest,
                                 ::testing::Values(ov::test::utils::DEVICE_GPU)),
                         LSTMSequenceTest::getTestCaseName);
 
-// hidden_size 64 runs the main loop of the recurrence over k for f32 and f16, and batch 3 a batch tile smaller than 4.
+// 139776 multiply-adds per time step. hidden_size 104 runs the main loop of the recurrence over k and then its tail
+// loop for f32 (3 + 1 iterations) and f16 (1 + 5 iterations), and 52 hidden and column tiles give work-groups of
+// 4 sub-groups. batch 3 is a batch tile smaller than 4, and input_size 8 runs only the tail loop of the projection.
 INSTANTIATE_TEST_SUITE_P(smoke_LSTMSequenceOptImplRecurrence, LSTMSequenceOptImplGPUTest,
                         ::testing::Combine(
                                 ::testing::Values(ov::test::utils::SequenceTestsMode::PURE_SEQ),
                                 ::testing::Values(2),
                                 ::testing::Values(3),
-                                ::testing::Values(64),
+                                ::testing::Values(104),
                                 ::testing::Values(8),
                                 ::testing::Values(std::vector<std::string>{"sigmoid", "tanh", "tanh"}),
                                 ::testing::Values(0.f),
