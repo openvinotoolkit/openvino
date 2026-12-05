@@ -18,6 +18,7 @@
 
 #include "../primitive_ocl_base.hpp"
 #include "common_tools.h"
+#include "common_utils/device_queries.hpp"
 #include "common_utils/jitter.hpp"
 #include "intel_gpu/primitives/paged_attention.hpp"
 #include "kv_cache_inst.h"
