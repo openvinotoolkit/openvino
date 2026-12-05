@@ -11,5 +11,9 @@ namespace test {
 TEST_P(GatherTreeLayerTest, Inference) {
     run();
 };
+
+TEST_P(GatherTreeZeroSeqLenLayerTest, Inference) {
+    run_with_reused_request();
+};
 } // namespace test
 } // namespace ov
