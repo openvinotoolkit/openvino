@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <unordered_set>
 #include <vector>
 
@@ -467,12 +468,12 @@ bool AdaptToGenAI::run_on_model(const std::shared_ptr<ov::Model>& model) {
     }
 
     // Hashed n-gram embeddings (Qwen4) read the token history from a state. In
-    // EMBEDS_TO_LOGITS mode they move to a lookup model with explicit history IO, as exported by
-    // optimum-intel: input_ids [B,T] and ngram_history [B,n-1] (absolute ids, EOS for a new
-    // sequence) -> ngram_embeddings [B,T,1,W] and new_ngram_history. The language model takes
-    // ngram_embeddings instead.
+    // EMBEDS_TO_LOGITS mode, or when a split is requested, they move to a lookup model with
+    // explicit history IO, as exported by optimum-intel: input_ids [B,T] and ngram_history
+    // [B,n-1] (absolute ids, EOS for a new sequence) -> ngram_embeddings [B,T,1,W] and
+    // new_ngram_history. The language model takes ngram_embeddings instead.
     std::shared_ptr<v0::Parameter> ngram_embeddings;
-    if (m_mode == InputMode::EMBEDS_TO_LOGITS) {
+    if (m_mode == InputMode::EMBEDS_TO_LOGITS || m_split_ngram_embeddings) {
         for (const auto& node : model->get_ops()) {
             const auto gather = token_embedding_lookup(node);
             if (!gather)
@@ -490,19 +491,24 @@ bool AdaptToGenAI::run_on_model(const std::shared_ptr<ov::Model>& model) {
             const int64_t width = heads * row_width.get_length();
             // The absolute history and the state that feeds it.
             std::shared_ptr<ov::Node> history;
+            std::optional<int64_t> padding_token;
             std::vector<std::shared_ptr<ov::Node>> pending{indices};
             std::unordered_set<ov::Node*> visited;
-            while (!pending.empty() && !history) {
+            while (!pending.empty() && (!history || !padding_token)) {
                 auto current = pending.back();
                 pending.pop_back();
                 if (!visited.insert(current.get()).second)
                     continue;
-                if (current->get_rt_info().count("gguf.token_history_offset"))
+                const auto& info = current->get_rt_info();
+                if (!history && info.count("gguf.token_history_offset"))
                     history = current;
+                if (const auto padding = info.find("gguf.padding_token_id"); !padding_token && padding != info.end())
+                    padding_token = padding->second.as<int64_t>();
                 for (const auto& input : current->input_values())
                     pending.push_back(input.get_node_shared_ptr());
             }
             OPENVINO_ASSERT(history, "[GGUF] n-gram embedding lookup without a token history");
+            OPENVINO_ASSERT(padding_token, "[GGUF] n-gram embedding lookup without a padding token");
             const auto offset = history->get_rt_info().at("gguf.token_history_offset").as<int64_t>();
             std::shared_ptr<v6::ReadValue> read;
             for (auto source = history->input_value(0).get_node_shared_ptr(); source && !read;) {
@@ -542,6 +548,8 @@ bool AdaptToGenAI::run_on_model(const std::shared_ptr<ov::Model>& model) {
             extracted->output(0).get_tensor().set_names({"ngram_embeddings"});
             extracted->output(1).get_tensor().set_names({"new_ngram_history"});
             extracted->validate_nodes_and_infer_types();
+            // The token that fills the history of a new sequence.
+            extracted->set_rt_info(*padding_token, "ngram_padding_token_id");
             m_ngram_embedding_model = extracted;
 
             auto embeddings =

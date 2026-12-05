@@ -143,6 +143,8 @@ Design decisions:
   token history as a state. `EMBEDS_TO_LOGITS` moves it into a separate model with explicit history
   IO, as exported by optimum-intel (`input_ids`, `ngram_history` -> `ngram_embeddings`,
   `new_ngram_history`), so the lookup can run on another device than the language model.
+  `split_ngram_embeddings` does the same for the token-input modes. The table is the input of a
+  plain row lookup, so keeping it in host memory costs only the copy of the selected rows.
 - The n-gram table is the largest tensor (about 10.7 GiB as Q4_0 for Qwen4-35B-A3B), so its type
   decides whether a file converts compactly: `Q4_0` stays 4-bit, `Q5_0` expands to `i8`, and
   i-quants such as `IQ4_NL` do not convert.
@@ -152,8 +154,8 @@ Limitations:
   `PagedSparseAttention`: the other modes keep the n-gram token history as a state, which has no
   paged form. The adapter pins the static widths of the embedding inputs, so the token axis stays
   statically 1 in the paged layout and the paged sparse attention keeps static head widths.
-- The GPU plugin has no `NGramHashFunction` kernel, so on GPU only `EMBEDS_TO_LOGITS` compiles,
-  with the n-gram lookup model on the CPU. The GPU `QSAIndexer` accepts only f16 inputs, and the
+- The GPU plugin has no `NGramHashFunction` kernel, so on GPU the n-gram lookup must be split
+  (`EMBEDS_TO_LOGITS` or `split_ngram_embeddings`) and run on the CPU. The GPU `QSAIndexer` accepts only f16 inputs, and the
   GPU does not fuse the hyper-connection mixer.
 - The vision projector is not covered.
 

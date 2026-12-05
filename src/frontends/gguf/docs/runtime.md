@@ -139,6 +139,9 @@ per-layer token embeddings, `text_embeddings_per_layer`.
   and `ngram_history [B,n-1]` (absolute ids, EOS for a new sequence) produce
   `ngram_embeddings [B,T,1,width]` and `new_ngram_history`. The language model takes
   `ngram_embeddings`; the caller keeps the history, resets it per sequence and reorders it for beams.
+  `GenAIAdaptOptions::split_ngram_embeddings` extracts the same lookup model in the other modes too,
+  so a token-input language model can run on a device while the lookup and its table stay on the
+  CPU. The lookup model's `ngram_padding_token_id` rt_info holds the EOS id that starts a sequence.
 - The pass does not create a tokenizer, sampler or pipeline, and it does not adapt encoder models.
 
 ### Multi-token prediction (MTP)

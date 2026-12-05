@@ -1682,6 +1682,80 @@ TEST(GGUFMultimodalBackboneAdaptation, Qwen4ExpNgramLookupModelMatchesTokenInput
     EXPECT_EQ(history.data<int64_t>()[1], 6);
 }
 
+TEST(GGUFMultimodalBackboneAdaptation, Qwen4ExpSplitNgramLookupMatchesTokenInputs) {
+    auto arrays = cnpy::npz_load(ov_gguf_test::test_data_dir() + "/arch_accuracy/qwen4exp.npz");
+    const ov_gguf_test::TemporaryGguf temporary(ov_gguf_test::npz_array(arrays, "model"));
+    const auto convert = [&](bool split) {
+        ov::frontend::gguf::FrontEnd frontend;
+        ov::frontend::gguf::GenAIAdaptOptions options;
+        options.split_ngram_embeddings = split;
+        return ov::frontend::gguf::adapt_to_genai(frontend.convert(frontend.load(temporary.path)), options);
+    };
+    const auto whole = convert(false);
+    const auto split = convert(true);
+    EXPECT_FALSE(whole.count("text_embeddings_ngram"));
+    EXPECT_FALSE(split.count("text_embeddings"));
+    ASSERT_TRUE(split.count("text_embeddings_ngram"));
+    const auto& language = split.at("language");
+    EXPECT_EQ(language->input("ngram_embeddings").get_partial_shape(), (ov::PartialShape{-1, -1, 1, 16}));
+    EXPECT_EQ(language->input("position_ids").get_partial_shape().rank(), 2);
+    EXPECT_NO_THROW(language->input("input_ids"));
+    EXPECT_EQ(split.at("text_embeddings_ngram")->get_rt_info<int64_t>("ngram_padding_token_id"), 31);
+    for (const auto& variable : language->get_variables())
+        EXPECT_NE(variable->get_info().variable_id, "ngram_history");
+
+    ov::Core core;
+    const auto supported = core.query_model(whole.at("language"), "CPU");
+    for (const auto& node : whole.at("language")->get_ops()) {
+        if (ov::is_type<ov::op::v17::SparseAttention>(node) && !supported.count(node->get_friendly_name()))
+            GTEST_SKIP() << "The CPU plugin does not support SparseAttention";
+    }
+    const auto compile = [&](const std::shared_ptr<ov::Model>& model) {
+        return core.compile_model(model, "CPU", ov::hint::inference_precision(ov::element::f32)).create_infer_request();
+    };
+    auto whole_request = compile(whole.at("language")), split_request = compile(language);
+    auto ngram_lookup = compile(split.at("text_embeddings_ngram"));
+    const auto i64_tensor = [](const ov::Shape& shape, const std::vector<int64_t>& values) {
+        ov::Tensor tensor(ov::element::i64, shape);
+        std::copy(values.begin(), values.end(), tensor.data<int64_t>());
+        return tensor;
+    };
+    ov::Tensor history = i64_tensor({1, 2}, {31, 31});
+    size_t past = 0;
+    for (const std::vector<int64_t>& tokens : {std::vector<int64_t>{1, 2, 3}, {4}, {5, 6}}) {
+        const auto count = tokens.size();
+        std::vector<int64_t> positions(count);
+        std::iota(positions.begin(), positions.end(), static_cast<int64_t>(past));
+        const auto ids = i64_tensor({1, count}, tokens);
+        const auto mask = i64_tensor({1, past + count}, std::vector<int64_t>(past + count, 1));
+        ov::Tensor beam(ov::element::i32, {1});
+        beam.data<int32_t>()[0] = 0;
+        ngram_lookup.set_tensor("input_ids", ids);
+        ngram_lookup.set_tensor("ngram_history", history);
+        ngram_lookup.infer();
+        const auto next_history = ngram_lookup.get_tensor("new_ngram_history");
+        history = ov::Tensor(next_history.get_element_type(), next_history.get_shape());
+        next_history.copy_to(history);
+        for (auto* request : {&whole_request, &split_request}) {
+            request->set_tensor("input_ids", ids);
+            request->set_tensor("attention_mask", mask);
+            request->set_tensor("position_ids", i64_tensor({1, count}, positions));
+            request->set_tensor("beam_idx", beam);
+        }
+        split_request.set_tensor("ngram_embeddings", ngram_lookup.get_tensor("ngram_embeddings"));
+        whole_request.infer();
+        split_request.infer();
+
+        const auto expected = whole_request.get_tensor("logits"), actual = split_request.get_tensor("logits");
+        ASSERT_EQ(actual.get_shape(), expected.get_shape());
+        ov_gguf_test::expect_nmse_below(
+            ov_gguf_test::nmse(actual.data<const float>(), expected.data<const float>(), actual.get_size()),
+            1e-6,
+            "past=" + std::to_string(past));
+        past += count;
+    }
+}
+
 static size_t count_rank3_gates(const std::shared_ptr<ov::Model>& model, const std::string& prefix) {
     size_t gates = 0;
     for (const auto& node : model->get_ops()) {
