@@ -1,0 +1,43 @@
+{
+  "schema_version": "1.0",
+  "investigation_id": "2026-12-05-16-18-43-589-47531512259",
+  "timestamp": "2026-12-05T16:18:43Z",
+  "run_id": "47531512259",
+  "run_url": "https://github.com/openvinotoolkit/openvino/actions/runs/47531512259",
+  "workflow_name": "Linux (Ubuntu 22.04, Python 3.11)",
+  "pr_number": "37854",
+  "pr_url": "https://github.com/openvinotoolkit/openvino/pull/37854",
+  "author": "dmenig",
+  "category": "Code Issue",
+  "title": "SparsePA CPU InvalidInputs tests fail: invalid input accepted",
+  "signature": "the invalid input was accepted|Code Issue",
+  "signature_hash": "775671ee3ec5e7e4",
+  "confidence": "Medium",
+  "failed_jobs": [
+    {
+      "name": "CPU functional tests / CPU functional tests",
+      "conclusion": "failure",
+      "symptom": "smoke gtest run reported 7 failed tests: smoke_SparsePA_CPU_InvalidInputs (invalid input accepted) and smoke_ScatterUpdateGeneralPathOutOfRangeIndices (Expected exception ov::Exception not thrown)"
+    },
+    {
+      "name": "ci/gha_overall_status",
+      "conclusion": "failure",
+      "symptom": "Aggregate status job failed because CPU functional tests failed"
+    }
+  ],
+  "key_errors": [
+    "src/plugins/intel_cpu/tests/functional/custom/single_layer_tests/classes/sparse_pa.cpp:785: Failure / the invalid input was accepted",
+    "src/plugins/intel_cpu/tests/functional/custom/single_layer_tests/scatter_update.cpp:145: Failure / Expected exception ov::Exception",
+    "ERROR:test_parallel_runner:Run is not successful",
+    "##[error]Process completed with exit code 255."
+  ],
+  "root_cause": "The CPU plugin functional tests smoke_SparsePA_CPU_InvalidInputs (3 cases: BlockIdOutOfRange, NegativeBlockId, SubsequenceBeginsShort; invalid input accepted instead of throwing) and smoke_ScatterUpdateGeneralPathOutOfRangeIndices (4 cases; no ov::Exception for out-of-range indices) fail deterministically. PR #37854 only changes intel_gpu kernels and intel_gpu unit tests, none of which are on this test path, so the PR is not the cause. The same two signatures have recurred on at least 7 unrelated PRs since 2026-12-03, which points to a master-level regression in CPU plugin input validation (SparsePA and ScatterUpdate) rather than a flake. The introducing change was not identified within the bounded inspection budget.",
+  "reproduction_steps": "Build OpenVINO with the CPU plugin functional tests (ov_cpu_func_tests) at master f32f9967, then run: ov_cpu_func_tests --gtest_filter='smoke_SparsePA_CPU_InvalidInputs/*:smoke_ScatterUpdateGeneralPathOutOfRangeIndices/*'",
+  "recommended_actions": [
+    "Bisect master since 2026-12-03 for the commit that stopped CPU plugin validation of invalid SparsePA inputs and out-of-range ScatterUpdate indices (files: src/plugins/intel_cpu/src/nodes/sparse_pa.cpp, src/plugins/intel_cpu/src/nodes/scatter_update.cpp).",
+    "Owners of CPU ScatterUpdate and SparsePA input validation should review the out-of-range checks in scatter_update.cpp (around lines 910-925 and 1083-1145) and the invalid-input checks in sparse_pa.cpp, then either restore the exception path or update the two tests with a tracked ticket if the behavior change is intended.",
+    "Do not block PR #37854 on this failure; the PR does not touch the CPU plugin."
+  ],
+  "prevention_strategies": "Run the smoke_SparsePA_CPU_InvalidInputs and smoke_ScatterUpdateGeneralPathOutOfRangeIndices filters in the pre-merge CPU check for changes under src/plugins/intel_cpu/src/nodes, and alert on master post-commit failures of these filters.",
+  "historical_context": "Pattern 775671ee3ec5e7e4 (SparsePA InvalidInputs) had 7 prior occurrences since 2026-12-03 (runs 46931013025, 47175390585, 47178704418, 47341272459, 47360131197, 47369827459, 47468714570) on unrelated PRs and was not resolved. Pattern e746e8e11c0fe156 (ScatterUpdateGeneralPathOutOfRangeIndices) had 5 prior occurrences since 2026-10-23, the latest in run 47468714570. This run updates both patterns."
+}

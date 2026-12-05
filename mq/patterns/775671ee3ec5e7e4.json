@@ -4,10 +4,11 @@
   "signature_hash": "775671ee3ec5e7e4",
   "title": "SparsePA CPU InvalidInputs tests fail: invalid input accepted",
   "category": "Code Issue",
-  "count": 7,
+  "count": 8,
   "first_seen": "2026-12-03T09:31:17Z",
-  "last_seen": "2026-12-05T04:14:29Z",
+  "last_seen": "2026-12-05T16:18:43Z",
   "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/47531512259",
     "https://github.com/openvinotoolkit/openvino/actions/runs/47468714570",
     "https://github.com/openvinotoolkit/openvino/actions/runs/47369827459",
     "https://github.com/openvinotoolkit/openvino/actions/runs/47360131197",
@@ -17,6 +18,7 @@
     "https://github.com/openvinotoolkit/openvino/actions/runs/46931013025"
   ],
   "affected_prs": [
+    "https://github.com/openvinotoolkit/openvino/pull/37854",
     "https://github.com/openvinotoolkit/openvino/pull/40180",
     "https://github.com/openvinotoolkit/openvino/pull/40638",
     "https://github.com/openvinotoolkit/openvino/pull/40561",
@@ -26,10 +28,10 @@
     "https://github.com/openvinotoolkit/openvino/pull/40515"
   ],
   "recent_timestamps": [
+    "2026-12-05T16:18:43Z",
     "2026-12-05T04:14:29Z",
     "2026-12-04T17:34:18Z",
-    "2026-12-04T17:10:00Z",
-    "2026-12-04T14:40:35Z"
+    "2026-12-04T17:10:00Z"
   ],
   "rerun_search_string": null
 }

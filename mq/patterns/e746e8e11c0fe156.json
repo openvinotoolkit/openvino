@@ -4,10 +4,11 @@
   "signature_hash": "e746e8e11c0fe156",
   "title": "smoke_ScatterUpdateGeneralPathOutOfRangeIndices tests fail - CPU plugin does not throw on out-of-range indices",
   "category": "Code Issue",
-  "count": 5,
+  "count": 6,
   "first_seen": "2026-10-23T20:18:53Z",
-  "last_seen": "2026-12-05T04:14:29Z",
+  "last_seen": "2026-12-05T16:18:43Z",
   "recent_run_urls": [
+    "https://github.com/openvinotoolkit/openvino/actions/runs/47531512259",
     "https://github.com/openvinotoolkit/openvino/actions/runs/47468714570",
     "https://github.com/openvinotoolkit/openvino/actions/runs/47341272459",
     "https://github.com/openvinotoolkit/openvino/actions/runs/44150712512",
@@ -15,6 +16,7 @@
     "https://github.com/openvinotoolkit/openvino/actions/runs/40003582793"
   ],
   "affected_prs": [
+    "https://github.com/openvinotoolkit/openvino/pull/37854",
     "https://github.com/openvinotoolkit/openvino/pull/40180",
     "https://github.com/openvinotoolkit/openvino/pull/38933",
     "https://github.com/openvinotoolkit/openvino/pull/39956",
@@ -22,8 +24,8 @@
     "https://github.com/openvinotoolkit/openvino/pull/38825"
   ],
   "recent_timestamps": [
-    "2026-12-05T04:14:29Z",
-    "2026-12-04T14:40:35Z"
+    "2026-12-05T16:18:43Z",
+    "2026-12-05T04:14:29Z"
   ],
   "rerun_search_string": null
 }
