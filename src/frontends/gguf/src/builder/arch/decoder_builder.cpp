@@ -33,6 +33,7 @@
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/parameter.hpp"
+#include "openvino/op/reduce_l2.hpp"
 #include "openvino/op/reduce_mean.hpp"
 #include "openvino/op/reduce_sum.hpp"
 #include "openvino/op/relu.hpp"
@@ -40,7 +41,6 @@
 #include "openvino/op/scatter_update.hpp"
 #include "openvino/op/shape_of.hpp"
 #include "openvino/op/slice.hpp"
-#include "openvino/op/sqrt.hpp"
 #include "openvino/op/squeeze.hpp"
 #include "openvino/op/subtract.hpp"
 #include "openvino/op/tanh.hpp"
@@ -828,12 +828,13 @@ std::string DecoderBuilder::build_gemma3n(const std::string& embeddings) {
     const auto norm = [&](const Value& x, const std::string& name) -> Value {
         return e.value(blocks::rms_norm(e, publish(x, name + ".input"), name + ".weight", name, m_cfg.rms_eps));
     };
-    const auto magnitude = [&](const Value& x) -> Value {
-        return std::make_shared<v0::Sqrt>(
-            std::make_shared<v1::ReduceSum>(std::make_shared<v1::Multiply>(x, x), axis(3), true));
+    // Scaled before squaring: GPU squares f16 elements before accumulating, so |x| > 256 overflows.
+    const auto magnitude = [&](const Value& x, float scale) -> Value {
+        return std::make_shared<v4::ReduceL2>(std::make_shared<v1::Multiply>(x, scalar(scale)), axis(3), true);
     };
+    const float embd_scale = 1.f / std::sqrt(static_cast<float>(m_cfg.n_embd));
     const auto rescale = [&](const Value& x, const Value& target) -> Value {
-        return std::make_shared<v1::Divide>(std::make_shared<v1::Multiply>(x, target), magnitude(x));
+        return std::make_shared<v1::Multiply>(x, std::make_shared<v1::Divide>(target, magnitude(x, embd_scale)));
     };
     const auto select = [&](const Value& x, int64_t index) -> Value {
         return std::make_shared<v8::Gather>(x, axis(index), v0::Constant::create(i64, {}, {1}));
@@ -846,7 +847,7 @@ std::string DecoderBuilder::build_gemma3n(const std::string& embeddings) {
     constexpr int64_t streams = 4;
     auto input = e.value(embeddings);
     auto added = linear(input, "altup_proj");
-    added = rescale(added, magnitude(input));
+    added = rescale(added, magnitude(input, embd_scale));
     Value current = std::make_shared<v0::Concat>(ov::OutputVector{input, added}, 1);
     publish(current, "inp_stacked");
     for (int il = 0; il < m_cfg.n_layer; ++il) {
@@ -872,11 +873,8 @@ std::string DecoderBuilder::build_gemma3n(const std::string& embeddings) {
         if (il < 10) {
             auto mean = std::make_shared<v1::ReduceMean>(gate, axis(3), true);
             auto delta = std::make_shared<v1::Subtract>(gate, mean);
-            auto variance =
-                std::make_shared<v1::ReduceSum>(std::make_shared<v1::Multiply>(delta, delta), axis(3), true);
             const auto width = e.weight_rows(p + "ffn_gate.weight");
-            auto deviation =
-                std::make_shared<v0::Sqrt>(std::make_shared<v1::Multiply>(variance, scalar(1.f / (width - 1))));
+            auto deviation = magnitude(delta, 1.f / std::sqrt(width - 1.f));
             gate = std::make_shared<v0::Relu>(std::make_shared<v1::Subtract>(
                 gate,
                 std::make_shared<v1::Add>(mean,
@@ -914,7 +912,7 @@ std::string DecoderBuilder::build_gemma3n(const std::string& embeddings) {
     auto rest = std::make_shared<v8::Gather>(current,
                                              v0::Constant::create(i64, {3}, {1, 2, 3}),
                                              v0::Constant::create(i64, {}, {1}));
-    auto projected = rescale(linear(rest, "altup_unembd_proj"), magnitude(active));
+    auto projected = rescale(linear(rest, "altup_unembd_proj"), magnitude(active, embd_scale));
     auto summed = std::make_shared<v1::ReduceSum>(projected, axis(1), true);
     return publish(std::make_shared<v1::Multiply>(std::make_shared<v1::Add>(active, summed), scalar(.25f)),
                    "gemma3n.output");
