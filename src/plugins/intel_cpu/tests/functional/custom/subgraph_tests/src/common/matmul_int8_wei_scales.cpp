@@ -19,7 +19,6 @@
 #include "openvino/op/relu.hpp"
 #include "openvino/op/result.hpp"
 #include "openvino/runtime/exec_model_info.hpp"
-#include "openvino/runtime/system_conf.hpp"
 #include "shared_test_classes/base/ov_subgraph.hpp"
 
 namespace ov {
@@ -121,26 +120,34 @@ TEST_P(MatMulInt8WeiScalesCPUTest, CompareWithRefs) {
 }
 
 // FakeQuantize (u8) x batched int8 weights ([B, K, N], [B1, B2, K, N] or [B, N, K] with transpose_b) dequantized by a
-// Multiply, optionally followed by Relu and a Multiply by a per-output-channel constant, which is folded into the
-// weight scales. [B, K, N] weights against rank-4 activations take a rank-4 mask, which ARM reaches only this way.
-// Weight scales that vary only per batch ([B, 1, 1]) are not covered: the oneDNN kernels used on x86 read a mask with
-// batch bits only as per-output-channel scales.
-using MatMulInt8BatchedWeightsScalesParams = std::tuple<InputShape, Shape, bool, Shape, bool>;
+// Multiply, optionally followed by a Multiply by output scales, or by Relu and a Multiply by a per-output-channel
+// constant. Scalar and per-output-channel scales become weight scales of the oneDNN primitive; scales that vary along
+// the batch or M ([2, 1, 1], [2, 1, 24], [1, 5, 1]) stay a separate Multiply. [B, K, N] weights against rank-4
+// activations take a rank-4 mask, which ARM reaches only this way.
+using MatMulInt8BatchedWeightsScalesParams = std::tuple<InputShape,
+                                                        Shape,  // weights
+                                                        bool,   // transpose_b
+                                                        Shape,  // weight scales
+                                                        Shape,  // scales of a Multiply after the MatMul, empty for none
+                                                        bool>;  // Relu and a Multiply by a per-output-channel constant
 
 class MatMulInt8BatchedWeightsScalesCPUTest : public testing::WithParamInterface<MatMulInt8BatchedWeightsScalesParams>,
                                               public MatMulInt8ScalesTestBase {
 public:
     static std::string getTestCaseName(const testing::TestParamInfo<MatMulInt8BatchedWeightsScalesParams>& obj) {
-        const auto& [inputShape, weightsShape, transposeB, weightScaleShape, reluAndMultiply] = obj.param;
+        const auto& [inputShape, weightsShape, transposeB, weightScaleShape, outputScaleShape, reluAndMultiply] =
+            obj.param;
         std::ostringstream result;
         result << "IS=" << inputShape << "_weights=" << weightsShape << "_transposeB=" << transposeB
-               << "_weightScales=" << weightScaleShape << "_reluAndMultiply=" << reluAndMultiply;
+               << "_weightScales=" << weightScaleShape << "_outputScales=" << outputScaleShape
+               << "_reluAndMultiply=" << reluAndMultiply;
         return result.str();
     }
 
 protected:
     void SetUp() override {
-        const auto& [inputShape, weightsShape, transposeB, weightScaleShape, reluAndMultiply] = GetParam();
+        const auto& [inputShape, weightsShape, transposeB, weightScaleShape, outputScaleShape, reluAndMultiply] =
+            GetParam();
         init_input_shapes({inputShape});
         configure();
 
@@ -150,6 +157,9 @@ protected:
             std::make_shared<op::v0::Convert>(utils::make_constant(element::i8, weightsShape), element::f32),
             utils::make_constant(element::f32, weightScaleShape));
         std::shared_ptr<Node> output = std::make_shared<op::v0::MatMul>(fq, weights, false, transposeB);
+        if (!outputScaleShape.empty()) {
+            output = std::make_shared<op::v1::Multiply>(output, utils::make_constant(element::f32, outputScaleShape));
+        }
         if (reluAndMultiply) {
             const auto rank = weightsShape.size();
             Shape outputScaleShape(rank, 1);
@@ -169,13 +179,6 @@ protected:
 };
 
 TEST_P(MatMulInt8BatchedWeightsScalesCPUTest, CompareWithRefs) {
-#if defined(OPENVINO_ARCH_X86_64)
-    // Without AVX-512 the oneDNN gemm kernel applies one row of scales that vary per batch and output channel
-    const auto& weightScaleShape = std::get<3>(GetParam());
-    if (weightScaleShape[0] > 1 && !ov::with_cpu_x86_avx512_core()) {
-        GTEST_SKIP() << "scales per batch and output channel are not supported by the gemm kernel";
-    }
-#endif
 #if defined(OPENVINO_ARCH_ARM) || defined(OPENVINO_ARCH_ARM64)
     // ARM quantizes a MatMul only with constant weights of rank 2 or 3 (the MatMulTransformation callback)
     if (std::get<1>(GetParam()).size() > 3) {
@@ -220,7 +223,8 @@ INSTANTIATE_TEST_SUITE_P(smoke_MatMulInt8BatchedWeightsScales,
                          ::testing::Combine(::testing::ValuesIn(batchedWeightsInputShapes),
                                             ::testing::Values(Shape{2, 16, 24}),
                                             ::testing::Values(false),
-                                            ::testing::Values(Shape{1, 1, 24}, Shape{2, 1, 24}),
+                                            ::testing::Values(Shape{1, 1, 24}, Shape{2, 1, 24}, Shape{2, 1, 1}),
+                                            ::testing::Values(Shape{}),
                                             ::testing::Values(false)),
                          MatMulInt8BatchedWeightsScalesCPUTest::getTestCaseName);
 
@@ -229,8 +233,30 @@ INSTANTIATE_TEST_SUITE_P(smoke_MatMulInt8BatchedWeightsScalesReluAndMultiply,
                          ::testing::Combine(::testing::ValuesIn(batchedWeightsInputShapes),
                                             ::testing::Values(Shape{2, 16, 24}),
                                             ::testing::Values(false),
-                                            ::testing::Values(Shape{1, 1, 1}),
+                                            ::testing::Values(Shape{1, 1, 1}, Shape{2, 1, 24}),
+                                            ::testing::Values(Shape{}),
                                             ::testing::Values(true)),
+                         MatMulInt8BatchedWeightsScalesCPUTest::getTestCaseName);
+
+INSTANTIATE_TEST_SUITE_P(smoke_MatMulInt8BatchedWeightsScalesPerRow,
+                         MatMulInt8BatchedWeightsScalesCPUTest,
+                         ::testing::Combine(::testing::Values(InputShape{{}, {{2, 5, 16}}}),
+                                            ::testing::Values(Shape{2, 16, 24}),
+                                            ::testing::Values(false),
+                                            ::testing::Values(Shape{}),
+                                            ::testing::Values(Shape{1, 5, 1}),
+                                            ::testing::Values(false)),
+                         MatMulInt8BatchedWeightsScalesCPUTest::getTestCaseName);
+
+// [1, 1, 24] scales after a rank-2 MatMul broadcast its output to rank 3
+INSTANTIATE_TEST_SUITE_P(smoke_MatMulInt8WeightsScalesHigherRank,
+                         MatMulInt8BatchedWeightsScalesCPUTest,
+                         ::testing::Combine(::testing::Values(InputShape{{}, {{5, 16}}}),
+                                            ::testing::Values(Shape{16, 24}),
+                                            ::testing::Values(false),
+                                            ::testing::Values(Shape{}),
+                                            ::testing::Values(Shape{1, 1, 24}),
+                                            ::testing::Values(false)),
                          MatMulInt8BatchedWeightsScalesCPUTest::getTestCaseName);
 
 INSTANTIATE_TEST_SUITE_P(smoke_MatMulInt8BatchedWeightsScalesTransposedB,
@@ -239,6 +265,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_MatMulInt8BatchedWeightsScalesTransposedB,
                                             ::testing::Values(Shape{2, 24, 16}),
                                             ::testing::Values(true),
                                             ::testing::Values(Shape{1, 24, 1}),
+                                            ::testing::Values(Shape{}),
                                             ::testing::Values(false)),
                          MatMulInt8BatchedWeightsScalesCPUTest::getTestCaseName);
 
@@ -253,6 +280,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_MatMulInt8BatchedWeightsScalesRank4,
                                             ::testing::Values(Shape{2, 3, 16, 24}),
                                             ::testing::Values(false),
                                             ::testing::Values(Shape{1, 1, 1, 24}),
+                                            ::testing::Values(Shape{}),
                                             ::testing::Values(false)),
                          MatMulInt8BatchedWeightsScalesCPUTest::getTestCaseName);
 
@@ -267,6 +295,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_MatMulInt8BatchedWeightsScalesBroadcast,
                                             ::testing::Values(Shape{2, 16, 24}),
                                             ::testing::Values(false),
                                             ::testing::Values(Shape{1, 1, 24}),
+                                            ::testing::Values(Shape{}),
                                             ::testing::Values(false)),
                          MatMulInt8BatchedWeightsScalesCPUTest::getTestCaseName);
 
