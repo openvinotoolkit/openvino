@@ -28,6 +28,12 @@ namespace {
 constexpr bool is_pointer_representable(const ov::element::Type& tensor_type, const ov::element::Type& type) {
     return any_of(type, ov::element::dynamic, tensor_type);
 }
+
+constexpr bool has_unpacked_blocked_desc_byte_size(const ov::element::Type& type) {
+    // CpuBlockedMemoryDesc::getCurrentMemSizeImp() skips the bits-to-bytes conversion for u1 only;
+    // u8/i8/boolean already round-trip correctly through the general formula since size() == 1.
+    return type == ov::element::u1;
+}
 }  // namespace
 
 Tensor::Tensor(MemoryPtr memptr) : m_memptr{std::move(memptr)} {
@@ -95,23 +101,21 @@ void Tensor::update_strides() const {
     auto blocked_desc = m_memptr->getDescWithType<BlockedMemoryDesc>();
     OPENVINO_ASSERT(blocked_desc, "not a valid blocked memory descriptor.");
     const auto& strides = blocked_desc->getStrides();
-
-    if (m_element_type.bitwidth() < CHAR_BIT && strides.size() > 1) {
-        // only dense (non-padded) sub-byte strides are representable; remove once CVS-198022 lands.
-        const auto ov_shape = ov::Shape{m_memptr->getDescPtr()->getShape().getStaticDims()};
-        OPENVINO_ASSERT(
-            ov::util::can_compute_byte_strides(m_element_type, ov_shape) && strides == ov::row_major_strides(ov_shape),
-            "intel_cpu::Tensor cannot report byte strides for a non-dense multi-dimensional "
-            "sub-byte tensor of type ",
-            m_element_type);
-        m_strides = ov::util::get_dense_byte_strides(m_element_type, ov_shape);
-        return;
-    }
-
     m_strides.resize(strides.size());
-    std::transform(strides.cbegin(), strides.cend(), m_strides.begin(), [this](const size_t stride) {
-        return stride * m_element_type.size();
-    });
+    if (has_unpacked_blocked_desc_byte_size(m_element_type)) {
+        std::ranges::copy(strides, m_strides.begin());
+    } else {
+        std::ranges::transform(strides, m_strides.begin(), [this](const size_t stride) {
+            const auto byte_stride = ov::util::get_memory_size_safe(m_element_type, stride);
+            OPENVINO_ASSERT(byte_stride, "Tensor::update_strides: stride to bytes conversion overflow");
+            return *byte_stride;
+        });
+        if (!m_strides.empty() && m_element_type.bitwidth() < CHAR_BIT && strides.back() != 0) {
+            // the innermost dimension's byte stride is a non-addressable placeholder for sub-byte
+            // types (unless the tensor is degenerate, i.e. its element stride is already 0)
+            m_strides.back() = m_element_type.size();
+        }
+    }
 }
 
 void* Tensor::data() {
