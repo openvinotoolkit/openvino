@@ -1187,7 +1187,30 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
                     "=DYNAMIC): integer KV-cache compression needs the unrolled (decomposed) SDPA. "
                     "Use a STATIC, PYRAMID or HFA attention hint, or an f16 KV-cache.");
 
+    // An INT4 KV cache (NPUW_LLM_KV_CACHE_COMPRESSION ...:INT4) is packed two values per byte. The runtime
+    // KV copies and tensor views slice it only along dimensions that are not the innermost one, which works
+    // for sub-byte types. Sub-byte permute is not supported, so an INT4 value cache keeps the
+    // [.., seq, head_size] layout: the transposed layout puts the sequence innermost.
+    bool kv_value_int4 = false;
+    if (kv_cache_integer_storage) {
+        const auto kv_compression = ov::npuw::resolve_kv_cache_compression(
+            kv_kache_storage_type,
+            ov::npuw::parse_kv_cache_compression_config(m_cfg.get<::intel_npu::NPUW_LLM_KV_CACHE_COMPRESSION>()));
+        const bool kv_key_int4 = kv_compression.key.quantization_dt == ov::element::i4;
+        kv_value_int4 = kv_compression.value.quantization_dt == ov::element::i4;
+        if (kv_key_int4 || kv_value_int4) {
+            LOG_INFO("INT4 KV-cache "
+                     << (kv_key_int4 && kv_value_int4 ? "key and value" : (kv_key_int4 ? "key" : "value")));
+        }
+    }
+
+    // The pass also decomposes SDPA, which the KV-cache compression needs: for an INT4 value cache it only
+    // decomposes and keeps the V layout.
     const bool optimize_v_tensors = m_cfg.get<::intel_npu::NPUW_LLM_OPTIMIZE_V_TENSORS>();
+    const bool transpose_v_tensors = !kv_value_int4;
+    if (kv_value_int4 && optimize_v_tensors) {
+        LOG_INFO("INT4 KV-cache value: the value cache is not transposed (NPUW_LLM_OPTIMIZE_V_TENSORS)");
+    }
     if (optimize_v_tensors) {
         LOG_DEBUG("Check and apply opt layout");
         LOG_BLOCK();
@@ -1196,7 +1219,8 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
             // Apply optimization to all variants and track results
             size_t optimized_count = 0;
             for (auto& model_variant : generate_model_variants) {
-                if (ov::npuw::util::OptimizeValueTensors(false, m_is_whisper).run_on_model(model_variant)) {
+                if (ov::npuw::util::OptimizeValueTensors(false, m_is_whisper, transpose_v_tensors)
+                        .run_on_model(model_variant)) {
                     ++optimized_count;
                 }
             }
@@ -1218,7 +1242,8 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
                                 " variants were optimized, which is not allowed.");
             }
         }
-        if (!prefill_attn_dyn && ov::npuw::util::OptimizeValueTensors(true, m_is_whisper).run_on_model(prefill_model)) {
+        if (!prefill_attn_dyn && ov::npuw::util::OptimizeValueTensors(true, m_is_whisper, transpose_v_tensors)
+                                     .run_on_model(prefill_model)) {
             LOG_DEBUG("V-tensors tranposed in prefill model");
             m_kvcache_desc.v_tensors_transposed_pre = true;
         }
