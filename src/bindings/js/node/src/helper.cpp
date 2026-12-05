@@ -5,6 +5,7 @@
 #include "node/include/helper.hpp"
 
 #include <cassert>
+#include <cmath>
 #include <cstdint>
 #include <sstream>
 
@@ -73,30 +74,51 @@ std::vector<size_t> js_to_cpp<std::vector<size_t>>(const Napi::CallbackInfo& inf
         size_t arrayLength = array.Length();
 
         std::vector<size_t> nativeArray;
+        bool truncated = false;
 
         for (uint32_t i = 0; i < arrayLength; ++i) {
             Napi::Value arrayItem = array[i];
             if (!arrayItem.IsNumber()) {
                 OPENVINO_THROW(std::string("Passed array must contain only numbers."));
             }
-            Napi::Number num = arrayItem.As<Napi::Number>();
-            nativeArray.push_back(static_cast<size_t>(num.Int32Value()));
+            if (const auto dimension = arrayItem.As<Napi::Number>().DoubleValue();
+                std::isfinite(dimension) && std::trunc(dimension) != dimension) {
+                arrayItem = Napi::Number::New(info.Env(), std::trunc(dimension));
+                truncated = true;
+            }
+            nativeArray.push_back(js_to_cpp<size_t>(info.Env(), arrayItem));
+        }
+        if (truncated) {
+            const auto env = info.Env();
+            const auto process = env.Global().Get("process").As<Napi::Object>();
+            process.Get("emitWarning").As<Napi::Function>().Call(
+                process,
+                {Napi::String::New(env,
+                                   "Passing fractional shape dimensions is deprecated. "
+                                   "Pass integers instead; fractional dimensions will be rejected starting with "
+                                   "OpenVINO 2028.0."),
+                 Napi::String::New(env, "DeprecationWarning"),
+                 Napi::String::New(env, "OPENVINO_FRACTIONAL_SHAPE")});
         }
         return nativeArray;
 
     } else if (elem.IsTypedArray()) {
-        Napi::TypedArray buf;
-        napi_typedarray_type type = elem.As<Napi::TypedArray>().TypedArrayType();
-        if ((type != napi_int32_array) && (type != napi_uint32_array)) {
+        const napi_typedarray_type type = elem.As<Napi::TypedArray>().TypedArrayType();
+        if (type == napi_uint32_array) {
+            const auto buf = elem.As<Napi::Uint32Array>();
+            return std::vector<size_t>(buf.Data(), buf.Data() + buf.ElementLength());
+        } else if (type == napi_int32_array) {
+            const auto buf = elem.As<Napi::Int32Array>();
+            std::vector<size_t> vector;
+            vector.reserve(buf.ElementLength());
+            for (size_t i = 0; i < buf.ElementLength(); ++i) {
+                OPENVINO_ASSERT(buf[i] >= 0, "Passed argument must be non-negative for size_t.");
+                vector.push_back(static_cast<size_t>(buf[i]));
+            }
+            return vector;
+        } else {
             OPENVINO_THROW("Passed argument must be an Int32Array or a Uint32Array.");
-        } else if (type == napi_uint32_array)
-            buf = elem.As<Napi::Uint32Array>();
-        else {
-            buf = elem.As<Napi::Int32Array>();
         }
-        auto data_ptr = static_cast<int*>(buf.ArrayBuffer().Data());
-        std::vector<size_t> vector(data_ptr, data_ptr + buf.ElementLength());
-        return vector;
     } else {
         OPENVINO_THROW("Passed argument must be of type Array or TypedArray.");
     }

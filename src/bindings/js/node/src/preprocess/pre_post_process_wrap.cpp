@@ -5,6 +5,7 @@
 #include "node/include/preprocess/pre_post_process_wrap.hpp"
 
 #include "node/include/errors.hpp"
+#include "node/include/helper.hpp"
 #include "node/include/model_wrap.hpp"
 #include "node/include/preprocess/input_info.hpp"
 #include "node/include/preprocess/output_info.hpp"
@@ -43,7 +44,7 @@ Napi::Value PrePostProcessorWrap::input(const Napi::CallbackInfo& info) {
         if (info.Length() == 0) {
             input_info->set_input_info(_ppp->input());
         } else if (info[0].IsNumber()) {
-            input_info->set_input_info(_ppp->input(info[0].ToNumber().Int32Value()));
+            input_info->set_input_info(_ppp->input(js_to_cpp<size_t>(info.Env(), info[0])));
         } else if (info[0].IsString()) {
             input_info->set_input_info(_ppp->input(info[0].ToString().Utf8Value()));
         } else {
@@ -68,7 +69,7 @@ Napi::Value PrePostProcessorWrap::output(const Napi::CallbackInfo& info) {
         if (info.Length() == 0) {
             output_info->set_output_info(_ppp->output());
         } else if (info[0].IsNumber()) {
-            output_info->set_output_info(_ppp->output(info[0].ToNumber().Int32Value()));
+            output_info->set_output_info(_ppp->output(js_to_cpp<size_t>(info.Env(), info[0])));
         } else if (info[0].IsString()) {
             output_info->set_output_info(_ppp->output(info[0].ToString().Utf8Value()));
         } else {
