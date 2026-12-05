@@ -2762,9 +2762,8 @@ ov::Output<ov::Node> exported_query_preprocessing(const ov::Output<ov::Node>& qu
     return std::make_shared<ov::op::v0::Concat>(ov::OutputVector{rope, split->output(1)}, -1);
 }
 
-/// The GPU plugin disables RoPEFusionIOSlicing, so the partial rotary embedding of an exported query stays a RoPE over the
-/// rotary slice and a Concat, which FuseQSAIndexerQuery must still absorb, with the query RMSNorm, as the indexer lowering
-/// requires.
+/// RoPEFusionIOSlicing folds the slice and Concat of the partial rotary embedding of an exported query into one RoPE
+/// over the whole head, which FuseQSAIndexerQuery must absorb, with the query RMSNorm, as the indexer lowering requires.
 TEST_P(QSAIndexerPluginTest, AbsorbsDecomposedQueryPreprocessingBeforeLowering) {
     if (!qsa_ops_available()) {
         GTEST_SKIP() << "Intel subgroup extensions are not supported on this device";
