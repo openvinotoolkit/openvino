@@ -103,7 +103,6 @@ private:
     std::unordered_map<cldnn::primitive_id, std::unique_ptr<LookaheadRouter>> m_routers;
 #endif
     std::unique_ptr<LesPredictor> m_predictor;
-    cldnn::stream::ptr m_cpu_read_stream;
     std::shared_ptr<ov::threading::ITaskExecutor> m_cpu_executor;
     size_t m_cpu_predictions = 0;
     size_t m_cpu_fallbacks = 0;

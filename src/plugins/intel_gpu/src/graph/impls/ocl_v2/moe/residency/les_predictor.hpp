@@ -213,9 +213,22 @@ public:
         cldnn::memory::ptr previous;
         cldnn::event::ptr previous_ready;
         cldnn::network::ptr network;
-        LookaheadReadback readback;
 
-        LookaheadReadback::Result execute(const cldnn::memory::ptr& current, const cldnn::event::ptr& ready, size_t count) {
+        void store_previous(const cldnn::memory& source, size_t offset, const cl::CommandQueue& queue, const std::vector<cl::Event>& waits) {
+            const size_t bytes = size_t{hidden} * sizeof(ov::float16);
+            OPENVINO_ASSERT(offset <= source.size() && bytes <= source.size() - offset && bytes <= previous->size(), "LES previous row exceeds memory bounds");
+            cl::Event copied;
+            if (const auto* buffer = dynamic_cast<const cldnn::ocl::gpu_buffer*>(&source)) {
+                queue.enqueueReadBuffer(buffer->get_buffer(), CL_FALSE, offset, bytes, previous->buffer_ptr(), &waits, &copied);
+            } else {
+                const auto& usm = dynamic_cast<const cldnn::ocl::ocl_stream&>(network->get_stream()).get_usm_helper();
+                const auto* data = static_cast<const uint8_t*>(source.buffer_ptr()) + offset;
+                usm.enqueue_memcpy(queue, previous->buffer_ptr(), data, bytes, false, &waits, &copied);
+            }
+            copied.wait();
+        }
+
+        LookaheadReadback::Result execute(const cldnn::memory::ptr& current, const cldnn::event::ptr& ready, size_t count, const cl::CommandQueue& copy_queue) {
             const auto rows = static_cast<int64_t>(current->get_layout().count() / hidden);
             cldnn::layout layout{ov::PartialShape{rows, 1, hidden}, cldnn::data_types::f16, cldnn::format::bfyx};
             network->set_input_data("les_current", network->get_engine().reinterpret_buffer(*current, layout));
@@ -223,7 +236,7 @@ public:
             network->execute({ready});
             auto router = network->get_primitive("les_router");
             auto routed = network->get_stream().enqueue_marker({}, true);
-            return readback.read(network->get_stream(), router->output_memory_ptr(1), router->output_memory_ptr(0), routed, count);
+            return LookaheadReadback::read(network->get_stream(), router->output_memory_ptr(1), router->output_memory_ptr(0), routed, count, copy_queue);
         }
     };
 
@@ -288,7 +301,7 @@ public:
             auto& compiled = m_heads[layer];
             compiled.network = cldnn::network::allocate_network(stream, program, true, true);
             compiled.hidden = static_cast<uint32_t>(hidden);
-            compiled.previous = engine.allocate_memory(row_layout, cldnn::allocation_type::usm_device, false);
+            compiled.previous = engine.allocate_memory(row_layout, cldnn::allocation_type::usm_host, false);
             compiled.previous_ready = compiled.previous->fill(*stream, 0);
         }
         stream->finish();

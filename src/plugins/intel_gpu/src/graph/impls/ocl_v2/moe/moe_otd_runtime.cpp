@@ -13,44 +13,46 @@
 
 #include "intel_gpu/runtime/debug_configuration.hpp"
 #ifdef OV_GPU_WITH_OCL_RT
+#    include "runtime/ocl/ocl_event.hpp"
+#    include "runtime/ocl/ocl_memory.hpp"
 #    include "runtime/ocl/ocl_stream.hpp"
 #endif
 
 namespace ov::intel_gpu::ocl::moe_otd {
 
-cldnn::stream::ptr create_copy_stream(cldnn::engine& engine, const cldnn::ExecutionConfig& config) {
 #ifdef OV_GPU_WITH_OCL_RT
-    auto* native = dynamic_cast<cldnn::ocl::ocl_engine*>(&engine);
-    OPENVINO_ASSERT(native, "LES copy streams require an OpenCL engine");
-    auto copy_config = config.clone();
-    copy_config.set_property(ov::intel_gpu::queue_type(cldnn::QueueTypes::in_order));
-    if (native->extension_supported("cl_intel_command_queue_families")) {
-        cl_int status = CL_SUCCESS;
-        const auto families = native->get_cl_device().getInfo<CL_DEVICE_QUEUE_FAMILY_PROPERTIES_INTEL>(&status);
-        for (size_t family = 0; status == CL_SUCCESS && family < families.size(); ++family) {
-            if (families[family].count == 0 || std::strncmp(families[family].name, "bcs", 3) != 0) {
-                continue;
-            }
-            const cl_queue_properties properties[] = {CL_QUEUE_FAMILY_INTEL,
-                                                      static_cast<cl_queue_properties>(family),
-                                                      CL_QUEUE_INDEX_INTEL,
-                                                      0,
-                                                      CL_QUEUE_PROPERTIES,
-                                                      static_cast<cl_queue_properties>(config.get_enable_profiling() ? CL_QUEUE_PROFILING_ENABLE : 0),
-                                                      0};
-            cl_int queue_status = CL_SUCCESS;
-            cl::CommandQueue queue(
-                clCreateCommandQueueWithProperties(native->get_cl_context().get(), native->get_cl_device().get(), properties, &queue_status));
-            if (queue_status == CL_SUCCESS && queue.get()) {
-                return engine.create_stream(copy_config, queue.get());
-            }
-        }
-    }
-    return engine.create_stream(copy_config);
-#else
-    OPENVINO_THROW("LES copy streams require the OpenCL runtime");
-#endif
+cl::CommandQueue create_copy_queue(cldnn::stream& compute_stream) {
+    const auto& queue = dynamic_cast<cldnn::ocl::ocl_stream&>(compute_stream).get_cl_queue();
+    const auto properties = queue.getInfo<CL_QUEUE_PROPERTIES>() & CL_QUEUE_PROFILING_ENABLE;
+    return cl::CommandQueue(queue.getInfo<CL_QUEUE_CONTEXT>(), queue.getInfo<CL_QUEUE_DEVICE>(), properties);
 }
+
+std::vector<cl::Event> copy_dependencies(cldnn::stream& producer, const std::vector<cldnn::event::ptr>& events) {
+    std::vector<cl::Event> dependencies;
+    bool needs_marker = events.empty();
+    const auto collect = [&](const auto& self, const cldnn::event::ptr& event) -> void {
+        if (const auto* group = dynamic_cast<const cldnn::ocl::ocl_events*>(event.get())) {
+            for (const auto& member : group->get_events()) {
+                self(self, member);
+            }
+        } else if (auto* native = dynamic_cast<cldnn::ocl::ocl_base_event*>(event.get()); native && native->get()()) {
+            dependencies.push_back(native->get());
+        } else {
+            needs_marker = true;
+        }
+    };
+    for (const auto& event : events) {
+        collect(collect, event);
+    }
+    if (needs_marker || dependencies.empty()) {
+        const auto marker = producer.enqueue_marker({}, true);
+        dependencies.push_back(static_cast<cldnn::ocl::ocl_event&>(*marker).get());
+    }
+    producer.flush();
+    return dependencies;
+}
+
+#endif
 
 bool les_trace_enabled() {
     static const bool enabled = [] {
@@ -185,7 +187,8 @@ std::vector<cldnn::event::ptr> fill_weights_memory_async(cldnn::stream& transfer
                                                          const std::vector<size_t>& slots,
                                                          uint64_t* uploaded_bytes,
                                                          LookaheadStagingPool* staging_pool,
-                                                         bool defer_completion) {
+                                                         bool defer_completion,
+                                                         const cl::CommandQueue* copy_queue) {
     OPENVINO_ASSERT(!defer_completion || staging_pool, "Deferred LES uploads require persistent staging");
     constexpr size_t chunk_bytes = LookaheadStagingPool::chunk_bytes;
     struct ReadPlan {
@@ -220,16 +223,64 @@ std::vector<cldnn::event::ptr> fill_weights_memory_async(cldnn::stream& transfer
     auto& cursor = pool.cursor;
     std::exception_ptr error;
     auto* perf = get_perf_counters();
+    const auto flush = [&] {
+#ifdef OV_GPU_WITH_OCL_RT
+        if (copy_queue) {
+            copy_queue->flush();
+            return;
+        }
+#endif
+        transfer_stream.flush();
+    };
+    const auto copy = [&](const ReadPlan& plan, const void* host, size_t source, size_t destination, size_t bytes) -> cldnn::event::ptr {
+#ifdef OV_GPU_WITH_OCL_RT
+        if (copy_queue) {
+            const auto& usm = dynamic_cast<const cldnn::ocl::ocl_stream&>(transfer_stream).get_usm_helper();
+            const auto* src_buffer = dynamic_cast<const cldnn::ocl::gpu_buffer*>(plan.source_memory.get());
+            const auto* dst_buffer = dynamic_cast<const cldnn::ocl::gpu_buffer*>(plan.memory.get());
+            cl::Event completion;
+            if (src_buffer && dst_buffer) {
+                copy_queue->enqueueCopyBuffer(src_buffer->get_buffer(), dst_buffer->get_buffer(), source, destination, bytes, nullptr, &completion);
+            } else if (src_buffer) {
+                auto* dst = static_cast<uint8_t*>(plan.memory->buffer_ptr()) + destination;
+                if (plan.memory->get_allocation_type() == cldnn::allocation_type::usm_device) {
+                    std::vector<uint8_t> bridge(bytes);
+                    copy_queue->enqueueReadBuffer(src_buffer->get_buffer(), CL_TRUE, source, bytes, bridge.data());
+                    usm.enqueue_memcpy(*copy_queue, dst, bridge.data(), bytes, true, nullptr, &completion);
+                } else {
+                    copy_queue->enqueueReadBuffer(src_buffer->get_buffer(), CL_FALSE, source, bytes, dst, nullptr, &completion);
+                }
+            } else {
+                const auto* src = plan.source_memory ? static_cast<const uint8_t*>(plan.source_memory->buffer_ptr()) + source : host;
+                if (dst_buffer) {
+                    if (plan.source_memory && plan.source_memory->get_allocation_type() == cldnn::allocation_type::usm_device) {
+                        std::vector<uint8_t> bridge(bytes);
+                        usm.enqueue_memcpy(*copy_queue, bridge.data(), src, bytes, true);
+                        copy_queue->enqueueWriteBuffer(dst_buffer->get_buffer(), CL_TRUE, destination, bytes, bridge.data(), nullptr, &completion);
+                    } else {
+                        copy_queue->enqueueWriteBuffer(dst_buffer->get_buffer(), CL_FALSE, destination, bytes, src, nullptr, &completion);
+                    }
+                } else {
+                    auto* dst = static_cast<uint8_t*>(plan.memory->buffer_ptr()) + destination;
+                    usm.enqueue_memcpy(*copy_queue, dst, src, bytes, false, nullptr, &completion);
+                }
+            }
+            return std::make_shared<cldnn::ocl::ocl_event>(completion);
+        }
+#endif
+        return plan.source_memory ? plan.memory->copy_from(transfer_stream, *plan.source_memory, source, destination, bytes, false)
+                                  : plan.memory->copy_from(transfer_stream, host, source, destination, bytes, false);
+    };
     try {
         for (const auto& plan : plans) {
             if (plan.source_memory) {
                 auto& upload = device_uploads.emplace_back();
-                upload = plan.memory->copy_from(transfer_stream, *plan.source_memory, plan.source, plan.destination, plan.bytes, false);
+                upload = copy(plan, nullptr, plan.source, plan.destination, plan.bytes);
                 events.push_back(upload);
                 if (uploaded_bytes) {
                     *uploaded_bytes += plan.bytes;
                 }
-                transfer_stream.flush();
+                flush();
                 continue;
             }
             for (size_t offset = 0; offset < plan.bytes;) {
@@ -257,13 +308,13 @@ std::vector<cldnn::event::ptr> fill_weights_memory_async(cldnn::stream& transfer
                 if (les_trace_enabled()) {
                     les_trace_interval("read", read_start, les_device_time(transfer_stream));
                 }
-                buffer.upload = plan.memory->copy_from(transfer_stream, payload.data(), 0, plan.destination + offset, bytes, false);
+                buffer.upload = copy(plan, payload.data(), 0, plan.destination + offset, bytes);
                 OPENVINO_ASSERT(buffer.upload, "LES upload did not return a completion event");
                 events.push_back(buffer.upload);
                 if (uploaded_bytes) {
                     *uploaded_bytes += bytes;
                 }
-                transfer_stream.flush();
+                flush();
                 if (perf) {
                     perf->les_upload_chunks.fetch_add(1, std::memory_order_relaxed);
                     perf->les_upload_bytes.fetch_add(bytes, std::memory_order_relaxed);

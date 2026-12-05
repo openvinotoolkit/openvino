@@ -4,7 +4,6 @@
 
 #pragma once
 
-#include <deque>
 #include <memory>
 #include <vector>
 
@@ -13,6 +12,7 @@
 #    include "fully_connected_inst.h"
 #    include "impls/onednn/fully_connected_onednn.hpp"
 #endif
+#include "../moe_otd_runtime.hpp"
 #include "../moe_router_fused_opt.hpp"
 #include "intel_gpu/primitives/moe_router_fused.hpp"
 #include "ocl/ocl_event.hpp"
@@ -31,47 +31,27 @@ public:
         std::shared_ptr<std::vector<uint32_t>> cpu_indices;
     };
 
-    ~LookaheadReadback() {
-        for (const auto& pending : m_pending) {
-            try {
-                pending.first->wait();
-            } catch (...) {
-            }
-        }
-    }
-
-    Result read(cldnn::stream& stream, const cldnn::memory::ptr& indices, const cldnn::memory::ptr& weights,
-                const cldnn::event::ptr& routed, size_t count) {
-        while (!m_pending.empty() && m_pending.front().first->is_set()) {
-            m_pending.front().first->wait();
-            m_pending.pop_front();
-        }
-        OPENVINO_ASSERT(indices->get_layout().data_type == cldnn::data_types::i32 &&
-                    count <= indices->size() / sizeof(uint32_t), "Invalid lookahead readback size");
+    static Result read(cldnn::stream& stream,
+                       const cldnn::memory::ptr& indices,
+                       const cldnn::memory::ptr& weights,
+                       const cldnn::event::ptr& routed,
+                       size_t count,
+                       const cl::CommandQueue& copy_queue) {
+        OPENVINO_ASSERT(indices->get_layout().data_type == cldnn::data_types::i32 && count <= indices->size() / sizeof(uint32_t),
+                        "Invalid lookahead readback size");
         auto cpu = std::make_shared<std::vector<uint32_t>>(count);
-        auto& ocl = dynamic_cast<cldnn::ocl::ocl_stream&>(stream);
-        auto queue = ocl.get_cl_queue();
-        auto wait_list = cldnn::ocl::utils::get_cl_events({routed});
+        const auto wait_list = moe_otd::copy_dependencies(stream, {routed});
         cl::Event readback;
-        try {
-            ocl.get_usm_helper().enqueue_memcpy(queue, cpu->data(), indices->buffer_ptr(), count * sizeof(uint32_t),
-                                                false, &wait_list, &readback);
-            wait_list = {readback};
-            cl::Event complete;
-            queue.enqueueBarrierWithWaitList(&wait_list, &complete);
-            auto completed = std::make_shared<cldnn::ocl::ocl_event>(complete);
-            m_pending.emplace_back(completed, cpu);
-            return {indices, weights, completed, std::move(cpu)};
-        } catch (...) {
-            if (readback()) {
-                readback.wait();
-            }
-            throw;
+        const auto bytes = count * sizeof(uint32_t);
+        if (const auto* buffer = dynamic_cast<const cldnn::ocl::gpu_buffer*>(indices.get())) {
+            copy_queue.enqueueReadBuffer(buffer->get_buffer(), CL_FALSE, 0, bytes, cpu->data(), &wait_list, &readback);
+        } else {
+            const auto& usm = dynamic_cast<const cldnn::ocl::ocl_stream&>(stream).get_usm_helper();
+            usm.enqueue_memcpy(copy_queue, cpu->data(), indices->buffer_ptr(), bytes, false, &wait_list, &readback);
         }
+        readback.wait();
+        return {indices, weights, std::make_shared<cldnn::ocl::ocl_event>(readback), std::move(cpu)};
     }
-
-private:
-    std::deque<std::pair<cldnn::event::ptr, std::shared_ptr<std::vector<uint32_t>>>> m_pending;
 };
 
 #ifdef ENABLE_ONEDNN_FOR_GPU
@@ -91,7 +71,7 @@ public:
         validate();
     }
 
-    Result enqueue(const cldnn::memory::ptr& hidden, const cldnn::event::ptr& ready) {
+    Result enqueue(const cldnn::memory::ptr& hidden, const cldnn::event::ptr& ready, const cl::CommandQueue& copy_queue) {
         OPENVINO_ASSERT(hidden && ready && hidden->count() == m_input_layout.count() &&
                             hidden->get_layout().data_type == m_input_layout.data_type &&
                             !hidden->get_layout().data_padding,
@@ -110,7 +90,7 @@ public:
         }
         const auto routed = m_router(inputs, {m_weights, m_indices}, {projected});
         const auto top_k = m_router_instance->get_typed_desc<cldnn::moe_router_fused>()->_config.top_k;
-        return m_readback.read(*m_stream, m_indices, m_weights, routed, top_k);
+        return LookaheadReadback::read(*m_stream, m_indices, m_weights, routed, top_k, copy_queue);
     }
 
 private:
@@ -150,7 +130,6 @@ private:
     cldnn::memory::ptr m_logits;
     cldnn::memory::ptr m_weights;
     cldnn::memory::ptr m_indices;
-    LookaheadReadback m_readback;
 };
 #endif
 

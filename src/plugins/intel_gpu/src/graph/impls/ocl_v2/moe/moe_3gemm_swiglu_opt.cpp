@@ -2111,8 +2111,8 @@ public:
                         auto pending_memory = upload(pending_mask, 2);
                         auto dependencies = wave == 0 ? events : std::vector<event::ptr>{ret_event};
                         if (!partition->ready_pairs.empty() || (_has_shared_expert && wave == 0)) {
-                            if (!prefetcher.wait_for_uploads_on_shared_queue(partition->ready_events)) {
-                                dynamic_cast<cldnn::ocl::ocl_stream&>(stream).enqueue_external_barrier(partition->ready_events);
+                            for (const auto& ready : partition->ready_events) {
+                                ready->wait();
                             }
                             pass_a = true;
                             { ret_event = enqueue_pairs(dependencies, indices, ready_memory); }
@@ -2124,8 +2124,8 @@ public:
                             copy_events.push_back(demand_event);
                         }
                         if (!partition->inflight_pairs.empty() || !partition->missing_pairs.empty()) {
-                            if (!prefetcher.wait_for_uploads_on_shared_queue(copy_events)) {
-                                dynamic_cast<cldnn::ocl::ocl_stream&>(stream).enqueue_external_barrier(copy_events);
+                            for (const auto& copy : copy_events) {
+                                copy->wait();
                             }
                             pass_a = false;
                             { ret_event = enqueue_pairs(dependencies, indices, pending_memory); }
@@ -2260,8 +2260,8 @@ public:
                     if (pairs.empty()) {
                         return;
                     }
-                    if (!prefetcher.wait_for_uploads_on_shared_queue(uploads)) {
-                        dynamic_cast<cldnn::ocl::ocl_stream&>(stream).enqueue_external_barrier(uploads);
+                    for (const auto& upload : uploads) {
+                        upload->wait();
                     }
                     for (auto pair : pairs) {
                         const auto expert = wave_experts[pair];

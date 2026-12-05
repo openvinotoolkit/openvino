@@ -12,6 +12,10 @@
 #include "intel_gpu/runtime/execution_config.hpp"
 #include "intel_gpu/runtime/memory.hpp"
 
+namespace cl {
+class CommandQueue;
+}
+
 namespace cldnn {
 class engine;
 class stream;
@@ -34,13 +38,14 @@ struct PrefetchTask {
 
 class ExpertPrefetcher {
 public:
-    ExpertPrefetcher(cldnn::engine& engine, const cldnn::ExecutionConfig& config, std::shared_ptr<cldnn::stream> compute_stream = {});
+    ExpertPrefetcher(cldnn::engine& engine, const cldnn::ExecutionConfig& config);
+    ExpertPrefetcher(cldnn::engine& engine, cldnn::stream& compute_stream);
     ~ExpertPrefetcher();
-    bool wait_for_uploads_on_shared_queue(const std::vector<cldnn::event::ptr>& events) const;
     ExpertPrefetcher(const ExpertPrefetcher&) = delete;
     ExpertPrefetcher& operator=(const ExpertPrefetcher&) = delete;
 
     void bind(const std::shared_ptr<OffloadExpertWeightProvider>& provider);
+    const cl::CommandQueue& get_copy_queue() const;
     cldnn::event::ptr make_ready_event();
     void submit_prefetch(PrefetchTask task);
     cldnn::event::ptr demand_async(OffloadExpertWeightProvider& provider, const std::vector<uint32_t>& missing_ids);

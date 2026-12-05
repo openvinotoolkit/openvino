@@ -17,6 +17,7 @@
 #include "../expert_weight_providers.hpp"
 #include "impls/ocl_v2/primitive_ocl_base.hpp"
 #include "runtime/ocl/ocl_event.hpp"
+#include "runtime/ocl/ocl_memory.hpp"
 #include "runtime/ocl/ocl_stream.hpp"
 
 namespace ov::intel_gpu::ocl::moe {
@@ -123,7 +124,6 @@ struct ExpertPrefetcher::State {
         uint32_t layer = 0;
     };
     struct Worker {
-        cldnn::stream::ptr dma;
         moe_otd::LookaheadStagingPool staging;
         std::thread thread;
     };
@@ -132,16 +132,12 @@ struct ExpertPrefetcher::State {
         std::vector<cldnn::event::ptr> events;
     };
 
-    State(cldnn::engine& engine, const cldnn::ExecutionConfig& config, cldnn::stream::ptr compute_stream)
-        : context(dynamic_cast<cldnn::ocl::ocl_engine&>(engine).get_cl_context()) {
-        const auto* use_new_stream = std::getenv("MOE_LES_USE_NEW_STREAM");
+    State(cldnn::engine& engine, cldnn::stream& stream)
+        : context(dynamic_cast<cldnn::ocl::ocl_engine&>(engine).get_cl_context()),
+          compute_stream(stream),
+          copy_queue(moe_otd::create_copy_queue(stream)) {
         workers.resize(worker_count());
-        const bool use_dedicated_queue = use_new_stream != nullptr && std::string_view(use_new_stream) == "1";
-        shares_compute_queue = compute_stream && !use_dedicated_queue;
-        const auto* pipeline = std::getenv("MOE_LES_PIPELINE_UPLOADS");
-        pipeline_uploads = shares_compute_queue && pipeline != nullptr && std::string_view(pipeline) == "1";
         for (auto& worker : workers) {
-            worker.dma = shares_compute_queue ? compute_stream : moe_otd::create_copy_stream(engine, config);
             for (auto& chunk : worker.staging.chunks) {
                 chunk.memory = engine.allocate_memory(
                     cldnn::layout{cldnn::data_types::u8, cldnn::format::bfyx, {1, 1, 1, static_cast<int32_t>(moe_otd::LookaheadStagingPool::chunk_bytes)}},
@@ -163,14 +159,10 @@ struct ExpertPrefetcher::State {
 
     ~State() {
         stop_workers();
-        if (!shares_compute_queue) {
-            for (auto& worker : workers) {
-                try {
-                    worker.dma->finish();
-                } catch (const std::exception& exception) {
-                    GPU_DEBUG_INFO << "Lookahead DMA teardown failed: " << exception.what() << std::endl;
-                }
-            }
+        try {
+            copy_queue.finish();
+        } catch (const std::exception& exception) {
+            GPU_DEBUG_INFO << "Lookahead DMA teardown failed: " << exception.what() << std::endl;
         }
     }
 
@@ -464,14 +456,15 @@ struct ExpertPrefetcher::State {
                         OPENVINO_ASSERT(event_status(selected->load.last_use_event) == CL_COMPLETE, "Lookahead consumer event failed");
                         auto& source = *selected->binding;
                         OPENVINO_ASSERT(source.cache->start_load(selected->load), "Lookahead slot reservation is stale");
-                        auto events = moe_otd::fill_weights_memory_async(*worker.dma,
+                        auto events = moe_otd::fill_weights_memory_async(compute_stream,
                                                                          *source.reader,
                                                                          source.tensors,
                                                                          {selected->load.expert_id},
                                                                          {selected->load.slot},
                                                                          nullptr,
                                                                          &worker.staging,
-                                                                         pipeline_uploads);
+                                                                         pipeline_uploads,
+                                                                         &copy_queue);
                         if (pipeline_uploads) {
                             pending.push_back({*selected, std::move(events)});
                             running_job = false;
@@ -502,10 +495,19 @@ struct ExpertPrefetcher::State {
                                                 "Invalid lookahead prediction buffer");
                                 experts.resize(count);
                                 if (prediction->prediction_event_mem->get_allocation_type() == cldnn::allocation_type::usm_host) {
-                                    cldnn::mem_lock<uint32_t, cldnn::mem_lock_type::read> indices(prediction->prediction_event_mem, *worker.dma);
+                                    cldnn::mem_lock<uint32_t, cldnn::mem_lock_type::read> indices(prediction->prediction_event_mem, compute_stream);
                                     std::copy_n(indices.data(), count, experts.begin());
                                 } else {
-                                    prediction->prediction_event_mem->copy_to(*worker.dma, experts.data(), 0, 0, count * sizeof(uint32_t), true);
+                                    const auto& indices = *prediction->prediction_event_mem;
+                                    const auto bytes = count * sizeof(uint32_t);
+                                    cl::Event readback;
+                                    if (const auto* buffer = dynamic_cast<const cldnn::ocl::gpu_buffer*>(&indices)) {
+                                        copy_queue.enqueueReadBuffer(buffer->get_buffer(), CL_FALSE, 0, bytes, experts.data(), nullptr, &readback);
+                                    } else {
+                                        const auto& usm = dynamic_cast<const cldnn::ocl::ocl_stream&>(compute_stream).get_usm_helper();
+                                        usm.enqueue_memcpy(copy_queue, experts.data(), indices.buffer_ptr(), bytes, false, nullptr, &readback);
+                                    }
+                                    readback.wait();
                                 }
                             }
                         }
@@ -571,9 +573,10 @@ struct ExpertPrefetcher::State {
     }
 
     std::shared_ptr<Wakeup> wakeup = std::make_shared<Wakeup>();
-    bool shares_compute_queue = false;
-    bool pipeline_uploads = false;
+    static constexpr bool pipeline_uploads = false;
     cl::Context context;
+    cldnn::stream& compute_stream;
+    const cl::CommandQueue copy_queue;
     std::unordered_map<OffloadExpertWeightProvider*, std::shared_ptr<Binding>> bindings;
     std::deque<Job> demand;
     std::deque<Job> speculative;
@@ -593,19 +596,15 @@ struct ExpertPrefetcher::State {
     std::vector<Worker> workers;
 };
 
-ExpertPrefetcher::ExpertPrefetcher(cldnn::engine& engine, const cldnn::ExecutionConfig& config, cldnn::stream::ptr compute_stream)
-    : m_state(std::make_unique<State>(engine, config, std::move(compute_stream))) {}
+ExpertPrefetcher::ExpertPrefetcher(cldnn::engine& engine, [[maybe_unused]] const cldnn::ExecutionConfig& config)
+    : ExpertPrefetcher(engine, engine.get_service_stream()) {}
+
+ExpertPrefetcher::ExpertPrefetcher(cldnn::engine& engine, cldnn::stream& compute_stream) : m_state(std::make_unique<State>(engine, compute_stream)) {}
 
 ExpertPrefetcher::~ExpertPrefetcher() = default;
 
-bool ExpertPrefetcher::wait_for_uploads_on_shared_queue(const std::vector<cldnn::event::ptr>& events) const {
-    if (m_state->shares_compute_queue && !events.empty()) {
-        m_state->workers.front().dma->flush();
-        for (const auto& event : events) {
-            event->wait();
-        }
-    }
-    return m_state->shares_compute_queue;
+const cl::CommandQueue& ExpertPrefetcher::get_copy_queue() const {
+    return m_state->copy_queue;
 }
 
 void ExpertPrefetcher::bind(const std::shared_ptr<OffloadExpertWeightProvider>& provider) {

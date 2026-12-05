@@ -19,9 +19,15 @@
 #include "lru_cache.hpp"
 #include "openvino/util/parallel_io.hpp"
 
+namespace cl {
+class CommandQueue;
+class Event;
+}  // namespace cl
+
 namespace ov::intel_gpu::ocl::moe_otd {
 
-cldnn::stream::ptr create_copy_stream(cldnn::engine& engine, const cldnn::ExecutionConfig& config);
+cl::CommandQueue create_copy_queue(cldnn::stream& compute_stream);
+std::vector<cl::Event> copy_dependencies(cldnn::stream& producer, const std::vector<cldnn::event::ptr>& events);
 
 // Lightweight perf counters for OTD profiling.
 // Enabled by setting MOE_OTD_PERF_LOG=1 environment variable.
@@ -133,6 +139,7 @@ std::vector<cldnn::event::ptr> fill_weights_memory_async(cldnn::stream& transfer
                                                          const std::vector<size_t>& slots,
                                                          uint64_t* uploaded_bytes = nullptr,
                                                          LookaheadStagingPool* staging_pool = nullptr,
-                                                         bool defer_completion = false);
+                                                         bool defer_completion = false,
+                                                         const cl::CommandQueue* copy_queue = nullptr);
 
 }  // namespace ov::intel_gpu::ocl::moe_otd
