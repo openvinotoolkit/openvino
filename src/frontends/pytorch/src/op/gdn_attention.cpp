@@ -28,11 +28,11 @@ using namespace ov::op;
 
 namespace {
 
-Output<Node> to_type(const Output<Node>& t, const element::Type& et) {
+Output<Node> to_type(const NodeContext& context, const Output<Node>& t, const element::Type& et) {
     if (t.get_element_type() == et) {
         return t;
     }
-    return std::make_shared<v0::Convert>(t, et);
+    return context.mark_node(std::make_shared<v0::Convert>(t, et));
 }
 
 }  // namespace
@@ -80,48 +80,51 @@ OutputVector translate_gdn_attention(const NodeContext& context) {
     // Causal conv1d (depthwise) + SiLU.
     auto conv_state =
         make_tagged_parameter(context, prefix + "gdn_conv_state", rec_et, PartialShape{-1, conv_dim, kernel});
-    auto w3 = std::make_shared<v1::Reshape>(
-        to_type(conv_weight, rec_et),
+    auto w3 = context.mark_node(std::make_shared<v1::Reshape>(
+        to_type(context, conv_weight, rec_et),
         v0::Constant::create(element::i64, Shape{3}, std::vector<int64_t>{conv_dim, 1, kernel}),
-        false);
+        false));
     Output<Node> conv_bias;
     if (context.input_is_none(4)) {
         conv_bias = v0::Constant::create(rec_et, Shape{0}, std::vector<float>{});
     } else {
-        conv_bias = to_type(context.get_input(4), rec_et);
+        conv_bias = to_type(context, context.get_input(4), rec_et);
     }
-    auto conv = context.mark_node(std::make_shared<ov::op::internal::PagedCausalConv1D>(to_type(mixed_qkv, rec_et),
-                                                                                        conv_state,
-                                                                                        w3,
-                                                                                        conv_bias,
-                                                                                        subsequence_begins,
-                                                                                        block_indices,
-                                                                                        block_indices_begins,
-                                                                                        processed_tokens,
-                                                                                        cache_interval));
-    auto act = std::make_shared<v4::Swish>(conv);
+    auto conv =
+        context.mark_node(std::make_shared<ov::op::internal::PagedCausalConv1D>(to_type(context, mixed_qkv, rec_et),
+                                                                                conv_state,
+                                                                                w3,
+                                                                                conv_bias,
+                                                                                subsequence_begins,
+                                                                                block_indices,
+                                                                                block_indices_begins,
+                                                                                processed_tokens,
+                                                                                cache_interval));
+    auto act = context.mark_node(std::make_shared<v4::Swish>(conv));
 
     // Split [q | k | v] and give each its head layout.
     const int64_t key_dim = num_k_heads * head_k_dim;
     const int64_t value_dim = num_v_heads * head_v_dim;
-    auto split = std::make_shared<v1::VariadicSplit>(
+    auto split = context.mark_node(std::make_shared<v1::VariadicSplit>(
         act,
         v0::Constant::create(element::i64, Shape{}, {-1}),
-        v0::Constant::create(element::i64, Shape{3}, std::vector<int64_t>{key_dim, key_dim, value_dim}));
+        v0::Constant::create(element::i64, Shape{3}, std::vector<int64_t>{key_dim, key_dim, value_dim})));
     auto heads = [&](const Output<Node>& t, int64_t h, int64_t d) {
         auto shp = v0::Constant::create(element::i64, Shape{3}, std::vector<int64_t>{-1, h, d});
-        return to_type(std::make_shared<v1::Reshape>(t, shp, false), rec_et);
+        return to_type(context, context.mark_node(std::make_shared<v1::Reshape>(t, shp, false)), rec_et);
     };
     auto q = heads(split->output(0), num_k_heads, head_k_dim);
     auto k = heads(split->output(1), num_k_heads, head_k_dim);
     auto v = heads(split->output(2), num_v_heads, head_v_dim);
 
     // As vLLM's fused_gdn_gating; the kernel applies exp(gate) itself.
-    auto softplus =
-        std::make_shared<v4::SoftPlus>(std::make_shared<v1::Add>(to_type(a, rec_et), to_type(dt_bias, rec_et)));
-    auto decay = std::make_shared<v0::Negative>(std::make_shared<v0::Exp>(to_type(a_log, rec_et)));
-    auto gate = std::make_shared<v1::Multiply>(decay, softplus);
-    auto beta = std::make_shared<v0::Sigmoid>(to_type(b, rec_et));
+    auto dt =
+        context.mark_node(std::make_shared<v1::Add>(to_type(context, a, rec_et), to_type(context, dt_bias, rec_et)));
+    auto softplus = context.mark_node(std::make_shared<v4::SoftPlus>(dt));
+    auto a_exp = context.mark_node(std::make_shared<v0::Exp>(to_type(context, a_log, rec_et)));
+    auto decay = context.mark_node(std::make_shared<v0::Negative>(a_exp));
+    auto gate = context.mark_node(std::make_shared<v1::Multiply>(decay, softplus));
+    auto beta = context.mark_node(std::make_shared<v0::Sigmoid>(to_type(context, b, rec_et)));
 
     auto recurrent_state = make_tagged_parameter(context,
                                                  prefix + "gdn_recurrent_state",
@@ -141,7 +144,7 @@ OutputVector translate_gdn_attention(const NodeContext& context) {
                                                                                         /*use_qk_l2norm=*/true,
                                                                                         1e-6F,
                                                                                         1e-6F));
-    return {context.mark_node(to_type(gdn, data_et).get_node_shared_ptr())};
+    return {to_type(context, gdn, data_et)};
 }
 
 }  // namespace ov::frontend::pytorch::op::ext
