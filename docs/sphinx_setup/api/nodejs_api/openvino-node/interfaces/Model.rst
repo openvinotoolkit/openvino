@@ -9,6 +9,7 @@ Interface Model
        outputs: Output[];
        getFriendlyName(): string;
        getName(): string;
+       getOps(): Node[];
        getOutputShape(index): number[];
        getOutputSize(): number;
        getOutputElementType(index): string;
@@ -20,12 +21,18 @@ Interface Model
        output(name): Output;
        output(index): Output;
        setFriendlyName(name): void;
+       reshape(partialShape: PartialShape | string,
+               variablesShapes?: Record<string, PartialShape | string>): Model;
+       reshape(partialShapes: Map<number | string | Output, PartialShape | string>,
+               variablesShapes?: Record<string, PartialShape | string>): Model;
    }
 
 A user-defined model read by :ref:`Core.readModel <readModel>`.
+Use ``new ov.PartialShape(...)`` or a shape string to specify dynamic
+dimensions when reshaping.
 
 * **Defined in:**
-  `addon.ts:230 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L230>`__
+  `addon.ts:253 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L253>`__
 
 
 Properties
@@ -41,7 +48,7 @@ Properties
       inputs: Output[]
 
    -  **Defined in:**
-      `addon.ts:305 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L305>`__
+      `addon.ts:359 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L359>`__
 
 .. rubric:: outputs
 
@@ -53,7 +60,7 @@ Properties
       outputs: Output[]
 
    -  **Defined in:**
-      `addon.ts:309 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L309>`__
+      `addon.ts:363 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L363>`__
 
 
 Methods
@@ -73,7 +80,7 @@ Methods
    * **Returns:** :doc:`Model <Model>`
 
    * **Defined in:**
-     `addon.ts:234 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L234>`__
+     `addon.ts:262 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L262>`__
 
 
 .. rubric:: getFriendlyName
@@ -93,7 +100,7 @@ Methods
      A string with a friendly name of the model.
 
    * **Defined in:**
-     `addon.ts:240 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L240>`__
+     `addon.ts:268 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L268>`__
 
 
 .. rubric:: getName
@@ -111,7 +118,7 @@ Methods
      A string with the name of the model.
 
    * **Defined in:**
-     `addon.ts:245 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L245>`__
+     `addon.ts:273 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L273>`__
 
 
 .. rubric:: getOutputShape
@@ -127,7 +134,7 @@ Methods
    * **Returns:** number[]
 
    * **Defined in:**
-     `addon.ts:250 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L250>`__
+     `addon.ts:283 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L283>`__
 
 
 .. rubric:: getOutputSize
@@ -143,7 +150,7 @@ Methods
    * **Returns:** number[]
 
    * **Defined in:**
-     `addon.ts:254 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L254>`__
+     `addon.ts:287 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L287>`__
 
 .. rubric:: getOutputElementType
    :name: getOutputElementType
@@ -169,7 +176,7 @@ Methods
    * **Returns:** string
 
    * **Defined in:**
-     `addon.ts:259 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L259>`__
+     `addon.ts:292 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L292>`__
 
 
 .. rubric:: input
@@ -186,7 +193,7 @@ Methods
    * **Returns:**  :doc:`Output <Output>`
 
    * **Defined in:**
-     `addon.ts:264 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L264>`__
+     `addon.ts:297 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L297>`__
 
 
    .. code-block:: ts
@@ -208,7 +215,7 @@ Methods
    * **Returns:**  :doc:`Output <Output>`
 
    * **Defined in:**
-     `addon.ts:269 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L269>`__
+     `addon.ts:302 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L302>`__
 
 
    .. code-block:: ts
@@ -230,7 +237,7 @@ Methods
    * **Returns:**  :doc:`Output <Output>`
 
    * **Defined in:**
-     `addon.ts:274 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L274>`__
+     `addon.ts:307 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L307>`__
 
 
 .. rubric:: isDynamic
@@ -241,12 +248,12 @@ Methods
 
       isDynamic(): boolean
 
-   It returns true if any of the ops defined in the model contains a partial shape.
+   Returns true if any operation in the model has a dynamic shape.
 
    * **Returns:**  boolean
 
    * **Defined in:**
-     `addon.ts:279 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L279>`__
+     `addon.ts:312 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L312>`__
 
 
 .. rubric:: output
@@ -263,7 +270,7 @@ Methods
    * **Returns:**  :doc:`Output <Output>`
 
    * **Defined in:**
-     `addon.ts:284 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L284>`__
+     `addon.ts:317 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L317>`__
 
 
 .. rubric:: output
@@ -287,7 +294,7 @@ Methods
    * **Returns:**  :doc:`Output <Output>`
 
    * **Defined in:**
-     `addon.ts:289 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L289>`__
+     `addon.ts:322 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L322>`__
 
 
    .. code-block:: ts
@@ -307,7 +314,7 @@ Methods
    * **Returns:**  :doc:`Output <Output>`
 
    * **Defined in:**
-     `addon.ts:294 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L294>`__
+     `addon.ts:327 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L327>`__
 
 
 .. rubric:: setFriendlyName
@@ -330,4 +337,50 @@ Methods
    * **Returns:** void
 
    * **Defined in:**
-     `addon.ts:301 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L301>`__
+     `addon.ts:334 <https://github.com/openvinotoolkit/openvino/blob/master/src/bindings/js/node/lib/addon.ts#L334>`__
+
+
+.. rubric:: getOps
+
+.. code-block:: ts
+
+   getOps(): Node[];
+
+Returns the model's operations as :doc:`Node <./Node>` objects.
+The returned list is not guaranteed to be in topological order.
+
+* **Returns:** Node[]
+
+.. rubric:: reshape
+
+.. code-block:: ts
+
+   reshape(
+       partialShape: PartialShape | string,
+       variablesShapes?: Record<string, PartialShape | string>,
+   ): Model;
+
+Reshapes a single-input model in place. ``partialShape`` is a
+:doc:`PartialShape <./PartialShape>` or its string representation.
+
+.. code-block:: ts
+
+   reshape(
+       partialShapes: Map<number | string | Output, PartialShape | string>,
+       variablesShapes?: Record<string, PartialShape | string>,
+   ): Model;
+
+Reshapes selected inputs. Map keys may be input indices, input tensor names,
+or the model's :doc:`Output <./Output>` port objects. Values are partial shapes
+or shape strings. Use a JavaScript ``Map``, not a plain object.
+
+The optional ``variablesShapes`` object maps state variable identifiers to
+new shapes. Both overloads return the same model. Compile the model after
+reshaping; existing compiled models are not updated by this operation.
+
+* **Returns:** :doc:`Model <./Model>`
+
+.. code-block:: ts
+
+   model.reshape("[1,3,224,224]");
+   model.reshape(new Map([[model.input(0), "[1,3,112,112]"]]));

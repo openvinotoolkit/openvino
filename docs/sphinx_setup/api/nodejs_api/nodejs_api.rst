@@ -38,17 +38,29 @@ For more details, refer to the
 
 
 
-API Development
+API Reference
 #####################
 
-Get started with OpenVINO Node.js API development :doc:`here <./addon>`.
+The :doc:`addon reference <./addon>` describes the API contract defined by the
+package's TypeScript declarations:
 
-With OpenVINO 2024.4, the following methods have been introduced:
+- :doc:`Core <./openvino-node/interfaces/Core>` reads, compiles, and imports models.
+- :doc:`Model <./openvino-node/interfaces/Model>` exposes model ports, operations,
+  and reshaping.
+- :doc:`InferRequest <./openvino-node/interfaces/InferRequest>` supports synchronous
+  and asynchronous inference.
+- :doc:`AsyncInferQueue <./openvino-node/interfaces/AsyncInferQueue>` manages a pool
+  of inference requests with callbacks.
+- :doc:`Tensor <./openvino-node/interfaces/Tensor>` provides numeric and string data,
+  reshaping, and copying.
+- :doc:`PrePostProcessor <./openvino-node/interfaces/PrePostProcessor>` configures
+  input and output processing.
+- :doc:`Version <./openvino-node/interfaces/Version>` describes the runtime and
+  device plugin versions.
 
-- :ref:`Model.clone() <clone>`
-- :ref:`Model.getOutputElementType() <getOutputElementType>`
-- :ref:`CompiledModel.getProperty() <getProperty>`
-- :ref:`CompiledModel.setProperty() <setProperty>`
+For documentation build instructions, including how the Node.js reference is
+included, see the `documentation build guide
+<https://github.com/openvinotoolkit/openvino/blob/master/docs/documentation_build_instructions.md#nodejs-api-documentation>`__.
 
 
 Additional Resources
