@@ -1,6 +1,11 @@
 // Copyright (C) 2018-2026 Intel Corporation
+// Copyright (C) 2026 FUJITSU LIMITED
 // SPDX-License-Identifier: Apache-2.0
 //
+
+#include <limits>
+#include <utility>
+#include <vector>
 
 #include "custom/subgraph_tests/src/classes/moe.hpp"
 #include "utils/cpu_test_utils.hpp"
@@ -27,9 +32,48 @@ const std::vector<MoeTestShapeParams> moe_params_smoke = {
 };
 
 
-std::vector<ov::AnyMap> generate_additional_config() {
-    std::vector<ov::AnyMap> additional_config = {{{ov::hint::dynamic_quantization_group_size.name(), std::numeric_limits<uint64_t>::max()}}};
-    return additional_config;
+std::vector<ov::AnyMap> generate_f32_config() {
+    return {{{ov::hint::dynamic_quantization_group_size.name(), std::numeric_limits<uint64_t>::max()},
+             {ov::hint::inference_precision.name(), ov::element::f32}}};
+}
+
+std::vector<ov::AnyMap> generate_f16_config() {
+    return {{{ov::hint::dynamic_quantization_group_size.name(), std::numeric_limits<uint64_t>::max()},
+             {ov::hint::inference_precision.name(), ov::element::f16}}};
+}
+
+const std::vector<std::pair<ov::element::Type, int>> weights_precision_and_group_size = {
+    {ov::element::i8, -1},
+    {ov::element::i4, -1},
+    {ov::element::i4, 32},
+    {ov::element::i4, 64},
+};
+
+std::vector<MoeCompressedWeightsTestParams> compressed_weights_params(const std::vector<MoEType>& types,
+                                                                      MoEActivationType activation_type,
+                                                                      const std::vector<ov::AnyMap>& configs) {
+    std::vector<MoeCompressedWeightsTestParams> params;
+    for (const auto& shape_params : moe_params_smoke) {
+        for (const auto moe_type : types) {
+            for (const auto& [weights_precision, group_size] : weights_precision_and_group_size) {
+                for (const auto& config : configs) {
+                    params.emplace_back(shape_params,
+                                        moe_type,
+                                        activation_type,
+                                        weights_precision,
+                                        ov::element::f32,                           // decompression precision
+                                        ov::element::f32,                           // scale precision
+                                        ov::test::utils::DecompressionType::full,   // decompression multiply type
+                                        ov::test::utils::DecompressionType::empty,  // decompression subtract type
+                                        false,                                      // reshape on decompression
+                                        group_size,                                 // decompression group size
+                                        config,
+                                        true);  // use_matmul_decompression_impl
+                }
+            }
+        }
+    }
+    return params;
 }
 }  // namespace
 
@@ -38,7 +82,7 @@ INSTANTIATE_TEST_SUITE_P(smoke_MoESubgraph_basic,
                          ::testing::Combine(::testing::ValuesIn(moe_params_smoke),
                                             ::testing::ValuesIn(moe_types),
                                             ::testing::Values(MoEActivationType::SWISH),
-                                            ::testing::ValuesIn(generate_additional_config())),
+                                            ::testing::ValuesIn(generate_f32_config())),
                          MoESubgraphTest::getTestCaseName);
 
 INSTANTIATE_TEST_SUITE_P(smoke_MoESubgraph_3gemm_gelu,
@@ -46,42 +90,35 @@ INSTANTIATE_TEST_SUITE_P(smoke_MoESubgraph_3gemm_gelu,
                          ::testing::Combine(::testing::ValuesIn(moe_params_smoke),
                                             ::testing::Values(MoEType::MoE3GeMM),
                                             ::testing::Values(MoEActivationType::GELU),
-                                            ::testing::ValuesIn(generate_additional_config())),
+                                            ::testing::ValuesIn(generate_f32_config())),
                          MoESubgraphTest::getTestCaseName);
-
-const std::vector<ov::test::ElementType> decompression_precisions = {ov::element::f32};
-const std::vector<ov::test::ElementType> weights_precisions = {ov::element::i8, ov::element::i4};
 
 INSTANTIATE_TEST_SUITE_P(smoke_MoeCompressedWeights,
                          MoECompressedWeightsSubgraphTest,
-                         ::testing::Combine(::testing::ValuesIn(moe_params_smoke),
-                                            ::testing::ValuesIn(moe_types),
-                                            ::testing::Values(MoEActivationType::SWISH),
-                                            ::testing::ValuesIn(weights_precisions),
-                                            ::testing::ValuesIn(decompression_precisions),
-                                            ::testing::Values(ov::element::f32),
-                                            ::testing::Values(ov::test::utils::DecompressionType::full),
-                                            ::testing::Values(ov::test::utils::DecompressionType::empty),
-                                            ::testing::Values(false),  // reshape on decompression
-                                            ::testing::Values(-1),     // decompression group size
-                                            ::testing::ValuesIn(generate_additional_config()),
-                                            ::testing::Values(true)),  // use_matmul_decompression_impl
+                         ::testing::ValuesIn(compressed_weights_params(moe_types,
+                                                                       MoEActivationType::SWISH,
+                                                                       generate_f32_config())),
                          MoECompressedWeightsSubgraphTest::getTestCaseName);
 
 INSTANTIATE_TEST_SUITE_P(smoke_MoeCompressedWeights_3gemm_gelu,
                          MoECompressedWeightsSubgraphTest,
-                         ::testing::Combine(::testing::ValuesIn(moe_params_smoke),
-                                            ::testing::Values(MoEType::MoE3GeMM),
-                                            ::testing::Values(MoEActivationType::GELU),
-                                            ::testing::ValuesIn(weights_precisions),
-                                            ::testing::ValuesIn(decompression_precisions),
-                                            ::testing::Values(ov::element::f32),
-                                            ::testing::Values(ov::test::utils::DecompressionType::full),
-                                            ::testing::Values(ov::test::utils::DecompressionType::empty),
-                                            ::testing::Values(false),  // reshape on decompression
-                                            ::testing::Values(-1),
-                                            ::testing::ValuesIn(generate_additional_config()),
-                                            ::testing::Values(true)),  // use_matmul_decompression_impl
+                         ::testing::ValuesIn(compressed_weights_params({MoEType::MoE3GeMM},
+                                                                       MoEActivationType::GELU,
+                                                                       generate_f32_config())),
+                         MoECompressedWeightsSubgraphTest::getTestCaseName);
+
+INSTANTIATE_TEST_SUITE_P(smoke_MoeCompressedWeights_f16,
+                         MoECompressedWeightsSubgraphTest,
+                         ::testing::ValuesIn(compressed_weights_params(moe_types,
+                                                                       MoEActivationType::SWISH,
+                                                                       generate_f16_config())),
+                         MoECompressedWeightsSubgraphTest::getTestCaseName);
+
+INSTANTIATE_TEST_SUITE_P(smoke_MoeCompressedWeights_3gemm_gelu_f16,
+                         MoECompressedWeightsSubgraphTest,
+                         ::testing::ValuesIn(compressed_weights_params({MoEType::MoE3GeMM},
+                                                                       MoEActivationType::GELU,
+                                                                       generate_f16_config())),
                          MoECompressedWeightsSubgraphTest::getTestCaseName);
 
 }  // namespace test

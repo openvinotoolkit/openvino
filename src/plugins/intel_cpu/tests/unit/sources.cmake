@@ -238,7 +238,7 @@ set(CPU_UNIT_TESTS_MLAS_SRCS
 )
 
 set(CPU_UNIT_TESTS_KLEIDIAI_SRCS
-    ${CMAKE_CURRENT_LIST_DIR}/nodes/executors/kleidiai/kleidiai_int8_ukernel_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/nodes/executors/kleidiai/kai_kernel_test.cpp
 )
 
 set(CPU_UNIT_TESTS_CHECK_SOURCES_EXCLUDE_FILES)
@@ -253,6 +253,7 @@ if(AARCH64)
 else()
     list(APPEND CPU_UNIT_TESTS_CHECK_SOURCES_EXCLUDE_FILES ${CPU_UNIT_TESTS_AARCH64_SRCS})
 endif()
+
 
 if(X86_64)
     list(APPEND CPU_UNIT_TESTS_SRCS ${CPU_UNIT_TESTS_X64_SRCS})

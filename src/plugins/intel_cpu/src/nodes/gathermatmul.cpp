@@ -148,6 +148,19 @@ bool GatherMatmul::isSupportedCompressedOperation([[maybe_unused]] const std::sh
         if (config.fcDynamicQuantizationGroupSize != std::numeric_limits<uint64_t>::max()) {
             return false;
         }
+        // KleidiAI reads every [N, K] row of 4-bit weights from a byte boundary, while OpenVINO stores them back to
+        // back, so an odd IC keeps the weights on the floating-point path.
+        if (op->get_input_element_type(WEIGHTS).bitwidth() == 4 && IC % 2 != 0) {
+            return false;
+        }
+        // KleidiAI has per-channel kernels, and group-wise kernels only for i4 with groups that are multiples of 32.
+        // Other groupings keep the weights on the floating-point path.
+        const bool isChannelWise = group_size == IC;
+        const bool isGroupWise =
+            op->get_input_element_type(WEIGHTS) == ov::element::i4 && IC % group_size == 0 && group_size % 32 == 0;
+        if (!isChannelWise && !isGroupWise) {
+            return false;
+        }
         // supports only symmetric quantization, only scales should be present.
         if (op->get_input_size() > WEIGHT_SCALES &&
             op->input(WEIGHT_SCALES).get_element_type() == ov::element::dynamic) {
@@ -181,7 +194,12 @@ ov::element::TypeVector GatherMatmul::getSupportedCompressedActivationsTypes() {
     using ov::element::Type_t;
     // @todo enable for bf16 as well
     // after EnforceInferencePrecision is replaced with ConvertPrecision
+#if defined(OV_CPU_WITH_KLEIDIAI)
+    // f16 activations run on the KleidiAI f16 kernels
+    return {Type_t::f32, Type_t::f16};
+#else
     return {Type_t::f32};
+#endif
 }
 
 GatherMatmul::GatherMatmul(const std::shared_ptr<ov::Node>& op, const GraphContext::CPtr& context)
