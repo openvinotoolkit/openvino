@@ -409,14 +409,17 @@ TEST_F(TransformationTestsF, FuseMOECompressedSharedExpertWithSigmoidGating) {
         auto scale_down = op::v0::Constant::create(element::f16, Shape{128, 2048, 6}, {0.01f});
         auto zp_down = op::v0::Constant::create(element::u4, Shape{128, 2048, 6}, {0});
 
-        auto sh_gate_decompressed = create_decompression_chain(
-            element::u4, {768, 16, 128}, {768, 16, 1}, {768, 16, 1}, {768, 2048}, 2.0f, 1.0f, 0.02f);
-        auto sh_up_decompressed = create_decompression_chain(
-            element::u4, {768, 16, 128}, {768, 16, 1}, {768, 16, 1}, {768, 2048}, 2.0f, 1.0f, 0.02f);
-        auto sh_down_decompressed = create_decompression_chain(
-            element::u4, {2048, 6, 128}, {2048, 6, 1}, {2048, 6, 1}, {2048, 768}, 2.0f, 1.0f, 0.02f);
+        auto sh_gate_wei = op::v0::Constant::create(element::u4, Shape{1, 768, 16, 128}, {2});
+        auto sh_gate_scale = op::v0::Constant::create(element::f16, Shape{1, 768, 16, 1}, {0.02f});
+        auto sh_gate_zp = op::v0::Constant::create(element::u4, Shape{1, 768, 16, 1}, {1});
+        auto sh_up_wei = op::v0::Constant::create(element::u4, Shape{1, 768, 16, 128}, {2});
+        auto sh_up_scale = op::v0::Constant::create(element::f16, Shape{1, 768, 16, 1}, {0.02f});
+        auto sh_up_zp = op::v0::Constant::create(element::u4, Shape{1, 768, 16, 1}, {1});
+        auto sh_down_wei = op::v0::Constant::create(element::u4, Shape{1, 2048, 6, 128}, {2});
+        auto sh_down_scale = op::v0::Constant::create(element::f16, Shape{1, 2048, 6, 1}, {0.02f});
+        auto sh_down_zp = op::v0::Constant::create(element::u4, Shape{1, 2048, 6, 1}, {1});
 
-        auto gate_gate_wei = std::make_shared<ov::op::v0::Constant>(element::f32, Shape{2048, 1}, std::vector<float>(2048, 1.0f));
+        auto gate_gate_wei = op::v0::Constant::create(element::f16, Shape{2048}, {1.0f});
 
         ov::op::internal::MOECompressed::Config config;
         config.expert_type = ov::op::internal::MOE::Expert_type::GEMM3_SWIGLU;
@@ -424,18 +427,226 @@ TEST_F(TransformationTestsF, FuseMOECompressedSharedExpertWithSigmoidGating) {
         config.hidden_size = 2048;
         config.inter_size = 768;
         config.num_expert = 128;
+        config.num_shared_expert = 1;
         config.group_size = 128;
         config.top_k = 8;
         config.out_type = ov::element::f32;
         auto moe_expected = std::make_shared<ov::op::internal::MOECompressed>(
-            ov::OutputVector{hidden_states, routing_weights, routing_idx,
-                             wei_gate, scale_gate, zp_gate, wei_up, scale_up, zp_up,
-                             wei_down, scale_down, zp_down,
-                             sh_gate_decompressed, sh_up_decompressed, sh_down_decompressed,
-                             gate_gate_wei}, config);
+            ov::OutputVector{hidden_states, routing_weights, routing_idx, wei_gate,      scale_gate,  zp_gate,       wei_up,     scale_up,
+                             zp_up,         wei_down,        scale_down,  zp_down,       sh_gate_wei, sh_gate_scale, sh_gate_zp, sh_up_wei,
+                             sh_up_scale,   sh_up_zp,        sh_down_wei, sh_down_scale, sh_down_zp,  gate_gate_wei},
+            config);
 
         model_ref = std::make_shared<ov::Model>(moe_expected, ov::ParameterVector{hidden_states, routing_weights, routing_idx});
     }
+}
+
+// MOECompressed followed by Convert + Reshape (as produced by MoeOpFusion) and a quantized scalar gate
+TEST_F(TransformationTestsF, FuseMOECompressedSharedExpertThroughConvertReshape) {
+    disable_rt_info_check();
+    {
+        auto hidden_states = std::make_shared<ov::op::v0::Parameter>(element::f32, Shape{1, 8, 512});
+        auto routing_weights = std::make_shared<ov::op::v0::Parameter>(element::f16, Shape{8, 2});
+        auto routing_idx = std::make_shared<ov::op::v0::Parameter>(element::i32, Shape{8, 2});
+
+        auto wei_gate = op::v0::Constant::create(element::u4, Shape{4, 256, 4, 128}, {1});
+        auto scale_gate = op::v0::Constant::create(element::f16, Shape{4, 256, 4, 1}, {0.01f});
+        auto zp_gate = op::v0::Constant::create(element::u4, Shape{4, 256, 4, 1}, {0});
+        auto wei_up = op::v0::Constant::create(element::u4, Shape{4, 256, 4, 128}, {1});
+        auto scale_up = op::v0::Constant::create(element::f16, Shape{4, 256, 4, 1}, {0.01f});
+        auto zp_up = op::v0::Constant::create(element::u4, Shape{4, 256, 4, 1}, {0});
+        auto wei_down = op::v0::Constant::create(element::u4, Shape{4, 512, 2, 128}, {1});
+        auto scale_down = op::v0::Constant::create(element::f16, Shape{4, 512, 2, 1}, {0.01f});
+        auto zp_down = op::v0::Constant::create(element::u4, Shape{4, 512, 2, 1}, {0});
+
+        ov::op::internal::MOECompressed::Config config;
+        config.expert_type = ov::op::internal::MOE::Expert_type::GEMM3_SWIGLU;
+        config.has_zp = true;
+        config.hidden_size = 512;
+        config.inter_size = 256;
+        config.num_expert = 4;
+        config.group_size = 128;
+        config.top_k = 2;
+        config.out_type = ov::element::f16;
+        auto moe = std::make_shared<ov::op::internal::MOECompressed>(ov::OutputVector{hidden_states,
+                                                                                      routing_weights,
+                                                                                      routing_idx,
+                                                                                      wei_gate,
+                                                                                      scale_gate,
+                                                                                      zp_gate,
+                                                                                      wei_up,
+                                                                                      scale_up,
+                                                                                      zp_up,
+                                                                                      wei_down,
+                                                                                      scale_down,
+                                                                                      zp_down},
+                                                                     config);
+        auto moe_convert = std::make_shared<ov::op::v0::Convert>(moe, element::f32);
+        auto reshape_const_moe = op::v0::Constant::create(element::i64, Shape{2}, {-1, 512});
+        auto moe_reshaped = std::make_shared<ov::op::v1::Reshape>(moe_convert, reshape_const_moe, false);
+
+        auto reshape_const_hs = op::v0::Constant::create(element::i64, Shape{2}, {8, 512});
+        auto hidden_states_reshaped = std::make_shared<ov::op::v1::Reshape>(hidden_states, reshape_const_hs, false);
+
+        auto sh_gate_decompressed = create_decompression_chain(element::u4, {256, 4, 128}, {256, 4, 1}, {256, 4, 1}, {256, 512}, 2.0f, 1.0f, 0.02f);
+        auto sh_up_decompressed = create_decompression_chain(element::u4, {256, 4, 128}, {256, 4, 1}, {256, 4, 1}, {256, 512}, 2.0f, 1.0f, 0.02f);
+        auto sh_down_decompressed = create_decompression_chain(element::u4, {512, 2, 128}, {512, 2, 1}, {512, 2, 1}, {512, 256}, 2.0f, 1.0f, 0.02f);
+
+        auto shared_gate_m = std::make_shared<ov::op::v0::MatMul>(hidden_states_reshaped, sh_gate_decompressed, false, true);
+        auto shared_swish_m = std::make_shared<ov::op::v4::Swish>(shared_gate_m);
+        auto shared_up_m = std::make_shared<ov::op::v0::MatMul>(hidden_states_reshaped, sh_up_decompressed, false, true);
+        auto shared_mul_m = std::make_shared<ov::op::v1::Multiply>(shared_swish_m, shared_up_m);
+        auto shared_down_m = std::make_shared<ov::op::v0::MatMul>(shared_mul_m, sh_down_decompressed, false, true);
+
+        // Quantized scalar gate: u4 [1, 4, 128] -> [1, 512]
+        auto gate_gate_decompressed = create_decompression_chain(element::u4, {1, 4, 128}, {1, 4, 1}, {1, 4, 1}, {1, 512}, 2.0f, 1.0f, 0.02f);
+        auto gate_gate_mm = std::make_shared<ov::op::v0::MatMul>(hidden_states_reshaped, gate_gate_decompressed, false, true);
+        auto gate_sigmoid = std::make_shared<ov::op::v0::Sigmoid>(gate_gate_mm);
+        auto shared_gated = std::make_shared<ov::op::v1::Multiply>(gate_sigmoid, shared_down_m);
+        auto add_m = std::make_shared<ov::op::v1::Add>(moe_reshaped, shared_gated);
+
+        model = std::make_shared<ov::Model>(add_m, ov::ParameterVector{hidden_states, routing_weights, routing_idx});
+        manager.register_pass<FuseMOESharedExpert>();
+    }
+    {
+        auto hidden_states = std::make_shared<ov::op::v0::Parameter>(element::f32, Shape{1, 8, 512});
+        auto routing_weights = std::make_shared<ov::op::v0::Parameter>(element::f16, Shape{8, 2});
+        auto routing_idx = std::make_shared<ov::op::v0::Parameter>(element::i32, Shape{8, 2});
+
+        auto wei_gate = op::v0::Constant::create(element::u4, Shape{4, 256, 4, 128}, {1});
+        auto scale_gate = op::v0::Constant::create(element::f16, Shape{4, 256, 4, 1}, {0.01f});
+        auto zp_gate = op::v0::Constant::create(element::u4, Shape{4, 256, 4, 1}, {0});
+        auto wei_up = op::v0::Constant::create(element::u4, Shape{4, 256, 4, 128}, {1});
+        auto scale_up = op::v0::Constant::create(element::f16, Shape{4, 256, 4, 1}, {0.01f});
+        auto zp_up = op::v0::Constant::create(element::u4, Shape{4, 256, 4, 1}, {0});
+        auto wei_down = op::v0::Constant::create(element::u4, Shape{4, 512, 2, 128}, {1});
+        auto scale_down = op::v0::Constant::create(element::f16, Shape{4, 512, 2, 1}, {0.01f});
+        auto zp_down = op::v0::Constant::create(element::u4, Shape{4, 512, 2, 1}, {0});
+
+        auto sh_gate_wei = op::v0::Constant::create(element::u4, Shape{1, 256, 4, 128}, {2});
+        auto sh_gate_scale = op::v0::Constant::create(element::f16, Shape{1, 256, 4, 1}, {0.02f});
+        auto sh_gate_zp = op::v0::Constant::create(element::u4, Shape{1, 256, 4, 1}, {1});
+        auto sh_up_wei = op::v0::Constant::create(element::u4, Shape{1, 256, 4, 128}, {2});
+        auto sh_up_scale = op::v0::Constant::create(element::f16, Shape{1, 256, 4, 1}, {0.02f});
+        auto sh_up_zp = op::v0::Constant::create(element::u4, Shape{1, 256, 4, 1}, {1});
+        auto sh_down_wei = op::v0::Constant::create(element::u4, Shape{1, 512, 2, 128}, {2});
+        auto sh_down_scale = op::v0::Constant::create(element::f16, Shape{1, 512, 2, 1}, {0.02f});
+        auto sh_down_zp = op::v0::Constant::create(element::u4, Shape{1, 512, 2, 1}, {1});
+
+        // (2 - 1) * 0.02
+        auto gate_gate_wei = op::v0::Constant::create(element::f16, Shape{512}, {0.02f});
+
+        ov::op::internal::MOECompressed::Config config;
+        config.expert_type = ov::op::internal::MOE::Expert_type::GEMM3_SWIGLU;
+        config.has_zp = true;
+        config.hidden_size = 512;
+        config.inter_size = 256;
+        config.num_expert = 4;
+        config.num_shared_expert = 1;
+        config.group_size = 128;
+        config.top_k = 2;
+        config.out_type = ov::element::f16;
+        auto moe_expected = std::make_shared<ov::op::internal::MOECompressed>(
+            ov::OutputVector{hidden_states, routing_weights, routing_idx, wei_gate,      scale_gate,  zp_gate,       wei_up,     scale_up,
+                             zp_up,         wei_down,        scale_down,  zp_down,       sh_gate_wei, sh_gate_scale, sh_gate_zp, sh_up_wei,
+                             sh_up_scale,   sh_up_zp,        sh_down_wei, sh_down_scale, sh_down_zp,  gate_gate_wei},
+            config);
+        auto moe_convert = std::make_shared<ov::op::v0::Convert>(moe_expected, element::f32);
+        auto reshape_const_moe = op::v0::Constant::create(element::i64, Shape{2}, {-1, 512});
+        auto moe_reshaped = std::make_shared<ov::op::v1::Reshape>(moe_convert, reshape_const_moe, false);
+
+        model_ref = std::make_shared<ov::Model>(moe_reshaped, ov::ParameterVector{hidden_states, routing_weights, routing_idx});
+    }
+}
+
+// The kernels cannot run a shared expert without the sigmoid gate: it must not be fused.
+TEST_F(TransformationTestsF, FuseMOECompressedSharedExpertWithoutGatingNotFused) {
+    disable_rt_info_check();
+    auto hidden_states = std::make_shared<ov::op::v0::Parameter>(element::f32, Shape{8, 512});
+    auto routing_weights = std::make_shared<ov::op::v0::Parameter>(element::f16, Shape{8, 2});
+    auto routing_idx = std::make_shared<ov::op::v0::Parameter>(element::i32, Shape{8, 2});
+
+    auto wei_gate = op::v0::Constant::create(element::u4, Shape{4, 256, 4, 128}, {1});
+    auto scale_gate = op::v0::Constant::create(element::f16, Shape{4, 256, 4, 1}, {0.01f});
+    auto zp_gate = op::v0::Constant::create(element::u4, Shape{4, 256, 4, 1}, {0});
+    auto wei_up = op::v0::Constant::create(element::u4, Shape{4, 256, 4, 128}, {1});
+    auto scale_up = op::v0::Constant::create(element::f16, Shape{4, 256, 4, 1}, {0.01f});
+    auto zp_up = op::v0::Constant::create(element::u4, Shape{4, 256, 4, 1}, {0});
+    auto wei_down = op::v0::Constant::create(element::u4, Shape{4, 512, 2, 128}, {1});
+    auto scale_down = op::v0::Constant::create(element::f16, Shape{4, 512, 2, 1}, {0.01f});
+    auto zp_down = op::v0::Constant::create(element::u4, Shape{4, 512, 2, 1}, {0});
+
+    ov::op::internal::MOECompressed::Config config;
+    config.expert_type = ov::op::internal::MOE::Expert_type::GEMM3_SWIGLU;
+    config.has_zp = true;
+    config.hidden_size = 512;
+    config.inter_size = 256;
+    config.num_expert = 4;
+    config.group_size = 128;
+    config.top_k = 2;
+    config.out_type = ov::element::f32;
+    auto moe = std::make_shared<ov::op::internal::MOECompressed>(
+        ov::OutputVector{hidden_states, routing_weights, routing_idx, wei_gate, scale_gate, zp_gate, wei_up, scale_up, zp_up, wei_down, scale_down, zp_down},
+        config);
+
+    auto sh_gate_decompressed = create_decompression_chain(element::u4, {256, 4, 128}, {256, 4, 1}, {256, 4, 1}, {256, 512}, 2.0f, 1.0f, 0.02f);
+    auto sh_up_decompressed = create_decompression_chain(element::u4, {256, 4, 128}, {256, 4, 1}, {256, 4, 1}, {256, 512}, 2.0f, 1.0f, 0.02f);
+    auto sh_down_decompressed = create_decompression_chain(element::u4, {512, 2, 128}, {512, 2, 1}, {512, 2, 1}, {512, 256}, 2.0f, 1.0f, 0.02f);
+    auto shared_gate_m = std::make_shared<ov::op::v0::MatMul>(hidden_states, sh_gate_decompressed, false, true);
+    auto shared_swish_m = std::make_shared<ov::op::v4::Swish>(shared_gate_m);
+    auto shared_up_m = std::make_shared<ov::op::v0::MatMul>(hidden_states, sh_up_decompressed, false, true);
+    auto shared_mul_m = std::make_shared<ov::op::v1::Multiply>(shared_swish_m, shared_up_m);
+    auto shared_down_m = std::make_shared<ov::op::v0::MatMul>(shared_mul_m, sh_down_decompressed, false, true);
+    auto add_m = std::make_shared<ov::op::v1::Add>(moe, shared_down_m);
+
+    model = std::make_shared<ov::Model>(add_m, ov::ParameterVector{hidden_states, routing_weights, routing_idx});
+    manager.register_pass<FuseMOESharedExpert>();
+}
+
+// The shared expert reads a different tensor than the routed experts: it must not be fused.
+TEST_F(TransformationTestsF, FuseMOECompressedSharedExpertDifferentHiddenStates) {
+    disable_rt_info_check();
+    auto hidden_states = std::make_shared<ov::op::v0::Parameter>(element::f16, Shape{8, 512});
+    auto other_hidden_states = std::make_shared<ov::op::v0::Parameter>(element::f32, Shape{8, 512});
+    auto routing_weights = std::make_shared<ov::op::v0::Parameter>(element::f16, Shape{8, 2});
+    auto routing_idx = std::make_shared<ov::op::v0::Parameter>(element::i32, Shape{8, 2});
+
+    auto wei_gate = op::v0::Constant::create(element::u4, Shape{4, 256, 4, 128}, {1});
+    auto scale_gate = op::v0::Constant::create(element::f16, Shape{4, 256, 4, 1}, {0.01f});
+    auto zp_gate = op::v0::Constant::create(element::u4, Shape{4, 256, 4, 1}, {0});
+    auto wei_up = op::v0::Constant::create(element::u4, Shape{4, 256, 4, 128}, {1});
+    auto scale_up = op::v0::Constant::create(element::f16, Shape{4, 256, 4, 1}, {0.01f});
+    auto zp_up = op::v0::Constant::create(element::u4, Shape{4, 256, 4, 1}, {0});
+    auto wei_down = op::v0::Constant::create(element::u4, Shape{4, 512, 2, 128}, {1});
+    auto scale_down = op::v0::Constant::create(element::f16, Shape{4, 512, 2, 1}, {0.01f});
+    auto zp_down = op::v0::Constant::create(element::u4, Shape{4, 512, 2, 1}, {0});
+
+    ov::op::internal::MOECompressed::Config config;
+    config.expert_type = ov::op::internal::MOE::Expert_type::GEMM3_SWIGLU;
+    config.has_zp = true;
+    config.hidden_size = 512;
+    config.inter_size = 256;
+    config.num_expert = 4;
+    config.group_size = 128;
+    config.top_k = 2;
+    config.out_type = ov::element::f16;
+    auto moe = std::make_shared<ov::op::internal::MOECompressed>(
+        ov::OutputVector{hidden_states, routing_weights, routing_idx, wei_gate, scale_gate, zp_gate, wei_up, scale_up, zp_up, wei_down, scale_down, zp_down},
+        config);
+
+    auto sh_gate_decompressed = create_decompression_chain(element::u4, {256, 4, 128}, {256, 4, 1}, {256, 4, 1}, {256, 512}, 2.0f, 1.0f, 0.02f);
+    auto sh_up_decompressed = create_decompression_chain(element::u4, {256, 4, 128}, {256, 4, 1}, {256, 4, 1}, {256, 512}, 2.0f, 1.0f, 0.02f);
+    auto sh_down_decompressed = create_decompression_chain(element::u4, {512, 2, 128}, {512, 2, 1}, {512, 2, 1}, {512, 256}, 2.0f, 1.0f, 0.02f);
+    auto shared_gate_m = std::make_shared<ov::op::v0::MatMul>(other_hidden_states, sh_gate_decompressed, false, true);
+    auto shared_swish_m = std::make_shared<ov::op::v4::Swish>(shared_gate_m);
+    auto shared_up_m = std::make_shared<ov::op::v0::MatMul>(other_hidden_states, sh_up_decompressed, false, true);
+    auto shared_mul_m = std::make_shared<ov::op::v1::Multiply>(shared_swish_m, shared_up_m);
+    auto shared_down_m = std::make_shared<ov::op::v0::MatMul>(shared_mul_m, sh_down_decompressed, false, true);
+    auto moe_f32 = std::make_shared<ov::op::v0::Convert>(moe, element::f32);
+    auto add_m = std::make_shared<ov::op::v1::Add>(moe_f32, shared_down_m);
+
+    model = std::make_shared<ov::Model>(add_m, ov::ParameterVector{hidden_states, other_hidden_states, routing_weights, routing_idx});
+    manager.register_pass<FuseMOESharedExpert>();
 }
 
 }  // namespace intel_gpu
