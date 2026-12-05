@@ -3,6 +3,8 @@
 
 from sys import platform
 
+import numpy as np
+import openvino as ov
 import pytest
 import torch
 
@@ -162,3 +164,91 @@ class TestFFT(PytorchLayerTest):
         m = aten_fft(op, s, dim, norm, in_complex)
         self._test(m, aten_name, ie_device,
                    precision, ir_version, trace_model=True, dynamic_shapes=False, custom_eps=1e-3)
+
+
+@pytest.mark.nightly
+@pytest.mark.precommit_torch_export
+@pytest.mark.parametrize("norm", ["backward", "ortho", "forward"])
+class TestFFTC2R(PytorchLayerTest):
+    def setup_method(self):
+        self._reset_random_state()
+
+    @staticmethod
+    def _decompose(model, x, dynamic_shapes=None):
+        exported = torch.export.export(model, (x,), dynamic_shapes=dynamic_shapes).run_decompositions()
+        op = torch.ops.aten._fft_c2r.default
+        assert any(node.op == "call_function" and node.target == op for node in exported.graph.nodes), exported.graph
+        return exported
+
+    @staticmethod
+    def _compare(compiled, model, x):
+        np.testing.assert_allclose(compiled([x.numpy()])[0], model(x).numpy(), atol=1e-5, rtol=1e-5)
+
+    @pytest.mark.parametrize("op,size,dim", [
+        (torch.fft.irfft, None, -1),
+        (torch.fft.irfft, 6, 1),
+        (torch.fft.irfft, 5, 0),
+        (torch.fft.irfft, 5, -1),
+        (torch.fft.irfft, 9, -1),
+        (torch.fft.irfft2, None, (1, 2)),
+        (torch.fft.irfft2, (3, 7), (1, -1)),
+        (torch.fft.irfftn, None, (2, 0, 1)),
+        (torch.fft.irfftn, (3, 4, 7), (0, 1, 2)),
+    ])
+    def test_decomposed_irfft(self, ie_device, precision, ir_version, op, size, dim, norm):
+        model = aten_fft(op, size, dim, norm, in_complex=True)
+        x = self.random.torch_randn(3, 4, 5, 2)
+        exported = self._decompose(model, x)
+        compiled = ov.Core().compile_model(ov.convert_model(exported), ie_device, {"INFERENCE_PRECISION_HINT": "f32"})
+        self._compare(compiled, model, x)
+
+    def test_half_precision_normalization(self, ie_device, precision, ir_version, norm):
+        model = aten_fft(torch.fft.irfft2, None, (1, 2), norm, in_complex=True)
+        x = torch.zeros(2, 256, 129, 2, dtype=torch.float16)
+        # The transform size overflows FP16, while the second normalized DC term underflows it.
+        x[0, 0, 0, 0] = 256
+        x[1, 0, 0, 0] = 2**-10
+        exported = self._decompose(model, x)
+        converted = ov.convert_model(exported, input=list(x.shape))
+        compiled = ov.Core().compile_model(converted, ie_device, {"INFERENCE_PRECISION_HINT": "f32"})
+        result = compiled([x.numpy()])[0]
+        assert result.dtype == np.float16
+        # PyTorch CPU implements the FFT for the float32 reference.
+        np.testing.assert_array_equal(result, model(x.float()).half().numpy())
+
+    def test_dynamic_signal_size(self, ie_device, precision, ir_version, norm):
+        model = aten_fft(torch.fft.irfft2, None, (1, -1), norm, in_complex=True)
+        x = self.random.torch_randn(3, 4, 5, 2)
+        dynamic_shapes = ({1: torch.export.Dim("height", min=2), 2: torch.export.Dim("bins", min=3)},)
+        exported = self._decompose(model, x, dynamic_shapes)
+        compiled = ov.Core().compile_model(ov.convert_model(exported), ie_device, {"INFERENCE_PRECISION_HINT": "f32"})
+        self._compare(compiled, model, x)
+        self._compare(compiled, model, self.random.torch_randn(3, 6, 4, 2))
+
+    def test_signal_padding(self, ie_device, precision, ir_version, norm):
+        model = aten_fft(torch.fft.irfft, 12, -1, norm, in_complex=True)
+        exported = self._decompose(model, self.random.torch_randn(3, 7, 2))
+        # Export with the full spectrum so IRDFT handles the missing bins at inference.
+        converted = ov.convert_model(exported, input=[ov.PartialShape([3, -1, 2])])
+        compiled = ov.Core().compile_model(converted, ie_device, {"INFERENCE_PRECISION_HINT": "f32"})
+        self._compare(compiled, model, self.random.torch_randn(3, 5, 2))
+
+
+@pytest.mark.nightly
+@pytest.mark.precommit_torch_export
+@pytest.mark.parametrize("axes,rows,last_dim_size", [
+    ([1], 2, 2**32 + 6),
+    ([0, 1], 2, 2**32 + 6),
+    ([0, 1], 2**32 + 2, 6),
+])
+def test_fft_c2r_int64_signal_size(ie_device, precision, ir_version, axes, rows, last_dim_size):
+    class FFTC2R(torch.nn.Module):
+        def forward(self, x):
+            return torch.ops.aten._fft_c2r.default(torch.view_as_complex(x), axes, 2, last_dim_size)
+
+    # Reshape the converted graph to check large dimensions without allocating the tensors.
+    x = torch.empty(2, 4, 2, device="meta")
+    exported = torch.export.export(FFTC2R(), (x,))
+    converted = ov.convert_model(exported, input=ov.PartialShape([-1, 4, 2]))
+    converted.reshape([rows, 4, 2])
+    assert list(converted.output(0).shape) == [rows, last_dim_size]
