@@ -3,10 +3,12 @@
 //
 
 #include <limits>
+#include <sstream>
 
 #include "single_op_tests/lstm_sequence.hpp"
 #include "openvino/op/lstm_sequence.hpp"
 #include "openvino/op/concat.hpp"
+#include "openvino/runtime/exec_model_info.hpp"
 #include "common_test_utils/test_constants.hpp"
 #include "common_test_utils/ov_tensor_utils.hpp"
 #include "common_test_utils/ov_test_utils.hpp"
@@ -170,6 +172,96 @@ INSTANTIATE_TEST_SUITE_P(smoke_LSTMSequenceNoClip, LSTMSequenceNoClipGPUTest,
                                 ::testing::Values(ov::op::RecurrentSequenceDirection::FORWARD),
                                 ::testing::Values(ov::test::utils::InputLayerType::CONSTANT),
                                 ::testing::Values(ov::element::f32),
+                                ::testing::Values(ov::test::utils::DEVICE_GPU)),
+                        LSTMSequenceTest::getTestCaseName);
+
+// Xe-LP (Tiger Lake to Raptor Lake iGPUs, DG1) has IP version 12.x with x < 50: Xe-HPG is 12.55 and Xe-LPG is 12.7x.
+// The plugin reports it as "arch=vMM.mm.rr".
+bool is_xe_lp(ov::Core& core) {
+    const auto arch = core.get_property(ov::test::utils::DEVICE_GPU, ov::device::architecture);
+    const auto pos = arch.find("arch=v");
+    if (pos == std::string::npos)
+        return false;
+    std::istringstream version(arch.substr(pos + 6));
+    int major = 0;
+    int minor = 0;
+    char dot = 0;
+    version >> major >> dot >> minor;
+    return !version.fail() && dot == '.' && major == 12 && minor < 50;
+}
+
+// LSTMSequence that ocl::lstm_seq::opt supports: one direction after the plugin splits a bidirectional sequence,
+// default activations, no clip, input and hidden sizes that are multiples of 8. On Xe-LP it must be selected over
+// oneDNN, whose LSTM runs on its reference GEMM there.
+class LSTMSequenceOptImplGPUTest : public LSTMSequenceTest {
+protected:
+    void SetUp() override {
+        LSTMSequenceTest::SetUp();
+        if (std::get<9>(GetParam()) == ov::element::f16) {
+            // The GPU result is the f32 computation rounded to f16, while the default reference computes every step in
+            // f16 and is already off by more than these thresholds at input_size + hidden_size ~ 80. Compute it in f32.
+            convert_precisions = {{ov::element::f16, ov::element::f32}};
+            rel_threshold = 0.03f;
+            abs_threshold = 0.0025f;
+        } else {
+            // The default abs threshold, f32 epsilon, is below the summation-order error of sums over input_size + hidden_size.
+            abs_threshold = 1e-5f;
+        }
+    }
+};
+
+TEST_P(LSTMSequenceOptImplGPUTest, InferenceSelectsOptImplOnXeLP) {
+    run();
+
+#ifdef ENABLE_ONEDNN_FOR_GPU  // The plugin detects the GPU architecture with oneDNN only.
+    if (!is_xe_lp(*core))
+        return;
+    const auto direction = std::get<7>(GetParam());
+    const size_t expected_count = direction == ov::op::RecurrentSequenceDirection::BIDIRECTIONAL ? 2 : 1;
+    const auto nodes = ov::test::GetNodesWithTypes(compiledModel.get_runtime_model(), {"LSTM_Seq"});
+    ASSERT_EQ(nodes.size(), expected_count);
+    for (const auto& node : nodes) {
+        const auto& info = node->get_rt_info();
+        const auto impl_type = info.find(ov::exec_model_info::IMPL_TYPE);
+        ASSERT_NE(impl_type, info.end());
+        EXPECT_NE(impl_type->second.as<std::string>().find("ocl::lstm_seq::opt"), std::string::npos)
+            << node->get_friendly_name() << " runs on " << impl_type->second.as<std::string>();
+    }
+#endif
+}
+
+// Shapes for the tails of the kernels: batch * seq_lengths % 4 != 0 for the rows of the input projection,
+// batch > 4 for the batches of the recurrence, and input_size 72 for the main and the tail loop over k.
+INSTANTIATE_TEST_SUITE_P(smoke_LSTMSequenceOptImpl, LSTMSequenceOptImplGPUTest,
+                        ::testing::Combine(
+                                ::testing::Values(ov::test::utils::SequenceTestsMode::PURE_SEQ),
+                                ::testing::Values(3),
+                                ::testing::Values(5),
+                                ::testing::Values(16),
+                                ::testing::Values(72),
+                                ::testing::Values(std::vector<std::string>{"sigmoid", "tanh", "tanh"}),
+                                ::testing::Values(0.f),
+                                ::testing::ValuesIn(direction),
+                                ::testing::Values(ov::test::utils::InputLayerType::CONSTANT,
+                                                  ov::test::utils::InputLayerType::PARAMETER),
+                                ::testing::ValuesIn(netPrecisions),
+                                ::testing::Values(ov::test::utils::DEVICE_GPU)),
+                        LSTMSequenceTest::getTestCaseName);
+
+// hidden_size 64 runs the main loop of the recurrence over k for f32 and f16, and batch 3 a batch tile smaller than 4.
+INSTANTIATE_TEST_SUITE_P(smoke_LSTMSequenceOptImplRecurrence, LSTMSequenceOptImplGPUTest,
+                        ::testing::Combine(
+                                ::testing::Values(ov::test::utils::SequenceTestsMode::PURE_SEQ),
+                                ::testing::Values(2),
+                                ::testing::Values(3),
+                                ::testing::Values(64),
+                                ::testing::Values(8),
+                                ::testing::Values(std::vector<std::string>{"sigmoid", "tanh", "tanh"}),
+                                ::testing::Values(0.f),
+                                ::testing::ValuesIn(direction),
+                                ::testing::Values(ov::test::utils::InputLayerType::CONSTANT,
+                                                  ov::test::utils::InputLayerType::PARAMETER),
+                                ::testing::ValuesIn(netPrecisions),
                                 ::testing::Values(ov::test::utils::DEVICE_GPU)),
                         LSTMSequenceTest::getTestCaseName);
 
