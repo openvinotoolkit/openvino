@@ -2611,25 +2611,33 @@ INSTANTIATE_TEST_SUITE_P(Architectures, GGUFDecoderPagedAttentionParity, ::testi
 TEST_P(GGUFArchitectureAccuracy, PrefillAndCachedDecodeMatchLlamaCPU) {
     const char* override_dir = std::getenv("OV_GGUF_ACCURACY_DATA");
     const bool legacy_hadamard = std::string(GetParam()) == "qwen3next-legacy-hadamard";
-    const std::string fixture_family = legacy_hadamard ? "qwen3next-legacy" : GetParam();
+    // Keeps the exact llama.cpp attention soft cap, which the default adaptation drops.
+    const bool exact_soft_cap = std::string(GetParam()) == "gemma2-exact-softcap";
+    const bool bundled_only = legacy_hadamard || exact_soft_cap;
+    const std::string fixture_family = legacy_hadamard ? "qwen3next-legacy" : exact_soft_cap ? "gemma2" : GetParam();
     const bool inkling = std::string(GetParam()).find("inkling2") == 0;
     const bool mamba = inkling || std::string(GetParam()).find("mamba2") == 0 ||
                        std::string(GetParam()) == "nemotron_h" || std::string(GetParam()).find("lfm2") == 0 ||
                        std::string(GetParam()).find("lfm3") == 0;
     const bool lfm2 = std::string(GetParam()).find("lfm2") == 0 || std::string(GetParam()).find("lfm3") == 0;
-    const auto directory = override_dir && !legacy_hadamard
+    const auto directory = override_dir && !bundled_only
                                ? std::filesystem::path(override_dir)
                                : std::filesystem::path(ov_gguf_test::test_data_dir()) / "arch_accuracy";
     ASSERT_TRUE(std::filesystem::exists(directory)) << "Missing architecture reference data: " << directory;
     const auto base = directory / fixture_family;
-    const bool real_checkpoint = override_dir && !legacy_hadamard && !std::filesystem::exists(base.string() + ".npz");
+    const bool real_checkpoint = override_dir && !bundled_only && !std::filesystem::exists(base.string() + ".npz");
     const bool gemma3n_fixture = !real_checkpoint && GetParam() == std::string("gemma3n");
+    // By default GenAI Gemma2 graphs use SDPA without the attention soft cap, as Optimum IRs do. The
+    // fixture's cap of 2 is much stronger than the cap of 50 in real checkpoints.
+    const bool gemma2_fixture = !real_checkpoint && GetParam() == std::string("gemma2");
     // Gemma3n half attention rounding differs across CPU kernels and the nonflash llama.cpp oracle.
 #if defined(OPENVINO_ARCH_ARM64)
-    const double nmse_tolerance = gemma3n_fixture ? 3e-4 : 1e-5;
+    const double base_tolerance = gemma3n_fixture ? 3e-4 : 1e-5;
 #else
-    const double nmse_tolerance = gemma3n_fixture ? 2e-5 : 1e-5;
+    const double base_tolerance = gemma3n_fixture ? 2e-5 : 1e-5;
 #endif
+    const double nmse_tolerance = gemma2_fixture ? 1e-3 : base_tolerance;
+    const bool require_top1 = gemma3n_fixture || gemma2_fixture;
     std::vector<std::vector<int64_t>> schedule{{1, 2, 3}, {4}, {5, 6}};
     std::vector<float> reference;
     std::vector<float> draft_features;
@@ -2700,7 +2708,8 @@ TEST_P(GGUFArchitectureAccuracy, PrefillAndCachedDecodeMatchLlamaCPU) {
     using GenAIExtension = ov::frontend::gguf::GenAIExtension;
     auto extension = std::make_shared<GenAIExtension>(deepstack_layers ? GenAIExtension::InputMode::EMBEDS_TO_LOGITS
                                                                        : GenAIExtension::InputMode::IDS_TO_LOGITS);
-    fe.add_extension(extension);
+    if (!exact_soft_cap)
+        fe.add_extension(extension);
     std::shared_ptr<ov::Model> model;
     if (legacy_hadamard) {
         using namespace ov::frontend::gguf;
@@ -2754,6 +2763,10 @@ TEST_P(GGUFArchitectureAccuracy, PrefillAndCachedDecodeMatchLlamaCPU) {
         DecoderBuilder builder(context, parameters);
         std::shared_ptr<GgufDecoder> decoder = std::make_shared<GgufBuilderDecoder>(builder.build());
         model = fe.convert(fe.load(decoder));
+    } else if (exact_soft_cap) {
+        ov::frontend::gguf::GenAIAdaptOptions options;
+        options.keep_attention_soft_cap = true;
+        model = ov::frontend::gguf::adapt_to_genai(fe.convert(fe.load(model_path)), options).at("language");
     } else {
         model = fe.convert(fe.load(model_path));
     }
@@ -2877,7 +2890,7 @@ TEST_P(GGUFArchitectureAccuracy, PrefillAndCachedDecodeMatchLlamaCPU) {
             }
         } else {
             EXPECT_LT(metric.value(), nmse_tolerance) << "Normalized MSE against llama.cpp CPU";
-            if (gemma3n_fixture) {
+            if (require_top1) {
                 EXPECT_EQ(predicted, wanted);
             }
         }
@@ -2967,6 +2980,7 @@ INSTANTIATE_TEST_SUITE_P(Architectures,
                                            "qwen3moe",
                                            "gemma",
                                            "gemma2",
+                                           "gemma2-exact-softcap",
                                            "gemma3",
                                            "exaone4",
                                            "ernie4_5-moe",
