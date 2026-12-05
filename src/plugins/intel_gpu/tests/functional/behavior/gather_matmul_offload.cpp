@@ -30,7 +30,7 @@ struct GatherMatmulOffloadParams {
 class GatherMatmulOffloadFromIRFile : public ::testing::Test, public ::testing::WithParamInterface<GatherMatmulOffloadParams> {
 public:
     static std::string get_test_case_name(const ::testing::TestParamInfo<GatherMatmulOffloadParams>& obj) {
-        return "ratio=" + std::to_string(obj.param.offload_ratio) + "_mmap=" + (obj.param.mmap ? "true" : "false");
+        return "ratio_" + std::to_string(obj.param.offload_ratio) + "_mmap_" + (obj.param.mmap ? "true" : "false");
     }
 
 protected:
@@ -90,9 +90,9 @@ TEST_P(GatherMatmulOffloadFromIRFile, InferMatchesResident) {
 
     auto offloaded_request = offloaded.create_infer_request();
     auto resident_request = resident.create_infer_request();
-    // Single tokens (one pass) and a 16-token prefill (more experts than slots: passes), with distinct inputs so that the
-    // slots are refilled from the file between calls
-    for (const size_t tokens : {size_t{1}, size_t{16}, size_t{1}}) {
+    // Start with prefill on the first inference, then alternate single-token and prefill calls with distinct inputs
+    // so that the slots are refilled from the file between calls
+    for (const size_t tokens : {size_t{16}, size_t{1}, size_t{16}, size_t{1}}) {
         for (int seed = 1; seed <= 4; ++seed) {
             const auto input = ov::test::utils::create_and_fill_tensor(ov::element::f16,
                                                                        ov::Shape{1, tokens, hidden_size},
