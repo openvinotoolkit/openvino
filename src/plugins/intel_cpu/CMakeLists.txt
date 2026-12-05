@@ -200,6 +200,11 @@ if(ENABLE_KLEIDIAI_FOR_CPU)
     target_link_libraries(${TARGET_NAME} PRIVATE kleidiai)
 endif()
 
+if(AARCH64 AND APPLE)
+    set_source_files_properties(${CPU_SRC_DIR}/nodes/executors/jit/mask_i8mm_kernel.cpp
+                                PROPERTIES COMPILE_OPTIONS "-march=armv8.2-a+i8mm")
+endif()
+
 if(RISCV64)
     # Set `XBYAK_RISCV_V=1` to compile Xbyak-code for RVV-related instructions
     target_compile_definitions(xbyak_riscv INTERFACE XBYAK_RISCV_V=1)

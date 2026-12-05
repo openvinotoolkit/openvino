@@ -1040,6 +1040,10 @@ set(CPU_PLUGIN_AARCH64_SRCS
     ${CPU_SRC_DIR}/emitters/snippets/aarch64/verbose.hpp
     ${CPU_SRC_DIR}/nodes/executors/aarch64/subgraph.cpp
     ${CPU_SRC_DIR}/nodes/executors/aarch64/subgraph.hpp
+    ${CPU_SRC_DIR}/nodes/executors/jit/mask_i8mm_convolution.cpp
+    ${CPU_SRC_DIR}/nodes/executors/jit/mask_i8mm_convolution.hpp
+    ${CPU_SRC_DIR}/nodes/executors/jit/mask_i8mm_kernel.cpp
+    ${CPU_SRC_DIR}/nodes/executors/jit/mask_i8mm_kernel.hpp
     ${CPU_SRC_DIR}/transformations/snippets/aarch64/op/gemm_copy_b.cpp
     ${CPU_SRC_DIR}/transformations/snippets/aarch64/op/gemm_copy_b.hpp
     ${CPU_SRC_DIR}/transformations/snippets/aarch64/op/gemm_cpu.cpp

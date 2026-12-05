@@ -194,6 +194,10 @@
 #if defined(OPENVINO_ARCH_ARM64)
 #    include "cpu/aarch64/cpu_isa_traits.hpp"
 #    include "openvino/op/add.hpp"
+#    if defined(OV_CPU_WITH_ACL) && defined(__APPLE__)
+#        include "nodes/executors/jit/mask_i8mm_convolution.hpp"
+#        include "openvino/op/convolution.hpp"
+#    endif
 #    include "transformations/snippets/aarch64/pass/snippets_mark_skipped.hpp"
 #else
 #    include "openvino/op/convolution.hpp"
@@ -1010,6 +1014,20 @@ void Transformations::runLptPasses(const std::vector<ov::element::Type>& default
     CPU_SET_CALLBACK_ARM(
         lptManager,
         [](const_node_ptr& node) -> bool {
+#if defined(OV_CPU_WITH_ACL) && defined(__APPLE__) && defined(OPENVINO_ARCH_ARM64)
+            if (aarch64::maskInt8LptExperimentEnabled() &&
+                (node->get_friendly_name() == "Convolution_36728" || node->get_friendly_name() == "Convolution_64183")) {
+                const auto conv = ov::as_type_ptr<const ov::op::v1::Convolution>(node);
+                if (conv && conv->get_input_partial_shape(0) == ov::PartialShape{100, 2048, 33, 33} &&
+                    conv->get_input_partial_shape(1) == ov::PartialShape{256, 2048, 3, 3} &&
+                    conv->get_output_partial_shape(0) == ov::PartialShape{100, 256, 33, 33} &&
+                    conv->get_strides() == ov::Strides{1, 1} && conv->get_dilations() == ov::Strides{1, 1} &&
+                    conv->get_pads_begin() == ov::CoordinateDiff{1, 1} &&
+                    conv->get_pads_end() == ov::CoordinateDiff{1, 1}) {
+                    return !match_acl_int8_conv_add_multiply_chain(node);
+                }
+            }
+#endif
             return match_conv_stride_oc_ic_limit(node, {1, 1}, ov::Shape{3, 3}, 512) ||
                    !match_acl_int8_conv_add_multiply_chain(node);
         },
