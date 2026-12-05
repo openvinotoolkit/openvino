@@ -10,6 +10,7 @@
 #include "embedding/prepare_embedding_model.hpp"
 #include "embedding/redirect_new_kv_to_output.hpp"
 #include "embedding/remove_empty_kv_inputs.hpp"
+#include "host_flash_attention.hpp"
 #include "infer_request_utils.hpp"
 #include "intel_npu/npu_private_properties.hpp"
 #include "llm_compiled_model_utils.hpp"
@@ -1188,6 +1189,24 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
                     "Use a STATIC, PYRAMID or HFA attention hint, or an f16 KV-cache.");
 
     const bool optimize_v_tensors = m_cfg.get<::intel_npu::NPUW_LLM_OPTIMIZE_V_TENSORS>();
+    if (prefill_attn_hfa && m_use_chunk_prefill && !m_is_embedding) {
+        bool host_mask = ::intel_npu::NPUW_ATTN_HFA_HOST_MASK::defaultValue();
+        auto read_host_mask = [&](const ov::AnyMap& config) {
+            const auto it = config.find("NPUW_ATTN_HFA_HOST_MASK");
+            if (it != config.end()) {
+                host_mask = it->second.as<bool>();
+            }
+        };
+        if (prefill_config_opt) {
+            read_host_mask(prefill_config_opt->as<ov::AnyMap>());
+        }
+        read_host_mask(other_props);
+        if (prefill_config_addition) {
+            read_host_mask(prefill_config_addition->as<ov::AnyMap>());
+        }
+        ov::npuw::replace_hfa_host_mask(prefill_model, host_mask, optimize_v_tensors);
+    }
+
     if (optimize_v_tensors) {
         LOG_DEBUG("Check and apply opt layout");
         LOG_BLOCK();
@@ -1365,6 +1384,21 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
                 prefill_config["NPUW_ONLINE_KEEP_BLOCKS_TAGGED"] = "attn";
             }
             LOG_INFO("Gemma-4 cross-group KV model: setting NPUW_ONLINE_KEEP_BLOCKS=3 for prefill");
+        }
+        // Host-mask layers differ from the graph-mask layers. Few of them (e.g. 3 global layers of
+        // Gemma-3-270M) fall below keep_blocks: keep them as a repeated attention block anyway,
+        // otherwise they can be fused with non-attention groups and lose HFA.
+        if (prefill_attn_hfa && ov::npuw::has_hfa_host_mask(prefill_model)) {
+            auto keep = prefill_config.find("NPUW_ONLINE_KEEP_BLOCKS_TAGGED");
+            if (keep == prefill_config.end() || keep->second.as<std::string>().empty()) {
+                prefill_config["NPUW_ONLINE_KEEP_BLOCKS_TAGGED"] = "attn";
+            } else {
+                const auto value = keep->second.as<std::string>();
+                const auto tags = ov::util::split(value);
+                if (std::find(tags.begin(), tags.end(), "attn") == tags.end()) {
+                    keep->second = value + ",attn";
+                }
+            }
         }
     }
 

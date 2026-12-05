@@ -190,7 +190,7 @@ void ov::npuw::orc::serialize(Stream& stream, ov::npuw::compiled::HostFlashAtten
         info._sdpa_indices.past_key_scale_blocks & info._sdpa_indices.past_key_zp_blocks &
         info._sdpa_indices.past_value_scale_blocks & info._sdpa_indices.past_value_zp_blocks &
         info._tile_input_indices.k_scale & info._tile_input_indices.k_zp & info._tile_input_indices.v_scale &
-        info._tile_input_indices.v_zp;
+        info._tile_input_indices.v_zp & var._host_mask;
     if (stream.input()) {
         // Port indices are model-specific but must fit in a sane range; SIZE_MAX indicates a corrupted blob.
         constexpr std::size_t kMaxPortIndex = static_cast<std::size_t>(std::numeric_limits<uint16_t>::max());
