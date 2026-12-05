@@ -220,7 +220,7 @@ static DnnlPrimitiveAttrs createPrimitiveAttrs(const MatMulAttrs& attrs,
                                 dims,
                                 dims.size() - 1,
                                 isINT8,
-                                1 << 0,
+                                1 << (dims.size() - 1),
                                 memory,
                                 outputDataType,
                                 attrs.dqScales);

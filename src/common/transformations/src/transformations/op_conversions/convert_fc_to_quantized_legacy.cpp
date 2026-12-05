@@ -4,6 +4,7 @@
 
 #include "transformations/op_conversions/convert_fc_to_quantized_legacy.hpp"
 
+#include <algorithm>
 #include <memory>
 
 #include "openvino/core/graph_util.hpp"
@@ -48,6 +49,17 @@ ConvertFCToFCQuantizedLegacy::ConvertFCToFCQuantizedLegacy() {
 
         if (*fc_output_shape.rbegin() != *multiply_output_shape.rbegin() ||
             !ov::op::util::is_on_path<v0::Constant>(weights)) {
+            return false;
+        }
+
+        // The CPU plugin applies the dequantization scales per output channel: scales that also vary along M or the
+        // batch dimensions, or that broadcast the output to a higher rank, stay a separate Multiply
+        const auto& scales_shape = dequantization_scales.get_shape();
+        const auto scales_per_output_channel =
+            std::all_of(scales_shape.begin(), scales_shape.end() - (scales_shape.empty() ? 0 : 1), [](size_t dim) {
+                return dim == 1;
+            });
+        if (!scales_per_output_channel || multiply_output_shape.rank() != fc_output_shape.rank()) {
             return false;
         }
 
