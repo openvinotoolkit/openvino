@@ -32,6 +32,8 @@ set(GPU_OCL_V2_IMPL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/group_normalization_ref.hpp
     ${CMAKE_CURRENT_LIST_DIR}/lora.cpp
     ${CMAKE_CURRENT_LIST_DIR}/lora.hpp
+    ${CMAKE_CURRENT_LIST_DIR}/lstm_seq_opt.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/lstm_seq_opt.hpp
     ${CMAKE_CURRENT_LIST_DIR}/moe/expert_weight_provider.hpp
     ${CMAKE_CURRENT_LIST_DIR}/moe/expert_weight_providers.cpp
     ${CMAKE_CURRENT_LIST_DIR}/moe/expert_weight_providers.hpp
@@ -147,6 +149,7 @@ set(GPU_OCL_V2_KERNEL_SOURCES
     ${CMAKE_CURRENT_LIST_DIR}/lora_horizontal_fused.cl
     ${CMAKE_CURRENT_LIST_DIR}/lora_opt.cl
     ${CMAKE_CURRENT_LIST_DIR}/lora_ref.cl
+    ${CMAKE_CURRENT_LIST_DIR}/lstm_seq_opt.cl
     ${CMAKE_CURRENT_LIST_DIR}/moe_3gemm_dyn_quan.cl
     ${CMAKE_CURRENT_LIST_DIR}/moe_3gemm_int3.cl
     ${CMAKE_CURRENT_LIST_DIR}/moe_3gemm_int3_decode.cl
