@@ -3215,6 +3215,32 @@ TEST(resample_gpu, pillow_output_size_not_multiple_of_max_work_group_size) {
     }
 }
 
+// Like Pillow, both PILLOW filters widen their support by the downscale factor (antialiasing). BILINEAR_PILLOW used a
+// fixed support of 1, so e.g. a 2x downscale weighted about two instead of four source pixels per output.
+TEST(resample_gpu, pillow_downscale_matches_reference) {
+    using mode = resample::InterpolateOp::InterpolateMode;
+    auto& engine = get_test_engine();
+
+    struct test_case {
+        int32_t in_y, in_x, out_y, out_x;
+    };
+    const std::vector<test_case> cases = {
+        {64, 64, 32, 32},    // 2x
+        {100, 100, 10, 10},  // 10x
+        {100, 100, 97, 97},  // slight downscale
+        {23, 61, 10, 17},    // non-integer factors, different per axis
+        {8, 64, 8, 21},      // horizontal pass only
+        {64, 8, 21, 8},      // vertical pass only
+    };
+    for (const auto resample_mode : {mode::BILINEAR_PILLOW, mode::BICUBIC_PILLOW}) {
+        for (const auto& c : cases) {
+            EXPECT_LE(pillow_resample_max_error(engine, resample_mode, c.in_y, c.in_x, c.out_y, c.out_x), 0.01f)
+                << "mode " << static_cast<int>(resample_mode) << ", " << c.in_y << "x" << c.in_x << " -> " << c.out_y
+                << "x" << c.out_x;
+        }
+    }
+}
+
 TEST(resample_gpu, basic_in2x3x2x2_nearest_cached) {
     test_basic_in2x3x2x2_nearest<float>(true);
 }
