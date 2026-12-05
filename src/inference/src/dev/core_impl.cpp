@@ -1146,7 +1146,7 @@ ov::Plugin ov::CoreImpl::get_plugin_impl(const std::string& plugin_name, const s
         std::move(ext.begin(), ext.end(), std::back_inserter(m_plugin_registry.at(device_name).m_extensions));
 
         return m_plugins.emplace(instance_key, plugin).first->second;
-    } catch (const ov::Exception& ex) {
+    } catch (const std::runtime_error& ex) {
         OPENVINO_THROW("Failed to create plugin ",
                        desc.primary().m_lib_location,
                        " for device ",
@@ -2262,6 +2262,7 @@ std::shared_ptr<ov::Model> ov::CoreImpl::read_model(const std::shared_ptr<Aligne
 std::map<std::string, ov::Version> ov::CoreImpl::get_versions(const std::string& device_name) const {
     std::map<std::string, ov::Version> versions;
     std::vector<std::string> deviceNames;
+    std::vector<std::string> optional_devices;
 
     {
         // for compatibility with samples / demo
@@ -2281,6 +2282,7 @@ std::map<std::string, ov::Version> ov::CoreImpl::get_versions(const std::string&
             auto pos = device_name.find_first_of(":");
             if (pos != std::string::npos) {
                 deviceNames = ov::DeviceIDParser::get_multi_devices(device_name.substr(pos + 1));
+                optional_devices = deviceNames;
             }
             deviceNames.emplace_back("AUTO");
         } else if (device_name.find("BATCH") == 0) {
@@ -2303,7 +2305,8 @@ std::map<std::string, ov::Version> ov::CoreImpl::get_versions(const std::string&
             versions[deviceNameLocal] = plugin.get_version();
         } catch (const ov::Exception& ex) {
             std::string exception(ex.what());
-            if (exception.find("not registered in the OpenVINO Runtime") == std::string::npos) {
+            const bool not_registered = exception.find("not registered in the OpenVINO Runtime") != std::string::npos;
+            if (!not_registered && !util::contains(optional_devices, deviceName_)) {
                 throw;
             }
         }
