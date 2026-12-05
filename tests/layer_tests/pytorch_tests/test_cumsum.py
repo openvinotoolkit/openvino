@@ -3,6 +3,7 @@
 
 import platform
 
+import numpy as np
 import pytest
 
 from pytorch_layer_test_class import PytorchLayerTest
@@ -78,3 +79,53 @@ class TestCumSum(PytorchLayerTest):
         if out and PytorchLayerTest.use_torch_export():
             pytest.skip(reason="export fails for out")
         self._test(*self.create_model(axis, dtype, out, dtype_from_input), ie_device, precision, ir_version, kwargs_to_prepare_input={"out": out, "out_dtype": dtype})
+
+
+class TestCumSumIntegerPromotion(PytorchLayerTest):
+    # Without dtype, PyTorch cumsum promotes integer and bool inputs to int64,
+    # so partial sums that overflow the input type must stay exact.
+    def _prepare_input(self, values, dtype):
+        return (np.array(values, dtype=dtype),)
+
+    def create_model(self, axis, dtype):
+        import torch
+
+        class aten_cumsum(torch.nn.Module):
+            def __init__(self, axis, dtype):
+                super().__init__()
+                self.axis = axis
+                self.dtype = dtype
+
+            def forward(self, x):
+                if self.dtype is None:
+                    return torch.cumsum(x, self.axis)
+                return torch.cumsum(x, self.axis, dtype=self.dtype)
+
+        return aten_cumsum(axis, dtype), "aten::cumsum"
+
+    @pytest.mark.parametrize("values,in_dtype,axis", [
+        ([100, 100, 100, 7], "int8", 0),             # 200, 300 overflow int8
+        ([200, 100, 50], "uint8", 0),                # 300, 350 overflow uint8
+        ([30000, 30000, -5], "int16", 0),            # 60000 overflows int16
+        ([[100, 100], [100, 100]], "int8", 1),
+        ([[100, 100], [100, 100]], "int8", -2),
+        ([70000, 70000, 3], "int32", 0),
+        ([3, -4, 5], "int64", 0),
+        ([True, True, False, True], "bool", 0),
+    ])
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    @pytest.mark.precommit_torch_export
+    @pytest.mark.precommit_fx_backend
+    def test_cumsum_integer_promotion(self, values, in_dtype, axis, ie_device, precision, ir_version):
+        self._test(*self.create_model(axis, None), ie_device, precision, ir_version,
+                   kwargs_to_prepare_input={"values": values, "dtype": in_dtype}, use_convert_model=True)
+
+    @pytest.mark.nightly
+    @pytest.mark.precommit
+    @pytest.mark.precommit_torch_export
+    def test_cumsum_explicit_dtype_is_kept(self, ie_device, precision, ir_version):
+        # An explicit dtype overrides the default promotion (int8 accumulation wraps like in PyTorch)
+        import torch
+        self._test(*self.create_model(0, torch.int8), ie_device, precision, ir_version,
+                   kwargs_to_prepare_input={"values": [100, 100, 7], "dtype": "int8"}, use_convert_model=True)
