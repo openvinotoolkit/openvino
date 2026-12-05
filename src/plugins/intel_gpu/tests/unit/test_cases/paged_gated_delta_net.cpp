@@ -328,7 +328,10 @@ struct paged_gated_delta_net_gpu_test : public ::testing::TestWithParam<paged_ga
         const auto& device_info = engine.get_device_info();
         const auto sequences = subsequence_begins.size() - 1;
         const bool round_state = device_info.num_slices * device_info.num_sub_slices_per_slice > 20 ||
-                                 (sequences == 1 ? tokens <= 4 : tokens <= (std::is_same<T, ov::float16>::value ? 16 : 8) * sequences);
+                                 (sequences == 1
+                                      ? tokens <= 4
+                                      : static_cast<size_t>(tokens) <=
+                                            (std::is_same<T, ov::float16>::value ? 16 : 8) * sequences);
         run_reference(query,
                       key,
                       value,
