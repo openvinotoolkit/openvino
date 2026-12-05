@@ -277,12 +277,20 @@ kernels_cache::kernels_cache(engine& engine,
                              uint32_t prog_id,
                              std::shared_ptr<ov::threading::ITaskExecutor> task_executor,
                              const std::map<std::string, std::string>& batch_headers)
-    : _device(engine.get_device())
-    , _builder(engine.create_kernel_builder())
+    : _engine(engine)
+    , _device(engine.get_device())
     , _task_executor(task_executor)
     , _config(config)
     , _prog_id(prog_id)
     , batch_headers(std::move(batch_headers)) { }
+
+kernel_builder& kernels_cache::get_builder() {
+    // Networks without runtime-compiled kernels must not require a kernel builder.
+    std::call_once(_builder_init_flag, [this] {
+        _builder = _engine.create_kernel_builder();
+    });
+    return *_builder;
+}
 
 #ifdef ENABLE_ONEDNN_FOR_GPU
 // GRF size in bytes of the device. It is needed to locate the end of the host kernel thread payload when checking that
@@ -350,10 +358,10 @@ void kernels_cache::build_batch(const batch_program& batch, compiled_kernels& co
     }
     std::vector<kernel::ptr> kernels;
     if (!precompiled.empty()) {
-        _builder->build_kernels(precompiled.data(), precompiled.size(), KernelFormat::NATIVE_BIN, "", kernels);
+        get_builder().build_kernels(precompiled.data(), precompiled.size(), KernelFormat::NATIVE_BIN, "", kernels);
     } else {
         auto combined_source = join_strings(batch.source);
-        _builder->build_kernels(combined_source.data(), combined_source.size(), KernelFormat::SOURCE, batch.options, kernels);
+        get_builder().build_kernels(combined_source.data(), combined_source.size(), KernelFormat::SOURCE, batch.options, kernels);
         OPENVINO_ASSERT(!kernels.empty(), "[GPU] Expected to compile more than 0 kernels in the batch");
         OPENVINO_ASSERT(kernels.size() == batch.kernels_counter, "[GPU] Number of compiled kernels is different than kernel batch size");
         if (dump_sources && dump_file.good()) {
@@ -375,7 +383,7 @@ void kernels_cache::build_batch(const batch_program& batch, compiled_kernels& co
             if (!gemmstone::microkernel::fuse(binary, combined_source.c_str(), grf_bytes)) {
                 GPU_DEBUG_LOG << "[GPU] Microkernels were fused, but their registers could not be checked against the host kernel payload" << std::endl;
             }
-            _builder->build_kernels(binary.data(), binary.size(), KernelFormat::NATIVE_BIN, "", kernels);
+            get_builder().build_kernels(binary.data(), binary.size(), KernelFormat::NATIVE_BIN, "", kernels);
 #else  // OV_GPU_WITH_ONEDNN_MICROKERNELS
             OPENVINO_THROW("[GPU] Can't compile kernel w/ microkernels as onednn is not available");
 #endif  // OV_GPU_WITH_ONEDNN_MICROKERNELS
@@ -618,7 +626,7 @@ void kernels_cache::load(BinaryInputBuffer& ib) {
 
         for (auto& precompiled_kernel : precompiled_kernels) {
             std::vector<kernel::ptr> kernels;
-            _builder->build_kernels(precompiled_kernel.second.data(), precompiled_kernel.second.size(), KernelFormat::NATIVE_BIN, "", kernels);
+            get_builder().build_kernels(precompiled_kernel.second.data(), precompiled_kernel.second.size(), KernelFormat::NATIVE_BIN, "", kernels);
             for (auto& k : kernels) {
                 const auto& entry_point = k->get_id();
                 std::string cached_kernel_id = entry_point + "@" + std::to_string(precompiled_kernel.first);
