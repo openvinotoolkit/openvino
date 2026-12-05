@@ -268,11 +268,10 @@ void expect_stateless_kv_cache_connections(const GQAConfig& cfg, const std::shar
         return std::nullopt;
     };
 
-    const size_t kv_output_index = need_qk_output ? 0 : 1;
     for (const auto& stateless_kv : statelesskvs) {
         EXPECT_EQ(stateless_kv->get_sliding_window_cache(), cfg.sliding_window_cache);
         EXPECT_EQ(stateless_kv->get_window_size(), cfg.local_window_size);
-        const auto sdpa_index = find_sdpa_index(stateless_kv->output(kv_output_index).get_target_inputs(), find_sdpa_index);
+        const auto sdpa_index = find_sdpa_index(stateless_kv->output(1).get_target_inputs(), find_sdpa_index);
         if (sdpa_index == 1) {
             ASSERT_EQ(key, nullptr);
             key = stateless_kv;
@@ -290,14 +289,8 @@ void expect_stateless_kv_cache_connections(const GQAConfig& cfg, const std::shar
     EXPECT_EQ(value->output(0).get_element_type(), expected_cache_type);
     EXPECT_EQ(value->output(1).get_element_type(), expected_cache_type);
 
-    // qk reads the full present (output 0, shaped like the cache input); SDPA reads the trimmed view (output 1).
-    if (need_qk_output) {
-        EXPECT_EQ(key->output(0).get_partial_shape().is_static(), parameters[3]->get_partial_shape().is_static());
-        EXPECT_EQ(value->output(0).get_partial_shape().is_static(), parameters[4]->get_partial_shape().is_static());
-    } else {
-        EXPECT_TRUE(key->output(1).get_partial_shape().is_dynamic());
-        EXPECT_TRUE(value->output(1).get_partial_shape().is_dynamic());
-    }
+    EXPECT_TRUE(key->output(1).get_partial_shape().is_dynamic());
+    EXPECT_TRUE(value->output(1).get_partial_shape().is_dynamic());
 
     const bool fused_transpose_v = cfg.transpose_v && !need_qk_output;
     const auto present_key_source = model->output(1).get_node()->input_value(0);
@@ -494,10 +487,10 @@ TEST(GQADecompositionTest, padded_query_uses_stateless_kv_present_length) {
 
     ASSERT_EQ(statelesskvs.size(), 2u);
     for (const auto& stateless_kv : statelesskvs) {
-        ASSERT_EQ(stateless_kv->get_input_size(), 4u);
-        // Input 2 is the total seqlens (present length); input 3 is query_seqlens as cur_len.
+        ASSERT_EQ(stateless_kv->get_input_size(), 5u);
         EXPECT_TRUE(ov::is_type<ov::op::v1::Reshape>(stateless_kv->input_value(2).get_node())) << "StatelessKV present length is not the total seqlens_1d";
         EXPECT_EQ(stateless_kv->input_value(3).get_node_shared_ptr(), parameters.back()) << "StatelessKV cur_len is not query_seqlens";
+        EXPECT_EQ(stateless_kv->input_value(4).get_node_shared_ptr(), parameters.at(6)) << "StatelessKV total_seq_len is not total_sequence_length";
     }
 }
 

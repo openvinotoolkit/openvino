@@ -21,7 +21,7 @@ namespace ov::intel_gpu {
 namespace {
 
 void CreateStatelessKVOp(ProgramBuilder& p, const std::shared_ptr<ov::op::internal::StatelessKV>& op) {
-    validate_inputs_count(op, {3, 4});
+    validate_inputs_count(op, {3, 4, 5});
     auto inputs = p.GetInputInfo(op);
     int64_t rank = op->get_input_partial_shape(0).size();
     auto prim = cldnn::stateless_kv(layer_type_name_ID(op),
@@ -30,7 +30,9 @@ void CreateStatelessKVOp(ProgramBuilder& p, const std::shared_ptr<ov::op::intern
                                     op->get_is_seq_len_present_len(),
                                     op->get_window_size(),
                                     op->get_has_pos_idx(),
-                                    op->get_sliding_window_cache());
+                                    op->get_sliding_window_cache(),
+                                    op->get_should_zero_tail(),
+                                    op->get_force_no_growth());
 
     prim.num_outputs = op->get_output_size();
     prim.output_data_types = get_output_data_types(op);
