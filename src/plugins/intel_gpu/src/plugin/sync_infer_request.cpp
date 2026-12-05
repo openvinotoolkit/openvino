@@ -300,6 +300,7 @@ void SyncInferRequest::set_tensor(const ov::Output<const ov::Node>& port, const 
     if (is_input) {
         auto inputs = m_user_inputs.write();
         update_tensors_maps(port_index, *inputs, m_plugin_inputs, tensor);
+        m_bound_remote_inputs.erase(port_index);
     } else {
         auto outputs = m_user_outputs.write();
         update_tensors_maps(port_index, *outputs, m_plugin_outputs, tensor);
@@ -460,8 +461,21 @@ void SyncInferRequest::enqueue() {
             if (m_identity_beam_idx_inputs.count(internal_name) != 0) {
                 check_identity_beam_idx(user_tensor.ptr, internal_name);
             }
-            auto events = prepare_input(internal_name, port_idx, port, user_tensor, is_repacked);
-            std::move(events.begin(), events.end(), std::back_inserter(dependencies));
+            // Requests on one stream share the network, so the memory bound to the network input is compared too
+            auto network = m_graph->get_network();
+            auto bound = m_bound_remote_inputs.find(port_idx);
+            const bool already_bound = bound != m_bound_remote_inputs.end() && bound->second.user_tensor == user_tensor.ptr &&
+                                       network->get_output_memory(internal_name) == bound->second.memory;
+            if (!already_bound) {
+                m_bound_remote_inputs.erase(port_idx);
+                auto events = prepare_input(internal_name, port_idx, port, user_tensor, is_repacked);
+                auto remote_tensor = std::dynamic_pointer_cast<RemoteTensorImpl>(user_tensor.ptr);
+                if (remote_tensor && events.empty() && !is_repacked && port.get_partial_shape().is_static() &&
+                    !is_convert_required(remote_tensor->get_element_type(), convert_to_supported_device_type(remote_tensor->get_element_type()))) {
+                    m_bound_remote_inputs[port_idx] = {user_tensor.ptr, network->get_output_memory(internal_name)};
+                }
+                std::move(events.begin(), events.end(), std::back_inserter(dependencies));
+            }
         }
 
         if (need_alias_detection) {
