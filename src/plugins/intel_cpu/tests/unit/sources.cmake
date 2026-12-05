@@ -214,7 +214,6 @@ set(CPU_UNIT_TESTS_X64_SRCS
 set(CPU_UNIT_TESTS_ARM_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/transformations/arm/align_unsupported_lp_conv_fq_precision.cpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/arm/convert_conv_bias.cpp
-    ${CMAKE_CURRENT_LIST_DIR}/transformations/arm/convert_fc_bias.cpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/arm/convert_group_conv.cpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/arm/convert_group_conv1d.cpp
     ${CMAKE_CURRENT_LIST_DIR}/transformations/arm/convert_matmul_test_3d_weight.cpp

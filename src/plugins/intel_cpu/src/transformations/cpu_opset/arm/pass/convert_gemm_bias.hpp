@@ -27,12 +27,12 @@
 
 /*
  * Description:
- *     Shared implementation for the ARM int8 bias-reorder passes
- *     Each pass (ConvertConvolutionBias, ConvertFullyConnectedBias) is a thin ConvertGemmBias<Block> subclass
- *     They match a GEMM-like op (Convolution / MatMul) followed by
- *         GEMM -> Multiply -> Add(bias) -> FakeQuantize
+ *     Shared implementation for the ARM int8 Convolution bias-reorder pass
+ *     ConvertConvolutionBias specializes ConvertGemmBias for the Convolution pattern block
+ *     It matches a Convolution followed by
+ *         Convolution -> Multiply -> Add(bias) -> FakeQuantize
  *     and rewrite the tail into
- *         GEMM -> Add(Round(bias) -> Convert i32) -> Multiply -> FakeQuantize
+ *         Convolution -> Add(Round(bias) -> Convert i32) -> Multiply -> FakeQuantize
  */
 
 namespace ov::intel_cpu {
@@ -105,8 +105,8 @@ inline ov::matcher_pass_callback make_int8_bias_reorder_callback(
     };
 }
 
-// Common base for the int8 bias-reorder passes. GemmBlock is the pattern block (ConvMulAddFQBlock /
-// FCMulAddFQBlock) which must register a "gemm" anchor plus "multiply"/"add"/"fake_quantize"
+// Base for the int8 Convolution bias-reorder pass. GemmBlock is ConvMulAddFQBlock, which must register a "gemm"
+// anchor plus "multiply"/"add"/"fake_quantize"
 template <class GemmBlock>
 class ConvertGemmBias : public ov::pass::MatcherPass {
 protected:
