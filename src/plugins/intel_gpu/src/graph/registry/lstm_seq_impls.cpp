@@ -8,6 +8,7 @@
 
 #if OV_GPU_WITH_OCL
     #include "impls/ocl/rnn_seq.hpp"
+    #include "impls/ocl_v2/lstm_seq_opt.hpp"
 #endif
 
 #if OV_GPU_WITH_CM
@@ -25,8 +26,10 @@ using namespace cldnn;
 const std::vector<std::shared_ptr<cldnn::ImplementationManager>>& Registry<lstm_seq>::get_implementations() {
     static const std::vector<std::shared_ptr<ImplementationManager>> impls = {
         OV_GPU_CREATE_INSTANCE_CM(cm::LSTMSeqImplementationManager, shape_types::static_shape)
+        // Precedes oneDNN, whose LSTM runs on its reference GEMM on Xe-LP, the only arch this impl supports.
+        OV_GPU_CREATE_INSTANCE_OCL(ocl::LSTMSeqOpt, shape_types::static_shape)
         OV_GPU_CREATE_INSTANCE_ONEDNN(onednn::LSTMSeqImplementationManager, shape_types::static_shape)
-        OV_GPU_CREATE_INSTANCE_OCL(ocl::RNNSeqImplementationManager, shape_types::static_shape)
+        OV_GPU_CREATE_INSTANCE_OCL(cldnn::ocl::RNNSeqImplementationManager, shape_types::static_shape)
     };
 
     return impls;
