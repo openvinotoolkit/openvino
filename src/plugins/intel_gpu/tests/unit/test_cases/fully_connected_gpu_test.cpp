@@ -8534,7 +8534,8 @@ TEST_P(fully_connected_int8_osv32_gemv, compare_with_host_reference) {
             weights_f[i] = static_cast<float>(w_i8[i]);
     }
 
-    auto scales = rg.generate_random_1d<ov::float16>(p.n, 0.002f, 0.01f);
+    // Resolution 1/1000: the default 1/8 grid holds no value in [0.002, 0.01].
+    auto scales = rg.generate_random_1d<ov::float16>(p.n, 0.002f, 0.01f, 1000);
     auto biases = rg.generate_random_1d<ov::float16>(p.n, -0.2f, 0.2f);
     set_values(scale_mem, scales);
     set_values(bias_mem, biases);
