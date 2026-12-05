@@ -15,6 +15,26 @@
 using namespace ov;
 
 namespace v0 = ov::op::v0;
+
+namespace {
+
+// Same check as the ConvertPrecision node filter: true for both the 2-arg (dynamic, f16) and the (f32, f16) mark.
+bool is_kept_in_f32(const std::shared_ptr<const Node>& node) {
+    return is_conversion_disabled(node, element::f32, element::f16);
+}
+
+// A Convert of the form this pass inserts: Convert(x, x.type) with constant folding disabled, as created below.
+// Kept in f32, it is the Convert before a kept node; not kept, the Convert after one. Either is already the f32/f16
+// boundary, so a later run must not insert another Convert next to it (keeps the pass idempotent). The same type and
+// the disabled folding restrict this to such Converts, so the first run is unchanged: a real conversion after a kept
+// node (e.g. f32 -> i32) still reads it through a boundary Convert.
+bool is_inserted_convert(const std::shared_ptr<Node>& node) {
+    return ov::is_type<v0::Convert>(node) && node->get_input_element_type(0) == node->get_output_element_type(0) &&
+           pass::constant_folding_is_disabled(node);
+}
+
+}  // namespace
+
 bool ov::pass::AlignMixedFP32FP16Types::run_on_model(const std::shared_ptr<ov::Model>& model) {
     RUN_ON_MODEL_SCOPE(AlignMixedFP32FP16Types);
     std::unordered_set<std::string> new_friendly_names;
@@ -31,12 +51,14 @@ bool ov::pass::AlignMixedFP32FP16Types::run_on_model(const std::shared_ptr<ov::M
 
     std::function<bool(const std::shared_ptr<Node>&)> insert_converts_before_if_needed =
         [&](const std::shared_ptr<Node>& node) {
+            if (is_inserted_convert(node))
+                return false;
             bool is_changed = false;
             for (const auto& input : node->inputs()) {
                 const auto& incoming_output = input.get_source_output();
                 const auto& incoming_node = incoming_output.get_node_shared_ptr();
 
-                if (is_conversion_disabled(incoming_node, element::f16))
+                if (is_kept_in_f32(incoming_node))
                     continue;  // we are in the middle
 
                 if (!incoming_output.get_element_type().is_real())
@@ -47,7 +69,13 @@ bool ov::pass::AlignMixedFP32FP16Types::run_on_model(const std::shared_ptr<ov::M
                 convert->set_friendly_name(generate_uniq_name(init_name));
                 copy_runtime_info(incoming_node, convert);
                 input.replace_source_output(convert);
-                disable_conversion(convert, element::f16);
+                // Mirror the mark form of the fed node: only the 2-arg form is propagated by
+                // MarkSugraphsToKeepInMixedPrecision, so a Convert feeding a (f32, f16) node must not seed it.
+                if (is_conversion_disabled(node, element::f16)) {
+                    disable_conversion(convert, element::f16);
+                } else {
+                    disable_conversion(convert, element::f32, element::f16);
+                }
                 pass::disable_constant_folding(convert);
                 is_changed = true;
             }
@@ -60,9 +88,9 @@ bool ov::pass::AlignMixedFP32FP16Types::run_on_model(const std::shared_ptr<ov::M
             for (const auto& output : node->outputs()) {
                 for (const auto& out_inputs : output.get_target_inputs()) {
                     auto out_node = out_inputs.get_node()->shared_from_this();
-                    if (is_conversion_disabled(out_node, ov::element::f16) || is_precision_sensitive(out_inputs))
+                    if (is_kept_in_f32(out_node) || is_precision_sensitive(out_inputs))
                         continue;
-                    if (!out_inputs.get_element_type().is_real())
+                    if (!out_inputs.get_element_type().is_real() || is_inserted_convert(out_node))
                         continue;
 
                     // element_type of this convert will be changed automatically to f16 after
@@ -81,7 +109,7 @@ bool ov::pass::AlignMixedFP32FP16Types::run_on_model(const std::shared_ptr<ov::M
 
     bool is_changed = false;
     for (auto& node : model->get_ordered_ops()) {
-        if (!is_conversion_disabled(node, element::f16))
+        if (!is_kept_in_f32(node))
             continue;
 
         is_changed = insert_converts_before_if_needed(node) || is_changed;

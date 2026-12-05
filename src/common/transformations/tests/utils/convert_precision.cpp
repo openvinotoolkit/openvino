@@ -20,6 +20,7 @@
 #include "openvino/op/bucketize.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
+#include "openvino/op/convert.hpp"
 #include "openvino/op/divide.hpp"
 #include "openvino/op/equal.hpp"
 #include "openvino/op/exp.hpp"
@@ -43,6 +44,7 @@
 #include "openvino/op/non_max_suppression.hpp"
 #include "openvino/op/non_zero.hpp"
 #include "openvino/op/not_equal.hpp"
+#include "openvino/op/parameter.hpp"
 #include "openvino/op/power.hpp"
 #include "openvino/op/range.hpp"
 #include "openvino/op/reduce_max.hpp"
@@ -74,6 +76,7 @@
 #include "openvino/opsets/opset5_decl.hpp"
 #include "openvino/opsets/opset8_decl.hpp"
 #include "openvino/opsets/opset9_decl.hpp"
+#include "openvino/pass/constant_folding.hpp"
 #include "openvino/pass/manager.hpp"
 #include "openvino/pass/visualize_tree.hpp"
 #include "ov_ops/type_relaxed.hpp"
@@ -3206,4 +3209,140 @@ TEST(TransformationTests, ConvertPrecision_ReleasesOldConstantsDuringLoop) {
 
     // Sanity: after the pass no f32 outputs remain in the converted model.
     ASSERT_FALSE(has_type<element::Type_t::f32>(model));
+}
+
+namespace {
+
+DisabledPrecisionMap disabled_conversions_of(const std::shared_ptr<Node>& node) {
+    const auto& rt_info = node->get_rt_info();
+    const auto it = rt_info.find(DisablePrecisionConversion::get_type_info_static());
+    return it == rt_info.end() ? DisabledPrecisionMap{}
+                               : it->second.as<DisablePrecisionConversion>().m_disabled_precisions;
+}
+
+// ConvertPrecision(f32 -> f16) keeping the precision sensitive subgraphs in f32, so with AlignMixedFP32FP16Types. The
+// comparator checks the presence of the rt_info keys of the reference only (DisablePrecisionConversion and
+// DisableConstantFolding have no equality), and the names of the nodes feeding the Results only: the disabled
+// conversions and constant folding are compared both ways, node by node, and so are the friendly names set on the
+// reference.
+class ConvertPrecisionNodeLocalKeptTest : public TransformationTestsF {
+public:
+    ConvertPrecisionNodeLocalKeptTest() {
+        comparator.enable(FunctionsComparator::CONST_VALUES);
+    }
+
+    void SetUp() override {
+        TransformationTestsF::SetUp();
+        manager.register_pass<pass::ConvertPrecision>(precisions_map{{element::f32, element::f16}},
+                                                      type_to_fuse_map{},
+                                                      true);
+    }
+
+    void TearDown() override {
+        TransformationTestsF::TearDown();
+        if (test_skipped || HasFailure()) {
+            return;
+        }
+        const auto ops = model->get_ordered_ops();
+        const auto ref_ops = model_ref->get_ordered_ops();
+        ASSERT_EQ(ops.size(), ref_ops.size());
+        for (size_t i = 0; i < ops.size(); ++i) {
+            EXPECT_EQ(disabled_conversions_of(ops[i]), disabled_conversions_of(ref_ops[i])) << *ops[i];
+            EXPECT_EQ(pass::constant_folding_is_disabled(ops[i]), pass::constant_folding_is_disabled(ref_ops[i]))
+                << *ops[i];
+            // a friendly name that is set differs from the unique name (as in UniqueNamesHolder::init_names)
+            if (ref_ops[i]->get_friendly_name() != ref_ops[i]->get_name()) {
+                EXPECT_EQ(ops[i]->get_friendly_name(), ref_ops[i]->get_friendly_name());
+            }
+        }
+    }
+};
+
+}  // namespace
+
+// A Constant kept in f32 with the node-local disable_conversion(node, f32, f16) mark, shared by a kept node and an
+// unmarked one: it stays f32, the kept node reads it directly, and the unmarked one through an f32 -> f16 Convert.
+TEST_F(ConvertPrecisionNodeLocalKeptTest, ConstantSharedWithUnmarkedConsumer) {
+    {
+        auto x = std::make_shared<v0::Parameter>(element::f32, Shape{1, 4});
+        x->set_friendly_name("x");
+        auto y = std::make_shared<v0::Parameter>(element::f32, Shape{1, 4});
+        y->set_friendly_name("y");
+        auto constant = v0::Constant::create(element::f32, Shape{4}, {1.0f, 2.0f, 3.0f, 4.0f});
+        constant->set_friendly_name("constant");
+        disable_conversion(constant, element::f32, element::f16);
+        auto kept = std::make_shared<v1::Multiply>(x, constant);
+        kept->set_friendly_name("kept");
+        disable_conversion(kept, element::f32, element::f16);
+        // an unmarked consumer of the kept node: a model output read through the inserted Convert would lose its
+        // tensor names
+        auto relu = std::make_shared<v0::Relu>(kept);
+        relu->set_friendly_name("relu");
+        auto unmarked = std::make_shared<v1::Add>(y, constant);
+        unmarked->set_friendly_name("unmarked");
+        model = std::make_shared<Model>(OutputVector{relu, unmarked}, ParameterVector{x, y});
+    }
+    {
+        auto x = std::make_shared<v0::Parameter>(element::f16, Shape{1, 4});
+        x->set_friendly_name("x");
+        auto y = std::make_shared<v0::Parameter>(element::f16, Shape{1, 4});
+        y->set_friendly_name("y");
+        auto constant = v0::Constant::create(element::f32, Shape{4}, {1.0f, 2.0f, 3.0f, 4.0f});
+        constant->set_friendly_name("constant");
+        disable_conversion(constant, element::f32, element::f16);
+        auto x_decompressed = std::make_shared<v0::Convert>(x, element::f32);
+        x_decompressed->set_friendly_name("x_decompressed_to_f32");
+        disable_conversion(x_decompressed, element::f32, element::f16);
+        pass::disable_constant_folding(x_decompressed);
+        auto kept = std::make_shared<v1::Multiply>(x_decompressed, constant);
+        kept->set_friendly_name("kept");
+        disable_conversion(kept, element::f32, element::f16);
+        auto kept_compressed = std::make_shared<v0::Convert>(kept, element::f16);
+        kept_compressed->set_friendly_name("kept_compressed_to_f16");
+        pass::disable_constant_folding(kept_compressed);
+        auto relu = std::make_shared<v0::Relu>(kept_compressed);
+        relu->set_friendly_name("relu");
+        auto constant_compressed = std::make_shared<v0::Convert>(constant, element::f16);
+        constant_compressed->set_friendly_name("constant_compressed_to_f16");
+        pass::disable_constant_folding(constant_compressed);
+        auto unmarked = std::make_shared<v1::Add>(y, constant_compressed);
+        unmarked->set_friendly_name("unmarked");
+        model_ref = std::make_shared<Model>(OutputVector{relu, unmarked}, ParameterVector{x, y});
+    }
+}
+
+// A node kept with the node-local mark feeding an unmarked node: AlignMixedFP32FP16Types inserts the Convert to f16
+// between them, so that the model is valid; the kept node stays f32.
+TEST_F(ConvertPrecisionNodeLocalKeptTest, NodeFeedsConvertedNode) {
+    {
+        auto x = std::make_shared<v0::Parameter>(element::f32, Shape{1, 4});
+        x->set_friendly_name("x");
+        auto q = std::make_shared<v0::Parameter>(element::f32, Shape{1, 4});
+        q->set_friendly_name("q");
+        auto relu = std::make_shared<v0::Relu>(x);
+        relu->set_friendly_name("relu");
+        disable_conversion(relu, element::f32, element::f16);
+        auto multiply = std::make_shared<v1::Multiply>(q, relu);
+        multiply->set_friendly_name("multiply");
+        model = std::make_shared<Model>(OutputVector{multiply}, ParameterVector{x, q});
+    }
+    {
+        auto x = std::make_shared<v0::Parameter>(element::f16, Shape{1, 4});
+        x->set_friendly_name("x");
+        auto q = std::make_shared<v0::Parameter>(element::f16, Shape{1, 4});
+        q->set_friendly_name("q");
+        auto x_decompressed = std::make_shared<v0::Convert>(x, element::f32);
+        x_decompressed->set_friendly_name("x_decompressed_to_f32");
+        disable_conversion(x_decompressed, element::f32, element::f16);
+        pass::disable_constant_folding(x_decompressed);
+        auto relu = std::make_shared<v0::Relu>(x_decompressed);
+        relu->set_friendly_name("relu");
+        disable_conversion(relu, element::f32, element::f16);
+        auto relu_compressed = std::make_shared<v0::Convert>(relu, element::f16);
+        relu_compressed->set_friendly_name("relu_compressed_to_f16");
+        pass::disable_constant_folding(relu_compressed);
+        auto multiply = std::make_shared<v1::Multiply>(q, relu_compressed);
+        multiply->set_friendly_name("multiply");
+        model_ref = std::make_shared<Model>(OutputVector{multiply}, ParameterVector{x, q});
+    }
 }

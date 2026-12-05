@@ -1076,12 +1076,21 @@ RoPEShareCosSin::RoPEShareCosSin() {
     auto cos = pattern::wrap_type<v0::Cos>({concat});
     auto sin = pattern::wrap_type<v0::Sin>({concat});
 
+    // Convert to the inference precision, when the tables are kept in f32 (e.g. by DisableFP16CompForRopeAngles)
+    auto convert = pattern::optional<v0::Convert>(cos | sin);
+
     // Unsqueeze result pattern (cos or sin)
-    auto result = pattern::wrap_type<v0::Unsqueeze>({cos | sin, {1}});
+    auto result = pattern::wrap_type<v0::Unsqueeze>({convert, {1}});
 
     matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](pattern::Matcher& m) {
         const auto& pattern_map = m.get_pattern_value_map();
         auto root = m.get_match_root();
+
+        // The pattern reuses one Transpose for both Concat inputs, but the matcher does not enforce it: with two
+        // different halves, only the second half's inv_freq and inputs would be checked.
+        const auto concat_node = pattern_map.at(concat).get_node_shared_ptr();
+        if (concat_node->input_value(0) != concat_node->input_value(1))
+            return false;
 
         // Find the current inverse frequency constant
         auto it = pattern_map.find(const_inv_freq);
@@ -1099,7 +1108,7 @@ RoPEShareCosSin::RoPEShareCosSin() {
                 auto it = pattern_map.find(inputs[i]);
                 if (it == pattern_map.end())
                     return false;
-                m_shared_inputs[i] = it->second.get_node_shared_ptr();
+                m_shared_inputs[i] = it->second;
             }
             m_inv_freq = cur_inv_freq;
         }
@@ -1115,12 +1124,13 @@ RoPEShareCosSin::RoPEShareCosSin() {
             memcmp(cur_inv_freq->get_data_ptr(), global_inv_freq->get_data_ptr(), global_inv_freq->get_byte_size());
         if (cmp_error != 0)
             return false;
-        // check all inputs are the same as the one to be shared.
+        // check all inputs are the same as the one to be shared: compared as outputs (node and port), since two
+        // outputs of one node (e.g. a Split of the positions) hold different values.
         for (size_t i = 0; i < inputs.size(); i++) {
             auto it = pattern_map.find(inputs[i]);
             if (it == pattern_map.end())
                 return false;
-            if (m_shared_inputs[i] != it->second.get_node_shared_ptr())
+            if (m_shared_inputs[i] != it->second)
                 return false;
         }
 
@@ -1139,6 +1149,9 @@ RoPEShareCosSin::RoPEShareCosSin() {
         // Just for record, the pattern uses cos | sin as root node. This means that we could match both cases.
         // There we use find to decides whether cons or sin is used
         auto replacement = is_sin_matched ? m_shared_sin0 : m_shared_cos0;
+        // with the optional Convert, the first table and this one may differ in element type
+        if (root->get_output_element_type(0) != replacement->get_output_element_type(0))
+            return false;
         replace_node(root, replacement);
         return true;
     };

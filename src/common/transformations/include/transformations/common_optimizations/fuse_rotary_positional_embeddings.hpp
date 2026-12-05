@@ -92,7 +92,7 @@ private:
     std::shared_ptr<ov::Node> m_inv_freq;
     std::shared_ptr<ov::Node> m_shared_cos0;
     std::shared_ptr<ov::Node> m_shared_sin0;
-    std::vector<std::shared_ptr<ov::Node>> m_shared_inputs{2, nullptr};
+    std::vector<ov::Output<ov::Node>> m_shared_inputs{2};
 };
 
 class ov::pass::RoPEFusionGPTOSS : public ov::pass::MatcherPass {

@@ -26,6 +26,7 @@
 #include "openvino/opsets/opset3_decl.hpp"
 #include "transformations/common_optimizations/transpose_sinking.hpp"
 #include "transformations/init_node_info.hpp"
+#include "transformations/rt_info/disable_precision_conversion.hpp"
 #include "transformations/utils/utils.hpp"
 
 using namespace testing;
@@ -263,4 +264,56 @@ TEST(TransformationTests, replace_transpose_with_reshape) {
                           multiout,
                           1);
         }
+}
+
+namespace {
+
+DisabledPrecisionMap disabled_conversions_of(const std::shared_ptr<Node>& node) {
+    const auto& rt_info = node->get_rt_info();
+    const auto it = rt_info.find(DisablePrecisionConversion::get_type_info_static());
+    return it == rt_info.end() ? DisabledPrecisionMap{}
+                               : it->second.as<DisablePrecisionConversion>().m_disabled_precisions;
+}
+
+// The comparator checks the presence of the attribute only: the disabled conversions are compared node by node too
+class TransposeToReshapeDisabledConversionsTest : public TransformationTestsF {
+public:
+    void TearDown() override {
+        TransformationTestsF::TearDown();
+        if (test_skipped || HasFailure()) {
+            return;
+        }
+        const auto ops = model->get_ordered_ops();
+        const auto ref_ops = model_ref->get_ordered_ops();
+        ASSERT_EQ(ops.size(), ref_ops.size());
+        for (size_t i = 0; i < ops.size(); ++i) {
+            EXPECT_EQ(disabled_conversions_of(ops[i]), disabled_conversions_of(ref_ops[i])) << ops[i];
+        }
+    }
+};
+
+}  // namespace
+
+// The Reshape that replaces a Transpose keeps its node-local (f32, f16) mark (not copied by copy_runtime_info), e.g. of
+// an angle table kept in f32 by DisableFP16CompForRopeAngles. The other forms are not copied, as without that pass.
+TEST_F(TransposeToReshapeDisabledConversionsTest, KeepsNodeLocalF16Mark) {
+    {
+        auto data = std::make_shared<opset3::Parameter>(element::f32, Shape{1, 4, 8});
+        auto transpose =
+            std::make_shared<opset3::Transpose>(data, opset3::Constant::create(element::i64, Shape{3}, {1, 0, 2}));
+        disable_conversion(transpose, element::f32, element::f16);
+        disable_conversion(transpose, element::f16);
+        disable_conversion(transpose, element::f32, element::bf16);
+        auto relu = std::make_shared<opset3::Relu>(transpose);
+        model = std::make_shared<ov::Model>(OutputVector{relu}, ParameterVector{data});
+        manager.register_pass<ov::pass::TransposeToReshape>();
+    }
+    {
+        auto data = std::make_shared<opset3::Parameter>(element::f32, Shape{1, 4, 8});
+        auto reshape =
+            std::make_shared<opset3::Reshape>(data, opset3::Constant::create(element::i64, Shape{3}, {4, 1, 8}), true);
+        disable_conversion(reshape, element::f32, element::f16);
+        auto relu = std::make_shared<opset3::Relu>(reshape);
+        model_ref = std::make_shared<ov::Model>(OutputVector{relu}, ParameterVector{data});
+    }
 }
