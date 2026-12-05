@@ -58,10 +58,7 @@ void ov::npuw::WhisperInferRequest::infer_prefill(ov::SoPtr<ov::ITensor> input_i
                                                  0u,
                                                  m_npuw_llm_compiled_model->m_kvcache_desc.num_stored_tokens);
 
-    // For word-level timestamps. These real prefill outputs only carry their own indexed
-    // qk_scores_N name (see add_cross_attention_qk_scaled_scores_outputs_for_whisper), never
-    // the generic qk_scores marker - that marker only gets added to the fake outer-compiled-model
-    // ports in llm_compiled_model.cpp. So key on the indexed name directly, not the marker.
+    // Prefill output aliases use the indexed score name for word-level timestamps.
     for (const auto& [_, port] : m_prefill_out_ports) {
         for (const auto& port_name : port.get_names()) {
             if (port_name.find(WhisperInferRequest::whisper_layer_names::qk_scores_) != std::string::npos) {
@@ -91,7 +88,6 @@ void ov::npuw::WhisperInferRequest::infer_generate(ov::SoPtr<ov::ITensor> input_
         // FIXME: Find only matching by names outputs and copy them, having previously checked that such inputs exist
         for (std::size_t i = 0; i < kvcache_compiled->outputs().size() - 1; ++i) {
             const auto& output_name = kvcache_compiled->outputs()[kStartOutputKVCacheLayers + i].get_any_name();
-            auto prefill_out_tensor = m_prefill_request->get_tensor(m_prefill_out_ports.at(output_name));
 
             // Find self-attention KVcache tensors for Whisper, cross attn copy later
             if (output_name.find("decoder") == std::string::npos) {
@@ -104,6 +100,7 @@ void ov::npuw::WhisperInferRequest::infer_generate(ov::SoPtr<ov::ITensor> input_
                 continue;
             }
 
+            auto prefill_out_tensor = m_prefill_request->get_tensor(m_prefill_out_ports.at(output_name));
             auto kvcache_in_tensor = m_kvcache_request->get_tensor(m_kvcache_in_ports.at(input_name));
 
             // FIXME: We don't need to fill whole tensor with 0s, but only tensor.size() - num_stored_tokens
