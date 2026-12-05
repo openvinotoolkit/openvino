@@ -235,7 +235,7 @@ JitConstants ResampleKernelBase::GetJitConstants(const resample_params& params, 
         MakeJitConstant("CUBE_COEFF", params.cube_coeff),
     });
 
-    if (params.resampleType == ResampleType::CAFFE_BILINEAR_INTERP || params.resampleType == ResampleType::CUBIC) {
+    if (params.resampleType == ResampleType::CUBIC) {
         // Defined for every axis as 0 or 1, so test them with #if, not #ifdef. Unlike the AXES_USED array, they are
         // compile-time constants in the kernel (resample_ref's cubic tap loops)
         jit.AddConstants({
@@ -248,6 +248,22 @@ JitConstants ResampleKernelBase::GetJitConstants(const resample_params& params, 
     }
 
     if (params.resampleType == ResampleType::CAFFE_BILINEAR_INTERP) {
+        if (axesUsed[0] == 1) {
+            jit.AddConstant(MakeJitConstant("AXES_USED_B", 1));
+        }
+        if (axesUsed[1] == 1) {
+            jit.AddConstant(MakeJitConstant("AXES_USED_F", 1));
+        }
+        if (axesUsed[2] == 1) {
+            jit.AddConstant(MakeJitConstant("AXES_USED_Z", 1));
+        }
+        if (axesUsed[3] == 1) {
+            jit.AddConstant(MakeJitConstant("AXES_USED_Y", 1));
+        }
+        if (axesUsed[4] == 1) {
+            jit.AddConstant(MakeJitConstant("AXES_USED_X", 1));
+        }
+
         if (is_dynamic) {
             // Validate() rejects pads for dynamic shapes, so the padded sizes are the runtime input sizes.
             jit.AddConstants({
