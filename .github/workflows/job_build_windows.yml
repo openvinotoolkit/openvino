@@ -40,6 +40,10 @@ on:
         description: 'Number of threads for parallel build (hard-coded; nproc and NUMBER_OF_PROCESSORS do not respect container CPU limits)'
         type: string
         required: true
+      timeout-minutes:
+        description: 'Timeout in minutes for the build job'
+        type: number
+        required: true
 
 permissions: read-all
 
@@ -49,7 +53,7 @@ env:
 
 jobs:
   Build:
-    timeout-minutes: 180
+    timeout-minutes: ${{ inputs.timeout-minutes }}
     defaults:
       run:
         shell: pwsh
