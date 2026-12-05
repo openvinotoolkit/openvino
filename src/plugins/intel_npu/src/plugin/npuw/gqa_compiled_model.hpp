@@ -11,6 +11,7 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <variant>
 #include <vector>
 
 #include "npuw/compiled_model.hpp"
@@ -18,6 +19,154 @@
 #include "openvino/op/parameter.hpp"
 
 namespace ov::npuw {
+
+// The tensors of a dynamic-shape GQA request.
+//
+// The inner model is static, so every dynamic-axis port has two sides: the tensor the
+// caller sees, and what stands behind it on the inner request. InputTensor and
+// PresentTensor each hold one such port's caller-facing side. Which case a port is in is
+// their private matter: the request asks them for a plan and carries it out, and never
+// looks at the case itself. A plan is plain data; making one touches nothing.
+namespace gqa {
+
+using TensorPtr = ov::SoPtr<ov::ITensor>;
+
+// --- How a dynamic-axis input gets its static backing on the inner request before infer().
+// It already has exactly the static shape: bind it as is. Nothing is copied.
+struct BindDirectly {
+    TensorPtr tensor;
+};
+// It is shorter than the capacity, or absent (`source` empty): the inner port is backed
+// by a zero-initialized buffer of the static shape, and the prefix is copied into it.
+struct CopyIntoPadding {
+    TensorPtr source;
+};
+using InputSyncPlan = std::variant<BindDirectly, CopyIntoPadding>;
+
+// A dynamic-axis input (past_key/past_value/attention bias) as the caller sees it.
+class InputTensor {
+public:
+    // Neither set_tensor() nor get_tensor() was called for it yet.
+    InputTensor() = default;
+    // The caller's own tensor, given to set_tensor().
+    static InputTensor from_caller(TensorPtr tensor);
+
+    // The caller-facing tensor; empty when there is none yet.
+    TensorPtr visible() const;
+    // For get_tensor(): the caller-facing tensor. When there is none yet, it becomes a
+    // tensor of ours with every dynamic dimension of `shape` at zero, for the caller to
+    // size and fill.
+    TensorPtr visible_or_placeholder(const ov::element::Type& type, const ov::PartialShape& shape);
+
+    // Throws if the tensor does not fit the static port: wrong element type, a wrong
+    // non-capacity dimension, or longer than the capacity.
+    InputSyncPlan sync_plan(const std::string& name,
+                            const ov::element::Type& static_type,
+                            const ov::Shape& static_shape,
+                            size_t axis) const;
+
+private:
+    struct Unset {};
+    struct FromCaller {
+        TensorPtr tensor;
+    };
+    struct Placeholder {
+        TensorPtr tensor;
+    };
+    std::variant<Unset, FromCaller, Placeholder> m_state;
+};
+
+// --- What the inner output port needs when the caller binds a present tensor.
+// Exactly the static shape: the caller's tensor becomes the inner output.
+struct InnerTakesCallerTensor {
+    TensorPtr tensor;
+};
+// Shorter, and the inner port has a buffer of its own: nothing to do.
+struct InnerKeepsOwnBuffer {};
+// Shorter, and the inner port still holds the caller's previous full-size tensor: it has
+// to be given a static buffer of its own.
+struct InnerNeedsOwnBuffer {};
+using PresentBindPlan = std::variant<InnerTakesCallerTensor, InnerKeepsOwnBuffer, InnerNeedsOwnBuffer>;
+
+// --- What to do with a present output after infer().
+// The inner model already wrote into the caller's tensor. Nothing is copied.
+struct LeaveAsIs {};
+// The whole capacity is valid: show the inner buffer itself. Nothing is copied.
+struct ExposeInnerBuffer {};
+// Copy the first `length` positions into the NPUW-owned dense tensor.
+struct CopyToPrivate {
+    size_t length;
+};
+// Give the caller's tensor that length, as any dynamic output takes the shape of its
+// result, and copy the first `length` positions into it.
+struct CopyToCaller {
+    TensorPtr tensor;
+    size_t length;
+};
+using PresentRefreshPlan = std::variant<LeaveAsIs, ExposeInnerBuffer, CopyToPrivate, CopyToCaller>;
+
+// What is known about how much of a present buffer is valid: the length of the paired
+// past input's caller-facing tensor, and the live total_sequence_length.
+struct KnownLengths {
+    std::optional<size_t> past;
+    std::optional<size_t> total;
+};
+
+// How much of a present buffer is valid: max(past length, total_sequence_length), capped
+// by the capacity; the whole capacity when neither is known.
+size_t valid_present_length(size_t capacity, const KnownLengths& known);
+
+// A dynamic-axis present_key/present_value output as the caller sees it.
+class PresentTensor {
+public:
+    // Nothing was bound and nothing was asked for yet.
+    PresentTensor() = default;
+
+    // The caller-facing tensor; empty when there is none yet.
+    TensorPtr visible() const;
+
+    // For set_tensor(): the caller binds its own tensor. Throws if it does not fit the
+    // static port, like InputTensor::sync_plan().
+    PresentBindPlan bind_caller_tensor(TensorPtr tensor,
+                                       const std::string& name,
+                                       const ov::element::Type& static_type,
+                                       const ov::Shape& static_shape,
+                                       size_t axis);
+
+    // `lengths` is asked only when the answer can change the plan, so a caller-bound
+    // full-size output costs nothing here. A caller-bound shorter tensor takes the valid
+    // length only when the past length is known; total_sequence_length alone may describe
+    // another layer group in models with separate sliding/full lengths, so without it the
+    // bound length is kept.
+    PresentRefreshPlan refresh_plan(size_t capacity, size_t axis, const std::function<KnownLengths()>& lengths) const;
+
+    // The caller now sees `inner_tensor`, the inner request's own static buffer.
+    void expose_inner_buffer(TensorPtr inner_tensor);
+    // The caller now sees an NPUW-owned dense tensor of `shape`, which is returned to be
+    // filled. The one handed out before is reused, so its identity stays stable.
+    TensorPtr keep_private_copy(const ov::element::Type& type, const ov::Shape& shape);
+
+private:
+    struct Unpublished {};
+    struct InnerBuffer {
+        TensorPtr tensor;
+    };
+    struct PrivateCopy {
+        TensorPtr tensor;
+    };
+    // Caller-bound and exactly the static shape: it is the inner request's output tensor.
+    struct CallerFull {
+        TensorPtr tensor;
+    };
+    // Caller-bound and shorter than the capacity: the inner request keeps its own buffer.
+    struct CallerSized {
+        TensorPtr tensor;
+    };
+    bool is_caller_bound() const;
+    std::variant<Unpublished, InnerBuffer, PrivateCopy, CallerFull, CallerSized> m_state;
+};
+
+}  // namespace gqa
 
 class GQACompiledModel;
 
@@ -45,28 +194,32 @@ private:
     std::shared_ptr<const GQACompiledModel> m_compiled_model;
     mutable std::mutex m_mutex;
     mutable std::shared_ptr<ov::IAsyncInferRequest> m_inner_request;
-    // Outer-facing tensor for dynamic KV-cache/attention-bias ports, keyed by port name.
-    mutable std::unordered_map<std::string, ov::SoPtr<ov::ITensor>> m_dynamic_kv_cache_tensors;
-    // Static-capacity fallback buffers, allocated only when inference needs padding.
-    // Released when a full-capacity caller tensor replaces the fallback.
-    mutable std::unordered_map<std::string, ov::SoPtr<ov::ITensor>> m_dynamic_kv_cache_private_buffers;
-    // Outer-facing tensors for dynamic present_key/present_value outputs; allocated
-    // lazily and refreshed from the inner static buffer after every infer().
-    mutable std::unordered_map<std::string, ov::SoPtr<ov::ITensor>> m_dynamic_kv_cache_output_tensors;
-    // Names currently aliased directly onto the inner tensor (no copy needed because the
-    // whole buffer is valid); never set_shape() these.
-    mutable std::unordered_set<std::string> m_dynamic_kv_cache_output_aliased;
-    // Present-output names the caller explicitly set_tensor()'d with a tensor of exactly
-    // the compiled capacity (forwarded straight to the inner request -- see
-    // set_tensor()); refresh_present_tensors_locked() must not republish a
-    // separately-copied valid prefix under these names.
-    mutable std::unordered_set<std::string> m_dynamic_kv_cache_output_externally_set;
-    // Present-output names the caller set_tensor()'d with a tensor shorter than the
-    // compiled capacity. The inner request keeps its own static buffer; the caller's
-    // tensor is filled from it after every infer().
-    mutable std::unordered_set<std::string> m_dynamic_kv_cache_output_caller_sized;
+    // A dynamic-axis input: where it lives on the inner request, and its tensors.
+    struct DynamicInput {
+        ov::Output<const ov::Node> inner_port;
+        size_t axis = 0;
+        ov::Shape static_shape;
+        gqa::InputTensor tensor;
+        // The zero-initialized static buffer behind a shorter or absent caller tensor.
+        // Created when first needed, released once the caller's tensor is bound directly.
+        gqa::TensorPtr padding;
+    };
+    // A dynamic-axis present output: where it lives on the inner request, the past input
+    // it continues (if known), and its tensor.
+    struct PresentOutput {
+        ov::Output<const ov::Node> inner_port;
+        size_t axis = 0;
+        ov::Shape static_shape;
+        const DynamicInput* past = nullptr;
+        gqa::PresentTensor tensor;
+    };
+    // Every dynamic-axis port by name. Filled once, when the inner request is created.
+    mutable std::unordered_map<std::string, DynamicInput> m_dynamic_inputs;
+    mutable std::unordered_map<std::string, PresentOutput> m_present_outputs;
+    // Inner port of the GQA op's TOTAL_SEQUENCE_LENGTH Parameter, if resolved.
+    mutable std::optional<ov::Output<const ov::Node>> m_total_seq_len_inner_port;
 
-    ov::SoPtr<ov::ITensor> get_present_tensor_locked(const std::string& name) const;
+    void init_dynamic_ports_locked() const;
     // Reads the live TOTAL_SEQUENCE_LENGTH Parameter value; see gqa_compiled_model.cpp.
     std::optional<size_t> read_total_sequence_length_locked() const;
     void refresh_present_tensors_locked() const;
