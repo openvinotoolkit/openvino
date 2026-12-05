@@ -185,7 +185,7 @@ public:
 
     [[nodiscard]] std::vector<BufferDescriptor> get_internal_buffer_descs(const RuntimeParams& params) const override {
         const auto dims = get_dims(params);
-        return {BufferDescriptor{dims.batch * dims.seq_length * 4 * dims.hidden_size, ov::element::f32},
+        return {LSTMSeqOpt::get_gates_buffer_desc(dims.batch, dims.seq_length, dims.hidden_size),
                 BufferDescriptor{dims.batch * dims.hidden_size, ov::element::f32}};
     }
 

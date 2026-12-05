@@ -20,13 +20,21 @@ namespace ov::intel_gpu::ocl {
 
 // LSTMSequence split into one input projection GEMM over all time steps and a recurrence kernel launched once per time step.
 // Supports a single direction with the default activations and no clip, which is the form LSTMSequence keeps in the plugin.
-// Used on Xe-LP, where oneDNN has no optimized GEMM for its LSTM since v3.14.
+// Used on Xe-LP, where oneDNN has no optimized GEMM for its LSTM since v3.14, for LSTMs with enough GEMM work per time step.
 struct LSTMSeqOpt : public ImplementationManager {
     OV_GPU_PRIMITIVE_IMPL("ocl::lstm_seq::opt")
     explicit LSTMSeqOpt(shape_types shape_type, ValidateFunc vf = nullptr) : ImplementationManager(impl_types::ocl, shape_type, std::move(vf)) {}
     [[nodiscard]] std::unique_ptr<primitive_impl> create_impl(const program_node& node, const RuntimeParams& params) const override;
 
     static constexpr size_t subgroup_size = 8;
+    // Multiply-adds of one time step, batch * 4 * hidden_size * (input_size + hidden_size), below which the launch per
+    // time step makes this impl slower than oneDNN (measured on Xe-LP), so smaller LSTMs keep using oneDNN.
+    static constexpr size_t min_macs_per_step = 128 * 1024;
+
+    // Internal buffer with the gates x * W^T + B of all time steps in f32: [batch * seq_length, 4 * hidden_size].
+    static BufferDescriptor get_gates_buffer_desc(size_t batch, size_t seq_length, size_t hidden_size) {
+        return BufferDescriptor{batch * seq_length * 4 * hidden_size, ov::element::f32};
+    }
 
     [[nodiscard]] bool validate_impl(const program_node& node) const override {
         assert(node.is_type<lstm_seq>());
@@ -94,9 +102,18 @@ struct LSTMSeqOpt : public ImplementationManager {
         }
 
         // The kernels read the rows of x, W, R and the hidden state with sub-group block reads of subgroup_size elements.
-        const auto input_size = node.get_input_layout(0).get_shape()[2];
+        const auto& x_shape = node.get_input_layout(0).get_shape();
         const auto hidden_size = node.get_input_layout(4).get_shape()[2];
-        return input_size % subgroup_size == 0 && hidden_size % subgroup_size == 0;
+        if (x_shape[2] % subgroup_size != 0 || hidden_size % subgroup_size != 0) {
+            return false;
+        }
+
+        if (x_shape[0] * 4 * hidden_size * (x_shape[2] + hidden_size) < min_macs_per_step) {
+            return false;
+        }
+
+        // The gates of all time steps must fit in a single allocation, see engine::check_allocatable.
+        return get_gates_buffer_desc(x_shape[0], x_shape[1], hidden_size).m_layout.bytes_count() <= info.max_alloc_mem_size;
     }
 };
 
