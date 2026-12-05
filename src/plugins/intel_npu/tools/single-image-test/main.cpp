@@ -19,6 +19,7 @@
 #include <opencv2/imgproc.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cmath>
 #include <filesystem>
@@ -28,8 +29,10 @@
 #include <limits>
 #include <optional>
 #include <regex>
+#include <set>
 #include <sstream>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 using TensorMap = std::map<std::string, ov::Tensor>;
@@ -812,6 +815,29 @@ ov::Tensor loadInput(const ov::element::Type& modelPrecision,
     } else {
         return loadBinaries(modelPrecision, shape, layout, filePaths, dataPrecision);
     }
+}
+
+// For outputs with a dynamic first dimension (e.g. matches), the reference file may hold a different number of
+// rows than the device output. Return the shape implied by the file size (first dimension only); fall back to the
+// device shape when the file size is not a whole number of rows.
+ov::Shape shapeFromReferenceFile(const ov::element::Type& precision, const ov::Shape& deviceShape,
+                                 const std::string& filePath) {
+    if (deviceShape.empty()) {
+        return deviceShape;
+    }
+    size_t rowElements = 1;
+    for (size_t i = 1; i < deviceShape.size(); ++i) {
+        rowElements *= deviceShape[i];
+    }
+    const size_t rowBytes = rowElements * precision.size();
+    std::error_code ec;
+    const auto fileBytes = std::filesystem::file_size(filePath, ec);
+    if (ec || rowBytes == 0 || fileBytes % rowBytes != 0) {
+        return deviceShape;
+    }
+    ov::Shape shape = deviceShape;
+    shape[0] = static_cast<size_t>(fileBytes / rowBytes);
+    return shape;
 }
 
 ov::Tensor loadTensor(const ov::element::Type& precision, const ov::Shape& shape, const std::string& filePath) {
@@ -1648,6 +1674,287 @@ bool computeNRMSE(const ov::Tensor& output, const ov::Tensor& reference, double 
     std::cout << "NRMSE loss : " << std::fixed << std::setprecision(4) << nrmseLoss
               << "   NRMSE threshold : " << std::defaultfloat << threshold << std::endl;
     return nrmseLoss <= threshold;
+}
+
+// Integer view of a key tensor: i64 and i32 are read exactly, anything else is rounded from FP32.
+static std::vector<int64_t> keysAsInt64(const ov::Tensor& keys) {
+    std::vector<int64_t> out(keys.get_size());
+    if (keys.get_element_type() == ov::element::i64) {
+        const auto* p = keys.data<const int64_t>();
+        std::copy_n(p, out.size(), out.begin());
+    } else if (keys.get_element_type() == ov::element::i32) {
+        const auto* p = keys.data<const int32_t>();
+        std::copy_n(p, out.size(), out.begin());
+    } else {
+        const ov::Tensor asFP32 = npu::utils::toFP32(keys);
+        const auto* p = asFP32.data<const float>();
+        for (size_t i = 0; i < out.size(); ++i) {
+            out[i] = static_cast<int64_t>(std::llround(p[i]));
+        }
+    }
+    return out;
+}
+
+//
+// Output alignment for LightGlue-style models ('--align_outputs')
+// Runs before the metric chosen with '--mode' (nrmse or cosim) and replaces the keypoints, matches and
+// match-scores outputs by aligned tensors, so the metric compares like with like:
+//   1. keypoints : per image, keep the (x, y) coordinates present in both output and reference
+//   2. matches   : keep matches whose two endpoints are shared keypoints, key each by its two coordinate pairs,
+//                  keep the matches present on both sides
+//   3. scores    : the scores of those matches, in the same (sorted-by-key) order on both sides
+// The aligned keypoint and match tensors hold the shared coordinates (identical on both sides by construction);
+// the scores tensor is where output and reference can differ.
+//
+
+namespace align_outputs {
+
+using Point = std::pair<int64_t, int64_t>;
+using MatchKey = std::array<int64_t, 4>;  // ax, ay, bx, by
+
+struct Parsed {
+    std::vector<std::vector<Point>> keypoints;  // per image, in output order
+    std::vector<std::pair<int64_t, int64_t>> matches;  // (idx0, idx1)
+    std::vector<float> scores;
+};
+
+static Parsed parseSide(const ov::Tensor& kp, const ov::Tensor& mt, const ov::Tensor& sc, const std::string& side) {
+    const auto& kpShape = kp.get_shape();
+    OPENVINO_ASSERT(kpShape.size() == 3 && kpShape[2] == 2 && kpShape[0] >= 2,
+                    "align_outputs: keypoints of the ", side, " must have shape [images>=2, K, 2], got ", kpShape);
+    const auto& mtShape = mt.get_shape();
+    OPENVINO_ASSERT(mtShape.size() == 2 && mtShape[1] == 3,
+                    "align_outputs: matches of the ", side, " must have shape [N, 3], got ", mtShape);
+    OPENVINO_ASSERT(sc.get_size() == mtShape[0], "align_outputs: match scores of the ", side, " have ", sc.get_size(),
+                    " entries but there are ", mtShape[0], " matches");
+
+    Parsed p;
+    const auto kpData = keysAsInt64(kp);
+    p.keypoints.resize(kpShape[0]);
+    for (size_t img = 0; img < kpShape[0]; ++img) {
+        for (size_t k = 0; k < kpShape[1]; ++k) {
+            const size_t o = (img * kpShape[1] + k) * 2;
+            p.keypoints[img].emplace_back(kpData[o], kpData[o + 1]);
+        }
+    }
+    const auto mtData = keysAsInt64(mt);
+    for (size_t n = 0; n < mtShape[0]; ++n) {
+        p.matches.emplace_back(mtData[n * 3 + 1], mtData[n * 3 + 2]);
+    }
+    const ov::Tensor scF = npu::utils::toFP32(sc);
+    p.scores.assign(scF.data<const float>(), scF.data<const float>() + scF.get_size());
+    return p;
+}
+
+static double pearson(const std::vector<double>& a, const std::vector<double>& b) {
+    const size_t n = a.size();
+    if (n < 2) {
+        return 0.0;
+    }
+    double ma = 0.0, mb = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        ma += a[i];
+        mb += b[i];
+    }
+    ma /= static_cast<double>(n);
+    mb /= static_cast<double>(n);
+    double sab = 0.0, saa = 0.0, sbb = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        sab += (a[i] - ma) * (b[i] - mb);
+        saa += (a[i] - ma) * (a[i] - ma);
+        sbb += (b[i] - mb) * (b[i] - mb);
+    }
+    return (saa == 0.0 || sbb == 0.0) ? 0.0 : sab / std::sqrt(saa * sbb);
+}
+
+static size_t percentile(std::vector<size_t> v, double q) {
+    std::sort(v.begin(), v.end());
+    return v.empty() ? 0 : v[static_cast<size_t>(q * static_cast<double>(v.size() - 1))];
+}
+
+}  // namespace align_outputs
+
+// Returns false when the outputs cannot be aligned or the optional overlap check fails.
+// Once the aligned tensors exist, the three tensors are replaced in both maps and their layouts are dropped (batch
+// size 1) and tensorsReplaced is set, even if the overlap check then fails, so the metric can still be reported.
+bool alignLightGlueOutputs(TensorMap& outputs, TensorMap& references, LayoutMap& layouts, bool& tensorsReplaced) {
+    using namespace align_outputs;
+    tensorsReplaced = false;
+    const auto names = splitStringList(FLAGS_align_outputs, ';');
+    if (names.size() != 3) {
+        std::cout << "--align_outputs needs exactly three output names '<keypoints>;<matches>;<match_scores>', got "
+                  << names.size() << std::endl;
+        return false;
+    }
+    for (const auto& n : names) {
+        if (outputs.count(n) == 0 || references.count(n) == 0) {
+            std::cout << "--align_outputs: output \"" << n << "\" was not found among the compared outputs" << std::endl;
+            return false;
+        }
+    }
+
+    const auto& kpO = outputs.at(names[0]);
+    const auto& mtO = outputs.at(names[1]);
+    const auto& scO = outputs.at(names[2]);
+    const auto& kpR = references.at(names[0]);
+    const auto& mtR = references.at(names[1]);
+    const auto& scR = references.at(names[2]);
+    std::cout << "Align outputs: keypoints \"" << names[0] << "\" " << kpO.get_shape() << " vs " << kpR.get_shape()
+              << ", matches \"" << names[1] << "\" " << mtO.get_shape() << " vs " << mtR.get_shape()
+              << ", scores \"" << names[2] << "\" " << scO.get_shape() << " vs " << scR.get_shape() << std::endl;
+
+    Parsed out, ref;
+    try {
+        out = parseSide(kpO, mtO, scO, "output");
+        ref = parseSide(kpR, mtR, scR, "reference");
+    } catch (const std::exception& e) {
+        std::cout << e.what() << std::endl;
+        return false;
+    }
+    // Models with a bounded dynamic match count may hand back the padded maximum (e.g. 1024 rows); the rows past the
+    // real count are not valid matches. The tool normally returns the real count, so warn if it looks padded.
+    for (const auto& [side, p] : {std::make_pair("output", &out), std::make_pair("reference", &ref)}) {
+        if (!p->keypoints.empty() && p->matches.size() >= p->keypoints[0].size()) {
+            std::cout << "WARNING: align_outputs: the " << side << " has " << p->matches.size()
+                      << " matches for " << p->keypoints[0].size()
+                      << " keypoints per image; it may be padded to the maximum count and padded rows are not "
+                         "valid matches" << std::endl;
+        }
+    }
+    const size_t images = std::min(out.keypoints.size(), ref.keypoints.size());
+
+    // Stage 1: keypoints
+    std::cout << "Align stage 1 - keypoints (intersection by coordinate):" << std::endl;
+    std::vector<std::set<Point>> shared(images);
+    double minKeypointOverlap = 1.0;
+    for (size_t img = 0; img < images; ++img) {
+        std::set<Point> outSet(out.keypoints[img].begin(), out.keypoints[img].end());
+        std::map<Point, size_t> refRank, outRank;
+        for (size_t i = 0; i < ref.keypoints[img].size(); ++i) {
+            refRank.emplace(ref.keypoints[img][i], i);
+        }
+        for (size_t i = 0; i < out.keypoints[img].size(); ++i) {
+            outRank.emplace(out.keypoints[img][i], i);
+        }
+        std::vector<size_t> shift;
+        for (const auto& [pt, rr] : refRank) {
+            if (outSet.count(pt) != 0) {
+                shared[img].insert(pt);
+                shift.push_back(rr > outRank.at(pt) ? rr - outRank.at(pt) : outRank.at(pt) - rr);
+            }
+        }
+        const double overlap =
+                refRank.empty() ? 0.0 : static_cast<double>(shared[img].size()) / static_cast<double>(refRank.size());
+        minKeypointOverlap = std::min(minKeypointOverlap, overlap);
+        std::cout << "  image " << (img + 1) << ": reference " << refRank.size() << ", output " << outRank.size()
+                  << ", shared " << shared[img].size() << " (" << std::fixed << std::setprecision(1) << overlap * 100.0
+                  << "% of reference), rank shift median " << percentile(shift, 0.5) << " p90 "
+                  << percentile(shift, 0.9) << " max " << percentile(shift, 1.0) << std::defaultfloat << std::endl;
+        if (shared[img].empty()) {
+            std::cout << "  no shared keypoints, cannot align" << std::endl;
+            return false;
+        }
+    }
+
+    // Stage 2: matches
+    auto toKeyed = [&](const Parsed& p, const char* what) {
+        std::map<MatchKey, float> keyed;
+        size_t eligible = 0;
+        for (size_t n = 0; n < p.matches.size(); ++n) {
+            const auto [i0, i1] = p.matches[n];
+            OPENVINO_ASSERT(i0 >= 0 && i1 >= 0 && static_cast<size_t>(i0) < p.keypoints[0].size() &&
+                                    static_cast<size_t>(i1) < p.keypoints[1].size(),
+                            "align_outputs: ", what, " match ", n, " points outside the keypoints (", i0, ", ", i1,
+                            "); the output may contain padded rows");
+            const Point& a = p.keypoints[0][static_cast<size_t>(i0)];
+            const Point& b = p.keypoints[1][static_cast<size_t>(i1)];
+            if (shared[0].count(a) == 0 || shared[1].count(b) == 0) {
+                continue;
+            }
+            ++eligible;
+            const MatchKey key{a.first, a.second, b.first, b.second};
+            const bool inserted = keyed.emplace(key, p.scores[n]).second;
+            OPENVINO_ASSERT(inserted, "align_outputs: duplicate match in the ", what);
+        }
+        return std::make_pair(keyed, eligible);
+    };
+    std::map<MatchKey, float> outKeyed, refKeyed;
+    try {
+        outKeyed = toKeyed(out, "output").first;
+        refKeyed = toKeyed(ref, "reference").first;
+    } catch (const std::exception& e) {
+        std::cout << e.what() << std::endl;
+        return false;
+    }
+
+    std::vector<MatchKey> common;
+    for (const auto& [key, score] : refKeyed) {
+        if (outKeyed.count(key) != 0) {
+            common.push_back(key);  // std::map iterates in key order, so this is sorted
+        }
+    }
+    const double matchOverlap =
+            ref.matches.empty() ? 0.0 : static_cast<double>(common.size()) / static_cast<double>(ref.matches.size());
+    std::cout << "Align stage 2 - matches whose two endpoints are shared keypoints:" << std::endl
+              << "  total: reference " << ref.matches.size() << ", output " << out.matches.size()
+              << " | with shared endpoints: reference " << refKeyed.size() << ", output " << outKeyed.size() << std::endl
+              << "  same match on both sides: " << common.size() << " (" << std::fixed << std::setprecision(1)
+              << matchOverlap * 100.0 << "% of reference matches) | reference-only "
+              << refKeyed.size() - common.size() << " | output-only " << outKeyed.size() - common.size()
+              << std::defaultfloat << std::endl;
+    if (common.empty()) {
+        std::cout << "  no common matches, cannot align" << std::endl;
+        return false;
+    }
+
+    // Stage 3: build the aligned tensors
+    size_t keypointRows = 0;
+    for (const auto& s : shared) {
+        keypointRows += s.size();
+    }
+    ov::Tensor kpAligned(ov::element::i64, ov::Shape{keypointRows, 2});
+    {
+        auto* d = kpAligned.data<int64_t>();
+        for (const auto& s : shared) {
+            for (const auto& [x, y] : s) {
+                *d++ = x;
+                *d++ = y;
+            }
+        }
+    }
+    ov::Tensor mtAligned(ov::element::i64, ov::Shape{common.size(), 4});
+    ov::Tensor scOutAligned(ov::element::f32, ov::Shape{common.size()});
+    ov::Tensor scRefAligned(ov::element::f32, ov::Shape{common.size()});
+    std::vector<double> a, b;
+    for (size_t i = 0; i < common.size(); ++i) {
+        std::copy(common[i].begin(), common[i].end(), mtAligned.data<int64_t>() + i * 4);
+        scRefAligned.data<float>()[i] = refKeyed.at(common[i]);
+        scOutAligned.data<float>()[i] = outKeyed.at(common[i]);
+        a.push_back(refKeyed.at(common[i]));
+        b.push_back(outKeyed.at(common[i]));
+    }
+    std::cout << "Align stage 3 - scores of the " << common.size() << " common matches: Pearson r = " << std::fixed
+              << std::setprecision(6) << pearson(a, b) << std::defaultfloat
+              << " (cosine is high for any positive scores, use this with the metric below)" << std::endl;
+
+    outputs[names[0]] = kpAligned;
+    references[names[0]] = kpAligned;
+    outputs[names[1]] = mtAligned;
+    references[names[1]] = mtAligned;
+    outputs[names[2]] = scOutAligned;
+    references[names[2]] = scRefAligned;
+    for (const auto& n : names) {
+        layouts.erase(n);  // aligned tensors are not batched
+    }
+    tensorsReplaced = true;
+
+    if (FLAGS_align_min_overlap > 0.0 && (minKeypointOverlap < FLAGS_align_min_overlap ||
+                                          matchOverlap < FLAGS_align_min_overlap)) {
+        std::cout << "Align overlap check failed: keypoints " << minKeypointOverlap << ", matches " << matchOverlap
+                  << ", required " << FLAGS_align_min_overlap << std::endl;
+        return false;
+    }
+    return true;
 }
 
 //
@@ -2916,7 +3223,15 @@ static int runSingleImageTest() {
                     std::cout << "Load reference output #" << outputInd << " from " << blobFileFullPath << " as "
                               << precision << std::endl;
 
-                    referenceTensors.emplace(tensorName, loadTensor(precision, shape, blobFileFullPath));
+                    // With --align_outputs the reference may have a different row count than the device output
+                    ov::Shape referenceShape = shape;
+                    if (!FLAGS_align_outputs.empty()) {
+                        const auto alignNames = splitStringList(FLAGS_align_outputs, ';');
+                        if (std::find(alignNames.begin(), alignNames.end(), tensorName) != alignNames.end()) {
+                            referenceShape = shapeFromReferenceFile(precision, shape, blobFileFullPath);
+                        }
+                    }
+                    referenceTensors.emplace(tensorName, loadTensor(precision, referenceShape, blobFileFullPath));
 
                     // Determine the output layout
                     outputLayouts.emplace(
@@ -3058,7 +3373,26 @@ static int runSingleImageTest() {
                 }
 
                 auto testFunc = testMethodsIt->second;
-                auto [message, exitCode] = resultStatuses[testFunc(filteredOutputTensors, filteredReferenceTensors, filteredOutputLayouts)];
+
+                // Optional alignment of keypoints / matches / match scores before the metric is applied
+                bool alignOk = true;
+                bool alignedTensorsReady = true;
+                if (!FLAGS_align_outputs.empty()) {
+                    if (mode != "nrmse" && mode != "cosim") {
+                        std::cout << "--align_outputs is supported with '--mode nrmse' or '--mode cosim' only"
+                                  << std::endl;
+                        return EXIT_FAILURE;
+                    }
+                    alignOk = alignLightGlueOutputs(filteredOutputTensors, filteredReferenceTensors,
+                                                    filteredOutputLayouts, alignedTensorsReady);
+                }
+
+                // The metric is reported whenever it can run on the aligned tensors, even if the overlap check
+                // failed, so that the numbers are visible. If the alignment could not be built there is nothing
+                // meaningful to compare.
+                const bool metricOk = alignedTensorsReady &&
+                                      testFunc(filteredOutputTensors, filteredReferenceTensors, filteredOutputLayouts);
+                auto [message, exitCode] = resultStatuses[alignOk && metricOk];
                 std::cout << message << std::endl;
                 return exitCode;
             } else {
