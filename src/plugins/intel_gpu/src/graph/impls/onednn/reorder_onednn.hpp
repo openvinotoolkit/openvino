@@ -19,7 +19,7 @@ struct ReorderImplementationManager : public ImplementationManager {
     bool validate_impl(const program_node& node) const override {
         assert(node.is_type<reorder>());
 
-        static const std::vector<format::type> supported_formats = {
+        static const std::vector<format::type> intel_supported_formats = {
             format::bfyx,
             format::bfzyx,
             format::byxf,
@@ -42,6 +42,11 @@ struct ReorderImplementationManager : public ImplementationManager {
             format::bs_fs_zyx_bsv32_fsv32,
             format::bs_fs_yx_bsv32_fsv32,
         };
+        static const std::vector<format::type> nvidia_supported_formats = {
+            format::bfyx,
+            format::bfzyx,
+            format::byxf,
+        };
 
         const auto& input_layout = node.get_input_layout(0);
         const auto& output_layout = node.get_output_layout(0);
@@ -52,14 +57,19 @@ struct ReorderImplementationManager : public ImplementationManager {
         auto in_dt = input_layout.data_type;
         auto out_dt = output_layout.data_type;
 
+        const auto& config = node.get_program().get_config();
+        const auto& info = node.get_program().get_engine().get_device_info();
+        const bool is_nvidia = info.vendor_id == NVIDIA_VENDOR_ID;
+        if (!config.get_use_onednn()) {
+            return false;
+        }
+
         // custom layout is requested by onednn only, so we ignore other checks
         if (output_fmt == format::custom) {
             return true;
         }
 
-        const auto& config = node.get_program().get_config();
-        const auto& info = node.get_program().get_engine().get_device_info();
-        if (!info.supports_immad || info.arch == gpu_arch::unknown || !config.get_use_onednn()) {
+        if (!is_nvidia && (!info.supports_immad || info.arch == gpu_arch::unknown)) {
             return false;
         }
 
@@ -69,6 +79,7 @@ struct ReorderImplementationManager : public ImplementationManager {
             return false;
         }
 
+        const auto& supported_formats = is_nvidia ? nvidia_supported_formats : intel_supported_formats;
         if (!one_of(input_fmt.value, supported_formats) || !one_of(output_fmt.value, supported_formats)) {
             return false;
         }
@@ -79,7 +90,7 @@ struct ReorderImplementationManager : public ImplementationManager {
         }
 
         // Native impl works faster for this type of reorder
-        if (input_fmt == format::bfyx && output_fmt == format::bfyx) {
+        if (!is_nvidia && input_fmt == format::bfyx && output_fmt == format::bfyx) {
             return false;
         }
 
@@ -91,6 +102,26 @@ struct ReorderImplementationManager : public ImplementationManager {
         if (in_dt == data_types::u16 || in_dt == data_types::u32 || in_dt == data_types::i16 || in_dt == data_types::i64 || out_dt == data_types::u16
             || out_dt == data_types::u32 || out_dt == data_types::i16 || out_dt == data_types::i64) {
             return false;
+        }
+
+        if (is_nvidia) {
+            if (!one_of(in_dt, {data_types::f32, data_types::f16, data_types::bf16, data_types::i8, data_types::u8}) ||
+                !one_of(out_dt, {data_types::f32, data_types::f16, data_types::bf16, data_types::i8, data_types::u8})) {
+                return false;
+            }
+
+            const bool has_lower_batch_padding = input_layout.data_padding._lower_size[0] != 0 ||
+                                                 output_layout.data_padding._lower_size[0] != 0;
+            if (has_lower_batch_padding && !node.get_program().get_engine().use_unified_shared_memory()) {
+                return false;
+            }
+
+            if ((in_dt == data_types::i8 && out_dt == data_types::u8) ||
+                (in_dt == data_types::u8 && out_dt == data_types::i8)) {
+                return false;
+            }
+
+            return !data_type_traits::is_floating_point(in_dt) || data_type_traits::is_floating_point(out_dt);
         }
 
         // For mixed precision case, oneDNN is slower than clDNN
