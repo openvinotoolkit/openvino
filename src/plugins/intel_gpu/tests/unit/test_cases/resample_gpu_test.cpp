@@ -3058,7 +3058,7 @@ void test_cubic_ref_reads_only_reference_taps(const ov::Shape& in_shape,
 
     ExecutionConfig config = get_test_default_config(engine);
     config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
-    // f32 bfyx would otherwise select resample_bfyx_cubic_opt, which reads only the (b, f) of its output
+    // resample_ref is the kernel under test; f32 bfyx would otherwise select resample_bfyx_cubic_opt for some cases
     config.set_property(ov::intel_gpu::force_implementations(
         ov::intel_gpu::ImplForcingMap{{"interpolate", {fmt, "resample_ref"}}}));
     network net(engine, topology, config);
