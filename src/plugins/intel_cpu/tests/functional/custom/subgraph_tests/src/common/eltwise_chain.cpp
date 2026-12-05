@@ -53,10 +53,10 @@ TEST(EltwiseChain, smoke_SignedUnaryWrapsAtMinimum) {
     ov::Core core;
     const ov::AnyMap config{ov::hint::inference_precision(ov::element::f32),
                             ov::intel_cpu::snippets_mode(ov::intel_cpu::SnippetsMode::DISABLE)};
-    auto check = [&](auto min_value, const ov::element::Type type) {
+    auto check = [&](auto min_value, decltype(min_value) positive_value, const ov::element::Type type) {
         using T = decltype(min_value);
         // Exercise a full vector and the scalar tail with the same signed minimum.
-        std::array<T, 17> values{min_value, -100, 0, 2, 127};
+        std::array<T, 17> values{min_value, -100, 0, 2, 127, positive_value};
         values.back() = min_value;
         const ov::Shape shape{values.size()};
         const ov::Tensor input(type, shape, values.data());
@@ -69,11 +69,12 @@ TEST(EltwiseChain, smoke_SignedUnaryWrapsAtMinimum) {
             } else {
                 unary = std::make_shared<ov::op::v0::Abs>(param);
             }
-            std::array<T, 17> expected{min_value, 100, 0, 2, 127};
+            std::array<T, 17> expected{min_value, 100, 0, 2, 127, positive_value};
             expected.back() = min_value;
             if (negate) {
                 expected[3] = -2;
                 expected[4] = -127;
+                expected[5] = -positive_value;
             }
             auto check_output = [&](const ov::Tensor& output) {
                 const auto* actual = output.data<const T>();
@@ -106,9 +107,34 @@ TEST(EltwiseChain, smoke_SignedUnaryWrapsAtMinimum) {
             }
         }
     };
-    check(std::numeric_limits<int8_t>::min(), ov::element::i8);
-    check(std::numeric_limits<int32_t>::min(), ov::element::i32);
+    check(std::numeric_limits<int8_t>::min(), 1, ov::element::i8);
+    // An FP32 round trip loses the low bit of 2^24 + 1.
+    check(std::numeric_limits<int32_t>::min(), 16777217, ov::element::i32);
 }
+
+// Transformations::Snippets skips tokenization on Android even in IGNORE_CALLBACK mode.
+#if defined(OPENVINO_ARCH_ARM64) && !defined(ANDROID) && !defined(__ANDROID__)
+TEST(EltwiseChain, smoke_SnippetsClampSaturatesSignedByte) {
+    std::array<int8_t, 17> values{};
+    const ov::Shape shape{values.size()};
+    const auto param = std::make_shared<ov::op::v0::Parameter>(ov::element::i8, shape);
+    const auto clamp = std::make_shared<ov::op::v0::Clamp>(param, 200, 300);
+    const auto model = std::make_shared<ov::Model>(ov::OutputVector{clamp}, ov::ParameterVector{param});
+    ov::Core core;
+    auto compiled = core.compile_model(model,
+                                       ov::test::utils::DEVICE_CPU,
+                                       ov::intel_cpu::snippets_mode(ov::intel_cpu::SnippetsMode::IGNORE_CALLBACK));
+    CheckNumberOfNodesWithType(compiled, "Subgraph", 1);
+    auto request = compiled.create_infer_request();
+    request.set_input_tensor(ov::Tensor(ov::element::i8, shape, values.data()));
+    request.infer();
+    const auto output = request.get_output_tensor();
+    const auto* actual = output.data<const int8_t>();
+    for (size_t i = 0; i < values.size(); ++i) {
+        EXPECT_EQ(actual[i], 127) << "index " << i;
+    }
+}
+#endif
 
 #if defined(OPENVINO_ARCH_ARM64)
 TEST(EltwiseChain, smoke_ConvertBeforeAbs) {
