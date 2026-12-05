@@ -31,7 +31,9 @@ struct ExecutionConfig : public ov::PluginConfig {
     ExecutionConfig clone() const;
 
     void finalize(cldnn::engine& engine);
-    using ov::PluginConfig::finalize;
+    // UIA-3a-i: wraps PluginConfig::finalize to apply the memory_optimization_mode exclusions AFTER the environment overrides were applied (the base class
+    // applies environment variables after finalize_impl()). All plugin call sites use an ExecutionConfig object, so the wrapper is the one that runs.
+    void finalize(const IRemoteContext* context, const ov::Model* model);
 
     const ov::AnyMap& get_user_properties() const { return m_user_properties; }
     void apply_weightless_options();

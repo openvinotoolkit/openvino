@@ -211,8 +211,8 @@ struct PrimitiveImplOCL : public cldnn::primitive_impl {
         // dispatch data function, so its dispatch data and scalars must be refreshed as well.
         constexpr size_t mask_dispatch = (1 << cldnn::ExecutionFlags::SHAPE_CHANGED) | (1 << cldnn::ExecutionFlags::IMPL_CHANGED);
         for (auto& stage : _stages) {
-            stage->kd.need_args_update = (current_flags & mask_args) != 0;
-            stage->kd.need_dispatch_data_update = (current_flags & mask_dispatch) != 0;
+            stage->kd.need_args_update |= (current_flags & mask_args) != 0;
+            stage->kd.need_dispatch_data_update |= (current_flags & mask_dispatch) != 0;
         }
     }
 

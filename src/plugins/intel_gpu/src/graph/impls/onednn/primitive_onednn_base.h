@@ -87,6 +87,96 @@ struct typed_primitive_onednn_impl : public typed_primitive_impl<PType> {
     bool is_cpu() const override { return false; }
     bool is_onednn() const override { return true; }
 
+    bool is_binary_mul_inplace_post_op(const std::vector<post_op_kind>& expected, size_t onednn_idx) const override {
+        if (!_attrs) {
+            return false;
+        }
+        try {
+            return check_binary_mul_inplace_post_op(expected, onednn_idx);
+        } catch (...) {
+            return false;  // fail-safe: never claim in-place on an oneDNN error
+        }
+    }
+
+    bool post_op_structure_matches(const std::vector<post_op_kind>& expected) const override {
+        if (!_attrs) {
+            return false;
+        }
+        try {
+            return structure_matches(_attrs->get_post_ops(), expected);
+        } catch (...) {
+            return false;
+        }
+    }
+
+    bool is_sum_post_op(const std::vector<post_op_kind>& expected, size_t onednn_idx) const override {
+        if (!_attrs) {
+            return false;
+        }
+        try {
+            const dnnl::post_ops post_ops = _attrs->get_post_ops();
+            return onednn_idx < static_cast<size_t>(post_ops.len()) && structure_matches(post_ops, expected) &&
+                   post_ops.kind(static_cast<int>(onednn_idx)) == dnnl::primitive::kind::sum;
+        } catch (...) {
+            return false;  // fail-safe: never claim in-place on an oneDNN error
+        }
+    }
+
+private:
+    // The compiled chain must have exactly the structure the node-side list describes; otherwise an index into that list
+    // would address a different compiled slot (F17 C1).
+    static bool structure_matches(const dnnl::post_ops& post_ops, const std::vector<post_op_kind>& expected) {
+        const auto len = static_cast<size_t>(post_ops.len());
+        if (expected.size() != len) {
+            return false;
+        }
+        for (size_t i = 0; i < len; i++) {
+            const auto kind = post_ops.kind(static_cast<int>(i));
+            switch (expected[i]) {
+            case post_op_kind::eltwise:
+                if (kind != dnnl::primitive::kind::eltwise) {
+                    return false;
+                }
+                break;
+            case post_op_kind::binary:
+                if (kind != dnnl::primitive::kind::binary) {
+                    return false;
+                }
+                break;
+            case post_op_kind::prelu:
+                if (kind != dnnl::primitive::kind::prelu) {
+                    return false;
+                }
+                break;
+            case post_op_kind::sum:
+                if (kind != dnnl::primitive::kind::sum) {
+                    return false;
+                }
+                break;
+            default:
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool check_binary_mul_inplace_post_op(const std::vector<post_op_kind>& expected, size_t onednn_idx) const {
+        const dnnl::post_ops post_ops = _attrs->get_post_ops();
+        const auto len = static_cast<size_t>(post_ops.len());
+        if (onednn_idx >= len || !structure_matches(post_ops, expected)) {
+            return false;
+        }
+        if (post_ops.kind(static_cast<int>(onednn_idx)) != dnnl::primitive::kind::binary) {
+            return false;
+        }
+        dnnl::algorithm alg = dnnl::algorithm::undef;
+        dnnl::memory::desc desc;
+        post_ops.get_params_binary(static_cast<int>(onednn_idx), alg, desc);
+        return alg == dnnl::algorithm::binary_mul_inplace;
+    }
+
+public:
+
     // Cache blob format:
     //     [ dnnl::primitive_attr ]
     //     [ dnnl::primitive_desc ]
@@ -232,7 +322,13 @@ struct typed_primitive_onednn_impl : public typed_primitive_impl<PType> {
                 int post_ops_len;
 
                 ib >> post_ops_len;
+                size_t desc_idx = 0;
                 for (int idx = 0; idx < post_ops_len; ++idx) {
+                    while (desc_idx < fused_desc.size() &&
+                           (fused_desc[desc_idx].op_type == onednn_post_op_type::optimized ||
+                            fused_desc[desc_idx].op_type == onednn_post_op_type::scale)) {
+                        ++desc_idx;
+                    }
                     dnnl::primitive::kind _kind = dnnl::primitive::kind::undef;
 
                     ib >> make_data(&_kind, sizeof(dnnl::primitive::kind));
@@ -275,13 +371,14 @@ struct typed_primitive_onednn_impl : public typed_primitive_impl<PType> {
                         dnnl::algorithm aalgorithm = dnnl::algorithm::undef;
                         ib >> make_data(&aalgorithm, sizeof(dnnl::algorithm));
 
-                        if (!fused_desc.at(idx).dims.empty()) {
+                        const auto& fd = fused_desc.at(desc_idx);
+                        if (!fd.dims.empty()) {
                             _post_ops.append_binary(aalgorithm,
-                                dnnl::memory::desc(fused_desc.at(idx).dims, fused_desc.at(idx).dt, fused_desc.at(idx).tag));
+                                dnnl::memory::desc(fd.dims, fd.dt, fd.tag));
                         } else {
-                            dnnl::memory::desc md = fused_desc.at(idx).flatten
-                                ? onednn::layout_to_memory_desc_flatten(impl_params->get_input_layout(fused_desc.at(idx).mem_dep), fused_desc.at(idx).tag)
-                                : onednn::layout_to_memory_desc(impl_params->get_input_layout(fused_desc.at(idx).mem_dep), fused_desc.at(idx).tag);
+                            dnnl::memory::desc md = fd.flatten
+                                ? onednn::layout_to_memory_desc_flatten(impl_params->get_input_layout(fd.mem_dep), fd.tag)
+                                : onednn::layout_to_memory_desc(impl_params->get_input_layout(fd.mem_dep), fd.tag);
 
                             _post_ops.append_binary(aalgorithm, md);
                         }
@@ -290,6 +387,7 @@ struct typed_primitive_onednn_impl : public typed_primitive_impl<PType> {
                         ib >> mask;
                         _post_ops.append_prelu(mask);
                     }
+                    ++desc_idx;
                 }
 
                 _attrs->set_post_ops(_post_ops);
@@ -478,8 +576,9 @@ protected:
                 }
 
                 case onednn_post_op_type::optimized:
+                case onednn_post_op_type::scale:
                 {
-                    // Optimized post-op, count it to respect onednn_post_op_idx in the next operations
+                    // Optimized / scale post-op occupies no compiled post-op slot; count it to respect onednn_post_op_idx in the next operations
                     num_of_optimized_post_ops++;
                     break;
                 }

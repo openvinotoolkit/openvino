@@ -62,7 +62,19 @@ public:
     // build_runtime_requirements() changes (its format or the fields it emits) so the importer
     // can detect and reject descriptors produced by a different build.
     // v2: added the compile-time runtime tag (rt=) to partition OCL/ZE blobs.
-    static constexpr uint32_t runtime_requirements_version = 2;
+    // v3: program_node blob gained the P1-B-S class-level pool flags (pool_class_root, alias_pool_root_uid), written right after share_buffer.
+    //     Other serialized changes since v2 that were not accompanied by a bump (per git diff of program_node.cpp since 891ebb895f):
+    //     memory_dependencies stored through get_memory_dependencies(), fused-op output layouts stored as a vector, dynamic-quantize
+    //     attributes of oneDNN fused primitives. The version only gates blob compatibility; it does not encode the
+    //     memory_optimization_mode (not part of the cache key).
+    // v4: UIA-2a persists per-node _exec_mode and port_binding_specs, and deterministically rebuilds exec_axis + _storage_graph in program::load().
+    // v5: UIA-3a-i persists program_node::output_ports_mask and the program output endpoint table (program::_output_endpoints).
+    // v6: UIA-3b unified class admission (storage_graph based, C11 deferral); pool_class_root / alias_pool_root_uid stay serialized as the carrier of
+    //     the promoted classes (the central allocation that would replace them is UIA-1c). Blobs of v5 are rejected.
+    // v7: the release-internal options enable_concat_holder_pool, enable_dynamic_concat_holder_pool, enable_sum_root_pool,
+    //     enable_inorder_lifetime_restrictions, enable_scatter_inplace_nocopy and enable_inplace_conflict_resolution were removed; the serialized
+    //     configuration layout changed. Blobs of v6 are rejected.
+    static constexpr uint32_t runtime_requirements_version = 7;
 
     // Magic marker that prefixes the compatibility-descriptor block in the exported blob, letting
     // the importer reject blobs that lack it (e.g. produced by an OpenVINO build predating this

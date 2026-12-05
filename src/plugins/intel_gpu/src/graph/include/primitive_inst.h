@@ -24,6 +24,7 @@
 #include "intel_gpu/runtime/memory.hpp"
 #include "intel_gpu/runtime/tensor_accessor.hpp"
 #include "intel_gpu/runtime/utils.hpp"
+#include "inplace_contract.h"
 #include "kernel_dump_info.hpp"
 #include "openvino/core/partial_shape.hpp"
 #include "primitive_type.h"
@@ -33,6 +34,8 @@
 #include "impls/ocl/kernel_selector_helper.h"
 
 #include <memory>
+#include <optional>
+#include <initializer_list>
 #include <vector>
 #include <string>
 
@@ -49,6 +52,25 @@ class typed_primitive_inst;
 class PrimitiveInstTestHelper;
 struct ImplementationManager;
 
+// UIA-1b: per output port memory state (spec 3.6.1). The state is bookkeeping next to the legacy _mem_allocated flag in this slice; the
+// only writers are bind_output_tensor() / detach_output_tensor() / adopt_allocated_output() and the few sites that assign _outputs directly
+// and then call note_output_state().
+enum class port_mem_state : uint8_t {
+    unbound = 0,           // _outputs[port] == nullptr
+    pool_owned = 1,        // obtained from memory_pool by this port
+    direct_owned = 2,      // private engine allocation
+    aliased_borrowed = 3,  // borrowed from a provider (input/holder/variable/ext block), never returned to the pool
+    external_locked = 4    // set by the host API (network::set_output_memory) only
+};
+
+// Where an aliased_borrowed port got its buffer: used to detect that the provider swapped its block since binding.
+struct port_provider_ref {
+    const class primitive_inst* provider = nullptr;
+    uint16_t provider_port = 0;
+    const MemoryTracker* bound_tracker = nullptr;
+    size_t bound_offset = 0;
+};
+
 struct BufferDescriptor {
     explicit BufferDescriptor(const layout& l, bool lockable = false, bool shareable = true)
         : m_lockable(lockable), m_shareable(shareable), m_layout(l) {}
@@ -60,6 +82,24 @@ struct BufferDescriptor {
     bool m_shareable = true;  // Whether this buffer can be shared via memory pool across primitives
     layout m_layout;
 };
+
+// F17: structural kind of one compiled oneDNN post-op slot, derived from the node-side fused_desc_onednn list so that an impl
+// can verify its compiled attrs really correspond to that list before trusting an index into it.
+enum class post_op_kind : uint8_t { eltwise, binary, prelu, sum, unsupported };
+
+#ifdef ENABLE_ONEDNN_FOR_GPU
+// F5: the node-side description of the compiled oneDNN post-op chain. `kinds` has one entry per compiled slot of `list` (entries of type
+// `optimized` occupy no slot; a type without a compiled kind maps to post_op_kind::unsupported). `slot` is the compiled slot of the entry
+// whose mem_dep is `mem_dep` and whose type is one of `wanted` (empty if there is none). Shared by the F17 mul guard, the F5 sum guard
+// and the cache-import check, so that all of them index the compiled chain identically.
+struct compiled_post_op_slots {
+    std::vector<post_op_kind> kinds;
+    std::optional<size_t> slot;
+};
+compiled_post_op_slots get_compiled_post_op_slots(const std::vector<fused_primitive_desc_onednn>& list,
+                                                  size_t mem_dep,
+                                                  std::initializer_list<onednn_post_op_type> wanted);
+#endif  // ENABLE_ONEDNN_FOR_GPU
 
 /*
     Base class for all implementations.
@@ -84,6 +124,27 @@ struct primitive_impl {
     // class typed_primitive_gpu_impl override this with return false;
     virtual bool is_cpu() const { return true; }
     virtual bool is_onednn() const { return false; }
+    // F17: true only if this impl was compiled with a binary_mul_inplace post-op at oneDNN post-op slot `onednn_idx`, and the compiled
+    // post-op chain has exactly the structure `expected` (one entry per compiled slot). Fail-safe: any mismatch or out-of-range index
+    // answers false. Non-oneDNN impls never alias dst onto a post-op source.
+    virtual bool is_binary_mul_inplace_post_op(const std::vector<post_op_kind>& expected, size_t onednn_idx) const {
+        (void)expected;
+        (void)onednn_idx;
+        return false;
+    }
+    // F5: true only if the compiled post-op chain has exactly the structure `expected` (one entry per compiled slot, every kind known).
+    // Meaningful for oneDNN impls only; other impls have no compiled chain and answer true.
+    virtual bool post_op_structure_matches(const std::vector<post_op_kind>& expected) const {
+        (void)expected;
+        return true;
+    }
+    // F5: true only if the compiled chain has the structure `expected` and slot `onednn_idx` is an in-place sum (dst already holds the
+    // addend). Fail-safe like is_binary_mul_inplace_post_op; non-oneDNN impls answer false.
+    virtual bool is_sum_post_op(const std::vector<post_op_kind>& expected, size_t onednn_idx) const {
+        (void)expected;
+        (void)onednn_idx;
+        return false;
+    }
 
     // Recording captures GPU API calls made during execute()
     // Implementation supports replay only when captured calls remain valid and host side logic can be skipped.
@@ -242,12 +303,24 @@ public:
     primitive_type_id type() const { return _type; }
     const primitive_id& id() const { return _id; }
     const primitive_id& org_id() const { return _org_id; }
-    bool can_be_optimized() const { return _can_be_optimized; }
+    // UIA-1a: the instance level "optimized out" state is the per-round exec mode ({run_kernel, noop_skip} only; conditional_skip collapses to noop_skip,
+    // exactly like the bool this replaces). set_can_be_optimized() is its only writer. kernel_impl_params::_can_be_optimized is a one-way derived copy
+    // (noop_skip || _kv_inplace_this_round) that only sync_impl_params_cbo() writes at runtime. Neither value is ever reset at round or exception
+    // boundaries: the getter stays bit-identical to the bool of HEAD at every read point.
+    bool can_be_optimized() const { return _round_exec_mode == exec_mode::noop_skip; }
     void set_can_be_optimized(bool optimized) {
-        // TODO: consolidate to _impl_param in the future
-        _impl_params->_can_be_optimized = optimized;
-         this->_can_be_optimized = optimized;
+        // kv_cache keeps its runtime in-place state in _kv_inplace_this_round (it must stay run_kernel while the kernel's concat stage is skipped)
+#ifndef NDEBUG
+        OPENVINO_ASSERT(!_is_kv_cache_inst, "[GPU] UIA-1a: set_can_be_optimized() must not be called on kv_cache ", _id, ", use the kv in-place state");
+#endif
+        _round_exec_mode = optimized ? exec_mode::noop_skip : exec_mode::run_kernel;
+        sync_impl_params_cbo();
     }
+    void sync_impl_params_cbo() {
+        _impl_params->_can_be_optimized = (_round_exec_mode == exec_mode::noop_skip) || _kv_inplace_this_round;
+    }
+    exec_mode get_round_exec_mode() const { return _round_exec_mode; }
+    bool is_kv_inplace_this_round() const { return _kv_inplace_this_round; }
     std::shared_ptr<const primitive> desc() const { return _impl_params->desc; }
     program_node const& get_node() const {
         OPENVINO_ASSERT(_node != nullptr, "_node should not be nullptr for build_deps.");
@@ -258,6 +331,18 @@ public:
     const ExecutionConfig& get_config() const { return get_network().get_config(); }
 
     virtual event::ptr set_output_memory(memory::ptr mem, bool check = true, size_t idx = 0);
+    // F19: static oneDNN sum writer only. Index of the reused (outer) dependency recorded by the constructor, or -1.
+    int32_t get_reused_eltw_dep_idx() const { return _reused_eltw_dep_idx; }
+    // Re-points dst to the (possibly re-bound) output of the reused dependency. No-op unless dst is still the ctor-bound buffer.
+    // Returns false only when a pending rebind could not run (dst bound externally, or the addend buffer is not allocated yet); the
+    // F5 D5 Debug assertion applies to the other outcomes.
+    bool rebind_reused_eltw_output();
+    // F17: may dst alias the reused (outer) dependency `idx` of the fused eltwise sum/prod? A sum is always allowed (its legality is the
+    // F5 predicate); a prod needs the CURRENT impl to be a oneDNN impl whose compiled post-op at that slot is binary_mul_inplace.
+    bool reused_eltw_alias_allowed(int32_t idx) const;
+    // Binds dst to `mem` (a view of the reused dependency's buffer) and records that dst now aliases it.
+    void bind_output_as_reused_eltw_alias(memory::ptr mem);
+    bool output_aliases_reused_eltw() const { return _output_aliases_reused_eltw; }
     /**
     * Validates whether the provided memory object can be set for a primitive.
     * This function checks that:
@@ -311,6 +396,12 @@ public:
     void unset_flag(size_t flag);
     bool get_flag(size_t flag) const;
     void reset_flags();
+    void reset_round_entry_state();
+    void reset_after_exception();
+    // Test hooks (process wide, one shot): the next pass of the armed site of the node with this id throws. Disarmed by passing an empty id.
+    enum class fault_site { prepare_entry, after_update_shape, in_update_impl_after_attrs, pool_get_after_release, weights_before_enqueue, before_kernel_enqueue };
+    static void arm_fault_for_test(const primitive_id& id, fault_site site);
+    static void arm_prepare_fault_for_test(const primitive_id& id);
     // Defers output memory invalidation until prepare_primitive(), after runtime shapes are known.
     void request_output_reallocation() { _output_reallocation_requested = true; }
 
@@ -355,6 +446,16 @@ public:
     bool has_inner_networks() const;
     void allocate_internal_buffers(bool reset = true);
 
+    // P1-B-S: where the output buffer of (node, port) comes from. POOL_AS_ROOT / ZERO_ALLOC_MEMBER are decided by the serialized class-level
+    // flags only; DIRECT / LEGACY_POOL keep the pre-existing runtime predicate (`!can_share_buffer || runtime_cbo || is_output`), where
+    // runtime_cbo is impl_params.can_be_optimized() (it flips per iteration for dynamic nodes). With default flags the result is identical
+    // to the old inline predicate.
+    enum class alloc_route { LEGACY_POOL, DIRECT, POOL_AS_ROOT, ZERO_ALLOC_MEMBER };
+    static alloc_route allocation_route(const program_node& node, size_t port, bool runtime_cbo);
+    // P1-B-D: a layout a pooled dynamic holder (and its slot predecessors) may have: no padding in any dimension and a non-blocked format.
+    // `_dynamic_dims_mask` alone is not padding.
+    static bool holder_layout_is_plain(const layout& l);
+
     static memory::ptr allocate_output(engine& engine,
                                        memory_pool& pool,
                                        const program_node& node,
@@ -393,6 +494,34 @@ public:
     std::shared_ptr<const PType> get_typed_desc() const { return _impl_params->typed_desc<PType>(); }
 
     virtual void update_output_memory() {}
+
+    // UIA-1b: the single primitive that re-points an output port. Releases pool memory the port owned when it is replaced (legacy
+    // _mem_allocated condition, unchanged), re-interprets the target to target_layout (reinterpret=false keeps the target object, used by
+    // reorder when it does not require reinterpretation), refreshes state/provider, and when the buffer really changed marks the direct
+    // users with the persistent ARG_UPDATE_REQUIRED and invalidates record/replay. Returns true when something changed.
+    bool bind_output_tensor(size_t port, memory::ptr target_mem, const layout& target_layout, port_mem_state new_state,
+                            const primitive_inst* provider = nullptr, size_t provider_port = 0, bool reinterpret = true);
+    // Alias idiom of the in-place nodes: output `port` becomes a (re-interpreted) view of dependency `dep_idx`; provider = that dependency.
+    bool bind_output_alias_of_input(size_t port, size_t dep_idx, const layout& target_layout, bool reinterpret = true) {
+        const auto& dep = dependencies().at(dep_idx);
+        return bind_output_tensor(port, dep.first->output_memory_ptr(static_cast<size_t>(dep.second)), target_layout, port_mem_state::aliased_borrowed,
+                                  dep.first, static_cast<size_t>(dep.second), reinterpret);
+    }
+    // Returns pool memory (when owned) and unbinds the port.
+    void detach_output_tensor(size_t port);
+    // Records the state of a port whose _outputs[port] was assigned by one of the legacy direct writers.
+    void note_output_state(size_t port, port_mem_state state, const primitive_inst* provider = nullptr, size_t provider_port = 0);
+    // State of a freshly allocated output: pool_owned when the memory came from the pool, direct_owned otherwise.
+    void note_allocated_output(size_t port);
+    port_mem_state get_output_mem_state(size_t port = 0) const {
+        return port < _output_mem_states.size() ? _output_mem_states[port] : port_mem_state::unbound;
+    }
+    const port_provider_ref& get_output_provider(size_t port = 0) const {
+        static const port_provider_ref none{};
+        return port < _output_providers.size() ? _output_providers[port] : none;
+    }
+    // True when the port borrows from a provider whose buffer (tracker or offset) is no longer the one bound.
+    bool output_provider_swapped(size_t port = 0) const;
     void clear_output_memory();
     // Unlike clear_output_memory(), also returns pool-owned output memory so the next allocation can reuse it.
     void release_and_clear_output_memory();
@@ -450,10 +579,22 @@ protected:
     // buffer or attach input as output
     // depending on reshape_node.is_in_place())
     std::vector<memory::ptr> _outputs;
+    std::vector<port_mem_state> _output_mem_states;
+    std::vector<port_provider_ref> _output_providers;
+    void ensure_port_state_size() {
+        if (_output_mem_states.size() < _outputs.size()) {
+            _output_mem_states.resize(_outputs.size(), port_mem_state::unbound);
+            _output_providers.resize(_outputs.size());
+        }
+    }
     // Borrowed view of a remote output tensor while a runtime-skippable permute stays optimized out.
     memory::ptr _remote_permute_output_alias;
 
     std::vector<memory::ptr> _intermediates_memory;
+    // Small internal buffers beyond the current descriptor count: kept held (pool records stay, as before the descriptor-count shrink was
+    // introduced) so alternating shapes (prefill <-> decode) do not free and re-create tiny pool blocks. Not visible to impls
+    // (get_intermediates_memories() returns only the live prefix); indexed by absolute buffer index, nullptr = nothing parked.
+    std::vector<memory::ptr> _parked_intermediates;
 
     mutable LruCache<layout, memory::ptr, layout::Hasher> _reordered_weights_cache;
 
@@ -463,6 +604,10 @@ protected:
     bool _has_valid_input = true;  // by default all primitives has valid inputs, exception is input_layout (see input_layout_inst)
     bool _has_mutable_input = false;
     bool _mem_allocated = false;
+    int32_t _reused_eltw_dep_idx = -1;
+    bool _output_aliases_reused_eltw = false;   // F17: _outputs[0] was bound as a view of the reused eltwise dependency (not owned)
+    bool _reused_eltw_rebind_pending = false;   // one-shot: consumed by rebind_reused_eltw_output()
+    void* _reused_eltw_ctor_dst_ptr = nullptr;  // raw pointer on purpose: must not keep the ctor-bound buffer alive
     bool _is_dynamic = false;
     primitive_type_id _type;
     primitive_id _id;
@@ -473,7 +618,9 @@ protected:
     size_t _outputs_memory_count = 0;
     size_t _fused_mem_count = 0;
     size_t _fused_mem_offset = 0;
-    bool _can_be_optimized = false;
+    exec_mode _round_exec_mode = exec_mode::run_kernel;
+    bool _kv_inplace_this_round = false;
+    bool _is_kv_cache_inst = false;
     bool _can_share_buffer = true;
     bool _is_constant = false;
     bool _needs_completion_event = false;
@@ -503,6 +650,18 @@ protected:
     void update_impl(bool use_async_compilation);
     bool try_bind_remote_permute_output(const layout& actual_layout);
     void realloc_if_needed(bool prev_execution_skipped = false);
+    // P1-B-D: true for a promoted dynamic in-place concat holder (concatenation && is_dynamic && is_pool_class_root && can_share_buffer && !is_output).
+    bool is_dynamic_pool_class_holder() const;
+    // P1-B-D: restore the slot binding of every predecessor after the holder output buffer may have changed. old_block: _outputs[0] before
+    // realloc_outputs() ran (may be null).
+    void rebind_concat_slots(const memory::ptr& old_block);
+    // UIA-fix B-1 (not serialized): set by reset_after_exception() on the instances of a network whose round threw. The layout comparison of
+    // update_shape() and the SHAPE_CHANGED gate of the impl/realloc update cannot tell that a previous attempt wrote the new layouts but did not
+    // finish its impl/memory work, so the retry has to redo both. _redo_layouts is cleared when update_shape() runs to its end, _redo_resources when
+    // the preparation of the round has passed the argument update.
+    bool _redo_layouts = false;
+    bool _redo_resources = false;
+    bool _enqueued_this_round = false;  // set in execute() when a kernel is enqueued, cleared in reset_flags(); read by rebind_concat_slots (A4)
     void realloc_outputs(bool prev_execution_skipped = false);
     void realloc_outputs_for_stateless_kv();
     void realloc_intermediates();
@@ -655,8 +814,8 @@ protected:
         _outputs[0] = std::move(buffer);
     }
 
-private:
-    bool do_allocate_memory(typed_node const& typ_node) {
+    // Reads only typ_node (no this): usable by derived constructors to decide the allocation before the base is constructed.
+    static bool do_allocate_memory(typed_node const& typ_node) {
         if (typ_node.get_output_layout().is_dynamic() && !typ_node.get_output_layout().has_upper_bound()) {
                 return false;
         }
@@ -685,5 +844,12 @@ template <class PType>
 class typed_primitive_inst : public typed_primitive_inst_base<PType> {
     static_assert(meta::always_false<PType>::value, "Missing typed_primitive_inst specialization");
 };
+
+#ifdef GPU_DEBUG_CONFIG
+// B0/D0 allocation trace (GPU_DEBUG statistics): category of an allocation that did not come from the memory pool, by the fixed priority
+// shape_of > kv_variable > network_output > [internal_buffer] > inplace_concat_group > sum_root > multi_output_port > constant > other.
+// Exposed so that unit tests can pin the priority order.
+alloc_category classify_off_pool_allocation(const program_node& node, bool can_be_optimized, size_t idx, bool is_internal_buffer);
+#endif  // GPU_DEBUG_CONFIG
 
 }  // namespace cldnn

@@ -140,7 +140,7 @@ void gather_inst::on_execute() {
 }
 
 void gather_inst::update_output_memory() {
-    if (!can_be_optimized()) {
+    if (!can_be_optimized() || is_output()) {
         return;
     }
 
@@ -150,19 +150,15 @@ void gather_inst::update_output_memory() {
         return;
     }
 
-    if (static_cast<bool>(_outputs[0]) && _network.get_engine().is_the_same_buffer(output_memory(), input_memory())) {
+    if (static_cast<bool>(_outputs[0]) && _network.get_engine().is_the_same_buffer(output_memory(), input_memory()) &&
+        output_memory().get_layout().identical(_impl_params->get_output_layout())) {
         return;
     }
 
     GPU_DEBUG_TRACE_DETAIL << id() << " : update_output_memory with mem of input " << get_node().get_dependency(0).id()
                            << " : " << input_memory_ptr()->buffer_ptr() << std::endl;
-    // Can_be_optimized nodes are allocating from memory_pool too. In this case,
-    // we need release the legacy output memory from memory pool explicitly.
-    if (static_cast<bool>(_outputs[0]) &&
-        get_node().get_program().get_config().get_enable_memory_pool()) {
-        _network.get_memory_pool().release_memory(_outputs[0].get(), get_node().get_unique_id(), get_node().id(), _network.get_id());
-    }
-    _outputs[0] = input_memory_ptr();
+    // UIA-1b: bind_output_tensor() returns the pool block this port owned (legacy _mem_allocated condition) before re-pointing.
+    bind_output_alias_of_input(0, 0, _impl_params->get_output_layout());
     _mem_allocated = false;
 }
 

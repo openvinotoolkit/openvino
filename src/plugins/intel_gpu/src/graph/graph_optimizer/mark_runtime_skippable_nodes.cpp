@@ -5,9 +5,11 @@
 #include <algorithm>
 
 #include "broadcast_inst.h"
+#include "concatenation_inst.h"
 #include "dynamic_quantize_inst.h"
 #include "gather_inst.h"
 #include "gemm_inst.h"
+#include "inplace_proposal_guard.h"
 #include "kv_cache_inst.h"
 #include "lora_inst.h"
 #include "non_max_suppression_inst.h"
@@ -49,9 +51,9 @@ void mark_runtime_skippable_nodes::run(program& p) {
         if (all_users_are_shape_of(*node) &&
             // primitives that should be executed to know output shapes
             !node->is_type<gather_nonzero>() && !node->is_type<unique_gather>() && !node->is_type<non_max_suppression_gather>()) {
-            // always to skip, no runtime execution
-            node->can_be_optimized(true);
-            GPU_DEBUG_TRACE_DETAIL << "[mark_runtime_skippable_nodes] : " << node->id() << " has only shape_of as users. Set can_be_optimized always"
+            // always to skip, no runtime execution, no alias edge (own_storage + noop_skip => no output allocation)
+            node->set_exec_mode(exec_mode::noop_skip);
+            GPU_DEBUG_TRACE_DETAIL << "[mark_runtime_skippable_nodes] : " << node->id() << " has only shape_of as users. Set noop_skip"
                                    << std::endl;
             continue;
         }
@@ -59,7 +61,7 @@ void mark_runtime_skippable_nodes::run(program& p) {
         program_helpers::do_for_types<gather>(*node, [](gather_node& node) {
             // Check pattern
             auto impl_params = node.get_kernel_impl_params();
-            if (node.has_fused_primitives() || (impl_params->get_input_layout(0).data_type != impl_params->get_output_layout().data_type) ||
+            if (node.is_output() || node.has_fused_primitives() || (impl_params->get_input_layout(0).data_type != impl_params->get_output_layout().data_type) ||
                 node.get_dependency(1).is_constant() || node.get_dependency(1).is_type<data>()) {
                 return;
             }
@@ -72,11 +74,9 @@ void mark_runtime_skippable_nodes::run(program& p) {
                 auto axis = impl_params->typed_desc<gather>()->axis;
                 if (impl_params->get_input_layout(0).get_partial_shape()[axis] == -1 || impl_params->get_input_layout(1).get_partial_shape()[0] == -1 ||
                     impl_params->get_input_layout(0).get_partial_shape()[axis] == impl_params->get_input_layout(1).get_partial_shape()[0]) {
-                    // May be skipped
-                    node.can_be_optimized(true);
-                    // Set runtime skippable only when the node is set as can_be_optimized finally.
-                    node.set_runtime_skippable(true);
-                    GPU_DEBUG_TRACE_DETAIL << "[mark_runtime_skippable_nodes] : " << node.id() << " can_be_optimized" << std::endl;
+                    if (inplace_proposal_guard::propose_conditional_skip_view(node, 0, 0)) {
+                        GPU_DEBUG_TRACE_DETAIL << "[mark_runtime_skippable_nodes] : " << node.id() << " can_be_optimized" << std::endl;
+                    }
                 }
             }
         });
@@ -102,10 +102,9 @@ void mark_runtime_skippable_nodes::run(program& p) {
                 if (node.have_user_with_type<concatenation>() && node.get_users().size() == 1) {
                     return;
                 }
-                node.can_be_optimized(true);
-                // Set runtime skippable only when the node is set as can_be_optimized finally.
-                node.set_runtime_skippable(true);
-                GPU_DEBUG_TRACE_DETAIL << "[mark_runtime_skippable_nodes] : " << node.id() << " can_be_optimized" << std::endl;
+                if (inplace_proposal_guard::propose_conditional_skip_view(node, 0, 0)) {
+                    GPU_DEBUG_TRACE_DETAIL << "[mark_runtime_skippable_nodes] : " << node.id() << " can_be_optimized" << std::endl;
+                }
             }
         });
 
@@ -114,6 +113,16 @@ void mark_runtime_skippable_nodes::run(program& p) {
             if (node.is_output() || node.has_fused_primitives() || (impl_params->get_input_layout(0).format != impl_params->get_output_layout().format) ||
                 (impl_params->get_input_layout(0).data_type != impl_params->get_output_layout().data_type)) {
                 return;
+            }
+
+            // If the user is an in-place concatenation, priority should be given to the in place concat optimization.
+            // Concat in-place is decided earlier and already counts on strided_slice writing into the concat buffer.
+            if (!node.is_dynamic()) {
+                for (const auto* user : node.get_users()) {
+                    if (user->is_type<concatenation>() && user->can_be_optimized()) {
+                        return;
+                    }
+                }
             }
 
             auto prim = impl_params->typed_desc<strided_slice>();
@@ -141,10 +150,18 @@ void mark_runtime_skippable_nodes::run(program& p) {
             if (!end.empty() && !is_valid) {
                 return;
             }
-            node.can_be_optimized(true);
-            // Set runtime skippable only when the node is set as can_be_optimized finally.
-            node.set_runtime_skippable(true);
-            GPU_DEBUG_TRACE_DETAIL << "[mark_runtime_skippable_nodes] : " << node.id() << " can_be_optimized" << std::endl;
+            if (!node.is_dynamic()) {
+                if (node.get_input_layout(0) == node.get_output_layout(false)) {
+                    const auto off = node.get_output_layout(false).data_padding ? offset_mode::layout_padding : offset_mode::zero;
+                    if (inplace_proposal_guard::propose_view(node, 0, 0, binding_certainty::must_alias, off, 0, exec_mode::noop_skip)) {
+                        GPU_DEBUG_TRACE_DETAIL << "[mark_runtime_skippable_nodes] : " << node.id() << " static noop_skip" << std::endl;
+                    }
+                }
+                return;
+            }
+            if (inplace_proposal_guard::propose_conditional_skip_view(node, 0, 0)) {
+                GPU_DEBUG_TRACE_DETAIL << "[mark_runtime_skippable_nodes] : " << node.id() << " can_be_optimized" << std::endl;
+            }
         });
 
         program_helpers::do_for_types<broadcast>(*node, [](broadcast_node& node) {
@@ -184,10 +201,9 @@ void mark_runtime_skippable_nodes::run(program& p) {
                     }
                 }
 
-                node.can_be_optimized(true);
-                // Set runtime skippable only when the node is set as can_be_optimized finally.
-                node.set_runtime_skippable(true);
-                GPU_DEBUG_TRACE_DETAIL << "[mark_runtime_skippable_nodes] : " << node.id() << " can_be_optimized" << std::endl;
+                if (inplace_proposal_guard::propose_conditional_skip_view(node, 0, 0)) {
+                    GPU_DEBUG_TRACE_DETAIL << "[mark_runtime_skippable_nodes] : " << node.id() << " can_be_optimized" << std::endl;
+                }
             }
         });
 
@@ -211,90 +227,101 @@ void mark_runtime_skippable_nodes::run(program& p) {
                     return;
                 }
 
-                node.can_be_optimized(true);
-                // Set runtime skippable only when the node is set as can_be_optimized finally.
-                node.set_runtime_skippable(true);
-                GPU_DEBUG_TRACE_DETAIL << "[mark_runtime_skippable_nodes] : " << node.id() << " can_be_optimized" << std::endl;
+                if (inplace_proposal_guard::propose_conditional_skip_view(node, 0, 0)) {
+                    GPU_DEBUG_TRACE_DETAIL << "[mark_runtime_skippable_nodes] : " << node.id() << " can_be_optimized" << std::endl;
+                }
             }
         });
 
         program_helpers::do_for_types<scatter_elements_update>(*node, [](scatter_elements_update_node& node) {
             auto impl_params = node.get_kernel_impl_params();
 
-            if ((node.is_output() && node.get_dependency(0).is_input()) || node.has_fused_primitives() ||
+            if (node.is_output() || node.has_fused_primitives() ||
                 (impl_params->get_input_layout(0).format != impl_params->get_output_layout().format) ||
                 (impl_params->get_input_layout(0).data_type != impl_params->get_output_layout().data_type)) {
                 return;
             }
 
             if (node.is_dynamic()) {
-                node.can_be_optimized(true);
-                // Set runtime skippable only when the node is set as can_be_optimized finally.
-                node.set_runtime_skippable(true);
-                GPU_DEBUG_TRACE_DETAIL << "[mark_runtime_skippable_nodes] : " << node.id() << " can_be_optimized" << std::endl;
+                if (inplace_proposal_guard::propose_conditional_skip_view(node, 0, 0)) {
+                    GPU_DEBUG_TRACE_DETAIL << "[mark_runtime_skippable_nodes] : " << node.id() << " can_be_optimized" << std::endl;
+                }
             }
         });
 
         program_helpers::do_for_types<scatter_update>(*node, [](scatter_update_node& node) {
             auto impl_params = node.get_kernel_impl_params();
 
-            if ((node.is_output() && node.get_dependency(0).is_input()) || node.has_fused_primitives() ||
+            if (node.is_output() || node.has_fused_primitives() ||
                 (impl_params->get_input_layout(0).format != impl_params->get_output_layout().format) ||
                 (impl_params->get_input_layout(0).data_type != impl_params->get_output_layout().data_type)) {
                 return;
             }
 
             if (node.is_dynamic()) {
-                node.can_be_optimized(true);
-                // Set runtime skippable only when the node is set as can_be_optimized finally.
-                node.set_runtime_skippable(true);
-                GPU_DEBUG_TRACE_DETAIL << "[mark_runtime_skippable_nodes] : " << node.id() << " can_be_optimized" << std::endl;
+                if (inplace_proposal_guard::propose_conditional_skip_view(node, 0, 0)) {
+                    GPU_DEBUG_TRACE_DETAIL << "[mark_runtime_skippable_nodes] : " << node.id() << " can_be_optimized" << std::endl;
+                }
             }
         });
 
         program_helpers::do_for_types<scatter_nd_update>(*node, [](scatter_nd_update_node& node) {
             auto impl_params = node.get_kernel_impl_params();
 
-            if ((node.is_output() && node.get_dependency(0).is_input()) || node.has_fused_primitives() ||
+            if (node.is_output() || node.has_fused_primitives() ||
                 (impl_params->get_input_layout(0).format != impl_params->get_output_layout().format) ||
                 (impl_params->get_input_layout(0).data_type != impl_params->get_output_layout().data_type)) {
                 return;
             }
 
             if (node.is_dynamic()) {
-                node.can_be_optimized(true);
-                // Set runtime skippable only when the node is set as can_be_optimized finally.
-                node.set_runtime_skippable(true);
-                GPU_DEBUG_TRACE_DETAIL << "[mark_runtime_skippable_nodes] : " << node.id() << " can_be_optimized" << std::endl;
+                if (inplace_proposal_guard::propose_conditional_skip_view(node, 0, 0)) {
+                    GPU_DEBUG_TRACE_DETAIL << "[mark_runtime_skippable_nodes] : " << node.id() << " can_be_optimized" << std::endl;
+                }
             }
         });
 
         program_helpers::do_for_types<dynamic_quantize>(*node, [](dynamic_quantize_node& node) {
             auto impl_params = node.get_kernel_impl_params();
 
-            if ((node.is_output() && node.get_dependency(0).is_input()) || node.has_fused_primitives() ||
+            if (node.is_output() || node.has_fused_primitives() ||
                 (impl_params->get_input_layout(0).format != impl_params->get_output_layout().format)) {
                 return;
             }
 
             if (node.is_dynamic()) {
-                node.can_be_optimized(true);
-                // Set runtime skippable only when the node is set as can_be_optimized finally.
-                node.set_runtime_skippable(true);
-                GPU_DEBUG_TRACE_DETAIL << "[mark_runtime_skippable_nodes] : " << node.id() << " can_be_optimized" << std::endl;
+                if (inplace_proposal_guard::propose_conditional_skip_view(node, 0, 0)) {
+                    GPU_DEBUG_TRACE_DETAIL << "[mark_runtime_skippable_nodes] : " << node.id() << " can_be_optimized" << std::endl;
+                }
             }
         });
 
         program_helpers::do_for_types<lora>(*node, [](lora_node& node) {
             // Dynamic LoRA can always potentially be with empty adapters
-            if (node.is_dynamic() && !node.has_fused_primitives()) {
-                node.can_be_optimized(true);
-                node.set_runtime_skippable(true);
-                GPU_DEBUG_TRACE_DETAIL << "[mark_runtime_skippable_nodes] : " << node.id() << " can_be_optimized" << std::endl;
+            if (!node.is_output() && node.is_dynamic() && !node.has_fused_primitives()) {
+                if (inplace_proposal_guard::propose_conditional_skip_view(node, 0, 0)) {
+                    GPU_DEBUG_TRACE_DETAIL << "[mark_runtime_skippable_nodes] : " << node.id() << " can_be_optimized" << std::endl;
+                }
             }
         });
 
         program_helpers::do_for_types<resample>(*node, [](resample_node& node) {
+            // F8: an output must own its buffer, as for the other skippable types.
+            // resample_inst::update_output_memory re-aliases _outputs[0] to the input on every execution, which discards
+            // a buffer bound via set_output_memory (plugin host outputs are rescued by the copy-back in sync_infer_request;
+            // remote outputs and direct set_output_memory callers are not).
+            if (node.is_output()) {
+                return;
+            }
+            // F8 (as F3): a static in-place concat predecessor writes into the concat buffer; skipping it would leave
+            // the slot unwritten.
+            if (!node.is_dynamic()) {
+                for (const auto* user : node.get_users()) {
+                    if (user->is_type<concatenation>() && user->can_be_optimized()) {
+                        return;
+                    }
+                }
+            }
             // try to skip resample when inpu/ouput are same
             auto impl_params = node.get_kernel_impl_params();
             auto prim = impl_params->typed_desc<resample>();
@@ -305,10 +332,17 @@ void mark_runtime_skippable_nodes::run(program& p) {
                 can_be_optimized = node.get_input_layout(0) == node.get_output_layout(false);
             }
             if (!node.has_fused_primitives() && can_be_optimized) {
-                node.can_be_optimized(true);
-                node.set_runtime_skippable(true);
-                GPU_DEBUG_TRACE_DETAIL << "[mark_runtime_skippable_nodes] : " << node.id() << " can_be_optimized" << std::endl;
+                if (!node.is_dynamic()) {
+                    const auto off = node.get_output_layout(false).data_padding ? offset_mode::layout_padding : offset_mode::zero;
+                    if (inplace_proposal_guard::propose_view(node, 0, 0, binding_certainty::must_alias, off, 0, exec_mode::noop_skip)) {
+                        GPU_DEBUG_TRACE_DETAIL << "[mark_runtime_skippable_nodes] : " << node.id() << " static noop_skip" << std::endl;
+                    }
+                } else if (inplace_proposal_guard::propose_conditional_skip_view(node, 0, 0)) {
+                    GPU_DEBUG_TRACE_DETAIL << "[mark_runtime_skippable_nodes] : " << node.id() << " can_be_optimized" << std::endl;
+                }
             }
         });
+
+        node->type()->propose_inplace_bindings(*node);
     }
 }
