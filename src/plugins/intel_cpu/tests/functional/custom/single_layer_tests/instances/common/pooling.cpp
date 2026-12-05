@@ -3,6 +3,19 @@
 //
 
 #include "custom/single_layer_tests/classes/pooling.hpp"
+
+#include <memory>
+#include <numeric>
+#include <vector>
+
+#include "gtest/gtest.h"
+#include "openvino/core/model.hpp"
+#include "openvino/core/partial_shape.hpp"
+#include "openvino/op/avg_pool.hpp"
+#include "openvino/op/parameter.hpp"
+#include "openvino/runtime/core.hpp"
+#include "openvino/runtime/properties.hpp"
+#include "openvino/runtime/tensor.hpp"
 #include "utils/cpu_test_utils.hpp"
 #include "utils/fusing_test_utils.hpp"
 #include "utils/filter_cpu_info.hpp"
@@ -353,6 +366,53 @@ INSTANTIATE_TEST_SUITE_P(smoke_AvgPoolV14_CPU_5D_NotOptimized, AvgPoolingV14Laye
 // 333
 
 #endif
+
+// Dynamic dilated MaxPool: kernel 2 with dilation 64 spans 65 values, more than the 64-wide dummy input used to
+// pick the primitive. Shape inference of that dummy input used to reject it, so compile_model() failed.
+const std::vector<maxPoolV8SpecificParams> paramsMaxV84D_DilatedKernelOverDummy = {
+        maxPoolV8SpecificParams{ {2, 2}, {64, 64}, {64, 64}, {0, 0}, {0, 0},
+                                 ov::element::Type_t::i32, 0,
+                                 ov::op::RoundingType::FLOOR, ov::op::PadType::EXPLICIT },
+};
+
+INSTANTIATE_TEST_SUITE_P(smoke_MaxPoolV8_CPU_4D_DilatedKernelOverDummy, MaxPoolingV8LayerCPUTest,
+                         ::testing::Combine(
+                                 ::testing::ValuesIn(paramsMaxV84D_DilatedKernelOverDummy),
+                                 ::testing::Values(InputShape{ {-1, 1, -1, -1}, {{1, 1, 129, 129}, {1, 1, 65, 65}} }),
+                                 ::testing::Values(ElementType::f32),
+                                 ::testing::Values(CPUSpecificParams{{}, {}, {"ref_any"}, "ref_any"}),
+                                 ::testing::Values(CPUTestUtils::empty_plugin_config)),
+                         MaxPoolingV8LayerCPUTest::getTestCaseName);
+
+// AvgPool-16 built with an empty dilation list, which means 1 on every spatial axis. With dynamic spatial axes the
+// node used to index that empty list while sizing the dummy input, and crashed.
+TEST(AvgPoolingV16CPUTest, smoke_EmptyDilationsDynamic) {
+    auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, 1, -1, -1});
+    auto pool = std::make_shared<ov::op::v16::AvgPool>(input,
+                                                       ov::Strides{2, 2},
+                                                       ov::Strides{},
+                                                       ov::Shape{0, 0},
+                                                       ov::Shape{0, 0},
+                                                       ov::Shape{2, 2},
+                                                       true,
+                                                       ov::op::RoundingType::FLOOR,
+                                                       ov::op::PadType::EXPLICIT);
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{pool}, ov::ParameterVector{input});
+
+    ov::Core core;
+    auto compiled = core.compile_model(model, "CPU", {ov::hint::inference_precision(ov::element::f32)});
+    auto request = compiled.create_infer_request();
+    std::vector<float> values(16);
+    std::iota(values.begin(), values.end(), 0.0F);
+    request.set_input_tensor(ov::Tensor(ov::element::f32, ov::Shape{1, 1, 4, 4}, values.data()));
+    request.infer();
+
+    // 2x2 averages of the 4x4 input 0..15
+    const auto output = request.get_output_tensor();
+    const auto* result = output.data<const float>();
+    EXPECT_EQ(std::vector<float>(result, result + output.get_size()), (std::vector<float>{2.5F, 4.5F, 10.5F, 12.5F}));
+}
+
 }  // namespace Pooling
 }  // namespace test
 }  // namespace ov
