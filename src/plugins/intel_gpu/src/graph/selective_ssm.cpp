@@ -8,6 +8,7 @@
 #include <utility>
 #include <vector>
 
+#include "inplace_proposal_guard.h"
 #include "json_object.h"
 #include "primitive_type_base.h"
 #include "selective_ssm_inst.h"
@@ -15,6 +16,12 @@
 #include "to_string_utils.h"
 
 namespace cldnn {
+template <>
+void primitive_type_base<selective_ssm>::propose_inplace_bindings(program_node& node) const {
+    if (node.get_outputs_count() >= 2 && node.get_dependencies().size() > 5) {
+        inplace_proposal_guard::propose_view(node, 1, 5, binding_certainty::may_alias, offset_mode::zero, 0, exec_mode::run_kernel);
+    }
+}
 GPU_DEFINE_PRIMITIVE_TYPE_ID(selective_ssm)
 
 layout selective_ssm_inst::calc_output_layout(const selective_ssm_node& node, const kernel_impl_params& impl_param) {
@@ -80,6 +87,7 @@ void selective_ssm_inst::update_empty_sequence_output() {
     if (!empty_sequence) {
         if (_state_output_aliased) {
             _outputs[1] = std::move(_state_output_memory);
+            note_allocated_output(1);  // the memory the generic path had allocated before the empty-sequence alias
             _max_output_layout_count[1] = _state_output_max_layout_count;
             _state_output_max_layout_count = 0;
             _state_output_aliased = false;
@@ -97,6 +105,7 @@ void selective_ssm_inst::update_empty_sequence_output() {
     if (!_outputs[0]) {
         auto dummy = _network.get_engine().allocate_memory(layout{{1}, data_types::u8, format::bfyx});
         _outputs[0] = _network.get_engine().reinterpret_buffer(*dummy, sequence_output_layout);
+        note_output_state(0, port_mem_state::direct_owned);
         _max_output_layout_count[0] = 0;
         set_flag(ExecutionFlags::MEMORY_CHANGED);
     }
@@ -109,6 +118,7 @@ void selective_ssm_inst::update_empty_sequence_output() {
 
     if (!_outputs[1] || !_network.get_engine().is_the_same_buffer(*_outputs[1], *state_input)) {
         _outputs[1] = state_input;
+        note_output_state(1, port_mem_state::aliased_borrowed, dependencies().at(5).first, static_cast<size_t>(dependencies().at(5).second));
         _max_output_layout_count[1] = state_input->get_layout().get_linear_size();
         set_flag(ExecutionFlags::MEMORY_CHANGED);
     }

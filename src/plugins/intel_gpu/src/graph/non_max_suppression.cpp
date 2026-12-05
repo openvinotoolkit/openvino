@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 #include "non_max_suppression_inst.h"
+#include "inplace_proposal_guard.h"
 #include "primitive_type_base.h"
 #include "json_object.h"
 #include <string>
@@ -88,6 +89,21 @@ std::string non_max_suppression_inst::to_string(non_max_suppression_node const& 
 // -----------------------------------------------
 // non_max_suppression_gather
 // -----------------------------------------------
+template <>
+void primitive_type_base<non_max_suppression_gather>::propose_inplace_bindings(program_node& node) const {
+    const size_t n_ports = std::min<size_t>(std::min<size_t>(3u, node.get_outputs_count()), node.get_dependencies().size());
+    for (size_t k = 0; k < n_ports; ++k) {
+        if (!node.is_output()) {
+            inplace_proposal_guard::propose_view(node,
+                                                 static_cast<uint16_t>(k),
+                                                 static_cast<int32_t>(k),
+                                                 binding_certainty::may_alias,
+                                                 offset_mode::zero,
+                                                 0,
+                                                 exec_mode::conditional_skip);
+        }
+    }
+}
 GPU_DEFINE_PRIMITIVE_TYPE_ID(non_max_suppression_gather)
 
 layout non_max_suppression_gather_inst::calc_output_layout(non_max_suppression_gather_node const& node, kernel_impl_params const& impl_param) {
@@ -153,18 +169,15 @@ void non_max_suppression_gather_inst::update_output_memory() {
             return;
         }
 
-        if (output_memory_ptr(i) != nullptr && _network.get_engine().is_the_same_buffer(output_memory(i), input_memory(i))) {
-            return;
+        if (output_memory_ptr(i) != nullptr && _network.get_engine().is_the_same_buffer(output_memory(i), input_memory(i)) &&
+            output_memory(i).get_layout().identical(_impl_params->get_output_layout(i))) {
+            continue;
         }
 
-        // Can_be_optimized nodes are allocating from memory_pool too. In this case,
-        // we need release the legacy output memory from memory pool explicitly.
-        if (static_cast<bool>(_outputs[i]) &&
-            get_node().get_program().get_config().get_enable_memory_pool()) {
-            _network.get_memory_pool().release_memory(_outputs[i].get(), get_node().get_unique_id(), get_node().id(), _network.get_id());
-        }
-        _outputs[i] = {_network.get_engine().reinterpret_buffer(input_memory(i), _impl_params->get_output_layout(i))};
+        // port k borrows dependency k (the legacy rule; the provider record keeps the exact dependency port)
+        bind_output_alias_of_input(i, i, _impl_params->get_output_layout(i));
     }
+    _mem_allocated = false;
 }
 
 non_max_suppression_gather_inst::typed_primitive_inst(network& network, non_max_suppression_gather_node const& node) : parent(network, node) {}

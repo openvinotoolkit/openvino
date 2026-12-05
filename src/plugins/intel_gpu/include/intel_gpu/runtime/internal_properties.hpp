@@ -61,6 +61,36 @@ inline std::istream& operator>>(std::istream& is, QueueTypes& val) {
     return is;
 }
 
+// UIA-3a-i: selector of the memory optimization architecture. `legacy` keeps the memory_pool restriction rules of the base; `unified_pool` is the
+// unified in-place architecture. Not part of the model cache key.
+enum class MemoryOptMode : uint8_t {
+    legacy = 0,
+    unified_pool = 1,
+};
+
+inline std::ostream& operator<<(std::ostream& os, const MemoryOptMode& val) {
+    switch (val) {
+        case MemoryOptMode::legacy: os << "legacy"; break;
+        case MemoryOptMode::unified_pool: os << "unified_pool"; break;
+        default: os << "unknown";
+    }
+
+    return os;
+}
+
+inline std::istream& operator>>(std::istream& is, MemoryOptMode& val) {
+    std::string str;
+    is >> str;
+    if (str == "legacy") {
+        val = MemoryOptMode::legacy;
+    } else if (str == "unified_pool") {
+        val = MemoryOptMode::unified_pool;
+    } else {
+        OPENVINO_THROW("Unsupported MemoryOptMode value: ", str);
+    }
+    return is;
+}
+
 enum class DumpFormat : uint8_t {
     binary = 0,
     text = 1,
@@ -134,6 +164,8 @@ static constexpr Property<std::shared_ptr<GpuWeightlessCacheMap>, PropertyMutabi
 static constexpr Property<QueueTypes, PropertyMutability::RW> queue_type{"GPU_QUEUE_TYPE"};
 
 static constexpr Property<bool, PropertyMutability::RW> enable_memory_pool{"GPU_ENABLE_MEMORY_POOL"};
+static constexpr Property<MemoryOptMode, PropertyMutability::RW> memory_optimization_mode{"GPU_MEMORY_OPTIMIZATION_MODE"};
+static constexpr Property<bool, PropertyMutability::RW> enable_alias_shadow_validation{"GPU_ENABLE_ALIAS_SHADOW_VALIDATION"};
 static constexpr Property<bool, PropertyMutability::RW> optimize_data{"GPU_OPTIMIZE_DATA"};
 static constexpr Property<bool, PropertyMutability::RW> allow_static_input_reorder{"GPU_ALLOW_STATIC_INPUT_REORDER"};
 static constexpr Property<bool, PropertyMutability::RW> partial_build_program{"GPU_PARTIAL_BUILD"};
@@ -200,6 +232,7 @@ static constexpr Property<std::vector<std::string>, ov::PropertyMutability::RW> 
 static constexpr Property<DumpFormat, ov::PropertyMutability::RW> dump_tensors_format{"GPU_DUMP_TENSORS_FORMAT"};
 static constexpr Property<std::string, ov::PropertyMutability::RW> dump_memory_pool_path{"GPU_DUMP_MEMORY_POOL_PATH"};
 static constexpr Property<size_t, ov::PropertyMutability::RW> dump_memory_pool{"GPU_DUMP_MEMORY_POOL"};
+static constexpr Property<size_t, ov::PropertyMutability::RW> dump_alloc_trace{"GPU_DUMP_ALLOC_TRACE"};
 static constexpr Property<int32_t, ov::PropertyMutability::RW> dump_batch_limit{"GPU_DUMP_BATCH_LIMIT"};
 static constexpr Property<std::set<int64_t>, ov::PropertyMutability::RW> dump_iterations{"GPU_DUMP_ITERATIONS"};
 static constexpr Property<size_t, ov::PropertyMutability::RW> host_time_profiling{"GPU_HOST_TIME_PROFILING"};
@@ -249,8 +282,46 @@ static constexpr Property<size_t, ov::PropertyMutability::RW> gr_scratch_limit_m
 static constexpr Property<std::string, ov::PropertyMutability::RW> gr_kernel_selection{"GPU_GR_KERNEL_SELECTION"};
 static constexpr Property<std::vector<std::string>, ov::PropertyMutability::RW> force_fp32_layer_types{"GPU_FORCE_FP32_LAYER_TYPES"};
 static constexpr Property<std::vector<std::string>, ov::PropertyMutability::RW> force_fp32_layer_names{"GPU_FORCE_FP32_LAYER_NAMES"};
+static constexpr Property<uint64_t, PropertyMutability::RO> inplace_analysis_exception_count{"GPU_INPLACE_ANALYSIS_EXCEPTION_COUNT"};
 }  // namespace ov::intel_gpu
 
 namespace cldnn {
 using ov::intel_gpu::QueueTypes;
+
+enum class tensor_space : uint8_t { output = 0, internal_buf = 1, OUTPUT = output, INTERNAL = internal_buf };
+
+// Port-level tensor identity: uid is 1-based on newly compiled graphs (0 is the unassigned sentinel; v3 blobs may still carry 0).
+struct tensor_key {
+    uint64_t raw = 0;
+
+    static constexpr tensor_key make(uint32_t uid, tensor_space sp, uint16_t port) noexcept {
+        return tensor_key{(static_cast<uint64_t>(uid) << 32) | (static_cast<uint64_t>(sp) << 16) | static_cast<uint64_t>(port)};
+    }
+    constexpr bool valid() const noexcept { return (raw >> 32) != 0; }
+    constexpr uint32_t uid() const noexcept { return static_cast<uint32_t>(raw >> 32); }
+    constexpr tensor_space space() const noexcept { return static_cast<tensor_space>((raw >> 16) & 0xFFFFu); }
+    constexpr uint16_t port() const noexcept { return static_cast<uint16_t>(raw & 0xFFFFu); }
+
+    friend constexpr bool operator==(tensor_key a, tensor_key b) noexcept { return a.raw == b.raw; }
+    friend constexpr bool operator!=(tensor_key a, tensor_key b) noexcept { return a.raw != b.raw; }
+    friend constexpr bool operator<(tensor_key a, tensor_key b) noexcept { return a.raw < b.raw; }
+};
+
+struct tensor_key_hasher {
+    size_t operator()(tensor_key k) const noexcept {
+        return std::hash<uint64_t>{}(k.raw);
+    }
+};
+
+struct pool_interval {
+    uint32_t birth = 0;
+    uint32_t death = 0;
+    bool death_inf = false;
+    bool valid = false;
+
+    // Only called when both intervals are valid; invalid-interval semantics are governed by the caller per mode.
+    constexpr bool overlaps(const pool_interval& o) const noexcept {
+        return (death_inf || death >= o.birth) && (o.death_inf || o.death >= birth);
+    }
+};
 }  // namespace cldnn

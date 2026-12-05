@@ -14,6 +14,13 @@
 #include "to_string_utils.h"
 
 namespace cldnn {
+template <>
+std::vector<input_write_effect> primitive_type_base<paged_gated_delta_net>::get_input_write_effects(const program_node& node) const {
+    if (node.get_dependencies().size() > 3) {
+        return {{3u, write_effect_kind::paged_cache_update, false}};
+    }
+    return {};
+}
 GPU_DEFINE_PRIMITIVE_TYPE_ID(paged_gated_delta_net)
 
 layout paged_gated_delta_net_inst::calc_output_layout(const paged_gated_delta_net_node& node, const kernel_impl_params& impl_param) {

@@ -7,12 +7,52 @@
 #include "intel_gpu/plugin/common_utils.hpp"
 #include "intel_gpu/plugin/multi_tensor_variable_state.hpp"
 #include "kv_cache_inst.h"
+#include "inplace_proposal_guard.h"
 #include "primitive_type_base.h"
+#include "program_helpers.h"
+#include "read_value_inst.h"
 #include <sstream>
 #include <json_object.h>
 #include "utils.hpp"
 
 namespace cldnn {
+template <>
+void primitive_type_base<kv_cache>::propose_inplace_bindings(program_node& node) const {
+    if (node.get_dependencies().empty()) {
+        return;
+    }
+    const auto dep0 = node.get_dependency_with_port(0);
+    if (dep0.first == nullptr) {
+        return;
+    }
+    const auto owner = program_helpers::resolve_buffer_owner(*dep0.first,
+                                                             program_helpers::view_resolution::settled_only,
+                                                             false,
+                                                             std::max(0, dep0.second));
+    const bool target_ok = owner.owner != nullptr && owner.owner->is_type<read_value>() &&
+                           owner.owner->as<read_value>().get_primitive()->variable_id ==
+                               node.as<kv_cache>().get_primitive()->variable_info.variable_id;
+    if (target_ok) {
+        inplace_proposal_guard::propose_overwrite(node,
+                                                  0,
+                                                  0,
+                                                  binding_certainty::may_alias,
+                                                  alias_relation::slice_write,
+                                                  node.get_exec_mode());
+        auto spec = node.get_port_binding(0);
+        spec.off_mode = offset_mode::runtime_dynamic;
+        node.set_port_binding(0, spec);
+    }
+}
+
+template <>
+std::vector<input_write_effect> primitive_type_base<kv_cache>::get_input_write_effects(const program_node& node) const {
+    const auto desc = node.as<kv_cache>().get_primitive();
+    if (desc->update_kv && !node.get_dependencies().empty()) {
+        return {{0u, write_effect_kind::kv_scatter_in0, true}};
+    }
+    return {};
+}
 GPU_DEFINE_PRIMITIVE_TYPE_ID(kv_cache)
 
 kv_cache_inst::typed_primitive_inst(network& network, const kv_cache_node& node) :

@@ -8,10 +8,18 @@
 
 #include "dynamic_quantize_inst.h"
 #include "fully_connected_inst.h"
+#include "inplace_proposal_guard.h"
 #include "json_object.h"
 #include "primitive_type_base.h"
 
 namespace cldnn {
+template <>
+void primitive_type_base<dynamic_quantize>::propose_inplace_bindings(program_node& node) const {
+    // Ensure ports 1..N (scale / zp / precomputed_reduction) always stay own_storage even when port 0 is conditional_skip view.
+    for (size_t k = 1; k < node.get_outputs_count(); ++k) {
+        node.set_port_binding(k, port_binding_spec{});
+    }
+}
 GPU_DEFINE_PRIMITIVE_TYPE_ID(dynamic_quantize);
 
 // We should skip dynamic_quantization execution for 2nd token of LLM because it does not show performance gain.
@@ -147,7 +155,7 @@ void dynamic_quantize_inst::on_execute() {
 }
 
 void dynamic_quantize_inst::update_output_memory() {
-    if (!can_be_optimized()) {
+    if (!can_be_optimized() || is_output()) {
         return;
     }
 
@@ -166,13 +174,7 @@ void dynamic_quantize_inst::update_output_memory() {
 
     OPENVINO_ASSERT(input_memory_ptr() != nullptr, "[GPU] Failed to reuse input in ", id(), " primitive: input memory was not allocated");
 
-    // Can_be_optimized nodes are allocating from memory_pool too. In this case,
-    // we need release the legacy output memory from memory pool explicitly.
-    if (static_cast<bool>(_outputs[0]) && get_node().get_program().get_config().get_enable_memory_pool()) {
-        _network.get_memory_pool().release_memory(_outputs[0].get(), get_node().get_unique_id(), get_node().id(), _network.get_id());
-    }
-
-    _outputs[0] = input_memory_ptr();
+    bind_output_alias_of_input(0, 0, _impl_params->get_output_layout(0));
     _mem_allocated = false;
 }
 }  // namespace cldnn

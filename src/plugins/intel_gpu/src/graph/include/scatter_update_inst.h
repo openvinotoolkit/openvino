@@ -9,6 +9,8 @@
 #include <string>
 
 namespace cldnn {
+struct program_node;
+
 template <>
 struct typed_program_node<scatter_update> : public typed_program_node_base<scatter_update> {
 private:

@@ -192,7 +192,11 @@ std::string crop_inst::to_string(crop_node const& node) {
     return primitive_description.str();
 }
 
-crop_inst::typed_primitive_inst(network& network, crop_node const& node) : parent(network, node) {
+// F26/T1: a static can_be_optimized crop never owns its output. network::allocate_primitives() binds it to the producer buffer in the PO pass
+// (primitive_inst.cpp fills the unbound output), so allocate_output() must not create a block that would linger until then. Same condition as the
+// construction-time update_output_memory() call below.
+crop_inst::typed_primitive_inst(network& network, crop_node const& node)
+    : parent(network, node, !(!node.is_dynamic() && node.can_be_optimized()) && do_allocate_memory(node)) {
     const auto& ref_in_sizes = argument->reference_input;
     const auto in_layout = node.get_input_layout();
     const auto& offsets = argument->offsets;
@@ -279,13 +283,7 @@ void crop_inst::update_output_memory() {
         return;
     }
 
-    // Can_be_optimized nodes are allocating from memory_pool too. In this case,
-    // we need release the legacy output memory from memory pool explicitly.
-    if (static_cast<bool>(_outputs[0]) &&
-        get_node().get_program().get_config().get_enable_memory_pool()) {
-        get_network().get_memory_pool().release_memory(_outputs[0].get(), get_node().get_unique_id(), get_node().id(), get_network_id());
-    }
-    _outputs[0] = _network.get_engine().reinterpret_buffer(input_memory(), _impl_params->get_output_layout());
+    bind_output_alias_of_input(0, 0, _impl_params->get_output_layout());
     _mem_allocated = false;
 }
 

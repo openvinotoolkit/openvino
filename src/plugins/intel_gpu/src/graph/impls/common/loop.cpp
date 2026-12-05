@@ -147,6 +147,13 @@ struct loop_impl : typed_primitive_impl<loop> {
         auto num_iterations = instance.get_num_iterations();
         GPU_DEBUG_LOG << "num_iterations : " << num_iterations << std::endl;
 
+        // Outer scalars (trip_count, initial_execution_condition) are read on the host from usm_host memory, whose
+        // mem_lock does not synchronize. update_shape only synchronizes what shape infer depends on (dep0,
+        // num_iteration), not trip_count. Wait for the dependencies only when such a scalar will actually be read.
+        if (!instance.get_trip_count_id().empty() || !instance.get_initial_execution_id().empty()) {
+            stream.wait_for_events(events);
+        }
+
         // read trip_count from outer network
         int64_t trip_count = -1;
         if (!instance.get_trip_count_id().empty()) {
@@ -188,10 +195,19 @@ struct loop_impl : typed_primitive_impl<loop> {
             return ev;
         }
 
+        // UIA-1b (NEW-3b): an external input buffer swapped under an unchanged layout leaves the body bound to the old buffer (preprocessing runs
+        // once per shape). Redo only the input side: output mappings own state that must survive.
+        if (instance.preproc_memories_done && instance.external_inputs_rebound()) {
+            instance.backedge_memory_mappings.clear();
+            instance.concatenated_input_mem_mappings.clear();
+            instance.preproc_memories_done = false;
+        }
+
         if (!instance.preproc_memories_done) {
             instance.preprocess_output_memory(num_iterations);
             instance.preprocess_input_memory(num_iterations);
             instance.preprocess_backedge_memory();
+            instance.snapshot_external_inputs();
             instance.preproc_memories_done = true;
         }
 

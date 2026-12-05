@@ -5,6 +5,7 @@
 #pragma once
 #include "intel_gpu/primitives/scatter_nd_update.hpp"
 #include "primitive_inst.h"
+#include "scatter_update_inst.h"
 #include <string>
 
 namespace cldnn {

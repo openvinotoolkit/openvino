@@ -3,6 +3,7 @@
 //
 
 #include "moe_mask_gen_inst.h"
+#include "inplace_proposal_guard.h"
 #include "primitive_type_base.h"
 #include "json_object.h"
 #include "to_string_utils.h"
@@ -69,6 +70,21 @@ std::string moe_mask_gen_inst::to_string(moe_mask_gen_node const& node) {
 
 moe_mask_gen_inst::typed_primitive_inst(network& network, moe_mask_gen_node const& node) : parent(network, node) { }
 
+template <>
+void primitive_type_base<moe_mask_gen_reshape>::propose_inplace_bindings(program_node& node) const {
+    const size_t n_ports = std::min<size_t>(std::min<size_t>(4u, node.get_outputs_count()), node.get_dependencies().size());
+    for (size_t k = 0; k < n_ports; ++k) {
+        if (!node.is_output()) {
+            inplace_proposal_guard::propose_view(node,
+                                                 static_cast<uint16_t>(k),
+                                                 static_cast<int32_t>(k),
+                                                 binding_certainty::must_alias,
+                                                 offset_mode::zero,
+                                                 0,
+                                                 exec_mode::noop_skip);
+        }
+    }
+}
 GPU_DEFINE_PRIMITIVE_TYPE_ID(moe_mask_gen_reshape)
 layout moe_mask_gen_reshape_inst::calc_output_layout(moe_mask_gen_reshape_node const& node, kernel_impl_params const& impl_param) {
     OPENVINO_THROW("moe_mask_gen has multiple outputs so only supports allow_new_shape_infer = true.");
@@ -136,21 +152,20 @@ void moe_mask_gen_reshape_inst::update_output_memory() {
         build_deps();
     }
 
-    _mem_allocated = false;
     if (_impl_params->get_input_layout(0).is_dynamic()) {
         return;
     }
-    for (size_t i = 0; i < _outputs.size(); ++i) {
-        if (static_cast<bool>(_outputs[i]) && get_node().get_program().get_config().get_enable_memory_pool()) {
-            _network.get_memory_pool().release_memory(_outputs[i].get(), get_node().get_unique_id(), get_node().id(), _network.get_id());
+    for (size_t i = 0; i < 4; ++i) {
+        if (input_memory_ptr(i) == nullptr) {
+            return;
         }
     }
-
-    _outputs = {
-        _network.get_engine().reinterpret_buffer(input_memory(0), _impl_params->get_output_layout(0)),
-        _network.get_engine().reinterpret_buffer(input_memory(1), _impl_params->get_output_layout(1)),
-        _network.get_engine().reinterpret_buffer(input_memory(2), _impl_params->get_output_layout(2)),
-        _network.get_engine().reinterpret_buffer(input_memory(3), _impl_params->get_output_layout(3))
-    };
+    // port k borrows dependency k; every port returns its owned pool block (flag still set) before the flag is cleared
+    if (_outputs.size() < 4)
+        _outputs.resize(4);
+    for (size_t i = 0; i < 4; ++i) {
+        bind_output_alias_of_input(i, i, _impl_params->get_output_layout(i));
+    }
+    _mem_allocated = false;
 }
 }  // namespace cldnn

@@ -3,6 +3,12 @@
 //
 
 #include "intel_gpu/graph/network.hpp"
+#include <iostream>
+#include <mutex>
+
+#include "alias_oracle.h"
+#include "class_lifetime.h"
+#include "exec_axis.h"
 
 #include <algorithm>
 #include <fstream>
@@ -12,6 +18,9 @@
 #include <set>
 #include <stack>
 #include <string>
+#ifndef NDEBUG
+#include <unordered_map>
+#endif
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -21,7 +30,13 @@
 #include "debug_helper.hpp"
 #include "deconvolution_inst.h"
 #include "fully_connected_inst.h"
+#include "assign_inst.h"
+#ifdef GPU_DEBUG_CONFIG
+#include "concatenation_inst.h"
+#include "data_inst.h"
+#endif
 #include "input_layout_inst.h"
+#include "runtime_concat_order.h"
 #include "intel_gpu/graph/kernel_impl_params.hpp"
 #include "intel_gpu/graph/program.hpp"
 #include "intel_gpu/graph/serialization/map_serializer.hpp"
@@ -284,6 +299,20 @@ network::network(program::ptr program, stream::ptr stream, bool is_internal, boo
         _gc_runtime = ov::intel_gpu::mlir::MLIRGpuRuntime::create(*_stream, _engine);
     }
 #endif
+    // Phase 0.5b: arm the runtime alias oracle (report only). Imported programs have no analysis and are skipped with a reason.
+    if (_program->get_config().get_enable_alias_shadow_validation()) {
+        _alias_oracle_report = std::make_unique<alias_oracle_report>();
+        const auto* vr = _program->get_alias_validation_report();
+        if (_internal) {
+            _alias_oracle_report->skipped_reason = "internal";
+        } else if (_program->is_body_program()) {
+            _alias_oracle_report->skipped_reason = "body";
+        } else if (_program->get_alias_analysis() == nullptr || vr == nullptr || !vr->ran) {
+            _alias_oracle_report->skipped_reason = "no_analysis";
+        } else {
+            _alias_oracle_pending = true;
+        }
+    }
 }
 
 network::network(program::ptr program, bool is_internal, bool is_primary_stream)
@@ -484,9 +513,45 @@ event::ptr network::set_input_data(const primitive_id& id, memory::ptr data, boo
 
 void network::add_default_output_chains() {
     GPU_DEBUG_DEFINE_MEM_LOGGER("add_default_output_chains");
-    for (auto& output : _outputs) {
-        _output_chains.emplace(output->id(), build_output_chain(output, false));
+    for (const auto& slot : get_output_slots()) {
+        auto inst = slot.inst;
+        _output_chains.emplace(slot.endpoint_id, build_output_chain(inst, false, slot.port, &_output_chain_ports[slot.endpoint_id]));
     }
+}
+
+const std::vector<network_output_slot>& network::get_output_slots() const {
+    if (_output_slots_built_for == _outputs.size()) {
+        return _output_slots;
+    }
+    _output_slots.clear();
+    if (_program != nullptr) {
+        for (const auto& ep : _program->get_effective_output_endpoints()) {
+            auto it = _primitives.find(ep.target_id);
+            if (it != _primitives.end()) {
+                _output_slots.push_back({ep.endpoint_id, it->second, ep.target_port});
+            }
+        }
+    }
+    // output instances that no endpoint describes (e.g. outputs propagated through mutable_data) keep the legacy contract: id of the node, port 0
+    for (const auto& inst : _outputs) {
+        const bool covered = std::any_of(_output_slots.begin(), _output_slots.end(), [&](const network_output_slot& s) {
+            return s.inst == inst;
+        });
+        if (!covered) {
+            _output_slots.push_back({inst->id(), inst, 0});
+        }
+    }
+    _output_slots_built_for = _outputs.size();
+    return _output_slots;
+}
+
+std::shared_ptr<primitive_inst> network::find_output_instance(const primitive_id& id) const {
+    for (const auto& slot : get_output_slots()) {
+        if (slot.endpoint_id == id) {
+            return slot.inst;
+        }
+    }
+    return find_primitive(id);
 }
 
 void network::calculate_weights_cache_capacity() {
@@ -538,12 +603,51 @@ void network::calculate_weights_cache_capacity() {
     }
 }
 
-std::vector<primitive_inst*> network::build_output_chain(std::shared_ptr<primitive_inst>& p_inst, bool is_remote) {
+std::vector<primitive_inst*> network::build_output_chain(std::shared_ptr<primitive_inst>& p_inst,
+                                                         bool is_remote,
+                                                         size_t port,
+                                                         std::unordered_map<const primitive_inst*, size_t>* chain_ports) {
     std::vector<primitive_inst*> chain;
-    std::stack<const primitive_inst*> candidates;
+    // UIA-3a-ii: every candidate carries the output port that is followed through it (the data dependency edge names the port of its producer), so a Result
+    // behind a view of port k of a multi-output producer binds port k of that producer and not port 0. Single-output chains follow port 0 as before.
+    std::unordered_map<const primitive_inst*, size_t> local_ports;
+    auto& ports = chain_ports != nullptr ? *chain_ports : local_ports;
+    auto note_port = [&](const primitive_inst* inst, size_t p) {
+        if (p != 0) {
+            ports.emplace(inst, p);
+        }
+    };
+    std::stack<std::pair<const primitive_inst*, size_t>> candidates;
     auto& eng = get_engine();
 
-    const auto& mem_orig = p_inst->output_memory_ptr();
+    // UIA-3b-rem (S-A2, deviation 10): shadow check only. The chain is built from the runtime buffers (is_the_same_buffer) and stays that way; in a
+    // unified_active program every member the main traversal adds (mutable_data chains excluded) is expected to live in the storage class of the
+    // output tensor. A foreign member is counted (Debug only), never thrown: OC-1 (an unallocated dynamic output pulls in shape dependencies) makes
+    // the count non-zero on legitimate graphs.
+    const storage_graph* shadow_sg = nullptr;
+    const storage_class* shadow_cls = nullptr;
+#ifndef NDEBUG
+    if (_program != nullptr) {
+        shadow_sg = _program->get_storage_graph();
+        if (shadow_sg != nullptr && shadow_sg->unified_active()) {
+            shadow_cls = shadow_sg->class_of(p_inst->get_node(), static_cast<int32_t>(port));
+        } else {
+            shadow_sg = nullptr;
+        }
+    }
+#endif
+    auto shadow_check = [&](const primitive_inst* inst, size_t inst_port) {
+        if (shadow_sg == nullptr || shadow_cls == nullptr) {
+            return;
+        }
+        if (shadow_sg->class_of(inst->get_node(), static_cast<int32_t>(inst_port)) != shadow_cls) {
+            ++_output_chain_foreign_members;
+            GPU_DEBUG_LOG << "[UIA-3b-rem] output chain member " << inst->id() << " port " << inst_port
+                          << " is not in the storage class of the output tensor" << std::endl;
+        }
+    };
+
+    const auto& mem_orig = p_inst->output_memory_ptr(port);
 
     auto add_mdata_chain = [&](primitive_inst* p_inst) {
         auto* mdata_ptr = dynamic_cast<mutable_data_inst*>(p_inst);
@@ -576,20 +680,23 @@ std::vector<primitive_inst*> network::build_output_chain(std::shared_ptr<primiti
     };
 
     if (p_inst->can_be_optimized()) {
-        candidates.push(p_inst.get());
+        candidates.push({p_inst.get(), port});
     } else {
         chain.push_back(p_inst.get());
+        note_port(p_inst.get(), port);
     }
     add_mdata_chain(p_inst.get());
 
     // find all dependencies that are 'optimized'
     while (!candidates.empty()) {
-        const auto* cand = candidates.top();
+        const auto [cand, cand_port] = candidates.top();
         candidates.pop();
         // Add cand inst to the chain when cand's output is not allocated yet.
-        if (!p_inst->outputs_allocated() || (cand->outputs_allocated() && eng.is_the_same_buffer(*mem_orig, cand->output_memory()))) {
+        if (!p_inst->outputs_allocated() || (cand->outputs_allocated() && eng.is_the_same_buffer(*mem_orig, cand->output_memory(cand_port)))) {
             auto* nc_cand = const_cast<primitive_inst*>(cand);
             chain.push_back(nc_cand);
+            note_port(nc_cand, cand_port);
+            shadow_check(nc_cand, cand_port);
             add_mdata_chain(nc_cand);
         }
 
@@ -600,15 +707,23 @@ std::vector<primitive_inst*> network::build_output_chain(std::shared_ptr<primiti
         }
 
         for (const auto& dep : cand->dependencies()) {
+            const size_t dep_port = static_cast<size_t>(std::max<int32_t>(dep.second, 0));
+            // UIA-3a-ii: a dynamic remote output locks only the Result itself. An upstream dynamic node whose port is also read by another user
+            // (e.g. two Result reorders behind one port) is not pulled onto the user's buffer; it borrows it at runtime when that is provably safe.
+            if (is_remote && dep.first->is_dynamic() && dep.first->get_node().get_port_users_count(dep_port) != 1) {
+                continue;
+            }
             if (dep.first->can_be_optimized()) {
-                candidates.push(dep.first);
+                candidates.push({dep.first, dep_port});
             } else {
                 if (dep.first->outputs_allocated()) {
-                    const auto& mem_dep = dep.first->output_memory();
+                    const auto& mem_dep = dep.first->output_memory(dep_port);
                     // Add dep inst to the chain when dep's output is not allocated yet.
                     if (!p_inst->outputs_allocated() || eng.is_the_same_buffer(*mem_orig, mem_dep)) {
                         auto* nc_dep = const_cast<primitive_inst*>(dep.first);
                         chain.push_back(nc_dep);
+                        note_port(nc_dep, dep_port);
+                        shadow_check(nc_dep, dep_port);
                         add_mdata_chain(nc_dep);
                     }
                 }
@@ -625,9 +740,16 @@ std::vector<event::ptr> network::set_output_memory(const primitive_id& id, memor
     OPENVINO_ASSERT(mem_new != nullptr, "[GPU] Cannot set null output memory for ", id);
     GPU_DEBUG_TRACE_DETAIL << "Set output " << id << " " << mem_new->get_layout().to_short_string() << std::endl;
     std::vector<event::ptr> ret_ev;
-    std::shared_ptr<primitive_inst> p_inst = find_primitive(id);
+    std::shared_ptr<primitive_inst> p_inst = find_output_instance(id);
+    size_t out_port = 0;
+    for (const auto& slot : get_output_slots()) {
+        if (slot.endpoint_id == id) {
+            out_port = slot.port;
+            break;
+        }
+    }
 
-    const auto prev_out = p_inst->output_memory_ptr();
+    const auto prev_out = p_inst->output_memory_ptr(out_port);
     const bool same_buffer =
         prev_out && get_engine().is_the_same_buffer(*prev_out, *mem_new) && compare_expanded_layout(prev_out->get_layout(), mem_new->get_layout());
     if (!same_buffer) {
@@ -644,10 +766,19 @@ std::vector<event::ptr> network::set_output_memory(const primitive_id& id, memor
     // permute may become executable after shape inference.
     // Build before invalidation: the chain is filtered by the output's current buffer.
     auto& output_chains = is_remote ? _remote_output_chains : _output_chains;
+    auto& output_chain_ports = is_remote ? _remote_output_chain_ports : _output_chain_ports;
     auto o_iter = output_chains.find(id);
     if (o_iter == output_chains.end()) {
-        o_iter = output_chains.emplace(id, build_output_chain(p_inst, is_remote)).first;
+        o_iter = output_chains.emplace(id, build_output_chain(p_inst, is_remote, out_port, &output_chain_ports[id])).first;
     }
+    const auto chain_port_of = [&](const primitive_inst* prim) -> size_t {
+        const auto ports_it = output_chain_ports.find(id);
+        if (ports_it == output_chain_ports.end()) {
+            return prim == p_inst.get() ? out_port : 0;
+        }
+        const auto port_it = ports_it->second.find(prim);
+        return port_it != ports_it->second.end() ? port_it->second : 0;
+    };
 
     if (is_remote && p_inst->is_dynamic()) {
         const auto bound_it = _bound_user_output_memory.find(id);
@@ -667,13 +798,15 @@ std::vector<event::ptr> network::set_output_memory(const primitive_id& id, memor
 
     for (auto& prim : o_iter->second) {
         auto mem = mem_new;
-        if (!prim->is_dynamic() && prim->output_memory_ptr()) {
-            mem = eng.reinterpret_buffer(*mem_new, prim->output_memory().get_layout());
+        const size_t prim_port = chain_port_of(prim);
+        if (!prim->is_dynamic() && prim->output_memory_ptr(prim_port)) {
+            mem = eng.reinterpret_buffer(*mem_new, prim->output_memory(prim_port).get_layout());
         }
 
-        ret_ev.push_back(prim->set_output_memory(mem, (!prim->is_dynamic() || !is_remote)));
+        ret_ev.push_back(prim->set_output_memory(mem, (!prim->is_dynamic() || !is_remote), prim_port));
         // Dynamic output changes are marked by set_output_memory; bind arguments once input memory is ready.
-        if (!_reset_arguments && !prim->is_dynamic() &&
+        // UIA-3a-ii: a port bound right after its sibling ports were released leaves them unallocated; skip until all ports are allocated.
+        if (!_reset_arguments && !prim->is_dynamic() && prim->outputs_allocated() &&
             (prim->type() != cldnn::data::type_id() && (prim->type() != cldnn::mutable_data::type_id() || !prim->dependencies().empty()))) {
             prim->set_arguments();
         }
@@ -696,6 +829,10 @@ std::vector<event::ptr> network::set_output_memory(const primitive_id& id, memor
         }
     }
 
+    // UIA-1b: the host API pins the memory of the output instance (state external_locked; informational, internal code paths still follow the
+    // legacy is_output() rules)
+    if (p_inst->output_memory_ptr(out_port))
+        p_inst->note_output_state(out_port, port_mem_state::external_locked);
     return ret_ev;
 }
 
@@ -711,7 +848,7 @@ std::string network::get_primitive_info(const primitive_id& id) const {
 }
 
 bool network::does_node_need_lockable_output(const primitive_id& id) const {
-    auto prim_inst = find_primitive(id);
+    auto prim_inst = find_output_instance(id);
 
     const auto& node = prim_inst->get_node();
     if (node.is_type<input_layout>()) {
@@ -725,9 +862,17 @@ bool network::does_node_need_lockable_output(const primitive_id& id) const {
 }
 
 bool network::may_alias(const primitive_id& output_id, const primitive_id& input_id) const {
-    const auto output = find_primitive(output_id);
+    const auto output = find_output_instance(output_id);
     const auto input = find_primitive(input_id);
-    if (!output->is_output() || !input->is_input()) {
+    // UIA-3a-ii: the endpoint is served by one port of the output instance; it must really be a network output port
+    size_t out_port = 0;
+    for (const auto& slot : get_output_slots()) {
+        if (slot.endpoint_id == output_id) {
+            out_port = slot.port;
+            break;
+        }
+    }
+    if (!output->is_output() || !output->get_node().is_output_port(out_port) || !input->is_input()) {
         return false;
     }
 
@@ -744,13 +889,14 @@ bool network::may_alias(const primitive_id& output_id, const primitive_id& input
     // Walk back from the output to the primitives that actually write its buffer; none of them
     // may be restricted from sharing a buffer with the input.
     const auto input_uid = static_cast<uint32_t>(input->get_node().get_unique_id());
-    std::unordered_set<const primitive_inst*> visited;
-    std::stack<const primitive_inst*> pending;
-    pending.push(output.get());
+    // (inst, port): the same instance reached through different ports is a different tensor and is checked once per port
+    std::set<std::pair<const primitive_inst*, size_t>> visited;
+    std::stack<std::pair<const primitive_inst*, size_t>> pending;
+    pending.push({output.get(), out_port});
     while (!pending.empty()) {
-        const auto* inst = pending.top();
+        const auto [inst, inst_port] = pending.top();
         pending.pop();
-        if (!visited.insert(inst).second) {
+        if (!visited.insert({inst, inst_port}).second) {
             continue;
         }
         // A pure pass-through of the input is conservatively rejected.
@@ -764,8 +910,10 @@ bool network::may_alias(const primitive_id& output_id, const primitive_id& input
         }
         // The input holds data from the start of execution, so anything running before it would
         // overwrite data that its readers still need; restrictions only cover the range after it.
+        // UIA-3a-ii: strict ordering. A writer at the input's own position can only be the input itself (rejected above) or a node that reads it in
+        // the same step; the carry_out = op(carry_in) shape must never alias, so equality is rejected as well.
         const auto pos_it = _exec_positions.find(inst);
-        if (pos_it == _exec_positions.end() || pos_it->second < input_pos_it->second) {
+        if (pos_it == _exec_positions.end() || pos_it->second <= input_pos_it->second) {
             return false;
         }
         const auto& node = inst->get_node();
@@ -780,11 +928,17 @@ bool network::may_alias(const primitive_id& output_id, const primitive_id& input
             if (std::find(shape_deps.begin(), shape_deps.end(), i) != shape_deps.end()) {
                 continue;
             }
-            // Restrictions are per node, so a buffer coming from a non-primary output can't be proven.
+            // UIA-3a-ii: restrictions are per node uid and cover every output port of an ordinary producer (a node never shares a block with a node
+            // it is restricted against, on any port), so the walk may continue through a non-zero dependency port of such a producer. Stateful
+            // in-place writers (kv/variable nodes) update an input in place without a restriction on it, so their non-zero ports stay rejected.
             if (deps[i].second != 0) {
-                return false;
+                const auto& producer_node = deps[i].first->get_node();
+                if (producer_node.is_type<stateless_kv>() || producer_node.is_type<kv_cache>() || producer_node.is_type<read_value>() ||
+                    producer_node.is_type<assign>()) {
+                    return false;
+                }
             }
-            pending.push(deps[i].first);
+            pending.push({deps[i].first, static_cast<size_t>(std::max<int32_t>(deps[i].second, 0))});
             has_data_dep = true;
         }
         if (!has_data_dep) {
@@ -819,10 +973,20 @@ std::string network::get_implementation_info(const primitive_id& id) const {
 }
 
 memory::ptr network::get_output_memory(const primitive_id& output_id) {
+    for (const auto& slot : get_output_slots()) {
+        if (slot.endpoint_id == output_id) {
+            return slot.inst->output_memory_ptr(slot.port);
+        }
+    }
     return get_primitive(output_id)->output_memory_ptr();
 }
 
 layout network::get_output_layout(const primitive_id& output_id) const {
+    for (const auto& slot : get_output_slots()) {
+        if (slot.endpoint_id == output_id) {
+            return slot.inst->get_output_layout(slot.port);
+        }
+    }
     return get_primitive(output_id)->get_output_layout();
 }
 
@@ -834,6 +998,13 @@ void network::allocate_primitives() {
     }
 
     auto& po = _program->get_processing_order();
+
+    // UIA-1b-ii Pass 2a: in-place concat holders bind their slot predecessors (moved out of the concatenation constructor).
+    for (const auto& node : po) {
+        if (node->is_type<concatenation>() && !node->is_dynamic() && node->can_be_optimized()) {
+            static_cast<concatenation_inst&>(*_primitives.at(node->id())).bind_slot_predecessors();
+        }
+    }
 
     // Update the output memory address of optimized-out layer if it is not valid.
     for (const auto& node : po) {
@@ -850,7 +1021,58 @@ void network::allocate_primitives() {
             }
             opt_inst->update_output_memory();
         }
+        // F19: a oneDNN sum writer whose reused dep was an optimized view bound its dst at construction time to the view's
+        // private buffer; re-point it now (PO is topological, so writer chains converge in one pass).
+        if (!node->is_dynamic()) {
+            [[maybe_unused]] const bool rebind_ok = _primitives.at(node->id())->rebind_reused_eltw_output();
+            // UIA-1b-ii: a deferred writer whose dst could not be bound would otherwise run on a null output (fail at construction)
+            OPENVINO_ASSERT(rebind_ok || _primitives.at(node->id())->outputs_allocated() || node->get_dependencies().empty(),
+                            "[GPU] UIA-1b-ii: the dst of in-place writer ", node->id(), " is not bound after allocate_primitives");
+#ifndef NDEBUG
+            // F5 D5: after the rebind every static in-place sum writer shares its addend's buffer (the dst must hold the addend)
+            const auto& inst = _primitives.at(node->id());
+            if (rebind_ok && inst->output_aliases_reused_eltw() && inst->outputs_allocated() && !node->get_dependencies().empty()) {
+                const auto idx = onednn_eltwise_fusing_helpers::get_reused_eltwmem_idx(*node);
+                if (idx >= 0 && onednn_eltwise_fusing_helpers::is_frozen_inplace_post_op(*node, idx, eltwise_mode::sum)) {
+                    const auto& dep_inst = _primitives.at(node->get_dependency(static_cast<size_t>(idx)).id());
+                    if (dep_inst->outputs_allocated() && !dep_inst->get_node().can_be_optimized()) {
+                        OPENVINO_ASSERT(get_engine().is_the_same_buffer(inst->output_memory(0), dep_inst->output_memory(0)),
+                                        "[GPU] F5 D5: in-place sum dst of ", node->id(), " is not the buffer of its addend ", dep_inst->id());
+                    }
+                }
+            }
+#endif
+        }
     }
+
+#ifndef NDEBUG
+    // P1-B-S (read-only, deviation from design 11 section 3.7 approved by the user): a zero-allocation member of a promoted in-place concat class
+    // must have been bound to the buffer of its class root by the holder constructor, before the internal buffers are allocated (their
+    // allocation returns early for nodes without output memory). The root instance is looked up by uid; its _outputs may also come from
+    // the attached memory of a mutable_data user (primitive_inst ctor), the comparison is on the instances' actual buffers either way.
+    {
+        std::unordered_map<uint32_t, const program_node*> node_of_uid;
+        bool has_zero_alloc = false;
+        for (const auto& node : po) {
+            node_of_uid.emplace(static_cast<uint32_t>(node->get_unique_id()), node);
+            has_zero_alloc = has_zero_alloc || (primitive_inst::allocation_route(*node, 0, node->can_be_optimized()) == primitive_inst::alloc_route::ZERO_ALLOC_MEMBER);
+        }
+        if (has_zero_alloc) {
+            for (const auto& node : po) {
+                if (primitive_inst::allocation_route(*node, 0, node->can_be_optimized()) != primitive_inst::alloc_route::ZERO_ALLOC_MEMBER) {
+                    continue;
+                }
+                const auto root_it = node_of_uid.find(node->get_alias_pool_root_uid());
+                OPENVINO_ASSERT(root_it != node_of_uid.end(), "[GPU] P1-B-S: root uid ", node->get_alias_pool_root_uid(), " of ", node->id(), " is not a node of the program");
+                const auto& inst = _primitives.at(node->id());
+                const auto& root_inst = _primitives.at(root_it->second->id());
+                OPENVINO_ASSERT(inst->outputs_allocated() && root_inst->outputs_allocated() &&
+                                    get_engine().is_the_same_buffer(inst->output_memory(0), root_inst->output_memory(0)),
+                                "[GPU] P1-B-S: zero-allocation member ", node->id(), " is not bound to the buffer of its class root ", root_it->second->id());
+            }
+        }
+    }
+#endif
 
     // allocate intermediate buffers
     for (const auto& node : po) {
@@ -915,16 +1137,11 @@ void network::build_exec_order() {
             }
         }
     } else {
-        auto is_runtime_optimized_concat = [&](const program_node* node) {
-            return (node->is_dynamic() && node->is_type<concatenation>() && node->can_be_optimized());
-        };
-        auto is_allowed_pred_for_runtime_optimized_concat = [&](const program_node* node) {
-            return (!node->is_type<data>() && (!node->is_type<mutable_data>() || !node->get_dependencies().empty()) && node->get_users().size() == 1 &&
-                    is_runtime_optimized_concat(node->get_users().front()));
-        };
+        using runtime_concat_order::is_allowed_pred;
+        using runtime_concat_order::is_runtime_optimized_concat;
         for (const auto& node : _program->get_processing_order()) {
             if (!node->is_type<data>() && (!node->is_type<mutable_data>() || !node->get_dependencies().empty())) {
-                if (is_allowed_pred_for_runtime_optimized_concat(node)) {
+                if (is_allowed_pred(node)) {
                     continue;
                 }
                 if (is_runtime_optimized_concat(node)) {
@@ -939,6 +1156,32 @@ void network::build_exec_order() {
                 add_to_exec_order(node->id());
             }
         }
+    }
+#ifndef NDEBUG
+    // F9 Debug assertions A1 (no duplicates) and A2 (_exec_order == filter(PO) when the PO is normalized). The check itself is
+    // runtime_concat_order::check_exec_order() so that tests can also call it in Release builds.
+    {
+        OPENVINO_ASSERT(_exec_positions.size() == _exec_order.size(), "[GPU] F9: a primitive is present twice in the exec order");
+        const auto exec_ids = get_executed_primitive_ids();
+        const auto res = runtime_concat_order::check_exec_order(_program->get_processing_order(), exec_ids);
+        OPENVINO_ASSERT(res.ok(), "[GPU] F9: ", res.message);
+    }
+#endif
+    // P2-a G1 (all builds): the lifetimes were computed at compile time on exec_axis; they are only valid if the network executes exactly
+    // in that order.
+    // UIA-4: the interval pool reads the same axis (unified_active), so the same consistency check applies to it.
+    const auto* storage = _program->get_storage_graph();
+    const bool unified_pool_active = storage != nullptr && storage->unified_active();
+    if (unified_pool_active) {
+        const auto axis = exec_axis::build(*_program);
+        std::vector<const program_node*> order;
+        order.reserve(_exec_order.size());
+        for (const auto& inst : _exec_order) {
+            order.push_back(&inst->get_node());
+        }
+        const auto diff = axis.verify_order(order);
+        OPENVINO_ASSERT(diff.empty(), "[GPU] P2-a G1: network exec order differs from the execution axis used for in-order lifetime restrictions (", diff,
+                        "); disable memory_optimization_mode=unified_pool or recompile the model");
     }
 }
 
@@ -978,7 +1221,7 @@ void network::invalidate_ext_block_compute_nodes(const primitive_id& output_id) 
     //
     // Stop at runtime-skippable nodes: they may have had can_be_optimized flipped
     // to false by do_runtime_skip_*() and should not participate in the ext_block chain.
-    auto cursor = find_primitive(output_id);
+    auto cursor = find_output_instance(output_id);
     while (cursor->can_be_optimized() && !cursor->dependencies().empty()) {
         cursor->clear_output_memory();
         GPU_DEBUG_TRACE_DETAIL << "[double-buffer] cleared output memory on optimized node " << cursor->id() << std::endl;
@@ -997,6 +1240,147 @@ void network::invalidate_ext_block_compute_nodes(const primitive_id& output_id) 
         GPU_DEBUG_TRACE_DETAIL << "[double-buffer] cleared output memory on compute node " << cursor->id() << std::endl;
     }
 }
+
+#ifdef GPU_DEBUG_CONFIG
+// Forward limitation (Phase 4s): dedup by handle with tracker size counts a sub-buffer as the whole parent block, because sub-buffers share the
+// parent's memory tracker (ocl_engine.cpp ~226/~232) while USM/cl_mem sub-buffers have their own handles. Slicing an Arena with
+// create_subbuffer would multiply-count; rework before Phase 4s. Today graph-layer outputs do not use sub-buffers (only shape_info ~397 and MoE).
+// Ghost limit: only pool blocks without any live referencing node are reported as ghost; P1-L1/L2 leaks are guarded by B0-T1/B0-T2.
+held_bytes_snapshot network::get_held_bytes_snapshot() const {
+    struct ref {
+        const primitive_inst* inst;
+        size_t port;
+        bool intermediate;
+        memory::ptr mem;
+    };
+    std::map<const void*, std::vector<ref>> by_handle;
+    for (const auto& kv : _primitives) {
+        const primitive_inst* inst = kv.second.get();
+        for (size_t i = 0; i < inst->outputs_memory_count(); ++i) {
+            if (auto m = inst->output_memory_ptr(i)) {
+                by_handle[m->get_internal_params().mem].push_back({inst, i, false, m});
+            }
+        }
+        const auto& inter = inst->get_intermediates_memories();
+        for (size_t i = 0; i < inter.size(); ++i) {
+            if (inter[i]) {
+                by_handle[inter[i]->get_internal_params().mem].push_back({inst, i, true, inter[i]});
+            }
+        }
+    }
+
+    held_bytes_snapshot snap;
+    const auto blocks = _memory_pool->get_pool_blocks(net_id);
+    std::map<const void*, pool_block_info> pool_by_handle;
+    for (const auto& b : blocks) {
+        pool_by_handle.emplace(b.handle, b);
+    }
+
+    auto add = [&](held_bytes_snapshot::entry& e, uint64_t bytes) {
+        e.blocks++;
+        e.bytes += bytes;
+        snap.total_blocks++;
+        snap.total_bytes += bytes;
+    };
+    auto is_device = [](allocation_type t) {
+        return t == allocation_type::usm_device || t == allocation_type::cl_mem;
+    };
+
+    for (const auto& kv : by_handle) {
+        const auto& refs = kv.second;
+        // owner rule, see held_bytes_snapshot
+        auto rank = [](const ref& r) {
+            const auto& node = r.inst->get_node();
+            if (!r.intermediate && node.is_type<concatenation>() && r.inst->can_be_optimized()) {
+                return 0;
+            }
+            return (r.intermediate || !r.inst->can_be_optimized()) ? 1 : 2;
+        };
+        const ref* owner = &refs.front();
+        for (const auto& r : refs) {
+            const auto rr = rank(r), ro = rank(*owner);
+            if (rr < ro || (rr == ro && r.inst->get_node().get_unique_id() < owner->inst->get_node().get_unique_id())) {
+                owner = &r;
+            }
+        }
+        const auto& node = owner->inst->get_node();
+        bool any_output = false;
+        bool ext_block = false;
+        for (const auto& r : refs) {
+            if (r.inst->get_node().is_output()) {
+                any_output = true;
+                if (auto* blk = r.intermediate ? nullptr : get_output_memory_block(*r.inst, r.port)) {
+                    if (blk->memory() && blk->memory()->get_internal_params().mem == kv.first) {
+                        ext_block = true;
+                    }
+                }
+            }
+        }
+
+        held_buffer hb;
+        hb.handle = kv.first;
+        hb.owner = node.id();
+        hb.referenced_by_output = any_output;
+        hb.owner_uid = node.get_unique_id();
+        hb.owner_port = owner->port;
+        hb.owner_intermediate = owner->intermediate;
+        hb.owner_type = node.get_primitive()->type_string();
+        if (!owner->intermediate) {
+            const auto& ol = owner->inst->get_output_layout(owner->port);
+            if (ol.is_static()) {
+                hb.layout_bytes = static_cast<int64_t>(ol.bytes_count());
+            }
+        }
+        auto pit = pool_by_handle.find(kv.first);
+        if (pit != pool_by_handle.end()) {
+            hb.bytes = pit->second.bytes;
+            hb.type = pit->second.type;
+            hb.bucket = "pooled";
+            add(snap.pooled, hb.bytes);
+            pool_by_handle.erase(pit);
+        } else {
+            const auto tracker = owner->mem->get_mem_tracker();
+            hb.bytes = tracker ? tracker->size() : owner->mem->size();
+            hb.type = owner->mem->get_allocation_type();
+            if (node.is_type<kv_cache>() || node.is_type<read_value>() || node.is_type<assign>() || node.is_type<stateless_kv>()) {
+                hb.bucket = "variable";
+                add(snap.variable, hb.bytes);
+            } else if (node.is_type<data>() || node.is_type<mutable_data>() || node.is_constant()) {
+                hb.bucket = "constant";
+                add(snap.constant, hb.bytes);
+            } else if (node.is_type<input_layout>() || ext_block || is_output_remote_memory(*owner->mem)) {
+                hb.bucket = "external";
+                add(snap.external, hb.bytes);
+            } else {
+                const auto cat = classify_off_pool_allocation(node, owner->inst->can_be_optimized(), owner->port, owner->intermediate);
+                hb.bucket = to_string(cat);
+                add(snap.off_pool[static_cast<size_t>(cat)], hb.bytes);
+            }
+        }
+        if (is_device(hb.type)) {
+            snap.device_bytes += hb.bytes;
+        }
+        if (any_output) {
+            snap.network_output_bytes += hb.bytes;
+        }
+        snap.buffers.push_back(std::move(hb));
+    }
+    // pool records nobody references
+    for (const auto& kv : pool_by_handle) {
+        held_buffer hb;
+        hb.handle = kv.first;
+        hb.bytes = kv.second.bytes;
+        hb.type = kv.second.type;
+        hb.bucket = "ghost";
+        add(snap.ghost, hb.bytes);
+        if (is_device(hb.type)) {
+            snap.device_bytes += hb.bytes;
+        }
+        snap.buffers.push_back(std::move(hb));
+    }
+    return snap;
+}
+#endif  // GPU_DEBUG_CONFIG
 
 void network::register_output_memory_block(const primitive_id& id, ov::intel_gpu::OutputMemoryBlock* block) {
     OPENVINO_ASSERT(block != nullptr, "[GPU] Use unregister path (nullptr) via clear_output_memory_blocks or erase");
@@ -1033,12 +1417,21 @@ void network::release_user_output_memory(const primitive_id& id) {
 
     auto chain_it = _remote_output_chains.find(id);
     if (chain_it != _remote_output_chains.end()) {
+        const auto ports_it = _remote_output_chain_ports.find(id);
         for (auto* prim : chain_it->second) {
             // Only dynamic primitives re-acquire a cleared output; inputs keep their own binding.
             if (!prim->is_dynamic() || prim->is_input() || prim->has_inner_networks()) {
                 continue;
             }
-            if (prim->output_memory_ptr() && get_engine().is_the_same_buffer(*prim->output_memory_ptr(), *bound)) {
+            // UIA-3a-ii: compare the port that the chain follows through this primitive (port k of a multi-output producer), not always port 0
+            size_t prim_port = 0;
+            if (ports_it != _remote_output_chain_ports.end()) {
+                if (const auto port_it = ports_it->second.find(prim); port_it != ports_it->second.end()) {
+                    prim_port = port_it->second;
+                }
+            }
+            if (prim_port < prim->outputs_memory_count() && prim->output_memory_ptr(prim_port) &&
+                get_engine().is_the_same_buffer(*prim->output_memory_ptr(prim_port), *bound)) {
                 prim->clear_output_memory();
             }
         }
@@ -1050,6 +1443,21 @@ void network::release_user_output_memory(const primitive_id& id) {
 ov::intel_gpu::OutputMemoryBlock* network::get_output_memory_block(const primitive_id& id) const {
     auto it = _output_memory_blocks.find(id);
     return (it != _output_memory_blocks.end()) ? it->second : nullptr;
+}
+
+ov::intel_gpu::OutputMemoryBlock* network::get_output_memory_block(const primitive_inst& inst, size_t port) const {
+    if (_output_memory_blocks.empty()) {
+        return nullptr;
+    }
+    for (const auto& slot : get_output_slots()) {
+        if (slot.inst.get() != &inst || slot.port != port) {
+            continue;
+        }
+        if (auto it = _output_memory_blocks.find(slot.endpoint_id); it != _output_memory_blocks.end()) {
+            return it->second;
+        }
+    }
+    return nullptr;
 }
 
 void network::clear_output_memory_blocks() {
@@ -1072,6 +1480,12 @@ void network::add_to_exec_order(const primitive_id& id) {
 std::map<primitive_id, network_output> network::execute(const std::vector<event::ptr>& dependencies) {
     OV_ITT_SCOPED_TASK(ov::intel_gpu::itt::domains::intel_gpu_plugin, "NetworkImpl::Execute");
     NETWORK_DEBUG(*this);
+
+    // UIA-1a (I-U7): round entry resets only the per-round markers, before anything of this round can set them (the state initializer SKIP below
+    // included). Flags, _round_exec_mode, _kv_inplace_this_round and _allocation_done_by_other are cross-round state and are not touched here.
+    for (auto& inst : _exec_order) {
+        inst->reset_round_entry_state();
+    }
 
     // Wait for previous execution completion
     reset_execution(false);
@@ -1114,17 +1528,40 @@ std::map<primitive_id, network_output> network::execute(const std::vector<event:
     // in some cases.
     auto surf_lock = get_stream().create_surfaces_lock(in_out_mem);
 
+    // UIA-1a (I-U7): exception path of the round. The end-of-round reset_flags() of execute_impl() is not reached when a prepare/execute throws,
+    // so flags (ARG_UPDATE_REQUIRED excepted) and the shape-update markers would leak into the next round. Nothing else is restored.
+    struct round_exception_guard {
+        network& net;
+        bool armed = true;
+        ~round_exception_guard() noexcept {
+            if (!armed)
+                return;
+            for (auto& inst : net._exec_order) {
+                inst->reset_after_exception();
+            }
+            net._reset_arguments = true;  // UIA-fix B-1: static nodes re-set their arguments in the retry
+        }
+    } round_guard{*this};
     execute_impl(dependencies);
+    round_guard.armed = false;
+    // UIA-4 A3 (S-F): judged after the guard is disarmed, a Debug throw must not make the successful round look like a failed one
+    if (_oracle_verdict_pending) {
+        _oracle_verdict_pending = false;
+        if (_alias_oracle_report) {
+            const auto* sg = _program ? _program->get_storage_graph() : nullptr;
+            enforce_unified_oracle_verdict(*_alias_oracle_report, sg != nullptr && sg->unified_active(), &_unified_oracle_violations);
+        }
+    }
 
     std::map<primitive_id, network_output> result;
-    for (auto& inst : _outputs) {
+    for (const auto& slot : get_output_slots()) {
+        const auto& inst = slot.inst;
         event::ptr ev = nullptr;
-        const auto& id = inst->id();
         if (get_stream().get_queue_type() == QueueTypes::out_of_order || _enable_profiling) {
             ev = inst->get_impl_params()->out_event;
         }
 
-        result.emplace(id, network_output(ev, inst->output_memory_ptr(0), get_stream_ptr(), inst->get_output_layout(0)));
+        result.emplace(slot.endpoint_id, network_output(ev, inst->output_memory_ptr(slot.port), get_stream_ptr(), inst->get_output_layout(slot.port)));
     }
 
     return result;
@@ -1199,10 +1636,79 @@ void network::execute_impl(const std::vector<event::ptr>& events) {
     // In scenarios with a big number of very small networks it can provide performance drop.
     get_stream().flush();
 
+    // Phase 0.5b: alias oracle, once, here: the SKIP flags of this round are still set. The pending flag is cleared first, so an oracle that
+    // fails is not retried, and nothing may leave this block: the flags below have to be reset (B1).
+    bool oracle_sampled_now = false;
+    if (_alias_oracle_pending) {
+        _alias_oracle_pending = false;
+        oracle_sampled_now = true;
+        try {
+            run_alias_oracle(nullptr);
+        } catch (const std::exception& e) {
+            // nothing in here may throw (an allocation failure included): reset_flags below must run
+            try {
+                _alias_oracle_report = std::make_unique<alias_oracle_report>();
+                _alias_oracle_report->skipped_reason = std::string("exception: ") + e.what();
+                GPU_DEBUG_LOG << "[alias_oracle] " << _alias_oracle_report->skipped_reason << std::endl;
+            } catch (...) {
+            }
+        } catch (...) {
+            try {
+                _alias_oracle_report = std::make_unique<alias_oracle_report>();
+                _alias_oracle_report->skipped_reason = "exception: unknown";
+            } catch (...) {
+            }
+        }
+    }
+
     // Reset all flags for the next execution
     for (auto& inst : _exec_order) {
         inst->reset_flags();
     }
+
+    // UIA-4 A3: the verdict is judged by execute() after the round guard is disarmed
+    if (oracle_sampled_now && _alias_oracle_report) {
+        _oracle_verdict_pending = true;
+    }
+}
+
+#ifndef NDEBUG
+void network::inject_oracle_report_for_test(const alias_oracle_report& report) {
+    _alias_oracle_report = std::make_unique<alias_oracle_report>(report);
+    _oracle_verdict_pending = true;
+}
+#endif
+
+void network::enforce_unified_oracle_verdict(const alias_oracle_report& report, bool unified_active, uint64_t* violations) {
+    if (!unified_active || !report.ran) {
+        return;
+    }
+    const size_t defects = report.v2b_defect_count();
+    if (defects == 0) {
+        return;
+    }
+    [[maybe_unused]] std::string first_defect;
+    for (const auto& h : report.v2b_hits) {
+        if (h.sev == severity::defect) {
+            first_defect = h.a + " / " + h.b + ": " + h.detail;
+            break;
+        }
+    }
+#ifndef NDEBUG
+    if (violations != nullptr) {
+        *violations += defects;
+    }
+    OPENVINO_THROW("[GPU] UIA-4 A3: the runtime oracle found ", defects, " V2b defect(s) in a unified_active program (first: ",
+                   first_defect, ")");
+#else
+    static std::once_flag flag;
+    if (violations != nullptr) {
+        *violations += defects;
+    }
+    std::call_once(flag, [defects]() {
+        std::cerr << "[GPU] UIA-4 A3 violated (counted): the runtime oracle found " << defects << " V2b defect(s) in a unified_active program" << std::endl;
+    });
+#endif
 }
 
 void network::invalidate_recording() {
@@ -1272,9 +1778,10 @@ std::vector<layout> network::get_input_layouts() const {
 
 std::vector<primitive_id> network::get_output_ids() const {
     std::vector<primitive_id> ret;
-    ret.reserve(_outputs.size());
-    for (const auto& output : _outputs) {
-        ret.push_back(output->id());
+    const auto& slots = get_output_slots();
+    ret.reserve(slots.size());
+    for (const auto& slot : slots) {
+        ret.push_back(slot.endpoint_id);
     }
     return ret;
 }

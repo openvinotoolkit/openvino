@@ -14,6 +14,13 @@
 #include "to_string_utils.h"
 
 namespace cldnn {
+template <>
+std::vector<input_write_effect> primitive_type_base<paged_selective_ssm>::get_input_write_effects(const program_node& node) const {
+    if (node.get_dependencies().size() > 5) {
+        return {{5u, write_effect_kind::paged_cache_update, false}};
+    }
+    return {};
+}
 GPU_DEFINE_PRIMITIVE_TYPE_ID(paged_selective_ssm)
 
 layout paged_selective_ssm_inst::calc_output_layout(const paged_selective_ssm_node& node, const kernel_impl_params& impl_param) {

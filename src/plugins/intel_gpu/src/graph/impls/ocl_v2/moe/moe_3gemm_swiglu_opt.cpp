@@ -1685,29 +1685,31 @@ public:
         internal_buffers.emplace_back(routing_layout, false);     // 3: routing_weights
         internal_buffers.emplace_back(layout_gateup_out, false);  // 4: gate output, scratch.gate has same layout with up (GPU-only)
 
-        // expert masks for gpu
+        // expert masks for gpu (filled on host via copy_expert_mask_to_gpu)
         layout index_layout(ov::Shape{expert_num, token_num}, ov::element::i32, cldnn::format::bfyx);
-        internal_buffers.emplace_back(index_layout, false);  // 5: expert_mask_batch
-        internal_buffers.emplace_back(index_layout, false);  // 6: expert_mask_topk
+        internal_buffers.emplace_back(index_layout, true, false);  // 5: expert_mask_batch (host-filled)
+        internal_buffers.emplace_back(index_layout, true, false);  // 6: expert_mask_topk (host-filled)
 
         GPU_DEBUG_TRACE_DETAIL << "[DEBUG] get_internal_buffer_descs(): prefill_impl=" << static_cast<int>(prefill_impl)
                                << ", decode_impl=" << static_cast<int>(decode_impl) << std::endl;
         // for grouped_gemm: scatter_reduce via moe_scatter_reduction_row_lut; gather uses the token idx buffer, OneDNN desc uses the grouped offsets
         if ((is_grouped_gemm(prefill_impl) || is_grouped_gemm(decode_impl)) && needs_gather_scratch(token_num)) {
             // Only the grouped GPU mask gen writes the per-expert buffers (one entry per activated expert).
+            // The host mask gen fills slots 7-12 (and the int3 tiles) from the host: those are lockable and not shareable through the pool.
+            const bool cpu_mask_gen = !should_use_gpu_mask_gen(select_impl(token_num), token_num);
             layout layout_unused(ov::Shape{1}, ov::element::i32, cldnn::format::bfyx);
             layout layout_per_expert(ov::Shape{expert_num}, ov::element::i32, cldnn::format::bfyx);
             const bool grouped_decode = needs_grouped_gpu_mask_gen();
-            internal_buffers.emplace_back(grouped_decode ? layout_per_expert : layout_unused, false);  // 7: activated expert ids
-            internal_buffers.emplace_back(grouped_decode ? layout_per_expert : layout_unused, false);  // 8: token len per activated expert
+            internal_buffers.emplace_back(grouped_decode ? layout_per_expert : layout_unused, cpu_mask_gen, !cpu_mask_gen);  // 7: activated expert ids
+            internal_buffers.emplace_back(grouped_decode ? layout_per_expert : layout_unused, cpu_mask_gen, !cpu_mask_gen);  // 8: token len per activated expert
             layout layout_token_idx(ov::Shape{token_num * max_topk}, ov::element::i32, cldnn::format::bfyx);
-            internal_buffers.emplace_back(layout_token_idx, false);  // 9: flat token idx per expert (for gather)
-            internal_buffers.emplace_back(layout_unused, false);     // 10: actual_used_expert_num (written by the mask gen, not read back)
+            internal_buffers.emplace_back(layout_token_idx, cpu_mask_gen, !cpu_mask_gen);  // 9: flat token idx per expert (for gather)
+            internal_buffers.emplace_back(layout_unused, true, false);  // 10: actual_used_expert_num (written by the mask gen, not read back)
             // int32_t end-offsets per expert for OneDNN grouped memory descriptor
             // offsets[e] = sum(n_0..n_e), the exclusive end index of expert e in the flat buffer
             layout layout_grouped_offsets(ov::Shape{expert_num}, ov::element::i32, cldnn::format::bfyx);
-            internal_buffers.emplace_back(layout_grouped_offsets, false);  // 11: grouped end-offsets
-            internal_buffers.emplace_back(layout_token_idx, false);        // 12: row_lut
+            internal_buffers.emplace_back(layout_grouped_offsets, cpu_mask_gen, !cpu_mask_gen);  // 11: grouped end-offsets
+            internal_buffers.emplace_back(layout_token_idx, cpu_mask_gen, !cpu_mask_gen);  // 12: row_lut
             if (dyn_quan) {
                 // Shared by the gate/up input and the down input, which is quantized after gate and up are done
                 const size_t gate_up_groups = dyn_quan_groups(MoE3GemmDynQuan::Projection::GATE_UP);
@@ -1723,7 +1725,7 @@ public:
             if (uses_int3_gemm()) {
                 const size_t rows = token_num * max_topk;
                 const size_t max_tiles = MoE3GemmInt3Gemm::get_max_tiles(expert_num, rows);
-                internal_buffers.emplace_back(layout(ov::Shape{max_tiles * 2}, ov::element::i32, cldnn::format::bfyx), false);  // 15
+                internal_buffers.emplace_back(layout(ov::Shape{max_tiles * 2}, ov::element::i32, cldnn::format::bfyx), cpu_mask_gen, !cpu_mask_gen);  // 15
             }
         }
 
