@@ -29,6 +29,9 @@ ov::matcher_pass_callback ov::intel_cpu::ConvertReduceMultiAxisBase::convert_red
         if (!reduce) {
             return false;
         }
+        if (transformation_callback(reduce)) {
+            return false;
+        }
 
         const auto& input0 = reduce->input_value(0);
         const auto& input1 = reduce->input_value(1);
