@@ -5,9 +5,11 @@
 #include "transformations/common_optimizations/rms_fusion.hpp"
 
 #include <algorithm>
+#include <vector>
 
 #include "openvino/core/graph_util.hpp"
 #include "openvino/core/rt_info.hpp"
+#include "openvino/core/symbol.hpp"
 #include "openvino/core/validation_util.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/constant.hpp"
@@ -30,6 +32,81 @@ namespace v1 = ov::op::v1;
 namespace op_util = ov::op::util;
 
 namespace ov::pass {
+
+namespace {
+
+bool is_valid_last_axis_denom(const ov::PartialShape& x_shape,
+                              const ov::PartialShape& denom_shape,
+                              bool keep_dims,
+                              const std::shared_ptr<ov::Node>& reshape_node) {
+    if (x_shape.rank().is_dynamic()) {
+        return keep_dims && !reshape_node;
+    }
+
+    const auto rank = static_cast<size_t>(x_shape.rank().get_length());
+    if (denom_shape.rank().is_dynamic()) {
+        return false;
+    }
+
+    if (rank == 1) {
+        return denom_shape.size() == 0 || (denom_shape.size() == 1 && denom_shape[0] == 1);
+    }
+
+    if (denom_shape.size() != rank || denom_shape[rank - 1] != 1) {
+        return false;
+    }
+
+    if (!reshape_node) {
+        return keep_dims;
+    }
+
+    // With Reshape present, verify leading dimensions [0 .. rank - 2] match x_shape[0 .. rank - 2]
+    // so Reshape only restores (or preserves) the reduced trailing singleton dimension without
+    // reordering, splitting, or merging outer axes.
+    const auto reshape = ov::as_type_ptr<v1::Reshape>(reshape_node);
+    const auto& reshape_in_shape = reshape->get_input_partial_shape(0);
+    const auto reshape_pattern = ov::as_type_ptr<v0::Constant>(reshape->get_input_node_shared_ptr(1));
+    std::vector<int64_t> pattern_vals;
+    const bool has_special_zero_pattern = reshape->get_special_zero() && reshape_pattern != nullptr &&
+                                          reshape_in_shape.rank().is_static() &&
+                                          reshape_in_shape.size() == (keep_dims ? rank : rank - 1) &&
+                                          ov::shape_size(reshape_pattern->get_shape()) == rank;
+    if (has_special_zero_pattern) {
+        pattern_vals = reshape_pattern->cast_vector<int64_t>();
+    }
+
+    size_t unmatched_dynamic_dims = 0;
+    bool all_other_leading_dims_positive = true;
+    for (size_t i = 0; i + 1 < rank; ++i) {
+        const auto& x_dim = x_shape[i];
+        const auto& denom_dim = denom_shape[i];
+
+        if (x_dim.is_static() && denom_dim.is_static()) {
+            if (x_dim != denom_dim) {
+                return false;
+            }
+            if (x_dim.get_length() <= 0) {
+                all_other_leading_dims_positive = false;
+            }
+            continue;
+        }
+
+        const bool copied_by_special_zero = has_special_zero_pattern && pattern_vals[i] == 0;
+        if (copied_by_special_zero || ov::symbol::are_equal(x_dim.get_symbol(), denom_dim.get_symbol())) {
+            all_other_leading_dims_positive = false;
+            continue;
+        }
+
+        if (!x_dim.compatible(denom_dim)) {
+            return false;
+        }
+        ++unmatched_dynamic_dims;
+    }
+
+    return unmatched_dynamic_dims == 0 || (unmatched_dynamic_dims == 1 && all_other_leading_dims_positive);
+}
+
+}  // namespace
 
 RMSFusionMatcher::RMSFusionMatcher(bool force_tail_convert, bool enable_without_gamma, bool enable_feature_axis)
     : RMSFusionMatcher(force_tail_convert, enable_without_gamma, enable_feature_axis, false) {}
@@ -148,13 +225,25 @@ RMSFusionMatcher::RMSFusionMatcher(bool force_tail_convert,
         }
 
         const auto& mean_node = pattern_map.at(mean).get_node_shared_ptr();
+        const auto reduce_mean = ov::as_type_ptr<v1::ReduceMean>(mean_node);
+        const bool keep_dims = reduce_mean->get_keep_dims();
+        std::shared_ptr<ov::Node> reshape_node;
+        if (pattern_map.count(add_eps_opt_reshape) != 0U) {
+            reshape_node = pattern_map.at(add_eps_opt_reshape).get_node_shared_ptr();
+        }
+        const auto& denom_output = pattern_map.count(div_x) != 0U ? pattern_map.at(sqrt) : pattern_map.at(div_or_pow);
+        const auto& denom_shape = denom_output.get_partial_shape();
+        const auto& x_shape = x_output.get_partial_shape();
         const auto& axes = pattern_map.at(mean_axes).get_node_shared_ptr();
         auto axes_constant = ov::as_type_ptr<v0::Constant>(axes);
         auto axes_val = axes_constant->cast_vector<int64_t>();
         int64_t rms_axis = -1;
         const auto input_rank = mean_node->get_input_partial_shape(0).rank();
+        if (x_shape.rank() != input_rank) {
+            return false;
+        }
         if (input_rank.is_dynamic()) {
-            if (axes_val[0] != -1) {
+            if (axes_val[0] != -1 || !is_valid_last_axis_denom(x_shape, denom_shape, keep_dims, reshape_node)) {
                 return false;
             }
         } else {
@@ -170,8 +259,8 @@ RMSFusionMatcher::RMSFusionMatcher(bool force_tail_convert,
                 return false;
             }
             if (is_feature_axis) {
-                auto reduce_mean = ov::as_type_ptr<v1::ReduceMean>(mean_node);
-                if (!reduce_mean->get_keep_dims() || pattern_map.count(add_eps_opt_reshape)) {
+                if (!keep_dims || reshape_node || denom_shape.rank().is_dynamic() ||
+                    denom_shape.size() != static_cast<size_t>(rank) || denom_shape[normalized_axis] != 1) {
                     return false;
                 }
 
@@ -191,6 +280,8 @@ RMSFusionMatcher::RMSFusionMatcher(bool force_tail_convert,
                     }
                 }
                 rms_axis = 1;
+            } else if (!is_valid_last_axis_denom(x_shape, denom_shape, keep_dims, reshape_node)) {
+                return false;
             }
         }
 

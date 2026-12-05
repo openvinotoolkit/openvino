@@ -876,3 +876,110 @@ TEST_F(TransformationTestsF, RMSNormFusionFeatureAxisReshapeNotFused) {
     model_ref = model->clone();
     manager.register_pass<RMSFusion>(false, true, true);
 }
+
+TEST_F(TransformationTestsF, RMSNormFusionLastAxisKeepDimsFalseWithoutReshapeNotFused) {
+    auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{2, 2});
+    auto power = std::make_shared<ov::op::v1::Power>(input, ov::op::v0::Constant::create(ov::element::f32, {}, {2.f}));
+    auto mean_axes = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {1});
+    auto mean = std::make_shared<ov::op::v1::ReduceMean>(power, mean_axes, false);
+    auto eps = ov::op::v0::Constant::create(ov::element::f32, {}, {1e-5f});
+    auto add_eps = std::make_shared<ov::op::v1::Add>(mean, eps);
+    auto sqrt = std::make_shared<ov::op::v0::Sqrt>(add_eps);
+    auto reciprocal =
+        std::make_shared<ov::op::v1::Power>(sqrt, ov::op::v0::Constant::create(ov::element::f32, {}, {-1.f}));
+    auto mul = std::make_shared<ov::op::v1::Multiply>(input, reciprocal);
+    auto gamma = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{2}, {1.f, 1.f});
+    auto output = std::make_shared<ov::op::v1::Multiply>(mul, gamma);
+
+    model = std::make_shared<ov::Model>(ov::OutputVector{output}, ov::ParameterVector{input});
+    model_ref = model->clone();
+    manager.register_pass<RMSFusion>(false, true, true, /*restrict_last_axis_gamma=*/true);
+}
+
+TEST_F(TransformationTestsF, RMSNormFusionLastAxisKeepDimsFalseWrongReshapeNotFused) {
+    auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{2, 2});
+    auto power = std::make_shared<ov::op::v1::Power>(input, ov::op::v0::Constant::create(ov::element::f32, {}, {2.f}));
+    auto mean_axes = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {1});
+    auto mean = std::make_shared<ov::op::v1::ReduceMean>(power, mean_axes, false);
+    auto eps = ov::op::v0::Constant::create(ov::element::f32, {}, {1e-5f});
+    auto add_eps = std::make_shared<ov::op::v1::Add>(mean, eps);
+    auto reshape =
+        std::make_shared<ov::op::v1::Reshape>(add_eps,
+                                              ov::op::v0::Constant::create(ov::element::i64, ov::Shape{2}, {1, 2}),
+                                              false);
+    auto sqrt = std::make_shared<ov::op::v0::Sqrt>(reshape);
+    auto output = std::make_shared<ov::op::v1::Divide>(input, sqrt);
+
+    model = std::make_shared<ov::Model>(ov::OutputVector{output}, ov::ParameterVector{input});
+    model_ref = model->clone();
+    manager.register_pass<RMSFusion>(false, true, true);
+}
+
+TEST_F(TransformationTestsF, RMSNormFusionLastAxisKeepDimsFalseMismatchedOuterReshapeNotFused) {
+    auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 3, 4});
+    auto power = std::make_shared<ov::op::v1::Power>(input, ov::op::v0::Constant::create(ov::element::f32, {}, {2.f}));
+    auto mean_axes = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {-1});
+    auto mean = std::make_shared<ov::op::v1::ReduceMean>(power, mean_axes, false);
+    auto eps = ov::op::v0::Constant::create(ov::element::f32, {}, {1e-5f});
+    auto add_eps = std::make_shared<ov::op::v1::Add>(mean, eps);
+    auto reshape =
+        std::make_shared<ov::op::v1::Reshape>(add_eps,
+                                              ov::op::v0::Constant::create(ov::element::i64, ov::Shape{3}, {3, 1, 1}),
+                                              false);
+    auto sqrt = std::make_shared<ov::op::v0::Sqrt>(reshape);
+    auto output = std::make_shared<ov::op::v1::Divide>(input, sqrt);
+
+    model = std::make_shared<ov::Model>(ov::OutputVector{output}, ov::ParameterVector{input});
+    model_ref = model->clone();
+    manager.register_pass<RMSFusion>(false, true, true);
+}
+
+TEST_F(TransformationTestsF, RMSNormFusionLastAxisKeepDimsFalseDynamicReshapeFuses) {
+    {
+        auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, -1, 6});
+        auto square = std::make_shared<ov::op::v1::Multiply>(input, input);
+        auto mean_axes = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {-1});
+        auto mean = std::make_shared<ov::op::v1::ReduceMean>(square, mean_axes, false);
+        auto eps = ov::op::v0::Constant::create(ov::element::f32, {}, {1e-5f});
+        auto add_eps = std::make_shared<ov::op::v1::Add>(mean, eps);
+        auto reshape = std::make_shared<ov::op::v1::Reshape>(
+            add_eps,
+            ov::op::v0::Constant::create(ov::element::i64, ov::Shape{3}, {1, -1, 1}),
+            false);
+        auto sqrt = std::make_shared<ov::op::v0::Sqrt>(reshape);
+        auto output = std::make_shared<ov::op::v1::Divide>(input, sqrt);
+
+        model = std::make_shared<ov::Model>(ov::OutputVector{output}, ov::ParameterVector{input});
+        manager.register_pass<RMSFusion>(false, true, true);
+    }
+    {
+        auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, -1, 6});
+        auto rms = std::make_shared<ov::op::internal::RMS>(input, 1e-5f, ov::element::f32);
+        model_ref = std::make_shared<ov::Model>(ov::OutputVector{rms}, ov::ParameterVector{input});
+    }
+    comparator.enable(FunctionsComparator::CmpValues::CONST_VALUES);
+    comparator.enable(FunctionsComparator::CmpValues::ATTRIBUTES);
+}
+
+TEST_F(TransformationTestsF, RMSNormFusionLastAxisKeepDimsFalse1DFuses) {
+    {
+        auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{6});
+        auto square = std::make_shared<ov::op::v1::Multiply>(input, input);
+        auto mean_axes = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {-1});
+        auto mean = std::make_shared<ov::op::v1::ReduceMean>(square, mean_axes, false);
+        auto eps = ov::op::v0::Constant::create(ov::element::f32, {}, {1e-5f});
+        auto add_eps = std::make_shared<ov::op::v1::Add>(mean, eps);
+        auto sqrt = std::make_shared<ov::op::v0::Sqrt>(add_eps);
+        auto output = std::make_shared<ov::op::v1::Divide>(input, sqrt);
+
+        model = std::make_shared<ov::Model>(ov::OutputVector{output}, ov::ParameterVector{input});
+        manager.register_pass<RMSFusion>(false, true, true);
+    }
+    {
+        auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{6});
+        auto rms = std::make_shared<ov::op::internal::RMS>(input, 1e-5f, ov::element::f32);
+        model_ref = std::make_shared<ov::Model>(ov::OutputVector{rms}, ov::ParameterVector{input});
+    }
+    comparator.enable(FunctionsComparator::CmpValues::CONST_VALUES);
+    comparator.enable(FunctionsComparator::CmpValues::ATTRIBUTES);
+}

@@ -91,6 +91,7 @@
 #include "plugin/transformations/convert_gated_residual_scale_layout.hpp"
 #include "transformations/op_conversions/convert_grouped_matmul_to_compressed.hpp"
 #include "plugin/transformations/convert_matmul_to_fc.hpp"
+#include "plugin/transformations/convert_power_half_to_sqrt.hpp"
 #include "plugin/transformations/fuse_moe_shared_expert.hpp"
 #include "plugin/transformations/batch_replicated_branches.hpp"
 #include "plugin/transformations/fuse_rope_input_deinterleave.hpp"
@@ -1158,6 +1159,9 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
 
         type_to_fuse_map empty_fuse_map = {};
 
+        // Normalize Power(x, 0.5) to Sqrt(x) so MVNFusion and RMSFusion match decomposed norms exported with Power(0.5).
+        manager.register_pass<ov::intel_gpu::ConvertPowerHalfToSqrt>();
+
         // fuse softmax, MVN patterns, so that they will not be marked as precision sensitive in ConvertPrecision
         manager.register_pass<ov::pass::SoftmaxFusion>();
         manager.register_pass<ov::pass::MVNFusion>();
@@ -1187,12 +1191,25 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         });
 
         pass_config->set_callback<ov::pass::RMSFusionMatcher>([OV_CAPTURE_CPY_AND_THIS](const_node_ptr& root) -> bool {
-            if (!root->get_input_partial_shape(0).is_static()) {
+            // GPU RMS supports only up to 5D (bfyx / bfzyx) layouts; reject dynamic-rank, scalar, or >5D output shapes.
+            const auto& out_shape = root->get_output_partial_shape(0);
+            if (out_shape.rank().is_dynamic() || out_shape.size() == 0 || out_shape.size() > 5) {
+                return true;
+            }
+            const auto& in0_shape = root->get_input_partial_shape(0);
+            if (!in0_shape.is_static()) {
                 return false;
             }
-            const auto& gamma_shape = root->get_input_partial_shape(0).to_shape();
-            const int32_t vec_size = 8;
-            return static_cast<int32_t>((gamma_shape.back() / vec_size)) > static_cast<int32_t>(device_info.max_work_group_size);
+            const auto& gamma_shape = in0_shape.to_shape();
+            constexpr uint64_t vec_size = 8;
+            if (gamma_shape.empty()) {
+                const auto& last_dim = out_shape[out_shape.size() - 1];
+                if (!last_dim.is_static()) {
+                    return false;
+                }
+                return static_cast<uint64_t>(last_dim.get_length()) / vec_size > device_info.max_work_group_size;
+            }
+            return static_cast<uint64_t>(gamma_shape.back()) / vec_size > device_info.max_work_group_size;
         });
         // Last-axis GPU RMS kernels use the same gamma for every normalization row.
         manager.register_pass<ov::pass::RMSFusion>(false, true, true, /*restrict_last_axis_gamma=*/true);
