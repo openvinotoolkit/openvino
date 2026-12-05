@@ -3,14 +3,17 @@
 //
 
 // Tests of ocl::lstm_seq::opt (impls/ocl_v2/lstm_seq_opt.*), the lstm_seq implementation that only Xe-LP selects:
-// which shapes select it, how it handles sequence lengths that the plugin never passes to it, and the model cache.
+// which shapes select it, how it handles sequence lengths that the plugin never passes to it, the model cache and the
+// kernels that it reports in its dump info.
 // The topology is the one ProgramBuilder creates from LSTMSequence (plugin/ops/rnn.cpp): x [batch, seq_length,
 // input_size], initial states [batch, 1, hidden_size], W [1, 4 * hidden_size, input_size],
 // R [1, 4 * hidden_size, hidden_size], B [1, 4 * hidden_size] in fizo order, sequence lengths [batch] and 3 outputs.
 
 #include <algorithm>
 #include <cstdint>
+#include <iterator>
 #include <limits>
+#include <sstream>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -116,13 +119,17 @@ std::string get_opt_impl_name() {
 // Name of the impl that the program selects for lstm_seq: the opt impl, or else the oneDNN impl, or the legacy
 // ocl::lstm_seq when oneDNN is not used, as in these tests. Builds the program only: the network would allocate the
 // outputs and the internal buffers of the selected impl.
-std::string get_selected_impl_name(engine& engine, const lstm_seq_dims& d) {
+std::string get_selected_impl_name(engine& engine, const lstm_seq_dims& d, const ExecutionConfig& config) {
     const auto weights = allocate_weights(engine, d, data_types::f16);
     auto topology = make_lstm_seq_topology(d, data_types::f16, data_types::i32, weights, ov::op::RecurrentSequenceDirection::FORWARD);
-    auto prog = program::build_program(engine, topology, get_lstm_seq_config(engine));
+    auto prog = program::build_program(engine, topology, config);
     const auto* impl = prog->get_node("lstm").get_selected_impl();
     OPENVINO_ASSERT(impl != nullptr && impl->m_manager != nullptr, "lstm_seq has no implementation");
     return impl->m_manager->get_type_info().name;
+}
+
+std::string get_selected_impl_name(engine& engine, const lstm_seq_dims& d) {
+    return get_selected_impl_name(engine, d, get_lstm_seq_config(engine));
 }
 
 // The impl is used on Xe-LP only. Builds without oneDNN report the arch as unknown and never select it.
@@ -195,6 +202,45 @@ TEST(lstm_seq_opt_max_alloc_gpu, gates_buffer_above_max_alloc_falls_back) {
     auto d = long_lstm_base;
     d.seq_length = get_max_seq_length_for_gates_buffer(engine) + 1;
     EXPECT_NE(get_selected_impl_name(engine, d), get_opt_impl_name()) << "seq_length " << d.seq_length;
+}
+
+// With ov::intel_gpu::hint::enable_large_allocations, engine::check_allocatable accepts buffers above
+// max_alloc_mem_size, so x, W and R can hold more than 2^32 - 1 elements. The kernels of the opt impl compute element
+// offsets in 32 bits: with input_size 2^20, row 4096 of x starts at element 2^32 and would be read from row 0. Such
+// LSTMs must fall back to another impl. Batch 1 and hidden 8 have 33.5M multiply-adds per time step, far above the
+// threshold, and a gates buffer of 0.5 MiB. x is an input, so building the program allocates only W, 64 MiB in f16.
+constexpr int64_t get_x_elements(const lstm_seq_dims& d) {
+    return d.batch * d.seq_length * d.input_size;
+}
+
+// 4293918720 elements in x, 8 GiB in f16
+constexpr lstm_seq_dims x_within_32bit_offsets_dims{1, 4095, 1048576, 8};
+// 4296015872 elements in x
+constexpr lstm_seq_dims x_beyond_32bit_offsets_dims{1, 4097, 1048576, 8};
+static_assert(get_x_elements(x_within_32bit_offsets_dims) <= std::numeric_limits<uint32_t>::max());
+static_assert(get_x_elements(x_beyond_32bit_offsets_dims) > std::numeric_limits<uint32_t>::max());
+
+// Builds the program on a dedicated engine: the program copies enable_large_allocations into its engine, and
+// get_test_default_config would then add the property to the configs of all later tests on the shared engine.
+std::string get_selected_impl_name_with_large_allocations(const lstm_seq_dims& d) {
+    auto engine = create_test_engine();
+    auto config = get_lstm_seq_config(*engine);
+    config.set_property(ov::intel_gpu::hint::enable_large_allocations(true));
+    return get_selected_impl_name(*engine, d, config);
+}
+
+TEST(lstm_seq_opt_large_allocations_gpu, x_within_32bit_offsets_selects_opt) {
+    if (!is_xe_lp(get_test_engine()))
+        GTEST_SKIP() << "ocl::lstm_seq::opt is used on Xe-LP only";
+    const auto& d = x_within_32bit_offsets_dims;
+    EXPECT_EQ(get_selected_impl_name_with_large_allocations(d), get_opt_impl_name()) << get_x_elements(d) << " elements in x";
+}
+
+TEST(lstm_seq_opt_large_allocations_gpu, x_beyond_32bit_offsets_falls_back) {
+    if (!is_xe_lp(get_test_engine()))
+        GTEST_SKIP() << "ocl::lstm_seq::opt is used on Xe-LP only";
+    const auto& d = x_beyond_32bit_offsets_dims;
+    EXPECT_NE(get_selected_impl_name_with_large_allocations(d), get_opt_impl_name()) << get_x_elements(d) << " elements in x";
 }
 
 void fill_random(memory::ptr mem, random_generator& rg, float min, float max, stream& stream) {
@@ -325,6 +371,31 @@ TEST_P(lstm_seq_opt_gpu, export_import_cached) {
         return v != 0.f;
     })) << "the last hidden state must not be all zeros";
     expect_identical_outputs(run_lstm_seq(*imported, data, data_types::i32, lengths), expected);
+}
+
+// execute_stage records every kernel launch in the dump info of the impl, which the runtime graph dump lists for the
+// node. The recurrence kernel is launched once per time step, but each kernel must be listed once: the projection,
+// then the recurrence.
+TEST_P(lstm_seq_opt_gpu, kernels_dump_info_lists_each_kernel_once) {
+    auto& engine = get_test_engine();
+    if (!is_xe_lp(engine))
+        GTEST_SKIP() << "ocl::lstm_seq::opt is used on Xe-LP only";
+    const auto [direction, dt] = GetParam();
+    const auto& d = opt_lstm_dims;
+    const auto data = generate_lstm_seq_data(engine, d, dt);
+
+    auto topology = make_lstm_seq_topology(d, dt, data_types::i32, data.weights, direction);
+    network network(engine, topology, get_lstm_seq_config(engine));
+    const auto inst = network.get_primitive("lstm");
+    ASSERT_TRUE(is_opt_impl(inst->get_impl()));
+
+    run_lstm_seq(network, data, data_types::i32, std::vector<int32_t>(d.batch, static_cast<int32_t>(d.seq_length)));
+    const auto entries = inst->get_impl()->get_kernels_dump_info(*inst->get_impl_params()).get_entries();
+    std::istringstream entries_stream(entries);
+    const std::vector<std::string> kernels{std::istream_iterator<std::string>(entries_stream), std::istream_iterator<std::string>()};
+    ASSERT_EQ(kernels.size(), 2u) << "entries: " << entries;
+    EXPECT_EQ(kernels[0].rfind("lstm_seq_opt_input_projection_", 0), 0u) << "entries: " << entries;
+    EXPECT_EQ(kernels[1].rfind("lstm_seq_opt_recurrence_", 0), 0u) << "entries: " << entries;
 }
 
 INSTANTIATE_TEST_SUITE_P(smoke,

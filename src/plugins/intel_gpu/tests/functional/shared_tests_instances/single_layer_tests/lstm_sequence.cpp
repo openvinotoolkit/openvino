@@ -176,7 +176,8 @@ INSTANTIATE_TEST_SUITE_P(smoke_LSTMSequenceNoClip, LSTMSequenceNoClipGPUTest,
                         LSTMSequenceTest::getTestCaseName);
 
 // Xe-LP (Tiger Lake to Raptor Lake iGPUs, DG1) has IP version 12.x with x < 50: Xe-HPG is 12.55 and Xe-LPG is 12.7x.
-// The plugin reports it as "arch=vMM.mm.rr".
+// The plugin reports it as "arch=vMM.mm.rr". oneDNN, from which the plugin takes the gpu_arch that ocl::lstm_seq::opt
+// checks, detects the same devices as Xe-LP, and their drivers have the sub-group extensions that the impl requires.
 bool is_xe_lp(ov::Core& core) {
     const auto arch = core.get_property(ov::test::utils::DEVICE_GPU, ov::device::architecture);
     const auto pos = arch.find("arch=v");
