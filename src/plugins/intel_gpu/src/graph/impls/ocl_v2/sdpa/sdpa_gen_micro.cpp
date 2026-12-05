@@ -486,6 +486,8 @@ sdpa_config_t xe3_h128_pa = {16, 16, 16, 16, 16, 4, 16, 4};
 sdpa_config_t xe3_h128_2nd = {32, 32, 32, 32, 4, 1, 4, 1};
 sdpa_config_t xe3_q_h128 = {32, 32, 32, 32, 4, 4, 4, 4};
 sdpa_config_t xe3_q_h128_2nd = {32, 32, 32, 32, 4, 1, 4, 1};
+sdpa_config_t xe3_h128_s256_integrated = {16, 32, 16, 32, 8, 1, 8, 1};
+sdpa_config_t xe3_h128_integrated = {16, 16, 32, 16, 4, 2, 4, 2};
 
 sdpa_config_t xe3_h256_2nd = {32, 32, 32, 32, 8, 1, 8, 1};
 sdpa_config_t xe3_h256_pa = {16, 16, 16, 16, 16, 1, 16, 1};
@@ -922,6 +924,12 @@ choose_config_xe2(int head_size, int seq, bool thin_q, bool quantized, bool is_i
     }
 
     if (head_size <= 128) {
+        if (is_integrated && arch == gpu_arch::xe3 && !quantized && !is_pa && !thin_q && is_prefill && head_size > 64) {
+            if (seq <= 256) {
+                return &xe3_h128_s256_integrated;
+            }
+            return &xe3_h128_integrated;
+        }
         return choose_config_xehpc(head_size, seq, thin_q, quantized, is_integrated, is_pa, is_prefill);
     }
 
