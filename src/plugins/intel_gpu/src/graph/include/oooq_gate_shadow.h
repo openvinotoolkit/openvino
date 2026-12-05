@@ -100,7 +100,7 @@ struct oooq_gate_shadow_snapshot {
     std::vector<std::vector<uint64_t>> rows;
 
     bool test(size_t from, size_t to) const {
-        return ((rows[from][to >> 6] >> (to & 63)) & 1ULL) != 0u;
+        return ((rows[from][to >> 6] >> (to & 63)) & 1ULL) != 0U;
     }
     void set(size_t from, size_t to) {
         rows[from][to >> 6] |= (1ULL << (to & 63));

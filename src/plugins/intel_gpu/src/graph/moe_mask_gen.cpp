@@ -163,7 +163,7 @@ void moe_mask_gen_reshape_inst::update_output_memory() {
     // port k borrows dependency k; every port returns its owned pool block (flag still set) before the flag is cleared
     if (_outputs.size() < 4) {
         _outputs.resize(4);
-}
+    }
     for (size_t i = 0; i < 4; ++i) {
         bind_output_alias_of_input(i, i, _impl_params->get_output_layout(i));
     }

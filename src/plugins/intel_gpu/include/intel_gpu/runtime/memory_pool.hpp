@@ -388,7 +388,11 @@ class memory_pool {
                              const pool_request* req = nullptr,
                              bool* mixed = nullptr);
     // has_conflict plus the A1b diagnostics (Debug throws, Release counts once per scan through `mixed_seen`).
-    bool check_conflict(const memory_set& /*users*/, const memory_restricter<uint32_t>& /*restrictions*/, size_t req_uid, const pool_request* req, bool& mixed_seen);
+    bool check_conflict(const memory_set& /*users*/,
+                        const memory_restricter<uint32_t>& /*restrictions*/,
+                        size_t req_uid,
+                        const pool_request* req,
+                        bool& mixed_seen);
 
     using non_padded_pool_t = std::multimap<uint64_t, memory_record>;
     using padded_pool_t = std::map<layout, std::list<memory_record>, padded_pool_comparer>;
@@ -494,7 +498,7 @@ public:
 #endif  // GPU_DEBUG_CONFIG
 
     void dump(uint32_t id, int64_t iter, std::string dump_dir_path = "");
-    static size_t get_total_mem_pool_size(allocation_type type) ;
+    size_t get_total_mem_pool_size(allocation_type type) const;
 
 private:
     void dump_to_screen(uint32_t id, int64_t iter);

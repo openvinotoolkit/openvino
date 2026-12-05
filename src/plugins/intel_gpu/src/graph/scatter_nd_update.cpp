@@ -101,7 +101,7 @@ void scatter_nd_update_inst::update_output_memory() {
 
     if (_outputs.empty()) {
         _outputs.resize(1);
-}
+    }
     bind_output_alias_of_input(0, 0, _impl_params->get_output_layout());
     _mem_allocated = false;
 }

@@ -130,7 +130,7 @@ class_lifetimes class_lifetimes::build(const program& p, const alias_analysis& a
         // ---- eligibility ----
         if (c.has_fallback()) {
             mask |= li_fallback;
-            lt.m_cpu_only[ci] = static_cast<value_type>((c.fallback & ~static_cast<uint32_t>(fb_cpu_impl | fb_maybe_cpu)) == 0);
+            lt.m_cpu_only[ci] = static_cast<char>((c.fallback & ~static_cast<uint32_t>(fb_cpu_impl | fb_maybe_cpu)) == 0);
         }
         if (c.domain & dm_external_root) {
             mask |= li_external;

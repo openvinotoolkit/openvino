@@ -52,7 +52,7 @@ bool memory_pool::has_conflict(const memory_set& mem_cand,
                                size_t req_uid,
                                const pool_request* req,
                                bool* mixed) {
-    for (const auto& mem_usr : mem_cand) {
+    return std::any_of(mem_cand.begin(), mem_cand.end(), [&](const auto& mem_usr) {
         if (restrictions.contains(static_cast<uint32_t>(mem_usr._unique_id))) {
             return true;
         }
@@ -65,7 +65,7 @@ bool memory_pool::has_conflict(const memory_set& mem_cand,
                 }
                 return true;
             }
-            continue;
+            return false;
         }
         // UIA-4: same node (several ports / internal buffers) never shares a block, and neither do two tensors of the same storage class whose root is a
         // pool user (class_root is only set then, see storage_graph::make_output_request). Classes with a non-pool root (constant/data, persistent,
@@ -82,11 +82,8 @@ bool memory_pool::has_conflict(const memory_set& mem_cand,
         if (!mem_usr._unified || !mem_usr._interval.valid || !req->interval.valid) {
             return true;
         }
-        if (req->interval.overlaps(mem_usr._interval)) {
-            return true;
-        }
-    }
-    return false;
+        return req->interval.overlaps(mem_usr._interval);
+    });
 }
 
 bool memory_pool::check_conflict(const memory_set& users,
@@ -155,12 +152,9 @@ namespace {
 template <class H>
 bool record_has_unified_user(const H& h) {
     const memory_set& users = h.padded ? h.padded_rec->_users : h.non_padded->second._users;
-    for (const auto& u : users) {
-        if (u._unified) {
-            return true;
-        }
-    }
-    return false;
+    return std::any_of(users.begin(), users.end(), [](const auto& u) {
+        return u._unified;
+    });
 }
 }  // namespace
 
@@ -207,7 +201,7 @@ size_t memory_pool::user_count(uint32_t net_id) const {
 
 std::vector<size_t> memory_pool::get_user_uids(const memory& mem, uint32_t net_id) const {
     std::vector<size_t> uids;
-    auto *const mem_handle = mem.get_internal_params().mem;
+    auto* const mem_handle = mem.get_internal_params().mem;
     auto collect = [&](const memory_record& rec) {
         if (rec._network_id != net_id || rec._memory->get_internal_params().mem != mem_handle) {
             return;
@@ -233,12 +227,9 @@ size_t memory_pool::count_records_with_user(size_t uid, uint32_t net_id) const {
         if (rec._network_id != net_id) {
             return false;
         }
-        for (const auto& u : rec._users) {
-            if (u._unique_id == uid && u._network_id == net_id) {
-                return true;
-            }
-        }
-        return false;
+        return std::any_of(rec._users.begin(), rec._users.end(), [&](const auto& u) {
+            return u._unique_id == uid && u._network_id == net_id;
+        });
     };
     for (const auto& kv : _non_padded_pool) {
         cnt += has_user(kv.second) ? 1 : 0;
@@ -800,7 +791,7 @@ inline float get_utilization(size_t size, size_t total_size) {
 }
 #endif
 
-size_t memory_pool::get_total_mem_pool_size(allocation_type type) {
+size_t memory_pool::get_total_mem_pool_size(allocation_type type) const {
 #ifdef GPU_DEBUG_CONFIG
     const auto host_mem_size = mem_size_no_reusable_host + mem_size_non_padded_pool_host + mem_size_padded_pool_host;
     const auto total_mem_size = total_mem_size_no_reusable + total_mem_size_non_padded_pool + total_mem_size_padded_pool;

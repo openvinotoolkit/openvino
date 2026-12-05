@@ -534,7 +534,7 @@ struct solution {
         }
         const unsigned hi = a > b ? a : b;
         const unsigned lo = a > b ? b : a;
-        return ((bits[off[hi] + (lo >> 6)] >> (lo & 63U)) & 1ULL) != 0u;
+        return ((bits[off[hi] + (lo >> 6)] >> (lo & 63U)) & 1ULL) != 0U;
     }
 };
 

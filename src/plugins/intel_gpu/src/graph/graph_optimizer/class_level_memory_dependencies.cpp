@@ -486,15 +486,10 @@ bool is_zero_alloc_member(const alias_member& m) {
         return false;
     }
     const program_node* holder = program_helpers::in_place_concat_holder_of(n);
-    for (const auto* u : n.get_users()) {
-        if (u == holder) {
-            continue;
-        }
-        if (u->can_be_optimized() || u->is_runtime_skippable()) {
-            return false;
-        }
-    }
-    return true;
+    const auto& users = n.get_users();
+    return std::all_of(users.begin(), users.end(), [holder](const program_node* u) {
+        return u == holder || (!u->can_be_optimized() && !u->is_runtime_skippable());
+    });
 }
 
 }  // namespace
@@ -655,12 +650,9 @@ void sum_root_backfill::apply() {
 }
 
 bool is_sum_candidate_class(const alias_class& k, const alias_analysis& aa, bool include_hypothetical) {
-    for (const auto& m : k.members) {
-        if (sum_edge_of(aa, m, include_hypothetical) != nullptr) {
-            return true;
-        }
-    }
-    return false;
+    return std::any_of(k.members.begin(), k.members.end(), [&](const auto& m) {
+        return sum_edge_of(aa, m, include_hypothetical) != nullptr;
+    });
 }
 
 uint32_t sum_class_reject_mask(const alias_class& k, const alias_analysis& aa, const program& p, const sum_root_marks_index& marks,

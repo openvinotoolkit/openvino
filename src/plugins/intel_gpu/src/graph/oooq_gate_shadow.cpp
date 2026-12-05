@@ -72,12 +72,9 @@ size_t node_bytes(const program_node& n, bool& known) {
 }  // namespace
 
 bool oooq_gate_shadow_report::in_d(const std::string& a, const std::string& b) const {
-    for (const auto& p : d_pair_ids) {
-        if ((p.first == a && p.second == b) || (p.first == b && p.second == a)) {
-            return true;
-        }
-    }
-    return false;
+    return std::any_of(d_pair_ids.begin(), d_pair_ids.end(), [a, b](const auto& p) {
+        return (p.first == a && p.second == b) || (p.first == b && p.second == a);
+    });
 }
 
 std::string oooq_gate_shadow_report::summary() const {
@@ -587,7 +584,13 @@ void dump_restrictions(const program& p, const alias_analysis& aa) {
             std::string role = "-";
             for (const auto& m : c->members) {
                 if (m.node == n && m.id.index == port) {
-                    role = m.role == alias_role::allocator ? "alloc" : m.role == alias_role::zero_alloc_member ? "zero" : "may";
+                    if (m.role == alias_role::allocator) {
+                        role = "alloc";
+                    } else if (m.role == alias_role::zero_alloc_member) {
+                        role = "zero";
+                    } else {
+                        role = "may";
+                    }
                 }
             }
             f << "P " << n->id() << " " << port << " root=" << (c->root_node ? c->root_node->id() : std::string("-")) << " role=" << role << " civ=" << iv_str2(lt.interval_of(*c))

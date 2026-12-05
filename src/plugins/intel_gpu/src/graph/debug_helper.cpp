@@ -869,7 +869,7 @@ static std::mutex g_last_held_digest_mutex;
 
 static void print_held_bytes_snapshot(network& net) {
     const auto snap = net.get_held_bytes_snapshot();
-    const uint64_t digest = snap.total_bytes * 1000003u + snap.total_blocks * 31u + snap.pooled.bytes * 7u + snap.ghost.bytes * 13u;
+    const uint64_t digest = snap.total_bytes * 1000003U + snap.total_blocks * 31U + snap.pooled.bytes * 7U + snap.ghost.bytes * 13U;
     {
         std::lock_guard<std::mutex> lock(g_last_held_digest_mutex);
         auto& last = g_last_held_digest[&net];

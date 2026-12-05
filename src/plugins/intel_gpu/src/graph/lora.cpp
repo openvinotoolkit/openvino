@@ -163,7 +163,7 @@ void lora_inst::update_output_memory() {
             _outputs = allocate_outputs(nullptr, false, is_dynamic());
             for (size_t i = 0; i < _outputs.size(); ++i) {
                 note_allocated_output(i);
-}
+            }
             _mem_allocated = true;
             set_flag(ExecutionFlags::MEMORY_CHANGED);
             set_flag(ExecutionFlags::ARG_UPDATE_REQUIRED);

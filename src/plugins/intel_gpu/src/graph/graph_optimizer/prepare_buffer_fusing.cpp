@@ -1226,9 +1226,12 @@ void prepare_buffer_fusing::run(program& p) {
             if (can_reshape_be_optimized(node)) {
                 const bool dyn = node.is_dynamic();
                 const auto& out_l = node.get_output_layout(false);
-                const offset_mode off = out_l.data_padding.is_dynamic()
-                                            ? offset_mode::runtime_dynamic
-                                            : (out_l.data_padding ? offset_mode::layout_padding : offset_mode::zero);
+                offset_mode off = offset_mode::zero;
+                if (out_l.data_padding.is_dynamic()) {
+                    off = offset_mode::runtime_dynamic;
+                } else if (out_l.data_padding) {
+                    off = offset_mode::layout_padding;
+                }
                 inplace_proposal_guard::propose_view(node,
                                                      0,
                                                      0,

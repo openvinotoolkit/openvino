@@ -88,7 +88,13 @@ void network::run_alias_oracle(const exec_axis* axis_override) {
     }
     const alias_analysis* aa = _program->get_alias_analysis();
     if (aa == nullptr || _internal || _program->is_body_program()) {
-        rep.skipped_reason = _internal ? "internal" : _program->is_body_program() ? "body" : "no_analysis";
+        if (_internal) {
+            rep.skipped_reason = "internal";
+        } else if (_program->is_body_program()) {
+            rep.skipped_reason = "body";
+        } else {
+            rep.skipped_reason = "no_analysis";
+        }
         *_alias_oracle_report = std::move(rep);
         return;
     }
@@ -189,7 +195,13 @@ void network::run_alias_oracle(const exec_axis* axis_override) {
         }
     }
     std::sort(recs.begin(), recs.end(), [](const tensor_rec& a, const tensor_rec& b) {
-        return a.lo != b.lo ? a.lo < b.lo : (a.node->get_unique_id() != b.node->get_unique_id() ? a.node->get_unique_id() < b.node->get_unique_id() : a.port < b.port);
+        if (a.lo != b.lo) {
+            return a.lo < b.lo;
+        }
+        if (a.node->get_unique_id() != b.node->get_unique_id()) {
+            return a.node->get_unique_id() < b.node->get_unique_id();
+        }
+        return a.port < b.port;
     });
 
     // the uid that actually allocated the tensor (N5): allocators own it, zero-alloc members use the class root, MAY members use their own

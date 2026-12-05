@@ -770,8 +770,8 @@ bool is_optimized_kernel_supported(const RuntimeParams& params) {
 }
 
 bool is_empty_lora_states(const cldnn::kernel_impl_params& impl_params) {
-    const size_t lora_inputs_end = impl_params.desc ? std::min(impl_params.desc->input_size(), impl_params.input_layouts.size())
-                                                    : impl_params.input_layouts.size();
+    const size_t lora_inputs_end =
+        impl_params.desc ? std::min(impl_params.desc->input_size(), impl_params.input_layouts.size()) : impl_params.input_layouts.size();
     if (lora_inputs_end <= 2) {
         return false;
     }

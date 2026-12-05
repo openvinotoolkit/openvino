@@ -436,18 +436,18 @@ bool primitive_inst::rebind_reused_eltw_output() {
     // Called once from network::allocate_primitives(); later calls are no-ops.
     if (!_reused_eltw_rebind_pending) {
         return true;
-}
+    }
     _reused_eltw_rebind_pending = false;
     const void* ctor_ptr = _reused_eltw_ctor_dst_ptr;
     _reused_eltw_ctor_dst_ptr = nullptr;
     const bool deferred = !_outputs.empty() && !_outputs[0] && ctor_ptr == nullptr;  // UIA-1b-ii: the ctor could not bind dst yet
     if (_reused_eltw_dep_idx < 0 || is_dynamic() || is_constant() || _outputs.empty() || (!_outputs[0] && !deferred)) {
         return true;
-}
+    }
     // _deps may not be built yet at this point (build_insts_deps() runs after allocate_primitives()); use the node graph.
     if (!_node || static_cast<size_t>(_reused_eltw_dep_idx) >= _node->get_dependencies().size()) {
         return true;
-}
+    }
     const auto dep_port = _node->get_dependency_with_port(_reused_eltw_dep_idx);
     const auto dep_inst = _network.get_primitive(dep_port.first->id());
     if (dep_port.second != 0) {
@@ -461,16 +461,16 @@ bool primitive_inst::rebind_reused_eltw_output() {
     }
     if (!dep_inst || !dep_inst->outputs_allocated() || dep_inst->_outputs.empty() || !dep_inst->_outputs[0]) {
         return false;  // the addend buffer does not exist yet: the rebind was supposed to run but could not
-}
+    }
     // Rebind only while dst is still the buffer bound at construction time (compared by raw pointer, no memory::ptr is held).
     if (!deferred && _outputs[0]->buffer_ptr() != ctor_ptr) {
         return false;  // dst was rebound externally: not ours to re-point
-}
+    }
     auto& eng = get_network().get_engine();
     auto dep_mem = dep_inst->_outputs[0];
     if (!deferred && eng.is_the_same_buffer(*dep_mem, *_outputs[0])) {
         return true;
-}
+    }
     const auto& out_layout = _impl_params->get_output_layout(0);
 #ifndef NDEBUG
     OPENVINO_ASSERT(dep_mem->size() >= out_layout.bytes_count(),
@@ -527,7 +527,7 @@ compiled_post_op_slots get_compiled_post_op_slots(const std::vector<fused_primit
         }
         if (!res.slot && e.mem_dep == mem_dep && std::find(wanted.begin(), wanted.end(), e.op_type) != wanted.end()) {
             res.slot = res.kinds.size();
-}
+        }
         res.kinds.push_back(kind);
     }
     return res;
@@ -537,7 +537,7 @@ compiled_post_op_slots get_compiled_post_op_slots(const std::vector<fused_primit
 bool primitive_inst::reused_eltw_alias_allowed(int32_t idx) const {
     if (idx < 0 || !_node) {
         return false;
-}
+    }
     const fused_primitive_desc* fused_op_desc = nullptr;
     for (const auto& fused_op : _node->get_fused_primitives()) {
         if (fused_op.is_type<eltwise>() && fused_op.deps.size() == 1 && fused_op.has_outer_dep() && fused_op.outer_dep_start_idx == idx) {
@@ -547,11 +547,11 @@ bool primitive_inst::reused_eltw_alias_allowed(int32_t idx) const {
     }
     if (!fused_op_desc) {
         return false;
-}
+    }
     const auto mode = fused_op_desc->typed_desc<eltwise>()->mode;
     if (mode != eltwise_mode::sum && mode != eltwise_mode::prod) {
         return false;
-}
+    }
 #ifdef ENABLE_ONEDNN_FOR_GPU
     // The impl may be a clone from a cache whose key does not cover the oneDNN post-op structure (F17 C1), and (F5) a sum is only a sum
     // if the impl was actually compiled with one: oneDNN does not bind src1 for a sum, so aliasing dst onto the addend of an impl that
@@ -559,7 +559,7 @@ bool primitive_inst::reused_eltw_alias_allowed(int32_t idx) const {
     // against this node's own post-op list.
     if (!_impl || !_impl->is_onednn()) {
         return false;
-}
+    }
     const auto slots = (mode == eltwise_mode::sum)
                            ? get_compiled_post_op_slots(_impl_params->fused_desc_onednn,
                                                         static_cast<size_t>(idx),
@@ -567,7 +567,7 @@ bool primitive_inst::reused_eltw_alias_allowed(int32_t idx) const {
                            : get_compiled_post_op_slots(_impl_params->fused_desc_onednn, static_cast<size_t>(idx), {onednn_post_op_type::binary_mul_inplace});
     if (!slots.slot) {
         return false;
-}
+    }
     return (mode == eltwise_mode::sum) ? _impl->is_sum_post_op(slots.kinds, *slots.slot)
                                        : _impl->is_binary_mul_inplace_post_op(slots.kinds, *slots.slot);
 #else
@@ -1004,7 +1004,7 @@ void primitive_inst::note_output_state(size_t port, port_mem_state state, const 
     ensure_port_state_size();
     if (port >= _output_mem_states.size()) {
         return;
-}
+    }
     _output_mem_states[port] = _outputs[port] ? state : port_mem_state::unbound;
     auto& ref = _output_providers[port];
     ref = port_provider_ref{};
@@ -1022,23 +1022,26 @@ void primitive_inst::note_allocated_output(size_t port) {
     ensure_port_state_size();
     if (port >= _output_mem_states.size()) {
         return;
-}
-    note_output_state(port, _outputs[port] ? (_outputs[port]->from_memory_pool ? port_mem_state::pool_owned : port_mem_state::direct_owned)
-                                           : port_mem_state::unbound);
+    }
+    port_mem_state state = port_mem_state::unbound;
+    if (_outputs[port]) {
+        state = _outputs[port]->from_memory_pool ? port_mem_state::pool_owned : port_mem_state::direct_owned;
+    }
+    note_output_state(port, state);
 }
 
 bool primitive_inst::output_provider_swapped(size_t port) const {
     if (get_output_mem_state(port) != port_mem_state::aliased_borrowed) {
         return false;
-}
+    }
     const auto& ref = get_output_provider(port);
     if (ref.provider == nullptr) {
         return false;
-}
+    }
     const auto src = ref.provider->output_memory_ptr(ref.provider_port);
     if (!src) {
         return true;  // the provider dropped its buffer: whatever we borrowed is stale
-}
+    }
     return src->get_mem_tracker().get() != ref.bound_tracker || reinterpret_cast<size_t>(src->buffer_ptr()) != ref.bound_offset;
 }
 
@@ -1066,7 +1069,7 @@ bool primitive_inst::bind_output_tensor(size_t port, memory::ptr target_mem, con
     memory::ptr new_mem = target_mem;
     if (reinterpret) {
         new_mem = engine.reinterpret_buffer(*target_mem, target_layout);
-}
+    }
     _outputs[port] = std::move(new_mem);
     note_output_state(port, new_state, provider, provider_port);
     const bool buffer_changed = !same_buffer;
@@ -1091,7 +1094,7 @@ void primitive_inst::detach_output_tensor(size_t port) {
     _outputs[port] = nullptr;
     if (port < _max_output_layout_count.size()) {
         _max_output_layout_count[port] = 0;
-}
+    }
     note_output_state(port, port_mem_state::unbound);
 }
 
@@ -3869,12 +3872,12 @@ primitive_inst::primitive_inst(network& network, const program_node& node, bool 
     for (size_t i = 0; i < _outputs.size(); ++i) {
         if (!_outputs[i]) {
             continue;
-}
+        }
         if ((i == 0 && _output_aliases_reused_eltw) || ctor_attached_mutable_data) {
             note_output_state(i, port_mem_state::aliased_borrowed);
         } else {
             note_allocated_output(i);
-}
+        }
     }
 #ifdef ENABLE_ONEDNN_FOR_GPU
     // F5 I-F5-3 (Release on purpose: a loud failure at network construction beats silently summing onto uninitialized memory). A static
@@ -3884,7 +3887,7 @@ primitive_inst::primitive_inst(network& network, const program_node& node, bool 
         for (const auto& e : _impl_params->fused_desc_onednn) {
             if (e.op_type != onednn_post_op_type::sum && e.op_type != onednn_post_op_type::optimized_sum) {
                 continue;
-}
+            }
             const auto slots = get_compiled_post_op_slots(_impl_params->fused_desc_onednn,
                                                           e.mem_dep,
                                                           {onednn_post_op_type::sum, onednn_post_op_type::optimized_sum});

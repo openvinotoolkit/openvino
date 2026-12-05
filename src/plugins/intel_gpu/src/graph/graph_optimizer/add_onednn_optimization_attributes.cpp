@@ -106,7 +106,7 @@ std::shared_ptr<dnnl::memory::desc> expected_weights_md(const primitive_impl& im
 void rebuild_onednn_impl(program& p, program_node& node, const char* what) {
     const auto* old_impl = node.get_selected_impl();
     OPENVINO_ASSERT(old_impl != nullptr && old_impl->is_onednn());
-    const auto *const old_manager = old_impl->m_manager;
+    const auto* const old_manager = old_impl->m_manager;
     const auto old_weights_md = expected_weights_md(*old_impl);
 
     auto params = node.get_kernel_impl_params();

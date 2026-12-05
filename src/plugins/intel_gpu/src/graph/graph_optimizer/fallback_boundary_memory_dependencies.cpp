@@ -238,8 +238,9 @@ bool solve(const graph& g, const blocked_fn& blocked, solution& sol, solve_stats
     std::vector<uint64_t> qmask(W, 0);  // y has an expansion for some x: can_be_optimized or a reused eltwise dependency
     std::vector<uint8_t> qy(n, 0);
     for (size_t y = 0; y < n; ++y) {
-        qy[y] = (static_cast<value_type>(g.cbo[y] != 0u) || g.reused[y] >= 0);
-        if (qy[y]) {
+        const bool has_expansion = (g.cbo[y] != 0U) || g.reused[y] >= 0;
+        qy[y] = static_cast<uint8_t>(has_expansion);
+        if (has_expansion) {
             qmask[y >> 6] |= bit_of(static_cast<unsigned>(y));
         }
     }
@@ -251,10 +252,10 @@ bool solve(const graph& g, const blocked_fn& blocked, solution& sol, solve_stats
         }
     }
     auto cond1 = [&](unsigned x, unsigned y) {
-        return ((g.cbo[y] == 0u) || (g.rs[y] == 0u)) && (((g.cbo[x] != 0u) && (g.rs[x] == 0u)) || (g.cbo[y] == 0u));
+        return ((g.cbo[y] == 0U) || (g.rs[y] == 0U)) && (((g.cbo[x] != 0U) && (g.rs[x] == 0U)) || (g.cbo[y] == 0U));
     };
     auto apply = [&](unsigned x, unsigned y) {
-        const bool all = ((g.concat_cbo_rs[x] != 0u) && std::binary_search(kdeps[x].begin(), kdeps[x].end(), y)) || !cond1(x, y);
+        const bool all = ((g.concat_cbo_rs[x] != 0U) && std::binary_search(kdeps[x].begin(), kdeps[x].end(), y)) || !cond1(x, y);
         const int32_t ru = g.reused[y];
         if (!all && ru < 0) {
             return;
@@ -389,8 +390,8 @@ public:
                 why = "program contains lora (lossy memoization, design 29 lemma E)";
                 return false;
             }
-            mempool[i] = static_cast<value_type>(nd.may_use_mempool());
-            elig[i] = static_cast<value_type>(m_sg.interval_eligible(nd));
+            mempool[i] = static_cast<char>(nd.may_use_mempool());
+            elig[i] = static_cast<char>(m_sg.interval_eligible(nd));
             if (mempool[i] && !elig[i]) {
                 ++m_inelig_cnt;
             }
@@ -558,9 +559,9 @@ public:
                 why = "program contains lora (lossy memoization, design 29 lemma E)";
                 return false;
             }
-            g.cbo[i] = static_cast<value_type>(nd.can_be_optimized());
-            g.rs[i] = static_cast<value_type>(nd.is_runtime_skippable());
-            g.concat_cbo_rs[i] = static_cast<value_type>(nd.is_type<concatenation>() && (g.cbo[i] != 0u) && (g.rs[i] != 0u));
+            g.cbo[i] = static_cast<uint8_t>(nd.can_be_optimized());
+            g.rs[i] = static_cast<uint8_t>(nd.is_runtime_skippable());
+            g.concat_cbo_rs[i] = static_cast<uint8_t>(nd.is_type<concatenation>() && (g.cbo[i] != 0U) && (g.rs[i] != 0U));
             for (const auto& d : nd.get_dependencies()) {
                 if (d.first->is_type<data>()) {
                     continue;  // data nodes cannot use the pool: no pair with them is ever written
@@ -595,8 +596,8 @@ public:
                     g.reused[i] = static_cast<int32_t>(it->second);
                 }
             }
-            mp[i] = static_cast<value_type>(nd.may_use_mempool());
-            el[i] = static_cast<value_type>(m_sg.interval_eligible(nd));
+            mp[i] = static_cast<uint8_t>(nd.may_use_mempool());
+            el[i] = static_cast<uint8_t>(m_sg.interval_eligible(nd));
         }
         // P0: the restrictions before this pass. Nothing is written until solve() has finished.
         auto blocked = [&](unsigned x, unsigned y) {
@@ -627,7 +628,7 @@ public:
         m_dbg_v.assign(n * words, 0);
         for (size_t m = 1; m < n; ++m) {
             const uint64_t* row = sol.row(m);
-            for (size_t w = 0; w < sol.row_words(m); ++w) {
+            for (size_t w = 0; w < oooq_fixpoint::solution::row_words(m); ++w) {
                 uint64_t v = row[w];
                 while (v != 0) {
                     const unsigned bit = bitops::lowest_bit(v);
@@ -660,7 +661,7 @@ public:
             }
             const unsigned iu = static_cast<unsigned>(i);
             const uint64_t* row = sol.row(i);
-            for (size_t w = 0; w < sol.row_words(i); ++w) {
+            for (size_t w = 0; w < oooq_fixpoint::solution::row_words(i); ++w) {
                 uint64_t v = row[w];
                 while (v != 0) {
                     const unsigned bit = bitops::lowest_bit(v);

@@ -976,7 +976,13 @@ void program::prepare_memory_dependencies() {
         auto report = std::make_unique<alias_validation_report>();
         try {
             if (is_internal_program() || is_body_program() || !_alias_analysis) {
-                report->skipped_reason = is_internal_program() ? "internal" : is_body_program() ? "body" : "no_analysis";
+                if (is_internal_program()) {
+                    report->skipped_reason = "internal";
+                } else if (is_body_program()) {
+                    report->skipped_reason = "body";
+                } else {
+                    report->skipped_reason = "no_analysis";
+                }
             } else {
                 *report = validate_alias_rules(*this, *_alias_analysis);
             }

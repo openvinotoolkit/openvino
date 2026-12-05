@@ -487,6 +487,18 @@ size_t alias_validation_report::war_count(war_verdict v) const {
     return n;
 }
 
+namespace {
+const char* sev_tag(severity sev) {
+    if (sev == severity::defect) {
+        return "/D=";
+    }
+    if (sev == severity::war) {
+        return "/W=";
+    }
+    return "/I=";
+}
+}  // namespace
+
 std::string alias_validation_report::summary() const {
     std::ostringstream os;
     os << "[alias_validation] ran=" << ran;
@@ -496,7 +508,7 @@ std::string alias_validation_report::summary() const {
     os << " axis=" << static_cast<int>(axis.get_status()) << " writers=" << war.size() << " (safe=" << war_count(war_verdict::Safe)
        << " unsafe=" << war_count(war_verdict::Unsafe) << " unknown=" << war_count(war_verdict::Unknown) << ")";
     for (const auto& kv : counts) {
-        os << " " << to_string(kv.first.first) << (kv.first.second == severity::defect ? "/D=" : kv.first.second == severity::war ? "/W=" : "/I=")
+        os << " " << to_string(kv.first.first) << sev_tag(kv.first.second)
            << kv.second;
     }
     return os.str();

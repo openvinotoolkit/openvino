@@ -833,7 +833,7 @@ std::vector<event::ptr> network::set_output_memory(const primitive_id& id, memor
     // legacy is_output() rules)
     if (p_inst->output_memory_ptr(out_port)) {
         p_inst->note_output_state(out_port, port_mem_state::external_locked);
-}
+    }
     return ret_ev;
 }
 
@@ -1537,7 +1537,7 @@ std::map<primitive_id, network_output> network::execute(const std::vector<event:
         ~round_exception_guard() noexcept {
             if (!armed) {
                 return;
-}
+            }
             for (auto& inst : net._exec_order) {
                 inst->reset_after_exception();
             }

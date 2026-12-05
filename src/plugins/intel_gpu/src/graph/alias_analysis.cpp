@@ -197,12 +197,9 @@ const alias_class* alias_analysis::class_of(const tensor_id& id) const {
 }
 
 bool alias_analysis::uid_is_ambiguous(uint32_t uid) const {
-    for (const auto k : m_colliding_keys) {
-        if (static_cast<uint32_t>(k >> 32) == uid) {
-            return true;
-        }
-    }
-    return false;
+    return std::any_of(m_colliding_keys.begin(), m_colliding_keys.end(), [uid](const auto k) {
+        return static_cast<uint32_t>(k >> 32) == uid;
+    });
 }
 
 size_t alias_analysis::ambiguous_uid_count() const {
@@ -492,7 +489,8 @@ alias_analysis alias_analysis::build(const program& p, const decision_source& sr
             }
             // N13: the writer output must have exactly the layout (padding included) of the overwritten tensor
             const bool layouts_ok = h.writer->is_all_valid_output_layouts() && dep.first->is_all_valid_output_layouts() &&
-                                    !h.writer->get_output_layouts().empty() && dep.first->get_output_layouts().size() > static_cast<size_t>(std::max(0, dep.second)) &&
+                                    !h.writer->get_output_layouts().empty() &&
+                                    dep.first->get_output_layouts().size() > static_cast<size_t>(std::max(0, dep.second)) &&
                                     h.writer->get_output_layouts()[0] == dep.first->get_output_layouts()[static_cast<size_t>(std::max(0, dep.second))];
             if (!layouts_ok) {
                 res.m_rejected_hypotheticals.push_back(h.writer);
@@ -534,7 +532,13 @@ alias_analysis alias_analysis::build(const program& p, const decision_source& sr
         return cpu_cache[node_idx];
     };
     auto cpu_bits = [](int8_t s) -> uint32_t {
-        return s == cpu_sure ? fb_cpu_impl : s == cpu_maybe ? fb_maybe_cpu : 0U;
+        if (s == cpu_sure) {
+            return fb_cpu_impl;
+        }
+        if (s == cpu_maybe) {
+            return fb_maybe_cpu;
+        }
+        return 0U;
     };
     auto tensor_bytes = [&](size_t t, bool& known) -> size_t {
         const program_node& n = *nodes[tensor_node[t]];
@@ -660,7 +664,7 @@ alias_analysis alias_analysis::build(const program& p, const decision_source& sr
             const int32_t port = static_cast<int32_t>(t - base[ni]);
             for (const auto* u : n.get_users()) {
                 auto ui = idx_of.find(u);
-                if (ui == idx_of.end() || (member_nodes.count(ui->second) != 0u)) {
+                if (ui == idx_of.end() || (member_nodes.count(ui->second) != 0U)) {
                     continue;
                 }
                 bool reads = false;
@@ -1306,7 +1310,13 @@ storage_graph storage_graph::build(const program& p, const mutable_alias_graph& 
         return cpu_cache[ni];
     };
     auto cpu_bits = [](int8_t s) -> uint32_t {
-        return s == cpu_sure ? fb_cpu_impl : s == cpu_maybe ? fb_maybe_cpu : 0U;
+        if (s == cpu_sure) {
+            return fb_cpu_impl;
+        }
+        if (s == cpu_maybe) {
+            return fb_maybe_cpu;
+        }
+        return 0U;
     };
     auto tensor_bytes = [&](size_t t, bool& known) -> size_t {
         const program_node& n = *nodes[tensor_node[t]];
