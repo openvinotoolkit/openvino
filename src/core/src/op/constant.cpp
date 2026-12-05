@@ -267,9 +267,9 @@ void Constant::allocate_buffer(bool memset_allocation) {
 
         // AlignedBuffer allocates 1 byte for empty constants, and we set it to zero
         if (memset_allocation || *byte_size == 0) {
-            std::memset(m_data->get_ptr(), init_value, m_data->size());
+            std::memset(m_data->data(), init_value, m_data->size());
         } else {
-            set_unused_bits(m_data->get_ptr());
+            set_unused_bits(m_data->data());
         }
     }
 }
@@ -303,15 +303,15 @@ Constant::Constant(const element::Type& type, const Shape& shape, const void* da
     }
 }
 
-Constant::Constant(const element::Type& type, const Shape& shape, const std::shared_ptr<ov::AlignedBuffer>& data)
+Constant::Constant(const element::Type& type, const Shape& shape, std::shared_ptr<ov::util::IMutableBuffer> data)
     : m_element_type(type),
       m_shape(shape),
       m_byte_strides(calc_byte_strides(m_shape, m_element_type)),
-      m_data(data),
+      m_data(std::move(data)),
       m_shape_size{ov::shape_size(m_shape)} {
     const auto constant_size = ov::util::get_memory_size_safe(m_element_type, m_shape);
     OPENVINO_ASSERT(constant_size, "Cannot calculate byte size for type: ", m_element_type, " and shape: ", m_shape);
-    const auto data_size = ((*constant_size > 0) && data) ? data->size() : 0;
+    const auto data_size = ((*constant_size > 0) && m_data) ? m_data->size() : 0;
     OPENVINO_ASSERT(*constant_size == data_size,
                     "The Constant byte size and input data byte size not same: ",
                     *constant_size,
@@ -406,11 +406,11 @@ size_t Constant::get_byte_size() const {
 }
 
 const void* Constant::get_data_ptr() const {
-    return (m_data ? m_data->get_ptr() : nullptr);
+    return (m_data ? m_data->data() : nullptr);
 }
 
 void* Constant::get_data_ptr_nc() {
-    return (m_data ? m_data->get_ptr() : nullptr);
+    return (m_data ? m_data->data() : nullptr);
 }
 
 struct ValuesToString : ov::element::NotSupported<void> {
@@ -585,7 +585,20 @@ bool Constant::visit_attributes(AttributeVisitor& visitor) {
             m_data = string_aligned_buffer;
         }
     } else {
-        visitor.on_attribute("value", m_data);
+        // the attribute adapter works on AlignedBuffer: other buffers are exposed as a view, and the adapter result
+        // is stored back for deserialization
+        auto buffer = std::dynamic_pointer_cast<ov::AlignedBuffer>(m_data);
+        const auto is_view = !buffer && m_data;
+        if (is_view) {
+            buffer =
+                std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::util::IMutableBuffer>>>(m_data->data_as<char>(),
+                                                                                              m_data->size(),
+                                                                                              m_data);
+        }
+        visitor.on_attribute("value", buffer);
+        if (!is_view) {
+            m_data = std::move(buffer);
+        }
     }
     update_identical_flags(false, false);
     return true;
@@ -646,7 +659,7 @@ bool Constant::can_constant_fold(const OutputVector& input_values) const {
 }
 
 const Tensor Constant::get_tensor_view() const {
-    return get_data_ptr() ? Tensor{m_element_type, m_shape, m_data->get_ptr(), m_byte_strides} : Tensor{};
+    return get_data_ptr() ? Tensor{m_element_type, m_shape, m_data->data(), m_byte_strides} : Tensor{};
 }
 
 const Strides& Constant::get_strides() const {
