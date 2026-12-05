@@ -1,0 +1,63 @@
+{
+  "models": {
+    "ids/language": {
+      "graph_sha256": "451fd54343e296a59c56c5da7a01c71a915c95555b1a28321f6d3911ba7368ed",
+      "ops": [
+        ["Add","opset1",289],
+        ["Assign","opset6",52],
+        ["BitwiseAnd","opset13",4],
+        ["Broadcast","opset3",53],
+        ["Concat","opset1",135],
+        ["Constant","opset1",1440],
+        ["Convert","opset1",188],
+        ["Cos","opset1",1],
+        ["CumSum","opset3",1],
+        ["Divide","opset1",1],
+        ["GGUFPlannedWeight","gguf",288],
+        ["Gather","opset8",82],
+        ["Gelu","opset7",26],
+        ["Greater","opset1",1],
+        ["LessEqual","opset1",1],
+        ["LogicalAnd","opset1",1],
+        ["MatMul","opset1",235],
+        ["Multiply","opset1",554],
+        ["NotEqual","opset1",1],
+        ["Parameter","opset1",4],
+        ["Power","opset1",210],
+        ["ReadValue","opset6",52],
+        ["ReduceMean","opset1",105],
+        ["Reshape","opset1",370],
+        ["Result","opset1",1],
+        ["Select","opset1",2],
+        ["ShapeOf","opset3",28],
+        ["Sin","opset1",1],
+        ["Slice","opset8",2],
+        ["Softmax","opset8",26],
+        ["Sqrt","opset1",105],
+        ["Squeeze","opset1",55],
+        ["Subtract","opset1",2],
+        ["Tanh","opset1",27],
+        ["Transpose","opset1",339],
+        ["Unsqueeze","opset1",138],
+        ["VariadicSplit","opset1",52]
+      ],
+      "projections": [
+        ["MatMul","3","f32","ggml:13/group:32/weight:i8",52],
+        ["MatMul","3","f32","ggml:14/group:16/weight:i8",1],
+        ["MatMul","4","f32","computed",52],
+        ["MatMul","4","f32","ggml:13/group:32/weight:i8",104],
+        ["MatMul","4","f32","ggml:14/group:16/weight:i8",26]
+      ],
+      "totals": {
+        "edges": 5919,
+        "inputs": 4,
+        "nodes": 4872,
+        "outputs": 1,
+        "states": 52,
+        "top_level_nodes": 4872
+      }
+    }
+  },
+  "projectors": [],
+  "version": 3
+}
