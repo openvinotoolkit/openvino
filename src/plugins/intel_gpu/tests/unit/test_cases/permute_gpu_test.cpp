@@ -21,6 +21,17 @@
 
 #include "permute_inst.h"
 
+#include "openvino/core/model.hpp"
+#include "openvino/op/constant.hpp"
+#include "openvino/op/paged_attention.hpp"
+#include "openvino/op/parameter.hpp"
+#include "openvino/op/reshape.hpp"
+#include "openvino/op/transpose.hpp"
+#include "openvino/pass/manager.hpp"
+#include "ov_ops/rotary_positional_embeddings.hpp"
+#include "plugin/transformations/fuse_rms_rope.hpp"
+#include "plugin/transformations/transpose_fusion.hpp"
+
 #include <cmath>
 #include <limits>
 #include <type_traits>
@@ -1917,7 +1928,7 @@ template<>
 void TiledPermuteTest::set_random_values<ov::bfloat16>(const cldnn::memory::ptr mem) const {
     // tests::set_random_values<ov::bfloat16>() is not supported
     std::mt19937 gen;
-    static std::uniform_real_distribution<float> urd(std::numeric_limits<ov::bfloat16>::lowest(), std::numeric_limits<ov::bfloat16>::max());
+    std::uniform_real_distribution<float> urd(-1000.0f, 1000.0f);
     cldnn::mem_lock<ov::bfloat16> ptr(mem, get_test_stream());
     for (auto it = ptr.begin(); it != ptr.end(); ++it) {
         *it = static_cast<ov::bfloat16>(urd(gen));
@@ -2863,4 +2874,239 @@ TEST(permute_gpu_u2, bf_swap_packed_output_matches_permutation) {
     for (size_t i = 0; i < expected_data.size(); ++i) {
         EXPECT_EQ(expected_data[i], output_ptr[i]) << "mismatch at packed byte " << i;
     }
+}
+
+TEST(permute_gpu_f16_dynamic_f_y_axes, gemma3_shapes_and_selection) {
+    auto& engine = get_test_engine();
+
+    for (const int64_t num_heads : {4, 8}) {
+        const int64_t head_size = 256;
+        auto in_dyn_layout = layout{ov::PartialShape{-1, -1, num_heads, head_size}, data_types::f16, format::bfyx};
+
+        topology topology(
+            input_layout("input", in_dyn_layout),
+            permute("permute", input_info("input"), {0, 2, 1, 3}));
+
+        ExecutionConfig config = get_test_default_config(engine);
+        config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+        network network(engine, topology, config);
+
+        auto inst = network.get_primitive("permute");
+        ASSERT_NE(inst, nullptr);
+        ASSERT_NE(inst->get_impl(), nullptr);
+        ASSERT_TRUE(inst->get_impl()->is_dynamic());
+        EXPECT_NE(network.get_primitive_info("permute").find("permute_f_y_axes"), std::string::npos);
+
+        // Cover prefill (dim1 == 1), decode (B == 1, dim1 == 1), and non-trivial dim1 > 1.
+        const std::vector<std::pair<size_t, size_t>> runtime_dims = {{19, 1}, {1, 1}, {4, 3}};
+        for (const auto& [b_dim, f_dim] : runtime_dims) {
+            const size_t y_dim = static_cast<size_t>(num_heads);
+            const size_t x_dim = static_cast<size_t>(head_size);
+            auto in_mem = engine.allocate_memory(layout{
+                ov::PartialShape{static_cast<int64_t>(b_dim), static_cast<int64_t>(f_dim), num_heads, head_size},
+                data_types::f16,
+                format::bfyx});
+            tests::set_random_values<ov::float16>(in_mem);
+
+            network.set_input_data("input", in_mem);
+            auto outputs = network.execute();
+            ASSERT_EQ(outputs.size(), size_t(1));
+
+            auto out_mem = outputs.at("permute").get_memory();
+            const auto out_shape = out_mem->get_layout().get_shape();
+            ASSERT_EQ(out_shape, (ov::Shape{b_dim, y_dim, f_dim, x_dim}));
+
+            cldnn::mem_lock<ov::float16, mem_lock_type::read> in_ptr(in_mem, get_test_stream());
+            cldnn::mem_lock<ov::float16, mem_lock_type::read> out_ptr(out_mem, get_test_stream());
+            for (size_t b = 0; b < b_dim; ++b) {
+                for (size_t f = 0; f < f_dim; ++f) {
+                    for (size_t y = 0; y < y_dim; ++y) {
+                        for (size_t x = 0; x < x_dim; ++x) {
+                            const size_t in_idx = (((b * f_dim + f) * y_dim) + y) * x_dim + x;
+                            const size_t out_idx = (((b * y_dim + y) * f_dim) + f) * x_dim + x;
+                            ASSERT_EQ(static_cast<float>(in_ptr[in_idx]), static_cast<float>(out_ptr[out_idx]))
+                                << "Mismatch at b=" << b << " f=" << f << " y=" << y << " x=" << x;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+TEST(permute_gpu_f16_dynamic_f_y_axes, gemma3_dynamic_padded_crop_reshape_permute) {
+    auto& engine = get_test_engine();
+
+    auto in_dyn_layout = layout{ov::PartialShape{-1, -1, 4096}, data_types::f16, format::bfyx};
+    auto axis_mem = engine.allocate_memory(layout{ov::PartialShape{1}, data_types::i64, format::bfyx});
+    set_values<int64_t>(axis_mem, {2});
+    auto splits_mem = engine.allocate_memory(layout{ov::PartialShape{3}, data_types::i64, format::bfyx});
+    set_values<int64_t>(splits_mem, {2048, 1024, 1024});
+
+    topology topology(
+        input_layout("input", in_dyn_layout),
+        data("axis", axis_mem),
+        data("splits", splits_mem),
+        crop("crop_k",
+             {input_info("input"), input_info("axis"), input_info("splits")},
+             tensor{1, 1, 1, 1},
+             tensor{0, 0, 0, 0},
+             crop_ngraph_op_mode::variadic_split,
+             1,
+             2,
+             1),
+        reshape("reshape_k", input_info("crop_k"), true, {0, 0, 4, 256}, ov::PartialShape{-1, -1, 4, 256}),
+        permute("permute_k", input_info("reshape_k"), {0, 2, 1, 3}));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    network network(engine, topology, config);
+
+    EXPECT_NE(network.get_primitive_info("permute_k").find("permute_f_y_axes"), std::string::npos);
+
+    const std::vector<std::pair<size_t, size_t>> runtime_dims = {{19, 1}, {4, 2}, {1, 1}};
+    for (const auto& [b_dim, f_dim] : runtime_dims) {
+        auto in_mem = engine.allocate_memory(layout{
+            ov::PartialShape{static_cast<int64_t>(b_dim), static_cast<int64_t>(f_dim), 4096},
+            data_types::f16,
+            format::bfyx});
+        tests::set_random_values<ov::float16>(in_mem);
+
+        network.set_input_data("input", in_mem);
+        auto outputs = network.execute();
+        ASSERT_EQ(outputs.size(), size_t(1));
+
+        auto out_mem = outputs.at("permute_k").get_memory();
+        ASSERT_EQ(out_mem->get_layout().get_shape(), (ov::Shape{b_dim, 4, f_dim, 256}));
+
+        cldnn::mem_lock<ov::float16, mem_lock_type::read> in_ptr(in_mem, get_test_stream());
+        cldnn::mem_lock<ov::float16, mem_lock_type::read> out_ptr(out_mem, get_test_stream());
+        for (size_t b = 0; b < b_dim; ++b) {
+            for (size_t f = 0; f < f_dim; ++f) {
+                for (size_t h = 0; h < 4; ++h) {
+                    for (size_t x = 0; x < 256; ++x) {
+                        const size_t in_idx = (b * f_dim + f) * 4096 + 2048 + h * 256 + x;
+                        const size_t out_idx = (((b * 4 + h) * f_dim) + f) * 256 + x;
+                        ASSERT_EQ(static_cast<float>(in_ptr[in_idx]), static_cast<float>(out_ptr[out_idx]))
+                            << "Mismatch at b=" << b << " f=" << f << " h=" << h << " x=" << x;
+                    }
+                }
+            }
+        }
+    }
+}
+
+TEST(permute_gpu_transpose_fusion, transpose_rope_fused_rms_matcher) {
+    auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{-1, -1, 4, 256});
+    auto cos = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{-1, 1, 1, 256});
+    auto sin = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{-1, 1, 1, 256});
+    auto gamma = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{1, 1, 1, 256}, {1.0f});
+
+    auto order = ov::op::v0::Constant::create(ov::element::i32, ov::Shape{4}, std::vector<int32_t>{0, 2, 1, 3});
+    auto transpose = std::make_shared<ov::op::v1::Transpose>(input, order);
+
+    ov::op::internal::RoPE::Config rope_cfg;
+    rope_cfg.rotary_ndims = 256;
+    rope_cfg.input_trans0213 = false;
+    rope_cfg.output_trans0213 = false;
+    auto rope = std::make_shared<ov::op::internal::RoPE>(ov::OutputVector{transpose, cos, sin, gamma}, rope_cfg);
+    rope->get_rt_info()[ov::intel_gpu::fuse_rms_rope_epsilon_key] = 1e-6f;
+
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{rope}, ov::ParameterVector{input, cos, sin});
+
+    ov::pass::Manager manager;
+    manager.register_pass<ov::intel_gpu::TransposeFusion>(true);
+    manager.run_passes(model);
+
+    size_t transpose_count = 0;
+    std::shared_ptr<ov::op::internal::RoPE> fused_rope;
+    for (const auto& op : model->get_ordered_ops()) {
+        if (ov::is_type<ov::op::v1::Transpose>(op)) {
+            ++transpose_count;
+        } else if (auto r = ov::as_type_ptr<ov::op::internal::RoPE>(op)) {
+            fused_rope = r;
+        }
+    }
+
+    EXPECT_EQ(transpose_count, 0u);
+    ASSERT_NE(fused_rope, nullptr);
+    EXPECT_TRUE(fused_rope->get_config().input_trans0213);
+    EXPECT_FALSE(fused_rope->get_config().output_trans0213);
+    EXPECT_EQ(fused_rope->get_input_node_shared_ptr(0), input);
+    EXPECT_EQ(fused_rope->get_output_partial_shape(0), (ov::PartialShape{-1, 4, -1, 256}));
+    const auto& rt_info = fused_rope->get_rt_info();
+    auto eps_it = rt_info.find(ov::intel_gpu::fuse_rms_rope_epsilon_key);
+    ASSERT_NE(eps_it, rt_info.end());
+    EXPECT_FLOAT_EQ(eps_it->second.as<float>(), 1e-6f);
+}
+
+TEST(permute_gpu_transpose_fusion, paged_attention_value_reshape_matcher) {
+    using ov::op::v0::Constant;
+    using ov::op::v0::Parameter;
+
+    auto q = std::make_shared<Parameter>(ov::element::f16, ov::PartialShape{-1, -1});
+    auto k = std::make_shared<Parameter>(ov::element::f16, ov::PartialShape{-1, -1});
+    auto v_src = std::make_shared<Parameter>(ov::element::f16, ov::PartialShape{-1, -1, 1024});
+
+    auto r1_pattern = Constant::create(ov::element::i32, ov::Shape{4}, std::vector<int32_t>{0, 0, 4, 256});
+    auto r1 = std::make_shared<ov::op::v1::Reshape>(v_src, r1_pattern, true);
+    auto r2_pattern = Constant::create(ov::element::i32, ov::Shape{2}, std::vector<int32_t>{0, -1});
+    auto r2 = std::make_shared<ov::op::v1::Reshape>(r1, r2_pattern, true);
+
+    auto key_cache = std::make_shared<Parameter>(ov::element::u8, ov::PartialShape{-1, 4, 256, 12});
+    auto value_cache = std::make_shared<Parameter>(ov::element::u8, ov::PartialShape{-1, 4, 16, 132});
+    auto past_lens = std::make_shared<Parameter>(ov::element::i32, ov::PartialShape{-1});
+    auto subseq = std::make_shared<Parameter>(ov::element::i32, ov::PartialShape{-1});
+    auto block_idx = std::make_shared<Parameter>(ov::element::i32, ov::PartialShape{-1});
+    auto block_beg = std::make_shared<Parameter>(ov::element::i32, ov::PartialShape{-1});
+    auto scale = Constant::create(ov::element::f16, ov::Shape{}, {0.0625f});
+    auto slide = Constant::create(ov::element::i32, ov::Shape{}, {1024});
+    auto alibi = Constant::create(ov::element::f16, ov::Shape{0}, std::vector<ov::float16>{});
+    auto maxctx = std::make_shared<Parameter>(ov::element::i32, ov::PartialShape{});
+    auto scorew = std::make_shared<Parameter>(ov::element::i32, ov::PartialShape{-1});
+    auto rotated = Constant::create(ov::element::i32, ov::Shape{0}, std::vector<int32_t>{});
+    auto deltas = Constant::create(ov::element::i32, ov::Shape{0}, std::vector<int32_t>{});
+    auto trig = Constant::create(ov::element::f16, ov::Shape{0}, std::vector<ov::float16>{});
+    auto xthr = Constant::create(ov::element::f32, ov::Shape{0}, std::vector<float>{});
+    auto xbs = Constant::create(ov::element::i32, ov::Shape{}, {0});
+    auto xst = Constant::create(ov::element::i32, ov::Shape{}, {0});
+    auto sinks = Constant::create(ov::element::f16, ov::Shape{0, 0, 0, 0}, std::vector<ov::float16>{});
+    auto arkv_start = Constant::create(ov::element::i32, ov::Shape{}, {0});
+    auto arkv_evict = Constant::create(ov::element::i32, ov::Shape{0}, std::vector<int32_t>{});
+    auto arkv_idx = Constant::create(ov::element::i32, ov::Shape{0}, std::vector<int32_t>{});
+    auto arkv_beg = Constant::create(ov::element::i32, ov::Shape{0}, std::vector<int32_t>{});
+    auto token_type_ids = std::make_shared<Parameter>(ov::element::i32, ov::PartialShape{0});
+    auto qq_bias = Constant::create(ov::element::u8, ov::Shape{0}, std::vector<uint8_t>{});
+    auto qq_bias_begins = Constant::create(ov::element::i32, ov::Shape{0}, std::vector<int32_t>{});
+
+    ov::OutputVector pa_args = {
+        q, k, r2, key_cache, value_cache, past_lens, subseq, block_idx, block_beg,
+        scale, slide, alibi, maxctx, scorew, rotated, deltas, trig, xthr,
+        xbs, xst, sinks, arkv_start, arkv_evict, arkv_idx, arkv_beg, token_type_ids, qq_bias, qq_bias_begins};
+    auto pa = std::make_shared<ov::op::PagedAttentionExtension>(pa_args);
+    pa->get_rt_info()["num_k_heads"] = int64_t{4};
+    pa->get_rt_info()["k_head_size"] = int64_t{256};
+    pa->get_rt_info()["v_head_size"] = int64_t{256};
+
+    auto model = std::make_shared<ov::Model>(
+        ov::OutputVector{pa->output(0)},
+        ov::ParameterVector{q, k, v_src, key_cache, value_cache, past_lens, subseq, block_idx, block_beg, maxctx, scorew, token_type_ids});
+
+    ov::pass::Manager manager;
+    manager.register_pass<ov::intel_gpu::TransposeFusion>(true);
+    manager.run_passes(model);
+
+    size_t reshape_count = 0;
+    for (const auto& op : model->get_ordered_ops()) {
+        if (ov::is_type<ov::op::v1::Reshape>(op)) {
+            ++reshape_count;
+        }
+    }
+
+    EXPECT_EQ(reshape_count, 1u);
+    auto v_reshape = ov::as_type_ptr<ov::op::v1::Reshape>(pa->get_input_node_shared_ptr(2));
+    ASSERT_NE(v_reshape, nullptr);
+    EXPECT_EQ(v_reshape->get_input_node_shared_ptr(0), v_src);
+    EXPECT_EQ(v_reshape->get_output_partial_shape(0), (ov::PartialShape{-1, 1024}));
 }

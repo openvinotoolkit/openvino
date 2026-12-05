@@ -44,4 +44,16 @@ public:
     TransposeSplitMatcher();
 };
 
+class TransposeRoPEMatcher : public ov::pass::MatcherPass {
+public:
+    OPENVINO_MATCHER_PASS_RTTI("TransposeRoPEMatcher");
+    TransposeRoPEMatcher();
+};
+
+class PagedAttentionValueReshapeMatcher : public ov::pass::MatcherPass {
+public:
+    OPENVINO_MATCHER_PASS_RTTI("PagedAttentionValueReshapeMatcher");
+    PagedAttentionValueReshapeMatcher();
+};
+
 }   // namespace ov::intel_gpu

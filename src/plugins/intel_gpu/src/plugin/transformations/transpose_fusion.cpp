@@ -5,9 +5,11 @@
 #include "transpose_fusion.hpp"
 
 #include <iostream>
+#include <limits>
 #include <ostream>
 #include <vector>
 
+#include "fuse_rms_rope.hpp"
 #include "graph/include/gemm_inst.h"
 #include "intel_gpu/op/gemm.hpp"
 #include "intel_gpu/op/sdpa.hpp"
@@ -20,6 +22,7 @@
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/matmul.hpp"
+#include "openvino/op/paged_attention.hpp"
 #include "openvino/op/reshape.hpp"
 #include "openvino/op/scaled_dot_product_attention.hpp"
 #include "openvino/op/split.hpp"
@@ -29,6 +32,7 @@
 #include "openvino/pass/pattern/op/or.hpp"
 #include "openvino/pass/pattern/op/pattern.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
+#include "ov_ops/rotary_positional_embeddings.hpp"
 #include "ov_ops/vl_sdpa.hpp"
 #include "transformations/utils/utils.hpp"
 
@@ -86,6 +90,8 @@ TransposeFusion::TransposeFusion(bool supports_immad) {
     add_matcher<TransposeSDPAMatcher>();
     add_matcher<TransposeVLSDPAMatcher>();
     add_matcher<TransposeSplitMatcher>();
+    add_matcher<TransposeRoPEMatcher>();
+    add_matcher<PagedAttentionValueReshapeMatcher>();
 }
 
 TransposeVLSDPAMatcher::TransposeVLSDPAMatcher() {
@@ -641,6 +647,158 @@ TransposeSplitMatcher::TransposeSplitMatcher() {
     };
 
     auto matcher = std::make_shared<ov::pass::pattern::Matcher>(split_m, "TransposeSplitMatcher");
+    this->register_matcher(matcher, callback);
+}
+
+TransposeRoPEMatcher::TransposeRoPEMatcher() {
+    auto rope_m = wrap_type<ov::op::internal::RoPE>();
+
+    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& m) {
+        auto rope = ov::as_type_ptr<ov::op::internal::RoPE>(m.get_match_root());
+        if (!rope || transformation_callback(rope) || rope->get_input_size() < 3) {
+            return false;
+        }
+
+        const auto& config = rope->get_config();
+        if (config.input_trans0213 || config.output_trans0213 ||
+            config.is_qwen || config.is_chatglm || config.is_ltx_video ||
+            config.support_2d_rope || config.support_3d_rope ||
+            config.slice_start != 0 || config.slice_stop != 0 ||
+            (config.head_size != 0 && config.head_size != config.rotary_ndims) ||
+            (config.is_interleaved && config.gather_position_arg_id != 0)) {
+            return false;
+        }
+
+        auto transpose = ov::as_type_ptr<ov::op::v1::Transpose>(rope->get_input_node_shared_ptr(0));
+        if (!transpose || transpose->output(0).get_target_inputs().size() != 1) {
+            return false;
+        }
+
+        const auto& in_pshape = transpose->get_input_partial_shape(0);
+        if (in_pshape.rank().is_dynamic() || in_pshape.rank().get_length() != 4) {
+            return false;
+        }
+
+        auto order_const = ov::as_type_ptr<ov::op::v0::Constant>(transpose->get_input_node_shared_ptr(1));
+        if (!order_const) {
+            return false;
+        }
+        const auto order = order_const->cast_vector<int64_t>();
+        static const std::vector<int64_t> expected_order = {0, 2, 1, 3};
+        if (order != expected_order) {
+            return false;
+        }
+
+        ov::OutputVector inputs;
+        inputs.reserve(rope->get_input_size());
+        inputs.push_back(transpose->input_value(0));
+        for (size_t i = 1; i < rope->get_input_size(); ++i) {
+            inputs.push_back(rope->input_value(i));
+        }
+
+        auto new_config = config;
+        new_config.input_trans0213 = true;
+
+        auto new_rope = std::make_shared<ov::op::internal::RoPE>(inputs, new_config);
+        new_rope->set_friendly_name(rope->get_friendly_name());
+        ov::copy_runtime_info({transpose, rope}, new_rope);
+
+        // Preserve non-RuntimeAttribute fused RMSNorm epsilon metadata attached by FuseRMSRoPE.
+        const auto& old_rt_info = rope->get_rt_info();
+        if (auto it = old_rt_info.find(fuse_rms_rope_epsilon_key); it != old_rt_info.end()) {
+            new_rope->get_rt_info()[fuse_rms_rope_epsilon_key] = it->second;
+        }
+
+        ov::replace_node(rope, new_rope);
+        return true;
+    };
+
+    auto matcher = std::make_shared<ov::pass::pattern::Matcher>(rope_m, "TransposeRoPEMatcher");
+    this->register_matcher(matcher, callback);
+}
+
+PagedAttentionValueReshapeMatcher::PagedAttentionValueReshapeMatcher() {
+    auto pa_m = wrap_type<ov::op::PagedAttentionExtension>();
+
+    ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](Matcher& m) {
+        auto pa = ov::as_type_ptr<ov::op::PagedAttentionExtension>(m.get_match_root());
+        if (!pa || transformation_callback(pa) || pa->get_input_size() < 5) {
+            return false;
+        }
+
+        // Determine expected 2D value feature dimension: kv_heads_num * v_head_size.
+        int64_t v_hidden_size = -1;
+        const auto& rt_info = pa->get_rt_info();
+        const auto num_k_heads_it = rt_info.find("num_k_heads");
+        const auto v_head_size_it = rt_info.find("v_head_size");
+        if (num_k_heads_it != rt_info.end() && v_head_size_it != rt_info.end()) {
+            const auto kv_heads = num_k_heads_it->second.as<int64_t>();
+            const auto v_head = v_head_size_it->second.as<int64_t>();
+            if (kv_heads > 0 && v_head > 0) {
+                v_hidden_size = kv_heads * v_head;
+            }
+        } else if (pa->get_input_element_type(4).is_real()) {
+            const auto& value_cache_ps = pa->get_input_partial_shape(4);
+            if (value_cache_ps.rank().is_static() && value_cache_ps.rank().get_length() == 4 &&
+                value_cache_ps[1].is_static() && value_cache_ps[3].is_static()) {
+                v_hidden_size = value_cache_ps[1].get_length() * value_cache_ps[3].get_length();
+            }
+        }
+        if (v_hidden_size <= 0 || v_hidden_size > std::numeric_limits<int32_t>::max()) {
+            return false;
+        }
+
+        // Match value input (port 2): src([..., v_hidden_size]) -> Reshape1 -> Reshape2([0, -1]) -> PA.
+        auto reshape2 = ov::as_type_ptr<ov::op::v1::Reshape>(pa->get_input_node_shared_ptr(2));
+        if (!reshape2 || reshape2->output(0).get_target_inputs().size() != 1) {
+            return false;
+        }
+
+        auto reshape1 = ov::as_type_ptr<ov::op::v1::Reshape>(reshape2->get_input_node_shared_ptr(0));
+        if (!reshape1 || reshape1->output(0).get_target_inputs().size() != 1) {
+            return false;
+        }
+
+        auto pattern2_const = ov::as_type_ptr<ov::op::v0::Constant>(reshape2->get_input_node_shared_ptr(1));
+        if (!pattern2_const) {
+            return false;
+        }
+        const auto pattern2 = pattern2_const->cast_vector<int64_t>();
+        const bool is_zero_neg1 = pattern2.size() == 2 && pattern2[0] == 0 && pattern2[1] == -1 && reshape2->get_special_zero();
+        const bool is_neg1_vdim = pattern2.size() == 2 && pattern2[0] == -1 && pattern2[1] == v_hidden_size;
+        if (!is_zero_neg1 && !is_neg1_vdim) {
+            return false;
+        }
+
+        const auto& out_ps = reshape2->get_output_partial_shape(0);
+        if (out_ps.rank().is_dynamic() || out_ps.rank().get_length() != 2) {
+            return false;
+        }
+        if (out_ps[1].is_static() && out_ps[1].get_length() != v_hidden_size) {
+            return false;
+        }
+
+        const auto src = reshape1->input_value(0);
+        const auto& src_ps = src.get_partial_shape();
+        if (src_ps.rank().is_dynamic() || src_ps.rank().get_length() < 3) {
+            return false;
+        }
+        const auto& src_last_dim = src_ps[src_ps.rank().get_length() - 1];
+        if (src_last_dim.is_dynamic() || src_last_dim.get_length() != v_hidden_size) {
+            return false;
+        }
+
+        auto new_pattern = ov::op::v0::Constant::create(ov::element::i32,
+                                                        ov::Shape{2},
+                                                        std::vector<int32_t>{-1, static_cast<int32_t>(v_hidden_size)});
+        auto new_reshape = std::make_shared<ov::op::v1::Reshape>(src, new_pattern, false);
+        new_reshape->set_friendly_name(reshape2->get_friendly_name());
+        ov::copy_runtime_info({reshape1, reshape2}, new_reshape);
+        ov::replace_node(reshape2, new_reshape);
+        return true;
+    };
+
+    auto matcher = std::make_shared<ov::pass::pattern::Matcher>(pa_m, "PagedAttentionValueReshapeMatcher");
     this->register_matcher(matcher, callback);
 }
 
