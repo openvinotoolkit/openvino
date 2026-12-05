@@ -200,6 +200,7 @@ TEST(propagate_constants, no_reselection_when_constants_are_static) {
     ASSERT_EQ(impl_before, impl_after);
 }
 
+#ifdef ENABLE_ONEDNN_FOR_GPU
 TEST(propagate_constants, constant_padded_conv_chain_matches_fp64_with_runtime_onednn_conv) {
     auto& engine = get_test_engine();
     if (!engine.get_device_info().supports_immad)
@@ -241,8 +242,9 @@ TEST(propagate_constants, constant_padded_conv_chain_matches_fp64_with_runtime_o
     set_values(runtime_weights, runtime_weights_values);
 
     // runtime_conv is intentionally on its own branch (fed by the non-constant "runtime_input"), not downstream of
-    // constant_conv_2: it must stay outside propagate_constants' internal program so this test also covers that the
-    // internal-program's cloned force_implementations map is filtered to the internal graph's own node ids.
+    // constant_conv_2: it must stay outside propagate_constants' internal program so this test also verifies the
+    // outer program still honors its own oneDNN forcing for runtime_conv while the (separately configured) folding
+    // program runs independently.
     topology topology(
         input_layout("runtime_input", input_tensor_layout),
         data("runtime_weights", runtime_weights),
@@ -259,12 +261,13 @@ TEST(propagate_constants, constant_padded_conv_chain_matches_fp64_with_runtime_o
     ExecutionConfig config = get_test_default_config(engine);
     config.set_property(ov::intel_gpu::optimize_data(true));
     const ov::intel_gpu::ImplementationDesc runtime_conv_impl{format::any, "", impl_types::onednn};
-    // constant_conv_1 also carries a forcing entry whose impl_type is left at its default `any` (as a kernel- or
-    // format-only forcing entry would be), covering the case where propagate_constants must keep its own backend
-    // pin instead of letting graph_initializations reset it back to `any`.
-    const ov::intel_gpu::ImplementationDesc constant_conv_format_only{};
+    // constant_conv_1 (a convolution) and first_weights (a plain data/constant node) both carry a forcing entry
+    // left at its all-default value, covering two cases propagate_constants' internal program must not regress on:
+    // graph_initializations resetting a pinned convolution's backend back to `any`, and a non-convolution node's
+    // forcing entry re-enabling optimize_data.
+    const ov::intel_gpu::ImplementationDesc all_default_forcing{};
     config.set_property(ov::intel_gpu::force_implementations(ov::intel_gpu::ImplForcingMap{
-        {"runtime_conv", runtime_conv_impl}, {"constant_conv_1", constant_conv_format_only}}));
+        {"runtime_conv", runtime_conv_impl}, {"constant_conv_1", all_default_forcing}, {"first_weights", all_default_forcing}}));
 
     network network(engine, topology, config);
     // Guard against a false-positive pass if implementation forcing were ignored/fell back for this configuration.
@@ -293,11 +296,16 @@ TEST(propagate_constants, constant_padded_conv_chain_matches_fp64_with_runtime_o
     cldnn::mem_lock<float, mem_lock_type::read> output_values(output_memory, get_test_stream());
     ASSERT_EQ(output_values.size(), expected_output_fp64.size());
     double max_abs_error = 0.0;
-    for (size_t i = 0; i < expected_output_fp64.size(); ++i)
+    for (size_t i = 0; i < expected_output_fp64.size(); ++i) {
+        // A non-finite entry must fail the test outright rather than being silently dropped by std::max(x, NaN).
+        ASSERT_TRUE(std::isfinite(static_cast<double>(output_values[i])))
+            << "constant padded convolution chain produced a non-finite output at index " << i;
         max_abs_error = std::max(max_abs_error, std::abs(static_cast<double>(output_values[i]) - expected_output_fp64[i]));
+    }
 
     EXPECT_LE(max_abs_error, 1e-4) << "constant padded convolution chain max abs error: " << max_abs_error;
 }
+#endif  // ENABLE_ONEDNN_FOR_GPU
 
 // Verifies that propagate_constants consistently reselects implementations
 // for ALL affected nodes after a dynamic→static constant transition, even
