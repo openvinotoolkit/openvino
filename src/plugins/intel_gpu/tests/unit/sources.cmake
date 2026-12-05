@@ -58,6 +58,7 @@ set(GPU_UNIT_TESTS_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/module_tests/allocation_order_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/module_tests/canonicalize_fused_shapes_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/module_tests/convert_and_copy_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/module_tests/debug_buffer_inspect_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/module_tests/dispatch_data_func_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/module_tests/dispatch_probe_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/module_tests/execution_config_test.cpp
