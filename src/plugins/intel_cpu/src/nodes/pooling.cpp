@@ -370,7 +370,8 @@ void Pooling::getSupportedDescriptors() {
                                              &indDims,
                                              &pool_info,
                                              &pool3d_info,
-                                             isDynamicNode());
+                                             isDynamicNode(),
+                                             &parentShape.getDims());
     // FIXME: 5D tensors case is not assigned to ACL because there is no way to check layout here
     // NEPooling3dLayer supports NDHWC only
     if (inShape.getDims().size() == 5) {
