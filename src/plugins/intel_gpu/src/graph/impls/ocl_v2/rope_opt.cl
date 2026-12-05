@@ -482,7 +482,7 @@ uint cos_sin_p = p;
 #ifdef INPUT_INTERLEAVED
 #   error "rope_opt.cl - FUSE_RMS_NORM does not support INPUT_INTERLEAVED"
 #endif
-    __local float rms_partial[RMS_WORKERS];
+    __local float rms_partial[MAX_RMS_HEADS_PER_WG * RMS_WORKERS];
 #endif
 
 #if VEC_SIZE == 1
@@ -542,12 +542,13 @@ uint cos_sin_p = p;
             partial += native_powr(convert_float(in1[i]), 2);
             partial += native_powr(convert_float(in2[i]), 2);
         }
-        rms_partial[get_local_id(2)] = partial;
+        const uint head_slm_base = (uint)get_local_id(1) * RMS_WORKERS;
+        rms_partial[head_slm_base + (uint)get_local_id(2)] = partial;
         barrier(CLK_LOCAL_MEM_FENCE);
 
         float total = 0.0f;
         unroll_for (uint i = 0; i < RMS_WORKERS; ++i) {
-            total += rms_partial[i];
+            total += rms_partial[head_slm_base + i];
         }
         const float scale = native_powr(sqrt(total / (float)ROTARY_NDIMS + RMS_EPSILON), -1);
 

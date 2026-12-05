@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <array>
+#include <cstdint>
 #include <iostream>
 #include <memory>
 #include <utility>
@@ -40,8 +42,12 @@ struct PagedAttentionRuntimeParams : public ImplRuntimeParams {
     size_t paged_attention_snap_kv_tokens;
     bool use_micro_sdpa = false;
     bool use_gqa_kernel = false;
+    bool use_dpas_single_token = false;
     GQAMultiTokensKernel gqa_multi_tokens_kernel = GQAMultiTokensKernel::NONE;
     size_t query_block_size = 16;
+    int32_t single_seq_past_len = -2;
+    std::array<uint32_t, 5> kv_in_meta = {UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX};
+    std::array<uint32_t, 2> q_in_meta = {UINT32_MAX, UINT32_MAX};
 };
 
 struct PagedAttentionOpt : public ImplementationManager {
