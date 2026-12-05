@@ -29,6 +29,7 @@ ov_add_test_target(
         SOURCES ${OV_NPU_UNIT_TEST_SOURCES}
         DEPENDENCIES
             openvino::runtime
+            openvino_intel_npu_plugin
         INCLUDES
             ${CMAKE_CURRENT_SOURCE_DIR}
             ${CMAKE_CURRENT_SOURCE_DIR}/npuw

@@ -11,8 +11,12 @@
 #include <utility>
 #include <vector>
 
+#include "common_test_utils/test_assertions.hpp"
+#include "intel_npu/npu_private_properties.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/result.hpp"
+#include "openvino/runtime/core.hpp"
+#include "serialization.hpp"
 
 #define private public
 #include "compiled_model.hpp"
@@ -69,18 +73,29 @@ public:
 
 class FakeSubCompiledModel final : public ov::ICompiledModel {
 public:
-    FakeSubCompiledModel(const std::shared_ptr<ov::Model>& model, const std::shared_ptr<const ov::IPlugin>& plugin)
+    FakeSubCompiledModel(const std::shared_ptr<ov::Model>& model,
+                         const std::shared_ptr<const ov::IPlugin>& plugin,
+                         std::string export_blob = {},
+                         std::string device = "NPU")
         : ov::ICompiledModel(model, plugin, nullptr, nullptr),
-          m_model(model) {}
+          m_model(model),
+          m_export_blob(std::move(export_blob)),
+          m_device(std::move(device)) {}
 
-    void export_model(std::ostream&) const override {}
+    void export_model(std::ostream& stream) const override {
+        stream.write(m_export_blob.data(), static_cast<std::streamsize>(m_export_blob.size()));
+    }
     std::shared_ptr<const ov::Model> get_runtime_model() const override {
         return m_model;
     }
     void set_property(const ov::AnyMap&) override {}
-    ov::Any get_property(const std::string&) const override {
+    ov::Any get_property(const std::string& name) const override {
+        if (name == ov::execution_devices.name()) {
+            return std::vector<std::string>{m_device};
+        }
         return {};
     }
+
     std::shared_ptr<ov::ISyncInferRequest> create_sync_infer_request() const override {
         return {};
     }
@@ -90,6 +105,8 @@ public:
 
 private:
     std::shared_ptr<ov::Model> m_model;
+    std::string m_export_blob;
+    std::string m_device;
 };
 
 using TestCore = testing::NiceMock<ov::MockICore>;
@@ -172,6 +189,12 @@ std::shared_ptr<ov::Model> make_simple_model(const std::string& name) {
     return std::make_shared<ov::Model>(ov::OutputVector{res->output(0)}, ov::ParameterVector{param}, name);
 }
 
+std::string export_compiled_model(const std::shared_ptr<ov::npuw::CompiledModel>& compiled) {
+    std::stringstream stream(std::ios::in | std::ios::out | std::ios::binary);
+    compiled->export_model(stream);
+    return stream.str();
+}
+
 class ExportableSubCompiledModel final : public ov::ICompiledModel {
 public:
     ExportableSubCompiledModel(const std::shared_ptr<ov::Model>& model,
@@ -219,10 +242,76 @@ std::string make_submodel_orc_blob(const std::shared_ptr<TestPlugin>& plugin, co
     desc.compiled_model =
         ov::SoPtr<ov::ICompiledModel>{std::make_shared<ExportableSubCompiledModel>(submodel_model, submodel_plugin)};
     compiled->m_compiled_submodels.push_back(std::move(desc));
-
     std::stringstream stream(std::ios::in | std::ios::out | std::ios::binary);
     compiled->export_model(stream);
     return stream.str();
+}
+
+std::string make_nested_npuw_orc_chain(std::size_t depth, const std::string& device = "NPU") {
+    auto compiled = make_compiled_model_with_input_link(ov::npuw::CompiledModel::NO_LINK);
+    compiled->m_dev_list = {device};
+    compiled->m_cfg.update({{"NPUW_DEVICES", device}});
+    auto sub_model = make_simple_model("nested_submodel");
+    auto sub_plugin = make_test_plugin();
+    ov::npuw::CompiledModel::CompiledModelDesc base_desc;
+    base_desc.compiled_model = ov::SoPtr<ov::ICompiledModel>{
+        std::make_shared<FakeSubCompiledModel>(sub_model, sub_plugin, std::string{}, device)};
+    compiled->m_compiled_submodels.push_back(std::move(base_desc));
+    auto blob = export_compiled_model(compiled);
+
+    for (std::size_t level = 1; level < depth; ++level) {
+        compiled = make_compiled_model_with_input_link(ov::npuw::CompiledModel::NO_LINK);
+        compiled->m_dev_list = {device};
+        compiled->m_cfg.update({{"NPUW_DEVICES", device}});
+
+        auto sub_model = make_simple_model("nested_submodel");
+        auto sub_plugin = make_test_plugin();
+        ov::npuw::CompiledModel::CompiledModelDesc desc;
+        desc.compiled_model =
+            ov::SoPtr<ov::ICompiledModel>{std::make_shared<FakeSubCompiledModel>(sub_model, sub_plugin, blob, device)};
+        compiled->m_compiled_submodels.push_back(std::move(desc));
+        blob = export_compiled_model(compiled);
+    }
+
+    return blob;
+}
+
+std::string make_nested_batched_wrapper_chain(std::size_t depth) {
+    auto blob = make_nested_npuw_orc_chain(1);
+    for (std::size_t level = 0; level < depth; ++level) {
+        std::stringstream stream(std::ios::in | std::ios::out | std::ios::binary);
+        ov::npuw::s11n::write_header(stream, NPUW_BATCHED_COMPILED_MODEL_INDICATOR);
+        ov::npuw::s11n::write(stream, true);
+        ov::npuw::s11n::write(stream, false);
+        stream.write(blob.data(), static_cast<std::streamsize>(blob.size()));
+        blob = stream.str();
+    }
+    return blob;
+}
+
+std::shared_ptr<ov::npuw::ICompiledModel> import_nested_npuw_blob(const std::string& blob) {
+    auto plugin_with_core = make_test_plugin_with_core();
+    auto plugin = plugin_with_core.first;
+    auto core = plugin_with_core.second;
+    ON_CALL(*core, import_model(testing::A<std::istream&>(), testing::A<const std::string&>(), testing::_))
+        .WillByDefault(testing::Invoke([&](std::istream& nested_stream,
+                                           const std::string&,
+                                           const ov::AnyMap& properties) -> ov::SoPtr<ov::ICompiledModel> {
+            if (nested_stream.peek() == std::char_traits<char>::eof()) {
+                return {};
+            }
+            auto nested = ov::npuw::ICompiledModel::import_model(nested_stream, plugin, properties);
+            if (!nested) {
+                return {};
+            }
+            auto model = make_simple_model("nested_import_result");
+            return ov::SoPtr<ov::ICompiledModel>{
+                std::make_shared<FakeSubCompiledModel>(model, plugin, std::string{}, "NPU")};
+        }));
+
+    std::stringstream stream(blob, std::ios::in | std::ios::out | std::ios::binary);
+    auto imported = ov::npuw::ICompiledModel::import_model(stream, plugin, {});
+    return imported;
 }
 
 std::string shorten_submodel_section(std::string blob) {
@@ -481,6 +570,100 @@ TEST(CompiledModelOrcImportValidationTest, RejectsNoLinkPrevOutputProducer) {
 
     expect_validation_throw_contains(compiled,
                                      "m_submodels_input_to_prev_output[0] output link: NO_LINK is not allowed");
+}
+
+TEST(CompiledModelOrcImportValidationTest, DisablesNpuwForNpuSubmodelImport) {
+    for (const std::string device : {"NPU", "NPU.0"}) {
+        auto plugin_with_core = make_test_plugin_with_core();
+        const auto& plugin = plugin_with_core.first;
+        const auto& core = plugin_with_core.second;
+        ov::AnyMap nested_properties;
+        EXPECT_CALL(*core, import_model(testing::A<std::istream&>(), testing::A<const std::string&>(), testing::_))
+            .WillOnce(testing::Invoke([&](std::istream&,
+                                          const std::string& actual_device,
+                                          const ov::AnyMap& properties) -> ov::SoPtr<ov::ICompiledModel> {
+                EXPECT_EQ(actual_device, device);
+                nested_properties = properties;
+                return {};
+            }));
+
+        std::stringstream stream(make_nested_npuw_orc_chain(1, device),
+                                 std::ios::in | std::ios::out | std::ios::binary);
+        ASSERT_NE(ov::npuw::ICompiledModel::import_model(stream, plugin, {{ov::intel_npu::use_npuw.name(), true}}),
+                  nullptr);
+        const auto it = nested_properties.find(ov::intel_npu::use_npuw.name());
+        ASSERT_NE(it, nested_properties.end());
+        EXPECT_FALSE(it->second.as<bool>());
+    }
+}
+
+TEST(CompiledModelOrcImportValidationTest, DoesNotForwardNpuwOptionToGpuSubmodelImport) {
+    auto plugin_with_core = make_test_plugin_with_core();
+    const auto& plugin = plugin_with_core.first;
+    const auto& core = plugin_with_core.second;
+    ov::AnyMap nested_properties;
+    EXPECT_CALL(*core, import_model(testing::A<std::istream&>(), testing::A<const std::string&>(), testing::_))
+        .WillOnce(testing::Invoke([&](std::istream&,
+                                      const std::string& device,
+                                      const ov::AnyMap& properties) -> ov::SoPtr<ov::ICompiledModel> {
+            EXPECT_EQ(device, "GPU");
+            nested_properties = properties;
+            return {};
+        }));
+
+    std::stringstream stream(make_nested_npuw_orc_chain(1, "GPU"), std::ios::in | std::ios::out | std::ios::binary);
+    ASSERT_NE(ov::npuw::ICompiledModel::import_model(stream, plugin, {{ov::intel_npu::use_npuw.name(), true}}),
+              nullptr);
+    EXPECT_EQ(nested_properties.count(ov::intel_npu::use_npuw.name()), 0u);
+}
+
+TEST(CompiledModelOrcImportValidationTest, RejectsNestedNpuwAtNpuPluginGateway) {
+    ov::Core core;
+    std::stringstream stream(make_nested_npuw_orc_chain(2), std::ios::in | std::ios::out | std::ios::binary);
+    OV_EXPECT_THROW_HAS_SUBSTRING(core.import_model(stream, "NPU", {{ov::intel_npu::use_npuw.name(), true}}),
+                                  ov::Exception,
+                                  "NPU_USE_NPUW is disabled");
+}
+
+TEST(CompiledModelOrcImportValidationTest, AcceptsMockedNestedNpuwOrcImportsBelowDepthLimit) {
+    auto imported = import_nested_npuw_blob(make_nested_npuw_orc_chain(4));
+
+    EXPECT_NE(imported, nullptr);
+}
+
+TEST(CompiledModelOrcImportValidationTest, RejectsExcessiveMockedNestedNpuwOrcImports) {
+    try {
+        import_nested_npuw_blob(make_nested_npuw_orc_chain(64));
+        FAIL() << "Expected nested NPUW ORC imports to exceed the configured depth limit";
+    } catch (const ov::Exception& ex) {
+        EXPECT_NE(std::string(ex.what()).find("maximum depth of 32"), std::string::npos) << ex.what();
+    }
+}
+
+TEST(CompiledModelOrcImportValidationTest, AcceptsNestedBatchedWrapperImportsBelowDepthLimit) {
+    auto imported = import_nested_npuw_blob(make_nested_batched_wrapper_chain(4));
+
+    EXPECT_NE(imported, nullptr);
+}
+
+TEST(CompiledModelOrcImportValidationTest, AcceptsBatchedWrapperImportsAtDepthLimit) {
+    EXPECT_NE(import_nested_npuw_blob(make_nested_batched_wrapper_chain(31)), nullptr);
+}
+
+TEST(CompiledModelOrcImportValidationTest, RejectsBatchedWrapperImportsAboveDepthLimit) {
+    OV_EXPECT_THROW_HAS_SUBSTRING(import_nested_npuw_blob(make_nested_batched_wrapper_chain(32)),
+                                  ov::Exception,
+                                  "maximum depth of 32");
+    EXPECT_NE(import_nested_npuw_blob(make_nested_batched_wrapper_chain(31)), nullptr);
+}
+
+TEST(CompiledModelOrcImportValidationTest, RejectsExcessiveNestedBatchedWrapperImports) {
+    try {
+        import_nested_npuw_blob(make_nested_batched_wrapper_chain(40));
+        FAIL() << "Expected nested batched wrappers to exceed the configured import depth limit";
+    } catch (const ov::Exception& ex) {
+        EXPECT_NE(std::string(ex.what()).find("maximum depth of 32"), std::string::npos) << ex.what();
+    }
 }
 
 }  // namespace
