@@ -2151,6 +2151,14 @@ protected:
     }
 
     void compare(size_t tokens, size_t history = 0, int64_t seed = 1) {
+        compare(m_on_request, m_off_request, tokens, history, seed);
+    }
+
+    void compare(const ov::SoPtr<ov::IAsyncInferRequest>& on_request,
+                 const ov::SoPtr<ov::IAsyncInferRequest>& off_request,
+                 size_t tokens,
+                 size_t history = 0,
+                 int64_t seed = 1) {
         ov::Tensor ids(ov::element::i64, {1, tokens});
         ov::Tensor mask(ov::element::i64, {1, history + tokens});
         ov::Tensor positions(ov::element::i64, {1, tokens});
@@ -2159,7 +2167,7 @@ protected:
         }
         std::fill_n(mask.data<int64_t>(), mask.get_size(), int64_t{1});
         std::iota(positions.data<int64_t>(), positions.data<int64_t>() + tokens, history);
-        for (const auto& request : {m_on_request, m_off_request}) {
+        for (const auto& request : {on_request, off_request}) {
             const auto& inputs = request->get_inputs();
             request->set_tensor(ov::npuw::util::find_port_by_name(inputs, "input_ids").value(),
                                 ov::get_tensor_impl(ids));
@@ -2168,12 +2176,14 @@ protected:
             request->set_tensor(ov::npuw::util::find_port_by_name(inputs, "position_ids").value(),
                                 ov::get_tensor_impl(positions));
         }
-        ASSERT_NO_THROW(m_off_request->infer());
-        ASSERT_NO_THROW(m_on_request->infer());
-        ASSERT_EQ(m_on->outputs().size(), m_off->outputs().size());
-        for (size_t output = 0; output < m_on->outputs().size(); ++output) {
-            const auto actual = m_on_request->get_tensor(m_on->outputs()[output]);
-            const auto expected = m_off_request->get_tensor(m_off->outputs()[output]);
+        ASSERT_NO_THROW(off_request->infer());
+        ASSERT_NO_THROW(on_request->infer());
+        const auto& on_outputs = on_request->get_outputs();
+        const auto& off_outputs = off_request->get_outputs();
+        ASSERT_EQ(on_outputs.size(), off_outputs.size());
+        for (size_t output = 0; output < on_outputs.size(); ++output) {
+            const auto actual = on_request->get_tensor(on_outputs[output]);
+            const auto expected = off_request->get_tensor(off_outputs[output]);
             ASSERT_EQ(actual->get_shape(), expected->get_shape());
             ASSERT_EQ(actual->get_element_type(), ov::element::f32);
             ASSERT_GT(actual->get_size(), 0u);
@@ -2233,6 +2243,16 @@ TEST_F(HFAHostMaskBindingTest, BindingContinuedPrefillMatchesOff) {
     ASSERT_NO_FATAL_FAILURE(propose(prompt_a + 1, keep));
     // The grant drops the partial prompt tail and the generate token; resend them before prompt B.
     compare(prompt_a + 1 - keep + chunk_size + 3, keep);
+}
+
+TEST_F(HFAHostMaskBindingTest, BindingTwoRequestsOfOneModelAreIsolated) {
+    auto on_request = m_on->create_infer_request();
+    auto off_request = m_off->create_infer_request();
+    ASSERT_NO_FATAL_FAILURE(compare(2 * chunk_size + 3));
+    ASSERT_NO_FATAL_FAILURE(compare(on_request, off_request, chunk_size + 5, 0, 29));
+    reset();
+    ASSERT_NO_FATAL_FAILURE(compare(5, 0, 53));
+    compare(on_request, off_request, 2 * chunk_size + 7, 0, 79);
 }
 
 TEST_F(HostFlashAttentionRuntimeTest, FusedPartialHistory) {
