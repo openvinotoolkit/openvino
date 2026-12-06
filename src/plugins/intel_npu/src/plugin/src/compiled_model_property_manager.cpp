@@ -6,43 +6,42 @@
 
 #include <sstream>
 
+#include "hsm_format/compiler_schedules_sections.hpp"
+#include "hsm_format/encrypted_schedules_flag_section.hpp"
+#include "hsm_format/runtime_requirements.hpp"
 #include "intel_npu/common/device_helpers.hpp"
 #include "intel_npu/config/options.hpp"
 #include "metadata.hpp"
 
 namespace {
 
-std::string buildRuntimeRequirements(const std::shared_ptr<intel_npu::IGraph>& graph,
-                                     const std::optional<int64_t>& batchSize,
-                                     intel_npu::Logger& logger) {
-    OPENVINO_ASSERT(graph != nullptr, "Missing graph");
+using namespace intel_npu;
 
-    auto compatibilityDescriptor = graph->get_compatibility_descriptor();
-    OPENVINO_ASSERT(compatibilityDescriptor.has_value(),
-                    "RUNTIME_REQUIREMENTS cannot be generated for this compiled model.");
-    const auto descriptorView = compatibilityDescriptor.value();
-    logger.debug("Runtime requirements from the graph %.*s length: %zu",
-                 static_cast<int>(descriptorView.size()),
-                 descriptorView.data(),
-                 descriptorView.size());
+/**
+ * @note @p HSMSectionsRegistry was made a copy on purpose, to prevent data races. The same registry is being held by
+ * @ref CompiledModel .
+ */
+std::string buildRuntimeRequirements(HSMSectionsRegistry HSMSectionsRegistry,
+                                     const Config& config,
+                                     const Logger& logger) {
+    // First update encryption flag section within the registry according to the content of the config
+    sync_encryption_callbacks(HSMSectionsRegistry, config);
 
-    std::ostringstream requirementsString;
-    intel_npu::Metadata<intel_npu::CURRENT_METADATA_VERSION>(0,
-                                                             intel_npu::CURRENT_OPENVINO_VERSION,
-                                                             std::nullopt,
-                                                             batchSize,
-                                                             std::nullopt,
-                                                             std::nullopt,
-                                                             std::nullopt,
-                                                             std::nullopt,
-                                                             compatibilityDescriptor)
-        .write_as_text(requirementsString);
+    // All the code needed to serialize the requirements is found inside "RuntimeRequirementsSection::encode".
+    // Therefore, we'll build a RuntimeRequirementsSection and use it for convenience.
+    const auto section =
+        std::dynamic_pointer_cast<RuntimeRequirementsSection>(HSMSectionsRegistry.build_runtime_requirements_section());
 
-    logger.debug("Runtime requirements string: %s length: %zu",
-                 requirementsString.str().c_str(),
-                 requirementsString.str().length());
+    std::ostringstream result_stream;
+    section->encode([&result_stream](ov::util::MemoryView data) {
+        result_stream.write(reinterpret_cast<const char*>(data.data()), data.size());
+        OPENVINO_ASSERT(result_stream, "Stream invalidated during runtime requirements encoding");
+    });
 
-    return requirementsString.str();
+    const std::string result = result_stream.str();
+    logger.debug("Runtime requirements string: %s length: %zu", result.data(), result.size());
+
+    return result;
 }
 
 }  // namespace
@@ -53,12 +52,12 @@ CompiledModelPropertyManager::CompiledModelPropertyManager(const Config& config,
                                                            const ov::AnyMap& properties,
                                                            const std::shared_ptr<IDevice>& device,
                                                            const std::shared_ptr<IGraph>& graph,
-                                                           const std::optional<int64_t>& batchSize,
+                                                           const HSMSectionsRegistry& HSMSectionsRegistry,
                                                            Logger& logger)
     : _config(config),
       _device(device),
       _graph(graph),
-      _batchSize(batchSize),
+      _HSMSectionsRegistry(HSMSectionsRegistry),
       _logger(logger) {
     registerProperties();
 
@@ -203,7 +202,10 @@ void CompiledModelPropertyManager::registerProperties() {
             OPENVINO_THROW("READ-ONLY configuration key");
         }
     );
-    register_property(ov::hint::execution_mode.name(), _config.has<EXECUTION_MODE_HINT>(), ov::PropertyMutability::RO,
+    register_property(
+        ov::hint::execution_mode.name(),
+        _config.has<EXECUTION_MODE_HINT>(),
+        ov::PropertyMutability::RO,
         [this](const ov::AnyMap&) {
             return _config.hasOpt(ov::hint::execution_mode.name());
         },
@@ -212,10 +214,12 @@ void CompiledModelPropertyManager::registerProperties() {
         },
         [](const ov::Any&) {
             OPENVINO_THROW("READ-ONLY configuration key");
-        }
-    );
+        });
 
-    register_property(ov::hint::model_priority.name(), true, ov::PropertyMutability::RW,
+    register_property(
+        ov::hint::model_priority.name(),
+        true,
+        ov::PropertyMutability::RW,
         [this](const ov::AnyMap&) {
             return _config.hasOpt(ov::hint::model_priority.name());
         },
@@ -227,9 +231,11 @@ void CompiledModelPropertyManager::registerProperties() {
             if (_graph != nullptr) {
                 _graph->set_model_priority(value.as<ov::hint::Priority>());
             }
-        }
-    );
-    register_property(ov::workload_type.name(), true, ov::PropertyMutability::RW,
+        });
+    register_property(
+        ov::workload_type.name(),
+        true,
+        ov::PropertyMutability::RW,
         [this](const ov::AnyMap&) {
             return _config.hasOpt(ov::workload_type.name());
         },
@@ -241,9 +247,11 @@ void CompiledModelPropertyManager::registerProperties() {
             if (_graph != nullptr) {
                 _graph->set_workload_type(value.as<ov::WorkloadType>());
             }
-        }
-    );
-    register_property(ov::cache_encryption_callbacks.name(), true, ov::PropertyMutability::WO,
+        });
+    register_property(
+        ov::cache_encryption_callbacks.name(),
+        true,
+        ov::PropertyMutability::WO,
         [this](const ov::AnyMap&) {
             return _config.hasOpt(ov::cache_encryption_callbacks.name());
         },
@@ -297,9 +305,11 @@ void CompiledModelPropertyManager::registerProperties() {
             std::shared_ptr<const ov::Model> model = _config.get<MODEL_PTR>().lock();
             return ov::Any(std::move(model));
         },
-        readOnlySetter
-    );
-    register_property(ov::model_name.name(), true, ov::PropertyMutability::RO,
+        readOnlySetter);
+    register_property(
+        ov::model_name.name(),
+        true,
+        ov::PropertyMutability::RO,
         [this](const ov::AnyMap&) {
             return _graph != nullptr;
         },
@@ -307,9 +317,11 @@ void CompiledModelPropertyManager::registerProperties() {
             OPENVINO_ASSERT(_graph != nullptr, "Missing graph");
             return ov::Any(_graph->get_metadata().name);
         },
-        readOnlySetter
-    );
-    register_property(ov::optimal_number_of_infer_requests.name(), true, ov::PropertyMutability::RO,
+        readOnlySetter);
+    register_property(
+        ov::optimal_number_of_infer_requests.name(),
+        true,
+        ov::PropertyMutability::RO,
         [](const ov::AnyMap&) {
             return true;
         },
@@ -317,20 +329,26 @@ void CompiledModelPropertyManager::registerProperties() {
             if (!_device) {
                 return ov::Any(uint32_t{0});
             }
-            return ov::Any(utils::getOptimalNumberOfInferRequestsInParallel(_device->getName(), _config.get<PERFORMANCE_HINT>()));
+            return ov::Any(
+                utils::getOptimalNumberOfInferRequestsInParallel(_device->getName(), _config.get<PERFORMANCE_HINT>()));
         },
-        readOnlySetter
-    );
-    register_property(ov::execution_devices.name(), true, ov::PropertyMutability::RO,
+        readOnlySetter);
+    register_property(
+        ov::execution_devices.name(),
+        true,
+        ov::PropertyMutability::RO,
         [](const ov::AnyMap&) {
             return true;
         },
         [this](const ov::AnyMap&) {
-            return _device != nullptr ? decltype(ov::execution_devices)::value_type{"NPU.0"} : decltype(ov::execution_devices)::value_type{};
+            return _device != nullptr ? decltype(ov::execution_devices)::value_type{"NPU.0"}
+                                      : decltype(ov::execution_devices)::value_type{};
         },
-        readOnlySetter
-    );
-    register_property(ov::supported_properties.name(), true, ov::PropertyMutability::RO,
+        readOnlySetter);
+    register_property(
+        ov::supported_properties.name(),
+        true,
+        ov::PropertyMutability::RO,
         [](const ov::AnyMap&) {
             return true;
         },
@@ -343,18 +361,60 @@ void CompiledModelPropertyManager::registerProperties() {
             }
             return ov::Any(supportedProperties);
         },
-        readOnlySetter
-    );
-    register_property(ov::runtime_requirements.name(), true, ov::PropertyMutability::RO,
+        readOnlySetter);
+    register_property(
+        ov::runtime_requirements.name(),
+        true,
+        ov::PropertyMutability::RO,
         [this](const ov::AnyMap&) {
-            return  _graph != nullptr && _graph->get_compatibility_descriptor().has_value();
+            return _graph != nullptr && _graph->get_compatibility_descriptor().has_value();
         },
         [this](const ov::AnyMap&) {
-            return ov::Any(buildRuntimeRequirements(_graph, _batchSize, _logger));
+            return ov::Any(buildRuntimeRequirements(_HSMSectionsRegistry, _config, _logger));
         },
-        readOnlySetter
-    );
+        readOnlySetter);
     // clang-format on
+}
+
+void sync_encryption_callbacks(HSMSectionsRegistry& HSMSectionsRegistry, const Config& config) {
+    std::function<std::string(const std::string&)> encryptionCallback = nullptr;
+    if (config.has(CACHE_ENCRYPTION_CALLBACKS::key().data())) {
+        encryptionCallback = config.get<CACHE_ENCRYPTION_CALLBACKS>().encrypt;
+    }
+
+    // First update the section within the registry
+    const std::shared_ptr<ISection> section =
+        HSMSectionsRegistry.retrieve_unique_section_of_type(SectionTypeCode::ENCRYPTED_SCHEDULES_FLAG);
+    std::shared_ptr<EncryptedSchedulesFlagSection> casted_section;
+    if (section) {
+        casted_section = std::dynamic_pointer_cast<EncryptedSchedulesFlagSection>(section);
+        OPENVINO_ASSERT(casted_section);
+
+        casted_section->set_flag(encryptionCallback != nullptr);
+    } else {
+        // Although registering the section is not neccessary in the "false" case, we do so for the sake of consistency.
+        // This allows blobs to be "diff-equal" in both unencrypted scenarios.
+        HSMSectionsRegistry.register_section(
+            std::make_shared<EncryptedSchedulesFlagSection>(encryptionCallback != nullptr));
+    }
+
+    // Then update the encryption callback within the compiler schedule section(s)
+    auto elfMainScheduleSection = std::dynamic_pointer_cast<ELFMainScheduleSection>(
+        HSMSectionsRegistry.retrieve_unique_section_of_type(SectionTypeCode::ELF_MAIN_SCHEDULE));
+
+    if (elfMainScheduleSection) {
+        auto initSchedulesSection = std::dynamic_pointer_cast<ELFInitSchedulesSection>(
+            HSMSectionsRegistry.retrieve_unique_section_of_type(SectionTypeCode::ELF_INIT_SCHEDULES));
+
+        elfMainScheduleSection->set_encryption_callback(encryptionCallback);
+        if (initSchedulesSection) {
+            initSchedulesSection->set_encryption_callback(encryptionCallback);
+        }
+    } else {
+        auto dynamicScheduleSection = std::dynamic_pointer_cast<DynamicScheduleSection>(
+            HSMSectionsRegistry.retrieve_unique_section_of_type(SectionTypeCode::DYNAMIC_SCHEDULE));
+        dynamicScheduleSection->set_encryption_callback(encryptionCallback);
+    }
 }
 
 }  // namespace intel_npu

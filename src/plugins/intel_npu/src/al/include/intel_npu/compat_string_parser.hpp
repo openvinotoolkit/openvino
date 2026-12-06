@@ -16,7 +16,7 @@
         string  ::=  expr (';' expr)*
         expr    ::=  attr | '{' string '}'
         attr    ::=  name '=' value | name '=' list
-        list    ::=  '[' string ('|' string)* ']'
+        list    ::=  LIST_START_DELIMITER string ('|' string)* LIST_END_DELIMITER
         name    ::=  [a-z][_a-z0-9]*
         value   ::=  [A-Z0-9][_A-Z0-9\.]*
 
@@ -93,6 +93,9 @@
 #include <vector>
 
 namespace intel_npu::compat {
+
+constexpr char LIST_START_DELIMITER = '[';
+constexpr char LIST_END_DELIMITER = ']';
 
 class Parser {
 public:
@@ -301,7 +304,7 @@ inline void Parser::parseExpr() {
 inline void Parser::parseAttr() {
     auto name = parseName();
     expect('=');
-    if (peek() == '[') {
+    if (peek() == LIST_START_DELIMITER) {
         nest();
         startCapture(CaptureMode::ATTR);
         parseList();
@@ -318,16 +321,16 @@ inline void Parser::parseAttr() {
     }
 }
 
-// list ::= '[' string ('|' string)* ']'
+// list ::= LIST_START_DELIMITER string ('|' string)* LIST_END_DELIMITER
 inline std::vector<std::string_view> Parser::parseList() {
     std::vector<std::string_view> items;
-    expect('[');
+    expect(LIST_START_DELIMITER);
     items.push_back(parseString());
     while (peek() == '|') {
         nextc();  // '|'
         items.push_back(parseString());
     }
-    expect(']');
+    expect(LIST_END_DELIMITER);
     return items;
 }
 
