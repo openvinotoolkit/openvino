@@ -17,13 +17,15 @@
 #include "intel_gpu/runtime/shape_predictor.hpp"
 #include "intel_gpu/plugin/variable_state.hpp"
 
-#include <map>
-#include <vector>
-#include <unordered_map>
-#include <string>
-#include <memory>
+#include <functional>
 #include <list>
+#include <map>
+#include <memory>
 #include <set>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
 
 namespace ov::intel_gpu {
 class OutputMemoryBlock;
@@ -248,6 +250,7 @@ public:
 
     std::shared_ptr<ShapePredictor> get_shape_predictor() { return _shape_predictor; }
     void set_shape_predictor(std::shared_ptr<ShapePredictor> shape_predictor) { _shape_predictor = shape_predictor; }
+    void set_shutdown_callback(std::function<void()> callback) { _shutdown_callback = std::move(callback); }
 
 #ifdef GPU_DEBUG_CONFIG
     int64_t get_current_iteration_num() const { return iteration; }
@@ -301,6 +304,7 @@ private:
     output_chains_map _remote_output_chains;
 
     std::shared_ptr<ShapePredictor> _shape_predictor;
+    std::function<void()> _shutdown_callback;
 
     /// @brief Invalidate the recording of the previous iteration
     void invalidate_recording();
